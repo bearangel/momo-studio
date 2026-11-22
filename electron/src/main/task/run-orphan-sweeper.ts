@@ -9,7 +9,9 @@
 //   ① run 孤儿：task_runs.status='running' 且任务 origin='dispatch' 且无 pending
 //      人工请求 且 started_at 距今 >15min（run 级静默判据）且 silence 窗口内该
 //      任务无新鲜 message_events（活性交叉——健康长回合持续落流式事件即豁免，
-//      误判方向安全：漏收不误杀）→ interruptRunForRestart
+//      误判方向安全：漏收不误杀）且 dispatchRegistry 链心跳停滞（终审 I-2——
+//      心跳新鲜（距今 <3×60s，与 sweepDead 同参）说明子 agent 仍在定时上报，
+//      事件停滞可能只是长思考无输出，本轮不收）→ interruptRunForRestart
 //      （run failed/outcome=interrupted；任务保持 in_progress 可续派）+ 队长会话
 //      里程碑提示 followup 续派
 //   ② 裁决等待超时：task_runs.status='waiting_human' 且 dispatch 且无 pending
@@ -27,6 +29,7 @@ import { getDb } from '../storage/db';
 import { getTask } from '../storage/tasks/repo';
 import { insertMessage } from '../storage/messages/repo';
 import { pushSessionMessage } from '../agent/stream-relay';
+import { dispatchRegistry, HEARTBEAT_DEAD_THRESHOLD_MS } from '../agent/dispatch-registry';
 import { logger } from '../logger';
 import { interruptRunForRestart } from './lifecycle-runs';
 
@@ -63,16 +66,39 @@ const HAS_FRESH_ACTIVITY = `NOT EXISTS (
   WHERE m.task_id = r.task_id AND e.created_at > ?
 )`;
 
-/** 孤儿候选：running + dispatch + 无 pending + started_at 越过静默线 + 事件停滞 */
-function listOrphanRuns(silenceDeadline: number): StaleRunRow[] {
-  return getDb()
-    .prepare(
-      `SELECT r.task_id AS taskId, r.id AS runId, r.run_no AS runNo
-       FROM task_runs r JOIN tasks t ON t.id = r.task_id
-       WHERE r.status = 'running' AND t.origin = 'dispatch' AND t.status = 'in_progress'
-         AND r.started_at <= ? AND ${NO_PENDING_REQUEST} AND ${HAS_FRESH_ACTIVITY}`,
-    )
-    .all(silenceDeadline, silenceDeadline) as StaleRunRow[];
+/**
+ * 孤儿候选：running + dispatch + 无 pending + started_at 越过静默线 + 事件停滞
+ * ∧ 心跳停滞（终审 I-2）——SQL 只判事件面；链心跳交叉在处置前做：registry 里
+ * 在途链的 lastHeartbeatAt 新鲜（距今 < HEARTBEAT_DEAD_THRESHOLD_MS，与
+ * sweepDead 同参）说明子 agent 进程活着仍在定时上报，事件停滞可能只是长思考
+ * 无输出 → 本轮不收（下轮重扫）。链不在 registry（重启后内存清空）或已
+ * settled → 无豁免，照常进候选。
+ */
+function listOrphanRuns(silenceDeadline: number, now: number): StaleRunRow[] {
+  return (
+    getDb()
+      .prepare(
+        `SELECT r.task_id AS taskId, r.id AS runId, r.run_no AS runNo
+         FROM task_runs r JOIN tasks t ON t.id = r.task_id
+         WHERE r.status = 'running' AND t.origin = 'dispatch' AND t.status = 'in_progress'
+           AND r.started_at <= ? AND ${NO_PENDING_REQUEST} AND ${HAS_FRESH_ACTIVITY}`,
+      )
+      .all(silenceDeadline, silenceDeadline) as StaleRunRow[]
+  ).filter((row) => {
+    const chain = dispatchRegistry.get(row.taskId);
+    const heartbeatFresh =
+      chain !== undefined &&
+      chain.status === 'in_flight' &&
+      now - chain.lastHeartbeatAt < HEARTBEAT_DEAD_THRESHOLD_MS;
+    if (heartbeatFresh) {
+      logger.info('run 孤儿扫描跳过：链心跳新鲜（子 agent 仍在定时上报）', {
+        taskId: row.taskId,
+        runId: row.runId,
+      });
+      return false;
+    }
+    return true;
+  });
 }
 
 function listAdjudicationOverdue(deadline: number): StaleRunRow[] {
@@ -126,7 +152,7 @@ function alreadyReminded(taskId: string, runNo: number): boolean {
  */
 export function sweepRunOrphans(now: number = Date.now()): { interrupted: number; reminded: number } {
   let interrupted = 0;
-  for (const row of listOrphanRuns(now - ORPHAN_SILENCE_MS)) {
+  for (const row of listOrphanRuns(now - ORPHAN_SILENCE_MS, now)) {
     // 逐行 try/catch——单条毒行不得饿死本轮其余候选（状态停留原样，下轮重扫）
     try {
       interruptRunForRestart(row.taskId, ORPHAN_REASON);

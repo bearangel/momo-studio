@@ -625,6 +625,10 @@ function parseStringArgOptional(value: unknown, name: string): string | undefine
  *      任务 → 执行 agent 不得验收自己的交付
  *   ② 目标 origin='user' → 验收权在用户的验收卡（两段式第二段归发起方——
  *      用户任务发起方是用户本人）
+ *   ③ 目标 origin='dispatch' → 验收权归派发队长（发起方）：派发时
+ *      creatorUserId 落 'agent:'+pmAssignmentId（ledgerInsertDispatch），
+ *      非创建者成员（ctx.agentInstanceId 不匹配）一律拒绝（终审 I-1——
+ *      ctx.agentInstanceId 由 runtime-entry 恒注入，缺省即不匹配，fail-closed）
  */
 function assertAcceptanceAuthority(ctx: ToolContext, taskId: string): void {
   if (ctx.taskId !== undefined && ctx.taskId === taskId) {
@@ -632,8 +636,14 @@ function assertAcceptanceAuthority(ctx: ToolContext, taskId: string): void {
       `执行 agent 不得验收自己正在执行的任务（#${taskId}）——验收权归队长/任务发起方，请等待队长裁决`,
     );
   }
-  if (getTask(taskId)?.origin === 'user') {
+  const task = getTask(taskId);
+  if (task?.origin === 'user') {
     throw new Error(`任务 #${taskId} 由用户发起——验收权在用户的验收卡，agent 不得代答`);
+  }
+  if (task?.origin === 'dispatch' && task.creatorUserId !== `agent:${ctx.agentInstanceId ?? ''}`) {
+    throw new Error(
+      `任务 #${taskId} 由派发队长（发起方）创建——验收权归队长本人，非创建者成员不得代验收`,
+    );
   }
 }
 
@@ -1071,7 +1081,7 @@ export class TaskTools implements ToolModule {
       {
         name: 'accept_task',
         description:
-          '验收通过（队长/任务发起方专用）：对已提交待验收（submitted）的任务执行验收，run 与任务落终态 completed。子 agent 收到【待验收】通知后由队长调用——执行 agent 自己没有完成权限（submit_task 只提交不完成），也不得验收自己正在执行的任务；origin=user 的用户任务验收权在用户的验收卡——两者都会被机械拒绝。任务未提交或已在终态会被人话拒绝。',
+          '验收通过（队长/任务发起方专用）：对已提交待验收（submitted）的任务执行验收，run 与任务落终态 completed。子 agent 收到【待验收】通知后由队长调用——执行 agent 自己没有完成权限（submit_task 只提交不完成），也不得验收自己正在执行的任务；origin=user 的用户任务验收权在用户的验收卡；dispatch 链任务只有创建该链的队长（发起方）本人可验收——三者都会被机械拒绝。任务未提交或已在终态会被人话拒绝。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1083,7 +1093,7 @@ export class TaskTools implements ToolModule {
       {
         name: 'reject_task',
         description:
-          '验收打回（队长/任务发起方专用）：对已提交待验收（submitted）的任务带理由打回——run 落 rejected，任务回 assigned 等待返工（dispatch 链任务可用 dispatch_followup 携打回理由续派）。理由必填且会转达给执行方。与 accept_task 同为验收裁决动作，执行 agent 不可用（不得打回自己正在执行的任务）；origin=user 的用户任务验收权在用户的验收卡，agent 不得代答——两者都会被机械拒绝。',
+          '验收打回（队长/任务发起方专用）：对已提交待验收（submitted）的任务带理由打回——run 落 rejected，任务回 assigned 等待返工（dispatch 链任务可用 dispatch_followup 携打回理由续派）。理由必填且会转达给执行方。与 accept_task 同为验收裁决动作，执行 agent 不可用（不得打回自己正在执行的任务）；origin=user 的用户任务验收权在用户的验收卡，agent 不得代答；dispatch 链任务只有创建该链的队长（发起方）本人可打回——三者都会被机械拒绝。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1360,14 +1370,14 @@ export class TaskTools implements ToolModule {
         // P2 验收归属（spec §5.4）：验收裁决动作走 lifecycle 既有验收服务
         // （与 human.ipc acceptance answer 路径同一函数）——写路径收敛单点
         const taskId = parseStringArg(args.taskId, 'taskId');
-        assertAcceptanceAuthority(ctx, taskId); // 机械闸先行：自验收 / 用户任务代答
+        assertAcceptanceAuthority(ctx, taskId); // 机械闸先行：自验收 / 用户任务代答 / 非创建者代验收
         await acceptTask(taskId);
         return JSON.stringify({ ok: true, taskId, status: 'completed' });
       }
       case 'reject_task': {
         const taskId = parseStringArg(args.taskId, 'taskId');
         const reason = parseStringArg(args.reason, 'reason');
-        assertAcceptanceAuthority(ctx, taskId); // 机械闸先行：自验收 / 用户任务代答
+        assertAcceptanceAuthority(ctx, taskId); // 机械闸先行：自验收 / 用户任务代答 / 非创建者代验收
         // 打回走既有 rework 模型：run rejected + 任务回 assigned 排队返工
         await rejectTask(taskId, reason);
         return JSON.stringify({ ok: true, taskId, status: 'assigned', rejectReason: reason });

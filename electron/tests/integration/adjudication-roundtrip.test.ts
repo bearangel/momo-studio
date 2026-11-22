@@ -280,7 +280,8 @@ function findSystemRow(taskId: string, keyword: string) {
   );
 }
 
-/** 队长侧工具执行上下文（accept_task 为队长工具——无任务上下文，闸①放行） */
+/** 队长侧工具执行上下文（accept_task 为队长工具——无任务上下文，闸①放行；
+ * agentInstanceId 仿真 runtime-entry 注入形状——dispatch_from=inst-pm 即创建者） */
 function leaderCtx(): ToolContext {
   return {
     wsFs: {} as ToolContext['wsFs'],
@@ -292,6 +293,7 @@ function leaderCtx(): ToolContext {
     sendStreamChunk: () => undefined,
     permissionConfig: { allowedTools: [], deniedTools: [] },
     creatorUserId: '@o',
+    agentInstanceId: 'inst-pm',
   };
 }
 

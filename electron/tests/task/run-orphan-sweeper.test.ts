@@ -24,6 +24,10 @@ import { insertMessage } from '../../src/main/storage/messages/repo';
 import { insertEvent } from '../../src/main/storage/messages/events-repo';
 import { ledgerInsertDispatch } from '../../src/main/agent/dispatch-task-ledger';
 import {
+  dispatchRegistry,
+  __resetDispatchRegistryForTest,
+} from '../../src/main/agent/dispatch-registry';
+import {
   requestHuman,
   answerHuman,
   enterWaitingHuman,
@@ -81,12 +85,14 @@ beforeEach(() => {
   process.env.AP_USER_DATA_DIR = tmpRoot;
   runMigrations();
   seedMembers();
+  __resetDispatchRegistryForTest();
 });
 
 afterEach(() => {
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   delete process.env.AP_USER_DATA_DIR;
+  __resetDispatchRegistryForTest();
 });
 
 describe('① run 孤儿扫描：悬挂 run 被收口', () => {
@@ -274,6 +280,37 @@ describe('⑤ 活性交叉：健康长回合（silence 窗口内有新鲜 messag
     const res = sweepRunOrphans(Date.now() + 16 * 60_000);
     expect(res.interrupted).toBe(1);
     expect(getActiveRun(taskId), 'run 已离开活动态').toBeNull();
+    const row = getDb()
+      .prepare(`SELECT status, outcome FROM task_runs WHERE task_id = ? ORDER BY run_no DESC LIMIT 1`)
+      .get(taskId) as { status: string; outcome: string | null };
+    expect(row.status).toBe('failed');
+    expect(row.outcome).toBe('interrupted');
+  });
+
+  it('终审 I-2 心跳交叉：事件停滞但链心跳新鲜（子 agent 仍在定时上报）→ 本轮不收口；心跳随后停滞 → 照常收口', () => {
+    const taskId = 'orphan-hbfresh-001';
+    seedLongRunWithLiveEvent(taskId); // 事件停滞形态（同上一用例）
+    // 生产形态：routeDispatch 注册链 + routeTaskReply 周期心跳。registry 单例时钟
+    // 不可注入，lastHeartbeatAt 直接定型到 fake now −60s（< 3×60s 阈值 = 新鲜）
+    dispatchRegistry.register({
+      taskId,
+      pmAssignmentId: CHAIN.pmAssignmentId,
+      subAssignmentId: CHAIN.subAssignmentId,
+      sessionId: CHAIN.sessionId,
+      isFollowupRound: false,
+    });
+    const now = Date.now() + 16 * 60_000;
+    const chain = dispatchRegistry.get(taskId)!;
+    chain.lastHeartbeatAt = now - 60_000;
+
+    const res = sweepRunOrphans(now);
+    expect(res.interrupted).toBe(0);
+    expect(getActiveRun(taskId)!.status).toBe('running');
+    expect(getTask(taskId)!.status).toBe('in_progress');
+
+    // 心跳停滞（同链 lastHeartbeatAt 距新扫描时刻超 3×60s）→ 判据双停滞成立，照常收口
+    const res2 = sweepRunOrphans(now + 4 * 60_000);
+    expect(res2.interrupted).toBe(1);
     const row = getDb()
       .prepare(`SELECT status, outcome FROM task_runs WHERE task_id = ? ORDER BY run_no DESC LIMIT 1`)
       .get(taskId) as { status: string; outcome: string | null };

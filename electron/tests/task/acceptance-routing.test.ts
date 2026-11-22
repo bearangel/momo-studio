@@ -147,7 +147,8 @@ function seedUserTask(): string {
   return task.id;
 }
 
-/** 队长侧工具执行上下文（accept_task / reject_task 为队长工具——无任务上下文） */
+/** 队长侧工具执行上下文（accept_task / reject_task 为队长工具——无任务上下文；
+ * agentInstanceId 仿真 runtime-entry 注入形状——dispatch_from=inst-pm 即创建者） */
 function leaderCtx(): ToolContext {
   return {
     wsFs: {} as ToolContext['wsFs'],
@@ -159,6 +160,7 @@ function leaderCtx(): ToolContext {
     sendStreamChunk: () => undefined,
     permissionConfig: { allowedTools: [], deniedTools: [] },
     creatorUserId: '@o',
+    agentInstanceId: 'inst-pm',
   };
 }
 
@@ -350,6 +352,37 @@ describe('⑤⑥ 验收工具机械闸（P2 Task 5④，评审 Important）', ()
     const out = JSON.parse(await tools.execute('accept_task', { taskId: CHAIN }, ctx));
     expect(out).toEqual({ ok: true, taskId: CHAIN, status: 'completed' });
     void svc;
+  });
+
+  it('闸③ origin=dispatch 任务：非创建者成员（agentInstanceId≠队长）代验收被拒（accept/reject 同款）', async () => {
+    const CHAIN = 'T-gate-noncreator';
+    await seedTwoChains(CHAIN, 'T-gate-noncreator-exec');
+    await submitRun(CHAIN, { summary: '非队长代验收目标' });
+    expect(getTask(CHAIN)!.status).toBe('submitted');
+
+    // 非队长成员（inst-sub 视角）：正在执行另一任务（ctx.taskId≠目标，闸①放行），
+    // 但 agentInstanceId ≠ 创建者（creatorUserId='agent:inst-pm'）→ 闸③拦截
+    const bystanderCtx: ToolContext = {
+      ...leaderCtx(),
+      taskId: 'T-gate-noncreator-exec',
+      agentInstanceId: 'inst-sub',
+    };
+    await expect(tools.execute('accept_task', { taskId: CHAIN }, bystanderCtx)).rejects.toThrow(
+      /验收权归队长/,
+    );
+    await expect(
+      tools.execute('reject_task', { taskId: CHAIN, reason: '成员越权打回' }, bystanderCtx),
+    ).rejects.toThrow(/验收权归队长/);
+    // 拒绝发生在服务调用前——状态不被触碰
+    expect(getTask(CHAIN)!.status).toBe('submitted');
+  });
+
+  it('闸③ 队长本人（agentInstanceId=创建者）验收自己派发的链照常', async () => {
+    const CHAIN = 'T-gate-creator';
+    const { svc } = await seedTwoChains(CHAIN, 'T-gate-creator-exec');
+    await submitRun(CHAIN, { summary: '队长本人验收' });
+    const out = JSON.parse(await tools.execute('accept_task', { taskId: CHAIN }, leaderCtx()));
+    expect(out).toEqual({ ok: true, taskId: CHAIN, status: 'completed' });
   });
 
   it('闸② origin=user 任务：验收权在用户的验收卡，agent 不得代答（accept/reject 同款）', async () => {
