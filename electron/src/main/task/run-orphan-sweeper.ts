@@ -7,7 +7,9 @@
 // 两类悬挂形态（诊断实录 ba995fa8：manual_action 答复唤醒队长而非子链 → run
 // resume 后无驱动者 → 永久 running）：
 //   ① run 孤儿：task_runs.status='running' 且任务 origin='dispatch' 且无 pending
-//      人工请求 且 started_at 距今 >15min（run 级静默判据）→ interruptRunForRestart
+//      人工请求 且 started_at 距今 >15min（run 级静默判据）且 silence 窗口内该
+//      任务无新鲜 message_events（活性交叉——健康长回合持续落流式事件即豁免，
+//      误判方向安全：漏收不误杀）→ interruptRunForRestart
 //      （run failed/outcome=interrupted；任务保持 in_progress 可续派）+ 队长会话
 //      里程碑提示 followup 续派
 //   ② 裁决等待超时：task_runs.status='waiting_human' 且 dispatch 且无 pending
@@ -28,7 +30,7 @@ import { pushSessionMessage } from '../agent/stream-relay';
 import { logger } from '../logger';
 import { interruptRunForRestart } from './lifecycle-runs';
 
-/** run 孤儿静默阈值：running 且无等待请求超过此时长判悬挂 */
+/** run 孤儿静默阈值：running 且无等待请求且无新鲜流式事件超过此时长判悬挂 */
 const ORPHAN_SILENCE_MS = 15 * 60_000;
 /** 裁决等待超时阈值：waiting_human 且无等待请求超过此时长触发双通道提醒 */
 const ADJUDICATION_TIMEOUT_MS = 30 * 60_000;
@@ -49,15 +51,28 @@ const NO_PENDING_REQUEST = `NOT EXISTS (
   SELECT 1 FROM human_requests h WHERE h.task_id = r.task_id AND h.status = 'pending'
 )`;
 
+/**
+ * 「silence 窗口内该任务有新鲜流式事件」子句（活性交叉）——健康长回合的 chunk
+ * 经 MessageEventBuffer 持续落 message_events（子 agent 流行带 task_id），事件
+ * 新鲜即豁免；真孤儿无输出、事件停滞则收口。误判方向安全：漏收（下轮重扫）
+ * 不误杀。绑定值与 started_at 判据的 silenceDeadline 同值。
+ */
+const HAS_FRESH_ACTIVITY = `NOT EXISTS (
+  SELECT 1 FROM message_events e
+  JOIN messages m ON m.id = e.message_id
+  WHERE m.task_id = r.task_id AND e.created_at > ?
+)`;
+
+/** 孤儿候选：running + dispatch + 无 pending + started_at 越过静默线 + 事件停滞 */
 function listOrphanRuns(silenceDeadline: number): StaleRunRow[] {
   return getDb()
     .prepare(
       `SELECT r.task_id AS taskId, r.id AS runId, r.run_no AS runNo
        FROM task_runs r JOIN tasks t ON t.id = r.task_id
        WHERE r.status = 'running' AND t.origin = 'dispatch' AND t.status = 'in_progress'
-         AND r.started_at <= ? AND ${NO_PENDING_REQUEST}`,
+         AND r.started_at <= ? AND ${NO_PENDING_REQUEST} AND ${HAS_FRESH_ACTIVITY}`,
     )
-    .all(silenceDeadline) as StaleRunRow[];
+    .all(silenceDeadline, silenceDeadline) as StaleRunRow[];
 }
 
 function listAdjudicationOverdue(deadline: number): StaleRunRow[] {

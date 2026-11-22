@@ -20,6 +20,8 @@ import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { getTask, insertTask, transitionTaskStatus } from '../../src/main/storage/tasks/repo';
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import { insertHumanRequest } from '../../src/main/storage/tasks/human-requests-repo';
+import { insertMessage } from '../../src/main/storage/messages/repo';
+import { insertEvent } from '../../src/main/storage/messages/events-repo';
 import { ledgerInsertDispatch } from '../../src/main/agent/dispatch-task-ledger';
 import {
   requestHuman,
@@ -224,6 +226,59 @@ describe('② 裁决等待超时：双通道提醒 + 判重', () => {
       systemMilestones('orphan-wait-004').filter((m) => m.body.includes('【需裁决·超时提醒】')),
     ).toHaveLength(0);
     expect(getActiveRun('orphan-wait-004')!.status).toBe('waiting_human');
+  });
+});
+
+describe('⑤ 活性交叉：健康长回合（silence 窗口内有新鲜 message_events）豁免', () => {
+  /**
+   * 长跑回合 + 子 agent 流式 chunk 落盘（生产形态：MessageEventBuffer 持续写
+   * message_events，流行带 task_id 的 messages 行）。
+   * insertEvent 恒 stamp 真实时钟（repo 无 createdAt 覆写入参），故活性窗口靠
+   * 回拨 run started_at 制造 ≥1min 安全边际，不靠 fake 时钟前跳。
+   */
+  function seedLongRunWithLiveEvent(taskId: string): void {
+    ledgerInsertDispatch({ ...CHAIN, taskId }); // in_progress + run#1 running（started_at=当下）
+    getDb()
+      .prepare(`UPDATE task_runs SET started_at = ? WHERE task_id = ?`)
+      .run(Date.now() - 20 * 60_000, taskId); // 回拨 20min：run 起点早于事件流
+    const msg = insertMessage({
+      sessionId: CHAIN.sessionId,
+      sender: `agent-${CHAIN.subStreamSessionId}`,
+      eventType: 'm.room.message',
+      body: '',
+      streamSessionId: CHAIN.subStreamSessionId,
+      taskId,
+    });
+    insertEvent({
+      messageId: msg.id,
+      seq: 0,
+      eventType: 'text_delta',
+      payload: { delta: '长回合仍在生成…' },
+    });
+  }
+
+  it('run 静默超 15min 但 task 在窗口内有新鲜 message_events → 不收口（健康长跑）', () => {
+    const taskId = 'orphan-live-001';
+    seedLongRunWithLiveEvent(taskId);
+    // fake 时钟 = 真实 +1min：started_at(-20min) ≤ deadline(-14min) 成立（候选），
+    // 而事件 created_at（真实当下）> deadline → 活性豁免
+    const res = sweepRunOrphans(Date.now() + 60_000);
+    expect(res.interrupted).toBe(0);
+    expect(getActiveRun(taskId)!.status).toBe('running');
+    expect(getTask(taskId)!.status).toBe('in_progress');
+  });
+
+  it('事件停滞（窗口内无新鲜事件）仍收口——活性豁免不吞真孤儿', () => {
+    const taskId = 'orphan-stale-002';
+    seedLongRunWithLiveEvent(taskId); // 事件落在真实当下 ≈ fake now −16min → 陈旧
+    const res = sweepRunOrphans(Date.now() + 16 * 60_000);
+    expect(res.interrupted).toBe(1);
+    expect(getActiveRun(taskId), 'run 已离开活动态').toBeNull();
+    const row = getDb()
+      .prepare(`SELECT status, outcome FROM task_runs WHERE task_id = ? ORDER BY run_no DESC LIMIT 1`)
+      .get(taskId) as { status: string; outcome: string | null };
+    expect(row.status).toBe('failed');
+    expect(row.outcome).toBe('interrupted');
   });
 });
 
