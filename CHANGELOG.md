@@ -6,6 +6,15 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 调度线性化 P3（泳道呈现）
+
+依据 spec `docs/specs/2026-11-22-dispatch-scheduling-linearization-design.md` §6（决议①⑤：泳道呈现），续 P2 分支实施（三任务，`docs/plans/2026-11-22-dispatch-scheduling-p3.md`）。
+
+### 调度线性化 P3（泳道三层）
+- **泳道地基**（dc607e26）：系统消息归属补齐（回执行/里程碑行带 task_id 落链历史）+ `session:onLaneStatus` 实时通道（pushLaneStatus：toolCalls/fileChanges 双计数 + phase 推导——active/queued/waiting_human/waiting_leader/standby/terminal，5s/链节流且值变化才发、phase 翻转即时，fire-safe）+ 进度分段全链退役（maybeEmitProgressSegment 生产端 + ProgressTimelineCard/groupProgressSegments 渲染端删除，旧会话分段行按 SystemEventCard 平铺兼容）+ dispatch 工具 `title?` 短标题（线协议透传，task.title = title ?? 截断简报，泳道/看板标题即短标题）
+- **泳道分组层**（de004305）：协作会话按任务分泳道——顶层只留 用户/队长/里程碑（locate-message 顶层口径调整：链过程行非顶层）；LaneBlock 头部 = TaskChip + lane-status 状态行 + 展开/折叠，body = 链内消息（子 agent 行/回执行）；里程碑类【需裁决】【待验收】【任务链中断】保持顶层并带链入口 chip；无 taskId 旧行平铺兼容不回填
+- **集成回归锁 + T1 评审清理**：`electron/tests/integration/lane-attribution.test.ts`——「生产端→推送→落库」一条线（settle completed → 回执自动送达行带 taskId + lane-status 推 waiting_leader 两段式待验收；needs_input 裁决 → 【需裁决】里程碑行带 taskId + waiting_leader；短标题带/缺省经 routeDispatch 落库硬截与回退）；agent-runner 中断里程碑注释改引现行范式（deliverChainResult/lane-status）、task.title 硬截 20 字（UI 展示上限）、dispatch schema description「缺省截取简报前 80 字」对齐实装
+
 ## [未发布] — 调度线性化 P2（裁决协议 + 验收归队长 + run 悬挂根治）
 
 依据 spec `docs/specs/2026-11-22-dispatch-scheduling-linearization-design.md` §5（决议②：禁止子→用户提问）+ ba995fa8 悬挂实测诊断，续 P1 分支实施（六任务，`.superpowers/sdd/2026-11-22-dispatch-scheduling-p2/`）。

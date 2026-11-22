@@ -570,7 +570,7 @@ describe('getOrchestrationToolDefs 工具面（spec §5）', () => {
     ]);
   });
 
-  it('schema 形状：followup {taskId, question} 必填 / bg 仅 {task}（toolBudget 已拆除——预算跟随用户预设）/ gather {handles, mode enum, timeoutMs}', () => {
+  it('schema 形状：followup {taskId, question} 必填 / bg {task, title?}（title? 泳道短标题，P3 §6.2）/ gather {handles, mode enum, timeoutMs}', () => {
     const byName = new Map(getOrchestrationToolDefs(subs).map((d) => [d.name, d]));
     const fu = byName.get('dispatch_followup')!;
     const fuSchema = fu.inputSchema as { properties: Record<string, unknown>; required?: string[] };
@@ -579,7 +579,7 @@ describe('getOrchestrationToolDefs 工具面（spec §5）', () => {
 
     const bg = byName.get('dispatch_bg:researcher')!;
     const bgSchema = bg.inputSchema as { properties: Record<string, unknown>; required?: string[] };
-    expect(Object.keys(bgSchema.properties).sort()).toEqual(['task']);
+    expect(Object.keys(bgSchema.properties).sort()).toEqual(['task', 'title']);
     expect(bgSchema.required).toEqual(['task']);
 
     const ga = byName.get('dispatch_gather')!;

@@ -94,7 +94,7 @@ export function getDispatchToolDefs(subAgents: SubAgentRef[]): LLMToolDef[] {
       type: 'object',
       properties: {
         task: { type: 'string', description: '分配给该子 agent 的任务描述' },
-        title: { type: 'string', description: '泳道与看板短标题；缺省截取简报首句' },
+        title: { type: 'string', description: '泳道与看板短标题；缺省截取简报前 80 字' },
       },
       required: ['task'],
     },
@@ -134,7 +134,7 @@ export function getOrchestrationToolDefs(subAgents: SubAgentRef[]): LLMToolDef[]
         type: 'object',
         properties: {
           task: { type: 'string', description: '分配给该子 agent 的任务描述' },
-          title: { type: 'string', description: '泳道与看板短标题；缺省截取简报首句' },
+          title: { type: 'string', description: '泳道与看板短标题；缺省截取简报前 80 字' },
         },
         required: ['task'],
       },

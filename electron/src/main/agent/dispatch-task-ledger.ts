@@ -77,11 +77,12 @@ export function ledgerInsertDispatch(input: DispatchLedgerInput): void {
       });
       return;
     }
-    // P3 §6.2 短标题：dispatch 工具 title? 非空即用；缺省/空白回退截断简报
-    //（既有逻辑零变化——简报全文仍在 body，不塞标题）
+    // P3 §6.2 短标题：dispatch 工具 title? 非空即用（slice(0,20) 硬截——泳道/
+    // 看板 UI 展示上限）；缺省/空白回退截断简报（既有逻辑零变化——简报全文
+    // 仍在 body，不塞标题）
     const title =
       input.title !== undefined && input.title.trim().length > 0
-        ? input.title
+        ? input.title.slice(0, 20)
         : input.body.slice(0, 80);
     const existing = getTask(input.taskId);
     if (existing) {

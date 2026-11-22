@@ -1030,9 +1030,11 @@ export class AgentRunner {
   }
 
   /** 中断续派里程碑（spec §4.3/§4.4 同款语义）：向任务会话落一条 system 消息，
-   *  提示队长 followup 续派。落库字段范式照抄 router-service maybeEmitProgressSegment
-   *  （sender='system' + insertMessage/pushSessionMessage 同路落库推送）——差异：
-   *  本行携带 taskId（task_id 列 + 正文内嵌，泳道归属依赖）。sessionId 两空则
+   *  提示队长 followup 续派。落库字段范式同 router-service deliverChainResult
+   *  回执行（sender='system' + insertMessage/pushSessionMessage 同路落库推送）
+   *  ——差异：本行携带 taskId（task_id 列 + 正文内嵌，泳道归属依赖）；旧
+   *  【进度分段】范式（maybeEmitProgressSegment）已退役为 lane-status 实时
+   *  通道（P3 spec §6.3）。sessionId 两空则
    *  warn 跳过；失败只 warn 不影响收尾链路（可见性是增强不是前提——notifyExecutor
    *  不因里程碑失败而跳过）。 */
   private insertInterruptMilestone(taskId: string, text: string): void {

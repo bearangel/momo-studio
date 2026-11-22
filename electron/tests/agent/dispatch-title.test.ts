@@ -113,9 +113,13 @@ describe('ledgerInsertDispatch：task.title = title ?? 截断(body)', () => {
     ...(title !== undefined ? { title } : {}),
   });
 
-  it('带 title → task.title 即短标题（fresh 落库）', () => {
+  it('带 title → task.title 即短标题（fresh 落库；>20 字硬截——UI 展示上限）', () => {
     ledgerInsertDispatch(input('T-t1', '很长的任务简报，包含目标、边界与验收标准', '登录重构'));
     expect(getTask('T-t1')?.title).toBe('登录重构');
+
+    const longTitle = '这是一个超过二十字的泳道短标题用来锁定硬截断行为';
+    ledgerInsertDispatch(input('T-t1b', '简报全文仍在 body', longTitle));
+    expect(getTask('T-t1b')?.title).toBe(longTitle.slice(0, 20));
   });
 
   it('缺省 title → task.title 截断 body（80 字上限）', () => {
