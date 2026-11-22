@@ -5,7 +5,7 @@
 // 覆盖 task-driven 模式的关键行为：
 //   1. cfg.streamSessionId 被用作 start chunk 的 session ID（不 randomUUID）
 //   2. cfg.taskId 注入 RuntimeConfig.currentTaskId → MemoryProvider.getTaskContext 被调用
-//   3. cfg.dispatchContext.tool_budget 覆盖 maxToolCalls
+//   3. cfg.dispatchContext.tool_budget 残值不覆盖 maxToolCalls（2026-11-22 起预算跟随用户预设）
 //   4. cfg.dispatchContext.tool_stream_session_id 作为 parentStreamSessionId 出现在 start chunk
 //   5. 成功路径发 task-end IPC 后 standby 不退出（spec §4.1 常驻语义；退出路径
 //      只剩 shutdown / 致命错误 / 15min 自杀兜底）
@@ -346,11 +346,16 @@ describe('runTaskChatLoop（task-driven 模式入口）', () => {
     expect(getTaskContextSpy).not.toHaveBeenCalled();
   });
 
-  it('cfg.dispatchContext.tool_budget 覆盖 maxToolCalls', async () => {
-    mockProvider([
-      { type: 'text', content: 'done' },
-      { type: 'done', finishReason: 'stop' },
-    ]);
+  it('dispatchContext.tool_budget 残值（历史载荷）不覆盖 cfg.maxToolCalls——预算跟随用户预设', async () => {
+    let first: LLMMessage[] = [];
+    vi.mocked(createLLMProvider).mockReturnValue({
+      chat: vi.fn(),
+      chatStream: vi.fn(async function* (messages: LLMMessage[]): AsyncGenerator<StreamDelta> {
+        first = [...messages];
+        yield { type: 'text', content: 'done' };
+        yield { type: 'done', finishReason: 'stop' };
+      }),
+    });
 
     await runTaskChatLoop(
       makeTaskConfig({
@@ -364,11 +369,11 @@ describe('runTaskChatLoop（task-driven 模式入口）', () => {
       makeContext(),
     );
 
-    // 验证 createLLMProvider 收到的 config 的 maxToolCalls=5（通过 system prompt 的预算提示间接验证）
-    // chatStream 被 mock，无法直接观察 maxToolCalls；改为通过 sentChunks 中的 system prompt 验证
-    // 这里简单验证 chat loop 正常完成即可（maxToolCalls 逻辑由 runtime-stream.test.ts 覆盖）
-    const endChunk = streamChunks().find((c) => c.type === 'end');
-    expect(endChunk).toBeDefined();
+    // 纵深防御回归锁（2026-11-22）：历史 content 残值无效——生效预算 = cfg.maxToolCalls
+    // （system prompt 预算提示是 maxToolCalls 的可观察面）
+    const system = first.find((m) => m.role === 'system');
+    expect(system?.content).toContain('本任务工具调用上限：99 次');
+    expect(system?.content).not.toContain('本任务工具调用上限：5 次');
   });
 
   it('cfg.dispatchContext.tool_stream_session_id 作为 parentStreamSessionId 出现在 start chunk', async () => {
@@ -907,7 +912,7 @@ describe('handleTaskReplyIpc（PM 侧 task-reply IPC 消费，Task 13 A 线）',
     });
 
     const dispatchPromise = executeDispatch(
-      'worker', '干活', config, 5, undefined, undefined, boundarySessId,
+      'worker', '干活', config, undefined, undefined, boundarySessId,
     ).catch((err: Error) => {
       throw err;
     });
@@ -1001,7 +1006,7 @@ describe('runTaskChatLoop 工具预算优先级（v2.2 会话预算接线）', (
     expect(prompt).not.toContain('本任务工具调用上限：10 次');
   });
 
-  it('dispatchContext.tool_budget 优先于 cfg.maxToolCalls', async () => {
+  it('dispatchContext.tool_budget 残值不覆盖 cfg.maxToolCalls（cfg 25 优先于残值 5）', async () => {
     mockProvider([
       { type: 'text', content: 'done' },
       { type: 'done', finishReason: 'stop' },
@@ -1021,8 +1026,9 @@ describe('runTaskChatLoop 工具预算优先级（v2.2 会话预算接线）', (
     );
 
     const prompt = systemPromptOfFirstCall();
-    expect(prompt).toContain('本任务工具调用上限：5 次');
-    expect(prompt).not.toContain('本任务工具调用上限：25 次');
+    expect(prompt).toContain('本任务工具调用上限：25 次');
+    expect(prompt).not.toContain('本任务工具调用上限：5 次');
+    expect(prompt).not.toContain('本任务工具调用上限：10 次');
   });
 
   it('cfg.maxToolCalls 缺省 → 沿用 AGENT_CONFIG maxToolCalls（兼容老线协议）', async () => {

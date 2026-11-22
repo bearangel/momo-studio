@@ -176,7 +176,7 @@ function mkPmChild(pmConfig: RuntimeConfig): TestChild {
       if (m.type === 'task-config') {
         // 模拟 PM runtime：LLM 选中 dispatch:worker 工具 → 真实 executeDispatch
         // （executionSessionId = TEAM_SESSION——会话边界校验按它查成员快照）
-        void executeDispatch('worker', '写报告', pmConfig, 5, 'pm-stream-1', undefined, TEAM_SESSION)
+        void executeDispatch('worker', '写报告', pmConfig, 'pm-stream-1', undefined, TEAM_SESSION)
           .then((r) => {
             dispatchResult = r;
           })

@@ -84,7 +84,10 @@ export interface TaskConfig {
     fromAssignmentId: string;
     /** dispatch event 的 task_id（用于回 task_reply 关联） */
     task_id: string;
-    /** PM 分配给本 sub-agent 的工具预算 */
+    /**
+     * **2026-11-22 起废弃**：类型保留仅为线协议兼容，主进程不再写入（子任务
+     * 预算跟随用户预设解析链），子进程 runtime 亦不再消费。
+     */
     tool_budget?: number;
     /** PM 的 streamSessionId（renderer 据此把子 agent 流嵌套渲染到 PM 气泡内对应 chip） */
     tool_stream_session_id?: string;

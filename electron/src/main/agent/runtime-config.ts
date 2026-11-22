@@ -184,7 +184,7 @@ export interface RuntimeConfig {
   isLeader: boolean;
   devMode: boolean;
   // === v1.4 流式 + 工具预算 ===
-  /** 工具调用上限。-1=无限, 0=禁用, N=上限。runTaskChatLoop 按 dispatchContext.tool_budget 覆盖 */
+  /** 工具调用上限。-1=无限, 0=禁用, N=上限。2026-11-22 起不被 dispatchContext.tool_budget 覆盖（预算跟随用户预设） */
   maxToolCalls: number;
   // === v1.4 嵌套流式 ===
   /** v1.4 嵌套：bot 展示名（子 agent 嵌套 chip 头部显示，来自 agent_definitions.name） */
@@ -379,7 +379,10 @@ export interface TaskConfig {
     fromAssignmentId: string;
     /** dispatch event 的 task_id（用于回 task_reply 关联） */
     task_id: string;
-    /** PM 分配给本 sub-agent 的工具预算 */
+    /**
+     * **2026-11-22 起废弃**：历史线协议字段，类型保留仅为兼容（测试可构造残值
+     * 验证不覆盖）；runtime 不再消费——子任务预算一律跟随用户预设解析链。
+     */
     tool_budget?: number;
     /** PM 的 streamSessionId（用于 renderer 把子 agent 流嵌套渲染到 PM 气泡内对应 dispatch chip 下方） */
     tool_stream_session_id?: string;
@@ -388,8 +391,9 @@ export interface TaskConfig {
    * v2.2 修复（会话工具预算接线）：主进程按 executionSessionId 现解析的有效
    * 工具预算（sessions.settings_json.maxToolCalls → global_settings.maxToolCalls），
    * 每条消息派发时随 task-config 下发——修改会话/全局设置后下一条消息即生效，
-   * 不受 warm runtime AGENT_CONFIG 定型影响。优先级低于 dispatchContext.tool_budget；
-   * 缺省时回退 AGENT_CONFIG 的 maxToolCalls（parseConfig 默认 -1 无限）。
+   * 不受 warm runtime AGENT_CONFIG 定型影响。2026-11-22 起为子任务预算唯一来源
+   * （dispatchContext.tool_budget 废弃不再覆盖）；缺省时回退 AGENT_CONFIG 的
+   * maxToolCalls（parseConfig 默认 -1 无限）。
    */
   maxToolCalls?: number;
   /**
@@ -526,7 +530,7 @@ export function parseConfig(raw: unknown): RuntimeConfig {
     // v25：isLeader 缺省/类型不符时按「非 leader」处理（旧配置无旧兼容负担）
     isLeader: typeof isLeader === 'boolean' ? isLeader : false,
     devMode: typeof devMode === 'boolean' ? devMode : false,
-    // 默认 -1（无限，2026-11-09 与 DEFAULT_MAX_TOOL_CALLS 对齐）；dispatch 任务由 dispatchContext.tool_budget 覆盖
+    // 默认 -1（无限，2026-11-09 与 DEFAULT_MAX_TOOL_CALLS 对齐）；2026-11-22 起 dispatch 任务同样跟随此解析链（tool_budget 废弃不覆盖）
     maxToolCalls: typeof r.maxToolCalls === 'number' ? r.maxToolCalls : -1,
     botName: typeof r.botName === 'string' ? r.botName : undefined,
     botAvatar: typeof r.botAvatar === 'string' ? r.botAvatar : undefined,

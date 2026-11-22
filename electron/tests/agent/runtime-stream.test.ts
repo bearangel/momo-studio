@@ -516,7 +516,7 @@ describe('dispatch 共享预算扣减', () => {
     });
 
     const dispatchPromise = executeDispatch(
-      'researcher', '帮我查资料', config, 9, undefined, undefined, boundarySessId,
+      'researcher', '帮我查资料', config, undefined, undefined, boundarySessId,
     );
 
     const dispatchContent = findInternalEventContent('io.momo-studio.dispatch') as {
@@ -540,7 +540,7 @@ describe('dispatch 共享预算扣减', () => {
     });
 
     const dispatchPromise = executeDispatch(
-      'researcher', '任务', config, undefined, undefined, undefined, boundarySessId,
+      'researcher', '任务', config, undefined, undefined, boundarySessId,
     );
 
     const dispatchContent = findInternalEventContent('io.momo-studio.dispatch') as {

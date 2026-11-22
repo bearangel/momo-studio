@@ -23,6 +23,16 @@ describe('agent/dispatch', () => {
     expect(msg.content.task_id).toHaveLength(36); // UUID
   });
 
+  it('回归锁（2026-11-22）：buildDispatchMessage 不再产出 tool_budget 字段（子任务预算跟随用户预设）', () => {
+    const msg = buildDispatchMessage({
+      body: '写文档',
+      fromAssignmentId: 'inst-pm',
+      toAssignmentId: 'inst-req',
+    });
+    // 键级断言（非值 undefined）：生产路径必须完全不写入该废弃字段
+    expect('tool_budget' in msg.content).toBe(false);
+  });
+
   it('parseDispatchEvent 正确解析', () => {
     const parsed = parseDispatchEvent({
       body: 'test',

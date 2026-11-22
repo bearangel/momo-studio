@@ -383,9 +383,10 @@ describe('dispatch 同轮并发执行（spec 2026-08-25）', () => {
             (c as { content?: { dispatch_to?: string } }).content?.dispatch_to === target,
         ) as { content?: { tool_budget?: unknown } } | undefined
       )?.content?.tool_budget;
-    // 段前 5 - 段长 2 = 3：两个成员均分拿到 3（串行实现为先到先得 4/3，必红）
-    expect(budgetOf('inst-researcher')).toBe(3);
-    expect(budgetOf('inst-writer')).toBe(3);
+    // 2026-11-22 起不再写入 tool_budget——子任务预算跟随用户预设（PM 自身段预扣
+    // 与回执追扣的共享预算记账不受影响，见下方第二轮无工具断言）
+    expect(budgetOf('inst-researcher')).toBeUndefined();
+    expect(budgetOf('inst-writer')).toBeUndefined();
     // 5 - 2（段预扣）- 3 - 3（回执追扣）= -3 ≤ 0 → 第二轮不带工具
     expect(chatStreamCalls()[1]!.tools).toBeUndefined();
   });

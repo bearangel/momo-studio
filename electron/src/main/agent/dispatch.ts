@@ -16,7 +16,11 @@ export interface DispatchContent {
   dispatch_from: string;
   dispatch_to: string;
   deadline_ms?: number;
-  /** v1.4：传给子 agent 的工具调用预算（-1=无限，0=禁用，N=上限） */
+  /**
+   * v1.4 遗留：子任务工具调用预算。**2026-11-22 起废弃**——子任务预算一律跟随
+   * 用户预设（会话设置 → 全局设置解析链），队长不得自设；生产路径不再写入本字段，
+   * 类型保留仅为序列化兼容 / 历史链数据可解析（parseDispatchEvent 仍接受残值）。
+   */
   tool_budget?: number;
   /**
    * PM 自身流 id——子 agent 消息行 parent_stream_session_id 的来源
@@ -105,8 +109,6 @@ export function buildDispatchMessage(opts: {
   fromAssignmentId: string;
   toAssignmentId: string;
   deadlineMs?: number;
-  /** v1.4：传给子 agent 的工具调用预算（-1=无限，0=禁用，N=上限） */
-  toolBudget?: number;
   /** PM 自身流 id（子消息 parentStreamSessionId 的来源） */
   toolStreamSessionId?: string;
   /** 子 agent 自身流 id（PM 在 dispatch tool_call chunk 预生成；routeDispatch 用作 task.streamSessionId） */
@@ -120,7 +122,6 @@ export function buildDispatchMessage(opts: {
       dispatch_from: opts.fromAssignmentId,
       dispatch_to: opts.toAssignmentId,
       deadline_ms: opts.deadlineMs,
-      tool_budget: opts.toolBudget,
       tool_stream_session_id: opts.toolStreamSessionId,
       sub_stream_session_id: opts.subStreamSessionId,
     },

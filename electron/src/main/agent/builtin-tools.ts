@@ -133,7 +133,6 @@ export function getOrchestrationToolDefs(subAgents: SubAgentRef[]): LLMToolDef[]
         type: 'object',
         properties: {
           task: { type: 'string', description: '分配给该子 agent 的任务描述' },
-          toolBudget: { type: 'number', description: '该子任务的工具调用预算（可选）' },
         },
         required: ['task'],
       },

@@ -108,7 +108,7 @@ describe('executeDispatch 会话边界（严重 bug 回归锁）', () => {
   it('快速会话（单成员，仅自己）→ 拒绝 dispatch，不发事件', async () => {
     const sessionId = seedSession([{ instanceId: 'inst-pm', isLeader: true }]);
     const controller = new AbortController();
-    const p = executeDispatch('ui', '任务', makeConfig(), undefined, 'ss-sub', 'ss-pm', sessionId, controller.signal).catch(() => null);
+    const p = executeDispatch('ui', '任务', makeConfig(), 'ss-sub', 'ss-pm', sessionId, controller.signal).catch(() => null);
     controller.abort();
     await p;
 
@@ -121,7 +121,7 @@ describe('executeDispatch 会话边界（严重 bug 回归锁）', () => {
       { instanceId: 'inst-sub' },
     ]);
     const controller = new AbortController();
-    const p = executeDispatch('ui', '任务', makeConfig(), undefined, 'ss-sub', 'ss-pm', sessionId, controller.signal).catch(() => null);
+    const p = executeDispatch('ui', '任务', makeConfig(), 'ss-sub', 'ss-pm', sessionId, controller.signal).catch(() => null);
     controller.abort();
     await p;
 
@@ -135,7 +135,7 @@ describe('executeDispatch 会话边界（严重 bug 回归锁）', () => {
       { instanceId: 'inst-sub' },
     ]);
     const controller = new AbortController();
-    const p = executeDispatch('ui', '任务', makeConfig(), undefined, 'ss-sub', 'ss-pm', sessionId, controller.signal).catch(() => null);
+    const p = executeDispatch('ui', '任务', makeConfig(), 'ss-sub', 'ss-pm', sessionId, controller.signal).catch(() => null);
     controller.abort();
     await p;
 
@@ -150,7 +150,7 @@ describe('executeDispatch 会话边界（严重 bug 回归锁）', () => {
     ]);
     seedSession([{ instanceId: 'inst-sub' }]);
     const controller = new AbortController();
-    const p = executeDispatch('ui', '任务', makeConfig(), undefined, 'ss-sub', 'ss-pm', sessionId, controller.signal).catch(() => null);
+    const p = executeDispatch('ui', '任务', makeConfig(), 'ss-sub', 'ss-pm', sessionId, controller.signal).catch(() => null);
     controller.abort();
     await p;
 
@@ -159,7 +159,7 @@ describe('executeDispatch 会话边界（严重 bug 回归锁）', () => {
 
   it('会话不存在（executionSessionId 无效）→ 拒绝', async () => {
     const controller = new AbortController();
-    const p = executeDispatch('ui', '任务', makeConfig(), undefined, 'ss-sub', 'ss-pm', 'sess-ghost', controller.signal).catch(() => null);
+    const p = executeDispatch('ui', '任务', makeConfig(), 'ss-sub', 'ss-pm', 'sess-ghost', controller.signal).catch(() => null);
     controller.abort();
     await p;
 

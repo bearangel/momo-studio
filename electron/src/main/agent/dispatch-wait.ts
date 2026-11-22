@@ -266,7 +266,6 @@ function assertSessionDispatchAllowed(
 
 /** dispatchOnce 选项：同步 executeDispatch / 异步 executeDispatchBg（T4）共用的派发参数 */
 interface DispatchOnceOpts {
-  toolBudget?: number;
   /** 子 agent 自身流 id（写入 dispatch 消息 sub_stream_session_id，P0-7） */
   subStreamSessionId?: string;
   /** PM 自身流 id（写入 tool_stream_session_id，子行 parentStreamSessionId 来源） */
@@ -301,16 +300,16 @@ function dispatchOnce(
   assertSessionDispatchAllowed(opts.executionSessionId, config, sub.assignmentId);
 
   if (opts.traceLabel !== undefined) {
-    trace(opts.traceLabel, { target: subSlug, task: `${task.length}字`, budget: opts.toolBudget });
+    trace(opts.traceLabel, { target: subSlug, task: `${task.length}字` });
   }
 
-  // v2（Task 10）：from/to 均为 assignmentId——RouterService 直接以此定位 runner
+  // v2（Task 10）：from/to 均为 assignmentId——RouterService 直接以此定位 runner。
+  // 子任务预算不在此写入（2026-11-22 起一律跟随用户预设，见 buildDispatchMessage）。
   const dispatch = buildDispatchMessage({
     body: task,
     fromAssignmentId: config.agentAssignmentId,
     toAssignmentId: sub.assignmentId,
     deadlineMs: DISPATCH_TOTAL_TIMEOUT_MS,
-    toolBudget: opts.toolBudget,
     toolStreamSessionId: opts.pmStreamSessionId,
     subStreamSessionId: opts.subStreamSessionId,
   });
@@ -401,7 +400,6 @@ export async function executeDispatch(
   subSlug: string,
   task: string,
   config: RuntimeConfig,
-  toolBudget?: number,
   /**
    * 子 agent 自身流 id（PM 在 dispatch tool_call chunk 预生成的 subStreamSessionId）。
    * 写入 dispatch 消息 sub_stream_session_id——routeDispatch 用它作子 task 的
@@ -427,7 +425,6 @@ export async function executeDispatch(
   // resultPromise 在 return 前必已赋值
   let resultPromise!: Promise<{ body: string; toolCallsUsed: number }>;
   dispatchOnce(subSlug, task, config, {
-    toolBudget,
     subStreamSessionId,
     pmStreamSessionId,
     executionSessionId,
@@ -767,7 +764,6 @@ export async function executeDispatchBg(
   subSlug: string,
   task: string,
   config: RuntimeConfig,
-  toolBudget?: number,
   subStreamSessionId?: string,
   pmStreamSessionId?: string,
   executionSessionId?: string,
@@ -779,7 +775,6 @@ export async function executeDispatchBg(
     throw new Error(`在途后台任务已达上限（${BG_HANDLE_LIMIT}）：${listing}——请先 gather 或 cancel`);
   }
   const { taskId } = dispatchOnce(subSlug, task, config, {
-    toolBudget,
     subStreamSessionId,
     pmStreamSessionId,
     executionSessionId,

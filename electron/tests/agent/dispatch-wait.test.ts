@@ -93,7 +93,7 @@ describe('executeDispatch 会话路由（P0-8）', () => {
 
   it('dispatch 事件发往当前执行会话（executionSessionId），而非 config.teamSessionId', async () => {
     const controller = new AbortController();
-    const p = executeDispatch('ui', '任务', makeConfig(), undefined, 'ss-sub', 'ss-pm', sessChatId, controller.signal).catch(() => null);
+    const p = executeDispatch('ui', '任务', makeConfig(), 'ss-sub', 'ss-pm', sessChatId, controller.signal).catch(() => null);
     controller.abort();
     await p;
 
@@ -108,7 +108,7 @@ describe('executeDispatch 会话路由（P0-8）', () => {
 
   it('abort_dispatch 事件同样发往当前执行会话', async () => {
     const controller = new AbortController();
-    const p = executeDispatch('ui', '任务', makeConfig(), undefined, 'ss-sub', 'ss-pm', sessChatId, controller.signal).catch(() => null);
+    const p = executeDispatch('ui', '任务', makeConfig(), 'ss-sub', 'ss-pm', sessChatId, controller.signal).catch(() => null);
     controller.abort();
     await p;
 
@@ -124,7 +124,7 @@ describe('executeDispatch 会话路由（P0-8）', () => {
       subAgents: [{ slug: 'worker', assignmentId: 'inst-worker', description: '执行者' }],
     });
 
-    const p = executeDispatch('worker', '干活', config, 5, 'ss-sub', 'ss-pm', sessChatId, controller.signal);
+    const p = executeDispatch('worker', '干活', config, 'ss-sub', 'ss-pm', sessChatId, controller.signal);
 
     // 从 sentEvents 取 dispatch 的 task_id
     const dispatchEvt = sentEvents.find((e) => e.eventType === 'io.momo-studio.dispatch');

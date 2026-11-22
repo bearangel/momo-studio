@@ -297,7 +297,7 @@ describe('pendingReplies 命中优先（既有同步 dispatch 不进 bg 分支�
   });
 
   it('既有 pendingReplies 注册 + reply → 正常 resolve，bgHandles 无副作用', async () => {
-    const p = executeDispatch('ui', '任务', makeConfig(), undefined, 'ss-sub', 'ss-pm', sessChatId);
+    const p = executeDispatch('ui', '任务', makeConfig(), 'ss-sub', 'ss-pm', sessChatId);
     const dispatchEvt = sentEvents.find((e) => e.eventType === 'io.momo-studio.dispatch');
     expect(dispatchEvt).toBeDefined();
     const taskId = dispatchEvt?.content.task_id;
@@ -363,7 +363,7 @@ describe('executeDispatchBg 异步派发执行体', () => {
   });
 
   it('派发即返：注册 in_flight 句柄、不注册 pendingReplies、事件发往当前执行会话', async () => {
-    const r = await executeDispatchBg('ui', '后台任务', makeConfig(), 5, 'ss-sub', 'ss-pm', sessChatId);
+    const r = await executeDispatchBg('ui', '后台任务', makeConfig(), 'ss-sub', 'ss-pm', sessChatId);
 
     const dispatchEvt = sentEvents.find((e) => e.eventType === 'io.momo-studio.dispatch');
     expect(dispatchEvt).toBeDefined();
@@ -373,7 +373,8 @@ describe('executeDispatchBg 异步派发执行体', () => {
     expect(dispatchEvt?.sender).toBe('agent-pm-01');
     expect(dispatchEvt?.content.dispatch_to).toBe('inst-sub');
     expect(dispatchEvt?.content.body).toBe('后台任务');
-    expect(dispatchEvt?.content.tool_budget).toBe(5);
+    // 2026-11-22 起不再写入 tool_budget（子任务预算跟随用户预设）
+    expect(dispatchEvt?.content.tool_budget).toBeUndefined();
     expect(dispatchEvt?.content.sub_stream_session_id).toBe('ss-sub');
     expect(dispatchEvt?.content.tool_stream_session_id).toBe('ss-pm');
 
@@ -394,7 +395,7 @@ describe('executeDispatchBg 异步派发执行体', () => {
 
   it('会话边界失败 → 抛错、句柄不建、不发事件', async () => {
     await expect(
-      executeDispatchBg('ui', '任务', makeConfig(), undefined, 'ss-sub', 'ss-pm', 'sess-不存在的会话'),
+      executeDispatchBg('ui', '任务', makeConfig(), 'ss-sub', 'ss-pm', 'sess-不存在的会话'),
     ).rejects.toThrow('当前会话不支持委派');
     expect(listInFlightBg()).toEqual([]);
     expect(sentEvents.filter((e) => e.eventType === 'io.momo-studio.dispatch')).toHaveLength(0);
@@ -406,7 +407,7 @@ describe('executeDispatchBg 异步派发执行体', () => {
     }
     let err: unknown;
     try {
-      await executeDispatchBg('ui', '第 9 个任务', makeConfig(), undefined, 'ss-sub', 'ss-pm', sessChatId);
+      await executeDispatchBg('ui', '第 9 个任务', makeConfig(), 'ss-sub', 'ss-pm', sessChatId);
     } catch (e) {
       err = e;
     }
@@ -422,7 +423,7 @@ describe('executeDispatchBg 异步派发执行体', () => {
   });
 
   it('迟到缓存：bg 派发 → reply(done) → gather 立即命中（不挂起）', async () => {
-    const { taskId } = await executeDispatchBg('ui', '迟到任务', makeConfig(), undefined, 'ss-sub', 'ss-pm', sessChatId);
+    const { taskId } = await executeDispatchBg('ui', '迟到任务', makeConfig(), 'ss-sub', 'ss-pm', sessChatId);
     handleTaskReply({ task_id: taskId, status: 'completed', body: '迟到结果', tool_calls_used: 4 });
     const r = await executeGather([taskId], 'all', 30000);
     // F2：outcome 随快照透传（回链 chip 终态的判别键）

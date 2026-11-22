@@ -262,7 +262,6 @@ describe('doExecuteTool 编排工具路由（5 执行体接线）', () => {
       config,
       undefined,
       undefined,
-      undefined,
       'ss-pm',
       'sess-exec',
     );
@@ -280,11 +279,11 @@ describe('doExecuteTool 编排工具路由（5 执行体接线）', () => {
 
   it('dispatch_bg:<slug> → executeDispatchBg + 预生成 subStreamSessionId 非空 + isDispatch chip 照 execDispatchCall 形态', async () => {
     const config = makeMainConfig();
+    // arguments 携带 toolBudget 残值（模拟 LLM 幻觉实参）——断言不再透传执行体
     const out = await doExecuteTool(
       { id: 'cb-1', name: 'dispatch_bg:researcher', arguments: { task: '后台任务', toolBudget: 3 } },
       makeRoutingCtx(),
       config,
-      undefined,
       undefined,
       undefined,
       'ss-pm',
@@ -296,19 +295,20 @@ describe('doExecuteTool 编排工具路由（5 执行体接线）', () => {
     expect(args[0]).toBe('researcher');
     expect(args[1]).toBe('后台任务');
     expect(args[2]).toBe(config);
-    expect(args[3]).toBe(3);
+    // toolBudget 残值不再透传（2026-11-22 起子任务预算跟随用户预设）
+    expect(args[3]).not.toBe(3);
     // T4 硬性：subStreamSessionId 预生成非空（句柄存它——dispatch_cancel 级联依赖）
-    expect(typeof args[4]).toBe('string');
-    expect((args[4] as string).length).toBeGreaterThan(0);
-    expect(args[5]).toBe('ss-pm');
-    expect(args[6]).toBe('sess-exec');
+    expect(typeof args[3]).toBe('string');
+    expect((args[3] as string).length).toBeGreaterThan(0);
+    expect(args[4]).toBe('ss-pm');
+    expect(args[5]).toBe('sess-exec');
     // chip：与 execDispatchCall 同形（isDispatch + subStreamSessionId + 子 agent 展示名）
     const chips = sentChunks.filter(
       (c) => (c as { type?: string }).type === 'tool_call',
     ) as Extract<StreamChunk, { type: 'tool_call' }>[];
     expect(chips).toHaveLength(1);
     expect(chips[0]!.isDispatch).toBe(true);
-    expect(chips[0]!.subStreamSessionId).toBe(args[4]);
+    expect(chips[0]!.subStreamSessionId).toBe(args[3]);
     expect(chips[0]!.subAgentName).toBe('研究员');
     expect(chips[0]!.subAgentAvatar).toBe('🤖');
     expect(chips[0]!.callId).toBe('cb-1');
@@ -322,7 +322,6 @@ describe('doExecuteTool 编排工具路由（5 执行体接线）', () => {
       call('dispatch_gather', { handles: ['h1', 'h2'], mode: 'any', timeoutMs: 5000 }),
       makeRoutingCtx(controller.signal),
       makeMainConfig(),
-      undefined,
       undefined,
       undefined,
       'ss-pm',
@@ -340,7 +339,6 @@ describe('doExecuteTool 编排工具路由（5 执行体接线）', () => {
       makeMainConfig(),
       undefined,
       undefined,
-      undefined,
       'ss-pm',
       'sess-exec',
     );
@@ -354,7 +352,6 @@ describe('doExecuteTool 编排工具路由（5 执行体接线）', () => {
       call('dispatch_cancel', { handle: 'h1' }),
       makeRoutingCtx(),
       config,
-      undefined,
       undefined,
       undefined,
       'ss-pm',
@@ -438,7 +435,6 @@ describe('doExecuteTool F2 状态回链（bg 委派终态经 patch 事件回写 
       makeMainConfig(),
       undefined,
       undefined,
-      undefined,
       'ss-pm',
       'sess-exec',
     );
@@ -449,7 +445,6 @@ describe('doExecuteTool F2 状态回链（bg 委派终态经 patch 事件回写 
       { id: `g-${handles.join('-')}`, name: 'dispatch_gather', arguments: { handles, mode: 'all' } },
       makeRoutingCtx(),
       makeMainConfig(),
-      undefined,
       undefined,
       undefined,
       'ss-pm',
@@ -514,7 +509,6 @@ describe('doExecuteTool F2 状态回链（bg 委派终态经 patch 事件回写 
         makeMainConfig(),
         undefined,
         undefined,
-        undefined,
         'ss-pm',
         'sess-exec',
       ),
@@ -532,7 +526,6 @@ describe('doExecuteTool F2 状态回链（bg 委派终态经 patch 事件回写 
       { id: 'cancel-f', name: 'dispatch_cancel', arguments: { handle: 'bg-link-f' } },
       makeRoutingCtx(),
       makeMainConfig(),
-      undefined,
       undefined,
       undefined,
       'ss-pm',
@@ -577,7 +570,7 @@ describe('getOrchestrationToolDefs 工具面（spec §5）', () => {
     ]);
   });
 
-  it('schema 形状：followup {taskId, question} 必填 / bg {task 必填, toolBudget 可选} / gather {handles, mode enum, timeoutMs}', () => {
+  it('schema 形状：followup {taskId, question} 必填 / bg 仅 {task}（toolBudget 已拆除——预算跟随用户预设）/ gather {handles, mode enum, timeoutMs}', () => {
     const byName = new Map(getOrchestrationToolDefs(subs).map((d) => [d.name, d]));
     const fu = byName.get('dispatch_followup')!;
     const fuSchema = fu.inputSchema as { properties: Record<string, unknown>; required?: string[] };
@@ -586,7 +579,7 @@ describe('getOrchestrationToolDefs 工具面（spec §5）', () => {
 
     const bg = byName.get('dispatch_bg:researcher')!;
     const bgSchema = bg.inputSchema as { properties: Record<string, unknown>; required?: string[] };
-    expect(Object.keys(bgSchema.properties).sort()).toEqual(['task', 'toolBudget']);
+    expect(Object.keys(bgSchema.properties).sort()).toEqual(['task']);
     expect(bgSchema.required).toEqual(['task']);
 
     const ga = byName.get('dispatch_gather')!;

@@ -308,7 +308,7 @@ describe('followup 端到端（dispatch 派发 → 回复落库 → followup 续
     const cfg = makeConfig();
 
     // ── 首轮 dispatch：真 executeDispatch → 真桥 → 真路由 → 子 agent 收到任务 ──
-    const p1 = executeDispatch('ui', '首轮任务', cfg, 1, 'ss-r1', 'ss-pm-r1', sessChatId);
+    const p1 = executeDispatch('ui', '首轮任务', cfg, 'ss-r1', 'ss-pm-r1', sessChatId);
     await waitForCapture(1);
     const cfg1 = capturedConfigs[0]!;
     // 首轮 TaskConfig：taskId 即链 ID（buildDispatchMessage 生成）+ dispatchContext
@@ -404,9 +404,9 @@ describe('bg 三连派 → reply ×3 → gather all 全中', () => {
   it('三个 executeDispatchBg 各经真路由链派达子 agent → 三条 reply 翻转句柄 → gather all 一次收齐', async () => {
     const cfg = makeConfig();
 
-    const b1 = await executeDispatchBg('ui', '后台任务一', cfg, 2, 'ss-bg-1', 'ss-pm-bg', sessChatId);
-    const b2 = await executeDispatchBg('ui', '后台任务二', cfg, 2, 'ss-bg-2', 'ss-pm-bg', sessChatId);
-    const b3 = await executeDispatchBg('ui', '后台任务三', cfg, 2, 'ss-bg-3', 'ss-pm-bg', sessChatId);
+    const b1 = await executeDispatchBg('ui', '后台任务一', cfg, 'ss-bg-1', 'ss-pm-bg', sessChatId);
+    const b2 = await executeDispatchBg('ui', '后台任务二', cfg, 'ss-bg-2', 'ss-pm-bg', sessChatId);
+    const b3 = await executeDispatchBg('ui', '后台任务三', cfg, 'ss-bg-3', 'ss-pm-bg', sessChatId);
     // 三个句柄各自独立（taskId 即 dispatch 事件 task_id，不另造 ID 空间）
     expect(new Set([b1.taskId, b2.taskId, b3.taskId]).size).toBe(3);
 
@@ -446,7 +446,7 @@ describe('bg → gather(any, 短超时) pending → 迟到 reply → 二次 gath
   it('超时返回 pending 非错误（句柄保留）→ 迟到 reply 翻转 → 二次 gather 同步收割缓存结果', async () => {
     const cfg = makeConfig();
 
-    const { taskId } = await executeDispatchBg('ui', '慢任务', cfg, undefined, 'ss-slow', 'ss-pm-slow', sessChatId);
+    const { taskId } = await executeDispatchBg('ui', '慢任务', cfg, 'ss-slow', 'ss-pm-slow', sessChatId);
     await waitForCapture(1);
     expect(capturedConfigs[0]?.taskId).toBe(taskId);
     expect(capturedConfigs[0]?.body).toBe('慢任务');
@@ -513,7 +513,7 @@ describe('forcedExit 补投幂等：同步消费链零重投零唤醒，后台�
 
     // ── 链 A：同步消费——executeDispatch → 子终态 → 双路 settle（resolve 分支
     //    自动经真 process.send → 桥 → applyRegistryAck → markConsumed）──
-    const pA = executeDispatch('ui', '同步任务A', cfg, 1, 'ss-a', 'ss-pm-a', sessChatId);
+    const pA = executeDispatch('ui', '同步任务A', cfg, 'ss-a', 'ss-pm-a', sessChatId);
     await waitForCapture(1);
     const chainA = capturedConfigs[0]!.taskId;
     if (typeof chainA !== 'string') throw new Error('链 A TaskConfig 缺 taskId——派发链未闭合');
@@ -531,7 +531,7 @@ describe('forcedExit 补投幂等：同步消费链零重投零唤醒，后台�
     // ── 链 B：后台派发 + 子终态直达桥（生产路径：子 runtime 子进程 →
     //    handleChildMessage → routeTaskReply settle）——PM 已 idle 不调
     //    handleTaskReply，bg 句柄无人收割 → 零 ack，链停在 done/未投递/未消费 ──
-    const bg = await executeDispatchBg('ui', '后台任务B', cfg, undefined, 'ss-b', 'ss-pm-b', sessChatId);
+    const bg = await executeDispatchBg('ui', '后台任务B', cfg, 'ss-b', 'ss-pm-b', sessChatId);
     await waitForCapture(2);
     expect(capturedConfigs[1]?.taskId).toBe(bg.taskId);
     process.send?.({

@@ -539,8 +539,9 @@ export class RouterService {
 
   /**
    * PM dispatch event → sub-agent 的 dispatch ephemeral task。
-   * 把 dispatch content 的 dispatch_from / task_id / tool_budget / tool_stream_session_id
+   * 把 dispatch content 的 dispatch_from / task_id / tool_stream_session_id
    * 组装成 dispatchContext 注入 executeTask，子进程 runtime-entry 据此跑 handleDispatch 流程。
+   * （tool_budget 不再透传——2026-11-22 起子任务预算跟随用户预设，历史残值无效。）
    *
    * 目标 assignment 解析优先级（v2 Task 10：dispatch_to 值即 assignmentId，无需反查）：
    *   1. directAssignmentId（调用方已解析的直接目标）
@@ -723,7 +724,6 @@ export class RouterService {
       dispatchContext: {
         fromAssignmentId: dispatchFrom,
         task_id: taskId,
-        ...(typeof content.tool_budget === 'number' ? { tool_budget: content.tool_budget } : {}),
         ...(typeof content.tool_stream_session_id === 'string'
           ? { tool_stream_session_id: content.tool_stream_session_id }
           : {}),

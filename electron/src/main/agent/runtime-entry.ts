@@ -1382,8 +1382,6 @@ export async function runChatLoop(
    */
   const execDispatchCall = (
     tc: LLMToolCall,
-    /** 段级均分 sub-budget（D3）：段前预算 - 段长；-1 = 无限 */
-    subBudget: number,
     /** 本成员独立的回执计数（§6.3 禁止跨成员共享对象，预算追扣据此） */
     dispatchInfo: { toolCallsUsed: number },
   ): Promise<string> => {
@@ -1408,7 +1406,7 @@ export async function runChatLoop(
     // 2026-11-19 abort-tool-inflight：race 兜底——dispatch 成员的子任务链可能
     // 卡在任何环节（sub agent 工具不监听 signal 同款病理），signal 触发即 reject
     return raceToolWithAbort(
-      executeTool(tc, ctx, config, subBudget, dispatchInfo, subStreamSessionId, streamSessionId, roomId),
+      executeTool(tc, ctx, config, dispatchInfo, subStreamSessionId, streamSessionId, roomId),
       abortController.signal,
     )
       .then((result) => {
@@ -1992,20 +1990,15 @@ export async function runChatLoop(
         }
 
         const seg = toolCalls.slice(ti, segEnd);
-        const budgetBeforeSegment = budgetRemaining;
-        // 段开始一次性预扣 K（spec §5.2）
+        // 段开始一次性预扣 K（spec §5.2）；回执追扣见下方 dispatchInfos 段
         if (budgetRemaining !== Infinity) {
           budgetRemaining -= seg.length;
         }
-        // D3 均分：并发无法预知各成员消耗，sub-budget 统一 = 段前预算 - 段长
-        // （串行为先到先得；段长 1 时与串行公式 budgetRemaining - 1 逐位一致）
-        const subBudget =
-          budgetBeforeSegment === Infinity ? -1 : Math.max(0, budgetBeforeSegment - seg.length);
         const dispatchInfos = seg.map(() => ({ toolCallsUsed: 0 }));
 
         // 并发执行（§4.1）：execDispatchCall 同步段先发全部 K 个 tool_call chip，再各自等回执
         const settled = await Promise.allSettled(
-          seg.map((member, idx) => execDispatchCall(member, subBudget, dispatchInfos[idx]!)),
+          seg.map((member, idx) => execDispatchCall(member, dispatchInfos[idx]!)),
         );
 
         // 中断（§6.1）：任一成员 AbortError / 信号已触发 → 统一中断退出，不回填 tool result
@@ -2067,7 +2060,7 @@ export async function runChatLoop(
         // 2026-11-19 abort-tool-inflight：race 兜底——不依赖工具自身监听
         // signal（grep 等未接 signal 的工具在 abort 后照跑到自然返回）
         result = await raceToolWithAbort(
-          executeTool(tc, ctx, config, undefined, undefined, undefined, streamSessionId, roomId),
+          executeTool(tc, ctx, config, undefined, undefined, streamSessionId, roomId),
           abortController.signal,
         );
         pendingToolResults.delete(tc.id);
@@ -2372,19 +2365,16 @@ export async function runTaskChatLoop(
   //    - chainTaskId：dispatchContext 设置时织入链 ID（Task 5 链路打标——start chunk 据此
   //      把 dispatch 链 ID 落到该流全部消息行的 task_id；与 currentTaskId 语义分立，见
   //      runtime-config 字段注释）
-  //    - maxToolCalls：dispatchContext.tool_budget 优先（PM 分配的子任务预算），
-  //      其次 cfg.maxToolCalls（主进程按 executionSessionId 解析的会话/全局预算，
-  //      v2.2 接线），均缺省时沿用 config（AGENT_CONFIG 默认）
+  //    - maxToolCalls：一律 cfg.maxToolCalls（主进程按 executionSessionId 解析的
+  //      会话/全局预算，v2.2 接线；2026-11-22 起子任务预算跟随用户预设，不再被
+  //      dispatchContext.tool_budget 覆盖——该字段废弃仅兼容），缺省时沿用
+  //      config（AGENT_CONFIG 默认）
   const taskConfig: RuntimeConfig = {
     ...config,
     ...(taskId ? { currentTaskId: taskId } : {}),
     ...(hostTaskId ? { hostTaskId } : {}),
     ...(dispatchContext ? { chainTaskId: dispatchContext.task_id } : {}),
-    ...(dispatchContext?.tool_budget !== undefined
-      ? { maxToolCalls: dispatchContext.tool_budget }
-      : cfg.maxToolCalls !== undefined
-        ? { maxToolCalls: cfg.maxToolCalls }
-        : {}),
+    ...(cfg.maxToolCalls !== undefined ? { maxToolCalls: cfg.maxToolCalls } : {}),
     // 多模态能力每消息覆盖（2026-09-26 P0）：主进程现解析值压过 AGENT_CONFIG
     // 快照——用户改「视觉输入」开关/模型目录后下一条消息即生效（v2.2 教义）
     ...(cfg.vision !== undefined ? { vision: cfg.vision } : {}),
@@ -2540,7 +2530,6 @@ async function executeTool(
   call: LLMToolCall,
   ctx: RuntimeContext,
   config: RuntimeConfig,
-  toolBudget?: number,
   dispatchInfo?: { toolCallsUsed: number },
   /** dispatch 工具的子 agent 流 id（PM 预生成） */
   toolStreamSessionId?: string,
@@ -2559,7 +2548,7 @@ async function executeTool(
   };
   trace(`→ 工具: ${call.name}`, { input: `${JSON.stringify(call.arguments).length}字` });
   try {
-    output = await doExecuteTool(call, ctx, config, toolBudget, dispatchInfo, toolStreamSessionId, pmStreamSessionId, executionSessionId, decisionSink);
+    output = await doExecuteTool(call, ctx, config, dispatchInfo, toolStreamSessionId, pmStreamSessionId, executionSessionId, decisionSink);
     trace(`← 工具: ${call.name}`, { ms: Date.now() - startTime, ok: '✓' });
     return output;
   } catch (err) {
@@ -2611,7 +2600,6 @@ export async function doExecuteTool(
   call: LLMToolCall,
   ctx: RuntimeContext,
   config: RuntimeConfig,
-  toolBudget?: number,
   dispatchInfo?: { toolCallsUsed: number },
   toolStreamSessionId?: string,
   pmStreamSessionId?: string,
@@ -2716,7 +2704,7 @@ export async function doExecuteTool(
     const subSlug = name.slice('dispatch:'.length);
     const task = argToString(call.arguments.task, 'task');
     // v1.5.1：传 abortSignal，PM 在 await dispatch 时也能响应停止按钮
-    const dispatchResult = await executeDispatch(subSlug, task, config, toolBudget, toolStreamSessionId, pmStreamSessionId, executionSessionId, ctx.abortSignal);
+    const dispatchResult = await executeDispatch(subSlug, task, config, toolStreamSessionId, pmStreamSessionId, executionSessionId, ctx.abortSignal);
     if (dispatchInfo) dispatchInfo.toolCallsUsed = dispatchResult.toolCallsUsed;
     return dispatchResult.body;
   }
@@ -2735,8 +2723,8 @@ export async function doExecuteTool(
   if (name.startsWith('dispatch_bg:')) {
     const subSlug = name.slice('dispatch_bg:'.length);
     const task = argToString(call.arguments.task, 'task');
-    const bgBudget =
-      typeof call.arguments.toolBudget === 'number' ? call.arguments.toolBudget : undefined;
+    // 子任务预算不接受 LLM 实参（2026-11-22 起 schema 已删 toolBudget，残值忽略
+    // ——预算一律跟随用户预设解析链，纵深防御见 runTaskChatLoop）
     // T4 硬性：预生成 subStreamSessionId 透传（句柄存它——dispatch_cancel 级联
     // abort 的定位键）；chip 照 execDispatchCall 形态发（模块级 sender + isDispatch
     // + 子 agent 展示名，streamSessionId = PM 当前流 id），renderer DispatchChip
@@ -2760,7 +2748,6 @@ export async function doExecuteTool(
         subSlug,
         task,
         config,
-        bgBudget,
         subStreamSessionId,
         pmStreamSessionId,
         executionSessionId,
