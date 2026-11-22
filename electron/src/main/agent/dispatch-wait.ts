@@ -11,6 +11,9 @@
 //   → resolve/reject pending promise。
 //
 // 渐进式超时：3 分钟 → 6 分钟两阶段；收到 in_progress 回执重置当前阶段。
+// 周期语境（C1 Task 2，spec §5.1）：会话经主进程 cycle-context 通知入周期后，
+// 同步 dispatch 等待不武装 stage 超时（持续到 settle / 周期事件）；非周期
+// 语境（无锚点 / dispatch_bg）渐进超时原样。
 //
 // v2.8.0 Orchestration：新增 bg 句柄表（dispatch_bg 派发 / dispatch_gather 收割
 // 的内存态，spec 2026-09-12 orchestration-primitives §4）——handleTaskReply
@@ -60,6 +63,12 @@ interface PendingReply {
   stage: number;
   subSlug: string;
   /**
+   * 周期语境（C1 Task 2，spec §5.1）：携带本字段的等待不武装渐进式 stage
+   * 超时——等待持续到 settle / 周期事件（cycle-inject / abort，Task 3/5 交付）。
+   * 非周期语境（dispatch_bg、无锚点会话）保持 3/6min 渐进超时零变化。
+   */
+  cycleCtx?: { cycleNo: number };
+  /**
    * minor-10：移除 abort 监听器的清理函数（保存在 entry 上便于 settle
    * 路径调用）——reply 到达 / 超时 reject / 自身 onAbort 时应移除
    * 外部 abortSignal 的 listener，防止信号到来时调用已经 settle 的
@@ -77,6 +86,58 @@ interface PendingReply {
 
 /** pending dispatch 回执：task_id → 等待中的 Promise（主 agent 发出 dispatch 后注册） */
 const pendingReplies = new Map<string, PendingReply>();
+
+// === 周期语境（C1 Task 2，spec §5.1）：会话 → cycleNo 子进程内存表 ===
+
+/**
+ * 周期语境会话表：主进程锚点通知（routeDispatch 落锚点后经 cycle-context IPC
+ * 下发）维护。后续该会话的 executeDispatch 注册即携带 cycleCtx（stage 超时
+ * 不武装）；进程级生命周期与 pendingReplies 一致（runtime 子进程退出即失效，
+ * 周期闭合清理由 Task 5 endCycle 交付）。
+ */
+const cycleSessions = new Map<string, number>();
+
+/**
+ * 应用周期语境（cycle-context IPC 消费）：
+ *  1) 记录会话 → cycleNo（幂等——重复通知同值 no-op）
+ *  2) 该会话已注册且尚未携带 cycleCtx 的 pending 立即 disarm——首批判的注册
+ *     先于主进程锚点落库（注册→发送→routeDispatch 落锚点→通知回程的时序），
+ *     通知到达时扫描补挂，覆盖同批并行成员
+ */
+export function applyCycleContext(sessionId: string, cycleNo: number): void {
+  cycleSessions.set(sessionId, cycleNo);
+  for (const pending of pendingReplies.values()) {
+    if (pending.ackSessionId === sessionId && pending.cycleCtx === undefined) {
+      pending.cycleCtx = { cycleNo };
+      clearTimeout(pending.timer);
+    }
+  }
+}
+
+/** 查询会话当前周期语境（doExecuteTool 派发分支消费——无周期返回 undefined） */
+export function sessionCycleCtx(sessionId: string | undefined): { cycleNo: number } | undefined {
+  if (!sessionId) return undefined;
+  const cycleNo = cycleSessions.get(sessionId);
+  return cycleNo === undefined ? undefined : { cycleNo };
+}
+
+/**
+ * 消费主进程下发的 cycle-context IPC 消息（AgentRunner.notifyCycleContext →
+ * child.send）：形状校验后转 applyCycleContext；非法载荷静默忽略不抛
+ * （宁少周期不可断会话——等待退回既有超时语义，绝不崩 runtime）。
+ */
+export function handleCycleContextIpc(msg: unknown): void {
+  if (typeof msg !== 'object' || msg === null) return;
+  const m = msg as { type?: string; sessionId?: unknown; cycleNo?: unknown };
+  if (m.type !== 'cycle-context') return;
+  if (typeof m.sessionId !== 'string' || typeof m.cycleNo !== 'number') return;
+  applyCycleContext(m.sessionId, m.cycleNo);
+}
+
+/** 测试用：清空周期语境会话表（用例隔离——与 __resetBgStateForTest 同批次调用） */
+export function __resetCycleStateForTest(): void {
+  cycleSessions.clear();
+}
 
 // === v2.8.0 Orchestration：bg 句柄表（异步 dispatch 族，spec §4.1） ===
 
@@ -344,6 +405,7 @@ function waitForTaskReply(
   executionSessionId: string | undefined,
   subStreamSessionId: string | undefined,
   signal?: AbortSignal,
+  cycleCtx?: { cycleNo: number },
 ): Promise<{ body: string; toolCallsUsed: number }> {
   return new Promise<{ body: string; toolCallsUsed: number }>((resolve, reject) => {
     pendingReplies.set(taskId, {
@@ -352,6 +414,7 @@ function waitForTaskReply(
       timer: setTimeout(() => {}, 0), // 占位，armDispatchTimer 会替换
       stage: 0,
       subSlug,
+      ...(cycleCtx !== undefined ? { cycleCtx } : {}),
       ackSessionId: executionSessionId ?? '',
       ackAgentUserId: config.agentUserId,
     });
@@ -425,6 +488,12 @@ export async function executeDispatch(
   signal?: AbortSignal,
   /** 泳道/看板短标题（P3 §6.2）——dispatch 工具 title? 实参透传 */
   title?: string,
+  /**
+   * 周期语境（C1 Task 2，spec §5.1）：携带时等待不武装渐进式 stage 超时——
+   * 由 doExecuteTool 按 sessionCycleCtx(executionSessionId) 解析透传
+   * （cycleNo 经主进程 cycle-context IPC 通知入子进程会话表）。
+   */
+  cycleCtx?: { cycleNo: number },
 ): Promise<{ body: string; toolCallsUsed: number }> {
   // dispatchOnce 恒调 onBuilt（本调用必给）——onBuilt 同步执行于发送前，
   // resultPromise 在 return 前必已赋值
@@ -443,6 +512,7 @@ export async function executeDispatch(
         executionSessionId,
         subStreamSessionId,
         signal,
+        cycleCtx,
       );
     },
   });
@@ -615,11 +685,15 @@ export function executeFollowup(
  * stage 0 → 等待 3 分钟 → 超时则进入 stage 1
  * stage 1 → 等待 6 分钟 → 超时则最终判失败
  * 收到 in_progress 时调用此函数重置当前阶段计时器。
+ *
+ * 周期语境（C1 Task 2，spec §5.1）：携带 cycleCtx 的等待不武装 stage 超时
+ * （等待持续到 settle / 周期事件）——in_progress 重挂路径同样短路。
  */
 function armDispatchTimer(taskId: string): void {
   const pending = pendingReplies.get(taskId);
   if (!pending) return;
   clearTimeout(pending.timer);
+  if (pending.cycleCtx !== undefined) return;
   const timeoutMs = DISPATCH_STAGE_TIMEOUTS_MS[pending.stage];
   if (timeoutMs === undefined) return;
     pending.timer = setTimeout(() => {

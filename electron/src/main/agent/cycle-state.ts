@@ -4,7 +4,8 @@
 // 周期 = messages 表原生承载，零新表零新列：
 //   - 锚点行：sender='system'、event_type='cycle_anchor'、taskId=NULL、
 //     body=JSON {cycleNo, taskIds, status:'open'|'closed'}
-//   - cycleNo 会话内从 1 递增（spec §4「周期号派生」），派生自既有锚点行数
+//   - cycleNo 会话内从 1 递增（spec §4「周期号派生」），派生自既有锚点
+//     body 的 MAX(cycleNo)+1（Task 2 修正——删除残缺行不回收号段）
 // 查询范式沿用 dispatch-wait 的 messages 会话键过滤（session_id + 精确列匹配）。
 //
 // 消费方（C1 各任务）：routeUserChat 周期开启判定（Task 1 接入）、派发时落锚点
@@ -77,7 +78,9 @@ function findAnchor(sessionId: string, cycleNo: number): AnchorHit | null {
 }
 
 /**
- * 落一条周期锚点行（状态 open）。cycleNo = 同会话既有锚点行数 + 1。
+ * 落一条周期锚点行（状态 open）。cycleNo = 同会话既有锚点 body 的
+ * MAX(cycleNo) + 1（C1 Task 2 修正：原 COUNT+1 在锚点行被删除后会复用
+ * 已占号——json_extract 读侧取最大值，删除残缺行不回收号段）。
  * 锚点行无 taskId（周期属会话维度，不挂任务链）；落库经 repo insertMessage。
  * @returns 新周期的 cycleNo
  */
@@ -85,11 +88,11 @@ export function insertCycleAnchor(sessionId: string, taskIds: string[]): number 
   const db = getDb();
   const { n } = db
     .prepare(
-      `SELECT COUNT(*) AS n FROM messages
+      `SELECT COALESCE(MAX(json_extract(body, '$.cycleNo')), 0) + 1 AS n FROM messages
        WHERE session_id = ? AND sender = 'system' AND event_type = 'cycle_anchor'`,
     )
     .get(sessionId) as { n: number };
-  const cycleNo = n + 1;
+  const cycleNo = n;
   insertMessage({
     sessionId,
     sender: 'system',
@@ -97,6 +100,25 @@ export function insertCycleAnchor(sessionId: string, taskIds: string[]): number 
     body: JSON.stringify({ cycleNo, taskIds, status: 'open' }),
   });
   return cycleNo;
+}
+
+/**
+ * 同周期追加链（C1 Task 2）：把新派发的链 id 追加进锚点行 taskIds。
+ * 幂等——taskId 已在集合 / 目标锚点行不存在（未知 cycleNo / 会话）→
+ * warn + no-op 不抛（锚点维护失败不阻断派发链路）。
+ */
+export function appendCycleTask(sessionId: string, cycleNo: number, taskId: string): void {
+  const hit = findAnchor(sessionId, cycleNo);
+  if (!hit) {
+    logger.warn('appendCycleTask 目标锚点行不存在，跳过', { sessionId, cycleNo, taskId });
+    return;
+  }
+  if (hit.body.taskIds.includes(taskId)) return;
+  updateMessageStatus(
+    hit.rowId,
+    'done',
+    JSON.stringify({ ...hit.body, taskIds: [...hit.body.taskIds, taskId] }),
+  );
 }
 
 /**

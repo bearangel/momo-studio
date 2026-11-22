@@ -92,6 +92,8 @@ import {
   executeStatus,
   executeCancel,
   handleTaskReplyIpc,
+  handleCycleContextIpc,
+  sessionCycleCtx,
   setDispatchTraceEnabled,
   getSessionDispatchScope,
 } from './dispatch-wait';
@@ -560,6 +562,11 @@ async function main(): Promise<void> {
       }
     } else if (m.type === 'task-reply') {
       handleTaskReplyIpc(msg);
+    } else if (m.type === 'cycle-context') {
+      // C1 Task 2：主进程锚点通知（routeDispatch 落锚点后经
+      // AgentRunner.notifyCycleContext 下发）——会话入周期语境表 + disarm
+      // 该会话已注册 pending 的 stage 计时器
+      handleCycleContextIpc(msg);
     } else if (m.type === 'browser-op:result') {
       handleBrowserOpResult(msg);
     } else if (m.type === 'net-trust-op:result') {
@@ -2738,7 +2745,18 @@ export async function doExecuteTool(
     // P3 §6.2：短标题可选实参（≤20 字）——缺省不携带（账本层截断简报兜底）
     const title = typeof call.arguments.title === 'string' ? call.arguments.title : undefined;
     // v1.5.1：传 abortSignal，PM 在 await dispatch 时也能响应停止按钮
-    const dispatchResult = await executeDispatch(subSlug, task, config, toolStreamSessionId, pmStreamSessionId, executionSessionId, ctx.abortSignal, title);
+    // 周期语境（C1 Task 2，spec §5.1）：会话已入周期表 → 等待不武装 stage 超时
+    const dispatchResult = await executeDispatch(
+      subSlug,
+      task,
+      config,
+      toolStreamSessionId,
+      pmStreamSessionId,
+      executionSessionId,
+      ctx.abortSignal,
+      title,
+      sessionCycleCtx(executionSessionId),
+    );
     if (dispatchInfo) dispatchInfo.toolCallsUsed = dispatchResult.toolCallsUsed;
     return dispatchResult.body;
   }

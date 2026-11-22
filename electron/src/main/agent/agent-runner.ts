@@ -1182,6 +1182,19 @@ export class AgentRunner {
   }
 
   /**
+   * 周期语境通知（C1 Task 2，spec §5.1）：主进程 routeDispatch 落周期锚点后
+   * 下发 {type:'cycle-context', sessionId, cycleNo}——子进程 runtime-entry 消费
+   * 入会话周期表并 disarm 该会话已注册 dispatch 等待的 stage 计时器（等待持续
+   * 到 settle / 周期事件）。照 notifyTaskReply 形态：转发给全部活跃子进程，
+   * 子进程按 sessionId 精确匹配，不命中仅忽略。
+   */
+  notifyCycleContext(sessionId: string, cycleNo: number): void {
+    for (const active of this.activeTasks.values()) {
+      this.safeSend(active.runtime.child, { type: 'cycle-context', sessionId, cycleNo }, 'cycle-context');
+    }
+  }
+
+  /**
    * 父→子发信护栏（2026-10-14 EPIPE 主进程崩溃修复）：中断级联/自然退出杀死
    * 子进程后，在途 task_reply / 广播 / abort 仍会路由到该 runner——child.send
    * 对已关闭的 IPC 通道同步抛 EPIPE，抛穿 IPC message handler（internal-event-

@@ -45,7 +45,7 @@ import type { DispatchAcceptanceEvent } from '../task/lifecycle-runs';
 import type { AgentRunner, TaskConfig } from './agent-runner';
 import type { TaskDispatcher } from '../task/dispatcher';
 import { registerLane, getLane } from './session-lane';
-import { hasOpenCycle } from './cycle-state';
+import { hasOpenCycle, insertCycleAnchor, appendCycleTask } from './cycle-state';
 import { getSession } from '../storage/sessions/repo';
 import { expandMessageContext } from '../im/context-expander';
 import { resolveVisionCapability } from './spawn-helpers';
@@ -193,6 +193,22 @@ function resolveSender(sender: string | undefined, sessionId: string): SenderLoo
     return row ? { outcome: 'ok', assignment: row.instance_id } : { outcome: 'reject' };
   } catch {
     return { outcome: 'degrade' };
+  }
+}
+
+/**
+ * 派发者是否为该会话的主 agent（leader）——C1 Task 2 周期锚点插入/追加的门
+ * （spec §4 周期由会话主 agent 开启）。DB 失败 / 非成员 / 非 leader → false
+ * （保守不落锚点——等待保持既有超时语义，宁少周期不可断会话）。
+ */
+function isSessionLeader(sessionId: string, assignmentId: string): boolean {
+  try {
+    const row = getDb()
+      .prepare('SELECT is_leader FROM session_members WHERE session_id = ? AND instance_id = ?')
+      .get(sessionId, assignmentId) as { is_leader: number } | undefined;
+    return row?.is_leader === 1;
+  } catch {
+    return false;
   }
 }
 
@@ -691,6 +707,35 @@ export class RouterService {
         );
       }
       return;
+    }
+
+    // C1 Task 2（spec §4/§5.1）：派发时周期锚点——会话无 open 锚点且派发者为
+    // 该会话主 agent（leader）→ 落新锚点行；同周期追加链 → taskIds 追加；
+    // followup 重派沿用原链 taskId（已在锚点集合），不落新锚点也不追加。
+    // 锚点建立/追加后通知 PM 子进程周期语境（其同步 dispatch 等待据此去 stage
+    // 超时）。维护失败只 warn——派发链路不受影响（宁少周期不可断会话）。
+    if (roomId !== '' && content.followup_round !== true && isSessionLeader(roomId, dispatchFrom)) {
+      try {
+        const probe = hasOpenCycle(roomId);
+        let cycleNo: number;
+        if (probe.open && probe.cycleNo !== undefined) {
+          appendCycleTask(roomId, probe.cycleNo, taskId);
+          cycleNo = probe.cycleNo;
+        } else {
+          cycleNo = insertCycleAnchor(roomId, [taskId]);
+        }
+        const pmRunner = this.opts.runners.get(dispatchFrom);
+        // typeof guard：测试/旧构造的结构子集 runner 无此方法（steer 同法）
+        if (pmRunner && typeof pmRunner.notifyCycleContext === 'function') {
+          pmRunner.notifyCycleContext(roomId, cycleNo);
+        }
+      } catch (err) {
+        logger.warn('周期锚点维护失败（派发链路不受影响）', {
+          sessionId: roomId,
+          taskId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
 
     // D4 账本投影（spec 2026-10-31-ledger-storage-package §3.2）：registry → tasks
