@@ -1,0 +1,310 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>对话周期模型 · 子 Agent 运行过程查看 — UX 预览稿</title>
+<style>
+  :root {
+    --ink: #1a2233; --ink-2: #4a5268; --ink-3: #7a8298;
+    --line: #dde2ec; --bg: #f0f2f7; --card: #ffffff;
+    --accent: #2b5fd9; --accent-soft: #eaf0fd; --accent-line: #b9c8ee;
+    --ok: #1e7a4a; --ok-bg: #eaf7f0; --ok-line: #bfe5d2;
+    --warn: #9a6b00; --warn-bg: #fdf6e3; --warn-line: #eedc9e;
+    --danger: #c2452d; --danger-bg: #fdf0ed; --danger-line: #eecdc5;
+    --violet: #6b3fa0; --violet-bg: #f3edfb; --violet-line: #ddd0f0;
+  }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); margin: 0; font-size: 14px; line-height: 1.7; }
+  .wrap { max-width: 980px; margin: 0 auto; padding: 36px 28px 120px; }
+  h1 { font-size: 21px; margin: 0 0 6px; }
+  .sub { color: var(--ink-2); font-size: 13px; margin-bottom: 26px; }
+  .scene-label { display: flex; align-items: center; gap: 10px; margin: 46px 0 14px; }
+  .scene-label .tag { font-size: 12px; font-weight: 700; color: #fff; background: var(--accent); border-radius: 6px; padding: 2px 10px; white-space: nowrap; }
+  .scene-label .desc { color: var(--ink-3); font-size: 12.5px; }
+  /* 会话窗口模拟 */
+  .chat { background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden; box-shadow: 0 1px 3px rgba(26,34,51,.06); }
+  .chat-head { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-bottom: 1px solid var(--line); background: #fafbfe; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; border: 1px solid var(--line); }
+  .chat-head .title { font-weight: 600; font-size: 13px; color: var(--ink-2); }
+  .chat-body { padding: 20px 22px 14px; }
+  /* 周期边界 */
+  .cycle { position: relative; padding-left: 20px; }
+  .cycle::before { content: ""; position: absolute; left: 6px; top: 8px; bottom: 8px; width: 2px; border-radius: 2px; }
+  .cycle.running::before { background: repeating-linear-gradient(180deg, var(--accent) 0 6px, transparent 6px 12px); }
+  .cycle.done::before { background: var(--ok-line); }
+  .cycle-badge { display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px; font-weight: 700; border-radius: 999px; padding: 1px 10px; margin-bottom: 12px; }
+  .cycle.running .cycle-badge { color: var(--accent); background: var(--accent-soft); border: 1px solid var(--accent-line); }
+  .cycle.done .cycle-badge { color: var(--ok); background: var(--ok-bg); border: 1px solid var(--ok-line); }
+  .cycle-badge svg { width: 11px; height: 11px; }
+  /* 消息行 */
+  .msg { margin: 0 0 14px; }
+  .msg .who { font-size: 12px; font-weight: 700; margin-bottom: 3px; }
+  .msg.user .who { color: var(--accent); }
+  .msg.agent .who { color: var(--ink-2); }
+  .bubble { border: 1px solid var(--line); border-radius: 10px; padding: 9px 14px; font-size: 13.5px; color: var(--ink-2); background: #fff; max-width: 92%; }
+  .msg.user .bubble { background: var(--accent-soft); border-color: var(--accent-line); color: var(--ink); }
+  .msg.agent .bubble { background: #fafbfe; }
+  .bubble b { color: var(--ink); }
+  .bubble .fine { color: var(--ink-3); font-size: 12px; }
+  /* 泳道 */
+  .lane { border: 1px solid var(--line); border-radius: 10px; margin: 10px 0 10px 8px; background: #fff; overflow: hidden; }
+  .lane-head { display: flex; align-items: center; gap: 10px; padding: 8px 12px; background: #fafbfe; border-bottom: 1px solid var(--line); cursor: pointer; user-select: none; }
+  .lane-head .chev { transition: transform .15s; color: var(--ink-3); display: inline-flex; }
+  .lane.open .lane-head .chev { transform: rotate(90deg); }
+  .lane-title { font-weight: 600; font-size: 13px; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chip { font-size: 11px; font-weight: 700; border-radius: 999px; padding: 1px 9px; white-space: nowrap; border: 1px solid; }
+  .chip.active { color: var(--accent); background: var(--accent-soft); border-color: var(--accent-line); }
+  .chip.waitlead { color: var(--violet); background: var(--violet-bg); border-color: var(--violet-line); }
+  .chip.waituser { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-line); }
+  .chip.ok { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-line); }
+  .lane-stats { display: flex; gap: 12px; color: var(--ink-3); font-size: 11.5px; align-items: center; white-space: nowrap; }
+  .lane-stats svg { width: 11px; height: 11px; vertical-align: -1px; }
+  .lane-body { display: none; padding: 10px 14px; border-top: 1px dashed var(--line); }
+  .lane.open .lane-body { display: block; }
+  .lane-body .row { font-size: 12.5px; color: var(--ink-2); padding: 5px 0 5px 12px; position: relative; }
+  .lane-body .row::before { content: ""; position: absolute; left: 0; top: 12px; width: 5px; height: 5px; border-radius: 50%; background: var(--ink-3); }
+  .lane-body .row .t { color: var(--ink-3); font-size: 11px; margin-right: 6px; font-variant-numeric: tabular-nums; }
+  .lane-body .row.event { color: var(--ink-3); font-style: normal; }
+  .lane-body .row.leader-verdict { color: var(--violet); }
+  .lane-body .row.leader-verdict::before { background: var(--violet); }
+  /* 周期状态条 */
+  .cycle-status { display: flex; align-items: center; gap: 12px; margin: 14px 0 14px 8px; border: 1px dashed var(--accent-line); background: var(--accent-soft); border-radius: 10px; padding: 9px 14px; font-size: 12.5px; color: var(--ink-2); }
+  .cycle-status .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 0 4px var(--accent-soft); animation: pulse 1.6s infinite; }
+  @keyframes pulse { 0%,100% { box-shadow: 0 0 0 3px rgba(43,95,217,.15);} 50% { box-shadow: 0 0 0 7px rgba(43,95,217,.05);} }
+  .cycle-status b { color: var(--ink); }
+  .cycle-status .stop { margin-left: auto; font-size: 12px; font-weight: 600; color: var(--danger); border: 1px solid var(--danger-line); background: #fff; border-radius: 7px; padding: 3px 12px; cursor: pointer; }
+  /* 汇总卡 */
+  .summary-card { border: 1px solid var(--ok-line); border-radius: 12px; margin: 4px 0 14px 8px; background: #fff; overflow: hidden; }
+  .summary-head { padding: 10px 16px; background: var(--ok-bg); border-bottom: 1px solid var(--ok-line); font-weight: 700; font-size: 13.5px; color: var(--ok); display: flex; align-items: center; gap: 8px; }
+  .summary-head svg { width: 14px; height: 14px; }
+  .summary-body { padding: 12px 16px; }
+  .verdict { display: flex; gap: 10px; align-items: flex-start; padding: 7px 0; border-bottom: 1px dashed var(--line); font-size: 13px; }
+  .verdict:last-child { border-bottom: none; }
+  .verdict .vc { flex-shrink: 0; margin-top: 2px; }
+  .verdict .vt { font-weight: 600; }
+  .verdict .vd { color: var(--ink-2); font-size: 12.5px; }
+  /* 周期末问题包 */
+  .ask-bundle { border: 1px solid var(--warn-line); border-radius: 12px; margin: 4px 0 14px 8px; background: #fff; overflow: hidden; }
+  .ask-head { padding: 10px 16px; background: var(--warn-bg); border-bottom: 1px solid var(--warn-line); font-weight: 700; font-size: 13.5px; color: var(--warn); display: flex; align-items: center; gap: 8px; }
+  .ask-head svg { width: 14px; height: 14px; }
+  .ask-body { padding: 12px 16px; }
+  .ask-item { margin-bottom: 14px; }
+  .ask-item .q { font-weight: 600; font-size: 13px; margin-bottom: 3px; }
+  .ask-item .why { color: var(--ink-3); font-size: 12px; margin-bottom: 8px; }
+  .opt { display: block; border: 1px solid var(--line); border-radius: 9px; padding: 7px 12px; margin: 6px 0; font-size: 12.5px; color: var(--ink-2); cursor: pointer; background: #fff; }
+  .opt:hover { border-color: var(--accent-line); background: var(--accent-soft); }
+  .opt b { color: var(--ink); display: block; }
+  .opt .rec { color: var(--accent); font-weight: 700; font-size: 11px; }
+  /* 输入区 */
+  .input-bar { display: flex; gap: 10px; align-items: center; padding: 14px 22px; border-top: 1px solid var(--line); background: #fafbfe; }
+  .input-box { flex: 1; border: 1px solid var(--line); border-radius: 9px; background: #fff; padding: 9px 14px; color: var(--ink-3); font-size: 13px; }
+  .input-bar.locked .input-box { border-style: dashed; }
+  .input-bar .hint { font-size: 11.5px; color: var(--ink-3); white-space: nowrap; }
+  .send { background: var(--accent); color: #fff; border: none; border-radius: 8px; padding: 8px 18px; font-weight: 600; font-size: 13px; cursor: pointer; }
+  .send[disabled] { background: #c6cddd; cursor: not-allowed; }
+  /* 标注 */
+  .note { position: relative; }
+  .note-n { display: inline-flex; align-items: center; justify-content: center; width: 18px; height: 18px; border-radius: 50%; background: var(--ink); color: #fff; font-size: 11px; font-weight: 700; margin: 0 3px; vertical-align: -4px; }
+  .legend { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px 22px; margin-top: 40px; }
+  .legend h3 { margin: 0 0 10px; font-size: 15px; }
+  .legend ol { margin: 0; padding-left: 20px; color: var(--ink-2); font-size: 13px; }
+  .legend li { margin: 7px 0; }
+  .legend b { color: var(--ink); }
+  .foot { text-align: center; color: var(--ink-3); font-size: 12px; margin-top: 40px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>对话周期模型 · 子 Agent 运行过程查看</h1>
+<div class="sub">UX 预览稿（静态模拟，评审用非产品代码）· 场景取自你的实测「IAM 模型审查」· 方案 A：周期内队长拍板，人工介入只在周期末</div>
+
+<!-- ============================================================ -->
+<div class="scene-label"><span class="tag">场景一</span><span class="desc">周期进行中——你提问后，队长派发并等待，过程在泳道里实时可见，不打扰你</span></div>
+
+<div class="chat">
+  <div class="chat-head"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="title">测试验收1-2 · 协作会话</span></div>
+  <div class="chat-body">
+
+    <div class="cycle running">
+      <span class="cycle-badge"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg>对话周期 #1 · 进行中<span class="note-n note">1</span></span>
+
+      <div class="msg user">
+        <div class="who">你</div>
+        <div class="bubble">请对 IAM 模型做一次代码审查</div>
+      </div>
+
+      <div class="msg agent">
+        <div class="who">研发队长</div>
+        <div class="bubble">范围已确认：<b>IAM/src/main/java</b> 下 49 个模型文件。按包结构拆 3 条链并行审查<span class="note-n note">2</span>：
+          <div class="fine">① 实体包（15 文件）　② 值对象包（25 文件）　③ 枚举包+边缘子域（9 文件）</div>
+          <div class="fine">本周期结束前我会汇总全部结果并逐链验收——完成前你不需要做任何事，随时可以看泳道进度。</div>
+        </div>
+      </div>
+
+      <!-- 泳道 1：进行中 -->
+      <div class="lane open">
+        <div class="lane-head" onclick="this.parentElement.classList.toggle('open')">
+          <span class="chev"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M9 6l6 6-6 6"/></svg></span>
+          <span class="lane-title">值对象包审查（25 文件）</span>
+          <span class="lane-stats"><span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg> 18 次调用</span><span>已运行 6 分钟</span></span>
+          <span class="chip active">执行中</span>
+        </div>
+        <div class="lane-body">
+          <div class="row"><span class="t">20:34</span>技能已加载，25 个文件全部定位，逐个读取中</div>
+          <div class="row"><span class="t">20:39</span>【进度】已读 16/25 文件，发现 2 处疑似校验缺失（待复核）</div>
+        </div>
+      </div>
+
+      <!-- 泳道 2：等待队长裁决（方案 A 核心） -->
+      <div class="lane open">
+        <div class="lane-head" onclick="this.parentElement.classList.toggle('open')">
+          <span class="chev"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M9 6l6 6-6 6"/></svg></span>
+          <span class="lane-title">实体包审查（15 文件）</span>
+          <span class="lane-stats"><span>31 次调用</span><span>已运行 9 分钟</span></span>
+          <span class="chip waitlead">等待队长裁决<span class="note-n note">3</span></span>
+        </div>
+        <div class="lane-body">
+          <div class="row"><span class="t">20:41</span>发现 Enterprise 实体存在空代码块与两处映射不一致，涉及是否属于本次审查范围</div>
+          <div class="row leader-verdict"><span class="t">20:43</span>队长裁决：属于模型层质量范围，继续深查并在报告中单列（不打扰用户）</div>
+          <div class="row"><span class="t">20:44</span>收到，继续核查 Enterprise 及关联映射…</div>
+        </div>
+      </div>
+
+      <!-- 泳道 3：已提交待验收 -->
+      <div class="lane">
+        <div class="lane-head" onclick="this.parentElement.classList.toggle('open')">
+          <span class="chev"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M9 6l6 6-6 6"/></svg></span>
+          <span class="lane-title">枚举包+边缘子域审查（9 文件）</span>
+          <span class="lane-stats"><span>12 次调用</span><span>用时 5 分钟</span></span>
+          <span class="chip waituser">已提交 · 待队长核验<span class="note-n note">4</span></span>
+        </div>
+        <div class="lane-body">
+          <div class="row"><span class="t">20:39</span>【评审报告 1/2】A 部分完成：9 文件全部核读…</div>
+          <div class="row"><span class="t">20:40</span>评审报告已提交，等待周期收尾时队长统一核验验收</div>
+        </div>
+      </div>
+
+      <!-- 周期状态条 -->
+      <div class="cycle-status">
+        <span class="pulse"></span>
+        <span>周期 #1 进行中 · 已运行 <b>9 分钟</b> · 3 条链：<b>1 执行中 · 1 等待队长裁决 · 1 待核验</b><span class="note-n note">5</span></span>
+        <button class="stop">结束周期</button>
+      </div>
+    </div>
+
+  </div>
+
+  <div class="input-bar locked">
+    <div class="input-box">周期进行中——你的下一句话将在本周期结束后开始周期 #2（期间可发送补充说明，队长会在收尾时一并考虑）<span class="note-n note">6</span></div>
+    <button class="send" disabled>发送</button>
+  </div>
+</div>
+
+<!-- ============================================================ -->
+<div class="scene-label"><span class="tag">场景二</span><span class="desc">周期完成——一条汇总收尾：逐链结论 + 强制验收结果；有需要你定的事，打包在周期末</span></div>
+
+<div class="chat">
+  <div class="chat-head"><span class="dot"></span><span class="dot"></span><span class="dot"></span><span class="title">测试验收1-2 · 协作会话</span></div>
+  <div class="chat-body">
+
+    <div class="cycle done">
+      <span class="cycle-badge"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6"><path d="M20 6L9 17l-5-5"/></svg>对话周期 #1 · 完成 · 用时 16 分钟</span>
+
+      <div class="msg user">
+        <div class="who">你</div>
+        <div class="bubble">请对 IAM 模型做一次代码审查</div>
+      </div>
+
+      <div class="msg agent">
+        <div class="who">研发队长</div>
+        <div class="bubble">已拆 3 条链并行审查（过程见上方泳道）——全部完成，汇总如下。</div>
+      </div>
+
+      <!-- 泳道折叠为终态摘要行 -->
+      <div class="lane">
+        <div class="lane-head" onclick="this.parentElement.classList.toggle('open')">
+          <span class="chev"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M9 6l6 6-6 6"/></svg></span>
+          <span class="lane-title">实体包审查（15 文件）</span>
+          <span class="lane-stats"><span>31 次调用</span></span>
+          <span class="chip ok">已验收通过</span>
+        </div>
+        <div class="lane-body">
+          <div class="row leader-verdict"><span class="t">20:43</span>队长裁决：范围问题按模型层质量处理（周期内已拍板）</div>
+          <div class="row"><span class="t">20:46</span>评审报告已提交（Suggestion 9 条 + nit 若干）</div>
+        </div>
+      </div>
+      <div class="lane">
+        <div class="lane-head" onclick="this.parentElement.classList.toggle('open')">
+          <span class="chev"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M9 6l6 6-6 6"/></svg></span>
+          <span class="lane-title">值对象包审查（25 文件）</span>
+          <span class="lane-stats"><span>44 次调用</span></span>
+          <span class="chip ok">已验收通过</span>
+        </div>
+        <div class="lane-body"></div>
+      </div>
+      <div class="lane">
+        <div class="lane-head" onclick="this.parentElement.classList.toggle('open')">
+          <span class="chev"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M9 6l6 6-6 6"/></svg></span>
+          <span class="lane-title">枚举包+边缘子域审查（9 文件）</span>
+          <span class="lane-stats"><span>12 次调用</span></span>
+          <span class="chip ok">已验收通过</span>
+        </div>
+        <div class="lane-body"></div>
+      </div>
+
+      <!-- 汇总卡：周期收尾强制逐链验收 -->
+      <div class="summary-card">
+        <div class="summary-head"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>周期汇总 · 全部 3 链完成并已验收<span class="note-n note">7</span></div>
+        <div class="summary-body">
+          <div class="verdict"><span class="vc chip ok" style="border-radius:6px">通过</span><div><div class="vt">实体包（15 文件）</div><div class="vd">Suggestion 9 条（Enterprise 空代码块、两处映射不一致为其中重点）+ nit 6 条；我已抽验 4 处 blocker，属实。</div></div></div>
+          <div class="verdict"><span class="vc chip ok" style="border-radius:6px">通过</span><div><div class="vt">值对象包（25 文件）</div><div class="vd">2 处校验缺失已确认；其余为文档性 nit。抽验 2 处，属实。</div></div></div>
+          <div class="verdict"><span class="vc chip ok" style="border-radius:6px">通过</span><div><div class="vt">枚举包+边缘子域（9 文件）</div><div class="vd">干净，仅 1 条命名建议。抽验 1 处。</div></div></div>
+          <div class="verdict" style="border:none"><span class="vc chip" style="border-radius:6px;color:var(--ink-3);background:#f0f2f8;border-color:var(--line)">结论</span><div><div class="vt">本周期完成</div><div class="vd">共 11 条建议（9 Suggestion + 2 校验缺失），无 blocker 级缺陷。完整报告已按链归档，可展开上方泳道查看。</div></div></div>
+        </div>
+      </div>
+
+      <!-- 周期末问题包：方案 A 的人工介入点 -->
+      <div class="ask-bundle">
+        <div class="ask-head"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></svg>本周期有 1 件事需要你决定<span class="note-n note">8</span></div>
+        <div class="ask-body">
+          <div class="ask-item">
+            <div class="q">发现的问题是否直接生成修复任务（周期 #2 执行）？</div>
+            <div class="why">背景：9 条 Suggestion 中 3 条建议修复（映射不一致×2、校验缺失×2 实为 4 处涉及）；其余建议仅记录。我评估修复量约半小时，可拆 2 条链并行。</div>
+            <div class="opt"><b>修复 4 处实质问题</b>拆 2 条链，周期 #2 完成修复与回归核验 <span class="rec">队长推荐</span></div>
+            <div class="opt"><b>只记录不修复</b>全部 11 条进评审报告存档，本会话到此为止</div>
+            <div class="opt"><b>全部修复</b>9 条 Suggestion 全修（含 nit，约 1 小时）</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+  </div>
+
+  <div class="input-bar">
+    <div class="input-box">回复上方的决定，或直接输入新的要求——将开始对话周期 #2</div>
+    <button class="send">发送</button>
+  </div>
+</div>
+
+<!-- ============================================================ -->
+<div class="legend">
+  <h3>设计要点（编号对应图中 <span class="note-n note" style="vertical-align:-4px">n</span> 标记）</h3>
+  <ol>
+    <li><b>周期边界可视化</b>：左侧竖线框住整个周期（进行中=流动虚线，完成=实线绿）。用户消息=周期起点，汇总卡=周期闭合。一眼看清「这是第几轮、轮到谁」。</li>
+    <li><b>队长派发前先说话</b>：等待不是黑盒——派发确认（拆几条链、干什么）先给你，之后全程看泳道。首条回复时延问题由此缓解。</li>
+    <li><b>方案 A 核心——周期内队长直接拍板</b>：子 agent 的疑问以「队长裁决」小事件呈现在泳道内（紫色），不打断你、不弹卡。你看到的是「谁在什么问题上替你做了什么决定」，事后可追溯。</li>
+    <li><b>链提交 ≠ 打扰你</b>：「已提交 · 待队长核验」只更新泳道状态——不再有【待验收】系统消息刷屏、不再唤醒式回复（今天实测的 4 连回复问题在此模型下消失）。</li>
+    <li><b>周期状态条</b>：一条线总览链群（几条、各什么状态、跑了多久），右侧「结束周期」= 你保留的中止权（随时可停）。</li>
+    <li><b>输入框周期语义</b>：周期进行中发送=补充说明（队长收尾时并入考虑），不做打断；显式想停用「结束周期」。周期完成即解锁，下一句话开周期 #2。</li>
+    <li><b>收尾强制逐链验收</b>：汇总卡按链列出验收结论（通过/打回+理由/升级给你）——队长不允许「说核验然后沉默」，周期不闭合就不结束（今天实测的 3 条永挂 submitted 在此模型下不可能发生）。</li>
+    <li><b>周期末问题包</b>：方案 A 的唯一人工介入点。值得问你的事全部攒到收尾打包呈报：背景+选项+队长推荐。你的选择即决定周期 #2 的起点。</li>
+  </ol>
+</div>
+
+<div class="foot">对话周期模型 UX 预览稿 · 2026-11-22 · 基于 docs/specs/2026-11-22-dispatch-scheduling-linearization-design.md 的泳道底座（P3 已实装部分为真实样式依据）</div>
+
+</div>
+</body>
+</html>

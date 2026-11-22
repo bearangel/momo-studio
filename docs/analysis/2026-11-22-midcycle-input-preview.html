@@ -1,0 +1,256 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>周期中途用户输入 · 处理流程预览</title>
+<style>
+  :root {
+    --ink: #1a2233; --ink-2: #4a5268; --ink-3: #7a8298;
+    --line: #dde2ec; --bg: #f0f2f7; --card: #ffffff;
+    --accent: #2b5fd9; --accent-soft: #eaf0fd; --accent-line: #b9c8ee;
+    --ok: #1e7a4a; --ok-bg: #eaf7f0; --ok-line: #bfe5d2;
+    --warn: #9a6b00; --warn-bg: #fdf6e3; --warn-line: #eedc9e;
+    --danger: #c2452d; --danger-bg: #fdf0ed; --danger-line: #eecdc5;
+    --violet: #6b3fa0; --violet-bg: #f3edfb; --violet-line: #ddd0f0;
+    --dock: #f7f9fc;
+  }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); margin: 0; font-size: 14px; line-height: 1.65; }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 36px 26px 120px; }
+  h1 { font-size: 21px; margin: 0 0 6px; }
+  .sub { color: var(--ink-2); font-size: 13px; margin-bottom: 24px; }
+  /* 流程图 */
+  .flow { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 20px; margin-bottom: 12px; }
+  .flow-title { font-size: 13px; font-weight: 700; margin-bottom: 12px; }
+  .flow-row { display: flex; align-items: stretch; gap: 0; }
+  .fstep { flex: 1; text-align: center; position: relative; padding: 0 6px; }
+  .fstep .box { border: 1px solid var(--line); border-radius: 9px; background: #fafbfe; padding: 8px 6px; font-size: 12px; font-weight: 600; min-height: 58px; display: flex; flex-direction: column; justify-content: center; }
+  .fstep .box small { font-weight: 400; color: var(--ink-3); font-size: 10.5px; display: block; }
+  .fstep:not(:last-child)::after { content: "›"; position: absolute; right: -5px; top: 20px; color: var(--ink-3); font-size: 15px; font-weight: 700; z-index: 1; }
+  .fbranch { display: flex; gap: 10px; margin-top: 10px; }
+  .fb { flex: 1; border-radius: 9px; border: 1px solid; padding: 8px 10px; font-size: 11.5px; }
+  .fb b { display: block; font-size: 12px; }
+  .fb.light { border-color: var(--ok-line); background: var(--ok-bg); color: var(--ok); }
+  .fb.heavy { border-color: var(--accent-line); background: var(--accent-soft); color: var(--accent); }
+  .fb.stop { border-color: var(--warn-line); background: var(--warn-bg); color: var(--warn); }
+  .fb small { color: var(--ink-3); }
+  /* 场景 */
+  .scene-label { display: flex; align-items: center; gap: 10px; margin: 40px 0 12px; }
+  .scene-label .tag { font-size: 12px; font-weight: 700; color: #fff; background: var(--accent); border-radius: 6px; padding: 2px 10px; white-space: nowrap; }
+  .scene-label .desc { color: var(--ink-3); font-size: 12.5px; }
+  .app { display: flex; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; height: 560px; background: var(--card); box-shadow: 0 1px 3px rgba(26,34,51,.07); }
+  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .topbar { display: flex; align-items: center; gap: 8px; padding: 8px 16px; border-bottom: 1px solid var(--line); background: #fafbfe; font-size: 12.5px; color: var(--ink-2); font-weight: 600; }
+  .chatflow { flex: 1; overflow: hidden; padding: 14px 18px; }
+  .msg { margin-bottom: 10px; }
+  .msg .who { font-size: 11.5px; font-weight: 700; margin-bottom: 2px; }
+  .msg.user .who { color: var(--accent); } .msg.agent .who { color: var(--ink-2); }
+  .bub { border: 1px solid var(--line); border-radius: 9px; padding: 7px 12px; font-size: 12.5px; color: var(--ink-2); background: #fafbfe; max-width: 95%; position: relative; }
+  .msg.user .bub { background: var(--accent-soft); border-color: var(--accent-line); color: var(--ink); }
+  .delivered { display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; color: var(--accent); font-weight: 600; margin-left: 8px; white-space: nowrap; }
+  .delivered svg { width: 11px; height: 11px; }
+  .bub .notechip { display: inline-block; font-size: 10.5px; color: var(--violet); background: var(--violet-bg); border: 1px solid var(--violet-line); border-radius: 5px; padding: 0 7px; margin-right: 6px; font-weight: 600; vertical-align: 1px; }
+  .anchor { display: flex; align-items: center; gap: 10px; border: 1px dashed var(--accent-line); background: var(--accent-soft); border-radius: 9px; padding: 6px 12px; font-size: 12px; color: var(--ink-2); margin: 8px 0; }
+  .anchor b { color: var(--ink); }
+  .mini { display: inline-flex; gap: 4px; margin-left: auto; }
+  .mdot { width: 9px; height: 9px; border-radius: 50%; border: 1px solid var(--line); }
+  .mdot.ok { background: var(--ok); border-color: var(--ok); }
+  .mdot.run { background: var(--accent); border-color: var(--accent); animation: blink 1.4s infinite; }
+  .mdot.warn { background: var(--warn); border-color: var(--warn); }
+  .mdot.int { background: var(--danger); border-color: var(--danger); }
+  @keyframes blink { 50% { opacity: .35; } }
+  /* 泳道行（对话内简化呈现；实际在右侧面板） */
+  .lane { border: 1px solid var(--line); border-radius: 9px; margin: 8px 0; background: #fff; overflow: hidden; }
+  .lane-head { display: flex; align-items: center; gap: 8px; padding: 6px 11px; background: #fafbfe; border-bottom: 1px solid var(--line); font-size: 12px; cursor: pointer; }
+  .lane-title { font-weight: 600; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .chip { font-size: 10.5px; font-weight: 700; border-radius: 999px; padding: 0 8px; border: 1px solid; white-space: nowrap; }
+  .chip.run { color: var(--accent); background: var(--accent-soft); border-color: var(--accent-line); }
+  .chip.ok { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-line); }
+  .chip.wait { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-line); }
+  .chip.int { color: var(--danger); background: var(--danger-bg); border-color: var(--danger-line); }
+  .chip.lead { color: var(--violet); background: var(--violet-bg); border-color: var(--violet-line); }
+  .lane-body { display: none; padding: 7px 12px; font-size: 11.5px; color: var(--ink-3); border-top: 1px dashed var(--line); }
+  .lane.open .lane-body { display: block; }
+  .lane-body .ev { padding: 2px 0 2px 10px; position: relative; }
+  .lane-body .ev::before { content: ""; position: absolute; left: 0; top: 9px; width: 4px; height: 4px; border-radius: 50%; background: var(--ink-3); }
+  .lane-body .ev.user-note { color: var(--accent); } .lane-body .ev.user-note::before { background: var(--accent); }
+  .lane-body .ev.lv { color: var(--violet); } .lane-body .ev.lv::before { background: var(--violet); }
+  .lane-body .ev.int-ev { color: var(--danger); } .lane-body .ev.int-ev::before { background: var(--danger); }
+  .panel { width: 290px; border-left: 1px solid var(--line); background: var(--dock); flex-shrink: 0; display: flex; flex-direction: column; }
+  .panel-head { padding: 9px 14px; border-bottom: 1px solid var(--line); font-size: 12.5px; font-weight: 700; color: var(--ink-2); background: #fafbfe; }
+  .panel-body { flex: 1; overflow: hidden; padding: 10px 12px; }
+  .cyc-title { font-size: 11px; font-weight: 700; color: var(--ink-3); margin-bottom: 6px; letter-spacing: .5px; }
+  .chaincard { border: 1px solid var(--line); border-radius: 9px; background: #fff; padding: 7px 10px; margin-bottom: 7px; cursor: pointer; }
+  .chaincard.hl { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+  .cc-top { display: flex; align-items: center; gap: 7px; }
+  .cc-title { font-size: 12px; font-weight: 600; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cc-stats { font-size: 10.5px; color: var(--ink-3); margin-top: 2px; }
+  .cc-detail { display: none; border-top: 1px dashed var(--line); margin-top: 6px; padding-top: 5px; font-size: 11px; color: var(--ink-3); }
+  .chaincard.open .cc-detail { display: block; }
+  .cc-detail .ev { padding: 2px 0 2px 10px; position: relative; }
+  .cc-detail .ev::before { content: ""; position: absolute; left: 0; top: 8px; width: 4px; height: 4px; border-radius: 50%; background: var(--ink-3); }
+  .cc-detail .ev.user-note { color: var(--accent); } .cc-detail .ev.user-note::before { background: var(--accent); }
+  .cc-detail .ev.int-ev { color: var(--danger); } .cc-detail .ev.int-ev::before { background: var(--danger); }
+  .inputrow { border-top: 1px solid var(--line); padding: 9px 14px; background: #fafbfe; display: flex; gap: 8px; align-items: center; }
+  .inputrow .fake { flex: 1; border: 1px solid var(--line); border-radius: 8px; padding: 6px 11px; color: var(--ink-3); font-size: 11.5px; background: #fff; }
+  .btn { background: var(--accent); color: #fff; border-radius: 7px; padding: 5px 14px; font-size: 11.5px; font-weight: 600; border: none; }
+  .btn.stopb { background: #fff; color: var(--danger); border: 1px solid var(--danger-line); }
+  .hint { font-size: 11.5px; color: var(--accent); background: var(--accent-soft); border: 1px dashed var(--accent-line); border-radius: 7px; padding: 4px 12px; display: inline-block; margin-bottom: 10px; }
+  .legend { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 22px; margin-top: 36px; }
+  .legend h3 { margin: 0 0 8px; font-size: 15px; }
+  .legend ol { margin: 0; padding-left: 20px; color: var(--ink-2); font-size: 13px; }
+  .legend li { margin: 6px 0; }
+  .foot { text-align: center; color: var(--ink-3); font-size: 12px; margin-top: 36px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>周期中途用户输入 · 处理流程预览</h1>
+<div class="sub">对话周期模型 · 决议④修正版（立即注入）· 与 spec §5.3 配套 · 泳道/链卡可点击交互</div>
+
+<!-- 流程总览 -->
+<div class="flow">
+  <div class="flow-title">中途输入处理流</div>
+  <div class="flow-row">
+    <div class="fstep"><div class="box">你发送消息<small>输入框常开</small></div></div>
+    <div class="fstep"><div class="box">防抖合批<small>5-10s 连发合并</small></div></div>
+    <div class="fstep"><div class="box">注入挂起回合<small>与裁决同通道</small></div></div>
+    <div class="fstep"><div class="box">队长中间轮判断<small>mini LLM 调用</small></div></div>
+  </div>
+  <div class="fbranch">
+    <div class="fb light"><b>① 背景信息（轻）</b>确认记录 → 继续等待<small>链群不受扰 · 周期继续</small></div>
+    <div class="fb heavy"><b>② 方向性修正（重）</b>中断受影响链 → 按新指示重派<small>无关链不受扰 · 周期继续</small></div>
+    <div class="fb stop"><b>③ 疑似终止</b>向你确认 / 你点「结束周期」<small>确认后才真正结束</small></div>
+  </div>
+</div>
+
+<!-- ================= 场景一：方向性修正（重点） ================= -->
+<div class="scene-label"><span class="tag">场景一</span><span class="desc">方向性修正（分支②）——「范围改了」如何立即生效而不打断周期</span></div>
+<div class="hint">看三个关键标记：你消息旁的「已送达」、泳道里的蓝色「用户修正」事件、实体包链的中断→重派翻转；另两条链全程不受扰</div>
+<div class="app">
+  <div class="main">
+    <div class="topbar">测试验收1-2 · 协作会话</div>
+    <div class="chatflow">
+      <div class="msg user"><div class="who">你</div><div class="bub">请对 IAM 模型做一次代码审查</div></div>
+      <div class="msg agent"><div class="who">研发队长</div><div class="bub">已拆 3 条链并行审查（实体包/值对象包/枚举包），过程见右侧面板，周期结束前汇总验收。</div></div>
+      <div class="anchor"><b>周期 #1 · 3 链运行中</b><span style="font-size:11px;color:var(--ink-3)">已 9 分钟</span><span class="mini"><span class="mdot run"></span><span class="mdot run"></span><span class="mdot ok"></span></span></div>
+
+      <div class="msg user"><div class="who">你 <span class="delivered"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6L9 17l-5-5"/></svg>已送达队长 · 周期进行中</span></div>
+        <div class="bub">等等——实体包里 Organization 相关的是新同事未合入的实验代码，<b>跳过 Organization，只审其余实体</b></div></div>
+
+      <div class="msg agent"><div class="who">研发队长 <span style="font-size:10.5px;color:var(--violet);font-weight:600">· 中间轮（不打断周期）</span></div>
+        <div class="bub">收到范围修正。<span class="notechip">判断：方向性</span>实体包链已运行 9 分钟、31 次调用，其中 Organization 部分（4 文件）需剔除——已<b>中断实体包链</b>并按「12 文件、跳过 Organization」重派（原报告可复用 11 处发现）；值对象/枚举包两链不受影响，继续执行。<span style="color:var(--ink-3);font-size:11px">周期继续，等待全部完成后汇总。</span></div></div>
+
+      <div class="anchor"><b>周期 #1 · 3 链运行中</b><span style="font-size:11px;color:var(--ink-3)">重派后 · 实体包重启计时</span><span class="mini"><span class="mdot int"></span><span class="mdot run"></span><span class="mdot ok"></span></span></div>
+    </div>
+    <div class="inputrow"><div class="fake">发送=立即送达队长（不打断周期，队长自行判断是否调整链）</div><button class="btn stopb">结束周期</button><button class="btn">发送</button></div>
+  </div>
+  <div class="panel">
+    <div class="panel-head">运行面板</div>
+    <div class="panel-body">
+      <div class="cyc-title">周期 #1 · 进行中</div>
+      <div class="chaincard open hl" onclick="this.classList.toggle('open')">
+        <div class="cc-top"><span class="cc-title">实体包审查（12 文件·重派）</span><span class="chip run">重派执行中</span></div>
+        <div class="cc-stats">新 run#2 · 刚重派</div>
+        <div class="cc-detail">
+          <div class="ev int-ev">20:50 用户修正：跳过 Organization（4 文件）</div>
+          <div class="ev int-ev">20:50 队长中断本链（run#1 可续派收口）</div>
+          <div class="ev">20:51 重派：12 文件 · 复用原 11 处发现 · run#2</div>
+        </div>
+      </div>
+      <div class="chaincard" onclick="this.classList.toggle('open')">
+        <div class="cc-top"><span class="cc-title">值对象包审查（25 文件）</span><span class="chip run">执行中</span></div>
+        <div class="cc-stats">18 次调用 · 6 分钟 · 不受扰</div>
+      </div>
+      <div class="chaincard" onclick="this.classList.toggle('open')">
+        <div class="cc-top"><span class="cc-title">枚举包+边缘子域（9 文件）</span><span class="chip ok">已提交·待汇总核验</span></div>
+        <div class="cc-stats">12 次调用 · 5 分钟 · 不受扰</div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ================= 场景二：背景信息（轻） ================= -->
+<div class="scene-label"><span class="tag">场景二</span><span class="desc">背景信息（分支①）——补充上下文只记录，链群零打扰</span></div>
+<div class="app">
+  <div class="main">
+    <div class="topbar">测试验收1-2 · 协作会话</div>
+    <div class="chatflow">
+      <div class="msg user"><div class="who">你</div><div class="bub">请对 IAM 模型做一次代码审查</div></div>
+      <div class="msg agent"><div class="who">研发队长</div><div class="bub">已拆 3 条链并行审查，周期结束前汇总验收。</div></div>
+      <div class="anchor"><b>周期 #1 · 3 链运行中</b><span class="mini"><span class="mdot run"></span><span class="mdot run"></span><span class="mdot ok"></span></span></div>
+      <div class="msg user"><div class="who">你 <span class="delivered"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6L9 17l-5-5"/></svg>已送达队长 · 周期进行中</span></div>
+        <div class="bub">补充一个背景：这批模型下周要过安全评审，发现问题请标注严重级别</div></div>
+      <div class="msg agent"><div class="who">研发队长 <span style="font-size:10.5px;color:var(--violet);font-weight:600">· 中间轮</span></div>
+        <div class="bub">收到，已记录。<span class="notechip">判断：背景信息</span>将在汇总报告中对每条发现标注严重级别——不打断当前审查。</div></div>
+      <div class="anchor"><b>周期 #1 · 3 链运行中</b><span class="mini"><span class="mdot run"></span><span class="mdot run"></span><span class="mdot ok"></span></span></div>
+    </div>
+    <div class="inputrow"><div class="fake">发送=立即送达队长（不打断周期，队长自行判断是否调整链）</div><button class="btn stopb">结束周期</button><button class="btn">发送</button></div>
+  </div>
+  <div class="panel">
+    <div class="panel-head">运行面板</div>
+    <div class="panel-body">
+      <div class="cyc-title">周期 #1 · 进行中 · 链群零打扰</div>
+      <div class="chaincard"><div class="cc-top"><span class="cc-title">实体包审查（15 文件）</span><span class="chip run">执行中</span></div><div class="cc-stats">31 次 · 9 分钟</div></div>
+      <div class="chaincard"><div class="cc-top"><span class="cc-title">值对象包审查（25 文件）</span><span class="chip run">执行中</span></div><div class="cc-stats">18 次 · 6 分钟</div></div>
+      <div class="chaincard"><div class="cc-top"><span class="cc-title">枚举包+边缘子域（9 文件）</span><span class="chip ok">已提交</span></div><div class="cc-stats">12 次 · 5 分钟</div></div>
+      <div style="font-size:11px;color:var(--ink-3);padding:4px 2px">用户输入仅进入队长上下文（含聚合轮幂等读取），不触碰链</div>
+    </div>
+  </div>
+</div>
+
+<!-- ================= 场景三：连发合批 + 疑似终止 ================= -->
+<div class="scene-label"><span class="tag">场景三</span><span class="desc">连发合批（防抖）与疑似终止确认（分支③）</span></div>
+<div class="app">
+  <div class="main">
+    <div class="topbar">测试验收1-2 · 协作会话</div>
+    <div class="chatflow">
+      <div class="msg user"><div class="who">你（8 秒内连发 3 条 → 合并为一次注入）</div>
+        <div class="bub" style="margin-bottom:4px">先别管性能问题 <span class="delivered"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6L9 17l-5-5"/></svg>合批中</span></div>
+        <div class="bub" style="margin-bottom:4px">重点看空指针 <span class="delivered"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6L9 17l-5-5"/></svg>合批中</span></div>
+        <div class="bub">还有事务边界 <span class="delivered"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><path d="M20 6L9 17l-5-5"/></svg>已合批送达</span></div>
+      </div>
+      <div class="msg agent"><div class="who">研发队长 <span style="font-size:10.5px;color:var(--violet);font-weight:600">· 中间轮（3 条合并处理）</span></div>
+        <div class="bub">三条已合并收到：<b>忽略性能问题、聚焦空指针与事务边界</b>——已作为附加审查要点注入未完成链的下一轮指令，已提交的枚举包在汇总时按此复核。</div></div>
+      <div class="msg user" style="margin-top:14px"><div class="who">你</div><div class="bub">算了不用查了</div></div>
+      <div class="msg agent"><div class="who">研发队长 <span style="font-size:10.5px;color:var(--warn);font-weight:600">· 终止确认</span></div>
+        <div class="bub"><span class="notechip" style="color:var(--warn);background:var(--warn-bg);border-color:var(--warn-line)">疑似终止</span>你是要<b>结束本周期</b>（中断未完的 2 条链，出部分结果汇总），还是只是撤回上一条备注？确认后我才动作。<span style="color:var(--ink-3);font-size:11px">（也可直接点输入区旁「结束周期」按钮）</span></div></div>
+    </div>
+    <div class="inputrow"><div class="fake">发送=立即送达队长（不打断周期，队长自行判断是否调整链）</div><button class="btn stopb">结束周期</button><button class="btn">发送</button></div>
+  </div>
+  <div class="panel">
+    <div class="panel-head">运行面板</div>
+    <div class="panel-body">
+      <div class="cyc-title">周期 #1 · 进行中</div>
+      <div class="chaincard open" onclick="this.classList.toggle('open')">
+        <div class="cc-top"><span class="cc-title">值对象包审查（25 文件）</span><span class="chip run">执行中</span></div>
+        <div class="cc-detail">
+          <div class="ev user-note">20:55 用户合批注入：忽略性能 · 聚焦空指针/事务边界</div>
+          <div class="ev">下一轮 followup 指令已附加审查要点</div>
+        </div>
+      </div>
+      <div class="chaincard"><div class="cc-top"><span class="cc-title">实体包审查（15 文件）</span><span class="chip run">执行中</span></div><div class="cc-stats">31 次 · 9 分钟</div></div>
+      <div class="chaincard"><div class="cc-top"><span class="cc-title">枚举包（9 文件）</span><span class="chip ok">已提交</span></div><div class="cc-stats">汇总时按新要点复核</div></div>
+    </div>
+  </div>
+</div>
+
+<div class="legend">
+  <h3>设计要点</h3>
+  <ol>
+    <li><b>立即送达，永不失联</b>：消息发出即见「已送达队长 · 周期进行中」——队长中间轮必定回应（确认/决策），你的话不会石沉大海，也不必等周期结束。</li>
+    <li><b>轻重判断归队长</b>：中间轮给判断标签（背景信息 / 方向性 / 疑似终止），方向性修正才动链——重派只影响受波及的链，其他链与周期结构零扰动。</li>
+    <li><b>连发合批</b>：5-10s 防抖窗口内多条合并为一次注入、一次中间轮——避免 N 条消息 N 次 LLM 调用。</li>
+    <li><b>终止必须确认</b>：队长不擅自结束周期（「算了」先问清楚）；「结束周期」按钮始终在你手边。</li>
+    <li><b>幂等兜底</b>：聚合轮会再读一遍全部用户输入——即使某次注入轮遗漏，汇总时依然可见。</li>
+    <li><b>留痕</b>：用户修正（蓝）与队长裁决（紫）都落在对应链的事件流里，面板可回查「谁在什么时候改了什么」。</li>
+  </ol>
+</div>
+
+<div class="foot">周期中途用户输入处理 · 预览稿 2026-11-22 · 对应 spec §5.3（裁决与用户输入共用注入通道）</div>
+
+</div>
+</body>
+</html>

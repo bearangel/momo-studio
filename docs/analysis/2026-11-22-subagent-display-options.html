@@ -1,0 +1,328 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>子 Agent 运行信息聚合 · 四方案 UI 对比预览</title>
+<style>
+  :root {
+    --ink: #1a2233; --ink-2: #4a5268; --ink-3: #7a8298;
+    --line: #dde2ec; --bg: #f0f2f7; --card: #ffffff;
+    --accent: #2b5fd9; --accent-soft: #eaf0fd; --accent-line: #b9c8ee;
+    --ok: #1e7a4a; --ok-bg: #eaf7f0; --ok-line: #bfe5d2;
+    --warn: #9a6b00; --warn-bg: #fdf6e3; --warn-line: #eedc9e;
+    --violet: #6b3fa0; --violet-bg: #f3edfb; --violet-line: #ddd0f0;
+    --dock: #f7f9fc;
+  }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); margin: 0; font-size: 14px; line-height: 1.65; }
+  .wrap { max-width: 1080px; margin: 0 auto; padding: 36px 26px 120px; }
+  h1 { font-size: 21px; margin: 0 0 6px; }
+  .sub { color: var(--ink-2); font-size: 13px; margin-bottom: 8px; }
+  .rec-banner { background: var(--accent-soft); border: 1px solid var(--accent-line); color: var(--accent); border-radius: 10px; padding: 8px 16px; font-size: 13px; font-weight: 600; margin-bottom: 34px; }
+  .opt-sec { margin-bottom: 52px; }
+  .opt-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 6px; }
+  .opt-head .no { font-size: 18px; font-weight: 800; color: var(--accent); }
+  .opt-head h2 { font-size: 17px; margin: 0; }
+  .opt-head .badge { font-size: 11px; font-weight: 700; border-radius: 999px; padding: 1px 10px; }
+  .badge.rec { color: var(--ok); background: var(--ok-bg); border: 1px solid var(--ok-line); }
+  .opt-procon { color: var(--ink-3); font-size: 12.5px; margin-bottom: 12px; }
+  .opt-procon b.g { color: var(--ok); } .opt-procon b.r { color: #c2452d; }
+  /* 应用窗口模拟 */
+  .app { display: flex; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; height: 520px; background: var(--card); box-shadow: 0 1px 3px rgba(26,34,51,.07); }
+  .rail { width: 150px; border-right: 1px solid var(--line); background: var(--dock); padding: 12px 10px; flex-shrink: 0; }
+  .rail .appname { font-size: 12px; font-weight: 700; color: var(--ink-3); margin-bottom: 14px; padding-left: 4px; }
+  .rail .item { font-size: 12px; color: var(--ink-2); border-radius: 7px; padding: 6px 10px; margin-bottom: 3px; }
+  .rail .item.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+  .topbar { display: flex; align-items: center; gap: 8px; padding: 8px 16px; border-bottom: 1px solid var(--line); background: #fafbfe; font-size: 12.5px; color: var(--ink-2); font-weight: 600; }
+  .chatflow { flex: 1; overflow: hidden; padding: 16px 20px; }
+  .msg { margin-bottom: 12px; }
+  .msg .who { font-size: 11.5px; font-weight: 700; margin-bottom: 2px; }
+  .msg.user .who { color: var(--accent); } .msg.agent .who { color: var(--ink-2); }
+  .bub { border: 1px solid var(--line); border-radius: 9px; padding: 7px 12px; font-size: 12.5px; color: var(--ink-2); background: #fafbfe; max-width: 95%; }
+  .msg.user .bub { background: var(--accent-soft); border-color: var(--accent-line); color: var(--ink); }
+  .anchor { display: flex; align-items: center; gap: 10px; border: 1px solid var(--accent-line); background: var(--accent-soft); border-radius: 9px; padding: 7px 12px; font-size: 12.5px; color: var(--ink-2); cursor: pointer; margin: 10px 0; }
+  .anchor:hover { filter: brightness(.985); }
+  .anchor b { color: var(--ink); }
+  .anchor .mini { display: inline-flex; gap: 4px; margin-left: auto; }
+  .mdot { width: 9px; height: 9px; border-radius: 50%; border: 1px solid var(--line); }
+  .mdot.ok { background: var(--ok); border-color: var(--ok); }
+  .mdot.run { background: var(--accent); border-color: var(--accent); animation: blink 1.4s infinite; }
+  .mdot.wait { background: var(--warn); border-color: var(--warn); }
+  @keyframes blink { 50% { opacity: .35; } }
+  .summary-mini { border: 1px solid var(--ok-line); background: var(--ok-bg); border-radius: 9px; padding: 7px 12px; font-size: 12.5px; color: var(--ok); font-weight: 600; }
+  .inputrow { border-top: 1px solid var(--line); padding: 10px 16px; background: #fafbfe; display: flex; gap: 8px; }
+  .inputrow .fake { flex: 1; border: 1px dashed var(--line); border-radius: 8px; padding: 7px 12px; color: var(--ink-3); font-size: 12px; background: #fff; }
+  .inputrow .btn { background: #c6cddd; color: #fff; border-radius: 7px; padding: 6px 16px; font-size: 12px; font-weight: 600; }
+  /* 右侧面板 */
+  .panel { width: 300px; border-left: 1px solid var(--line); background: var(--dock); display: flex; flex-direction: column; flex-shrink: 0; }
+  .panel.hidden { display: none; }
+  .panel-head { display: flex; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); font-size: 12.5px; font-weight: 700; color: var(--ink-2); background: #fafbfe; }
+  .panel-head .tgl { margin-left: auto; font-size: 11px; color: var(--accent); cursor: pointer; border: 1px solid var(--accent-line); border-radius: 6px; padding: 1px 8px; background: #fff; }
+  .panel-body { flex: 1; overflow: hidden; padding: 10px 12px; }
+  .cyc-group { margin-bottom: 12px; }
+  .cyc-title { font-size: 11px; font-weight: 700; color: var(--ink-3); margin-bottom: 6px; letter-spacing: .5px; }
+  .chaincard { border: 1px solid var(--line); border-radius: 9px; background: #fff; padding: 8px 11px; margin-bottom: 7px; cursor: pointer; }
+  .chaincard.hl { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+  .cc-top { display: flex; align-items: center; gap: 8px; }
+  .cc-title { font-size: 12.5px; font-weight: 600; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cc-stats { font-size: 11px; color: var(--ink-3); margin-top: 3px; display: flex; gap: 10px; }
+  .chip { font-size: 10.5px; font-weight: 700; border-radius: 999px; padding: 0 8px; border: 1px solid; white-space: nowrap; }
+  .chip.ok { color: var(--ok); background: var(--ok-bg); border-color: var(--ok-line); }
+  .chip.run { color: var(--accent); background: var(--accent-soft); border-color: var(--accent-line); }
+  .chip.wait { color: var(--warn); background: var(--warn-bg); border-color: var(--warn-line); }
+  .chip.lead { color: var(--violet); background: var(--violet-bg); border-color: var(--violet-line); }
+  .cc-detail { display: none; border-top: 1px dashed var(--line); margin-top: 7px; padding-top: 6px; font-size: 11.5px; color: var(--ink-3); }
+  .chaincard.open .cc-detail { display: block; }
+  .cc-detail .ev { padding: 2px 0 2px 10px; position: relative; }
+  .cc-detail .ev::before { content: ""; position: absolute; left: 0; top: 9px; width: 4px; height: 4px; border-radius: 50%; background: var(--ink-3); }
+  .cc-detail .ev.lv { color: var(--violet); } .cc-detail .ev.lv::before { background: var(--violet); }
+  /* 内联聚合块（方案2/4） */
+  .cycleblock { border: 1px solid var(--line); border-radius: 10px; margin: 10px 0; overflow: hidden; background: #fff; }
+  .cb-head { display: flex; align-items: center; gap: 8px; padding: 7px 12px; background: #fafbfe; border-bottom: 1px solid var(--line); font-size: 12px; font-weight: 700; color: var(--ink-2); cursor: pointer; }
+  .cb-head .chev { color: var(--ink-3); display: inline-flex; transition: transform .15s; }
+  .cycleblock.open .cb-head .chev { transform: rotate(90deg); }
+  .cb-rows { display: none; }
+  .cycleblock.open .cb-rows { display: block; }
+  .cb-row { display: flex; align-items: center; gap: 10px; padding: 6px 14px; font-size: 12px; border-bottom: 1px dashed var(--line); cursor: pointer; }
+  .cb-row:hover { background: var(--accent-soft); }
+  .cb-row .t { flex: 1; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cb-row .s { color: var(--ink-3); font-size: 11px; white-space: nowrap; }
+  .cb-row-detail { display: none; padding: 6px 26px; font-size: 11.5px; color: var(--ink-3); background: var(--dock); border-bottom: 1px dashed var(--line); }
+  .cb-row.open + .cb-row-detail { display: block; }
+  /* 顶部状态条（方案3） */
+  .statusbar { display: flex; align-items: center; gap: 10px; padding: 7px 16px; background: var(--accent-soft); border-bottom: 1px solid var(--accent-line); font-size: 12px; color: var(--ink-2); }
+  .statusbar b { color: var(--ink); }
+  .statusbar .opencue { margin-left: auto; color: var(--accent); font-weight: 600; cursor: pointer; font-size: 11.5px; }
+  /* 底部抽屉（方案3） */
+  .drawer { border-top: 1px solid var(--line); background: var(--dock); flex-shrink: 0; }
+  .drawer-grip { display: flex; align-items: center; justify-content: center; gap: 6px; padding: 7px; font-size: 11.5px; color: var(--accent); font-weight: 600; cursor: pointer; background: #fafbfe; border-top: 1px solid var(--line); }
+  .drawer-body { display: none; padding: 10px 16px; max-height: 200px; overflow: hidden; }
+  .drawer.open .drawer-body { display: block; }
+  /* 对比表 */
+  table { border-collapse: collapse; width: 100%; font-size: 12.5px; background: #fff; border-radius: 10px; overflow: hidden; }
+  th, td { border: 1px solid var(--line); padding: 8px 12px; text-align: left; vertical-align: top; }
+  th { background: #eef2fa; font-weight: 600; white-space: nowrap; }
+  .foot { text-align: center; color: var(--ink-3); font-size: 12px; margin-top: 36px; }
+  .hint { font-size: 11.5px; color: var(--accent); background: var(--accent-soft); border: 1px dashed var(--accent-line); border-radius: 7px; padding: 4px 12px; display: inline-block; margin-bottom: 10px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>子 Agent 运行信息聚合 · 四方案对比预览</h1>
+<div class="sub">同一场景（IAM 审查 · 3 链 · 周期 #1 进行中）· 可交互：泳道/链卡/抽屉都能点 · 与「对话周期模型预览稿」配套阅读</div>
+<div class="rec-banner">推荐：方案 1 起步（右侧运行面板 + 对话内锚点行），预留方案 4 的锚点就地展开——理由见文末对比表</div>
+
+<!-- ================= 方案 1 ================= -->
+<div class="opt-sec">
+  <div class="opt-head"><span class="no">方案 1</span><h2>右侧运行面板（Dock）＋ 对话内锚点行</h2><span class="badge rec">推荐</span></div>
+  <div class="opt-procon"><b class="g">✓</b> 过程信息固定位置（不用找）· 对话零膨胀 · 常驻=抬头即见　<b class="r">✗</b> 占横向空间 · 窄窗需降级</div>
+  <div class="hint">试试：点对话中「锚点行」→ 面板对应链高亮；点链卡 → 展开过程事件；右上「收起/展开」切换面板</div>
+  <div class="app">
+    <div class="rail">
+      <div class="appname">Momo Studio</div>
+      <div class="item on">会话：测试验收1-2</div>
+      <div class="item">任务看板</div>
+      <div class="item">设置</div>
+    </div>
+    <div class="main">
+      <div class="topbar">测试验收1-2 · 协作会话</div>
+      <div class="chatflow">
+        <div class="msg user"><div class="who">你</div><div class="bub">请对 IAM 模型做一次代码审查</div></div>
+        <div class="msg agent"><div class="who">研发队长</div><div class="bub">已拆 3 条链并行审查，过程见右侧运行面板——本周期结束前我会汇总并逐链验收。</div></div>
+        <div class="anchor" onclick="hlChain('c1')">
+          <b>周期 #1 · 3 链运行中</b><span style="color:var(--ink-3);font-size:11.5px">点击在面板中查看</span>
+          <span class="mini"><span class="mdot ok"></span><span class="mdot run"></span><span class="mdot wait"></span></span>
+        </div>
+        <div class="summary-mini">✓ 周期 #0 · 用时 2 分钟 · 范围确认（上一轮，已闭合）</div>
+      </div>
+      <div class="inputrow"><div class="fake">周期进行中——发送则作为补充说明，收尾时并入考虑</div><div class="btn">发送</div></div>
+    </div>
+    <div class="panel" id="p1panel">
+      <div class="panel-head">运行面板<span class="tgl" onclick="togglePanel()">收起 ›</span></div>
+      <div class="panel-body">
+        <div class="cyc-group">
+          <div class="cyc-title">周期 #1 · 进行中 · 9 分钟</div>
+          <div class="chaincard" id="c1" onclick="this.classList.toggle('open')">
+            <div class="cc-top"><span class="cc-title">实体包审查（15 文件）</span><span class="chip lead">等待队长裁决</span></div>
+            <div class="cc-stats"><span>31 次调用</span><span>9 分钟</span></div>
+            <div class="cc-detail">
+              <div class="ev">20:41 发现 Enterprise 空代码块，涉及范围问题</div>
+              <div class="ev lv">20:43 队长裁决：属模型层质量范围，继续深查</div>
+            </div>
+          </div>
+          <div class="chaincard" onclick="this.classList.toggle('open')">
+            <div class="cc-top"><span class="cc-title">值对象包审查（25 文件）</span><span class="chip run">执行中</span></div>
+            <div class="cc-stats"><span>18 次调用</span><span>6 分钟</span></div>
+            <div class="cc-detail"><div class="ev">20:39 已读 16/25 文件，2 处疑似校验缺失</div></div>
+          </div>
+          <div class="chaincard" onclick="this.classList.toggle('open')">
+            <div class="cc-top"><span class="cc-title">枚举包+边缘子域（9 文件）</span><span class="chip wait">待核验</span></div>
+            <div class="cc-stats"><span>12 次调用</span><span>5 分钟</span></div>
+            <div class="cc-detail"><div class="ev">20:40 评审报告已提交，等周期收尾统一核验</div></div>
+          </div>
+        </div>
+        <div class="cyc-group">
+          <div class="cyc-title">周期 #0 · 完成 · 2 分钟</div>
+          <div class="chaincard"><div class="cc-top"><span class="cc-title">范围确认</span><span class="chip ok">通过</span></div></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ================= 方案 2 ================= -->
+<div class="opt-sec">
+  <div class="opt-head"><span class="no">方案 2</span><h2>周期级聚合块（内联紧凑化）</h2></div>
+  <div class="opt-procon"><b class="g">✓</b> 保持时序上下文 · 改动最小（P3 泳道演进）　<b class="r">✗</b> 多周期累积仍占纵向 · 找信息仍要滚动</div>
+  <div class="hint">试试：点「周期 #1」头部折叠/展开；点单条链行 → 展开该链事件</div>
+  <div class="app">
+    <div class="rail">
+      <div class="appname">Momo Studio</div>
+      <div class="item on">会话：测试验收1-2</div>
+      <div class="item">任务看板</div>
+      <div class="item">设置</div>
+    </div>
+    <div class="main">
+      <div class="topbar">测试验收1-2 · 协作会话</div>
+      <div class="chatflow">
+        <div class="msg user"><div class="who">你</div><div class="bub">请对 IAM 模型做一次代码审查</div></div>
+        <div class="msg agent"><div class="who">研发队长</div><div class="bub">已拆 3 条链并行审查，本周期结束前汇总并逐链验收。</div></div>
+        <div class="cycleblock open">
+          <div class="cb-head" onclick="this.parentElement.classList.toggle('open')"><span class="chev"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M9 6l6 6-6 6"/></svg></span>周期 #1 · 3 链 · 9 分钟<span class="mini" style="margin-left:auto;display:inline-flex;gap:4px"><span class="mdot ok"></span><span class="mdot run"></span><span class="mdot wait"></span></span></div>
+          <div class="cb-rows">
+            <div class="cb-row" onclick="this.classList.toggle('open')"><span class="t">实体包审查（15 文件）</span><span class="s">31 次 · 9 分</span><span class="chip lead">等待队长裁决</span></div>
+            <div class="cb-row-detail">20:41 Enterprise 空代码块（范围问题）→ 20:43 <span style="color:var(--violet)">队长裁决：继续深查</span></div>
+            <div class="cb-row" onclick="this.classList.toggle('open')"><span class="t">值对象包审查（25 文件）</span><span class="s">18 次 · 6 分</span><span class="chip run">执行中</span></div>
+            <div class="cb-row-detail">20:39 已读 16/25，2 处疑似校验缺失</div>
+            <div class="cb-row" onclick="this.classList.toggle('open')"><span class="t">枚举包+边缘子域（9 文件）</span><span class="s">12 次 · 5 分</span><span class="chip wait">待核验</span></div>
+            <div class="cb-row-detail">20:40 报告已提交，等周期收尾统一核验</div>
+          </div>
+        </div>
+        <div class="cycleblock">
+          <div class="cb-head" onclick="this.parentElement.classList.toggle('open')"><span class="chev"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M9 6l6 6-6 6"/></svg></span>周期 #0 · 范围确认 · 已闭合</div>
+          <div class="cb-rows"></div>
+        </div>
+      </div>
+      <div class="inputrow"><div class="fake">周期进行中——发送则作为补充说明</div><div class="btn">发送</div></div>
+    </div>
+  </div>
+</div>
+
+<!-- ================= 方案 3 ================= -->
+<div class="opt-sec">
+  <div class="opt-head"><span class="no">方案 3</span><h2>顶部状态条 ＋ 底部抽屉</h2></div>
+  <div class="opt-procon"><b class="g">✓</b> 状态永远可见（●●○）· 对话最干净　<b class="r">✗</b> 抽屉与对话分离来回切换 · 新容器实现面最大</div>
+  <div class="hint">试试：点顶部状态条右侧「展开运行详情」或底部把手 → 上拉抽屉</div>
+  <div class="app">
+    <div class="rail">
+      <div class="appname">Momo Studio</div>
+      <div class="item on">会话：测试验收1-2</div>
+      <div class="item">任务看板</div>
+      <div class="item">设置</div>
+    </div>
+    <div class="main">
+      <div class="topbar">测试验收1-2 · 协作会话</div>
+      <div class="statusbar"><b>周期 #1 执行中</b><span style="display:inline-flex;gap:4px;align-items:center"><span class="mdot ok"></span><span class="mdot run"></span><span class="mdot wait"></span></span><span>1 待核验 · 1 执行中 · 1 等待裁决 · 已 9 分钟</span><span class="opencue" onclick="document.getElementById('d3').classList.add('open')">展开运行详情 ▾</span></div>
+      <div class="chatflow">
+        <div class="msg user"><div class="who">你</div><div class="bub">请对 IAM 模型做一次代码审查</div></div>
+        <div class="msg agent"><div class="who">研发队长</div><div class="bub">已拆 3 条链并行审查，本周期结束前汇总并逐链验收。实时进度见顶部状态条，详情上拉底部面板。</div></div>
+      </div>
+      <div class="drawer" id="d3">
+        <div class="drawer-body">
+          <div class="cyc-title">周期 #1 · 9 分钟</div>
+          <div class="chaincard" style="display:inline-block;width:31%;vertical-align:top;margin-right:2%"><div class="cc-top"><span class="cc-title">实体包(15)</span><span class="chip lead">裁决</span></div><div class="cc-stats"><span>31 次</span></div></div>
+          <div class="chaincard" style="display:inline-block;width:31%;vertical-align:top;margin-right:2%"><div class="cc-top"><span class="cc-title">值对象(25)</span><span class="chip run">执行中</span></div><div class="cc-stats"><span>18 次</span></div></div>
+          <div class="chaincard" style="display:inline-block;width:31%;vertical-align:top"><div class="cc-top"><span class="cc-title">枚举包(9)</span><span class="chip wait">待核验</span></div><div class="cc-stats"><span>12 次</span></div></div>
+        </div>
+        <div class="drawer-grip" onclick="document.getElementById('d3').classList.toggle('open')">▲ 运行详情（3 链）</div>
+      </div>
+      <div class="inputrow"><div class="fake">周期进行中——发送则作为补充说明</div><div class="btn">发送</div></div>
+    </div>
+  </div>
+</div>
+
+<!-- ================= 方案 4 ================= -->
+<div class="opt-sec">
+  <div class="opt-head"><span class="no">方案 4</span><h2>混合：锚点就地展开 ＋ 面板常驻（1+2）</h2></div>
+  <div class="opt-procon"><b class="g">✓</b> 覆盖轻/重两种使用姿态（Claude Code 实际形态）　<b class="r">✗</b> 实现面 = 1+2 之和 · 双入口状态要同步</div>
+  <div class="hint">试试：点锚点行 → 就地展开紧凑泳道（再点收起）；面板同时常驻</div>
+  <div class="app">
+    <div class="rail">
+      <div class="appname">Momo Studio</div>
+      <div class="item on">会话：测试验收1-2</div>
+      <div class="item">任务看板</div>
+      <div class="item">设置</div>
+    </div>
+    <div class="main">
+      <div class="topbar">测试验收1-2 · 协作会话</div>
+      <div class="chatflow">
+        <div class="msg user"><div class="who">你</div><div class="bub">请对 IAM 模型做一次代码审查</div></div>
+        <div class="msg agent"><div class="who">研发队长</div><div class="bub">已拆 3 条链并行审查，本周期结束前汇总并逐链验收。</div></div>
+        <div class="anchor" onclick="toggleInline(event)"><b>▸ 周期 #1 · 3 链运行中</b><span style="color:var(--ink-3);font-size:11.5px">点击就地展开</span><span class="mini"><span class="mdot ok"></span><span class="mdot run"></span><span class="mdot wait"></span></span></div>
+        <div class="cycleblock" id="inline4" style="display:none">
+          <div class="cb-rows" style="display:block">
+            <div class="cb-row"><span class="t">实体包审查（15 文件）</span><span class="s">31 次 · 9 分</span><span class="chip lead">等待队长裁决</span></div>
+            <div class="cb-row"><span class="t">值对象包审查（25 文件）</span><span class="s">18 次 · 6 分</span><span class="chip run">执行中</span></div>
+            <div class="cb-row"><span class="t">枚举包+边缘子域（9 文件）</span><span class="s">12 次 · 5 分</span><span class="chip wait">待核验</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="inputrow"><div class="fake">周期进行中——发送则作为补充说明</div><div class="btn">发送</div></div>
+    </div>
+    <div class="panel">
+      <div class="panel-head">运行面板<span class="tgl" style="cursor:default">常驻</span></div>
+      <div class="panel-body">
+        <div class="cyc-title">周期 #1 · 进行中 · 9 分钟</div>
+        <div class="chaincard"><div class="cc-top"><span class="cc-title">实体包审查（15）</span><span class="chip lead">等待裁决</span></div><div class="cc-stats"><span>31 次</span><span>9 分钟</span></div></div>
+        <div class="chaincard"><div class="cc-top"><span class="cc-title">值对象包（25）</span><span class="chip run">执行中</span></div><div class="cc-stats"><span>18 次</span><span>6 分钟</span></div></div>
+        <div class="chaincard"><div class="cc-top"><span class="cc-title">枚举包（9）</span><span class="chip wait">待核验</span></div><div class="cc-stats"><span>12 次</span><span>5 分钟</span></div></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ================= 对比表 ================= -->
+<div class="opt-sec">
+  <div class="opt-head"><span class="no">对比</span><h2>四方案横评</h2></div>
+  <table>
+    <tr><th>维度</th><th>方案 1 右侧面板</th><th>方案 2 内联聚合块</th><th>方案 3 状态条+抽屉</th><th>方案 4 混合</th></tr>
+    <tr><td><b>对话膨胀</b></td><td>零（仅锚点行）</td><td>低（每周期 ~100px 折叠态）</td><td>零</td><td>零～低（自选）</td></tr>
+    <tr><td><b>找信息</b></td><td><b>固定位置，秒达</b></td><td>需滚动/锚点跳转</td><td>固定位置（顶部+抽屉）</td><td><b>固定位置 + 就地</b></td></tr>
+    <tr><td><b>时序上下文</b></td><td>弱（面板按周期分组弥补）</td><td><b>强（位置即语义）</b></td><td>弱</td><td>中（展开时强）</td></tr>
+    <tr><td><b>实时可见性</b></td><td><b>常驻抬头即见</b></td><td>折叠态仅一行摘要</td><td><b>状态条永远可见</b></td><td>常驻 + 就地</td></tr>
+    <tr><td><b>实现面</b></td><td>中（新面板容器，LaneBlock 迁移复用）</td><td><b>小（P3 泳道重排）</b></td><td>大（顶条+抽屉两新容器）</td><td>大（=1+2）</td></tr>
+    <tr><td><b>业界对照</b></td><td>Claude Code 面板 / Codex panel</td><td>Claude Code 转录工具行</td><td>OpenCode TUI 分 tab</td><td>Claude Code 完整形态</td></tr>
+  </table>
+</div>
+
+<div class="foot">子 Agent 运行信息聚合 · 四方案 UI 对比预览 · 2026-11-22 · 决策将写入周期模型 spec 呈现章节（对话=决策记录，面板=过程记录）</div>
+
+</div>
+<script>
+  function hlChain(id) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.classList.add('hl', 'open');
+    setTimeout(() => el.classList.remove('hl'), 1600);
+  }
+  function togglePanel() {
+    const p = document.getElementById('p1panel');
+    const isHidden = p.classList.toggle('hidden');
+    document.querySelector('#p1panel .tgl').parentElement; // noop
+    event.target.textContent = isHidden ? '‹ 展开' : '收起 ›';
+    if (isHidden) { p.classList.remove('hidden'); p.style.display = 'none'; }
+    else { p.style.display = ''; }
+  }
+  function toggleInline(e) {
+    const blk = document.getElementById('inline4');
+    const showing = blk.style.display === 'none';
+    blk.style.display = showing ? '' : 'none';
+    e.currentTarget.querySelector('b').textContent = (showing ? '▾ ' : '▸ ') + '周期 #1 · 3 链运行中';
+  }
+</script>
+</body>
+</html>
