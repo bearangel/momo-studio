@@ -91,6 +91,7 @@ import {
   executeGather,
   executeStatus,
   executeCancel,
+  executeWaitChains,
   handleTaskReplyIpc,
   handleCycleContextIpc,
   handleCycleClosedIpc,
@@ -2947,6 +2948,23 @@ export async function doExecuteTool(
       }
     }
     return JSON.stringify(cancelResult);
+  }
+  // C2 Task 1（C1 终审 Important-1）：wait_chains——对既有链恢复等待（注入
+  // 中断后的纯确认场景原语）。实参形态照 dispatch_gather 的 handles（数组
+  // 校验）；执行体复用 waitForTaskReply 注册表语义（周期语境无 stage 超时）。
+  if (name === 'wait_chains') {
+    const taskIds = call.arguments.taskIds;
+    if (!Array.isArray(taskIds) || !taskIds.every((t) => typeof t === 'string')) {
+      throw new Error('参数 "taskIds" 缺失或不是字符串数组');
+    }
+    const waitResult = await executeWaitChains(
+      taskIds,
+      config,
+      executionSessionId,
+      pmStreamSessionId,
+      ctx.abortSignal,
+    );
+    return JSON.stringify(waitResult);
   }
   if (name.startsWith('mcp:')) {
     // P2 isError 透传：服务端 isError:true 时 doExecuteTool 抛 McpToolError

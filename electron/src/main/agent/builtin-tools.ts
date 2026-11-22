@@ -11,7 +11,8 @@
 //   - getDispatchToolDefs：主 agent 给每个 sub agent 注册 dispatch:<slug> 工具。
 //     执行也由 runtime-entry 内联处理（发 dispatch 消息 → 等 task_reply）。
 //   - getOrchestrationToolDefs：v2.8.0 编排元语 5 工具面（followup / bg / gather /
-//     status / cancel）。声明在此，执行体在 dispatch-wait.ts，路由同 runtime-entry。
+//     status / cancel）+ C2 wait_chains 恢复等待。声明在此，执行体在
+//     dispatch-wait.ts，路由同 runtime-entry。
 //   - getBuiltinLoopToolDefs：task_complete 主动分段 / compact 上下文压缩两个
 //     chat loop 内联工具的声明（执行逻辑在 runChatLoop 工具循环顶部，不走 ToolModule）。
 //
@@ -108,6 +109,8 @@ export function getDispatchToolDefs(subAgents: SubAgentRef[]): LLMToolDef[] {
  * doExecuteTool。
  *   - 4 个静态名：dispatch_followup / dispatch_gather / dispatch_status / dispatch_cancel
  *   - dispatch_bg:<slug>：随 subAgents 动态生成（同 dispatch:<slug> 模式）
+ *   - wait_chains（C2 Task 1，C1 终审 Important-1）：对既有链恢复等待——注入
+ *     中断后的纯确认场景原语，防「重新 dispatch 重复劳动 / P2 唤醒风暴」
  * 描述面向 LLM 教学使用模式（bg 先派→干别的→gather 收 / 超时非错误 pending
  * 可再等 / cancel 长任务止损 / followup 仅用 dispatch 返回的 taskId——T6 review
  * M2 路由项：禁止 LLM 拿任务板 #T 序号或自造 ID 追问）。
@@ -125,6 +128,22 @@ export function getOrchestrationToolDefs(subAgents: SubAgentRef[]): LLMToolDef[]
           question: { type: 'string', description: '追问内容' },
         },
         required: ['taskId', 'question'],
+      },
+    },
+    {
+      name: 'wait_chains',
+      description:
+        '等待已存在的任务链完成——被中途输入（用户补充/裁决）打断后，若决策无需改动某条链，用本工具对它恢复等待；已完成的链立即返回其回执。勿对在途工作重新 dispatch（会生成新链重复劳动）。全部链 settle 后回执作为本工具结果一并返回，期间回合持续挂起；周期语境下等待无超时。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          taskIds: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '要等待的任务链 taskId 列表（来自被中断等待回填的 pendingChains 或 dispatch 返回值，最多 8 条）',
+          },
+        },
+        required: ['taskIds'],
       },
     },
     ...subAgents.map((sub) => ({

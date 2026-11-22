@@ -21,6 +21,12 @@
 // v2.8.0 Orchestration：新增 bg 句柄表（dispatch_bg 派发 / dispatch_gather 收割
 // 的内存态，spec 2026-09-12 orchestration-primitives §4）——handleTaskReply
 // 单点收口扩展：pendingReplies miss 后查 bgHandles 翻转句柄并唤醒 gather waiter。
+//
+// C2 Task 1（C1 终审 Important-1）：新增 wait_chains 恢复等待原语——注入中断
+// 后对**既有链**按 taskId 恢复等待（复用 pendingReplies 注册表语义，settle 事件
+// 本就 resolve 它）；决策轮期间已 settle 的链走子进程侧回执缓存立即返回
+// （bgHandles 语义参照——迟到收割/B4(ii) 主进程补投的回合内替代路径，
+// 零独立唤醒消息）。
 
 import {
   buildDispatchMessage,
@@ -96,6 +102,46 @@ interface PendingReply {
 /** pending dispatch 回执：task_id → 等待中的 Promise（主 agent 发出 dispatch 后注册） */
 const pendingReplies = new Map<string, PendingReply>();
 
+// === C2 Task 1：wait_chains 恢复等待的支持状态（C1 终审 Important-1） ===
+
+/** 注入中断链在册记录（resolveCycleInject 写入）：taskId → 回执消费身份快照 */
+interface InterruptedChainRecord {
+  ackSessionId: string;
+  ackAgentUserId: string;
+}
+
+/**
+ * 被注入中断的链册（本 PM 流派发、等待曾被 resolveCycleInject 打断）：
+ * wait_chains 只对本册链恢复等待——未知 taskId 不注册（防跨队长抢占他人
+ * 链回执的 ack 身份冒用）。生命周期与 pendingReplies 一致（runtime 子进程
+ * 退出即失效；跨轮在途由主进程 DispatchRegistry 兜底）。
+ */
+const interruptedChains = new Map<string, InterruptedChainRecord>();
+
+/** 已 settle 中断链的缓存回执（handleTaskReply 迟到路径写入，wait_chains 即时读取） */
+interface ChainReceipt {
+  status: string;
+  body: string;
+  toolCallsUsed: number;
+  ackSessionId: string;
+  ackAgentUserId: string;
+}
+
+/** 缓存回执表：taskId → 终态回执（幂等可重复收割——与 bgHandles settled 语义同型） */
+const chainReceipts = new Map<string, ChainReceipt>();
+
+/** wait_chains 单次入参链数上限（防滥用——与 BG_HANDLE_LIMIT 对齐） */
+export const WAIT_CHAINS_LIMIT = 8;
+/** 缓存回执保留上限（防长周期链回执无界累积——与 BG_SETTLED_CAP 同语义） */
+export const WAIT_RECEIPTS_CAP = 32;
+
+/** 缓存回执超限驱逐：按 Map 插入序删最旧（与 enforceSettledCap 同不变量维护方式） */
+function enforceWaitReceiptsCap(): void {
+  if (chainReceipts.size <= WAIT_RECEIPTS_CAP) return;
+  const oldest = chainReceipts.keys().next();
+  if (!oldest.done) chainReceipts.delete(oldest.value);
+}
+
 // === 周期语境（C1 Task 2，spec §5.1）：会话 → cycleNo 子进程内存表 ===
 
 /**
@@ -153,7 +199,8 @@ export function handleCycleContextIpc(msg: unknown): void {
 
 /** 测试用：清空周期语境会话表（用例隔离——与 __resetBgStateForTest 同批次调用）。
  * C1 Task 3 起一并清空 pendingReplies（注入解析的等待账本——残留跨用例会污染
- * 后续注入快照；清前逐条 clearTimeout，防 fake/real 切换后孤儿计时器触发 reject） */
+ * 后续注入快照；清前逐条 clearTimeout，防 fake/real 切换后孤儿计时器触发 reject）。
+ * C2 Task 1 起一并清空 wait_chains 支持状态（中断链册 + 缓存回执表） */
 export function __resetCycleStateForTest(): void {
   cycleSessions.clear();
   for (const pending of pendingReplies.values()) {
@@ -161,6 +208,8 @@ export function __resetCycleStateForTest(): void {
     pending.abortCleanup?.();
   }
   pendingReplies.clear();
+  interruptedChains.clear();
+  chainReceipts.clear();
 }
 
 // === C1 Task 3：cycle-inject 注入解析（spec §5.3，裁定 1「注入=可中断等待」） ===
@@ -203,6 +252,13 @@ export function resolveCycleInject(
   }));
   const body = JSON.stringify({ status: 'injected', pendingChains, note });
   for (const { taskId, pending } of hit) {
+    // C2 Task 1：被中断链入册（ack 身份快照取自原注册 entry）——决策轮期间
+    // settle 的迟到终态回执据此进 chainReceipts 缓存（handleTaskReply 迟到
+    // 路径），wait_chains 恢复等待时立即返回；同一链再次被中断则重写同键。
+    interruptedChains.set(taskId, {
+      ackSessionId: pending.ackSessionId,
+      ackAgentUserId: pending.ackAgentUserId,
+    });
     pending.abortCleanup?.();
     clearTimeout(pending.timer);
     pendingReplies.delete(taskId);
@@ -911,8 +967,26 @@ export function handleTaskReply(content: Record<string, unknown>): void {
       return;
     }
     if (reply.status !== 'in_progress') {
-      // 迟到终态（已超时或已处理）：清除残留的在途追问标记（若有）
+      // 清除残留的在途追问标记（若有）
       inFlightFollowups.delete(reply.task_id);
+      // C2 Task 1：注入中断链的迟到终态回执 → 子进程侧缓存（bgHandles 语义
+      // 参照）——决策轮期间链已 settle 但无等待者在册（注入消费掉了注册），
+      // 回执不丢弃：wait_chains 恢复等待时立即返回。缓存不主动 ack——若队长
+      // 始终未恢复等待，主进程空闲补投（B4(ii)）兜底送达，结果不丢。
+      const interrupted = interruptedChains.get(reply.task_id);
+      if (interrupted) {
+        interruptedChains.delete(reply.task_id);
+        chainReceipts.set(reply.task_id, {
+          status: reply.status,
+          body: reply.body,
+          toolCallsUsed: reply.tool_calls_used ?? 0,
+          ackSessionId: interrupted.ackSessionId,
+          ackAgentUserId: interrupted.ackAgentUserId,
+        });
+        enforceWaitReceiptsCap();
+        return;
+      }
+      // 迟到终态（已超时或已处理）
       console.warn(`[dispatch] 收到迟到的 task_reply（taskId=${reply.task_id}, status=${reply.status}）— 已超时或已处理`);
     }
     return;
@@ -1199,4 +1273,146 @@ export function executeCancel(
   // settled 超限驱逐（审查 C2）——cancel 即 settle，与 handleTaskReply 翻 done 同一不变量
   enforceSettledCap();
   return { status: 'cancelled' };
+}
+
+// === C2 Task 1：wait_chains 恢复等待执行体（C1 终审 Important-1，spec §5.3） ===
+
+/** wait_chains 单链收割条目（快照副本——不持句柄/缓存引用） */
+export interface WaitChainEntry {
+  taskId: string;
+  status: string;
+  body?: string;
+  toolCallsUsed?: number;
+}
+
+/** executeWaitChains 返回形状：done 已收割回执 / notes 不可等待链说明 */
+export interface WaitChainsResult {
+  done: WaitChainEntry[];
+  notes: string[];
+}
+
+/** bg 句柄 → wait_chains 收割条目（outcome 映射回执状态空间；cancelled 原样） */
+function waitEntryFromBg(taskId: string, h: BgHandle): WaitChainEntry {
+  if (h.status === 'cancelled') return { taskId, status: 'cancelled' };
+  return {
+    taskId,
+    status: h.outcome ?? 'completed',
+    ...(h.body !== undefined ? { body: h.body } : {}),
+    ...(h.toolCallsUsed !== undefined ? { toolCallsUsed: h.toolCallsUsed } : {}),
+  };
+}
+
+/**
+ * 恢复等待（wait_chains 工具执行体）：对**既有链**按 taskId 注册等待——注入
+ * 中断后队长决策「无需改动链」时调用，兄弟链继续跑、settle 回执回注为本工具
+ * 结果（不产生独立唤醒消息）。分派优先级（每 taskId）：
+ *   1. chainReceipts 缓存命中 → 立即返回（决策轮期间已 settle）+ 消费 ack
+ *      （防主进程空闲补投唤醒——B4(ii) 回合内替代）
+ *   2. bgHandles（dispatch_bg 链）→ 终态立即收快照 / 在途挂 gather waiter
+ *      （收割同款语义，不新建等待机器）
+ *   3. pendingReplies 已持有（同轮并行 dispatch 在等）→ 不重复注册，note 说明
+ *   4. interruptedChains 在册（本流注入中断链）→ 复用 waitForTaskReply 注册
+ *      等待（周期语境不武装 stage 超时；非周期渐进超时原样；pmStream 在册
+ *      ——后续注入仍可再次中断本等待）
+ *   5. 未知链 → note 不整体失败（gather not_found 先例；且防跨队长 ack 冒用）
+ *
+ * 全部 settle 后一并返回（隐式 all 语义——恢复等待即等齐再决策）。等待链
+ * failed/needs_input/超时的 reject 转为 done 条目（status=failed，正文保留）
+ * ——并行段 allSettled 兼容，失败可见不被吞；PM abort 原样 reject（回合
+ * 中断不是收割结果——与 executeGather 的 abort 纪律一致）。
+ */
+export async function executeWaitChains(
+  taskIds: string[],
+  config: RuntimeConfig,
+  executionSessionId: string | undefined,
+  pmStreamSessionId: string | undefined,
+  signal?: AbortSignal,
+): Promise<WaitChainsResult> {
+  if (taskIds.length === 0) return { done: [], notes: [] };
+  if (taskIds.length > WAIT_CHAINS_LIMIT) {
+    throw new Error(`等待链数已达上限（${WAIT_CHAINS_LIMIT}）——请分批恢复等待`);
+  }
+  // 入参去重保序（同 executeGather 首扫纪律）；收割条目按 taskId 归集、输出按
+  // 入参顺序回放（即时缓存与注册等待完成时序不同步——顺序对队长可预期）
+  const uniqueIds = taskIds.filter((id, i) => taskIds.indexOf(id) === i);
+  const entryById = new Map<string, WaitChainEntry>();
+  const notes: string[] = [];
+  const waits: Promise<void>[] = [];
+  const cycleCtx = sessionCycleCtx(executionSessionId);
+  for (const taskId of uniqueIds) {
+
+    const cached = chainReceipts.get(taskId);
+    if (cached) {
+      entryById.set(taskId, {
+        taskId,
+        status: cached.status,
+        body: cached.body,
+        toolCallsUsed: cached.toolCallsUsed,
+      });
+      // 消费确认（spec §6.1）：缓存回执被 wait_chains 收割 = PM 已收到结果，
+      // ack 身份用注入中断时快照（与原 dispatch 注册同源）
+      sendTaskReplyAckForEntry(taskId, cached.ackSessionId, cached.ackAgentUserId);
+      continue;
+    }
+
+    const bg = getBgHandle(taskId);
+    if (bg) {
+      if (bg.status !== 'in_flight') {
+        entryById.set(taskId, waitEntryFromBg(taskId, bg));
+        continue;
+      }
+      waits.push(
+        new Promise<void>((resolveWait) => {
+          void addGatherWaiter(taskId, (h) => {
+            entryById.set(taskId, waitEntryFromBg(taskId, h));
+            resolveWait();
+          });
+        }),
+      );
+      continue;
+    }
+
+    if (pendingReplies.has(taskId)) {
+      notes.push(`任务链 ${taskId} 已在本轮 dispatch 等待中——回执将由该等待送达，无需重复等待`);
+      continue;
+    }
+
+    if (interruptedChains.has(taskId)) {
+      waits.push(
+        waitForTaskReply(
+          taskId,
+          taskId,
+          config,
+          executionSessionId,
+          undefined,
+          signal,
+          cycleCtx,
+          pmStreamSessionId,
+        ).then(
+          (r) => {
+            entryById.set(taskId, {
+              taskId,
+              status: 'completed',
+              body: r.body,
+              toolCallsUsed: r.toolCallsUsed,
+            });
+          },
+          (err: unknown) => {
+            // PM abort 原样上抛（回合中断）；链失败/超时转收割条目（正文保留可见）
+            if (err instanceof Error && err.name === 'AbortError') throw err;
+            entryById.set(taskId, {
+              taskId,
+              status: 'failed',
+              body: err instanceof Error ? err.message : String(err),
+            });
+          },
+        ),
+      );
+      continue;
+    }
+
+    notes.push(`任务链 ${taskId} 不存在（未派发、非本流中断链或句柄已驱逐）`);
+  }
+  if (waits.length > 0) await Promise.all(waits);
+  return { done: uniqueIds.filter((id) => entryById.has(id)).map((id) => entryById.get(id)!), notes };
 }

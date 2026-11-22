@@ -78,6 +78,7 @@ ${subList}
 - dispatch_gather：收割后台句柄（mode="all" 全部完成 / "any" 任一完成）；超时不是错误——返回 { done, pending }，pending 句柄稍后可再 gather
 - dispatch_status / dispatch_cancel：查询单句柄状态 / 长任务止损取消
 - dispatch_followup：异步追问（仅可使用 dispatch 返回的 taskId，子 agent 保留全部上下文续答）——立即返回送达确认、不阻塞等待；回执完成后将作为新输入自动送达，期间可继续其他工作或直接结束本轮回复
+- wait_chains：等待已存在的链完成——周期中被中途输入（用户补充/裁决）打断后，对无需改动的兄弟链恢复等待（taskIds 取自被中断等待回填的 pendingChains）；已完成的链立即返回其回执；勿对在途工作重新 dispatch（会生成新链重复劳动）
 - 收割结果（gather / status）里的 toolCallsUsed 是系统客观计数——统计子 agent 工具用量以它为准，不要采信子 agent 回执中的自报数字
 - 委派测试/演示类任务时，在任务描述中明确指定子 agent 的产出目录为 .momo-scratch/<任务名>/——并行子 agent 各用各的子目录，避免相互踩踏与污染项目根
 
