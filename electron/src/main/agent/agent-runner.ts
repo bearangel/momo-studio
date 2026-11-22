@@ -705,13 +705,17 @@ export class AgentRunner {
     this.maybeFireIdle(
       active.lastFinish ? active.lastFinish.finishReason !== 'stop' : true,
     );
-    // v2.2 记忆 P2（spec §6.4 触发点）：任务正常收尾（非 error/abort）→
+    // v2.2 记忆 P2（spec §6.4 触发点）：任务正常收尾（非 error/abort/预算耗尽）→
     // fire-and-forget 触发记忆提取。gate 口径与 transitionTaskTerminal 的
     // failed/cancelled 判定对齐：task-end 携带 error、或前置 end chunk
-    // finishReason 为 error/interrupted 时不触发；绝不 await（铁律：不阻塞收尾链路）。
+    // finishReason 为 error/interrupted/budget_exhausted（§4.3 独立失败结局）
+    // 时不触发；绝不 await（铁律：不阻塞收尾链路）。
     const finishReason = active.lastFinish?.finishReason;
     const completedNormally =
-      taskEndInfo?.error === undefined && finishReason !== 'error' && finishReason !== 'interrupted';
+      taskEndInfo?.error === undefined &&
+      finishReason !== 'error' &&
+      finishReason !== 'interrupted' &&
+      finishReason !== 'budget_exhausted';
     if (completedNormally) {
       scheduleExtraction(active.executionSessionId, { taskId: active.taskId });
     }
@@ -721,8 +725,10 @@ export class AgentRunner {
    * C1：task-end 终态映射。
    *   - task-end 携带 error（子进程错误路径）→ failed
    *   - 前置 end chunk finishReason=error → failed（防御：error 未透传到 task-end）
+   *   - 前置 end chunk finishReason=budget_exhausted → failed + outcome=budget_exhausted
+   *     （spec 2026-11-22 §4.3：预算耗尽独立结局——不是成功也不是 infra 异常）
    *   - 前置 end chunk finishReason=interrupted（abortStream / abort_dispatch）→ cancelled
-   *   - 其余（stop / budget_exhausted 正常返回）→ completed
+   *   - 其余（stop 正常返回）→ completed
    * 幂等与合法性：任务行已是终态（如用户提前 task:cancel）或转换不合法时
    * 记日志跳过，绝不抛错（本方法运行在 child message 事件回调里）。
    */
@@ -781,10 +787,12 @@ export class AgentRunner {
       }
     }
     // v2 写路径收敛（§9.3 行1，Task 15）：in_progress → completed 直达边已删——
-    //   - 正常收尾（stop / budget_exhausted）→ submitRun（两段式第一段：任务
-    //     submitted；dispatch 簿记行 auto_accept 提交即验收直达 completed；
-    //     循环续期随 completeAcceptance 单点触发）
-    //   - 失败（error）→ failRun；中断（interrupted）→ cancelActiveRun
+    //   - 正常收尾（stop）→ submitRun（两段式第一段：任务 submitted；dispatch
+    //     簿记行 auto_accept 提交即验收直达 completed；循环续期随 completeAcceptance
+    //     单点触发）
+    //   - 失败（error）→ failRun；预算耗尽（budget_exhausted）→ failRun 独立结局
+    //     （spec 2026-11-22 §4.3：不按成功掩盖，可 followup 减轻重派）；
+    //     中断（interrupted）→ cancelActiveRun
     // usage 累积与 toolCallsUsed 是非状态副作用字段，先行独立落账
     //（服务函数不透传 extraPatch；updateTask 不触碰 status——收敛纪律）
     const usageDelta = taskEndInfo?.usageTotal;
@@ -802,6 +810,9 @@ export class AgentRunner {
     try {
       if (failed) {
         failRun(taskId, taskEndInfo?.error ?? active.lastFinish?.error ?? 'agent 执行出错');
+      } else if (active.lastFinish?.finishReason === 'budget_exhausted') {
+        // spec §4.3：预算耗尽独立结局——不是成功也不是 infra 异常；可 followup 减轻重派
+        failRun(taskId, '工具预算耗尽（budget_exhausted）', 'budget_exhausted');
       } else if (active.lastFinish?.finishReason === 'interrupted') {
         cancelActiveRun(taskId, '用户中断');
       } else {
