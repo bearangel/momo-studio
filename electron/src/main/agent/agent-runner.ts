@@ -444,9 +444,16 @@ export class AgentRunner {
           };
         }
         if (task.taskId === null) {
-          // ephemeral chat：无后续 IPC 依赖，保持旧语义——end 即回收
+          // ephemeral chat：无后续 IPC 依赖——end 即回收；唯一例外是常驻判定
+          // 命中（周期模型 §5.2：队长周期存续期常驻——队长回合的生产形态就是
+          // ephemeral，谓词只在 task-driven 收尾消费则本扩展成死代码）。
+          // 判定失败按不常驻处理（与 finalizeActiveTask 收尾语义对齐）
           child.off('message', messageHandler);
-          this.opts.warmPool.release(runtime);
+          if (this.hasWaitingDispatchWork()) {
+            this.opts.warmPool.releaseResident(this.opts.agentAssignmentId, runtime);
+          } else {
+            this.opts.warmPool.release(runtime);
+          }
           this.activeTasks.delete(task.streamSessionId);
           // 进程组收割 + 逃逸补扫（与 finalizeActiveTask 同语义——普通用户
           // 对话回合全走本路径，漏钩即全量泄漏）
@@ -877,19 +884,39 @@ export class AgentRunner {
   }
 
   /**
-   * 常驻判定（spec §4.1）：本 agent 名下是否存在「等待人/等待裁决」的 dispatch 行。
-   * 查询键 assignee_agent_id（ledger insert 投影保证写入，followup 复位同步刷新）。
+   * 常驻判定（spec 2026-11-22-dispatch-scheduling §4.1 + 周期模型 spec §5.2）：
+   * 两向任一命中即常驻——
+   *   ① 本 agent 名下存在「等待人/等待裁决」的 dispatch 行（P1 既有判定，
+   *      查询键 assignee_agent_id——ledger insert 投影保证写入，followup 复位
+   *      同步刷新）
+   *   ② 本 agent 是某未闭合周期会话的 leader（周期模型 C1 Task 4：周期存续期
+   *      队长常驻——会话归属经 session_members is_leader 判定，锚点行 open 即
+   *      周期未闭合。生产不变量「同会话至多一个 open 锚点」（routeDispatch 仅在
+   *      无 open 锚点时 insert）下 EXISTS 任意 open 行与「最新锚点 open」等价；
+   *      单条 SQL 一带出，session_id 过滤吃 idx_messages_room_created 既有索引）
    * 查询失败不阻塞收尾——宁可少常驻（下回合冷启动）不可断链。
    */
   private hasWaitingDispatchWork(): boolean {
     try {
       const row = getDb()
         .prepare(
-          `SELECT 1 FROM tasks
-            WHERE origin='dispatch' AND status='waiting_human' AND assignee_agent_id=?
-            LIMIT 1`,
+          `SELECT 1 AS hit WHERE EXISTS (
+             SELECT 1 FROM tasks
+              WHERE origin='dispatch' AND status='waiting_human' AND assignee_agent_id=?
+           ) OR EXISTS (
+             SELECT 1
+               FROM session_members sm
+              WHERE sm.instance_id=? AND sm.is_leader=1
+                AND EXISTS (
+                  SELECT 1 FROM messages m
+                   WHERE m.session_id=sm.session_id
+                     AND m.sender='system' AND m.event_type='cycle_anchor'
+                     AND json_extract(m.body,'$.status')='open'
+                )
+           )
+           LIMIT 1`,
         )
-        .get(this.opts.agentAssignmentId);
+        .get(this.opts.agentAssignmentId, this.opts.agentAssignmentId);
       return row !== undefined;
     } catch {
       return false;
