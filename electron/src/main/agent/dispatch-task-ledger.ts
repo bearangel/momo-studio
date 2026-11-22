@@ -217,6 +217,18 @@ export function ledgerSettleDispatch(
     // 钩子到此为止，usage 不双计（模块头「已提交 → 不写」契约的原位落实；
     // 旧「提交即验收直达 completed」下该场景由上方终态分支吸收）
     if (outcome === 'completed' && row.status === 'submitted') return;
+    // 终审 M-1：等待态幂等闸前置到 usage 写之前——run 已 waiting_human（闸拦转
+    // 等待 / 裁决等待 / 提问等待）= 同 run 的重复回执，提前返回不再累积 usage
+    //（旧序先写 usage 再判等待，重复回执双计；模块头「已等人 → 不写」契约的
+    // 原位落实。首次转等待的回执不受影响——此时 run 尚非等待态，照常写 usage
+    // 后由下方分支转等待）
+    if (getActiveRun(taskId)?.status === 'waiting_human') {
+      logger.info('dispatch 账本 settle：run 已等待中，重复回执幂等跳过（usage 不再累积）', {
+        taskId,
+        outcome,
+      });
+      return;
+    }
     // usage 累积先行（服务函数不透传 extraPatch；非状态副作用字段独立落账——
     // 跳过分支已在上方返回，同一 run 的重复钩子不双计）
     if (usage) {
@@ -232,7 +244,8 @@ export function ledgerSettleDispatch(
       // resume 链续跑，交付语义由下一轮 settle/submit 承接
       const active = getActiveRun(taskId);
       if (active && countPendingNonAcceptance(active.id) > 0) {
-        if (active.status !== 'waiting_human') enterWaitingHuman(taskId);
+        // 上方前置闸已保证此处 run 非等待态——直达转等待
+        enterWaitingHuman(taskId);
         logger.info('dispatch 账本 settle 回执转等待：未决请求在先', { taskId });
         return;
       }
@@ -259,11 +272,10 @@ export function ledgerSettleDispatch(
     //     行**——队长不是 human，不占用户请求面
     //   - 无 adjudication 结构（存量链 / 异常防御）→ 旧行为：requestHuman
     //     question 用户卡；run waiting_human 由 requestHuman 内部 enterWaitingHuman
-    //     落定。重复钩子幂等（run 已 waiting_human 时跳过——两路径共用）
+    //     落定。重复钩子幂等已由上方前置闸承接（run 等待中即返回，不再建卡）
     const adjudication = outcome === 'needs_input' ? parseAdjudicationBody(body) : undefined;
     const sessionId = row.executionSessionId ?? row.sourceSessionId;
     if (outcome === 'needs_input' && adjudication) {
-      if (getActiveRun(taskId)?.status === 'waiting_human') return;
       enterWaitingHuman(taskId);
       return;
     }
@@ -271,7 +283,6 @@ export function ledgerSettleDispatch(
       logger.warn('dispatch 账本 settle：needs_input 行无会话，无法生成人工请求', { taskId });
       return;
     }
-    if (getActiveRun(taskId)?.status === 'waiting_human') return;
     requestHuman({
       sessionId,
       kind: 'question',

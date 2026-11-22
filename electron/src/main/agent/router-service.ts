@@ -1093,7 +1093,9 @@ export class RouterService {
    */
   private async deliverChainResult(h: DispatchChainHandle): Promise<void> {
     if (hasReceiptRow(h.sessionId, h.taskId)) {
-      logger.warn('dispatch 回执查重命中——跳过投递（防上游状态机缺陷重复污染会话）', { taskId: h.taskId });
+      // followup 轮正常路径（终审 M-2）：上一轮回执行已在库，后续轮自动送达让位
+      // 于 followup 投递——info 级即可，非疑似缺陷
+      logger.info('dispatch 回执查重命中——跳过投递（followup 轮正常路径）', { taskId: h.taskId });
       return;
     }
     const streamSessionId = randomUUID();

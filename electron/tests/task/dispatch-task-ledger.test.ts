@@ -13,7 +13,7 @@ import os from 'node:os';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { getTask, listTasks, updateTask } from '../../src/main/storage/tasks/repo';
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
-import { listByTask } from '../../src/main/storage/tasks/human-requests-repo';
+import { insertHumanRequest, listByTask } from '../../src/main/storage/tasks/human-requests-repo';
 import {
   ledgerInsertDispatch,
   ledgerSettleDispatch,
@@ -214,7 +214,9 @@ describe('D4 Task 5③ submitRun 闸拦转等待（回执不丢）', () => {
     });
     expect(getActiveRun(CHAIN.taskId)!.status).toBe('waiting_human');
 
-    expect(() => ledgerSettleDispatch(CHAIN.taskId, 'completed', '交付说明')).not.toThrow();
+    expect(() =>
+      ledgerSettleDispatch(CHAIN.taskId, 'completed', '交付说明', { promptTokens: 100, completionTokens: 50 }),
+    ).not.toThrow();
 
     // 回执不丢：run 停 waiting_human（未提交未失败），任务投影等待——答复后经
     // 既有 resume 链续跑，交付语义由下一轮 settle/submit 承接
@@ -223,22 +225,33 @@ describe('D4 Task 5③ submitRun 闸拦转等待（回执不丢）', () => {
     expect(getTask(CHAIN.taskId)!.status).toBe('waiting_human');
     // 不建验收面（未过提交闸）
     expect(listByTask(CHAIN.taskId).filter((r) => r.kind === 'acceptance')).toHaveLength(0);
+    // 终审 M-1：run 已等待中 = 重复钩子语义，usage 不累积
+    expect(getTask(CHAIN.taskId)!.actualTokens ?? 0).toBe(0);
   });
 
-  it('闸拦幂等：waiting_human 上的重复 completed 回执不炸不改态', () => {
+  it('闸拦幂等（终审 M-1）：running 撞闸转等待的首份回执计一次 usage，重复回执不再累积', () => {
     ledgerInsertDispatch({ ...CHAIN, taskId: 'd4-gate-002' });
     const run = getActiveRun('d4-gate-002')!;
-    requestHuman({
+    // 生产形态（run 尚 running 时回执到达）：manual_action 挂 run 但 run 未转等待
+    // ——insertHumanRequest 直插不触碰 run 状态，回执由 settle 走闸拦转等待
+    insertHumanRequest({
       sessionId: 'sess-d4',
-      kind: 'question',
-      title: '确认',
-      prompt: '确认一下',
+      kind: 'manual_action',
+      title: '请部署预览',
+      prompt: '人工部署预览环境',
       taskId: 'd4-gate-002',
       runId: run.id,
+      deadlineAt: null,
+      timeoutPolicy: 'keep_waiting',
     });
-    ledgerSettleDispatch('d4-gate-002', 'completed', '第一份迟到回执');
-    ledgerSettleDispatch('d4-gate-002', 'completed', '第二份迟到回执');
+    expect(getActiveRun('d4-gate-002')!.status).toBe('running');
+
+    ledgerSettleDispatch('d4-gate-002', 'completed', '第一份回执', { promptTokens: 120, completionTokens: 80 });
+    ledgerSettleDispatch('d4-gate-002', 'completed', '第二份重复回执', { promptTokens: 120, completionTokens: 80 });
+
     expect(getActiveRun('d4-gate-002')!.status).toBe('waiting_human');
+    // 首份计数、重复不双计：两次回执后 usage 只计一次（120+80=200）
+    expect(getTask('d4-gate-002')!.actualTokens).toBe(200);
   });
 });
 

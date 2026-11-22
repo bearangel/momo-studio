@@ -18,6 +18,8 @@
 # submit_task 提交验收，complete_task 改为 submit_task 废弃别名）——
 # defaultTools 70 → 72。
 #
+# 2026-11-20 git 工具域下线 72→62（git 专用工具组退役，git 操作经 bash）。
+#
 # 2026-11-22 P2 调度线性化：+request_adjudication 裁决请求（dispatch 子任务
 # 中对队长的裁决通道，spec 2026-11-22-dispatch-scheduling §5.2）；Task 4 验收
 # 归属再 +accept_task / reject_task（队长侧验收裁决，§5.4）——defaultTools 65。
