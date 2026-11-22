@@ -18,6 +18,7 @@ import type {
   GitImportResult,
   GroupRow,
   ImMessage,
+  LaneStatus,
   MarkOnboardingDoneInput,
   McpConfigUpdateInput,
   McpConfigView,
@@ -473,6 +474,14 @@ const api: ApiSurface = {
       ipcRenderer.on('session:pendingDispatch', handler);
       return () => {
         ipcRenderer.off('session:pendingDispatch', handler);
+      };
+    },
+    // P3 泳道地基（spec §6.3）：任务链实时状态推送（不落库，泳道 header 状态行数据源）
+    onLaneStatus: (callback) => {
+      const handler = (_evt: IpcRendererEvent, status: LaneStatus): void => callback(status);
+      ipcRenderer.on('session:onLaneStatus', handler);
+      return () => {
+        ipcRenderer.off('session:onLaneStatus', handler);
       };
     },
   },

@@ -154,16 +154,10 @@ describe('MessageList 流式生成自动贴底（v2.2 修复）', () => {
 });
 
 // ────────────────────────────────────────────────────────────────────────────
-// 2026-11-11 展示优化：【进度分段】行贴底豁免。
-// 契约：进度行是纯可见性行、不唤醒回合（spec §5.3 锚点语义是回执唤醒回合），
-// 用户滚离底部时到达不拽回；dispatch 回执与 owner 行保留贴底。body 用与主进程
-// router-service.maybeEmitProgressSegment 逐字一致的生产模板。
-describe('MessageList 进度分段贴底豁免（2026-11-11 展示优化）', () => {
-  /** 生产模板拼 body（契约对齐主进程） */
-  function progressBody(label: string, toolCalls: number, changes: number): string {
-    return `【进度分段】子任务 ${label} 进行中 · 工具调用累计 ${toolCalls} 次 · 文件变更累计 ${changes} 处`;
-  }
-
+// system/owner 行贴底契约（spec §5.3 锚点 = 回执唤醒回合）。
+// 2026-11-22 P3：【进度分段】贴底豁免随生产端退役删除——存量分段行无实时
+// 追加面，system 行统一保留贴底语义。
+describe('MessageList system/owner 行贴底（P3 后无豁免）', () => {
   /** 公共前置：渲染 [m1] 后滚离底部（scrollTop=0 → 距底 600 > 120），清空初始贴底记录 */
   function setupScrolledAway(): HTMLElement {
     seedSession([makeMsg({ id: 'm1', streamSessionId: 'ss-1' })]);
@@ -183,13 +177,6 @@ describe('MessageList 进度分段贴底豁免（2026-11-11 展示优化）', ()
       });
     });
   }
-
-  it('滚离底部时进度行到达 → 不贴底（不打断上翻阅读）', async () => {
-    setupScrolledAway();
-    appendRow(makeMsg({ id: 'p1', sender: 'system', body: progressBody('重构登录模块', 3, 1) }));
-    await new Promise((r) => setTimeout(r, 120));
-    expect(scrollToCalls).toHaveLength(0);
-  });
 
   it('滚离底部时 dispatch 回执行到达 → 仍贴底（回执唤醒回合语义保留）', async () => {
     setupScrolledAway();

@@ -274,6 +274,8 @@ interface DispatchOnceOpts {
   executionSessionId?: string;
   /** dev 行为日志标签（同步路径沿用 '→ dispatch' 零变化；bg 路径 '→ dispatch_bg'） */
   traceLabel?: string;
+  /** 泳道/看板短标题（P3 §6.2）——dispatch 工具 title? 实参，随 content 透传 */
+  title?: string;
   /**
    * 消息构建后、发送前的同步回调：注册各自等待态（同步注册 pendingReplies /
    * bg 注册 bgHandles）——维持「先注册后发送」防竞态纪律，子 agent 极快回执
@@ -312,6 +314,7 @@ function dispatchOnce(
     deadlineMs: DISPATCH_TOTAL_TIMEOUT_MS,
     toolStreamSessionId: opts.pmStreamSessionId,
     subStreamSessionId: opts.subStreamSessionId,
+    ...(opts.title !== undefined ? { title: opts.title } : {}),
   });
 
   opts.onBuilt?.(dispatch.content.task_id, sub);
@@ -420,6 +423,8 @@ export async function executeDispatch(
    * 否则 PM 会阻塞到渐进式超时（3+6=9 分钟）才退出，期间停止按钮无效。
    */
   signal?: AbortSignal,
+  /** 泳道/看板短标题（P3 §6.2）——dispatch 工具 title? 实参透传 */
+  title?: string,
 ): Promise<{ body: string; toolCallsUsed: number }> {
   // dispatchOnce 恒调 onBuilt（本调用必给）——onBuilt 同步执行于发送前，
   // resultPromise 在 return 前必已赋值
@@ -429,6 +434,7 @@ export async function executeDispatch(
     pmStreamSessionId,
     executionSessionId,
     traceLabel: '→ dispatch',
+    ...(title !== undefined ? { title } : {}),
     onBuilt: (taskId) => {
       resultPromise = waitForTaskReply(
         taskId,
@@ -767,6 +773,8 @@ export async function executeDispatchBg(
   subStreamSessionId?: string,
   pmStreamSessionId?: string,
   executionSessionId?: string,
+  /** 泳道/看板短标题（P3 §6.2）——dispatch_bg 工具 title? 实参透传 */
+  title?: string,
 ): Promise<{ taskId: string }> {
   // 在途上限（spec §4.2）：≥ BG_HANDLE_LIMIT → 报错含在途清单，教 LLM 先 gather/cancel
   const inFlight = listInFlightBg();
@@ -779,6 +787,7 @@ export async function executeDispatchBg(
     pmStreamSessionId,
     executionSessionId,
     traceLabel: '→ dispatch_bg',
+    ...(title !== undefined ? { title } : {}),
     onBuilt: (tid) => {
       // 先注册句柄，再发送——与同步路径 pendingReplies 同防竞态纪律
       bgHandles.set(tid, {

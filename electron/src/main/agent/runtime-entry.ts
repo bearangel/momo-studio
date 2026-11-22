@@ -2735,8 +2735,10 @@ export async function doExecuteTool(
   if (name.startsWith('dispatch:')) {
     const subSlug = name.slice('dispatch:'.length);
     const task = argToString(call.arguments.task, 'task');
+    // P3 §6.2：短标题可选实参（≤20 字）——缺省不携带（账本层截断简报兜底）
+    const title = typeof call.arguments.title === 'string' ? call.arguments.title : undefined;
     // v1.5.1：传 abortSignal，PM 在 await dispatch 时也能响应停止按钮
-    const dispatchResult = await executeDispatch(subSlug, task, config, toolStreamSessionId, pmStreamSessionId, executionSessionId, ctx.abortSignal);
+    const dispatchResult = await executeDispatch(subSlug, task, config, toolStreamSessionId, pmStreamSessionId, executionSessionId, ctx.abortSignal, title);
     if (dispatchInfo) dispatchInfo.toolCallsUsed = dispatchResult.toolCallsUsed;
     return dispatchResult.body;
   }
@@ -2755,6 +2757,8 @@ export async function doExecuteTool(
   if (name.startsWith('dispatch_bg:')) {
     const subSlug = name.slice('dispatch_bg:'.length);
     const task = argToString(call.arguments.task, 'task');
+    // P3 §6.2：短标题可选实参（≤20 字）——缺省不携带（账本层截断简报兜底）
+    const title = typeof call.arguments.title === 'string' ? call.arguments.title : undefined;
     // 子任务预算不接受 LLM 实参（2026-11-22 起 schema 已删 toolBudget，残值忽略
     // ——预算一律跟随用户预设解析链，纵深防御见 runTaskChatLoop）
     // T4 硬性：预生成 subStreamSessionId 透传（句柄存它——dispatch_cancel 级联
@@ -2783,6 +2787,7 @@ export async function doExecuteTool(
         subStreamSessionId,
         pmStreamSessionId,
         executionSessionId,
+        title,
       );
     } catch (err) {
       // F2 回链：派发失败也必须给 chip 终态（failed）——否则聚合器收敛误判

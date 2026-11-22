@@ -84,13 +84,6 @@ export const HEARTBEAT_DEAD_THRESHOLD_MS = 3 * HEARTBEAT_INTERVAL_MS;
  */
 export const CHAIN_SETTLED_CAP = 64;
 
-/**
- * 进度分段最小间隔（2026-11-04 事故 B 面）：同链两条【进度分段】会话行的
- * 最小时间距离。事件时判定（routeTaskReply 心跳 piggyback 的时间检查），
- * 非定时器——且自上次发射后无新工具活动时永不发射。
- */
-export const PROGRESS_SEGMENT_INTERVAL_MS = 2 * 60_000;
-
 /** register 入参（routeDispatch 从 dispatch 事件 content 提取） */
 export interface RegisterChainInput {
   taskId: string;
@@ -129,8 +122,6 @@ export interface InFlightChain {
 export class DispatchRegistry {
   private readonly chains = new Map<string, DispatchChainHandle>();
   private readonly nowFn: () => number;
-  /** 进度分段节流状态（taskId → 上次发射时刻 + 发射时的工具调用计数）——链单例内存态，重启丢失可接受 */
-  private readonly progressThrottle = new Map<string, { lastEmitAt: number; lastToolCount: number }>();
 
   constructor(opts?: { now?: () => number }) {
     this.nowFn = opts?.now ?? ((): number => Date.now());
@@ -166,7 +157,6 @@ export class DispatchRegistry {
       existing.subStreamSessionId = input.subStreamSessionId;
       existing.pmStreamSessionId = input.pmStreamSessionId;
       existing.round += 1;
-      this.progressThrottle.delete(input.taskId); // 新一轮进度从零起算（首条 ≥1 活动即发）
       return true;
     }
     const now = this.nowFn();
@@ -201,37 +191,9 @@ export class DispatchRegistry {
     return true;
   }
 
-  /**
-   * 进度分段闸门（2026-11-04 事故 B 面，routeTaskReply 心跳 piggyback 消费）：
-   *  - 首条：≥1 工具活动立即放行（用户尽快看到「动起来了」），零活动不放行
-   *  - 后续：距上次发射 ≥ PROGRESS_SEGMENT_INTERVAL_MS 且工具计数较上次发射
-   *    有增长才放行（双闸——静默链永不刷屏，83 分钟零信号的事故面不复发）
-   * 放行即落位新节流状态（调用方免二次记账）。纯内存时间检查，无定时器。
-   */
-  progressGate(taskId: string, toolCalls: number): boolean {
-    const h = this.chains.get(taskId);
-    if (!h || h.status !== 'in_flight') return false;
-    const now = this.nowFn();
-    const st = this.progressThrottle.get(taskId);
-    if (st === undefined) {
-      if (toolCalls < 1) return false;
-    } else {
-      if (toolCalls <= st.lastToolCount) return false;
-      if (now - st.lastEmitAt < PROGRESS_SEGMENT_INTERVAL_MS) return false;
-    }
-    this.progressThrottle.set(taskId, { lastEmitAt: now, lastToolCount: toolCalls });
-    return true;
-  }
-
-  /** 链终态 / 取消时清理进度分段节流状态（防 Map 无界增长；settle/cancel/sweep 共用） */
-  private clearProgressState(taskId: string): void {
-    this.progressThrottle.delete(taskId);
-  }
-
   /** 测试用：清空全部链（生产禁用——经模块级 __resetDispatchRegistryForTest） */
   clear(): void {
     this.chains.clear();
-    this.progressThrottle.clear();
   }
 
   /**
@@ -269,7 +231,6 @@ export class DispatchRegistry {
     h.body = body;
     h.toolCallsUsed = toolCallsUsed ?? 0;
     h.completedAt = this.nowFn();
-    this.clearProgressState(taskId);
     this.enforceSettledCap();
     return { ...h };
   }
@@ -291,7 +252,6 @@ export class DispatchRegistry {
     h.body = body;
     h.toolCallsUsed = h.toolCallsUsed ?? 0;
     h.completedAt = this.nowFn();
-    this.clearProgressState(taskId);
     this.enforceSettledCap();
     return { ...h };
   }
@@ -326,7 +286,6 @@ export class DispatchRegistry {
     if (!h || h.status !== 'in_flight') return undefined;
     h.status = 'cancelled';
     h.completedAt = this.nowFn();
-    this.clearProgressState(taskId);
     this.enforceSettledCap();
     return { ...h };
   }
@@ -338,7 +297,6 @@ export class DispatchRegistry {
       if (h.pmStreamSessionId !== pmStreamSessionId || h.status !== 'in_flight') continue;
       h.status = 'cancelled';
       h.completedAt = this.nowFn();
-      this.clearProgressState(h.taskId);
       out.push(h.taskId);
     }
     if (out.length > 0) this.enforceSettledCap();
@@ -352,7 +310,6 @@ export class DispatchRegistry {
       if (h.sessionId !== sessionId || h.status !== 'in_flight') continue;
       h.status = 'cancelled';
       h.completedAt = this.nowFn();
-      this.clearProgressState(h.taskId);
       out.push(h.taskId);
     }
     if (out.length > 0) this.enforceSettledCap();
@@ -499,7 +456,6 @@ export class DispatchRegistry {
       h.body = `子 agent 心跳超时（${Math.round(silentMs / 1000)} 秒无进度信号），判定无响应`;
       h.toolCallsUsed = h.toolCallsUsed ?? 0;
       h.completedAt = now;
-      this.clearProgressState(h.taskId);
       this.enforceSettledCap();
       dead.push({ taskId: h.taskId, pmAssignmentId: h.pmAssignmentId, reason: h.body });
     }

@@ -8,8 +8,8 @@ import { cn } from '../../lib/cn';
 import { formatHHmm } from '../../lib/time';
 import { avatarEmoji, shortName } from './avatars';
 
-// 兼容 re-export（2026-11-13 实现下沉 lib/time）：既有 import 方（含
-// lib/progress-segment 之外可能出现的直接引用）不破——新代码请直接 import lib/time
+// 兼容 re-export（2026-11-13 实现下沉 lib/time）：既有 import 方不破——
+// 新代码请直接 import lib/time
 export { formatHHmm } from '../../lib/time';
 
 interface Props {

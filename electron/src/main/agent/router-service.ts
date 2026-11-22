@@ -39,7 +39,7 @@ import { countToolCallsForTask } from '../audit/query';
 import { insertMessage, hasReceiptRow } from '../storage/messages/repo';
 import { getTask } from '../storage/tasks/repo';
 import { getDb } from '../storage/db';
-import { writeStreamStartFailure, pushSessionMessage, abortStreamBySessionId } from './stream-relay';
+import { writeStreamStartFailure, pushSessionMessage, pushLaneStatus, abortStreamBySessionId } from './stream-relay';
 import type { AdjudicationSignalPayload } from './tools/types';
 import type { DispatchAcceptanceEvent } from '../task/lifecycle-runs';
 import type { AgentRunner, TaskConfig } from './agent-runner';
@@ -50,7 +50,7 @@ import { expandMessageContext } from '../im/context-expander';
 import { resolveVisionCapability } from './spawn-helpers';
 import { collectRecentSessionImages } from './turn-reconstructor';
 import type { ExpandedContext } from './runtime-config';
-import type { MessageContext } from '../../../../renderer/src/ipc/types';
+import type { MessageContext, LanePhase } from '../../../../renderer/src/ipc/types';
 
 // === v2.9 事件驱动 dispatch：runner 空闲通知通道（依赖注入，与 setBridgeRouter 同法） ===
 // runtime-registry 构造 AgentRunner 时注入 onIdle = notifyRunnerIdle；router-bootstrap
@@ -125,6 +125,9 @@ export function notifyTaskUserAction(taskId: string, action: TaskUserAction): vo
 
 /** B3：taskId 进入注册表 / 文件名 / 提示文本前的合法形状（拒绝路径穿越与控制字符） */
 const SAFE_TASK_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** lane-status 同链推送最小间隔（P3 spec §6.3；phase 翻转不受此窗约束） */
+export const LANE_STATUS_MIN_INTERVAL_MS = 5_000;
 
 /** B3：taskId 进入提示文本前的净化——剥离控制字符（防伪造消息结构注入 PM 上下文） */
 function safeTaskIdText(taskId: string): string {
@@ -675,14 +678,18 @@ export class RouterService {
     }
 
     // D4 账本投影（spec 2026-10-31-ledger-storage-package §3.2）：registry → tasks
-    // 单向簿记（followup 复用 = updateTask 权威复位；失败只 warn 不断链）
+    // 单向簿记（followup 复用 = updateTask 权威复位；失败只 warn 不断链）；
+    // title = dispatch 短标题（P3 §6.2，缺省账本层截断 body）
     ledgerInsertDispatch({
       taskId,
       body: typeof content.body === 'string' ? content.body : '',
+      ...(typeof content.title === 'string' ? { title: content.title } : {}),
       pmAssignmentId: dispatchFrom,
       subAssignmentId: assignmentId,
       sessionId: roomId,
     });
+    // lane-status：链诞生首轮推送（active + 计数起点）——泳道随首条链消息就位
+    this.maybePushLaneStatus(taskId);
 
     const body = this.extractBody(content);
     // P0-7：优先用 PM 预生成的 sub_stream_session_id（与 renderer chip 的查找键
@@ -818,6 +825,7 @@ export class RouterService {
     // v2.9：链注册表取消——cancelled 恒不投递（abort 止损后的迟到回执不唤醒 PM）
     dispatchRegistry.cancel(taskId);
     ledgerCancelDispatch(taskId); // D4：账本投影
+    this.maybePushLaneStatus(taskId); // lane-status：取消终态即时推送
     if (this.opts.runners.size === 0) {
       // 无 runner 可广播——子 agent 未启动 / 已停止 / 进程重启中。abort 信号丢失，
       // 兜底交给 PM 侧 abort 后 reject（dispatch-wait onAbort）+ 子 agent 自身的
@@ -862,6 +870,7 @@ export class RouterService {
       const h = dispatchRegistry.get(taskId);
       if (h?.subStreamSessionId) this.broadcastAbortDispatch(taskId, h.subStreamSessionId);
       ledgerCancelDispatch(taskId); // D4：账本投影
+      this.maybePushLaneStatus(taskId); // lane-status：取消终态即时推送
     }
     const stopped = abortStreamBySessionId(lane.streamSessionId);
     logger.info('abortTurn 完成', { sessionId, stoppedStream: stopped });
@@ -875,6 +884,7 @@ export class RouterService {
       const h = dispatchRegistry.get(taskId);
       if (h?.subStreamSessionId) this.broadcastAbortDispatch(taskId, h.subStreamSessionId);
       ledgerCancelDispatch(taskId); // D4：账本投影
+      this.maybePushLaneStatus(taskId); // lane-status：取消终态即时推送
     }
     let stoppedStreams = 0;
     for (const runner of this.opts.runners.values()) {
@@ -901,6 +911,7 @@ export class RouterService {
     if (!chain || chain.status !== 'in_flight') return { status: 'not_found' };
     dispatchRegistry.cancel(chain.taskId);
     ledgerCancelDispatch(chain.taskId); // D4：账本投影
+    this.maybePushLaneStatus(chain.taskId); // lane-status：取消终态即时推送
     if (chain.subStreamSessionId) this.broadcastAbortDispatch(chain.taskId, chain.subStreamSessionId);
     return { status: 'cancelled' };
   }
@@ -941,10 +952,11 @@ export class RouterService {
       }
     }
     if (status === 'in_progress') {
-      // 心跳续命 + 进度分段行 piggyback（2026-11-04 事故 B 面）：maybeEmit 内
-      // 无 notify / 投递路径——纯会话可见性，不改变「心跳不唤醒 PM」的既有语义
+      // 心跳续命 + lane-status piggyback（原【进度分段】挂点，P3 §6.3 改道实时
+      // 通道）：maybePush 内无 notify / 投递路径——纯泳道可见性，不改变
+      // 「心跳不唤醒 PM」的既有语义
       if (dispatchRegistry.heartbeat(taskId)) {
-        this.maybeEmitProgressSegment(taskId);
+        this.maybePushLaneStatus(taskId);
       }
       return;
     }
@@ -960,6 +972,9 @@ export class RouterService {
     // D4：settle → tasks（completed→submitRun / failed→failRun / needs_input→
     // 裁决分流：adjudication 载荷 → enterWaitingHuman，否则 requestHuman 用户卡）
     ledgerSettleDispatch(taskId, status, body, usage);
+    // lane-status：settle 翻转即时推送（phase 翻转不受节流窗约束）——投影已
+    // 同步落定（submitRun 前缀同步写 submitted），此处读到的是权威任务态
+    this.maybePushLaneStatus(taskId);
     if (status === 'needs_input') {
       // P2 裁决路由：立即直投（预检裁定③——裁决是阻塞性事件，不等 PM 空闲
       // 边沿；裁决通知不是回执，tryDeliver 串行循环「一回合一条」语义不受
@@ -992,38 +1007,95 @@ export class RouterService {
   }
 
   /**
-   * 进度分段行（2026-11-04 事故 B 面）：dispatch 链执行期间会话零进度信号
-   * （子 agent 静默工作 83 分钟），用户无法判断是否还在动。此处随心跳
-   * piggyback 注入单行进度消息——节流/活动闸由 registry.progressGate 判定
-   * （首条 ≥1 工具活动即发；其后同链 2 分钟一条且须有新活动）。
-   *
-   * 契约纪律（momo-boundary-rules）：本行是会话历史可见性，不是链回执——
-   *   - 不 routeUserChat / 不 notifyTaskReply / 不 tryDeliver（绝不唤醒 PM leader）
-   *   - 不带 taskId（不进 rebuildSubConversation 链历史聚合面）
-   *   - sender='system' + insertMessage/pushSessionMessage——与回执行同路落库推送
+   * lane-status 推送节流间隔（P3 spec §6.3）：同链两条推送的最小时间距离。
+   * 事件时判定（心跳 piggyback / settle / cancel 翻转点的时间检查），无定时器；
+   * phase 翻转即时放行（罕见事件，泳道头部状态必须及时——仍受值去重保护）。
    */
-  private maybeEmitProgressSegment(taskId: string): void {
+  private readonly laneStatusLast = new Map<
+    string,
+    { toolCalls: number; fileChanges: number; phase: LanePhase; sentAt: number }
+  >();
+
+  /**
+   * 泳道 phase 推导（P3 spec §6.3）：registry 链态 + tasks 行双源。
+   *   1. needs_input 是特殊在途态（链不进 done）——裁决载荷可解析 = 等队长
+   *      拍板（waiting_leader），否则 requestHuman 用户卡语义（waiting_human）；
+   *      tasks 行两类都落 waiting_human，区分度只在链 body 的载荷
+   *   2. 其余按 tasks 行映射：in_progress→active / waiting_human→waiting_human /
+   *      submitted→waiting_leader（待验收，验收权归队长）/ paused→standby /
+   *      pending·assigned·session_queued→queued（配额/车道排队）/ 终态→terminal
+   *   3. 无任务行（账本投影失败 / DB 异常）：按链态兜底 in_flight→active、
+   *      settled→terminal
+   * 调用方（maybePushLaneStatus）整体 try/catch——本方法读 DB 可抛。
+   */
+  private deriveLanePhase(taskId: string, chain: DispatchChainHandle | undefined): LanePhase {
+    if (chain && chain.status === 'in_flight' && chain.outcome === 'needs_input') {
+      return parseAdjudicationBody(chain.body) ? 'waiting_leader' : 'waiting_human';
+    }
+    const task = getTask(taskId);
+    if (task) {
+      switch (task.status) {
+        case 'in_progress':
+          return 'active';
+        case 'waiting_human':
+          return 'waiting_human';
+        case 'submitted':
+          return 'waiting_leader';
+        case 'paused':
+          return 'standby';
+        case 'pending':
+        case 'assigned':
+        case 'session_queued':
+        case 'draft':
+          return 'queued';
+        case 'completed':
+        case 'failed':
+        case 'cancelled':
+          return 'terminal';
+      }
+    }
+    if (!chain) return 'terminal';
+    return chain.status === 'in_flight' ? 'active' : 'terminal';
+  }
+
+  /**
+   * 泳道状态推送（P3 spec §6.3，取代 2026-11-04 的【进度分段】会话行——
+   * 2min 刷屏消息退役，链进度改走不落库的实时通道）：
+   *   - 数据源：countToolCallsForTask / countJournalChangesForTask（W2 助手，
+   *     故障降级 0）+ deriveLanePhase
+   *   - 节流：每链 ≥5s 且值（计数或 phase）变化才发；phase 翻转即时发；
+   *     终态推送后清节流位（防 Map 无界增长；followup 复用链重新起算，
+   *     晚到的重复终态推送对 renderer 是同值幂等覆盖）
+   *   - fire-safe：compute/push 任一步失败只 warn——可见性是增强不是前提
+   *     （与回执行降级纪律一致）
+   * 挂点：心跳 piggyback（applyRegistryReply）、settle、register、cancel 族、
+   * sweepDead——即链生命周期全部状态翻转处。
+   */
+  private maybePushLaneStatus(taskId: string): void {
     try {
       const chain = dispatchRegistry.get(taskId);
-      if (!chain) return;
+      if (!chain) return; // 未注册链（历史遗留 / 伪造 task_id）零推送
+      const phase = this.deriveLanePhase(taskId, chain);
       const toolCalls = countToolCallsForTask(taskId);
-      if (!dispatchRegistry.progressGate(taskId, toolCalls)) return;
-      const changes = countJournalChangesForTask(taskId);
-      const title = getTask(taskId)?.title?.trim();
-      const label = title && title.length > 0 ? title : safeTaskIdText(taskId).slice(0, 8);
-      const body =
-        `【进度分段】子任务 ${label} 进行中 · ` +
-        `工具调用累计 ${toolCalls} 次 · 文件变更累计 ${changes} 处`;
-      const row = insertMessage({
-        sessionId: chain.sessionId,
-        sender: 'system',
-        eventType: 'm.room.message',
-        body,
-      });
-      pushSessionMessage(row); // spec §6.4：随落库实时推送 renderer
+      const fileChanges = countJournalChangesForTask(taskId);
+      const now = Date.now();
+      const last = this.laneStatusLast.get(taskId);
+      if (last !== undefined) {
+        if (last.phase === phase) {
+          // 值未变，或纯计数变化未过节流窗口 → 抑制
+          if (last.toolCalls === toolCalls && last.fileChanges === fileChanges) return;
+          if (now - last.sentAt < LANE_STATUS_MIN_INTERVAL_MS) return;
+        }
+        // phase 翻转 → 即时放行（下方落位新节流状态，同值重复翻转发不出）
+      }
+      if (phase === 'terminal') {
+        this.laneStatusLast.delete(taskId);
+      } else {
+        this.laneStatusLast.set(taskId, { toolCalls, fileChanges, phase, sentAt: now });
+      }
+      pushLaneStatus(chain.sessionId, taskId, { toolCalls, fileChanges, phase, updatedAt: now });
     } catch (err) {
-      // 行落库失败不影响心跳续命（可见性是增强不是前提——与回执行降级纪律一致）
-      logger.warn('进度分段行落库失败（不影响心跳续命）', {
+      logger.warn('lane-status 推送失败（不影响主链路）', {
         taskId,
         error: err instanceof Error ? err.message : String(err),
       });
@@ -1305,6 +1377,7 @@ export class RouterService {
       const handle = dispatchRegistry.settleUserStop(taskId, body);
       if (!handle) continue; // 并发已终态（幂等忽略）
       logger.info('dispatch 链因用户停止 agent runtime 落终态', { taskId, instanceId });
+      this.maybePushLaneStatus(taskId); // lane-status：终态即时推送
       const runner = this.opts.runners.get(handle.pmAssignmentId);
       runner
         ?.notifyTaskReply({ taskId, status: 'failed', body })
@@ -1352,6 +1425,7 @@ export class RouterService {
     );
     if (!handle) return; // 并发已终态（幂等忽略）
     logger.info('dispatch 链因任务级用户动作落终态', { taskId, action });
+    this.maybePushLaneStatus(taskId); // lane-status：终态即时推送
     const runner = this.opts.runners.get(handle.pmAssignmentId);
     runner
       ?.notifyTaskReply({ taskId, status: 'failed', body })
@@ -1378,6 +1452,7 @@ export class RouterService {
     for (const d of dispatchRegistry.sweepDead()) {
       logger.warn('dispatch 链心跳超时判死', { taskId: d.taskId, reason: d.reason });
       ledgerFailDispatch(d.taskId, d.reason); // D4：账本投影（failed+原因）
+      this.maybePushLaneStatus(d.taskId); // lane-status：终态即时推送
       const handle = dispatchRegistry.get(d.taskId);
       if (!handle) continue;
       const runner = this.opts.runners.get(handle.pmAssignmentId);

@@ -1888,9 +1888,10 @@ export type CollabTarget =
  * invoke 通道 11 个（session.ipc.handlers.ts）：
  *   list / get / createQuick / createCollab / rename / delete / send /
  *   getMessages / loadOlder / exportMessages / stopAll
- * 推送通道 2 个：
+ * 推送通道 3 个：
  *   session:message             消息行实时推送（载荷 ImMessage）
  *   session:message_event_batch 流式 events 批量推送（MessageEventBuffer flush）
+ *   session:onLaneStatus        任务泳道实时状态推送（载荷 LaneStatus，P3 §6.3）
  */
 export interface SessionApiSurface {
   /** 会话列表（含成员）。workspaceId 缺省 = 全部 workspace */
@@ -2029,6 +2030,42 @@ export interface SessionApiSurface {
    * UI 可转红提示重发（消息不丢，就绪后仍会补派发）。
    */
   onPendingDispatch(callback: (state: PendingDispatchState) => void): () => void;
+  /**
+   * 订阅任务泳道实时状态（session:onLaneStatus，spec
+   * 2026-11-22-dispatch-scheduling-linearization §6.3）。**不落库**——主进程
+   * 按链聚合节流推送（≥5s/链且值变化；phase 翻转即时），renderer 渲染于泳道
+   * header 状态行；历史加载按 task_runs 聚合，不依赖本通道。
+   */
+  onLaneStatus(callback: (status: LaneStatus) => void): () => void;
+}
+
+/**
+ * 泳道状态 phase（spec §6.3）：由主进程 tasks 行状态 + dispatch 链注册表推导。
+ * standby 预留给「链在途但任务被用户暂停」等停摆态（P3 当期生产端仅由 paused 推出）。
+ */
+export type LanePhase =
+  | 'active'
+  | 'standby'
+  | 'waiting_leader'
+  | 'waiting_human'
+  | 'queued'
+  | 'terminal';
+
+/**
+ * 任务泳道实时状态（session:onLaneStatus 载荷）。
+ * 生产者：electron/src/main/agent/router-service（lane-status 节流推送）；
+ * 消费者：renderer 泳道 header 状态行（P3 Task 2 接线）。
+ */
+export interface LaneStatus {
+  sessionId: string;
+  taskId: string;
+  /** 审计管道累计工具调用数（countToolCallsForTask） */
+  toolCalls: number;
+  /** 变更账本累计文件变更数（countJournalChangesForTask） */
+  fileChanges: number;
+  phase: LanePhase;
+  /** 推送时刻（epoch ms） */
+  updatedAt: number;
 }
 
 /**

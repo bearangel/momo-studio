@@ -39,8 +39,13 @@ import { logger } from '../logger';
 /** register 投影入参（routeDispatch 调用点手边的全部事实） */
 export interface DispatchLedgerInput {
   taskId: string;
-  /** dispatch 消息 body——子任务描述（title 截断 80） */
+  /** dispatch 消息 body——子任务简报全文（title 缺省时截断 80 作任务标题） */
   body: string;
+  /**
+   * 泳道/看板短标题（P3 spec §6.2，dispatch 工具 title? 透传）：非空时落
+   * task.title；缺省回退截断 body。简报本身已在 body / description，不动。
+   */
+  title?: string;
   pmAssignmentId: string;
   subAssignmentId: string;
   sessionId: string;
@@ -72,6 +77,12 @@ export function ledgerInsertDispatch(input: DispatchLedgerInput): void {
       });
       return;
     }
+    // P3 §6.2 短标题：dispatch 工具 title? 非空即用；缺省/空白回退截断简报
+    //（既有逻辑零变化——简报全文仍在 body，不塞标题）
+    const title =
+      input.title !== undefined && input.title.trim().length > 0
+        ? input.title
+        : input.body.slice(0, 80);
     const existing = getTask(input.taskId);
     if (existing) {
       if (existing.origin !== 'dispatch') {
@@ -104,7 +115,7 @@ export function ledgerInsertDispatch(input: DispatchLedgerInput): void {
       }
       authoritativeReset(input.taskId, {
         status: 'in_progress',
-        title: input.body.slice(0, 80),
+        title,
         errorMessage: null,
         startedAt: Date.now(),
         completedAt: null,
@@ -123,7 +134,7 @@ export function ledgerInsertDispatch(input: DispatchLedgerInput): void {
       id: input.taskId,
       origin: 'dispatch',
       workspaceId,
-      title: input.body.slice(0, 80),
+      title,
       status: 'in_progress',
       // creatorUserId NOT NULL——语义=派发者（PM agent），合成稳定标识即可
       creatorUserId: `agent:${input.pmAssignmentId}`,
@@ -409,7 +420,7 @@ export function reconcileDispatchTasksAtBoot(): void {
 
 /**
  * 重启中断里程碑（spec §4.4 同款语义，范式照抄 agent-runner insertInterruptMilestone /
- * router-service maybeEmitProgressSegment）：向队长会话落一条 system 消息，提示
+ * router-service deliverChainResult 系统行）：向队长会话落一条 system 消息，提示
  * followup 续派。落库字段：sender='system' + insertMessage/pushSessionMessage
  * 同路落库推送，携带 taskId（task_id 列 + 正文内嵌，泳道归属依赖）。
  * sessionId 两空则 warn 跳过；失败只 warn 不影响启动对账。

@@ -49,6 +49,12 @@ export interface DispatchContent {
    * PM 不再同步等待）。普通 dispatch / dispatch_bg 缺省 false。
    */
   followup_round?: boolean;
+  /**
+   * 泳道/看板短标题（P3 spec §6.2，≤20 字）：PM dispatch 工具 title? 实参
+   * 透传；routeDispatch → ledgerInsertDispatch 落 task.title（缺省账本层截断
+   * body）。简报全文仍在 body——title 只是展示锚，不承载任务语义。
+   */
+  title?: string;
 }
 
 /** task_reply 携带的按任务累计 usage（R3 真实 token 遥测，snake_case 线协议形态） */
@@ -114,6 +120,8 @@ export function buildDispatchMessage(opts: {
   toolStreamSessionId?: string;
   /** 子 agent 自身流 id（PM 在 dispatch tool_call chunk 预生成；routeDispatch 用作 task.streamSessionId） */
   subStreamSessionId?: string;
+  /** 泳道/看板短标题（P3 §6.2，工具 title? 实参；缺省不携带字段） */
+  title?: string;
 }): { eventType: typeof DISPATCH_EVENT_TYPE; content: DispatchContent } {
   return {
     eventType: DISPATCH_EVENT_TYPE,
@@ -125,6 +133,7 @@ export function buildDispatchMessage(opts: {
       deadline_ms: opts.deadlineMs,
       tool_stream_session_id: opts.toolStreamSessionId,
       sub_stream_session_id: opts.subStreamSessionId,
+      ...(opts.title !== undefined ? { title: opts.title } : {}),
     },
   };
 }
@@ -258,6 +267,7 @@ export function parseDispatchEvent(content: Record<string, unknown>): DispatchCo
       : {}),
     ...(historyPrefix !== undefined ? { history_prefix: historyPrefix } : {}),
     ...(content.followup_round === true ? { followup_round: true } : {}),
+    ...(typeof content.title === 'string' ? { title: content.title } : {}),
   };
 }
 

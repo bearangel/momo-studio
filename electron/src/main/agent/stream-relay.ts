@@ -21,6 +21,7 @@
 import { loadElectronApis } from '../electron-access';
 import { logger } from '../logger';
 import type { StreamChunk } from './stream-chunk';
+import type { LaneStatus } from '../../../../renderer/src/ipc/types';
 import { MessageEventBuffer } from '../storage/messages/event-buffer';
 import { projectEventsForWire } from '../storage/messages/event-projection';
 import { inspectEventBatch } from '../sandbox/write-blocked-emit';
@@ -138,6 +139,24 @@ export function pushSessionMessage(msg: ReturnType<typeof insertMessage>): void 
   const win = BrowserWindow.getAllWindows()[0];
   if (!win || win.isDestroyed()) return;
   win.webContents.send('session:message', msg);
+}
+
+/**
+ * 推送任务泳道实时状态到 renderer（'session:onLaneStatus' 通道，P3 spec §6.3）。
+ * 与 pushSessionMessage 同范式（单点推送 + fire-safe）：不落库、无窗口/发送
+ * 失败静默——lane-status 是泳道头部的增强显示，绝不影响 dispatch 主链路。
+ * 节流（≥5s/链且值变化、phase 翻转即时）由调用方 RouterService 承担。
+ */
+export function pushLaneStatus(
+  sessionId: string,
+  taskId: string,
+  status: Omit<LaneStatus, 'sessionId' | 'taskId'>,
+): void {
+  const { BrowserWindow } = loadElectronApis();
+  if (!BrowserWindow) return;
+  const win = BrowserWindow.getAllWindows()[0];
+  if (!win || win.isDestroyed()) return;
+  win.webContents.send('session:onLaneStatus', { sessionId, taskId, ...status });
 }
 
 /** 测试用：导出 routeChunkToBuffer 以便单测直接验证 chunk → SQLite 映射 */
