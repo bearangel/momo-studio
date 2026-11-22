@@ -428,6 +428,76 @@ const STANDBY_SUICIDE_MS = 15 * 60_000;
 /** standby 自杀兜底巡检粒度（unref 计时器——不持有事件循环） */
 const STANDBY_WATCHDOG_INTERVAL_MS = 60_000;
 
+/**
+ * standby 自杀兜底控制器（spec §4.1；评审 Important 修正后按回合解/装）。
+ * notifyActivity：刷新活动时间戳；arm：刷新 + 确保巡检计时器在位（unref）；
+ * disarm：清计时器（活跃回合期间不巡检——「零入站 IPC」≠「空闲」）。
+ */
+export interface StandbyWatchdogController {
+  notifyActivity(): void;
+  arm(): void;
+  disarm(): void;
+}
+
+/**
+ * main() 装配的活跃控制器。宿主/测试进程（main 未运行）为 null——
+ * runTaskChatLoop 直调的单测经可选链 no-op，不产生任何计时器。
+ */
+let activeStandbyWatchdog: StandbyWatchdogController | null = null;
+
+/** 测试注入/复位活跃控制器（WarmPool setResidentIdleMs 先例）。 */
+export function __setActiveStandbyWatchdogForTest(
+  ctl: StandbyWatchdogController | null,
+): void {
+  activeStandbyWatchdog = ctl;
+}
+
+/**
+ * 构造 standby 自杀兜底：超过 suicideMs 无活动（入站消息 notifyActivity /
+ * arm 重置）则 exit(0)。now / suicideMs / intervalMs / exit 可注入——测试以
+ * 可控时钟快进 15min+（避免 60s 真实粒度的假时钟工程）。
+ */
+export function createStandbyWatchdog(
+  opts: {
+    now?: () => number;
+    suicideMs?: number;
+    intervalMs?: number;
+    exit?: (code: number) => never;
+  } = {},
+): StandbyWatchdogController {
+  const now = opts.now ?? Date.now;
+  const suicideMs = opts.suicideMs ?? STANDBY_SUICIDE_MS;
+  const intervalMs = opts.intervalMs ?? STANDBY_WATCHDOG_INTERVAL_MS;
+  // 包装而非解构引用 process.exit——同 sendTaskEndAndExit 的 this 绑定纪律
+  const exit = opts.exit ?? ((code: number) => process.exit(code));
+  let lastActivityAt = now();
+  let timer: NodeJS.Timeout | null = null;
+  const check = (): void => {
+    if (now() - lastActivityAt > suicideMs) {
+      process.stdout.write('standby 无 IPC 消息超阈值，runtime 自杀退出\n');
+      exit(0);
+    }
+  };
+  return {
+    notifyActivity() {
+      lastActivityAt = now();
+    },
+    arm() {
+      lastActivityAt = now();
+      if (timer === null) {
+        timer = setInterval(check, intervalMs);
+        timer.unref();
+      }
+    },
+    disarm() {
+      if (timer !== null) {
+        clearInterval(timer);
+        timer = null;
+      }
+    },
+  };
+}
+
 async function main(): Promise<void> {
   const config = parseConfig(JSON.parse(process.env.AGENT_CONFIG ?? '{}'));
   traceEnabled = config.devMode;
@@ -504,24 +574,21 @@ async function main(): Promise<void> {
   };
   process.on('message', taskMessageListener);
 
-  // spec §4.1 常驻 standby 自杀兜底：回合制「跑完即 exit(0)」已废——子进程在
-  // 等待下一 task-config 期间存活（fork 的 IPC channel 引用持有事件循环）。
-  // 任何 IPC 消息（task-config / op 应答 / shutdown）刷新 lastMessageAt；
-  // 15min 无消息即自杀 exit(0)。取 15min（> 父进程 WarmPool 10min 常驻空闲
-  // 回收）：父进程存活时父侧计时先到、本兜底不触发；父进程崩溃成孤儿时父侧
-  // 计时不可达，本兜底保证孤儿最终退出。60s 巡检；计时器 unref（不持有事件
-  // 循环——语义纯兜底，不改变进程存活条件）。
-  let lastMessageAt = Date.now();
+  // spec §4.1 常驻 standby 自杀兜底（评审 Important 修正：按回合解/装）。
+  // 「零入站 IPC」≠「空闲」——活跃回合（长 bash / 长 LLM，无 steer/回执/op
+  // 入站）自 task-config 起入站为零，恒定 wall-clock 阈值会误杀健康回合。
+  // 故 task-config 回合入口（runTaskChatLoop 首句）disarm，回合收尾转
+  // standby（sendTaskEndFlushed）arm；standby 段（等下一回合 / 等人工答复）
+  // 维持 15min 自杀兜底。任何入站 IPC 消息同样刷新活动时间戳。15min >
+  // 父进程 WarmPool 10min 常驻空闲回收：父进程存活时父侧先收；父进程崩溃
+  // 成孤儿时父侧计时不可达，本兜底保证孤儿最终退出（回合中孤儿由回合收尾
+  // 后的 standby 巡检收口）。60s 巡检；计时器 unref（不持有事件循环）。
+  const watchdog = createStandbyWatchdog();
   process.on('message', () => {
-    lastMessageAt = Date.now();
+    watchdog.notifyActivity();
   });
-  const standbyWatchdog = setInterval(() => {
-    if (Date.now() - lastMessageAt > STANDBY_SUICIDE_MS) {
-      process.stdout.write('standby 15min 无 IPC 消息，runtime 自杀退出\n');
-      process.exit(0);
-    }
-  }, STANDBY_WATCHDOG_INTERVAL_MS);
-  standbyWatchdog.unref();
+  watchdog.arm();
+  activeStandbyWatchdog = watchdog;
 
   // P0 修复（boot 完成握手）：监听器注册完毕后向主进程发一次性 runtime-ready 信号。
   // 主进程 spawnForAgent 在收到本信号前不 resolve——否则 WarmPool.acquire会把
@@ -2062,7 +2129,8 @@ export async function runChatLoop(
  *   - dispatch 嵌套：cfg.dispatchContext 设置时把 tool_stream_session_id 作为 parentStreamSessionId 传入
  *   - 生命周期（spec §4.1 任务期常驻）：单 task 完成后不退出——发 task-end 后
  *     回到 task-config 消息等待（standby），下一回合零冷启动续跑；退出路径仅
- *     shutdown IPC / 致命错误（exit 1）/ 15min 无消息自杀兜底
+ *     shutdown IPC / 致命错误（exit 1）/ standby 段 15min 无消息自杀兜底
+ *     （活跃回合解除巡检——评审 Important）
  *
  * 主进程 → runtime IPC 契约：
  *   - 入：{ type: 'task-config', ... } / { type: 'task-reply', reply }（PM 等 dispatch 回执）
@@ -2112,9 +2180,14 @@ function sendTaskEndAndExit(msg: Record<string, unknown>, exitCode: number): voi
  * 回合结束后子进程回到消息等待（fork 的 IPC channel 引用持有事件循环），
  * 进程存活本身保证写队列冲刷——I3 的「exit 抢先丢消息」竞态随 exit 一并
  * 消失，无需 2s 兜底等待，也不阻塞回合返回。回调仅吞异步写失败（通道
- * 半关——父进程已死/已 kill 时本进程由 15min 自杀兜底收尾）。
+ * 半关——父进程已死/已 kill 时本进程由 standby 自杀兜底收尾）。
+ * 本函数同时是回合→standby 边界：重新武装自杀兜底（评审 Important）。
  */
 function sendTaskEndFlushed(msg: Record<string, unknown>): void {
+  // 回合收尾转 standby——重新武装自杀兜底。置于哨兵/发送检查之前：父进程
+  // 已死时 IPC 发不出去，恰是兜底要接管的时候（arm 重置的活动起点即本回合
+  // 收尾时刻，阈值后孤儿退出）。
+  activeStandbyWatchdog?.arm();
   // 哨兵门：宿主/测试进程不发（MOMO_RUNTIME_CHILD 见 spawnForAgent）
   if (process.env.MOMO_RUNTIME_CHILD !== '1') {
     return;
@@ -2283,6 +2356,10 @@ export async function runTaskChatLoop(
   config: RuntimeConfig,
   ctx: RuntimeContext,
 ): Promise<void> {
+  // 评审 Important：回合入口解除 standby 自杀兜底——活跃回合零入站 IPC ≠
+  // 空闲（长 bash / 长 LLM 回合），wall-clock 阈值不得中途击杀健康回合；
+  // 收尾转 standby（sendTaskEndFlushed）重新武装。
+  activeStandbyWatchdog?.disarm();
   await ensureSandboxProbed();
   ensureBrowserToolsBridged();
   const { taskId, hostTaskId, executionSessionId: roomId, body, streamSessionId, dispatchContext, resume, historyPrefix, context } = cfg;

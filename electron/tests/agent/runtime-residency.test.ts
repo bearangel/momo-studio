@@ -21,9 +21,30 @@ vi.mock('../../src/main/memory/extraction', () => ({
   scheduleExtraction: vi.fn(),
 }));
 
+// runTaskChatLoop 直调需要（standby 自杀兜底用例）：LLM provider mock
+vi.mock('../../src/main/agent/llm-provider', () => ({
+  createLLMProvider: vi.fn(),
+}));
+
 import { AgentRunner } from '../../src/main/agent/agent-runner';
 import { WarmPool } from '../../src/main/agent/warm-pool';
 import { ledgerInsertDispatch } from '../../src/main/agent/dispatch-task-ledger';
+import {
+  runTaskChatLoop,
+  createStandbyWatchdog,
+  __setActiveStandbyWatchdogForTest,
+  type StandbyWatchdogController,
+  type RuntimeContext,
+} from '../../src/main/agent/runtime-entry';
+import { createLLMProvider, type StreamDelta } from '../../src/main/agent/llm-provider';
+import type { RuntimeConfig, TaskConfig } from '../../src/main/agent/runtime-config';
+import { buildToolRegistry } from '../../src/main/agent/tools';
+import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
+import {
+  __setMemoryProviderForTest,
+  __resetMemoryProviderForTest,
+  type MemoryProvider,
+} from '../../src/main/memory';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertTask, getTask } from '../../src/main/storage/tasks/repo';
 import { startRun, requestHuman } from '../../src/main/task/lifecycle-runs';
@@ -249,5 +270,165 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
     // taskB 收尾时 taskA 仍 waiting → 第二次常驻（同 agent 条目覆写，不 kill）
     expect(child.kill).not.toHaveBeenCalled();
     expect(warmPool.residentCount()).toBe(1);
+  });
+
+  // === standby 自杀兜底按回合解装（评审 Important 修复的回归锁） ===
+  //
+  // 修复前缺陷：watchdog 只按入站 IPC 判活跃——长回合（长 bash / 长 LLM，无
+  // steer/回执/op 入站）自 task-config 起入站为零，回合墙钟 >15min 即被
+  // exit(0) 击杀健康回合（父进程存活时 safetyTimer 未武装，无兜底）。
+  // 修复后：task-config 回合入口 disarm；回合收尾转 standby（sendTaskEndFlushed）
+  // arm；standby 段 15min 自杀兜底不变（防孤儿语义不弱化）。
+  // 构造：runTaskChatLoop 直调（runtime-task-driven.test.ts 同款 mock 面）+
+  // 可注入时钟的 createStandbyWatchdog（review 建议：WarmPool setResidentIdleMs
+  // 先例）。嵌套本 describe 共享 setupDb（runChatLoop 的会话重建触 DB）。
+
+  function sleepMs(ms: number): Promise<void> {
+    return new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  /** MemoryProvider stub（runtime-task-driven.test.ts 同款——空上下文即可） */
+  const watchdogMemoryProvider: MemoryProvider = {
+    getTaskContext: async () => null,
+    getConversationContext: async () => ({ messages: [] }),
+    getAgentContext: async () => ({ preferences: [], learnedPatterns: [] }),
+    getUserContext: async () => ({ preferences: [] }),
+    getWorkspaceContext: async () => null,
+    getPinnedContext: async () => ({ hint: '', truncatedCount: 0, pinnedIds: [] }),
+    searchMemories: async () => { throw new Error('测试 stub 不落库'); },
+    saveMemory: async () => { throw new Error('测试 stub 不落库'); },
+    deleteMemory: async () => { throw new Error('测试 stub 不落库'); },
+  };
+
+  function makeWatchdogConfig(): RuntimeConfig {
+    return {
+      agentAssignmentId: 'inst-sub',
+      agentUserId: 'agent-sub',
+      systemPrompt: 'You are a test bot.',
+      modelName: 'test-model',
+      llmApiKey: 'test-key',
+      workspaceDir: '/tmp/test',
+      workspaceId: 'ws',
+      role: 'standalone',
+      contextWindow: 0,
+      outputTokens: 0,
+      subAgents: [],
+      skills: [],
+      mcpNames: [],
+      allowedTools: [],
+      deniedTools: [],
+      isLeader: false,
+      devMode: false,
+      maxToolCalls: 10,
+    };
+  }
+
+  function makeWatchdogContext(): RuntimeContext {
+    const mockWsFs = {
+      readFile: vi.fn().mockResolvedValue(Buffer.from('')),
+      writeFile: vi.fn().mockResolvedValue(undefined),
+      listDir: vi.fn().mockResolvedValue([]),
+    } as unknown as WorkspaceFS;
+    const mockSkillRegistry = {
+      list: () => [],
+      getIndex: () => '',
+    } as unknown as RuntimeContext['skillRegistry'];
+    return {
+      wsFs: mockWsFs,
+      skillRegistry: mockSkillRegistry,
+      tools: [],
+      systemPrompt: 'You are a helpful assistant.',
+      workspaceId: 'ws',
+      workspaceDir: '/tmp/test',
+      creatorUserId: '@o',
+      roomId: '!r:home',
+      streamSessionId: 'watchdog-session',
+      sendStreamChunk: () => {},
+      toolModules: buildToolRegistry({
+        wsFs: mockWsFs,
+        workspaceId: 'ws',
+        workspaceDir: '/tmp/test',
+        creatorUserId: '@o',
+        skillRegistry: mockSkillRegistry,
+        streamSessionId: 'watchdog-session',
+        roomId: '!r:home',
+        sendStreamChunk: () => {},
+        permissionConfig: { allowedTools: [], deniedTools: [] },
+      }),
+    };
+  }
+
+  describe('standby 自杀兜底按回合解装（评审 Important）', () => {
+    it('活跃回合不自杀；转 standby 后超阈值自杀兜底仍生效', async () => {
+      // 可控时钟 + 微缩阈值（suicideMs=1000 / intervalMs=5，快进 ±2000 即模拟 ±15min+）
+      let clockNow = 1_000_000;
+      const exits: number[] = [];
+      let watchdogRef: StandbyWatchdogController | null = null;
+      const watchdog = createStandbyWatchdog({
+        now: () => clockNow,
+        suicideMs: 1_000,
+        intervalMs: 5,
+        exit: (code) => {
+          exits.push(code);
+          watchdogRef?.disarm(); // 模拟进程已死——计时器随之消失，防重复记录
+          return undefined as never;
+        },
+      });
+      watchdogRef = watchdog;
+      const originalSend = process.send;
+      process.send = ((_msg: unknown, callback?: (err: Error | null) => void): boolean => {
+        if (callback) callback(null);
+        return true;
+      }) as NonNullable<typeof process.send>;
+      // 保护桩：任何意外路径真调 process.exit 不杀测试进程（不对其断言）
+      const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
+      __setActiveStandbyWatchdogForTest(watchdog);
+      __setMemoryProviderForTest(watchdogMemoryProvider);
+      watchdog.arm(); // 模拟 main() boot 装甲
+      try {
+        // 活跃回合：provider 挂起不返回——模拟长 bash 回合（零入站、零出站、零终态）
+        let releaseRound!: () => void;
+        const hang = new Promise<void>((resolve) => {
+          releaseRound = resolve;
+        });
+        vi.mocked(createLLMProvider).mockReturnValue({
+          chat: vi.fn(),
+          chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+            await hang;
+            yield { type: 'done', finishReason: 'stop' as const };
+          }),
+        });
+
+        const roundPromise = runTaskChatLoop(
+          {
+            type: 'task-config',
+            taskId: 'task-watchdog',
+            executionSessionId: '!r:home',
+            body: 'x',
+            streamSessionId: 'ss-watchdog',
+          } as TaskConfig,
+          makeWatchdogConfig(),
+          makeWatchdogContext(),
+        );
+
+        // 快进 15min+（远超阈值）：回合进行中——watchdog 已在回合入口解除，不退出
+        clockNow += 2_000;
+        await sleepMs(50);
+        expect(exits).toEqual([]);
+
+        // 回合收尾 → sendTaskEndFlushed 重新武装转 standby → 快进超阈值 → 自杀 exit(0)
+        releaseRound();
+        await roundPromise;
+        clockNow += 2_000;
+        await sleepMs(50);
+        expect(exits).toEqual([0]);
+      } finally {
+        __setActiveStandbyWatchdogForTest(null);
+        watchdog.disarm();
+        __resetMemoryProviderForTest();
+        process.send = originalSend;
+        exitSpy.mockRestore();
+      }
+    });
   });
 });
