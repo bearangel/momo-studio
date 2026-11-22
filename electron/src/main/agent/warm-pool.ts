@@ -10,6 +10,8 @@
 //   - acquire 后异步触发 replenish，把池补回到 poolSize（不等候）
 //   - evict(agentId, child)：子进程退出时从池中剔除僵尸条目（C2 清理链入口）
 //   - release()：v1 销毁该 runtime（不复用）；v2 可改为重置 + 归还
+//   - releaseResident(agentId, rt)：归还为常驻（不 kill，acquire 优先复用，
+//     上限 RESIDENT_CAP / 10min 空闲回收，spec §4.1/§4.2）
 //   - destroyAll()：进程退出或测试结束时清理所有 runtime
 //
 // 并发安全（C4 修复）：
@@ -43,6 +45,11 @@ export interface WarmPoolOpts {
 /** 默认池大小——K=2 平衡内存与冷启动命中率 */
 const DEFAULT_POOL_SIZE = 2;
 
+/** 常驻上限（spec §4.2）：按常驻进程计数；超限降级销毁（实施裁定 1） */
+export const RESIDENT_CAP = 4;
+/** 常驻空闲超时（spec §4.2）：10min 无事件优雅回收 */
+const RESIDENT_IDLE_MS = 10 * 60_000;
+
 /**
  * 子进程健康判定：IPC 通道仍在 + 尚未退出（fresh fork 的 child 的
  * exitCode 为 null；退出后 exitCode 变为数字且 connected 变 false）。
@@ -64,6 +71,13 @@ export class WarmPool {
   private readonly pools = new Map<string, WarmRuntime[]>();
   /** agentId → 进行中的 warm 填充 Promise（C4：并发 warm 去重） */
   private readonly warming = new Map<string, Promise<void>>();
+  /** agentId → 常驻 runtime 条目（spec §4.1：releaseResident 入表，acquire 优先复用） */
+  private readonly residents = new Map<
+    string,
+    { runtime: WarmRuntime; timer: NodeJS.Timeout }
+  >();
+  /** 常驻空闲超时（测试注入用 setResidentIdleMs 缩短） */
+  private residentIdleMs = RESIDENT_IDLE_MS;
 
   constructor(opts: WarmPoolOpts) {
     this.poolSize = opts.poolSize ?? DEFAULT_POOL_SIZE;
@@ -121,6 +135,17 @@ export class WarmPool {
    * 调用后异步触发 replenish 把池补回 poolSize，调用方无需等待。
    */
   async acquire(agentId: string): Promise<WarmRuntime> {
+    const resident = this.residents.get(agentId);
+    if (resident) {
+      // 常驻复用：刷新空闲计时；不 replenish（常驻本身已消除本 agent 的 spawn 延迟）
+      clearTimeout(resident.timer);
+      resident.timer = setTimeout(() => {
+        this.residents.delete(agentId);
+        this.release(resident.runtime);
+      }, this.residentIdleMs);
+      resident.timer.unref?.();
+      return resident.runtime;
+    }
     const pool = this.pools.get(agentId) ?? [];
     while (pool.length > 0) {
       const rt = pool.pop()!;
@@ -149,6 +174,13 @@ export class WarmPool {
    *   - 不主动等子进程退出——上层拿到 rt 后立即可用，销毁是后台清理
    */
   release(runtime: WarmRuntime): void {
+    // 幂等：runtime 已入常驻表时先移除条目再 kill（防 kill 竞态残留——
+    // 空闲超时回调与上层显式销毁都可能走到这里）
+    const resident = this.residents.get(runtime.agentId);
+    if (resident && resident.runtime === runtime) {
+      clearTimeout(resident.timer);
+      this.residents.delete(runtime.agentId);
+    }
     try {
       runtime.child.kill();
     } catch {
@@ -157,11 +189,47 @@ export class WarmPool {
   }
 
   /**
+   * 归还为常驻（spec §4.1）：不 kill，入 residents 表并武装空闲超时计时器；
+   * 下次同 agent 的 acquire 直接复用。表已满 RESIDENT_CAP 时降级为
+   * release 销毁（实施裁定 1：保内存上限，续跑靠冷启动 + history_prefix）。
+   */
+  releaseResident(agentId: string, runtime: WarmRuntime): void {
+    if (this.residents.size >= RESIDENT_CAP) {
+      this.release(runtime);
+      logger.info('常驻上限已满，runtime 降级销毁', { agentId, cap: RESIDENT_CAP });
+      return;
+    }
+    this.evict(agentId, runtime.child); // 防重复入池
+    const timer = setTimeout(() => {
+      this.residents.delete(agentId);
+      this.release(runtime);
+    }, this.residentIdleMs);
+    timer.unref?.();
+    this.residents.set(agentId, { runtime, timer });
+  }
+
+  /** 当前常驻 runtime 数。测试 + 监控用。 */
+  residentCount(): number {
+    return this.residents.size;
+  }
+
+  /** 调整常驻空闲超时（测试注入用）。 */
+  setResidentIdleMs(ms: number): void {
+    this.residentIdleMs = ms;
+  }
+
+  /**
    * 从池中剔除指定子进程（C2 清理链：child 'exit' 时调用）。
    * 池中不存在该 child 时 no-op（可能已被 acquire 取走）。
    * 注意：本方法只清池条目，不 kill——调用方负责其余收尾。
    */
   evict(agentId: string, child: ChildProcess): void {
+    // 常驻表连带清理：child 属于常驻条目时一并移除（防 kill 竞态残留）
+    const resident = this.residents.get(agentId);
+    if (resident && resident.runtime.child === child) {
+      clearTimeout(resident.timer);
+      this.residents.delete(agentId);
+    }
     const pool = this.pools.get(agentId);
     if (!pool) return;
     const next = pool.filter((rt) => rt.child !== child);
@@ -190,6 +258,16 @@ export class WarmPool {
       }
     }
     this.pools.clear();
+    // 常驻表连带清理：清计时器 + kill + 清表（进程退出 / 测试 teardown 全量回收）
+    for (const resident of this.residents.values()) {
+      clearTimeout(resident.timer);
+      try {
+        resident.runtime.child.kill();
+      } catch {
+        // 忽略——见 release()
+      }
+    }
+    this.residents.clear();
   }
 
   /**
