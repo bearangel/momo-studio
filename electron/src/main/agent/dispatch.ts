@@ -8,6 +8,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { LLMMessage, LLMToolCall } from './llm-provider';
+import type { AdjudicationSignalPayload } from './tools/types';
 
 /** dispatch 消息内容（v2 Task 10 起经内部事件桥传输）。dispatch_from/dispatch_to 的值是 assignmentId */
 export interface DispatchContent {
@@ -172,6 +173,53 @@ export function parseUsageTotal(raw: unknown): { promptTokens: number; completio
   const u = raw as { prompt_tokens?: unknown; completion_tokens?: unknown };
   if (!isNonNegInt(u.prompt_tokens) || !isNonNegInt(u.completion_tokens)) return undefined;
   return { promptTokens: u.prompt_tokens, completionTokens: u.completion_tokens };
+}
+
+/**
+ * P2 裁决协议（spec 2026-11-22-dispatch-scheduling-p2 §5.2）：needs_input 回执
+ * body 的裁决载荷解析。生产者 = runtime-entry（task_reply body 换装
+ * JSON.stringify({adjudication: AdjudicationSignalPayload})）；消费方 =
+ * 主进程 dispatch-task-ledger（裁决路由分流）+ router-service（PM 投递）。
+ * 宽进纪律（与 parseUsageTotal 同款）：坏 JSON / 缺 adjudication 结构 /
+ * title 非非空串 / prompt 非 string / options 非法 → undefined（调用方按
+ * 旧格式 needs_input 走 requestHuman 用户卡——存量链防御）。
+ * options 逐项校验：id/label 必为 string，description 可缺席；任一项非法
+ * 丢弃整个 options 字段（不半保留——半截候选比没有候选更误导队长）。
+ */
+export function parseAdjudicationBody(body: string | undefined): AdjudicationSignalPayload | undefined {
+  if (typeof body !== 'string' || body.length === 0) return undefined;
+  let raw: unknown;
+  try {
+    raw = JSON.parse(body);
+  } catch {
+    return undefined;
+  }
+  if (typeof raw !== 'object' || raw === null) return undefined;
+  const adj = (raw as { adjudication?: unknown }).adjudication;
+  if (typeof adj !== 'object' || adj === null) return undefined;
+  const a = adj as { title?: unknown; prompt?: unknown; options?: unknown };
+  if (typeof a.title !== 'string' || a.title.length === 0) return undefined;
+  if (typeof a.prompt !== 'string') return undefined;
+  let options: AdjudicationSignalPayload['options'];
+  if (Array.isArray(a.options)) {
+    const items: NonNullable<AdjudicationSignalPayload['options']> = [];
+    for (const o of a.options) {
+      if (typeof o !== 'object' || o === null) return undefined;
+      const item = o as { id?: unknown; label?: unknown; description?: unknown };
+      if (typeof item.id !== 'string' || typeof item.label !== 'string') return undefined;
+      items.push({
+        id: item.id,
+        label: item.label,
+        ...(typeof item.description === 'string' ? { description: item.description } : {}),
+      });
+    }
+    options = items;
+  }
+  return {
+    title: a.title,
+    prompt: a.prompt,
+    ...(options !== undefined ? { options } : {}),
+  };
 }
 
 function isNonNegInt(v: unknown): v is number {

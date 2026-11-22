@@ -19,6 +19,7 @@ import {
   TASK_REPLY_EVENT_TYPE,
   ABORT_DISPATCH_EVENT_TYPE,
   TASK_REPLY_ACK_EVENT_TYPE,
+  parseAdjudicationBody,
   parseHistoryPrefix,
   parseUsageTotal,
 } from './dispatch';
@@ -39,6 +40,7 @@ import { insertMessage, hasReceiptRow } from '../storage/messages/repo';
 import { getTask } from '../storage/tasks/repo';
 import { getDb } from '../storage/db';
 import { writeStreamStartFailure, pushSessionMessage, abortStreamBySessionId } from './stream-relay';
+import type { AdjudicationSignalPayload } from './tools/types';
 import type { AgentRunner, TaskConfig } from './agent-runner';
 import type { TaskDispatcher } from '../task/dispatcher';
 import { registerLane, getLane } from './session-lane';
@@ -954,8 +956,25 @@ export class RouterService {
     // 按缺席，不阻塞 settle）
     const usage = parseUsageTotal(content.usage_total);
     const handle = dispatchRegistry.settle(taskId, status, body, toolCallsUsed);
-    // D4：settle → tasks（needs_input→paused / failed→failed+errorMessage）
+    // D4：settle → tasks（completed→submitRun / failed→failRun / needs_input→
+    // 裁决分流：adjudication 载荷 → enterWaitingHuman，否则 requestHuman 用户卡）
     ledgerSettleDispatch(taskId, status, body, usage);
+    if (status === 'needs_input') {
+      // P2 裁决路由：立即直投（预检裁定③——裁决是阻塞性事件，不等 PM 空闲
+      // 边沿；裁决通知不是回执，tryDeliver 串行循环「一回合一条」语义不受
+      // 影响）。链不进 done——takeDeliverable 通道天然不接手；无 adjudication
+      // 结构（旧格式 requestHuman 用户卡）无 PM 唤醒语义，不投递
+      const adjudication = parseAdjudicationBody(body);
+      if (handle && adjudication) {
+        void this.deliverAdjudicationToPm(handle, adjudication).catch((err: unknown) =>
+          logger.error('裁决通知投递失败', {
+            taskId,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
+      }
+      return;
+    }
     if (handle && (handle.isFollowupRound || handle.awaitWake)) {
       this.tryDeliver(handle.pmAssignmentId);
     }
@@ -1109,6 +1128,61 @@ export class RouterService {
     } catch (err) {
       // 行落库失败不阻断唤醒（会话历史少一行，但 PM 本轮仍能拿到结果正文）
       logger.warn('dispatch 回执注入行落库失败（继续唤醒）', {
+        taskId: h.taskId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    await this.routeUserChat({
+      sessionId: h.sessionId,
+      assignmentId: h.pmAssignmentId,
+      body,
+      streamSessionId,
+      systemKickoff: true,
+    });
+  }
+
+  /**
+   * 裁决通知直投队长 PM（P2 裁决路由，spec 2026-11-22-dispatch-scheduling-p2 §5.3）：
+   * 与 deliverChainResult 同款两段（insertMessage 系统行 + routeUserChat
+   * systemKickoff 唤醒），差异点：
+   *   - 链不进 done（registry needs_input 语义：in_flight + outcome='needs_input'），
+   *     重复 needs_input 回执被 settle 幂等挡在 applyRegistryReply——本方法无查重
+   *     面也不需要（hasReceiptRow 命中任意 system+task 行，复用会让后续轮次的
+   *     回执投递被误判查重跳过）
+   *   - 立即直投（预检裁定③）：裁决是阻塞性事件，不等 PM 空闲边沿
+   *   - 正文含 prompt 与 options 摘要——PM 重建上下文时即持完整裁决材料，
+   *     拍板后经 dispatch_followup(taskId) 下达决定（链复位由 register 接管）
+   */
+  private async deliverAdjudicationToPm(
+    h: DispatchChainHandle,
+    adjudication: AdjudicationSignalPayload,
+  ): Promise<void> {
+    const streamSessionId = randomUUID();
+    // B3：taskId 经净化插值（防伪造消息结构注入 PM 上下文）
+    const chainIdText = safeTaskIdText(h.taskId);
+    const optionsText = (adjudication.options ?? [])
+      .map((o) => `- ${o.id}：${o.label}${o.description ? `——${o.description}` : ''}`)
+      .join('\n');
+    const body =
+      `【需裁决】任务链 ${chainIdText}（第 ${h.round} 轮）：${adjudication.title}\n` +
+      `--- 裁决问题 ---\n${adjudication.prompt}\n` +
+      (optionsText.length > 0 ? `--- 候选方案 ---\n${optionsText}\n` : '') +
+      '--- 结束 ---\n' +
+      `子 agent 已挂起等待裁决。请队长拍板（可直接选定候选方案或另行决定），并以 dispatch_followup(${chainIdText}) 下达决定续作。`;
+    try {
+      const row = insertMessage({
+        sessionId: h.sessionId,
+        sender: 'system', // spec §5.2：系统生成行——PM 重建时经 sender-role 映射仍为 user 轮
+        eventType: 'm.room.message',
+        body,
+        taskId: h.taskId,
+        streamSessionId,
+      });
+      // 同 deliverChainResult 契约：本行 streamSessionId 与唤醒流共享 = 回合标识
+      pushSessionMessage(row); // spec §6.4：随落库实时推送 renderer
+    } catch (err) {
+      // 行落库失败不阻断唤醒（会话历史少一行，但 PM 本轮仍能拿到裁决正文）
+      logger.warn('裁决通知注入行落库失败（继续唤醒）', {
         taskId: h.taskId,
         error: err instanceof Error ? err.message : String(err),
       });

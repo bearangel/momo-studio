@@ -14,7 +14,9 @@ import { getDb } from '../storage/db';
 import { getTask, insertTask, updateTask, type TaskRow } from '../storage/tasks/repo';
 import { isTerminal } from '../storage/tasks/state-machine';
 import { insertMessage } from '../storage/messages/repo';
+import { parseAdjudicationBody } from './dispatch';
 import {
+  enterWaitingHuman,
   failRun,
   markTaskCancelled,
   markTaskFailed,
@@ -144,9 +146,10 @@ export function ledgerInsertDispatch(input: DispatchLedgerInput): void {
  * settle 投影（v2 写路径收敛，§9.3 行3 + 消费面 ①-5）：
  *   - completed → submitRun（origin='dispatch' 行 auto_accept=1：提交即验收，
  *     直达 completed）
- *   - failed → failRun（errorMessage=body）；needs_input → requestHuman
- *     （question 类，body 作 prompt；任务投影 waiting_human——不再落 paused，
- *     等人语义归 HITL 链）
+ *   - failed → failRun（errorMessage=body）
+ *   - needs_input → 裁决分流（P2）：body 含 adjudication 载荷 → enterWaitingHuman
+ *     （裁决路由，PM 投递在 router-service 侧）；否则 requestHuman（question
+ *     用户卡，body 作 prompt；任务投影 waiting_human——等人语义归 HITL 链）
  * 配额受限失败（429 + 配额措辞，2026-11-04 事故）例外：不落终态 failed——
  * handleQuotaFailureSettle 排 assigned + scheduled_at 自动续跑（既有 executor
  * 放行链），连续 3 次预算耗尽后回落终态（人工介入）。
@@ -233,9 +236,22 @@ export function ledgerSettleDispatch(
       failRun(taskId, body?.slice(0, 200) ?? '编排链失败', 'agent_reported_failure');
       return;
     }
-    // needs_input → requestHuman（question）；run waiting_human 由 requestHuman
-    // 内部 enterWaitingHuman 落定；重复钩子幂等（run 已 waiting_human 时跳过）
+    // needs_input 分流（P2 裁决路由，spec 2026-11-22-dispatch-scheduling-p2 §5.3）：
+    //   - body 可解析出 adjudication{title,prompt,options} → 裁决路由：run →
+    //     enterWaitingHuman（lifecycle-runs 单写者；任务 waiting_human 投影由其
+    //     落定）+ PM 投递由 router-service.applyRegistryReply 承接（insertMessage
+    //     【需裁决】系统行 + routeUserChat systemKickoff）。**不创建 human_requests
+    //     行**——队长不是 human，不占用户请求面
+    //   - 无 adjudication 结构（存量链 / 异常防御）→ 旧行为：requestHuman
+    //     question 用户卡；run waiting_human 由 requestHuman 内部 enterWaitingHuman
+    //     落定。重复钩子幂等（run 已 waiting_human 时跳过——两路径共用）
+    const adjudication = outcome === 'needs_input' ? parseAdjudicationBody(body) : undefined;
     const sessionId = row.executionSessionId ?? row.sourceSessionId;
+    if (outcome === 'needs_input' && adjudication) {
+      if (getActiveRun(taskId)?.status === 'waiting_human') return;
+      enterWaitingHuman(taskId);
+      return;
+    }
     if (!sessionId) {
       logger.warn('dispatch 账本 settle：needs_input 行无会话，无法生成人工请求', { taskId });
       return;

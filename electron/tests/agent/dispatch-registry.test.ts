@@ -4,7 +4,8 @@
 // 纯逻辑模块 + fake clock——覆盖：
 //   1. register：首注册 / 同链在途重复拒绝 / settle 后复用（round+1、状态重置）
 //   2. heartbeat：仅 in_flight 链续命；settled / 未知链幂等 false
-//   3. settle：completed / failed / needs_input（归 failed）；迟到回执幂等忽略
+//   3. settle：completed / failed → done；needs_input → 裁决等待态（in_flight +
+//      outcome='needs_input'，P2 裁决协议）；迟到回执幂等忽略（终态/等待态不覆盖）
 //   4. cancel：在途 → cancelled；终态幂等；cancelled 恒不投递
 //   5. markPmIdle + takeDeliverable：awaitWake 快照 / followup 恒投递 /
 //      delivered 一次性 take / 非 followup 未快照不投递
@@ -79,18 +80,24 @@ describe('DispatchRegistry heartbeat / settle / cancel', () => {
     expect(reg.heartbeat('T-unknown')).toBe(false);
   });
 
-  it('settle：needs_input 归 failed outcome；迟到回执幂等忽略（终态不覆盖）', () => {
+  it('settle：needs_input → 裁决等待态（in_flight + outcome）；迟到/重复回执幂等忽略（等待态不覆盖）', () => {
     const { reg } = mkRegistry();
     reg.register({ ...CHAIN_INPUT });
     const h1 = reg.settle('T-1', 'needs_input', '需要输入', 2);
-    expect(h1?.outcome).toBe('failed');
+    // P2 裁决协议：链不进 done——保持 in_flight 等待队长拍板 followup 接管
+    expect(h1?.status).toBe('in_flight');
+    expect(h1?.outcome).toBe('needs_input');
+    expect(h1?.awaitWake).toBe(true);
     expect(h1?.body).toBe('需要输入');
     expect(h1?.toolCallsUsed).toBe(2);
 
-    const h2 = reg.settle('T-1', 'completed', '迟到', 9);
-    expect(h2).toBeUndefined();
-    expect(reg.get('T-1')?.outcome).toBe('failed');
-    expect(reg.get('T-1')?.body).toBe('需要输入');
+    // 等待期间迟到终态 / 重复 needs_input 回执一律幂等忽略
+    expect(reg.settle('T-1', 'completed', '迟到', 9)).toBeUndefined();
+    expect(reg.settle('T-1', 'needs_input', '重复', 9)).toBeUndefined();
+    const h = reg.get('T-1');
+    expect(h?.status).toBe('in_flight');
+    expect(h?.outcome).toBe('needs_input');
+    expect(h?.body).toBe('需要输入');
   });
 
   it('cancel：在途 → cancelled；已终态幂等 undefined', () => {

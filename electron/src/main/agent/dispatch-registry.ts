@@ -22,8 +22,12 @@
 /** 链状态：in_flight 在途 / done 已收终态回执 / cancelled 已取消（abort 止损） */
 export type ChainStatus = 'in_flight' | 'done' | 'cancelled';
 
-/** 子任务结局：completed 成功；failed 含 failed / needs_input（与 BgHandle.outcome 同语义） */
-export type ChainOutcome = 'completed' | 'failed';
+/**
+ * 子任务结局：completed 成功；failed 失败；needs_input 等待裁决（P2 裁决协议
+ * spec 2026-11-22-dispatch-scheduling-p2 §5.3——链不进 done，保持 in_flight +
+ * outcome='needs_input'，等待队长拍板 followup 复位）
+ */
+export type ChainOutcome = 'completed' | 'failed' | 'needs_input';
 
 /**
  * 用户停止链的细分（deliverChainResult 标题分支依据）：
@@ -142,7 +146,10 @@ export class DispatchRegistry {
   register(input: RegisterChainInput): boolean {
     const existing = this.chains.get(input.taskId);
     if (existing) {
-      if (existing.status === 'in_flight') return false;
+      // P2 裁决协议：needs_input 等待是特殊在途态——子 agent 已 standby 挂起，
+      // 队长拍板 followup 按链复用接管（同 done 链复用路径：round+1 + 回执字段
+      // 重置 + 进度节流清零）。普通在途轮仍拒绝（重复派发保护不变）。
+      if (existing.status === 'in_flight' && existing.outcome !== 'needs_input') return false;
       // 链复用（典型：followup 下一轮）：重置为在途，保留链 ID 与轮次计数
       existing.status = 'in_flight';
       existing.isFollowupRound = input.isFollowupRound;
@@ -228,11 +235,18 @@ export class DispatchRegistry {
   }
 
   /**
-   * 终态翻转（completed / failed / needs_input 统一入口；needs_input 归 failed——
-   * 与 dispatch-wait handleTaskReply 的 reject 语义一致）。
-   * 幂等：非在途（done / cancelled / 不存在）→ undefined，迟到回执不覆盖终态。
+   * 终态翻转（completed / failed / needs_input 统一入口）。
+   * - completed / failed：链 → done + outcome 落定（幂等：非在途 → undefined，
+   *   迟到回执不覆盖终态）
+   * - needs_input（P2 裁决协议）：链**不进 done**——status 保持 in_flight +
+   *   outcome='needs_input' + awaitWake=true + body 存裁决载荷原文；等待队长
+   *   拍板 followup register 接管复位。等待期间幂等：重复 needs_input →
+   *   undefined（防重复触发 PM 裁决投递）；迟到终态回执 → undefined（等待态
+   *   不被覆盖——子 agent standby 后不应再有产出，出路由 followup register /
+   *   cancel / settleUserStop 承担）
    *
-   * @returns 翻转后的句柄快照（调用方据 isFollowupRound / awaitWake 决定投递）
+   * @returns 翻转后的句柄快照（调用方据 isFollowupRound / awaitWake 决定投递；
+   *          needs_input 快照由 router-service 走裁决直投，不经 takeDeliverable）
    */
   settle(
     taskId: string,
@@ -242,6 +256,14 @@ export class DispatchRegistry {
   ): DispatchChainHandle | undefined {
     const h = this.chains.get(taskId);
     if (!h || h.status !== 'in_flight') return undefined;
+    if (h.outcome === 'needs_input') return undefined;
+    if (status === 'needs_input') {
+      h.outcome = 'needs_input';
+      h.body = body;
+      h.toolCallsUsed = toolCallsUsed ?? 0;
+      h.awaitWake = true;
+      return { ...h };
+    }
     h.status = 'done';
     h.outcome = status === 'completed' ? 'completed' : 'failed';
     h.body = body;
@@ -466,6 +488,10 @@ export class DispatchRegistry {
     const dead: DeadChain[] = [];
     for (const h of this.chains.values()) {
       if (h.status !== 'in_flight') continue;
+      // P2 裁决协议豁免：等待裁决期间子 agent runtime 在 standby，无心跳是
+      // 正常的——outcome='needs_input' 的链不判死（终局由队长拍板 followup
+      // 复位或链级取消收口）
+      if (h.outcome === 'needs_input') continue;
       const silentMs = now - h.lastHeartbeatAt;
       if (silentMs <= HEARTBEAT_DEAD_THRESHOLD_MS) continue;
       h.status = 'done';
