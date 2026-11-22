@@ -23,6 +23,7 @@ vi.mock('../../src/main/memory/extraction', () => ({
 }));
 
 import { AgentRunner, __resetShuttingDownForTest } from '../../src/main/agent/agent-runner';
+import { logger } from '../../src/main/logger';
 import { __clearRuntimeRegistryForTest } from '../../src/main/agent/runtime-registry';
 import { WarmPool } from '../../src/main/agent/warm-pool';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
@@ -146,11 +147,20 @@ describe('判死收敛（spec §4.3）', () => {
     });
     expect(runner.activeTaskCount()).toBe(1);
 
+    // spec §4.3 判定表行 2：竞态路径须 warn 留痕（spyOn 范式照 installer.test.ts，
+    // 不 mockImplementation——保留真实日志行为，只记录调用）
+    const warnSpy = vi.spyOn(logger, 'warn');
+
     // runtime 回合制正常自退（S00971840 实录形态——exit 0，无 end / task-end）
     runner.handleChildExit(child, 0);
 
     // 断言 1：任务不判死（等队长 followup 续派）
     expect(getTask(taskId)!.status).toBe('in_progress');
+    // 竞态 warn 已落（interruptRunForRestart 内部是 info——异常不可辨，须显式 warn）
+    expect(
+      warnSpy.mock.calls.some(([msg]) => String(msg).includes('回合边界竞态')),
+    ).toBe(true);
+    warnSpy.mockRestore();
     // 断言 2：run 落 failed + outcome='interrupted'（run/task 解耦特例）
     const runs = listRuns(taskId);
     const last = runs[runs.length - 1]!;
@@ -230,6 +240,7 @@ describe('判死收敛（spec §4.3）', () => {
 
     runner.handleChildExit(child, null);
 
+    expect(getTask(taskId)!.status).toBe('failed');
     const runs = listRuns(taskId);
     const last = runs[runs.length - 1]!;
     expect(last.status).toBe('failed');

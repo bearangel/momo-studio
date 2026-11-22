@@ -904,6 +904,14 @@ export class AgentRunner {
         }
       }
     }
+    // spec §4.3 判定表行 4：真崩溃码（exit≠0）但本轮无活跃回合——等待链不受影响，
+    // 仅 warn 留痕；信号杀（code=null）是 release/池回收正常路径，不告警防刷屏。
+    if (!cleanedAny && code !== null && code !== 0) {
+      logger.warn('runtime 异常退出但无活跃回合（等待链不受影响）', {
+        assignmentId: this.opts.agentAssignmentId,
+        code,
+      });
+    }
     // v2.3 车道：流崩溃收尾后让道 + 触发排队放行（与 finalizeActiveTask 同语义）
     notifyExecutor();
     // v2.9 事件驱动 dispatch（R1 复审修正）：子进程退出路径的 forced 空闲边沿。
@@ -928,6 +936,9 @@ export class AgentRunner {
       if (!row || row.status !== 'in_progress') return;
       if (code === 0) {
         // 回合边界竞态（理论不应发生——常驻上线后的防守路径）：不判死，中断续派
+        // spec §4.3 判定表行 2：warn 级留痕（interruptRunForRestart 内部是 info——
+        // 与预期重启路径同级，异常不可辨，须在此显式告警）
+        logger.warn('回合边界竞态：exit(0) 仍有活跃回合，已中断续派', { taskId });
         interruptRunForRestart(taskId, '运行时回合边界中断（可续派）');
         this.insertInterruptMilestone(taskId, '运行时回合边界中断，待队长 followup 续派');
         notifyExecutor();
