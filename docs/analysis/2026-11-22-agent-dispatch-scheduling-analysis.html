@@ -1,0 +1,608 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>momo-studio 主/子 Agent 调度机制分析 — 基于 S00971840 实证</title>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+<style>
+  :root {
+    --ink: #1a2233; --ink-2: #4a5268; --ink-3: #7a8298;
+    --line: #dde2ec; --bg: #f5f7fb; --card: #ffffff;
+    --accent: #2b5fd9; --accent-soft: #eaf0fd;
+    --rcA: #c2452d; --rcA-bg: #fdf0ed;
+    --rcB: #9a6b00; --rcB-bg: #fdf6e3;
+    --rcC: #6b3fa0; --rcC-bg: #f3edfb;
+    --ok: #1e7a4a; --ok-bg: #eaf7f0;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif;
+    color: var(--ink); background: var(--bg); margin: 0; line-height: 1.75; font-size: 15px;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 40px 32px 120px; }
+  header.hero { background: linear-gradient(135deg, #1d2a4d, #2b5fd9); color: #fff; border-radius: 16px; padding: 36px 40px; margin-bottom: 32px; }
+  header.hero h1 { margin: 0 0 10px; font-size: 26px; }
+  header.hero p { margin: 4px 0; opacity: .92; font-size: 14px; }
+  header.hero .meta { margin-top: 14px; font-size: 12.5px; opacity: .75; }
+  h2 { font-size: 21px; margin: 52px 0 6px; padding-top: 18px; border-top: 2px solid var(--line); }
+  h2:first-of-type { border-top: none; }
+  h2 .no { color: var(--accent); margin-right: 8px; font-family: ui-monospace, monospace; }
+  h3 { font-size: 16.5px; margin: 28px 0 8px; }
+  p.lead { color: var(--ink-2); margin-top: 0; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 20px 24px; margin: 16px 0; }
+  .card.tight { padding: 14px 18px; }
+  table { border-collapse: collapse; width: 100%; font-size: 13.5px; background: var(--card); }
+  th, td { border: 1px solid var(--line); padding: 8px 12px; text-align: left; vertical-align: top; }
+  th { background: #eef2fa; font-weight: 600; white-space: nowrap; }
+  td.dim { white-space: nowrap; font-weight: 600; background: #fafbfe; }
+  code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; background: #f0f2f8; padding: 1px 6px; border-radius: 4px; }
+  .badge { display: inline-block; font-size: 11.5px; font-weight: 700; border-radius: 999px; padding: 1px 10px; vertical-align: 1px; white-space: nowrap; }
+  .bA { color: var(--rcA); background: var(--rcA-bg); border: 1px solid #eecdc5; }
+  .bB { color: var(--rcB); background: var(--rcB-bg); border: 1px solid #eedc9e; }
+  .bC { color: var(--rcC); background: var(--rcC-bg); border: 1px solid #ddd0f0; }
+  .bOK { color: var(--ok); background: var(--ok-bg); border: 1px solid #bfe5d2; }
+  .bMute { color: var(--ink-3); background: #f0f2f8; border: 1px solid var(--line); }
+  .rc-box { border-left: 4px solid; border-radius: 8px; padding: 12px 18px; margin: 12px 0; font-size: 14px; }
+  .rcA { border-color: var(--rcA); background: var(--rcA-bg); }
+  .rcB { border-color: var(--rcB); background: var(--rcB-bg); }
+  .rcC { border-color: var(--rcC); background: var(--rcC-bg); }
+  .rc-box b.tag { font-size: 12px; letter-spacing: .5px; }
+  .mermaid { display: flex; justify-content: center; margin: 18px 0; }
+  .mermaid svg { max-width: 100%; }
+  .figcap { text-align: center; color: var(--ink-3); font-size: 12.5px; margin: -6px 0 20px; }
+  /* 时间线 */
+  .tl { position: relative; margin: 20px 0; padding-left: 118px; }
+  .tl::before { content: ""; position: absolute; left: 96px; top: 6px; bottom: 6px; width: 2px; background: var(--line); }
+  .ev { position: relative; margin: 0 0 14px; }
+  .ev .t { position: absolute; left: -118px; width: 82px; text-align: right; font-family: ui-monospace, monospace; font-size: 12px; color: var(--ink-2); top: 3px; }
+  .ev .dot { position: absolute; left: -27px; top: 7px; width: 10px; height: 10px; border-radius: 50%; background: var(--ink-3); border: 2px solid var(--bg); }
+  .ev.user .dot { background: var(--accent); }
+  .ev.agent .dot { background: #128a67; }
+  .ev.sys .dot { background: var(--ink-3); }
+  .ev.risk .dot { background: var(--rcA); box-shadow: 0 0 0 4px var(--rcA-bg); }
+  .ev .body { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 6px 14px; font-size: 13.5px; }
+  .ev .who { font-weight: 700; margin-right: 6px; font-size: 12.5px; }
+  .ev.user .who { color: var(--accent); }
+  .ev.agent .who { color: #128a67; }
+  .ev.sys .who { color: var(--ink-3); }
+  .ev.risk .who { color: var(--rcA); }
+  .ev .body .badges { margin-left: 6px; }
+  /* 对照双栏 */
+  .duo { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; margin: 14px 0; }
+  .duo .col { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; }
+  .duo h4 { margin: 0 0 10px; font-size: 14.5px; }
+  .msgrow { border: 1px solid var(--line); border-radius: 8px; padding: 5px 10px; margin: 6px 0; font-size: 12.5px; color: var(--ink-2); }
+  .msgrow.hl { border-color: #b9c8ee; background: var(--accent-soft); color: var(--ink); }
+  .msgrow.warn { border-color: #eecdc5; background: var(--rcA-bg); }
+  .msgrow small { display: block; color: var(--ink-3); font-size: 11.5px; }
+  details { margin: 10px 0; }
+  summary { cursor: pointer; font-weight: 600; color: var(--accent); font-size: 14px; }
+  pre.ev-log { background: #10141f; color: #cfe0ff; border-radius: 10px; padding: 14px 18px; font-size: 12px; overflow-x: auto; font-family: ui-monospace, monospace; line-height: 1.6; }
+  .q-list .card { margin: 10px 0; }
+  .q-list .qn { display: inline-flex; align-items: center; justify-content: center; width: 26px; height: 26px; border-radius: 50%; background: var(--accent); color: #fff; font-weight: 700; font-size: 13px; margin-right: 10px; }
+  ul.ref { font-size: 13px; color: var(--ink-2); padding-left: 20px; }
+  ul.ref li { margin: 4px 0; }
+  .toc { columns: 2; font-size: 13.5px; }
+  .toc a { color: var(--ink); text-decoration: none; }
+  .toc a:hover { color: var(--accent); }
+  @media print { body { background: #fff; } .wrap { max-width: none; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+  <h1>momo-studio 主 / 子 Agent 调度机制分析</h1>
+  <p>基于真实会话 <b>S00971840《发票智能制证 mcp 工具》</b>的数据库 + 日志实证取证，结合 Claude Code / Codex / OpenCode 业界对照</p>
+  <p>目的：把现状机制与病灶画清楚，双方基于同一张图讨论调度优化方案</p>
+  <div class="meta">取证材料：~/Desktop/momo-studio调试/state.db（151MB，含 WAL）· logs/main.log（1.2MB，Windows 主机）· 生成日期 2026-11-22</div>
+</header>
+
+<div class="card tight toc">
+  <b>目录</b>
+  <ol>
+    <li><a href="#s1">一句话结论</a></li>
+    <li><a href="#s2">当前调度架构（组件图）</a></li>
+    <li><a href="#s3">四条关键链路（时序图）</a></li>
+    <li><a href="#s4">终态判定规则（流程图）——假失败的来源</a></li>
+    <li><a href="#s5">S00971840 完整时间线实录</a></li>
+    <li><a href="#s6">三大根因图解</a></li>
+    <li><a href="#s7">业界对照：Claude Code / Codex / OpenCode</a></li>
+    <li><a href="#s8">转录呈现对比</a></li>
+    <li><a href="#s9">待讨论的五个决策点</a></li>
+    <li><a href="#s11">决议记录（2026-11-22 定案）</a></li>
+    <li><a href="#s10">证据索引</a></li>
+  </ol>
+</div>
+
+<!-- ================================================================ -->
+<h2 id="s1"><span class="no">01</span>一句话结论</h2>
+<p class="lead">用户看到的「失败标签、过程混乱、子 agent 直接提问、runtime 重启」四个症状，全部来自三个可定位的设计错配——<b>不是偶发 bug，是机制必然</b>。在 S00971840 里工作最终完成（commit 83681b6 + push 成功），失败的是调度链路自己。</p>
+
+<div class="rc-box rcA"><b class="tag" style="color:var(--rcA)">根因 A · 生命周期错配</b>：runtime 是<b>回合制</b>（每回合结束即退出，S00971840 窗口内实现工程师 spawn 10 次 / exit 10 次，全部 code=0），而 dispatch 任务是<b>任务制</b>（要活到 submit/accept）。链的判死规则是「runtime 先退 = 失败」→ 提问、预算耗尽、回合自然结束都撞进这个竞态窗口 → <b>假失败 + 上下文反复重建 + “重启”观感</b>。</div>
+<div class="rc-box rcB"><b class="tag" style="color:var(--rcB)">根因 B · 双决策者</b>：<code>request_human</code> 让子 agent <b>直连用户</b>提问；同时队长又被纪律要求「不轻信汇报、自行核查再裁决」。同一问题两条决策线并行——用户 24 秒盲选推荐项 A 的同时，队长也在独立核查并下发自己的裁决。</div>
+<div class="rc-box rcC"><b class="tag" style="color:var(--rcC)">根因 C · 单一时间线 + 系统消息风暴</b>：队长可并行派发多个子任务（S00971840 同时 2-4 条在途链），每个在途任务每 2 分钟向<b>同一条会话时间线</b>平铺一条【进度分段】（且任务标题 = 完整任务简报，超长），外加回执 / 人工答复 / 止损指令全部平铺 → 过程不可读。</div>
+
+<!-- ================================================================ -->
+<h2 id="s2"><span class="no">02</span>当前调度架构（组件图）</h2>
+<p class="lead">涉及组件及其职责。橙色路径是「判死写入口」，红色标出三大根因所在层。</p>
+
+<pre class="mermaid">
+flowchart TB
+  subgraph REN["Renderer 会话视图"]
+    STREAM["会话消息流<br/>单一时间线（message_events.seq 全序）"]
+    CHIP["TaskChip 会话任务徽标<br/>resolve-tracking-task.ts:28<br/>按 executionSessionId 找任务→显示其状态"]
+    TOAST["HumanRequestToast<br/>人工请求卡片（title/prompt/options）"]
+  end
+
+  subgraph MAIN["Electron 主进程"]
+    RS["RouterService<br/>routeUserChat / routeDispatch / routeTaskReply<br/>markPmIdle → takeNextDeliverable 一回合投递一条"]
+    LANE["session-lane 会话车道<br/>车道被占 → 警告并降级并行"]
+    REG["DispatchRegistry（纯内存）<br/>链表 in_flight / done<br/>sweepDead 心跳判死 · enforceSettledCap 驱逐<br/>重启即失"]
+    LEDGER["dispatch-task-ledger<br/>tasks / task_runs 投影<br/>reconcileDispatchTasksAtBoot"]
+    LIFE["lifecycle-runs<br/>任务状态机唯一写者"]
+    HR["human_requests<br/>question / acceptance / …"]
+    SEG["进度分段生成器<br/>每个在途任务每 2min 一条"]
+    RELAY["stream-relay / agent-runner<br/>onExit：『runtime 先退 = 失败』<br/>stream-relay.ts:251 · agent-runner.ts:923"]
+  end
+
+  subgraph RT["子进程 Runtime 层"]
+    LEADER["研发队长 AgentRunner（PM/leader）"]
+    POOL["WarmPool K=2 预热池<br/>acquire / replenish"]
+    SUBRT["子 agent Runtime（实现工程师…）<br/>回合制：回合结束 → exit code=0"]
+  end
+
+  DB[("SQLite<br/>sessions / message_events<br/>tasks / task_runs / human_requests")]
+
+  LEADER -->|"dispatch:&lt;slug&gt; tool_call"| RS
+  RS --> REG
+  RS --> LEDGER
+  LEDGER --> LIFE
+  RS --> POOL
+  POOL --> SUBRT
+  SUBRT -->|"task_reply 内部事件桥"| RS
+  SUBRT -->|"request_human 工具"| HR
+  HR --> TOAST
+  SEG --> STREAM
+  RS -->|"回执/进度 系统消息"| STREAM
+  SUBRT -->|"exit 事件"| RELAY
+  RELAY -->|"settle failed"| LEDGER
+  LEDGER --> DB
+  STREAM --> DB
+  HR --> DB
+  CHIP -.->|"任务状态→会话徽标"| DB
+</pre>
+<p class="figcap">图 2-1 · momo-studio 当前调度架构。判死路径（红）与投递路径（蓝）分离；registry 纯内存。</p>
+
+<div class="card tight">
+<b>关键代码坐标</b>（后续讨论直接引用）：
+<ul class="ref">
+  <li>dispatch 执行 / 投递：<code>electron/src/main/agent/router-service.ts</code>（routeDispatch · markPmIdle · maybeEmitProgressSegment:985）</li>
+  <li>内存链表 / 判死：<code>electron/src/main/agent/dispatch-registry.ts</code>（sweepDead:464 · takeNextDeliverable:429 一回合一条）</li>
+  <li>「runtime 先退=失败」写入口：<code>electron/src/main/agent/stream-relay.ts:251</code> · <code>agent-runner.ts:923</code></li>
+  <li>任务投影 / 重启对账：<code>electron/src/main/agent/dispatch-task-ledger.ts</code>（ledgerSettleDispatch:152 · reconcileDispatchTasksAtBoot:331「应用重启，编排链丢失」）</li>
+  <li>子 agent 直连提问工具：<code>electron/src/main/agent/tools/task-tools.ts:844</code>（request_human：调用后立即结束本回合，答复经【人工答复】唤醒）</li>
+  <li>会话失败徽标：<code>renderer/src/lib/resolve-tracking-task.ts:28</code>（按 executionSessionId 匹配任务，把任务状态显示到会话上）</li>
+</ul>
+</div>
+
+<!-- ================================================================ -->
+<h2 id="s3"><span class="no">03</span>四条关键链路（时序图）</h2>
+
+<h3>3.1 dispatch 正常链路（happy path）</h3>
+<pre class="mermaid">
+sequenceDiagram
+  participant L as 研发队长 LLM
+  participant RS as RouterService
+  participant REG as DispatchRegistry 内存链
+  participant RT as 子 agent Runtime
+  participant LED as 账本 tasks/task_runs
+  participant S as 会话时间线
+
+  L->>RS: dispatch:实现工程师 tool_call
+  RS->>LED: ledgerInsertDispatch → in_progress
+  RS->>RT: WarmPool acquire / cold spawn
+  RT->>S: 子任务开场消息（nested, 带 task chip）
+  loop 执行中
+    RT-->>RS: 心跳
+    RS->>S: 【进度分段】每 2min 一条
+  end
+  RT-->>RS: task_reply status=completed
+  RS->>REG: settle done（未投递）
+  RT-->>RS: 回合结束 → runtime exit code=0
+  RS->>RS: markPmIdle（PM 空闲边沿）
+  RS->>S: 【dispatch 回执自动送达】系统消息
+  RS->>L: 唤醒队长续跑（一回合只投一条）
+</pre>
+<p class="figcap">图 3-1 · 正常链路本身是通的：回执在 PM 空闲时机串行投递（takeNextDeliverable 消除并发唤醒）。</p>
+
+<h3>3.2 提问竞态「杀人」链路（S00971840 · 18:02:47–18:05:37 实录）</h3>
+<pre class="mermaid">
+sequenceDiagram
+  participant RT as 实现工程师 runtime
+  participant HR as human_requests
+  participant JD as 判死逻辑 onExit
+  participant T as tasks / task_runs
+  participant U as 用户
+  participant L as 研发队长
+
+  RT->>HR: request_human question（18:02:47）<br/>「结构性阻碍：4 条 ENDPOINT 路径已被占用」选项 D/E/F
+  Note over RT: 工具约定：调用后立即结束本回合
+  RT-->>JD: 回合结束 → runtime exit code=0（18:02:54）
+  JD->>T: 在途链未 settle → 判死 failed（18:02:55）<br/>「agent 运行时异常退出 exit code=0」
+  U->>HR: 答复 D（18:03:23）—— ✗ 任务已死 28 秒
+  Note over U: 用户看到的问题卡片没有消失理由<br/>答复落在一个已失败的任务上
+  L->>L: 18:03:23 收到【人工答复】→ 手工翻译成新任务
+  L->>T: 71e89fa0「裁决 D 落地任务」重派（18:05:37）<br/>—— 又一个新任务行，又一条碎片
+</pre>
+<p class="figcap">图 3-2 · <span class="badge bA">根因A</span> 竞态窗口实锤：提问(18:02:47) → exit(18:02:54) → 判死(18:02:55) → 答复(18:03:23)。设计意图是 needs_input → waiting_human → 唤醒，但「runtime 先退=失败」的判定先赢。</p>
+
+<h3>3.3 回合制 runtime 生命周期（“重启”观感的来源）</h3>
+<pre class="mermaid">
+stateDiagram-v2
+  [*] --> Boot: spawn fork（WarmPool acquire / 冷启动）
+  Boot --> Ready: runtime-ready 握手（30s 超时 kill）
+  Ready --> Executing: kickoff 派发
+  Executing --> Exiting: 回合自然结束 / request_human / 工具预算耗尽
+  Exiting --> [*]: exit code=0（正常自退，非崩溃）
+  Boot --> Dead: 握手超时 kill
+  Dead --> [*]
+  note right of Executing
+    dispatch 链的判定窗口 = 本状态存活期
+    runtime 活得比任务短
+    每个回合边界都是「判死 vs settle」竞态窗口
+  end note
+</pre>
+<p class="figcap">图 3-3 · <span class="badge bA">根因A</span> S00971840 窗口（17:39–18:30）实现工程师 spawn 10 次 / exit 10 次（全 code=0）。重派 prompt 自述：「你在上一轮已说已掌握全部事实…但进程在写文件前异常退出，工作区无任何产物」——上下文随进程蒸发。</p>
+
+<h3>3.4 双决策者链路（同一问题两条线）</h3>
+<pre class="mermaid">
+sequenceDiagram
+  participant RT as 实现工程师
+  participant U as 用户
+  participant L as 研发队长
+
+  RT->>U: request_human「ID 冲突裁决」A/B/C（17:43:59）
+  RT->>L: task_reply 回执汇报同一冲突（17:44:07）
+  par 用户线
+    U-->>RT: 盲选 A（17:44:23，24 秒，无探索上下文）
+  and 队长线
+    L->>L: 「不轻信汇报，先自行核查」（17:44:08）
+    L-->>RT: 自带裁决重派 + 新 ID 方案（17:44:43 / 17:47:37）
+    L-->>RT: 【队长止损指令】（17:53:22）
+  end
+  Note over RT: 同一裁决收到两份权威指令<br/>且两条线互不知晓对方已处理
+</pre>
+<p class="figcap">图 3-4 · <span class="badge bB">根因B</span> 用户与队长同时成为同一问题的决策者；17:48:10 队长还收到「重复派发被拒」系统提示——机制在互相踩脚。</p>
+
+<!-- ================================================================ -->
+<h2 id="s4"><span class="no">04</span>终态判定规则（流程图）——「假失败」的完整来源</h2>
+<pre class="mermaid">
+flowchart TD
+  E1["事件源 1：runtime 退出"] --> Q1{"链在途 且 任务未 settle ？"}
+  Q1 -->|"是"| F1["settle failed<br/>『agent 运行时异常退出 exit code=0』<br/>S00971840 四个 failed 全是这一句"]
+  Q1 -->|"否"| N1["无操作"]
+
+  E2["事件源 2：task_reply"] --> Q2{"status ?"}
+  Q2 -->|completed| S1["submitRun → submitted 待验收"]
+  Q2 -->|needs_input| S2["requestHuman question<br/>→ waiting_human（正确路径）"]
+  Q2 -->|failed| S3["failRun（配额类可自动排队续跑）"]
+
+  E3["事件源 3：心跳静默超时<br/>sweepDead"] --> F2["settle failed<br/>『子 agent 心跳超时』"]
+
+  E4["事件源 4：应用重启<br/>reconcileAtBoot"] --> F3["in_progress / waiting_human → failed<br/>『应用重启，编排链丢失』（registry 纯内存）"]
+
+  E5["事件源 5：用户停止 agent / 任务"] --> F4["真实原因 settle（防误判补丁）"]
+
+  F1 --> BAD["会话徽标来源：<br/>resolve-tracking-task 按 executionSessionId<br/>取任务状态 → 会话列表打『失败』"]
+  F3 --> BAD
+</pre>
+<p class="figcap">图 4-1 · 五个终态写入源。S00971840 的 4 个 failed 全部来自事件源 1（其中 db082b6b 真实原因是工具预算 60/60 耗尽，被退出错误掩盖）。</p>
+
+<div class="card tight">
+<b>「失败标签」的传导链</b>：<code>runtime 回合结束 exit(0)</code> → 链判死 → <code>tasks.status=failed</code>（4/6 个）→ <code>resolve-tracking-task.ts</code> 把任务状态映射到会话徽标 → <b>会话列表被打「失败」，而工作实际完成</b>。sessions 表本身没有 status 列——徽标语义完全取决于关联任务的投影。
+</div>
+
+<!-- ================================================================ -->
+<h2 id="s5"><span class="no">05</span>S00971840 完整时间线实录</h2>
+<p class="lead">76 分钟（17:13–18:29），协作会话，研发队长（leader）+ 7 成员，85 条顶层消息，6 个 dispatch 任务（4 failed / 2 completed），6 个人工请求（2 question + 4 acceptance）。<b>全部 6 个子任务都派给了同一个「实现工程师」。</b>圆点颜色：蓝=用户 / 绿=agent / 灰=系统 / 红=病灶时刻。</p>
+
+<div class="card">
+<div class="tl">
+  <div class="ev sys"><span class="t">17:13:10</span><span class="dot"></span><div class="body"><span class="who">系统</span>协作会话创建（8 成员，team 型）</div></div>
+  <div class="ev user"><span class="t">17:15:01</span><span class="dot"></span><div class="body"><span class="who">用户</span>下发任务「S00971840 【DAP-E】AI开放生态-发票智能制证mcp工具开发」；队长 runtime spawn</div></div>
+  <div class="ev user"><span class="t">17:25:58</span><span class="dot"></span><div class="body"><span class="who">用户</span>补充输入③ → 17:26:11 abortTurn，队长 runtime 退出，消息标 aborted</div></div>
+  <div class="ev user"><span class="t">17:26:21</span><span class="dot"></span><div class="body"><span class="who">用户</span>重发；队长 respawn（pid 5996）</div></div>
+  <div class="ev risk"><span class="t">17:39:26</span><span class="dot"></span><div class="body"><span class="who">队长</span><b>并行派发 2 个子任务</b> db082b6b + 51249526 → 同一个实现工程师 <span class="badge bC">根因C</span></div></div>
+  <div class="ev sys"><span class="t">17:40–17:44</span><span class="dot"></span><div class="body"><span class="who">系统</span>【进度分段】× 2 个在途任务交错，每 2min 各一条，标题=完整任务简报 <span class="badge bC">根因C</span></div></div>
+  <div class="ev risk"><span class="t">17:43:59</span><span class="dot"></span><div class="body"><span class="who">实现工程师</span>request_human 直连用户：「ID 冲突 TOOL 90041-44 已被占用」A/B/C <span class="badge bB">根因B</span></div></div>
+  <div class="ev sys"><span class="t">17:44:07</span><span class="dot"></span><div class="body"><span class="who">runtime</span>exit code=0（窗口内第 1 次）</div></div>
+  <div class="ev risk"><span class="t">17:44:08</span><span class="dot"></span><div class="body"><span class="who">队长</span>「子任务②回执报告 ID 冲突——按纪律不轻信汇报，先自行核查」<b>与用户同时当决策者</b> <span class="badge bB">根因B</span></div></div>
+  <div class="ev user"><span class="t">17:44:23</span><span class="dot"></span><div class="body"><span class="who">用户</span>盲选 A（24 秒）；同秒日志警告「kickoff 到达时车道被占，覆盖注册退化为并行」</div></div>
+  <div class="ev agent"><span class="t">17:44:43</span><span class="dot"></span><div class="body"><span class="who">队长</span>带着<b>自己的裁决</b>重派 51249526（run2）——用户刚答过的同一问题</div></div>
+  <div class="ev agent"><span class="t">17:45:41</span><span class="dot"></span><div class="body"><span class="who">队长</span>重派 630b2485，标题自述「此前派发过一次，但 dispatch 句柄在系统重启后丢失（not_found）」<span class="badge bC">根因C</span></div></div>
+  <div class="ev agent"><span class="t">17:47:08</span><span class="dot"></span><div class="body"><span class="who">队长</span>「减负重派」48622d54（前两次探索预算耗尽，本次所有事实已内嵌禁止重新探索）</div></div>
+  <div class="ev risk"><span class="t">17:47:53</span><span class="dot"></span><div class="body"><span class="who">系统</span>db082b6b <b>failed</b>「agent 运行时异常退出 exit code=0」——真实原因是工具预算 60/60 耗尽，被掩盖 <span class="badge bA">根因A</span></div></div>
+  <div class="ev risk"><span class="t">17:49:27</span><span class="dot"></span><div class="body"><span class="who">系统</span>630b2485 <b>failed</b> 同句判死 <span class="badge bA">根因A</span></div></div>
+  <div class="ev sys"><span class="t">17:52:27</span><span class="dot"></span><div class="body"><span class="who">系统</span>48622d54 run1 accepted（第 1 个成功落地的工作）</div></div>
+  <div class="ev risk"><span class="t">17:55:28</span><span class="dot"></span><div class="body"><span class="who">系统</span>ada084ce run1 <b>failed</b>——「进程在写文件前异常退出，工作区无任何产物」<span class="badge bA">根因A</span></div></div>
+  <div class="ev agent"><span class="t">17:56:18</span><span class="dot"></span><div class="body"><span class="who">队长</span>减负重派 ada084ce run2「你在上一轮已说已掌握全部事实…」（上下文重建）</div></div>
+  <div class="ev risk"><span class="t">18:02:55</span><span class="dot"></span><div class="body"><span class="who">系统</span><b>竞态杀人现场</b>：18:02:47 提问（ENDPOINT 冲突 D/E/F）→ 18:02:54 exit → 18:02:55 51249526 run2 <b>failed</b> <span class="badge bA">根因A</span></div></div>
+  <div class="ev user"><span class="t">18:03:23</span><span class="dot"></span><div class="body"><span class="who">用户</span>答复 D 到达——<b>任务已死 28 秒</b>；队长手工翻译成新任务 71e89fa0（18:05:37 重派）</div></div>
+  <div class="ev risk"><span class="t">18:11:07</span><span class="dot"></span><div class="body"><span class="who">系统</span>71e89fa0 <b>failed</b>（第 4 个假失败）<span class="badge bA">根因A</span></div></div>
+  <div class="ev user"><span class="t">18:15:00</span><span class="dot"></span><div class="body"><span class="who">用户</span>「目前进度如何」——用户已经看不懂过程，只能问</div></div>
+  <div class="ev sys"><span class="t">18:22:12</span><span class="dot"></span><div class="body"><span class="who">系统</span>ada084ce run4 accepted（blocker 修正通过）——<b>工作实际完成</b> <span class="badge bOK">完成</span></div></div>
+  <div class="ev user"><span class="t">18:24–18:29</span><span class="dot"></span><div class="body"><span class="who">用户</span>「子任务完成了」→ 确认提交 → git commit <code>83681b6</code> → push 成功 <span class="badge bOK">完成</span></div></div>
+  <div class="ev sys"><span class="t">终态</span><span class="dot"></span><div class="body"><span class="who">结果</span>6 任务 4 failed / 2 completed → 会话列表被<b>永久打上失败标签</b>（任务状态投影）<span class="badge bA">根因A</span></div></div>
+</div>
+</div>
+
+<!-- ================================================================ -->
+<h2 id="s6"><span class="no">06</span>三大根因图解（浓缩卡片）</h2>
+
+<div class="duo">
+  <div class="col">
+    <h4><span class="badge bA">根因A</span> 生命周期错配</h4>
+    <pre class="mermaid">
+flowchart LR
+  T["dispatch 任务生命周期<br/>派发→执行→submit→验收"] ---|"需要活 N 个回合"| X((错配))
+  R["runtime 生命周期<br/>spawn→回合→exit(0)"] ---|"只活 1 个回合"| X
+  X --> Z["每个回合边界 =<br/>『判死 vs settle』竞态窗口<br/>→ 假失败 / 上下文蒸发"]
+    </pre>
+  </div>
+  <div class="col">
+    <h4><span class="badge bB">根因B</span> 双决策者</h4>
+    <pre class="mermaid">
+flowchart TD
+  P["子 agent 遇到需裁决问题"] --> A["request_human 直连用户<br/>（无探索上下文，盲选推荐）"]
+  P --> B["task_reply 汇报队长<br/>（纪律：不轻信，自行核查）"]
+  A --> C["⚠ 两份权威指令<br/>互不知晓"]
+  B --> C
+    </pre>
+  </div>
+</div>
+<div class="card">
+  <h4><span class="badge bC">根因C</span> 单一时间线 + 系统消息风暴</h4>
+  <p style="margin:6px 0">同一条 <code>message_events.seq</code> 全序流里，2-4 个在途任务的以下消息<b>按时间戳交错平铺</b>：每任务每 2min 的【进度分段】（重复粘贴超长任务标题）、dispatch 回执、【人工答复】、队长止损指令、重派开场、子 agent nested 消息。85 条顶层消息中系统消息占 40+。任务标题=完整简报（队长把全部事实塞进标题以对冲上下文丢失——本身就是根因 A 的下游代偿）。</p>
+</div>
+
+<!-- ================================================================ -->
+<h2 id="s7"><span class="no">07</span>业界对照：Claude Code / Codex / OpenCode</h2>
+<p class="lead">三家在「子 agent 能否问用户、执行顺序、过程可见性、失败/重启语义」四个维度上高度收敛，且与 momo-studio 现状形成鲜明对照。</p>
+
+<table>
+  <tr>
+    <th style="width:130px">维度</th>
+    <th>Claude Code</th>
+    <th>Codex CLI</th>
+    <th>OpenCode</th>
+    <th style="background:#fdf0ed">momo-studio 现状</th>
+  </tr>
+  <tr>
+    <td class="dim">子 agent 能否直接问用户</td>
+    <td><b>不能。</b><code>AskUserQuestion</code> 工具从每个子 agent 剥离（文档级工具过滤器第一条）。主 agent 独占提问权。子 agent 的<b>权限审批</b>提示会带子 agent 名转发到主会话，用户可先打开该子线程再决定</td>
+    <td><b>仅审批面。</b>子 agent 线程的 approval 请求在 overlay 中带来源线程标签呈现，可按 <code>o</code> 跳到该线程再答；<b>无交互面时直接硬失败</b>，错误回传父工作流（不是挂着等）</td>
+    <td><b>默认不能。</b>默认权限模板：主 agent question:allow；General/Explore 子 agent <b>question:deny</b> + subagent:deny。可由用户显式授权；若授权，问题按子会话分 tab 归属呈现</td>
+    <td style="background:#fdf0ed"><b>任何 agent 直达用户</b>（request_human 自动绑定会话活动任务），无归属上下文、无队长中转、无「先看子线程再答」</td>
+  </tr>
+  <tr>
+    <td class="dim">执行顺序模型</td>
+    <td>子 agent <b>默认后台并行</b>（fork 模式），结果作为完成通知在<b>后续轮次</b>送达；主转录保持线性。<code>CLAUDE_CODE_FORK_SUBAGENT=0</code> 时嵌套子 agent 同步等待（顺序）</td>
+    <td><code>spawn_agent</code> 并行 + <code>wait</code> 收敛：「等到全部结果就绪后合并为一条 consolidated response」；有 <code>max_concurrent_threads_per_session</code> 上限</td>
+    <td><code>subagent</code> 工具<b>恒后台</b>：立即返回 sessionID+running；子 agent <b>每次 idle</b> 时向父投递 <code>&lt;background-result&gt;</code>；工具输出内嵌反轮询指令（禁止 sleep/poll/重复劳动）</td>
+    <td style="background:#fdf0ed">队长可同时派多条链（无并发上限约定）；回执在 PM 空闲边沿<b>一回合投一条</b>；执行本身并行，但<b>呈现也平铺</b>——并行没有配套的呈现隔离</td>
+  </tr>
+  <tr>
+    <td class="dim">过程可见性</td>
+    <td>转录中一条 tool-call 行 <code>code-improver(任务摘要)</code>；下方常驻子 agent 面板（状态/模型/token）；<code>/tasks</code> 查看；Ctrl+O 展开转录。父只见最终结果，中间工具调用不进主流</td>
+    <td><code>/subagents</code> 检查并在线程间切换；IDE 有 background-agent 面板（状态 / 全停 / 打开单线程）</td>
+    <td>子会话 = <b>独立 tab + 独立完整转录</b>（footer 分 tab，可单独中断）；父转录只有 subagent 工具行与回执</td>
+    <td style="background:#fdf0ed">全部进同一条时间线平铺：进度分段 ×2min × N 链、回执、答复、止损指令交错。子 agent 消息虽有 nested 标记可折叠，但系统消息不分泳道</td>
+  </tr>
+  <tr>
+    <td class="dim">失败 / 重启语义</td>
+    <td>子 agent 报告经 handback 交付；可 resume（SendMessage 续聊）； Anthropic 多智能体模式准则：「<b>从检查点恢复，而非重启</b>」</td>
+    <td>子 agent 继承父 sandbox + 审批策略（自定义 agent <b>不能</b>覆盖权限）；中断有 interrupt_message；无审批面 → 硬失败回传父</td>
+    <td><b>子会话落库、可恢复</b>：「server shutdown 中断本任务，但必须让子会话在下次启动时 resumable」；SubagentJob 恢复记录持久化</td>
+    <td style="background:#fdf0ed">registry <b>纯内存</b>（重启即失→启动对账批量判死）；回合边界判死竞态；重派=新任务行（工作项碎片化）；工具预算耗尽被「异常退出」掩盖</td>
+  </tr>
+</table>
+<p class="figcap">表 7-1 · 四维度对照。证据出处见第 10 节证据索引。</p>
+
+<div class="card">
+<h3>三家共同的设计共识（与 momo-studio 的差异点）</h3>
+<ol style="margin:8px 0; padding-left:22px">
+  <li><b>提问权收敛于单一入口</b>：要么只有主 agent 能问用户（Claude Code 直接剥离子 agent 的提问工具；OpenCode 默认 deny），要么子 agent 的请求必须<b>带归属地转发</b>到主界面并允许用户「先看上下文再答」（Codex 审批 overlay）。没有任何一家让子 agent 裸问用户。<span class="badge bB">对照根因B</span></li>
+  <li><b>父转录强制线性</b>：三家的子 agent 中间过程都不进父转录——父只见一条工具行 + 最终结果/回执；过程细节放独立面板/独立线程/独立 tab。<span class="badge bC">对照根因C</span></li>
+  <li><b>「无面则败」而非「挂着等」</b>：Codex 无交互面时直接失败并把错误回传父工作流——错误是信号，不是静默悬挂。momo-studio 的提问在无面/竞态场景下变成「任务死了但卡片还在」。</li>
+  <li><b>状态持久化 / 可恢复</b>：OpenCode 子会话落库 resumable；Claude Code「从检查点恢复而非重启」。momo-studio 的链状态在内存，重启即批量判死。<span class="badge bA">对照根因A</span></li>
+  <li><b>并行是显式受控的</b>：三家都支持并行但都有节流（max_concurrent_threads、后台默认+通知送达、depth limit），并且读密集并行推荐/写密集谨慎（Codex 文档明说）。momo-studio 并行无上限无约定，且全部派给同一个实现工程师。</li>
+  <li><b>反轮询纪律内嵌</b>：OpenCode 把「DO NOT sleep / poll / check on its progress」写进工具返回文本——回执是事件推送不是拉取。</li>
+</ol>
+</div>
+
+<!-- ================================================================ -->
+<h2 id="s8"><span class="no">08</span>转录呈现对比（直观感受差异）</h2>
+<div class="duo">
+  <div class="col">
+    <h4>Claude Code / OpenCode 模式：父转录线性</h4>
+    <div class="msgrow"><b>用户</b>：开发发票制证 4 个 MCP 工具</div>
+    <div class="msgrow hl"><b>队长</b> ⚙ subagent:实现工程师(「契约适配实现」) → 运行中… <small>一条工具行 + 状态；中间过程不进主流</small></div>
+    <div class="msgrow"><b>队长</b> ⚙ subagent:实现工程师(「种子 SQL」) → 运行中…</div>
+    <div class="msgrow hl"><b>队长</b> ⚙ subagent 回执①：契约适配完成（摘要 3 行）<small>完成后作为通知在后续轮送达</small></div>
+    <div class="msgrow"><b>队长</b>：①验收通过；发现 blocker 派修正…</div>
+    <div class="msgrow" style="border-style:dashed"><small>过程细节 → 子 agent 面板 / 独立 tab（/tasks · /subagents），可展开可中断</small></div>
+  </div>
+  <div class="col">
+    <h4>momo-studio 现状：单流平铺（S00971840 节选）</h4>
+    <div class="msgrow"><b>实现工程师</b>：我先加载技能…（task db082b6b）</div>
+    <div class="msgrow"><b>实现工程师</b>：S00971511.sql 模板已通读…（task 51249526）</div>
+    <div class="msgrow warn"><b>系统</b>【进度分段】子任务 背景：《发票智能制证》技能依赖 16 个 MCP…工具调用累计 12 次…</div>
+    <div class="msgrow warn"><b>系统</b>【进度分段】子任务 背景：《发票智能制证》技能依赖 16 个 MCP…工具调用累计 9 次…</div>
+    <div class="msgrow warn"><b>系统</b>【dispatch 回执自动送达】任务链 51249526…</div>
+    <div class="msgrow"><b>队长</b>：子任务②回执报告 ID 冲突，我先自行核查…</div>
+    <div class="msgrow warn"><b>系统</b>【人工答复】「ID 冲突…」用户选择 A</div>
+    <div class="msgrow"><b>队长</b>：用户裁决 A。我已核实冲突事实…</div>
+    <div class="msgrow warn"><b>系统</b>【进度分段】子任务 背景：《发票智能制证》技能依赖…（第 3 次出现）</div>
+    <div class="msgrow" style="border-style:dashed"><small>…85 条顶层消息里 40+ 条系统消息，4 个任务交错</small></div>
+  </div>
+</div>
+
+<!-- ================================================================ -->
+<h2 id="s9"><span class="no">09</span>待讨论的五个决策点</h2>
+<p class="lead">以下分叉点决定方案形态。每条都给出业界参照与初始倾向，供统一讨论时逐条拍板。</p>
+<p class="lead" style="color:var(--ok)"><b>✅ 本节已于 2026-11-22 讨论定案，最终结论（含修正）见第 10 节「决议记录」。</b></p>
+
+<div class="q-list">
+  <div class="card">
+    <span class="qn">1</span><b>「线性」的目标定义</b>
+    <p style="margin:8px 0 4px"><b>A 执行串行化</b>：队长同一时刻只派 1 个子任务，收到回执再派下一个（最强线性，牺牲并行吞吐，Codex wait 收敛即此思路的受控版）｜ <b>B 呈现线性化</b>：保留并行，但视图按任务分泳道、系统消息归泳道（OpenCode 独立 tab 模式）｜ <b>C 混合</b>：默认串行 + 显式并行入口（dispatch_bg）+ 并行时强制分组。<br>业界参照：三家都选了「执行可并行 + 呈现必线性」；初始倾向 C。</p>
+  </div>
+  <div class="card">
+    <span class="qn">2</span><b>提问归属权（根因 B 的核心决策）</b>
+    <p style="margin:8px 0 4px"><b>A 禁止子→用户</b>：子 agent 只能向队长返回「需裁决」，由队长决定自己拍板或代问用户（Claude Code 模式：AskUserQuestion 从子 agent 剥离）｜ <b>B 带归属转发</b>：保留子 agent 提问，但必须经队长确认/加注上下文后转发，或卡片强制携带「子线程查看」入口（Codex 审批 overlay 模式）｜ <b>C 仅增强上下文</b>：维持直达，卡片携带任务背景摘要。<br>初始倾向 A（最简、与业界一致、天然消除双决策者）；B 作为需要子 agent 现场判断力的场景补充。</p>
+  </div>
+  <div class="card">
+    <span class="qn">3</span><b>runtime 生命周期（根因 A 的核心决策）</b>
+    <p style="margin:8px 0 4px"><b>A 任务内常驻</b>：dispatch 任务存活期间子 runtime 不因回合结束而退出（消除竞态窗口 + 上下文不蒸发，代价是内存占用）｜ <b>B 保持回合制但修复判定</b>：runtime 先退 ≠ 失败，改为「任务维度等待」（提问=waiting_human 挂起，答复事件唤醒重派到新 runtime，语义等价但需持久化中间态）｜ <b>C registry 持久化</b>：链状态落库，重启对账不再批量判死（OpenCode 子会话 resumable 模式）。<br>注意 B 需要上下文重建机制已存在（history_prefix），A 最彻底；C 与 A/B 正交、必做。</p>
+  </div>
+  <div class="card">
+    <span class="qn">4</span><b>「失败」语义与徽标</b>
+    <p style="margin:8px 0 4px">会话徽标 = resolve-tracking-task 按关联任务状态推导。需要拍板：被重派接替的 failed 任务是否从徽标口径排除（「失败但已被后继完成」≠ 失败）；错误归因是否分层（预算耗尽 / 等人中 / 真异常 三类不同展示）；「应用重启编排链丢失」是否该对用户呈现为失败。</p>
+  </div>
+  <div class="card">
+    <span class="qn">5</span><b>系统消息的去向与降噪</b>
+    <p style="margin:8px 0 4px">【进度分段】2min×N 链的刷屏、回执、止损指令是否归入任务泳道/聚合为单行状态；任务标题是否与简报分离（标题短、简报进 description）；同 agent 多链并发是否需要上限或排队。</p>
+  </div>
+</div>
+
+<!-- ================================================================ -->
+<h2 id="s11"><span class="no">10</span>决议记录（2026-11-22 讨论定案）</h2>
+<p class="lead">五个决策点 + 看板承载方向全部定案。以下为最终决议与关键参数，作为后续 spec 的直接输入。</p>
+
+<div class="card">
+<table>
+  <tr><th style="width:140px">决策点</th><th style="width:330px">决议</th><th>关键参数 / 依据</th></tr>
+  <tr>
+    <td class="dim">① 线性化目标</td>
+    <td><span class="badge bOK">B 呈现线性化</span><br>保留并行执行；视图按任务分泳道；系统消息归泳道</td>
+    <td>对齐 OpenCode 独立 tab 模式；执行吞吐不牺牲。针对根因 C</td>
+  </tr>
+  <tr>
+    <td class="dim">② 提问归属权</td>
+    <td><span class="badge bOK">A 禁止子→用户</span><br>子 agent 只能向队长返回「需裁决」；队长决定自己拍板或代问用户</td>
+    <td>讨论中先倾向 B（带归属转发），<b>终选 A</b>——对齐 Claude Code（AskUserQuestion 从子 agent 工具面剥离）。消除双决策者（根因 B）。用户提问卡片只来自队长，强制携带：任务泳道入口 + 子 agent 证据摘要 + 队长加注</td>
+  </tr>
+  <tr>
+    <td class="dim">③ runtime 生命周期</td>
+    <td><span class="badge bOK">A 任务内常驻</span><br>per-agent 在途常驻；同 agent 多链共享一个常驻 runtime</td>
+    <td>实测内存（Electron node 模式 + better-sqlite3 + 真实库代理测量）：Node 基线 55MB / +SQLite 59MB / +上下文 67MB → 工程外推 <b>70–100MB/进程</b>。保险丝：在途空闲 10min 优雅退出（+checkpoint）+ 全局常驻上限 4（超限排队）；WarmPool K 2→1。消除回合边界竞态（根因 A）</td>
+  </tr>
+  <tr>
+    <td class="dim">④ 失败语义</td>
+    <td><span class="badge bOK">分层收窄</span><br>failed 仅保留给 infra 异常</td>
+    <td>四类真异常：进程崩溃（非零退出/信号）/ boot 握手超时 / 心跳冻结（sweepDead，唯一存活的判死路径）/ provider 持久不可达（重试耗尽）。「无消息不再推死」——删除「runtime exit → failed」推理；budget_exhausted 与 superseded 为独立结局；会话徽标仅 infra_failed 且未被后继接替时显示失败。实证：S00971840 的 4 个 failed 全部误分类、真异常 0 个</td>
+  </tr>
+  <tr>
+    <td class="dim">⑤ 系统消息</td>
+    <td><span class="badge bOK">泳道归属 + 状态行降噪</span></td>
+    <td>顶层只留：用户消息 / 队长回合 / 任务里程碑（开始·完成·需裁决）。进度分段从「每 2min 落一条新消息」改为<b>泳道头部实时状态行</b>（工具调用数/文件变更就地刷新，不产生消息行）；回执并入泳道状态翻转。缺省定案：状态行形态、默认开（根因 C）</td>
+  </tr>
+  <tr>
+    <td class="dim">⑥ 看板承载</td>
+    <td><span class="badge bOK">甲 + 乙 并行</span></td>
+    <td>甲：看板默认只显示用户语义任务（dispatch 簿记行默认隐藏，可选「编排活动」视图）；乙：chain 逻辑身份——重派 = 同一任务下的新 run（复用 v2 rework run 模型），不再插新 task 行。消除工作项碎片化（S00971840 一个工作项 6 行任务）与数据冗余</td>
+  </tr>
+</table>
+</div>
+
+<div class="card tight"><b>决议的连带影响</b>：②A 落地后用户提问卡片只来自队长；③A 使需裁决/等人期间 runtime 不退出，答复经 followup 回注原链——上下文零重建；⑥乙使会话徽标改从 chain 聚合态推导（在途→运行中）。「4 个假失败反噬会话徽标」的传导链被三重切断：<b>判死收窄（④）× 结局分层（④）× chain 聚合（⑥乙）</b>。</div>
+
+<!-- ================================================================ -->
+<h2 id="s10"><span class="no">11</span>证据索引</h2>
+
+<div class="card">
+<h3>数据库取证（state.db，含 WAL，三件套拷贝后直查）</h3>
+<ul class="ref">
+  <li>会话 <code>5d5388af-7ca6-4e4c-baef-83fb38324f03</code>《S00971840--发票智能制证mcp工具》collab 型，8 成员（leader=研发队长 e61db99a）；85 条消息；<code>sessions</code> 表无 status 列</li>
+  <li>6 个 dispatch 任务：db082b6b / 51249526 / 630b2485 / 48622d54 / ada084ce / 71e89fa0 —— 4 failed（error_message 全为「agent 运行时异常退出（exit code=0）」）/ 2 completed；task_runs 10 行（ada084ce 4 轮 accepted）</li>
+  <li>human_requests 6 条：2 question（ID 冲突→A；ENDPOINT 冲突→D，<b>答复时间晚于任务判死 28 秒</b>）+ 4 acceptance</li>
+  <li>message_events 分布：text_delta 19613 / tool_call 611+611 / todo_update 43 / final 28</li>
+</ul>
+<h3>日志取证（main.log，Windows 主机 C:\Users\jiangjielong）</h3>
+<ul class="ref">
+  <li>17:39–18:30 窗口：实现工程师(6266227b) spawn 10 次 / exit 10 次全部 code=0；队长 e61db99a spawn 12 / exit 8(code=0)+5(null)</li>
+  <li>17:44:23 warn「kickoff 到达时车道被占（手输流竞态窗口），覆盖注册退化为并行」</li>
+  <li>17:47:37 / 17:53:22 warn「routeDispatch 同链在途轮次，拒绝重复派发」；18:02:55 / 18:07:57 / 18:14:07 / 18:22:21 warn「dispatch 回执查重命中——跳过投递」</li>
+</ul>
+<h3>代码坐标（本仓库）</h3>
+<ul class="ref">
+  <li><code>electron/src/main/agent/stream-relay.ts:251</code> / <code>agent-runner.ts:923</code> ——「agent 运行时异常退出」判死写入口</li>
+  <li><code>electron/src/main/agent/dispatch-registry.ts:464</code> sweepDead；<code>:429</code> takeNextDeliverable 一回合一条；纯内存单例</li>
+  <li><code>electron/src/main/agent/dispatch-task-ledger.ts:331</code> reconcileDispatchTasksAtBoot「应用重启，编排链丢失」</li>
+  <li><code>electron/src/main/agent/tools/task-tools.ts:844</code> request_human（「调用后立即结束本回合…人答复后继续」）</li>
+  <li><code>electron/src/main/agent/router-service.ts:985</code> maybeEmitProgressSegment（进度分段）；markPmIdle / takeNextDeliverable 投递时序</li>
+  <li><code>renderer/src/lib/resolve-tracking-task.ts:28</code> 会话徽标任务匹配</li>
+</ul>
+<h3>业界证据（librarian 调研，2026-11-22）</h3>
+<ul class="ref">
+  <li>Claude Code sub-agents 文档（code.claude.com/docs/en/sub-agents）：AskUserQuestion 列于「每个子 agent 剥离的工具」清单第一条；「Background subagents run concurrently while you continue working… surfaces the prompt in your main session and names the subagent that is asking」；子 agent 面板 / <code>/tasks</code>；v1.0.60（2025-08）引入 subagents</li>
+  <li>Claude Code 工具参考：Agent 工具「The parent doesn't see the subagent's intermediate tool calls or outputs, only that final result」</li>
+  <li>Codex 文档（developers.openai.com/codex）：subagents 页（spawn_agent / wait / send_input / resume_agent / close_agent；继承 sandbox 与审批策略、自定义 agent 不能覆盖权限；「waits until all requested results are available, then returns a consolidated response」；<code>/subagents</code>；审批 overlay 带来源线程标签、无面则失败回传父；<code>max_concurrent_threads_per_session</code>）</li>
+  <li>OpenCode 源码与文档（sst/opencode，V2 runner）：<code>packages/core/src/tool/plugin/subagent.ts</code>（恒后台、返回 sessionID、idle 时 &lt;background-result&gt;、反轮询指令、depth limit）；<code>packages/core/src/plugin/agent.ts:60/69</code>（默认权限：主 agent question:allow；General 子 agent question:deny + subagent:deny）；<code>packages/core/src/session/subagent-job.ts</code>（「server shutdown 中断任务，但子会话下次启动必须 resumable」）；TUI footer 按 subagent 分 tab（permissions / transcript / 单独中断）</li>
+  <li>Anthropic 工程博客《How we built our multi-agent research system》：orchestrator-worker；并行 3-5 子 agent；「同步是瓶颈」；token 用量约单 agent 15 倍（研究型负载可接受）；「resume from checkpoint, not restart」</li>
+</ul>
+</div>
+
+<details>
+<summary>附：关键原始证据摘录（点开）</summary>
+<pre class="ev-log">-- tasks 表（4 failed 全同句判死）--
+db082b6b | failed  | dispatch | agent 运行时异常退出（exit code=0） | 17:39:26 → 17:47:53
+51249526| failed  | dispatch | agent 运行时异常退出（exit code=0） | 17:39:27 → 18:02:55（run2）
+630b2485| failed  | dispatch | agent 运行时异常退出（exit code=0） | 17:45:41 → 17:49:27
+71e89fa0| failed  | dispatch | agent 运行时异常退出（exit code=0） | 18:05:37 → 18:11:07
+48622d54| completed | dispatch |  | 17:47:08 → 17:52:27（accepted）
+ada084ce| completed | dispatch |  | 17:51:26 → 18:22:12（4 轮，最终 accepted）
+
+-- 竞态杀人（第二问）时序 --
+18:02:47  request_human question「结构性阻碍：4条 ENDPOINT 路径已被 MCP 扫描机制占用」选项 D/E/F
+18:02:54  runtime 退出 { assignmentId: '6266227b…', code: 0 }
+18:02:55  task_runs: 51249526 run2 → failed
+18:03:23  human_answer「【人工答复】…」（用户选 D——任务已死 28 秒）
+18:05:37  新任务 71e89fa0「【裁决 D 落地任务——背景与全部事实已内嵌，禁止重新探索】」
+
+-- 重派自述（上下文蒸发的直接证据）--
+ada084ce 重派 prompt:「你在上一轮已说『已掌握全部实现所需事实，开始写工具类（一次写完）』，
+但进程在写文件前异常退出，工作区尚无任何代码产物（git status 干净）」
+
+-- 车道竞态 --
+17:44:23 [warn] kickoff 到达时车道被占（手输流竞态窗口），覆盖注册退化为并行 { prevStreamSessionId: '43368fd8…' }</pre>
+</details>
+
+<footer style="margin-top:60px;color:var(--ink-3);font-size:12.5px;text-align:center">
+  momo-studio 调度机制分析 · 基于 S00971840 实证 · 2026-11-22 · 供统一讨论用（非 spec）
+</footer>
+
+</div>
+
+<script>
+  mermaid.initialize({
+    startOnLoad: true,
+    theme: 'neutral',
+    themeVariables: {
+      fontSize: '13.5px',
+      primaryColor: '#eaf0fd',
+      primaryBorderColor: '#2b5fd9',
+      primaryTextColor: '#1a2233',
+      lineColor: '#7a8298',
+      noteBackgroundColor: '#fdf6e3',
+      noteBorderColor: '#d9c58a',
+      sequenceNumberColor: '#ffffff'
+    },
+    flowchart: { curve: 'basis', htmlLabels: true },
+    sequence: { actorMargin: 60, messageMargin: 42 }
+  });
+</script>
+</body>
+</html>
