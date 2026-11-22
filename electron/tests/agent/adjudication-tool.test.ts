@@ -1,0 +1,385 @@
+// electron/tests/agent/adjudication-tool.test.ts
+//
+// P2 调度线性化 Task 1（spec 2026-11-22-dispatch-scheduling §5.1/§5.2）——
+// 子 agent 侧裁决协议契约锁：
+//   1) request_human gating：origin='dispatch' 任务执行者调用 → 人话拒绝并
+//      引导 request_adjudication（决议②：dispatch 子任务禁止直连用户提问）
+//   2) request_adjudication 置位 signalAdjudication → runTaskChatLoop 回合以
+//      needs_input 收尾 + task_reply body 换装 adjudication 载荷（真实走
+//      runTaskChatLoop，直调范式参照 runtime-task-driven.test.ts——不经手写
+//      构造的中间数据，消费的是生产链路真实产出的事件信封）
+//   3) origin='user' 任务不受 gating 影响：request_human 正常创建 human_requests
+//      行（看板指派任务的执行 agent 仍可直接问发起用户——spec §5.1 判定依据
+//      是 origin 而非「是否子 agent」）
+import { describe, it, expect, beforeEach, afterEach, vi, type MockInstance } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import type { StreamDelta } from '../../src/main/agent/llm-provider';
+import type { StreamChunk } from '../../src/main/agent/stream-chunk';
+import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
+import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import {
+  insertTask,
+  getTask,
+  transitionTaskStatus,
+  type TaskRow,
+} from '../../src/main/storage/tasks/repo';
+import { insertSession } from '../../src/main/storage/sessions/repo';
+import { getHumanRequest } from '../../src/main/storage/tasks/human-requests-repo';
+import { startRun } from '../../src/main/task/lifecycle-runs';
+import { TaskTools } from '../../src/main/agent/tools/task-tools';
+import type { ToolContext } from '../../src/main/agent/tools/types';
+
+// 必须在 import runtime-entry 之前 mock llm-provider（vi.mock 会被 hoist）
+vi.mock('../../src/main/agent/llm-provider', () => ({
+  createLLMProvider: vi.fn(),
+}));
+
+import { createLLMProvider } from '../../src/main/agent/llm-provider';
+import { runTaskChatLoop, type RuntimeContext } from '../../src/main/agent/runtime-entry';
+import type { RuntimeConfig, TaskConfig } from '../../src/main/agent/runtime-config';
+import { buildToolRegistry } from '../../src/main/agent/tools';
+import {
+  __setMemoryProviderForTest,
+  __resetMemoryProviderForTest,
+  type MemoryProvider,
+} from '../../src/main/memory';
+
+// === 工具面（gating / 不受影响）测试的 DB 种子——task-tools-v2.test.ts 同形态 ===
+
+const tmpRoot = path.join(
+  os.tmpdir(),
+  `ap-adjudication-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+);
+
+function seedCtx(sessionId: string, taskId?: string): ToolContext {
+  return {
+    wsFs: {} as ToolContext['wsFs'],
+    workspaceId: 'ws1',
+    workspaceDir: '/tmp/ws1',
+    skillRegistry: {} as ToolContext['skillRegistry'],
+    streamSessionId: 'ss-1',
+    roomId: sessionId,
+    sendStreamChunk: () => undefined,
+    permissionConfig: { allowedTools: [], deniedTools: [] },
+    creatorUserId: '@owner:home',
+    ...(taskId !== undefined ? { taskId } : {}),
+  };
+}
+
+/** 种一颗跑起来的任务（生产同构落态：assigned → in_progress + startRun 记账） */
+function seedRunningTask(sessionId: string, origin: 'dispatch' | 'user'): TaskRow {
+  const task = insertTask({
+    workspaceId: 'ws1',
+    title: '子任务',
+    creatorUserId: '@owner:home',
+    origin,
+  });
+  transitionTaskStatus(task.id, 'assigned');
+  transitionTaskStatus(task.id, 'in_progress', { executionSessionId: sessionId });
+  startRun(task.id, { trigger: 'initial', executionSessionId: sessionId });
+  return task;
+}
+
+beforeEach(() => {
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  process.env.AP_USER_DATA_DIR = tmpRoot;
+  runMigrations();
+  getDb()
+    .prepare(`INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)`)
+    .run('ws1', 'Test', '/tmp/ws1', '@owner:home');
+});
+
+afterEach(() => {
+  closeDb();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  delete process.env.AP_USER_DATA_DIR;
+});
+
+describe('request_human 对 dispatch 子任务的 gating（spec §5.1）', () => {
+  const tools = new TaskTools();
+
+  it('1) origin=dispatch 任务执行者调用 → 人话拒绝并引导 request_adjudication', async () => {
+    const sess = insertSession({ workspaceId: 'ws1', title: '执行间', kind: 'task_execution' }).id;
+    const task = seedRunningTask(sess, 'dispatch');
+
+    await expect(
+      tools.execute(
+        'request_human',
+        { kind: 'question', title: '问用户', prompt: '选哪个方案？' },
+        seedCtx(sess, task.id),
+      ),
+    ).rejects.toThrow(/request_adjudication/);
+
+    // 拒绝零副作用：不落 human_requests 行、任务不转 waiting_human
+    expect(getTask(task.id)!.status).toBe('in_progress');
+  });
+
+  it('3) origin=user 任务执行者调用 → 正常创建 human_requests 行（不受 gating 影响）', async () => {
+    const sess = insertSession({ workspaceId: 'ws1', title: '执行间', kind: 'task_execution' }).id;
+    const task = seedRunningTask(sess, 'user');
+
+    const out = JSON.parse(
+      await tools.execute(
+        'request_human',
+        { kind: 'question', title: '确认方案', prompt: 'A 还是 B？' },
+        seedCtx(sess, task.id),
+      ),
+    );
+
+    expect(out).toEqual({ requestId: expect.any(String), status: 'waiting' });
+    const row = getHumanRequest(out.requestId)!;
+    expect(row).not.toBeNull();
+    expect(row.taskId).toBe(task.id);
+    expect(row.kind).toBe('question');
+    expect(getTask(task.id)!.status).toBe('waiting_human');
+  });
+});
+
+// === runTaskChatLoop 集成（spec §5.2 回合信号 → needs_input 回执） ===
+// 直调范式参照 runtime-task-driven.test.ts：mock llm-provider、process.send
+// 捕获内部事件信封、真实 buildToolRegistry（工具面不经 mock）。
+
+const sentChunks: unknown[] = [];
+const sentIpc: unknown[] = [];
+
+const stubMemoryProvider: MemoryProvider = {
+  getTaskContext: async () => null,
+  getConversationContext: async () => ({ messages: [] }),
+  getAgentContext: async () => ({ preferences: [], learnedPatterns: [] }),
+  getUserContext: async () => ({ preferences: [] }),
+  getWorkspaceContext: async () => null,
+  getPinnedContext: async () => ({ hint: '', truncatedCount: 0, pinnedIds: [] }),
+  searchMemories: async () => { throw new Error('测试 stub 不落库'); },
+  saveMemory: async () => { throw new Error('测试 stub 不落库'); },
+  deleteMemory: async () => { throw new Error('测试 stub 不落库'); },
+};
+
+function makeConfig(overrides: Partial<RuntimeConfig> = {}): RuntimeConfig {
+  return {
+    agentAssignmentId: 'inst-sub',
+    agentUserId: '@sub:localhost',
+    systemPrompt: 'You are a test bot.',
+    modelName: 'test-model',
+    llmApiKey: 'test-key',
+    workspaceDir: '/tmp/test',
+    workspaceId: 'ws1',
+    role: 'standalone',
+    contextWindow: 0,
+    outputTokens: 0,
+    subAgents: [],
+    skills: [],
+    mcpNames: [],
+    allowedTools: [],
+    deniedTools: [],
+    isLeader: false,
+    devMode: false,
+    maxToolCalls: 10,
+    ...overrides,
+  };
+}
+
+function makeContext(): RuntimeContext {
+  const mockWsFs = {
+    readFile: vi.fn().mockResolvedValue(Buffer.from('')),
+    writeFile: vi.fn().mockResolvedValue(undefined),
+    listDir: vi.fn().mockResolvedValue([]),
+  } as unknown as WorkspaceFS;
+  const mockSkillRegistry = {
+    list: () => [],
+    getIndex: () => '',
+  } as unknown as RuntimeContext['skillRegistry'];
+  return {
+    wsFs: mockWsFs,
+    skillRegistry: mockSkillRegistry,
+    tools: [],
+    systemPrompt: 'You are a helpful assistant.',
+    workspaceId: 'ws1',
+    workspaceDir: '/tmp/test',
+    creatorUserId: '@owner:home',
+    roomId: '!room:localhost',
+    streamSessionId: 'test-session',
+    sendStreamChunk: () => {},
+    toolModules: buildToolRegistry({
+      wsFs: mockWsFs,
+      workspaceId: 'ws1',
+      workspaceDir: '/tmp/test',
+      creatorUserId: '@owner:home',
+      skillRegistry: mockSkillRegistry,
+      streamSessionId: 'test-session',
+      roomId: '!room:localhost',
+      sendStreamChunk: () => {},
+      permissionConfig: { allowedTools: [], deniedTools: [] },
+    }),
+  };
+}
+
+function makeTaskConfig(overrides: Partial<TaskConfig> = {}): TaskConfig {
+  return {
+    type: 'task-config',
+    taskId: null,
+    executionSessionId: '!room:localhost',
+    body: 'hi',
+    streamSessionId: 'task-session-001',
+    ...overrides,
+  };
+}
+
+describe('request_adjudication → runTaskChatLoop needs_input 回执（spec §5.2）', () => {
+  let exitSpy: MockInstance<typeof process.exit>;
+  const originalSend = process.send;
+
+  beforeEach(() => {
+    sentChunks.length = 0;
+    sentIpc.length = 0;
+    vi.mocked(createLLMProvider).mockReset();
+    __setMemoryProviderForTest(stubMemoryProvider);
+    process.send = ((
+      msg: unknown,
+      callback?: (err: Error | null) => void,
+    ): boolean => {
+      const m = msg as { type?: string };
+      if (m.type && ['start', 'thinking', 'text', 'tool_call', 'tool_result', 'end'].includes(m.type)) {
+        sentChunks.push(msg);
+      } else {
+        sentIpc.push(msg);
+      }
+      if (callback) callback(null);
+      return true;
+    }) as NonNullable<typeof process.send>;
+    exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
+  });
+
+  afterEach(() => {
+    process.send = originalSend;
+    __resetMemoryProviderForTest();
+    exitSpy.mockRestore();
+  });
+
+  /** 从 sentIpc 里找 task_reply 内部事件信封（按 status 过滤——心跳是 in_progress） */
+  function findReplyEvent(status?: string):
+    | { eventType: string; content: Record<string, unknown> }
+    | undefined {
+    return sentIpc.find(
+      (m) =>
+        (m as { type?: string }).type === 'momo-internal-event' &&
+        (m as { eventType?: string }).eventType === 'io.momo-studio.task_reply' &&
+        (status === undefined ||
+          (m as { content?: { status?: string } }).content?.status === status),
+    ) as
+      | { eventType: string; content: Record<string, unknown> }
+      | undefined;
+  }
+
+  it('2) 回合内调用 request_adjudication → task_reply status=needs_input + body 携带 adjudication 载荷', async () => {
+    // 两轮 LLM：第一轮产出 request_adjudication 工具调用；工具执行后第二轮收尾
+    let llmRound = 0;
+    vi.mocked(createLLMProvider).mockReturnValue({
+      chat: vi.fn(),
+      chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+        llmRound += 1;
+        if (llmRound === 1) {
+          yield {
+            type: 'tool_use',
+            toolCall: {
+              id: 'call-adjud-1',
+              name: 'request_adjudication',
+              arguments: {
+                title: '接口选型裁决',
+                prompt: '方案 A 快但有技术债，方案 B 稳但多两天，请裁决',
+                options: [
+                  { id: 'a', label: '方案A', description: '更快' },
+                  { id: 'b', label: '方案B' },
+                ],
+              },
+            },
+          };
+          yield { type: 'done', finishReason: 'tool_use' };
+        } else {
+          yield { type: 'text', content: '已呈报队长，等待裁决' };
+          yield { type: 'done', finishReason: 'stop' };
+        }
+      }),
+    });
+
+    await runTaskChatLoop(
+      makeTaskConfig({
+        taskId: 'task-adjud-1',
+        streamSessionId: 'sub-sess-adjud',
+        dispatchContext: { fromAssignmentId: 'inst-pm', task_id: 'task-adjud-1' },
+      }),
+      makeConfig(),
+      makeContext(),
+    );
+
+    const evt = findReplyEvent('needs_input');
+    expect(evt).toBeDefined();
+    expect(evt!.eventType).toBe('io.momo-studio.task_reply');
+    expect(evt!.content.task_id).toBe('task-adjud-1');
+    expect(evt!.content.status).toBe('needs_input');
+    expect(evt!.content.reply_to).toBe('inst-pm');
+    // body 是 adjudication 载荷 JSON（不是 finalText——needs_input 场景换装）
+    const body = JSON.parse(evt!.content.body as string) as {
+      adjudication: { title: string; prompt: string; options: Array<{ id: string; label: string; description?: string }> };
+    };
+    expect(body.adjudication).toEqual({
+      title: '接口选型裁决',
+      prompt: '方案 A 快但有技术债，方案 B 稳但多两天，请裁决',
+      options: [
+        { id: 'a', label: '方案A', description: '更快' },
+        { id: 'b', label: '方案B' },
+      ],
+    });
+    // 工具真实执行过（tool_result 成功，status=round_end_adjudication）
+    const toolResult = sentChunks.find(
+      (c) => (c as StreamChunk).type === 'tool_result',
+    ) as unknown as { toolName: string; success: boolean; result: string };
+    expect(toolResult.toolName).toBe('request_adjudication');
+    expect(toolResult.success).toBe(true);
+    expect(JSON.parse(toolResult.result)).toEqual({
+      status: 'round_end_adjudication',
+      note: expect.stringContaining('队长'),
+    });
+  });
+
+  it('2b) 对照组：无裁决信号时维持既有回执语义（completed + body=finalText）', async () => {
+    vi.mocked(createLLMProvider).mockReturnValue({
+      chat: vi.fn(),
+      chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+        yield { type: 'text', content: '报告完成' };
+        yield { type: 'done', finishReason: 'stop' };
+      }),
+    });
+
+    await runTaskChatLoop(
+      makeTaskConfig({
+        taskId: 'task-adjud-2',
+        streamSessionId: 'sub-sess-adjud-2',
+        dispatchContext: { fromAssignmentId: 'inst-pm', task_id: 'task-adjud-2' },
+      }),
+      makeConfig(),
+      makeContext(),
+    );
+
+    const evt = findReplyEvent('completed');
+    expect(evt).toBeDefined();
+    expect(evt!.content.status).toBe('completed');
+    expect(evt!.content.body).toBe('报告完成');
+  });
+
+  it('2c) 非 dispatch 场景误用：ctx 无 signalAdjudication 回调 → 人话错误引导 request_human', async () => {
+    // origin=user 任务（无 dispatchContext → runTaskChatLoop 不注入回调），直调工具面
+    const sess = insertSession({ workspaceId: 'ws1', title: '用户任务执行间', kind: 'task_execution' }).id;
+    const task = seedRunningTask(sess, 'user');
+    const tools = new TaskTools();
+
+    await expect(
+      tools.execute(
+        'request_adjudication',
+        { title: '问一句', prompt: '怎么选？' },
+        seedCtx(sess, task.id),
+      ),
+    ).rejects.toThrow(/request_human/);
+  });
+});

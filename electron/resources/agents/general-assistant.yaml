@@ -18,6 +18,9 @@
 # submit_task 提交验收，complete_task 改为 submit_task 废弃别名）——
 # defaultTools 70 → 72。
 #
+# 2026-11-22 P2 调度线性化：+request_adjudication 裁决请求（dispatch 子任务
+# 中对队长的裁决通道，spec 2026-11-22-dispatch-scheduling §5.2）——defaultTools 72 → 73。
+#
 # 2026-11-02 内置资源极简化：本文件成为唯一内置预置。defaultSkills 已移除
 # （doc-coauthoring / humanize-writing / verification-before-done 随 20 个内置 skill
 # 一并下架），原技能承载的写作纪律已内联进 systemPrompt；后续按用户反馈逐步恢复。
@@ -107,6 +110,8 @@ spec:
       ref: create_task
     - kind: builtin
       ref: request_human
+    - kind: builtin
+      ref: request_adjudication
     - kind: builtin
       ref: submit_task
     - kind: builtin

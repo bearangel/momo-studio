@@ -58,7 +58,7 @@ import {
 } from './builtin-tools';
 import { buildToolRegistry, executeTool as executeToolModule, getAllToolDefs } from './tools';
 import { assembleToolModules, toolSourceFor } from './tools/plugin-tools';
-import type { ToolModule, ToolContext } from './tools/types';
+import type { ToolModule, ToolContext, AdjudicationSignalPayload } from './tools/types';
 import { ReadTracker } from './tools/shared/read-tracker';
 import { execSandboxed } from './tools/shared/sandboxed-exec';
 import { buildRecordCtx, recordChangeSafe, toJournalRelPath } from './tools/shared/change-journal';
@@ -165,6 +165,13 @@ export interface RuntimeContext {
    * 阻塞 6 分钟渐进式超时期间无法响应停止按钮）。
    */
   abortSignal?: AbortSignal;
+  /**
+   * P2 裁决协议（spec 2026-11-22 §5.2）：回合级信号——dispatch 子 agent 调
+   * request_adjudication 时置位。runTaskChatLoop 注入（仅 dispatchContext 场景），
+   * 工具调用后回合以 needs_input 收尾（task_reply body 携带 adjudication 载荷）。
+   * 非 dispatch 场景缺省——request_adjudication 据此报错引导 request_human。
+   */
+  signalAdjudication?: (payload: AdjudicationSignalPayload) => void;
 }
 
 let traceEnabled = false;
@@ -2390,7 +2397,23 @@ export async function runTaskChatLoop(
   //    则 doExecuteTool 组装的 toolCtx 恒空串，账本 streamSessionId/session_id 记
   //    空值，chip 查询永不命中。只织入变体不改 boot ctx；runChatLoop 对
   //    ctx.abortSignal 的赋值落在本变体上，与工具链共享同对象，中断语义不变。
-  const runCtx: RuntimeContext = { ...ctx, streamSessionId, roomId };
+  //    P2 裁决协议（spec §5.2）：dispatch 场景注入 signalAdjudication——工具
+  //    request_adjudication 经它置位回合局部 state（roundAdjudication），回合
+  //    收尾据此把 task_reply 翻成 needs_input。非 dispatch 场景不注入（工具
+  //    侧据此人话报错引导 request_human，见 task-tools gating）。
+  let roundAdjudication: AdjudicationSignalPayload | null = null;
+  const runCtx: RuntimeContext = {
+    ...ctx,
+    streamSessionId,
+    roomId,
+    ...(dispatchContext
+      ? {
+          signalAdjudication: (payload: AdjudicationSignalPayload): void => {
+            roundAdjudication = payload;
+          },
+        }
+      : {}),
+  };
 
   // 4. 跑 chat loop——runChatLoop 内部完成 system prompt 构造 / MemoryProvider 拉 / 工具循环 / abort 处理。
   //    stats 用于在 task-end IPC 里上报工具调用次数。
@@ -2436,18 +2459,24 @@ export async function runTaskChatLoop(
     // dispatch 任务完成 → 经内部事件桥回 task_reply（reply_to 精确路由回 PM，
     // RouterService → notifyTaskReply → PM 子进程 handleTaskReply resolve dispatch）
     if (dispatchContext) {
-      // minor-6：若 runChatLoop 因 abort 提前返回，回执不能报 completed（否则
-      // PM 的 dispatch promise 误判成功，子 agent 实际未完成工作）。显式 aborted
-      // → failed；非 aborted 时按 finalText 是否为空兜底判 success
-      const replyStatus: 'completed' | 'failed' = stats.aborted
-        ? 'failed'
-        : finalText
-          ? 'completed'
-          : 'failed';
+      // P2 裁决协议（spec §5.2）：回合内 request_adjudication 置位 → 回合以
+      // needs_input 收尾，body 换装 adjudication 载荷（主进程侧队长路由分流
+      // 在后续任务接线）；未置位时维持既有 minor-6 语义（abort → failed /
+      // finalText 兜底）不变。
+      const replyStatus: 'completed' | 'failed' | 'needs_input' = roundAdjudication
+        ? 'needs_input'
+        : stats.aborted
+          ? 'failed'
+          : finalText
+            ? 'completed'
+            : 'failed';
+      const replyBody = roundAdjudication
+        ? JSON.stringify({ adjudication: roundAdjudication })
+        : spillDispatchBodyIfNeeded(finalText, dispatchContext.task_id, config.workspaceDir);
       const reply = buildTaskReply({
         // P0-2：超长回执落盘 + 摘要引用（单点收口——同步等待 / gather / v2.9
         // 注入送达三种消费路径拿到同一形态）
-        body: spillDispatchBodyIfNeeded(finalText, dispatchContext.task_id, config.workspaceDir),
+        body: replyBody,
         taskId: dispatchContext.task_id,
         status: replyStatus,
         toolCallsUsed: stats.toolCallsUsed,
@@ -2667,6 +2696,9 @@ export async function doExecuteTool(
       // 双缺省保持 undefined（ToolContext.taskId 类型 string | undefined），
       // 记账层 buildRecordCtx 归一为 null——与快速会话既有语义一致。
       taskId: config.currentTaskId ?? config.hostTaskId,
+      // P2 裁决协议：回合级信号透传（runTaskChatLoop 仅 dispatch 场景注入）——
+      // request_adjudication 消费；缺省时该工具报错引导 request_human
+      ...(ctx.signalAdjudication ? { signalAdjudication: ctx.signalAdjudication } : {}),
       // 归属制：AGENT_CONFIG 已强校验携带 agentAssignmentId（runtime-config parse）
       agentInstanceId: config.agentAssignmentId,
       // 子进程落盘基准（apply_patch 备份）：主进程经 AGENT_CONFIG 定型注入；

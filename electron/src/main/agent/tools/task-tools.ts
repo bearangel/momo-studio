@@ -695,10 +695,11 @@ const NO_ASSIGNMENT_WARNING =
   '2) 告知用户在看板手动处理本条死任务（取消或编辑指派）。';
 
 /**
- * 任务工具模块（v2 B10 + 任务生命周期 v2 Task 14）：注册 11 个工具 read_task /
- *   read_task_history / read_task_progress / list_delegation_targets / create_task /
- *   request_human / submit_task / complete_task（submit 别名）/ fail_task /
- *   list_tasks / list_task_groups。
+ * 任务工具模块（v2 B10 + 任务生命周期 v2 Task 14 + P2 裁决协议 Task 1）：注册
+ * 12 个工具 read_task / read_task_history / read_task_progress /
+ *   list_delegation_targets / create_task / request_human / request_adjudication /
+ *   submit_task / complete_task（submit 别名）/ fail_task / list_tasks /
+ *   list_task_groups。
  *
  * 结果通过 JSON.stringify 回给 LLM（message 数据天然是结构化的，JSON 表达最清晰）。
  */
@@ -715,6 +716,7 @@ const TASK_CATALOG_META: Record<string, ToolMeta> = {
   list_workgroups: { displayName: '工作组清单', category: '任务', categoryEmoji: '🗃️', defaultOn: true },
   create_task: { displayName: '创建任务', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
   request_human: { displayName: '人工请求', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
+  request_adjudication: { displayName: '裁决请求', category: '任务', categoryEmoji: '🗃️', defaultOn: false },
   submit_task: { displayName: '提交验收', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
   complete_task: { displayName: '完成任务', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
   fail_task: { displayName: '标记失败', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
@@ -844,7 +846,7 @@ export class TaskTools implements ToolModule {
       {
         name: 'request_human',
         description:
-          '当你无法继续、需要人提供信息/决策/系统外操作时调用。调用后立即结束本回合，不要继续等待或轮询；人答复后你会收到【人工答复】消息并继续。kind: question=提问(可带选项)，manual_action=请人做系统外的事(steps)。无需传任务 ID——请求自动绑定当前会话的活动任务（无活动任务时会话级请求，仅该会话显示徽标）。',
+          '当你无法继续、需要人提供信息/决策/系统外操作时调用。调用后立即结束本回合，不要继续等待或轮询；人答复后你会收到【人工答复】消息并继续。kind: question=提问(可带选项)，manual_action=请人做系统外的事(steps)。无需传任务 ID——请求自动绑定当前会话的活动任务（无活动任务时会话级请求，仅该会话显示徽标）。dispatch 子任务（由队长派发）中不可用——请改用 request_adjudication 把问题呈报队长裁决。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -890,6 +892,38 @@ export class TaskTools implements ToolModule {
             },
           },
           required: ['kind', 'title', 'prompt'],
+        },
+      },
+      {
+        name: 'request_adjudication',
+        description:
+          'dispatch 子任务执行中对上级（队长）的裁决请求：任务遇到需要决策或补充信息才能继续时调用，问题将呈报队长裁决（队长直接拍板续跑，或代问用户）。dispatch 子任务中替代 request_human——后者对 dispatch 子任务不可用。调用后本回合立即结束，不要继续等待或轮询；队长裁决后续跑指令会作为新消息送达。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            title: {
+              type: 'string',
+              description: '裁决标题（最多 40 字——链泳道与队长唤醒消息标题）',
+            },
+            prompt: {
+              type: 'string',
+              description: '问题全文 + 证据摘要（队长据此拍板或转述给用户）',
+            },
+            options: {
+              type: 'array',
+              description: '候选方案（可选，同 request_human 的 options 形状）',
+              items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string', description: '选项标识' },
+                  label: { type: 'string', description: '选项展示文案' },
+                  description: { type: 'string', description: '选项补充说明（可选）' },
+                },
+                required: ['id', 'label'],
+              },
+            },
+          },
+          required: ['title', 'prompt'],
         },
       },
       {
@@ -1037,6 +1071,7 @@ export class TaskTools implements ToolModule {
       name === 'list_delegation_targets' ||
       name === 'create_task' ||
       name === 'request_human' ||
+      name === 'request_adjudication' ||
       name === 'submit_task' ||
       name === 'complete_task' ||
       name === 'fail_task' ||
@@ -1133,6 +1168,15 @@ export class TaskTools implements ToolModule {
         return JSON.stringify(result);
       }
       case 'request_human': {
+        // P2 裁决协议 gating（spec §5.1）：dispatch 子任务不可直连用户提问——
+        // 问题须呈报队长裁决（request_adjudication）。判定依据 origin 而非
+        // 「是否子 agent」：看板指派任务（origin=user）的执行 agent 仍可直接
+        // 问发起用户；@ 成员直答（无任务上下文，taskId undefined）不受影响。
+        if (ctx.taskId !== undefined && getTask(ctx.taskId)?.origin === 'dispatch') {
+          throw new Error(
+            'dispatch 子任务不可直连用户提问——请改用 request_adjudication 把问题呈报队长裁决',
+          );
+        }
         const kind = args.kind;
         if (kind !== 'question' && kind !== 'manual_action') {
           throw new Error('参数 "kind" 须为 "question"（提问）或 "manual_action"（请人操作系统外的事）');
@@ -1160,6 +1204,27 @@ export class TaskTools implements ToolModule {
         // {requestId, status:'waiting'} 即可——回合自然收尾，人答复后经
         // 【人工答复】系统消息唤醒继续（工具描述已向 LLM 声明该纪律）
         return JSON.stringify({ requestId: row.id, status: 'waiting' });
+      }
+      case 'request_adjudication': {
+        const title = parseStringArg(args.title, 'title');
+        // ≤40 字约束（spec §5.2）：title 用作链泳道与队长唤醒消息标题，超长拒绝
+        if (title.length > 40) {
+          throw new Error('参数 "title" 超长：裁决标题最多 40 字（链泳道与队长唤醒消息标题）');
+        }
+        const prompt = parseStringArg(args.prompt, 'prompt');
+        const options = parseOptionItemsArg(args.options);
+        // 非 dispatch 场景误用（runTaskChatLoop 未注入回调——origin=user 任务 /
+        // 快速会话 / @ 直答）：人话报错引导 request_human
+        if (!ctx.signalAdjudication) {
+          throw new Error(
+            'request_adjudication 仅在 dispatch 子任务中可用（当前无队长裁决通道）。需要直接询问用户请改用 request_human',
+          );
+        }
+        ctx.signalAdjudication({ title, prompt, ...(options !== undefined ? { options } : {}) });
+        return JSON.stringify({
+          status: 'round_end_adjudication',
+          note: '回合将结束，裁决请求已呈报队长',
+        });
       }
       case 'submit_task': {
         const taskId = parseStringArg(args.taskId, 'taskId');

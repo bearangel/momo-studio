@@ -11,6 +11,20 @@ import type { ToolPermissionConfig } from './shared/permission';
 import type { ReadTracker } from './shared/read-tracker';
 import type { SandboxedExecRequest, SandboxedExecResult } from './shared/sandboxed-exec';
 
+/**
+ * P2 裁决协议（spec 2026-11-22 §5.2）：request_adjudication 的裁决载荷
+ * （子 agent → 队长，options 与 request_human 同形）。不落 human_requests——
+ * 队长不是 human，不占用户请求面；随 task_reply needs_input 回执投递。
+ */
+export interface AdjudicationSignalPayload {
+  /** 裁决标题（≤40 字，链泳道与队长唤醒消息标题） */
+  title: string;
+  /** 问题全文 + 证据摘要（队长据此拍板或转述给用户） */
+  prompt: string;
+  /** 候选方案（可选） */
+  options?: Array<{ id: string; label: string; description?: string }>;
+}
+
 /** 工具执行时的共享上下文。runtime-entry 在每次工具调用前组装并传入。 */
 export interface ToolContext {
   wsFs: WorkspaceFS;
@@ -72,6 +86,13 @@ export interface ToolContext {
     before: string | Buffer | null,
     after: string | Buffer | null,
   ) => unknown;
+  /**
+   * P2 裁决协议（spec 2026-11-22 §5.2）：回合级信号，由 runTaskChatLoop 注入
+   * （仅 dispatchContext 场景），request_adjudication 工具调用置位；工具调用后
+   * 回合以 needs_input 收尾（task_reply body 携带 adjudication 载荷）。缺省
+   * （非 dispatch 场景 / 测试直调）时该工具人话报错引导 request_human。
+   */
+  signalAdjudication?: (payload: AdjudicationSignalPayload) => void;
 }
 
 /** 工具模块统一接口。每个类别一个实现。 */
