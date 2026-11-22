@@ -26,6 +26,7 @@ import {
   type HumanAnswerInput,
 } from './lifecycle-runs';
 import { sweepHumanTimeouts } from './human-timeout-sweeper';
+import { sweepRunOrphans } from './run-orphan-sweeper';
 // Q4（2026-11-20 拍板）：远端代答成功后留痕里程碑（bridge 单源——delegation_milestone 写入面）
 import { writeOriginAnsweredMilestone } from '../hub/remote-intervene-bridge';
 import { recoverOrphanToolGates, setToolGateHumanSink } from '../sandbox/write-blocked-emit';
@@ -319,6 +320,14 @@ export function registerHumanIpc(): void {
       sweepHumanTimeouts();
     } catch (err) {
       logger.warn('人工请求超时扫描失败（下轮重试）', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    // P2 Task 5：run 悬挂根治同档扫（60s；独立 try/catch——两类扫描失败互不连坐）
+    try {
+      sweepRunOrphans();
+    } catch (err) {
+      logger.warn('run 悬挂扫描失败（下轮重试）', {
         error: err instanceof Error ? err.message : String(err),
       });
     }

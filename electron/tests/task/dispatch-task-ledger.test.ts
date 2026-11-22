@@ -12,6 +12,7 @@ import os from 'node:os';
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { getTask, listTasks, updateTask } from '../../src/main/storage/tasks/repo';
+import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import { listByTask } from '../../src/main/storage/tasks/human-requests-repo';
 import {
   ledgerInsertDispatch,
@@ -20,7 +21,7 @@ import {
   ledgerFailDispatch,
   reconcileDispatchTasksAtBoot,
 } from '../../src/main/agent/dispatch-task-ledger';
-import { acceptTask } from '../../src/main/task/lifecycle-runs';
+import { acceptTask, requestHuman } from '../../src/main/task/lifecycle-runs';
 
 const tmpRoot = path.join(
   os.tmpdir(),
@@ -194,6 +195,50 @@ describe('D4 dispatch-task-ledger（registry → tasks 单向投影）', () => {
     expect(() => ledgerSettleDispatch('ghost', 'completed')).not.toThrow();
     expect(() => ledgerCancelDispatch('ghost')).not.toThrow();
     expect(() => ledgerFailDispatch('ghost', 'x')).not.toThrow();
+  });
+});
+
+describe('D4 Task 5③ submitRun 闸拦转等待（回执不丢）', () => {
+  it('completed 回执撞未决人工请求闸 → run/task 转 waiting_human（不再 warn 丢弃）', () => {
+    ledgerInsertDispatch(CHAIN);
+    const run = getActiveRun(CHAIN.taskId)!;
+    // 生产形态：子 agent 的 manual_action 未决挂 run 上（run 已投影 waiting_human），
+    // 迟到 completed 回执到达——旧实现 submitRun 抛「有未决人工请求」仅 warn 丢回执
+    requestHuman({
+      sessionId: 'sess-d4',
+      kind: 'manual_action',
+      title: '请部署预览',
+      prompt: '人工部署预览环境',
+      taskId: CHAIN.taskId,
+      runId: run.id,
+    });
+    expect(getActiveRun(CHAIN.taskId)!.status).toBe('waiting_human');
+
+    expect(() => ledgerSettleDispatch(CHAIN.taskId, 'completed', '交付说明')).not.toThrow();
+
+    // 回执不丢：run 停 waiting_human（未提交未失败），任务投影等待——答复后经
+    // 既有 resume 链续跑，交付语义由下一轮 settle/submit 承接
+    const after = getActiveRun(CHAIN.taskId)!;
+    expect(after.status).toBe('waiting_human');
+    expect(getTask(CHAIN.taskId)!.status).toBe('waiting_human');
+    // 不建验收面（未过提交闸）
+    expect(listByTask(CHAIN.taskId).filter((r) => r.kind === 'acceptance')).toHaveLength(0);
+  });
+
+  it('闸拦幂等：waiting_human 上的重复 completed 回执不炸不改态', () => {
+    ledgerInsertDispatch({ ...CHAIN, taskId: 'd4-gate-002' });
+    const run = getActiveRun('d4-gate-002')!;
+    requestHuman({
+      sessionId: 'sess-d4',
+      kind: 'question',
+      title: '确认',
+      prompt: '确认一下',
+      taskId: 'd4-gate-002',
+      runId: run.id,
+    });
+    ledgerSettleDispatch('d4-gate-002', 'completed', '第一份迟到回执');
+    ledgerSettleDispatch('d4-gate-002', 'completed', '第二份迟到回执');
+    expect(getActiveRun('d4-gate-002')!.status).toBe('waiting_human');
   });
 });
 

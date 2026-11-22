@@ -32,6 +32,7 @@ import {
   resetQuotaRetryCount,
 } from '../task/quota-resume';
 import { getActiveRun, updateRun } from '../storage/tasks/runs-repo';
+import { countPendingNonAcceptance } from '../storage/tasks/human-requests-repo';
 import { pushSessionMessage } from './stream-relay';
 import { logger } from '../logger';
 
@@ -224,6 +225,17 @@ export function ledgerSettleDispatch(
       });
     }
     if (outcome === 'completed') {
+      // P2 Task 5③ submitRun 闸拦修复（诊断实录 L555-563 的 warn-drop）：子 agent
+      // 回合内尚有未决人工请求（manual_action/question 挂 run）时提交闸必拦——
+      // 旧实现仅 warn 丢回执，run 悬在 running 无人驱动。改为转等待：run →
+      // waiting_human（lifecycle-runs 单写者，任务投影由其落定）——答复后经既有
+      // resume 链续跑，交付语义由下一轮 settle/submit 承接
+      const active = getActiveRun(taskId);
+      if (active && countPendingNonAcceptance(active.id) > 0) {
+        if (active.status !== 'waiting_human') enterWaitingHuman(taskId);
+        logger.info('dispatch 账本 settle 回执转等待：未决请求在先', { taskId });
+        return;
+      }
       void submitRun(taskId, { summary: body?.slice(0, 200) ?? '编排链完成交付' }).catch(
         (err: unknown) => {
           logger.warn('dispatch 账本 settle 提交验收失败（不影响运行链）', {

@@ -7,7 +7,9 @@
 //     → 按优先级/计划时间/创建时间取队首 assigned → 校验目标 → startTask
 //     → 向执行会话注入 kickoff 消息
 //   - notify：写触发入口（100ms 去抖合并）——task 域写通道成功后调用
-//   - start/stop：30s 兜底扫描定时器（丢失通知自愈）
+//   - start/stop：30s 兜底扫描定时器（丢失通知自愈；origin='dispatch' 的
+//     assigned 行让位不拾起——续派上下文归 PM followup，配额续跑标记行除外，
+//     见 peekNextAssigned）
 //
 // 设计要点：
 //   - kickoff 的消息发送通过 deps.sendKickoff 注入（runtime-init 接
@@ -201,7 +203,14 @@ function countInProgress(): number {
  *     D7 修复 2026-11-16 E2E 实测钉死）：1.10.0 superviseDrafts 监督器依赖本
  *     executor 快路径「安排即启动」推进 in_progress 才能接管上报——D5 期的
  *     delegation_id IS NULL 闸门曾误杀承接行致 peer 全链死锁（其「承接行无
- *     三目标列」前提与承接必指派目标的现实矛盾）。 */
+ *     三目标列」前提与承接必指派目标的现实矛盾）。
+ * dispatch 让位（P2 Task 5⑤，T3/T4 自报竞态）：origin='dispatch' 的 assigned
+ *   行零拾起——reject_task 打回等排队形态的续派上下文（打回理由/轮次）归 PM
+ *   followup（registry 复位链），通用会话 kickoff 只会给子 agent 一个无上下文
+ *   的空任务头、还与链驱动竞速双跑。**唯一例外**：配额续跑标记行（routing_json
+ *   带 quotaRetryCount——handleQuotaFailureSettle 排队的自动续跑机器，
+ *   runtime-init kickoff 分流走 resumeTask task-driven 收尾，2026-11-04 事故
+ *   路径，回归锁 runtime-init-quota.test.ts）照常放行。 */
 function peekNextAssigned(slots: number, skip: ReadonlySet<string>): TaskRow | null {
   const skipIds = [...skip];
   // 排除子句只拼接占位符（skip 内容是内部生成的任务 id，仍走参数绑定）
@@ -211,6 +220,7 @@ function peekNextAssigned(slots: number, skip: ReadonlySet<string>): TaskRow | n
     .prepare(
       `SELECT t.id FROM tasks t
        WHERE t.status IN ('assigned', 'session_queued') ${excludeClause}
+       AND (t.origin <> 'dispatch' OR t.routing_json LIKE '%"quotaRetryCount"%')
        AND (t.delegation_role IS NULL
             OR (t.delegation_role <> 'out'
                 AND (t.delegation_role <> 'in' OR t.delegation_id IS NULL)))

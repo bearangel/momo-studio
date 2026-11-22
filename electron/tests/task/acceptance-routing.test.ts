@@ -318,3 +318,65 @@ describe('③④ 队长验收工具（两段式第二段）', () => {
     ).rejects.toThrow(/打回必须填写理由|只有已提交待验收/);
   });
 });
+
+describe('⑤⑥ 验收工具机械闸（P2 Task 5④，评审 Important）', () => {
+  const tools = new TaskTools();
+
+  it('闸① 执行 agent 不得自验收：ctx.taskId === args.taskId → 人话拒绝（accept/reject 同款）', async () => {
+    const CHAIN = 'T-gate-self';
+    const { svc } = mkRouter();
+    await seedFirstDispatch(svc, CHAIN);
+    await submitRun(CHAIN, { summary: '子 agent 交付' });
+    expect(getTask(CHAIN)!.status).toBe('submitted');
+
+    // 执行 agent 上下文：runtime-entry 组装 ctx 时携带正在执行的任务 id
+    const subCtx: ToolContext = { ...leaderCtx(), taskId: CHAIN };
+    await expect(tools.execute('accept_task', { taskId: CHAIN }, subCtx)).rejects.toThrow(
+      /不得验收自己/,
+    );
+    await expect(
+      tools.execute('reject_task', { taskId: CHAIN, reason: '不合格' }, subCtx),
+    ).rejects.toThrow(/不得验收自己/);
+    // 拒绝发生在服务调用前——状态不被触碰
+    expect(getTask(CHAIN)!.status).toBe('submitted');
+  });
+
+  it('闸① 不同任务不误伤：队长验收他人执行的链（ctx.taskId ≠ args.taskId）照常', async () => {
+    const CHAIN = 'T-gate-other';
+    const { svc } = await seedTwoChains(CHAIN, 'T-gate-other-exec');
+    await submitRun(CHAIN, { summary: '另一条链交付' });
+    // 队长正在执行 T-gate-other-exec（ctx.taskId），验收的是另一条链 T-gate-other
+    const ctx: ToolContext = { ...leaderCtx(), taskId: 'T-gate-other-exec' };
+    const out = JSON.parse(await tools.execute('accept_task', { taskId: CHAIN }, ctx));
+    expect(out).toEqual({ ok: true, taskId: CHAIN, status: 'completed' });
+    void svc;
+  });
+
+  it('闸② origin=user 任务：验收权在用户的验收卡，agent 不得代答（accept/reject 同款）', async () => {
+    const taskId = seedUserTask();
+    await submitRun(taskId, { summary: '看板任务交付' }); // → submitted + 用户 acceptance 卡
+    expect(getTask(taskId)!.status).toBe('submitted');
+
+    await expect(tools.execute('accept_task', { taskId }, leaderCtx())).rejects.toThrow(
+      /验收权在用户/,
+    );
+    await expect(
+      tools.execute('reject_task', { taskId, reason: '代答打回' }, leaderCtx()),
+    ).rejects.toThrow(/验收权在用户/);
+    // 用户验收卡仍在等待用户本人
+    const pending = listByTask(taskId).filter((r) => r.status === 'pending');
+    expect(pending).toHaveLength(1);
+    expect(getTask(taskId)!.status).toBe('submitted');
+  });
+});
+
+/** 两条独立链（闸①「不同任务不误伤」用例的种子） */
+async function seedTwoChains(
+  taskIdA: string,
+  taskIdB: string,
+): Promise<{ svc: RouterService }> {
+  const { svc } = mkRouter();
+  await seedFirstDispatch(svc, taskIdA);
+  await seedFirstDispatch(svc, taskIdB);
+  return { svc };
+}

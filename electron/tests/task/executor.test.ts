@@ -472,3 +472,63 @@ describe('TaskExecutor.admitOnce 委派行判向闸门（D7）', () => {
     expect(kickoff).not.toHaveBeenCalled();
   });
 });
+
+// ── dispatch 让位闸门（P2 Task 5⑤，T3/T4 自报竞态）──────────────────────────
+// 语义：origin='dispatch' 的 assigned 行（reject_task 打回 / followup 复位前的
+// 排队形态）executor 零拾起——返工续派上下文归 PM followup（链句柄携带裁决
+// 理由与轮次），通用会话 kickoff 只会给子 agent 一个无上下文的空任务头。
+describe('TaskExecutor.admitOnce dispatch 让位（origin 判向）', () => {
+  it('dispatch assigned 行不被放行（留给 PM followup 续派），同批 user 行照常放行', async () => {
+    seedAgentMember('inst1');
+    // dispatch 打回形态：高优先级抢在普通行前面——若闸门失效会先吞掉槽位
+    insertTask({
+      workspaceId: 'ws1',
+      title: '被打回的链',
+      creatorUserId: 'agent:inst-pm',
+      assigneeAgentId: 'inst1',
+      status: 'assigned',
+      origin: 'dispatch',
+      priority: 10,
+    });
+    insertTask({
+      workspaceId: 'ws1',
+      title: '普通用户任务',
+      creatorUserId: 'o',
+      assigneeAgentId: 'inst1',
+      status: 'assigned',
+      priority: 1,
+    });
+    const kickoff = vi.fn().mockResolvedValue(undefined);
+
+    await mkExecutor(3, kickoff).admitOnce();
+
+    expect(getTask('T-001')!.status, 'dispatch 行让位不被拾起').toBe('assigned');
+    expect(getTask('T-002')!.status, 'user 行照常放行').toBe('in_progress');
+    expect(kickoff).toHaveBeenCalledTimes(1);
+    expect(kickoff.mock.calls[0]![0].taskId).toBe('T-002');
+  });
+
+  it('配额续跑标记行豁免（quotaRetryCount 在 routing_json）——既有自动续跑机器不破', async () => {
+    seedAgentMember('inst1');
+    // handleQuotaFailureSettle 排队形态：dispatch 行 + routing_json 带 quotaRetryCount
+    //（2026-11-04 事故路径，runtime-init kickoff 分流消费——回归锁 runtime-init-quota.test.ts）
+    // 注意 insertTask 不落 routingJson 列（恒 NULL）——生产路径经 updateTask 原样透传
+    insertTask({
+      workspaceId: 'ws1',
+      title: '配额续跑链',
+      creatorUserId: 'agent:inst-pm',
+      assigneeAgentId: 'inst1',
+      status: 'assigned',
+      origin: 'dispatch',
+    });
+    updateTask('T-001', { routingJson: '{"quotaRetryCount":1}' });
+    const kickoff = vi.fn().mockResolvedValue(undefined);
+
+    await mkExecutor(3, kickoff).admitOnce();
+
+    expect(getTask('T-001')!.status, '配额标记行照常放行（resumeTask 分流在 kickoff 侧）').toBe(
+      'in_progress',
+    );
+    expect(kickoff).toHaveBeenCalledTimes(1);
+  });
+});
