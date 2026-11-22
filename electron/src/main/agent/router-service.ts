@@ -212,6 +212,57 @@ function isSessionLeader(sessionId: string, assignmentId: string): boolean {
   }
 }
 
+// === C1 Task 3：周期中用户输入注入——8s 合批窗口（spec §5.3 决议④修正版） ===
+// 模块级状态（与 session-lane / dispatchRegistry 同法）：routeUserChat 入队、
+// 定时器到期由持锁实例 fireCycleUserInject 合并单发；会话删除（deleteSessionOp）
+// 与实例停机（stop）经清理钩子回收，防定时器泄漏与向死会话派发。
+
+/** 同会话待注入合并窗口（Interfaces 契约：5-10s 窗口取 8000ms） */
+export const INJECT_DEBOUNCE_MS = 8000;
+
+/** 合批窗口内的一条待注入用户消息（原始入参 + 主进程展开后上下文） */
+interface PendingCycleInject {
+  input: RouteUserChatInput;
+  expanded: ExpandedContext | undefined;
+}
+
+/** sessionId → 窗口内待注入条目（首条占窗，窗口到期合并单发） */
+const pendingCycleInjects = new Map<string, PendingCycleInject[]>();
+/** sessionId → 合批定时器（unref 不阻塞退出；会话删除/实例停机回收） */
+const cycleInjectTimers = new Map<string, NodeJS.Timeout>();
+
+/**
+ * 会话清理钩子（deleteSessionOp / RouterService.stop / 测试拆卸调用）：清该
+ * 会话的注入缓冲与定时器（Review Focus ④）。幂等；不存在的会话 no-op。
+ */
+export function clearPendingCycleInject(sessionId: string): void {
+  pendingCycleInjects.delete(sessionId);
+  const timer = cycleInjectTimers.get(sessionId);
+  if (timer) {
+    clearTimeout(timer);
+    cycleInjectTimers.delete(sessionId);
+  }
+}
+
+/** 测试用：清空全部周期注入合批状态（用例隔离） */
+export function __resetCycleInjectForTest(): void {
+  for (const timer of cycleInjectTimers.values()) clearTimeout(timer);
+  cycleInjectTimers.clear();
+  pendingCycleInjects.clear();
+}
+
+/** 合批上下文合并：四数组按窗口内顺序拼接（多消息的 skill/文件/图全保留） */
+function mergeExpandedContexts(items: ExpandedContext[]): ExpandedContext | undefined {
+  if (items.length === 0) return undefined;
+  if (items.length === 1) return items[0];
+  return {
+    skills: items.flatMap((c) => c.skills),
+    files: items.flatMap((c) => c.files),
+    images: items.flatMap((c) => c.images),
+    droppedImages: items.flatMap((c) => c.droppedImages),
+  };
+}
+
 /** RouterService 构造选项 */
 export interface RouterServiceOpts {
   /** assignmentId（instance_id）→ runner */
@@ -314,18 +365,20 @@ export class RouterService {
       ? await expandMessageContext(this.resolveWorkspaceId(input.sessionId), input.context)
       : undefined;
 
-    // 周期开启判定（对话周期模型 C1 Task 1，spec §4/§10）：用户消息入口检查
-    // 会话是否存在未闭合周期锚点行。open → 注入路径（Task 3 交付前暂维持
-    // 现状派发——本任务只加判定+旁路日志）；false → 正常派发队长（锚点行由
-    // Task 2 派发时插入，本任务先交付 insert 单测与查询）。hasOpenCycle
-    // 查询失败自兜底 {open:false}（宁可少周期不可断会话），此处不因此抛错。
-    if (!input.systemKickoff) {
+    // 周期中用户输入注入（C1 Task 3，spec §5.3 决议④修正版 / Task 1 判定接线）：
+    // 用户手输消息（非 kickoff、非任务宿主通知）在有未闭合周期锚点时改走注入
+    // 路径——8s 合批窗口内同会话合并单发（queueCycleUserInject），窗口内不派发
+    // 新回合（周期结构不打断）。hasOpenCycle 查询失败自兜底 {open:false}
+    // （宁可少周期不可断会话），此处不因此抛错。
+    if (!input.systemKickoff && input.sourceTaskId == null) {
       const cycle = hasOpenCycle(input.sessionId);
       if (cycle.open) {
-        logger.info('周期进行中收到用户消息——注入路径（C1 Task 3 交付，当前维持现状派发）', {
+        logger.info('周期进行中收到用户消息——进入注入合批窗口', {
           sessionId: input.sessionId,
           cycleNo: cycle.cycleNo,
         });
+        this.queueCycleUserInject(input, expandedContext);
+        return;
       }
     }
 
@@ -346,6 +399,18 @@ export class RouterService {
       }
     }
 
+    await this.dispatchChatTask(runner, input, expandedContext);
+  }
+
+  /**
+   * 正常派发尾巴（routeUserChat 主路径 / 周期注入回落共用）：vision 双解析 →
+   * 构造 ephemeral TaskConfig → executeTask → 会话车道注册。
+   */
+  private async dispatchChatTask(
+    runner: AgentRunner,
+    input: RouteUserChatInput,
+    expandedContext: ExpandedContext | undefined,
+  ): Promise<void> {
     // 多模态（spec 2026-09-26-image-input-multimodal §8 场景 2）：消息带图才解析
     // 团队路由提示（DB 查询门控在 images 非空上——无图消息零额外开销）；快速/
     // 单 agent 会话、接待者可视觉、无 vision 成员 → undefined（不附字段）
@@ -388,6 +453,102 @@ export class RouterService {
         assignmentId: input.assignmentId,
       },
       { kickoff: input.systemKickoff === true },
+    );
+  }
+
+  /**
+   * 入队周期用户注入并武装合批定时器（首条占窗——窗口内后续条目只入队不重置
+   * 窗口，8s 内到达的全部合并为一次注入）。
+   */
+  private queueCycleUserInject(
+    input: RouteUserChatInput,
+    expanded: ExpandedContext | undefined,
+  ): void {
+    const q = pendingCycleInjects.get(input.sessionId);
+    if (q) q.push({ input, expanded });
+    else pendingCycleInjects.set(input.sessionId, [{ input, expanded }]);
+    if (!cycleInjectTimers.has(input.sessionId)) {
+      const timer = setTimeout(() => this.fireCycleUserInject(input.sessionId), INJECT_DEBOUNCE_MS);
+      timer.unref?.();
+      cycleInjectTimers.set(input.sessionId, timer);
+    }
+  }
+
+  /**
+   * 合批窗口到期：合并单发注入。目标 = 会话车道当前流（周期中即挂起中的队长
+   * 回合——子进程侧等待批被 race resolve 为 injected，队长下一轮 drain 后自然
+   * 决策）。steer 失败 / 车道缺失 / runner 不活跃（周期孤儿锚点，Review Focus
+   * ③）→ 回落正常派发新回合（行为锁 ⑤——消息不丢）。
+   */
+  private fireCycleUserInject(sessionId: string): void {
+    cycleInjectTimers.delete(sessionId);
+    const entries = pendingCycleInjects.get(sessionId);
+    pendingCycleInjects.delete(sessionId);
+    if (!entries || entries.length === 0) return;
+    // 会话已删除兜底（清理钩子漏挂时不在死会话上注入/派发）
+    try {
+      if (!getSession(sessionId)) {
+        logger.info('周期注入窗口到期时会话已删除，丢弃', { sessionId });
+        return;
+      }
+    } catch {
+      // DB 异常——会话存亡不可判，保守继续（注入目标由车道决定）
+    }
+    const mergedBody =
+      entries.length === 1
+        ? entries[0]!.input.body
+        : entries.map((e, i) => `[用户补充 ${i + 1}/${entries.length}] ${e.input.body}`).join('\n\n');
+    const mergedContext = mergeExpandedContexts(
+      entries.map((e) => e.expanded).filter((c): c is ExpandedContext => c !== undefined),
+    );
+    const lane = getLane(sessionId);
+    const laneRunner = lane ? this.opts.runners.get(lane.assignmentId) : undefined;
+    if (
+      lane &&
+      laneRunner &&
+      typeof laneRunner.steer === 'function' &&
+      laneRunner.steer(lane.streamSessionId, mergedBody, mergedContext, 'user_note')
+    ) {
+      logger.info('周期用户输入已注入挂起回合', {
+        sessionId,
+        streamSessionId: lane.streamSessionId,
+        merged: entries.length,
+      });
+      return;
+    }
+    // 回落：正常派发新回合。单条保持原入参全保真（含 context 元数据与 vision
+    // 门控字段）；多条合成 body + 合并展开上下文（raw context 无法逐条合并，
+    // vision 双解析门控在合成输入上自然降级——记录在案的有意取舍）
+    logger.info('周期用户输入注入通道不可用，回落正常派发', {
+      sessionId,
+      merged: entries.length,
+    });
+    const fallbackInput: RouteUserChatInput =
+      entries.length === 1
+        ? entries[0]!.input
+        : {
+            sessionId,
+            assignmentId: entries[entries.length - 1]!.input.assignmentId,
+            body: mergedBody,
+            sourceTaskId: null,
+          };
+    const runner = this.opts.runners.get(fallbackInput.assignmentId);
+    if (!runner) {
+      logger.warn('周期注入回落派发未找到 runner', {
+        sessionId,
+        assignmentId: fallbackInput.assignmentId,
+      });
+      this.writeSpawnFailureBubble(
+        fallbackInput,
+        `runner 未找到（assignmentId=${fallbackInput.assignmentId}）`,
+      );
+      return;
+    }
+    void this.dispatchChatTask(runner, fallbackInput, mergedContext).catch((err: unknown) =>
+      logger.error('周期注入回落派发失败', {
+        sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      }),
     );
   }
 
@@ -1293,7 +1454,6 @@ export class RouterService {
     h: DispatchChainHandle,
     adjudication: AdjudicationSignalPayload,
   ): Promise<void> {
-    const streamSessionId = randomUUID();
     // B3：taskId 经净化插值（防伪造消息结构注入 PM 上下文）
     const chainIdText = safeTaskIdText(h.taskId);
     const optionsText = (adjudication.options ?? [])
@@ -1305,6 +1465,27 @@ export class RouterService {
       (optionsText.length > 0 ? `--- 候选方案 ---\n${optionsText}\n` : '') +
       '--- 结束 ---\n' +
       `子 agent 已挂起等待裁决。请队长拍板（可直接选定候选方案或另行决定），并以 dispatch_followup(${chainIdText}) 下达决定续作。`;
+    // C1 Task 3（spec §5.3）：裁决投递目标变更——PM 在途轮挂起中 → steer 注入
+    // （injectKind='adjudication'），子进程侧该流等待批 race resolve 为 injected
+    // 标记，队长下一轮 drain 裁决材料后拍板。注入成功不落【需裁决】唤醒行、
+    // 不 systemKickoff（spec §10：改为挂起回合注入；steer 事件行承担时间线可见）。
+    // 确定性：本调用发生于 routeTaskReply 的 applyRegistryReply 段（先于回执
+    // 转发），且 steer 段先于任何 await——同子进程 IPC 通道 FIFO 保证注入先手。
+    const pmRunner = this.opts.runners.get(h.pmAssignmentId);
+    if (h.pmStreamSessionId && pmRunner && typeof pmRunner.steer === 'function') {
+      if (pmRunner.steer(h.pmStreamSessionId, body, undefined, 'adjudication')) {
+        logger.info('裁决通知已注入挂起回合（不唤醒新回合）', {
+          taskId: h.taskId,
+          streamSessionId: h.pmStreamSessionId,
+        });
+        return;
+      }
+      logger.info('裁决注入通道已关（流不在场），回落 systemKickoff 唤醒', {
+        taskId: h.taskId,
+      });
+    }
+    // 兜底分支保留（spec §5.3）：PM 无在途轮（流已结束 / 无定位键）→ 既有两段
+    const streamSessionId = randomUUID();
     try {
       const row = insertMessage({
         sessionId: h.sessionId,
@@ -1538,11 +1719,15 @@ export class RouterService {
     this.sweepTimer.unref();
   }
 
-  /** 停止清扫计时器（destroyRouterService / 测试清理调用；幂等） */
+  /** 停止清扫计时器（destroyRouterService / 测试清理调用；幂等）。
+   * C1 Task 3：一并回收全部周期注入合批窗口（模块级定时器——Review Focus ④） */
   stop(): void {
     if (this.sweepTimer) {
       clearInterval(this.sweepTimer);
       this.sweepTimer = undefined;
+    }
+    for (const sessionId of [...cycleInjectTimers.keys()]) {
+      clearPendingCycleInject(sessionId);
     }
   }
 }

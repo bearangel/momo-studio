@@ -1,0 +1,819 @@
+// electron/tests/agent/cycle-inject.test.ts
+//
+// 对话周期模型 C1 Task 3：挂起可中断注入回归锁（spec §5.3，裁定 1「注入=可中断
+// 等待」——裁决与用户输入共用通道）。六向覆盖（brief 五向 + Review Focus ① 双序竞态）：
+//   ① 挂起中用户修正注入 → pending dispatch 工具返回 injected 标记 → 下一轮
+//      pendingSteers drain（决策轮上下文含 [用户中途补充] 合成行）
+//   ② 挂起中裁决注入（adjudication kind）→ 同路径；主进程链 waiting_leader
+//      语义不变（registry in_flight + outcome=needs_input + run/task waiting_human）
+//   ③ 合批：8s 窗口内 3 条 → 单次注入单条合成消息；会话清理钩子回收窗口
+//   ④ 非挂起时注入（等待批尚未形成）→ 退化为既有 pendingSteers 排队零回归
+//   ⑤ 注入失败回落（runner 不活跃 / steer 通道关）→ 用户消息正常派发新回合；
+//      裁决回落既有系统行 + systemKickoff 唤醒（spec §5.3 兜底分支保留）
+//   ⑥ 双序竞态锁：task-reply 与注入同瞬到达——先到先处理（两序各一用例）+
+//      注入先到时后到回执的主进程收割路径（B4(ii) 补投既有语义）
+//
+// fixture 保真度（momo-test-rules）：真实 SQLite + 真实 repo；mock 只落在进程边界
+// （process.send / llm-provider / electron BrowserWindow）与 RouterService 的
+// runner 注入（结构 mock——adjudication-routing 范式）。dispatch 等待 /
+// handleTaskReply / resolveCycleInject / handleCycleContextIpc / runChatLoop
+// 并行段全部走真实实现；task_id 由真实 buildDispatchMessage 生成（唯一性契约）。
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+
+// mock electron：stream-relay 的 BrowserWindow 推送在测试环境静默降级
+//（同 cycle-dispatch-barrier.test.ts 模式；routeDispatch → lane-status 链路消费）
+vi.mock('electron', () => ({
+  BrowserWindow: {
+    getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: vi.fn() } }],
+  },
+  ipcMain: { handle: vi.fn(), on: vi.fn() },
+}));
+
+// 必须在 import runtime-entry 之前 mock llm-provider（vi.mock 会被 hoist）
+vi.mock('../../src/main/agent/llm-provider', () => ({
+  createLLMProvider: vi.fn(),
+}));
+
+import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
+import { listMessagesBySession } from '../../src/main/storage/messages/repo';
+import { getTask } from '../../src/main/storage/tasks/repo';
+import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
+import { listByTask } from '../../src/main/storage/tasks/human-requests-repo';
+import {
+  executeDispatch,
+  handleTaskReply,
+  handleCycleContextIpc,
+  resolveCycleInject,
+  __resetBgStateForTest,
+  __resetCycleStateForTest,
+} from '../../src/main/agent/dispatch-wait';
+import { insertCycleAnchor } from '../../src/main/agent/cycle-state';
+import {
+  RouterService,
+  INJECT_DEBOUNCE_MS,
+  clearPendingCycleInject,
+  __resetCycleInjectForTest,
+  type InternalEvent,
+} from '../../src/main/agent/router-service';
+import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
+import { dispatchRegistry, __resetDispatchRegistryForTest } from '../../src/main/agent/dispatch-registry';
+import { TASK_REPLY_EVENT_TYPE, DISPATCH_EVENT_TYPE } from '../../src/main/agent/dispatch';
+import { registerLane, __clearLaneForTest } from '../../src/main/agent/session-lane';
+import { INTERNAL_EVENT_MSG, type InternalEventMsg } from '../../src/main/agent/internal-event';
+import { createLLMProvider } from '../../src/main/agent/llm-provider';
+import type { StreamDelta } from '../../src/main/agent/llm-provider';
+import type { StreamChunk } from '../../src/main/agent/stream-chunk';
+import { runChatLoop, type RuntimeContext } from '../../src/main/agent/runtime-entry';
+import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
+import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
+import { buildToolRegistry } from '../../src/main/agent/tools';
+import {
+  __setMemoryProviderForTest,
+  __resetMemoryProviderForTest,
+  type MemoryProvider,
+} from '../../src/main/memory';
+import { emitChildIpcMessage } from './child-ipc-sim';
+import { deleteSessionOp } from '../../src/main/im/session-ops';
+
+// === 共享夹具（cycle-dispatch-barrier.test.ts 同款） ===
+
+const tmpRoot = path.join(
+  os.tmpdir(),
+  `ap-cycle-inject-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+);
+
+const sentEvents: InternalEventMsg[] = [];
+const originalSend = process.send;
+/** beforeEach seed 的会话 id（insertSession 自生成 uuid，测试体经此引用） */
+let sessChatId = '';
+
+/** seed agent 定义 + workspace 成员行（agent_user_id = `agent-<inst>`） */
+function seedAgentInstance(instanceId: string): void {
+  const db = getDb();
+  db.prepare(
+    `INSERT INTO agent_definitions
+       (id, name, slug, version, runtime, system_prompt, default_tools, default_mcps,
+        default_skills, source, description, icon_emoji, model_provider_id, model_name, task_driven)
+     VALUES (?, ?, ?, '1.0.0', 'declarative', 'p', '[]', '[]', '[]', 'custom', '', '🤖', 'prov-1', 'm', 1)`,
+  ).run(instanceId, instanceId, instanceId);
+  db.prepare(
+    `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
+     VALUES (?, 'ws', ?, ?)`,
+  ).run(instanceId, instanceId, `agent-${instanceId}`);
+}
+
+function makeConfig(overrides: Partial<RuntimeConfig> = {}): RuntimeConfig {
+  return {
+    agentAssignmentId: 'inst-pm',
+    agentUserId: 'agent-inst-pm',
+    systemPrompt: 'x',
+    modelName: 'm',
+    llmApiKey: 'k',
+    workspaceDir: '/tmp',
+    workspaceId: 'ws',
+    role: 'main',
+    subAgents: [
+      { slug: 'ui', assignmentId: 'inst-sub1', description: 'UI' },
+      { slug: 'fe', assignmentId: 'inst-sub2', description: 'FE' },
+    ],
+    skills: [],
+    mcpNames: [],
+    allowedTools: [],
+    deniedTools: [],
+    isLeader: false,
+    devMode: false,
+    maxToolCalls: -1,
+    contextWindow: 0,
+    outputTokens: 0,
+    ...overrides,
+  };
+}
+
+/** 拦截 process.send：内部事件入 sentEvents（runChatLoop 级另收全部消息） */
+function installSendInterceptor(onMessage?: (msg: unknown) => void): void {
+  process.send = ((msg: unknown): boolean => {
+    const m = msg as InternalEventMsg;
+    if (m?.type === INTERNAL_EVENT_MSG) sentEvents.push(m);
+    onMessage?.(msg);
+    return true;
+  }) as NonNullable<typeof process.send>;
+}
+
+/** 已发出的 dispatch 内部事件 content（按发出顺序） */
+function dispatchContents(): Array<Record<string, unknown>> {
+  return sentEvents
+    .filter((e) => e.eventType === 'io.momo-studio.dispatch')
+    .map((e) => e.content);
+}
+
+beforeEach(() => {
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  process.env.AP_USER_DATA_DIR = tmpRoot;
+  runMigrations();
+  const db = getDb();
+  db.prepare(`INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES ('ws', 'T', '/tmp', '@o')`).run();
+  for (const inst of ['inst-pm', 'inst-sub1', 'inst-sub2']) seedAgentInstance(inst);
+  const sess = insertSession({ workspaceId: 'ws', title: 'cycle-inject' });
+  addSessionMember(sess.id, 'inst-pm', true);
+  addSessionMember(sess.id, 'inst-sub1', false);
+  addSessionMember(sess.id, 'inst-sub2', false);
+  sessChatId = sess.id;
+
+  __resetBgStateForTest();
+  __resetCycleStateForTest();
+  __resetDispatchRegistryForTest();
+  __resetCycleInjectForTest();
+  __clearLaneForTest();
+  sentEvents.length = 0;
+  installSendInterceptor();
+});
+
+afterEach(() => {
+  process.send = originalSend;
+  __resetBgStateForTest();
+  __resetCycleStateForTest();
+  __resetDispatchRegistryForTest();
+  __resetCycleInjectForTest();
+  __clearLaneForTest();
+  closeDb();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  delete process.env.AP_USER_DATA_DIR;
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// ①②④⑥（runtime 侧）：runChatLoop 挂起中注入 / 非挂起退化 / 双序竞态
+// ══════════════════════════════════════════════════════════════════════════
+
+/** MemoryProvider stub（dispatch-parallel.test.ts 同款） */
+const stubMemoryProvider: MemoryProvider = {
+  getTaskContext: async () => null,
+  getConversationContext: async () => ({ messages: [] }),
+  getAgentContext: async () => ({ preferences: [], learnedPatterns: [] }),
+  getUserContext: async () => ({ preferences: [] }),
+  getWorkspaceContext: async () => null,
+  getPinnedContext: async () => ({ hint: '', truncatedCount: 0, pinnedIds: [] }),
+  searchMemories: async () => { throw new Error('测试 stub 不落库'); },
+  saveMemory: async () => { throw new Error('测试 stub 不落库'); },
+  deleteMemory: async () => { throw new Error('测试 stub 不落库'); },
+};
+
+const sentChunks: unknown[] = [];
+
+function steerChunks(): Array<{ body?: string }> {
+  return sentChunks.filter((c) => (c as { type?: string }).type === 'steer') as Array<{
+    body?: string;
+  }>;
+}
+
+function makeMainConfig(overrides: Partial<RuntimeConfig> = {}): RuntimeConfig {
+  return makeConfig({ isLeader: true, ...overrides });
+}
+
+function makeContext(overrides: Partial<RuntimeContext> = {}): RuntimeContext {
+  const mockWsFs = {
+    readFile: vi.fn().mockResolvedValue(Buffer.from('mock file content')),
+    writeFile: vi.fn().mockResolvedValue(undefined),
+    listDir: vi.fn().mockResolvedValue([]),
+    assertInWorkspace: (p: string) => path.resolve('/tmp/test', p),
+  } as unknown as WorkspaceFS;
+  const mockSkillRegistry = {
+    list: () => [],
+    getIndex: () => '',
+  } as unknown as RuntimeContext['skillRegistry'];
+  return {
+    wsFs: mockWsFs,
+    skillRegistry: mockSkillRegistry,
+    tools: [],
+    systemPrompt: 'You are a helpful assistant.',
+    workspaceId: 'ws',
+    workspaceDir: '/tmp/test',
+    creatorUserId: '@owner:test',
+    roomId: '!room:localhost',
+    streamSessionId: 'test-session',
+    sendStreamChunk: () => {},
+    toolModules: buildToolRegistry({
+      wsFs: mockWsFs,
+      workspaceId: 'ws',
+      workspaceDir: '/tmp/test',
+      creatorUserId: '@owner:test',
+      skillRegistry: mockSkillRegistry,
+      streamSessionId: 'test-session',
+      roomId: '!room:localhost',
+      sendStreamChunk: () => {},
+      permissionConfig: { allowedTools: [], deniedTools: [] },
+    }),
+    ...overrides,
+  };
+}
+
+/** 读取 chatStream 各轮调用参数（messages） */
+function chatStreamMessages(): Array<Array<{ role: string; toolCallId?: string; content: string }>> {
+  const provider = vi.mocked(createLLMProvider).mock.results[0]!.value as {
+    chatStream: ReturnType<typeof vi.fn>;
+  };
+  return provider.chatStream.mock.calls.map(
+    (call) => call[0] as Array<{ role: string; toolCallId?: string; content: string }>,
+  );
+}
+
+describe('①②④ 挂起注入 / 非挂起退化（runChatLoop 级）', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    sentChunks.length = 0;
+    vi.mocked(createLLMProvider).mockReset();
+    __setMemoryProviderForTest(stubMemoryProvider);
+    // runChatLoop 的流 chunk（含 steer 事件）经 process.send——并入 sentChunks 收集
+    installSendInterceptor((msg) => sentChunks.push(msg));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    __resetMemoryProviderForTest();
+  });
+
+  it('① 挂起中用户修正注入 → 两链 pending 全量 injected + 决策轮上下文含 [用户中途补充] 合成行', async () => {
+    const cA = { id: 'cA', name: 'dispatch:ui', arguments: { task: 'A 任务' } };
+    const cB = { id: 'cB', name: 'dispatch:fe', arguments: { task: 'B 任务' } };
+    let callIndex = 0;
+    const rounds: StreamDelta[][] = [
+      [
+        { type: 'tool_use', toolCall: cA },
+        { type: 'tool_use', toolCall: cB },
+        { type: 'done', finishReason: 'tool_use' },
+      ],
+      [{ type: 'text', content: '收到修正，已按方案B调整计划' }, { type: 'done', finishReason: 'stop' }],
+    ];
+    vi.mocked(createLLMProvider).mockReturnValue({
+      chat: vi.fn(),
+      chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+        const deltas = rounds[callIndex] ?? rounds[rounds.length - 1]!;
+        callIndex++;
+        for (const d of deltas) yield d;
+      }),
+    });
+
+    let loopResult = '';
+    const loopPromise = runChatLoop(
+      sessChatId,
+      '并行查',
+      makeMainConfig(),
+      makeContext(),
+      undefined,
+      undefined,
+      undefined,
+      'ss-inject-1',
+    ).then((t) => {
+      loopResult = t;
+      return t;
+    });
+
+    // 第一轮 LLM + 2 个 dispatch 事件发出（微任务冲刷）
+    await vi.advanceTimersByTimeAsync(0);
+    const contents = dispatchContents();
+    expect(contents).toHaveLength(2);
+
+    // 周期语境通知（主进程 routeDispatch 落锚点后下发的生产时序）
+    handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
+
+    // 挂起中注入到达（user_note）
+    emitChildIpcMessage({
+      type: 'steer',
+      streamSessionId: 'ss-inject-1',
+      body: '方向修正：登录改用方案B',
+      injectKind: 'user_note',
+    });
+
+    await loopPromise;
+    // 决策轮上下文：注入合成行在（drain 既有机器）
+    const round2 = chatStreamMessages()[1]!;
+    const steerRow = round2.find(
+      (m) => m.role === 'user' && m.content.includes('[用户中途补充]') && m.content.includes('方向修正：登录改用方案B'),
+    );
+    expect(steerRow).toBeDefined();
+    // 工具结果 = injected 标记：两链都被中断，pendingChains 双条目 + 注入摘要
+    const toolMsgs = round2.filter((m) => m.role === 'tool');
+    expect(toolMsgs.map((m) => m.toolCallId)).toEqual(['cA', 'cB']);
+    const dispatchedIds = contents.map((c) => c.task_id as string);
+    for (const t of toolMsgs) {
+      const parsed = JSON.parse(t.content) as {
+        status: string;
+        pendingChains: Array<{ taskId: string; status: string }>;
+        note: string;
+      };
+      expect(parsed.status).toBe('injected');
+      expect(parsed.pendingChains).toHaveLength(2);
+      expect(parsed.pendingChains.every((p) => p.status === 'waiting')).toBe(true);
+      expect(parsed.note).toContain('用户输入已注入');
+      // 被中断链 id 与真实派发事件一致（跨模块 ID 单点生成契约）
+      expect(dispatchedIds).toContain(parsed.pendingChains[0]!.taskId);
+      expect(dispatchedIds).toContain(parsed.pendingChains[1]!.taskId);
+    }
+    // 回合以决策终文收尾 + steer 事件已 emit（持久化链路由 drain 统一发出）
+    expect(loopResult).toContain('收到修正，已按方案B调整计划');
+    expect(steerChunks().some((c) => (c.body ?? '').includes('方向修正：登录改用方案B'))).toBe(true);
+  });
+
+  it('② 挂起中裁决注入（adjudication kind）→ 同路径（injected + drain），note 带裁决语义', async () => {
+    const cA = { id: 'cA', name: 'dispatch:ui', arguments: { task: 'A 任务' } };
+    let callIndex = 0;
+    const rounds: StreamDelta[][] = [
+      [{ type: 'tool_use', toolCall: cA }, { type: 'done', finishReason: 'tool_use' }],
+      [{ type: 'text', content: '已拍板方案A' }, { type: 'done', finishReason: 'stop' }],
+    ];
+    vi.mocked(createLLMProvider).mockReturnValue({
+      chat: vi.fn(),
+      chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+        const deltas = rounds[callIndex] ?? rounds[rounds.length - 1]!;
+        callIndex++;
+        for (const d of deltas) yield d;
+      }),
+    });
+
+    const loopPromise = runChatLoop(
+      sessChatId,
+      '委派',
+      makeMainConfig(),
+      makeContext(),
+      undefined,
+      undefined,
+      undefined,
+      'ss-inject-2',
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(dispatchContents()).toHaveLength(1);
+    handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
+
+    emitChildIpcMessage({
+      type: 'steer',
+      streamSessionId: 'ss-inject-2',
+      body: '【需裁决】任务链 X：JWT 与 session 二选一',
+      injectKind: 'adjudication',
+    });
+
+    const loopResult = await loopPromise;
+    const round2 = chatStreamMessages()[1]!;
+    // 同路径：裁决材料经 [用户中途补充] 进入决策轮上下文
+    expect(
+      round2.some((m) => m.role === 'user' && m.content.includes('[用户中途补充]') && m.content.includes('【需裁决】')),
+    ).toBe(true);
+    const toolMsg = round2.find((m) => m.role === 'tool')!;
+    const parsed = JSON.parse(toolMsg.content) as { status: string; note: string; pendingChains: unknown[] };
+    expect(parsed.status).toBe('injected');
+    expect(parsed.pendingChains).toHaveLength(1);
+    expect(parsed.note).toContain('裁决请求已注入');
+    expect(loopResult).toContain('已拍板方案A');
+  });
+
+  it('④ 非挂起时注入（等待批尚未形成）→ 退化为 pendingSteers 排队，dispatch 结果不受扰', async () => {
+    const cA = { id: 'cA', name: 'dispatch:ui', arguments: { task: 'A 任务' } };
+    let callIndex = 0;
+    let releaseText!: () => void;
+    const textGate = new Promise<void>((r) => {
+      releaseText = r;
+    });
+    vi.mocked(createLLMProvider).mockReturnValue({
+      chat: vi.fn(),
+      chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+        if (callIndex === 0) {
+          callIndex++;
+          yield { type: 'text', content: '正在分析' };
+          await textGate; // 受控暂停：此刻本流无任何 pending dispatch（非挂起）
+          yield { type: 'tool_use', toolCall: cA };
+          yield { type: 'done', finishReason: 'tool_use' };
+          return;
+        }
+        callIndex++;
+        yield { type: 'text', content: '结合补充继续' };
+        yield { type: 'done', finishReason: 'stop' };
+      }),
+    });
+
+    const loopPromise = runChatLoop(
+      sessChatId,
+      '开始',
+      makeMainConfig(),
+      makeContext(),
+      undefined,
+      undefined,
+      undefined,
+      'ss-inject-4',
+    );
+    // 轮1 LLM 流到受控暂停点（非挂起——dispatch 尚未派出）
+    await vi.advanceTimersByTimeAsync(0);
+    // 注入到达：无 pending 可中断 → 纯排队（既有 steer 语义，零回归）
+    emitChildIpcMessage({
+      type: 'steer',
+      streamSessionId: 'ss-inject-4',
+      body: '补充：目标平台是 Windows',
+      injectKind: 'user_note',
+    });
+    releaseText();
+    await vi.advanceTimersByTimeAsync(0);
+    // dispatch 派出 → 正常回执 settle（结果不被注入改写）
+    const contents = dispatchContents();
+    expect(contents).toHaveLength(1);
+    handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
+    handleTaskReply({ task_id: contents[0]!.task_id as string, status: 'completed', body: '结果A' });
+
+    const loopResult = await loopPromise;
+    const round2 = chatStreamMessages()[1]!;
+    expect(
+      round2.some((m) => m.role === 'user' && m.content.includes('[用户中途补充]') && m.content.includes('目标平台是 Windows')),
+    ).toBe(true);
+    const toolMsg = round2.find((m) => m.role === 'tool')!;
+    expect(toolMsg.content).toBe('结果A'); // 真实回执，不是 injected 标记
+    expect(loopResult).toContain('结合补充继续');
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// ⑥ 双序竞态锁（Review Focus ①：cycle-inject 与 task-reply 同瞬到达）
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('⑥ 双序竞态（dispatch-wait 级，先到先处理）', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('⑥a task-reply 先到 → 已 settle 链不在注入快照；仍挂起的链被中断；全 settle 后注入空转', async () => {
+    const cfg = makeConfig();
+    const p1 = executeDispatch('ui', 'A 任务', cfg, 'ss-r1', 'ss-pm-6a', sessChatId);
+    const p2 = executeDispatch('fe', 'B 任务', cfg, 'ss-r2', 'ss-pm-6a', sessChatId);
+    const contents = dispatchContents();
+    expect(contents).toHaveLength(2);
+    handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
+
+    // 回执先到：链1 settle（结果落定）
+    handleTaskReply({ task_id: contents[0]!.task_id, status: 'completed', body: '结果一' });
+    // 注入后到：链1 已 settle 不进快照（「settle 的不含」）；链2 仍挂起 → 被中断
+    const snap = resolveCycleInject('ss-pm-6a', '竞态测试注入');
+    expect(snap).toHaveLength(1);
+    expect(snap[0]!.taskId).toBe(contents[1]!.task_id);
+    expect(snap[0]!.status).toBe('waiting');
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.body).toBe('结果一'); // settle 结果不受后到注入影响
+    const parsed = JSON.parse(r2.body) as { status: string; pendingChains: Array<{ taskId: string }> };
+    expect(parsed.status).toBe('injected');
+    expect(parsed.pendingChains.map((p) => p.taskId)).toEqual([contents[1]!.task_id]);
+
+    // 全 settle 后注入到达 → 空快照（退化为纯 pendingSteers 排队语义）
+    expect(resolveCycleInject('ss-pm-6a', '迟到注入')).toEqual([]);
+  });
+
+  it('⑥b 注入先到 → 挂起批全量 injected；后到回执走迟到路径不二次翻转', async () => {
+    const cfg = makeConfig();
+    const p1 = executeDispatch('ui', 'A 任务', cfg, 'ss-r1', 'ss-pm-6b', sessChatId);
+    const contents = dispatchContents();
+    handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
+
+    const snap = resolveCycleInject('ss-pm-6b', '先手注入');
+    expect(snap).toHaveLength(1);
+    // 后到的 completed 回执：pending 已被注入消费 → 迟到路径（warn 留痕）——不抛、不改已 settle 的值
+    expect(() =>
+      handleTaskReply({ task_id: contents[0]!.task_id, status: 'completed', body: '迟到结果' }),
+    ).not.toThrow();
+    const r1 = await p1;
+    expect((JSON.parse(r1.body) as { status: string }).status).toBe('injected');
+  });
+
+  it('⑥ 流隔离：注入只中断目标流的等待批，他流等待不受扰', async () => {
+    const cfg = makeConfig();
+    const pMine = executeDispatch('ui', '本流任务', cfg, 'ss-m1', 'ss-pm-mine', sessChatId);
+    const pOther = executeDispatch('fe', '他流任务', cfg, 'ss-o1', 'ss-pm-other', sessChatId);
+    const contents = dispatchContents();
+    handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
+
+    const snap = resolveCycleInject('ss-pm-mine', '定向注入');
+    expect(snap).toHaveLength(1);
+    expect(snap[0]!.taskId).toBe(contents[0]!.task_id);
+
+    // 他流随后正常 settle（不受注入影响）
+    handleTaskReply({ task_id: contents[1]!.task_id, status: 'completed', body: '他流结果' });
+    const rOther = await pOther;
+    expect(rOther.body).toBe('他流结果');
+    const rMine = await pMine;
+    expect((JSON.parse(rMine.body) as { status: string }).status).toBe('injected');
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// ②（主进程侧）裁决注入分流 + ⑤ 裁决回落 + ⑥b 主进程收割（RouterService 级）
+// ══════════════════════════════════════════════════════════════════════════
+
+/** 结构子集 mock runner（adjudication-routing.test.ts 同款，steer 返回值可注入） */
+function mkMockRunner(steerResult = false): {
+  runner: AgentRunner;
+  executeTask: ReturnType<typeof vi.fn>;
+  steer: ReturnType<typeof vi.fn>;
+} {
+  const executeTask = vi.fn(async (t: TaskConfig): Promise<{ streamSessionId: string }> => ({
+    streamSessionId: t.streamSessionId,
+  }));
+  const notifyTaskReply = vi.fn(async (): Promise<void> => undefined);
+  const steer = vi.fn((): boolean => steerResult);
+  const runner = { executeTask, notifyTaskReply, steer } as unknown as AgentRunner;
+  return { runner, executeTask, steer };
+}
+
+function mkEvent(type: string, content: Record<string, unknown>, sender: string): InternalEvent {
+  return {
+    getType: () => type,
+    getContent: () => content,
+    getSender: () => sender,
+    getRoomId: () => sessChatId,
+  };
+}
+
+/** 裁决载荷（Task 1 线协议契约：{adjudication:{title,prompt,options}}） */
+const ADJUDICATION = {
+  title: '登录方案二选一',
+  prompt: 'JWT 与 session 两套登录方案冲突，请拍板择一推进',
+  options: [{ id: 'opt-a', label: '方案A JWT' }],
+};
+const ADJUDICATION_BODY = JSON.stringify({ adjudication: ADJUDICATION });
+
+/** 组装 PM + 子 agent 双 mock runner 的真实 RouterService */
+function mkRouter(pmSteer = false): {
+  svc: RouterService;
+  pmExec: ReturnType<typeof vi.fn>;
+  pmSteerFn: ReturnType<typeof vi.fn>;
+  subExec: ReturnType<typeof vi.fn>;
+} {
+  const pm = mkMockRunner(pmSteer);
+  const sub = mkMockRunner(false);
+  const svc = new RouterService({
+    runners: new Map([
+      ['inst-pm', pm.runner],
+      ['inst-sub1', sub.runner],
+    ]),
+  });
+  return { svc, pmExec: pm.executeTask, pmSteerFn: pm.steer, subExec: sub.executeTask };
+}
+
+/** 经 routeEvent 走真实 routeDispatch（tool_stream_session_id 可选——裁决注入定位键）。
+ * 链注册保留（裁决 settle 判定依赖 in-flight 句柄）；用例间隔离靠 beforeEach 重置 */
+async function seedDispatch(
+  svc: RouterService,
+  taskId: string,
+  opts: { followupRound?: boolean; pmStream?: string } = {},
+): Promise<void> {
+  await svc.routeEvent(
+    mkEvent(
+      DISPATCH_EVENT_TYPE,
+      {
+        body: '实现登录模块',
+        task_id: taskId,
+        dispatch_from: 'inst-pm',
+        dispatch_to: 'inst-sub1',
+        sub_stream_session_id: `ss-${taskId}`,
+        ...(opts.pmStream ? { tool_stream_session_id: opts.pmStream } : {}),
+        ...(opts.followupRound ? { followup_round: true } : {}),
+      },
+      'agent-inst-pm',
+    ),
+    'owner',
+    null,
+    'inst-sub1',
+  );
+}
+
+/** 经 routeEvent 走真实 routeTaskReply */
+async function reply(
+  svc: RouterService,
+  taskId: string,
+  status: string,
+  body: string,
+): Promise<void> {
+  await svc.routeEvent(
+    mkEvent(
+      TASK_REPLY_EVENT_TYPE,
+      { task_id: taskId, status, body, reply_to: 'inst-pm' },
+      'agent-inst-sub1',
+    ),
+    'owner',
+    null,
+    'inst-pm',
+  );
+}
+
+describe('②⑤⑥b 主进程侧：裁决 steer 注入 / 回落 / 收割（RouterService 级）', () => {
+  it('② PM 在途（pmStream 定位键在场）→ steer 注入（injectKind=adjudication），不 systemKickoff、不落【需裁决】行；链 waiting_leader 语义不变', async () => {
+    const { svc, pmExec, pmSteerFn } = mkRouter(true);
+    await seedDispatch(svc, 'T-adj-inject', { pmStream: 'ss-pm-cur' });
+
+    await reply(svc, 'T-adj-inject', 'needs_input', ADJUDICATION_BODY);
+    await new Promise((r) => setTimeout(r, 20)); // 耗尽 deliverAdjudicationToPm 微任务
+
+    // 注入分流：steer 带裁决正文 + injectKind，目标 = 链记录的 PM 流
+    expect(pmSteerFn).toHaveBeenCalledTimes(1);
+    const [steerStream, steerBody, steerCtx, steerKind] = pmSteerFn.mock.calls[0] as [
+      string, string, unknown, string,
+    ];
+    expect(steerStream).toBe('ss-pm-cur');
+    expect(steerBody).toContain('【需裁决】');
+    expect(steerBody).toContain(ADJUDICATION.title);
+    expect(steerCtx).toBeUndefined();
+    expect(steerKind).toBe('adjudication');
+    // 不唤醒新回合（spec §10：改为挂起回合注入）、不落唤醒行
+    expect(pmExec).not.toHaveBeenCalled();
+    expect(
+      listMessagesBySession(sessChatId).some((r) => r.body.includes('【需裁决】')),
+    ).toBe(false);
+    // 链 waiting_leader 语义不变：in_flight + outcome=needs_input + run/task waiting_human
+    const h = dispatchRegistry.get('T-adj-inject');
+    expect(h?.status).toBe('in_flight');
+    expect(h?.outcome).toBe('needs_input');
+    expect(getActiveRun('T-adj-inject')?.status).toBe('waiting_human');
+    expect(getTask('T-adj-inject')?.status).toBe('waiting_human');
+    expect(listByTask('T-adj-inject')).toHaveLength(0);
+  });
+
+  it('⑤ 裁决注入失败（steer 通道关）→ 回落既有兜底：系统行落库 + systemKickoff 唤醒', async () => {
+    const { svc, pmExec, pmSteerFn } = mkRouter(false);
+    await seedDispatch(svc, 'T-adj-fallback', { pmStream: 'ss-pm-dead' });
+
+    await reply(svc, 'T-adj-fallback', 'needs_input', ADJUDICATION_BODY);
+    await vi.waitFor(() => expect(pmExec).toHaveBeenCalledTimes(1));
+
+    // steer 尝试过但通道关（false）→ fallback 两段齐发
+    expect(pmSteerFn).toHaveBeenCalledTimes(1);
+    const row = listMessagesBySession(sessChatId).find(
+      (r) => r.sender === 'system' && r.body.includes('【需裁决】'),
+    );
+    expect(row).toBeDefined();
+    expect(row?.taskId).toBe('T-adj-fallback');
+    const wake = pmExec.mock.calls[0]?.[0] as TaskConfig;
+    expect(wake.body).toContain('【需裁决】');
+    expect(wake.executionSessionId).toBe(sessChatId);
+  });
+
+  it('⑤ 链无 pmStream 定位键（旧消息残链）→ 直接走既有 systemKickoff 兜底，零回归', async () => {
+    const { svc, pmExec, pmSteerFn } = mkRouter(true);
+    await seedDispatch(svc, 'T-adj-nostream'); // 无 tool_stream_session_id
+
+    await reply(svc, 'T-adj-nostream', 'needs_input', ADJUDICATION_BODY);
+    await vi.waitFor(() => expect(pmExec).toHaveBeenCalledTimes(1));
+    expect(pmSteerFn).not.toHaveBeenCalled(); // 无定位键不尝试 steer——与 P2 行为一致
+  });
+
+  it('⑥b-续 主进程收割：注入中断的链 settle done 未投递 → 下一轮重派时 B4(ii) 补投回执', async () => {
+    const { svc, pmExec } = mkRouter(true);
+    await seedDispatch(svc, 'T-race-harvest', { pmStream: 'ss-pm-hv' });
+    // 模拟注入先到（runtime 侧消费为 injected）→ 随后真实回执到达：主进程照常 settle
+    await reply(svc, 'T-race-harvest', 'completed', '迟到结果全文');
+    expect(dispatchRegistry.get('T-race-harvest')?.status).toBe('done');
+
+    // 队长下一轮工具重派（followup）→ requeueUndelivered → 回执自动送达唤醒
+    await seedDispatch(svc, 'T-race-harvest', { followupRound: true, pmStream: 'ss-pm-hv' });
+    await vi.waitFor(() => {
+      const calls = pmExec.mock.calls as unknown as Array<[TaskConfig]>;
+      const wake = calls.at(-1)?.[0];
+      expect(wake?.body).toContain('回执自动送达');
+      expect(wake?.body).toContain('迟到结果全文');
+    });
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// ③⑤ 用户输入注入：8s 合批 / 会话清理 / 失败回落（RouterService 级）
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('③⑤ 用户输入注入合批与回落（RouterService 级）', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  /** 周期中会话 + 车道（挂起中的队长回合）+ 可注入 runner */
+  function setupLane(steerResult: boolean): {
+    svc: RouterService;
+    exec: ReturnType<typeof vi.fn>;
+    steer: ReturnType<typeof vi.fn>;
+  } {
+    insertCycleAnchor(sessChatId, []);
+    const { runner, executeTask, steer } = mkMockRunner(steerResult);
+    const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
+    registerLane(sessChatId, {
+      taskId: null,
+      streamSessionId: 'ss-lane-cycle',
+      assignmentId: 'inst-pm',
+    });
+    return { svc, exec: executeTask, steer };
+  }
+
+  it('③ 8s 窗口内 3 条 → 单次注入单条合成消息（不派发新回合）', async () => {
+    const { svc, exec, steer } = setupLane(true);
+    await svc.routeUserChat({ sessionId: sessChatId, assignmentId: 'inst-pm', body: '第一条修正' });
+    await svc.routeUserChat({ sessionId: sessChatId, assignmentId: 'inst-pm', body: '第二条补充' });
+    await svc.routeUserChat({ sessionId: sessChatId, assignmentId: 'inst-pm', body: '第三条紧急' });
+
+    // 窗口内：不注入不派发
+    await vi.advanceTimersByTimeAsync(INJECT_DEBOUNCE_MS - 1);
+    expect(steer).not.toHaveBeenCalled();
+    expect(exec).not.toHaveBeenCalled();
+
+    // 到期：单次注入，合成消息带序号
+    await vi.advanceTimersByTimeAsync(1);
+    expect(steer).toHaveBeenCalledTimes(1);
+    const [stream, body, , kind] = steer.mock.calls[0] as [string, string, unknown, string];
+    expect(stream).toBe('ss-lane-cycle');
+    expect(kind).toBe('user_note');
+    expect(body).toContain('[用户补充 1/3] 第一条修正');
+    expect(body).toContain('[用户补充 2/3] 第二条补充');
+    expect(body).toContain('[用户补充 3/3] 第三条紧急');
+    expect(exec).not.toHaveBeenCalled(); // 零新回合
+  });
+
+  it('③ 窗口后新消息开新窗（第二次注入独立单发）', async () => {
+    const { svc, steer } = setupLane(true);
+    await svc.routeUserChat({ sessionId: sessChatId, assignmentId: 'inst-pm', body: '第一批' });
+    await vi.advanceTimersByTimeAsync(INJECT_DEBOUNCE_MS);
+    expect(steer).toHaveBeenCalledTimes(1);
+    await svc.routeUserChat({ sessionId: sessChatId, assignmentId: 'inst-pm', body: '第二批' });
+    await vi.advanceTimersByTimeAsync(INJECT_DEBOUNCE_MS);
+    expect(steer).toHaveBeenCalledTimes(2);
+    expect((steer.mock.calls[1] as unknown[])[1]).toBe('第二批'); // 单条不套序号
+  });
+
+  it('③-续 会话清理钩子：窗口内清理 → 到期不注入不派发（deleteSessionOp 接线 + 直接钩子）', async () => {
+    const { svc, steer, exec } = setupLane(true);
+    await svc.routeUserChat({ sessionId: sessChatId, assignmentId: 'inst-pm', body: '将被清理' });
+    // 直接钩子：清理后到期静默
+    clearPendingCycleInject(sessChatId);
+    await vi.advanceTimersByTimeAsync(INJECT_DEBOUNCE_MS);
+    expect(steer).not.toHaveBeenCalled();
+
+    // deleteSessionOp 接线：入队 → 删会话 → 到期不注入不派发（清理钩子生效）
+    await svc.routeUserChat({ sessionId: sessChatId, assignmentId: 'inst-pm', body: '随会话而去' });
+    deleteSessionOp(sessChatId);
+    await vi.advanceTimersByTimeAsync(INJECT_DEBOUNCE_MS);
+    expect(steer).not.toHaveBeenCalled();
+    expect(exec).not.toHaveBeenCalled();
+  });
+
+  it('⑤ 注入失败（steer 返回 false）→ 回落正常派发新回合（消息不丢）', async () => {
+    const { svc, exec, steer } = setupLane(false);
+    await svc.routeUserChat({ sessionId: sessChatId, assignmentId: 'inst-pm', body: '回落派发正文' });
+    await vi.advanceTimersByTimeAsync(INJECT_DEBOUNCE_MS);
+
+    expect(steer).toHaveBeenCalledTimes(1); // 尝试过注入
+    expect(exec).toHaveBeenCalledTimes(1); // 回落：正常派发新回合
+    const task = exec.mock.calls[0]?.[0] as TaskConfig;
+    expect(task.body).toBe('回落派发正文');
+    expect(task.executionSessionId).toBe(sessChatId);
+  });
+
+  it('⑤ 无车道（周期孤儿锚点 / runner 不活跃）→ 回落正常派发新回合', async () => {
+    insertCycleAnchor(sessChatId, []);
+    const { runner, executeTask, steer } = mkMockRunner(true);
+    const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
+    // 不注册车道——hasOpenCycle=true 但无挂起回合
+    await svc.routeUserChat({ sessionId: sessChatId, assignmentId: 'inst-pm', body: '孤儿周期消息' });
+    await vi.advanceTimersByTimeAsync(INJECT_DEBOUNCE_MS);
+    expect(steer).not.toHaveBeenCalled();
+    expect(executeTask).toHaveBeenCalledTimes(1);
+    const task = executeTask.mock.calls[0]?.[0] as TaskConfig;
+    expect(task.body).toBe('孤儿周期消息');
+  });
+});

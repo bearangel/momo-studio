@@ -35,6 +35,9 @@ import { listTeams } from '../agent/team';
 // 叶子不反向依赖 crud，故此处引入不构成 im → agent → im 环）
 import { listMembers } from '../agent/agent-queries';
 import { resolveVisionCapability } from '../agent/spawn-helpers';
+// 周期注入合批清理钩子（agent/router-service 模块级状态——无实例依赖；其传递
+// 依赖不含 im/session-ops，不构成环）
+import { clearPendingCycleInject } from '../agent/router-service';
 
 /** 协作会话目标（spec §4.4 + 2026-10-22 §5.1）：
  *  单 agent / 团队快照展开 / 建会临时组队（members 多选 + 主 agent） */
@@ -265,8 +268,10 @@ export function renameSession(id: string, title: string): void {
 
 /**
  * 解散会话。非保护会话级联清理 session_members（DB ON DELETE CASCADE）。
+ * C1 Task 3：先清周期注入合批窗口（缓冲 + 定时器——防到期向死会话注入/派发）。
  */
 export function deleteSessionOp(id: string): void {
+  clearPendingCycleInject(id);
   deleteSession(id);
 }
 

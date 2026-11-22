@@ -94,6 +94,7 @@ import {
   handleTaskReplyIpc,
   handleCycleContextIpc,
   sessionCycleCtx,
+  resolveCycleInject,
   setDispatchTraceEnabled,
   getSessionDispatchScope,
 } from './dispatch-wait';
@@ -1323,13 +1324,33 @@ export async function runChatLoop(
   //（防「连续 steer 在同一等待期」产生空新行，spec §2.2）
   let hasNewTextSinceLastRoll = false;
   const abortListener = (msg: unknown): void => {
-    const m = msg as { type?: string; streamSessionId?: string; body?: unknown; context?: unknown };
+    const m = msg as {
+      type?: string;
+      streamSessionId?: string;
+      body?: unknown;
+      context?: unknown;
+      injectKind?: unknown;
+    };
     if (m.streamSessionId !== streamSessionId) return;
     if (m.type === 'abort') {
       abortController.abort();
       return;
     }
     if (m.type === 'steer' && typeof m.body === 'string') {
+      // C1 Task 3（spec §5.3 裁定 1「注入=可中断等待」）：注入型 steer
+      // （injectKind 在场）先唤醒挂起——本流的 pending dispatch 批 race
+      // resolve 为 injected 标记（非挂起时 resolveCycleInject 空转，退化为
+      // 纯排队）；随后照旧 pendingSteers 排队——下一轮 drain 是注入内容进入
+      // 上下文的唯一通道（复用自然循环决策，不造轮内 mini-LLM）。
+      if (m.injectKind === 'adjudication' || m.injectKind === 'user_note') {
+        const snippet = m.body.length > 60 ? `${m.body.slice(0, 60)}…` : m.body;
+        resolveCycleInject(
+          streamSessionId,
+          m.injectKind === 'adjudication'
+            ? `裁决请求已注入（${snippet}）——本等待被中断标记，裁决材料见本轮注入内容，拍板后以 dispatch_followup 下达决定`
+            : `用户输入已注入（${snippet}）——本等待被中断标记，内容见本轮 [用户中途补充]，请结合其决策`,
+        );
+      }
       // v2.11 输入框上下文（spec 2026-09-16 §5.5）：steer context 与 task-config
       // 同一语义，但包装收口到 drain 消费点——此处只存原文 + 收窄后的 context
       //（isExpandedContext 防漂移载荷注入垃圾块）

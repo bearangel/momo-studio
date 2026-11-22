@@ -14,6 +14,9 @@
 // 周期语境（C1 Task 2，spec §5.1）：会话经主进程 cycle-context 通知入周期后，
 // 同步 dispatch 等待不武装 stage 超时（持续到 settle / 周期事件）；非周期
 // 语境（无锚点 / dispatch_bg）渐进超时原样。
+// 挂起可中断（C1 Task 3，spec §5.3）：注入型 steer（injectKind 在场）经
+// resolveCycleInject 把该流等待批 race resolve 为 injected 标记——等待被
+// 中断、agent 循环下一轮 drain 注入内容后由队长自然决策。
 //
 // v2.8.0 Orchestration：新增 bg 句柄表（dispatch_bg 派发 / dispatch_gather 收割
 // 的内存态，spec 2026-09-12 orchestration-primitives §4）——handleTaskReply
@@ -68,6 +71,12 @@ interface PendingReply {
    * 非周期语境（dispatch_bg、无锚点会话）保持 3/6min 渐进超时零变化。
    */
   cycleCtx?: { cycleNo: number };
+  /**
+   * 等待所属的 PM 流 id（C1 Task 3，spec §5.3）：executeDispatch 注册时的
+   * pmStreamSessionId——cycle-inject 到达时按它定位「该流上的等待批」做
+   * race resolve（只中断本流，他流等待不受扰）。缺省（旧调用形态）不可注入。
+   */
+  pmStream?: string;
   /**
    * minor-10：移除 abort 监听器的清理函数（保存在 entry 上便于 settle
    * 路径调用）——reply 到达 / 超时 reject / 自身 onAbort 时应移除
@@ -134,9 +143,64 @@ export function handleCycleContextIpc(msg: unknown): void {
   applyCycleContext(m.sessionId, m.cycleNo);
 }
 
-/** 测试用：清空周期语境会话表（用例隔离——与 __resetBgStateForTest 同批次调用） */
+/** 测试用：清空周期语境会话表（用例隔离——与 __resetBgStateForTest 同批次调用）。
+ * C1 Task 3 起一并清空 pendingReplies（注入解析的等待账本——残留跨用例会污染
+ * 后续注入快照；清前逐条 clearTimeout，防 fake/real 切换后孤儿计时器触发 reject） */
 export function __resetCycleStateForTest(): void {
   cycleSessions.clear();
+  for (const pending of pendingReplies.values()) {
+    clearTimeout(pending.timer);
+    pending.abortCleanup?.();
+  }
+  pendingReplies.clear();
+}
+
+// === C1 Task 3：cycle-inject 注入解析（spec §5.3，裁定 1「注入=可中断等待」） ===
+
+/** injected result 的被中断链快照（Interfaces 契约：{taskId, status}） */
+export interface InjectedChainSnapshot {
+  taskId: string;
+  status: string;
+}
+
+/**
+ * 注入解析：把指定 PM 流上挂起中的全部 pending dispatch 等待 race resolve 为
+ * injected 标记（非 reject——工具正常回填，allSettled 并行段不进中断分支），
+ * agent 循环下一轮 drain pendingSteers 后由队长自然决策（可再派发继续等待）。
+ * 不造「挂起体内嵌 LLM 调用」的特殊机器——复用自然循环。
+ *
+ * 匹配键 = PendingReply.pmStream（executeDispatch 注册时的 PM 当前流 id）：
+ * 只中断本流的等待批，他流 / 无主等待不受扰；已 settle 的链天然不在
+ * pendingReplies——pendingChains 只含被中断的等待中链。
+ *
+ * 注入不消费回执、不发 ack——主进程链态（registry / 账本）不受影响；settle
+ * 后到的回执走 handleTaskReply 迟到 warn 路径，由主进程注册表兜底收割
+ * （B4(ii) 链复用补投 + PM idle 自动送达，既有机器）。
+ *
+ * @param note 注入摘要（runtime-entry 按 injectKind + steer 内容构造）
+ * @returns 被中断的链快照（空数组 = 本流无挂起等待——退化为纯 pendingSteers 排队）
+ */
+export function resolveCycleInject(
+  streamSessionId: string,
+  note: string,
+): InjectedChainSnapshot[] {
+  const hit: Array<{ taskId: string; pending: PendingReply }> = [];
+  for (const [taskId, pending] of pendingReplies) {
+    if (pending.pmStream === streamSessionId) hit.push({ taskId, pending });
+  }
+  if (hit.length === 0) return [];
+  const pendingChains: InjectedChainSnapshot[] = hit.map(({ taskId }) => ({
+    taskId,
+    status: 'waiting',
+  }));
+  const body = JSON.stringify({ status: 'injected', pendingChains, note });
+  for (const { taskId, pending } of hit) {
+    pending.abortCleanup?.();
+    clearTimeout(pending.timer);
+    pendingReplies.delete(taskId);
+    pending.resolve({ body, toolCallsUsed: 0 });
+  }
+  return pendingChains;
 }
 
 // === v2.8.0 Orchestration：bg 句柄表（异步 dispatch 族，spec §4.1） ===
@@ -406,6 +470,7 @@ function waitForTaskReply(
   subStreamSessionId: string | undefined,
   signal?: AbortSignal,
   cycleCtx?: { cycleNo: number },
+  pmStreamSessionId?: string,
 ): Promise<{ body: string; toolCallsUsed: number }> {
   return new Promise<{ body: string; toolCallsUsed: number }>((resolve, reject) => {
     pendingReplies.set(taskId, {
@@ -415,6 +480,7 @@ function waitForTaskReply(
       stage: 0,
       subSlug,
       ...(cycleCtx !== undefined ? { cycleCtx } : {}),
+      ...(pmStreamSessionId !== undefined ? { pmStream: pmStreamSessionId } : {}),
       ackSessionId: executionSessionId ?? '',
       ackAgentUserId: config.agentUserId,
     });
@@ -513,6 +579,7 @@ export async function executeDispatch(
         subStreamSessionId,
         signal,
         cycleCtx,
+        pmStreamSessionId,
       );
     },
   });
