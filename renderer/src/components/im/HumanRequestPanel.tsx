@@ -30,6 +30,7 @@ import {
   CornerDownRight,
   Hand,
   Hourglass,
+  ListTodo,
   Maximize2,
   Minimize2,
   Network,
@@ -46,6 +47,7 @@ import type {
 } from '../../ipc/types';
 import { ipc } from '../../ipc/client';
 import { useHumanStore } from '../../stores/human.store';
+import { useTaskStore } from '../../stores/task.store';
 import { Badge, type BadgeTone } from '../ui/Badge';
 import { Button } from '../ui/Button';
 import { cn } from '../../lib/cn';
@@ -197,6 +199,51 @@ interface AcceptancePayload {
   summary: string;
   files: string[];
   artifacts: Array<{ label: string; value: string }>;
+}
+
+// ── 队长代问关联面（P2 裁决协议 spec 2026-11-22-dispatch-scheduling §5.3）────
+
+/** payloadJson.contextNote：队长代问加注（与 manualAction.steps 等键并列） */
+function parseContextNote(row: HumanRequestRow): string | null {
+  const parsed = parseJson(row.payloadJson);
+  if (typeof parsed !== 'object' || parsed === null) return null;
+  const note = (parsed as { contextNote?: unknown }).contextNote;
+  return typeof note === 'string' && note !== '' ? note : null;
+}
+
+/**
+ * 代问关联块：question / manual_action 卡在 prompt 上方渲染——
+ *   - row.taskId 在场 → 任务 chip（task store 查标题，未知降级裸 ID——
+ *     点击跳任务/泳道入口后补，本块至少提供可见关联）
+ *   - payloadJson.contextNote 在场 → 队长加注引用块
+ */
+function RelatedTaskBlock({ row }: { row: HumanRequestRow }) {
+  const taskTitle = useTaskStore(
+    (st) => st.tasks.find((t) => t.id === row.taskId)?.title ?? null,
+  );
+  const contextNote = parseContextNote(row);
+  if (row.taskId === null && contextNote === null) return null;
+  return (
+    <div className="flex flex-col gap-1.5" data-testid={`human-related-${row.id}`}>
+      {row.taskId !== null && (
+        <span
+          data-testid={`human-related-chip-${row.id}`}
+          className="inline-flex w-fit items-center gap-1.5 rounded-full bg-surface-3 px-[7px] py-[2px] text-[10.5px] text-secondary"
+        >
+          <ListTodo size={11} strokeWidth={1.75} aria-hidden className="shrink-0 text-accent-500" />
+          关联任务 · {taskTitle ?? row.taskId}
+        </span>
+      )}
+      {contextNote !== null && (
+        <blockquote
+          data-testid={`human-related-note-${row.id}`}
+          className="rounded-r-[5px] border-l-2 border-strong bg-surface-2 px-[9px] py-[6px] text-[11px] leading-[1.6] text-secondary"
+        >
+          {contextNote}
+        </blockquote>
+      )}
+    </div>
+  );
 }
 
 function parseAcceptance(row: HumanRequestRow): AcceptancePayload | null {
@@ -523,6 +570,7 @@ function QuestionBody({ row, onError }: {
       }
     >
       {isRemoteRow(row) && <RemoteAnswerHint row={row} />}
+      <RelatedTaskBlock row={row} />
       <div className="text-xs leading-[1.7] text-primary">{row.prompt}</div>
       {options?.map((opt) => (
         <button
@@ -607,6 +655,7 @@ function ManualActionBody({ row, now, onError }: {
       }
     >
       {isRemoteRow(row) && <RemoteAnswerHint row={row} />}
+      <RelatedTaskBlock row={row} />
       <div className="text-xs leading-[1.7] text-primary">
         {warn ? TIMEOUT_POLICY_HINT[row.timeoutPolicy] : row.prompt}
       </div>

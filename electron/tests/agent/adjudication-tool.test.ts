@@ -1,7 +1,7 @@
 // electron/tests/agent/adjudication-tool.test.ts
 //
-// P2 调度线性化 Task 1（spec 2026-11-22-dispatch-scheduling §5.1/§5.2）——
-// 子 agent 侧裁决协议契约锁：
+// P2 调度线性化 Task 1 + Task 3（spec 2026-11-22-dispatch-scheduling §5.1/§5.2/§5.3）
+// ——子 agent 侧裁决协议 + 队长代问契约锁：
 //   1) request_human gating：origin='dispatch' 任务执行者调用 → 人话拒绝并
 //      引导 request_adjudication（决议②：dispatch 子任务禁止直连用户提问）
 //   2) request_adjudication 置位 signalAdjudication → runTaskChatLoop 回合以
@@ -11,6 +11,9 @@
 //   3) origin='user' 任务不受 gating 影响：request_human 正常创建 human_requests
 //      行（看板指派任务的执行 agent 仍可直接问发起用户——spec §5.1 判定依据
 //      是 origin 而非「是否子 agent」）
+//   4) 队长代问 schema 透传（Task 3）：relatedTaskId 显式绑链优先于会话活动
+//      任务自动绑定（task_id 列）+ runId 不绑子 agent 的 run + contextNote 落
+//      payloadJson；幻觉 ID 人话拒绝；不传两字段时行为与旧版逐字节一致
 import { describe, it, expect, beforeEach, afterEach, vi, type MockInstance } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -134,6 +137,84 @@ describe('request_human 对 dispatch 子任务的 gating（spec §5.1）', () =>
     expect(row.taskId).toBe(task.id);
     expect(row.kind).toBe('question');
     expect(getTask(task.id)!.status).toBe('waiting_human');
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// 4) 队长代问 schema 透传（Task 3，spec §5.3）
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('request_human 队长代问扩展（relatedTaskId / contextNote）', () => {
+  const tools = new TaskTools();
+
+  it('4a) relatedTaskId+contextNote → task_id 列绑链 + payloadJson.contextNote 落库 + runId 不绑', async () => {
+    // 队长会话（无活动任务）+ 子 agent 的 dispatch 链任务（在别的会话跑着）
+    const leaderSess = insertSession({ workspaceId: 'ws1', title: '队长会话' }).id;
+    const subSess = insertSession({ workspaceId: 'ws1', title: '执行间', kind: 'task_execution' }).id;
+    const chain = seedRunningTask(subSess, 'dispatch');
+
+    const out = JSON.parse(
+      await tools.execute(
+        'request_human',
+        {
+          kind: 'question',
+          title: '代问：接口口径',
+          prompt: '子 agent 问：旧版 token 是否继续兼容？',
+          relatedTaskId: chain.id,
+          contextNote: '队长加注：请结合下季度迁移计划答复',
+        },
+        seedCtx(leaderSess), // 队长无任务上下文（taskId undefined——代问天然可用）
+      ),
+    );
+
+    const row = getHumanRequest(out.requestId)!;
+    expect(row).not.toBeNull();
+    // 显式 relatedTaskId 落 task_id 列（用户卡片任务 chip 的数据源）
+    expect(row.taskId).toBe(chain.id);
+    // runId 恒不绑——链任务的活动 run 属子 agent 执行会话，绑上会被其 run 收尾顶替
+    expect(row.runId).toBeNull();
+    expect(row.sessionId).toBe(leaderSess);
+    // contextNote 落 payloadJson（与 manualAction.steps 键空间并列）
+    expect(JSON.parse(row.payloadJson!)).toEqual({
+      contextNote: '队长加注：请结合下季度迁移计划答复',
+    });
+  });
+
+  it('4b) 幻觉 relatedTaskId → 人话拒绝，零副作用', async () => {
+    const leaderSess = insertSession({ workspaceId: 'ws1', title: '队长会话' }).id;
+    await expect(
+      tools.execute(
+        'request_human',
+        { kind: 'question', title: '代问', prompt: '？', relatedTaskId: 'T-404' },
+        seedCtx(leaderSess),
+      ),
+    ).rejects.toThrow(/不存在/);
+  });
+
+  it('4c) 两字段缺席 → 与旧版行为一致（会话活动任务自动绑定 + payloadJson 保持旧形状）', async () => {
+    const sess = insertSession({ workspaceId: 'ws1', title: '执行间', kind: 'task_execution' }).id;
+    const task = seedRunningTask(sess, 'user');
+
+    const out = JSON.parse(
+      await tools.execute(
+        'request_human',
+        {
+          kind: 'manual_action',
+          title: '请操作',
+          prompt: '请去生产环境重启服务',
+          steps: [{ id: 's1', label: '确认镜像' }],
+        },
+        seedCtx(sess, task.id),
+      ),
+    );
+
+    const row = getHumanRequest(out.requestId)!;
+    expect(row.taskId).toBe(task.id); // 自动绑定不受影响
+    expect(row.runId).not.toBeNull(); // 本会话活动 run 照常绑定
+    // 旧形状：payloadJson 仅 manualAction（contextNote 缺席不产生空键）
+    expect(JSON.parse(row.payloadJson!)).toEqual({
+      manualAction: { steps: [{ id: 's1', label: '确认镜像' }] },
+    });
   });
 });
 

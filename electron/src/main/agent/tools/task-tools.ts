@@ -397,7 +397,7 @@ function selfNodeIdOrNull(): string | null {
 }
 
 /**
- * request_human：发起人工请求（spec §6 HITL，question / manual_action）。
+ * requestHumanFromAgent：发起人工请求（spec §6 HITL，question / manual_action）。
  *
  * 任务绑定：无需（也不接受）任务 ID 入参——按会话解析活动任务
  * （execution_session_id = sessionId 且非终态，取最新一条）；会话无活动任务时
@@ -410,6 +410,12 @@ function selfNodeIdOrNull(): string | null {
  * payloadJson={manualAction:{steps}}；落请求后有活动 run 即挂等人体（任务
  * waiting_human 投影由 lifecycle-runs 落定）。不结束回合——回合收尾由 chat loop
  * 自然收尾（turn 纪律由 turn-reconcile 催促）。
+ *
+ * P2 队长代问（spec 2026-11-22-dispatch-scheduling §5.3）：relatedTaskId 显式
+ * 绑链优先于会话活动任务自动绑定（队长会话无活动任务，绑的是子 agent 的
+ * dispatch 链任务）；contextNote 队长加注并入 payloadJson（与 manualAction
+ * steps 键并列）。绑了显式 relatedTaskId 时 runId 恒不绑——该任务的活动 run
+ * 属子 agent 执行会话，绑上会让队长的问题被子 agent 的 run 收尾顶替。
  */
 export function requestHumanFromAgent(input: {
   sessionId: string;
@@ -419,6 +425,8 @@ export function requestHumanFromAgent(input: {
   options?: Array<{ id: string; label: string; description?: string }>;
   steps?: Array<{ id: string; label: string }>;
   deadlineMinutes?: number;
+  relatedTaskId?: string;
+  contextNote?: string;
 }): HumanRequestRow {
   const activeTask = listTasksRepo({ executionSessionId: input.sessionId })
     .filter((t) => !isTerminal(t.status))
@@ -426,16 +434,33 @@ export function requestHumanFromAgent(input: {
       (latest, t) => (latest === null || t.createdAt > latest.createdAt ? t : latest),
       null,
     );
+  // 显式 relatedTaskId 优先；幻觉 ID 防御——任务不存在即人话拒绝（否则 FK 违约
+  // 或孤儿引用，用户卡片 chip 无从渲染）
+  if (input.relatedTaskId !== undefined && !getTask(input.relatedTaskId)) {
+    throw new Error(`参数 "relatedTaskId" 指向的任务 ${input.relatedTaskId} 不存在`);
+  }
+  const boundTaskId = input.relatedTaskId ?? activeTask?.id ?? null;
   const activeRun = activeTask ? getActiveRun(activeTask.id) : null;
+  // 显式绑链（代问）时 runId 恒 null（见函数头注释）；自动绑定路径维持原判定
+  const boundRunId =
+    input.relatedTaskId !== undefined && input.relatedTaskId !== activeTask?.id
+      ? null
+      : activeRun?.executionSessionId === input.sessionId
+        ? activeRun.id
+        : null;
+  // contextNote 与 manualAction.steps 并列并入 payloadJson（renderer 各自按键解析）
+  const payload: Record<string, unknown> = {};
+  if (input.steps) payload['manualAction'] = { steps: input.steps };
+  if (input.contextNote) payload['contextNote'] = input.contextNote;
   return requestHuman({
     sessionId: input.sessionId,
     kind: input.kind,
     title: input.title,
     prompt: input.prompt,
-    taskId: activeTask?.id ?? null,
-    runId: activeRun?.executionSessionId === input.sessionId ? activeRun.id : null,
+    taskId: boundTaskId,
+    runId: boundRunId,
     optionsJson: input.options ? JSON.stringify(input.options) : null,
-    payloadJson: input.steps ? JSON.stringify({ manualAction: { steps: input.steps } }) : null,
+    payloadJson: Object.keys(payload).length > 0 ? JSON.stringify(payload) : null,
     deadlineMinutes: input.deadlineMinutes,
   });
 }
@@ -890,6 +915,16 @@ export class TaskTools implements ToolModule {
               type: 'number',
               description: '期望答复时限（分钟；超时按策略提醒，不自动作废）',
             },
+            relatedTaskId: {
+              type: 'string',
+              description:
+                '（队长代问时携带）关联的 dispatch 链任务 ID——用户卡片会显示该任务入口；普通提问勿传（自动绑定当前会话的活动任务）',
+            },
+            contextNote: {
+              type: 'string',
+              description:
+                '（队长代问时携带）队长加注——呈报给用户的补充说明 / 背景信息，与子 agent 的原始问题一并展示',
+            },
           },
           required: ['kind', 'title', 'prompt'],
         },
@@ -1192,6 +1227,10 @@ export class TaskTools implements ToolModule {
         }
         const deadlineMinutes =
           typeof args.deadlineMinutes === 'number' ? args.deadlineMinutes : undefined;
+        // P2 队长代问（spec §5.3）：relatedTaskId 绑链 + contextNote 队长加注——
+        // 均为可选透传字段（普通提问缺席，走会话活动任务自动绑定）
+        const relatedTaskId = parseStringArgOptional(args.relatedTaskId, 'relatedTaskId');
+        const contextNote = parseStringArgOptional(args.contextNote, 'contextNote');
         const row = requestHumanFromAgent({
           sessionId: ctx.roomId,
           kind,
@@ -1200,6 +1239,8 @@ export class TaskTools implements ToolModule {
           ...(options !== undefined ? { options } : {}),
           ...(steps !== undefined ? { steps } : {}),
           ...(deadlineMinutes !== undefined ? { deadlineMinutes } : {}),
+          ...(relatedTaskId !== undefined ? { relatedTaskId } : {}),
+          ...(contextNote !== undefined ? { contextNote } : {}),
         });
         // {requestId, status:'waiting'} 即可——回合自然收尾，人答复后经
         // 【人工答复】系统消息唤醒继续（工具描述已向 LLM 声明该纪律）

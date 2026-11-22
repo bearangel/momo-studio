@@ -14,9 +14,10 @@
 // store 用真实 human.store（订阅/重拉链路保真）。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
-import type { HumanRequestRow } from '../../ipc/types';
+import type { HumanRequestRow, TaskRow } from '../../ipc/types';
 import { HumanRequestPanel } from './HumanRequestPanel';
 import { useHumanStore } from '../../stores/human.store';
+import { useTaskStore } from '../../stores/task.store';
 
 const listMock = vi.fn();
 const answerMock = vi.fn();
@@ -117,6 +118,7 @@ async function flushRefresh(): Promise<void> {
 beforeEach(() => {
   vi.useFakeTimers();
   useHumanStore.getState().__resetForTest();
+  useTaskStore.getState().reset();
   listMock.mockReset().mockResolvedValue([]);
   answerMock.mockReset().mockResolvedValue({ disposition: 'answered' });
   attentionMock.mockReset().mockResolvedValue({});
@@ -129,6 +131,7 @@ beforeEach(() => {
 
 afterEach(() => {
   useHumanStore.getState().__resetForTest();
+  useTaskStore.getState().reset();
   vi.useRealTimers();
 });
 
@@ -239,6 +242,93 @@ describe('HumanRequestPanel — question 卡', () => {
       fireEvent.click(screen.getByRole('button', { name: '提交' }));
     });
     expect(answerMock).toHaveBeenCalledWith('req-free', { text: '直接切换，不用等产品' }, undefined);
+  });
+});
+
+// ── P2 队长代问关联面（spec 2026-11-22-dispatch-scheduling §5.3）──────────────
+
+describe('HumanRequestPanel — 队长代问卡（任务 chip + contextNote 引用块）', () => {
+  const CHAIN_NOTE = JSON.stringify({ contextNote: '队长加注：请结合下季度迁移计划答复' });
+
+  /** task store 种子行（MentionInput.test.tsx makeTask 同形） */
+  function makeTaskRow(overrides: Partial<TaskRow> & { id: string }): TaskRow {
+    return {
+      workspaceId: 'ws-1',
+      title: '任务',
+      description: '',
+      status: 'in_progress',
+      sourceSessionId: null,
+      sourceMessageId: null,
+      creatorUserId: 'owner',
+      executionSessionId: null,
+      assigneeAgentId: null,
+      targetTeamId: null,
+      targetSessionId: null,
+      recurrenceParentId: null,
+      priority: 0,
+      scheduledAt: null,
+      recurrenceRule: null,
+      deadlineAt: null,
+      queuePosition: null,
+      runtimeInstanceId: null,
+      estimatedTokens: null,
+      actualTokens: null,
+      toolCallsUsed: 0,
+      errorMessage: null,
+      sourceNodeId: null,
+      createdAt: 0,
+      updatedAt: 0,
+      startedAt: null,
+      completedAt: null,
+      currentRunId: null,
+      submittedAt: null,
+      acceptedAt: null,
+      delegationRole: null,
+      autoAccept: false,
+      groupId: null,
+      pinnedAt: null,
+      archivedAt: null,
+      routing: { mode: 'local' }, delegationId: null, origin: 'dispatch', parentTaskId: null,
+      recurrenceChainRoot: null,
+      ...overrides,
+    };
+  }
+
+  it('taskId + contextNote 在场 → prompt 上方渲染任务 chip（store 查标题）+ 队长加注引用块', async () => {
+    useTaskStore.setState({ tasks: [makeTaskRow({ id: 'T-301', title: '实现登录模块' })] });
+    listMock.mockResolvedValue([
+      makeRow({
+        id: 'req-relate',
+        kind: 'question',
+        taskId: 'T-301',
+        prompt: '子 agent 问：旧版 token 是否继续兼容？',
+        payloadJson: CHAIN_NOTE,
+      }),
+    ]);
+    await mountPanel();
+
+    // 任务 chip：task store 查到标题（点击跳任务入口后补——本任务至少显示 chip）
+    const chip = screen.getByTestId('human-related-chip-req-relate');
+    expect(chip).toHaveTextContent('关联任务 · 实现登录模块');
+    // chip 在 prompt 上方（DOM 序先于问题正文）
+    const prompt = screen.getByText('子 agent 问：旧版 token 是否继续兼容？');
+    expect(chip.compareDocumentPosition(prompt) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // 队长加注引用块
+    expect(screen.getByTestId('human-related-note-req-relate')).toHaveTextContent(
+      '队长加注：请结合下季度迁移计划答复',
+    );
+  });
+
+  it('store 无该任务（未加载/截断）→ chip 降级显示裸任务 ID；无 contextNote → 不渲染引用块', async () => {
+    listMock.mockResolvedValue([
+      makeRow({ id: 'req-bare', kind: 'question', taskId: 'T-404', payloadJson: null }),
+    ]);
+    await mountPanel();
+
+    expect(screen.getByTestId('human-related-chip-req-bare')).toHaveTextContent(
+      '关联任务 · T-404',
+    );
+    expect(screen.queryByTestId('human-related-note-req-bare')).not.toBeInTheDocument();
   });
 });
 
