@@ -45,6 +45,7 @@ import type { DispatchAcceptanceEvent } from '../task/lifecycle-runs';
 import type { AgentRunner, TaskConfig } from './agent-runner';
 import type { TaskDispatcher } from '../task/dispatcher';
 import { registerLane, getLane } from './session-lane';
+import { hasOpenCycle } from './cycle-state';
 import { getSession } from '../storage/sessions/repo';
 import { expandMessageContext } from '../im/context-expander';
 import { resolveVisionCapability } from './spawn-helpers';
@@ -296,6 +297,21 @@ export class RouterService {
     const expandedContext = input.context
       ? await expandMessageContext(this.resolveWorkspaceId(input.sessionId), input.context)
       : undefined;
+
+    // 周期开启判定（对话周期模型 C1 Task 1，spec §4/§10）：用户消息入口检查
+    // 会话是否存在未闭合周期锚点行。open → 注入路径（Task 3 交付前暂维持
+    // 现状派发——本任务只加判定+旁路日志）；false → 正常派发队长（锚点行由
+    // Task 2 派发时插入，本任务先交付 insert 单测与查询）。hasOpenCycle
+    // 查询失败自兜底 {open:false}（宁可少周期不可断会话），此处不因此抛错。
+    if (!input.systemKickoff) {
+      const cycle = hasOpenCycle(input.sessionId);
+      if (cycle.open) {
+        logger.info('周期进行中收到用户消息——注入路径（C1 Task 3 交付，当前维持现状派发）', {
+          sessionId: input.sessionId,
+          cycleNo: cycle.cycleNo,
+        });
+      }
+    }
 
     // v2.3 steer 分流（spec §5.1）：活跃流期间用户手输 → 注入当前流而非新流。
     // 分流键 = (sessionId, assignmentId)：@ 其他成员不 steer（目标 runner 不同）
