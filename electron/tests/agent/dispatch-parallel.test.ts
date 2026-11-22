@@ -439,11 +439,17 @@ describe('dispatch 同轮并发执行（spec 2026-08-25）', () => {
         'inst-writer': { delayMs: 500, body: 'B 结果' },
       },
       () => {
-        // 模拟主进程 IPC 下发 abort（与 runtime-stream.test.ts abort 用例同款触发方式）
+        // 模拟主进程 IPC 下发 abort。必须异步派发（真实 IPC 是跨进程异步投递）：
+        // 同步重入会在 executeDispatch 的 async 包装 adopt 等待 Promise 之前触发
+        // onAbort reject——产生生产不可能出现的「reject 先于 handler 挂接」窗口，
+        // 被 vitest 记为 unhandled rejection（exit 1 假红）。setTimeout(0) 对齐
+        // 真实 IPC 的下一轮事件循环送达语义（回执 delayMs=500 仍远在其后）。
         const startChunk = streamChunks().find((c) => c.type === 'start') as {
           streamSessionId: string;
         };
-        emitChildIpcMessage({ type: 'abort', streamSessionId: startChunk.streamSessionId });
+        setTimeout(() => {
+          emitChildIpcMessage({ type: 'abort', streamSessionId: startChunk.streamSessionId });
+        }, 0);
       },
     );
 
