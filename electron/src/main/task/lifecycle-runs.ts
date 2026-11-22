@@ -34,6 +34,7 @@ import {
   type TaskRunRow,
   type TaskRunStatus,
   type TaskRunTrigger,
+  type RunOutcome,
 } from '../storage/tasks/runs-repo';
 import {
   supersedePendingByRun,
@@ -398,10 +399,17 @@ export function resumeFromWaiting(taskId: string): void {
 /**
  * run 失败收尾：活动 run → failed(endedAt) + 未决非验收请求 superseded +
  * 任务 → failed（errorMessage=reason）。
+ * outcome（可选，spec 2026-11-22-dispatch-scheduling §8）：失败结局分类
+ * （infra_crash / infra_heartbeat / budget_exhausted 等）落 run 行；缺省不写
+ * ——行为与现状完全一致，存量调用点零改动兼容。
  */
-export function failRun(taskId: string, reason: string): void {
+export function failRun(taskId: string, reason: string, outcome?: RunOutcome): void {
   const active = requireActiveRun(taskId);
-  updateRun(active.id, { status: 'failed', endedAt: Date.now() });
+  updateRun(active.id, {
+    status: 'failed',
+    endedAt: Date.now(),
+    ...(outcome !== undefined ? { outcome } : {}),
+  });
   supersedePendingByRun(active.id);
 
   const task = getTask(taskId)!;
@@ -542,6 +550,7 @@ export async function submitRun(id: string, opts: DeliverableInput): Promise<voi
     updateRun(active.id, {
       status: 'submitted',
       deliverableJson: JSON.stringify({ summary: opts.summary, files, artifacts }),
+      outcome: 'agent_submitted',
     });
     projectTaskStatus(id, 'submitted', { submittedAt: now });
     return insertHumanRequest({
@@ -956,6 +965,27 @@ export function resetForQuotaRetry(
     errorMessage: opts.errorMessage,
     routingJson: opts.routingJson,
   });
+}
+
+/**
+ * 中断续派（spec 2026-11-22 §4.4/§8——run/task 状态解耦的唯一定义特例）：
+ * run 落 failed + outcome='interrupted' + endedAt；任务保持 in_progress 等
+ * 队长 followup（ledgerInsertDispatch 的 followup 权威复位链路承接）。
+ * 与 failRun 的区别：不投影任务终态、不 supersede 未决请求、不写 errorMessage。
+ * 使用方：AgentRunner 判死收敛（exit(0) 回合边界）、boot 对账（重启中断）。
+ */
+export function interruptRunForRestart(taskId: string, reason: string): void {
+  const active = getActiveRun(taskId);
+  if (!active) return;
+  updateRun(active.id, {
+    status: 'failed',
+    outcome: 'interrupted',
+    endedAt: Date.now(),
+  });
+  // 事件载荷（TaskRunChangedEvent）无 reason 字段——场景区分文本（§4.3 回合
+  // 边界 / §4.4 重启对账）经结构化日志留痕
+  logger.info('run 中断续派（interrupted）', { taskId, runId: active.id, reason });
+  emitRunChanged(taskId, active.id, 'failed');
 }
 
 /**
