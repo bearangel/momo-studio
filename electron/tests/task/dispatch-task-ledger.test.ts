@@ -150,11 +150,11 @@ describe('D4 dispatch-task-ledger（registry → tasks 单向投影）', () => {
     expect(row.errorMessage).toContain('心跳超时判死');
   });
 
-  it('启动对账：origin=dispatch 的 in_progress/paused 全转 failed（应用重启，编排链丢失），用户任务不动', () => {
+  it('启动对账（§4.4 新语义）：in_progress 保持可续派、waiting_human 不动，用户任务不动', () => {
     const db = getDb();
     ledgerInsertDispatch(CHAIN); // in_progress
     ledgerInsertDispatch({ ...CHAIN, taskId: 'd4-chain-002' });
-    ledgerSettleDispatch('d4-chain-002', 'needs_input'); // paused
+    ledgerSettleDispatch('d4-chain-002', 'needs_input'); // → waiting_human（v2 语义）
     // 用户任务对照
     db.prepare(
       `INSERT INTO tasks (id, workspace_id, title, creator_user_id, status, created_at, updated_at)
@@ -163,9 +163,12 @@ describe('D4 dispatch-task-ledger（registry → tasks 单向投影）', () => {
 
     reconcileDispatchTasksAtBoot();
 
-    expect(getTask(CHAIN.taskId)!.status).toBe('failed');
-    expect(getTask(CHAIN.taskId)!.errorMessage).toContain('应用重启');
-    expect(getTask('d4-chain-002')!.status).toBe('failed');
+    // 对账语义按 spec §4.4 更新（2026-11-22 调度线性化）：in_progress 行不再判死——
+    // 保持 in_progress 等队长 followup 续派（run 落 interrupted 的细分断言见
+    // boot-reconcile-interrupt.test.ts）
+    expect(getTask(CHAIN.taskId)!.status, 'in_progress 重启中断可续派（不落 failed）').toBe('in_progress');
+    expect(getTask(CHAIN.taskId)!.errorMessage).toBeNull();
+    expect(getTask('d4-chain-002')!.status, 'waiting_human 用户权威态原样保留').toBe('waiting_human');
     expect(getTask('T-9001')!.status, '用户任务不被对账波及').toBe('in_progress');
   });
 

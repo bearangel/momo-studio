@@ -11,8 +11,9 @@
 //   - **幂等**：迟到/重复钩子 no-op（行不存在/状态已终态时安静返回）
 //   - **id 单点**：行 id = 链 taskId 原样沿用（禁造第二 id——boundary 规则 1）
 import { getDb } from '../storage/db';
-import { getTask, insertTask, updateTask } from '../storage/tasks/repo';
+import { getTask, insertTask, updateTask, type TaskRow } from '../storage/tasks/repo';
 import { isTerminal } from '../storage/tasks/state-machine';
+import { insertMessage } from '../storage/messages/repo';
 import {
   failRun,
   markTaskCancelled,
@@ -21,6 +22,7 @@ import {
   authoritativeReset,
   startRun,
   submitRun,
+  interruptRunForRestart,
 } from '../task/lifecycle-runs';
 import {
   handleQuotaFailureSettle,
@@ -28,6 +30,7 @@ import {
   resetQuotaRetryCount,
 } from '../task/quota-resume';
 import { getActiveRun, updateRun } from '../storage/tasks/runs-repo';
+import { pushSessionMessage } from './stream-relay';
 import { logger } from '../logger';
 
 /** register 投影入参（routeDispatch 调用点手边的全部事实） */
@@ -328,47 +331,24 @@ export function ledgerFailDispatch(taskId: string, reason: string): void {
 }
 
 /**
- * 启动对账（spec §3.4）：registry 纯内存，重启必空——扫 origin='dispatch' 的
- * in_progress/waiting_human/paused 行统一转 failed（v2：needs_input 落
- * waiting_human，对账面随之扩）。幂等：无目标行时安静返回。
+ * 启动对账（调度线性化 spec §4.4）：registry 纯内存，重启必空——但**不再批量判死**。
+ * 三分法：waiting_human / paused 用户权威态原样保留（答复/恢复照常走 followup，
+ * 本函数对它们零触碰）；in_progress（active round 被重启打断）→ run 落
+ * failed/outcome=interrupted（任务保持 in_progress）+ 队长会话落里程碑提示
+ * followup 续派（ledgerInsertDispatch 的 followup 权威复位链路承接）——对齐
+ * 「从检查点恢复，而非重启」的业界共识。幂等：无目标行时安静返回。
  */
 export function reconcileDispatchTasksAtBoot(): void {
   try {
     const rows = getDb()
-      .prepare(
-        `SELECT id FROM tasks WHERE origin = 'dispatch' AND status IN ('in_progress', 'waiting_human', 'paused')`,
-      )
+      .prepare(`SELECT id FROM tasks WHERE origin = 'dispatch' AND status = 'in_progress'`)
       .all() as Array<{ id: string }>;
-    if (rows.length === 0) return;
     for (const r of rows) {
       try {
         const t = getTask(r.id);
-        if (!t || t.origin !== 'dispatch') continue;
-        if (t.status === 'paused') {
-          // paused→failed 越过状态机（§5.1 无此边）——启动对账是权威复位而非
-          // 生命周期转换，经 lifecycle-runs.authoritativeReset 服务单点直写
-          //（spec §3.4 修正；v2 收敛 Task 15）。082 为 paused 存量行回填的
-          // run#1（running）一并终结——权威复位不留活动 run 悬挂（悬挂会令下次
-          // spawn 的 startRun ensure 语义复用死 run）。
-          // T15 复核裁定（Task 18 B2）：此处 updateRun 直写不归位 failRun——
-          // failRun 对 paused 行按 §6.6 跳过任务投影（任务仍 paused），且会
-          // supersede 未决请求（行为面变化）并重复落 errorMessage/completedAt；
-          // 权威复位语义要求 run 终结与任务直写在同一步落定，拆到服务函数即
-          // 引入中间态。保留直写（P2 随 §14 收口重审）
-          const active = getActiveRun(r.id);
-          if (active) {
-            updateRun(active.id, { status: 'failed', endedAt: Date.now() });
-          }
-          authoritativeReset(r.id, {
-            status: 'failed',
-            errorMessage: '应用重启，编排链丢失',
-            completedAt: Date.now(),
-          });
-        } else {
-          // in_progress/waiting_human → failed 合法转换——走 markTaskFailed
-          //（有活动 run → failRun；plugin 事件与旧 transition 路径一致）
-          markTaskFailed(r.id, '应用重启，编排链丢失');
-        }
+        if (!t || t.origin !== 'dispatch' || t.status !== 'in_progress') continue;
+        interruptRunForRestart(r.id, '应用重启，编排链中断（可续派）');
+        insertBootInterruptMilestone(t);
       } catch (err) {
         logger.warn('启动对账单行失败（继续其余行）', {
           taskId: r.id,
@@ -376,9 +356,39 @@ export function reconcileDispatchTasksAtBoot(): void {
         });
       }
     }
-    logger.info('dispatch 账本启动对账完成', { reconciled: rows.length });
+    logger.info('dispatch 账本启动对账完成（中断可续派口径）', { interrupted: rows.length });
   } catch (err) {
     logger.warn('dispatch 账本启动对账失败（不阻塞启动）', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+/**
+ * 重启中断里程碑（spec §4.4 同款语义，范式照抄 agent-runner insertInterruptMilestone /
+ * router-service maybeEmitProgressSegment）：向队长会话落一条 system 消息，提示
+ * followup 续派。落库字段：sender='system' + insertMessage/pushSessionMessage
+ * 同路落库推送，携带 taskId（task_id 列 + 正文内嵌，泳道归属依赖）。
+ * sessionId 两空则 warn 跳过；失败只 warn 不影响启动对账。
+ */
+function insertBootInterruptMilestone(t: TaskRow): void {
+  try {
+    const sessionId = t.sourceSessionId ?? t.executionSessionId ?? null;
+    if (!sessionId) {
+      logger.warn('重启中断里程碑跳过：任务无可用会话落点', { taskId: t.id });
+      return;
+    }
+    const message = insertMessage({
+      sessionId,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body: `【任务链中断】应用重启中断（可续派，taskId=${t.id}）——请队长 followup 续派`,
+      taskId: t.id,
+    });
+    pushSessionMessage(message); // 随落库实时推送 renderer（与回执行同契约）
+  } catch (err) {
+    logger.warn('重启中断里程碑落库失败（不影响启动对账）', {
+      taskId: t.id,
       error: err instanceof Error ? err.message : String(err),
     });
   }

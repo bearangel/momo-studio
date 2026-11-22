@@ -11,7 +11,7 @@ import path from 'node:path';
 import os from 'node:os';
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
-import { insertTask } from '../../src/main/storage/tasks/repo';
+import { insertTask, getTask } from '../../src/main/storage/tasks/repo';
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import { failRun, interruptRunForRestart, startRun } from '../../src/main/task/lifecycle-runs';
 
@@ -65,14 +65,40 @@ describe('lifecycle outcome 贯通（spec §8）', () => {
     interruptRunForRestart(taskId, '应用重启，编排链中断（可续派）');
     expect(getActiveRun(taskId)).toBeNull(); // 活动 run 已终结
     const row = getDb()
-      .prepare('SELECT status, outcome FROM task_runs WHERE task_id=? ORDER BY run_no DESC LIMIT 1')
-      .get(taskId) as { status: string; outcome: string | null };
+      .prepare('SELECT status, outcome, reject_reason FROM task_runs WHERE task_id=? ORDER BY run_no DESC LIMIT 1')
+      .get(taskId) as { status: string; outcome: string | null; reject_reason: string | null };
     expect(row.status).toBe('failed');
     expect(row.outcome).toBe('interrupted');
+    // reason 落 run 行（Task 8 承接延后 minor：cancelActiveRun 同款 rejectReason 留痕）
+    expect(row.reject_reason).toBe('应用重启，编排链中断（可续派）');
     const t = getDb()
       .prepare('SELECT status FROM tasks WHERE id=?')
       .get(taskId) as { status: string };
     expect(t.status).toBe('in_progress'); // 解耦特例：任务不落终态
+  });
+
+  it('interruptRunForRestart 无活动 run：幂等不抛（run 表无新行、任务状态不变）', () => {
+    // Task 8 承接延后 minor：排队/未放行任务（无 run）重启中断为 no-op
+    const t = insertTask({
+      workspaceId: 'ws1',
+      title: '无 run 任务',
+      creatorUserId: '@owner:home',
+      assigneeAgentId: 'inst-1',
+      status: 'assigned',
+      origin: 'dispatch',
+    });
+    const runsBefore = getDb()
+      .prepare('SELECT COUNT(*) AS n FROM task_runs WHERE task_id=?')
+      .get(t.id) as { n: number };
+    expect(runsBefore.n).toBe(0);
+
+    expect(() => interruptRunForRestart(t.id, '应用重启，编排链中断（可续派）')).not.toThrow();
+
+    const runsAfter = getDb()
+      .prepare('SELECT COUNT(*) AS n FROM task_runs WHERE task_id=?')
+      .get(t.id) as { n: number };
+    expect(runsAfter.n, '不得新建 run 行').toBe(0);
+    expect(getTask(t.id)!.status, '任务状态不变').toBe('assigned');
   });
 
   it('failRun 缺省 outcome：行为与现状一致（outcome 为 NULL）', () => {
