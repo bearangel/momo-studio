@@ -380,12 +380,24 @@ export class RouterService {
     if (!input.systemKickoff && input.sourceTaskId == null) {
       const cycle = hasOpenCycle(input.sessionId);
       if (cycle.open) {
-        logger.info('周期进行中收到用户消息——进入注入合批窗口', {
-          sessionId: input.sessionId,
-          cycleNo: cycle.cycleNo,
-        });
-        this.queueCycleUserInject(input, expandedContext);
-        return;
+        // C1-I2 死流探活：注入目标 = 车道当前队长流。车道缺失 / runner 不在位 /
+        // 队长会话无活跃回合（终文已出而锚点未闭合 / 回合已结束）时，防抖到期
+        // 的 steer 必然失败回落派发——入队前先探活，死流跳过 8s 防抖直接落穿
+        // 到下方正常派发路径（steer 分流对死流天然 no-op false），缓解「每条
+        // 消息白等 8s」；流活 → 照旧入队防抖注入（合批语义不变）。
+        if (!this.cycleInjectLaneAlive(input.sessionId)) {
+          logger.info('周期锚点 open 但队长流探活失败——跳过注入防抖立即派发', {
+            sessionId: input.sessionId,
+            cycleNo: cycle.cycleNo,
+          });
+        } else {
+          logger.info('周期进行中收到用户消息——进入注入合批窗口', {
+            sessionId: input.sessionId,
+            cycleNo: cycle.cycleNo,
+          });
+          this.queueCycleUserInject(input, expandedContext);
+          return;
+        }
       }
     }
 
@@ -461,6 +473,23 @@ export class RouterService {
       },
       { kickoff: input.systemKickoff === true },
     );
+  }
+
+  /**
+   * 周期注入目标探活（C1-I2）：车道当前流是否可注入。与 fireCycleUserInject
+   * 的 steer 成功前置同构——车道命中 + runner 在位 + steer 可用 + 该会话在
+   * runner 上有活跃回合（AgentRunner.hasActiveForSession 既有公开只读面，
+   * 零新增导出）。探活方法不可用（结构 mock / 旧构造）→ 保守视为活，照旧
+   * 走防抖注入（回落兜底仍在 fireCycleUserInject——宁多等 8s 不可误杀活流）。
+   */
+  private cycleInjectLaneAlive(sessionId: string): boolean {
+    const lane = getLane(sessionId);
+    if (!lane) return false;
+    const laneRunner = this.opts.runners.get(lane.assignmentId);
+    if (!laneRunner || typeof laneRunner.steer !== 'function') return false;
+    // typeof guard（与上方 steer 分流同款）：mock 是结构子集时无此方法
+    if (typeof laneRunner.hasActiveForSession !== 'function') return true;
+    return laneRunner.hasActiveForSession(sessionId);
   }
 
   /**

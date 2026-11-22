@@ -63,6 +63,7 @@ import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner'
 import { dispatchRegistry, __resetDispatchRegistryForTest } from '../../src/main/agent/dispatch-registry';
 import { TASK_REPLY_EVENT_TYPE, DISPATCH_EVENT_TYPE } from '../../src/main/agent/dispatch';
 import { registerLane, __clearLaneForTest } from '../../src/main/agent/session-lane';
+import { getDispatchToolDefs, getOrchestrationToolDefs } from '../../src/main/agent/builtin-tools';
 import { INTERNAL_EVENT_MSG, type InternalEventMsg } from '../../src/main/agent/internal-event';
 import { createLLMProvider } from '../../src/main/agent/llm-provider';
 import type { StreamDelta } from '../../src/main/agent/llm-provider';
@@ -543,8 +544,15 @@ describe('⑥ 双序竞态（dispatch-wait 级，先到先处理）', () => {
 // ②（主进程侧）裁决注入分流 + ⑤ 裁决回落 + ⑥b 主进程收割（RouterService 级）
 // ══════════════════════════════════════════════════════════════════════════
 
-/** 结构子集 mock runner（adjudication-routing.test.ts 同款，steer 返回值可注入） */
-function mkMockRunner(steerResult = false): {
+/** 结构子集 mock runner（adjudication-routing.test.ts 同款，steer 返回值可注入）。
+ * alive 可选：提供时 mock 带 hasActiveForSession（C1-I2 探活面）——真实语义
+ * 「挂起中的队长回合 = runner 上该会话有活跃任务」；缺省不带（保旧结构子集形状，
+ * RouterService 探活 typeof guard 保守视为活）。alive=false 须配 steerResult=false
+ * （死流 = 无活跃回合 + steer 通道关，与真实 steer() 对无活跃流返回 false 同构）。 */
+function mkMockRunner(
+  steerResult = false,
+  alive?: boolean,
+): {
   runner: AgentRunner;
   executeTask: ReturnType<typeof vi.fn>;
   steer: ReturnType<typeof vi.fn>;
@@ -554,7 +562,12 @@ function mkMockRunner(steerResult = false): {
   }));
   const notifyTaskReply = vi.fn(async (): Promise<void> => undefined);
   const steer = vi.fn((): boolean => steerResult);
-  const runner = { executeTask, notifyTaskReply, steer } as unknown as AgentRunner;
+  const runner = {
+    executeTask,
+    notifyTaskReply,
+    steer,
+    ...(alive !== undefined ? { hasActiveForSession: vi.fn((): boolean => alive) } : {}),
+  } as unknown as AgentRunner;
   return { runner, executeTask, steer };
 }
 
@@ -725,14 +738,15 @@ describe('③⑤ 用户输入注入合批与回落（RouterService 级）', () =
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
-  /** 周期中会话 + 车道（挂起中的队长回合）+ 可注入 runner */
+  /** 周期中会话 + 车道（挂起中的队长回合）+ 可注入 runner（探活活——真实语义：
+   * 可注入状态 = runner 上该会话有活跃任务） */
   function setupLane(steerResult: boolean): {
     svc: RouterService;
     exec: ReturnType<typeof vi.fn>;
     steer: ReturnType<typeof vi.fn>;
   } {
     insertCycleAnchor(sessChatId, []);
-    const { runner, executeTask, steer } = mkMockRunner(steerResult);
+    const { runner, executeTask, steer } = mkMockRunner(steerResult, true);
     const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
     registerLane(sessChatId, {
       taskId: null,
@@ -815,5 +829,95 @@ describe('③⑤ 用户输入注入合批与回落（RouterService 级）', () =
     expect(executeTask).toHaveBeenCalledTimes(1);
     const task = executeTask.mock.calls[0]?.[0] as TaskConfig;
     expect(task.body).toBe('孤儿周期消息');
+  });
+
+  // ════════════════════════════════════════════════════════════════════════
+  // C2 Task 2（C1 终审 Important-2）：入队前死流探活——锚点 open 但队长流
+  // 已死时跳过 8s 防抖立即回落派发；流活则防抖注入语义不变
+  // ════════════════════════════════════════════════════════════════════════
+
+  /** 锚点 + 车道 + 探活受控 runner（alive=false = 死流：无活跃回合 + steer 通道关） */
+  function setupProbedLane(alive: boolean): {
+    svc: RouterService;
+    exec: ReturnType<typeof vi.fn>;
+    steer: ReturnType<typeof vi.fn>;
+  } {
+    insertCycleAnchor(sessChatId, []);
+    const { runner, executeTask, steer } = mkMockRunner(alive, alive);
+    const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
+    registerLane(sessChatId, {
+      taskId: null,
+      streamSessionId: 'ss-lane-probe',
+      assignmentId: 'inst-pm',
+    });
+    return { svc, exec: executeTask, steer };
+  }
+
+  it('C2-① 死流（探活失败）→ 跳过 8s 防抖立即派发（100ms 内新回合已在途）', async () => {
+    const { svc, exec, steer } = setupProbedLane(false);
+    await svc.routeUserChat({ sessionId: sessChatId, assignmentId: 'inst-pm', body: '死流消息' });
+
+    // 行为锁：远小于 8s 防抖窗口的 100ms 内派发已发生（旧实现此时尚在等窗口）
+    await vi.advanceTimersByTimeAsync(100);
+    expect(exec).toHaveBeenCalledTimes(1);
+    const task = exec.mock.calls[0]?.[0] as TaskConfig;
+    expect(task.body).toBe('死流消息');
+    expect(task.executionSessionId).toBe(sessChatId);
+
+    // 防抖窗口未开（无定时器残留）——到期后无第二次派发、无延迟注入
+    await vi.advanceTimersByTimeAsync(INJECT_DEBOUNCE_MS);
+    expect(exec).toHaveBeenCalledTimes(1);
+    // 仅 steer 分流对死流的一次 no-op 尝试（既有死通道回退路径），非 user_note 注入
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect((steer.mock.calls[0] as unknown[]).length).toBe(3);
+  });
+
+  it('C2-② 活流（探活命中）→ 防抖语义不变：窗口内不派发，8s 到期单发 user_note 注入', async () => {
+    const { svc, exec, steer } = setupProbedLane(true);
+    await svc.routeUserChat({ sessionId: sessChatId, assignmentId: 'inst-pm', body: '活流修正' });
+
+    // 探活命中 → 照旧入队防抖：窗口过半不派发（若探活误判死流此处会立即派发）
+    await vi.advanceTimersByTimeAsync(INJECT_DEBOUNCE_MS - 1);
+    expect(exec).not.toHaveBeenCalled();
+
+    // 到期单发注入，零新回合
+    await vi.advanceTimersByTimeAsync(1);
+    expect(exec).not.toHaveBeenCalled();
+    expect(steer).toHaveBeenCalledTimes(1);
+    const [stream, body, , kind] = steer.mock.calls[0] as [string, string, unknown, string];
+    expect(stream).toBe('ss-lane-probe');
+    expect(body).toBe('活流修正');
+    expect(kind).toBe('user_note');
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// C2 Task 2：恢复等待纪律文案（getDefs 断言）——dispatch:<slug> 与 wait_chains
+// 描述互为指涉，防文案回归丢失
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('C2-③ 恢复等待纪律在工具描述中（getDefs 断言）', () => {
+  it('dispatch:<slug> 描述带恢复等待纪律（显名描述与缺省 fallback 两分支都带）', () => {
+    const defs = getDispatchToolDefs([
+      { slug: 'ui', assignmentId: 'inst-sub1', description: 'UI 专家' },
+      { slug: 'fe', assignmentId: 'inst-sub2', description: '' },
+    ]);
+    expect(defs).toHaveLength(2);
+    for (const d of defs) {
+      expect(d.description).toContain('被中途输入打断后');
+      expect(d.description).toContain('wait_chains 恢复等待');
+      expect(d.description).toContain('勿对在途工作重新 dispatch');
+    }
+    expect(defs[0]!.description).toContain('UI 专家');
+  });
+
+  it('wait_chains 描述自带同款纪律（既有文案的回归锁，缺口已闭合）', () => {
+    const defs = getOrchestrationToolDefs([
+      { slug: 'ui', assignmentId: 'inst-sub1', description: 'UI' },
+    ]);
+    const wait = defs.find((d) => d.name === 'wait_chains');
+    expect(wait).toBeDefined();
+    expect(wait!.description).toContain('恢复等待');
+    expect(wait!.description).toContain('勿对在途工作重新 dispatch');
   });
 });

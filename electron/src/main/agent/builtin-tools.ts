@@ -90,7 +90,9 @@ export function getVirtualToolDefs(skillRegistry: SkillRegistry): LLMToolDef[] {
 export function getDispatchToolDefs(subAgents: SubAgentRef[]): LLMToolDef[] {
   return subAgents.map((sub) => ({
     name: `dispatch:${sub.slug}`,
-    description: sub.description || `调度子 agent: ${sub.slug}`,
+    // C1-I2 恢复等待纪律：注入打断后优先 wait_chains 恢复既有链等待，勿对
+    // 在途工作重新 dispatch（与 wait_chains 自身描述互为指涉）
+    description: `${sub.description || `调度子 agent: ${sub.slug}`}。被中途输入打断后，若决策无需改动链，用 wait_chains 恢复等待；勿对在途工作重新 dispatch。`,
     inputSchema: {
       type: 'object',
       properties: {
