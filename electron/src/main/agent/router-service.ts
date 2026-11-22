@@ -41,6 +41,7 @@ import { getTask } from '../storage/tasks/repo';
 import { getDb } from '../storage/db';
 import { writeStreamStartFailure, pushSessionMessage, abortStreamBySessionId } from './stream-relay';
 import type { AdjudicationSignalPayload } from './tools/types';
+import type { DispatchAcceptanceEvent } from '../task/lifecycle-runs';
 import type { AgentRunner, TaskConfig } from './agent-runner';
 import type { TaskDispatcher } from '../task/dispatcher';
 import { registerLane, getLane } from './session-lane';
@@ -1190,6 +1191,73 @@ export class RouterService {
     await this.routeUserChat({
       sessionId: h.sessionId,
       assignmentId: h.pmAssignmentId,
+      body,
+      streamSessionId,
+      systemKickoff: true,
+    });
+  }
+
+  /**
+   * 待验收通知直投队长 PM（P2 验收归属，spec 2026-11-22-dispatch-scheduling §5.4）：
+   * origin='dispatch' 的 submitRun 不建用户验收卡，改经本方法唤醒队长裁决——
+   * 与 deliverAdjudicationToPm 同款两段（insertMessage 系统行 + routeUserChat
+   * systemKickoff 唤醒），差异点：
+   *   - 消息源是 lifecycle-runs.submitRun 的 dispatch-acceptance 事件（子进程
+   *     工具路径经 agent-runner 回放 / 主进程账本路径直发），不依赖链是否在途
+   *   - 链句柄优先定位队长（settle 后 done 句柄仍在保留窗内）；缺席（重启 /
+   *     容量驱逐）回退任务行：creatorUserId 'agent:' 前缀 = PM 簿记约定，
+   *     execution/source 会话即队长会话——两源都落空才 warn 放弃（Task 5
+   *     悬挂扫描兜底）
+   *   - 正文含 summary / files 摘要与 accept_task / reject_task 指引；本行
+   *     落库后 hasReceiptRow 查重命中——同链后续轮的回执自动送达让位于本
+   *     通知（信息面覆盖：PM 已持交付摘要与验收动作）
+   *   - 消费入口：模块级 setDispatchAcceptanceSink（router-bootstrap 装配）
+   */
+  async deliverAcceptanceToPm(e: DispatchAcceptanceEvent): Promise<void> {
+    const chain = dispatchRegistry.get(e.taskId);
+    const task = getTask(e.taskId);
+    // B3：taskId 经净化插值（防伪造消息结构注入 PM 上下文）
+    const chainIdText = safeTaskIdText(e.taskId);
+    const sessionId = chain?.sessionId ?? task?.executionSessionId ?? task?.sourceSessionId;
+    const pmAssignmentId =
+      chain?.pmAssignmentId ??
+      (task?.creatorUserId.startsWith('agent:') ? task.creatorUserId.slice('agent:'.length) : undefined);
+    if (!sessionId || !pmAssignmentId) {
+      logger.warn('待验收通知无法定位队长（链句柄与任务行均落空），放弃投递', {
+        taskId: e.taskId,
+      });
+      return;
+    }
+    const streamSessionId = randomUUID();
+    const roundText = e.runNo > 1 ? `第 ${e.runNo} 轮交付` : '交付验收';
+    const filesText = e.files.length > 0 ? `--- 交付文件 ---\n${e.files.join('\n')}\n` : '';
+    const body =
+      `【待验收】任务链 ${chainIdText}（${roundText}）\n` +
+      `--- 交付说明 ---\n${e.summary}\n` +
+      `${filesText}--- 结束 ---\n` +
+      `子 agent 已提交等待验收。请队长裁决：通过用 accept_task(${chainIdText})；` +
+      `打回用 reject_task(${chainIdText}, reason)（打回后可 dispatch_followup 续派返工）。`;
+    try {
+      const row = insertMessage({
+        sessionId,
+        sender: 'system', // spec §5.2：系统生成行——PM 重建时经 sender-role 映射仍为 user 轮
+        eventType: 'm.room.message',
+        body,
+        taskId: e.taskId,
+        streamSessionId,
+      });
+      // 同 deliverChainResult 契约：本行 streamSessionId 与唤醒流共享 = 回合标识
+      pushSessionMessage(row); // spec §6.4：随落库实时推送 renderer
+    } catch (err) {
+      // 行落库失败不阻断唤醒（会话历史少一行，但 PM 本轮仍能拿到交付摘要）
+      logger.warn('待验收通知注入行落库失败（继续唤醒）', {
+        taskId: e.taskId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    await this.routeUserChat({
+      sessionId,
+      assignmentId: pmAssignmentId,
       body,
       streamSessionId,
       systemKickoff: true,

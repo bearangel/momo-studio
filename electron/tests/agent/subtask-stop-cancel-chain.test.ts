@@ -319,7 +319,7 @@ describe('D3 段 1-4：cancelChain 入口（DispatchChip 停止按钮的真实 I
     expect(row!.assigneeAgentId).toBe('inst-smith');
   });
 
-  it('D4 settle 投影：task_reply completed → 行翻 completed（真实路由链）', async () => {
+  it('D4 settle 投影：task_reply completed → 行翻 submitted（真实路由链，P2 验收归属）', async () => {
     mockProviderMultiRound([
       [
         {
@@ -360,6 +360,6 @@ describe('D3 段 1-4：cancelChain 入口（DispatchChip 停止按钮的真实 I
       'agent-inst-smith',
       null,
     );
-    expect(getTask(chainId)?.status, 'settle 投影 → completed').toBe('completed');
+    expect(getTask(chainId)?.status, 'settle 投影 → submitted（P2 §5.4：验收归队长）').toBe('submitted');
   });
 });

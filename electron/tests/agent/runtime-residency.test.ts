@@ -201,7 +201,7 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
     expect(getTask(taskId)!.status).toBe('waiting_human');
   });
 
-  it('回合收尾且任务终态（submitted→completed）→ release（kill）', async () => {
+  it('回合收尾且无等待工作（dispatch 提交待验收）→ release（kill）', async () => {
     const child = mkMockChild();
     const warmPool = new WarmPool({ spawn: vi.fn().mockResolvedValue(child) });
     await warmPool.warm('inst-sub');
@@ -212,14 +212,15 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
       warmPool,
       taskEndGraceMs: 10_000,
     });
-    // dispatch 簿记行生产口径 auto_accept=1：提交即验收直达 completed
+    // dispatch 簿记行生产口径 auto_accept=1（P2 §5.4 后该旗标让位 origin 判定：
+    // 提交停 submitted 等队长 accept_task——非等待工作，照常销毁）
     const taskId = seedDispatchTask('T-done', { autoAccept: true });
 
     await executeRound(runner, taskId, 'ss-done');
     finishRound(child, 'ss-done');
 
-    // 无等待工作 → 按现状销毁
-    expect(getTask(taskId)!.status).toBe('completed');
+    // 无等待工作 → 按现状销毁（submitted 非常驻语义——验收归队长，子 agent 无责等待）
+    expect(getTask(taskId)!.status).toBe('submitted');
     expect(child.kill).toHaveBeenCalled();
     expect(warmPool.residentCount()).toBe(0);
     expect(runner.activeTaskCount()).toBe(0);

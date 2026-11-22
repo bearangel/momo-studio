@@ -144,8 +144,8 @@ export function ledgerInsertDispatch(input: DispatchLedgerInput): void {
 
 /**
  * settle 投影（v2 写路径收敛，§9.3 行3 + 消费面 ①-5）：
- *   - completed → submitRun（origin='dispatch' 行 auto_accept=1：提交即验收，
- *     直达 completed）
+ *   - completed → submitRun（P2 验收归属 spec §5.4：origin='dispatch' 提交后
+ *     停在 submitted，验收权归队长——submitRun 内投 PM【待验收】）
  *   - failed → failRun（errorMessage=body）
  *   - needs_input → 裁决分流（P2）：body 含 adjudication 载荷 → enterWaitingHuman
  *     （裁决路由，PM 投递在 router-service 侧）；否则 requestHuman（question
@@ -211,6 +211,11 @@ export function ledgerSettleDispatch(
       });
       return;
     }
+    // P2 验收归属前置幂等闸（spec 2026-11-22-dispatch-scheduling §5.4）：行已
+    // 提交待验收（submit_task 工具侧或上一条 task_reply 先行）——同 run 重复
+    // 钩子到此为止，usage 不双计（模块头「已提交 → 不写」契约的原位落实；
+    // 旧「提交即验收直达 completed」下该场景由上方终态分支吸收）
+    if (outcome === 'completed' && row.status === 'submitted') return;
     // usage 累积先行（服务函数不透传 extraPatch；非状态副作用字段独立落账——
     // 跳过分支已在上方返回，同一 run 的重复钩子不双计）
     if (usage) {
@@ -219,8 +224,6 @@ export function ledgerSettleDispatch(
       });
     }
     if (outcome === 'completed') {
-      if (row.status === 'submitted') return; // 已提交待验收（agent 工具侧先行）——幂等
-      // submitRun async 契约（无 await 点）；迟到/边界拒绝承接为 warn
       void submitRun(taskId, { summary: body?.slice(0, 200) ?? '编排链完成交付' }).catch(
         (err: unknown) => {
           logger.warn('dispatch 账本 settle 提交验收失败（不影响运行链）', {

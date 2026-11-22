@@ -146,6 +146,45 @@ export function emitRemoteIntervene(e: RemoteInterveneEvent): void {
   remoteInterveneSink?.(e);
 }
 
+// ── dispatch 验收归属投递 sink（P2 裁决协议 spec 2026-11-22-dispatch-scheduling §5.4）──
+//
+// origin='dispatch' 任务的 submitRun 不建用户验收卡——验收权归队长（PM）。
+// 本模块（任务域，runtime 子进程可达）不得反向依赖 agent 域的 RouterService，
+// 投递动作经 setter 注入（setSessionRouter 同款先例）：主进程 router-bootstrap
+// 装配时绑 deliverAcceptanceToPm；子进程内经 forwardLifecycleEvents 第四通道
+// process.send 转发，由 agent-runner 回放进主进程 sink。未装配时 no-op
+// （测试 / 提交闸兜底由 Task 5 悬挂扫描接管）。
+
+/** dispatch 验收投递事件：taskId + runNo（「第 N 轮交付」文案源）+ 交付摘要 */
+export interface DispatchAcceptanceEvent {
+  taskId: string;
+  runNo: number;
+  summary: string;
+  files: string[];
+}
+
+/** dispatch 验收投递 sink 容器（router-bootstrap 装配时注册；null 注销） */
+let dispatchAcceptanceSink: ((e: DispatchAcceptanceEvent) => void) | null = null;
+
+export function setDispatchAcceptanceSink(
+  fn: ((e: DispatchAcceptanceEvent) => void) | null,
+): void {
+  dispatchAcceptanceSink = fn;
+}
+
+/** 服务侧发射端（submitRun dispatch 分支消费；导出供 agent-runner 回放子进程
+ *  转发；fire-safe——sink 抛错只记日志，绝不影响提交事务已落的权威状态） */
+export function emitDispatchAcceptance(e: DispatchAcceptanceEvent): void {
+  try {
+    dispatchAcceptanceSink?.(e);
+  } catch (err) {
+    logger.warn('dispatch 验收投递 sink 抛错（不影响提交状态）', {
+      taskId: e.taskId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
 // ── 子进程侧生命周期事件转发（2026-11-14 P1 修复）──
 //
 // agent 工具（request_human / submit_task / fail_task）在 runtime 子进程执行，
@@ -157,30 +196,36 @@ export function emitRemoteIntervene(e: RemoteInterveneEvent): void {
 // 回放进主进程自己的 sink。两端共用本处的线协议类型（一义一名）。
 
 /** lifecycle-event 转发通道（与 renderer 推送通道名有意同形；remote-intervene
- *  为 S2 第三通道——worker 干预/提交桥专用，无 renderer 直消费面） */
-export type LifecycleEventChannel = 'task:runChanged' | 'human:changed' | 'remote-intervene';
+ *  为 S2 第三通道——worker 干预/提交桥专用，无 renderer 直消费面；
+ *  dispatch-acceptance 为 P2 §5.4 第四通道——队长验收投递，主进程 router 消费） */
+export type LifecycleEventChannel =
+  | 'task:runChanged'
+  | 'human:changed'
+  | 'remote-intervene'
+  | 'dispatch-acceptance';
 
 /** child → main 生命周期事件转发消息（子进程发送 / agent-runner 消费） */
 export interface LifecycleEventMessage {
   type: 'lifecycle-event';
   channel: LifecycleEventChannel;
-  payload: TaskRunChangedEvent | HumanChangedEvent | RemoteInterveneEvent;
+  payload: TaskRunChangedEvent | HumanChangedEvent | RemoteInterveneEvent | DispatchAcceptanceEvent;
 }
 
 /**
- * 子进程侧转发装配：三 sink 注册成「经 send 回调外发」（runtime-entry 以
+ * 子进程侧转发装配：四 sink 注册成「经 send 回调外发」（runtime-entry 以
  * process.send 接线，真实 send 回调 = 生产子进程）。沿用既有 sink 容器
  * （setter 注入），主进程装配点不受影响——两侧是不同进程的模块实例。
  */
 export function forwardLifecycleEvents(
   send: (
     channel: LifecycleEventChannel,
-    payload: TaskRunChangedEvent | HumanChangedEvent | RemoteInterveneEvent,
+    payload: TaskRunChangedEvent | HumanChangedEvent | RemoteInterveneEvent | DispatchAcceptanceEvent,
   ) => void,
 ): void {
   setTaskRunChangedSink((e) => send('task:runChanged', e));
   setHumanChangedSink((e) => send('human:changed', e));
   setRemoteInterveneSink((e) => send('remote-intervene', e));
+  setDispatchAcceptanceSink((e) => send('dispatch-acceptance', e));
 }
 
 // ── 返工上限可配（P3 E1，spec §14）──
@@ -522,6 +567,12 @@ const LOCAL_ACCEPT_BY = 'user:local';
  * 验收请求 sessionId 挂任务 execution_session_id（无则 source_session_id，
  * 皆无人话拒——请求必须有可操作会话）。
  * auto_accept=1（dispatch 簿记行回填）→ 提交即验收，system:auto 答复。
+ *
+ * P2 验收归属（spec 2026-11-22-dispatch-scheduling §5.4）：origin='dispatch'
+ * → 不建用户 acceptance 卡（验收权归队长），事务外投 PM【待验收】；
+ * dispatch 簿记行的 auto_accept=1 旗标自此让位于 origin 判定（提交停在
+ * submitted 等队长 accept_task / reject_task）。run 状态机不变（submitted
+ * 照落）；origin=user 路径零变化（含 auto_accept 自动验收）。
  */
 export async function submitRun(id: string, opts: DeliverableInput): Promise<void> {
   const task = getTask(id);
@@ -546,13 +597,15 @@ export async function submitRun(id: string, opts: DeliverableInput): Promise<voi
   const files = opts.files ?? [];
   const artifacts = opts.artifacts ?? [];
   const now = Date.now();
-  const acceptance = getDb().transaction((): HumanRequestRow => {
+  const isDispatch = task.origin === 'dispatch';
+  const acceptance = getDb().transaction((): HumanRequestRow | null => {
     updateRun(active.id, {
       status: 'submitted',
       deliverableJson: JSON.stringify({ summary: opts.summary, files, artifacts }),
       outcome: 'agent_submitted',
     });
     projectTaskStatus(id, 'submitted', { submittedAt: now });
+    if (isDispatch) return null; // 队长不是 human——不占用户请求面（spec §5.4）
     return insertHumanRequest({
       sessionId,
       taskId: id,
@@ -570,7 +623,9 @@ export async function submitRun(id: string, opts: DeliverableInput): Promise<voi
     });
   })();
   emitRunChanged(id, active.id, 'submitted');
-  emitHumanChanged({ sessionId, requestId: acceptance.id, kind: 'inserted' });
+  if (acceptance) {
+    emitHumanChanged({ sessionId, requestId: acceptance.id, kind: 'inserted' });
+  }
   // S2：delegation-bound 任务时主进程桥据此外发 task.report submitted（先于
   // auto_accept 收口——子进程异步转发下桥侧读到的是终态，判定见桥内幂等守卫）
   emitRemoteIntervene({
@@ -580,6 +635,16 @@ export async function submitRun(id: string, opts: DeliverableInput): Promise<voi
     deliverable: { summary: opts.summary, files, artifacts },
   });
 
+  if (isDispatch) {
+    // 投 PM【待验收】（fire-safe——emit 内部吞错；sink 未装配 no-op）
+    emitDispatchAcceptance({
+      taskId: id,
+      runNo: active.runNo,
+      summary: opts.summary,
+      files,
+    });
+    return;
+  }
   if (task.autoAccept) {
     completeAcceptance(id, 'system:auto');
   }

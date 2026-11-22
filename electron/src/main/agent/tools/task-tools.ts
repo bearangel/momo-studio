@@ -40,7 +40,13 @@ import {
 import { isTerminal } from '../../storage/tasks/state-machine';
 import { getActiveRun, listRuns } from '../../storage/tasks/runs-repo';
 import type { HumanRequestRow } from '../../storage/tasks/human-requests-repo';
-import { failRun, requestHuman, submitRun } from '../../task/lifecycle-runs';
+import {
+  acceptTask,
+  failRun,
+  rejectTask,
+  requestHuman,
+  submitRun,
+} from '../../task/lifecycle-runs';
 import { insertTaskWithRelations } from '../../task/relations';
 import { listMessagesBySession, type MessageRow } from '../../storage/messages/repo';
 import {
@@ -720,11 +726,11 @@ const NO_ASSIGNMENT_WARNING =
   '2) 告知用户在看板手动处理本条死任务（取消或编辑指派）。';
 
 /**
- * 任务工具模块（v2 B10 + 任务生命周期 v2 Task 14 + P2 裁决协议 Task 1）：注册
- * 12 个工具 read_task / read_task_history / read_task_progress /
+ * 任务工具模块（v2 B10 + 任务生命周期 v2 Task 14 + P2 裁决协议 Task 1/4）：注册
+ * 14 个工具 read_task / read_task_history / read_task_progress /
  *   list_delegation_targets / create_task / request_human / request_adjudication /
- *   submit_task / complete_task（submit 别名）/ fail_task / list_tasks /
- *   list_task_groups。
+ *   submit_task / complete_task（submit 别名）/ fail_task / accept_task /
+ *   reject_task / list_tasks / list_task_groups。
  *
  * 结果通过 JSON.stringify 回给 LLM（message 数据天然是结构化的，JSON 表达最清晰）。
  */
@@ -745,6 +751,8 @@ const TASK_CATALOG_META: Record<string, ToolMeta> = {
   submit_task: { displayName: '提交验收', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
   complete_task: { displayName: '完成任务', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
   fail_task: { displayName: '标记失败', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
+  accept_task: { displayName: '验收通过', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
+  reject_task: { displayName: '验收打回', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
 };
 
 export class TaskTools implements ToolModule {
@@ -1041,6 +1049,34 @@ export class TaskTools implements ToolModule {
         },
       },
       {
+        name: 'accept_task',
+        description:
+          '验收通过（队长/任务发起方专用）：对已提交待验收（submitted）的任务执行验收，run 与任务落终态 completed。子 agent 收到【待验收】通知后由队长调用——执行 agent 自己没有完成权限（submit_task 只提交不完成）。任务未提交或已在终态会被人话拒绝。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            taskId: { type: 'string', description: '任务 ID（【待验收】通知内嵌的链 ID）' },
+          },
+          required: ['taskId'],
+        },
+      },
+      {
+        name: 'reject_task',
+        description:
+          '验收打回（队长/任务发起方专用）：对已提交待验收（submitted）的任务带理由打回——run 落 rejected，任务回 assigned 等待返工（dispatch 链任务可用 dispatch_followup 携打回理由续派）。理由必填且会转达给执行方。与 accept_task 同为验收裁决动作，执行 agent 不可用。',
+        inputSchema: {
+          type: 'object',
+          properties: {
+            taskId: { type: 'string', description: '任务 ID（【待验收】通知内嵌的链 ID）' },
+            reason: {
+              type: 'string',
+              description: '打回理由（必填——写清哪里不合格、期望的修正方向）',
+            },
+          },
+          required: ['taskId', 'reason'],
+        },
+      },
+      {
         name: 'list_tasks',
         description:
           '按过滤条件列任务（默认收窄到当前工作空间——workspaceId 由上下文自动注入；args 中的 workspaceId 会被忽略以防跨 ws 信息泄漏）。可选过滤：status / assigneeAgentId / orderBy / limit。',
@@ -1110,6 +1146,8 @@ export class TaskTools implements ToolModule {
       name === 'submit_task' ||
       name === 'complete_task' ||
       name === 'fail_task' ||
+      name === 'accept_task' ||
+      name === 'reject_task' ||
       name === 'list_tasks' ||
       name === 'list_task_groups' ||
       name === 'list_workgroups'
@@ -1297,6 +1335,20 @@ export class TaskTools implements ToolModule {
           status: 'failed',
           errorMessage: reason,
         });
+      }
+      case 'accept_task': {
+        // P2 验收归属（spec §5.4）：验收裁决动作走 lifecycle 既有验收服务
+        // （与 human.ipc acceptance answer 路径同一函数）——写路径收敛单点
+        const taskId = parseStringArg(args.taskId, 'taskId');
+        await acceptTask(taskId);
+        return JSON.stringify({ ok: true, taskId, status: 'completed' });
+      }
+      case 'reject_task': {
+        const taskId = parseStringArg(args.taskId, 'taskId');
+        const reason = parseStringArg(args.reason, 'reason');
+        // 打回走既有 rework 模型：run rejected + 任务回 assigned 排队返工
+        await rejectTask(taskId, reason);
+        return JSON.stringify({ ok: true, taskId, status: 'assigned', rejectReason: reason });
       }
       case 'list_tasks': {
         const opts: ListTasksOptions = {

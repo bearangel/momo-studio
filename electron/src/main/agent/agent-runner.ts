@@ -26,7 +26,7 @@ import { logger } from '../logger';
 import { getDb } from '../storage/db';
 import { getTask, updateTask, type TaskRow } from '../storage/tasks/repo';
 import { isTerminal } from '../storage/tasks/state-machine';
-import { submitRun, failRun, cancelActiveRun, interruptRunForRestart, emitRunChanged, emitHumanChanged, emitRemoteIntervene, type TaskRunChangedEvent, type HumanChangedEvent, type DeliverableInput, type LifecycleEventMessage } from '../task/lifecycle-runs';
+import { submitRun, failRun, cancelActiveRun, interruptRunForRestart, emitRunChanged, emitHumanChanged, emitRemoteIntervene, emitDispatchAcceptance, type TaskRunChangedEvent, type HumanChangedEvent, type DeliverableInput, type DispatchAcceptanceEvent, type LifecycleEventMessage } from '../task/lifecycle-runs';
 import type { HumanRequestRow } from '../storage/tasks/human-requests-repo';
 import { finalizeStreamOnCrash, pushSessionMessage, handleStreamChunk } from './stream-relay';
 import { insertMessage } from '../storage/messages/repo';
@@ -254,6 +254,25 @@ function dispatchLifecycleEvent(msg: unknown): boolean {
       ) {
         emitRemoteIntervene({ kind: 'run_submitted', taskId: e.taskId, runNo: e.runNo, deliverable: e.deliverable as DeliverableInput });
       }
+    }
+    return true;
+  }
+  if (m.channel === 'dispatch-acceptance') {
+    // P2 §5.4 第四通道：子进程侧 submit_task 工具的 dispatch 提交事件——
+    // 回放进主进程 sink（router-bootstrap 绑 deliverAcceptanceToPm 投队长）。
+    // 轻校验同前三通道（畸形载荷丢弃不抛）
+    const e = m.payload as DispatchAcceptanceEvent | null | undefined;
+    if (
+      typeof e === 'object' && e !== null &&
+      typeof e.taskId === 'string' && typeof e.runNo === 'number' &&
+      typeof e.summary === 'string' && Array.isArray(e.files)
+    ) {
+      emitDispatchAcceptance({
+        taskId: e.taskId,
+        runNo: e.runNo,
+        summary: e.summary,
+        files: e.files.every((f) => typeof f === 'string') ? e.files : [],
+      });
     }
     return true;
   }
@@ -772,6 +791,14 @@ export class AgentRunner {
       // task-end 只负责清配额续跑计数（成功/失败均为非配额结局，幂等 no-op），
       // 不做任何状态改写
       if (row.origin === 'dispatch') resetQuotaRetryCount(taskId);
+      return;
+    }
+    // P2 验收归属（spec 2026-11-22-dispatch-scheduling §5.4）：dispatch 行已
+    // 提交待验收（task_reply 链路或 submit_task 工具侧先行落 submitted）——
+    // 迟到 task-end 是同 run 重复钩子：只清配额计数，不双计 usage、不重试
+    // submitRun（旧「提交即验收直达 completed」下此场景由上方终态分支吸收）
+    if (row.origin === 'dispatch' && row.status === 'submitted') {
+      resetQuotaRetryCount(taskId);
       return;
     }
     // K7-2：用户已主动暂停（先转 paused 再 abort 流）——中断信号到达时

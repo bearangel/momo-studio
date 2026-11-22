@@ -19,7 +19,8 @@
 # defaultTools 70 → 72。
 #
 # 2026-11-22 P2 调度线性化：+request_adjudication 裁决请求（dispatch 子任务
-# 中对队长的裁决通道，spec 2026-11-22-dispatch-scheduling §5.2）——defaultTools 72 → 73。
+# 中对队长的裁决通道，spec 2026-11-22-dispatch-scheduling §5.2）；Task 4 验收
+# 归属再 +accept_task / reject_task（队长侧验收裁决，§5.4）——defaultTools 65。
 #
 # 2026-11-02 内置资源极简化：本文件成为唯一内置预置。defaultSkills 已移除
 # （doc-coauthoring / humanize-writing / verification-before-done 随 20 个内置 skill
@@ -118,6 +119,10 @@ spec:
       ref: complete_task
     - kind: builtin
       ref: fail_task
+    - kind: builtin
+      ref: accept_task
+    - kind: builtin
+      ref: reject_task
     - kind: builtin
       ref: list_tasks
     - kind: builtin

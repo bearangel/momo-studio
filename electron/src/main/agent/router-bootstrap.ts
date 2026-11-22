@@ -31,6 +31,7 @@ import { setSessionRouter, flushPendingDispatches } from '../im/session-service'
 import { setFinalListener } from './stream-relay';
 import { onLeaderFinal } from '../im/session-naming';
 import { ensureMemberRuntime } from './start-chain';
+import { setDispatchAcceptanceSink } from '../task/lifecycle-runs';
 import { logger } from '../logger';
 import type { AgentRunner } from './agent-runner';
 
@@ -89,6 +90,17 @@ export async function ensureRouterService(
   setTaskUserActionHandler((taskId, action) =>
     currentRouterService?.settleChainForTaskUserAction(taskId, action),
   );
+  // P2 验收归属（spec 2026-11-22-dispatch-scheduling §5.4）：origin='dispatch'
+  // 的 submitRun 不建用户验收卡——事件 sink 绑到待验收直投（子进程工具路径经
+  // agent-runner 回放 / 主进程账本路径直发，两路都汇入此 sink）
+  setDispatchAcceptanceSink((e) => {
+    void currentRouterService?.deliverAcceptanceToPm(e).catch((err: unknown) => {
+      logger.warn('待验收通知投递失败（提交状态不受影响）', {
+        taskId: e.taskId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+  });
   logger.info('RouterService lazy 启动', { runnerCount: runners.size });
 }
 
@@ -114,6 +126,7 @@ export function destroyRouterService(): void {
   setRunnerIdleHandler(null);
   setAgentStopHandler(null);
   setTaskUserActionHandler(null);
+  setDispatchAcceptanceSink(null);
   currentRouterService.stop();
   currentRouterService = null;
   logger.info('RouterService 已销毁');

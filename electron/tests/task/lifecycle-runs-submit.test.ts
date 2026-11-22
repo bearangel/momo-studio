@@ -36,6 +36,7 @@ import {
   submitRun,
   acceptTask,
   rejectTask,
+  setDispatchAcceptanceSink,
 } from '../../src/main/task/lifecycle-runs';
 
 const tmpRoot = path.join(
@@ -304,14 +305,13 @@ describe('5) 打回后重跑', () => {
   });
 });
 
-describe('6) auto_accept 自动验收', () => {
-  it('origin=dispatch 回填行 submit 即 completed，system:auto 答复，无 pending 残留', async () => {
-    const taskId = seedAssignedTask({ origin: 'dispatch' });
-    // insertTask 不写 v2 生命周期列（auto_accept 由迁移 082 / dispatch 回填落库）——
-    // 测试沿生产等价路径 updateTask 回填
+describe('6) auto_accept 自动验收 × dispatch 验收归属', () => {
+  it('origin=user + auto_accept（循环任务口径）→ submit 即 completed，system:auto 答复，无 pending 残留', async () => {
+    const taskId = seedAssignedTask();
+    // origin 缺省 'user'；auto_accept 由 D8 策略（acceptancePolicy=auto）落库
     updateTask(taskId, { autoAccept: true });
 
-    await seedSubmitted(taskId, '编排产物回填');
+    await seedSubmitted(taskId, '循环巡检完成');
 
     const task = getTask(taskId)!;
     expect(task.status).toBe('completed');
@@ -322,6 +322,26 @@ describe('6) auto_accept 自动验收', () => {
     expect(req.status).toBe('answered');
     expect(req.answeredByNodeId).toBe('system:auto');
     expect(pendingAcceptance(taskId)).toBeUndefined(); // 无 pending 残留
+  });
+
+  it('origin=dispatch（P2 §5.4）→ auto_accept 旗标让位：不建用户卡 + 不自动验收 + 投递事件外发', async () => {
+    const taskId = seedAssignedTask({ origin: 'dispatch' });
+    updateTask(taskId, { autoAccept: true });
+    const fired: Array<{ taskId: string; runNo: number; summary: string }> = [];
+    setDispatchAcceptanceSink((e) => fired.push(e));
+
+    await seedSubmitted(taskId, '编排产物回填');
+
+    // 提交停在 submitted——验收权归队长（accept_task / reject_task）
+    expect(getTask(taskId)!.status).toBe('submitted');
+    expect(listRuns(taskId)[0]!.status).toBe('submitted');
+    // 队长不是 human：无 acceptance 用户卡
+    expect(listByTask(taskId)).toHaveLength(0);
+    // 投递事件外发（router-bootstrap 绑 deliverAcceptanceToPm 消费）
+    expect(fired).toEqual([
+      { taskId, runNo: 1, summary: '编排产物回填', files: [] },
+    ]);
+    setDispatchAcceptanceSink(null);
   });
 });
 

@@ -82,10 +82,9 @@ describe('迁移 086 task_runs.outcome', () => {
     expect(new Set(all).size).toBe(8);
   });
 
-  it('086 注册为最新迁移（末位哨兵自 085 测试移入，070→080→082→083→084→085 先例）', () => {
+  it('086 注册在迁移链中（末位哨兵随 087 落地移交其测试，070→080→082→083→084→085 先例）', () => {
     const versions = loadMigrations().map((m) => m.version);
     expect(versions).toContain(86);
-    expect(versions[versions.length - 1]).toBe(86);
     // 版本唯一性（重复注册会让 runner 静默跳过第二条，属契约破坏）
     expect(new Set(versions).size).toBe(versions.length);
   });

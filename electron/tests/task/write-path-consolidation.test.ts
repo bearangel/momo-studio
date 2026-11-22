@@ -42,6 +42,7 @@ vi.mock('electron', () => ({
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { getTask } from '../../src/main/storage/tasks/repo';
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
+import { listByTask } from '../../src/main/storage/tasks/human-requests-repo';
 import {
   ledgerInsertDispatch,
   ledgerSettleDispatch,
@@ -204,7 +205,7 @@ describe('task:transition 白名单收窄（§9.3 行9）', () => {
 });
 
 describe('dispatch ledger settle completed → 提交验收单点', () => {
-  it('origin=dispatch 行 auto_accept：settle completed → submitted 瞬态 → 直达 completed', () => {
+  it('origin=dispatch（P2 §5.4）：settle completed → submitted（验收归队长），不建用户验收卡', () => {
     ledgerInsertDispatch({
       taskId: 'wp-chain-1',
       body: '写收敛锁用例',
@@ -212,12 +213,15 @@ describe('dispatch ledger settle completed → 提交验收单点', () => {
       subAssignmentId: 'inst-sub',
       sessionId,
     });
-    expect(getTask('wp-chain-1')!.autoAccept, 'dispatch 簿记行生而 auto_accept（spec §6.9）').toBe(true);
+    expect(getTask('wp-chain-1')!.autoAccept, 'dispatch 簿记行生而 auto_accept（spec §6.9；P2 §5.4 后该旗标让位 origin 判定）').toBe(true);
 
     ledgerSettleDispatch('wp-chain-1', 'completed', '交付完成');
 
-    expect(getTask('wp-chain-1')!.status).toBe('completed');
-    expect(getActiveRun('wp-chain-1')).toBeNull(); // accepted 是 run 终态
+    // 提交仍走 submitRun 单点——dispatch 分流：停 submitted 等队长 accept_task
+    expect(getTask('wp-chain-1')!.status).toBe('submitted');
+    expect(getActiveRun('wp-chain-1')!.status).toBe('submitted');
+    // 队长不是 human——无 acceptance 用户卡（PM 投递由 sink 承接，见 acceptance-routing.test）
+    expect(listByTask('wp-chain-1')).toHaveLength(0);
   });
 });
 

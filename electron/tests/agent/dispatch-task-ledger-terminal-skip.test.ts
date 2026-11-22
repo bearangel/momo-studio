@@ -19,7 +19,7 @@ import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { getTask, insertTask, updateTask, transitionTaskStatus } from '../../src/main/storage/tasks/repo';
 import { insertSession } from '../../src/main/storage/sessions/repo';
 import { ledgerCancelDispatch, ledgerFailDispatch, ledgerSettleDispatch } from '../../src/main/agent/dispatch-task-ledger';
-import { startRun } from '../../src/main/task/lifecycle-runs';
+import { acceptTask, startRun } from '../../src/main/task/lifecycle-runs';
 import { listByTask } from '../../src/main/storage/tasks/human-requests-repo';
 import { logger } from '../../src/main/logger';
 
@@ -68,14 +68,15 @@ function seedDispatchTask(id: string): void {
 }
 
 /**
- * v2 生产等价链（Task 15 后 ledgerInsertDispatch 的 spawn 形态）：行 + run #1 +
- * auto_accept——推到 completed 走 settle completed（提交即验收）。
+ * v2 生产等价链（P2 验收归属后形态）：行 + run #1 + settle completed 落
+ * submitted + 队长 acceptTask 收口——推到 completed 走完整两段式。
  */
 function seedCompletedDispatchTask(id: string): void {
   seedDispatchTask(id);
   startRun(id, { trigger: 'initial', executionSessionId: sessionId });
   updateTask(id, { autoAccept: true });
   ledgerSettleDispatch(id, 'completed', '交付');
+  void acceptTask(id);
 }
 
 beforeEach(() => {
@@ -126,13 +127,15 @@ describe('ledgerSettleDispatch 非法转换预检（迟到钩子不覆盖权威�
     expect(warnSpy).not.toHaveBeenCalled();
   });
 
-  it('正常转换不受预检影响：in_progress + completed settle → 提交即验收落 completed', () => {
+  it('正常转换不受预检影响：in_progress + completed settle → 提交待验收（P2 验收归属）', () => {
     seedDispatchTask('tk-normal');
     startRun('tk-normal', { trigger: 'initial', executionSessionId: sessionId });
     updateTask('tk-normal', { autoAccept: true });
 
     expect(() => ledgerSettleDispatch('tk-normal', 'completed', 'ok')).not.toThrow();
-    expect(getTask('tk-normal')?.status).toBe('completed');
+    // P2 spec §5.4：dispatch 提交不建用户卡、不停 completed——等队长 accept_task
+    expect(getTask('tk-normal')?.status).toBe('submitted');
+    expect(listByTask('tk-normal')).toHaveLength(0);
     expect(warnSpy).not.toHaveBeenCalled();
   });
 

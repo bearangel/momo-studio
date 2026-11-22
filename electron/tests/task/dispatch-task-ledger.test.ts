@@ -20,6 +20,7 @@ import {
   ledgerFailDispatch,
   reconcileDispatchTasksAtBoot,
 } from '../../src/main/agent/dispatch-task-ledger';
+import { acceptTask } from '../../src/main/task/lifecycle-runs';
 
 const tmpRoot = path.join(
   os.tmpdir(),
@@ -94,8 +95,9 @@ describe('D4 dispatch-task-ledger（registry → tasks 单向投影）', () => {
 
   it('followup 链复用：终态行权威复位回 in_progress + 新 run（禁 DELETE——迁移 555 触发器会把挂链消息 task_id 置 NULL 断链）', () => {
     ledgerInsertDispatch(CHAIN);
-    // v2 语义（Task 15）：settle completed = 提交即验收（dispatch 行 auto_accept）
+    // P2 §5.4：settle completed 停 submitted——队长验收后落终态，followup 从终态复位
     ledgerSettleDispatch(CHAIN.taskId, 'completed');
+    void acceptTask(CHAIN.taskId);
     expect(getTask(CHAIN.taskId)!.status).toBe('completed');
     // 下一轮派发（同链 id）——行 id 稳定不动（触发器零触发）
     ledgerInsertDispatch({ ...CHAIN, body: '第二轮任务' });
@@ -115,7 +117,7 @@ describe('D4 dispatch-task-ledger（registry → tasks 单向投影）', () => {
     expect(row.archivedAt).toBeNull();
   });
 
-  it('settle 三态映射：completed→提交即验收 completed / failed→failed+errorMessage / needs_input→waiting_human+question 请求', () => {
+  it('settle 三态映射：completed→submitted（P2 验收归属） / failed→failed+errorMessage / needs_input→waiting_human+question 请求', () => {
     ledgerInsertDispatch(CHAIN);
     ledgerSettleDispatch(CHAIN.taskId, 'failed', '连接中断：terminated');
     let row = getTask(CHAIN.taskId)!;
@@ -133,7 +135,7 @@ describe('D4 dispatch-task-ledger（registry → tasks 单向投影）', () => {
     ledgerInsertDispatch(CHAIN);
     ledgerSettleDispatch(CHAIN.taskId, 'completed');
     row = getTask(CHAIN.taskId)!;
-    expect(row.status, 'dispatch 行 auto_accept——提交即验收直达 completed').toBe('completed');
+    expect(row.status, 'P2 §5.4：dispatch 提交停 submitted——验收权归队长（accept_task）').toBe('submitted');
   });
 
   it('cancel 投影 → cancelled', () => {

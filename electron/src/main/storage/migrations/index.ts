@@ -59,6 +59,7 @@ import * as migration081 from './081_task_lifecycle_v2';
 import * as migration084 from './084_recurrence_chain_root';
 import { migration085 } from './085_momo_git_tools_removal';
 import * as migration086 from './086_task_runs_outcome';
+import { migration087 } from './087_momo_acceptance_tools';
 import * as migration082 from './082_task_lifecycle_backfill';
 import { migration083 } from './083_momo_lifecycle_v2_tools';
 
@@ -1283,6 +1284,14 @@ ALTER TABLE agent_definitions ADD COLUMN thinking_json TEXT;
     // 086_task_runs_outcome.ts。
     version: migration086.version,
     sql: migration086.up,
+  },
+  {
+    // Momo 默认工具全集 62 → 65（P2 调度线性化，spec
+    // 2026-11-22-dispatch-scheduling §5.2/§5.4）：+= request_adjudication
+    // （Task 1 漏配迁移一并补齐）/ accept_task / reject_task 三工具整列替换。
+    // SQL 住在独立模块 087_momo_acceptance_tools.ts。
+    version: migration087.version,
+    sql: migration087.sql,
   },
 ];
 
