@@ -263,6 +263,11 @@ describe('fail_task', () => {
     const updated = await readTask(t.id);
     expect(updated?.status).toBe('failed');
     expect(updated?.errorMessage).toBe('LLM 超时');
+    // agent 声明失败——run 落 outcome=agent_reported_failure（spec §8，终审 I1）
+    const run = getDb()
+      .prepare('SELECT outcome FROM task_runs WHERE task_id=? ORDER BY run_no DESC LIMIT 1')
+      .get(t.id) as { outcome: string | null };
+    expect(run.outcome).toBe('agent_reported_failure');
   });
 });
 

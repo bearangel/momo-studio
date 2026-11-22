@@ -216,7 +216,7 @@ describe('runtime-registry spawn 闭包（握手期 exit 的 TDZ 回归锁）', 
     // 修复前：onExit 闭包解引用 TDZ 的 runtime → ReferenceError 向 emit 冒泡（红）
     expect(exitAll).not.toThrow();
     await tick();
-    exitAll(); // 补漏：并发填充可能在本 tick 才 fork 出第二个
+    exitAll(); // 补漏：K=1（spec §4.2 保险丝）填充仅一个子进程，但 fork 可能落在本 tick 才发生
 
     await warmP;
     // 握手期退出的子进程绝不入池

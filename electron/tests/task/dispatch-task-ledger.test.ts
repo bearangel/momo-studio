@@ -150,6 +150,15 @@ describe('D4 dispatch-task-ledger（registry → tasks 单向投影）', () => {
     expect(row.errorMessage).toContain('心跳超时判死');
   });
 
+  it('settle failed：run 落 outcome=agent_reported_failure（spec §8 agent 声明类结局接线，终审 I1）', () => {
+    ledgerInsertDispatch(CHAIN);
+    ledgerSettleDispatch(CHAIN.taskId, 'failed', '连接中断：terminated');
+    const run = getDb()
+      .prepare('SELECT outcome FROM task_runs WHERE task_id=? ORDER BY run_no DESC LIMIT 1')
+      .get(CHAIN.taskId) as { outcome: string | null };
+    expect(run.outcome).toBe('agent_reported_failure');
+  });
+
   it('启动对账（§4.4 新语义）：in_progress 保持可续派、waiting_human 不动，用户任务不动', () => {
     const db = getDb();
     ledgerInsertDispatch(CHAIN); // in_progress

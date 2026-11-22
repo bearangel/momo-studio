@@ -229,7 +229,8 @@ export function ledgerSettleDispatch(
       return;
     }
     if (outcome === 'failed') {
-      failRun(taskId, body?.slice(0, 200) ?? '编排链失败');
+      // 子 agent task_end 失败回执——agent 声明类结局（spec §8）
+      failRun(taskId, body?.slice(0, 200) ?? '编排链失败', 'agent_reported_failure');
       return;
     }
     // needs_input → requestHuman（question）；run waiting_human 由 requestHuman

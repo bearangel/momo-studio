@@ -484,7 +484,8 @@ export async function completeTask(
  * 任务 failed（errorMessage=reason）；失败释放执行槽位，立即触发放行评估。
  */
 export async function failTask(taskId: string, reason: string): Promise<void> {
-  failRun(taskId, reason);
+  // agent 声明类失败结局（spec 2026-11-22-dispatch-scheduling §8）
+  failRun(taskId, reason, 'agent_reported_failure');
   notifyExecutor();
 }
 

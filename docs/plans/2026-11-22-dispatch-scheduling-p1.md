@@ -20,11 +20,12 @@
 - 每步验证：`npx pnpm@9.0.0 typecheck`（根目录，双 workspace）在每 Task 收尾跑一次
 - 涉及任务写路径的改动必须经 `lifecycle-runs`（唯一写者纪律，spec 2026-11-13 §9.3）
 
-## 实施裁定（对 spec 的三处落地细化）
+## 实施裁定（对 spec 的四处落地细化）
 
 1. **常驻上限从「排队」降级为「退化」**：第 5 个并发等待 agent 不排队，直接失去常驻（kill-after-round，链照常推进，followup 走冷启动 + history_prefix）。内存保证不变，消灭 slot 等待队列的复杂度。spec §4.2 的「排队」表述按本裁定执行。
 2. **outcome 枚举合并**：`interrupted_by_restart` 与「运行时 exit(0) 回合边界中断」合并为单一 `interrupted`（reason 文本区分场景）——两者对消费者（徽标/泳道）语义相同：可续派的非终态中断。
 3. **ledger assignee 检查点**（Task 6 Step 0）：常驻判定查询依赖 `tasks.assignee_agent_id`。`ledgerInsertDispatch` 现只确认入参有 `subAssignmentId`；若 INSERT 未落该列，补上（同 Task 内修 + 测试锁）。
+4. **队长常驻缓期至 P2**（2026-11-22，spec §4.1 实施裁定 4）：P2 裁决协议本就重塑 PM 唤醒流；P1 交付子 agent 侧常驻，PM 回合冷启动（200-500ms / Windows ~11s）无正确性损害。
 
 ## Review Focus
 
