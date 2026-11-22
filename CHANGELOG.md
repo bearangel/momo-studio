@@ -6,6 +6,19 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 调度线性化 P1（dispatch 判死收敛 / 常驻 runtime / 结局分层）
+
+依据 spec `docs/specs/2026-11-22-dispatch-scheduling-linearization-design.md`，实施计划 `.superpowers/sdd/2026-11-22-dispatch-scheduling-p1/`（9 任务，S00971840 实证取证驱动）。
+
+### 调度线性化 P1（止血）
+- runtime 任务期常驻（per-agent waiting 判定 + WarmPool resident 表 + 15min 子进程自杀兜底）
+- 判死收敛：exit(0) 不再误判任务失败；failed 仅 infra 四类（crash/heartbeat/handshake/provider）
+- task_runs.outcome 八值结局分层（迁移 086）；budget_exhausted 独立结局
+- 启动对账新语义：重启中断可续派（里程碑提示队长 followup），waiting/paused 原样保留
+- 依据：docs/specs/2026-11-22-dispatch-scheduling-linearization-design.md（S00971840 实证）
+
+- **第一回归锁**：`electron/tests/integration/dispatch-race-regression.test.ts`——S00971840 18:02:47-18:03:23 竞态双侧重放（红绿对照：基线 1403866a 上 tasks.status='failed'、run 无 outcome、无中断里程碑、答复 'stale'）；配套迁移 086 末位哨兵自 085 测试移交
+
 ## [未发布] — git 工具域退役（bash 全量放行）
 
 - **git 工具组下线 + bash 放开 git 操作**：git 专用工具组（repos/status/diff/log/show/add/commit/branch/checkout/stash 共 10 工具）整体退役——工具面只覆盖安全子集（reset/revert/push/merge 等永远补不全），通用操作不应被特定工具组封顶；git 全量操作改经 bash（黑名单移除 `git commit` 拦截条目，命令级审计兜底）。**GitPolicy 整体退役**（commit 校验器 / gitPolicy IPC / preload 桥 / GitPolicySettings 组件 / types 类型，随 11-09 设置面板下线彻底收官；`git_policies` 表保留不读写）。存量配置残留 `git_*` ref 由 capability-merger 静默丢弃（零迁移）；builtin Momo 行 default_tools 按处方追加迁移 **085**（72 → 62 项）；`general-assistant.yaml` 去 10 个 git ref。git 仓发现（discoverRepos）与工作区 init 保留（变更账本多仓基线 / workspace 初始化在用）。未来 git 最佳实践走 skill / GitHub MCP 形态（marketplace），本次纯减法。
