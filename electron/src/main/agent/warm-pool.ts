@@ -139,14 +139,25 @@ export class WarmPool {
   async acquire(agentId: string): Promise<WarmRuntime> {
     const resident = this.residents.get(agentId);
     if (resident) {
-      // 常驻复用：刷新空闲计时；不 replenish（常驻本身已消除本 agent 的 spawn 延迟）
-      clearTimeout(resident.timer);
-      resident.timer = setTimeout(() => {
+      if (!isChildAlive(resident.runtime.child)) {
+        // 死亡常驻（exit 事件投递窗口竞态——evict 尚未跑到）：丢弃条目，
+        // 落到池/冷启动路径，与池路径「绝不外发死亡子进程」不变量对齐
+        clearTimeout(resident.timer);
         this.residents.delete(agentId);
-        this.release(resident.runtime);
-      }, this.residentIdleMs);
-      resident.timer.unref?.();
-      return resident.runtime;
+        logger.warn('WarmPool 丢弃已死亡的常驻 runtime（acquire 健康检查）', {
+          agentId,
+          pid: resident.runtime.child.pid,
+        });
+      } else {
+        // 常驻复用（终审 C1）：只解除空闲计时，**不重新武装**——计时器的唯一
+        // 武装点是 releaseResident。回合借出期间无刷新点，重武装会让活跃回合
+        // >10min 时被父侧 SIGTERM 误杀（runtime-entry 无 SIGTERM handler →
+        // handleChildExit(null) → infra_crash 判死），重新制造本 spec 要消灭的
+        // 假失败。「借出后永不归还」的泄漏由 destroyAll/evict 兜底（已在案）。
+        // 不 replenish：常驻本身已消除本 agent 的 spawn 延迟
+        clearTimeout(resident.timer);
+        return resident.runtime;
+      }
     }
     const pool = this.pools.get(agentId) ?? [];
     while (pool.length > 0) {
@@ -200,6 +211,14 @@ export class WarmPool {
       this.release(runtime);
       logger.info('常驻上限已满，runtime 降级销毁', { agentId, cap: RESIDENT_CAP });
       return;
+    }
+    // 同 agentId 已有条目（换 runtime 覆盖归还场景）：先清旧计时器再入表，
+    // 防旧计时器悬挂到点后误杀新条目（终审 T5a）——Map.set 只覆盖条目引用，
+    // 不清理旧 timer
+    const existing = this.residents.get(agentId);
+    if (existing) {
+      clearTimeout(existing.timer);
+      this.residents.delete(agentId);
     }
     this.evict(agentId, runtime.child); // 防重复入池
     const timer = setTimeout(() => {
