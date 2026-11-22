@@ -7,17 +7,27 @@
 // v2.0 A 子系统：不再在列表底部追加 activeRoomStreams（旧 v1.4 逻辑）。
 // 每条 message 是否流式由 MessageBubble 内部按 message.id 查 stream.store 判断——
 // streaming 时 MessageBubble 渲染 AgentStreamBubble，否则渲染静态消息。
-import { useEffect, useRef } from 'react';
-import { MessageSquare } from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ChevronRight, MessageSquare } from 'lucide-react';
 import { useSessionStore } from '../../stores/session.store';
 import { useStreamStore } from '../../stores/stream.store';
+import { useTaskStore } from '../../stores/task.store';
+import { useLaneStore } from '../../stores/lane.store';
 import { useBotNameMap } from '../../lib/useBotNames';
 import { MessageBubble } from './MessageBubble';
+import { LaneBlock } from './LaneBlock';
+import { TaskChip } from './TaskChip';
 import { EmptyState } from '../ui/EmptyState';
 import { MessageFlashStyle } from '../common/MessageFlash';
-import { isTopLevelMessage } from '../../lib/locate-message';
+import { isTopLevelMessage, isLaneMilestoneRow } from '../../lib/locate-message';
 import { isTurnAnchor } from '../../lib/sender';
 import { PendingDispatchBubble } from './PendingDispatchBubble';
+import type { ImMessage, TaskRow } from '../../ipc/types';
+
+/** 顶层时间线行：普通消息 或 泳道块（链首条消息时序位置） */
+type TimelineRow =
+  | { kind: 'message'; message: ImMessage }
+  | { kind: 'lane'; taskId: string; task: TaskRow; messages: ImMessage[] };
 
 export function MessageList() {
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
@@ -48,6 +58,83 @@ export function MessageList() {
   const pendingScrollRestore = useRef<number | null>(null);
   // 上一次渲染时列表末条消息 id——用于识别「自己发送的消息刚追加」
   const prevLastMsgIdRef = useRef<string | null>(null);
+
+  // ── P3 任务泳道分组（spec 2026-11-22-dispatch-scheduling-linearization §6.2）──
+  // 链集合 = 消息行 taskId 命中 task store origin='dispatch' 簿记行（簿记行
+  // id 即链 id——两 ID 空间经此对账；origin='user' 的 kickoff T-xxx 不归泳道）。
+  const dispatchTasks = useTaskStore((s) => s.tasks);
+  const dispatchTaskById = useMemo(() => {
+    const map = new Map<string, TaskRow>();
+    for (const t of dispatchTasks) {
+      if (t.origin === 'dispatch') map.set(t.id, t);
+    }
+    return map;
+  }, [dispatchTasks]);
+  const laneStatusByTask = useLaneStore((s) => s.laneStatusByTask);
+  const [expandedLanes, setExpandedLanes] = useState<ReadonlySet<string>>(() => new Set());
+
+  const toggleLane = (taskId: string) => {
+    setExpandedLanes((prev) => {
+      const next = new Set(prev);
+      if (next.has(taskId)) next.delete(taskId);
+      else next.add(taskId);
+      return next;
+    });
+  };
+
+  /** 里程碑链入口 chip：展开对应泳道并滚动到位（双 rAF 等 React 提交 DOM） */
+  const enterLane = (taskId: string) => {
+    setExpandedLanes((prev) => (prev.has(taskId) ? prev : new Set(prev).add(taskId)));
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        document
+          .getElementById(`lane-${taskId}`)
+          ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }),
+    );
+  };
+
+  /**
+   * 顶层时间线行构造（单次线性扫描）：
+   *   - 链内过程行（回执行/子 agent 行/followup 行）归泳道，每条链在首条
+   *     链内行的时序位置渲染一个 LaneBlock
+   *   - 里程碑行（isLaneMilestoneRow）保持顶层（渲染时带链入口 chip）
+   *   - 其余行按 isTopLevelMessage 单源口径平铺（dispatch/task_reply/嵌套/
+   *     分段照旧过滤；无 taskId 旧行/系统行兼容不回填）
+   */
+  const rows = useMemo<TimelineRow[]>(() => {
+    const chainRows = new Map<string, ImMessage[]>();
+    for (const m of messages ?? []) {
+      if (m.taskId !== null && !isLaneMilestoneRow(m) && dispatchTaskById.has(m.taskId)) {
+        const list = chainRows.get(m.taskId);
+        if (list !== undefined) list.push(m);
+        else chainRows.set(m.taskId, [m]);
+      }
+    }
+    const isDispatchChain = (id: string) => dispatchTaskById.has(id);
+    const emitted = new Set<string>();
+    const out: TimelineRow[] = [];
+    for (const m of messages ?? []) {
+      if (m.taskId !== null && isDispatchChain(m.taskId)) {
+        if (isLaneMilestoneRow(m)) {
+          out.push({ kind: 'message', message: m });
+          continue;
+        }
+        if (!emitted.has(m.taskId)) {
+          emitted.add(m.taskId);
+          out.push({
+            kind: 'lane',
+            taskId: m.taskId,
+            task: dispatchTaskById.get(m.taskId)!,
+            messages: chainRows.get(m.taskId) ?? [],
+          });
+        }
+        continue;
+      }
+      if (isTopLevelMessage(m, isDispatchChain)) out.push({ kind: 'message', message: m });
+    }
+    return out;
+  }, [messages, dispatchTaskById]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -154,9 +241,7 @@ export function MessageList() {
   // 实时/切回/重启三路全部丢失。父消息是唯一显示主体（end 时 body 已是
   // 全部 text_delta 聚合，内容无损）。
   // G2 spec §4.2 单源：顶层渲染口径统一消费 isTopLevelMessage（与定位链路
-  // 同源），消除此处原内联副本与定位口径的微差（真值判断 vs !== null）
-  const visibleMessages = (messages ?? []).filter(isTopLevelMessage);
-
+  // 同源）；P3 泳道在其上叠加链分组（rows 构造见组件上半部）。
   return (
     <div ref={scrollRef} onScroll={handleScroll} className="flex-1 overflow-y-auto overflow-x-hidden py-4">
       {activeSessionId && loadingOlder && (
@@ -168,17 +253,43 @@ export function MessageList() {
       {/* 消息锚点归一（G2 spec §4.2）：全部顶层可见行由包装 div 提供 `msg-<id>` 锚点
           （owner 静态气泡此前无锚点）；闪烁 keyframes 常驻挂载，供定位视觉共用 */}
       <MessageFlashStyle />
-      {/* 2026-11-22 P3：【进度分段】折叠分组已退役（lane-status 实时通道取代）——
-          存量分段行（sender='system'）随 system 行平铺走 MessageBubble */}
-      {visibleMessages.map((message) => (
-        <div key={message.id} id={`msg-${message.id}`}>
-          <MessageBubble
-            message={message}
-            isSelf={message.sender === currentUserId}
-            senderName={botNameByUserId.get(message.sender)}
-          />
-        </div>
-      ))}
+      {rows.map((row) => {
+        if (row.kind === 'lane') {
+          return (
+            <LaneBlock
+              key={`lane-${row.taskId}`}
+              taskId={row.taskId}
+              task={row.task}
+              messages={row.messages}
+              status={laneStatusByTask.get(row.taskId)}
+              expanded={expandedLanes.has(row.taskId)}
+              onToggle={() => toggleLane(row.taskId)}
+              botNameByUserId={botNameByUserId}
+            />
+          );
+        }
+        const message = row.message;
+        const milestoneTask =
+          message.taskId !== null && isLaneMilestoneRow(message)
+            ? dispatchTaskById.get(message.taskId)
+            : undefined;
+        return (
+          <div key={message.id} id={`msg-${message.id}`}>
+            {/* 里程碑行链入口（P3 spec §6.2）：chip 点击展开对应泳道并滚动到位 */}
+            {milestoneTask !== undefined && (
+              <div className="mb-0.5 flex items-center justify-center gap-1" title="展开任务泳道">
+                <TaskChip task={milestoneTask} onClick={enterLane} />
+                <ChevronRight size={11} strokeWidth={1.75} aria-hidden className="text-tertiary" />
+              </div>
+            )}
+            <MessageBubble
+              message={message}
+              isSelf={message.sender === currentUserId}
+              senderName={botNameByUserId.get(message.sender)}
+            />
+          </div>
+        );
+      })}
       {/* 启动期排队占位（spec 2026-11-13）：位于消息流末尾，就绪后由真实流式回复接管 */}
       {activeSessionId && pendingDispatch && <PendingDispatchBubble state={pendingDispatch} />}
     </div>

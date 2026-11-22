@@ -2,7 +2,7 @@
 // 任务状态统一映射（v2.1 设计系统）：终结 TaskChip/TaskCard/DispatchChip/ToolCallChip
 // 四份重复调色板。样式类与 Badge tone 完全同源，禁止在此文件外另造状态色。
 import { BADGE_TONE_CLASSES, type BadgeTone } from '../components/ui/Badge';
-import type { TaskStatus } from '../ipc/types';
+import type { LanePhase, TaskRow, TaskStatus } from '../ipc/types';
 
 // 派生自 ipc TaskStatus（types.d.ts），消除双声明漂移——禁止改回本地字面量联合
 export type TaskStatusKey = TaskStatus;
@@ -114,3 +114,77 @@ export const BLOCKED_STYLE: TaskStatusStyle = {
   tone: 'warning',
   className: `inline-flex h-5 items-center gap-1 rounded px-2 text-xs font-medium ${BADGE_TONE_CLASSES.warning}`,
 };
+
+// ────────────────────────────────────────────────────────────────────────────
+// P3 任务泳道 phase（spec 2026-11-22-dispatch-scheduling-linearization §6.3）：
+// LanePhase → 徽标文案/tone。消费方：LaneBlock 头部状态行。
+
+const LANE_PHASE_LABEL: Record<LanePhase, string> = {
+  active: '执行中',
+  standby: '暂停',
+  waiting_leader: '等待裁决',
+  waiting_human: '等待答复',
+  queued: '排队',
+  terminal: '终态',
+};
+
+// 等待系（waiting_*）统一琥珀、活跃 accent、暂停 violet（与 STATUS_TONE 的
+// UX 波 2 重映射同语义）；queued 取 neutral（对齐 dispatchStatusStyle 排队）
+const LANE_PHASE_TONE: Record<LanePhase, BadgeTone> = {
+  active: 'accent',
+  standby: 'violet',
+  waiting_leader: 'warning',
+  waiting_human: 'warning',
+  queued: 'neutral',
+  terminal: 'neutral',
+};
+
+export function lanePhaseStyle(phase: LanePhase): TaskStatusStyle {
+  const tone = LANE_PHASE_TONE[phase];
+  return {
+    label: LANE_PHASE_LABEL[phase],
+    tone,
+    className: `inline-flex h-5 items-center rounded px-2 text-xs font-medium ${BADGE_TONE_CLASSES[tone]}`,
+  };
+}
+
+/** tasks 行状态 → 泳道 phase（无 live 推送时的历史态推导单源） */
+const STATUS_TO_LANE_PHASE: Record<TaskStatus, LanePhase> = {
+  draft: 'queued',
+  pending: 'queued',
+  assigned: 'queued',
+  session_queued: 'queued',
+  in_progress: 'active',
+  waiting_human: 'waiting_human',
+  // 两段式验收：submitted 的验收权归队长（live 推送同口径映射 waiting_leader）
+  submitted: 'waiting_leader',
+  paused: 'standby',
+  completed: 'terminal',
+  cancelled: 'terminal',
+  failed: 'terminal',
+};
+
+const TERMINAL_LANE_PHASES: ReadonlySet<LanePhase> = new Set(['terminal']);
+
+/**
+ * 泳道 phase 三源合成（权威度从高到低；task 只读 status——结构最小面）：
+ *   1. task store 现值为终态 → terminal——accepted/rejected 终局翻转不经
+ *      lane-status 推送（无生产挂点），live 值可能停在 waiting_leader 陈旧态
+ *   2. live 推送（onLaneStatus，不落库只覆盖在途链）
+ *   3. task 行状态推导（切会话/重启后的历史态）
+ * task 与 live 双缺（链簿记行被归档 + 无推送）→ queued 兜底显示。
+ */
+export function deriveLanePhase(
+  task: Pick<TaskRow, 'status'> | undefined,
+  live: LaneStatusLike | undefined,
+): LanePhase {
+  const fromStatus = task !== undefined ? STATUS_TO_LANE_PHASE[task.status] : undefined;
+  if (fromStatus !== undefined && TERMINAL_LANE_PHASES.has(fromStatus)) return fromStatus;
+  if (live !== undefined) return live.phase;
+  return fromStatus ?? 'queued';
+}
+
+/** deriveLanePhase 的 live 载荷最小面（LaneStatus 子集，便于测试与复用） */
+export interface LaneStatusLike {
+  phase: LanePhase;
+}

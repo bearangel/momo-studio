@@ -4,12 +4,12 @@
 // 的 m.room.message 不应作为顶层独立消息渲染（已嵌套到 PM 气泡的 dispatch chip 内）。
 // 用 vi.mock 把 MessageBubble 替换为暴露 eventType/body 的桩，store 用 selector 透传桩。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
-import type { ImMessage } from '../../ipc/types';
+import { render, screen, fireEvent } from '@testing-library/react';
+import type { ImMessage, LaneStatus, TaskRow } from '../../ipc/types';
 
 // vi.hoisted 保证 store 状态在 vi.mock 工厂注册前完成初始化（工厂内只定义函数，
 // 实际 state 访问延迟到 render 期，但 hoisted 可规避 TS「used before declaration」告警）。
-const { sessionState } = vi.hoisted(() => ({
+const { sessionState, taskState, laneState } = vi.hoisted(() => ({
   sessionState: {
     activeSessionId: 'sess-room',
     messagesBySession: new Map<string, ImMessage[]>(),
@@ -20,10 +20,19 @@ const { sessionState } = vi.hoisted(() => ({
     // 启动期排队占位（2026-11-13）：MessageList 新增 selector，缺字段会让组件崩
     pendingDispatchBySession: new Map<string, unknown>(),
   },
+  // P3 泳道分组依赖：task store（链集合对账）+ lane store（实时状态）
+  taskState: { tasks: [] as TaskRow[] },
+  laneState: { laneStatusByTask: new Map<string, LaneStatus>() },
 }));
 
 vi.mock('../../stores/session.store', () => ({
   useSessionStore: (selector: (s: typeof sessionState) => unknown) => selector(sessionState),
+}));
+vi.mock('../../stores/task.store', () => ({
+  useTaskStore: (selector: (s: typeof taskState) => unknown) => selector(taskState),
+}));
+vi.mock('../../stores/lane.store', () => ({
+  useLaneStore: (selector: (s: typeof laneState) => unknown) => selector(laneState),
 }));
 vi.mock('../../stores/stream.store', () => ({
   // mock 形状对齐真实 zustand store 接口：selector 访问 + subscribe（v2.2 起
@@ -88,6 +97,9 @@ function renderWith(messages: ImMessage[]): void {
 beforeEach(() => {
   // jsdom 未实现 Element.scrollTo，MessageList 的滚动 useEffect 依赖它
   window.HTMLElement.prototype.scrollTo = () => {};
+  // 泳道依赖态复位（防跨用例残留：上一用例注入的链任务/实时状态泄漏）
+  taskState.tasks = [];
+  laneState.laneStatusByTask = new Map();
 });
 
 describe('MessageList v1.4 过滤', () => {
@@ -192,7 +204,6 @@ describe('MessageList v1.4 过滤', () => {
 // 契约：用户在上方浏览历史（isNearBottom=false）时，自己发送的消息追加
 // （末尾 sender='owner' 且 id 新增）→ 无条件贴底并恢复跟随；追加的是
 // agent 消息则维持原策略（不打断浏览）。
-import { fireEvent } from '@testing-library/react';
 import type { RenderResult } from '@testing-library/react';
 
 /** 渲染并返回 rerender（供消息追加场景） */
@@ -346,3 +357,152 @@ describe('MessageList 存量进度分段行平铺兼容（P3 退役后）', () =
   });
 });
 
+
+// ────────────────────────────────────────────────────────────────────────────
+// P3 泳道分组（spec 2026-11-22-dispatch-scheduling-linearization §6.2）：
+// 里程碑留顶层（带链入口 chip）、回执行/子 agent 行归泳道、无 taskId 平铺。
+describe('MessageList 泳道分组', () => {
+  /** origin='dispatch' 簿记行（链 id = task id，两 ID 空间对账口径） */
+  function makeDispatchTask(id: string, title: string): TaskRow {
+    return {
+      id,
+      workspaceId: 'ws-1',
+      title,
+      description: '',
+      status: 'in_progress',
+      sourceSessionId: 'sess-room',
+      sourceMessageId: null,
+      creatorUserId: 'agent:pm',
+      executionSessionId: null,
+      assigneeAgentId: null,
+      targetTeamId: null,
+      targetSessionId: null,
+      recurrenceParentId: null,
+      recurrenceChainRoot: null,
+      priority: 0,
+      scheduledAt: null,
+      recurrenceRule: null,
+      deadlineAt: null,
+      queuePosition: null,
+      runtimeInstanceId: null,
+      estimatedTokens: null,
+      actualTokens: null,
+      toolCallsUsed: 0,
+      errorMessage: null,
+      sourceNodeId: null,
+      createdAt: 0,
+      updatedAt: 0,
+      startedAt: null,
+      completedAt: null,
+      currentRunId: null,
+      submittedAt: null,
+      acceptedAt: null,
+      delegationRole: null,
+      autoAccept: false,
+      groupId: null,
+      pinnedAt: null,
+      archivedAt: null,
+      routing: { mode: 'local' },
+      delegationId: null,
+      origin: 'dispatch',
+      parentTaskId: null,
+    };
+  }
+
+  const RECEIPT_BODY = '【dispatch 回执自动送达】任务链 T-chain-1（第 1 轮）已完成（工具调用 3 次）。';
+
+  function renderLaneScene(messages: ImMessage[], tasks: TaskRow[]): void {
+    taskState.tasks = tasks;
+    sessionState.messagesBySession = new Map([['sess-room', messages]]);
+    render(<MessageList />);
+  }
+
+  it('回执行 + 子 agent 行归泳道：默认折叠不占顶层，LaneBlock 在链首行时序位置', () => {
+    renderLaneScene(
+      [
+        makeMsg({ id: 'u1', sender: 'owner', body: '帮我委派实现登录页' }),
+        makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-chain-1', parentStreamSessionId: 's-pm', body: '子 agent 中间产出' }),
+        makeMsg({ id: 'rc-1', sender: 'system', taskId: 'T-chain-1', body: RECEIPT_BODY }),
+        makeMsg({ id: 'u2', sender: 'owner', body: '后续追问' }),
+      ],
+      [makeDispatchTask('T-chain-1', '实现登录页')],
+    );
+    // 顶层只剩 2 条用户消息；回执行/子 agent 行不独立渲染
+    expect(screen.getAllByTestId('bubble')).toHaveLength(2);
+    expect(screen.queryByText(RECEIPT_BODY)).not.toBeInTheDocument();
+    expect(screen.queryByText('子 agent 中间产出')).not.toBeInTheDocument();
+    // 泳道块渲染在链首行位置（u1 与 u2 之间），头部含短标题
+    const lane = screen.getByTestId('lane-T-chain-1');
+    expect(lane).toBeInTheDocument();
+    expect(lane.textContent).toContain('实现登录页');
+    // 默认折叠：链内行不渲染
+    expect(screen.queryByTestId('lane-body')).not.toBeInTheDocument();
+  });
+
+  it('展开泳道 → 链内行渲染（chevron 交互）', () => {
+    renderLaneScene(
+      [
+        makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-chain-1', parentStreamSessionId: 's-pm', body: '子 agent 中间产出' }),
+        makeMsg({ id: 'rc-1', sender: 'system', taskId: 'T-chain-1', body: RECEIPT_BODY }),
+      ],
+      [makeDispatchTask('T-chain-1', '实现登录页')],
+    );
+    expect(screen.queryByText(RECEIPT_BODY)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('lane-toggle'));
+    expect(screen.getByTestId('lane-body')).toBeInTheDocument();
+    expect(screen.getByText('子 agent 中间产出')).toBeInTheDocument();
+    expect(screen.getByText(RECEIPT_BODY)).toBeInTheDocument();
+    // 链内行锚点在展开态可用
+    expect(document.getElementById('msg-rc-1')).not.toBeNull();
+  });
+
+  it('里程碑行（需裁决/待验收/任务链中断）保持顶层 + 链入口 chip；点击展开对应泳道', () => {
+    // jsdom 未实现 scrollIntoView——enterLane 的双 rAF 滚动需桩
+    window.HTMLElement.prototype.scrollIntoView = () => {};
+    renderLaneScene(
+      [
+        makeMsg({ id: 'adj-1', sender: 'system', taskId: 'T-chain-1', body: '【需裁决】任务链 T-chain-1（第 1 轮）：样式取舍' }),
+        makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-chain-1', parentStreamSessionId: 's-pm', body: '子 agent 产出' }),
+        makeMsg({ id: 'acc-1', sender: 'system', taskId: 'T-chain-1', body: '【待验收】任务链 T-chain-1（交付验收）' }),
+      ],
+      [makeDispatchTask('T-chain-1', '实现登录页')],
+    );
+    // 两条里程碑均为顶层可见行（不被链吞掉）
+    expect(screen.getByText(/【需裁决】/)).toBeInTheDocument();
+    expect(screen.getByText(/【待验收】/)).toBeInTheDocument();
+    // 泳道块仍在（链首条过程行位置）
+    expect(screen.getByTestId('lane-T-chain-1')).toBeInTheDocument();
+    // 链入口 chip：TaskChip 渲染两条（两条里程碑各一），点击第一条展开泳道
+    const chips = screen.getAllByTitle('实现登录页');
+    expect(chips.length).toBeGreaterThanOrEqual(2);
+    fireEvent.click(chips[0]!);
+    expect(screen.getByTestId('lane-body')).toBeInTheDocument();
+    expect(screen.getByText('子 agent 产出')).toBeInTheDocument();
+  });
+
+  it('无 taskId 系统行 / taskId 未命中 dispatch 链 → 平铺兼容（不归泳道）', () => {
+    renderLaneScene(
+      [
+        makeMsg({ id: 'legacy-1', sender: 'system', body: '【进度分段】子任务 阶段一 进行中（存量旧行）' }),
+        makeMsg({ id: 'rc-unknown', sender: 'system', taskId: 'T-gone', body: '【dispatch 回执自动送达】任务链 T-gone（链簿记行不在 store——归档/500 窗口外）' }),
+        makeMsg({ id: 'kick-1', sender: 'owner', taskId: 'T-user-1', body: '任务板 kickoff 行（origin=user 不归泳道）' }),
+      ],
+      [makeDispatchTask('T-chain-1', '实现登录页')], // 现行链但消息流无其行
+    );
+    expect(screen.getAllByTestId('bubble')).toHaveLength(3);
+    expect(screen.queryByTestId(/lane-.*/)).not.toBeInTheDocument();
+  });
+
+  it('lane-status 实时值渲染进泳道头部（phase 徽标 + 计数）', () => {
+    laneState.laneStatusByTask = new Map<string, LaneStatus>([
+      ['T-chain-1', { sessionId: 'sess-room', taskId: 'T-chain-1', toolCalls: 8, fileChanges: 3, phase: 'waiting_human', updatedAt: Date.now() - 5_000 }],
+    ]);
+    renderLaneScene(
+      [makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-chain-1', parentStreamSessionId: 's-pm', body: '子 agent 产出' })],
+      [makeDispatchTask('T-chain-1', '实现登录页')],
+    );
+    expect(screen.getByTestId('lane-phase').textContent).toBe('等待答复');
+    expect(screen.getByTestId('lane-counts').textContent).toContain('8');
+    expect(screen.getByTestId('lane-counts').textContent).toContain('3');
+  });
+});

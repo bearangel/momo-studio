@@ -24,11 +24,52 @@ export type LocateResult = 'located' | 'entered' | 'message-missing';
 const MAX_LOAD_OLDER_BATCHES = 50;
 
 /** MessageList 顶层渲染口径（v1.4 嵌套过滤的单一真相源） */
-export function isTopLevelMessage(msg: ImMessage): boolean {
+export type DispatchChainPredicate = (taskId: string) => boolean;
+
+/**
+ * 泳道里程碑 body 前缀（spec 2026-11-22-dispatch-scheduling-linearization §6.2）：
+ * 需队长/用户决策或知晓的节点行——保持顶层渲染并带链入口 chip。
+ * 生产端：deliverAdjudicationToPm（需裁决）/ deliverAcceptanceToPm（待验收）/
+ * agent-runner·dispatch-task-ledger·run-orphan-sweeper（任务链中断）。
+ */
+const LANE_MILESTONE_PREFIXES = ['【需裁决】', '【待验收】', '【任务链中断】'] as const;
+
+/**
+ * 泳道过程行 body 前缀：链内例行过程记录，归泳道 body（不占顶层）。
+ * 当前生产端唯一形态 = deliverChainResult 的回执行；裁决超时催办、用户兜底
+ * 提醒等面向用户可见性的系统行**不在**此列（保持顶层，防折叠态丢可见性）。
+ */
+const LANE_PROCESS_PREFIX = '【dispatch 回执自动送达】';
+
+/** 泳道里程碑行判定（body 前缀类，sender 必须 system）——保持顶层 */
+export function isLaneMilestoneRow(msg: ImMessage): boolean {
+  return msg.sender === 'system' && LANE_MILESTONE_PREFIXES.some((p) => msg.body.startsWith(p));
+}
+
+/**
+ * 顶层口径（P3 泳道调整，spec §6.2）：
+ *   - 子 agent 行（parentStreamSessionId）维持非顶层（归泳道 body）
+ *   - 里程碑行（isLaneMilestoneRow 前缀类）保持顶层——决策入口不折叠
+ *   - 过程行（回执行前缀）且 taskId 命中 dispatch 链 → 非顶层（归泳道 body）；
+ *     两 ID 空间口径：消息行 taskId 与 task store 对账（origin='dispatch' 簿记行
+ *     id 即链 id），origin='user' 任务行（kickoff T-xxx）与未命中行不归泳道
+ *   - isDispatchChain 缺席（定位链路等无 task store 语境）＝历史行为，零漂移
+ */
+export function isTopLevelMessage(msg: ImMessage, isDispatchChain?: DispatchChainPredicate): boolean {
   if (msg.eventType === 'io.momo-studio.dispatch') return false;
   if (msg.eventType === 'io.momo-studio.task_reply') return false;
   if (msg.parentStreamSessionId !== null) return false;
   if (msg.segmentOf !== null) return false;
+  if (msg.sender === 'system' && msg.taskId !== null) {
+    if (isLaneMilestoneRow(msg)) return true;
+    if (
+      isDispatchChain !== undefined &&
+      msg.body.startsWith(LANE_PROCESS_PREFIX) &&
+      isDispatchChain(msg.taskId)
+    ) {
+      return false;
+    }
+  }
   return true;
 }
 

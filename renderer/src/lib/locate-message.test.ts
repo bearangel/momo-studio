@@ -6,7 +6,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { useSessionStore } from '../stores/session.store';
 import { useUiStore } from '../stores/ui.store';
-import { locateMessage, locateTaskExecution, isTopLevelMessage } from './locate-message';
+import { locateMessage, locateTaskExecution, isTopLevelMessage, isLaneMilestoneRow } from './locate-message';
 import type { ImMessage } from '../ipc/types';
 
 function makeMsg(overrides: Partial<ImMessage> = {}): ImMessage {
@@ -280,8 +280,63 @@ describe('isTopLevelMessage', () => {
   });
 
   // spec §5.3-1：system 行（dispatch 回执）是顶层可见行——MessageList 过滤
-  // 口径不得把系统事件卡滤掉（与 SystemEventCard 接线的契约锁）
-  it('system 行放行顶层渲染（spec §5.3 契约锁）', () => {
+  // 口径不得把系统事件卡滤掉（与 SystemEventCard 接线的契约锁）。
+  // P3 泳道后该锁收窄为「无链判定语境」：谓词缺席（定位链路）时回执行仍顶层，
+  // MessageList 渲染语境经谓词归组（见下组用例）。
+  it('system 行放行顶层渲染（spec §5.3 契约锁——无谓词语境）', () => {
     expect(isTopLevelMessage(makeMsg({ sender: 'system', parentStreamSessionId: null, segmentOf: null, eventType: 'm.room.message' }))).toBe(true);
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// P3 泳道顶层口径（spec 2026-11-22-dispatch-scheduling-linearization §6.2）：
+// 过程行（回执行前缀 + taskId 命中 dispatch 链）→ 非顶层；里程碑行保持顶层。
+describe('isTopLevelMessage 泳道口径', () => {
+  const receiptBody = '【dispatch 回执自动送达】任务链 T-1（第 1 轮）已完成（工具调用 3 次）。';
+  const isChain = (id: string) => id === 'T-chain-1';
+
+  it('回执行（system + taskId 命中链）+ 谓词 → 非顶层（归泳道）', () => {
+    expect(
+      isTopLevelMessage(
+        makeMsg({ sender: 'system', taskId: 'T-chain-1', body: receiptBody }),
+        isChain,
+      ),
+    ).toBe(false);
+  });
+
+  it('回执行 taskId 未命中链（origin=user / 存量归档）→ 维持顶层平铺（兼容）', () => {
+    expect(
+      isTopLevelMessage(
+        makeMsg({ sender: 'system', taskId: 'T-user-9', body: receiptBody }),
+        isChain,
+      ),
+    ).toBe(true);
+  });
+
+  it('非 system 行带 taskId（kickoff T-xxx）不受谓词影响 → 顶层（locateTaskExecution 锚点契约）', () => {
+    expect(
+      isTopLevelMessage(makeMsg({ sender: 'owner', taskId: 'T-chain-1', body: '开工' }), isChain),
+    ).toBe(true);
+  });
+
+  it('里程碑行（三种前缀）无视谓词 → 顶层', () => {
+    for (const prefix of ['【需裁决】', '【待验收】', '【任务链中断】']) {
+      expect(
+        isTopLevelMessage(
+          makeMsg({ sender: 'system', taskId: 'T-chain-1', body: `${prefix}任务链 T-chain-1 ……` }),
+          isChain,
+        ),
+      ).toBe(true);
+    }
+  });
+
+  it('isLaneMilestoneRow：sender=system + 三前缀命中；agent 行/其他前缀不命中', () => {
+    expect(isLaneMilestoneRow(makeMsg({ sender: 'system', body: '【需裁决】x' }))).toBe(true);
+    expect(isLaneMilestoneRow(makeMsg({ sender: 'system', body: '【待验收】x' }))).toBe(true);
+    expect(isLaneMilestoneRow(makeMsg({ sender: 'system', body: '【任务链中断】x' }))).toBe(true);
+    expect(isLaneMilestoneRow(makeMsg({ sender: 'agent-a', body: '【需裁决】x' }))).toBe(false);
+    expect(isLaneMilestoneRow(makeMsg({ sender: 'system', body: '【dispatch 回执自动送达】x' }))).toBe(false);
+    // 裁决超时催办带「·超时提醒」后缀，非里程碑前缀精确匹配（保持顶层的过程行外类）
+    expect(isLaneMilestoneRow(makeMsg({ sender: 'system', body: '【需裁决·超时提醒】x' }))).toBe(false);
   });
 });

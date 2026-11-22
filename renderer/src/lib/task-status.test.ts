@@ -93,3 +93,55 @@ describe('dispatchStatusStyle', () => {
   });
 });
 
+
+// ────────────────────────────────────────────────────────────────────────────
+// P3 泳道 phase（spec 2026-11-22-dispatch-scheduling-linearization §6.3）：
+// lanePhaseStyle 文案/tone 映射 + deriveLanePhase 三源合成权威度。
+import type { TaskRow } from '../ipc/types';
+import { lanePhaseStyle, deriveLanePhase } from './task-status';
+
+function mkTask(status: TaskStatus): Pick<TaskRow, 'status'> {
+  return { status };
+}
+
+describe('lanePhaseStyle（P3 泳道徽标）', () => {
+  it('六 phase 文案映射：active=执行中/waiting_leader=等待裁决/waiting_human=等待答复/standby=暂停/queued=排队/terminal=终态', () => {
+    expect(lanePhaseStyle('active').label).toBe('执行中');
+    expect(lanePhaseStyle('waiting_leader').label).toBe('等待裁决');
+    expect(lanePhaseStyle('waiting_human').label).toBe('等待答复');
+    expect(lanePhaseStyle('standby').label).toBe('暂停');
+    expect(lanePhaseStyle('queued').label).toBe('排队');
+    expect(lanePhaseStyle('terminal').label).toBe('终态');
+  });
+
+  it('tone 与 Badge 类同源：等待系琥珀、活跃 accent、暂停 violet、排队 neutral', () => {
+    expect(lanePhaseStyle('waiting_leader').className).toContain('bg-status-warning-tint');
+    expect(lanePhaseStyle('waiting_human').tone).toBe('warning');
+    expect(lanePhaseStyle('active').className).toContain('bg-surface-active');
+    expect(lanePhaseStyle('standby').className).toContain('bg-status-violet-tint');
+    expect(lanePhaseStyle('queued').tone).toBe('neutral');
+  });
+});
+
+describe('deriveLanePhase（三源合成权威度）', () => {
+  it('task 现值终态 > live 推送——终局翻转无 lane-status 挂点，live 可能陈旧', () => {
+    expect(deriveLanePhase(mkTask('completed'), { phase: 'waiting_leader' })).toBe('terminal');
+    expect(deriveLanePhase(mkTask('failed'), { phase: 'active' })).toBe('terminal');
+  });
+
+  it('非终态 task：live 推送优先（在途链实时 phase）', () => {
+    expect(deriveLanePhase(mkTask('in_progress'), { phase: 'waiting_human' })).toBe('waiting_human');
+  });
+
+  it('无 live：按 task 状态推导（submitted→waiting_leader 验收权归队长口径）', () => {
+    expect(deriveLanePhase(mkTask('in_progress'), undefined)).toBe('active');
+    expect(deriveLanePhase(mkTask('submitted'), undefined)).toBe('waiting_leader');
+    expect(deriveLanePhase(mkTask('paused'), undefined)).toBe('standby');
+    expect(deriveLanePhase(mkTask('assigned'), undefined)).toBe('queued');
+    expect(deriveLanePhase(mkTask('waiting_human'), undefined)).toBe('waiting_human');
+  });
+
+  it('task 与 live 双缺 → queued 兜底', () => {
+    expect(deriveLanePhase(undefined, undefined)).toBe('queued');
+  });
+});

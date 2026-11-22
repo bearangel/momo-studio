@@ -16,6 +16,7 @@ import { useEffect, useState, useCallback } from 'react';
 import { useWorkspaceStore, subscribeWorkspaceListChanged } from './stores/workspace.store';
 import { useEditorStore } from './stores/editor.store';
 import { subscribeSessionChannels, useSessionStore } from './stores/session.store';
+import { subscribeLaneStatusChannel } from './stores/lane.store';
 import { useWriteGrantStore } from './stores/write-grant.store';
 import { useAgentOpConfirmStore } from './stores/agent-op-confirm.store';
 import { AgentOpConfirmCard } from './components/AgentOpConfirmCard';
@@ -62,6 +63,10 @@ export function App() {
   // stream.store.streams（UI 实时渲染用）。
   // 放在 App 顶层保证整个生命周期只订阅一次，避免视图切换重复注册。
   useEffect(() => subscribeSessionChannels(), []);
+
+  // 任务泳道实时状态（P3 spec §6.3）：session:onLaneStatus → lane.store
+  // （不落库，历史态由泳道头部按 task store 现值推导，live 推送只覆盖在途链）
+  useEffect(() => subscribeLaneStatusChannel(), []);
 
   // 主进程侧工作空间变更（M2.1 D3：镜像应用落地）→ 重拉列表——renderer 无感知
   // 的落库路径经推送对账（冷启动链：0-ws 态收到镜像即翻转入主壳）

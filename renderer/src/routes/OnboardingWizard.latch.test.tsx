@@ -52,6 +52,8 @@ const mockApi = {
     onListChanged: vi.fn().mockReturnValue(() => {}),
     // 启动期消息排队（2026-11-13）：session.store 订阅占位推送（缺面挂载即崩）
     onPendingDispatch: vi.fn().mockReturnValue(() => {}),
+    // P3 泳道：App 顶层 subscribeLaneStatusChannel 订阅（缺面挂载即崩）
+    onLaneStatus: vi.fn().mockReturnValue(() => {}),
   },
   system: {
     getPlatform: vi.fn().mockReturnValue('linux'),
