@@ -46,6 +46,13 @@ import type { AgentRunner, TaskConfig } from './agent-runner';
 import type { TaskDispatcher } from '../task/dispatcher';
 import { registerLane, getLane } from './session-lane';
 import { hasOpenCycle, insertCycleAnchor, appendCycleTask } from './cycle-state';
+import {
+  endCycle as runEndCycle,
+  armCycleHardTimeout,
+  disarmAllCycleHardTimers,
+  sweepOrphanCycleAnchors,
+  type CycleEndOutcome,
+} from './cycle-lifecycle';
 import { getSession } from '../storage/sessions/repo';
 import { expandMessageContext } from '../im/context-expander';
 import { resolveVisionCapability } from './spawn-helpers';
@@ -875,6 +882,8 @@ export class RouterService {
     // followup 重派沿用原链 taskId（已在锚点集合），不落新锚点也不追加。
     // 锚点建立/追加后通知 PM 子进程周期语境（其同步 dispatch 等待据此去 stage
     // 超时）。维护失败只 warn——派发链路不受影响（宁少周期不可断会话）。
+    // C1 Task 5（spec §5.4）：新锚点落库时武装周期硬超时看门狗（settings
+    // cycle_hard_timeout_min，默认 60，0=关），到点 endCycle('timeout')。
     if (roomId !== '' && content.followup_round !== true && isSessionLeader(roomId, dispatchFrom)) {
       try {
         const probe = hasOpenCycle(roomId);
@@ -884,6 +893,7 @@ export class RouterService {
           cycleNo = probe.cycleNo;
         } else {
           cycleNo = insertCycleAnchor(roomId, [taskId]);
+          armCycleHardTimeout(roomId, cycleNo, () => this.endCycle(roomId, 'timeout'));
         }
         const pmRunner = this.opts.runners.get(dispatchFrom);
         // typeof guard：测试/旧构造的结构子集 runner 无此方法（steer 同法）
@@ -1097,6 +1107,22 @@ export class RouterService {
     const stopped = abortStreamBySessionId(lane.streamSessionId);
     logger.info('abortTurn 完成', { sessionId, stoppedStream: stopped });
     return { stoppedStream: stopped };
+  }
+
+  /**
+   * 周期中止（C1 Task 5，spec §5.4，IPC cycle:end / 硬超时看门狗共用）：
+   * 结束会话当前未闭合周期——abort 周期内全部在途链（routeAbortDispatch 族
+   * 三件套）+ 队长 steer 注入 cycle_ended 标记（挂起等待部分结果语境聚合）+
+   * 子进程周期语境清广播 + 锚点 closed + 硬超时定时器取消。幂等（无未闭合
+   * 周期 no-op）。闭合同时清周期用户注入合批窗口（周期已终，缓冲消息不再注入）。
+   */
+  endCycle(sessionId: string, reason: 'user' | 'timeout'): CycleEndOutcome {
+    const out = runEndCycle(sessionId, reason, {
+      runners: this.opts.runners,
+      pushLaneStatus: (taskId) => this.maybePushLaneStatus(taskId),
+    });
+    if (out.status === 'closed') clearPendingCycleInject(sessionId);
+    return out;
   }
 
   /** 会话级急停（spec §7.5，IPC session:stopAll）：全部流 + 全链 + 待投递队列 */
@@ -1712,15 +1738,19 @@ export class RouterService {
     }
   }
 
-  /** 启动钩子：日志 + v2.9 心跳死亡清扫计时器（unref——不阻塞进程退出） */
+  /** 启动钩子：日志 + v2.9 心跳死亡清扫计时器（unref——不阻塞进程退出）。
+   * C1 Task 5：boot 孤儿周期锚点收口（崩溃遗留 open 锚点且硬超时已过 → closed，
+   * 防 hasOpenCycle 永真退化——Review Focus ③ 最后一层） */
   start(): void {
     logger.info('RouterService 已启动');
+    sweepOrphanCycleAnchors();
     this.sweepTimer = setInterval(() => this.sweepOnce(), HEARTBEAT_INTERVAL_MS);
     this.sweepTimer.unref();
   }
 
   /** 停止清扫计时器（destroyRouterService / 测试清理调用；幂等）。
-   * C1 Task 3：一并回收全部周期注入合批窗口（模块级定时器——Review Focus ④） */
+   * C1 Task 3：一并回收全部周期注入合批窗口（模块级定时器——Review Focus ④）。
+   * C1 Task 5：一并回收全部周期硬超时看门狗（模块级定时器，同批防泄漏） */
   stop(): void {
     if (this.sweepTimer) {
       clearInterval(this.sweepTimer);
@@ -1729,5 +1759,6 @@ export class RouterService {
     for (const sessionId of [...cycleInjectTimers.keys()]) {
       clearPendingCycleInject(sessionId);
     }
+    disarmAllCycleHardTimers();
   }
 }

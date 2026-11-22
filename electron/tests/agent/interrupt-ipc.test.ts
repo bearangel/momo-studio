@@ -1,13 +1,14 @@
 // electron/tests/agent/interrupt-ipc.test.ts
 //
-// 三级中断四通道 IPC 契约测试（P0-B Task B2，spec 2026-10-13 §7.2）：
-//   agent:abortTurn / session:stopAll / dispatch:cancelChain / dispatch:listInFlight
+// 三级中断 + 周期中止 IPC 契约测试（P0-B Task B2，spec 2026-10-13 §7.2；
+// cycle:end 为 C1 Task 5，spec 2026-11-22 §5.4）：
+//   agent:abortTurn / session:stopAll / dispatch:cancelChain / dispatch:listInFlight / cycle:end
 //
 // mock 收窄纪律（momo-test-rules 规则 5）：只 mock 进程边界——ipcMain.handle
 // Map 捕获（照抄 tests/journal/ipc.handlers.test.ts 形态）+ logger 打桩；
 // 被测模块 interrupt-ipc.ts 本体真实执行。deps 全为 vi.fn 桩——RouterService
 // 级联本体由 tests/agent/interrupt-cascade-e2e.test.ts 锁定，此处只锁 IPC 边界：
-//   1. 四通道注册名精确（不多不少）
+//   1. 五通道注册名精确（不多不少）
 //   2. 载荷校验抛错路径：缺 sessionId / 空串 / 非法类型 / cancelChain 双键全缺
 //      ——且非法载荷不触达 deps（错误不外溢成级联动作）
 //   3. 合法载荷 deps 透传（参数形状 + 返回值回传）
@@ -73,6 +74,13 @@ function mkDeps() {
         status: 'cancelled',
       }),
     ),
+    endCycle: vi.fn(
+      (_sessionId: string, _reason: 'user' | 'timeout'): {
+        status: string;
+        cycleNo?: number;
+        abortedChains: string[];
+      } => ({ status: 'closed', cycleNo: 1, abortedChains: [] }),
+    ),
     listInFlight: vi.fn(
       (_sessionId?: string): InFlightChainView[] => [
         {
@@ -96,15 +104,21 @@ function handler(channel: string): (...args: unknown[]) => unknown {
   return h;
 }
 
-describe('registerInterruptIpc 契约（spec §7.2 四通道）', () => {
+describe('registerInterruptIpc 契约（spec §7.2 四通道 + cycle:end）', () => {
   beforeEach(() => {
     ipcHandlers.clear();
   });
 
-  it('四通道注册名精确——不多不少', () => {
+  it('五通道注册名精确——不多不少', () => {
     registerInterruptIpc(mkDeps());
     expect([...ipcHandlers.keys()].sort()).toEqual(
-      ['agent:abortTurn', 'dispatch:cancelChain', 'dispatch:listInFlight', 'session:stopAll'].sort(),
+      [
+        'agent:abortTurn',
+        'cycle:end',
+        'dispatch:cancelChain',
+        'dispatch:listInFlight',
+        'session:stopAll',
+      ].sort(),
     );
   });
 
@@ -240,6 +254,42 @@ describe('registerInterruptIpc 契约（spec §7.2 四通道）', () => {
       expect(deps.listInFlight).not.toHaveBeenCalled();
     });
   });
+
+  describe('cycle:end（C1 Task 5，spec §5.4）', () => {
+    it('合法载荷：sessionId + reason 解包透传 deps，返回值回传', () => {
+      const deps = mkDeps();
+      registerInterruptIpc(deps);
+      expect(handler('cycle:end')(undefined, { sessionId: 'sess-1', reason: 'user' })).toEqual({
+        status: 'closed',
+        cycleNo: 1,
+        abortedChains: [],
+      });
+      expect(deps.endCycle).toHaveBeenCalledTimes(1);
+      expect(deps.endCycle).toHaveBeenCalledWith('sess-1', 'user');
+    });
+
+    it('缺 sessionId / 空串抛错且不触达 deps', () => {
+      const deps = mkDeps();
+      registerInterruptIpc(deps);
+      expect(() => handler('cycle:end')(undefined, { reason: 'user' })).toThrow('sessionId 非法');
+      expect(() => handler('cycle:end')(undefined, { sessionId: '', reason: 'user' })).toThrow(
+        'sessionId 非法',
+      );
+      expect(deps.endCycle).not.toHaveBeenCalled();
+    });
+
+    it('非法 reason 枚举抛错且不触达 deps（user / timeout 之外拒绝）', () => {
+      const deps = mkDeps();
+      registerInterruptIpc(deps);
+      expect(() => handler('cycle:end')(undefined, { sessionId: 'sess-1', reason: 'force' })).toThrow(
+        'reason 非法',
+      );
+      expect(() => handler('cycle:end')(undefined, { sessionId: 'sess-1' })).toThrow(
+        'reason 非法',
+      );
+      expect(deps.endCycle).not.toHaveBeenCalled();
+    });
+  });
 });
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -292,6 +342,7 @@ describe('dispatch:listInFlight 数据面（真 registry + 真 SQLite）', () =>
       stopAll: () => ({ stoppedStreams: 0, cancelledChains: 0 }),
       cancelChain: () => ({ status: 'not_found' }),
       listInFlight: listInFlightViews,
+      endCycle: () => ({ status: 'no_open_cycle', abortedChains: [] }),
     });
     return handler('dispatch:listInFlight');
   }

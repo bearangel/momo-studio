@@ -93,8 +93,10 @@ import {
   executeCancel,
   handleTaskReplyIpc,
   handleCycleContextIpc,
+  handleCycleClosedIpc,
   sessionCycleCtx,
   resolveCycleInject,
+  resolveCycleEnded,
   setDispatchTraceEnabled,
   getSessionDispatchScope,
 } from './dispatch-wait';
@@ -568,6 +570,10 @@ async function main(): Promise<void> {
       // AgentRunner.notifyCycleContext 下发）——会话入周期语境表 + disarm
       // 该会话已注册 pending 的 stage 计时器
       handleCycleContextIpc(msg);
+    } else if (m.type === 'cycle-closed') {
+      // C1 Task 5：主进程周期闭合通知（endCycle 经 AgentRunner.notifyCycleClosed
+      // 下发）——会话出周期语境表，后续 dispatch 恢复 stage 超时语义
+      handleCycleClosedIpc(msg);
     } else if (m.type === 'browser-op:result') {
       handleBrowserOpResult(msg);
     } else if (m.type === 'net-trust-op:result') {
@@ -1330,6 +1336,7 @@ export async function runChatLoop(
       body?: unknown;
       context?: unknown;
       injectKind?: unknown;
+      cycleEnded?: unknown;
     };
     if (m.streamSessionId !== streamSessionId) return;
     if (m.type === 'abort') {
@@ -1342,7 +1349,12 @@ export async function runChatLoop(
       // resolve 为 injected 标记（非挂起时 resolveCycleInject 空转，退化为
       // 纯排队）；随后照旧 pendingSteers 排队——下一轮 drain 是注入内容进入
       // 上下文的唯一通道（复用自然循环决策，不造轮内 mini-LLM）。
-      if (m.injectKind === 'adjudication' || m.injectKind === 'user_note') {
+      // C1 Task 5（spec §5.4）：cycleEnded 在场（周期中止标记）时挂起批改
+      // resolve 为 {"status":"cycle_ended","reason"}——回合进入聚合（部分
+      // 结果语境），不走 injected 路径。
+      if (m.cycleEnded === 'user' || m.cycleEnded === 'timeout') {
+        resolveCycleEnded(streamSessionId, m.cycleEnded);
+      } else if (m.injectKind === 'adjudication' || m.injectKind === 'user_note') {
         const snippet = m.body.length > 60 ? `${m.body.slice(0, 60)}…` : m.body;
         resolveCycleInject(
           streamSessionId,

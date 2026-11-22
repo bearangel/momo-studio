@@ -64,6 +64,12 @@ export interface GlobalSettings {
   /** v2.5：变更账本 workspace 级 blob 配额（MB，按 1024² 换算）；默认 200。 */
   journalQuotaMb?: number;
   /**
+   * 对话周期硬超时（分钟，C1 Task 5，spec 2026-11-22 §5.4）：周期锚点落库时
+   * 武装看门狗，到点 endCycle('timeout')（在途链中止 + 挂起等待 cycle_ended
+   * 回填 + 锚点闭合）；0=关闭；默认 60。
+   */
+  cycleHardTimeoutMin?: number;
+  /**
    * 文件访问配置（spec 2026-11-11）。读侧只在 kv 有行时透传（缺省 undefined，
    * 缺省语义在 file-io-settings 解析）——此处给默认值会被 updateGlobalSettings
    * 的读改写合并烤进 JSON 污染判定（sandboxNetworkPolicy 先例）。
@@ -91,6 +97,8 @@ const DEFAULT_MAX_TOOL_CALLS = -1;
 const DEFAULT_AUDIT_QUOTA_MB = 100;
 /** 变更账本 blob 配额默认值（MB）——导出供 quota 层非法值回退共用（单一事实源） */
 export const DEFAULT_JOURNAL_QUOTA_MB = 200;
+/** 对话周期硬超时默认值（分钟）——导出供 cycle-lifecycle 消费共用（单一事实源） */
+export const DEFAULT_CYCLE_HARD_TIMEOUT_MIN = 60;
 
 /** 读取全局配置；不存在或字段缺失时返回默认值 */
 export function getGlobalSettings(): GlobalSettings {
@@ -113,6 +121,7 @@ export function getGlobalSettings(): GlobalSettings {
       sandboxMode: 'strict',
       sandboxNetwork: false,
       journalQuotaMb: DEFAULT_JOURNAL_QUOTA_MB,
+      cycleHardTimeoutMin: DEFAULT_CYCLE_HARD_TIMEOUT_MIN,
     };
   }
   const parsed = JSON.parse(row.value) as Partial<GlobalSettings>;
@@ -133,6 +142,7 @@ export function getGlobalSettings(): GlobalSettings {
     sandboxToolchainDirs: parsed.sandboxToolchainDirs,
     sandboxWritePolicy: parsed.sandboxWritePolicy,
     journalQuotaMb: parsed.journalQuotaMb ?? DEFAULT_JOURNAL_QUOTA_MB,
+    cycleHardTimeoutMin: parsed.cycleHardTimeoutMin ?? DEFAULT_CYCLE_HARD_TIMEOUT_MIN,
     fileIo: parsed.fileIo,
   };
 }

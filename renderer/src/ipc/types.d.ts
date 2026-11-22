@@ -2146,6 +2146,20 @@ export interface DispatchApiSurface {
 }
 
 /**
+ * 周期中止结果（cycle:end 返回，C1 Task 5 spec 2026-11-22 §5.4）。
+ * 与主进程 agent/cycle-lifecycle.ts CycleEndOutcome 逐字段一致（跨进程独立
+ * 定义，仅结构对齐）。
+ */
+export interface CycleEndResult {
+  /** closed=本次执行闭合；no_open_cycle=幂等 no-op（无未闭合周期） */
+  status: 'closed' | 'no_open_cycle';
+  /** 被闭合周期的 cycleNo（status=closed 时在） */
+  cycleNo?: number;
+  /** 被中止的周期内链清单 */
+  abortedChains: string[];
+}
+
+/**
  * v2.2 记忆条目（renderer 镜像）。
  * 与 electron 端 storage/memories/repo.ts 的 MemoryEntry 对齐（跨进程独立定义，仅结构对齐）。
  * 注意：electron 端另有 rowid（FTS external content 关联键）——主进程内部实现细节，
@@ -2851,6 +2865,14 @@ export interface ApiSurface {
      * 车道空闲（无在途回合）→ { stoppedStream: false } 幂等 no-op。
      */
     abortTurn(sessionId: string): Promise<{ stoppedStream: boolean }>;
+    /**
+     * 对话周期·周期中止（C1 Task 5，spec 2026-11-22 §5.4，通道 cycle:end）：
+     * 结束会话当前未闭合周期——在途链中止、挂起等待以 {status:'cycle_ended',
+     * reason} 标记回填（部分结果语境聚合）、锚点闭合、硬超时定时器取消。
+     * reason：'user'=用户手动结束（C3 输入区按钮消费）/ 'timeout'=与看门狗
+     * 同语义复用。幂等（无未闭合周期 → no_open_cycle）。
+     */
+    endCycle(sessionId: string, reason: 'user' | 'timeout'): Promise<CycleEndResult>;
     /**
      * 扩权确认请求推送（spec 2026-11-12 §7）：主进程对 required 档 op 广播
      * 确认卡载荷（全部窗口）。返回退订函数。

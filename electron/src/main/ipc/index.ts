@@ -87,6 +87,13 @@ export function registerIpcHandlers(opts: WorkspaceIpcOpts = {}): void {
       getRouterService()?.stopAll(sessionId) ?? { stoppedStreams: 0, cancelledChains: 0 },
     cancelChain: (arg) => getRouterService()?.cancelChain(arg) ?? { status: 'not_found' },
     listInFlight: listInFlightViews,
+    // C1 Task 5（spec §5.4）：周期中止通道——未启动 = 无未闭合周期可中止，
+    // 幂等空结果（与 abortTurn 未启动语义同法）
+    endCycle: (sessionId, reason) =>
+      getRouterService()?.endCycle(sessionId, reason) ?? {
+        status: 'no_open_cycle',
+        abortedChains: [],
+      },
   });
   registerSessionIpcHandlers();
   // 会话分组/置顶七通道（spec 2026-10-22 §7）

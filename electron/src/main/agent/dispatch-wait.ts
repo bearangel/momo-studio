@@ -203,6 +203,61 @@ export function resolveCycleInject(
   return pendingChains;
 }
 
+// === C1 Task 5：周期中止解析 + 周期语境闭合（spec §5.4） ===
+
+/**
+ * 周期中止解析（endCycle 的子进程半边）：把指定 PM 流上挂起中的全部 pending
+ * dispatch 等待 race resolve 为 cycle_ended 标记（与 resolveCycleInject 同构——
+ * 非 reject，工具正常回填，allSettled 并行段不进中断分支）。队长回合因此从
+ * 挂起进入聚合（部分结果语境）；周期结束说明经 pendingSteers drain 进入下一轮
+ * 上下文（steer 载荷与解析同批到达）。
+ *
+ * 匹配键 = PendingReply.pmStream（只中断本流等待批）。不消费回执、不发 ack——
+ * 主进程链态（registry / 账本）由 endCycle 主进程半边（族三件套）收口。
+ *
+ * @returns 被回填的链 taskId 清单（空数组 = 本流无挂起等待）
+ */
+export function resolveCycleEnded(streamSessionId: string, reason: 'user' | 'timeout'): string[] {
+  const hit: Array<{ taskId: string; pending: PendingReply }> = [];
+  for (const [taskId, pending] of pendingReplies) {
+    if (pending.pmStream === streamSessionId) hit.push({ taskId, pending });
+  }
+  if (hit.length === 0) return [];
+  const body = JSON.stringify({ status: 'cycle_ended', reason });
+  const interrupted: string[] = [];
+  for (const { taskId, pending } of hit) {
+    pending.abortCleanup?.();
+    clearTimeout(pending.timer);
+    pendingReplies.delete(taskId);
+    pending.resolve({ body, toolCallsUsed: 0 });
+    interrupted.push(taskId);
+  }
+  return interrupted;
+}
+
+/**
+ * 周期语境闭合（cycle-closed IPC 消费）：从周期会话表移除该会话——后续
+ * executeDispatch 解析 sessionCycleCtx 为 undefined，恢复既有渐进式 stage
+ * 超时语义（T2 评审 Important 门禁项：endCycle 必须清子进程 cycleSessions）。
+ * 仅当记录的 cycleNo 一致时清除——迟到的旧周期闭合不清掉新周期语境。
+ */
+export function applyCycleClosed(sessionId: string, cycleNo: number): void {
+  if (cycleSessions.get(sessionId) === cycleNo) cycleSessions.delete(sessionId);
+}
+
+/**
+ * 消费主进程下发的 cycle-closed IPC 消息（AgentRunner.notifyCycleClosed →
+ * child.send）：形状校验后转 applyCycleClosed；非法载荷静默忽略不抛
+ * （与 handleCycleContextIpc 同纪律——宁少周期不可断会话）。
+ */
+export function handleCycleClosedIpc(msg: unknown): void {
+  if (typeof msg !== 'object' || msg === null) return;
+  const m = msg as { type?: string; sessionId?: unknown; cycleNo?: unknown };
+  if (m.type !== 'cycle-closed') return;
+  if (typeof m.sessionId !== 'string' || typeof m.cycleNo !== 'number') return;
+  applyCycleClosed(m.sessionId, m.cycleNo);
+}
+
 // === v2.8.0 Orchestration：bg 句柄表（异步 dispatch 族，spec §4.1） ===
 
 /** 后台 dispatch 句柄：dispatch_bg 派发后立即返回，句柄留在本表；handleTaskReply 单点翻转 done，dispatch_gather 幂等读取（T4 落地执行体） */

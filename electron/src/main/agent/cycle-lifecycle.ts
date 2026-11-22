@@ -1,0 +1,269 @@
+// electron/src/main/agent/cycle-lifecycle.ts
+//
+// 对话周期模型 C1 Task 5：周期中止与硬超时（spec §5.4）。
+//
+// 职责三件：
+//   1. endCycle(sessionId, reason)——周期闭合的唯一执行体（C2 回合守卫交付前，
+//      全部闭合路径〔用户手动 / 硬超时〕都经此）：
+//      a. 幂等门（hasOpenCycle）——closed 后二次调用 no-op
+//      b. abort 周期内全部在途链（复用 routeAbortDispatch 族三件套：registry
+//         cancel + 账本投影 + 按 subStreamSessionId 广播 abortStream）
+//      c. 队长 steer 注入 cycle_ended 标记（T3 注入通道真实形状：injectKind=
+//         'user_note' + 第 5 载荷字段 cycleEnded）——子进程挂起批 race resolve
+//         为 {"status":"cycle_ended","reason"}，回合进入聚合（部分结果语境）
+//      d. cycle-closed 通知广播——子进程 applyCycleClosed 清 cycleSessions，
+//         下一次同会话 dispatch 恢复 stage 超时语境（T2 评审 Important 门禁项）
+//      e. updateCycleAnchorStatus closed + 取消该周期硬超时定时器
+//   2. 硬超时看门狗——锚点落库时 arm（settings cycle_hard_timeout_min，默认 60，
+//      0=关），到点 endCycle('timeout')；timer unref；endCycle 与超时共用取消逻辑
+//   3. boot 孤儿锚点收口——周期开启后崩溃且永无后续的 open 锚点会让 hasOpenCycle
+//      永真（用户消息永远走注入回落，退化）——RouterService.start() 扫描「无在途
+//      链且超时已过」的孤儿直接 closed + warn（Review Focus ③ 最后一层）
+//
+// 协议选择（报告备查）：子进程周期语境闭合走独立 IPC 消息 type='cycle-closed'
+//（{sessionId, cycleNo}——与 cycle-context 对称的形状校验），不复用 cycle-context
+// 加状态字段——两通道语义正交（开启 / 闭合），互不挤占载荷形状。
+import { getDb } from '../storage/db';
+import { getGlobalSettings, DEFAULT_CYCLE_HARD_TIMEOUT_MIN } from '../settings/crud';
+import { logger } from '../logger';
+import type { AgentRunner } from './agent-runner';
+import { hasOpenCycle, cycleTaskIds, updateCycleAnchorStatus } from './cycle-state';
+import { dispatchRegistry } from './dispatch-registry';
+import { ledgerCancelDispatch } from './dispatch-task-ledger';
+import { getLane } from './session-lane';
+
+/** endCycle 依赖注入：runner 面 + lane-status 推送钩子（RouterService 装配） */
+export interface CycleLifecycleDeps {
+  runners: Map<string, AgentRunner>;
+  /**
+   * lane-status 推送钩子（RouterService.maybePushLaneStatus 注入）——fire-safe
+   * 增强，缺省跳过（结构子集 mock runner 的测试构造不注入）
+   */
+  pushLaneStatus?: (taskId: string) => void;
+}
+
+/** endCycle 返回：closed=本次执行闭合；no_open_cycle=幂等 no-op（无未闭合周期） */
+export interface CycleEndOutcome {
+  status: 'closed' | 'no_open_cycle';
+  cycleNo?: number;
+  /** 被中止的周期内链清单（registry in_flight ∩ 锚点 taskIds） */
+  abortedChains: string[];
+}
+
+/**
+ * 解析周期硬超时设置（分钟）。非法值（非有限数 / 负数）回退默认——负数不是
+ * 「关」语义（关只有显式 0）；DB 故障同样回退默认（宁可有看门狗）。
+ */
+export function resolveCycleHardTimeoutMin(): number {
+  try {
+    const v = getGlobalSettings().cycleHardTimeoutMin;
+    if (v === undefined) return DEFAULT_CYCLE_HARD_TIMEOUT_MIN;
+    if (!Number.isFinite(v) || v < 0) return DEFAULT_CYCLE_HARD_TIMEOUT_MIN;
+    return Math.floor(v);
+  } catch {
+    return DEFAULT_CYCLE_HARD_TIMEOUT_MIN;
+  }
+}
+
+// === 硬超时看门狗（模块级状态——与 session-lane / dispatchRegistry 同法） ===
+
+/** sessionId → 武装的看门狗（一会话至多一个：endCycle 取消、新周期重挂替换） */
+const cycleHardTimers = new Map<string, { timer: NodeJS.Timeout; cycleNo: number }>();
+
+/**
+ * 武装周期硬超时定时器（routeDispatch 落锚点后调用）。settings 0=关 → 不武装。
+ * 到点经 hasOpenCycle 复核（已闭合 / 已翻新周期 → 丢弃——防迟到定时器误伤
+ * 新周期）后走 fire（RouterService.endCycle('timeout') 闭包）。
+ */
+export function armCycleHardTimeout(sessionId: string, cycleNo: number, fire: () => void): void {
+  disarmCycleHardTimeout(sessionId);
+  const min = resolveCycleHardTimeoutMin();
+  if (min === 0) return;
+  const timer = setTimeout(() => {
+    cycleHardTimers.delete(sessionId);
+    const probe = hasOpenCycle(sessionId);
+    if (!probe.open || probe.cycleNo !== cycleNo) {
+      logger.info('周期硬超时触发时周期已闭合或翻新，丢弃', { sessionId, cycleNo });
+      return;
+    }
+    logger.warn('周期硬超时触发，执行 endCycle(timeout)', { sessionId, cycleNo, timeoutMin: min });
+    try {
+      fire();
+    } catch (err) {
+      // fire 内部已自兜底（endCycle 各步 fail-soft）——此处只防极端抛穿定时器
+      logger.error('周期硬超时 endCycle 执行异常', {
+        sessionId,
+        cycleNo,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }, min * 60_000);
+  timer.unref?.();
+  cycleHardTimers.set(sessionId, { timer, cycleNo });
+}
+
+/**
+ * 取消周期硬超时定时器。cycleNo 在场时只取消属于该周期的定时器（新周期的
+ * 看门狗不受旧周期闭合影响）。周期闭合（endCycle）与超时触发共用本取消逻辑。
+ */
+export function disarmCycleHardTimeout(sessionId: string, cycleNo?: number): void {
+  const t = cycleHardTimers.get(sessionId);
+  if (!t) return;
+  if (cycleNo !== undefined && t.cycleNo !== cycleNo) return;
+  clearTimeout(t.timer);
+  cycleHardTimers.delete(sessionId);
+}
+
+/** 全量取消（RouterService.stop / 测试拆卸——幂等） */
+export function disarmAllCycleHardTimers(): void {
+  for (const { timer } of cycleHardTimers.values()) clearTimeout(timer);
+  cycleHardTimers.clear();
+}
+
+/** 测试用：读当前武装面（快照副本——不经内部对象引用） */
+export function __cycleHardTimersForTest(): Array<{ sessionId: string; cycleNo: number }> {
+  return [...cycleHardTimers.entries()].map(([sessionId, { cycleNo }]) => ({
+    sessionId,
+    cycleNo,
+  }));
+}
+
+/** 测试用：清空看门狗表（用例隔离——与 __resetCycleStateForTest 同批调用） */
+export function __resetCycleTimersForTest(): void {
+  disarmAllCycleHardTimers();
+}
+
+// === 周期中止标记文案（steer body——子进程 pendingSteers drain 后进入聚合轮上下文） ===
+
+const CYCLE_END_NOTE: Record<'user' | 'timeout', string> = {
+  user: '【周期结束】用户已手动结束本对话周期。',
+  timeout: '【周期结束】本对话周期已达硬超时上限，已自动结束。',
+};
+
+/**
+ * 周期闭合执行体（C1 唯一闭合路径）。执行序：
+ *   幂等门 → 看门狗取消 → 在途链收口（族三件套）→ 队长 steer 注入 →
+ *   cycle-closed 广播 → 锚点 closed
+ *
+ * 各步 fail-soft（族语义）：链收口 / 注入 / 通知失败只 warn——锚点闭合是
+ * 周期终态的权威信号，闭合后残留的在途等待由既有兜底机器收敛（心跳死亡
+ * 清扫 / 迟到回执丢弃 / 子进程 stage 超时）。
+ */
+export function endCycle(
+  sessionId: string,
+  reason: 'user' | 'timeout',
+  deps: CycleLifecycleDeps,
+): CycleEndOutcome {
+  const probe = hasOpenCycle(sessionId);
+  if (!probe.open || probe.cycleNo === undefined) {
+    // 幂等：closed / 无锚点 → no-op（迟到二次调用、用户与超时竞态的后到者）
+    return { status: 'no_open_cycle', abortedChains: [] };
+  }
+  const cycleNo = probe.cycleNo;
+  disarmCycleHardTimeout(sessionId, cycleNo);
+
+  // b. abort 周期内全部在途链——registry in_flight 链按锚点 taskIds 过滤为
+  //    周期链集合（followup 重派沿用原链 taskId，天然在集合内）
+  const cycleTasks = new Set(cycleTaskIds(sessionId, cycleNo));
+  const abortedChains: string[] = [];
+  for (const chain of dispatchRegistry.listInFlight(sessionId)) {
+    if (!cycleTasks.has(chain.taskId)) continue;
+    dispatchRegistry.cancel(chain.taskId);
+    ledgerCancelDispatch(chain.taskId);
+    deps.pushLaneStatus?.(chain.taskId);
+    if (chain.subStreamSessionId !== undefined) {
+      // broadcastAbortDispatch 同构：对全部 runner 广播 abortStream，各 runner
+      // 活跃表自然过滤（typeof guard：结构子集 mock runner 无此方法）
+      for (const runner of deps.runners.values()) {
+        if (typeof runner.abortStream === 'function') {
+          runner.abortStream(chain.subStreamSessionId);
+        }
+      }
+    }
+    abortedChains.push(chain.taskId);
+  }
+
+  // c. 注入 cycle_ended 标记——T3 注入通道真实形状（injectKind='user_note' +
+  //    第 5 载荷字段 cycleEnded）：子进程挂起批 race resolve 为
+  //    {"status":"cycle_ended","reason"}，回合进入聚合（部分结果语境）。
+  //    队长流不可注入（无车道 / 流已关 / runner 不活跃）时无需中断——挂起
+  //    等待随链 cancel 由兜底机器收敛，记 info 即可。
+  const lane = getLane(sessionId);
+  const laneRunner = lane ? deps.runners.get(lane.assignmentId) : undefined;
+  let injected = false;
+  if (lane && laneRunner && typeof laneRunner.steer === 'function') {
+    injected = laneRunner.steer(
+      lane.streamSessionId,
+      `${CYCLE_END_NOTE[reason]}被中止链的等待已以 cycle_ended 标记回填——请基于当前已收回的结果聚合收尾，输出阶段性总结。`,
+      undefined,
+      'user_note',
+      reason,
+    );
+  }
+  if (!injected) {
+    logger.info('周期结束时队长流不可注入（无车道/流已关）', { sessionId, cycleNo, reason });
+  }
+
+  // d. 清子进程周期语境（C1 门禁项）：cycle-closed 通知广播——子进程
+  //    applyCycleClosed 清 cycleSessions，下一次同会话 dispatch 恢复 stage 超时
+  for (const runner of deps.runners.values()) {
+    if (typeof runner.notifyCycleClosed === 'function') {
+      runner.notifyCycleClosed(sessionId, cycleNo);
+    }
+  }
+
+  // e. 锚点闭合（周期终态权威信号；updateCycleAnchorStatus 幂等）
+  updateCycleAnchorStatus(sessionId, cycleNo, 'closed');
+  logger.info('周期已闭合', { sessionId, cycleNo, reason, abortedChains: abortedChains.length });
+  return { status: 'closed', cycleNo, abortedChains };
+}
+
+// === boot 孤儿锚点收口（崩溃防线——RouterService.start() 调用） ===
+
+/**
+ * 扫描 open 孤儿锚点：周期开启后 app 崩溃且永无后续 → open 锚点永挂 →
+ * hasOpenCycle 永真 → 用户消息永远走注入回落（退化）。收口条件（brief §4）：
+ * 会话无在途链（registry——boot 时空表，函数保持可重入语义）且硬超时已过
+ * （锚点行 created_at + cycle_hard_timeout_min < now）。0=关 → 看门狗整体
+ * 停用，孤儿不自动闭合（用户可经 cycle:end 手动闭合）。
+ *
+ * @returns 本次闭合的孤儿数
+ */
+export function sweepOrphanCycleAnchors(): number {
+  const min = resolveCycleHardTimeoutMin();
+  if (min === 0) return 0;
+  let closed = 0;
+  try {
+    const rows = getDb()
+      .prepare(
+        `SELECT session_id, body, created_at FROM messages
+         WHERE sender = 'system' AND event_type = 'cycle_anchor'
+         ORDER BY created_at ASC, rowid ASC`,
+      )
+      .all() as Array<{ session_id: string; body: string; created_at: number }>;
+    // 每会话最新锚点（升序遍历覆盖写）——闭合判定只看最新行
+    const latest = new Map<string, { body: string; created_at: number }>();
+    for (const r of rows) latest.set(r.session_id, { body: r.body, created_at: r.created_at });
+    const deadline = Date.now() - min * 60_000;
+    for (const [sessionId, anchor] of latest) {
+      let cycleNo: number;
+      try {
+        const parsed = JSON.parse(anchor.body) as { cycleNo?: unknown; status?: unknown };
+        if (parsed.status !== 'open' || typeof parsed.cycleNo !== 'number') continue;
+        cycleNo = parsed.cycleNo;
+      } catch {
+        continue; // 载荷损坏——hasOpenCycle 读侧同样按无周期处理，不闭合
+      }
+      if (anchor.created_at > deadline) continue; // 超时未过：周期可被恢复语义唤醒
+      if (dispatchRegistry.listInFlight(sessionId).length > 0) continue; // 链仍活不误闭
+      updateCycleAnchorStatus(sessionId, cycleNo, 'closed');
+      closed++;
+      logger.warn('boot 孤儿周期锚点已闭合（崩溃遗留，超时已过）', { sessionId, cycleNo });
+    }
+  } catch (err) {
+    logger.warn('孤儿周期锚点扫描失败（不影响启动）', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+  return closed;
+}

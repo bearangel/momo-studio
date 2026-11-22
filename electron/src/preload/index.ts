@@ -210,6 +210,10 @@ const api: ApiSurface = {
     abortStream: (streamSessionId: string) => invoke('agent:abortStream', streamSessionId),
     // 三级中断·回合级（spec 2026-10-13 §7.3）：载荷 { sessionId }——级联含本回合派生子链
     abortTurn: (sessionId: string) => invoke('agent:abortTurn', { sessionId }),
+    // 对话周期·周期中止（C1 Task 5，spec §5.4）：载荷 { sessionId, reason }——
+    // 中止周期内在途链 + 挂起等待 cycle_ended 回填 + 锚点闭合
+    endCycle: (sessionId: string, reason: 'user' | 'timeout') =>
+      invoke('cycle:end', { sessionId, reason }),
     // 扩权确认（spec 2026-11-12 §7）：请求推送订阅 + 回执 invoke——通道名与主进程
     // agent/agent-op-confirm.ts 逐字对齐；回执先到先得，skipped=true 静默忽略
     onAgentOpConfirmRequest: (callback) => {

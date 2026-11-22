@@ -1,0 +1,672 @@
+// electron/tests/agent/cycle-lifecycle.test.ts
+//
+// 对话周期模型 C1 Task 5：周期中止与硬超时回归锁（spec §5.4）。四向覆盖：
+//   ① endCycle 主路径——RouterService 级（在途链 routeAbortDispatch 族收口 +
+//      steer 注入 cycle_ended 标记 + cycle-closed 子进程语境清广播 + 锚点 closed +
+//      硬超时定时器取消）；dispatch-wait 级（真实子进程语义：resolveCycleEnded
+//      回填 {status:'cycle_ended',reason} + applyCycleClosed 清 cycleSessions 后
+//      下一次 dispatch 恢复 stage 超时——T2 评审 Important 门禁锁）；runChatLoop 级
+//      （挂起等待以 cycle_ended 回填 → 回合进入聚合，部分结果语境）
+//   ② 幂等——closed 后二次 endCycle no-op（steer 不重发、锚点保持 closed）
+//   ③ 硬超时——fake 时钟触发同路径（settings 默认 60）；0=关；settings 读写往返
+//   ④ boot 孤儿锚点收口——超时已过且无在途链 → closed + warn；未超时 / 在途链 /
+//      0=关 → 保持 open；RouterService.start() 接线
+//
+// fixture 保真度（momo-test-rules）：真实 SQLite + 真实 repo + 真实 routeDispatch /
+// routeEvent / dispatchRegistry / dispatch-wait；mock 只落在进程边界（process.send /
+// llm-provider / electron BrowserWindow）与 RouterService 的 runner 注入（结构 mock
+// ——adjudication-routing / cycle-inject 范式）。task_id 由真实 buildDispatchMessage
+// 生成（唯一性契约）。
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+
+// mock electron：stream-relay 的 BrowserWindow 推送在测试环境静默降级
+//（同 cycle-inject.test.ts 模式；routeDispatch → lane-status 链路消费）
+vi.mock('electron', () => ({
+  BrowserWindow: {
+    getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: vi.fn() } }],
+  },
+  ipcMain: { handle: vi.fn(), on: vi.fn() },
+}));
+
+// 必须在 import runtime-entry 之前 mock llm-provider（vi.mock 会被 hoist）
+vi.mock('../../src/main/agent/llm-provider', () => ({
+  createLLMProvider: vi.fn(),
+}));
+
+import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
+import { getTask } from '../../src/main/storage/tasks/repo';
+import {
+  executeDispatch,
+  applyCycleContext,
+  applyCycleClosed,
+  handleCycleContextIpc,
+  handleCycleClosedIpc,
+  sessionCycleCtx,
+  resolveCycleEnded,
+  __resetBgStateForTest,
+  __resetCycleStateForTest,
+} from '../../src/main/agent/dispatch-wait';
+import { insertCycleAnchor, hasOpenCycle, cycleTaskIds } from '../../src/main/agent/cycle-state';
+import {
+  endCycle,
+  sweepOrphanCycleAnchors,
+  __resetCycleTimersForTest,
+  __cycleHardTimersForTest,
+} from '../../src/main/agent/cycle-lifecycle';
+import { RouterService, type InternalEvent } from '../../src/main/agent/router-service';
+import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
+import {
+  dispatchRegistry,
+  __resetDispatchRegistryForTest,
+} from '../../src/main/agent/dispatch-registry';
+import { TASK_REPLY_EVENT_TYPE, DISPATCH_EVENT_TYPE } from '../../src/main/agent/dispatch';
+import { registerLane, __clearLaneForTest } from '../../src/main/agent/session-lane';
+import { INTERNAL_EVENT_MSG, type InternalEventMsg } from '../../src/main/agent/internal-event';
+import { createLLMProvider } from '../../src/main/agent/llm-provider';
+import type { StreamDelta } from '../../src/main/agent/llm-provider';
+import { runChatLoop, type RuntimeContext } from '../../src/main/agent/runtime-entry';
+import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
+import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
+import { buildToolRegistry } from '../../src/main/agent/tools';
+import {
+  __setMemoryProviderForTest,
+  __resetMemoryProviderForTest,
+  type MemoryProvider,
+} from '../../src/main/memory';
+import { emitChildIpcMessage } from './child-ipc-sim';
+import { getGlobalSettings, updateGlobalSettings } from '../../src/main/settings/crud';
+
+// === 共享夹具（cycle-inject.test.ts 同款） ===
+
+const tmpRoot = path.join(
+  os.tmpdir(),
+  `ap-cycle-lifecycle-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+);
+
+const sentEvents: InternalEventMsg[] = [];
+const originalSend = process.send;
+/** beforeEach seed 的会话 id（insertSession 自生成 uuid，测试体经此引用） */
+let sessChatId = '';
+
+/** seed agent 定义 + workspace 成员行（agent_user_id = `agent-<inst>`） */
+function seedAgentInstance(instanceId: string): void {
+  const db = getDb();
+  db.prepare(
+    `INSERT INTO agent_definitions
+       (id, name, slug, version, runtime, system_prompt, default_tools, default_mcps,
+        default_skills, source, description, icon_emoji, model_provider_id, model_name, task_driven)
+     VALUES (?, ?, ?, '1.0.0', 'declarative', 'p', '[]', '[]', '[]', 'custom', '', '🤖', 'prov-1', 'm', 1)`,
+  ).run(instanceId, instanceId, instanceId);
+  db.prepare(
+    `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
+     VALUES (?, 'ws', ?, ?)`,
+  ).run(instanceId, instanceId, `agent-${instanceId}`);
+}
+
+function makeConfig(overrides: Partial<RuntimeConfig> = {}): RuntimeConfig {
+  return {
+    agentAssignmentId: 'inst-pm',
+    agentUserId: 'agent-inst-pm',
+    systemPrompt: 'x',
+    modelName: 'm',
+    llmApiKey: 'k',
+    workspaceDir: '/tmp',
+    workspaceId: 'ws',
+    role: 'main',
+    subAgents: [
+      { slug: 'ui', assignmentId: 'inst-sub1', description: 'UI' },
+      { slug: 'fe', assignmentId: 'inst-sub2', description: 'FE' },
+    ],
+    skills: [],
+    mcpNames: [],
+    allowedTools: [],
+    deniedTools: [],
+    isLeader: false,
+    devMode: false,
+    maxToolCalls: -1,
+    contextWindow: 0,
+    outputTokens: 0,
+    ...overrides,
+  };
+}
+
+/** 拦截 process.send：内部事件入 sentEvents */
+function installSendInterceptor(onMessage?: (msg: unknown) => void): void {
+  process.send = ((msg: unknown): boolean => {
+    const m = msg as InternalEventMsg;
+    if (m?.type === INTERNAL_EVENT_MSG) sentEvents.push(m);
+    onMessage?.(msg);
+    return true;
+  }) as NonNullable<typeof process.send>;
+}
+
+/** 已发出的 dispatch 内部事件 content（按发出顺序） */
+function dispatchContents(): Array<Record<string, unknown>> {
+  return sentEvents
+    .filter((e) => e.eventType === DISPATCH_EVENT_TYPE)
+    .map((e) => e.content);
+}
+
+beforeEach(() => {
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  process.env.AP_USER_DATA_DIR = tmpRoot;
+  runMigrations();
+  const db = getDb();
+  db.prepare(`INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES ('ws', 'T', '/tmp', '@o')`).run();
+  for (const inst of ['inst-pm', 'inst-sub1', 'inst-sub2']) seedAgentInstance(inst);
+  const sess = insertSession({ workspaceId: 'ws', title: 'cycle-lifecycle' });
+  addSessionMember(sess.id, 'inst-pm', true);
+  addSessionMember(sess.id, 'inst-sub1', false);
+  addSessionMember(sess.id, 'inst-sub2', false);
+  sessChatId = sess.id;
+
+  __resetBgStateForTest();
+  __resetCycleStateForTest();
+  __resetDispatchRegistryForTest();
+  __resetCycleTimersForTest();
+  __clearLaneForTest();
+  sentEvents.length = 0;
+  installSendInterceptor();
+});
+
+afterEach(() => {
+  process.send = originalSend;
+  __resetBgStateForTest();
+  __resetCycleStateForTest();
+  __resetDispatchRegistryForTest();
+  __resetCycleTimersForTest();
+  __clearLaneForTest();
+  closeDb();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  delete process.env.AP_USER_DATA_DIR;
+});
+
+// === RouterService 级夹具 ===
+
+/** 结构子集 mock runner——本套件需要的全部周期面（steer/notifyCycleClosed/abortStream） */
+function mkLifecycleRunner(opts: { steerResult?: boolean } = {}): {
+  runner: AgentRunner;
+  executeTask: ReturnType<typeof vi.fn>;
+  steer: ReturnType<typeof vi.fn>;
+  notifyCycleContext: ReturnType<typeof vi.fn>;
+  notifyCycleClosed: ReturnType<typeof vi.fn>;
+  abortStream: ReturnType<typeof vi.fn>;
+} {
+  const executeTask = vi.fn(async (t: TaskConfig): Promise<{ streamSessionId: string }> => ({
+    streamSessionId: t.streamSessionId ?? 'ss-mock',
+  }));
+  const notifyTaskReply = vi.fn(async (): Promise<void> => undefined);
+  const steer = vi.fn((): boolean => opts.steerResult ?? true);
+  const notifyCycleContext = vi.fn();
+  const notifyCycleClosed = vi.fn();
+  const abortStream = vi.fn();
+  const runner = {
+    executeTask,
+    notifyTaskReply,
+    steer,
+    notifyCycleContext,
+    notifyCycleClosed,
+    abortStream,
+  } as unknown as AgentRunner;
+  return { runner, executeTask, steer, notifyCycleContext, notifyCycleClosed, abortStream };
+}
+
+function mkEvent(type: string, content: Record<string, unknown>, sender: string): InternalEvent {
+  return {
+    getType: () => type,
+    getContent: () => content,
+    getSender: () => sender,
+    getRoomId: () => sessChatId,
+  };
+}
+
+/** 组装 PM + 子 agent 双 mock runner 的真实 RouterService（真实 routeDispatch 注册链） */
+function mkRouter(): {
+  svc: RouterService;
+  pm: ReturnType<typeof mkLifecycleRunner>;
+  sub: ReturnType<typeof mkLifecycleRunner>;
+} {
+  const pm = mkLifecycleRunner();
+  const sub = mkLifecycleRunner();
+  const svc = new RouterService({
+    runners: new Map([
+      ['inst-pm', pm.runner],
+      ['inst-sub1', sub.runner],
+    ]),
+  });
+  return { svc, pm, sub };
+}
+
+/** 经 routeEvent 走真实 routeDispatch（真实注册链 + 锚点追加/落库 + 硬超时武装） */
+async function seedDispatch(
+  svc: RouterService,
+  taskId: string,
+  opts: { pmStream?: string } = {},
+): Promise<void> {
+  await svc.routeEvent(
+    mkEvent(
+      DISPATCH_EVENT_TYPE,
+      {
+        body: '实现登录模块',
+        task_id: taskId,
+        dispatch_from: 'inst-pm',
+        dispatch_to: 'inst-sub1',
+        sub_stream_session_id: `ss-${taskId}`,
+        ...(opts.pmStream ? { tool_stream_session_id: opts.pmStream } : {}),
+      },
+      'agent-inst-pm',
+    ),
+    'owner',
+    null,
+    'inst-sub1',
+  );
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// ①②③ RouterService 级：endCycle 主路径 / 幂等 / 硬超时
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('①②③ endCycle / 幂等 / 硬超时（RouterService 级）', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  /** 标准场景：队长车道 + 2 条真实注册链（首条 dispatch 落锚点并武装看门狗——生产时序） */
+  async function setupCycle(): Promise<{
+    svc: RouterService;
+    pm: ReturnType<typeof mkLifecycleRunner>;
+    sub: ReturnType<typeof mkLifecycleRunner>;
+  }> {
+    const { svc, pm, sub } = mkRouter();
+    registerLane(sessChatId, {
+      taskId: null,
+      streamSessionId: 'ss-lane-lead',
+      assignmentId: 'inst-pm',
+    });
+    await seedDispatch(svc, 'T-cyc-a', { pmStream: 'ss-lane-lead' });
+    await seedDispatch(svc, 'T-cyc-b', { pmStream: 'ss-lane-lead' });
+    return { svc, pm, sub };
+  }
+
+  it('① endCycle(user)：在途链收口 + steer 注入 cycle_ended + cycle-closed 广播 + 锚点 closed + 硬超时定时器取消', async () => {
+    const { svc, pm, sub } = await setupCycle();
+    // routeDispatch 已把两条链追加进锚点 + 按默认 60min 武装硬超时
+    expect(cycleTaskIds(sessChatId, 1)).toEqual(['T-cyc-a', 'T-cyc-b']);
+    expect(__cycleHardTimersForTest().map((t) => t.sessionId)).toEqual([sessChatId]);
+
+    const out = svc.endCycle(sessChatId, 'user');
+
+    // 在途链收口（routeAbortDispatch 族语义）：registry cancelled + 账本 cancelled
+    expect(out).toEqual({ status: 'closed', cycleNo: 1, abortedChains: ['T-cyc-a', 'T-cyc-b'] });
+    expect(dispatchRegistry.get('T-cyc-a')?.status).toBe('cancelled');
+    expect(dispatchRegistry.get('T-cyc-b')?.status).toBe('cancelled');
+    expect(getTask('T-cyc-a')?.status).toBe('cancelled');
+    expect(getTask('T-cyc-b')?.status).toBe('cancelled');
+    // 子 agent 流中止广播（broadcastAbortDispatch 同构——按链 subStreamSessionId）
+    expect(sub.abortStream).toHaveBeenCalledWith('ss-T-cyc-a');
+    expect(sub.abortStream).toHaveBeenCalledWith('ss-T-cyc-b');
+
+    // 队长 steer：T3 注入通道真实形状（injectKind='user_note' + cycleEnded reason 第 5 载荷）
+    expect(pm.steer).toHaveBeenCalledTimes(1);
+    const [sStream, sBody, sCtx, sKind, sEnded] = pm.steer.mock.calls[0]! as [
+      string, string, unknown, string, string,
+    ];
+    expect(sStream).toBe('ss-lane-lead');
+    expect(sBody).toContain('周期结束');
+    expect(sCtx).toBeUndefined();
+    expect(sKind).toBe('user_note');
+    expect(sEnded).toBe('user');
+
+    // 子进程周期语境清（C1 门禁项）：cycle-closed 通知广播到 runner 面
+    expect(pm.notifyCycleClosed).toHaveBeenCalledWith(sessChatId, 1);
+    expect(sub.notifyCycleClosed).toHaveBeenCalledWith(sessChatId, 1);
+
+    // 锚点 closed + 该周期硬超时定时器取消
+    expect(hasOpenCycle(sessChatId).open).toBe(false);
+    expect(__cycleHardTimersForTest()).toEqual([]);
+  });
+
+  it('② 幂等：closed 后二次 endCycle no-op（steer 不重发、返回 no_open_cycle）', async () => {
+    const { svc, pm } = await setupCycle();
+    expect(svc.endCycle(sessChatId, 'user').status).toBe('closed');
+    const second = svc.endCycle(sessChatId, 'user');
+    expect(second).toEqual({ status: 'no_open_cycle', abortedChains: [] });
+    expect(pm.steer).toHaveBeenCalledTimes(1); // 注入不重发
+    expect(hasOpenCycle(sessChatId).open).toBe(false); // 锚点保持 closed
+  });
+
+  it('③ 默认 60min：锚点落库武装 → fake 时钟到点走 endCycle(timeout) 同路径', async () => {
+    expect(getGlobalSettings().cycleHardTimeoutMin).toBe(60); // settings 默认值
+    const { svc, pm } = await setupCycle();
+
+    // 60min−1ms：周期仍 open
+    await vi.advanceTimersByTimeAsync(60 * 60_000 - 1);
+    expect(hasOpenCycle(sessChatId).open).toBe(true);
+
+    // 到点：同一 endCycle 路径（链收口 + 注入 reason='timeout' + 锚点 closed）
+    await vi.advanceTimersByTimeAsync(1);
+    expect(hasOpenCycle(sessChatId).open).toBe(false);
+    expect(dispatchRegistry.get('T-cyc-a')?.status).toBe('cancelled');
+    expect(getTask('T-cyc-b')?.status).toBe('cancelled');
+    expect(pm.steer).toHaveBeenCalledTimes(1);
+    const [, , , , sEnded] = pm.steer.mock.calls[0]! as [string, string, unknown, string, string];
+    expect(sEnded).toBe('timeout');
+    expect(pm.notifyCycleClosed).toHaveBeenCalledWith(sessChatId, 1);
+  });
+
+  it('③ 0=关：settings 关闭看门狗——锚点落库不武装，超时不触发', async () => {
+    updateGlobalSettings({ cycleHardTimeoutMin: 0 });
+    expect(getGlobalSettings().cycleHardTimeoutMin).toBe(0);
+    const { svc } = await setupCycle();
+
+    expect(__cycleHardTimersForTest()).toEqual([]); // 不武装
+    await vi.advanceTimersByTimeAsync(7 * 24 * 60 * 60_000); // 一周后
+    expect(hasOpenCycle(sessChatId).open).toBe(true); // 周期不受看门狗影响
+    expect(dispatchRegistry.get('T-cyc-a')?.status).toBe('in_flight');
+  });
+
+  it('③ settings 读写往返：自定义值经 global settings 既有读写面生效', () => {
+    updateGlobalSettings({ cycleHardTimeoutMin: 90 });
+    expect(getGlobalSettings().cycleHardTimeoutMin).toBe(90);
+    updateGlobalSettings({ cycleHardTimeoutMin: 0 });
+    expect(getGlobalSettings().cycleHardTimeoutMin).toBe(0);
+  });
+
+  it('③-续 超时触发时周期已闭合（用户先行 endCycle）→ 定时器不重复作用', async () => {
+    const { svc, pm } = await setupCycle();
+    svc.endCycle(sessChatId, 'user');
+    // 定时器已被 endCycle 取消——时钟推进不再触发注入（steer 仍只有 1 次）
+    await vi.advanceTimersByTimeAsync(60 * 60_000 + 5_000);
+    expect(pm.steer).toHaveBeenCalledTimes(1);
+    expect(hasOpenCycle(sessChatId).open).toBe(false);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// ① 子进程真实语义（dispatch-wait 级）：cycle_ended 回填 + cycleSessions 清
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('① 子进程真实语义（dispatch-wait 级）', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it('① resolveCycleEnded：挂起批回填 {"status":"cycle_ended","reason"}；applyCycleClosed 清语境 → 下一次 dispatch 恢复 stage 超时（门禁锁）', async () => {
+    const cfg = makeConfig();
+    const p1 = executeDispatch('ui', 'A 任务', cfg, 'ss-c1', 'ss-pm-lead', sessChatId);
+    const p2 = executeDispatch('fe', 'B 任务', cfg, 'ss-c2', 'ss-pm-lead', sessChatId);
+    const contents = dispatchContents();
+    expect(contents).toHaveLength(2);
+    handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
+    expect(sessionCycleCtx(sessChatId)).toEqual({ cycleNo: 1 });
+
+    // 周期中止：本流挂起批全量回填 cycle_ended
+    const interrupted = resolveCycleEnded('ss-pm-lead', 'user');
+    expect([...interrupted].sort()).toEqual(
+      contents.map((c) => c.task_id as string).sort(),
+    );
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(JSON.parse(r1.body)).toEqual({ status: 'cycle_ended', reason: 'user' });
+    expect(JSON.parse(r2.body)).toEqual({ status: 'cycle_ended', reason: 'user' });
+    expect(r1.toolCallsUsed).toBe(0);
+
+    // cycle-closed 通道子进程半边：applyCycleClosed 清 cycleSessions
+    applyCycleClosed(sessChatId, 1);
+    expect(sessionCycleCtx(sessChatId)).toBeUndefined();
+
+    // 迟到 / 异 cycleNo 闭合不清新周期语境（防陈旧闭合误伤）
+    applyCycleContext(sessChatId, 2);
+    applyCycleClosed(sessChatId, 1);
+    expect(sessionCycleCtx(sessChatId)).toEqual({ cycleNo: 2 });
+    applyCycleClosed(sessChatId, 2);
+    expect(sessionCycleCtx(sessChatId)).toBeUndefined();
+
+    // 门禁锁：语境清后，同会话新 dispatch 不再携带周期语境 → stage 超时恢复（3+6min 拒绝）。
+    // 断言先挂再推时钟——reject 在时钟推进中落地，晚挂 handler 会留一个
+    // microtask 边界的无主 rejection（vitest 报 Unhandled）
+    const p3 = executeDispatch('ui', 'C 任务', cfg, 'ss-c3', 'ss-pm-lead', sessChatId);
+    const p3rejection = expect(p3).rejects.toThrow('回执超时');
+    await vi.advanceTimersByTimeAsync(180_000 + 360_000);
+    await p3rejection;
+  });
+
+  it('① handleCycleClosedIpc：非法载荷静默忽略（不抛不误清）；合法载荷清语境', () => {
+    handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
+    expect(() => handleCycleClosedIpc(null)).not.toThrow();
+    expect(() => handleCycleClosedIpc({ type: 'cycle-closed' })).not.toThrow();
+    expect(() =>
+      handleCycleClosedIpc({ type: 'cycle-closed', sessionId: 1, cycleNo: 1 }),
+    ).not.toThrow();
+    expect(() =>
+      handleCycleClosedIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 }),
+    ).not.toThrow(); // 异类型不误消费
+    expect(sessionCycleCtx(sessChatId)).toEqual({ cycleNo: 1 });
+
+    handleCycleClosedIpc({ type: 'cycle-closed', sessionId: sessChatId, cycleNo: 1 });
+    expect(sessionCycleCtx(sessChatId)).toBeUndefined();
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// ① runChatLoop 级：周期中止标记 → cycle_ended 回填 → 回合进入聚合
+// ══════════════════════════════════════════════════════════════════════════
+
+/** MemoryProvider stub（dispatch-parallel.test.ts 同款） */
+const stubMemoryProvider: MemoryProvider = {
+  getTaskContext: async () => null,
+  getConversationContext: async () => ({ messages: [] }),
+  getAgentContext: async () => ({ preferences: [], learnedPatterns: [] }),
+  getUserContext: async () => ({ preferences: [] }),
+  getWorkspaceContext: async () => null,
+  getPinnedContext: async () => ({ hint: '', truncatedCount: 0, pinnedIds: [] }),
+  searchMemories: async () => { throw new Error('测试 stub 不落库'); },
+  saveMemory: async () => { throw new Error('测试 stub 不落库'); },
+  deleteMemory: async () => { throw new Error('测试 stub 不落库'); },
+};
+
+const sentChunks: unknown[] = [];
+
+function steerChunks(): Array<{ body?: string }> {
+  return sentChunks.filter((c) => (c as { type?: string }).type === 'steer') as Array<{
+    body?: string;
+  }>;
+}
+
+function makeMainConfig(overrides: Partial<RuntimeConfig> = {}): RuntimeConfig {
+  return makeConfig({ isLeader: true, ...overrides });
+}
+
+function makeContext(overrides: Partial<RuntimeContext> = {}): RuntimeContext {
+  const mockWsFs = {
+    readFile: vi.fn().mockResolvedValue(Buffer.from('mock file content')),
+    writeFile: vi.fn().mockResolvedValue(undefined),
+    listDir: vi.fn().mockResolvedValue([]),
+    assertInWorkspace: (p: string) => path.resolve('/tmp/test', p),
+  } as unknown as WorkspaceFS;
+  const mockSkillRegistry = {
+    list: () => [],
+    getIndex: () => '',
+  } as unknown as RuntimeContext['skillRegistry'];
+  return {
+    wsFs: mockWsFs,
+    skillRegistry: mockSkillRegistry,
+    tools: [],
+    systemPrompt: 'You are a helpful assistant.',
+    workspaceId: 'ws',
+    workspaceDir: '/tmp/test',
+    creatorUserId: '@owner:test',
+    roomId: '!room:localhost',
+    streamSessionId: 'test-session',
+    sendStreamChunk: () => {},
+    toolModules: buildToolRegistry({
+      wsFs: mockWsFs,
+      workspaceId: 'ws',
+      workspaceDir: '/tmp/test',
+      creatorUserId: '@owner:test',
+      skillRegistry: mockSkillRegistry,
+      streamSessionId: 'test-session',
+      roomId: '!room:localhost',
+      sendStreamChunk: () => {},
+      permissionConfig: { allowedTools: [], deniedTools: [] },
+    }),
+    ...overrides,
+  };
+}
+
+/** 读取 chatStream 各轮调用参数（messages） */
+function chatStreamMessages(): Array<Array<{ role: string; toolCallId?: string; content: string }>> {
+  const provider = vi.mocked(createLLMProvider).mock.results[0]!.value as {
+    chatStream: ReturnType<typeof vi.fn>;
+  };
+  return provider.chatStream.mock.calls.map(
+    (call) => call[0] as Array<{ role: string; toolCallId?: string; content: string }>,
+  );
+}
+
+describe('① 周期中止标记 → 回合聚合（runChatLoop 级）', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    sentChunks.length = 0;
+    vi.mocked(createLLMProvider).mockReset();
+    __setMemoryProviderForTest(stubMemoryProvider);
+    // runChatLoop 的流 chunk（含 steer 事件）经 process.send——并入 sentChunks 收集
+    installSendInterceptor((msg) => sentChunks.push(msg));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    __resetMemoryProviderForTest();
+  });
+
+  it('① 挂起中周期中止（steer cycleEnded）→ 两链 pending 全量 cycle_ended 回填 + 决策轮含周期结束注入行 + 聚合收尾', async () => {
+    const cA = { id: 'cA', name: 'dispatch:ui', arguments: { task: 'A 任务' } };
+    const cB = { id: 'cB', name: 'dispatch:fe', arguments: { task: 'B 任务' } };
+    let callIndex = 0;
+    const rounds: StreamDelta[][] = [
+      [
+        { type: 'tool_use', toolCall: cA },
+        { type: 'tool_use', toolCall: cB },
+        { type: 'done', finishReason: 'tool_use' },
+      ],
+      [
+        { type: 'text', content: '阶段性总结：A 链部分结果可用，B 链被中止' },
+        { type: 'done', finishReason: 'stop' },
+      ],
+    ];
+    vi.mocked(createLLMProvider).mockReturnValue({
+      chat: vi.fn(),
+      chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+        const deltas = rounds[callIndex] ?? rounds[rounds.length - 1]!;
+        callIndex++;
+        for (const d of deltas) yield d;
+      }),
+    });
+
+    let loopResult = '';
+    const loopPromise = runChatLoop(
+      sessChatId,
+      '并行查',
+      makeMainConfig(),
+      makeContext(),
+      undefined,
+      undefined,
+      undefined,
+      'ss-cyc-1',
+    ).then((t) => {
+      loopResult = t;
+      return t;
+    });
+
+    // 第一轮 LLM + 2 个 dispatch 事件发出（微任务冲刷）
+    await vi.advanceTimersByTimeAsync(0);
+    const contents = dispatchContents();
+    expect(contents).toHaveLength(2);
+
+    // 周期语境通知（主进程 routeDispatch 落锚点后下发的生产时序）
+    handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
+
+    // 周期中止注入到达（endCycle 注入载荷的子进程消费半边：user_note + cycleEnded）
+    emitChildIpcMessage({
+      type: 'steer',
+      streamSessionId: 'ss-cyc-1',
+      body: '【周期结束】用户已手动结束本对话周期。请基于已收回的部分结果聚合收尾。',
+      injectKind: 'user_note',
+      cycleEnded: 'user',
+    });
+
+    await loopPromise;
+    // 工具结果 = cycle_ended 标记：两链都被回填（不是 injected、不是 reject）
+    const round2 = chatStreamMessages()[1]!;
+    const toolMsgs = round2.filter((m) => m.role === 'tool');
+    expect(toolMsgs.map((m) => m.toolCallId)).toEqual(['cA', 'cB']);
+    for (const t of toolMsgs) {
+      expect(JSON.parse(t.content)).toEqual({ status: 'cycle_ended', reason: 'user' });
+    }
+    // 周期结束说明经 [用户中途补充] 进入聚合轮上下文（部分结果语境）
+    expect(
+      round2.some(
+        (m) => m.role === 'user' && m.content.includes('[用户中途补充]') && m.content.includes('周期结束'),
+      ),
+    ).toBe(true);
+    // 回合以聚合终文收尾 + steer 事件已 emit（持久化链路由 drain 统一发出）
+    expect(loopResult).toContain('阶段性总结');
+    expect(steerChunks().some((c) => (c.body ?? '').includes('周期结束'))).toBe(true);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// ④ boot 孤儿锚点收口（崩溃防线——Review Focus ③ 最后一层）
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('④ boot 孤儿锚点收口', () => {
+  /** 回拨锚点行 created_at（messages.created_at 为 ms 纪元） */
+  function backdateAnchors(sessionId: string, minusMs: number): void {
+    getDb()
+      .prepare(
+        `UPDATE messages SET created_at = created_at - ? WHERE session_id = ? AND event_type = 'cycle_anchor'`,
+      )
+      .run(minusMs, sessionId);
+  }
+
+  it('④ 超时已过 + 无在途链 → 扫描闭合（防 hasOpenCycle 永真退化）', () => {
+    insertCycleAnchor(sessChatId, ['T-gone']);
+    backdateAnchors(sessChatId, 61 * 60_000); // 默认 60min 已过
+    const closed = sweepOrphanCycleAnchors();
+    expect(closed).toBe(1);
+    expect(hasOpenCycle(sessChatId).open).toBe(false);
+  });
+
+  it('④ 未超时（新鲜锚点）→ 保持 open（周期可被恢复语义唤醒）', () => {
+    insertCycleAnchor(sessChatId, []);
+    expect(sweepOrphanCycleAnchors()).toBe(0);
+    expect(hasOpenCycle(sessChatId).open).toBe(true);
+  });
+
+  it('④ 超时已过但在途链在场 → 保持 open（链仍活，周期不误闭）', async () => {
+    insertCycleAnchor(sessChatId, []);
+    const { svc } = mkRouter();
+    await seedDispatch(svc, 'T-orphan-live');
+    backdateAnchors(sessChatId, 61 * 60_000);
+    expect(dispatchRegistry.get('T-orphan-live')?.status).toBe('in_flight');
+    expect(sweepOrphanCycleAnchors()).toBe(0);
+    expect(hasOpenCycle(sessChatId).open).toBe(true);
+  });
+
+  it('④ 0=关：看门狗停用——孤儿锚点不自动闭合', () => {
+    updateGlobalSettings({ cycleHardTimeoutMin: 0 });
+    insertCycleAnchor(sessChatId, []);
+    backdateAnchors(sessChatId, 30 * 24 * 60 * 60_000);
+    expect(sweepOrphanCycleAnchors()).toBe(0);
+    expect(hasOpenCycle(sessChatId).open).toBe(true);
+  });
+
+  it('④ RouterService.start() 接线：boot 启动即扫（超时孤儿闭合）', () => {
+    insertCycleAnchor(sessChatId, []);
+    backdateAnchors(sessChatId, 61 * 60_000);
+    const { svc } = mkRouter();
+    svc.start();
+    svc.stop();
+    expect(hasOpenCycle(sessChatId).open).toBe(false);
+  });
+});
