@@ -25,9 +25,10 @@ import type { AgentRuntimeOpts, ExpandedContext, SteerReplayItem } from './runti
 import { logger } from '../logger';
 import { getTask, updateTask, type TaskRow } from '../storage/tasks/repo';
 import { isTerminal } from '../storage/tasks/state-machine';
-import { submitRun, failRun, cancelActiveRun, emitRunChanged, emitHumanChanged, emitRemoteIntervene, type TaskRunChangedEvent, type HumanChangedEvent, type DeliverableInput, type LifecycleEventMessage } from '../task/lifecycle-runs';
+import { submitRun, failRun, cancelActiveRun, interruptRunForRestart, emitRunChanged, emitHumanChanged, emitRemoteIntervene, type TaskRunChangedEvent, type HumanChangedEvent, type DeliverableInput, type LifecycleEventMessage } from '../task/lifecycle-runs';
 import type { HumanRequestRow } from '../storage/tasks/human-requests-repo';
-import { finalizeStreamOnCrash, handleStreamChunk } from './stream-relay';
+import { finalizeStreamOnCrash, pushSessionMessage, handleStreamChunk } from './stream-relay';
+import { insertMessage } from '../storage/messages/repo';
 import { scheduleExtraction } from '../memory/extraction';
 import { resolveMaxToolCalls } from '../settings/crud';
 import { notifyExecutor } from '../task/executor';
@@ -863,8 +864,10 @@ export class AgentRunner {
    * onExit 回调接线）。对该子进程上仍未收尾的活跃 task：
    *   - 反注册 message handler + 清兜底计时器 + 移出活跃表
    *   - 仍处 'streaming' 的消息行 → 'failed' + 中文错误 final 事件
-   *     （finalizeStreamOnCrash，防止 renderer 永远显示"流式中"）
-   *   - 仍处 in_progress 的任务行 → 'failed'（state-machine 合法转换）
+   *     （finalizeStreamOnCrash，防止 renderer 永远显示"流式中"；exit(0) 且
+   *     带在途任务时文案用「回合中断」——spec §4.3 判死收敛）
+   *   - 仍处 in_progress 的任务行 → 判死收敛（spec §4.3）：exit(0) 中断续派
+   *     （run interrupted + 里程碑提示队长 followup），exit≠0/null → infra_crash 判死
    * 幂等：正常 end/task-end 路径已清理的 task 不在活跃表中，天然跳过。
    */
   handleChildExit(child: ChildProcess, code: number | null): void {
@@ -884,7 +887,9 @@ export class AgentRunner {
       // 崩溃/退出路径同款收割（与 finalizeActiveTask 同语义——组杀 + 逃逸补扫）
       reapProcessGroups(active.streamSessionId);
       this.sweepEscapes(active);
-      finalizeStreamOnCrash(active.streamSessionId, code);
+      finalizeStreamOnCrash(active.streamSessionId, code, {
+        interrupted: code === 0 && active.taskId !== null,
+      });
       if (active.taskId !== null) {
         if (shuttingDown) {
           // v2.6.0 关机保态（计划补强裁定 1）：正常退出的子进程 exit 不把
@@ -914,20 +919,59 @@ export class AgentRunner {
     }
   }
 
-  /** C2：崩溃时把仍处 in_progress 的任务行转 failed（其余状态不动——保持状态机合法性） */
+  /** C2 收敛（spec §4.3）：退出事件的结局判定——exit(0) 是正常自退，不判死任务。
+   *  exit≠0/null 且任务在途 → infra_crash 判死（四类 infra 之一）。
+   *  中断路径落里程碑提示队长 followup 续派（spec §4.4 同款语义）。 */
   private failTaskOnCrash(taskId: string, code: number | null): void {
     try {
       const row = getTask(taskId);
       if (!row || row.status !== 'in_progress') return;
-      const errorText =
-        code === null ? 'agent 运行时异常退出' : `agent 运行时异常退出（exit code=${code}）`;
-      // v2 收敛（§9.3 行1）：failRun——run failed(endedAt) + 未决请求 superseded +
-      // 任务 failed（errorMessage）+ completedAt 终态时间戳
-      failRun(taskId, errorText);
+      if (code === 0) {
+        // 回合边界竞态（理论不应发生——常驻上线后的防守路径）：不判死，中断续派
+        interruptRunForRestart(taskId, '运行时回合边界中断（可续派）');
+        this.insertInterruptMilestone(taskId, '运行时回合边界中断，待队长 followup 续派');
+        notifyExecutor();
+        return;
+      }
+      const errorText = code === null ? 'agent 运行时异常退出' : `agent 运行时异常退出（exit code=${code}）`;
+      // v2 收敛（§9.3 行1）：failRun——run failed(endedAt, outcome=infra_crash) +
+      // 未决请求 superseded + 任务 failed（errorMessage）+ completedAt 终态时间戳
+      failRun(taskId, errorText, 'infra_crash');
       // 崩溃收尾同样释放槽位——立即触发放行评估
       notifyExecutor();
     } catch (err) {
-      logger.warn('崩溃任务收尾失败', {
+      logger.warn('退出结局判定失败', {
+        taskId,
+        code,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  /** 中断续派里程碑（spec §4.3/§4.4 同款语义）：向任务会话落一条 system 消息，
+   *  提示队长 followup 续派。落库字段范式照抄 router-service maybeEmitProgressSegment
+   *  （sender='system' + insertMessage/pushSessionMessage 同路落库推送）——差异：
+   *  本行携带 taskId（task_id 列 + 正文内嵌，泳道归属依赖）。sessionId 两空则
+   *  warn 跳过；失败只 warn 不影响收尾链路（可见性是增强不是前提——notifyExecutor
+   *  不因里程碑失败而跳过）。 */
+  private insertInterruptMilestone(taskId: string, text: string): void {
+    try {
+      const row = getTask(taskId);
+      const sessionId = row?.sourceSessionId ?? row?.executionSessionId ?? null;
+      if (!sessionId) {
+        logger.warn('中断里程碑跳过：任务无可用会话落点', { taskId });
+        return;
+      }
+      const message = insertMessage({
+        sessionId,
+        sender: 'system',
+        eventType: 'm.room.message',
+        body: `【任务链中断】${text}（taskId=${taskId}）`,
+        taskId,
+      });
+      pushSessionMessage(message); // 随落库实时推送 renderer（与回执行同契约）
+    } catch (err) {
+      logger.warn('中断里程碑落库失败（不影响收尾链路）', {
         taskId,
         error: err instanceof Error ? err.message : String(err),
       });

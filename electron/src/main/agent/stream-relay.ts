@@ -242,13 +242,22 @@ function isDbNotReadyError(errText: string): boolean {
  * 由 AgentRunner.handleChildExit 调用：仍处于 'streaming' 的消息行
  * 置 'failed' 并补一条带错误文案的 final 事件（否则 renderer 永远显示"流式中"）。
  * 幂等：end 路径已收尾（status 非 streaming）时 no-op。
+ * 判死收敛（spec 2026-11-22 §4.3）：opts.interrupted=true（exit(0) 中断续派路径）
+ * 时错误文案用「回合中断」而非「异常退出」——消息行 status 仍 failed
+ * （UI 诚实呈现中断，v2.6.0 语义保留）。
  */
-export function finalizeStreamOnCrash(streamSessionId: string, exitCode: number | null): void {
+export function finalizeStreamOnCrash(
+  streamSessionId: string,
+  exitCode: number | null,
+  opts?: { interrupted?: boolean },
+): void {
   try {
     clearStreamSessionCache(streamSessionId);
     const msg = getMessageByStreamSessionId(streamSessionId);
     if (!msg || msg.status !== 'streaming') return;
-    const errorText = exitCode === null ? 'agent 运行时异常退出' : `agent 运行时异常退出（exit code=${exitCode}）`;
+    const errorText = opts?.interrupted
+      ? '回合中断（可续派）'
+      : exitCode === null ? 'agent 运行时异常退出' : `agent 运行时异常退出（exit code=${exitCode}）`;
     const buf = getEventBuffer();
     // 与 end 分支同契约：pending 先落盘再聚合回写 body + 推送更新行
     buf.flush();
