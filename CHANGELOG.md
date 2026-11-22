@@ -6,6 +6,17 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 调度线性化 P2（裁决协议 + 验收归队长 + run 悬挂根治）
+
+依据 spec `docs/specs/2026-11-22-dispatch-scheduling-linearization-design.md` §5（决议②：禁止子→用户提问）+ ba995fa8 悬挂实测诊断，续 P1 分支实施（六任务，`.superpowers/sdd/2026-11-22-dispatch-scheduling-p2/`）。
+
+### 调度线性化 P2
+- **裁决协议**（61add768 + 0199713b）：子 agent 新工具 `request_adjudication`（回合以 needs_input 收尾，task_reply body 换装 `{adjudication:{title,prompt,options}}` 载荷）+ `request_human` 对 dispatch 子 agent gating（origin 判定）；主进程 needs_input 裁决路由——链不进 done（in_flight + outcome='needs_input' + 心跳判死豁免）+ run/task waiting_human + **不建 human_requests 行**（队长不是 human）+ PM 直投【需裁决】系统行并 systemKickoff 唤醒队长拍板；旧格式 payload（无 adjudication 结构）维持旧行为（question 用户卡，存量链防御）
+- **队长代问**（ae44a260）：`request_human` 增可选 `relatedTaskId`（显式绑链落 task_id 列）与 `contextNote`（队长加注落 payloadJson）；用户卡片渲染任务 chip + 加注引用块
+- **验收归属队长**（7cee5561）：origin='dispatch' 的 submitRun 不建用户验收卡，改投 PM【待验收】唤醒；新队长工具 `accept_task` / `reject_task(reason)`（打回走既有 rework run 模型）；用户验收卡仅保留给 origin=user
+- **run 悬挂根治**（82e9e5e7 + 2c2b1ff9）：run 孤儿扫描（dispatch running 无 pending 请求且 15min 无进展 → interruptRunForRestart + PM 里程碑，根治 ba995fa8 悬挂形态；message_events 活性交叉防健康长跑误收）+ 裁决等待 30min 双通道超时提醒（PM 再催 + 用户顶层里程碑，消息行判重）+ 回执闸拦转等待（completed 回执遇未决人工请求转 waiting_human，不再 warn 丢回执）+ 验收权限机械闸（执行 agent 不得自验收 / origin=user 任务 agent 不得代答）+ executor 对 dispatch assigned 行让位（续派上下文归 PM followup，配额续跑标记行豁免）
+- **端到端回归锁**：`electron/tests/integration/adjudication-roundtrip.test.ts`——一条用例走完「dispatch 建链 → request_adjudication → PM【需裁决】→ 队长 followup → 子 agent 原 runtime 常驻复用续跑 → 提交 → PM【待验收】→ accept_task → completed」全链（真实 RouterService/桥/账本/lifecycle/AgentRunner/runTaskChatLoop），全程零用户卡；等待期常驻（resident 表 + kill 拒绝）与交付后按约销毁双语义一并锁死
+
 ## [未发布] — 调度线性化 P1（dispatch 判死收敛 / 常驻 runtime / 结局分层）
 
 依据 spec `docs/specs/2026-11-22-dispatch-scheduling-linearization-design.md`，实施计划 `.superpowers/sdd/2026-11-22-dispatch-scheduling-p1/`（9 任务，S00971840 实证取证驱动）。
