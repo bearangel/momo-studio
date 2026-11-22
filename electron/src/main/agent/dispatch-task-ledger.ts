@@ -105,6 +105,10 @@ export function ledgerInsertDispatch(input: DispatchLedgerInput): void {
         submittedAt: null,
         acceptedAt: null,
         archivedAt: null,
+        // assignee 同步复位为本轮派发对象（Task 6 Step 0：AgentRunner
+        // hasWaitingDispatchWork 按 assignee_agent_id 查询常驻判定——followup
+        // 复用链若改派他人，残留旧值会令常驻判定命中错误 agent）
+        assigneeAgentId: input.subAssignmentId,
       });
       startRun(input.taskId, { trigger: 'initial', executionSessionId: input.sessionId });
       return;

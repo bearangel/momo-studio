@@ -243,7 +243,8 @@ describe('runTaskChatLoop usage 传播（task-end / task_reply IPC）', () => {
     expect(taskEnd).toBeDefined();
     expect(taskEnd.toolCallsUsed).toBe(0);
     expect(taskEnd.usageTotal).toEqual({ promptTokens: 11, completionTokens: 13 });
-    expect(exitCode).toBe(0);
+    // 按 spec §4.1 常驻语义更新（原断言 exit(0)）：成功回合 standby 不退出
+    expect(exitCode).toBeNull();
   });
 
   it('dispatch 任务：task_reply 终态回执携带 usage_total（snake_case 线协议）', async () => {

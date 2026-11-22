@@ -23,6 +23,7 @@ import type { ChildProcess } from 'node:child_process';
 import type { WarmPool, WarmRuntime } from './warm-pool';
 import type { AgentRuntimeOpts, ExpandedContext, SteerReplayItem } from './runtime-config';
 import { logger } from '../logger';
+import { getDb } from '../storage/db';
 import { getTask, updateTask, type TaskRow } from '../storage/tasks/repo';
 import { isTerminal } from '../storage/tasks/state-machine';
 import { submitRun, failRun, cancelActiveRun, interruptRunForRestart, emitRunChanged, emitHumanChanged, emitRemoteIntervene, type TaskRunChangedEvent, type HumanChangedEvent, type DeliverableInput, type LifecycleEventMessage } from '../task/lifecycle-runs';
@@ -689,7 +690,15 @@ export class AgentRunner {
     if (active.taskId !== null) {
       this.transitionTaskTerminal(active, taskEndInfo);
     }
-    this.opts.warmPool.release(active.runtime);
+    // spec §4.1 任务期常驻：agent 名下仍有等待中的 dispatch 工作（waiting_human，
+    // P2 起含 waiting_leader）→ 保留 runtime 转 standby；否则按现状销毁。
+    // 判定在 transitionTaskTerminal 之后——刚收尾任务自身非终态（如
+    // request_human 落 waiting_human）同样命中（updateTask 先行，此处读到新态）
+    if (active.taskId !== null && this.hasWaitingDispatchWork()) {
+      this.opts.warmPool.releaseResident(this.opts.agentAssignmentId, active.runtime);
+    } else {
+      this.opts.warmPool.release(active.runtime);
+    }
     // 沙箱进程组收割（2026-09-25 生命周期立项）：任务（回合）拥有其进程组——
     // 后台 & 子进程（npm start 泄漏源）随回合收尾全组回收，主进程侧执行
     reapProcessGroups(active.streamSessionId);
@@ -834,6 +843,26 @@ export class AgentRunner {
         taskId,
         error: err instanceof Error ? err.message : String(err),
       });
+    }
+  }
+
+  /**
+   * 常驻判定（spec §4.1）：本 agent 名下是否存在「等待人/等待裁决」的 dispatch 行。
+   * 查询键 assignee_agent_id（ledger insert 投影保证写入，followup 复位同步刷新）。
+   * 查询失败不阻塞收尾——宁可少常驻（下回合冷启动）不可断链。
+   */
+  private hasWaitingDispatchWork(): boolean {
+    try {
+      const row = getDb()
+        .prepare(
+          `SELECT 1 FROM tasks
+            WHERE origin='dispatch' AND status='waiting_human' AND assignee_agent_id=?
+            LIMIT 1`,
+        )
+        .get(this.opts.agentAssignmentId);
+      return row !== undefined;
+    } catch {
+      return false;
     }
   }
 

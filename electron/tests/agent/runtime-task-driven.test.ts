@@ -7,7 +7,8 @@
 //   2. cfg.taskId 注入 RuntimeConfig.currentTaskId → MemoryProvider.getTaskContext 被调用
 //   3. cfg.dispatchContext.tool_budget 覆盖 maxToolCalls
 //   4. cfg.dispatchContext.tool_stream_session_id 作为 parentStreamSessionId 出现在 start chunk
-//   5. 成功路径发 task-end IPC + process.exit(0)
+//   5. 成功路径发 task-end IPC 后 standby 不退出（spec §4.1 常驻语义；退出路径
+//      只剩 shutdown / 致命错误 / 15min 自杀兜底）
 //   6. runChatLoop 抛错时发 end(error) chunk + task-end(error) + process.exit(1)
 //   7. parseConfig 解析 taskDriven 字段（默认 true / 显式 false / 非法 → true）
 //
@@ -460,7 +461,7 @@ describe('runTaskChatLoop（task-driven 模式入口）', () => {
     );
   });
 
-  it('成功路径：发 task-end IPC + process.exit(0)', async () => {
+  it('成功路径：发 task-end IPC 后 standby 不退出（spec §4.1 常驻语义）', async () => {
     mockProvider([
       { type: 'text', content: '完成' },
       { type: 'done', finishReason: 'stop' },
@@ -482,8 +483,9 @@ describe('runTaskChatLoop（task-driven 模式入口）', () => {
     expect(taskEnd.streamSessionId).toBe('sess-done');
     expect(taskEnd.taskId).toBe('task-done-1');
 
-    // process.exit(0)
-    expect(exitCode).toBe(0);
+    // 按 spec §4.1 常驻语义更新（原断言 exit(0)）：成功回合不退出——子进程
+    // standby 等待下一 task-config；退出路径只剩 shutdown / 致命错误 / 15min 兜底
+    expect(exitCode).toBeNull();
   });
 
   it('runChatLoop 抛错时发 end(error) chunk + task-end(error) IPC + process.exit(1)', async () => {
@@ -682,7 +684,7 @@ describe('runTaskChatLoop（task-driven 模式入口）', () => {
       // 重发确实发生（第一次 terminated、第二次完成）
       expect(call).toBe(2);
 
-      // 终态正常——无 error end，exit(0)
+      // 终态正常——无 error end；成功回合 standby 不退出（spec §4.1 常驻语义）
       const endChunk = streamChunks().find((c) => c.type === 'end') as {
         finishReason: string;
         error?: string;
@@ -690,7 +692,7 @@ describe('runTaskChatLoop（task-driven 模式入口）', () => {
       expect(endChunk).toBeDefined();
       expect(endChunk?.finishReason).not.toBe('error');
       expect(endChunk?.error).toBeUndefined();
-      expect(exitCode).toBe(0);
+      expect(exitCode).toBeNull();
     });
 
     it('重试上限：连续 terminated 耗尽 3 次后落入原 error 终态（不无限循环）', async () => {

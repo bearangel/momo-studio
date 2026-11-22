@@ -423,6 +423,11 @@ export async function bootRuntimeContext(config: RuntimeConfig): Promise<Runtime
   return buildRuntimeContext(config);
 }
 
+/** spec §4.1 常驻 standby 自杀阈值：15min 无 IPC 消息（> 父进程 10min 常驻空闲回收） */
+const STANDBY_SUICIDE_MS = 15 * 60_000;
+/** standby 自杀兜底巡检粒度（unref 计时器——不持有事件循环） */
+const STANDBY_WATCHDOG_INTERVAL_MS = 60_000;
+
 async function main(): Promise<void> {
   const config = parseConfig(JSON.parse(process.env.AGENT_CONFIG ?? '{}'));
   traceEnabled = config.devMode;
@@ -459,7 +464,9 @@ async function main(): Promise<void> {
   process.stdout.write('Agent runtime 已启动（task-driven 模式）\n');
 
   // task-config IPC handler：主进程 AgentRunner.executeTask 通过 child.send({type:'task-config',...})
-  // 注入 task 配置，runtime 收到后调 runTaskChatLoop 跑一次 chat loop 并退出。
+  // 注入 task 配置，runtime 收到后调 runTaskChatLoop 跑一回合 chat loop；回合结束后
+  // standby 等待下一个 task-config / shutdown（spec §4.1 任务期常驻——监听器常驻
+  // 注册，天然支持多回合）。
   // task-reply IPC handler：主进程 AgentRunner.notifyTaskReply 转发的子 agent 回执，
   // 经 handleTaskReplyIpc 消费（resolve 本进程 pendingReplies 里的 dispatch promise）。
   // shutdown handler：runtime-spawner.stopRuntime 发此消息优雅退出。
@@ -496,6 +503,25 @@ async function main(): Promise<void> {
     }
   };
   process.on('message', taskMessageListener);
+
+  // spec §4.1 常驻 standby 自杀兜底：回合制「跑完即 exit(0)」已废——子进程在
+  // 等待下一 task-config 期间存活（fork 的 IPC channel 引用持有事件循环）。
+  // 任何 IPC 消息（task-config / op 应答 / shutdown）刷新 lastMessageAt；
+  // 15min 无消息即自杀 exit(0)。取 15min（> 父进程 WarmPool 10min 常驻空闲
+  // 回收）：父进程存活时父侧计时先到、本兜底不触发；父进程崩溃成孤儿时父侧
+  // 计时不可达，本兜底保证孤儿最终退出。60s 巡检；计时器 unref（不持有事件
+  // 循环——语义纯兜底，不改变进程存活条件）。
+  let lastMessageAt = Date.now();
+  process.on('message', () => {
+    lastMessageAt = Date.now();
+  });
+  const standbyWatchdog = setInterval(() => {
+    if (Date.now() - lastMessageAt > STANDBY_SUICIDE_MS) {
+      process.stdout.write('standby 15min 无 IPC 消息，runtime 自杀退出\n');
+      process.exit(0);
+    }
+  }, STANDBY_WATCHDOG_INTERVAL_MS);
+  standbyWatchdog.unref();
 
   // P0 修复（boot 完成握手）：监听器注册完毕后向主进程发一次性 runtime-ready 信号。
   // 主进程 spawnForAgent 在收到本信号前不 resolve——否则 WarmPool.acquire会把
@@ -2034,7 +2060,9 @@ export async function runChatLoop(
  *   - streamSessionId：由 AgentRunner 预分配（cfg.streamSessionId），不再 randomUUID
  *   - 任务关联：cfg.taskId 注入 RuntimeConfig.currentTaskId → MemoryProvider.getTaskContext 拉 task 上下文
  *   - dispatch 嵌套：cfg.dispatchContext 设置时把 tool_stream_session_id 作为 parentStreamSessionId 传入
- *   - 生命周期：单 task 完成后立即 process.exit(0)（runtime 不再常驻）
+ *   - 生命周期（spec §4.1 任务期常驻）：单 task 完成后不退出——发 task-end 后
+ *     回到 task-config 消息等待（standby），下一回合零冷启动续跑；退出路径仅
+ *     shutdown IPC / 致命错误（exit 1）/ 15min 无消息自杀兜底
  *
  * 主进程 → runtime IPC 契约：
  *   - 入：{ type: 'task-config', ... } / { type: 'task-reply', reply }（PM 等 dispatch 回执）
@@ -2054,6 +2082,9 @@ export async function runChatLoop(
  *   1. process.send(msg, callback) → callback 内 exit
  *   2. 2 秒兜底超时防 callback 永不触发（极端情况如 IPC channel 已断）
  *   3. process.send 不存在（非 fork 模式）时直接 exit
+ *
+ * spec §4.1 常驻化后仅剩 shutdown / 致命错误路径调用（成功路径改走
+ * sendTaskEndFlushed——回合结束不退出，子进程 standby 等下一 task-config）。
  */
 function sendTaskEndAndExit(msg: Record<string, unknown>, exitCode: number): void {
   // 必须以 process.send(...) 方法调用形式发送：Node 内部实现读取 this.connected，
@@ -2072,6 +2103,29 @@ function sendTaskEndAndExit(msg: Record<string, unknown>, exitCode: number): voi
   process.send(msg, () => {
     clearTimeout(forceTimer);
     process.exit(exitCode);
+  });
+}
+
+/**
+ * task-end IPC 发送（flush 语义但不退出——spec §4.1 常驻 standby）：
+ * 与 sendTaskEndAndExit 同款「以方法调用形式发送」纪律（this 绑定，P0 教训）。
+ * 回合结束后子进程回到消息等待（fork 的 IPC channel 引用持有事件循环），
+ * 进程存活本身保证写队列冲刷——I3 的「exit 抢先丢消息」竞态随 exit 一并
+ * 消失，无需 2s 兜底等待，也不阻塞回合返回。回调仅吞异步写失败（通道
+ * 半关——父进程已死/已 kill 时本进程由 15min 自杀兜底收尾）。
+ */
+function sendTaskEndFlushed(msg: Record<string, unknown>): void {
+  // 哨兵门：宿主/测试进程不发（MOMO_RUNTIME_CHILD 见 spawnForAgent）
+  if (process.env.MOMO_RUNTIME_CHILD !== '1') {
+    return;
+  }
+  if (!process.send) {
+    return;
+  }
+  process.send(msg, (err) => {
+    if (err !== null) {
+      process.stderr.write(`task-end IPC 写失败（standby 等待自杀兜底）: ${err.message}\n`);
+    }
   });
 }
 
@@ -2380,7 +2434,10 @@ export async function runTaskChatLoop(
     return;
   }
 
-  sendTaskEndAndExit(
+  // spec §4.1 常驻 standby：成功回合只发 task-end 不退出——回到 task-config
+  // 消息等待（监听器常驻注册，天然支持多回合）；进程存活保证 flush。退出留给
+  // shutdown IPC / 致命错误（exit 1）/ 15min 自杀兜底三条路径。
+  sendTaskEndFlushed(
     {
       type: 'task-end',
       streamSessionId,
@@ -2388,7 +2445,6 @@ export async function runTaskChatLoop(
       toolCallsUsed: stats.toolCallsUsed,
       ...(stats.usageTotal ? { usageTotal: stats.usageTotal } : {}),
     },
-    0,
   );
 }
 
