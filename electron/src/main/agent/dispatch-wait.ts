@@ -134,12 +134,20 @@ export function sessionCycleCtx(sessionId: string | undefined): { cycleNo: numbe
  * 消费主进程下发的 cycle-context IPC 消息（AgentRunner.notifyCycleContext →
  * child.send）：形状校验后转 applyCycleContext；非法载荷静默忽略不抛
  * （宁少周期不可断会话——等待退回既有超时语义，绝不崩 runtime）。
+ * cycleNo 收紧 Number.isFinite——NaN/Infinity 是 number 但不是合法周期号
+ * （T2 评审 minor：防畸形载荷把 NaN 灌进 cycleSessions 污染后续匹配）。
  */
 export function handleCycleContextIpc(msg: unknown): void {
   if (typeof msg !== 'object' || msg === null) return;
   const m = msg as { type?: string; sessionId?: unknown; cycleNo?: unknown };
   if (m.type !== 'cycle-context') return;
-  if (typeof m.sessionId !== 'string' || typeof m.cycleNo !== 'number') return;
+  if (
+    typeof m.sessionId !== 'string' ||
+    typeof m.cycleNo !== 'number' ||
+    !Number.isFinite(m.cycleNo)
+  ) {
+    return;
+  }
   applyCycleContext(m.sessionId, m.cycleNo);
 }
 
@@ -254,7 +262,14 @@ export function handleCycleClosedIpc(msg: unknown): void {
   if (typeof msg !== 'object' || msg === null) return;
   const m = msg as { type?: string; sessionId?: unknown; cycleNo?: unknown };
   if (m.type !== 'cycle-closed') return;
-  if (typeof m.sessionId !== 'string' || typeof m.cycleNo !== 'number') return;
+  // cycleNo 收紧 Number.isFinite（与 handleCycleContextIpc 同纪律——NaN 非合法周期号）
+  if (
+    typeof m.sessionId !== 'string' ||
+    typeof m.cycleNo !== 'number' ||
+    !Number.isFinite(m.cycleNo)
+  ) {
+    return;
+  }
   applyCycleClosed(m.sessionId, m.cycleNo);
 }
 

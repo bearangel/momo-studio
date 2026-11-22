@@ -68,7 +68,7 @@ import { registerLane, __clearLaneForTest } from '../../src/main/agent/session-l
 import { INTERNAL_EVENT_MSG, type InternalEventMsg } from '../../src/main/agent/internal-event';
 import { createLLMProvider } from '../../src/main/agent/llm-provider';
 import type { StreamDelta } from '../../src/main/agent/llm-provider';
-import { runChatLoop, type RuntimeContext } from '../../src/main/agent/runtime-entry';
+import { runChatLoop, createTaskMessageListener, type RuntimeContext } from '../../src/main/agent/runtime-entry';
 import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
 import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
 import { buildToolRegistry } from '../../src/main/agent/tools';
@@ -424,9 +424,24 @@ describe('① 子进程真实语义（dispatch-wait 级）', () => {
     expect(sessionCycleCtx(sessChatId)).toBeUndefined();
 
     // 门禁锁：语境清后，同会话新 dispatch 不再携带周期语境 → stage 超时恢复（3+6min 拒绝）。
+    // ctx 解析照生产链（runtime-entry doExecuteTool：sessionCycleCtx(executionSessionId)
+    // 解析后透传 executeDispatch 第 9 参）——先断言解析结果为 undefined 再透传，
+    // 防「不传参恰好也不装超时」的假等价（T5 评审 2a）。
     // 断言先挂再推时钟——reject 在时钟推进中落地，晚挂 handler 会留一个
     // microtask 边界的无主 rejection（vitest 报 Unhandled）
-    const p3 = executeDispatch('ui', 'C 任务', cfg, 'ss-c3', 'ss-pm-lead', sessChatId);
+    const p3ctx = sessionCycleCtx(sessChatId);
+    expect(p3ctx).toBeUndefined();
+    const p3 = executeDispatch(
+      'ui',
+      'C 任务',
+      cfg,
+      'ss-c3',
+      'ss-pm-lead',
+      sessChatId,
+      undefined,
+      undefined,
+      p3ctx,
+    );
     const p3rejection = expect(p3).rejects.toThrow('回执超时');
     await vi.advanceTimersByTimeAsync(180_000 + 360_000);
     await p3rejection;
@@ -446,6 +461,34 @@ describe('① 子进程真实语义（dispatch-wait 级）', () => {
 
     handleCycleClosedIpc({ type: 'cycle-closed', sessionId: sessChatId, cycleNo: 1 });
     expect(sessionCycleCtx(sessChatId)).toBeUndefined();
+  });
+
+  it('① cycle-closed 走真实 child IPC 监听器：createTaskMessageListener 分发表 + emitChildIpcMessage 投递（T5 评审 2b）', () => {
+    // 生产装配形态：runtime-entry main() 经 createTaskMessageListener 注册
+    // process.on('message')——此处注册同款工厂产出，消息经 emitChildIpcMessage
+    // 直投全部 'message' 监听者（同 diff 内 steer 分支先例）。消费不经过手写
+    // 调用——分发表本体（cycle-context → applyCycleContext / cycle-closed →
+    // applyCycleClosed）在真实监听器上执行。
+    const listener = createTaskMessageListener(makeConfig(), makeContext());
+    process.on('message', listener);
+    try {
+      emitChildIpcMessage({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 3 });
+      expect(sessionCycleCtx(sessChatId)).toEqual({ cycleNo: 3 });
+
+      emitChildIpcMessage({ type: 'cycle-closed', sessionId: sessChatId, cycleNo: 3 });
+      expect(sessionCycleCtx(sessChatId)).toBeUndefined();
+
+      // 迟到旧周期闭合不清新周期语境（监听器内 applyCycleClosed 的 cycleNo 匹配防御）
+      emitChildIpcMessage({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 4 });
+      emitChildIpcMessage({ type: 'cycle-closed', sessionId: sessChatId, cycleNo: 3 });
+      expect(sessionCycleCtx(sessChatId)).toEqual({ cycleNo: 4 });
+
+      // 非法载荷经监听器静默忽略（NaN cycleNo——T6 收紧后的 Number.isFinite 门）
+      emitChildIpcMessage({ type: 'cycle-context', sessionId: sessChatId, cycleNo: Number.NaN });
+      expect(sessionCycleCtx(sessChatId)).toEqual({ cycleNo: 4 });
+    } finally {
+      process.off('message', listener);
+    }
   });
 });
 

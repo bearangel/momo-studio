@@ -1,0 +1,923 @@
+// electron/tests/integration/cycle-sync-roundtrip.test.ts
+//
+// 对话周期模型 C1 Task 6：周期同步端到端回归锁（spec 2026-11-22 §4/§5 + §11 锁 1/4/5/6）。
+// 四场景在真实全链（RouterService + internal-event-bridge + AgentRunner/WarmPool +
+// runTaskChatLoop + dispatchRegistry + lifecycle 账本 + 真实 SQLite）上走完周期闭环：
+//
+//   ① 周期同步（§11 锁 1）——用户消息开周期 → 队长一回合内并行派 3 链 → 同步挂起
+//      （周期内 messages 系统行只有 cycle_anchor 一条——无待验收/回执刷屏、
+//      队长零独立唤醒 task-config）→ 全 settle → 聚合轮一次拿到 3 份回执
+//   ② 中途修正（§5.3 决议④修正版）——挂起中用户输入 → 8s 合批 → steer 注入 →
+//      已 settle 链不受扰、挂起链以 injected 回填 → 队长决策轮（上下文含注入）
+//      → 重派修正链（锚点追加）→ 周期继续 → 最终聚合——全程同一回合
+//   ③ 中止（§5.4）——endCycle('user') → 在途链收口（registry/账本 cancelled +
+//      子流 abort 广播）+ 挂起批 cycle_ended 回填 → 部分结果语境聚合 + 锚点
+//      closed + 子进程周期语境清 + 周期闭合后队长按约销毁（非常驻）
+//   ④ 恢复（§5.2 / Review Focus ③）——挂起期 kill 队长 → 锚点行在库（周期不丢）
+//      → 重启对账 reconcileDispatchTasksAtBoot（P1 机器）收口未完链 + 已完链
+//      回执在库 → 用户消息唤醒经注入回落派发（车道已随进程消亡——steer 不可达）
+//
+// 夹具保真度（momo-test-rules）：真实 RouterService / 桥 / runner / runTaskChatLoop
+// 全链——PM 与子 agent 的「子进程」是收 task-config 即在本进程跑真实回合的壳
+// （adjudication-roundtrip 同款）；mock 只落在 LLM provider、子进程壳与
+// process.send 桩。周期簿记断言直查 messages 表（spec §10 数据契约），不经
+// cycle-state 转发。P2 待验收直投（deliverAcceptanceToPm 的 systemKickoff 立即
+// 唤醒）不装配 acceptance sink——那是 C4 退役清单项（spec §9），与本锁的周期
+// 机器正交；C1 各套件（cycle-lifecycle / cycle-inject / cycle-dispatch-barrier）
+// 同口径。
+//
+// 红绿对照协议（Task 6 交付 ④）：本文件在 C1 前基线（15e6e0b2）上运行时场景①
+// 为**断言级红**（锚点行 0 条 / 系统行 0 条——周期簿记不存在，其余全链机器照跑），
+// 场景②③④为行为级红（注入合批/周期语境/endCycle 机器缺位）。为此本文件对 C1
+// 新增导出（cycle-state / cycle-lifecycle / dispatch-wait 周期面 / runtime-entry
+// 监听器工厂）一律经命名空间可选访问，不静态具名导入——基线上这些导出为
+// undefined，测试主体仍可执行到断言。
+import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import type { ChildProcess } from 'node:child_process';
+
+// mock electron：routeDispatch → lane-status → stream-relay 的 BrowserWindow 推送
+// 在测试环境静默降级（cycle-lifecycle.test.ts 同款）
+vi.mock('electron', () => ({
+  BrowserWindow: {
+    getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: vi.fn() } }],
+  },
+  ipcMain: { handle: vi.fn(), on: vi.fn() },
+}));
+
+// extraction 最小 mock，防真实提取链跨模块读写测试库（adjudication-roundtrip 同款）
+vi.mock('../../src/main/memory/extraction', () => ({
+  scheduleExtraction: vi.fn(),
+}));
+
+// 必须在 import runtime-entry 之前 mock llm-provider（vi.mock 会被 hoist）
+vi.mock('../../src/main/agent/llm-provider', () => ({
+  createLLMProvider: vi.fn(),
+}));
+
+import { createLLMProvider } from '../../src/main/agent/llm-provider';
+import type { StreamDelta } from '../../src/main/agent/llm-provider';
+import * as runtimeEntryMod from '../../src/main/agent/runtime-entry';
+import type { RuntimeContext } from '../../src/main/agent/runtime-entry';
+import type { RuntimeConfig, TaskConfig } from '../../src/main/agent/runtime-config';
+import { buildToolRegistry } from '../../src/main/agent/tools';
+import {
+  __setMemoryProviderForTest,
+  __resetMemoryProviderForTest,
+  type MemoryProvider,
+} from '../../src/main/memory';
+import { AgentRunner } from '../../src/main/agent/agent-runner';
+import { WarmPool } from '../../src/main/agent/warm-pool';
+import { RouterService } from '../../src/main/agent/router-service';
+import {
+  dispatchRegistry,
+  __resetDispatchRegistryForTest,
+} from '../../src/main/agent/dispatch-registry';
+import { setBridgeRouter, handleChildMessage } from '../../src/main/agent/internal-event-bridge';
+import {
+  INTERNAL_EVENT_MSG,
+  sendDispatchEvent,
+  sendTaskReplyEvent,
+  type InternalEventMsg,
+} from '../../src/main/agent/internal-event';
+import { TASK_REPLY_EVENT_TYPE } from '../../src/main/agent/dispatch';
+import * as dispatchWaitMod from '../../src/main/agent/dispatch-wait';
+import { __clearLaneForTest } from '../../src/main/agent/session-lane';
+import { reconcileDispatchTasksAtBoot } from '../../src/main/agent/dispatch-task-ledger';
+import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import {
+  insertSession,
+  addSessionMember,
+} from '../../src/main/storage/sessions/repo';
+import { listMessagesBySession } from '../../src/main/storage/messages/repo';
+import { getTask } from '../../src/main/storage/tasks/repo';
+import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
+import { emitChildIpcMessage } from '../agent/child-ipc-sim';
+
+const { runTaskChatLoop } = runtimeEntryMod;
+
+// === 常量（与生产对齐；具名导入 C1 新导出会破坏基线运行，故常量化） ===
+
+/** 周期用户注入合批窗口（router-service INJECT_DEBOUNCE_MS，spec §5.3 决议④） */
+const INJECT_DEBOUNCE_MS = 8_000;
+
+// === 夹具 ===
+
+const tmpRoot = path.join(
+  os.tmpdir(),
+  `ap-cycle-sync-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+);
+
+let sessId = '';
+
+/** process.send 捕获的内部事件信封（生产信封原样） */
+const internalEvents: InternalEventMsg[] = [];
+
+/** 子 runtime 的非内部上行（chunk / task-end——广播给全部 runner 侧 handler） */
+const childUpstream: Array<Record<string, unknown>> = [];
+
+/** 各「子进程」壳注册的 runner 侧 message handler（上行广播目标——各自按流过滤） */
+const childMessageHandlers = new Set<(msg: unknown) => void>();
+
+/** 生产 taskMessageListener（C1 监听器工厂产出；基线上工厂缺失 → null，周期 IPC 消息按基线语义丢弃） */
+let prodListener: ((msg: unknown) => Promise<void>) | null = null;
+
+/** PM provider 的 chatStream 各轮调用（messages 断言源） */
+const pmChatCalls: Array<Array<{ role: string; toolCallId?: string; content: string }>> = [];
+
+/** 挂起闸门：命中的子回合停在 gate 上（场景②③的慢链），测试显式放行 */
+let gateMatch: ((firstUserContent: string) => boolean) | null = null;
+let gatePromise: Promise<void> = Promise.resolve();
+
+const stubMemoryProvider: MemoryProvider = {
+  getTaskContext: async () => null,
+  getConversationContext: async () => ({ messages: [] }),
+  getAgentContext: async () => ({ preferences: [], learnedPatterns: [] }),
+  getUserContext: async () => ({ preferences: [] }),
+  getWorkspaceContext: async () => null,
+  getPinnedContext: async () => ({ hint: '', truncatedCount: 0, pinnedIds: [] }),
+  searchMemories: async () => { throw new Error('测试 stub 不落库'); },
+  saveMemory: async () => { throw new Error('测试 stub 不落库'); },
+  deleteMemory: async () => { throw new Error('测试 stub 不落库'); },
+};
+
+function seedAgentInstance(instanceId: string): void {
+  const db = getDb();
+  db.prepare(
+    `INSERT INTO agent_definitions
+       (id, name, slug, version, runtime, system_prompt, default_tools, default_mcps,
+        default_skills, source, description, icon_emoji, model_provider_id, model_name, task_driven)
+     VALUES (?, ?, ?, '1.0.0', 'declarative', 'p', '[]', '[]', '[]', 'custom', '', '🤖', 'prov-1', 'm', 1)`,
+  ).run(instanceId, instanceId, instanceId);
+  db.prepare(
+    `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
+     VALUES (?, 'ws', ?, ?)`,
+  ).run(instanceId, instanceId, `agent-${instanceId}`);
+}
+
+function setupDb(): void {
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  process.env.AP_USER_DATA_DIR = tmpRoot;
+  runMigrations();
+  const db = getDb();
+  db.prepare(
+    `INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES ('ws', 'T', '/tmp', '@o')`,
+  ).run();
+  for (const inst of ['inst-pm', 'inst-sub1', 'inst-sub2', 'inst-sub3']) seedAgentInstance(inst);
+  const sess = insertSession({ workspaceId: 'ws', title: '周期同步全链', kind: 'chat' });
+  addSessionMember(sess.id, 'inst-pm', true);
+  addSessionMember(sess.id, 'inst-sub1', false);
+  addSessionMember(sess.id, 'inst-sub2', false);
+  addSessionMember(sess.id, 'inst-sub3', false);
+  sessId = sess.id;
+}
+
+function makeConfig(overrides: Partial<RuntimeConfig> = {}): RuntimeConfig {
+  return {
+    agentAssignmentId: 'inst-pm',
+    agentUserId: 'agent-inst-pm',
+    systemPrompt: 'x',
+    modelName: 'pm-model',
+    llmApiKey: 'k',
+    workspaceDir: '/tmp',
+    workspaceId: 'ws',
+    role: 'main',
+    subAgents: [
+      { slug: 'ui', assignmentId: 'inst-sub1', description: 'UI' },
+      { slug: 'fe', assignmentId: 'inst-sub2', description: 'FE' },
+      { slug: 'be', assignmentId: 'inst-sub3', description: 'BE' },
+    ],
+    skills: [],
+    mcpNames: [],
+    allowedTools: [],
+    deniedTools: [],
+    isLeader: true,
+    devMode: false,
+    maxToolCalls: -1,
+    contextWindow: 0,
+    outputTokens: 0,
+    ...overrides,
+  };
+}
+
+function subConfigOf(assignmentId: string): RuntimeConfig {
+  return makeConfig({
+    agentAssignmentId: assignmentId,
+    agentUserId: `agent-${assignmentId}`,
+    modelName: 'sub-model',
+    role: 'sub',
+    subAgents: [],
+    isLeader: false,
+    maxToolCalls: 10,
+  });
+}
+
+function makeCtx(): RuntimeContext {
+  const mockWsFs = {
+    readFile: vi.fn().mockResolvedValue(Buffer.from('')),
+    writeFile: vi.fn().mockResolvedValue(undefined),
+    listDir: vi.fn().mockResolvedValue([]),
+  } as unknown as WorkspaceFS;
+  const mockSkillRegistry = {
+    list: () => [],
+    getIndex: () => '',
+  } as unknown as RuntimeContext['skillRegistry'];
+  return {
+    wsFs: mockWsFs,
+    skillRegistry: mockSkillRegistry,
+    tools: [],
+    systemPrompt: 'You are a helpful assistant.',
+    workspaceId: 'ws',
+    workspaceDir: '/tmp/test',
+    creatorUserId: '@o',
+    roomId: sessId,
+    streamSessionId: 'test-session',
+    sendStreamChunk: () => {},
+    toolModules: buildToolRegistry({
+      wsFs: mockWsFs,
+      workspaceId: 'ws',
+      workspaceDir: '/tmp/test',
+      creatorUserId: '@o',
+      skillRegistry: mockSkillRegistry,
+      streamSessionId: 'test-session',
+      roomId: sessId,
+      sendStreamChunk: () => {},
+      permissionConfig: { allowedTools: [], deniedTools: [] },
+    }),
+  };
+}
+
+/** 会跑真实回合的「子进程」壳：task-config → 本进程 runTaskChatLoop；
+ *  其余下行（task-reply / cycle-context / cycle-closed / steer / abort）经
+ *  emitChildIpcMessage 直投 process 'message' 监听者（生产子进程同款到达面）。 */
+function mkRoundChild(config: RuntimeConfig): { child: ChildProcess; sent: Array<Record<string, unknown>> } {
+  const sent: Array<Record<string, unknown>> = [];
+  const child = {
+    pid: 4300 + Math.floor(Math.random() * 1000),
+    on: vi.fn((event: string, h: (...args: unknown[]) => void) => {
+      if (event === 'message') childMessageHandlers.add(h as (msg: unknown) => void);
+    }),
+    off: vi.fn((event: string, h: (...args: unknown[]) => void) => {
+      if (event === 'message') childMessageHandlers.delete(h as (msg: unknown) => void);
+    }),
+    connected: true,
+    exitCode: null,
+    kill: vi.fn(),
+    send: vi.fn((msg: unknown): boolean => {
+      sent.push(msg as Record<string, unknown>);
+      const m = msg as { type?: string };
+      if (m?.type === 'task-config') {
+        void runTaskChatLoop(msg as TaskConfig, config, makeCtx());
+      } else {
+        emitChildIpcMessage(msg);
+      }
+      return true;
+    }),
+  } as unknown as ChildProcess;
+  return { child, sent };
+}
+
+/** 纯记录壳（不跑回合——场景④的崩溃前宿主与对账后唤醒宿主） */
+function mkPlainChild(): { child: ChildProcess; sent: Array<Record<string, unknown>> } {
+  const sent: Array<Record<string, unknown>> = [];
+  const child = {
+    pid: 4600 + Math.floor(Math.random() * 1000),
+    on: vi.fn(),
+    off: vi.fn(),
+    connected: true,
+    exitCode: null,
+    kill: vi.fn(),
+    send: vi.fn((msg: unknown): boolean => {
+      sent.push(msg as Record<string, unknown>);
+      return true;
+    }),
+  } as unknown as ChildProcess;
+  return { child, sent };
+}
+
+/** 已发出的 dispatch 内部事件 content（按发出顺序） */
+function dispatchContents(): Array<Record<string, unknown>> {
+  return internalEvents
+    .filter((e) => e.eventType === 'io.momo-studio.dispatch')
+    .map((e) => e.content);
+}
+
+/** 会话内系统行（sender='system'——周期簿记断言的权威面） */
+function systemRows(): Array<{ eventType: string; body: string; taskId: string | null }> {
+  return listMessagesBySession(sessId)
+    .filter((m) => m.sender === 'system')
+    .map((m) => ({ eventType: m.eventType ?? '', body: m.body, taskId: m.taskId ?? null }));
+}
+
+/** 周期锚点行 body 载荷（无锚点 → null） */
+function anchorPayload(): { cycleNo: number; taskIds: string[]; status: string } | null {
+  const row = systemRows().find((r) => r.eventType === 'cycle_anchor');
+  return row ? JSON.parse(row.body) : null;
+}
+
+function sentTaskConfigs(sent: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  return sent.filter((m) => m?.type === 'task-config');
+}
+
+/** 壳 child 的 kill 调用计数（壳内 kill 是 vi.fn——常驻/销毁断言源） */
+function killCalls(child: ChildProcess): number {
+  return (child.kill as unknown as ReturnType<typeof vi.fn>).mock.calls.length;
+}
+
+/** fake 时钟下的确定性收敛：小步推进直至谓词成立（微任务链随推进冲刷） */
+async function settleUntil(pred: () => boolean, what: string, maxMs = 4_000): Promise<void> {
+  for (let elapsed = 0; elapsed < maxMs; elapsed += 20) {
+    if (pred()) return;
+    await vi.advanceTimersByTimeAsync(20);
+  }
+  if (!pred()) {
+    // 超时诊断快照（事件面/上行面/队长轮次——失败排查的一手现场）
+    // eslint-disable-next-line no-console
+    console.error('settleUntil 超时现场', {
+      what,
+      internalEvents: internalEvents.map(
+        (e) => `${e.eventType}:${String((e.content as { task_id?: string }).task_id ?? '')}`,
+      ),
+      upstreamTypes: childUpstream.map(
+        (c) => `${String(c.type)}:${String(c.streamSessionId ?? '')}`,
+      ),
+      pmCalls: pmChatCalls.length,
+    });
+    throw new Error(`settleUntil 超时：${what}`);
+  }
+}
+
+/** 装配 LLM mock：PM 按脚本逐轮；子 agent 按任务正文回执（可被闸门挂起/中止） */
+function installLlm(pmRounds: StreamDelta[][]): void {
+  vi.mocked(createLLMProvider).mockReset();
+  pmChatCalls.length = 0;
+  let pmRound = 0;
+  vi.mocked(createLLMProvider).mockImplementation(((model: { model?: string }) => {
+    const isPm = model?.model === 'pm-model';
+    if (isPm) {
+      return {
+        chat: vi.fn(),
+        chatStream: vi.fn(async function* (msgs: unknown): AsyncGenerator<StreamDelta> {
+          // 快照：runChatLoop 跨轮复用并增长同一 messages 数组——按引用存会看到
+          // 后续轮追加的 tool 行，断言口径失真
+          pmChatCalls.push(
+            (msgs as Array<{ role: string; toolCallId?: string; content: string }>).map((m) => ({
+              ...m,
+            })),
+          );
+          const deltas = pmRounds[pmRound] ?? [
+            { type: 'text', content: '（脚本耗尽兜底）' } as StreamDelta,
+            { type: 'done', finishReason: 'stop' } as StreamDelta,
+          ];
+          pmRound += 1;
+          for (const d of deltas) yield d;
+        }),
+      };
+    }
+    return {
+      chat: vi.fn(),
+      chatStream: vi.fn(async function* (
+        msgs: Array<{ role: string; content?: string }>,
+        _tools: unknown,
+        signal?: AbortSignal,
+      ): AsyncGenerator<StreamDelta> {
+        const firstUser = String(msgs.find((m) => m.role === 'user')?.content ?? '');
+        if (gateMatch?.(firstUser)) {
+          // 与 abort race：中止到达即放行（chatStream 检测 aborted 抛 AbortError）
+          await Promise.race([
+            gatePromise,
+            new Promise<void>((resolve) => {
+              signal?.addEventListener('abort', () => resolve(), { once: true });
+            }),
+          ]);
+          if (signal?.aborted) {
+            const e = new Error('The operation was aborted');
+            e.name = 'AbortError';
+            throw e;
+          }
+        }
+        yield { type: 'text', content: `回执:${firstUser}` };
+        yield { type: 'done', finishReason: 'stop' };
+      }),
+    };
+  }) as unknown as typeof createLLMProvider);
+}
+
+/** 组装四 runner 真实 RouterService（PM + 三子；spawn 各自产新壳） */
+function mkCycleRigs(): {
+  svc: RouterService;
+  pmRigs: Array<{ child: ChildProcess; sent: Array<Record<string, unknown>> }>;
+  subRigs: Array<{ child: ChildProcess; sent: Array<Record<string, unknown>> }>;
+} {
+  const pmRigs: Array<{ child: ChildProcess; sent: Array<Record<string, unknown>> }> = [];
+  const subRigs: Array<{ child: ChildProcess; sent: Array<Record<string, unknown>> }> = [];
+  const spawnPm = vi.fn(async (): Promise<ChildProcess> => {
+    const rig = mkRoundChild(makeConfig());
+    pmRigs.push(rig);
+    return rig.child;
+  });
+  // 每个目标 agent 独立 spawn 闭包：壳的 config.agentUserId 必须与 runner 的
+  // assignment 一致——task_reply 的 B2 身份校验（resolveSender 反查 ≠ 链目标
+  // 即拒）与 routeDispatch 的成员判定都按它对账
+  const mkSpawnSub = (assignmentId: string) =>
+    vi.fn(async (): Promise<ChildProcess> => {
+      const rig = mkRoundChild(subConfigOf(assignmentId));
+      subRigs.push(rig);
+      return rig.child;
+    });
+  const mkRunner = (assignmentId: string, spawn: () => Promise<ChildProcess>): AgentRunner =>
+    new AgentRunner({
+      agentAssignmentId: assignmentId,
+      agentUserId: `agent-${assignmentId}`,
+      workspaceId: 'ws',
+      warmPool: new WarmPool({ spawn }),
+      taskEndGraceMs: 60_000,
+    });
+  const svc = new RouterService({
+    runners: new Map<string, AgentRunner>([
+      ['inst-pm', mkRunner('inst-pm', spawnPm)],
+      ['inst-sub1', mkRunner('inst-sub1', mkSpawnSub('inst-sub1'))],
+      ['inst-sub2', mkRunner('inst-sub2', mkSpawnSub('inst-sub2'))],
+      ['inst-sub3', mkRunner('inst-sub3', mkSpawnSub('inst-sub3'))],
+    ]),
+  });
+  return { svc, pmRigs, subRigs };
+}
+
+// === 全局 beforeEach / afterEach ===
+
+describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11）', () => {
+  let exitSpy: MockInstance<typeof process.exit>;
+  const originalSend = process.send;
+  let svc: RouterService | null = null;
+
+  beforeEach(() => {
+    internalEvents.length = 0;
+    childUpstream.length = 0;
+    childMessageHandlers.clear();
+    gateMatch = null;
+    gatePromise = Promise.resolve();
+    setupDb();
+    __resetDispatchRegistryForTest();
+    __clearLaneForTest();
+    dispatchWaitMod.__resetBgStateForTest();
+    dispatchWaitMod.__resetCycleStateForTest?.();
+    __setMemoryProviderForTest(stubMemoryProvider);
+    vi.useFakeTimers();
+
+    // process.send 桩：内部事件信封进真实桥（信封 sender 即生产 spawner 闭包
+    // 身份的等价物——adjudication-roundtrip 同款）；其余上行广播给 runner 侧 handler
+    process.env.MOMO_RUNTIME_CHILD = '1';
+    process.send = ((msg: unknown, callback?: (err: Error | null) => void): boolean => {
+      const m = msg as { type?: string };
+      if (m?.type === INTERNAL_EVENT_MSG) {
+        const env = msg as InternalEventMsg;
+        internalEvents.push(env);
+        handleChildMessage(msg, env.sender);
+      } else {
+        childUpstream.push(msg as Record<string, unknown>);
+        for (const h of [...childMessageHandlers]) h(msg);
+      }
+      if (callback) callback(null);
+      return true;
+    }) as NonNullable<typeof process.send>;
+
+    // 生产子进程下行 IPC 消费面（runtime-entry main() 同款监听器）：
+    // task-reply → 回执 resolve；cycle-context / cycle-closed → 周期语境。
+    // 基线（pre-C1）未导出监听器工厂——回退仅分发 task-reply（基线 main()
+    // 内联监听器的相关段等价装配），使红绿对照的红落在周期簿记断言而非
+    // 回执不可达的夹具假象上。
+    const factory = runtimeEntryMod.createTaskMessageListener;
+    if (typeof factory === 'function') {
+      prodListener = factory(makeConfig(), makeCtx());
+    } else {
+      prodListener = (msg: unknown): Promise<void> => {
+        dispatchWaitMod.handleTaskReplyIpc(msg);
+        return Promise.resolve();
+      };
+    }
+    process.on('message', prodListener);
+
+    exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
+  });
+
+  afterEach(() => {
+    if (prodListener) {
+      process.off('message', prodListener);
+      prodListener = null;
+    }
+    svc?.stop();
+    svc = null;
+    setBridgeRouter(null);
+    process.send = originalSend;
+    delete process.env.MOMO_RUNTIME_CHILD;
+    exitSpy.mockRestore();
+    vi.useRealTimers();
+    __resetMemoryProviderForTest();
+    __resetDispatchRegistryForTest();
+    __clearLaneForTest();
+    dispatchWaitMod.__resetBgStateForTest();
+    dispatchWaitMod.__resetCycleStateForTest?.();
+    closeDb();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    delete process.env.AP_USER_DATA_DIR;
+  });
+
+  it('① 周期同步：3 链并行单回合挂起 → 系统行只 anchor → 全 settle 一次聚合', async () => {
+    installLlm([
+      [
+        {
+          type: 'tool_use',
+          toolCall: { id: 'c-ui', name: 'dispatch:ui', arguments: { task: '实现UI模块' } },
+        },
+        {
+          type: 'tool_use',
+          toolCall: { id: 'c-fe', name: 'dispatch:fe', arguments: { task: '实现FE模块' } },
+        },
+        {
+          type: 'tool_use',
+          toolCall: { id: 'c-be', name: 'dispatch:be', arguments: { task: '实现BE模块' } },
+        },
+        { type: 'done', finishReason: 'tool_use' },
+      ],
+      [
+        { type: 'text', content: '三链聚合完成：UI/FE/BE 全部交付' },
+        { type: 'done', finishReason: 'stop' },
+      ],
+    ]);
+    const rigs = mkCycleRigs();
+    svc = rigs.svc;
+    setBridgeRouter(svc);
+
+    await svc.routeUserChat({
+      sessionId: sessId,
+      assignmentId: 'inst-pm',
+      body: '并行实现三个模块',
+      streamSessionId: 'ss-pm-cyc1',
+    });
+
+    // 3 链派出 + 全部 settle + 队长聚合轮收尾（全链微任务随推进冲刷）
+    await settleUntil(() => dispatchContents().length >= 3, '3 条 dispatch 事件发出');
+    const chainIds = dispatchContents().map((c) => c.task_id as string);
+    await settleUntil(
+      () => chainIds.every((id) => dispatchRegistry.get(id)?.status === 'done'),
+      '3 链全部 settle',
+    );
+    await settleUntil(() => pmChatCalls.length >= 2, '队长进入聚合轮');
+    await settleUntil(
+      () =>
+        childUpstream.some(
+          (c) => c.type === 'end' && c.streamSessionId === 'ss-pm-cyc1' && c.finishReason === 'stop',
+        ),
+      '队长回合 end(stop)',
+    );
+
+    // 周期内系统行只有 cycle_anchor 一条（无待验收/回执刷屏行——§11 锁 1）
+    const sys = systemRows();
+    expect(sys).toHaveLength(1);
+    expect(sys[0]!.eventType).toBe('cycle_anchor');
+    expect(sys[0]!.taskId).toBeNull();
+    expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'open' });
+    expect([...(anchorPayload()!.taskIds ?? [])].sort()).toEqual([...chainIds].sort());
+
+    // 队长零独立唤醒：PM 侧 task-config 恰 1 条（首回合）；三子各恰 1 条（链回合）
+    const pmTaskConfigs = rigs.pmRigs.flatMap((r) => sentTaskConfigs(r.sent));
+    expect(pmTaskConfigs).toHaveLength(1);
+    for (const rig of rigs.subRigs) {
+      if (sentTaskConfigs(rig.sent).length > 0) expect(sentTaskConfigs(rig.sent)).toHaveLength(1);
+    }
+
+    // 聚合轮一次拿到 3 份回执（allSettled 按序回填——toolCallId 对应）
+    const aggRound = pmChatCalls[1]!;
+    const toolMsgs = aggRound.filter((m) => m.role === 'tool');
+    expect(toolMsgs.map((m) => m.toolCallId)).toEqual(['c-ui', 'c-fe', 'c-be']);
+    expect(toolMsgs.map((m) => m.content).sort()).toEqual(
+      ['回执:实现UI模块', '回执:实现FE模块', '回执:实现BE模块'].sort(),
+    );
+
+    // 链账本：两段式第一段（submitted——验收归队长，C2 收尾层承接）
+    for (const id of chainIds) expect(getTask(id)!.status).toBe('submitted');
+
+    // 周期 open 中队长回合结束 → 常驻不销毁（§5.2——T4 端到端证据）
+    await vi.advanceTimersByTimeAsync(0);
+    expect(rigs.pmRigs[0]!.child.kill).not.toHaveBeenCalled();
+  });
+
+  it('② 中途修正：挂起中注入 → injected 回填 → 决策轮重派 → 周期继续一次聚合', async () => {
+    installLlm([
+      [
+        {
+          type: 'tool_use',
+          toolCall: { id: 'c-a', name: 'dispatch:ui', arguments: { task: '实现UI模块' } },
+        },
+        {
+          type: 'tool_use',
+          toolCall: { id: 'c-b', name: 'dispatch:fe', arguments: { task: '实现FE模块（初版）' } },
+        },
+        { type: 'done', finishReason: 'tool_use' },
+      ],
+      [
+        {
+          type: 'tool_use',
+          toolCall: { id: 'c-d', name: 'dispatch:fe', arguments: { task: 'FE模块修正重派' } },
+        },
+        { type: 'done', finishReason: 'tool_use' },
+      ],
+      [
+        { type: 'text', content: '修正已落实，最终聚合完成' },
+        { type: 'done', finishReason: 'stop' },
+      ],
+    ]);
+    // 慢链闸门：B 链（初版）挂起；重派链 D（修正版）立即完成
+    let releaseGate!: () => void;
+    gatePromise = new Promise<void>((resolve) => {
+      releaseGate = resolve;
+    });
+    gateMatch = (content) => content.includes('初版');
+
+    const rigs = mkCycleRigs();
+    svc = rigs.svc;
+    setBridgeRouter(svc);
+
+    await svc.routeUserChat({
+      sessionId: sessId,
+      assignmentId: 'inst-pm',
+      body: '并行两个模块',
+      streamSessionId: 'ss-pm-cyc2',
+    });
+    await settleUntil(() => dispatchContents().length >= 2, '2 条 dispatch 事件发出');
+    const chainA = dispatchContents()[0]!.task_id as string;
+    const chainB = dispatchContents()[1]!.task_id as string;
+    // 快链 A settle；慢链 B 挂起（闸门）→ 队长保持挂起（未进下一轮）
+    await settleUntil(() => dispatchRegistry.get(chainA)?.status === 'done', '快链 A settle');
+    expect(dispatchRegistry.get(chainB)?.status).toBe('in_flight');
+    expect(pmChatCalls).toHaveLength(1);
+
+    // 挂起中用户方向性输入 → 8s 合批窗口内并入 → 单次注入
+    await svc.routeUserChat({
+      sessionId: sessId,
+      assignmentId: 'inst-pm',
+      body: '方向修正：FE 改用方案B',
+      streamSessionId: 'ss-user-inject',
+    });
+    await vi.advanceTimersByTimeAsync(INJECT_DEBOUNCE_MS - 1);
+    expect(pmChatCalls).toHaveLength(1); // 窗口内不打扰
+    await vi.advanceTimersByTimeAsync(1);
+
+    // 注入 → B 挂起等待批 injected 回填 → 队长决策轮（上下文含注入）
+    await settleUntil(() => pmChatCalls.length >= 2, '队长进入决策轮');
+    const decisionRound = pmChatCalls[1]!;
+    expect(
+      decisionRound.some(
+        (m) => m.role === 'user' && m.content.includes('[用户中途补充]') && m.content.includes('方向修正'),
+      ),
+    ).toBe(true);
+    const toolMsgs = decisionRound.filter((m) => m.role === 'tool');
+    expect(toolMsgs.map((m) => m.toolCallId)).toEqual(['c-a', 'c-b']);
+    expect(toolMsgs[0]!.content).toBe('回执:实现UI模块'); // 已 settle 链拿真实回执
+    const injected = JSON.parse(toolMsgs[1]!.content) as {
+      status: string;
+      pendingChains: Array<{ taskId: string; status: string }>;
+      note: string;
+    };
+    expect(injected.status).toBe('injected');
+    expect(injected.pendingChains).toEqual([{ taskId: chainB, status: 'waiting' }]);
+    expect(injected.note).toContain('用户输入已注入');
+
+    // 决策轮重派修正链 → 锚点追加 → 周期继续 → D settle → 最终聚合
+    await settleUntil(() => dispatchContents().length >= 3, '重派链 D 发出');
+    const chainD = dispatchContents()[2]!.task_id as string;
+    expect(anchorPayload()?.taskIds).toEqual([chainA, chainB, chainD]);
+    await settleUntil(() => pmChatCalls.length >= 3, '队长进入最终聚合轮');
+    await settleUntil(
+      () =>
+        childUpstream.some(
+          (c) => c.type === 'end' && c.streamSessionId === 'ss-pm-cyc2' && c.finishReason === 'stop',
+        ),
+      '队长回合 end(stop)',
+    );
+
+    // 全程同一回合：PM 侧 task-config 仍恰 1 条；最终聚合末位 tool 结果 = D 回执
+    //（messages 随轮累积——末位即本轮新回执）；注入行幂等在场（spec §5.3
+    //「聚合轮同样读取全部用户输入，防注入轮遗漏」）
+    const pmTaskConfigs = rigs.pmRigs.flatMap((r) => sentTaskConfigs(r.sent));
+    expect(pmTaskConfigs).toHaveLength(1);
+    const finalRound = pmChatCalls[2]!;
+    const finalTools = finalRound.filter((m) => m.role === 'tool');
+    expect(finalTools.at(-1)!.content).toBe('回执:FE模块修正重派');
+    expect(
+      finalRound.some((m) => m.role === 'user' && m.content.includes('[用户中途补充]')),
+    ).toBe(true);
+
+    // 慢链 B 放行后迟到回执：链终态照常落定（主进程侧兜底收割语义）
+    releaseGate();
+    await settleUntil(() => dispatchRegistry.get(chainB)?.status === 'done', 'B 迟到回执 settle');
+
+    // 周期簿记仍只锚点一行
+    expect(systemRows()).toHaveLength(1);
+    expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'open' });
+  });
+
+  it('③ 中止：endCycle → 在途链收口 + cycle_ended 回填 → 部分结果聚合 + 锚点 closed + 语境清', async () => {
+    installLlm([
+      [
+        {
+          type: 'tool_use',
+          toolCall: { id: 'c-a', name: 'dispatch:ui', arguments: { task: '实现UI模块' } },
+        },
+        {
+          type: 'tool_use',
+          toolCall: { id: 'c-b', name: 'dispatch:fe', arguments: { task: '实现FE模块（慢链）' } },
+        },
+        { type: 'done', finishReason: 'tool_use' },
+      ],
+      [
+        { type: 'text', content: '部分结果阶段汇总：UI 已交付，FE 被中止' },
+        { type: 'done', finishReason: 'stop' },
+      ],
+    ]);
+    let releaseSlow!: () => void;
+    gatePromise = new Promise<void>((resolve) => {
+      releaseSlow = releaseSlow ?? resolve;
+    });
+    gateMatch = (content) => content.includes('慢链');
+
+    const rigs = mkCycleRigs();
+    svc = rigs.svc;
+    setBridgeRouter(svc);
+
+    await svc.routeUserChat({
+      sessionId: sessId,
+      assignmentId: 'inst-pm',
+      body: '两个模块，其中 FE 是慢链',
+      streamSessionId: 'ss-pm-cyc3',
+    });
+    await settleUntil(() => dispatchContents().length >= 2, '2 条 dispatch 事件发出');
+    const chainA = dispatchContents()[0]!.task_id as string;
+    const chainB = dispatchContents()[1]!.task_id as string;
+    await settleUntil(() => dispatchRegistry.get(chainA)?.status === 'done', '快链 A settle');
+    expect(dispatchRegistry.get(chainB)?.status).toBe('in_flight');
+
+    // 用户结束周期：族三件套收口在途链 + cycle_ended 注入 + 锚点 closed
+    const out = svc!.endCycle(sessId, 'user');
+    expect(out).toEqual({ status: 'closed', cycleNo: 1, abortedChains: [chainB] });
+    expect(dispatchRegistry.get(chainB)?.status).toBe('cancelled');
+    expect(getTask(chainB)!.status).toBe('cancelled');
+    expect(getTask(chainA)!.status).toBe('submitted'); // 已完链不被误伤
+
+    // 队长以部分结果语境聚合：cycle_ended 回填 + 周期结束注入行
+    await settleUntil(() => pmChatCalls.length >= 2, '队长进入部分聚合轮');
+    await settleUntil(
+      () =>
+        childUpstream.some(
+          (c) => c.type === 'end' && c.streamSessionId === 'ss-pm-cyc3' && c.finishReason === 'stop',
+        ),
+      '队长回合 end(stop)',
+    );
+    const aggRound = pmChatCalls[1]!;
+    expect(
+      aggRound.some(
+        (m) => m.role === 'user' && m.content.includes('[用户中途补充]') && m.content.includes('周期结束'),
+      ),
+    ).toBe(true);
+    const toolMsgs = aggRound.filter((m) => m.role === 'tool');
+    expect(toolMsgs.map((m) => m.toolCallId)).toEqual(['c-a', 'c-b']);
+    expect(toolMsgs[0]!.content).toBe('回执:实现UI模块');
+    expect(JSON.parse(toolMsgs[1]!.content)).toEqual({ status: 'cycle_ended', reason: 'user' });
+
+    // 慢链子回合被 abort 广播收口（迟到 failed 回执被已取消链幂等忽略）
+    const slowRig = rigs.subRigs.find((r) =>
+      r.sent.some((m) => m.type === 'task-config' && String((m as { body?: unknown }).body).includes('慢链')),
+    );
+    expect(slowRig).toBeDefined();
+    expect(slowRig!.sent.some((m) => m.type === 'abort')).toBe(true);
+    releaseSlow();
+    await settleUntil(
+      () => childUpstream.some((c) => c.type === 'task-end' && dispatchRegistry.get(chainB)?.status === 'cancelled'),
+      '慢链子回合收口',
+    );
+
+    // 锚点 closed + 子进程周期语境清（下一次同会话 dispatch 恢复 stage 超时——T2 门禁）
+    expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'closed' });
+    if (typeof dispatchWaitMod.sessionCycleCtx === 'function') {
+      expect(dispatchWaitMod.sessionCycleCtx(sessId)).toBeUndefined();
+    }
+
+    // 周期已闭合且无等待工作 → 队长按约销毁（非常驻——§5.2 ② 语义）
+    await settleUntil(() => killCalls(rigs.pmRigs[0]!.child) > 0, '周期闭合后队长销毁');
+  });
+
+  it('④ 恢复：挂起期 kill 队长 → 锚点在库 → 重启对账收口未完链 → 唤醒经注入回落派发', async () => {
+    // 崩溃段宿主 = 纯记录壳（真实 runner + mock child——cycle-residency ③ 范式）
+    const crashPm = mkPlainChild();
+    const crashSub = mkPlainChild();
+    const mkPlainRunner = (assignmentId: string, child: ChildProcess): AgentRunner =>
+      new AgentRunner({
+        agentAssignmentId: assignmentId,
+        agentUserId: `agent-${assignmentId}`,
+        workspaceId: 'ws',
+        warmPool: new WarmPool({ spawn: vi.fn(async () => child) }),
+        taskEndGraceMs: 60_000,
+      });
+    svc = new RouterService({
+      runners: new Map<string, AgentRunner>([
+        ['inst-pm', mkPlainRunner('inst-pm', crashPm.child)],
+        ['inst-sub1', mkPlainRunner('inst-sub1', crashSub.child)],
+      ]),
+    });
+    setBridgeRouter(svc);
+
+    // 队长回合经真实 routeUserChat 派发（占车道）；链 A/B 经真实桥 routeDispatch
+    await svc.routeUserChat({
+      sessionId: sessId,
+      assignmentId: 'inst-pm',
+      body: '周期回合',
+      streamSessionId: 'ss-crash',
+    });
+    const seed = (taskId: string, to: string): void => {
+      sendDispatchEvent(sessId, 'agent-inst-pm', {
+        body: `任务${taskId}`,
+        task_id: taskId,
+        dispatch_from: 'inst-pm',
+        dispatch_to: to,
+        sub_stream_session_id: `ss-${taskId}`,
+        tool_stream_session_id: 'ss-crash',
+      });
+    };
+    seed('T-rec-a', 'inst-sub1');
+    await settleUntil(() => dispatchRegistry.get('T-rec-a')?.status === 'in_flight', '链 A 注册');
+    seed('T-rec-b', 'inst-sub1');
+    await settleUntil(() => dispatchRegistry.get('T-rec-b')?.status === 'in_flight', '链 B 注册');
+    expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'open' });
+    expect(anchorPayload()!.taskIds).toEqual(['T-rec-a', 'T-rec-b']);
+
+    // 链 A 完成（真实 task_reply 路由 → settle + 两段式 submitted）；B 在途
+    sendTaskReplyEvent(sessId, 'agent-inst-sub1', {
+      task_id: 'T-rec-a',
+      status: 'completed',
+      body: '链A结果',
+      tool_calls_used: 1,
+      reply_to: 'inst-pm',
+    });
+    await settleUntil(() => getTask('T-rec-a')?.status === 'submitted', '链 A submitted');
+    // 已完链聚合材料：子 agent 输出行在库（mock 子回合无流行——手工代表）
+    getDb()
+      .prepare(
+        `INSERT INTO messages (id, session_id, sender, event_type, body, task_id, status, created_at, updated_at)
+         VALUES ('m-receipt-a', ?, 'agent-inst-sub1', 'm.room.message', '链A结果回执', 'T-rec-a', 'done', ?, ?)`,
+      )
+      .run(sessId, Date.now(), Date.now());
+
+    // 挂起期崩溃：SIGKILL 语义（无 end/task-end、无收尾）→ 关库
+    crashPm.child.kill!();
+    closeDb();
+
+    // 重启：重开库 + 内存态清零（进程级注册表/车道不跨重启）
+    runMigrations();
+    __resetDispatchRegistryForTest();
+    __clearLaneForTest();
+    expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'open' }); // 周期不丢
+    expect(anchorPayload()!.taskIds).toEqual(['T-rec-a', 'T-rec-b']);
+    expect(getTask('T-rec-a')!.status).toBe('submitted');
+
+    // 启动对账（P1 机器）：未完链 B 收口 + 【任务链中断】里程碑；已完链 A 原样
+    reconcileDispatchTasksAtBoot();
+    const runB = getDb()
+      .prepare('SELECT status, outcome FROM task_runs WHERE task_id = ?')
+      .get('T-rec-b') as { status: string; outcome: string | null };
+    expect(runB).toEqual({ status: 'failed', outcome: 'interrupted' });
+    expect(getTask('T-rec-b')!.status).toBe('in_progress'); // 可续派
+    const milestone = listMessagesBySession(sessId).find(
+      (m) => m.taskId === 'T-rec-b' && m.sender === 'system' && m.body.includes('【任务链中断】'),
+    );
+    expect(milestone).toBeDefined();
+    expect(
+      listMessagesBySession(sessId).some((m) => m.taskId === 'T-rec-a' && m.body === '链A结果回执'),
+    ).toBe(true);
+    expect(getTask('T-rec-a')!.status).toBe('submitted');
+
+    // 唤醒：重启后用户消息 → 周期 open 注入合批 → 车道已随进程消亡 → 回落正常派发
+    const wakePm = mkPlainChild();
+    const svc2 = new RouterService({
+      runners: new Map<string, AgentRunner>([
+        ['inst-pm', mkPlainRunner('inst-pm', wakePm.child)],
+      ]),
+    });
+    await svc2.routeUserChat({
+      sessionId: sessId,
+      assignmentId: 'inst-pm',
+      body: '继续汇总',
+      streamSessionId: 'ss-wake',
+    });
+    await vi.advanceTimersByTimeAsync(INJECT_DEBOUNCE_MS);
+    const wakeCfg = sentTaskConfigs(wakePm.sent);
+    expect(wakeCfg).toHaveLength(1); // 回落派发——消息不丢（Review Focus ③）
+    expect((wakeCfg[0] as { body?: unknown }).body).toBe('继续汇总');
+    expect((wakeCfg[0] as { executionSessionId?: unknown }).executionSessionId).toBe(sessId);
+    // 唤醒不翻周期：锚点仍 open（闭合归 C2 回合守卫 / 用户 endCycle）
+    expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'open' });
+    svc2.stop();
+  });
+});

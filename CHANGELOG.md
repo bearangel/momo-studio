@@ -6,6 +6,18 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 对话周期模型 C1（执行层：同步派发 / 注入 / 中止 / 恢复）
+
+依据 spec `docs/specs/2026-11-22-conversation-cycle-model-design.md` §4-§5（周期状态机 / 执行层）+ §7（设置），实施计划 `.superpowers/sdd/2026-11-22-cycle-model-c1/`（六任务）。§6-§8 属 C2/C3，§9 退役清单位 C4。
+
+### 对话周期模型 C1
+- **周期数据地基**（53943b01）：`cycle_anchor` 锚点行承载周期（messages 原生，零新表零新列——body JSON {cycleNo, taskIds, status}）；`cycle-state.ts` 四件套（insertCycleAnchor 会话内 MAX(cycleNo)+1 递增 / hasOpenCycle 查询失败自兜底 {open:false} / updateCycleAnchorStatus 幂等 / cycleTaskIds）；routeUserChat 周期判定接线（open 中用户消息走注入路径，Task 3 交付）
+- **dispatch 周期化同步等待**（f0a2a70e）：周期语境（cycle-context IPC 通知入子进程会话表）下同步 dispatch 等待不武装 3/6min stage 超时——持续到 settle / 周期事件；首批判注册先于锚点落库的时序由通知回程扫描补挂覆盖；routeDispatch 派发时锚点（leader 首派落新锚点 + 同周期追加链 + followup 不落）；非周期语境（dispatch_bg / 无锚点）渐进超时零变化
+- **挂起可中断注入**（06d6f5f8）：cycle-inject 注入通道（裁决 / 周期中用户输入共用）——注入型 steer（injectKind 第 4 参）到达即把挂起批 race resolve 为 `{"status":"injected","pendingChains":[…],"note"}` 标记，agent 循环自然进入下一轮 drain 注入内容后由队长决策（不造挂起体内嵌 LLM 调用的特殊机器，spec §5.3 裁定）；用户输入 8s 合批窗口（INJECT_DEBOUNCE_MS，同会话合并单发）；裁决投递改挂起回合注入（不落【需裁决】唤醒行不 systemKickoff）；注入失败回落正常派发（消息不丢）；双序竞态（inject 与 task_reply 同瞬）先到先处理语义锁死
+- **队长常驻周期化 + 崩溃恢复**（b361384e）：hasWaitingDispatchWork 第二条件（EXISTS open 锚点 ∧ 本 agent 会话 leader）——周期存续期队长回合结束 releaseResident 不销毁；挂起期 kill 队长 → 锚点行在库周期不丢 → 重启对账（P1 机器）收口未完链 +【任务链中断】续派；ephemeral 收尾接入点（队长周期回合的生产形态）
+- **周期中止与硬超时**（7787fe34）：`cycle-lifecycle.ts` endCycle 唯一闭合执行体（幂等门 → 在途链族三件套收口 → 队长 steer 注入 `{"status":"cycle_ended","reason"}`（cycleEnded 第 5 载荷字段，优先于 injected）部分结果语境聚合 → cycle-closed 子进程语境清广播（下一次同会话 dispatch 恢复 stage 超时——门禁锁）→ 锚点 closed）；IPC `cycle:end`；硬超时看门狗（锚点落库武装，settings `cycle_hard_timeout_min` 默认 60 / 0=关，迟到定时器经 hasOpenCycle+cycleNo 复核防误伤翻新周期）；boot 孤儿锚点收口（超时已过且无在途链 → closed，防 hasOpenCycle 永真退化）
+- **端到端回归锁 + 收官加固**：`electron/tests/integration/cycle-sync-roundtrip.test.ts` 四场景（①周期同步——3 链并行单回合挂起，周期内系统行只 anchor 一条、零独立唤醒，全 settle 一次聚合 3 回执；②中途修正——挂起中注入 → 已 settle 链不受扰 + 挂起链 injected 回填 → 决策轮重派 → 周期继续，全程同一回合；③中止——endCycle 在途链收口 + cycle_ended 部分聚合 + 锚点 closed + 语境清 + 闭合后按约销毁；④恢复——挂起期 kill 队长 → 锚点在库 → 重启对账 → 唤醒经注入回落派发）。红绿对照：基线 15e6e0b2 上①为断言级红（锚点行不落/系统行计数 0）。加固两件（T5 评审）：门禁锁腿自判别（p3 按 doExecuteTool 生产解析 sessionCycleCtx 后透传）+ cycle-closed 走真实 child IPC 监听器（taskMessageListener 抽出为 createTaskMessageListener 工厂，main() 装配不变）；小清理（interrupt-ipc 返回类型收紧 CycleEndOutcome / cycleNo NaN 门 Number.isFinite / steer 注释缩进）；依据 spec §4-§5-§7 + §11 锁 1/3/4/5/6
+
 ## [未发布] — 调度线性化 P3（泳道呈现）
 
 依据 spec `docs/specs/2026-11-22-dispatch-scheduling-linearization-design.md` §6（决议①⑤：泳道呈现），续 P2 分支实施（三任务，`docs/plans/2026-11-22-dispatch-scheduling-p3.md`）。

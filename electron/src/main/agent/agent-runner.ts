@@ -1120,15 +1120,15 @@ export class AgentRunner {
    * LLM 请求前消费。不触发 AbortController（与停止按钮语义正交）。
    * v2.11：第 3 参 context 携带主进程展开后的输入框上下文（与 task-config
    * 线协议同型条件展开；无上下文时载荷零变化）。
-    * C1 Task 3（spec §5.3）：第 4 参 injectKind 可选——'adjudication'（裁决
-    * 注入）/ 'user_note'（周期中用户输入注入）在场时，子进程侧挂起中的 pending
-    * dispatch 批会被 race resolve 为 injected 标记（挂起可中断）。缺省不携带
-    * 字段——既有 steer 行为零变化。
-    * C1 Task 5（spec §5.4）：第 5 参 cycleEnded 可选——周期中止标记（'user'
-    * 手动 / 'timeout' 看门狗）。在场时子进程侧挂起批改 resolve 为
-    * {"status":"cycle_ended","reason"}（部分结果语境聚合），优先于 injectKind
-    * 的 injected 语义。缺省不携带字段——既有 steer 行为零变化。
-    * 返回 false = 无活跃流或通道已关（调用方回退正常派发）。
+   * C1 Task 3（spec §5.3）：第 4 参 injectKind 可选——'adjudication'（裁决
+   * 注入）/ 'user_note'（周期中用户输入注入）在场时，子进程侧挂起中的 pending
+   * dispatch 批会被 race resolve 为 injected 标记（挂起可中断）。缺省不携带
+   * 字段——既有 steer 行为零变化。
+   * C1 Task 5（spec §5.4）：第 5 参 cycleEnded 可选——周期中止标记（'user'
+   * 手动 / 'timeout' 看门狗）。在场时子进程侧挂起批改 resolve 为
+   * {"status":"cycle_ended","reason"}（部分结果语境聚合），优先于 injectKind
+   * 的 injected 语义。缺省不携带字段——既有 steer 行为零变化。
+   * 返回 false = 无活跃流或通道已关（调用方回退正常派发）。
     */
   steer(
     streamSessionId: string,

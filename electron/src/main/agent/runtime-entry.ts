@@ -510,6 +510,60 @@ export function createStandbyWatchdog(
   };
 }
 
+/**
+ * 子进程下行 IPC 消息监听器工厂（main() 装配 + 进程内集成测试复用）。
+ * 分发表：task-config 起回合 / task-reply 回执 / cycle-context 周期语境 /
+ * cycle-closed 周期闭合 / 各 op result / shutdown——消费函数均为生产实体。
+ * 工厂形态使 main() 之外的宿主（测试进程 process.on('message', ...)）能注册
+ * 与生产逐字节一致的分发面，IPC 消费链路不再依赖 main() 才可达。
+ */
+export function createTaskMessageListener(
+  config: RuntimeConfig,
+  ctx: RuntimeContext,
+): (msg: unknown) => Promise<void> {
+  return async (msg: unknown): Promise<void> => {
+    if (typeof msg !== 'object' || msg === null) return;
+    const m = msg as { type?: string };
+
+    if (m.type === 'task-config') {
+      try {
+        await runTaskChatLoop(msg as TaskConfig, config, ctx);
+      } catch (err) {
+        process.stderr.write(`task-config 处理失败: ${(err as Error).message}\n`);
+        process.exit(1);
+      }
+    } else if (m.type === 'task-reply') {
+      handleTaskReplyIpc(msg);
+    } else if (m.type === 'cycle-context') {
+      // C1 Task 2：主进程锚点通知（routeDispatch 落锚点后经
+      // AgentRunner.notifyCycleContext 下发）——会话入周期语境表 + disarm
+      // 该会话已注册 pending 的 stage 计时器
+      handleCycleContextIpc(msg);
+    } else if (m.type === 'cycle-closed') {
+      // C1 Task 5：主进程周期闭合通知（endCycle 经 AgentRunner.notifyCycleClosed
+      // 下发）——会话出周期语境表，后续 dispatch 恢复 stage 超时语义
+      handleCycleClosedIpc(msg);
+    } else if (m.type === 'browser-op:result') {
+      handleBrowserOpResult(msg);
+    } else if (m.type === 'net-trust-op:result') {
+      handleNetTrustOpResult(msg);
+    } else if (m.type === 'write-grant-denied') {
+      notifyWriteGrantDenied(msg);
+    } else if (m.type === 'process-op:result') {
+      handleProcessOpResult(msg);
+    } else if (m.type === 'file-io:resp') {
+      handleFileIoResp(msg);
+    } else if (m.type === 'task-op:result') {
+      handleTaskOpResult(msg);
+    } else if (m.type === 'compaction:result') {
+      handleCompactionResultIpc(msg);
+    } else if (m.type === 'shutdown') {
+      process.stdout.write('收到 shutdown 信号，退出 runtime\n');
+      process.exit(0);
+    }
+  };
+}
+
 async function main(): Promise<void> {
   const config = parseConfig(JSON.parse(process.env.AGENT_CONFIG ?? '{}'));
   traceEnabled = config.devMode;
@@ -552,48 +606,11 @@ async function main(): Promise<void> {
   // task-reply IPC handler：主进程 AgentRunner.notifyTaskReply 转发的子 agent 回执，
   // 经 handleTaskReplyIpc 消费（resolve 本进程 pendingReplies 里的 dispatch promise）。
   // shutdown handler：runtime-spawner.stopRuntime 发此消息优雅退出。
-  const taskMessageListener = async (msg: unknown): Promise<void> => {
-    if (typeof msg !== 'object' || msg === null) return;
-    const m = msg as { type?: string };
-
-    if (m.type === 'task-config') {
-      try {
-        await runTaskChatLoop(msg as TaskConfig, config, ctx);
-      } catch (err) {
-        process.stderr.write(`task-config 处理失败: ${(err as Error).message}\n`);
-        process.exit(1);
-      }
-    } else if (m.type === 'task-reply') {
-      handleTaskReplyIpc(msg);
-    } else if (m.type === 'cycle-context') {
-      // C1 Task 2：主进程锚点通知（routeDispatch 落锚点后经
-      // AgentRunner.notifyCycleContext 下发）——会话入周期语境表 + disarm
-      // 该会话已注册 pending 的 stage 计时器
-      handleCycleContextIpc(msg);
-    } else if (m.type === 'cycle-closed') {
-      // C1 Task 5：主进程周期闭合通知（endCycle 经 AgentRunner.notifyCycleClosed
-      // 下发）——会话出周期语境表，后续 dispatch 恢复 stage 超时语义
-      handleCycleClosedIpc(msg);
-    } else if (m.type === 'browser-op:result') {
-      handleBrowserOpResult(msg);
-    } else if (m.type === 'net-trust-op:result') {
-      handleNetTrustOpResult(msg);
-    } else if (m.type === 'write-grant-denied') {
-      notifyWriteGrantDenied(msg);
-    } else if (m.type === 'process-op:result') {
-      handleProcessOpResult(msg);
-    } else if (m.type === 'file-io:resp') {
-      handleFileIoResp(msg);
-    } else if (m.type === 'task-op:result') {
-      handleTaskOpResult(msg);
-    } else if (m.type === 'compaction:result') {
-      handleCompactionResultIpc(msg);
-    } else if (m.type === 'shutdown') {
-      process.stdout.write('收到 shutdown 信号，退出 runtime\n');
-      process.exit(0);
-    }
-  };
-  process.on('message', taskMessageListener);
+  //
+  // C1 Task 6：本体抽出为 createTaskMessageListener 工厂（main() 装配不变）——
+  // 进程内集成测试注册同款生产监听器，cycle-context / cycle-closed 的 IPC 消费
+  // 面得以在真实监听器上锁定（T5 评审 2b）。
+  process.on('message', createTaskMessageListener(config, ctx));
 
   // spec §4.1 常驻 standby 自杀兜底（评审 Important 修正：按回合解/装）。
   // 「零入站 IPC」≠「空闲」——活跃回合（长 bash / 长 LLM，无 steer/回执/op
@@ -616,7 +633,7 @@ async function main(): Promise<void> {
   // 「已 fork 但 boot 未完成」的子进程交给 AgentRunner 立即 send(task-config)，
   // 消息在上方监听器注册前的事件循环窗口（MCP 发现 await 等）内被 channel
   // parser emit 而永久丢弃，回合静默死亡（零 chunk / 零消息行 / 零错误）。
-  // 必须置于 process.on('message', taskMessageListener) 之后：ready 即承诺
+  // 必须置于 process.on('message', createTaskMessageListener(...)) 之后：ready 即承诺
   // 「task-config 监听器已就位」。
   // 哨兵门（internal-event.ts hasChildIpcChannel）：宿主/测试进程不发 ready
   if (process.env.MOMO_RUNTIME_CHILD === '1') {

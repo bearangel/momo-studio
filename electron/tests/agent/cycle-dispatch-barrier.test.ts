@@ -62,8 +62,8 @@ import { WarmPool } from '../../src/main/agent/warm-pool';
 import { __resetDispatchRegistryForTest } from '../../src/main/agent/dispatch-registry';
 import { INTERNAL_EVENT_MSG, type InternalEventMsg } from '../../src/main/agent/internal-event';
 import { createLLMProvider } from '../../src/main/agent/llm-provider';
-import type { StreamDelta } from '../../src/main/agent/llm-provider';
 import type { StreamChunk } from '../../src/main/agent/stream-chunk';
+import type { StreamDelta } from '../../src/main/agent/llm-provider';
 import { runChatLoop, type RuntimeContext } from '../../src/main/agent/runtime-entry';
 import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
 import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
@@ -424,7 +424,10 @@ describe('① runChatLoop 并行段周期屏障（runtime-entry 级）', () => {
     expect(toolMsgs.map((m) => m.content)).toEqual(['链结果0', '链结果1', '链结果2']);
     // tool_result chip 全部就位（无 timeout/failed 终态）
     for (const id of ['cA', 'cB', 'cC']) {
-      const r = streamChunks().find((c) => c.type === 'tool_result' && c.callId === id);
+      const r = streamChunks().find(
+        (c): c is Extract<StreamChunk, { type: 'tool_result' }> =>
+          c.type === 'tool_result' && c.callId === id,
+      );
       expect(r).toBeDefined();
       expect(r!.success).toBe(true);
     }

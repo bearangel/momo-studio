@@ -8,17 +8,15 @@
 import { ipcMain } from 'electron';
 import { logger } from '../logger';
 import type { InFlightChainView } from '../../../../renderer/src/ipc/types';
+import type { CycleEndOutcome } from './cycle-lifecycle';
 
 export function registerInterruptIpc(deps: {
   abortTurn: (sessionId: string) => { stoppedStream: boolean };
   stopAll: (sessionId: string) => { stoppedStreams: number; cancelledChains: number };
   cancelChain: (arg: { taskId?: string; subStreamSessionId?: string }) => { status: string };
   listInFlight: (sessionId?: string) => InFlightChainView[];
-  endCycle: (sessionId: string, reason: 'user' | 'timeout') => {
-    status: string;
-    cycleNo?: number;
-    abortedChains: string[];
-  };
+  // 返回类型直接引用 CycleEndOutcome——编译期锁契约形状（上方 listInFlight 同法）
+  endCycle: (sessionId: string, reason: 'user' | 'timeout') => CycleEndOutcome;
 }): void {
   ipcMain.handle('agent:abortTurn', (_e, arg: unknown) => {
     const a = arg as { sessionId?: unknown };

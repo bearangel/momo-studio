@@ -46,6 +46,7 @@ vi.mock('../../src/main/logger', () => ({
 }));
 
 import { registerInterruptIpc } from '../../src/main/agent/interrupt-ipc';
+import type { CycleEndOutcome } from '../../src/main/agent/cycle-lifecycle';
 import { listInFlightViews } from '../../src/main/agent/inflight-view';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession } from '../../src/main/storage/sessions/repo';
@@ -75,11 +76,11 @@ function mkDeps() {
       }),
     ),
     endCycle: vi.fn(
-      (_sessionId: string, _reason: 'user' | 'timeout'): {
-        status: string;
-        cycleNo?: number;
-        abortedChains: string[];
-      } => ({ status: 'closed', cycleNo: 1, abortedChains: [] }),
+      (_sessionId: string, _reason: 'user' | 'timeout'): CycleEndOutcome => ({
+        status: 'closed',
+        cycleNo: 1,
+        abortedChains: [],
+      }),
     ),
     listInFlight: vi.fn(
       (_sessionId?: string): InFlightChainView[] => [
