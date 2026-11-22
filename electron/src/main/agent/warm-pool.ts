@@ -36,14 +36,16 @@ export interface WarmRuntime {
 
 /** WarmPool 构造选项 */
 export interface WarmPoolOpts {
-  /** 每个 agent 池大小；缺省 = 2 */
+  /** 每个 agent 池大小；缺省 = 1 */
   poolSize?: number;
   /** spawn 注入——调用方实现实际的 fork/spawn 逻辑（便于测试 mock） */
   spawn: (agentId: string) => Promise<ChildProcess>;
 }
 
-/** 默认池大小——K=2 平衡内存与冷启动命中率 */
-const DEFAULT_POOL_SIZE = 2;
+/** 默认池大小——K=1（调度线性化 spec §4.2）：任务期常驻消灭了每回合 spawn，
+ *  池仅对冲「新链首次派发」的冷启动（Windows 实测单次 ~11s）；K=2 时代
+ *  的双份空闲内存让位给常驻工作集。 */
+const DEFAULT_POOL_SIZE = 1;
 
 /** 常驻上限（spec §4.2）：按常驻进程计数；超限降级销毁（实施裁定 1） */
 export const RESIDENT_CAP = 4;

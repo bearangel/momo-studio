@@ -211,16 +211,16 @@ describe('runtime-registry', () => {
       const opts = mkMinimalOpts('inst-exit-1', '@bot-exit-1:home');
       await startAgentRuntime(opts);
       const pool = agentWarmPools.get('inst-exit-1')!;
-      expect(pool.size('inst-exit-1')).toBe(2); // 预热 2 个
+      expect(pool.size('inst-exit-1')).toBe(1); // 预热 1 个（spec §4.2 K 2→1）
 
-      // 第一个子进程退出（模拟崩溃）→ onExit 清理链触发池剔除
+      // 唯一子进程退出（模拟崩溃）→ onExit 清理链触发池剔除
       const first = spawned[0]!;
       first.opts.onExit(1);
-      expect(pool.size('inst-exit-1')).toBe(1);
+      expect(pool.size('inst-exit-1')).toBe(0);
 
-      // 池中剩的应是第二个 child（acquire 验证）
+      // 死亡 child 不再可被 acquire（池空 fallback 重 spawn，返回新 child）
       const rt = await pool.acquire('inst-exit-1');
-      expect(rt.child).toBe(spawned[1]!.child);
+      expect(rt.child).not.toBe(first.child);
     });
 
     it('退出清理对重建后的 pool/runner 幂等（旧闭包不误伤新实例）', async () => {

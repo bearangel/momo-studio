@@ -128,7 +128,6 @@ function registerTaskDrivenRuntime(opts: AgentRuntimeOpts): WarmPool {
   const { instanceId, agentUserId, workspaceId } = opts;
 
   const pool = new WarmPool({
-    poolSize: 2,
     spawn: async (agentId) => {
       // P0 boot 握手：spawnForAgent 现在等 runtime-ready 才 resolve——握手期间
       // 子进程可能退出（exit handler 触发 spawn reject）。onExit 闭包不得解引用

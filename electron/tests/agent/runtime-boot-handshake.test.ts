@@ -228,20 +228,18 @@ describe('runtime-registry spawn 闭包（握手期 exit 的 TDZ 回归锁）', 
     const opts: AgentRuntimeOpts = { ...runtimeConfig, instanceId: 'inst-ok', agentAssignmentId: 'inst-ok' };
     const pool = createTaskDrivenRuntime(opts);
     const warmP = pool.warm('inst-ok');
-    // 池预热 K=2 个（并发 spawn）：逐个等 fork 发生后发 ready
-    for (let i = 0; i < 2; i++) {
-      for (let guard = 0; fake.children.length <= i && guard < 50; guard++) {
-        await tick();
-      }
-      fake.children[i]!.emit('message', { type: 'runtime-ready' });
+    // 池预热 K=1（spec §4.2 保险丝：K 2→1）：等 fork 发生后发 ready
+    for (let guard = 0; fake.children.length < 1 && guard < 50; guard++) {
       await tick();
     }
+    fake.children[0]!.emit('message', { type: 'runtime-ready' });
+    await tick();
     await warmP;
-    expect(pool.size('inst-ok')).toBe(2);
-
-    // 仍在池中的第一个 child 退出 → evict 生效（池减一）
-    fake.children[0]!.emit('exit', 0);
     expect(pool.size('inst-ok')).toBe(1);
+
+    // 仍在池中的 child 退出 → evict 生效（池清空）
+    fake.children[0]!.emit('exit', 0);
+    expect(pool.size('inst-ok')).toBe(0);
     __clearRuntimeRegistryForTest();
   }, 15000);
 });
