@@ -397,7 +397,8 @@ const guardWaiters = new Map<string, GuardWaiter>();
  * handleCycleGuardResponseIpc resolve。等待纪律：
  *   - 通道缺失（宿主进程非 runtime 子进程）→ 立即 allow 降级（零行为变化）
  *   - 5s 超时 → allow 降级（主进程故障不楔死回合——fail-open）
- *   - 响应 cycleNo 与查询错位（周期已翻新的迟到响应）→ allow 降级
+ *   - 响应 cycleNo 与查询错位（周期已翻新的迟到响应）→ 丢弃不消费，等待者
+ *     继续等本周期响应（handleCycleGuardResponseIpc 加固②）
  */
 export function waitForCycleGuardDecision(
   sessionId: string,
@@ -433,8 +434,10 @@ export function waitForCycleGuardDecision(
 /**
  * 消费主进程下发的 cycle-guard-response IPC 消息（AgentRunner.
  * notifyCycleGuardResponse → child.send）：形状校验后 resolve 匹配的守卫
- * 等待者（sessionId 命中 + cycleNo 一致；错位 = 周期翻新后的迟到响应，
- * 按 allow 降级放行）。非法载荷静默忽略（等待者由超时兜底）。
+ * 等待者（sessionId 命中 + cycleNo 一致）。非法载荷静默忽略（等待者由超时
+ * 兜底）。周期号错位（周期翻新后的迟到响应）→ **丢弃且不 resolve 当前
+ * 等待者**（T3 评审加固②）：当前等待者仍在等自己周期的裁决，误 resolve
+ * 会让新周期的守卫被旧响应短路——丢弃后由本周期响应或 5s 超时收口。
  */
 export function handleCycleGuardResponseIpc(msg: unknown): void {
   if (typeof msg !== 'object' || msg === null) return;
@@ -456,12 +459,16 @@ export function handleCycleGuardResponseIpc(msg: unknown): void {
   }
   const waiter = guardWaiters.get(m.sessionId);
   if (!waiter) return;
-  guardWaiters.delete(m.sessionId);
-  clearTimeout(waiter.timer);
   if (waiter.cycleNo !== m.cycleNo) {
-    waiter.resolve({ decision: 'allow', degraded: true });
+    trace('守卫响应周期号错位，丢弃迟到响应（不 resolve 当前等待者）', {
+      sessionId: m.sessionId,
+      waiterCycleNo: waiter.cycleNo,
+      responseCycleNo: m.cycleNo,
+    });
     return;
   }
+  guardWaiters.delete(m.sessionId);
+  clearTimeout(waiter.timer);
   waiter.resolve({
     decision: m.decision,
     ...(typeof m.instruction === 'string' ? { instruction: m.instruction } : {}),

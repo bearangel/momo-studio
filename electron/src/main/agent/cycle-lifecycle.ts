@@ -31,7 +31,8 @@ import { hasOpenCycle, cycleTaskIds, updateCycleAnchorStatus } from './cycle-sta
 import { dispatchRegistry } from './dispatch-registry';
 import { ledgerCancelDispatch } from './dispatch-task-ledger';
 import { getLane } from './session-lane';
-import { resetGuardCountersForSession } from './cycle-guard';
+import { resetGuardCountersForSession, listUndecidedCycleChains, registerCycleEscalations } from './cycle-guard';
+import { insertCycleSummary, buildCycleVerdicts, type CycleSummaryVariant } from './cycle-summary';
 
 /** endCycle 依赖注入：runner 面 + lane-status 推送钩子（RouterService 装配） */
 export interface CycleLifecycleDeps {
@@ -141,6 +142,20 @@ const CYCLE_END_NOTE: Record<'user' | 'timeout', string> = {
   timeout: '【周期结束】本对话周期已达硬超时上限，已自动结束。',
 };
 
+/** 未决链收口登记文案（user/timeout 中止路径——abort 前登记，见 endCycle b0 步） */
+const CLOSE_ESCALATION_NOTE: Record<'user' | 'timeout', string> = {
+  user: '用户结束周期时未表态，升级人工',
+  timeout: '周期硬超时未表态，升级人工',
+};
+
+/** 闭合 reason → 汇总卡变体（guard 闭合由守卫路径前置登记，natural 无未决） */
+const SUMMARY_VARIANT_BY_REASON: Record<CycleEndReason, CycleSummaryVariant> = {
+  natural: 'normal',
+  user: 'user_ended',
+  timeout: 'timeout',
+  guard: 'guard',
+};
+
 /**
  * 周期闭合 reason（C2 Task 3 扩展为四值）：
  *   - user / timeout：C1 既有中止路径（steer 注入 cycle_ended，部分结果语境聚合）
@@ -153,11 +168,13 @@ export type CycleEndReason = 'user' | 'timeout' | 'natural' | 'guard';
 
 /**
  * 周期闭合执行体。执行序：
- *   幂等门 → 看门狗取消 → 在途链收口（族三件套）→ 队长 steer 注入（仅
- *   user / timeout——natural / guard 的闭合点在守卫响应往返内，见 CycleEndReason）→
- *   cycle-closed 广播 → 锚点 closed → 守卫计数重置
+ *   幂等门 → 看门狗取消 → 未决链收口登记（b0——abort 前判，user/timeout 主
+ *   路径；natural/guard 由守卫前置登记，幂等复扫）→ 在途链收口（族三件套）→
+ *   队长 steer 注入（仅 user / timeout——natural / guard 的闭合点在守卫响应
+ *   往返内，见 CycleEndReason）→ cycle-closed 广播 → 汇总卡（闭合即产卡，
+ *   锚点 closed 前）→ 锚点 closed → 守卫计数重置
  *
- * 各步 fail-soft（族语义）：链收口 / 注入 / 通知失败只 warn——锚点闭合是
+ * 各步 fail-soft（族语义）：链收口 / 注入 / 通知 / 产卡失败只 warn——锚点闭合是
  * 周期终态的权威信号，闭合后残留的在途等待由既有兜底机器收敛（心跳死亡
  * 清扫 / 迟到回执丢弃 / 子进程 stage 超时）。
  */
@@ -173,6 +190,26 @@ export function endCycle(
   }
   const cycleNo = probe.cycleNo;
   disarmCycleHardTimeout(sessionId, cycleNo);
+
+  // b0. 未决链收口登记（行为锁②：user/timeout 中止时未决链升级人工——登记即
+  //     周期视角合法终态，汇总卡 verdicts 据此渲染 escalated）。必须在下方
+  //     abort 循环**之前**：listUndecidedCycleChains 以 registry in_flight 判
+  //     未决，abort 翻 cancelled 后在途链会漏判。natural（守卫刚判无未决）/
+  //     guard（守卫升级闭合已前置登记）此处幂等复扫零新增。
+  const undecidedAtClose = listUndecidedCycleChains(sessionId, cycleNo);
+  if (undecidedAtClose.length > 0) {
+    const note =
+      reason === 'user' || reason === 'timeout'
+        ? CLOSE_ESCALATION_NOTE[reason]
+        : '周期闭合时未表态，升级人工';
+    registerCycleEscalations(
+      sessionId,
+      cycleNo,
+      undecidedAtClose.map((c) => c.taskId),
+      note,
+      'close',
+    );
+  }
 
   // b. abort 周期内全部在途链——registry in_flight 链按锚点 taskIds 过滤为
   //    周期链集合（followup 重派沿用原链 taskId，天然在集合内）
@@ -228,8 +265,16 @@ export function endCycle(
     }
   }
 
-  // e. 锚点闭合（周期终态权威信号；updateCycleAnchorStatus 幂等）+ 守卫计数重置
-  //   （closed 后下一次开启从 0 计——spec §6.3 计数器口径）
+  // e. 闭合即产卡（汇总卡是闭合的组成部——必须在锚点 closed 前产出；幂等：
+  //    同周期已有 summary 行 no-op）+ 锚点闭合（周期终态权威信号；
+  //    updateCycleAnchorStatus 幂等）+ 守卫计数重置（closed 后下一次开启从
+  //    0 计——spec §6.3 计数器口径）
+  insertCycleSummary(
+    sessionId,
+    cycleNo,
+    buildCycleVerdicts(sessionId, cycleNo),
+    SUMMARY_VARIANT_BY_REASON[reason],
+  );
   updateCycleAnchorStatus(sessionId, cycleNo, 'closed');
   resetGuardCountersForSession(sessionId);
   logger.info('周期已闭合', { sessionId, cycleNo, reason, abortedChains: abortedChains.length });

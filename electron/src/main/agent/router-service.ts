@@ -1181,6 +1181,9 @@ export class RouterService {
    * 判定序：
    *   1. 身份校验（B2 同款：sender 反查 ≠ 查询者本人 → 丢弃不响应——子进程
    *      侧等待超时 fail-open 放行，伪造查询不能强制闭合他人周期）
+   *   1b. leader 门（T3 评审加固①，范式照抄 routeDispatch 锚点维护同位检查）：
+   *      周期属会话 leader 的回合终局——非 leader 成员查询 → warn + 不响应
+   *      （子进程 5s 超时放行），不能替他人闭合/拦截周期
    *   2. 无未闭合周期 / 周期号错位 → allow（无周期可保护）
    *   3. 双源对账：查询快照 vs 锚点链集（锚点权威，漂移仅 warn）
    *   4. 未决判定（listUndecidedCycleChains）：
@@ -1210,6 +1213,17 @@ export class RouterService {
     const senderLookup = resolveSender(event.getSender(), sessionId);
     if (senderLookup.outcome === 'reject') {
       logger.warn('cycle-guard-query sender 身份校验失败，丢弃', { sessionId, cycleNo });
+      return;
+    }
+    // leader 门（加固①）：sender 反查 ok 但非该会话 leader → 不响应（子进程
+    // 5s 超时放行）；degrade（环境性 DB 失败）维持既有语义——runner 定位落空
+    // 自然不响应，与下方 respond 同一兜底
+    if (senderLookup.outcome === 'ok' && !isSessionLeader(sessionId, senderLookup.assignment)) {
+      logger.warn('cycle-guard-query 发送者非会话 leader，不响应（子进程超时放行）', {
+        sessionId,
+        cycleNo,
+        assignment: senderLookup.assignment,
+      });
       return;
     }
     const runner = this.opts.runners.get(senderLookup.outcome === 'ok' ? senderLookup.assignment : '');

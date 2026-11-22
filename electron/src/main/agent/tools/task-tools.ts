@@ -40,6 +40,7 @@ import {
 import { isTerminal } from '../../storage/tasks/state-machine';
 import { getActiveRun, listRuns } from '../../storage/tasks/runs-repo';
 import type { HumanRequestRow } from '../../storage/tasks/human-requests-repo';
+import { hasOpenCycle } from '../cycle-state';
 import {
   acceptTask,
   failRun,
@@ -422,6 +423,10 @@ function selfNodeIdOrNull(): string | null {
  * dispatch 链任务）；contextNote 队长加注并入 payloadJson（与 manualAction
  * steps 键并列）。绑了显式 relatedTaskId 时 runId 恒不绑——该任务的活动 run
  * 属子 agent 执行会话，绑上会让队长的问题被子 agent 的 run 收尾顶替。
+ *
+ * C2 Task 4 周期语境（spec §6 问题包）：会话存在未闭合周期时，问题卡自动
+ * 带 payloadJson.cycleRef={cycleNo, anchorRowId}（锚点行 rowid——多问聚合
+ * 的关联键）+ contextNote 加「周期 #N 收尾」前缀；非周期会话零变化。
  */
 export function requestHumanFromAgent(input: {
   sessionId: string;
@@ -457,7 +462,23 @@ export function requestHumanFromAgent(input: {
   // contextNote 与 manualAction.steps 并列并入 payloadJson（renderer 各自按键解析）
   const payload: Record<string, unknown> = {};
   if (input.steps) payload['manualAction'] = { steps: input.steps };
-  if (input.contextNote) payload['contextNote'] = input.contextNote;
+  // 周期语境（C2 Task 4 问题包锚点引用）：会话存在未闭合周期时，问题卡自动
+  // 带周期引用——多问聚合语义由「同锚点引用的多张卡」承载（卡片聚合渲染归
+  // C3）。锚点引用落 payloadJson.cycleRef 而非 task_id：human_requests.task_id
+  // 有 tasks(id) 外键（ON DELETE CASCADE，FK 恒开），锚点行是 messages 行非
+  // 任务行，task_id 放锚点 id 必然违约；contextNote 同步加「周期 #N 收尾」
+  // 前缀（周期闭合语境标注——spec §6 问题包）。
+  const cycleProbe = hasOpenCycle(input.sessionId);
+  const cycleRef =
+    cycleProbe.open && cycleProbe.cycleNo !== undefined && cycleProbe.anchorRowId !== undefined
+      ? { cycleNo: cycleProbe.cycleNo, anchorRowId: cycleProbe.anchorRowId }
+      : undefined;
+  if (cycleRef) payload['cycleRef'] = cycleRef;
+  if (input.contextNote || cycleRef) {
+    payload['contextNote'] = cycleRef
+      ? `周期 #${cycleRef.cycleNo} 收尾${input.contextNote ? `：${input.contextNote}` : ''}`
+      : input.contextNote;
+  }
   return requestHuman({
     sessionId: input.sessionId,
     kind: input.kind,

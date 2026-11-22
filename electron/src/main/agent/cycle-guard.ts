@@ -39,7 +39,10 @@ export interface UndecidedChain {
 
 /**
  * 逐链裁决周期链群的未决面（spec §6.1/§6.4）。判定序（先命中先判）：
- *   1. 问题包登记表命中 → 已表态（escalated = 周期视角合法终态）
+ *   1. 问题包登记表命中且**周期号一致** → 已表态（escalated = 周期视角合法
+ *      终态）——T3 minor 修正：登记按 taskId 全局去重，跨周期残留（链在旧
+ *      周期升级、followup 重派进新周期）不算本周期已表态，否则新周期的
+ *      未决链被旧登记误放行
  *   2. registry in_flight → 未决（needs_input outcome = 等待队长裁决；
  *      其余 = 执行中未终局）
  *   3. registry done/cancelled → 看任务行：submitted = 未决（两段式第二段
@@ -52,7 +55,8 @@ export interface UndecidedChain {
 export function listUndecidedCycleChains(sessionId: string, cycleNo: number): UndecidedChain[] {
   const undecided: UndecidedChain[] = [];
   for (const taskId of cycleTaskIds(sessionId, cycleNo)) {
-    if (escalationRegistry.has(taskId)) continue;
+    const escalated = escalationRegistry.get(taskId);
+    if (escalated !== undefined && escalated.cycleNo === cycleNo) continue;
     const chain = dispatchRegistry.get(taskId);
     if (chain && chain.status === 'in_flight') {
       undecided.push({
@@ -111,11 +115,14 @@ export function resetGuardCountersForSession(sessionId: string): void {
 
 // === 问题包登记表（内存态 keyed by taskId——C2 Task 3 交付判定面；卡片聚合归 Task 4） ===
 
-/** 登记条目：source=guard（升级闭合强制登记）/ leader（队长周期内主动升级） */
+/**
+ * 登记条目：source=guard（升级闭合强制登记）/ leader（队长周期内主动升级）/
+ * close（endCycle user/timeout 中止时未决链收口登记——Task 4）
+ */
 export interface CycleEscalationEntry {
   sessionId: string;
   cycleNo: number;
-  source: 'guard' | 'leader';
+  source: 'guard' | 'leader' | 'close';
   note: string;
   at: number;
 }
@@ -137,17 +144,18 @@ export function registerCycleEscalations(
   cycleNo: number,
   taskIds: string[],
   note: string,
+  source: 'guard' | 'close' = 'guard',
 ): string[] {
   const registered: string[] = [];
   for (const taskId of taskIds) {
     if (escalationRegistry.has(taskId)) continue;
-    registerCycleEscalation(taskId, { sessionId, cycleNo, source: 'guard', note });
+    registerCycleEscalation(taskId, { sessionId, cycleNo, source, note });
     registered.push(taskId);
   }
   return registered;
 }
 
-/** 链是否已登记问题包（未决判定第 1 步消费） */
+/** 链是否已登记问题包（跨周期口径——仅测试可观测面；未决判定见 listUndecidedCycleChains 第 1 步的周期号匹配） */
 export function isChainEscalated(taskId: string): boolean {
   return escalationRegistry.has(taskId);
 }

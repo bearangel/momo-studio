@@ -574,11 +574,15 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
       '队长回合 end(stop)',
     );
 
-    // 周期内系统行只有 cycle_anchor 一条（无待验收/回执刷屏行——§11 锁 1）
+    // 周期内系统行 = 锚点 1 + 汇总卡 1（C2 Task 4 闭合即产卡——guard 变体；
+    // 无待验收/回执刷屏行——§11 锁 1）
     const sys = systemRows();
-    expect(sys).toHaveLength(1);
-    expect(sys[0]!.eventType).toBe('cycle_anchor');
-    expect(sys[0]!.taskId).toBeNull();
+    expect(sys).toHaveLength(2);
+    expect(sys.filter((r) => r.eventType === 'cycle_anchor')).toHaveLength(1);
+    const summaryRow = sys.find((r) => r.eventType === 'cycle_summary');
+    expect(summaryRow).toBeDefined();
+    expect(JSON.parse(summaryRow!.body)).toMatchObject({ cycleNo: 1, variant: 'guard' });
+    expect(summaryRow!.taskId).toBeNull();
     // C2 Task 3 回合结束守卫：队长脚本未表态（终文循环）→ 3 次拦截 → 升级闭合
     //（未决链登记问题包 escalated + endCycle('guard')）——锚点 closed、任务行
     // 保持 submitted（升级登记在守卫问题包表面，汇总卡渲染归 Task 4）
@@ -726,8 +730,12 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
       'B 被升级闭合收口',
     );
 
-    // 周期簿记仍只锚点一行；守卫升级闭合后锚点 closed
-    expect(systemRows()).toHaveLength(1);
+    // 周期簿记 = 锚点 1 + 汇总卡 1（C2 Task 4——guard 变体升级闭合）；守卫升级闭合后锚点 closed
+    expect(systemRows()).toHaveLength(2);
+    expect(JSON.parse(systemRows().find((r) => r.eventType === 'cycle_summary')!.body)).toMatchObject({
+      cycleNo: 1,
+      variant: 'guard',
+    });
     expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'closed' });
   });
 
