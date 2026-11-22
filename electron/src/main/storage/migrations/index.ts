@@ -58,6 +58,7 @@ import { migration080 } from './080_momo_capability_management_tools';
 import * as migration081 from './081_task_lifecycle_v2';
 import * as migration084 from './084_recurrence_chain_root';
 import { migration085 } from './085_momo_git_tools_removal';
+import * as migration086 from './086_task_runs_outcome';
 import * as migration082 from './082_task_lifecycle_backfill';
 import { migration083 } from './083_momo_lifecycle_v2_tools';
 
@@ -1274,6 +1275,14 @@ ALTER TABLE agent_definitions ADD COLUMN thinking_json TEXT;
     // 085_momo_git_tools_removal.ts。
     version: migration085.version,
     sql: migration085.sql,
+  },
+  {
+    // task_runs 增 outcome 结局列（spec 2026-11-22-dispatch-scheduling §8，
+    // 调度线性化 P1）：八值枚举（agent 声明类 + 系统判定类），徽标与泳道
+    // 消费该列而非 errorMessage 字符串匹配；存量行 NULL。SQL 住在独立模块
+    // 086_task_runs_outcome.ts。
+    version: migration086.version,
+    sql: migration086.up,
   },
 ];
 

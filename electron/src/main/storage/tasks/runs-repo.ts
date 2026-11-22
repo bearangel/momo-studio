@@ -22,6 +22,22 @@ export type { TaskRunStatus } from './state-machine';
 /** run 触发方式：initial 首跑 / rework 打回重跑 / quota_retry 配额重试 / manual 手动 */
 export type TaskRunTrigger = 'initial' | 'rework' | 'quota_retry' | 'manual' | 'continue';
 
+/**
+ * run 结局（迁移 086，spec 2026-11-22-dispatch-scheduling §8，八值枚举）：
+ * agent 声明类（agent_submitted / agent_reported_failure）与系统判定类
+ * （budget_exhausted / infra_crash / infra_heartbeat / infra_handshake /
+ * infra_provider / interrupted）。NULL = 未终结（活跃 run）或存量行（legacy）。
+ */
+export type RunOutcome =
+  | 'agent_submitted'
+  | 'agent_reported_failure'
+  | 'budget_exhausted'
+  | 'infra_crash'
+  | 'infra_heartbeat'
+  | 'infra_handshake'
+  | 'infra_provider'
+  | 'interrupted';
+
 export interface TaskRunRow {
   id: string;
   taskId: string;
@@ -33,6 +49,7 @@ export interface TaskRunRow {
   endedAt: number | null;
   deliverableJson: string | null;
   rejectReason: string | null;
+  outcome: RunOutcome | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -49,6 +66,7 @@ interface TaskRunDbRow {
   ended_at: number | null;
   deliverable_json: string | null;
   reject_reason: string | null;
+  outcome: string | null;
   created_at: number;
   updated_at: number;
 }
@@ -65,6 +83,7 @@ function rowToCamel(row: TaskRunDbRow): TaskRunRow {
     endedAt: row.ended_at,
     deliverableJson: row.deliverable_json,
     rejectReason: row.reject_reason,
+    outcome: (row.outcome ?? null) as RunOutcome | null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -84,6 +103,7 @@ export function insertRun(input: {
   trigger: TaskRunTrigger;
   executionSessionId?: string | null;
   runNo?: number;
+  outcome?: RunOutcome | null;
 }): TaskRunRow {
   const now = Date.now();
   const row: TaskRunRow = {
@@ -97,14 +117,15 @@ export function insertRun(input: {
     endedAt: null,
     deliverableJson: null,
     rejectReason: null,
+    outcome: input.outcome ?? null,
     createdAt: now,
     updatedAt: now,
   };
   getDb()
     .prepare(
       `INSERT INTO task_runs (id, task_id, run_no, status, execution_session_id, trigger,
-         started_at, ended_at, deliverable_json, reject_reason, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         started_at, ended_at, deliverable_json, reject_reason, outcome, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     )
     .run(
       row.id,
@@ -117,6 +138,7 @@ export function insertRun(input: {
       row.endedAt,
       row.deliverableJson,
       row.rejectReason,
+      row.outcome,
       row.createdAt,
       row.updatedAt,
     );
@@ -146,7 +168,15 @@ export function getActiveRun(taskId: string): TaskRunRow | null {
 export function updateRun(
   id: string,
   patch: Partial<
-    Pick<TaskRunRow, 'status' | 'endedAt' | 'deliverableJson' | 'rejectReason' | 'executionSessionId'>
+    Pick<
+      TaskRunRow,
+      | 'status'
+      | 'endedAt'
+      | 'deliverableJson'
+      | 'rejectReason'
+      | 'executionSessionId'
+      | 'outcome'
+    >
   >,
 ): void {
   const current = getRun(id);
@@ -168,12 +198,13 @@ export function updateRun(
     rejectReason: patch.rejectReason !== undefined ? patch.rejectReason : current.rejectReason,
     executionSessionId:
       patch.executionSessionId !== undefined ? patch.executionSessionId : current.executionSessionId,
+    outcome: patch.outcome !== undefined ? patch.outcome : current.outcome,
     updatedAt: Date.now(),
   };
   getDb()
     .prepare(
       `UPDATE task_runs SET status = ?, ended_at = ?, deliverable_json = ?, reject_reason = ?,
-         execution_session_id = ?, updated_at = ?
+         execution_session_id = ?, outcome = ?, updated_at = ?
        WHERE id = ?`,
     )
     .run(
@@ -182,6 +213,7 @@ export function updateRun(
       next.deliverableJson,
       next.rejectReason,
       next.executionSessionId,
+      next.outcome,
       next.updatedAt,
       id,
     );
