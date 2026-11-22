@@ -19,6 +19,7 @@ import {
   TASK_REPLY_EVENT_TYPE,
   ABORT_DISPATCH_EVENT_TYPE,
   TASK_REPLY_ACK_EVENT_TYPE,
+  CYCLE_GUARD_QUERY_EVENT_TYPE,
   parseAdjudicationBody,
   parseHistoryPrefix,
   parseUsageTotal,
@@ -45,14 +46,23 @@ import type { DispatchAcceptanceEvent } from '../task/lifecycle-runs';
 import type { AgentRunner, TaskConfig } from './agent-runner';
 import type { TaskDispatcher } from '../task/dispatcher';
 import { registerLane, getLane } from './session-lane';
-import { hasOpenCycle, insertCycleAnchor, appendCycleTask } from './cycle-state';
+import { hasOpenCycle, insertCycleAnchor, appendCycleTask, cycleTaskIds } from './cycle-state';
 import {
   endCycle as runEndCycle,
   armCycleHardTimeout,
   disarmAllCycleHardTimers,
   sweepOrphanCycleAnchors,
   type CycleEndOutcome,
+  type CycleEndReason,
 } from './cycle-lifecycle';
+import {
+  GUARD_INTERCEPT_LIMIT,
+  listUndecidedCycleChains,
+  noteGuardIntercept,
+  guardInterceptCount,
+  registerCycleEscalations,
+  buildGuardInstruction,
+} from './cycle-guard';
 import { getSession } from '../storage/sessions/repo';
 import { expandMessageContext } from '../im/context-expander';
 import { resolveVisionCapability } from './spawn-helpers';
@@ -659,6 +669,9 @@ export class RouterService {
         case TASK_REPLY_ACK_EVENT_TYPE:
           this.applyRegistryAck(event.getContent());
           break;
+        case CYCLE_GUARD_QUERY_EVENT_TYPE:
+          await this.routeCycleGuardQuery(event);
+          break;
       }
     } catch (err) {
       logger.error('RouterService 路由失败', { type, error: String(err) });
@@ -913,21 +926,27 @@ export class RouterService {
     // 超时）。维护失败只 warn——派发链路不受影响（宁少周期不可断会话）。
     // C1 Task 5（spec §5.4）：新锚点落库时武装周期硬超时看门狗（settings
     // cycle_hard_timeout_min，默认 60，0=关），到点 endCycle('timeout')。
+    // C2 Task 3：通知携带链集快照（taskIds）——PM 子进程回合结束守卫的本地
+    // 门控与查询载荷依据（锚点为权威，快照用于双源对账；快照丢失 = 守卫
+    // 降级不触发，fail-open）。
     if (roomId !== '' && content.followup_round !== true && isSessionLeader(roomId, dispatchFrom)) {
       try {
         const probe = hasOpenCycle(roomId);
         let cycleNo: number;
+        let cycleTaskSnapshot: string[];
         if (probe.open && probe.cycleNo !== undefined) {
           appendCycleTask(roomId, probe.cycleNo, taskId);
           cycleNo = probe.cycleNo;
+          cycleTaskSnapshot = cycleTaskIds(roomId, cycleNo);
         } else {
           cycleNo = insertCycleAnchor(roomId, [taskId]);
+          cycleTaskSnapshot = [taskId];
           armCycleHardTimeout(roomId, cycleNo, () => this.endCycle(roomId, 'timeout'));
         }
         const pmRunner = this.opts.runners.get(dispatchFrom);
         // typeof guard：测试/旧构造的结构子集 runner 无此方法（steer 同法）
         if (pmRunner && typeof pmRunner.notifyCycleContext === 'function') {
-          pmRunner.notifyCycleContext(roomId, cycleNo);
+          pmRunner.notifyCycleContext(roomId, cycleNo, cycleTaskSnapshot);
         }
       } catch (err) {
         logger.warn('周期锚点维护失败（派发链路不受影响）', {
@@ -1139,19 +1158,129 @@ export class RouterService {
   }
 
   /**
-   * 周期中止（C1 Task 5，spec §5.4，IPC cycle:end / 硬超时看门狗共用）：
-   * 结束会话当前未闭合周期——abort 周期内全部在途链（routeAbortDispatch 族
-   * 三件套）+ 队长 steer 注入 cycle_ended 标记（挂起等待部分结果语境聚合）+
-   * 子进程周期语境清广播 + 锚点 closed + 硬超时定时器取消。幂等（无未闭合
-   * 周期 no-op）。闭合同时清周期用户注入合批窗口（周期已终，缓冲消息不再注入）。
+   * 周期中止/闭合（C1 Task 5 + C2 Task 3，IPC cycle:end / 硬超时看门狗 /
+   * 守卫裁决共用）：结束会话当前未闭合周期——abort 周期内全部在途链
+   * （routeAbortDispatch 族三件套）+ 队长 steer 注入 cycle_ended 标记（仅
+   * user / timeout，挂起等待部分结果语境聚合）+ 子进程周期语境清广播 +
+   * 锚点 closed + 硬超时定时器取消 + 守卫计数重置。幂等（无未闭合周期
+   * no-op）。闭合同时清周期用户注入合批窗口（周期已终，缓冲消息不再注入）。
    */
-  endCycle(sessionId: string, reason: 'user' | 'timeout'): CycleEndOutcome {
+  endCycle(sessionId: string, reason: CycleEndReason): CycleEndOutcome {
     const out = runEndCycle(sessionId, reason, {
       runners: this.opts.runners,
       pushLaneStatus: (taskId) => this.maybePushLaneStatus(taskId),
     });
     if (out.status === 'closed') clearPendingCycleInject(sessionId);
     return out;
+  }
+
+  // === C2 Task 3：回合结束守卫——主进程裁决面（spec §6 闭合不变量） ===
+
+  /**
+   * 守卫查询路由（cycle-guard-query 内部事件）：队长回合终局前的同步裁决。
+   * 判定序：
+   *   1. 身份校验（B2 同款：sender 反查 ≠ 查询者本人 → 丢弃不响应——子进程
+   *      侧等待超时 fail-open 放行，伪造查询不能强制闭合他人周期）
+   *   2. 无未闭合周期 / 周期号错位 → allow（无周期可保护）
+   *   3. 双源对账：查询快照 vs 锚点链集（锚点权威，漂移仅 warn）
+   *   4. 未决判定（listUndecidedCycleChains）：
+   *      - 无未决 → natural 闭合（endCycle 收口）+ allow——聚合轮自然闭合主路径
+   *      - 有未决且拦截计数 < 3 → 计数 +1 → intercept + 续跑指令（立即下发，
+   *        不经用户注入 8s 防抖——Review Focus ⑤）
+   *      - 计数已达 3 → 升级闭合：全部未决登记问题包（escalated）+
+   *        endCycle('guard') + escalated（回合照常收尾，链已升级人工）
+   * 响应经 AgentRunner.notifyCycleGuardResponse 下发（子进程按
+   * (sessionId, cycleNo) 匹配守卫等待者）。
+   */
+  private async routeCycleGuardQuery(event: InternalEvent): Promise<void> {
+    const content = event.getContent();
+    const sessionId = event.getRoomId() ?? '';
+    const cycleNo = content.cycle_no;
+    const queriedTaskIds = content.task_ids;
+    if (
+      typeof sessionId !== 'string' ||
+      sessionId === '' ||
+      typeof cycleNo !== 'number' ||
+      !Number.isFinite(cycleNo) ||
+      !Array.isArray(queriedTaskIds)
+    ) {
+      logger.warn('cycle-guard-query 载荷形状非法，丢弃', { sessionId, cycleNo });
+      return;
+    }
+    const senderLookup = resolveSender(event.getSender(), sessionId);
+    if (senderLookup.outcome === 'reject') {
+      logger.warn('cycle-guard-query sender 身份校验失败，丢弃', { sessionId, cycleNo });
+      return;
+    }
+    const runner = this.opts.runners.get(senderLookup.outcome === 'ok' ? senderLookup.assignment : '');
+    const respond = (decision: 'allow' | 'intercept' | 'escalated', instruction?: string): void => {
+      if (!runner || typeof runner.notifyCycleGuardResponse !== 'function') {
+        logger.warn('守卫响应目标 runner 不可用，子进程将超时放行', { sessionId, cycleNo, decision });
+        return;
+      }
+      runner.notifyCycleGuardResponse(sessionId, cycleNo, decision, instruction);
+    };
+
+    const probe = hasOpenCycle(sessionId);
+    if (!probe.open || probe.cycleNo !== cycleNo) {
+      // 周期已闭合 / 已翻新（查询与闭合竞态）——无周期可保护，放行
+      respond('allow');
+      return;
+    }
+
+    // 双源对账（Review Focus ①）：锚点 taskIds 权威，查询快照漂移仅告警
+    const anchorTaskIds = cycleTaskIds(sessionId, cycleNo);
+    const queried = queriedTaskIds.filter((t): t is string => typeof t === 'string');
+    if (queried.length !== anchorTaskIds.length || queried.some((t) => !anchorTaskIds.includes(t))) {
+      logger.warn('守卫链集双源漂移（以锚点为准判定）', {
+        sessionId,
+        cycleNo,
+        anchor: anchorTaskIds.length,
+        queried: queried.length,
+      });
+    }
+
+    const undecided = listUndecidedCycleChains(sessionId, cycleNo);
+    if (undecided.length === 0) {
+      // 自然闭合（主路径）：全部链已表态 → 收口周期 + 放行回合
+      const out = this.endCycle(sessionId, 'natural');
+      logger.info('守卫通过：周期自然闭合', {
+        sessionId,
+        cycleNo,
+        closed: out.status === 'closed',
+      });
+      respond(out.status === 'closed' ? 'allow' : 'escalated');
+      return;
+    }
+
+    const count = guardInterceptCount(sessionId, cycleNo);
+    if (count < GUARD_INTERCEPT_LIMIT) {
+      const next = noteGuardIntercept(sessionId, cycleNo);
+      logger.info('守卫拦截：存在未决链，注入续跑指令', {
+        sessionId,
+        cycleNo,
+        undecided: undecided.length,
+        interceptNo: next,
+      });
+      respond('intercept', buildGuardInstruction(undecided));
+      return;
+    }
+
+    // 升级闭合（spec §6.3）：登记全部未决链为 escalated（周期视角合法终态）
+    // 后按 guard 语义闭合周期；回合照常收尾（汇总卡变体归 Task 4）
+    const registered = registerCycleEscalations(
+      sessionId,
+      cycleNo,
+      undecided.map((c) => c.taskId),
+      '守卫连续拦截 3 次仍未表态，升级人工处理',
+    );
+    this.endCycle(sessionId, 'guard');
+    logger.warn('守卫 3 次拦截上限：升级闭合', {
+      sessionId,
+      cycleNo,
+      escalated: registered.length,
+    });
+    respond('escalated');
   }
 
   /** 会话级急停（spec §7.5，IPC session:stopAll）：全部流 + 全链 + 待投递队列 */

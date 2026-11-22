@@ -32,9 +32,16 @@ import {
   buildDispatchMessage,
   buildAbortDispatchMessage,
   parseTaskReply,
+  type CycleGuardResponseDecision,
 } from './dispatch';
 import type { DispatchContent } from './dispatch';
-import { sendDispatchEvent, sendAbortDispatchEvent, sendTaskReplyAckEvent } from './internal-event';
+import {
+  sendDispatchEvent,
+  sendAbortDispatchEvent,
+  sendTaskReplyAckEvent,
+  sendCycleGuardQueryEvent,
+  hasChildIpcChannel,
+} from './internal-event';
 import type { RuntimeConfig } from './runtime-config';
 import type { SubAgentRef } from './builtin-tools';
 import { getDb } from '../storage/db';
@@ -142,25 +149,38 @@ function enforceWaitReceiptsCap(): void {
   if (!oldest.done) chainReceipts.delete(oldest.value);
 }
 
-// === 周期语境（C1 Task 2，spec §5.1）：会话 → cycleNo 子进程内存表 ===
+// === 周期语境（C1 Task 2，spec §5.1）：会话 → 周期子进程内存表 ===
+
+/** 周期语境条目：cycleNo + 链集快照（C2 Task 3——cycle-context 通知携带） */
+interface CycleSessionEntry {
+  cycleNo: number;
+  taskIds: string[];
+}
 
 /**
  * 周期语境会话表：主进程锚点通知（routeDispatch 落锚点后经 cycle-context IPC
  * 下发）维护。后续该会话的 executeDispatch 注册即携带 cycleCtx（stage 超时
- * 不武装）；进程级生命周期与 pendingReplies 一致（runtime 子进程退出即失效，
- * 周期闭合清理由 Task 5 endCycle 交付）。
+ * 不武装）；C2 Task 3 起链集快照随通知携带（锚点建立=[新链] / 追加=全量
+ * 快照幂等替换），回合结束守卫的本地门控与查询载荷据此（主进程以锚点为
+ * 权威，快照用于双源对账）。进程级生命周期与 pendingReplies 一致（runtime
+ * 子进程退出即失效，周期闭合清理由 endCycle 交付）。
  */
-const cycleSessions = new Map<string, number>();
+const cycleSessions = new Map<string, CycleSessionEntry>();
 
 /**
  * 应用周期语境（cycle-context IPC 消费）：
- *  1) 记录会话 → cycleNo（幂等——重复通知同值 no-op）
+ *  1) 记录会话 → {cycleNo, taskIds}（幂等——重复通知同值 no-op；taskIds
+ *     缺席时保留既有快照，兼容 C1 两参通知形态）
  *  2) 该会话已注册且尚未携带 cycleCtx 的 pending 立即 disarm——首批判的注册
  *     先于主进程锚点落库（注册→发送→routeDispatch 落锚点→通知回程的时序），
  *     通知到达时扫描补挂，覆盖同批并行成员
  */
-export function applyCycleContext(sessionId: string, cycleNo: number): void {
-  cycleSessions.set(sessionId, cycleNo);
+export function applyCycleContext(sessionId: string, cycleNo: number, taskIds?: string[]): void {
+  const prev = cycleSessions.get(sessionId);
+  cycleSessions.set(sessionId, {
+    cycleNo,
+    taskIds: taskIds ?? prev?.taskIds ?? [],
+  });
   for (const pending of pendingReplies.values()) {
     if (pending.ackSessionId === sessionId && pending.cycleCtx === undefined) {
       pending.cycleCtx = { cycleNo };
@@ -172,8 +192,18 @@ export function applyCycleContext(sessionId: string, cycleNo: number): void {
 /** 查询会话当前周期语境（doExecuteTool 派发分支消费——无周期返回 undefined） */
 export function sessionCycleCtx(sessionId: string | undefined): { cycleNo: number } | undefined {
   if (!sessionId) return undefined;
-  const cycleNo = cycleSessions.get(sessionId);
-  return cycleNo === undefined ? undefined : { cycleNo };
+  const entry = cycleSessions.get(sessionId);
+  return entry === undefined ? undefined : { cycleNo: entry.cycleNo };
+}
+
+/**
+ * 守卫门控面（C2 Task 3）：会话周期语境 + 链集快照。runChatLoop 回合末守卫
+ * 的本地门控（链集非空才查询——空集 = 通知丢失的降级态，守卫 fail-open
+ * 不触发）与查询载荷（task_ids 字段）。
+ */
+export function cycleGuardScope(sessionId: string): { cycleNo: number; taskIds: string[] } | undefined {
+  const entry = cycleSessions.get(sessionId);
+  return entry === undefined ? undefined : { cycleNo: entry.cycleNo, taskIds: [...entry.taskIds] };
 }
 
 /**
@@ -182,10 +212,12 @@ export function sessionCycleCtx(sessionId: string | undefined): { cycleNo: numbe
  * （宁少周期不可断会话——等待退回既有超时语义，绝不崩 runtime）。
  * cycleNo 收紧 Number.isFinite——NaN/Infinity 是 number 但不是合法周期号
  * （T2 评审 minor：防畸形载荷把 NaN 灌进 cycleSessions 污染后续匹配）。
+ * C2 Task 3：可选 task_ids（链集快照）——非数组成员静默剔除，整体非数组
+ * 按缺席处理（保留旧快照）。
  */
 export function handleCycleContextIpc(msg: unknown): void {
   if (typeof msg !== 'object' || msg === null) return;
-  const m = msg as { type?: string; sessionId?: unknown; cycleNo?: unknown };
+  const m = msg as { type?: string; sessionId?: unknown; cycleNo?: unknown; taskIds?: unknown };
   if (m.type !== 'cycle-context') return;
   if (
     typeof m.sessionId !== 'string' ||
@@ -194,13 +226,17 @@ export function handleCycleContextIpc(msg: unknown): void {
   ) {
     return;
   }
-  applyCycleContext(m.sessionId, m.cycleNo);
+  const taskIds = Array.isArray(m.taskIds)
+    ? m.taskIds.filter((t): t is string => typeof t === 'string')
+    : undefined;
+  applyCycleContext(m.sessionId, m.cycleNo, taskIds);
 }
 
 /** 测试用：清空周期语境会话表（用例隔离——与 __resetBgStateForTest 同批次调用）。
  * C1 Task 3 起一并清空 pendingReplies（注入解析的等待账本——残留跨用例会污染
  * 后续注入快照；清前逐条 clearTimeout，防 fake/real 切换后孤儿计时器触发 reject）。
- * C2 Task 1 起一并清空 wait_chains 支持状态（中断链册 + 缓存回执表） */
+ * C2 Task 1 起一并清空 wait_chains 支持状态（中断链册 + 缓存回执表）；
+ * C2 Task 3 起一并清空守卫等待者（同批 clearTimeout） */
 export function __resetCycleStateForTest(): void {
   cycleSessions.clear();
   for (const pending of pendingReplies.values()) {
@@ -210,6 +246,8 @@ export function __resetCycleStateForTest(): void {
   pendingReplies.clear();
   interruptedChains.clear();
   chainReceipts.clear();
+  for (const waiter of guardWaiters.values()) clearTimeout(waiter.timer);
+  guardWaiters.clear();
 }
 
 // === C1 Task 3：cycle-inject 注入解析（spec §5.3，裁定 1「注入=可中断等待」） ===
@@ -306,7 +344,8 @@ export function resolveCycleEnded(streamSessionId: string, reason: 'user' | 'tim
  * 仅当记录的 cycleNo 一致时清除——迟到的旧周期闭合不清掉新周期语境。
  */
 export function applyCycleClosed(sessionId: string, cycleNo: number): void {
-  if (cycleSessions.get(sessionId) === cycleNo) cycleSessions.delete(sessionId);
+  const entry = cycleSessions.get(sessionId);
+  if (entry !== undefined && entry.cycleNo === cycleNo) cycleSessions.delete(sessionId);
 }
 
 /**
@@ -327,6 +366,106 @@ export function handleCycleClosedIpc(msg: unknown): void {
     return;
   }
   applyCycleClosed(m.sessionId, m.cycleNo);
+}
+
+// === C2 Task 3：回合结束守卫——子进程同步等待面（waitForTaskReply 同款范式） ===
+
+/** 守卫裁决结果：decision 三值 + intercept 附续跑指令（立即进回合上下文，不排队） */
+export interface CycleGuardDecision {
+  decision: CycleGuardResponseDecision;
+  instruction?: string;
+  /** 非 query 通道得出的放行（发送通道缺失 / 响应超时 / 陈旧周期响应）——日志可辨 */
+  degraded?: boolean;
+}
+
+/** 守卫响应超时（主进程不可达 / 判定故障）：fail-open 放行——守卫是收尾增强，不楔死回合 */
+export const GUARD_QUERY_TIMEOUT_MS = 5_000;
+
+interface GuardWaiter {
+  cycleNo: number;
+  resolve: (decision: CycleGuardDecision) => void;
+  timer: NodeJS.Timeout;
+}
+
+/** 守卫等待者：sessionId 单飞（一会话至多一个进行中回合终局查询） */
+const guardWaiters = new Map<string, GuardWaiter>();
+
+/**
+ * 发送守卫查询并同步等待裁决（runChatLoop 回合末 / runTaskChatLoop 错误路径
+ * 消费）。协议：cycle-guard-query 内部事件（载荷 = 周期语境快照）→ 主进程
+ * routeCycleGuardQuery 判定 → AgentRunner.notifyCycleGuardResponse → 本模块
+ * handleCycleGuardResponseIpc resolve。等待纪律：
+ *   - 通道缺失（宿主进程非 runtime 子进程）→ 立即 allow 降级（零行为变化）
+ *   - 5s 超时 → allow 降级（主进程故障不楔死回合——fail-open）
+ *   - 响应 cycleNo 与查询错位（周期已翻新的迟到响应）→ allow 降级
+ */
+export function waitForCycleGuardDecision(
+  sessionId: string,
+  scope: { cycleNo: number; taskIds: string[] },
+  config: RuntimeConfig,
+): Promise<CycleGuardDecision> {
+  if (!hasChildIpcChannel()) {
+    return Promise.resolve({ decision: 'allow', degraded: true });
+  }
+  const prev = guardWaiters.get(sessionId);
+  if (prev) {
+    // 上一查询未收口（理论竞态）：清掉旧等待按 allow 降级，本查询接管
+    clearTimeout(prev.timer);
+    guardWaiters.delete(sessionId);
+    prev.resolve({ decision: 'allow', degraded: true });
+  }
+  return new Promise<CycleGuardDecision>((resolve) => {
+    const timer = setTimeout(() => {
+      const w = guardWaiters.get(sessionId);
+      if (w) guardWaiters.delete(sessionId);
+      resolve({ decision: 'allow', degraded: true });
+    }, GUARD_QUERY_TIMEOUT_MS);
+    timer.unref?.();
+    guardWaiters.set(sessionId, { cycleNo: scope.cycleNo, resolve, timer });
+    sendCycleGuardQueryEvent(sessionId, config.agentUserId, {
+      session_id: sessionId,
+      cycle_no: scope.cycleNo,
+      task_ids: scope.taskIds,
+    });
+  });
+}
+
+/**
+ * 消费主进程下发的 cycle-guard-response IPC 消息（AgentRunner.
+ * notifyCycleGuardResponse → child.send）：形状校验后 resolve 匹配的守卫
+ * 等待者（sessionId 命中 + cycleNo 一致；错位 = 周期翻新后的迟到响应，
+ * 按 allow 降级放行）。非法载荷静默忽略（等待者由超时兜底）。
+ */
+export function handleCycleGuardResponseIpc(msg: unknown): void {
+  if (typeof msg !== 'object' || msg === null) return;
+  const m = msg as {
+    type?: string;
+    sessionId?: unknown;
+    cycleNo?: unknown;
+    decision?: unknown;
+    instruction?: unknown;
+  };
+  if (m.type !== 'cycle-guard-response') return;
+  if (
+    typeof m.sessionId !== 'string' ||
+    typeof m.cycleNo !== 'number' ||
+    !Number.isFinite(m.cycleNo) ||
+    (m.decision !== 'allow' && m.decision !== 'intercept' && m.decision !== 'escalated')
+  ) {
+    return;
+  }
+  const waiter = guardWaiters.get(m.sessionId);
+  if (!waiter) return;
+  guardWaiters.delete(m.sessionId);
+  clearTimeout(waiter.timer);
+  if (waiter.cycleNo !== m.cycleNo) {
+    waiter.resolve({ decision: 'allow', degraded: true });
+    return;
+  }
+  waiter.resolve({
+    decision: m.decision,
+    ...(typeof m.instruction === 'string' ? { instruction: m.instruction } : {}),
+  });
 }
 
 // === v2.8.0 Orchestration：bg 句柄表（异步 dispatch 族，spec §4.1） ===

@@ -579,8 +579,15 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     expect(sys).toHaveLength(1);
     expect(sys[0]!.eventType).toBe('cycle_anchor');
     expect(sys[0]!.taskId).toBeNull();
-    expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'open' });
+    // C2 Task 3 回合结束守卫：队长脚本未表态（终文循环）→ 3 次拦截 → 升级闭合
+    //（未决链登记问题包 escalated + endCycle('guard')）——锚点 closed、任务行
+    // 保持 submitted（升级登记在守卫问题包表面，汇总卡渲染归 Task 4）
+    expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'closed' });
     expect([...(anchorPayload()!.taskIds ?? [])].sort()).toEqual([...chainIds].sort());
+    const guardMod = await import('../../src/main/agent/cycle-guard');
+    for (const id of chainIds) {
+      expect(guardMod.isChainEscalated(id)).toBe(true);
+    }
 
     // 队长零独立唤醒：PM 侧 task-config 恰 1 条（首回合）；三子各恰 1 条（链回合）
     const pmTaskConfigs = rigs.pmRigs.flatMap((r) => sentTaskConfigs(r.sent));
@@ -600,9 +607,9 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     // 链账本：两段式第一段（submitted——验收归队长，C2 收尾层承接）
     for (const id of chainIds) expect(getTask(id)!.status).toBe('submitted');
 
-    // 周期 open 中队长回合结束 → 常驻不销毁（§5.2——T4 端到端证据）
-    await vi.advanceTimersByTimeAsync(0);
-    expect(rigs.pmRigs[0]!.child.kill).not.toHaveBeenCalled();
+    // 守卫升级闭合后周期已终 → 队长按约销毁（§5.2 ② 语义——与 ③ endCycle
+    // 后销毁同款；C1 时锚点 open 常驻的证据已随守卫主路径迁移）
+    await settleUntil(() => killCalls(rigs.pmRigs[0]!.child) > 0, '升级闭合后队长销毁');
   });
 
   it('② 中途修正：挂起中注入 → injected 回填 → 决策轮重派 → 周期继续一次聚合', async () => {
@@ -711,13 +718,17 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
       finalRound.some((m) => m.role === 'user' && m.content.includes('[用户中途补充]')),
     ).toBe(true);
 
-    // 慢链 B 放行后迟到回执：链终态照常落定（主进程侧兜底收割语义）
+    // 慢链 B 放行后迟到回执：C2 Task 3 守卫升级闭合已把 B abort 收口
+    //（endCycle('guard') 族三件套——cancelled 恒不投递，迟到回执幂等忽略）
     releaseGate();
-    await settleUntil(() => dispatchRegistry.get(chainB)?.status === 'done', 'B 迟到回执 settle');
+    await settleUntil(
+      () => dispatchRegistry.get(chainB)?.status === 'cancelled',
+      'B 被升级闭合收口',
+    );
 
-    // 周期簿记仍只锚点一行
+    // 周期簿记仍只锚点一行；守卫升级闭合后锚点 closed
     expect(systemRows()).toHaveLength(1);
-    expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'open' });
+    expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'closed' });
   });
 
   it('③ 中止：endCycle → 在途链收口 + cycle_ended 回填 → 部分结果聚合 + 锚点 closed + 语境清', async () => {

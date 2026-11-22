@@ -481,7 +481,7 @@ describe('③ routeDispatch 派发时锚点', () => {
     expect(runner.notifyCycleContext).not.toHaveBeenCalled();
   });
 
-  it('锚点通知送达 PM runner——notifyCycleContext(sessionId, cycleNo)', async () => {
+  it('锚点通知送达 PM runner——notifyCycleContext(sessionId, cycleNo, taskIds 快照)', async () => {
     // PM 与目标 sub 各注入 runner：锚点通知发往 PM（dispatch_from）
     const pmRunner = {
       executeTask: vi.fn(async () => ({ streamSessionId: 'ss-pm' })),
@@ -509,7 +509,8 @@ describe('③ routeDispatch 派发时锚点', () => {
       'inst-sub1',
     );
     __resetDispatchRegistryForTest();
-    expect(pmRunner.notifyCycleContext).toHaveBeenCalledWith(sessChatId, 1);
+    // C2 Task 3：通知携带链集快照（守卫查询载荷 / 双源对账依据）
+    expect(pmRunner.notifyCycleContext).toHaveBeenCalledWith(sessChatId, 1, ['T-cycle-notify']);
     expect(subRunner.notifyCycleContext).not.toHaveBeenCalled();
   });
 

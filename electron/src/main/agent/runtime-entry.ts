@@ -95,7 +95,10 @@ import {
   handleTaskReplyIpc,
   handleCycleContextIpc,
   handleCycleClosedIpc,
+  handleCycleGuardResponseIpc,
   sessionCycleCtx,
+  cycleGuardScope,
+  waitForCycleGuardDecision,
   resolveCycleInject,
   resolveCycleEnded,
   setDispatchTraceEnabled,
@@ -544,6 +547,10 @@ export function createTaskMessageListener(
       // C1 Task 5：主进程周期闭合通知（endCycle 经 AgentRunner.notifyCycleClosed
       // 下发）——会话出周期语境表，后续 dispatch 恢复 stage 超时语义
       handleCycleClosedIpc(msg);
+    } else if (m.type === 'cycle-guard-response') {
+      // C2 Task 3：守卫查询的同步应答（AgentRunner.notifyCycleGuardResponse
+      // 下发）——resolve 匹配的守卫等待者
+      handleCycleGuardResponseIpc(msg);
     } else if (m.type === 'browser-op:result') {
       handleBrowserOpResult(msg);
     } else if (m.type === 'net-trust-op:result') {
@@ -1806,6 +1813,37 @@ export async function runChatLoop(
         accumulatedText = '';
         continue;
       }
+      // C2 Task 3 回合结束守卫（spec §6 闭合不变量）：周期语境且链集非空的
+      // **顶层队长回合**（parentStreamSessionId==null——链回合是派发 worker，
+      // 其终局不是周期闭合事件），终局前同步查询主进程裁决——存在未决链
+      // （in_flight / 等待表态 / submitted 未验收）则拦截续跑（F1 收尾校验轮
+      // 同款机器：续跑指令直接进上下文 + continue，回合继续），守卫通过
+      // （自然闭合）/ 升级闭合（escalated）才放行真正的回合终止。指令随守卫
+      // 响应立即注入（不经用户注入 8s 防抖——通道隔离，Review Focus ⑤）；
+      // 链集空 = cycle-context 通知丢失的降级态，守卫 fail-open 不触发；
+      // 预算耗尽时模型无工具可表态，同样跳过（兜底交给硬超时看门狗 / sweeper）。
+      const guardScope = cycleGuardScope(roomId);
+      if (
+        guardScope &&
+        guardScope.taskIds.length > 0 &&
+        parentStreamSessionId == null &&
+        budgetRemaining > 0
+      ) {
+        const guardVerdict = await waitForCycleGuardDecision(roomId, guardScope, config);
+        if (guardVerdict.decision === 'intercept' && guardVerdict.instruction !== undefined) {
+          messages.push({
+            role: 'assistant',
+            content: accumulatedText,
+            ...(toolCalls.length > 0 ? { toolCalls } : {}),
+          });
+          for (const tc of toolCalls) {
+            messages.push({ role: 'tool', content: RECONCILE_UNEXECUTED_TOOL_RESULT, toolCallId: tc.id });
+          }
+          messages.push({ role: 'user', content: guardVerdict.instruction });
+          accumulatedText = '';
+          continue;
+        }
+      }
       process.off('message', abortListener);
       const finalText = buildFinalText('(空回复)');
       // 回合收尾 todo 收敛（P0「最后一项永不完成」）：LLM 的 todowrite 是转移
@@ -2560,6 +2598,15 @@ export async function runTaskChatLoop(
         finishReason: 'error',
         error: msg,
       });
+    }
+    // C2 Task 3 错误路径守卫（行为锁 ⑤——双点覆盖）：顶层队长回合异常死亡
+    // 同样过守卫账——查询经主进程判定（未决在场则计数拦截；计数达上限触发
+    // 升级闭合：未决链登记问题包 + endCycle('guard')），但回合已死无法续跑，
+    // 裁决指令弃用、失败回执照发（死亡必须向上传播，不得静默吞）。链回合
+    // （parentStreamSessionId 在场）/ 无周期语境 / 链集空时零开销跳过。
+    const errGuardScope = cycleGuardScope(roomId);
+    if (errGuardScope && errGuardScope.taskIds.length > 0 && parentStreamSessionId == null) {
+      await waitForCycleGuardDecision(roomId, errGuardScope, config);
     }
     // dispatch 任务失败也要回执（status=failed）——否则 PM 的 dispatch promise
     // 挂到渐进式超时才 reject，主子调度不可用

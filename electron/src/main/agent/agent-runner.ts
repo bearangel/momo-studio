@@ -1226,14 +1226,20 @@ export class AgentRunner {
 
   /**
    * 周期语境通知（C1 Task 2，spec §5.1）：主进程 routeDispatch 落周期锚点后
-   * 下发 {type:'cycle-context', sessionId, cycleNo}——子进程 runtime-entry 消费
-   * 入会话周期表并 disarm 该会话已注册 dispatch 等待的 stage 计时器（等待持续
-   * 到 settle / 周期事件）。照 notifyTaskReply 形态：转发给全部活跃子进程，
-   * 子进程按 sessionId 精确匹配，不命中仅忽略。
+   * 下发 {type:'cycle-context', sessionId, cycleNo, taskIds?}——子进程
+   * runtime-entry 消费入会话周期表并 disarm 该会话已注册 dispatch 等待的
+   * stage 计时器（等待持续到 settle / 周期事件）。照 notifyTaskReply 形态：
+   * 转发给全部活跃子进程，子进程按 sessionId 精确匹配，不命中仅忽略。
+   * C2 Task 3：可选 taskIds（链集快照）——回合结束守卫的本地门控与查询
+   * 载荷依据（追加链时全量快照幂等替换）。
    */
-  notifyCycleContext(sessionId: string, cycleNo: number): void {
+  notifyCycleContext(sessionId: string, cycleNo: number, taskIds?: string[]): void {
     for (const active of this.activeTasks.values()) {
-      this.safeSend(active.runtime.child, { type: 'cycle-context', sessionId, cycleNo }, 'cycle-context');
+      this.safeSend(
+        active.runtime.child,
+        { type: 'cycle-context', sessionId, cycleNo, ...(taskIds !== undefined ? { taskIds } : {}) },
+        'cycle-context',
+      );
     }
   }
 
@@ -1247,6 +1253,27 @@ export class AgentRunner {
   notifyCycleClosed(sessionId: string, cycleNo: number): void {
     for (const active of this.activeTasks.values()) {
       this.safeSend(active.runtime.child, { type: 'cycle-closed', sessionId, cycleNo }, 'cycle-closed');
+    }
+  }
+
+  /**
+   * 回合结束守卫响应（C2 Task 3，spec §6）：守卫查询的同步应答——
+   * {type:'cycle-guard-response', sessionId, cycleNo, decision, instruction?}。
+   * 照 notifyCycleContext 形态（5 行同构）：转发给全部活跃子进程，子进程按
+   * (sessionId, cycleNo) 精确匹配守卫等待者，不命中仅忽略。
+   */
+  notifyCycleGuardResponse(
+    sessionId: string,
+    cycleNo: number,
+    decision: 'allow' | 'intercept' | 'escalated',
+    instruction?: string,
+  ): void {
+    for (const active of this.activeTasks.values()) {
+      this.safeSend(
+        active.runtime.child,
+        { type: 'cycle-guard-response', sessionId, cycleNo, decision, ...(instruction !== undefined ? { instruction } : {}) },
+        'cycle-guard-response',
+      );
     }
   }
 

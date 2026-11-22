@@ -95,6 +95,17 @@ export const ABORT_DISPATCH_EVENT_TYPE = 'io.momo-studio.abort_dispatch';
 /** v2.x 消费确认（spec 2026-10-13 §6.1）：PM 子进程内联消费 task_reply 后回执主进程 */
 export const TASK_REPLY_ACK_EVENT_TYPE = 'io.momo-studio.task_reply_ack';
 
+/**
+ * C2 Task 3（spec §6 回合结束守卫）：队长回合终局前的守卫查询内部事件——
+ * 子进程携带周期链集快照同步等待主进程裁决（allow / intercept+续跑指令 /
+ * escalated 升级闭合）。响应经 child IPC cycle-guard-response 下发（AgentRunner.
+ * notifyCycleGuardResponse），不经内部事件桥（child→main 单向）。
+ */
+export const CYCLE_GUARD_QUERY_EVENT_TYPE = 'io.momo-studio.cycle-guard-query';
+
+/** 守卫裁决三值：放行 / 拦截（附续跑指令）/ 已升级闭合（回合照常收尾） */
+export type CycleGuardResponseDecision = 'allow' | 'intercept' | 'escalated';
+
 /** 构造一条 abort_dispatch 消息（PM 中断时通知子 agent 终止） */
 export function buildAbortDispatchMessage(opts: {
   taskId: string;

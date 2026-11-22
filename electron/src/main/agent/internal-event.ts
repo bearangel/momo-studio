@@ -10,6 +10,7 @@ import {
   TASK_REPLY_EVENT_TYPE,
   ABORT_DISPATCH_EVENT_TYPE,
   TASK_REPLY_ACK_EVENT_TYPE,
+  CYCLE_GUARD_QUERY_EVENT_TYPE,
 } from './dispatch';
 
 export const INTERNAL_EVENT_MSG = 'momo-internal-event';
@@ -52,4 +53,8 @@ export function sendAbortDispatchEvent(sessionId: string, from: string, content:
 }
 export function sendTaskReplyAckEvent(sessionId: string, from: string, content: Record<string, unknown>): void {
   sendInternalEvent({ eventType: TASK_REPLY_ACK_EVENT_TYPE, sessionId, sender: from, content });
+}
+/** C2 Task 3：回合结束守卫查询（队长子进程 → 主进程，同步等待 cycle-guard-response） */
+export function sendCycleGuardQueryEvent(sessionId: string, from: string, content: Record<string, unknown>): void {
+  sendInternalEvent({ eventType: CYCLE_GUARD_QUERY_EVENT_TYPE, sessionId, sender: from, content });
 }

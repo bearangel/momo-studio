@@ -31,6 +31,7 @@ import { hasOpenCycle, cycleTaskIds, updateCycleAnchorStatus } from './cycle-sta
 import { dispatchRegistry } from './dispatch-registry';
 import { ledgerCancelDispatch } from './dispatch-task-ledger';
 import { getLane } from './session-lane';
+import { resetGuardCountersForSession } from './cycle-guard';
 
 /** endCycle 依赖注入：runner 面 + lane-status 推送钩子（RouterService 装配） */
 export interface CycleLifecycleDeps {
@@ -141,9 +142,20 @@ const CYCLE_END_NOTE: Record<'user' | 'timeout', string> = {
 };
 
 /**
- * 周期闭合执行体（C1 唯一闭合路径）。执行序：
- *   幂等门 → 看门狗取消 → 在途链收口（族三件套）→ 队长 steer 注入 →
- *   cycle-closed 广播 → 锚点 closed
+ * 周期闭合 reason（C2 Task 3 扩展为四值）：
+ *   - user / timeout：C1 既有中止路径（steer 注入 cycle_ended，部分结果语境聚合）
+ *   - natural：回合结束守卫通过（全部链已表态）——聚合轮自然闭合主路径
+ *   - guard：守卫连续拦截 3 次的升级闭合（未决链全部登记问题包 escalated）
+ * natural / guard 的闭合点在守卫响应往返内（队长回合同步等待裁决），不再
+ * steer 注入 cycle_ended——回合按守卫裁决正常收尾，注入只会成为死上下文噪音。
+ */
+export type CycleEndReason = 'user' | 'timeout' | 'natural' | 'guard';
+
+/**
+ * 周期闭合执行体。执行序：
+ *   幂等门 → 看门狗取消 → 在途链收口（族三件套）→ 队长 steer 注入（仅
+ *   user / timeout——natural / guard 的闭合点在守卫响应往返内，见 CycleEndReason）→
+ *   cycle-closed 广播 → 锚点 closed → 守卫计数重置
  *
  * 各步 fail-soft（族语义）：链收口 / 注入 / 通知失败只 warn——锚点闭合是
  * 周期终态的权威信号，闭合后残留的在途等待由既有兜底机器收敛（心跳死亡
@@ -151,7 +163,7 @@ const CYCLE_END_NOTE: Record<'user' | 'timeout', string> = {
  */
 export function endCycle(
   sessionId: string,
-  reason: 'user' | 'timeout',
+  reason: CycleEndReason,
   deps: CycleLifecycleDeps,
 ): CycleEndOutcome {
   const probe = hasOpenCycle(sessionId);
@@ -186,22 +198,26 @@ export function endCycle(
   // c. 注入 cycle_ended 标记——T3 注入通道真实形状（injectKind='user_note' +
   //    第 5 载荷字段 cycleEnded）：子进程挂起批 race resolve 为
   //    {"status":"cycle_ended","reason"}，回合进入聚合（部分结果语境）。
-  //    队长流不可注入（无车道 / 流已关 / runner 不活跃）时无需中断——挂起
-  //    等待随链 cancel 由兜底机器收敛，记 info 即可。
-  const lane = getLane(sessionId);
-  const laneRunner = lane ? deps.runners.get(lane.assignmentId) : undefined;
-  let injected = false;
-  if (lane && laneRunner && typeof laneRunner.steer === 'function') {
-    injected = laneRunner.steer(
-      lane.streamSessionId,
-      `${CYCLE_END_NOTE[reason]}被中止链的等待已以 cycle_ended 标记回填——请基于当前已收回的结果聚合收尾，输出阶段性总结。`,
-      undefined,
-      'user_note',
-      reason,
-    );
-  }
-  if (!injected) {
-    logger.info('周期结束时队长流不可注入（无车道/流已关）', { sessionId, cycleNo, reason });
+  //    natural / guard 闭合不注入（CycleEndReason 注释）。队长流不可注入
+  //    （无车道 / 流已关 / runner 不活跃）时无需中断——挂起等待随链 cancel
+  //    由兜底机器收敛，记 info 即可。
+  if (reason === 'user' || reason === 'timeout') {
+    const note = CYCLE_END_NOTE[reason];
+    const lane = getLane(sessionId);
+    const laneRunner = lane ? deps.runners.get(lane.assignmentId) : undefined;
+    let injected = false;
+    if (lane && laneRunner && typeof laneRunner.steer === 'function') {
+      injected = laneRunner.steer(
+        lane.streamSessionId,
+        `${note}被中止链的等待已以 cycle_ended 标记回填——请基于当前已收回的结果聚合收尾，输出阶段性总结。`,
+        undefined,
+        'user_note',
+        reason,
+      );
+    }
+    if (!injected) {
+      logger.info('周期结束时队长流不可注入（无车道/流已关）', { sessionId, cycleNo, reason });
+    }
   }
 
   // d. 清子进程周期语境（C1 门禁项）：cycle-closed 通知广播——子进程
@@ -212,8 +228,10 @@ export function endCycle(
     }
   }
 
-  // e. 锚点闭合（周期终态权威信号；updateCycleAnchorStatus 幂等）
+  // e. 锚点闭合（周期终态权威信号；updateCycleAnchorStatus 幂等）+ 守卫计数重置
+  //   （closed 后下一次开启从 0 计——spec §6.3 计数器口径）
   updateCycleAnchorStatus(sessionId, cycleNo, 'closed');
+  resetGuardCountersForSession(sessionId);
   logger.info('周期已闭合', { sessionId, cycleNo, reason, abortedChains: abortedChains.length });
   return { status: 'closed', cycleNo, abortedChains };
 }
