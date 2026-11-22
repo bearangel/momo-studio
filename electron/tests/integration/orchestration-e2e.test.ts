@@ -583,12 +583,26 @@ describe('forcedExit 补投幂等：同步消费链零重投零唤醒，后台�
     expect(receiptRows[0]!.body).toContain('【dispatch 回执自动送达】');
     expect(receiptRows[0]!.body).toContain('后台结论B');
 
-    // 链 A：零回执行零唤醒（全局唤醒恰 1 次且属链 B；无 A 的 system 行）
+    // 链 A：零回执行零唤醒（全局唤醒恰 1 次且属链 B；无 A 的 system 行）。
+    // C1 周期地基（T2）：leader 首次派发落 cycle_anchor 行（sender='system'、
+    // event_type='cycle_anchor'、taskId=NULL）——属周期簿记行非回执行，回执
+    // 计数排除并正向锁定恰一条（锚点归链 A 首派开窗，链 B bg 追加不落新行）
     expect(hasReceiptRow(sessChatId, chainA)).toBe(false);
     const totalSystemRows = getDb()
-      .prepare(`SELECT COUNT(*) AS n FROM messages WHERE session_id = ? AND sender = 'system'`)
+      .prepare(
+        `SELECT COUNT(*) AS n FROM messages
+         WHERE session_id = ? AND sender = 'system' AND event_type != 'cycle_anchor'`,
+      )
       .get(sessChatId) as { n: number };
     expect(totalSystemRows.n).toBe(1);
+    const anchorRows = getDb()
+      .prepare(
+        `SELECT body FROM messages
+         WHERE session_id = ? AND sender = 'system' AND event_type = 'cycle_anchor'`,
+      )
+      .all(sessChatId) as { body: string }[];
+    expect(anchorRows).toHaveLength(1);
+    expect(JSON.parse(anchorRows[0]!.body)).toMatchObject({ cycleNo: 1, status: 'open' });
     // 链 A 终态保持已消费：forcedExit 补投窗口未命中它（delivered 挡板）
     expect(dispatchRegistry.get(chainA)).toMatchObject({ status: 'done', delivered: true, awaitWake: false });
 
@@ -601,7 +615,8 @@ describe('forcedExit 补投幂等：同步消费链零重投零唤醒，后台�
       getDb()
         .prepare(
           `SELECT COUNT(*) AS n FROM messages
-           WHERE session_id = ? AND sender = 'system' AND segment_of IS NULL`,
+           WHERE session_id = ? AND sender = 'system' AND segment_of IS NULL
+             AND event_type != 'cycle_anchor'`,
         )
         .get(sessChatId) as { n: number },
     ).toEqual({ n: 1 });
