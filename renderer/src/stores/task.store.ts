@@ -31,6 +31,9 @@ const OPTIMISTIC_STATUS: Partial<Record<BoardColumnKey, TaskStatus>> = {
   closed: 'cancelled',
 };
 
+/** ensureTaskById 在途去重（同 taskId 补行进行中不重复发；模块级——不进响应式 state） */
+const ensureInFlight = new Set<string>();
+
 interface TaskState {
   tasks: TaskRow[];
   loading: boolean;
@@ -88,6 +91,16 @@ interface TaskState {
   archive: (id: string) => Promise<void>;
   /** 解档：成功即把返回行塞回 tasks */
   unarchive: (id: string) => Promise<void>;
+  /**
+   * 终审 C1 live 增量补行 / 现值刷新：按 taskId 单查 ipc.task.get 后 upsert。
+   * 触发点① lane.store receiveLaneStatus 发现链簿记行缺席——task.store 的加载
+   * 点只有看板轮询 / MentionInput mount / 归档面板，IM 视图停留期间新派生的
+   * 链无任何刷新面，无此补行则 LaneBlock 永不挂载；② task:runChanged——
+   * accept/reject 等终局翻转后 store 内已有行现值刷新（泳道标签不陈旧）。
+   * 在途去重（同 taskId 补行进行中不重复发）；失败/缺行静默（后续推送自然
+   * 重试，不置 error）；乐观 move / 拖拽手持期间跳过（与 load 同一防覆盖纪律）。
+   */
+  ensureTaskById: (taskId: string) => Promise<void>;
   reset: () => void;
 }
 
@@ -210,6 +223,31 @@ export const useTaskStore = create<TaskState>((set, get) => ({
     set((s) => ({ tasks: [...s.tasks, restored] }));
   },
 
+  ensureTaskById: async (taskId) => {
+    if (ensureInFlight.has(taskId)) return;
+    if (get().pendingMoveCount > 0 || get().dragging) return;
+    ensureInFlight.add(taskId);
+    try {
+      const row = await ipc.task.get(taskId);
+      if (row === null) return; // 行不存在（已删除等）——静默，不置 error
+      // 跨工作区防线：append 只收当前 store 工作区的行（旧工作空间链的晚到
+      // 推送不得污染切换后的看板；replace 的行本就来自 store，无此顾虑）
+      const s = get();
+      if (!s.tasks.some((t) => t.id === row.id) && s.currentWorkspaceId !== row.workspaceId) {
+        return;
+      }
+      set((cur) => ({
+        tasks: cur.tasks.some((t) => t.id === row.id)
+          ? cur.tasks.map((t) => (t.id === row.id ? row : t))
+          : [...cur.tasks, row],
+      }));
+    } catch {
+      // 静默：后台尽力路径，下条 lane-status / runChanged 重试
+    } finally {
+      ensureInFlight.delete(taskId);
+    }
+  },
+
   reset: () =>
     set({
       tasks: [],
@@ -221,3 +259,18 @@ export const useTaskStore = create<TaskState>((set, get) => ({
       dragging: false,
     }),
 }));
+
+/**
+ * task:runChanged 订阅（终审 C1 终局陈旧修复；App.tsx 顶层调用一次，范式同
+ * lane.store 的 subscribeLaneStatusChannel）。run 状态变化点（新建 / 每次转移
+ * ——lifecycle-runs 单点推送，含 accept/reject 两段式验收终局）→ store 内
+ * 已有行经 ensureTaskById 现值刷新；不在 store 的 taskId 不拉取（500 窗口
+ * 外行由 load 语义负责）。选型说明：lane-status 推送在链终局后不再有值变化，
+ * 无法充当 accept/reject 后的刷新触发，故挂 runChanged。
+ */
+export function subscribeTaskRunChangedRefresh(): () => void {
+  return ipc.task.onTaskRunChanged((e) => {
+    const s = useTaskStore.getState();
+    if (s.tasks.some((t) => t.id === e.taskId)) void s.ensureTaskById(e.taskId);
+  });
+}

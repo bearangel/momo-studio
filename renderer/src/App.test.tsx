@@ -119,6 +119,8 @@ const mockApi = {
   // 既有分支断言不受影响
   task: {
     listInterrupted: vi.fn(),
+    // 终审 C1：App 顶层 subscribeTaskRunChangedRefresh 订阅（推送面 no-op 桩）
+    onTaskRunChanged: vi.fn().mockReturnValue(() => {}),
   },
   // v2.7 Task 8：browser 面（BrowserSidebar 消费；MainShell 桩下不实际渲染，
   // 默认 getState 空态 + 双订阅 no-op——保持 mockApi 形状与 ApiSurface 对齐）

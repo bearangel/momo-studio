@@ -9,7 +9,7 @@
 //   - move/archive/unarchive（看板重构 Task 10）：乐观更新 + 行级回滚 +
 //     pendingMoveCount/dragging 轮询守卫（Review Focus ④）
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { useTaskStore } from './task.store';
+import { useTaskStore, subscribeTaskRunChangedRefresh } from './task.store';
 import type { TaskRow } from '../ipc/types';
 
 const mockApi = {
@@ -20,6 +20,9 @@ const mockApi = {
     archive: vi.fn(),
     unarchive: vi.fn(),
     createBatch: vi.fn(),
+    // 终审 C1：ensureTaskById 单查 + runChanged 订阅面
+    get: vi.fn(),
+    onTaskRunChanged: vi.fn().mockReturnValue(() => {}),
   },
 };
 
@@ -543,5 +546,152 @@ describe('task.store createBatch（M3.3 批量创建）', () => {
       useTaskStore.getState().createBatch(Array.from({ length: 51 }, (_, i) => ({ workspaceId: 'ws1', title: `t${i}` }))),
     ).rejects.toThrow('批量创建一次最多 50 条');
     expect(useTaskStore.getState().tasks).toHaveLength(0);
+  });
+});
+
+// ── 终审 C1：ensureTaskById live 增量补行 / 现值刷新 + runChanged 订阅 ─────────
+//
+// 场景：task.store 加载点只有看板轮询 / MentionInput mount / 归档面板——IM
+// 视图停留期间 PM 派新链，lane.store 收到推送但 store 无该簿记行 → 泳道永不
+// 挂载。ensureTaskById 承接两路：缺席补行（lane-status 触发）与已有行现值
+// 刷新（task:runChanged 触发，accept/reject 终局翻转不陈旧）。
+describe('task.store ensureTaskById（终审 C1 live 补行）', () => {
+  beforeEach(() => {
+    (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
+    useTaskStore.setState({
+      tasks: [],
+      selectedTaskId: null,
+      loading: false,
+      error: null,
+      currentWorkspaceId: 'ws1',
+      pendingMoveCount: 0,
+      dragging: false,
+    });
+    mockApi.task.get.mockReset();
+  });
+
+  it('store 无该行 → 单查补行 append（泳道必现前置）', async () => {
+    const row = mkTask({ id: 'T-chain-1', title: '实现登录页', status: 'in_progress', origin: 'dispatch' });
+    mockApi.task.get.mockResolvedValue(row);
+
+    await useTaskStore.getState().ensureTaskById('T-chain-1');
+
+    expect(mockApi.task.get).toHaveBeenCalledWith('T-chain-1');
+    expect(useTaskStore.getState().tasks).toEqual([row]);
+  });
+
+  it('store 已有该行 → 单查现值刷新（replace，不重复 append）', async () => {
+    const stale = mkTask({ id: 'T-chain-1', title: '实现登录页', status: 'submitted', origin: 'dispatch' });
+    useTaskStore.setState({ tasks: [stale] });
+    const accepted = { ...stale, status: 'completed' as const, acceptedAt: 9000 };
+    mockApi.task.get.mockResolvedValue(accepted);
+
+    await useTaskStore.getState().ensureTaskById('T-chain-1');
+
+    expect(useTaskStore.getState().tasks).toEqual([accepted]);
+  });
+
+  it('同 taskId 补行进行中 → 不重复发（在途去重）', async () => {
+    let resolveGet!: (v: TaskRow) => void;
+    mockApi.task.get.mockReturnValue(
+      new Promise<TaskRow>((r) => {
+        resolveGet = r;
+      }),
+    );
+    const first = useTaskStore.getState().ensureTaskById('T-chain-1');
+    const second = useTaskStore.getState().ensureTaskById('T-chain-1');
+
+    resolveGet(mkTask({ id: 'T-chain-1', title: '链', status: 'in_progress', origin: 'dispatch' }));
+    await Promise.all([first, second]);
+
+    expect(mockApi.task.get).toHaveBeenCalledTimes(1);
+    expect(useTaskStore.getState().tasks).toHaveLength(1);
+  });
+
+  it('补行失败静默（不置 error）→ 再次调用自然重试（错误路径）', async () => {
+    mockApi.task.get.mockRejectedValueOnce(new Error('IPC 异常'));
+    await useTaskStore.getState().ensureTaskById('T-chain-1');
+
+    expect(useTaskStore.getState().error).toBeNull();
+    expect(useTaskStore.getState().tasks).toHaveLength(0);
+
+    const row = mkTask({ id: 'T-chain-1', title: '链', status: 'in_progress', origin: 'dispatch' });
+    mockApi.task.get.mockResolvedValue(row);
+    await useTaskStore.getState().ensureTaskById('T-chain-1');
+    expect(useTaskStore.getState().tasks).toEqual([row]);
+  });
+
+  it('单查返回 null（行已删除）→ 静默不动（错误路径）', async () => {
+    mockApi.task.get.mockResolvedValue(null);
+    await useTaskStore.getState().ensureTaskById('T-gone');
+    expect(useTaskStore.getState().tasks).toHaveLength(0);
+    expect(useTaskStore.getState().error).toBeNull();
+  });
+
+  it('跨工作区行不 append（旧空间链的晚到推送不污染当前看板）', async () => {
+    mockApi.task.get.mockResolvedValue(
+      mkTask({ id: 'T-old', title: '旧空间链', status: 'in_progress', workspaceId: 'ws9', origin: 'dispatch' }),
+    );
+    await useTaskStore.getState().ensureTaskById('T-old');
+    expect(useTaskStore.getState().tasks).toHaveLength(0);
+  });
+
+  it('乐观 move 在途时跳过（与 load 同一防覆盖纪律）', async () => {
+    useTaskStore.setState({ pendingMoveCount: 1 });
+    await useTaskStore.getState().ensureTaskById('T-chain-1');
+    expect(mockApi.task.get).not.toHaveBeenCalled();
+  });
+});
+
+describe('task.store subscribeTaskRunChangedRefresh（终审 C1 终局陈旧修复）', () => {
+  beforeEach(() => {
+    (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
+    useTaskStore.setState({
+      tasks: [],
+      selectedTaskId: null,
+      loading: false,
+      error: null,
+      currentWorkspaceId: 'ws1',
+      pendingMoveCount: 0,
+      dragging: false,
+    });
+    mockApi.task.get.mockReset();
+    mockApi.task.onTaskRunChanged.mockClear().mockReturnValue(() => {});
+  });
+
+  it('runChanged 推送 store 内已有行 → 现值刷新（accept 终局翻转不陈旧）', async () => {
+    const stale = mkTask({ id: 'T-chain-1', title: '实现登录页', status: 'submitted', origin: 'dispatch' });
+    useTaskStore.setState({ tasks: [stale] });
+    const off = subscribeTaskRunChangedRefresh();
+    const cb = mockApi.task.onTaskRunChanged.mock.calls[0]![0] as (e: {
+      taskId: string;
+      runId: string;
+      status: string;
+    }) => void;
+    const accepted = { ...stale, status: 'completed' as const, acceptedAt: 9000 };
+    mockApi.task.get.mockResolvedValue(accepted);
+
+    // accept 后 lifecycle-runs 推 run accepted（载荷只带 id 三元组，行现值单查）
+    cb({ taskId: 'T-chain-1', runId: 'run-1', status: 'accepted' });
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(mockApi.task.get).toHaveBeenCalledWith('T-chain-1');
+    expect(useTaskStore.getState().tasks).toEqual([accepted]);
+    off();
+  });
+
+  it('runChanged 推送不在 store 的 taskId → 不拉取（500 窗口外行归 load 语义）', async () => {
+    const off = subscribeTaskRunChangedRefresh();
+    const cb = mockApi.task.onTaskRunChanged.mock.calls[0]![0] as (e: {
+      taskId: string;
+      runId: string;
+      status: string;
+    }) => void;
+
+    cb({ taskId: 'T-unknown', runId: 'run-9', status: 'failed' });
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(mockApi.task.get).not.toHaveBeenCalled();
+    off();
   });
 });

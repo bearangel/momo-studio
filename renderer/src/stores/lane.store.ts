@@ -7,6 +7,7 @@
 import { create } from 'zustand';
 import { ipc } from '../ipc/client';
 import type { LaneStatus } from '../ipc/types';
+import { useTaskStore } from './task.store';
 
 interface LaneState {
   /** taskId（= 链 id，与 origin='dispatch' 簿记行同空间）→ 最近一次推送 */
@@ -16,7 +17,7 @@ interface LaneState {
 
 export const useLaneStore = create<LaneState>((set) => ({
   laneStatusByTask: new Map(),
-  receiveLaneStatus: (status) =>
+  receiveLaneStatus: (status) => {
     set((s) => {
       const prev = s.laneStatusByTask.get(status.taskId);
       // 幂等去重：同值重复推送（终态后清节流位的晚到重发）不产生新引用，
@@ -32,7 +33,17 @@ export const useLaneStore = create<LaneState>((set) => ({
       const next = new Map(s.laneStatusByTask);
       next.set(status.taskId, status);
       return { laneStatusByTask: next };
-    }),
+    });
+    // 终审 C1：链簿记行缺席 → 一次性增量补行。task.store 的加载点只有看板
+    // 轮询 / MentionInput mount / 归档面板——IM 视图停留期间 PM 新派生的链
+    // 不在任何刷新面上，无此补行则 LaneBlock 永不挂载、推送被静默丢弃。
+    // 去重防抖与失败静默（下条推送重试）收敛在 task.store.ensureTaskById；
+    // set 幂等去重不影响此处——同值重发仍会重试补行。
+    const taskState = useTaskStore.getState();
+    if (!taskState.tasks.some((t) => t.id === status.taskId)) {
+      void taskState.ensureTaskById(status.taskId);
+    }
+  },
 }));
 
 /**

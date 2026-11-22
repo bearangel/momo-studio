@@ -505,4 +505,82 @@ describe('MessageList 泳道分组', () => {
     expect(screen.getByTestId('lane-counts').textContent).toContain('8');
     expect(screen.getByTestId('lane-counts').textContent).toContain('3');
   });
+
+  // ── 终审 C2：rows 循环白名单口径统一 ────────────────────────────────────────
+  // 黑名单降级曾把链命中的全部非里程碑行埋进泳道——【配额受限自动续跑】
+  // （quota-resume insertQuotaResumeNotice 高频）、【需裁决·超时提醒】与用户
+  // 兜底行（run-orphan-sweeper，spec §5.5 明文顶层）全部折叠隐藏。修复后链
+  // 分支消费 isTopLevelMessage 单源口径：仅过程行（回执行前缀）/子 agent 流
+  // 行归泳道。body 字面量与生产端模板对齐（勿复制口径——口径单源在
+  // locate-message，此处只锁渲染面）。
+  it('链命中的用户兜底系统行保持顶层：配额续跑 / 裁决超时提醒 / 用户兜底行（终审 C2）', () => {
+    renderLaneScene(
+      [
+        makeMsg({
+          id: 'qr-1',
+          sender: 'system',
+          taskId: 'T-chain-1',
+          body: '【配额受限自动续跑】任务 #T-chain-1 · 实现登录页 因模型配额上限暂停，将于 14:30 自动续跑（第 1/3 次）。',
+        }),
+        makeMsg({
+          id: 'sw-1',
+          sender: 'system',
+          taskId: 'T-chain-1',
+          body: '【需裁决·超时提醒】任务链 T-chain-1（第 2 轮）等待裁决已超 30 分钟——请队长尽快拍板并以 dispatch_followup(T-chain-1) 下达决定续作',
+        }),
+        makeMsg({
+          id: 'sw-2',
+          sender: 'system',
+          taskId: 'T-chain-1',
+          body: '链 T-chain-1 等待队长裁决超时（第 2 轮，已超 30 分钟）——队长未响应裁决请求，请用户留意介入（催促队长或在任务卡手动处理）',
+        }),
+        makeMsg({ id: 'rc-1', sender: 'system', taskId: 'T-chain-1', body: RECEIPT_BODY }),
+      ],
+      [makeDispatchTask('T-chain-1', '实现登录页')],
+    );
+    // 三条用户兜底行顶层可见（曾被链分支黑名单折叠隐藏）
+    expect(screen.getByText(/【配额受限自动续跑】/)).toBeInTheDocument();
+    expect(screen.getByText(/【需裁决·超时提醒】/)).toBeInTheDocument();
+    expect(screen.getByText(/等待队长裁决超时/)).toBeInTheDocument();
+    // 对照组：过程行（回执行）仍归泳道不占顶层；泳道块在首条泳道行位置
+    expect(screen.queryByText(RECEIPT_BODY)).not.toBeInTheDocument();
+    expect(screen.getByTestId('lane-T-chain-1')).toBeInTheDocument();
+  });
+
+  it('子 agent 流行经 parentStreamSessionId 维度仍归泳道（口径统一不改变嵌套过滤）', () => {
+    renderLaneScene(
+      [
+        makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-chain-1', parentStreamSessionId: 's-pm', body: '子 agent 中间产出' }),
+        makeMsg({ id: 'd-1', eventType: 'io.momo-studio.dispatch', taskId: 'T-chain-1', body: '委派事件行' }),
+      ],
+      [makeDispatchTask('T-chain-1', '实现登录页')],
+    );
+    expect(screen.queryByText('子 agent 中间产出')).not.toBeInTheDocument();
+    expect(screen.queryByText('委派事件行')).not.toBeInTheDocument();
+    expect(screen.getByTestId('lane-T-chain-1')).toBeInTheDocument();
+  });
+
+  // ── 终审 C1：空 task store → 补行落地 → 泳道必现（渲染面）──────────────────
+  // store 层已锁 receiveLaneStatus → ipc.task.get 补行 → 行落 store；此处锁
+  // 「tasks 就位 → 泳道出现 + 过程行折入」的渲染转移。
+  it('空 task store（回执行顶层兼容）→ 补行落地重渲染 → 泳道出现（终审 C1）', () => {
+    const messages = [
+      makeMsg({ id: 'u1', sender: 'owner', body: '帮我委派实现登录页' }),
+      makeMsg({ id: 'rc-1', sender: 'system', taskId: 'T-live-1', body: '【dispatch 回执自动送达】任务链 T-live-1（第 1 轮）已完成（工具调用 3 次）。' }),
+    ];
+    sessionState.messagesBySession = new Map([['sess-room', messages]]);
+    taskState.tasks = [];
+    const { rerender } = render(<MessageList />);
+
+    // 补行前：链簿记行缺席 → 回执行按顶层兼容平铺，无泳道
+    expect(screen.getByText(/【dispatch 回执自动送达】/)).toBeInTheDocument();
+    expect(screen.queryByTestId(/lane-.*/)).not.toBeInTheDocument();
+
+    // 补行落地（lane-status 触发 ipc.task.get → tasks 就位，store 层已锁）
+    taskState.tasks = [makeDispatchTask('T-live-1', '实现登录页')];
+    rerender(<MessageList />);
+
+    expect(screen.getByTestId('lane-T-live-1')).toBeInTheDocument();
+    expect(screen.queryByText(/【dispatch 回执自动送达】/)).not.toBeInTheDocument();
+  });
 });

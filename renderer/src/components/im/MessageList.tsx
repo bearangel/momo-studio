@@ -95,38 +95,44 @@ export function MessageList() {
   };
 
   /**
-   * 顶层时间线行构造（单次线性扫描）：
-   *   - 链内过程行（回执行/子 agent 行/followup 行）归泳道，每条链在首条
-   *     链内行的时序位置渲染一个 LaneBlock
-   *   - 里程碑行（isLaneMilestoneRow）保持顶层（渲染时带链入口 chip）
-   *   - 其余行按 isTopLevelMessage 单源口径平铺（dispatch/task_reply/嵌套/
-   *     分段照旧过滤；无 taskId 旧行/系统行兼容不回填）
+   * 顶层时间线行构造（单次线性扫描）。泳道归属口径 = isTopLevelMessage 单源
+   * （终审 C2 消除双口径）：链命中且按顶层口径非顶层的行才归泳道——
+   *   - 归泳道：过程行（【dispatch 回执自动送达】前缀）、子 agent 流行
+   *     （parentStreamSessionId）、dispatch/task_reply/分段行；每条链在首条
+   *     泳道行的时序位置渲染一个 LaneBlock
+   *   - 保持顶层：里程碑行（isLaneMilestoneRow，渲染时带链入口 chip）与
+   *     其余系统行——配额续跑 / 裁决超时提醒 / 用户兜底行（spec §5.5 明文
+   *     顶层，黑名单降级会埋掉用户可见性）
+   *   - 其余行按 isTopLevelMessage 单源口径平铺（无 taskId 旧行/系统行
+   *     兼容不回填）
    */
   const rows = useMemo<TimelineRow[]>(() => {
+    const isDispatchChain = (id: string) => dispatchTaskById.has(id);
+    /** 链命中且非顶层（按单源口径）→ 归泳道 body；返回链 id，否则 null */
+    const laneTaskIdOf = (m: ImMessage): string | null =>
+      m.taskId !== null && isDispatchChain(m.taskId) && !isTopLevelMessage(m, isDispatchChain)
+        ? m.taskId
+        : null;
     const chainRows = new Map<string, ImMessage[]>();
     for (const m of messages ?? []) {
-      if (m.taskId !== null && !isLaneMilestoneRow(m) && dispatchTaskById.has(m.taskId)) {
-        const list = chainRows.get(m.taskId);
-        if (list !== undefined) list.push(m);
-        else chainRows.set(m.taskId, [m]);
-      }
+      const laneId = laneTaskIdOf(m);
+      if (laneId === null) continue;
+      const list = chainRows.get(laneId);
+      if (list !== undefined) list.push(m);
+      else chainRows.set(laneId, [m]);
     }
-    const isDispatchChain = (id: string) => dispatchTaskById.has(id);
     const emitted = new Set<string>();
     const out: TimelineRow[] = [];
     for (const m of messages ?? []) {
-      if (m.taskId !== null && isDispatchChain(m.taskId)) {
-        if (isLaneMilestoneRow(m)) {
-          out.push({ kind: 'message', message: m });
-          continue;
-        }
-        if (!emitted.has(m.taskId)) {
-          emitted.add(m.taskId);
+      const laneId = laneTaskIdOf(m);
+      if (laneId !== null) {
+        if (!emitted.has(laneId)) {
+          emitted.add(laneId);
           out.push({
             kind: 'lane',
-            taskId: m.taskId,
-            task: dispatchTaskById.get(m.taskId)!,
-            messages: chainRows.get(m.taskId) ?? [],
+            taskId: laneId,
+            task: dispatchTaskById.get(laneId)!,
+            messages: chainRows.get(laneId) ?? [],
           });
         }
         continue;

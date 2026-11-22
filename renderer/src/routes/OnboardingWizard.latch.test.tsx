@@ -101,7 +101,11 @@ const mockApi = {
   human: {
     onChanged: vi.fn().mockReturnValue(() => {}),
   },
-  task: { listInterrupted: vi.fn().mockResolvedValue([]) },
+  task: {
+    listInterrupted: vi.fn().mockResolvedValue([]),
+    // 终审 C1：App 顶层 subscribeTaskRunChangedRefresh 订阅（缺面挂载即崩）
+    onTaskRunChanged: vi.fn().mockReturnValue(() => {}),
+  },
   browser: {
     getState: vi.fn(),
     setActiveSession: vi.fn().mockResolvedValue(undefined),
