@@ -10,6 +10,7 @@ import path from 'node:path';
 import os from 'node:os';
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { loadMigrations } from '../../src/main/storage/migrations';
 import { insertRun, getRun, updateRun, type RunOutcome } from '../../src/main/storage/tasks/runs-repo';
 
 const tmpRoot = path.join(
@@ -79,5 +80,13 @@ describe('迁移 086 task_runs.outcome', () => {
     ];
     expect(all).toHaveLength(8);
     expect(new Set(all).size).toBe(8);
+  });
+
+  it('086 注册为最新迁移（末位哨兵自 085 测试移入，070→080→082→083→084→085 先例）', () => {
+    const versions = loadMigrations().map((m) => m.version);
+    expect(versions).toContain(86);
+    expect(versions[versions.length - 1]).toBe(86);
+    // 版本唯一性（重复注册会让 runner 静默跳过第二条，属契约破坏）
+    expect(new Set(versions).size).toBe(versions.length);
   });
 });

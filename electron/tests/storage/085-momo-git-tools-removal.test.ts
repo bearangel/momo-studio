@@ -90,10 +90,10 @@ describe('migration 085 Momo git 工具域下线回填（72 → 62）', () => {
     expect(readTools('momo')).toEqual(first);
   });
 
-  it('用例 E：085 注册为最新迁移（末位哨兵自 084 测试移入，070→080→082→083 先例）', () => {
+  it('用例 E：085 注册在迁移链中（末位哨兵随 086 落地移交其测试，070→080→082→083→084 先例）', () => {
     const versions = loadMigrations().map((m) => m.version);
     expect(versions).toContain(85);
-    expect(versions[versions.length - 1]).toBe(85);
+    // 版本唯一性（重复注册会让 runner 静默跳过第二条，属契约破坏）
     expect(new Set(versions).size).toBe(versions.length);
   });
 
