@@ -584,3 +584,143 @@ describe('MessageList 泳道分组', () => {
     expect(screen.queryByText(/【dispatch 回执自动送达】/)).not.toBeInTheDocument();
   });
 });
+
+// ────────────────────────────────────────────────────────────────────────────
+// C3 T1 周期行渲染（spec 2026-11-22-conversation-cycle-model §8.2/§8.4）：
+// 锚点行顶层单行卡；锚点 + 同号汇总合并呈现（锚点头 + 汇总体，数据两行保留）；
+// 周期会话过程行不进对话流（面板承载——降级隐藏裁定见 C3 报告）。
+describe('MessageList 周期行渲染（C3）', () => {
+  function makeDispatchTaskLite(id: string, title: string): TaskRow {
+    return {
+      id,
+      workspaceId: 'ws-1',
+      title,
+      description: '',
+      status: 'in_progress',
+      sourceSessionId: 'sess-room',
+      sourceMessageId: null,
+      creatorUserId: 'agent:pm',
+      executionSessionId: null,
+      assigneeAgentId: null,
+      targetTeamId: null,
+      targetSessionId: null,
+      recurrenceParentId: null,
+      recurrenceChainRoot: null,
+      priority: 0,
+      scheduledAt: null,
+      recurrenceRule: null,
+      deadlineAt: null,
+      queuePosition: null,
+      runtimeInstanceId: null,
+      estimatedTokens: null,
+      actualTokens: null,
+      toolCallsUsed: 0,
+      errorMessage: null,
+      sourceNodeId: null,
+      createdAt: 0,
+      updatedAt: 0,
+      startedAt: null,
+      completedAt: null,
+      currentRunId: null,
+      submittedAt: null,
+      acceptedAt: null,
+      delegationRole: null,
+      autoAccept: false,
+      groupId: null,
+      pinnedAt: null,
+      archivedAt: null,
+      routing: { mode: 'local' },
+      delegationId: null,
+      origin: 'dispatch',
+      parentTaskId: null,
+    };
+  }
+
+  function anchorMsg(id: string, cycleNo: number, taskIds: string[], status: 'open' | 'closed'): ImMessage {
+    return makeMsg({ id, sender: 'system', eventType: 'cycle_anchor', body: JSON.stringify({ cycleNo, taskIds, status }) });
+  }
+
+  function summaryMsg(id: string, cycleNo: number, variant: string): ImMessage {
+    return makeMsg({
+      id,
+      sender: 'system',
+      eventType: 'cycle_summary',
+      body: JSON.stringify({
+        cycleNo,
+        variant,
+        verdicts: [{ taskId: 'T-a', outcome: 'accepted', note: '验收通过' }],
+        conclusion: `周期 #${cycleNo} 正常收尾`,
+      }),
+    });
+  }
+
+  function renderCycleScene(messages: ImMessage[], tasks: TaskRow[]): void {
+    taskState.tasks = tasks;
+    sessionState.messagesBySession = new Map([['sess-room', messages]]);
+    render(<MessageList />);
+  }
+
+  it('进行中周期：锚点行独立单行卡（不折叠不进泳道），保持顶层', () => {
+    renderCycleScene(
+      [
+        makeMsg({ id: 'u1', sender: 'owner', body: '帮我排期实现' }),
+        anchorMsg('an-1', 1, ['T-a'], 'open'),
+      ],
+      [makeDispatchTaskLite('T-a', '实现登录页')],
+    );
+    expect(screen.getByTestId('cycle-anchor-row')).toBeInTheDocument();
+    expect(screen.getByText(/周期 #1 · 进行中/)).toBeInTheDocument();
+    // 周期行不是普通气泡（MessageBubble 路径）
+    expect(screen.queryAllByTestId('bubble')).toHaveLength(1);
+  });
+
+  it('闭合周期：锚点行 + 紧随汇总行合并为一张卡（锚点头 + 汇总体），数据两行保留', () => {
+    renderCycleScene(
+      [
+        makeMsg({ id: 'u1', sender: 'owner', body: '帮我排期实现' }),
+        anchorMsg('an-2', 2, ['T-a'], 'closed'),
+        summaryMsg('sm-2', 2, 'normal'),
+      ],
+      [makeDispatchTaskLite('T-a', '实现登录页')],
+    );
+    // 一张卡内同时有锚点头（周期 #2 · 已闭合）与汇总体（verdict 行 + 结论）
+    expect(screen.getByText(/周期 #2 · 已闭合/)).toBeInTheDocument();
+    expect(screen.getByTestId('verdict-T-a')).toBeInTheDocument();
+    expect(screen.getByTestId('cycle-conclusion')).toBeInTheDocument();
+    // 汇总行不再独立渲染第二张卡（锚点行 id 锚点在场，汇总行并入）
+    expect(screen.queryAllByTestId('cycle-anchor-row')).toHaveLength(0);
+    expect(document.getElementById('msg-an-2')).not.toBeNull();
+  });
+
+  it('孤儿汇总行（锚点不在已加载窗口/缺失）→ 独立渲染汇总卡（降级不吞）', () => {
+    renderCycleScene(
+      [summaryMsg('sm-9', 9, 'user_ended')],
+      [],
+    );
+    expect(screen.getByTestId('cycle-conclusion')).toBeInTheDocument();
+    expect(screen.queryByTestId('cycle-anchor-row')).not.toBeInTheDocument();
+  });
+
+  it('坏载荷周期行 → 按普通 system 行平铺降级（不吞可见性、不抛错）', () => {
+    renderCycleScene(
+      [
+        makeMsg({ id: 'bad-a', sender: 'system', eventType: 'cycle_anchor', body: 'not-json' }),
+        makeMsg({ id: 'bad-s', sender: 'system', eventType: 'cycle_summary', body: '{"cycleNo":1}' }),
+      ],
+      [],
+    );
+    expect(screen.getAllByTestId('bubble')).toHaveLength(2);
+  });
+
+  it('旧会话（无周期行）零变化：泳道照旧渲染（P3 行为保持）', () => {
+    renderCycleScene(
+      [
+        makeMsg({ id: 'u1', sender: 'owner', body: '帮我委派实现登录页' }),
+        makeMsg({ id: 'rc-1', sender: 'system', taskId: 'T-chain-1', body: '【dispatch 回执自动送达】任务链 T-chain-1（第 1 轮）已完成（工具调用 3 次）。' }),
+      ],
+      [makeDispatchTaskLite('T-chain-1', '实现登录页')],
+    );
+    expect(screen.getByTestId('lane-T-chain-1')).toBeInTheDocument();
+    expect(screen.getAllByTestId('bubble')).toHaveLength(1);
+  });
+});

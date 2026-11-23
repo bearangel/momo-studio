@@ -17,17 +17,35 @@ import { useBotNameMap } from '../../lib/useBotNames';
 import { MessageBubble } from './MessageBubble';
 import { LaneBlock } from './LaneBlock';
 import { TaskChip } from './TaskChip';
+import { CycleAnchorRow } from './CycleAnchorRow';
+import { CycleSummaryCard } from './CycleSummaryCard';
 import { EmptyState } from '../ui/EmptyState';
 import { MessageFlashStyle } from '../common/MessageFlash';
 import { isTopLevelMessage, isLaneMilestoneRow } from '../../lib/locate-message';
+import {
+  buildCycleIndex,
+  isCycleAnchorRow,
+  isCycleSummaryRow,
+  parseCycleAnchorBody,
+  parseCycleSummaryBody,
+  type CycleAnchorBody,
+  type CycleSummaryBody,
+} from '../../lib/cycle-rows';
 import { isTurnAnchor } from '../../lib/sender';
 import { PendingDispatchBubble } from './PendingDispatchBubble';
 import type { ImMessage, TaskRow } from '../../ipc/types';
 
-/** 顶层时间线行：普通消息 或 泳道块（链首条消息时序位置） */
+/** 顶层时间线行：普通消息 / 泳道块（链首条消息时序位置）/ 周期行（锚点±汇总） */
 type TimelineRow =
   | { kind: 'message'; message: ImMessage }
-  | { kind: 'lane'; taskId: string; task: TaskRow; messages: ImMessage[] };
+  | { kind: 'lane'; taskId: string; task: TaskRow; messages: ImMessage[] }
+  | {
+      kind: 'cycle';
+      anchor: ImMessage | null;
+      anchorBody: CycleAnchorBody | null;
+      summary: ImMessage | null;
+      summaryBody: CycleSummaryBody | null;
+    };
 
 export function MessageList() {
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
@@ -103,10 +121,16 @@ export function MessageList() {
    *   - 保持顶层：里程碑行（isLaneMilestoneRow，渲染时带链入口 chip）与
    *     其余系统行——配额续跑 / 裁决超时提醒 / 用户兜底行（spec §5.5 明文
    *     顶层，黑名单降级会埋掉用户可见性）
+   *   - 周期行（C3，spec §8.2/§8.4）：锚点行与同号汇总行按 cycleNo 配对——
+   *     闭合周期合并呈现为一张卡（锚点头 + 汇总体，渲染层合并、数据两行
+   *     保留），汇总行不再独立占位；孤儿汇总行（锚点缺失）独立渲染；
+   *     坏载荷行不入周期分组，按普通 system 行平铺降级（不吞可见性）
    *   - 其余行按 isTopLevelMessage 单源口径平铺（无 taskId 旧行/系统行
    *     兼容不回填）
    */
   const rows = useMemo<TimelineRow[]>(() => {
+    const cycleIndex = buildCycleIndex(messages ?? []);
+    const emittedCycles = new Set<number>();
     const isDispatchChain = (id: string) => dispatchTaskById.has(id);
     /** 链命中且非顶层（按单源口径）→ 归泳道 body；返回链 id，否则 null */
     const laneTaskIdOf = (m: ImMessage): string | null =>
@@ -124,6 +148,32 @@ export function MessageList() {
     const emitted = new Set<string>();
     const out: TimelineRow[] = [];
     for (const m of messages ?? []) {
+      if (isCycleAnchorRow(m)) {
+        const body = parseCycleAnchorBody(m.body);
+        if (body !== null) {
+          emittedCycles.add(body.cycleNo);
+          const entry = cycleIndex.get(body.cycleNo);
+          out.push({
+            kind: 'cycle',
+            anchor: m,
+            anchorBody: body,
+            summary: entry?.summary ?? null,
+            summaryBody: entry?.summaryBody ?? null,
+          });
+          continue;
+        }
+      } else if (isCycleSummaryRow(m)) {
+        const body = parseCycleSummaryBody(m.body);
+        if (body !== null) {
+          // 锚点已在首遇时合并消费（emittedCycles 命中）→ 跳过；
+          // 孤儿汇总行（锚点不在已加载窗口/缺失）独立渲染
+          if (!emittedCycles.has(body.cycleNo)) {
+            emittedCycles.add(body.cycleNo);
+            out.push({ kind: 'cycle', anchor: null, anchorBody: null, summary: m, summaryBody: body });
+          }
+          continue;
+        }
+      }
       const laneId = laneTaskIdOf(m);
       if (laneId !== null) {
         if (!emitted.has(laneId)) {
@@ -272,6 +322,28 @@ export function MessageList() {
               onToggle={() => toggleLane(row.taskId)}
               botNameByUserId={botNameByUserId}
             />
+          );
+        }
+        if (row.kind === 'cycle') {
+          const cycleId = (row.anchor ?? row.summary)!.id;
+          return (
+            <div key={`cycle-${cycleId}`} id={`msg-${cycleId}`}>
+              {row.summaryBody !== null ? (
+                <CycleSummaryCard
+                  summary={row.summaryBody}
+                  anchorBody={row.anchorBody}
+                  tasksById={dispatchTaskById}
+                  laneStatusByTask={laneStatusByTask}
+                />
+              ) : (
+                <CycleAnchorRow
+                  message={row.anchor!}
+                  anchorBody={row.anchorBody!}
+                  tasksById={dispatchTaskById}
+                  laneStatusByTask={laneStatusByTask}
+                />
+              )}
+            </div>
           );
         }
         const message = row.message;

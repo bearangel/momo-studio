@@ -1,0 +1,128 @@
+// renderer/src/lib/cycle-rows.test.ts
+//
+// 周期行解析契约（C3 T1）：锚点/汇总 body JSON 载荷与消息行判定。
+// 载荷形状对齐 electron 侧 cycle-state.ts / cycle-summary.ts 写入契约
+// （renderer 独立防御性解析——主进程写入是另一进程，坏形状按 null 降级）。
+import { describe, it, expect } from 'vitest';
+import type { ImMessage } from '../ipc/types';
+import {
+  isCycleAnchorRow,
+  isCycleSummaryRow,
+  parseCycleAnchorBody,
+  parseCycleSummaryBody,
+  buildCycleIndex,
+} from './cycle-rows';
+
+function makeMsg(overrides: Partial<ImMessage> & { id: string }): ImMessage {
+  return {
+    sessionId: 'ses-c',
+    sender: 'system',
+    body: '',
+    eventType: 'm.room.message',
+    streamSessionId: null,
+    parentStreamSessionId: null,
+    segmentOf: null,
+    segmentIndex: null,
+    status: 'done',
+    source: 'local',
+    workspaceId: null,
+    taskId: null,
+    contextJson: null,
+    createdAt: 0,
+    updatedAt: 0,
+    ...overrides,
+  };
+}
+
+describe('parseCycleAnchorBody', () => {
+  it('合法载荷 → 解析出 cycleNo/taskIds/status', () => {
+    const body = parseCycleAnchorBody(JSON.stringify({ cycleNo: 3, taskIds: ['T-a', 'T-b'], status: 'open' }));
+    expect(body).toEqual({ cycleNo: 3, taskIds: ['T-a', 'T-b'], status: 'open' });
+  });
+
+  it('缺 taskIds → 容错空集（对齐写入端 parseAnchorBody）；非法枚举 / 非 JSON / 非数字 cycleNo → null', () => {
+    expect(parseCycleAnchorBody(JSON.stringify({ cycleNo: 1, status: 'open' }))).toEqual({
+      cycleNo: 1,
+      taskIds: [],
+      status: 'open',
+    });
+    expect(parseCycleAnchorBody(JSON.stringify({ cycleNo: 1, taskIds: [], status: 'half' }))).toBeNull();
+    expect(parseCycleAnchorBody('not-json')).toBeNull();
+    expect(parseCycleAnchorBody(JSON.stringify({ cycleNo: 'x', taskIds: [], status: 'open' }))).toBeNull();
+  });
+
+  it('taskIds 混入非字符串条目 → 过滤保留字符串（主进程写入侧同法）', () => {
+    const body = parseCycleAnchorBody(JSON.stringify({ cycleNo: 1, taskIds: ['T-a', 7, null], status: 'closed' }));
+    expect(body).toEqual({ cycleNo: 1, taskIds: ['T-a'], status: 'closed' });
+  });
+});
+
+describe('parseCycleSummaryBody', () => {
+  const validSummary = JSON.stringify({
+    cycleNo: 2,
+    variant: 'user_ended',
+    verdicts: [
+      { taskId: 'T-a', outcome: 'accepted', note: '验收通过' },
+      { taskId: 'T-b', outcome: 'escalated', note: '升级人工' },
+    ],
+    conclusion: '周期 #2 由用户结束',
+    questionBundleRef: 42,
+  });
+
+  it('合法载荷 → 完整解析（含 questionBundleRef 可选键）', () => {
+    const body = parseCycleSummaryBody(validSummary)!;
+    expect(body.cycleNo).toBe(2);
+    expect(body.variant).toBe('user_ended');
+    expect(body.verdicts).toHaveLength(2);
+    expect(body.questionBundleRef).toBe(42);
+  });
+
+  it('verdicts 逐条校验：outcome 枚举外 / 缺 note → 整卡 null（宁降级不造假）', () => {
+    const bad = JSON.stringify({
+      cycleNo: 1,
+      variant: 'normal',
+      verdicts: [{ taskId: 'T-a', outcome: 'maybe', note: 'x' }],
+      conclusion: 'c',
+    });
+    expect(parseCycleSummaryBody(bad)).toBeNull();
+    const noNote = JSON.stringify({
+      cycleNo: 1,
+      variant: 'normal',
+      verdicts: [{ taskId: 'T-a', outcome: 'accepted' }],
+      conclusion: 'c',
+    });
+    expect(parseCycleSummaryBody(noNote)).toBeNull();
+  });
+
+  it('variant 枚举外 / 缺 conclusion / 非 JSON → null', () => {
+    expect(parseCycleSummaryBody(JSON.stringify({ cycleNo: 1, variant: 'weird', verdicts: [], conclusion: 'c' }))).toBeNull();
+    expect(parseCycleSummaryBody(JSON.stringify({ cycleNo: 1, variant: 'normal', verdicts: [] }))).toBeNull();
+    expect(parseCycleSummaryBody('oops')).toBeNull();
+  });
+});
+
+describe('周期行判定与索引', () => {
+  it('isCycleAnchorRow/isCycleSummaryRow：事件类型 + sender=system 双条件', () => {
+    expect(isCycleAnchorRow(makeMsg({ id: 'a', eventType: 'cycle_anchor', body: '{}' }))).toBe(true);
+    expect(isCycleSummaryRow(makeMsg({ id: 's', eventType: 'cycle_summary', body: '{}' }))).toBe(true);
+    // 事件类型对但 sender 非 system → 不判定（防御异形行）
+    expect(isCycleAnchorRow(makeMsg({ id: 'a2', eventType: 'cycle_anchor', sender: 'owner', body: '{}' }))).toBe(false);
+    expect(isCycleAnchorRow(makeMsg({ id: 'a3', eventType: 'm.room.message', body: 'cycle_anchor' }))).toBe(false);
+  });
+
+  it('buildCycleIndex：锚点+同号汇总配对；坏载荷行不入索引', () => {
+    const msgs = [
+      makeMsg({ id: 'a1', eventType: 'cycle_anchor', body: JSON.stringify({ cycleNo: 1, taskIds: ['T-a'], status: 'closed' }) }),
+      makeMsg({ id: 's1', eventType: 'cycle_summary', body: JSON.stringify({ cycleNo: 1, variant: 'normal', verdicts: [], conclusion: '周期 #1 正常收尾' }) }),
+      makeMsg({ id: 'a2', eventType: 'cycle_anchor', body: 'broken' }),
+      makeMsg({ id: 'a3', eventType: 'cycle_anchor', body: JSON.stringify({ cycleNo: 2, taskIds: ['T-b'], status: 'open' }) }),
+    ];
+    const index = buildCycleIndex(msgs);
+    expect(index.size).toBe(2);
+    expect(index.get(1)?.anchor?.id).toBe('a1');
+    expect(index.get(1)?.summaryBody?.conclusion).toBe('周期 #1 正常收尾');
+    expect(index.get(2)?.summary).toBeNull();
+    // 坏锚点行（a2）不占号段索引
+    expect([...index.keys()].includes(0)).toBe(false);
+  });
+});

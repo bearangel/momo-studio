@@ -58,6 +58,10 @@ export function isLaneMilestoneRow(msg: ImMessage): boolean {
 export function isTopLevelMessage(msg: ImMessage, isDispatchChain?: DispatchChainPredicate): boolean {
   if (msg.eventType === 'io.momo-studio.dispatch') return false;
   if (msg.eventType === 'io.momo-studio.task_reply') return false;
+  // C3 周期行（spec 2026-11-22-conversation-cycle-model §8.2）：会话级顶层行，
+  // 不进泳道——taskId 恒 null（周期属会话维度），此处显式判定锁语义，
+  // 防泳道口径未来演化误收（即使异形行误挂 taskId 也保顶层）
+  if (msg.eventType === 'cycle_anchor' || msg.eventType === 'cycle_summary') return true;
   if (msg.parentStreamSessionId !== null) return false;
   if (msg.segmentOf !== null) return false;
   if (msg.sender === 'system' && msg.taskId !== null) {

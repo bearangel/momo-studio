@@ -148,6 +148,25 @@ export function lanePhaseStyle(phase: LanePhase): TaskStatusStyle {
   };
 }
 
+/**
+ * 泳道 phase 迷你点色（C3 锚点行链群点用）：与 LANE_PHASE_TONE 同语义映射的
+ * 实心点色。queued/terminal 用 text-tertiary 变量作灰点（语义 token——中性态
+ * 无专属 surface 点色，复用三级文本色作最弱可见点）。状态色单源纪律：锚点
+ * 迷你点禁止绕开本表取色。
+ */
+const LANE_PHASE_DOT_CLASS: Record<LanePhase, string> = {
+  active: 'bg-accent-500',
+  standby: 'bg-status-violet',
+  waiting_leader: 'bg-status-warning',
+  waiting_human: 'bg-status-warning',
+  queued: 'bg-tertiary',
+  terminal: 'bg-tertiary',
+};
+
+export function lanePhaseDotClass(phase: LanePhase): string {
+  return LANE_PHASE_DOT_CLASS[phase];
+}
+
 /** tasks 行状态 → 泳道 phase（无 live 推送时的历史态推导单源） */
 const STATUS_TO_LANE_PHASE: Record<TaskStatus, LanePhase> = {
   draft: 'queued',

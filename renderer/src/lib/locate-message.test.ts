@@ -340,3 +340,36 @@ describe('isTopLevelMessage 泳道口径', () => {
     expect(isLaneMilestoneRow(makeMsg({ sender: 'system', body: '【需裁决·超时提醒】x' }))).toBe(false);
   });
 });
+
+// ────────────────────────────────────────────────────────────────────────────
+// C3 T1 周期行顶层口径（spec 2026-11-22-conversation-cycle-model §8.2）：
+// cycle_anchor / cycle_summary 是会话级顶层行（taskId 恒 null，不进泳道）。
+// 显式判定分支锁语义——防未来泳道白名单口径演化误收周期行。
+describe('isTopLevelMessage 周期行口径（C3）', () => {
+  it('cycle_anchor / cycle_summary 事件行 → 顶层（不进泳道）', () => {
+    expect(
+      isTopLevelMessage(
+        makeMsg({ sender: 'system', eventType: 'cycle_anchor', body: '{"cycleNo":1,"taskIds":[],"status":"open"}' }),
+      ),
+    ).toBe(true);
+    expect(
+      isTopLevelMessage(
+        makeMsg({ sender: 'system', eventType: 'cycle_summary', body: '{"cycleNo":1}' }),
+      ),
+    ).toBe(true);
+  });
+
+  it('周期行不受链谓词影响（taskId 恒 null——即使误挂 taskId 也保顶层）', () => {
+    expect(
+      isTopLevelMessage(
+        makeMsg({
+          sender: 'system',
+          eventType: 'cycle_anchor',
+          taskId: 'T-chain-1',
+          body: '{"cycleNo":1,"taskIds":["T-chain-1"],"status":"open"}',
+        }),
+        (id) => id === 'T-chain-1',
+      ),
+    ).toBe(true);
+  });
+});
