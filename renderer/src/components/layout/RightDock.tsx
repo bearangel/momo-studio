@@ -10,7 +10,7 @@
 // tab 选择语义：会话切换时未 touched → 自动（协作 + open 周期 → 运行，
 // 否则浏览器）；用户手动切 tab → 会话级 touched 记忆；focusChain 联动经
 // run-panel.store reveal('run')；agent 导航 expandHint 经 onReveal → browser。
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { Activity, Globe, PanelBottomClose, PanelBottomOpen, PanelRightClose, PanelRightOpen } from 'lucide-react';
 import { useSessionStore } from '../../stores/session.store';
 import { useRightDockStore, type RightDockTab } from '../../stores/right-dock.store';
@@ -42,11 +42,20 @@ export function RightDock({ workspaceId }: { workspaceId: string }) {
   );
 
   // 会话切换自动选 tab（UX rev2 ④ 预览定值：有进行中周期 → 运行，否则浏览器）。
-  // 未 touched 才自动（用户手动选过的会话内不掰回）；依赖 runLive——同会话
-  // 内周期开合也会驱动（如快速会话→协作派发首锚点时切到运行）。
+  // 终审 I1 修正（2026-11-23）：runLive 只取上升沿——同会话内周期闭合（下降沿）
+  // 不自动切走（方案 B 后运行 tab 是周期汇总唯一呈现入口，用户盯着等闭合时不
+  // 得被抢走；残留 run 态由 effectiveTab 兜底）；activeSessionId 变化仍按全语义
+  // 选（未 touched 才动——用户手动选过的会话内不掰回）。上升沿覆盖协作会话内
+  // 首锚点落库（派发后看到运行反馈）。
+  const prevKeyRef = useRef<string>('');
   useEffect(() => {
     if (activeSessionId === null) return;
     if (useRightDockStore.getState().touchedSession === activeSessionId) return;
+    const key = `${activeSessionId}:${runLive ? 1 : 0}`;
+    const sessionChanged = !prevKeyRef.current.startsWith(`${activeSessionId}:`);
+    const runLiveRising = !prevKeyRef.current.endsWith(':1') && runLive;
+    prevKeyRef.current = key;
+    if (!sessionChanged && !runLiveRising) return;
     const next: RightDockTab = runLive ? 'run' : 'browser';
     useRightDockStore.getState().autoTab(next);
   }, [activeSessionId, runLive]);
@@ -120,9 +129,9 @@ export function RightDock({ workspaceId }: { workspaceId: string }) {
           data-testid="right-dock-resize"
           onMouseDown={handleDragStart}
           onKeyDown={handleKeyDown}
-          className="absolute inset-y-0 -left-1 z-10 flex w-1 cursor-col-resize touch-none items-center justify-center"
+          className="absolute inset-y-0 -left-1 z-10 flex w-1 cursor-col-resize touch-none items-center justify-center bg-subtle transition-colors hover:bg-accent-500 focus-visible:bg-accent-500"
         >
-          <span className="w-0.5 self-stretch rounded bg-subtle transition-colors hover:bg-accent-500 focus-visible:bg-accent-500" />
+          <span className="w-0.5 self-stretch rounded bg-subtle" />
         </div>
       )}
       {/* Tab 条 */}

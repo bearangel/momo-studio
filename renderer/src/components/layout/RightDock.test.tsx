@@ -135,6 +135,24 @@ describe('RightDock Tab 条与会话门控', () => {
     rerender(<RightDock workspaceId="ws-1" />);
     expect(screen.queryByTestId('dock-tab-run-live')).not.toBeInTheDocument();
   });
+
+  it('终审 I1：未 touched 会话内周期闭合（runLive 下降沿）→ 不自动切走运行 tab（方案 B 后运行 tab 是周期汇总唯一入口）；再开新周期（上升沿）→ 切回', () => {
+    setScene('collab', [anchorMsg('an-1', 1, 'open')]);
+    const { rerender } = render(<RightDock workspaceId="ws-1" />);
+    expect(screen.getByTestId('mock-run-panel')).toBeInTheDocument();
+    // 用户全程没碰 tab 条（未 touched）——周期闭合瞬间不得切走
+    sessionState.messagesBySession = new Map([['ses-collab', [anchorMsg('an-1', 1, 'closed')]]]);
+    rerender(<RightDock workspaceId="ws-1" />);
+    expect(useRightDockStore.getState().touchedSession).toBeNull();
+    expect(screen.getByTestId('mock-run-panel')).toBeInTheDocument();
+    // 下一周期开（false→true 上升沿）→ 自动切运行
+    sessionState.messagesBySession = new Map([
+      ['ses-collab', [anchorMsg('an-1', 1, 'closed'), anchorMsg('an-2', 2, 'open')]],
+    ]);
+    rerender(<RightDock workspaceId="ws-1" />);
+    expect(screen.getByTestId('mock-run-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('dock-tab-run-live')).toBeInTheDocument();
+  });
 });
 
 describe('RightDock tab 交互与联动', () => {
@@ -197,11 +215,14 @@ describe('RightDock 折叠与宽度', () => {
     expect(screen.getByTestId('mock-browser')).toBeInTheDocument();
   });
 
-  it('宽度接线：dock 模式 inline width + 左缘手柄在位', () => {
+  it('宽度接线：dock 模式 inline width + 左缘手柄在位（focus-visible 在可聚焦手柄 div 上——键盘焦点视觉反馈有效位）', () => {
     setScene('collab', []);
     render(<RightDock workspaceId="ws-1" />);
     expect(screen.getByTestId('right-dock').style.width).toBe('350px');
-    expect(screen.getByTestId('right-dock-resize')).toBeInTheDocument();
+    const handle = screen.getByTestId('right-dock-resize');
+    expect(handle.className).toContain('focus-visible:bg-accent-500');
+    // 内层视觉条不再承担焦点态（span 不可聚焦——:focus-visible 不匹配）
+    expect(handle.querySelector('span')!.className).not.toContain('focus-visible');
   });
 
   it('窄屏 <1100px → 底部抽屉形态（data-mode=drawer，无宽度/手柄）', () => {
