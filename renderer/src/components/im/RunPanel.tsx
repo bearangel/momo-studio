@@ -23,6 +23,7 @@ import { useTaskStore } from '../../stores/task.store';
 import { useLaneStore } from '../../stores/lane.store';
 import { useRunPanelStore } from '../../stores/run-panel.store';
 import { useBotNameMap } from '../../lib/useBotNames';
+import { useDockWidth, DOCK_WIDTH_MIN, dockWidthMax } from '../../lib/use-dock-width';
 import { deriveLanePhase } from '../../lib/task-status';
 import { deriveSessionType } from '../../lib/session-type';
 import { buildCycleIndex, type CycleIndexEntry } from '../../lib/cycle-rows';
@@ -35,9 +36,6 @@ import { RunChainCard } from './RunChainCard';
 
 /** 窄屏阈值（spec §8.3：<1100px 面板转底部抽屉） */
 const NARROW_VIEWPORT_PX = 1100;
-
-/** 面板宽屏宽度（与 BrowserSidebar 最小宽同级的过程面板档位） */
-const DOCK_WIDTH_CLASS = 'w-[300px]';
 
 /** 联动高亮淡出时长（ms）——锚点点击 → 周期分组高亮 1.6s 淡出 */
 const HL_FADE_MS = 1600;
@@ -176,7 +174,7 @@ function CycleGroup({
   );
 }
 
-function RunPanelBody({ sessionId }: { sessionId: string }) {
+function RunPanelBody({ sessionId, workspaceId }: { sessionId: string; workspaceId: string | null }) {
   const messages = useSessionStore((s) => s.messagesBySession.get(sessionId));
   const tasks = useTaskStore((s) => s.tasks);
   const laneStatusByTask = useLaneStore((s) => s.laneStatusByTask);
@@ -188,6 +186,8 @@ function RunPanelBody({ sessionId }: { sessionId: string }) {
   const [expandedHistory, setExpandedHistory] = useState<ReadonlySet<number>>(() => new Set());
   const narrow = useNarrowViewport();
   const botNameByUserId = useBotNameMap();
+  // UX rev2 ②：宽度域（350 缺省 / 280 下限 / 80% 视口上限 / 拖拽 + 键盘 / 持久化）
+  const { width, handleDragStart, handleKeyDown } = useDockWidth(workspaceId);
 
   const cycleIndex = useMemo(() => buildCycleIndex(messages ?? []), [messages]);
   /** 周期分组视图（cycleNo 升序）：最新 open 锚点 = 进行中组，其余 = 历史组 */
@@ -343,12 +343,33 @@ function RunPanelBody({ sessionId }: { sessionId: string }) {
       data-testid="run-panel"
       data-mode={narrow ? 'drawer' : 'dock'}
       className={cn(
-        'flex flex-col border-subtle bg-surface-1',
+        'relative flex flex-col border-subtle bg-surface-1',
         narrow
           ? 'absolute inset-x-0 bottom-0 z-30 h-[45%] border-t'
-          : cn('shrink-0 border-l', DOCK_WIDTH_CLASS),
+          : 'shrink-0 border-l',
       )}
+      style={narrow ? undefined : { width: `${width}px` }}
     >
+      {/* UX rev2 ②：左缘拖拽/键盘调宽手柄（BrowserSidebar resizer 同范式——
+          触摸态静态近似：hover/focus 显 accent；宽度是动态数值走 inline style，
+          设计系统许可的动态宽度模式） */}
+      {!narrow && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="调整运行面板宽度"
+          aria-valuemin={DOCK_WIDTH_MIN}
+          aria-valuemax={dockWidthMax()}
+          aria-valuenow={width}
+          tabIndex={0}
+          data-testid="run-panel-resize"
+          onMouseDown={handleDragStart}
+          onKeyDown={handleKeyDown}
+          className="absolute inset-y-0 -left-1 z-10 flex w-2 cursor-col-resize touch-none items-center justify-center"
+        >
+          <span className="w-0.5 self-stretch rounded bg-subtle transition-colors hover:bg-accent-500 focus-visible:bg-accent-500" />
+        </div>
+      )}
       <RunPanelHlStyle />
       <div className="flex shrink-0 items-center gap-2 border-b border-subtle px-3 py-2">
         <Activity size={14} strokeWidth={1.75} aria-hidden className="text-secondary" />
@@ -432,5 +453,5 @@ export function RunPanel() {
   );
   if (activeSessionId === null || session === undefined) return null;
   if (deriveSessionType(session) !== 'collab') return null;
-  return <RunPanelBody sessionId={activeSessionId} />;
+  return <RunPanelBody sessionId={activeSessionId} workspaceId={session.workspaceId ?? null} />;
 }

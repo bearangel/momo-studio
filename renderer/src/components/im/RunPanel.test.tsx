@@ -32,6 +32,15 @@ vi.mock('../../stores/lane.store', () => ({
 vi.mock('../../lib/useBotNames', () => ({
   useBotNameMap: () => new Map(),
 }));
+// UX rev2 ②：宽度域持久化走 browser settings（hook 内消费，桩化 IPC）
+vi.mock('../../ipc/client', () => ({
+  ipc: {
+    browser: {
+      getSettings: vi.fn().mockResolvedValue({ sidebarWidth: 350 }),
+      updateSettings: vi.fn().mockResolvedValue(undefined),
+    },
+  },
+}));
 vi.mock('./MessageBubble', () => ({
   MessageBubble: ({ message }: { message: ImMessage }) => (
     <div data-testid="bubble" data-msg-id={message.id}>{message.body}</div>
@@ -154,6 +163,15 @@ describe('RunPanel 挂载门控', () => {
     setCollabSession([anchorMsg('an-1', 1, ['T-a'], 'open')]);
     render(<RunPanel />);
     expect(screen.getByTestId('run-panel')).toBeInTheDocument();
+  });
+
+  it('UX rev2 ②：宽屏 dock 默认宽 350 + 左缘拖拽手柄在位', () => {
+    Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true });
+    setCollabSession([anchorMsg('an-1', 1, ['T-a'], 'open')]);
+    render(<RunPanel />);
+    const aside = screen.getByTestId('run-panel');
+    expect(aside.style.width).toBe('350px');
+    expect(screen.getByTestId('run-panel-resize')).toBeInTheDocument();
   });
 
   it('快速会话不渲染面板（spec §8.3）', () => {
