@@ -586,7 +586,8 @@ describe('forcedExit 补投幂等：同步消费链零重投零唤醒，后台�
     // 链 A：零回执行零唤醒（全局唤醒恰 1 次且属链 B；无 A 的 system 行）。
     // C1 周期地基（T2）：leader 首次派发落 cycle_anchor 行（sender='system'、
     // event_type='cycle_anchor'、taskId=NULL）——属周期簿记行非回执行，回执
-    // 计数排除并正向锁定恰一条（锚点归链 A 首派开窗，链 B bg 追加不落新行）
+    // 计数排除并正向锁定恰一条（锚点归链 A 首派开窗；链 B bg 不进周期屏障
+    // ——C4 wire bg:true，不追加锚点集，回执投递亦不看周期）
     expect(hasReceiptRow(sessChatId, chainA)).toBe(false);
     const totalSystemRows = getDb()
       .prepare(

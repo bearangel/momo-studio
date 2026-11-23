@@ -76,6 +76,7 @@ import {
   sendDispatchEvent,
 } from '../../src/main/agent/internal-event';
 import { TASK_REPLY_EVENT_TYPE } from '../../src/main/agent/dispatch';
+import { updateCycleAnchorStatus } from '../../src/main/agent/cycle-state';
 import { setDispatchAcceptanceSink } from '../../src/main/task/lifecycle-runs';
 import { TaskTools } from '../../src/main/agent/tools/task-tools';
 import type { ToolContext } from '../../src/main/agent/tools/types';
@@ -566,6 +567,10 @@ describe('裁决协议端到端回归锁（spec 2026-11-22-dispatch-scheduling P
     expect(String(cfg2.body)).toContain('方案B');
 
     // ── ⑤ 子 agent run#2 交付（task_reply completed → submitRun → PM 待验收） ──
+    // C4 退役门语境修正：周期内提交经聚合轮（deliverAcceptanceToPm 跳过——退役
+    // 锁在 cycle-delivery-retirement）。本锁验证「周期收口后的迟到提交」语境：
+    // 闭合锚点后再放行 run#2 交付（followup 回执投递不受周期影响，照常送达）。
+    updateCycleAnchorStatus(sessId, 1, 'closed');
     releaseRound2Ref!();
     await lastRoundRef!;
 

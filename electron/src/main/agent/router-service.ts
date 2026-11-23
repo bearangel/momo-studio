@@ -908,8 +908,12 @@ export class RouterService {
     // B4(ii)（R3 复审修正）：链复用会重置 done 链的回执字段——复用前若上一轮
     // 终态从未投递，取快照入 pendingDeliveries 队列，经 tryDeliver 的 busy 门
     // 与串行化循环消费（PM 派发时必然在回合中，直接投递会造成并发顶层流）
+    // C4 退役门适配：followup 重派触发的补投是 PM 显式追问的应答通道（与
+    // settle 噪音不同）——快照副本标记 isFollowupRound，deliverChainResult
+    // 的周期语境退役门据此豁免（快照是 copy，改动不污染注册表活句柄）
     const priorUndelivered = dispatchRegistry.requeueUndelivered(taskId);
     if (priorUndelivered) {
+      if (content.followup_round === true) priorUndelivered.isFollowupRound = true;
       logger.info('routeDispatch 链复用前补投上一轮未投递回执', { taskId });
       const q = this.pendingDeliveries.get(priorUndelivered.pmAssignmentId);
       if (q) q.push(priorUndelivered);
@@ -944,6 +948,8 @@ export class RouterService {
     // C1 Task 2（spec §4/§5.1）：派发时周期锚点——会话无 open 锚点且派发者为
     // 该会话主 agent（leader）→ 落新锚点行；同周期追加链 → taskIds 追加；
     // followup 重派沿用原链 taskId（已在锚点集合），不落新锚点也不追加。
+    // C4（spec §5.1）：dispatch_bg 后台链不进周期屏障（wire bg:true 标记）——
+    // 不开窗不追加，settle 回执投递亦不看周期（bg 逃生口语义完整保留）。
     // 锚点建立/追加后通知 PM 子进程周期语境（其同步 dispatch 等待据此去 stage
     // 超时）。维护失败只 warn——派发链路不受影响（宁少周期不可断会话）。
     // C1 Task 5（spec §5.4）：新锚点落库时武装周期硬超时看门狗（settings
@@ -951,7 +957,12 @@ export class RouterService {
     // C2 Task 3：通知携带链集快照（taskIds）——PM 子进程回合结束守卫的本地
     // 门控与查询载荷依据（锚点为权威，快照用于双源对账；快照丢失 = 守卫
     // 降级不触发，fail-open）。
-    if (roomId !== '' && content.followup_round !== true && isSessionLeader(roomId, dispatchFrom)) {
+    if (
+      roomId !== '' &&
+      content.followup_round !== true &&
+      content.bg !== true &&
+      isSessionLeader(roomId, dispatchFrom)
+    ) {
       try {
         const probe = hasOpenCycle(roomId);
         let cycleNo: number;
@@ -1620,8 +1631,34 @@ export class RouterService {
    *    streamSessionId 单点生成，与唤醒流共用 = routeUserChat 的输入流）
    * 2. routeUserChat(systemKickoff) 唤醒 PM 新回合——PM 上下文重建时该行
    *    即用户轮输入，结果全文随历史进入推理
+   *
+   * C4 Task 1（spec §9 退役清单）：周期语境退役门——open 周期且链在锚点集
+   * （周期链）→ settle 结果已走 tool_result 回注（C1）+ 守卫聚合（C2），
+   * 独立投递的系统行与 systemKickoff 是冗余噪音，跳过（warn 留痕）。三类
+   * 链不命中门，照常投递：
+   *   - bg 链：wire bg:true → routeDispatch 不进锚点集（spec §5.1 不进周期
+   *     屏障），includes 恒不命中
+   *   - followup 轮（isFollowupRound）：v2.9 异步追问无 tool_result 回注通道，
+   *     回执投递是队长获知追问答案的唯一路径（恒投递语义保留——裁决闭环
+   *     request_adjudication → 拍板 followup → 结果回传依赖它）
+   *   - 周期已闭合 / 无周期语境：聚合轮之外的迟到回执仍需送达
+   * hasReceiptRow 查重位于门之后——周期语境跳过投递即不触发查重。
    */
   private async deliverChainResult(h: DispatchChainHandle): Promise<void> {
+    const cycleProbe = hasOpenCycle(h.sessionId);
+    if (
+      !h.isFollowupRound &&
+      cycleProbe.open &&
+      cycleProbe.cycleNo !== undefined &&
+      cycleTaskIds(h.sessionId, cycleProbe.cycleNo).includes(h.taskId)
+    ) {
+      logger.warn('周期语境：链在锚点集，回执经聚合轮，跳过独立投递', {
+        taskId: h.taskId,
+        sessionId: h.sessionId,
+        cycleNo: cycleProbe.cycleNo,
+      });
+      return;
+    }
     if (hasReceiptRow(h.sessionId, h.taskId)) {
       // followup 轮正常路径（终审 M-2）：上一轮回执行已在库，后续轮自动送达让位
       // 于 followup 投递——info 级即可，非疑似缺陷
@@ -1778,6 +1815,14 @@ export class RouterService {
       logger.warn('待验收通知无法定位队长（链句柄与任务行均落空），放弃投递', {
         taskId: e.taskId,
       });
+      return;
+    }
+    // C4 Task 1（spec §9 退役清单）：open 周期内验收经聚合轮——队长回合终局
+    // 守卫（C2）拦截未验收链并驱动聚合裁决，独立【待验收】系统行 +
+    // systemKickoff 唤醒是冗余噪音，跳过（warn 留痕）；周期已闭合 / 无周期
+    // 语境（迟到提交 / 重启后补投）→ 原路径原样。
+    if (hasOpenCycle(sessionId).open) {
+      logger.warn('周期语境：验收经聚合轮，跳过独立投递', { taskId: e.taskId, sessionId });
       return;
     }
     const streamSessionId = randomUUID();

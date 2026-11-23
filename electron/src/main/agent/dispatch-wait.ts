@@ -673,6 +673,8 @@ interface DispatchOnceOpts {
   traceLabel?: string;
   /** 泳道/看板短标题（P3 §6.2）——dispatch 工具 title? 实参，随 content 透传 */
   title?: string;
+  /** C4（spec §5.1）：bg 后台链标记——dispatch 事件携带 bg:true，routeDispatch 据此不进周期锚点 */
+  bg?: boolean;
   /**
    * 消息构建后、发送前的同步回调：注册各自等待态（同步注册 pendingReplies /
    * bg 注册 bgHandles）——维持「先注册后发送」防竞态纪律，子 agent 极快回执
@@ -712,6 +714,7 @@ function dispatchOnce(
     toolStreamSessionId: opts.pmStreamSessionId,
     subStreamSessionId: opts.subStreamSessionId,
     ...(opts.title !== undefined ? { title: opts.title } : {}),
+    ...(opts.bg === true ? { bg: true } : {}),
   });
 
   opts.onBuilt?.(dispatch.content.task_id, sub);
@@ -1219,6 +1222,7 @@ export async function executeDispatchBg(
     executionSessionId,
     traceLabel: '→ dispatch_bg',
     ...(title !== undefined ? { title } : {}),
+    bg: true,
     onBuilt: (tid) => {
       // 先注册句柄，再发送——与同步路径 pendingReplies 同防竞态纪律
       bgHandles.set(tid, {

@@ -377,7 +377,7 @@ describe('8) tool_gate 分派 + 未消费兜底唤醒（2026-11-20 批准后续�
     expect(disp).toEqual({ disposition: 'answered' });
     expect(getHumanRequest(req.id)!.status).toBe('answered');
     expect(systemRows(hitlSessionId)).toHaveLength(1);
-    expect(systemRows(hitlSessionId)[0].body).toContain('批准');
+    expect(systemRows(hitlSessionId)[0]!.body).toContain('批准');
     expect(routeUserChatMock).toHaveBeenCalledTimes(1);
   });
 
@@ -436,8 +436,8 @@ describe('8) tool_gate 分派 + 未消费兜底唤醒（2026-11-20 批准后续�
     const disp = answerHuman(req.id, { decision: 'approve' }, 'user:local');
     expect(disp).toEqual({ disposition: 'answered' });
     expect(systemRows(hitlSessionId)).toHaveLength(1);
-    expect(systemRows(hitlSessionId)[0].body).toContain('批准');
-    expect(systemRows(hitlSessionId)[0].body).toContain('S00971511');
+    expect(systemRows(hitlSessionId)[0]!.body).toContain('批准');
+    expect(systemRows(hitlSessionId)[0]!.body).toContain('S00971511');
     expect(routeUserChatMock).toHaveBeenCalledTimes(1);
     setToolGateHandler(null);
   });
@@ -468,8 +468,8 @@ describe('8) tool_gate 分派 + 未消费兜底唤醒（2026-11-20 批准后续�
     answerHuman(req.id, { decision: 'deny', reason: '主库别动' }, 'user:local');
     const rows = systemRows(hitlSessionId);
     expect(rows).toHaveLength(1);
-    expect(rows[0].body).toContain('拒绝');
-    expect(rows[0].body).toContain('主库别动');
+    expect(rows[0]!.body).toContain('拒绝');
+    expect(rows[0]!.body).toContain('主库别动');
     expect(routeUserChatMock).toHaveBeenCalledTimes(1);
   });
 });

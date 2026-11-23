@@ -71,7 +71,8 @@ beforeEach(() => {
   sessionState.messagesBySession = new Map();
   sessionState.bumpMentionTrigger = vi.fn();
   endCycleMock.mockReset();
-  endCycleMock.mockResolvedValue({ ended: [] });
+  // 真实 CycleEndResult 契约形状（types.d.ts 与主进程 CycleEndOutcome 逐字段一致）
+  endCycleMock.mockResolvedValue({ status: 'closed', abortedChains: [] });
 });
 
 describe('InputToolbar', () => {

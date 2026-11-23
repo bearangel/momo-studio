@@ -41,6 +41,7 @@ import {
   startRun,
 } from '../../src/main/task/lifecycle-runs';
 import { __resetDispatchRegistryForTest } from '../../src/main/agent/dispatch-registry';
+import { updateCycleAnchorStatus } from '../../src/main/agent/cycle-state';
 import { DISPATCH_EVENT_TYPE } from '../../src/main/agent/dispatch';
 import { RouterService, type InternalEvent } from '../../src/main/agent/router-service';
 import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
@@ -194,6 +195,11 @@ describe('① dispatch 提交分流（不建用户卡 + PM 收到待验收）', 
     const { svc, pm } = mkRouter();
     await seedFirstDispatch(svc, CHAIN);
     expect(getActiveRun(CHAIN)?.status).toBe('running'); // 前置：run #1 已记账
+    // C4 退役门语境修正：leader 首派落 open 锚点（C1 周期地基）→ 周期内提交
+    // 经聚合轮（deliverAcceptanceToPm 跳过——退役锁在 cycle-delivery-retirement）。
+    // 本用例锁「无周期语境」的保留路径：闭合锚点后再提交（生产形态：周期
+    // 收口后的迟到提交 / 重启后补投）。
+    updateCycleAnchorStatus(sessChatId, 1, 'closed');
 
     await submitRun(CHAIN, {
       summary: '登录模块完成：JWT + 刷新令牌',

@@ -121,6 +121,7 @@ describe('1) deny_and_wrap：system:timeout 拒绝答复 + 回调派发 + run �
     const calls: Array<[string, HumanAnswerInput]> = [];
     setToolGateHandler((id, ans) => {
       calls.push([id, ans]);
+      return false; // 类型收口：回调消费=false（与原 void 返回的 === true 判定等价）
     });
 
     const res = sweepHumanTimeouts();
