@@ -405,6 +405,19 @@ describe('RunPanel 未分组兜底组', () => {
     expect(screen.getByText('暂无运行链')).toBeInTheDocument();
   });
 
+  it('B 软收口：兜底组全部链终态 → 组头「全部完成」标记（bg 会话收口信号）；有非终态链时不显示', () => {
+    Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true });
+    setCollabSession([makeMsg({ id: 'rc-1', sender: 'system', taskId: 'T-a', body: '【dispatch 回执自动送达】任务链 T-a（第 1 轮）已完成。' })]);
+    // 全部终态 → 收口标记
+    taskState.tasks = [makeTask('T-a', 'completed', 'A 包审查'), makeTask('T-b', 'cancelled', 'B 包审查')];
+    const { rerender } = render(<RunPanel />);
+    expect(screen.getByTestId('ungrouped-all-done')).toBeInTheDocument();
+    // 一条链回非终态（重开）→ 标记退场
+    taskState.tasks = [makeTask('T-a', 'completed', 'A 包审查'), makeTask('T-b', 'in_progress', 'B 包审查')];
+    rerender(<RunPanel />);
+    expect(screen.queryByTestId('ungrouped-all-done')).not.toBeInTheDocument();
+  });
+
   it('链级定位（C4）：focusChain → 面板滚动到链卡片并高亮（周期分组内链）', () => {
     vi.useFakeTimers();
     const origRaf = window.requestAnimationFrame;
