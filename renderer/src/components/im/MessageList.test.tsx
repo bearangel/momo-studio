@@ -49,12 +49,14 @@ vi.mock('../../lib/useBotNames', () => ({
 
 // 桩 MessageBubble：渲染 body + data-event-type/data-msg-id，便于断言通过过滤的消息
 // v2.0 A 子系统：改读 m.id / m.body（不再读 eventId / content.body）
+// C3 T3：透传 cycleDelivered（data-cycle-delivered）——送达标记派生断言面
 vi.mock('./MessageBubble', () => ({
-  MessageBubble: ({ message }: { message: ImMessage }) => (
+  MessageBubble: ({ message, cycleDelivered }: { message: ImMessage; cycleDelivered?: boolean }) => (
     <div
       data-testid="bubble"
       data-event-type={message.eventType}
       data-msg-id={message.id}
+      data-cycle-delivered={cycleDelivered ? '1' : undefined}
     >
       {message.body}
     </div>
@@ -741,5 +743,30 @@ describe('MessageList 周期行渲染（C3）', () => {
     );
     expect(screen.getByTestId('lane-T-chain-1')).toBeInTheDocument();
     expect(screen.getAllByTestId('bubble')).toHaveLength(1);
+  });
+
+  // ── C3 T3 周期内送达标记：open 周期后的用户消息带 cycleDelivered ──────────
+  it('open 周期内用户消息带送达标记；agent 消息 / 闭合周期后 / 周期外不带', () => {
+    renderCycleScene(
+      [
+        // 周期外用户消息（锚点之前）——不带标记
+        makeMsg({ id: 'u0', sender: 'owner', body: '开工前的话' }),
+        anchorMsg('an-1', 1, ['T-a'], 'open'),
+        // open 周期内的用户消息——带标记（已送达队长）
+        makeMsg({ id: 'u1', sender: 'owner', body: '补充：用 shadcn 风格' }),
+        // 周期内 agent 消息——不带（标记只描述用户输入的注入去向）
+        makeMsg({ id: 'a1', sender: 'agent-coder', body: '收到' }),
+        // 闭合周期（锚点原行改写）后——周期已结束，历史用户消息标记随之消失
+        anchorMsg('an-2', 2, ['T-a'], 'closed'),
+        makeMsg({ id: 'u2', sender: 'owner', body: '下一轮问题' }),
+      ],
+      [makeDispatchTaskLite('T-a', '实现登录页')],
+    );
+    const deliveredOf = (id: string): string | null =>
+      document.querySelector(`[data-msg-id="${id}"]`)?.getAttribute('data-cycle-delivered') ?? null;
+    expect(deliveredOf('u0')).toBeNull();
+    expect(deliveredOf('u1')).toBe('1');
+    expect(deliveredOf('a1')).toBeNull();
+    expect(deliveredOf('u2')).toBeNull();
   });
 });

@@ -724,6 +724,14 @@ export interface SessionAttention {
   executorSubmitted: boolean;
   /** 有失败任务 */
   failed: boolean;
+  /**
+   * 有 origin='dispatch' 的已提交任务（本机为验收方）——周期模型 C3 徽标修正
+   * （spec 2026-11-22 §9）：dispatch 链 submitted 是队长职责的周期内态，徽标
+   * 走中性「验收中」，不占用户待办语义。
+   */
+  dispatchSubmitted: boolean;
+  /** 会话存在未闭合周期（open cycle_anchor 行）——徽标「运行中」优先信号 */
+  cycleOpen: boolean;
 }
 
 /**

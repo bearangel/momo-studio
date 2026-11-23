@@ -11,6 +11,8 @@ import {
   parseCycleAnchorBody,
   parseCycleSummaryBody,
   buildCycleIndex,
+  hasCycleAnchors,
+  hasOpenCycle,
 } from './cycle-rows';
 
 function makeMsg(overrides: Partial<ImMessage> & { id: string }): ImMessage {
@@ -124,5 +126,23 @@ describe('周期行判定与索引', () => {
     expect(index.get(2)?.summary).toBeNull();
     // 坏锚点行（a2）不占号段索引
     expect([...index.keys()].includes(0)).toBe(false);
+  });
+});
+
+describe('hasCycleAnchors / hasOpenCycle（C3 T3 输入区周期语义判定）', () => {
+  const anchor = (id: string, status: 'open' | 'closed'): ImMessage =>
+    makeMsg({ id, eventType: 'cycle_anchor', body: JSON.stringify({ cycleNo: 1, taskIds: ['T-a'], status }) });
+
+  it('open 锚点在场 → hasOpenCycle=true；全部闭合 → false（闭合=原行改写）', () => {
+    expect(hasOpenCycle([anchor('a1', 'closed'), anchor('a2', 'open')])).toBe(true);
+    expect(hasOpenCycle([anchor('a1', 'closed')])).toBe(false);
+    expect(hasOpenCycle([])).toBe(false);
+  });
+
+  it('坏载荷 / 非锚点行不误判（防御降级——宁降级不造假）', () => {
+    expect(hasOpenCycle([makeMsg({ id: 'bad', eventType: 'cycle_anchor', body: '{oops' })])).toBe(false);
+    expect(hasOpenCycle([makeMsg({ id: 'chat', eventType: 'm.room.message', body: '{"status":"open"}' })])).toBe(false);
+    expect(hasCycleAnchors([anchor('a1', 'open')])).toBe(true);
+    expect(hasCycleAnchors([makeMsg({ id: 'bad', eventType: 'cycle_anchor', body: '{oops' })])).toBe(false);
   });
 });

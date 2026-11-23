@@ -564,3 +564,35 @@ describe('MessageBubble 会话引用 chip（2026-09-30 跨会话引用 Task 10�
     expect(screen.getByText('正文还在')).toBeInTheDocument();
   });
 });
+
+// ═══ C3 T3：周期内送达标记（spec §5.3 UI 反馈——样式参照 P2 steer「送达」小行）═══
+
+describe('MessageBubble 周期内送达标记（C3 T3）', () => {
+  it('用户消息 + cycleDelivered → 气泡内「已送达队长 · 周期进行中」小标记', () => {
+    render(
+      <MessageBubble
+        message={makeMsg('m1', { sender: 'owner', body: '补充：用 shadcn 风格' })}
+        isSelf={true}
+        cycleDelivered={true}
+      />,
+    );
+    const marker = screen.getByTestId('cycle-delivered-marker');
+    expect(marker).toHaveTextContent('已送达队长 · 周期进行中');
+  });
+
+  it('cycleDelivered 缺省 / agent 消息（isSelf=false）→ 无标记', () => {
+    const { rerender } = render(
+      <MessageBubble message={makeMsg('m1', { sender: 'owner', body: '常规消息' })} isSelf={true} />,
+    );
+    expect(screen.queryByTestId('cycle-delivered-marker')).not.toBeInTheDocument();
+
+    rerender(
+      <MessageBubble
+        message={makeMsg('m2', { sender: 'agent-coder', body: '收到' })}
+        isSelf={false}
+        cycleDelivered={true}
+      />,
+    );
+    expect(screen.queryByTestId('cycle-delivered-marker')).not.toBeInTheDocument();
+  });
+});

@@ -37,7 +37,12 @@ import type { ImMessage, TaskRow } from '../../ipc/types';
 
 /** 顶层时间线行：普通消息 / 泳道块（链首条消息时序位置）/ 周期行（锚点±汇总） */
 type TimelineRow =
-  | { kind: 'message'; message: ImMessage }
+  | {
+      kind: 'message';
+      message: ImMessage;
+      /** open 周期内发出的用户消息——气泡带「已送达队长 · 周期进行中」标记（C3 T3） */
+      cycleDelivered?: boolean;
+    }
   | { kind: 'lane'; taskId: string; task: TaskRow; messages: ImMessage[] }
   | {
       kind: 'cycle';
@@ -151,11 +156,15 @@ export function MessageList() {
     }
     const emitted = new Set<string>();
     const out: TimelineRow[] = [];
+    // open 周期游标（C3 T3）：锚点行翻转——闭合是原行改写，扫描至最新锚点后
+    // open=true 表示后续用户消息都在进行中周期内（标记「已送达队长」）
+    let inOpenCycle = false;
     for (const m of messages ?? []) {
       if (isCycleAnchorRow(m)) {
         const body = parseCycleAnchorBody(m.body);
         if (body !== null) {
           emittedCycles.add(body.cycleNo);
+          inOpenCycle = body.status === 'open';
           const entry = cycleIndex.get(body.cycleNo);
           out.push({
             kind: 'cycle',
@@ -192,7 +201,12 @@ export function MessageList() {
         }
         continue;
       }
-      if (isTopLevelMessage(m, isDispatchChain)) out.push({ kind: 'message', message: m });
+      if (isTopLevelMessage(m, isDispatchChain))
+        out.push({
+          kind: 'message',
+          message: m,
+          ...(m.sender === 'owner' && inOpenCycle ? { cycleDelivered: true } : {}),
+        });
     }
     return out;
   }, [messages, dispatchTaskById]);
@@ -369,6 +383,7 @@ export function MessageList() {
               message={message}
               isSelf={message.sender === currentUserId}
               senderName={botNameByUserId.get(message.sender)}
+              cycleDelivered={row.cycleDelivered}
             />
           </div>
         );

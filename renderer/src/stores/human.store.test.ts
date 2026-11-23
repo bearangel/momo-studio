@@ -100,7 +100,7 @@ describe('human.store — loadPending / refreshAttention', () => {
   });
 
   it('refreshAttention 整体替换 attentionBySession', async () => {
-    attentionMock.mockResolvedValue({ 'sess-1': { waiting: 2, submitted: false, executorSubmitted: false, failed: false } });
+    attentionMock.mockResolvedValue({ 'sess-1': { waiting: 2, submitted: false, executorSubmitted: false, failed: false, dispatchSubmitted: false, cycleOpen: false } });
     await useHumanStore.getState().refreshAttention('ws-1');
     expect(attentionMock).toHaveBeenCalledWith('ws-1');
     expect(useHumanStore.getState().attentionBySession['sess-1']?.waiting).toBe(2);

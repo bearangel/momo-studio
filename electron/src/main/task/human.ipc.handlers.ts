@@ -66,18 +66,32 @@ export interface SessionAttention {
   submitted: boolean;
   executorSubmitted: boolean;
   failed: boolean;
+  /**
+   * 有 origin='dispatch' 的已提交任务（本机为验收方）——周期模型 C3 徽标
+   * 修正（spec 2026-11-22 §9）：dispatch 链 submitted 是队长职责的周期内态，
+   * 非用户待办，徽标走中性「验收中」而非 accent「待验收」。
+   */
+  dispatchSubmitted: boolean;
+  /** 会话存在未闭合周期（open cycle_anchor 行）——徽标「运行中」优先信号 */
+  cycleOpen: boolean;
 }
 
 /**
  * 会话注意力聚合（human:attention 数据面，导出供测试直调）。
- * 两条轻量 SQL 内存合并（避免巨型 JOIN，brief Step 3）：
+ * 三条轻量 SQL 内存合并（避免巨型 JOIN，brief Step 3）：
  *   1) waiting：pending 人工请求（kind != 'acceptance'——验收单不折叠加急）
  *      按 session 计数，JOIN sessions 限定 workspace
  *   2) 任务面：workspace 内 execution_session_id 非空且 status 属
  *      submitted / failed 的任务行（归档排除）。submitted 的验收方判定：
  *      delegation_role IS NULL（本机任务）或 'out'（外派他人——本机是验收方）
  *      → submitted=true；delegation_role='in'（承接外派——本机是执行方）
- *      → executorSubmitted=true；failed → failed=true
+ *      → executorSubmitted=true；failed → failed=true。
+ *      submitted 再按 origin 分流（C3 徽标修正）：origin='dispatch'（编排
+ *      子任务簿记行）→ dispatchSubmitted=true（中性验收中），其余 origin
+ *      （user / peer_draft）→ submitted=true（用户待办待验收，P2 语义不变）
+ *   3) 周期面：workspace 会话的 cycle_anchor 行（JOIN sessions 限定 workspace）
+ *      body JSON 解析出 status='open' → cycleOpen=true（锚点行数=周期数，
+ *      个位到十位数，内存解析无压力；坏载荷行跳过——宁降级不造假）
  * 只输出至少有一个信号的会话（零信号会话不占位）。
  */
 export function aggregateAttention(workspaceId: string): Record<string, SessionAttention> {
@@ -85,7 +99,14 @@ export function aggregateAttention(workspaceId: string): Record<string, SessionA
   const ensure = (sessionId: string): SessionAttention => {
     const existing = out[sessionId];
     if (existing) return existing;
-    const fresh: SessionAttention = { waiting: 0, submitted: false, executorSubmitted: false, failed: false };
+    const fresh: SessionAttention = {
+      waiting: 0,
+      submitted: false,
+      executorSubmitted: false,
+      failed: false,
+      dispatchSubmitted: false,
+      cycleOpen: false,
+    };
     out[sessionId] = fresh;
     return fresh;
   };
@@ -102,12 +123,17 @@ export function aggregateAttention(workspaceId: string): Record<string, SessionA
 
   const taskRows = getDb()
     .prepare(
-      `SELECT execution_session_id AS sessionId, status, delegation_role AS role
+      `SELECT execution_session_id AS sessionId, status, delegation_role AS role, origin
        FROM tasks
        WHERE workspace_id = ? AND execution_session_id IS NOT NULL
          AND status IN ('submitted', 'failed') AND archived_at IS NULL`,
     )
-    .all(workspaceId) as Array<{ sessionId: string; status: string; role: string | null }>;
+    .all(workspaceId) as Array<{
+    sessionId: string;
+    status: string;
+    role: string | null;
+    origin: string;
+  }>;
   for (const row of taskRows) {
     const entry = ensure(row.sessionId);
     if (row.status === 'failed') {
@@ -115,7 +141,33 @@ export function aggregateAttention(workspaceId: string): Record<string, SessionA
       continue;
     }
     if (row.role === 'in') entry.executorSubmitted = true;
+    else if (row.origin === 'dispatch') entry.dispatchSubmitted = true;
     else entry.submitted = true; // 本机任务（NULL）或外派他人（'out'）——本机是验收方
+  }
+
+  // 周期面：open 锚点行 → cycleOpen（锚点 body 与 cycle-state.ts 写入端同契约；
+  // 独立防御解析——status 枚举外 / 非 JSON 一律跳过，不因坏行误标运行中）
+  const anchorRows = getDb()
+    .prepare(
+      `SELECT m.session_id AS sessionId, m.body AS body
+       FROM messages m JOIN sessions s ON s.id = m.session_id
+       WHERE s.workspace_id = ? AND m.sender = 'system' AND m.event_type = 'cycle_anchor'`,
+    )
+    .all(workspaceId) as Array<{ sessionId: string; body: string }>;
+  for (const row of anchorRows) {
+    let body: unknown;
+    try {
+      body = JSON.parse(row.body);
+    } catch {
+      continue;
+    }
+    if (
+      typeof body === 'object' &&
+      body !== null &&
+      (body as Record<string, unknown>)['status'] === 'open'
+    ) {
+      ensure(row.sessionId).cycleOpen = true;
+    }
   }
   return out;
 }

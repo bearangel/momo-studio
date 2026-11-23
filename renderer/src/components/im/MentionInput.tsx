@@ -45,12 +45,13 @@
 //     「从电脑导入…」条目 + 拖拽泛化（onDropFiles 全文件路由）——同一管线：
 //     图片扩展名走 image pill（降采样 + saveImage），其余 asset:importFile
 //     复制进 imports/ 后插 file pill（id=相对路径进序列化、label=文件名显示）
-import { Fragment, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
-import { Bot, EyeOff, FileText, Folder, Image as ImageIcon, Loader2, Lock, MessagesSquare, Paperclip, Pin, Terminal, Upload, Zap } from 'lucide-react';
+import { Fragment, useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
+import { Bot, EyeOff, FileText, Folder, Image as ImageIcon, Loader2, Lock, MessagesSquare, Paperclip, Pin, Send, Terminal, Upload, Zap } from 'lucide-react';
 import { useSessionStore, type MentionTriggerKind } from '../../stores/session.store';
 import { useTaskStore } from '../../stores/task.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { ipc } from '../../ipc/client';
+import { hasOpenCycle } from '../../lib/cycle-rows';
 import { IconButton } from '../ui/IconButton';
 import { RichComposer, type RichComposerHandle } from './RichComposer';
 import {
@@ -268,6 +269,14 @@ export function MentionInput() {
   const pendingElapsed = useElapsedSeconds(commandPending !== undefined);
   const workspace = useWorkspaceStore((s) => s.getActive());
   const { tasks, load: loadTasks } = useTaskStore();
+
+  // 周期语义（C3 T3，spec §8.5）：周期进行中输入框切换周期 hint（发送=注入
+  // 挂起队长回合，不打断周期）；判定源 = 会话 messages 的 open cycle_anchor
+  // （锚点闭合原行改写，闭合后 hint 自动恢复常规）
+  const cycleMessages = useSessionStore((s) =>
+    s.activeSessionId != null ? s.messagesBySession.get(s.activeSessionId) : undefined,
+  );
+  const cycleOpen = useMemo(() => hasOpenCycle(cycleMessages ?? []), [cycleMessages]);
 
   // 新建会话成功（inputFocusTick 递增）→ 聚焦编辑面，⚡ 免弹窗直达后立即可输入
   useEffect(() => {
@@ -1025,6 +1034,18 @@ export function MentionInput() {
         <div className="mb-2 text-xs text-tertiary inline-flex items-center gap-1">
           <Lock size={12} strokeWidth={1.75} aria-hidden className="inline-block align-[-1px]" />
           <span>会话成员已全部移出，会话只读（历史可查看）</span>
+        </div>
+      )}
+
+      {/* 周期 hint（C3 T3，spec §8.5 文案锁）：周期进行中——发送语义切换为
+          「立即送达队长」的补充输入注入，输入框本身保持可用 */}
+      {cycleOpen && (
+        <div
+          data-testid="cycle-open-hint"
+          className="mb-2 text-xs text-secondary inline-flex items-center gap-1"
+        >
+          <Send size={12} strokeWidth={1.75} aria-hidden className="inline-block align-[-1px]" />
+          <span>发送=立即送达队长（不打断周期，队长自行判断是否调整链）</span>
         </div>
       )}
 

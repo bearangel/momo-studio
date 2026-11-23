@@ -26,7 +26,7 @@
 //      上限 6 拦截 + 失败不插 pill；全员 vision=false 时能力提示行
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
-import type { ResourceItem, SessionMemberInfo, SessionSummary, TaskRow } from '../../ipc/types';
+import type { ImMessage, ResourceItem, SessionMemberInfo, SessionSummary, TaskRow } from '../../ipc/types';
 import { resetComposerDrafts } from './composer-drafts';
 
 // 图片管线 canvas 边界 mock（jsdom 无 createImageBitmap/canvas.toBlob）：
@@ -48,6 +48,8 @@ const { sessionState, taskState, workspaceState } = vi.hoisted(() => ({
     sessions: [] as SessionSummary[],
     // sessions 水合进行中标记（T24 水合守卫消费；对齐真实 store loading 字段）
     loading: false,
+    // 会话消息（C3 T3 周期 hint 判定源；仿真真实 store Map 形状）
+    messagesBySession: new Map<string, ImMessage[]>(),
     sendMessage: vi.fn(),
     loadSessions: vi.fn(),
     activeSessionReadOnly: false,
@@ -293,6 +295,7 @@ function resetState(): void {
   sessionState.members = [];
   sessionState.sessions = [];
   sessionState.loading = false;
+  sessionState.messagesBySession = new Map();
   sessionState.sendMessage = vi.fn().mockResolvedValue(undefined);
   sessionState.loadSessions = vi.fn().mockResolvedValue(undefined);
   sessionState.activeSessionReadOnly = false;
@@ -442,6 +445,60 @@ describe('MentionInput 聚焦信号（新建会话后聚焦输入框，spec §6.
   it('tick 为 0（初始）不抢焦点', () => {
     render(<MentionInput />);
     expect(document.activeElement).not.toBe(editor());
+  });
+});
+
+// ═══ 周期 hint（C3 T3，spec §8.5 文案锁）═══
+
+/** 构造周期锚点行（载荷契约对齐主进程 cycle-state.ts insertCycleAnchor） */
+function makeAnchor(id: string, status: 'open' | 'closed'): ImMessage {
+  return {
+    sessionId: 'sess-1',
+    sender: 'system',
+    body: JSON.stringify({ cycleNo: 1, taskIds: ['T-1'], status }),
+    eventType: 'cycle_anchor',
+    streamSessionId: null,
+    parentStreamSessionId: null,
+    segmentOf: null,
+    segmentIndex: null,
+    status: 'done',
+    source: 'local',
+    workspaceId: null,
+    taskId: null,
+    contextJson: null,
+    createdAt: 0,
+    updatedAt: 0,
+    id,
+  };
+}
+
+describe('MentionInput 周期 hint（C3 T3 周期语义）', () => {
+  it('open 周期 → hint 文案锁「发送=立即送达队长…」+ 编辑面保持可用', () => {
+    sessionState.messagesBySession = new Map([['sess-1', [makeAnchor('a1', 'open')]]]);
+    render(<MentionInput />);
+    expect(screen.getByTestId('cycle-open-hint')).toHaveTextContent(
+      '发送=立即送达队长（不打断周期，队长自行判断是否调整链）',
+    );
+    // 周期中不锁输入框——补充输入是合法操作
+    expect(editor()).toHaveAttribute('contenteditable', 'true');
+  });
+
+  it('周期闭合 / 无锚点 / 坏载荷锚点行 → 无周期 hint（防御降级）', () => {
+    sessionState.messagesBySession = new Map([['sess-1', [makeAnchor('a1', 'closed')]]]);
+    const { rerender } = render(<MentionInput />);
+    expect(screen.queryByTestId('cycle-open-hint')).not.toBeInTheDocument();
+
+    // 无锚点（旧会话）
+    sessionState.messagesBySession = new Map();
+    rerender(<MentionInput />);
+    expect(screen.queryByTestId('cycle-open-hint')).not.toBeInTheDocument();
+
+    // 坏载荷锚点行（非 JSON body）——parseCycleAnchorBody null 降级，不误显
+    sessionState.messagesBySession = new Map([
+      ['sess-1', [{ ...makeAnchor('a2', 'open'), body: '{not-json' }]],
+    ]);
+    rerender(<MentionInput />);
+    expect(screen.queryByTestId('cycle-open-hint')).not.toBeInTheDocument();
   });
 });
 

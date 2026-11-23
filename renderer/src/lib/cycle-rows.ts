@@ -168,3 +168,14 @@ export function buildCycleIndex(messages: readonly ImMessage[]): CycleIndex {
 export function hasCycleAnchors(messages: readonly ImMessage[]): boolean {
   return messages.some((m) => isCycleAnchorRow(m) && parseCycleAnchorBody(m.body) !== null);
 }
+
+/**
+ * 会话当前是否存在未闭合周期（C3 T3 输入区周期语义 / 结束周期按钮显隐 /
+ * 徽标运行中的 renderer 侧同源判定）。锚点闭合是原行改写（open→closed 同一
+ * 行 body 更新），单会话至多一个 open 周期——任一锚点行 status='open' 即进行中。
+ */
+export function hasOpenCycle(messages: readonly ImMessage[]): boolean {
+  return messages.some(
+    (m) => isCycleAnchorRow(m) && parseCycleAnchorBody(m.body)?.status === 'open',
+  );
+}

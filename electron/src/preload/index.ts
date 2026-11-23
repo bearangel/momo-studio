@@ -725,7 +725,14 @@ const api: ApiSurface = {
       invoke<
         Record<
           string,
-          { waiting: number; submitted: boolean; executorSubmitted: boolean; failed: boolean }
+          {
+            waiting: number;
+            submitted: boolean;
+            executorSubmitted: boolean;
+            failed: boolean;
+            dispatchSubmitted: boolean;
+            cycleOpen: boolean;
+          }
         >
       >('human:attention', workspaceId),
     onChanged: (callback: (e: { sessionId: string; requestId?: string; kind: string }) => void) => {
