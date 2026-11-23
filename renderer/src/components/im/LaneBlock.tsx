@@ -33,8 +33,9 @@ interface LaneBlockProps {
   botNameByUserId: Map<string, string>;
 }
 
-/** updatedAt 相对时间：<60s 秒 / <60m 分 / 其余小时（静态计算，推送驱动刷新） */
-function formatAgoLabel(now: number, updatedAt: number): string {
+/** updatedAt 相对时间：<60s 秒 / <60m 分 / 其余小时（静态计算，推送驱动刷新）。
+ *  C3 T2 导出供 RunChainCard 复用（面板链卡耗时同口径单源）。 */
+export function formatAgoLabel(now: number, updatedAt: number): string {
   const seconds = Math.max(0, Math.floor((now - updatedAt) / 1000));
   if (seconds < 60) return `${seconds} 秒前`;
   if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟前`;

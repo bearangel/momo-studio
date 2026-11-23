@@ -18,6 +18,7 @@ import { RoomToolBudgetBadge } from '../im/RoomToolBudgetBadge';
 import { ExportChatButton } from '../im/ExportChatButton';
 import { TaskProgressButton } from '../im/TaskProgressButton';
 import { InFlightPanel } from '../im/InFlightPanel';
+import { RunPanel } from '../im/RunPanel';
 import { RemoteSessionPanel } from '../hub/RemoteSessionPanel';
 import { RemoteSessionStatusInline } from '../hub/RemoteSessionStatusInline';
 import { isLocalExecution } from '../../lib/is-local-execution';
@@ -191,7 +192,8 @@ export function MiddlePanel() {
   if (activeView === 'im') {
     const activeSession = sessions.find((s) => s.id === activeSessionId);
     return (
-      <div className="flex-1 flex min-w-0">
+      // relative：RunPanel 窄屏底部抽屉（absolute inset-x-0 bottom-0）的定位祖先
+      <div className="relative flex-1 flex min-w-0">
         <div className="flex-1 flex flex-col min-w-0 relative">
           {/* 会话头部：会话名 + 工具上限徽标（收起时首位停靠恢复按钮） */}
           <div className="flex items-center gap-2 px-4 py-2 border-b border-subtle bg-surface-1">
@@ -266,6 +268,10 @@ export function MiddlePanel() {
             </>
           )}
         </div>
+        {/* C3 Task 2：运行面板 Dock（spec §8.3——周期过程呈现主战场，锚点行
+            L271 BrowserSidebar 同级插入；仅协作会话渲染、窄屏转底部抽屉，
+            挂载门控在组件内部——快速/任务执行会话返回 null */}
+        <RunPanel />
         {/* v2.7 Task 8：浏览器侧栏（spec §2.1 布局——chat 列右侧兄弟节点；
             chrome 属 renderer，页面内容由主进程按占位区 rect 叠加） */}
         <BrowserSidebar workspaceId={workspace.id} />

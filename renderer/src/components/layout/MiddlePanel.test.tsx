@@ -199,6 +199,9 @@ const trackSession = {
 const chatSession = {
   id: 'sess-chat', workspaceId: 'w1', title: '普通会话', kind: 'chat',
   createdAt: 0, updatedAt: 0, lastMessageAt: null, delegationRole: null, taskId: null,
+  // RunPanel 挂载门控消费 deriveSessionType（members 兜底分支）——真实
+  // SessionSummary 恒带 members，mock 形状对齐防 undefined 崩溃
+  sessionType: 'quick', members: [],
 } as never;
 
 describe('MiddlePanel 跟踪会话直连（spec §12.1）', () => {
@@ -240,6 +243,7 @@ describe('MiddlePanel 任务会话形态分流（2026-11-19）', () => {
     return {
       id, workspaceId: 'ws-1', title: `任务 ${id}`, kind: 'task_execution',
       createdAt: 1, updatedAt: 1, lastSeq: 0, pinnedAt: null, isLeaderView: false,
+      sessionType: null, members: [],
     } as unknown as SessionSummary;
   }
   function mkExecTask(id: string, sessionId: string, routing: TaskRow['routing']): TaskRow {

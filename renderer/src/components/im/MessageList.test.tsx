@@ -712,6 +712,25 @@ describe('MessageList 周期行渲染（C3）', () => {
     expect(screen.getAllByTestId('bubble')).toHaveLength(2);
   });
 
+  // ── C3 T2 泳道降级裁定：周期会话对话流不再内联泳道，过程全进面板 ────────────
+  it('周期会话：过程行/子 agent 行不进对话流（内联泳道降级隐藏）；里程碑行保持顶层', () => {
+    renderCycleScene(
+      [
+        anchorMsg('an-1', 1, ['T-a'], 'open'),
+        makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-a', parentStreamSessionId: 's-pm', body: '子 agent 中间产出' }),
+        makeMsg({ id: 'rc-1', sender: 'system', taskId: 'T-a', body: '【dispatch 回执自动送达】任务链 T-a（第 1 轮）已完成（工具调用 3 次）。' }),
+        makeMsg({ id: 'adj-1', sender: 'system', taskId: 'T-a', body: '【需裁决】任务链 T-a：样式取舍' }),
+      ],
+      [makeDispatchTaskLite('T-a', '实现登录页')],
+    );
+    // 无内联泳道块；过程行不占顶层
+    expect(screen.queryByTestId(/lane-.*/)).not.toBeInTheDocument();
+    expect(screen.queryByText('子 agent 中间产出')).not.toBeInTheDocument();
+    expect(screen.queryByText(/【dispatch 回执自动送达】/)).not.toBeInTheDocument();
+    // 里程碑行（决策记录）保持顶层
+    expect(screen.getByText(/【需裁决】/)).toBeInTheDocument();
+  });
+
   it('旧会话（无周期行）零变化：泳道照旧渲染（P3 行为保持）', () => {
     renderCycleScene(
       [

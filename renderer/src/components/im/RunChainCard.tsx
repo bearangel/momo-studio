@@ -1,0 +1,110 @@
+// renderer/src/components/im/RunChainCard.tsx
+//
+// 运行面板链卡片（C3 T2，spec §8.3）：面板内单链过程呈现——TaskChip（短标题）
+// + phase 徽标（lanePhaseStyle 三源合成）+ 调用数/耗时（lane-status）+ 可选
+// 最新事件一行（链内最新 system/子 agent 摘要，数据从 messages 按 task_id 取）；
+// 点击展开过程事件（LaneBlock body 逻辑迁移复用——MessageBubble 平铺，
+// 对话流内泳道在周期会话已降级隐藏，过程全进面板）。
+import { useState } from 'react';
+import { ChevronDown, ChevronRight, FileDiff, Wrench } from 'lucide-react';
+import type { ImMessage, LaneStatus, TaskRow } from '../../ipc/types';
+import { cn } from '../../lib/cn';
+import { deriveLanePhase, lanePhaseStyle } from '../../lib/task-status';
+import { formatAgoLabel } from './LaneBlock';
+import { TaskChip } from './TaskChip';
+import { MessageBubble } from './MessageBubble';
+
+interface RunChainCardProps {
+  taskId: string;
+  /** task store 簿记行（归档/500 窗口外缺席 → 降级纯 id chip） */
+  task: TaskRow | undefined;
+  /** 链内过程行（LaneBlock body 同口径：链命中且非顶层的行） */
+  messages: ImMessage[];
+  /** lane-status 实时推送值（缺省=历史态推导） */
+  status: LaneStatus | undefined;
+  botNameByUserId: Map<string, string>;
+}
+
+/** 簿记行缺席时的降级 chip：纯 id、无状态色（链已不在看板视野） */
+function FallbackChip({ taskId }: { taskId: string }) {
+  return (
+    <span className="inline-flex items-center rounded bg-surface-3 px-2 py-0.5 font-mono text-xs text-secondary" title={taskId}>
+      {taskId}
+    </span>
+  );
+}
+
+export function RunChainCard({ taskId, task, messages, status, botNameByUserId }: RunChainCardProps) {
+  const [expanded, setExpanded] = useState(false);
+  const phase = deriveLanePhase(task, status);
+  const phaseStyle = lanePhaseStyle(phase);
+  const latest = messages.length > 0 ? messages[messages.length - 1]! : null;
+  return (
+    <div
+      id={`run-chain-card-${taskId}`}
+      data-testid={`run-chain-${taskId}`}
+      className="rounded border border-subtle bg-surface-2"
+    >
+      <div
+        data-testid="run-chain-header"
+        className="flex cursor-pointer items-center gap-2 px-2.5 py-2"
+        onClick={() => setExpanded((v) => !v)}
+        title={expanded ? '折叠链过程' : '展开链过程'}
+      >
+        <button
+          type="button"
+          aria-expanded={expanded}
+          onClick={(e) => {
+            e.stopPropagation();
+            setExpanded((v) => !v);
+          }}
+          title={expanded ? '折叠链过程' : '展开链过程'}
+          data-testid="run-chain-toggle"
+          className="flex shrink-0 cursor-pointer items-center rounded p-0.5 text-secondary hover:bg-surface-active hover:text-primary"
+        >
+          {expanded ? (
+            <ChevronDown size={14} strokeWidth={1.75} aria-hidden />
+          ) : (
+            <ChevronRight size={14} strokeWidth={1.75} aria-hidden />
+          )}
+        </button>
+        {task !== undefined ? <TaskChip task={task} /> : <FallbackChip taskId={taskId} />}
+        <span className={cn('shrink-0', phaseStyle.className)} data-testid="lane-phase">
+          {phaseStyle.label}
+        </span>
+        {status !== undefined && (
+          <span className="ml-auto flex shrink-0 items-center gap-2 text-[11px] text-tertiary" data-testid="lane-counts">
+            <span className="inline-flex items-center gap-0.5" title="工具调用累计">
+              <Wrench size={11} strokeWidth={1.75} aria-hidden />
+              {status.toolCalls}
+            </span>
+            <span className="inline-flex items-center gap-0.5" title="文件变更累计">
+              <FileDiff size={11} strokeWidth={1.75} aria-hidden />
+              {status.fileChanges}
+            </span>
+            <span>{formatAgoLabel(Date.now(), status.updatedAt)}</span>
+          </span>
+        )}
+      </div>
+      {latest !== null && !expanded && (
+        <div
+          data-testid="run-chain-latest"
+          title={latest.body}
+          className="truncate border-t border-subtle px-2.5 py-1 text-xs text-tertiary"
+        >
+          {latest.body}
+        </div>
+      )}
+      {expanded && (
+        <div className="space-y-1 border-t border-subtle px-2.5 py-2" data-testid="run-chain-body">
+          {messages.length === 0 && <div className="text-xs text-tertiary">暂无过程记录</div>}
+          {messages.map((m) => (
+            <div key={m.id} id={`msg-${m.id}`}>
+              <MessageBubble message={m} isSelf={false} senderName={botNameByUserId.get(m.sender)} />
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

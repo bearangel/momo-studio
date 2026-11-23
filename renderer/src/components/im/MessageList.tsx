@@ -130,6 +130,10 @@ export function MessageList() {
    */
   const rows = useMemo<TimelineRow[]>(() => {
     const cycleIndex = buildCycleIndex(messages ?? []);
+    // C3 T2 泳道降级裁定：周期会话（存在合法锚点行）对话流不再内联泳道——
+    // 过程全进 RunPanel；非周期旧会话泳道照旧（spec §10 零迁移裁定）。
+    // 里程碑行不受影响（laneTaskIdOf 对其返回 null，保持顶层）。
+    const cycleSession = [...cycleIndex.values()].some((e) => e.anchor !== null);
     const emittedCycles = new Set<number>();
     const isDispatchChain = (id: string) => dispatchTaskById.has(id);
     /** 链命中且非顶层（按单源口径）→ 归泳道 body；返回链 id，否则 null */
@@ -176,6 +180,7 @@ export function MessageList() {
       }
       const laneId = laneTaskIdOf(m);
       if (laneId !== null) {
+        if (cycleSession) continue;
         if (!emitted.has(laneId)) {
           emitted.add(laneId);
           out.push({
