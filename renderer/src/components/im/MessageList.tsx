@@ -89,9 +89,17 @@ export function MessageList() {
   const [expandedLanes, setExpandedLanes] = useState<ReadonlySet<string>>(() => new Set());
 
   // ── 周期语境派生（组件级单源：rows 构造 / 里程碑 chip 双语境共用）──
-  // 周期会话 = 存在合法锚点行（泳道降级隐藏的判定键，C3 T2 裁定）
   const cycleIndex = useMemo(() => buildCycleIndex(messages ?? []), [messages]);
+  // 周期会话 = 存在合法锚点行（泳道降级隐藏的判定键，C3 T2 裁定）
   const cycleSession = useMemo(() => [...cycleIndex.values()].some((e) => e.anchor !== null), [cycleIndex]);
+  // UX rev2 bg 裁定修订（验收 1-3 实录）：呈现模式 = 有锚点 **或** 消息流存在
+  // dispatch 链活动（taskId 命中簿记行——bg 派发不落锚点但链消息在场）。锚点
+  // 只管周期语义（开窗/闭合/超时），不再独占承担「过程呈现进面板」的判定——
+  // leader 以 dispatch_bg 并行派发是常态用法，泳道横幅 + 面板空不可接受。
+  const panelMode = useMemo(
+    () => cycleSession || (messages ?? []).some((m) => m.taskId !== null && dispatchTaskById.has(m.taskId)),
+    [cycleSession, messages, dispatchTaskById],
+  );
   /** 链 → 所属周期分组号（里程碑 chip「在面板查看」的定位查找表） */
   const chainCycleNoByTask = useMemo(() => {
     const map = new Map<string, number>();
@@ -190,7 +198,7 @@ export function MessageList() {
       }
       const laneId = laneTaskIdOf(m);
       if (laneId !== null) {
-        if (cycleSession) continue;
+        if (panelMode) continue;
         if (!emitted.has(laneId)) {
           emitted.add(laneId);
           out.push({
@@ -210,7 +218,7 @@ export function MessageList() {
         });
     }
     return out;
-  }, [messages, dispatchTaskById, cycleIndex, cycleSession]);
+  }, [messages, dispatchTaskById, cycleIndex, panelMode]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -358,11 +366,11 @@ export function MessageList() {
             {milestoneTask !== undefined && (
               <div
                 className="mb-0.5 flex items-center justify-center gap-1"
-                title={cycleSession ? '在面板查看' : '展开任务泳道'}
+                title={panelMode ? '在面板查看' : '展开任务泳道'}
               >
                 <TaskChip
                   task={milestoneTask}
-                  onClick={cycleSession ? enterPanelChain : enterLane}
+                  onClick={panelMode ? enterPanelChain : enterLane}
                 />
                 <ChevronRight size={11} strokeWidth={1.75} aria-hidden className="text-tertiary" />
               </div>

@@ -13,12 +13,14 @@
 import { useEffect, useMemo, useRef } from 'react';
 import { Activity, Globe, PanelBottomClose, PanelBottomOpen, PanelRightClose, PanelRightOpen } from 'lucide-react';
 import { useSessionStore } from '../../stores/session.store';
+import { useTaskStore } from '../../stores/task.store';
 import { useRightDockStore, type RightDockTab } from '../../stores/right-dock.store';
 import { useBrowserVisibilityStore } from '../../stores/browser-visibility.store';
 import { useDockWidth, DOCK_WIDTH_MIN, dockWidthMax } from '../../lib/use-dock-width';
 import { useNarrowViewport } from '../../lib/use-narrow-viewport';
 import { deriveSessionType } from '../../lib/session-type';
 import { hasOpenCycle } from '../../lib/cycle-rows';
+import { deriveLanePhase } from '../../lib/task-status';
 import { cn } from '../../lib/cn';
 import { IconButton } from '../ui/IconButton';
 import { BrowserSidebar } from '../workspace/BrowserSidebar';
@@ -36,9 +38,22 @@ export function RightDock({ workspaceId }: { workspaceId: string }) {
   const { width, handleDragStart, handleKeyDown } = useDockWidth(workspaceId);
 
   const runAvailable = session !== undefined && deriveSessionType(session) === 'collab';
+  // 运行活跃信号（tab 活跃点 + 自动切 tab 依据）：open 周期（锚点）**或** 本会话
+  // 存在非终态 dispatch 链（UX rev2 bg 裁定修订——bg 派发不落锚点，但派发即
+  // 应有运行反馈；会话归属口径与 RunPanel 兜底组一致：sourceSessionId 缺省
+  // 兜底 executionSessionId）
+  const tasks = useTaskStore((s) => s.tasks);
   const runLive = useMemo(
-    () => runAvailable && messages !== undefined && hasOpenCycle(messages),
-    [runAvailable, messages],
+    () =>
+      (runAvailable && messages !== undefined && hasOpenCycle(messages)) ||
+      tasks.some(
+        (t) =>
+          t.origin === 'dispatch' &&
+          activeSessionId !== null &&
+          (t.sourceSessionId ?? t.executionSessionId) === activeSessionId &&
+          deriveLanePhase(t, undefined) !== 'terminal',
+      ),
+    [runAvailable, messages, tasks, activeSessionId],
   );
 
   // 会话切换自动选 tab（UX rev2 ④ 预览定值：有进行中周期 → 运行，否则浏览器）。

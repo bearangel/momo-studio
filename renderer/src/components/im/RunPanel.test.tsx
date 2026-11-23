@@ -184,6 +184,17 @@ describe('RunPanel 挂载门控', () => {
     expect(header.textContent).not.toContain('T-a');
   });
 
+  it('UX rev2 bg 裁定修订：无锚点 + 本会话 dispatch 链（bg 派发）→ 未分组兜底组直出，「暂无周期」空态退场', () => {
+    Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true });
+    taskState.tasks = [makeTask('T-bg1', 'in_progress', 'PSIS-A：Controller+DT'), makeTask('T-bg2', 'cancelled', 'PSIS-B：application DTO')];
+    setCollabSession([makeMsg({ id: 'u1', sender: 'owner', body: '做检查' })]);
+    render(<RunPanel />);
+    const ungrouped = screen.getByTestId('run-cycle-ungrouped');
+    expect(ungrouped.textContent).toContain('PSIS-A');
+    expect(ungrouped.textContent).toContain('PSIS-B');
+    expect(screen.queryByText('暂无周期')).not.toBeInTheDocument();
+  });
+
   it('快速会话不渲染面板（spec §8.3）', () => {
     sessionState.activeSessionId = 'ses-quick';
     sessionState.sessions = [
@@ -375,14 +386,23 @@ describe('RunPanel 未分组兜底组', () => {
     expect(within(ungrouped).queryByText('B 会话 bg 链')).not.toBeInTheDocument();
   });
 
-  it('非周期会话不设兜底组：无锚点会话保持「暂无周期」空态（spec §10 零迁移）', () => {
+  it('UX rev2 bg 裁定修订：无锚点会话的链进兜底组（原「非周期不设兜底组、暂无周期空态」的 spec §10 零迁移裁定经 1-3 实录推翻）；无链时才空态', () => {
     setCollabSession([
       makeMsg({ id: 'rc-1', sender: 'system', taskId: 'T-old', body: '【dispatch 回执自动送达】任务链 T-old（第 1 轮）已完成（工具调用 3 次）。' }),
     ]);
     taskState.tasks = [makeTask('T-old', 'completed', '旧泳道链')];
     render(<RunPanel />);
-    expect(screen.queryByTestId('run-cycle-ungrouped')).toBeNull();
-    expect(screen.getByText('暂无周期')).toBeInTheDocument();
+    // 无锚点但本会话有 dispatch 链 → 未分组兜底组（终态链照常入组）
+    expect(screen.getByTestId('run-cycle-ungrouped').textContent).toContain('旧泳道链');
+    expect(screen.queryByText('暂无周期')).not.toBeInTheDocument();
+    expect(screen.queryByText('暂无运行链')).not.toBeInTheDocument();
+  });
+
+  it('空态口径：无锚点且无本会话链 → 「暂无运行链」', () => {
+    setCollabSession([makeMsg({ id: 'u1', sender: 'owner', body: 'hello' })]);
+    taskState.tasks = [];
+    render(<RunPanel />);
+    expect(screen.getByText('暂无运行链')).toBeInTheDocument();
   });
 
   it('链级定位（C4）：focusChain → 面板滚动到链卡片并高亮（周期分组内链）', () => {

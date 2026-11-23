@@ -13,7 +13,7 @@ import { useRightDockStore } from '../../stores/right-dock.store';
 import { useRunPanelStore } from '../../stores/run-panel.store';
 import { useBrowserVisibilityStore } from '../../stores/browser-visibility.store';
 
-const { sessionState } = vi.hoisted(() => ({
+const { sessionState, taskState } = vi.hoisted(() => ({
   sessionState: {
     activeSessionId: 'ses-collab' as string | null,
     sessions: [] as Array<{
@@ -26,10 +26,14 @@ const { sessionState } = vi.hoisted(() => ({
     }>,
     messagesBySession: new Map<string, ImMessage[]>(),
   },
+  taskState: { tasks: [] as import('../../ipc/types').TaskRow[] },
 }));
 
 vi.mock('../../stores/session.store', () => ({
   useSessionStore: (selector: (s: typeof sessionState) => unknown) => selector(sessionState),
+}));
+vi.mock('../../stores/task.store', () => ({
+  useTaskStore: (selector: (s: typeof taskState) => unknown) => selector(taskState),
 }));
 vi.mock('../workspace/BrowserSidebar', () => ({
   BrowserSidebar: ({ onReveal }: { onReveal?: () => void }) => (
@@ -52,6 +56,54 @@ vi.mock('../../lib/use-dock-width', () => ({
 }));
 
 import { RightDock } from './RightDock';
+import type { TaskRow } from '../../ipc/types';
+
+/** 最小 dispatch 任务行（bg 兜底/自动切 tab 用例） */
+function minimalDispatchTask(id: string): TaskRow {
+  return {
+    id,
+    workspaceId: 'ws-1',
+    title: 'PSIS 审查',
+    description: '',
+    status: 'in_progress',
+    sourceSessionId: 'ses-collab',
+    sourceMessageId: null,
+    creatorUserId: 'agent:pm',
+    executionSessionId: null,
+    assigneeAgentId: null,
+    targetTeamId: null,
+    targetSessionId: null,
+    recurrenceParentId: null,
+    recurrenceChainRoot: null,
+    priority: 0,
+    scheduledAt: null,
+    recurrenceRule: null,
+    deadlineAt: null,
+    queuePosition: null,
+    runtimeInstanceId: null,
+    estimatedTokens: null,
+    actualTokens: null,
+    toolCallsUsed: 0,
+    errorMessage: null,
+    sourceNodeId: null,
+    createdAt: 0,
+    updatedAt: 0,
+    startedAt: null,
+    completedAt: null,
+    currentRunId: null,
+    submittedAt: null,
+    acceptedAt: null,
+    delegationRole: null,
+    autoAccept: false,
+    groupId: null,
+    pinnedAt: null,
+    archivedAt: null,
+    routing: { mode: 'local' },
+    delegationId: null,
+    origin: 'dispatch',
+    parentTaskId: null,
+  };
+}
 
 function anchorMsg(id: string, cycleNo: number, status: 'open' | 'closed'): ImMessage {
   return {
@@ -97,9 +149,22 @@ function setScene(
 beforeEach(() => {
   useRightDockStore.setState({ activeTab: 'browser', touchedSession: null, collapsed: false });
   useRunPanelStore.setState({ focus: null });
+  taskState.tasks = [];
 });
 
 describe('RightDock Tab 条与会话门控', () => {
+  it('UX rev2 bg 裁定修订：无锚点但有本会话非终态 dispatch 链（bg 派发）→ 自动切运行 tab（派发即有运行反馈）', () => {
+    setScene('collab', []);
+    taskState.tasks = [
+      {
+        ...minimalDispatchTask('T-bg1'),
+        status: 'in_progress',
+        sourceSessionId: 'ses-collab',
+      },
+    ];
+    render(<RightDock workspaceId="ws-1" />);
+    expect(screen.getByTestId('mock-run-panel')).toBeInTheDocument();
+  });
   it('协作会话 + open 周期 → 自动切运行 tab，渲染运行内容', () => {
     setScene('collab', [anchorMsg('an-1', 1, 'open')]);
     render(<RightDock workspaceId="ws-1" />);

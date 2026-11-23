@@ -422,7 +422,7 @@ describe('MessageList 泳道分组', () => {
     render(<MessageList />);
   }
 
-  it('回执行 + 子 agent 行归泳道：默认折叠不占顶层，LaneBlock 在链首行时序位置', () => {
+  it('UX rev2 bg 裁定修订：链活动会话——回执行/子 agent 行不进对话流（泳道退役，呈现进面板）', () => {
     renderLaneScene(
       [
         makeMsg({ id: 'u1', sender: 'owner', body: '帮我委派实现登录页' }),
@@ -432,19 +432,15 @@ describe('MessageList 泳道分组', () => {
       ],
       [makeDispatchTask('T-chain-1', '实现登录页')],
     );
-    // 顶层只剩 2 条用户消息；回执行/子 agent 行不独立渲染
+    // 顶层只剩 2 条用户消息；回执行/子 agent 行不独立渲染（面板链卡承载）
     expect(screen.getAllByTestId('bubble')).toHaveLength(2);
     expect(screen.queryByText(RECEIPT_BODY)).not.toBeInTheDocument();
     expect(screen.queryByText('子 agent 中间产出')).not.toBeInTheDocument();
-    // 泳道块渲染在链首行位置（u1 与 u2 之间），头部含短标题
-    const lane = screen.getByTestId('lane-T-chain-1');
-    expect(lane).toBeInTheDocument();
-    expect(lane.textContent).toContain('实现登录页');
-    // 默认折叠：链内行不渲染
-    expect(screen.queryByTestId('lane-body')).not.toBeInTheDocument();
+    // 对话流内联泳道退役（panelMode 判定与泳道生成同源——LaneBlock 分支保留为防御不可达）
+    expect(screen.queryByTestId(/lane-.*/)).not.toBeInTheDocument();
   });
 
-  it('展开泳道 → 链内行渲染（chevron 交互）', () => {
+  it('UX rev2 bg 裁定修订：链内行展开交互退役（泳道不可达；面板链卡展开另有 RunPanel 套件）', () => {
     renderLaneScene(
       [
         makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-chain-1', parentStreamSessionId: 's-pm', body: '子 agent 中间产出' }),
@@ -452,17 +448,14 @@ describe('MessageList 泳道分组', () => {
       ],
       [makeDispatchTask('T-chain-1', '实现登录页')],
     );
+    // 无泳道可展开：链消息全部不进对话流（进面板）
     expect(screen.queryByText(RECEIPT_BODY)).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTestId('lane-toggle'));
-    expect(screen.getByTestId('lane-body')).toBeInTheDocument();
-    expect(screen.getByText('子 agent 中间产出')).toBeInTheDocument();
-    expect(screen.getByText(RECEIPT_BODY)).toBeInTheDocument();
-    // 链内行锚点在展开态可用
-    expect(document.getElementById('msg-rc-1')).not.toBeNull();
+    expect(screen.queryByTestId('lane-toggle')).not.toBeInTheDocument();
+    expect(screen.queryAllByTestId('bubble')).toHaveLength(0);
   });
 
-  it('里程碑行（需裁决/待验收/任务链中断）保持顶层 + 链入口 chip；点击展开对应泳道', () => {
-    // jsdom 未实现 scrollIntoView——enterLane 的双 rAF 滚动需桩
+  it('UX rev2 bg 裁定修订：里程碑行保持顶层 + 链入口 chip「在面板查看」（focusChain 定位）', () => {
+    // jsdom 未实现 scrollIntoView——enterPanelChain 的滚动需桩
     window.HTMLElement.prototype.scrollIntoView = () => {};
     renderLaneScene(
       [
@@ -475,14 +468,13 @@ describe('MessageList 泳道分组', () => {
     // 两条里程碑均为顶层可见行（不被链吞掉）
     expect(screen.getByText(/【需裁决】/)).toBeInTheDocument();
     expect(screen.getByText(/【待验收】/)).toBeInTheDocument();
-    // 泳道块仍在（链首条过程行位置）
-    expect(screen.getByTestId('lane-T-chain-1')).toBeInTheDocument();
-    // 链入口 chip：TaskChip 渲染两条（两条里程碑各一），点击第一条展开泳道
+    // 子 agent 过程行不进对话流（进面板）
+    expect(screen.queryByText('子 agent 产出')).not.toBeInTheDocument();
+    // 链入口 chip：改「在面板查看」，点击 → focusChain（cycleNo=null 未分组兜底组）
     const chips = screen.getAllByTitle('实现登录页');
     expect(chips.length).toBeGreaterThanOrEqual(2);
     fireEvent.click(chips[0]!);
-    expect(screen.getByTestId('lane-body')).toBeInTheDocument();
-    expect(screen.getByText('子 agent 产出')).toBeInTheDocument();
+    expect(useRunPanelStore.getState().focus).toMatchObject({ targetTaskId: 'T-chain-1', cycleNo: null });
   });
 
   it('无 taskId 系统行 / taskId 未命中 dispatch 链 → 平铺兼容（不归泳道）', () => {
@@ -498,7 +490,7 @@ describe('MessageList 泳道分组', () => {
     expect(screen.queryByTestId(/lane-.*/)).not.toBeInTheDocument();
   });
 
-  it('lane-status 实时值渲染进泳道头部（phase 徽标 + 计数）', () => {
+  it('UX rev2 bg 裁定修订：lane-status 实时值的呈现面在面板链卡（泳道头退役；RunPanel 套件已锁 phase/counts）', () => {
     laneState.laneStatusByTask = new Map<string, LaneStatus>([
       ['T-chain-1', { sessionId: 'sess-room', taskId: 'T-chain-1', toolCalls: 8, fileChanges: 3, phase: 'waiting_human', updatedAt: Date.now() - 5_000 }],
     ]);
@@ -506,9 +498,9 @@ describe('MessageList 泳道分组', () => {
       [makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-chain-1', parentStreamSessionId: 's-pm', body: '子 agent 产出' })],
       [makeDispatchTask('T-chain-1', '实现登录页')],
     );
-    expect(screen.getByTestId('lane-phase').textContent).toBe('等待答复');
-    expect(screen.getByTestId('lane-counts').textContent).toContain('8');
-    expect(screen.getByTestId('lane-counts').textContent).toContain('3');
+    // 对话流零泳道元素；链消息不进对话流
+    expect(screen.queryByTestId(/lane-.*/)).not.toBeInTheDocument();
+    expect(screen.queryByText('子 agent 产出')).not.toBeInTheDocument();
   });
 
   // ── 终审 C2：rows 循环白名单口径统一 ────────────────────────────────────────
@@ -547,12 +539,12 @@ describe('MessageList 泳道分组', () => {
     expect(screen.getByText(/【配额受限自动续跑】/)).toBeInTheDocument();
     expect(screen.getByText(/【需裁决·超时提醒】/)).toBeInTheDocument();
     expect(screen.getByText(/等待队长裁决超时/)).toBeInTheDocument();
-    // 对照组：过程行（回执行）仍归泳道不占顶层；泳道块在首条泳道行位置
+    // 对照组：过程行（回执行）不占顶层（进面板）；泳道退役
     expect(screen.queryByText(RECEIPT_BODY)).not.toBeInTheDocument();
-    expect(screen.getByTestId('lane-T-chain-1')).toBeInTheDocument();
+    expect(screen.queryByTestId(/lane-.*/)).not.toBeInTheDocument();
   });
 
-  it('子 agent 流行经 parentStreamSessionId 维度仍归泳道（口径统一不改变嵌套过滤）', () => {
+  it('UX rev2 bg 裁定修订：子 agent 流行 / 委派事件行均不进对话流（呈现进面板）', () => {
     renderLaneScene(
       [
         makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-chain-1', parentStreamSessionId: 's-pm', body: '子 agent 中间产出' }),
@@ -562,13 +554,13 @@ describe('MessageList 泳道分组', () => {
     );
     expect(screen.queryByText('子 agent 中间产出')).not.toBeInTheDocument();
     expect(screen.queryByText('委派事件行')).not.toBeInTheDocument();
-    expect(screen.getByTestId('lane-T-chain-1')).toBeInTheDocument();
+    expect(screen.queryByTestId(/lane-.*/)).not.toBeInTheDocument();
   });
 
-  // ── 终审 C1：空 task store → 补行落地 → 泳道必现（渲染面）──────────────────
+  // ── 终审 C1 修订（UX rev2 bg 裁定）：空 task store → 补行落地 → 呈现转面板 ──
   // store 层已锁 receiveLaneStatus → ipc.task.get 补行 → 行落 store；此处锁
-  // 「tasks 就位 → 泳道出现 + 过程行折入」的渲染转移。
-  it('空 task store（回执行顶层兼容）→ 补行落地重渲染 → 泳道出现（终审 C1）', () => {
+  // 「tasks 就位 → panelMode 翻转 → 过程行退出对话流」的渲染转移。
+  it('空 task store（回执行顶层兼容）→ 补行落地重渲染 → 过程行退出对话流（进面板）', () => {
     const messages = [
       makeMsg({ id: 'u1', sender: 'owner', body: '帮我委派实现登录页' }),
       makeMsg({ id: 'rc-1', sender: 'system', taskId: 'T-live-1', body: '【dispatch 回执自动送达】任务链 T-live-1（第 1 轮）已完成（工具调用 3 次）。' }),
@@ -577,16 +569,15 @@ describe('MessageList 泳道分组', () => {
     taskState.tasks = [];
     const { rerender } = render(<MessageList />);
 
-    // 补行前：链簿记行缺席 → 回执行按顶层兼容平铺，无泳道
+    // 补行前：链簿记行缺席 → 回执行按顶层兼容平铺
     expect(screen.getByText(/【dispatch 回执自动送达】/)).toBeInTheDocument();
-    expect(screen.queryByTestId(/lane-.*/)).not.toBeInTheDocument();
 
     // 补行落地（lane-status 触发 ipc.task.get → tasks 就位，store 层已锁）
     taskState.tasks = [makeDispatchTask('T-live-1', '实现登录页')];
     rerender(<MessageList />);
 
-    expect(screen.getByTestId('lane-T-live-1')).toBeInTheDocument();
     expect(screen.queryByText(/【dispatch 回执自动送达】/)).not.toBeInTheDocument();
+    expect(screen.getAllByTestId('bubble')).toHaveLength(1);
   });
 });
 
@@ -680,8 +671,25 @@ describe('MessageList 周期行渲染（C3）', () => {
     expect(screen.queryAllByTestId('bubble')).toHaveLength(2);
   });
 
-  it('UX rev2 ①方案 B：闭合周期——锚点行与汇总卡均不渲染', () => {
+  it('UX rev2 bg 裁定修订（验收 1-3 实录）：bg 多链会话（无锚点）→ 泳道隐藏进面板 + 子 agent 过程行不进对话流 + 里程碑 chip「在面板查看」', () => {
+    window.HTMLElement.prototype.scrollIntoView = () => {};
     renderCycleScene(
+      [
+        makeMsg({ id: 'u1', sender: 'owner', body: '做检查' }),
+        makeMsg({ id: 'adj-1', sender: 'system', taskId: 'T-bg1', body: '【需裁决】任务链 T-bg1（第 1 轮）：样式取舍' }),
+        makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-bg1', parentStreamSessionId: 's-pm', body: '审查中' }),
+      ],
+      [makeDispatchTaskLite('T-bg1', 'A 包审查')],
+    );
+    // 泳道降级隐藏（无锚点但有多链——呈现进面板）
+    expect(screen.queryByTestId('lane-T-bg1')).not.toBeInTheDocument();
+    expect(screen.queryByText('审查中')).not.toBeInTheDocument();
+    // 里程碑 chip 改「在面板查看」（focusChain 定位到未分组兜底组）
+    expect(screen.getByTitle('在面板查看')).toBeInTheDocument();
+    expect(screen.queryByTitle('展开任务泳道')).toBeNull();
+  });
+
+  it('UX rev2 ①方案 B：闭合周期——锚点行与汇总卡均不渲染', () => {    renderCycleScene(
       [
         makeMsg({ id: 'u1', sender: 'owner', body: '帮我排期实现' }),
         anchorMsg('an-2', 2, ['T-a'], 'closed'),
@@ -734,7 +742,7 @@ describe('MessageList 周期行渲染（C3）', () => {
     expect(screen.getByText(/【需裁决】/)).toBeInTheDocument();
   });
 
-  it('旧会话（无周期行）零变化：泳道照旧渲染（P3 行为保持）', () => {
+  it('UX rev2 bg 裁定修订：旧会话（无周期行但有多链）——泳道进面板（原 P3「零变化」裁定经验收 1-3 实录推翻）', () => {
     renderCycleScene(
       [
         makeMsg({ id: 'u1', sender: 'owner', body: '帮我委派实现登录页' }),
@@ -742,7 +750,8 @@ describe('MessageList 周期行渲染（C3）', () => {
       ],
       [makeDispatchTaskLite('T-chain-1', '实现登录页')],
     );
-    expect(screen.getByTestId('lane-T-chain-1')).toBeInTheDocument();
+    // 链消息不进对话流；泳道退役（呈现进面板未分组兜底组）
+    expect(screen.queryByTestId(/lane-.*/)).not.toBeInTheDocument();
     expect(screen.getAllByTestId('bubble')).toHaveLength(1);
   });
 
@@ -816,7 +825,7 @@ describe('MessageList 周期行渲染（C3）', () => {
     useRunPanelStore.getState().clearFocus();
   });
 
-  it('非周期会话：里程碑 chip 保持展开泳道原行为（P3，不触发面板定位）', () => {
+  it('UX rev2 bg 裁定修订：无锚点多链会话——chip 同样「在面板查看」（原 P3 展开泳道行为推翻；不写周期定位而落未分组兜底组）', () => {
     window.HTMLElement.prototype.scrollIntoView = () => {};
     useRunPanelStore.setState({ focus: null });
     renderCycleScene(
@@ -826,11 +835,9 @@ describe('MessageList 周期行渲染（C3）', () => {
       ],
       [makeDispatchTaskLite('T-chain-1', '实现登录页')],
     );
-    expect(screen.getByTitle('展开任务泳道')).toBeInTheDocument();
-    // chip 与泳道头 TaskChip 同 title——里程碑 chip 在链首行时序位之前（DOM 首位）
+    expect(screen.getByTitle('在面板查看')).toBeInTheDocument();
     fireEvent.click(screen.getAllByTitle('实现登录页')[0]!);
-    // 泳道展开（原行为）；不写面板定位请求
-    expect(screen.getByTestId('lane-body')).toBeInTheDocument();
-    expect(useRunPanelStore.getState().focus).toBeNull();
+    // 链级定位：目标链 + cycleNo=null（未分组兜底组——无锚点会话的链归属）
+    expect(useRunPanelStore.getState().focus).toMatchObject({ targetTaskId: 'T-chain-1', cycleNo: null });
   });
 });

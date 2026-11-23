@@ -194,13 +194,13 @@ export function RunPanelBody({ sessionId }: { sessionId: string; workspaceId?: s
   }, [cycleIndex]);
 
   /**
-   * 未分组兜底组（C4）：周期会话（存在合法锚点）中未被任何锚点 taskIds
-   * 覆盖的 dispatch 链——C4 起 bg 链不进锚点集（spec §5.1），外加锚点维护
-   * 失败链；此前这些链在周期会话既无泳道也无分组（不可见）。非周期会话
-   * 不设兜底组（泳道留对话流，spec §10 零迁移裁定）。
+   * 未分组兜底组（C4；UX rev2 bg 裁定修订——2026-11-23 验收 1-3 实录）：
+   * 本会话未被任何锚点 taskIds 覆盖的 dispatch 链——C4 起 bg 链不进锚点集
+   * （spec §5.1），外加锚点维护失败链；**无锚点会话同样适用**（原「非周期
+   * 会话不设兜底组、泳道留对话流」的 spec §10 零迁移裁定经实测推翻——
+   * leader 以 dispatch_bg 并行派发是常态，泳道横幅 + 面板空不可接受）。
    */
   const ungroupedTaskIds = useMemo(() => {
-    if (groups.length === 0) return [];
     const covered = new Set<string>();
     for (const g of groups) {
       for (const id of g.taskIds) covered.add(id);
@@ -315,11 +315,11 @@ export function RunPanelBody({ sessionId }: { sessionId: string; workspaceId?: s
         </span>
       </div>
       <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2" data-testid="run-panel-body">
-        {groups.length === 0 ? (
+        {groups.length === 0 && ungroupedTaskIds.length === 0 ? (
           <EmptyState
             icon={Activity}
-            title="暂无周期"
-            description="队长派发后此处实时展示各链运行状态"
+            title="暂无运行链"
+            description="派发后此处实时展示各链运行状态"
           />
         ) : (
           <>
