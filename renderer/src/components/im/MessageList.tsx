@@ -13,6 +13,7 @@ import { useSessionStore } from '../../stores/session.store';
 import { useStreamStore } from '../../stores/stream.store';
 import { useTaskStore } from '../../stores/task.store';
 import { useLaneStore } from '../../stores/lane.store';
+import { useRunPanelStore } from '../../stores/run-panel.store';
 import { useBotNameMap } from '../../lib/useBotNames';
 import { MessageBubble } from './MessageBubble';
 import { LaneBlock } from './LaneBlock';
@@ -96,6 +97,21 @@ export function MessageList() {
   const laneStatusByTask = useLaneStore((s) => s.laneStatusByTask);
   const [expandedLanes, setExpandedLanes] = useState<ReadonlySet<string>>(() => new Set());
 
+  // ── 周期语境派生（组件级单源：rows 构造 / 里程碑 chip 双语境共用）──
+  // 周期会话 = 存在合法锚点行（泳道降级隐藏的判定键，C3 T2 裁定）
+  const cycleIndex = useMemo(() => buildCycleIndex(messages ?? []), [messages]);
+  const cycleSession = useMemo(() => [...cycleIndex.values()].some((e) => e.anchor !== null), [cycleIndex]);
+  /** 链 → 所属周期分组号（里程碑 chip「在面板查看」的定位查找表） */
+  const chainCycleNoByTask = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const [cycleNo, entry] of cycleIndex) {
+      if (entry.anchorBody === null) continue;
+      for (const id of entry.anchorBody.taskIds) map.set(id, cycleNo);
+    }
+    return map;
+  }, [cycleIndex]);
+  const focusChain = useRunPanelStore((s) => s.focusChain);
+
   const toggleLane = (taskId: string) => {
     setExpandedLanes((prev) => {
       const next = new Set(prev);
@@ -118,6 +134,15 @@ export function MessageList() {
   };
 
   /**
+   * 里程碑链入口 chip（周期会话语境，C4）：对话流无内联泳道（降级隐藏），
+   * 「展开泳道」是死交互——改「在面板查看」语义：focusChain 定位面板对应
+   * 链卡片（链不在任何锚点下 → 未分组兜底组，cycleNo=null）。
+   */
+  const enterPanelChain = (taskId: string) => {
+    focusChain(taskId, chainCycleNoByTask.get(taskId) ?? null);
+  };
+
+  /**
    * 顶层时间线行构造（单次线性扫描）。泳道归属口径 = isTopLevelMessage 单源
    * （终审 C2 消除双口径）：链命中且按顶层口径非顶层的行才归泳道——
    *   - 归泳道：过程行（【dispatch 回执自动送达】前缀）、子 agent 流行
@@ -134,11 +159,9 @@ export function MessageList() {
    *     兼容不回填）
    */
   const rows = useMemo<TimelineRow[]>(() => {
-    const cycleIndex = buildCycleIndex(messages ?? []);
     // C3 T2 泳道降级裁定：周期会话（存在合法锚点行）对话流不再内联泳道——
     // 过程全进 RunPanel；非周期旧会话泳道照旧（spec §10 零迁移裁定）。
     // 里程碑行不受影响（laneTaskIdOf 对其返回 null，保持顶层）。
-    const cycleSession = [...cycleIndex.values()].some((e) => e.anchor !== null);
     const emittedCycles = new Set<number>();
     const isDispatchChain = (id: string) => dispatchTaskById.has(id);
     /** 链命中且非顶层（按单源口径）→ 归泳道 body；返回链 id，否则 null */
@@ -209,7 +232,7 @@ export function MessageList() {
         });
     }
     return out;
-  }, [messages, dispatchTaskById]);
+  }, [messages, dispatchTaskById, cycleIndex, cycleSession]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -372,10 +395,18 @@ export function MessageList() {
             : undefined;
         return (
           <div key={message.id} id={`msg-${message.id}`}>
-            {/* 里程碑行链入口（P3 spec §6.2）：chip 点击展开对应泳道并滚动到位 */}
+            {/* 里程碑行链入口（P3 spec §6.2）：chip 点击展开对应泳道并滚动到位。
+                周期会话（C4）改「在面板查看」——对话流无内联泳道，focusChain
+                定位面板链卡片；非周期会话保持展开泳道原行为 */}
             {milestoneTask !== undefined && (
-              <div className="mb-0.5 flex items-center justify-center gap-1" title="展开任务泳道">
-                <TaskChip task={milestoneTask} onClick={enterLane} />
+              <div
+                className="mb-0.5 flex items-center justify-center gap-1"
+                title={cycleSession ? '在面板查看' : '展开任务泳道'}
+              >
+                <TaskChip
+                  task={milestoneTask}
+                  onClick={cycleSession ? enterPanelChain : enterLane}
+                />
                 <ChevronRight size={11} strokeWidth={1.75} aria-hidden className="text-tertiary" />
               </div>
             )}

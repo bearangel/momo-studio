@@ -6,6 +6,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import type { ImMessage, LaneStatus, TaskRow } from '../../ipc/types';
+import { useRunPanelStore } from '../../stores/run-panel.store';
 
 // vi.hoisted 保证 store 状态在 vi.mock 工厂注册前完成初始化（工厂内只定义函数，
 // 实际 state 访问延迟到 render 期，但 hoisted 可规避 TS「used before declaration」告警）。
@@ -768,5 +769,66 @@ describe('MessageList 周期行渲染（C3）', () => {
     expect(deliveredOf('u1')).toBe('1');
     expect(deliveredOf('a1')).toBeNull();
     expect(deliveredOf('u2')).toBeNull();
+  });
+
+  // ── C4 里程碑 chip 双语境：周期会话「在面板查看」/ 非周期保持展开泳道 ────────
+  it('周期会话：里程碑 chip 改「在面板查看」——点击 → focusChain 链级定位（周期分组号）', () => {
+    window.HTMLElement.prototype.scrollIntoView = () => {};
+    useRunPanelStore.setState({ collapsed: true, focus: null });
+    renderCycleScene(
+      [
+        anchorMsg('an-1', 1, ['T-a'], 'open'),
+        makeMsg({ id: 'adj-1', sender: 'system', taskId: 'T-a', body: '【需裁决】任务链 T-a（第 1 轮）：样式取舍' }),
+      ],
+      [makeDispatchTaskLite('T-a', '实现登录页')],
+    );
+    // 提示语切换：不再声称展开（周期会话无内联泳道——死交互修复）
+    expect(screen.getByTitle('在面板查看')).toBeInTheDocument();
+    expect(screen.queryByTitle('展开任务泳道')).toBeNull();
+    fireEvent.click(screen.getByTitle('实现登录页'));
+    // 链级定位请求：目标链 + 所属周期分组 + 强制展开面板
+    expect(useRunPanelStore.getState().focus).toEqual({
+      cycleNo: 1,
+      targetTaskId: 'T-a',
+      seq: expect.any(Number),
+    });
+    expect(useRunPanelStore.getState().collapsed).toBe(false);
+    useRunPanelStore.getState().clearFocus();
+  });
+
+  it('周期会话：链不在任何锚点下（bg 链里程碑）→ focusChain 落未分组兜底组（cycleNo=null）', () => {
+    renderCycleScene(
+      [
+        anchorMsg('an-1', 1, ['T-a'], 'open'),
+        makeMsg({ id: 'adj-bg', sender: 'system', taskId: 'T-bg', body: '【需裁决】任务链 T-bg：后台链裁决' }),
+      ],
+      [makeDispatchTaskLite('T-a', '实现登录页'), makeDispatchTaskLite('T-bg', '后台链')],
+    );
+    fireEvent.click(screen.getByTitle('后台链'));
+    expect(useRunPanelStore.getState().focus).toEqual({
+      cycleNo: null,
+      targetTaskId: 'T-bg',
+      seq: expect.any(Number),
+    });
+    useRunPanelStore.getState().clearFocus();
+  });
+
+  it('非周期会话：里程碑 chip 保持展开泳道原行为（P3，不触发面板定位）', () => {
+    window.HTMLElement.prototype.scrollIntoView = () => {};
+    useRunPanelStore.setState({ collapsed: true, focus: null });
+    renderCycleScene(
+      [
+        makeMsg({ id: 'adj-1', sender: 'system', taskId: 'T-chain-1', body: '【需裁决】任务链 T-chain-1（第 1 轮）：样式取舍' }),
+        makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-chain-1', parentStreamSessionId: 's-pm', body: '子 agent 产出' }),
+      ],
+      [makeDispatchTaskLite('T-chain-1', '实现登录页')],
+    );
+    expect(screen.getByTitle('展开任务泳道')).toBeInTheDocument();
+    // chip 与泳道头 TaskChip 同 title——里程碑 chip 在链首行时序位之前（DOM 首位）
+    fireEvent.click(screen.getAllByTitle('实现登录页')[0]!);
+    // 泳道展开（原行为）；不写面板定位请求
+    expect(screen.getByTestId('lane-body')).toBeInTheDocument();
+    expect(useRunPanelStore.getState().focus).toBeNull();
+    expect(useRunPanelStore.getState().collapsed).toBe(true);
   });
 });

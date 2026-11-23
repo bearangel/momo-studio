@@ -3,8 +3,9 @@
 // 周期汇总卡契约（C3 T1，spec §8.4）：verdicts 逐链三色行（accepted 绿 /
 // rejected 红 / escalated 紫 + note）、变体徽章（normal 绿勾 / 其余 warn）、
 // questionBundleRef 提示行、conclusion；锚点头合并形态（锚点头 + 汇总体）。
-import { describe, it, expect, beforeEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+// C4 affordance：合并形态锚点头「在面板查看」接 focusCycle 真交互（点击/键盘）。
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { render, screen, fireEvent } from '@testing-library/react';
 import type { TaskRow } from '../../ipc/types';
 import { useRunPanelStore } from '../../stores/run-panel.store';
 import { CycleSummaryCard } from './CycleSummaryCard';
@@ -155,5 +156,41 @@ describe('CycleSummaryCard 锚点合并形态', () => {
     // 汇总体同卡在场（verdict 行 + 结论）
     expect(screen.getByTestId('verdict-T-a')).toBeInTheDocument();
     expect(screen.getByTestId('cycle-conclusion')).toBeInTheDocument();
+  });
+
+  it('合并形态锚点头「在面板查看」= 真交互（C4）：点击 → focusCycle(周期号)（scrollIntoView 桩）', () => {
+    window.HTMLElement.prototype.scrollIntoView = () => {};
+    useRunPanelStore.setState({ collapsed: true, focus: null });
+    render(
+      <CycleSummaryCard
+        summary={makeSummary({ cycleNo: 5 })}
+        anchorBody={{ cycleNo: 5, taskIds: ['T-a'], status: 'closed' }}
+        {...emptyMaps}
+      />,
+    );
+    fireEvent.click(screen.getByText(/周期 #5 · 已闭合/));
+    const st = useRunPanelStore.getState();
+    expect(st.focus?.cycleNo).toBe(5);
+    expect(st.focus?.targetTaskId).toBeNull();
+    expect(st.collapsed).toBe(false);
+    // 键盘路径（Enter）同款定位
+    useRunPanelStore.getState().clearFocus();
+    fireEvent.keyDown(screen.getByText(/周期 #5 · 已闭合/), { key: 'Enter' });
+    expect(useRunPanelStore.getState().focus?.cycleNo).toBe(5);
+  });
+
+  it('独立形态（anchorBody 缺省）：卡内无锚点头，点击汇总体不触发面板定位', () => {
+    const focusSpy = vi.fn();
+    const unsub = useRunPanelStore.subscribe((s) => {
+      if (s.focus !== null) focusSpy(s.focus);
+    });
+    try {
+      render(<CycleSummaryCard summary={makeSummary({ cycleNo: 9 })} {...emptyMaps} />);
+      fireEvent.click(screen.getByTestId('cycle-conclusion'));
+      expect(focusSpy).not.toHaveBeenCalled();
+      expect(useRunPanelStore.getState().focus).toBeNull();
+    } finally {
+      unsub();
+    }
   });
 });

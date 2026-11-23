@@ -4,12 +4,14 @@
 // 同级插入的右侧可折叠面板（默认协作会话展开、快速/任务执行会话不渲染）。
 //   - 结构：顶部 = 进行中周期分组（锚点行数据链卡片），下方 = 历史周期折叠
 //     组（锚点 closed 驱动、汇总变体富化——锚点闭合是终态权威信号，缺卡
-//     降级「已闭合」标题，C2 fail-soft 纪律）
+//     降级「已闭合」标题，C2 fail-soft 纪律），末尾 = 「未分组」兜底组
+//     （C4：周期会话中未被任何锚点 taskIds 覆盖的 dispatch 链——bg 链 /
+//     锚点维护失败链，此前既无泳道也无分组不可见；空则不渲染，链卡同款实时）
 //   - 链卡片：RunChainCard（TaskChip + phase 徽标 + 调用数/耗时 + 最新事件
 //     一行 + 展开过程事件）；数据源 = lane-status 通道 + 周期锚点 payload +
 //     task store（live 补行 C1 已建）
-//   - 锚点联动：run-panel.store 桥 focusCycle → 展开面板 + 滚动到周期分组 +
-//     1.6s 淡出高亮（run-cycle-hl）
+//   - 锚点联动：run-panel.store 桥 focusCycle/focusChain → 展开面板 + 滚动
+//     到周期分组或链卡片 + 1.6s 淡出高亮（run-cycle-hl）
 //   - 「只看运行中」过滤：面板头右侧 Switch（开 → 仅非终态链卡、空组隐藏）
 //   - 窄屏 <1100px：面板转底部抽屉（resize 监听——最小面，先例
 //     browser-sidebar-rect.store useSafeArea；无容器查询依赖）
@@ -39,6 +41,9 @@ const DOCK_WIDTH_CLASS = 'w-[300px]';
 
 /** 联动高亮淡出时长（ms）——锚点点击 → 周期分组高亮 1.6s 淡出 */
 const HL_FADE_MS = 1600;
+
+/** 未分组兜底组 DOM id（链级定位 cycleNo=null 时的滚动目标） */
+const UNGROUPED_SECTION_ID = 'run-cycle-ungrouped';
 
 function RunPanelHlStyle() {
   return (
@@ -94,6 +99,8 @@ interface CycleGroupProps {
   laneStatusByTask: Map<string, LaneStatus>;
   runningOnly: boolean;
   botNameByUserId: Map<string, string>;
+  /** 未分组兜底组形态：组标题「未分组」、无进行中徽章、恒展开（id=UNGROUPED_SECTION_ID） */
+  ungrouped?: boolean;
 }
 
 function CycleGroup({
@@ -106,6 +113,7 @@ function CycleGroup({
   laneStatusByTask,
   runningOnly,
   botNameByUserId,
+  ungrouped = false,
 }: CycleGroupProps) {
   const visibleChains = group.taskIds.filter((taskId) => {
     if (!runningOnly) return true;
@@ -114,8 +122,9 @@ function CycleGroup({
   if (runningOnly && visibleChains.length === 0) return null;
   return (
     <section
-      id={`run-cycle-${group.cycleNo}`}
-      data-testid={`run-cycle-${group.cycleNo}`}
+      id={ungrouped ? UNGROUPED_SECTION_ID : `run-cycle-${group.cycleNo}`}
+      data-testid={ungrouped ? UNGROUPED_SECTION_ID : `run-cycle-${group.cycleNo}`}
+      title={ungrouped ? '不在任何周期锚点下的链（后台派发 / 锚点维护失败）' : undefined}
       className="rounded border border-subtle"
     >
       {collapsible ? (
@@ -136,10 +145,16 @@ function CycleGroup({
         </button>
       ) : (
         <div className="flex items-center gap-1.5 px-2 py-1.5 text-xs">
-          <span className="font-medium text-primary">周期 #{group.cycleNo}</span>
-          <span className="inline-flex h-5 items-center rounded bg-surface-active px-2 text-xs font-medium text-accent-600 dark:text-accent-300">
-            进行中
-          </span>
+          {ungrouped ? (
+            <span className="font-medium text-primary">未分组</span>
+          ) : (
+            <>
+              <span className="font-medium text-primary">周期 #{group.cycleNo}</span>
+              <span className="inline-flex h-5 items-center rounded bg-surface-active px-2 text-xs font-medium text-accent-600 dark:text-accent-300">
+                进行中
+              </span>
+            </>
+          )}
           <span className="ml-auto text-tertiary">{group.taskIds.length} 链</span>
         </div>
       )}
@@ -192,6 +207,21 @@ function RunPanelBody({ sessionId }: { sessionId: string }) {
     return list;
   }, [cycleIndex]);
 
+  /**
+   * 未分组兜底组（C4）：周期会话（存在合法锚点）中未被任何锚点 taskIds
+   * 覆盖的 dispatch 链——C4 起 bg 链不进锚点集（spec §5.1），外加锚点维护
+   * 失败链；此前这些链在周期会话既无泳道也无分组（不可见）。非周期会话
+   * 不设兜底组（泳道留对话流，spec §10 零迁移裁定）。
+   */
+  const ungroupedTaskIds = useMemo(() => {
+    if (groups.length === 0) return [];
+    const covered = new Set<string>();
+    for (const g of groups) {
+      for (const id of g.taskIds) covered.add(id);
+    }
+    return tasks.filter((t) => t.origin === 'dispatch' && !covered.has(t.id)).map((t) => t.id);
+  }, [groups, tasks]);
+
   const tasksById = useMemo(() => {
     const map = new Map<string, TaskRow>();
     for (const t of tasks) map.set(t.id, t);
@@ -199,22 +229,23 @@ function RunPanelBody({ sessionId }: { sessionId: string }) {
   }, [tasks]);
 
   /**
-   * 链内过程行收集（LaneBlock body 同口径单源）：taskId 命中周期链集合且
-   * 按顶层口径非顶层的行归链卡 body（里程碑保持顶层不折入）。周期链集合 =
-   * 锚点 taskIds（面板分组口径）；非周期链（锚点维护失败等边缘）不进面板。
+   * 链内过程行收集（LaneBlock body 同口径单源）：taskId 命中面板链集合
+   * （周期锚点链 ∪ 未分组兜底链）且按顶层口径非顶层的行归链卡 body（里程
+   * 碑保持顶层不折入）。
    */
   const chainRowsByTask = useMemo(() => {
-    const cycleChains = new Set<string>();
+    const panelChains = new Set<string>();
     for (const g of groups) {
-      for (const id of g.taskIds) cycleChains.add(id);
+      for (const id of g.taskIds) panelChains.add(id);
     }
-    const isCycleChain = (id: string) => cycleChains.has(id);
+    for (const id of ungroupedTaskIds) panelChains.add(id);
+    const isPanelChain = (id: string) => panelChains.has(id);
     const out = new Map<string, ImMessage[]>();
     for (const m of messages ?? []) {
       if (
         m.taskId !== null &&
-        isCycleChain(m.taskId) &&
-        !isTopLevelMessage(m, isCycleChain) &&
+        isPanelChain(m.taskId) &&
+        !isTopLevelMessage(m, isPanelChain) &&
         !isLaneMilestoneRow(m)
       ) {
         const list = out.get(m.taskId);
@@ -223,21 +254,33 @@ function RunPanelBody({ sessionId }: { sessionId: string }) {
       }
     }
     return out;
-  }, [messages, groups]);
+  }, [messages, groups, ungroupedTaskIds]);
 
   const openGroup = groups.find((g) => g.open) ?? null;
   const historyGroups = groups.filter((g) => !g.open);
 
-  // 锚点联动：focus → 展开目标历史组 + 双 rAF 后滚动 + 1.6s 淡出高亮 + 清请求
+  // 锚点/链级联动：focus → 展开目标历史组 + 双 rAF 后滚动（链级=链卡片，
+  // 组级=周期分组条；cycleNo null = 未分组兜底组）+ 1.6s 淡出高亮 + 清请求
   useEffect(() => {
     if (focus === null) return;
-    setExpandedHistory((prev) => (prev.has(focus.cycleNo) ? prev : new Set(prev).add(focus.cycleNo)));
+    const focusCycleNo = focus.cycleNo;
+    if (focusCycleNo !== null) {
+      setExpandedHistory((prev) => (prev.has(focusCycleNo) ? prev : new Set(prev).add(focusCycleNo)));
+    }
     let cancelled = false;
-    const targetCycleNo = focus.cycleNo;
+    const target = focus;
     requestAnimationFrame(() =>
       requestAnimationFrame(() => {
         if (cancelled) return;
-        const el = document.getElementById(`run-cycle-${targetCycleNo}`);
+        const sectionEl =
+          target.cycleNo !== null
+            ? document.getElementById(`run-cycle-${target.cycleNo}`)
+            : document.getElementById(UNGROUPED_SECTION_ID);
+        // 链级定位优先链卡片（链卡不在 DOM 时回退分组条——链已归档等边缘）
+        const el =
+          target.targetTaskId !== null
+            ? (document.getElementById(`run-chain-card-${target.targetTaskId}`) ?? sectionEl)
+            : sectionEl;
         if (el === null) return;
         el.scrollIntoView({ behavior: 'smooth', block: 'start' });
         el.classList.add('run-cycle-hl');
@@ -349,6 +392,17 @@ function RunPanelBody({ sessionId }: { sessionId: string }) {
                   {...sharedGroupProps}
                 />
               ))}
+            {/* 未分组兜底组（C4）：置于历史组后；空不渲染；恒展开（兜底可见性优先） */}
+            {ungroupedTaskIds.length > 0 && (
+              <CycleGroup
+                group={{ cycleNo: -1, open: false, taskIds: ungroupedTaskIds, variantLabel: null }}
+                ungrouped
+                collapsible={false}
+                expanded
+                onToggle={() => {}}
+                {...sharedGroupProps}
+              />
+            )}
           </>
         )}
       </div>

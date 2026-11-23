@@ -6,6 +6,27 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 对话周期模型 C4（收官：退役清理 + 呈现遗留收口 + 基线清偿）
+
+依据 spec `docs/specs/2026-11-22-conversation-cycle-model-design.md` §9（机器退役清单——Ruling：退役=语境条件化而非删除，周期语境跳过、bg/无周期语境保留），实施计划 `.superpowers/sdd/2026-11-22-cycle-model-c4/`（两任务）；承接 C3 评审遗留（未分组链兜底组 / 合并卡 affordance / 里程碑 chip 死交互）与 C3-T4 场景锁。
+
+### 对话周期模型 C4
+- **待验收/回执系统行周期语境退役**（d37fc8b7，spec §9）：`deliverAcceptanceToPm` open 周期跳过独立投递与唤醒（聚合轮统一验收）；`deliverChainResult` 入口按「open ∧ 链在锚点集 ∧ 非 followup 轮」跳过（settle 已走 tool_result 回注）——三条细化裁定落地：①**bg 逃生口**（线协议 `DispatchContent.bg?` 加法字段——buildDispatchMessage/parseDispatchEvent/dispatchOnce opts/executeDispatchBg `bg:true`；routeDispatch 锚点块 `content.bg !== true` 才开窗/追加/通知，bg 链从此不进锚点集=天然放行，spec §5.1「dispatch_bg 不进周期屏障」本义）；②**followup 轮豁免**（v2.9 followup 异步语义下回执投递是队长获知追问答案的唯一路径——`isFollowupRound` 标记进门条件，B4(ii) 补投走快照副本不污染注册表活句柄）；③锚点集从此只含屏障链（bg 链不再阻塞守卫闭合、不入汇总面）。退役锁 `electron/tests/agent/cycle-delivery-retirement.test.ts` 四向（周期链零回执零唤醒 / bg 链恰一条回执恰一次唤醒且不进锚点集 / followup 豁免 / acceptance 周期内零【待验收】）+ orchestration-e2e 4/4 复跑绿；存量 acceptance-routing/adjudication-roundtrip 两测闭合锚点复位（锁无周期语境保留路径——生产形态即周期收口后迟到提交）
+- **typecheck 基线清偿（6 错 → 0）**（d37fc8b7）：lifecycle-runs-human.test.ts TS2532×5（`[0]!` 纯类型断言）+ human-timeout-sweeper.test.ts TS2345×1（handler 补 `return false`——与 undefined 同判 false，运行时语义零变化）+ InputToolbar.test endCycle mock 形状对齐真实 `CycleEndResult`；断言零变化，根 typecheck 基线=0
+- **呈现遗留收口三件**（本 commit）：①**RunPanel 未分组链兜底组**——周期会话中未被任何锚点 taskIds 覆盖的 dispatch 链（bg 链/锚点维护失败链，此前既无泳道也无分组不可见）→「未分组」组置于历史组后（空不渲染、恒展开、链卡同款 lane-status 实时；非周期会话不设兜底组——泳道留对话流，spec §10 零迁移）；②**合并卡 affordance**——CycleSummaryCard 合并形态锚点头「在面板查看」接真交互（focusCycle 定位，点击/键盘与 CycleAnchorRow 同款）；③**里程碑 chip 双语境**——周期会话内里程碑行 chip 改「在面板查看」（对话流无内联泳道，「展开泳道」是死交互）——联动桥最小面扩展：`RunPanelFocus` 加 `targetTaskId`（链级定位）+ `cycleNo` 可 null（未分组组），新动作 `focusChain(taskId, cycleNo)`，`focusCycle` 签名零变化；RunPanel effect 链级优先滚动到链卡片（不在 DOM 回退分组条）；非周期会话保持展开泳道原行为
+- **C3-T4 全链场景锁**：`renderer/src/components/im/CycleScenario.test.tsx` 组件级串测（不要求真 electron）——同一份数据相位（锚点开 → 中途输入 → 锚点原行改写闭合 + 汇总行 + 徽标聚合翻转）驱动四呈现面：MessageList（锚点行/泳道降级/送达标记/合并卡）、RunPanel（链卡实时/未分组兜底/历史分组变体富化）、InputToolbar（结束周期按钮=输入锁）、RoomList（运行中徽标翻转）；store mock 收窄到进程边界、联动桥真实实现；配套单测：兜底组三向（有/空不渲染/非周期不设）+ 链级定位（分组内链高亮/历史组先展开后定位/未命中回退）+ 合并卡可点（focus 断言 + 键盘路径 + 独立形态不触发）+ chip 双语境三向 + focusChain 桥契约五向
+- 依据 spec §9（退役①②③④全覆盖——徽标③ C3-T3 已落、查重④随退役语义自然达成）+ §8（呈现遗留）+ §11 回归锁 7/8/9
+
+## [未发布] — 对话周期模型 C3（呈现层：运行面板 / 锚点行 / 输入区 / 徽标）
+
+依据 spec `docs/specs/2026-11-22-conversation-cycle-model-design.md` §8（呈现层「UI 方案 1」）+ §8.5（输入区周期语义）+ §9 徽标行，实施计划 `.superpowers/sdd/2026-11-22-cycle-model-c3/`（三任务 + T4 场景锁并入 C4）。
+
+### 对话周期模型 C3
+- **周期行解析层 + 锚点行/汇总卡**（aac9e370，spec §8.2/§8.4）：`cycle-rows.ts` 防御性解析（坏形状 → null 宁降级不造假，对齐主进程写入端契约）+ `buildCycleIndex` 同号配对单次扫描；锚点行单行卡（Badge 周期 #N · 进行中/已闭合 + 链群迷你点三源合成 + 在面板查看入口）；汇总卡（变体徽章 normal 绿勾/其余 warn 副标题 ×4 + verdicts 逐链三色行 accepted/rejected/escalated + questionBundleRef 提示行 + conclusion）；闭合周期合并呈现一张卡（锚点头 + 汇总体，渲染层合并不改数据两行）；孤儿汇总行独立降级渲染；坏载荷按普通 system 行平铺不吞可见性；`locate-message` 周期行显式顶层分支（taskId 恒 null 不进泳道——防口径演化误收）
+- **运行面板 Dock**（af457e38，spec §8.3）：MiddlePanel BrowserSidebar 同级右侧可折叠面板（仅协作会话渲染）；顶部进行中周期分组（锚点链卡片）+ 历史周期折叠组（锚点 closed 驱动、汇总变体富化、缺卡降级「已闭合」——锚点闭合是终态权威信号）；RunChainCard（TaskChip + phase 徽标三源合成 + 调用数/文件变更/相对时间 lane-status + 最新事件一行 + 展开过程事件——LaneBlock body 逻辑迁移）；锚点联动 = `run-panel.store` zustand 桥（focusCycle 强制展开 + 双 rAF 滚动 + 1.6s 淡出高亮 + clearFocus 防重复消费，seq 递增同号重触发）；「只看运行中」过滤（空组隐藏）；窄屏 <1100px 底部抽屉（resize 监听，无容器查询依赖）；**泳道降级裁定**：周期会话（存在合法锚点行）对话流不再内联泳道（对话=决策记录、面板=过程记录，spec §8.1），非周期旧会话泳道照旧（§10 零迁移）
+- **输入区周期语义 + 徽标修正**（fbbc1e6c，spec §8.5 + §9 徽标行）：周期进行中输入提示「发送=立即送达队长（不打断周期）」+「结束周期」按钮常显（二次确认——破坏性操作红色系）；open 周期内用户消息带「已送达队长 · 周期进行中」标记（闭合后随锚点改写自动消失）；会话徽标规则修正：进行中周期 →「运行中」（success，优先）＞ dispatch submitted →「验收中」（中性——队长职责周期内态不占用户待办）＞ origin=user submitted →「待验收」不变（spec §11 回归锁 8）
+- 依据 spec §8 全节 + §11 回归锁 7/8；C3-T4 全链场景锁随 C4 收官补齐（见 C4 条目）
+
 ## [未发布] — 对话周期模型 C2（收尾层：回合守卫 / 汇总卡 / 问题包 / 恢复原语）
 
 依据 spec `docs/specs/2026-11-22-conversation-cycle-model-design.md` §6（周期收尾规则——核心不变量）+ §7（守卫 3 次拦截行），实施计划 `.superpowers/sdd/2026-11-22-cycle-model-c2/`（五任务）；承接 C1 终审两 Important（I-1 注入中断后无恢复等待手段 → wait_chains；I2 回落派发吃防抖延迟 → 死流探活）。呈现层聚合归 C3，退役清单位 C4。

@@ -8,9 +8,12 @@
 //   - conclusion 总结论原文
 // 合并形态（锚点行 + 紧随汇总行）：anchorBody 在场时卡内先渲染锚点头
 // （CycleAnchorHeader 复用——周期号 + 已闭合徽章 + 链群迷你点），数据两行保留。
+// C4 affordance 修复：合并形态锚点头「在面板查看」接真交互（focusCycle 定位
+// 面板对应周期分组——与 CycleAnchorRow 独立形态同款点击/键盘语义）。
 import { ArrowUp, BellRing, Check, TriangleAlert, X } from 'lucide-react';
 import type { LaneStatus, TaskRow } from '../../ipc/types';
 import type { CycleAnchorBody, CycleSummaryBody, CycleVerdictOutcome } from '../../lib/cycle-rows';
+import { useRunPanelStore } from '../../stores/run-panel.store';
 import { CycleAnchorHeader } from './CycleAnchorRow';
 
 /** 变体副语义（与主进程 buildConclusion 文案同源取短label） */
@@ -50,12 +53,22 @@ interface CycleSummaryCardProps {
 }
 
 export function CycleSummaryCard({ summary, anchorBody, tasksById, laneStatusByTask }: CycleSummaryCardProps) {
+  const focusCycle = useRunPanelStore((s) => s.focusCycle);
   const warn = summary.variant !== 'normal';
   const escalatedCount = summary.verdicts.filter((v) => v.outcome === 'escalated').length;
   return (
     <div className="my-2 rounded border border-subtle bg-surface-2" data-testid="cycle-summary-card">
       {anchorBody !== null && anchorBody !== undefined && (
-        <div className="border-b border-subtle px-2.5 py-2">
+        <div
+          role="button"
+          tabIndex={0}
+          title="在运行面板中查看本周期"
+          onClick={() => focusCycle(anchorBody.cycleNo)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') focusCycle(anchorBody.cycleNo);
+          }}
+          className="cursor-pointer border-b border-subtle px-2.5 py-2 transition-colors hover:bg-surface-3"
+        >
           <CycleAnchorHeader anchorBody={anchorBody} tasksById={tasksById} laneStatusByTask={laneStatusByTask} />
         </div>
       )}

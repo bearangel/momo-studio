@@ -6,7 +6,7 @@
 // 窄屏底部抽屉、快速会话隐藏。
 // MessageBubble 桩化（链卡展开体另有 LaneBlock 套件锁同构路径）。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, act } from '@testing-library/react';
+import { render, screen, fireEvent, act, within } from '@testing-library/react';
 import type { ImMessage, LaneStatus, TaskRow } from '../../ipc/types';
 import { useRunPanelStore } from '../../stores/run-panel.store';
 
@@ -324,5 +324,123 @@ describe('RunPanel 窄屏抽屉', () => {
       window.dispatchEvent(new Event('resize'));
     });
     expect(screen.getByTestId('run-panel').dataset.mode).toBe('drawer');
+  });
+});
+
+// ── C4：未分组链兜底组（周期会话中未被锚点覆盖的 dispatch 链）──────────────
+describe('RunPanel 未分组兜底组', () => {
+  it('周期会话：锚点外 dispatch 链（bg 链 / 锚点维护失败）→ 未分组组（历史组后）+ 链卡实时', () => {
+    setCollabSession([
+      anchorMsg('an-1', 1, ['T-h1'], 'closed'),
+      summaryMsg('sm-1', 1),
+      anchorMsg('an-2', 2, ['T-run'], 'open'),
+      makeMsg({ id: 'bg-1', sender: 'agent-sub', taskId: 'T-bg', parentStreamSessionId: 's-pm', body: 'bg 链过程行' }),
+    ]);
+    taskState.tasks = [
+      makeTask('T-h1', 'completed', '历史链'),
+      makeTask('T-run', 'in_progress', '链甲'),
+      makeTask('T-bg', 'in_progress', 'bg 链'),
+    ];
+    laneState.laneStatusByTask = new Map<string, LaneStatus>([
+      ['T-bg', { sessionId: 'ses-collab', taskId: 'T-bg', toolCalls: 3, fileChanges: 1, phase: 'active', updatedAt: Date.now() }],
+    ]);
+    render(<RunPanel />);
+    const ungrouped = screen.getByTestId('run-cycle-ungrouped');
+    expect(ungrouped.textContent).toContain('未分组');
+    expect(ungrouped.textContent).toContain('1 链');
+    // 链卡实时：lane-status live 值照常推送（复用既有通道）
+    expect(within(ungrouped).getByTestId('lane-phase').textContent).toBe('执行中');
+    // 未分组组渲染在历史组之后（DOM 顺序）
+    const body = screen.getByTestId('run-panel-body');
+    const sections = within(body).getAllByTestId(/^run-cycle-/);
+    expect(sections.map((s) => s.dataset.testid)).toEqual(['run-cycle-2', 'run-cycle-1', 'run-cycle-ungrouped']);
+    // 未分组链过程行归链卡（展开体）
+    fireEvent.click(within(ungrouped).getByTestId('run-chain-header'));
+    expect(within(ungrouped).getByTestId('run-chain-body').textContent).toContain('bg 链过程行');
+  });
+
+  it('空不渲染：全部链被锚点覆盖 → 无未分组组', () => {
+    setCollabSession([anchorMsg('an-1', 1, ['T-run'], 'open')]);
+    taskState.tasks = [makeTask('T-run', 'in_progress', '链甲')];
+    render(<RunPanel />);
+    expect(screen.queryByTestId('run-cycle-ungrouped')).toBeNull();
+  });
+
+  it('非周期会话不设兜底组：无锚点会话保持「暂无周期」空态（spec §10 零迁移）', () => {
+    setCollabSession([
+      makeMsg({ id: 'rc-1', sender: 'system', taskId: 'T-old', body: '【dispatch 回执自动送达】任务链 T-old（第 1 轮）已完成（工具调用 3 次）。' }),
+    ]);
+    taskState.tasks = [makeTask('T-old', 'completed', '旧泳道链')];
+    render(<RunPanel />);
+    expect(screen.queryByTestId('run-cycle-ungrouped')).toBeNull();
+    expect(screen.getByText('暂无周期')).toBeInTheDocument();
+  });
+
+  it('链级定位（C4）：focusChain → 面板滚动到链卡片并高亮（周期分组内链）', () => {
+    vi.useFakeTimers();
+    const origRaf = window.requestAnimationFrame;
+    window.requestAnimationFrame = ((cb: FrameRequestCallback): number => {
+      cb(0);
+      return 0;
+    }) as typeof window.requestAnimationFrame;
+    try {
+      setCollabSession([anchorMsg('an-1', 1, ['T-h1', 'T-run2'], 'open')]);
+      taskState.tasks = [makeTask('T-h1', 'in_progress', '链甲'), makeTask('T-run2', 'in_progress', '链乙')];
+      render(<RunPanel />);
+      act(() => {
+        useRunPanelStore.getState().focusChain('T-run2', 1);
+      });
+      const card = screen.getByTestId('run-chain-T-run2');
+      expect(card.className).toContain('run-cycle-hl');
+      // 邻链不高亮（定位目标唯一）
+      expect(screen.getByTestId('run-chain-T-h1').className).not.toContain('run-cycle-hl');
+      act(() => {
+        vi.advanceTimersByTime(1700);
+      });
+      expect(screen.getByTestId('run-chain-T-run2').className).not.toContain('run-cycle-hl');
+      expect(useRunPanelStore.getState().focus).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      window.requestAnimationFrame = origRaf;
+    }
+  });
+
+  it('链级定位历史组链：先展开所属历史组，再定位链卡（同步 rAF 时序下回退分组条）', () => {
+    vi.useFakeTimers();
+    const origRaf = window.requestAnimationFrame;
+    window.requestAnimationFrame = ((cb: FrameRequestCallback): number => {
+      cb(0);
+      return 0;
+    }) as typeof window.requestAnimationFrame;
+    try {
+      setCollabSession([
+        anchorMsg('an-1', 1, ['T-h1'], 'closed'),
+        summaryMsg('sm-1', 1),
+      ]);
+      taskState.tasks = [makeTask('T-h1', 'completed', '历史链')];
+      render(<RunPanel />);
+      // 历史组默认折叠——链级定位 effect 先展开所属组
+      act(() => {
+        useRunPanelStore.getState().focusChain('T-h1', 1);
+      });
+      // 展开已生效（链卡进入 DOM）
+      expect(screen.getByTestId('run-chain-T-h1')).toBeInTheDocument();
+      expect(useRunPanelStore.getState().focus).toBeNull();
+      // 链卡不在 DOM 的边缘（链已归档/簿记行外）：回退滚动到分组条
+      act(() => {
+        useRunPanelStore.getState().focusChain('T-missing', 1);
+      });
+      expect(screen.getByTestId('run-cycle-1').className).toContain('run-cycle-hl');
+      expect(useRunPanelStore.getState().focus).toBeNull();
+      // 展开后的历史组链卡：直接定位高亮（无展开竞态）
+      act(() => {
+        useRunPanelStore.getState().focusChain('T-h1', 1);
+      });
+      expect(screen.getByTestId('run-chain-T-h1').className).toContain('run-cycle-hl');
+      expect(useRunPanelStore.getState().focus).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      window.requestAnimationFrame = origRaf;
+    }
   });
 });
