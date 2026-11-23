@@ -51,9 +51,10 @@ export interface CycleSummaryBody {
   questionBundleRef?: number;
 }
 
-/** insertCycleSummary 返回：inserted=本次产卡；exists=幂等 no-op（同周期已有卡） */
+/** insertCycleSummary 返回：inserted=本次产卡；exists=幂等 no-op（同周期已有卡）；
+ * failed=落库失败（fail-soft 留痕——锚点闭合仍是周期终态权威信号） */
 export interface CycleSummaryInsertOutcome {
-  status: 'inserted' | 'exists';
+  status: 'inserted' | 'exists' | 'failed';
 }
 
 /**
@@ -129,8 +130,8 @@ function buildConclusion(variant: CycleSummaryVariant, cycleNo: number, verdicts
 /**
  * 落一条周期汇总卡（闭合即产卡）。幂等：同 (sessionId, cycleNo) 已有
  * cycle_summary 行 → exists no-op（不重复产卡、不清写首卡）。产卡失败不抛
- * （fail-soft，与 endCycle 各步同纪律）——锚点闭合仍是周期终态权威信号，
- * 缺卡由 warn 留痕（C3 渲染按锚点行降级呈现）。
+ * （fail-soft，与 endCycle 各步同纪律）→ 返回 failed——锚点闭合仍是周期
+ * 终态权威信号，缺卡由 warn 留痕（C3 渲染按锚点行降级呈现）。
  */
 export function insertCycleSummary(
   sessionId: string,
@@ -139,42 +140,43 @@ export function insertCycleSummary(
   variant: CycleSummaryVariant,
 ): CycleSummaryInsertOutcome {
   const db = getDb();
-  const existing = db
-    .prepare(
-      `SELECT id FROM messages
-       WHERE session_id = ? AND sender = 'system' AND event_type = 'cycle_summary'
-         AND json_extract(body, '$.cycleNo') = ? LIMIT 1`,
-    )
-    .get(sessionId, cycleNo) as { id: string } | undefined;
-  if (existing) return { status: 'exists' };
-
-  const escalations = listCycleEscalations(sessionId, cycleNo);
-  let questionBundleRef: number | undefined;
-  if (escalations.length > 0) {
-    const anchor = db
+  try {
+    const existing = db
       .prepare(
-        `SELECT rowid AS rid FROM messages
-         WHERE session_id = ? AND sender = 'system' AND event_type = 'cycle_anchor'
+        `SELECT id FROM messages
+         WHERE session_id = ? AND sender = 'system' AND event_type = 'cycle_summary'
            AND json_extract(body, '$.cycleNo') = ? LIMIT 1`,
       )
-      .get(sessionId, cycleNo) as { rid: number } | undefined;
-    if (anchor) questionBundleRef = anchor.rid;
-  }
+      .get(sessionId, cycleNo) as { id: string } | undefined;
+    if (existing) return { status: 'exists' };
 
-  const body: CycleSummaryBody = {
-    cycleNo,
-    variant,
-    verdicts,
-    conclusion: buildConclusion(variant, cycleNo, verdicts),
-    ...(questionBundleRef !== undefined ? { questionBundleRef } : {}),
-  };
-  try {
+    const escalations = listCycleEscalations(sessionId, cycleNo);
+    let questionBundleRef: number | undefined;
+    if (escalations.length > 0) {
+      const anchor = db
+        .prepare(
+          `SELECT rowid AS rid FROM messages
+           WHERE session_id = ? AND sender = 'system' AND event_type = 'cycle_anchor'
+             AND json_extract(body, '$.cycleNo') = ? LIMIT 1`,
+        )
+        .get(sessionId, cycleNo) as { rid: number } | undefined;
+      if (anchor) questionBundleRef = anchor.rid;
+    }
+
+    const body: CycleSummaryBody = {
+      cycleNo,
+      variant,
+      verdicts,
+      conclusion: buildConclusion(variant, cycleNo, verdicts),
+      ...(questionBundleRef !== undefined ? { questionBundleRef } : {}),
+    };
     insertMessage({
       sessionId,
       sender: 'system',
       eventType: 'cycle_summary',
       body: JSON.stringify(body),
     });
+    return { status: 'inserted' };
   } catch (err) {
     logger.warn('周期汇总卡落库失败（不影响闭合——锚点行为终态权威信号）', {
       sessionId,
@@ -182,13 +184,16 @@ export function insertCycleSummary(
       variant,
       error: err instanceof Error ? err.message : String(err),
     });
+    return { status: 'failed' };
   }
-  return { status: 'inserted' };
 }
 
 /**
  * 读取周期汇总卡载荷（读侧单一契约）。行不存在 / 载荷损坏 → null
- * （消费方按无卡降级，不抛——与 hasOpenCycle 同纪律）。
+ * （消费方按无卡降级，不抛——与 hasOpenCycle 同纪律）。损坏判定含 verdicts
+ * 逐条校验：taskId/note 为字符串、outcome 属三值枚举（accepted / rejected /
+ * escalated）——部分损坏整卡判废，不做条目过滤（过滤会从残缺数据里捏造
+ * 「看似合法」的卡，宁降级不造假）。
  */
 export function getCycleSummary(sessionId: string, cycleNo: number): CycleSummaryBody | null {
   let raw: unknown;
@@ -218,6 +223,20 @@ export function getCycleSummary(sessionId: string, cycleNo: number): CycleSummar
     return null;
   }
   if (!Array.isArray(r.verdicts) || typeof r.conclusion !== 'string') return null;
+  const outcomes: CycleVerdict['outcome'][] = ['accepted', 'rejected', 'escalated'];
+  const verdictsOk = (r.verdicts as unknown[]).every((v) => {
+    if (typeof v !== 'object' || v === null) return false;
+    const e = v as Record<string, unknown>;
+    return (
+      typeof e.taskId === 'string' &&
+      outcomes.includes(e.outcome as CycleVerdict['outcome']) &&
+      typeof e.note === 'string'
+    );
+  });
+  if (!verdictsOk) {
+    logger.warn('周期汇总卡 verdicts 载荷损坏，按无卡处理', { sessionId, cycleNo });
+    return null;
+  }
   return {
     cycleNo: r.cycleNo,
     variant: r.variant as CycleSummaryVariant,

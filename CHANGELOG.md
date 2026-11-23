@@ -6,6 +6,17 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 对话周期模型 C2（收尾层：回合守卫 / 汇总卡 / 问题包 / 恢复原语）
+
+依据 spec `docs/specs/2026-11-22-conversation-cycle-model-design.md` §6（周期收尾规则——核心不变量）+ §7（守卫 3 次拦截行），实施计划 `.superpowers/sdd/2026-11-22-cycle-model-c2/`（五任务）；承接 C1 终审两 Important（I-1 注入中断后无恢复等待手段 → wait_chains；I2 回落派发吃防抖延迟 → 死流探活）。呈现层聚合归 C3，退役清单位 C4。
+
+### 对话周期模型 C2
+- **wait_chains 恢复等待原语**（7238bd72，C1-I1）：注入中断后队长对既有链恢复等待的纯确认原语——`executeWaitChains` 分派优先级（chainReceipts 缓存命中即返 + 消费 ack 防主进程补投唤醒 / bgHandles 终态收快照 / 同轮在等不重复注册 / interruptedChains 在册复用 waitForTaskReply——周期语境无 stage 超时 / 未知链 note 不整体失败防跨队长 ack 冒用）；迟到终态回执缓存（handleTaskReply 迟到路径写 chainReceipts，注册前已 settle 的链回执不丢）；全 settle 一并回注（隐式 all 语义）；单次 8 链上限 + 缓存 32 条驱逐
+- **周期死流探活**（e54e93fe，C1-I2）：周期 open 注入回落派发**不再吃 8s 防抖延迟**（车道已消亡 = 死流，立即回落正常派发——用户消息不因周期挂起而迟达）；队长恢复等待纪律（prompt-hints 措辞对齐 wait_chains）
+- **回合结束守卫**（e5399a32，spec §6 闭合不变量 + §6.3 三次拦截上限）：队长回合终局前同步查询主进程裁决（cycle-guard-query 内部事件 + cycle-guard-response child IPC，waitForTaskReply 同款 5s 超时 fail-open）——`cycle-guard.ts` 判定面（listUndecidedCycleChains 三态裁决：escalated 登记在册=合法终态 / registry in_flight / submitted 未验收 / waiting_human 未登记问题包 = 未决；拦截计数 (session,cycle) 键控连续 3 次；升级闭合登记表 + buildGuardInstruction 续跑指令）+ RouterService 路由（B2 身份校验 + leader 门 + 锚点/快照双源对账漂移仅 warn + 三分支：无未决 → natural 闭合放行〔主路径〕/ 有未决计数<3 → intercept 指令立即注入〔不走 8s 防抖〕/ 计数满 → 全部未决登记 escalated + endCycle('guard')）；endCycle reason 扩四值（natural/guard 闭合点在守卫响应往返内，不 steer 注入 cycle_ended）；cycle-context 通知携带链集快照（守卫门控与查询载荷依据，锚点为权威）
+- **周期汇总卡 + 问题包锚点引用**（88f1d261，spec §6 汇总卡生成 / §8.4）：`cycle-summary.ts` 数据层——buildCycleVerdicts 逐链裁决（completed＞本周期升级登记＞failed/cancelled 归 rejected＞assigned 打回返工＞过渡态兜底 escalated 宁升人工不静默吞）+ insertCycleSummary 闭合即产卡（endCycle 四 reason 分支锚点 closed 前调用，幂等同周期 no-op；messages 原生 `cycle_summary` 行，body {cycleNo, variant, verdicts, conclusion, questionBundleRef?}，四变体 normal/user_ended/timeout/guard）+ getCycleSummary 读侧单一契约（载荷损坏 → null 降级）；questionBundleRef = 锚点行 rowid（有升级链时）与问题卡对账同键；endCycle b0 步 abort 前未决链收口登记（user/timeout 主路径，natural/guard 幂等复扫）；request_human 周期语境（open 周期问题卡自动带 payloadJson.cycleRef={cycleNo, anchorRowId} + contextNote「周期 #N 收尾」前缀——锚点引用落 payload 而非 task_id，messages 行无 tasks 外键可绑）；T3 评审两加固（守卫查询 leader 门 + 响应周期号错位丢弃不 resolve）+ escalationRegistry 周期号匹配 minor
+- **收尾端到端回归锁 + T4 minor 三清理**：`electron/tests/integration/cycle-closing-roundtrip.test.ts` 四场景（①主链——3 链 settle → 守卫拦截 → 队长按指令 accept_task×3 → natural 闭合 → normal 卡（verdicts 三 accepted 与 lifecycle accept 记录逐链一致）+ 锚点 closed + 子进程语境清 + 零独立唤醒（system 行=锚点 1+汇总卡 1，PM task-config 恰 1）；②中断+wait_chains 组合——注入方向修正 → 决策轮恢复等待不重派 → settle 回注 → accept×2 → natural 闭合；③升级闭合——3 次拦截期间队长 request_human 登记问题包（带 cycleRef）→ 第 4 次 escalated → guard 变体卡 + 全链 escalated 登记 + questionBundleRef 指锚点 + 任务行保持 submitted；④恢复聚合闭合——挂起期 kill 队长 → 重启对账 → 唤醒重派（锚点追加 + 周期语境经 cycle-context 重建）→ 守卫列出跨重启已完链 → accept 聚合 → natural 闭合（中断链兜底标 escalated 如实呈现））。红绿对照：基线 e5399a32（守卫已有、汇总卡未落）上四场景守卫/wait_chains/恢复机器照常走完，汇总卡与 cycleRef 断言为断言级红——T4 增量断言清单在场景注释标明。minor 三清理：insertCycleSummary 两 SELECT 挪 try（整函数 fail-soft）+ 失败返回 {status:'failed'} 诚实语义（不再谎报 inserted）+ getCycleSummary verdicts outcome 三枚举逐条校验（部分损坏整卡判废，宁降级不造假——⑦a/⑦b 错误路径专项）；依据 spec §6-§7 + §11 锁 2 + C1 I-1/I-2 承接验收
+
 ## [未发布] — 对话周期模型 C1（执行层：同步派发 / 注入 / 中止 / 恢复）
 
 依据 spec `docs/specs/2026-11-22-conversation-cycle-model-design.md` §4-§5（周期状态机 / 执行层）+ §7（设置），实施计划 `.superpowers/sdd/2026-11-22-cycle-model-c1/`（六任务）。§6-§8 属 C2/C3，§9 退役清单位 C4。

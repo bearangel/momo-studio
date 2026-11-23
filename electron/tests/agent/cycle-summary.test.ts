@@ -10,6 +10,9 @@
 //   ⑤ 幂等（闭合后二次产卡 no-op；endCycle 二次调用 no_open_cycle）
 //   ⑥ T3 评审两加固：非 leader 守卫查询被拒（warn+不响应，周期保持 open）+
 //      守卫响应周期号错位 → 丢弃迟到响应（不 resolve 当前等待者，超时兜底放行）
+//   ⑦ T5 minor 三清理：insertCycleSummary 落库失败返回 {status:'failed'} 诚实
+//      语义（SELECT 挪 try 后整函数 fail-soft）+ getCycleSummary verdicts
+//      outcome 枚举校验（损坏载荷防御）
 //
 // 夹具保真度（momo-test-rules）：真实 SQLite + 真实 repo + 真实 RouterService /
 // 内部事件桥 / routeDispatch / routeTaskReply / routeCycleGuardQuery / endCycle；
@@ -41,6 +44,7 @@ vi.mock('../../src/main/agent/llm-provider', () => ({
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
+import { insertMessage } from '../../src/main/storage/messages/repo';
 import { getTask } from '../../src/main/storage/tasks/repo';
 import { acceptTask } from '../../src/main/task/lifecycle-runs';
 import {
@@ -557,5 +561,49 @@ describe('⑥ 两加固回归', () => {
     });
     await vi.advanceTimersByTimeAsync(GUARD_QUERY_TIMEOUT_MS + 100);
     expect(timedOut).toEqual({ decision: 'allow', degraded: true });
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// ⑦ T5 minor 三清理（错误路径专项——momo-test-rules 铁律 3）
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('⑦ T5 minor 三清理', () => {
+  it('⑦a insertCycleSummary 落库失败 → {status:"failed"} 诚实返回不抛（SELECT 挪 try 后整函数 fail-soft）', () => {
+    // messages 表被 drop = 真实 DB 层故障（幂等 SELECT 与 INSERT 均不可达）——
+    // 清理前实现里 SELECT 在 try 外会直接抛穿调用方（endCycle 各步 fail-soft
+    // 纪律被击穿），且失败仍谎报 inserted
+    getDb().exec('DROP TABLE messages');
+    const out = insertCycleSummary(sessChatId, 1, [], 'normal');
+    expect(out).toEqual({ status: 'failed' });
+  });
+
+  it('⑦b getCycleSummary verdicts 损坏（枚举外 outcome / taskId 非串 / note 缺失）→ 整卡 null；合法三枚举完整解析', () => {
+    const put = (cycleNo: number, verdicts: unknown): void => {
+      insertMessage({
+        sessionId: sessChatId,
+        sender: 'system',
+        eventType: 'cycle_summary',
+        body: JSON.stringify({ cycleNo, variant: 'normal', verdicts, conclusion: 'c' }),
+      });
+    };
+    // 三种损坏形态（不同 cycleNo 隔离）：整卡判废——不做条目过滤（过滤会从
+    // 残缺数据捏造「看似合法」的卡，宁降级不造假）
+    put(1, [{ taskId: 'T-1', outcome: 'meh', note: 'n' }]);
+    expect(getCycleSummary(sessChatId, 1)).toBeNull();
+    put(2, [{ taskId: 42, outcome: 'accepted', note: 'n' }]);
+    expect(getCycleSummary(sessChatId, 2)).toBeNull();
+    put(3, [{ taskId: 'T-3', outcome: 'accepted' }]);
+    expect(getCycleSummary(sessChatId, 3)).toBeNull();
+
+    // 对照：三枚举合法载荷完整解析（字段原样）
+    put(4, [
+      { taskId: 'T-a', outcome: 'accepted', note: '验收通过' },
+      { taskId: 'T-r', outcome: 'rejected', note: '任务已取消' },
+      { taskId: 'T-e', outcome: 'escalated', note: '升级人工' },
+    ]);
+    const ok = getCycleSummary(sessChatId, 4);
+    expect(ok).not.toBeNull();
+    expect(ok!.verdicts.map((v) => v.outcome)).toEqual(['accepted', 'rejected', 'escalated']);
   });
 });
