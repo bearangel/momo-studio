@@ -11,8 +11,21 @@
 // 消费方（C1 各任务）：routeUserChat 周期开启判定（Task 1 接入）、派发时落锚点
 // （Task 2）、队长常驻判定（Task 4）、endCycle 闭合（Task 5）；C2 汇总卡 /
 // C3 渲染层续用同一行。
+//
+// 实时推送契约（验收 P0 修复）：锚点行是周期呈现的活数据（status 翻转 / taskIds
+// 追加链都依赖它实时可见）——只落库不推送时，live 打开的会话永远收不到锚点行，
+// renderer cycleSession=false 退回 P3 泳道模式、运行面板空。三个写路径
+// （insert / append / update）落库后一律经 pushSessionMessage 推送全行；
+// renderer receiveMessage 按 id 去重且同 id 原位替换，重推改写后的行即正确刷新。
+// 2.0.0 P0-2「写了库不推送」同款契约事故的回归面。
 import { getDb } from '../storage/db';
-import { insertMessage, updateMessageStatus } from '../storage/messages/repo';
+import {
+  insertMessage,
+  updateMessageStatus,
+  getMessage,
+  type MessageRow,
+} from '../storage/messages/repo';
+import { pushSessionMessage } from './stream-relay';
 import { logger } from '../logger';
 
 /** 锚点行 body JSON 载荷形状 */
@@ -78,10 +91,27 @@ function findAnchor(sessionId: string, cycleNo: number): AnchorHit | null {
 }
 
 /**
+ * 锚点行实时推送（fire-safe，与 pushSessionMessage 本体纪律一致：失败 warn
+ * 不抛——锚点维护失败不阻断派发/闭合主链路）。
+ */
+function pushCycleRow(row: MessageRow): void {
+  try {
+    pushSessionMessage(row);
+  } catch (err) {
+    logger.warn('周期锚点行推送失败（落库已完成，不影响周期主链路）', {
+      sessionId: row.sessionId,
+      messageId: row.id,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+/**
  * 落一条周期锚点行（状态 open）。cycleNo = 同会话既有锚点 body 的
  * MAX(cycleNo) + 1（C1 Task 2 修正：原 COUNT+1 在锚点行被删除后会复用
  * 已占号——json_extract 读侧取最大值，删除残缺行不回收号段）。
- * 锚点行无 taskId（周期属会话维度，不挂任务链）；落库经 repo insertMessage。
+ * 锚点行无 taskId（周期属会话维度，不挂任务链）；落库经 repo insertMessage，
+ * 落库后推送全行（实时推送契约见模块头注释）。
  * @returns 新周期的 cycleNo
  */
 export function insertCycleAnchor(sessionId: string, taskIds: string[]): number {
@@ -93,19 +123,21 @@ export function insertCycleAnchor(sessionId: string, taskIds: string[]): number 
     )
     .get(sessionId) as { n: number };
   const cycleNo = n;
-  insertMessage({
+  const row = insertMessage({
     sessionId,
     sender: 'system',
     eventType: 'cycle_anchor',
     body: JSON.stringify({ cycleNo, taskIds, status: 'open' }),
   });
+  pushCycleRow(row);
   return cycleNo;
 }
 
 /**
  * 同周期追加链（C1 Task 2）：把新派发的链 id 追加进锚点行 taskIds。
  * 幂等——taskId 已在集合 / 目标锚点行不存在（未知 cycleNo / 会话）→
- * warn + no-op 不抛（锚点维护失败不阻断派发链路）。
+ * warn + no-op 不抛（锚点维护失败不阻断派发链路）。改写后重查该行并推送
+ * （推的是落库后的最新行，renderer 同 id 原位替换）。
  */
 export function appendCycleTask(sessionId: string, cycleNo: number, taskId: string): void {
   const hit = findAnchor(sessionId, cycleNo);
@@ -119,6 +151,8 @@ export function appendCycleTask(sessionId: string, cycleNo: number, taskId: stri
     'done',
     JSON.stringify({ ...hit.body, taskIds: [...hit.body.taskIds, taskId] }),
   );
+  const updated = getMessage(hit.rowId);
+  if (updated) pushCycleRow(updated);
 }
 
 /**
@@ -159,7 +193,8 @@ export function hasOpenCycle(sessionId: string): CycleProbe {
  * 翻转锚点行状态（C2 周期闭合用，C1 先交付接口+测试）。幂等：
  *   - 目标行不存在（未知 cycleNo / 会话）→ warn + no-op，不抛
  *   - 载荷已是目标状态 → no-op（不改行）
- *   - 状态翻转 → 重写 body JSON（保留 cycleNo / taskIds），经 repo 落库
+ *   - 状态翻转 → 重写 body JSON（保留 cycleNo / taskIds），经 repo 落库；
+ *     改写后重查该行并推送（status 翻转是周期呈现的关键实时信号）
  */
 export function updateCycleAnchorStatus(
   sessionId: string,
@@ -173,6 +208,8 @@ export function updateCycleAnchorStatus(
   }
   if (hit.body.status === status) return;
   updateMessageStatus(hit.rowId, 'done', JSON.stringify({ ...hit.body, status }));
+  const updated = getMessage(hit.rowId);
+  if (updated) pushCycleRow(updated);
 }
 
 /**

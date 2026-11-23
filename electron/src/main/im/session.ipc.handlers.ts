@@ -34,6 +34,7 @@ import { getSession, type SessionRow } from '../storage/sessions/repo';
 import { assertSessionDeletable } from '../storage/tasks/repo';
 import {
   listRecentMessagesBySession,
+  listMessagesBySession,
   listOlderMessages,
   countOwnerMessages,
   listMessagesByStreamSessionId,
@@ -275,8 +276,16 @@ export function registerSessionIpcHandlers(): void {
   // P0-1（2026-10-14 会话切换延迟）：首拉只取最近 INITIAL_MESSAGES_RECENT 条，
   // 更早历史走既有 loadOlder 翻页（压缩快照）——此前 ASC+LIMIT 1000 全量拉取
   // 是大会话切换延迟主因，且 >1000 条会话实际取到「最早 1000 条」（潜伏 bug）。
+  // 周期行窗口补齐（验收 P0 修复）：锚点/汇总行是会话级元数据（有界：每周期
+  // 2 行），不进 50 窗口裁剪——繁忙派发期早期锚点行会被新消息挤出窗口，首拉
+  // 必须在窗口外补查，否则重开会话也看不到锚点 → renderer cycleSession=false
+  // 退回泳道模式、运行面板空。eventTypes 过滤保证补查有界，不复活 P0-1 全量拉取。
   ipcMain.handle('session:getMessages', async (_evt, sessionId: string) => {
-    return withEvents(listRecentMessagesBySession(sessionId, INITIAL_MESSAGES_RECENT));
+    const recent = listRecentMessagesBySession(sessionId, INITIAL_MESSAGES_RECENT);
+    const cycleRows = listMessagesBySession(sessionId, {
+      eventTypes: ['cycle_anchor', 'cycle_summary'],
+    });
+    return withEvents(mergeCycleRows(recent, cycleRows));
   });
 
   // thinking 全量按需拉取（P0-2 wire 截断配套）：历史加载时终态消息的 thinking
@@ -473,4 +482,18 @@ async function withEvents(
   eventsByMessage: Record<string, MessageEventRow[]>;
 }> {
   return { messages, eventsByMessage: await buildEventsByMessage(messages, opts) };
+}
+
+/**
+ * 周期行并入首拉窗口（export 供契约测试直接断言）：窗口外周期行按 created_at
+ * 归并进时间线，id 去重（已在窗口内的周期行不重复）。两侧输入均已按
+ * created_at 升序（repo 保证）；同毫秒并列靠 Array.sort 稳定性（ES2019 规范）
+ * 保持窗口序优先——真实运行时 50 条不可能挤进同一毫秒，跨数组并列仅在
+ * 病理批量下出现。无窗口外周期行时原样返回（形状零变化）。
+ */
+export function mergeCycleRows(recent: MessageRow[], cycleRows: MessageRow[]): MessageRow[] {
+  const windowIds = new Set(recent.map((r) => r.id));
+  const outside = cycleRows.filter((r) => !windowIds.has(r.id));
+  if (outside.length === 0) return recent;
+  return [...recent, ...outside].sort((a, b) => a.createdAt - b.createdAt);
 }

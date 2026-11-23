@@ -753,12 +753,17 @@ describe('session:loadOlder handler', () => {
 //       全量拉取是切换延迟主因，>1000 条会话还会拿到「最早 1000 条」（潜伏 bug）。
 // P0-2：thinking 全量按需拉取通道——wire 截断的展开侧数据源。
 describe('session:getMessages 初始窗口 + session:getMessageThinking（P0-1/P0-2）', () => {
-  it('P0-1：getMessages 委托 listRecentMessagesBySession(sessionId, 50)——不再全量 ASC 拉取', async () => {
+  it('P0-1：getMessages 委托 listRecentMessagesBySession(sessionId, 50)——不再全量 ASC 拉取；周期行补查走 eventTypes 有界过滤', async () => {
     messagesRepoMocks.listRecentMessagesBySession.mockReturnValueOnce([msgRow]);
     eventsRepoMocks.countEventsByMessage.mockReturnValueOnce(new Map());
     await ipcHandlers.get('session:getMessages')!({} as never, 'sess-1');
     expect(messagesRepoMocks.listRecentMessagesBySession).toHaveBeenCalledWith('sess-1', 50);
-    expect(messagesRepoMocks.listMessagesBySession).not.toHaveBeenCalled();
+    // 验收 P0 修复：窗口补齐只查有界周期行（cycle_anchor/cycle_summary），
+    // 不得出现无过滤的裸调（P0-1「全量 ASC 拉取」锁语义保持）
+    expect(messagesRepoMocks.listMessagesBySession).toHaveBeenCalledTimes(1);
+    expect(messagesRepoMocks.listMessagesBySession).toHaveBeenCalledWith('sess-1', {
+      eventTypes: ['cycle_anchor', 'cycle_summary'],
+    });
   });
 
   it('P0-2：getMessageThinking 快照优先——只回 thinking 游程（seq 升序），其余事件剔除', () => {

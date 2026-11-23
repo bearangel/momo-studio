@@ -12,7 +12,7 @@
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite（锚点行真实落库）+ 真实 repo
 // insertMessage；无进程边界依赖，零 mock。
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -20,12 +20,24 @@ import os from 'node:os';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession } from '../../src/main/storage/sessions/repo';
 import { listMessagesBySession } from '../../src/main/storage/messages/repo';
+import type { MessageRow } from '../../src/main/storage/messages/repo';
 import {
   insertCycleAnchor,
+  appendCycleTask,
   hasOpenCycle,
   updateCycleAnchorStatus,
   cycleTaskIds,
 } from '../../src/main/agent/cycle-state';
+
+// 锚点行推送 spy（验收 P0 回归锁）：cycle-state 只落库不推送时 renderer
+// 永远收不到锚点行 → 周期呈现断链。mock 只替进程边界（BrowserWindow webContents），
+// 落库与重查全部走真实 SQLite（momo-test-rules：mock 收窄到边界）。
+const { pushSessionMessageMock } = vi.hoisted(() => ({
+  pushSessionMessageMock: vi.fn<(msg: unknown) => void>(),
+}));
+vi.mock('../../src/main/agent/stream-relay', () => ({
+  pushSessionMessage: pushSessionMessageMock,
+}));
 
 const tmpRoot = path.join(
   os.tmpdir(),
@@ -156,5 +168,64 @@ describe('hasOpenCycle 查询失败防御', () => {
     process.env.AP_USER_DATA_DIR = path.join(tmpRoot, 'bare');
     expect(() => hasOpenCycle(sessChatId)).not.toThrow();
     expect(hasOpenCycle(sessChatId)).toEqual({ open: false });
+  });
+});
+
+describe('锚点行实时推送（验收 P0 回归锁）', () => {
+  // pushSessionMessage 是进程边界（BrowserWindow webContents.send）——
+  // spy 替换后落库/重查仍走真实 SQLite；mockReset 同时清调用记录与实现。
+  beforeEach(() => {
+    pushSessionMessageMock.mockReset();
+  });
+
+  it('insertCycleAnchor 推送落库行：sender/event_type 正确，body JSON 含 {cycleNo, taskIds, status:open}', () => {
+    const no = insertCycleAnchor(sessChatId, ['T-a', 'T-b']);
+    expect(pushSessionMessageMock).toHaveBeenCalledTimes(1);
+    const pushed = pushSessionMessageMock.mock.calls[0]![0] as MessageRow;
+    expect(pushed.id).toBeTruthy();
+    expect(pushed.sessionId).toBe(sessChatId);
+    expect(pushed.sender).toBe('system');
+    expect(pushed.eventType).toBe('cycle_anchor');
+    expect(JSON.parse(pushed.body)).toEqual({ cycleNo: no, taskIds: ['T-a', 'T-b'], status: 'open' });
+  });
+
+  it('appendCycleTask 推送改写后行（重查行）：taskIds 已追加', () => {
+    insertCycleAnchor(sessChatId, ['T-a']);
+    pushSessionMessageMock.mockReset();
+    appendCycleTask(sessChatId, 1, 'T-b');
+    expect(pushSessionMessageMock).toHaveBeenCalledTimes(1);
+    const pushed = pushSessionMessageMock.mock.calls[0]![0] as MessageRow;
+    expect(pushed.eventType).toBe('cycle_anchor');
+    expect(JSON.parse(pushed.body)).toEqual({ cycleNo: 1, taskIds: ['T-a', 'T-b'], status: 'open' });
+  });
+
+  it('updateCycleAnchorStatus 推送改写后行（重查行）：status=closed 且 taskIds 保留', () => {
+    insertCycleAnchor(sessChatId, ['T-a', 'T-b']);
+    pushSessionMessageMock.mockReset();
+    updateCycleAnchorStatus(sessChatId, 1, 'closed');
+    expect(pushSessionMessageMock).toHaveBeenCalledTimes(1);
+    const pushed = pushSessionMessageMock.mock.calls[0]![0] as MessageRow;
+    expect(JSON.parse(pushed.body)).toEqual({ cycleNo: 1, taskIds: ['T-a', 'T-b'], status: 'closed' });
+  });
+
+  it('no-op 路径零推送：taskId 已在集合 / 同状态翻转 / 目标行不存在', () => {
+    insertCycleAnchor(sessChatId, ['T-a']);
+    pushSessionMessageMock.mockReset();
+    appendCycleTask(sessChatId, 1, 'T-a'); // 已在集合 → no-op
+    updateCycleAnchorStatus(sessChatId, 1, 'open'); // 同状态 → no-op
+    updateCycleAnchorStatus(sessChatId, 99, 'closed'); // 未知 cycleNo → no-op
+    appendCycleTask(sessChatId, 99, 'T-x'); // 未知 cycleNo → no-op
+    expect(pushSessionMessageMock).not.toHaveBeenCalled();
+  });
+
+  it('推送抛错不外溢（fire-safe）：三路径均不抛，落库照常生效', () => {
+    pushSessionMessageMock.mockImplementation(() => {
+      throw new Error('webContents 推送失败');
+    });
+    expect(() => insertCycleAnchor(sessChatId, ['T-a'])).not.toThrow();
+    expect(() => appendCycleTask(sessChatId, 1, 'T-b')).not.toThrow();
+    expect(() => updateCycleAnchorStatus(sessChatId, 1, 'closed')).not.toThrow();
+    // closed 已落库（推送失败不影响周期主链路）
+    expect(hasOpenCycle(sessChatId)).toMatchObject({ open: false });
   });
 });

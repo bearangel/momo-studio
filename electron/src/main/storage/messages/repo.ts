@@ -294,7 +294,7 @@ export function hasReceiptRow(sessionId: string, taskId: string): boolean {
  */
 export function listMessagesBySession(
   sessionId: string,
-  opts?: { limit?: number; beforeTs?: number; afterTs?: number },
+  opts?: { limit?: number; beforeTs?: number; afterTs?: number; eventTypes?: string[] },
 ): MessageRow[] {
   const db = getDb();
   const limit = opts?.limit ?? 1000;
@@ -308,6 +308,12 @@ export function listMessagesBySession(
   if (opts?.beforeTs !== undefined) {
     conds.push('created_at < ?');
     params.push(opts.beforeTs);
+  }
+  // 事件类型过滤（getMessages 周期行窗口补齐用）：调用方须传有界类型集
+  //（cycle_anchor / cycle_summary，每周期 2 行），不提供时行为零变化
+  if (opts?.eventTypes !== undefined && opts.eventTypes.length > 0) {
+    conds.push(`event_type IN (${opts.eventTypes.map(() => '?').join(',')})`);
+    params.push(...opts.eventTypes);
   }
   const rows = db
     .prepare(
