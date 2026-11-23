@@ -83,6 +83,23 @@ export function RightDock({ workspaceId }: { workspaceId: string }) {
     useRightDockStore.getState().reveal('browser');
   };
 
+  // 验收实录 P0（2026-11-23）：进入浏览器 tab 的所有路径统一保证 per-session
+  // visible——BrowserSidebar 的「新会话缺省收起」竖条形态（spec §9.1 归属制）
+  // 是独立侧栏时代的语义，Dock 合并后 tab=browser 即用户想看浏览器，二次点击
+  // 属残留。补置覆盖三条路径：手动切 tab（switchTab 已置，此处幂等）/ dock
+  // 展开恢复 activeTab / 会话切换自动选 tab。运行 tab 激活时不触碰（负断言
+  // 在案）——读 store 现值而非闭包：autoTab effect 同 commit 先跑，闭包里的
+  // effectiveTab 可能是切换前的瞬态值。
+  useEffect(() => {
+    if (activeSessionId === null) return;
+    const raw = useRightDockStore.getState().activeTab;
+    const tab: RightDockTab = raw === 'run' && !runAvailable ? 'browser' : raw;
+    if (tab !== 'browser') return;
+    if (!useBrowserVisibilityStore.getState().isVisible(activeSessionId)) {
+      useBrowserVisibilityStore.getState().setVisible(activeSessionId, true);
+    }
+  }, [effectiveTab, activeSessionId, runAvailable]);
+
   if (collapsed) {
     return (
       <div

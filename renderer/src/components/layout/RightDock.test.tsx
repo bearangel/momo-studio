@@ -177,6 +177,23 @@ describe('RightDock tab 交互与联动', () => {
     expect(useBrowserVisibilityStore.getState().isVisible('ses-collab')).toBe(true);
   });
 
+  it('验收实录 P0：非点击路径进浏览器 tab（dock 展开恢复默认 tab / 自动选 tab）→ 同样自动补置 visible——内层「缺省收起」竖条成为不可达路径（无二次点击）', () => {
+    // 无 open 周期 → autoTab browser；初始 activeTab 即 browser（dock 展开恢复形态）
+    setScene('collab', []);
+    useBrowserVisibilityStore.getState().setVisible('ses-collab', false);
+    render(<RightDock workspaceId="ws-1" />);
+    expect(screen.getByTestId('mock-browser')).toBeInTheDocument();
+    expect(useBrowserVisibilityStore.getState().isVisible('ses-collab')).toBe(true);
+  });
+
+  it('运行 tab 激活时不触碰浏览器 per-session visible（负断言）', () => {
+    setScene('collab', [anchorMsg('an-1', 1, 'open')]);
+    useBrowserVisibilityStore.getState().setVisible('ses-collab', false);
+    render(<RightDock workspaceId="ws-1" />);
+    expect(screen.getByTestId('mock-run-panel')).toBeInTheDocument();
+    expect(useBrowserVisibilityStore.getState().isVisible('ses-collab')).toBe(false);
+  });
+
   it('focusChain 联动（run-panel.store）→ Dock 切运行 tab + 展开', () => {
     useRightDockStore.setState({ collapsed: true, activeTab: 'browser' });
     setScene('collab', []);
