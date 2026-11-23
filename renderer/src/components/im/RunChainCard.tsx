@@ -1,40 +1,57 @@
 // renderer/src/components/im/RunChainCard.tsx
 //
-// 运行面板链卡片（C3 T2，spec §8.3）：面板内单链过程呈现——TaskChip（短标题）
-// + phase 徽标（lanePhaseStyle 三源合成）+ 调用数/耗时（lane-status）+ 可选
-// 最新事件一行（链内最新 system/子 agent 摘要，数据从 messages 按 task_id 取）；
-// 点击展开过程事件（LaneBlock body 逻辑迁移复用——MessageBubble 平铺，
-// 对话流内泳道在周期会话已降级隐藏，过程全进面板）。
+// 运行面板链卡片（C3 T2，spec §8.3）：面板内单链过程呈现——链卡头
+// （UX rev2 ③：agent 名 · 标题——UUID 从头部退役，tooltip 保留完整 taskId
+// 供排查；agent 名由消费方经 assigneeAgentId=instanceId → 成员表解析传入，
+// 缺失降级「未知成员」）+ phase 徽标（lanePhaseStyle 三源合成）+ 调用数/耗时
+// （lane-status）+ 可选最新事件一行（链内最新 system/子 agent 摘要，数据从
+// messages 按 task_id 取）；点击展开过程事件（LaneBlock body 逻辑迁移复用
+// ——MessageBubble 平铺，对话流内泳道在周期会话已降级隐藏，过程全进面板）。
 import { useState } from 'react';
 import { ChevronDown, ChevronRight, FileDiff, Wrench } from 'lucide-react';
 import type { ImMessage, LaneStatus, TaskRow } from '../../ipc/types';
 import { cn } from '../../lib/cn';
 import { deriveLanePhase, lanePhaseStyle } from '../../lib/task-status';
 import { formatAgoLabel } from './LaneBlock';
-import { TaskChip } from './TaskChip';
 import { MessageBubble } from './MessageBubble';
 
 interface RunChainCardProps {
   taskId: string;
-  /** task store 簿记行（归档/500 窗口外缺席 → 降级纯 id chip） */
+  /** task store 簿记行（归档/500 窗口外缺席 → 降级纯「未知成员」chip） */
   task: TaskRow | undefined;
   /** 链内过程行（LaneBlock body 同口径：链命中且非顶层的行） */
   messages: ImMessage[];
   /** lane-status 实时推送值（缺省=历史态推导） */
   status: LaneStatus | undefined;
+  /** 子 agent 展示名（instanceId → 成员 agentName；缺失 → 「未知成员」降级） */
+  agentName: string | null;
   botNameByUserId: Map<string, string>;
 }
 
-/** 簿记行缺席时的降级 chip：纯 id、无状态色（链已不在看板视野） */
-function FallbackChip({ taskId }: { taskId: string }) {
+/** 链卡头主标题：agent 名 · 任务标题（单行 truncate；tooltip = 完整 taskId） */
+function ChainTitle({ taskId, task, agentName }: { taskId: string; task: TaskRow | undefined; agentName: string | null }) {
+  const name = agentName ?? '未知成员';
+  if (task === undefined) {
+    return (
+      <span
+        className="min-w-0 shrink truncate font-medium text-primary"
+        title={taskId}
+        data-testid="run-chain-title"
+      >
+        {name}
+      </span>
+    );
+  }
   return (
-    <span className="inline-flex items-center rounded bg-surface-3 px-2 py-0.5 font-mono text-xs text-secondary" title={taskId}>
-      {taskId}
+    <span className="flex min-w-0 shrink items-baseline gap-1.5" title={taskId} data-testid="run-chain-title">
+      <span className="shrink-0 font-medium text-primary">{name}</span>
+      <span className="shrink-0 text-disabled">·</span>
+      <span className="min-w-0 truncate text-secondary">{task.title}</span>
     </span>
   );
 }
 
-export function RunChainCard({ taskId, task, messages, status, botNameByUserId }: RunChainCardProps) {
+export function RunChainCard({ taskId, task, messages, status, agentName, botNameByUserId }: RunChainCardProps) {
   const [expanded, setExpanded] = useState(false);
   const phase = deriveLanePhase(task, status);
   const phaseStyle = lanePhaseStyle(phase);
@@ -49,7 +66,8 @@ export function RunChainCard({ taskId, task, messages, status, botNameByUserId }
         data-testid="run-chain-header"
         className="flex cursor-pointer items-center gap-2 px-2.5 py-2"
         onClick={() => setExpanded((v) => !v)}
-        title={expanded ? '折叠链过程' : '展开链过程'}
+        // UX rev2 ③：tooltip = 完整 taskId（排查用）；展开/折叠提示在 chevron 按钮
+        title={taskId}
       >
         <button
           type="button"
@@ -68,7 +86,7 @@ export function RunChainCard({ taskId, task, messages, status, botNameByUserId }
             <ChevronRight size={14} strokeWidth={1.75} aria-hidden />
           )}
         </button>
-        {task !== undefined ? <TaskChip task={task} /> : <FallbackChip taskId={taskId} />}
+        <ChainTitle taskId={taskId} task={task} agentName={agentName} />
         <span className={cn('shrink-0', phaseStyle.className)} data-testid="lane-phase">
           {phaseStyle.label}
         </span>

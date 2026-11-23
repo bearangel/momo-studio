@@ -14,6 +14,7 @@ import { useStreamStore } from '../../stores/stream.store';
 
 vi.mock('../../lib/useBotNames', () => ({
   useBotNameMap: () => new Map(),
+  useAgentNameByInstance: () => new Map(),
 }));
 
 vi.mock('./MessageBubble', () => ({

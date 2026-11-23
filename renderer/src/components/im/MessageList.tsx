@@ -14,7 +14,7 @@ import { useStreamStore } from '../../stores/stream.store';
 import { useTaskStore } from '../../stores/task.store';
 import { useLaneStore } from '../../stores/lane.store';
 import { useRunPanelStore } from '../../stores/run-panel.store';
-import { useBotNameMap } from '../../lib/useBotNames';
+import { useBotNameMap, useAgentNameByInstance } from '../../lib/useBotNames';
 import { MessageBubble } from './MessageBubble';
 import { LaneBlock } from './LaneBlock';
 import { TaskChip } from './TaskChip';
@@ -75,6 +75,8 @@ export function MessageList() {
   // （session-service.sendUserMessage 写入侧约定），气泡左右对齐据此判定
   const currentUserId = 'owner';
   const botNameByUserId = useBotNameMap();
+  // UX rev2 ③：泳道头 agent 名解析表（instanceId → agentName）
+  const agentNameByInstance = useAgentNameByInstance();
   const scrollRef = useRef<HTMLDivElement>(null);
   const isFirstRender = useRef(true);
   const prevRoomIdRef = useRef<string | null>(activeSessionId);
@@ -363,6 +365,7 @@ export function MessageList() {
               expanded={expandedLanes.has(row.taskId)}
               onToggle={() => toggleLane(row.taskId)}
               botNameByUserId={botNameByUserId}
+              agentName={agentNameByInstance.get(row.task.assigneeAgentId ?? '') ?? null}
             />
           );
         }

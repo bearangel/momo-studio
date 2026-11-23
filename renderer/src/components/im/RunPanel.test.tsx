@@ -29,8 +29,11 @@ vi.mock('../../stores/task.store', () => ({
 vi.mock('../../stores/lane.store', () => ({
   useLaneStore: (selector: (s: typeof laneState) => unknown) => selector(laneState),
 }));
+const nameMapHolder: { map: Map<string, string> } = vi.hoisted(() => ({ map: new Map<string, string>() }));
 vi.mock('../../lib/useBotNames', () => ({
   useBotNameMap: () => new Map(),
+  // UX rev2 ③：链卡头 agent 名解析（instanceId → agentName）
+  useAgentNameByInstance: () => nameMapHolder.map,
 }));
 // UX rev2 ②：宽度域持久化走 browser settings（hook 内消费，桩化 IPC）
 vi.mock('../../ipc/client', () => ({
@@ -172,6 +175,18 @@ describe('RunPanel 挂载门控', () => {
     const aside = screen.getByTestId('run-panel');
     expect(aside.style.width).toBe('350px');
     expect(screen.getByTestId('run-panel-resize')).toBeInTheDocument();
+  });
+
+  it('UX rev2 ③：链卡头 = agent 名 · 标题（instanceId 经成员表解析）', () => {
+    Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true });
+    taskState.tasks = [makeTask('T-a', 'in_progress', '审查 IAM 策略', { assigneeAgentId: 'inst-coder' })];
+    nameMapHolder.map = new Map([['inst-coder', 'coder']]);
+    setCollabSession([anchorMsg('an-1', 1, ['T-a'], 'open')]);
+    render(<RunPanel />);
+    const header = screen.getByTestId('run-chain-header');
+    expect(header.textContent).toContain('coder');
+    expect(header.textContent).toContain('审查 IAM 策略');
+    expect(header.textContent).not.toContain('T-a');
   });
 
   it('快速会话不渲染面板（spec §8.3）', () => {

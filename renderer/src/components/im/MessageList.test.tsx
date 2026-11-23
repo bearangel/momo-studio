@@ -46,6 +46,7 @@ vi.mock('../../stores/stream.store', () => ({
 }));
 vi.mock('../../lib/useBotNames', () => ({
   useBotNameMap: () => new Map(),
+  useAgentNameByInstance: () => new Map(),
 }));
 
 // 桩 MessageBubble：渲染 body + data-event-type/data-msg-id，便于断言通过过滤的消息

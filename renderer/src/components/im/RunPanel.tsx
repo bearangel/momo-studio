@@ -22,7 +22,7 @@ import { useSessionStore } from '../../stores/session.store';
 import { useTaskStore } from '../../stores/task.store';
 import { useLaneStore } from '../../stores/lane.store';
 import { useRunPanelStore } from '../../stores/run-panel.store';
-import { useBotNameMap } from '../../lib/useBotNames';
+import { useBotNameMap, useAgentNameByInstance } from '../../lib/useBotNames';
 import { useDockWidth, DOCK_WIDTH_MIN, dockWidthMax } from '../../lib/use-dock-width';
 import { deriveLanePhase } from '../../lib/task-status';
 import { deriveSessionType } from '../../lib/session-type';
@@ -97,6 +97,8 @@ interface CycleGroupProps {
   laneStatusByTask: Map<string, LaneStatus>;
   runningOnly: boolean;
   botNameByUserId: Map<string, string>;
+  /** UX rev2 ③：instanceId → agentName（链卡头名称源） */
+  agentNameByInstance: Map<string, string>;
   /** 未分组兜底组形态：组标题「未分组」、无进行中徽章、恒展开（id=UNGROUPED_SECTION_ID） */
   ungrouped?: boolean;
 }
@@ -111,6 +113,7 @@ function CycleGroup({
   laneStatusByTask,
   runningOnly,
   botNameByUserId,
+  agentNameByInstance,
   ungrouped = false,
 }: CycleGroupProps) {
   const visibleChains = group.taskIds.filter((taskId) => {
@@ -158,16 +161,20 @@ function CycleGroup({
       )}
       {(!collapsible || expanded) && (
         <div className="space-y-1.5 border-t border-subtle p-2">
-          {visibleChains.map((taskId) => (
-            <RunChainCard
-              key={taskId}
-              taskId={taskId}
-              task={tasksById.get(taskId)}
-              messages={chainRowsByTask.get(taskId) ?? []}
-              status={laneStatusByTask.get(taskId)}
-              botNameByUserId={botNameByUserId}
-            />
-          ))}
+          {visibleChains.map((taskId) => {
+            const task = tasksById.get(taskId);
+            return (
+              <RunChainCard
+                key={taskId}
+                taskId={taskId}
+                task={task}
+                messages={chainRowsByTask.get(taskId) ?? []}
+                status={laneStatusByTask.get(taskId)}
+                agentName={task !== undefined ? (agentNameByInstance.get(task.assigneeAgentId ?? '') ?? null) : null}
+                botNameByUserId={botNameByUserId}
+              />
+            );
+          })}
         </div>
       )}
     </section>
@@ -186,6 +193,8 @@ function RunPanelBody({ sessionId, workspaceId }: { sessionId: string; workspace
   const [expandedHistory, setExpandedHistory] = useState<ReadonlySet<number>>(() => new Set());
   const narrow = useNarrowViewport();
   const botNameByUserId = useBotNameMap();
+  // UX rev2 ③：链卡头 agent 名解析表（instanceId → agentName）
+  const agentNameByInstance = useAgentNameByInstance();
   // UX rev2 ②：宽度域（350 缺省 / 280 下限 / 80% 视口上限 / 拖拽 + 键盘 / 持久化）
   const { width, handleDragStart, handleKeyDown } = useDockWidth(workspaceId);
 
@@ -309,6 +318,7 @@ function RunPanelBody({ sessionId, workspaceId }: { sessionId: string; workspace
     laneStatusByTask,
     runningOnly,
     botNameByUserId,
+    agentNameByInstance,
   };
 
   if (collapsed) {

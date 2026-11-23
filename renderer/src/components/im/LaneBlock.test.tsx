@@ -105,7 +105,7 @@ beforeEach(() => {
 });
 
 describe('LaneBlock 头部', () => {
-  it('渲染 TaskChip 短标题 + phase 徽标（live 推送值）', () => {
+  it('UX rev2 ③：头 = agent 名 · 标题（taskId 不在正文，tooltip 保留）', () => {
     render(
       <LaneBlock
         taskId="T-chain-1"
@@ -115,6 +115,44 @@ describe('LaneBlock 头部', () => {
         expanded={false}
         onToggle={noop}
         botNameByUserId={emptyNames}
+        agentName="coder"
+      />,
+    );
+    expect(screen.getByText('实现登录页')).toBeInTheDocument();
+    expect(screen.getByText('coder')).toBeInTheDocument();
+    const header = screen.getByTestId('lane-header');
+    expect(header.textContent).not.toContain('T-chain-1');
+    expect(header.title).toContain('T-chain-1');
+    expect(screen.getByTestId('lane-phase').textContent).toBe('执行中');
+  });
+
+  it('UX rev2 ③：agentName 缺省 → 「未知成员」降级', () => {
+    render(
+      <LaneBlock
+        taskId="T-chain-1"
+        task={makeTask()}
+        messages={[]}
+        status={makeStatus()}
+        expanded={false}
+        onToggle={noop}
+        botNameByUserId={emptyNames}
+      />,
+    );
+    expect(screen.getByText('未知成员')).toBeInTheDocument();
+    expect(screen.getByText('实现登录页')).toBeInTheDocument();
+  });
+
+  it('渲染标题 + phase 徽标（live 推送值；agentName 缺省兼容）', () => {
+    render(
+      <LaneBlock
+        taskId="T-chain-1"
+        task={makeTask()}
+        messages={[]}
+        status={makeStatus()}
+        expanded={false}
+        onToggle={noop}
+        botNameByUserId={emptyNames}
+        agentName={null}
       />,
     );
     expect(screen.getByText('实现登录页')).toBeInTheDocument();

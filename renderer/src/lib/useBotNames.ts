@@ -20,6 +20,20 @@ export function useBotNameMap(): Map<string, string> {
   }, [members, definitions]);
 }
 
+/**
+ * instanceId → 展示名（成员表 agentName——v2.2 起后端 JOIN 产出，无需
+ * definitions 前置加载）。链卡头/泳道头名称源（UX rev2 ③）：任务的
+ * assigneeAgentId = dispatch subAssignmentId = 成员 instanceId，直查本表。
+ */
+export function useAgentNameByInstance(): Map<string, string> {
+  const members = useAgentStore((s) => s.members);
+  return useMemo(() => {
+    const m = new Map<string, string>();
+    for (const a of members) m.set(a.instanceId, a.agentName);
+    return m;
+  }, [members]);
+}
+
 /** userId → 配置名称（bot 优先取映射，回退 shortName） */
 export function resolveBotName(
   userId: string,

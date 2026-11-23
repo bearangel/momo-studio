@@ -81,6 +81,7 @@ vi.mock('../../stores/stream.store', () => ({
 }));
 vi.mock('../../lib/useBotNames', () => ({
   useBotNameMap: () => new Map(),
+  useAgentNameByInstance: () => new Map(),
 }));
 
 import { MessageList } from './MessageList';
@@ -230,6 +231,11 @@ beforeEach(() => {
 const mockApi = {
   agent: { endCycle: vi.fn().mockResolvedValue({ status: 'closed', abortedChains: [] }) },
   sessionGroup: { list: vi.fn().mockResolvedValue([]) },
+  // UX rev2 ②：RunPanel 宽度域读取 browser settings（getSettings/updateSettings）
+  browser: {
+    getSettings: vi.fn().mockResolvedValue({ sidebarWidth: 350 }),
+    updateSettings: vi.fn().mockResolvedValue(undefined),
+  },
 };
 (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
 
