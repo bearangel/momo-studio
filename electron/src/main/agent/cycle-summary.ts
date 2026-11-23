@@ -28,7 +28,7 @@ import { insertMessage } from '../storage/messages/repo';
 import { getTask } from '../storage/tasks/repo';
 import { listRuns } from '../storage/tasks/runs-repo';
 import { logger } from '../logger';
-import { cycleTaskIds } from './cycle-state';
+import { cycleTaskIds, pushCycleRow } from './cycle-state';
 import { listCycleEscalations } from './cycle-guard';
 
 /** 汇总卡变体（闭合路径四值）：normal=守卫通过 / user_ended=用户结束 / timeout=硬超时 / guard=升级闭合 */
@@ -129,9 +129,10 @@ function buildConclusion(variant: CycleSummaryVariant, cycleNo: number, verdicts
 
 /**
  * 落一条周期汇总卡（闭合即产卡）。幂等：同 (sessionId, cycleNo) 已有
- * cycle_summary 行 → exists no-op（不重复产卡、不清写首卡）。产卡失败不抛
- * （fail-soft，与 endCycle 各步同纪律）→ 返回 failed——锚点闭合仍是周期
- * 终态权威信号，缺卡由 warn 留痕（C3 渲染按锚点行降级呈现）。
+ * cycle_summary 行 → exists no-op（不重复产卡、不清写首卡、不重推）。
+ * 产卡落库后经 pushCycleRow 推送全行（实时推送契约见 cycle-state 模块头）。
+ * 产卡失败不抛（fail-soft，与 endCycle 各步同纪律）→ 返回 failed——锚点闭合
+ * 仍是周期终态权威信号，缺卡由 warn 留痕（C3 渲染按锚点行降级呈现）。
  */
 export function insertCycleSummary(
   sessionId: string,
@@ -170,12 +171,16 @@ export function insertCycleSummary(
       conclusion: buildConclusion(variant, cycleNo, verdicts),
       ...(questionBundleRef !== undefined ? { questionBundleRef } : {}),
     };
-    insertMessage({
+    const row = insertMessage({
       sessionId,
       sender: 'system',
       eventType: 'cycle_summary',
       body: JSON.stringify(body),
     });
+    // 实时推送契约（cycle-state 模块头同款）：只落库不推送时，live 打开的
+    // 会话永远收不到汇总卡——产卡即推送全行；幂等 exists 分支在上方提前
+    // return，不重推已有卡。
+    pushCycleRow(row);
     return { status: 'inserted' };
   } catch (err) {
     logger.warn('周期汇总卡落库失败（不影响闭合——锚点行为终态权威信号）', {

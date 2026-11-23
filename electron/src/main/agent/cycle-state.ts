@@ -91,14 +91,15 @@ function findAnchor(sessionId: string, cycleNo: number): AnchorHit | null {
 }
 
 /**
- * 锚点行实时推送（fire-safe，与 pushSessionMessage 本体纪律一致：失败 warn
- * 不抛——锚点维护失败不阻断派发/闭合主链路）。
+ * 周期行实时推送（fire-safe，与 pushSessionMessage 本体纪律一致：失败 warn
+ * 不抛——行维护失败不阻断派发/闭合主链路）。锚点行三写路径（insert / append /
+ * update）与汇总卡产卡共用（汇总卡是周期呈现的组成部分，同一实时推送契约）。
  */
-function pushCycleRow(row: MessageRow): void {
+export function pushCycleRow(row: MessageRow): void {
   try {
     pushSessionMessage(row);
   } catch (err) {
-    logger.warn('周期锚点行推送失败（落库已完成，不影响周期主链路）', {
+    logger.warn('周期行推送失败（落库已完成，不影响周期主链路）', {
       sessionId: row.sessionId,
       messageId: row.id,
       error: err instanceof Error ? err.message : String(err),

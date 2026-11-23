@@ -13,6 +13,9 @@
 //   ⑦ T5 minor 三清理：insertCycleSummary 落库失败返回 {status:'failed'} 诚实
 //      语义（SELECT 挪 try 后整函数 fail-soft）+ getCycleSummary verdicts
 //      outcome 枚举校验（损坏载荷防御）
+//   ⑧ 汇总卡实时推送（验收 P0 回归锁——cycle-state 锚点行同款断链补齐）：
+//      产卡即推送全行（载荷含 verdicts JSON）；幂等 exists no-op 零推送；
+//      推送抛错不外溢（fire-safe）
 //
 // 夹具保真度（momo-test-rules）：真实 SQLite + 真实 repo + 真实 RouterService /
 // 内部事件桥 / routeDispatch / routeTaskReply / routeCycleGuardQuery / endCycle；
@@ -37,6 +40,16 @@ vi.mock('electron', () => ({
   ipcMain: { handle: vi.fn(), on: vi.fn() },
 }));
 
+// ⑧ 推送 spy：pushSessionMessage 换记录用 mock（进程边界——cycle-state.test.ts
+// 同款），其余导出保持真实实现；此前经 mock electron 已是静默 no-op，行为等价
+const { pushSessionMessageMock } = vi.hoisted(() => ({
+  pushSessionMessageMock: vi.fn<(msg: unknown) => void>(),
+}));
+vi.mock('../../src/main/agent/stream-relay', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  pushSessionMessage: pushSessionMessageMock,
+}));
+
 // 必须在 import runtime-entry 之前 mock llm-provider（vi.mock 会被 hoist）
 vi.mock('../../src/main/agent/llm-provider', () => ({
   createLLMProvider: vi.fn(),
@@ -44,7 +57,7 @@ vi.mock('../../src/main/agent/llm-provider', () => ({
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
-import { insertMessage } from '../../src/main/storage/messages/repo';
+import { insertMessage, type MessageRow } from '../../src/main/storage/messages/repo';
 import { getTask } from '../../src/main/storage/tasks/repo';
 import { acceptTask } from '../../src/main/task/lifecycle-runs';
 import {
@@ -64,7 +77,11 @@ import {
   __resetCycleGuardForTest,
 } from '../../src/main/agent/cycle-guard';
 import { hasOpenCycle, insertCycleAnchor } from '../../src/main/agent/cycle-state';
-import { insertCycleSummary, getCycleSummary } from '../../src/main/agent/cycle-summary';
+import {
+  insertCycleSummary,
+  getCycleSummary,
+  type CycleVerdict,
+} from '../../src/main/agent/cycle-summary';
 import {
   __resetCycleStateForTest,
   waitForCycleGuardDecision,
@@ -605,5 +622,61 @@ describe('⑦ T5 minor 三清理', () => {
     const ok = getCycleSummary(sessChatId, 4);
     expect(ok).not.toBeNull();
     expect(ok!.verdicts.map((v) => v.outcome)).toEqual(['accepted', 'rejected', 'escalated']);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// ⑧ 汇总卡实时推送（验收 P0 回归锁——cycle-state 锚点行同款断链补齐）
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('⑧ 汇总卡实时推送（验收 P0 回归锁）', () => {
+  beforeEach(() => {
+    pushSessionMessageMock.mockReset();
+  });
+
+  it('⑧a insertCycleSummary 产卡即推送全行：sender/event_type 正确，body JSON 含 verdicts', () => {
+    const verdicts: CycleVerdict[] = [
+      { taskId: 'T-p-a', outcome: 'accepted', note: '验收通过' },
+      { taskId: 'T-p-e', outcome: 'escalated', note: '升级人工' },
+    ];
+    const out = insertCycleSummary(sessChatId, 1, verdicts, 'normal');
+    expect(out).toEqual({ status: 'inserted' });
+    expect(pushSessionMessageMock).toHaveBeenCalledTimes(1);
+    const pushed = pushSessionMessageMock.mock.calls[0]![0] as MessageRow;
+    expect(pushed.id).toBeTruthy();
+    expect(pushed.sessionId).toBe(sessChatId);
+    expect(pushed.sender).toBe('system');
+    expect(pushed.eventType).toBe('cycle_summary');
+    const body = JSON.parse(pushed.body) as {
+      cycleNo: number;
+      variant: string;
+      verdicts: CycleVerdict[];
+      conclusion: string;
+    };
+    expect(body.cycleNo).toBe(1);
+    expect(body.variant).toBe('normal');
+    expect(body.verdicts).toEqual(verdicts);
+    expect(typeof body.conclusion).toBe('string');
+    expect(body.conclusion.length).toBeGreaterThan(0);
+  });
+
+  it('⑧b 幂等 exists no-op 零推送（首卡推 1 次，同周期二次产卡不推）', () => {
+    insertCycleSummary(sessChatId, 1, [], 'normal');
+    expect(pushSessionMessageMock).toHaveBeenCalledTimes(1);
+    pushSessionMessageMock.mockReset();
+
+    const second = insertCycleSummary(sessChatId, 1, [], 'normal');
+    expect(second.status).toBe('exists');
+    expect(pushSessionMessageMock).not.toHaveBeenCalled();
+    // 首卡 verdicts 不被二次调用清写
+    expect(getCycleSummary(sessChatId, 1)!.verdicts).toHaveLength(0);
+  });
+
+  it('⑧c 推送抛错不外溢（fire-safe）：不抛，落库与 inserted 语义照常', () => {
+    pushSessionMessageMock.mockImplementation(() => {
+      throw new Error('webContents 推送失败');
+    });
+    expect(() => insertCycleSummary(sessChatId, 1, [], 'normal')).not.toThrow();
+    expect(getCycleSummary(sessChatId, 1)).not.toBeNull();
   });
 });
