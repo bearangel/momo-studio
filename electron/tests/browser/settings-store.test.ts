@@ -56,7 +56,7 @@ describe('BrowserSettingsStore.read', () => {
       blacklist: [],
       whitelist: [],
       sidebarCollapsed: false,
-      sidebarWidth: 380,
+      sidebarWidth: 350,
       agentWaitMs: 120_000,
       idleAutoReleaseMs: 90_000,
     });

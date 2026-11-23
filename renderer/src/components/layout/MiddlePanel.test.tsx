@@ -43,7 +43,7 @@ vi.mock('../task-board/TaskBoardView', () => ({ TaskBoardView: () => <div /> }))
 vi.mock('../workgroup/WorkgroupView', () => ({
   WorkgroupView: () => <div data-testid="workgroup-view-stub" />,
 }));
-vi.mock('../workspace/BrowserSidebar', () => ({ BrowserSidebar: () => <div /> }));
+vi.mock('./RightDock', () => ({ RightDock: () => <div data-testid="right-dock-stub" /> }));
 vi.mock('../plugins/PanelPageView', () => ({ PanelPageView: () => <div /> }));
 vi.mock('../hub/RemoteSessionPanel', () => ({
   RemoteSessionPanel: ({ sessionId, footerSlot }: { sessionId: string; footerSlot?: React.ReactNode }) => (

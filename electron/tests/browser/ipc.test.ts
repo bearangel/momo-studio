@@ -778,7 +778,7 @@ describe('browser:getSettings', () => {
       blacklist: [],
       whitelist: [],
       sidebarCollapsed: false,
-      sidebarWidth: 380,
+      sidebarWidth: 350,
       agentWaitMs: 120_000,
       idleAutoReleaseMs: 90_000,
     });

@@ -18,7 +18,7 @@ import { RoomToolBudgetBadge } from '../im/RoomToolBudgetBadge';
 import { ExportChatButton } from '../im/ExportChatButton';
 import { TaskProgressButton } from '../im/TaskProgressButton';
 import { InFlightPanel } from '../im/InFlightPanel';
-import { RunPanel } from '../im/RunPanel';
+import { RightDock } from './RightDock';
 import { RemoteSessionPanel } from '../hub/RemoteSessionPanel';
 import { RemoteSessionStatusInline } from '../hub/RemoteSessionStatusInline';
 import { isLocalExecution } from '../../lib/is-local-execution';
@@ -36,7 +36,6 @@ import { CreateWorkspaceDialog } from '../workspace/CreateWorkspaceDialog';
 import { EmptyState } from '../ui/EmptyState';
 import { SidebarRestoreButton } from './SidebarRestoreButton';
 // v2.7 Task 8：浏览器侧栏 chrome（占位区由主进程 WebContentsView 叠加渲染）
-import { BrowserSidebar } from '../workspace/BrowserSidebar';
 import { PanelPageView } from '../plugins/PanelPageView';
 
 /**
@@ -268,13 +267,9 @@ export function MiddlePanel() {
             </>
           )}
         </div>
-        {/* C3 Task 2：运行面板 Dock（spec §8.3——周期过程呈现主战场，锚点行
-            L271 BrowserSidebar 同级插入；仅协作会话渲染、窄屏转底部抽屉，
-            挂载门控在组件内部——快速/任务执行会话返回 null */}
-        <RunPanel />
-        {/* v2.7 Task 8：浏览器侧栏（spec §2.1 布局——chat 列右侧兄弟节点；
-            chrome 属 renderer，页面内容由主进程按占位区 rect 叠加） */}
-        <BrowserSidebar workspaceId={workspace.id} />
+        {/* UX rev2 ④：右侧单一 Dock（浏览器 + 运行共用——Tab 条切换，宽度/
+            折叠 Dock 级；原 RunPanel + BrowserSidebar 同级兄弟装配退役） */}
+        <RightDock workspaceId={workspace.id} />
       </div>
     );
   }

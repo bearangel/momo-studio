@@ -11,10 +11,8 @@
 //     setSidebarBounds（rect 参数来自 getBoundingClientRect）；卸载 disconnect；
 //     隐藏态不上报（隐藏过渡帧一次性零报除外）
 //   - TabsBar / DevServerDropdown IPC 接线（openTab→switchTab / closeTab / userNavigate）
-//   - 宽度受控 / 拖拽 / 键盘（280-720）：getSettings 还原（含越界钳制）；
-//     左缘手柄 pointerdown → window pointermove 实时变宽 → pointerup 单次落库；
-//     双向钳制；ArrowLeft/Right ±16 + Home/End 逐键落库；拖拽与还原竞速守卫；
-//     隐藏竖条不受宽度受控化影响
+//   - UX rev2 ④：宽度域退役（280-720 受控/拖拽/键盘/竞速守卫用例随实现迁移
+//     lib/use-dock-width.test + layout/RightDock.test——本组件填满 Dock 内容区）
 //
 // v2.7 review fix C2 移除「鼠标接管 overlay」describe 块：接管唯一入口是 main 进程
 // 原生 overlay view（view-factory.ts showOverlay），OS 合成层序 native overlay →
@@ -427,13 +425,10 @@ describe('BrowserSidebar·可见性初始态（per-session，spec §9.1）', () 
     expect(screen.queryByTestId('browser-placeholder')).not.toBeInTheDocument();
   });
 
-  it('落库 sidebarCollapsed 不再影响初始可见性（per-session store 是唯一真相源，getSettings 只管宽度）', async () => {
+  it('落库 sidebarCollapsed 不再影响初始可见性（per-session store 是唯一真相源；UX rev2 ④起宽度/设置读取归 Dock）', async () => {
     getSettingsMock.mockResolvedValue(mkSettings({ sidebarCollapsed: true, sidebarWidth: 520 }));
     render(<BrowserSidebar workspaceId="w1" />);
     // s1 有可见记录（beforeEach 默认 true）→ 仍展开；落库折叠值被忽略
-    await waitFor(() =>
-      expect(screen.getByTestId('browser-sidebar')).toHaveStyle({ width: '520px' }),
-    );
     expect(screen.getByTestId('browser-placeholder')).toBeInTheDocument();
     expect(screen.getByRole('textbox')).toBeInTheDocument();
   });
@@ -448,14 +443,6 @@ describe('BrowserSidebar·可见性初始态（per-session，spec §9.1）', () 
     });
     expect(await screen.findByRole('button', { name: '展开浏览器侧栏' })).toBeInTheDocument();
     expect(useBrowserVisibilityStore.getState().isVisible('s1')).toBe(false);
-  });
-
-  it('getSettings 拒绝 → 宽度回默认 + chrome 骨架照常（初始态是体验性增强，不阻塞）', async () => {
-    getSettingsMock.mockRejectedValue(new Error('boot 早期通道未就绪'));
-    render(<BrowserSidebar workspaceId="w1" />);
-    await screen.findByText('Example');
-    expect(screen.getByTestId('browser-placeholder')).toBeInTheDocument();
-    expect(screen.getByTestId('browser-sidebar')).toHaveStyle({ width: '380px' });
   });
 });
 
@@ -680,139 +667,6 @@ describe('BrowserSidebar·释放与 tabs / 探活接线', () => {
     // chrome 仍可用（地址栏在、折叠钮在）
     expect(screen.getByRole('textbox')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '折叠浏览器侧栏' })).toBeInTheDocument();
-  });
-});
-
-describe('BrowserSidebar·宽度受控 / 拖拽 / 键盘（280-720）', () => {
-  it('挂载读 getSettings → sidebarWidth 落库值即容器宽度（inline style）；还原只读不写', async () => {
-    getSettingsMock.mockResolvedValue(mkSettings({ sidebarWidth: 520 }));
-    render(<BrowserSidebar workspaceId="w1" />);
-    await waitFor(() =>
-      expect(screen.getByTestId('browser-sidebar')).toHaveStyle({ width: '520px' }),
-    );
-    expect(updateSettingsMock).not.toHaveBeenCalled();
-  });
-
-  it('落库宽度越界（旧库脏值防御）→ 还原时钳制回 720 上界', async () => {
-    getSettingsMock.mockResolvedValue(mkSettings({ sidebarWidth: 9999 }));
-    render(<BrowserSidebar workspaceId="w1" />);
-    await waitFor(() =>
-      expect(screen.getByTestId('browser-sidebar')).toHaveStyle({ width: '720px' }),
-    );
-  });
-
-  it('拖拽（左缘手柄，向左拖 = 加宽）：down(600) → move(520) 实时 460 → up 单次落库 460', async () => {
-    render(<BrowserSidebar workspaceId="w1" />);
-    const handle = await screen.findByRole('separator', { name: '调整浏览器侧栏宽度' });
-    expect(screen.getByTestId('browser-sidebar')).toHaveStyle({ width: '380px' });
-
-    fireEvent.pointerDown(handle, { clientX: 600 });
-    fireEvent.pointerMove(window, { clientX: 520 });
-    // 拖拽中本地实时生效，不写 IPC（写释放不写拖动中）
-    expect(screen.getByTestId('browser-sidebar')).toHaveStyle({ width: '460px' });
-    expect(updateSettingsMock).not.toHaveBeenCalled();
-
-    fireEvent.pointerUp(window, { clientX: 520 });
-    await waitFor(() => expect(updateSettingsMock).toHaveBeenCalledTimes(1));
-    expect(updateSettingsMock).toHaveBeenCalledWith('w1', { sidebarWidth: 460 });
-    expect(screen.getByTestId('browser-sidebar')).toHaveStyle({ width: '460px' });
-  });
-
-  it('钳制上界：向左拖超界（380+1000）→ 720 落库', async () => {
-    render(<BrowserSidebar workspaceId="w1" />);
-    const handle = await screen.findByRole('separator');
-    fireEvent.pointerDown(handle, { clientX: 600 });
-    fireEvent.pointerMove(window, { clientX: -400 });
-    fireEvent.pointerUp(window, { clientX: -400 });
-    await waitFor(() =>
-      expect(updateSettingsMock).toHaveBeenCalledWith('w1', { sidebarWidth: 720 }),
-    );
-    expect(screen.getByTestId('browser-sidebar')).toHaveStyle({ width: '720px' });
-  });
-
-  it('钳制下界：向右拖超界（380-500）→ 280 落库', async () => {
-    render(<BrowserSidebar workspaceId="w1" />);
-    const handle = await screen.findByRole('separator');
-    fireEvent.pointerDown(handle, { clientX: 600 });
-    fireEvent.pointerMove(window, { clientX: 1100 });
-    fireEvent.pointerUp(window, { clientX: 1100 });
-    await waitFor(() =>
-      expect(updateSettingsMock).toHaveBeenCalledWith('w1', { sidebarWidth: 280 }),
-    );
-    expect(screen.getByTestId('browser-sidebar')).toHaveStyle({ width: '280px' });
-  });
-
-  it('键盘：ArrowLeft +16 / ArrowRight -16（左=加宽，同拖拽语义），逐键即时落库；Home/End 直达边界', async () => {
-    render(<BrowserSidebar workspaceId="w1" />);
-    const handle = await screen.findByRole('separator');
-    const container = screen.getByTestId('browser-sidebar');
-
-    fireEvent.keyDown(handle, { key: 'ArrowLeft' });
-    expect(container).toHaveStyle({ width: '396px' });
-    expect(updateSettingsMock).toHaveBeenCalledWith('w1', { sidebarWidth: 396 });
-
-    fireEvent.keyDown(handle, { key: 'ArrowRight' });
-    expect(container).toHaveStyle({ width: '380px' });
-    expect(updateSettingsMock).toHaveBeenCalledWith('w1', { sidebarWidth: 380 });
-
-    fireEvent.keyDown(handle, { key: 'Home' });
-    expect(container).toHaveStyle({ width: '280px' });
-    expect(updateSettingsMock).toHaveBeenCalledWith('w1', { sidebarWidth: 280 });
-
-    fireEvent.keyDown(handle, { key: 'End' });
-    expect(container).toHaveStyle({ width: '720px' });
-    expect(updateSettingsMock).toHaveBeenCalledWith('w1', { sidebarWidth: 720 });
-  });
-
-  it('拖拽先于 getSettings 返回 → 晚到的落库宽度不覆盖用户拖拽结果（还原竞速守卫）', async () => {
-    let resolveSettings: (s: BrowserSettings) => void = () => {};
-    getSettingsMock.mockReturnValue(
-      new Promise<BrowserSettings>((res) => {
-        resolveSettings = res;
-      }),
-    );
-    render(<BrowserSidebar workspaceId="w1" />);
-    const handle = await screen.findByRole('separator');
-
-    fireEvent.pointerDown(handle, { clientX: 600 });
-    fireEvent.pointerMove(window, { clientX: 540 }); // +60 → 440
-    fireEvent.pointerUp(window, { clientX: 540 });
-
-    await act(async () => {
-      resolveSettings(mkSettings({ sidebarWidth: 380 }));
-    });
-    expect(screen.getByTestId('browser-sidebar')).toHaveStyle({ width: '440px' });
-  });
-
-  it('手柄是 chrome 列的前置兄弟（flex 行列结构）——占位区 rect 自手柄右侧起算，原生视图不再盖住手柄（bug 1）', async () => {
-    render(<BrowserSidebar workspaceId="w1" />);
-    const outer = await screen.findByTestId('browser-sidebar');
-    const resizer = screen.getByTestId('browser-sidebar-resizer');
-    const placeholder = screen.getByTestId('browser-placeholder');
-    // jsdom 不执行布局，无法断言 rect 几何——锁 DOM 结构序：手柄是外层容器
-    // 首个子元素（无前置兄弟），占位区所在的 chrome 列紧随其后为 next sibling
-    expect(resizer.parentElement).toBe(outer);
-    expect(resizer.previousElementSibling).toBeNull();
-    const chromeColumn = placeholder.parentElement;
-    expect(chromeColumn).toBeTruthy();
-    expect(resizer.nextElementSibling).toBe(chromeColumn);
-    // 手柄不得回归绝对定位：absolute 脱离文档流，4px 命中区落进占位区 rect 起点
-    // 之内即被原生 WebContentsView（OS 合成层高于一切 renderer 内容）盖住——
-    // z-index 无解，正是 bug 1 根因
-    expect(resizer.className).not.toContain('absolute');
-    expect(outer.className).not.toContain('relative');
-  });
-
-  it('缺省收起竖条不受宽度受控化影响：保持 w-10 静态宽、无手柄、无 inline width', async () => {
-    getSettingsMock.mockResolvedValue(
-      mkSettings({ sidebarCollapsed: true, sidebarWidth: 520 }),
-    );
-    useBrowserVisibilityStore.setState({ visibilityBySession: {} });
-    render(<BrowserSidebar workspaceId="w1" />);
-    const strip = await screen.findByTestId('browser-sidebar');
-    expect(strip.className).toContain('w-10');
-    expect(strip.style.width).toBe('');
-    expect(screen.queryByRole('separator')).not.toBeInTheDocument();
   });
 });
 

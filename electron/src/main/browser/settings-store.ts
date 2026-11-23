@@ -42,7 +42,9 @@ export const DEFAULT_BROWSER_SETTINGS: BrowserSettings = {
   blacklist: [],
   whitelist: [],
   sidebarCollapsed: false,
-  sidebarWidth: 380,
+  // UX rev2 ②（2026-11-23）：sidebarWidth 语义上提为「右侧 Dock 宽度」（浏览器
+  // + 运行共用）；缺省 380→350（用户定值）。旧库已有落库值照读不迁移。
+  sidebarWidth: 350,
   agentWaitMs: 120_000,
   idleAutoReleaseMs: 90_000,
 };

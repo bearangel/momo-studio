@@ -11,7 +11,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ipc } from '../ipc/client';
 
-/** 缺省宽度（px）——与 main 侧 DEFAULT_BROWSER_SETTINGS.sidebarWidth 对齐（T4 同步改 380→350） */
+/** 缺省宽度（px）——与 main 侧 DEFAULT_BROWSER_SETTINGS.sidebarWidth 对齐（380→350，UX rev2 ②用户定值） */
 export const DOCK_WIDTH_DEFAULT = 350;
 
 /** 下限（px） */

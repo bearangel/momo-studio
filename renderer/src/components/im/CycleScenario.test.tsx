@@ -197,7 +197,7 @@ beforeEach(() => {
   window.HTMLElement.prototype.scrollTo = () => {};
   window.HTMLElement.prototype.scrollIntoView = () => {};
   Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true });
-  useRunPanelStore.setState({ collapsed: false, focus: null });
+  useRunPanelStore.setState({ focus: null });
   sessionState.activeSessionId = 'ses-flow';
   sessionState.sessions = [
     {

@@ -156,7 +156,7 @@ beforeEach(() => {
   // jsdom 默认 innerWidth=1024（< 1100 阈值）——宽屏用例统一抬到 1280；
   // 窄屏用例自行覆写（configurable: true 保证可覆写）
   Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true });
-  useRunPanelStore.setState({ collapsed: false, focus: null });
+  useRunPanelStore.setState({ focus: null });
   taskState.tasks = [];
   laneState.laneStatusByTask = new Map();
 });
@@ -168,14 +168,9 @@ describe('RunPanel 挂载门控', () => {
     expect(screen.getByTestId('run-panel')).toBeInTheDocument();
   });
 
-  it('UX rev2 ②：宽屏 dock 默认宽 350 + 左缘拖拽手柄在位', () => {
-    Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true });
-    setCollabSession([anchorMsg('an-1', 1, ['T-a'], 'open')]);
-    render(<RunPanel />);
-    const aside = screen.getByTestId('run-panel');
-    expect(aside.style.width).toBe('350px');
-    expect(screen.getByTestId('run-panel-resize')).toBeInTheDocument();
-  });
+  // UX rev2 ④：宽度/折叠/窄屏抽屉语义上提 layout/RightDock（Dock 级）——
+  // 本套件只锁内容体契约（门控/分组/链卡/联动）；宽度域见 use-dock-width.test，
+  // Tab/折叠/抽屉形态见 RightDock.test
 
   it('UX rev2 ③：链卡头 = agent 名 · 标题（instanceId 经成员表解析）', () => {
     Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true });
@@ -318,52 +313,6 @@ describe('RunPanel 周期分组与链卡', () => {
     }
   });
 
-  it('折叠态：collapsed → 细条 + 展开按钮；锚点点击自动展开', () => {
-    setCollabSession([anchorMsg('an-1', 1, ['T-a'], 'open')]);
-    useRunPanelStore.setState({ collapsed: true });
-    render(<RunPanel />);
-    const strip = screen.getByTestId('run-panel-collapsed');
-    expect(strip).toBeInTheDocument();
-    expect(screen.queryByTestId('run-cycle-1')).not.toBeInTheDocument();
-    // 桥定位强制展开（focusCycle 语义）
-    act(() => {
-      useRunPanelStore.getState().focusCycle(1);
-    });
-    expect(screen.getByTestId('run-cycle-1')).toBeInTheDocument();
-  });
-});
-
-describe('RunPanel 窄屏抽屉', () => {
-  afterEach(() => {
-    // 还原宽屏基准（beforeEach 会重设 1280，此处显式复位防后续套件读到 900）
-    Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true });
-  });
-
-  it('窄屏 <1100px → 底部抽屉形态（data-mode=drawer）', () => {
-    Object.defineProperty(window, 'innerWidth', { value: 900, configurable: true });
-    window.dispatchEvent(new Event('resize'));
-    setCollabSession([anchorMsg('an-1', 1, ['T-a'], 'open')]);
-    render(<RunPanel />);
-    expect(screen.getByTestId('run-panel').dataset.mode).toBe('drawer');
-  });
-
-  it('宽屏 → 右侧 Dock 形态（data-mode=dock）', () => {
-    setCollabSession([anchorMsg('an-1', 1, ['T-a'], 'open')]);
-    render(<RunPanel />);
-    expect(screen.getByTestId('run-panel').dataset.mode).toBe('dock');
-  });
-
-  it('resize 跨阈值 → 形态切换（resize 监听）', () => {
-    setCollabSession([anchorMsg('an-1', 1, ['T-a'], 'open')]);
-    render(<RunPanel />);
-    expect(screen.getByTestId('run-panel').dataset.mode).toBe('dock');
-    // 原生 resize 事件外的 setState 走微任务批处理——act 内派发并冲刷
-    act(() => {
-      Object.defineProperty(window, 'innerWidth', { value: 800, configurable: true });
-      window.dispatchEvent(new Event('resize'));
-    });
-    expect(screen.getByTestId('run-panel').dataset.mode).toBe('drawer');
-  });
 });
 
 // ── C4：未分组链兜底组（周期会话中未被锚点覆盖的 dispatch 链）──────────────

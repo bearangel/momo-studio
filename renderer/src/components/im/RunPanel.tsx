@@ -1,41 +1,34 @@
 // renderer/src/components/im/RunPanel.tsx
 //
-// 运行面板 Dock（C3 T2，spec §8.3「UI 方案 1」）：MiddlePanel BrowserSidebar
-// 同级插入的右侧可折叠面板（默认协作会话展开、快速/任务执行会话不渲染）。
+// 运行面板内容体（C3 T2 spec §8.3 + UX rev2 ④ rev2）：右侧 Dock 的
+// 「运行」tab 内容（Dock 级宽度/折叠/Tab 条归 layout/RightDock）。
 //   - 结构：顶部 = 进行中周期分组（锚点行数据链卡片），下方 = 历史周期折叠
 //     组（锚点 closed 驱动、汇总变体富化——锚点闭合是终态权威信号，缺卡
 //     降级「已闭合」标题，C2 fail-soft 纪律），末尾 = 「未分组」兜底组
 //     （C4：周期会话中未被任何锚点 taskIds 覆盖的 dispatch 链——bg 链 /
 //     锚点维护失败链，此前既无泳道也无分组不可见；空则不渲染，链卡同款实时）
-//   - 链卡片：RunChainCard（TaskChip + phase 徽标 + 调用数/耗时 + 最新事件
-//     一行 + 展开过程事件）；数据源 = lane-status 通道 + 周期锚点 payload +
-//     task store（live 补行 C1 已建）
-//   - 锚点联动：run-panel.store 桥 focusCycle/focusChain → 展开面板 + 滚动
-//     到周期分组或链卡片 + 1.6s 淡出高亮（run-cycle-hl）
-//   - 「只看运行中」过滤：面板头右侧 Switch（开 → 仅非终态链卡、空组隐藏）
-//   - 窄屏 <1100px：面板转底部抽屉（resize 监听——最小面，先例
-//     browser-sidebar-rect.store useSafeArea；无容器查询依赖）
+//   - 链卡片：RunChainCard（agent 名 · 标题 + phase 徽标 + 调用数/耗时 +
+//     最新事件一行 + 展开过程事件）；数据源 = lane-status 通道 + 周期锚点
+//     payload + task store（live 补行 C1 已建）
+//   - 锚点联动：run-panel.store 桥 focusCycle/focusChain → reveal run +
+//     滚动到周期分组或链卡片 + 1.6s 淡出高亮（run-cycle-hl）
+//   - 「只看运行中」过滤：内容头右侧 Switch（开 → 仅非终态链卡、空组隐藏）
 import { useEffect, useMemo, useState } from 'react';
-import { Activity, ChevronDown, ChevronRight, PanelBottomClose, PanelBottomOpen, PanelRightClose, PanelRightOpen } from 'lucide-react';
+import { Activity, ChevronDown, ChevronRight } from 'lucide-react';
 import type { ImMessage, LaneStatus, TaskRow } from '../../ipc/types';
 import { useSessionStore } from '../../stores/session.store';
 import { useTaskStore } from '../../stores/task.store';
 import { useLaneStore } from '../../stores/lane.store';
 import { useRunPanelStore } from '../../stores/run-panel.store';
 import { useBotNameMap, useAgentNameByInstance } from '../../lib/useBotNames';
-import { useDockWidth, DOCK_WIDTH_MIN, dockWidthMax } from '../../lib/use-dock-width';
 import { deriveLanePhase } from '../../lib/task-status';
 import { deriveSessionType } from '../../lib/session-type';
 import { buildCycleIndex, type CycleIndexEntry } from '../../lib/cycle-rows';
 import { isTopLevelMessage, isLaneMilestoneRow } from '../../lib/locate-message';
 import { cn } from '../../lib/cn';
 import { EmptyState } from '../ui/EmptyState';
-import { IconButton } from '../ui/IconButton';
 import { Switch } from '../ui/Switch';
 import { RunChainCard } from './RunChainCard';
-
-/** 窄屏阈值（spec §8.3：<1100px 面板转底部抽屉） */
-const NARROW_VIEWPORT_PX = 1100;
 
 /** 联动高亮淡出时长（ms）——锚点点击 → 周期分组高亮 1.6s 淡出 */
 const HL_FADE_MS = 1600;
@@ -73,17 +66,6 @@ function variantLabelOf(entry: CycleIndexEntry): string | null {
     case 'guard':
       return '守卫升级闭合';
   }
-}
-
-/** 窄屏判定（resize 监听——先例 useSafeArea；选最小面：无容器查询/断点依赖） */
-function useNarrowViewport(): boolean {
-  const [narrow, setNarrow] = useState(() => window.innerWidth < NARROW_VIEWPORT_PX);
-  useEffect(() => {
-    const onResize = (): void => setNarrow(window.innerWidth < NARROW_VIEWPORT_PX);
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, []);
-  return narrow;
 }
 
 interface CycleGroupProps {
@@ -181,22 +163,17 @@ function CycleGroup({
   );
 }
 
-function RunPanelBody({ sessionId, workspaceId }: { sessionId: string; workspaceId: string | null }) {
+export function RunPanelBody({ sessionId }: { sessionId: string; workspaceId?: string | null }) {
   const messages = useSessionStore((s) => s.messagesBySession.get(sessionId));
   const tasks = useTaskStore((s) => s.tasks);
   const laneStatusByTask = useLaneStore((s) => s.laneStatusByTask);
-  const collapsed = useRunPanelStore((s) => s.collapsed);
-  const setCollapsed = useRunPanelStore((s) => s.setCollapsed);
   const focus = useRunPanelStore((s) => s.focus);
   const clearFocus = useRunPanelStore((s) => s.clearFocus);
   const [runningOnly, setRunningOnly] = useState(false);
   const [expandedHistory, setExpandedHistory] = useState<ReadonlySet<number>>(() => new Set());
-  const narrow = useNarrowViewport();
   const botNameByUserId = useBotNameMap();
   // UX rev2 ③：链卡头 agent 名解析表（instanceId → agentName）
   const agentNameByInstance = useAgentNameByInstance();
-  // UX rev2 ②：宽度域（350 缺省 / 280 下限 / 80% 视口上限 / 拖拽 + 键盘 / 持久化）
-  const { width, handleDragStart, handleKeyDown } = useDockWidth(workspaceId);
 
   const cycleIndex = useMemo(() => buildCycleIndex(messages ?? []), [messages]);
   /** 周期分组视图（cycleNo 升序）：最新 open 锚点 = 进行中组，其余 = 历史组 */
@@ -321,65 +298,12 @@ function RunPanelBody({ sessionId, workspaceId }: { sessionId: string; workspace
     agentNameByInstance,
   };
 
-  if (collapsed) {
-    return narrow ? (
-      <IconButton
-        aria-label="展开运行面板"
-        data-testid="run-panel-collapsed"
-        title="展开运行面板"
-        onClick={() => setCollapsed(false)}
-        className="absolute bottom-3 right-3 z-30 border border-subtle bg-surface-1 shadow-sm"
-      >
-        <PanelBottomOpen size={16} strokeWidth={1.75} aria-hidden />
-      </IconButton>
-    ) : (
-      <div
-        data-testid="run-panel-collapsed"
-        className="flex w-9 shrink-0 flex-col items-center border-l border-subtle bg-surface-1 py-2"
-      >
-        <IconButton
-          aria-label="展开运行面板"
-          title="展开运行面板"
-          onClick={() => setCollapsed(false)}
-        >
-          <PanelRightOpen size={16} strokeWidth={1.75} aria-hidden />
-        </IconButton>
-      </div>
-    );
-  }
-
   return (
-    <aside
+    <div
       data-testid="run-panel"
-      data-mode={narrow ? 'drawer' : 'dock'}
-      className={cn(
-        'relative flex flex-col border-subtle bg-surface-1',
-        narrow
-          ? 'absolute inset-x-0 bottom-0 z-30 h-[45%] border-t'
-          : 'shrink-0 border-l',
-      )}
-      style={narrow ? undefined : { width: `${width}px` }}
+      // UX rev2 ④：宽度/折叠/Tab 条归 RightDock（Dock 级）——本组件纯内容体
+      className="flex min-h-0 flex-1 flex-col"
     >
-      {/* UX rev2 ②：左缘拖拽/键盘调宽手柄（BrowserSidebar resizer 同范式——
-          触摸态静态近似：hover/focus 显 accent；宽度是动态数值走 inline style，
-          设计系统许可的动态宽度模式） */}
-      {!narrow && (
-        <div
-          role="separator"
-          aria-orientation="vertical"
-          aria-label="调整运行面板宽度"
-          aria-valuemin={DOCK_WIDTH_MIN}
-          aria-valuemax={dockWidthMax()}
-          aria-valuenow={width}
-          tabIndex={0}
-          data-testid="run-panel-resize"
-          onMouseDown={handleDragStart}
-          onKeyDown={handleKeyDown}
-          className="absolute inset-y-0 -left-1 z-10 flex w-2 cursor-col-resize touch-none items-center justify-center"
-        >
-          <span className="w-0.5 self-stretch rounded bg-subtle transition-colors hover:bg-accent-500 focus-visible:bg-accent-500" />
-        </div>
-      )}
       <RunPanelHlStyle />
       <div className="flex shrink-0 items-center gap-2 border-b border-subtle px-3 py-2">
         <Activity size={14} strokeWidth={1.75} aria-hidden className="text-secondary" />
@@ -389,17 +313,6 @@ function RunPanelBody({ sessionId, workspaceId }: { sessionId: string; workspace
           只看运行中
           <Switch checked={runningOnly} onChange={setRunningOnly} aria-label="只看运行中" />
         </span>
-        <IconButton
-          aria-label="折叠运行面板"
-          title="折叠运行面板"
-          onClick={() => setCollapsed(true)}
-        >
-          {narrow ? (
-            <PanelBottomClose size={16} strokeWidth={1.75} aria-hidden />
-          ) : (
-            <PanelRightClose size={16} strokeWidth={1.75} aria-hidden />
-          )}
-        </IconButton>
       </div>
       <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-2" data-testid="run-panel-body">
         {groups.length === 0 ? (
@@ -447,14 +360,15 @@ function RunPanelBody({ sessionId, workspaceId }: { sessionId: string; workspace
           </>
         )}
       </div>
-    </aside>
+    </div>
   );
 }
 
 /**
- * 面板入口（MiddlePanel L271 BrowserSidebar 同级插入）：仅协作会话渲染——
- * 快速会话/任务执行会话隐藏（spec §8.3）；会话类型判定走 lib/session-type
- * 单源（kind 优先 → sessionType → 成员数兜底）。
+ * 面板独立入口（兼容门控包装：CycleScenario 等直接挂面板内容的场景）：
+ * 仅协作会话渲染——快速会话/任务执行会话不渲染（spec §8.3）；会话类型
+ * 判定走 lib/session-type 单源（kind 优先 → sessionType → 成员数兜底）。
+ * 生产装配走 layout/RightDock（运行 tab 内容 = RunPanelBody）。
  */
 export function RunPanel() {
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
@@ -463,5 +377,5 @@ export function RunPanel() {
   );
   if (activeSessionId === null || session === undefined) return null;
   if (deriveSessionType(session) !== 'collab') return null;
-  return <RunPanelBody sessionId={activeSessionId} workspaceId={session.workspaceId ?? null} />;
+  return <RunPanelBody sessionId={activeSessionId} />;
 }

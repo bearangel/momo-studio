@@ -30,18 +30,13 @@ import { TakeoverIndicator } from './TakeoverIndicator';
 
 interface Props {
   workspaceId: string;
+  /**
+   * agent 导航 expandHint 联动入口（UX rev2 ④）：BrowserSidebar 订阅到
+   * expandHint（本会话应展开浏览器）时回调——RightDock 借此切到浏览器 tab
+   * （visible 置位仍走本组件内部 store）。
+   */
+  onReveal?: () => void;
 }
-
-// ---- 侧栏宽度域（280..720，默认 380）——与 main 侧 browser:updateSettings 的数值校验对齐 ----
-const SIDEBAR_WIDTH_DEFAULT = 380;
-const SIDEBAR_WIDTH_MIN = 280;
-const SIDEBAR_WIDTH_MAX = 720;
-
-/** 宽度钳制（拖拽 / 键盘 / 落库值还原三路共用）：越界收边界、四舍五入、非有限值回默认 */
-const clampSidebarWidth = (w: number): number => {
-  if (!Number.isFinite(w)) return SIDEBAR_WIDTH_DEFAULT;
-  return Math.min(SIDEBAR_WIDTH_MAX, Math.max(SIDEBAR_WIDTH_MIN, Math.round(w)));
-};
 
 /** ownerId 复合解析（格式真相源：electron browser-tools.ts 装配端 `${sessionId}:${agentInstanceId}`）。
  *  取首个 ':' 后段还原 agentInstanceId；'user'（无冒号）原样返回（查找落空 → 不渲染徽标）。 */
@@ -49,19 +44,11 @@ export function parseOwnerAgentId(owner: string): string {
   return owner.includes(':') ? owner.slice(owner.indexOf(':') + 1) : owner;
 }
 
-export function BrowserSidebar({ workspaceId }: Props) {
+export function BrowserSidebar({ workspaceId, onReveal }: Props) {
   const [state, setState] = useState<BrowserState | null>(null);
-  const [width, setWidth] = useState(SIDEBAR_WIDTH_DEFAULT);
-  const [dragging, setDragging] = useState(false);
   const placeholderRef = useRef<HTMLDivElement | null>(null);
   // 安全区真相源：容器 rect 经下方 report() 写 browser-sidebar-rect store
   const containerRef = useRef<HTMLDivElement | null>(null);
-  // 宽度还原竞速守卫：读取返回前用户已拖拽/键盘调宽 → 晚到的落库值不覆盖
-  const widthUserTouchedRef = useRef(false);
-  // 拖拽手势上下文：起点 clientX / 起始宽度；lastX 记录最新位置供 up 时提交（防 state 闭包过期）
-  const dragStartRef = useRef<{ x: number; width: number } | null>(null);
-  const lastXRef = useRef(0);
-
   // 可见性（归属制 spec §9.1）：per-session 记忆，新会话缺省收起——
   // renderer 是可见性真相源，销毁/隐藏语义在 main（setSidebarVisible）
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
@@ -80,28 +67,6 @@ export function BrowserSidebar({ workspaceId }: Props) {
     (owner: string): string | undefined => members.find((m) => m.instanceId === parseOwnerAgentId(owner))?.agentName,
     [members],
   );
-
-  // 宽度初始态跨重启闭环：挂载 / 切 ws 读 getSettings，sidebarWidth 落库值即
-  // 初始态。读取失败保持默认宽度（体验性增强不阻塞骨架）。
-  useEffect(() => {
-    widthUserTouchedRef.current = false;
-    let cancelled = false;
-    ipc.browser
-      .getSettings(workspaceId)
-      .then((s) => {
-        if (cancelled) return;
-        // 落库宽度越界 / 非有限值同样钳制回有效域（防御旧库脏值撑破布局）
-        if (!widthUserTouchedRef.current) {
-          setWidth(clampSidebarWidth(s.sidebarWidth));
-        }
-      })
-      .catch(() => {
-        // 静默：默认宽度兜底，后续用户操作照常走拖拽 / 键盘
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [workspaceId]);
 
   // 挂载 / 切 workspace 拉全量。失败不阻塞 chrome 骨架——订阅推送兜底
   //（boot 早期 / ws 未激活时 getState 可能拒绝，占位区与地址栏仍可用）。
@@ -133,6 +98,8 @@ export function BrowserSidebar({ workspaceId }: Props) {
       const sid = useSessionStore.getState().activeSessionId;
       if (next.expandHint && sid !== null) {
         useBrowserVisibilityStore.getState().setVisible(sid, true);
+        // UX rev2 ④：expandHint 联动 Dock——切到浏览器 tab（回调由 RightDock 注入）
+        onReveal?.();
       }
     });
     return unsubscribe;
@@ -214,79 +181,6 @@ export function BrowserSidebar({ workspaceId }: Props) {
     useBrowserVisibilityStore.getState().setVisible(activeSessionId, !visible);
   };
 
-  // 宽度落库单点（拖拽释放 / 键盘逐键共用）：写失败静默——本次会话宽度仍生效，
-  // 重启回退旧值（体验性增强，与折叠态同一容错位）
-  const persistWidth = (w: number): void => {
-    void ipc.browser.updateSettings(workspaceId, { sidebarWidth: w }).catch(() => {});
-  };
-
-  // 拖拽 move/up 监听挂 window（同 layout/Sidebar.tsx 先例）：真实 DOM 中
-  // setPointerCapture 后事件仍冒泡到 window，jsdom 无 capture API（try/catch
-  // guard），两环境语义一致——指针移出手柄仍可跟踪。手柄在右侧停靠侧栏的左缘：
-  // clientX 减小（向左拖）= 加宽，与 Sidebar.tsx（左停靠/右缘手柄）的 +Δx 相反。
-  // 拖拽中仅本地 setWidth（占位区 ResizeObserver 自会上报新 bounds，main 据此
-  // 调整 WebContentsView），释放时单次落库（无每帧 IPC）。
-  const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
-    widthUserTouchedRef.current = true;
-    setDragging(true);
-    dragStartRef.current = { x: e.clientX, width };
-    lastXRef.current = e.clientX;
-    try {
-      e.currentTarget.setPointerCapture(e.pointerId);
-    } catch {
-      /* jsdom: setPointerCapture not implemented */
-    }
-    const onMove = (ev: PointerEvent): void => {
-      if (!dragStartRef.current) return;
-      lastXRef.current = ev.clientX;
-      setWidth(clampSidebarWidth(dragStartRef.current.width + dragStartRef.current.x - ev.clientX));
-    };
-    // up / cancel 同路径：按最新位置一次提交（refs 取值，不吃过期 state 闭包）
-    const finish = (): void => {
-      window.removeEventListener('pointermove', onMove);
-      window.removeEventListener('pointerup', finish);
-      window.removeEventListener('pointercancel', finish);
-      const start = dragStartRef.current;
-      dragStartRef.current = null;
-      setDragging(false);
-      if (start) {
-        const final = clampSidebarWidth(start.width + start.x - lastXRef.current);
-        setWidth(final);
-        persistWidth(final);
-      }
-    };
-    window.addEventListener('pointermove', onMove);
-    window.addEventListener('pointerup', finish);
-    window.addEventListener('pointercancel', finish);
-  };
-
-  // 键盘调宽（role=separator 可聚焦）：手柄在侧栏左缘，ArrowLeft 沿拖拽语义加宽、
-  // ArrowRight 收窄；Home/End 直达边界。单次按键 = 单次写（无连发节流需求）。
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>): void => {
-    let next: number;
-    switch (e.key) {
-      case 'ArrowLeft':
-        next = width + 16;
-        break;
-      case 'ArrowRight':
-        next = width - 16;
-        break;
-      case 'Home':
-        next = SIDEBAR_WIDTH_MIN;
-        break;
-      case 'End':
-        next = SIDEBAR_WIDTH_MAX;
-        break;
-      default:
-        return;
-    }
-    e.preventDefault();
-    widthUserTouchedRef.current = true;
-    const final = clampSidebarWidth(next);
-    setWidth(final);
-    persistWidth(final);
-  };
-
   // 地址栏 / 探活下拉共用的导航入口（userNavigate 隐式接管，§3.2）
   const navigate = (url: string): Promise<void> =>
     ipc.browser.userNavigate(workspaceId, url).then(() => undefined);
@@ -341,35 +235,15 @@ export function BrowserSidebar({ workspaceId }: Props) {
   const tabs = state?.tabs ?? [];
 
   return (
+    // UX rev2 ④：宽度/拖拽手柄退役——本组件作为 RightDock「浏览器」tab 的内容
+    // 体填满 Dock 宽度（占位区 rect 走 DOM 实测自动跟随 Dock 宽度；调宽手柄
+    // 在 Dock 左缘外侧，WebContentsView 叠加层永不覆盖——原「兄弟列避让
+    // 手柄」结构随之退役）。隐藏态竖条（!visible）保持原语义。
     <div
       ref={containerRef}
       data-testid="browser-sidebar"
-      className={`flex shrink-0 ${dragging ? 'select-none' : ''}`}
-      style={{ width }}
+      className="flex min-w-0 flex-1 flex-col bg-surface-1"
     >
-      {/* 左缘宽度拖拽手柄：静态 flex 子项（w-1 兄弟列，先于 chrome 列）。原生
-          WebContentsView 按 placeholder rect 叠加在 OS 合成层（高于一切 renderer
-          内容，z-index 无解）——手柄此前绝对定位在容器左缘，其命中区落在占位区
-          rect 起点之内，页面一显示即被盖住（bug 1）。兄弟列结构让占位区 rect 从
-          手柄右侧起算（+4px），视图永不覆盖手柄。bg-subtle 即侧栏左缘视觉线
-          （原外层 border-l 语义移入此处，无双线）。宽度是数值而非颜色——inline
-          style 是设计系统许可的动态宽度模式（动态 Tailwind 任意值 class 不生成
-          CSS）。拖拽/悬停强调走 accent token（同 layout/Sidebar）。 */}
-      <div
-        role="separator"
-        aria-orientation="vertical"
-        aria-label="调整浏览器侧栏宽度"
-        aria-valuemin={SIDEBAR_WIDTH_MIN}
-        aria-valuemax={SIDEBAR_WIDTH_MAX}
-        aria-valuenow={width}
-        tabIndex={0}
-        data-testid="browser-sidebar-resizer"
-        onPointerDown={handlePointerDown}
-        onKeyDown={handleKeyDown}
-        className={`w-1 self-stretch cursor-col-resize touch-none transition-colors ${
-          dragging ? 'bg-accent-500' : 'bg-subtle hover:bg-accent-500 focus-visible:bg-accent-500'
-        }`}
-      />
       {/* chrome 列（flex-1 纵列）：既有 chrome 行 + 视图占位区 */}
       <div className="flex min-w-0 flex-1 flex-col bg-surface-1">
         {/* chrome 行 1：tabs + 接管徽标 + 信任徽标 + 折叠钮 */}
