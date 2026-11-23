@@ -832,6 +832,41 @@ describe('③⑤ 用户输入注入合批与回落（RouterService 级）', () =
   });
 
   // ════════════════════════════════════════════════════════════════════════
+  // 终审 I-1：natural/guard 闭合丢弃防抖窗口内用户消息——闭合清队列改回流。
+  // 队长终文/闭合恰是用户追问高发时刻，旧实现 clearPendingCycleInject 只删
+  // 队列不回流 → 入队后 ≤8s 内周期闭合的消息永不被处理
+  // ════════════════════════════════════════════════════════════════════════
+
+  it('终审 I-1 闭合回流：窗口内入队 → natural 闭合 → 待注入条目回落派发新回合（消息不丢、不走 steer）', async () => {
+    const { svc, exec, steer } = setupLane(true);
+    await svc.routeUserChat({ sessionId: sessChatId, assignmentId: 'inst-pm', body: '闭合前追问一' });
+    await svc.routeUserChat({ sessionId: sessChatId, assignmentId: 'inst-pm', body: '闭合前追问二' });
+
+    // 窗口内：已入队，未注入未派发（防抖语义不变）
+    await vi.advanceTimersByTimeAsync(INJECT_DEBOUNCE_MS - 1);
+    expect(steer).not.toHaveBeenCalled();
+    expect(exec).not.toHaveBeenCalled();
+
+    // 周期自然闭合（队长终文时刻）→ 队列不丢：回落派发新回合
+    const out = svc.endCycle(sessChatId, 'natural');
+    expect(out.status).toBe('closed');
+
+    // 回落走 dispatchChatTask 新回合（周期已闭合=正常语境），绝不 steer——
+    // 闭合后车道可能仍在（队长聚合轮收尾中），注入只会打进已死上下文
+    expect(steer).not.toHaveBeenCalled();
+    expect(exec).toHaveBeenCalledTimes(1);
+    const task = exec.mock.calls[0]?.[0] as TaskConfig;
+    expect(task.executionSessionId).toBe(sessChatId);
+    expect(task.body).toContain('闭合前追问一');
+    expect(task.body).toContain('闭合前追问二');
+
+    // 队列已原子取走：到期后无二次派发、无延迟注入
+    await vi.advanceTimersByTimeAsync(INJECT_DEBOUNCE_MS);
+    expect(exec).toHaveBeenCalledTimes(1);
+    expect(steer).not.toHaveBeenCalled();
+  });
+
+  // ════════════════════════════════════════════════════════════════════════
   // C2 Task 2（C1 终审 Important-2）：入队前死流探活——锚点 open 但队长流
   // 已死时跳过 8s 防抖立即回落派发；流活则防抖注入语义不变
   // ════════════════════════════════════════════════════════════════════════

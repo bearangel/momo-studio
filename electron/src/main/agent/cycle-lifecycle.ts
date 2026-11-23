@@ -31,7 +31,7 @@ import { hasOpenCycle, cycleTaskIds, updateCycleAnchorStatus } from './cycle-sta
 import { dispatchRegistry } from './dispatch-registry';
 import { ledgerCancelDispatch } from './dispatch-task-ledger';
 import { getLane } from './session-lane';
-import { resetGuardCountersForSession, listUndecidedCycleChains, registerCycleEscalations } from './cycle-guard';
+import { resetGuardCountersForSession, listUndecidedCycleChains, registerCycleEscalations, registerCycleEscalation, listCycleEscalations } from './cycle-guard';
 import { insertCycleSummary, buildCycleVerdicts, type CycleSummaryVariant } from './cycle-summary';
 
 /** endCycle 依赖注入：runner 面 + lane-status 推送钩子（RouterService 装配） */
@@ -269,12 +269,21 @@ export function endCycle(
   //    同周期已有 summary 行 no-op）+ 锚点闭合（周期终态权威信号；
   //    updateCycleAnchorStatus 幂等）+ 守卫计数重置（closed 后下一次开启从
   //    0 计——spec §6.3 计数器口径）
-  insertCycleSummary(
-    sessionId,
-    cycleNo,
-    buildCycleVerdicts(sessionId, cycleNo),
-    SUMMARY_VARIANT_BY_REASON[reason],
+  const verdicts = buildCycleVerdicts(sessionId, cycleNo);
+  // 兜底桶同步登记（终审 I-2，§6.4 绑定分叉）：verdicts 落 escalated 兜底桶
+  // （过渡态残链——如重启对账后无 registry 条目的 in_progress 链：守卫按已
+  // 表态放行、b0 也不判未决）而未入 escalationRegistry 的链，产卡前补登
+  // source='close'——否则汇总卡有 escalated verdict 却无 questionBundleRef/
+  // 问题卡对账键（登记面与裁决面单点对齐）
+  const registeredEscalations = new Set(
+    listCycleEscalations(sessionId, cycleNo).map((e) => e.taskId),
   );
+  for (const v of verdicts) {
+    if (v.outcome === 'escalated' && !registeredEscalations.has(v.taskId)) {
+      registerCycleEscalation(v.taskId, { sessionId, cycleNo, source: 'close', note: v.note });
+    }
+  }
+  insertCycleSummary(sessionId, cycleNo, verdicts, SUMMARY_VARIANT_BY_REASON[reason]);
   updateCycleAnchorStatus(sessionId, cycleNo, 'closed');
   resetGuardCountersForSession(sessionId);
   logger.info('周期已闭合', { sessionId, cycleNo, reason, abortedChains: abortedChains.length });

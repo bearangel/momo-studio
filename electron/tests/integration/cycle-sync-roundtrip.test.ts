@@ -326,10 +326,20 @@ function killCalls(child: ChildProcess): number {
   return (child.kill as unknown as ReturnType<typeof vi.fn>).mock.calls.length;
 }
 
-/** fake 时钟下的确定性收敛：小步推进直至谓词成立（微任务链随推进冲刷） */
-async function settleUntil(pred: () => boolean, what: string, maxMs = 4_000): Promise<void> {
+/** 真实事件循环让步句柄：模块加载时（任何 useFakeTimers 之前）捕获的函数值。
+ * vitest fake timers 会一并 fake setImmediate——测试体内裸写
+ * `new Promise(r => setImmediate(r))` 挂在 fake 时钟上，无 clock 推进永不
+ * resolve（终审 I-3 实证 probe），必须用 faking 前捕获的真身 */
+const realSetImmediate = setImmediate.bind(globalThis);
+
+/** fake 时钟下的确定性收敛：小步推进直至谓词成立。每步先真实事件循环让步
+ * （微任务+macrotask 双冲刷）再推进 fake 时钟——fork 池高负载下真实 hop
+ * 慢于 fake 时钟步进，纯 fake 步进会饿死链路中的真实回调段（终审 I-3①）；
+ * 预算 4000→20000（I-3②）。 */
+async function settleUntil(pred: () => boolean, what: string, maxMs = 20_000): Promise<void> {
   for (let elapsed = 0; elapsed < maxMs; elapsed += 20) {
     if (pred()) return;
+    await new Promise<void>((resolve) => realSetImmediate(resolve));
     await vi.advanceTimersByTimeAsync(20);
   }
   if (!pred()) {

@@ -370,10 +370,20 @@ function guardDecisions(rigs: Array<{ sent: Array<Record<string, unknown>> }>): 
     .map((m) => String(m.decision));
 }
 
-/** fake 时钟下的确定性收敛：小步推进直至谓词成立（微任务链随推进冲刷） */
-async function settleUntil(pred: () => boolean, what: string, maxMs = 4_000): Promise<void> {
+/** 真实事件循环让步句柄：模块加载时（任何 useFakeTimers 之前）捕获的函数值。
+ * vitest fake timers 会一并 fake setImmediate——测试体内裸写
+ * `new Promise(r => setImmediate(r))` 挂在 fake 时钟上，无 clock 推进永不
+ * resolve（终审 I-3 实证 probe），必须用 faking 前捕获的真身 */
+const realSetImmediate = setImmediate.bind(globalThis);
+
+/** fake 时钟下的确定性收敛：小步推进直至谓词成立。每步先真实事件循环让步
+ * （微任务+macrotask 双冲刷）再推进 fake 时钟——fork 池高负载下真实 hop
+ * 慢于 fake 时钟步进，纯 fake 步进会饿死链路中的真实回调段（终审 I-3①）；
+ * 预算 4000→20000（I-3②）。 */
+async function settleUntil(pred: () => boolean, what: string, maxMs = 20_000): Promise<void> {
   for (let elapsed = 0; elapsed < maxMs; elapsed += 20) {
     if (pred()) return;
+    await new Promise<void>((resolve) => realSetImmediate(resolve));
     await vi.advanceTimersByTimeAsync(20);
   }
   if (!pred()) {
@@ -1127,9 +1137,11 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     expect(getTask(chainC)!.status).toBe('completed');
     expect(getTask('T-rec-b')!.status).toBe('in_progress');
 
-    //【T4 增量】natural 卡：A/C accepted；中断链 B 未获验收结论 → escalated
-    // 兜底如实标注（无升级登记 → 不带问题包引用）。系统行 = 锚点 1 + 对账
-    // 里程碑 1（【任务链中断】——重启对账的合法簿记，C1 ④ 已锁）+ 汇总卡 1
+    //【T4 增量 + 终审 I-2】natural 卡：A/C accepted；中断链 B 未获验收结论 →
+    // escalated 兜底如实标注，且兜底桶已同步登记 escalationRegistry（source=
+    // 'close'）→ questionBundleRef 指锚点（verdicts 与登记面单点对齐）。系统行 =
+    // 锚点 1 + 对账里程碑 1（【任务链中断】——重启对账的合法簿记，C1 ④ 已锁）
+    // + 汇总卡 1
     const sys = systemRows();
     expect(sys).toHaveLength(3);
     expect(
@@ -1147,6 +1159,11 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     expect(byTask.get('T-rec-a')).toBe('accepted');
     expect(byTask.get(chainC)).toBe('accepted');
     expect(byTask.get('T-rec-b')).toBe('escalated');
-    expect(summary.questionBundleRef).toBeUndefined();
+    expect(summary.questionBundleRef).toBe(anchorRowId());
+    // 兜底桶同步登记：B 在 escalationRegistry 且周期号匹配（无 registry 条目的
+    // in_progress 残链不再是「有 escalated verdict 却无问题卡」的绑定分叉）
+    const escalatedB = listCycleEscalations(sessId, 1).find((e) => e.taskId === 'T-rec-b');
+    expect(escalatedB).toBeDefined();
+    expect(escalatedB!.cycleNo).toBe(1);
   });
 });

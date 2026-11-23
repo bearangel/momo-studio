@@ -248,17 +248,25 @@ const pendingCycleInjects = new Map<string, PendingCycleInject[]>();
 /** sessionId → 合批定时器（unref 不阻塞退出；会话删除/实例停机回收） */
 const cycleInjectTimers = new Map<string, NodeJS.Timeout>();
 
-/**
- * 会话清理钩子（deleteSessionOp / RouterService.stop / 测试拆卸调用）：清该
- * 会话的注入缓冲与定时器（Review Focus ④）。幂等；不存在的会话 no-op。
- */
-export function clearPendingCycleInject(sessionId: string): void {
+/** 原子取走该会话的全部待注入条目（清队列 + 清定时器并返回条目） */
+function takePendingCycleInjects(sessionId: string): PendingCycleInject[] {
+  const entries = pendingCycleInjects.get(sessionId) ?? [];
   pendingCycleInjects.delete(sessionId);
   const timer = cycleInjectTimers.get(sessionId);
   if (timer) {
     clearTimeout(timer);
     cycleInjectTimers.delete(sessionId);
   }
+  return entries;
+}
+
+/**
+ * 会话清理钩子（deleteSessionOp / RouterService.stop / 测试拆卸调用）：清该
+ * 会话的注入缓冲与定时器（Review Focus ④）。幂等；不存在的会话 no-op。
+ * 丢弃语义——周期闭合路径的消息回流见 RouterService.endCycle（终审 I-1）。
+ */
+export function clearPendingCycleInject(sessionId: string): void {
+  takePendingCycleInjects(sessionId);
 }
 
 /** 测试用：清空全部周期注入合批状态（用例隔离） */
@@ -278,6 +286,13 @@ function mergeExpandedContexts(items: ExpandedContext[]): ExpandedContext | unde
     images: items.flatMap((c) => c.images),
     droppedImages: items.flatMap((c) => c.droppedImages),
   };
+}
+
+/** 合批条目 → 注入正文（单条原文；多条按窗口内顺序合成带序号） */
+function mergedInjectBody(entries: PendingCycleInject[]): string {
+  return entries.length === 1
+    ? entries[0]!.input.body
+    : entries.map((e, i) => `[用户补充 ${i + 1}/${entries.length}] ${e.input.body}`).join('\n\n');
 }
 
 /** RouterService 构造选项 */
@@ -521,61 +536,23 @@ export class RouterService {
   }
 
   /**
-   * 合批窗口到期：合并单发注入。目标 = 会话车道当前流（周期中即挂起中的队长
-   * 回合——子进程侧等待批被 race resolve 为 injected，队长下一轮 drain 后自然
-   * 决策）。steer 失败 / 车道缺失 / runner 不活跃（周期孤儿锚点，Review Focus
-   * ③）→ 回落正常派发新回合（行为锁 ⑤——消息不丢）。
+   * 注入回落尾巴（fireCycleUserInject steer 失败 / 周期闭合回流共用，终审 I-1）：
+   * 待注入条目合成派发新回合——单条保持原入参全保真（含 context 元数据与
+   * vision 门控字段）；多条合成 body + 合并展开上下文（raw context 无法逐条
+   * 合并，vision 双解析门控在合成输入上自然降级——记录在案的有意取舍）。
+   * runner 缺失写 spawn 失败气泡（行为锁⑤——消息不丢）。
    */
-  private fireCycleUserInject(sessionId: string): void {
-    cycleInjectTimers.delete(sessionId);
-    const entries = pendingCycleInjects.get(sessionId);
-    pendingCycleInjects.delete(sessionId);
-    if (!entries || entries.length === 0) return;
-    // 会话已删除兜底（清理钩子漏挂时不在死会话上注入/派发）
-    try {
-      if (!getSession(sessionId)) {
-        logger.info('周期注入窗口到期时会话已删除，丢弃', { sessionId });
-        return;
-      }
-    } catch {
-      // DB 异常——会话存亡不可判，保守继续（注入目标由车道决定）
-    }
-    const mergedBody =
-      entries.length === 1
-        ? entries[0]!.input.body
-        : entries.map((e, i) => `[用户补充 ${i + 1}/${entries.length}] ${e.input.body}`).join('\n\n');
+  private dispatchCycleInjectFallback(sessionId: string, entries: PendingCycleInject[]): void {
     const mergedContext = mergeExpandedContexts(
       entries.map((e) => e.expanded).filter((c): c is ExpandedContext => c !== undefined),
     );
-    const lane = getLane(sessionId);
-    const laneRunner = lane ? this.opts.runners.get(lane.assignmentId) : undefined;
-    if (
-      lane &&
-      laneRunner &&
-      typeof laneRunner.steer === 'function' &&
-      laneRunner.steer(lane.streamSessionId, mergedBody, mergedContext, 'user_note')
-    ) {
-      logger.info('周期用户输入已注入挂起回合', {
-        sessionId,
-        streamSessionId: lane.streamSessionId,
-        merged: entries.length,
-      });
-      return;
-    }
-    // 回落：正常派发新回合。单条保持原入参全保真（含 context 元数据与 vision
-    // 门控字段）；多条合成 body + 合并展开上下文（raw context 无法逐条合并，
-    // vision 双解析门控在合成输入上自然降级——记录在案的有意取舍）
-    logger.info('周期用户输入注入通道不可用，回落正常派发', {
-      sessionId,
-      merged: entries.length,
-    });
     const fallbackInput: RouteUserChatInput =
       entries.length === 1
         ? entries[0]!.input
         : {
             sessionId,
             assignmentId: entries[entries.length - 1]!.input.assignmentId,
-            body: mergedBody,
+            body: mergedInjectBody(entries),
             sourceTaskId: null,
           };
     const runner = this.opts.runners.get(fallbackInput.assignmentId);
@@ -596,6 +573,51 @@ export class RouterService {
         error: err instanceof Error ? err.message : String(err),
       }),
     );
+  }
+
+  /**
+   * 合批窗口到期：合并单发注入。目标 = 会话车道当前流（周期中即挂起中的队长
+   * 回合——子进程侧等待批被 race resolve 为 injected，队长下一轮 drain 后自然
+   * 决策）。steer 失败 / 车道缺失 / runner 不活跃（周期孤儿锚点，Review Focus
+   * ③）→ 回落正常派发新回合（行为锁 ⑤——消息不丢）。
+   */
+  private fireCycleUserInject(sessionId: string): void {
+    cycleInjectTimers.delete(sessionId);
+    const entries = pendingCycleInjects.get(sessionId);
+    pendingCycleInjects.delete(sessionId);
+    if (!entries || entries.length === 0) return;
+    // 会话已删除兜底（清理钩子漏挂时不在死会话上注入/派发）
+    try {
+      if (!getSession(sessionId)) {
+        logger.info('周期注入窗口到期时会话已删除，丢弃', { sessionId });
+        return;
+      }
+    } catch {
+      // DB 异常——会话存亡不可判，保守继续（注入目标由车道决定）
+    }
+    const mergedContext = mergeExpandedContexts(
+      entries.map((e) => e.expanded).filter((c): c is ExpandedContext => c !== undefined),
+    );
+    const lane = getLane(sessionId);
+    const laneRunner = lane ? this.opts.runners.get(lane.assignmentId) : undefined;
+    if (
+      lane &&
+      laneRunner &&
+      typeof laneRunner.steer === 'function' &&
+      laneRunner.steer(lane.streamSessionId, mergedInjectBody(entries), mergedContext, 'user_note')
+    ) {
+      logger.info('周期用户输入已注入挂起回合', {
+        sessionId,
+        streamSessionId: lane.streamSessionId,
+        merged: entries.length,
+      });
+      return;
+    }
+    logger.info('周期用户输入注入通道不可用，回落正常派发', {
+      sessionId,
+      merged: entries.length,
+    });
+    this.dispatchCycleInjectFallback(sessionId, entries);
   }
 
   /**
@@ -1163,14 +1185,30 @@ export class RouterService {
    * （routeAbortDispatch 族三件套）+ 队长 steer 注入 cycle_ended 标记（仅
    * user / timeout，挂起等待部分结果语境聚合）+ 子进程周期语境清广播 +
    * 锚点 closed + 硬超时定时器取消 + 守卫计数重置。幂等（无未闭合周期
-   * no-op）。闭合同时清周期用户注入合批窗口（周期已终，缓冲消息不再注入）。
+   * no-op）。
+   *
+   * 终审 I-1：闭合时注入合批窗口内的待注入用户消息**回流**而非丢弃——队长
+   * 终文/闭合恰是用户追问高发时刻，入队后 ≤8s 内周期闭合会让消息永不被
+   * 处理。周期已闭合 = 正常语境，直接走回落尾巴派发新回合（dispatchChatTask），
+   * 绝不 steer——闭合后车道可能仍在（队长聚合轮收尾中），注入只会打进已死
+   * 上下文。
    */
   endCycle(sessionId: string, reason: CycleEndReason): CycleEndOutcome {
     const out = runEndCycle(sessionId, reason, {
       runners: this.opts.runners,
       pushLaneStatus: (taskId) => this.maybePushLaneStatus(taskId),
     });
-    if (out.status === 'closed') clearPendingCycleInject(sessionId);
+    if (out.status === 'closed') {
+      const entries = takePendingCycleInjects(sessionId);
+      if (entries.length > 0) {
+        logger.info('周期闭合时仍有待注入用户消息，回落派发新回合', {
+          sessionId,
+          reason,
+          merged: entries.length,
+        });
+        this.dispatchCycleInjectFallback(sessionId, entries);
+      }
+    }
     return out;
   }
 

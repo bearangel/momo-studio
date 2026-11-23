@@ -242,10 +242,16 @@ function pmChatCalls(): Array<Array<{ role: string; toolCallId?: string; content
   );
 }
 
-/** fake 时钟下的确定性收敛（cycle-sync-roundtrip 同款）：小步推进直至谓词成立 */
-async function settleUntil(pred: () => boolean, what: string, maxMs = 4_000): Promise<void> {
+/** 真实事件循环让步句柄：模块加载时（任何 useFakeTimers 之前）捕获的函数值
+ * （vitest fake timers 会一并 fake setImmediate——须用 faking 前捕获的真身） */
+const realSetImmediate = setImmediate.bind(globalThis);
+
+/** fake 时钟下的确定性收敛（cycle-sync-roundtrip 同款加固）：每步先真实事件
+ * 循环让步（微任务+macrotask 双冲刷）再推进 fake 时钟；预算 4000→20000 */
+async function settleUntil(pred: () => boolean, what: string, maxMs = 20_000): Promise<void> {
   for (let elapsed = 0; elapsed < maxMs; elapsed += 20) {
     if (pred()) return;
+    await new Promise<void>((resolve) => realSetImmediate(resolve));
     await vi.advanceTimersByTimeAsync(20);
   }
   if (!pred()) throw new Error(`settleUntil 超时：${what}`);
