@@ -186,6 +186,18 @@ describe('RightDock tab 交互与联动', () => {
     expect(useBrowserVisibilityStore.getState().isVisible('ses-collab')).toBe(true);
   });
 
+  it('UX rev2 ④续：visible 被外部置 false（残留路径/异常态）→ Dock 订阅拉回 true（内层折叠不可达，竖条零停留）', () => {
+    setScene('collab', []);
+    useBrowserVisibilityStore.getState().setVisible('ses-collab', true);
+    render(<RightDock workspaceId="ws-1" />);
+    expect(useBrowserVisibilityStore.getState().isVisible('ses-collab')).toBe(true);
+    // 外部直写 false（如遗留代码路径）——Dock 自动补回，无竖条停留
+    act(() => {
+      useBrowserVisibilityStore.getState().setVisible('ses-collab', false);
+    });
+    expect(useBrowserVisibilityStore.getState().isVisible('ses-collab')).toBe(true);
+  });
+
   it('运行 tab 激活时不触碰浏览器 per-session visible（负断言）', () => {
     setScene('collab', [anchorMsg('an-1', 1, 'open')]);
     useBrowserVisibilityStore.getState().setVisible('ses-collab', false);

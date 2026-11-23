@@ -12,7 +12,7 @@
 // renderer DOM，DOM 层永远收不到 mousedown（v2.7 review fix C2 移除原接管 div）。
 // 键盘接管仍由 main 进程 before-input-event 监听统一承担。
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Globe, PanelRightClose, PanelRightOpen, ShieldCheck, ShieldOff, X } from 'lucide-react';
+import { Globe, PanelRightOpen, ShieldCheck, ShieldOff, X } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import type { BrowserState } from '../../ipc/types';
 import { useAgentStore } from '../../stores/agent.store';
@@ -217,7 +217,9 @@ export function BrowserSidebar({ workspaceId, onReveal }: Props) {
     });
   };
 
-  // ---- 隐藏态：只剩竖条展开钮（I2 语义承接：隐藏省渲染；视图本身存活，agent 后台操作不受影响）----
+  // ---- 隐藏态防御分支：只剩竖条展开钮（I2 语义承接；UX rev2 ④续——正常
+  // 不可达：RightDock 补置 effect 订阅 visible 恒拉回 true，本分支仅在异常
+  // 残留路径到达且带自愈入口；视图本身存活，agent 后台操作不受影响）----
   if (!visible) {
     return (
       <div
@@ -279,9 +281,9 @@ export function BrowserSidebar({ workspaceId, onReveal }: Props) {
             >
               <X size={16} strokeWidth={1.75} aria-hidden />
             </IconButton>
-            <IconButton aria-label="折叠浏览器侧栏" onClick={toggleCollapsed}>
-              <PanelRightClose size={16} strokeWidth={1.75} aria-hidden />
-            </IconButton>
+            {/* UX rev2 ④续：内层「折叠浏览器侧栏」按钮退役——折叠语义归 Dock
+                （tab 条右侧折叠钮）；此处保留折叠会把 visible 打回 false 触发
+                竖条防御形态（Dock 世界不可达语义），且与 Dock 折叠重复 */}
           </div>
         </div>
         {/* chrome 行 2：探活下拉 + 地址栏 */}

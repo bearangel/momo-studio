@@ -277,9 +277,8 @@ describe('BrowserSidebar·状态渲染（v2.7 Task 8）', () => {
   it('getState 拒绝 → chrome 骨架仍渲染（订阅推送兜底，不白屏——错误路径）', async () => {
     getStateMock.mockRejectedValue(new Error('boot 早期'));
     render(<BrowserSidebar workspaceId="w1" />);
-    // 地址栏与折叠钮仍在；引导文案占位（无 tab）
+    // 地址栏仍在（内层折叠钮已退役——UX rev2 ④续）；引导文案占位（无 tab）
     expect(await screen.findByRole('textbox')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '折叠浏览器侧栏' })).toBeInTheDocument();
   });
 });
 
@@ -318,21 +317,24 @@ describe('BrowserSidebar·空态与地址栏（spec §3.5）', () => {
 });
 
 describe('BrowserSidebar·可见性切换（归属制 spec §6.3 / §9.1）', () => {
-  it('收起钮 → setSidebarVisible(w1,false)；组件只剩竖条展开钮（无地址栏/占位区）', async () => {
+  it('UX rev2 ④续：内层折叠入口退役——chrome 行无「折叠浏览器侧栏」按钮；visible 直写 false → 竖条防御分支（Dock 补置 effect 兜底，正常不可达）', async () => {
     render(<BrowserSidebar workspaceId="w1" />);
     await screen.findByText('Example');
-
-    fireEvent.click(screen.getByRole('button', { name: '折叠浏览器侧栏' }));
-    await waitFor(() => expect(setSidebarVisibleMock).toHaveBeenCalledWith('w1', false));
+    expect(screen.queryByRole('button', { name: '折叠浏览器侧栏' })).toBeNull();
+    // 防御分支可达性（外部直写 store）：竖条 + 展开钮（自愈入口在位）
+    act(() => {
+      useBrowserVisibilityStore.getState().setVisible('s1', false);
+    });
+    expect(await screen.findByRole('button', { name: '展开浏览器侧栏' })).toBeInTheDocument();
     expect(screen.queryByTestId('browser-placeholder')).not.toBeInTheDocument();
-    expect(screen.queryByRole('textbox')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '展开浏览器侧栏' })).toBeInTheDocument();
   });
 
   it('竖条展开钮 → setSidebarVisible(w1,true) + 占位区回归', async () => {
     render(<BrowserSidebar workspaceId="w1" />);
     await screen.findByText('Example');
-    fireEvent.click(screen.getByRole('button', { name: '折叠浏览器侧栏' }));
+    act(() => {
+      useBrowserVisibilityStore.getState().setVisible('s1', false);
+    });
     await screen.findByRole('button', { name: '展开浏览器侧栏' });
 
     fireEvent.click(screen.getByRole('button', { name: '展开浏览器侧栏' }));
@@ -538,7 +540,9 @@ describe('BrowserSidebar·占位区上报锁（spec §3.5）', () => {
       expect(setSidebarBoundsMock).toHaveBeenLastCalledWith({ x: 11, y: 22, width: 380, height: 600 }),
     );
 
-    fireEvent.click(screen.getByRole('button', { name: '折叠浏览器侧栏' }));
+    act(() => {
+      useBrowserVisibilityStore.getState().setVisible('s1', false);
+    });
     await screen.findByRole('button', { name: '展开浏览器侧栏' });
     // 隐藏分支上报零 rect 一次（几何一致性：renderer 无占位区则无真实 rect）
     await waitFor(() =>
@@ -583,7 +587,9 @@ describe('BrowserSidebar·安全区生产者锁（spec §6.1）', () => {
     render(<BrowserSidebar workspaceId="w1" />);
     await screen.findByText('Example');
     expect(useBrowserSidebarRectStore.getState().rect).not.toBeNull();
-    fireEvent.click(screen.getByRole('button', { name: '折叠浏览器侧栏' }));
+    act(() => {
+      useBrowserVisibilityStore.getState().setVisible('s1', false);
+    });
     await screen.findByRole('button', { name: '展开浏览器侧栏' });
     expect(useBrowserSidebarRectStore.getState().rect).toBeNull();
   });
@@ -664,9 +670,8 @@ describe('BrowserSidebar·释放与 tabs / 探活接线', () => {
     await screen.findByText('Example');
     fireEvent.click(screen.getByRole('button', { name: '新建标签页' }));
     await waitFor(() => expect(openTabMock).toHaveBeenCalled());
-    // chrome 仍可用（地址栏在、折叠钮在）
+    // chrome 仍可用（地址栏在；内层折叠钮已退役——UX rev2 ④续）
     expect(screen.getByRole('textbox')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '折叠浏览器侧栏' })).toBeInTheDocument();
   });
 });
 

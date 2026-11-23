@@ -63,12 +63,10 @@ export function RightDock({ workspaceId }: { workspaceId: string }) {
   /** 运行 tab 不可得（快速/任务执行会话）时回落浏览器——遗留激活态兜底 */
   const effectiveTab: RightDockTab = activeTab === 'run' && !runAvailable ? 'browser' : activeTab;
 
+  /** 用户手动切 tab（标记 touchedSession）；浏览器 tab 的 visible 补置由下方
+   *  effect 统一承担（订阅式拉回，此处不重复置位） */
   const switchTab = (tab: RightDockTab): void => {
     if (activeSessionId === null) return;
-    if (tab === 'browser') {
-      // 用户意图 = 看浏览器 → 未 visible 的会话补置 visible（归属制记忆不丢）
-      useBrowserVisibilityStore.getState().setVisible(activeSessionId, true);
-    }
     useRightDockStore.getState().switchTab(tab, activeSessionId);
   };
 
@@ -86,19 +84,18 @@ export function RightDock({ workspaceId }: { workspaceId: string }) {
   // 验收实录 P0（2026-11-23）：进入浏览器 tab 的所有路径统一保证 per-session
   // visible——BrowserSidebar 的「新会话缺省收起」竖条形态（spec §9.1 归属制）
   // 是独立侧栏时代的语义，Dock 合并后 tab=browser 即用户想看浏览器，二次点击
-  // 属残留。补置覆盖三条路径：手动切 tab（switchTab 已置，此处幂等）/ dock
-  // 展开恢复 activeTab / 会话切换自动选 tab。运行 tab 激活时不触碰（负断言
-  // 在案）——读 store 现值而非闭包：autoTab effect 同 commit 先跑，闭包里的
-  // effectiveTab 可能是切换前的瞬态值。
+  // 属残留。UX rev2 ④续：effect 订阅 visible 本身（browserTabVisible 入依赖）
+  // ——外部把 visible 置 false（残留路径/异常态）时立即拉回，竖条零停留；
+  // 运行 tab 激活时不触碰（负断言在案）。读 store 现值判 tab：autoTab effect
+  // 同 commit 先跑，闭包里的 effectiveTab 可能是切换前的瞬态值。
+  const browserTabVisible = useBrowserVisibilityStore((s) => s.isVisible(activeSessionId));
   useEffect(() => {
-    if (activeSessionId === null) return;
+    if (activeSessionId === null || browserTabVisible) return;
     const raw = useRightDockStore.getState().activeTab;
     const tab: RightDockTab = raw === 'run' && !runAvailable ? 'browser' : raw;
     if (tab !== 'browser') return;
-    if (!useBrowserVisibilityStore.getState().isVisible(activeSessionId)) {
-      useBrowserVisibilityStore.getState().setVisible(activeSessionId, true);
-    }
-  }, [effectiveTab, activeSessionId, runAvailable]);
+    useBrowserVisibilityStore.getState().setVisible(activeSessionId, true);
+  }, [effectiveTab, activeSessionId, runAvailable, browserTabVisible]);
 
   if (collapsed) {
     return (
