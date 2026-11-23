@@ -265,9 +265,10 @@ describe('周期全链场景锁（C3-T4：锚点 → 面板 → 送达 → 闭�
 
     const view = render(<Scenario />);
 
-    // 对话流：锚点行出现（周期开）；过程行不进对话流（泳道降级——面板承载）
-    expect(flow().getByTestId('cycle-anchor-row')).toBeInTheDocument();
-    expect(flow().getByText(/周期 #1 · 进行中/)).toBeInTheDocument();
+    // 对话流：UX rev2 ①方案 B——零周期行（锚点行不渲染）；过程行不进对话流
+    //（泳道降级——面板承载）
+    expect(flow().queryByTestId('cycle-anchor-row')).not.toBeInTheDocument();
+    expect(flow().queryByText(/周期 #1/)).not.toBeInTheDocument();
     expect(flow().queryByText('正在写登录页')).not.toBeInTheDocument();
     expect(flow().queryByText('后台数据清理')).not.toBeInTheDocument();
 
@@ -318,12 +319,11 @@ describe('周期全链场景锁（C3-T4：锚点 → 面板 → 送达 → 闭�
     humanState.attentionBySession = { 'ses-flow': attention({}) };
     view.rerender(<Scenario />);
 
-    // 对话流：锚点行 + 汇总行合并一张卡（锚点头 + 汇总体），不再有独立锚点行
+    // 对话流：UX rev2 ①方案 B——锚点行与汇总卡均不渲染（信息全在面板）
     expect(flow().queryByTestId('cycle-anchor-row')).not.toBeInTheDocument();
-    const card = flow().getByTestId('cycle-summary-card');
-    expect(within(card).getByText(/周期 #1 · 已闭合/)).toBeInTheDocument();
-    expect(within(card).getByTestId('verdict-T-app')).toBeInTheDocument();
-    expect(within(card).getByTestId('cycle-conclusion').textContent).toContain('1 条链全部验收');
+    expect(flow().queryByTestId('cycle-summary-card')).not.toBeInTheDocument();
+    expect(flow().queryByTestId('verdict-T-app')).not.toBeInTheDocument();
+    expect(flow().queryByTestId('cycle-conclusion')).not.toBeInTheDocument();
     // 送达标记随锚点 status 翻转消失（历史消息不再声称周期进行中）
     expect(flow().queryByTestId('cycle-delivered-marker')).not.toBeInTheDocument();
 

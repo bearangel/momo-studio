@@ -664,21 +664,22 @@ describe('MessageList 周期行渲染（C3）', () => {
     render(<MessageList />);
   }
 
-  it('进行中周期：锚点行独立单行卡（不折叠不进泳道），保持顶层', () => {
+  it('UX rev2 ①方案 B：进行中周期——锚点行不渲染（对话流零周期行）', () => {
     renderCycleScene(
       [
         makeMsg({ id: 'u1', sender: 'owner', body: '帮我排期实现' }),
         anchorMsg('an-1', 1, ['T-a'], 'open'),
+        makeMsg({ id: 'm1', sender: 'owner', body: '周期内的用户消息' }),
       ],
       [makeDispatchTaskLite('T-a', '实现登录页')],
     );
-    expect(screen.getByTestId('cycle-anchor-row')).toBeInTheDocument();
-    expect(screen.getByText(/周期 #1 · 进行中/)).toBeInTheDocument();
-    // 周期行不是普通气泡（MessageBubble 路径）
-    expect(screen.queryAllByTestId('bubble')).toHaveLength(1);
+    expect(screen.queryByTestId('cycle-anchor-row')).not.toBeInTheDocument();
+    expect(screen.queryByText(/周期 #1/)).not.toBeInTheDocument();
+    // 锚点行不是普通气泡（方案 B = 跳过，不降级平铺）
+    expect(screen.queryAllByTestId('bubble')).toHaveLength(2);
   });
 
-  it('闭合周期：锚点行 + 紧随汇总行合并为一张卡（锚点头 + 汇总体），数据两行保留', () => {
+  it('UX rev2 ①方案 B：闭合周期——锚点行与汇总卡均不渲染', () => {
     renderCycleScene(
       [
         makeMsg({ id: 'u1', sender: 'owner', body: '帮我排期实现' }),
@@ -687,22 +688,19 @@ describe('MessageList 周期行渲染（C3）', () => {
       ],
       [makeDispatchTaskLite('T-a', '实现登录页')],
     );
-    // 一张卡内同时有锚点头（周期 #2 · 已闭合）与汇总体（verdict 行 + 结论）
-    expect(screen.getByText(/周期 #2 · 已闭合/)).toBeInTheDocument();
-    expect(screen.getByTestId('verdict-T-a')).toBeInTheDocument();
-    expect(screen.getByTestId('cycle-conclusion')).toBeInTheDocument();
-    // 汇总行不再独立渲染第二张卡（锚点行 id 锚点在场，汇总行并入）
-    expect(screen.queryAllByTestId('cycle-anchor-row')).toHaveLength(0);
-    expect(document.getElementById('msg-an-2')).not.toBeNull();
+    expect(screen.queryByText(/周期 #2/)).not.toBeInTheDocument();
+    expect(screen.queryByTestId('verdict-T-a')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('cycle-conclusion')).not.toBeInTheDocument();
+    expect(screen.queryAllByTestId('bubble')).toHaveLength(1);
   });
 
-  it('孤儿汇总行（锚点不在已加载窗口/缺失）→ 独立渲染汇总卡（降级不吞）', () => {
+  it('UX rev2 ①方案 B：孤儿汇总行（锚点不在窗口）同样不渲染（信息全在面板）', () => {
     renderCycleScene(
       [summaryMsg('sm-9', 9, 'user_ended')],
       [],
     );
-    expect(screen.getByTestId('cycle-conclusion')).toBeInTheDocument();
-    expect(screen.queryByTestId('cycle-anchor-row')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('cycle-conclusion')).not.toBeInTheDocument();
+    expect(screen.queryAllByTestId('bubble')).toHaveLength(0);
   });
 
   it('坏载荷周期行 → 按普通 system 行平铺降级（不吞可见性、不抛错）', () => {

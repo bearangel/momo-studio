@@ -18,8 +18,6 @@ import { useBotNameMap, useAgentNameByInstance } from '../../lib/useBotNames';
 import { MessageBubble } from './MessageBubble';
 import { LaneBlock } from './LaneBlock';
 import { TaskChip } from './TaskChip';
-import { CycleAnchorRow } from './CycleAnchorRow';
-import { CycleSummaryCard } from './CycleSummaryCard';
 import { EmptyState } from '../ui/EmptyState';
 import { MessageFlashStyle } from '../common/MessageFlash';
 import { isTopLevelMessage, isLaneMilestoneRow } from '../../lib/locate-message';
@@ -29,8 +27,6 @@ import {
   isCycleSummaryRow,
   parseCycleAnchorBody,
   parseCycleSummaryBody,
-  type CycleAnchorBody,
-  type CycleSummaryBody,
 } from '../../lib/cycle-rows';
 import { isTurnAnchor } from '../../lib/sender';
 import { PendingDispatchBubble } from './PendingDispatchBubble';
@@ -44,14 +40,7 @@ type TimelineRow =
       /** open 周期内发出的用户消息——气泡带「已送达队长 · 周期进行中」标记（C3 T3） */
       cycleDelivered?: boolean;
     }
-  | { kind: 'lane'; taskId: string; task: TaskRow; messages: ImMessage[] }
-  | {
-      kind: 'cycle';
-      anchor: ImMessage | null;
-      anchorBody: CycleAnchorBody | null;
-      summary: ImMessage | null;
-      summaryBody: CycleSummaryBody | null;
-    };
+  | { kind: 'lane'; taskId: string; task: TaskRow; messages: ImMessage[] };
 
 export function MessageList() {
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
@@ -164,7 +153,6 @@ export function MessageList() {
     // C3 T2 泳道降级裁定：周期会话（存在合法锚点行）对话流不再内联泳道——
     // 过程全进 RunPanel；非周期旧会话泳道照旧（spec §10 零迁移裁定）。
     // 里程碑行不受影响（laneTaskIdOf 对其返回 null，保持顶层）。
-    const emittedCycles = new Set<number>();
     const isDispatchChain = (id: string) => dispatchTaskById.has(id);
     /** 链命中且非顶层（按单源口径）→ 归泳道 body；返回链 id，否则 null */
     const laneTaskIdOf = (m: ImMessage): string | null =>
@@ -188,27 +176,15 @@ export function MessageList() {
       if (isCycleAnchorRow(m)) {
         const body = parseCycleAnchorBody(m.body);
         if (body !== null) {
-          emittedCycles.add(body.cycleNo);
           inOpenCycle = body.status === 'open';
-          const entry = cycleIndex.get(body.cycleNo);
-          out.push({
-            kind: 'cycle',
-            anchor: m,
-            anchorBody: body,
-            summary: entry?.summary ?? null,
-            summaryBody: entry?.summaryBody ?? null,
-          });
+          // UX rev2 ①方案 B：对话流零周期行——锚点行只维护游标后跳过
+          //（周期呈现全在右侧运行面板；数据层 cycle-rows 不动）
           continue;
         }
       } else if (isCycleSummaryRow(m)) {
         const body = parseCycleSummaryBody(m.body);
         if (body !== null) {
-          // 锚点已在首遇时合并消费（emittedCycles 命中）→ 跳过；
-          // 孤儿汇总行（锚点不在已加载窗口/缺失）独立渲染
-          if (!emittedCycles.has(body.cycleNo)) {
-            emittedCycles.add(body.cycleNo);
-            out.push({ kind: 'cycle', anchor: null, anchorBody: null, summary: m, summaryBody: body });
-          }
+          // 同上：汇总行跳过（孤儿汇总行也不渲染——信息全在面板）
           continue;
         }
       }
@@ -367,28 +343,6 @@ export function MessageList() {
               botNameByUserId={botNameByUserId}
               agentName={agentNameByInstance.get(row.task.assigneeAgentId ?? '') ?? null}
             />
-          );
-        }
-        if (row.kind === 'cycle') {
-          const cycleId = (row.anchor ?? row.summary)!.id;
-          return (
-            <div key={`cycle-${cycleId}`} id={`msg-${cycleId}`}>
-              {row.summaryBody !== null ? (
-                <CycleSummaryCard
-                  summary={row.summaryBody}
-                  anchorBody={row.anchorBody}
-                  tasksById={dispatchTaskById}
-                  laneStatusByTask={laneStatusByTask}
-                />
-              ) : (
-                <CycleAnchorRow
-                  message={row.anchor!}
-                  anchorBody={row.anchorBody!}
-                  tasksById={dispatchTaskById}
-                  laneStatusByTask={laneStatusByTask}
-                />
-              )}
-            </div>
           );
         }
         const message = row.message;
