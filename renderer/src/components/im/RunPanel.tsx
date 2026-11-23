@@ -219,8 +219,18 @@ function RunPanelBody({ sessionId }: { sessionId: string }) {
     for (const g of groups) {
       for (const id of g.taskIds) covered.add(id);
     }
-    return tasks.filter((t) => t.origin === 'dispatch' && !covered.has(t.id)).map((t) => t.id);
-  }, [groups, tasks]);
+    // 会话归属过滤：task.store 是 workspace 级；dispatch 链 sourceSessionId=
+    // 派发会话（dispatch-task-ledger 落值），空态兜底 executionSessionId
+    //（同 ledger sessionId 解析口径）——其他会话的链不漏进本会话面板。
+    return tasks
+      .filter(
+        (t) =>
+          t.origin === 'dispatch' &&
+          !covered.has(t.id) &&
+          (t.sourceSessionId ?? t.executionSessionId) === sessionId,
+      )
+      .map((t) => t.id);
+  }, [groups, tasks, sessionId]);
 
   const tasksById = useMemo(() => {
     const map = new Map<string, TaskRow>();

@@ -61,7 +61,12 @@ function makeMsg(overrides: Partial<ImMessage> & { id: string }): ImMessage {
   };
 }
 
-function makeTask(id: string, status: TaskRow['status'], title = '实现登录页'): TaskRow {
+function makeTask(
+  id: string,
+  status: TaskRow['status'],
+  title = '实现登录页',
+  overrides: Partial<TaskRow> = {},
+): TaskRow {
   return {
     id,
     workspaceId: 'ws-1',
@@ -104,6 +109,7 @@ function makeTask(id: string, status: TaskRow['status'], title = '实现登录�
     delegationId: null,
     origin: 'dispatch',
     parentTaskId: null,
+    ...overrides,
   };
 }
 
@@ -364,6 +370,27 @@ describe('RunPanel 未分组兜底组', () => {
     taskState.tasks = [makeTask('T-run', 'in_progress', '链甲')];
     render(<RunPanel />);
     expect(screen.queryByTestId('run-cycle-ungrouped')).toBeNull();
+  });
+
+  it('跨会话隔离：同 workspace 其他会话的 dispatch 链不进本会话未分组组（sourceSessionId 过滤，空态兜底 executionSessionId）', () => {
+    setCollabSession([
+      anchorMsg('an-1', 1, ['T-run'], 'open'),
+      makeMsg({ id: 'bg-a', sender: 'agent-sub', taskId: 'T-bg-a', parentStreamSessionId: 's-pm', body: 'A 会话 bg 链过程行' }),
+    ]);
+    taskState.tasks = [
+      makeTask('T-run', 'in_progress', '链甲'),
+      makeTask('T-bg-a', 'in_progress', 'A 会话 bg 链'),
+      // 其他协作会话的派发链（sourceSessionId 指向他session）——workspace 级 store 泄漏源
+      makeTask('T-bg-b', 'in_progress', 'B 会话 bg 链', { sourceSessionId: 'ses-other' }),
+      // sourceSessionId 空态：兜底对照 executionSessionId 命中本会话 → 照常进兜底组
+      makeTask('T-bg-c', 'in_progress', '空源会话 bg 链', { sourceSessionId: null, executionSessionId: 'ses-collab' }),
+    ];
+    render(<RunPanel />);
+    const ungrouped = screen.getByTestId('run-cycle-ungrouped');
+    expect(ungrouped.textContent).toContain('2 链');
+    expect(within(ungrouped).getByText('A 会话 bg 链')).toBeInTheDocument();
+    expect(within(ungrouped).getByText('空源会话 bg 链')).toBeInTheDocument();
+    expect(within(ungrouped).queryByText('B 会话 bg 链')).not.toBeInTheDocument();
   });
 
   it('非周期会话不设兜底组：无锚点会话保持「暂无周期」空态（spec §10 零迁移）', () => {
