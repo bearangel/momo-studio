@@ -540,7 +540,7 @@ Expected: FAIL，函数未定义。
 
 - [ ] **Step 3: 实现**
 
-- `buildCycleTurnContext`：`hasOpenCycle` 不 open → `undefined`。否则 `taskIds = cycleTaskIds(sessionId, cycleNo)`；逐链查 `dispatchRegistry.get`：`in_flight` 且 `outcome !== 'needs_input'` 的跳过；其余生成回执，`status` 取 `cancelled`（链已取消）、`needs_input`、否则 `chain.outcome ?? 'completed'`。**已消费的也重放**（设计 §6.7）。
+- `buildCycleTurnContext`：`hasOpenCycle` 不 open → `undefined`。否则 `taskIds` = 锚点链集 ∩ registry 在册链（裁定 R17：丢失链〔cap 驱逐或崩溃重启后 registry 无记录〕不进集——它们没有生产者也没有回执可重放，wait_chains 对它们应立即拒绝而非挂到无超时的等待；守卫侧以锚点为权威，仍会把这类链引导到 accept / reject 路径）；逐链查 `dispatchRegistry.get`：`in_flight` 且 `outcome !== 'needs_input'` 的跳过；其余生成回执，`status` 取 `cancelled`（链已取消）、`needs_input`、否则 `chain.outcome ?? 'completed'`。**已消费的也重放**（设计 §6.7）。
 - `dispatchChatTask` 构造 `TaskConfig` 时写入 `...(buildCycleTurnContext(input.sessionId) ? { cycleCtx } : {})`。
 - `cacheReplayReceipts`：逐条 `chainReceipts.set(taskId, { ...receipt, ackSessionId: '', ackAgentUserId: '' })`，走 `enforceWaitReceiptsCap`。
 - `applyCycleCtxFromTaskConfig(cfg)`：有 `cycleCtx` 且 `executionSessionId` 非空时，先 `applyCycleContext(sessionId, cycleNo, taskIds)`，再 `cacheReplayReceipts(receipts)`。`runTaskChatLoop` 在首次 LLM 请求之前调用它。
