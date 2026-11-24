@@ -467,8 +467,11 @@ describe('①②④ 挂起注入 / 非挂起退化（runChatLoop 级）', () => 
     ).toBe(true);
     const toolMsg = round2.find((m) => m.role === 'tool')!;
     // 真实回执，不是 injected 标记：正文原样，其后只有 completed 结果统一追加的
-    // 系统附注（设计 2026-11-24 §6.2；附注原文由 dispatch-result-shape.test.ts 锁定）
-    expect(toolMsg.content).toBe(`结果A${replyToToolResult({ status: 'completed', body: '', toolCallsUsed: 0 })}`);
+    // 系统附注（设计 2026-11-24 §6.2；附注原文由 dispatch-result-shape.test.ts 锁定，
+    // 附注内插本链真实 ID——故用派发事件的 task_id 构造期望）
+    expect(toolMsg.content).toBe(
+      `结果A${replyToToolResult({ taskId: contents[0]!.task_id as string, status: 'completed', body: '', toolCallsUsed: 0 })}`,
+    );
     expect(loopResult).toContain('结合补充继续');
   });
 });

@@ -5,8 +5,9 @@
 // 变更前：只有 completed 回执 resolve（仅 body + toolCallsUsed），failed / needs_input
 // 回执 reject——回执的真实状态在等待层丢失，只能靠异常文案传递。
 // 变更后：终态回执（completed / failed / needs_input / cancelled）一律 resolve 为
-// DispatchReply{ status, body, toolCallsUsed }；队长可见的成功 / 失败映射后移到
-// replyToToolResult（文案不变）；等待返回即入回执缓存 chainReceipts（后续任务的
+// DispatchReply{ taskId, status, body, toolCallsUsed }；队长可见的成功 / 失败映射后移到
+// replyToToolResult（失败文案不变，completed 追加设计 §6.2 系统附注并内插本链真实
+// ID——裁定 R9）；等待返回即入回执缓存 chainReceipts（后续任务的
 // wait_chains 准入 / 周期同步依赖它）。
 //
 // 驱动方式（momo-test-rules 保真度）：dispatch-wait / runtime-entry 全部真实实现，
@@ -192,29 +193,55 @@ describe('等待结果形状（dispatch-wait 级）', () => {
   it('completed 回执 resolve 为带状态的 DispatchReply', async () => {
     const p = registerWaitForTest('t1', 'sess-1');
     handleTaskReply({ task_id: 't1', status: 'completed', body: '报告正文', tool_calls_used: 4 });
-    expect(await p).toEqual({ status: 'completed', body: '报告正文', toolCallsUsed: 4 });
+    expect(await p).toEqual({ taskId: 't1', status: 'completed', body: '报告正文', toolCallsUsed: 4 });
   });
 
   it.each(['failed', 'needs_input', 'cancelled'] as const)('%s 回执 resolve 而不是 reject', async (status) => {
     const p = registerWaitForTest('t1', 'sess-1');
     handleTaskReply({ task_id: 't1', status, body: '正文', tool_calls_used: 0 });
-    await expect(p).resolves.toMatchObject({ status, body: '正文' });
+    await expect(p).resolves.toMatchObject({ taskId: 't1', status, body: '正文' });
   });
 
   it('replyToToolResult：completed 返回正文加验收附注', () => {
-    const out = replyToToolResult({ status: 'completed', body: '报告', toolCallsUsed: 1 });
+    const out = replyToToolResult({ taskId: 't-note', status: 'completed', body: '报告', toolCallsUsed: 1 });
     expect(out.startsWith('报告')).toBe(true);
-    expect(out).toContain('accept_task(taskId)');
-    expect(out).toContain('dispatch_followup(taskId');
+    // 裁定 R9：附注里的任务链 ID 内插真实值，不再是字面占位符
+    expect(out).toContain('accept_task(t-note)');
+    expect(out).toContain('dispatch_followup(t-note');
+  });
+
+  it('replyToToolResult：附注四处内插真实任务链 ID，不留占位符', () => {
+    const out = replyToToolResult({ taskId: 't-note', status: 'completed', body: '报告', toolCallsUsed: 1 });
+    expect(out).toBe(
+      '报告\n\n' +
+        '---【系统附注】taskId=t-note。该子 agent 已提交交付，等待你验收：' +
+        '通过用 accept_task(t-note)；打回用 reject_task(t-note, reason)，' +
+        '打回后用 dispatch_followup(t-note, …) 下达返工要求并等待结果。',
+    );
+    expect(out).not.toContain('<taskId>');
+    expect(out).not.toContain('(taskId');
   });
 
   it('replyToToolResult：非成功状态抛错并保留原文案', () => {
-    expect(() => replyToToolResult({ status: 'failed', body: '出错', toolCallsUsed: 0 }))
-      .toThrow('子 agent 回复状态 "failed": 出错');
+    const fail = (): string =>
+      replyToToolResult({ taskId: 't-note', status: 'failed', body: '出错', toolCallsUsed: 0 });
+    expect(fail).toThrow('子 agent 回复状态 "failed": 出错');
+    // 全文仍是原文案：失败分支不内插任务链 ID（裁定 R9 只动 completed 的附注）
+    let thrown: unknown;
+    try {
+      fail();
+    } catch (err) {
+      thrown = err;
+    }
+    expect(thrown).toBeInstanceOf(Error);
+    expect(thrown instanceof Error ? thrown.message : String(thrown)).toBe('子 agent 回复状态 "failed": 出错');
   });
 
   it.each(['injected', 'cycle_ended'] as const)('控制标记 %s 作为成功结果返回', (status) => {
-    expect(replyToToolResult({ status, body: '{"status":"injected"}', toolCallsUsed: 0 })).toContain('status');
+    const out = replyToToolResult({ taskId: 't-note', status, body: '{"status":"injected"}', toolCallsUsed: 0 });
+    expect(out).toContain('status');
+    // 控制标记分支同样不动：正文原样，不追加附注、不出现任务链 ID
+    expect(out).toBe('{"status":"injected"}');
   });
 
   it('未知状态值：不 resolve、不缓存', async () => {
@@ -237,6 +264,7 @@ describe('等待结果形状（dispatch-wait 级）', () => {
     const pendingChains = resolveCycleInject('ss-pm-test', '注入说明');
     const reply = await p;
     expect(reply.status).toBe('injected');
+    expect(reply.taskId).toBe('t1'); // 被打断的等待各自带自己的链 ID（裁定 R9）
     // body 与变更前逐字节一致（控制标记的队长可见文本不变）
     expect(reply.body).toBe(
       JSON.stringify({ status: 'injected', pendingChains: [{ taskId: 't1', status: 'waiting' }], note: '注入说明' }),
@@ -255,6 +283,7 @@ describe('等待结果形状（dispatch-wait 级）', () => {
     const p = registerWaitForTest('t1', 'sess-1');
     expect(resolveCycleEnded('ss-pm-test', 'user')).toEqual(['t1']);
     expect(await p).toEqual({
+      taskId: 't1',
       status: 'cycle_ended',
       body: JSON.stringify({ status: 'cycle_ended', reason: 'user' }),
       toolCallsUsed: 0,
@@ -289,6 +318,58 @@ describe('等待结果形状（dispatch-wait 级）', () => {
 });
 
 // ══════════════════════════════════════════════════════════════════════════
+// 多链并行：返回值的 taskId 各归各（裁定 R9——附注要内插真实 ID，ID 不能串链）
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('多链并行：返回值的 taskId 各归各', () => {
+  /** 经真实 executeDispatch 派发两条链（真实 UUID）；idA / idB 取自各自派发事件，顺序即派发序 */
+  function dispatchTwo(): { pA: Promise<DispatchReply>; pB: Promise<DispatchReply>; idA: string; idB: string } {
+    const pA = executeDispatch('ui', '任务 A', makeConfig(), 'ss-sub-a', 'ss-pm', sessChatId);
+    const pB = executeDispatch('ui', '任务 B', makeConfig(), 'ss-sub-b', 'ss-pm', sessChatId);
+    const [idA, idB] = sentEvents
+      .filter((e) => e.eventType === DISPATCH_EVENT_TYPE)
+      .map((e) => e.content.task_id);
+    if (typeof idA !== 'string' || typeof idB !== 'string') throw new Error('派发事件缺 task_id');
+    return { pA, pB, idA, idB };
+  }
+
+  it('两条链的等待同时挂起、各自 resolve：taskId 与各自派发事件的 task_id 一致', async () => {
+    const { pA, pB, idA, idB } = dispatchTwo();
+    expect(idA).not.toBe(idB);
+
+    // 逆序到达：B 先完成，A 后请求裁决
+    handleTaskReply({ task_id: idB, status: 'completed', body: 'B 正文', tool_calls_used: 2 });
+    handleTaskReply({ task_id: idA, status: 'needs_input', body: 'A 正文', tool_calls_used: 1 });
+
+    await expect(pA).resolves.toEqual({ taskId: idA, status: 'needs_input', body: 'A 正文', toolCallsUsed: 1 });
+    await expect(pB).resolves.toEqual({ taskId: idB, status: 'completed', body: 'B 正文', toolCallsUsed: 2 });
+  });
+
+  it('两条链同被注入打断：共用同一份快照 body，taskId 仍各归各', async () => {
+    const { pA, pB, idA, idB } = dispatchTwo();
+    resolveCycleInject('ss-pm', '注入说明');
+    const [replyA, replyB] = await Promise.all([pA, pB]);
+    expect(replyA).toMatchObject({ taskId: idA, status: 'injected', toolCallsUsed: 0 });
+    expect(replyB).toMatchObject({ taskId: idB, status: 'injected', toolCallsUsed: 0 });
+    // body 是同一份快照（与改动前一致），不因携带 taskId 而改写
+    expect(replyA.body).toBe(replyB.body);
+    expect((JSON.parse(replyA.body) as { pendingChains: unknown }).pendingChains).toEqual([
+      { taskId: idA, status: 'waiting' },
+      { taskId: idB, status: 'waiting' },
+    ]);
+  });
+
+  it('两条链同被周期结束打断：taskId 仍各归各', async () => {
+    const { pA, pB, idA, idB } = dispatchTwo();
+    expect(resolveCycleEnded('ss-pm', 'user')).toEqual([idA, idB]);
+    const [replyA, replyB] = await Promise.all([pA, pB]);
+    expect(replyA).toMatchObject({ taskId: idA, status: 'cycle_ended' });
+    expect(replyB).toMatchObject({ taskId: idB, status: 'cycle_ended' });
+    expect(replyA.body).toBe(JSON.stringify({ status: 'cycle_ended', reason: 'user' }));
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
 // 消费确认（task_reply_ack）与回执缓存契约
 // ══════════════════════════════════════════════════════════════════════════
 
@@ -302,7 +383,7 @@ describe('消费确认与回执缓存契约', () => {
       const dispatchEvt = sentEvents.find((e) => e.eventType === DISPATCH_EVENT_TYPE)!;
       const taskId = dispatchEvt.content.task_id as string;
       handleTaskReply({ task_id: taskId, status, body: '正文', tool_calls_used: 0 });
-      expect(await p).toMatchObject({ status, body: '正文' });
+      expect(await p).toMatchObject({ taskId, status, body: '正文' });
 
       const acks = ackEvents();
       expect(acks).toHaveLength(1);
@@ -335,7 +416,7 @@ describe('消费确认与回执缓存契约', () => {
     expect(ackEvents()).toEqual([]);
 
     handleTaskReply({ task_id: 't1', status: 'completed', body: '完成' });
-    expect(await p).toEqual({ status: 'completed', body: '完成', toolCallsUsed: 0 });
+    expect(await p).toEqual({ taskId: 't1', status: 'completed', body: '完成', toolCallsUsed: 0 });
   });
 
   it.each([
@@ -430,14 +511,16 @@ describe('doExecuteTool dispatch: 分支——队长可见文本与预算追扣'
     return { taskId: dispatchedTaskId(), promise, dispatchInfo };
   }
 
-  it('completed：返回正文 + 设计 §6.2 系统附注原文；toolCallsUsed 计入预算追扣', async () => {
+  it('completed：返回正文 + 设计 §6.2 系统附注（内插本链真实 ID）；toolCallsUsed 计入预算追扣', async () => {
     const { taskId, promise, dispatchInfo } = startDispatchCall();
     handleTaskReply({ task_id: taskId, status: 'completed', body: '报告', tool_calls_used: 3 });
+    // 附注里的 ID 是 buildDispatchMessage 为本次派发生成的真实链 ID——队长据此即可
+    // 调用 accept_task / reject_task（裁定 R9）
     await expect(promise).resolves.toBe(
-      '报告\n\n' +
-        '---【系统附注】taskId=<taskId>。该子 agent 已提交交付，等待你验收：' +
-        '通过用 accept_task(taskId)；打回用 reject_task(taskId, reason)，' +
-        '打回后用 dispatch_followup(taskId, …) 下达返工要求并等待结果。',
+      `报告\n\n` +
+        `---【系统附注】taskId=${taskId}。该子 agent 已提交交付，等待你验收：` +
+        `通过用 accept_task(${taskId})；打回用 reject_task(${taskId}, reason)，` +
+        `打回后用 dispatch_followup(${taskId}, …) 下达返工要求并等待结果。`,
     );
     expect(dispatchInfo.toolCallsUsed).toBe(3);
   });

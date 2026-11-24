@@ -139,9 +139,13 @@ export type ReplyStatus =
 
 /**
  * 派发等待的返回值（设计 2026-11-24 §6.2）：终态回执与控制标记一律 resolve，
- * 成功 / 失败的映射由 replyToToolResult 在工具层完成。
+ * 成功 / 失败的映射由 replyToToolResult 在工具层完成。taskId 恒为 pendingReplies
+ * 的键（handleTaskReply 取 reply.task_id；resolveCycleInject / resolveCycleEnded
+ * 逐链取各自的键）——replyToToolResult 据此把验收附注内插成真实链 ID，否则队长
+ * 拿到的是无法执行的 accept_task(taskId)。
  */
 export interface DispatchReply {
+  taskId: string;
   status: ReplyStatus;
   body: string;
   toolCallsUsed: number;
@@ -373,7 +377,7 @@ export function resolveCycleInject(
     clearTimeout(pending.timer);
     pendingReplies.delete(taskId);
     // 控制标记不是回执：不进回执缓存、不发 ack（ack 由终态回执到达时的 handleTaskReply 发）
-    pending.resolve({ status: 'injected', body, toolCallsUsed: 0 });
+    pending.resolve({ taskId, status: 'injected', body, toolCallsUsed: 0 });
   }
   return pendingChains;
 }
@@ -405,7 +409,7 @@ export function resolveCycleEnded(streamSessionId: string, reason: 'user' | 'tim
     clearTimeout(pending.timer);
     pendingReplies.delete(taskId);
     // 与 resolveCycleInject 同纪律：控制标记不进回执缓存、不发 ack
-    pending.resolve({ status: 'cycle_ended', body, toolCallsUsed: 0 });
+    pending.resolve({ taskId, status: 'cycle_ended', body, toolCallsUsed: 0 });
     interrupted.push(taskId);
   }
   return interrupted;
@@ -1226,7 +1230,12 @@ export function handleTaskReply(content: Record<string, unknown>): void {
         interruptedChains.delete(reply.task_id);
         cacheChainReceipt(
           reply.task_id,
-          { status: reply.status, body: reply.body, toolCallsUsed: reply.tool_calls_used ?? 0 },
+          {
+            taskId: reply.task_id,
+            status: reply.status,
+            body: reply.body,
+            toolCallsUsed: reply.tool_calls_used ?? 0,
+          },
           interrupted.ackSessionId,
           interrupted.ackAgentUserId,
         );
@@ -1240,7 +1249,12 @@ export function handleTaskReply(content: Record<string, unknown>): void {
       if (inCycleTaskIds(reply.task_id)) {
         cacheChainReceipt(
           reply.task_id,
-          { status: reply.status, body: reply.body, toolCallsUsed: reply.tool_calls_used ?? 0 },
+          {
+            taskId: reply.task_id,
+            status: reply.status,
+            body: reply.body,
+            toolCallsUsed: reply.tool_calls_used ?? 0,
+          },
           '',
           '',
         );
@@ -1267,6 +1281,7 @@ export function handleTaskReply(content: Record<string, unknown>): void {
   // 终态回执一律 resolve 并带真实状态（成功 / 失败的区分在 replyToToolResult）；
   // 等待返回即入回执缓存——ack 身份取注册时的 entry（与派发事件同源）
   const resolved: DispatchReply = {
+    taskId: reply.task_id,
     status: reply.status,
     body: reply.body,
     toolCallsUsed: reply.tool_calls_used ?? 0,
@@ -1284,23 +1299,28 @@ export function handleTaskReply(content: Record<string, unknown>): void {
  * 一律把任务落到 submitted（两段式验收），附注把验收指引放进工具结果——队长通常
  * 会在写终文之前完成 accept_task / reject_task，而不是等回合末守卫来拦。
  *
- * `<taskId>` 按设计原文保留：DispatchReply 只有状态 / 正文 / 计数三个字段，本函数
- * 拿不到链 ID。要替换成真实 ID，须先在接口上补一个 taskId 来源（见 replyToToolResult）。
+ * 四个 taskId 位置全部内插真实链 ID（reply.taskId）：accept_task / reject_task /
+ * dispatch_followup 的可执行参数 + 附注头部的 taskId= 说明。若不内插，队长看到的
+ * 是字面 `accept_task(taskId)`，无法执行。
  */
-const COMPLETED_SYSTEM_NOTE =
-  '---【系统附注】taskId=<taskId>。该子 agent 已提交交付，等待你验收：通过用 accept_task(taskId)；' +
-  '打回用 reject_task(taskId, reason)，打回后用 dispatch_followup(taskId, …) 下达返工要求并等待结果。';
+function completedSystemNote(taskId: string): string {
+  return (
+    `---【系统附注】taskId=${taskId}。该子 agent 已提交交付，等待你验收：` +
+    `通过用 accept_task(${taskId})；打回用 reject_task(${taskId}, reason)，` +
+    `打回后用 dispatch_followup(${taskId}, …) 下达返工要求并等待结果。`
+  );
+}
 
 /**
  * 等待返回值 → 队长可见的工具结果（设计 2026-11-24 §6.2）。成功 / 失败映射与
  * resolve 化之前一致，只是从等待层后移到工具层：
- *   - completed：正文 + 末尾的系统附注（成功结果）；
+ *   - completed：正文 + 末尾的系统附注（成功结果，附注内插真实链 ID）；
  *   - injected / cycle_ended：控制标记正文原样返回（成功结果）；
  *   - failed / needs_input / cancelled：抛错，文案沿用
  *     `子 agent 回复状态 "<status>": <body>`——工具层据此回失败结果。
  */
 export function replyToToolResult(reply: DispatchReply): string {
-  if (reply.status === 'completed') return `${reply.body}\n\n${COMPLETED_SYSTEM_NOTE}`;
+  if (reply.status === 'completed') return `${reply.body}\n\n${completedSystemNote(reply.taskId)}`;
   if (reply.status === 'injected' || reply.status === 'cycle_ended') return reply.body;
   throw new Error(`子 agent 回复状态 "${reply.status}": ${reply.body}`);
 }

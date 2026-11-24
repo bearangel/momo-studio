@@ -44,8 +44,9 @@ vi.mock('../../src/main/agent/dispatch-wait', async (importOriginal) => {
   return {
     ...actual,
     // 返回形状须与真实 executeDispatch 一致：带状态的 DispatchReply（设计
-    // 2026-11-24 §6.2）——缺 status 会被 replyToToolResult 判成失败结果
-    executeDispatch: vi.fn(async () => ({ status: 'completed', body: '同步结果', toolCallsUsed: 1 })),
+    // 2026-11-24 §6.2）——缺 status 会被 replyToToolResult 判成失败结果；
+    // taskId 亦按真实形状携带（replyToToolResult 据此内插验收附注）
+    executeDispatch: vi.fn(async () => ({ taskId: 'sync-task-1', status: 'completed', body: '同步结果', toolCallsUsed: 1 })),
     executeDispatchBg: vi.fn(async () => ({ taskId: 'bg-task-1' })),
     executeFollowup: vi.fn(() => '追问已送达：任务链 T-1 第 2 轮已派发（v2.9 异步——回执将自动送达）'),
     executeGather: vi.fn(async () => ({ done: [], pending: [], notes: [] })),

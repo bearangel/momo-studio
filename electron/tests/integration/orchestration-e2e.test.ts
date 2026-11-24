@@ -327,7 +327,7 @@ describe('followup 端到端（dispatch 派发 → 回复落库 → followup 续
 
     // ── reply settle：双路（child 侧 promise resolve + 主进程 registry settle） ──
     settleBoth(CHAIN, '首轮结论', 1);
-    await expect(p1).resolves.toEqual({ status: 'completed', body: '首轮结论', toolCallsUsed: 1 });
+    await expect(p1).resolves.toEqual({ taskId: CHAIN, status: 'completed', body: '首轮结论', toolCallsUsed: 1 });
 
     // ── followup：真 executeFollowup（v2.9 异步——立即返回确认）→ 重建器读链 →
     //    追问行落库 → 沿用链 ID 派发 ──
@@ -519,7 +519,7 @@ describe('forcedExit 补投幂等：同步消费链零重投零唤醒，后台�
     if (typeof chainA !== 'string') throw new Error('链 A TaskConfig 缺 taskId——派发链未闭合');
     seedSubRound(chainA, 'ss-a', 'ss-pm-a', '同步结论A');
     settleBoth(chainA, '同步结论A', 1);
-    await expect(pA).resolves.toEqual({ status: 'completed', body: '同步结论A', toolCallsUsed: 1 });
+    await expect(pA).resolves.toEqual({ taskId: chainA, status: 'completed', body: '同步结论A', toolCallsUsed: 1 });
     // ack 真路径落注册表：delivered=true（A7 判别点——无消费确认时恒 false）
     await vi.waitFor(() => expect(dispatchRegistry.get(chainA)?.delivered).toBe(true));
     expect(

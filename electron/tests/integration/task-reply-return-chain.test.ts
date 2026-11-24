@@ -421,6 +421,6 @@ describe('task_reply 回传全链路（PM dispatch → SUB 执行 → 回执 →
       { timeout: 2000 },
     );
     expect(dispatchError).toBeNull();
-    expect(dispatchResult).toEqual({ status: 'completed', body: '报告完成', toolCallsUsed: 0 });
+    expect(dispatchResult).toEqual({ taskId: lastDispatchContent!.task_id, status: 'completed', body: '报告完成', toolCallsUsed: 0 });
   });
 });

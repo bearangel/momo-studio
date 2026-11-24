@@ -113,9 +113,10 @@ const INJECT_DEBOUNCE_MS = 8_000;
  * completed 派发的工具结果文本：回执正文 + 设计 2026-11-24 §6.2 的系统附注。
  * 附注原文由 dispatch-result-shape.test.ts 锁定；这里只要求「正文逐字，其后恰为
  * 统一附注」——真实回执而非 injected / cycle_ended 标记的判别不受影响。
+ * 附注内插真实链 ID——故须传入该链的 taskId。
  */
-const completedToolResult = (body: string): string =>
-  body + dispatchWaitMod.replyToToolResult({ status: 'completed', body: '', toolCallsUsed: 0 });
+const completedToolResult = (taskId: string, body: string): string =>
+  body + dispatchWaitMod.replyToToolResult({ taskId, status: 'completed', body: '', toolCallsUsed: 0 });
 
 // === 夹具（cycle-sync-roundtrip.test.ts 同款骨架） ===
 
@@ -849,7 +850,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       ),
     ).toBe(true);
     const decisionTools = decisionRound.filter((m) => m.role === 'tool');
-    expect(decisionTools[0]!.content).toBe(completedToolResult('回执:实现UI模块')); // 已 settle 链拿真实回执
+    expect(decisionTools[0]!.content).toBe(completedToolResult(chainA, '回执:实现UI模块')); // 已 settle 链拿真实回执
     const injected = JSON.parse(decisionTools[1]!.content) as { status: string; pendingChains: Array<{ taskId: string }> };
     expect(injected.status).toBe('injected');
     expect(injected.pendingChains).toEqual([{ taskId: chainB, status: 'waiting' }]);
