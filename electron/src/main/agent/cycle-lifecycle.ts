@@ -27,6 +27,7 @@ import { getDb } from '../storage/db';
 import { getGlobalSettings, DEFAULT_CYCLE_HARD_TIMEOUT_MIN } from '../settings/crud';
 import { logger } from '../logger';
 import type { AgentRunner } from './agent-runner';
+import type { CycleReplayReceipt, CycleTurnContext } from './dispatch';
 import { hasOpenCycle, cycleTaskIds, updateCycleAnchorStatus } from './cycle-state';
 import { dispatchRegistry } from './dispatch-registry';
 import { ledgerCancelDispatch } from './dispatch-task-ledger';
@@ -288,6 +289,45 @@ export function endCycle(
   resetGuardCountersForSession(sessionId);
   logger.info('周期已闭合', { sessionId, cycleNo, reason, abortedChains: abortedChains.length });
   return { status: 'closed', cycleNo, abortedChains };
+}
+
+// === P1 Task 8（设计 2026-11-24 §6.7）：新回合周期语境构造 ===
+
+/**
+ * 构造新回合的周期语境（§6.7 周期同步下发）：会话无未闭合周期 → undefined
+ * （TaskConfig 不带 cycleCtx，旧形态零变化）。有未闭合周期 →
+ * { cycleNo, taskIds, receipts }：
+ *   - taskIds：锚点链集全量（在途与非在途都在——子进程周期语境表需完整链集
+ *     作 dispatch 等待注册 / wait_chains 准入的判定依据）
+ *   - receipts：非在途链的回执快照，**不论是否已消费都重放**（§6.7——新队长
+ *     子进程的缓存是空的，已消费的链在旧进程死亡时缓存随之丢失）。逐链查
+ *     dispatchRegistry：纯 in_flight（无 outcome）跳过——等待本回合自然
+ *     settle，不伪造回执；其余生成回执（status：cancelled 取 'cancelled'，
+ *     needs_input 链〔in_flight + outcome='needs_input'，子 agent standby 挂起
+ *     中〕与其余 done 链一律取 chain.outcome ?? 'completed'——outcome 缺席的
+ *     done 链按 completed 兜底）。链不在 registry（settled 容量驱逐 / 主进程
+ *     重启丢失）→ 跳过：无可证明的状态来源，不伪造数据（BgHandle 驱逐同款
+ *     not_found 语义）。
+ * 消费方：RouterService.dispatchChatTask 构造 TaskConfig 时填充。
+ */
+export function buildCycleTurnContext(sessionId: string): CycleTurnContext | undefined {
+  const probe = hasOpenCycle(sessionId);
+  if (!probe.open || probe.cycleNo === undefined) return undefined;
+  const cycleNo = probe.cycleNo;
+  const taskIds = cycleTaskIds(sessionId, cycleNo);
+  const receipts: CycleReplayReceipt[] = [];
+  for (const taskId of taskIds) {
+    const chain = dispatchRegistry.get(taskId);
+    if (!chain) continue;
+    if (chain.status === 'in_flight' && chain.outcome !== 'needs_input') continue;
+    receipts.push({
+      taskId,
+      status: chain.status === 'cancelled' ? 'cancelled' : (chain.outcome ?? 'completed'),
+      body: chain.body ?? '',
+      toolCallsUsed: chain.toolCallsUsed ?? 0,
+    });
+  }
+  return { cycleNo, taskIds, receipts };
 }
 
 // === boot 孤儿锚点收口（崩溃防线——RouterService.start() 调用） ===

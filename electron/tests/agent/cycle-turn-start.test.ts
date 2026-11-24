@@ -1,0 +1,627 @@
+// electron/tests/agent/cycle-turn-start.test.ts
+//
+// P1 Task 8（设计 2026-11-24 §6.7）：新回合周期语境与回执重放回归锁。
+// 场景：上一回合异常结束、周期未闭合时，续作新回合的 task-config 携带
+// { cycleNo, taskIds, receipts }——队长 runtime 启动（首次 LLM 请求前）应用
+// 周期语境并把非在途链的回执灌入缓存（wait_chains 命中即返，已出结果的链
+// 绝不空等）。七向：
+//   ① buildCycleTurnContext：无周期 → undefined；有周期 → 周期号 + 链集 +
+//      非在途链回执（纯 in_flight 跳过；done / needs_input / 已消费的都重放）
+//   ② cancelled 链如实重放 cancelled；链不在 registry（容量驱逐 / 重启丢失）
+//      跳过不伪造回执
+//   ③ RouterService.dispatchChatTask：周期未闭合 → 新回合 TaskConfig 带周期
+//      语境（mock runner 捕获）；无周期 → 字段缺席（旧形态零变化）
+//   ④ AgentRunner child.send：task-config IPC 载荷透传 cycleCtx（跨进程契约
+//      锁——boundary-rules 生产者/消费者同一提交）；旧 TaskConfig 无该字段
+//      → 载荷不带（向后兼容）
+//   ⑤ cacheReplayReceipts：写入缓存 / 不发 ack / 超限驱逐与 cacheChainReceipt
+//      同一不变量；空数组 no-op
+//   ⑥ applyCycleCtxFromTaskConfig：应用周期语境 + 缓存回执；缺字段 no-op 不抛
+//   ⑦ runTaskChatLoop 接线锁：首次 LLM 请求前周期语境与回执缓存已就位
+//      （chatStream mock 内快照——应用点晚于首次请求则红）；无 cycleCtx 的
+//      旧 task-config → 首次请求时无周期语境（no-op 不破坏既有行为）
+//
+// fixture 保真度（momo-test-rules）：真实 SQLite + 真实 cycle-state（锚点行）
+// / 真实 dispatchRegistry / 真实 RouterService.routeUserChat / 真实
+// runTaskChatLoop；mock 只落进程边界（process.send / llm-provider / electron
+// BrowserWindow）与 runner 注入（结构 mock——router-service.test.ts 范式）。
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import type { ChildProcess } from 'node:child_process';
+
+// mock electron：stream-relay 的 BrowserWindow 推送在测试环境静默降级
+//（cycle-lifecycle.test.ts 同款；insertCycleAnchor 锚点行推送链路消费）
+vi.mock('electron', () => ({
+  BrowserWindow: {
+    getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: vi.fn() } }],
+  },
+  ipcMain: { handle: vi.fn(), on: vi.fn() },
+}));
+
+// 必须在 import runtime-entry 之前 mock llm-provider（vi.mock 会被 hoist）
+vi.mock('../../src/main/agent/llm-provider', () => ({
+  createLLMProvider: vi.fn(),
+}));
+
+import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
+import { buildCycleTurnContext } from '../../src/main/agent/cycle-lifecycle';
+import {
+  cacheReplayReceipts,
+  getCachedReceipt,
+  sessionCycleCtx,
+  cycleGuardScope,
+  handleCycleGuardResponseIpc,
+  WAIT_RECEIPTS_CAP,
+  __resetCycleStateForTest,
+  __resetBgStateForTest,
+} from '../../src/main/agent/dispatch-wait';
+import type { CycleReplayReceipt, CycleTurnContext } from '../../src/main/agent/dispatch';
+import {
+  applyCycleCtxFromTaskConfig,
+  runTaskChatLoop,
+  type RuntimeContext,
+} from '../../src/main/agent/runtime-entry';
+import { RouterService } from '../../src/main/agent/router-service';
+import { AgentRunner, type TaskConfig as RunnerTaskConfig } from '../../src/main/agent/agent-runner';
+import { WarmPool } from '../../src/main/agent/warm-pool';
+import { insertCycleAnchor, updateCycleAnchorStatus } from '../../src/main/agent/cycle-state';
+import {
+  dispatchRegistry,
+  __resetDispatchRegistryForTest,
+} from '../../src/main/agent/dispatch-registry';
+import { __clearLaneForTest } from '../../src/main/agent/session-lane';
+import { createLLMProvider } from '../../src/main/agent/llm-provider';
+import type { StreamDelta } from '../../src/main/agent/llm-provider';
+import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
+import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
+import { buildToolRegistry } from '../../src/main/agent/tools';
+import {
+  __setMemoryProviderForTest,
+  __resetMemoryProviderForTest,
+  type MemoryProvider,
+} from '../../src/main/memory';
+
+// === 共享夹具（cycle-lifecycle.test.ts 同款） ===
+
+const tmpRoot = path.join(
+  os.tmpdir(),
+  `ap-cycle-turn-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+);
+
+const originalSend = process.send;
+/** beforeEach seed 的会话 id（insertSession 自生成 uuid，测试体经此引用） */
+let sessChatId = '';
+
+/** seed agent 定义 + workspace 成员行（agent_user_id = `agent-<inst>`） */
+function seedAgentInstance(instanceId: string): void {
+  const db = getDb();
+  db.prepare(
+    `INSERT INTO agent_definitions
+       (id, name, slug, version, runtime, system_prompt, default_tools, default_mcps,
+        default_skills, source, description, icon_emoji, model_provider_id, model_name, task_driven)
+     VALUES (?, ?, ?, '1.0.0', 'declarative', 'p', '[]', '[]', '[]', 'custom', '', '🤖', 'prov-1', 'm', 1)`,
+  ).run(instanceId, instanceId, instanceId);
+  db.prepare(
+    `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
+     VALUES (?, 'ws', ?, ?)`,
+  ).run(instanceId, instanceId, `agent-${instanceId}`);
+}
+
+beforeEach(() => {
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  process.env.AP_USER_DATA_DIR = tmpRoot;
+  runMigrations();
+  const db = getDb();
+  db.prepare(
+    `INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES ('ws', 'T', '/tmp', '@o')`,
+  ).run();
+  for (const inst of ['inst-pm', 'inst-sub1']) seedAgentInstance(inst);
+  const sess = insertSession({ workspaceId: 'ws', title: 'cycle-turn-start' });
+  addSessionMember(sess.id, 'inst-pm', true);
+  addSessionMember(sess.id, 'inst-sub1', false);
+  sessChatId = sess.id;
+
+  __resetBgStateForTest();
+  __resetCycleStateForTest();
+  __resetDispatchRegistryForTest();
+  __clearLaneForTest();
+});
+
+afterEach(() => {
+  __resetBgStateForTest();
+  __resetCycleStateForTest();
+  __resetDispatchRegistryForTest();
+  __clearLaneForTest();
+  closeDb();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  delete process.env.AP_USER_DATA_DIR;
+});
+
+/** 构造周期 2 open（周期 1 已闭合）——链集 taskIds 写入锚点行 body */
+function seedOpenCycle(taskIds: string[]): void {
+  insertCycleAnchor(sessChatId, []);
+  updateCycleAnchorStatus(sessChatId, 1, 'closed');
+  insertCycleAnchor(sessChatId, taskIds); // cycleNo = 2
+}
+
+/** 真实注册一条 dispatch 链（in_flight 起步） */
+function seedChain(taskId: string): void {
+  dispatchRegistry.register({
+    taskId,
+    pmAssignmentId: 'inst-pm',
+    subAssignmentId: 'inst-sub1',
+    sessionId: sessChatId,
+    isFollowupRound: false,
+  });
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// ①② buildCycleTurnContext（cycle-lifecycle 级）
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('buildCycleTurnContext（新回合周期语境构造）', () => {
+  it('无未闭合周期：不产生 cycleCtx', () => {
+    expect(buildCycleTurnContext(sessChatId)).toBeUndefined();
+  });
+
+  it('有未闭合周期：带周期号、链集与非在途链的回执（纯 in_flight 跳过 / needs_input 重放 / 已消费的 done 链也重放）', () => {
+    seedOpenCycle(['t-done', 't-run', 't-ask']);
+    seedChain('t-done');
+    seedChain('t-run');
+    seedChain('t-ask');
+    dispatchRegistry.settle('t-done', 'completed', '结果', 5);
+    // 已 ack（已消费）——设计 §6.7：不论是否已消费都重放（新队长进程无该缓存）
+    dispatchRegistry.markConsumed('t-done');
+    // needs_input：链保持 in_flight + outcome='needs_input'（子 agent standby 挂起中）
+    dispatchRegistry.settle('t-ask', 'needs_input', '裁决材料', 1);
+    // t-run 纯在途（无 outcome）——等待本回合自然 settle，不生成回执
+
+    expect(buildCycleTurnContext(sessChatId)).toEqual({
+      cycleNo: 2,
+      taskIds: ['t-done', 't-run', 't-ask'],
+      receipts: [
+        { taskId: 't-done', status: 'completed', body: '结果', toolCallsUsed: 5 },
+        { taskId: 't-ask', status: 'needs_input', body: '裁决材料', toolCallsUsed: 1 },
+      ],
+    });
+  });
+
+  it('cancelled 链：如实重放 cancelled（用户中止的链不被报成完成）', () => {
+    seedOpenCycle(['t-cancel']);
+    seedChain('t-cancel');
+    dispatchRegistry.cancel('t-cancel');
+
+    expect(buildCycleTurnContext(sessChatId)?.receipts).toEqual([
+      { taskId: 't-cancel', status: 'cancelled', body: '', toolCallsUsed: 0 },
+    ]);
+  });
+
+  it('链不在 registry（settled 容量驱逐 / 重启丢失）：跳过，不伪造回执', () => {
+    seedOpenCycle(['t-evicted']);
+    // 不注册链——锚点链集里有、registry 无（无可证明的状态来源）
+
+    const ctx = buildCycleTurnContext(sessChatId);
+    expect(ctx).toEqual({ cycleNo: 2, taskIds: ['t-evicted'], receipts: [] });
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// ③ RouterService.dispatchChatTask 填充
+// ══════════════════════════════════════════════════════════════════════════
+
+/** 结构子集 mock runner（router-service.test.ts 范式）——无 steer：周期注入分流探活失败落穿正常派发 */
+function mkCaptureRunner(): { runner: AgentRunner; executeTask: ReturnType<typeof vi.fn> } {
+  const executeTask = vi.fn(async (t: RunnerTaskConfig): Promise<{ streamSessionId: string }> => ({
+    streamSessionId: t.streamSessionId,
+  }));
+  const notifyTaskReply = vi.fn(async (): Promise<void> => undefined);
+  const runner = { executeTask, notifyTaskReply } as unknown as AgentRunner;
+  return { runner, executeTask };
+}
+
+describe('RouterService.dispatchChatTask 填充 cycleCtx', () => {
+  it('上一回合异常结束、周期未闭合：新回合的 task-config 仍带 cycleCtx', async () => {
+    // 周期 2 未闭合（上一回合异常结束——无在途链被收割也无闭合），
+    // t-done 已 settle 已消费；队长流已死（无车道 + mock 无 steer → 注入
+    // 探活失败落穿 dispatchChatTask——routeUserChat 主路径）
+    seedOpenCycle(['t-done']);
+    seedChain('t-done');
+    dispatchRegistry.settle('t-done', 'completed', '结果', 5);
+    dispatchRegistry.markConsumed('t-done');
+
+    const pm = mkCaptureRunner();
+    const svc = new RouterService({ runners: new Map([['inst-pm', pm.runner]]) });
+    await svc.routeUserChat({ sessionId: sessChatId, assignmentId: 'inst-pm', body: '继续' });
+
+    expect(pm.executeTask).toHaveBeenCalledTimes(1);
+    const captured = pm.executeTask.mock.calls[0]![0] as RunnerTaskConfig;
+    expect(captured.cycleCtx?.cycleNo).toBe(2);
+    expect(captured.cycleCtx?.taskIds).toEqual(['t-done']);
+    expect(captured.cycleCtx?.receipts).toEqual([
+      { taskId: 't-done', status: 'completed', body: '结果', toolCallsUsed: 5 },
+    ]);
+  });
+
+  it('无周期：TaskConfig 不带 cycleCtx 字段（旧形态零变化）', async () => {
+    const pm = mkCaptureRunner();
+    const svc = new RouterService({ runners: new Map([['inst-pm', pm.runner]]) });
+    await svc.routeUserChat({ sessionId: sessChatId, assignmentId: 'inst-pm', body: '你好' });
+
+    const captured = pm.executeTask.mock.calls[0]![0] as RunnerTaskConfig;
+    expect(captured).not.toHaveProperty('cycleCtx');
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// ④ AgentRunner task-config IPC 透传（跨进程契约锁）
+// ══════════════════════════════════════════════════════════════════════════
+
+function mkMockChild(): ChildProcess & {
+  kill: ReturnType<typeof vi.fn>;
+  send: ReturnType<typeof vi.fn>;
+  on: ReturnType<typeof vi.fn>;
+  off: ReturnType<typeof vi.fn>;
+} {
+  return {
+    pid: 12345,
+    on: vi.fn(),
+    off: vi.fn(),
+    send: vi.fn(() => true),
+    kill: vi.fn(),
+    connected: true,
+    exitCode: null,
+  } as unknown as ChildProcess & {
+    kill: ReturnType<typeof vi.fn>;
+    send: ReturnType<typeof vi.fn>;
+    on: ReturnType<typeof vi.fn>;
+    off: ReturnType<typeof vi.fn>;
+  };
+}
+
+/** 从 child.send 调用记录里取最新一条 task-config 载荷（agent-runner-budget.test.ts 同款） */
+function taskConfigPayload(child: ChildProcess): Record<string, unknown> {
+  const calls = (child.send as unknown as ReturnType<typeof vi.fn>).mock.calls;
+  const payloads = calls
+    .map((c) => c[0])
+    .filter(
+      (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'task-config',
+    );
+  const payload = payloads[payloads.length - 1];
+  if (!payload) throw new Error('task-config 未发送');
+  return payload as Record<string, unknown>;
+}
+
+async function mkRunner(): Promise<{ runner: AgentRunner; child: ChildProcess }> {
+  const child = mkMockChild();
+  const warmPool = new WarmPool({ spawn: vi.fn().mockResolvedValue(child) });
+  await warmPool.warm('inst1');
+  return {
+    runner: new AgentRunner({
+      agentAssignmentId: 'inst1',
+      agentUserId: 'agent-bot-x1',
+      workspaceId: 'ws',
+      warmPool,
+    }),
+    child,
+  };
+}
+
+describe('AgentRunner task-config IPC 透传（跨进程契约锁）', () => {
+  it('TaskConfig.cycleCtx → child.send 载荷携带 cycleCtx 原样透传', async () => {
+    const { runner, child } = await mkRunner();
+    const cycleCtx: CycleTurnContext = {
+      cycleNo: 2,
+      taskIds: ['t-done'],
+      receipts: [{ taskId: 't-done', status: 'completed', body: '结果', toolCallsUsed: 5 }],
+    };
+    await runner.executeTask({
+      taskId: null,
+      executionSessionId: sessChatId,
+      body: '继续',
+      streamSessionId: 'ss-cycle-1',
+      cycleCtx,
+    });
+
+    expect(taskConfigPayload(child)).toMatchObject({
+      type: 'task-config',
+      streamSessionId: 'ss-cycle-1',
+      cycleCtx,
+    });
+  });
+
+  it('TaskConfig 无 cycleCtx（旧形态）→ 载荷不带该字段（向后兼容）', async () => {
+    const { runner, child } = await mkRunner();
+    await runner.executeTask({
+      taskId: null,
+      executionSessionId: sessChatId,
+      body: 'hi',
+      streamSessionId: 'ss-plain-1',
+    });
+
+    expect(taskConfigPayload(child)).not.toHaveProperty('cycleCtx');
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// ⑤ cacheReplayReceipts（dispatch-wait 级）
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('cacheReplayReceipts（回执重放入缓存）', () => {
+  it('写入缓存且不触发 ack（ack 身份空串——重放时刻无可证明身份）', () => {
+    const sendSpy = vi.fn();
+    process.send = sendSpy as NonNullable<typeof process.send>;
+    try {
+      cacheReplayReceipts([
+        { taskId: 't-done', status: 'completed', body: '结果', toolCallsUsed: 5 },
+      ]);
+      expect(getCachedReceipt('t-done')?.body).toBe('结果');
+      expect(getCachedReceipt('t-done')).toMatchObject({
+        status: 'completed',
+        toolCallsUsed: 5,
+        ackSessionId: '',
+        ackAgentUserId: '',
+      });
+      // 不发 ack：队长尚未消费，发了会被主进程误标 delivered
+      expect(sendSpy).not.toHaveBeenCalled();
+    } finally {
+      process.send = originalSend;
+    }
+  });
+
+  it('空数组 → no-op 不抛不写', () => {
+    expect(() => cacheReplayReceipts([])).not.toThrow();
+    expect(getCachedReceipt('t-none')).toBeUndefined();
+  });
+
+  it('超限驱逐：灌入超过 WAIT_RECEIPTS_CAP 条 → 最旧被驱逐（与 cacheChainReceipt 同一不变量）', () => {
+    const many: CycleReplayReceipt[] = Array.from(
+      { length: WAIT_RECEIPTS_CAP + 1 },
+      (_, i): CycleReplayReceipt => ({
+        taskId: `t-rp-${i}`,
+        status: 'completed',
+        body: `结果${i}`,
+        toolCallsUsed: 0,
+      }),
+    );
+    cacheReplayReceipts(many);
+    expect(getCachedReceipt('t-rp-0')).toBeUndefined(); // 最旧驱逐
+    expect(getCachedReceipt(`t-rp-${WAIT_RECEIPTS_CAP}`)).toBeDefined(); // 最新保留
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// ⑥ applyCycleCtxFromTaskConfig（runtime-entry 级）
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('applyCycleCtxFromTaskConfig（task-config 消费）', () => {
+  it('应用周期语境并缓存回执；缺字段时 no-op', () => {
+    applyCycleCtxFromTaskConfig({
+      type: 'task-config',
+      taskId: null,
+      executionSessionId: 'sess-1',
+      body: '继续',
+      streamSessionId: 'ss-apply-1',
+      cycleCtx: {
+        cycleNo: 2,
+        taskIds: ['t-done'],
+        receipts: [{ taskId: 't-done', status: 'completed', body: '结果', toolCallsUsed: 5 }],
+      },
+    });
+    expect(sessionCycleCtx('sess-1')).toEqual({ cycleNo: 2 });
+    expect(cycleGuardScope('sess-1')).toEqual({ cycleNo: 2, taskIds: ['t-done'] });
+    expect(getCachedReceipt('t-done')?.body).toBe('结果');
+
+    // 缺 cycleCtx（旧 task-config）→ no-op 不抛（不污染其它会话的周期语境）
+    applyCycleCtxFromTaskConfig({
+      type: 'task-config',
+      taskId: null,
+      executionSessionId: 'sess-2',
+      body: '你好',
+      streamSessionId: 'ss-apply-2',
+    });
+    expect(sessionCycleCtx('sess-2')).toBeUndefined();
+  });
+
+  it('executionSessionId 空串（占位态）→ no-op 不抛', () => {
+    expect(() =>
+      applyCycleCtxFromTaskConfig({
+        type: 'task-config',
+        taskId: null,
+        executionSessionId: '',
+        body: '占位',
+        streamSessionId: 'ss-apply-3',
+        cycleCtx: { cycleNo: 3, taskIds: [], receipts: [] },
+      }),
+    ).not.toThrow();
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// ⑦ runTaskChatLoop 接线锁：首次 LLM 请求前周期语境与回执缓存已就位
+// ══════════════════════════════════════════════════════════════════════════
+
+const stubMemoryProvider: MemoryProvider = {
+  getTaskContext: async () => null,
+  getConversationContext: async () => ({ messages: [] }),
+  getAgentContext: async () => ({ preferences: [], learnedPatterns: [] }),
+  getUserContext: async () => ({ preferences: [] }),
+  getWorkspaceContext: async () => null,
+  getPinnedContext: async () => ({ hint: '', truncatedCount: 0, pinnedIds: [] }),
+  searchMemories: async () => {
+    throw new Error('测试 stub 不落库');
+  },
+  saveMemory: async () => {
+    throw new Error('测试 stub 不落库');
+  },
+  deleteMemory: async () => {
+    throw new Error('测试 stub 不落库');
+  },
+};
+
+function makeRunConfig(overrides: Partial<RuntimeConfig> = {}): RuntimeConfig {
+  return {
+    agentAssignmentId: 'inst-pm',
+    agentUserId: 'agent-inst-pm',
+    systemPrompt: 'x',
+    modelName: 'm',
+    llmApiKey: 'k',
+    workspaceDir: '/tmp',
+    workspaceId: 'ws',
+    role: 'main',
+    subAgents: [],
+    skills: [],
+    mcpNames: [],
+    allowedTools: [],
+    deniedTools: [],
+    isLeader: true,
+    devMode: false,
+    maxToolCalls: 10,
+    contextWindow: 0,
+    outputTokens: 0,
+    ...overrides,
+  };
+}
+
+function makeRunContext(overrides: Partial<RuntimeContext> = {}): RuntimeContext {
+  const mockWsFs = {
+    readFile: vi.fn().mockResolvedValue(Buffer.from('')),
+    writeFile: vi.fn().mockResolvedValue(undefined),
+    listDir: vi.fn().mockResolvedValue([]),
+  } as unknown as WorkspaceFS;
+  const mockSkillRegistry = {
+    list: () => [],
+    getIndex: () => '',
+  } as unknown as RuntimeContext['skillRegistry'];
+  return {
+    wsFs: mockWsFs,
+    skillRegistry: mockSkillRegistry,
+    tools: [],
+    systemPrompt: 'You are a helpful assistant.',
+    workspaceId: 'ws',
+    workspaceDir: '/tmp/test',
+    creatorUserId: '@owner:test',
+    roomId: sessChatId,
+    streamSessionId: 'test-session',
+    sendStreamChunk: () => {},
+    toolModules: buildToolRegistry({
+      wsFs: mockWsFs,
+      workspaceId: 'ws',
+      workspaceDir: '/tmp/test',
+      creatorUserId: '@owner:test',
+      skillRegistry: mockSkillRegistry,
+      streamSessionId: 'test-session',
+      roomId: sessChatId,
+      sendStreamChunk: () => {},
+      permissionConfig: { allowedTools: [], deniedTools: [] },
+    }),
+    ...overrides,
+  };
+}
+
+describe('runTaskChatLoop 接线锁（首次 LLM 请求前应用周期语境）', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.mocked(createLLMProvider).mockReset();
+    __setMemoryProviderForTest(stubMemoryProvider);
+    // process.send 拦截：内部事件照收 + 守卫查询自动应答 allow——模拟真实主
+    // 进程 routeCycleGuardQuery 裁决回路（agent-threads 项目 env 哨兵
+    // MOMO_RUNTIME_CHILD=1 使守卫真实发火：注册 waiter + 5s 计时器；fake
+    // timers 下无人应答即永挂，wait-chains.test.ts ①同款处理）
+    process.send = ((msg: unknown): boolean => {
+      const m = msg as { type?: string; eventType?: string };
+      if (m?.type === 'momo-internal-event' && m.eventType === 'io.momo-studio.cycle-guard-query') {
+        const content = (msg as { content?: { session_id?: unknown; cycle_no?: unknown } }).content;
+        handleCycleGuardResponseIpc({
+          type: 'cycle-guard-response',
+          sessionId: typeof content?.session_id === 'string' ? content.session_id : '',
+          cycleNo: typeof content?.cycle_no === 'number' ? content.cycle_no : 0,
+          decision: 'allow',
+        });
+      }
+      return true;
+    }) as NonNullable<typeof process.send>;
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    __resetMemoryProviderForTest();
+    process.send = originalSend;
+  });
+
+  it('带 cycleCtx 的 task-config：首次 LLM 请求时周期语境与回执缓存均已就位', async () => {
+    // chatStream mock 在被调用（= 首次 LLM 请求）时快照周期语境与缓存——
+    // 若应用点晚于首次请求，快照里是 undefined → 红（接线锁语义）
+    const snapshots: Array<{ cycle: unknown; receiptBody: string | undefined }> = [];
+    vi.mocked(createLLMProvider).mockReturnValue({
+      chat: vi.fn(),
+      chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+        snapshots.push({
+          cycle: sessionCycleCtx(sessChatId),
+          receiptBody: getCachedReceipt('t-done')?.body,
+        });
+        yield { type: 'text', content: '收到' };
+        yield { type: 'done', finishReason: 'stop' };
+      }),
+    });
+
+    const loopPromise = runTaskChatLoop(
+      {
+        type: 'task-config',
+        taskId: null,
+        executionSessionId: sessChatId,
+        body: '继续',
+        streamSessionId: 'ss-ctx-apply-1',
+        cycleCtx: {
+          cycleNo: 2,
+          taskIds: ['t-done'],
+          receipts: [{ taskId: 't-done', status: 'completed', body: '结果', toolCallsUsed: 5 }],
+        },
+      },
+      makeRunConfig(),
+      makeRunContext(),
+    );
+    // 冲刷真实 IO 轮次（ensureSandboxProbed 的 spawn 探测）；守卫查询由
+    // process.send 拦截器自动应答 allow——无需手动应答
+    await vi.advanceTimersByTimeAsync(500);
+    await loopPromise;
+
+    expect(snapshots).toHaveLength(1);
+    expect(snapshots[0]!.cycle).toEqual({ cycleNo: 2 });
+    expect(snapshots[0]!.receiptBody).toBe('结果');
+  });
+
+  it('无 cycleCtx 的旧 task-config：首次 LLM 请求时无周期语境（no-op 不破坏既有行为）', async () => {
+    const snapshots: Array<{ cycle: unknown; receiptBody: string | undefined }> = [];
+    vi.mocked(createLLMProvider).mockReturnValue({
+      chat: vi.fn(),
+      chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+        snapshots.push({
+          cycle: sessionCycleCtx(sessChatId),
+          receiptBody: getCachedReceipt('t-ghost')?.body,
+        });
+        yield { type: 'text', content: '收到' };
+        yield { type: 'done', finishReason: 'stop' };
+      }),
+    });
+
+    const loopPromise = runTaskChatLoop(
+      {
+        type: 'task-config',
+        taskId: null,
+        executionSessionId: sessChatId,
+        body: '你好',
+        streamSessionId: 'ss-ctx-apply-2',
+      },
+      makeRunConfig(),
+      makeRunContext(),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    await loopPromise;
+
+    expect(snapshots).toHaveLength(1);
+    expect(snapshots[0]!.cycle).toBeUndefined();
+    expect(snapshots[0]!.receiptBody).toBeUndefined();
+  });
+});

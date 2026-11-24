@@ -56,6 +56,7 @@ import {
   handleCycleGuardResponseIpc,
   resolveCycleInject,
   applyCycleContext,
+  cacheReplayReceipts,
   __resetBgStateForTest,
   __resetCycleStateForTest,
   __pendingWaitCountForTest,
@@ -418,12 +419,27 @@ describe('②③④ wait_chains 执行体（dispatch-wait 级）', () => {
     expect(__pendingWaitCountForTest()).toBe(0);
   });
 
-  it.skip('上一回合已出结果的链：命中重放缓存立即返回，不挂起', async () => {
-    // Task 8 提供 cacheReplayReceipts（§6.7 回合启动的回执重放）后启用：
-    //   applyCycleContext(sessChatId, 7, ['t-done']);
-    //   cacheReplayReceipts([{ taskId: 't-done', status: 'completed', body: '上一轮的结果', toolCallsUsed: 2 }]);
-    //   → executeWaitChains(['t-done']) 命中缓存立即返回 done 条目 + 验收指引行，
-    //     __pendingWaitCountForTest() 恒 0（已出结果的链绝不注册等待）
+  it('上一回合已出结果的链：命中重放缓存立即返回，不挂起', async () => {
+    const cfg = makeConfig();
+    // Task 8（§6.7 回合启动的回执重放）：生产链路里周期语境 + 重放缓存由
+    // applyCycleCtxFromTaskConfig 在队长回合启动（首次 LLM 请求前）灌入——
+    // 此处直接调生产入口组合两者，模拟「新回合已应用周期语境」后的稳态
+    applyCycleContext(sessChatId, 7, ['t-done']);
+    cacheReplayReceipts([{ taskId: 't-done', status: 'completed', body: '上一轮的结果', toolCallsUsed: 2 }]);
+
+    // wait_chains：缓存命中 → done 条目立即返回 + 验收指引行；已出结果的链
+    // 绝不注册等待（挂住的等待只能靠硬超时解）
+    let result: WaitChainsResult | undefined;
+    await Promise.race([
+      executeWaitChains(['t-done'], cfg, sessChatId, 'ss-pm-w9').then((r) => {
+        result = r;
+      }),
+      vi.advanceTimersByTimeAsync(5).then(() => undefined),
+    ]);
+    expect(result).toBeDefined();
+    expect(result!.done).toEqual([{ taskId: 't-done', status: 'completed', body: '上一轮的结果', toolCallsUsed: 2 }]);
+    expect(result!.notes).toEqual([expect.stringContaining('accept_task')]);
+    expect(__pendingWaitCountForTest()).toBe(0);
   });
 
   it('本回合已返回过结果的链：命中缓存立即返回', async () => {

@@ -46,6 +46,7 @@ import {
   parseTaskReply,
   type CycleGuardResponseDecision,
 } from './dispatch';
+import type { CycleReplayReceipt } from './dispatch';
 import type { DispatchContent } from './dispatch';
 import {
   sendDispatchEvent,
@@ -202,6 +203,31 @@ export function getCachedReceipt(taskId: string): ChainReceipt | undefined {
 /** 清除某链的缓存回执（重派同一链之前调用——避免新等待被旧回执短路） */
 export function clearCachedReceipt(taskId: string): void {
   chainReceipts.delete(taskId);
+}
+
+/**
+ * P1 Task 8（设计 2026-11-24 §6.7）：回合启动回执重放——把主进程
+ * buildCycleTurnContext 构造的已有链回执灌入缓存（新队长回合的
+ * wait_chains 命中即返，已出结果的链绝不空等）。生产调用链：
+ * applyCycleCtxFromTaskConfig（runTaskChatLoop 首次 LLM 请求前）。
+ * ack 身份留空串（重放时刻没有可证明的消费身份来源——与周期链集迟到回执
+ * 入缓存同款语义）；**不发 ack**——队长尚未消费，发了会被主进程误标
+ * delivered、结果反而丢失；真实消费发生在 wait_chains 收割缓存回执时，
+ * 由该处按入缓存身份发（空串身份沿既有周期链集回执的消费确认语义）。
+ * 逐条写入走 enforceWaitReceiptsCap（与 cacheChainReceipt 同一不变量）；
+ * 同 taskId 重写即覆盖（以最新回执为准）。
+ */
+export function cacheReplayReceipts(receipts: CycleReplayReceipt[]): void {
+  for (const r of receipts) {
+    chainReceipts.set(r.taskId, {
+      status: r.status,
+      body: r.body,
+      toolCallsUsed: r.toolCallsUsed,
+      ackSessionId: '',
+      ackAgentUserId: '',
+    });
+    enforceWaitReceiptsCap();
+  }
 }
 
 /** wait_chains 单次入参链数上限（防滥用——与 BG_HANDLE_LIMIT 对齐） */

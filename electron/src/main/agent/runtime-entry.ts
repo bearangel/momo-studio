@@ -100,6 +100,8 @@ import {
   replyToToolResult,
   setDispatchTraceEnabled,
   getSessionDispatchScope,
+  applyCycleContext,
+  cacheReplayReceipts,
 } from './dispatch-wait';
 // v2.9 事件驱动 dispatch：仅取心跳间隔契约常量（与主进程 DispatchRegistry
 // 死亡检测共享同一数值源；模块为纯逻辑，子进程引入无副作用）
@@ -2439,6 +2441,26 @@ function buildImageTurnPayload(cfg: TaskConfig): ImageTurnPayload | undefined {
   };
 }
 
+/**
+ * P1 Task 8（设计 2026-11-24 §6.7）：新回合周期语境应用——task-config 携带的
+ * cycleCtx 在**首次 LLM 请求前**消费（runTaskChatLoop 回合入口调用；调用点早
+ * 于 runChatLoop——LLM 请求全部发生在其内部）：
+ *   1) applyCycleContext：周期语境 + 链集快照入子进程会话表（本回合 dispatch
+ *      的等待注册即刻免 stage 超时 / wait_chains 与回合末守卫的链集判定数据源）
+ *   2) cacheReplayReceipts：非在途链回执灌入缓存（wait_chains 命中即返，已出
+ *      结果的链绝不空等）
+ * 缺 cycleCtx 或 executionSessionId 空串（旧 task-config / 子任务派发 /
+ * WarmPool 预 spawn 占位）→ no-op 不抛。幂等：applyCycleContext 同值 no-op、
+ * 缓存同 taskId 重写即覆盖（与主进程 cycle-context IPC 通知互通——先到的
+ * 通知先立语境，重放的链集快照按锚点行幂等替换）。
+ */
+export function applyCycleCtxFromTaskConfig(cfg: TaskConfig): void {
+  const { cycleCtx, executionSessionId } = cfg;
+  if (cycleCtx === undefined || executionSessionId === '') return;
+  applyCycleContext(executionSessionId, cycleCtx.cycleNo, cycleCtx.taskIds);
+  cacheReplayReceipts(cycleCtx.receipts);
+}
+
 export async function runTaskChatLoop(
   cfg: TaskConfig,
   config: RuntimeConfig,
@@ -2451,6 +2473,14 @@ export async function runTaskChatLoop(
   await ensureSandboxProbed();
   ensureBrowserToolsBridged();
   const { taskId, hostTaskId, executionSessionId: roomId, body, streamSessionId, dispatchContext, resume, historyPrefix, context } = cfg;
+
+  // P1 Task 8（设计 §6.7）：新回合周期语境应用——必须在首次 LLM 请求前
+  //（runChatLoop 内部发起全部 LLM 请求）：周期语境表先立，本回合 dispatch 的
+  // 等待注册即刻免 stage 超时；非在途链回执先入缓存，wait_chains 命中即返。
+  // 无 cycleCtx（旧 task-config / 子任务派发）no-op。接线锁：
+  // tests/agent/cycle-turn-start.test.ts「runTaskChatLoop 接线锁」两用例——
+  // 应用点晚于首次 LLM 请求则红。
+  applyCycleCtxFromTaskConfig(cfg);
 
   // 1. 构造 task-driven 专用的 RuntimeConfig：
   //    - currentTaskId：taskId 非空时设置（runChatLoop 据此向 MemoryProvider 拉 task 上下文注入 system prompt）

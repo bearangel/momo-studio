@@ -22,6 +22,7 @@
 import type { ChildProcess } from 'node:child_process';
 import type { WarmPool, WarmRuntime } from './warm-pool';
 import type { AgentRuntimeOpts, ExpandedContext, SteerReplayItem } from './runtime-config';
+import type { CycleTurnContext } from './dispatch';
 import { logger } from '../logger';
 import { getDb } from '../storage/db';
 import { getTask, updateTask, type TaskRow } from '../storage/tasks/repo';
@@ -127,6 +128,15 @@ export interface TaskConfig {
   visionHint?: { members: Array<{ name: string; model: string }> };
   /** 多模态能力每消息现解析（2026-09-26 P0，同 runtime-config TaskConfig.vision） */
   vision?: boolean;
+  /**
+   * P1 Task 8（设计 2026-11-24 §6.7）：新回合周期语境与已有回执。RouterService
+   * 构造 ephemeral TaskConfig 时填充（会话有未闭合周期——典型为上一回合异常
+   * 结束、周期未闭合的续作回合）；子进程 runTaskChatLoop 在首次 LLM 请求前经
+   * applyCycleCtxFromTaskConfig 消费（周期语境 + 链集入会话表、非在途链回执
+   * 灌缓存）。缺省（旧 task-config / 子任务派发）不携带——既有行为零变化。
+   * 与 runtime-config.ts 的 TaskConfig.cycleCtx 同型。
+   */
+  cycleCtx?: CycleTurnContext;
 }
 
 /** notifyTaskReply 的入参——camelCase（由 RouterService 从 task_reply event 转换而来） */
@@ -540,6 +550,11 @@ export class AgentRunner {
       //（agent-runner-budget.test.ts「C1 回归锁」；摘掉即红）
       ...(task.visionHint ? { visionHint: task.visionHint } : {}),
       ...(task.vision !== undefined ? { vision: task.vision } : {}),
+      // P1 Task 8（设计 §6.7）：周期语境随 task-config 原子下发（回执重放不走
+      // 单独 IPC 跟随消息——时序窗口会丢）。条件展开与 dispatchContext / resume
+      // 同型：旧 TaskConfig 无该字段 → 载荷不带（子进程消费侧 no-op）。接线锁：
+      // tests/agent/cycle-turn-start.test.ts「IPC 透传」两用例——摘掉即红。
+      ...(task.cycleCtx ? { cycleCtx: task.cycleCtx } : {}),
     });
 
     return { streamSessionId: task.streamSessionId };

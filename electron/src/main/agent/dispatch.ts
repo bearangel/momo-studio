@@ -63,6 +63,36 @@ export interface TaskReplyUsage {
   completion_tokens: number;
 }
 
+/**
+ * P1 Task 8（设计 2026-11-24 §6.7）：周期回放回执——新回合 task-config 携带的
+ * 已有链回执快照（主进程 buildCycleTurnContext 构造，队长 runtime 启动时经
+ * cacheReplayReceipts 灌入子进程缓存）。status 为四个回执终态（与
+ * TaskReplyContent['status'] 的终态子集一致；控制标记 injected / cycle_ended
+ * 不进重放——它们不是回执）。
+ */
+export interface CycleReplayReceipt {
+  taskId: string;
+  status: 'completed' | 'failed' | 'needs_input' | 'cancelled';
+  body: string;
+  toolCallsUsed: number;
+}
+
+/**
+ * P1 Task 8（设计 §6.7）：新回合周期语境——随 task-config 下发的周期快照。
+ * 生产者 RouterService.dispatchChatTask（会话有未闭合周期时构造 TaskConfig
+ * 填充）；消费者 runtime-entry.applyCycleCtxFromTaskConfig（runTaskChatLoop
+ * 首次 LLM 请求前应用：周期语境 + 链集入子进程会话表，非在途链回执灌缓存）。
+ * 回执重放不走单独 IPC 跟随消息——时序窗口会丢，随 task-config 原子下发。
+ * 类型落点说明：放本模块（主进程与子进程两侧 TaskConfig 共用的载荷定义处），
+ * 仅依赖 crypto / llm-provider / tools/types，两侧 import 均无环。
+ */
+export interface CycleTurnContext {
+  cycleNo: number;
+  taskIds: string[];
+  receipts: CycleReplayReceipt[];
+}
+
+
 /** task_reply 消息内容（Matrix event type: io.momo-studio.task_reply） */
 export interface TaskReplyContent {
   body: string;

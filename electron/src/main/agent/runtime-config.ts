@@ -5,6 +5,7 @@
 // 经 AGENT_CONFIG 环境变量 JSON 序列化传入子进程（runtime-entry parseConfig 消费）。
 
 import type { SubAgentRef, RuntimeSkillRef } from './builtin-tools';
+import type { CycleTurnContext } from './dispatch';
 
 /**
  * 插件系统 P2（spec §4.2）：启用插件的工具装配快照。buildSpawnOpts 定型、
@@ -419,6 +420,14 @@ export interface TaskConfig {
    * 时 resumeTurn 优先（前缀忽略 + warn）。缺省时行为与历史版本一致。
    */
   historyPrefix?: LLMMessage[];
+  /**
+   * P1 Task 8（设计 2026-11-24 §6.7）：新回合周期语境与已有回执。主进程
+   * AgentRunner.executeTask 经 child.send({ type: 'task-config' }) 条件透传
+   * （缺省不带）；runTaskChatLoop 在首次 LLM 请求前经
+   * applyCycleCtxFromTaskConfig 消费。与 agent-runner.ts 的
+   * TaskConfig.cycleCtx 同型。
+   */
+  cycleCtx?: CycleTurnContext;
 }
 
 /**

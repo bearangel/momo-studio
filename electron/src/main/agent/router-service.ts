@@ -52,6 +52,7 @@ import {
   armCycleHardTimeout,
   disarmAllCycleHardTimers,
   sweepOrphanCycleAnchors,
+  buildCycleTurnContext,
   type CycleEndOutcome,
   type CycleEndReason,
 } from './cycle-lifecycle';
@@ -472,6 +473,13 @@ export class RouterService {
         ? this.resolveTargetVision(input.assignmentId)
         : undefined;
 
+    // P1 Task 8（设计 2026-11-24 §6.7）：周期未闭合时新回合携带周期语境与
+    // 已有回执（典型：上一回合异常结束、周期未闭合的续作场景——回执重放随
+    // task-config 原子下发，补齐新子进程空缓存）。无周期 → 字段缺席（旧形态
+    // 零变化）。buildCycleTurnContext 内 hasOpenCycle 查询失败自兜底 undefined
+    // （宁少周期不可断会话），不阻断派发。
+    const cycleCtx = buildCycleTurnContext(input.sessionId);
+
     const task: TaskConfig = {
       taskId: null,
       // 任务宿主回合标记（turn reconciliation spec §6）：kickoff 来源任务 ID
@@ -485,6 +493,7 @@ export class RouterService {
       ...(expandedContext ? { context: expandedContext } : {}),
       ...(visionHint ? { visionHint } : {}),
       ...(visionNow !== undefined ? { vision: visionNow } : {}),
+      ...(cycleCtx ? { cycleCtx } : {}),
     };
     await runner.executeTask(task);
     // v2.3 会话车道注册（spec §4.1）：顶层流派发即占道；dispatch 子流走
