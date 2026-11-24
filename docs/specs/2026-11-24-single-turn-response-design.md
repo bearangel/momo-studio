@@ -188,8 +188,8 @@ roomId !== '' && isSessionLeader(roomId, dispatchFrom)
 
 队长回合启动时，若会话有未闭合周期，主进程做两件事：
 
-1. **随回合下发周期语境**：`TaskConfig.cycleCtx = { cycleNo, taskIds }`（作为可选字段随 task-config 同一条消息到达，无时序窗口；子进程在 chat loop 开始时 `applyCycleContext`）。
-2. **重放已有回执**：紧随 task-config，对周期链集内**所有非在途的链**（已终结，或处于裁决等待），逐条向该 runtime 重发其最近一次回执（既有的 `notifyTaskReply` 通道，正文取注册表句柄），**不论队长上一回合是否已消费**。子进程侧把「无等待者匹配、但属于本会话周期链集」的回执写入 `chainReceipts`——把今天只对 `interruptedChains` 生效的缓存分支泛化到周期链集。
+1. **随回合下发周期语境**：`TaskConfig.cycleCtx = { cycleNo, taskIds, receipts }`（作为可选字段随 task-config 同一条消息到达，无时序窗口；子进程在 chat loop 开始时 `applyCycleContext`）。
+2. **重放已有回执**：对周期链集内**所有非在途的链**（已终结，或处于裁决等待），把最近一次回执（正文取注册表句柄）放进同一份 `cycleCtx.receipts` 下发，**不论队长上一回合是否已消费**。不走单独的 IPC 跟随消息：队长回合是 `await` 派发的，紧跟发送时子进程可能还没登记活跃任务，消息会丢。子进程侧把回执写入 `chainReceipts`（不发 ack），并把「无等待者匹配、但属于本会话周期链集」的终态回执也写入——把今天只对 `interruptedChains` 生效的缓存分支泛化到周期链集。
 
 为什么需要：周期语境今天只在派发时经 `cycle-context` IPC 下发，缓存回执与等待表又都是回合进程内存。续作回合、恢复回合是新进程。拿不到语境，等待会退回 9 分钟渐进超时、守卫因链集为空而不触发、`wait_chains` 无法准入；拿不到回执，队长分不清「已出过结果」和「还在跑」，会把两者一起传给 `wait_chains`，对前者一直挂到硬超时。
 
@@ -400,7 +400,7 @@ roomId !== '' && isSessionLeader(roomId, dispatchFrom)
 | `DispatchContent.bg` | 删除 | `buildDispatchMessage`（dispatch.ts） | `routeDispatch` 锚点门 |
 | `DispatchContent.followup_round` | 字段保留；不再豁免锚点与投递 | `executeFollowup` | `routeDispatch`、`dispatchRegistry.register` |
 | 队长工具定义（`getOrchestrationToolDefs`） | 删 4 个工具，改 2 个描述 | builtin-tools.ts | runtime-entry 工具路由、`formatDispatchHint` |
-| `TaskConfig`（主进程 → runtime） | 新增可选 `cycleCtx?: { cycleNo; taskIds }`；回合启动后的回执重放走既有 `notifyTaskReply` 通道 | `RouterService.dispatchChatTask` | runtime-entry `runTaskChatLoop` → `applyCycleContext`；`handleTaskReply` 的缓存分支 |
+| `TaskConfig`（主进程 → runtime） | 新增可选 `cycleCtx?: { cycleNo; taskIds; receipts }`（`receipts` 是周期内非在途链的最近回执） | `RouterService.dispatchChatTask` | runtime-entry `runTaskChatLoop` → `applyCycleContext` 与回执缓存 |
 | `pendingReplies` 等待结果（runtime 进程内） | resolve 值扩为 `{ status, body, toolCallsUsed }` | `handleTaskReply` | `executeDispatch` / `executeFollowup` / `executeWaitChains` |
 | stream chunk：`tool_call`（`toolName` 以 `dispatch_bg:` 开头）及其 `tool_result.subStatus` 回链 | 不再产生；类型保留 | runtime-entry | stream-aggregator |
 | IPC `agent:abortTurn` | 整条通道删除 | — | `BubbleToolbar` |
@@ -511,7 +511,7 @@ roomId !== '' && isSessionLeader(roomId, dispatchFrom)
 
 - 共享「会话有 agent 在运行」selector / hook 的文件位置与命名；链 → 周期号查找表抽取为纯函数的位置。
 - `RunChainCard` 受控展开的 prop 形态，以及 `RunPanelFocus` 是否需要扩展字段。
-- `TaskConfig.cycleCtx` 的确切字段名；若改为独立的 IPC 跟随消息，须论证与首个工具调用之间的时序。
+- `CycleTurnContext` / `CycleReplayReceipt` 类型的落点：须主进程与子进程共用，且不引入 import 环。
 - `executeWaitChains` 的内部重构方式；`interruptedChains` / `chainReceipts` 两张表的收敛方案。
 - 耗时数据的来源（子流 `startedAt` 与终态事件时间；缺数据时不显示）。
 - 自动投递机器的删除深度：硬约束是「链事件到 `routeUserChat` 无路径」，其余由实施者按死代码原则清理。
