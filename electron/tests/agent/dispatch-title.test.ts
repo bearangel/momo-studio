@@ -1,7 +1,7 @@
 // electron/tests/agent/dispatch-title.test.ts
 //
 // dispatch 短标题契约（P3 spec §6.2）：
-//   1. 工具 schema：dispatch:<slug> / dispatch_bg:<slug> 均声明可选 title
+//   1. 工具 schema：dispatch:<slug> 声明可选 title（dispatch_bg 已退役）
 //   2. 线协议：buildDispatchMessage / parseDispatchEvent title 透传（缺省不携带字段）
 //   3. 账本落库：task.title = title ?? 截断(body)（带/缺省/空白三向，fresh 与
 //      followup 权威复位两路）
@@ -19,7 +19,7 @@ import { getTask } from '../../src/main/storage/tasks/repo';
 import { insertSession } from '../../src/main/storage/sessions/repo';
 import { ledgerInsertDispatch } from '../../src/main/agent/dispatch-task-ledger';
 import { buildDispatchMessage, parseDispatchEvent } from '../../src/main/agent/dispatch';
-import { getDispatchToolDefs, getOrchestrationToolDefs } from '../../src/main/agent/builtin-tools';
+import { getDispatchToolDefs } from '../../src/main/agent/builtin-tools';
 
 const tmpRoot = path.join(
   os.tmpdir(),
@@ -58,16 +58,12 @@ afterEach(() => {
 describe('dispatch 工具 schema：title 可选声明', () => {
   const subs = [{ slug: 'coder', assignmentId: 'inst-sub', description: '码手' }];
 
-  it('dispatch:<slug> 与 dispatch_bg:<slug> 均含 title 属性（非必填）', () => {
-    const defs = [...getDispatchToolDefs(subs), ...getOrchestrationToolDefs(subs)];
+  it('dispatch:<slug> 含 title 属性（非必填）', () => {
+    const defs = getDispatchToolDefs(subs);
     const dispatchDef = defs.find((d) => d.name === 'dispatch:coder');
-    const bgDef = defs.find((d) => d.name === 'dispatch_bg:coder');
     expect(dispatchDef?.inputSchema.required).toEqual(['task']);
-    expect(bgDef?.inputSchema.required).toEqual(['task']);
     const props = dispatchDef?.inputSchema.properties as Record<string, unknown>;
-    const bgProps = bgDef?.inputSchema.properties as Record<string, unknown>;
     expect(props['title']).toBeDefined();
-    expect(bgProps['title']).toBeDefined();
   });
 });
 

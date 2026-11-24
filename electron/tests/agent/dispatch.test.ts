@@ -33,6 +33,28 @@ describe('agent/dispatch', () => {
     expect('tool_budget' in msg.content).toBe(false);
   });
 
+  it('回归锁（2026-11-24）：buildDispatchMessage 不再产出 bg 键（后台派发族已退役）', () => {
+    const msg = buildDispatchMessage({
+      body: '写文档',
+      fromAssignmentId: 'inst-pm',
+      toAssignmentId: 'inst-req',
+    });
+    // 键级断言（非值 undefined）：DispatchContent.bg 字段整体删除，线协议不再携带
+    expect('bg' in msg.content).toBe(false);
+  });
+
+  it('回归锁（2026-11-24）：parseDispatchEvent 对旧事件残留的 bg:true 不再还原（消费面同步退役）', () => {
+    const parsed = parseDispatchEvent({
+      body: 'x',
+      task_id: 't-bg',
+      dispatch_from: 'inst-pm',
+      dispatch_to: 'inst-req',
+      bg: true, // 历史版本事件可能携带——解析面必须整体丢弃该字段
+    });
+    expect(parsed).not.toBeNull();
+    expect('bg' in parsed!).toBe(false);
+  });
+
   it('parseDispatchEvent 正确解析', () => {
     const parsed = parseDispatchEvent({
       body: 'test',

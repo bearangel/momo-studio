@@ -422,7 +422,7 @@ describe('wait_chains 路由（doExecuteTool）', () => {
     expect(JSON.parse(out)).toEqual({ done: [], notes: [] });
   });
 
-  it('工具面：getOrchestrationToolDefs 含 wait_chains，schema {taskIds} 必填，描述含恢复等待纪律', () => {
+  it('工具面：getOrchestrationToolDefs 含 wait_chains，schema {taskIds} 必填，描述含等待本周期链', () => {
     const defs = getOrchestrationToolDefs([
       { slug: 'ui', assignmentId: 'inst-sub1', description: 'UI' },
     ]);
@@ -431,8 +431,8 @@ describe('wait_chains 路由（doExecuteTool）', () => {
     const schema = def!.inputSchema as { properties: Record<string, unknown>; required?: string[] };
     expect(Object.keys(schema.properties)).toEqual(['taskIds']);
     expect(schema.required).toEqual(['taskIds']);
-    expect(def!.description).toContain('恢复等待');
-    expect(def!.description).toContain('勿对在途工作重新 dispatch');
+    expect(def!.description).toContain('等待本周期仍在执行的链给出结果');
+    expect(def!.description).toContain('已出结果的链立即返回');
   });
 });
 

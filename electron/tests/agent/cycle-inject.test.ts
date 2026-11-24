@@ -952,13 +952,13 @@ describe('C2-③ 恢复等待纪律在工具描述中（getDefs 断言）', () =
     expect(defs[0]!.description).toContain('UI 专家');
   });
 
-  it('wait_chains 描述自带同款纪律（既有文案的回归锁，缺口已闭合）', () => {
+  it('wait_chains 描述采用 §6.9 原文（等待本周期链——旧恢复等待纪律文案已随后台派发族退役改写）', () => {
     const defs = getOrchestrationToolDefs([
       { slug: 'ui', assignmentId: 'inst-sub1', description: 'UI' },
     ]);
     const wait = defs.find((d) => d.name === 'wait_chains');
     expect(wait).toBeDefined();
-    expect(wait!.description).toContain('恢复等待');
-    expect(wait!.description).toContain('勿对在途工作重新 dispatch');
+    expect(wait!.description).toContain('等待本周期仍在执行的链给出结果');
+    expect(wait!.description).toContain('已出结果的链立即返回');
   });
 });

@@ -31,9 +31,11 @@
 //   4. forcedExit 补投幂等（spec 2026-10-13 §11.2-10 L2 场景）：
 //      链 A 同步消费（executeDispatch resolve → 真 task_reply_ack 路径 →
 //      registry.markConsumed）；链 B 后台终态（bg 派发 + 子终态直达桥 settle，
-//      PM 已 idle 无消费零 ack）；随后 PM forcedExit（onPmIdle(id, true,
-//      roundStartedAt)）。断言：链 A 零回执行零唤醒；链 B 恰一条
-//      sender='system' 回执行 + 恰一次唤醒；重复 forcedExit 零增量。
+//      PM 已 idle 无消费零 ack）。2026-11-24 起 DispatchContent.bg 已删——
+//      bg 链不再豁免周期锚点（进锚点集），settle 与周期开窗期的 forcedExit
+//      均被退役门拦截零投递；周期闭合（endCycle）后 forcedExit 恰一条
+//      sender='system' 回执行 + 恰一次唤醒（退役门「周期已闭合：迟到回执
+//      仍需送达」豁免路径）；重复 forcedExit 零增量。
 //
 // fixture 保真度（momo-test-rules 铁律 5「mock 收窄」）：
 //   - 真实 SQLite（tmp + AP_USER_DATA_DIR + runMigrations + seed ws /
@@ -87,6 +89,7 @@ import {
   __flushEventBufferForTest,
 } from '../../src/main/agent/stream-relay';
 import { RouterService } from '../../src/main/agent/router-service';
+import { cycleTaskIds, hasOpenCycle } from '../../src/main/agent/cycle-state';
 import { AgentRunner } from '../../src/main/agent/agent-runner';
 import { WarmPool } from '../../src/main/agent/warm-pool';
 import { setBridgeRouter, handleChildMessage } from '../../src/main/agent/internal-event-bridge';
@@ -473,8 +476,8 @@ describe('bg → gather(any, 短超时) pending → 迟到 reply → 二次 gath
 // 后台终态链恰一次送达；重复 forcedExit 零增量
 // ══════════════════════════════════════════════════════════════════════════
 
-describe('forcedExit 补投幂等：同步消费链零重投零唤醒，后台终态链恰一次送达', () => {
-  it('链 A 同步消费（真 ack 路径）→ forcedExit 后零回执行零唤醒；链 B 后台终态无消费 → 恰一条 system 回执行 + 恰一次唤醒；重复 forcedExit 无增量', async () => {
+describe('forcedExit 补投幂等：同步消费链零重投零唤醒，周期闭合后迟到终态链恰一次送达', () => {
+  it('链 A 同步消费（真 ack 路径）→ forcedExit 后零回执行零唤醒；链 B 进锚点集（新语义）→ 周期闭合后 forcedExit 恰一条 system 回执行 + 恰一次唤醒；重复 forcedExit 无增量', async () => {
     const cfg = makeConfig();
     const roundStartedAt = Date.now();
 
@@ -556,7 +559,19 @@ describe('forcedExit 补投幂等：同步消费链零重投零唤醒，后台�
     expect(wakeSpy).toHaveBeenCalledTimes(0);
     expect(pmKickoffs).toHaveLength(0);
 
-    // ── PM forcedExit（A8：roundStartedAt 窗口内 settle 的链补投）──
+    // ── 新语义回归锁（2026-11-24，设计 §6.3）：bg 链不再豁免周期锚点——
+    //    已进 cycle 1 锚点集（链 A 首派开窗、链 B 追加）。周期链的 forcedExit
+    //    零投递由 cycle-delivery-retirement.test.ts ① 锁定（退役门 + take 语义）；
+    //    本场景继续走「周期闭合 → 迟到回执仍需送达」豁免路径 ──
+    expect(hasOpenCycle(sessChatId)).toMatchObject({ open: true, cycleNo: 1 });
+    expect(cycleTaskIds(sessChatId, 1)).toEqual([chainA, bg.taskId]);
+
+    // ── 周期闭合（用户停止边界——链 A/B 均已终态零中止；队长流无车道，
+    //    cycle_ended 注入自然跳过；闭合即产 cycle_summary 卡）──
+    expect(svc.endCycle(sessChatId, 'user')).toMatchObject({ status: 'closed', cycleNo: 1 });
+
+    // ── PM forcedExit（A8：roundStartedAt 窗口内 settle 的链补投）——周期已
+    //    闭合，退役门放行：链 B 迟到回执仍需送达（恰一次唤醒）──
     svc.onPmIdle('inst-pm', true, roundStartedAt);
 
     // 链 B：恰一次唤醒（deliverChainResult → routeUserChat(systemKickoff)）
@@ -586,13 +601,14 @@ describe('forcedExit 补投幂等：同步消费链零重投零唤醒，后台�
     // 链 A：零回执行零唤醒（全局唤醒恰 1 次且属链 B；无 A 的 system 行）。
     // C1 周期地基（T2）：leader 首次派发落 cycle_anchor 行（sender='system'、
     // event_type='cycle_anchor'、taskId=NULL）——属周期簿记行非回执行，回执
-    // 计数排除并正向锁定恰一条（锚点归链 A 首派开窗；链 B bg 不进周期屏障
-    // ——C4 wire bg:true，不追加锚点集，回执投递亦不看周期）
+    // 计数排除两类周期簿记（cycle_anchor + 闭合时 endCycle 产的 cycle_summary）
+    // 并正向锁定恰一条（锚点归链 A 首派开窗；链 B 2026-11-24 起进锚点集不再豁免）
     expect(hasReceiptRow(sessChatId, chainA)).toBe(false);
     const totalSystemRows = getDb()
       .prepare(
         `SELECT COUNT(*) AS n FROM messages
-         WHERE session_id = ? AND sender = 'system' AND event_type != 'cycle_anchor'`,
+         WHERE session_id = ? AND sender = 'system'
+           AND event_type NOT IN ('cycle_anchor', 'cycle_summary')`,
       )
       .get(sessChatId) as { n: number };
     expect(totalSystemRows.n).toBe(1);
@@ -603,7 +619,7 @@ describe('forcedExit 补投幂等：同步消费链零重投零唤醒，后台�
       )
       .all(sessChatId) as { body: string }[];
     expect(anchorRows).toHaveLength(1);
-    expect(JSON.parse(anchorRows[0]!.body)).toMatchObject({ cycleNo: 1, status: 'open' });
+    expect(JSON.parse(anchorRows[0]!.body)).toMatchObject({ cycleNo: 1, status: 'closed' });
     // 链 A 终态保持已消费：forcedExit 补投窗口未命中它（delivered 挡板）
     expect(dispatchRegistry.get(chainA)).toMatchObject({ status: 'done', delivered: true, awaitWake: false });
 
@@ -617,7 +633,7 @@ describe('forcedExit 补投幂等：同步消费链零重投零唤醒，后台�
         .prepare(
           `SELECT COUNT(*) AS n FROM messages
            WHERE session_id = ? AND sender = 'system' AND segment_of IS NULL
-             AND event_type != 'cycle_anchor'`,
+             AND event_type NOT IN ('cycle_anchor', 'cycle_summary')`,
         )
         .get(sessChatId) as { n: number },
     ).toEqual({ n: 1 });

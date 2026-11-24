@@ -5,12 +5,9 @@
 //   ① deliverChainResult 退役：open 周期且链在锚点集（周期链）→ settle 后
 //      forcedExit 补投零 system 回执行、零 PM 唤醒（结果经 tool_result 回注 +
 //      守卫聚合，独立投递是冗余噪音）
-//   ② bg 逃生口回归：open 周期内 dispatch_bg 链（不进锚点集）settle →
-//      照常投递（恰一条回执行 + 恰一次唤醒）——spec §5.1「不进周期屏障，
-//      结果异步送达」
-//   ③ followup 轮豁免：open 周期内 followup 轮（无 tool_result 回注通道）
+//   ② followup 轮豁免：open 周期内 followup 轮（无 tool_result 回注通道）
 //      settle → 回执照常投递（恒投递语义保留——裁决闭环依赖）
-//   ④ deliverAcceptanceToPm 退役：open 周期内 origin=dispatch 提交 →
+//   ③ deliverAcceptanceToPm 退役：open 周期内 origin=dispatch 提交 →
 //      零【待验收】系统行、零 PM 唤醒（验收经聚合轮）；无周期语境的保留
 //      路由 acceptance-routing.test.ts ①（闭合锚点语境）覆盖
 //
@@ -110,7 +107,7 @@ function mkRouter(): {
 async function seedDispatch(
   svc: RouterService,
   taskId: string,
-  opts?: { bg?: boolean; followupRound?: boolean },
+  opts?: { followupRound?: boolean },
 ): Promise<void> {
   await svc.routeEvent(
     mkEvent(
@@ -121,7 +118,6 @@ async function seedDispatch(
         dispatch_from: 'inst-pm',
         dispatch_to: 'inst-sub',
         sub_stream_session_id: `ss-${taskId}`,
-        ...(opts?.bg === true ? { bg: true } : {}),
         ...(opts?.followupRound === true ? { followup_round: true } : {}),
       },
       'agent-inst-pm',
@@ -189,49 +185,31 @@ afterEach(() => {
   __resetDispatchRegistryForTest();
 });
 
-describe('①② deliverChainResult 周期语境退役 + bg 逃生口', () => {
-  it('open 周期：周期链 settle 后 forcedExit 零回执行零唤醒；bg 链（不进锚点集）照常恰一条恰一次', async () => {
+describe('① deliverChainResult 周期语境退役', () => {
+  it('open 周期：周期链 settle 后 forcedExit 零回执行零唤醒', async () => {
     const CYCLE_CHAIN = 'T-rt-cycle';
-    const BG_CHAIN = 'T-rt-bg';
     const { svc, pm } = mkRouter();
     const roundStartedAt = Date.now();
 
-    // 周期链：leader 首派开窗（锚点集 = [T-rt-cycle]）→ 终态 settle（无消费）
+    // 周期链：leader 首派开窗（锚点集 = [CYCLE_CHAIN]）→ 终态 settle（无消费）
     await seedDispatch(svc, CYCLE_CHAIN);
     expect(anchorBody()).toMatchObject({ cycleNo: 1, status: 'open', taskIds: [CYCLE_CHAIN] });
     await settleCompleted(svc, CYCLE_CHAIN, '周期链结论');
 
-    // bg 链：同会话 open 周期内后台派发——wire bg:true → 不开窗不追加
-    await seedDispatch(svc, BG_CHAIN, { bg: true });
-    expect(anchorBody().taskIds).toEqual([CYCLE_CHAIN]); // bg 不进锚点集
-    await settleCompleted(svc, BG_CHAIN, '后台链结论');
-
-    // forcedExit 补投（A8 窗口内双链均 settle → 双链进投递循环）
+    // forcedExit 补投（A8 窗口内链已 settle → 进投递循环）
     svc.onPmIdle('inst-pm', true, roundStartedAt);
 
-    // 周期链被退役门跳过；bg 链照常送达——恰一次唤醒且属 bg 链
-    await vi.waitFor(() => expect(pm.executeTask).toHaveBeenCalledTimes(1));
-    expect(pm.executeTask.mock.calls[0]?.[0] as TaskConfig).toMatchObject({
-      executionSessionId: sessChatId,
-    });
-    const wakeBody = String((pm.executeTask.mock.calls[0]?.[0] as TaskConfig).body);
-    expect(wakeBody).toContain(BG_CHAIN);
-    expect(wakeBody).toContain('后台链结论');
-    expect(wakeBody).toContain('【dispatch 回执自动送达】');
-
-    // 会话 system 行：bg 链恰一条回执行；周期链零回执行（验收亦被 ④ 门跳过）
+    // 周期链被退役门跳过——零唤醒、零回执行
     await new Promise((r) => setTimeout(r, 120));
     const receipts = systemReceiptRows();
-    expect(receipts).toHaveLength(1);
-    expect(receipts[0]!.taskId).toBe(BG_CHAIN);
-    expect(receipts[0]!.body).toContain('【dispatch 回执自动送达】');
+    expect(receipts).toHaveLength(0);
+    expect(pm.executeTask).not.toHaveBeenCalled();
     // 周期链任务照常两段式第一段（退役只动投递面，不动生命周期状态机）
     expect(getTask(CYCLE_CHAIN)?.status).toBe('submitted');
-    expect(getTask(BG_CHAIN)?.status).toBe('submitted');
   });
 });
 
-describe('③ followup 轮豁免（恒投递语义保留）', () => {
+describe('② followup 轮豁免（恒投递语义保留）', () => {
   it('open 周期内 followup 轮 settle → 回执照常投递（裁决闭环的结果回传通道）', async () => {
     const CHAIN = 'T-rt-followup';
     const { svc, pm } = mkRouter();
@@ -265,7 +243,7 @@ describe('③ followup 轮豁免（恒投递语义保留）', () => {
   });
 });
 
-describe('④ deliverAcceptanceToPm 周期语境退役', () => {
+describe('③ deliverAcceptanceToPm 周期语境退役', () => {
   it('open 周期内 origin=dispatch 提交 → 零【待验收】系统行零唤醒；验收经聚合轮', async () => {
     const CHAIN = 'T-rt-acceptance';
     const { svc, pm } = mkRouter();

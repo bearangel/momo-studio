@@ -10,9 +10,8 @@
 //     SkillRegistry 直接由 runtime-entry 调用 loadFull/loadResource）。
 //   - getDispatchToolDefs：主 agent 给每个 sub agent 注册 dispatch:<slug> 工具。
 //     执行也由 runtime-entry 内联处理（发 dispatch 消息 → 等 task_reply）。
-//   - getOrchestrationToolDefs：v2.8.0 编排元语 5 工具面（followup / bg / gather /
-//     status / cancel）+ C2 wait_chains 恢复等待。声明在此，执行体在
-//     dispatch-wait.ts，路由同 runtime-entry。
+//   - getOrchestrationToolDefs：编排工具面（dispatch_followup / wait_chains 两个
+//     静态工具）。声明在此，执行体在 dispatch-wait.ts，路由同 runtime-entry。
 //   - getBuiltinLoopToolDefs：task_complete 主动分段 / compact 上下文压缩两个
 //     chat loop 内联工具的声明（执行逻辑在 runChatLoop 工具循环顶部，不走 ToolModule）。
 //
@@ -105,24 +104,20 @@ export function getDispatchToolDefs(subAgents: SubAgentRef[]): LLMToolDef[] {
 }
 
 /**
- * v2.8.0 Orchestration（Task 7，spec 2026-09-12 orchestration-primitives §5）：
- * 5 类编排工具定义——与 getDispatchToolDefs 同门注入（sessionSubs 非空的多成员
- * 会话 leader），执行体在 dispatch-wait.ts（T4/T6），路由在 runtime-entry
- * doExecuteTool。
- *   - 4 个静态名：dispatch_followup / dispatch_gather / dispatch_status / dispatch_cancel
- *   - dispatch_bg:<slug>：随 subAgents 动态生成（同 dispatch:<slug> 模式）
- *   - wait_chains（C2 Task 1，C1 终审 Important-1）：对既有链恢复等待——注入
- *     中断后的纯确认场景原语，防「重新 dispatch 重复劳动 / P2 唤醒风暴」
- * 描述面向 LLM 教学使用模式（bg 先派→干别的→gather 收 / 超时非错误 pending
- * 可再等 / cancel 长任务止损 / followup 仅用 dispatch 返回的 taskId——T6 review
- * M2 路由项：禁止 LLM 拿任务板 #T 序号或自造 ID 追问）。
+ * 编排工具定义（设计 2026-11-24 §6.1 / §6.9）：后台派发族（dispatch_bg /
+ * dispatch_gather / dispatch_status / dispatch_cancel）已退役，队长工具面只保留
+ * 两个静态工具，与 getDispatchToolDefs 同门注入（sessionSubs 非空的多成员会话
+ * leader），执行体在 dispatch-wait.ts，路由在 runtime-entry doExecuteTool。
+ *   - dispatch_followup：对已有链追问 / 下达裁决 / 返工要求（阻塞化在后续任务）。
+ *   - wait_chains：等待本周期仍在执行的链给出结果。
+ * 描述采用设计 §6.9 的原文（仅取冒号后的描述正文，工具签名已在 name/schema）。
  */
 export function getOrchestrationToolDefs(subAgents: SubAgentRef[]): LLMToolDef[] {
+  void subAgents;
   return [
     {
       name: 'dispatch_followup',
-      description:
-        '对已完成的 dispatch 任务追问（异步）：立即返回送达确认、不阻塞等待——可继续其他工作或直接结束本轮回复；子 agent 保留该链全部上下文续答，回执完成后将作为新输入自动送达（含结果全文），无需 gather 或轮询。仅可使用 dispatch 返回的 taskId。',
+      description: '对已有链追问、下达裁决或返工要求。同样挂起到回复返回。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -135,71 +130,17 @@ export function getOrchestrationToolDefs(subAgents: SubAgentRef[]): LLMToolDef[]
     {
       name: 'wait_chains',
       description:
-        '等待已存在的任务链完成——被中途输入（用户补充/裁决）打断后，若决策无需改动某条链，用本工具对它恢复等待；已完成的链立即返回其回执。勿对在途工作重新 dispatch（会生成新链重复劳动）。全部链 settle 后回执作为本工具结果一并返回，期间回合持续挂起；周期语境下等待无超时。',
+        '等待本周期仍在执行的链给出结果。taskIds 取自被中断等待回填的 pendingChains，或回合结束守卫指令里列出的链。已出结果的链立即返回。',
       inputSchema: {
         type: 'object',
         properties: {
           taskIds: {
             type: 'array',
             items: { type: 'string' },
-            description: '要等待的任务链 taskId 列表（来自被中断等待回填的 pendingChains 或 dispatch 返回值，最多 8 条）',
+            description: '要等待的任务链 taskId 列表（来自被中断等待回填的 pendingChains 或回合结束守卫指令，最多 8 条）',
           },
         },
         required: ['taskIds'],
-      },
-    },
-    ...subAgents.map((sub) => ({
-      name: `dispatch_bg:${sub.slug}`,
-      description: `非阻塞后台派发给 ${sub.description || sub.slug}：立即返回 { taskId } 句柄。使用模式：先派发（可多个）→ 继续其他工作 → 用 dispatch_gather 收割结果。回合结束时仍在途的任务不会丢失——完成回执将作为新输入自动送达；回合内已完成的任务应在结束回复前用 dispatch_gather 收割（正常收尾不补投未收割的已完成结果；回合被预算/中断强制截断时系统会自动补投）。`,
-      inputSchema: {
-        type: 'object',
-        properties: {
-          task: { type: 'string', description: '分配给该子 agent 的任务描述' },
-          title: { type: 'string', description: '泳道与看板短标题；缺省截取简报前 80 字' },
-        },
-        required: ['task'],
-      },
-    })),
-    {
-      name: 'dispatch_gather',
-      description:
-        '收割后台任务句柄（dispatch_bg 返回的 taskId）。mode="all" 等全部完成、mode="any" 任一完成即返回。超时不是错误——返回 { done, pending }，pending 句柄保留可再次 gather。',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          handles: { type: 'array', items: { type: 'string' }, description: '句柄 taskId 列表' },
-          mode: {
-            type: 'string',
-            enum: ['all', 'any'],
-            description: 'all=全部完成才返回 / any=任一完成即返回',
-          },
-          timeoutMs: { type: 'number', description: '等待上限毫秒（1000-600000，默认 120000）' },
-        },
-        required: ['handles', 'mode'],
-      },
-    },
-    {
-      name: 'dispatch_status',
-      description:
-        '查询单个后台句柄状态（in_flight / done / cancelled / not_found），可选携带结果与耗时。',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          handle: { type: 'string', description: '句柄 taskId' },
-        },
-        required: ['handle'],
-      },
-    },
-    {
-      name: 'dispatch_cancel',
-      description:
-        '取消在途后台任务（长任务止损）。幂等：已终态返回当前状态，不重复发中断。',
-      inputSchema: {
-        type: 'object',
-        properties: {
-          handle: { type: 'string', description: '句柄 taskId' },
-        },
-        required: ['handle'],
       },
     },
   ];

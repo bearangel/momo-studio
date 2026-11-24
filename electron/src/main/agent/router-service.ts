@@ -948,8 +948,8 @@ export class RouterService {
     // C1 Task 2（spec §4/§5.1）：派发时周期锚点——会话无 open 锚点且派发者为
     // 该会话主 agent（leader）→ 落新锚点行；同周期追加链 → taskIds 追加；
     // followup 重派沿用原链 taskId（已在锚点集合），不落新锚点也不追加。
-    // C4（spec §5.1）：dispatch_bg 后台链不进周期屏障（wire bg:true 标记）——
-    // 不开窗不追加，settle 回执投递亦不看周期（bg 逃生口语义完整保留）。
+    // 设计 2026-11-24 §6.3：后台派发已退役，DispatchContent.bg 字段整体删除，
+    // 锚点门不再豁免 bg（后续任务再撤销 followup_round 豁免）。
     // 锚点建立/追加后通知 PM 子进程周期语境（其同步 dispatch 等待据此去 stage
     // 超时）。维护失败只 warn——派发链路不受影响（宁少周期不可断会话）。
     // C1 Task 5（spec §5.4）：新锚点落库时武装周期硬超时看门狗（settings
@@ -960,7 +960,6 @@ export class RouterService {
     if (
       roomId !== '' &&
       content.followup_round !== true &&
-      content.bg !== true &&
       isSessionLeader(roomId, dispatchFrom)
     ) {
       try {
@@ -1636,8 +1635,6 @@ export class RouterService {
    * （周期链）→ settle 结果已走 tool_result 回注（C1）+ 守卫聚合（C2），
    * 独立投递的系统行与 systemKickoff 是冗余噪音，跳过（warn 留痕）。三类
    * 链不命中门，照常投递：
-   *   - bg 链：wire bg:true → routeDispatch 不进锚点集（spec §5.1 不进周期
-   *     屏障），includes 恒不命中
    *   - followup 轮（isFollowupRound）：v2.9 异步追问无 tool_result 回注通道，
    *     回执投递是队长获知追问答案的唯一路径（恒投递语义保留——裁决闭环
    *     request_adjudication → 拍板 followup → 结果回传依赖它）

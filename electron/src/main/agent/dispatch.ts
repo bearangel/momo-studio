@@ -46,7 +46,7 @@ export interface DispatchContent {
    * v2.9 事件驱动 dispatch（spec 2026-09-24）：本轮是否 followup 追问轮。
    * executeFollowup 置 true；routeDispatch 据此把主进程 DispatchRegistry 链
    * 标记为「恒投递」——终态回执经消息行注入自动唤醒 PM（followup 已异步化，
-   * PM 不再同步等待）。普通 dispatch / dispatch_bg 缺省 false。
+   * PM 不再同步等待）。普通 dispatch 缺省 false。
    */
   followup_round?: boolean;
   /**
@@ -55,13 +55,6 @@ export interface DispatchContent {
    * body）。简报全文仍在 body——title 只是展示锚，不承载任务语义。
    */
   title?: string;
-  /**
-   * C4（spec §5.1/§9）：本派发是否 dispatch_bg 后台链。executeDispatchBg 置
-   * true；routeDispatch 据此跳过周期锚点维护（bg 不进周期屏障——不开窗、
-   * 不追加链集），deliverChainResult 的周期语境退役门据此天然放行 bg 链
-   * （不在锚点集 → 照常投递）。普通 dispatch / followup 缺省 false。
-   */
-  bg?: boolean;
 }
 
 /** task_reply 携带的按任务累计 usage（R3 真实 token 遥测，snake_case 线协议形态） */
@@ -145,8 +138,6 @@ export function buildDispatchMessage(opts: {
   subStreamSessionId?: string;
   /** 泳道/看板短标题（P3 §6.2，工具 title? 实参；缺省不携带字段） */
   title?: string;
-  /** C4：dispatch_bg 后台链标记（spec §5.1 不进周期屏障；缺省不携带字段） */
-  bg?: boolean;
 }): { eventType: typeof DISPATCH_EVENT_TYPE; content: DispatchContent } {
   return {
     eventType: DISPATCH_EVENT_TYPE,
@@ -159,7 +150,6 @@ export function buildDispatchMessage(opts: {
       tool_stream_session_id: opts.toolStreamSessionId,
       sub_stream_session_id: opts.subStreamSessionId,
       ...(opts.title !== undefined ? { title: opts.title } : {}),
-      ...(opts.bg === true ? { bg: true } : {}),
     },
   };
 }
@@ -294,7 +284,6 @@ export function parseDispatchEvent(content: Record<string, unknown>): DispatchCo
     ...(historyPrefix !== undefined ? { history_prefix: historyPrefix } : {}),
     ...(content.followup_round === true ? { followup_round: true } : {}),
     ...(typeof content.title === 'string' ? { title: content.title } : {}),
-    ...(content.bg === true ? { bg: true } : {}),
   };
 }
 

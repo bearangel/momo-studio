@@ -77,7 +77,7 @@ describe('formatDispatchHint（F12 客观计数说明）', () => {
       subAgents: [{ slug: 'coder', description: '编码' }],
     } as Parameters<typeof formatDispatchHint>[0]);
     expect(hint).toContain('toolCallsUsed 是系统客观计数');
-    expect(hint).toContain('不要采信子 agent 回执中的自报数字');
+    expect(hint).toContain('统计子 agent 工具用量以它为准');
   });
 });
 

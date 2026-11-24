@@ -86,11 +86,7 @@ import { sendTaskReplyEvent, hasChildIpcChannel } from './internal-event';
 import { forwardLifecycleEvents } from '../task/lifecycle-runs';
 import {
   executeDispatch,
-  executeDispatchBg,
   executeFollowup,
-  executeGather,
-  executeStatus,
-  executeCancel,
   executeWaitChains,
   handleTaskReplyIpc,
   handleCycleContextIpc,
@@ -996,9 +992,9 @@ export async function runChatLoop(
     isLeader: hasSessionSubs,
     subAgents: sessionSubs ?? [],
   });
-  // v2.8.0 Orchestration（Task 7）：5 类编排工具 defs（4 静态 + dispatch_bg:<slug>
-  // 随成员动态）——与 dispatch:<slug> 同门（sessionSubs 非空才注入，非 leader 会话
-  // 工具与教学 prompt 均不出现，LLM 不知道自己有这能力）。
+  // 编排工具 defs（dispatch_followup / wait_chains 两个静态工具）——与
+  // dispatch:<slug> 同门（sessionSubs 非空才注入，非 leader 会话工具与教学
+  // prompt 均不出现，LLM 不知道自己有这能力）。
   const orchestrationDefs = hasSessionSubs ? getOrchestrationToolDefs(sessionSubs) : [];
   // 白名单同步：编排工具仅在下方 chatTools 组装层注入（逐轮），不经
   // buildRuntimeContext 的动态工具名扩充（那里只覆盖启动时静态快照）——带
@@ -2145,19 +2141,14 @@ export async function runChatLoop(
       }
 
       // === ② 非 dispatch 工具：原路径串行执行（v2 并行仅作用于连续 dispatch 段） ===
-      // v2.8.0 dispatch_bg:：start chip 由 doExecuteTool 路由层发（isDispatch +
-      // 预生成 subStreamSessionId，照 execDispatchCall 形态）——此处跳过普通 chip：
-      // aggregator 按 callId 分段，两个 start（plain + isDispatch）会渲染出双段。
-      if (!tc.name.startsWith('dispatch_bg:')) {
-        sendStreamChunk({
-          type: 'tool_call',
-          streamSessionId,
-          callId: tc.id,
-          toolName: tc.name,
-          args: tc.arguments,
-        });
-        pendingToolResults.set(tc.id, { toolName: tc.name, isDispatch: false });
-      }
+      sendStreamChunk({
+        type: 'tool_call',
+        streamSessionId,
+        callId: tc.id,
+        toolName: tc.name,
+        args: tc.arguments,
+      });
+      pendingToolResults.set(tc.id, { toolName: tc.name, isDispatch: false });
 
       let result: string;
       try {
@@ -2720,17 +2711,6 @@ async function executeTool(
  * 统一工具执行路由：按工具名前缀分派到 builtin / 虚拟(skill) / dispatch / MCP 四类执行器。
  * 未知工具抛错（由 chat loop 捕获转成 tool result，LLM 可见并自我纠正）。
  */
-
-/**
- * F2（dispatch_bg 状态回链）：taskId → 委派 chip 的 { callId, toolName }。
- * dispatch_bg 的 tool_result 立即返回句柄文本（不带 subStatus），子任务完成走
- * handleTaskReply → gather 旁路，与原 callId 无关联——双聚合器终态收敛因此把
- * 成功委派误判为 aborted（2026-09-18 实测 6/6 全部错标）。gather / cancel 收割到
- * 终态时按本表补发 tool_result(subStatus) patch 事件；进程级生命周期与 bgHandles
- * 一致（runtime 子进程退出即失效，与 gather 的「runtime 已重启」notes 语义同源）。
- */
-const bgDispatchCallLinks = new Map<string, { callId: string; toolName: string }>();
-
 export async function doExecuteTool(
   call: LLMToolCall,
   ctx: RuntimeContext,
@@ -2863,11 +2843,11 @@ export async function doExecuteTool(
     // failed / needs_input / cancelled 抛错（文案不变，工具层回失败结果）
     return replyToToolResult(reply);
   }
-  // === v2.8.0 Orchestration（Task 7）：5 类编排工具路由（spec §5） ===
+  // === 编排工具路由（设计 2026-11-24 §6.1） ===
+  // 后台派发族（dispatch_bg / dispatch_gather / dispatch_status / dispatch_cancel）
+  // 已退役——队长工具面只保留 dispatch_followup 与 wait_chains 两个静态工具。
   // 实参形态照 executeDispatch 既有调用点：pmStreamSessionId = PM 当前流 id、
   // executionSessionId = 当前执行会话、ctx.abortSignal = 停止按钮级联。
-  // isDispatch 批处理判定仅匹配 'dispatch:' 前缀，dispatch_bg: 天然不命中——
-  // bg 走上方普通路径串行执行（spec §6：bg 不参与批处理，各自独立 tool call）。
   if (name === 'dispatch_followup') {
     const taskId = argToString(call.arguments.taskId, 'taskId');
     const question = argToString(call.arguments.question, 'question');
@@ -2875,135 +2855,9 @@ export async function doExecuteTool(
     // 终态回执由主进程 DispatchRegistry 落消息行 + routeUserChat 注入唤醒送达
     return executeFollowup(taskId, question, config, executionSessionId, pmStreamSessionId);
   }
-  if (name.startsWith('dispatch_bg:')) {
-    const subSlug = name.slice('dispatch_bg:'.length);
-    const task = argToString(call.arguments.task, 'task');
-    // P3 §6.2：短标题可选实参（≤20 字）——缺省不携带（账本层截断简报兜底）
-    const title = typeof call.arguments.title === 'string' ? call.arguments.title : undefined;
-    // 子任务预算不接受 LLM 实参（2026-11-22 起 schema 已删 toolBudget，残值忽略
-    // ——预算一律跟随用户预设解析链，纵深防御见 runTaskChatLoop）
-    // T4 硬性：预生成 subStreamSessionId 透传（句柄存它——dispatch_cancel 级联
-    // abort 的定位键）；chip 照 execDispatchCall 形态发（模块级 sender + isDispatch
-    // + 子 agent 展示名，streamSessionId = PM 当前流 id），renderer DispatchChip
-    // 据此关联子流。
-    const subStreamSessionId = randomUUID();
-    const subRef = config.subAgents.find((s) => s.slug === subSlug);
-    sendStreamChunk({
-      type: 'tool_call',
-      streamSessionId: pmStreamSessionId ?? '',
-      callId: call.id,
-      toolName: name,
-      args: call.arguments,
-      isDispatch: true,
-      subStreamSessionId,
-      subAgentName: subRef?.name ?? subRef?.slug ?? name,
-      subAgentAvatar: '🤖',
-    });
-    let bgResult: { taskId: string };
-    try {
-      bgResult = await executeDispatchBg(
-        subSlug,
-        task,
-        config,
-        subStreamSessionId,
-        pmStreamSessionId,
-        executionSessionId,
-        title,
-      );
-    } catch (err) {
-      // F2 回链：派发失败也必须给 chip 终态（failed）——否则聚合器收敛误判
-      sendStreamChunk({
-        type: 'tool_result',
-        streamSessionId: pmStreamSessionId ?? '',
-        callId: call.id,
-        toolName: name,
-        result: `后台派发失败: ${err instanceof Error ? err.message : String(err)}`,
-        success: false,
-        subStatus: 'failed',
-      });
-      throw err;
-    }
-    // F2 回链：记录 taskId ↔ callId 映射，dispatch_gather / dispatch_cancel 终态时回写 chip
-    bgDispatchCallLinks.set(bgResult.taskId, { callId: call.id, toolName: name });
-    return JSON.stringify(bgResult);
-  }
-  if (name === 'dispatch_gather') {
-    const handles = call.arguments.handles;
-    if (!Array.isArray(handles) || !handles.every((h) => typeof h === 'string')) {
-      throw new Error('参数 "handles" 缺失或不是字符串数组');
-    }
-    const mode = call.arguments.mode;
-    if (mode !== 'all' && mode !== 'any') {
-      throw new Error('参数 "mode" 必须是 "all" 或 "any"');
-    }
-    const rawTimeout = call.arguments.timeoutMs;
-    if (rawTimeout !== undefined && typeof rawTimeout !== 'number') {
-      throw new Error('参数 "timeoutMs" 不是数字');
-    }
-    // 终审 I1：传 abortSignal——PM abort 时 gather 立即 AbortError reject，
-    // 不阻塞 chat loop 到 gather 超时（与 dispatch/followup 分支同纪律）
-    const gatherResult = await executeGather(handles, mode, rawTimeout, ctx.abortSignal);
-    // F2 状态回链：收割到终态的 bg 句柄按映射补发 tool_result(subStatus) patch——
-    // 双聚合器（renderer stream-aggregator / export-aggregator）的 dispatch 段
-    // 据此从 executing 翻为真实终态（completed / failed），不再被收敛误判 aborted
-    for (const entry of gatherResult.done) {
-      const link = bgDispatchCallLinks.get(entry.taskId);
-      if (!link) continue;
-      if (entry.status === 'cancelled') {
-        sendStreamChunk({
-          type: 'tool_result',
-          streamSessionId: pmStreamSessionId ?? '',
-          callId: link.callId,
-          toolName: link.toolName,
-          result: '后台任务已被取消（dispatch_cancel）',
-          success: false,
-          subStatus: 'failed',
-        });
-      } else {
-        const failed = entry.outcome === 'failed';
-        sendStreamChunk({
-          type: 'tool_result',
-          streamSessionId: pmStreamSessionId ?? '',
-          callId: link.callId,
-          toolName: link.toolName,
-          result: failed
-            ? '后台任务失败，详见 dispatch_gather 结果中的 body'
-            : `后台任务完成（toolCallsUsed=${entry.toolCallsUsed ?? 0}），回执见 dispatch_gather 结果`,
-          success: !failed,
-          subStatus: failed ? 'failed' : 'completed',
-        });
-      }
-      bgDispatchCallLinks.delete(entry.taskId);
-    }
-    return JSON.stringify(gatherResult);
-  }
-  if (name === 'dispatch_status') {
-    return JSON.stringify(executeStatus(argToString(call.arguments.handle, 'handle')));
-  }
-  if (name === 'dispatch_cancel') {
-    const handle = argToString(call.arguments.handle, 'handle');
-    const cancelResult = executeCancel(handle, config, executionSessionId);
-    // F2 回链：取消成功时同步给 chip 终态（后续迟到 gather 对该句柄已无映射，不重复 patch）
-    if (cancelResult.status === 'cancelled') {
-      const link = bgDispatchCallLinks.get(handle);
-      if (link) {
-        sendStreamChunk({
-          type: 'tool_result',
-          streamSessionId: pmStreamSessionId ?? '',
-          callId: link.callId,
-          toolName: link.toolName,
-          result: '后台任务已被取消（dispatch_cancel）',
-          success: false,
-          subStatus: 'failed',
-        });
-        bgDispatchCallLinks.delete(handle);
-      }
-    }
-    return JSON.stringify(cancelResult);
-  }
   // C2 Task 1（C1 终审 Important-1）：wait_chains——对既有链恢复等待（注入
-  // 中断后的纯确认场景原语）。实参形态照 dispatch_gather 的 handles（数组
-  // 校验）；执行体复用 waitForTaskReply 注册表语义（周期语境无 stage 超时）。
+  // 中断后的纯确认场景原语）。实参 taskIds 数组校验；执行体复用
+  // waitForTaskReply 注册表语义（周期语境无 stage 超时）。
   if (name === 'wait_chains') {
     const taskIds = call.arguments.taskIds;
     if (!Array.isArray(taskIds) || !taskIds.every((t) => typeof t === 'string')) {
