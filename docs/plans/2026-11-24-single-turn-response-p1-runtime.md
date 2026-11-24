@@ -564,7 +564,9 @@ git commit -m "feat(agent): 新回合随 task-config 携带周期语境与已有
 
 **Files:**
 - Modify: `electron/src/main/agent/cycle-guard.ts`（`listUndecidedCycleChains`、`buildGuardInstruction`）
-- Test: Modify `electron/tests/agent/cycle-closing-guard.test.ts`、`electron/tests/integration/cycle-closing-roundtrip.test.ts`
+- Modify: `electron/src/main/agent/router-service.ts`（`routeDispatch` 里 `notifyCycleContext` 的快照收敛为「锚点链集 ∩ registry 在册链」——裁定 R18：不收敛则丢失链经这条通道重新进集，R17 堵住的 wait_chains 挂起可复发）
+- Modify: `electron/src/main/agent/cycle-lifecycle.ts`（`buildCycleTurnContext` 一处注释「守卫不受影响」改准确：全丢失边界下守卫发火门会随空集静默关闭）
+- Test: Modify `electron/tests/agent/cycle-closing-guard.test.ts`、`electron/tests/integration/cycle-closing-roundtrip.test.ts`；Create `electron/tests/agent/cycle-snapshot-convergence.test.ts`
 
 **Interfaces:**
 - Produces: `export function hasOpenLeaderQuestion(taskId: string, cycleNo: number): boolean`。
@@ -604,6 +606,7 @@ Expected: FAIL。
 - `hasOpenLeaderQuestion`：`listByTask(taskId)`（`human-requests-repo.ts`）里存在 `kind === 'question'`、待答复（与 `listPendingBySession` 同一判定）、`JSON.parse(payloadJson)?.cycleRef?.cycleNo === cycleNo` 的行。
 - `listUndecidedCycleChains` 在「问题包登记表命中」一步之后增加：`hasOpenLeaderQuestion` 为真 → `registerCycleEscalation(taskId, { sessionId, cycleNo, source: 'leader', note: '队长已代问用户，等待答复' })` 并 `continue`。
 - `buildGuardInstruction` 输出三组：「需恢复等待（用 wait_chains）」「待你裁决（用 dispatch_followup 下达并等待结果）」「已提交待验收（accept_task / reject_task）」，固定按此顺序；删除「确认中断」。
+- **裁定 R18**：`routeDispatch` 里 `notifyCycleContext` 下发的快照（现取 `cycleTaskIds(roomId, cycleNo)` 锚点全量）收敛为「锚点链集 ∩ registry 在册链」，与 `buildCycleTurnContext` 同一口径；新测试文件 `cycle-snapshot-convergence.test.ts` 锁两点：派发新链后下发的快照含该链、不含 registry 无记录的丢失链。
 
 - [ ] **Step 4: 跑测试**
 
