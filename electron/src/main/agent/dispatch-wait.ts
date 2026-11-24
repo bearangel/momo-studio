@@ -72,8 +72,11 @@ function trace(event: string, fields?: Record<string, unknown>): void {
 // === Dispatch：主 agent 等待子 agent 回执 ===
 
 interface PendingReply {
-  /** v1.4：resolve 携带 body + toolCallsUsed，供主 agent 扣减共享预算 */
-  resolve: (value: { body: string; toolCallsUsed: number }) => void;
+  /**
+   * 等待的返回值（DispatchReply，设计 2026-11-24 §6.2）：终态回执带真实状态，
+   * 控制标记（injected / cycle_ended）也经它返回。只有超时与 abort 走 reject。
+   */
+  resolve: (value: DispatchReply) => void;
   reject: (err: Error) => void;
   timer: NodeJS.Timeout;
   stage: number;
@@ -125,17 +128,55 @@ interface InterruptedChainRecord {
  */
 const interruptedChains = new Map<string, InterruptedChainRecord>();
 
-/** 已 settle 中断链的缓存回执（handleTaskReply 迟到路径写入，wait_chains 即时读取） */
-interface ChainReceipt {
-  status: string;
+/**
+ * 等待结果的状态空间：四个回执终态 + 两个控制标记（injected = 等待被注入打断，
+ * cycle_ended = 周期被结束；它们不是回执，只出现在等待的返回值里）。
+ * 与 dispatch.ts 的回执状态枚举同步：解析器若新增终态而这里没跟进，handleTaskReply
+ * 构造 DispatchReply 处会编译失败——不会悄悄落进「未知状态」把等待挂到超时。
+ */
+export type ReplyStatus =
+  'completed' | 'failed' | 'needs_input' | 'cancelled' | 'injected' | 'cycle_ended';
+
+/**
+ * 派发等待的返回值（设计 2026-11-24 §6.2）：终态回执与控制标记一律 resolve，
+ * 成功 / 失败的映射由 replyToToolResult 在工具层完成。
+ */
+export interface DispatchReply {
+  status: ReplyStatus;
   body: string;
   toolCallsUsed: number;
+}
+
+/**
+ * 缓存回执（子进程侧，taskId 即表的键）：等待返回时写入，或无等待者匹配但属于
+ * 本会话周期链集的终态回执写入；wait_chains 即时读取。实际只会存四个回执终态
+ * （控制标记不进缓存，否则 wait_chains 会把标记当回执立即返回）；status 沿用
+ * ReplyStatus 是为了不另起一套状态空间。
+ */
+export interface ChainReceipt {
+  status: ReplyStatus;
+  body: string;
+  toolCallsUsed: number;
+  /**
+   * 消费确认身份：等待返回的回执取注册时的 entry（与派发事件同源）；无等待者
+   * 匹配的周期链集回执留空串——那一刻没有可证明的身份来源。
+   */
   ackSessionId: string;
   ackAgentUserId: string;
 }
 
 /** 缓存回执表：taskId → 终态回执（幂等可重复收割——与 bgHandles settled 语义同型） */
 const chainReceipts = new Map<string, ChainReceipt>();
+
+/** 读取缓存回执（wait_chains 准入与后续任务的周期同步消费）；无缓存返回 undefined */
+export function getCachedReceipt(taskId: string): ChainReceipt | undefined {
+  return chainReceipts.get(taskId);
+}
+
+/** 清除某链的缓存回执（重派同一链之前调用——避免新等待被旧回执短路） */
+export function clearCachedReceipt(taskId: string): void {
+  chainReceipts.delete(taskId);
+}
 
 /** wait_chains 单次入参链数上限（防滥用——与 BG_HANDLE_LIMIT 对齐） */
 export const WAIT_CHAINS_LIMIT = 8;
@@ -147,6 +188,26 @@ function enforceWaitReceiptsCap(): void {
   if (chainReceipts.size <= WAIT_RECEIPTS_CAP) return;
   const oldest = chainReceipts.keys().next();
   if (!oldest.done) chainReceipts.delete(oldest.value);
+}
+
+/**
+ * 回执入缓存的唯一写入口（等待返回 / 迟到的中断链回执 / 周期链集回执三处共用）：
+ * 每次写入后维持容量上限；同 taskId 重写即覆盖（以最新回执为准）。
+ */
+function cacheChainReceipt(
+  taskId: string,
+  reply: DispatchReply,
+  ackSessionId: string,
+  ackAgentUserId: string,
+): void {
+  chainReceipts.set(taskId, {
+    status: reply.status,
+    body: reply.body,
+    toolCallsUsed: reply.toolCallsUsed,
+    ackSessionId,
+    ackAgentUserId,
+  });
+  enforceWaitReceiptsCap();
 }
 
 // === 周期语境（C1 Task 2，spec §5.1）：会话 → 周期子进程内存表 ===
@@ -204,6 +265,17 @@ export function sessionCycleCtx(sessionId: string | undefined): { cycleNo: numbe
 export function cycleGuardScope(sessionId: string): { cycleNo: number; taskIds: string[] } | undefined {
   const entry = cycleSessions.get(sessionId);
   return entry === undefined ? undefined : { cycleNo: entry.cycleNo, taskIds: [...entry.taskIds] };
+}
+
+/**
+ * taskId 是否属于任一会话的当前周期链集（无等待者匹配的终态回执进缓存的准入判定
+ * ——设计 §6.5 / §6.7）。只认仍在周期语境表里的会话：周期闭合即不再准入。
+ */
+function inCycleTaskIds(taskId: string): boolean {
+  for (const entry of cycleSessions.values()) {
+    if (entry.taskIds.includes(taskId)) return true;
+  }
+  return false;
 }
 
 /**
@@ -300,7 +372,8 @@ export function resolveCycleInject(
     pending.abortCleanup?.();
     clearTimeout(pending.timer);
     pendingReplies.delete(taskId);
-    pending.resolve({ body, toolCallsUsed: 0 });
+    // 控制标记不是回执：不进回执缓存、不发 ack（ack 由终态回执到达时的 handleTaskReply 发）
+    pending.resolve({ status: 'injected', body, toolCallsUsed: 0 });
   }
   return pendingChains;
 }
@@ -331,7 +404,8 @@ export function resolveCycleEnded(streamSessionId: string, reason: 'user' | 'tim
     pending.abortCleanup?.();
     clearTimeout(pending.timer);
     pendingReplies.delete(taskId);
-    pending.resolve({ body, toolCallsUsed: 0 });
+    // 与 resolveCycleInject 同纪律：控制标记不进回执缓存、不发 ack
+    pending.resolve({ status: 'cycle_ended', body, toolCallsUsed: 0 });
     interrupted.push(taskId);
   }
   return interrupted;
@@ -736,8 +810,13 @@ function dispatchOnce(
  * abort 语义（v1.5.1 起）：signal 触发即清理 entry + reject(AbortError)，不等
  * 渐进式超时；settle 路径（reply 到达 / 超时）经 abortCleanup 移除监听器，
  * 防 reply 后再 abort 重复发 abort_dispatch（minor-10）。
+ *
+ * 返回值与 reject 面（设计 2026-11-24 §6.2）：终态回执与控制标记一律 resolve 为
+ * DispatchReply（带真实状态）；reject 只剩超时与 abort 两种——它们都不是回执。
+ * 导出：测试需以指定 taskId 注册等待（executeDispatch 的 taskId 由
+ * buildDispatchMessage 单点生成，调用方指定不了）。
  */
-function waitForTaskReply(
+export function waitForTaskReply(
   taskId: string,
   subSlug: string,
   config: RuntimeConfig,
@@ -746,8 +825,8 @@ function waitForTaskReply(
   signal?: AbortSignal,
   cycleCtx?: { cycleNo: number },
   pmStreamSessionId?: string,
-): Promise<{ body: string; toolCallsUsed: number }> {
-  return new Promise<{ body: string; toolCallsUsed: number }>((resolve, reject) => {
+): Promise<DispatchReply> {
+  return new Promise<DispatchReply>((resolve, reject) => {
     pendingReplies.set(taskId, {
       resolve,
       reject,
@@ -835,10 +914,10 @@ export async function executeDispatch(
    * （cycleNo 经主进程 cycle-context IPC 通知入子进程会话表）。
    */
   cycleCtx?: { cycleNo: number },
-): Promise<{ body: string; toolCallsUsed: number }> {
+): Promise<DispatchReply> {
   // dispatchOnce 恒调 onBuilt（本调用必给）——onBuilt 同步执行于发送前，
   // resultPromise 在 return 前必已赋值
-  let resultPromise!: Promise<{ body: string; toolCallsUsed: number }>;
+  let resultPromise!: Promise<DispatchReply>;
   dispatchOnce(subSlug, task, config, {
     subStreamSessionId,
     pmStreamSessionId,
@@ -1075,13 +1154,33 @@ function sendTaskReplyAckForEntry(
 }
 
 /**
- * 处理收到的 task_reply：若匹配某个 pending dispatch 则 resolve/reject 其 Promise。
+ * 处理收到的 task_reply：若匹配某个 pending dispatch 则 resolve 其 Promise。
  * in_progress → 进度通知，保持 pending（子 agent 处理中途合法地先发此状态）；
- * completed → resolve(body)；failed/needs_input → reject。
+ * 终态（completed / failed / needs_input / cancelled）→ 一律 resolve 为带状态的
+ * DispatchReply（设计 2026-11-24 §6.2），等待返回即入回执缓存并发消费确认——
+ * 成功 / 失败的区分后移到 replyToToolResult。
+ *
+ * 状态值不在合法枚举内的回执在解析入口即被拒绝（parseTaskReply 返回 null）：
+ * 记 warn 后丢弃，不 resolve、不缓存。必须留痕——这类回执对应的等待会一直挂到
+ * 超时，静默丢弃时无从排查。
  */
 export function handleTaskReply(content: Record<string, unknown>): void {
   const reply = parseTaskReply(content);
-  if (!reply) return;
+  if (!reply) {
+    // 只对「能定位到链、只是状态值不认识」的回执留痕：task_id / body / status 三者
+    // 皆为字符串时解析失败只可能是 status 不在合法枚举内。其余畸形载荷（缺
+    // task_id、body 类型错等）保持既有的静默忽略，不扩大日志面。
+    if (
+      typeof content.task_id === 'string' &&
+      typeof content.body === 'string' &&
+      typeof content.status === 'string'
+    ) {
+      console.warn(
+        `[dispatch] 收到状态值未知的 task_reply（taskId=${content.task_id}, status=${content.status}）— 已忽略：不 resolve、不缓存`,
+      );
+    }
+    return;
+  }
   // v2.9（质量 review B5 修正）：异步追问在途标记仅在终态清除——in_progress
   // 心跳保持标记（链仍在途）。旧实现任意回执清除会造成子/主校验漂移：心跳
   // 清标记后 PM 的第二次追问通过子侧校验拿到「已送达」确认，但主进程注册表
@@ -1125,17 +1224,29 @@ export function handleTaskReply(content: Record<string, unknown>): void {
       const interrupted = interruptedChains.get(reply.task_id);
       if (interrupted) {
         interruptedChains.delete(reply.task_id);
-        chainReceipts.set(reply.task_id, {
-          status: reply.status,
-          body: reply.body,
-          toolCallsUsed: reply.tool_calls_used ?? 0,
-          ackSessionId: interrupted.ackSessionId,
-          ackAgentUserId: interrupted.ackAgentUserId,
-        });
-        enforceWaitReceiptsCap();
+        cacheChainReceipt(
+          reply.task_id,
+          { status: reply.status, body: reply.body, toolCallsUsed: reply.tool_calls_used ?? 0 },
+          interrupted.ackSessionId,
+          interrupted.ackAgentUserId,
+        );
         return;
       }
-      // 迟到终态（已超时或已处理）
+      // P1 Task 2（设计 §6.5 / §6.7）：无等待者匹配、但属于任一会话当前周期链集的
+      // 终态回执同样入缓存——周期内 settle 而此刻无人等待的链，回执不能丢：
+      // wait_chains 命中缓存立即返回，不对已出结果的链空等。没有注册 entry 可取，
+      // ack 身份留空串。缓存同样不主动 ack——队长尚未消费，发了会被主进程误标
+      // delivered，结果反而丢失。
+      if (inCycleTaskIds(reply.task_id)) {
+        cacheChainReceipt(
+          reply.task_id,
+          { status: reply.status, body: reply.body, toolCallsUsed: reply.tool_calls_used ?? 0 },
+          '',
+          '',
+        );
+        return;
+      }
+      // 迟到终态（已超时或已处理，且不属于任何周期链集）
       console.warn(`[dispatch] 收到迟到的 task_reply（taskId=${reply.task_id}, status=${reply.status}）— 已超时或已处理`);
     }
     return;
@@ -1153,14 +1264,45 @@ export function handleTaskReply(content: Record<string, unknown>): void {
   pending.abortCleanup?.();
   clearTimeout(pending.timer);
   pendingReplies.delete(reply.task_id);
-  if (reply.status === 'completed') {
-    pending.resolve({ body: reply.body, toolCallsUsed: reply.tool_calls_used ?? 0 });
-  } else {
-    pending.reject(new Error(`子 agent 回复状态 "${reply.status}": ${reply.body}`));
-  }
-  // spec §6.1：内联消费确认——resolve / 因回执 reject 都是 PM 已收到结果的真实消费
-  // （区别于超时 reject / abort reject——那些 PM 未收到 body，不回执，保留补投语义）
+  // 终态回执一律 resolve 并带真实状态（成功 / 失败的区分在 replyToToolResult）；
+  // 等待返回即入回执缓存——ack 身份取注册时的 entry（与派发事件同源）
+  const resolved: DispatchReply = {
+    status: reply.status,
+    body: reply.body,
+    toolCallsUsed: reply.tool_calls_used ?? 0,
+  };
+  cacheChainReceipt(reply.task_id, resolved, pending.ackSessionId, pending.ackAgentUserId);
+  pending.resolve(resolved);
+  // spec §6.1：内联消费确认——终态回执 resolve 即队长已收到结果的真实消费，四个
+  // 终态一律发（区别于超时 reject / abort reject——那些队长未收到 body，不回执，
+  // 保留补投语义）
   sendTaskReplyAckForEntry(reply.task_id, pending.ackSessionId, pending.ackAgentUserId);
+}
+
+/**
+ * completed 结果末尾追加的系统附注（设计 2026-11-24 §6.2 原文）。dispatch 链的回执
+ * 一律把任务落到 submitted（两段式验收），附注把验收指引放进工具结果——队长通常
+ * 会在写终文之前完成 accept_task / reject_task，而不是等回合末守卫来拦。
+ *
+ * `<taskId>` 按设计原文保留：DispatchReply 只有状态 / 正文 / 计数三个字段，本函数
+ * 拿不到链 ID。要替换成真实 ID，须先在接口上补一个 taskId 来源（见 replyToToolResult）。
+ */
+const COMPLETED_SYSTEM_NOTE =
+  '---【系统附注】taskId=<taskId>。该子 agent 已提交交付，等待你验收：通过用 accept_task(taskId)；' +
+  '打回用 reject_task(taskId, reason)，打回后用 dispatch_followup(taskId, …) 下达返工要求并等待结果。';
+
+/**
+ * 等待返回值 → 队长可见的工具结果（设计 2026-11-24 §6.2）。成功 / 失败映射与
+ * resolve 化之前一致，只是从等待层后移到工具层：
+ *   - completed：正文 + 末尾的系统附注（成功结果）；
+ *   - injected / cycle_ended：控制标记正文原样返回（成功结果）；
+ *   - failed / needs_input / cancelled：抛错，文案沿用
+ *     `子 agent 回复状态 "<status>": <body>`——工具层据此回失败结果。
+ */
+export function replyToToolResult(reply: DispatchReply): string {
+  if (reply.status === 'completed') return `${reply.body}\n\n${COMPLETED_SYSTEM_NOTE}`;
+  if (reply.status === 'injected' || reply.status === 'cycle_ended') return reply.body;
+  throw new Error(`子 agent 回复状态 "${reply.status}": ${reply.body}`);
 }
 
 /**
@@ -1466,10 +1608,12 @@ function waitEntryFromBg(taskId: string, h: BgHandle): WaitChainEntry {
  *      ——后续注入仍可再次中断本等待）
  *   5. 未知链 → note 不整体失败（gather not_found 先例；且防跨队长 ack 冒用）
  *
- * 全部 settle 后一并返回（隐式 all 语义——恢复等待即等齐再决策）。等待链
- * failed/needs_input/超时的 reject 转为 done 条目（status=failed，正文保留）
- * ——并行段 allSettled 兼容，失败可见不被吞；PM abort 原样 reject（回合
- * 中断不是收割结果——与 executeGather 的 abort 纪律一致）。
+ * 全部 settle 后一并返回（隐式 all 语义——恢复等待即等齐再决策）。等待返回的条目
+ * 带真实状态（终态回执一律 resolve——设计 §6.2）：failed / needs_input / cancelled
+ * 不再被记成 completed，正文为回执原文；等待再次被注入打断 / 周期结束时同样
+ * 如实带出 injected / cycle_ended。超时的 reject 转为 done 条目（status=failed，
+ * 正文为超时文案）——并行段 allSettled 兼容，失败可见不被吞；PM abort 原样
+ * reject（回合中断不是收割结果——与 executeGather 的 abort 纪律一致）。
  */
 export async function executeWaitChains(
   taskIds: string[],
@@ -1540,15 +1684,17 @@ export async function executeWaitChains(
           pmStreamSessionId,
         ).then(
           (r) => {
+            // 真实状态照搬（P1 Task 2 resolve 化）：failed / needs_input / cancelled
+            // 的回执也走这里，记成 completed 会把失败的链报成完成
             entryById.set(taskId, {
               taskId,
-              status: 'completed',
+              status: r.status,
               body: r.body,
               toolCallsUsed: r.toolCallsUsed,
             });
           },
           (err: unknown) => {
-            // PM abort 原样上抛（回合中断）；链失败/超时转收割条目（正文保留可见）
+            // PM abort 原样上抛（回合中断）；超时转收割条目（正文保留可见）
             if (err instanceof Error && err.name === 'AbortError') throw err;
             entryById.set(taskId, {
               taskId,

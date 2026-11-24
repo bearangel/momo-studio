@@ -103,6 +103,14 @@ const { runTaskChatLoop } = runtimeEntryMod;
 /** 周期用户注入合批窗口（router-service INJECT_DEBOUNCE_MS，spec §5.3 决议④） */
 const INJECT_DEBOUNCE_MS = 8_000;
 
+/**
+ * completed 派发的工具结果文本：回执正文 + 设计 2026-11-24 §6.2 的系统附注。
+ * 附注原文由 dispatch-result-shape.test.ts 锁定；这里只要求「正文逐字，其后恰为
+ * 统一附注」——真实回执而非 injected / cycle_ended 标记的判别不受影响。
+ */
+const completedToolResult = (body: string): string =>
+  body + dispatchWaitMod.replyToToolResult({ status: 'completed', body: '', toolCallsUsed: 0 });
+
 // === 夹具 ===
 
 const tmpRoot = path.join(
@@ -615,7 +623,9 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     const toolMsgs = aggRound.filter((m) => m.role === 'tool');
     expect(toolMsgs.map((m) => m.toolCallId)).toEqual(['c-ui', 'c-fe', 'c-be']);
     expect(toolMsgs.map((m) => m.content).sort()).toEqual(
-      ['回执:实现UI模块', '回执:实现FE模块', '回执:实现BE模块'].sort(),
+      ['回执:实现UI模块', '回执:实现FE模块', '回执:实现BE模块']
+        .map((body) => completedToolResult(body))
+        .sort(),
     );
 
     // 链账本：两段式第一段（submitted——验收归队长，C2 收尾层承接）
@@ -697,7 +707,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     ).toBe(true);
     const toolMsgs = decisionRound.filter((m) => m.role === 'tool');
     expect(toolMsgs.map((m) => m.toolCallId)).toEqual(['c-a', 'c-b']);
-    expect(toolMsgs[0]!.content).toBe('回执:实现UI模块'); // 已 settle 链拿真实回执
+    expect(toolMsgs[0]!.content).toBe(completedToolResult('回执:实现UI模块')); // 已 settle 链拿真实回执
     const injected = JSON.parse(toolMsgs[1]!.content) as {
       status: string;
       pendingChains: Array<{ taskId: string; status: string }>;
@@ -727,7 +737,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     expect(pmTaskConfigs).toHaveLength(1);
     const finalRound = pmChatCalls[2]!;
     const finalTools = finalRound.filter((m) => m.role === 'tool');
-    expect(finalTools.at(-1)!.content).toBe('回执:FE模块修正重派');
+    expect(finalTools.at(-1)!.content).toBe(completedToolResult('回执:FE模块修正重派'));
     expect(
       finalRound.some((m) => m.role === 'user' && m.content.includes('[用户中途补充]')),
     ).toBe(true);
@@ -813,7 +823,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     ).toBe(true);
     const toolMsgs = aggRound.filter((m) => m.role === 'tool');
     expect(toolMsgs.map((m) => m.toolCallId)).toEqual(['c-a', 'c-b']);
-    expect(toolMsgs[0]!.content).toBe('回执:实现UI模块');
+    expect(toolMsgs[0]!.content).toBe(completedToolResult('回执:实现UI模块'));
     expect(JSON.parse(toolMsgs[1]!.content)).toEqual({ status: 'cycle_ended', reason: 'user' });
 
     // 慢链子回合被 abort 广播收口（迟到 failed 回执被已取消链幂等忽略）

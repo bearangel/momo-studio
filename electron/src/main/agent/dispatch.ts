@@ -74,7 +74,12 @@ export interface TaskReplyUsage {
 export interface TaskReplyContent {
   body: string;
   task_id: string;
-  status: 'in_progress' | 'completed' | 'failed' | 'needs_input';
+  /**
+   * in_progress = 心跳；其余为终态。cancelled 不由子 agent 自己发出——链因用户
+   * 动作落终态时由主进程合成（设计 2026-11-24 §6.2）。解析器必须放行它：
+   * 否则队长侧 handleTaskReply 在解析入口就把它当畸形回执丢弃，等待一直挂到超时。
+   */
+  status: 'in_progress' | 'completed' | 'failed' | 'needs_input' | 'cancelled';
   progress_pct?: number;
   /** v1.4：子 agent 报告本任务使用的工具调用次数 */
   tool_calls_used?: number;
@@ -348,13 +353,14 @@ const VALID_REPLY_STATUSES: ReadonlySet<TaskReplyContent['status']> = new Set([
   'completed',
   'failed',
   'needs_input',
+  'cancelled',
 ]);
 
 /** 从 Matrix event content 解析 task_reply；缺关键字段或类型不符时返回 null。
  *
- * minor-9：status 必须命中合法枚举——否则下游 pendingReplies 在 handleTaskReply
- * 里把所有非法 status 走 reject 分支（completed 之外都是 reject），构造者
- * 若写了 'success'/'done'/'finished' 等非法值会被静默判失败。 */
+ * minor-9：status 必须命中合法枚举——本函数是回执状态的唯一闸口，枚举外的值
+ * （构造者误写 'success'/'done'/'finished' 等）在入口即被拒绝、不流入下游等待与
+ * 缓存，畸形回执不会被当成合法结果消费。 */
 export function parseTaskReply(content: Record<string, unknown>): TaskReplyContent | null {
   if (typeof content.task_id !== 'string') return null;
   if (typeof content.body !== 'string') return null;

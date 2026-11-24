@@ -931,7 +931,7 @@ describe('handleTaskReplyIpc（PM 侧 task-reply IPC 消费，Task 13 A 线）',
       reply: { taskId: dispatchEvt.content.task_id, status: 'completed', body: '干完了', toolCallsUsed: 3 },
     });
 
-    await expect(dispatchPromise).resolves.toEqual({ body: '干完了', toolCallsUsed: 3 });
+    await expect(dispatchPromise).resolves.toEqual({ status: 'completed', body: '干完了', toolCallsUsed: 3 });
   });
 
   it('非 task-reply 消息（shutdown / task-config）→ 忽略不抛错', () => {

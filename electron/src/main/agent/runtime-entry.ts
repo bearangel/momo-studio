@@ -101,6 +101,7 @@ import {
   waitForCycleGuardDecision,
   resolveCycleInject,
   resolveCycleEnded,
+  replyToToolResult,
   setDispatchTraceEnabled,
   getSessionDispatchScope,
 } from './dispatch-wait';
@@ -2844,7 +2845,7 @@ export async function doExecuteTool(
     const title = typeof call.arguments.title === 'string' ? call.arguments.title : undefined;
     // v1.5.1：传 abortSignal，PM 在 await dispatch 时也能响应停止按钮
     // 周期语境（C1 Task 2，spec §5.1）：会话已入周期表 → 等待不武装 stage 超时
-    const dispatchResult = await executeDispatch(
+    const reply = await executeDispatch(
       subSlug,
       task,
       config,
@@ -2855,8 +2856,12 @@ export async function doExecuteTool(
       title,
       sessionCycleCtx(executionSessionId),
     );
-    if (dispatchInfo) dispatchInfo.toolCallsUsed = dispatchResult.toolCallsUsed;
-    return dispatchResult.body;
+    // 预算追扣只认 completed（设计 2026-11-24 §6.2）：failed / needs_input / cancelled
+    // 的回执如今也 resolve，但不能计入；控制标记计数恒为 0，一并跳过无行为差异
+    if (reply.status === 'completed' && dispatchInfo) dispatchInfo.toolCallsUsed = reply.toolCallsUsed;
+    // 队长可见的成功 / 失败映射在工具层完成：completed 附验收附注，控制标记原样，
+    // failed / needs_input / cancelled 抛错（文案不变，工具层回失败结果）
+    return replyToToolResult(reply);
   }
   // === v2.8.0 Orchestration（Task 7）：5 类编排工具路由（spec §5） ===
   // 实参形态照 executeDispatch 既有调用点：pmStreamSessionId = PM 当前流 id、

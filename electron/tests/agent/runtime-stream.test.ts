@@ -530,7 +530,7 @@ describe('dispatch 共享预算扣减', () => {
     });
 
     const result = await dispatchPromise;
-    expect(result).toEqual({ body: '资料已找到', toolCallsUsed: 5 });
+    expect(result).toEqual({ status: 'completed', body: '资料已找到', toolCallsUsed: 5 });
   });
 
   it('tool_calls_used 缺省时默认为 0', async () => {
@@ -553,7 +553,7 @@ describe('dispatch 共享预算扣减', () => {
     });
 
     const result = await dispatchPromise;
-    expect(result).toEqual({ body: '完成了', toolCallsUsed: 0 });
+    expect(result).toEqual({ status: 'completed', body: '完成了', toolCallsUsed: 0 });
   });
 });
 

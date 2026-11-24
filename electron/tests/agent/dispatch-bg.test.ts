@@ -309,7 +309,7 @@ describe('pendingReplies 命中优先（既有同步 dispatch 不进 bg 分支�
 
     handleTaskReply({ task_id: taskId, status: 'completed', body: '同步结果', tool_calls_used: 2 });
     const r = await p;
-    expect(r).toEqual({ body: '同步结果', toolCallsUsed: 2 });
+    expect(r).toEqual({ status: 'completed', body: '同步结果', toolCallsUsed: 2 });
 
     // bg 句柄未被触碰（不进 bg 分支）
     const h = getBgHandle(taskId);

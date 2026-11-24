@@ -42,7 +42,12 @@ vi.mock('../../src/main/agent/llm-provider', () => ({
 import { createLLMProvider } from '../../src/main/agent/llm-provider';
 import { runTaskChatLoop, type RuntimeContext } from '../../src/main/agent/runtime-entry';
 import type { RuntimeConfig, TaskConfig } from '../../src/main/agent/runtime-config';
-import { executeDispatch, handleTaskReply, handleTaskReplyIpc } from '../../src/main/agent/dispatch-wait';
+import {
+  executeDispatch,
+  handleTaskReply,
+  handleTaskReplyIpc,
+  type DispatchReply,
+} from '../../src/main/agent/dispatch-wait';
 import { runMigrations, getDb } from '../../src/main/storage/db';
 import { addSessionMember } from '../../src/main/storage/sessions/repo';
 import { AgentRunner } from '../../src/main/agent/agent-runner';
@@ -91,7 +96,7 @@ interface TestChild {
   sent: Array<Record<string, unknown>>;
 }
 
-let dispatchResult: { body: string; toolCallsUsed: number } | null = null;
+let dispatchResult: DispatchReply | null = null;
 let dispatchError: Error | null = null;
 /** 最近一次 dispatch 事件的 content（超时清理 pending 用） */
 let lastDispatchContent: { task_id: string } | null = null;
@@ -416,6 +421,6 @@ describe('task_reply 回传全链路（PM dispatch → SUB 执行 → 回执 →
       { timeout: 2000 },
     );
     expect(dispatchError).toBeNull();
-    expect(dispatchResult).toEqual({ body: '报告完成', toolCallsUsed: 0 });
+    expect(dispatchResult).toEqual({ status: 'completed', body: '报告完成', toolCallsUsed: 0 });
   });
 });

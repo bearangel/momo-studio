@@ -46,9 +46,18 @@ import {
   executeDispatch,
   handleTaskReply,
   handleCycleContextIpc,
+  replyToToolResult,
   __resetBgStateForTest,
   __resetCycleStateForTest,
 } from '../../src/main/agent/dispatch-wait';
+
+/**
+ * completed 派发的工具结果文本：回执正文 + 设计 2026-11-24 §6.2 的系统附注。
+ * 附注原文由 dispatch-result-shape.test.ts 锁定；这里只要求「正文逐字，其后恰为
+ * 统一附注」。
+ */
+const completedToolResult = (body: string): string =>
+  body + replyToToolResult({ status: 'completed', body: '', toolCallsUsed: 0 });
 import {
   insertCycleAnchor,
   appendCycleTask,
@@ -235,7 +244,7 @@ describe('① 周期语境等待屏障（dispatch-wait 级）', () => {
     expect(done).toBe(false);
 
     handleTaskReply({ task_id: dispatchContents()[0]!.task_id, status: 'completed', body: '后续轮结果' });
-    await expect(p).resolves.toEqual({ body: '后续轮结果', toolCallsUsed: 0 });
+    await expect(p).resolves.toEqual({ status: 'completed', body: '后续轮结果', toolCallsUsed: 0 });
   });
 
   it('非法 cycle-context 载荷（缺字段/类型错）——静默忽略不抛错、不改变等待语义', () => {
@@ -421,7 +430,9 @@ describe('① runChatLoop 并行段周期屏障（runtime-entry 级）', () => {
     // 回填按原 toolCalls 顺序（协议 id 对应），聚合轮上下文含 3 份结果
     const toolMsgs = chatStreamMessages()[1]!.filter((m) => m.role === 'tool');
     expect(toolMsgs.map((m) => m.toolCallId)).toEqual(['cA', 'cB', 'cC']);
-    expect(toolMsgs.map((m) => m.content)).toEqual(['链结果0', '链结果1', '链结果2']);
+    expect(toolMsgs.map((m) => m.content)).toEqual(
+      ['链结果0', '链结果1', '链结果2'].map((body) => completedToolResult(body)),
+    );
     // tool_result chip 全部就位（无 timeout/failed 终态）
     for (const id of ['cA', 'cB', 'cC']) {
       const r = streamChunks().find(

@@ -149,7 +149,9 @@ describe('agent/dispatch', () => {
       expect(parseTaskReply({ task_id: 't', body: 'x', status: 'canceled' /* 单 l */ })).toBeNull();
     });
     it('parseTaskReply：合法枚举值全部通过', () => {
-      for (const status of ['in_progress', 'completed', 'failed', 'needs_input'] as const) {
+      // cancelled 由主进程合成（用户停掉的链，设计 2026-11-24 §6.2）——队长侧
+      // 解析入口必须放行，否则该回执被当畸形丢弃、等待挂到超时
+      for (const status of ['in_progress', 'completed', 'failed', 'needs_input', 'cancelled'] as const) {
         expect(parseTaskReply({ task_id: 't', body: 'x', status })).not.toBeNull();
       }
     });

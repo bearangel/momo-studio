@@ -48,6 +48,7 @@ import {
   handleTaskReply,
   handleCycleContextIpc,
   resolveCycleInject,
+  replyToToolResult,
   __resetBgStateForTest,
   __resetCycleStateForTest,
 } from '../../src/main/agent/dispatch-wait';
@@ -465,7 +466,9 @@ describe('①②④ 挂起注入 / 非挂起退化（runChatLoop 级）', () => 
       round2.some((m) => m.role === 'user' && m.content.includes('[用户中途补充]') && m.content.includes('目标平台是 Windows')),
     ).toBe(true);
     const toolMsg = round2.find((m) => m.role === 'tool')!;
-    expect(toolMsg.content).toBe('结果A'); // 真实回执，不是 injected 标记
+    // 真实回执，不是 injected 标记：正文原样，其后只有 completed 结果统一追加的
+    // 系统附注（设计 2026-11-24 §6.2；附注原文由 dispatch-result-shape.test.ts 锁定）
+    expect(toolMsg.content).toBe(`结果A${replyToToolResult({ status: 'completed', body: '', toolCallsUsed: 0 })}`);
     expect(loopResult).toContain('结合补充继续');
   });
 });
