@@ -6,7 +6,7 @@
 // sweepDead 误判成「子 agent 心跳超时」。与 W4（stopAgentRuntime 误判）同构。
 // 本文件锁定新语义：
 //   1. cancelTask / 任务级暂停（task:transition paused 分支同构驱动）→ 该任务
-//      在途链立即以「任务已被用户取消/暂停」落终态 + 投递真实产出回执
+//      在途链立即以「任务已被用户取消/暂停」落终态 + 落行真实产出回执（不唤醒）
 //   2. 回执不出现「心跳超时」；标题行为「已被用户取消/已被用户暂停」
 //   3. 无链普通任务取消 → no-op（无回执、无崩溃）
 //   4. 幂等：任务级取消后 sweepDead 不翻案；agent 停止先落终态后取消迟到
@@ -174,28 +174,25 @@ describe('任务级取消/暂停回执（task-level user-action receipts）', ()
     // 真实入口（task:cancel handler 主体 = cancelTask）
     await cancelTask('T-tuc-1');
 
-    // 投递发生：PM 收到自动送达输入
-    await vi.waitFor(() => {
-      expect(spies.executeTask).toHaveBeenCalledTimes(1);
-    });
-    const body = (spies.executeTask.mock.calls[0]![0] as { body: string }).body;
-    // 契约字面量（momo-boundary-rules：回执文案是协议，字面断言锁死）
-    expect(body).toContain('任务已被用户取消');
-    expect(body).toContain('文件变更 3 处');
-    expect(body).toContain('工具调用 4 次');
-    expect(body).toContain('dispatch_followup');
-    // 事故反面：绝不出现超时误判文案
-    expect(body).not.toContain('心跳超时');
-    // 标题行：已被用户取消是独立事实（非「已失败」）
-    expect(body).toContain('已被用户取消');
-
-    // 回执行落库：sender=system + taskId=链 ID（与既有回执同路）
+    // 落行发生：回执行入链历史（不唤醒——P1 runtime）
     const rows = listMessagesBySession(sessChatId).filter(
       (r) => r.taskId === 'T-tuc-1' && r.body.includes('【dispatch 回执自动送达】'),
     );
     expect(rows).toHaveLength(1);
+    const receiptBody = String(rows[0]?.body);
+    // 契约字面量（momo-boundary-rules：回执文案是协议，字面断言锁死）
+    expect(receiptBody).toContain('任务已被用户取消');
+    expect(receiptBody).toContain('文件变更 3 处');
+    expect(receiptBody).toContain('工具调用 4 次');
+    expect(receiptBody).toContain('dispatch_followup');
+    // 事故反面：绝不出现超时误判文案
+    expect(receiptBody).not.toContain('心跳超时');
+    // 标题行：已被用户取消是独立事实（非「已失败」）
+    expect(receiptBody).toContain('已被用户取消');
+    // 回执行落库：sender=system + taskId=链 ID（与既有回执同路）
     expect(rows[0]?.sender).toBe('system');
-    expect(rows[0]?.body).toContain('任务已被用户取消');
+    // 不唤醒：PM runner 零派发
+    expect(spies.executeTask).not.toHaveBeenCalled();
 
     // 同步等待立即解除：PM runner 收到 failed 回执（真身 body，非超时文案）
     const notified = spies.notifyTaskReply.mock.calls
@@ -242,17 +239,20 @@ describe('任务级取消/暂停回执（task-level user-action receipts）', ()
     transitionTaskStatus('T-tup-1', 'paused');
     abortTaskExecution('T-tup-1');
 
-    await vi.waitFor(() => {
-      expect(spies.executeTask).toHaveBeenCalledTimes(1);
-    });
-    const body = (spies.executeTask.mock.calls[0]![0] as { body: string }).body;
-    expect(body).toContain('任务已被用户暂停');
-    expect(body).toContain('文件变更 2 处');
-    expect(body).toContain('工具调用 1 次');
-    expect(body).toContain('可在恢复任务后用 dispatch_followup');
-    expect(body).not.toContain('心跳超时');
+    // 落行发生：回执行入链历史（不唤醒）
+    const rows = listMessagesBySession(sessChatId).filter(
+      (r) => r.taskId === 'T-tup-1' && r.body.includes('【dispatch 回执自动送达】'),
+    );
+    expect(rows).toHaveLength(1);
+    const receiptBody = String(rows[0]?.body);
+    expect(receiptBody).toContain('任务已被用户暂停');
+    expect(receiptBody).toContain('文件变更 2 处');
+    expect(receiptBody).toContain('工具调用 1 次');
+    expect(receiptBody).toContain('可在恢复任务后用 dispatch_followup');
+    expect(receiptBody).not.toContain('心跳超时');
     // 标题行：已被用户暂停（非「已失败」）
-    expect(body).toContain('已被用户暂停');
+    expect(receiptBody).toContain('已被用户暂停');
+    expect(spies.executeTask).not.toHaveBeenCalled(); // 不唤醒
 
     // 链终态 + 任务行维持 paused（不被链 settle 覆盖）
     expect(dispatchRegistry.get('T-tup-1')?.status).toBe('done');
@@ -322,8 +322,8 @@ describe('任务级取消/暂停回执（task-level user-action receipts）', ()
       expect(receipts).toHaveLength(1);
       expect(receipts[0]?.body).toContain('任务已被用户取消');
       expect(receipts[0]?.body).not.toContain('心跳超时');
-      // PM 只被唤醒一次（无第二次「翻案」投递）
-      expect(spies.executeTask).toHaveBeenCalledTimes(1);
+      // PM 零唤醒（回执只落行——无第二次「翻案」投递）
+      expect(spies.executeTask).not.toHaveBeenCalled();
       // 任务行仍是 cancelled（sweepDead 的 failed 投影没有打上来）
       expect(getTask('T-tuc-2')?.status).toBe('cancelled');
 
@@ -357,11 +357,8 @@ describe('任务级取消/暂停回执（task-level user-action receipts）', ()
       svc.settleChainForTaskUserAction(taskId, action),
     );
 
-    // 先停止 agent（W4 语义：链 done + 「用户已主动停止」回执；任务行转 paused）
+    // 先停止 agent（W4 语义：链 done + 「用户已主动停止」回执落行；任务行转 paused）
     await stopAgentRuntime('inst-sub');
-    await vi.waitFor(() => {
-      expect(spies.executeTask).toHaveBeenCalledTimes(1);
-    });
     // 后取消任务（paused→cancelled 合法转换；链已终态 → settle 幂等 no-op）
     await cancelTask('T-tuc-3');
     await new Promise((r) => setTimeout(r, 20));
@@ -372,7 +369,7 @@ describe('任务级取消/暂停回执（task-level user-action receipts）', ()
     );
     expect(receipts).toHaveLength(1);
     expect(receipts[0]?.body).toContain('用户已主动停止');
-    expect(spies.executeTask).toHaveBeenCalledTimes(1);
+    expect(spies.executeTask).not.toHaveBeenCalled(); // 不唤醒
     // 同步等待通知也只发生一次
     const notifies = spies.notifyTaskReply.mock.calls
       .map((c) => c[0] as { taskId: string })
@@ -407,12 +404,14 @@ describe('任务级取消/暂停回执（task-level user-action receipts）', ()
 
     await cancelTask('T-tuc-0');
 
-    await vi.waitFor(() => {
-      expect(spies.executeTask).toHaveBeenCalledTimes(1);
-    });
-    const body = (spies.executeTask.mock.calls[0]![0] as { body: string }).body;
-    expect(body).toContain('文件变更 0 处');
-    expect(body).toContain('工具调用 0 次');
-    expect(body).toContain('任务已被用户取消');
+    // 诚实零计数落在回执行上（不唤醒）
+    const receipts = listMessagesBySession(sessChatId).filter(
+      (r) => r.taskId === 'T-tuc-0' && r.body.includes('【dispatch 回执自动送达】'),
+    );
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]?.body).toContain('文件变更 0 处');
+    expect(receipts[0]?.body).toContain('工具调用 0 次');
+    expect(receipts[0]?.body).toContain('任务已被用户取消');
+    expect(spies.executeTask).not.toHaveBeenCalled();
   });
 });

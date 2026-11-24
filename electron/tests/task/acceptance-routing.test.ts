@@ -3,9 +3,10 @@
 // P2 验收归属回归锁（spec 2026-11-22-dispatch-scheduling §5.4）：
 // dispatch 任务的提交/验收归队长（PM），用户验收卡仅保留给 origin=user：
 //   ① origin=dispatch submitRun → 不建用户 acceptance 卡（human_requests 零行）
-//      + PM 收到【待验收】唤醒（insertMessage 系统行带 taskId + summary/files
-//      摘要 + routeUserChat systemKickoff）——sink 绑定即 router-bootstrap
-//      生产装配形状（setDispatchAcceptanceSink → deliverAcceptanceToPm）
+//      + PM 零唤醒、零【待验收】系统行（P1 runtime：deliverAcceptanceToPm
+//      通道退役——验收状态经任务行/泳道 waiting_leader 呈现）——sink 绑定
+//      即 router-bootstrap 生产装配形状（setDispatchAcceptanceSink →
+//      deliverAcceptanceToPm，装配不动留给 P4 清理）
 //   ② origin=user submitRun → 用户 acceptance 卡照建（既有行为零变化）
 //   ③ accept_task 工具 → run accepted + 任务 completed（两段式走通——走
 //      lifecycle 既有验收服务，与 human.ipc acceptance answer 同一函数）
@@ -189,16 +190,15 @@ afterEach(() => {
   __resetDispatchRegistryForTest();
 });
 
-describe('① dispatch 提交分流（不建用户卡 + PM 收到待验收）', () => {
-  it('origin=dispatch submitRun → 无 acceptance 行 + PM 【待验收】系统行 + systemKickoff 唤醒', async () => {
+describe('① dispatch 提交分流（不建用户卡 + 通道退役零唤醒）', () => {
+  it('origin=dispatch submitRun → 无 acceptance 行 + 零【待验收】系统行 + 零唤醒（通道退役）', async () => {
     const CHAIN = 'T-acc-route';
     const { svc, pm } = mkRouter();
     await seedFirstDispatch(svc, CHAIN);
     expect(getActiveRun(CHAIN)?.status).toBe('running'); // 前置：run #1 已记账
-    // C4 退役门语境修正：leader 首派落 open 锚点（C1 周期地基）→ 周期内提交
-    // 经聚合轮（deliverAcceptanceToPm 跳过——退役锁在 cycle-delivery-retirement）。
-    // 本用例锁「无周期语境」的保留路径：闭合锚点后再提交（生产形态：周期
-    // 收口后的迟到提交 / 重启后补投）。
+    // P1 runtime：deliverAcceptanceToPm 通道整体退役（不再区分 open/closed
+    // 周期语境）。闭合锚点后提交（原「无周期语境的保留路径」）同样零行
+    // 零唤醒——验收状态经任务行 submitted + 泳道 waiting_leader 呈现。
     updateCycleAnchorStatus(sessChatId, 1, 'closed');
 
     await submitRun(CHAIN, {
@@ -212,22 +212,14 @@ describe('① dispatch 提交分流（不建用户卡 + PM 收到待验收）', 
     // 队长不是 human——不建用户 acceptance 卡
     expect(listByTask(CHAIN)).toHaveLength(0);
 
-    // PM 收到【待验收】唤醒（systemKickoff 直投，steer 语义不触发）
-    await vi.waitFor(() => expect(pm.executeTask).toHaveBeenCalledTimes(1));
-    const wake = pm.executeTask.mock.calls[0]?.[0] as TaskConfig;
-    expect(wake.body).toContain('【待验收】');
-    expect(wake.body).toContain(CHAIN);
-    expect(wake.body).toContain('登录模块完成：JWT + 刷新令牌');
-    expect(wake.body).toContain('src/auth/jwt.ts');
-    expect(wake.body).toContain('accept_task');
-    expect(wake.body).toContain('reject_task');
-    expect(wake.executionSessionId).toBe(sessChatId);
-
-    // 会话落【待验收】系统行：sender='system' + taskId 归链
-    const row = listMessagesBySession(sessChatId).find(
-      (r) => r.sender === 'system' && r.taskId === CHAIN && r.body.includes('【待验收】'),
-    );
-    expect(row).toBeDefined();
+    // 通道退役：零【待验收】系统行、零 PM 唤醒（任何周期语境）
+    await new Promise((r) => setTimeout(r, 120));
+    expect(
+      listMessagesBySession(sessChatId).some(
+        (r) => r.sender === 'system' && r.taskId === CHAIN && r.body.includes('【待验收】'),
+      ),
+    ).toBe(false);
+    expect(pm.executeTask).not.toHaveBeenCalled();
   });
 
   it('sink 未装配（子进程外/装配前）→ 提交照落 submitted，不抛错（fire-safe）', async () => {

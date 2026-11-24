@@ -6,7 +6,7 @@
 // 得出「基础设施问题，一行代码都没写」的错误结论（子 agent 实际已产出
 // 30+ 文件）。本文件锁定新语义：
 //   1. stopAgentRuntime（真实入口）→ 该子 agent 名下在途链立即以
-//      「用户已主动停止」落终态 + 投递真实产出回执（审计/账本实数）
+//      「用户已主动停止」落终态 + 落行真实产出回执（审计/账本实数；不唤醒）
 //   2. 回执不出现「心跳超时」；标题行为「被用户停止」（非「失败」）
 //   3. 用户停止后 sweepDead 不再翻案（事故回归锁）
 //   4. 真超时判死语义保持（既有心跳超时文案不被本次改动吃掉）
@@ -164,28 +164,25 @@ describe('用户停止回执（stop-truthful receipts）', () => {
 
     await stopAgentRuntime('inst-sub');
 
-    // 投递发生：PM 收到自动送达输入
-    await vi.waitFor(() => {
-      expect(spies.executeTask).toHaveBeenCalledTimes(1);
-    });
-    const body = (spies.executeTask.mock.calls[0]![0] as { body: string }).body;
-    // 契约字面量（momo-boundary-rules：回执文案是协议，字面断言锁死）
-    expect(body).toContain('用户已主动停止子 agent 运行');
-    expect(body).toContain('文件变更 3 处');
-    expect(body).toContain('工具调用 4 次');
-    expect(body).toContain('dispatch_followup');
-    // 事故反面：绝不出现超时误判文案
-    expect(body).not.toContain('心跳超时');
-    // 标题行：被用户停止是独立事实（非「已失败」）
-    expect(body).toContain('被用户停止');
-
-    // 回执行落库：sender=system + taskId=链 ID（与既有回执同路）
+    // 落行发生：回执行入链历史（不唤醒——P1 runtime）
     const rows = listMessagesBySession(sessChatId).filter(
       (r) => r.taskId === 'T-stop-1' && r.body.includes('【dispatch 回执自动送达】'),
     );
     expect(rows).toHaveLength(1);
+    const receiptBody = String(rows[0]?.body);
+    // 契约字面量（momo-boundary-rules：回执文案是协议，字面断言锁死）
+    expect(receiptBody).toContain('用户已主动停止子 agent 运行');
+    expect(receiptBody).toContain('文件变更 3 处');
+    expect(receiptBody).toContain('工具调用 4 次');
+    expect(receiptBody).toContain('dispatch_followup');
+    // 事故反面：绝不出现超时误判文案
+    expect(receiptBody).not.toContain('心跳超时');
+    // 标题行：被用户停止是独立事实（非「已失败」）
+    expect(receiptBody).toContain('被用户停止');
+    // 回执行落库：sender=system + taskId=链 ID（与既有回执同路）
     expect(rows[0]?.sender).toBe('system');
-    expect(rows[0]?.body).toContain('用户已主动停止');
+    // 不唤醒：PM runner 零派发
+    expect(spies.executeTask).not.toHaveBeenCalled();
 
     // 同步等待立即解除：PM runner 收到 failed 回执（真身 body，非超时文案）
     const notified = spies.notifyTaskReply.mock.calls
@@ -238,8 +235,8 @@ describe('用户停止回执（stop-truthful receipts）', () => {
       expect(receipts).toHaveLength(1);
       expect(receipts[0]?.body).toContain('用户已主动停止');
       expect(receipts[0]?.body).not.toContain('心跳超时');
-      // PM 只被唤醒一次（无第二次「翻案」投递）
-      expect(spies.executeTask).toHaveBeenCalledTimes(1);
+      // PM 零唤醒（回执只落行——无第二次「翻案」投递）
+      expect(spies.executeTask).not.toHaveBeenCalled();
       // 任务行仍是 paused（sweepDead 的 failed 投影没有打上来）
       expect(getTask('T-stop-2')?.status).toBe('paused');
 
@@ -275,15 +272,18 @@ describe('用户停止回执（stop-truthful receipts）', () => {
       // 无人停止，心跳静默 4 分钟（> 3×60s 死亡阈值）
       await vi.advanceTimersByTimeAsync(4 * 60_000);
 
-      await vi.waitFor(() => {
-        expect(spies.executeTask).toHaveBeenCalledTimes(1);
-      });
-      const body = (spies.executeTask.mock.calls[0]![0] as { body: string }).body;
+      // 真超时回执落行（不唤醒）
+      const rows = listMessagesBySession(sessChatId).filter(
+        (r) => r.taskId === 'T-timeout-1' && r.body.includes('【dispatch 回执自动送达】'),
+      );
+      expect(rows).toHaveLength(1);
+      const body = String(rows[0]?.body);
       // 既有超时判死文案原样保留（真超时就是超时）
       expect(body).toContain('心跳超时');
       expect(body).toContain('判定无响应');
       expect(body).toContain('已失败');
       expect(body).not.toContain('用户已主动停止');
+      expect(spies.executeTask).not.toHaveBeenCalled(); // 不唤醒
       // 账本投影：failed + 判死原因（D4 既有语义）
       const task = getTask('T-timeout-1');
       expect(task?.status).toBe('failed');
@@ -312,11 +312,8 @@ describe('用户停止回执（stop-truthful receipts）', () => {
     svc.settleChainsOnAgentStop('inst-sub');
     svc.settleChainsOnAgentStop('inst-sub'); // 重复（链已终态）
 
-    await vi.waitFor(() => {
-      expect(spies.executeTask).toHaveBeenCalledTimes(1);
-    });
-    await new Promise((r) => setTimeout(r, 20));
-    expect(spies.executeTask).toHaveBeenCalledTimes(1); // 恰一次
+    // 恰一条回执行（幂等），零唤醒
+    expect(spies.executeTask).not.toHaveBeenCalled();
     const receipts = listMessagesBySession(sessChatId).filter(
       (r) => r.taskId === 'T-stop-3' && r.body.includes('【dispatch 回执自动送达】'),
     );

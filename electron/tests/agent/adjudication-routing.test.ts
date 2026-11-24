@@ -11,8 +11,9 @@
 //   ② 裁决路由：run → waiting_human（lifecycle-runs enterWaitingHuman 单写者）
 //      + task 投影 waiting_human + **不创建 human_requests 行**（队长不是
 //      human）+ PM 立即投递：insertMessage 【需裁决】系统行（sender='system'
-//      带 taskId，正文含 title/prompt/options 摘要）+ routeUserChat
-//      systemKickoff 唤醒队长（steer 不触发）
+//      带 taskId，正文含 title/prompt/options 摘要）并随落库推送——不再
+//      routeUserChat systemKickoff 唤醒（P1 runtime：链事件不触发队长新
+//      回合，行在即留痕）（steer 不触发）
 //   ③ 旧格式 payload（无 adjudication 结构）→ 维持旧行为：requestHuman
 //      question 用户卡（存量链防御），PM 不唤醒、无【需裁决】行
 //   ④ 队长拍板 followup dispatch(taskId)：needs_input 等待中的链被复用复位
@@ -297,7 +298,7 @@ describe('registry needs_input 语义（链不进 done + 心跳判死豁免）',
 // ══════════════════════════════════════════════════════════════════════════
 
 describe('needs_input 裁决路由（PM 投递）', () => {
-  it('adjudication 载荷 → run waiting_human + 无 human_requests + PM 收到【需裁决】系统行 + 队长唤醒', async () => {
+  it('adjudication 载荷 → run waiting_human + 无 human_requests + PM 落【需裁决】系统行（不唤醒）', async () => {
     const CHAIN = 'T-adj-route';
     const { svc, pm } = mkRouter();
     await seedFirstDispatch(svc, CHAIN);
@@ -311,14 +312,9 @@ describe('needs_input 裁决路由（PM 投递）', () => {
     // 队长不是 human——不创建 human_requests 行
     expect(listByTask(CHAIN)).toHaveLength(0);
 
-    // PM 立即投递（裁定③：阻塞性事件不等空闲边沿）：systemKickoff 唤醒 + steer 不触发
-    await vi.waitFor(() => expect(pm.executeTask).toHaveBeenCalledTimes(1));
+    // PM 立即投递（裁定③：阻塞性事件不等空闲边沿）：落行不唤醒 + steer 不触发
+    expect(pm.executeTask).not.toHaveBeenCalled();
     expect(pm.steer).not.toHaveBeenCalled();
-    const wake = pm.executeTask.mock.calls[0]?.[0] as TaskConfig;
-    expect(wake.body).toContain('【需裁决】');
-    expect(wake.body).toContain(ADJUDICATION.title);
-    expect(wake.body).toContain(CHAIN);
-    expect(wake.executionSessionId).toBe(sessChatId);
 
     // 会话落【需裁决】系统行：sender='system' + taskId 归链 + prompt 与 options 摘要
     const row = listMessagesBySession(sessChatId).find(

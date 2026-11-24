@@ -1,15 +1,17 @@
 // electron/tests/agent/cycle-delivery-retirement.test.ts
 //
-// C4 Task 1 退役锁（spec 2026-11-22 §9 机器退役清单 + §11 回归锁 9）：
-// 待验收 / dispatch 回执系统行的周期语境退役——语境条件化而非删除。
-//   ① deliverChainResult 退役：open 周期且链在锚点集（周期链）→ settle 后
-//      forcedExit 补投零 system 回执行、零 PM 唤醒（结果经 tool_result 回注 +
-//      守卫聚合，独立投递是冗余噪音）
-//   ② followup 轮豁免：open 周期内 followup 轮（无 tool_result 回注通道）
-//      settle → 回执照常投递（恒投递语义保留——裁决闭环依赖）
-//   ③ deliverAcceptanceToPm 退役：open 周期内 origin=dispatch 提交 →
-//      零【待验收】系统行、零 PM 唤醒（验收经聚合轮）；无周期语境的保留
-//      路由 acceptance-routing.test.ts ①（闭合锚点语境）覆盖
+// 回执不唤醒（P1 runtime 2026-11-24 单回合响应）——原 C4 Task 1 退役锁的
+// 语义收口：链事件不再唤醒队长新回合，未消费的回执只落库为链内系统行。
+//   ① persistChainReceipt 恒落行：open 周期且链在锚点集（周期链）→ settle 后
+//      forcedExit 补投落一条 system 回执行、零 PM 唤醒。这是 Task 3 留痕的
+//      兜底洞回归锁：take 语义先标 delivered 再进落行，原退役门在此场景把
+//      周期链 take 标记后静默丢弃（PM 无公平机会 gather，结果零留痕）——
+//      现在行在即不丢
+//   ② followup 轮：open 周期内 settle → 回执照常落行（恒落行语义保留——
+//      裁决闭环的结果回传通道；不唤醒）
+//   ③ deliverAcceptanceToPm 通道整体退役：origin=dispatch 提交 → 恒零
+//      【待验收】系统行、零唤醒（验收状态经任务行/泳道呈现）；无周期语境的
+//      路径同样为零（acceptance-routing.test.ts ① 覆盖）
 //
 // 夹具保真度（momo-test-rules）：真实 SQLite + 真实 RouterService /
 // dispatchRegistry / lifecycle-runs 全链；mock 只落在 runner 进程边界
@@ -185,8 +187,8 @@ afterEach(() => {
   __resetDispatchRegistryForTest();
 });
 
-describe('① deliverChainResult 周期语境退役', () => {
-  it('open 周期：周期链 settle 后 forcedExit 零回执行零唤醒', async () => {
+describe('① persistChainReceipt 周期链兜底（Task 3 留痕回归锁）', () => {
+  it('open 周期：周期链 settle 后 forcedExit 落一条回执行、零唤醒（不被 take 标记静默丢弃）', async () => {
     const CYCLE_CHAIN = 'T-rt-cycle';
     const { svc, pm } = mkRouter();
     const roundStartedAt = Date.now();
@@ -196,28 +198,30 @@ describe('① deliverChainResult 周期语境退役', () => {
     expect(anchorBody()).toMatchObject({ cycleNo: 1, status: 'open', taskIds: [CYCLE_CHAIN] });
     await settleCompleted(svc, CYCLE_CHAIN, '周期链结论');
 
-    // forcedExit 补投（A8 窗口内链已 settle → 进投递循环）
+    // forcedExit 补投（A8 窗口内链已 settle → takeNextDeliverable 取走并标 delivered）
     svc.onPmIdle('inst-pm', true, roundStartedAt);
 
-    // 周期链被退役门跳过——零唤醒、零回执行
-    await new Promise((r) => setTimeout(r, 120));
+    // 周期链恒落行（原退役门在此把 take 标记后的快照静默丢弃——结果零留痕）：
+    // 恰一条 system 回执行 + 零唤醒
     const receipts = systemReceiptRows();
-    expect(receipts).toHaveLength(0);
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]!.taskId).toBe(CYCLE_CHAIN);
+    expect(receipts[0]!.body).toContain('周期链结论');
     expect(pm.executeTask).not.toHaveBeenCalled();
-    // 周期链任务照常两段式第一段（退役只动投递面，不动生命周期状态机）
+    // 周期链任务照常两段式第一段（落行面退役不动生命周期状态机）
     expect(getTask(CYCLE_CHAIN)?.status).toBe('submitted');
   });
 });
 
-describe('② followup 轮豁免（恒投递语义保留）', () => {
-  it('open 周期内 followup 轮 settle → 回执照常投递（裁决闭环的结果回传通道）', async () => {
+describe('② followup 轮恒落行（裁决闭环的结果回传通道）', () => {
+  it('open 周期内 followup 轮 settle → 回执照常落行（不唤醒）', async () => {
     const CHAIN = 'T-rt-followup';
     const { svc, pm } = mkRouter();
 
     await seedDispatch(svc, CHAIN);
     await settleCompleted(svc, CHAIN, '首轮结论');
     // 首轮同步消费（生产 adjudication 形态：PM 同步等待 resolve → 真实 ack
-    // 路径 markConsumed）——排除 B4(ii) 补投通道，聚焦 followup settle 豁免面
+    // 路径 markConsumed）——排除 B4(ii) 补投通道，聚焦 followup settle 面
     await svc.routeEvent(
       mkEvent(TASK_REPLY_ACK_EVENT_TYPE, { task_id: CHAIN }, 'agent-inst-pm'),
       'owner',
@@ -229,31 +233,29 @@ describe('② followup 轮豁免（恒投递语义保留）', () => {
     await seedDispatch(svc, CHAIN, { followupRound: true });
     await settleCompleted(svc, CHAIN, '追问结论');
 
-    // followup 轮豁免退役门：恰一次唤醒 + 恰一条回执行
-    await vi.waitFor(() => expect(pm.executeTask).toHaveBeenCalledTimes(1));
-    const wakeBody = String((pm.executeTask.mock.calls[0]?.[0] as TaskConfig).body);
-    expect(wakeBody).toContain('追问结论');
+    // followup 恒落行：恰一条回执行（不唤醒）
     const receipts = systemReceiptRows();
     expect(receipts).toHaveLength(1);
     expect(receipts[0]!.taskId).toBe(CHAIN);
     expect(receipts[0]!.body).toContain('追问结论');
-    // 前提自证：周期 open 且链在锚点集（豁免不是门没生效）
+    expect(pm.executeTask).not.toHaveBeenCalled();
+    // 前提自证：周期 open 且链在锚点集（周期语境成立——恒落行不是门没生效）
     expect(anchorBody()).toMatchObject({ status: 'open' });
     expect(anchorBody().taskIds).toContain(CHAIN);
   });
 });
 
-describe('③ deliverAcceptanceToPm 周期语境退役', () => {
-  it('open 周期内 origin=dispatch 提交 → 零【待验收】系统行零唤醒；验收经聚合轮', async () => {
+describe('③ deliverAcceptanceToPm 通道整体退役', () => {
+  it('open 周期内 origin=dispatch 提交 → 零【待验收】系统行零唤醒；验收状态经任务行呈现', async () => {
     const CHAIN = 'T-rt-acceptance';
     const { svc, pm } = mkRouter();
 
     await seedDispatch(svc, CHAIN);
     await submitRun(CHAIN, { summary: '周期内交付' });
 
-    // 状态机照常（submitted——聚合轮裁决面不动）
+    // 状态机照常（submitted——验收权归队长，泳道 waiting_leader 呈现）
     expect(getTask(CHAIN)?.status).toBe('submitted');
-    // 投递面退役：sink 已装配（mkRouter 生产形状）但零系统行零唤醒
+    // 通道退役：sink 已装配（mkRouter 生产形状）但恒零系统行零唤醒
     await new Promise((r) => setTimeout(r, 120));
     expect(systemReceiptRows()).toHaveLength(0);
     expect(pm.executeTask).not.toHaveBeenCalled();

@@ -581,11 +581,10 @@ describe('B3 三级中断级联：abortTurn / stopAll / cancelChain', () => {
     expect(subChildAborts.some((a) => a.streamSessionId === 'ss-sub-a')).toBe(true);
     expect(dispatchRegistry.get('t-a')?.status).toBe('cancelled');
 
-    // PM forcedExit 空闲边沿：老链在补投窗口外不被唤醒 + cancelled 链迟到回执幂等忽略
+    // PM forcedExit 空闲边沿：老链在补投窗口外不被落行 + cancelled 链迟到回执幂等忽略
     routerSvc!.onPmIdle('inst-pm', true, Date.now());
     expect(dispatchRegistry.settle('t-a', 'completed', '迟到回执')).toBeUndefined();
     expect(dispatchRegistry.get('t-a')?.status).toBe('cancelled');
-    routerSvc!.tryDeliver('inst-pm');
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(routeChatSpy).not.toHaveBeenCalled();
   }, 10_000);

@@ -906,20 +906,17 @@ export class RouterService {
     const pmStreamSessionId =
       typeof content.tool_stream_session_id === 'string' ? content.tool_stream_session_id : undefined;
     // B4(ii)（R3 复审修正）：链复用会重置 done 链的回执字段——复用前若上一轮
-    // 终态从未投递，取快照入 pendingDeliveries 队列，经 tryDeliver 的 busy 门
-    // 与串行化循环消费（PM 派发时必然在回合中，直接投递会造成并发顶层流）
-    // C4 退役门适配：followup 重派触发的补投是 PM 显式追问的应答通道（与
-    // settle 噪音不同）——快照副本标记 isFollowupRound，deliverChainResult
-    // 的周期语境退役门据此豁免（快照是 copy，改动不污染注册表活句柄）
+    // 终态从未落行，取快照入 pendingDeliveries 队列，经 persistUndeliveredReceipts
+    // 的 busy 门与串行化循环消费（PM 派发时通常在回合中，落行留待 idle 边沿；
+    // PM 空闲则即时落行入链历史）
     const priorUndelivered = dispatchRegistry.requeueUndelivered(taskId);
     if (priorUndelivered) {
-      if (content.followup_round === true) priorUndelivered.isFollowupRound = true;
-      logger.info('routeDispatch 链复用前补投上一轮未投递回执', { taskId });
+      logger.info('routeDispatch 链复用前补落上一轮未落行回执', { taskId });
       const q = this.pendingDeliveries.get(priorUndelivered.pmAssignmentId);
       if (q) q.push(priorUndelivered);
       else
         this.pendingDeliveries.set(priorUndelivered.pmAssignmentId, [priorUndelivered]);
-      this.tryDeliver(priorUndelivered.pmAssignmentId);
+      this.persistUndeliveredReceipts(priorUndelivered.pmAssignmentId);
     }
     const registered = dispatchRegistry.register({
       taskId,
@@ -1443,9 +1440,9 @@ export class RouterService {
     this.maybePushLaneStatus(taskId);
     if (status === 'needs_input') {
       // P2 裁决路由：立即直投（预检裁定③——裁决是阻塞性事件，不等 PM 空闲
-      // 边沿；裁决通知不是回执，tryDeliver 串行循环「一回合一条」语义不受
-      // 影响）。链不进 done——takeDeliverable 通道天然不接手；无 adjudication
-      // 结构（旧格式 requestHuman 用户卡）无 PM 唤醒语义，不投递
+      // 边沿；裁决通知不是回执，persistUndeliveredReceipts 串行循环「一回合
+      // 一条」语义不受影响）。链不进 done——takeDeliverable 通道天然不接手；
+      // 无 adjudication 结构（旧格式 requestHuman 用户卡）无落行语义，不投递
       const adjudication = parseAdjudicationBody(body);
       if (handle && adjudication) {
         void this.deliverAdjudicationToPm(handle, adjudication).catch((err: unknown) =>
@@ -1458,7 +1455,7 @@ export class RouterService {
       return;
     }
     if (handle && (handle.isFollowupRound || handle.awaitWake)) {
-      this.tryDeliver(handle.pmAssignmentId);
+      this.persistUndeliveredReceipts(handle.pmAssignmentId);
     }
   }
 
@@ -1569,116 +1566,86 @@ export class RouterService {
   }
 
   /**
-   * 投递自动送达结果（PM 空闲时机）。
-   *
-   * B6（质量 review 2026-09-24）：per-runner 串行投递——逐条 takeNextDeliverable
-   * + await deliverChainResult + 每条前重查 busy。deliverChainResult 会完整 await
-   * routeUserChat（含 executeTask 的 activeTasks.set），因此下一条投递时 PM 已
-   * 占线 → 本批中断，余下链留给下一个 onIdle 边沿（连续投递自然级联，一回合
-   * 一条）——消除同会话并发 PM 回合与 session-lane 互相覆盖。
-   * delivering 守卫防 onPmIdle 与 applyRegistryReply 的同步重入。
-   */
-  private readonly delivering = new Set<string>();
-
-  /**
-   * B4(ii)（R3 复审修正）：链复用前补投的暂存队列（pmAssignmentId → 待投递快照）。
-   * 旧实现直接 deliverChainResult——但 routeDispatch 时 PM 必然在回合中（其
-   * dispatch 事件刚到达），直接投递绕过 busy 门与 delivering 守卫，会在 PM
-   * 回合中并发拉起第二条顶层流（恰是 B6 要消除的形态）。改经本队列由
-   * tryDeliver 的串行化循环消费——busy 时挂起，idle 边沿逐条投递。
+   * B4(ii)（R3 复审修正）：链复用前补落的暂存队列（pmAssignmentId → 待落行快照）。
+   * 快照不经 takeNextDeliverable（requeueUndelivered 已标 delivered），由
+   * persistUndeliveredReceipts 的串行化循环按序消费——busy 时挂起，idle 边沿
+   * （或 PM 空闲的即时调用）逐条落行。
    */
   private readonly pendingDeliveries = new Map<string, DispatchChainHandle[]>();
 
-  tryDeliver(pmAssignmentId: string): void {
-    if (this.delivering.has(pmAssignmentId)) return;
-    this.delivering.add(pmAssignmentId);
-    void (async () => {
-      try {
-        for (;;) {
-          // runner 缺失不阻断（routeUserChat 的 ensureRunner 可自动拉起）；
-          // busy 才中断——余下链留给下一个 idle 边沿
-          const runner = this.opts.runners.get(pmAssignmentId);
-          if (runner?.busy) break;
-          // R3：复用前补投的暂存队列优先于注册表（快照不经 takeNextDeliverable）
-          const queue = this.pendingDeliveries.get(pmAssignmentId);
-          const h =
-            queue && queue.length > 0
-              ? queue.shift()!
-              : dispatchRegistry.takeNextDeliverable(pmAssignmentId);
-          if (queue && queue.length === 0) this.pendingDeliveries.delete(pmAssignmentId);
-          if (!h) break;
-          await this.deliverChainResult(h).catch((err: unknown) =>
-            logger.error('dispatch 回执自动送达失败', {
-              taskId: h.taskId,
-              error: err instanceof Error ? err.message : String(err),
-            }),
-          );
-        }
-      } finally {
-        this.delivering.delete(pmAssignmentId);
-      }
-    })();
+  /**
+   * 未消费回执落行（PM 空闲时机，P1 runtime：链事件不唤醒队长新回合）。
+   *
+   * B6（质量 review 2026-09-24）串行循环保留：逐条 takeNextDeliverable +
+   * persistChainReceipt。原实现必须异步串行（deliverChainResult 完整 await
+   * routeUserChat，第一条投递后 PM 占线 → 本批中断）——唤醒通道退役后
+   * persistChainReceipt 全同步（SQLite 落库 + renderer 推送，无 await），
+   * 循环在单次调用内同步跑完，`delivering` 重入守卫随之退役（同步代码无
+   * 交错点）；busy 门保留（PM 回合中落行推迟至 idle 边沿，语义同前）。
+   * `delivered` 标记语义不变：取走即标（防重复落行）。
+   */
+  persistUndeliveredReceipts(pmAssignmentId: string): void {
+    for (;;) {
+      // busy 才中断——余下链留给下一个 idle 边沿
+      const runner = this.opts.runners.get(pmAssignmentId);
+      if (runner?.busy) break;
+      // R3：复用前补落的暂存队列优先于注册表（快照不经 takeNextDeliverable）
+      const queue = this.pendingDeliveries.get(pmAssignmentId);
+      const h =
+        queue && queue.length > 0
+          ? queue.shift()!
+          : dispatchRegistry.takeNextDeliverable(pmAssignmentId);
+      if (queue && queue.length === 0) this.pendingDeliveries.delete(pmAssignmentId);
+      if (!h) break;
+      this.persistChainReceipt(h);
+    }
   }
 
   /**
-   * 自动送达一条链终态（v2.9 核心）：
-   * 1. 落库 dispatch-result 消息行（sender='system'（spec §5.2：系统生成行，
-   *    非 owner/agent 身份）+ taskId=链 ID——行因此进链历史，后续 followup 的
-   *    rebuildSubConversation 天然聚合本轮结果；
-   *    streamSessionId 单点生成，与唤醒流共用 = routeUserChat 的输入流）
-   * 2. routeUserChat(systemKickoff) 唤醒 PM 新回合——PM 上下文重建时该行
-   *    即用户轮输入，结果全文随历史进入推理
+   * 落行一条链终态回执（v2.9 核心，P1 runtime 收口）：
+   * 落库 dispatch-result 消息行（sender='system'（spec §5.2：系统生成行，
+   * 非 owner/agent 身份）+ taskId=链 ID——行因此进链历史，后续 followup 的
+   * rebuildSubConversation 天然聚合本轮结果）并随落库推送 renderer。
+   * 唤醒通道已退役：不再 routeUserChat(systemKickoff)——链事件不触发队长
+   * 新回合（一个周期 = 队长一个回合），未消费的回执只作为链内系统行存在。
    *
-   * C4 Task 1（spec §9 退役清单）：周期语境退役门——open 周期且链在锚点集
-   * （周期链）→ settle 结果已走 tool_result 回注（C1）+ 守卫聚合（C2），
-   * 独立投递的系统行与 systemKickoff 是冗余噪音，跳过（warn 留痕）。三类
-   * 链不命中门，照常投递：
-   *   - followup 轮（isFollowupRound）：v2.9 异步追问无 tool_result 回注通道，
-   *     回执投递是队长获知追问答案的唯一路径（恒投递语义保留——裁决闭环
-   *     request_adjudication → 拍板 followup → 结果回传依赖它）
-   *   - 周期已闭合 / 无周期语境：聚合轮之外的迟到回执仍需送达
-   * hasReceiptRow 查重位于门之后——周期语境跳过投递即不触发查重。
+   * C4 Task 1 的周期语境退役门随唤醒一并退役：原门拦截的「open 周期 +
+   * 链在锚点集」场景下，settle 结果曾依赖 tool_result 回注 + 守卫聚合消费；
+   * take 语义先标记 delivered 再进本方法，若仍跳过落行，forcedExit 补投窗口
+   * （PM 无公平机会 gather）的周期链会被 take 标记后静默丢弃（Task 3 留痕：
+   * orchestration-e2e 场景 4 注释在案）——现在恒落行，行在即不丢。
+   *
+   * A9 查重保留（spec §6.3 终极兜底）：同链已有 system 回执行 → 跳过
+   * （不落行不推送——防上游状态机缺陷重复污染会话）。
+   * 落库失败只 warn 不抛（错误路径专项用例锁定）：行缺由日志留痕，
+   * 不再存在「唤醒兜底」可丢失结果正文——行长即送达。
    */
-  private async deliverChainResult(h: DispatchChainHandle): Promise<void> {
-    const cycleProbe = hasOpenCycle(h.sessionId);
-    if (
-      !h.isFollowupRound &&
-      cycleProbe.open &&
-      cycleProbe.cycleNo !== undefined &&
-      cycleTaskIds(h.sessionId, cycleProbe.cycleNo).includes(h.taskId)
-    ) {
-      logger.warn('周期语境：链在锚点集，回执经聚合轮，跳过独立投递', {
-        taskId: h.taskId,
-        sessionId: h.sessionId,
-        cycleNo: cycleProbe.cycleNo,
-      });
-      return;
-    }
-    if (hasReceiptRow(h.sessionId, h.taskId)) {
-      // followup 轮正常路径（终审 M-2）：上一轮回执行已在库，后续轮自动送达让位
-      // 于 followup 投递——info 级即可，非疑似缺陷
-      logger.info('dispatch 回执查重命中——跳过投递（followup 轮正常路径）', { taskId: h.taskId });
-      return;
-    }
-    const streamSessionId = randomUUID();
-    // 标题行（2026-11-04 事故 A 面）：用户停止是独立事实——不显示「失败」，
-    // 更不携带心跳超时语义（超时文案只可能来自 sweepDead 注入的 body）。
-    // kind 细分：runtime 停止「被用户停止」/ 任务级取消/暂停「已被用户取消/已被用户暂停」
-    const stopText =
-      h.userStopKind === 'task-cancelled'
-        ? '已被用户取消'
-        : h.userStopKind === 'task-paused'
-          ? '已被用户暂停'
-          : '被用户停止';
-    const statusText = h.userStopped ? stopText : h.outcome === 'failed' ? '失败' : '完成';
-    // B3：taskId 经净化插值（防伪造消息结构注入 PM 上下文）
-    const chainIdText = safeTaskIdText(h.taskId);
-    const body =
-      `【dispatch 回执自动送达】任务链 ${chainIdText}（第 ${h.round} 轮）已${statusText}` +
-      `${honestReceiptCount(h.taskId, h.toolCallsUsed)}。\n` +
-      `--- 回执正文 ---\n${h.body ?? ''}\n--- 回执结束 ---\n` +
-      '如需就该结果继续追问，使用 dispatch_followup(taskId)；本通知已持久化到会话历史。';
+  private persistChainReceipt(h: DispatchChainHandle): void {
     try {
+      if (hasReceiptRow(h.sessionId, h.taskId)) {
+        // followup 轮正常路径（终审 M-2）：上一轮回执行已在库，后续轮自动送达让位
+        // 于 followup 落行——info 级即可，非疑似缺陷
+        logger.info('dispatch 回执查重命中——跳过落行（followup 轮正常路径）', { taskId: h.taskId });
+        return;
+      }
+      const streamSessionId = randomUUID();
+      // 标题行（2026-11-04 事故 A 面）：用户停止是独立事实——不显示「失败」，
+      // 更不携带心跳超时语义（超时文案只可能来自 sweepDead 注入的 body）。
+      // kind 细分：runtime 停止「被用户停止」/ 任务级取消/暂停「已被用户取消/已被用户暂停」
+      const stopText =
+        h.userStopKind === 'task-cancelled'
+          ? '已被用户取消'
+          : h.userStopKind === 'task-paused'
+            ? '已被用户暂停'
+            : '被用户停止';
+      const statusText = h.userStopped ? stopText : h.outcome === 'failed' ? '失败' : '完成';
+      // B3：taskId 经净化插值（防伪造消息结构注入 PM 上下文）
+      const chainIdText = safeTaskIdText(h.taskId);
+      const body =
+        `【dispatch 回执自动送达】任务链 ${chainIdText}（第 ${h.round} 轮）已${statusText}` +
+        `${honestReceiptCount(h.taskId, h.toolCallsUsed)}。\n` +
+        `--- 回执正文 ---\n${h.body ?? ''}\n--- 回执结束 ---\n` +
+        '如需就该结果继续追问，使用 dispatch_followup(taskId)；本通知已持久化到会话历史。';
       const row = insertMessage({
         sessionId: h.sessionId,
         sender: 'system', // spec §5.2：系统生成行——PM 重建时经 sender-role 映射仍为 user 轮
@@ -1687,36 +1654,32 @@ export class RouterService {
         taskId: h.taskId,
         streamSessionId,
       });
-      // spec §5.6：本行 streamSessionId 与唤醒流共享 = 回合标识（input 行 + output 行同属一回合），
-      // 契约：同 ssi 至多一条 system 行 + 一条 agent 流行，getLatest 恒返 agent 行（Task A4 锁）。
+      // 链内系统行：streamSessionId 独立生成（唤醒流已退役，不再与回合共享回合标识）
       pushSessionMessage(row); // spec §6.4：实时可见——回执行随落库推送 renderer
     } catch (err) {
-      // 行落库失败不阻断唤醒（会话历史少一行，但 PM 本轮仍能拿到结果正文）
-      logger.warn('dispatch 回执注入行落库失败（继续唤醒）', {
+      // 落库失败只 warn 不抛：不唤醒新回合的语义下「行在即送达」，行缺由日志
+      // 留痕（错误路径专项用例锁定）
+      logger.warn('dispatch 回执行落库失败（不唤醒新回合，行缺由日志留痕）', {
         taskId: h.taskId,
         error: err instanceof Error ? err.message : String(err),
       });
     }
-    await this.routeUserChat({
-      sessionId: h.sessionId,
-      assignmentId: h.pmAssignmentId,
-      body,
-      streamSessionId,
-      systemKickoff: true,
-    });
   }
 
   /**
    * 裁决通知直投队长 PM（P2 裁决路由，spec 2026-11-22-dispatch-scheduling-p2 §5.3）：
-   * 与 deliverChainResult 同款两段（insertMessage 系统行 + routeUserChat
-   * systemKickoff 唤醒），差异点：
+   * 与 persistChainReceipt 同款落行（insertMessage 系统行 + pushSessionMessage
+   * 推送），差异点：
    *   - 链不进 done（registry needs_input 语义：in_flight + outcome='needs_input'），
    *     重复 needs_input 回执被 settle 幂等挡在 applyRegistryReply——本方法无查重
    *     面也不需要（hasReceiptRow 命中任意 system+task 行，复用会让后续轮次的
-   *     回执投递被误判查重跳过）
+   *     回执落行被误判查重跳过）
    *   - 立即直投（预检裁定③）：裁决是阻塞性事件，不等 PM 空闲边沿
-   *   - 正文含 prompt 与 options 摘要——PM 重建上下文时即持完整裁决材料，
-   *     拍板后经 dispatch_followup(taskId) 下达决定（链复位由 register 接管）
+   *   - 正文含 prompt 与 options 摘要——落行即持完整裁决材料，队长下一回合
+   *     重建上下文时可见，拍板后经 dispatch_followup(taskId) 下达决定（链复位
+   *     由 register 接管）
+   * P1 runtime：唤醒通道退役——兜底分支不再 routeUserChat(systemKickoff)，
+   * 【需裁决】行只作为链内系统行存在。
    */
   private async deliverAdjudicationToPm(
     h: DispatchChainHandle,
@@ -1748,11 +1711,12 @@ export class RouterService {
         });
         return;
       }
-      logger.info('裁决注入通道已关（流不在场），回落 systemKickoff 唤醒', {
+      logger.info('裁决注入通道已关（流不在场），回落落【需裁决】行（不唤醒）', {
         taskId: h.taskId,
       });
     }
-    // 兜底分支保留（spec §5.3）：PM 无在途轮（流已结束 / 无定位键）→ 既有两段
+    // 兜底分支保留（spec §5.3）：PM 无在途轮（流已结束 / 无定位键）→ 落
+    // 【需裁决】系统行并推送；唤醒已退役（P1：链事件不触发队长新回合）
     const streamSessionId = randomUUID();
     try {
       const row = insertMessage({
@@ -1763,107 +1727,40 @@ export class RouterService {
         taskId: h.taskId,
         streamSessionId,
       });
-      // 同 deliverChainResult 契约：本行 streamSessionId 与唤醒流共享 = 回合标识
+      // 同 persistChainReceipt 契约：链内系统行（streamSessionId 独立生成，
+      // 不再与唤醒流共享回合标识）
       pushSessionMessage(row); // spec §6.4：随落库实时推送 renderer
     } catch (err) {
-      // 行落库失败不阻断唤醒（会话历史少一行，但 PM 本轮仍能拿到裁决正文）
-      logger.warn('裁决通知注入行落库失败（继续唤醒）', {
+      // 行落库失败只 warn 不抛（不唤醒语义下「行在即送达」，行缺由日志留痕）
+      logger.warn('裁决通知行落库失败（不唤醒新回合）', {
         taskId: h.taskId,
         error: err instanceof Error ? err.message : String(err),
       });
     }
-    await this.routeUserChat({
-      sessionId: h.sessionId,
-      assignmentId: h.pmAssignmentId,
-      body,
-      streamSessionId,
-      systemKickoff: true,
-    });
   }
 
   /**
-   * 待验收通知直投队长 PM（P2 验收归属，spec 2026-11-22-dispatch-scheduling §5.4）：
-   * origin='dispatch' 的 submitRun 不建用户验收卡，改经本方法唤醒队长裁决——
-   * 与 deliverAdjudicationToPm 同款两段（insertMessage 系统行 + routeUserChat
-   * systemKickoff 唤醒），差异点：
-   *   - 消息源是 lifecycle-runs.submitRun 的 dispatch-acceptance 事件（子进程
-   *     工具路径经 agent-runner 回放 / 主进程账本路径直发），不依赖链是否在途
-   *   - 链句柄优先定位队长（settle 后 done 句柄仍在保留窗内）；缺席（重启 /
-   *     容量驱逐）回退任务行：creatorUserId 'agent:' 前缀 = PM 簿记约定，
-   *     execution/source 会话即队长会话——两源都落空才 warn 放弃（Task 5
-   *     悬挂扫描兜底）
-   *   - 正文含 summary / files 摘要与 accept_task / reject_task 指引；本行
-   *     落库后 hasReceiptRow 查重命中——同链后续轮的回执自动送达让位于本
-   *     通知（信息面覆盖：PM 已持交付摘要与验收动作）
-   *   - 消费入口：模块级 setDispatchAcceptanceSink（router-bootstrap 装配）
+   * 待验收通知直投队长 PM（P2 验收归属，spec 2026-11-22-dispatch-scheduling §5.4）。
+   * P1 runtime（2026-11-24 单回合响应）：唤醒通道整体退役——origin='dispatch'
+   * 的 submitRun 不再落【待验收】系统行、不再 systemKickoff 唤醒队长（验收
+   * 状态经任务行 / 泳道 waiting_leader 呈现，队长的下一回合由用户输入驱动）。
+   * 方法保留为 sink 的消费端（router-bootstrap 装配不动，留给 P4 一并清理
+   * sink 链），只留 info 日志作为事件到达的审计痕迹。
+   * 消费入口：模块级 setDispatchAcceptanceSink（router-bootstrap 装配）。
    */
   async deliverAcceptanceToPm(e: DispatchAcceptanceEvent): Promise<void> {
-    const chain = dispatchRegistry.get(e.taskId);
-    const task = getTask(e.taskId);
-    // B3：taskId 经净化插值（防伪造消息结构注入 PM 上下文）
-    const chainIdText = safeTaskIdText(e.taskId);
-    const sessionId = chain?.sessionId ?? task?.executionSessionId ?? task?.sourceSessionId;
-    const pmAssignmentId =
-      chain?.pmAssignmentId ??
-      (task?.creatorUserId.startsWith('agent:') ? task.creatorUserId.slice('agent:'.length) : undefined);
-    if (!sessionId || !pmAssignmentId) {
-      logger.warn('待验收通知无法定位队长（链句柄与任务行均落空），放弃投递', {
-        taskId: e.taskId,
-      });
-      return;
-    }
-    // C4 Task 1（spec §9 退役清单）：open 周期内验收经聚合轮——队长回合终局
-    // 守卫（C2）拦截未验收链并驱动聚合裁决，独立【待验收】系统行 +
-    // systemKickoff 唤醒是冗余噪音，跳过（warn 留痕）；周期已闭合 / 无周期
-    // 语境（迟到提交 / 重启后补投）→ 原路径原样。
-    if (hasOpenCycle(sessionId).open) {
-      logger.warn('周期语境：验收经聚合轮，跳过独立投递', { taskId: e.taskId, sessionId });
-      return;
-    }
-    const streamSessionId = randomUUID();
-    const roundText = e.runNo > 1 ? `第 ${e.runNo} 轮交付` : '交付验收';
-    const filesText = e.files.length > 0 ? `--- 交付文件 ---\n${e.files.join('\n')}\n` : '';
-    const body =
-      `【待验收】任务链 ${chainIdText}（${roundText}）\n` +
-      `--- 交付说明 ---\n${e.summary}\n` +
-      `${filesText}--- 结束 ---\n` +
-      `子 agent 已提交等待验收。请队长裁决：通过用 accept_task(${chainIdText})；` +
-      `打回用 reject_task(${chainIdText}, reason)（打回后可 dispatch_followup 续派返工）。`;
-    try {
-      const row = insertMessage({
-        sessionId,
-        sender: 'system', // spec §5.2：系统生成行——PM 重建时经 sender-role 映射仍为 user 轮
-        eventType: 'm.room.message',
-        body,
-        taskId: e.taskId,
-        streamSessionId,
-      });
-      // 同 deliverChainResult 契约：本行 streamSessionId 与唤醒流共享 = 回合标识
-      pushSessionMessage(row); // spec §6.4：随落库实时推送 renderer
-    } catch (err) {
-      // 行落库失败不阻断唤醒（会话历史少一行，但 PM 本轮仍能拿到交付摘要）
-      logger.warn('待验收通知注入行落库失败（继续唤醒）', {
-        taskId: e.taskId,
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-    await this.routeUserChat({
-      sessionId,
-      assignmentId: pmAssignmentId,
-      body,
-      streamSessionId,
-      systemKickoff: true,
+    logger.info('待验收通知通道已退役（P1 回执不唤醒）：验收状态经任务行/泳道呈现', {
+      taskId: e.taskId,
     });
   }
 
   /**
    * PM 空闲入口（AgentRunner.onIdle → notifyRunnerIdle → 本方法）：
-   * 空闲快照（在途链置 awaitWake）+ 投递已就绪结果。连续投递自然级联——
-   * 每次唤醒回合结束再次触发本方法，直至无待投递。
+   * 空闲快照（在途链置 awaitWake）+ 落行已就绪回执（不唤醒——P1 runtime）。
    * B4(i)（质量 review）：forcedExit = 回合被强制截断（预算耗尽 / 中断 /
-   * 错误 / 子进程崩溃）——此时 PM 没有公平机会 gather，已翻转未投递的链
-   * 一并置 awaitWake 补投；正常收尾（stop）维持 gather 契约不补投。
-   * A8（spec §6.2）：roundStartedAt 随 forcedExit 补投透传——补投窗口收紧
+   * 错误 / 子进程崩溃）——此时 PM 没有公平机会 gather，已翻转未落行的链
+   * 一并置 awaitWake 补落；正常收尾（stop）维持 gather 契约不补落。
+   * A8（spec §6.2）：roundStartedAt 随 forcedExit 补落透传——补落窗口收紧
    * 到本回合内 settle 的链（ack 丢失兜底，不放大为陈年链重复轰炸）。
    */
   onPmIdle(assignmentId: string, forcedExit = false, roundStartedAt = 0): void {
@@ -1871,7 +1768,7 @@ export class RouterService {
       assignmentId,
       forcedExit ? { deliverSettledUndelivered: true, roundStartedAt } : undefined,
     );
-    this.tryDeliver(assignmentId);
+    this.persistUndeliveredReceipts(assignmentId);
   }
 
   /**
@@ -1882,7 +1779,7 @@ export class RouterService {
    * - 回执计数读真：审计 tool_calls + 账本 journal_entries（W2 助手，故障降级 0）
    * - 账本投影不重复落：stopAgentRuntime 的 pauseRunningTasksForAgent 已把任务行
    *   转 paused（K7-1 保留恢复价值），此处不覆盖
-   * - 后半段与 sweepOnce 同构：notifyTaskReply 解除 PM 同步等待 + 投递判定
+   * - 后半段与 sweepOnce 同构：notifyTaskReply 解除 PM 同步等待 + 落行判定
    */
   settleChainsOnAgentStop(instanceId: string): void {
     for (const taskId of dispatchRegistry.inFlightTaskIdsBySubAgent(instanceId)) {
@@ -1906,7 +1803,7 @@ export class RouterService {
           }),
         );
       if (handle.isFollowupRound || handle.awaitWake) {
-        this.tryDeliver(handle.pmAssignmentId);
+        this.persistUndeliveredReceipts(handle.pmAssignmentId);
       }
     }
   }
@@ -1921,7 +1818,7 @@ export class RouterService {
    * - 任务行投影不重复落：调用方（cancelTask / task:transition paused 分支）的
    *   transition 已把行转 cancelled/paused（权威），此处不覆盖
    * - 后半段与 settleChainsOnAgentStop 同构：notifyTaskReply 解除 PM 同步等待 +
-   *   投递判定；幂等：非在途（已由 agent 停止/清扫落终态）→ no-op 不双投
+   *   落行判定；幂等：非在途（已由 agent 停止/清扫落终态）→ no-op 不双落
    */
   settleChainForTaskUserAction(taskId: string, action: TaskUserAction): void {
     const chain = dispatchRegistry.get(taskId);
@@ -1955,14 +1852,14 @@ export class RouterService {
         }),
       );
     if (handle.isFollowupRound || handle.awaitWake) {
-      this.tryDeliver(handle.pmAssignmentId);
+      this.persistUndeliveredReceipts(handle.pmAssignmentId);
     }
   }
 
   /**
    * 心跳死亡清扫（周期 = HEARTBEAT_INTERVAL_MS）：判死链已由 sweepDead 在
    * 注册表内 settle failed，此处走终态统一后半段——转发 PM（同步等待立即
-   * reject，替代盲等 9 分钟）+ 投递判定。
+   * reject，替代盲等 9 分钟）+ 落行判定（不唤醒——P1 runtime）。
    * B6（质量 review）：notifyTaskReply 补 .catch——主进程不残留 unhandled
    * rejection 崩溃面（child.send 通道异常时的 reject 路径）。
    */
@@ -1983,7 +1880,7 @@ export class RouterService {
           }),
         );
       if (handle.isFollowupRound || handle.awaitWake) {
-        this.tryDeliver(handle.pmAssignmentId);
+        this.persistUndeliveredReceipts(handle.pmAssignmentId);
       }
     }
   }

@@ -14,16 +14,17 @@
 //   ③ 信封经真实 internal-event-bridge（process.send 桩 → handleChildMessage →
 //      RouterService.routeEvent）→ routeTaskReply：链 in_flight+outcome='needs_input'
 //      （不进 done）+ run#1/task waiting_human + **human_requests 零行**（队长不是
-//      human）+ PM 会话落【需裁决】系统行 + 队长 systemKickoff 唤醒；
-//      迟到 task-end 的 runner 自动提交被 run 状态机非法边（waiting_human →
-//      submitted）拦下——等人态原样保留
+//      human）+ PM 会话落【需裁决】系统行（不唤醒——P1 runtime：链事件不触发
+//      队长新回合）；迟到 task-end 的 runner 自动提交被 run 状态机非法边
+//      （waiting_human → submitted）拦下——等人态原样保留
 //   ④ 队长拍板：dispatch followup(taskId) 带裁决指令（同桥真实 routeDispatch）→
 //      run#1 cancelled('followup 重派复位') + run#2 产生 + 链回 in_flight（round=2，
 //      outcome 清零）+ 子 agent 原 runtime 常驻复用（releaseResident → acquire 不
 //      再 spawn——P1 §4.1 常驻在裁决等待期生效的端到端证据）
 //   ⑤ 子 agent run#2 交付（task_reply completed → ledgerSettleDispatch → submitRun）
-//      → run#2 submitted + **全程零用户验收卡**（human_requests 仍零行）+ PM 收
-//      【待验收】；run#2 迟到 task-end 是同 run 重复钩子（submitted 幂等闸）
+//      → run#2 submitted + **全程零用户验收卡**（human_requests 仍零行）+ 回执
+//      落行【dispatch 回执自动送达】（不唤醒——待验收通知通道已退役）；
+//      run#2 迟到 task-end 是同 run 重复钩子（submitted 幂等闸）
 //   ⑥ 队长 accept_task（真实 TaskTools.execute，ctx 无 taskId——验收权限闸放行）
 //      → run#2 accepted + 任务 completed（两段式验收闭环）
 //
@@ -85,7 +86,10 @@ import {
   insertSession,
   addSessionMember,
 } from '../../src/main/storage/sessions/repo';
-import { listMessagesBySession } from '../../src/main/storage/messages/repo';
+import {
+  listMessagesBySession,
+  hasReceiptRow,
+} from '../../src/main/storage/messages/repo';
 import { getTask } from '../../src/main/storage/tasks/repo';
 import { getActiveRun, listRuns } from '../../src/main/storage/tasks/runs-repo';
 import { listByTask } from '../../src/main/storage/tasks/human-requests-repo';
@@ -514,21 +518,8 @@ describe('裁决协议端到端回归锁（spec 2026-11-22-dispatch-scheduling P
     expect(adjRow!.body).toContain(ADJUDICATION.title);
     expect(adjRow!.body).toContain(ADJUDICATION.prompt);
     expect(adjRow!.body).toContain('方案A JWT');
-    // 队长被唤醒（systemKickoff → PM runner executeTask → PM child 收 task-config）
-    await vi.waitFor(
-      () =>
-        expect(
-          sentTaskConfigs(pmRig.sent).some((c) => String(c.body).includes('【需裁决】')),
-        ).toBe(true),
-      { timeout: 2000 },
-    );
-    const pmWake1 = sentTaskConfigs(pmRig.sent).find((c) =>
-      String(c.body).includes('【需裁决】'),
-    )!;
-    expect(pmWake1.executionSessionId).toBe(sessId);
-    expect(String(pmWake1.body)).toContain(ADJUDICATION.title);
-    expect(String(pmWake1.body)).toContain(CHAIN);
-    expect(String(pmWake1.body)).toContain('dispatch_followup');
+    // 队长不被唤醒（P1 runtime：链事件不触发新回合）——PM child 零 task-config
+    expect(sentTaskConfigs(pmRig.sent)).toHaveLength(0);
     // 常驻（P1 §4.1）：task-end 收尾经 hasWaitingDispatchWork 判定转 standby——
     // 未 kill、入常驻表（冷启动 spawn ×1 + 池预热补充 ×1，备机零派活）
     for (const rig of subRigs) expect(rig.child.kill).not.toHaveBeenCalled();
@@ -586,22 +577,18 @@ describe('裁决协议端到端回归锁（spec 2026-11-22-dispatch-scheduling P
     expect(getTask(CHAIN)!.status).toBe('submitted');
     // 全程零用户卡：验收权归队长，不建 acceptance 用户卡（§5.4）
     expect(listByTask(CHAIN)).toHaveLength(0);
-    // PM 收到【待验收】（systemKickoff + 系统行，summary/验收指引齐备）
-    await vi.waitFor(
-      () =>
-        expect(
-          sentTaskConfigs(pmRig.sent).some((c) => String(c.body).includes('【待验收】')),
-        ).toBe(true),
-      { timeout: 2000 },
-    );
-    const pmWake2 = sentTaskConfigs(pmRig.sent).find((c) =>
-      String(c.body).includes('【待验收】'),
-    )!;
-    expect(pmWake2.executionSessionId).toBe(sessId);
-    expect(String(pmWake2.body)).toContain('方案B');
-    expect(String(pmWake2.body)).toContain('accept_task');
-    expect(String(pmWake2.body)).toContain('reject_task');
-    expect(findSystemRow(CHAIN, '【待验收】')).toBeDefined();
+    // PM 不再收【待验收】（通道退役，零唤醒——链事件不触发队长新回合）
+    expect(findSystemRow(CHAIN, '【待验收】')).toBeUndefined();
+    expect(sentTaskConfigs(pmRig.sent)).toHaveLength(0);
+    // A9 查重语义（保留）：③ 落的【需裁决】系统行（parent NULL + 同 taskId）
+    // 占据查重面 → run#2 followup 回执行被查重跳过——同链裁决材料已在库，
+    // 不重复污染会话（旧代码同语义：deliverChainResult 亦被此查重拦下）
+    expect(hasReceiptRow(sessId, CHAIN)).toBe(true);
+    expect(
+      listMessagesBySession(sessId).some(
+        (r) => r.taskId === CHAIN && r.body.includes('【dispatch 回执自动送达】'),
+      ),
+    ).toBe(false);
     // run#2 迟到 task-end 是同 run 重复钩子（submitted 幂等闸——不重试 submitRun）
     expect(listRuns(CHAIN)).toHaveLength(2);
     expect(getActiveRun(CHAIN)!.status).toBe('submitted');

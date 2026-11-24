@@ -31,11 +31,9 @@
 //   4. forcedExit 补投幂等（spec 2026-10-13 §11.2-10 L2 场景）：
 //      链 A 同步消费（executeDispatch resolve → 真 task_reply_ack 路径 →
 //      registry.markConsumed）；链 B 后台终态（bg 派发 + 子终态直达桥 settle，
-//      PM 已 idle 无消费零 ack）。2026-11-24 起 DispatchContent.bg 已删——
-//      bg 链不再豁免周期锚点（进锚点集），settle 与周期开窗期的 forcedExit
-//      均被退役门拦截零投递；周期闭合（endCycle）后 forcedExit 恰一条
-//      sender='system' 回执行 + 恰一次唤醒（退役门「周期已闭合：迟到回执
-//      仍需送达」豁免路径）；重复 forcedExit 零增量。
+//      PM 已 idle 无消费零 ack）。P1 runtime（2026-11-24）：回执不唤醒——
+//      周期闭合（endCycle）后 forcedExit 落恰一条 sender='system' 回执行、
+//      零 PM 唤醒（PM child 零 task-config）；重复 forcedExit 零增量。
 //
 // fixture 保真度（momo-test-rules 铁律 5「mock 收窄」）：
 //   - 真实 SQLite（tmp + AP_USER_DATA_DIR + runMigrations + seed ws /
@@ -354,8 +352,8 @@ describe('followup 端到端（dispatch 派发 → 回复落库 → followup 续
 
     // ── N-1 修复后语义：二轮是 followup 轮——executeFollowup 异步不注册
     //    pendingReplies、无 ack 消费路径（spec §6.1 ack 仅同步消费 / gather
-    //    收割）→ settle 即恒投递（v2.9 语义），回执行落库进链历史。投递在
-    //    异步 tryDeliver 循环——三轮 followup 前先等回执行可见，否则重建
+    //    收割）→ settle 即恒落行（P1 runtime），回执行落库进链历史。落行在
+    //    异步桥消费链内——三轮 followup 前先等回执行可见，否则重建
     //    前缀存在缺回执行 user 轮的竞态 ──
     await vi.waitFor(() => {
       const receipts = listMessagesBySession(sessChatId).filter(
@@ -366,7 +364,7 @@ describe('followup 端到端（dispatch 派发 → 回复落库 → followup 续
     });
 
     // ── 再 followup：重建器读到两轮完整链（assistant → user → assistant）+
-    //    二轮回执行（sender=system 映射 user 轮——deliverChainResult 设计：
+    //    二轮回执行（sender=system 映射 user 轮——persistChainReceipt 设计：
     //    回执行进链历史，后续 followup 重建天然聚合本轮结果） ──
     const ack3 = executeFollowup(CHAIN, '再问一句', cfg, sessChatId, 'ss-pm-r3', 'ss-r3');
     expect(ack3).toContain('追问已送达');
@@ -476,14 +474,13 @@ describe('bg → gather(any, 短超时) pending → 迟到 reply → 二次 gath
 // 后台终态链恰一次送达；重复 forcedExit 零增量
 // ══════════════════════════════════════════════════════════════════════════
 
-describe('forcedExit 补投幂等：同步消费链零重投零唤醒，周期闭合后迟到终态链恰一次送达', () => {
-  it('链 A 同步消费（真 ack 路径）→ forcedExit 后零回执行零唤醒；链 B 进锚点集（新语义）→ 周期闭合后 forcedExit 恰一条 system 回执行 + 恰一次唤醒；重复 forcedExit 无增量', async () => {
+describe('forcedExit 补投幂等：同步消费链零重投零唤醒，周期闭合后迟到终态链恰一次落行', () => {
+  it('链 A 同步消费（真 ack 路径）→ forcedExit 后零回执行零唤醒；链 B 进锚点集（新语义）→ 周期闭合后 forcedExit 恰一条 system 回执行零唤醒；重复 forcedExit 无增量', async () => {
     const cfg = makeConfig();
     const roundStartedAt = Date.now();
 
-    // 本场景私有路由服务：sub + PM 双真实 runner——PM runner 在位使投递循环
-    // 完整走 routeUserChat(systemKickoff) → executeTask（唤醒即 PM 收到
-    // kickoff task-config，与生产「唤醒 PM 新回合」同构）
+    // 本场景私有路由服务：sub + PM 双真实 runner——PM child 的 task-config
+    // 捕获在 P1 runtime 下是零唤醒探针（链事件不触发 PM kickoff，恰零条）
     const pmKickoffs: CapturedTaskConfig[] = [];
     const mkPmChild = (): ChildProcess => ({
       pid: 4303,
@@ -561,8 +558,9 @@ describe('forcedExit 补投幂等：同步消费链零重投零唤醒，周期�
 
     // ── 新语义回归锁（2026-11-24，设计 §6.3）：bg 链不再豁免周期锚点——
     //    已进 cycle 1 锚点集（链 A 首派开窗、链 B 追加）。周期链的 forcedExit
-    //    零投递由 cycle-delivery-retirement.test.ts ① 锁定（退役门 + take 语义）；
-    //    本场景继续走「周期闭合 → 迟到回执仍需送达」豁免路径 ──
+    //    恒落行（原退役门把 take 标记后的快照静默丢弃——Task 3 留痕兜底洞）
+    //    由 cycle-delivery-retirement.test.ts ① 锁定；本场景继续走「周期
+    //    闭合 → 迟到回执仍落行」路径 ──
     expect(hasOpenCycle(sessChatId)).toMatchObject({ open: true, cycleNo: 1 });
     expect(cycleTaskIds(sessChatId, 1)).toEqual([chainA, bg.taskId]);
 
@@ -571,20 +569,12 @@ describe('forcedExit 补投幂等：同步消费链零重投零唤醒，周期�
     expect(svc.endCycle(sessChatId, 'user')).toMatchObject({ status: 'closed', cycleNo: 1 });
 
     // ── PM forcedExit（A8：roundStartedAt 窗口内 settle 的链补投）——周期已
-    //    闭合，退役门放行：链 B 迟到回执仍需送达（恰一次唤醒）──
+    //    闭合，链 B 迟到回执落行（恰一条 system 行、零唤醒——P1 runtime）──
     svc.onPmIdle('inst-pm', true, roundStartedAt);
 
-    // 链 B：恰一次唤醒（deliverChainResult → routeUserChat(systemKickoff)）
-    await vi.waitFor(() => expect(wakeSpy).toHaveBeenCalledTimes(1));
-    await vi.waitFor(() => expect(pmKickoffs).toHaveLength(1));
-    expect(wakeSpy.mock.calls[0]![0]).toMatchObject({
-      sessionId: sessChatId,
-      assignmentId: 'inst-pm',
-      systemKickoff: true,
-    });
-    expect(wakeSpy.mock.calls[0]![0].body).toContain(bg.taskId);
-    expect(pmKickoffs[0]?.executionSessionId).toBe(sessChatId);
-    expect(String(pmKickoffs[0]?.body)).toContain('后台结论B');
+    // 链 B：零唤醒（链事件不触发 PM 新回合——PM child 零 task-config）
+    expect(wakeSpy).toHaveBeenCalledTimes(0);
+    expect(pmKickoffs).toHaveLength(0);
 
     // 链 B：恰一条 sender='system' 回执行（hasReceiptRow 生产查重口径 + 计数）
     expect(hasReceiptRow(sessChatId, bg.taskId)).toBe(true);
@@ -623,11 +613,11 @@ describe('forcedExit 补投幂等：同步消费链零重投零唤醒，周期�
     // 链 A 终态保持已消费：forcedExit 补投窗口未命中它（delivered 挡板）
     expect(dispatchRegistry.get(chainA)).toMatchObject({ status: 'done', delivered: true, awaitWake: false });
 
-    // ── 重复 forcedExit：零增量（take 语义已标 delivered + PM 占线双层挡板）──
+    // ── 重复 forcedExit：零增量（take 语义已标 delivered 挡板）──
     svc.onPmIdle('inst-pm', true, roundStartedAt);
     await new Promise((resolve) => setTimeout(resolve, 120));
-    expect(wakeSpy).toHaveBeenCalledTimes(1);
-    expect(pmKickoffs).toHaveLength(1);
+    expect(wakeSpy).toHaveBeenCalledTimes(0);
+    expect(pmKickoffs).toHaveLength(0);
     expect(
       getDb()
         .prepare(

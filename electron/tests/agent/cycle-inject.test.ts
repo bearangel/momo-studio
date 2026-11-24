@@ -690,49 +690,52 @@ describe('②⑤⑥b 主进程侧：裁决 steer 注入 / 回落 / 收割（Rout
     expect(listByTask('T-adj-inject')).toHaveLength(0);
   });
 
-  it('⑤ 裁决注入失败（steer 通道关）→ 回落既有兜底：系统行落库 + systemKickoff 唤醒', async () => {
+  it('⑤ 裁决注入失败（steer 通道关）→ 回落兜底落【需裁决】行（不唤醒）', async () => {
     const { svc, pmExec, pmSteerFn } = mkRouter(false);
     await seedDispatch(svc, 'T-adj-fallback', { pmStream: 'ss-pm-dead' });
 
     await reply(svc, 'T-adj-fallback', 'needs_input', ADJUDICATION_BODY);
-    await vi.waitFor(() => expect(pmExec).toHaveBeenCalledTimes(1));
 
-    // steer 尝试过但通道关（false）→ fallback 两段齐发
+    // steer 尝试过但通道关（false）→ 兜底落行（不唤醒）
     expect(pmSteerFn).toHaveBeenCalledTimes(1);
     const row = listMessagesBySession(sessChatId).find(
       (r) => r.sender === 'system' && r.body.includes('【需裁决】'),
     );
     expect(row).toBeDefined();
     expect(row?.taskId).toBe('T-adj-fallback');
-    const wake = pmExec.mock.calls[0]?.[0] as TaskConfig;
-    expect(wake.body).toContain('【需裁决】');
-    expect(wake.executionSessionId).toBe(sessChatId);
+    expect(row?.body).toContain(ADJUDICATION.title);
+    expect(pmExec).not.toHaveBeenCalled(); // 不唤醒
   });
 
-  it('⑤ 链无 pmStream 定位键（旧消息残链）→ 直接走既有 systemKickoff 兜底，零回归', async () => {
+  it('⑤ 链无 pmStream 定位键（旧消息残链）→ 直接走兜底落行（不唤醒），零回归', async () => {
     const { svc, pmExec, pmSteerFn } = mkRouter(true);
     await seedDispatch(svc, 'T-adj-nostream'); // 无 tool_stream_session_id
 
     await reply(svc, 'T-adj-nostream', 'needs_input', ADJUDICATION_BODY);
-    await vi.waitFor(() => expect(pmExec).toHaveBeenCalledTimes(1));
     expect(pmSteerFn).not.toHaveBeenCalled(); // 无定位键不尝试 steer——与 P2 行为一致
+    expect(pmExec).not.toHaveBeenCalled(); // 不唤醒
+    const row = listMessagesBySession(sessChatId).find(
+      (r) => r.sender === 'system' && r.body.includes('【需裁决】'),
+    );
+    expect(row).toBeDefined();
+    expect(row?.taskId).toBe('T-adj-nostream');
   });
 
-  it('⑥b-续 主进程收割：注入中断的链 settle done 未投递 → 下一轮重派时 B4(ii) 补投回执', async () => {
+  it('⑥b-续 主进程收割：注入中断的链 settle done 未落行 → 下一轮重派时 B4(ii) 补落回执行', async () => {
     const { svc, pmExec } = mkRouter(true);
     await seedDispatch(svc, 'T-race-harvest', { pmStream: 'ss-pm-hv' });
     // 模拟注入先到（runtime 侧消费为 injected）→ 随后真实回执到达：主进程照常 settle
     await reply(svc, 'T-race-harvest', 'completed', '迟到结果全文');
     expect(dispatchRegistry.get('T-race-harvest')?.status).toBe('done');
 
-    // 队长下一轮工具重派（followup）→ requeueUndelivered → 回执自动送达唤醒
+    // 队长下一轮工具重派（followup）→ requeueUndelivered → 回执补落入链历史（不唤醒）
     await seedDispatch(svc, 'T-race-harvest', { followupRound: true, pmStream: 'ss-pm-hv' });
-    await vi.waitFor(() => {
-      const calls = pmExec.mock.calls as unknown as Array<[TaskConfig]>;
-      const wake = calls.at(-1)?.[0];
-      expect(wake?.body).toContain('回执自动送达');
-      expect(wake?.body).toContain('迟到结果全文');
-    });
+    const rows = listMessagesBySession(sessChatId).filter(
+      (r) => r.taskId === 'T-race-harvest' && r.body.includes('回执自动送达'),
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.body).toContain('迟到结果全文');
+    expect(pmExec).not.toHaveBeenCalled();
   });
 });
 
