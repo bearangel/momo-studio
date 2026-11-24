@@ -15,9 +15,15 @@
 //      wait_chains 恢复等待（不重派）→ settle 回注 → 守卫拦截 → accept ×2 →
 //      natural 闭合（全程同一回合）
 //   ③ 升级闭合（§6.3 三次拦截上限 + 问题包）——队长 4 次试图收尾：3 次拦截
-//      期间队长 request_human 登记问题包（周期 open → 卡带 cycleRef 锚点引用）→
-//      第 4 次守卫放行为升级闭合 → guard 变体汇总卡 + 全链 escalated 登记 +
+//      期间队长 request_human 登记问题包（周期 open → 卡带 cycleRef 锚点引用；
+//      会话级请求按会话活动任务自动绑定链——P1 Task 9 守卫接通后该链经
+//      复审登记 source='leader'，其余无问题包链走 guard 兜底登记）→ 第 4 次
+//      守卫放行为升级闭合 → guard 变体汇总卡 + 全链 escalated 登记 +
 //      问题包引用（questionBundleRef = 锚点 rowid）；任务行保持 submitted
+//   ⑤ 队长代问放行（P1 Task 9 守卫接通「队长主动升级」）——队长
+//      request_human(relatedTaskId) 绑链代问用户 → 守卫复审承认该问题包
+//      （判为已表态，登记 source='leader'）→ allow 自然闭合 → normal 汇总卡
+//      上该链 verdict 如实标 escalated + questionBundleRef；任务行保持 submitted
 //   ④ 恢复聚合闭合（§5.2 / C1 ④ 的 C2 收口）——挂起期 kill 队长 → 重启对账
 //      （P1 机器收口在途链）→ 用户消息唤醒回落派发 → 队长重派新链（锚点追加 +
 //      周期语境经 cycle-context 重建）→ 守卫拦截列出跨重启的已完链 → 队长
@@ -972,7 +978,18 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     expect(qPayload.cycleRef).toEqual({ cycleNo: 1, anchorRowId: anchorRowId() });
     expect(qPayload.contextNote).toContain('周期 #1 收尾');
 
-    // 全链 escalated 登记（升级闭合强制登记——周期视角合法终态）+ 任务行保持 submitted
+    // 全链 escalated 登记（升级闭合强制登记——周期视角合法终态）+ 任务行保持 submitted。
+    // P1 Task 9 守卫接通后的登记面分两族：会话级 request_human 按会话活动任务
+    // 自动绑定链（requestHumanFromAgent 既有语义——同毫秒派发时 reduce 取
+    // 首条，绑定链以 human_requests.task_id 真实落行为准，不猜排序）——守卫
+    // 复审承认并登记 source='leader'；其余无队长问题包的链走升级闭合的
+    // source='guard' 登记路径（守卫拦截计数满的前置登记）
+    const questionRow = getDb()
+      .prepare(`SELECT task_id FROM human_requests WHERE session_id = ? AND kind = 'question'`)
+      .get(sessId) as { task_id: string | null };
+    expect(questionRow?.task_id).toBeTruthy();
+    const leaderChain = questionRow.task_id!;
+    expect(chainIds).toContain(leaderChain);
     for (const id of chainIds) {
       expect(isChainEscalated(id)).toBe(true);
       expect(getTask(id)!.status).toBe('submitted');
@@ -995,13 +1012,122 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     expect(summary.variant).toBe('guard');
     expect(summary.verdicts.map((v) => v.taskId).sort()).toEqual([...chainIds].sort());
     expect(summary.verdicts.every((v) => v.outcome === 'escalated')).toBe(true);
-    expect(summary.verdicts.every((v) => v.note.includes('升级人工'))).toBe(true);
+    const noteByTask = new Map(summary.verdicts.map((v) => [v.taskId, v.note] as const));
+    expect(noteByTask.get(leaderChain)).toContain('队长已代问用户');
+    for (const id of chainIds.filter((id) => id !== leaderChain)) {
+      expect(noteByTask.get(id)).toContain('升级人工');
+    }
     expect(summary.conclusion).toContain('升级闭合');
     expect(summary.questionBundleRef).toBe(anchorRowId());
 
     // 锚点 closed + 守卫计数重置
     expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'closed' });
     expect(guardInterceptCount(sessId, 1)).toBe(0);
+  });
+
+  it('⑤ 队长代问：request_human(relatedTaskId) 后守卫放行 → natural 闭合 → 该链 verdict escalated + questionBundleRef', async () => {
+    installLlm([
+      [
+        {
+          type: 'tool_use',
+          toolCall: { id: 'c-ui', name: 'dispatch:ui', arguments: { task: '实现UI模块' } },
+        },
+        { type: 'done', finishReason: 'tool_use' },
+      ],
+      textRound('已交付，收尾'), // 守卫第 1 次拦截（submitted 未决）
+      // 队长代问（P2 §5.3 + P1 Task 9）：request_human 绑 relatedTaskId（周期
+      // open → 卡带 cycleRef 锚点引用；绑链 runId 恒不绑）。链 id 从守卫指令
+      // 解析（acceptFromGuardRound 同款——生产队长的信息源是拦截指令逐链
+      // 列出的真实 taskId，跨模块 ID 契约；不依赖测试闭包时序）
+      (msgs) => {
+        const ids = guardSubmittedIds(msgs);
+        if (ids.length === 0) {
+          return textRound('（守卫指令未见待验收链——兜底终文）');
+        }
+        return [
+          {
+            type: 'tool_use',
+            toolCall: {
+              id: 'c-rh',
+              name: 'request_human',
+              arguments: {
+                kind: 'question',
+                title: '验收口径需拍板',
+                prompt: '按原口径验收吗？',
+                relatedTaskId: ids[0],
+                contextNote: '交付口径存疑',
+              },
+            },
+          } as StreamDelta,
+          { type: 'done', finishReason: 'tool_use' } as StreamDelta,
+        ];
+      },
+      // 守卫复审：队长问题包在案（hasOpenLeaderQuestion 周期号一致 + 待答复）
+      // → 判为已表态并登记 source='leader' → allow → natural 闭合
+      textRound('已代问用户，等待答复后收尾'),
+    ]);
+    const rigs = mkCycleRigs();
+    svc = rigs.svc;
+    setBridgeRouter(svc);
+
+    await svc.routeUserChat({
+      sessionId: sessId,
+      assignmentId: 'inst-pm',
+      body: '实现并汇报',
+      streamSessionId: 'ss-pm-close5',
+    });
+
+    await settleUntil(() => dispatchContents().length >= 1, 'dispatch 事件发出');
+    const chainId = dispatchContents()[0]!.task_id as string;
+    await settleUntil(() => dispatchRegistry.get(chainId)?.status === 'done', '链 settle');
+    await settleUntil(
+      () =>
+        childUpstream.some(
+          (c) => c.type === 'end' && c.streamSessionId === 'ss-pm-close5' && c.finishReason === 'stop',
+        ),
+      '队长回合 end(stop)（守卫放行）',
+    );
+
+    // 守卫时间线：intercept → allow（代问登记 leader 问题包——非升级闭合路径）
+    expect(guardDecisions(rigs.pmRigs)).toEqual(['intercept', 'allow']);
+
+    // 问题包卡：绑链 task_id + payload.cycleRef 锚点引用（队长代问经真实
+    // request_human 工具落 human_requests）
+    const questionRows = getDb()
+      .prepare(`SELECT task_id, payload_json FROM human_requests WHERE session_id = ? AND kind = 'question'`)
+      .all(sessId) as Array<{ task_id: string | null; payload_json: string | null }>;
+    expect(questionRows).toHaveLength(1);
+    expect(questionRows[0]!.task_id).toBe(chainId);
+    const qPayload = JSON.parse(questionRows[0]!.payload_json ?? '{}') as {
+      cycleRef?: { cycleNo: number; anchorRowId: number };
+    };
+    expect(qPayload.cycleRef).toEqual({ cycleNo: 1, anchorRowId: anchorRowId() });
+
+    // 守卫登记面：source='leader'、周期号一致（周期视角合法终态 waiting_user）
+    const escalation = listCycleEscalations(sessId, 1).find((e) => e.taskId === chainId);
+    expect(escalation).toMatchObject({ source: 'leader', cycleNo: 1 });
+
+    // 周期自然闭合（natural——守卫通过而非升级闭合）：锚点 closed + 计数重置
+    expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'closed' });
+    expect(guardInterceptCount(sessId, 1)).toBe(0);
+
+    // 汇总卡：normal 变体 + 该链 verdict escalated（队长登记的问题包）+
+    // questionBundleRef 指锚点（问题卡对账键）
+    const sys = systemRows();
+    expect(sys).toHaveLength(2); // 锚点 1 + 汇总卡 1
+    const summary = JSON.parse(sys.find((r) => r.eventType === 'cycle_summary')!.body) as {
+      variant: string;
+      verdicts: Array<{ taskId: string; outcome: string; note: string }>;
+      questionBundleRef?: number;
+    };
+    expect(summary.variant).toBe('normal');
+    expect(summary.verdicts).toEqual([
+      expect.objectContaining({ taskId: chainId, outcome: 'escalated' }),
+    ]);
+    expect(summary.questionBundleRef).toBe(anchorRowId());
+
+    // 任务行保持 submitted（验收结论归用户答复后处理——守卫只认问题包登记）
+    expect(getTask(chainId)!.status).toBe('submitted');
   });
 
   it('④ 恢复：挂起期 kill 队长 → 重启对账 → 唤醒重派 → 守卫列出跨重启已完链 → accept 聚合 → natural 闭合', async () => {

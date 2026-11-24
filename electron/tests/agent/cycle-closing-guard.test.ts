@@ -63,9 +63,12 @@ import {
   guardInterceptCount,
   isChainEscalated,
   listCycleEscalations,
+  listUndecidedCycleChains,
+  buildGuardInstruction,
   registerCycleEscalation,
   __resetCycleGuardForTest,
 } from '../../src/main/agent/cycle-guard';
+import { insertHumanRequest, tryAnswer } from '../../src/main/storage/tasks/human-requests-repo';
 import { hasOpenCycle } from '../../src/main/agent/cycle-state';
 import { cycleGuardScope, __resetCycleStateForTest } from '../../src/main/agent/dispatch-wait';
 import { __resetCycleTimersForTest } from '../../src/main/agent/cycle-lifecycle';
@@ -455,14 +458,15 @@ describe('① 拦截 → 续跑 accept → 二次闭合通过（runChatLoop 级�
 
     const calls = pmChatCalls();
     expect(calls.length).toBe(4);
-    // 续跑轮上下文：守卫指令为裸指令行（非 [用户中途补充] 包装）且含未决链清单
+    // 续跑轮上下文：守卫指令为裸指令行（非 [用户中途补充] 包装）且含未决链
+    // 清单（P1 Task 9 起按处置方式分组——submitted 链归「已提交待验收」组）
     const contRound = calls[2]!;
     const guardRow = contRound.find(
       (m) => m.role === 'user' && m.content.includes('【回合结束守卫】'),
     );
     expect(guardRow).toBeDefined();
     expect(guardRow!.content).toContain(chainId);
-    expect(guardRow!.content).toContain('请逐链 accept_task / reject_task');
+    expect(guardRow!.content).toContain('已提交待验收（accept_task / reject_task）');
     expect(guardRow!.content).not.toContain('[用户中途补充]');
     // accept 生效：任务 completed
     expect(getTask(chainId)?.status).toBe('completed');
@@ -645,5 +649,140 @@ describe('⑤ 错误路径守卫（runTaskChatLoop 级）', () => {
       childUpstream.some((c) => c.type === 'task-end' && c.streamSessionId === 'ss-err-round'),
     ).toBe(true);
     expect(exitSpy).toHaveBeenCalledWith(1);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// ⑦ 队长主动升级接通（P1 Task 9）：守卫承认队长登记的问题包 + 拦截指令分组
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('⑦ 队长主动升级：守卫承认队长代问的问题包 + 拦截指令按处置方式分组', () => {
+  /** 真实锚点行 rowid（生产 payloadJson.cycleRef 的对账键——按真实形状构造） */
+  function anchorRowId(): number {
+    const row = getDb()
+      .prepare(
+        `SELECT rowid AS rid FROM messages
+         WHERE session_id = ? AND sender = 'system' AND event_type = 'cycle_anchor' LIMIT 1`,
+      )
+      .get(sessChatId) as { rid: number } | undefined;
+    if (!row) throw new Error('锚点行不存在');
+    return row.rid;
+  }
+
+  /** 种一条队长代问的 human_requests 行（周期号 / kind / payload 按用例变化；
+   *  已答复路径不在此翻状态——用真实 tryAnswer 原子门闩，见对应用例） */
+  function seedLeaderQuestion(overrides: {
+    cycleNo?: number;
+    kind?: 'question' | 'manual_action' | 'tool_gate';
+    payloadJson?: string | null;
+  } = {}): { id: string } {
+    return insertHumanRequest({
+      sessionId: sessChatId,
+      kind: overrides.kind ?? 'question',
+      title: '验收口径',
+      prompt: '按原口径验收吗？',
+      taskId: 'T-leader-q',
+      payloadJson:
+        overrides.payloadJson !== undefined
+          ? overrides.payloadJson
+          : JSON.stringify({ cycleRef: { cycleNo: overrides.cycleNo ?? 1, anchorRowId: anchorRowId() } }),
+    });
+  }
+
+  it('队长已就该链向用户提问（绑链 question、周期号一致、待答复）→ 判为已表态并登记问题包（source=leader）', async () => {
+    const pm = mkPmRunner();
+    mkSvc(pm);
+    seedChain('T-leader-q', 'ss-leader-q');
+    await settleUntil(() => dispatchRegistry.get('T-leader-q')?.status === 'in_flight', '链注册');
+    seedLeaderQuestion();
+
+    expect(listUndecidedCycleChains(sessChatId, 1)).toEqual([]);
+    expect(listCycleEscalations(sessChatId, 1)[0]).toMatchObject({
+      taskId: 'T-leader-q',
+      cycleNo: 1,
+      sessionId: sessChatId,
+      source: 'leader',
+      note: '队长已代问用户，等待答复',
+    });
+  });
+
+  it('提问属于别的周期：不算已表态（链仍未决，不登记）', async () => {
+    const pm = mkPmRunner();
+    mkSvc(pm);
+    seedChain('T-leader-q', 'ss-leader-q');
+    await settleUntil(() => dispatchRegistry.get('T-leader-q')?.status === 'in_flight', '链注册');
+    seedLeaderQuestion({ cycleNo: 2 });
+
+    expect(listUndecidedCycleChains(sessChatId, 1)).toEqual([
+      { taskId: 'T-leader-q', state: 'in_flight' },
+    ]);
+    expect(listCycleEscalations(sessChatId, 1)).toHaveLength(0);
+  });
+
+  it('提问已经答复：不算已表态（链仍未决）', async () => {
+    const pm = mkPmRunner();
+    mkSvc(pm);
+    seedChain('T-leader-q', 'ss-leader-q');
+    await settleUntil(() => dispatchRegistry.get('T-leader-q')?.status === 'in_flight', '链注册');
+    const row = seedLeaderQuestion();
+    expect(tryAnswer(row.id, JSON.stringify({ answer: '按原口径' }), 'node-1')).toEqual({ ok: true });
+
+    expect(listUndecidedCycleChains(sessChatId, 1)).toEqual([
+      { taskId: 'T-leader-q', state: 'in_flight' },
+    ]);
+    expect(listCycleEscalations(sessChatId, 1)).toHaveLength(0);
+  });
+
+  it('kind 非 question（manual_action / tool_gate）：不算已表态', async () => {
+    const pm = mkPmRunner();
+    mkSvc(pm);
+    seedChain('T-leader-q', 'ss-leader-q');
+    await settleUntil(() => dispatchRegistry.get('T-leader-q')?.status === 'in_flight', '链注册');
+    seedLeaderQuestion({ kind: 'manual_action' });
+    seedLeaderQuestion({ kind: 'tool_gate' });
+
+    expect(listUndecidedCycleChains(sessChatId, 1)).toEqual([
+      { taskId: 'T-leader-q', state: 'in_flight' },
+    ]);
+    expect(listCycleEscalations(sessChatId, 1)).toHaveLength(0);
+  });
+
+  it('payloadJson 损坏或缺席：不抛、不算已表态（错误路径专项）', async () => {
+    const pm = mkPmRunner();
+    mkSvc(pm);
+    seedChain('T-leader-q', 'ss-leader-q');
+    await settleUntil(() => dispatchRegistry.get('T-leader-q')?.status === 'in_flight', '链注册');
+    seedLeaderQuestion({ payloadJson: 'not-json{' });
+    seedLeaderQuestion({ payloadJson: null });
+
+    expect(() => listUndecidedCycleChains(sessChatId, 1)).not.toThrow();
+    expect(listUndecidedCycleChains(sessChatId, 1)).toEqual([
+      { taskId: 'T-leader-q', state: 'in_flight' },
+    ]);
+    expect(listCycleEscalations(sessChatId, 1)).toHaveLength(0);
+  });
+
+  it('拦截指令按处置方式分组：需恢复等待 → 待你裁决 → 已提交待验收（固定顺序，「确认中断」已删）', () => {
+    const text = buildGuardInstruction([
+      { taskId: 'a', state: 'in_flight' },
+      { taskId: 'b', state: 'waiting_leader' },
+      { taskId: 'c', state: 'submitted' },
+      { taskId: 'd', state: 'waiting_user' },
+    ]);
+    expect(text).toContain('需恢复等待');
+    expect(text).toContain('待你裁决');
+    expect(text).toContain('已提交待验收');
+    expect(text.indexOf('需恢复等待')).toBeLessThan(text.indexOf('待你裁决'));
+    expect(text.indexOf('待你裁决')).toBeLessThan(text.indexOf('已提交待验收'));
+    expect(text).not.toContain('确认中断');
+    // 链不丢：waiting_user 归「待你裁决」组（等待人工拍板一族）
+    expect(text.indexOf('d（')).toBeGreaterThan(text.indexOf('待你裁决'));
+    // submitted 组行格式与解析方（roundtrip guardSubmittedIds 正则）兼容
+    expect(text).toContain('- c（已提交待验收）');
+  });
+
+  it('空输入：零链指令如实计数、不抛', () => {
+    const text = buildGuardInstruction([]);
+    expect(text).toContain('以下 0 条链');
   });
 });
