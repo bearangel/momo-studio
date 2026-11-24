@@ -15,7 +15,8 @@
 // 核心断言：
 //   1. 注入面：leader 会话 LLM 首轮可见 2 个静态编排工具（dispatch_followup /
 //      wait_chains）；单成员会话（非 leader 域）零注入
-//   2. 路由透传：dispatch_followup → executeFollowup（v2.9 异步送达确认）
+//   2. 路由透传：dispatch_followup → executeFollowup（P1 runtime 阻塞——第 6 参
+//      subStream 缺省自生成、第 7 参 abort 级联，回复回到同一回合）
 //   3. 白名单同步：带 allowedTools 的 leader 可调编排工具（不被 permission 拒绝）
 //   4. 提示词教学段：退役回归锁由 prompt-hints-dispatch.test.ts 独立锁定
 
@@ -39,7 +40,9 @@ vi.mock('../../src/main/agent/dispatch-wait', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/main/agent/dispatch-wait')>();
   return {
     ...actual,
-    executeFollowup: vi.fn(() => '追问已送达：任务链 T-1 第 2 轮已派发（v2.9 异步——回执将自动送达）'),
+    executeFollowup: vi.fn(
+      async () => '任务链 T-1 第 2 轮回复：返工完成（阻塞到回复——结果回到同一回合）',
+    ),
   };
 });
 
@@ -222,19 +225,20 @@ describe('doExecuteTool 编排工具路由', () => {
     clearExecutorMocks();
   });
 
-  it('dispatch_followup → executeFollowup(taskId, question, config, executionSessionId, pmStreamSessionId) 同步返回送达确认', async () => {
+  it('dispatch_followup → executeFollowup(taskId, question, config, executionSessionId, pmStreamSessionId, undefined, abortSignal) 阻塞到回复返回', async () => {
     const config = makeMainConfig();
+    const ac = new AbortController();
     const out = await doExecuteTool(
       call('dispatch_followup', { taskId: 'T-1', question: '展开结论' }),
-      makeRoutingCtx(),
+      makeRoutingCtx(ac.signal),
       config,
       undefined,
       undefined,
       'ss-pm',
       'sess-exec',
     );
-    // v2.9：异步追问——工具结果即送达确认字符串（无等待、无 body 包装）
-    expect(out).toContain('追问已送达');
+    // P1 runtime：工具结果即回复正文（挂起等待由执行体承担，回到同一回合）
+    expect(out).toContain('第 2 轮回复');
     expect(executeFollowup).toHaveBeenCalledTimes(1);
     expect(vi.mocked(executeFollowup).mock.calls[0]!.slice(0, 5)).toEqual([
       'T-1',
@@ -243,6 +247,10 @@ describe('doExecuteTool 编排工具路由', () => {
       'sess-exec',
       'ss-pm',
     ]);
+    // 第 6 参 subStreamSessionId 缺省 undefined（执行体自生成——每轮新 chip 查找键）；
+    // 第 7 参 abort 信号级联（停止按钮传导进等待，与 dispatch: 同款）
+    expect(vi.mocked(executeFollowup).mock.calls[0]![5]).toBeUndefined();
+    expect(vi.mocked(executeFollowup).mock.calls[0]![6]).toBe(ac.signal);
   });
 
   // === 错误路径（momo-test-rules：错误路径与空输入专项） ===

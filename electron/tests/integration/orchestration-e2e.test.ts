@@ -14,10 +14,12 @@
 //      task-config（子 agent 视角的 TaskConfig wire 形态）
 //      → 手动 seed 子回复（__routeChunkToBufferForTest 生产落库链，模拟
 //      子 agent 流式消息落库）→ handleTaskReply settle dispatch promise
-//      → executeFollowup（真）→ 重建器读到链历史 → 第二次捕获的 TaskConfig
-//      断言：historyPrefix 含首轮内容 + taskId 沿用 + body=question
-//      → 第二轮回复落库 + settle → 再 followup → 重建器读到两轮完整链
-//      （assistant → user → assistant）
+//      → executeFollowup（真，P1 runtime 阻塞——先注册等待后派发）→ 重建器
+//      读到链历史 → 第二次捕获的 TaskConfig 断言：historyPrefix 含首轮内容 +
+//      taskId 沿用 + body=question → 第二轮回复落库 + settle → followup
+//      阻塞到回复返回（回复作为工具结果回到同一回合）→ 再 followup → 重建器
+//      读到两轮完整链（assistant → user → assistant → 回执行 user 轮）→
+//      全程零唤醒（链事件不触发 PM 新回合，routeUserChat 零调用）
 //
 //   2. bg 三连派 → handleTaskReply ×3 → gather all 全中：
 //      executeDispatchBg ×3（真，各自经真派发链路由到子 agent）→
@@ -120,6 +122,12 @@ const capturedConfigs: CapturedTaskConfig[] = [];
 /** beforeEach seed 的会话 id（insertSession 自生成 uuid，测试体经此引用） */
 let sessChatId = '';
 
+/**
+ * beforeEach 装配的共享路由服务（场景 1/2/3 的事件都经它路由；场景 4 自建
+ * 私有 svc 替换）。暴露为模块变量供场景 1 挂「零唤醒」探针（routeUserChat spy）。
+ */
+let sharedRouter: RouterService;
+
 const originalSend = process.send;
 
 function makeConfig(overrides: Partial<RuntimeConfig> = {}): RuntimeConfig {
@@ -216,15 +224,15 @@ async function waitForCapture(n: number): Promise<void> {
 }
 
 /**
- * v2.9 回执双路 settle（集成夹具的诚实双路径）：
- *   1. 直接 handleTaskReply——resolve 本进程内的 pendingReplies（executeDispatch
- *      的 promise 在测试进程里等价于「PM 子进程侧」状态）
- *   2. 经 mock process.send → 真桥 → routeTaskReply——settle 主进程
- *      DispatchRegistry（routeDispatch 对在途链的重复轮拒绝以此为准——
- *      不走此路则下一轮 followup 派发会被误拒）
+ * v2.9 回执双路 settle（集成夹具的诚实双路径；P1 runtime 起按生产序排列）：
+ *   1. 经 mock process.send → 真桥 → routeTaskReply——settle 主进程
+ *      DispatchRegistry。生产序里 applyRegistryReply（settle + followup 轮
+ *      恒落行）先于 notifyTaskReply → 子进程 handleTaskReply，故先走此路
+ *      （否则下一轮 followup 派发会被注册表以在途误拒、回执落行序漂移）
+ *   2. 直接 handleTaskReply——resolve 本进程内的 pendingReplies（测试进程
+ *      即「PM 子进程侧」；resolve 路径发 task_reply_ack → markConsumed）
  */
 function settleBoth(taskId: string, body: string, toolCallsUsed: number): void {
-  handleTaskReply({ task_id: taskId, status: 'completed', body, tool_calls_used: toolCallsUsed });
   process.send?.({
     type: INTERNAL_EVENT_MSG,
     eventType: 'io.momo-studio.task_reply',
@@ -232,6 +240,7 @@ function settleBoth(taskId: string, body: string, toolCallsUsed: number): void {
     sender: 'agent-inst-sub',
     content: { task_id: taskId, status: 'completed', body, tool_calls_used: toolCallsUsed, reply_to: 'inst-pm' },
   });
+  handleTaskReply({ task_id: taskId, status: 'completed', body, tool_calls_used: toolCallsUsed });
 }
 
 beforeEach(() => {
@@ -259,9 +268,8 @@ beforeEach(() => {
     workspaceId: 'ws',
     warmPool: new WarmPool({ spawn: vi.fn().mockResolvedValue(mkSubChild()) }),
   });
-  setBridgeRouter(
-    new RouterService({ runners: new Map([['inst-sub', subRunner]]) }),
-  );
+  sharedRouter = new RouterService({ runners: new Map([['inst-sub', subRunner]]) });
+  setBridgeRouter(sharedRouter);
 
   // ── process.send：内部事件记录 + 转交真实桥（同 task-reply-return-chain 模式） ──
   // 哨兵置位：sendInternalEvent 仅在 MOMO_RUNTIME_CHILD=1 时发送（生产=spawner env；
@@ -304,9 +312,12 @@ afterEach(() => {
 // 场景 1：followup 端到端（dispatch → 回复落库 → settle → followup 续接）
 // ══════════════════════════════════════════════════════════════════════════
 
-describe('followup 端到端（dispatch 派发 → 回复落库 → followup 续接两轮）', () => {
-  it('首轮 dispatch 经真路由链捕获 TaskConfig → seed 回复 → settle → followup：historyPrefix 含首轮 + taskId 沿用 + body=question；二轮后再 followup 重建器读到两轮', async () => {
+describe('followup 端到端（dispatch 派发 → 回复落库 → followup 阻塞续接两轮）', () => {
+  it('首轮 dispatch 经真路由链捕获 TaskConfig → seed 回复 → settle → followup 阻塞到回复：historyPrefix 含首轮 + taskId 沿用 + body=question；二轮后再 followup 重建器读到两轮 + 全程零唤醒', async () => {
     const cfg = makeConfig();
+    // 零唤醒探针（P1 runtime）：链事件不触发队长新回合——三轮派发 + 三次
+    // settle 全程 routeUserChat 零调用（阻塞等待的结果在工具结果内回传）
+    const wakeSpy = vi.spyOn(sharedRouter, 'routeUserChat');
 
     // ── 首轮 dispatch：真 executeDispatch → 真桥 → 真路由 → 子 agent 收到任务 ──
     const p1 = executeDispatch('ui', '首轮任务', cfg, 'ss-r1', 'ss-pm-r1', sessChatId);
@@ -326,14 +337,16 @@ describe('followup 端到端（dispatch 派发 → 回复落库 → followup 续
     // ── 手动 seed 子回复（模拟子 agent 流式消息经生产落库链写入 + task_id 打标） ──
     seedSubRound(CHAIN, 'ss-r1', 'ss-pm-r1', '首轮结论');
 
-    // ── reply settle：双路（child 侧 promise resolve + 主进程 registry settle） ──
+    // ── reply settle：双路（主进程 registry 先行，child 侧 promise resolve 收尾） ──
     settleBoth(CHAIN, '首轮结论', 1);
     await expect(p1).resolves.toEqual({ taskId: CHAIN, status: 'completed', body: '首轮结论', toolCallsUsed: 1 });
 
-    // ── followup：真 executeFollowup（v2.9 异步——立即返回确认）→ 重建器读链 →
-    //    追问行落库 → 沿用链 ID 派发 ──
-    const ack2 = executeFollowup(CHAIN, '把结论展开成表格', cfg, sessChatId, 'ss-pm-r2', 'ss-r2');
-    expect(ack2).toContain('追问已送达');
+    // ── followup 一：P1 runtime 阻塞——先注册等待后派发，回复到达前不返回 ──
+    const p2 = executeFollowup(CHAIN, '把结论展开成表格', cfg, sessChatId, 'ss-pm-r2', 'ss-r2');
+    let settled2 = false;
+    void p2.then(() => { settled2 = true; });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(settled2).toBe(false);
     await waitForCapture(2);
     const cfg2 = capturedConfigs[1]!;
     // 核心断言（brief）：第二次捕获的 TaskConfig——
@@ -346,15 +359,16 @@ describe('followup 端到端（dispatch 派发 → 回复落库 → followup 续
     expect(cfg2.dispatchContext?.task_id).toBe(CHAIN);
     expect(cfg2.dispatchContext?.fromAssignmentId).toBe('inst-pm');
 
-    // ── 二轮回复落库 + 双路 settle ──
+    // ── 二轮回复落库 + 双路 settle → 阻塞等待 resolve（回复回到同一回合） ──
     seedSubRound(CHAIN, 'ss-r2', 'ss-pm-r2', '二轮结论');
     settleBoth(CHAIN, '二轮结论', 2);
+    await expect(p2).resolves.toContain('二轮结论');
 
-    // ── N-1 修复后语义：二轮是 followup 轮——executeFollowup 异步不注册
-    //    pendingReplies、无 ack 消费路径（spec §6.1 ack 仅同步消费 / gather
-    //    收割）→ settle 即恒落行（P1 runtime），回执行落库进链历史。落行在
-    //    异步桥消费链内——三轮 followup 前先等回执行可见，否则重建
-    //    前缀存在缺回执行 user 轮的竞态 ──
+    // ── 二轮回执行（followup 轮恒落行——settle 即落行入链历史，零唤醒）：
+    //    registry settle 先于 PM 侧消费（生产序），未消费回执经
+    //    persistUndeliveredReceipts 落恰一条 sender='system' 回执行。落行在
+    //    桥消费链内——三轮 followup 前先等回执行可见，否则重建前缀缺回执行
+    //    user 轮的竞态 ──
     await vi.waitFor(() => {
       const receipts = listMessagesBySession(sessChatId).filter(
         (r) => r.taskId === CHAIN && r.sender === 'system' && r.parentStreamSessionId === null,
@@ -366,15 +380,14 @@ describe('followup 端到端（dispatch 派发 → 回复落库 → followup 续
     // ── 再 followup：重建器读到两轮完整链（assistant → user → assistant）+
     //    二轮回执行（sender=system 映射 user 轮——persistChainReceipt 设计：
     //    回执行进链历史，后续 followup 重建天然聚合本轮结果） ──
-    const ack3 = executeFollowup(CHAIN, '再问一句', cfg, sessChatId, 'ss-pm-r3', 'ss-r3');
-    expect(ack3).toContain('追问已送达');
+    const p3 = executeFollowup(CHAIN, '再问一句', cfg, sessChatId, 'ss-pm-r3', 'ss-r3');
     await waitForCapture(3);
     const cfg3 = capturedConfigs[2]!;
     expect(cfg3.taskId).toBe(CHAIN);
     expect(cfg3.body).toBe('再问一句');
     // 消费/投递分水岭（A7 + N-1 修复后）：首轮同步内联消费——executeDispatch
     // resolve 经真 task_reply_ack 路径 markConsumed（delivered=true）→ 首轮
-    // 零回执行；二轮 followup 轮无 ack 路径 → settle 恒投递 → 恰一条回执行。
+    // 零回执行；二轮 followup 轮 settle 时未消费 → 恒落行 → 恰一条回执行。
     // （旧期望「零回执行注入」绿在 N-1 bug 上：hasReceiptRow 误命中追问行，
     // 二轮投递被整条吞掉——结果永不送达，与渐进超时文案承诺直接矛盾）
     expect(cfg3.historyPrefix).toEqual([
@@ -392,8 +405,14 @@ describe('followup 端到端（dispatch 派发 → 回复落库 → followup 续
     expect(prefixText).toContain('二轮结论');
     expect(prefixText).toContain('【dispatch 回执自动送达】');
 
-    // 末轮收尾：清除追问在途标记（下一轮 followup 可用）
-    handleTaskReply({ task_id: CHAIN, status: 'completed', body: '三轮结论', tool_calls_used: 0 });
+    // ── 三轮收尾：回复落库 + settle → 阻塞等待 resolve（回复回到同一回合） ──
+    seedSubRound(CHAIN, 'ss-r3', 'ss-pm-r3', '三轮结论');
+    settleBoth(CHAIN, '三轮结论', 0);
+    await expect(p3).resolves.toContain('三轮结论');
+
+    // 全程零唤醒（P1 runtime）：三轮派发 + 三次 settle + 回执行落行，
+    // routeUserChat 零调用——followup 的结果经工具结果回传，不另起 PM 回合
+    expect(wakeSpy).toHaveBeenCalledTimes(0);
   });
 });
 

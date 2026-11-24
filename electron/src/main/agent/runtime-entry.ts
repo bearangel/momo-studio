@@ -2851,9 +2851,19 @@ export async function doExecuteTool(
   if (name === 'dispatch_followup') {
     const taskId = argToString(call.arguments.taskId, 'taskId');
     const question = argToString(call.arguments.question, 'question');
-    // v2.9：异步追问——executeFollowup 同步返回送达确认（不再阻塞等待）；
-    // 终态回执由主进程 DispatchRegistry 落消息行 + routeUserChat 注入唤醒送达
-    return executeFollowup(taskId, question, config, executionSessionId, pmStreamSessionId);
+    // P1 runtime（设计 §6.6）：追问阻塞化——挂起到回复返回，回复经
+    // replyToToolResult 映射后回到同一回合。第 6 参 subStreamSessionId 缺省
+    // undefined（执行体自生成——每轮新 chip 查找键）；第 7 参 abort 级联
+    // ctx.abortSignal（停止按钮立即生效，与 dispatch: 同款）。
+    return executeFollowup(
+      taskId,
+      question,
+      config,
+      executionSessionId,
+      pmStreamSessionId,
+      undefined,
+      ctx.abortSignal,
+    );
   }
   // C2 Task 1（C1 终审 Important-1）：wait_chains——对既有链恢复等待（注入
   // 中断后的纯确认场景原语）。实参 taskIds 数组校验；执行体复用

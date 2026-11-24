@@ -27,6 +27,12 @@
 // 本就 resolve 它）；决策轮期间已 settle 的链走子进程侧回执缓存立即返回
 // （bgHandles 语义参照——迟到收割/B4(ii) 主进程补投的回合内替代路径，
 // 零独立唤醒消息）。
+//
+// P1 runtime（2026-11-24 单回合响应 §6.6）：executeFollowup 阻塞化——追问
+// 先注册 waitForTaskReply 等待、后发送派发事件（与 executeDispatch 相同的
+// 防竞态纪律），挂起到回复返回；回复经 replyToToolResult 作为工具结果回到
+// 同一回合。v2.9 的 inFlightFollowups 独立在途集退役——在途判定改由
+// pendingReplies 的存在性承载。
 
 import {
   buildDispatchMessage,
@@ -602,15 +608,6 @@ const bgHandles = new Map<string, BgHandle>();
 /** gather 等待者：taskId → 等待翻转的回调集合（spec §4.2 实现裁定——独立于 pendingReplies 键空间，taskId 语义已被 bgHandles 占有） */
 const gatherWaiters = new Map<string, Set<(h: BgHandle) => void>>();
 
-/**
- * v2.9 事件驱动 dispatch：异步追问在途集（executeFollowup 派发前加入，
- * task_reply 到达时 handleTaskReply 清除）。followup 不再注册 pendingReplies，
- * 本集承担两职：同批并行重复追问的同步拒绝 + 跨轮在途的可见性。
- * 进程级生命周期与 pendingReplies / bgHandles 一致（runtime 子进程退出即失效；
- * 跨轮在途由主进程 DispatchRegistry 兜底拒绝）。
- */
-const inFlightFollowups = new Set<string>();
-
 /** 查询某后台任务的句柄（dispatch_status / dispatch_gather / UI 消费；幂等读不删句柄——settled 超过 BG_SETTLED_CAP 被驱逐后返回 undefined） */
 export function getBgHandle(taskId: string): BgHandle | undefined {
   return bgHandles.get(taskId);
@@ -684,11 +681,10 @@ export function __seedBgHandleForTest(taskId: string, handle: BgHandle): void {
   enforceSettledCap();
 }
 
-/** 测试用：清空句柄表 + waiter 表 + 追问在途集（用例隔离） */
+/** 测试用：清空句柄表 + waiter 表（用例隔离） */
 export function __resetBgStateForTest(): void {
   bgHandles.clear();
   gatherWaiters.clear();
-  inFlightFollowups.clear();
 }
 
 /**
@@ -964,23 +960,26 @@ function targetUnresolvableMsg(taskId: string): string {
 /**
  * 主 agent 执行 dispatch_followup——对已 dispatch 的链追问（replay 续接）。
  *
- * v2.9 事件驱动 dispatch（spec 2026-09-24）：**异步化**——派发后立即返回送达
- * 确认，不再 waitForTaskReply 同步阻塞（旧版盲等最长 9 分钟且对子 agent 存活
- * 零感知）。终态回执由主进程 DispatchRegistry（恒投递语义）落消息行 +
- * routeUserChat 自动唤醒 PM 新回合送达。
+ * P1 runtime（2026-11-24 单回合响应 §6.6）：**阻塞化**——校验通过后先注册
+ * waitForTaskReply 等待、再发送派发事件（与 executeDispatch 相同的防竞态
+ * 纪律），然后挂起到回复返回；回复经 replyToToolResult 映射为工具结果回到
+ * 同一回合（completed → 正文 + 验收附注；failed / needs_input / cancelled →
+ * 抛错）。周期语境随会话表解析（周期内等待不武装渐进式 stage 超时）；abort
+ * 级联 signal（被中断时立即 reject，不等超时）。
  *
  * 流程：校验三连 → rebuildSubConversation 重建链历史 → 追问 user 行落库 →
- * 沿用原链 taskId 派发（body=question + history_prefix=重建前缀 +
- * followup_round=true + 新 subStreamSessionId）→ 在途轮标记 → 立即返回确认。
+ * 重派前清旧缓存回执 → 沿用原链 taskId 派发（body=question +
+ * history_prefix=重建前缀 + followup_round=true + 新 subStreamSessionId）
+ * → 注册等待 → 发送 → await 回复。
  *
  * 校验三连（顺序即依赖序）：
  *   a. 链存在——messages 表 (task_id, session_id) 双键有行。executionSessionId
  *      缺失时无法安全定位链（所有权=会话边界），按链不存在处理。
- *   b. 同链无在途——pendingReplies / bgHandles(in_flight) / inFlightFollowups
- *      任一命中该 taskId 即拒绝（spec §2.2 不变量 1：上轮 settle 后才可再
- *      followup）。inFlightFollowups 是 v2.9 新增的追问在途集：本函数不再
- *      注册 pendingReplies，靠该集挡同批并行重复追问 + 跨轮在途（task_reply
- *      到达时 handleTaskReply 统一清除）。终态（done / cancelled）不阻塞。
+ *   b. 同链无在途——pendingReplies / bgHandles(in_flight) 任一命中该 taskId
+ *      即拒绝（spec §2.2 不变量 1：上轮 settle 后才可再 followup）。P1
+ *      runtime 起追问自身注册 pendingReplies——在途判定由其存在性承载
+ *      （v2.9 的 inFlightFollowups 独立在途集随之退役）。终态（done /
+ *      cancelled）不阻塞。
  *   c. 会话边界——链首子消息 sender（子 agent 的 agentUserId）经
  *      workspace_agent_members 反查 assignment，在 config.subAgents 中匹配后
  *      走 assertSessionDispatchAllowed（既有单成员 / 跨会话 / 非 leader 拒绝）。
@@ -993,12 +992,15 @@ function targetUnresolvableMsg(taskId: string): string {
  * 全新任务处理）。落库的追问行保持用户原文（提示只注入派发 body，不污染链
  * 历史——后续轮次重建不受影响）。
  *
+ * 重派清缓存（设计 §6.6）：追问轮派发前 clearCachedReceipt——否则队长追问后
+ * 对同链 wait_chains 会立即拿到旧 needs_input 回执并误发 ack。
+ *
  * 打标闭环（T5）：派发 content.task_id = 原链 ID → routeDispatch 同值双设
  * TaskConfig.taskId = dispatchContext.task_id → start chunk 携带 → 新一轮子
  * 流行落库即带链标——链历史天然聚合。链 ID 无 tasks 表行，getTaskContext
  * 恒 null，无双重注入风险（T5 review 核实，无需防御）。
  */
-export function executeFollowup(
+export async function executeFollowup(
   taskId: string,
   question: string,
   config: RuntimeConfig,
@@ -1007,6 +1009,7 @@ export function executeFollowup(
    * PM 自身流 id——追问行 parent_stream_session_id 的来源（与 executeDispatch
    * 的 pmStreamSessionId 参数同源：工具调用上下文传入，renderer 据此把追问行
    * 定位到 PM 当前流的本轮工具调用区）。缺省空串（行仍带双键打标，重建不受影响）。
+   * 同时是等待的 pmStream 匹配键（cycle-inject / endCycle 据它中断本流等待批）。
    */
   pmStreamSessionId?: string,
   /**
@@ -1015,7 +1018,12 @@ export function executeFollowup(
    * 预生成时可透传（与 dispatch 工具的 chip 查找键机制对齐）。
    */
   subStreamSessionId?: string,
-): string {
+  /**
+   * PM chat loop 的 abortSignal（与 executeDispatch 同语义）：被中断时等待
+   * 立即 reject（AbortError）并清理注册，不等渐进式超时——停止按钮级联。
+   */
+  signal?: AbortSignal,
+): Promise<string> {
   // --- 校验 a：链存在（(task_id, session_id) 双键） ---
   if (!executionSessionId) throw new Error(chainNotFoundMsg(taskId));
   const db = getDb();
@@ -1024,15 +1032,12 @@ export function executeFollowup(
     .get(taskId, executionSessionId);
   if (!chainExists) throw new Error(chainNotFoundMsg(taskId));
 
-  // --- 校验 b：同链无在途轮次（含 v2.9 异步追问在途集） ---
+  // --- 校验 b：同链无在途轮次（追问自身注册 pendingReplies——存在性即在途） ---
   if (
     pendingReplies.has(taskId) ||
-    bgHandles.get(taskId)?.status === 'in_flight' ||
-    inFlightFollowups.has(taskId)
+    bgHandles.get(taskId)?.status === 'in_flight'
   ) {
-    throw new Error(
-      `任务链 ${taskId} 上一轮仍在进行中——追问是异步的：请继续其他工作或结束本轮回复，回执完成后会作为新输入自动送达，无需重发`,
-    );
+    throw new Error(`任务链 ${taskId} 上一轮仍在进行中——等待它返回后再追问`);
   }
 
   // --- 校验 c：定位目标 agent + 会话边界 ---
@@ -1078,7 +1083,8 @@ export function executeFollowup(
     sub_stream_session_id: resolvedSubStream,
     // 空前缀（degraded / 链行无可聚合事件）不携带字段——T2 语义空数组等价无前缀
     ...(rebuilt.messages.length > 0 ? { history_prefix: rebuilt.messages } : {}),
-    // v2.9：追问轮标记——主进程 DispatchRegistry 据此走「恒投递」（回执注入唤醒 PM）
+    // v2.9：追问轮标记——主进程 DispatchRegistry 据此走「恒投递」（P1 runtime：
+    // settle 即落行入链历史、零唤醒——阻塞等待的结果在工具结果内回传）
     followup_round: true,
   };
 
@@ -1090,16 +1096,30 @@ export function executeFollowup(
     degraded: rebuilt.degraded,
   });
 
-  // 在途标记先于发送（同步段完成——同批并行的第二次追问在本轮返回前即被
-  // 校验 b 拒绝；task_reply 到达时 handleTaskReply 统一清除）
-  inFlightFollowups.add(taskId);
+  // 重派同链前清旧缓存回执（设计 §6.6）——否则后续 wait_chains 命中旧
+  // needs_input 回执短路返回 + 误发 ack
+  clearCachedReceipt(taskId);
+
+  // 防竞态纪律（与 executeDispatch 相同）：先注册等待、后发送派发事件——
+  // 子 agent 极快回执时 reply 不因注册迟到而丢失。注册同步完成于本函数
+  // 同步段（async 函数首个 await 之前），调用方拿到 Promise 时注册与派发
+  // 均已就绪；同批并行的第二次追问在本轮返回前即被校验 b 拒绝
+  const replyPromise = waitForTaskReply(
+    taskId,
+    sub.slug,
+    config,
+    executionSessionId,
+    resolvedSubStream,
+    signal,
+    sessionCycleCtx(executionSessionId),
+    pmStreamSessionId,
+  );
   sendDispatchEvent(executionSessionId, config.agentUserId, { ...content });
 
-  return (
-    `追问已送达：任务链 ${taskId}（第 ${rebuilt.rounds + 1} 轮，目标 ${sub.slug}——保留该链全部上下文续答）。\n` +
-    '本轮为异步追问，不阻塞等待：可继续其他工作或直接结束本轮回复；' +
-    '子 agent 完成后，回执将作为新的输入自动送达（含结果全文），无需 gather 或轮询。'
-  );
+  // 阻塞到回复返回（§6.6）：回复作为工具结果回到同一回合（completed →
+  // 正文 + 验收附注；失败态抛错；injected / cycle_ended 控制标记原样返回）
+  const reply = await replyPromise;
+  return replyToToolResult(reply);
 }
 
 /**
@@ -1181,10 +1201,6 @@ export function handleTaskReply(content: Record<string, unknown>): void {
     }
     return;
   }
-  // v2.9（质量 review B5 修正）：异步追问在途标记仅在终态清除——in_progress
-  // 心跳保持标记（链仍在途）。旧实现任意回执清除会造成子/主校验漂移：心跳
-  // 清标记后 PM 的第二次追问通过子侧校验拿到「已送达」确认，但主进程注册表
-  // 以在途拒绝且 steer 通知可能丢失 → 追问被静默吞掉。
   const pending = pendingReplies.get(reply.task_id);
   if (!pending) {
     // v2.8.0 bg 分支（spec §4.2 单点收口）：pendingReplies miss → 查 bgHandles；
@@ -1204,7 +1220,6 @@ export function handleTaskReply(content: Record<string, unknown>): void {
         bg.toolCallsUsed = reply.tool_calls_used ?? 0;
         bg.completedAt = Date.now();
         bg.outcome = reply.status === 'completed' ? 'completed' : 'failed';
-        inFlightFollowups.delete(reply.task_id);
         wakeGatherWaiters(reply.task_id, bg);
         // settled 超限驱逐（审查 C2）——唤醒后再驱逐：waiter 已拿到句柄快照/引用
         enforceSettledCap();
@@ -1215,8 +1230,6 @@ export function handleTaskReply(content: Record<string, unknown>): void {
       return;
     }
     if (reply.status !== 'in_progress') {
-      // 清除残留的在途追问标记（若有）
-      inFlightFollowups.delete(reply.task_id);
       // C2 Task 1：注入中断链的迟到终态回执 → 子进程侧缓存（bgHandles 语义
       // 参照）——决策轮期间链已 settle 但无等待者在册（注入消费掉了注册），
       // 回执不丢弃：wait_chains 恢复等待时立即返回。缓存不主动 ack——若队长
@@ -1266,7 +1279,6 @@ export function handleTaskReply(content: Record<string, unknown>): void {
     armDispatchTimer(reply.task_id);
     return;
   }
-  inFlightFollowups.delete(reply.task_id);
   trace('← reply', { status: reply.status, body: `${reply.body.length}字` });
   // minor-10：settle 路径统一调 abortCleanup 移除 abortSignal 监听器——
   // 否则 reply 到达后若用户再触发 abort，onAbort 会再次执行（entry 已删，
@@ -1491,8 +1503,8 @@ export async function executeGather(
       clearTimeout(timer);
       for (const c of cleanups) c();
     };
-    // 中断立即 reject（err.name = 'AbortError'——照 executeDispatch/executeFollowup
-    // 的 onAbort reject 形态）；不返回 done/pending——收割结果无意义
+    // 中断立即 reject（err.name = 'AbortError'——照 executeDispatch 的 onAbort
+    // reject 形态，waitForTaskReply / executeFollowup 同款）；不返回 done/pending——收割结果无意义
     const onAbort = (): void => {
       if (finished) return;
       finished = true;

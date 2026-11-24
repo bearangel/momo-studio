@@ -1,21 +1,22 @@
 // electron/tests/agent/dispatch-followup.test.ts
 //
 // v2.8.0 Orchestration 元语 Task 6：dispatch_followup 执行体（spec §3）。
-// v2.9 事件驱动 dispatch（spec 2026-09-24）异步化改写：executeFollowup 派发后
-// 立即返回送达确认字符串（不再 waitForTaskReply），终态回执由主进程
-// DispatchRegistry 自动投递。锁定语义：
+// P1 runtime（2026-11-24 单回合响应 §6.6）阻塞化改写：executeFollowup 派发后
+// 挂起到回复返回（waitForTaskReply 注册表——先注册后发送防竞态），回复经
+// replyToToolResult 映射后作为工具结果回到同一回合。锁定语义：
 //   1. 校验三连：
 //      a. 链存在——messages 表 (task_id, session_id) 双键有行；无行（含会话
 //         不匹配 / executionSessionId 缺失）→ 统一文案「仅可追问自己此前
 //         dispatch 的任务」（不区分不存在/非自己以省探测——所有权=会话边界）
-//      b. 同链无在途——pendingReplies / bgHandles(in_flight) / inFlightFollowups
-//         任一命中该 taskId → 「上一轮仍在进行中」拒绝；回执到达（任意状态）
-//         清除 inFlightFollowups 后放行下一轮
+//      b. 同链无在途——pendingReplies / bgHandles(in_flight) 任一命中该
+//         taskId → 「上一轮仍在进行中——等待它返回后再追问」拒绝。追问自身
+//         注册 pendingReplies——在途判定由其存在性承载（v2.9 的
+//         inFlightFollowups 独立在途集已退役）
 //      c. 会话边界——链首子消息 sender（agentUserId）反查 assignment →
 //         assertSessionDispatchAllowed 既有跨会话/单成员拒绝
-//   2. 成功路径：重建前缀 → 追问 user 行落库（原文，无降级提示）→ 派发
-//      content 沿用原 taskId + 新 subStreamSessionId + history_prefix +
-//      followup_round=true + body=question → 立即返回含「自动送达」的确认
+//   2. 阻塞路径：回复到达前 Promise 不 settle；重派同链前清除旧缓存回执
+//      （wait_chains 不被旧 needs_input 短路）；completed → 正文 + 验收附注，
+//      失败态 → 抛错；abort → AbortError reject + 注册清理
 //   3. degraded：重建降级 → history_prefix 字段缺席 + body 前缀追加
 //      「（此前对话历史不可用）」提示；落库行仍是原文
 //   4. 接线锁（boundary-rules 铁律 4——生产者/消费者成对）：
@@ -52,8 +53,11 @@ import { insertMessage, listMessagesBySession } from '../../src/main/storage/mes
 import {
   executeFollowup,
   handleTaskReply,
+  applyCycleContext,
+  getCachedReceipt,
   __seedBgHandleForTest,
   __resetBgStateForTest,
+  __resetCycleStateForTest,
 } from '../../src/main/agent/dispatch-wait';
 import { __resetDispatchRegistryForTest } from '../../src/main/agent/dispatch-registry';
 import {
@@ -210,6 +214,7 @@ beforeEach(() => {
   sessChatId = sess.id;
 
   __resetBgStateForTest();
+  __resetCycleStateForTest();
   __resetEventBufferForTest();
   __resetDispatchRegistryForTest();
   sentEvents.length = 0;
@@ -222,6 +227,9 @@ beforeEach(() => {
 
 afterEach(() => {
   process.send = originalSend;
+  // 阻塞化后追问的等待注册进 pendingReplies——清表含逐条 clearTimeout
+  //（防未 settle 用例的渐进超时计时器悬挂跨用例）
+  __resetCycleStateForTest();
   __resetBgStateForTest();
   __resetEventBufferForTest();
   closeDb();
@@ -230,95 +238,176 @@ afterEach(() => {
 });
 
 // ══════════════════════════════════════════════════════════════════════════
+// 0. 阻塞语义（P1 runtime §6.6——brief Step 1 三条新用例 + abort 传导）
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('executeFollowup 阻塞语义（P1 runtime §6.6）', () => {
+  it('回复到达前不返回；回复作为返回值回到同一回合', async () => {
+    const CHAIN = 'T-chain-block-reply';
+    seedFirstRound(CHAIN);
+
+    const pending = executeFollowup(CHAIN, '继续', makeConfig(), sessChatId, 'ss-pm-blk');
+    let settled = false;
+    void pending.then(() => { settled = true; });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(settled).toBe(false);
+    handleTaskReply({ task_id: CHAIN, status: 'completed', body: '返工完成', tool_calls_used: 2 });
+    await expect(pending).resolves.toContain('返工完成');
+    expect(getCachedReceipt(CHAIN)?.status).toBe('completed');
+  });
+
+  it('重派同一条链时清除旧的缓存回执', async () => {
+    const CHAIN = 'T-chain-block-recache';
+    seedFirstRound(CHAIN);
+    applyCycleContext(sessChatId, 1, [CHAIN]);
+    // 无等待者匹配 + 周期链集内的终态回执 → 入缓存（§6.5 准入）
+    handleTaskReply({ task_id: CHAIN, status: 'needs_input', body: '旧裁决', tool_calls_used: 0 });
+    expect(getCachedReceipt(CHAIN)?.status).toBe('needs_input');
+
+    const pending = executeFollowup(CHAIN, '决定', makeConfig(), sessChatId, 'ss-pm-blk2');
+    expect(getCachedReceipt(CHAIN)).toBeUndefined();
+    handleTaskReply({ task_id: CHAIN, status: 'completed', body: '新回复', tool_calls_used: 1 });
+    await pending;
+  });
+
+  it('同链在途：拒绝，文案不再提自动送达', async () => {
+    const CHAIN = 'T-chain-block-inflight';
+    seedFirstRound(CHAIN);
+    // 先起一个未返回的 executeFollowup（同链等待注册进 pendingReplies）
+    const pending = executeFollowup(CHAIN, '第一问', makeConfig(), sessChatId, 'ss-pm-blk3');
+
+    let rejectMsg = '';
+    const second = executeFollowup(CHAIN, '再问', makeConfig(), sessChatId);
+    second.catch((e: unknown) => {
+      rejectMsg = e instanceof Error ? e.message : String(e);
+    });
+    await expect(second).rejects.toThrow('上一轮仍在进行中');
+    expect(rejectMsg).toBe(`任务链 ${CHAIN} 上一轮仍在进行中——等待它返回后再追问`);
+    expect(rejectMsg).not.toContain('自动送达');
+
+    // 收尾：终态回执 settle 在途等待（放行下一轮 + 清计时器）
+    handleTaskReply({ task_id: CHAIN, status: 'completed', body: '答一', tool_calls_used: 0 });
+    await pending;
+  });
+
+  it('abort 中断等待：AbortError reject + 注册清理（停止按钮级联传导）', async () => {
+    const CHAIN = 'T-chain-block-abort';
+    seedFirstRound(CHAIN);
+    const ac = new AbortController();
+    const pending = executeFollowup(
+      CHAIN,
+      '第一问',
+      makeConfig(),
+      sessChatId,
+      'ss-pm-ab',
+      'ss-ab',
+      ac.signal,
+    );
+    ac.abort();
+    await expect(pending).rejects.toThrow('dispatch 被中断');
+    // 注册已清理：下一轮追问不再被在途判定拒绝
+    const pending2 = executeFollowup(CHAIN, '第二问', makeConfig(), sessChatId, 'ss-pm-ab2');
+    handleTaskReply({ task_id: CHAIN, status: 'completed', body: '答', tool_calls_used: 0 });
+    await expect(pending2).resolves.toContain('答');
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
 // 1. 校验三连
 // ══════════════════════════════════════════════════════════════════════════
 
 describe('executeFollowup 校验三连', () => {
-  it('链不存在（未知 taskId）→ 统一文案拒绝，不落库不发事件', () => {
-    expect(() =>
+  it('链不存在（未知 taskId）→ 统一文案拒绝，不落库不发事件', async () => {
+    await expect(
       executeFollowup('T-chain-ghost', '追问', makeConfig(), sessChatId),
-    ).toThrow('仅可追问自己此前 dispatch 的任务');
+    ).rejects.toThrow('仅可追问自己此前 dispatch 的任务');
 
     expect(dispatchContents()).toHaveLength(0);
     expect(followupRows('T-chain-ghost')).toHaveLength(0);
   });
 
-  it('链存在但在别的会话（session_id 过滤）→ 同样按链不存在拒绝（所有权=会话边界）', () => {
+  it('链存在但在别的会话（session_id 过滤）→ 同样按链不存在拒绝（所有权=会话边界）', async () => {
     const CHAIN = 'T-chain-x-session';
     seedFirstRound(CHAIN);
     // 同 taskId 的行存在，但用另一会话 id 追问 → 双键查询无行
-    expect(() =>
+    await expect(
       executeFollowup(CHAIN, '追问', makeConfig(), 'sess-别的会话'),
-    ).toThrow('仅可追问自己此前 dispatch 的任务');
+    ).rejects.toThrow('仅可追问自己此前 dispatch 的任务');
     expect(dispatchContents()).toHaveLength(0);
   });
 
-  it('executionSessionId 缺失 → 无法定位链，按链不存在拒绝', () => {
-    expect(() =>
+  it('executionSessionId 缺失 → 无法定位链，按链不存在拒绝', async () => {
+    await expect(
       executeFollowup('T-any', '追问', makeConfig(), undefined),
-    ).toThrow('仅可追问自己此前 dispatch 的任务');
+    ).rejects.toThrow('仅可追问自己此前 dispatch 的任务');
   });
 
-  it('同链追问在途（inFlightFollowups）→ 拒绝且不落库；回执到达后放行下一轮', () => {
+  it('同链追问在途（pendingReplies）→ 拒绝且不落库；回执到达后放行下一轮', async () => {
     const CHAIN = 'T-chain-inflight';
     seedFirstRound(CHAIN);
     const cfg = makeConfig();
 
-    const ack = executeFollowup(CHAIN, '第一问', cfg, sessChatId, 'ss-pm-a', 'ss-r2a');
-    expect(ack).toContain('追问已送达');
-    // 在途轮未收回执 → 同链再问被拒（含指引：回执会自动送达）
-    expect(() => executeFollowup(CHAIN, '第二问', cfg, sessChatId)).toThrow(
+    const pending = executeFollowup(CHAIN, '第一问', cfg, sessChatId, 'ss-pm-a', 'ss-r2a');
+    // 在途轮未收回执 → 同链再问被拒（追问自身注册的等待承载在途判定）
+    await expect(executeFollowup(CHAIN, '第二问', cfg, sessChatId)).rejects.toThrow(
       '上一轮仍在进行中',
     );
-    expect(() => executeFollowup(CHAIN, '第二问', cfg, sessChatId)).toThrow('自动送达');
     // 拒绝路径不落追问行（仍只有第一问）
     expect(followupRows(CHAIN)).toHaveLength(1);
     expect(followupRows(CHAIN)[0]?.body).toBe('第一问');
 
-    // 终态回执到达清除在途标记（handleTaskReply 统一清除）→ 下一轮可追问
+    // 终态回执到达 → 等待 settle（回复回到同一回合）→ 下一轮可追问
     handleTaskReply({ task_id: CHAIN, status: 'completed', body: '答一', tool_calls_used: 1 });
-    const ack2 = executeFollowup(CHAIN, '第二问', cfg, sessChatId, 'ss-pm-b', 'ss-r2b');
-    expect(ack2).toContain('追问已送达');
+    await expect(pending).resolves.toContain('答一');
+    const pending2 = executeFollowup(CHAIN, '第二问', cfg, sessChatId, 'ss-pm-b', 'ss-r2b');
+    handleTaskReply({ task_id: CHAIN, status: 'completed', body: '答二', tool_calls_used: 1 });
+    await expect(pending2).resolves.toContain('答二');
     expect(followupRows(CHAIN)).toHaveLength(2);
   });
 
-  it('B5 回归锁：in_progress 心跳不清除在途标记（子/主校验对齐）——终态才放行', () => {
+  it('B5 回归锁：in_progress 心跳不 settle 等待（链仍在途）——终态才放行', async () => {
     const CHAIN = 'T-chain-heartbeat-hold';
     seedFirstRound(CHAIN);
     const cfg = makeConfig();
 
-    const ack = executeFollowup(CHAIN, '第一问', cfg, sessChatId, 'ss-pm-h', 'ss-rh');
-    expect(ack).toContain('追问已送达');
+    const pending = executeFollowup(CHAIN, '第一问', cfg, sessChatId, 'ss-pm-h', 'ss-rh');
+    let settled = false;
+    void pending.then(() => { settled = true; });
 
-    // 心跳到达：链活着但仍在途——子侧标记必须保持（否则 PM 二次追问会拿到
-    // 「已送达」确认后被主进程拒绝 + steer 丢失 → 追问被静默吞掉）
+    // 心跳到达：链活着但仍在途（in_progress 不 resolve pendingReplies——子/主
+    // 在途判定对齐，否则 PM 二次追问会在主进程被拒后静默丢失）
     handleTaskReply({ task_id: CHAIN, status: 'in_progress', body: '子任务运行中', tool_calls_used: 2 });
-    expect(() => executeFollowup(CHAIN, '第二问', cfg, sessChatId)).toThrow(
+    await new Promise((r) => setTimeout(r, 10));
+    expect(settled).toBe(false);
+    await expect(executeFollowup(CHAIN, '第二问', cfg, sessChatId)).rejects.toThrow(
       '上一轮仍在进行中',
     );
 
-    // 终态到达才清除 → 放行
+    // 终态到达才 settle → 放行
     handleTaskReply({ task_id: CHAIN, status: 'completed', body: '答一', tool_calls_used: 3 });
-    const ack2 = executeFollowup(CHAIN, '第二问', cfg, sessChatId, 'ss-pm-h2', 'ss-rh2');
-    expect(ack2).toContain('追问已送达');
+    await expect(pending).resolves.toContain('答一');
+    const pending2 = executeFollowup(CHAIN, '第二问', cfg, sessChatId, 'ss-pm-h2', 'ss-rh2');
+    handleTaskReply({ task_id: CHAIN, status: 'completed', body: '答二', tool_calls_used: 1 });
+    await expect(pending2).resolves.toContain('答二');
   });
 
-  it('同链 bgHandles in_flight → 拒绝；done 句柄不阻塞（bg 链追问合法）', () => {
+  it('同链 bgHandles in_flight → 拒绝；done 句柄不阻塞（bg 链追问合法）', async () => {
     const CHAIN = 'T-chain-bg';
     seedFirstRound(CHAIN);
     __seedBgHandleForTest(CHAIN, { slug: 'ui', status: 'in_flight', startedAt: 1 });
-    expect(() => executeFollowup(CHAIN, '追问', makeConfig(), sessChatId)).toThrow(
+    await expect(executeFollowup(CHAIN, '追问', makeConfig(), sessChatId)).rejects.toThrow(
       '上一轮仍在进行中',
     );
 
-    // done（已收割终态）= 上轮已 settle → 放行（返回送达确认，不阻塞）
+    // done（已收割终态）= 上轮已 settle → 放行（追问注册等待，阻塞到回复返回）
     __seedBgHandleForTest(CHAIN, { slug: 'ui', status: 'done', startedAt: 1, body: 'bg 结果', toolCallsUsed: 0, completedAt: 2 });
-    const ack = executeFollowup(CHAIN, '追问 bg 链', makeConfig(), sessChatId);
-    expect(ack).toContain('追问已送达');
+    const pending = executeFollowup(CHAIN, '追问 bg 链', makeConfig(), sessChatId);
     expect(dispatchContents()).toHaveLength(1);
+    handleTaskReply({ task_id: CHAIN, status: 'completed', body: 'bg 链回复', tool_calls_used: 0 });
+    await expect(pending).resolves.toContain('bg 链回复');
   });
 
-  it('链内只有追问行（system，无子 agent 行）→ 无法定位目标 agent 拒绝', () => {
+  it('链内只有追问行（system，无子 agent 行）→ 无法定位目标 agent 拒绝', async () => {
     const CHAIN = 'T-chain-owner-only';
     // 构造：上一轮 followup 已写追问行但子 agent 流行缺失（极端清理后形态）
     // sender 照抄 chain-writer 生产形态（spec §5.2 起为 system）
@@ -330,19 +419,19 @@ describe('executeFollowup 校验三连', () => {
       taskId: CHAIN,
       parentStreamSessionId: 'ss-old',
     });
-    expect(() => executeFollowup(CHAIN, '再问', makeConfig(), sessChatId)).toThrow(
+    await expect(executeFollowup(CHAIN, '再问', makeConfig(), sessChatId)).rejects.toThrow(
       '无法定位目标 agent',
     );
     expect(dispatchContents()).toHaveLength(0);
   });
 
-  it('目标被移出会话（session_members 删行）→ 既有跨会话错误（assertSessionDispatchAllowed）', () => {
+  it('目标被移出会话（session_members 删行）→ 既有跨会话错误（assertSessionDispatchAllowed）', async () => {
     const CHAIN = 'T-chain-boundary';
     seedFirstRound(CHAIN);
     getDb()
       .prepare(`DELETE FROM session_members WHERE session_id = ? AND instance_id = 'inst-sub'`)
       .run(sessChatId);
-    expect(() => executeFollowup(CHAIN, '追问', makeConfig(), sessChatId)).toThrow(
+    await expect(executeFollowup(CHAIN, '追问', makeConfig(), sessChatId)).rejects.toThrow(
       '目标 agent 不是当前会话成员，不能跨会话委派',
     );
     expect(dispatchContents()).toHaveLength(0);
@@ -354,12 +443,12 @@ describe('executeFollowup 校验三连', () => {
 // 2. 成功路径 + degraded + abort
 // ══════════════════════════════════════════════════════════════════════════
 
-describe('executeFollowup 成功路径（异步送达确认）', () => {
-  it('重建前缀 → 追问行落库 → 派发沿用原 taskId + 新 subStream + history_prefix + followup_round → 立即返回确认', () => {
+describe('executeFollowup 成功路径（阻塞到回复返回）', () => {
+  it('重建前缀 → 追问行落库 → 派发沿用原 taskId + 新 subStream + history_prefix + followup_round → 挂起到回复、回复作为返回值', async () => {
     const CHAIN = 'T-chain-ok';
     seedFirstRound(CHAIN);
 
-    const ack = executeFollowup(
+    const pending = executeFollowup(
       CHAIN,
       '把结论展开成表格',
       makeConfig(),
@@ -368,10 +457,11 @@ describe('executeFollowup 成功路径（异步送达确认）', () => {
       'ss-r2',
     );
 
-    // 异步语义：立即返回送达确认（含自动送达教学），无 promise 等待
-    expect(ack).toContain('追问已送达');
-    expect(ack).toContain(CHAIN);
-    expect(ack).toContain('自动送达');
+    // 阻塞语义：回复未到达前不 settle（派发已在同步段完成——先注册后发送）
+    let settled = false;
+    void pending.then(() => { settled = true; });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(settled).toBe(false);
 
     // 追问 user 行已落库：原文 + 双键打标 + parent = PM 当前流
     const rows = followupRows(CHAIN);
@@ -397,9 +487,15 @@ describe('executeFollowup 成功路径（异步送达确认）', () => {
     const evt = sentEvents.find((e) => e.eventType === 'io.momo-studio.dispatch');
     expect(evt?.sessionId).toBe(sessChatId);
     expect(evt?.sender).toBe('agent-inst-pm');
+
+    // 回复到达：作为工具结果回到同一回合（completed → 正文 + 验收附注，§6.2 映射）
+    handleTaskReply({ task_id: CHAIN, status: 'completed', body: '表格已展开', tool_calls_used: 1 });
+    const out = await pending;
+    expect(out).toContain('表格已展开');
+    expect(out).toContain(`accept_task(${CHAIN})`);
   });
 
-  it('degraded（链行只有分段快照，重建器双键空链降级）→ 前缀缺席 + question 前缀提示；落库原文', () => {
+  it('degraded（链行只有分段快照，重建器双键空链降级）→ 前缀缺席 + question 前缀提示；落库原文', async () => {
     const CHAIN = 'T-chain-deg';
     // 只 seed segment 快照行：链存在（task_id+session 有行）但 queryChainRows
     // 过滤 segment_of IS NULL 后为空 → rebuildSubConversation 降级
@@ -413,9 +509,7 @@ describe('executeFollowup 成功路径（异步送达确认）', () => {
     });
 
     // 不传 subStreamSessionId → 执行体自生成（新 chip 查找键）
-    const ack = executeFollowup(CHAIN, '追问细节', makeConfig(), sessChatId, 'ss-pm-deg');
-    expect(ack).toContain('追问已送达');
-
+    const pending = executeFollowup(CHAIN, '追问细节', makeConfig(), sessChatId, 'ss-pm-deg');
     const c = dispatchContents()[0];
     expect(c?.task_id).toBe(CHAIN);
     // 降级：body 前缀提示 + history_prefix 字段缺席（T2 语义：空数组等价无前缀）
@@ -427,6 +521,10 @@ describe('executeFollowup 成功路径（异步送达确认）', () => {
     expect(String(c?.sub_stream_session_id).length).toBeGreaterThan(0);
     // 落库行是用户原文（提示只注入派发 body，不污染链历史）
     expect(followupRows(CHAIN)[0]?.body).toBe('追问细节');
+
+    // 阻塞语义：回复到达即返回
+    handleTaskReply({ task_id: CHAIN, status: 'completed', body: '全新处理完成', tool_calls_used: 0 });
+    await expect(pending).resolves.toContain('全新处理完成');
   });
 });
 
@@ -518,8 +616,7 @@ describe('routeDispatch history_prefix 映射（主进程接线锁）', () => {
     const CHAIN = 'T-chain-toolpair';
     seedFirstRoundWithToolPair(CHAIN);
 
-    const ack = executeFollowup(CHAIN, '继续', makeConfig(), sessChatId, 'ss-pm-tp', 'ss-r2tp');
-    expect(ack).toContain('追问已送达');
+    const pending = executeFollowup(CHAIN, '继续', makeConfig(), sessChatId, 'ss-pm-tp', 'ss-r2tp');
 
     // 生产者侧：executeFollowup 派发 content.history_prefix 携带完整工具对
     const c = dispatchContents()[0];
@@ -539,6 +636,10 @@ describe('routeDispatch history_prefix 映射（主进程接线锁）', () => {
     const tasks = await routeDispatchCapture(c ?? {});
     expect(tasks).toHaveLength(1);
     expect(tasks[0]?.historyPrefix).toEqual(expectedPrefix);
+
+    // 阻塞语义收尾：回复到达 → 等待 resolve（清计时器）
+    handleTaskReply({ task_id: CHAIN, status: 'completed', body: '续答完成', tool_calls_used: 1 });
+    await expect(pending).resolves.toContain('续答完成');
   });
 });
 
