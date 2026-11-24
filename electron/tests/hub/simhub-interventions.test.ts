@@ -137,7 +137,7 @@ import {
   acceptTask,
   answerHuman,
 } from '../../src/main/task/lifecycle-runs';
-import { sendSystemKickoffMessage } from '../../src/main/task/human-answer-inject';
+import { deliverHumanAnswer } from '../../src/main/task/human-answer-inject';
 import { setWriteDeniedBroadcaster } from '../../src/main/sandbox/write-blocked-emit';
 import {
   createRemoteInterveneHandler,
@@ -476,7 +476,7 @@ beforeEach(() => {
     mode: 'peer',
     members: [{ nodeId: WORKER_NODE, name: WORKER_NODE_NAME, online: true, protoVer: sim.protoVer, bound: true }],
   });
-  setHumanAnswerKickoff(sendSystemKickoffMessage);
+  setHumanAnswerKickoff(deliverHumanAnswer);
   // A3/F3：presence 注入（原 hub/index mock 旁路——originNodeName 数据源注入化）
   setPresenceNodesProvider(() => simhubShared.presenceNodes);
   terminalCalls.length = 0;
@@ -797,9 +797,13 @@ async function lfThroughSubmitted(): Promise<{
   expect(sys[0]!.event_type).toBe('human_answer');
   expect(sys[0]!.body.startsWith('【人工答复】')).toBe(true);
   expect(routeUserChatMock).toHaveBeenCalledTimes(1);
+  // P1 Task 10：注入分流——不带 systemKickoff（队长回合存续时进入当前回合，
+  // 不并发第二个回合；分流本体由 router 侧既有测试覆盖）
   expect(routeUserChatMock).toHaveBeenCalledWith(
-    expect.objectContaining({ sessionId: workerExecSessionId, systemKickoff: true }),
+    expect.objectContaining({ sessionId: workerExecSessionId, assignmentId: 'inst-1' }),
   );
+  const kickoffCall = routeUserChatMock.mock.calls[0]![0] as { systemKickoff?: boolean };
+  expect(kickoffCall.systemKickoff).toBeUndefined();
 
   // ⑧ worker submitRun → S2 桥 report submitted（载荷断言）
   await submitRun(worker.id, { summary: '交付完成', files: ['a.ts'] });

@@ -59,7 +59,7 @@ import { spawnNextInstanceIfRecurring } from './recurrence';
  * 不得顶层依赖 human-answer-inject 的重运行时网——router-bootstrap→…→tools/catalog
  * 顶层求值回指 task-tools 模块环，tests/agent/tools 全目录加载即炸）。
  * 主进程装配点（sandbox/ipc.handlers registerSandboxIpc）注册
- * sendSystemKickoffMessage（setToolGateHandler 同款注入器先例）；未注册时答复
+ * deliverHumanAnswer（setToolGateHandler 同款注入器先例）；未注册时答复
  * 照落库，注入跳过并 warn（与 tool_gate 无回调分支同纪律）。
  */
 export type HumanAnswerKickoff = (sessionId: string, body: string) => void;

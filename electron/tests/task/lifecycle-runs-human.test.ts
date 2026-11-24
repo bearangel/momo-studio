@@ -6,7 +6,8 @@
 //      （附 manual_action 缺省 escalate + deadlineMinutes → deadline_at）
 //   2) answerHuman：请求 answered + 任务 in_progress + system 消息 1 条
 //      （sender='system'、event_type='human_answer'、body 前缀【人工答复】）
-//      + routeUserChat 调用 1 次（systemKickoff=true，leader 接待目标）
+//      + routeUserChat 调用 1 次（不带 systemKickoff——P1 Task 10 注入分流，
+//      leader 接待目标）
 //   3) 任务取消后答复（Review Focus #1）：cancelActiveRun 后 answerHuman →
 //      {disposition:'stale'} + 零消息 + 零 routeUserChat
 //   4) manual_action completed=false + text：同样注入（正文含说明文本与未完成）
@@ -57,7 +58,7 @@ import {
 } from '../../src/main/task/lifecycle-runs';
 // 注入装配（Task 14 循环依赖修复后 lifecycle-runs 不再静态引 inject——生产由
 // registerSandboxIpc 注册，测试在此同款装配锁「注册→注入生效」契约）
-import { sendSystemKickoffMessage } from '../../src/main/task/human-answer-inject';
+import { deliverHumanAnswer } from '../../src/main/task/human-answer-inject';
 import { handleToolGateAnswer } from '../../src/main/sandbox/write-blocked-emit';
 
 const tmpRoot = path.join(
@@ -76,7 +77,7 @@ beforeEach(() => {
     .prepare(`INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)`)
     .run('ws1', 'Test', '/tmp', '@owner:home');
   hitlSessionId = insertSession({ workspaceId: 'ws1', title: 'HITL', kind: 'chat' }).id;
-  setHumanAnswerKickoff(sendSystemKickoffMessage);
+  setHumanAnswerKickoff(deliverHumanAnswer);
   routeUserChatMock.mockReset().mockResolvedValue(undefined);
   pushSessionMessageMock.mockClear();
 });
@@ -179,7 +180,7 @@ describe('1) requestHuman(question)：请求 + 任务/双 waiting_human', () => 
 });
 
 describe('2) answerHuman：answered + in_progress + 系统注入 + 唤醒', () => {
-  it('答复落库 + 任务/run 恢复 + system 消息 1 条 + routeUserChat(systemKickoff) 1 次', () => {
+  it('答复落库 + 任务/run 恢复 + system 消息 1 条 + routeUserChat（注入分流）1 次', () => {
     const taskId = seedAssignedTask();
     const run = startRun(taskId, { trigger: 'initial' });
     seedSessionLeader(hitlSessionId);
@@ -216,15 +217,18 @@ describe('2) answerHuman：answered + in_progress + 系统注入 + 唤醒', () =
       .prepare(`SELECT stream_session_id FROM messages WHERE session_id = ? AND sender = 'system'`)
       .get(hitlSessionId) as { stream_session_id: string };
     expect(routeUserChatMock).toHaveBeenCalledTimes(1);
+    // P1 Task 10：注入分流——不带 systemKickoff（队长回合存续时进入当前回合，
+    // 不并发第二个回合；分流本体由 router 侧既有测试覆盖）
     expect(routeUserChatMock).toHaveBeenCalledWith(
       expect.objectContaining({
         sessionId: hitlSessionId,
         assignmentId: 'inst-leader',
-        systemKickoff: true,
         body: sys[0]!.body,
         streamSessionId: sysRow.stream_session_id,
       }),
     );
+    const kickoffCall = routeUserChatMock.mock.calls[0]![0] as { systemKickoff?: boolean };
+    expect(kickoffCall.systemKickoff).toBeUndefined();
   });
 });
 

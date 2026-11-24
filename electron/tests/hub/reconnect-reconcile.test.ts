@@ -3,9 +3,10 @@
 // 任务生命周期 v2 P2 S7 回归锁（spec 2026-11-13 §8.6 断连窗口补偿）：
 // 重连对账 reconcileOnReconnect（hub/index onStateChange(online) 装配）：
 //   1) worker 断线期 answered → task.interventions {} 补应用（S3 同一函数——
-//      行 answered + 注入【人工答复】+ 唤醒 routeUserChat systemKickoff）
+//      行 answered + 注入【人工答复】+ 投递 routeUserChat，不带 systemKickoff
+//      ——P1 Task 10 注入分流）
 //   2) 发起方断线期 pending → 补镜像行（S5 语义，UNIQUE 幂等键；Q4 起零请求里程碑）；
-//      answered → 镜像行 tryAnswer 收敛（不注入不唤醒——唤醒在 worker 侧）
+//      answered → 镜像行 tryAnswer 收敛（不注入不投递——投递在 worker 侧）
 //   3) 幂等：二次对账零重复（行/里程碑计数不变，首答保留）
 //   4) submitted 漏事件补收（task.list → S5 镜像语义，remote_id 幂等键）
 //   5) 对账 RPC 失败 → logger.warn 不抛不阻塞（fire-and-forget 装配语义）
@@ -57,7 +58,7 @@ import {
   setHumanChangedSink,
   type HumanChangedEvent,
 } from '../../src/main/task/lifecycle-runs';
-import { sendSystemKickoffMessage } from '../../src/main/task/human-answer-inject';
+import { deliverHumanAnswer } from '../../src/main/task/human-answer-inject';
 import { reconcileOnReconnect } from '../../src/main/hub/reconnect-reconcile';
 import {
   handleTaskAccepted,
@@ -104,7 +105,7 @@ beforeEach(() => {
     .run('ws1', 'Test', '/tmp', '@owner:home');
   execSessionId = insertSession({ workspaceId: 'ws1', title: '执行', kind: 'chat' }).id;
   originSessionId = insertSession({ workspaceId: 'ws1', title: '跟踪', kind: 'chat' }).id;
-  setHumanAnswerKickoff(sendSystemKickoffMessage);
+  setHumanAnswerKickoff(deliverHumanAnswer);
   humanEvents.length = 0;
   humanSinkSpy.mockClear();
   setHumanChangedSink(humanSinkSpy);
@@ -324,9 +325,13 @@ describe('1) worker 断线期 answered → 重连对账应用', () => {
     expect(sys[0]!.event_type).toBe('human_answer');
     expect(sys[0]!.body.startsWith('【人工答复】')).toBe(true);
     expect(routeUserChatMock).toHaveBeenCalledTimes(1);
+    // P1 Task 10：注入分流——不带 systemKickoff（载荷含会话与接待目标即可，
+    // 分流本体由 router 侧既有测试覆盖）
     expect(routeUserChatMock).toHaveBeenCalledWith(
-      expect.objectContaining({ sessionId: execSessionId, systemKickoff: true }),
+      expect.objectContaining({ sessionId: execSessionId, assignmentId: 'inst-1' }),
     );
+    const kickoffCall = routeUserChatMock.mock.calls[0]![0] as { systemKickoff?: boolean };
+    expect(kickoffCall.systemKickoff).toBeUndefined();
   });
 
   it('S8 补锁（S7 评审遗留）：worker answered 二次对账计数级幂等——systemRows 仍 1、routeUserChat 仍 1 次', async () => {
