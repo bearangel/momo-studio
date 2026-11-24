@@ -106,10 +106,10 @@ Expected: 文件存在，「门禁」节有 8 行答案，「反查」节存在�
 
 ```ts
 export type ReplyStatus = 'completed' | 'failed' | 'needs_input' | 'cancelled' | 'injected' | 'cycle_ended';
-export interface DispatchReply { status: ReplyStatus; body: string; toolCallsUsed: number; }
+export interface DispatchReply { taskId: string; status: ReplyStatus; body: string; toolCallsUsed: number; }
 export interface ChainReceipt { status: ReplyStatus; body: string; toolCallsUsed: number; ackSessionId: string; ackAgentUserId: string; }
 // waitForTaskReply(...): Promise<DispatchReply>
-// completed 与两个控制标记返回 body（completed 末尾追加设计 §6.2 的系统附注）；其余抛 Error，文案 `子 agent 回复状态 "${status}": ${body}`
+// completed 与两个控制标记返回 body（completed 末尾追加设计 §6.2 的系统附注，其中的任务链 ID 用 reply.taskId 内插）；其余抛 Error，文案 `子 agent 回复状态 "${status}": ${body}`
 export function replyToToolResult(reply: DispatchReply): string;
 export function getCachedReceipt(taskId: string): ChainReceipt | undefined;
 export function clearCachedReceipt(taskId: string): void;
