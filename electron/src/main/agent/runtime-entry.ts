@@ -1868,7 +1868,17 @@ export async function runChatLoop(
           ...(parentStreamSessionId ? { parentStreamSessionId } : {}),
         });
       }
-      sendEndChunk({ type: 'end', streamSessionId, finishReason: 'stop' });
+      // 预算耗尽的收尾统一（设计 2026-11-24 §6.10）：预算扣完后模型已无工具
+      // 可用（本轮请求不传 tools），终文不是「做完了」——收尾 B（回执追扣到
+      // 0/负后模型机械 stop，守卫被跳过、无续期卡）并入收尾 A（工具前耗尽
+      // 出续期卡）：finishReason 统一 budget_exhausted，下游 stream-relay →
+      // renderer awaiting_renewal 续期卡走既有链路。恰为 0 同判（模型无工具
+      // 可用，收尾不是完成）；Infinity（-1 无限）恒为 stop 不受影响。
+      sendEndChunk({
+        type: 'end',
+        streamSessionId,
+        finishReason: budgetRemaining <= 0 ? 'budget_exhausted' : 'stop',
+      });
       if (stats) stats.toolCallsUsed = toolCallCount;
       return finalText;
     }
