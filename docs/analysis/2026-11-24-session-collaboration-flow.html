@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>会话协作流程对照：Momo Studio 现状 / 参照工具 / Momo 目标</title>
+<!-- Mermaid 由页尾的加载器按镜像顺序加载（见页尾脚本），不在这里直连单一 CDN -->
+<style>
+  :root {
+    --ink: #1a2233; --ink-2: #4a5268; --ink-3: #7a8298;
+    --line: #dde2ec; --bg: #f5f7fb; --card: #ffffff;
+    --accent: #2b5fd9; --accent-soft: #eaf0fd;
+    --bad: #c0392b; --bad-bg: #fdecea;
+    --warn: #b9770e; --warn-bg: #fff4e0;
+    --ok: #1e7a4a; --ok-bg: #eaf7f0;
+    --violet: #6b3fa0; --violet-bg: #f3edfb;
+  }
+  * { box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", "Microsoft YaHei", sans-serif;
+    color: var(--ink); background: var(--bg); margin: 0; line-height: 1.75; font-size: 15px;
+  }
+  .wrap { max-width: 1180px; margin: 0 auto; padding: 40px 32px 120px; }
+  header.hero { background: linear-gradient(135deg, #1d2a4d, #2b5fd9); color: #fff; border-radius: 16px; padding: 34px 40px; margin-bottom: 28px; }
+  header.hero h1 { margin: 0 0 10px; font-size: 26px; }
+  header.hero p { margin: 6px 0; opacity: .94; font-size: 15px; }
+  header.hero .meta { margin-top: 14px; font-size: 12.5px; opacity: .72; }
+  h2 { font-size: 21px; margin: 52px 0 6px; padding-top: 18px; border-top: 2px solid var(--line); }
+  h2 .no { color: var(--accent); margin-right: 8px; font-family: ui-monospace, monospace; }
+  h3 { font-size: 16.5px; margin: 28px 0 8px; }
+  p.lead { color: var(--ink-2); margin-top: 0; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 18px 24px; margin: 16px 0; }
+  .card.bad { background: var(--bad-bg); border-color: #e8b4ad; }
+  .card.warn { background: var(--warn-bg); border-color: #ecd09a; }
+  .card.ok { background: var(--ok-bg); border-color: #a9d8bf; }
+  .card.info { background: var(--accent-soft); border-color: #b9cbf3; }
+  .grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin: 18px 0; }
+  .grid3 .card { margin: 0; }
+  .grid3 h4 { margin: 0 0 6px; font-size: 15px; }
+  .grid3 p { margin: 0; font-size: 13.5px; line-height: 1.7; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin: 16px 0; }
+  .grid2 .diagram { margin: 0; }
+  table { border-collapse: collapse; width: 100%; font-size: 13.5px; background: var(--card); }
+  th, td { border: 1px solid var(--line); padding: 8px 12px; text-align: left; vertical-align: top; }
+  th { background: #eef2fa; font-weight: 600; }
+  td.dim { white-space: nowrap; font-weight: 600; background: #fafbfe; }
+  code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; background: #f0f2f8; padding: 1px 6px; border-radius: 4px; }
+  .badge { display: inline-block; font-size: 11.5px; font-weight: 700; border-radius: 999px; padding: 1px 10px; vertical-align: 1px; white-space: nowrap; }
+  .badge.bad { background: var(--bad); color: #fff; }
+  .badge.warn { background: var(--warn); color: #fff; }
+  .badge.ok { background: var(--ok); color: #fff; }
+  .badge.info { background: var(--accent); color: #fff; }
+  .legend { font-size: 12.5px; color: var(--ink-2); margin: 6px 0 0; }
+  .legend span { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin: 0 5px -1px 14px; border: 1px solid transparent; }
+  .legend span:first-child { margin-left: 0; }
+  .diagram { background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 16px 18px; margin: 16px 0; overflow-x: auto; }
+  .diagram .mermaid { margin: 0; background: transparent; }
+  .mermaid svg { height: auto; }
+  .mermaid:not([data-processed]) { visibility: hidden; min-height: 60px; }
+  .grid2 .mermaid { display: flex; justify-content: center; }
+  .loading { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); background: #1d2a4d; color: #fff; padding: 8px 18px; border-radius: 999px; font-size: 13px; z-index: 50; box-shadow: 0 4px 18px rgba(20,30,60,.22); }
+  .loading[hidden] { display: none; }
+  .takeaway { border-left: 4px solid var(--accent); background: var(--card); padding: 12px 18px; border-radius: 0 10px 10px 0; margin: 16px 0; }
+  .takeaway ol, .takeaway ul { margin: 6px 0 0; padding-left: 22px; }
+  .takeaway li { margin: 4px 0; }
+  footer { margin-top: 56px; color: var(--ink-3); font-size: 12.5px; border-top: 1px solid var(--line); padding-top: 16px; }
+  footer a { color: var(--accent); }
+  @media (max-width: 900px) { .grid3, .grid2 { grid-template-columns: 1fr; } .wrap { padding: 20px 14px 80px; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<header class="hero">
+  <h1>会话协作流程对照：用户 · 主 agent · 子 agent</h1>
+  <p>Momo Studio 现状 → opencode / Codex / Claude Code → Momo Studio 目标（方案 B，已确认）</p>
+  <p>三者关系的核心是<strong>谁拥有对用户的应答权</strong>。参照工具里只有主 agent 对用户说话，子 agent 只向主 agent 汇报。Momo 现状里，系统回执可以替子 agent 把主 agent 叫起来开新回合，于是一个周期冒出多个气泡。</p>
+  <div class="meta">2026-11-24 · Momo 现状依据分支 feat/dispatch-scheduling-p1 源码与验收会话「验收测试1-3」实录 · 参照工具依据当日官方文档（链接见页尾）</div>
+</header>
+
+<div class="grid3">
+  <div class="card bad">
+    <h4><span class="badge bad">Momo 现状</span></h4>
+    <p>子 agent 每完成一条，系统就落一行【待验收】并把主 agent 叫起来答一次。主 agent 的每个气泡只回应一条回执。1-3 实录：一句话，48 分钟，7 个气泡。</p>
+  </div>
+  <div class="card info">
+    <h4><span class="badge info">参照工具</span></h4>
+    <p>用户只和主 agent 对话。子 agent 在自己的上下文里干活，结果只回到主 agent 手里，主 agent 整合后一次性作答。子 agent 的过程折叠成主 agent 回合里的一行。</p>
+  </div>
+  <div class="card ok">
+    <h4><span class="badge ok">Momo 目标</span></h4>
+    <p>子 agent 的汇报只有一条通道：作为工具结果回到主 agent 的当前回合。主 agent 等齐、验收、整合后才作答。只有你发消息（或点「继续任务」）才会出现新的主 agent 气泡。</p>
+  </div>
+</div>
+
+<h2><span class="no">1</span>三种角色，七条通道</h2>
+<p class="lead">先不看时序，先看谁和谁之间有路。绿色是正常协作通道，红色虚线是 Momo 现状多出来的那条，也是所有分段的来源。</p>
+<div class="diagram">
+<pre class="mermaid">
+flowchart LR
+  U["用户"]
+  M["主 agent<br/>（队长）"]
+  S1["子 agent A"]
+  S2["子 agent B"]
+  P[("系统<br/>路由 · 回执投递 · 周期")]
+  U -- "对话：发消息 / 补充" --> M
+  M -- "应答：谁在这一步说话" --> U
+  M -- "派发" --> S1
+  M -- "派发" --> S2
+  S1 -- "汇报：作为工具结果回到主 agent 的回合" --> M
+  S2 -- "汇报：作为工具结果回到主 agent 的回合" --> M
+  S1 -. "人工请求：提问 / 授权（经请求面板）" .-> U
+  S2 -. "人工请求：提问 / 授权（经请求面板）" .-> U
+  S1 -- "回执" --> P
+  S2 -- "回执" --> P
+  P -. "现状：落【待验收】行并唤醒主 agent 新回合<br/>目标：删除" .-> M
+  U -. "停止单条链（在途面板）" .-> S1
+  U == "停止：中断主 agent 回合 + 全部子 agent" ==> M
+  linkStyle 4,5 stroke:#1e7a4a,stroke-width:2px
+  linkStyle 10 stroke:#c0392b,stroke-width:2px,stroke-dasharray:6 4
+  linkStyle 12 stroke:#c0392b,stroke-width:2.5px
+  style U fill:#eaf0fd,stroke:#2b5fd9
+  style M fill:#dce7fb,stroke:#2b5fd9,stroke-width:2px
+  style S1 fill:#f3edfb,stroke:#6b3fa0
+  style S2 fill:#f3edfb,stroke:#6b3fa0
+  style P fill:#fdecea,stroke:#c0392b
+</pre>
+</div>
+<p class="legend">蓝色 = 用户与主 agent 的对话 · 紫色 = 子 agent · 红色 = 系统 · <span style="background:#1e7a4a"></span>正常协作 · <span style="background:#c0392b"></span>要删除或要收口的</p>
+
+<h2><span class="no">2</span>Momo 现状：一次对话走哪条路</h2>
+<p class="lead">队长有两种派发方式，分岔之后的结果完全不同。提示词明确教它「派发长任务后不必驻留等待」，所以实际使用几乎都落到右边这条路上。</p>
+<div class="grid2">
+<div class="diagram">
+<h4 style="margin:0 0 8px;font-size:14.5px">前台 <code>dispatch</code>：路径本身是对的</h4>
+<pre class="mermaid">
+flowchart TD
+  A["队长调用 dispatch"] --> B["落周期锚点<br/>工具调用阻塞，周期内无超时"]
+  B --> C["子 agent 运行<br/>队长留在回合内等待"]
+  C --> D["结果回注同一回合"]
+  D --> E["队长逐链验收"]
+  E --> F["回合结束，守卫检查<br/>全部已表态，周期闭合"]
+  F --> G["一个气泡 · 最终回复"]
+  E -. "队长想追问" .-> H["dispatch_followup 是异步的<br/>回答经系统唤醒，多一个气泡"]
+  style G fill:#eaf7f0,stroke:#1e7a4a
+  style B fill:#eaf7f0,stroke:#1e7a4a
+  style C fill:#eaf7f0,stroke:#1e7a4a
+  style H fill:#fdecea,stroke:#c0392b
+</pre>
+</div>
+<div class="diagram">
+<h4 style="margin:0 0 8px;font-size:14.5px">后台 <code>dispatch_bg</code>：问题都在这里</h4>
+<pre class="mermaid">
+flowchart TD
+  A["队长调用 dispatch_bg"] --> B["不落锚点<br/>立即返回句柄"]
+  B --> C1["队长用 dispatch_gather 轮询<br/>默认 2 分钟超时"]
+  B --> C2["子 agent 运行<br/>没有周期保护"]
+  C1 -- "超时" --> D["队长结束回合<br/>守卫不生效，子 agent 还在跑"]
+  C2 -- "完成" --> E["系统落【待验收】行<br/>并唤醒队长新回合"]
+  D -. "链完成" .-> E
+  E --> F["新气泡：队长只处理这一条回执<br/>然后再次结束回合"]
+  F -. "下一条链完成" .-> E
+  style B fill:#fff4e0,stroke:#b9770e
+  style C1 fill:#fff4e0,stroke:#b9770e
+  style D fill:#fff4e0,stroke:#b9770e
+  style E fill:#fdecea,stroke:#c0392b,stroke-width:2px
+  style F fill:#fdecea,stroke:#c0392b
+</pre>
+</div>
+</div>
+<p class="legend"><span style="background:#eaf7f0;border-color:#1e7a4a"></span>正常 · <span style="background:#fff4e0;border-color:#b9770e"></span>走岔的起点 · <span style="background:#fdecea;border-color:#c0392b"></span>产生多余气泡</p>
+<p class="lead" style="margin-top:10px">如果周期正在进行中你又发了消息，消息会注入队长当前回合（8 秒合批），不另开回合；这条规则在两种路径下相同。</p>
+
+<h3>2.1 后台派发实录（验收会话 1-3，19:56「发任务继续」）</h3>
+<div class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor U as 用户
+  participant M as 主 agent（队长）
+  participant P as 系统（回执投递）
+  participant S as 子 agent ×5
+  U->>M: 发任务继续
+  rect rgb(235, 243, 253)
+  Note over M: 气泡 1 · 回合开始
+  M->>P: dispatch_bg ×5（非阻塞，立即返回句柄）
+  P->>S: 启动 5 条链（不落周期锚点）
+  M->>P: dispatch_gather（等 2 分钟）×2
+  P-->>M: 超时，返回 pending
+  Note over M: 结束回合 · 气泡 1 定格<br/>没有周期，守卫不生效，子 agent 还在跑
+  end
+  S-->>P: D 包完成
+  rect rgb(253, 236, 234)
+  P->>M: 落【待验收】D 行，并唤醒新回合
+  Note over M: 气泡 2「收到 D 包验收请求…」
+  end
+  S-->>P: B 包完成
+  rect rgb(253, 236, 234)
+  P->>M: 落【待验收】B 行，并唤醒新回合
+  Note over M: 气泡 3「收到 B 包验收请求…」
+  end
+  S-->>P: C 包完成
+  rect rgb(253, 236, 234)
+  P->>M: 落【待验收】C 行，并唤醒新回合
+  Note over M: 气泡 4「收到 C 包验收请求…」
+  end
+  Note over U,S: 48 分钟内共 7 个主 agent 气泡，其中 6 次由系统回执唤醒<br/>每条链完成一次，主 agent 就被叫起来答一次，每次只答那一条
+</pre>
+</div>
+<div class="takeaway">
+  从你的座位上看，像是主 agent 在「并行地不停回复」。实际是一条接一条被系统叫起来的：
+  <ul>
+    <li>主 agent 没有在等——它用 2 分钟超时的轮询，超时后就结束了回合。</li>
+    <li>这些链不在周期里，所以「回合结束守卫」「周期内验收」对它们都不生效。</li>
+    <li>主 agent 自己想等也等不了：它第一个气泡里写了「句柄不被 wait_chains 识别」，那是上一回合留下的链。</li>
+  </ul>
+</div>
+
+<h3>2.2 前台派发（周期模型路径）</h3>
+<div class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor U as 用户
+  participant M as 主 agent（队长）
+  participant P as 系统（周期 / 守卫）
+  participant S as 子 agent ×2
+  U->>M: 请评审这个模块
+  Note over M,P: 气泡 1 · 回合开始，周期开启
+  M->>P: dispatch ×2（阻塞）
+  P->>S: 启动 2 条链，落周期锚点
+  Note over M,S: 主 agent 挂起等待（周期内无超时）
+  U->>P: 中途补充一句话
+  P->>M: 注入当前回合（等待被打断）
+  M->>M: 回应补充<br/>消息滚动：旧气泡定格，回应落到你消息下方的新气泡
+  M->>P: wait_chains 恢复等待
+  S-->>P: A 完成
+  P-->>M: 结果回注同一回合
+  Note over M: 验收 A
+  S-->>P: B 完成
+  P-->>M: 结果回注同一回合
+  Note over M: 验收 B，输出最终回复
+  M->>P: 回合结束，守卫检查
+  P-->>M: 全部已表态，周期闭合
+  M-->>U: 最终回复（仍在气泡 1）
+  rect rgb(253, 236, 234)
+  Note over M,P: 缺口 · 队长想追问：dispatch_followup 是异步的<br/>回答经系统唤醒，多出第二个气泡
+  end
+  rect rgb(253, 236, 234)
+  Note over U,P: 缺口 · 队长向你提问后你作答：另开一个回合，与原回合并发<br/>缺口 · 气泡里的停止只中止当前回合派出的链<br/>缺口 · 预算耗尽后队长空闲，周期却还开着
+  end
+</pre>
+</div>
+<p class="lead">这条路径主流程是对的：一个气泡、等待无超时、你插话不打断周期。缺口都在「分支」上——追问、提问作答、停止、预算耗尽。主 agent 的提示词还明确教它「派发长任务后不必驻留等待」，所以实际使用几乎都落到 2.1 那条路上。</p>
+
+<h2><span class="no">3</span>参照工具：opencode · Codex · Claude Code</h2>
+<p class="lead">三家机制并不相同，但角色关系完全一致。下面先画共同的内核，再逐家列出差异。</p>
+
+<h3>3.1 共同内核</h3>
+<div class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor U as 用户
+  participant M as 主 agent（一个回合）
+  participant S as 子 agent（各自独立的上下文）
+  U->>M: 一个请求
+  Note over M: 应答开始 · 界面上是一条主 agent 消息
+  M->>S: 派发子任务（作为一次工具调用）
+  par 并行
+    S->>S: 自己跑工具、读写文件<br/>（过程折叠在那一行里，不单独成消息）
+  and 主 agent
+    M->>M: 等待（或先做不依赖结果的事）
+  end
+  S-->>M: 汇报结果（只进入主 agent 的上下文，不直接给用户）
+  M->>M: 整合结果，必要时追问
+  M-->>U: 一次应答（同一条主 agent 消息）
+  Note over M: 回合结束
+  opt 你在它运行时发消息
+    U->>M: 补充 / 追问
+    Note over M: Claude Code：排队，不打断当前回合，结束后再处理
+  end
+  opt 你按停止
+    U->>M: 停止
+    M->>S: 连同子 agent 一起中断
+    Note over M: 这条消息定格为「已中断」，保留已经做完的部分
+  end
+</pre>
+</div>
+<div class="card info">
+  <strong>需要说清楚的一点：</strong>「子 agent 是阻塞的工具调用」不是三家共同的机制。共同的是下面三条，与阻塞与否无关——
+  <ol style="margin:6px 0 0">
+    <li><strong>应答权只在主 agent 手里。</strong>子 agent 的输出不直接呈现给用户（Codex 的示例代码里，只有根 agent 的文本被渲染，子 agent 的文本写进日志）。</li>
+    <li><strong>子 agent 只向主 agent 汇报。</strong>汇报以工具结果、邮箱消息或完成通知的形式进入主 agent 的上下文。</li>
+    <li><strong>主 agent 拿齐结果前不宣布完成。</strong>需要结果时它显式等待；后台模式下它最多说「已派出，稍后汇报」，并等到结果到达才汇报结论。</li>
+  </ol>
+  你要求的「一个周期一次应答」对应其中最严格的一支：<strong>等待</strong>。方案 B 选的就是它。
+</div>
+
+<h3>3.2 三家的机制差异</h3>
+<table>
+  <tr><th style="width:12%"></th><th style="width:30%">Codex</th><th style="width:30%">Claude Code</th><th style="width:28%">opencode（V2 文档）</th></tr>
+  <tr><td class="dim">怎么派发</td>
+    <td><code>spawn_agent</code>，立即返回；子 agent 的最终回答直接送回父 agent</td>
+    <td><code>Agent</code> 工具。前台子 agent 阻塞主对话；后台子 agent 并发运行（交互式会话默认后台）</td>
+    <td><code>subagent</code> 工具；子 agent 在独立的子会话里、以全新上下文运行</td></tr>
+  <tr><td class="dim">主 agent 怎么等</td>
+    <td><code>wait_agent</code>：先等全部 agent 再继续</td>
+    <td>前台：阻塞到完成。后台：结果以完成通知到达（可能在更晚的回合），Claude 等到通知才汇报</td>
+    <td>子 agent 总在后台；父 agent 在子 agent 空闲时收到报告，之后每多一轮工作再收一次</td></tr>
+  <tr><td class="dim">结果回到哪</td>
+    <td>父 agent 的邮箱（消息）</td>
+    <td>工具结果 / 完成通知</td>
+    <td>父 agent 的上下文（报告）</td></tr>
+  <tr><td class="dim">过程在哪看</td>
+    <td>只有根 agent 的文本渲染给用户</td>
+    <td>对话记录里是一行工具调用，形如 <code>code-improver(Suggest code improvements)</code>；输入框下方有子 agent 面板，<code>/tasks</code> 看详情</td>
+    <td>子会话</td></tr>
+  <tr><td class="dim">你运行中发消息</td>
+    <td>未核实</td>
+    <td>排队：不打断当前回合，列在对话里，回合结束后处理</td>
+    <td>未核实</td></tr>
+  <tr><td class="dim">怎么停</td>
+    <td><code>close_agent</code> 等协作工具</td>
+    <td><code>Esc</code> 中断当前回应或工具调用，保留已做的工作；任务列表里可单独停某个子 agent</td>
+    <td>未核实</td></tr>
+  <tr><td class="dim">被你停掉的子 agent</td>
+    <td>未核实</td>
+    <td>不会自动恢复；主 agent 再给它发消息会被拒绝，并被告知「该 agent 已被取消」</td>
+    <td>未核实</td></tr>
+</table>
+<p class="legend">「未核实」= 当日文档里没有查到明确说明，图中不作断言。</p>
+
+<h2><span class="no">4</span>Momo 目标（方案 B，已确认）</h2>
+<p class="lead">把第 1 节里那条红色虚线删掉，让「子 agent 汇报」只剩工具结果一条通道；再把参照工具的三条共同内核落成运行时约束。</p>
+<div class="diagram">
+<pre class="mermaid">
+sequenceDiagram
+  autonumber
+  actor U as 用户
+  participant M as 主 agent（一个回合）
+  participant P as 系统
+  participant S as 子 agent ×5
+  U->>M: 发任务继续
+  Note over M,P: 气泡 1 · 回合开始，周期开启
+  M->>P: dispatch ×5（阻塞，并行）
+  P->>S: 启动 5 条链，落周期锚点
+  Note over M,S: 主 agent 留在回合内等待<br/>气泡里 5 个条目实时显示各链状态与耗时
+  opt 你中途补充
+    U->>P: 补充一句话
+    P->>M: 约 8 秒内注入当前回合
+    M->>M: 旧气泡定格，回应落到你消息下方的新气泡
+    Note over M,S: 同一个回合、同一份上下文，子 agent 不受影响<br/>新气泡开头显示「继续等待 5 个子 agent」及各链条目
+    M->>P: wait_chains 恢复等待
+  end
+  opt 子 agent 请求裁决
+    S->>P: 需要队长裁决
+    P->>M: 注入当前回合
+    M->>P: dispatch_followup 下达决定（阻塞到结果返回）
+  end
+  S-->>P: 陆续完成并提交验收
+  P-->>M: 结果 + 验收指引，回注同一回合
+  Note over M: 逐链验收或打回（打回后追问，仍在本回合）
+  M->>P: 回合结束，守卫检查
+  P-->>M: 全部已表态，周期闭合
+  M-->>U: 最终回复（仍在气泡 1）
+  opt 你点输入框里的停止
+    U->>P: 停止
+    P->>S: 全部中断，记为「已中断」
+    P->>M: 回合立即中断，周期闭合，不再输出总结
+  end
+  Note over U,S: 全程只有你发消息才会出现新的主 agent 气泡<br/>唯一例外：预算耗尽后由你点「继续任务」
+</pre>
+</div>
+
+<h2><span class="no">5</span>逐项对照</h2>
+<table>
+  <tr><th style="width:15%">维度</th><th style="width:21%">Momo 现状 · 后台派发</th><th style="width:21%">Momo 现状 · 前台派发</th><th style="width:22%">参照工具</th><th style="width:21%">Momo 目标</th></tr>
+  <tr><td class="dim">谁对用户说话</td>
+    <td><span class="badge bad">主 agent，但每个气泡只答一条回执</span></td>
+    <td>主 agent</td>
+    <td>只有主 agent；子 agent 的输出不直接给用户</td>
+    <td><span class="badge ok">只有主 agent</span></td></tr>
+  <tr><td class="dim">子 agent 怎么回话</td>
+    <td><span class="badge bad">系统落【待验收】行并唤醒新回合</span></td>
+    <td>工具结果回注</td>
+    <td>汇报进入主 agent 上下文（工具结果 / 邮箱消息 / 完成通知）</td>
+    <td><span class="badge ok">工具结果回注，没有唤醒行</span></td></tr>
+  <tr><td class="dim">主 agent 等不等</td>
+    <td><span class="badge bad">2 分钟超时的轮询，超时即结束回合</span></td>
+    <td>等，周期内无超时</td>
+    <td>需要结果时显式等待</td>
+    <td><span class="badge ok">等，结构上走不掉（守卫兜底）</span></td></tr>
+  <tr><td class="dim">一个周期的主 agent 气泡数</td>
+    <td><span class="badge bad">N 条链，至少 N+1 个</span></td>
+    <td><span class="badge warn">你不补充时 1 个；追问、提问作答时会多</span></td>
+    <td>等待模式下 1 个；后台模式下主 agent 可先发状态、结果到达后再汇报</td>
+    <td><span class="badge ok">你不补充时 1 个；你补充几次，回应就多占几个</span></td></tr>
+  <tr><td class="dim">你中途发消息</td>
+    <td><span class="badge warn">主 agent 空闲，直接开新回合</span></td>
+    <td>注入当前回合，回应排在你消息下方的新气泡</td>
+    <td>Claude Code：排队到本回合结束</td>
+    <td><span class="badge ok">注入当前回合，回应排在你消息下方的新气泡</span></td></tr>
+  <tr><td class="dim">子 agent 过程在哪看</td>
+    <td colspan="2">气泡里的紫色 chip，点击原地展开</td>
+    <td>主 agent 回合里的一行；详情在子 agent 面板 / 子会话</td>
+    <td><span class="badge ok">气泡里的一行条目，点击打开运行面板并定位</span></td></tr>
+  <tr><td class="dim">怎么停</td>
+    <td><span class="badge bad">主 agent 空闲时气泡里没有停止按钮</span></td>
+    <td><span class="badge warn">气泡里，只管当前回合派出的链</span></td>
+    <td>一个键中断整轮；任务列表可停单个</td>
+    <td><span class="badge ok">输入框里一个按钮，全部停止</span></td></tr>
+  <tr><td class="dim">被你停掉的子 agent</td>
+    <td colspan="2"><span class="badge warn">显示「失败」，队长可能重派</span></td>
+    <td>Claude Code：不自动恢复，并告知主 agent 已取消</td>
+    <td><span class="badge ok">显示「已中断」，队长收到「不要重派」</span></td></tr>
+</table>
+
+<h2><span class="no">6</span>这说明要优化什么</h2>
+<div class="takeaway">
+  对照下来，三者关系的调整只有三件事，其余都是它们的推论：
+  <ol>
+    <li><strong>应答权收归主 agent。</strong>删除「系统回执唤醒主 agent 新回合」这条通道。子 agent 的事件只能通过主 agent 正在等待的工具结果、或注入通道进入回合。</li>
+    <li><strong>主 agent 拿齐结果前不结束回合。</strong>撤掉后台派发和「不必驻留等待」的提示词；追问也改成阻塞，这样打回返工同样留在本回合内。</li>
+    <li><strong>子 agent 在界面上降一级。</strong>气泡里只留一行工具调用样式的条目，过程进运行面板；停止只留输入框里一个入口，作用于整会话。</li>
+  </ol>
+  保留不变的部分：你中途补充仍然注入当前回合；子 agent 向你提问或请求授权仍走请求面板；主 agent 把决定交给你时仍可结束回合。
+</div>
+
+<footer>
+  <p><strong>依据</strong></p>
+  <ul>
+    <li>Momo 现状：分支 <code>feat/dispatch-scheduling-p1</code> 的 <code>router-service.ts</code>、<code>dispatch-wait.ts</code>、<code>cycle-guard.ts</code>、<code>prompt-hints.ts</code>；会话「验收测试1-3」消息实录（2026-11-23 19:56–20:44）。</li>
+    <li>Claude Code：<a href="https://code.claude.com/docs/en/sub-agents">Create custom subagents</a>、<a href="https://code.claude.com/docs/en/interactive-mode">Interactive mode</a></li>
+    <li>Codex：<a href="https://developers.openai.com/api/docs/guides/responses-multi-agent">Multi-agent（Responses API 指南）</a>、配置项 <code>features.multi_agent</code></li>
+    <li>opencode：<a href="https://opencode.ai/docs/agents/">Agents（V2 文档）</a></li>
+  </ul>
+  <p>三个工具迭代很快，细节以你手上的版本为准。标注「未核实」的格子是当日文档里没有查到明确说明的。</p>
+</footer>
+
+</div>
+<div id="mermaid-loading" class="loading">正在加载图表引擎…</div>
+<script>
+(function () {
+  // 按镜像顺序加载 Mermaid：单个来源 25 秒内没到位就换下一个（jsdelivr 在部分网络下极慢）
+  var sources = [
+    'https://registry.npmmirror.com/mermaid/11/files/dist/mermaid.min.js',
+    'https://unpkg.com/mermaid@11/dist/mermaid.min.js',
+    'https://fastly.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js',
+    'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js'
+  ];
+  var started = false;
+  function init() {
+    if (started || typeof window.mermaid === 'undefined') return;
+    started = true;
+  mermaid.initialize({
+    startOnLoad: false,
+    theme: 'base',
+    themeVariables: {
+      fontFamily: '-apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif',
+      fontSize: '14px',
+      primaryColor: '#eef3fd', primaryBorderColor: '#2b5fd9', primaryTextColor: '#1a2233',
+      lineColor: '#5b6780', secondaryColor: '#f5f7fb', tertiaryColor: '#ffffff',
+      noteBkgColor: '#fffbe8', noteBorderColor: '#d9b96a', noteTextColor: '#1a2233',
+      actorBkg: '#eaf0fd', actorBorder: '#2b5fd9', actorTextColor: '#1a2233',
+      signalColor: '#34405a', signalTextColor: '#1a2233',
+      labelBoxBkgColor: '#f5f7fb', labelBoxBorderColor: '#8a94ab', labelTextColor: '#1a2233',
+      loopTextColor: '#1a2233', sequenceNumberColor: '#ffffff'
+    },
+    sequence: { useMaxWidth: true, mirrorActors: false, messageMargin: 34, actorMargin: 64, noteMargin: 12, width: 170 },
+    flowchart: { useMaxWidth: true, htmlLabels: true, curve: 'basis', nodeSpacing: 30, rankSpacing: 44, padding: 12 }
+    });
+    window.mermaid.run({ querySelector: '.mermaid' }).then(function () {
+      var el = document.getElementById('mermaid-loading');
+      if (el) el.hidden = true;
+    }).catch(function () {
+      var el = document.getElementById('mermaid-loading');
+      if (el) el.textContent = '有图表没能渲染出来，请刷新重试';
+    });
+  }
+  function tryLoad(i) {
+    if (i >= sources.length) {
+      var el = document.getElementById('mermaid-loading');
+      if (el) el.textContent = '图表引擎加载失败：请检查网络后刷新页面';
+      return;
+    }
+    var settled = false;
+    var timer = setTimeout(function () {
+      if (!settled) { settled = true; tryLoad(i + 1); }
+    }, 25000);
+    var s = document.createElement('script');
+    s.src = sources[i];
+    s.onload = function () { clearTimeout(timer); settled = true; init(); };
+    s.onerror = function () { clearTimeout(timer); if (!settled) { settled = true; tryLoad(i + 1); } };
+    document.head.appendChild(s);
+  }
+  tryLoad(0);
+})();
+</script>
+</body>
+</html>
