@@ -49,7 +49,10 @@ cd /Users/stbearangel/dev/AiProject/moo-studio/.worktrees/dispatch-scheduling-p1
 grep -rnE "dispatch_bg|dispatch_gather|executeDispatchBg|executeGather|bgHandles|dispatch_status|dispatch_cancel" electron/src renderer/src --include="*.ts" --include="*.tsx" | grep -v "\.test\."
 grep -rnE "systemKickoff|deliverChainResult|tryDeliver|takeNextDeliverable|requeueUndelivered|awaitWake" electron/src --include="*.ts" | grep -v "\.test\."
 grep -rnE "hasOpenCycle|delegated|isFollowupRound|content\.bg|followup_round" electron/src renderer/src --include="*.ts" --include="*.tsx" | grep -v "\.test\."
+grep -rnE "list[A-Z][a-zA-Z]*|候选|选择器|resource\.list|/ *命令|slash" electron/src/main/resource electron/src/main/plugin renderer/src --include="*.ts" --include="*.tsx" | grep -v "\.test\."
 ```
+
+第四条是项目规则文件 W1 的「锚② 展示动词面」。只需对其中与 `dispatch_bg` / `dispatch_gather` / `dispatch_status` / `dispatch_cancel` 相关的命中逐条裁定；零命中就记下命令与退出码。
 
 - [ ] **Step 2: 写 W2 矩阵。行与裁定如下，每格附 Step 1 的 file:line**
 
