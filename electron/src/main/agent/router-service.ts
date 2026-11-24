@@ -53,6 +53,7 @@ import {
   disarmAllCycleHardTimers,
   sweepOrphanCycleAnchors,
   buildCycleTurnContext,
+  registeredCycleChainIds,
   type CycleEndOutcome,
   type CycleEndReason,
 } from './cycle-lifecycle';
@@ -965,6 +966,12 @@ export class RouterService {
     // C2 Task 3：通知携带链集快照（taskIds）——PM 子进程回合结束守卫的本地
     // 门控与查询载荷依据（锚点为权威，快照用于双源对账；快照丢失 = 守卫
     // 降级不触发，fail-open）。
+    // 裁定 R18（2026-11-24）：快照收敛为「锚点链集 ∩ registry 在册链」——与
+    // buildCycleTurnContext（task-config 的 cycleCtx.taskIds，R17）共享
+    // registeredCycleChainIds 同一口径。锚点全量会让丢失链（驱逐 / 崩溃重启
+    // 后 registry 无记录）经本通道重新进集：子进程 wait_chains 对其注册等待
+    // 而回执生产者已不存在——R17 堵住的挂起复发。新锚点分支的首链刚
+    // register 必在册，[taskId] 即过滤结果。
     if (roomId !== '' && isSessionLeader(roomId, dispatchFrom)) {
       try {
         const probe = hasOpenCycle(roomId);
@@ -973,7 +980,7 @@ export class RouterService {
         if (probe.open && probe.cycleNo !== undefined) {
           appendCycleTask(roomId, probe.cycleNo, taskId);
           cycleNo = probe.cycleNo;
-          cycleTaskSnapshot = cycleTaskIds(roomId, cycleNo);
+          cycleTaskSnapshot = registeredCycleChainIds(roomId, cycleNo);
         } else {
           cycleNo = insertCycleAnchor(roomId, [taskId]);
           cycleTaskSnapshot = [taskId];

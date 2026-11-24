@@ -294,20 +294,39 @@ export function endCycle(
 // === P1 Task 8（设计 2026-11-24 §6.7）：新回合周期语境构造 ===
 
 /**
+ * 锚点链集 ∩ registry 在册链（R17/R18 统一口径，P1 Task 9 提为共享函数）：
+ * 在册 = dispatchRegistry.get 有记录（任何状态——in_flight / done /
+ * cancelled / needs_input）。丢失链（CHAIN_SETTLED_CAP 驱逐 / 主进程崩溃
+ * 重启后内存态清零）不进集。消费方两处必须同口径（共享本函数，单一实现）：
+ *   - buildCycleTurnContext（task-config.cycleCtx.taskIds——R17）
+ *   - routeDispatch 的 notifyCycleContext 快照（R18——锚点全量会让丢失链经
+ *     该通道重新进集，R17 堵住的 wait_chains 挂起复发）
+ */
+export function registeredCycleChainIds(sessionId: string, cycleNo: number): string[] {
+  return cycleTaskIds(sessionId, cycleNo).filter(
+    (taskId) => dispatchRegistry.get(taskId) !== undefined,
+  );
+}
+
+/**
  * 构造新回合的周期语境（§6.7 周期同步下发）：会话无未闭合周期 → undefined
  * （TaskConfig 不带 cycleCtx，旧形态零变化）。有未闭合周期 →
  * { cycleNo, taskIds, receipts }：
- *   - taskIds：**锚点链集 ∩ registry 在册链**（R17 评审修复 2026-11-24）——
- *     在册 = dispatchRegistry.get 有记录（in_flight / done / cancelled /
- *     needs_input 任何状态）。丢失链（CHAIN_SETTLED_CAP 驱逐 / 主进程崩溃
- *     重启——后者正是「上一回合异常结束」家族）不进集：锚点全量进集会让
- *     wait_chains 把丢失链当集内链注册等待，而 cycleCtx 在场不武装 stage
- *     超时、回执生产者已不存在——等待无解除路径（评审 Important-1）。
+ *   - taskIds：**锚点链集 ∩ registry 在册链**（R17 评审修复 2026-11-24；
+ *     R18 起与 routeDispatch 的 notifyCycleContext 快照共享
+ *     registeredCycleChainIds 单一实现）。丢失链（CHAIN_SETTLED_CAP 驱逐 /
+ *     主进程崩溃重启——后者正是「上一回合异常结束」家族）不进集：锚点全量
+ *     进集会让 wait_chains 把丢失链当集内链注册等待，而 cycleCtx 在场不武装
+ *     stage 超时、回执生产者已不存在——等待无解除路径（评审 Important-1）。
  *     收敛后 wait_chains 对丢失链走集外分支立即 note 拒绝，非阻塞语义
  *     恢复（与 BgHandle 驱逐的 not_found 在「调用方立即拿到不存在信号」
- *     这一可见性维度同向）。守卫不受影响：主进程守卫以锚点为权威
- *     （listUndecidedCycleChains 读锚点 + 任务行），丢失链仍被引导
- *     accept / reject 路径（任务工具可独立操作，无需回执）。
+ *     这一可见性维度同向）。守卫并非不受影响：主进程守卫以锚点为权威
+ *     （listUndecidedCycleChains 读锚点 + 任务行），锚点链集仍有在册链时
+ *     丢失链被引导 accept / reject 路径（任务工具可独立操作，无需回执）；
+ *     但全丢失边界（锚点链集非空而 registry 全无记录）下本快照为空集，
+ *     子进程守卫发火门随空集静默关闭（无链不触发查询）——链的收口退化为
+ *     兜底机器（硬超时看门狗 / sweeper / 下次派发对账），这是 R17 取舍的
+ *     已知代价，注册在此防止「守卫不受影响」的过度声明。
  *   - receipts：非在途链的回执快照，**不论是否已消费都重放**（§6.7——新队长
  *     子进程的缓存是空的，已消费的链在旧进程死亡时缓存随之丢失）。逐链查
  *     dispatchRegistry：纯 in_flight（无 outcome）跳过——等待本回合自然
@@ -323,9 +342,10 @@ export function buildCycleTurnContext(sessionId: string): CycleTurnContext | und
   const cycleNo = probe.cycleNo;
   const taskIds: string[] = [];
   const receipts: CycleReplayReceipt[] = [];
-  for (const taskId of cycleTaskIds(sessionId, cycleNo)) {
+  for (const taskId of registeredCycleChainIds(sessionId, cycleNo)) {
+    // 类型收窄（registeredCycleChainIds 已保证在册——undefined 分支不可达，
+    // 仅满足 TS strict 的非空收窄；防御性 continue 不伪造数据）
     const chain = dispatchRegistry.get(taskId);
-    // 丢失链：不进集、不重放（无可证明的状态来源，不伪造数据）
     if (!chain) continue;
     taskIds.push(taskId);
     // 纯在途（无 outcome）——进集（有生产者，等待合法）但不生成回执
