@@ -166,7 +166,7 @@ Expected: FAIL，`replyToToolResult` / `getCachedReceipt` 未定义。
 
 - [ ] **Step 3: 实现**
 
-- `dispatch-wait.ts`：`PendingReply.resolve` 的值类型改为 `DispatchReply`，每个 resolve 值携带该等待对应的 `taskId`（`injected` / `cycle_ended` 控制标记同样：同一次注入打断的每条等待各自带自己的 taskId）。`handleTaskReply` 对终态回执（`completed` / `failed` / `needs_input` / `cancelled`）一律 resolve 并带 `status`，并照旧发送 `task_reply_ack`（ack 身份取注册时的 entry；主进程靠它知道该回执已被内联消费，不发则所有链都会在队长空闲时被落行）；其余状态值记 warn 后返回。没有等待者匹配的**终态**回执，taskId 在任一 `cycleSessions` 条目的 `taskIds` 里就写入 `chainReceipts`（ack 身份留空串）。每次等待返回都写入 `chainReceipts`。导出 `ChainReceipt`、`ReplyStatus`、`DispatchReply`、`replyToToolResult`、`getCachedReceipt`、`clearCachedReceipt`。系统附注原文见设计 §6.2。
+- `dispatch-wait.ts`：`PendingReply.resolve` 的值类型改为 `DispatchReply`，每个 resolve 值携带该等待对应的 `taskId`（`injected` / `cycle_ended` 控制标记同样：同一次注入打断的每条等待各自带自己的 taskId）。`handleTaskReply` 对终态回执（`completed` / `failed` / `needs_input` / `cancelled`）一律 resolve 并带 `status`，并照旧发送 `task_reply_ack`（ack 身份取注册时的 entry；主进程靠它知道该回执已被内联消费，不发则所有链都会在队长空闲时被落行）；其余状态值记 warn 后返回。没有等待者匹配的**终态**回执，taskId 在任一 `cycleSessions` 条目的 `taskIds` 里就写入 `chainReceipts`（ack 身份留空串）。每次**终态**等待返回都写入 `chainReceipts`；控制标记（`injected` / `cycle_ended`）不是回执，不入缓存——缓存命中优先级最高，入缓存会让 `wait_chains` 把标记当回执立即返回。导出 `ChainReceipt`、`ReplyStatus`、`DispatchReply`、`replyToToolResult`、`getCachedReceipt`、`clearCachedReceipt`。系统附注原文见设计 §6.2。
 - `registerWaitForTest(taskId, ackSessionId)`：测试文件内的辅助函数，用 `executeDispatch` 同款参数调起一次等待（mock 掉派发事件发送），返回等待的 Promise。它只存在于测试文件。
 - `runtime-entry.ts` 的 `dispatch:` 分支：`if (reply.status === 'completed' && dispatchInfo) dispatchInfo.toolCallsUsed = reply.toolCallsUsed;` 然后 `return replyToToolResult(reply)`。
 
