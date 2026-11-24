@@ -946,10 +946,12 @@ export class RouterService {
     }
 
     // C1 Task 2（spec §4/§5.1）：派发时周期锚点——会话无 open 锚点且派发者为
-    // 该会话主 agent（leader）→ 落新锚点行；同周期追加链 → taskIds 追加；
-    // followup 重派沿用原链 taskId（已在锚点集合），不落新锚点也不追加。
-    // 设计 2026-11-24 §6.3：后台派发已退役，DispatchContent.bg 字段整体删除，
-    // 锚点门不再豁免 bg（后续任务再撤销 followup_round 豁免）。
+    // 该会话主 agent（leader）→ 落新锚点行；同周期追加链 → taskIds 追加。
+    // 设计 2026-11-24 §6.3：撤销两处豁免——bg（后台派发已退役，DispatchContent
+    // 的 bg 字段整体删除）与 followup_round（原假设「追问沿用原链 taskId，已在
+    // 锚点集合」只对同周期追问成立）。追问轮照过锚点门：同周期追问沿用原链
+    // taskId，appendCycleTask 幂等不重复追加；跨周期追问旧链则把该链追加进
+    // 当前周期——否则其等待退回渐进超时，且回执在周期外唤醒队长。
     // 锚点建立/追加后通知 PM 子进程周期语境（其同步 dispatch 等待据此去 stage
     // 超时）。维护失败只 warn——派发链路不受影响（宁少周期不可断会话）。
     // C1 Task 5（spec §5.4）：新锚点落库时武装周期硬超时看门狗（settings
@@ -957,11 +959,7 @@ export class RouterService {
     // C2 Task 3：通知携带链集快照（taskIds）——PM 子进程回合结束守卫的本地
     // 门控与查询载荷依据（锚点为权威，快照用于双源对账；快照丢失 = 守卫
     // 降级不触发，fail-open）。
-    if (
-      roomId !== '' &&
-      content.followup_round !== true &&
-      isSessionLeader(roomId, dispatchFrom)
-    ) {
+    if (roomId !== '' && isSessionLeader(roomId, dispatchFrom)) {
       try {
         const probe = hasOpenCycle(roomId);
         let cycleNo: number;

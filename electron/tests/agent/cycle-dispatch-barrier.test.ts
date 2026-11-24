@@ -10,7 +10,8 @@
 //      - runtime-entry 级：runChatLoop 并行段（Promise.allSettled）真实回填
 //   ② 非周期语境 stage 超时原样（零回归硬门禁）：3/6min 渐进超时按既有边界触发
 //   ③ 首次派发落锚点：routeDispatch 无 open 锚点 + 派发者为会话 leader →
-//      insertCycleAnchor；同周期追加链 append 生效；followup 重派不落新锚点；
+//      insertCycleAnchor；同周期追加链 append 生效；追问轮不豁免锚点门
+//      （同周期追问幂等不追加、跨周期追问旧链追加进当前周期）；
 //      非 leader 派发不落锚点；PM runner 收到 cycle-context 通知
 //   ④ cycleNo MAX+1 派生：删除一条 anchor 后新插入不复用号
 //
@@ -63,6 +64,7 @@ import {
   appendCycleTask,
   hasOpenCycle,
   cycleTaskIds,
+  updateCycleAnchorStatus,
 } from '../../src/main/agent/cycle-state';
 import { RouterService } from '../../src/main/agent/router-service';
 import type { AgentRunner } from '../../src/main/agent/agent-runner';
@@ -539,18 +541,44 @@ describe('③ routeDispatch 派发时锚点', () => {
     expect(cycleTaskIds(sessChatId, 1)).toEqual(['T-cycle-a1', 'T-cycle-a2']);
   });
 
-  it('followup 重派（followup_round=true）→ 不落新锚点也不追加（原链已在集合）', async () => {
+  it('同周期追问：锚点 taskIds 不重复追加', async () => {
+    // 先 routeDispatch(t1)，再以 followup_round:true 重派 t1——锚点门不豁免
+    // 追问轮，走 appendCycleTask 幂等分支（taskId 已在集合，不重复追加）
     await routeDispatch({
-      body: '任务', task_id: 'T-cycle-fu', dispatch_from: 'inst-pm', dispatch_to: 'inst-sub1',
-      sub_stream_session_id: 'ss-cf1',
+      body: '任务', task_id: 't1', dispatch_from: 'inst-pm', dispatch_to: 'inst-sub1',
+      sub_stream_session_id: 'ss-fu1',
     });
     await routeDispatch({
-      body: '追问', task_id: 'T-cycle-fu', dispatch_from: 'inst-pm', dispatch_to: 'inst-sub1',
-      sub_stream_session_id: 'ss-cf2', followup_round: true,
+      body: '追问', task_id: 't1', dispatch_from: 'inst-pm', dispatch_to: 'inst-sub1',
+      sub_stream_session_id: 'ss-fu2', followup_round: true,
     });
 
     expect(anchorRows()).toBe(1);
-    expect(cycleTaskIds(sessChatId, 1)).toEqual(['T-cycle-fu']);
+    expect(cycleTaskIds(sessChatId, 1)).toEqual(['t1']);
+  });
+
+  it('跨周期追问旧链：旧链追加进当前周期', async () => {
+    // 周期 1 含 t1 且已闭合；开启周期 2 含 t2；再以 followup_round:true 重派
+    // t1——旧链必须加入当前周期锚点集，否则其等待退回渐进超时且回执在
+    // 周期外唤醒队长（设计 2026-11-24 §6.3）。闭合取锚点状态翻转原语
+    // （endCycle 闭合机器的权威终态信号，其余面与本门无关）
+    await routeDispatch({
+      body: '任务一', task_id: 't1', dispatch_from: 'inst-pm', dispatch_to: 'inst-sub1',
+      sub_stream_session_id: 'ss-xc1',
+    });
+    updateCycleAnchorStatus(sessChatId, 1, 'closed');
+    await routeDispatch({
+      body: '任务二', task_id: 't2', dispatch_from: 'inst-pm', dispatch_to: 'inst-sub2',
+      sub_stream_session_id: 'ss-xc2',
+    }, { runnerKey: 'inst-sub2' });
+    await routeDispatch({
+      body: '追问', task_id: 't1', dispatch_from: 'inst-pm', dispatch_to: 'inst-sub1',
+      sub_stream_session_id: 'ss-xc3', followup_round: true,
+    });
+
+    expect(anchorRows()).toBe(2);
+    expect(hasOpenCycle(sessChatId)).toMatchObject({ open: true, cycleNo: 2 });
+    expect(cycleTaskIds(sessChatId, 2)).toEqual(['t2', 't1']);
   });
 
   it('非 leader 派发 → 不落锚点（周期语境不开启，等待保持既有超时语义）', async () => {
