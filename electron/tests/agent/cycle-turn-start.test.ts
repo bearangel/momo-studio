@@ -8,7 +8,7 @@
 //   ① buildCycleTurnContext：无周期 → undefined；有周期 → 周期号 + 链集 +
 //      非在途链回执（纯 in_flight 跳过；done / needs_input / 已消费的都重放）
 //   ② cancelled 链如实重放 cancelled；链不在 registry（容量驱逐 / 重启丢失）
-//      跳过不伪造回执
+//      不进链集、不伪造回执（R17），新回合 wait_chains 对其立即 note 拒绝
 //   ③ RouterService.dispatchChatTask：周期未闭合 → 新回合 TaskConfig 带周期
 //      语境（mock runner 捕获）；无周期 → 字段缺席（旧形态零变化）
 //   ④ AgentRunner child.send：task-config IPC 载荷透传 cycleCtx（跨进程契约
@@ -54,9 +54,11 @@ import {
   sessionCycleCtx,
   cycleGuardScope,
   handleCycleGuardResponseIpc,
+  executeWaitChains,
   WAIT_RECEIPTS_CAP,
   __resetCycleStateForTest,
   __resetBgStateForTest,
+  __pendingWaitCountForTest,
 } from '../../src/main/agent/dispatch-wait';
 import type { CycleReplayReceipt, CycleTurnContext } from '../../src/main/agent/dispatch';
 import {
@@ -199,12 +201,13 @@ describe('buildCycleTurnContext（新回合周期语境构造）', () => {
     ]);
   });
 
-  it('链不在 registry（settled 容量驱逐 / 重启丢失）：跳过，不伪造回执', () => {
+  it('链不在 registry（settled 容量驱逐 / 重启丢失）：不进链集、不伪造回执（R17）', () => {
     seedOpenCycle(['t-evicted']);
     // 不注册链——锚点链集里有、registry 无（无可证明的状态来源）
 
-    const ctx = buildCycleTurnContext(sessChatId);
-    expect(ctx).toEqual({ cycleNo: 2, taskIds: ['t-evicted'], receipts: [] });
+    // R17：taskIds 收敛为「锚点链集 ∩ registry 在册链」——丢失链不进集
+    //（进集会让 wait_chains 注册无生产者、无 stage 超时的等待）
+    expect(buildCycleTurnContext(sessChatId)).toEqual({ cycleNo: 2, taskIds: [], receipts: [] });
   });
 });
 
@@ -440,6 +443,43 @@ describe('applyCycleCtxFromTaskConfig（task-config 消费）', () => {
 });
 
 // ══════════════════════════════════════════════════════════════════════════
+// ⑥b R17 行为锁：锚点含丢失链 + registry 无记录 → 新回合 wait_chains
+//    立即返回、不注册等待（丢失链不进重放链集——非阻塞语义）
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('R17 行为锁：丢失链在新回合 wait_chains 非阻塞', () => {
+  it('锚点含丢失链 + registry 无记录 → wait_chains 集外立即 note 拒绝，不注册等待', async () => {
+    // 场景：周期 2 未闭合（上一回合异常结束——主进程崩溃重启，registry 已丢，
+    // 锚点行持久仍开）。锚点链集 [t-lost, t-live]，registry 只有 t-live
+    // （t-live 模拟重启后已恢复在册的链；t-lost = 容量驱逐 / 重启丢失）。
+    // 周期语境经生产链路构造（buildCycleTurnContext）+ 生产入口
+    // （applyCycleCtxFromTaskConfig）应用——不经手构中间数据（契约测试面）
+    seedOpenCycle(['t-lost', 't-live']);
+    seedChain('t-live');
+    const ctx = buildCycleTurnContext(sessChatId);
+    expect(ctx).toEqual({ cycleNo: 2, taskIds: ['t-live'], receipts: [] });
+    applyCycleCtxFromTaskConfig({
+      type: 'task-config',
+      taskId: null,
+      executionSessionId: sessChatId,
+      body: '继续',
+      streamSessionId: 'ss-r17-1',
+      cycleCtx: ctx!,
+    });
+
+    // 新回合 wait_chains 对丢失链：不在链集 → 立即 note 拒绝（调用方立即拿到
+    // 「不存在」可见信号），绝不注册等待——否则等待无生产者、无 stage 超时
+    // （cycleCtx 在场不武装），只能靠用户注入/停止解除（评审 Important-1）
+    const r = await executeWaitChains(['t-lost'], makeRunConfig(), sessChatId, 'ss-r17-1');
+    expect(r.done).toHaveLength(0);
+    expect(r.notes).toHaveLength(1);
+    expect(r.notes[0]).toContain('t-lost');
+    expect(r.notes[0]).toContain('不存在');
+    expect(__pendingWaitCountForTest()).toBe(0);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
 // ⑦ runTaskChatLoop 接线锁：首次 LLM 请求前周期语境与回执缓存已就位
 // ══════════════════════════════════════════════════════════════════════════
 
@@ -529,7 +569,9 @@ describe('runTaskChatLoop 接线锁（首次 LLM 请求前应用周期语境）'
     // process.send 拦截：内部事件照收 + 守卫查询自动应答 allow——模拟真实主
     // 进程 routeCycleGuardQuery 裁决回路（agent-threads 项目 env 哨兵
     // MOMO_RUNTIME_CHILD=1 使守卫真实发火：注册 waiter + 5s 计时器；fake
-    // timers 下无人应答即永挂，wait-chains.test.ts ①同款处理）
+    // timers 下无人应答即永挂。与 wait-chains.test.ts ①的共同点仅在「按真实
+    // 主进程行为答 allow」——那边是测试体在受控时点手动应答，此处是拦截器
+    // 看到守卫查询即自动应答，无时序依赖）
     process.send = ((msg: unknown): boolean => {
       const m = msg as { type?: string; eventType?: string };
       if (m?.type === 'momo-internal-event' && m.eventType === 'io.momo-studio.cycle-guard-query') {

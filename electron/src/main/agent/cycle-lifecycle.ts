@@ -297,28 +297,38 @@ export function endCycle(
  * 构造新回合的周期语境（§6.7 周期同步下发）：会话无未闭合周期 → undefined
  * （TaskConfig 不带 cycleCtx，旧形态零变化）。有未闭合周期 →
  * { cycleNo, taskIds, receipts }：
- *   - taskIds：锚点链集全量（在途与非在途都在——子进程周期语境表需完整链集
- *     作 dispatch 等待注册 / wait_chains 准入的判定依据）
+ *   - taskIds：**锚点链集 ∩ registry 在册链**（R17 评审修复 2026-11-24）——
+ *     在册 = dispatchRegistry.get 有记录（in_flight / done / cancelled /
+ *     needs_input 任何状态）。丢失链（CHAIN_SETTLED_CAP 驱逐 / 主进程崩溃
+ *     重启——后者正是「上一回合异常结束」家族）不进集：锚点全量进集会让
+ *     wait_chains 把丢失链当集内链注册等待，而 cycleCtx 在场不武装 stage
+ *     超时、回执生产者已不存在——等待无解除路径（评审 Important-1）。
+ *     收敛后 wait_chains 对丢失链走集外分支立即 note 拒绝，非阻塞语义
+ *     恢复（与 BgHandle 驱逐的 not_found 在「调用方立即拿到不存在信号」
+ *     这一可见性维度同向）。守卫不受影响：主进程守卫以锚点为权威
+ *     （listUndecidedCycleChains 读锚点 + 任务行），丢失链仍被引导
+ *     accept / reject 路径（任务工具可独立操作，无需回执）。
  *   - receipts：非在途链的回执快照，**不论是否已消费都重放**（§6.7——新队长
  *     子进程的缓存是空的，已消费的链在旧进程死亡时缓存随之丢失）。逐链查
  *     dispatchRegistry：纯 in_flight（无 outcome）跳过——等待本回合自然
  *     settle，不伪造回执；其余生成回执（status：cancelled 取 'cancelled'，
  *     needs_input 链〔in_flight + outcome='needs_input'，子 agent standby 挂起
  *     中〕与其余 done 链一律取 chain.outcome ?? 'completed'——outcome 缺席的
- *     done 链按 completed 兜底）。链不在 registry（settled 容量驱逐 / 主进程
- *     重启丢失）→ 跳过：无可证明的状态来源，不伪造数据（BgHandle 驱逐同款
- *     not_found 语义）。
+ *     done 链按 completed 兜底）。
  * 消费方：RouterService.dispatchChatTask 构造 TaskConfig 时填充。
  */
 export function buildCycleTurnContext(sessionId: string): CycleTurnContext | undefined {
   const probe = hasOpenCycle(sessionId);
   if (!probe.open || probe.cycleNo === undefined) return undefined;
   const cycleNo = probe.cycleNo;
-  const taskIds = cycleTaskIds(sessionId, cycleNo);
+  const taskIds: string[] = [];
   const receipts: CycleReplayReceipt[] = [];
-  for (const taskId of taskIds) {
+  for (const taskId of cycleTaskIds(sessionId, cycleNo)) {
     const chain = dispatchRegistry.get(taskId);
+    // 丢失链：不进集、不重放（无可证明的状态来源，不伪造数据）
     if (!chain) continue;
+    taskIds.push(taskId);
+    // 纯在途（无 outcome）——进集（有生产者，等待合法）但不生成回执
     if (chain.status === 'in_flight' && chain.outcome !== 'needs_input') continue;
     receipts.push({
       taskId,

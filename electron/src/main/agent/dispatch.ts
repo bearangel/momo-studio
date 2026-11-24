@@ -88,10 +88,10 @@ export interface CycleReplayReceipt {
  */
 export interface CycleTurnContext {
   cycleNo: number;
+  /** 锚点链集 ∩ registry 在册链（R17）——丢失链不进集，wait_chains 对其集外立即拒绝 */
   taskIds: string[];
   receipts: CycleReplayReceipt[];
 }
-
 
 /** task_reply 消息内容（Matrix event type: io.momo-studio.task_reply） */
 export interface TaskReplyContent {
