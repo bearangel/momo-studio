@@ -120,7 +120,11 @@ it('completed 回执 resolve 为带状态的 DispatchReply', async () => {
   handleTaskReply({ task_id: 't1', status: 'completed', body: '报告正文', tool_calls_used: 4 });
   expect(await p).toEqual({ status: 'completed', body: '报告正文', toolCallsUsed: 4 });
 });
-it.each(['failed', 'needs_input'])('%s 回执 resolve 而不是 reject', async (status) => { /* 同上，断言 status 字段 */ });
+it.each(['failed', 'needs_input', 'cancelled'])('%s 回执 resolve 而不是 reject', async (status) => {
+  const p = registerWaitForTest('t1', 'sess-1');
+  handleTaskReply({ task_id: 't1', status, body: '正文', tool_calls_used: 0 });
+  await expect(p).resolves.toMatchObject({ status, body: '正文' });
+});
 it('replyToToolResult：completed 返回正文加验收附注', () => {
   const out = replyToToolResult({ status: 'completed', body: '报告', toolCallsUsed: 1 });
   expect(out.startsWith('报告')).toBe(true);
@@ -158,7 +162,7 @@ Expected: FAIL，`replyToToolResult` / `getCachedReceipt` 未定义。
 
 - [ ] **Step 3: 实现**
 
-- `dispatch-wait.ts`：`PendingReply.resolve` 的值类型改为 `DispatchReply`。`handleTaskReply` 对终态回执（`completed` / `failed` / `needs_input`）一律 resolve 并带 `status`；其余状态值记 warn 后返回。没有等待者匹配的**终态**回执，taskId 在任一 `cycleSessions` 条目的 `taskIds` 里就写入 `chainReceipts`（ack 身份留空串）。每次等待返回都写入 `chainReceipts`。导出 `ChainReceipt`、`ReplyStatus`、`DispatchReply`、`replyToToolResult`、`getCachedReceipt`、`clearCachedReceipt`。系统附注原文见设计 §6.2。
+- `dispatch-wait.ts`：`PendingReply.resolve` 的值类型改为 `DispatchReply`。`handleTaskReply` 对终态回执（`completed` / `failed` / `needs_input` / `cancelled`）一律 resolve 并带 `status`，并照旧发送 `task_reply_ack`（ack 身份取注册时的 entry；主进程靠它知道该回执已被内联消费，不发则所有链都会在队长空闲时被落行）；其余状态值记 warn 后返回。没有等待者匹配的**终态**回执，taskId 在任一 `cycleSessions` 条目的 `taskIds` 里就写入 `chainReceipts`（ack 身份留空串）。每次等待返回都写入 `chainReceipts`。导出 `ChainReceipt`、`ReplyStatus`、`DispatchReply`、`replyToToolResult`、`getCachedReceipt`、`clearCachedReceipt`。系统附注原文见设计 §6.2。
 - `registerWaitForTest(taskId, ackSessionId)`：测试文件内的辅助函数，用 `executeDispatch` 同款参数调起一次等待（mock 掉派发事件发送），返回等待的 Promise。它只存在于测试文件。
 - `runtime-entry.ts` 的 `dispatch:` 分支：`if (reply.status === 'completed' && dispatchInfo) dispatchInfo.toolCallsUsed = reply.toolCallsUsed;` 然后 `return replyToToolResult(reply)`。
 
@@ -343,7 +347,7 @@ git commit -m "feat(agent): 链事件不再唤醒队长新回合，未消费的�
 
 **Files:**
 - Modify: `electron/src/main/agent/dispatch-wait.ts`（`executeFollowup`、`inFlightFollowups`、`__resetBgStateForTest` 里对它的清理）
-- Test: Modify `electron/tests/agent/dispatch-followup.test.ts`、`electron/tests/integration/orchestration-e2e.test.ts`、`cycle-delivery-retirement.test.ts`
+- Test: Modify `electron/tests/agent/dispatch-followup.test.ts`、`runtime-orchestration-tools.test.ts`（followup 路由用例改为断言阻塞语义）、`electron/tests/integration/orchestration-e2e.test.ts`、`cycle-delivery-retirement.test.ts`
 
 **Interfaces:**
 - Consumes: Task 2 的 `waitForTaskReply` 新形状、`replyToToolResult`、`clearCachedReceipt`。
@@ -419,7 +423,7 @@ it('周期链集内的在途链可等待，包括上一回合留下的', async (
   applyCycleContext('sess-1', 7, ['t-old']);
   const p = executeWaitChains(['t-old'], config, 'sess-1', 'pm-2');
   handleTaskReply({ task_id: 't-old', status: 'completed', body: '旧链结果', tool_calls_used: 3 });
-  await expect(p).resolves.toEqual({ done: [{ taskId: 't-old', status: 'completed', body: '旧链结果', toolCallsUsed: 3 }], notes: [] });
+  await expect(p).resolves.toEqual({ done: [{ taskId: 't-old', status: 'completed', body: '旧链结果', toolCallsUsed: 3 }], notes: [expect.stringContaining('accept_task')] });
 });
 it.each([
   ['不在周期链集', ['t-x'], /不存在/],
