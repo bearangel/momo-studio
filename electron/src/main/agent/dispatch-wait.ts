@@ -28,6 +28,12 @@
 // （bgHandles 语义参照——迟到收割/B4(ii) 主进程补投的回合内替代路径，
 // 零独立唤醒消息）。
 //
+// P1 Task 7（设计 2026-11-24 §6.5）：wait_chains 准入从「本流被中断的链」
+// 扩为「本会话当前周期的链集」（cycleGuardScope 快照）——集外 / 已返回过 /
+// 裁决等待中的链一律立即返回，绝不注册等待（挂住的等待只能靠硬超时解）；
+// bgHandles 分支与 waitEntryFromBg 随 dispatch_bg 语义退出本执行体；
+// completed 条目在返回值 notes 追加一行验收指引。
+//
 // P1 runtime（2026-11-24 单回合响应 §6.6）：executeFollowup 阻塞化——追问
 // 先注册 waitForTaskReply 等待、后发送派发事件（与 executeDispatch 相同的
 // 防竞态纪律），挂起到回复返回；回复经 replyToToolResult 作为工具结果回到
@@ -118,6 +124,14 @@ interface PendingReply {
 /** pending dispatch 回执：task_id → 等待中的 Promise（主 agent 发出 dispatch 后注册） */
 const pendingReplies = new Map<string, PendingReply>();
 
+/**
+ * 测试用：读取当前在册等待数（P1 Task 7 wait_chains 准入回归锁——「集外 /
+ * 已返回过 / 裁决等待中的链一律立即返回、绝不注册等待」的不挂起断言）。
+ */
+export function __pendingWaitCountForTest(): number {
+  return pendingReplies.size;
+}
+
 // === C2 Task 1：wait_chains 恢复等待的支持状态（C1 终审 Important-1） ===
 
 /** 注入中断链在册记录（resolveCycleInject 写入）：taskId → 回执消费身份快照 */
@@ -128,9 +142,11 @@ interface InterruptedChainRecord {
 
 /**
  * 被注入中断的链册（本 PM 流派发、等待曾被 resolveCycleInject 打断）：
- * wait_chains 只对本册链恢复等待——未知 taskId 不注册（防跨队长抢占他人
- * 链回执的 ack 身份冒用）。生命周期与 pendingReplies 一致（runtime 子进程
- * 退出即失效；跨轮在途由主进程 DispatchRegistry 兜底）。
+ * **只保留作迟到终态回执入缓存的身份来源**（handleTaskReply 无等待者路径
+ * 据此取与原 dispatch 注册同源的 ack 身份）。P1 Task 7（设计 §6.5）起不再
+ * 是 wait_chains 的准入条件——准入改按周期链集判定，本册链与否与能否等待
+ * 无关。生命周期与 pendingReplies 一致（runtime 子进程退出即失效；跨轮在途
+ * 由主进程 DispatchRegistry 兜底）。
  */
 const interruptedChains = new Map<string, InterruptedChainRecord>();
 
@@ -1596,51 +1612,50 @@ export function executeCancel(
 
 // === C2 Task 1：wait_chains 恢复等待执行体（C1 终审 Important-1，spec §5.3） ===
 
-/** wait_chains 单链收割条目（快照副本——不持句柄/缓存引用） */
+/**
+ * wait_chains 单链收割条目（快照副本——不持缓存引用）。status 收紧为
+ * ReplyStatus（P1 Task 7）：缓存回执与注册等待的返回值都在该状态空间内，
+ * 收窄后任何漂移出枚举的赋值直接编译失败——不会悄悄落进「未知状态」。
+ */
 export interface WaitChainEntry {
   taskId: string;
-  status: string;
+  status: ReplyStatus;
   body?: string;
   toolCallsUsed?: number;
 }
 
-/** executeWaitChains 返回形状：done 已收割回执 / notes 不可等待链说明 */
+/** executeWaitChains 返回形状：done 已收割回执 / notes 不可等待链说明 + completed 验收指引行 */
 export interface WaitChainsResult {
   done: WaitChainEntry[];
   notes: string[];
 }
 
-/** bg 句柄 → wait_chains 收割条目（outcome 映射回执状态空间；cancelled 原样） */
-function waitEntryFromBg(taskId: string, h: BgHandle): WaitChainEntry {
-  if (h.status === 'cancelled') return { taskId, status: 'cancelled' };
-  return {
-    taskId,
-    status: h.outcome ?? 'completed',
-    ...(h.body !== undefined ? { body: h.body } : {}),
-    ...(h.toolCallsUsed !== undefined ? { toolCallsUsed: h.toolCallsUsed } : {}),
-  };
-}
-
 /**
- * 恢复等待（wait_chains 工具执行体）：对**既有链**按 taskId 注册等待——注入
- * 中断后队长决策「无需改动链」时调用，兄弟链继续跑、settle 回执回注为本工具
- * 结果（不产生独立唤醒消息）。分派优先级（每 taskId）：
- *   1. chainReceipts 缓存命中 → 立即返回（决策轮期间已 settle）+ 消费 ack
- *      （防主进程空闲补投唤醒——B4(ii) 回合内替代）
- *   2. bgHandles（dispatch_bg 链）→ 终态立即收快照 / 在途挂 gather waiter
- *      （收割同款语义，不新建等待机器）
+ * 恢复等待（wait_chains 工具执行体，设计 2026-11-24 §6.5）：对**本会话当前
+ * 周期链集内的在途链**按 taskId 注册等待——被用户补充 / 裁决打断后恢复等待，
+ * 或续作回合里接上上一回合留下的在途链，settle 回执回注为本工具结果（不产生
+ * 独立唤醒消息）。分派判定序（每 taskId；**不该等的一律立即返回、绝不注册
+ * 等待**——挂住的等待只能靠硬超时解）：
+ *   1. chainReceipts 缓存命中 → 立即产出条目 + 消费 ack（防主进程空闲补投
+ *      唤醒——B4(ii) 回合内替代）。已出结果的链（含裁决等待中的链——以
+ *      needs_input 回执缓存在册）在这里立即返回，队长不空等。
+ *   2. 不在本会话当前周期链集（cycleGuardScope 快照；含无周期语境的空集）
+ *      → note 拒绝不整体失败（gather not_found 先例）。interruptedChains 册
+ *      不再是准入条件（只保留作迟到回执入缓存的身份来源）；bgHandles 分支
+ *      已随 dispatch_bg 语义退出本执行体。
  *   3. pendingReplies 已持有（同轮并行 dispatch 在等）→ 不重复注册，note 说明
- *   4. interruptedChains 在册（本流注入中断链）→ 复用 waitForTaskReply 注册
- *      等待（周期语境不武装 stage 超时；非周期渐进超时原样；pmStream 在册
- *      ——后续注入仍可再次中断本等待）
- *   5. 未知链 → note 不整体失败（gather not_found 先例；且防跨队长 ack 冒用）
+ *   4. 其余（集内在途链）→ 复用 waitForTaskReply 注册等待。集内即周期语境
+ *      在场——等待不武装 stage 超时；pmStream 在册，后续注入 / 周期中止
+ *      仍可再次中断本等待
  *
- * 全部 settle 后一并返回（隐式 all 语义——恢复等待即等齐再决策）。等待返回的条目
- * 带真实状态（终态回执一律 resolve——设计 §6.2）：failed / needs_input / cancelled
- * 不再被记成 completed，正文为回执原文；等待再次被注入打断 / 周期结束时同样
- * 如实带出 injected / cycle_ended。超时的 reject 转为 done 条目（status=failed，
- * 正文为超时文案）——并行段 allSettled 兼容，失败可见不被吞；PM abort 原样
- * reject（回合中断不是收割结果——与 executeGather 的 abort 纪律一致）。
+ * 全部 settle 后一并返回（隐式 all 语义——恢复等待即等齐再决策）。等待返回的
+ * 条目带真实状态（终态回执一律 resolve——设计 §6.2）：failed / needs_input /
+ * cancelled 不再被记成 completed，正文为回执原文；等待再次被注入打断 / 周期
+ * 结束时同样如实带出 injected / cycle_ended。completed 条目在 notes 追加一行
+ * 验收指引（§6.5——与 §6.2 系统附注同文：队长通常在写终文前完成验收，而非
+ * 等回合末守卫拦截）。超时的 reject 转为 done 条目（status=failed，正文为
+ * 超时文案）——并行段 allSettled 兼容，失败可见不被吞；PM abort 原样 reject
+ * （回合中断不是收割结果——与 executeGather 的 abort 纪律一致）。
  */
 export async function executeWaitChains(
   taskIds: string[],
@@ -1660,8 +1675,14 @@ export async function executeWaitChains(
   const notes: string[] = [];
   const waits: Promise<void>[] = [];
   const cycleCtx = sessionCycleCtx(executionSessionId);
+  // 准入门 ② 的链集快照（单次取副本，判定序内不再重复读表）：会话不在周期表
+  // （无周期语境）时为 undefined——一切链都按集外拒绝（等待退给主进程补投 /
+  // 队长重派决策，不在本执行体空挂）。executionSessionId 缺失同判（无会话
+  // 上下文即无周期链集可言）。
+  const scopeTaskIds =
+    executionSessionId !== undefined ? cycleGuardScope(executionSessionId)?.taskIds : undefined;
   for (const taskId of uniqueIds) {
-
+    // ① 缓存命中 → 立即产出条目（已返回过 / 裁决等待中的链——不挂起）
     const cached = chainReceipts.get(taskId);
     if (cached) {
       entryById.set(taskId, {
@@ -1671,71 +1692,65 @@ export async function executeWaitChains(
         toolCallsUsed: cached.toolCallsUsed,
       });
       // 消费确认（spec §6.1）：缓存回执被 wait_chains 收割 = PM 已收到结果，
-      // ack 身份用注入中断时快照（与原 dispatch 注册同源）
+      // ack 身份用入缓存时的快照（等待返回取注册 entry / 中断链取中断前
+      // 注册 entry，均与原派发事件同源）
       sendTaskReplyAckForEntry(taskId, cached.ackSessionId, cached.ackAgentUserId);
       continue;
     }
 
-    const bg = getBgHandle(taskId);
-    if (bg) {
-      if (bg.status !== 'in_flight') {
-        entryById.set(taskId, waitEntryFromBg(taskId, bg));
-        continue;
-      }
-      waits.push(
-        new Promise<void>((resolveWait) => {
-          void addGatherWaiter(taskId, (h) => {
-            entryById.set(taskId, waitEntryFromBg(taskId, h));
-            resolveWait();
-          });
-        }),
-      );
+    // ② 不在本会话当前周期链集 → note 拒绝（不注册等待）
+    if (scopeTaskIds === undefined || !scopeTaskIds.includes(taskId)) {
+      notes.push(`任务链 ${taskId} 不存在（不在本周期链集内）`);
       continue;
     }
 
+    // ③ 已在等待中（同轮并行 dispatch）→ 不重复注册，note 说明
     if (pendingReplies.has(taskId)) {
       notes.push(`任务链 ${taskId} 已在本轮 dispatch 等待中——回执将由该等待送达，无需重复等待`);
       continue;
     }
 
-    if (interruptedChains.has(taskId)) {
-      waits.push(
-        waitForTaskReply(
-          taskId,
-          taskId,
-          config,
-          executionSessionId,
-          undefined,
-          signal,
-          cycleCtx,
-          pmStreamSessionId,
-        ).then(
-          (r) => {
-            // 真实状态照搬（P1 Task 2 resolve 化）：failed / needs_input / cancelled
-            // 的回执也走这里，记成 completed 会把失败的链报成完成
-            entryById.set(taskId, {
-              taskId,
-              status: r.status,
-              body: r.body,
-              toolCallsUsed: r.toolCallsUsed,
-            });
-          },
-          (err: unknown) => {
-            // PM abort 原样上抛（回合中断）；超时转收割条目（正文保留可见）
-            if (err instanceof Error && err.name === 'AbortError') throw err;
-            entryById.set(taskId, {
-              taskId,
-              status: 'failed',
-              body: err instanceof Error ? err.message : String(err),
-            });
-          },
-        ),
-      );
-      continue;
-    }
-
-    notes.push(`任务链 ${taskId} 不存在（未派发、非本流中断链或句柄已驱逐）`);
+    // ④ 集内在途链（含上一回合留下的——本进程无等待记录，唯一准入依据是
+    // 链集快照）→ 复用 waitForTaskReply 注册等待
+    waits.push(
+      waitForTaskReply(
+        taskId,
+        taskId,
+        config,
+        executionSessionId,
+        undefined,
+        signal,
+        cycleCtx,
+        pmStreamSessionId,
+      ).then(
+        (r) => {
+          // 真实状态照搬（P1 Task 2 resolve 化）：failed / needs_input / cancelled
+          // 的回执也走这里，记成 completed 会把失败的链报成完成
+          entryById.set(taskId, {
+            taskId,
+            status: r.status,
+            body: r.body,
+            toolCallsUsed: r.toolCallsUsed,
+          });
+        },
+        (err: unknown) => {
+          // PM abort 原样上抛（回合中断）；超时转收割条目（正文保留可见）
+          if (err instanceof Error && err.name === 'AbortError') throw err;
+          entryById.set(taskId, {
+            taskId,
+            status: 'failed',
+            body: err instanceof Error ? err.message : String(err),
+          });
+        },
+      ),
+    );
   }
   if (waits.length > 0) await Promise.all(waits);
+  // completed 条目追加验收指引（§6.5）：一行/链、按入参顺序，与 §6.2 系统附注
+  // 同文（含 accept_task / reject_task / dispatch_followup 的可执行参数）。失败
+  // 态与控制标记不附——无验收动作可指引
+  for (const id of uniqueIds) {
+    if (entryById.get(id)?.status === 'completed') notes.push(completedSystemNote(id));
+  }
   return { done: uniqueIds.filter((id) => entryById.has(id)).map((id) => entryById.get(id)!), notes };
 }
