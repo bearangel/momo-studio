@@ -194,13 +194,15 @@ describe('任务级取消/暂停回执（task-level user-action receipts）', ()
     // 不唤醒：PM runner 零派发
     expect(spies.executeTask).not.toHaveBeenCalled();
 
-    // 同步等待立即解除：PM runner 收到 failed 回执（真身 body，非超时文案）
+    // 同步等待立即解除：PM runner 收到 cancelled 系统回执（Task 11：明确的
+    // 「不要重派」指示，而非会被队长立刻重派的 failed）
     const notified = spies.notifyTaskReply.mock.calls
       .map((c) => c[0] as { taskId: string; status: string; body: string })
       .find((n) => n.taskId === 'T-tuc-1');
     expect(notified).toBeDefined();
-    expect(notified?.status).toBe('failed');
-    expect(notified?.body).toContain('任务已被用户取消');
+    expect(notified?.status).toBe('cancelled');
+    expect(notified?.body).toContain('已被用户取消');
+    expect(notified?.body).toContain('不要重新派发');
 
     // 链终态：done + userStopped + userStopKind（deliverChainResult 标题分支的依据）
     expect(dispatchRegistry.get('T-tuc-1')?.status).toBe('done');

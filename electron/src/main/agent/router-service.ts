@@ -1068,6 +1068,36 @@ export class RouterService {
   }
 
   /**
+   * 队长侧回执改写（Task 11）：链因用户动作落终态（status='cancelled' 或
+   * userStopped）时，发给 PM 的回执统一改写为 cancelled 系统回执——队长内联
+   * 等待（dispatch-wait）收到的是明确的「不要重派」正文，而非子 agent 被中止
+   * 后自发的 failed (中断)（否则队长会把用户止损误读成子 agent 失败而立刻重派）。
+   * 回执先于取消到达的竞态（子 agent 回 completed、链已 cancelled）同理以注册
+   * 表为准——本函数只看句柄，天然覆盖。正常终结（无用户动作）原样返回 fallback。
+   *
+   * @param h 链句柄（转发时刻的注册表真相——迟到回执不覆盖终态，句柄即权威）
+   * @param fallback 无用户动作时的原样回执（子 agent 原始 task_reply 转换结果
+   *        或 settle 联动的 failed 回执）
+   */
+  private toPmReceipt(
+    h: DispatchChainHandle,
+    fallback: TaskReplyNotification,
+  ): TaskReplyNotification {
+    if (h.status === 'cancelled' || h.userStopped === true) {
+      // verb 随用户动作细分：暂停 / 取消 / 停止（runtime 停止与缺省同文案）
+      const verb =
+        h.userStopKind === 'task-paused' ? '暂停' : h.userStopKind === 'task-cancelled' ? '取消' : '停止';
+      return {
+        taskId: h.taskId,
+        status: 'cancelled',
+        body: '【系统回执】该子 agent 已被用户' + verb + '。不要重新派发这条链，等用户指示后再处理。',
+        toolCallsUsed: 0,
+      };
+    }
+    return fallback;
+  }
+
+  /**
    * task_reply event → 通知正在执行该 task 的 PM runtime。
    * 把 snake_case content 转成 camelCase notification 后调用 AgentRunner.notifyTaskReply，
    * runner 内部按 taskId 匹配 activeTasks 找到对应子进程并 IPC 推送。
@@ -1105,6 +1135,13 @@ export class RouterService {
         : {}),
     };
 
+    // Task 11：转发前以注册表为准——链因用户动作落终态（cancelled / userStopped）
+    // 时改写为 cancelled 系统回执（「不要重派」正文）。覆盖两类竞态：子 agent
+    // 被中止后自发的 failed (中断) 迟到回执、先于取消到达的 completed——队长
+    // 收到的都是明确的 cancelled 指示，而非会被立刻重派的原始回执。
+    const chain = dispatchRegistry.get(taskId);
+    const receipt = chain ? this.toPmReceipt(chain, notification) : notification;
+
     // reply_to 存在时直接定位目标 PM runner（避免广播）
     const targetAssignmentId =
       assignmentId ?? (typeof content.reply_to === 'string' ? content.reply_to : undefined);
@@ -1112,13 +1149,13 @@ export class RouterService {
     if (targetAssignmentId) {
       const runner = this.opts.runners.get(targetAssignmentId);
       if (runner) {
-        await runner.notifyTaskReply(notification);
+        await runner.notifyTaskReply(receipt);
       }
       return;
     }
     // 未指定 runner → 广播（保留给调用方未解析目标时的兜底）
     for (const runner of this.opts.runners.values()) {
-      await runner.notifyTaskReply(notification);
+      await runner.notifyTaskReply(receipt);
     }
   }
 
@@ -1811,7 +1848,11 @@ export class RouterService {
       this.maybePushLaneStatus(taskId); // lane-status：终态即时推送
       const runner = this.opts.runners.get(handle.pmAssignmentId);
       runner
-        ?.notifyTaskReply({ taskId, status: 'failed', body })
+        ?.notifyTaskReply(
+          // Task 11：改写为 cancelled 系统回执（「不要重派」正文）——用户止损
+          // 不能被队长误读成子 agent 失败而立刻重派
+          this.toPmReceipt(handle, { taskId, status: 'failed', body }),
+        )
         .catch((err: unknown) =>
           logger.warn('用户停止回执通知 PM 失败', {
             taskId,
@@ -1859,7 +1900,11 @@ export class RouterService {
     this.maybePushLaneStatus(taskId); // lane-status：终态即时推送
     const runner = this.opts.runners.get(handle.pmAssignmentId);
     runner
-      ?.notifyTaskReply({ taskId, status: 'failed', body })
+      ?.notifyTaskReply(
+        // Task 11：改写为 cancelled 系统回执（「不要重派」正文，verb 随取消/暂停
+        // 细分）——用户止损不能被队长误读成子 agent 失败而立刻重派
+        this.toPmReceipt(handle, { taskId, status: 'failed', body }),
+      )
       .catch((err: unknown) =>
         logger.warn('任务级用户动作回执通知 PM 失败', {
           taskId,
