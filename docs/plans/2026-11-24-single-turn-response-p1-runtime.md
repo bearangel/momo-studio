@@ -97,6 +97,7 @@ Expected: 文件存在，「门禁」节有 8 行答案，「反查」节存在�
 
 **Files:**
 - Modify: `electron/src/main/agent/dispatch-wait.ts`（`waitForTaskReply`、`handleTaskReply`、`resolveCycleInject`、`resolveCycleEnded`、`ChainReceipt`）
+- Modify: `electron/src/main/agent/dispatch.ts`（`TaskReplyContent['status']` 与 `VALID_REPLY_STATUSES` 加入 `cancelled`——`parseTaskReply` 是回执状态的闸口，不放行则 `cancelled` 回执在入口被丢弃）
 - Modify: `electron/src/main/agent/runtime-entry.ts`（`doExecuteTool` 的 `dispatch:` 分支）
 - Test: Create `electron/tests/agent/dispatch-result-shape.test.ts`；Modify `electron/tests/agent/dispatch-wait.test.ts`、`cycle-inject.test.ts`、`wait-chains.test.ts`、`adjudication-routing.test.ts`（凡是断言「失败回执 → reject」的用例）
 
@@ -177,7 +178,7 @@ Expected: PASS。因 resolve 化而失败的既有用例，把 `rejects.toThrow`
 - [ ] **Step 5: 提交**
 
 ```bash
-git add electron/src/main/agent/dispatch-wait.ts electron/src/main/agent/runtime-entry.ts electron/tests/agent
+git add electron/src/main/agent/dispatch-wait.ts electron/src/main/agent/dispatch.ts electron/src/main/agent/runtime-entry.ts electron/tests/agent
 git commit -m "feat(agent): 派发等待统一为带状态的 resolve，等待返回即入回执缓存"
 ```
 
