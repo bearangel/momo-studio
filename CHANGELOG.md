@@ -6,6 +6,46 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 单回合应答模型 P1–P4（阻塞派发 / 停止 / 子 agent 条目 / 清场收官）
+
+依据 spec `docs/specs/2026-11-24-single-turn-response-design.md`（子 agent = 阻塞工具调用——派发工具调用保持 pending 直到链 settle、链事件零唤醒、回执经 tool_result 内联返回），四切片按 §14 分期实施；叙事依据为三份交接备忘（`docs/analysis/2026-11-25-single-turn-response-{p1,p2,p3}-handoff.md`）+ P4 各任务报告。**与既有文档的关系**：周期模型 spec（§5.1/§5.4/§8.5/§9/§11 五处）与双派发链路评估备忘（「保留两入口」结论）已加作废注记（2026-11-25 文档收口）；下方「对话周期模型 C1–C4」条目保留为历史账本，其中 bg 逃生口 / 结束周期强制聚合 / 回执投递唤醒等语义已被本条目覆盖。
+
+### 单回合应答模型 P1（运行时不变量）
+- **派发阻塞化**（f0a2a70e 等，spec §6.1/§6.2）：`dispatch:<slug>` / `dispatch_followup` 工具调用保持 pending 直到链 settle，tool_result = 链回执摘要（`DispatchReply { taskId, status, body, toolCallsUsed }` 统一形状）；周期语境（cycleCtx）同步等待不武装 3/6min stage 超时（持续到 settle / 周期事件），非周期语境渐进超时零变化；周期锚点门（leader 首派落锚点 / 同周期追加 / 周期语境同步）沿用周期模型 C1 机器
+- **工具面收窄，bg 退役第一步**（ef8d2bad，§6.1）：队长工具面撤下后台派发族 dispatch_bg / dispatch_gather / dispatch_status / dispatch_cancel——`builtin-tools.ts` 工具定义、`runtime-entry.ts` bg/gather/cancel 路由分支与 F2 回链、`DispatchContent.bg` 线协议字段、prompt 教学两节（改写为「拆分原则限当前任务 + 回合纪律」，§6.9）一并删除；bg 执行体族成为死代码（P4 清）
+- **链事件零唤醒**（7ca20865，INV-3/INV-5 / §6.4）：链事件不再 `routeUserChat({systemKickoff:true})` 唤醒队长新回合——未消费回执只落链内系统行（persistChainReceipt，落库失败不抛只 warn），裁决经 steer 注入送达挂起回合，回执投递 followup 轮豁免删除；锚点门 followup 轮豁免撤销（384c9a6b，§6.3 周期锚点豁免反转——同周期追问幂等不追加、跨周期追问旧链加入当前周期、无 open 周期照过锚点门开新周期）
+- **周期语境收敛**（R17/R18）：task-config `cycleCtx` 与 `routeDispatch` `notifyCycleContext` 快照同口径经 `registeredCycleChainIds`（cycle-lifecycle.ts）收敛为「锚点 ∩ registry 在册链」
+- **守卫 / 人工答复 / 预算收尾**：回合结束守卫承认队长 `request_human(relatedTaskId)` 登记的问题包（`hasOpenLeaderQuestion`，拦截指令按处置三组分栏）；人工答复 `deliverHumanAnswer` 注入分流（不再无条件唤醒）；用户单独停掉的链以 `cancelled` 回执回队长（「已被用户停止，不要重派」）；预算耗尽统一 `budget_exhausted`（R21：`maxToolCalls=0` 禁用档除外）
+- e2e 锁：`cycle-sync-roundtrip` 场景①三断言（零 systemKickoff / 恰一条顶层队长行 / 周期内零【待验收】行）
+
+### 单回合应答模型 P2（停止）
+- **停止 = 本会话急停，唯一入口在输入框底行右端**（0926e9d2，§8.3）：`useSessionRunning` hook（sessionHasRunningTurn ∨ hasOpenCycle 布尔 selector）+ Square 停止按钮——不做二次确认、无 Esc 快捷键（§16 #1）；hover 红、停止中 5s 兜底解除、readOnly 隐藏
+- **`RouterService.stopAll` 六步完整急停**（a36a556a，§8.2）：①清注入合批队列（clearPendingCycleInject）→②取消链（cancelBySession 循环）→③中止流（abortTasksBySession，每条流武装 5s 强杀兜底）→④关人工请求（closeSessionHumanRequests 单点出口 + repo cancelPendingBySession 会话级）→⑤endCycle('user') 闭周期→⑥清待投递；各步 fail-soft，hub delegation-ports 共用即得语义
+- **endCycle('user') = 停止语义**（be2b1c86，§8.1）：不登记问题包、零聚合 steer（仅 timeout 注入）、未收口链 verdict 一律 `interrupted`——verdict 四值契约两端（electron 产 / renderer `cycle-rows.ts` 解析 / RunPanel variantLabel「用户停止」）
+- **旧停止面退役**（050ddeec，§8.4）：IPC `agent:abortTurn` / `cycle:end` 双通道六层两端删除；气泡 streaming 停止按钮、工具条「结束周期」按钮 + ConfirmDialog 二次确认一并退役（周期模型 spec §8.5 的「结束周期」由本切片停止按钮取代，该 spec 已加注）；保留三通道：`session:stopAll`（会话级）/ `dispatch:cancelChain`（链级，在途面板）/ `agent:abortStream`（流级——其三层暴露随后 P4 删除）
+- **续期卡真停**（9f753780，§16 #16）：BudgetRenewalCard「就此停止」改调 `stopAll`，不再只改卡片显示
+- 停止端到端回归锁：`electron/tests/agent/stop-all-emergency.test.ts`（六步时序 + ②→③ 探针锁，P4 Task 6 补强）
+
+### 单回合应答模型 P3（子 agent 条目）
+- **条目组件 SubAgentEntry**（c1f2cc59，§9.1/§9.2）：ToolCallChip 同样式不可展开行；状态/文案/色调单源 `lib/sub-agent-entry.ts` `entryVisualFor`（主路径 8 格 + 回落 7 格，`Record` 编译期强制）；条目显示链实时状态（§16 #18——被打断的等待不再误判已完成）；aria-label 含可见元信息段（P4 Task 4 补，Label in Name）
+- **数据链与计数换源**（b9f1df0f，§9.2/§9.1 末条）：`streamSessionId → taskId（buildStreamTaskIdMap）→ task 行 + lane 推送 → deriveEntryState（task 终态 > live > task 推导）→ entryVisualFor`；气泡在途/完成计数与条目视觉同一谓词族（isEntryInFlight / isChainInFlight / isDispatchInFlight）
+- **点击定位**（c9e36522，§9.3）：`focusChain(taskId, cycleNo)` 定位 + 链卡自动展开（派单空窗回落 `focusCycle(openCycleNo)` 分组定位；无周期 no-op）；`RunChainCard` 全受控展开
+- **气泡断开衔接**（e4d04ab3，§9.1 衔接段）：rolled 旧行「已收到你的补充，回应见下方」+ 新气泡承接块「继续等待 N 个子 agent」+ 在途链条目重复视图（live，正文去重、N=0 隐藏）
+- **退役面**（c1f2cc59）：DispatchChip / SubAgentSection 组件与测试退役；单链停止入口收敛到「在途任务」面板；delegated 历史段只读兼容保留（§9.5）
+- **e2e 如实披露**：`tests/e2e/hub-distribution.spec.ts` 场景断言已按 P3 新形态改写（:2200-2260，typecheck 过）；单 spec 实跑 5/14 通过——serial 链在场景 3 被既有 UI 稳定性问题阻塞（「设置」按钮 element detached，与 P3 改动零交集），**目标场景 16（条目忙态 + 在途面板停止）未执行**：P3 的 e2e 断言无真实 App 端到端证据，按环境受阻归 **App 级验收（momo-acceptance）**，非代码缺口
+
+### 单回合应答模型 P4（清场收官，cf0bbe1e..f16d2b3c）
+- **bg 执行体族删除**（37032a83，Task 1）：`dispatch-wait.ts` bg 句柄表（BgHandle / bgHandles / gatherWaiters 及种子与复位测试缝）与 executeDispatchBg / executeGather / executeStatus / executeCancel 执行体、handleTaskReply bg 分支；R16 校验 b 恒真化简（bg 表写者全删后第二析取项恒假，等价性论证在案）；`dispatch-bg.test.ts` 整文件（725 行）、interrupt-cascade-e2e 场景 2、orchestration-e2e bg 两场景退役，12 个测试文件 `__resetBgStateForTest` 拆卸链全清；导出面防回潮锁（dispatch-wait.test「模块导出面不含 bg 派发族」）
+- **自动投递死路径 + 不可达呈现删除**（06797138，Task 2）：`deliverAcceptanceToPm` 空壳（P1 后仅 info 日志）与 `router-bootstrap` sink 装配/拆卸；MessageList LaneBlock 分支（结构性证明：泳道分组谓词 ⟹ panelMode，对任意输入不可达、含历史数据）与里程碑 chip else 臂；**RunPanel 兜底组「全部完成」标记（评估备忘 B-1）删除——历史会话可见变化**：存量 bg/delegated 会话打开运行面板不再显示该收口标记（回归锁改「B 软收口标记已退役」不存在锁，旧 testid + 可见文案双口径防回潮）；兜底组 title 同步改「（存量会话链 / 锚点维护失败兜底）」
+- **LaneBlock 组件整体退役**（32eb58ca，P4-R12）：组件 + 测试删除（生产零挂载、唯一代码引用即自养测试——切片 4「无死导出」优先于 spec 附录 A.4「保持不动」，A.4 已加括注）；`formatAgoLabel` 迁 `renderer/src/lib/relative-time.ts`（原格式锁迁 `relative-time.test.ts`，RunChainCard 改引新家）
+- **死通道与死原语删除**（e08fbf42，Task 3）：`agent:abortStream` 三层暴露（preload 成员 / types 声明 / stream-relay handler，registerStreamIpc 随之成空壳整删；内部 `abortStreamBySessionId` 保留——session-lane 在用）；`dispatchRegistry.cancelByPmStream`（仅测试自养；`cancelBySession` 保留——stopAll 消费）；`takeDeliverable` 复数版（唯一投递通道是 takeNextDeliverable，直读核实非同一循环）；acceptance 第四通道整链——`'dispatch-acceptance'` 线协议槽 + `setDispatchAcceptanceSink` / `emitDispatchAcceptance` / `DispatchAcceptanceEvent` + agent-runner 回放分支 + 4 个测试文件观察面（hub / 桥零消费实证，同仓同版原子删，submitRun 行为等价——主进程侧本就无装配面）
+- **命名与注释族**（1a96bd90 + 046eaca1 + 1754ce2a，Task 4/5）：`resolveWakeTarget→resolveDeliveryTarget`、`HumanAnswerKickoff→HumanAnswerDelivery`（类型 / setter / 模块变量全仓一致，行为零变化）；「唤醒→投递」词汇收敛与注释漂移收口（D1–D21 打勾表；prompt 文案〔accept_task / reject_task 描述、request_adjudication 标题措辞〕先行为实证后改写）
+- **测试补强与回归锁**（409b91de + 9aa4a16a + ed08c25e + 905c4ede + f16d2b3c，Task 5/6/7a）：P1 交接清单十一项（守卫查询 wire 级发出 / 落库失败零行 / progress_pct 透传 / followup 无 open 周期防回潮 / `ChainReceipt.status` 类型收窄 / prompt-hints 拆分原则逐行内容锁等）+ P2/P3 补强（停止按钮兜底定时器句柄锁 / stopAll 失败保持 disabled / stopAll ②→③ 时序探针 / 续期卡重试清旧 error / 锁 12 归属迁 `MessageList.test` / 墙钟冻结）+ `completed-tool-result` 夹具单源化（三份同构内联去重）+ B-1 前提自证
+- **测试侧修复**（135561f9 + 6e2229dd，Task 6）：iserror-propagation 孤儿泄漏（fake-mcp 常驻子进程不收尸 → PPID=1 收养；afterEach 统一 `stopAllMcpForWorkspace`——修复后全量孤儿计数 0）；view-server 并发 flaky 确定性化（真实 sleep 对 20ms tick 下注 → 假时钟逐 tick 推进，断言随精确 tick 数收紧，非 skip 非加大超时）；hub-distribution spec lint 清理（6 条 no-unused-vars）
+- **产品侧修复（清场中发现）**（14ac0ccf + b70951ab，Task 6/7a）：`electron/src/main/sandbox/process-registry.ts` `readCwds`——孤儿清扫的 lsof 批查整块失败（块内任一 pid 已退出 → exit 1 抛错整块丢弃 / 并发高压超时同型）导致候选静默漏杀（3 fork 施压 4/9 复现 + `killed:0` 插桩取证）；修复 = 失败分半递归重试（损失收敛到单 pid，单 pid 失败=已退出/权限按原语义跳过）+ 30s 整批 deadline + 超时半行加固（stdout 未以换行结尾的截断行丢弃）+ 预算耗尽 warn 日志；修复后施压 9/9 全绿——boot 存量清扫在繁忙主机上同样受益
+- **文档收口**（本提交，Task 7）：周期模型 spec §5.1/§5.4/§8.5/§9/§11 作废注记（逐条对代码事实与提交哈希）+ 双路径评估备忘「保留两入口」结论作废注记（含 B-1 对历史会话可见变化的披露）+ 单回合 spec 附录 A.4 LaneBlock 括注（P4-R12）与 A.5 清偿记录（逐项注明 P1/P4 删除提交）+ 本条目
+- **全量验证**：根 typecheck 双 workspace 0 错误（EXIT=0）；双 ws 全量 EXIT=0——electron **664 文件 passed | 4 skipped（668）/ 6690 用例 passed | 12 skipped（6702）**、renderer **272 文件 / 3888 用例全绿**（2026-11-25 Task 7 终验，单次通过零隔离复跑）；全量后孤儿进程计数 **0**（Task 6 修复 iserror-propagation 泄漏后的首次全量复核）；renderer 全量 lint 2 error / 9 warning 均为 P4 基线 cf0bbe1e 既有（涉及文件与 ESLint 配置在 P4 范围内零改动——`RightDock.tsx` 未用导入 `PanelBottomOpen`、`ResumeNotice.tsx` 未用函数 `dismissIfTerminal`，留待控制方裁定是否随本切片顺带清）
+
 ## [未发布] — 对话周期模型 C4（收官：退役清理 + 呈现遗留收口 + 基线清偿）
 
 依据 spec `docs/specs/2026-11-22-conversation-cycle-model-design.md` §9（机器退役清单——Ruling：退役=语境条件化而非删除，周期语境跳过、bg/无周期语境保留），实施计划 `.superpowers/sdd/2026-11-22-cycle-model-c4/`（两任务）；承接 C3 评审遗留（未分组链兜底组 / 合并卡 affordance / 里程碑 chip 死交互）与 C3-T4 场景锁。

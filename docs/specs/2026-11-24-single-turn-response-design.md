@@ -568,9 +568,17 @@ roomId !== '' && isSessionLeader(roomId, dispatchFrom)
 
 - 守卫与周期 e2e 回归伞：`agent/cycle-closing-guard.test.ts`、`integration/cycle-closing-roundtrip.test.ts`、`integration/cycle-sync-roundtrip.test.ts`、`agent/cycle-summary.test.ts` 的守卫接线。其中 `cycle-closing-roundtrip` 场景③（没有提问的未决链被拦 3 次后升级闭合）保持，另增「登记提问后放行」的用例。
 - 只把 `dispatch_bg:writer` 当样本工具名的用例（`agent/llm-provider.test.ts`、`agent/stream-relay-args-fidelity.test.ts`）。
-- 只把回执行当呈现样本的 renderer 用例（`SystemEventCard.test.tsx`、`LaneBlock.test.tsx`、`lib/locate-message.test.ts` 等）。
+- 只把回执行当呈现样本的 renderer 用例（`SystemEventCard.test.tsx`、`LaneBlock.test.tsx`、`lib/locate-message.test.ts` 等）。（**括注 2026-11-25**：`LaneBlock.test.tsx` 未按「保持不动」处置——控制方裁定 P4-R12，切片 4「无死导出」优先：组件生产零挂载、唯一代码引用即其自养测试，`32eb58ca` 将组件与测试一并删除，`formatAgoLabel` 迁 `renderer/src/lib/relative-time.ts`，原格式锁迁 `relative-time.test.ts`。）
 - hub 跨节点委派的 `Delegated` 概念与后台派发无关，不动。
 
 ### A.5 退役后的符号级死代码
 
 没有整份生产文件只被这些测试引用，死代码都是符号级。清点确认的无消费方符号集中在：`dispatch-wait.ts`（后台句柄表与 gather / status / cancel 执行体）、`runtime-entry.ts`（bg / gather / cancel 路由分支与 F2 回链）、`builtin-tools.ts`（两个工具定义）、`prompt-hints.ts`（两节文案）、`dispatch.ts` 的 `bg` 字段、`router-service.ts` 的 bg / followup 豁免与三处 `systemKickoff` 分支。清理落在 §14 切片 4。
+
+> **清偿记录（2026-11-25，P4 收口回填）**：清单已全部清偿——
+> - `dispatch-wait.ts` 后台句柄表与 gather / status / cancel 执行体、`handleTaskReply` bg 分支：**已随 P4 删除**（`37032a83`，含 `dispatch-bg.test.ts` 整文件与 12 个测试文件的 `__resetBgStateForTest` 拆卸链）；
+> - `runtime-entry.ts` bg / gather / cancel 路由分支与 F2 回链：已随 P1 删除（`ef8d2bad`）；
+> - `builtin-tools.ts` 两个工具定义：已随 P1 删除（`ef8d2bad`）；
+> - `prompt-hints.ts` 两节文案：已随 P1 删除（`ef8d2bad`，改写为回合纪律）；
+> - `dispatch.ts` 的 `bg` 字段：已随 P1 删除（`ef8d2bad`）；
+> - `router-service.ts` bg 豁免：已随 P1 删除（`ef8d2bad`）；锚点门 followup 轮豁免：已随 P1 删除（`384c9a6b`）；回执投递 followup 轮豁免与链事件三处 `systemKickoff` 唤醒分支：已随 P1 删除（`7ca20865`——现存 `systemKickoff` 分支仅服务任务 kickoff 族〔任务启动/恢复、配额续跑、hub 任务书〕，非链事件，属合法保留）。

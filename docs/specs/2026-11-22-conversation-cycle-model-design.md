@@ -3,6 +3,8 @@
 > 状态：待评审 ｜ 前置：`2026-11-22-dispatch-scheduling-linearization-design.md`（P1-P3 已实装，本设计是其演进）
 > 预览稿：`docs/analysis/2026-11-22-cycle-model-preview.html`（周期交互）· `docs/analysis/2026-11-22-subagent-display-options.html`（UI 方案对比）
 > 驱动：实测「测试验收1-1」暴露的唤醒风暴（4 连回复）、submitted 永挂（3 条链无人验收）、内联泳道膨胀难找——三个问题在周期模型下同根消除。
+>
+> **⚠️ 局部作废（2026-11-25）**：本文档已被「单回合应答模型」部分取代——派发从「锚点开窗 + 队长回合挂起 + 结束周期聚合」翻转为「子 agent = 阻塞工具调用，链 settle 经 tool_result 内联返回，链事件零唤醒」。作废条款逐条映射见 `docs/specs/2026-11-24-single-turn-response-design.md` §15，正文对应位置已就地加「[作废 2026-11-25]」注：§5.1 末条（`dispatch_bg` 逃生口）、§5.4 首条（结束周期 → 强制聚合）、§8.5（「结束周期」按钮）、§9 保留项一行、§11 第 9 条。其余条款（周期状态机、回合守卫、周期内注入、面板/锚点呈现、徽标规则等）仍有效。
 
 ---
 
@@ -82,6 +84,7 @@ P1-P3 交付后实测暴露的三类问题，根源都是「子 agent 异步完�
 - 多链并行 = 队长在同一条 assistant 消息里发多个 dispatch 调用（LLM 天然并行工具语义）；回合等全部 pending 返回
 - **实现落点**：`dispatch-wait.ts` 的 wait/gather 原语（PM 侧等待已存在）从「后台+空闲边沿投递」翻转为「工具 result 回注」；子 agent 侧零改动
 - `dispatch_bg` 保留原异步语义（返回句柄立即结束）——逃生口，工具描述注明「不进周期屏障，结果异步送达」
+  > **[作废 2026-11-25]** 逃生口已随单回合应答模型整体退役（`docs/specs/2026-11-24-single-turn-response-design.md` §15）：工具面 P1 撤下（`ef8d2bad`——`builtin-tools.ts` 工具定义、`runtime-entry.ts` bg/gather/cancel 路由分支与 F2 回链、`DispatchContent.bg` 字段、prompt 回合纪律改写），执行体族 P4 清场删除（`37032a83`——`dispatch-wait.ts` bg 句柄表与 `executeDispatchBg` / `executeGather` / `executeStatus` / `executeCancel`、`dispatch-bg.test.ts` 整文件）。`dispatch:<slug>` 阻塞语义成为唯一派发入口（单回合 spec §6.1）。
 
 ### 5.2 队长常驻与挂起期
 
@@ -109,6 +112,7 @@ P1-P3 交付后实测暴露的三类问题，根源都是「子 agent 异步完�
 ### 5.4 中止与超时
 
 - 「结束周期」按钮（锚点行/面板/输入区旁）→ abort 级联（既有 interrupt-cascade 机器）：全部未完链 interruptRunForRestart + pending dispatch 工具以「用户结束周期」result 回注 → 强制聚合
+  > **[作废 2026-11-25]** 「强制聚合」已废弃——停止语义改为「立即中断，不聚合」（单回合 spec §8.1/§8.2/§15）：`RouterService.stopAll` 六步急停（清注入合批队列 → `cancelBySession` → `abortTasksBySession` 每流 5s 强杀兜底 → 关人工请求 → `endCycle('user')` → 清待投递），`endCycle('user')` 不登记问题包、零聚合 steer、未收口链 verdict 一律 `interrupted`（P2 落地，P2 交接备忘 §一）。「结束周期」按钮与二次确认退役，由输入框停止按钮取代（见 §8.5 注）。
 - **周期硬超时**：默认 60min（全局设置项 `cycle_hard_timeout_min`，0=关）；到点未闭合 → 同中止路径强制聚合，汇总卡标「超时收尾」
 - 链级软超时沿用孤儿扫描（15min 无事件∧无心跳 → interrupt 可续派，回注 tool_result）
 
@@ -162,6 +166,8 @@ P1-P3 交付后实测暴露的三类问题，根源都是「子 agent 异步完�
 
 ### 8.5 输入区周期语义
 
+> **[局部作废 2026-11-25]** 「结束周期」按钮由输入框停止按钮取代（单回合 spec §8.3/§15；P2 落地）：停止不做二次确认、无 Esc 快捷键，不触发队长总结聚合（单回合 spec §16 裁定 #1/#2）。本节其余内容（「发送=立即送达队长」提示、「已送达队长 · 周期进行中」标记、闭合后开新周期）仍有效（标记现行于 `MessageBubble.tsx`：open 周期内用户消息）；「提示仅队长回合进行中显示」的收窄裁定见单回合 spec §16 #11。
+
 - 周期进行中：输入框提示「发送=立即送达队长（不打断周期，队长自行判断是否调整链）」+「结束周期」按钮常显；发出的消息带「已送达队长 · 周期进行中」标记
 - 闭合后：解锁，下一句话开新周期（周期号+1）
 
@@ -177,6 +183,8 @@ P1-P3 交付后实测暴露的三类问题，根源都是「子 agent 异步完�
 | 回执查重 hasReceiptRow | 随系统消息行退役简化 | tool_result 幂等（settle 幂等已保证） |
 
 **保留**：request_adjudication（链侧）、accept_task/reject_task（收尾用，权限闸不变）、run-orphan-sweeper、lane-status 通道（面板复用）、P1 常驻/判死收敛全套。
+
+> **[作废 2026-11-25]** 上表「markPmIdle/takeNextDeliverable 串行投递」行的替代方案「仅保留给 dispatch_bg 异步链」已随 bg 退役失效（单回合 spec §15）——串行投递随之彻底退役：现存 `onPmIdle` / `markPmIdle` / `takeNextDeliverable` 仅承担「PM 空闲边沿补落未消费回执」，不投递、不唤醒（P1 语义翻转，单回合 spec §6.4；`router-service.ts` `onPmIdle` → `dispatch-registry.ts` `markPmIdle`/`takeNextDeliverable` 消费链在案）。
 
 ## 10. 数据与迁移
 
@@ -198,6 +206,8 @@ P1-P3 交付后实测暴露的三类问题，根源都是「子 agent 异步完�
 7. **面板/锚点渲染锁**：锚点行点击定位、链卡片实时刷新、历史分组折叠、汇总卡取代锚点呈现
 8. **徽标锁**：进行中→运行中；周期内 dispatch submitted→验收中；origin=user submitted→待验收
 9. **退役回归**：待验收/回执系统消息不再产生（dispatch_bg 路径除外保留回执投递）
+
+   > **[作废 2026-11-25]** 「dispatch_bg 路径除外保留回执投递」的例外已随 bg 退役删除（单回合 spec §15）——回执独立投递彻底退役：`deliverAcceptanceToPm` 空壳与 `router-bootstrap` sink 装配删除（`06797138`），acceptance 第四通道整链（`setDispatchAcceptanceSink` / `emitDispatchAcceptance` / `DispatchAcceptanceEvent` / `'dispatch-acceptance'` 线协议槽）删除（`e08fbf42`）。现行事实：回执只落链内系统行 + 经阻塞派发的 tool_result 内联返回，零独立投递零唤醒（锁：`electron/tests/agent/cycle-delivery-retirement.test.ts`）。
 
 ## 12. 风险与缓解
 
