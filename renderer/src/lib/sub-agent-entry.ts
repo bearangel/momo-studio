@@ -43,9 +43,11 @@ export function deriveEntryState(
 }
 
 /**
- * 条目在途谓词（P3-R7 计数 / §9.1 末条单源）：chain 模式看相位（非 terminal），
- * fallback 模式看段状态（executing|queued）。组件与气泡计数共用，杜绝两处
- * 手写同一判定后漂移（「已派出的等待被打断」等形态曾因口径双写而误判）。
+ * 条目在途谓词（P3-R7 / §9.1 末条单源）：chain 模式看相位（非 terminal），
+ * fallback 模式看段状态（executing|queued）。**当前消费方 = 气泡在途计数**
+ * （AgentStreamBubble 的「等待 N/M 子任务完成」与「Z 个子任务在途」）；条目
+ * 侧对它的直接消费已随 P3-R11 归零（条目只按 entryVisualFor 渲染状态，不再
+ * 用谓词做判断）——保留单源导出是为了计数口径不与视觉映射二次漂移。
  */
 export function isEntryInFlight(state: EntryState): boolean {
   return state.kind === 'chain'

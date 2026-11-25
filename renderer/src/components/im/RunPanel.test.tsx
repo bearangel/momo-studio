@@ -277,21 +277,64 @@ describe('RunPanel 周期分组与链卡', () => {
   it('受控展开（P3-R2）：用户手开手合同写 expandedChains——再点头行折叠回收拢态', () => {
     const chainRows = [
       makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-run', parentStreamSessionId: 's-pm', body: '子 agent 中间产出' }),
+      makeMsg({ id: 'sub-2', sender: 'agent-sub', taskId: 'T-run2', parentStreamSessionId: 's-pm', body: '第二条链产出' }),
     ];
-    setCollabSession([anchorMsg('an-1', 1, ['T-run'], 'open'), ...chainRows]);
-    taskState.tasks = [makeTask('T-run', 'in_progress', '链甲')];
+    setCollabSession([anchorMsg('an-1', 1, ['T-run', 'T-run2'], 'open'), ...chainRows]);
+    taskState.tasks = [makeTask('T-run', 'in_progress', '链甲'), makeTask('T-run2', 'in_progress', '链乙')];
     render(<RunPanel />);
+    const cardA = screen.getByTestId('run-chain-T-run');
+    const cardB = screen.getByTestId('run-chain-T-run2');
     // 手开
-    fireEvent.click(screen.getByTestId('run-chain-header'));
-    expect(screen.getByTestId('run-chain-toggle')).toHaveAttribute('aria-expanded', 'true');
-    expect(screen.getByTestId('run-chain-body')).toBeInTheDocument();
+    fireEvent.click(within(cardA).getByTestId('run-chain-header'));
+    expect(within(cardA).getByTestId('run-chain-toggle')).toHaveAttribute('aria-expanded', 'true');
+    expect(within(cardA).getByTestId('run-chain-body')).toBeInTheDocument();
     // 手合（同一 Set：删掉该 taskId）
-    fireEvent.click(screen.getByTestId('run-chain-header'));
-    expect(screen.getByTestId('run-chain-toggle')).toHaveAttribute('aria-expanded', 'false');
-    expect(screen.queryByTestId('run-chain-body')).not.toBeInTheDocument();
-    // 多链互不影响：再开只影响自身
-    fireEvent.click(screen.getByTestId('run-chain-header'));
-    expect(screen.getByTestId('run-chain-body')).toBeInTheDocument();
+    fireEvent.click(within(cardA).getByTestId('run-chain-header'));
+    expect(within(cardA).getByTestId('run-chain-toggle')).toHaveAttribute('aria-expanded', 'false');
+    expect(within(cardA).queryByTestId('run-chain-body')).not.toBeInTheDocument();
+    // 多链互不影响（Task 5 顺带项：原注释如此但只种单链——补第二条链实证）
+    fireEvent.click(within(cardA).getByTestId('run-chain-header'));
+    fireEvent.click(within(cardB).getByTestId('run-chain-header'));
+    expect(within(cardA).getByTestId('run-chain-body')).toBeInTheDocument();
+    expect(within(cardB).getByTestId('run-chain-body')).toBeInTheDocument();
+    // 收拢 A 只影响自身：B 保持展开
+    fireEvent.click(within(cardA).getByTestId('run-chain-header'));
+    expect(within(cardA).queryByTestId('run-chain-body')).not.toBeInTheDocument();
+    expect(within(cardB).getByTestId('run-chain-body')).toBeInTheDocument();
+  });
+
+  it('定位目标不在 DOM（链卡与分组条皆缺）→ focus 即刻消费掉；「只看运行中」开关不再弹回（Task 5 顺带项）', () => {
+    vi.useFakeTimers();
+    const origRaf = window.requestAnimationFrame;
+    window.requestAnimationFrame = ((cb: FrameRequestCallback): number => {
+      cb(0);
+      return 0;
+    }) as typeof window.requestAnimationFrame;
+    try {
+      // T-foreign 属其他会话（sourceSessionId 不匹配）→ 本面板永不渲染其链卡；
+      // 且未分组组为空 → 链卡与分组条双缺（定位目标不在 DOM）
+      setCollabSession([anchorMsg('an-2', 2, ['T-run'], 'open')]);
+      taskState.tasks = [
+        makeTask('T-run', 'in_progress', '链甲'),
+        makeTask('T-foreign', 'completed', '其他会话的终态链', { sourceSessionId: 'ses-other' }),
+      ];
+      render(<RunPanel />);
+      act(() => {
+        useRunPanelStore.getState().focusChain('T-foreign', null);
+      });
+      // 旧实现早退不清 focus → 定位请求永久卡住；此处必须已消费
+      expect(useRunPanelStore.getState().focus).toBeNull();
+      // 卡住的 focus 会在任意依赖变化时重跑 effect：终态目标反复关掉过滤 → 开关弹回
+      fireEvent.click(screen.getByRole('switch'));
+      expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'true');
+      act(() => {
+        vi.advanceTimersByTime(50);
+      });
+      expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'true');
+    } finally {
+      vi.useRealTimers();
+      window.requestAnimationFrame = origRaf;
+    }
   });
 
   it('「只看运行中」过滤：开 → 终态链卡隐藏、空分组隐藏', () => {

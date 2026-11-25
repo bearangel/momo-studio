@@ -30,6 +30,7 @@ import {
   PauseCircle,
   Send,
 } from 'lucide-react';
+import { useRef } from 'react';
 import { cn } from '../../lib/cn';
 import type { AggregatedDispatch } from '../../lib/stream-aggregator';
 import {
@@ -39,7 +40,9 @@ import {
   entryVisualFor,
   type EntryIcon,
   type EntryTone,
+  type EntryVisual,
 } from '../../lib/sub-agent-entry';
+import { BADGE_TONE_CLASSES } from '../ui/Badge';
 import { useTaskStore } from '../../stores/task.store';
 import { useLaneStore } from '../../stores/lane.store';
 import { useRunPanelStore } from '../../stores/run-panel.store';
@@ -51,7 +54,13 @@ export interface SubAgentEntryProps {
   taskId: string | undefined;
   /** 链所属周期号（点击定位键；未分组 / 空窗 = null） */
   cycleNo: number | null;
-  /** 断开定格快照（Task 5 气泡衔接消费——接口预留，本任务未消费） */
+  /**
+   * 断开定格（Task 5 气泡衔接）：rolled 行的条目定格为断开瞬间的呈现——
+   * 首次收到 frozen=true 的那一帧快照 visual / 摘要 / 元信息（capture-on-flip），
+   * 此后链继续推进不再改写；历史加载时已 rolled 的行即 mount 帧快照
+   * （spec §9.1「同一条链在两个气泡里各有一个视图，旧气泡里的定格为断开时刻
+   * 的状态」）。live 条目（新气泡承接块）frozen 缺省 false。
+   */
   frozen?: boolean;
 }
 
@@ -69,21 +78,11 @@ const ENTRY_ICON: Record<EntryIcon, typeof Clock> = {
 
 /**
  * toneCls 六档（预览 A/B 组定值——§9.2 与 ToolCallChip、徽章 tone 同源）：
- * neutral/warning/success/error 取 ToolCallChip 现成四档；accent 取
- * BADGE_TONE_CLASSES.accent 同对 token（P3-R6）；violet 沿用旧 chip 既有对。
+ * P3 Task 5 顺带项：本表六格与 `BADGE_TONE_CLASSES` 逐字相同，直接引用同源
+ * 常量（先例 lib/task-status.ts），杜绝「两处各写一份 class 串再漂移」。
  * 容器 text 色作用于状态图标；名/摘要/元信息各段显式设色（预览同构）。
  */
-const ENTRY_TONE_CLS: Record<EntryTone, string> = {
-  // P3-R12：neutral 取徽章 neutral 同源 token（Badge.tsx BADGE_TONE_CLASSES.neutral）。
-  // 生产气泡（AgentStreamBubble）底色是 surface-2——条目若同用 surface-2 则
-  // 行面与气泡同色消失（排队/已中断/已派出/终态未知四格）；surface-3 拉出底色差
-  neutral: 'bg-surface-3 text-secondary',
-  accent: 'bg-surface-active text-accent-600 dark:text-accent-300',
-  warning: 'bg-status-warning-tint text-status-warning',
-  violet: 'bg-status-violet-tint text-status-violet',
-  success: 'bg-status-success-tint text-status-success',
-  error: 'bg-status-error-tint text-status-error',
-};
+const ENTRY_TONE_CLS: Record<EntryTone, string> = BADGE_TONE_CLASSES;
 
 /** 摘要/原因取首个非空行（超宽由 CSS truncate 收口——与旧 chip 结果摘要同纪律） */
 function firstLine(text: string): string | null {
@@ -102,7 +101,17 @@ function formatElapsed(ms: number): string {
   return `${min}分 ${String(sec).padStart(2, '0')}秒`;
 }
 
-export function SubAgentEntry({ segment, taskId, cycleNo }: SubAgentEntryProps) {
+/** 一帧的呈现快照（断开定格的最小面：状态视觉 + 摘要 + 右侧元信息） */
+interface EntrySnapshot {
+  visual: EntryVisual;
+  summary: string | null;
+  /** 摘要是否走「失败原因」位（error 色——与摘要同帧冻结，否则色与文案错配） */
+  summaryIsReason: boolean;
+  elapsedMs: number | null;
+  toolCount: number | null;
+}
+
+export function SubAgentEntry({ segment, taskId, cycleNo, frozen = false }: SubAgentEntryProps) {
   // store 订阅粒度（接口冻结）：taskId 缺 → undefined 不订阅具体行
   const task = useTaskStore((s) => (taskId !== undefined ? s.tasks.find((t) => t.id === taskId) : undefined));
   const live = useLaneStore((s) => (taskId !== undefined ? s.laneStatusByTask.get(taskId) : undefined));
@@ -110,9 +119,6 @@ export function SubAgentEntry({ segment, taskId, cycleNo }: SubAgentEntryProps) 
   const focusCycle = useRunPanelStore((s) => s.focusCycle);
 
   const state = deriveEntryState(task, live, segment.status);
-  const visual = entryVisualFor(state);
-  const StatusIcon = ENTRY_ICON[visual.icon];
-  const isExecutingVisual = visual.icon === 'loader';
 
   // 摘要（§9.1：title ?? task 首行；失败格原因首行占摘要位——TaskRow.errorMessage
   // 直读；无值/仅空白视为无原因，回落普通摘要，不硬造文案；段无原因载荷时如实省略）
@@ -122,14 +128,35 @@ export function SubAgentEntry({ segment, taskId, cycleNo }: SubAgentEntryProps) 
 
   // 右侧元信息（P3-R11 对齐预览 B 组）：耗时按 entryElapsedMs 非 null 显示
   // （P3-R10：终态三界点全缺 → null 不渲染——「越等越久」退役）；工具次数
-  // **仅执行中**（accent 档）显示——排队/等待答复/暂停/等待裁决/已结束只给耗时
+  // **仅执行中**显示——排队/等待答复/暂停/等待裁决/已结束只给耗时。
+  // 业务门直接看链相位（Task 5 顺带项：视觉 tone 当业务门会在回落表换调时
+  // 静默改变信息面；tone 只留渲染）
+  const isExecuting = state.kind === 'chain' && state.phase === 'active';
   const elapsed = entryElapsedMs(task, Date.now());
-  const toolCount = visual.tone === 'accent' ? entryToolCount(live, task) : null;
+  const toolCount = isExecuting ? entryToolCount(live, task) : null;
+
+  const current: EntrySnapshot = {
+    visual: entryVisualFor(state),
+    summary,
+    summaryIsReason: reason !== null,
+    elapsedMs: elapsed,
+    toolCount,
+  };
+
+  // 断开定格（capture-on-flip，Task 5）：首次收到 frozen 的那一帧存快照，之后
+  // 一律按快照渲染——旧气泡条目不再随链推进改写（store 订阅照旧，只是不消费）。
+  // 历史会话加载时该行为已 rolled → mount 帧即快照（等价「断开时刻的最优值」）。
+  const frozenSnapshot = useRef<EntrySnapshot | null>(null);
+  if (frozen && frozenSnapshot.current === null) frozenSnapshot.current = current;
+  const shown = frozen ? frozenSnapshot.current ?? current : current;
+
+  const StatusIcon = ENTRY_ICON[shown.visual.icon];
+  const isExecutingVisual = shown.visual.icon === 'loader';
   const metaText =
-    elapsed !== null || toolCount !== null
+    shown.elapsedMs !== null || shown.toolCount !== null
       ? [
-          ...(elapsed !== null ? [formatElapsed(elapsed)] : []),
-          ...(toolCount !== null ? [`工具 ${toolCount} 次`] : []),
+          ...(shown.elapsedMs !== null ? [formatElapsed(shown.elapsedMs)] : []),
+          ...(shown.toolCount !== null ? [`工具 ${shown.toolCount} 次`] : []),
         ].join(' · ')
       : null;
 
@@ -152,7 +179,7 @@ export function SubAgentEntry({ segment, taskId, cycleNo }: SubAgentEntryProps) 
       onClick={handleClick}
       className={cn(
         'flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-xs cursor-pointer transition-colors',
-        ENTRY_TONE_CLS[visual.tone],
+        ENTRY_TONE_CLS[shown.visual.tone],
       )}
     >
       <StatusIcon
@@ -163,15 +190,15 @@ export function SubAgentEntry({ segment, taskId, cycleNo }: SubAgentEntryProps) 
       />
       {/* 子 agent 名占工具名位（text-primary 同位同色，非等宽——§9.1） */}
       <span className="shrink-0 text-primary">{segment.subAgentName}</span>
-      {summary !== null && (
+      {shown.summary !== null && (
         <span
           className={cn(
             'min-w-0 truncate text-[11px]',
-            reason !== null ? 'text-status-error' : 'text-secondary',
+            shown.summaryIsReason ? 'text-status-error' : 'text-secondary',
           )}
-          title={summary}
+          title={shown.summary}
         >
-          {summary}
+          {shown.summary}
         </span>
       )}
       {metaText !== null && (

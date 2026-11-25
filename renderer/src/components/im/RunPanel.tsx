@@ -335,7 +335,13 @@ export function RunPanelBody({ sessionId }: { sessionId: string; workspaceId?: s
           target.targetTaskId !== null
             ? (document.getElementById(`run-chain-card-${target.targetTaskId}`) ?? sectionEl)
             : sectionEl;
-        if (el === null) return;
+        if (el === null) {
+          // 目标链卡与分组条皆缺（链已归档 / 其他会话 / 数据异常）：定位无处可落，
+          // 也要把请求消费掉——早退不清 focus 会让请求永久卡住，此后任意依赖变化
+          // （如「只看运行中」开关）都重跑本 effect，终态目标反复关过滤 = 开关弹回
+          clearFocus();
+          return;
+        }
         el.scrollIntoView({ behavior: 'smooth', block: 'start' });
         el.classList.add('run-cycle-hl');
         window.setTimeout(() => el.classList.remove('run-cycle-hl'), HL_FADE_MS);

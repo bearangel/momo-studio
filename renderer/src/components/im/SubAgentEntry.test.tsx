@@ -14,7 +14,7 @@
 // mock 纪律：store 边界真实 zustand store（setState 种入 task/lane/run-panel——
 // 渲染期不触发 ipc 调用，ipc Proxy 延迟求值零依赖）；纯函数真实执行不 mock。
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 import type { AggregatedDispatch } from '../../lib/stream-aggregator';
 import type { LaneStatus, TaskRow } from '../../ipc/types';
 import { useTaskStore } from '../../stores/task.store';
@@ -319,8 +319,9 @@ describe('SubAgentEntry — 点击定位（focusChain 接通；Task 4 前置形�
     const { container } = render(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={2} />);
     const row = container.querySelector('button')!;
     // 真原生 button（type=button）+ 无自定义 onKeyDown：事件照常派发且不被取消
+    // （P3 Task 5 顺带项：旧断言 `row.onkeydown === null` 在 React 17+ 委托下恒真，
+    //  改为直接锁「事件未被 preventDefault」这一实际根因）
     expect(row.getAttribute('type')).toBe('button');
-    expect(row.onkeydown).toBeNull();
     expect(fireEvent.keyDown(row, { key: 'Enter' })).toBe(true);
     expect(fireEvent.keyDown(row, { key: ' ' })).toBe(true);
     // 原生激活链的终点 click 仍然直达定位（Enter/Space 在浏览器里都落成 click）
@@ -478,6 +479,96 @@ describe('SubAgentEntry — 元信息（§9.1 右侧：进行中/已结束/缺�
     );
     render(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
     expect(screen.queryByText(/分 \d+秒/)).not.toBeInTheDocument();
+  });
+});
+
+describe('SubAgentEntry — 冻结快照（Task 5 气泡断开衔接：capture-on-flip）', () => {
+  const NOW = Date.now();
+
+  /** 断开时刻的链路：执行中 + 工具 5 次 */
+  function seedActiveChain(): void {
+    seedChain(
+      makeTask({ id: TASK_ID, status: 'in_progress', startedAt: NOW - 754_000 }),
+      makeLane({ taskId: TASK_ID, phase: 'active', toolCalls: 5 }),
+    );
+  }
+
+  /** 链推进后的链路：已验收（terminal/completed）+ 工具 9 次 */
+  function seedCompletedChain(): void {
+    seedChain(
+      makeTask({
+        id: TASK_ID,
+        status: 'completed',
+        startedAt: NOW - 754_000,
+        completedAt: NOW - 1_121_000,
+      }),
+      makeLane({ taskId: TASK_ID, phase: 'terminal', toolCalls: 9 }),
+    );
+  }
+
+  it('frozen：mount 时快照 visual + 元信息，链随后推进行不变（旧气泡定格）', () => {
+    seedActiveChain();
+    const { container, rerender } = render(
+      <SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={2} frozen />,
+    );
+    expect(container.querySelector('button')!.className).toContain('bg-surface-active');
+    expect(screen.getByText('12分 34秒 · 工具 5 次')).toBeInTheDocument();
+
+    act(() => {
+      seedCompletedChain();
+    });
+    rerender(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={2} frozen />);
+
+    // 定格：仍执行中视觉 + 断开时刻元信息（不被链推进改写为已验收 / 18分 40秒）
+    expect(container.querySelector('button')!.className).toContain('bg-surface-active');
+    expect(container.querySelector('button')!.className).not.toContain('bg-status-success-tint');
+    expect(screen.getByText('12分 34秒 · 工具 5 次')).toBeInTheDocument();
+    expect(screen.queryByText('18分 40秒')).not.toBeInTheDocument();
+  });
+
+  it('对照：frozen 缺省（false）时随链推进更新（accent → success）', () => {
+    seedActiveChain();
+    const { container, rerender } = render(
+      <SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />,
+    );
+    expect(container.querySelector('button')!.className).toContain('bg-surface-active');
+    act(() => {
+      seedCompletedChain();
+    });
+    rerender(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
+    expect(container.querySelector('button')!.className).toContain('bg-status-success-tint');
+  });
+
+  it('capture-on-flip：frozen 由 false 翻 true 时取翻转那一刻的值（此后不再跟随）', () => {
+    seedActiveChain();
+    const { container, rerender } = render(
+      <SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />,
+    );
+    // 翻转前链已推进一档（工具 7 次）——快照应取翻转时刻的 7 而非 mount 时的 5
+    act(() => {
+      useLaneStore.setState({
+        laneStatusByTask: new Map([[TASK_ID, makeLane({ taskId: TASK_ID, phase: 'active', toolCalls: 7 })]]),
+      });
+    });
+    rerender(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} frozen />);
+    expect(screen.getByText('12分 34秒 · 工具 7 次')).toBeInTheDocument();
+
+    // 翻转后再推进 → 冻结
+    act(() => {
+      seedCompletedChain();
+    });
+    rerender(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} frozen />);
+    expect(container.querySelector('button')!.className).toContain('bg-surface-active');
+    expect(screen.getByText('12分 34秒 · 工具 7 次')).toBeInTheDocument();
+  });
+
+  it('frozen + 派单空窗（taskId 缺 → 回落段状态）同样定格段状态视觉', () => {
+    const { container } = render(
+      <SubAgentEntry segment={makeDispatch({ status: 'executing' })} taskId={undefined} cycleNo={null} frozen />,
+    );
+    // 回落 executing = warning + Loader2（快照不改变回落路径）
+    expect(container.querySelector('button')!.className).toContain('bg-status-warning-tint');
+    expect(container.querySelector('svg.lucide-loader-circle')).not.toBeNull();
   });
 });
 
