@@ -168,9 +168,10 @@ export function SubAgentEntry({ segment, taskId, cycleNo, frozen = false }: SubA
 
   // 点击整行 → 运行面板定位（§9.3；focusChain/focusCycle 均内置 reveal('run')）。
   // taskId 在场 → 链级定位（面板自动展开链卡）；派单空窗（子消息行未到）→
-  // 组级定位所属周期分组；两者皆无（空窗且无周期号）→ 无目标可写，no-op。
-  // 键盘：真原生 <button> 的 Enter/Space 激活即 click——无自定义 onKeyDown
-  //（旧实现对 Space preventDefault 会掐掉这条原生激活链）
+  // 组级定位所属周期分组；两者皆无（空窗且会话无 open 周期——后台派发/存量）→
+  // 无目标可写，no-op。键盘：真原生 <button> 的 Enter/Space 激活即 click——
+  // 无自定义 onKeyDown（旧实现对 Space preventDefault 会掐掉这条原生激活链）
+  const hasTarget = taskId !== undefined || cycleNo !== null;
   const handleClick = (): void => {
     if (taskId !== undefined) {
       focusChain(taskId, cycleNo);
@@ -179,12 +180,31 @@ export function SubAgentEntry({ segment, taskId, cycleNo, frozen = false }: SubA
     if (cycleNo !== null) focusCycle(cycleNo);
   };
 
+  /**
+   * 整行可达名（终审 M-6）：行内可见文本只有 名 + 摘要（截断）+ 元信息，
+   * 读屏用户听不到这是什么动作，也不知道状态——状态文字（§9.2「文字」列）
+   * 只在这里落地（行形态五段无文字位，见 §9.1）。label 直接取
+   * entryVisualFor 的产出（lib 单源，组件不另写字表）。
+   */
+  const ariaLabel = [
+    segment.subAgentName,
+    shown.visual.label,
+    ...(shown.summary !== null ? [shown.summary] : []),
+    '打开运行面板',
+  ].join('，');
+
   return (
     <button
       type="button"
       onClick={handleClick}
+      aria-label={ariaLabel}
+      // 无定位目标（空窗且无 open 周期）→ 降级为不可点形态：整行保留（位置/
+      // 视觉与其他条目一致，不因空窗瞬间跳动），但不宣称可点——鼠标指针
+      // 不换手形，aria-disabled 告知辅助技术本行无动作。
+      aria-disabled={hasTarget ? undefined : true}
       className={cn(
-        'flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-xs cursor-pointer transition-colors',
+        'flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-xs transition-colors',
+        hasTarget ? 'cursor-pointer' : 'cursor-default',
         ENTRY_TONE_CLS[shown.visual.tone],
       )}
     >

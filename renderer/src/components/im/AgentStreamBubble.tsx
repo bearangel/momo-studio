@@ -268,12 +268,10 @@ export function AgentStreamBubble({ stream, message, senderName }: Props) {
   const isLatestCarryRow = isRollRow && !isRolledRow;
   const agentNameByInstance = useAgentNameByInstance();
 
-  // 未闭合周期（承接块取数面）：N = 该周期锚点 taskIds 中在途（链口径）的链数。
-  // 单会话至多一个 open 周期（写入端保证）；异常多开取号最大者。
-  // 中间代承接行（isRolledRow）已不再承接后续输出——直接返 null：既不渲染
-  // live 承接块（P3-R5「旧气泡定格」），也省掉本次的段反查与 N 计算。
-  const openCycle = useMemo(() => {
-    if (!isLatestCarryRow) return null;
+  // 未闭合周期（承接块取数面 + 派单空窗定位键）：单会话至多一个 open 周期
+  // （写入端保证）；异常多开取号最大者。与 chainCycleNoMap 同源复用 cycleIndex
+  // 单次 useMemo（不重复扫描会话消息）。
+  const openCycleEntry = useMemo(() => {
     let found: { cycleNo: number; taskIds: readonly string[] } | null = null;
     for (const [cycleNo, entry] of cycleIndex) {
       if (entry.anchorBody?.status !== 'open') continue;
@@ -282,8 +280,22 @@ export function AgentStreamBubble({ stream, message, senderName }: Props) {
       }
     }
     return found;
-  }, [isLatestCarryRow, cycleIndex]);
+  }, [cycleIndex]);
+  // 中间代承接行（isRolledRow）已不再承接后续输出——live 承接块按 isLatestCarryRow
+  // 收口（P3-R5「旧气泡定格」）：既不渲染承接块，也省掉该行的段反查与 N 计算。
+  const openCycle = isLatestCarryRow ? openCycleEntry : null;
   const openCycleTaskIds = openCycle?.taskIds ?? NO_TASK_IDS;
+  /**
+   * 派单空窗的组级定位键（终审 I-1）：`chainCycleNoMap` 的键就是 taskId，
+   * 子 agent 消息行未落库时 `tid === undefined`——旧写法此处写死 null，
+   * SubAgentEntry 的 `taskId === undefined && cycleNo !== null` 分支（focusCycle）
+   * 在生产永不成立，空窗点击彻底 no-op（spec §9.3「反查不到时点击定位到所属
+   * 周期分组」失守；空窗窗口秒级到十几秒，spawn 失败时永久）。
+   * 派发必然发生在当前 open 周期内（写入端 appendCycleTask 在派发时即写
+   * taskIds、锚点行先于子 agent 首行到达），故空窗一律回落到「最大 open 周期号」；
+   * 无 open 周期（后台派发 / 存量会话）仍为 null，条目走无目标 no-op 形态。
+   */
+  const openCycleNo = openCycleEntry?.cycleNo ?? null;
 
   // 本行正文已渲染的链（P3-R13）：这些链不再进承接块（同气泡二次视图），
   // 也不计入 N——「继续等待 N 个子 agent」= 从这个气泡之后仍要继续等待的链。
@@ -516,7 +528,7 @@ export function AgentStreamBubble({ stream, message, senderName }: Props) {
                 key={`seg-dispatch-${seg.callId}-${i}`}
                 segment={seg}
                 taskId={tid}
-                cycleNo={tid !== undefined ? (chainCycleNoMap.get(tid) ?? null) : null}
+                cycleNo={tid !== undefined ? (chainCycleNoMap.get(tid) ?? null) : openCycleNo}
                 frozen={isRolledRow}
               />
             );
@@ -546,7 +558,10 @@ export function AgentStreamBubble({ stream, message, senderName }: Props) {
         }
       })}
 
-      {showProgress && (
+      {/* P3-R15（终审 M-1）：rolled 旧气泡不渲染进度行——旧气泡条目已定格，
+          仍在跳的「等待 N/M 子任务完成」与静态条目自相矛盾；在途信息由新气泡
+          承接块（「继续等待 N 个子 agent」）承接。非 rolled 行照常。 */}
+      {showProgress && !isRolledRow && (
         <div className="my-1 flex items-center gap-1 text-[11px] text-tertiary">
           <Hourglass size={11} strokeWidth={1.75} aria-hidden /> 等待 {dispatchCompleted}/{dispatchTotal} 子任务完成
         </div>

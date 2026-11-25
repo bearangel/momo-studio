@@ -30,6 +30,7 @@ import { useSessionStore } from '../../stores/session.store';
 import { useTaskStore } from '../../stores/task.store';
 import { useLaneStore } from '../../stores/lane.store';
 import { useAgentStore } from '../../stores/agent.store';
+import { useRunPanelStore } from '../../stores/run-panel.store';
 import { AgentStreamBubble } from './AgentStreamBubble';
 import { MessageList } from './MessageList';
 
@@ -667,6 +668,7 @@ describe('AgentStreamBubble — dispatch 段链状态接线（P3：taskId 反查
     useSessionStore.setState({ messagesBySession: new Map() });
     useTaskStore.setState({ tasks: [] });
     useLaneStore.setState({ laneStatusByTask: new Map() });
+    useRunPanelStore.setState({ focus: null });
   });
 
   afterEach(() => {
@@ -674,6 +676,7 @@ describe('AgentStreamBubble — dispatch 段链状态接线（P3：taskId 反查
     useSessionStore.setState({ messagesBySession: new Map() });
     useTaskStore.setState({ tasks: [] });
     useLaneStore.setState({ laneStatusByTask: new Map() });
+    useRunPanelStore.setState({ focus: null });
   });
 
   it('子 agent 消息行在场（streamSessionId → taskId 反查命中）→ 条目走链实时状态（accent 执行中），不可展开', () => {
@@ -742,6 +745,81 @@ describe('AgentStreamBubble — dispatch 段链状态接线（P3：taskId 反查
     expect(container.querySelector('svg.lucide-loader-circle[width="12"]')).not.toBeNull();
     // 旧 chip 的「等待启动」活动提示已随组件退役（§9.4）
     expect(screen.queryByText(/等待启动/)).not.toBeInTheDocument();
+  });
+
+  /** 周期锚点行（§9.3 组织级定位键来源；载荷契约见 lib/cycle-rows.ts） */
+  function makeAnchorFor(cycleNo: number, status: 'open' | 'closed'): ImMessage {
+    return makeMessage({
+      id: `an-${cycleNo}`,
+      sessionId: '!gap:server',
+      sender: 'system',
+      eventType: 'cycle_anchor',
+      body: JSON.stringify({ cycleNo, taskIds: ['t-orphan'], status }),
+    });
+  }
+
+  /** 空窗气泡（锚点行已落库、子 agent 首行未到 → 条目 tid 反查 miss） */
+  function renderGapBubble(anchor: ImMessage): HTMLElement {
+    const parentMsg = makeMessage({ id: 'm-gap', streamSessionId: 'ss-gap', sessionId: '!gap:server' });
+    useSessionStore.setState({ messagesBySession: new Map([['!gap:server', [anchor, parentMsg]]]) });
+    const { container } = render(
+      <AgentStreamBubble
+        stream={makeStream({
+          messageId: 'm-gap',
+          status: 'streaming',
+          segments: [
+            { kind: 'dispatch', callId: 'd3', toolName: 'dispatch:码农', subStreamSessionId: 'ss-none', subAgentName: '码农', task: '', status: 'executing' },
+          ],
+        })}
+        message={parentMsg}
+      />,
+    );
+    return container;
+  }
+
+  it('派单空窗 + 会话有 open 周期 → 点击定位到该周期分组（终审 I-1：生产接线可达）', () => {
+    // 生产形态：appendCycleTask 派发时即写 taskIds、锚点先于子行到达——空窗里
+    // 会话必有 open 周期，但 chainCycleNoMap 的键（taskId）此时不存在。旧接线
+    // 此处写死 cycleNo=null → SubAgentEntry 的 focusCycle 分支永不成立（组件级
+    // 用例是假成立）；修复后回落到最大 open 周期号，点击落到组级定位。
+    const container = renderGapBubble(makeAnchorFor(3, 'open'));
+    fireEvent.click(within(container).getByRole('button', { name: /码农/ }));
+    expect(useRunPanelStore.getState().focus).toEqual({
+      cycleNo: 3,
+      targetTaskId: null,
+      seq: expect.any(Number),
+    });
+  });
+
+  it('多周期异常并开时取号最大者（与承接块「未闭合周期」同口径）', () => {
+    const anchor2 = makeAnchorFor(2, 'open');
+    const anchor5 = makeAnchorFor(5, 'open');
+    const parentMsg = makeMessage({ id: 'm-gap', streamSessionId: 'ss-gap', sessionId: '!gap:server' });
+    useSessionStore.setState({ messagesBySession: new Map([['!gap:server', [anchor2, anchor5, parentMsg]]]) });
+    const { container } = render(
+      <AgentStreamBubble
+        stream={makeStream({
+          messageId: 'm-gap',
+          status: 'streaming',
+          segments: [
+            { kind: 'dispatch', callId: 'd3', toolName: 'dispatch:码农', subStreamSessionId: 'ss-none', subAgentName: '码农', task: '', status: 'executing' },
+          ],
+        })}
+        message={parentMsg}
+      />,
+    );
+    fireEvent.click(within(container).getByRole('button', { name: /码农/ }));
+    expect(useRunPanelStore.getState().focus?.cycleNo).toBe(5);
+  });
+
+  it('派单空窗 + 无 open 周期（周期已闭合 / 后台派发）→ 点击 no-op，行降级不可点', () => {
+    const container = renderGapBubble(makeAnchorFor(4, 'closed'));
+    const row = within(container).getByRole('button', { name: /码农/ });
+    fireEvent.click(row);
+    // 无定位目标：不写请求（不误把已闭合周期当目标）
+    expect(useRunPanelStore.getState().focus).toBeNull();
+    expect(row).toHaveAttribute('aria-disabled', 'true');
+    expect(row.className).toContain('cursor-default');
   });
 });
 
@@ -920,11 +998,14 @@ describe('AgentStreamBubble — 气泡断开衔接（§9.1 衔接段：rolled �
     expect(container.querySelector('button.bg-surface-active')).not.toBeNull();
     expect(screen.getByText('12分 34秒 · 工具 5 次')).toBeInTheDocument();
 
-    // 链继续跑（任务行 completed + lane terminal + 工具 9 次）
+    // 链继续跑（任务行 completed + lane terminal + 工具 9 次）；
+    // 终审 M-2：区间必须物理可能（完成晚于开始）——旧 fixture completedAt 早于
+    // startedAt，被 clamp 成「0分 00秒」，下方 `queryByText('18分 40秒')` 负断言
+    // 恒真（不校验任何东西）。真实区间 = 18分 40秒，负断言才是有效对照。
     act(() => {
       useTaskStore.setState({
         tasks: [
-          makeTask({ id: 't-1', status: 'completed', startedAt: NOW - 754_000, completedAt: NOW - 1_121_000 }),
+          makeTask({ id: 't-1', status: 'completed', startedAt: NOW - 1_120_000, completedAt: NOW }),
         ],
       });
       useLaneStore.setState({
@@ -1089,7 +1170,9 @@ describe('AgentStreamBubble — 气泡断开衔接（§9.1 衔接段：rolled �
       });
       useLaneStore.setState({
         laneStatusByTask: new Map([
-          ['t-1', makeLane({ taskId: 't-1', phase: 'waiting_leader' })],
+          // 终审 M-3：seed 必须带工具计数，否则 `not.toContain('工具')` 在
+          // 「等待裁决不显示工具次数」回归时也恒过（恒 null 恒过 = 假锁）
+          ['t-1', makeLane({ taskId: 't-1', phase: 'waiting_leader', toolCalls: 9 })],
           ['t-2', makeLane({ taskId: 't-2', phase: 'waiting_human' })],
         ]),
       });
@@ -1103,6 +1186,32 @@ describe('AgentStreamBubble — 气泡断开衔接（§9.1 衔接段：rolled �
     // 旧气泡仍定格（断开时刻的执行中），不随链提交改写
     expect(oldView.container.querySelector('button.bg-surface-active')).not.toBeNull();
     expect(within(oldView.container).getByText('12分 34秒 · 工具 5 次')).toBeInTheDocument();
+  });
+
+  it('P3-R15（终审 M-1）：rolled 旧气泡不渲染进度行（在途归新气泡承接块），非 rolled 行照常', () => {
+    const { oldMsg } = seedRolledSession();
+    seedTwoChains();
+    const dispatch = makeDispatchSeg({ subStreamSessionId: 'ss-1', subAgentName: 'coder', status: 'executing' });
+    const bubbleOf = (messageId: string, ssi: string, status: 'done' | 'streaming') => (
+      <AgentStreamBubble
+        stream={makeStream({
+          messageId,
+          status,
+          dispatches: [dispatch],
+          segments: [{ kind: 'dispatch', ...dispatch }],
+        })}
+        message={messageId === 'm-old' ? oldMsg : makeMessage({ id: messageId, streamSessionId: ssi, status })}
+      />
+    );
+    // rolled 行：t-1 仍在途（进度行本会显示「等待 0/1 子任务完成」）——已定格的
+    // 旧气泡不该再有一行活的在途播报（与新气泡承接块自相矛盾）
+    const oldView = render(bubbleOf('m-old', 'pm-1', 'done'));
+    expect(within(oldView.container).queryByText(/等待 \d+\/\d+ 子任务完成/)).toBeNull();
+    oldView.unmount();
+
+    // 对照：非 rolled 行同种子照常渲染进度行（同一派发段 / 同一在途链）
+    const plainView = render(bubbleOf('m-plain', 'pm-9', 'streaming'));
+    expect(within(plainView.container).getByText('等待 0/1 子任务完成')).toBeInTheDocument();
   });
 
   it('新气泡（#roll 后缀行）开头承接块：「继续等待 2 个子 agent」+ 条目重复视图 + live 更新；逐步收口后整块隐藏', () => {

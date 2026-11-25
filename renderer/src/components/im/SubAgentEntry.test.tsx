@@ -2,8 +2,9 @@
 //
 // SubAgentEntry 组件契约（P3 spec 2026-11-24-single-turn-response §9.1-§9.3，锁 9 组件面）：
 //   - 8 主态 + 回落 7 值的图标/色调渲染（icon/label/tone 单源 entryVisualFor——
-//     组件零映射表；label 不进 DOM〔§9.1 行形态五段无状态文字位，预览 A/D 组
-//     同口径〕，测试按 svg 类名 + 容器 toneCls 逐值断言）
+//     组件零映射表；label 不进可见文本〔§9.1 行形态五段无状态文字位，预览 A/D 组
+//     同口径〕，只作整行 aria-label 的状态位来源（终审 M-6）；测试按 svg 类名 +
+//     容器 toneCls 逐值断言，另有一条可达名断言锁 label 接线）
 //   - 不可展开（无 chevron / 无 aria-expanded / 点击无展开区——§9.4）
 //   - 点击调 focusChain(taskId, cycleNo)（真实 run-panel.store 消费；空窗 no-op
 //     留 Task 4 扩展 focusCycle）
@@ -177,6 +178,33 @@ describe('SubAgentEntry — 行形态定值（§9.1 + 预览 A 组）', () => {
     expect(container.querySelector('svg.lucide-panel-right-open')).not.toBeNull();
   });
 
+  it('整行可达名（终审 M-6）：子 agent 名 + 状态文字（lib label）+ 摘要 + 动作；状态文字不进可见文本', () => {
+    seedChain(
+      makeTask({ id: TASK_ID, status: 'in_progress', title: '登录页 E2E 断言补齐' }),
+      makeLane({ taskId: TASK_ID, phase: 'active', toolCalls: 5 }),
+    );
+    const { container, rerender } = render(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={2} />);
+    const row = container.querySelector('button')!;
+    // 可达名四段（lib entryVisualFor 的 label 在场 = 「lib 有 label、组件不读」漂移已收）
+    expect(row).toHaveAccessibleName('coder，执行中，登录页 E2E 断言补齐，打开运行面板');
+    // 行形态仍是五段（§9.1）：状态文字只作可达名，不进可见文本
+    expect(row.textContent).not.toContain('执行中');
+    // 状态切换后可达名的状态位同步（不是写死一句文案）
+    seedChain(makeTask({ id: TASK_ID, status: 'submitted', title: '登录页 E2E 断言补齐' }));
+    rerender(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={2} />);
+    expect(container.querySelector('button')).toHaveAccessibleName(
+      'coder，等待裁决，登录页 E2E 断言补齐，打开运行面板',
+    );
+  });
+
+  it('可达名兜底：摘要缺（title 与段 task 皆空）时不含空段，仍是三段', () => {
+    seedChain(makeTask({ id: TASK_ID, status: 'failed', title: '', errorMessage: null }));
+    const { container } = render(
+      <SubAgentEntry segment={makeDispatch({ task: '' })} taskId={TASK_ID} cycleNo={null} />,
+    );
+    expect(container.querySelector('button')).toHaveAccessibleName('coder，失败，打开运行面板');
+  });
+
   it('不可展开（锁 9）：无 chevron 图标、无 aria-expanded、点击不产生展开区', () => {
     seedChain(makeTask({ id: TASK_ID, status: 'failed', errorMessage: 'boom' }));
     const { container } = render(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
@@ -303,12 +331,26 @@ describe('SubAgentEntry — 点击定位（focusChain 接通；Task 4 前置形�
     expect(useRightDockStore.getState().activeTab).toBe('run');
   });
 
-  it('派单空窗 + cycleNo 缺失（null）→ 点击 no-op（无定位目标可写）', () => {
+  it('派单空窗 + cycleNo 缺失（null）→ 点击 no-op，且整行降级为不可点（cursor-default + aria-disabled）', () => {
     const { container } = render(
       <SubAgentEntry segment={makeDispatch()} taskId={undefined} cycleNo={null} />,
     );
-    fireEvent.click(container.querySelector('button')!);
+    const row = container.querySelector('button')!;
+    fireEvent.click(row);
     expect(useRunPanelStore.getState().focus).toBeNull();
+    // 无定位目标（空窗且会话无 open 周期）：不宣称可点——终审 I-1 顺带项
+    expect(row.className).toContain('cursor-default');
+    expect(row.className).not.toContain('cursor-pointer');
+    expect(row).toHaveAttribute('aria-disabled', 'true');
+  });
+
+  it('有定位目标（链级 / 空窗组级）→ 正常可点形态，无 aria-disabled（对照）', () => {
+    seedChain(makeTask({ id: TASK_ID, status: 'in_progress' }));
+    const blocked = render(<SubAgentEntry segment={makeDispatch()} taskId={undefined} cycleNo={null} />);
+    // 派单空窗 + 组级定位键在场：可点（I-1 修复后的主路径）
+    const groupTarget = render(<SubAgentEntry segment={makeDispatch()} taskId={undefined} cycleNo={1} />);
+    expect(groupTarget.container.querySelector('button')).not.toHaveAttribute('aria-disabled');
+    expect(blocked.container.querySelector('button')).toHaveAttribute('aria-disabled', 'true');
   });
 
   it('键盘可达：Enter / Space keydown 不被 preventDefault 掐断（原生 button 激活链完整）', () => {
@@ -507,14 +549,17 @@ describe('SubAgentEntry — 冻结快照（Task 5 气泡断开衔接：capture-o
     );
   }
 
-  /** 链推进后的链路：已验收（terminal/completed）+ 工具 9 次 */
+  /** 链推进后的链路：已验收（terminal/completed）+ 工具 9 次。
+   *  终审 M-2：区间必须物理可能（完成晚于开始）——旧 fixture 的 completedAt
+   *  早于 startedAt，被 clamp 成「0分 00秒」，使下方 `queryByText('18分 40秒')`
+   *  负断言恒真（不校验任何东西）。真实区间 = 18分 40秒，负断言才有效对照。 */
   function seedCompletedChain(): void {
     seedChain(
       makeTask({
         id: TASK_ID,
         status: 'completed',
-        startedAt: NOW - 754_000,
-        completedAt: NOW - 1_121_000,
+        startedAt: NOW - 1_120_000,
+        completedAt: NOW,
       }),
       makeLane({ taskId: TASK_ID, phase: 'terminal', toolCalls: 9 }),
     );
