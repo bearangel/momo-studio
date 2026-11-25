@@ -340,6 +340,8 @@ roomId !== '' && isSessionLeader(roomId, dispatchFrom)
 
 ### 9.2 状态映射
 
+> 「文字」列不作行内渲染（行形态仅图标 + 色调，见 §9.1 五段图）；该文案作为条目的 aria-label/tooltip 源，与 `lanePhaseStyle` 同口径。
+
 **主路径：链的实时状态。** 文案与色调复用 `lanePhaseStyle` 的口径，和运行面板链卡一致；终态再按任务行细分。
 
 | 链状态 | 图标 | 文字 | 色调 |
