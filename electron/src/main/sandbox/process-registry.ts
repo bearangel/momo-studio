@@ -132,40 +132,69 @@ function readCwds(pids: number[]): Map<number, string> {
   const out = new Map<number, string>();
   // 分块：候选数百级时单次 lsof 会超时/拒查系统进程——每块独立容错
   const CHUNK = 100;
-  // 整批总预算（防极端情况下全超时递归失控——正常单块百级 ~200-300ms，
-  // P4 B4 并发实测单块超时属偶发瞬时高压）
-  const deadline = Date.now() + 30_000;
-  /** 单块读取；失败时分裂重试——并发高压下 lsof 批查可能整块超时（P4 B4
-   *  实录：三进程并发清扫曾致 100 候选整块丢失 → 清扫静默漏杀）。分裂把
-   *  失败损失收敛到半块；单 pid 失败（已退出/权限）按原语义跳过。 */
+  // 阻塞预算（P4-R17）：本函数在主进程同步执行（boot 清扫 + 回合收尾），
+  // 同步阻塞上界必须显式有界。数值依据：lsof 单块（≤100 pid）常态实测
+  // 0.11–0.3s（Task 6a B4 报告 ~230ms、评审复测 0.11s），单次预算 3s
+  // ≈ 10 倍常态余量，容忍并发瞬时高压；整批上界 10s——每次子调用前查
+  // 剩余预算，且子调用 timeout 取 min(继承值, 剩余预算)，总同步阻塞
+  // ≤ 10s + 收尸 ε（旧版 30s 预算只在调用前检查、末次调用还能再跑 10s，
+  // 实际上界 ~40s，已收敛）。
+  const PER_CALL_MS = 3_000;
+  const TOTAL_BUDGET_MS = 10_000;
+  const deadline = Date.now() + TOTAL_BUDGET_MS;
+  /** lsof -Fn 输出解析：p 行为 pid，其后 n 行为该 pid 的 cwd 路径 */
+  const parseInto = (text: string): void => {
+    let curPid: number | null = null;
+    for (const line of text.split('\n')) {
+      if (line.startsWith('p')) curPid = Number(line.slice(1));
+      else if (line.startsWith('n') && curPid !== null) {
+        out.set(curPid, line.slice(1));
+        curPid = null;
+      }
+    }
+  };
   const runChunk = (chunk: number[], timeoutMs: number): void => {
-    if (Date.now() > deadline) return;
+    const remain = deadline - Date.now();
+    if (remain <= 0) return;
     try {
       const text = execFileSync(
         'lsof',
         ['-a', '-p', chunk.join(','), '-d', 'cwd', '-Fn'],
-        { encoding: 'utf-8', timeout: timeoutMs },
+        { encoding: 'utf-8', timeout: Math.min(timeoutMs, remain) },
       );
-      let curPid: number | null = null;
-      for (const line of text.split('\n')) {
-        if (line.startsWith('p')) curPid = Number(line.slice(1));
-        else if (line.startsWith('n') && curPid !== null) {
-          out.set(curPid, line.slice(1));
-          curPid = null;
-        }
+      parseInto(text);
+    } catch (err) {
+      // 部分失败（常态：块内任一 pid 已退出/不可读——实测验证 lsof 此时
+      // exit=1，但 stdout 仍输出可读 pid 的 cwd）：execFileSync 因非零
+      // 退出码抛错，先解析 err.stdout 收割已成功部分，仅对仍缺的 pid
+      // 分半重试——常态 exit-1 路径零级联调用。超时（偶发瞬时高压）时
+      // stdout 为空，等价于全缺 → 走分半重试。单 pid 仍缺 = 已退出/
+      // 权限，lsof 侧无可再试空间，按原语义跳过（读不到 cwd 即不在
+      // 返回表，清扫侧自然跳过）。
+      let partialText = '';
+      if (typeof err === 'object' && err !== null && 'stdout' in err) {
+        const s: unknown = err.stdout;
+        if (typeof s === 'string') partialText = s;
       }
-    } catch {
-      if (chunk.length > 1 && Date.now() < deadline) {
-        const mid = Math.ceil(chunk.length / 2);
-        runChunk(chunk.slice(0, mid), timeoutMs);
-        runChunk(chunk.slice(mid), timeoutMs);
+      parseInto(partialText);
+      const missing = chunk.filter((p) => !out.has(p));
+      if (missing.length > 1 && deadline - Date.now() > 0) {
+        const mid = Math.ceil(missing.length / 2);
+        runChunk(missing.slice(0, mid), timeoutMs);
+        runChunk(missing.slice(mid), timeoutMs);
       }
     }
   };
   for (let i = 0; i < pids.length; i += CHUNK) {
-    runChunk(pids.slice(i, i + CHUNK), 10_000);
+    runChunk(pids.slice(i, i + CHUNK), PER_CALL_MS);
   }
   return out;
+}
+
+/** 测试用：readCwds 直通（回归锁——活 pid 与已退出 pid 同块时活 pid 的
+ *  cwd 必须解析出来，见 tests/sandbox/process-registry.test.ts） */
+export function __readCwdsForTest(pids: number[]): Map<number, string> {
+  return readCwds(pids);
 }
 
 function isInsideDir(cwd: string, roots: string[]): boolean {

@@ -24,6 +24,7 @@ import {
   keepRoundProcess,
   __registeredForTest,
   __clearRegistryForTest,
+  __readCwdsForTest,
 } from '../../src/main/sandbox/process-registry';
 
 const spawned: ChildProcess[] = [];
@@ -325,6 +326,37 @@ describe('listRoundProcesses / killRoundProcess（回合进程管理）', () => 
     const res2 = killRoundProcess('ss-authz', { pgid: outsider.pid! });
     expect(res2.killedGroups).toBe(0);
     expect(groupAlive(outsider.pid!)).toBe(true);
+  });
+});
+
+// readCwds 回归锁（Task 6 评审修复）：lsof 部分失败不整块丢弃。
+// 实测（darwin）：lsof 块内混入已退出 pid 时 exit=1，但 stdout 仍输出
+// 可读 pid 的 cwd——若实现把非零退出当整块失败，块内活 pid 的 cwd 一并
+// 丢失 → 清扫静默漏杀（单进程零负载即可触发，非并发专属）。
+// darwin-only：部分失败 exit 1 + stdout 部分输出是 darwin lsof 的实证
+// 语义（Linux lsof 对已退出 pid 走 stderr 警告路径，行为未验证不锁定）。
+describe.skipIf(process.platform !== 'darwin')('readCwds（lsof 部分失败回归锁）', () => {
+  it('活 pid 与已退出 pid 同块：活 pid 的 cwd 必须解析出来', async () => {
+    // 已退出 pid：短命进程自然退出并收尸（procAlive 探测确认——若尚未
+    // 退出则块内全活 exit=0，测不到部分失败路径）
+    const dying = spawn('sleep', ['0.05'], { stdio: 'ignore' });
+    const deadPid = dying.pid!;
+    await vi.waitFor(
+      () => {
+        expect(procAlive(deadPid)).toBe(false);
+      },
+      { timeout: 10_000, interval: 50 },
+    );
+
+    // 活 pid：60s 睡眠（afterEach 兜底杀）；cwd 继承测试进程，必为绝对路径
+    const live = mkSleeper({ detached: true });
+
+    const cwds = __readCwdsForTest([live.pid!, deadPid]);
+    const cwd = cwds.get(live.pid!);
+    expect(cwd).toBeTypeOf('string');
+    expect(cwd!.startsWith('/')).toBe(true);
+    // 已退出 pid 读不到 cwd——按原语义跳过（不在返回表）
+    expect(cwds.has(deadPid)).toBe(false);
   });
 });
 
