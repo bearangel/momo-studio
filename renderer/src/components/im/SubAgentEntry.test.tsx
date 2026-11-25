@@ -16,7 +16,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import type { AggregatedDispatch } from '../../lib/stream-aggregator';
-import type { ImMessage, LaneStatus, TaskRow } from '../../ipc/types';
+import type { LaneStatus, TaskRow } from '../../ipc/types';
 import { useTaskStore } from '../../stores/task.store';
 import { useLaneStore } from '../../stores/lane.store';
 import { useRunPanelStore } from '../../stores/run-panel.store';
@@ -136,6 +136,16 @@ describe('SubAgentEntry — 行形态定值（§9.1 + 预览 A 组）', () => {
     expect(row!.className).not.toContain('bg-status-violet-tint');
   });
 
+  it('neutral 行底 = surface-3（P3-R12：与生产气泡 surface-2 拉出色差，徽章 neutral 同源 token）', () => {
+    // 排队格（neutral）——此前 surface-2 与 AgentStreamBubble 气泡底色同色，
+    // 四格中性行面消失（Task 3 评审 Minor 0）；补丁预览方案 B 定值 bg-surface-3
+    seedChain(makeTask({ id: TASK_ID, status: 'assigned' }));
+    const { container } = render(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
+    const row = container.querySelector('button');
+    expect(row!.className).toContain('bg-surface-3 text-secondary');
+    expect(row!.className).not.toContain('bg-surface-2');
+  });
+
   it('子 agent 名占工具名位：text-primary 非等宽（无 font-mono）', () => {
     seedChain(makeTask({ id: TASK_ID, status: 'in_progress' }));
     render(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
@@ -178,7 +188,8 @@ describe('SubAgentEntry — 行形态定值（§9.1 + 预览 A 组）', () => {
     // 点击整行走定位（§9.3），不展开内联工作区（§9.4 退役）
     fireEvent.click(row!);
     expect(container.querySelector('[data-testid="dispatch-activity"]')).toBeNull();
-    expect(document.querySelector('.border-l-2')).toBeNull();
+    // 作用域查询（不扫 document 全局——其他挂载残留会让断言失真）
+    expect(container.querySelector('.border-l-2')).toBeNull();
   });
 });
 
@@ -191,13 +202,13 @@ describe('SubAgentEntry — 8 主态渲染（§9.2 表一：icon + toneCls 逐�
     toneCls: string;
     spin?: boolean;
   }> = [
-    { name: '排队（assigned→phase queued）', task: { id: TASK_ID, status: 'assigned' }, icon: 'lucide-clock', toneCls: 'bg-surface-2 text-secondary' },
+    { name: '排队（assigned→phase queued）', task: { id: TASK_ID, status: 'assigned' }, icon: 'lucide-clock', toneCls: 'bg-surface-3 text-secondary' },
     { name: '执行中（in_progress + live active）', task: { id: TASK_ID, status: 'in_progress' }, live: makeLane({ taskId: TASK_ID, phase: 'active' }), icon: 'lucide-loader-circle', toneCls: 'bg-surface-active text-accent-600', spin: true },
     { name: '等待答复（waiting_human）', task: { id: TASK_ID, status: 'waiting_human' }, icon: 'lucide-hourglass', toneCls: 'bg-status-warning-tint text-status-warning' },
     { name: '等待裁决（submitted→waiting_leader）', task: { id: TASK_ID, status: 'submitted' }, icon: 'lucide-circle-check', toneCls: 'bg-status-warning-tint text-status-warning' },
     { name: '暂停（paused→standby）', task: { id: TASK_ID, status: 'paused' }, icon: 'lucide-circle-pause', toneCls: 'bg-status-violet-tint text-status-violet' },
     { name: '已验收（completed 终态）', task: { id: TASK_ID, status: 'completed' }, icon: 'lucide-circle-check', toneCls: 'bg-status-success-tint text-status-success' },
-    { name: '已中断（cancelled 终态）', task: { id: TASK_ID, status: 'cancelled' }, icon: 'lucide-circle-slash', toneCls: 'bg-surface-2 text-secondary' },
+    { name: '已中断（cancelled 终态）', task: { id: TASK_ID, status: 'cancelled' }, icon: 'lucide-circle-slash', toneCls: 'bg-surface-3 text-secondary' },
     { name: '失败（failed 终态）', task: { id: TASK_ID, status: 'failed' }, icon: 'lucide-circle-x', toneCls: 'bg-status-error-tint text-status-error' },
   ];
 
@@ -223,15 +234,15 @@ describe('SubAgentEntry — 回落 7 值（§9.2 表二：派单空窗/历史会
     toneCls: string;
     spin?: boolean;
   }> = [
-    { status: 'queued', icon: 'lucide-clock', toneCls: 'bg-surface-2 text-secondary' },
+    { status: 'queued', icon: 'lucide-clock', toneCls: 'bg-surface-3 text-secondary' },
     // 回落 executing 为 warning（表二口径；主路径执行中才是 accent——预览 C 组 note）
     { status: 'executing', icon: 'lucide-loader-circle', toneCls: 'bg-status-warning-tint text-status-warning', spin: true },
     { status: 'completed', icon: 'lucide-circle-check', toneCls: 'bg-status-success-tint text-status-success' },
     { status: 'failed', icon: 'lucide-circle-x', toneCls: 'bg-status-error-tint text-status-error' },
     // P3-R9：timeout 独立格（不与 failed 归并）
     { status: 'timeout', icon: 'lucide-circle-x', toneCls: 'bg-status-error-tint text-status-error' },
-    { status: 'aborted', icon: 'lucide-circle-slash', toneCls: 'bg-surface-2 text-secondary' },
-    { status: 'delegated', icon: 'lucide-send', toneCls: 'bg-surface-2 text-secondary' },
+    { status: 'aborted', icon: 'lucide-circle-slash', toneCls: 'bg-surface-3 text-secondary' },
+    { status: 'delegated', icon: 'lucide-send', toneCls: 'bg-surface-3 text-secondary' },
   ];
 
   it.each(cases)('taskId 缺 + 段 status=$status → $icon + $toneCls（不崩溃）', ({ status, icon, toneCls, spin }) => {
@@ -252,7 +263,7 @@ describe('SubAgentEntry — 回落 7 值（§9.2 表二：派单空窗/历史会
       <SubAgentEntry segment={makeDispatch({ status: 'delegated' })} taskId={undefined} cycleNo={null} />,
     );
     expect(container.querySelector('svg.lucide-send')).not.toBeNull();
-    expect(container.querySelector('button')!.className).toContain('bg-surface-2 text-secondary');
+    expect(container.querySelector('button')!.className).toContain('bg-surface-3 text-secondary');
   });
 });
 
@@ -278,12 +289,47 @@ describe('SubAgentEntry — 点击定位（focusChain 接通；Task 4 前置形�
     });
   });
 
-  it('派单空窗（taskId 缺）点击 no-op——空窗 → focusCycle 分组定位归 Task 4 扩展', () => {
+  it('派单空窗（taskId 缺）+ cycleNo 在场 → focusCycle 定位所属周期分组（§9.3 空窗回退）', () => {
+    const { container } = render(
+      <SubAgentEntry segment={makeDispatch()} taskId={undefined} cycleNo={4} />,
+    );
+    fireEvent.click(container.querySelector('button')!);
+    // 组级定位：targetTaskId 为 null（焦点落在周期分组条，非链卡）
+    expect(useRunPanelStore.getState().focus).toEqual({
+      cycleNo: 4,
+      targetTaskId: null,
+      seq: expect.any(Number),
+    });
+    expect(useRightDockStore.getState().activeTab).toBe('run');
+  });
+
+  it('派单空窗 + cycleNo 缺失（null）→ 点击 no-op（无定位目标可写）', () => {
     const { container } = render(
       <SubAgentEntry segment={makeDispatch()} taskId={undefined} cycleNo={null} />,
     );
     fireEvent.click(container.querySelector('button')!);
     expect(useRunPanelStore.getState().focus).toBeNull();
+  });
+
+  it('键盘可达：Enter / Space keydown 不被 preventDefault 掐断（原生 button 激活链完整）', () => {
+    // 旧实现 onKeyDown 对 Space 调 preventDefault，掐掉原生 Space→click 激活链，
+    // 键盘用户失去定位入口（Task 3 评审）。jsdom 不合成原生钥匙激活后的 click，
+    // 故此处锁「事件未被取消」这一实际根因，click 通路由上方用例锁死。
+    seedChain(makeTask({ id: TASK_ID, status: 'in_progress' }));
+    const { container } = render(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={2} />);
+    const row = container.querySelector('button')!;
+    // 真原生 button（type=button）+ 无自定义 onKeyDown：事件照常派发且不被取消
+    expect(row.getAttribute('type')).toBe('button');
+    expect(row.onkeydown).toBeNull();
+    expect(fireEvent.keyDown(row, { key: 'Enter' })).toBe(true);
+    expect(fireEvent.keyDown(row, { key: ' ' })).toBe(true);
+    // 原生激活链的终点 click 仍然直达定位（Enter/Space 在浏览器里都落成 click）
+    fireEvent.click(row);
+    expect(useRunPanelStore.getState().focus).toEqual({
+      cycleNo: 2,
+      targetTaskId: TASK_ID,
+      seq: expect.any(Number),
+    });
   });
 });
 
@@ -296,7 +342,7 @@ describe('SubAgentEntry — 失败格原因首行占摘要位（§9.2 表一）'
         errorMessage: 'AssertionError: expected 200, got 403（登录接口）\n断言栈第二行',
       }),
     );
-    const { container } = render(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
+    render(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
     const summary = screen.getByText('AssertionError: expected 200, got 403（登录接口）');
     // 预览 .e-error .sum 定值：失败格摘要转 error 色
     expect(summary.className).toContain('text-status-error');
@@ -305,6 +351,14 @@ describe('SubAgentEntry — 失败格原因首行占摘要位（§9.2 表一）'
 
   it('errorMessage 缺（无原因字段值）→ 摘要回落 title ?? task 首行，secondary 色（不硬造文案）', () => {
     seedChain(makeTask({ id: TASK_ID, status: 'failed', errorMessage: null }));
+    render(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
+    const summary = screen.getByText('登录页 E2E 断言补齐');
+    expect(summary.className).toContain('text-secondary');
+    expect(summary.className).not.toContain('text-status-error');
+  });
+
+  it('errorMessage 仅空白（空串/换行）→ 视同无原因：摘要回落 title，secondary 色（不渲染空白条）', () => {
+    seedChain(makeTask({ id: TASK_ID, status: 'failed', errorMessage: '  \n\t\n ' }));
     render(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
     const summary = screen.getByText('登录页 E2E 断言补齐');
     expect(summary.className).toContain('text-secondary');
@@ -367,6 +421,51 @@ describe('SubAgentEntry — 元信息（§9.1 右侧：进行中/已结束/缺�
     // （task.toolCallsUsed 是 NOT NULL 列，真值 0 属「工具 0 次」诚实显示——双缺
     //  只发生在 fallback 空窗，entryToolCount(undefined, undefined) = null）
     rerender(<SubAgentEntry segment={makeDispatch()} taskId={undefined} cycleNo={null} />);
+    expect(screen.queryByText(/工具 \d+ 次/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/分 \d+秒/)).not.toBeInTheDocument();
+  });
+
+  it('P3-R11：工具次数仅「执行中」（accent）显示——排队/等待答复/暂停/等待裁决只给耗时', () => {
+    const now = Date.now();
+    // 排队（assigned）：有 live 工具计数也不显示
+    seedChain(
+      makeTask({ id: TASK_ID, status: 'assigned', startedAt: now - 65_000 }),
+      makeLane({ taskId: TASK_ID, phase: 'queued', toolCalls: 2 }),
+    );
+    const { rerender } = render(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
+    expect(screen.getByText('1分 05秒')).toBeInTheDocument();
+    expect(screen.queryByText(/工具 \d+ 次/)).not.toBeInTheDocument();
+    // 等待答复（waiting_human）
+    seedChain(
+      makeTask({ id: TASK_ID, status: 'waiting_human', startedAt: now - 65_000 }),
+      makeLane({ taskId: TASK_ID, phase: 'waiting_human', toolCalls: 7 }),
+    );
+    rerender(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
+    expect(screen.getByText('1分 05秒')).toBeInTheDocument();
+    expect(screen.queryByText(/工具 \d+ 次/)).not.toBeInTheDocument();
+    // 等待裁决（submitted → waiting_leader）
+    seedChain(makeTask({ id: TASK_ID, status: 'submitted', startedAt: now - 65_000 }));
+    rerender(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
+    expect(screen.getByText('1分 05秒')).toBeInTheDocument();
+    expect(screen.queryByText(/工具 \d+ 次/)).not.toBeInTheDocument();
+    // 暂停（paused → standby）
+    seedChain(makeTask({ id: TASK_ID, status: 'paused', startedAt: now - 65_000 }));
+    rerender(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
+    expect(screen.getByText('1分 05秒')).toBeInTheDocument();
+    expect(screen.queryByText(/工具 \d+ 次/)).not.toBeInTheDocument();
+    // 对照：执行中（accent）——工具次数照常显示
+    seedChain(
+      makeTask({ id: TASK_ID, status: 'in_progress', startedAt: now - 65_000 }),
+      makeLane({ taskId: TASK_ID, phase: 'active', toolCalls: 5 }),
+    );
+    rerender(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
+    expect(screen.getByText('1分 05秒 · 工具 5 次')).toBeInTheDocument();
+  });
+
+  it('P3-R11：耗时缺失（startedAt null）且非执行中 → 元信息整体不渲染', () => {
+    seedChain(makeTask({ id: TASK_ID, status: 'waiting_human', startedAt: null }));
+    const { container } = render(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
+    expect(container.querySelector('.ml-auto')).toBeNull();
     expect(screen.queryByText(/工具 \d+ 次/)).not.toBeInTheDocument();
     expect(screen.queryByText(/分 \d+秒/)).not.toBeInTheDocument();
   });

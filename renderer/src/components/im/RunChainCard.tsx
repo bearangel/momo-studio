@@ -7,7 +7,10 @@
 // （lane-status）+ 可选最新事件一行（链内最新 system/子 agent 摘要，数据从
 // messages 按 task_id 取）；点击展开过程事件（LaneBlock body 逻辑迁移复用
 // ——MessageBubble 平铺，对话流内泳道在周期会话已降级隐藏，过程全进面板）。
-import { useState } from 'react';
+//
+// P3-R2（Task 4）：展开态**全受控**——expanded/onToggle 由 RunPanel 单一持有
+// （expandedChains），组件不再持有内部 useState：条目点击定位自动展开（§9.3）
+// 与用户手开/手合同写一张表，避免「受控值 vs 内部态」双源分叉。
 import { ChevronDown, ChevronRight, FileDiff, Wrench } from 'lucide-react';
 import type { ImMessage, LaneStatus, TaskRow } from '../../ipc/types';
 import { cn } from '../../lib/cn';
@@ -26,6 +29,10 @@ interface RunChainCardProps {
   /** 子 agent 展示名（instanceId → 成员 agentName；缺失 → 「未知成员」降级） */
   agentName: string | null;
   botNameByUserId: Map<string, string>;
+  /** 展开态（P3-R2 全受控：面板 expandedChains 单一持有） */
+  expanded: boolean;
+  /** 展开/折叠请求（头行与 chevron 双入口都只发此回调，不自切换） */
+  onToggle: () => void;
 }
 
 /** 链卡头主标题：agent 名 · 任务标题（单行 truncate；tooltip = 完整 taskId） */
@@ -51,8 +58,16 @@ function ChainTitle({ taskId, task, agentName }: { taskId: string; task: TaskRow
   );
 }
 
-export function RunChainCard({ taskId, task, messages, status, agentName, botNameByUserId }: RunChainCardProps) {
-  const [expanded, setExpanded] = useState(false);
+export function RunChainCard({
+  taskId,
+  task,
+  messages,
+  status,
+  agentName,
+  botNameByUserId,
+  expanded,
+  onToggle,
+}: RunChainCardProps) {
   const phase = deriveLanePhase(task, status);
   const phaseStyle = lanePhaseStyle(phase);
   const latest = messages.length > 0 ? messages[messages.length - 1]! : null;
@@ -65,7 +80,7 @@ export function RunChainCard({ taskId, task, messages, status, agentName, botNam
       <div
         data-testid="run-chain-header"
         className="flex cursor-pointer items-center gap-2 px-2.5 py-2"
-        onClick={() => setExpanded((v) => !v)}
+        onClick={onToggle}
         // UX rev2 ③：tooltip = 完整 taskId（排查用）；展开/折叠提示在 chevron 按钮
         title={taskId}
       >
@@ -73,8 +88,9 @@ export function RunChainCard({ taskId, task, messages, status, agentName, botNam
           type="button"
           aria-expanded={expanded}
           onClick={(e) => {
+            // 冒泡到头行会二次触发 onToggle——双入口收敛为一次切换
             e.stopPropagation();
-            setExpanded((v) => !v);
+            onToggle();
           }}
           title={expanded ? '折叠链过程' : '展开链过程'}
           data-testid="run-chain-toggle"

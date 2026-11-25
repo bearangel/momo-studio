@@ -9,9 +9,11 @@
 //     锚点维护失败链，此前既无泳道也无分组不可见；空则不渲染，链卡同款实时）
 //   - 链卡片：RunChainCard（agent 名 · 标题 + phase 徽标 + 调用数/耗时 +
 //     最新事件一行 + 展开过程事件）；数据源 = lane-status 通道 + 周期锚点
-//     payload + task store（live 补行 C1 已建）
+//     payload + task store（live 补行 C1 已建）；展开态受控于本组件的
+//     expandedChains（P3-R2：用户手开手合 + 条目点击定位自动展开同一张表）
 //   - 锚点联动：run-panel.store 桥 focusCycle/focusChain → reveal run +
-//     滚动到周期分组或链卡片 + 1.6s 淡出高亮（run-cycle-hl）
+//     滚动到周期分组或链卡片 + 1.6s 淡出高亮（run-cycle-hl）；链级定位
+//     还自动展开链卡，目标链为终态且「只看运行中」开着时先关过滤（§9.3）
 //   - 「只看运行中」过滤：内容头右侧 Switch（开 → 仅非终态链卡、空组隐藏）
 import { useEffect, useMemo, useState } from 'react';
 import { Activity, ChevronDown, ChevronRight, CircleCheck } from 'lucide-react';
@@ -25,7 +27,6 @@ import { deriveLanePhase } from '../../lib/task-status';
 import { deriveSessionType } from '../../lib/session-type';
 import { buildCycleIndex, type CycleIndexEntry } from '../../lib/cycle-rows';
 import { isTopLevelMessage, isLaneMilestoneRow } from '../../lib/locate-message';
-import { cn } from '../../lib/cn';
 import { EmptyState } from '../ui/EmptyState';
 import { Switch } from '../ui/Switch';
 import { RunChainCard } from './RunChainCard';
@@ -83,6 +84,10 @@ interface CycleGroupProps {
   botNameByUserId: Map<string, string>;
   /** UX rev2 ③：instanceId → agentName（链卡头名称源） */
   agentNameByInstance: Map<string, string>;
+  /** 链卡展开态（P3-R2 受控：面板单一持有——用户手开手合 + focus 自动展开同表） */
+  expandedChains: ReadonlySet<string>;
+  /** 链卡展开/折叠请求（写 expandedChains） */
+  onToggleChain: (taskId: string) => void;
   /** 未分组兜底组形态：组标题「未分组」、无进行中徽章、恒展开（id=UNGROUPED_SECTION_ID） */
   ungrouped?: boolean;
 }
@@ -98,6 +103,8 @@ function CycleGroup({
   runningOnly,
   botNameByUserId,
   agentNameByInstance,
+  expandedChains,
+  onToggleChain,
   ungrouped = false,
 }: CycleGroupProps) {
   const visibleChains = group.taskIds.filter((taskId) => {
@@ -175,6 +182,8 @@ function CycleGroup({
                 status={laneStatusByTask.get(taskId)}
                 agentName={task !== undefined ? (agentNameByInstance.get(task.assigneeAgentId ?? '') ?? null) : null}
                 botNameByUserId={botNameByUserId}
+                expanded={expandedChains.has(taskId)}
+                onToggle={() => onToggleChain(taskId)}
               />
             );
           })}
@@ -192,6 +201,9 @@ export function RunPanelBody({ sessionId }: { sessionId: string; workspaceId?: s
   const clearFocus = useRunPanelStore((s) => s.clearFocus);
   const [runningOnly, setRunningOnly] = useState(false);
   const [expandedHistory, setExpandedHistory] = useState<ReadonlySet<number>>(() => new Set());
+  // 链卡展开态（P3-R2 单源）：用户手开/手合（onToggleChain）与条目点击定位
+  // 自动展开（§9.3 focus effect）同写此表——仿 expandedHistory 先例
+  const [expandedChains, setExpandedChains] = useState<ReadonlySet<string>>(() => new Set());
   const botNameByUserId = useBotNameMap();
   // UX rev2 ③：链卡头 agent 名解析表（instanceId → agentName）
   const agentNameByInstance = useAgentNameByInstance();
@@ -276,13 +288,38 @@ export function RunPanelBody({ sessionId }: { sessionId: string; workspaceId?: s
   const openGroup = groups.find((g) => g.open) ?? null;
   const historyGroups = groups.filter((g) => !g.open);
 
-  // 锚点/链级联动：focus → 展开目标历史组 + 双 rAF 后滚动（链级=链卡片，
-  // 组级=周期分组条；cycleNo null = 未分组兜底组）+ 1.6s 淡出高亮 + 清请求
+  /** 链卡手开/手合（受控 Set；同一 taskId 反复点切换） */
+  const toggleChain = (taskId: string): void => {
+    setExpandedChains((prev) => {
+      const next = new Set(prev);
+      if (next.has(taskId)) next.delete(taskId);
+      else next.add(taskId);
+      return next;
+    });
+  };
+
+  // 锚点/链级联动：focus → 展开目标历史组 + 链卡自动展开（§9.3 ①）+
+  // 「只看运行中」先关（§9.3 ②：目标链终态时若过滤开着，卡片根本不在 DOM）
+  // + 双 rAF 后滚动（链级=链卡片，组级=周期分组条；cycleNo null = 未分组兜底组）
+  // + 1.6s 淡出高亮 + 清请求
   useEffect(() => {
     if (focus === null) return;
     const focusCycleNo = focus.cycleNo;
     if (focusCycleNo !== null) {
       setExpandedHistory((prev) => (prev.has(focusCycleNo) ? prev : new Set(prev).add(focusCycleNo)));
+    }
+    // 链级定位：条目点击（§9.3）即自动展开该链过程（用户还能就地手合）
+    const targetTaskId = focus.targetTaskId;
+    if (targetTaskId !== null) {
+      setExpandedChains((prev) => (prev.has(targetTaskId) ? prev : new Set(prev).add(targetTaskId)));
+      // 过滤与终态判定同源（deriveLanePhase + 面板同一 task/lane 数据）：
+      // 目标链已被「只看运行中」过滤掉时先关过滤，再滚动定位
+      if (
+        runningOnly &&
+        deriveLanePhase(tasksById.get(targetTaskId), laneStatusByTask.get(targetTaskId)) === 'terminal'
+      ) {
+        setRunningOnly(false);
+      }
     }
     let cancelled = false;
     const target = focus;
@@ -308,7 +345,10 @@ export function RunPanelBody({ sessionId }: { sessionId: string; workspaceId?: s
     return () => {
       cancelled = true;
     };
-  }, [focus, clearFocus]);
+    // runningOnly/tasksById/laneStatusByTask 供「目标链是否被过滤掉」判定：
+    // 关闭过滤后 effect 重跑一次即稳定（expandedChains 已含目标 → 引用不变，
+    // 不再产生新状态；rAF 链被 cleanup 取消后按新 DOM 重新调度）
+  }, [focus, clearFocus, runningOnly, tasksById, laneStatusByTask]);
 
   const sharedGroupProps = {
     chainRowsByTask,
@@ -317,6 +357,8 @@ export function RunPanelBody({ sessionId }: { sessionId: string; workspaceId?: s
     runningOnly,
     botNameByUserId,
     agentNameByInstance,
+    expandedChains,
+    onToggleChain: toggleChain,
   };
 
   return (

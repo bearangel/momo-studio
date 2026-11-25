@@ -4,6 +4,7 @@
 //   - entryVisualFor 状态映射两表逐值断言（主路径 8 格 + 回落 7 格）
 //   - deriveEntryState 三源优先级（task 终态 > live 推送 > fallback 工具结果）
 //   - entryElapsedMs / entryToolCount（P3-R3 耗时与计数口径）
+//   - isEntryInFlight（P3-R11：条目在途谓词单源——组件与气泡计数共用）
 //   - buildStreamTaskIdMap（taskId 反查）/ collectRolledStreamIds（滚动行判定）
 // 纯函数真实执行不 mock；错误路径（双缺/空窗/缺字段/瞬态错配）专项在场。
 import { describe, it, expect } from 'vitest';
@@ -14,6 +15,7 @@ import {
   entryElapsedMs,
   entryToolCount,
   entryVisualFor,
+  isEntryInFlight,
   buildStreamTaskIdMap,
   collectRolledStreamIds,
   type EntryState,
@@ -237,6 +239,28 @@ describe('deriveEntryState：三源优先级（task 终态 > live > fallback）'
         phase,
         taskStatus: status,
       });
+    }
+  });
+});
+
+describe('isEntryInFlight（P3-R7/P3-R11 单源：在途判定谓词）', () => {
+  it('chain 非终态五相位 → 在途', () => {
+    for (const phase of ['queued', 'active', 'waiting_human', 'waiting_leader', 'standby'] as const) {
+      expect(isEntryInFlight({ kind: 'chain', phase, taskStatus: 'in_progress' })).toBe(true);
+    }
+  });
+
+  it('chain terminal（任意任务行状态）→ 不在途', () => {
+    for (const taskStatus of ['completed', 'cancelled', 'failed'] as const) {
+      expect(isEntryInFlight({ kind: 'chain', phase: 'terminal', taskStatus })).toBe(false);
+    }
+  });
+
+  it('fallback executing / queued → 在途；其余五值 → 不在途', () => {
+    expect(isEntryInFlight({ kind: 'fallback', status: 'executing' })).toBe(true);
+    expect(isEntryInFlight({ kind: 'fallback', status: 'queued' })).toBe(true);
+    for (const status of ['completed', 'failed', 'timeout', 'aborted', 'delegated'] as const) {
+      expect(isEntryInFlight({ kind: 'fallback', status })).toBe(false);
     }
   });
 });

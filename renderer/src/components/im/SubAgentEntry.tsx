@@ -13,12 +13,12 @@
 //     本组件零映射表，只做 EntryIcon → lucide 组件的渲染映射
 //   - toneCls 六档与 ToolCallChip / 徽章 tone 同源（§9.2 不新造色，P3-R6：
 //     accent 取 BADGE_TONE_CLASSES.accent 同对 token、violet 沿用旧 chip 对）
-//   - 不可展开（锁 9 / §9.4）：点击整行走运行面板定位（focusChain），子 agent
-//     实时过程只在运行面板链卡看；单链停止入口收敛「在途任务」面板（P3-R8）
+//   - 不可展开（锁 9 / §9.4）：点击整行走运行面板定位（focusChain，面板自动
+//     展开该链过程 §9.3）；派单空窗（无 taskId）回落 focusCycle 定位周期分组；
+//     子 agent 实时过程只在运行面板链卡看；单链停止入口收敛「在途任务」面板（P3-R8）
 //   - 旧 chip 的活动提示 / 最后活动指示 / 每秒跳动计时器 / 自动展开 / 展开
 //     箭头均随 §9.4 退役——耗时显示随重渲染刷新（lane 推送 ≥5s/链 + 任务行
 //     事件驱动），不再本地武装 timer
-import type { KeyboardEvent } from 'react';
 import {
   Clock,
   CircleCheck,
@@ -74,7 +74,10 @@ const ENTRY_ICON: Record<EntryIcon, typeof Clock> = {
  * 容器 text 色作用于状态图标；名/摘要/元信息各段显式设色（预览同构）。
  */
 const ENTRY_TONE_CLS: Record<EntryTone, string> = {
-  neutral: 'bg-surface-2 text-secondary',
+  // P3-R12：neutral 取徽章 neutral 同源 token（Badge.tsx BADGE_TONE_CLASSES.neutral）。
+  // 生产气泡（AgentStreamBubble）底色是 surface-2——条目若同用 surface-2 则
+  // 行面与气泡同色消失（排队/已中断/已派出/终态未知四格）；surface-3 拉出底色差
+  neutral: 'bg-surface-3 text-secondary',
   accent: 'bg-surface-active text-accent-600 dark:text-accent-300',
   warning: 'bg-status-warning-tint text-status-warning',
   violet: 'bg-status-violet-tint text-status-violet',
@@ -104,30 +107,24 @@ export function SubAgentEntry({ segment, taskId, cycleNo }: SubAgentEntryProps) 
   const task = useTaskStore((s) => (taskId !== undefined ? s.tasks.find((t) => t.id === taskId) : undefined));
   const live = useLaneStore((s) => (taskId !== undefined ? s.laneStatusByTask.get(taskId) : undefined));
   const focusChain = useRunPanelStore((s) => s.focusChain);
+  const focusCycle = useRunPanelStore((s) => s.focusCycle);
 
   const state = deriveEntryState(task, live, segment.status);
   const visual = entryVisualFor(state);
   const StatusIcon = ENTRY_ICON[visual.icon];
   const isExecutingVisual = visual.icon === 'loader';
 
-  // 在途判定（与 AgentStreamBubble 计数换源同口径 P3-R7：chain 非终态 /
-  // fallback executing|queued）——元信息「进行中/已结束」两态的分界
-  const inFlight =
-    state.kind === 'chain'
-      ? state.phase !== 'terminal'
-      : state.status === 'executing' || state.status === 'queued';
-
   // 摘要（§9.1：title ?? task 首行；失败格原因首行占摘要位——TaskRow.errorMessage
-  // 直读，无值回落普通摘要，不硬造文案；段无原因载荷时如实省略）
-  const failedWithReason = state.kind === 'chain' && state.taskStatus === 'failed' && task?.errorMessage !== null;
-  const summary = failedWithReason
-    ? firstLine(task!.errorMessage!)
-    : (firstLine(task?.title ?? '') ?? firstLine(segment.task));
+  // 直读；无值/仅空白视为无原因，回落普通摘要，不硬造文案；段无原因载荷时如实省略）
+  const reason =
+    state.kind === 'chain' && state.taskStatus === 'failed' ? firstLine(task?.errorMessage ?? '') : null;
+  const summary = reason ?? firstLine(task?.title ?? '') ?? firstLine(segment.task);
 
-  // 右侧元信息：进行中「X分 Y秒 · 工具 N 次」/ 已结束「X分 Y秒」/ 缺数据不显示
-  // （entryElapsedMs P3-R10：终态三界点全缺 → null 不渲染——「越等越久」退役）
+  // 右侧元信息（P3-R11 对齐预览 B 组）：耗时按 entryElapsedMs 非 null 显示
+  // （P3-R10：终态三界点全缺 → null 不渲染——「越等越久」退役）；工具次数
+  // **仅执行中**（accent 档）显示——排队/等待答复/暂停/等待裁决/已结束只给耗时
   const elapsed = entryElapsedMs(task, Date.now());
-  const toolCount = inFlight ? entryToolCount(live, task) : null;
+  const toolCount = visual.tone === 'accent' ? entryToolCount(live, task) : null;
   const metaText =
     elapsed !== null || toolCount !== null
       ? [
@@ -136,22 +133,23 @@ export function SubAgentEntry({ segment, taskId, cycleNo }: SubAgentEntryProps) 
         ].join(' · ')
       : null;
 
-  // 点击整行 → 运行面板定位该链（§9.3；focusChain 内置 reveal('run')）。
-  // 空窗（taskId 缺）本任务 no-op——Task 4 扩展 focusCycle(cycleNo) 分组定位
+  // 点击整行 → 运行面板定位（§9.3；focusChain/focusCycle 均内置 reveal('run')）。
+  // taskId 在场 → 链级定位（面板自动展开链卡）；派单空窗（子消息行未到）→
+  // 组级定位所属周期分组；两者皆无（空窗且无周期号）→ 无目标可写，no-op。
+  // 键盘：真原生 <button> 的 Enter/Space 激活即 click——无自定义 onKeyDown
+  //（旧实现对 Space preventDefault 会掐掉这条原生激活链）
   const handleClick = (): void => {
-    if (taskId === undefined) return;
-    focusChain(taskId, cycleNo);
-  };
-  const handleKeyDown = (e: KeyboardEvent<HTMLButtonElement>): void => {
-    // button 元素 Enter/Space 原生触发 click；空格滚动拦截保持输入区不打字触发
-    if (e.key === ' ') e.preventDefault();
+    if (taskId !== undefined) {
+      focusChain(taskId, cycleNo);
+      return;
+    }
+    if (cycleNo !== null) focusCycle(cycleNo);
   };
 
   return (
     <button
       type="button"
       onClick={handleClick}
-      onKeyDown={handleKeyDown}
       className={cn(
         'flex w-full items-center gap-1.5 rounded px-2 py-1 text-left text-xs cursor-pointer transition-colors',
         ENTRY_TONE_CLS[visual.tone],
@@ -169,7 +167,7 @@ export function SubAgentEntry({ segment, taskId, cycleNo }: SubAgentEntryProps) 
         <span
           className={cn(
             'min-w-0 truncate text-[11px]',
-            failedWithReason ? 'text-status-error' : 'text-secondary',
+            reason !== null ? 'text-status-error' : 'text-secondary',
           )}
           title={summary}
         >

@@ -42,6 +42,17 @@ export function deriveEntryState(
   return { kind: 'chain', phase: deriveLanePhase(task, live), taskStatus: task.status };
 }
 
+/**
+ * 条目在途谓词（P3-R7 计数 / §9.1 末条单源）：chain 模式看相位（非 terminal），
+ * fallback 模式看段状态（executing|queued）。组件与气泡计数共用，杜绝两处
+ * 手写同一判定后漂移（「已派出的等待被打断」等形态曾因口径双写而误判）。
+ */
+export function isEntryInFlight(state: EntryState): boolean {
+  return state.kind === 'chain'
+    ? state.phase !== 'terminal'
+    : state.status === 'executing' || state.status === 'queued';
+}
+
 /** 条目状态色（与徽章 tone / ToolCallChip 色调同源——§9.2 不新造色） */
 export type EntryTone = 'neutral' | 'accent' | 'warning' | 'violet' | 'success' | 'error';
 

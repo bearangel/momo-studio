@@ -8,8 +8,8 @@
 //   4. subAgentName null → 降级渲染短 taskId（slice(0,8)），不出现空白名
 //   5. 卸载清理 interval：clearInterval 被调 + 卸载后轮询不再发起
 //
-// mock 收窄在 IPC 边界（在途面板同款：换 window.api，经真实 ipc Proxy 走
-// wrapNamespace/wrapFunction——不 vi.mock client 模块，保真客户端包装层）；
+// mock 收窄在 IPC 边界（范式同 BubbleToolbar：换 window.api，接真实 ipc Proxy
+// 走 wrapNamespace/wrapFunction——不 vi.mock client 模块，保真客户端包装层）；
 // 列表数据用真实形状 InFlightChainView。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, act, within } from '@testing-library/react';

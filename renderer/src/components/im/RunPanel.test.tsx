@@ -5,7 +5,7 @@
 // 定位（run-panel.store 桥 → 滚动 + 1.6s 淡出高亮）、「只看运行中」过滤、
 // 窄屏底部抽屉、快速会话隐藏。
 // MessageBubble 桩化（链卡展开体另有 LaneBlock 套件锁同构路径）。
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, act, within } from '@testing-library/react';
 import type { ImMessage, LaneStatus, TaskRow } from '../../ipc/types';
 import { useRunPanelStore } from '../../stores/run-panel.store';
@@ -274,6 +274,26 @@ describe('RunPanel 周期分组与链卡', () => {
     expect(screen.getByText('子 agent 中间产出')).toBeInTheDocument();
   });
 
+  it('受控展开（P3-R2）：用户手开手合同写 expandedChains——再点头行折叠回收拢态', () => {
+    const chainRows = [
+      makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-run', parentStreamSessionId: 's-pm', body: '子 agent 中间产出' }),
+    ];
+    setCollabSession([anchorMsg('an-1', 1, ['T-run'], 'open'), ...chainRows]);
+    taskState.tasks = [makeTask('T-run', 'in_progress', '链甲')];
+    render(<RunPanel />);
+    // 手开
+    fireEvent.click(screen.getByTestId('run-chain-header'));
+    expect(screen.getByTestId('run-chain-toggle')).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByTestId('run-chain-body')).toBeInTheDocument();
+    // 手合（同一 Set：删掉该 taskId）
+    fireEvent.click(screen.getByTestId('run-chain-header'));
+    expect(screen.getByTestId('run-chain-toggle')).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByTestId('run-chain-body')).not.toBeInTheDocument();
+    // 多链互不影响：再开只影响自身
+    fireEvent.click(screen.getByTestId('run-chain-header'));
+    expect(screen.getByTestId('run-chain-body')).toBeInTheDocument();
+  });
+
   it('「只看运行中」过滤：开 → 终态链卡隐藏、空分组隐藏', () => {
     setCollabSession([
       anchorMsg('an-2', 2, ['T-run', 'T-done'], 'open'),
@@ -434,12 +454,18 @@ describe('RunPanel 未分组兜底组', () => {
       });
       const card = screen.getByTestId('run-chain-T-run2');
       expect(card.className).toContain('run-cycle-hl');
-      // 邻链不高亮（定位目标唯一）
-      expect(screen.getByTestId('run-chain-T-h1').className).not.toContain('run-cycle-hl');
+      // 锁 9「定位后链卡展开」（§9.3）：定位同时自动展开链过程（expandedChains 写入）
+      expect(within(card).getByTestId('run-chain-body')).toBeInTheDocument();
+      // 邻链不展开也不高亮（定位目标唯一）
+      const neighbor = screen.getByTestId('run-chain-T-h1');
+      expect(neighbor.className).not.toContain('run-cycle-hl');
+      expect(within(neighbor).queryByTestId('run-chain-body')).not.toBeInTheDocument();
       act(() => {
         vi.advanceTimersByTime(1700);
       });
       expect(screen.getByTestId('run-chain-T-run2').className).not.toContain('run-cycle-hl');
+      // 高亮淡出不影响展开态（展开是用户区状态，不是短时高亮）
+      expect(within(screen.getByTestId('run-chain-T-run2')).getByTestId('run-chain-body')).toBeInTheDocument();
       expect(useRunPanelStore.getState().focus).toBeNull();
     } finally {
       vi.useRealTimers();
@@ -480,6 +506,85 @@ describe('RunPanel 未分组兜底组', () => {
       });
       expect(screen.getByTestId('run-chain-T-h1').className).toContain('run-cycle-hl');
       expect(useRunPanelStore.getState().focus).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      window.requestAnimationFrame = origRaf;
+    }
+  });
+
+  it('链级定位未分组兜底链（cycleNo=null）：自动展开 + 卡片高亮（§9.3）', () => {
+    vi.useFakeTimers();
+    const origRaf = window.requestAnimationFrame;
+    window.requestAnimationFrame = ((cb: FrameRequestCallback): number => {
+      cb(0);
+      return 0;
+    }) as typeof window.requestAnimationFrame;
+    try {
+      setCollabSession([makeMsg({ id: 'rc-1', sender: 'system', taskId: 'T-bg', body: '回执' })]);
+      taskState.tasks = [makeTask('T-bg', 'in_progress', 'bg 链')];
+      render(<RunPanel />);
+      act(() => {
+        useRunPanelStore.getState().focusChain('T-bg', null);
+      });
+      const card = screen.getByTestId('run-chain-T-bg');
+      expect(card.className).toContain('run-cycle-hl');
+      expect(within(card).getByTestId('run-chain-body')).toBeInTheDocument();
+      expect(useRunPanelStore.getState().focus).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      window.requestAnimationFrame = origRaf;
+    }
+  });
+
+  it('「只看运行中」开着 + 终态目标链：定位前自动关过滤并展开链卡（§9.3 先关）', () => {
+    vi.useFakeTimers();
+    const origRaf = window.requestAnimationFrame;
+    window.requestAnimationFrame = ((cb: FrameRequestCallback): number => {
+      cb(0);
+      return 0;
+    }) as typeof window.requestAnimationFrame;
+    try {
+      setCollabSession([anchorMsg('an-1', 1, ['T-run', 'T-done'], 'open')]);
+      taskState.tasks = [makeTask('T-run', 'in_progress', '链甲'), makeTask('T-done', 'completed', '链乙')];
+      render(<RunPanel />);
+      // 开过滤：终态链隐藏
+      fireEvent.click(screen.getByRole('switch'));
+      expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'true');
+      expect(screen.queryByText('链乙')).not.toBeInTheDocument();
+      act(() => {
+        useRunPanelStore.getState().focusChain('T-done', 1);
+      });
+      // 定位前先关「只看运行中」：终态链重新可见（否则定位目标不在 DOM）
+      expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'false');
+      expect(screen.getByText('链乙')).toBeInTheDocument();
+      // 且链卡自动展开（同步 rAF 桩下 DOM 查找先于状态提交——本用例锁可见 + 展开，
+      // 高亮目标查找由上方非过滤用例锁）
+      expect(within(screen.getByTestId('run-chain-T-done')).getByTestId('run-chain-body')).toBeInTheDocument();
+      expect(useRunPanelStore.getState().focus).toBeNull();
+    } finally {
+      vi.useRealTimers();
+      window.requestAnimationFrame = origRaf;
+    }
+  });
+
+  it('「只看运行中」开着 + 非终态目标链：过滤保持不动（只对终态目标先关）', () => {
+    vi.useFakeTimers();
+    const origRaf = window.requestAnimationFrame;
+    window.requestAnimationFrame = ((cb: FrameRequestCallback): number => {
+      cb(0);
+      return 0;
+    }) as typeof window.requestAnimationFrame;
+    try {
+      setCollabSession([anchorMsg('an-1', 1, ['T-run', 'T-done'], 'open')]);
+      taskState.tasks = [makeTask('T-run', 'in_progress', '链甲'), makeTask('T-done', 'completed', '链乙')];
+      render(<RunPanel />);
+      fireEvent.click(screen.getByRole('switch'));
+      act(() => {
+        useRunPanelStore.getState().focusChain('T-run', 1);
+      });
+      expect(screen.getByRole('switch')).toHaveAttribute('aria-checked', 'true');
+      expect(screen.queryByText('链乙')).not.toBeInTheDocument();
+      expect(screen.getByTestId('run-chain-body')).toBeInTheDocument();
     } finally {
       vi.useRealTimers();
       window.requestAnimationFrame = origRaf;

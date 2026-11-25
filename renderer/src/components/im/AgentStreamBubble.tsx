@@ -9,7 +9,8 @@
 //   - 加 message props：从 message 取 sessionId/sender（stream 不再携带这些）
 //   - stream.dispatches 替代旧 stream.dispatchChildren（段直接消费 AggregatedDispatch）
 //   - status 枚举改为 streaming/done/failed/aborted
-//   - subStream 查找留给 A9（streams Map 改 keyed by messageId，需 streamSessionId→messageId 反查）
+//   - dispatch 段不再内联展开：子 agent 过程看运行面板链卡；条目经 taskId
+//     反查链状态（§9.3 buildStreamTaskIdMap——不再有 streamSessionId→messageId 反查）
 // v2.1 会话渲染优化：
 //   - 正文经 MarkdownBody 统一入口（SafeAnchor/CodeBlock/表格滚动容器一致）
 //   - segments 先经 groupToolSegments 分组（连续只读工具合并 context-group）
@@ -39,7 +40,7 @@ import { BudgetRenewalCard } from './BudgetRenewalCard';
 import type { StreamSegment } from '../../stores/stream.store';
 import { groupToolSegments } from '../../lib/group-tool-segments';
 import { countFamilyToolCalls } from '../../lib/stream-family';
-import { buildStreamTaskIdMap, deriveEntryState } from '../../lib/sub-agent-entry';
+import { buildStreamTaskIdMap, deriveEntryState, isEntryInFlight } from '../../lib/sub-agent-entry';
 import { buildChainCycleNoMap, buildCycleIndex } from '../../lib/cycle-rows';
 
 interface Props {
@@ -213,11 +214,8 @@ export function AgentStreamBubble({ stream, message, senderName }: Props) {
       const task = taskId !== undefined ? tasks.find((row) => row.id === taskId) : undefined;
       const live = taskId !== undefined ? lanes.get(taskId) : undefined;
       const state = deriveEntryState(task, live, d.status);
-      const inFlight =
-        state.kind === 'chain'
-          ? state.phase !== 'terminal'
-          : state.status === 'executing' || state.status === 'queued';
-      if (inFlight) n += 1;
+      // 在途谓词单源（lib/sub-agent-entry isEntryInFlight——R7 口径不在此处重写）
+      if (isEntryInFlight(state)) n += 1;
     }
     return n;
     // dispatchTaskKey/dispatchLaneKey 门控：链状态无变化不重算（tasks/lanes 非响应式读取）
@@ -282,18 +280,18 @@ export function AgentStreamBubble({ stream, message, senderName }: Props) {
                 messageId={message.id}
               />
             );
-          case 'dispatch':
+          case 'dispatch': {
+            // 反查一次、本段复用：taskId（条目状态/链级定位键）→ 周期号（组级定位键）
+            const tid = streamTaskIdMap.get(seg.subStreamSessionId);
             return (
               <DispatchSegment
                 key={`seg-dispatch-${seg.callId}-${i}`}
                 segment={seg}
-                taskId={streamTaskIdMap.get(seg.subStreamSessionId)}
-                cycleNo={(() => {
-                  const id = streamTaskIdMap.get(seg.subStreamSessionId);
-                  return id !== undefined ? chainCycleNoMap.get(id) ?? null : null;
-                })()}
+                taskId={tid}
+                cycleNo={tid !== undefined ? (chainCycleNoMap.get(tid) ?? null) : null}
               />
             );
+          }
           case 'context-group':
             return <ContextGroupChip key={`seg-ctx-${i}`} group={seg} />;
           case 'text':
