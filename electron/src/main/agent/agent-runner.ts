@@ -175,7 +175,8 @@ export interface AgentRunnerOpts {
    * v2.9 事件驱动 dispatch（spec 2026-09-24）：活跃 task 归零回调——PM 一轮
    * 结束（ephemeral end / task-end 收尾 / 兜底计时器强制收尾 / 子进程退出
    * 均含）时触发。RouterService 据此做 PM 空闲快照（在途 dispatch 链置
-   * awaitWake）并投递已就绪的自动送达结果。fire-and-forget：回调抛错只记
+   * awaitWake）并落行未消费的已就绪回执（persistUndeliveredReceipts——不唤醒
+   * 新回合）。fire-and-forget：回调抛错只记
    * 日志，绝不影响收尾链路。
    * B4(i)：forcedExit 标记回合是被强制截断（预算/中断/错误/崩溃）——Router
    * 据此对已翻转未投递的链补投。
@@ -333,7 +334,7 @@ export class AgentRunner {
   get assignmentId(): string { return this.opts.agentAssignmentId; }
   get agentUserId(): string { return this.opts.agentUserId; }
   get workspaceId(): string { return this.opts.workspaceId; }
-  /** v2.9：是否有活跃 task（RouterService 据此判定 PM 是否可立即接收注入唤醒） */
+  /** v2.9：是否有活跃 task（RouterService 落行循环据此让路——busy = 回合进行中，落行推迟至 idle 边沿） */
   get busy(): boolean { return this.activeTasks.size > 0; }
 
   /**
@@ -453,7 +454,7 @@ export class AgentRunner {
           // v2.3 车道：顶层流收尾让道 + 触发排队放行
           clearLaneIfMatch(task.executionSessionId, task.streamSessionId);
           notifyExecutor();
-          // v2.9 事件驱动 dispatch：PM 回合结束——空闲快照 + 投递自动送达结果。
+          // v2.9 事件驱动 dispatch：PM 回合结束——空闲快照 + 未消费回执落行。
           // B4(i)：end chunk 的 finishReason 非 stop（预算/中断/错误）= 强制截断
           this.maybeFireIdle(
             active?.lastFinish ? active.lastFinish.finishReason !== 'stop' : true,
@@ -734,7 +735,7 @@ export class AgentRunner {
     // v2.3 车道：流收尾让道（迟到收尾按 streamSessionId 匹配天然 no-op）
     clearLaneIfMatch(active.executionSessionId, active.streamSessionId);
     notifyExecutor();
-    // v2.9 事件驱动 dispatch：task-driven 回合收尾——空闲快照 + 投递自动送达结果。
+    // v2.9 事件驱动 dispatch：task-driven 回合收尾——空闲快照 + 未消费回执落行。
     // B4(i)：未见 end chunk 的兜底收尾（safetyTimer/exit 路径）视为强制截断
     this.maybeFireIdle(
       active.lastFinish ? active.lastFinish.finishReason !== 'stop' : true,
@@ -790,9 +791,9 @@ export class AgentRunner {
       return;
     }
     if (isTerminal(row.status)) {
-      // dispatch 行已由工具侧（complete_task / fail_task）转终态——迟到的
-      // task-end 只负责清配额续跑计数（成功/失败均为非配额结局，幂等 no-op），
-      // 不做任何状态改写
+      // dispatch 行已先行落终态（fail_task / 账本 failed 投影 / 用户取消等）——
+      // 迟到的 task-end 只负责清配额续跑计数（成功/失败均为非配额结局，幂等
+      // no-op），不做任何状态改写
       if (row.origin === 'dispatch') resetQuotaRetryCount(taskId);
       return;
     }
@@ -1010,7 +1011,7 @@ export class AgentRunner {
     // v2.9 事件驱动 dispatch（R1 复审修正）：子进程退出路径的 forced 空闲边沿。
     // warmPool.release() 是 v1 销毁语义——每轮正常收尾都会 kill 子进程，exit
     // 事件在正常结束后必然到达；若无条件补发 forcedExit=true，每个正常回合都会
-    // 把已被同步消费（executeDispatch 返回值 / gather）的 done-未投递链重复补投，
+    // 把已被同步消费（executeDispatch 返回值内联）的 done-未投递链重复补投，
     // 违反「正常收尾不补投」契约（正常路径的空闲边沿已由 end-chunk / finalize
     // 路径按 lastFinish 语义触发）。因此仅当本次退出确实中止了活跃任务
     // （cleanedAny = 崩溃/中断）才触发；关机期（shuttingDown）不触发——
@@ -1053,7 +1054,7 @@ export class AgentRunner {
   }
 
   /** 中断续派里程碑（spec §4.3/§4.4 同款语义）：向任务会话落一条 system 消息，
-   *  提示队长 followup 续派。落库字段范式同 router-service deliverChainResult
+   *  提示队长 followup 续派。落库字段范式同 router-service persistChainReceipt
    *  回执行（sender='system' + insertMessage/pushSessionMessage 同路落库推送）
    *  ——差异：本行携带 taskId（task_id 列 + 正文内嵌，泳道归属依赖）；旧
    *  【进度分段】范式（maybeEmitProgressSegment）已退役为 lane-status 实时

@@ -194,7 +194,7 @@ afterEach(() => {
 });
 
 // ══════════════════════════════════════════════════════════════════════════
-// ②③④（dispatch-wait 级）：缓存回执 / 混合态 / bg 收割同款 / 超时规则
+// ②③④（dispatch-wait 级）：缓存回执 / 混合态 / 前台链收割同款 / 超时规则
 // ══════════════════════════════════════════════════════════════════════════
 
 describe('②③④ wait_chains 执行体（dispatch-wait 级）', () => {
@@ -890,8 +890,8 @@ describe('① 主进程侧：消费确认防唤醒风暴（RouterService 级）'
       ),
     ).toHaveLength(0);
 
-    // 对照组（3 新链，PM 未消费无 ack）：空闲后唤醒机器照常——wait_chains
-    // 不吞结果语义，只防「已消费回执的重复唤醒风暴」
+    // 对照组（3 新链，PM 未消费无 ack）：空闲后补投机器照常——wait_chains
+    // 不吞结果语义，只防「已消费回执的重复补投风暴」
     const ids2 = ['T-wc-4', 'T-wc-5', 'T-wc-6'];
     for (const id of ids2) await seed(id);
     for (const id of ids2) await reply(id);

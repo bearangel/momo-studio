@@ -5,8 +5,8 @@
 //   - 结构：顶部 = 进行中周期分组（锚点行数据链卡片），下方 = 历史周期折叠
 //     组（锚点 closed 驱动、汇总变体富化——锚点闭合是终态权威信号，缺卡
 //     降级「已闭合」标题，C2 fail-soft 纪律），末尾 = 「未分组」兜底组
-//     （C4：周期会话中未被任何锚点 taskIds 覆盖的 dispatch 链——bg 链 /
-//     锚点维护失败链，此前既无泳道也无分组不可见；空则不渲染，链卡同款实时）
+//     （本会话未被任何锚点 taskIds 覆盖的 dispatch 链——锚点维护失败链 +
+//     无锚点历史链只读兼容；空则不渲染，链卡同款实时）
 //   - 链卡片：RunChainCard（agent 名 · 标题 + phase 徽标 + 调用数/耗时 +
 //     最新事件一行 + 展开过程事件）；数据源 = lane-status 通道 + 周期锚点
 //     payload + task store（live 补行 C1 已建）；展开态受控于本组件的
@@ -208,11 +208,9 @@ export function RunPanelBody({ sessionId }: { sessionId: string; workspaceId?: s
   }, [cycleIndex]);
 
   /**
-   * 未分组兜底组（C4；UX rev2 bg 裁定修订——2026-11-23 验收 1-3 实录）：
-   * 本会话未被任何锚点 taskIds 覆盖的 dispatch 链——C4 起 bg 链不进锚点集
-   * （spec §5.1），外加锚点维护失败链；**无锚点会话同样适用**（原「非周期
-   * 会话不设兜底组、泳道留对话流」的 spec §10 零迁移裁定经实测推翻——
-   * leader 以 dispatch_bg 并行派发是常态，泳道横幅 + 面板空不可接受）。
+   * 未分组兜底组：本会话未被任何锚点 taskIds 覆盖的 dispatch 链——锚点维护
+   * 失败链，外加锚点缺失的历史链（周期模型不迁移旧数据，旧会话只读兼容走
+   * 同组呈现）；**无锚点会话同样适用**（锚点缺失即兜底，不区分周期/非周期）。
    */
   const ungroupedTaskIds = useMemo(() => {
     const covered = new Set<string>();
@@ -239,9 +237,8 @@ export function RunPanelBody({ sessionId }: { sessionId: string; workspaceId?: s
   }, [tasks]);
 
   /**
-   * 链内过程行收集（LaneBlock body 同口径单源）：taskId 命中面板链集合
-   * （周期锚点链 ∪ 未分组兜底链）且按顶层口径非顶层的行归链卡 body（里程
-   * 碑保持顶层不折入）。
+   * 链内过程行收集：taskId 命中面板链集合（周期锚点链 ∪ 未分组兜底链）且
+   * 按顶层口径非顶层的行归链卡 body（里程碑保持顶层不折入）。
    */
   const chainRowsByTask = useMemo(() => {
     const panelChains = new Set<string>();
@@ -317,18 +314,13 @@ export function RunPanelBody({ sessionId }: { sessionId: string; workspaceId?: s
             ? (document.getElementById(`run-chain-card-${target.targetTaskId}`) ?? sectionEl)
             : sectionEl;
         if (el === null) {
-          // 目标链卡与分组条皆缺（链已归档 / 其他会话 / 数据异常）：定位无处可落，
-          // 也要把请求消费掉——早退不清 focus 会让请求永久卡住，此后任意依赖变化
-          // （如「只看运行中」开关）都重跑本 effect，终态目标反复关过滤 = 开关弹回
-          //
-          // 权衡（终审 M-4，供 P4 复核）：清 focus 与「元素还没挂载」不可区分——
-          // 切会话 / 消息尚未就绪时点条目，链卡还不在 DOM（双 rAF 后仍未挂载），
-          // 本分支即静默无定位（用户看到的是「点了没反应」，无提示）。当前裁定是
-          // 「只有目标确实不在任何分组且在 ungrouped 之外时才清」更优：目标真缺失
-          // 时清掉避免请求卡死反复触发副作用，而请求滞留的代价（开关被反复掰回）
-          // 比一次静默无定位更高。P4 若要消解这一模糊，需要区分「未就绪」与
-          // 「不存在」的第三条信号（例如消费方回报「已定位 / 目标缺失」两位结果，
-          // 让 store 决定是否保留请求重试），此处不做局部补丁。
+          // 目标链卡与分组条皆不在 DOM：el === null 即清 focus 消费请求——
+          // 不清则请求永久滞留，此后任意依赖变化（如「只看运行中」开关）
+          // 都重跑本 effect，终态目标反复关过滤 = 开关弹回。代价：链已归档 /
+          // 其他会话 / 消息尚未就绪（双 rAF 后仍未挂载）与「目标真缺失」
+          // 不可区分，表现为一次静默无定位（点了没反应，无提示）。要消解
+          // 这一模糊需消费方回报「已定位 / 目标缺失」的第三条信号让 store
+          // 决定是否保留请求重试——P4 复核维持现状，不做局部补丁。
           clearFocus();
           return;
         }

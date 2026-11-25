@@ -61,7 +61,7 @@ import {
 import {
   requestHuman,
   answerHuman,
-  setHumanAnswerKickoff,
+  setHumanAnswerDelivery,
 } from '../../src/main/task/lifecycle-runs';
 
 const tmpRoot = path.join(
@@ -146,7 +146,7 @@ describe('S00971840 竞态回归锁（spec 2026-11-22-dispatch-scheduling P1）'
     __clearRuntimeRegistryForTest();
   });
   afterEach(() => {
-    setHumanAnswerKickoff(null);
+    setHumanAnswerDelivery(null);
     __resetDispatchRegistryForTest();
     __clearRuntimeRegistryForTest();
     closeDb();
@@ -341,7 +341,7 @@ describe('S00971840 竞态回归锁（spec 2026-11-22-dispatch-scheduling P1）'
     // 的 registerSandboxIpc，非 router-bootstrap），按生产形态唤醒该会话的常驻 runtime 续跑同任务第二回合
     const kickoffs: Array<{ sessionId: string; body: string }> = [];
     let round2: Promise<unknown> | null = null;
-    setHumanAnswerKickoff((sessionId, body) => {
+    setHumanAnswerDelivery((sessionId, body) => {
       kickoffs.push({ sessionId, body });
       round2 = runner.executeTask({
         taskId,
@@ -369,7 +369,7 @@ describe('S00971840 竞态回归锁（spec 2026-11-22-dispatch-scheduling P1）'
       expect(String(cfgs[1]!.body)).toContain('人工答复');
       expect(runner.activeTaskCount()).toBe(1);
     } finally {
-      setHumanAnswerKickoff(null);
+      setHumanAnswerDelivery(null);
     }
   });
 });

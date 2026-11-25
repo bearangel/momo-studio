@@ -164,7 +164,7 @@ describe('2) 无 RouterService / 会话无队长：只落行不抛（错误路�
   });
 
   it('会话无 leader 接待目标 → 行落库 + push、零 routeUserChat、不抛', () => {
-    // 会话存在但无成员（resolveWakeTarget → null，warn 跳过不抛）
+    // 会话存在但无成员（resolveDeliveryTarget → null，warn 跳过不抛）
     expect(() => deliverHumanAnswer(sessId, '答复')).not.toThrow();
 
     expect(humanAnswerRows(sessId)).toHaveLength(1);

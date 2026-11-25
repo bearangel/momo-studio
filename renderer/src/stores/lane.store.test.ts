@@ -134,10 +134,10 @@ describe('lane.store', () => {
   });
 });
 
-// ── 终审 C1：receiveLaneStatus → task.store 缺行补行（泳道必现的真实路径）────
+// ── 终审 C1：receiveLaneStatus → task.store 缺行补行（链卡必现的真实路径）────
 //
 // 既有 T2 泳道测试全部预注入 taskState，恰漏「store 从空开始 + live 推送」
-// 这条真实路径——IM 视图停留期间 task.store 无刷新点，无补行则 LaneBlock
+// 这条真实路径——IM 视图停留期间 task.store 无刷新点，无补行则运行面板链卡
 // 永不挂载、lane-status 被静默丢弃。
 describe('lane.store × task.store 补行接线（终审 C1）', () => {
   it('从空 task store 开始 → receiveLaneStatus(新 taskId) → 单查补行 → 行落 store', async () => {
@@ -147,8 +147,8 @@ describe('lane.store × task.store 补行接线（终审 C1）', () => {
     await flushBackfill();
 
     expect(mockApi.task.get).toHaveBeenCalledWith('T-chain-1');
-    // 泳道出现前置：链簿记行已入 store（MessageList 据此挂载 LaneBlock——
-    // 「tasks 就位 → 泳道必现」的渲染面由 MessageList.test 同链锁定）
+    // 链卡出现前置：链簿记行已入 store（运行面板链卡据此挂载——
+    // 「tasks 就位 → 链卡必现」的渲染面由 RunPanel.test 同链锁定）
     expect(useTaskStore.getState().tasks.some((t) => t.id === 'T-chain-1' && t.origin === 'dispatch')).toBe(true);
     // 推送本身照常入 lane store（补行与状态落 Map 互不阻塞）
     expect(useLaneStore.getState().laneStatusByTask.get('T-chain-1')).toBeDefined();

@@ -95,8 +95,8 @@ interface TaskState {
    * 终审 C1 live 增量补行 / 现值刷新：按 taskId 单查 ipc.task.get 后 upsert。
    * 触发点① lane.store receiveLaneStatus 发现链簿记行缺席——task.store 的加载
    * 点只有看板轮询 / MentionInput mount / 归档面板，IM 视图停留期间新派生的
-   * 链无任何刷新面，无此补行则 LaneBlock 永不挂载；② task:runChanged——
-   * accept/reject 等终局翻转后 store 内已有行现值刷新（泳道标签不陈旧）。
+   * 链无任何刷新面，无此补行则运行面板链卡永不挂载；② task:runChanged——
+   * accept/reject 等终局翻转后 store 内已有行现值刷新（面板链卡状态不陈旧）。
    * 在途去重（同 taskId 补行进行中不重复发）；失败/缺行静默（后续推送自然
    * 重试，不置 error）；乐观 move / 拖拽手持期间跳过（与 load 同一防覆盖纪律）。
    */

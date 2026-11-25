@@ -4,8 +4,8 @@
 // dispatch 任务的提交/验收归队长（PM），用户验收卡仅保留给 origin=user：
 //   ① origin=dispatch submitRun → 不建用户 acceptance 卡（human_requests 零行）
 //      + PM 零唤醒、零【待验收】系统行（P1 runtime：acceptance 通道退役——
-//      验收状态经任务行/泳道 waiting_leader 呈现；P4 清场：sink 装配与方法
-//      deliverAcceptanceToPm 已删，生产形状 = 主进程无 sink）
+//      验收状态经任务行/泳道 waiting_leader 呈现；P4 清场：sink 容器与
+//      deliverAcceptanceToPm 整体删除，生产已无此通道）
 //   ② origin=user submitRun → 用户 acceptance 卡照建（既有行为零变化）
 //   ③ accept_task 工具 → run accepted + 任务 completed（两段式走通——走
 //      lifecycle 既有验收服务，与 human.ipc acceptance answer 同一函数）
@@ -92,7 +92,7 @@ function mkEvent(type: string, content: Record<string, unknown>, sender: string)
 }
 
 /** 组装 PM + 子 agent 双 mock runner 的真实 RouterService。
- *  P4 清场：主进程 acceptance sink 装配已退役（生产形状 = 无装配）。 */
+ *  P4 清场：acceptance sink 容器已整体删除（生产无此通道，测试无需卸载装配）。 */
 function mkRouter(): {
   svc: RouterService;
   pm: ReturnType<typeof mkMockRunner>;

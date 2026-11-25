@@ -744,9 +744,9 @@ function isDuplicateSteer(delegationId: string, message: string): boolean {
  *        registerLane 的 kickoff 分支仅 warn 退化为并行）；任务行级排队只在
  *        TaskExecutor（session_queued，任务行专用）。故不走无条件 systemKickoff
  *        唤醒，统一骑 steer 分流——在途/空闲两态由既有路由分支天然覆盖。
- *   唤醒目标：会话 leader 接待（human-answer-inject resolveWakeTarget 同源，
+ *   投递目标：会话 leader 接待（human-answer-inject resolveDeliveryTarget 同源，
  *   执行会话 assignee 建会时已标 is_leader）；RouterService 未启动/无 leader →
- *   里程碑已落库推送，唤醒跳过 warn 不抛。
+ *   里程碑已落库推送，投递跳过 warn 不抛。
  *   调用方契约：task.executionSessionId 非空（空会话由调用方前置判空）。
  */
 function injectExecutionSessionNotice(

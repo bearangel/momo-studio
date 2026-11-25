@@ -6,7 +6,7 @@
 // humanAnswerBody 构造正文：静态引 inject 会把重网拖进 starter→lifecycle-runs 链，
 // 与 tools/catalog 顶层求值相遇即回指 task-tools 模块环（tests/agent/tools 全目录
 // 加载即炸，2026-11-13 T11 引入）。本叶子零重依赖，两侧（lifecycle-runs 的
-// setHumanAnswerKickoff 回调 / inject 模块自身）安全共用语汇。
+// setHumanAnswerDelivery 回调 / inject 模块自身）安全共用语汇。
 /** 答复消息正文上限（超长截尾——防把大段附言灌进会话历史） */
 const BODY_MAX_CHARS = 500;
 

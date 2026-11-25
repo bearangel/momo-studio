@@ -167,7 +167,7 @@ function registerTaskDrivenRuntime(opts: AgentRuntimeOpts): WarmPool {
     workspaceDir: opts.workspaceDir,
     warmPool: pool,
     // v2.9 事件驱动 dispatch：回合归零边沿 → RouterService PM 空闲快照 +
-    // 自动送达结果投递（模块级 handler 注入，避免构造期循环依赖）
+    // 未消费回执落行（模块级 handler 注入，避免构造期循环依赖）
     onIdle: (assignmentId, forcedExit, roundStartedAt) => {
       notifyRunnerIdle(assignmentId, forcedExit, roundStartedAt);
       // respawn-on-idle：先走既有空闲通知，再驱动待定的 stop+拉起（fire-and-forget，

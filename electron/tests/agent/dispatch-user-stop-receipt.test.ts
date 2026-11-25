@@ -194,7 +194,7 @@ describe('用户停止回执（stop-truthful receipts）', () => {
     expect(notified?.body).toContain('已被用户停止');
     expect(notified?.body).toContain('不要重新派发');
 
-    // 链终态：done + userStopped（deliverChainResult 标题分支的依据）
+    // 链终态：done + userStopped（persistChainReceipt 标题分支的依据）
     expect(dispatchRegistry.get('T-stop-1')?.status).toBe('done');
     expect(dispatchRegistry.get('T-stop-1')?.userStopped).toBe(true);
 

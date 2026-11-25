@@ -54,7 +54,7 @@ import {
   requestHuman,
   startRun,
   submitRun,
-  setHumanAnswerKickoff,
+  setHumanAnswerDelivery,
   setHumanChangedSink,
   type HumanChangedEvent,
 } from '../../src/main/task/lifecycle-runs';
@@ -105,7 +105,7 @@ beforeEach(() => {
     .run('ws1', 'Test', '/tmp', '@owner:home');
   execSessionId = insertSession({ workspaceId: 'ws1', title: '执行', kind: 'chat' }).id;
   originSessionId = insertSession({ workspaceId: 'ws1', title: '跟踪', kind: 'chat' }).id;
-  setHumanAnswerKickoff(deliverHumanAnswer);
+  setHumanAnswerDelivery(deliverHumanAnswer);
   humanEvents.length = 0;
   humanSinkSpy.mockClear();
   setHumanChangedSink(humanSinkSpy);

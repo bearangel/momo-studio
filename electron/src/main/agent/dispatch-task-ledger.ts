@@ -421,7 +421,7 @@ export function reconcileDispatchTasksAtBoot(): void {
 
 /**
  * 重启中断里程碑（spec §4.4 同款语义，范式照抄 agent-runner insertInterruptMilestone /
- * router-service deliverChainResult 系统行）：向队长会话落一条 system 消息，提示
+ * router-service persistChainReceipt 系统行）：向队长会话落一条 system 消息，提示
  * followup 续派。落库字段：sender='system' + insertMessage/pushSessionMessage
  * 同路落库推送，携带 taskId（task_id 列 + 正文内嵌，泳道归属依赖）。
  * sessionId 两空则 warn 跳过；失败只 warn 不影响启动对账。

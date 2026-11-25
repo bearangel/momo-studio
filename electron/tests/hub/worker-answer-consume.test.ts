@@ -19,7 +19,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 
-// router 边界打桩（lifecycle-runs-human.test.ts 同款）：唤醒链经 getRouterService
+// router 边界打桩（lifecycle-runs-human.test.ts 同款）：投递链经 getRouterService
 // 取单例，routeUserChat 仿真真实签名（返回 Promise）
 const { routeUserChatMock, pushSessionMessageMock, mockBroadcastDeny } = vi.hoisted(() => ({
   routeUserChatMock: vi.fn<(input: unknown) => Promise<void>>(),
@@ -50,7 +50,7 @@ import {
   submitRun,
   acceptTask,
   setToolGateHandler,
-  setHumanAnswerKickoff,
+  setHumanAnswerDelivery,
 } from '../../src/main/task/lifecycle-runs';
 import { deliverHumanAnswer } from '../../src/main/task/human-answer-inject';
 import {
@@ -100,7 +100,7 @@ beforeEach(() => {
     .prepare(`INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)`)
     .run('ws1', 'Test', '/tmp', '@owner:home');
   execSessionId = insertSession({ workspaceId: 'ws1', title: '执行', kind: 'chat' }).id;
-  setHumanAnswerKickoff(deliverHumanAnswer);
+  setHumanAnswerDelivery(deliverHumanAnswer);
   __resetInspectStateForTest();
   __clearWriteGrantsForTest();
   routeUserChatMock.mockReset().mockResolvedValue(undefined);
@@ -131,7 +131,7 @@ function seedRunningTask(): { taskId: string; runId: string } {
   return { taskId: t.id, runId: run.id };
 }
 
-/** 会话种 leader 成员（唤醒目标——lifecycle-runs-human.test.ts 同款） */
+/** 会话种 leader 成员（投递目标——lifecycle-runs-human.test.ts 同款） */
 function seedSessionLeader(sessionId: string): void {
   const db = getDb();
   db.prepare(
@@ -168,9 +168,9 @@ function answeredEvent(input: {
   };
 }
 
-// ── 1) question：注入 + 唤醒 ─────────────────────────────────────────────────
+// ── 1) question：注入 + 投递 ─────────────────────────────────────────────────
 
-describe('1) question pending → answered + 注入【人工答复】+ 唤醒', () => {
+describe('1) question pending → answered + 注入【人工答复】+ 投递', () => {
   it('行 answered（answer_json/answered_by=remote:xxx）+ system 消息 + routeUserChat（注入分流）', () => {
     const { taskId, runId } = seedRunningTask();
     seedSessionLeader(execSessionId);
@@ -198,7 +198,7 @@ describe('1) question pending → answered + 注入【人工答复】+ 唤醒', 
     // 等人体恢复（P1 语义）
     expect(getTask(taskId)!.status).toBe('in_progress');
     expect(getActiveRun(taskId)!.status).toBe('running');
-    // 注入 + 唤醒
+    // 注入 + 投递
     const sys = systemRows(execSessionId);
     expect(sys).toHaveLength(1);
     expect(sys[0]!.event_type).toBe('human_answer');
@@ -290,7 +290,7 @@ describe('3) 幂等双态：不存在 / 已 answered → 静默', () => {
     expect(row.status).toBe('answered');
     expect(row.answerJson).toBe(JSON.stringify({ text: '继续' })); // 首答保留
     expect(systemRows(execSessionId)).toHaveLength(1); // 零重复注入
-    expect(routeUserChatMock).toHaveBeenCalledTimes(1); // 零重复唤醒
+    expect(routeUserChatMock).toHaveBeenCalledTimes(1); // 零重复投递
   });
 
   it('异形载荷（answer 字段类型错 / interventionId 缺席）→ 静默不消费', () => {

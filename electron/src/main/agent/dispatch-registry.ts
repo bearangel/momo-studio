@@ -8,10 +8,10 @@
 // 是否仍在运行零感知（followup 盲等 9 分钟的根因）。
 //
 // 本注册表把链状态上移主进程，补齐事件驱动模型的三块基石：
-//   1. routeDispatch 注册（同步 dispatch / dispatch_bg / followup 统一入表），
+//   1. routeDispatch 注册（同步 dispatch / followup 统一入表），
 //      routeTaskReply 心跳（in_progress）与终态翻转——链真相跨 PM 轮次存活
-//   2. PM 空闲快照（markPmIdle）：在途链置 awaitWake——翻转后自动注入唤醒
-//      （dispatch-result 消息行 + routeUserChat 新回合，RouterService 驱动）
+//   2. PM 空闲快照（markPmIdle）：在途链置 awaitWake——翻转后未消费回执落
+//      dispatch-result 消息行（RouterService 驱动；不唤醒新回合）
 //   3. 心跳死亡检测：子 agent 每 HEARTBEAT_INTERVAL_MS 上报 in_progress，
 //      超过 HEARTBEAT_DEAD_THRESHOLD_MS 无心跳判无响应——RouterService 清扫
 //      后经统一 task_reply 路径回 failed（同步等待立即 reject，不再死等 9 分钟）
@@ -41,11 +41,11 @@ export type UserStopKind = 'runtime-stopped' | 'task-cancelled' | 'task-paused';
 export interface DispatchChainHandle {
   /** 链 ID（dispatch 事件的 task_id，单点生成沿线透传） */
   taskId: string;
-  /** PM assignmentId（dispatch_from）——投递唤醒的目标 runner key */
+  /** PM assignmentId（dispatch_from）——回执通知与落行寻址的 runner key */
   pmAssignmentId: string;
   /** 子 agent assignmentId（dispatch_to） */
   subAssignmentId: string;
-  /** 链所在会话（dispatch 事件 roomId）——投递 routeUserChat 的目标会话 */
+  /** 链所在会话（dispatch 事件 roomId）——回执落行的目标会话 */
   sessionId: string;
   /** 子 agent 流 id（sub_stream_session_id） */
   subStreamSessionId?: string;
@@ -65,9 +65,9 @@ export interface DispatchChainHandle {
   /** 最近一次心跳（或注册）时刻——死亡检测基准 */
   lastHeartbeatAt: number;
   completedAt?: number;
-  /** PM 空闲快照置位：在途链翻转后自动投递（cancelled 恒不投递） */
+  /** PM 空闲快照置位：在途链翻转后须补落行（cancelled 恒不投递） */
   awaitWake: boolean;
-  /** 已投递标记——防同一终态重复唤醒 PM */
+  /** 已投递标记——防同一终态重复落行 */
   delivered: boolean;
   /** 累计轮次：首派 = 1，followup 复用链 ID 递增 */
   round: number;
@@ -80,7 +80,7 @@ export const HEARTBEAT_DEAD_THRESHOLD_MS = 3 * HEARTBEAT_INTERVAL_MS;
 /**
  * settled（done/cancelled）链保留上限——防长会话链句柄（含 body）无界累积、
  * 内存单调涨。超限按 Map 插入序驱逐最旧 settled；in_flight 永不驱逐。
- * 子进程侧无对应表（P4 清场已删 bg 句柄表）；本容量跨轮侧更大：链含注入语义。
+ * 子进程侧无对应表（P4 清场已删 bg 句柄表）；本表跨轮存活、链含注入语义，故取 64。
  */
 export const CHAIN_SETTLED_CAP = 64;
 
@@ -178,7 +178,7 @@ export class DispatchRegistry {
     return true;
   }
 
-  /** 查询单链（dispatch_status 类消费 / 测试断言）；不存在返回 undefined */
+  /** 查询单链（路由 / 周期 / 守卫消费，测试断言）；不存在返回 undefined */
   get(taskId: string): DispatchChainHandle | undefined {
     return this.chains.get(taskId);
   }
@@ -267,7 +267,7 @@ export class DispatchRegistry {
 
   /**
    * 消费确认（task_reply_ack 消费，spec §6.1）：PM 子进程已内联消费该链结果
-   * （waitForTaskReply resolve / gather 收割）——等同已投递，永不自动送达。
+   * （waitForTaskReply resolve / 同步等待收割）——等同已投递，永不补落行。
    * 幂等；句柄不存在（被容量驱逐 / 迟到）no-op。
    * 顺序保证：settle 先于子进程转发（routeTaskReply 内 applyRegistryReply 先于
    * notifyTaskReply），ack 必然到达于 settle 之后，无需预缓存分支。
@@ -278,7 +278,7 @@ export class DispatchRegistry {
   }
 
   /**
-   * 取消在途链（abort_dispatch / dispatch_cancel 消费）：cancelled 恒不投递、
+   * 取消在途链（abort_dispatch 级联 / stopAll / dispatch:cancelChain 消费）：cancelled 恒不投递、
    * 迟到回执经 settle 幂等忽略。非在途 → undefined（幂等取消）。
    */
   cancel(taskId: string): DispatchChainHandle | undefined {
@@ -333,15 +333,15 @@ export class DispatchRegistry {
 
   /**
    * PM 空闲快照（AgentRunner 活跃归零回调消费）：该 PM 全部在途链置 awaitWake——
-   * 此后翻转的终态需要自动投递（PM 已结束回合，子进程侧状态随之消失）。
+   * 此后翻转的终态需要补落行（PM 已结束回合，子进程侧状态随之消失）。
    * PM 仍在回合内翻转的链不经此路径（子进程内等待已收割并发 ack，正常流）。
    *
    * B4(i)（质量 review 2026-09-24）：deliverSettledUndelivered = 回合被强制截断
-   * （预算耗尽/中断/错误/崩溃）——PM 没有公平机会 gather，已翻转未投递的链
-   * 一并置 awaitWake 补投；正常收尾不补投（gather 契约）。
+   * （预算耗尽/中断/错误/崩溃）——PM 没有公平机会收割，已翻转未落行的链
+   * 一并置 awaitWake 补投；正常收尾不补投（同步等待契约）。
    * A8（spec §6.2）：roundStartedAt 窗口收紧补投面——只补「本回合窗口内」
    * （completedAt >= roundStartedAt）settle 的链。老回合遗留的 settled 链即便
-   * 未投递也不翻（子进程重启等场景状态已失，强行唤醒 = 重复轰炸 ack 丢失前
+   * 未落行也不翻（子进程重启等场景状态已失，强行补落 = 重复轰炸 ack 丢失前
    * 已消费的结果）。缺省 0 = 全量补投（B4(i) 原语义，兼容无窗口的调用方）。
    */
   markPmIdle(
@@ -366,12 +366,12 @@ export class DispatchRegistry {
   }
 
   /**
-   * B6（质量 review 2026-09-24）：单条取走待投递终态链（RouterService 在 PM
-   * 空闲时机串行投递循环逐条消费）：(isFollowupRound || awaitWake) && done &&
-   * 未投递 → 标记 delivered 并返回快照。第一条投递后 PM 占线，余下链不预标
-   * delivered，留给下一个 idle 边沿（一回合一条，消除并发唤醒）。
-   * cancelled 恒不投递。take 语义（标记后不再返回）——投递失败由调用方记日志，
-   * 不回滚标记（重试投递易造成重复唤醒，宁可一次丢失可查日志）。无候选返回
+   * B6（质量 review 2026-09-24）：单条取走待落行终态链（RouterService 在 PM
+   * 空闲时机落行循环逐条消费）：(isFollowupRound || awaitWake) && done &&
+   * 未投递 → 标记 delivered 并返回快照；busy 时余下链留给下一个 idle 边沿
+   * （不预标 delivered）。
+   * cancelled 恒不投递。take 语义（标记后不再返回）——落行失败由调用方记日志，
+   * 不回滚标记（重试易造成重复落行，宁可一次丢失可查日志）。无候选返回
    * undefined。
    */
   takeNextDeliverable(pmAssignmentId: string): DispatchChainHandle | undefined {
@@ -392,7 +392,7 @@ export class DispatchRegistry {
   /**
    * B4(ii)（质量 review 2026-09-24）：取走 done-未投递链并标记 delivered。
    * routeDispatch 在链复用（register 会重置回执字段）前调用——上一轮终态
-   * 从未投递时立即发射投递（注册在同链上进行，不能靠 awaitWake 旗标——
+   * 从未落行时先行入暂存队列补落（注册在同链上进行，不能靠 awaitWake 旗标——
    * 会被复用重置抹掉）。非该状态 → undefined（no-op）。
    */
   requeueUndelivered(taskId: string): DispatchChainHandle | undefined {

@@ -38,7 +38,7 @@ const LANE_MILESTONE_PREFIXES = ['【需裁决】', '【待验收】', '【任�
 
 /**
  * 泳道过程行 body 前缀：链内例行过程记录，归泳道 body（不占顶层）。
- * 当前生产端唯一形态 = deliverChainResult 的回执行；裁决超时催办、用户兜底
+ * 当前生产端唯一形态 = persistChainReceipt 的回执行；裁决超时催办、用户兜底
  * 提醒等面向用户可见性的系统行**不在**此列（保持顶层，防折叠态丢可见性）。
  */
 const LANE_PROCESS_PREFIX = '【dispatch 回执自动送达】';

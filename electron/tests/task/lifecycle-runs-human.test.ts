@@ -24,7 +24,7 @@ import path from 'node:path';
 import os from 'node:os';
 
 // router 边界打桩：human-answer-inject 经 getRouterService 取 RouterService 单例，
-// 测试恒有 router（断言唤醒调用形状）；routeUserChat 仿真真实签名（返回 Promise）
+// 测试恒有 router（断言投递调用形状）；routeUserChat 仿真真实签名（返回 Promise）
 const { routeUserChatMock, pushSessionMessageMock } = vi.hoisted(() => ({
   routeUserChatMock: vi.fn<(input: unknown) => Promise<void>>(),
   pushSessionMessageMock: vi.fn<(msg: unknown) => void>(),
@@ -54,7 +54,7 @@ import {
   requestHuman,
   answerHuman,
   setToolGateHandler,
-  setHumanAnswerKickoff,
+  setHumanAnswerDelivery,
 } from '../../src/main/task/lifecycle-runs';
 // 注入装配（Task 14 循环依赖修复后 lifecycle-runs 不再静态引 inject——生产由
 // registerSandboxIpc 注册，测试在此同款装配锁「注册→注入生效」契约）
@@ -77,7 +77,7 @@ beforeEach(() => {
     .prepare(`INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)`)
     .run('ws1', 'Test', '/tmp', '@owner:home');
   hitlSessionId = insertSession({ workspaceId: 'ws1', title: 'HITL', kind: 'chat' }).id;
-  setHumanAnswerKickoff(deliverHumanAnswer);
+  setHumanAnswerDelivery(deliverHumanAnswer);
   routeUserChatMock.mockReset().mockResolvedValue(undefined);
   pushSessionMessageMock.mockClear();
 });
@@ -179,7 +179,7 @@ describe('1) requestHuman(question)：请求 + 任务/双 waiting_human', () => 
   });
 });
 
-describe('2) answerHuman：answered + in_progress + 系统注入 + 唤醒', () => {
+describe('2) answerHuman：answered + in_progress + 系统注入 + 投递', () => {
   it('答复落库 + 任务/run 恢复 + system 消息 1 条 + routeUserChat（注入分流）1 次', () => {
     const taskId = seedAssignedTask();
     const run = startRun(taskId, { trigger: 'initial' });
@@ -212,7 +212,7 @@ describe('2) answerHuman：answered + in_progress + 系统注入 + 唤醒', () =
     expect(sys[0]!.body.startsWith('【人工答复】')).toBe(true);
     expect(sys[0]!.body).toContain('已选：A');
     expect(pushSessionMessageMock).toHaveBeenCalledTimes(1);
-    // T11 评审顺手项：注入消息行与唤醒回合共享 streamSessionId（deliverChainResult 同构）
+    // T11 评审顺手项：注入消息行与投递回合共享 streamSessionId（persistChainReceipt 落行同构）
     const sysRow = getDb()
       .prepare(`SELECT stream_session_id FROM messages WHERE session_id = ? AND sender = 'system'`)
       .get(hitlSessionId) as { stream_session_id: string };
@@ -360,12 +360,12 @@ describe('7) 终态窗口（Review Focus #1 后半）：pending 但任务已终�
   });
 });
 
-describe('8) tool_gate 分派 + 未消费兜底唤醒（2026-11-20 批准后续跑链）', () => {
+describe('8) tool_gate 分派 + 未消费兜底投递（2026-11-20 批准后续跑链）', () => {
   // 语义（spec 会话级两段式断层修复）：tool_gate 答复若未被「回合内等待方」
   // （沙箱回调返回 true）消费——即 db-pro 类两段式（agent 回合已结束）——
-  // 复用 humanAnswerKickoff 注入【人工答复】并唤醒新回合；沙箱在途形态
+  // 复用 humanAnswerDelivery 注入【人工答复】并投递会话；沙箱在途形态
   // 必须不唤醒（防双驱动）。
-  it('无注册回调（无人消费）：answered + 注入 1 条 + 唤醒派发', () => {
+  it('无注册回调（无人消费）：answered + 注入 1 条 + 投递派发', () => {
     seedSessionLeader(hitlSessionId);
     const taskId = seedAssignedTask();
     const run = startRun(taskId, { trigger: 'initial' });
@@ -425,9 +425,9 @@ describe('8) tool_gate 分派 + 未消费兜底唤醒（2026-11-20 批准后续�
     setToolGateHandler(null); // 还原模块态，防泄漏
   });
 
-  it('真实生产者链（handleToolGateAnswer）+ db 载荷（db-pro 两段式）：唤醒触发', () => {
+  it('真实生产者链（handleToolGateAnswer）+ db 载荷（db-pro 两段式）：兜底投递触发', () => {
     // 契约测试（boundary rule 4）：注册真实 handleToolGateAnswer（生产装配同款），
-    // db 载荷行答复 → 回调旁路（未消费）→ answerHuman 兜底唤醒
+    // db 载荷行答复 → 回调旁路（未消费）→ answerHuman 兜底投递
     seedSessionLeader(hitlSessionId);
     setToolGateHandler(handleToolGateAnswer);
     const req = insertHumanRequest({

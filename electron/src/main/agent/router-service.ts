@@ -1116,8 +1116,8 @@ export class RouterService {
     const taskId = content.task_id;
     if (typeof taskId !== 'string') return;
 
-    // v2.9 事件驱动 dispatch：主进程链注册表更新（心跳 / 终态翻转 + 投递判定）。
-    // 先于下方转发——PM 空闲时的投递唤醒依赖链态已就绪。
+    // v2.9 事件驱动 dispatch：主进程链注册表更新（心跳 / 终态翻转 + 落行判定）。
+    // 先于下方转发——PM 空闲时的未消费回执落行依赖链态已就绪。
     // B2（R2 fail-closed）：settle/心跳只接受链的目标子 agent 本人回执——
     // reject（会话不存在/非成员——攻击者可经 envelope sessionId 安排）或
     // 反查不一致一律忽略；仅环境性 DB 失败降级放行。第三方子进程经此路径
@@ -1514,7 +1514,7 @@ export class RouterService {
     return { status: 'cancelled' };
   }
 
-  // === v2.9 事件驱动 dispatch：链注册表联动 + 自动投递 ===
+  // === v2.9 事件驱动 dispatch：链注册表联动 + 未消费回执落行 ===
 
   /**
    * task_reply content → DispatchRegistry 更新 + 投递判定（routeTaskReply 消费）。
@@ -1747,7 +1747,7 @@ export class RouterService {
    * C4 Task 1 的周期语境退役门随唤醒一并退役：原门拦截的「open 周期 +
    * 链在锚点集」场景下，settle 结果曾依赖 tool_result 回注 + 守卫聚合消费；
    * take 语义先标记 delivered 再进本方法，若仍跳过落行，forcedExit 补投窗口
-   * （PM 无公平机会 gather）的周期链会被 take 标记后静默丢弃（Task 3 留痕：
+   * （PM 无公平机会收割）的周期链会被 take 标记后静默丢弃（Task 3 留痕：
    * orchestration-e2e 场景 4 注释在案）——现在恒落行，行在即不丢。
    *
    * A9 查重保留（spec §6.3 终极兜底）：同链已有 system 回执行 → 跳过
@@ -1758,8 +1758,8 @@ export class RouterService {
   private persistChainReceipt(h: DispatchChainHandle): void {
     try {
       if (hasReceiptRow(h.sessionId, h.taskId)) {
-        // followup 轮正常路径（终审 M-2）：上一轮回执行已在库，后续轮自动送达让位
-        // 于 followup 落行——info 级即可，非疑似缺陷
+        // followup 轮正常路径（终审 M-2）：上一轮回执行已在库，后续轮以
+        // followup 落行为准（查重跳过）——info 级即可，非疑似缺陷
         logger.info('dispatch 回执查重命中——跳过落行（followup 轮正常路径）', { taskId: h.taskId });
         return;
       }
@@ -1878,8 +1878,8 @@ export class RouterService {
    * PM 空闲入口（AgentRunner.onIdle → notifyRunnerIdle → 本方法）：
    * 空闲快照（在途链置 awaitWake）+ 落行已就绪回执（不唤醒——P1 runtime）。
    * B4(i)（质量 review）：forcedExit = 回合被强制截断（预算耗尽 / 中断 /
-   * 错误 / 子进程崩溃）——此时 PM 没有公平机会 gather，已翻转未落行的链
-   * 一并置 awaitWake 补落；正常收尾（stop）维持 gather 契约不补落。
+   * 错误 / 子进程崩溃）——此时 PM 没有公平机会收割结果，已翻转未落行的链
+   * 一并置 awaitWake 补落；正常收尾（stop）维持同步等待契约不补落。
    * A8（spec §6.2）：roundStartedAt 随 forcedExit 补落透传——补落窗口收紧
    * 到本回合内 settle 的链（ack 丢失兜底，不放大为陈年链重复轰炸）。
    */

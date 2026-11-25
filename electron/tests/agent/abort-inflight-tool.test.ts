@@ -2,7 +2,8 @@
 //
 // abort 贯穿在途工具回归锁（spec 2026-11-19 abort-tool-inflight §6）。
 // 用户实证（2026-11-19 Windows 导出库）：grep path:"." 在途时用户连点停止，
-// 13 次 abortTurn 完成而回合不死 5 分钟——根因：chat loop 在途工具 Promise
+// 13 次 abortTurn（旧回合级中断入口，已随 P2 停止切片退役——急停入口收敛为
+// session:stopAll）完成而回合不死 5 分钟——根因：chat loop 在途工具 Promise
 // 只有自身抛 AbortError 才被识别，不监听 signal 的工具（grep 等）照跑到自然
 // 返回；且中断退出不补 result → message_events 悬空 start → UI 悬转。
 //

@@ -2,7 +2,7 @@
 //
 // 任务泳道实时状态（P3 spec 2026-11-22-dispatch-scheduling-linearization §6.3）：
 // session:onLaneStatus 推送（主进程按链聚合节流，≥5s/链且值变化、phase 翻转即时）
-// 的 renderer 侧落点。不落库、不回填——切会话/重启后的历史态由 LaneBlock 按
+// 的 renderer 侧落点。不落库、不回填——切会话/重启后的历史态由运行面板链卡按
 // task store 现值推导（deriveLanePhase），live 推送只覆盖在途链。
 import { create } from 'zustand';
 import { ipc } from '../ipc/client';
@@ -36,7 +36,7 @@ export const useLaneStore = create<LaneState>((set) => ({
     });
     // 终审 C1：链簿记行缺席 → 一次性增量补行。task.store 的加载点只有看板
     // 轮询 / MentionInput mount / 归档面板——IM 视图停留期间 PM 新派生的链
-    // 不在任何刷新面上，无此补行则 LaneBlock 永不挂载、推送被静默丢弃。
+    // 不在任何刷新面上，无此补行则运行面板链卡永不挂载、推送被静默丢弃。
     // 去重防抖与失败静默（下条推送重试）收敛在 task.store.ensureTaskById；
     // set 幂等去重不影响此处——同值重发仍会重试补行。
     const taskState = useTaskStore.getState();

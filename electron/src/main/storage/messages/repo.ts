@@ -268,7 +268,7 @@ export function resolveStreamOwner(streamSessionId: string): StreamOwner | null 
 
 /**
  * 是否已存在该链回执行（投递前查重兜底，spec §6.3）——system 行 + 同 taskId。
- * 回执行无 parent（deliverChainResult 落库不带 parentStreamSessionId）；
+ * 回执行无 parent（persistChainReceipt 落库不带 parentStreamSessionId）；
  * followup 追问行（appendFollowupQuestionRow）同为 system + taskId 但
  * parent_stream_session_id 非空，且时序上恒先于 followup 补投落库——必须用
  * parent IS NULL 排除，否则追问行误命中查重，followup 补投整条被吞

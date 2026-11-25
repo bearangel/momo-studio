@@ -22,8 +22,9 @@
 //      回执在库 → 用户消息唤醒经注入回落派发（车道已随进程消亡——steer 不可达）
 //   ⑤ 停止全链（P2 §8.2，2026-11-25 Task 7）——stopAll 六步急停真链路收口：
 //      2 链并行挂起 → stopAll → 队长流 aborted（恰一条顶层队长消息行——与 ③ 裸
-//      endCycle 的关键区别：③ abort 级联回执驱动收尾轮，⑤ 直接 abort 队长流、
-//      无收尾轮零新行）+ 链全 cancelled + 锚点 closed + user_ended 汇总卡（未收口
+//      endCycle 的关键区别：③ abort 级联回执驱动收尾轮、顶层行终态 done，⑤ 直接
+//      abort 队长流无收尾轮、顶层行终态 aborted——两侧行数同为 1，别在终态）
+//      + 链全 cancelled + 锚点 closed + user_ended 汇总卡（未收口
 //      链 interrupted）+ 零 systemKickoff / 零 steer + 人工请求全 cancelled →
 //      停止后用户发新消息开新周期（新锚点 #2 + 队长新回合——合法新周期非唤醒）
 //
@@ -395,10 +396,10 @@ function topLevelLeaderRows(sessionId: string): MessageRow[] {
   );
 }
 
-/** 会话内 body 以指定前缀直投落库的消息行（P1 Task 13 断言源；【待验收】/
+/** 会话内 body 以指定前缀过滤的消息行（P1 Task 13 断言源；【待验收】/
  *  【需裁决】类系统行的判别口径 = isLaneMilestoneRow 的 body 前缀面——
  *  deliverAcceptanceToPm 通道退役后周期内应为零） */
-function insertMessageRowsWithTaskPrefix(sessionId: string, prefix: string): MessageRow[] {
+function messageRowsWithBodyPrefix(sessionId: string, prefix: string): MessageRow[] {
   return listMessagesBySession(sessionId).filter((m) => m.body.startsWith(prefix));
 }
 
@@ -730,7 +731,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     expect(topLevelLeaderRows(sessId)).toHaveLength(1);
     // ③ 周期内不产生【待验收】行——deliverAcceptanceToPm 通道退役（Task 5），
     //    验收状态经任务行 / 泳道 waiting_leader 呈现
-    expect(insertMessageRowsWithTaskPrefix(sessId, '【待验收】')).toHaveLength(0);
+    expect(messageRowsWithBodyPrefix(sessId, '【待验收】')).toHaveLength(0);
 
     // 守卫升级闭合后周期已终 → 队长按约销毁（§5.2 ② 语义——与 ③ endCycle
     // 后销毁同款；C1 时锚点 open 常驻的证据已随守卫主路径迁移）
@@ -968,7 +969,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
       expect(dispatchWaitMod.sessionCycleCtx(sessId)).toBeUndefined();
     }
 
-    // 周期闭合后队长按约销毁（§5.2 ② 语义——与 ② guard 变体 :715 同款机器）：
+    // 周期闭合后队长按约销毁（§5.2 ② 语义——与 ② guard 变体的收尾销毁同款机器）：
     // 收尾轮 end chunk → ephemeral 收尾分支（agent-runner.ts:456-466——PM 回合是
     // taskId=null 的 ephemeral chat，end 即回收；task-end → finalizeActiveTask 是
     // 任务驱动流的收尾段，此处不经过）→ hasWaitingDispatchWork（无 waiting_human

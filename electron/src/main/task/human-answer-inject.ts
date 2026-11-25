@@ -2,7 +2,8 @@
 //
 // 人工答复系统消息注入 + 会话投递（任务生命周期 v2 Task 11，spec §6 HITL 答复链）。
 //
-// 仿 router-service.deliverChainResult 既有三步机制（不另行发明链路）：
+// 仿 router-service 链回执落行的既有机制（persistChainReceipt 同款 insertMessage
+// + pushSessionMessage；本模块第三步再经 routeUserChat 投递，不另行发明链路）：
 //   1) insertMessage(sender='system', event_type='human_answer')——系统生成行
 //      （spec §5.2：非 owner/agent 身份），agent 上下文重建时经 sender-role 映射
 //      进入 user 轮，答复内容随会话历史进入推理
@@ -11,7 +12,7 @@
 //      单回合响应 P1 Task 10）：队长回合存续时经既有分流（周期注入合批 / steer）
 //      进入当前回合，不并发第二个回合；回合已结束时回落 dispatchChatTask 开启
 //      下一周期新回合（既有语义）；streamSessionId 与消息行共享 = 回合标识
-//      （deliverChainResult 同构）
+//      （persistChainReceipt 落行同构）
 // 投递目标：会话 leader 接待语义（与 sendUserMessage / pickRoutingTarget 同源；
 // 执行会话 assignee 建会时已标 is_leader=1，见 starter.createNewTaskRoom）。
 // 纯载荷类型与正文构造在 human-answer-shared.ts（Task 14 拆分：本模块的重运行时
@@ -28,12 +29,13 @@ export type { HumanAnswerInput } from './human-answer-shared';
 export { humanAnswerBody } from './human-answer-shared';
 
 /** 会话投递目标：leader 接待（与 pickRoutingTarget 同语义；无 leader → null 跳过投递） */
-function resolveWakeTarget(sessionId: string): string | null {
+function resolveDeliveryTarget(sessionId: string): string | null {
   return getSessionMembersInfo(sessionId).find((m) => m.isLeader)?.instanceId ?? null;
 }
 
 /**
- * 写一条系统消息并把人工答复投递给会话 agent（deliverChainResult 同构三步）。
+ * 写一条系统消息并把人工答复投递给会话 agent（落库 + 推送与 persistChainReceipt
+ * 同构，另加 routeUserChat 投递步）。
  * 投递经 routeUserChat 注入分流（不带 systemKickoff）：队长回合存续时进入当前
  * 回合（周期注入合批 / steer），回合已结束时回落开启下一周期新回合。
  * metaJson 可选（落 messages.context_json，调用方按需携带结构化元信息）。
@@ -52,7 +54,7 @@ export function deliverHumanAnswer(sessionId: string, body: string, metaJson?: s
   pushSessionMessage(row);
 
   const router = getRouterService();
-  const target = resolveWakeTarget(sessionId);
+  const target = resolveDeliveryTarget(sessionId);
   if (!router || !target) {
     logger.warn('【人工答复】投递跳过（RouterService 未启动或会话无接待目标）', { sessionId });
     return;

@@ -22,7 +22,7 @@ import {
   handleToolGateAnswer,
 } from './write-blocked-emit';
 import { broadcastWriteGrantDenied } from '../agent/runtime-registry';
-import { setToolGateHandler, setHumanAnswerKickoff } from '../task/lifecycle-runs';
+import { setToolGateHandler, setHumanAnswerDelivery } from '../task/lifecycle-runs';
 import { deliverHumanAnswer } from '../task/human-answer-inject';
 import type { SandboxMode, SandboxWritePolicy } from './types';
 
@@ -121,7 +121,7 @@ export function registerSandboxIpc(): void {
   // 系统消息 + 会话投递（P1 Task 10：经 routeUserChat 注入分流，不再无条件开新
   // 回合）。lifecycle-runs 不可顶层依赖 human-answer-inject（重运行时
   // 网经 starter→tools 链成环，setToolGateHandler 同款注入器解法），此处装配注册
-  setHumanAnswerKickoff(deliverHumanAnswer);
+  setHumanAnswerDelivery(deliverHumanAnswer);
   ipcMain.handle('sandbox:getState', () => buildInfo());
   ipcMain.handle('sandbox:reprobe', async () => {
     await reprobeSandbox();

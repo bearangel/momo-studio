@@ -204,7 +204,7 @@ describe('任务级取消/暂停回执（task-level user-action receipts）', ()
     expect(notified?.body).toContain('已被用户取消');
     expect(notified?.body).toContain('不要重新派发');
 
-    // 链终态：done + userStopped + userStopKind（deliverChainResult 标题分支的依据）
+    // 链终态：done + userStopped + userStopKind（persistChainReceipt 标题分支的依据）
     expect(dispatchRegistry.get('T-tuc-1')?.status).toBe('done');
     expect(dispatchRegistry.get('T-tuc-1')?.userStopped).toBe(true);
     expect(dispatchRegistry.get('T-tuc-1')?.userStopKind).toBe('task-cancelled');

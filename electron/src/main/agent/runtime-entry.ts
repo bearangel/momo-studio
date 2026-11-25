@@ -1597,7 +1597,8 @@ export async function runChatLoop(
       ? [
           ...ctx.tools.filter((t) => !t.name.startsWith('dispatch:')),
           ...getDispatchToolDefs(sessionSubs),
-          // v2.8.0：5 类编排工具同门注入（bg→gather 工作流 / followup 续接）
+          // v2.8.0：编排工具同门注入（现役 dispatch_followup / wait_chains——
+          // bg 族四工具已退役，见 builtin-tools getOrchestrationToolDefs）
           ...orchestrationDefs,
         ]
       : ctx.tools.filter((t) => !t.name.startsWith('dispatch:'));
@@ -2407,7 +2408,7 @@ const SPILL_EXCERPT_CHARS = 1500;
  * 全文写入 `<workspaceDir>/.momo-scratch/dispatch/<chainId>.md`（scratch 约定
  * 目录 + workspace 沙箱内——PM 的 read_file 可直接 offset/limit 分页读取），
  * body 替换为「落盘说明 + 头部摘录 + 相对路径」。生产点在子进程发送 task_reply
- * 前（单点收口——同步等待、gather 收割、v2.9 注入送达三种消费路径拿到同一形态）。
+ * 前（单点收口——同步等待、v2.9 注入送达两种消费路径拿到同一形态）。
  *
  * 写盘失败降级返回原文（回执绝不因落盘失败而丢失）。阈值内原样返回（零开销）。
  */
@@ -2608,8 +2609,8 @@ export async function runTaskChatLoop(
         ? JSON.stringify({ adjudication: roundAdjudication })
         : spillDispatchBodyIfNeeded(finalText, dispatchContext.task_id, config.workspaceDir);
       const reply = buildTaskReply({
-        // P0-2：超长回执落盘 + 摘要引用（单点收口——同步等待 / gather / v2.9
-        // 注入送达三种消费路径拿到同一形态）
+        // P0-2：超长回执落盘 + 摘要引用（单点收口——同步等待 / v2.9
+        // 注入送达两种消费路径拿到同一形态）
         body: replyBody,
         taskId: dispatchContext.task_id,
         status: replyStatus,

@@ -130,7 +130,7 @@ import {
 } from '../../src/main/storage/tasks/human-requests-repo';
 import {
   setRemoteInterveneSink,
-  setHumanAnswerKickoff,
+  setHumanAnswerDelivery,
   requestHuman,
   startRun,
   submitRun,
@@ -476,7 +476,7 @@ beforeEach(() => {
     mode: 'peer',
     members: [{ nodeId: WORKER_NODE, name: WORKER_NODE_NAME, online: true, protoVer: sim.protoVer, bound: true }],
   });
-  setHumanAnswerKickoff(deliverHumanAnswer);
+  setHumanAnswerDelivery(deliverHumanAnswer);
   // A3/F3：presence 注入（原 hub/index mock 旁路——originNodeName 数据源注入化）
   setPresenceNodesProvider(() => simhubShared.presenceNodes);
   terminalCalls.length = 0;
@@ -576,7 +576,7 @@ async function flushAsync(): Promise<void> {
   await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
-/** 会话种 leader 成员（唤醒目标——worker-answer-consume.test.ts 同款） */
+/** 会话种 leader 成员（投递目标——worker-answer-consume.test.ts 同款） */
 function seedSessionLeader(sessionId: string): void {
   const db = getDb();
   db.prepare(

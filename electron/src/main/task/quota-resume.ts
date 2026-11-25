@@ -16,7 +16,7 @@
 //   - 计数：routing_json 嵌套 {"quotaRetryCount":N}（零迁移；hub 路由消费方
 //     parseTaskRouting 对未知形状兜底 local，两个键空间互不干扰）；连续 3 次
 //     自动续跑用尽后回落既有终态 failed（人工介入）；任何非配额结局清零
-//   - 通知：每次调度向任务执行会话插恰一条系统消息（与 deliverChainResult 的
+//   - 通知：每次调度向任务执行会话插恰一条系统消息（与 persistChainReceipt 的
 //     回执行同 sender='system' 形态）
 // 两个 settle 入口（dispatch-task-ledger 的 task_reply 链路 / AgentRunner 的
 // task-end 链路）共用 handleQuotaFailureSettle，幂等：先到者调度，后到者按
@@ -203,7 +203,7 @@ export function handleQuotaFailureSettle(taskId: string, row: TaskRow, errText: 
 }
 
 /**
- * 调度时向任务执行会话插恰一条系统通知（与 deliverChainResult 回执行同
+ * 调度时向任务执行会话插恰一条系统通知（与 persistChainReceipt 回执行同
  * sender='system' + streamSessionId 单点生成形态；失败只 warn 不影响调度——
  * 账本韧性纪律）。
  */

@@ -56,27 +56,27 @@ import { spawnNextInstanceIfRecurring } from './recurrence';
 
 /**
  * 人工答复注入回调（Task 14 循环依赖修复）：answerHuman 落【人工答复】系统消息
- * + 唤醒会话的动作。默认未注册（本模块经 starter/executor 被 tools 链静态引用，
+ * + 投递会话的动作。默认未注册（本模块经 starter/executor 被 tools 链静态引用，
  * 不得顶层依赖 human-answer-inject 的重运行时网——router-bootstrap→…→tools/catalog
  * 顶层求值回指 task-tools 模块环，tests/agent/tools 全目录加载即炸）。
  * 主进程装配点（sandbox/ipc.handlers registerSandboxIpc）注册
  * deliverHumanAnswer（setToolGateHandler 同款注入器先例）；未注册时答复
  * 照落库，注入跳过并 warn（与 tool_gate 无回调分支同纪律）。
  */
-export type HumanAnswerKickoff = (sessionId: string, body: string) => void;
+export type HumanAnswerDelivery = (sessionId: string, body: string) => void;
 
 /** 人工答复注入回调容器（装配时注册；null 注销） */
-let humanAnswerKickoff: HumanAnswerKickoff | null = null;
+let humanAnswerDelivery: HumanAnswerDelivery | null = null;
 
-export function setHumanAnswerKickoff(fn: HumanAnswerKickoff | null): void {
-  humanAnswerKickoff = fn;
+export function setHumanAnswerDelivery(fn: HumanAnswerDelivery | null): void {
+  humanAnswerDelivery = fn;
 }
 
 // ── renderer 推送 sink（Task 16，spec §6 IPC 面）──
 //
 // 服务层（本模块 / sweeper）不得依赖 electron（本模块经 task-tools 等被
 // runtime 子进程静态可达——隔离锁）；human:changed / task:runChanged 推送
-// 经 setter 注入（setToolGateHandler / setHumanAnswerKickoff 同款先例），
+// 经 setter 注入（setToolGateHandler / setHumanAnswerDelivery 同款先例），
 // 装配点在 human.ipc.handlers registerHumanIpc。未注册时 no-op（测试 /
 // 子进程侧调用零负担）。
 
@@ -525,7 +525,7 @@ const LOCAL_ACCEPT_BY = 'user:local';
  * 提交闸（不变量 §5.1-2）：countPendingNonAcceptance(run) 必须为 0；
  * 验收请求 sessionId 挂任务 execution_session_id（无则 source_session_id，
  * 皆无人话拒——请求必须有可操作会话）。
- * auto_accept=1（dispatch 簿记行回填）→ 提交即验收，system:auto 答复。
+ * auto_accept=1 且非 dispatch origin → 提交即验收，system:auto 答复。
  *
  * P2 验收归属（spec 2026-11-22-dispatch-scheduling §5.4）：origin='dispatch'
  * → 不建用户 acceptance 卡（验收权归队长，提交停在 submitted——原事务外
@@ -757,8 +757,8 @@ export type { HumanAnswerInput } from './human-answer-shared';
 /**
  * tool_gate 答复回调（Task 13 注册：approve → grantWriteDirs / deny → broadcastWriteGrantDenied）。
  * 返回值 = 消费语义（2026-11-20 批准后续跑链）：true = 回合内等待方已接
- * （沙箱在途形态，answerHuman 不得再唤醒——防双驱动）；false = 未消费
- * （db-pro 两段式等回合外形态，answerHuman 兜底注入【人工答复】并唤醒会话）。
+ * （沙箱在途形态，answerHuman 不得再投递——防双驱动）；false = 未消费
+ * （db-pro 两段式等回合外形态，answerHuman 兜底注入【人工答复】并投递会话）。
  */
 export type ToolGateAnswerHandler = (requestId: string, answer: HumanAnswerInput) => boolean;
 
@@ -816,14 +816,14 @@ export function requestHuman(input: {
 /**
  * 答复人工请求（tryAnswer 原子防双答，spec §6）：
  *   - 请求不存在 → 人话抛错；已答 / 已被顶替（cancelActiveRun / failRun superseded）
- *     → {disposition:'stale'}，零注入零唤醒（Review Focus #1：终态任务的迟到答复
+ *     → {disposition:'stale'}，零注入零投递（Review Focus #1：终态任务的迟到答复
  *     不惊动会话）
  *   - acceptance kind → 契约错（验收走 acceptTask / rejectTask 通道）
  *   - 请求仍 pending 但任务已终态的窗口（run 已终结、请求未绑 run 未被顶替）：
- *     答复照落 answered，但注入 / 唤醒 / 恢复全部跳过（disposition:'answered'——
+ *     答复照落 answered，但注入 / 投递 / 恢复全部跳过（disposition:'answered'——
  *     落账诚实，动作克制，Review Focus #1 后半）
  *   - kind 分派：tool_gate → 注册回调（无注册只记日志，答复仍落库）；
- *     question | manual_action → resumeFromWaiting + 【人工答复】系统消息唤醒
+ *     question | manual_action → resumeFromWaiting + 【人工答复】系统消息注入投递
  */
 export function answerHuman(
   requestId: string,
@@ -841,7 +841,7 @@ export function answerHuman(
   emitHumanChanged({ sessionId: req.sessionId, requestId, kind: 'answered' });
 
   // 上下文存活性（Review Focus #1）：无任务会话级请求恒活；有任务时须任务非终态
-  // 且仍有活动 run，否则只落 answered 不注入 / 不唤醒 / 不回调
+  // 且仍有活动 run，否则只落 answered 不注入 / 不投递 / 不回调
   const task = req.taskId ? getTask(req.taskId) : null;
   const active = req.taskId ? getActiveRun(req.taskId) : null;
   const live = !req.taskId || (task !== null && !isTerminal(task.status) && active !== null);
@@ -852,15 +852,16 @@ export function answerHuman(
       return { disposition: 'answered' };
     }
     // 消费语义（2026-11-20 批准后续跑链）：回调返回 true = 沙箱在途等待方已接
-    // （covered 轮询原地重执行，防双驱动不再唤醒）；false / 无注册回调 = 无人接
+    // （covered 轮询原地重执行，防双驱动不再投递）；false / 无注册回调 = 无人接
     // （db-pro 两段式——agent 回合已结束、答复躺在库里无人问）→ 与 question /
-    // manual_action 同款【人工答复】注入 + 会话唤醒，agent 新回合轮询 status 续作
+    // manual_action 同款【人工答复】注入 + 会话投递（无在途回合时开新回合），
+    // agent 新回合轮询 status 续作
     const consumed = toolGateHandler ? toolGateHandler(req.id, answer) === true : false;
     if (!consumed) {
-      if (humanAnswerKickoff) {
-        humanAnswerKickoff(req.sessionId, humanAnswerBody(req.title, answer));
+      if (humanAnswerDelivery) {
+        humanAnswerDelivery(req.sessionId, humanAnswerBody(req.title, answer));
       } else {
-        logger.warn('tool_gate 答复未消费且唤醒未装配（setHumanAnswerKickoff 未注册）——答复已落库', { requestId });
+        logger.warn('tool_gate 答复未消费且投递未装配（setHumanAnswerDelivery 未注册）——答复已落库', { requestId });
       }
     }
     return { disposition: 'answered' };
@@ -868,7 +869,7 @@ export function answerHuman(
 
   // question | manual_action
   if (!live) {
-    logger.warn('人工答复到达时任务/run 已终态——注入与唤醒跳过', {
+    logger.warn('人工答复到达时任务/run 已终态——注入与投递跳过', {
       requestId,
       taskId: req.taskId,
     });
@@ -878,14 +879,13 @@ export function answerHuman(
   if (req.taskId && active?.status === 'waiting_human') {
     resumeFromWaiting(req.taskId);
   }
-  if (humanAnswerKickoff) {
-    humanAnswerKickoff(req.sessionId, humanAnswerBody(req.title, answer));
+  if (humanAnswerDelivery) {
+    humanAnswerDelivery(req.sessionId, humanAnswerBody(req.title, answer));
   } else {
-    logger.warn('【人工答复】注入未装配（setHumanAnswerKickoff 未注册）——答复已落库', {
+    logger.warn('【人工答复】注入未装配（setHumanAnswerDelivery 未注册）——答复已落库', {
       requestId,
     });
-  }
-  return { disposition: 'answered' };
+  }  return { disposition: 'answered' };
 }
 
 // ── 写路径收敛服务面（Task 15，spec §9.3 十处逃生门收口）──

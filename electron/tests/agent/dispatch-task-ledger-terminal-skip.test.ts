@@ -1,7 +1,8 @@
 // electron/tests/agent/dispatch-task-ledger-terminal-skip.test.ts
 //
 // 账本 settle 非法转换预检回归锁（2026-11-11 会话停止竞速实录）：
-// abortTurn 的 cancel 投影先行落 cancelled，子进程退出前的 failed settle
+// abortTurn（旧回合级中断入口，已随 P2 停止切片退役——急停入口收敛为
+// session:stopAll）的 cancel 投影先行落 cancelled，子进程退出前的 failed settle
 // 迟到 → transitionTaskStatus(cancelled → failed) 被状态机拒绝 → 生产日志
 // 「dispatch 账本 settle 投影失败（cancelled → failed）」噪声（虽有 catch
 // 不影响运行链，但掩盖真实投影失败）。契约：迟到钩子遇非法转换 → 记

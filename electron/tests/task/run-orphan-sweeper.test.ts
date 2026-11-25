@@ -335,7 +335,7 @@ describe('④ 真实重放锁（ba995fa8 悬挂实录）', () => {
     expect(getActiveRun(taskId)!.status).toBe('waiting_human');
 
     // 用户答复——ba995fa8 实录：唤醒被路由到队长会话而非子链 → run 回 running
-    // 后无驱动者（测试环境 humanAnswerKickoff 未装配 = 「无人接」的同构形态）
+    // 后无驱动者（测试环境 humanAnswerDelivery 未装配 = 「无人接」的同构形态）
     answerHuman(req.id, { decision: 'approve', text: '已部署完成' }, 'user:local');
     expect(getActiveRun(taskId)!.status).toBe('running'); // 悬挂形态成立
 

@@ -11,7 +11,7 @@ import { registerFileIoHandlers } from '../files/file-io/ipc.handlers';
 import { registerAssetHandlers } from '../files/asset-ipc';
 import { registerAssetReadHandlers } from '../files/asset-read-ipc';
 import { registerAgentHandlers } from '../agent/ipc.handlers';
-// 三级中断四通道（spec 2026-10-13 §7.2）：RouterService 级联 + registry 在途查询
+// 三级中断三通道（spec 2026-10-13 §7.2 + P2 停止切片 §8 收敛）：RouterService 级联 + registry 在途查询
 import { registerInterruptIpc } from '../agent/interrupt-ipc';
 import { getRouterService } from '../agent/router-bootstrap';
 // P2-D Task D1：listInFlight 数据面（registry 在途链 → 视图 + 子 agent 名解析）
@@ -72,14 +72,14 @@ export function registerIpcHandlers(opts: WorkspaceIpcOpts = {}): void {
   // 2026-09-26 多模态：asset:readDataUrl（气泡缩略图读图，spec §10；与 saveImage 同址接线）
   registerAssetReadHandlers();
   registerAgentHandlers();
-// 三级中断三通道（spec 2026-10-13 §7.2 + P2 停止切片 §8 收敛）：注册先于
-// RouterService lazy 启动（main/index.ts 中 initTaskDrivenRuntime 在
-// registerIpcHandlers 之后），故 stopAll / cancelChain 于 invoke 时刻经
-// getRouterService 解析单例——未启动 = 无在途流/链，幂等空结果（与
-// abortStreamBySessionId 未注入 resolver 返回 false 同语义）。listInFlight
-// 走 inflight-view 真实现（P2-D Task D1）：registry 在途链 + 主进程解析
-// 子 agent 展示名（成员已删/DB 异常降级 null）。回合级 agent:abortTurn
-// 与周期中止 cycle:end 已随 P2 停止切片退役（急停收敛 session:stopAll）。
+  // 三级中断三通道（spec 2026-10-13 §7.2 + P2 停止切片 §8 收敛）：注册先于
+  // RouterService lazy 启动（main/index.ts 中 initTaskDrivenRuntime 在
+  // registerIpcHandlers 之后），故 stopAll / cancelChain 于 invoke 时刻经
+  // getRouterService 解析单例——未启动 = 无在途流/链，幂等空结果（与
+  // abortStreamBySessionId 未注入 resolver 返回 false 同语义）。listInFlight
+  // 走 inflight-view 真实现（P2-D Task D1）：registry 在途链 + 主进程解析
+  // 子 agent 展示名（成员已删/DB 异常降级 null）。回合级 agent:abortTurn
+  // 与周期中止 cycle:end 已随 P2 停止切片退役（急停收敛 session:stopAll）。
   registerInterruptIpc({
     stopAll: (sessionId) =>
       getRouterService()?.stopAll(sessionId) ?? { stoppedStreams: 0, cancelledChains: 0 },

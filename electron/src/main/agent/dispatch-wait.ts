@@ -236,7 +236,7 @@ export const WAIT_CHAINS_LIMIT = 8;
 /** 缓存回执保留上限（防长周期链回执无界累积） */
 export const WAIT_RECEIPTS_CAP = 32;
 
-/** 缓存回执超限驱逐：按 Map 插入序删最旧（唯一的不变量维护方式） */
+/** 缓存回执超限驱逐：按 Map 插入序删最旧（每次写入至多超限 1，删一条即恢复） */
 function enforceWaitReceiptsCap(): void {
   if (chainReceipts.size <= WAIT_RECEIPTS_CAP) return;
   const oldest = chainReceipts.keys().next();
@@ -395,7 +395,7 @@ export interface InjectedChainSnapshot {
  *
  * 注入不消费回执、不发 ack——主进程链态（registry / 账本）不受影响；settle
  * 后到的回执走 handleTaskReply 迟到 warn 路径，由主进程注册表兜底收割
- * （B4(ii) 链复用补投 + PM idle 自动送达，既有机器）。
+ * （B4(ii) 链复用补投 + PM idle 落行投递，既有机器）。
  *
  * @param note 注入摘要（runtime-entry 按 injectKind + steer 内容构造）
  * @returns 被中断的链快照（空数组 = 本流无挂起等待——退化为纯 pendingSteers 排队）
@@ -946,9 +946,7 @@ export async function executeFollowup(
     .get(taskId, executionSessionId);
   if (!chainExists) throw new Error(chainNotFoundMsg(taskId));
 
-  // --- 校验 b：同链无在途轮次（追问自身注册 pendingReplies——存在性即在途。
-  // P4 清场：后台句柄的在途分支随执行体族删除，本判定只剩同步等待这一条
-  // 在途来源） ---
+  // --- 校验 b：同链无在途轮次（追问自身注册 pendingReplies——存在性即在途） ---
   if (pendingReplies.has(taskId)) {
     throw new Error(`任务链 ${taskId} 上一轮仍在进行中——等待它返回后再追问`);
   }
@@ -1279,7 +1277,7 @@ export interface WaitChainsResult {
  *      唤醒——B4(ii) 回合内替代）。已出结果的链（含裁决等待中的链——以
  *      needs_input 回执缓存在册）在这里立即返回，队长不空等。
  *   2. 不在本会话当前周期链集（cycleGuardScope 快照；含无周期语境的空集）
- *      → note 拒绝不整体失败（不存在的链不整体失败，先例同已删的 gather）。
+ *      → note 拒绝不整体失败。
  *      interruptedChains 册不再是准入条件（只保留作迟到回执入缓存的身份来源）。
  *   3. pendingReplies 已持有（同轮并行 dispatch 在等）→ 不重复注册，note 说明
  *   4. 其余（集内在途链）→ 复用 waitForTaskReply 注册等待。集内即周期语境

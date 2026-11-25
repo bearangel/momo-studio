@@ -89,7 +89,7 @@ export const BLOCKED_STYLE: TaskStatusStyle = {
 
 // ────────────────────────────────────────────────────────────────────────────
 // P3 任务泳道 phase（spec 2026-11-22-dispatch-scheduling-linearization §6.3）：
-// LanePhase → 徽标文案/tone。消费方：LaneBlock 头部状态行。
+// LanePhase → 徽标文案/tone。消费方：RunChainCard 状态徽标。
 
 const LANE_PHASE_LABEL: Record<LanePhase, string> = {
   active: '执行中',
