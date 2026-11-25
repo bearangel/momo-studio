@@ -86,21 +86,31 @@ async function waitForGone(pid: number): Promise<void> {
  *  ——固定 300/400ms 沉降 sleep 在满载下不够，清扫会因 ppid≠1 漏扫猎物
  *  （P4 B4 复现实录）。确定性条件替代固定窗。 */
 function ppidOf(pid: number): number {
-  try {
-    const out = spawnSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf-8' });
-    return Number(out.stdout.trim());
-  } catch {
-    return -1;
+  const out = spawnSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf-8' });
+  // 夹具快速失败（B2）：pid 已退出时 ps status=1 且 stdout 为空——Number('')
+  // === 0 恒不等于 1，旧写法会把夹具意外死亡拖成轮询满 10s 的假超时。
+  // status 非 0 或输出为空 → 直接抛错红掉（vi.waitFor 对回调抛错只会重试，
+  // 故快速失败必须放在 waitForOrphaned 的条件轮询之内、断言之外）
+  if (out.status !== 0 || out.stdout === null || out.stdout.trim() === '') {
+    throw new Error(
+      `ppid 探针失败（pid=${pid} 已退出或 ps 异常）：status=${out.status} stdout=${JSON.stringify(out.stdout)} stderr=${JSON.stringify(out.stderr)}`,
+    );
   }
+  return Number(out.stdout.trim());
 }
 
 async function waitForOrphaned(pid: number): Promise<void> {
-  await vi.waitFor(
-    () => {
-      expect(ppidOf(pid)).toBe(1);
-    },
-    { timeout: 10_000, interval: 50 },
-  );
+  // 条件轮询（不走 vi.waitFor：ppidOf 的快速失败抛错会被 waitFor 吞成重试，
+  // 快速失败就失去意义）；预算/间隔与文件内其它探针同款
+  const deadline = Date.now() + 10_000;
+  for (;;) {
+    const ppid = ppidOf(pid);
+    if (ppid === 1) return;
+    if (Date.now() > deadline) {
+      throw new Error(`pid=${pid} 10s 内未孤儿化（ppid=${ppid}）`);
+    }
+    await new Promise((r) => setTimeout(r, 50));
+  }
 }
 
 beforeEach(() => {
@@ -384,6 +394,24 @@ describe('keepRoundProcess（用户保留服务）', () => {
       spawned.push({ pid: leader.pid } as ChildProcess);
       await waitForOrphaned(orphanPid); // 确定性沉降替代固定 300ms
 
+      // 对照组（B1）：同目录同形态但未 keep 的孤儿——补扫必须扫掉它。
+      // 无对照时「豁免断言」是空转 vacuous（清扫整体失效照样通过）：
+      // 对照组红 = 清扫侧真故障（如 readCwds 解析、孤儿识别断链）
+      const ctrl = spawn('bash', ['-c', 'sleep 60 & echo $!'], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        detached: true,
+        cwd: sweepDir,
+      });
+      const ctrlPid = await new Promise<number>((resolve) => {
+        let buf = '';
+        ctrl.stdout!.on('data', (d: Buffer) => {
+          buf += d.toString();
+        });
+        ctrl.on('exit', () => resolve(Number(buf.trim())));
+      });
+      spawned.push({ pid: ctrl.pid } as ChildProcess);
+      await waitForOrphaned(ctrlPid);
+
       registerProcessGroup('ss-keep-1', leader.pid!);
       const kept = keepRoundProcess('ss-keep-1', 'ws-keep', { pgid: leader.pid! });
       expect(kept).toMatchObject({ ok: true, pgid: leader.pid! });
@@ -393,9 +421,10 @@ describe('keepRoundProcess（用户保留服务）', () => {
       expect(procAlive(orphanPid)).toBe(true);
 
       // 逃逸补扫豁免（孤儿成员的组在保留表——不是逃逸者）；孤立目录保证本扫
-      // 只见本用例夹具（豁免路径真实走到，非空扫 vacuous）
+      // 只见本用例夹具，未 keep 的对照组被扫掉证明清扫真实命中（豁免非空转）
       sweepRoundEscapes([sweepDir], Date.now() - 60_000);
       expect(procAlive(orphanPid)).toBe(true);
+      await waitForProcGone(ctrlPid); // 对照：未 keep 孤儿被扫掉
 
       // 后续「别的回合」按 workspace 授权可关（整组击杀）
       const res = killRoundProcess('ss-keep-2', { pgid: leader.pid! }, 'ws-keep');

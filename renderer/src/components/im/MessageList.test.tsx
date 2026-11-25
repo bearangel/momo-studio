@@ -23,7 +23,8 @@ const { sessionState, taskState, laneState, streamState, legacyLockFlags } = vi.
     // 启动期排队占位（2026-11-13）：MessageList 新增 selector，缺字段会让组件崩
     pendingDispatchBySession: new Map<string, unknown>(),
   },
-  // P3 泳道分组依赖已随 P4 清场退役（MessageList 本体不再订阅 task/lane store）；
+  // P3 泳道分组退役后 lane store 不再被 MessageList 订阅；task store 本体
+  // 仍订阅（链集合对账 useTaskStore((s) => s.tasks)，见 MessageList.tsx:77）。
   // 两个 mock 保留的原因是锁 12 迁移用例（P4-R4 自 AgentStreamBubble.test 迁入）：
   // 其真实渲染链 MessageBubble → AgentStreamBubble → SubAgentEntry 仍订阅
   // useTaskStore / useLaneStore（链状态映射 + live 元信息），mock 走轻量桩
@@ -893,6 +894,11 @@ describe('MessageList — 锁 12 存量会话呈现（§9.5：delegated 段 + �
   afterEach(() => {
     legacyLockFlags.useRealBubble = false;
     delete (globalThis as unknown as { window: { api?: unknown } }).window.api;
+    // session 态复位（B3）：本组用例改写 activeSessionId / messagesBySession，
+    // 而 session store 是文件级单例——不复位则泄漏到后续用例（迁移初期靠
+    // 用例恰好排在文件末尾掩盖，顺序不是保障）
+    sessionState.activeSessionId = 'sess-room';
+    sessionState.messagesBySession = new Map();
   });
 
   it('含 delegated 段与旧系统行的历史会话（归档：无任务行）渲染不崩溃，旧行原样保留', () => {

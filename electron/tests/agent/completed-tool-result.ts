@@ -1,8 +1,9 @@
 // electron/tests/agent/completed-tool-result.ts
 //
 // 测试共享夹具：completed 派发的工具结果文本（P4 测试补强②——原四份内联
-// 定义去重；第四份随 dispatch-bg.test.ts 在 P4 Task 1 一并删除，现存三个
-// 消费方：cycle-dispatch-barrier / cycle-sync-roundtrip / cycle-closing-roundtrip）。
+// 定义去重；第四份随 dispatch-bg.test.ts 在 P4 Task 1 一并删除，现存四个
+// 消费方：cycle-dispatch-barrier / cycle-sync-roundtrip / cycle-closing-roundtrip /
+// cycle-inject）。
 import { replyToToolResult } from '../../src/main/agent/dispatch-wait';
 
 /**

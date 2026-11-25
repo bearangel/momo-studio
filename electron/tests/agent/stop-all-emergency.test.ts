@@ -352,8 +352,14 @@ describe('stopAll 完整急停（六步执行序，spec §8.2 / 锁 7）', () =>
           });
           return originalAbort(sessionId, exemptStreamIds);
         });
-      const r = svc.stopAll(sessChatId);
-      abortSpy.mockRestore();
+      // spy 还原入 finally（B5）：stopAll 同步抛错时 mock 不残留到后续用例
+      const r = (() => {
+        try {
+          return svc.stopAll(sessChatId);
+        } finally {
+          abortSpy.mockRestore();
+        }
+      })();
 
       // 返回形状不变：{ stoppedStreams, cancelledChains }（两 runner 各自命中）
       expect(r).toEqual({ stoppedStreams: 2, cancelledChains: 2 });
