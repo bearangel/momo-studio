@@ -477,10 +477,16 @@ describe('① 拦截 → 续跑 accept → 二次闭合通过（runChatLoop 级�
     // 守卫裁决面：一次拦截 + 一次放行
     const decisions = pm.guardRespond.mock.calls.map((c) => (c as unknown[])[2]);
     expect(decisions).toEqual(['intercept', 'allow']);
-    // 守卫联动查询 wire 级发出锁（P4 测试补强③）：两次回合终局评估各真实发出
-    // 一条 cycle-guard-query 内部事件（裁决面断言只覆盖主进程应答侧；漏发 /
-    // 错发查询——如通道门倒置退化为本地 allow——此断言红）
-    expect(eventContents('io.momo-studio.cycle-guard-query')).toHaveLength(2);
+    // 守卫联动查询 wire 级发出锁（P4 测试补强③，本条承接收紧为载荷断言）：
+    // 锁 wire 条数与载荷 = 周期语境快照（裁决面断言只覆盖主进程应答侧）——
+    // 漏发 / 错发查询（如通道门倒置退化为本地 allow）、或快照字段错位
+    // （session_id / cycle_no / task_ids 任一失真）此断言红
+    const guardQueries = eventContents('io.momo-studio.cycle-guard-query');
+    expect(guardQueries).toHaveLength(2);
+    expect(guardQueries.map((q) => [q.session_id, q.cycle_no, q.task_ids])).toEqual([
+      [sessChatId, 1, [chainId]],
+      [sessChatId, 1, [chainId]],
+    ]);
     // ⑥ 即时性：守卫指令不经 steer 通道（与用户注入通道隔离）
     expect(pm.steer).not.toHaveBeenCalled();
   });

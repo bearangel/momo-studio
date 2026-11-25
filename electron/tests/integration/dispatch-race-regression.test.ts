@@ -337,8 +337,9 @@ describe('S00971840 竞态回归锁（spec 2026-11-22-dispatch-scheduling P1）'
     // 等人态不是中断——无里程碑（真中断才提示队长 followup）
     expect(findMilestone('中断')).toBeUndefined();
 
-    // 答复晚到 → 链路接管：注册 kickoff（生产装配位实为 sandbox/ipc.handlers.ts:123
-    // 的 registerSandboxIpc，非 router-bootstrap），按生产形态唤醒该会话的常驻 runtime 续跑同任务第二回合
+    // 答复晚到 → 链路接管：注册 kickoff（生产装配位实为 sandbox/ipc.handlers.ts
+    // 的 registerSandboxIpc → setHumanAnswerDelivery 接线，非 router-bootstrap），
+    // 按生产形态唤醒该会话的常驻 runtime 续跑同任务第二回合
     const kickoffs: Array<{ sessionId: string; body: string }> = [];
     let round2: Promise<unknown> | null = null;
     setHumanAnswerDelivery((sessionId, body) => {

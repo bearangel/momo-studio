@@ -116,9 +116,6 @@ const { runTaskChatLoop } = runtimeEntryMod;
 /** 周期用户注入合批窗口（router-service INJECT_DEBOUNCE_MS，spec §5.3 决议④） */
 const INJECT_DEBOUNCE_MS = 8_000;
 
-// completedToolResult（completed 派发工具结果文本）已抽共享夹具：
-// tests/agent/completed-tool-result.ts（P4 测试补强②——四份内联定义去重）
-
 // === 夹具（cycle-sync-roundtrip.test.ts 同款骨架） ===
 
 const tmpRoot = path.join(
@@ -337,18 +334,6 @@ function systemRows(): Array<{ eventType: string; body: string; taskId: string |
 /** 周期锚点行 body 载荷（无锚点 → null） */
 function anchorPayload(): { cycleNo: number; taskIds: string[]; status: string } | null {
   const row = systemRows().find((r) => r.eventType === 'cycle_anchor');
-  return row ? JSON.parse(row.body) : null;
-}
-
-/** 汇总卡行 body 载荷（无卡 → null——T4 增量断言的读面直查 messages） */
-function summaryPayload(): {
-  cycleNo: number;
-  variant: string;
-  verdicts: Array<{ taskId: string; outcome: string; note: string }>;
-  conclusion: string;
-  questionBundleRef?: number;
-} | null {
-  const row = systemRows().find((r) => r.eventType === 'cycle_summary');
   return row ? JSON.parse(row.body) : null;
 }
 

@@ -257,6 +257,9 @@ describe('RunPanel 周期分组与链卡', () => {
     const counts = screen.getByTestId('lane-counts');
     expect(counts.textContent).toContain('9');
     expect(counts.textContent).toContain('4');
+    // 相对时间接线（formatAgoLabel 单源）：种 90s 前的 updatedAt → 「1 分钟前」
+    //（格式分档细则由 relative-time.test.ts 锁；此处锁消费方真实接线）
+    expect(counts.textContent).toContain('1 分钟前');
     // 最新事件一行 = 链内最新一条（sub-2）
     expect(screen.getByTestId('run-chain-latest').textContent).toContain('正在写测试用例');
   });
@@ -272,6 +275,9 @@ describe('RunPanel 周期分组与链卡', () => {
     fireEvent.click(screen.getByTestId('run-chain-header'));
     expect(screen.getByTestId('run-chain-body')).toBeInTheDocument();
     expect(screen.getByText('子 agent 中间产出')).toBeInTheDocument();
+    // msg-<id> 锚点在场（RunChainCard 为展开体每条事件行提供 `msg-<id>`——
+    // TaskProgressButton「定位到消息」的 getElementById 查找键）
+    expect(document.getElementById('msg-sub-1')).not.toBeNull();
   });
 
   it('受控展开（P3-R2）：用户手开手合同写 expandedChains——再点头行折叠回收拢态', () => {
@@ -475,7 +481,12 @@ describe('RunPanel 未分组兜底组', () => {
     // 场景，标记随评估备忘 §四 删除（历史会话不再有此状态标记，见 Task 2 报告）
     taskState.tasks = [makeTask('T-a', 'completed', 'A 包审查'), makeTask('T-b', 'cancelled', 'B 包审查')];
     render(<RunPanel />);
+    // 前提自证：兜底组真实在场（两条终态链都入组）——否则下面的「不存在」
+    // 断言在空面板上恒真，锁不出任何东西
+    expect(screen.getByTestId('run-cycle-ungrouped')).toBeInTheDocument();
+    // 不存在锁双口径：旧 testid 挂件 + 可见文案「全部完成」（防以新形态回潮）
     expect(screen.queryByTestId('ungrouped-all-done')).not.toBeInTheDocument();
+    expect(screen.queryByText('全部完成')).not.toBeInTheDocument();
   });
 
   it('链级定位（C4）：focusChain → 面板滚动到链卡片并高亮（周期分组内链）', () => {

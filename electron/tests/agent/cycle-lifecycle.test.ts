@@ -81,7 +81,6 @@ import {
 } from '../../src/main/agent/dispatch-wait';
 import { insertCycleAnchor, hasOpenCycle, cycleTaskIds } from '../../src/main/agent/cycle-state';
 import {
-  endCycle,
   sweepOrphanCycleAnchors,
   __resetCycleTimersForTest,
   __cycleHardTimersForTest,
@@ -369,7 +368,7 @@ describe('①②③ endCycle / 幂等 / 硬超时（RouterService 级）', () =>
 
   it('③ 默认 60min：锚点落库武装 → fake 时钟到点走 endCycle(timeout) 同路径', async () => {
     expect(getGlobalSettings().cycleHardTimeoutMin).toBe(60); // settings 默认值
-    const { svc, pm } = await setupCycle();
+    const { pm } = await setupCycle();
 
     // 60min−1ms：周期仍 open
     await vi.advanceTimersByTimeAsync(60 * 60_000 - 1);
@@ -389,7 +388,7 @@ describe('①②③ endCycle / 幂等 / 硬超时（RouterService 级）', () =>
   it('③ 0=关：settings 关闭看门狗——锚点落库不武装，超时不触发', async () => {
     updateGlobalSettings({ cycleHardTimeoutMin: 0 });
     expect(getGlobalSettings().cycleHardTimeoutMin).toBe(0);
-    const { svc } = await setupCycle();
+    await setupCycle();
 
     expect(__cycleHardTimersForTest()).toEqual([]); // 不武装
     await vi.advanceTimersByTimeAsync(7 * 24 * 60 * 60_000); // 一周后

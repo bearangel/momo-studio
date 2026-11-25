@@ -208,12 +208,8 @@ describe('SubAgentEntry — 行形态定值（§9.1 + 预览 A 组）', () => {
     const row = container.querySelector('button')!;
     expect(row.textContent).toContain('工具 7 次');
     expect(row).toHaveAccessibleName('coder，执行中，工具 7 次，打开运行面板');
-    // 无 lane 推送且 startedAt 缺 → 元信息为空 → 可达名不含空段
-    seedChain(makeTask({ id: TASK_ID, status: 'failed', title: '', errorMessage: null }));
-    const { container: c2 } = render(
-      <SubAgentEntry segment={makeDispatch({ task: '' })} taskId={TASK_ID} cycleNo={null} />,
-    );
-    expect(c2.querySelector('button')).toHaveAccessibleName('coder，失败，打开运行面板');
+    // 「无元信息 → 可达名不含空段」由紧邻的「可达名兜底」用例专锁
+    // （同种子同断言曾在本用例内重复一份——P4 评审承接去重）
   });
 
   it('可达名兜底：摘要缺（title 与段 task 皆空）时不含空段，仍是三段', () => {

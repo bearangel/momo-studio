@@ -48,9 +48,9 @@ import {
   handleTaskReply,
   handleCycleContextIpc,
   resolveCycleInject,
-  replyToToolResult,
   __resetCycleStateForTest,
 } from '../../src/main/agent/dispatch-wait';
+import { completedToolResult } from './completed-tool-result';
 import { insertCycleAnchor } from '../../src/main/agent/cycle-state';
 import {
   RouterService,
@@ -67,7 +67,6 @@ import { getDispatchToolDefs, getOrchestrationToolDefs } from '../../src/main/ag
 import { INTERNAL_EVENT_MSG, type InternalEventMsg } from '../../src/main/agent/internal-event';
 import { createLLMProvider } from '../../src/main/agent/llm-provider';
 import type { StreamDelta } from '../../src/main/agent/llm-provider';
-import type { StreamChunk } from '../../src/main/agent/stream-chunk';
 import { runChatLoop, type RuntimeContext } from '../../src/main/agent/runtime-entry';
 import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
 import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
@@ -464,11 +463,10 @@ describe('①②④ 挂起注入 / 非挂起退化（runChatLoop 级）', () => 
     ).toBe(true);
     const toolMsg = round2.find((m) => m.role === 'tool')!;
     // 真实回执，不是 injected 标记：正文原样，其后只有 completed 结果统一追加的
-    // 系统附注（设计 2026-11-24 §6.2；附注原文由 dispatch-result-shape.test.ts 锁定，
-    // 附注内插本链真实 ID——故用派发事件的 task_id 构造期望）
-    expect(toolMsg.content).toBe(
-      `结果A${replyToToolResult({ taskId: contents[0]!.task_id as string, status: 'completed', body: '', toolCallsUsed: 0 })}`,
-    );
+    // 系统附注（设计 2026-11-24 §6.2；附注内插本链真实 ID——共享夹具
+    // completedToolResult 以派发事件的 task_id 构造期望，与
+    // cycle-dispatch-barrier / cycle-sync-roundtrip 同源）
+    expect(toolMsg.content).toBe(completedToolResult(contents[0]!.task_id as string, '结果A'));
     expect(loopResult).toContain('结合补充继续');
   });
 });

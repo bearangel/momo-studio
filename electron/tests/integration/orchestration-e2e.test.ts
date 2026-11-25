@@ -71,6 +71,7 @@ import {
   __resetDispatchRegistryForTest,
 } from '../../src/main/agent/dispatch-registry';
 import {
+  DISPATCH_EVENT_TYPE,
   TASK_REPLY_EVENT_TYPE,
   TASK_REPLY_ACK_EVENT_TYPE,
 } from '../../src/main/agent/dispatch';
@@ -474,6 +475,15 @@ describe('forcedExit 补投幂等：同步消费链零重投零唤醒，周期�
     await waitForCapture(2);
     const chainB = capturedConfigs[1]?.taskId;
     if (typeof chainB !== 'string') throw new Error('链 B TaskConfig 缺 taskId——派发链未闭合');
+    // 跨进程 ID 一致性（P4 评审承接）：process.send 捕获的 dispatch wire 事件
+    // task_id（buildDispatchMessage 生成、经桥传输）与子进程壳捕获的
+    // TaskConfig.taskId（routeDispatch 同值双设）必须同值——ID 沿
+    // process.send → 桥 → 路由 → executeTask 全线透传，不等即链身份断裂
+    const chainBWire = sentEvents.find(
+      (e) => e.eventType === DISPATCH_EVENT_TYPE && e.content.sub_stream_session_id === 'ss-b',
+    );
+    expect(chainBWire).toBeDefined();
+    expect(chainBWire?.content.task_id).toBe(chainB);
     expect(chainB).not.toBe(chainA);
     process.send?.({
       type: INTERNAL_EVENT_MSG,

@@ -586,6 +586,33 @@ describe('③ routeDispatch 派发时锚点', () => {
     expect(pmRunner.notifyCycleContext).toHaveBeenCalledWith(sessChatId, 1, ['t-fu-new']);
   });
 
+  it('旧链变体（生产真实组合）：周期 1 的 t1 闭合后以 followup_round 重派同链 id → 开周期 2 锚点收编', async () => {
+    // 上一用例的 t-fu-new 是全新链 id——生产追问轮不会出现该组合
+    // （executeFollowup 沿用原链 taskId 重派）。本变体补生产真实形态：
+    // t1 落周期 1 → 闭合 → 无 open 周期时以 followup_round:true 重派
+    // **同一个 t1**——锚点门照过（豁免撤销），insertCycleAnchor 开周期 2
+    // 并把旧链收编进新周期锚点集（routeDispatch 只看 hasOpenCycle，
+    // 不看链 id 是否属已闭合旧周期）。若锚点门重新豁免 followup_round
+    // 或对已闭合周期的旧链 id 误走「已在锚点集合」短路，本用例全断言红
+    // ——追问轮退回渐进超时、回执在周期外唤醒队长（豁免期老毛病）。
+    await routeDispatch({
+      body: '任务一', task_id: 't1', dispatch_from: 'inst-pm', dispatch_to: 'inst-sub1',
+      sub_stream_session_id: 'ss-oc1',
+    });
+    expect(hasOpenCycle(sessChatId)).toMatchObject({ open: true, cycleNo: 1 });
+    // 闭合取锚点状态翻转原语（endCycle 闭合机器的权威终态信号）
+    updateCycleAnchorStatus(sessChatId, 1, 'closed');
+
+    await routeDispatch({
+      body: '追问', task_id: 't1', dispatch_from: 'inst-pm', dispatch_to: 'inst-sub1',
+      sub_stream_session_id: 'ss-oc2', followup_round: true,
+    });
+
+    expect(anchorRows()).toBe(2);
+    expect(hasOpenCycle(sessChatId)).toMatchObject({ open: true, cycleNo: 2 });
+    expect(cycleTaskIds(sessChatId, 2)).toEqual(['t1']);
+  });
+
   it('跨周期追问旧链：旧链追加进当前周期', async () => {
     // 周期 1 含 t1 且已闭合；开启周期 2 含 t2；再以 followup_round:true 重派
     // t1——旧链必须加入当前周期锚点集，否则其等待退回渐进超时且回执在

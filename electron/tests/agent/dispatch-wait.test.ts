@@ -5,12 +5,13 @@
 // 而非 runtime 配置的 teamSessionId——否则子 agent 消息行落在团队会话，
 // 用户所在会话的 dispatch chip 反查不到子流，展开区永远为空
 // （用户在普通会话中测试时复现；容器 harness sess-chat 复现实证）。
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
+import * as dispatchWaitMod from '../../src/main/agent/dispatch-wait';
 import { executeDispatch } from '../../src/main/agent/dispatch-wait';
 import { INTERNAL_EVENT_MSG, type InternalEventMsg } from '../../src/main/agent/internal-event';
 import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
@@ -146,5 +147,24 @@ describe('executeDispatch 会话路由（P0-8）', () => {
     await new Promise((r) => setTimeout(r, 5));
     const abortCountAfter = sentEvents.filter((e) => e.eventType === 'io.momo-studio.abort_dispatch').length;
     expect(abortCountAfter).toBe(abortCountBefore); // 关键断言：settle 后不再发
+  });
+});
+
+describe('模块导出面不含 bg 派发族（P4 清场退役锁）', () => {
+  it('dispatch-wait 导出不含 executeDispatchBg / executeGather / bgHandles / gatherWaiters / __resetBgStateForTest', () => {
+    // P4 清场（spec §14 切片 4）删除了后台派发执行体族（dispatch_bg /
+    // dispatch_gather 及其 bg 句柄表、gather 等待者、测试复位逃生门）——
+    // 本文件只剩同步 dispatch / followup / wait_chains 三条等待路径。
+    // 导出面锁防回潮：任何一名重新出现在 Object.keys 即红。
+    const exportedKeys = Object.keys(dispatchWaitMod);
+    for (const banned of [
+      'executeDispatchBg',
+      'executeGather',
+      'bgHandles',
+      'gatherWaiters',
+      '__resetBgStateForTest',
+    ]) {
+      expect(exportedKeys).not.toContain(banned);
+    }
   });
 });

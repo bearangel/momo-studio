@@ -19,6 +19,17 @@ describe('formatAgoLabel 相对时间格式', () => {
     expect(formatAgoLabel(now, now - 3_599_000)).toBe('59 分钟前');
   });
 
+  it('60 秒整 → 「1 分钟前」（分钟档下沿：floor 归档先于取整，不落「60 秒前」）', () => {
+    expect(formatAgoLabel(now, now - 60_000)).toBe('1 分钟前');
+  });
+
+  it('非整秒输入 → 毫秒先 floor（秒/小时两档——四舍五入会翻档）', () => {
+    // 45.5s：floor = 45 → 「45 秒前」；round 会给 46 →「46 秒前」（翻档）
+    expect(formatAgoLabel(now, now - 45_500)).toBe('45 秒前');
+    // 7199.5s：floor = 7199 → 小时档 1；round 到 7200 会给「2 小时前」（翻档）
+    expect(formatAgoLabel(now, now - 7_199_500)).toBe('1 小时前');
+  });
+
   it('满 1 小时 → 「N 小时前」', () => {
     expect(formatAgoLabel(now, now - 3_600_000)).toBe('1 小时前');
     expect(formatAgoLabel(now, now - 7_200_000)).toBe('2 小时前');

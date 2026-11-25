@@ -23,7 +23,11 @@ const { sessionState, taskState, laneState, streamState, legacyLockFlags } = vi.
     // 启动期排队占位（2026-11-13）：MessageList 新增 selector，缺字段会让组件崩
     pendingDispatchBySession: new Map<string, unknown>(),
   },
-  // P3 泳道分组依赖：task store（链集合对账）+ lane store（实时状态）
+  // P3 泳道分组依赖已随 P4 清场退役（MessageList 本体不再订阅 task/lane store）；
+  // 两个 mock 保留的原因是锁 12 迁移用例（P4-R4 自 AgentStreamBubble.test 迁入）：
+  // 其真实渲染链 MessageBubble → AgentStreamBubble → SubAgentEntry 仍订阅
+  // useTaskStore / useLaneStore（链状态映射 + live 元信息），mock 走轻量桩
+  // store 避免真实 store 拖入整条模块图
   taskState: { tasks: [] as TaskRow[] },
   laneState: { laneStatusByTask: new Map<string, LaneStatus>() },
   // 流式贴底 + 流式消息渲染依赖：流表可变（锁 12 迁移用例经 setState 注入历史流）
@@ -67,6 +71,8 @@ vi.mock('../../stores/stream.store', () => ({
 }));
 vi.mock('../../lib/useBotNames', () => ({
   useBotNameMap: () => new Map(),
+  // 锁 12 迁移用例经真实 AgentStreamBubble 消费（instanceId → agent 名解析）；
+  // MessageList 本体不读——历史会话用例成员表为空，返回空 Map 即生产口径
   useAgentNameByInstance: () => new Map(),
 }));
 
@@ -127,7 +133,8 @@ function renderWith(messages: ImMessage[]): void {
 beforeEach(() => {
   // jsdom 未实现 Element.scrollTo，MessageList 的滚动 useEffect 依赖它
   window.HTMLElement.prototype.scrollTo = () => {};
-  // 泳道依赖态复位（防跨用例残留：上一用例注入的链任务/实时状态泄漏）
+  // 依赖态复位（防跨用例残留：锁 12 迁移用例的真实渲染链经 lane/task store
+  // 读链状态——上一用例注入的链任务/实时状态不得泄漏到下一用例）
   taskState.tasks = [];
   laneState.laneStatusByTask = new Map();
   streamState.streams = new Map();
@@ -518,9 +525,8 @@ describe('MessageList 泳道分组', () => {
   });
 
   it('UX rev2 bg 裁定修订：lane-status 实时值的呈现面在面板链卡（泳道头退役；RunPanel 套件已锁 phase/counts）', () => {
-    laneState.laneStatusByTask = new Map<string, LaneStatus>([
-      ['T-chain-1', { sessionId: 'sess-room', taskId: 'T-chain-1', toolCalls: 8, fileChanges: 3, phase: 'waiting_human', updatedAt: Date.now() - 5_000 }],
-    ]);
+    // 不种 laneStatusByTask：MessageList（含桩气泡路径）不订阅 lane store，
+    // 种了也不被读（空前提）；live 值的真实呈现由 RunPanel/RunChainCard 套件锁
     renderLaneScene(
       [makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-chain-1', parentStreamSessionId: 's-pm', body: '子 agent 产出' })],
       [makeDispatchTask('T-chain-1', '实现登录页')],
@@ -586,7 +592,8 @@ describe('MessageList 泳道分组', () => {
 
   // ── 终审 C1 修订（UX rev2 bg 裁定）：空 task store → 补行落地 → 呈现转面板 ──
   // store 层已锁 receiveLaneStatus → ipc.task.get 补行 → 行落 store；此处锁
-  // 「tasks 就位 → panelMode 翻转 → 过程行退出对话流」的渲染转移。
+  // 「tasks 就位 → 链行剔除谓词命中（taskId 命中 dispatch 簿记行）→ 过程行
+  // 退出对话流」的渲染转移（panelMode 谓词已随 LaneBlock 退役）。
   it('空 task store（回执行顶层兼容）→ 补行落地重渲染 → 过程行退出对话流（进面板）', () => {
     const messages = [
       makeMsg({ id: 'u1', sender: 'owner', body: '帮我委派实现登录页' }),

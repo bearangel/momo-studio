@@ -99,7 +99,6 @@ import {
   sendTaskReplyEvent,
   type InternalEventMsg,
 } from '../../src/main/agent/internal-event';
-import { TASK_REPLY_EVENT_TYPE } from '../../src/main/agent/dispatch';
 import * as dispatchWaitMod from '../../src/main/agent/dispatch-wait';
 import { __clearLaneForTest } from '../../src/main/agent/session-lane';
 import { reconcileDispatchTasksAtBoot } from '../../src/main/agent/dispatch-task-ledger';
@@ -127,9 +126,6 @@ const { runTaskChatLoop } = runtimeEntryMod;
 
 /** 周期用户注入合批窗口（router-service INJECT_DEBOUNCE_MS，spec §5.3 决议④） */
 const INJECT_DEBOUNCE_MS = 8_000;
-
-// completedToolResult（completed 派发工具结果文本）已抽共享夹具：
-// tests/agent/completed-tool-result.ts（P4 测试补强②——四份内联定义去重）
 
 // === 夹具 ===
 
