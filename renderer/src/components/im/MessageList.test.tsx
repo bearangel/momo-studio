@@ -3,15 +3,16 @@
 // MessageList v1.4 过滤行为测试：dispatch / task_reply / 含 parent_stream_session_id
 // 的 m.room.message 不应作为顶层独立消息渲染（已嵌套到 PM 气泡的 dispatch chip 内）。
 // 用 vi.mock 把 MessageBubble 替换为暴露 eventType/body 的桩，store 用 selector 透传桩。
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
-import type { ImMessage, LaneStatus, TaskRow } from '../../ipc/types';
+import type { ImMessage, LaneStatus, MessageEventRow, TaskRow } from '../../ipc/types';
 import { useRunPanelStore } from '../../stores/run-panel.store';
 import { useRightDockStore } from '../../stores/right-dock.store';
+import { aggregateEvents } from '../../lib/stream-aggregator';
 
 // vi.hoisted 保证 store 状态在 vi.mock 工厂注册前完成初始化（工厂内只定义函数，
 // 实际 state 访问延迟到 render 期，但 hoisted 可规避 TS「used before declaration」告警）。
-const { sessionState, taskState, laneState } = vi.hoisted(() => ({
+const { sessionState, taskState, laneState, streamState, legacyLockFlags } = vi.hoisted(() => ({
   sessionState: {
     activeSessionId: 'sess-room',
     messagesBySession: new Map<string, ImMessage[]>(),
@@ -25,24 +26,43 @@ const { sessionState, taskState, laneState } = vi.hoisted(() => ({
   // P3 泳道分组依赖：task store（链集合对账）+ lane store（实时状态）
   taskState: { tasks: [] as TaskRow[] },
   laneState: { laneStatusByTask: new Map<string, LaneStatus>() },
+  // 流式贴底 + 流式消息渲染依赖：流表可变（锁 12 迁移用例经 setState 注入历史流）
+  streamState: { streams: new Map<string, unknown>() },
+  // 锁 12 存量会话呈现（P4-R4 迁入）：该用例需真实渲染链（MessageBubble →
+  // AgentStreamBubble → SubAgentEntry / SystemEventCard），其余用例维持
+  // MessageBubble 桩（过滤断言锚在 data-testid="bubble"）——开关按用例放行
+  legacyLockFlags: { useRealBubble: false },
 }));
 
 vi.mock('../../stores/session.store', () => ({
   useSessionStore: (selector: (s: typeof sessionState) => unknown) => selector(sessionState),
 }));
 vi.mock('../../stores/task.store', () => ({
-  useTaskStore: (selector: (s: typeof taskState) => unknown) => selector(taskState),
+  useTaskStore: Object.assign((selector: (s: typeof taskState) => unknown) => selector(taskState), {
+    // 真实 AgentStreamBubble 以 getState 非响应式读取（锁 12 用例经真实
+    // MessageBubble 渲染链触达）
+    getState: () => taskState,
+  }),
 }));
 vi.mock('../../stores/lane.store', () => ({
-  useLaneStore: (selector: (s: typeof laneState) => unknown) => selector(laneState),
+  useLaneStore: Object.assign((selector: (s: typeof laneState) => unknown) => selector(laneState), {
+    getState: () => laneState,
+  }),
 }));
 vi.mock('../../stores/stream.store', () => ({
   // mock 形状对齐真实 zustand store 接口：selector 访问 + subscribe（v2.2 起
-  // MessageList 经 subscribe 做流式贴底，缺该方法会让本组件直接崩溃）
+  // MessageList 经 subscribe 做流式贴底，缺该方法会让本组件直接崩溃）+
+  // getState/setState（真实 AgentStreamBubble 以 getState 读流表；锁 12 用例
+  // 以 setState 注入历史聚合流）
   useStreamStore: Object.assign(
-    (selector: (s: { streams: Map<string, unknown> }) => unknown) =>
-      selector({ streams: new Map() }),
-    { subscribe: () => () => {} },
+    (selector: (s: typeof streamState) => unknown) => selector(streamState),
+    {
+      subscribe: () => () => {},
+      getState: () => streamState,
+      setState: (partial: Partial<typeof streamState>) => {
+        Object.assign(streamState, partial);
+      },
+    },
   ),
 }));
 vi.mock('../../lib/useBotNames', () => ({
@@ -53,21 +73,26 @@ vi.mock('../../lib/useBotNames', () => ({
 // 桩 MessageBubble：渲染 body + data-event-type/data-msg-id，便于断言通过过滤的消息
 // v2.0 A 子系统：改读 m.id / m.body（不再读 eventId / content.body）
 // C3 T3：透传 cycleDelivered（data-cycle-delivered）——送达标记派生断言面
-vi.mock('./MessageBubble', () => ({
-  MessageBubble: ({ message, cycleDelivered }: { message: ImMessage; cycleDelivered?: boolean }) => (
+// 锁 12 迁移（P4-R4）：legacyLockFlags.useRealBubble=true 时透传真实组件——
+// 该用例锁的正是真实渲染链（SubAgentEntry 委派段 / SystemEventCard 回执行）
+vi.mock('./MessageBubble', async () => {
+  const actual = await vi.importActual<typeof import('./MessageBubble')>('./MessageBubble');
+  type BubbleProps = Parameters<typeof actual.MessageBubble>[0];
+  const Stub = (props: BubbleProps) => (
     <div
       data-testid="bubble"
-      data-event-type={message.eventType}
-      data-msg-id={message.id}
-      data-cycle-delivered={cycleDelivered ? '1' : undefined}
+      data-event-type={props.message.eventType}
+      data-msg-id={props.message.id}
+      data-cycle-delivered={props.cycleDelivered ? '1' : undefined}
     >
-      {message.body}
+      {props.message.body}
     </div>
-  ),
-}));
-vi.mock('./AgentStreamBubble', () => ({
-  AgentStreamBubble: () => <div data-testid="stream-bubble" />,
-}));
+  );
+  return {
+    MessageBubble: (props: BubbleProps) =>
+      legacyLockFlags.useRealBubble ? <actual.MessageBubble {...props} /> : <Stub {...props} />,
+  };
+});
 
 import { MessageList } from './MessageList';
 
@@ -105,6 +130,7 @@ beforeEach(() => {
   // 泳道依赖态复位（防跨用例残留：上一用例注入的链任务/实时状态泄漏）
   taskState.tasks = [];
   laneState.laneStatusByTask = new Map();
+  streamState.streams = new Map();
 });
 
 describe('MessageList v1.4 过滤', () => {
@@ -840,5 +866,100 @@ describe('MessageList 周期行渲染（C3）', () => {
     fireEvent.click(screen.getAllByTitle('实现登录页')[0]!);
     // 链级定位：目标链 + cycleNo=null（未分组兜底组——无锚点会话的链归属）
     expect(useRunPanelStore.getState().focus).toMatchObject({ targetTaskId: 'T-chain-1', cycleNo: null });
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// 锁 12 存量会话呈现（§9.5：delegated 段 + 旧系统行）——P4-R4 自
+// AgentStreamBubble.test 迁入：用例本体渲染的是 MessageList（历史会话入口），
+// 归属测试随组件走。用例内容等价迁移；scrollTo patch 走本文件全局 beforeEach。
+describe('MessageList — 锁 12 存量会话呈现（§9.5：delegated 段 + 旧系统行）', () => {
+  // 真实 MessageBubble 渲染链放行（describe 级开关——其余用例维持桩）
+  beforeEach(() => {
+    legacyLockFlags.useRealBubble = true;
+    // ChangesChip 挂载即懒查 journal（本用例 workspaceId=null 不会触发——桩兜底）
+    (globalThis as unknown as { window: { api: unknown } }).window.api = {
+      journal: { list: vi.fn().mockResolvedValue([]) },
+    };
+  });
+
+  afterEach(() => {
+    legacyLockFlags.useRealBubble = false;
+    delete (globalThis as unknown as { window: { api?: unknown } }).window.api;
+  });
+
+  it('含 delegated 段与旧系统行的历史会话（归档：无任务行）渲染不崩溃，旧行原样保留', () => {
+    const sessionId = '!history:server';
+    const oldMsg = makeMsg({
+      id: 'm-hist',
+      sessionId,
+      sender: '@bot:server',
+      body: '旧回合正文',
+      status: 'done',
+      streamSessionId: 'pm-old',
+    });
+    // 旧【dispatch 回执自动送达】过程行（P1 生产格式——SystemEventCard 首行结构化解析）
+    const receiptRow = makeMsg({
+      id: 'm-receipt',
+      sessionId,
+      sender: 'system',
+      taskId: 'T-old',
+      body: '【dispatch 回执自动送达】任务链 T-old（第 2 轮）已完成（工具调用 3 次）。\n登录页断言已补齐。',
+    });
+    // 旧【待验收】里程碑行
+    const acceptRow = makeMsg({
+      id: 'm-accept',
+      sessionId,
+      sender: 'system',
+      taskId: 'T-old',
+      body: '【待验收】任务链 T-old 已提交，等待验收',
+    });
+    sessionState.activeSessionId = sessionId;
+    sessionState.messagesBySession = new Map([[sessionId, [oldMsg, receiptRow, acceptRow]]]);
+
+    // 历史流经真实聚合器重建（生产者→消费者契约，momo-test-rules 铁律 4）：
+    // 旧 bg 委派（dispatch_bg:*）在流终态仍未收割 → delegated（仅历史数据）
+    const events: MessageEventRow[] = [
+      {
+        id: 'e1',
+        messageId: 'm-hist',
+        seq: 1,
+        eventType: 'tool_call_start',
+        payload: {
+          callId: 'b1',
+          toolName: 'dispatch_bg:coder',
+          args: { task: '后台复核登录页断言' },
+          isDispatch: true,
+          subStreamSessionId: 'ss-old',
+          subAgentName: 'coder',
+        },
+        createdAt: 1,
+      },
+      { id: 'e2', messageId: 'm-hist', seq: 2, eventType: 'text_delta', payload: { text: '旧回合正文' }, createdAt: 2 },
+      { id: 'e3', messageId: 'm-hist', seq: 3, eventType: 'final', payload: { status: 'done' }, createdAt: 3 },
+    ];
+    const historical = aggregateEvents(events);
+    expect(historical.dispatches[0]!.status).toBe('delegated');
+    streamState.streams = new Map([
+      ['m-hist', { ...historical, messageId: 'm-hist', startedAt: 1 }],
+    ]);
+
+    // 第一层：历史会话整体渲染不抛错（归档无任务行：反查 miss → 回落段状态）
+    render(<MessageList />);
+
+    // delegated → 「已派出」：Send 图标 + 中性行（§9.2 回落表；label 不进 DOM，
+    // §9.1 行形态五段无状态文字位——按图标 + toneCls 断言）
+    const sendIcon = document.querySelector('svg.lucide-send');
+    expect(sendIcon).not.toBeNull();
+    const entryRow = sendIcon!.closest('button')!;
+    expect(entryRow.className).toContain('bg-surface-3 text-secondary');
+    expect(entryRow.textContent).toContain('coder');
+
+    // 旧系统行原样保留：回执行走既有结构化摘要，【待验收】行按正文前缀呈现
+    expect(screen.getByText('子任务回执 · 已完成 · 第 2 轮 · 工具调用 3 次')).toBeInTheDocument();
+    expect(screen.getByText(/【待验收】任务链 T-old 已提交，等待验收/)).toBeInTheDocument();
+    // 回执行 body 数据面完整（展开可见原文——P3 未改写/未吞并旧系统行）
+    fireEvent.click(screen.getByText('子任务回执 · 已完成 · 第 2 轮 · 工具调用 3 次'));
+    expect(screen.getByText(/【dispatch 回执自动送达】任务链 T-old（第 2 轮）已完成/)).toBeInTheDocument();
   });
 });

@@ -436,10 +436,26 @@ describe('SubAgentEntry — 失败格原因首行占摘要位（§9.2 表一）'
 });
 
 describe('SubAgentEntry — 元信息（§9.1 右侧：进行中/已结束/缺数据不显示）', () => {
+  /**
+   * 精确秒值断言基准时刻：冻结系统时钟（P4 A5 体检——`now - 65_000` 与
+   * `12分 34秒` 依赖「seed 时刻 ≈ 渲染时刻」的亚秒窗口，慢机/并发下秒值
+   * 漂移假红）。冻结后 startedAt 差值恒定（同文件「冻结快照」describe 同款）。
+   */
+  let NOW = Date.now();
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-25T08:00:00Z'));
+    NOW = Date.now();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('进行中：startedAt + live.toolCalls →「X分 Y秒 · 工具 N 次」', () => {
-    const now = Date.now();
     seedChain(
-      makeTask({ id: TASK_ID, status: 'in_progress', startedAt: now - 754_000 }),
+      makeTask({ id: TASK_ID, status: 'in_progress', startedAt: NOW - 754_000 }),
       makeLane({ taskId: TASK_ID, phase: 'active', toolCalls: 5 }),
     );
     render(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
@@ -447,8 +463,7 @@ describe('SubAgentEntry — 元信息（§9.1 右侧：进行中/已结束/缺�
   });
 
   it('进行中：工具次数回落 task.toolCallsUsed（live 缺）', () => {
-    const now = Date.now();
-    seedChain(makeTask({ id: TASK_ID, status: 'in_progress', startedAt: now - 65_000, toolCallsUsed: 2 }));
+    seedChain(makeTask({ id: TASK_ID, status: 'in_progress', startedAt: NOW - 65_000, toolCallsUsed: 2 }));
     render(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
     expect(screen.getByText('1分 05秒 · 工具 2 次')).toBeInTheDocument();
   });
@@ -488,10 +503,9 @@ describe('SubAgentEntry — 元信息（§9.1 右侧：进行中/已结束/缺�
   });
 
   it('P3-R11：工具次数仅「执行中」（accent）显示——排队/等待答复/暂停/等待裁决只给耗时', () => {
-    const now = Date.now();
     // 排队（assigned）：有 live 工具计数也不显示
     seedChain(
-      makeTask({ id: TASK_ID, status: 'assigned', startedAt: now - 65_000 }),
+      makeTask({ id: TASK_ID, status: 'assigned', startedAt: NOW - 65_000 }),
       makeLane({ taskId: TASK_ID, phase: 'queued', toolCalls: 2 }),
     );
     const { rerender } = render(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
@@ -499,25 +513,25 @@ describe('SubAgentEntry — 元信息（§9.1 右侧：进行中/已结束/缺�
     expect(screen.queryByText(/工具 \d+ 次/)).not.toBeInTheDocument();
     // 等待答复（waiting_human）
     seedChain(
-      makeTask({ id: TASK_ID, status: 'waiting_human', startedAt: now - 65_000 }),
+      makeTask({ id: TASK_ID, status: 'waiting_human', startedAt: NOW - 65_000 }),
       makeLane({ taskId: TASK_ID, phase: 'waiting_human', toolCalls: 7 }),
     );
     rerender(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
     expect(screen.getByText('1分 05秒')).toBeInTheDocument();
     expect(screen.queryByText(/工具 \d+ 次/)).not.toBeInTheDocument();
     // 等待裁决（submitted → waiting_leader）
-    seedChain(makeTask({ id: TASK_ID, status: 'submitted', startedAt: now - 65_000 }));
+    seedChain(makeTask({ id: TASK_ID, status: 'submitted', startedAt: NOW - 65_000 }));
     rerender(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
     expect(screen.getByText('1分 05秒')).toBeInTheDocument();
     expect(screen.queryByText(/工具 \d+ 次/)).not.toBeInTheDocument();
     // 暂停（paused → standby）
-    seedChain(makeTask({ id: TASK_ID, status: 'paused', startedAt: now - 65_000 }));
+    seedChain(makeTask({ id: TASK_ID, status: 'paused', startedAt: NOW - 65_000 }));
     rerender(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
     expect(screen.getByText('1分 05秒')).toBeInTheDocument();
     expect(screen.queryByText(/工具 \d+ 次/)).not.toBeInTheDocument();
     // 对照：执行中（accent）——工具次数照常显示
     seedChain(
-      makeTask({ id: TASK_ID, status: 'in_progress', startedAt: now - 65_000 }),
+      makeTask({ id: TASK_ID, status: 'in_progress', startedAt: NOW - 65_000 }),
       makeLane({ taskId: TASK_ID, phase: 'active', toolCalls: 5 }),
     );
     rerender(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);

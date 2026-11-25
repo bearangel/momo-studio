@@ -108,6 +108,9 @@ describe('BudgetRenewalCard 三动作', () => {
       expect(screen.getByText(/已停止/)).toBeDefined();
     });
     expect(stopAllMock).toHaveBeenCalledTimes(2);
+    // 旧 error 已随重试清除：终态卡不在场（若实现保留 error 状态渲染，
+    // 「已停止」与旧错误文案并存即误导）
+    expect(screen.queryByText(/急停超时/)).not.toBeInTheDocument();
   });
 
   it('发送失败：错误可见且按钮可重试', async () => {

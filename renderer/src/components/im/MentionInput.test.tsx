@@ -2670,6 +2670,9 @@ describe('MentionInput 停止按钮（会话级急停唯一入口）', () => {
       streamState.streams = new Map([['m1', { status: 'aborted' }]]);
       rerender(<MentionInput />);
       expect(screen.queryByRole('button', { name: '停止' })).not.toBeInTheDocument();
+      // 句柄面锁：归零复位路径必须已 clearTimeout——定时器计数归零（行为面
+      // 断言「推进 10s 不误翻转」只覆盖症状；实现若漏 clear（悬挂句柄）此锁先红）
+      expect(vi.getTimerCount()).toBe(0);
 
       // 再次运行 → 按钮回到默认态（非停止中、可点击——复位语义）
       streamState.streams = new Map([['m1', { status: 'streaming' }]]);
@@ -2698,8 +2701,11 @@ describe('MentionInput 停止按钮（会话级急停唯一入口）', () => {
     await waitFor(() =>
       expect(alertSpy).toHaveBeenCalledWith(expect.stringMatching(/停止失败[：:]会话不存在/)),
     );
-    // 失败后按钮仍在场（运行态未归零），等待 5s 兜底或归零复位
-    expect(screen.getByRole('button', { name: '停止' })).toBeInTheDocument();
+    // 失败后按钮仍在场（运行态未归零）且保持停止中禁用——直到 5s 兜底或归零
+    // 复位；若实现把失败当终态提前解除禁用，用户会误点出重复 stopAll
+    const failedBtn = screen.getByRole('button', { name: '停止' });
+    expect(failedBtn).toBeInTheDocument();
+    expect(failedBtn).toBeDisabled();
     alertSpy.mockRestore();
   });
 });

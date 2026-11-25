@@ -19,12 +19,10 @@ import type {
   ImMessage,
   JournalEntryView,
   LaneStatus,
-  MessageEventRow,
   TaskRow,
   WorkspaceAgentMember,
 } from '../../ipc/types';
 import type { AggregatedDispatch } from '../../lib/stream-aggregator';
-import { aggregateEvents } from '../../lib/stream-aggregator';
 import { useStreamStore } from '../../stores/stream.store';
 import { useSessionStore } from '../../stores/session.store';
 import { useTaskStore } from '../../stores/task.store';
@@ -32,7 +30,6 @@ import { useLaneStore } from '../../stores/lane.store';
 import { useAgentStore } from '../../stores/agent.store';
 import { useRunPanelStore } from '../../stores/run-panel.store';
 import { AgentStreamBubble } from './AgentStreamBubble';
-import { MessageList } from './MessageList';
 
 const journalListMock = vi.fn().mockResolvedValue([]);
 
@@ -1484,106 +1481,6 @@ describe('AgentStreamBubble — 气泡断开衔接（§9.1 衔接段：rolled �
     expect(screen.queryByText(/继续等待/)).not.toBeInTheDocument();
     expect(screen.queryByText('已收到你的补充，回应见下方')).not.toBeInTheDocument();
     expect(screen.getByText('普通正文')).toBeInTheDocument();
-  });
-});
-
-describe('AgentStreamBubble — 锁 12 存量会话呈现（§9.5：delegated 段 + 旧系统行）', () => {
-  // MessageList 的滚动 effect 依赖 Element.scrollTo（jsdom 未实现）
-  const origScrollTo = window.HTMLElement.prototype.scrollTo;
-
-  beforeEach(() => {
-    useStreamStore.setState({ streams: new Map() });
-    useSessionStore.setState({ activeSessionId: null, messagesBySession: new Map() });
-    useTaskStore.setState({ tasks: [] });
-    useLaneStore.setState({ laneStatusByTask: new Map() });
-    useAgentStore.setState({ members: [] });
-    window.HTMLElement.prototype.scrollTo = () => {};
-  });
-
-  afterEach(() => {
-    window.HTMLElement.prototype.scrollTo = origScrollTo;
-    useStreamStore.setState({ streams: new Map() });
-    useSessionStore.setState({ activeSessionId: null, messagesBySession: new Map() });
-    useTaskStore.setState({ tasks: [] });
-    useLaneStore.setState({ laneStatusByTask: new Map() });
-    useAgentStore.setState({ members: [] });
-  });
-
-  it('含 delegated 段与旧系统行的历史会话（归档：无任务行）渲染不崩溃，旧行原样保留', () => {
-    const sessionId = '!history:server';
-    const oldMsg = makeMessage({
-      id: 'm-hist',
-      sessionId,
-      sender: '@bot:server',
-      body: '旧回合正文',
-      status: 'done',
-      streamSessionId: 'pm-old',
-    });
-    // 旧【dispatch 回执自动送达】过程行（P1 生产格式——SystemEventCard 首行结构化解析）
-    const receiptRow = makeMessage({
-      id: 'm-receipt',
-      sessionId,
-      sender: 'system',
-      taskId: 'T-old',
-      body: '【dispatch 回执自动送达】任务链 T-old（第 2 轮）已完成（工具调用 3 次）。\n登录页断言已补齐。',
-    });
-    // 旧【待验收】里程碑行
-    const acceptRow = makeMessage({
-      id: 'm-accept',
-      sessionId,
-      sender: 'system',
-      taskId: 'T-old',
-      body: '【待验收】任务链 T-old 已提交，等待验收',
-    });
-    useSessionStore.setState({
-      activeSessionId: sessionId,
-      messagesBySession: new Map([[sessionId, [oldMsg, receiptRow, acceptRow]]]),
-    });
-
-    // 历史流经真实聚合器重建（生产者→消费者契约，momo-test-rules 铁律 4）：
-    // 旧 bg 委派（dispatch_bg:*）在流终态仍未收割 → delegated（仅历史数据）
-    const events: MessageEventRow[] = [
-      {
-        id: 'e1',
-        messageId: 'm-hist',
-        seq: 1,
-        eventType: 'tool_call_start',
-        payload: {
-          callId: 'b1',
-          toolName: 'dispatch_bg:coder',
-          args: { task: '后台复核登录页断言' },
-          isDispatch: true,
-          subStreamSessionId: 'ss-old',
-          subAgentName: 'coder',
-        },
-        createdAt: 1,
-      },
-      { id: 'e2', messageId: 'm-hist', seq: 2, eventType: 'text_delta', payload: { text: '旧回合正文' }, createdAt: 2 },
-      { id: 'e3', messageId: 'm-hist', seq: 3, eventType: 'final', payload: { status: 'done' }, createdAt: 3 },
-    ];
-    const historical = aggregateEvents(events);
-    expect(historical.dispatches[0]!.status).toBe('delegated');
-    useStreamStore.setState({
-      streams: new Map([['m-hist', { ...historical, messageId: 'm-hist', startedAt: 1 }]]),
-    });
-
-    // 第一层：历史会话整体渲染不抛错（归档无任务行：反查 miss → 回落段状态）
-    render(<MessageList />);
-
-    // delegated → 「已派出」：Send 图标 + 中性行（§9.2 回落表；label 不进 DOM，
-    // §9.1 行形态五段无状态文字位——按图标 + toneCls 断言）
-    const sendIcon = document.querySelector('svg.lucide-send');
-    expect(sendIcon).not.toBeNull();
-    const entryRow = sendIcon!.closest('button')!;
-    expect(entryRow.className).toContain('bg-surface-3 text-secondary');
-    expect(entryRow.textContent).toContain('coder');
-
-    // 旧系统行原样保留：回执行走既有结构化摘要，【待验收】行按正文前缀呈现
-    expect(screen.getByText('子任务回执 · 已完成 · 第 2 轮 · 工具调用 3 次')).toBeInTheDocument();
-    expect(screen.getByText(/【待验收】任务链 T-old 已提交，等待验收/)).toBeInTheDocument();
-    // 回执行 body 数据面完整（展开可见原文——P3 未改写/未吞并旧系统行）
-    fireEvent.click(screen.getByText('子任务回执 · 已完成 · 第 2 轮 · 工具调用 3 次'));
-    expect(screen.getByText(/【dispatch 回执自动送达】任务链 T-old（第 2 轮）已完成/)).toBeInTheDocument();
   });
 });
 

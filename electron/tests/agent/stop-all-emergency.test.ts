@@ -338,10 +338,29 @@ describe('stopAll 完整急停（六步执行序，spec §8.2 / 锁 7）', () =>
       const routeChatCalls = routeChatSpy.mock.calls.length;
 
       // ── 急停（六步） ──
+      // ②→③ 时序探针：在 sub runner 的 abortTasksBySession 观察点记录 registry
+      // 链状态——链取消（②）必须先于流中止（③）。断言放在 stopAll 返回之后：
+      // 探针内直接断言会被 ③ 的 fail-soft catch 吞掉（假绿）
+      const originalAbort = subRunner.abortTasksBySession.bind(subRunner);
+      const abortObservations: Array<{ tStopA: string; tStopB: string }> = [];
+      const abortSpy = vi
+        .spyOn(subRunner, 'abortTasksBySession')
+        .mockImplementation((sessionId: string, exemptStreamIds?: Set<string>) => {
+          abortObservations.push({
+            tStopA: dispatchRegistry.get('T-stop-a')?.status ?? '<missing>',
+            tStopB: dispatchRegistry.get('T-stop-b')?.status ?? '<missing>',
+          });
+          return originalAbort(sessionId, exemptStreamIds);
+        });
       const r = svc.stopAll(sessChatId);
+      abortSpy.mockRestore();
 
       // 返回形状不变：{ stoppedStreams, cancelledChains }（两 runner 各自命中）
       expect(r).toEqual({ stoppedStreams: 2, cancelledChains: 2 });
+
+      // ②→③ 时序锁：③ 观察点上两条链已 cancelled（若六步被重排成 ③ 先于 ②，
+      // 观察点记录的是取消前状态——本断言红）
+      expect(abortObservations).toEqual([{ tStopA: 'cancelled', tStopB: 'cancelled' }]);
 
       // ③ 5s 强杀兜底：到期合成 end(interrupted) 落库 aborted + finalize 强制回收
       //    （先于 8s 注入窗口断言——两条时间轴各自锁定）
