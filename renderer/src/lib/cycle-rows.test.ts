@@ -146,3 +146,74 @@ describe('hasCycleAnchors / hasOpenCycle（C3 T3 输入区周期语义判定）'
     expect(hasCycleAnchors([makeMsg({ id: 'bad', eventType: 'cycle_anchor', body: '{oops' })])).toBe(false);
   });
 });
+
+describe('parseCycleSummaryBody interrupted 第四值（P2 停止切片 Task 2）', () => {
+  it('interrupted verdict 解析通过（四值枚举——electron 产端第四值的 renderer 读侧半边）', () => {
+    const body = parseCycleSummaryBody(
+      JSON.stringify({
+        cycleNo: 5,
+        variant: 'user_ended',
+        verdicts: [
+          { taskId: 'T-a', outcome: 'accepted', note: '验收通过' },
+          { taskId: 'T-i', outcome: 'interrupted', note: '已中断（用户停止）' },
+        ],
+        conclusion: '周期 #5 由用户停止——2 条链：1 验收 / 0 驳回 / 0 升级人工 / 1 已中断。',
+      }),
+    )!;
+    expect(body.cycleNo).toBe(5);
+    expect(body.verdicts.map((v) => v.outcome)).toEqual(['accepted', 'interrupted']);
+    expect(body.verdicts[1]!.note).toBe('已中断（用户停止）');
+  });
+
+  it('旧三值卡照旧解析（历史会话零迁移——三值混合 + 旧「由用户结束」conclusion 原文）', () => {
+    const legacy = parseCycleSummaryBody(
+      JSON.stringify({
+        cycleNo: 1,
+        variant: 'user_ended',
+        verdicts: [
+          { taskId: 'T-a', outcome: 'accepted', note: '验收通过' },
+          { taskId: 'T-b', outcome: 'rejected', note: '任务已取消' },
+          { taskId: 'T-c', outcome: 'escalated', note: '升级人工' },
+        ],
+        conclusion: '周期 #1 由用户结束——3 条链：1 验收 / 1 驳回 / 1 升级人工，未决链已升级人工。',
+      }),
+    )!;
+    expect(legacy.verdicts.map((v) => v.outcome)).toEqual(['accepted', 'rejected', 'escalated']);
+    // 旧文案原文渲染（Review Focus 7——新产卡才用新文案，历史卡不被重写）
+    expect(legacy.conclusion).toContain('未决链已升级人工');
+  });
+
+  it('枚举外 outcome 仍整卡 null（宁降级不造假——第四值不放宽校验）', () => {
+    const bad = JSON.stringify({
+      cycleNo: 1,
+      variant: 'user_ended',
+      verdicts: [{ taskId: 'T-a', outcome: 'stopped', note: 'x' }],
+      conclusion: 'c',
+    });
+    expect(parseCycleSummaryBody(bad)).toBeNull();
+  });
+
+  it('buildCycleIndex：interrupted 汇总卡照常入索引配对（RunPanel 历史组渲染的数据源）', () => {
+    const msgs = [
+      makeMsg({
+        id: 'an-1',
+        eventType: 'cycle_anchor',
+        body: JSON.stringify({ cycleNo: 1, taskIds: ['T-i'], status: 'closed' }),
+      }),
+      makeMsg({
+        id: 'sm-1',
+        eventType: 'cycle_summary',
+        body: JSON.stringify({
+          cycleNo: 1,
+          variant: 'user_ended',
+          verdicts: [{ taskId: 'T-i', outcome: 'interrupted', note: '已中断（用户停止）' }],
+          conclusion: '周期 #1 由用户停止——1 条链：0 验收 / 0 驳回 / 0 升级人工 / 1 已中断。',
+        }),
+      }),
+    ];
+    const index = buildCycleIndex(msgs);
+    expect(index.get(1)?.anchor?.id).toBe('an-1');
+    expect(index.get(1)?.summaryBody?.verdicts[0]?.outcome).toBe('interrupted');
+    expect(index.get(1)?.summaryBody?.conclusion).toContain('由用户停止');
+  });
+});

@@ -3,7 +3,8 @@
 // 对话周期模型 C2 Task 4：汇总卡（数据层）+ 问题包锚点引用 回归锁
 //（spec §6 汇总卡生成 / §8.4 问题包 + T3 评审两加固）。六向覆盖：
 //   ① 正常闭合 → normal 卡（verdicts 与 lifecycle accept 记录一致）
-//   ② endCycle('user') → user_ended 变体 + 未决链 escalated
+//   ② endCycle('user') → user_ended 变体 + 未收口链一律 interrupted（P2 停止
+//      语义改写——旧「未决链升级人工」收口退役；零登记 / 零问题包引用）
 //   ③ 硬超时 → timeout 变体（fake 时钟走真看门狗）
 //   ④ 问题包卡带锚点引用（request_human 周期语境——payload.cycleRef +
 //      contextNote 前缀「周期 #N 收尾」；非周期会话零变化）
@@ -16,6 +17,9 @@
 //   ⑧ 汇总卡实时推送（验收 P0 回归锁——cycle-state 锚点行同款断链补齐）：
 //      产卡即推送全行（载荷含 verdicts JSON）；幂等 exists no-op 零推送；
 //      推送抛错不外溢（fire-safe）
+//   ⑨ P2 停止切片 Task 2：userStop 判定序七分支（P2-R2 裁定）+ 读侧第四值
+//      interrupted（electron 产 / renderer 读契约的产端半边）+ conclusion
+//      四段计数与 user_ended 文案钉死值
 //
 // 夹具保真度（momo-test-rules）：真实 SQLite + 真实 repo + 真实 RouterService /
 // 内部事件桥 / routeDispatch / routeTaskReply / routeCycleGuardQuery / endCycle；
@@ -58,7 +62,8 @@ vi.mock('../../src/main/agent/llm-provider', () => ({
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { insertMessage, type MessageRow } from '../../src/main/storage/messages/repo';
-import { getTask } from '../../src/main/storage/tasks/repo';
+import { getTask, insertTask, type TaskStatus } from '../../src/main/storage/tasks/repo';
+import { insertRun, updateRun } from '../../src/main/storage/tasks/runs-repo';
 import { acceptTask } from '../../src/main/task/lifecycle-runs';
 import {
   RouterService,
@@ -74,11 +79,13 @@ import { setBridgeRouter, handleChildMessage } from '../../src/main/agent/intern
 import {
   isChainEscalated,
   listCycleEscalations,
+  registerCycleEscalation,
   __resetCycleGuardForTest,
 } from '../../src/main/agent/cycle-guard';
 import { hasOpenCycle, insertCycleAnchor } from '../../src/main/agent/cycle-state';
 import {
   insertCycleSummary,
+  buildCycleVerdicts,
   getCycleSummary,
   type CycleVerdict,
 } from '../../src/main/agent/cycle-summary';
@@ -335,7 +342,7 @@ describe('①②③⑤ 汇总卡（数据层）', () => {
     expect(cycleSummaryRowCount()).toBe(1);
   });
 
-  it('② endCycle(user) → user_ended 变体 + 未决链 escalated（在途链与已提交未验收链都收口升级）', async () => {
+  it('② endCycle(user) → user_ended 变体 + 未收口链一律 interrupted（P2 停止语义：零升级登记、零问题包引用）', async () => {
     const pm = mkPmRunner();
     const svc = mkSvc(pm);
     seedChain('T-u-fly', 'ss-u-fly');
@@ -347,21 +354,26 @@ describe('①②③⑤ 汇总卡（数据层）', () => {
     const out = svc.endCycle(sessChatId, 'user');
     expect(out.status).toBe('closed');
 
-    // 未决链（在途 + submitted 未验收）全部登记问题包 → 周期视角合法终态
-    expect(isChainEscalated('T-u-fly')).toBe(true);
-    expect(isChainEscalated('T-u-sub')).toBe(true);
-    expect(listCycleEscalations(sessChatId, 1)).toHaveLength(2);
+    // P2 停止语义：零问题包登记（旧「user/timeout 未决链升级人工」收口对 user 退役
+    // ——停止不升级，未收口链改由 verdict interrupted 呈现）
+    expect(isChainEscalated('T-u-fly')).toBe(false);
+    expect(isChainEscalated('T-u-sub')).toBe(false);
+    expect(listCycleEscalations(sessChatId, 1)).toHaveLength(0);
 
     const summary = getCycleSummary(sessChatId, 1);
     expect(summary).not.toBeNull();
     expect(summary!.variant).toBe('user_ended');
     const byTask = new Map(summary!.verdicts.map((v) => [v.taskId, v.outcome]));
-    expect(byTask.get('T-u-fly')).toBe('escalated');
-    expect(byTask.get('T-u-sub')).toBe('escalated');
-    // 有升级链 → 问题包引用 = 锚点行 rowid（与问题卡 payload.cycleRef 同键）
+    // 在途链（abort 收口 cancelled）与已提交未验收链（submitted）都是「未收口」→ interrupted
+    expect(byTask.get('T-u-fly')).toBe('interrupted');
+    expect(byTask.get('T-u-sub')).toBe('interrupted');
+    // 零升级 → 不带问题包引用（questionBundleRef 行为保持现状：有升级才置位）
+    expect(summary!.questionBundleRef).toBeUndefined();
     expect(hasOpenCycle(sessChatId).open).toBe(false);
-    expect(typeof summary!.questionBundleRef).toBe('number');
-    expect(anchorRowIdOf(sessChatId, 1)).toBe(summary!.questionBundleRef);
+    // 文案钉死值：「由用户停止」+ stat 四段计数（含已中断）——删旧「未决链已升级人工」尾注
+    expect(summary!.conclusion).toBe(
+      '周期 #1 由用户停止——2 条链：0 验收 / 0 驳回 / 0 升级人工 / 2 已中断。',
+    );
   });
 
   it('③ 硬超时 → timeout 变体（fake 时钟走真看门狗：routeDispatch 武装 → 到点 endCycle(timeout)）', async () => {
@@ -678,5 +690,159 @@ describe('⑧ 汇总卡实时推送（验收 P0 回归锁）', () => {
     });
     expect(() => insertCycleSummary(sessChatId, 1, [], 'normal')).not.toThrow();
     expect(getCycleSummary(sessChatId, 1)).not.toBeNull();
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// ⑨ P2 停止切片 Task 2：userStop 判定序七分支（P2-R2）+ 读侧第四值
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('⑨ userStop 判定序（P2 停止切片）', () => {
+  beforeEach(() => {
+    // ⑧c 留下的抛错实现会经文件顺序渗入本组（push 失败会把产卡翻成 failed）——
+    // 复位为纯记录用，隔离组的推送面
+    pushSessionMessageMock.mockReset();
+  });
+
+  /**
+   * 数据层夹具：锚点直接落库 + 任务行直接 insertTask——buildCycleVerdicts 的
+   * 输入面就是锚点链集 + 任务行 + escalationRegistry 三源，无需走派发全链
+   * （全链语义由 ② / cycle-lifecycle ⑤ 各自锁）。origin='dispatch' 对齐派发
+   * 簿记行形态（buildCycleVerdicts 不读该列，如实对齐生产形态而已）。
+   */
+  function seedVerdictTask(taskId: string, status: TaskStatus, errorMessage?: string): void {
+    insertTask({
+      id: taskId,
+      workspaceId: 'ws',
+      title: `链 ${taskId}`,
+      creatorUserId: '@o',
+      status,
+      sourceSessionId: sessChatId,
+      origin: 'dispatch',
+      ...(errorMessage !== undefined ? { errorMessage } : {}),
+    });
+  }
+
+  it('⑨a 前三桶保留：completed→accepted；failed→rejected（errorMessage 入 note）；assigned→rejected 打回（末次 rejected run 的 rejectReason 入 note）', () => {
+    insertCycleAnchor(sessChatId, ['T-s-done', 'T-s-fail', 'T-s-asg']);
+    seedVerdictTask('T-s-done', 'completed');
+    seedVerdictTask('T-s-fail', 'failed', '提供方限流');
+    seedVerdictTask('T-s-asg', 'assigned');
+    // 打回链配末次 rejected run（assigned 分支 note 的数据源）
+    const run = insertRun({ taskId: 'T-s-asg', status: 'rejected', trigger: 'rework' });
+    updateRun(run.id, { rejectReason: '测试未覆盖空输入' });
+
+    expect(buildCycleVerdicts(sessChatId, 1, { userStop: true })).toEqual([
+      { taskId: 'T-s-done', outcome: 'accepted', note: '验收通过' },
+      { taskId: 'T-s-fail', outcome: 'rejected', note: '任务失败：提供方限流' },
+      { taskId: 'T-s-asg', outcome: 'rejected', note: '打回返工：测试未覆盖空输入' },
+    ]);
+  });
+
+  it('⑨b assigned 无 rejected run 记录 → 打回 note 如实标注（错误路径不吞状态——与默认模式同口径）', () => {
+    insertCycleAnchor(sessChatId, ['T-s-asg2']);
+    seedVerdictTask('T-s-asg2', 'assigned');
+    expect(buildCycleVerdicts(sessChatId, 1, { userStop: true })).toEqual([
+      { taskId: 'T-s-asg2', outcome: 'rejected', note: '打回返工（未见打回理由记录）' },
+    ]);
+  });
+
+  it('⑨c 未收口态族（cancelled / paused / waiting_human / submitted / in_progress）一律 interrupted「已中断（用户停止）」', () => {
+    const ids = ['T-s-cancel', 'T-s-pause', 'T-s-wait', 'T-s-sub', 'T-s-run'];
+    const statuses: TaskStatus[] = ['cancelled', 'paused', 'waiting_human', 'submitted', 'in_progress'];
+    insertCycleAnchor(sessChatId, ids);
+    ids.forEach((id, i) => seedVerdictTask(id, statuses[i]!));
+    expect(buildCycleVerdicts(sessChatId, 1, { userStop: true })).toEqual(
+      ids.map((id) => ({ taskId: id, outcome: 'interrupted', note: '已中断（用户停止）' })),
+    );
+  });
+
+  it('⑨d 已登记 escalation 的链 → interrupted（问题已随停止关闭，不再记 escalated）', () => {
+    insertCycleAnchor(sessChatId, ['T-s-esc']);
+    seedVerdictTask('T-s-esc', 'in_progress');
+    registerCycleEscalation('T-s-esc', {
+      sessionId: sessChatId,
+      cycleNo: 1,
+      source: 'leader',
+      note: '队长已代问用户，等待答复',
+    });
+    expect(buildCycleVerdicts(sessChatId, 1, { userStop: true })).toEqual([
+      { taskId: 'T-s-esc', outcome: 'interrupted', note: '已中断（用户停止）' },
+    ]);
+    // 对照：默认模式同夹具 → escalated（登记面照旧消费——两模式差异仅在后四桶）
+    expect(buildCycleVerdicts(sessChatId, 1)).toEqual([
+      { taskId: 'T-s-esc', outcome: 'escalated', note: '队长已代问用户，等待答复' },
+    ]);
+  });
+
+  it('⑨e 无任务行（账本投影缺口）→ interrupted 兜底（不抛、不捏造结论）', () => {
+    insertCycleAnchor(sessChatId, ['T-s-ghost']);
+    expect(buildCycleVerdicts(sessChatId, 1, { userStop: true })).toEqual([
+      { taskId: 'T-s-ghost', outcome: 'interrupted', note: '已中断（用户停止）' },
+    ]);
+  });
+
+  it('⑨f 默认模式对照（同夹具不传 opts）：差异仅在后四桶——cancelled→rejected、未收口残态 / 无任务行→escalated 兜底', () => {
+    insertCycleAnchor(sessChatId, ['T-s-done', 'T-s-fail', 'T-s-cancel', 'T-s-run', 'T-s-ghost']);
+    seedVerdictTask('T-s-done', 'completed');
+    seedVerdictTask('T-s-fail', 'failed', 'x');
+    seedVerdictTask('T-s-cancel', 'cancelled');
+    seedVerdictTask('T-s-run', 'in_progress');
+    const byTask = new Map(
+      buildCycleVerdicts(sessChatId, 1).map((v) => [v.taskId, v.outcome] as const),
+    );
+    expect(byTask.get('T-s-done')).toBe('accepted');
+    expect(byTask.get('T-s-fail')).toBe('rejected');
+    expect(byTask.get('T-s-cancel')).toBe('rejected');
+    expect(byTask.get('T-s-run')).toBe('escalated');
+    expect(byTask.get('T-s-ghost')).toBe('escalated');
+  });
+
+  it('⑨g 可选参回归方向锁：不传 opts 与 {userStop:false} 逐位一致（默认模式零变化）', () => {
+    insertCycleAnchor(sessChatId, ['T-s-done', 'T-s-run', 'T-s-esc', 'T-s-ghost']);
+    seedVerdictTask('T-s-done', 'completed');
+    seedVerdictTask('T-s-run', 'in_progress');
+    seedVerdictTask('T-s-esc', 'in_progress');
+    registerCycleEscalation('T-s-esc', { sessionId: sessChatId, cycleNo: 1, source: 'leader', note: 'n' });
+    expect(buildCycleVerdicts(sessChatId, 1, { userStop: false })).toEqual(
+      buildCycleVerdicts(sessChatId, 1),
+    );
+  });
+
+  it('⑨h getCycleSummary 读侧：接受 interrupted verdict；枚举外值照旧整卡 null（宁降级不造假——⑦b 三值口径对第四值同样成立）', () => {
+    const put = (cycleNo: number, verdicts: unknown): void => {
+      insertMessage({
+        sessionId: sessChatId,
+        sender: 'system',
+        eventType: 'cycle_summary',
+        body: JSON.stringify({ cycleNo, variant: 'user_ended', verdicts, conclusion: 'c' }),
+      });
+    };
+    put(1, [{ taskId: 'T-i', outcome: 'interrupted', note: '已中断（用户停止）' }]);
+    const ok = getCycleSummary(sessChatId, 1);
+    expect(ok).not.toBeNull();
+    expect(ok!.verdicts).toEqual([
+      { taskId: 'T-i', outcome: 'interrupted', note: '已中断（用户停止）' },
+    ]);
+    put(2, [{ taskId: 'T-x', outcome: 'halted', note: 'n' }]);
+    expect(getCycleSummary(sessChatId, 2)).toBeNull();
+  });
+
+  it('⑨i conclusion 文案钉死值：stat 四段计数（含 N 已中断）+ 各变体收束句——user_ended 不再带「未决链已升级人工」尾注', () => {
+    const verdicts: CycleVerdict[] = [
+      { taskId: 'T-c-a', outcome: 'accepted', note: '验收通过' },
+      { taskId: 'T-c-r', outcome: 'rejected', note: '任务失败：x' },
+      { taskId: 'T-c-e', outcome: 'escalated', note: '升级人工' },
+      { taskId: 'T-c-i', outcome: 'interrupted', note: '已中断（用户停止）' },
+    ];
+    insertCycleSummary(sessChatId, 1, verdicts, 'user_ended');
+    insertCycleSummary(sessChatId, 2, verdicts, 'normal');
+    expect(getCycleSummary(sessChatId, 1)!.conclusion).toBe(
+      '周期 #1 由用户停止——4 条链：1 验收 / 1 驳回 / 1 升级人工 / 1 已中断。',
+    );
+    // 其余变体同样吃四段计数（默认模式 0 已中断也如实计数）
+    expect(getCycleSummary(sessChatId, 2)!.conclusion).toBe(
+      '周期 #2 正常收尾——4 条链：1 验收 / 1 驳回 / 1 升级人工 / 1 已中断。',
+    );
   });
 });

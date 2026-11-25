@@ -10,9 +10,13 @@
 //   ② 中途修正（§5.3 决议④修正版）——挂起中用户输入 → 8s 合批 → steer 注入 →
 //      已 settle 链不受扰、挂起链以 injected 回填 → 队长决策轮（上下文含注入）
 //      → 重派修正链（锚点追加）→ 周期继续 → 最终聚合——全程同一回合
-//   ③ 中止（§5.4）——endCycle('user') → 在途链收口（registry/账本 cancelled +
-//      子流 abort 广播）+ 挂起批 cycle_ended 回填 → 部分结果语境聚合 + 锚点
-//      closed + 子进程周期语境清 + 周期闭合后队长按约销毁（非常驻）
+//   ③ 停止（§5.4 → P2 §8 语义改写，2026-11-25 Task 2）——endCycle('user') →
+//      在途链收口（registry/账本 cancelled + 子流 abort 广播）+ **零 steer**
+//     （user = 停止：不注入 cycle_ended——队长挂起等待由 abort 级联回执收敛，
+//      收尾轮上下文无周期结束注入行 / 工具结果非 cycle_ended 标记）+ 汇总卡
+//      user_ended / 未收口链一律 interrupted + 锚点 closed + 子进程周期语境清。
+//      旧「用户结束周期 → 部分结果语境聚合」全链已随 P2 退役（真实停止入口
+//      stopAll 的 abort 层直接中断队长流——Task 3/7 接线）
 //   ④ 恢复（§5.2 / Review Focus ③）——挂起期 kill 队长 → 锚点行在库（周期不丢）
 //      → 重启对账 reconcileDispatchTasksAtBoot（P1 机器）收口未完链 + 已完链
 //      回执在库 → 用户消息唤醒经注入回落派发（车道已随进程消亡——steer 不可达）
@@ -834,7 +838,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'closed' });
   });
 
-  it('③ 中止：endCycle → 在途链收口 + cycle_ended 回填 → 部分结果聚合 + 锚点 closed + 语境清', async () => {
+  it('③ 停止（P2 语义改写）：endCycle(user) → 在途链收口 + 零 steer + interrupted 汇总卡 + 锚点 closed + 语境清', async () => {
     installLlm([
       [
         {
@@ -847,8 +851,9 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
         },
         { type: 'done', finishReason: 'tool_use' },
       ],
+      // 收尾轮（abort 级联回执驱动，非 steer）：拿到 cancelled 系统回执后如实收尾
       [
-        { type: 'text', content: '部分结果阶段汇总：UI 已交付，FE 被中止' },
+        { type: 'text', content: 'FE 链已被用户停止，按不重派指示收尾' },
         { type: 'done', finishReason: 'stop' },
       ],
     ]);
@@ -874,34 +879,56 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     await settleUntil(() => dispatchRegistry.get(chainA)?.status === 'done', '快链 A settle');
     expect(dispatchRegistry.get(chainB)?.status).toBe('in_flight');
 
-    // 用户结束周期：族三件套收口在途链 + cycle_ended 注入 + 锚点 closed
+    // 用户停止周期（P2 §8）：族三件套收口在途链 + 零 steer（队长不进部分聚合轮）
     const out = svc!.endCycle(sessId, 'user');
     expect(out).toEqual({ status: 'closed', cycleNo: 1, abortedChains: [chainB] });
     expect(dispatchRegistry.get(chainB)?.status).toBe('cancelled');
     expect(getTask(chainB)!.status).toBe('cancelled');
     expect(getTask(chainA)!.status).toBe('submitted'); // 已完链不被误伤
 
-    // 队长以部分结果语境聚合：cycle_ended 回填 + 周期结束注入行
-    await settleUntil(() => pmChatCalls.length >= 2, '队长进入部分聚合轮');
-    await settleUntil(
-      () =>
-        childUpstream.some(
-          (c) => c.type === 'end' && c.streamSessionId === 'ss-pm-cyc3' && c.finishReason === 'stop',
-        ),
-      '队长回合 end(stop)',
-    );
-    const aggRound = pmChatCalls[1]!;
-    expect(
-      aggRound.some(
-        (m) => m.role === 'user' && m.content.includes('[用户中途补充]') && m.content.includes('周期结束'),
-      ),
-    ).toBe(true);
-    const toolMsgs = aggRound.filter((m) => m.role === 'tool');
-    expect(toolMsgs.map((m) => m.toolCallId)).toEqual(['c-a', 'c-b']);
-    expect(toolMsgs[0]!.content).toBe(completedToolResult(chainA, '回执:实现UI模块'));
-    expect(JSON.parse(toolMsgs[1]!.content)).toEqual({ status: 'cycle_ended', reason: 'user' });
+    // P2 停止语义核心锁：零 steer——不向队长注入 cycle_ended 聚合标记（传输面
+    // 断言：runner.steer 落 child.send type='steer'，rigs.sent 即观测面）。队长
+    // 的挂起等待此后由链 abort 级联的回执机器收敛（不注入、不合成标记）
+    expect(rigs.pmRigs.flatMap((r) => r.sent).some((m) => m?.type === 'steer')).toBe(false);
 
-    // 慢链子回合被 abort 广播收口（迟到 failed 回执被已取消链幂等忽略）
+    // 队长收尾轮由 abort 级联回执驱动（非 steer）：慢链被 abort → 中断回执经
+    // toPmReceipt 改写为 cancelled 系统回执（「已被用户停止，不要重新派发」）
+    // → 队长等待批回填进收尾轮——上下文无周期结束注入行、工具结果非 cycle_ended
+    await settleUntil(() => pmChatCalls.length >= 2, '队长收尾轮（abort 级联回执驱动）');
+    const finalRound = pmChatCalls[1]!;
+    expect(
+      finalRound.some((m) => m.role === 'user' && m.content.includes('[用户中途补充]')),
+    ).toBe(false);
+    const toolMsgs = finalRound.filter((m) => m.role === 'tool');
+    expect(toolMsgs.map((m) => m.toolCallId)).toEqual(['c-a', 'c-b']);
+    // 快链照常拿真实回执；慢链拿改写后的 cancelled 系统回执（明确不重派指示，
+    // 旧语义在此是 {status:'cycle_ended',reason:'user'} 聚合标记）
+    expect(toolMsgs[0]!.content).toBe(completedToolResult(chainA, '回执:实现UI模块'));
+    expect(toolMsgs[1]!.content).toContain('已被用户停止');
+    expect(toolMsgs[1]!.content).toContain('不要重新派发');
+    expect(toolMsgs[1]!.content).not.toContain('cycle_ended');
+
+    // 汇总卡：user_ended 变体 + 未收口链（submitted 快链 / cancelled 慢链）一律
+    // interrupted + conclusion「由用户停止」+ 零升级登记（问题包零新增——无
+    // questionBundleRef）
+    const summaryRow = systemRows().find((r) => r.eventType === 'cycle_summary');
+    expect(summaryRow).toBeDefined();
+    const summary = JSON.parse(summaryRow!.body) as {
+      variant: string;
+      verdicts: Array<{ taskId: string; outcome: string; note: string }>;
+      conclusion: string;
+      questionBundleRef?: number;
+    };
+    expect(summary.variant).toBe('user_ended');
+    const byTask = new Map(summary.verdicts.map((v) => [v.taskId, v.outcome] as const));
+    expect(byTask.get(chainA)).toBe('interrupted'); // submitted 未验收 = 未收口
+    expect(byTask.get(chainB)).toBe('interrupted'); // abort 收口 cancelled = 未收口
+    expect(summary.conclusion).toContain('由用户停止');
+    expect(summary.conclusion).toContain('2 已中断');
+    expect(summary.questionBundleRef).toBeUndefined();
+
+    // 慢链子回合被 abort 广播收口（chatStream 的 abort race 即放行——中断回执
+    // 被已取消链幂等改写；此后再无 steer 类周期事件）
     const slowRig = rigs.subRigs.find((r) =>
       r.sent.some((m) => m.type === 'task-config' && String((m as { body?: unknown }).body).includes('慢链')),
     );
@@ -918,9 +945,6 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     if (typeof dispatchWaitMod.sessionCycleCtx === 'function') {
       expect(dispatchWaitMod.sessionCycleCtx(sessId)).toBeUndefined();
     }
-
-    // 周期已闭合且无等待工作 → 队长按约销毁（非常驻——§5.2 ② 语义）
-    await settleUntil(() => killCalls(rigs.pmRigs[0]!.child) > 0, '周期闭合后队长销毁');
   });
 
   it('④ 恢复：挂起期 kill 队长 → 锚点在库 → 重启对账收口未完链 → 唤醒经注入回落派发', async () => {

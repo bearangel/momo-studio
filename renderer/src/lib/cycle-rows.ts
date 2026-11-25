@@ -19,8 +19,8 @@ export const CYCLE_SUMMARY_EVENT_TYPE = 'cycle_summary';
 export type CycleAnchorStatus = 'open' | 'closed';
 /** 汇总卡变体（闭合路径四值，对齐 electron CycleSummaryVariant） */
 export type CycleSummaryVariant = 'normal' | 'user_ended' | 'timeout' | 'guard';
-/** 逐链周期终态三值（spec §6.1） */
-export type CycleVerdictOutcome = 'accepted' | 'rejected' | 'escalated';
+/** 逐链周期终态四值（spec §6.1 三态 + P2 停止第四值 interrupted——对齐 electron CycleVerdict.outcome） */
+export type CycleVerdictOutcome = 'accepted' | 'rejected' | 'escalated' | 'interrupted';
 
 export interface CycleVerdict {
   taskId: string;
@@ -45,7 +45,8 @@ export interface CycleSummaryBody {
 
 const ANCHOR_STATUSES: CycleAnchorStatus[] = ['open', 'closed'];
 const SUMMARY_VARIANTS: CycleSummaryVariant[] = ['normal', 'user_ended', 'timeout', 'guard'];
-const VERDICT_OUTCOMES: CycleVerdictOutcome[] = ['accepted', 'rejected', 'escalated'];
+/** 四值枚举（P2 停止切片扩 interrupted；旧三值卡是子集，照旧通过 includes 校验） */
+const VERDICT_OUTCOMES: CycleVerdictOutcome[] = ['accepted', 'rejected', 'escalated', 'interrupted'];
 
 function parseJsonObject(body: string): Record<string, unknown> | null {
   let raw: unknown;
@@ -81,9 +82,10 @@ export function parseCycleAnchorBody(body: string): CycleAnchorBody | null {
 }
 
 /**
- * 解析汇总行 body。verdicts 逐条校验（taskId/note 字符串 + outcome 三值枚举），
- * 部分损坏整卡 null——与 electron 读侧 getCycleSummary 同口径（过滤残条会
- * 从坏数据里捏造「看似合法」的卡，宁降级不造假）。
+ * 解析汇总行 body。verdicts 逐条校验（taskId/note 字符串 + outcome 四值枚举——
+ * P2 停止切片扩 interrupted，历史三值卡是子集照旧解析），部分损坏整卡
+ * null——与 electron 读侧 getCycleSummary 同口径（过滤残条会从坏数据里
+ * 捏造「看似合法」的卡，宁降级不造假）。
  */
 export function parseCycleSummaryBody(body: string): CycleSummaryBody | null {
   const r = parseJsonObject(body);

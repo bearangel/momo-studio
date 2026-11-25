@@ -60,7 +60,9 @@ function variantLabelOf(entry: CycleIndexEntry): string | null {
     case 'normal':
       return '正常收尾';
     case 'user_ended':
-      return '用户结束';
+      // P2 停止切片（预览 D 组钉死值）：「用户结束」→「用户停止」——停止语义
+      // 改写的展示文案统一，新旧 user_ended 卡同用此标签
+      return '用户停止';
     case 'timeout':
       return '超时收尾';
     case 'guard':

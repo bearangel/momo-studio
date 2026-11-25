@@ -2,8 +2,9 @@
 //
 // 对话周期模型 C1 Task 5：周期中止与硬超时回归锁（spec §5.4）。四向覆盖：
 //   ① endCycle 主路径——RouterService 级（在途链 routeAbortDispatch 族收口 +
-//      steer 注入 cycle_ended 标记 + cycle-closed 子进程语境清广播 + 锚点 closed +
-//      硬超时定时器取消）；dispatch-wait 级（真实子进程语义：resolveCycleEnded
+//      零 steer〔P2 停止语义改写——Task 2：user = 停止不注入聚合标记〕+
+//      cycle-closed 子进程语境清广播 + 锚点 closed + 硬超时定时器取消）；
+//      dispatch-wait 级（真实子进程语义：resolveCycleEnded
 //      回填 {status:'cycle_ended',reason} + applyCycleClosed 清 cycleSessions 后
 //      下一次 dispatch 恢复 stage 超时——T2 评审 Important 门禁锁）；runChatLoop 级
 //      （挂起等待以 cycle_ended 回填 → 回合进入聚合，部分结果语境）
@@ -11,6 +12,8 @@
 //   ③ 硬超时——fake 时钟触发同路径（settings 默认 60）；0=关；settings 读写往返
 //   ④ boot 孤儿锚点收口——超时已过且无在途链 → closed + warn；未超时 / 在途链 /
 //      0=关 → 保持 open；RouterService.start() 接线
+//   ⑤ P2 停止切片 Task 2——endCycle('user') 停止语义锁：零问题包登记（spy +
+//      行为）、零 steer、verdicts 全 interrupted、user_ended 汇总卡「由用户停止」
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 repo + 真实 routeDispatch /
 // routeEvent / dispatchRegistry / dispatch-wait；mock 只落在进程边界（process.send /
@@ -36,6 +39,33 @@ vi.mock('../../src/main/agent/llm-provider', () => ({
   createLLMProvider: vi.fn(),
 }));
 
+// P2 Task 2 行为 spy：registerCycleEscalations / registerCycleEscalation 透传记录
+// （登记面状态与生产行为均不变——纯观察者包装，不吞实现不造状态）
+const { cycleGuardSpy } = vi.hoisted(() => ({
+  cycleGuardSpy: {
+    registerCycleEscalations: vi.fn<(...args: unknown[]) => unknown>(),
+    registerCycleEscalation: vi.fn<(...args: unknown[]) => void>(),
+  },
+}));
+vi.mock('../../src/main/agent/cycle-guard', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/agent/cycle-guard')>();
+  return {
+    ...actual,
+    registerCycleEscalations: (
+      ...args: Parameters<typeof actual.registerCycleEscalations>
+    ): string[] => {
+      cycleGuardSpy.registerCycleEscalations(...args);
+      return actual.registerCycleEscalations(...args);
+    },
+    registerCycleEscalation: (
+      ...args: Parameters<typeof actual.registerCycleEscalation>
+    ): void => {
+      cycleGuardSpy.registerCycleEscalation(...args);
+      actual.registerCycleEscalation(...args);
+    },
+  };
+});
+
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { getTask } from '../../src/main/storage/tasks/repo';
@@ -57,6 +87,13 @@ import {
   __resetCycleTimersForTest,
   __cycleHardTimersForTest,
 } from '../../src/main/agent/cycle-lifecycle';
+import { getCycleSummary } from '../../src/main/agent/cycle-summary';
+import {
+  listCycleEscalations,
+  isChainEscalated,
+  __resetCycleGuardForTest,
+} from '../../src/main/agent/cycle-guard';
+import { acceptTask } from '../../src/main/task/lifecycle-runs';
 import { RouterService, type InternalEvent } from '../../src/main/agent/router-service';
 import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
 import {
@@ -291,7 +328,7 @@ describe('①②③ endCycle / 幂等 / 硬超时（RouterService 级）', () =>
     return { svc, pm, sub };
   }
 
-  it('① endCycle(user)：在途链收口 + steer 注入 cycle_ended + cycle-closed 广播 + 锚点 closed + 硬超时定时器取消', async () => {
+  it('① endCycle(user)：在途链收口 + 零 steer（P2 停止语义）+ cycle-closed 广播 + 锚点 closed + 硬超时定时器取消', async () => {
     const { svc, pm, sub } = await setupCycle();
     // routeDispatch 已把两条链追加进锚点 + 按默认 60min 武装硬超时
     expect(cycleTaskIds(sessChatId, 1)).toEqual(['T-cyc-a', 'T-cyc-b']);
@@ -309,16 +346,10 @@ describe('①②③ endCycle / 幂等 / 硬超时（RouterService 级）', () =>
     expect(sub.abortStream).toHaveBeenCalledWith('ss-T-cyc-a');
     expect(sub.abortStream).toHaveBeenCalledWith('ss-T-cyc-b');
 
-    // 队长 steer：T3 注入通道真实形状（injectKind='user_note' + cycleEnded reason 第 5 载荷）
-    expect(pm.steer).toHaveBeenCalledTimes(1);
-    const [sStream, sBody, sCtx, sKind, sEnded] = pm.steer.mock.calls[0]! as [
-      string, string, unknown, string, string,
-    ];
-    expect(sStream).toBe('ss-lane-lead');
-    expect(sBody).toContain('周期结束');
-    expect(sCtx).toBeUndefined();
-    expect(sKind).toBe('user_note');
-    expect(sEnded).toBe('user');
+    // P2 停止语义（Task 2）：user = 停止——零 steer 注入（不再要求队长以部分结果
+    // 聚合收尾；停止时队长流由 stopAll 的 abort 层直接中断，接线见 Task 3/7。
+    // timeout 仍照发——③ 即锁）
+    expect(pm.steer).not.toHaveBeenCalled();
 
     // 子进程周期语境清（C1 门禁项）：cycle-closed 通知广播到 runner 面
     expect(pm.notifyCycleClosed).toHaveBeenCalledWith(sessChatId, 1);
@@ -334,7 +365,8 @@ describe('①②③ endCycle / 幂等 / 硬超时（RouterService 级）', () =>
     expect(svc.endCycle(sessChatId, 'user').status).toBe('closed');
     const second = svc.endCycle(sessChatId, 'user');
     expect(second).toEqual({ status: 'no_open_cycle', abortedChains: [] });
-    expect(pm.steer).toHaveBeenCalledTimes(1); // 注入不重发
+    // P2 停止语义：user 本就零注入（「不重发」随语义更新为恒零）；二次调用不引入注入
+    expect(pm.steer).not.toHaveBeenCalled();
     expect(hasOpenCycle(sessChatId).open).toBe(false); // 锚点保持 closed
   });
 
@@ -378,10 +410,115 @@ describe('①②③ endCycle / 幂等 / 硬超时（RouterService 级）', () =>
   it('③-续 超时触发时周期已闭合（用户先行 endCycle）→ 定时器不重复作用', async () => {
     const { svc, pm } = await setupCycle();
     svc.endCycle(sessChatId, 'user');
-    // 定时器已被 endCycle 取消——时钟推进不再触发注入（steer 仍只有 1 次）
+    // 定时器已被 endCycle 取消——时钟推进不再触发注入（user 零注入；若看门狗
+    // 迟发会以 timeout 补一发 steer，此断言同时锁住「不补发」）
     await vi.advanceTimersByTimeAsync(60 * 60_000 + 5_000);
-    expect(pm.steer).toHaveBeenCalledTimes(1);
+    expect(pm.steer).not.toHaveBeenCalled();
     expect(hasOpenCycle(sessChatId).open).toBe(false);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// ⑤ P2 停止切片 Task 2：endCycle('user') = 停止语义（零登记 / 零 steer / interrupted）
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('⑤ endCycle(user) 停止语义（P2 Task 2）', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    __resetCycleGuardForTest();
+    cycleGuardSpy.registerCycleEscalations.mockClear();
+    cycleGuardSpy.registerCycleEscalation.mockClear();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    __resetCycleGuardForTest();
+  });
+
+  /** 队长车道 + 2 条真实注册链（同 ①②③ 的 setupCycle 形状，任务 id 独立隔离） */
+  async function setupStopCycle(): Promise<{
+    svc: RouterService;
+    pm: ReturnType<typeof mkLifecycleRunner>;
+    sub: ReturnType<typeof mkLifecycleRunner>;
+  }> {
+    const { svc, pm, sub } = mkRouter();
+    registerLane(sessChatId, {
+      taskId: null,
+      streamSessionId: 'ss-lane-stop',
+      assignmentId: 'inst-pm',
+    });
+    await seedDispatch(svc, 'T-p2-a', { pmStream: 'ss-lane-stop' });
+    await seedDispatch(svc, 'T-p2-b', { pmStream: 'ss-lane-stop' });
+    return { svc, pm, sub };
+  }
+
+  it('⑤a 停止：零 registerCycleEscalations 调用（spy）+ 零登记（行为）+ 零 steer + verdicts 全 interrupted + user_ended 卡含「由用户停止」', async () => {
+    const { svc, pm, sub } = await setupStopCycle();
+    expect(cycleTaskIds(sessChatId, 1)).toEqual(['T-p2-a', 'T-p2-b']);
+
+    const out = svc.endCycle(sessChatId, 'user');
+    expect(out).toEqual({ status: 'closed', cycleNo: 1, abortedChains: ['T-p2-a', 'T-p2-b'] });
+
+    // 零登记（P2 语义：停止不升级——旧 b0「user/timeout 未决链升级人工」对 user 退役）
+    expect(cycleGuardSpy.registerCycleEscalations).not.toHaveBeenCalled();
+    expect(cycleGuardSpy.registerCycleEscalation).not.toHaveBeenCalled();
+    expect(listCycleEscalations(sessChatId, 1)).toHaveLength(0);
+    expect(isChainEscalated('T-p2-a')).toBe(false);
+
+    // 零 steer：停止不注入聚合标记（队长不进部分结果聚合轮）
+    expect(pm.steer).not.toHaveBeenCalled();
+
+    // 链收口照旧（b 步族三件套不受停止语义影响）
+    expect(dispatchRegistry.get('T-p2-a')?.status).toBe('cancelled');
+    expect(getTask('T-p2-b')?.status).toBe('cancelled');
+    expect(sub.abortStream).toHaveBeenCalledWith('ss-T-p2-a');
+
+    // 汇总卡：user_ended 变体 + 未收口链（abort 收口 cancelled）一律 interrupted
+    // + 文案含「由用户停止」且四段计数含「2 已中断」——删「未决链已升级人工」尾注
+    const summary = getCycleSummary(sessChatId, 1);
+    expect(summary).not.toBeNull();
+    expect(summary!.variant).toBe('user_ended');
+    expect(summary!.verdicts).toEqual([
+      { taskId: 'T-p2-a', outcome: 'interrupted', note: '已中断（用户停止）' },
+      { taskId: 'T-p2-b', outcome: 'interrupted', note: '已中断（用户停止）' },
+    ]);
+    expect(summary!.conclusion).toBe(
+      '周期 #1 由用户停止——2 条链：0 验收 / 0 驳回 / 0 升级人工 / 2 已中断。',
+    );
+    // cycle-closed 广播照旧（d 步）+ 锚点闭合
+    expect(pm.notifyCycleClosed).toHaveBeenCalledWith(sessChatId, 1);
+    expect(hasOpenCycle(sessChatId).open).toBe(false);
+  });
+
+  it('⑤b 已验收链保留原结论：停止前 completed 的链 verdict=accepted（已验收是真实终局，不随停止改写）', async () => {
+    const { svc, pm } = await setupStopCycle();
+    // 链 A 回执 submitted → 验收 completed（真实 lifecycle accept 路径）
+    await svc.routeEvent(
+      mkEvent(
+        TASK_REPLY_EVENT_TYPE,
+        { task_id: 'T-p2-a', status: 'completed', body: '回执:A', reply_to: 'inst-pm' },
+        'agent-inst-sub1',
+      ),
+      'owner',
+      null,
+      'inst-sub1',
+    );
+    await vi.advanceTimersByTimeAsync(20);
+    expect(getTask('T-p2-a')?.status).toBe('submitted');
+    await acceptTask('T-p2-a');
+    expect(getTask('T-p2-a')?.status).toBe('completed');
+
+    const out = svc.endCycle(sessChatId, 'user');
+    expect(out).toEqual({ status: 'closed', cycleNo: 1, abortedChains: ['T-p2-b'] });
+
+    // 已验收链保留 accepted；在途链 interrupted——零登记零 steer 照旧
+    const summary = getCycleSummary(sessChatId, 1);
+    expect(summary).not.toBeNull();
+    const byTask = new Map(summary!.verdicts.map((v) => [v.taskId, v.outcome] as const));
+    expect(byTask.get('T-p2-a')).toBe('accepted');
+    expect(byTask.get('T-p2-b')).toBe('interrupted');
+    expect(cycleGuardSpy.registerCycleEscalations).not.toHaveBeenCalled();
+    expect(cycleGuardSpy.registerCycleEscalation).not.toHaveBeenCalled();
+    expect(pm.steer).not.toHaveBeenCalled();
   });
 });
 

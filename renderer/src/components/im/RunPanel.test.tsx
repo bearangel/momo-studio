@@ -486,3 +486,38 @@ describe('RunPanel 未分组兜底组', () => {
     }
   });
 });
+
+// ── P2 停止切片 Task 2：user_ended 变体标签（预览 D 组钉死值）──────────────
+describe('RunPanel 汇总变体标签（P2 停止切片 Task 2）', () => {
+  it('user_ended 历史组标签「用户停止」（旧「用户结束」退役）；interrupted verdict 卡照常配对渲染', () => {
+    setCollabSession([
+      anchorMsg('an-1', 1, ['T-h1'], 'closed'),
+      makeMsg({
+        id: 'sm-stop',
+        eventType: 'cycle_summary',
+        body: JSON.stringify({
+          cycleNo: 1,
+          variant: 'user_ended',
+          verdicts: [{ taskId: 'T-h1', outcome: 'interrupted', note: '已中断（用户停止）' }],
+          conclusion: '周期 #1 由用户停止——1 条链：0 验收 / 0 驳回 / 0 升级人工 / 1 已中断。',
+        }),
+      }),
+    ]);
+    taskState.tasks = [makeTask('T-h1', 'cancelled', '被停链')];
+    render(<RunPanel />);
+    const hist = screen.getByTestId('run-cycle-1');
+    expect(hist.textContent).toContain('周期 #1');
+    expect(hist.textContent).toContain('用户停止');
+    expect(hist.textContent).not.toContain('用户结束');
+  });
+
+  it('normal 变体标签不受影响（「正常收尾」照旧——文案统一只动 user_ended）', () => {
+    setCollabSession([
+      anchorMsg('an-1', 1, ['T-h1'], 'closed'),
+      summaryMsg('sm-1', 1),
+    ]);
+    taskState.tasks = [makeTask('T-h1', 'completed', '历史链')];
+    render(<RunPanel />);
+    expect(screen.getByTestId('run-cycle-1').textContent).toContain('正常收尾');
+  });
+});
