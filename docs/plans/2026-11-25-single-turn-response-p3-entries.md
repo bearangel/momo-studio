@@ -61,11 +61,14 @@
 // sub-agent-entry.ts
 export type EntryState =
   | { kind: 'chain'; phase: LanePhase; taskStatus: TaskStatus }
-  | { kind: 'fallback'; status: DispatchStatus };
+  | { kind: 'fallback'; status: AggregatedDispatch['status'] };
 export function deriveEntryState(
-  task: TaskRow | undefined, live: LaneStatus | undefined, fallbackStatus: DispatchStatus,
+  task: TaskRow | undefined, live: LaneStatus | undefined, fallbackStatus: AggregatedDispatch['status'],
 ): EntryState;
 // chain 优先：task 行 + live 经 deriveLanePhase；task 与 live 双缺 → fallback
+// P3-R9：fallback 状态类型 = AggregatedDispatch['status']（七值含 'timeout'，
+// stream-aggregator L26-43 现成）——DispatchStatus 六值不含 timeout 且属退役链，
+// 不引入该依赖；timeout 直接映射「超时」（spec §9.2 回落表）。
 export type EntryTone = 'neutral' | 'accent' | 'warning' | 'violet' | 'success' | 'error';
 export type EntryIcon = 'clock' | 'loader' | 'hourglass' | 'circle-check' | 'pause-circle' | 'circle-slash' | 'circle-x' | 'send';
 export interface EntryVisual { icon: EntryIcon; label: string; tone: EntryTone }
@@ -168,6 +171,7 @@ export function buildChainCycleNoMap(cycleIndex: CycleIndex): Map<string, number
 | P3-R6 | 执行中 accent 行底取 `BADGE_TONE_CLASSES.accent` 同对 token；violet 取 DispatchChip 既有对——零新造色 | §9.2「同源不新造色」 |
 | P3-R7 | 计数口径：在途 = chain 模式非 terminal / fallback 模式 executing\|queued | §9.1 末条 |
 | P3-R8 | 气泡内单链停止 e2e 改走「在途任务」面板（InFlightPanel cancelChain——§8.4 唯一保留面） | §17 决定点 8 |
+| P3-R9 | EntryState fallback 状态类型 = `AggregatedDispatch['status']`（七值含 'timeout'）；`DispatchStatus` 与 `mapDispatchStatus`（timeout→failed 归并）随 DispatchChip 退役不复活；`DISPATCH_LABEL`/`DISPATCH_TONE` 随 dispatchStatusStyle 一并删 | spec §9.2 回落表 + Task 1 评审 Important（DispatchStatus 六值无 timeout，矩阵行 7 消费方实证归零） |
 
 ## 验收（切片 3 完成标志，§14）
 
