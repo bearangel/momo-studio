@@ -38,6 +38,7 @@ import os from 'node:os';
 import { runMigrations, closeDb } from '../../src/main/storage/db';
 import { McpToolCallOutcome, McpToolError } from '../../src/main/mcp/types';
 import { HttpMcpClient } from '../../src/main/mcp/http-client';
+import { stopAllMcpForWorkspace } from '../../src/main/mcp/host-manager';
 import type { McpServerConfig } from '../../src/main/mcp/types';
 
 // ─── 1+3. host-manager.callMcpTool 形状 ─────────────────────────────────────
@@ -84,7 +85,12 @@ beforeEach(() => {
   runMigrations();
 });
 
-afterEach(() => {
+afterEach(async () => {
+  // 泄漏收尸（P4 修复：单跑本文件曾泄 2 个 fake-mcp Electron 孤儿进程）——
+  // stdio 用例经 callMcpTool 启动真子进程（readline 常驻不自发退出），连接池
+  // 归 host-manager 持有；用例结束必须走 stopAllMcpForWorkspace 统一断开，
+  // 否则测试进程退出后子进程被 launchd 收养（PPID=1）
+  await stopAllMcpForWorkspace('ws-ie');
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   delete process.env.AP_USER_DATA_DIR;

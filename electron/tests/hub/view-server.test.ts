@@ -335,6 +335,21 @@ describe('错误路径与守卫', () => {
 // ────────────────────────────────────────────────────────────────────────────
 
 describe('尾部订阅与 view.tail 上行', () => {
+  // P4 B2 修复（并发时序 flaky 定位）：真实 sleep(N) 与 tailTickMs=20 的间隔
+  // 之间只隔 1-2ms 刀口——「上行失败」用例的 sleep(40) 会与第二次 tick（重试
+  // 上行）竞速（微基准 19/30 轮 tick 先到→假红）；满载下首拍也可能迟于
+  // sleep(45/80) 窗口。改假时钟：advanceTimersByTimeAsync 逐 tick 确定性推进
+  // （每 tick 之间冲刷微任务——上行 promise 与游标推进在下一 tick 前落定），
+  // 用例不再依赖真实调度时序。toFake 只收窄到 ViewServer 的 tick 定时器——
+  // 全量 fake 会挂死 seedWorkspace（simple-git 内部 setTimeout 调度）。
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('订阅锚定当前 max rowid：历史事件不上行；新事件 500ms 批上行且游标推进；unsubscribe 停发', async () => {
     const wsId = await seedWorkspace('prod-dev');
     const s = insertSession({ workspaceId: wsId, title: 'S' });
@@ -345,20 +360,20 @@ describe('尾部订阅与 view.tail 上行', () => {
     const sub = await server.handleViewRequest(req(VIEW_RPC.subscribe, { sessionId: s.id }));
     expect(sub.ok).toBe(true);
 
-    await new Promise((r) => setTimeout(r, 60));
+    await vi.advanceTimersByTimeAsync(60); // 恰 3 tick：锚点后无增量
     expect(calls).toHaveLength(0); // 历史事件不上行（订阅锚定）
 
     const msg2 = insertMessage(s.id, 'agent-coder');
     insertEvent(msg2, 'text_delta', { delta: '新增量' });
     insertEvent(msg2, 'final', { body: '终稿' });
-    await new Promise((r) => setTimeout(r, 80));
+    await vi.advanceTimersByTimeAsync(80); // 恰 4 tick：第 1 tick 批上行，余 tick 游标已推进
     expect(calls).toHaveLength(1);
     expect(calls[0]!.method).toBe('view.tail');
     expect(calls[0]!.payload.sessionId).toBe(s.id);
     expect(calls[0]!.payload.events.map((e) => e.content)).toEqual(['新增量', '终稿']);
 
     // 游标已推进：无新事件不再上行
-    await new Promise((r) => setTimeout(r, 60));
+    await vi.advanceTimersByTimeAsync(60);
     expect(calls).toHaveLength(1);
 
     // unsubscribe 后停发（幂等）
@@ -366,7 +381,7 @@ describe('尾部订阅与 view.tail 上行', () => {
     await server.handleViewRequest(req(VIEW_RPC.unsubscribe, { sessionId: s.id }));
     const msg3 = insertMessage(s.id, 'agent-coder');
     insertEvent(msg3, 'text_delta', { delta: '退订后' });
-    await new Promise((r) => setTimeout(r, 80));
+    await vi.advanceTimersByTimeAsync(80);
     expect(calls).toHaveLength(1);
     server.destroy();
   });
@@ -380,9 +395,9 @@ describe('尾部订阅与 view.tail 上行', () => {
 
     const m = insertMessage(s.id, 'owner');
     const evSeq = insertEvent(m, 'text_delta', { delta: '第一拍' });
-    await new Promise((r) => setTimeout(r, 40)); // 首上行失败
+    await vi.advanceTimersByTimeAsync(20); // 恰 1 tick：首上行失败
     expect(calls).toHaveLength(0);
-    await new Promise((r) => setTimeout(r, 60)); // 下轮重试
+    await vi.advanceTimersByTimeAsync(20); // 恰下一 tick：重试补投
     expect(calls).toHaveLength(1);
     expect(calls[0]!.payload.events[0]).toMatchObject({ seq: evSeq, content: '第一拍' });
     server.destroy();
@@ -398,11 +413,11 @@ describe('尾部订阅与 view.tail 上行', () => {
 
     const m = insertMessage(s.id, 'owner');
     const evSeq = insertEvent(m, 'text_delta', { delta: '关窗期事件' });
-    await new Promise((r) => setTimeout(r, 80));
+    await vi.advanceTimersByTimeAsync(80); // 恰 4 tick：全被关窗拦下
     expect(calls).toHaveLength(0); // 停发
 
     settings = { allowGroupView: true };
-    await new Promise((r) => setTimeout(r, 80));
+    await vi.advanceTimersByTimeAsync(80); // 恰 4 tick：重开第 1 tick 补投
     expect(calls).toHaveLength(1); // 重开补投（游标未推进）
     expect(calls[0]!.payload.events[0]).toMatchObject({ seq: evSeq, content: '关窗期事件' });
     server.destroy();
@@ -418,11 +433,11 @@ describe('尾部订阅与 view.tail 上行', () => {
 
     const m = insertMessage(s.id, 'owner');
     const evSeq = insertEvent(m, 'text_delta', { delta: '离线期事件' });
-    await new Promise((r) => setTimeout(r, 80));
+    await vi.advanceTimersByTimeAsync(80); // 恰 4 tick：离线拦下
     expect(calls).toHaveLength(0);
 
     holder.client = client; // 重连
-    await new Promise((r) => setTimeout(r, 80));
+    await vi.advanceTimersByTimeAsync(80); // 恰 4 tick：重连第 1 tick 续传
     expect(calls).toHaveLength(1);
     expect(calls[0]!.payload.events[0]!.seq).toBe(evSeq);
     server.destroy();
@@ -436,8 +451,8 @@ describe('尾部订阅与 view.tail 上行', () => {
     await server.handleViewRequest(req(VIEW_RPC.subscribe, { sessionId: s.id }));
     const m = insertMessage(s.id, 'owner');
     for (let i = 0; i < 205; i++) insertEvent(m, 'text_delta', { delta: `e${i}` });
-    await new Promise((r) => setTimeout(r, 120));
-    expect(calls.length).toBeGreaterThanOrEqual(2);
+    await vi.advanceTimersByTimeAsync(120); // 恰 6 tick：N1 首批 200 条、N2 余 5 条、N3+ 空转
+    expect(calls.length).toBe(2);
     expect(calls[0]!.payload.events).toHaveLength(200); // TAIL_BATCH_MAX
     expect(calls[calls.length - 1]!.payload.events).toHaveLength(5); // 余量
     const total = calls.reduce((n, c) => n + c.payload.events.length, 0);
@@ -643,6 +658,15 @@ describe('只读红线（静态源码断言）', () => {
 // ────────────────────────────────────────────────────────────────────────────
 
 describe('wire v2 协商与帧投影', () => {
+  // P4 B2 同族（「尾部订阅」describe 头注）：真实 sleep 窗口换假时钟确定性 tick
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   async function seedSessionWithFrames(): Promise<{ wsName: string; sessionId: string; msgId: string }> {
     const wsId = await seedWorkspace('frame-ws');
     const session = insertSession({ workspaceId: wsId, title: '帧会话' });
@@ -661,7 +685,7 @@ describe('wire v2 协商与帧投影', () => {
 
     // 第一拍：一个未终态 text 帧
     insertEvent(msgId, 'text_delta', { delta: '生成' });
-    await new Promise((res) => setTimeout(res, 45));
+    await vi.advanceTimersByTimeAsync(45); // 恰 2 tick
     const first = calls.find((c) => 'frames' in c.payload) as unknown as { payload: { frames: Array<{ frameId: string; content: string; streaming?: boolean }> } };
     expect(first).toBeDefined();
     expect(first.payload.frames).toEqual([
@@ -670,19 +694,19 @@ describe('wire v2 协商与帧投影', () => {
 
     // 第二拍：帧内容增长（重发同 frameId 整帧替换）
     insertEvent(msgId, 'text_delta', { delta: '中…' });
-    await new Promise((res) => setTimeout(res, 45));
+    await vi.advanceTimersByTimeAsync(45); // 恰 2 tick
     const frameCalls = calls.filter((c) => 'frames' in c.payload) as unknown as Array<{ payload: { frames: Array<{ frameId: string; content: string; streaming?: boolean }> } }>;
     const second = frameCalls[frameCalls.length - 1]!;
     expect(second.payload.frames[0]).toMatchObject({ frameId: msgId, content: '生成中…', streaming: true });
 
     // 终态拍：final 定稿 + streaming 收敛；此后无新事件 → 无更多上行
     insertEvent(msgId, 'final', { body: '生成中…（完）', status: 'done' });
-    await new Promise((res) => setTimeout(res, 45));
+    await vi.advanceTimersByTimeAsync(45); // 恰 2 tick
     const last = calls.filter((c) => 'frames' in c.payload).pop() as unknown as { payload: { frames: Array<{ frameId: string; content: string; streaming?: boolean }> } };
     expect(last.payload.frames[0]).toMatchObject({ frameId: msgId, content: '生成中…（完）' });
     expect(last.payload.frames[0]!.streaming).toBeUndefined();
     const callsBefore = calls.length;
-    await new Promise((res) => setTimeout(res, 45));
+    await vi.advanceTimersByTimeAsync(45); // 恰 2 tick
     expect(calls.length).toBe(callsBefore); // 游标已推进，静止期零上行
   });
 
@@ -697,7 +721,7 @@ describe('wire v2 协商与帧投影', () => {
 
     insertEvent(msgId, 'text_delta', { delta: 'x' });
     insertEvent(msgId, 'final', { body: 'x', status: 'done' });
-    await new Promise((res) => setTimeout(res, 45));
+    await vi.advanceTimersByTimeAsync(45); // 恰 2 tick
     expect(calls.length).toBeGreaterThan(0);
     for (const c of calls) {
       expect('frames' in c.payload).toBe(false);
@@ -713,7 +737,7 @@ describe('wire v2 协商与帧投影', () => {
     const r = await server.handleViewRequest(req(VIEW_RPC.subscribe, { sessionId }));
     expect(r.ok && r.payload).toEqual({ ok: true });
     insertEvent(msgId, 'text_delta', { delta: 'hi' });
-    await new Promise((res) => setTimeout(res, 45));
+    await vi.advanceTimersByTimeAsync(45); // 恰 2 tick
     const tail = calls[0]!;
     expect('frames' in tail.payload).toBe(false);
     expect(tail.payload.events[0]).toMatchObject({ role: 'assistant', content: 'hi' });
@@ -759,9 +783,9 @@ describe('wire v2 协商与帧投影', () => {
     }
     ins.run(`long-f-${randomUUID().slice(0, 6)}`, msgId, 500, 'final', JSON.stringify({ body: '长帧定稿正文', status: 'done' }), now + 500);
 
-    await new Promise((res) => setTimeout(res, 80));
+    await vi.advanceTimersByTimeAsync(80); // 恰 4 tick
     // 订阅首拍种子 openStarts（msgId 流式帧首）→ 下一拍深帧重读应读到 final
-    await new Promise((res) => setTimeout(res, 60));
+    await vi.advanceTimersByTimeAsync(60); // 恰 3 tick
     const frameCalls = calls.filter((c) => 'frames' in c.payload) as unknown as Array<{ payload: { frames: Array<{ frameId: string; content?: string; streaming?: boolean }> } }>;
     const last = frameCalls[frameCalls.length - 1]!;
     const longFrame = last.payload.frames.find((f) => f.frameId === msgId);
@@ -828,7 +852,7 @@ describe('wire v2 协商与帧投影', () => {
     expect(r.ok && r.payload).toEqual({ ok: true, wire: 2 });
     // 订阅后新增量到达——首拍快照必须含订阅锚之前的全文（非仅新 delta）
     insertEvent(msgId, 'text_delta', { delta: '+新' });
-    await new Promise((res) => setTimeout(res, 45));
+    await vi.advanceTimersByTimeAsync(45); // 恰 2 tick
     const first = calls.find((c) => 'frames' in c.payload) as unknown as { payload: { frames: Array<{ content?: string; streaming?: boolean }> } };
     expect(first).toBeDefined();
     expect(first.payload.frames[0]).toMatchObject({ content: '前半段+新', streaming: true });

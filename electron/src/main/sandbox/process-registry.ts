@@ -132,13 +132,19 @@ function readCwds(pids: number[]): Map<number, string> {
   const out = new Map<number, string>();
   // 分块：候选数百级时单次 lsof 会超时/拒查系统进程——每块独立容错
   const CHUNK = 100;
-  for (let i = 0; i < pids.length; i += CHUNK) {
-    const chunk = pids.slice(i, i + CHUNK);
+  // 整批总预算（防极端情况下全超时递归失控——正常单块百级 ~200-300ms，
+  // P4 B4 并发实测单块超时属偶发瞬时高压）
+  const deadline = Date.now() + 30_000;
+  /** 单块读取；失败时分裂重试——并发高压下 lsof 批查可能整块超时（P4 B4
+   *  实录：三进程并发清扫曾致 100 候选整块丢失 → 清扫静默漏杀）。分裂把
+   *  失败损失收敛到半块；单 pid 失败（已退出/权限）按原语义跳过。 */
+  const runChunk = (chunk: number[], timeoutMs: number): void => {
+    if (Date.now() > deadline) return;
     try {
       const text = execFileSync(
         'lsof',
         ['-a', '-p', chunk.join(','), '-d', 'cwd', '-Fn'],
-        { encoding: 'utf-8', timeout: 10_000 },
+        { encoding: 'utf-8', timeout: timeoutMs },
       );
       let curPid: number | null = null;
       for (const line of text.split('\n')) {
@@ -149,8 +155,15 @@ function readCwds(pids: number[]): Map<number, string> {
         }
       }
     } catch {
-      // 本块失败（候选退出/权限）——保留已解析部分，继续其余块
+      if (chunk.length > 1 && Date.now() < deadline) {
+        const mid = Math.ceil(chunk.length / 2);
+        runChunk(chunk.slice(0, mid), timeoutMs);
+        runChunk(chunk.slice(mid), timeoutMs);
+      }
     }
+  };
+  for (let i = 0; i < pids.length; i += CHUNK) {
+    runChunk(pids.slice(i, i + CHUNK), 10_000);
   }
   return out;
 }

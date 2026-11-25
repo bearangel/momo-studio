@@ -9,9 +9,10 @@
 // 时序注：SIGKILL 送达后目标需经 libuv 收尸才从 kill(pid,0) 消失——
 // 「已死」断言一律走 vi.waitFor 轮询（事件循环转起来才收尸，同步阻塞不会）。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import {
   registerProcessGroup,
   reapProcessGroups,
@@ -61,11 +62,13 @@ function procAlive(pid: number): boolean {
 }
 
 async function waitForProcGone(pid: number): Promise<void> {
+  // 预算 10s（P4 B4 体检：满载并发下 SIGKILL 后 launchd 收尸 + 事件循环轮询
+  // 曾超 3s 窗——Task 1 首跑实录）。条件轮询语义不变：真漏杀仍会红。
   await vi.waitFor(
     () => {
       expect(procAlive(pid)).toBe(false);
     },
-    { timeout: 3000, interval: 50 },
+    { timeout: 10_000, interval: 50 },
   );
 }
 
@@ -74,7 +77,28 @@ async function waitForGone(pid: number): Promise<void> {
     () => {
       expect(groupAlive(pid)).toBe(false);
     },
-    { timeout: 3000, interval: 50 },
+    { timeout: 10_000, interval: 50 },
+  );
+}
+
+/** 双叉孤儿沉降探针：等 sleep 真正 reparent 到 ppid=1（bash 已退出）再继续
+ *  ——固定 300/400ms 沉降 sleep 在满载下不够，清扫会因 ppid≠1 漏扫猎物
+ *  （P4 B4 复现实录）。确定性条件替代固定窗。 */
+function ppidOf(pid: number): number {
+  try {
+    const out = spawnSync('ps', ['-o', 'ppid=', '-p', String(pid)], { encoding: 'utf-8' });
+    return Number(out.stdout.trim());
+  } catch {
+    return -1;
+  }
+}
+
+async function waitForOrphaned(pid: number): Promise<void> {
+  await vi.waitFor(
+    () => {
+      expect(ppidOf(pid)).toBe(1);
+    },
+    { timeout: 10_000, interval: 50 },
   );
 }
 
@@ -134,7 +158,7 @@ describe('registerProcessGroup / reapProcessGroups', () => {
         () => {
           expect(groupAlive(child.pid!)).toBe(false);
         },
-        { timeout: 3000, interval: 50 },
+        { timeout: 10_000, interval: 50 },
       )
       .then(() => {
         registerProcessGroup('ss-dead', child.pid!);
@@ -173,7 +197,10 @@ describe('sweepTaggedOrphans（boot 存量清扫）', () => {
         });
       const [pidIn, pidOut] = await Promise.all([readPid(inWs), readPid(outWs)]);
       spawned.push({ pid: pidIn } as ChildProcess, { pid: pidOut } as ChildProcess);
-      await new Promise((r) => setTimeout(r, 300));
+      // 确定性沉降：两只 sleep 真正 reparent 到 ppid=1 才开扫（固定 300ms 在
+      // 满载下不够——ppid≠1 时清扫漏扫，waitForProcGone 假超时）
+      await waitForOrphaned(pidIn);
+      await waitForOrphaned(pidOut);
 
       const res = sweepTaggedOrphans([wsDir]);
       expect(res.scanned).toBeGreaterThan(0);
@@ -218,14 +245,15 @@ describe('sweepRoundEscapes（回合逃逸清扫——时间窗语义）', () =>
     try {
       // 历史孤儿：窗前启动（间隔须大于实现侧 1.5s 的 lstart 秒级精度余量）
       const stale = await mkOrphan(wsDir);
+      await waitForOrphaned(stale); // 确定性沉降：真正孤儿化后再计窗（防漏扫假红）
       await new Promise((r) => setTimeout(r, 3000));
 
-      // 回合窗口锚点 + 窗内逃逸孤儿
+      // 回合窗口锚点 + 窗内逃逸孤儿（100ms 保证 fresh 的 lstart 严格晚于锚点）
       const roundStart = Date.now();
       await new Promise((r) => setTimeout(r, 100));
       const fresh = await mkOrphan(wsDir);
       spawned.push({ pid: stale } as ChildProcess, { pid: fresh } as ChildProcess);
-      await new Promise((r) => setTimeout(r, 400));
+      await waitForOrphaned(fresh); // 确定性沉降替代固定 400ms（满载下 ppid≠1 漏扫）
 
       const res = sweepRoundEscapes([wsDir], roundStart);
       expect(res.scanned).toBeGreaterThan(0);
@@ -265,7 +293,7 @@ describe('listRoundProcesses / killRoundProcess（回合进程管理）', () => 
     });
     spawned.push(server);
     registerProcessGroup('ss-port', server.pid!);
-    // 等监听就绪
+    // 等监听就绪（预算 10s——P4 B4 体检：满载下 python3 冷启 + lsof 轮询曾超 5s）
     await vi.waitFor(
       () => {
         const check = spawn('lsof', [`-tiTCP:${PORT}`, '-sTCP:LISTEN']);
@@ -273,7 +301,7 @@ describe('listRoundProcesses / killRoundProcess（回合进程管理）', () => 
           check.on('exit', (code) => (code === 0 ? resolve() : reject(new Error('no listener'))));
         });
       },
-      { timeout: 5000, interval: 100 },
+      { timeout: 10_000, interval: 100 },
     );
 
     const res = killRoundProcess('ss-port', { port: PORT });
@@ -303,39 +331,47 @@ describe('listRoundProcesses / killRoundProcess（回合进程管理）', () => 
 // process_keep（2026-09-26）：用户保留语义四件套——豁免收割/跨回合可关/上限/逃逸补扫豁免
 describe('keepRoundProcess（用户保留服务）', () => {
   it('keep 后豁免回合收割与逃逸补扫：服务跨回合存活，且后续同 workspace 回合可 kill', async () => {
-    // 孤儿组长形态（与 bash 工具同款 detached）：中间 bash 退出 → sleep 孤儿化
-    // （ppid=1）仍留组内——逃逸补扫的真实猎物形态
-    const leader = spawn('bash', ['-c', 'sleep 60 & echo $!'], {
-      stdio: ['ignore', 'pipe', 'ignore'],
-      detached: true,
-      cwd: os.tmpdir(),
-    });
-    const orphanPid = await new Promise<number>((resolve) => {
-      let buf = '';
-      leader.stdout!.on('data', (d: Buffer) => {
-        buf += d.toString();
+    // 清扫目标目录按用例隔离（P4 B4 复现修复：曾以共享 os.tmpdir() 为补扫
+    // 目标 + 60s 宽窗——并行 fork 互猎他 fork 的 tmpdir 孤儿夹具 → 假红）
+    const sweepDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ap-keep-sweep-'));
+    try {
+      // 孤儿组长形态（与 bash 工具同款 detached）：中间 bash 退出 → sleep 孤儿化
+      // （ppid=1）仍留组内——逃逸补扫的真实猎物形态
+      const leader = spawn('bash', ['-c', 'sleep 60 & echo $!'], {
+        stdio: ['ignore', 'pipe', 'ignore'],
+        detached: true,
+        cwd: sweepDir,
       });
-      leader.on('exit', () => resolve(Number(buf.trim())));
-    });
-    spawned.push({ pid: leader.pid } as ChildProcess);
-    await new Promise((r) => setTimeout(r, 300));
+      const orphanPid = await new Promise<number>((resolve) => {
+        let buf = '';
+        leader.stdout!.on('data', (d: Buffer) => {
+          buf += d.toString();
+        });
+        leader.on('exit', () => resolve(Number(buf.trim())));
+      });
+      spawned.push({ pid: leader.pid } as ChildProcess);
+      await waitForOrphaned(orphanPid); // 确定性沉降替代固定 300ms
 
-    registerProcessGroup('ss-keep-1', leader.pid!);
-    const kept = keepRoundProcess('ss-keep-1', 'ws-keep', { pgid: leader.pid! });
-    expect(kept).toMatchObject({ ok: true, pgid: leader.pid! });
+      registerProcessGroup('ss-keep-1', leader.pid!);
+      const kept = keepRoundProcess('ss-keep-1', 'ws-keep', { pgid: leader.pid! });
+      expect(kept).toMatchObject({ ok: true, pgid: leader.pid! });
 
-    // 回合收割不再命中（已移出回合表）
-    reapProcessGroups('ss-keep-1');
-    expect(procAlive(orphanPid)).toBe(true);
+      // 回合收割不再命中（已移出回合表）
+      reapProcessGroups('ss-keep-1');
+      expect(procAlive(orphanPid)).toBe(true);
 
-    // 逃逸补扫豁免（孤儿成员的组在保留表——不是逃逸者）
-    sweepRoundEscapes([os.tmpdir()], Date.now() - 60_000);
-    expect(procAlive(orphanPid)).toBe(true);
+      // 逃逸补扫豁免（孤儿成员的组在保留表——不是逃逸者）；孤立目录保证本扫
+      // 只见本用例夹具（豁免路径真实走到，非空扫 vacuous）
+      sweepRoundEscapes([sweepDir], Date.now() - 60_000);
+      expect(procAlive(orphanPid)).toBe(true);
 
-    // 后续「别的回合」按 workspace 授权可关（整组击杀）
-    const res = killRoundProcess('ss-keep-2', { pgid: leader.pid! }, 'ws-keep');
-    expect(res.killedGroups).toBe(1);
-    await waitForProcGone(orphanPid);
+      // 后续「别的回合」按 workspace 授权可关（整组击杀）
+      const res = killRoundProcess('ss-keep-2', { pgid: leader.pid! }, 'ws-keep');
+      expect(res.killedGroups).toBe(1);
+      await waitForProcGone(orphanPid);
+    } finally {
+      fs.rmSync(sweepDir, { recursive: true, force: true });
+    }
   });
 
   it('跨 workspace 越权拒绝：别的 workspace 的回合杀不了保留组', async () => {
