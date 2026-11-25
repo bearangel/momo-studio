@@ -178,23 +178,42 @@ describe('SubAgentEntry — 行形态定值（§9.1 + 预览 A 组）', () => {
     expect(container.querySelector('svg.lucide-panel-right-open')).not.toBeNull();
   });
 
-  it('整行可达名（终审 M-6）：子 agent 名 + 状态文字（lib label）+ 摘要 + 动作；状态文字不进可见文本', () => {
+  it('整行可达名（终审 M-6）：子 agent 名 + 状态文字（lib label）+ 摘要 + 元信息 + 动作；状态文字不进可见文本', () => {
     seedChain(
       makeTask({ id: TASK_ID, status: 'in_progress', title: '登录页 E2E 断言补齐' }),
       makeLane({ taskId: TASK_ID, phase: 'active', toolCalls: 5 }),
     );
     const { container, rerender } = render(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={2} />);
     const row = container.querySelector('button')!;
-    // 可达名四段（lib entryVisualFor 的 label 在场 = 「lib 有 label、组件不读」漂移已收）
-    expect(row).toHaveAccessibleName('coder，执行中，登录页 E2E 断言补齐，打开运行面板');
+    // 可达名五段（lib entryVisualFor 的 label 在场 = 「lib 有 label、组件不读」漂移已收）
+    expect(row).toHaveAccessibleName('coder，执行中，登录页 E2E 断言补齐，工具 5 次，打开运行面板');
     // 行形态仍是五段（§9.1）：状态文字只作可达名，不进可见文本
     expect(row.textContent).not.toContain('执行中');
-    // 状态切换后可达名的状态位同步（不是写死一句文案）
+    // 状态切换后可达名的状态位同步（不是写死一句文案）；重种未带 live 推送
+    // → lane store 清空 → 元信息段如实消失（可达名随可见元信息增减）
     seedChain(makeTask({ id: TASK_ID, status: 'submitted', title: '登录页 E2E 断言补齐' }));
     rerender(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={2} />);
     expect(container.querySelector('button')).toHaveAccessibleName(
       'coder，等待裁决，登录页 E2E 断言补齐，打开运行面板',
     );
+  });
+
+  it('可达名含可见元信息（Label in Name）：耗时/「工具 N 次」进可达名，无元信息时省略', () => {
+    // 执行中 + live 推送 → 「工具 N 次」可见 → 必须进可达名（P4 C5）
+    seedChain(
+      makeTask({ id: TASK_ID, status: 'in_progress', title: '' }),
+      makeLane({ taskId: TASK_ID, phase: 'active', toolCalls: 7 }),
+    );
+    const { container } = render(<SubAgentEntry segment={makeDispatch({ task: '' })} taskId={TASK_ID} cycleNo={null} />);
+    const row = container.querySelector('button')!;
+    expect(row.textContent).toContain('工具 7 次');
+    expect(row).toHaveAccessibleName('coder，执行中，工具 7 次，打开运行面板');
+    // 无 lane 推送且 startedAt 缺 → 元信息为空 → 可达名不含空段
+    seedChain(makeTask({ id: TASK_ID, status: 'failed', title: '', errorMessage: null }));
+    const { container: c2 } = render(
+      <SubAgentEntry segment={makeDispatch({ task: '' })} taskId={TASK_ID} cycleNo={null} />,
+    );
+    expect(c2.querySelector('button')).toHaveAccessibleName('coder，失败，打开运行面板');
   });
 
   it('可达名兜底：摘要缺（title 与段 task 皆空）时不含空段，仍是三段', () => {

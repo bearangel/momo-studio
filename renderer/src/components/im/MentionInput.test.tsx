@@ -2557,6 +2557,9 @@ describe('MentionInput 停止按钮（会话级急停唯一入口）', () => {
     expect(btn.className).toContain('ml-auto');
     // hover 色调合同：覆盖 ghost 的 hover:text-primary 转状态红
     expect(btn.className).toContain('hover:text-status-error');
+    // 禁用态悬停不显 hover 色（P4 微差：回落 ghost 底色 + secondary 文字）
+    expect(btn.className).toContain('disabled:hover:bg-transparent');
+    expect(btn.className).toContain('disabled:hover:text-secondary');
     // 不带文字：图标按钮（Square 16/1.75）
     expect(btn.querySelector('svg.lucide-square')).not.toBeNull();
     expect(btn.textContent).toBe('');

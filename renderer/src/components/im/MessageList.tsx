@@ -31,8 +31,8 @@ import { isTurnAnchor } from '../../lib/sender';
 import { PendingDispatchBubble } from './PendingDispatchBubble';
 import type { ImMessage, TaskRow } from '../../ipc/types';
 
-/** 顶层时间线行：普通消息（open 周期内 owner 行带「已送达队长 · 周期进行中」标记）。
- *  泳道行变体已随 P4 清场退役——链过程行不进对话流，呈现全在运行面板。 */
+/** 顶层时间线行：普通消息（open 周期内 owner 行带「已送达队长 · 周期进行中」标记）；
+ *  链过程行不进对话流，呈现全在运行面板。 */
 type TimelineRow = {
   message: ImMessage;
   /** open 周期内发出的用户消息——气泡带「已送达队长 · 周期进行中」标记（C3 T3） */
@@ -72,8 +72,8 @@ export function MessageList() {
   // ── P3 链集合对账（spec 2026-11-22-dispatch-scheduling-linearization §6.2）──
   // 链集合 = 消息行 taskId 命中 task store origin='dispatch' 簿记行（簿记行
   // id 即链 id——两 ID 空间经此对账；origin='user' 的 kickoff T-xxx 不归链）。
-  // 泳道内联呈现已退役：命中的非顶层行不进对话流（呈现全在运行面板），
-  // 本表仍承担链行剔除与里程碑 chip 的对账。
+  // 命中的非顶层行不进对话流（呈现全在运行面板），本表承担链行剔除与
+  // 里程碑 chip 的对账。
   const dispatchTasks = useTaskStore((s) => s.tasks);
   const dispatchTaskById = useMemo(() => {
     const map = new Map<string, TaskRow>();
@@ -90,9 +90,8 @@ export function MessageList() {
   const focusChain = useRunPanelStore((s) => s.focusChain);
 
   /**
-   * 里程碑链入口 chip（周期会话语境，C4）：对话流无内联泳道（P4 清场删除
-   * 分支——对话流零泳道呈现），「在面板查看」：focusChain 定位面板对应
-   * 链卡片（链不在任何锚点下 → 未分组兜底组，cycleNo=null）。
+   * 里程碑链入口 chip：「在面板查看」——focusChain 定位面板对应链卡片
+   * （链不在任何锚点下 → 未分组兜底组，cycleNo=null）。
    */
   const enterPanelChain = (taskId: string) => {
     focusChain(taskId, chainCycleNoByTask.get(taskId) ?? null);
@@ -103,9 +102,6 @@ export function MessageList() {
    * （终审 C2 消除双口径）：链命中且按顶层口径非顶层的行不进对话流——
    *   - 剔除（呈现进运行面板）：过程行（【dispatch 回执自动送达】前缀）、子
    *     agent 流行（parentStreamSessionId）、dispatch/task_reply/分段行。
-   *     内联泳道已随 P4 清场退役——泳道分组谓词蕴含 panelMode（链命中即
-   *     panelMode 第二析取支为真），LaneBlock 分支对任意数据（含历史会话）
-   *     结构不可达，整族删除
    *   - 保持顶层：里程碑行（isLaneMilestoneRow，渲染时带链入口 chip）与
    *     其余系统行——配额续跑 / 裁决超时提醒 / 用户兜底行（spec §5.5 明文
    *     顶层，黑名单降级会埋掉用户可见性）
@@ -117,15 +113,9 @@ export function MessageList() {
    *     兼容不回填）
    */
   const rows = useMemo<TimelineRow[]>(() => {
-    // 泳道降级（C3 T2 + UX rev2 54b7605c → P4 清场收口）：链命中且非顶层
-    // （按单源口径）→ 不进对话流；里程碑行不受影响（laneTaskIdOf 对其
-    // 返回 null，保持顶层）。
+    // 链行剔除：链命中且非顶层（按单源口径）→ 不进对话流（呈现进运行面板）；
+    // 里程碑行不受影响（其按顶层口径恒为顶层，保持原地）。
     const isDispatchChain = (id: string) => dispatchTaskById.has(id);
-    /** 链命中且非顶层（按单源口径）→ 剔除；返回链 id，否则 null */
-    const laneTaskIdOf = (m: ImMessage): string | null =>
-      m.taskId !== null && isDispatchChain(m.taskId) && !isTopLevelMessage(m, isDispatchChain)
-        ? m.taskId
-        : null;
     const out: TimelineRow[] = [];
     // open 周期游标（C3 T3）：锚点行翻转——闭合是原行改写，扫描至最新锚点后
     // open=true 表示后续用户消息都在进行中周期内（标记「已送达队长」）
@@ -146,15 +136,14 @@ export function MessageList() {
           continue;
         }
       }
-      if (laneTaskIdOf(m) !== null) continue; // 链过程行不进对话流（呈现进面板）
-      if (isTopLevelMessage(m, isDispatchChain))
-        out.push({
-          message: m,
-          ...(m.sender === 'owner' && inOpenCycle ? { cycleDelivered: true } : {}),
-        });
+      if (!isTopLevelMessage(m, isDispatchChain)) continue; // 链过程行不进对话流（呈现进面板）
+      out.push({
+        message: m,
+        ...(m.sender === 'owner' && inOpenCycle ? { cycleDelivered: true } : {}),
+      });
     }
     return out;
-  }, [messages, dispatchTaskById, cycleIndex]);
+  }, [messages, dispatchTaskById]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -261,7 +250,7 @@ export function MessageList() {
   // 实时/切回/重启三路全部丢失。父消息是唯一显示主体（end 时 body 已是
   // 全部 text_delta 聚合，内容无损）。
   // G2 spec §4.2 单源：顶层渲染口径统一消费 isTopLevelMessage（与定位链路
-  // 同源）；P3 泳道在其上叠加链分组（rows 构造见组件上半部）。
+  // 同源）；链行剔除在其上收窄（rows 构造见组件上半部）。
   return (
     <div ref={scrollRef} onScroll={handleScroll} className="flex-1 overflow-y-auto overflow-x-hidden py-4">
       {activeSessionId && loadingOlder && (
@@ -282,8 +271,7 @@ export function MessageList() {
         return (
           <div key={message.id} id={`msg-${message.id}`}>
             {/* 里程碑行链入口（P3 spec §6.2）：chip 点击「在面板查看」——focusChain
-                定位面板链卡片（链不在任何锚点下 → 未分组兜底组，cycleNo=null）。
-                对话流零内联泳道（P4 清场删除不可达分支），「展开任务泳道」臂已退役 */}
+                定位面板链卡片（链不在任何锚点下 → 未分组兜底组，cycleNo=null） */}
             {milestoneTask !== undefined && (
               <div
                 className="mb-0.5 flex items-center justify-center gap-1"

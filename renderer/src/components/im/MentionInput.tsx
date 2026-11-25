@@ -1271,14 +1271,15 @@ export function MentionInput() {
           {/* 停止按钮（P2 停止切片）：底行最右端 ml-auto，与左侧回形针对称的
               IconButton（ghost / 28px）+ Square 16/1.75，不带文字；hover 经
               className 覆盖 ghost 的 hover:text-primary 转状态红（预览合同
-              .omo/previews/2026-11-25-stop-button.html A 组） */}
+              .omo/previews/2026-11-25-stop-button.html A 组）；禁用态悬停不显
+              hover 色（P4 微差：disabled:hover 回落 ghost 底色 + secondary 文字） */}
           {stopVisible && (
             <IconButton
               aria-label="停止"
               title={stopping ? '停止中…' : '停止本会话全部 agent'}
               disabled={stopping}
               onClick={handleStop}
-              className="ml-auto hover:text-status-error"
+              className="ml-auto hover:text-status-error disabled:hover:bg-transparent disabled:hover:text-secondary"
             >
               <Square size={16} strokeWidth={1.75} aria-hidden />
             </IconButton>

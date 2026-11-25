@@ -184,12 +184,14 @@ export function SubAgentEntry({ segment, taskId, cycleNo, frozen = false }: SubA
    * 整行可达名（终审 M-6）：行内可见文本只有 名 + 摘要（截断）+ 元信息，
    * 读屏用户听不到这是什么动作，也不知道状态——状态文字（§9.2「文字」列）
    * 只在这里落地（行形态五段无文字位，见 §9.1）。label 直接取
-   * entryVisualFor 的产出（lib 单源，组件不另写字表）。
+   * entryVisualFor 的产出（lib 单源，组件不另写字表）；可见元信息（耗时 /
+   * 工具次数）同序并入（WCAG 2.5.3 Label in Name——可达名含全部可见文本）。
    */
   const ariaLabel = [
     segment.subAgentName,
     shown.visual.label,
     ...(shown.summary !== null ? [shown.summary] : []),
+    ...(metaText !== null ? [metaText] : []),
     '打开运行面板',
   ].join('，');
 
