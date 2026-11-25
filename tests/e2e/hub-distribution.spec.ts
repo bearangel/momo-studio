@@ -148,13 +148,8 @@ const TEAM_LEADER_NAME = '团队长甲';
 const TEAM_LEADER_SLUG = 'e2e-team-leader';
 const TEAM_MEMBER_NAME = '团队成员乙';
 const TEAM_MEMBER_SLUG = 'e2e-team-member';
-/** 场景 14 缺失成员：A 在册、B 无同名 agent */
-const GHOST_MEMBER_NAME = '幽灵手';
-const GHOST_MEMBER_SLUG = 'e2e-ghost-member';
 const TEAM_A_NAME = 'e2e 攻坚组';
 const TEAM_MISSING_NAME = 'e2e 缺员组';
-/** A 侧 provider 名（场景 4 已建）——快照 modelBinding.providerName 与 B 侧预置同名 provider 对齐键 */
-const SHARED_PROVIDER_NAME = 'E2E Mock LLM';
 const SHARED_MODEL = 'e2e-mock-model';
 const MIRROR_F2_ID = 'mirror-e2e-f2';
 
@@ -914,7 +909,6 @@ async function startMockHub(): Promise<void> {
 // ──────────────────────────────────────────────────────────────────────────
 
 async function launchApp(userData: string): Promise<ElectronApplication> {
-  const electronPath = electronRequire('electron') as string;
   const app = await electron.launch({
     // --user-data-dir 隔离 Chromium profile + AP_USER_DATA_DIR 隔离应用级路径
     // （state.db / skills / cache / workspaces）——theme/browser spec 同款先例
@@ -1079,7 +1073,7 @@ test.describe.serial('hub 分发链 / readonly 即时拒 / 版本链（M2.3 Task
 
     // M5.1 场景10 发布版本回写：SKILL.md frontmatter 落发布版本——custom 行
     // version 与 hub 发布态同源（「本地是本体」收口，spec 2026-10-30 §1.2）
-    const wb = await winA.evaluate(async ([skillName, pubVer]) => {
+    const wb = await winA.evaluate(async ([skillName, _pubVer]) => {
       const w = window as unknown as {
         api: {
           resource: {
@@ -2146,7 +2140,6 @@ test.describe.serial('hub 分发链 / readonly 即时拒 / 版本链（M2.3 Task
     test.setTimeout(240_000);
     expect(winBHitl, '依赖场景3/7 的实例 B').not.toBeNull();
 
-    const D3_LEADER = 'D3 止损队长';
     const D3_MEMBER = 'D3 死流成员';
 
     // B 侧 fixture：mock LLM provider + leader/member 双 agent + 团队 + 本地协作会话
