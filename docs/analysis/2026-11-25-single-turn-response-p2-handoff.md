@@ -31,6 +31,7 @@ P1 交接备忘 §四的清单全部沿用，P2 新增（矩阵 :438/:439 与台
 - **UI 打磨**：停止按钮 disabled+hover 视觉微差（一行 `disabled:hover:*` 收敛到预览层叠口径）。
 - **条件项**：`closeSessionHumanRequests` 的 human:changed 推送（P2-R6：现与 markTaskCancelled 同口径无推送；App 级验收用户反馈需要才加）。
 - **不修已裁**：`anchorPayloadOf` 双 parse（测试风格）；`stoppedStreams` = 命中 runner 数（既有合同）。
+- **观察项**：renderer 全量偶发 1 例未识别 flaky（2026-11-25 终态验证首跑 1 failed，同树重跑恒绿零失败；electron 无此象）——P4 若复现再定位。
 
 ## 四、App 级验收观察项（momo-acceptance，合并后做）
 
