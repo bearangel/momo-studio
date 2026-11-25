@@ -26,6 +26,12 @@
 // 机器正交；C1 各套件（cycle-lifecycle / cycle-inject / cycle-dispatch-barrier）
 // 同口径。
 //
+// P1 Task 13（单回合响应）：process.send 桩的上行 chunk 另接真实
+// handleStreamChunk 落库链（生产 spawn 的 onChunk 同款接线）——队长回合的
+// 顶层 agent 消息行（spec §2「一个回合 = 一条顶层消息行」）因此在库可查，
+// 场景①补三条 P1 断言：零 systemKickoff 唤醒 / 队长恰一条顶层消息行 /
+// 周期内零【待验收】行。
+//
 // 红绿对照协议（Task 6 交付 ④）：本文件在 C1 前基线（15e6e0b2）上运行时场景①
 // 为**断言级红**（锚点行 0 条 / 系统行 0 条——周期簿记不存在，其余全链机器照跑），
 // 场景②③④为行为级红（注入合批/周期语境/endCycle 机器缺位）。为此本文件对 C1
@@ -92,6 +98,9 @@ import {
   addSessionMember,
 } from '../../src/main/storage/sessions/repo';
 import { listMessagesBySession } from '../../src/main/storage/messages/repo';
+import type { MessageRow } from '../../src/main/storage/messages/repo';
+import { handleStreamChunk, __resetEventBufferForTest } from '../../src/main/agent/stream-relay';
+import type { StreamChunk } from '../../src/main/agent/stream-chunk';
 import { getTask } from '../../src/main/storage/tasks/repo';
 import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
 import { emitChildIpcMessage } from '../agent/child-ipc-sim';
@@ -132,6 +141,13 @@ const childMessageHandlers = new Set<(msg: unknown) => void>();
 
 /** 生产 taskMessageListener（C1 监听器工厂产出；基线上工厂缺失 → null，周期 IPC 消息按基线语义丢弃） */
 let prodListener: ((msg: unknown) => Promise<void>) | null = null;
+
+/** routeUserChat 的实例 spy（mkCycleRigs 装配时挂——保真实调用语义，仅记录；
+ *  内部唤醒路径（deliver* → this.routeUserChat）复活时同样被计入） */
+let routeChatSpy: MockInstance<typeof RouterService.prototype.routeUserChat> | null = null;
+
+/** 队长（PM）的 agentUserId——顶层消息行断言的 sender 口径（makeConfig 同源） */
+const LEADER_AGENT_USER_ID = 'agent-inst-pm';
 
 /** PM provider 的 chatStream 各轮调用（messages 断言源） */
 const pmChatCalls: Array<Array<{ role: string; toolCallId?: string; content: string }>> = [];
@@ -326,6 +342,38 @@ function anchorPayload(): { cycleNo: number; taskIds: string[]; status: string }
   return row ? JSON.parse(row.body) : null;
 }
 
+/** 全程以 systemKickoff 调用 routeUserChat 的次数（P1 Task 13 断言源）：
+ *  唤醒通道退役后应为零——deliver* 若复活唤醒会经 this.routeUserChat 被计入。
+ *  spy 未挂（mkCycleRigs 装配被重构拆除）时直接抛错——断言 ① 的零计数
+ *  必须来自真实测量，不允许经 null 兜底静默空洞绿 */
+function routeUserChatKickoffCount(): number {
+  if (!routeChatSpy) {
+    throw new Error('routeChatSpy 未挂载：systemKickoff 计数源缺失（mkCycleRigs 装配漂移）');
+  }
+  return routeChatSpy.mock.calls.filter(([input]) => input.systemKickoff === true).length;
+}
+
+/** 队长的顶层消息行（P1 Task 13 断言源；isTopLevelMessage 的 electron 侧判等：
+ *  m.room.message + 无 parent + 无 segment——子 agent 行带 parentStreamSessionId
+ *  天然出局，system 周期行 / 回执行 sender ≠ 队长同样出局。spec §2「一个回合
+ *  = 一条顶层 agent 消息行」：唤醒复活的第二个回合会把本计数翻成 2） */
+function topLevelLeaderRows(sessionId: string): MessageRow[] {
+  return listMessagesBySession(sessionId).filter(
+    (m) =>
+      m.sender === LEADER_AGENT_USER_ID &&
+      m.eventType === 'm.room.message' &&
+      m.parentStreamSessionId === null &&
+      m.segmentOf === null,
+  );
+}
+
+/** 会话内 body 以指定前缀直投落库的消息行（P1 Task 13 断言源；【待验收】/
+ *  【需裁决】类系统行的判别口径 = isLaneMilestoneRow 的 body 前缀面——
+ *  deliverAcceptanceToPm 通道退役后周期内应为零） */
+function insertMessageRowsWithTaskPrefix(sessionId: string, prefix: string): MessageRow[] {
+  return listMessagesBySession(sessionId).filter((m) => m.body.startsWith(prefix));
+}
+
 function sentTaskConfigs(sent: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
   return sent.filter((m) => m?.type === 'task-config');
 }
@@ -462,6 +510,9 @@ function mkCycleRigs(): {
       ['inst-sub3', mkRunner('inst-sub3', mkSpawnSub('inst-sub3'))],
     ]),
   });
+  // P1 Task 13：kickoff 计数 spy（spy 保留真实实现——本用例自身的用户消息
+  // 调用（不带 systemKickoff）不计入，内部唤醒路径复活时被计入）
+  routeChatSpy = vi.spyOn(svc, 'routeUserChat');
   return { svc, pmRigs, subRigs };
 }
 
@@ -478,16 +529,24 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     childMessageHandlers.clear();
     gateMatch = null;
     gatePromise = Promise.resolve();
+    routeChatSpy = null;
     setupDb();
     __resetDispatchRegistryForTest();
     __clearLaneForTest();
     dispatchWaitMod.__resetBgStateForTest();
     dispatchWaitMod.__resetCycleStateForTest?.();
+    // stream-relay 落库链单例复位（orchestration-e2e 同款）：上一用例的
+    // pending 事件 / ssi→messageId 缓存不跨用例（每用例全新库）
+    __resetEventBufferForTest();
     __setMemoryProviderForTest(stubMemoryProvider);
     vi.useFakeTimers();
 
     // process.send 桩：内部事件信封进真实桥（信封 sender 即生产 spawner 闭包
-    // 身份的等价物——adjudication-roundtrip 同款）；其余上行广播给 runner 侧 handler
+    // 身份的等价物——adjudication-roundtrip 同款）；其余上行广播给 runner 侧
+    // handler，并接真实 handleStreamChunk 落库链（生产 spawn 的 onChunk 同款
+    // 接线——P1 Task 13：队长回合的顶层 agent 消息行因此真实落库可断言；
+    // task-end / browser-op 等非 chunk 上行在 routeChunkToBuffer 的 switch 无
+    // 命中分支，天然 no-op）
     process.env.MOMO_RUNTIME_CHILD = '1';
     process.send = ((msg: unknown, callback?: (err: Error | null) => void): boolean => {
       const m = msg as { type?: string };
@@ -497,6 +556,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
         handleChildMessage(msg, env.sender);
       } else {
         childUpstream.push(msg as Record<string, unknown>);
+        handleStreamChunk(msg as StreamChunk);
         for (const h of [...childMessageHandlers]) h(msg);
       }
       if (callback) callback(null);
@@ -539,6 +599,9 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     __clearLaneForTest();
     dispatchWaitMod.__resetBgStateForTest();
     dispatchWaitMod.__resetCycleStateForTest?.();
+    // 销毁 stream-relay 落库链单例（含 flush 定时器）——防真实定时器在
+    // closeDb 之后触发批量落库报错
+    __resetEventBufferForTest();
     closeDb();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
     delete process.env.AP_USER_DATA_DIR;
@@ -631,6 +694,17 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
 
     // 链账本：两段式第一段（submitted——验收归队长，C2 收尾层承接）
     for (const id of chainIds) expect(getTask(id)!.status).toBe('submitted');
+
+    // P1 单回合响应三断言（Task 13，spec 2026-11-24 §12.1 锁 1 后半）：
+    // ① 全程零 systemKickoff 唤醒——链事件到 routeUserChat 无路径（Task 5 通道
+    //    退役；若复活，deliver* 会经 this.routeUserChat 被上方 spy 计入）
+    expect(routeUserChatKickoffCount()).toBe(0);
+    // ② 用户没有补充消息——队长恰一条顶层消息行（一个周期 = 队长一个回合 =
+    //    一条顶层 agent 气泡行；唤醒复活的第二个回合会把计数翻成 2）
+    expect(topLevelLeaderRows(sessId)).toHaveLength(1);
+    // ③ 周期内不产生【待验收】行——deliverAcceptanceToPm 通道退役（Task 5），
+    //    验收状态经任务行 / 泳道 waiting_leader 呈现
+    expect(insertMessageRowsWithTaskPrefix(sessId, '【待验收】')).toHaveLength(0);
 
     // 守卫升级闭合后周期已终 → 队长按约销毁（§5.2 ② 语义——与 ③ endCycle
     // 后销毁同款；C1 时锚点 open 常驻的证据已随守卫主路径迁移）
