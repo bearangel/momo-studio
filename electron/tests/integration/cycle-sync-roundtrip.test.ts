@@ -1,7 +1,7 @@
 // electron/tests/integration/cycle-sync-roundtrip.test.ts
 //
 // 对话周期模型 C1 Task 6：周期同步端到端回归锁（spec 2026-11-22 §4/§5 + §11 锁 1/4/5/6）。
-// 四场景在真实全链（RouterService + internal-event-bridge + AgentRunner/WarmPool +
+// 五场景在真实全链（RouterService + internal-event-bridge + AgentRunner/WarmPool +
 // runTaskChatLoop + dispatchRegistry + lifecycle 账本 + 真实 SQLite）上走完周期闭环：
 //
 //   ① 周期同步（§11 锁 1）——用户消息开周期 → 队长一回合内并行派 3 链 → 同步挂起
@@ -16,10 +16,16 @@
 //      收尾轮上下文无周期结束注入行 / 工具结果非 cycle_ended 标记）+ 汇总卡
 //      user_ended / 未收口链一律 interrupted + 锚点 closed + 子进程周期语境清。
 //      旧「用户结束周期 → 部分结果语境聚合」全链已随 P2 退役（真实停止入口
-//      stopAll 的 abort 层直接中断队长流——Task 3/7 接线）
+//      stopAll 的 abort 层直接中断队长流——⑤ 锁全链）
 //   ④ 恢复（§5.2 / Review Focus ③）——挂起期 kill 队长 → 锚点行在库（周期不丢）
 //      → 重启对账 reconcileDispatchTasksAtBoot（P1 机器）收口未完链 + 已完链
 //      回执在库 → 用户消息唤醒经注入回落派发（车道已随进程消亡——steer 不可达）
+//   ⑤ 停止全链（P2 §8.2，2026-11-25 Task 7）——stopAll 六步急停真链路收口：
+//      2 链并行挂起 → stopAll → 队长流 aborted（恰一条顶层队长消息行——与 ③ 裸
+//      endCycle 的关键区别：③ abort 级联回执驱动收尾轮，⑤ 直接 abort 队长流、
+//      无收尾轮零新行）+ 链全 cancelled + 锚点 closed + user_ended 汇总卡（未收口
+//      链 interrupted）+ 零 systemKickoff / 零 steer + 人工请求全 cancelled →
+//      停止后用户发新消息开新周期（新锚点 #2 + 队长新回合——合法新周期非唤醒）
 //
 // 夹具保真度（momo-test-rules）：真实 RouterService / 桥 / runner / runTaskChatLoop
 // 全链——PM 与子 agent 的「子进程」是收 task-config 即在本进程跑真实回合的壳
@@ -106,6 +112,10 @@ import type { MessageRow } from '../../src/main/storage/messages/repo';
 import { handleStreamChunk, __resetEventBufferForTest } from '../../src/main/agent/stream-relay';
 import type { StreamChunk } from '../../src/main/agent/stream-chunk';
 import { getTask } from '../../src/main/storage/tasks/repo';
+import {
+  insertHumanRequest,
+  getHumanRequest,
+} from '../../src/main/storage/tasks/human-requests-repo';
 import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
 import { emitChildIpcMessage } from '../agent/child-ipc-sim';
 
@@ -344,6 +354,20 @@ function systemRows(): Array<{ eventType: string; body: string; taskId: string |
 function anchorPayload(): { cycleNo: number; taskIds: string[]; status: string } | null {
   const row = systemRows().find((r) => r.eventType === 'cycle_anchor');
   return row ? JSON.parse(row.body) : null;
+}
+
+/** 指定周期的锚点行 body（无该周期 → null）——⑤ 多周期场景（停止后新消息开
+ *  新周期）的断言源：anchorPayload 只取首条锚点行，周期 #2 起须按 cycleNo 定位 */
+function anchorPayloadOf(cycleNo: number): { cycleNo: number; taskIds: string[]; status: string } | null {
+  const row = systemRows().find((r) => {
+    if (r.eventType !== 'cycle_anchor') return false;
+    try {
+      return (JSON.parse(r.body) as { cycleNo?: number }).cycleNo === cycleNo;
+    } catch {
+      return false;
+    }
+  });
+  return row ? (JSON.parse(row.body) as { cycleNo: number; taskIds: string[]; status: string }) : null;
 }
 
 /** 全程以 systemKickoff 调用 routeUserChat 的次数（P1 Task 13 断言源）：
@@ -947,8 +971,10 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     }
 
     // 周期闭合后队长按约销毁（§5.2 ② 语义——与 ② guard 变体 :715 同款机器）：
-    // 收尾轮结束 → PM task-end → finalizeActiveTask → hasWaitingDispatchWork
-    // （无 waiting_human 派发任务 + 锚点已 closed → false）→ warmPool.release → kill。
+    // 收尾轮 end chunk → ephemeral 收尾分支（agent-runner.ts:456-466——PM 回合是
+    // taskId=null 的 ephemeral chat，end 即回收；task-end → finalizeActiveTask 是
+    // 任务驱动流的收尾段，此处不经过）→ hasWaitingDispatchWork（无 waiting_human
+    // 派发任务 + 锚点已 closed → false）→ warmPool.release → kill。
     // 评审 I-1 恢复：新测试既已锁「收尾轮会发生」，紧随其后的销毁同样是当前态
     // 行为，一删一留不自洽——user 停止分支的队长生命周期就此续锁
     await settleUntil(() => killCalls(rigs.pmRigs[0]!.child) > 0, '周期闭合后队长销毁');
@@ -1064,5 +1090,172 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     // 唤醒不翻周期：锚点仍 open（闭合归 C2 回合守卫 / 用户 endCycle）
     expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'open' });
     svc2.stop();
+  });
+
+  it('⑤ 停止全链（P2 §8.2）：stopAll 六步急停 → 队长流 aborted 无收尾轮 → 新消息开新周期', async () => {
+    installLlm([
+      [
+        {
+          type: 'tool_use',
+          toolCall: { id: 'k-a', name: 'dispatch:ui', arguments: { task: '实现模块A（慢链）' } },
+        },
+        {
+          type: 'tool_use',
+          toolCall: { id: 'k-b', name: 'dispatch:fe', arguments: { task: '实现模块B（慢链）' } },
+        },
+        { type: 'done', finishReason: 'tool_use' },
+      ],
+      // 停止后新回合（新周期 #2）：派一条快链（不挂闸门，立即完成）
+      [
+        {
+          type: 'tool_use',
+          toolCall: { id: 'k-c', name: 'dispatch:be', arguments: { task: '停止后的新链' } },
+        },
+        { type: 'done', finishReason: 'tool_use' },
+      ],
+      // 新周期聚合终文（其后守卫拦截的续跑轮走「脚本耗尽兜底」——与 ① 同机器）
+      [
+        { type: 'text', content: '新周期聚合完成' },
+        { type: 'done', finishReason: 'stop' },
+      ],
+    ]);
+    // 双慢链闸门：两链都挂起 → 队长单回合挂起等待（周期 #1 open）。
+    // gatePromise 恒不 resolve——子回合的唯一出口是 stopAll 的 abort 级联
+    //（chatStream race 的 abort 腿），正是「挂起中被急停」的场景形态
+    gatePromise = new Promise<void>(() => {});
+    gateMatch = (content) => content.includes('慢链');
+
+    const rigs = mkCycleRigs();
+    svc = rigs.svc;
+    setBridgeRouter(svc);
+
+    await svc.routeUserChat({
+      sessionId: sessId,
+      assignmentId: 'inst-pm',
+      body: '并行两个慢链模块',
+      streamSessionId: 'ss-pm-stop1',
+    });
+    await settleUntil(
+      () =>
+        dispatchContents().length >= 2 &&
+        dispatchContents().every((c) => dispatchRegistry.get(c.task_id as string)?.status === 'in_flight'),
+      '2 条慢链均派出并 in_flight',
+    );
+    const chainA = dispatchContents()[0]!.task_id as string;
+    const chainB = dispatchContents()[1]!.task_id as string;
+    expect(anchorPayloadOf(1)).toMatchObject({ cycleNo: 1, status: 'open' });
+    expect(anchorPayloadOf(1)!.taskIds).toEqual([chainA, chainB]);
+    expect(pmChatCalls).toHaveLength(1); // 队长单回合挂起（未进第二回合）
+
+    // ④ 前置夹具：队长提问形态的 pending 人工请求（taskId=null）+ 会话外对照
+    //    （scope 证据——stopAll 只关本会话请求，看板验收卡不在急停 scope）
+    const leaderQuestion = insertHumanRequest({
+      sessionId: sessId,
+      taskId: null,
+      kind: 'question',
+      title: '队长提问',
+      prompt: '停止前挂起的提问',
+    });
+    const otherSession = insertSession({ workspaceId: 'ws', title: '会话外验收卡' });
+    const outOfScope = insertHumanRequest({
+      sessionId: otherSession.id,
+      taskId: null,
+      kind: 'acceptance',
+      title: '看板验收卡',
+      prompt: '与本次停止无关',
+    });
+
+    // ── 急停（六步真链路；返回形状 = 命中流 runner 数 / 取消链数）──
+    const out = svc.stopAll(sessId);
+    expect(out).toEqual({ stoppedStreams: 3, cancelledChains: 2 });
+
+    // 队长流 aborted：恰一条顶层队长消息行（停止不新增队长行——与 ③ 裸 endCycle
+    // 的关键区别：③ 由 abort 级联回执驱动收尾轮，⑤ 的 stopAll ③ 步直接 abort
+    // 队长 ephemeral 流、无收尾轮）；PM 不进第二回合
+    await settleUntil(
+      () => topLevelLeaderRows(sessId).length === 1 && topLevelLeaderRows(sessId)[0]!.status === 'aborted',
+      '队长流 aborted（恰一条顶层队长消息行）',
+    );
+    expect(pmChatCalls).toHaveLength(1);
+    // abort IPC 命中队长 ephemeral 流（③ 步 abortTasksBySession 按 executionSessionId）
+    expect(
+      rigs.pmRigs[0]!.sent.some((m) => m.type === 'abort' && m.streamSessionId === 'ss-pm-stop1'),
+    ).toBe(true);
+    // 两条子流同样 aborted（② 广播 + ③ 会话广播双路命中；行经真实 handleStreamChunk 落库）
+    await settleUntil(
+      () =>
+        dispatchContents().every((c) => {
+          const row = listMessagesBySession(sessId).find(
+            (m) => m.streamSessionId === c.sub_stream_session_id,
+          );
+          return row?.status === 'aborted';
+        }),
+      '两条子流 aborted',
+    );
+
+    // 链全部 cancelled（registry + 账本投影——任务行不显式取消，经 ledger 投影落 cancelled）
+    expect(dispatchRegistry.get(chainA)?.status).toBe('cancelled');
+    expect(dispatchRegistry.get(chainB)?.status).toBe('cancelled');
+    expect(getTask(chainA)!.status).toBe('cancelled');
+    expect(getTask(chainB)!.status).toBe('cancelled');
+
+    // 锚点 closed + 汇总卡 user_ended（⑤ 步 endCycle('user')——Task 2 停止语义：
+    // 未收口链一律 interrupted + 零问题包登记）
+    expect(anchorPayloadOf(1)).toMatchObject({ cycleNo: 1, status: 'closed', taskIds: [chainA, chainB] });
+    const summaryRow = systemRows().find((r) => r.eventType === 'cycle_summary');
+    expect(summaryRow).toBeDefined();
+    const summary = JSON.parse(summaryRow!.body) as {
+      variant: string;
+      verdicts: Array<{ taskId: string; outcome: string; note: string }>;
+      conclusion: string;
+      questionBundleRef?: number;
+    };
+    expect(summary.variant).toBe('user_ended');
+    const byTask = new Map(summary.verdicts.map((v) => [v.taskId, v.outcome] as const));
+    expect(byTask.get(chainA)).toBe('interrupted');
+    expect(byTask.get(chainB)).toBe('interrupted');
+    expect(summary.conclusion).toContain('由用户停止');
+    expect(summary.conclusion).toContain('2 已中断');
+    expect(summary.questionBundleRef).toBeUndefined();
+
+    // ④ 人工请求全 cancelled（会话内）——会话外看板验收卡不在 scope（对照）
+    expect(getHumanRequest(leaderQuestion.id)?.status).toBe('cancelled');
+    expect(getHumanRequest(outOfScope.id)?.status).toBe('pending');
+
+    // 零 systemKickoff 唤醒 + 零聚合 steer（含注入面——停止不注入任何标记；
+    // spy 抛错防空洞绿：计数必须来自真实 routeUserChat 测量）
+    expect(routeUserChatKickoffCount()).toBe(0);
+    expect(
+      [...rigs.pmRigs, ...rigs.subRigs].flatMap((r) => r.sent).some((m) => m?.type === 'steer'),
+    ).toBe(false);
+
+    // 无收尾轮 → 队长按约销毁（aborted ephemeral end → 直接回收；① ③ 的
+    // 「闭合后销毁」同语义，此处不经收尾轮）
+    await settleUntil(() => killCalls(rigs.pmRigs[0]!.child) > 0, '停止后队长销毁（无收尾轮直接回收）');
+
+    // ── 停止后用户发新消息 → 新周期（合法新周期非唤醒）：新锚点 #2 + 队长新回合 ──
+    await svc.routeUserChat({
+      sessionId: sessId,
+      assignmentId: 'inst-pm',
+      body: '换一个模块继续',
+      streamSessionId: 'ss-pm-stop2',
+    });
+    await settleUntil(() => dispatchContents().length >= 3, '新周期链派出');
+    const chainC = dispatchContents()[2]!.task_id as string;
+    // 新锚点（新周期 #2——由新派发生成，非旧周期续用）
+    expect(anchorPayloadOf(2)).toMatchObject({ cycleNo: 2, taskIds: [chainC] });
+    // 旧周期不被新消息翻动：锚点 #1 仍 closed、旧链仍 cancelled
+    expect(anchorPayloadOf(1)).toMatchObject({ cycleNo: 1, status: 'closed' });
+    expect(dispatchRegistry.get(chainA)?.status).toBe('cancelled');
+    // 队长开新回合：第二条顶层队长消息行（新流 id；守卫收口后终态 done——
+    // 一个周期 = 一条顶层消息行，两条行 = 两个回合各一条）
+    await settleUntil(
+      () => topLevelLeaderRows(sessId).length === 2 && topLevelLeaderRows(sessId)[1]!.status === 'done',
+      '新回合完整跑通（第二条顶层队长行 done）',
+    );
+    expect(topLevelLeaderRows(sessId).map((r) => r.streamSessionId)).toEqual(['ss-pm-stop1', 'ss-pm-stop2']);
+    expect(anchorPayloadOf(2)?.status).toBe('closed'); // 新周期经守卫升级闭合（① 同机器）
+    // 新回合来自用户消息——合法新周期非唤醒（全程零 systemKickoff 成立）
+    expect(routeUserChatKickoffCount()).toBe(0);
   });
 });
