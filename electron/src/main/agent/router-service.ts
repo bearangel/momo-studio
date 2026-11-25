@@ -973,7 +973,7 @@ export class RouterService {
     // registeredCycleChainIds 同一口径。锚点全量会让丢失链（驱逐 / 崩溃重启
     // 后 registry 无记录）经本通道重新进集：子进程 wait_chains 对其注册等待
     // 而回执生产者已不存在——R17 堵住的挂起复发。新锚点分支的首链刚
-    // register 必在册，[taskId] 即过滤结果。
+    // register 必在册，快照与 open 分支共用同一交集聚合函数（见下方分支内）。
     if (roomId !== '' && isSessionLeader(roomId, dispatchFrom)) {
       try {
         const probe = hasOpenCycle(roomId);
@@ -985,7 +985,10 @@ export class RouterService {
           cycleTaskSnapshot = registeredCycleChainIds(roomId, cycleNo);
         } else {
           cycleNo = insertCycleAnchor(roomId, [taskId]);
-          cycleTaskSnapshot = [taskId];
+          // 新锚点分支与 open 分支同口径取快照（P4 测试补强⑨）：不再以
+          // 「[taskId] 即过滤结果」的等价性假设直写——链刚 register 必在册，
+          // 交集聚合函数返回同值；两分支共用同一收敛函数防口径漂移
+          cycleTaskSnapshot = registeredCycleChainIds(roomId, cycleNo);
           armCycleHardTimeout(roomId, cycleNo, () => this.endCycle(roomId, 'timeout'));
         }
         const pmRunner = this.opts.runners.get(dispatchFrom);

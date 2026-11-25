@@ -176,13 +176,20 @@ export interface DispatchReply {
 }
 
 /**
+ * 缓存回执的合法状态空间（P4 测试补强⑧收窄）：四个回执终态。控制标记
+ * injected / cycle_ended 不是回执（resolveCycleInject / resolveCycleEnded 的
+ * 返回值），进缓存会让 wait_chains 把标记当结果立即返回——收窄后这类误写
+ * 直接编译失败。
+ */
+export type ChainReceiptStatus = Exclude<ReplyStatus, 'injected' | 'cycle_ended'>;
+
+/**
  * 缓存回执（子进程侧，taskId 即表的键）：等待返回时写入，或无等待者匹配但属于
- * 本会话周期链集的终态回执写入；wait_chains 即时读取。实际只会存四个回执终态
- * （控制标记不进缓存，否则 wait_chains 会把标记当回执立即返回）；status 沿用
- * ReplyStatus 是为了不另起一套状态空间。
+ * 本会话周期链集的终态回执写入；wait_chains 即时读取。status 收窄为
+ * ChainReceiptStatus（四个回执终态）——控制标记不进缓存。
  */
 export interface ChainReceipt {
-  status: ReplyStatus;
+  status: ChainReceiptStatus;
   body: string;
   toolCallsUsed: number;
   /**
@@ -246,10 +253,12 @@ function enforceWaitReceiptsCap(): void {
 /**
  * 回执入缓存的唯一写入口（等待返回 / 迟到的中断链回执 / 周期链集回执三处共用）：
  * 每次写入后维持容量上限；同 taskId 重写即覆盖（以最新回执为准）。
+ * reply 的 status 收窄为 ChainReceiptStatus——控制标记（injected / cycle_ended）
+ * 在类型层面即被挡在缓存之外（P4 测试补强⑧）。
  */
 function cacheChainReceipt(
   taskId: string,
-  reply: DispatchReply,
+  reply: DispatchReply & { status: ChainReceiptStatus },
   ackSessionId: string,
   ackAgentUserId: string,
 ): void {
@@ -1172,8 +1181,10 @@ export function handleTaskReply(content: Record<string, unknown>): void {
   clearTimeout(pending.timer);
   pendingReplies.delete(reply.task_id);
   // 终态回执一律 resolve 并带真实状态（成功 / 失败的区分在 replyToToolResult）；
-  // 等待返回即入回执缓存——ack 身份取注册时的 entry（与派发事件同源）
-  const resolved: DispatchReply = {
+  // 等待返回即入回执缓存——ack 身份取注册时的 entry（与派发事件同源）。
+  // status 注解已收窄：此处 reply.status 经上方 in_progress 早退收窄为四终态
+  //（in_progress 不是终态、控制标记不经 parseTaskReply——缓存类型不变量成立）
+  const resolved: DispatchReply & { status: ChainReceiptStatus } = {
     taskId: reply.task_id,
     status: reply.status,
     body: reply.body,

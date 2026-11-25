@@ -611,8 +611,12 @@ describe('预算耗尽的收尾统一（设计 §6.10）', () => {
           undefined,
           SSI,
         );
-        // 夹具语义锁：追扣到 -1 后第二轮不传 tools（预算耗尽不传工具）
+        // 夹具语义锁：追扣到 -1 后第二轮不传 tools（预算耗尽不传工具）——
+        // 断言补强（P4 测试补强⑥）：chatStream 第 2 调用的 tools 实参必须为
+        // undefined（预算耗尽 = 机械收口，模型无工具可调只能输出终文；
+        // 若误传工具表，模型可能继续烧已耗尽的预算 → 断言红）
         expect(chatStream).toHaveBeenCalledTimes(2);
+        expect(chatStream.mock.calls[1]![1]).toBeUndefined();
       } else {
         const chatStream = scriptProvider([finalText('总结')]);
         vi.mocked(createLLMProvider).mockReturnValue({ chat: vi.fn(), chatStream } as never);

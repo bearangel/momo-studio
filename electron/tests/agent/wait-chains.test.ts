@@ -233,6 +233,37 @@ describe('②③④ wait_chains 执行体（dispatch-wait 级）', () => {
     expect(ackContents().some((c) => c.task_id === taskId)).toBe(true);
   });
 
+  it('② 补：中断链迟到终态回执不走「迟到」warn 路径——入子进程缓存（P4 测试补强①）', async () => {
+    const cfg = makeConfig();
+    const p1 = executeDispatch('ui', 'A 任务', cfg, 'ss-r1b', 'ss-pm-w2b', sessChatId);
+    const taskId = dispatchContents()[0]!.task_id as string;
+    handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
+    expect(resolveCycleInject('ss-pm-w2b', '决策注入')).toHaveLength(1);
+    await p1;
+
+    // 中断链迟到终态：中断册（resolveCycleInject 登记）命中 → 子进程缓存，
+    // 不丢失也不 warn——dispatch-wait 的「迟到 task_reply」console.warn 只服务
+    // 集外真迟到回执。咬合点：若中断册分支被删/失配，回执会跌进 warn 路径
+    // （handleTaskReply 无等待者兜底分支）→ 本断言红
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      handleTaskReply({ task_id: taskId, status: 'completed', body: '结果A', tool_calls_used: 2 });
+      expect(warnSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+    }
+    // 正面 sanity：回执已入缓存——wait_chains 立即收割（不挂起、不注册等待）
+    let result: WaitChainsResult | undefined;
+    await Promise.race([
+      executeWaitChains([taskId], cfg, sessChatId, 'ss-pm-w2b').then((r) => {
+        result = r;
+      }),
+      vi.advanceTimersByTimeAsync(5).then(() => undefined),
+    ]);
+    expect(result).toBeDefined();
+    expect(result!.done).toEqual([{ taskId, status: 'completed', body: '结果A', toolCallsUsed: 2 }]);
+  });
+
   it('③ 混合态：1 链决策轮 settle（缓存即时）+ 2 链在途（注册等待）→ 全部 settle 后一并回注；周期语境无 stage 超时', async () => {
     const cfg = makeConfig();
     const p1 = executeDispatch('ui', '任务一', cfg, 'ss-r1', 'ss-pm-w3', sessChatId);

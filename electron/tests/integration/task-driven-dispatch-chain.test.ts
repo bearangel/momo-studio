@@ -202,6 +202,66 @@ describe('task-driven dispatch chain（Matrix event → RouterService → AgentR
     expect(otherRunner.notifyTaskReply).not.toHaveBeenCalled();
   });
 
+  it('task_reply progress_pct → notifyTaskReply progressPct 透传；非数值剔除（P4 测试补强⑤）', async () => {
+    // 心跳链路的中间一段：runtime 产出 progress_pct（生成端
+    // dispatch-heartbeat.test.ts 锁）→ routeTaskReply snake→camel 映射 →
+    // runner.notifyTaskReply → child.send task-reply 原样携带。本锁钉住映射段
+    // ——漏映射会让队长侧心跳进度条静默消失（in_progress 不入缓存，无从兜底）
+    const pmRunner = { executeTask: vi.fn(), notifyTaskReply: vi.fn() };
+    const runners = new Map<string, AgentRunner>([
+      ['inst-pm', pmRunner as unknown as AgentRunner],
+    ]);
+    const svc = new RouterService({
+      runners,
+      dispatcher: { tryPickup: vi.fn() } as never,
+    });
+
+    await svc.routeEvent(
+      mkMockEvent(
+        'io.momo-studio.task_reply',
+        {
+          body: '子任务运行中',
+          task_id: 't-progress',
+          status: 'in_progress',
+          progress_pct: 35,
+          tool_calls_used: 7,
+          reply_to: 'inst-pm',
+        },
+        'inst-sub',
+      ),
+      'inst-sub',
+      null,
+    );
+    expect(pmRunner.notifyTaskReply).toHaveBeenCalledTimes(1);
+    expect(pmRunner.notifyTaskReply).toHaveBeenCalledWith(
+      expect.objectContaining({
+        taskId: 't-progress',
+        status: 'in_progress',
+        progressPct: 35,
+        toolCallsUsed: 7,
+      }),
+    );
+
+    // 形状 gate：progress_pct 非 number（如字符串）→ 不透传 progressPct 字段
+    await svc.routeEvent(
+      mkMockEvent(
+        'io.momo-studio.task_reply',
+        {
+          body: '坏形状心跳',
+          task_id: 't-progress-bad',
+          status: 'in_progress',
+          progress_pct: '90%',
+          reply_to: 'inst-pm',
+        },
+        'inst-sub',
+      ),
+      'inst-sub',
+      null,
+    );
+    const bad = pmRunner.notifyTaskReply.mock.calls[1]![0] as Record<string, unknown>;
+    expect(bad.progressPct).toBeUndefined();
+  });
+
   it('task_reply 无 reply_to → 广播所有 runner（向后兼容）', async () => {
     const r1 = { executeTask: vi.fn(), notifyTaskReply: vi.fn() };
     const r2 = { executeTask: vi.fn(), notifyTaskReply: vi.fn() };

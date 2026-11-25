@@ -865,6 +865,10 @@ describe('P1 Task 5：回执不唤醒', () => {
     vi.mocked(insertMessage).mockImplementationOnce(() => { throw new Error('db down'); });
     expect(() => svc.onPmIdle('inst-pm')).not.toThrow();
     expect(routeUserChatSpy).not.toHaveBeenCalled();
+    // 零行断言（P4 测试补强④）：落库失败 = 行缺由日志留痕（persistChainReceipt
+    // 的「行在即送达」契约），不得留半截行——任何写入残留都会让下一轮查重
+    // hasReceiptRow 误命中、真实回执反被跳过
+    expect(hasReceiptRow(sessChatId, 'T-nowake-2')).toBe(false);
   });
 
   it('裁决注入通道已关：落【需裁决】行，不唤醒', async () => {

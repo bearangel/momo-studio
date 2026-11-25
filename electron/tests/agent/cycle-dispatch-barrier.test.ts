@@ -47,17 +47,10 @@ import {
   executeDispatch,
   handleTaskReply,
   handleCycleContextIpc,
-  replyToToolResult,
   __resetCycleStateForTest,
 } from '../../src/main/agent/dispatch-wait';
+import { completedToolResult } from './completed-tool-result';
 
-/**
- * completed 派发的工具结果文本：回执正文 + 设计 2026-11-24 §6.2 的系统附注。
- * 附注原文由 dispatch-result-shape.test.ts 锁定；这里只要求「正文逐字，其后恰为
- * 统一附注」。附注内插真实链 ID——故须传入该链的 taskId。
- */
-const completedToolResult = (taskId: string, body: string): string =>
-  body + replyToToolResult({ taskId, status: 'completed', body: '', toolCallsUsed: 0 });
 import {
   insertCycleAnchor,
   appendCycleTask,
@@ -552,6 +545,45 @@ describe('③ routeDispatch 派发时锚点', () => {
 
     expect(anchorRows()).toBe(1);
     expect(cycleTaskIds(sessChatId, 1)).toEqual(['t1']);
+  });
+
+  it('followup_round 且无 open 周期 → 照过锚点门开新周期（豁免撤销防回潮，P4 测试补强⑦）', async () => {
+    // 设计 2026-11-24 §6.3 撤销 followup_round 豁免：原假设「追问沿用原链
+    // taskId，已在锚点集合」只对同周期追问成立。防回潮锁：若锚点门重新豁免
+    // followup_round（无 open 周期时跳过锚点维护），本用例全断言红——追问轮
+    // 退回渐进超时、回执在周期外唤醒队长（正是豁免期的老毛病）
+    const pmRunner = {
+      executeTask: vi.fn(async () => ({ streamSessionId: 'ss-pm' })),
+      notifyCycleContext: vi.fn(),
+    } as unknown as AgentRunner;
+    const subRunner = {
+      executeTask: vi.fn(async () => ({ streamSessionId: 'ss-sub' })),
+      notifyCycleContext: vi.fn(),
+    } as unknown as AgentRunner;
+    const svc = new RouterService({
+      runners: new Map([['inst-pm', pmRunner], ['inst-sub1', subRunner]]),
+    });
+    await svc.routeEvent(
+      {
+        getType: () => 'io.momo-studio.dispatch',
+        getContent: () => ({
+          body: '跨周期追问', task_id: 't-fu-new', dispatch_from: 'inst-pm', dispatch_to: 'inst-sub1',
+          sub_stream_session_id: 'ss-fu-new', followup_round: true,
+        }),
+        getSender: () => 'agent-inst-pm',
+        getRoomId: () => sessChatId,
+      },
+      'owner',
+      null,
+      'inst-sub1',
+    );
+    __resetDispatchRegistryForTest();
+
+    expect(anchorRows()).toBe(1);
+    expect(hasOpenCycle(sessChatId)).toMatchObject({ open: true, cycleNo: 1 });
+    expect(cycleTaskIds(sessChatId, 1)).toEqual(['t-fu-new']);
+    // 新锚点分支照发周期语境通知（链刚 register 必在册——快照即 [taskId]）
+    expect(pmRunner.notifyCycleContext).toHaveBeenCalledWith(sessChatId, 1, ['t-fu-new']);
   });
 
   it('跨周期追问旧链：旧链追加进当前周期', async () => {

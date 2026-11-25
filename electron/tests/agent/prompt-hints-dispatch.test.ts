@@ -42,9 +42,19 @@ describe('formatDispatchHint 派发提示退役回归锁（§6.9 / prompt 锁）
     expect(hint).toContain('wait_chains(taskIds)');
   });
 
-  it('§6.9 只整段替换编排教学：拆分原则与长任务自身管理两节原样保留', () => {
+  it('§6.9 只整段替换编排教学：拆分原则与长任务自身管理两节原样保留（逐行内容锁，P4 测试补强⑪）', () => {
     const hint = formatDispatchHint(leaderConfig());
     expect(hint).toContain('拆分原则');
     expect(hint).toContain('长任务自身管理');
+    // 两节逐行锁定（措辞漂移即红）：§6.9 只替换了编排教学节，这两节是保留面
+    // ——标题在场不等于内容未动，逐行锁防后续 prompt 改写顺手漂移
+    expect(hint).toContain('1. **当前任务**涉及 ≥3 个文件、多个模块、或含可并行子任务时，优先 dispatch 给合适的子 agent');
+    expect(hint).toContain('2. 每个子任务描述清晰、自包含（不要让子 agent 猜测上下文）');
+    expect(hint).toContain('3. 子 agent 完成后会有回执，PM 整合结果再回复用户');
+    expect(hint).toContain('4. 简单请求（<3 文件 / 单步）直接完成，不要为拆分而拆分');
+    expect(hint).toContain('5. 子任务相互独立时，在**同一次回复中连续发出多个 dispatch 工具调用**并行执行，不要拆到多轮（多轮 = 串行等待）');
+    expect(hint).toContain('- 多轮对话累积时调 `compact` 工具压缩上下文（结构化摘要由系统生成，无需你撰写总结）');
+    expect(hint).toContain('- 单段回复超 ~3KB 时调 `task_complete` 分段持久化（最多 5 段）');
+    expect(hint).toContain('- 大文件用 `read_file` 的 offset/limit 分页读取（默认 2000 行/次）');
   });
 });

@@ -71,6 +71,26 @@ export function hasOpenLeaderQuestion(taskId: string, cycleNo: number): boolean 
 }
 
 /**
+ * 队长代问链的「判定即登记」收口（P4 测试补强⑩收口）：守卫看到绑链待答复
+ * question（周期号一致）就地登记问题包（source='leader'——与 5.3 决议 A 的
+ * 周期内主动升级复用同一登记面）并报告已表态。判定与登记必须同点发生：
+ * 拆开后「判为已表态不登记」会让汇总卡 verdicts / questionBundleRef 失去
+ * escalated 渲染依据；幂等由登记面承接（重复判定保留首条登记，与第 1 步
+ * 登记面同纪律）。
+ * @returns true = 该链已表态（队长已代问），调用方跳过未决收集
+ */
+function settleLeaderQuestionChain(taskId: string, sessionId: string, cycleNo: number): boolean {
+  if (!hasOpenLeaderQuestion(taskId, cycleNo)) return false;
+  registerCycleEscalation(taskId, {
+    sessionId,
+    cycleNo,
+    source: 'leader',
+    note: '队长已代问用户，等待答复',
+  });
+  return true;
+}
+
+/**
  * 逐链裁决周期链群的未决面（spec §6.1/§6.4）。判定序（先命中先判）：
  *   1. 问题包登记表命中且**周期号一致** → 已表态（escalated = 周期视角合法
  *      终态）——T3 minor 修正：登记按 taskId 全局去重，跨周期残留（链在旧
@@ -78,8 +98,7 @@ export function hasOpenLeaderQuestion(taskId: string, cycleNo: number): boolean 
  *      未决链被旧登记误放行
  *   1.5 队长已就该链向用户提问（request_human 绑链、周期号一致的待答复
  *      question，P1 Task 9）→ 判为已表态并**就地登记**问题包（source='leader'
- *      ——与 5.3 决议 A 的周期内主动升级复用同一登记面：守卫看到即收口，
- *      汇总卡 verdicts / questionBundleRef 据此渲染 escalated）
+ *      ——收口函数 settleLeaderQuestionChain，判定与登记同点发生）
  *   2. registry in_flight → 未决（needs_input outcome = 等待队长裁决；
  *      其余 = 执行中未终局）
  *   3. registry done/cancelled → 看任务行：submitted = 未决（两段式第二段
@@ -95,16 +114,7 @@ export function listUndecidedCycleChains(sessionId: string, cycleNo: number): Un
     const escalated = escalationRegistry.get(taskId);
     if (escalated !== undefined && escalated.cycleNo === cycleNo) continue;
     // 队长主动升级（P1 Task 9）：队长已代问用户 → 判为已表态并登记问题包
-    //（幂等——重复判定保留首条登记，与第 1 步登记面同纪律）
-    if (hasOpenLeaderQuestion(taskId, cycleNo)) {
-      registerCycleEscalation(taskId, {
-        sessionId,
-        cycleNo,
-        source: 'leader',
-        note: '队长已代问用户，等待答复',
-      });
-      continue;
-    }
+    if (settleLeaderQuestionChain(taskId, sessionId, cycleNo)) continue;
     const chain = dispatchRegistry.get(taskId);
     if (chain && chain.status === 'in_flight') {
       undecided.push({

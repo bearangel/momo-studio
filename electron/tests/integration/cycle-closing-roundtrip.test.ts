@@ -107,6 +107,7 @@ import { listMessagesBySession } from '../../src/main/storage/messages/repo';
 import { getTask } from '../../src/main/storage/tasks/repo';
 import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
 import { emitChildIpcMessage } from '../agent/child-ipc-sim';
+import { completedToolResult } from '../agent/completed-tool-result';
 
 const { runTaskChatLoop } = runtimeEntryMod;
 
@@ -115,14 +116,8 @@ const { runTaskChatLoop } = runtimeEntryMod;
 /** 周期用户注入合批窗口（router-service INJECT_DEBOUNCE_MS，spec §5.3 决议④） */
 const INJECT_DEBOUNCE_MS = 8_000;
 
-/**
- * completed 派发的工具结果文本：回执正文 + 设计 2026-11-24 §6.2 的系统附注。
- * 附注原文由 dispatch-result-shape.test.ts 锁定；这里只要求「正文逐字，其后恰为
- * 统一附注」——真实回执而非 injected / cycle_ended 标记的判别不受影响。
- * 附注内插真实链 ID——故须传入该链的 taskId。
- */
-const completedToolResult = (taskId: string, body: string): string =>
-  body + dispatchWaitMod.replyToToolResult({ taskId, status: 'completed', body: '', toolCallsUsed: 0 });
+// completedToolResult（completed 派发工具结果文本）已抽共享夹具：
+// tests/agent/completed-tool-result.ts（P4 测试补强②——四份内联定义去重）
 
 // === 夹具（cycle-sync-roundtrip.test.ts 同款骨架） ===
 
