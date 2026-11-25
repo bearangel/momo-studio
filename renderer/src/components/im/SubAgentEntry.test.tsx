@@ -13,7 +13,7 @@
 //
 // mock 纪律：store 边界真实 zustand store（setState 种入 task/lane/run-panel——
 // 渲染期不触发 ipc 调用，ipc Proxy 延迟求值零依赖）；纯函数真实执行不 mock。
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import type { AggregatedDispatch } from '../../lib/stream-aggregator';
 import type { LaneStatus, TaskRow } from '../../ipc/types';
@@ -483,7 +483,21 @@ describe('SubAgentEntry — 元信息（§9.1 右侧：进行中/已结束/缺�
 });
 
 describe('SubAgentEntry — 冻结快照（Task 5 气泡断开衔接：capture-on-flip）', () => {
-  const NOW = Date.now();
+  /**
+   * 定格断言基准时刻：冻结系统时钟（Task 6 双 ws 并发实测——collect→run 间隔
+   * 可达数秒，`12分 34秒` 会漂成 `35秒` 假红）。冻结后 startedAt 差值恒定。
+   */
+  let NOW = Date.now();
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-11-25T08:00:00Z'));
+    NOW = Date.now();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
 
   /** 断开时刻的链路：执行中 + 工具 5 次 */
   function seedActiveChain(): void {

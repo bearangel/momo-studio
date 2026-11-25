@@ -1104,9 +1104,10 @@ test.describe.serial('hub 分发链 / readonly 即时拒 / 版本链（M2.3 Task
     await winA!.getByLabel('组名').fill('e2e 分发组');
     await winA!.getByRole('button', { name: '创建', exact: true }).click();
 
-    // 监控台组头 + leader 镜像入口
+    // 监控台组头 + leader 镜像入口（2026-11-08 用户裁定：按钮文案「镜像工作空间…」→「同步配置」，
+    // 点击仍挂既有 MirrorWizard——e2e 选择器随之改名，防整条 serial 链被前置场景拦死）
     await expect(winA!.getByText('e2e 分发组').first()).toBeVisible({ timeout: 15000 });
-    await winA!.getByRole('button', { name: '镜像工作空间…' }).click();
+    await winA!.getByRole('button', { name: '同步配置' }).click();
 
     const wizard = winA!.getByRole('dialog', { name: '镜像工作空间向导' });
     await expect(wizard).toBeVisible();

@@ -40,6 +40,7 @@ import { MarkdownBody } from './MarkdownBody';
 import { TodoSection } from './TodoSection';
 import { SubAgentEntry } from './SubAgentEntry';
 import { ChangesChip } from './ChangesChip';
+import { BADGE_TONE_CLASSES } from '../ui/Badge';
 import { BubbleToolbar } from './BubbleToolbar';
 import { BudgetRenewalCard } from './BudgetRenewalCard';
 import type { StreamSegment } from '../../stores/stream.store';
@@ -75,9 +76,13 @@ const ROLLED_STATUS_TEXT = '已收到你的补充，回应见下方';
 /**
  * 断开徽章色调（P3-R14，预览 D 组 After 的 `.chip.plain` 定值）：中性
  * surface-3 + text-secondary——done 的 success 绿配上 Hourglass 等于「绿底
- * 绿沙漏还在喊完成」，与「回合仍在继续」自相矛盾。与 Badge neutral 同源 token。
+ * 绿沙漏还在喊完成」，与「回合仍在继续」自相矛盾。
+ *
+ * 直接引 `BADGE_TONE_CLASSES.neutral` 同源常量（Task 6 顺带项）：本串此前在
+ * 徽章表、SubAgentEntry tone 表、本文件各存一份，第三份拷贝即漂移面——
+ * P3-R12 改 neutral 时漏改一处就会出现「同语义两色」。
  */
-const ROLLED_TONE_CLS = 'bg-surface-3 text-secondary';
+const ROLLED_TONE_CLS = BADGE_TONE_CLASSES.neutral;
 
 /** 承接块空 taskIds（isRollRow=false 时保持 selector 输入引用稳定，零订阅开销） */
 const NO_TASK_IDS: readonly string[] = [];
