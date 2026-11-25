@@ -42,7 +42,9 @@ import { getTask } from '../storage/tasks/repo';
 import { getDb } from '../storage/db';
 import { writeStreamStartFailure, pushSessionMessage, pushLaneStatus, abortStreamBySessionId } from './stream-relay';
 import type { AdjudicationSignalPayload } from './tools/types';
-import type { DispatchAcceptanceEvent } from '../task/lifecycle-runs';
+// closeSessionHumanRequests 值导入（stopAll 步骤④）——人工请求写入必须经
+// lifecycle-runs 单点出口（唯一写者纪律），RouterService 不直写 repo
+import { closeSessionHumanRequests, type DispatchAcceptanceEvent } from '../task/lifecycle-runs';
 import type { AgentRunner, TaskConfig } from './agent-runner';
 import type { TaskDispatcher } from '../task/dispatcher';
 import { registerLane, getLane } from './session-lane';
@@ -1209,7 +1211,12 @@ export class RouterService {
    */
   private broadcastAbortDispatch(taskId: string, subStreamSessionId: string): void {
     for (const runner of this.opts.runners.values()) {
-      runner.abortStream(subStreamSessionId);
+      // typeof guard（endCycle b 步同法）：结构子集 runner / 损坏 runner 无此
+      // 方法——跳过而非抛穿（abort 广播是 fire-and-forget 增强，单 runner
+      // 缺席不阻断停止链路）
+      if (typeof runner.abortStream === 'function') {
+        runner.abortStream(subStreamSessionId);
+      }
     }
     logger.info('abort_dispatch 已广播', {
       taskId,
@@ -1393,21 +1400,106 @@ export class RouterService {
     respond('escalated');
   }
 
-  /** 会话级急停（spec §7.5，IPC session:stopAll）：全部流 + 全链 + 待投递队列 */
+  /**
+   * 会话级急停（spec §8.2，IPC session:stopAll / hub delegation stopSession 共用）。
+   * P2 停止切片起扩展为六步完整急停（执行序固定；各步 fail-soft 同族——单步
+   * 失败只 warn，不阻断后续步骤）：
+   *   ① clearPendingCycleInject——注入合批队列作废（先清，⑤ endCycle 回流拿
+   *      空集；停止竞态窗口内新到的消息走 fireCycleUserInject 的既有回落=新
+   *      回合，语义正确「停止后的下一句话开新周期」，§8.1.7）
+   *   ② dispatchRegistry.cancelBySession 循环（broadcastAbortDispatch + 账本
+   *      投影 + lane-status 推送）——既有
+   *   ③ runner.abortTasksBySession（executionSessionId 命中的全部活跃流，含
+   *      队长 ephemeral 流本身——与裸 endCycle 的区别：回合直接中断、无收尾
+   *      轮）；现在每条被中止流武装 5s 强杀兜底（agent-runner armForceKill，
+   *      与 abortStream 同款——race 快速路径失效时给出确定性终局）
+   *   ④ closeSessionHumanRequests——本会话全部 pending 人工请求置 cancelled
+   *      （链绑的验收/提问/授权 + taskId=null 的队长提问；与本次会话无关的
+   *      看板验收卡不在此 scope）
+   *   ⑤ endCycle(sessionId, 'user')——周期立即闭合出汇总卡（Task 2 语义：
+   *      不聚合、不登记、未收口链 verdict interrupted；无未闭合周期幂等 no-op）
+   *   ⑥ pendingDeliveries.clear()——排队回执不再于下一 idle 边沿投递——既有
+   *
+   * 任务行不显式取消（设计 §8.2 新增清单无此项）：链收口走 ② 的 registry
+   * cancel + 既有 settleChainsOnAgentStop（bootstrap 停止回调），任务行保持
+   * 未收口态由 verdict 兜住（cancelled / paused → interrupted）。
+   * 返回形状不变：{ stoppedStreams, cancelledChains }。
+   */
   stopAll(sessionId: string): { stoppedStreams: number; cancelledChains: number } {
-    const cancelled = dispatchRegistry.cancelBySession(sessionId);
-    for (const taskId of cancelled) {
-      const h = dispatchRegistry.get(taskId);
-      if (h?.subStreamSessionId) this.broadcastAbortDispatch(taskId, h.subStreamSessionId);
-      ledgerCancelDispatch(taskId); // D4：账本投影
-      this.maybePushLaneStatus(taskId); // lane-status：取消终态即时推送
+    // ① 注入合批队列作废（先清——⑤ 的 endCycle 回流拿空集，停止中入队的
+    //    补充消息作废而非回流派发）
+    try {
+      clearPendingCycleInject(sessionId);
+    } catch (err) {
+      logger.warn('stopAll 清注入队列失败（继续后续步骤）', {
+        sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
+    // ② 链取消：registry cancel + abort 广播 + 账本投影 + lane-status 推送
+    //    （子操作各自内置 fail-soft：safeSend / ledgerCancelDispatch /
+    //    maybePushLaneStatus 均有捕获；本层再兜整步）
+    let cancelled: string[] = [];
+    try {
+      cancelled = dispatchRegistry.cancelBySession(sessionId);
+      for (const taskId of cancelled) {
+        const h = dispatchRegistry.get(taskId);
+        if (h?.subStreamSessionId) this.broadcastAbortDispatch(taskId, h.subStreamSessionId);
+        ledgerCancelDispatch(taskId); // D4：账本投影
+        this.maybePushLaneStatus(taskId); // lane-status：取消终态即时推送
+      }
+    } catch (err) {
+      logger.warn('stopAll 链取消失败（继续后续步骤）', {
+        sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    // ③ 中止流：全部 runner 按 executionSessionId 命中（含队长 ephemeral 流）；
+    //    单个 runner 异常只 warn——不阻断其余 runner 与后续步骤
     let stoppedStreams = 0;
     for (const runner of this.opts.runners.values()) {
-      if (runner.abortTasksBySession(sessionId)) stoppedStreams += 1;
+      try {
+        if (runner.abortTasksBySession(sessionId)) stoppedStreams += 1;
+      } catch (err) {
+        logger.warn('stopAll 中止 runner 流失败（继续其余 runner）', {
+          sessionId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
-    this.pendingDeliveries.clear(); // 排队回执不再于下一 idle 边沿投递
-    logger.info('stopAll 完成', { sessionId, stoppedStreams, cancelledChains: cancelled.length });
+    // ④ 本会话全部 pending 人工请求关闭（链绑 acceptance / taskId=null 队长提问）
+    let closedRequests = 0;
+    try {
+      closedRequests = closeSessionHumanRequests(sessionId);
+    } catch (err) {
+      logger.warn('stopAll 关闭人工请求失败（继续后续步骤）', {
+        sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    // ⑤ 周期立即闭合（Task 2 语义：user = 停止——不聚合、不登记、interrupted；
+    //    无未闭合周期幂等 no-op）
+    try {
+      const out = this.endCycle(sessionId, 'user');
+      logger.info('stopAll 周期闭合', {
+        sessionId,
+        outcome: out.status,
+        cycleNo: out.cycleNo,
+      });
+    } catch (err) {
+      logger.warn('stopAll 周期闭合失败（继续后续步骤）', {
+        sessionId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    // ⑥ 排队回执不再于下一 idle 边沿投递
+    this.pendingDeliveries.clear();
+    logger.info('stopAll 完成', {
+      sessionId,
+      stoppedStreams,
+      cancelledChains: cancelled.length,
+      closedRequests,
+    });
     return { stoppedStreams, cancelledChains: cancelled.length };
   }
 

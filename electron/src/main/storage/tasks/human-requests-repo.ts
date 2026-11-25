@@ -348,6 +348,22 @@ export function cancelPendingByTask(taskId: string): number {
     .run(Date.now(), taskId).changes;
 }
 
+/**
+ * 会话级急停（P2 停止切片 stopAll 步骤④）：本会话全部 pending 请求 → cancelled。
+ * WHERE 镜像 listPendingBySession（session_id 匹配 + pending），UPDATE 写法镜像
+ * cancelPendingByTask（status + updated_at 落账）。覆盖链绑的验收/提问/授权与
+ * taskId=null 的队长提问两形态（落行都带 session_id）；与该会话无关的看板验收
+ * 卡不命中。返回受影响条数（幂等：无 pending → 0）。
+ */
+export function cancelPendingBySession(sessionId: string): number {
+  return getDb()
+    .prepare(
+      `UPDATE human_requests SET status = 'cancelled', updated_at = ?
+       WHERE session_id = ? AND status = 'pending'`,
+    )
+    .run(Date.now(), sessionId).changes;
+}
+
 /** 超期扫描：deadline_at <= now 的 pending 行（keep_waiting 提醒判定同源）；
  *  未设 deadline 或已答/已终态的行不命中 */
 export function listDue(now: number): HumanRequestRow[] {

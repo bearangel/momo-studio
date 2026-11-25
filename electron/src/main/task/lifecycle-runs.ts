@@ -40,6 +40,7 @@ import {
   supersedePendingByRun,
   countPendingNonAcceptance,
   cancelPendingByTask,
+  cancelPendingBySession,
   insertHumanRequest,
   getHumanRequest,
   listByTask,
@@ -962,6 +963,17 @@ export function markTaskCancelled(taskId: string, reason?: string): void {
     transitionTaskStatus(taskId, 'cancelled');
   }
   cancelPendingByTask(taskId);
+}
+
+/**
+ * 会话级人工请求关闭单点（P2 停止切片 stopAll 步骤④，spec §8.2）：本会话全部
+ * pending 人工请求置 cancelled——链绑的验收/提问/授权与 taskId=null 的队长
+ * 提问两形态都按 session_id 命中；与本次会话无关的看板验收卡不在 scope。
+ * 经 repo 的 cancelPendingBySession 落账（唯一写者纪律的单点出口——
+ * RouterService 不直写 repo）。返回关闭条数（幂等：无 pending → 0）。
+ */
+export function closeSessionHumanRequests(sessionId: string): number {
+  return cancelPendingBySession(sessionId);
 }
 
 /**

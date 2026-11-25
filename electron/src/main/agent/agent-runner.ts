@@ -1113,12 +1113,25 @@ export class AgentRunner {
    * 主进程给出确定性终局：合成 end(interrupted) chunk 走完整落库路径
    * （messages → aborted 终态 + final 事件 + UI 推送），再 finalizeActiveTask
    * （kill 子进程 + 任务终态 + 进程组收割）。到期自查活跃表（幂等）——
-   * 期间正常收尾则 no-op。
+   * 期间正常收尾则 no-op。P2 停止切片（2026-11-25）提取为 armForceKill 私有
+   * 方法：abortStream 与 abortTasksBySession 共用同一兜底语义。
    */
   abortStream(streamSessionId: string): void {
     const active = this.activeTasks.get(streamSessionId);
     if (!active) return;
     this.safeSend(active.runtime.child, { type: 'abort', streamSessionId }, 'abort');
+    this.armForceKill(streamSessionId);
+  }
+
+  /**
+   * abort 后 5s 强杀兜底武装（abortStream / abortTasksBySession 共用——P2 停止
+   * 切片 Task 3 提取自 abortStream 原内联块，语义逐字同款）：到期自查活跃表
+   * （幂等——期间正常收尾则 no-op）；未终局则给出确定性终局：合成
+   * end(interrupted) chunk 走完整落库路径（messages → aborted 终态 + final
+   * 事件 + UI 推送），再 finalizeActiveTask（kill 子进程 + 任务终态 + 进程组
+   * 收割）。
+   */
+  private armForceKill(streamSessionId: string): void {
     const killTimer = setTimeout(() => {
       if (!this.activeTasks.has(streamSessionId)) return;
       logger.warn('abort 5s 未终局，强制回收 runner', { streamSessionId });
@@ -1177,6 +1190,10 @@ export class AgentRunner {
    * 内的活跃流都属该任务的执行语境。不清理活跃表：abort 后由
    * end/task-end 正常收尾（与 abortStream 同语义）。返回是否命中。
    *
+   * P2 停止切片（2026-11-25）：每条被中止流武装 5s 强杀兜底（armForceKill，
+   * 与 abortStream 逐字同款）——race 快速路径失效（子进程僵死）时由主进程
+   * 给出确定性终局。stopAll 急停经此入口命中队长 ephemeral 流本身。
+   *
    * 旁系隔离（2026-11-05）：exemptStreamIds 为他链在途 dispatch 流 id集（由
    * abortTasksBySessionEverywhere 从链注册表算出）——命中的流跳过不发 abort；
    * 未提供（旧调用方 / stopAll 关停全杀）不过滤。
@@ -1193,6 +1210,7 @@ export class AgentRunner {
         continue;
       }
       this.safeSend(active.runtime.child, { type: 'abort', streamSessionId: active.streamSessionId }, 'abort-by-session');
+      this.armForceKill(active.streamSessionId);
       hit = true;
     }
     return hit;
