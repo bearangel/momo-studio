@@ -15,7 +15,9 @@ import {
   entryElapsedMs,
   entryToolCount,
   entryVisualFor,
+  isChainInFlight,
   isEntryInFlight,
+  isRollStreamId,
   buildStreamTaskIdMap,
   collectRolledStreamIds,
   type EntryState,
@@ -262,6 +264,36 @@ describe('isEntryInFlight（P3-R7/P3-R11 单源：在途判定谓词）', () => 
     for (const status of ['completed', 'failed', 'timeout', 'aborted', 'delegated'] as const) {
       expect(isEntryInFlight({ kind: 'fallback', status })).toBe(false);
     }
+  });
+});
+
+describe('isChainInFlight（Task 5 评审 Minor ②：链口径在途谓词，承接块与派发段计数共用）', () => {
+  it('任务行非终态 → 在途；任务行终态压过 live 陈旧态 → 不在途', () => {
+    expect(isChainInFlight(makeTask({ id: 't1', status: 'in_progress' }), undefined)).toBe(true);
+    expect(isChainInFlight(makeTask({ id: 't1', status: 'in_progress' }), makeLane({ taskId: 't1', phase: 'active' }))).toBe(true);
+    // 任务行终态权威（accepted/rejected 终局不经 lane 推送——live 可能停在旧相位）
+    expect(isChainInFlight(makeTask({ id: 't1', status: 'completed' }), makeLane({ taskId: 't1', phase: 'active' }))).toBe(false);
+    expect(isChainInFlight(makeTask({ id: 't1', status: 'cancelled' }), undefined)).toBe(false);
+    expect(isChainInFlight(makeTask({ id: 't1', status: 'failed' }), undefined)).toBe(false);
+  });
+
+  it('任务行缺 + live 在场 → 按 live 相位；双缺 → queued 兜底（非终端，消费方需自辨空窗）', () => {
+    expect(isChainInFlight(undefined, makeLane({ taskId: 't1', phase: 'waiting_human' }))).toBe(true);
+    expect(isChainInFlight(undefined, makeLane({ taskId: 't1', phase: 'terminal' }))).toBe(false);
+    // 双缺回落 queued：本谓词无从分辨「还没开始」与「无从查证」——空窗段状态
+    // 回落由 AgentStreamBubble.isDispatchInFlight 承担（评审 Minor ② 的收敛方式）
+    expect(isChainInFlight(undefined, undefined)).toBe(true);
+  });
+});
+
+describe('isRollStreamId（Task 5 评审 Minor ③：滚动后缀判定单源）', () => {
+  it('#roll<N> 后缀命中（含二次滚动）；普通 ssi / 形近后缀不命中', () => {
+    expect(isRollStreamId('pm-1#roll1')).toBe(true);
+    expect(isRollStreamId('pm-1#roll12')).toBe(true);
+    expect(isRollStreamId('pm-1#roll1#roll2')).toBe(true);
+    expect(isRollStreamId('pm-1')).toBe(false);
+    expect(isRollStreamId('plan#rollback')).toBe(false);
+    expect(isRollStreamId('a#roll')).toBe(false);
   });
 });
 

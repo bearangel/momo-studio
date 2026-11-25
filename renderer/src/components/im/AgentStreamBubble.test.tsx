@@ -870,6 +870,12 @@ describe('AgentStreamBubble — 气泡断开衔接（§9.1 衔接段：rolled �
     // 图标换 Hourglass（预览 D 组 After：回合仍在继续，不是终结态）
     expect(chip.querySelector('svg.lucide-hourglass')).not.toBeNull();
     expect(chip.querySelector('svg.lucide-circle-check')).toBeNull();
+    // P3-R14：徽章 tone = 预览 D-After 的 plain（surface-3/text-secondary），
+    // 不再沿用 done 的 success 绿——绿底绿沙漏仍在喊「完成」（评审 I-3）
+    expect(chip.className).toContain('bg-surface-3');
+    expect(chip.className).toContain('text-secondary');
+    expect(chip.className).not.toContain('bg-status-success-tint');
+    expect(chip.className).not.toContain('text-status-success');
     // 状态行结构不变（圆角徽章容器仍在）
     expect(chip.className).toContain('rounded');
     expect(container.querySelector('button')).not.toBeNull();
@@ -1083,6 +1089,102 @@ describe('AgentStreamBubble — 气泡断开衔接（§9.1 衔接段：rolled �
     });
     expect(screen.queryByTestId('roll-carry-block')).not.toBeInTheDocument();
     expect(screen.queryByText(/继续等待/)).not.toBeInTheDocument();
+  });
+
+  it('中间代承接行（双 roll）只给断开标注 + 定格条目，不渲染 live 承接块（评审 I-1：P3-R5 不冲突）', () => {
+    const oldMsg = makeMessage({ id: 'm-old', streamSessionId: 'pm-1', status: 'done' });
+    const midMsg = makeMessage({ id: 'm-mid', streamSessionId: 'pm-1#roll1', status: 'done' });
+    const latestMsg = makeMessage({ id: 'm-latest', streamSessionId: 'pm-1#roll1#roll2', status: 'streaming' });
+    const child = makeMessage({
+      id: 'm-c1',
+      sender: '@sub:server',
+      streamSessionId: 'ss-1',
+      parentStreamSessionId: 'pm-1',
+      taskId: 't-1',
+    });
+    useSessionStore.setState({
+      messagesBySession: new Map([
+        [oldMsg.sessionId, [makeAnchor(2, ['t-1']), oldMsg, child, midMsg, latestMsg]],
+      ]),
+    });
+    useTaskStore.setState({
+      tasks: [makeTask({ id: 't-1', status: 'in_progress', title: '为登录页补齐 E2E 断言' })],
+    });
+    useLaneStore.setState({
+      laneStatusByTask: new Map([['t-1', makeLane({ taskId: 't-1', phase: 'active', toolCalls: 5 })]]),
+    });
+    const dispatch = makeDispatchSeg({ subStreamSessionId: 'ss-1', subAgentName: 'coder', status: 'executing' });
+    const midStream = makeStream({
+      messageId: 'm-mid',
+      status: 'done',
+      dispatches: [dispatch],
+      segments: [{ kind: 'dispatch', ...dispatch }],
+    });
+
+    // 中间代（a#roll1）：自身已被再滚 → 断开标注 + 定格条目，没有 live 承接块
+    const { rerender } = render(<AgentStreamBubble stream={midStream} message={midMsg} />);
+    expect(screen.getByText('已收到你的补充，回应见下方')).toBeInTheDocument();
+    expect(screen.getByText('coder')).toBeInTheDocument();
+    expect(screen.queryByTestId('roll-carry-block')).not.toBeInTheDocument();
+    expect(screen.queryByText(/继续等待/)).not.toBeInTheDocument();
+
+    // 最新代（a#roll1#roll2）：承接块在场且 N 不重复计数
+    rerender(
+      <AgentStreamBubble
+        stream={makeStream({ messageId: 'm-latest', status: 'streaming', text: '继续' })}
+        message={latestMsg}
+      />,
+    );
+    expect(screen.getByTestId('roll-carry-line').textContent).toBe('继续等待 1 个子 agent');
+  });
+
+  it('承接块排除正文已渲染的链（P3-R13）：本行派发段含 t-1 → t-1 只在正文一份且不计入 N', () => {
+    const { rollMsg } = seedRolledSession();
+    seedTwoChains();
+    const ownDispatch = makeDispatchSeg({
+      subStreamSessionId: 'ss-1',
+      subAgentName: 'coder',
+      status: 'executing',
+    });
+    render(
+      <AgentStreamBubble
+        stream={makeStream({
+          messageId: 'm-roll',
+          status: 'streaming',
+          dispatches: [ownDispatch],
+          segments: [{ kind: 'dispatch', ...ownDispatch }],
+        })}
+        message={rollMsg}
+      />,
+    );
+    // N = 承接块行数（t-2 一条）；正文已有的 t-1 不重复
+    expect(screen.getByTestId('roll-carry-line').textContent).toBe('继续等待 1 个子 agent');
+    const block = screen.getByTestId('roll-carry-block');
+    expect(within(block).getByText('req-analyst')).toBeInTheDocument();
+    expect(within(block).queryByText('coder')).not.toBeInTheDocument();
+    // 同一气泡内 coder 只出现一次（正文条目）
+    expect(screen.getAllByText('coder')).toHaveLength(1);
+  });
+
+  it('承接块位于气泡最开头（先于待办区与正文——brief「气泡开头」字面）', () => {
+    const { rollMsg } = seedRolledSession();
+    seedTwoChains();
+    render(
+      <AgentStreamBubble
+        stream={makeStream({
+          messageId: 'm-roll',
+          status: 'streaming',
+          text: '继续',
+          todos: [{ id: 'td-1', subject: '补齐断言', status: 'in_progress' }],
+        })}
+        message={rollMsg}
+      />,
+    );
+    const block = screen.getByTestId('roll-carry-block');
+    const todoHeader = screen.getByText('任务');
+    const bodyEl = screen.getByText('继续');
+    expect(block.compareDocumentPosition(todoHeader) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(block.compareDocumentPosition(bodyEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it('承接块起始即 N=0（未闭合周期链全收口）→ 整块不渲染（含标题行）', () => {

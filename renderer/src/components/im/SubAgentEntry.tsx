@@ -81,6 +81,12 @@ const ENTRY_ICON: Record<EntryIcon, typeof Clock> = {
  * P3 Task 5 顺带项：本表六格与 `BADGE_TONE_CLASSES` 逐字相同，直接引用同源
  * 常量（先例 lib/task-status.ts），杜绝「两处各写一份 class 串再漂移」。
  * 容器 text 色作用于状态图标；名/摘要/元信息各段显式设色（预览同构）。
+ *
+ * ⚠️ P3-R12 约束（改 BADGE_TONE_CLASSES.neutral 前必读）：neutral 必须是
+ * `bg-surface-3`——生产气泡（AgentStreamBubble）底色是 surface-2，条目若取
+ * surface-2 则行面与气泡同色「消失」（排队/已中断/已派出/终态未知四格）。
+ * 徽章与条目共用同源表，故 neutral 只能维持 surface-3（已获用户确认的补丁
+ * 预览方案 B）。
  */
 const ENTRY_TONE_CLS: Record<EntryTone, string> = BADGE_TONE_CLASSES;
 
@@ -186,7 +192,9 @@ export function SubAgentEntry({ segment, taskId, cycleNo, frozen = false }: SubA
         size={12}
         strokeWidth={1.75}
         aria-hidden
-        className={isExecutingVisual ? 'animate-spin' : undefined}
+        // 定格条目不再转（Task 5 评审 Minor ⑥）：已断开的旧气泡若还在转，等于
+        // 视觉上宣称「这条链此刻仍活着」，与定格语义相反
+        className={isExecutingVisual && !frozen ? 'animate-spin' : undefined}
       />
       {/* 子 agent 名占工具名位（text-primary 同位同色，非等宽——§9.1） */}
       <span className="shrink-0 text-primary">{segment.subAgentName}</span>

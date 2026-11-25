@@ -513,6 +513,10 @@ describe('SubAgentEntry — 冻结快照（Task 5 气泡断开衔接：capture-o
     );
     expect(container.querySelector('button')!.className).toContain('bg-surface-active');
     expect(screen.getByText('12分 34秒 · 工具 5 次')).toBeInTheDocument();
+    // 定格条目不再转（评审 Minor：已断开的旧气泡不该还在「活」转——冻结即静止）
+    const frozenIcon = container.querySelector('svg.lucide-loader-circle');
+    expect(frozenIcon).not.toBeNull();
+    expect(frozenIcon!.getAttribute('class') ?? '').not.toContain('animate-spin');
 
     act(() => {
       seedCompletedChain();

@@ -12,7 +12,7 @@
 //   经 deriveLanePhase 合成，与运行面板链卡同源）；取不到任务行时（派单
 //   空窗、已归档的历史会话）才回落到工具结果里的段状态（§9.2 回落表）。
 import type { AggregatedDispatch } from './stream-aggregator';
-import { deriveLanePhase } from './task-status';
+import { deriveLanePhase, type LaneStatusLike } from './task-status';
 import type { ImMessage, LanePhase, LaneStatus, TaskRow, TaskStatus } from '../ipc/types';
 
 /** 条目状态：chain = 链实时态（相位 + 任务行状态）；fallback = 工具结果段状态 */
@@ -53,6 +53,23 @@ export function isEntryInFlight(state: EntryState): boolean {
   return state.kind === 'chain'
     ? state.phase !== 'terminal'
     : state.status === 'executing' || state.status === 'queued';
+}
+
+/**
+ * 链在途谓词（chain 口径，Task 5 评审 Minor ②）：任务行 / live 推送经
+ * deriveLanePhase 合成的相位 ≠ terminal。气泡侧两处「在途」判定（承接块
+ * 行收集、正文派发段在途计数）共用本函数——相位口径只此一处，杜绝手写
+ * `!== 'terminal'` 的第三次复制。
+ *
+ * 注意：任务行与 live 双缺（派单空窗/归档）时 deriveLanePhase 回落 'queued'
+ * （非终端）——本谓词无从分辨「还没开始」与「无从查证」，消费方需自己对
+ * 无任务行的形态保留段状态回落（见 AgentStreamBubble.isDispatchInFlight）。
+ */
+export function isChainInFlight(
+  task: Pick<TaskRow, 'status'> | undefined,
+  live: LaneStatusLike | undefined,
+): boolean {
+  return deriveLanePhase(task, live) !== 'terminal';
 }
 
 /** 条目状态色（与徽章 tone / ToolCallChip 色调同源——§9.2 不新造色） */
@@ -166,6 +183,15 @@ export function buildStreamTaskIdMap(messages: ImMessage[]): Map<string, string>
 
 /** 消息滚动后缀（stream-relay L579：'<ssi>#roll<N>'，N 从 1 起自增） */
 const ROLL_SUFFIX_RE = /^(.+)#roll\d+$/;
+
+/**
+ * 本行 streamSessionId 是否带滚动后缀（即「承接行」——被滚动切开后承接后续
+ * 输出的新行）。Task 5 评审 Minor ③：判定口径只在 lib 定义一次，气泡侧
+ * 不再自备一份正则（二次滚动 `a#roll1#roll2` 同样命中——后缀在最右端）。
+ */
+export function isRollStreamId(streamSessionId: string): boolean {
+  return ROLL_SUFFIX_RE.test(streamSessionId);
+}
 
 /**
  * 已滚动的基础 streamSessionId 集（Task 5 旧气泡定格判定键）：行 ssi 带
