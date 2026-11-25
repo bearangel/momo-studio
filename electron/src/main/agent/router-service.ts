@@ -948,7 +948,7 @@ export class RouterService {
       if (pmStreamSessionId && pmRunner && typeof pmRunner.steer === 'function') {
         pmRunner.steer(
           pmStreamSessionId,
-          `【系统提示】任务链 ${safeTaskIdText(taskId)} 已有在途轮次，本次重复派发被拒绝——回执完成后会自动送达，无需重发。`,
+          `【系统提示】任务链 ${safeTaskIdText(taskId)} 已有在途轮次，本次重复派发被拒绝——该链在途等待仍在进行，回执会随原派发的结果返回，无需重发。`,
         );
       }
       return;

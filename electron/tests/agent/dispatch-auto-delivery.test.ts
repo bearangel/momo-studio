@@ -334,7 +334,7 @@ describe('routeDispatch 重复轮拒绝', () => {
     const steered = pmSpies.steer.mock.calls[0] as unknown as [string, string];
     expect(steered[0]).toBe('ss-pm-cur');
     expect(steered[1]).toContain('T-dup');
-    expect(steered[1]).toContain('自动送达');
+    expect(steered[1]).toContain('无需重发');
   });
 
   it('B3 回归锁：taskId 含路径穿越/非法字符 → 丢弃（不注册不派发）', async () => {

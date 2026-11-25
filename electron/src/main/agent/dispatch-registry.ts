@@ -65,7 +65,7 @@ export interface DispatchChainHandle {
   /** 最近一次心跳（或注册）时刻——死亡检测基准 */
   lastHeartbeatAt: number;
   completedAt?: number;
-  /** PM 空闲快照置位：在途链翻转后须补落行（cancelled 恒不投递） */
+  /** PM 空闲快照置位：在途链翻转后须补落行（仅 done 终态——cancelled 恒不投递） */
   awaitWake: boolean;
   /** 已投递标记——防同一终态重复落行 */
   delivered: boolean;

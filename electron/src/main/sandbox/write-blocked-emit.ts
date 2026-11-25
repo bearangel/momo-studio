@@ -228,9 +228,9 @@ export function handleToolGateAnswer(requestId: string, answer: ToolGateAnswerLi
   }
   // db-pro（spec 2026-11-17 §7-3）：db 形态载荷（{db:{connection,sql,opClass}}）
   // 无 dirs 可授——沙箱授予链路旁路；返回未消费（false）——答复走 answerHuman
-  // 兜底唤醒（2026-11-20 批准后续跑链：agent 回合已结束，靠注入【人工答复】续跑）
+  // 兜底投递（2026-11-20 批准后续跑链：agent 回合已结束，靠注入【人工答复】续跑）
   if (isDbGatePayload(row.payloadJson)) {
-    logger.info('tool_gate db 载荷——沙箱授予链路旁路（answerHuman 兜底唤醒会话）', { requestId });
+    logger.info('tool_gate db 载荷——沙箱授予链路旁路（answerHuman 向会话兜底投递）', { requestId });
     return false;
   }
   const gate = parseToolGatePayload(row);

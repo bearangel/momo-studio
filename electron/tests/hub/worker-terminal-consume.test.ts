@@ -359,7 +359,7 @@ describe('2) rejected：打回 → rejectTask 复用 + rework run#2 自动建 + 
     expect(settleDocked).toHaveBeenCalledWith(DELEGATION_ID, 'rejected');
   });
 
-  it('无 leader 接待目标 → 注入行照落推送、唤醒跳过（routeUserChat 零调用）', async () => {
+  it('无 leader 接待目标 → 注入行照落推送、投递跳过（routeUserChat 零调用）', async () => {
     const taskId = await seedSubmittedTask();
     const { ports } = consumePorts();
 

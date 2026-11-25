@@ -131,7 +131,7 @@ function envHasTag(pid: number): boolean {
 function readCwds(pids: number[]): Map<number, string> {
   const out = new Map<number, string>();
   // 分块：块内死 pid 走常态 exit-1、超时属偶发瞬时高压（实测单块 ≤100 pid
-  // 常态 0.11–0.3s，超时与候选规模无关）——分块缩小单次失败面，每块独立容错
+  // 常态 0.11–0.3s，数百 pid 单次约 0.1s——规模影响弱）——分块缩小单次失败面，每块独立容错
   const CHUNK = 100;
   // 阻塞预算（P4-R17）：本函数在主进程同步执行（boot 清扫 + 回合收尾），
   // 同步阻塞上界必须显式有界。数值依据：lsof 单块（≤100 pid）常态实测
@@ -171,15 +171,16 @@ function readCwds(pids: number[]): Map<number, string> {
       (typeof rec.message === 'string' && rec.message.includes('ETIMEDOUT'))
     );
   };
+  // 预算耗尽仍缺候选的累计计数（A3 日志聚合）：deadline 之后不再每个顶层
+  // 块 / 每个分半点各打一条——主循环结束后按累计仍缺 pid 数统一打一条，
+  // 避免重复刷屏。仅计数归集，弃杀判定与重试逻辑零变化。
+  let budgetAbandoned = 0;
   const runChunk = (chunk: number[], timeoutMs: number): void => {
     const remain = deadline - Date.now();
     if (remain <= 0) {
-      // 预算耗尽补日志（A3）：本函数不抛，外层 try/catch 看不到这类静默跳过，
-      // 10s 上界无法在真机验证——日志含仍缺 pid 数
-      logger.warn('readCwds 整批预算耗尽，剩余候选放弃（读不到 cwd 即跳过）', {
-        budgetMs: TOTAL_BUDGET_MS,
-        missingPids: chunk.length,
-      });
+      // 预算耗尽（A3）：本函数不抛，外层 try/catch 看不到这类静默跳过，
+      // 10s 上界无法在真机验证——累计仍缺 pid 数
+      budgetAbandoned += chunk.length;
       return;
     }
     try {
@@ -194,16 +195,16 @@ function readCwds(pids: number[]): Map<number, string> {
       // exit=1，但 stdout 仍输出可读 pid 的 cwd）：execFileSync 因非零
       // 退出码抛错，先解析 err.stdout 收割已成功部分，仅对仍缺的 pid
       // 分半重试——块内缺失 ≤1 时零级联调用，k（≥2）个死 pid 时最坏
-      // 2k−1 次级联（每层分半直至单 pid 落地）。超时（偶发瞬时高压）时
+      // 2k−2 次级联、含首次调用共 2k−1（每层分半直至单 pid 落地）。超时（偶发瞬时高压）时
       // stdout 为空或不完整——完整行照常收割、截断半行丢弃，等价于对仍缺
       // pid 全缺 → 走分半重试。单 pid 仍缺 = 已退出/权限，lsof 侧无可再试
       // 空间，按原语义跳过（读不到 cwd 即不在返回表，清扫侧自然跳过）。
       if (isTimeoutErr(err)) {
         // 超时补日志（A3）：3s 单块上界同样无法经外层 try/catch 观测——
-        // 日志含超时块的 pid 数
+        // 日志含超时块的 pid 数与实际生效超时（受剩余预算钳制后的值）
         logger.warn('readCwds 单块 lsof 超时（分半重试兜底）', {
           chunkPids: chunk.length,
-          timeoutMs,
+          timeoutMs: Math.min(timeoutMs, remain),
         });
       }
       let partialText = '';
@@ -219,16 +220,19 @@ function readCwds(pids: number[]): Map<number, string> {
           runChunk(missing.slice(0, mid), timeoutMs);
           runChunk(missing.slice(mid), timeoutMs);
         } else {
-          logger.warn('readCwds 整批预算耗尽，仍缺候选放弃（读不到 cwd 即跳过）', {
-            budgetMs: TOTAL_BUDGET_MS,
-            missingPids: missing.length,
-          });
+          budgetAbandoned += missing.length;
         }
       }
     }
   };
   for (let i = 0; i < pids.length; i += CHUNK) {
     runChunk(pids.slice(i, i + CHUNK), PER_CALL_MS);
+  }
+  if (budgetAbandoned > 0) {
+    logger.warn('readCwds 整批预算耗尽，剩余候选放弃（读不到 cwd 即跳过）', {
+      budgetMs: TOTAL_BUDGET_MS,
+      missingPids: budgetAbandoned,
+    });
   }
   return out;
 }

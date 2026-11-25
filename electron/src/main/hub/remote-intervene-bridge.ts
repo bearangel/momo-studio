@@ -779,7 +779,7 @@ function injectExecutionSessionNotice(
   const router = getRouterService();
   const target = getSessionMembersInfo(sessionId).find((m) => m.isLeader)?.instanceId ?? null;
   if (!router || !target) {
-    logger.warn(`${notice.logLabel}唤醒跳过（RouterService 未启动或会话无接待目标）`, {
+    logger.warn(`${notice.logLabel}投递跳过（RouterService 未启动或会话无接待目标）`, {
       sessionId,
       taskId: task.id,
     });

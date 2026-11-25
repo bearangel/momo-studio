@@ -107,9 +107,9 @@ describe('handleToolGateAnswer db 载荷旁路', () => {
   });
 });
 
-// 消费语义契约锁（2026-11-20 批准后续跑链）：返回值决定 answerHuman 是否兜底唤醒
+// 消费语义契约锁（2026-11-20 批准后续跑链）：返回值决定 answerHuman 是否兜底投递
 describe('handleToolGateAnswer 消费语义返回值', () => {
-  it('db 载荷 → false（未消费——answerHuman 兜底唤醒会话）', () => {
+  it('db 载荷 → false（未消费——answerHuman 向会话兜底投递）', () => {
     seedSession('sess-ret-db');
     const row = insertHumanRequest({
       sessionId: 'sess-ret-db',

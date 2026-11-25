@@ -9,7 +9,7 @@
 //      以车道流 id 定位、本 id 不参与定位）
 //   2) 去重窗口：同 delegation 同文 10s 内重发 → 静默丢弃；异文/窗口外照常消费
 //   3) 幂等静默：无本机承接行 / 外派镜像行 / 任务终态 → 零注入零唤醒
-//   4) 无执行会话 → warn 跳过（零写入）；无 leader 接待目标 → 里程碑照落、唤醒跳过
+//   4) 无执行会话 → warn 跳过（零写入）；无 leader 接待目标 → 里程碑照落、投递跳过
 //
 // mock 边界（momo-test-rules #5，worker-answer-consume.test.ts 同款）：事件入口
 // （handler 直调——hub/index onEvent 仅薄转发）/ router / push；DB 真实
@@ -184,7 +184,7 @@ describe('1) 注入到达：里程碑 kind=steered + routeUserChat（不带 syst
     expect(meta.message).toHaveLength(80); // 79 字 + 省略号（truncateCodePoints 追加 '…'）
   });
 
-  it('无 leader 接待目标 → 里程碑照落推送、唤醒跳过（warn 不抛）', () => {
+  it('无 leader 接待目标 → 里程碑照落推送、投递跳过（warn 不抛）', () => {
     seedWorkerTask({ executionSessionId: execSessionId });
 
     handleTaskSteered(steeredEvent(DELEGATION_ID, '请改用方案 B'), ports);
