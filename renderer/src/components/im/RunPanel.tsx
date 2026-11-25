@@ -16,7 +16,7 @@
 //     还自动展开链卡，目标链为终态且「只看运行中」开着时先关过滤（§9.3）
 //   - 「只看运行中」过滤：内容头右侧 Switch（开 → 仅非终态链卡、空组隐藏）
 import { useEffect, useMemo, useState } from 'react';
-import { Activity, ChevronDown, ChevronRight, CircleCheck } from 'lucide-react';
+import { Activity, ChevronDown, ChevronRight } from 'lucide-react';
 import type { ImMessage, LaneStatus, TaskRow } from '../../ipc/types';
 import { useSessionStore } from '../../stores/session.store';
 import { useTaskStore } from '../../stores/task.store';
@@ -112,20 +112,11 @@ function CycleGroup({
     return deriveLanePhase(tasksById.get(taskId), laneStatusByTask.get(taskId)) !== 'terminal';
   });
   if (runningOnly && visibleChains.length === 0) return null;
-  // B 软收口（docs/analysis/2026-11-23-dispatch-dual-path-assessment.md §四）：
-  // 兜底组内链全部终态 → 组头「全部完成」标记——纯 bg 会话无 endCycle 收口
-  // 仪式，此标记补「用户可感知的完成信号」（链各自 settle 后的收口观感）。
-  const allDone =
-    ungrouped &&
-    group.taskIds.length > 0 &&
-    group.taskIds.every(
-      (taskId) => deriveLanePhase(tasksById.get(taskId), laneStatusByTask.get(taskId)) === 'terminal',
-    );
   return (
     <section
       id={ungrouped ? UNGROUPED_SECTION_ID : `run-cycle-${group.cycleNo}`}
       data-testid={ungrouped ? UNGROUPED_SECTION_ID : `run-cycle-${group.cycleNo}`}
-      title={ungrouped ? '不在任何周期锚点下的链（后台派发 / 锚点维护失败）' : undefined}
+      title={ungrouped ? '不在任何周期锚点下的链（存量会话链 / 锚点维护失败兜底）' : undefined}
       className="rounded border border-subtle"
     >
       {collapsible ? (
@@ -161,16 +152,6 @@ function CycleGroup({
       )}
       {(!collapsible || expanded) && (
         <div className="space-y-1.5 border-t border-subtle p-2">
-          {allDone && (
-            <div
-              data-testid="ungrouped-all-done"
-              className="flex items-center gap-1 text-xs text-status-success"
-              title="本组链已全部完成（后台派发会话的收口信号）"
-            >
-              <CircleCheck size={12} strokeWidth={1.75} aria-hidden />
-              全部完成
-            </div>
-          )}
           {visibleChains.map((taskId) => {
             const task = tasksById.get(taskId);
             return (

@@ -9,9 +9,11 @@
 //      现在行在即不丢
 //   ② followup 轮：open 周期内 settle → 回执照常落行（恒落行语义保留——
 //      裁决闭环的结果回传通道；不唤醒）
-//   ③ deliverAcceptanceToPm 通道整体退役：origin=dispatch 提交 → 恒零
+//   ③ acceptance 通道整体退役：origin=dispatch 提交 → 恒零
 //      【待验收】系统行、零唤醒（验收状态经任务行/泳道呈现）；无周期语境的
-//      路径同样为零（acceptance-routing.test.ts ① 覆盖）
+//      路径同样为零（acceptance-routing.test.ts ① 覆盖）。P4 清场：通道的
+//      sink 装配与方法（deliverAcceptanceToPm）已删——本文件不再自养装配，
+//      生产形状 = 主进程无 sink
 //
 // 夹具保真度（momo-test-rules）：真实 SQLite + 真实 RouterService /
 // dispatchRegistry / lifecycle-runs 全链；mock 只落在 runner 进程边界
@@ -34,7 +36,7 @@ import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { listMessagesBySession } from '../../src/main/storage/messages/repo';
 import { getTask } from '../../src/main/storage/tasks/repo';
-import { submitRun, setDispatchAcceptanceSink } from '../../src/main/task/lifecycle-runs';
+import { submitRun } from '../../src/main/task/lifecycle-runs';
 import {
   dispatchRegistry,
   __resetDispatchRegistryForTest,
@@ -86,7 +88,9 @@ function mkEvent(type: string, content: Record<string, unknown>, sender: string)
   };
 }
 
-/** 组装 PM + 子 agent 双 mock runner 的真实 RouterService，绑 acceptance sink（生产装配形状） */
+/** 组装 PM + 子 agent 双 mock runner 的真实 RouterService。
+ *  P4 清场：主进程 acceptance sink 装配已退役（生产形状 = 无装配）——
+ *  事件链已无消费端，回执面全走落库 + 任务行呈现。 */
 function mkRouter(): {
   svc: RouterService;
   pm: ReturnType<typeof mkMockRunner>;
@@ -98,9 +102,6 @@ function mkRouter(): {
       ['inst-pm', pm.runner],
       ['inst-sub', sub.runner],
     ]),
-  });
-  setDispatchAcceptanceSink((e) => {
-    void svc.deliverAcceptanceToPm(e).catch(() => undefined);
   });
   return { svc, pm };
 }
@@ -180,7 +181,6 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  setDispatchAcceptanceSink(null);
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   delete process.env.AP_USER_DATA_DIR;
@@ -245,7 +245,7 @@ describe('② followup 轮恒落行（裁决闭环的结果回传通道）', () 
   });
 });
 
-describe('③ deliverAcceptanceToPm 通道整体退役', () => {
+describe('③ acceptance 通道整体退役（P4：sink 装配与方法已删）', () => {
   it('open 周期内 origin=dispatch 提交 → 零【待验收】系统行零唤醒；验收状态经任务行呈现', async () => {
     const CHAIN = 'T-rt-acceptance';
     const { svc, pm } = mkRouter();
@@ -255,7 +255,7 @@ describe('③ deliverAcceptanceToPm 通道整体退役', () => {
 
     // 状态机照常（submitted——验收权归队长，泳道 waiting_leader 呈现）
     expect(getTask(CHAIN)?.status).toBe('submitted');
-    // 通道退役：sink 已装配（mkRouter 生产形状）但恒零系统行零唤醒
+    // 通道退役：主进程无 sink 装配（生产形状）——恒零系统行零唤醒
     await new Promise((r) => setTimeout(r, 120));
     expect(systemReceiptRows()).toHaveLength(0);
     expect(pm.executeTask).not.toHaveBeenCalled();

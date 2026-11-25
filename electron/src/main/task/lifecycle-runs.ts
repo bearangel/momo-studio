@@ -151,10 +151,11 @@ export function emitRemoteIntervene(e: RemoteInterveneEvent): void {
 //
 // origin='dispatch' 任务的 submitRun 不建用户验收卡——验收权归队长（PM）。
 // 本模块（任务域，runtime 子进程可达）不得反向依赖 agent 域的 RouterService，
-// 投递动作经 setter 注入（setSessionRouter 同款先例）：主进程 router-bootstrap
-// 装配时绑 deliverAcceptanceToPm；子进程内经 forwardLifecycleEvents 第四通道
-// process.send 转发，由 agent-runner 回放进主进程 sink。未装配时 no-op
-// （测试 / 提交闸兜底由 Task 5 悬挂扫描接管）。
+// 投递动作经 setter 注入（setSessionRouter 同款先例）。P4 清场（2026-11-25
+// 单回合响应切片 4）：主进程装配（原绑 deliverAcceptanceToPm 投队长）已随
+// 唤醒通道退役删除——主进程侧 sink 恒空，emit 为 no-op；容器与子进程侧
+// forwardLifecycleEvents 第四通道转发保留（提交事件仍外发，主进程就地丢弃）。
+// 提交闸兜底由 Task 5 悬挂扫描接管。
 
 /** dispatch 验收投递事件：taskId + runNo（「第 N 轮交付」文案源）+ 交付摘要 */
 export interface DispatchAcceptanceEvent {
@@ -198,7 +199,8 @@ export function emitDispatchAcceptance(e: DispatchAcceptanceEvent): void {
 
 /** lifecycle-event 转发通道（与 renderer 推送通道名有意同形；remote-intervene
  *  为 S2 第三通道——worker 干预/提交桥专用，无 renderer 直消费面；
- *  dispatch-acceptance 为 P2 §5.4 第四通道——队长验收投递，主进程 router 消费） */
+ *  dispatch-acceptance 为 P2 §5.4 第四通道——主进程装配已随 P4 清场退役，
+ *  回放 emit 恒 no-op，通道保留仅承载子进程外发） */
 export type LifecycleEventChannel =
   | 'task:runChanged'
   | 'human:changed'

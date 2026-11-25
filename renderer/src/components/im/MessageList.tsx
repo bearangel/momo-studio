@@ -7,16 +7,14 @@
 // v2.0 A 子系统：不再在列表底部追加 activeRoomStreams（旧 v1.4 逻辑）。
 // 每条 message 是否流式由 MessageBubble 内部按 message.id 查 stream.store 判断——
 // streaming 时 MessageBubble 渲染 AgentStreamBubble，否则渲染静态消息。
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef } from 'react';
 import { ChevronRight, MessageSquare } from 'lucide-react';
 import { useSessionStore } from '../../stores/session.store';
 import { useStreamStore } from '../../stores/stream.store';
 import { useTaskStore } from '../../stores/task.store';
-import { useLaneStore } from '../../stores/lane.store';
 import { useRunPanelStore } from '../../stores/run-panel.store';
-import { useBotNameMap, useAgentNameByInstance } from '../../lib/useBotNames';
+import { useBotNameMap } from '../../lib/useBotNames';
 import { MessageBubble } from './MessageBubble';
-import { LaneBlock } from './LaneBlock';
 import { TaskChip } from './TaskChip';
 import { EmptyState } from '../ui/EmptyState';
 import { MessageFlashStyle } from '../common/MessageFlash';
@@ -33,15 +31,13 @@ import { isTurnAnchor } from '../../lib/sender';
 import { PendingDispatchBubble } from './PendingDispatchBubble';
 import type { ImMessage, TaskRow } from '../../ipc/types';
 
-/** 顶层时间线行：普通消息 / 泳道块（链首条消息时序位置）/ 周期行（锚点±汇总） */
-type TimelineRow =
-  | {
-      kind: 'message';
-      message: ImMessage;
-      /** open 周期内发出的用户消息——气泡带「已送达队长 · 周期进行中」标记（C3 T3） */
-      cycleDelivered?: boolean;
-    }
-  | { kind: 'lane'; taskId: string; task: TaskRow; messages: ImMessage[] };
+/** 顶层时间线行：普通消息（open 周期内 owner 行带「已送达队长 · 周期进行中」标记）。
+ *  泳道行变体已随 P4 清场退役——链过程行不进对话流，呈现全在运行面板。 */
+type TimelineRow = {
+  message: ImMessage;
+  /** open 周期内发出的用户消息——气泡带「已送达队长 · 周期进行中」标记（C3 T3） */
+  cycleDelivered?: boolean;
+};
 
 export function MessageList() {
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
@@ -65,8 +61,6 @@ export function MessageList() {
   // （session-service.sendUserMessage 写入侧约定），气泡左右对齐据此判定
   const currentUserId = 'owner';
   const botNameByUserId = useBotNameMap();
-  // UX rev2 ③：泳道头 agent 名解析表（instanceId → agentName）
-  const agentNameByInstance = useAgentNameByInstance();
   const scrollRef = useRef<HTMLDivElement>(null);
   const isFirstRender = useRef(true);
   const prevRoomIdRef = useRef<string | null>(activeSessionId);
@@ -75,9 +69,11 @@ export function MessageList() {
   // 上一次渲染时列表末条消息 id——用于识别「自己发送的消息刚追加」
   const prevLastMsgIdRef = useRef<string | null>(null);
 
-  // ── P3 任务泳道分组（spec 2026-11-22-dispatch-scheduling-linearization §6.2）──
+  // ── P3 链集合对账（spec 2026-11-22-dispatch-scheduling-linearization §6.2）──
   // 链集合 = 消息行 taskId 命中 task store origin='dispatch' 簿记行（簿记行
-  // id 即链 id——两 ID 空间经此对账；origin='user' 的 kickoff T-xxx 不归泳道）。
+  // id 即链 id——两 ID 空间经此对账；origin='user' 的 kickoff T-xxx 不归链）。
+  // 泳道内联呈现已退役：命中的非顶层行不进对话流（呈现全在运行面板），
+  // 本表仍承担链行剔除与里程碑 chip 的对账。
   const dispatchTasks = useTaskStore((s) => s.tasks);
   const dispatchTaskById = useMemo(() => {
     const map = new Map<string, TaskRow>();
@@ -86,49 +82,16 @@ export function MessageList() {
     }
     return map;
   }, [dispatchTasks]);
-  const laneStatusByTask = useLaneStore((s) => s.laneStatusByTask);
-  const [expandedLanes, setExpandedLanes] = useState<ReadonlySet<string>>(() => new Set());
 
   // ── 周期语境派生（组件级单源：rows 构造 / 里程碑 chip 双语境共用）──
   const cycleIndex = useMemo(() => buildCycleIndex(messages ?? []), [messages]);
-  // 周期会话 = 存在合法锚点行（泳道降级隐藏的判定键，C3 T2 裁定）
-  const cycleSession = useMemo(() => [...cycleIndex.values()].some((e) => e.anchor !== null), [cycleIndex]);
-  // UX rev2 bg 裁定修订（验收 1-3 实录）：呈现模式 = 有锚点 **或** 消息流存在
-  // dispatch 链活动（taskId 命中簿记行——bg 派发不落锚点但链消息在场）。锚点
-  // 只管周期语义（开窗/闭合/超时），不再独占承担「过程呈现进面板」的判定——
-  // leader 以 dispatch_bg 并行派发是常态用法，泳道横幅 + 面板空不可接受。
-  const panelMode = useMemo(
-    () => cycleSession || (messages ?? []).some((m) => m.taskId !== null && dispatchTaskById.has(m.taskId)),
-    [cycleSession, messages, dispatchTaskById],
-  );
   /** 链 → 所属周期分组号（里程碑 chip「在面板查看」的定位查找表——共享纯函数，与 P3 条目定位同源） */
   const chainCycleNoByTask = useMemo(() => buildChainCycleNoMap(cycleIndex), [cycleIndex]);
   const focusChain = useRunPanelStore((s) => s.focusChain);
 
-  const toggleLane = (taskId: string) => {
-    setExpandedLanes((prev) => {
-      const next = new Set(prev);
-      if (next.has(taskId)) next.delete(taskId);
-      else next.add(taskId);
-      return next;
-    });
-  };
-
-  /** 里程碑链入口 chip：展开对应泳道并滚动到位（双 rAF 等 React 提交 DOM） */
-  const enterLane = (taskId: string) => {
-    setExpandedLanes((prev) => (prev.has(taskId) ? prev : new Set(prev).add(taskId)));
-    requestAnimationFrame(() =>
-      requestAnimationFrame(() => {
-        document
-          .getElementById(`lane-${taskId}`)
-          ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }),
-    );
-  };
-
   /**
-   * 里程碑链入口 chip（周期会话语境，C4）：对话流无内联泳道（降级隐藏），
-   * 「展开泳道」是死交互——改「在面板查看」语义：focusChain 定位面板对应
+   * 里程碑链入口 chip（周期会话语境，C4）：对话流无内联泳道（P4 清场删除
+   * 分支——对话流零泳道呈现），「在面板查看」：focusChain 定位面板对应
    * 链卡片（链不在任何锚点下 → 未分组兜底组，cycleNo=null）。
    */
   const enterPanelChain = (taskId: string) => {
@@ -136,11 +99,13 @@ export function MessageList() {
   };
 
   /**
-   * 顶层时间线行构造（单次线性扫描）。泳道归属口径 = isTopLevelMessage 单源
-   * （终审 C2 消除双口径）：链命中且按顶层口径非顶层的行才归泳道——
-   *   - 归泳道：过程行（【dispatch 回执自动送达】前缀）、子 agent 流行
-   *     （parentStreamSessionId）、dispatch/task_reply/分段行；每条链在首条
-   *     泳道行的时序位置渲染一个 LaneBlock
+   * 顶层时间线行构造（单次线性扫描）。链行剔除口径 = isTopLevelMessage 单源
+   * （终审 C2 消除双口径）：链命中且按顶层口径非顶层的行不进对话流——
+   *   - 剔除（呈现进运行面板）：过程行（【dispatch 回执自动送达】前缀）、子
+   *     agent 流行（parentStreamSessionId）、dispatch/task_reply/分段行。
+   *     内联泳道已随 P4 清场退役——泳道分组谓词蕴含 panelMode（链命中即
+   *     panelMode 第二析取支为真），LaneBlock 分支对任意数据（含历史会话）
+   *     结构不可达，整族删除
    *   - 保持顶层：里程碑行（isLaneMilestoneRow，渲染时带链入口 chip）与
    *     其余系统行——配额续跑 / 裁决超时提醒 / 用户兜底行（spec §5.5 明文
    *     顶层，黑名单降级会埋掉用户可见性）
@@ -152,24 +117,15 @@ export function MessageList() {
    *     兼容不回填）
    */
   const rows = useMemo<TimelineRow[]>(() => {
-    // C3 T2 泳道降级裁定：周期会话（存在合法锚点行）对话流不再内联泳道——
-    // 过程全进 RunPanel；非周期旧会话泳道照旧（spec §10 零迁移裁定）。
-    // 里程碑行不受影响（laneTaskIdOf 对其返回 null，保持顶层）。
+    // 泳道降级（C3 T2 + UX rev2 54b7605c → P4 清场收口）：链命中且非顶层
+    // （按单源口径）→ 不进对话流；里程碑行不受影响（laneTaskIdOf 对其
+    // 返回 null，保持顶层）。
     const isDispatchChain = (id: string) => dispatchTaskById.has(id);
-    /** 链命中且非顶层（按单源口径）→ 归泳道 body；返回链 id，否则 null */
+    /** 链命中且非顶层（按单源口径）→ 剔除；返回链 id，否则 null */
     const laneTaskIdOf = (m: ImMessage): string | null =>
       m.taskId !== null && isDispatchChain(m.taskId) && !isTopLevelMessage(m, isDispatchChain)
         ? m.taskId
         : null;
-    const chainRows = new Map<string, ImMessage[]>();
-    for (const m of messages ?? []) {
-      const laneId = laneTaskIdOf(m);
-      if (laneId === null) continue;
-      const list = chainRows.get(laneId);
-      if (list !== undefined) list.push(m);
-      else chainRows.set(laneId, [m]);
-    }
-    const emitted = new Set<string>();
     const out: TimelineRow[] = [];
     // open 周期游标（C3 T3）：锚点行翻转——闭合是原行改写，扫描至最新锚点后
     // open=true 表示后续用户消息都在进行中周期内（标记「已送达队长」）
@@ -190,29 +146,15 @@ export function MessageList() {
           continue;
         }
       }
-      const laneId = laneTaskIdOf(m);
-      if (laneId !== null) {
-        if (panelMode) continue;
-        if (!emitted.has(laneId)) {
-          emitted.add(laneId);
-          out.push({
-            kind: 'lane',
-            taskId: laneId,
-            task: dispatchTaskById.get(laneId)!,
-            messages: chainRows.get(laneId) ?? [],
-          });
-        }
-        continue;
-      }
+      if (laneTaskIdOf(m) !== null) continue; // 链过程行不进对话流（呈现进面板）
       if (isTopLevelMessage(m, isDispatchChain))
         out.push({
-          kind: 'message',
           message: m,
           ...(m.sender === 'owner' && inOpenCycle ? { cycleDelivered: true } : {}),
         });
     }
     return out;
-  }, [messages, dispatchTaskById, cycleIndex, panelMode]);
+  }, [messages, dispatchTaskById, cycleIndex]);
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -332,21 +274,6 @@ export function MessageList() {
           （owner 静态气泡此前无锚点）；闪烁 keyframes 常驻挂载，供定位视觉共用 */}
       <MessageFlashStyle />
       {rows.map((row) => {
-        if (row.kind === 'lane') {
-          return (
-            <LaneBlock
-              key={`lane-${row.taskId}`}
-              taskId={row.taskId}
-              task={row.task}
-              messages={row.messages}
-              status={laneStatusByTask.get(row.taskId)}
-              expanded={expandedLanes.has(row.taskId)}
-              onToggle={() => toggleLane(row.taskId)}
-              botNameByUserId={botNameByUserId}
-              agentName={agentNameByInstance.get(row.task.assigneeAgentId ?? '') ?? null}
-            />
-          );
-        }
         const message = row.message;
         const milestoneTask =
           message.taskId !== null && isLaneMilestoneRow(message)
@@ -354,17 +281,17 @@ export function MessageList() {
             : undefined;
         return (
           <div key={message.id} id={`msg-${message.id}`}>
-            {/* 里程碑行链入口（P3 spec §6.2）：chip 点击展开对应泳道并滚动到位。
-                周期会话（C4）改「在面板查看」——对话流无内联泳道，focusChain
-                定位面板链卡片；非周期会话保持展开泳道原行为 */}
+            {/* 里程碑行链入口（P3 spec §6.2）：chip 点击「在面板查看」——focusChain
+                定位面板链卡片（链不在任何锚点下 → 未分组兜底组，cycleNo=null）。
+                对话流零内联泳道（P4 清场删除不可达分支），「展开任务泳道」臂已退役 */}
             {milestoneTask !== undefined && (
               <div
                 className="mb-0.5 flex items-center justify-center gap-1"
-                title={panelMode ? '在面板查看' : '展开任务泳道'}
+                title="在面板查看"
               >
                 <TaskChip
                   task={milestoneTask}
-                  onClick={panelMode ? enterPanelChain : enterLane}
+                  onClick={enterPanelChain}
                 />
                 <ChevronRight size={11} strokeWidth={1.75} aria-hidden className="text-tertiary" />
               </div>

@@ -44,7 +44,7 @@ import { writeStreamStartFailure, pushSessionMessage, pushLaneStatus } from './s
 import type { AdjudicationSignalPayload } from './tools/types';
 // closeSessionHumanRequests 值导入（stopAll 步骤④）——人工请求写入必须经
 // lifecycle-runs 单点出口（唯一写者纪律），RouterService 不直写 repo
-import { closeSessionHumanRequests, type DispatchAcceptanceEvent } from '../task/lifecycle-runs';
+import { closeSessionHumanRequests } from '../task/lifecycle-runs';
 import type { AgentRunner, TaskConfig } from './agent-runner';
 import type { TaskDispatcher } from '../task/dispatcher';
 import { registerLane, getLane } from './session-lane';
@@ -1872,21 +1872,6 @@ export class RouterService {
         error: err instanceof Error ? err.message : String(err),
       });
     }
-  }
-
-  /**
-   * 待验收通知直投队长 PM（P2 验收归属，spec 2026-11-22-dispatch-scheduling §5.4）。
-   * P1 runtime（2026-11-24 单回合响应）：唤醒通道整体退役——origin='dispatch'
-   * 的 submitRun 不再落【待验收】系统行、不再 systemKickoff 唤醒队长（验收
-   * 状态经任务行 / 泳道 waiting_leader 呈现，队长的下一回合由用户输入驱动）。
-   * 方法保留为 sink 的消费端（router-bootstrap 装配不动，留给 P4 一并清理
-   * sink 链），只留 info 日志作为事件到达的审计痕迹。
-   * 消费入口：模块级 setDispatchAcceptanceSink（router-bootstrap 装配）。
-   */
-  async deliverAcceptanceToPm(e: DispatchAcceptanceEvent): Promise<void> {
-    logger.info('待验收通知通道已退役（P1 回执不唤醒）：验收状态经任务行/泳道呈现', {
-      taskId: e.taskId,
-    });
   }
 
   /**

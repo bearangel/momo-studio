@@ -78,7 +78,6 @@ import {
 } from '../../src/main/agent/internal-event';
 import { TASK_REPLY_EVENT_TYPE } from '../../src/main/agent/dispatch';
 import { updateCycleAnchorStatus } from '../../src/main/agent/cycle-state';
-import { setDispatchAcceptanceSink } from '../../src/main/task/lifecycle-runs';
 import { TaskTools } from '../../src/main/agent/tools/task-tools';
 import type { ToolContext } from '../../src/main/agent/tools/types';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
@@ -406,7 +405,6 @@ describe('裁决协议端到端回归锁（spec 2026-11-22-dispatch-scheduling P
     __resetMemoryProviderForTest();
     exitSpy.mockRestore();
     setBridgeRouter(null);
-    setDispatchAcceptanceSink(null);
     __resetDispatchRegistryForTest();
     closeDb();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -451,10 +449,6 @@ describe('裁决协议端到端回归锁（spec 2026-11-22-dispatch-scheduling P
       ]),
     });
     setBridgeRouter(svc);
-    // dispatch-acceptance sink：router-bootstrap 生产装配形状（acceptance-routing 同款）
-    setDispatchAcceptanceSink((e) => {
-      void svc.deliverAcceptanceToPm(e).catch(() => undefined);
-    });
 
     // ── ① dispatch 建链（真实 routeDispatch：桥 → routeEvent） ──
     sendDispatchEvent(sessId, 'agent-inst-pm', {

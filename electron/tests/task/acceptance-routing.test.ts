@@ -3,10 +3,9 @@
 // P2 验收归属回归锁（spec 2026-11-22-dispatch-scheduling §5.4）：
 // dispatch 任务的提交/验收归队长（PM），用户验收卡仅保留给 origin=user：
 //   ① origin=dispatch submitRun → 不建用户 acceptance 卡（human_requests 零行）
-//      + PM 零唤醒、零【待验收】系统行（P1 runtime：deliverAcceptanceToPm
-//      通道退役——验收状态经任务行/泳道 waiting_leader 呈现）——sink 绑定
-//      即 router-bootstrap 生产装配形状（setDispatchAcceptanceSink →
-//      deliverAcceptanceToPm，装配不动留给 P4 清理）
+//      + PM 零唤醒、零【待验收】系统行（P1 runtime：acceptance 通道退役——
+//      验收状态经任务行/泳道 waiting_leader 呈现；P4 清场：sink 装配与方法
+//      deliverAcceptanceToPm 已删，生产形状 = 主进程无 sink）
 //   ② origin=user submitRun → 用户 acceptance 卡照建（既有行为零变化）
 //   ③ accept_task 工具 → run accepted + 任务 completed（两段式走通——走
 //      lifecycle 既有验收服务，与 human.ipc acceptance answer 同一函数）
@@ -48,7 +47,6 @@ import { RouterService, type InternalEvent } from '../../src/main/agent/router-s
 import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
 import { TaskTools } from '../../src/main/agent/tools/task-tools';
 import type { ToolContext } from '../../src/main/agent/tools/types';
-
 // === DB / 进程边界夹具（adjudication-routing.test.ts 同款） ===
 
 const tmpRoot = path.join(
@@ -94,8 +92,8 @@ function mkEvent(type: string, content: Record<string, unknown>, sender: string)
   };
 }
 
-/** 组装 PM + 子 agent 双 mock runner 的真实 RouterService，并按 router-bootstrap
- *  生产装配形状绑 dispatch-acceptance sink */
+/** 组装 PM + 子 agent 双 mock runner 的真实 RouterService。
+ *  P4 清场：主进程 acceptance sink 装配已退役（生产形状 = 无装配）。 */
 function mkRouter(): {
   svc: RouterService;
   pm: ReturnType<typeof mkMockRunner>;
@@ -107,9 +105,6 @@ function mkRouter(): {
       ['inst-pm', pm.runner],
       ['inst-sub', sub.runner],
     ]),
-  });
-  setDispatchAcceptanceSink((e) => {
-    void svc.deliverAcceptanceToPm(e).catch(() => undefined);
   });
   return { svc, pm };
 }
@@ -183,7 +178,6 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  setDispatchAcceptanceSink(null); // 模块级 sink 复位（防跨文件泄漏）
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   delete process.env.AP_USER_DATA_DIR;
@@ -196,9 +190,9 @@ describe('① dispatch 提交分流（不建用户卡 + 通道退役零唤醒）
     const { svc, pm } = mkRouter();
     await seedFirstDispatch(svc, CHAIN);
     expect(getActiveRun(CHAIN)?.status).toBe('running'); // 前置：run #1 已记账
-    // P1 runtime：deliverAcceptanceToPm 通道整体退役（不再区分 open/closed
-    // 周期语境）。闭合锚点后提交（原「无周期语境的保留路径」）同样零行
-    // 零唤醒——验收状态经任务行 submitted + 泳道 waiting_leader 呈现。
+    // P1 runtime：acceptance 通道整体退役（不再区分 open/closed 周期语境）。
+    // 闭合锚点后提交（原「无周期语境的保留路径」）同样零行零唤醒——验收
+    // 状态经任务行 submitted + 泳道 waiting_leader 呈现。
     updateCycleAnchorStatus(sessChatId, 1, 'closed');
 
     await submitRun(CHAIN, {
@@ -222,10 +216,10 @@ describe('① dispatch 提交分流（不建用户卡 + 通道退役零唤醒）
     expect(pm.executeTask).not.toHaveBeenCalled();
   });
 
-  it('sink 未装配（子进程外/装配前）→ 提交照落 submitted，不抛错（fire-safe）', async () => {
+  it('sink 未装配（P4 清场后的生产常态）→ 提交照落 submitted，不抛错（fire-safe）', async () => {
     const CHAIN = 'T-acc-nosink';
     const { svc } = mkRouter();
-    setDispatchAcceptanceSink(null); // 模拟 sink 缺席（测试直调 / 装配前窗口）
+    setDispatchAcceptanceSink(null); // 场景自描述：主进程无装配（emitDispatchAcceptance no-op）
     await seedFirstDispatch(svc, CHAIN);
 
     await expect(

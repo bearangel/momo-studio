@@ -269,7 +269,10 @@ function dispatchLifecycleEvent(msg: unknown): boolean {
   }
   if (m.channel === 'dispatch-acceptance') {
     // P2 §5.4 第四通道：子进程侧 submit_task 工具的 dispatch 提交事件——
-    // 回放进主进程 sink（router-bootstrap 绑 deliverAcceptanceToPm 投队长）。
+    // 回放进主进程 sink。P4 清场：主进程装配（原绑 deliverAcceptanceToPm
+    // 投队长）已随唤醒通道退役删除——sink 无装配，回放恒 no-op；容器与
+    // 子进程转发保留（setDispatchAcceptanceSink 仍有 forwardLifecycleEvents
+    // 与测试观察面消费）。
     // 轻校验同前三通道（畸形载荷丢弃不抛）
     const e = m.payload as DispatchAcceptanceEvent | null | undefined;
     if (

@@ -29,8 +29,10 @@ export type DispatchChainPredicate = (taskId: string) => boolean;
 /**
  * 泳道里程碑 body 前缀（spec 2026-11-22-dispatch-scheduling-linearization §6.2）：
  * 需队长/用户决策或知晓的节点行——保持顶层渲染并带链入口 chip。
- * 生产端：deliverAdjudicationToPm（需裁决）/ deliverAcceptanceToPm（待验收）/
+ * 生产端：deliverAdjudicationToPm（需裁决）/
  * agent-runner·dispatch-task-ledger·run-orphan-sweeper（任务链中断）。
+ * 【待验收】前缀仅存量历史行可达——acceptance 直投通道已随 P4 清场退役
+ * （原生产端 deliverAcceptanceToPm 已删），前缀保留供历史会话归属判定。
  */
 const LANE_MILESTONE_PREFIXES = ['【需裁决】', '【待验收】', '【任务链中断】'] as const;
 

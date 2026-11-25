@@ -337,7 +337,7 @@ describe('6) auto_accept 自动验收 × dispatch 验收归属', () => {
     expect(listRuns(taskId)[0]!.status).toBe('submitted');
     // 队长不是 human：无 acceptance 用户卡
     expect(listByTask(taskId)).toHaveLength(0);
-    // 投递事件外发（router-bootstrap 绑 deliverAcceptanceToPm 消费）
+    // 投递事件外发（P4 清场后主进程无装配——sink 由本测试直挂观察外发形状）
     expect(fired).toEqual([
       { taskId, runNo: 1, summary: '编排产物回填', files: [] },
     ]);

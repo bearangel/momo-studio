@@ -2,6 +2,10 @@
 //
 // 任务泳道块（P3 spec 2026-11-22-dispatch-scheduling-linearization §6.2）：
 // 每条 dispatch 链在其首条消息时序位置渲染的内联可折叠块。
+// ⚠️ P4 清场状态（2026-11-25）：MessageList 的 LaneBlock 分支已删除——泳道
+// 分组谓词蕴含 panelMode（链命中即 panelMode 第二析取支为真），分支对任意
+// 数据（含历史会话）结构不可达。组件当前生产零挂载、仅测试自养；文件保留
+// 因 RunChainCard 复用 formatAgoLabel（面板链卡耗时同口径单源）。
 //   - 头部：展开/折叠 chevron + agent 名 · 标题（UX rev2 ③）+ phase 徽标（lane-status
 //     实时值 / task 现值三源合成，见 lib/task-status.deriveLanePhase）+
 //     工具调用/文件变更计数 + updatedAt 相对时间

@@ -436,7 +436,8 @@ describe('MessageList 泳道分组', () => {
     expect(screen.getAllByTestId('bubble')).toHaveLength(2);
     expect(screen.queryByText(RECEIPT_BODY)).not.toBeInTheDocument();
     expect(screen.queryByText('子 agent 中间产出')).not.toBeInTheDocument();
-    // 对话流内联泳道退役（panelMode 判定与泳道生成同源——LaneBlock 分支保留为防御不可达）
+    // 对话流内联泳道退役（P4 清场：LaneBlock 分支已删——泳道分组谓词蕴含
+    // panelMode，分支对任意数据结构不可达）
     expect(screen.queryByTestId(/lane-.*/)).not.toBeInTheDocument();
   });
 

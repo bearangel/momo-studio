@@ -468,16 +468,13 @@ describe('RunPanel 未分组兜底组', () => {
     expect(screen.getByText('暂无运行链')).toBeInTheDocument();
   });
 
-  it('B 软收口：兜底组全部链终态 → 组头「全部完成」标记（bg 会话收口信号）；有非终态链时不显示', () => {
+  it('B 软收口标记已退役（P4 清场）：兜底组全部链终态也不再显示「全部完成」', () => {
     Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true });
     setCollabSession([makeMsg({ id: 'rc-1', sender: 'system', taskId: 'T-a', body: '【dispatch 回执自动送达】任务链 T-a（第 1 轮）已完成。' })]);
-    // 全部终态 → 收口标记
+    // 原触发条件（全部终态的兜底组）下标记恒不存在——bg 链退役后失去触发
+    // 场景，标记随评估备忘 §四 删除（历史会话不再有此状态标记，见 Task 2 报告）
     taskState.tasks = [makeTask('T-a', 'completed', 'A 包审查'), makeTask('T-b', 'cancelled', 'B 包审查')];
-    const { rerender } = render(<RunPanel />);
-    expect(screen.getByTestId('ungrouped-all-done')).toBeInTheDocument();
-    // 一条链回非终态（重开）→ 标记退场
-    taskState.tasks = [makeTask('T-a', 'completed', 'A 包审查'), makeTask('T-b', 'in_progress', 'B 包审查')];
-    rerender(<RunPanel />);
+    render(<RunPanel />);
     expect(screen.queryByTestId('ungrouped-all-done')).not.toBeInTheDocument();
   });
 
