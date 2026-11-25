@@ -17,6 +17,10 @@
 //   2. 阻塞路径：回复到达前 Promise 不 settle；重派同链前清除旧缓存回执
 //      （wait_chains 不被旧 needs_input 短路）；completed → 正文 + 验收附注，
 //      失败态 → 抛错；abort → AbortError reject + 注册清理
+//      注入中断（cycle-inject 接线专项锁，与 wait-chains.test.ts ② dispatch
+//      路径同构）：executeFollowup 经 waitForTaskReply 第 8 参（pmStream 匹配
+//      键）接线——挂起中的追问等待可被 resolveCycleInject race resolve 为
+//      injected 标记；中断链入册（迟到回执入缓存）+ wait_chains 恢复收割
 //   3. degraded：重建降级 → history_prefix 字段缺席 + body 前缀追加
 //      「（此前对话历史不可用）」提示；落库行仍是原文
 //   4. 接线锁（boundary-rules 铁律 4——生产者/消费者成对）：
@@ -52,13 +56,18 @@ import { insertSession, addSessionMember } from '../../src/main/storage/sessions
 import { insertMessage, listMessagesBySession } from '../../src/main/storage/messages/repo';
 import {
   executeFollowup,
+  executeWaitChains,
   handleTaskReply,
   applyCycleContext,
   getCachedReceipt,
+  resolveCycleInject,
+  __pendingWaitCountForTest,
   __seedBgHandleForTest,
   __resetBgStateForTest,
   __resetCycleStateForTest,
+  type WaitChainsResult,
 } from '../../src/main/agent/dispatch-wait';
+import { TASK_REPLY_ACK_EVENT_TYPE } from '../../src/main/agent/dispatch';
 import { __resetDispatchRegistryForTest } from '../../src/main/agent/dispatch-registry';
 import {
   __routeChunkToBufferForTest,
@@ -198,6 +207,13 @@ function dispatchContents(): Array<Record<string, unknown>> {
     .map((e) => e.content);
 }
 
+/** 已发出的 task_reply_ack 事件 content（wait_chains 消费确认——防主进程补投唤醒） */
+function ackContents(): Array<Record<string, unknown>> {
+  return sentEvents
+    .filter((e) => e.eventType === TASK_REPLY_ACK_EVENT_TYPE)
+    .map((e) => e.content);
+}
+
 beforeEach(() => {
   fs.mkdirSync(tmpRoot, { recursive: true });
   process.env.AP_USER_DATA_DIR = tmpRoot;
@@ -309,6 +325,72 @@ describe('executeFollowup 阻塞语义（P1 runtime §6.6）', () => {
     const pending2 = executeFollowup(CHAIN, '第二问', makeConfig(), sessChatId, 'ss-pm-ab2');
     handleTaskReply({ task_id: CHAIN, status: 'completed', body: '答', tool_calls_used: 0 });
     await expect(pending2).resolves.toContain('答');
+  });
+
+  // ── cycle-inject 接线专项锁（台账 Task 6 建议，最终评审 I-2 补齐）：
+  // 与 wait-chains.test.ts ②（dispatch 路径同款用例）保持同构。锁的是
+  // executeFollowup → waitForTaskReply 第 8 参（pmStream 匹配键）的接线——
+  // 该参数缺席时 resolveCycleInject 找不到本流等待批（注入空转、追问永远
+  // 挂到超时），三段断言全塌。
+  it('注入中断：等待被 race resolve 为 injected 标记 + 中断链入册（迟到回执入缓存）+ wait_chains 恢复收割真实结果', async () => {
+    const CHAIN = 'T-chain-inject-break';
+    seedFirstRound(CHAIN);
+    // 周期语境不带链集快照（taskIds 空）：迟到回执只能经 interruptedChains
+    // 身份入缓存——若可经周期链集分支入缓存，断言②就无法证明入册接线
+    applyCycleContext(sessChatId, 1);
+
+    const pending = executeFollowup(CHAIN, '继续', makeConfig(), sessChatId, 'ss-pm-inj', 'ss-r2-inj');
+    // 真实挂起：注入到达前不 settle（等待注册与派发在同步段完成）
+    let settled = false;
+    void pending.then(() => { settled = true; });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(settled).toBe(false);
+
+    // 注入到达：按 pmStream 匹配键定位本流等待批 → race resolve（不 reject）
+    const snap = resolveCycleInject('ss-pm-inj', '用户补充');
+    expect(snap).toHaveLength(1);
+    expect(snap[0]).toEqual({ taskId: CHAIN, status: 'waiting' });
+
+    // ① resolve 值 = injected 标记正文：status / pendingChains（含本链）/ note
+    const out = await pending;
+    const parsed = JSON.parse(out) as {
+      status: string;
+      pendingChains: Array<{ taskId: string; status: string }>;
+      note: string;
+    };
+    expect(parsed.status).toBe('injected');
+    expect(parsed.pendingChains).toEqual([{ taskId: CHAIN, status: 'waiting' }]);
+    expect(parsed.note).toContain('用户补充');
+
+    // ② 中断链入册：迟到终态回执（无等待者——追问等待已被注入消费）→
+    // 经 interruptedChains 的 ack 身份快照入缓存，结果不丢
+    handleTaskReply({ task_id: CHAIN, status: 'completed', body: '迟到回执全文', tool_calls_used: 2 });
+    expect(getCachedReceipt(CHAIN)?.status).toBe('completed');
+    expect(getCachedReceipt(CHAIN)?.body).toBe('迟到回执全文');
+
+    // ③ wait_chains 恢复：命中缓存立即返回真实结果（不注册等待）+ 消费 ack
+    //（防主进程空闲补投唤醒——B4(ii) 回合内替代路径）
+    let result: WaitChainsResult | undefined;
+    await Promise.race([
+      executeWaitChains([CHAIN], makeConfig(), sessChatId, 'ss-pm-inj').then((r) => {
+        result = r;
+      }),
+      new Promise((r) => setTimeout(r, 50)).then(() => undefined),
+    ]);
+    expect(result).toBeDefined();
+    expect(result!.done).toHaveLength(1);
+    expect(result!.done[0]).toEqual({
+      taskId: CHAIN,
+      status: 'completed',
+      body: '迟到回执全文',
+      toolCallsUsed: 2,
+    });
+    // completed 条目追加一行验收指引（设计 §6.5）
+    expect(result!.notes).toHaveLength(1);
+    expect(result!.notes[0]).toContain('accept_task');
+    expect(result!.notes[0]).toContain(CHAIN);
+    expect(__pendingWaitCountForTest()).toBe(0);
+    expect(ackContents().some((c) => c.task_id === CHAIN)).toBe(true);
   });
 });
 

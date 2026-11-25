@@ -108,7 +108,7 @@ export function getDispatchToolDefs(subAgents: SubAgentRef[]): LLMToolDef[] {
  * dispatch_gather / dispatch_status / dispatch_cancel）已退役，队长工具面只保留
  * 两个静态工具，与 getDispatchToolDefs 同门注入（sessionSubs 非空的多成员会话
  * leader），执行体在 dispatch-wait.ts，路由在 runtime-entry doExecuteTool。
- *   - dispatch_followup：对已有链追问 / 下达裁决 / 返工要求（阻塞化在后续任务）。
+ *   - dispatch_followup：对已有链追问 / 下达裁决 / 返工要求（阻塞式，回复回到同一回合）。
  *   - wait_chains：等待本周期仍在执行的链给出结果。
  * 描述采用设计 §6.9 的原文（仅取冒号后的描述正文，工具签名已在 name/schema）。
  */

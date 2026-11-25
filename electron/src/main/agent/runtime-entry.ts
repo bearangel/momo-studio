@@ -1874,10 +1874,14 @@ export async function runChatLoop(
       // 出续期卡）：finishReason 统一 budget_exhausted，下游 stream-relay →
       // renderer awaiting_renewal 续期卡走既有链路。恰为 0 同判（模型无工具
       // 可用，收尾不是完成）；Infinity（-1 无限）恒为 stop 不受影响。
+      // R21（裁定 f7938c3e）：maxToolCalls=0 是「禁用工具」档而非耗尽——
+      // budgetRemaining 恒 0 但全程无追扣（本轮请求本就不传 tools），终文按
+      // stop 收尾；若误报 budget_exhausted，选了该档的会话每回合误弹续期卡，
+      // 且续期卡「继续任务」会把用户的禁用选择静默覆盖成无限制（-1）。
       sendEndChunk({
         type: 'end',
         streamSessionId,
-        finishReason: budgetRemaining <= 0 ? 'budget_exhausted' : 'stop',
+        finishReason: budgetRemaining <= 0 && maxToolCalls !== 0 ? 'budget_exhausted' : 'stop',
       });
       if (stats) stats.toolCallsUsed = toolCallCount;
       return finalText;

@@ -1671,7 +1671,7 @@ export class RouterService {
    * A9 查重保留（spec §6.3 终极兜底）：同链已有 system 回执行 → 跳过
    * （不落行不推送——防上游状态机缺陷重复污染会话）。
    * 落库失败只 warn 不抛（错误路径专项用例锁定）：行缺由日志留痕，
-   * 不再存在「唤醒兜底」可丢失结果正文——行长即送达。
+   * 不再存在「唤醒兜底」可丢失结果正文——行在即送达。
    */
   private persistChainReceipt(h: DispatchChainHandle): void {
     try {

@@ -571,11 +571,13 @@ describe('预算耗尽的收尾统一（设计 §6.10）', () => {
 
   // 夹具按剩余预算三态构造终局块入口：
   //   1  → maxToolCalls=1，模型无工具调用直接终文（预算未动）
-  //   0  → maxToolCalls=0（禁用工具），首轮即零预算、不传工具、终文收尾
+  //   0  → maxToolCalls=0 = 配置『禁用工具』档——预算从未启用，不是耗尽（R21）：
+  //        budgetRemaining 恒 0 但全程无追扣（本轮请求不传 tools），
+  //        终文以 stop 收尾，不误弹续期卡
   //   -1 → maxToolCalls=1 + 首轮 dispatch（回执 toolCallsUsed=1）：段预扣
   //        1-1=0 后被回执追扣到 -1（追扣无钳制，唯一到负路径——§5.2），
   //        第二轮不传工具、终文以 stop 收尾且守卫被跳过（brief 现状场景）
-  it.each([[0, 'budget_exhausted'], [-1, 'budget_exhausted'], [1, 'stop']])(
+  it.each([[0, 'stop'], [-1, 'budget_exhausted'], [1, 'stop']])(
     '剩余预算 %i → finishReason 为 %s',
     async (remaining, reason) => {
       if (remaining === -1) {
