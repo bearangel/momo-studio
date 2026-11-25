@@ -130,7 +130,8 @@ function envHasTag(pid: number): boolean {
 /** darwin：分块批量读候选进程的 cwd（lsof 单次往返），返回 pid → cwd */
 function readCwds(pids: number[]): Map<number, string> {
   const out = new Map<number, string>();
-  // 分块：候选数百级时单次 lsof 会超时/拒查系统进程——每块独立容错
+  // 分块：块内死 pid 走常态 exit-1、超时属偶发瞬时高压（实测单块 ≤100 pid
+  // 常态 0.11–0.3s，超时与候选规模无关）——分块缩小单次失败面，每块独立容错
   const CHUNK = 100;
   // 阻塞预算（P4-R17）：本函数在主进程同步执行（boot 清扫 + 回合收尾），
   // 同步阻塞上界必须显式有界。数值依据：lsof 单块（≤100 pid）常态实测
@@ -142,10 +143,17 @@ function readCwds(pids: number[]): Map<number, string> {
   const PER_CALL_MS = 3_000;
   const TOTAL_BUDGET_MS = 10_000;
   const deadline = Date.now() + TOTAL_BUDGET_MS;
-  /** lsof -Fn 输出解析：p 行为 pid，其后 n 行为该 pid 的 cwd 路径 */
+  /**
+   * lsof -Fn 输出解析：p 行为 pid，其后 n 行为该 pid 的 cwd 路径。
+   * 只收完整行（超时半行加固）：lsof 输出中途被杀时管道缓冲边界可能落在
+   * 行内，截断的半行 cwd 一旦入表，该 pid 即被排除不再重试（还可能以残缺
+   * 路径误判 workspace 归属）——丢弃未以 \n 结尾的尾行，残缺记录按「读不到
+   * cwd」处理，与清扫跳过语义一致。
+   */
   const parseInto = (text: string): void => {
+    const complete = text.endsWith('\n') ? text : text.slice(0, text.lastIndexOf('\n') + 1);
     let curPid: number | null = null;
-    for (const line of text.split('\n')) {
+    for (const line of complete.split('\n')) {
       if (line.startsWith('p')) curPid = Number(line.slice(1));
       else if (line.startsWith('n') && curPid !== null) {
         out.set(curPid, line.slice(1));
@@ -153,9 +161,27 @@ function readCwds(pids: number[]): Map<number, string> {
       }
     }
   };
+  /** spawnSync 超时形态识别（code/signal/message 任一命中——只用于打日志，不影响语义） */
+  const isTimeoutErr = (e: unknown): boolean => {
+    if (typeof e !== 'object' || e === null) return false;
+    const rec = e as { code?: unknown; signal?: unknown; message?: unknown };
+    return (
+      rec.code === 'ETIMEDOUT' ||
+      rec.signal === 'SIGTERM' ||
+      (typeof rec.message === 'string' && rec.message.includes('ETIMEDOUT'))
+    );
+  };
   const runChunk = (chunk: number[], timeoutMs: number): void => {
     const remain = deadline - Date.now();
-    if (remain <= 0) return;
+    if (remain <= 0) {
+      // 预算耗尽补日志（A3）：本函数不抛，外层 try/catch 看不到这类静默跳过，
+      // 10s 上界无法在真机验证——日志含仍缺 pid 数
+      logger.warn('readCwds 整批预算耗尽，剩余候选放弃（读不到 cwd 即跳过）', {
+        budgetMs: TOTAL_BUDGET_MS,
+        missingPids: chunk.length,
+      });
+      return;
+    }
     try {
       const text = execFileSync(
         'lsof',
@@ -167,10 +193,19 @@ function readCwds(pids: number[]): Map<number, string> {
       // 部分失败（常态：块内任一 pid 已退出/不可读——实测验证 lsof 此时
       // exit=1，但 stdout 仍输出可读 pid 的 cwd）：execFileSync 因非零
       // 退出码抛错，先解析 err.stdout 收割已成功部分，仅对仍缺的 pid
-      // 分半重试——常态 exit-1 路径零级联调用。超时（偶发瞬时高压）时
-      // stdout 为空，等价于全缺 → 走分半重试。单 pid 仍缺 = 已退出/
-      // 权限，lsof 侧无可再试空间，按原语义跳过（读不到 cwd 即不在
-      // 返回表，清扫侧自然跳过）。
+      // 分半重试——块内缺失 ≤1 时零级联调用，k（≥2）个死 pid 时最坏
+      // 2k−1 次级联（每层分半直至单 pid 落地）。超时（偶发瞬时高压）时
+      // stdout 为空或不完整——完整行照常收割、截断半行丢弃，等价于对仍缺
+      // pid 全缺 → 走分半重试。单 pid 仍缺 = 已退出/权限，lsof 侧无可再试
+      // 空间，按原语义跳过（读不到 cwd 即不在返回表，清扫侧自然跳过）。
+      if (isTimeoutErr(err)) {
+        // 超时补日志（A3）：3s 单块上界同样无法经外层 try/catch 观测——
+        // 日志含超时块的 pid 数
+        logger.warn('readCwds 单块 lsof 超时（分半重试兜底）', {
+          chunkPids: chunk.length,
+          timeoutMs,
+        });
+      }
       let partialText = '';
       if (typeof err === 'object' && err !== null && 'stdout' in err) {
         const s: unknown = err.stdout;
@@ -178,10 +213,17 @@ function readCwds(pids: number[]): Map<number, string> {
       }
       parseInto(partialText);
       const missing = chunk.filter((p) => !out.has(p));
-      if (missing.length > 1 && deadline - Date.now() > 0) {
-        const mid = Math.ceil(missing.length / 2);
-        runChunk(missing.slice(0, mid), timeoutMs);
-        runChunk(missing.slice(mid), timeoutMs);
+      if (missing.length > 1) {
+        if (deadline - Date.now() > 0) {
+          const mid = Math.ceil(missing.length / 2);
+          runChunk(missing.slice(0, mid), timeoutMs);
+          runChunk(missing.slice(mid), timeoutMs);
+        } else {
+          logger.warn('readCwds 整批预算耗尽，仍缺候选放弃（读不到 cwd 即跳过）', {
+            budgetMs: TOTAL_BUDGET_MS,
+            missingPids: missing.length,
+          });
+        }
       }
     }
   };
