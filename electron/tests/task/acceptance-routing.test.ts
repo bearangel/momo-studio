@@ -37,7 +37,6 @@ import { getActiveRun, listRuns } from '../../src/main/storage/tasks/runs-repo';
 import { listByTask } from '../../src/main/storage/tasks/human-requests-repo';
 import {
   submitRun,
-  setDispatchAcceptanceSink,
   startRun,
 } from '../../src/main/task/lifecycle-runs';
 import { __resetDispatchRegistryForTest } from '../../src/main/agent/dispatch-registry';
@@ -214,18 +213,6 @@ describe('① dispatch 提交分流（不建用户卡 + 通道退役零唤醒）
       ),
     ).toBe(false);
     expect(pm.executeTask).not.toHaveBeenCalled();
-  });
-
-  it('sink 未装配（P4 清场后的生产常态）→ 提交照落 submitted，不抛错（fire-safe）', async () => {
-    const CHAIN = 'T-acc-nosink';
-    const { svc } = mkRouter();
-    setDispatchAcceptanceSink(null); // 场景自描述：主进程无装配（emitDispatchAcceptance no-op）
-    await seedFirstDispatch(svc, CHAIN);
-
-    await expect(
-      submitRun(CHAIN, { summary: '无 sink 提交' }),
-    ).resolves.toBeUndefined();
-    expect(getActiveRun(CHAIN)?.status).toBe('submitted');
   });
 });
 

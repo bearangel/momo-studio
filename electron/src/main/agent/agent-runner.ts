@@ -27,7 +27,7 @@ import { logger } from '../logger';
 import { getDb } from '../storage/db';
 import { getTask, updateTask, type TaskRow } from '../storage/tasks/repo';
 import { isTerminal } from '../storage/tasks/state-machine';
-import { submitRun, failRun, cancelActiveRun, interruptRunForRestart, emitRunChanged, emitHumanChanged, emitRemoteIntervene, emitDispatchAcceptance, type TaskRunChangedEvent, type HumanChangedEvent, type DeliverableInput, type DispatchAcceptanceEvent, type LifecycleEventMessage } from '../task/lifecycle-runs';
+import { submitRun, failRun, cancelActiveRun, interruptRunForRestart, emitRunChanged, emitHumanChanged, emitRemoteIntervene, type TaskRunChangedEvent, type HumanChangedEvent, type DeliverableInput, type LifecycleEventMessage } from '../task/lifecycle-runs';
 import type { HumanRequestRow } from '../storage/tasks/human-requests-repo';
 import { finalizeStreamOnCrash, pushSessionMessage, handleStreamChunk } from './stream-relay';
 import { insertMessage } from '../storage/messages/repo';
@@ -264,28 +264,6 @@ function dispatchLifecycleEvent(msg: unknown): boolean {
       ) {
         emitRemoteIntervene({ kind: 'run_submitted', taskId: e.taskId, runNo: e.runNo, deliverable: e.deliverable as DeliverableInput });
       }
-    }
-    return true;
-  }
-  if (m.channel === 'dispatch-acceptance') {
-    // P2 §5.4 第四通道：子进程侧 submit_task 工具的 dispatch 提交事件——
-    // 回放进主进程 sink。P4 清场：主进程装配（原绑 deliverAcceptanceToPm
-    // 投队长）已随唤醒通道退役删除——sink 无装配，回放恒 no-op；容器与
-    // 子进程转发保留（setDispatchAcceptanceSink 仍有 forwardLifecycleEvents
-    // 与测试观察面消费）。
-    // 轻校验同前三通道（畸形载荷丢弃不抛）
-    const e = m.payload as DispatchAcceptanceEvent | null | undefined;
-    if (
-      typeof e === 'object' && e !== null &&
-      typeof e.taskId === 'string' && typeof e.runNo === 'number' &&
-      typeof e.summary === 'string' && Array.isArray(e.files)
-    ) {
-      emitDispatchAcceptance({
-        taskId: e.taskId,
-        runNo: e.runNo,
-        summary: e.summary,
-        files: e.files.every((f) => typeof f === 'string') ? e.files : [],
-      });
     }
     return true;
   }

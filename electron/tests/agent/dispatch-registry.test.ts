@@ -7,12 +7,13 @@
 //   3. settle：completed / failed → done；needs_input → 裁决等待态（in_flight +
 //      outcome='needs_input'，P2 裁决协议）；迟到回执幂等忽略（终态/等待态不覆盖）
 //   4. cancel：在途 → cancelled；终态幂等；cancelled 恒不投递
-//   5. markPmIdle + takeDeliverable：awaitWake 快照 / followup 恒投递 /
+//   5. markPmIdle + takeNextDeliverable：awaitWake 快照 / followup 恒投递 /
 //      delivered 一次性 take / 非 followup 未快照不投递
 //   6. sweepDead：阈值内不误杀；超阈值判死（fake clock 推进）
 //   7. settled 容量驱逐（CHAIN_SETTLED_CAP）：最旧 settled 逐出、in_flight 永不逐出
 //   8. markConsumed：内联消费置 delivered（settle 不覆盖）；takeNextDeliverable 不再取走
-//   9. 级联原语（P0-B1）：cancelByPmStream / cancelBySession 回合·会话级联取消 /
+//   9. 级联原语（P0-B1）：cancelBySession 会话级联取消（回合级 cancelByPmStream
+//      已随 P4 清场退役——生产零消费）/
 //      listInFlight 在途视图（可选 session 过滤）/ findBySubStream 链级反查
 import { describe, it, expect } from 'vitest';
 import {
@@ -109,12 +110,12 @@ describe('DispatchRegistry heartbeat / settle / cancel', () => {
   });
 });
 
-describe('DispatchRegistry 投递语义（markPmIdle / takeDeliverable）', () => {
+describe('DispatchRegistry 投递语义（markPmIdle / takeNextDeliverable）', () => {
   it('非 followup 链：PM 未空闲快照前 settle → 不投递（回合内 gather 消费模型）', () => {
     const { reg } = mkRegistry();
     reg.register({ ...CHAIN_INPUT });
     reg.settle('T-1', 'completed', '答', 1);
-    expect(reg.takeDeliverable('inst-pm')).toEqual([]);
+    expect(reg.takeNextDeliverable('inst-pm')).toBeUndefined();
   });
 
   it('非 followup 链：PM 空闲快照后 settle → 投递一次（delivered 幂等）', () => {
@@ -123,22 +124,21 @@ describe('DispatchRegistry 投递语义（markPmIdle / takeDeliverable）', () =
     reg.markPmIdle('inst-pm');
     expect(reg.get('T-1')?.awaitWake).toBe(true);
     reg.settle('T-1', 'completed', '答', 1);
-    const got = reg.takeDeliverable('inst-pm');
-    expect(got).toHaveLength(1);
-    expect(got[0]?.taskId).toBe('T-1');
+    const got = reg.takeNextDeliverable('inst-pm');
+    expect(got?.taskId).toBe('T-1');
     // take 语义：第二次取不再返回
-    expect(reg.takeDeliverable('inst-pm')).toEqual([]);
+    expect(reg.takeNextDeliverable('inst-pm')).toBeUndefined();
   });
 
   it('followup 轮恒投递（无需空闲快照）；cancelled 恒不投递', () => {
     const { reg } = mkRegistry();
     reg.register({ ...CHAIN_INPUT, isFollowupRound: true });
     reg.settle('T-1', 'completed', '追答', 4);
-    expect(reg.takeDeliverable('inst-pm')).toHaveLength(1);
+    expect(reg.takeNextDeliverable('inst-pm')?.taskId).toBe('T-1');
 
     reg.register({ taskId: 'T-2', pmAssignmentId: 'inst-pm', subAssignmentId: 'inst-sub', sessionId: 'sess-1', isFollowupRound: true });
     reg.cancel('T-2');
-    expect(reg.takeDeliverable('inst-pm')).toEqual([]);
+    expect(reg.takeNextDeliverable('inst-pm')).toBeUndefined();
   });
 
   it('markPmIdle 只影响该 PM 的链', () => {
@@ -266,23 +266,6 @@ describe('DispatchRegistry settled 容量驱逐', () => {
 });
 
 describe('DispatchRegistry 级联原语（P0-B1，spec §7.3/§7.5/§7.6/§9）', () => {
-  it('cancelByPmStream：取消该 PM 流派生的全部在途链，返回清单；跨流/终态链不动', () => {
-    const { reg } = mkRegistry();
-    reg.register({ taskId: 't-a', pmAssignmentId: 'pm', subAssignmentId: 'sub1', sessionId: 's1', isFollowupRound: false, pmStreamSessionId: 'pm-ssi-1' });
-    reg.register({ taskId: 't-b', pmAssignmentId: 'pm', subAssignmentId: 'sub2', sessionId: 's1', isFollowupRound: false, pmStreamSessionId: 'pm-ssi-2' });
-    // 同流但已终态（done）——级联不动终态链
-    reg.register({ taskId: 't-done', pmAssignmentId: 'pm', subAssignmentId: 'sub3', sessionId: 's1', isFollowupRound: false, pmStreamSessionId: 'pm-ssi-1' });
-    reg.settle('t-done', 'completed', 'done', 0);
-
-    expect(reg.cancelByPmStream('pm-ssi-1')).toEqual(['t-a']);
-    expect(reg.get('t-a')?.status).toBe('cancelled');
-    expect(reg.get('t-b')?.status).toBe('in_flight'); // 跨流不动
-    expect(reg.get('t-done')?.status).toBe('done'); // 终态不动
-    // 幂等：已取消 / 无匹配 → 空清单
-    expect(reg.cancelByPmStream('pm-ssi-1')).toEqual([]);
-    expect(reg.cancelByPmStream('pm-ssi-none')).toEqual([]);
-  });
-
   it('cancelBySession：session 维度同构取消；幂等；cancelled 恒不投递、迟到回执不覆盖', () => {
     const { reg } = mkRegistry();
     reg.register({ taskId: 't-s1a', pmAssignmentId: 'pm', subAssignmentId: 'sub', sessionId: 's1', isFollowupRound: true });
@@ -296,7 +279,7 @@ describe('DispatchRegistry 级联原语（P0-B1，spec §7.3/§7.5/§7.6/§9）'
     // 幂等：非在途不重复取消
     expect(reg.cancelBySession('s1')).toEqual([]);
     // cancelled 恒不投递（followup 轮也拦下）+ 迟到回执不覆盖 cancelled
-    expect(reg.takeDeliverable('pm')).toEqual([]);
+    expect(reg.takeNextDeliverable('pm')).toBeUndefined();
     expect(reg.settle('t-s1a', 'completed', '迟到', 0)).toBeUndefined();
     expect(reg.get('t-s1a')?.outcome).toBeUndefined();
   });

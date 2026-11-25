@@ -207,10 +207,10 @@ const api: ApiSurface = {
         ipcRenderer.off('agent:runtimeChanged', handler);
       };
     },
-    abortStream: (streamSessionId: string) => invoke('agent:abortStream', streamSessionId),
     // P2 停止切片（spec 2026-11-24 §8）：回合级 agent:abortTurn 与周期中止
-    // cycle:end 已退役——会话级急停走 session.stopAll（session.ts 通道面），
-    // 流级中断保留 agent:abortStream
+    // cycle:end 已退役——会话级急停走 session.stopAll（session.ts 通道面）；
+    // P4 清场：流级 agent:abortStream 通道退役（renderer 生产零消费，
+    // 主进程内部中断走 abortStreamBySessionId，不经 IPC 暴露）
     // 扩权确认（spec 2026-11-12 §7）：请求推送订阅 + 回执 invoke——通道名与主进程
     // agent/agent-op-confirm.ts 逐字对齐；回执先到先得，skipped=true 静默忽略
     onAgentOpConfirmRequest: (callback) => {

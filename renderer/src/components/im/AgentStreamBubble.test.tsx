@@ -34,12 +34,10 @@ import { useRunPanelStore } from '../../stores/run-panel.store';
 import { AgentStreamBubble } from './AgentStreamBubble';
 import { MessageList } from './MessageList';
 
-const abortStreamMock = vi.fn().mockResolvedValue(undefined);
 const journalListMock = vi.fn().mockResolvedValue([]);
 
 // 桩 window.api（保留 jsdom window；journal.list 供 v2.5 ChangesChip 懒查，默认空）
 const mockApi = {
-  agent: { abortStream: abortStreamMock },
   journal: {
     list: journalListMock,
     revert: vi.fn(),
@@ -177,7 +175,6 @@ function makeMember(overrides: Partial<WorkspaceAgentMember> & { instanceId: str
 
 describe('AgentStreamBubble', () => {
   beforeEach(() => {
-    abortStreamMock.mockClear();
     useStreamStore.setState({ streams: new Map() });
   });
 

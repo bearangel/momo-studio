@@ -11,7 +11,6 @@ import { registerFileIoHandlers } from '../files/file-io/ipc.handlers';
 import { registerAssetHandlers } from '../files/asset-ipc';
 import { registerAssetReadHandlers } from '../files/asset-read-ipc';
 import { registerAgentHandlers } from '../agent/ipc.handlers';
-import { registerStreamIpc } from '../agent/stream-relay';
 // 三级中断四通道（spec 2026-10-13 §7.2）：RouterService 级联 + registry 在途查询
 import { registerInterruptIpc } from '../agent/interrupt-ipc';
 import { getRouterService } from '../agent/router-bootstrap';
@@ -73,7 +72,6 @@ export function registerIpcHandlers(opts: WorkspaceIpcOpts = {}): void {
   // 2026-09-26 多模态：asset:readDataUrl（气泡缩略图读图，spec §10；与 saveImage 同址接线）
   registerAssetReadHandlers();
   registerAgentHandlers();
-  registerStreamIpc();
 // 三级中断三通道（spec 2026-10-13 §7.2 + P2 停止切片 §8 收敛）：注册先于
 // RouterService lazy 启动（main/index.ts 中 initTaskDrivenRuntime 在
 // registerIpcHandlers 之后），故 stopAll / cancelChain 于 invoke 时刻经

@@ -1172,8 +1172,8 @@ export class RouterService {
    * 真正向子进程下发 abort IPC；找不到目标（流已结束/子 agent 未启动）时
    * 各 runner 均为 no-op，仅记 warn，不抛错。
    *
-   * 注意：PM 自身 stream 的中止走 'agent:abortStream' IPC 直达路径
-   * （renderer → abortStreamBySessionId → runtime-registry 广播），不经本路由。
+   * 注意：PM 自身 stream 的中止走 abortStreamBySessionId 内部直达路径
+   * （session-lane 精确中止 → runtime-registry 广播），不经本路由。
    */
   private async routeAbortDispatch(event: InternalEvent): Promise<void> {
     const content = event.getContent();
@@ -1576,7 +1576,7 @@ export class RouterService {
     if (status === 'needs_input') {
       // P2 裁决路由：立即直投（预检裁定③——裁决是阻塞性事件，不等 PM 空闲
       // 边沿；裁决通知不是回执，persistUndeliveredReceipts 串行循环「一回合
-      // 一条」语义不受影响）。链不进 done——takeDeliverable 通道天然不接手；
+      // 一条」语义不受影响）。链不进 done——takeNextDeliverable 通道天然不接手；
       // 无 adjudication 结构（旧格式 requestHuman 用户卡）无落行语义，不投递
       const adjudication = parseAdjudicationBody(body);
       if (handle && adjudication) {

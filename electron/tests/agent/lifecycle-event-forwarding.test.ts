@@ -7,7 +7,7 @@
 // 人工请求 inserted / run waiting_human），只有面板重挂载或轮询才更新。
 //
 // 修复形态（sink 转发经既有 child→main 消息泵）：
-//   - 子进程侧：forwardLifecycleEvents(send) 把两 sink 接到 process.send
+//   - 子进程侧：forwardLifecycleEvents(send) 把三 sink 接到 process.send
 //     （消息 {type:'lifecycle-event', channel, payload}）
 //   - 主进程侧：agent-runner messageHandler 新增 lifecycle-event 分支（流过滤前）
 //     → emitRunChanged / emitHumanChanged 复用主进程自己装配的 sink 推 renderer

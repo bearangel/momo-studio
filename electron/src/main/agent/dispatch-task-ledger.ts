@@ -158,7 +158,7 @@ export function ledgerInsertDispatch(input: DispatchLedgerInput): void {
 /**
  * settle 投影（v2 写路径收敛，§9.3 行3 + 消费面 ①-5）：
  *   - completed → submitRun（P2 验收归属 spec §5.4：origin='dispatch' 提交后
- *     停在 submitted，验收权归队长——submitRun 内投 PM【待验收】）
+ *     停在 submitted，验收权归队长——原投 PM【待验收】通道已随 P4 清场退役）
  *   - failed → failRun（errorMessage=body）
  *   - needs_input → 裁决分流（P2）：body 含 adjudication 载荷 → enterWaitingHuman
  *     （裁决路由，PM 投递在 router-service 侧）；否则 requestHuman（question

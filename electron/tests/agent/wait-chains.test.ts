@@ -880,7 +880,7 @@ describe('① 主进程侧：消费确认防唤醒风暴（RouterService 级）'
 
     // 回合结束（PM 空闲快照 + 强制截断补投窗口全开）→ 零补投、零唤醒行、零新回合
     dispatchRegistry.markPmIdle('inst-pm', { deliverSettledUndelivered: true, roundStartedAt: 0 });
-    expect(dispatchRegistry.takeDeliverable('inst-pm')).toEqual([]);
+    expect(dispatchRegistry.takeNextDeliverable('inst-pm')).toBeUndefined();
     expect(pm.executeTask).not.toHaveBeenCalled();
     // C1-I1 验收句：零独立唤醒——无任何「回执自动送达」唤醒 system 行
     //（routeDispatch 落的周期锚点行是周期模型合法产物，不计入唤醒）
@@ -896,8 +896,13 @@ describe('① 主进程侧：消费确认防唤醒风暴（RouterService 级）'
     for (const id of ids2) await seed(id);
     for (const id of ids2) await reply(id);
     dispatchRegistry.markPmIdle('inst-pm', { deliverSettledUndelivered: true, roundStartedAt: 0 });
-    const deliverable = dispatchRegistry.takeDeliverable('inst-pm');
-    expect(deliverable).toHaveLength(3);
-    expect(deliverable.every((h) => ids2.includes(h.taskId))).toBe(true);
+    // takeNextDeliverable 单条取走（P4 清场后复数版退役）——循环收割全部候选
+    const deliveredTaskIds: string[] = [];
+    for (;;) {
+      const head = dispatchRegistry.takeNextDeliverable('inst-pm');
+      if (!head) break;
+      deliveredTaskIds.push(head.taskId);
+    }
+    expect(deliveredTaskIds.sort()).toEqual([...ids2].sort());
   });
 });

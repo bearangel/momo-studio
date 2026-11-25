@@ -208,7 +208,7 @@ export class DispatchRegistry {
    *   cancel / settleUserStop 承担）
    *
    * @returns 翻转后的句柄快照（调用方据 isFollowupRound / awaitWake 决定投递；
-   *          needs_input 快照由 router-service 走裁决直投，不经 takeDeliverable）
+   *          needs_input 快照由 router-service 走裁决直投，不经 takeNextDeliverable）
    */
   settle(
     taskId: string,
@@ -290,20 +290,7 @@ export class DispatchRegistry {
     return { ...h };
   }
 
-  /** 回合级级联（spec §7.3）：取消某 PM 流派生的全部在途链，返回 taskId 清单（幂等：终态/跨流不动） */
-  cancelByPmStream(pmStreamSessionId: string): string[] {
-    const out: string[] = [];
-    for (const h of this.chains.values()) {
-      if (h.pmStreamSessionId !== pmStreamSessionId || h.status !== 'in_flight') continue;
-      h.status = 'cancelled';
-      h.completedAt = this.nowFn();
-      out.push(h.taskId);
-    }
-    if (out.length > 0) this.enforceSettledCap();
-    return out;
-  }
-
-  /** 会话级级联（spec §7.5）：取消该会话全部在途链，返回 taskId 清单（与 cancelByPmStream 同构） */
+  /** 会话级级联（spec §7.5）：取消该会话全部在途链，返回 taskId 清单（幂等：终态/跨会话不动） */
   cancelBySession(sessionId: string): string[] {
     const out: string[] = [];
     for (const h of this.chains.values()) {
@@ -379,31 +366,13 @@ export class DispatchRegistry {
   }
 
   /**
-   * 取走待投递终态链（RouterService 在 PM 空闲时机调用）：
-   * (isFollowupRound || awaitWake) && done && 未投递 → 标记 delivered 并返回快照。
+   * B6（质量 review 2026-09-24）：单条取走待投递终态链（RouterService 在 PM
+   * 空闲时机串行投递循环逐条消费）：(isFollowupRound || awaitWake) && done &&
+   * 未投递 → 标记 delivered 并返回快照。第一条投递后 PM 占线，余下链不预标
+   * delivered，留给下一个 idle 边沿（一回合一条，消除并发唤醒）。
    * cancelled 恒不投递。take 语义（标记后不再返回）——投递失败由调用方记日志，
-   * 不回滚标记（重试投递易造成重复唤醒，宁可一次丢失可查日志）。
-   */
-  takeDeliverable(pmAssignmentId: string): DispatchChainHandle[] {
-    const out: DispatchChainHandle[] = [];
-    for (const h of this.chains.values()) {
-      if (
-        h.pmAssignmentId === pmAssignmentId &&
-        h.status === 'done' &&
-        !h.delivered &&
-        (h.isFollowupRound || h.awaitWake)
-      ) {
-        h.delivered = true;
-        out.push({ ...h });
-      }
-    }
-    return out;
-  }
-
-  /**
-   * B6（质量 review 2026-09-24）：单条取走（条件同 takeDeliverable）——串行投递
-   * 循环逐条消费：第一条投递后 PM 占线，余下链不预标 delivered，留给下一个
-   * idle 边沿（一回合一条，消除并发唤醒）。无候选返回 undefined。
+   * 不回滚标记（重试投递易造成重复唤醒，宁可一次丢失可查日志）。无候选返回
+   * undefined。
    */
   takeNextDeliverable(pmAssignmentId: string): DispatchChainHandle | undefined {
     for (const h of this.chains.values()) {

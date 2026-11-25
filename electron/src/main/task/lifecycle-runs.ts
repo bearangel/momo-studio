@@ -147,88 +147,44 @@ export function emitRemoteIntervene(e: RemoteInterveneEvent): void {
   remoteInterveneSink?.(e);
 }
 
-// ── dispatch 验收归属投递 sink（P2 裁决协议 spec 2026-11-22-dispatch-scheduling §5.4）──
-//
-// origin='dispatch' 任务的 submitRun 不建用户验收卡——验收权归队长（PM）。
-// 本模块（任务域，runtime 子进程可达）不得反向依赖 agent 域的 RouterService，
-// 投递动作经 setter 注入（setSessionRouter 同款先例）。P4 清场（2026-11-25
-// 单回合响应切片 4）：主进程装配（原绑 deliverAcceptanceToPm 投队长）已随
-// 唤醒通道退役删除——主进程侧 sink 恒空，emit 为 no-op；容器与子进程侧
-// forwardLifecycleEvents 第四通道转发保留（提交事件仍外发，主进程就地丢弃）。
-// 提交闸兜底由 Task 5 悬挂扫描接管。
-
-/** dispatch 验收投递事件：taskId + runNo（「第 N 轮交付」文案源）+ 交付摘要 */
-export interface DispatchAcceptanceEvent {
-  taskId: string;
-  runNo: number;
-  summary: string;
-  files: string[];
-}
-
-/** dispatch 验收投递 sink 容器（router-bootstrap 装配时注册；null 注销） */
-let dispatchAcceptanceSink: ((e: DispatchAcceptanceEvent) => void) | null = null;
-
-export function setDispatchAcceptanceSink(
-  fn: ((e: DispatchAcceptanceEvent) => void) | null,
-): void {
-  dispatchAcceptanceSink = fn;
-}
-
-/** 服务侧发射端（submitRun dispatch 分支消费；导出供 agent-runner 回放子进程
- *  转发；fire-safe——sink 抛错只记日志，绝不影响提交事务已落的权威状态） */
-export function emitDispatchAcceptance(e: DispatchAcceptanceEvent): void {
-  try {
-    dispatchAcceptanceSink?.(e);
-  } catch (err) {
-    logger.warn('dispatch 验收投递 sink 抛错（不影响提交状态）', {
-      taskId: e.taskId,
-      error: err instanceof Error ? err.message : String(err),
-    });
-  }
-}
-
 // ── 子进程侧生命周期事件转发（2026-11-14 P1 修复）──
 //
 // agent 工具（request_human / submit_task / fail_task）在 runtime 子进程执行，
 // 本模块随 task-tools 静态进入子进程图——而 sink 只在主进程 registerHumanIpc
 // 装配，子进程内上述 emit 恒 no-op（E2E 实证：agent 侧发起的 run/human 推送
 // 主进程与 renderer 永远收不到，仅面板重挂载/轮询才更新）。
-// 修复：runtime-entry boot 时调 forwardLifecycleEvents 把两 sink 接到
+// 修复：runtime-entry boot 时调 forwardLifecycleEvents 把三 sink 接到
 // process.send；主进程 agent-runner 消息泵按 LifecycleEventMessage 形状
 // 回放进主进程自己的 sink。两端共用本处的线协议类型（一义一名）。
 
 /** lifecycle-event 转发通道（与 renderer 推送通道名有意同形；remote-intervene
- *  为 S2 第三通道——worker 干预/提交桥专用，无 renderer 直消费面；
- *  dispatch-acceptance 为 P2 §5.4 第四通道——主进程装配已随 P4 清场退役，
- *  回放 emit 恒 no-op，通道保留仅承载子进程外发） */
+ *  为 S2 第三通道——worker 干预/提交桥专用，无 renderer 直消费面） */
 export type LifecycleEventChannel =
   | 'task:runChanged'
   | 'human:changed'
-  | 'remote-intervene'
-  | 'dispatch-acceptance';
+  | 'remote-intervene';
 
 /** child → main 生命周期事件转发消息（子进程发送 / agent-runner 消费） */
 export interface LifecycleEventMessage {
   type: 'lifecycle-event';
   channel: LifecycleEventChannel;
-  payload: TaskRunChangedEvent | HumanChangedEvent | RemoteInterveneEvent | DispatchAcceptanceEvent;
+  payload: TaskRunChangedEvent | HumanChangedEvent | RemoteInterveneEvent;
 }
 
 /**
- * 子进程侧转发装配：四 sink 注册成「经 send 回调外发」（runtime-entry 以
+ * 子进程侧转发装配：三 sink 注册成「经 send 回调外发」（runtime-entry 以
  * process.send 接线，真实 send 回调 = 生产子进程）。沿用既有 sink 容器
  * （setter 注入），主进程装配点不受影响——两侧是不同进程的模块实例。
  */
 export function forwardLifecycleEvents(
   send: (
     channel: LifecycleEventChannel,
-    payload: TaskRunChangedEvent | HumanChangedEvent | RemoteInterveneEvent | DispatchAcceptanceEvent,
+    payload: TaskRunChangedEvent | HumanChangedEvent | RemoteInterveneEvent,
   ) => void,
 ): void {
   setTaskRunChangedSink((e) => send('task:runChanged', e));
   setHumanChangedSink((e) => send('human:changed', e));
   setRemoteInterveneSink((e) => send('remote-intervene', e));
-  setDispatchAcceptanceSink((e) => send('dispatch-acceptance', e));
 }
 
 // ── 返工上限可配（P3 E1，spec §14）──
@@ -572,7 +528,8 @@ const LOCAL_ACCEPT_BY = 'user:local';
  * auto_accept=1（dispatch 簿记行回填）→ 提交即验收，system:auto 答复。
  *
  * P2 验收归属（spec 2026-11-22-dispatch-scheduling §5.4）：origin='dispatch'
- * → 不建用户 acceptance 卡（验收权归队长），事务外投 PM【待验收】；
+ * → 不建用户 acceptance 卡（验收权归队长，提交停在 submitted——原事务外
+ * 投 PM【待验收】通道已随 P4 清场退役）；
  * dispatch 簿记行的 auto_accept=1 旗标自此让位于 origin 判定（提交停在
  * submitted 等队长 accept_task / reject_task）。run 状态机不变（submitted
  * 照落）；origin=user 路径零变化（含 auto_accept 自动验收）。
@@ -639,13 +596,8 @@ export async function submitRun(id: string, opts: DeliverableInput): Promise<voi
   });
 
   if (isDispatch) {
-    // 投 PM【待验收】（fire-safe——emit 内部吞错；sink 未装配 no-op）
-    emitDispatchAcceptance({
-      taskId: id,
-      runNo: active.runNo,
-      summary: opts.summary,
-      files,
-    });
+    // dispatch 任务不走 autoAccept：验收权归队长，终局由 accept_task /
+    // reject_task 收口（原投 PM【待验收】emit 通道已随 P4 清场退役）
     return;
   }
   if (task.autoAccept) {

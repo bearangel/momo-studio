@@ -36,7 +36,6 @@ import {
   submitRun,
   acceptTask,
   rejectTask,
-  setDispatchAcceptanceSink,
 } from '../../src/main/task/lifecycle-runs';
 
 const tmpRoot = path.join(
@@ -324,11 +323,9 @@ describe('6) auto_accept 自动验收 × dispatch 验收归属', () => {
     expect(pendingAcceptance(taskId)).toBeUndefined(); // 无 pending 残留
   });
 
-  it('origin=dispatch（P2 §5.4）→ auto_accept 旗标让位：不建用户卡 + 不自动验收 + 投递事件外发', async () => {
+  it('origin=dispatch（P2 §5.4）→ auto_accept 旗标让位：不建用户卡 + 不自动验收', async () => {
     const taskId = seedAssignedTask({ origin: 'dispatch' });
     updateTask(taskId, { autoAccept: true });
-    const fired: Array<{ taskId: string; runNo: number; summary: string }> = [];
-    setDispatchAcceptanceSink((e) => fired.push(e));
 
     await seedSubmitted(taskId, '编排产物回填');
 
@@ -337,11 +334,6 @@ describe('6) auto_accept 自动验收 × dispatch 验收归属', () => {
     expect(listRuns(taskId)[0]!.status).toBe('submitted');
     // 队长不是 human：无 acceptance 用户卡
     expect(listByTask(taskId)).toHaveLength(0);
-    // 投递事件外发（P4 清场后主进程无装配——sink 由本测试直挂观察外发形状）
-    expect(fired).toEqual([
-      { taskId, runNo: 1, summary: '编排产物回填', files: [] },
-    ]);
-    setDispatchAcceptanceSink(null);
   });
 });
 

@@ -2852,8 +2852,6 @@ export interface ApiSurface {
      */
     getEffectiveCapabilities(instanceIds: string[]): Promise<Record<string, EffectiveCapabilities>>;
     onRuntimeChanged(callback: () => void): () => void;
-    /** Task 6：中断指定 streamSessionId 的活跃流式会话（原按 roomId 中断，修同房覆盖问题） */
-    abortStream(streamSessionId: string): Promise<void>;
     /**
      * 扩权确认请求推送（spec 2026-11-12 §7）：主进程对 required 档 op 广播
      * 确认卡载荷（全部窗口）。返回退订函数。

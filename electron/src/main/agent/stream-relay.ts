@@ -681,15 +681,3 @@ export function abortStreamBySessionId(streamSessionId: string): boolean {
   if (!abortResolver) return false;
   return abortResolver(streamSessionId);
 }
-
-/** 注册流式相关 IPC handler（agent:abortStream，入参 streamSessionId）。仅在主进程调用；runtime 子进程无 electron IPC，防御性跳过 */
-export function registerStreamIpc(): void {
-  const { ipcMain } = loadElectronApis();
-  if (!ipcMain) {
-    logger.warn('agent:abortStream 未注册——当前进程无 electron IPC（非主进程环境）');
-    return;
-  }
-  ipcMain.handle('agent:abortStream', (_event, streamSessionId: string) => {
-    abortStreamBySessionId(streamSessionId);
-  });
-}

@@ -11,9 +11,7 @@ import type { ImMessage } from '../../ipc/types';
 import { useSessionStore } from '../../stores/session.store';
 import { BubbleToolbar } from './BubbleToolbar';
 
-const abortStreamMock = vi.fn();
 const mockApi = {
-  agent: { abortStream: abortStreamMock },
   journal: { list: vi.fn(), revert: vi.fn(), scan: vi.fn(), rollbackFileBefore: vi.fn(), preview: vi.fn() },
   session: { getMessages: vi.fn(), deleteMessages: vi.fn() },
 };
@@ -59,7 +57,6 @@ function seedLatest(): void {
 
 describe('BubbleToolbar — 动作簇', () => {
   beforeEach(() => {
-    abortStreamMock.mockReset().mockResolvedValue(undefined);
     mockApi.journal.list.mockReset().mockResolvedValue([]);
     seedLatest();
   });
@@ -67,7 +64,6 @@ describe('BubbleToolbar — 动作簇', () => {
   it('退役锁：无停止按钮（P2 停止切片——气泡级停止退役，急停收敛输入框）', () => {
     render(<BubbleToolbar message={makeMessage()} canUndo={false} />);
     expect(screen.queryByRole('button', { name: /停止/ })).not.toBeInTheDocument();
-    expect(abortStreamMock).not.toHaveBeenCalled();
   });
 
   it('终态 + canUndo → 工具条含撤回（会话最新组）与复制', () => {

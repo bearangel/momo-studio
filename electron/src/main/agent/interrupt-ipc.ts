@@ -4,8 +4,9 @@
 // 通道面与 renderer/src/ipc/types.d.ts 逐字对齐（boundary 规则 4）——
 // listInFlight 返回值类型直接引用 InFlightChainView（编译期锁契约形状）。
 // P2 停止切片（spec 2026-11-24 §8）：回合级 agent:abortTurn 与周期中止
-// cycle:end 两通道退役——会话级急停收敛 session:stopAll 单入口，流级
-// agent:abortStream 与链级 dispatch:cancelChain 保持。
+// cycle:end 两通道退役——会话级急停收敛 session:stopAll 单入口；P4 清场：
+// 流级 agent:abortStream 通道退役（renderer 生产零消费）——链级
+// dispatch:cancelChain 保持。
 import { ipcMain } from 'electron';
 import { logger } from '../logger';
 import type { InFlightChainView } from '../../../../renderer/src/ipc/types';
