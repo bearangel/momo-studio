@@ -196,7 +196,8 @@ function abortErr(): Error {
  * 在途工具执行的 abort race（spec 2026-11-19 abort-tool-inflight §3.1）：
  * signal 触发即以 AbortError reject——不依赖工具自身监听 signal。
  * 用户实证：grep 不监听 signal，abort 广播后在途执行照跑 5 分钟（回合不死、
- * 13 次 abortTurn 完成而 UI 悬转）。race 只是快速返回：原工具 Promise 无法
+ * 13 次停止完成而 UI 悬转——时代入 abortTurn，该入口已随 P2 停止切片退役，
+ * 现停止走 stopAll 急停）。race 只是快速返回：原工具 Promise 无法
  * 强杀，其残留执行随回合退出 / 主进程 5s 强杀保底回收。
  * race 先于 abort 完成/失败时移除监听，防 listener 泄漏。
  */

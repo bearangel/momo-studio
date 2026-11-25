@@ -385,7 +385,9 @@ export function buildCycleTurnContext(sessionId: string): CycleTurnContext | und
  * hasOpenCycle 永真 → 用户消息永远走注入回落（退化）。收口条件（brief §4）：
  * 会话无在途链（registry——boot 时空表，函数保持可重入语义）且硬超时已过
  * （锚点行 created_at + cycle_hard_timeout_min < now）。0=关 → 看门狗整体
- * 停用，孤儿不自动闭合（用户可经 cycle:end 手动闭合）。
+ * 停用，孤儿不自动闭合（用户可经输入框停止按钮手动闭合——P2 停止切片后
+ * 唯一用户侧闭合入口，走 stopAll 急停的 endCycle('user')；原 cycle:end
+ * 通道已退役）。
  *
  * @returns 本次闭合的孤儿数
  */

@@ -1,19 +1,19 @@
 // renderer/src/components/im/BubbleToolbar.test.tsx
 //
-// 气泡工具条测试（2026-09-28）：动作簇随流状态切换 + 撤回挂载条件透传。
-//   - streaming → 停止按钮（调 abortTurn 回合级级联，参数为 sessionId），无复制/撤回
+// 气泡工具条测试（2026-09-28）：动作簇 + 撤回挂载条件透传。
+// P2 停止切片（spec 2026-11-24 §8）：streaming 停止按钮退役——气泡级停止
+// 入口删除，会话级急停收敛输入框；本文件锁「停止按钮不在场」退役面。
 //   - 终态 → 复制按钮（常显——与撤回统一可见）；canUndo=true 时含撤回按钮
 //   - canUndo=false（如 aborted）→ 仅复制
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen } from '@testing-library/react';
 import type { ImMessage } from '../../ipc/types';
 import { useSessionStore } from '../../stores/session.store';
 import { BubbleToolbar } from './BubbleToolbar';
 
-const abortTurnMock = vi.fn();
 const abortStreamMock = vi.fn();
 const mockApi = {
-  agent: { abortTurn: abortTurnMock, abortStream: abortStreamMock },
+  agent: { abortStream: abortStreamMock },
   journal: { list: vi.fn(), revert: vi.fn(), scan: vi.fn(), rollbackFileBefore: vi.fn(), preview: vi.fn() },
   session: { getMessages: vi.fn(), deleteMessages: vi.fn() },
 };
@@ -59,32 +59,26 @@ function seedLatest(): void {
 
 describe('BubbleToolbar — 动作簇', () => {
   beforeEach(() => {
-    abortTurnMock.mockReset().mockResolvedValue({ stoppedStream: true });
     abortStreamMock.mockReset().mockResolvedValue(undefined);
     mockApi.journal.list.mockReset().mockResolvedValue([]);
     seedLatest();
   });
 
-  it('streaming → 停止按钮（调 abortTurn 回合级级联，参数为 sessionId），无复制/撤回', () => {
-    render(<BubbleToolbar message={makeMessage()} isStreaming canUndo={false} />);
-    fireEvent.click(screen.getByRole('button', { name: /停止/ }));
-    // sessionId='ses-1' ≠ streamSessionId='s-1'——参数为会话 id 即锁死回合级语义
-    expect(abortTurnMock).toHaveBeenCalledTimes(1);
-    expect(abortTurnMock).toHaveBeenCalledWith('ses-1');
+  it('退役锁：无停止按钮（P2 停止切片——气泡级停止退役，急停收敛输入框）', () => {
+    render(<BubbleToolbar message={makeMessage()} canUndo={false} />);
+    expect(screen.queryByRole('button', { name: /停止/ })).not.toBeInTheDocument();
     expect(abortStreamMock).not.toHaveBeenCalled();
-    expect(screen.queryByTestId('turn-undo-button')).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /复制/ })).not.toBeInTheDocument();
   });
 
   it('终态 + canUndo → 工具条含撤回（会话最新组）与复制', () => {
-    render(<BubbleToolbar message={makeMessage()} isStreaming={false} canUndo />);
+    render(<BubbleToolbar message={makeMessage()} canUndo />);
     const toolbar = screen.getByTestId('bubble-toolbar');
     expect(toolbar).toContainElement(screen.getByTestId('turn-undo-button'));
     expect(toolbar).toContainElement(screen.getByRole('button', { name: /复制/ }));
   });
 
   it('终态 + canUndo=false（aborted）→ 仅复制，无撤回', () => {
-    render(<BubbleToolbar message={makeMessage()} isStreaming={false} canUndo={false} />);
+    render(<BubbleToolbar message={makeMessage()} canUndo={false} />);
     expect(screen.getByRole('button', { name: /复制/ })).toBeInTheDocument();
     expect(screen.queryByTestId('turn-undo-button')).not.toBeInTheDocument();
   });
@@ -104,7 +98,7 @@ describe('BubbleToolbar — 动作簇', () => {
       ]),
       eventsByMessage: new Map(),
     });
-    render(<BubbleToolbar message={makeMessage()} isStreaming={false} canUndo />);
+    render(<BubbleToolbar message={makeMessage()} canUndo />);
     expect(screen.getByRole('button', { name: /复制/ })).toBeInTheDocument();
     expect(screen.queryByTestId('turn-undo-button')).not.toBeInTheDocument();
   });

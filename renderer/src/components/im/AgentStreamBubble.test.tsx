@@ -3,7 +3,7 @@
 // AgentStreamBubble 渲染行为测试（v2.0 A 子系统重写后）：
 //   - 各状态（streaming/done/failed/aborted）的状态文案
 //   - thinking / toolCalls / dispatches / text 渲染分支
-//   - streaming 时显示停止按钮且点击触发 ipc.agent.abortTurn(message.sessionId)（回合级级联）
+//   - streaming 无停止按钮（P2 停止切片退役锁——停止收敛输入框会话级急停）
 //
 // v2.0 A 子系统变化：
 //   - StreamState extends AggregatedStream（按字段渲染，不再按 events 时间线）
@@ -20,13 +20,12 @@ import { useStreamStore } from '../../stores/stream.store';
 import { useSessionStore } from '../../stores/session.store';
 import { AgentStreamBubble } from './AgentStreamBubble';
 
-const abortTurnMock = vi.fn().mockResolvedValue({ stoppedStream: true });
 const abortStreamMock = vi.fn().mockResolvedValue(undefined);
 const journalListMock = vi.fn().mockResolvedValue([]);
 
 // 桩 window.api（保留 jsdom window；journal.list 供 v2.5 ChangesChip 懒查，默认空）
 const mockApi = {
-  agent: { abortTurn: abortTurnMock, abortStream: abortStreamMock },
+  agent: { abortStream: abortStreamMock },
   journal: {
     list: journalListMock,
     revert: vi.fn(),
@@ -90,12 +89,11 @@ function makeMessage(overrides: Partial<ImMessage> = {}): ImMessage {
 
 describe('AgentStreamBubble', () => {
   beforeEach(() => {
-    abortTurnMock.mockClear();
     abortStreamMock.mockClear();
     useStreamStore.setState({ streams: new Map() });
   });
 
-  it('streaming 状态显示「处理中」和停止按钮', () => {
+  it('streaming 状态显示「处理中」；无停止按钮（P2 停止切片退役锁）', () => {
     render(
       <AgentStreamBubble
         stream={makeStream()}
@@ -103,6 +101,7 @@ describe('AgentStreamBubble', () => {
       />,
     );
     expect(screen.getByText(/处理中/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /停止/ })).not.toBeInTheDocument();
   });
 
   // CFO 走查 D6：流式态带工具调用时状态行披露计数（长任务进度线索）
@@ -217,18 +216,16 @@ describe('AgentStreamBubble', () => {
     expect(screen.getByText('read_file')).toBeInTheDocument();
   });
 
-  it('点击停止按钮调用 ipc.agent.abortTurn(message.sessionId)（回合级级联）', () => {
+  it('退役锁：streaming 气泡状态行无停止 / 复制 / 撤回按钮（P2 停止切片——停止入口只在输入框，预览 C 组 After）', () => {
     render(
       <AgentStreamBubble
         stream={makeStream()}
         message={makeMessage({ streamSessionId: 'ss-stop-1' })}
       />,
     );
-    fireEvent.click(screen.getByRole('button', { name: /停止/ }));
-    // sessionId='!room:server' ≠ streamSessionId='ss-stop-1'——锁死回合级参数语义
-    expect(abortTurnMock).toHaveBeenCalledTimes(1);
-    expect(abortTurnMock).toHaveBeenCalledWith('!room:server');
-    expect(abortStreamMock).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: /停止/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /复制/ })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('turn-undo-button')).not.toBeInTheDocument();
   });
 
   it('streaming 时渲染流式光标', () => {

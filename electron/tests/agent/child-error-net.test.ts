@@ -1,7 +1,8 @@
 // electron/tests/agent/child-error-net.test.ts
 //
 // runtime 子进程 'error' 事件吞并网回归锁（2026-11-11 会话停止竞速实录）：
-// abortTurn 杀死 runtime 后，退出前在途的 task_reply 触发 notifyTaskReply →
+// 停止杀死 runtime（P2 停止切片前为 abortTurn，现收敛 stopAll 急停 / 流级
+// abortStream）后，退出前在途的 task_reply 触发 notifyTaskReply →
 // child.send 写已断管道的 EPIPE 可不 同步抛，而异步以 'error' 事件打在
 // ChildProcess 上——spawn 站点此前只挂 message/exit 监听，'error' 无监听
 // 即 uncaughtException 弹窗（Electron「Uncaught Exception: write EPIPE」）。

@@ -317,11 +317,11 @@ export function AgentStreamBubble({ stream, message, senderName }: Props) {
               工具 {familyCount.own} 次{familyCount.sub > 0 ? `（含子链 ${familyCount.sub}）` : ''}
             </span>
           )}
-          <BubbleToolbar
-            message={message}
-            isStreaming={isStreaming}
-            canUndo={!isStreaming && stream.status !== 'aborted'}
-          />
+          {/* P2 停止切片：streaming 不渲染气泡工具条（停止按钮退役——停止收敛
+              输入框会话级急停；终态才挂撤回/复制动作簇，预览 C 组 After） */}
+          {!isStreaming && (
+            <BubbleToolbar message={message} canUndo={stream.status !== 'aborted'} />
+          )}
         </div>
         {/* 软续期卡：预算耗尽待决策（错误框与卡片互斥——卡片自身承载完整语义） */}
         {!isStreaming && stream.status === 'awaiting_renewal' && (

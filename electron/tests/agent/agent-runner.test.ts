@@ -1137,7 +1137,8 @@ describe('AgentRunner 父→子发信护栏（EPIPE 死通道）', () => {
 });
 
 // === 2026-11-11 EPIPE 异步路径回归锁（会话停止竞速实录）===
-// 时序：abortTurn 杀死 runtime → 子进程退出前最后一条 task_reply 在途 →
+// 时序：停止杀死 runtime（P2 前为 abortTurn，现 stopAll 急停 / abortStream）→
+// 子进程退出前最后一条 task_reply 在途 →
 // notifyTaskReply → child.send 写向已断管道。Node 的 EPIPE 可不同步抛，
 // 而是异步投递——有 callback 进 callback，无 callback 打 'error' 事件
 // （后者由 runtime-spawner 的吞并网兜底，另有专项测试）。2026-10-14 的

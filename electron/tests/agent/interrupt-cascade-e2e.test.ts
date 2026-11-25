@@ -32,10 +32,12 @@
 //     bg 链零 abort_dispatch、零广播、registry 恒 in_flight——22 分钟病理的实验室版）
 //
 // 场景 2 红点原为 it.fails（锁病理机制）。B3 落地后已按 findings §5.3 转正：
-// abort 入口改接主进程级联 API routerSvc.abortTurn(sessionId)（harness 的 PM 是
-// 进程内 runChatLoop、不经 routeUserChat——车道由测试手工 registerLane 补注册，
-// 与生产 routeUserChat 占道语义一致）+ 保留 abortPmStream 进程内注入停 PM 本流
-// （两注入并存即贴近生产全链：主进程级联断子链 + IPC 尾段停 PM 本流）。
+// abort 入口改接主进程级联 API（harness 的 PM 是进程内 runChatLoop、不经
+// routeUserChat——车道由测试手工 registerLane 补注册，与生产 routeUserChat
+// 占道语义一致）+ 保留 abortPmStream 进程内注入停 PM 本流（两注入并存即贴近
+// 生产全链：主进程级联断子链 + IPC 尾段停 PM 本流）。P2 停止切片（2026-11-25）
+// 起 abortTurn 入口退役，级联驱动统一改 stopAll 急停（cancelBySession 族 +
+// runner 流中止，spec 2026-11-24 §8）。
 // 场景 2 机制用例同步改写：T0 时代的「零级联」断言翻转为「级联到达 + cancelled」
 //（历史病理机制对照表保留在 findings §4.3）。
 // 2026-11-24：dispatch_bg 已从队长工具面撤下（设计 §6.1）——场景 2 的 bg 链改直驱
@@ -423,12 +425,12 @@ describe('T0 场景 1：同步 dispatch——中止 PM 后级联到达子 runner
 //
 // 2026-11-24 起后台派发族已从队长工具面撤下（设计 §6.1）；本场景改直驱
 // dispatch-wait.ts 里存留的 executeDispatchBg 执行体（执行体族由后续清理任务
-// 整体移除，届时本场景随之退役）。级联语义（registry + spawn + abortTurn
+// 整体移除，届时本场景随之退役）。级联语义（registry + spawn + stopAll 急停
 // 广播）与工具面无关，仍是真实生产路径。
 // ══════════════════════════════════════════════════════════════════════════
 
-describe('场景 2（H3 病理 · B3 已修复）：bg 链——abortTurn 级联全覆盖', () => {
-  it('机制（B3 改写）：abortTurn 后 bg 与同步双链子流 abort 均到达 + 双链 cancelled（T0「零级联」病理已翻转）', async () => {
+describe('场景 2（H3 病理 · B3 已修复）：bg 链——stopAll 急停级联全覆盖', () => {
+  it('机制（B3 改写）：stopAll 后 bg 与同步双链子流 abort 均到达 + 双链 cancelled（T0「零级联」病理已翻转）', async () => {
     // PM 首轮：同步 dispatch（阻塞等待）——bg 链由存留执行体直驱 spawn（PM
     // 不被其阻塞），两条链同时在途，恰为 spring-mcp 会话形态（bg 链 + PM 在
     // 另一任务中被停）
@@ -460,14 +462,14 @@ describe('场景 2（H3 病理 · B3 已修复）：bg 链——abortTurn 级联
       throw new Error('TaskConfig 缺 taskId——派发链未闭合');
     }
 
-    // 生产停止入口（findings §5.3）：主进程级联断链广播（车道手工补注册——
-    // 生产由 routeUserChat 占道）+ IPC 尾段停 PM 本流
+    // 生产停止入口（findings §5.3 + P2 停止切片）：主进程级联断链广播（车道
+    // 手工补注册——生产由 routeUserChat 占道）+ IPC 尾段停 PM 本流
     registerLane(sessChatId, { taskId: null, streamSessionId: realPmSsi, assignmentId: 'inst-pm' });
-    routerSvc!.abortTurn(sessChatId);
+    routerSvc!.stopAll(sessChatId);
     abortPmStream(realPmSsi);
     await loopDone;
 
-    // 同步链：级联到达（场景 1 详证的 dispatch-wait onAbort 链路 + cancelByPmStream 主进程级联）
+    // 同步链：级联到达（场景 1 详证的 dispatch-wait onAbort 链路 + cancelBySession 主进程级联）
     expect(subChildAborts.some((a) => a.streamSessionId === syncCfg.streamSessionId)).toBe(true);
 
     // ── H3 修复裁决点：bg 链级联到达（T0 病理三特征——零 abort_dispatch /
@@ -477,10 +479,11 @@ describe('场景 2（H3 病理 · B3 已修复）：bg 链——abortTurn 级联
     expect(dispatchRegistry.get(syncChain)?.status).toBe('cancelled');
   }, 10_000);
 
-  // B3 转正（原 T0 红点 it.fails，按 findings §5.3 摘除）：
+  // B3 转正（原 T0 红点 it.fails，按 findings §5.3 摘除；P2 停止切片起驱动改
+  // stopAll 急停——abortTurn 入口已退役）：
   // spec §11.3-11——中止 PM 后本回合派生的全部在途链（含 bg）≤2s aborted。
   // 级联经真实 subRunner（activeTasks 键命中）到达子壳；断言与红点时代原样。
-  it('B3 转正：abortTurn 中止 PM 流后 bg 子 agent 流应 ≤2s aborted（spec §11.3-11）', async () => {
+  it('B3 转正：stopAll 急停中止 PM 流后 bg 子 agent 流应 ≤2s aborted（spec §11.3-11）', async () => {
     mockProviderMultiRound([
       [
         {
@@ -502,9 +505,9 @@ describe('场景 2（H3 病理 · B3 已修复）：bg 链——abortTurn 级联
       throw new Error('TaskConfig 缺字段——派发链未闭合');
     }
 
-    // 主进程级联（B3 abortTurn）+ IPC 尾段停 PM 本流（harness 无 PM runner）
+    // 主进程级联（stopAll 急停）+ IPC 尾段停 PM 本流（harness 无 PM runner）
     registerLane(sessChatId, { taskId: null, streamSessionId: realPmSsi, assignmentId: 'inst-pm' });
-    routerSvc!.abortTurn(sessChatId);
+    routerSvc!.stopAll(sessChatId);
     abortPmStream(realPmSsi);
     await loopDone;
 
@@ -519,8 +522,9 @@ describe('场景 2（H3 病理 · B3 已修复）：bg 链——abortTurn 级联
 });
 
 // ══════════════════════════════════════════════════════════════════════════
-// B3 三级中断级联单测（spec 2026-10-13 §7.3 / §7.5 / §7.6）：
-// abortTurn / stopAll / cancelChain——seed 车道 + 链注册表 + subRunner 活跃流，
+// B3 中断级联单测（spec 2026-10-13 §7.5 / §7.6；P2 停止切片起 §7.3 回合级
+// abortTurn 退役，其级联断言并入 stopAll，spec 2026-11-24 §8）：
+// stopAll / cancelChain——seed 车道 + 链注册表 + subRunner 活跃流，
 // 直接驱动主进程 API（IPC 接线是 B2 范畴，此处锁 RouterService 语义）
 // ══════════════════════════════════════════════════════════════════════════
 
@@ -556,8 +560,8 @@ async function seedActiveStream(streamSessionId: string, executionSessionId = se
   });
 }
 
-describe('B3 三级中断级联：abortTurn / stopAll / cancelChain', () => {
-  it('abortTurn：先 cancel 本回合链再 abort PM 流——零补投零新唤醒（spec §7.3 / §11.3-11）', async () => {
+describe('B3 中断级联：stopAll / cancelChain（abortTurn 已退役，级联断言并入 stopAll）', () => {
+  it('stopAll 级联：链取消 + 流中止 + 零补投零新唤醒（原 abortTurn 执行序用例并入，spec §7.5 / §11.3-11）', async () => {
     registerLane(sessChatId, { taskId: null, streamSessionId: 'ss-pm-turn', assignmentId: 'inst-pm' });
     seedChain({ taskId: 't-a', subStreamSessionId: 'ss-sub-a', pmStreamSessionId: 'ss-pm-turn' });
     seedChain({ taskId: 't-old', pmStreamSessionId: 'ss-pm-ancient' });
@@ -565,19 +569,13 @@ describe('B3 三级中断级联：abortTurn / stopAll / cancelChain', () => {
     await seedActiveStream('ss-sub-a');
     await new Promise((resolve) => setTimeout(resolve, 3)); // 保证 t-old.completedAt < 本回合窗口锚点
 
-    // 执行序观察：PM 流 abort 解析器触发时捕捉链态——须已 cancelled（先断链再断流）
-    const chainStatusAtPmAbort: string[] = [];
-    setAbortResolver((streamSessionId) => {
-      if (streamSessionId === 'ss-pm-turn') {
-        chainStatusAtPmAbort.push(dispatchRegistry.get('t-a')?.status ?? 'missing');
-      }
-      return true;
-    });
+    // 执行序（先断链再断流）由 stopAll 步骤②→③结构保证（router-service 六步
+    // 注释）；原 abortTurn 的 resolver 探针随方法退役拆除，此处锁级联结果：
+    // 链 cancelled + 子流 abort 到达 + PM 车道不因此唤醒
     const routeChatSpy = vi.spyOn(routerSvc!, 'routeUserChat');
 
-    const r = routerSvc!.abortTurn(sessChatId);
-    expect(r).toEqual({ stoppedStream: true });
-    expect(chainStatusAtPmAbort).toEqual(['cancelled']);
+    const r = routerSvc!.stopAll(sessChatId);
+    expect(r).toEqual({ stoppedStreams: 1, cancelledChains: 1 });
     expect(subChildAborts.some((a) => a.streamSessionId === 'ss-sub-a')).toBe(true);
     expect(dispatchRegistry.get('t-a')?.status).toBe('cancelled');
 
@@ -589,8 +587,8 @@ describe('B3 三级中断级联：abortTurn / stopAll / cancelChain', () => {
     expect(routeChatSpy).not.toHaveBeenCalled();
   }, 10_000);
 
-  it('abortTurn 车道空闲 → 幂等 no-op', () => {
-    expect(routerSvc!.abortTurn('sess-no-lane')).toEqual({ stoppedStream: false });
+  it('stopAll 无在途/无车道会话 → 幂等 no-op（原 abortTurn 车道空闲用例并入）', () => {
+    expect(routerSvc!.stopAll('sess-no-lane')).toEqual({ stoppedStreams: 0, cancelledChains: 0 });
     expect(subChildAborts.length).toBe(0);
   });
 
@@ -644,9 +642,9 @@ describe('B3 三级中断级联：abortTurn / stopAll / cancelChain', () => {
   //   1. 链级隔离（§11.3-12）：单链 cancelChain 后兄弟链仍 in_flight、PM 车道
   //      与 PM 流零触碰（renderer 侧 DispatchChip 行为由 B5 测试覆盖，此处锁
   //      主进程 cancelChain 的隔离语义）
-  //   2. abortTurn 错误路径（§11.3-15）：车道空已有专项——此处补「runner 缺失」
-  //      （runners 空 Map——用户停掉全部 agent / 重启中）与「本 PM 流名下链
-  //      已终态」两分支的幂等 no-op
+  //   2. stopAll 错误路径（§11.3-15，原 abortTurn 用例并入）：无车道会话已有
+  //      专项——此处补「runner 缺失」（runners 空 Map——用户停掉全部 agent /
+  //      重启中）与「链已终态」两分支的幂等 no-op
 
   it('cancelChain 单链停止：兄弟链仍 in_flight + PM 流/车道零触碰（spec §11.3-12 主进程侧）', async () => {
     // 同一 PM 流名下两条在途链——DispatchChip「停止单链」的主进程侧形态
@@ -676,8 +674,8 @@ describe('B3 三级中断级联：abortTurn / stopAll / cancelChain', () => {
     expect(subChildAborts.some((a) => a.streamSessionId === 'ss-pm-chips')).toBe(false);
   }, 10_000);
 
-  it('abortTurn 错误路径：runner 缺失 / 链已终态——幂等 no-op 不抛错（spec §11.3-15）', () => {
-    // 车道占 + 本 PM 流名下：一条已终态链（completed）+ 一条在途孤儿链（其子
+  it('stopAll 错误路径：runner 缺失 / 链已终态——幂等 no-op 不抛错（spec §11.3-15，原 abortTurn 用例并入）', () => {
+    // 车道占 + 本会话名下：一条已终态链（completed）+ 一条在途孤儿链（其子
     // agent 无 runner 持有）。runner 缺失 = runners 空 Map（用户停掉全部 agent /
     // 进程重启中的 boot 形态）——构造专用 RouterService，registry 与 lane 为
     // 模块级共享态，与生产单实例视角一致
@@ -687,10 +685,10 @@ describe('B3 三级中断级联：abortTurn / stopAll / cancelChain', () => {
     seedChain({ taskId: 't-orphan', subStreamSessionId: 'ss-sub-orphan', pmStreamSessionId: 'ss-pm-err' });
     const noRunnerSvc = new RouterService({ runners: new Map() });
 
-    // 不抛错；PM 流未停（abort 解析器未注入 → abortStreamBySessionId false）
-    expect(noRunnerSvc.abortTurn(sessChatId)).toEqual({ stoppedStream: false });
+    // 不抛错；无 runner 持有流（步骤③零中止），孤儿链仍在 registry 层取消
+    expect(noRunnerSvc.stopAll(sessChatId)).toEqual({ stoppedStreams: 0, cancelledChains: 1 });
 
-    // 链已终态：cancelByPmStream 跳过非在途链——保持 done 不被翻转（settle 将
+    // 链已终态：cancelBySession 跳过非在途链——保持 done 不被翻转（settle 将
     // completed/failed 统一收敛为内部态 'done'）
     expect(dispatchRegistry.get('t-done')?.status).toBe('done');
     // 在途孤儿链：registry 层仍取消（迟到回执不再唤醒 PM）——广播空循环无害

@@ -74,26 +74,19 @@ export function registerIpcHandlers(opts: WorkspaceIpcOpts = {}): void {
   registerAssetReadHandlers();
   registerAgentHandlers();
   registerStreamIpc();
-// 三级中断四通道（spec 2026-10-13 §7.2）：注册先于 RouterService lazy 启动
-//（main/index.ts 中 initTaskDrivenRuntime 在 registerIpcHandlers 之后），故
-// abortTurn/stopAll/cancelChain 于 invoke 时刻经 getRouterService 解析单例——
-// 未启动 = 无在途流/链，幂等空结果（与 abortStreamBySessionId 未注入 resolver
-// 返回 false 同语义）。listInFlight 走 inflight-view 真实现（P2-D Task D1）：
-// registry 在途链 + 主进程解析子 agent 展示名（成员已删/DB 异常降级 null）。
+// 三级中断三通道（spec 2026-10-13 §7.2 + P2 停止切片 §8 收敛）：注册先于
+// RouterService lazy 启动（main/index.ts 中 initTaskDrivenRuntime 在
+// registerIpcHandlers 之后），故 stopAll / cancelChain 于 invoke 时刻经
+// getRouterService 解析单例——未启动 = 无在途流/链，幂等空结果（与
+// abortStreamBySessionId 未注入 resolver 返回 false 同语义）。listInFlight
+// 走 inflight-view 真实现（P2-D Task D1）：registry 在途链 + 主进程解析
+// 子 agent 展示名（成员已删/DB 异常降级 null）。回合级 agent:abortTurn
+// 与周期中止 cycle:end 已随 P2 停止切片退役（急停收敛 session:stopAll）。
   registerInterruptIpc({
-    abortTurn: (sessionId) =>
-      getRouterService()?.abortTurn(sessionId) ?? { stoppedStream: false },
     stopAll: (sessionId) =>
       getRouterService()?.stopAll(sessionId) ?? { stoppedStreams: 0, cancelledChains: 0 },
     cancelChain: (arg) => getRouterService()?.cancelChain(arg) ?? { status: 'not_found' },
     listInFlight: listInFlightViews,
-    // C1 Task 5（spec §5.4）：周期中止通道——未启动 = 无未闭合周期可中止，
-    // 幂等空结果（与 abortTurn 未启动语义同法）
-    endCycle: (sessionId, reason) =>
-      getRouterService()?.endCycle(sessionId, reason) ?? {
-        status: 'no_open_cycle',
-        abortedChains: [],
-      },
   });
   registerSessionIpcHandlers();
   // 会话分组/置顶七通道（spec 2026-10-22 §7）

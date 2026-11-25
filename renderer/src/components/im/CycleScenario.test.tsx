@@ -226,10 +226,9 @@ beforeEach(() => {
 });
 
 /** ipc 代理层直读 window.api（Proxy 形态，先例 RoomList.test）：本场景只补
- *  RoomList 挂载拉组与 InputToolbar endCycle 通道形状（不触发关闭动作——
- *  闭合由数据相位模拟） */
+ *  RoomList 挂载拉组（P2 停止切片后 InputToolbar 不再消费 ipc——「结束周期」
+ *  退役，闭合由数据相位模拟） */
 const mockApi = {
-  agent: { endCycle: vi.fn().mockResolvedValue({ status: 'closed', abortedChains: [] }) },
   sessionGroup: { list: vi.fn().mockResolvedValue([]) },
   // UX rev2 ②：RunPanel 宽度域读取 browser settings（getSettings/updateSettings）
   browser: {
@@ -279,9 +278,10 @@ describe('周期全链场景锁（C3-T4：锚点 → 面板 → 送达 → 闭�
     const ungrouped = panel().getByTestId('run-cycle-ungrouped');
     expect(within(ungrouped).getByText('后台数据清理')).toBeInTheDocument();
 
-    // 徽标：open 周期 → 运行中（待处理分区 + 主列表行双宿主）；输入锁：周期进行中「结束周期」常显
+    // 徽标：open 周期 → 运行中（待处理分区 + 主列表行双宿主）；输入锁退役：
+    // 周期进行中不再渲染「结束周期」（P2 停止切片——停止入口收敛输入框）
     expect(within(screen.getByTestId('sc-room-list')).getAllByText('运行中').length).toBeGreaterThan(0);
-    expect(screen.getByTestId('end-cycle-button')).toBeInTheDocument();
+    expect(screen.queryByTestId('end-cycle-button')).not.toBeInTheDocument();
 
     // ── 相位二：中途输入 →「已送达队长」标记 ────────────────────────────────
     setMessages([
@@ -334,7 +334,7 @@ describe('周期全链场景锁（C3-T4：锚点 → 面板 → 送达 → 闭�
     expect(within(histGroup).queryByText(/进行中/)).not.toBeInTheDocument();
     expect(within(panel().getByTestId('run-cycle-ungrouped')).getByText('后台数据清理')).toBeInTheDocument();
 
-    // 输入解锁：结束周期按钮隐藏（下一句话开新周期）
+    // 输入解锁：结束周期按钮恒不在场（P2 停止切片退役——相位无关）
     expect(screen.queryByTestId('end-cycle-button')).not.toBeInTheDocument();
     // 徽标翻转：运行中退场（周期闭合，无待办信号 → 无徽标）
     expect(within(screen.getByTestId('sc-room-list')).queryByText('运行中')).not.toBeInTheDocument();

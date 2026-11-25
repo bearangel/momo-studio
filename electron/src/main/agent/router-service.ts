@@ -40,7 +40,7 @@ import { countToolCallsForTask } from '../audit/query';
 import { insertMessage, hasReceiptRow } from '../storage/messages/repo';
 import { getTask } from '../storage/tasks/repo';
 import { getDb } from '../storage/db';
-import { writeStreamStartFailure, pushSessionMessage, pushLaneStatus, abortStreamBySessionId } from './stream-relay';
+import { writeStreamStartFailure, pushSessionMessage, pushLaneStatus } from './stream-relay';
 import type { AdjudicationSignalPayload } from './tools/types';
 // closeSessionHumanRequests 值导入（stopAll 步骤④）——人工请求写入必须经
 // lifecycle-runs 单点出口（唯一写者纪律），RouterService 不直写 repo
@@ -1204,18 +1204,25 @@ export class RouterService {
   // === 三级中断级联（spec 2026-10-13-dispatch-receipt §7.3 / §7.5 / §7.6）===
 
   /**
-   * abort_dispatch 广播内核——事件路由（routeAbortDispatch）与三级中断级联
-   * （abortTurn / stopAll / cancelChain）的事件无关共用段：对全部 runner 广播
+   * abort_dispatch 广播内核——事件路由（routeAbortDispatch）与中断级联
+   * （stopAll / cancelChain）的事件无关共用段：对全部 runner 广播
    * runner.abortStream(subStreamSessionId)，各 runner 的 activeTasks 活跃表
    * 自然过滤，只有持有该子流的 runner 真正下发 abort IPC。
    */
   private broadcastAbortDispatch(taskId: string, subStreamSessionId: string): void {
-    for (const runner of this.opts.runners.values()) {
+    for (const [assignmentId, runner] of this.opts.runners.entries()) {
       // typeof guard（endCycle b 步同法）：结构子集 runner / 损坏 runner 无此
       // 方法——跳过而非抛穿（abort 广播是 fire-and-forget 增强，单 runner
-      // 缺席不阻断停止链路）
+      // 缺席不阻断停止链路）；跳过记 debug 痕迹（P2 停止切片：静默跳过无日志
+      // 排障盲区，Task 3 minor 递延项）
       if (typeof runner.abortStream === 'function') {
         runner.abortStream(subStreamSessionId);
+      } else {
+        logger.debug('runner 缺 abortStream，跳过广播', {
+          taskId,
+          subStreamSessionId,
+          assignmentId,
+        });
       }
     }
     logger.info('abort_dispatch 已广播', {
@@ -1226,37 +1233,20 @@ export class RouterService {
   }
 
   /**
-   * 回合级中断（spec §7.3，IPC agent:abortTurn）。
-   * 执行序关键——先断链再断流：链先转 cancelled，PM 流 abort 后的 forcedExit
-   * 补投与迟到 task_reply（settle 幂等忽略）双路全部落空，杜绝「停止触发新唤醒」。
-   */
-  abortTurn(sessionId: string): { stoppedStream: boolean } {
-    const lane = getLane(sessionId);
-    if (!lane) return { stoppedStream: false };
-    for (const taskId of dispatchRegistry.cancelByPmStream(lane.streamSessionId)) {
-      const h = dispatchRegistry.get(taskId);
-      if (h?.subStreamSessionId) this.broadcastAbortDispatch(taskId, h.subStreamSessionId);
-      ledgerCancelDispatch(taskId); // D4：账本投影
-      this.maybePushLaneStatus(taskId); // lane-status：取消终态即时推送
-    }
-    const stopped = abortStreamBySessionId(lane.streamSessionId);
-    logger.info('abortTurn 完成', { sessionId, stoppedStream: stopped });
-    return { stoppedStream: stopped };
-  }
-
-  /**
-   * 周期中止/闭合（C1 Task 5 + C2 Task 3，IPC cycle:end / 硬超时看门狗 /
-   * 守卫裁决共用）：结束会话当前未闭合周期——abort 周期内全部在途链
-   * （routeAbortDispatch 族三件套）+ 队长 steer 注入 cycle_ended 标记（仅
-   * user / timeout，挂起等待部分结果语境聚合）+ 子进程周期语境清广播 +
-   * 锚点 closed + 硬超时定时器取消 + 守卫计数重置。幂等（无未闭合周期
-   * no-op）。
+   * 周期中止/闭合（C1 Task 5 + C2 Task 3；P2 停止切片起调用方为 stopAll 步骤⑤ /
+   * 硬超时看门狗 / 守卫裁决——IPC cycle:end 通道已退役）：结束会话当前未闭合
+   * 周期——abort 周期内全部在途链（routeAbortDispatch 族三件套）+ 队长 steer
+   * 注入 cycle_ended 标记（仅 user / timeout，挂起等待部分结果语境聚合）+
+   * 子进程周期语境清广播 + 锚点 closed + 硬超时定时器取消 + 守卫计数重置。
+   * 幂等（无未闭合周期 no-op）。
    *
    * 终审 I-1：闭合时注入合批窗口内的待注入用户消息**回流**而非丢弃——队长
    * 终文/闭合恰是用户追问高发时刻，入队后 ≤8s 内周期闭合会让消息永不被
    * 处理。周期已闭合 = 正常语境，直接走回落尾巴派发新回合（dispatchChatTask），
    * 绝不 steer——闭合后车道可能仍在（队长聚合轮收尾中），注入只会打进已死
    * 上下文。
+   * P2 停止切片注记：reason='user' 只经 stopAll 到达（步骤①已预清注入队列，
+   * 此处回流恒拿空集——原 cycle:end 直达路径已退役）。
    */
   endCycle(sessionId: string, reason: CycleEndReason): CycleEndOutcome {
     const out = runEndCycle(sessionId, reason, {

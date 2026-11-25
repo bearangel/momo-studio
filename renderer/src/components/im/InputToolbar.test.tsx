@@ -2,8 +2,8 @@
 // InputToolbar 工具条（2026-11-05 工具条可视化）：五个选择按钮（定序
 // Agent/技能/文件/会话/任务）+ 成员贴右；创建任务按钮下线；按钮经
 // bumpMentionTrigger 发信号，mentionScope 驱动激活态高亮。
-// C3 T3：「结束周期」按钮——周期中常显 / 闭合隐藏 / 二次确认流
-// （Review Focus 3 裁定：破坏性操作）→ ipc.agent.endCycle(sessionId,'user')。
+// P2 停止切片（spec 2026-11-24 §8）：「结束周期」按钮退役——周期控制点
+// 从工具条删除（停止收敛输入框底行），退役面由文末 describe 锁「不在场」。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, within } from '@testing-library/react';
 import type { ImMessage } from '../../ipc/types';
@@ -12,7 +12,7 @@ import { InputToolbar } from './InputToolbar';
 // mock 收窄到 store 模块（与 MentionInput.test 同款形态）：组件只消费
 // mentionScope / activeSessionReadOnly / activeSessionId / messagesBySession
 // 读面 + bumpMentionTrigger 一个动作
-const { sessionState, endCycleMock } = vi.hoisted(() => ({
+const { sessionState } = vi.hoisted(() => ({
   sessionState: {
     mentionScope: null as string | null,
     activeSessionReadOnly: false,
@@ -20,18 +20,12 @@ const { sessionState, endCycleMock } = vi.hoisted(() => ({
     messagesBySession: new Map<string, ImMessage[]>(),
     bumpMentionTrigger: vi.fn(),
   },
-  endCycleMock: vi.fn(),
 }));
 vi.mock('../../stores/session.store', () => ({
   useSessionStore: Object.assign(
     (selector: (s: typeof sessionState) => unknown) => selector(sessionState),
     { getState: () => sessionState },
   ),
-}));
-// IPC 边界 mock（momo-test-rules：只 mock 进程边界）：结束周期经
-// ipc.agent.endCycle 直调，不经 store
-vi.mock('../../ipc/client', () => ({
-  ipc: { agent: { endCycle: endCycleMock } },
 }));
 
 /** 构造周期锚点行（载荷契约对齐主进程 cycle-state.ts insertCycleAnchor） */
@@ -70,9 +64,6 @@ beforeEach(() => {
   sessionState.activeSessionId = null;
   sessionState.messagesBySession = new Map();
   sessionState.bumpMentionTrigger = vi.fn();
-  endCycleMock.mockReset();
-  // 真实 CycleEndResult 契约形状（types.d.ts 与主进程 CycleEndOutcome 逐字段一致）
-  endCycleMock.mockResolvedValue({ status: 'closed', abortedChains: [] });
 });
 
 describe('InputToolbar', () => {
@@ -139,44 +130,25 @@ describe('InputToolbar', () => {
   });
 });
 
-describe('InputToolbar 「结束周期」按钮（C3 T3，spec §8.5）', () => {
+describe('InputToolbar 「结束周期」退役（P2 停止切片，spec 2026-11-24 §8）', () => {
   beforeEach(() => {
+    // activeSessionId 必须落位——组件按它取 messagesBySession 才走 open 锚点
+    // 判定（不设则恒无周期，退役断言成假绿）
     sessionState.activeSessionId = 'sess-1';
-  });  it('open 周期 → 按钮常显；闭合 / 无锚点 → 隐藏', () => {
-    sessionState.messagesBySession = new Map([['sess-1', [makeAnchor('a1', 'open')]]]);
-    const { rerender } = render(
-      <InputToolbar showMembers={false} onToggleMembers={() => {}} disabled={false} />,
-    );
-    expect(screen.getByTestId('end-cycle-button')).toBeInTheDocument();
+  });
 
-    // 闭合（锚点原行改写为 closed）→ 按钮随判定消失
-    sessionState.messagesBySession = new Map([['sess-1', [makeAnchor('a1', 'closed')]]]);
-    rerender(<InputToolbar showMembers={false} onToggleMembers={() => {}} disabled={false} />);
+  it('open 周期也不渲染「结束周期」按钮（停止入口收敛输入框底行）', () => {
+    sessionState.messagesBySession = new Map([['sess-1', [makeAnchor('a1', 'open')]]]);
+    render(<InputToolbar showMembers={false} onToggleMembers={() => {}} disabled={false} />);
     expect(screen.queryByTestId('end-cycle-button')).not.toBeInTheDocument();
+    // 周期控制点退役后，工具条按钮恒为六个（五选择 + 成员）
+    expect(toolbarButtons()).toHaveLength(6);
   });
 
-  it('二次确认流：点击只开确认弹层（零 IPC）；确认 → endCycle(sessionId, "user")', () => {
-    sessionState.messagesBySession = new Map([['sess-1', [makeAnchor('a1', 'open')]]]);
+  it('闭合 / 无锚点同样无「结束周期」；无确认弹层（退役后无残留交互）', () => {
+    sessionState.messagesBySession = new Map([['sess-1', [makeAnchor('a1', 'closed')]]]);
     render(<InputToolbar showMembers={false} onToggleMembers={() => {}} disabled={false} />);
-    fireEvent.click(screen.getByTestId('end-cycle-button'));
-    // 弹层出现且尚未调 IPC——破坏性操作必须经确认
-    const dialog = screen.getByRole('dialog');
-    expect(dialog).toHaveTextContent('确定结束当前周期');
-    expect(endCycleMock).not.toHaveBeenCalled();
-
-    // 确认钮与工具条按钮同名「结束周期」——在弹层内定位
-    fireEvent.click(within(dialog).getByRole('button', { name: '结束周期' }));
-    expect(endCycleMock).toHaveBeenCalledExactlyOnceWith('sess-1', 'user');
-  });
-
-  it('确认弹层取消 → 不调 endCycle', () => {
-    sessionState.messagesBySession = new Map([['sess-1', [makeAnchor('a1', 'open')]]]);
-    render(<InputToolbar showMembers={false} onToggleMembers={() => {}} disabled={false} />);
-    fireEvent.click(screen.getByTestId('end-cycle-button'));
-    fireEvent.click(screen.getByRole('button', { name: '取消' }));
-    expect(endCycleMock).not.toHaveBeenCalled();
-    // 取消后弹层关闭、按钮仍在（周期未结束）
+    expect(screen.queryByTestId('end-cycle-button')).not.toBeInTheDocument();
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
-    expect(screen.getByTestId('end-cycle-button')).toBeInTheDocument();
   });
 });
