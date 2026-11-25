@@ -112,7 +112,7 @@ P1-P3 交付后实测暴露的三类问题，根源都是「子 agent 异步完�
 ### 5.4 中止与超时
 
 - 「结束周期」按钮（锚点行/面板/输入区旁）→ abort 级联（既有 interrupt-cascade 机器）：全部未完链 interruptRunForRestart + pending dispatch 工具以「用户结束周期」result 回注 → 强制聚合
-  > **[作废 2026-11-25]** 「强制聚合」已废弃——停止语义改为「立即中断，不聚合」（单回合 spec §8.1/§8.2/§15）：`RouterService.stopAll` 六步急停（清注入合批队列 → `cancelBySession` → `abortTasksBySession` 每流 5s 强杀兜底 → 关人工请求 → `endCycle('user')` → 清待投递），`endCycle('user')` 不登记问题包、零聚合 steer、未收口链 verdict 一律 `interrupted`（P2 落地，P2 交接备忘 §一）。「结束周期」按钮与二次确认退役，由输入框停止按钮取代（见 §8.5 注）。
+  **[作废 2026-11-25]** 「强制聚合」已废弃——停止语义改为「立即中断，不聚合」（单回合 spec §8.1/§8.2/§15）：`RouterService.stopAll` 六步急停（清注入合批队列 → `cancelBySession` → `abortTasksBySession` 每流 5s 强杀兜底 → 关人工请求 → `endCycle('user')` → 清待投递），`endCycle('user')` 不登记问题包、零聚合 steer、未收口链 verdict 一律 `interrupted`（P2 落地，P2 交接备忘 §一）。「结束周期」按钮与二次确认退役，由输入框停止按钮取代（见 §8.5 注）。
 - **周期硬超时**：默认 60min（全局设置项 `cycle_hard_timeout_min`，0=关）；到点未闭合 → 同中止路径强制聚合，汇总卡标「超时收尾」
 - 链级软超时沿用孤儿扫描（15min 无事件∧无心跳 → interrupt 可续派，回注 tool_result）
 
