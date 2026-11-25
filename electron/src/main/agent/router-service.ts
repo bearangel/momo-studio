@@ -1236,7 +1236,7 @@ export class RouterService {
    * 周期中止/闭合（C1 Task 5 + C2 Task 3；P2 停止切片起调用方为 stopAll 步骤⑤ /
    * 硬超时看门狗 / 守卫裁决——IPC cycle:end 通道已退役）：结束会话当前未闭合
    * 周期——abort 周期内全部在途链（routeAbortDispatch 族三件套）+ 队长 steer
-   * 注入 cycle_ended 标记（仅 user / timeout，挂起等待部分结果语境聚合）+
+   * 注入 cycle_ended 标记（仅 timeout——P2 起 user = 停止不注入，挂起等待部分结果语境聚合）+
    * 子进程周期语境清广播 + 锚点 closed + 硬超时定时器取消 + 守卫计数重置。
    * 幂等（无未闭合周期 no-op）。
    *
