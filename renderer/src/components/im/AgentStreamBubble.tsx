@@ -7,7 +7,7 @@
 // v2.0 A 子系统重写：
 //   - StreamState extends AggregatedStream（按字段渲染，不再按 events 时间线）
 //   - 加 message props：从 message 取 sessionId/sender（stream 不再携带这些）
-//   - stream.dispatches 替代旧 stream.dispatchChildren（AggregatedDispatch → DispatchChild 映射）
+//   - stream.dispatches 替代旧 stream.dispatchChildren（段直接消费 AggregatedDispatch）
 //   - status 枚举改为 streaming/done/failed/aborted
 //   - subStream 查找留给 A9（streams Map 改 keyed by messageId，需 streamSessionId→messageId 反查）
 // v2.1 会话渲染优化：
@@ -23,6 +23,8 @@ import { cn } from '../../lib/cn';
 import type { StreamState } from '../../stores/stream.store';
 import { useSessionStore } from '../../stores/session.store';
 import { useStreamStore } from '../../stores/stream.store';
+import { useTaskStore } from '../../stores/task.store';
+import { useLaneStore } from '../../stores/lane.store';
 import type { ImMessage } from '../../ipc/types';
 import { MessageFrame } from './MessageFrame';
 import { ThinkingSection } from './ThinkingSection';
@@ -30,14 +32,15 @@ import { ToolCallChip } from './ToolCallChip';
 import { ContextGroupChip } from './ContextGroupChip';
 import { MarkdownBody } from './MarkdownBody';
 import { TodoSection } from './TodoSection';
-import { DispatchChip } from './DispatchChip';
-import type { DispatchChild } from './DispatchChip';
+import { SubAgentEntry } from './SubAgentEntry';
 import { ChangesChip } from './ChangesChip';
 import { BubbleToolbar } from './BubbleToolbar';
 import { BudgetRenewalCard } from './BudgetRenewalCard';
 import type { StreamSegment } from '../../stores/stream.store';
 import { groupToolSegments } from '../../lib/group-tool-segments';
 import { countFamilyToolCalls } from '../../lib/stream-family';
+import { buildStreamTaskIdMap, deriveEntryState } from '../../lib/sub-agent-entry';
+import { buildChainCycleNoMap, buildCycleIndex } from '../../lib/cycle-rows';
 
 interface Props {
   stream: StreamState;
@@ -75,37 +78,24 @@ const STATUS_ICON: Record<StreamState['status'], typeof Loader2> = {
   awaiting_renewal: PauseCircle,
 };
 
-/** AggregatedDispatch.status('timeout') → DispatchChild.status 无 timeout，归并到 'failed'；'aborted' 两端同名直通 */
-function mapDispatchStatus(s: StreamState['dispatches'][number]['status']): DispatchChild['status'] {
-  if (s === 'timeout') return 'failed';
-  return s;
-}
-
 /**
- * 单个 dispatch 段的渲染单元：独立订阅子 agent 的流式状态。
- * 反查链：subStreamSessionId → 会话消息行（streamSessionId 字段）→ streams Map key。
- * 子消息未到达（派单空窗）时 subStream 为 undefined——DispatchChip 显示等待启动提示。
+ * 单个 dispatch 段的渲染单元（P3：SubAgentEntry 不可展开行）。
+ * 反查链（§9.3）：subStreamSessionId → 子 agent 消息行 taskId（条目状态走
+ * task/lane store 链实时态——与运行面板链卡同源）；子消息未到达（派单空窗）
+ * 时 taskId 为 undefined——条目回落工具结果段状态。
  */
 function DispatchSegment({
   segment,
-  streamIdToMessageId,
+  taskId,
+  cycleNo,
 }: {
   segment: Extract<StreamSegment, { kind: 'dispatch' }>;
-  streamIdToMessageId: Map<string, string>;
+  taskId: string | undefined;
+  cycleNo: number | null;
 }) {
-  const subMessageId = streamIdToMessageId.get(segment.subStreamSessionId);
-  const subStream = useStreamStore((s) =>
-    subMessageId !== undefined ? s.streams.get(subMessageId) : undefined,
-  );
-  const child: DispatchChild = {
-    subStreamSessionId: segment.subStreamSessionId,
-    subAgentName: segment.subAgentName,
-    ...(segment.subAgentAvatar !== undefined ? { subAgentAvatar: segment.subAgentAvatar } : {}),
-    status: mapDispatchStatus(segment.status),
-  };
   return (
     <div style={{ marginBottom: 8 }}>
-      <DispatchChip child={child} subStream={subStream} subMessageId={subMessageId} />
+      <SubAgentEntry segment={segment} taskId={taskId} cycleNo={cycleNo} />
     </div>
   );
 }
@@ -139,9 +129,8 @@ export function AgentStreamBubble({ stream, message, senderName }: Props) {
   const statusText = STATUS_TEXT[stream.status];
   const StatusIcon = STATUS_ICON[stream.status];
 
-  // 子 agent 流反查表：会话消息行的 streamSessionId → 消息 id（streams Map 的 key）。
-  // 子 agent 消息行带 parentStreamSessionId，被 MessageList 过滤出顶层列表，
-  // 但仍留在 messagesBySession——此处全量取用。
+  // 会话消息全量（子 agent 消息行带 parentStreamSessionId，被 MessageList 过滤
+  // 出顶层列表，但仍留在 messagesBySession——下方 P3 反查两表全量取用）
   const sessionMessages = useSessionStore((s) => s.messagesBySession.get(message.sessionId));
   // P1-1（2026-10-14 流式期 O(n²) 修复）：不再整表订阅 rawStreams（每 50ms flush
   // 换 Map 引用 → 全部已挂载气泡重渲染 + 族计数重算）。改为 selector 返回原始值
@@ -165,13 +154,16 @@ export function AgentStreamBubble({ stream, message, senderName }: Props) {
     for (const id of familyMessageIds) key += `${(s.streams.get(id)?.toolCalls.length ?? 0).toString()},`;
     return key;
   });
-  const streamIdToMessageId = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const m of sessionMessages ?? []) {
-      if (m.streamSessionId) map.set(m.streamSessionId, m.id);
-    }
-    return map;
-  }, [sessionMessages]);
+
+  // P3 条目反查两表（§9.3）：子 agent 消息行 streamSessionId → 链 taskId
+  // （条目状态/点击定位键）；锚点行 taskIds → 周期号（focusChain 的 cycleNo）。
+  // 子 agent 消息行带 parentStreamSessionId，被 MessageList 过滤出顶层列表，
+  // 但仍留在 messagesBySession——此处全量取用。
+  const streamTaskIdMap = useMemo(() => buildStreamTaskIdMap(sessionMessages ?? []), [sessionMessages]);
+  const chainCycleNoMap = useMemo(
+    () => buildChainCycleNoMap(buildCycleIndex(sessionMessages ?? [])),
+    [sessionMessages],
+  );
 
   // spec §8 族计数：own 含 roll 族（roll 不归零），sub 为直接子链求和（裁剪行
   // 如实降级 0）。streamSessionId 为空 → 无族概念，降级显示本行可见值
@@ -187,13 +179,51 @@ export function AgentStreamBubble({ stream, message, senderName }: Props) {
   );
   const familyTotal = familyCount.own + familyCount.sub;
 
+  // ── 在途/完成计数换源（§9.1 末条，P3-R7）──
+  // 旧口径按 AggregatedDispatch.status 工具结果算：等待被打断（用户补充/裁决
+  // 请求）后段已落 completed 而链还在跑 → 误判「已完成」。新口径按段逐条
+  // deriveEntryState 取链实时态：在途 = chain 模式 phase ≠ terminal / fallback
+  // 模式 status ∈ executing|queued（fallback 即历史会话——与旧口径行为一致）。
+  // key 门控（P1-1 惯例，同 familyCountKey）：相关链的 task 状态 / lane phase
+  // 无变化不重算（派发段逐条 find 是低频路径；非响应式读取 getState）
+  const dispatchTaskKey = useTaskStore((s) => {
+    let key = '';
+    for (const d of stream.dispatches) {
+      const id = streamTaskIdMap.get(d.subStreamSessionId);
+      const t = id !== undefined ? s.tasks.find((row) => row.id === id) : undefined;
+      key += `${id ?? '?'}:${t?.status ?? 'none'};`;
+    }
+    return key;
+  });
+  const dispatchLaneKey = useLaneStore((s) => {
+    let key = '';
+    for (const d of stream.dispatches) {
+      const id = streamTaskIdMap.get(d.subStreamSessionId);
+      key += `${id ?? '?'}:${(id !== undefined ? s.laneStatusByTask.get(id)?.phase : undefined) ?? 'none'};`;
+    }
+    return key;
+  });
   const dispatchTotal = stream.dispatches.length;
-  // aborted（用户停止收敛）与 completed/failed/timeout 同为终态——不再计入「等待完成」
-  const dispatchCompleted = stream.dispatches.filter(
-    (d) => d.status === 'completed' || d.status === 'failed' || d.status === 'timeout' || d.status === 'aborted',
-  ).length;
-  // spec §8.1 在途子任务 Z：非终态派单数（复用 dispatchTotal/dispatchCompleted）
-  const inFlightSubs = dispatchTotal - dispatchCompleted;
+  const inFlightSubs = useMemo(() => {
+    const tasks = useTaskStore.getState().tasks;
+    const lanes = useLaneStore.getState().laneStatusByTask;
+    let n = 0;
+    for (const d of stream.dispatches) {
+      const taskId = streamTaskIdMap.get(d.subStreamSessionId);
+      const task = taskId !== undefined ? tasks.find((row) => row.id === taskId) : undefined;
+      const live = taskId !== undefined ? lanes.get(taskId) : undefined;
+      const state = deriveEntryState(task, live, d.status);
+      const inFlight =
+        state.kind === 'chain'
+          ? state.phase !== 'terminal'
+          : state.status === 'executing' || state.status === 'queued';
+      if (inFlight) n += 1;
+    }
+    return n;
+    // dispatchTaskKey/dispatchLaneKey 门控：链状态无变化不重算（tasks/lanes 非响应式读取）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stream.dispatches, streamTaskIdMap, dispatchTaskKey, dispatchLaneKey]);
+  const dispatchCompleted = dispatchTotal - inFlightSubs;
   const showProgress = inFlightSubs > 0;
 
   // 流式态进度线索（spec §8.2，D6 计数的族化扩展）：计数含子链 + 在途数。
@@ -257,7 +287,11 @@ export function AgentStreamBubble({ stream, message, senderName }: Props) {
               <DispatchSegment
                 key={`seg-dispatch-${seg.callId}-${i}`}
                 segment={seg}
-                streamIdToMessageId={streamIdToMessageId}
+                taskId={streamTaskIdMap.get(seg.subStreamSessionId)}
+                cycleNo={(() => {
+                  const id = streamTaskIdMap.get(seg.subStreamSessionId);
+                  return id !== undefined ? chainCycleNoMap.get(id) ?? null : null;
+                })()}
               />
             );
           case 'context-group':

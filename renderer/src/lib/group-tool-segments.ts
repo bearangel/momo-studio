@@ -2,7 +2,8 @@
 //
 // 渲染前分段分组（纯渲染层，聚合器零改动）：连续 ≥2 个只读工具段合并为
 // context-group（「收集上下文 · N 次读取 · M 次搜索」）；todowrite 段过滤
-// （TodoSection 已展示，双份冗余）。AgentStreamBubble / SubAgentSection 共用。
+// （TodoSection 已展示，双份冗余）。AgentStreamBubble 消费（子 agent 条目内联
+// 展开已随 P3 退役——条目过程统一看运行面板链卡）。
 import type { StreamSegment } from './stream-aggregator';
 
 /** 只读「收集上下文」类工具——合并展示不打断阅读 */

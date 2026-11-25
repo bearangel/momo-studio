@@ -111,11 +111,17 @@ export function entryVisualFor(state: EntryState): EntryVisual {
  * 条目耗时（P3-R3）：LaneStatus 无 startedAt——主取 TaskRow.startedAt →
  * 终态界点（completedAt > acceptedAt > submittedAt，两段式验收的提交也定
  * 格总耗时）；执行中取 now 差值；startedAt 缺（旧链/簿记行）→ null 不显示。
+ * P3-R10：终态但三界点全缺（旧库/异常簿记）→ null——若回落 now 会随时间
+ * 增长渲染出「越等越久」的已终条目（spec §17：缺数据不显示）。
  */
 export function entryElapsedMs(task: TaskRow | undefined, now: number): number | null {
   if (task === undefined || task.startedAt === null) return null;
-  const end = task.completedAt ?? task.acceptedAt ?? task.submittedAt ?? now;
-  return end - task.startedAt;
+  const end = task.completedAt ?? task.acceptedAt ?? task.submittedAt;
+  if (end !== null) return end - task.startedAt;
+  const terminal =
+    task.status === 'completed' || task.status === 'cancelled' || task.status === 'failed';
+  if (terminal) return null;
+  return now - task.startedAt;
 }
 
 /**
@@ -129,6 +135,10 @@ export function entryToolCount(live: LaneStatus | undefined, task: TaskRow | und
 /**
  * streamSessionId → taskId 反查表（spec §9.3：派发段只有 subStreamSessionId，
  * 子 agent 消息行的 streamSessionId 就是它，取该行的 taskId——不改 wire 协议）。
+ * 不变量：streamSessionId 与 taskId 双非空的行恰为链行（agent 回复行落 dispatch
+ * 链 id）——kickoff 用户消息行虽带 taskId 但 streamSessionId 恒 null，不会混入
+ * 本表；该不变量是「双非空即链行」快捷判定的安全性前提（类型注释见
+ * ipc/types.d.ts ImMessage.taskId）。
  * miss（子 agent 首行还没落库的派单空窗）由消费方按 undefined 走回落；
  * roll 后缀行（'<ssi>#roll<N>'，stream-relay 换行 taskId 继承不丢标）同样入表。
  */

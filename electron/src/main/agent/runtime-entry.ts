@@ -1041,7 +1041,8 @@ export async function runChatLoop(
     sessionId: parentStreamSessionId ? null : roomId,
   });
   // 子 agent（dispatch 模式）复用 PM 分配的 subStreamSessionId 作为自身 session ID，
-  // 使 renderer 的 DispatchChip 能通过 streams.get(subStreamSessionId) 找到子 agent 的 StreamState。
+  // 使 renderer 的子 agent 条目（SubAgentEntry）能通过子 agent 消息行（streamSessionId）
+  // 反查链 taskId（P3 §9.3）。
   // 顶层 agent（普通消息）生成新 UUID。
   // v2 task-driven：AgentRunner 通过 streamSessionIdOverride 传入预分配的 session ID（替代 randomUUID）。
   // turn-mandate Task 3：提前到此处声明，让 assembly 区 buildMandateHint 闭包可引用。
@@ -1447,7 +1448,7 @@ export async function runChatLoop(
    * v2 dispatch 并行（docs/specs/2026-08-25-dispatch-parallel-design.md §4.1）：
    * 单个 dispatch 工具调用的执行体——并发批次的成员。
    * 同步段：预生成 subStreamSessionId + 发 tool_call chip（批次启动时 K 个 chip 即刻全部出现，
-   *   P0-7 查找键语义不变——renderer DispatchChip 据此关联子流）。
+   *   P0-7 查找键语义不变——renderer 子 agent 条目据此反查链 taskId 关联子流）。
    * 异步段：executeTool（内部 executeDispatch 发内部事件等 task_reply）→ settle 时发 tool_result chip。
    * 非 abort 错误转 result 字符串返回（allSettled 不短路，LLM 下一轮可见自行纠正，与串行语义一致）；
    * abort 错误原样 reject（批次边界统一走中断退出，不回填 tool result——防「中断-重试」死循环）。

@@ -166,7 +166,7 @@ describe('entryVisualFor：§9.2 回落表（7 格逐值——工具结果段状
     ['executing', { icon: 'loader', label: '执行中', tone: 'warning' }],
     ['completed', { icon: 'circle-check', label: '已结束', tone: 'success' }],
     ['failed', { icon: 'circle-x', label: '失败', tone: 'error' }],
-    // P3-R9：timeout 独立格（不与 failed 归并——旧 DispatchChip 的 mapDispatchStatus 已退役）
+    // P3-R9：timeout 独立格（不与 failed 归并——旧 chip 的 timeout→failed 归并已随 P3 退役）
     ['timeout', { icon: 'circle-x', label: '超时', tone: 'error' }],
     ['aborted', { icon: 'circle-slash', label: '已中断', tone: 'neutral' }],
     ['delegated', { icon: 'send', label: '已派出', tone: 'neutral' }],
@@ -266,6 +266,14 @@ describe('entryElapsedMs（P3-R3：TaskRow.startedAt → 终态界点）', () =>
 
   it('执行中（三界点全缺）→ now - startedAt', () => {
     expect(entryElapsedMs(makeTask({ id: 't1', startedAt: 1000 }), 5000)).toBe(4000);
+  });
+
+  it('P3-R10：终态且三界点全缺 → null（不再随 now 增长渲染「越等越久」的已终条目）', () => {
+    // 旧实现 end ?? now：终态条目耗时 = now - startedAt 随时间无限增长——
+    // spec §17 缺数据不显示；cancelled/failed 同口径（completed/accepted/submitted 全缺）
+    expect(entryElapsedMs(makeTask({ id: 't1', startedAt: 1000, status: 'completed' }), 9000)).toBeNull();
+    expect(entryElapsedMs(makeTask({ id: 't1', startedAt: 1000, status: 'cancelled' }), 9000)).toBeNull();
+    expect(entryElapsedMs(makeTask({ id: 't1', startedAt: 1000, status: 'failed' }), 9000)).toBeNull();
   });
 });
 

@@ -1,10 +1,11 @@
 // renderer/src/lib/task-status.test.ts
 // 任务状态统一映射测试：覆盖八状态 + tone 映射 + Badge 类同源三组断言
-// + dispatch 五态映射 + TaskStatusKey 与 ipc TaskStatus 的类型层派生锁。
+// + TaskStatusKey 与 ipc TaskStatus 的类型层派生锁。
+// P3：dispatch 状态族（旧派发 chip 的状态映射）随该 chip 退役删除——
+// 子 agent 条目状态映射测试在 sub-agent-entry.test.ts。
 import { describe, expect, it } from 'vitest';
 import type { TaskStatus } from '../ipc/types';
 import {
-  dispatchStatusStyle,
   PENDING_WRAP_UP_STYLE,
   taskStatusStyle,
   type TaskStatusKey,
@@ -76,20 +77,6 @@ describe('task-status 统一状态映射', () => {
     expect(PENDING_WRAP_UP_STYLE.tone).toBe('warning');
     expect(PENDING_WRAP_UP_STYLE.className).toContain('bg-status-warning-tint');
     expect(PENDING_WRAP_UP_STYLE.className).toContain('text-status-warning');
-  });
-});
-
-describe('dispatchStatusStyle', () => {
-  it('五状态 tone 映射：queued=neutral/executing=warning/completed=success/failed=error/aborted=warning', () => {
-    expect(dispatchStatusStyle('queued').tone).toBe('neutral');
-    expect(dispatchStatusStyle('executing').tone).toBe('warning');
-    expect(dispatchStatusStyle('completed').tone).toBe('success');
-    expect(dispatchStatusStyle('failed').tone).toBe('error');
-    expect(dispatchStatusStyle('aborted').tone).toBe('warning');
-  });
-  it('className 与 Badge tone 同源', () => {
-    expect(dispatchStatusStyle('failed').className).toContain('bg-status-error-tint');
-    expect(dispatchStatusStyle('executing').className).toContain('bg-status-warning-tint');
   });
 });
 

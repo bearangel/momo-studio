@@ -3,7 +3,7 @@
 // D8（2026-10-31 dispatch 卡透明化）：子任务「活动 Ns 前」最后活动指示。
 // 数据源 stream.store 的 StreamState.lastEventAt（实时事件批驱动）；本组件只负责
 // 展示：1s 跳动重算 + 停滞告警（>STALL_WARN_MS 转 warning 色半粗 + 图标呼吸闪烁）。
-// 消费方：DispatchChip 头行 / InFlightPanel 行内。终态渲染与否由消费方判定。
+// 消费方：InFlightPanel 行内（P3 条目路径已随子 agent 条目退役）。终态渲染与否由消费方判定。
 import { useEffect, useState } from 'react';
 import { Activity } from 'lucide-react';
 import { cn } from '../../lib/cn';

@@ -1,6 +1,8 @@
 // renderer/src/lib/task-status.ts
-// 任务状态统一映射（v2.1 设计系统）：终结 TaskChip/TaskCard/DispatchChip/ToolCallChip
-// 四份重复调色板。样式类与 Badge tone 完全同源，禁止在此文件外另造状态色。
+// 任务状态统一映射（v2.1 设计系统）：终结 TaskChip/TaskCard/ToolCallChip
+// 多份重复调色板。样式类与 Badge tone 完全同源，禁止在此文件外另造状态色。
+// P3：dispatch 委派状态族（旧派发 chip 的状态映射）随该 chip 退役删除——
+// 子 agent 条目状态映射单源在 lib/sub-agent-entry.ts。
 import { BADGE_TONE_CLASSES, type BadgeTone } from '../components/ui/Badge';
 import type { LanePhase, TaskRow, TaskStatus } from '../ipc/types';
 
@@ -63,36 +65,6 @@ export function taskStatusStyle(status: TaskStatusKey): TaskStatusStyle {
   };
 }
 
-export type DispatchStatus = 'queued' | 'executing' | 'completed' | 'failed' | 'aborted' | 'delegated';
-
-const DISPATCH_LABEL: Record<DispatchStatus, string> = {
-  queued: '排队',
-  executing: '执行中',
-  completed: '完成',
-  failed: '失败',
-  aborted: '已中断',
-  delegated: '已派出',
-};
-
-/** dispatch 委派状态 tone（旧 DispatchChip STATUS_CONFIG 的 hex 收敛） */
-const DISPATCH_TONE: Record<DispatchStatus, BadgeTone> = {
-  queued: 'neutral',
-  executing: 'warning',
-  completed: 'success',
-  failed: 'error',
-  aborted: 'warning',
-  delegated: 'neutral',
-};
-
-export function dispatchStatusStyle(status: DispatchStatus): TaskStatusStyle {
-  const tone = DISPATCH_TONE[status];
-  return {
-    label: DISPATCH_LABEL[status],
-    tone,
-    className: `inline-flex h-5 items-center gap-1 rounded px-2 text-xs font-medium ${BADGE_TONE_CLASSES[tone]}`,
-  };
-}
-
 /**
  * 派生徽标「待收尾」（turn reconciliation spec §3.5）：任务 in_progress 且宿主会话
  * 无运行回合时的纯状态推导提示——不是状态机成员，仅与状态徽标并列展示
@@ -129,7 +101,8 @@ const LANE_PHASE_LABEL: Record<LanePhase, string> = {
 };
 
 // 等待系（waiting_*）统一琥珀、活跃 accent、暂停 violet（与 STATUS_TONE 的
-// UX 波 2 重映射同语义）；queued 取 neutral（对齐 dispatchStatusStyle 排队）
+// UX 波 2 重映射同语义）；queued 取 neutral（排队中性——子 agent 条目回落表
+// 同口径，映射单源 lib/sub-agent-entry.ts）
 const LANE_PHASE_TONE: Record<LanePhase, BadgeTone> = {
   active: 'accent',
   standby: 'violet',

@@ -2222,10 +2222,15 @@ test.describe.serial('hub 分发链 / readonly 即时拒 / 版本链（M2.3 Task
       })
       .toBe(true);
 
-    // DispatchChip 忙态（执行中）——停止按钮可见即证明 chip 在场且 isBusy
-    // 注意：getByRole name 默认子串匹配——chip 头行 div(role=button) 的可达名含
-    // 停止钮文案会先命中。用 aria-label 精确定位真按钮（只有 <button> 带）
-    const stopBtn = winBHitl!.locator(`button[aria-label="停止 ${D3_MEMBER} 的子任务"]`).first();
+    // 子 agent 条目（P3 SubAgentEntry）忙态在场：条目行内旋转 Loader2
+    // （12px lucide-loader-circle）可见即证明条目渲染且链在途——旧 chip 的
+    // 行内停止按钮已随条目退役（P3-R8：单链停止唯一保留面 = 在途任务面板）
+    const entry = winBHitl!.locator('button', { hasText: D3_MEMBER }).first();
+    await expect(entry.locator('svg.lucide-loader-circle')).toBeVisible({ timeout: 30_000 });
+
+    // 打开「在途任务」面板（会话头部入口）→ 行内停止按钮
+    await winBHitl!.getByRole('button', { name: /在途任务/ }).first().click();
+    const stopBtn = winBHitl!.locator(`button[aria-label="停止 ${D3_MEMBER} 的任务"]`).first();
     await expect(stopBtn).toBeVisible({ timeout: 30_000 });
 
     // ── 被测动作：UI 点击子任务停止（真实 click → IPC → cancelChain → 广播 →
@@ -2233,19 +2238,17 @@ test.describe.serial('hub 分发链 / readonly 即时拒 / 版本链（M2.3 Task
     const t0 = Date.now();
     await stopBtn.click();
 
-    // chip 离开忙态翻终态（≤15s——报告病理是 7 分钟无效）。中断经失败回执
-    // 落态：子流 abort → task_reply failed → chip 翻「失败」（或直见「已中断」）
+    // 条目离开忙态翻终态（≤15s——报告病理是 7 分钟无效）。中断经失败回执
+    // 落态：子流 abort → task_reply failed → 条目状态图标翻终态
+    // （lucide-circle-x 失败 / lucide-circle-slash 已中断——条目无状态文字，
+    // 按图标类断言）
     let flipped = false;
     for (let i = 0; i < 30 && !flipped; i++) {
       await winBHitl!.waitForTimeout(500);
-      const text =
-        (await winBHitl!
-          .locator('div[role="button"][aria-expanded]', { hasText: D3_MEMBER })
-          .first()
-          .textContent()) ?? '';
-      flipped = text.includes('失败') || text.includes('已中断');
+      const statusIconCls = await entry.locator('svg').first().getAttribute('class') ?? '';
+      flipped = statusIconCls.includes('lucide-circle-x') || statusIconCls.includes('lucide-circle-slash');
     }
-    expect(flipped, '子任务停止应秒级生效：chip 离开执行中翻终态').toBe(true);
+    expect(flipped, '子任务停止应秒级生效：条目离开执行中翻终态').toBe(true);
     const elapsed = Date.now() - t0;
     expect(elapsed, `止损耗时 ${elapsed}ms 应 < 15s`).toBeLessThan(15_000);
 

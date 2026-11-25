@@ -1,7 +1,7 @@
 // renderer/src/components/im/MarkdownBody.tsx
 //
 // 消息正文统一渲染入口（spec 方案二收敛点）：MessageBubble / AgentStreamBubble /
-// SubAgentSection / ThinkingSection 四处调用点共用——SafeAnchor 链接拦截、
+// ThinkingSection 调用点共用——SafeAnchor 链接拦截、
 // CodeBlock 代码块、表格滚动容器全调用点一致，杜绝「修了这处漏那处」。
 //
 // 块级/行内 code 判定：覆写 pre 组件（块级代码由 CodeBlock 接管，直接消费

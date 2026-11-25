@@ -3,7 +3,7 @@
 //
 // v2.0 A 子系统：ImMessage 已删除 content 字段，TaskReplyCard 改为仅用 ImMessage
 // 字段（body / taskId / sender）渲染。富字段（status / progress_pct）由父 agent
-// 气泡的 DispatchChip 渲染，本卡片仅作防御性兜底。
+// 气泡的子 agent 条目（SubAgentEntry）渲染，本卡片仅作防御性兜底。
 import { describe, it, expect } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import type { ImMessage } from '../../ipc/types';

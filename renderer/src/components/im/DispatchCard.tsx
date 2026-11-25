@@ -6,7 +6,7 @@
 // dispatch_from / task_id / deadline_ms）在 A 子系统过渡期不再随 Matrix event content
 // 传输——本卡片降级为仅显示 body + taskId（来自 ImMessage 字段）。
 // dispatch 的完整富信息（目标 agent / 截止时间）改由 message_events 表 +
-// aggregateEvents 在父 agent 气泡的 DispatchChip 内渲染（见 AgentStreamBubble）。
+// aggregateEvents 在父 agent 气泡的子 agent 条目（SubAgentEntry）内渲染（见 AgentStreamBubble）。
 // 本卡片仅作为防御性兜底：正常流程下 dispatch 消息被 MessageList 过滤、不独立渲染。
 import type { ImMessage } from '../../ipc/types';
 import { MessageFrame } from './MessageFrame';

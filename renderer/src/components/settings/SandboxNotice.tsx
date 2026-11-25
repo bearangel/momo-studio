@@ -11,7 +11,7 @@
 // 通用写授权卡已随任务生命周期 v2（2026-11-14 终审 Finding #2）退役——tool_gate
 // 唯一入口是会话请求面板（HumanRequestPanel，P1）：落 human_requests 行 +
 // human:changed 推送驱动，本组件不再消费 write-grant.store 的 pending 面
-// （waitingByStream 等待角标由 InFlightPanel/DispatchChip 继续消费，store 保留）。
+// （waitingByStream 等待角标由 InFlightPanel 继续消费，store 保留）。
 // NoticeStack 条目形态（spec 2026-09-15）：右下堆叠定位由容器锚定（安全区避让
 // 浏览器侧栏），卡片自身无 fixed 定位；容器 pointer-events-none，条目自宣
 // pointer-events-auto 保证按钮可点。

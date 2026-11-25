@@ -15,9 +15,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { Profiler } from 'react';
 import type { StreamState, StreamSegment } from '../../stores/stream.store';
-import type { ImMessage, JournalEntryView } from '../../ipc/types';
+import type { ImMessage, JournalEntryView, LaneStatus, TaskRow } from '../../ipc/types';
 import { useStreamStore } from '../../stores/stream.store';
 import { useSessionStore } from '../../stores/session.store';
+import { useTaskStore } from '../../stores/task.store';
+import { useLaneStore } from '../../stores/lane.store';
 import { AgentStreamBubble } from './AgentStreamBubble';
 
 const abortStreamMock = vi.fn().mockResolvedValue(undefined);
@@ -82,6 +84,65 @@ function makeMessage(overrides: Partial<ImMessage> = {}): ImMessage {
     taskId: null,
     contextJson: null,
     createdAt: 0,
+    updatedAt: 0,
+    ...overrides,
+  };
+}
+
+/** 构造链簿记行（P3 条目的链状态数据源——origin='dispatch'，id 即链 id） */
+function makeTask(overrides: Partial<TaskRow> & { id: string }): TaskRow {
+  return {
+    workspaceId: 'ws-1',
+    title: '链任务标题',
+    description: '',
+    status: 'in_progress',
+    sourceSessionId: '!room:server',
+    sourceMessageId: null,
+    creatorUserId: 'u-pm',
+    executionSessionId: '!room:server',
+    assigneeAgentId: 'inst-sub',
+    targetTeamId: null,
+    targetSessionId: null,
+    recurrenceParentId: null,
+    recurrenceChainRoot: null,
+    priority: 0,
+    scheduledAt: null,
+    recurrenceRule: null,
+    deadlineAt: null,
+    queuePosition: null,
+    runtimeInstanceId: null,
+    estimatedTokens: null,
+    actualTokens: null,
+    toolCallsUsed: 0,
+    errorMessage: null,
+    sourceNodeId: null,
+    createdAt: 0,
+    updatedAt: 0,
+    startedAt: null,
+    completedAt: null,
+    currentRunId: null,
+    submittedAt: null,
+    acceptedAt: null,
+    delegationRole: null,
+    autoAccept: false,
+    groupId: null,
+    pinnedAt: null,
+    archivedAt: null,
+    routing: { mode: 'local' },
+    delegationId: null,
+    origin: 'dispatch',
+    parentTaskId: null,
+    ...overrides,
+  };
+}
+
+/** 构造 lane-status live 推送（条目链状态的第二数据源） */
+function makeLane(overrides: Partial<LaneStatus> & { taskId: string }): LaneStatus {
+  return {
+    sessionId: '!room:server',
+    toolCalls: 0,
+    fileChanges: 0,
+    phase: 'active',
     updatedAt: 0,
     ...overrides,
   };
@@ -280,12 +341,20 @@ describe('AgentStreamBubble', () => {
   });
 });
 
-describe('AgentStreamBubble — dispatch chips 集成', () => {
+describe('AgentStreamBubble — dispatch 段条目渲染（P3 SubAgentEntry 接入）', () => {
   beforeEach(() => {
     useStreamStore.setState({ streams: new Map() });
+    useSessionStore.setState({ messagesBySession: new Map() });
+    useTaskStore.setState({ tasks: [] });
+    useLaneStore.setState({ laneStatusByTask: new Map() });
   });
 
-  it('有 dispatches 时渲染对应的 DispatchChip（显示子 agent 名字）', () => {
+  afterEach(() => {
+    useTaskStore.setState({ tasks: [] });
+    useLaneStore.setState({ laneStatusByTask: new Map() });
+  });
+
+  it('有 dispatches 时渲染对应的条目（子 agent 名 + 执行中 Loader2 图标——空窗回落态）', () => {
     const { container } = render(
       <AgentStreamBubble
         stream={makeStream({
@@ -304,8 +373,10 @@ describe('AgentStreamBubble — dispatch chips 集成', () => {
       />,
     );
     expect(screen.getByText('研究员')).toBeInTheDocument();
-    // v2.1：📤 字形退役，派单存在性按 lucide Send 图标断言
-    expect(container.querySelector('svg.lucide-send')).not.toBeNull();
+    // 新条目形态：状态图标在行内（12px——executing 回落 → Loader2 旋转；
+    // 状态栏 Loader 是 11px，按尺寸区分；旧 chip 的 Send 前缀图标 + 紫底可展开形态已退役）
+    expect(container.querySelector('svg.lucide-loader-circle[width="12"]')).not.toBeNull();
+    expect(container.querySelector('button.bg-status-violet-tint')).toBeNull();
   });
 
   it('多个 dispatches 时全部渲染', () => {
@@ -338,18 +409,20 @@ describe('AgentStreamBubble — dispatch chips 集成', () => {
     expect(screen.getByText('码农')).toBeInTheDocument();
   });
 
-  it('无 dispatches 时不渲染 dispatch chip', () => {
+  it('无 dispatches 时不渲染条目', () => {
     const { container } = render(
       <AgentStreamBubble
         stream={makeStream({ dispatches: [] })}
         message={makeMessage()}
       />,
     );
-    // v2.1：📤 字形退役，派单缺席按 lucide Send 图标断言
+    // 条目状态图标 = 12px（状态栏 Loader 是 11px——按尺寸区分条目在场性）
+    expect(container.querySelector('svg.lucide-loader-circle[width="12"]')).toBeNull();
     expect(container.querySelector('svg.lucide-send')).toBeNull();
   });
 
-  it('进度指示器显示已完成/总数计数（等待 1/2 子任务完成）', () => {
+  it('进度指示器显示已完成/总数计数（等待 1/2 子任务完成——回落口径）', () => {
+    // 无任务行（空窗）→ 回落段状态：completed 终态 / executing 在途 → 1/2
     render(
       <AgentStreamBubble
         stream={makeStream({
@@ -378,7 +451,7 @@ describe('AgentStreamBubble — dispatch chips 集成', () => {
     expect(screen.getByText(/等待 1\/2 子任务完成/)).toBeInTheDocument();
   });
 
-  it('全部子任务完成时不显示进度指示器', () => {
+  it('全部子任务完成时不显示进度指示器（回落终态：completed + failed）', () => {
     render(
       <AgentStreamBubble
         stream={makeStream({
@@ -407,10 +480,10 @@ describe('AgentStreamBubble — dispatch chips 集成', () => {
     expect(screen.queryByText(/子任务完成/)).not.toBeInTheDocument();
   });
 
-  it('dispatch aborted（用户停止）计入终态：进度指示器消失 + chip 显示已中断', () => {
+  it('dispatch aborted（用户停止）计入终态：进度指示器消失 + 条目离开忙态（CircleSlash 图标）', () => {
     // 回归锁（用户报障）：PM 停止后 dispatch 收敛为 aborted——
-    // 「等待 N/M 子任务完成」进度行与 chip 执行中状态都必须终止
-    render(
+    // 「等待 N/M 子任务完成」进度行与条目执行中状态都必须终止
+    const { container } = render(
       <AgentStreamBubble
         stream={makeStream({
           status: 'aborted',
@@ -429,8 +502,88 @@ describe('AgentStreamBubble — dispatch chips 集成', () => {
       />,
     );
     expect(screen.queryByText(/子任务完成/)).not.toBeInTheDocument();
-    // 两处「已中断」：流级状态栏（⏹ 已中断）+ DispatchChip 状态徽标
-    expect(screen.getAllByText(/已中断/).length).toBeGreaterThanOrEqual(2);
+    // 流级状态栏「已中断」在场；条目以 CircleSlash 图标 + 中性色呈现已中断
+    // （新条目无状态文字徽标——§9.1 行形态五段无状态文字位）
+    expect(screen.getByText(/已中断/)).toBeInTheDocument();
+    expect(container.querySelector('svg.lucide-circle-slash')).not.toBeNull();
+  });
+
+  it('计数换源（§9.1 末条，Review Focus 5）：段 status=completed 但链仍 active → 在途 1、完成 0（被打断的等待不再误判已完成）', () => {
+    // 种子：子 agent 消息行带 taskId（反查命中）+ 任务行 in_progress + live active
+    const pmMsg = makeMessage({ id: 'm-pm', streamSessionId: 'pm-1' });
+    const childMsg: ImMessage = {
+      ...makeMessage({ id: 'm-child', sender: '@sub:server' }),
+      streamSessionId: 'sub-1',
+      parentStreamSessionId: 'pm-1',
+      taskId: 't-live-1',
+    };
+    useSessionStore.setState({
+      messagesBySession: new Map([[pmMsg.sessionId, [pmMsg, childMsg]]]),
+    });
+    useTaskStore.setState({ tasks: [makeTask({ id: 't-live-1', status: 'in_progress' })] });
+    useLaneStore.setState({
+      laneStatusByTask: new Map([['t-live-1', makeLane({ taskId: 't-live-1', phase: 'active' })]]),
+    });
+
+    // 段工具结果落 completed（等待被打断的形态），但链实时 active → 在途 = 1
+    render(
+      <AgentStreamBubble
+        stream={makeStream({
+          status: 'streaming',
+          dispatches: [
+            {
+              callId: 'd1',
+              toolName: 'dispatch:研究员',
+              subStreamSessionId: 'sub-1',
+              subAgentName: '研究员',
+              task: '',
+              status: 'completed',
+            },
+          ],
+        })}
+        message={pmMsg}
+      />,
+    );
+    expect(screen.getByText(/等待 0\/1 子任务完成/)).toBeInTheDocument();
+    // 同段条目本身也走链实时态（accent 执行中，而非 completed 成功色）
+    const entryRow = document.querySelector<HTMLButtonElement>('button.bg-surface-active');
+    expect(entryRow).not.toBeNull();
+  });
+
+  it('计数换源对照：链终态（completed）+ 段 executing → 在途 0、进度行消失（口径反转的另一半）', () => {
+    const pmMsg = makeMessage({ id: 'm-pm2', streamSessionId: 'pm-2' });
+    const childMsg: ImMessage = {
+      ...makeMessage({ id: 'm-child-2', sender: '@sub:server' }),
+      streamSessionId: 'sub-2',
+      parentStreamSessionId: 'pm-2',
+      taskId: 't-done-1',
+    };
+    useSessionStore.setState({
+      messagesBySession: new Map([[pmMsg.sessionId, [pmMsg, childMsg]]]),
+    });
+    useTaskStore.setState({ tasks: [makeTask({ id: 't-done-1', status: 'completed' })] });
+
+    // 段 executing（旧口径会误报在途），但链任务行 completed 终态 → 在途 = 0
+    render(
+      <AgentStreamBubble
+        stream={makeStream({
+          status: 'streaming',
+          dispatches: [
+            {
+              callId: 'd1',
+              toolName: 'dispatch:研究员',
+              subStreamSessionId: 'sub-2',
+              subAgentName: '研究员',
+              task: '',
+              status: 'executing',
+            },
+          ],
+        })}
+        message={pmMsg}
+      />,
+    );
+    // 链已完成（任务行终态）→ 在途 0，进度行不渲染
+    expect(screen.queryByText(/子任务完成/)).not.toBeInTheDocument();
   });
 });
 
@@ -482,22 +635,38 @@ describe('AgentStreamBubble — segments 时间线渲染', () => {
   });
 });
 
-describe('AgentStreamBubble — dispatch subStream 接线（子 agent 工作过程嵌套显示）', () => {
-  it('子 agent 消息在 session store 时，DispatchChip 收到 subStream（展开后可见子 agent 正文）', async () => {
-    // 种入：父消息（本气泡）+ 子 agent 消息（streamSessionId=ss-sub，parentStreamSessionId=父流 id）
-    const { useSessionStore } = await import('../../stores/session.store');
-    const { useStreamStore } = await import('../../stores/stream.store');
+describe('AgentStreamBubble — dispatch 段链状态接线（P3：taskId 反查 + task/lane store）', () => {
+  beforeEach(() => {
+    useStreamStore.setState({ streams: new Map() });
+    useSessionStore.setState({ messagesBySession: new Map() });
+    useTaskStore.setState({ tasks: [] });
+    useLaneStore.setState({ laneStatusByTask: new Map() });
+  });
+
+  afterEach(() => {
+    useStreamStore.setState({ streams: new Map() });
+    useSessionStore.setState({ messagesBySession: new Map() });
+    useTaskStore.setState({ tasks: [] });
+    useLaneStore.setState({ laneStatusByTask: new Map() });
+  });
+
+  it('子 agent 消息行在场（streamSessionId → taskId 反查命中）→ 条目走链实时状态（accent 执行中），不可展开', () => {
+    // 种入：父消息（本气泡）+ 子 agent 消息行（streamSessionId=ss-sub，taskId=链 id）
     const parentMsg = makeMessage({ id: 'm-parent', streamSessionId: 'ss-parent' });
     const childMsg: ImMessage = {
       ...makeMessage({ id: 'm-child', sender: '@sub:server' }),
       streamSessionId: 'ss-sub',
       parentStreamSessionId: 'ss-parent',
+      taskId: 't-live-sub',
     };
     useSessionStore.setState({
       messagesBySession: new Map([[parentMsg.sessionId, [parentMsg, childMsg]]]),
     });
-    // 子流状态（streams keyed by 子消息 id）
-    useStreamStore.getState().reset();
+    useTaskStore.setState({ tasks: [makeTask({ id: 't-live-sub', status: 'in_progress' })] });
+    useLaneStore.setState({
+      laneStatusByTask: new Map([['t-live-sub', makeLane({ taskId: 't-live-sub', phase: 'active' })]]),
+    });
+    // 子流正文留在 stream store（链状态接线后条目不消费子流——过程看运行面板）
     useStreamStore.setState({
       streams: new Map([
         ['m-child', makeStream({ messageId: 'm-child', status: 'streaming', segments: [{ kind: 'text', text: '子 agent 正在工作' }] })],
@@ -518,24 +687,19 @@ describe('AgentStreamBubble — dispatch subStream 接线（子 agent 工作过�
       />,
     );
 
-    // executing 默认折叠（2026-11-04 状态行+结果摘要）——正文不可见；
-    // 点击 chip 头行展开 → SubAgentSection 渲染子 agent 正文（subStream 接线不破）
+    // 反查命中 + 任务行 in_progress + live active → 链实时态（accent），
+    // 而非回落 executing 的 warning——链状态接线（§9.1 条目代表链）不破
+    const entryRow = document.querySelector<HTMLButtonElement>('button.bg-surface-active');
+    expect(entryRow).not.toBeNull();
+    expect(screen.getByText('码农')).toBeInTheDocument();
+    // 不可展开（§9.4 内联展开退役）：点击整行无子 agent 正文呈现
+    fireEvent.click(entryRow!);
     expect(screen.queryByText('子 agent 正在工作')).not.toBeInTheDocument();
-    const chipHeader = document.querySelector<HTMLElement>('[role=button][aria-expanded]');
-    expect(chipHeader).not.toBeNull();
-    expect(chipHeader).toHaveAttribute('aria-expanded', 'false');
-    fireEvent.click(chipHeader!);
-    expect(await screen.findByText('子 agent 正在工作')).toBeInTheDocument();
-
-    useStreamStore.getState().reset();
-    useSessionStore.setState({ messagesBySession: new Map() });
   });
 
-  it('子 agent 消息未到达（空窗）→ chip 显示等待启动提示且不崩溃', () => {
-    const { useSessionStore } = {} as Record<string, never>;
-    void useSessionStore;
+  it('子 agent 消息未到达（空窗）→ 条目回落段状态（warning 执行中）不崩溃', () => {
     const parentMsg = makeMessage({ id: 'm-p2', streamSessionId: 'ss-p2', sessionId: '!empty:server' });
-    render(
+    const { container } = render(
       <AgentStreamBubble
         stream={makeStream({
           messageId: 'm-p2',
@@ -546,7 +710,12 @@ describe('AgentStreamBubble — dispatch subStream 接线（子 agent 工作过�
         message={parentMsg}
       />,
     );
-    expect(screen.getByText(/等待启动/)).toBeInTheDocument();
+    // 空窗：taskId 反查 miss → 回落工具结果段状态（executing → warning + Loader2 12px）
+    const entryRow = container.querySelector<HTMLButtonElement>('button.bg-status-warning-tint');
+    expect(entryRow).not.toBeNull();
+    expect(container.querySelector('svg.lucide-loader-circle[width="12"]')).not.toBeNull();
+    // 旧 chip 的「等待启动」活动提示已随组件退役（§9.4）
+    expect(screen.queryByText(/等待启动/)).not.toBeInTheDocument();
   });
 });
 
