@@ -25,7 +25,7 @@
 //      分流（lucide-image 图标 + 选中进 images 通道，2048 哨兵尺寸）；
 //      上限 6 拦截 + 失败不插 pill；全员 vision=false 时能力提示行
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act, cleanup } from '@testing-library/react';
 import type { ImMessage, ResourceItem, SessionMemberInfo, SessionSummary, TaskRow } from '../../ipc/types';
 import { resetComposerDrafts } from './composer-drafts';
 
@@ -38,7 +38,7 @@ vi.mock('../../lib/image-downscale', async (importOriginal) => {
 });
 
 // vi.hoisted：mock store 状态在 vi.mock 工厂注册前完成初始化
-const { sessionState, taskState, workspaceState } = vi.hoisted(() => ({
+const { sessionState, taskState, workspaceState, streamState } = vi.hoisted(() => ({
   sessionState: {
     activeSessionId: 'sess-1' as string | null,
     members: [] as SessionMemberInfo[],
@@ -83,6 +83,12 @@ const { sessionState, taskState, workspaceState } = vi.hoisted(() => ({
   workspaceState: {
     getActive: () => ({ id: 'ws-1', name: 'ws' }),
   },
+  // stream.store mock（P2 停止切片：useSessionRunning 消费）——消费面仅
+  // streams Map 的 status（sessionHasRunningTurn 只读 status），仿真真实
+  // store 形状的最小子集；聚合函数不在此 mock（纯函数走真实实现）
+  streamState: {
+    streams: new Map<string, { status: 'streaming' | 'done' | 'failed' | 'aborted' | 'awaiting_renewal' }>(),
+  },
 }));
 
 vi.mock('../../stores/session.store', () => ({
@@ -101,6 +107,15 @@ vi.mock('../../stores/task.store', () => ({
 vi.mock('../../stores/workspace.store', () => ({
   useWorkspaceStore: (selector: (s: typeof workspaceState) => unknown) => selector(workspaceState),
 }));
+// stream.store 同形 mock（照 session.store 的 hoisted 状态 + selector 直通）：
+// useSessionRunning 的布尔 selector（sessionHasRunningTurn）真实执行，
+// 仅 store 边界被替换
+vi.mock('../../stores/stream.store', () => ({
+  useStreamStore: Object.assign(
+    (selector: (s: typeof streamState) => unknown) => selector(streamState),
+    { getState: () => streamState },
+  ),
+}));
 
 // window.api mock：@ 菜单文件分组数据源 + / 菜单两组数据源。组件经 ipc Proxy
 // 直读 window.api（直调形态不经 store）——不设置时组件内对应 ipc 命名空间
@@ -114,6 +129,8 @@ const mockApi = {
   session: {
     // 默认值仿真主进程 commands.ts SESSION_COMMANDS 真实注册表（单一真相源）
     listCommands: vi.fn().mockResolvedValue([{ name: 'compact', description: '压缩会话历史，释放上下文窗口' }]),
+    // P2 停止切片：会话级急停唯一 IPC 入口（返回形状对齐 types.d.ts stopAll 契约）
+    stopAll: vi.fn(),
   },
   resource: {
     // 默认值仿真 resource:list({ type: 'skill' }) 真实形状：builtin skill
@@ -273,6 +290,8 @@ function resetState(): void {
   mockApi.session.listCommands.mockResolvedValue([
     { name: 'compact', description: '压缩会话历史，释放上下文窗口' },
   ]);
+  mockApi.session.stopAll.mockReset();
+  mockApi.session.stopAll.mockResolvedValue({ stoppedStreams: 1, cancelledChains: 0 });
   mockApi.resource.list.mockClear();
   mockApi.resource.list.mockResolvedValue([
     makeSkillResource({ slug: 'code-review-workflow', name: '代码审查工作流' }),
@@ -304,6 +323,8 @@ function resetState(): void {
   sessionState.mentionScope = null;
   sessionState.commandHint = null;
   sessionState.commandPendingBySession = new Map();
+  // stream.store mock 状态归位（停止按钮显隐测试的流式种子每用例重铺）
+  streamState.streams = new Map();
   // 每用例还原 bump/close 实现——防上个用例替换实现或跨用例残留影响递增语义
   sessionState.bumpMentionTrigger = vi.fn((kind: 'agent' | 'skill' | 'file' | 'session' | 'task') => {
     sessionState.mentionTrigger = {
@@ -2489,5 +2510,193 @@ describe('MentionInput 文件目录钻入', () => {
     typeInEditor(editor(), '@src');
     const dirBtn = (await screen.findByText('src')).closest('button') as HTMLElement;
     expect(dirBtn.querySelector('svg.lucide-folder')).not.toBeNull();
+  });
+});
+
+// ═══ 停止按钮（P2 停止切片，spec 2026-11-24 §8——会话级急停唯一入口）═══
+// 锁 8 七景：显隐三态（流式 / 仅周期 open / 无运行）+ 只读隐藏 + 点击 IPC 契约
+// （window.api 边界 mock）+ 停止中 5s 兜底 + 运行归零复位 + 失败路径。
+// 预览合同 .omo/previews/2026-11-25-stop-button.html A 组四态。
+describe('MentionInput 停止按钮（会话级急停唯一入口）', () => {
+  /** 构造普通消息行（队长流式中的最小形状——sessionId 固定 sess-1） */
+  function makeChatMessage(id: string): ImMessage {
+    return {
+      id,
+      sessionId: 'sess-1',
+      sender: 'agent-leader',
+      body: '队长回复中',
+      eventType: 'm.room.message',
+      streamSessionId: 'ss-1',
+      parentStreamSessionId: null,
+      segmentOf: null,
+      segmentIndex: null,
+      status: 'done',
+      source: 'local',
+      workspaceId: 'ws-1',
+      taskId: null,
+      contextJson: null,
+      createdAt: 0,
+      updatedAt: 0,
+    };
+  }
+
+  /** 铺流式运行态：一条队长消息 + streams 聚合 status=streaming */
+  function seedStreaming(): void {
+    sessionState.messagesBySession = new Map([['sess-1', [makeChatMessage('m1')]]]);
+    streamState.streams = new Map([['m1', { status: 'streaming' }]]);
+  }
+
+  it('① 队长流式中（会话任一 stream status=streaming）→ 停止按钮显示（title 合同）', () => {
+    seedStreaming();
+    render(<MentionInput />);
+    const btn = screen.getByRole('button', { name: '停止' });
+    expect(btn).toBeInTheDocument();
+    // 可访问名称 + tooltip 定值（预览合同）
+    expect(btn).toHaveAttribute('title', '停止本会话全部 agent');
+    // 底行最右端（ml-auto——与左侧回形针对称）
+    expect(btn.className).toContain('ml-auto');
+    // hover 色调合同：覆盖 ghost 的 hover:text-primary 转状态红
+    expect(btn.className).toContain('hover:text-status-error');
+    // 不带文字：图标按钮（Square 16/1.75）
+    expect(btn.querySelector('svg.lucide-square')).not.toBeNull();
+    expect(btn.textContent).toBe('');
+  });
+
+  it('② 仅周期 open（无任何流式）→ 停止按钮显示（hasOpenCycle 分支）', () => {
+    sessionState.messagesBySession = new Map([['sess-1', [makeAnchor('a1', 'open')]]]);
+    render(<MentionInput />);
+    expect(screen.getByRole('button', { name: '停止' })).toBeInTheDocument();
+  });
+
+  it('③ 无流式且周期闭合 / 会话消息未加载 → 停止按钮隐藏（不占位）', () => {
+    sessionState.messagesBySession = new Map([['sess-1', [makeAnchor('a1', 'closed')]]]);
+    const { rerender } = render(<MentionInput />);
+    expect(screen.queryByRole('button', { name: '停止' })).not.toBeInTheDocument();
+
+    // 流终态（done）同样隐藏
+    sessionState.messagesBySession = new Map([['sess-1', [makeChatMessage('m1')]]]);
+    streamState.streams = new Map([['m1', { status: 'done' }]]);
+    rerender(<MentionInput />);
+    expect(screen.queryByRole('button', { name: '停止' })).not.toBeInTheDocument();
+
+    // 会话消息未加载（messagesBySession 空）
+    sessionState.messagesBySession = new Map();
+    rerender(<MentionInput />);
+    expect(screen.queryByRole('button', { name: '停止' })).not.toBeInTheDocument();
+  });
+
+  it('④ 只读会话（activeSessionReadOnly）恒隐藏；跟踪只读会话输入区整体替换', () => {
+    sessionState.activeSessionReadOnly = true;
+    sessionState.messagesBySession = new Map([['sess-1', [makeAnchor('a1', 'open')]]]);
+    render(<MentionInput />);
+    // 只读（有效成员全失效，spec §7）：显隐条件含非 readOnly
+    expect(screen.queryByRole('button', { name: '停止' })).not.toBeInTheDocument();
+    cleanup();
+
+    // 委派跟踪只读（T23）：输入区整体替换为只读占位——停止入口不在场
+    sessionState.activeSessionReadOnly = false;
+    sessionState.sessions = [
+      {
+        workspaceId: 'ws-1',
+        title: '跟踪会话',
+        titleAuto: false,
+        kind: 'chat',
+        lastMessageAt: null,
+        pinnedAt: null,
+        groupId: null,
+        groupName: null,
+        sessionType: null,
+        delegationRole: 'out',
+        readOnly: true,
+        taskId: null,
+        members: [],
+        id: 'sess-1',
+      },
+    ];
+    render(<MentionInput />);
+    expect(screen.getByTestId('composer-readonly')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '停止' })).not.toBeInTheDocument();
+  });
+
+  it('⑤ 点击停止 → 经 ipc 边界调 session:stopAll(sessionId)', async () => {
+    seedStreaming();
+    render(<MentionInput />);
+    fireEvent.click(screen.getByRole('button', { name: '停止' }));
+    await waitFor(() => expect(mockApi.session.stopAll).toHaveBeenCalledWith('sess-1'));
+  });
+
+  it('⑥ 点击后进入停止中（disabled + title 停止中…），5 秒兜底解除允许重试', () => {
+    vi.useFakeTimers();
+    try {
+      seedStreaming();
+      render(<MentionInput />);
+      fireEvent.click(screen.getByRole('button', { name: '停止' }));
+      const stopping = screen.getByRole('button', { name: '停止' });
+      expect(stopping).toBeDisabled();
+      expect(stopping).toHaveAttribute('title', '停止中…');
+
+      // 5 秒内保持禁用（兜底窗口未到）
+      act(() => {
+        vi.advanceTimersByTime(4999);
+      });
+      expect(screen.getByRole('button', { name: '停止' })).toBeDisabled();
+
+      // 5 秒兜底解除：title 复位 + 可重试（运行态归零前的防死锁路径）
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      const released = screen.getByRole('button', { name: '停止' });
+      expect(released).toBeEnabled();
+      expect(released).toHaveAttribute('title', '停止本会话全部 agent');
+      fireEvent.click(released);
+      expect(mockApi.session.stopAll).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('⑦ 停止生效（运行态归零）→ 按钮隐藏并复位；兜底定时器不残留', () => {
+    vi.useFakeTimers();
+    try {
+      seedStreaming();
+      const { rerender } = render(<MentionInput />);
+      fireEvent.click(screen.getByRole('button', { name: '停止' }));
+      expect(screen.getByRole('button', { name: '停止' })).toBeDisabled();
+
+      // 运行态归零：流 aborted + 周期闭合（停止已生效的权威信号）
+      streamState.streams = new Map([['m1', { status: 'aborted' }]]);
+      rerender(<MentionInput />);
+      expect(screen.queryByRole('button', { name: '停止' })).not.toBeInTheDocument();
+
+      // 再次运行 → 按钮回到默认态（非停止中、可点击——复位语义）
+      streamState.streams = new Map([['m1', { status: 'streaming' }]]);
+      rerender(<MentionInput />);
+      const btn = screen.getByRole('button', { name: '停止' });
+      expect(btn).toBeEnabled();
+      expect(btn).toHaveAttribute('title', '停止本会话全部 agent');
+
+      // 归零时兜底定时器已清：推进 10 秒不误翻转（无悬挂句柄副作用）
+      act(() => {
+        vi.advanceTimersByTime(10000);
+      });
+      expect(screen.getByRole('button', { name: '停止' })).toBeEnabled();
+      expect(mockApi.session.stopAll).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('⑧ stopAll 失败 → alert 透出错误（错误路径不吞状态，照旧 endCycle 样式）', async () => {
+    seedStreaming();
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    mockApi.session.stopAll.mockRejectedValueOnce(new Error('会话不存在'));
+    render(<MentionInput />);
+    fireEvent.click(screen.getByRole('button', { name: '停止' }));
+    await waitFor(() =>
+      expect(alertSpy).toHaveBeenCalledWith(expect.stringMatching(/停止失败[：:]会话不存在/)),
+    );
+    // 失败后按钮仍在场（运行态未归零），等待 5s 兜底或归零复位
+    expect(screen.getByRole('button', { name: '停止' })).toBeInTheDocument();
+    alertSpy.mockRestore();
   });
 });

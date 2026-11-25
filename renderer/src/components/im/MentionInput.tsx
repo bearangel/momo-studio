@@ -46,7 +46,7 @@
 //     图片扩展名走 image pill（降采样 + saveImage），其余 asset:importFile
 //     复制进 imports/ 后插 file pill（id=相对路径进序列化、label=文件名显示）
 import { Fragment, useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
-import { Bot, EyeOff, FileText, Folder, Image as ImageIcon, Loader2, Lock, MessagesSquare, Paperclip, Pin, Send, Terminal, Upload, Zap } from 'lucide-react';
+import { Bot, EyeOff, FileText, Folder, Image as ImageIcon, Loader2, Lock, MessagesSquare, Paperclip, Pin, Send, Square, Terminal, Upload, Zap } from 'lucide-react';
 import { useSessionStore, type MentionTriggerKind } from '../../stores/session.store';
 import { useTaskStore } from '../../stores/task.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
@@ -61,6 +61,7 @@ import {
   type PillSeg,
 } from './composer-segments';
 import { clearChatDraft, loadChatDraft, saveChatDraft } from './composer-drafts';
+import { useSessionRunning } from './useSessionRunning';
 import {
   downscaleImage,
   makeImagePill,
@@ -146,6 +147,11 @@ const FILE_SEARCH_DEBOUNCE_MS = 200;
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp)$/i;
 /** 内联图片提示自动消失间隔（毫秒） */
 const IMAGE_HINT_TIMEOUT_MS = 4000;
+/**
+ * 停止中态兜底解除间隔（毫秒，P2 停止切片）：点击停止后若运行态迟迟不归零
+ * （stopAll 生效慢 / 失败），5 秒后解除禁用允许重试——防死锁窗口。
+ */
+const STOP_FALLBACK_MS = 5000;
 
 /**
  * scope 对应菜单类型（按钮直开 + detectTrigger 失配判定共用：键入的触发符
@@ -277,6 +283,48 @@ export function MentionInput() {
     s.activeSessionId != null ? s.messagesBySession.get(s.activeSessionId) : undefined,
   );
   const cycleOpen = useMemo(() => hasOpenCycle(cycleMessages ?? []), [cycleMessages]);
+
+  // ── 停止按钮（P2 停止切片，spec 2026-11-24 §8——会话级急停唯一入口）──
+  // 显隐 = activeSessionId 在场 && 非只读 && useSessionRunning（任一流 streaming
+  // 或周期未闭合）；只读跟踪会话输入区整体替换（上方分支）自然不在场。
+  // Enter 仍是发送（不动现有按键处理）——停止不占用键盘路径。
+  const [stopping, setStopping] = useState(false);
+  const stopTimerRef = useRef<number | null>(null);
+  const sessionRunning = useSessionRunning(activeSessionId);
+  const stopVisible = activeSessionId !== null && !readOnly && sessionRunning;
+
+  const handleStop = (): void => {
+    if (activeSessionId === null || stopping) return;
+    setStopping(true);
+    // 失败处理照旧 endCycle 退役前的 InputToolbar 样式：alert 透出已剥净的
+    // message；停止中态不立即解除——归零复位或 5s 兜底二路其一
+    ipc.session
+      .stopAll(activeSessionId)
+      .catch((err: unknown) =>
+        alert(`停止失败：${err instanceof Error ? err.message : String(err)}`),
+      );
+    stopTimerRef.current = window.setTimeout(() => setStopping(false), STOP_FALLBACK_MS);
+  };
+
+  // 运行态归零（流终态 + 周期闭合 = 停止已生效的权威信号）→ 按钮隐藏并
+  // 复位停止中态；兜底定时器一并清（不等 5s，也不留悬挂句柄）
+  useEffect(() => {
+    if (sessionRunning) return;
+    setStopping(false);
+    if (stopTimerRef.current !== null) {
+      window.clearTimeout(stopTimerRef.current);
+      stopTimerRef.current = null;
+    }
+  }, [sessionRunning]);
+
+  // 卸载清理兜底定时器（视图切换 / 组件卸载不留悬挂句柄）
+  useEffect(() => {
+    return () => {
+      if (stopTimerRef.current !== null) {
+        window.clearTimeout(stopTimerRef.current);
+      }
+    };
+  }, []);
 
   // 新建会话成功（inputFocusTick 递增）→ 聚焦编辑面，⚡ 免弹窗直达后立即可输入
   useEffect(() => {
@@ -1220,6 +1268,21 @@ export function MentionInput() {
             data-testid="import-file-input"
             onChange={handleImportChange}
           />
+          {/* 停止按钮（P2 停止切片）：底行最右端 ml-auto，与左侧回形针对称的
+              IconButton（ghost / 28px）+ Square 16/1.75，不带文字；hover 经
+              className 覆盖 ghost 的 hover:text-primary 转状态红（预览合同
+              .omo/previews/2026-11-25-stop-button.html A 组） */}
+          {stopVisible && (
+            <IconButton
+              aria-label="停止"
+              title={stopping ? '停止中…' : '停止本会话全部 agent'}
+              disabled={stopping}
+              onClick={handleStop}
+              className="ml-auto hover:text-status-error"
+            >
+              <Square size={16} strokeWidth={1.75} aria-hidden />
+            </IconButton>
+          )}
         </div>
       </div>
       )}
