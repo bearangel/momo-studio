@@ -29,7 +29,7 @@
 2. 上一回合异常结束、周期没闭合：新回合照样拿到周期语境与已有回执。（Task 8）
 3. 子 agent 回来一个不认识的状态值：既不 resolve 也不缓存，记 warn，等待继续。（Task 2）
 4. 回执行落库失败：不唤醒、不抛错、记 warn，周期主链路不受影响。（Task 5）
-5. 预算恰好扣到 0 而任务其实做完：按设计 §6.10 仍以 `budget_exhausted` 收尾（出续期卡），大于 0 才是 `stop`。（Task 12）
+5. 预算初始大于 0、被回执追扣到 0 或负：按设计 §6.10 以 `budget_exhausted` 收尾（出续期卡）；配置为 0（「禁用工具」档，预算从未启用）的会话正常收尾是 `stop`——禁用不是耗尽（裁定 R21，最终评审 I-1：续期卡还会静默把用户的禁用配置改写成无限制）。（Task 12）
 
 ---
 
@@ -725,8 +725,9 @@ git commit -m "feat(agent): 用户停掉的链以 cancelled 回执回到队长�
 - [ ] **Step 1: 写失败测试**
 
 ```ts
-it.each([[0, 'budget_exhausted'], [-1, 'budget_exhausted'], [1, 'stop']])('剩余预算 %i → finishReason 为 %s', (remaining, reason) => {
-  // 夹具把 budgetRemaining 置为 remaining 后走到终局块
+it.each([[0, 'stop'], [-1, 'budget_exhausted'], [1, 'stop']])('剩余预算 %i → finishReason 为 %s', (remaining, reason) => {
+  // 0 = 配置「禁用工具」档（maxToolCalls: 0）——预算从未启用，不是耗尽（裁定 R21）
+  // -1 = 初始 1 被回执追扣到负——真耗尽；1 = 正常
   expect(sendEndChunkSpy).toHaveBeenCalledWith(expect.objectContaining({ finishReason: reason }));
 });
 ```
@@ -736,7 +737,7 @@ it.each([[0, 'budget_exhausted'], [-1, 'budget_exhausted'], [1, 'stop']])('剩�
 Run: `cd electron && node scripts/test.mjs <Step 1 定位到的测试文件>`
 Expected: `0` 与 `-1` 两条 FAIL。
 
-- [ ] **Step 3: 实现**：改终局块那一行；在其上方注释写明设计 §6.10 的理由（预算扣完后模型没有工具可用，收尾不是「做完了」）。
+- [ ] **Step 3: 实现**：终局块的 `finishReason` 为 `budgetRemaining <= 0 && maxToolCalls !== 0 ? 'budget_exhausted' : 'stop'`（`maxToolCalls=0` 是「禁用工具」档——预算从未启用不是耗尽，且该档全程无追扣判别安全）。在其上方注释写明设计 §6.10 的理由（预算扣完后模型没有工具可用，收尾不是「做完了」）。
 
 - [ ] **Step 4: 跑测试**
 
