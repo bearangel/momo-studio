@@ -32,10 +32,10 @@
 // 全链——PM 与子 agent 的「子进程」是收 task-config 即在本进程跑真实回合的壳
 // （adjudication-roundtrip 同款）；mock 只落在 LLM provider、子进程壳与
 // process.send 桩。周期簿记断言直查 messages 表（spec §10 数据契约），不经
-// cycle-state 转发。P2 待验收直投（deliverAcceptanceToPm 的 systemKickoff 立即
-// 唤醒）不装配 acceptance sink——那是 C4 退役清单项（spec §9），与本锁的周期
-// 机器正交；C1 各套件（cycle-lifecycle / cycle-inject / cycle-dispatch-barrier）
-// 同口径。
+// cycle-state 转发。acceptance 直投 sink（deliverAcceptanceToPm 及
+// 'dispatch-acceptance' 通道）已随 P4 清场整体删除——不存在装配面，与「待验收」
+// 行相关的断言只针对存量历史行的归属判定（lane-attribution 口径）；C1 各套件
+//（cycle-lifecycle / cycle-inject / cycle-dispatch-barrier）同口径。
 //
 // P1 Task 13（单回合响应）：process.send 桩的上行 chunk 另接真实
 // handleStreamChunk 落库链（生产 spawn 的 onChunk 同款接线）——队长回合的
@@ -965,9 +965,10 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     }
 
     // 周期闭合后队长按约销毁（§5.2 ② 语义——与 ② guard 变体的收尾销毁同款机器）：
-    // 收尾轮 end chunk → ephemeral 收尾分支（agent-runner.ts:456-466——PM 回合是
-    // taskId=null 的 ephemeral chat，end 即回收；task-end → finalizeActiveTask 是
-    // 任务驱动流的收尾段，此处不经过）→ hasWaitingDispatchWork（无 waiting_human
+    // 收尾轮 end chunk → ephemeral 收尾分支（agent-runner.ts 消息处理器的 end
+    // 分支内 `task.taskId === null` 分叉——PM 回合是 taskId=null 的 ephemeral
+    // chat，end 即回收；task-end → finalizeActiveTask 是任务驱动流的收尾段，
+    // 此处不经过）→ hasWaitingDispatchWork（无 waiting_human
     // 派发任务 + 锚点已 closed → false）→ warmPool.release → kill。
     // 评审 I-1 恢复：新测试既已锁「收尾轮会发生」，紧随其后的销毁同样是当前态
     // 行为，一删一留不自洽——user 停止分支的队长生命周期就此续锁

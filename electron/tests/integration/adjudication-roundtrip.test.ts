@@ -301,7 +301,7 @@ function leaderCtx(): ToolContext {
   };
 }
 
-// === 裁决载荷（子 agent 呈报 / 队长唤醒 / 全链断言共用） ===
+// === 裁决载荷（子 agent 呈报 / 队长注入送达 / 全链断言共用） ===
 
 const ADJUDICATION = {
   title: '登录方案二选一',

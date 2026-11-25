@@ -885,7 +885,8 @@ export function answerHuman(
     logger.warn('【人工答复】注入未装配（setHumanAnswerDelivery 未注册）——答复已落库', {
       requestId,
     });
-  }  return { disposition: 'answered' };
+  }
+  return { disposition: 'answered' };
 }
 
 // ── 写路径收敛服务面（Task 15，spec §9.3 十处逃生门收口）──

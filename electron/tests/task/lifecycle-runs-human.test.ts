@@ -212,7 +212,9 @@ describe('2) answerHuman：answered + in_progress + 系统注入 + 投递', () =
     expect(sys[0]!.body.startsWith('【人工答复】')).toBe(true);
     expect(sys[0]!.body).toContain('已选：A');
     expect(pushSessionMessageMock).toHaveBeenCalledTimes(1);
-    // T11 评审顺手项：注入消息行与投递回合共享 streamSessionId
+    // T11 评审顺手项：注入消息行的 streamSessionId 原样透传 routeUserChat
+    //（回落新回合时即回合标识；注入路径由车道流 id 定位，本 id 不参与——
+    // P4 测试补强 S6 口径收紧）
     const sysRow = getDb()
       .prepare(`SELECT stream_session_id FROM messages WHERE session_id = ? AND sender = 'system'`)
       .get(hitlSessionId) as { stream_session_id: string };

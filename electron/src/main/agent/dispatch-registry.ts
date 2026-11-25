@@ -278,7 +278,8 @@ export class DispatchRegistry {
   }
 
   /**
-   * 取消在途链（abort_dispatch 级联 / stopAll / dispatch:cancelChain 消费）：cancelled 恒不投递、
+   * 取消在途链（abort_dispatch 事件级联 / endCycle 周期中止 / dispatch:cancelChain
+   * 消费；stopAll 走 cancelBySession）：cancelled 恒不投递、
    * 迟到回执经 settle 幂等忽略。非在途 → undefined（幂等取消）。
    */
   cancel(taskId: string): DispatchChainHandle | undefined {

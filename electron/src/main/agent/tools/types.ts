@@ -17,7 +17,7 @@ import type { SandboxedExecRequest, SandboxedExecResult } from './shared/sandbox
  * 队长不是 human，不占用户请求面；随 task_reply needs_input 回执投递。
  */
 export interface AdjudicationSignalPayload {
-  /** 裁决标题（≤40 字，链泳道与队长唤醒消息标题） */
+  /** 裁决标题（≤40 字，用作【需裁决】行标题与泳道里程碑呈现；不产生唤醒消息） */
   title: string;
   /** 问题全文 + 证据摘要（队长据此拍板或转述给用户） */
   prompt: string;

@@ -276,12 +276,13 @@ export function ledgerSettleDispatch(
       failRun(taskId, body?.slice(0, 200) ?? '编排链失败', 'agent_reported_failure');
       return;
     }
-    // needs_input 分流（P2 裁决路由，spec 2026-11-22-dispatch-scheduling-p2 §5.3）：
-    //   - body 可解析出 adjudication{title,prompt,options} → 裁决路由：run →
-    //     enterWaitingHuman（lifecycle-runs 单写者；任务 waiting_human 投影由其
-    //     落定）+ PM 投递由 router-service.applyRegistryReply 承接（insertMessage
-    //     【需裁决】系统行 + routeUserChat systemKickoff）。**不创建 human_requests
-    //     行**——队长不是 human，不占用户请求面
+    // needs_input 分流（P2 裁决路由，spec 2026-11-22-dispatch-scheduling-p2 §5.3；
+    // P1 起投递形态更新——唤醒退役）：body 可解析出 adjudication{title,prompt,options}
+    // → 裁决路由：run → enterWaitingHuman（lifecycle-runs 单写者；任务 waiting_human
+    // 投影由其落定）+ PM 投递由 router-service.deliverAdjudicationToPm 承接
+    //（队长在途轮 steer 注入【需裁决】正文；通道不在场时兜底落【需裁决】系统行
+    // ——两种形态都不触发队长新回合）。**不创建 human_requests 行**——队长不是
+    // human，不占用户请求面
     //   - 无 adjudication 结构（存量链 / 异常防御）→ 旧行为：requestHuman
     //     question 用户卡；run waiting_human 由 requestHuman 内部 enterWaitingHuman
     //     落定。重复钩子幂等已由上方前置闸承接（run 等待中即返回，不再建卡）

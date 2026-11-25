@@ -11,7 +11,8 @@
 //   3) router.routeUserChat 投递（不带 systemKickoff）——注入分流语义（2026-11-24
 //      单回合响应 P1 Task 10）：队长回合存续时经既有分流（周期注入合批 / steer）
 //      进入当前回合，不并发第二个回合；回合已结束时回落 dispatchChatTask 开启
-//      下一周期新回合（既有语义）；streamSessionId 与消息行共享 = 回合标识
+//      下一周期新回合（既有语义）。「streamSessionId 与消息行共享」只在回落新
+//      回合路径构成回合标识；注入路径由车道流 id 定位，本 id 不参与定位
 // 投递目标：会话 leader 接待语义（与 sendUserMessage / pickRoutingTarget 同源；
 // 执行会话 assignee 建会时已标 is_leader=1，见 starter.createNewTaskRoom）。
 // 纯载荷类型与正文构造在 human-answer-shared.ts（Task 14 拆分：本模块的重运行时

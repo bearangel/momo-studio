@@ -997,7 +997,7 @@ export class TaskTools implements ToolModule {
           properties: {
             title: {
               type: 'string',
-              description: '裁决标题（最多 40 字——链泳道与队长唤醒消息标题）',
+              description: '裁决标题（最多 40 字——用作【需裁决】行标题与泳道里程碑呈现；裁决经注入送达队长，不产生唤醒消息）',
             },
             prompt: {
               type: 'string',
@@ -1337,9 +1337,10 @@ export class TaskTools implements ToolModule {
       }
       case 'request_adjudication': {
         const title = parseStringArg(args.title, 'title');
-        // ≤40 字约束（spec §5.2）：title 用作链泳道与队长唤醒消息标题，超长拒绝
+        // ≤40 字约束（spec §5.2）：title 用作【需裁决】行/泳道里程碑标题
+        //（裁决经注入送达队长，不产生唤醒消息），超长拒绝
         if (title.length > 40) {
-          throw new Error('参数 "title" 超长：裁决标题最多 40 字（链泳道与队长唤醒消息标题）');
+          throw new Error('参数 "title" 超长：裁决标题最多 40 字（用作【需裁决】行标题）');
         }
         const prompt = parseStringArg(args.prompt, 'prompt');
         const options = parseOptionItemsArg(args.options);

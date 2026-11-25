@@ -727,8 +727,9 @@ function isDuplicateSteer(delegationId: string, message: string): boolean {
 /**
  * 执行会话系统通知注入公用管线（S1 steer / S6 打回重驱同构）：
  *   1) 里程碑系统消息——writeSessionMilestone 同款（sender='system'、
- *      event_type='delegation_milestone'、meta kind 由调用方定），但
- *      streamSessionId 与派发回合共享（human-answer-inject 的回合标识同构）；
+ *      event_type='delegation_milestone'、meta kind 由调用方定），streamSessionId
+ *      与消息行共享（human-answer-inject 同构；回落新回合时即回合标识，
+ *      注入路径以车道流 id 定位、本 id 不参与定位）；
  *      行落库后经会话历史进入 agent 上下文（sender-role 映射入 user 轮——
  *      在途流结束后的下一回合/返工回合可见）
  *   2) pushSessionMessage 实时推 renderer
