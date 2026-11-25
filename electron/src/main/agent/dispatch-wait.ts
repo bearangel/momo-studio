@@ -13,25 +13,26 @@
 // 渐进式超时：3 分钟 → 6 分钟两阶段；收到 in_progress 回执重置当前阶段。
 // 周期语境（C1 Task 2，spec §5.1）：会话经主进程 cycle-context 通知入周期后，
 // 同步 dispatch 等待不武装 stage 超时（持续到 settle / 周期事件）；非周期
-// 语境（无锚点 / dispatch_bg）渐进超时原样。
+// 语境（无锚点会话）渐进超时原样。
+//
+// P4 清场（2026-11-25，spec §14 切片 4）：后台派发执行体族（dispatch_bg /
+// dispatch_gather / dispatch_status / dispatch_cancel 及其 bg 句柄表、gather
+// 等待者）随工具面退役整体删除——本文件只剩同步 dispatch / followup /
+// wait_chains 三条等待路径，handleTaskReply 也不再分叉句柄翻转。
+//
 // 挂起可中断（C1 Task 3，spec §5.3）：注入型 steer（injectKind 在场）经
 // resolveCycleInject 把该流等待批 race resolve 为 injected 标记——等待被
 // 中断、agent 循环下一轮 drain 注入内容后由队长自然决策。
 //
-// v2.8.0 Orchestration：新增 bg 句柄表（dispatch_bg 派发 / dispatch_gather 收割
-// 的内存态，spec 2026-09-12 orchestration-primitives §4）——handleTaskReply
-// 单点收口扩展：pendingReplies miss 后查 bgHandles 翻转句柄并唤醒 gather waiter。
-//
 // C2 Task 1（C1 终审 Important-1）：新增 wait_chains 恢复等待原语——注入中断
 // 后对**既有链**按 taskId 恢复等待（复用 pendingReplies 注册表语义，settle 事件
 // 本就 resolve 它）；决策轮期间已 settle 的链走子进程侧回执缓存立即返回
-// （bgHandles 语义参照——迟到收割/B4(ii) 主进程补投的回合内替代路径，
-// 零独立唤醒消息）。
+// （迟到收割 / B4(ii) 主进程补投的回合内替代路径，零独立唤醒消息）。
 //
 // P1 Task 7（设计 2026-11-24 §6.5）：wait_chains 准入从「本流被中断的链」
 // 扩为「本会话当前周期的链集」（cycleGuardScope 快照）——集外 / 已返回过 /
 // 裁决等待中的链一律立即返回，绝不注册等待（挂住的等待只能靠硬超时解）；
-// bgHandles 分支与 waitEntryFromBg 随 dispatch_bg 语义退出本执行体；
+// 本文件不再有 bg 分支（P4 清场已删执行体族）；
 // completed 条目在返回值 notes 追加一行验收指引。
 //
 // P1 runtime（2026-11-24 单回合响应 §6.6）：executeFollowup 阻塞化——追问
@@ -97,7 +98,7 @@ interface PendingReply {
   /**
    * 周期语境（C1 Task 2，spec §5.1）：携带本字段的等待不武装渐进式 stage
    * 超时——等待持续到 settle / 周期事件（cycle-inject / abort，Task 3/5 交付）。
-   * 非周期语境（dispatch_bg、无锚点会话）保持 3/6min 渐进超时零变化。
+   * 非周期语境（无锚点会话）保持 3/6min 渐进超时零变化。
    */
   cycleCtx?: { cycleNo: number };
   /**
@@ -192,7 +193,7 @@ export interface ChainReceipt {
   ackAgentUserId: string;
 }
 
-/** 缓存回执表：taskId → 终态回执（幂等可重复收割——与 bgHandles settled 语义同型） */
+/** 缓存回执表：taskId → 终态回执（幂等可重复收割——同一回执可被多次读走） */
 const chainReceipts = new Map<string, ChainReceipt>();
 
 /** 读取缓存回执（wait_chains 准入与后续任务的周期同步消费）；无缓存返回 undefined */
@@ -230,12 +231,12 @@ export function cacheReplayReceipts(receipts: CycleReplayReceipt[]): void {
   }
 }
 
-/** wait_chains 单次入参链数上限（防滥用——与 BG_HANDLE_LIMIT 对齐） */
+/** wait_chains 单次入参链数上限（防滥用） */
 export const WAIT_CHAINS_LIMIT = 8;
-/** 缓存回执保留上限（防长周期链回执无界累积——与 BG_SETTLED_CAP 同语义） */
+/** 缓存回执保留上限（防长周期链回执无界累积） */
 export const WAIT_RECEIPTS_CAP = 32;
 
-/** 缓存回执超限驱逐：按 Map 插入序删最旧（与 enforceSettledCap 同不变量维护方式） */
+/** 缓存回执超限驱逐：按 Map 插入序删最旧（唯一的不变量维护方式） */
 function enforceWaitReceiptsCap(): void {
   if (chainReceipts.size <= WAIT_RECEIPTS_CAP) return;
   const oldest = chainReceipts.keys().next();
@@ -356,7 +357,7 @@ export function handleCycleContextIpc(msg: unknown): void {
   applyCycleContext(m.sessionId, m.cycleNo, taskIds);
 }
 
-/** 测试用：清空周期语境会话表（用例隔离——与 __resetBgStateForTest 同批次调用）。
+/** 测试用：清空周期语境会话表（用例隔离）。
  * C1 Task 3 起一并清空 pendingReplies（注入解析的等待账本——残留跨用例会污染
  * 后续注入快照；清前逐条 clearTimeout，防 fake/real 切换后孤儿计时器触发 reject）。
  * C2 Task 1 起一并清空 wait_chains 支持状态（中断链册 + 缓存回执表）；
@@ -601,134 +602,6 @@ export function handleCycleGuardResponseIpc(msg: unknown): void {
   });
 }
 
-// === v2.8.0 Orchestration：bg 句柄表（异步 dispatch 族，spec §4.1） ===
-
-/** 后台 dispatch 句柄：dispatch_bg 派发后立即返回，句柄留在本表；handleTaskReply 单点翻转 done，dispatch_gather 幂等读取（T4 落地执行体） */
-export interface BgHandle {
-  slug: string;
-  status: 'in_flight' | 'done' | 'cancelled';
-  startedAt: number;
-  /**
-   * 子 agent 流 id（dispatch_bg 派发时存入）。dispatch_cancel 发 abort_dispatch
-   * 的定位键——routeAbortDispatch 以它匹配 runner 活跃流，缺字段即整包丢弃。
-   */
-  subStreamSessionId?: string;
-  /** settle 后填充（翻转 done 时写入；cancelled 态保持 undefined——迟到 body 被忽略） */
-  body?: string;
-  toolCallsUsed?: number;
-  completedAt?: number;
-  /**
-   * 子任务结局（F2 状态回链）：翻转 done 时按 reply.status 记录——completed /
-   * failed（needs_input 归 failed，与同步 pending 路径 reject 语义一致）。
-   * cancelled 态不设。BgHandle 无 failed 态（spec §4.1 三值枚举），失败事实靠本字段
-   * 传递——gather 回链 dispatch chip 终态时据此区分 ✅/❌，避免失败子任务被显示为完成。
-   */
-  outcome?: 'completed' | 'failed';
-  /**
-   * task_reply_ack 回执身份（spec 2026-10-13 §6.1）：dispatch_bg 派发时快照——
-   * 翻转 done 即回执主进程置 delivered。可选：仅测试种子 / 旧句柄缺省（缺省不发 ack）。
-   */
-  ackSessionId?: string;
-  ackAgentUserId?: string;
-}
-
-/** 同 PM 在途 bg 句柄上限（spec §4.2：在途数 ≥ 8 → 工具报错含清单；T4 executeDispatchBg 强制） */
-export const BG_HANDLE_LIMIT = 8;
-
-/**
- * settled（done/cancelled）句柄保留上限（审查 C2）。设计意图上句柄 settle 后
- * 保留在表内「可再 gather」（幂等收割）；但长会话反复 dispatch_bg 会让 settled
- * 句柄（含 body）无界累积、内存单调涨——超限时按 Map 插入序驱逐最旧 settled，
- * in-flight 永不驱逐（在途上限 BG_HANDLE_LIMIT=8 语义不变）。被驱逐的旧句柄
- * 再 gather / status → not_found（与 runtime 重启后句柄不跨重启的既有语义一致）。
- */
-export const BG_SETTLED_CAP = 32;
-
-/** bg 句柄表：taskId → 句柄。生产写入口是 T4 executeDispatchBg（注册 in_flight）与 dispatch_cancel（标 cancelled） */
-const bgHandles = new Map<string, BgHandle>();
-
-/** gather 等待者：taskId → 等待翻转的回调集合（spec §4.2 实现裁定——独立于 pendingReplies 键空间，taskId 语义已被 bgHandles 占有） */
-const gatherWaiters = new Map<string, Set<(h: BgHandle) => void>>();
-
-/** 查询某后台任务的句柄（dispatch_status / dispatch_gather / UI 消费；幂等读不删句柄——settled 超过 BG_SETTLED_CAP 被驱逐后返回 undefined） */
-export function getBgHandle(taskId: string): BgHandle | undefined {
-  return bgHandles.get(taskId);
-}
-
-/**
- * settled 句柄驱逐（审查 C2）：settled 数超 BG_SETTLED_CAP 时按 Map 插入序删
- * 最旧 settled。每次 settle 至多让超限 +1，故每次只删一个即可维持不变量；
- * in_flight 条目跳过（在途语义不受影响）。全部 settle 写入口（handleTaskReply
- * 翻 done / executeCancel 标 cancelled / 测试种子注入）统一调用。
- */
-function enforceSettledCap(): void {
-  let settledCount = 0;
-  for (const h of bgHandles.values()) {
-    if (h.status !== 'in_flight') settledCount++;
-  }
-  if (settledCount <= BG_SETTLED_CAP) return;
-  for (const [taskId, h] of bgHandles) {
-    if (h.status !== 'in_flight') {
-      bgHandles.delete(taskId);
-      return;
-    }
-  }
-}
-
-/** 列出全部 in_flight 后台句柄（T4 上限报错清单 + UI 消费） */
-export function listInFlightBg(): Array<{ taskId: string; slug: string; startedAt: number }> {
-  const out: Array<{ taskId: string; slug: string; startedAt: number }> = [];
-  for (const [taskId, h] of bgHandles) {
-    if (h.status === 'in_flight') out.push({ taskId, slug: h.slug, startedAt: h.startedAt });
-  }
-  return out;
-}
-
-/**
- * 注册 gather 等待者：句柄翻转 done 时被唤醒（收到更新后的句柄）。
- * 返回清理函数——gather 超时路径调用以移除 waiter（spec 状态表：句柄保留、waiter 清理）。
- * T4 dispatch_gather 消费；本模块内仅 handleTaskReply bg 分支唤醒。
- */
-export function addGatherWaiter(taskId: string, waiter: (h: BgHandle) => void): () => void {
-  let set = gatherWaiters.get(taskId);
-  if (!set) {
-    set = new Set();
-    gatherWaiters.set(taskId, set);
-  }
-  set.add(waiter);
-  return () => {
-    const s = gatherWaiters.get(taskId);
-    if (!s) return;
-    s.delete(waiter);
-    if (s.size === 0) gatherWaiters.delete(taskId);
-  };
-}
-
-/** 翻转后唤醒该 taskId 的全部 gather waiter（一次性排空——waiter 是 resolve 回调，唤醒即消费，重复 reply 不重复唤醒） */
-function wakeGatherWaiters(taskId: string, handle: BgHandle): void {
-  const waiters = gatherWaiters.get(taskId);
-  if (!waiters) return;
-  gatherWaiters.delete(taskId);
-  for (const w of waiters) w(handle);
-}
-
-// 测试缝（照 memory/index.ts __setMemoryProviderForTest 先例）：T4 executeDispatchBg
-// 落地前，测试经 seed 直接注入句柄驱动 handleTaskReply 的 bg 分支；生产代码不经此
-// 路径写表（正式写入口是 executeDispatchBg / dispatch_cancel）。
-
-/** 测试用：注入一个 bg 句柄（形态由调用方完全控制） */
-export function __seedBgHandleForTest(taskId: string, handle: BgHandle): void {
-  bgHandles.set(taskId, handle);
-  // 种子直接注入 settled 态也要维持上限不变量（与生产 settle 路径同一约束）
-  enforceSettledCap();
-}
-
-/** 测试用：清空句柄表 + waiter 表（用例隔离） */
-export function __resetBgStateForTest(): void {
-  bgHandles.clear();
-  gatherWaiters.clear();
-}
-
 /**
  * 会话边界判定（spec §4.7 会话语义的执行时修正，2026-09-07 主机报告）：
  * dispatch 快照是实例级（跨该实例所有 leader 会话的并集，spawn 时定型），
@@ -777,7 +650,7 @@ function assertSessionDispatchAllowed(
   }
 }
 
-/** dispatchOnce 选项：同步 executeDispatch / 异步 executeDispatchBg（T4）共用的派发参数 */
+/** dispatchOnce 选项：executeDispatch / executeFollowup 共用的派发参数 */
 interface DispatchOnceOpts {
   /** 子 agent 自身流 id（写入 dispatch 消息 sub_stream_session_id，P0-7） */
   subStreamSessionId?: string;
@@ -785,22 +658,21 @@ interface DispatchOnceOpts {
   pmStreamSessionId?: string;
   /** PM 当前执行的会话——dispatch/abort 内部事件发往它（P0-8） */
   executionSessionId?: string;
-  /** dev 行为日志标签（同步路径沿用 '→ dispatch' 零变化；bg 路径 '→ dispatch_bg'） */
+  /** dev 行为日志标签（同步派发 '→ dispatch'；追问 '→ dispatch_followup' 在调用方直接 trace） */
   traceLabel?: string;
   /** 泳道/看板短标题（P3 §6.2）——dispatch 工具 title? 实参，随 content 透传 */
   title?: string;
   /**
-   * 消息构建后、发送前的同步回调：注册各自等待态（同步注册 pendingReplies /
-   * bg 注册 bgHandles）——维持「先注册后发送」防竞态纪律，子 agent 极快回执
-   * 时 reply 不因注册迟到而丢失。
+   * 消息构建后、发送前的同步回调：注册等待态（pendingReplies）——维持
+   * 「先注册后发送」防竞态纪律，子 agent 极快回执时 reply 不因注册迟到而丢失。
    */
   onBuilt?: (taskId: string, sub: SubAgentRef) => void;
 }
 
 /**
  * 派发内部共用（T4 抽出）：定位子 agent → 会话边界校验 → 构建 dispatch 消息 →
- * （onBuilt 注册等待态）→ 经内部事件桥发出。同步 executeDispatch 与异步
- * executeDispatchBg 共用；返回 taskId（buildDispatchMessage 单点生成的链 ID）。
+ * （onBuilt 注册等待态）→ 经内部事件桥发出。返回 taskId（buildDispatchMessage
+ * 单点生成的链 ID）。
  */
 function dispatchOnce(
   subSlug: string,
@@ -1017,11 +889,11 @@ function targetUnresolvableMsg(taskId: string): string {
  * 校验三连（顺序即依赖序）：
  *   a. 链存在——messages 表 (task_id, session_id) 双键有行。executionSessionId
  *      缺失时无法安全定位链（所有权=会话边界），按链不存在处理。
- *   b. 同链无在途——pendingReplies / bgHandles(in_flight) 任一命中该 taskId
- *      即拒绝（spec §2.2 不变量 1：上轮 settle 后才可再 followup）。P1
- *      runtime 起追问自身注册 pendingReplies——在途判定由其存在性承载
- *      （v2.9 的 inFlightFollowups 独立在途集随之退役）。终态（done /
- *      cancelled）不阻塞。
+ *   b. 同链无在途——pendingReplies 命中该 taskId 即拒绝（spec §2.2 不变量 1：
+ *      上轮 settle 后才可再 followup）。P1 runtime 起追问自身注册
+ *      pendingReplies——在途判定由其存在性承载（v2.9 的 inFlightFollowups
+ *      独立在途集随之退役）；P4 清场删除了后台句柄的在途分支，在途来源只剩
+ *      同步等待。终态（done / cancelled）不阻塞。
  *   c. 会话边界——链首子消息 sender（子 agent 的 agentUserId）经
  *      workspace_agent_members 反查 assignment，在 config.subAgents 中匹配后
  *      走 assertSessionDispatchAllowed（既有单成员 / 跨会话 / 非 leader 拒绝）。
@@ -1074,11 +946,10 @@ export async function executeFollowup(
     .get(taskId, executionSessionId);
   if (!chainExists) throw new Error(chainNotFoundMsg(taskId));
 
-  // --- 校验 b：同链无在途轮次（追问自身注册 pendingReplies——存在性即在途） ---
-  if (
-    pendingReplies.has(taskId) ||
-    bgHandles.get(taskId)?.status === 'in_flight'
-  ) {
+  // --- 校验 b：同链无在途轮次（追问自身注册 pendingReplies——存在性即在途。
+  // P4 清场：后台句柄的在途分支随执行体族删除，本判定只剩同步等待这一条
+  // 在途来源） ---
+  if (pendingReplies.has(taskId)) {
     throw new Error(`任务链 ${taskId} 上一轮仍在进行中——等待它返回后再追问`);
   }
 
@@ -1201,10 +1072,10 @@ function armDispatchTimer(taskId: string): void {
 
 /**
  * task_reply_ack 消费回执（spec 2026-10-13 §6.1）：PM 内联消费（waitForTaskReply
- * resolve/reject 于回执到达 / gather waiter 被 wakeGatherWaiters 唤醒收割）后发往
- * 主进程，registry 据此置 delivered——杜绝 forcedExit 补投把已消费结果重投 PM。
- * 身份取该链注册时快照（与 dispatch / abort_dispatch 事件同源）；身份缺失
- * （测试种子 / 非派发来源句柄）不发——宁可漏 ack 回退既有补投语义，不伪造身份。
+ * 于回执到达 / wait_chains 缓存收割）后发往主进程，registry 据此置 delivered——
+ * 杜绝 forcedExit 补投把已消费结果重投 PM。身份取该链注册时快照（与 dispatch /
+ * abort_dispatch 事件同源）；身份缺失（回执重放 / 周期链集迟到回执）不发——
+ * 宁可漏 ack 回退既有补投语义，不伪造身份。
  */
 function sendTaskReplyAckForEntry(
   taskId: string,
@@ -1245,35 +1116,9 @@ export function handleTaskReply(content: Record<string, unknown>): void {
   }
   const pending = pendingReplies.get(reply.task_id);
   if (!pending) {
-    // v2.8.0 bg 分支（spec §4.2 单点收口）：pendingReplies miss → 查 bgHandles；
-    // 既有同步 dispatch 在上方命中分支原样返回，零改动
-    const bg = bgHandles.get(reply.task_id);
-    if (bg) {
-      if (bg.status === 'in_flight') {
-        if (reply.status === 'in_progress') {
-          // 进度通知：不 settle——与 pendingReplies 的 in_progress 语义一致（保持等待，gather waiter 不唤醒）
-          return;
-        }
-        // 终态 reply（completed / failed / needs_input）→ 翻转 done + 结果缓存。
-        // BgHandle 无 failed 态（spec §4.1 枚举三值）：失败 body 原样保留，gather 收割后由 LLM 自行判读；
-        // 结局记入 outcome（F2 状态回链——gather 据此回链 chip 终态 completed/failed）
-        bg.status = 'done';
-        bg.body = reply.body;
-        bg.toolCallsUsed = reply.tool_calls_used ?? 0;
-        bg.completedAt = Date.now();
-        bg.outcome = reply.status === 'completed' ? 'completed' : 'failed';
-        wakeGatherWaiters(reply.task_id, bg);
-        // settled 超限驱逐（审查 C2）——唤醒后再驱逐：waiter 已拿到句柄快照/引用
-        enforceSettledCap();
-        // spec §6.1：gather 收割消费确认——waiter 唤醒即 PM 可收割，等同已投递
-        sendTaskReplyAckForEntry(reply.task_id, bg.ackSessionId, bg.ackAgentUserId);
-      }
-      // 非 in_flight（cancelled / done）→ cancel 后或已收割后的迟到 reply：保留既有终态、忽略 body（幂等）
-      return;
-    }
     if (reply.status !== 'in_progress') {
-      // C2 Task 1：注入中断链的迟到终态回执 → 子进程侧缓存（bgHandles 语义
-      // 参照）——决策轮期间链已 settle 但无等待者在册（注入消费掉了注册），
+      // C2 Task 1：注入中断链的迟到终态回执 → 子进程侧缓存（等待返回同款
+      // 语义）——决策轮期间链已 settle 但无等待者在册（注入消费掉了注册），
       // 回执不丢弃：wait_chains 恢复等待时立即返回。缓存不主动 ack——若队长
       // 始终未恢复等待，主进程空闲补投（B4(ii)）兜底送达，结果不丢。
       const interrupted = interruptedChains.get(reply.task_id);
@@ -1404,238 +1249,6 @@ export function handleTaskReplyIpc(msg: unknown): void {
   });
 }
 
-// === v2.8.0 T4：异步族执行体（dispatch_bg / gather / status / cancel，spec §4.2） ===
-
-/**
- * 异步后台派发（dispatch_bg:<slug>）：与 executeDispatch 共用 dispatchOnce 派发链路
- * （会话边界门 + buildDispatchMessage + sendDispatchEvent），差异仅在等待态——
- * 不注册 pendingReplies，改注册 bgHandles（in_flight），立即返回 { taskId }。
- * taskId 即句柄（不另造 ID 空间）；reply 经 handleTaskReply 单点收口的 bg 分支翻转。
- */
-export async function executeDispatchBg(
-  subSlug: string,
-  task: string,
-  config: RuntimeConfig,
-  subStreamSessionId?: string,
-  pmStreamSessionId?: string,
-  executionSessionId?: string,
-  /** 泳道/看板短标题（P3 §6.2）——dispatch_bg 工具 title? 实参透传 */
-  title?: string,
-): Promise<{ taskId: string }> {
-  // 在途上限（spec §4.2）：≥ BG_HANDLE_LIMIT → 报错含在途清单，教 LLM 先 gather/cancel
-  const inFlight = listInFlightBg();
-  if (inFlight.length >= BG_HANDLE_LIMIT) {
-    const listing = inFlight.map((x) => `${x.taskId}(${x.slug})`).join('、');
-    throw new Error(`在途后台任务已达上限（${BG_HANDLE_LIMIT}）：${listing}——请先 gather 或 cancel`);
-  }
-  const { taskId } = dispatchOnce(subSlug, task, config, {
-    subStreamSessionId,
-    pmStreamSessionId,
-    executionSessionId,
-    traceLabel: '→ dispatch_bg',
-    ...(title !== undefined ? { title } : {}),
-    onBuilt: (tid) => {
-      // 先注册句柄，再发送——与同步路径 pendingReplies 同防竞态纪律
-      bgHandles.set(tid, {
-        slug: subSlug,
-        status: 'in_flight',
-        startedAt: Date.now(),
-        subStreamSessionId,
-        ackSessionId: executionSessionId ?? '',
-        ackAgentUserId: config.agentUserId,
-      });
-    },
-  });
-  return { taskId };
-}
-
-/** gather 单条收割结果（快照副本——不持句柄引用，T3 review Minor 纪律） */
-export interface GatherDoneEntry {
-  taskId: string;
-  status: string;
-  /** 子任务结局（F2 回链）：done 句柄才有；cancelled 缺省——回链方据此映射 chip 终态 */
-  outcome?: 'completed' | 'failed';
-  body?: string;
-  toolCallsUsed?: number;
-}
-
-/** executeGather 返回形状：done 已收割 / pending 仍在途 / notes 不存在句柄说明 */
-export interface GatherResult {
-  done: GatherDoneEntry[];
-  pending: string[];
-  notes: string[];
-}
-
-/** gather 超时钳制边界（spec §5）：下限 1s / 上限 10min */
-const GATHER_TIMEOUT_MIN_MS = 1_000;
-const GATHER_TIMEOUT_MAX_MS = 600_000;
-/** gather 超时缺省 2min */
-const GATHER_TIMEOUT_DEFAULT_MS = 120_000;
-
-function clampGatherTimeoutMs(timeoutMs: number | undefined): number {
-  if (timeoutMs === undefined || !Number.isFinite(timeoutMs)) return GATHER_TIMEOUT_DEFAULT_MS;
-  return Math.min(GATHER_TIMEOUT_MAX_MS, Math.max(GATHER_TIMEOUT_MIN_MS, Math.round(timeoutMs)));
-}
-
-/** 从句柄复制快照构造 done 条目（cancelled 恒无 body——spec §4.2） */
-function snapshotDoneEntry(taskId: string, h: BgHandle): GatherDoneEntry {
-  if (h.status === 'cancelled') return { taskId, status: 'cancelled' };
-  return {
-    taskId,
-    status: h.status,
-    ...(h.outcome !== undefined ? { outcome: h.outcome } : {}),
-    ...(h.body !== undefined ? { body: h.body } : {}),
-    ...(h.toolCallsUsed !== undefined ? { toolCallsUsed: h.toolCallsUsed } : {}),
-  };
-}
-
-/**
- * 收割后台句柄（dispatch_gather）：
- * - 终态句柄（done / cancelled）立即收集；not_found 句柄进 notes 不整体失败
- * - in_flight 句柄注册 gatherWaiter，翻转（reply / cancel）即唤醒
- * - mode='all' 全部 settle 或超时；mode='any' 首个 settle 即返回
- * - 超时是正常返回（done + pending），句柄保留可再 gather——不删句柄（幂等）
- * - signal 被 abort 时立即以 AbortError reject（中断是错误不是收割结果，
- *   不返回 done/pending），waiter / timer 同步清理——与 v1.5.1 dispatch 的
- *   waitForTaskReply signal 语义对齐（终审 I1）
- */
-export async function executeGather(
-  handles: string[],
-  mode: 'all' | 'any',
-  timeoutMs?: number,
-  signal?: AbortSignal,
-): Promise<GatherResult> {
-  const clampedMs = clampGatherTimeoutMs(timeoutMs);
-  const done: GatherDoneEntry[] = [];
-  const notes: string[] = [];
-
-  // 同步首扫（与下方 waiter 注册同批同步执行——无窗口让 reply 插队）：
-  // 输入去重保序；终态立即收（快照复制）；not_found 进 notes
-  // C4：读路径统一经 getBgHandle——与导出注释言实相符
-  const seen = new Set<string>();
-  const inFlightIds: string[] = [];
-  for (const id of handles) {
-    if (seen.has(id)) continue;
-    seen.add(id);
-    const h = getBgHandle(id);
-    if (!h) {
-      notes.push(`句柄 ${id} 不存在（未派发或 runtime 已重启）`);
-      continue;
-    }
-    if (h.status === 'in_flight') {
-      inFlightIds.push(id);
-      continue;
-    }
-    done.push(snapshotDoneEntry(id, h));
-  }
-
-  // 无需等待：all=已全部收割；any=已有 settle（或无在途）——立即返回不挂计时器
-  if (inFlightIds.length === 0 || (mode === 'any' && done.length > 0)) {
-    return { done, pending: mode === 'any' && done.length > 0 ? [...inFlightIds] : [], notes };
-  }
-
-  return await new Promise<GatherResult>((resolve, reject) => {
-    let finished = false;
-    let settledCount = 0;
-    const cleanups: Array<() => void> = [];
-    // 计时器先于 teardown 声明（teardown 需引用它清理）；回调闭包内才解引用
-    // finish——计时器最早 1s 后触发，届时 finish 必已初始化（waiter 注册同步完成）
-    const timer = setTimeout((): void => finish(), clampedMs);
-    const teardown = (): void => {
-      clearTimeout(timer);
-      for (const c of cleanups) c();
-    };
-    // 中断立即 reject（err.name = 'AbortError'——照 executeDispatch 的 onAbort
-    // reject 形态，waitForTaskReply / executeFollowup 同款）；不返回 done/pending——收割结果无意义
-    const onAbort = (): void => {
-      if (finished) return;
-      finished = true;
-      teardown();
-      const err = new Error('dispatch_gather 被中断');
-      err.name = 'AbortError';
-      reject(err);
-    };
-    const finish = (): void => {
-      if (finished) return;
-      finished = true;
-      teardown();
-      // settle 路径移除 abort 监听（signal 存活整个回合，避免泄漏闭包引用）
-      signal?.removeEventListener('abort', onAbort);
-      // 仍在途的句柄进 pending（超时非错误——句柄保留可再 gather）
-      const pending: string[] = [];
-      for (const id of inFlightIds) {
-        const h = getBgHandle(id);
-        if (h && h.status === 'in_flight') pending.push(id);
-      }
-      resolve({ done, pending, notes });
-    };
-    for (const id of inFlightIds) {
-      cleanups.push(
-        addGatherWaiter(id, (h) => {
-          if (finished) return;
-          done.push(snapshotDoneEntry(id, h));
-          settledCount++;
-          if (mode === 'any' || settledCount >= inFlightIds.length) finish();
-        }),
-      );
-    }
-    if (signal) {
-      if (signal.aborted) onAbort();
-      else signal.addEventListener('abort', onAbort, { once: true });
-    }
-  });
-}
-
-/** executeStatus 返回形状 */
-export interface BgStatusResult {
-  status: string;
-  body?: string;
-  toolCallsUsed?: number;
-  elapsedMs?: number;
-}
-
-/** 查询单个后台句柄状态（dispatch_status）：not_found → 恰好 { status: 'not_found' } */
-export function executeStatus(handle: string): BgStatusResult {
-  // C4：读路径统一经 getBgHandle（幂等读不删句柄）——与导出注释言实相符
-  const h = getBgHandle(handle);
-  if (!h) return { status: 'not_found' };
-  if (h.status === 'in_flight') {
-    return { status: 'in_flight', elapsedMs: Date.now() - h.startedAt };
-  }
-  return {
-    status: h.status,
-    elapsedMs: (h.completedAt ?? h.startedAt) - h.startedAt,
-    ...(h.body !== undefined ? { body: h.body } : {}),
-    ...(h.toolCallsUsed !== undefined ? { toolCallsUsed: h.toolCallsUsed } : {}),
-  };
-}
-
-/**
- * 取消在途后台句柄（dispatch_cancel，幂等）：
- * - in_flight → 发 abort_dispatch（既有 routeAbortDispatch 链路，发送形态参照
- *   executeDispatch onAbort——subStreamSessionId 创建句柄时已存）+ 标 cancelled
- *   + 唤醒该句柄的 gather waiter（cancel 即 settle，all 模式不拖到超时）
- * - 已终态（done / cancelled）→ 幂等返回当前状态，不发事件
- * - not_found → { status: 'not_found' }（同 status 语义）
- */
-export function executeCancel(
-  handle: string,
-  config: RuntimeConfig,
-  executionSessionId?: string,
-): { status: string } {
-  const h = bgHandles.get(handle);
-  if (!h) return { status: 'not_found' };
-  if (h.status !== 'in_flight') return { status: h.status };
-  const abortEvt = buildAbortDispatchMessage({ taskId: handle, subStreamSessionId: h.subStreamSessionId });
-  sendAbortDispatchEvent(executionSessionId ?? '', config.agentUserId, abortEvt.content);
-  h.status = 'cancelled';
-  h.completedAt = Date.now();
-  wakeGatherWaiters(handle, h);
-  // settled 超限驱逐（审查 C2）——cancel 即 settle，与 handleTaskReply 翻 done 同一不变量
-  enforceSettledCap();
-  return { status: 'cancelled' };
-}
-
 // === C2 Task 1：wait_chains 恢复等待执行体（C1 终审 Important-1，spec §5.3） ===
 
 /**
@@ -1666,9 +1279,8 @@ export interface WaitChainsResult {
  *      唤醒——B4(ii) 回合内替代）。已出结果的链（含裁决等待中的链——以
  *      needs_input 回执缓存在册）在这里立即返回，队长不空等。
  *   2. 不在本会话当前周期链集（cycleGuardScope 快照；含无周期语境的空集）
- *      → note 拒绝不整体失败（gather not_found 先例）。interruptedChains 册
- *      不再是准入条件（只保留作迟到回执入缓存的身份来源）；bgHandles 分支
- *      已随 dispatch_bg 语义退出本执行体。
+ *      → note 拒绝不整体失败（不存在的链不整体失败，先例同已删的 gather）。
+ *      interruptedChains 册不再是准入条件（只保留作迟到回执入缓存的身份来源）。
  *   3. pendingReplies 已持有（同轮并行 dispatch 在等）→ 不重复注册，note 说明
  *   4. 其余（集内在途链）→ 复用 waitForTaskReply 注册等待。集内即周期语境
  *      在场——等待不武装 stage 超时；pmStream 在册，后续注入 / 周期中止
@@ -1681,7 +1293,7 @@ export interface WaitChainsResult {
  * 验收指引（§6.5——与 §6.2 系统附注同文：队长通常在写终文前完成验收，而非
  * 等回合末守卫拦截）。超时的 reject 转为 done 条目（status=failed，正文为
  * 超时文案）——并行段 allSettled 兼容，失败可见不被吞；PM abort 原样 reject
- * （回合中断不是收割结果——与 executeGather 的 abort 纪律一致）。
+ * （回合中断不是收割结果——与 executeDispatch 的 abort 纪律一致）。
  */
 export async function executeWaitChains(
   taskIds: string[],
@@ -1694,7 +1306,7 @@ export async function executeWaitChains(
   if (taskIds.length > WAIT_CHAINS_LIMIT) {
     throw new Error(`等待链数已达上限（${WAIT_CHAINS_LIMIT}）——请分批恢复等待`);
   }
-  // 入参去重保序（同 executeGather 首扫纪律）；收割条目按 taskId 归集、输出按
+  // 入参去重保序；收割条目按 taskId 归集、输出按
   // 入参顺序回放（即时缓存与注册等待完成时序不同步——顺序对队长可预期）
   const uniqueIds = taskIds.filter((id, i) => taskIds.indexOf(id) === i);
   const entryById = new Map<string, WaitChainEntry>();

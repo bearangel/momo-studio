@@ -2,8 +2,8 @@
 //
 // v2.9 事件驱动 dispatch（spec 2026-09-24）：主进程跨轮 dispatch 链真相源。
 //
-// 背景：runtime 子进程每轮 task-end 即退出——PM 子进程内的 pendingReplies /
-// bgHandles 状态不跨轮存活。PM 回合结束后子 agent 的迟到回执在
+// 背景：runtime 子进程每轮 task-end 即退出——PM 子进程内的 pendingReplies
+// 状态不跨轮存活。PM 回合结束后子 agent 的迟到回执在
 // RouterService.notifyTaskReply 侧因无活跃子进程被静默丢弃；PM 对子 agent
 // 是否仍在运行零感知（followup 盲等 9 分钟的根因）。
 //
@@ -80,7 +80,7 @@ export const HEARTBEAT_DEAD_THRESHOLD_MS = 3 * HEARTBEAT_INTERVAL_MS;
 /**
  * settled（done/cancelled）链保留上限——防长会话链句柄（含 body）无界累积、
  * 内存单调涨。超限按 Map 插入序驱逐最旧 settled；in_flight 永不驱逐。
- * 与 dispatch-wait BG_SETTLED_CAP 同语义（跨轮侧容量更大：链含注入语义）。
+ * 子进程侧无对应表（P4 清场已删 bg 句柄表）；本容量跨轮侧更大：链含注入语义。
  */
 export const CHAIN_SETTLED_CAP = 64;
 
@@ -347,7 +347,7 @@ export class DispatchRegistry {
   /**
    * PM 空闲快照（AgentRunner 活跃归零回调消费）：该 PM 全部在途链置 awaitWake——
    * 此后翻转的终态需要自动投递（PM 已结束回合，子进程侧状态随之消失）。
-   * PM 仍在回合内翻转的链不经此路径（子进程 bgHandles 已收割，正常流）。
+   * PM 仍在回合内翻转的链不经此路径（子进程内等待已收割并发 ack，正常流）。
    *
    * B4(i)（质量 review 2026-09-24）：deliverSettledUndelivered = 回合被强制截断
    * （预算耗尽/中断/错误/崩溃）——PM 没有公平机会 gather，已翻转未投递的链

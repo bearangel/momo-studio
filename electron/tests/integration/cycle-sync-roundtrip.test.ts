@@ -561,7 +561,6 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     setupDb();
     __resetDispatchRegistryForTest();
     __clearLaneForTest();
-    dispatchWaitMod.__resetBgStateForTest();
     dispatchWaitMod.__resetCycleStateForTest?.();
     // stream-relay 落库链单例复位（orchestration-e2e 同款）：上一用例的
     // pending 事件 / ssi→messageId 缓存不跨用例（每用例全新库）
@@ -625,7 +624,6 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     __resetMemoryProviderForTest();
     __resetDispatchRegistryForTest();
     __clearLaneForTest();
-    dispatchWaitMod.__resetBgStateForTest();
     dispatchWaitMod.__resetCycleStateForTest?.();
     // 销毁 stream-relay 落库链单例（含 flush 定时器）——防真实定时器在
     // closeDb 之后触发批量落库报错

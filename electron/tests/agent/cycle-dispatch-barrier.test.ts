@@ -48,7 +48,6 @@ import {
   handleTaskReply,
   handleCycleContextIpc,
   replyToToolResult,
-  __resetBgStateForTest,
   __resetCycleStateForTest,
 } from '../../src/main/agent/dispatch-wait';
 
@@ -175,7 +174,6 @@ beforeEach(() => {
   addSessionMember(sess.id, 'inst-sub3', false);
   sessChatId = sess.id;
 
-  __resetBgStateForTest();
   __resetCycleStateForTest();
   __resetDispatchRegistryForTest();
   sentEvents.length = 0;
@@ -184,7 +182,6 @@ beforeEach(() => {
 
 afterEach(() => {
   process.send = originalSend;
-  __resetBgStateForTest();
   __resetCycleStateForTest();
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });

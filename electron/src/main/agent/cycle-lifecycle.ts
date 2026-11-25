@@ -337,8 +337,8 @@ export function registeredCycleChainIds(sessionId: string, cycleNo: number): str
  *     进集会让 wait_chains 把丢失链当集内链注册等待，而 cycleCtx 在场不武装
  *     stage 超时、回执生产者已不存在——等待无解除路径（评审 Important-1）。
  *     收敛后 wait_chains 对丢失链走集外分支立即 note 拒绝，非阻塞语义
- *     恢复（与 BgHandle 驱逐的 not_found 在「调用方立即拿到不存在信号」
- *     这一可见性维度同向）。守卫并非不受影响：主进程守卫以锚点为权威
+ *     恢复（与「不存在即立即拿到 not_found」这一可见性维度同向）。
+ *     守卫并非不受影响：主进程守卫以锚点为权威
  *     （listUndecidedCycleChains 读锚点 + 任务行），锚点链集仍有在册链时
  *     丢失链被引导 accept / reject 路径（任务工具可独立操作，无需回执）；
  *     但全丢失边界（锚点链集非空而 registry 全无记录）下本快照为空集，

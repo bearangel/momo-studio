@@ -8,10 +8,10 @@
 //      a. 链存在——messages 表 (task_id, session_id) 双键有行；无行（含会话
 //         不匹配 / executionSessionId 缺失）→ 统一文案「仅可追问自己此前
 //         dispatch 的任务」（不区分不存在/非自己以省探测——所有权=会话边界）
-//      b. 同链无在途——pendingReplies / bgHandles(in_flight) 任一命中该
-//         taskId → 「上一轮仍在进行中——等待它返回后再追问」拒绝。追问自身
-//         注册 pendingReplies——在途判定由其存在性承载（v2.9 的
-//         inFlightFollowups 独立在途集已退役）
+//      b. 同链无在途——pendingReplies 命中该 taskId → 「上一轮仍在进行中——
+//         等待它返回后再追问」拒绝。追问自身注册 pendingReplies——在途判定
+//         由其存在性承载（v2.9 的 inFlightFollowups 独立在途集已退役；
+//         P4 清场起后台句柄的在途分支已随执行体族删除）
 //      c. 会话边界——链首子消息 sender（agentUserId）反查 assignment →
 //         assertSessionDispatchAllowed 既有跨会话/单成员拒绝
 //   2. 阻塞路径：回复到达前 Promise 不 settle；重派同链前清除旧缓存回执
@@ -35,7 +35,7 @@
 // runMigrations）；链首轮行经 stream-relay 生产落库链（start 带 taskId →
 // text → end → flush，同 dispatch-chain-tagging.test.ts 模式）；mock 只落在
 // process.send 进程边界 + electron BrowserWindow（stream-relay 推送降级）；
-// pendingReplies / 句柄表 / handleTaskReply / 重建器全部走真实实现。
+// pendingReplies / handleTaskReply / 重建器全部走真实实现。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -62,8 +62,6 @@ import {
   getCachedReceipt,
   resolveCycleInject,
   __pendingWaitCountForTest,
-  __seedBgHandleForTest,
-  __resetBgStateForTest,
   __resetCycleStateForTest,
   type WaitChainsResult,
 } from '../../src/main/agent/dispatch-wait';
@@ -82,7 +80,7 @@ import { INTERNAL_EVENT_MSG, type InternalEventMsg } from '../../src/main/agent/
 import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
 import type { LLMMessage } from '../../src/main/agent/llm-provider';
 
-// === DB / 进程边界夹具（dispatch-bg.test.ts 同款） ===
+// === DB / 进程边界夹具（orchestration-e2e.test.ts 同款） ===
 
 const tmpRoot = path.join(
   os.tmpdir(),
@@ -229,7 +227,6 @@ beforeEach(() => {
   addSessionMember(sess.id, 'inst-other', false);
   sessChatId = sess.id;
 
-  __resetBgStateForTest();
   __resetCycleStateForTest();
   __resetEventBufferForTest();
   __resetDispatchRegistryForTest();
@@ -246,7 +243,6 @@ afterEach(() => {
   // 阻塞化后追问的等待注册进 pendingReplies——清表含逐条 clearTimeout
   //（防未 settle 用例的渐进超时计时器悬挂跨用例）
   __resetCycleStateForTest();
-  __resetBgStateForTest();
   __resetEventBufferForTest();
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -471,22 +467,6 @@ describe('executeFollowup 校验三连', () => {
     const pending2 = executeFollowup(CHAIN, '第二问', cfg, sessChatId, 'ss-pm-h2', 'ss-rh2');
     handleTaskReply({ task_id: CHAIN, status: 'completed', body: '答二', tool_calls_used: 1 });
     await expect(pending2).resolves.toContain('答二');
-  });
-
-  it('同链 bgHandles in_flight → 拒绝；done 句柄不阻塞（bg 链追问合法）', async () => {
-    const CHAIN = 'T-chain-bg';
-    seedFirstRound(CHAIN);
-    __seedBgHandleForTest(CHAIN, { slug: 'ui', status: 'in_flight', startedAt: 1 });
-    await expect(executeFollowup(CHAIN, '追问', makeConfig(), sessChatId)).rejects.toThrow(
-      '上一轮仍在进行中',
-    );
-
-    // done（已收割终态）= 上轮已 settle → 放行（追问注册等待，阻塞到回复返回）
-    __seedBgHandleForTest(CHAIN, { slug: 'ui', status: 'done', startedAt: 1, body: 'bg 结果', toolCallsUsed: 0, completedAt: 2 });
-    const pending = executeFollowup(CHAIN, '追问 bg 链', makeConfig(), sessChatId);
-    expect(dispatchContents()).toHaveLength(1);
-    handleTaskReply({ task_id: CHAIN, status: 'completed', body: 'bg 链回复', tool_calls_used: 0 });
-    await expect(pending).resolves.toContain('bg 链回复');
   });
 
   it('链内只有追问行（system，无子 agent 行）→ 无法定位目标 agent 拒绝', async () => {

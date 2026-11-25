@@ -77,7 +77,6 @@ import {
   handleCycleClosedIpc,
   sessionCycleCtx,
   resolveCycleEnded,
-  __resetBgStateForTest,
   __resetCycleStateForTest,
 } from '../../src/main/agent/dispatch-wait';
 import { insertCycleAnchor, hasOpenCycle, cycleTaskIds } from '../../src/main/agent/cycle-state';
@@ -201,7 +200,6 @@ beforeEach(() => {
   addSessionMember(sess.id, 'inst-sub2', false);
   sessChatId = sess.id;
 
-  __resetBgStateForTest();
   __resetCycleStateForTest();
   __resetDispatchRegistryForTest();
   __resetCycleTimersForTest();
@@ -212,7 +210,6 @@ beforeEach(() => {
 
 afterEach(() => {
   process.send = originalSend;
-  __resetBgStateForTest();
   __resetCycleStateForTest();
   __resetDispatchRegistryForTest();
   __resetCycleTimersForTest();

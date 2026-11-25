@@ -621,7 +621,6 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     setupDb();
     __resetDispatchRegistryForTest();
     __clearLaneForTest();
-    dispatchWaitMod.__resetBgStateForTest();
     dispatchWaitMod.__resetCycleStateForTest();
     __resetCycleGuardForTest();
     __resetCycleInjectForTest();
@@ -673,7 +672,6 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     __resetMemoryProviderForTest();
     __resetDispatchRegistryForTest();
     __clearLaneForTest();
-    dispatchWaitMod.__resetBgStateForTest();
     dispatchWaitMod.__resetCycleStateForTest();
     __resetCycleGuardForTest();
     __resetCycleInjectForTest();

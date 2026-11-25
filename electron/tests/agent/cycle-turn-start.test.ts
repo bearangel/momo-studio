@@ -57,7 +57,6 @@ import {
   executeWaitChains,
   WAIT_RECEIPTS_CAP,
   __resetCycleStateForTest,
-  __resetBgStateForTest,
   __pendingWaitCountForTest,
 } from '../../src/main/agent/dispatch-wait';
 import type { CycleReplayReceipt, CycleTurnContext } from '../../src/main/agent/dispatch';
@@ -126,14 +125,12 @@ beforeEach(() => {
   addSessionMember(sess.id, 'inst-sub1', false);
   sessChatId = sess.id;
 
-  __resetBgStateForTest();
   __resetCycleStateForTest();
   __resetDispatchRegistryForTest();
   __clearLaneForTest();
 });
 
 afterEach(() => {
-  __resetBgStateForTest();
   __resetCycleStateForTest();
   __resetDispatchRegistryForTest();
   __clearLaneForTest();

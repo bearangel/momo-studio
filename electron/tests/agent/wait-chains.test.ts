@@ -10,12 +10,12 @@
 //      回注；RouterService 级：消费 ack → registry delivered → 空闲零补投
 //      零 system 唤醒行——C1-I1 验收句）
 //   ② 已 settle 链立即返回缓存回执（注入中断后链在决策轮期间 settle →
-//      迟到终态回执子进程侧缓存——bgHandles 语义参照）
+//      迟到终态回执子进程侧缓存）
 //   ③ 混合态（1 settle + 2 在途）部分即时部分等待；周期语境等待无 stage
 //      超时（远超 9min 仍挂起——①的伴生锁）
 //   ④ 无周期语境 = 集外拒绝（会话不在周期表 → 一切链集外，note 不整体
 //      失败、不注册等待）；被中断链不再是准入条件（只作迟到回执入缓存的
-//      身份来源）；bg 句柄分支已删（dispatch_bg 语义退出 wait_chains）
+//      身份来源）；P4 清场后本执行体已无后台句柄分支
 //
 // P1 Task 7（设计 2026-11-24 §6.5）：准入从「本流被中断的链」扩为「本会话
 // 当前周期的链集」——集外 / 已返回过的链 / 裁决等待中的链三种都必须立即
@@ -57,7 +57,6 @@ import {
   resolveCycleInject,
   applyCycleContext,
   cacheReplayReceipts,
-  __resetBgStateForTest,
   __resetCycleStateForTest,
   __pendingWaitCountForTest,
   type WaitChainsResult,
@@ -179,7 +178,6 @@ beforeEach(() => {
   addSessionMember(sess.id, 'inst-sub2', false);
   sessChatId = sess.id;
 
-  __resetBgStateForTest();
   __resetCycleStateForTest();
   __resetDispatchRegistryForTest();
   sentEvents.length = 0;
@@ -188,7 +186,6 @@ beforeEach(() => {
 
 afterEach(() => {
   process.send = originalSend;
-  __resetBgStateForTest();
   __resetCycleStateForTest();
   __resetDispatchRegistryForTest();
   closeDb();

@@ -11,7 +11,7 @@
 //
 // 驱动方式（momo-test-rules 保真度——mock 只收窄到进程/LLM 边界）：
 //   - PM 角色 = 本测试进程内真实 runChatLoop（dispatch-parallel.test.ts 模式）：
-//     真实 executeDispatch / executeDispatchBg / waitForTaskReply（dispatch-wait 全真实）
+//     真实 executeDispatch / waitForTaskReply（dispatch-wait 全真实）
 //   - 真实内部事件桥：process.send → handleChildMessage → RouterService.routeEvent →
 //     routeDispatch / routeAbortDispatch（真）→ AgentRunner（真）→ mock 子进程壳
 //   - mock 子进程壳 capture-only：记录 task-config 与 {type:'abort'} 下发——abort 下发
@@ -38,10 +38,9 @@
 // 生产全链：主进程级联断子链 + IPC 尾段停 PM 本流）。P2 停止切片（2026-11-25）
 // 起 abortTurn 入口退役，级联驱动统一改 stopAll 急停（cancelBySession 族 +
 // runner 流中止，spec 2026-11-24 §8）。
-// 场景 2 机制用例同步改写：T0 时代的「零级联」断言翻转为「级联到达 + cancelled」
+// P4 清场（2026-11-25）：dispatch_bg 执行体族整体删除——原场景 2「bg 链 stopAll
+// 级联」随之退役，本文件保留场景 1（同步链级联）与下方 B3 单测继续锁定级联语义
 //（历史病理机制对照表保留在 findings §4.3）。
-// 2026-11-24：dispatch_bg 已从队长工具面撤下（设计 §6.1）——场景 2 的 bg 链改直驱
-// dispatch-wait 里存留的 executeDispatchBg 执行体（dispatch-wait 仍全真实）。
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
@@ -70,11 +69,7 @@ import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
 import type { StreamDelta } from '../../src/main/agent/llm-provider';
 import type { StreamChunk } from '../../src/main/agent/stream-chunk';
 import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
-import {
-  __resetBgStateForTest,
-  executeDispatchBg,
-  handleTaskReply,
-} from '../../src/main/agent/dispatch-wait';
+import { handleTaskReply } from '../../src/main/agent/dispatch-wait';
 import {
   dispatchRegistry,
   __resetDispatchRegistryForTest,
@@ -310,7 +305,6 @@ beforeEach(() => {
   sessChatId = sess.id;
 
   // ── 真实路由链：bridge → RouterService → AgentRunner → mock 子进程壳 ──
-  __resetBgStateForTest();
   __resetDispatchRegistryForTest();
   __clearLaneForTest();
   __setMemoryProviderForTest(stubMemoryProvider);
@@ -348,7 +342,6 @@ afterEach(async () => {
   for (const cfg of capturedConfigs) {
     if (cfg.taskId) handleTaskReply({ task_id: cfg.taskId, status: 'failed', body: '测试清理' });
   }
-  __resetBgStateForTest();
   __resetMemoryProviderForTest();
   // 等清理注入驱动的仍在途 PM chat loop 落幕（用例中适数抛错时 loopDone 未 await）——
   // 否则 straggler 在 closeDb 后懒重开 DB，下一用例 beforeEach 撞 UNIQUE workspaces.id
@@ -416,108 +409,6 @@ describe('T0 场景 1：同步 dispatch——中止 PM 后级联到达子 runner
 
     // ── 链注册表：cancelled（迟到回执不唤醒 PM 的挡板）──
     expect(dispatchRegistry.get(chainId)?.status).toBe('cancelled');
-  }, 10_000);
-});
-
-// ══════════════════════════════════════════════════════════════════════════
-// 场景 2（H3 裁决·红点复现）：bg 链——PM 中止后零级联
-//（spring-mcp 病理实验室版：researcher 22 分钟无视中断）
-//
-// 2026-11-24 起后台派发族已从队长工具面撤下（设计 §6.1）；本场景改直驱
-// dispatch-wait.ts 里存留的 executeDispatchBg 执行体（执行体族由后续清理任务
-// 整体移除，届时本场景随之退役）。级联语义（registry + spawn + stopAll 急停
-// 广播）与工具面无关，仍是真实生产路径。
-// ══════════════════════════════════════════════════════════════════════════
-
-describe('场景 2（H3 病理 · B3 已修复）：bg 链——stopAll 急停级联全覆盖', () => {
-  it('机制（B3 改写）：stopAll 后 bg 与同步双链子流 abort 均到达 + 双链 cancelled（T0「零级联」病理已翻转）', async () => {
-    // PM 首轮：同步 dispatch（阻塞等待）——bg 链由存留执行体直驱 spawn（PM
-    // 不被其阻塞），两条链同时在途，恰为 spring-mcp 会话形态（bg 链 + PM 在
-    // 另一任务中被停）
-    mockProviderMultiRound([
-      [
-        {
-          type: 'tool_use',
-          toolCall: { id: 'c-sync', name: 'dispatch:researcher', arguments: { task: '前台调研 Z' } },
-        },
-        { type: 'done', finishReason: 'tool_use' },
-      ],
-    ]);
-    const pmSsi = 'ss-pm-bg';
-    const loopDone = runChatLoop(sessChatId, '双线调研', makeConfig(), makeContext(pmSsi));
-
-    // 同步链闭合 + PM 真实流 id（bg 链的 pm_stream_session_id 用它——级联按它命中）
-    await waitForCapture(1);
-    const realPmSsi = pmStreamIdFromStartChunk();
-
-    // bg 派发（fire-and-forget：立即返回句柄，不阻塞 PM）+ 同步派发均闭合
-    await executeDispatchBg('researcher', '后台调研 Y', makeConfig(), 'ss-bg-mech', realPmSsi, sessChatId);
-    await waitForCapture(2);
-    const byBody = new Map(capturedConfigs.map((c) => [c.body, c]));
-    const bgCfg = byBody.get('后台调研 Y')!;
-    const syncCfg = byBody.get('前台调研 Z')!;
-    const bgChain = bgCfg.taskId;
-    const syncChain = syncCfg.taskId;
-    if (typeof bgChain !== 'string' || typeof syncChain !== 'string') {
-      throw new Error('TaskConfig 缺 taskId——派发链未闭合');
-    }
-
-    // 生产停止入口（findings §5.3 + P2 停止切片）：主进程级联断链广播（车道
-    // 手工补注册——生产由 routeUserChat 占道）+ IPC 尾段停 PM 本流
-    registerLane(sessChatId, { taskId: null, streamSessionId: realPmSsi, assignmentId: 'inst-pm' });
-    routerSvc!.stopAll(sessChatId);
-    abortPmStream(realPmSsi);
-    await loopDone;
-
-    // 同步链：级联到达（场景 1 详证的 dispatch-wait onAbort 链路 + cancelBySession 主进程级联）
-    expect(subChildAborts.some((a) => a.streamSessionId === syncCfg.streamSessionId)).toBe(true);
-
-    // ── H3 修复裁决点：bg 链级联到达（T0 病理三特征——零 abort_dispatch /
-    //    零广播 / registry 恒 in_flight——已全部翻转）──
-    expect(subChildAborts.some((a) => a.streamSessionId === bgCfg.streamSessionId)).toBe(true);
-    expect(dispatchRegistry.get(bgChain)?.status).toBe('cancelled');
-    expect(dispatchRegistry.get(syncChain)?.status).toBe('cancelled');
-  }, 10_000);
-
-  // B3 转正（原 T0 红点 it.fails，按 findings §5.3 摘除；P2 停止切片起驱动改
-  // stopAll 急停——abortTurn 入口已退役）：
-  // spec §11.3-11——中止 PM 后本回合派生的全部在途链（含 bg）≤2s aborted。
-  // 级联经真实 subRunner（activeTasks 键命中）到达子壳；断言与红点时代原样。
-  it('B3 转正：stopAll 急停中止 PM 流后 bg 子 agent 流应 ≤2s aborted（spec §11.3-11）', async () => {
-    mockProviderMultiRound([
-      [
-        {
-          type: 'tool_use',
-          toolCall: { id: 'c-sync', name: 'dispatch:researcher', arguments: { task: '前台调研 V' } },
-        },
-        { type: 'done', finishReason: 'tool_use' },
-      ],
-    ]);
-    const pmSsi = 'ss-pm-red';
-    const loopDone = runChatLoop(sessChatId, '双线调研', makeConfig(), makeContext(pmSsi));
-
-    await waitForCapture(1);
-    const realPmSsi = pmStreamIdFromStartChunk();
-    await executeDispatchBg('researcher', '后台调研 W', makeConfig(), 'ss-bg-red', realPmSsi, sessChatId);
-    await waitForCapture(2);
-    const bgCfg = capturedConfigs.find((c) => c.body === '后台调研 W')!;
-    if (typeof bgCfg.taskId !== 'string' || typeof bgCfg.streamSessionId !== 'string') {
-      throw new Error('TaskConfig 缺字段——派发链未闭合');
-    }
-
-    // 主进程级联（stopAll 急停）+ IPC 尾段停 PM 本流（harness 无 PM runner）
-    registerLane(sessChatId, { taskId: null, streamSessionId: realPmSsi, assignmentId: 'inst-pm' });
-    routerSvc!.stopAll(sessChatId);
-    abortPmStream(realPmSsi);
-    await loopDone;
-
-    // 子流 ≤2s 内被中止——观察点 = 子 runner 收到 abort 下发（activeTasks 键命中
-    // 才会发生；真实子进程收到后 chat loop 中止已由 dispatch-parallel 既有锁证明）
-    await vi.waitFor(
-      () => { expect(subChildAborts.some((a) => a.streamSessionId === bgCfg.streamSessionId)).toBe(true); },
-      { timeout: 2000 },
-    );
-    expect(dispatchRegistry.get(bgCfg.taskId)?.status).toBe('cancelled');
   }, 10_000);
 });
 

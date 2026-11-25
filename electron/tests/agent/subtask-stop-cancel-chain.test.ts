@@ -36,7 +36,7 @@ import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
 import type { StreamDelta } from '../../src/main/agent/llm-provider';
 import type { StreamChunk } from '../../src/main/agent/stream-chunk';
 import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
-import { handleTaskReply, __resetBgStateForTest } from '../../src/main/agent/dispatch-wait';
+import { handleTaskReply } from '../../src/main/agent/dispatch-wait';
 import { getTask } from '../../src/main/storage/tasks/repo';
 import { dispatchRegistry, __resetDispatchRegistryForTest } from '../../src/main/agent/dispatch-registry';
 import { RouterService } from '../../src/main/agent/router-service';
@@ -219,7 +219,6 @@ beforeEach(() => {
   addSessionMember(sess.id, 'inst-smith', false);
   sessChatId = sess.id;
 
-  __resetBgStateForTest();
   __resetDispatchRegistryForTest();
   __clearLaneForTest();
   __setMemoryProviderForTest(stubMemoryProvider);
@@ -255,7 +254,6 @@ afterEach(async () => {
   for (const cfg of capturedConfigs) {
     if (cfg.taskId) handleTaskReply({ task_id: cfg.taskId, status: 'failed', body: '测试清理' });
   }
-  __resetBgStateForTest();
   __resetMemoryProviderForTest();
   await new Promise((resolve) => setTimeout(resolve, 50));
   closeDb();

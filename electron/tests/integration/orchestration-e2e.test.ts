@@ -3,7 +3,8 @@
 // v2.8.0 Orchestration 元语 Task 8：集成与回归——证明前序 T1-T7 交付的
 // 编排链路端到端可用（spec 2026-09-12 orchestration-primitives）。
 //
-// 三场景（brief Step 1，全部「真 DB + mock 子进程边界」——task-reply-
+// 两场景（P4 清场后：原场景 2 / 3 的 bg 派发族已随执行体删除退役；全部
+// 「真 DB + mock 子进程边界」——task-reply-
 // return-chain.test.ts 模式：mock 只落在 mock 子进程壳与 process.send
 // 进程边界，其余组件全真实）：
 //
@@ -21,19 +22,12 @@
 //      读到两轮完整链（assistant → user → assistant → 回执行 user 轮）→
 //      全程零唤醒（链事件不触发 PM 新回合，routeUserChat 零调用）
 //
-//   2. bg 三连派 → handleTaskReply ×3 → gather all 全中：
-//      executeDispatchBg ×3（真，各自经真派发链路由到子 agent）→
-//      handleTaskReply ×3（真，翻转句柄 done）→ executeGather('all')（真）
-//      三条 done 全中、pending 空
-//
-//   3. bg → gather(any, 短超时) 未完成 pending → reply 迟到 → 二次 gather
-//      命中缓存：超时非错误（句柄保留），迟到 reply 翻转句柄后二次 gather
-//      同步首扫立即收割缓存结果
-//
-//   4. forcedExit 补投幂等（spec 2026-10-13 §11.2-10 L2 场景）：
+//   2. forcedExit 补投幂等（spec 2026-10-13 §11.2-10 L2 场景）：
 //      链 A 同步消费（executeDispatch resolve → 真 task_reply_ack 路径 →
-//      registry.markConsumed）；链 B 后台终态（bg 派发 + 子终态直达桥 settle，
-//      PM 已 idle 无消费零 ack）。P1 runtime（2026-11-24）：回执不唤醒——
+//      registry.markConsumed）；链 B 派发后在途未消费（executeDispatch 注册
+//      等待、回合内无人消费——P4 清场起后台派发族已删，生产里这类链来自
+//      回合被中断 / 队长未收割；子终态经桥直达 registry settle，零 ack）。
+//      P1 runtime（2026-11-24）：回执不唤醒——
 //      周期闭合（endCycle）后 forcedExit 落恰一条 sender='system' 回执行、
 //      零 PM 唤醒（PM child 零 task-config）；重复 forcedExit 零增量。
 //
@@ -45,8 +39,8 @@
 //   - 真实 stream-relay 落库链（__routeChunkToBufferForTest /
 //     __flushEventBufferForTest——子回复行与生产同路径写入，task_id 打标
 //     经 T5 链路天然生效）
-//   - 真实 executeDispatch / executeFollowup / executeDispatchBg /
-//     executeGather / handleTaskReply（dispatch-wait 全真实实现）
+//   - 真实 executeDispatch / executeFollowup / handleTaskReply（dispatch-wait
+//     全真实实现；bg 执行体族已随 P4 清场删除）
 //   - mock 仅两处：子进程壳（capture-only）+ process.send（记录并转交
 //     真实桥——同 task-reply-return-chain.test.ts 的桥接模式）
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -70,10 +64,7 @@ import { hasReceiptRow, listMessagesBySession } from '../../src/main/storage/mes
 import {
   executeDispatch,
   executeFollowup,
-  executeDispatchBg,
-  executeGather,
   handleTaskReply,
-  __resetBgStateForTest,
 } from '../../src/main/agent/dispatch-wait';
 import {
   dispatchRegistry,
@@ -123,8 +114,8 @@ const capturedConfigs: CapturedTaskConfig[] = [];
 let sessChatId = '';
 
 /**
- * beforeEach 装配的共享路由服务（场景 1/2/3 的事件都经它路由；场景 4 自建
- * 私有 svc 替换）。暴露为模块变量供场景 1 挂「零唤醒」探针（routeUserChat spy）。
+ * beforeEach 装配的共享路由服务（场景 1 的事件都经它路由；场景 2 自建私有 svc
+ * 替换）。暴露为模块变量供场景 1 挂「零唤醒」探针（routeUserChat spy）。
  */
 let sharedRouter: RouterService;
 
@@ -257,7 +248,6 @@ beforeEach(() => {
   sessChatId = sess.id;
 
   // ── 真实路由链：bridge → RouterService → AgentRunner → mock 子进程壳 ──
-  __resetBgStateForTest();
   __resetEventBufferForTest();
   __resetDispatchRegistryForTest();
   sentEvents.length = 0;
@@ -301,7 +291,6 @@ afterEach(() => {
   for (const taskId of dispatched) {
     handleTaskReply({ task_id: taskId, status: 'failed', body: '测试清理' });
   }
-  __resetBgStateForTest();
   __resetEventBufferForTest();
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -399,7 +388,7 @@ describe('followup 端到端（dispatch 派发 → 回复落库 → followup 阻
       { role: 'user', content: expect.stringContaining('【dispatch 回执自动送达】') },
     ]);
     // 链历史恰一条回执行且承载结果正文（上文 toEqual 已锁形状；此处显式锁
-    // 回执行内容——与场景 4 的「后台无消费链恰一条」互为镜像）
+    // 回执行内容——与场景 2 的「无消费链恰一条」互为镜像）
     const prefixText = JSON.stringify(cfg3.historyPrefix);
     expect(prefixText).toContain('首轮结论');
     expect(prefixText).toContain('二轮结论');
@@ -417,79 +406,7 @@ describe('followup 端到端（dispatch 派发 → 回复落库 → followup 阻
 });
 
 // ══════════════════════════════════════════════════════════════════════════
-// 场景 2：bg 三连派 → handleTaskReply ×3 → gather all 全中
-// ══════════════════════════════════════════════════════════════════════════
-
-describe('bg 三连派 → reply ×3 → gather all 全中', () => {
-  it('三个 executeDispatchBg 各经真路由链派达子 agent → 三条 reply 翻转句柄 → gather all 一次收齐', async () => {
-    const cfg = makeConfig();
-
-    const b1 = await executeDispatchBg('ui', '后台任务一', cfg, 'ss-bg-1', 'ss-pm-bg', sessChatId);
-    const b2 = await executeDispatchBg('ui', '后台任务二', cfg, 'ss-bg-2', 'ss-pm-bg', sessChatId);
-    const b3 = await executeDispatchBg('ui', '后台任务三', cfg, 'ss-bg-3', 'ss-pm-bg', sessChatId);
-    // 三个句柄各自独立（taskId 即 dispatch 事件 task_id，不另造 ID 空间）
-    expect(new Set([b1.taskId, b2.taskId, b3.taskId]).size).toBe(3);
-
-    // 三条派发均经真桥→真路由到达子 agent（各自 body / subStream 对位）
-    await waitForCapture(3);
-    const byId = new Map(capturedConfigs.map((c) => [c.taskId ?? '', c]));
-    expect(byId.get(b1.taskId)?.body).toBe('后台任务一');
-    expect(byId.get(b1.taskId)?.streamSessionId).toBe('ss-bg-1');
-    expect(byId.get(b2.taskId)?.body).toBe('后台任务二');
-    expect(byId.get(b2.taskId)?.streamSessionId).toBe('ss-bg-2');
-    expect(byId.get(b3.taskId)?.body).toBe('后台任务三');
-    expect(byId.get(b3.taskId)?.streamSessionId).toBe('ss-bg-3');
-
-    // 真 handleTaskReply ×3：pendingReplies miss → bg 句柄翻转 done + 结果缓存
-    handleTaskReply({ task_id: b1.taskId, status: 'completed', body: '结果一', tool_calls_used: 1 });
-    handleTaskReply({ task_id: b2.taskId, status: 'completed', body: '结果二', tool_calls_used: 2 });
-    handleTaskReply({ task_id: b3.taskId, status: 'completed', body: '结果三', tool_calls_used: 3 });
-
-    // 真 executeGather('all')：三条全中（同步首扫立即收割，无 pending 无 notes）
-    const r = await executeGather([b1.taskId, b2.taskId, b3.taskId], 'all');
-    expect(r.pending).toEqual([]);
-    expect(r.notes).toEqual([]);
-    expect(r.done).toHaveLength(3);
-    const doneById = new Map(r.done.map((d) => [d.taskId, d]));
-    // F2：outcome 随收割条目透传（completed reply → outcome=completed）
-    expect(doneById.get(b1.taskId)).toEqual({ taskId: b1.taskId, status: 'done', outcome: 'completed', body: '结果一', toolCallsUsed: 1 });
-    expect(doneById.get(b2.taskId)).toEqual({ taskId: b2.taskId, status: 'done', outcome: 'completed', body: '结果二', toolCallsUsed: 2 });
-    expect(doneById.get(b3.taskId)).toEqual({ taskId: b3.taskId, status: 'done', outcome: 'completed', body: '结果三', toolCallsUsed: 3 });
-  });
-});
-
-// ══════════════════════════════════════════════════════════════════════════
-// 场景 3：bg → gather(any, 短超时) 未完成 pending → reply 迟到 → 二次 gather 命中缓存
-// ══════════════════════════════════════════════════════════════════════════
-
-describe('bg → gather(any, 短超时) pending → 迟到 reply → 二次 gather 命中缓存', () => {
-  it('超时返回 pending 非错误（句柄保留）→ 迟到 reply 翻转 → 二次 gather 同步收割缓存结果', async () => {
-    const cfg = makeConfig();
-
-    const { taskId } = await executeDispatchBg('ui', '慢任务', cfg, 'ss-slow', 'ss-pm-slow', sessChatId);
-    await waitForCapture(1);
-    expect(capturedConfigs[0]?.taskId).toBe(taskId);
-    expect(capturedConfigs[0]?.body).toBe('慢任务');
-
-    // 短超时 gather(any)：钳制下限 1000ms——真实计时（集成测试不造假时钟）
-    const r1 = await executeGather([taskId], 'any', 1000);
-    expect(r1.done).toEqual([]);
-    expect(r1.pending).toEqual([taskId]);
-    expect(r1.notes).toEqual([]);
-
-    // reply 迟到：真 handleTaskReply 翻转句柄 done + 缓存结果（无 gather waiter 挂起，直接翻转）
-    handleTaskReply({ task_id: taskId, status: 'completed', body: '迟到结果', tool_calls_used: 2 });
-
-    // 二次 gather：同步首扫命中缓存立即返回（不挂计时器）
-    const r2 = await executeGather([taskId], 'any');
-    expect(r2.done).toEqual([{ taskId, status: 'done', outcome: 'completed', body: '迟到结果', toolCallsUsed: 2 }]);
-    expect(r2.pending).toEqual([]);
-    expect(r2.notes).toEqual([]);
-  });
-});
-
-// ══════════════════════════════════════════════════════════════════════════
-// 场景 4：forcedExit 补投幂等（spec 2026-10-13 §11.2-10）——同步消费链零重投，
+// 场景 2：forcedExit 补投幂等（spec 2026-10-13 §11.2-10）——同步消费链零重投，
 // 后台终态链恰一次送达；重复 forcedExit 零增量
 // ══════════════════════════════════════════════════════════════════════════
 
@@ -547,41 +464,46 @@ describe('forcedExit 补投幂等：同步消费链零重投零唤醒，周期�
       ),
     ).toBe(true);
 
-    // ── 链 B：后台派发 + 子终态直达桥（生产路径：子 runtime 子进程 →
-    //    handleChildMessage → routeTaskReply settle）——PM 已 idle 不调
-    //    handleTaskReply，bg 句柄无人收割 → 零 ack，链停在 done/未投递/未消费 ──
-    const bg = await executeDispatchBg('ui', '后台任务B', cfg, 'ss-b', 'ss-pm-b', sessChatId);
+    // ── 链 B：派发后回合内未消费 + 子终态直达桥（生产路径：子 runtime 子进程 →
+    //    handleChildMessage → routeTaskReply settle）——本测试不调 handleTaskReply
+    //    消费链 B，注册的等待悬在测试进程内 → 零 ack，链停在 done/未投递/未消费。
+    //    P4 清场删除了后台派发执行体族：生产里这类未消费链来自回合被中断 /
+    //    队长未收割，收口靠下面的 forcedExit 补投。等待自身由 afterEach 的
+    //    failed 回执注入清理（故不 await）。 ──
+    void executeDispatch('ui', '后台任务B', cfg, 'ss-b', 'ss-pm-b', sessChatId);
     await waitForCapture(2);
-    expect(capturedConfigs[1]?.taskId).toBe(bg.taskId);
+    const chainB = capturedConfigs[1]?.taskId;
+    if (typeof chainB !== 'string') throw new Error('链 B TaskConfig 缺 taskId——派发链未闭合');
+    expect(chainB).not.toBe(chainA);
     process.send?.({
       type: INTERNAL_EVENT_MSG,
       eventType: TASK_REPLY_EVENT_TYPE,
       sessionId: sessChatId,
       sender: 'agent-inst-sub',
-      content: { task_id: bg.taskId, status: 'completed', body: '后台结论B', tool_calls_used: 2, reply_to: 'inst-pm' },
+      content: { task_id: chainB, status: 'completed', body: '后台结论B', tool_calls_used: 2, reply_to: 'inst-pm' },
     });
-    await vi.waitFor(() => expect(dispatchRegistry.get(bg.taskId)?.status).toBe('done'));
-    expect(dispatchRegistry.get(bg.taskId)).toMatchObject({
+    await vi.waitFor(() => expect(dispatchRegistry.get(chainB)?.status).toBe('done'));
+    expect(dispatchRegistry.get(chainB)).toMatchObject({
       delivered: false,
       awaitWake: false,
       isFollowupRound: false,
     });
     expect(
       sentEvents.some(
-        (e) => e.eventType === TASK_REPLY_ACK_EVENT_TYPE && e.content.task_id === bg.taskId,
+        (e) => e.eventType === TASK_REPLY_ACK_EVENT_TYPE && e.content.task_id === chainB,
       ),
     ).toBe(false);
-    // settle 时刻零即时投递（bg 链非 followup 轮、未过 PM 空闲快照——不属恒投递类）
+    // settle 时刻零即时投递（链 B 非 followup 轮、未过 PM 空闲快照——不属恒投递类）
     expect(wakeSpy).toHaveBeenCalledTimes(0);
     expect(pmKickoffs).toHaveLength(0);
 
-    // ── 新语义回归锁（2026-11-24，设计 §6.3）：bg 链不再豁免周期锚点——
+    // ── 新语义回归锁（2026-11-24，设计 §6.3）：链 B 不再豁免周期锚点——
     //    已进 cycle 1 锚点集（链 A 首派开窗、链 B 追加）。周期链的 forcedExit
     //    恒落行（原退役门把 take 标记后的快照静默丢弃——Task 3 留痕兜底洞）
     //    由 cycle-delivery-retirement.test.ts ① 锁定；本场景继续走「周期
     //    闭合 → 迟到回执仍落行」路径 ──
     expect(hasOpenCycle(sessChatId)).toMatchObject({ open: true, cycleNo: 1 });
-    expect(cycleTaskIds(sessChatId, 1)).toEqual([chainA, bg.taskId]);
+    expect(cycleTaskIds(sessChatId, 1)).toEqual([chainA, chainB]);
 
     // ── 周期闭合（用户停止边界——链 A/B 均已终态零中止；队长流无车道，
     //    cycle_ended 注入自然跳过；闭合即产 cycle_summary 卡）──
@@ -596,13 +518,13 @@ describe('forcedExit 补投幂等：同步消费链零重投零唤醒，周期�
     expect(pmKickoffs).toHaveLength(0);
 
     // 链 B：恰一条 sender='system' 回执行（hasReceiptRow 生产查重口径 + 计数）
-    expect(hasReceiptRow(sessChatId, bg.taskId)).toBe(true);
+    expect(hasReceiptRow(sessChatId, chainB)).toBe(true);
     const receiptRows = getDb()
       .prepare(
         `SELECT body FROM messages
          WHERE session_id = ? AND task_id = ? AND sender = 'system' AND segment_of IS NULL`,
       )
-      .all(sessChatId, bg.taskId) as { body: string }[];
+      .all(sessChatId, chainB) as { body: string }[];
     expect(receiptRows).toHaveLength(1);
     expect(receiptRows[0]!.body).toContain('【dispatch 回执自动送达】');
     expect(receiptRows[0]!.body).toContain('后台结论B');
