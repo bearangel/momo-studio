@@ -5,8 +5,8 @@
 // 供排查；agent 名由消费方经 assigneeAgentId=instanceId → 成员表解析传入，
 // 缺失降级「未知成员」）+ phase 徽标（lanePhaseStyle 三源合成）+ 调用数/耗时
 // （lane-status）+ 可选最新事件一行（链内最新 system/子 agent 摘要，数据从
-// messages 按 task_id 取）；点击展开过程事件（LaneBlock body 逻辑迁移复用
-// ——MessageBubble 平铺，对话流内泳道在周期会话已降级隐藏，过程全进面板）。
+// messages 按 task_id 取）；点击展开过程事件（原泳道块 body 逻辑迁移复用
+// ——MessageBubble 平铺，对话流内泳道已随 P4 清场退役，过程全进面板）。
 //
 // P3-R2（Task 4）：展开态**全受控**——expanded/onToggle 由 RunPanel 单一持有
 // （expandedChains），组件不再持有内部 useState：条目点击定位自动展开（§9.3）
@@ -14,15 +14,15 @@
 import { ChevronDown, ChevronRight, FileDiff, Wrench } from 'lucide-react';
 import type { ImMessage, LaneStatus, TaskRow } from '../../ipc/types';
 import { cn } from '../../lib/cn';
+import { formatAgoLabel } from '../../lib/relative-time';
 import { deriveLanePhase, lanePhaseStyle } from '../../lib/task-status';
-import { formatAgoLabel } from './LaneBlock';
 import { MessageBubble } from './MessageBubble';
 
 interface RunChainCardProps {
   taskId: string;
   /** task store 簿记行（归档/500 窗口外缺席 → 降级纯「未知成员」chip） */
   task: TaskRow | undefined;
-  /** 链内过程行（LaneBlock body 同口径：链命中且非顶层的行） */
+  /** 链内过程行（原泳道块 body 同口径：链命中且非顶层的行） */
   messages: ImMessage[];
   /** lane-status 实时推送值（缺省=历史态推导） */
   status: LaneStatus | undefined;
