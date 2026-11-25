@@ -340,7 +340,7 @@ roomId !== '' && isSessionLeader(roomId, dispatchFrom)
 
 ### 9.2 状态映射
 
-> 「文字」列不作行内渲染（行形态仅图标 + 色调，见 §9.1 五段图）；该文案作为条目的 aria-label/tooltip 源，与 `lanePhaseStyle` 同口径。
+> 状态词（本表「文字」列）不作行内渲染（行形态仅图标 + 色调，见 §9.1 五段图），作条目 aria-label 的状态位来源，与 `lanePhaseStyle` 同口径；耗时与「工具 N 次」等元信息按 §9.1 行内显示，不在本条范围。
 
 **主路径：链的实时状态。** 文案与色调复用 `lanePhaseStyle` 的口径，和运行面板链卡一致；终态再按任务行细分。
 
