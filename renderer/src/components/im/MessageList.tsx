@@ -23,6 +23,7 @@ import { MessageFlashStyle } from '../common/MessageFlash';
 import { isTopLevelMessage, isLaneMilestoneRow } from '../../lib/locate-message';
 import {
   buildCycleIndex,
+  buildChainCycleNoMap,
   isCycleAnchorRow,
   isCycleSummaryRow,
   parseCycleAnchorBody,
@@ -100,15 +101,8 @@ export function MessageList() {
     () => cycleSession || (messages ?? []).some((m) => m.taskId !== null && dispatchTaskById.has(m.taskId)),
     [cycleSession, messages, dispatchTaskById],
   );
-  /** 链 → 所属周期分组号（里程碑 chip「在面板查看」的定位查找表） */
-  const chainCycleNoByTask = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const [cycleNo, entry] of cycleIndex) {
-      if (entry.anchorBody === null) continue;
-      for (const id of entry.anchorBody.taskIds) map.set(id, cycleNo);
-    }
-    return map;
-  }, [cycleIndex]);
+  /** 链 → 所属周期分组号（里程碑 chip「在面板查看」的定位查找表——共享纯函数，与 P3 条目定位同源） */
+  const chainCycleNoByTask = useMemo(() => buildChainCycleNoMap(cycleIndex), [cycleIndex]);
   const focusChain = useRunPanelStore((s) => s.focusChain);
 
   const toggleLane = (taskId: string) => {

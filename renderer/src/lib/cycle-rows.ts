@@ -181,3 +181,19 @@ export function hasOpenCycle(messages: readonly ImMessage[]): boolean {
     (m) => isCycleAnchorRow(m) && parseCycleAnchorBody(m.body)?.status === 'open',
   );
 }
+
+/**
+ * 链 → 所属周期号查找表（P3 spec 2026-11-24-single-turn-response §9.3 条目
+ * 定位的 cycleNo 键）：锚点行 taskIds → cycleNo。从 MessageList 的同构局部
+ * 表抽成共享纯函数——后写胜语义（同序遍历 + 逐 map.set）与抽走前逐字等价
+ * （同 taskId 异常重复于两周期时后周期覆盖）。未分组链不在表中，消费方按
+ * miss 走未分组兜底（cycleNo = null）。
+ */
+export function buildChainCycleNoMap(cycleIndex: CycleIndex): Map<string, number> {
+  const map = new Map<string, number>();
+  for (const [cycleNo, entry] of cycleIndex) {
+    if (entry.anchorBody === null) continue;
+    for (const id of entry.anchorBody.taskIds) map.set(id, cycleNo);
+  }
+  return map;
+}

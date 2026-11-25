@@ -1,0 +1,161 @@
+// renderer/src/lib/sub-agent-entry.ts
+//
+// 子 agent 条目数据层（P3 spec 2026-11-24-single-turn-response §9.1-§9.3）：
+// 队长气泡派发段 → 条目行的状态映射 / 耗时 / 工具计数 / 定位键纯函数。
+// Task 3（条目组件）/ Task 4（点击定位）/ Task 5（气泡衔接）消费——签名冻结。
+//
+// 为什么「条目代表链，不是那次工具调用」（spec §9.1）：
+//   等待被用户补充或裁决请求打断后，原派发工具调用已经返回（段状态落
+//   completed），但子 agent 链还在跑，等待转由 wait_chains 承接。若以工具
+//   结果为准，这些条目会错误定格成「已完成」，而队长还要再等几十分钟。
+//   所以条目状态取链的实时状态（task.store 任务行 + lane.store lane-status
+//   经 deriveLanePhase 合成，与运行面板链卡同源）；取不到任务行时（派单
+//   空窗、已归档的历史会话）才回落到工具结果里的段状态（§9.2 回落表）。
+import type { AggregatedDispatch } from './stream-aggregator';
+import { deriveLanePhase } from './task-status';
+import type { ImMessage, LanePhase, LaneStatus, TaskRow, TaskStatus } from '../ipc/types';
+
+/** 条目状态：chain = 链实时态（相位 + 任务行状态）；fallback = 工具结果段状态 */
+export type EntryState =
+  | { kind: 'chain'; phase: LanePhase; taskStatus: TaskStatus }
+  | { kind: 'fallback'; status: AggregatedDispatch['status'] };
+
+/**
+ * 三源合成（权威度从高到低）：
+ *   1. task 行终态（accepted/rejected 终局不经 lane 推送，live 可能停在
+ *      waiting_leader 陈旧态——条目以任务行终态为准）
+ *   2. live 推送（lane.store，不落库只覆盖在途链）
+ *   3. task 行状态推导（切会话/重启后的历史态）
+ * ①②③ 复用 deriveLanePhase 单源；取不到任务行（task 与 live 的 taskId 无
+ * 簿记行可查：派单空窗 / 已归档）→ fallback。live 单独在场不构成 chain：
+ * chain 态的 taskStatus 只能来自任务行（真值），lane 推送只携带 phase——
+ * 宁降级不造假（spec §9.1「取不到任务行时回落到工具结果里的状态」）。
+ */
+export function deriveEntryState(
+  task: TaskRow | undefined,
+  live: LaneStatus | undefined,
+  fallbackStatus: AggregatedDispatch['status'],
+): EntryState {
+  if (task === undefined) {
+    return { kind: 'fallback', status: fallbackStatus };
+  }
+  return { kind: 'chain', phase: deriveLanePhase(task, live), taskStatus: task.status };
+}
+
+/** 条目状态色（与徽章 tone / ToolCallChip 色调同源——§9.2 不新造色） */
+export type EntryTone = 'neutral' | 'accent' | 'warning' | 'violet' | 'success' | 'error';
+
+/** 条目状态图标（lucide 名——Clock/Loader2/Hourglass/CircleCheck/PauseCircle/CircleSlash/CircleX/Send） */
+export type EntryIcon =
+  | 'clock'
+  | 'loader'
+  | 'hourglass'
+  | 'circle-check'
+  | 'pause-circle'
+  | 'circle-slash'
+  | 'circle-x'
+  | 'send';
+
+export interface EntryVisual {
+  icon: EntryIcon;
+  label: string;
+  tone: EntryTone;
+}
+
+/** §9.2 主路径表（非终态相位五格——文案与色调复用 lanePhaseStyle 口径） */
+const CHAIN_VISUAL: Record<Exclude<LanePhase, 'terminal'>, EntryVisual> = {
+  queued: { icon: 'clock', label: '排队', tone: 'neutral' },
+  active: { icon: 'loader', label: '执行中', tone: 'accent' },
+  waiting_human: { icon: 'hourglass', label: '等待答复', tone: 'warning' },
+  waiting_leader: { icon: 'circle-check', label: '等待裁决', tone: 'warning' },
+  standby: { icon: 'pause-circle', label: '暂停', tone: 'violet' },
+};
+
+/** §9.2 主路径表终态三格：相位 terminal 后再按任务行细分 */
+const TERMINAL_VISUAL: Partial<Record<TaskStatus, EntryVisual>> = {
+  completed: { icon: 'circle-check', label: '已验收', tone: 'success' },
+  cancelled: { icon: 'circle-slash', label: '已中断', tone: 'neutral' },
+  failed: { icon: 'circle-x', label: '失败', tone: 'error' },
+};
+
+/**
+ * 瞬态错配兜底：live 终态推送先于任务行刷新到达（task 非终态 + live.phase
+ * = terminal）时终态细分无从判定——回落与链卡 lanePhaseStyle('terminal')
+ * 同口径的泛化终态（中性），不猜验收/中断/失败。
+ */
+const TERMINAL_UNKNOWN_VISUAL: EntryVisual = { icon: 'circle-slash', label: '终态', tone: 'neutral' };
+
+/** §9.2 回落表七格（工具结果段状态；timeout 独立格——P3-R9 不与 failed 归并） */
+const FALLBACK_VISUAL: Record<AggregatedDispatch['status'], EntryVisual> = {
+  queued: { icon: 'clock', label: '排队', tone: 'neutral' },
+  executing: { icon: 'loader', label: '执行中', tone: 'warning' },
+  completed: { icon: 'circle-check', label: '已结束', tone: 'success' },
+  failed: { icon: 'circle-x', label: '失败', tone: 'error' },
+  timeout: { icon: 'circle-x', label: '超时', tone: 'error' },
+  aborted: { icon: 'circle-slash', label: '已中断', tone: 'neutral' },
+  delegated: { icon: 'send', label: '已派出', tone: 'neutral' },
+};
+
+/** §9.2 两表逐字映射：chain 按 phase（terminal 按 taskStatus 细分） / fallback 按段状态 */
+export function entryVisualFor(state: EntryState): EntryVisual {
+  if (state.kind === 'fallback') {
+    return FALLBACK_VISUAL[state.status];
+  }
+  if (state.phase !== 'terminal') {
+    return CHAIN_VISUAL[state.phase];
+  }
+  return TERMINAL_VISUAL[state.taskStatus] ?? TERMINAL_UNKNOWN_VISUAL;
+}
+
+/**
+ * 条目耗时（P3-R3）：LaneStatus 无 startedAt——主取 TaskRow.startedAt →
+ * 终态界点（completedAt > acceptedAt > submittedAt，两段式验收的提交也定
+ * 格总耗时）；执行中取 now 差值；startedAt 缺（旧链/簿记行）→ null 不显示。
+ */
+export function entryElapsedMs(task: TaskRow | undefined, now: number): number | null {
+  if (task === undefined || task.startedAt === null) return null;
+  const end = task.completedAt ?? task.acceptedAt ?? task.submittedAt ?? now;
+  return end - task.startedAt;
+}
+
+/**
+ * 条目工具次数：live 推送是审计管道累计（更实时）优先；任务行 toolCallsUsed
+ * 兜底；双缺 → null（缺数据不显示）。
+ */
+export function entryToolCount(live: LaneStatus | undefined, task: TaskRow | undefined): number | null {
+  return live?.toolCalls ?? task?.toolCallsUsed ?? null;
+}
+
+/**
+ * streamSessionId → taskId 反查表（spec §9.3：派发段只有 subStreamSessionId，
+ * 子 agent 消息行的 streamSessionId 就是它，取该行的 taskId——不改 wire 协议）。
+ * miss（子 agent 首行还没落库的派单空窗）由消费方按 undefined 走回落；
+ * roll 后缀行（'<ssi>#roll<N>'，stream-relay 换行 taskId 继承不丢标）同样入表。
+ */
+export function buildStreamTaskIdMap(messages: ImMessage[]): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const m of messages) {
+    if (m.streamSessionId === null || m.taskId === null) continue;
+    map.set(m.streamSessionId, m.taskId);
+  }
+  return map;
+}
+
+/** 消息滚动后缀（stream-relay L579：'<ssi>#roll<N>'，N 从 1 起自增） */
+const ROLL_SUFFIX_RE = /^(.+)#roll\d+$/;
+
+/**
+ * 已滚动的基础 streamSessionId 集（Task 5 旧气泡定格判定键）：行 ssi 带
+ * '#roll<N>' 后缀 → 其前缀（被滚动的那一代 ssi）入集。二次滚动时两代前缀
+ * 都在集（a#roll1 滚为 a#roll1#roll2 → 'a' 与 'a#roll1' 都视为已滚动）。
+ * 无 roll 行 → 空集（普通会话零影响）。
+ */
+export function collectRolledStreamIds(messages: ImMessage[]): Set<string> {
+  const rolled = new Set<string>();
+  for (const m of messages) {
+    if (m.streamSessionId === null) continue;
+    const base = ROLL_SUFFIX_RE.exec(m.streamSessionId)?.[1];
+    if (base !== undefined) rolled.add(base);
+  }
+  return rolled;
+}

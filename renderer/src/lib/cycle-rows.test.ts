@@ -11,6 +11,7 @@ import {
   parseCycleAnchorBody,
   parseCycleSummaryBody,
   buildCycleIndex,
+  buildChainCycleNoMap,
   hasCycleAnchors,
   hasOpenCycle,
 } from './cycle-rows';
@@ -215,5 +216,44 @@ describe('parseCycleSummaryBody interrupted 第四值（P2 停止切片 Task 2�
     expect(index.get(1)?.anchor?.id).toBe('an-1');
     expect(index.get(1)?.summaryBody?.verdicts[0]?.outcome).toBe('interrupted');
     expect(index.get(1)?.summaryBody?.conclusion).toContain('由用户停止');
+  });
+});
+
+describe('buildChainCycleNoMap（P3 条目定位：锚点 taskIds → 周期号表）', () => {
+  const anchor = (id: string, cycleNo: number, taskIds: string[]): ImMessage =>
+    makeMsg({ id, eventType: 'cycle_anchor', body: JSON.stringify({ cycleNo, taskIds, status: 'closed' }) });
+
+  it('多周期锚点 taskIds → cycleNo 映射；未分组链不含', () => {
+    const index = buildCycleIndex([
+      anchor('an-1', 1, ['T-a']),
+      anchor('an-2', 2, ['T-b', 'T-c']),
+      makeMsg({ id: 'm1', streamSessionId: 'ssi-1', taskId: 'T-un' }),
+    ]);
+    const map = buildChainCycleNoMap(index);
+    expect(map.get('T-a')).toBe(1);
+    expect(map.get('T-b')).toBe(2);
+    expect(map.get('T-c')).toBe(2);
+    // 未分组链（不在任何锚点 taskIds 下）不在表中——消费方按 null 走未分组兜底
+    expect(map.has('T-un')).toBe(false);
+    expect(map.size).toBe(3);
+  });
+
+  it('anchorBody 缺（汇总-only 周期）不含；空索引 → 空表', () => {
+    const index = buildCycleIndex([
+      makeMsg({
+        id: 'sm-1',
+        eventType: 'cycle_summary',
+        body: JSON.stringify({ cycleNo: 3, variant: 'normal', verdicts: [], conclusion: '周期 #3 收尾' }),
+      }),
+    ]);
+    expect(index.get(3)?.anchorBody).toBeNull();
+    expect(buildChainCycleNoMap(index).size).toBe(0);
+    expect(buildChainCycleNoMap(new Map()).size).toBe(0);
+  });
+
+  it('与 MessageList 抽走前的局部表逐字等价：同 taskId 重复出现于两周期（数据异常）→ 后写胜', () => {
+    // MessageList 原局部表 = 同序遍历 cycleIndex + 逐条 map.set——后周期覆盖先周期
+    const index = buildCycleIndex([anchor('an-1', 1, ['T-x']), anchor('an-2', 2, ['T-x'])]);
+    expect(buildChainCycleNoMap(index).get('T-x')).toBe(2);
   });
 });
