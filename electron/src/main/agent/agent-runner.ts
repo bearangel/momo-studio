@@ -341,7 +341,7 @@ export class AgentRunner {
    * v2.9：活跃归零时触发 onIdle 回调（ephemeral end / task-end 收尾 / 子进程
    * 退出路径在删除活跃表项后调用）。电平触发：调用时刻 activeTasks 为空即触发
    * （R1 复审修正——实现并非边沿锁存，连续两次空调用会两次触发；各调用方
-   * 的触发时机互斥于回合生命周期，消费端 markPmIdle/tryDeliver 幂等）。
+   * 的触发时机互斥于回合生命周期，消费端 markPmIdle/persistUndeliveredReceipts 幂等）。
    * B4(i)：forcedExit = 本轮收尾非正常 stop（预算耗尽/中断/错误/崩溃/未见
    * end chunk 的兜底）——正常收尾 false。
    */

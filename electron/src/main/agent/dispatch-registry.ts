@@ -30,7 +30,7 @@ export type ChainStatus = 'in_flight' | 'done' | 'cancelled';
 export type ChainOutcome = 'completed' | 'failed' | 'needs_input';
 
 /**
- * 用户停止链的细分（deliverChainResult 标题分支依据）：
+ * 用户停止链的细分（persistChainReceipt 标题分支依据）：
  * - runtime-stopped：用户停止 agent runtime（W4，2026-11-04 事故 A 面）
  * - task-cancelled / task-paused：用户任务级取消/暂停（W4 残留缺口——链被单独
  *   中断流但不清链，曾 233 秒后被 sweepDead 误判成心跳超时）
