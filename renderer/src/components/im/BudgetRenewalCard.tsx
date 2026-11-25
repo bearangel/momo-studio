@@ -4,7 +4,7 @@
 // 呈现条件：顶层流 final reason='budget_exhausted'（aggregator 聚合为
 // awaiting_renewal）。子 agent 流不渲染（PM tool_budget 硬预算，失败回执原语义）。
 // 三动作：继续任务（发续作消息，新回合满额预算）/ 本会话无限制（写 session
-// maxToolCalls=-1 后续作）/ 就此停止（卡片定格为终态文案）。
+// maxToolCalls=-1 后续作）/ 就此停止（session:stopAll 会话级急停后定格终态文案）。
 import { useState } from 'react';
 import { TriangleAlert, Play, Infinity as InfinityIcon } from 'lucide-react';
 import { useSessionStore } from '../../stores/session.store';
@@ -60,6 +60,21 @@ export function BudgetRenewalCard({ sessionId, toolCallsUsed }: Props) {
     }
   };
 
+  const onStop = async (): Promise<void> => {
+    setBusy(true);
+    setError(null);
+    try {
+      // 会话级急停（Task 3 六步语义：清注入队列/取消链/中止流/关人工请求/闭周期/
+      // 清投递）——挂起期间在跑的子 agent 一并真实停止，而非仅卡片本地定格
+      await ipc.session.stopAll(sessionId);
+      setHandled('stopped');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   if (handled !== null) {
     const text =
       handled === 'renewed'
@@ -105,7 +120,7 @@ export function BudgetRenewalCard({ sessionId, toolCallsUsed }: Props) {
         </button>
         <button
           type="button"
-          onClick={() => setHandled('stopped')}
+          onClick={() => void onStop()}
           disabled={busy}
           className="rounded px-1.5 py-1 text-xs text-tertiary hover:text-secondary disabled:opacity-40"
         >
