@@ -4,7 +4,7 @@
 // （顶部进行中 + 历史折叠组）、链卡实时（lane-status live 值）、锚点联动
 // 定位（run-panel.store 桥 → 滚动 + 1.6s 淡出高亮）、「只看运行中」过滤、
 // 窄屏底部抽屉、快速会话隐藏。
-// MessageBubble 桩化（链卡展开体另有 LaneBlock 套件锁同构路径）。
+// MessageBubble 桩化（链卡展开体另有 RunChainCard 套件锁同构路径）。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, act, within } from '@testing-library/react';
 import type { ImMessage, LaneStatus, TaskRow } from '../../ipc/types';
@@ -264,7 +264,7 @@ describe('RunPanel 周期分组与链卡', () => {
     expect(screen.getByTestId('run-chain-latest').textContent).toContain('正在写测试用例');
   });
 
-  it('链卡点击展开过程事件（LaneBlock body 逻辑迁移——MessageBubble 平铺）', () => {
+  it('链卡点击展开过程事件（RunChainCard 展开体渲染——MessageBubble 平铺）', () => {
     const chainRows = [
       makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-run', parentStreamSessionId: 's-pm', body: '子 agent 中间产出' }),
     ];

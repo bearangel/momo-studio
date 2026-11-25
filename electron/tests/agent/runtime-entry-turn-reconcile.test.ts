@@ -576,7 +576,7 @@ describe('预算耗尽的收尾统一（设计 §6.10）', () => {
   //        终文以 stop 收尾，不误弹续期卡
   //   -1 → maxToolCalls=1 + 首轮 dispatch（回执 toolCallsUsed=1）：段预扣
   //        1-1=0 后被回执追扣到 -1（追扣无钳制，唯一到负路径——§5.2），
-  //        第二轮不传工具、终文以 stop 收尾且守卫被跳过（brief 现状场景）
+  //        第二轮不传工具、终文以 budget_exhausted 收尾，守卫被跳过（brief 现状场景）
   it.each([[0, 'stop'], [-1, 'budget_exhausted'], [1, 'stop']])(
     '剩余预算 %i → finishReason 为 %s',
     async (remaining, reason) => {

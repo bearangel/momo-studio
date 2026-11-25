@@ -275,7 +275,9 @@ describe('2) rejected：打回 → rejectTask 复用 + rework run#2 自动建 + 
     expect(ms[1]!.body).toBe(injectedBody);
     expect(JSON.parse(ms[1]!.context_json)).toEqual({ kind: 'rework_injected', reason });
 
-    // 注入唤醒：steer 分流语义（不带 systemKickoff）+ 回合标识与注入行共享
+    // 注入唤醒：steer 分流语义（不带 systemKickoff）+ streamSessionId 与注入行
+    // 共享——本 mock 无在途车道，走回落新回合路径：该 id 即回合标识；注入路径
+    // 以车道流 id 定位、本 id 不参与定位
     expect(routeUserChatMock).toHaveBeenCalledTimes(1);
     const call = routeUserChatMock.mock.calls[0]![0] as {
       sessionId: string;

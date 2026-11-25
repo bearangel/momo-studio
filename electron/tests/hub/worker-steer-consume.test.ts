@@ -5,7 +5,8 @@
 //   1) 注入到达：里程碑 kind='steered' 系统消息（【发起方指令】前缀 + message 摘要
 //      meta）+ pushSessionMessage + routeUserChat（**不带 systemKickoff**——steer
 //      分流语义：有在途流注入当前流不撕裂（RF#1）、无在途回合回退开新回合；
-//      streamSessionId 与里程碑行共享 = 回合标识）
+//      streamSessionId 与里程碑行共享——仅回落新回合路径即回合标识，注入路径
+//      以车道流 id 定位、本 id 不参与定位）
 //   2) 去重窗口：同 delegation 同文 10s 内重发 → 静默丢弃；异文/窗口外照常消费
 //   3) 幂等静默：无本机承接行 / 外派镜像行 / 任务终态 → 零注入零唤醒
 //   4) 无执行会话 → warn 跳过（零写入）；无 leader 接待目标 → 里程碑照落、唤醒跳过
@@ -162,12 +163,14 @@ describe('1) 注入到达：里程碑 kind=steered + routeUserChat（不带 syst
     expect(call.body).toBe('【发起方指令】请改用方案 B');
     expect(call.sourceTaskId).toBe(taskId);
     expect(call.systemKickoff).toBeUndefined();
-    // 回合标识共享：里程碑行与派发回合同一 streamSessionId（human-answer 同构）
+    // streamSessionId 与里程碑行共享（human-answer 同构）——本用例 mock 无在途
+    // 车道，走回落新回合路径：该 id 即回合标识；注入路径以车道流 id 定位、
+    // 本 id 不参与定位
     expect(call.streamSessionId).toBe(rows[0]!.stream_session_id);
   });
 
   it('message 摘要超 80 字截断（meta 上限）；正文全量落 body', () => {
-    const taskId = seedWorkerTask({ executionSessionId: execSessionId });
+    seedWorkerTask({ executionSessionId: execSessionId });
     seedSessionLeader(execSessionId);
     const long = '长'.repeat(120);
 
@@ -225,7 +228,7 @@ describe('2) 去重窗口：同文 10s 内静默、异文/窗口外照常消费'
   });
 
   it('不同 delegation 同文互不去重（键含 delegation_id）', () => {
-    const t1 = seedWorkerTask({ executionSessionId: execSessionId, delegationId: 'dl-a' });
+    seedWorkerTask({ executionSessionId: execSessionId, delegationId: 'dl-a' });
     const t2 = seedWorkerTask({ executionSessionId: execSessionId, delegationId: 'dl-b' });
     seedSessionLeader(execSessionId);
     getDb().prepare(`UPDATE tasks SET delegation_role = 'in' WHERE id = ?`).run(t2);

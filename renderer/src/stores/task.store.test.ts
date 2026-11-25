@@ -552,8 +552,9 @@ describe('task.store createBatch（M3.3 批量创建）', () => {
 // ── 终审 C1：ensureTaskById live 增量补行 / 现值刷新 + runChanged 订阅 ─────────
 //
 // 场景：task.store 加载点只有看板轮询 / MentionInput mount / 归档面板——IM
-// 视图停留期间 PM 派新链，lane.store 收到推送但 store 无该簿记行 → 泳道永不
-// 挂载。ensureTaskById 承接两路：缺席补行（lane-status 触发）与已有行现值
+// 视图停留期间 PM 派新链，lane.store 收到推送但 store 无该簿记行 → 运行面板
+// 链卡永不挂载（泳道已随 P4 清场退役，链呈现单点在 RunPanel）。
+// ensureTaskById 承接两路：缺席补行（lane-status 触发）与已有行现值
 // 刷新（task:runChanged 触发，accept/reject 终局翻转不陈旧）。
 describe('task.store ensureTaskById（终审 C1 live 补行）', () => {
   beforeEach(() => {
@@ -570,7 +571,7 @@ describe('task.store ensureTaskById（终审 C1 live 补行）', () => {
     mockApi.task.get.mockReset();
   });
 
-  it('store 无该行 → 单查补行 append（泳道必现前置）', async () => {
+  it('store 无该行 → 单查补行 append（面板链卡必现前置）', async () => {
     const row = mkTask({ id: 'T-chain-1', title: '实现登录页', status: 'in_progress', origin: 'dispatch' });
     mockApi.task.get.mockResolvedValue(row);
 

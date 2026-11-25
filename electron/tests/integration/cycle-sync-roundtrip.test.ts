@@ -32,9 +32,8 @@
 // 全链——PM 与子 agent 的「子进程」是收 task-config 即在本进程跑真实回合的壳
 // （adjudication-roundtrip 同款）；mock 只落在 LLM provider、子进程壳与
 // process.send 桩。周期簿记断言直查 messages 表（spec §10 数据契约），不经
-// cycle-state 转发。acceptance 直投 sink（deliverAcceptanceToPm 及
-// 'dispatch-acceptance' 通道）已随 P4 清场整体删除——不存在装配面，与「待验收」
-// 行相关的断言只针对存量历史行的归属判定（lane-attribution 口径）；C1 各套件
+// cycle-state 转发。acceptance 直投 sink 已随 P4 清场整体删除，不存在装配面；
+// 本文件对【待验收】行只保留周期内零行的退役回归锁；C1 各套件
 //（cycle-lifecycle / cycle-inject / cycle-dispatch-barrier）同口径。
 //
 // P1 Task 13（单回合响应）：process.send 桩的上行 chunk 另接真实

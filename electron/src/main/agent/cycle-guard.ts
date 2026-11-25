@@ -77,6 +77,9 @@ export function hasOpenLeaderQuestion(taskId: string, cycleNo: number): boolean 
  * 拆开后「判为已表态不登记」会让汇总卡 verdicts / questionBundleRef 失去
  * escalated 渲染依据；幂等由登记面承接（重复判定保留首条登记，与第 1 步
  * 登记面同纪律）。
+ * 注意：登记表残留该链**旧周期**条目时（登记按 taskId 全局去重），本函数的
+ * registerCycleEscalation 为 no-op 但仍返回 true——「判为已表态」只保证该链
+ * 有 leader 代问，不保证本周期有本路径的登记条目（既有行为，仅注释说明）。
  * @returns true = 该链已表态（队长已代问），调用方跳过未决收集
  */
 function settleLeaderQuestionChain(taskId: string, sessionId: string, cycleNo: number): boolean {
