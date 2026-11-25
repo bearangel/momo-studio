@@ -945,6 +945,13 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     if (typeof dispatchWaitMod.sessionCycleCtx === 'function') {
       expect(dispatchWaitMod.sessionCycleCtx(sessId)).toBeUndefined();
     }
+
+    // 周期闭合后队长按约销毁（§5.2 ② 语义——与 ② guard 变体 :715 同款机器）：
+    // 收尾轮结束 → PM task-end → finalizeActiveTask → hasWaitingDispatchWork
+    // （无 waiting_human 派发任务 + 锚点已 closed → false）→ warmPool.release → kill。
+    // 评审 I-1 恢复：新测试既已锁「收尾轮会发生」，紧随其后的销毁同样是当前态
+    // 行为，一删一留不自洽——user 停止分支的队长生命周期就此续锁
+    await settleUntil(() => killCalls(rigs.pmRigs[0]!.child) > 0, '周期闭合后队长销毁');
   });
 
   it('④ 恢复：挂起期 kill 队长 → 锚点在库 → 重启对账收口未完链 → 唤醒经注入回落派发', async () => {
