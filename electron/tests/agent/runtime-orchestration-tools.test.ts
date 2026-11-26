@@ -385,7 +385,7 @@ describe('runChatLoop 注入面', () => {
     delete process.env.AP_USER_DATA_DIR;
   });
 
-  it('leader 会话 → LLM 首轮可见 2 个编排工具（dispatch_followup + wait_chains）+ system prompt 含回合纪律', async () => {
+  it('leader 会话 → LLM 首轮可见 2 个编排工具（dispatch_followup + wait_chains）+ system prompt 含工作方式', async () => {
     mockProviderMultiRound([[{ type: 'text', content: 'ok' }, { type: 'done', finishReason: 'stop' }]]);
     await runChatLoop(leaderSessId, '查', makeMainConfig(), makeLoopContext());
 

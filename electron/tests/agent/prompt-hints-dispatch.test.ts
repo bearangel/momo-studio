@@ -44,9 +44,39 @@ describe('formatDispatchHint 派发提示退役回归锁（§6.9/§6.10 / prompt
     // AL-R24（设计 §6.10 补记）：代问教学补回——机制未退役，只是 §6.10 替换文本漏带
     expect(hint).toContain('用 request_human(kind="question"');
     expect(hint).toContain('relatedTaskId=该链');
+    // AL-R25（I-1）：cancelled 的定义覆盖系统触发的止损——否则模型读到
+    // "status":"cancelled" 与「已被系统重启」并存会复述「你停掉了这条链」
+    expect(hint).toContain('或运行时被系统重启');
+    expect(hint).toContain('按回执正文如实告知用户');
+    expect(hint).not.toContain('表示用户主动停止、取消或暂停了这条链');
     expect(hint).not.toContain('必须留在本回合内等齐');
     expect(hint).not.toContain('不得结束回合');
     expect(hint).not.toContain('回合结束守卫');
+  });
+
+  it('§6.10 两节整段逐字锁（设计原文单字面量——防片段断言之间的无声漂移）', () => {
+    // 整段 = 设计 §6.10 的「派发工具」+「工作方式」两节（含 AL-R24 代问行、
+    // AL-R25 cancelled 改写行、沿用三条）——评审手工 diff 才发现的漂移，
+    // 改用整段 toContain 锁死：任何一字改动即红，与设计保持逐字一致
+    const section =
+      '**派发工具**：\n' +
+      '- dispatch:<slug>：派出后立即返回任务号，不占用你的回合。子 agent 的结果回来后系统会自动通知你。\n' +
+      '- dispatch_followup(taskId, question)：对已有链追问、下达裁决或返工要求，同样立即返回；回复到达后自动通知你。\n' +
+      '- wait_chains(taskIds)：可选。如果你想在本次回复里等到结果再继续，用它阻塞等待；已出结果的链立即返回。\n' +
+      '\n' +
+      '**工作方式**：\n' +
+      '- 派出子 agent 后你可以继续做自己的部分，也可以随时再派；是否停下来等结果由你判断。\n' +
+      '- 你可以在子 agent 还在运行时结束回复——结果齐了系统会把你叫起来接着做。\n' +
+      '- 被叫起时如果还有别的子 agent 在跑、而你此刻没有要对用户说的话，可以直接结束，不写任何内容；下一次会再叫你。\n' +
+      '- 被提醒后如果仍不处理（例如需要用户先决定），如实说明后结束；系统会把这些事项转给用户。\n' +
+      '- 子 agent 请求裁决而这件事该由用户决定时：用 request_human(kind="question", title, prompt, relatedTaskId=该链) 代问用户并登记问题包——登记后该链转为等用户，周期可以正常收口；用户的答复到达后，用 dispatch_followup(taskId, 答复) 把决定下达给该链。\n' +
+      '- 子 agent 提交的结果需要你验收：通过用 accept_task(taskId)，打回用 reject_task(taskId, reason)，打回后用 dispatch_followup(taskId, …) 下达返工要求。\n' +
+      '- 回执状态为 cancelled 表示这条链已被停止（用户主动停止、取消或暂停，或运行时被系统重启）：按回执正文如实告知用户，不要重新派发。\n' +
+      '- 用户在你工作时发来的补充会直接进入你当前的工作：按补充调整，不要对在途的工作重新派发。\n' +
+      '- 子 agent 每分钟上报心跳；静默超过 3 分钟会被判无响应并以失败返回。如实向用户说明，确需该结果可重新 dispatch。\n' +
+      '- 回执里的 toolCallsUsed 是系统客观计数，统计子 agent 工具用量以它为准。\n' +
+      '- 委派测试 / 演示类任务时，在任务描述中指定产出目录为 .momo-scratch/<任务名>/，并行子 agent 各用各的子目录。';
+    expect(formatDispatchHint(leaderConfig())).toContain(section);
   });
 
   it('派发提示不再出现后台派发与自动送达', () => {

@@ -85,7 +85,7 @@ ${subList}
 - 被提醒后如果仍不处理（例如需要用户先决定），如实说明后结束；系统会把这些事项转给用户。
 - 子 agent 请求裁决而这件事该由用户决定时：用 request_human(kind="question", title, prompt, relatedTaskId=该链) 代问用户并登记问题包——登记后该链转为等用户，周期可以正常收口；用户的答复到达后，用 dispatch_followup(taskId, 答复) 把决定下达给该链。
 - 子 agent 提交的结果需要你验收：通过用 accept_task(taskId)，打回用 reject_task(taskId, reason)，打回后用 dispatch_followup(taskId, …) 下达返工要求。
-- 回执状态为 cancelled 表示用户主动停止、取消或暂停了这条链：如实告知用户，不要重新派发。
+- 回执状态为 cancelled 表示这条链已被停止（用户主动停止、取消或暂停，或运行时被系统重启）：按回执正文如实告知用户，不要重新派发。
 - 用户在你工作时发来的补充会直接进入你当前的工作：按补充调整，不要对在途的工作重新派发。
 - 子 agent 每分钟上报心跳；静默超过 3 分钟会被判无响应并以失败返回。如实向用户说明，确需该结果可重新 dispatch。
 - 回执里的 toolCallsUsed 是系统客观计数，统计子 agent 工具用量以它为准。

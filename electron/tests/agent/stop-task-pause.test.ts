@@ -87,6 +87,20 @@ describe('K7-1: stopAgentRuntime → in_progress 任务转 paused', () => {
     expect(row.errorMessage).toContain('agent 运行已被用户停止');
   });
 
+  it('系统触发的停止（AL-R25/I-2）：暂停原因如实写明重启原因，不写「用户停止」', async () => {
+    seedAgentMember('inst-s');
+    const taskId = seedInProgressTask('T-k7s', 'inst-s');
+
+    // 同一停止路径（stopAgentRuntime），仅触发源不同——任务卡上的原因必须与
+    // 对话里的止损回执同源如实（「已被系统重启（插件重载）」），不得错误归因
+    await stopAgentRuntime('inst-s', { by: 'system', cause: '插件重载' });
+
+    const row = getTask(taskId)!;
+    expect(row.status).toBe('paused');
+    expect(row.errorMessage).toContain('agent 运行时已被系统重启（插件重载）');
+    expect(row.errorMessage).not.toContain('用户停止');
+  });
+
   it('其他 agent 的 in_progress 任务不受影响', async () => {
     seedAgentMember('inst-a');
     seedAgentMember('inst-b');

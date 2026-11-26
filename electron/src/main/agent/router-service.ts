@@ -2054,7 +2054,7 @@ export class RouterService {
     body: string;
     inner: string;
   } {
-    // 状态取法（§8 枚举）：用户停止 / 链取消 → cancelled，否则随链 outcome
+    // 状态取法（§8 枚举）：止损判停（用户停止 / 任务取消暂停 / 系统重启）/ 链取消 → cancelled，否则随链 outcome
     const status: ReceiptStatus =
       h.userStopped === true || h.status === 'cancelled'
         ? 'cancelled'
@@ -2102,10 +2102,10 @@ export class RouterService {
           )
         : (h.body ?? '');
     // 尾部指引按状态细分（§6.3 / AL-R19）：完成 = 两段式验收指引（打回带
-    // dispatch_followup 返工入口）；需裁决的模板自含下达方式；用户止损
-    //（userStopped）= 固定「不得重派」尾注——这是该指示唯一落库载体（自退役的
-    // toPmReceipt 转发通道迁入，2026-11-27 AL-R19，D14 三种止损入口都带上）；
-    // 其余失败沿用既有文案
+    // dispatch_followup 返工入口）；需裁决的模板自含下达方式；止损判停
+    //（userStopped——AL-R21 起含系统触发的重启）= 固定「不得重派」尾注——
+    // 这是该指示唯一落库载体（自退役的 toPmReceipt 转发通道迁入，2026-11-27
+    // AL-R19，各止损入口都带上）；其余失败沿用既有文案
     const tail =
       status === 'completed'
         ? `该子 agent 已提交交付，等待你验收：通过用 accept_task(${chainIdText})；打回用 reject_task(${chainIdText}, reason)，打回后用 dispatch_followup(${chainIdText}, …) 下达返工要求。`

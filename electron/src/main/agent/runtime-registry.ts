@@ -306,7 +306,7 @@ export async function __drainRespawnQueueForTest(instanceId?: string): Promise<v
 export interface AgentStopTrigger {
   /** 触发方：user = 用户动作（停止按钮 / 移除成员 / 删除定义）；system = 系统动作 */
   by: 'user' | 'system';
-  /** 简短中文原因（系统触发时进止损回执正文，如「插件重载」「配置变更」「成员移除」） */
+  /** 简短中文原因（系统触发时进止损回执与任务暂停原因，如「插件重载」「配置变更」「空闲换芯」；用户动作的原因不进文案——W4 正文按触发方区分） */
   cause: string;
 }
 
@@ -329,7 +329,7 @@ export async function stopAgentRuntime(instanceId: string, trigger: AgentStopTri
   // 首行清 respawn 标记（spec §8）：防 stop→idle→重复 respawn——用户手动停止
   // 即撤销待定的自动换芯，成员保持停止态
   pendingRespawn.delete(instanceId);
-  pauseRunningTasksForAgent(instanceId);
+  pauseRunningTasksForAgent(instanceId, trigger);
   destroyTaskDrivenRuntime(instanceId);
   getDb()
     .prepare('UPDATE workspace_agent_members SET last_running = 0 WHERE instance_id = ?')
@@ -342,14 +342,21 @@ export async function stopAgentRuntime(instanceId: string, trigger: AgentStopTri
 }
 
 /** K7-1：该 agent 的 in_progress 任务逐个转 paused（pauseForTask 服务单点，
- *  §9.3 行6——run 状态不动；非法转换吞错记日志——行可能被并发改态） */
-function pauseRunningTasksForAgent(instanceId: string): void {
+ *  §9.3 行6——run 状态不动；非法转换吞错记日志——行可能被并发改态）。
+ *  AL-R25/I-2：暂停原因按触发源如实写明——该字段在任务详情面板对任意状态
+ *  渲染、read_task 原样返回，与对话里的止损回执必须同源一致 */
+function pauseRunningTasksForAgent(instanceId: string, trigger: AgentStopTrigger): void {
+  // user 文案逐字保留（stop-task-pause 回归锁）；system 写明重启原因
+  const pauseReason =
+    trigger.by === 'system'
+      ? `agent 运行时已被系统重启（${trigger.cause}）`
+      : 'agent 运行已被用户停止';
   const rows = getDb()
     .prepare(`SELECT id FROM tasks WHERE assignee_agent_id = ? AND status = 'in_progress'`)
     .all(instanceId) as Array<{ id: string }>;
   for (const r of rows) {
     try {
-      pauseForTask(r.id, 'agent 运行已被用户停止');
+      pauseForTask(r.id, pauseReason);
     } catch (err) {
       logger.warn('停止 agent 时任务转 paused 失败（并发改态）', {
         taskId: r.id,

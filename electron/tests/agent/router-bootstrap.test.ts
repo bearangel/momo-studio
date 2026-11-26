@@ -2,13 +2,16 @@
 //
 // RouterService lazy 启动器（router-bootstrap.ts）单元测试。
 //
-// 覆盖 5 个用例：
+// 覆盖 6 个用例：
 //   1. 首次调用：启动 RouterService + setBridgeRouter（内部事件桥注入）
 //   2. 二次调用：no-op（currentRouterService 已存在）
 //   3. runners.size === 0 也创建（Task 9 修复：router 携带 ensureRunner 自动拉起，
 //      零 runner——用户停掉全部 agent 后重启——时 router 必须在位）
 //   4. destroyRouterService：清理 + setBridgeRouter(null)
 //   5. destroyRouterService 在 currentRouterService=null 时 no-op
+//   6. AL-R21/F-1：生产停止钩子把 trigger 原样透传给 settleChainsOnAgentStop
+//      （经真实 ensureRouterService 绑定的 lambda——此前该接线零覆盖，
+//      钩子写死固定 trigger 也全绿）
 //
 // v2（P1 Task 5）：RouterService 注入目标由 sync-manager 的 setRouterService
 // 改为 internal-event-bridge 的 setBridgeRouter（dispatch/task_reply 脱离 Matrix
@@ -19,8 +22,20 @@
 //
 // setBridgeRouter（internal-event-bridge）/ logger 全部 mock，
 // 测试聚焦于 router-bootstrap 模块自身的状态机。
+// 用例 6 另把 RouterService 换成记录型 fake（捕获实例——钩子是 bootstrap
+// 内部绑定的闭包，只能经实例方法观测透传结果）；其余 handler 绑定保持真实。
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, vi, type Mock } from 'vitest';
+
+// 记录 bootstrap 创建的 RouterService fake 实例（vi.hoisted 保证 mock 工厂可见）
+const { fakeRouterInstances } = vi.hoisted(() => ({
+  fakeRouterInstances: [] as Array<{
+    settleChainsOnAgentStop: Mock;
+    start: Mock;
+    stop: Mock;
+    routeEvent: Mock;
+  }>,
+}));
 
 // Mock setBridgeRouter（internal-event-bridge 模块）避免模块级 router 状态污染
 vi.mock('../../src/main/agent/internal-event-bridge', async (importOriginal) => {
@@ -33,13 +48,30 @@ vi.mock('../../src/main/logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
 
+// RouterService 换成记录型 fake：仅 bootstrap 用到的面（start / stop / routeEvent /
+// settleChainsOnAgentStop）；setAgentStopHandler / notifyAgentStopped 等 handler
+// 机制保持真实导出——用例 6 经真实 handler 观测 bootstrap lambda 的透传行为。
+vi.mock('../../src/main/agent/router-service', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/agent/router-service')>();
+  class FakeRouterService {
+    settleChainsOnAgentStop: Mock = vi.fn();
+    start: Mock = vi.fn();
+    stop: Mock = vi.fn();
+    routeEvent: Mock = vi.fn();
+    constructor(_opts: unknown) {
+      fakeRouterInstances.push(this);
+    }
+  }
+  return { ...actual, RouterService: FakeRouterService };
+});
+
 import {
   ensureRouterService,
   destroyRouterService,
   __resetRouterServiceForTest,
 } from '../../src/main/agent/router-bootstrap';
+import { notifyAgentStopped } from '../../src/main/agent/router-service';
 import { setBridgeRouter } from '../../src/main/agent/internal-event-bridge';
-import { RouterService } from '../../src/main/agent/router-service';
 import type { AgentRunner } from '../../src/main/agent/agent-runner';
 
 // 测试用 fake runner（不依赖真实 spawn）
@@ -59,6 +91,7 @@ function makeFakeRunner(id: string): AgentRunner {
 describe('router-bootstrap (Task 1)', () => {
   beforeEach(() => {
     __resetRouterServiceForTest();
+    fakeRouterInstances.length = 0;
     vi.clearAllMocks();
   });
 
@@ -72,7 +105,7 @@ describe('router-bootstrap (Task 1)', () => {
     // 验证传入的是 RouterService 实例（或 duck-type 兼容对象）
     const svc = (setBridgeRouter as unknown as { mock: { calls: unknown[][] } }).mock.calls[0]![0];
     expect(svc).toBeDefined();
-    expect(typeof (svc as RouterService).routeEvent).toBe('function');
+    expect(typeof (svc as { routeEvent: unknown }).routeEvent).toBe('function');
   });
 
   it('二次调用：no-op（currentRouterService 已存在）', async () => {
@@ -109,5 +142,24 @@ describe('router-bootstrap (Task 1)', () => {
     expect(() => destroyRouterService()).not.toThrow();
     // setBridgeRouter 不应被调用（无 service 可销毁）
     expect(setBridgeRouter).not.toHaveBeenCalled();
+  });
+
+  it('AL-R21/F-1：生产停止钩子把 trigger 原样透传给 settleChainsOnAgentStop', async () => {
+    const runners = new Map<string, AgentRunner>();
+    await ensureRouterService(runners);
+
+    // 生产入口（stopAgentRuntime → notifyAgentStopped）：带 system trigger 调停止钩子
+    notifyAgentStopped('inst-sub', { by: 'system', cause: '插件重载' });
+
+    // 经 bootstrap 真实绑定的 lambda 到达 RouterService 实例——instanceId 与
+    // trigger 原样（钩子若写死固定 trigger 或丢参，本用例即红）
+    expect(fakeRouterInstances).toHaveLength(1);
+    expect(fakeRouterInstances[0]!.settleChainsOnAgentStop).toHaveBeenCalledWith('inst-sub', {
+      by: 'system',
+      cause: '插件重载',
+    });
+
+    // 收尾解绑（模块级 handler 跨用例共享——与 dispatch-cancelled-receipt 同纪律）
+    destroyRouterService();
   });
 });

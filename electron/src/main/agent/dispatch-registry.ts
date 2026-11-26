@@ -60,9 +60,9 @@ export interface DispatchChainHandle {
   outcome?: ChainOutcome;
   body?: string;
   toolCallsUsed?: number;
-  /** 用户停止 agent runtime 判停（settleUserStop 置位）——回执标题行据此显示「被用户停止」而非「失败」（2026-11-04 事故 A 面） */
+  /** 止损判停置位（settleUserStop 置位，AL-R21 起含系统触发）——回执标题行据此显示「被用户停止 / 被系统中止」而非「失败」（2026-11-04 事故 A 面） */
   userStopped?: boolean;
-  /** 用户停止细分（settleUserStop 置位）——标题行据此区分「被用户停止/被用户取消/被用户暂停/被系统中止」 */
+  /** 止损细分（settleUserStop 置位）——标题行据此区分「被用户停止/被用户取消/被用户暂停/被系统中止」 */
   userStopKind?: UserStopKind;
   startedAt: number;
   /** 最近一次心跳（或注册）时刻——死亡检测基准 */
@@ -234,11 +234,12 @@ export class DispatchRegistry {
   }
 
   /**
-   * 用户停止链判停统一入口（stopAgentRuntime / 任务级取消/暂停联动）：
-   * in_flight → done failed + userStopped 置位（kind 细分标题行——W4「被用户
-   * 停止」/ 任务级「已被用户取消/已被用户暂停」）——区别于 sweepDead 的心跳
-   * 超时误判（用户动作 233 秒后曾被报成「判定无响应」，PM 据假回执误判基础
-   * 设施故障）。回执正文由调用方注入（含审计/账本实数）。幂等：非在途 → undefined。
+   * 止损链判停统一入口（stopAgentRuntime / 任务级取消/暂停联动；AL-R21 起含
+   * 系统触发的 runtime 重启）：in_flight → done failed + userStopped 置位
+   * （kind 细分标题行——W4「被用户停止」/ 任务级「被用户取消/被用户暂停」/
+   * 系统重启「被系统中止」）——区别于 sweepDead 的心跳超时误判（用户动作
+   * 233 秒后曾被报成「判定无响应」，PM 据假回执误判基础设施故障）。回执正文
+   * 由调用方注入（含审计/账本实数）。幂等：非在途 → undefined。
    */
   settleUserStop(taskId: string, body: string, kind: UserStopKind = 'runtime-stopped'): DispatchChainHandle | undefined {
     const h = this.chains.get(taskId);

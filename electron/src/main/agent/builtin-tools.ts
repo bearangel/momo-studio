@@ -84,7 +84,8 @@ export function getVirtualToolDefs(skillRegistry: SkillRegistry): LLMToolDef[] {
 
 /**
  * 为主 agent 构建 dispatch:<slug> 工具定义——每个归属的 sub agent 一个。
- * 仅主 agent 调用。执行时构建 dispatch 消息发到 team room 并等待 task_reply。
+ * 仅主 agent 调用。执行时构建 dispatch 消息发出（派出即返回——2026-11-26 §6.2，
+ * 不等待 task_reply），子 agent 的结果由系统随后自动送回主 agent。
  */
 export function getDispatchToolDefs(subAgents: SubAgentRef[]): LLMToolDef[] {
   return subAgents.map((sub) => ({
