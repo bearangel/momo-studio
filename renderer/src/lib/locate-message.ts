@@ -37,13 +37,6 @@ export type DispatchChainPredicate = (taskId: string) => boolean;
  */
 const LANE_MILESTONE_PREFIXES = ['【需裁决】', '【待验收】', '【任务链中断】'] as const;
 
-/**
- * 泳道过程行 body 前缀：链内例行过程记录，归泳道 body（不占顶层）。
- * 当前生产端唯一形态 = persistChainReceipt 的回执行；裁决超时催办、用户兜底
- * 提醒等面向用户可见性的系统行**不在**此列（保持顶层，防折叠态丢可见性）。
- * 常量单源自 receipt-meta.ts 的 RECEIPT_ROW_PREFIX（标记解析同源，D13 前缀）。
- */
-
 /** 泳道里程碑行判定（body 前缀类，sender 必须 system）——保持顶层 */
 export function isLaneMilestoneRow(msg: ImMessage): boolean {
   return msg.sender === 'system' && LANE_MILESTONE_PREFIXES.some((p) => msg.body.startsWith(p));

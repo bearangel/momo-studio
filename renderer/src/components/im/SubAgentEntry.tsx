@@ -30,7 +30,6 @@ import {
   PauseCircle,
   Send,
 } from 'lucide-react';
-import { useRef } from 'react';
 import { cn } from '../../lib/cn';
 import type { AggregatedDispatch } from '../../lib/stream-aggregator';
 import {
@@ -56,14 +55,6 @@ export interface SubAgentEntryProps {
   taskId: string | undefined;
   /** 链所属周期号（点击定位键；未分组 / 空窗 = null） */
   cycleNo: number | null;
-  /**
-   * 断开定格（Task 5 气泡衔接）：rolled 行的条目定格为断开瞬间的呈现——
-   * 首次收到 frozen=true 的那一帧快照 visual / 摘要 / 元信息（capture-on-flip），
-   * 此后链继续推进不再改写；历史加载时已 rolled 的行即 mount 帧快照
-   * （spec §9.1「同一条链在两个气泡里各有一个视图，旧气泡里的定格为断开时刻
-   * 的状态」）。live 条目（新气泡承接块）frozen 缺省 false。
-   */
-  frozen?: boolean;
 }
 
 /** EntryIcon → lucide 组件（纯渲染映射；语义单源在 entryVisualFor） */
@@ -92,7 +83,7 @@ const ENTRY_ICON: Record<EntryIcon, typeof Clock> = {
  */
 const ENTRY_TONE_CLS: Record<EntryTone, string> = BADGE_TONE_CLASSES;
 
-/** 一帧的呈现快照（断开定格的最小面：状态视觉 + 摘要 + 右侧元信息） */
+/** 条目的呈现快照面（状态视觉 + 摘要 + 右侧元信息） */
 interface EntrySnapshot {
   visual: EntryVisual;
   summary: string | null;
@@ -102,7 +93,7 @@ interface EntrySnapshot {
   toolCount: number | null;
 }
 
-export function SubAgentEntry({ segment, taskId, cycleNo, frozen = false }: SubAgentEntryProps) {
+export function SubAgentEntry({ segment, taskId, cycleNo }: SubAgentEntryProps) {
   // store 订阅粒度（接口冻结）：taskId 缺 → undefined 不订阅具体行
   const task = useTaskStore((s) => (taskId !== undefined ? s.tasks.find((t) => t.id === taskId) : undefined));
   const live = useLaneStore((s) => (taskId !== undefined ? s.laneStatusByTask.get(taskId) : undefined));
@@ -134,12 +125,7 @@ export function SubAgentEntry({ segment, taskId, cycleNo, frozen = false }: SubA
     toolCount,
   };
 
-  // 断开定格（capture-on-flip，Task 5）：首次收到 frozen 的那一帧存快照，之后
-  // 一律按快照渲染——旧气泡条目不再随链推进改写（store 订阅照旧，只是不消费）。
-  // 历史会话加载时该行为已 rolled → mount 帧即快照（等价「断开时刻的最优值」）。
-  const frozenSnapshot = useRef<EntrySnapshot | null>(null);
-  if (frozen && frozenSnapshot.current === null) frozenSnapshot.current = current;
-  const shown = frozen ? frozenSnapshot.current ?? current : current;
+  const shown = current;
 
   const StatusIcon = ENTRY_ICON[shown.visual.icon];
   const isExecutingVisual = shown.visual.icon === 'loader';
@@ -199,9 +185,7 @@ export function SubAgentEntry({ segment, taskId, cycleNo, frozen = false }: SubA
         size={12}
         strokeWidth={1.75}
         aria-hidden
-        // 定格条目不再转（Task 5 评审 Minor ⑥）：已断开的旧气泡若还在转，等于
-        // 视觉上宣称「这条链此刻仍活着」，与定格语义相反
-        className={isExecutingVisual && !frozen ? 'animate-spin' : undefined}
+        className={isExecutingVisual ? 'animate-spin' : undefined}
       />
       {/* 子 agent 名占工具名位（text-primary 同位同色，非等宽——§9.1） */}
       <span className="shrink-0 text-primary">{segment.subAgentName}</span>

@@ -20,14 +20,11 @@ import type {
   JournalEntryView,
   LaneStatus,
   TaskRow,
-  WorkspaceAgentMember,
 } from '../../ipc/types';
-import type { AggregatedDispatch } from '../../lib/stream-aggregator';
 import { useStreamStore } from '../../stores/stream.store';
 import { useSessionStore } from '../../stores/session.store';
 import { useTaskStore } from '../../stores/task.store';
 import { useLaneStore } from '../../stores/lane.store';
-import { useAgentStore } from '../../stores/agent.store';
 import { useRunPanelStore } from '../../stores/run-panel.store';
 import { AgentStreamBubble } from './AgentStreamBubble';
 
@@ -151,21 +148,6 @@ function makeLane(overrides: Partial<LaneStatus> & { taskId: string }): LaneStat
     fileChanges: 0,
     phase: 'active',
     updatedAt: 0,
-    ...overrides,
-  };
-}
-
-/** 构造 workspace agent 成员（承接块「段缺失」时 assignee 名解析源） */
-function makeMember(overrides: Partial<WorkspaceAgentMember> & { instanceId: string }): WorkspaceAgentMember {
-  return {
-    workspaceId: 'ws-1',
-    agentDefinitionId: 'def-1',
-    agentUserId: '@member:server',
-    agentName: '成员',
-    iconEmoji: '',
-    hasApiKeyOverride: false,
-    lastRunning: false,
-    createdAt: '',
     ...overrides,
   };
 }
@@ -442,68 +424,10 @@ describe('AgentStreamBubble — dispatch 段条目渲染（P3 SubAgentEntry 接�
     expect(container.querySelector('svg.lucide-send')).toBeNull();
   });
 
-  it('进度指示器显示已完成/总数计数（等待 1/2 子任务完成——回落口径）', () => {
-    // 无任务行（空窗）→ 回落段状态：completed 终态 / executing 在途 → 1/2
-    render(
-      <AgentStreamBubble
-        stream={makeStream({
-          dispatches: [
-            {
-              callId: 'd1',
-              toolName: 'dispatch:研究员',
-              subStreamSessionId: 'c1',
-              subAgentName: 'A',
-              task: '',
-              status: 'completed',
-            },
-            {
-              callId: 'd2',
-              toolName: 'dispatch:码农',
-              subStreamSessionId: 'c2',
-              subAgentName: 'B',
-              task: '',
-              status: 'executing',
-            },
-          ],
-        })}
-        message={makeMessage()}
-      />,
-    );
-    expect(screen.getByText(/等待 1\/2 子任务完成/)).toBeInTheDocument();
-  });
-
-  it('全部子任务完成时不显示进度指示器（回落终态：completed + failed）', () => {
-    render(
-      <AgentStreamBubble
-        stream={makeStream({
-          dispatches: [
-            {
-              callId: 'd1',
-              toolName: 'dispatch:研究员',
-              subStreamSessionId: 'c1',
-              subAgentName: 'A',
-              task: '',
-              status: 'completed',
-            },
-            {
-              callId: 'd2',
-              toolName: 'dispatch:码农',
-              subStreamSessionId: 'c2',
-              subAgentName: 'B',
-              task: '',
-              status: 'failed',
-            },
-          ],
-        })}
-        message={makeMessage()}
-      />,
-    );
-    expect(screen.queryByText(/子任务完成/)).not.toBeInTheDocument();
-  });
-
-  it('dispatch aborted（用户停止）计入终态：进度指示器消失 + 条目离开忙态（CircleSlash 图标）', () => {
-    // 回归锁（用户报障）：PM 停止后 dispatch 收敛为 aborted——
-    // 「等待 N/M 子任务完成」进度行与条目执行中状态都必须终止
+  it('dispatch aborted（用户停止）计入终态：条目离开忙态（CircleSlash 图标）+ 状态栏「已中断」', () => {
+    // 回归锁（用户报障）：PM 停止后 dispatch 收敛为 aborted——条目执行中状态与
+    // 流级状态栏都必须终止。「等待 N/M 子任务完成」进度行已随 Task 11 退役
+    // （等待态由回复组组级状态行承载，spec §7.6 退役清单）
     const { container } = render(
       <AgentStreamBubble
         stream={makeStream({
@@ -522,14 +446,13 @@ describe('AgentStreamBubble — dispatch 段条目渲染（P3 SubAgentEntry 接�
         message={makeMessage()}
       />,
     );
-    expect(screen.queryByText(/子任务完成/)).not.toBeInTheDocument();
     // 流级状态栏「已中断」在场；条目以 CircleSlash 图标 + 中性色呈现已中断
     // （新条目无状态文字徽标——§9.1 行形态五段无状态文字位）
     expect(screen.getByText(/已中断/)).toBeInTheDocument();
     expect(container.querySelector('svg.lucide-circle-slash')).not.toBeNull();
   });
 
-  it('计数换源（§9.1 末条，Review Focus 5）：段 status=completed 但链仍 active → 在途 1、完成 0（被打断的等待不再误判已完成）', () => {
+  it('计数换源（§9.1 末条，Review Focus 5）：段 status=completed 但链仍 active → 流式文案报 1 个子任务在途（被打断的等待不再误判已完成）', () => {
     // 种子：子 agent 消息行带 taskId（反查命中）+ 任务行 in_progress + live active
     const pmMsg = makeMessage({ id: 'm-pm', streamSessionId: 'pm-1' });
     const childMsg: ImMessage = {
@@ -546,32 +469,36 @@ describe('AgentStreamBubble — dispatch 段条目渲染（P3 SubAgentEntry 接�
       laneStatusByTask: new Map([['t-live-1', makeLane({ taskId: 't-live-1', phase: 'active' })]]),
     });
 
-    // 段工具结果落 completed（等待被打断的形态），但链实时 active → 在途 = 1
-    render(
-      <AgentStreamBubble
-        stream={makeStream({
-          status: 'streaming',
-          dispatches: [
-            {
-              callId: 'd1',
-              toolName: 'dispatch:研究员',
-              subStreamSessionId: 'sub-1',
-              subAgentName: '研究员',
-              task: '',
-              status: 'completed',
-            },
-          ],
-        })}
-        message={pmMsg}
-      />,
-    );
-    expect(screen.getByText(/等待 0\/1 子任务完成/)).toBeInTheDocument();
+    // 段工具结果落 completed（等待被打断的形态），但链实时 active → 在途 = 1。
+    // 「等待 0/1 子任务完成」进度行已随 Task 11 退役——在途计数改由流式状态文案
+    // 承载（§7.4「沿用今天的流式文案」）；文案的计数段要求族计数 > 0（既有文案
+    // 规则，非本任务改动），种一个工具调用让载体可见，断言意图不变：链实时口径
+    // 在途 = 1，而非按段 completed 误判 0。流种入 store（族计数从流表读，与
+    // 生产一致）
+    const pmStream = makeStream({
+      messageId: pmMsg.id,
+      status: 'streaming',
+      toolCalls: [{ callId: 'c1', toolName: 'read_file', args: {}, result: 'ok', success: true }],
+      dispatches: [
+        {
+          callId: 'd1',
+          toolName: 'dispatch:研究员',
+          subStreamSessionId: 'sub-1',
+          subAgentName: '研究员',
+          task: '',
+          status: 'completed',
+        },
+      ],
+    });
+    useStreamStore.setState({ streams: new Map([[pmMsg.id, pmStream]]) });
+    render(<AgentStreamBubble stream={pmStream} message={pmMsg} />);
+    expect(screen.getByText(/1 个子任务在途/)).toBeInTheDocument();
     // 同段条目本身也走链实时态（accent 执行中，而非 completed 成功色）
     const entryRow = document.querySelector<HTMLButtonElement>('button.bg-surface-active');
     expect(entryRow).not.toBeNull();
   });
 
-  it('计数换源对照：链终态（completed）+ 段 executing → 在途 0、进度行消失（口径反转的另一半）', () => {
+  it('计数换源对照：链终态（completed）+ 段 executing → 在途 0、流式文案无「子任务在途」段（口径反转的另一半）', () => {
     const pmMsg = makeMessage({ id: 'm-pm2', streamSessionId: 'pm-2' });
     const childMsg: ImMessage = {
       ...makeMessage({ id: 'm-child-2', sender: '@sub:server' }),
@@ -584,27 +511,27 @@ describe('AgentStreamBubble — dispatch 段条目渲染（P3 SubAgentEntry 接�
     });
     useTaskStore.setState({ tasks: [makeTask({ id: 't-done-1', status: 'completed' })] });
 
-    // 段 executing（旧口径会误报在途），但链任务行 completed 终态 → 在途 = 0
-    render(
-      <AgentStreamBubble
-        stream={makeStream({
-          status: 'streaming',
-          dispatches: [
-            {
-              callId: 'd1',
-              toolName: 'dispatch:研究员',
-              subStreamSessionId: 'sub-2',
-              subAgentName: '研究员',
-              task: '',
-              status: 'executing',
-            },
-          ],
-        })}
-        message={pmMsg}
-      />,
-    );
-    // 链已完成（任务行终态）→ 在途 0，进度行不渲染
-    expect(screen.queryByText(/子任务完成/)).not.toBeInTheDocument();
+    // 段 executing（旧口径会误报在途），但链任务行 completed 终态 → 在途 = 0。
+    // 载体同上：流式文案计数从流表读，种流 + 一个工具调用让计数段在场
+    const pmStream = makeStream({
+      messageId: pmMsg.id,
+      status: 'streaming',
+      toolCalls: [{ callId: 'c1', toolName: 'read_file', args: {}, result: 'ok', success: true }],
+      dispatches: [
+        {
+          callId: 'd1',
+          toolName: 'dispatch:研究员',
+          subStreamSessionId: 'sub-2',
+          subAgentName: '研究员',
+          task: '',
+          status: 'executing',
+        },
+      ],
+    });
+    useStreamStore.setState({ streams: new Map([[pmMsg.id, pmStream]]) });
+    render(<AgentStreamBubble stream={pmStream} message={pmMsg} />);
+    // 链已完成（任务行终态）→ 在途 0，流式文案无在途段
+    expect(screen.queryByText(/个子任务在途/)).not.toBeInTheDocument();
   });
 });
 
@@ -817,672 +744,22 @@ describe('AgentStreamBubble — dispatch 段链状态接线（P3：taskId 反查
   });
 });
 
-describe('AgentStreamBubble — 气泡断开衔接（§9.1 衔接段：rolled 标注 + 承接块）', () => {
-  /** 定格断言基准时刻（beforeEach 冻结系统时钟后重取——防墙钟漂移假红） */
-  let NOW = Date.now();
+// ────────────────────────────────────────────────────────────────────────────
+// 【退役说明】Task 11（spec 2026-11-26-autonomous-leader-continuous-reply §7.6）：
+// 原「气泡断开衔接（§9.1 衔接段：rolled 标注 + 承接块）」describe（18 条用例）
+// 随本提交退役——承接块（「继续等待 N 个子 agent」+ 条目重复视图）、断开定格
+// （frozen / capture-on-flip）与 rolled 状态标签覆盖在 AgentStreamBubble 上的
+// 呈现全部移除；等待态改由回复组组级状态行表达（AgentReplyGroup.test 锁
+// 「等待 N 个子 agent 返回」与 continuedBelow 断开衔接文案）。
+// 断言意图迁移：
+//   - 「非 rolled 条目随链推进 live 更新（accent → success）」→ SubAgentEntry.test
+//     改写版纯 live 用例（去掉 frozen 对照语境，断言不变）
+//   - 「段缺失回落 TaskRow.title + assignee 名」→ AgentReplyGroup.test
+//     「回执行名解析：成员表缺失回落未知成员」（同款取法在组级回执行沿用）
+//   - 「rolled 旧气泡不渲染进度行 / 二次滚动 / 承接块排除正文链 / N=0 隐藏」等
+//     → 锁的行为（承接块与定格）本身随设计退役，无对应物
+// ────────────────────────────────────────────────────────────────────────────
 
-  beforeEach(() => {
-    // 定格/耗时断言依赖「渲染时刻墙钟」的精确秒值：冻结系统时钟（Task 6 全量
-    // 实测——双 ws 并发跑时 collect→run 间隔可达数秒，「12分 34秒」漂成 35 秒，
-    // 本组用例在负载下假红）。冻结后 startedAt 差值恒定，断言逐字可复现。
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date('2026-11-25T08:00:00Z'));
-    NOW = Date.now();
-    useStreamStore.setState({ streams: new Map() });
-    useSessionStore.setState({ messagesBySession: new Map() });
-    useTaskStore.setState({ tasks: [] });
-    useLaneStore.setState({ laneStatusByTask: new Map() });
-    useAgentStore.setState({ members: [] });
-  });
-
-  afterEach(() => {
-    vi.useRealTimers();
-    useStreamStore.setState({ streams: new Map() });
-    useSessionStore.setState({ messagesBySession: new Map() });
-    useTaskStore.setState({ tasks: [] });
-    useLaneStore.setState({ laneStatusByTask: new Map() });
-    useAgentStore.setState({ members: [] });
-  });
-
-  /** 周期锚点行（cycle_anchor 载荷契约见 lib/cycle-rows.ts） */
-  function makeAnchor(
-    cycleNo: number,
-    taskIds: string[],
-    status: 'open' | 'closed' = 'open',
-  ): ImMessage {
-    return makeMessage({
-      id: `an-${cycleNo}`,
-      sender: 'system',
-      eventType: 'cycle_anchor',
-      body: JSON.stringify({ cycleNo, taskIds, status }),
-    });
-  }
-
-  /** 旧气泡流里的派发段（承接块「taskId→段反查」的段来源） */
-  function makeDispatchSeg(
-    overrides: Partial<AggregatedDispatch> & { subStreamSessionId: string; subAgentName: string },
-  ): AggregatedDispatch {
-    return {
-      callId: `d-${overrides.subStreamSessionId}`,
-      toolName: `dispatch:${overrides.subAgentName}`,
-      task: '',
-      status: 'completed',
-      ...overrides,
-    };
-  }
-
-  /**
-   * 断开场景种子（生产形态）：旧行 pm-1（已 rolled）+ 当前行 pm-1#roll1
-   * + 未闭合周期 #2（t-1/t-2）+ 两条链的子消息行（ss-1/ss-2 → taskId 反查）
-   * + 旧气泡流里的两条派发段（承接块条目名/摘要来源）。
-   */
-  function seedRolledSession(): { oldMsg: ImMessage; rollMsg: ImMessage } {
-    const oldMsg = makeMessage({ id: 'm-old', streamSessionId: 'pm-1', status: 'done' });
-    const rollMsg = makeMessage({ id: 'm-roll', streamSessionId: 'pm-1#roll1', status: 'streaming' });
-    const child1 = makeMessage({
-      id: 'm-c1',
-      sender: '@sub:server',
-      streamSessionId: 'ss-1',
-      parentStreamSessionId: 'pm-1',
-      taskId: 't-1',
-    });
-    const child2 = makeMessage({
-      id: 'm-c2',
-      sender: '@sub:server',
-      streamSessionId: 'ss-2',
-      parentStreamSessionId: 'pm-1',
-      taskId: 't-2',
-    });
-    useSessionStore.setState({
-      messagesBySession: new Map([
-        [oldMsg.sessionId, [makeAnchor(2, ['t-1', 't-2']), oldMsg, child1, child2, rollMsg]],
-      ]),
-    });
-    useStreamStore.setState({
-      streams: new Map([
-        [
-          'm-old',
-          makeStream({
-            messageId: 'm-old',
-            status: 'done',
-            dispatches: [
-              makeDispatchSeg({ subStreamSessionId: 'ss-1', subAgentName: 'coder' }),
-              makeDispatchSeg({ subStreamSessionId: 'ss-2', subAgentName: 'req-analyst' }),
-            ],
-          }),
-        ],
-      ]),
-    });
-    return { oldMsg, rollMsg };
-  }
-
-  /** 两条链的实时态（t-1 执行中 / t-2 等待答复） */
-  function seedTwoChains(): void {
-    useTaskStore.setState({
-      tasks: [
-        makeTask({ id: 't-1', status: 'in_progress', title: '为登录页补齐 E2E 断言', startedAt: NOW - 754_000 }),
-        makeTask({ id: 't-2', status: 'waiting_human', title: '梳理支付模块需求边界', startedAt: NOW - 492_000 }),
-      ],
-    });
-    useLaneStore.setState({
-      laneStatusByTask: new Map([
-        ['t-1', makeLane({ taskId: 't-1', phase: 'active', toolCalls: 5 })],
-        ['t-2', makeLane({ taskId: 't-2', phase: 'waiting_human' })],
-      ]),
-    });
-  }
-
-  it('rolled 旧气泡状态标签覆盖为「已收到你的补充，回应见下方」+ Hourglass（不再是终结勾选）', () => {
-    const { oldMsg } = seedRolledSession();
-    const dispatch = makeDispatchSeg({ subStreamSessionId: 'ss-1', subAgentName: 'coder' });
-    const { container } = render(
-      <AgentStreamBubble
-        stream={makeStream({
-          messageId: 'm-old',
-          status: 'done',
-          dispatches: [dispatch],
-          segments: [{ kind: 'dispatch', ...dispatch }],
-        })}
-        message={oldMsg}
-      />,
-    );
-    const chip = screen.getByText('已收到你的补充，回应见下方');
-    expect(chip).toBeInTheDocument();
-    // 覆盖而非并存：「已结束」不再出现
-    expect(screen.queryByText('已结束')).not.toBeInTheDocument();
-    // 图标换 Hourglass（预览 D 组 After：回合仍在继续，不是终结态）
-    expect(chip.querySelector('svg.lucide-hourglass')).not.toBeNull();
-    expect(chip.querySelector('svg.lucide-circle-check')).toBeNull();
-    // P3-R14：徽章 tone = 预览 D-After 的 plain（surface-3/text-secondary），
-    // 不再沿用 done 的 success 绿——绿底绿沙漏仍在喊「完成」（评审 I-3）
-    expect(chip.className).toContain('bg-surface-3');
-    expect(chip.className).toContain('text-secondary');
-    expect(chip.className).not.toContain('bg-status-success-tint');
-    expect(chip.className).not.toContain('text-status-success');
-    // 状态行结构不变（圆角徽章容器仍在）
-    expect(chip.className).toContain('rounded');
-    expect(container.querySelector('button')).not.toBeNull();
-  });
-
-  it('对照：无 roll 行的正常结束行仍显示「已结束」（覆盖只作用于 rolled 行）', () => {
-    const msg = makeMessage({ id: 'm-pm', streamSessionId: 'pm-1', status: 'done' });
-    useSessionStore.setState({ messagesBySession: new Map([[msg.sessionId, [msg]]]) });
-    render(<AgentStreamBubble stream={makeStream({ messageId: 'm-pm', status: 'done', text: '完成' })} message={msg} />);
-    expect(screen.getByText('已结束')).toBeInTheDocument();
-    expect(screen.queryByText('已收到你的补充，回应见下方')).not.toBeInTheDocument();
-  });
-
-  it('历史加载已 rolled → 旧气泡条目定格断开时刻：链随后推 completed + 工具 9 次，条目不变', () => {
-    const { oldMsg } = seedRolledSession();
-    useTaskStore.setState({
-      tasks: [makeTask({ id: 't-1', status: 'in_progress', startedAt: NOW - 754_000 })],
-    });
-    useLaneStore.setState({
-      laneStatusByTask: new Map([['t-1', makeLane({ taskId: 't-1', phase: 'active', toolCalls: 5 })]]),
-    });
-    const dispatch = makeDispatchSeg({ subStreamSessionId: 'ss-1', subAgentName: 'coder', status: 'executing' });
-    const stream = makeStream({
-      messageId: 'm-old',
-      status: 'done',
-      dispatches: [dispatch],
-      segments: [{ kind: 'dispatch', ...dispatch }],
-    });
-    const { container, rerender } = render(<AgentStreamBubble stream={stream} message={oldMsg} />);
-    // 断开时刻：accent 执行中 + 「12分 34秒 · 工具 5 次」
-    expect(container.querySelector('button.bg-surface-active')).not.toBeNull();
-    expect(screen.getByText('12分 34秒 · 工具 5 次')).toBeInTheDocument();
-
-    // 链继续跑（任务行 completed + lane terminal + 工具 9 次）；
-    // 终审 M-2：区间必须物理可能（完成晚于开始）——旧 fixture completedAt 早于
-    // startedAt，被 clamp 成「0分 00秒」，下方 `queryByText('18分 40秒')` 负断言
-    // 恒真（不校验任何东西）。真实区间 = 18分 40秒，负断言才是有效对照。
-    act(() => {
-      useTaskStore.setState({
-        tasks: [
-          makeTask({ id: 't-1', status: 'completed', startedAt: NOW - 1_120_000, completedAt: NOW }),
-        ],
-      });
-      useLaneStore.setState({
-        laneStatusByTask: new Map([['t-1', makeLane({ taskId: 't-1', phase: 'terminal', toolCalls: 9 })]]),
-      });
-    });
-    rerender(<AgentStreamBubble stream={stream} message={oldMsg} />);
-
-    // 定格：仍执行中视觉 + 元信息不变（未随链推进改写为「已验收 / 18分 40秒」）
-    expect(container.querySelector('button.bg-surface-active')).not.toBeNull();
-    expect(container.querySelector('button.bg-status-success-tint')).toBeNull();
-    expect(screen.getByText('12分 34秒 · 工具 5 次')).toBeInTheDocument();
-    expect(screen.queryByText('18分 40秒')).not.toBeInTheDocument();
-  });
-
-  it('capture-on-flip：气泡在断开瞬间翻成 rolled，快照取那一刻的值（此后不更新）', () => {
-    const oldMsg = makeMessage({ id: 'm-old', streamSessionId: 'pm-1', status: 'done' });
-    const rollMsg = makeMessage({ id: 'm-roll', streamSessionId: 'pm-1#roll1', status: 'streaming' });
-    const child = makeMessage({
-      id: 'm-c1',
-      sender: '@sub:server',
-      streamSessionId: 'ss-1',
-      parentStreamSessionId: 'pm-1',
-      taskId: 't-1',
-    });
-    // 先回到「尚未断开」：会话里只有旧行 + 子链行（roll 行未到）
-    useSessionStore.setState({
-      messagesBySession: new Map([[oldMsg.sessionId, [makeAnchor(2, ['t-1']), oldMsg, child]]]),
-    });
-    useTaskStore.setState({
-      tasks: [makeTask({ id: 't-1', status: 'in_progress', startedAt: NOW - 754_000 })],
-    });
-    useLaneStore.setState({
-      laneStatusByTask: new Map([['t-1', makeLane({ taskId: 't-1', phase: 'active', toolCalls: 5 })]]),
-    });
-    const dispatch = makeDispatchSeg({ subStreamSessionId: 'ss-1', subAgentName: 'coder', status: 'executing' });
-    const { container, rerender } = render(
-      <AgentStreamBubble
-        stream={makeStream({
-          messageId: 'm-old',
-          status: 'streaming',
-          dispatches: [dispatch],
-          segments: [{ kind: 'dispatch', ...dispatch }],
-        })}
-        message={oldMsg}
-      />,
-    );
-    expect(container.querySelector('button.bg-surface-active')).not.toBeNull();
-
-    // 断开瞬间：roll 行落库 + 本行终态化为 done → 快照此刻（active / 工具 5 次）
-    act(() => {
-      useSessionStore.setState({
-        messagesBySession: new Map([[oldMsg.sessionId, [makeAnchor(2, ['t-1']), oldMsg, child, rollMsg]]]),
-      });
-    });
-    const doneStream = makeStream({
-      messageId: 'm-old',
-      status: 'done',
-      dispatches: [dispatch],
-      segments: [{ kind: 'dispatch', ...dispatch }],
-    });
-    rerender(<AgentStreamBubble stream={doneStream} message={oldMsg} />);
-    expect(screen.getByText('已收到你的补充，回应见下方')).toBeInTheDocument();
-
-    // 翻转后链推进 → 快照不更新
-    act(() => {
-      useTaskStore.setState({
-        tasks: [makeTask({ id: 't-1', status: 'completed', startedAt: NOW - 754_000, completedAt: NOW - 60_000 })],
-      });
-      useLaneStore.setState({
-        laneStatusByTask: new Map([['t-1', makeLane({ taskId: 't-1', phase: 'terminal', toolCalls: 9 })]]),
-      });
-    });
-    rerender(<AgentStreamBubble stream={doneStream} message={oldMsg} />);
-    expect(container.querySelector('button.bg-surface-active')).not.toBeNull();
-    expect(screen.getByText('12分 34秒 · 工具 5 次')).toBeInTheDocument();
-  });
-
-  it('对照：非 rolled（无 roll 行）气泡条目随链推进更新（accent → 已验收 success）', () => {
-    const msg = makeMessage({ id: 'm-pm', streamSessionId: 'pm-1', status: 'streaming' });
-    const child = makeMessage({
-      id: 'm-c1',
-      sender: '@sub:server',
-      streamSessionId: 'ss-1',
-      parentStreamSessionId: 'pm-1',
-      taskId: 't-1',
-    });
-    useSessionStore.setState({ messagesBySession: new Map([[msg.sessionId, [msg, child]]]) });
-    useTaskStore.setState({ tasks: [makeTask({ id: 't-1', status: 'in_progress' })] });
-    useLaneStore.setState({
-      laneStatusByTask: new Map([['t-1', makeLane({ taskId: 't-1', phase: 'active' })]]),
-    });
-    const dispatch = makeDispatchSeg({ subStreamSessionId: 'ss-1', subAgentName: 'coder', status: 'executing' });
-    const stream = makeStream({
-      messageId: 'm-pm',
-      status: 'streaming',
-      dispatches: [dispatch],
-      segments: [{ kind: 'dispatch', ...dispatch }],
-    });
-    const { container, rerender } = render(<AgentStreamBubble stream={stream} message={msg} />);
-    expect(container.querySelector('button.bg-surface-active')).not.toBeNull();
-    act(() => {
-      useTaskStore.setState({ tasks: [makeTask({ id: 't-1', status: 'completed' })] });
-    });
-    rerender(<AgentStreamBubble stream={stream} message={msg} />);
-    // 未冻结 → 跟随链推进显示已验收（success）
-    expect(container.querySelector('button.bg-status-success-tint')).not.toBeNull();
-  });
-
-  it('锁 9：等待被注入打断后条目仍显示执行中与耗时；链提交后（承接块 live）显示等待裁决', () => {
-    const { oldMsg, rollMsg } = seedRolledSession();
-    seedTwoChains();
-
-    // 旧气泡（已被补充消息断开）：条目定格在断开时刻——执行中 + 耗时 + 工具次数
-    const oldDispatch = makeDispatchSeg({ subStreamSessionId: 'ss-1', subAgentName: 'coder', status: 'executing' });
-    const oldView = render(
-      <AgentStreamBubble
-        stream={makeStream({
-          messageId: 'm-old',
-          status: 'done',
-          dispatches: [oldDispatch],
-          segments: [{ kind: 'dispatch', ...oldDispatch }],
-        })}
-        message={oldMsg}
-      />,
-    );
-    // 新气泡（#roll 后缀行）：承接块 live 视图（同一条链的第二个视图）
-    const rollView = render(
-      <AgentStreamBubble
-        stream={makeStream({ messageId: 'm-roll', status: 'streaming', text: '收到，继续等。' })}
-        message={rollMsg}
-      />,
-    );
-
-    // ① 被打断 ≠ 已完成：原派发调用已返回，但链还在跑——条目仍显示执行中与耗时
-    expect(within(oldView.container).getByText('已收到你的补充，回应见下方')).toBeInTheDocument();
-    expect(oldView.container.querySelector('button.bg-surface-active')).not.toBeNull();
-    expect(within(oldView.container).getByText('12分 34秒 · 工具 5 次')).toBeInTheDocument();
-
-    // 承接块 live 同口径：断开时刻那条链仍未收口
-    const coderEntry = (): HTMLElement => {
-      const block = within(rollView.container).getByTestId('roll-carry-block');
-      return within(block).getByText('coder').closest('button')!;
-    };
-    expect(coderEntry().className).toContain('bg-surface-active');
-    expect(coderEntry().textContent).toContain('12分 34秒 · 工具 5 次');
-
-    // ② 链提交（submitted = 已交付待队长裁决）→ 承接块条目翻「等待裁决」
-    //    （CircleCheck + warning 色调；§9.2 label 不进 DOM，按图标/色调断）
-    act(() => {
-      useTaskStore.setState({
-        tasks: [
-          makeTask({
-            id: 't-1',
-            status: 'submitted',
-            title: '为登录页补齐 E2E 断言',
-            startedAt: NOW - 754_000,
-            submittedAt: NOW - 60_000,
-          }),
-          makeTask({ id: 't-2', status: 'waiting_human', title: '梳理支付模块需求边界', startedAt: NOW - 492_000 }),
-        ],
-      });
-      useLaneStore.setState({
-        laneStatusByTask: new Map([
-          // 终审 M-3：seed 必须带工具计数，否则 `not.toContain('工具')` 在
-          // 「等待裁决不显示工具次数」回归时也恒过（恒 null 恒过 = 假锁）
-          ['t-1', makeLane({ taskId: 't-1', phase: 'waiting_leader', toolCalls: 9 })],
-          ['t-2', makeLane({ taskId: 't-2', phase: 'waiting_human' })],
-        ]),
-      });
-    });
-    expect(coderEntry().className).toContain('bg-status-warning-tint');
-    expect(coderEntry().querySelector('svg.lucide-circle-check')).not.toBeNull();
-    // 等待裁决只给耗时（P3-R11），耗时定格在 submittedAt 界点
-    expect(coderEntry().textContent).toContain('11分 34秒');
-    expect(coderEntry().textContent).not.toContain('工具');
-
-    // 旧气泡仍定格（断开时刻的执行中），不随链提交改写
-    expect(oldView.container.querySelector('button.bg-surface-active')).not.toBeNull();
-    expect(within(oldView.container).getByText('12分 34秒 · 工具 5 次')).toBeInTheDocument();
-  });
-
-  it('P3-R15（终审 M-1）：rolled 旧气泡不渲染进度行（在途归新气泡承接块），非 rolled 行照常', () => {
-    const { oldMsg } = seedRolledSession();
-    seedTwoChains();
-    const dispatch = makeDispatchSeg({ subStreamSessionId: 'ss-1', subAgentName: 'coder', status: 'executing' });
-    const bubbleOf = (messageId: string, ssi: string, status: 'done' | 'streaming') => (
-      <AgentStreamBubble
-        stream={makeStream({
-          messageId,
-          status,
-          dispatches: [dispatch],
-          segments: [{ kind: 'dispatch', ...dispatch }],
-        })}
-        message={messageId === 'm-old' ? oldMsg : makeMessage({ id: messageId, streamSessionId: ssi, status })}
-      />
-    );
-    // rolled 行：t-1 仍在途（进度行本会显示「等待 0/1 子任务完成」）——已定格的
-    // 旧气泡不该再有一行活的在途播报（与新气泡承接块自相矛盾）
-    const oldView = render(bubbleOf('m-old', 'pm-1', 'done'));
-    expect(within(oldView.container).queryByText(/等待 \d+\/\d+ 子任务完成/)).toBeNull();
-    oldView.unmount();
-
-    // 对照：非 rolled 行同种子照常渲染进度行（同一派发段 / 同一在途链）
-    const plainView = render(bubbleOf('m-plain', 'pm-9', 'streaming'));
-    expect(within(plainView.container).getByText('等待 0/1 子任务完成')).toBeInTheDocument();
-  });
-
-  it('新气泡（#roll 后缀行）开头承接块：「继续等待 2 个子 agent」+ 条目重复视图 + live 更新；逐步收口后整块隐藏', () => {
-    const { rollMsg } = seedRolledSession();
-    seedTwoChains();
-    const body = '收到，超时上限我会同步给 coder。';
-    render(
-      <AgentStreamBubble
-        stream={makeStream({ messageId: 'm-roll', status: 'streaming', text: body })}
-        message={rollMsg}
-      />,
-    );
-
-    const block = screen.getByTestId('roll-carry-block');
-    const line = screen.getByTestId('roll-carry-line');
-    // 文案逐字（预览 D 组定值）+ N = 未闭合周期在途链数
-    expect(line.textContent).toBe('继续等待 2 个子 agent');
-    // Hourglass 12px + warning 色
-    const icon = line.querySelector('svg.lucide-hourglass');
-    expect(icon).not.toBeNull();
-    expect(icon!.getAttribute('width')).toBe('12');
-    expect(icon!.getAttribute('class')).toContain('text-status-warning');
-    // 承接块位置：气泡开头（先于正文）
-    const bodyEl = screen.getByText(body);
-    expect(block.compareDocumentPosition(bodyEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-
-    // 条目重复视图（live）：名/摘要来自旧气泡派发段反查 + 任务行 title
-    expect(within(block).getByText('coder')).toBeInTheDocument();
-    expect(within(block).getByText('req-analyst')).toBeInTheDocument();
-    expect(within(block).getByText('为登录页补齐 E2E 断言')).toBeInTheDocument();
-    expect(within(block).getByText('梳理支付模块需求边界')).toBeInTheDocument();
-    // 承接块条目 live：t-1 执行中带工具次数
-    expect(within(block).getByText('12分 34秒 · 工具 5 次')).toBeInTheDocument();
-
-    // live 更新：工具数 5 → 6 即时反映（重复视图是 live，不是快照）
-    act(() => {
-      useLaneStore.setState({
-        laneStatusByTask: new Map([
-          ['t-1', makeLane({ taskId: 't-1', phase: 'active', toolCalls: 6 })],
-          ['t-2', makeLane({ taskId: 't-2', phase: 'waiting_human' })],
-        ]),
-      });
-    });
-    expect(within(screen.getByTestId('roll-carry-block')).getByText('12分 34秒 · 工具 6 次')).toBeInTheDocument();
-
-    // t-2 收口 → N=1，其条目离场
-    act(() => {
-      useTaskStore.setState({
-        tasks: [
-          makeTask({ id: 't-1', status: 'in_progress', title: '为登录页补齐 E2E 断言', startedAt: NOW - 754_000 }),
-          makeTask({ id: 't-2', status: 'completed', title: '梳理支付模块需求边界', startedAt: NOW - 492_000 }),
-        ],
-      });
-    });
-    expect(screen.getByTestId('roll-carry-line').textContent).toBe('继续等待 1 个子 agent');
-    expect(within(screen.getByTestId('roll-carry-block')).queryByText('req-analyst')).not.toBeInTheDocument();
-
-    // 全部收口（N=0）→ 整块隐藏（P3-R4）
-    act(() => {
-      useTaskStore.setState({
-        tasks: [
-          makeTask({ id: 't-1', status: 'completed', title: '为登录页补齐 E2E 断言' }),
-          makeTask({ id: 't-2', status: 'completed', title: '梳理支付模块需求边界' }),
-        ],
-      });
-    });
-    expect(screen.queryByTestId('roll-carry-block')).not.toBeInTheDocument();
-    expect(screen.queryByText(/继续等待/)).not.toBeInTheDocument();
-  });
-
-  it('中间代承接行（双 roll）只给断开标注 + 定格条目，不渲染 live 承接块（评审 I-1：P3-R5 不冲突）', () => {
-    const oldMsg = makeMessage({ id: 'm-old', streamSessionId: 'pm-1', status: 'done' });
-    const midMsg = makeMessage({ id: 'm-mid', streamSessionId: 'pm-1#roll1', status: 'done' });
-    const latestMsg = makeMessage({ id: 'm-latest', streamSessionId: 'pm-1#roll1#roll2', status: 'streaming' });
-    const child = makeMessage({
-      id: 'm-c1',
-      sender: '@sub:server',
-      streamSessionId: 'ss-1',
-      parentStreamSessionId: 'pm-1',
-      taskId: 't-1',
-    });
-    useSessionStore.setState({
-      messagesBySession: new Map([
-        [oldMsg.sessionId, [makeAnchor(2, ['t-1']), oldMsg, child, midMsg, latestMsg]],
-      ]),
-    });
-    useTaskStore.setState({
-      tasks: [makeTask({ id: 't-1', status: 'in_progress', title: '为登录页补齐 E2E 断言' })],
-    });
-    useLaneStore.setState({
-      laneStatusByTask: new Map([['t-1', makeLane({ taskId: 't-1', phase: 'active', toolCalls: 5 })]]),
-    });
-    const dispatch = makeDispatchSeg({ subStreamSessionId: 'ss-1', subAgentName: 'coder', status: 'executing' });
-    const midStream = makeStream({
-      messageId: 'm-mid',
-      status: 'done',
-      dispatches: [dispatch],
-      segments: [{ kind: 'dispatch', ...dispatch }],
-    });
-
-    // 中间代（a#roll1）：自身已被再滚 → 断开标注 + 定格条目，没有 live 承接块
-    const { rerender } = render(<AgentStreamBubble stream={midStream} message={midMsg} />);
-    expect(screen.getByText('已收到你的补充，回应见下方')).toBeInTheDocument();
-    expect(screen.getByText('coder')).toBeInTheDocument();
-    expect(screen.queryByTestId('roll-carry-block')).not.toBeInTheDocument();
-    expect(screen.queryByText(/继续等待/)).not.toBeInTheDocument();
-
-    // 最新代（a#roll1#roll2）：承接块在场且 N 不重复计数
-    rerender(
-      <AgentStreamBubble
-        stream={makeStream({ messageId: 'm-latest', status: 'streaming', text: '继续' })}
-        message={latestMsg}
-      />,
-    );
-    expect(screen.getByTestId('roll-carry-line').textContent).toBe('继续等待 1 个子 agent');
-  });
-
-  it('承接块排除正文已渲染的链（P3-R13）：本行派发段含 t-1 → t-1 只在正文一份且不计入 N', () => {
-    const { rollMsg } = seedRolledSession();
-    seedTwoChains();
-    const ownDispatch = makeDispatchSeg({
-      subStreamSessionId: 'ss-1',
-      subAgentName: 'coder',
-      status: 'executing',
-    });
-    render(
-      <AgentStreamBubble
-        stream={makeStream({
-          messageId: 'm-roll',
-          status: 'streaming',
-          dispatches: [ownDispatch],
-          segments: [{ kind: 'dispatch', ...ownDispatch }],
-        })}
-        message={rollMsg}
-      />,
-    );
-    // N = 承接块行数（t-2 一条）；正文已有的 t-1 不重复
-    expect(screen.getByTestId('roll-carry-line').textContent).toBe('继续等待 1 个子 agent');
-    const block = screen.getByTestId('roll-carry-block');
-    expect(within(block).getByText('req-analyst')).toBeInTheDocument();
-    expect(within(block).queryByText('coder')).not.toBeInTheDocument();
-    // 同一气泡内 coder 只出现一次（正文条目）
-    expect(screen.getAllByText('coder')).toHaveLength(1);
-  });
-
-  it('承接块位于气泡最开头（先于待办区与正文——brief「气泡开头」字面）', () => {
-    const { rollMsg } = seedRolledSession();
-    seedTwoChains();
-    render(
-      <AgentStreamBubble
-        stream={makeStream({
-          messageId: 'm-roll',
-          status: 'streaming',
-          text: '继续',
-          todos: [{ id: 'td-1', subject: '补齐断言', status: 'in_progress' }],
-        })}
-        message={rollMsg}
-      />,
-    );
-    const block = screen.getByTestId('roll-carry-block');
-    const todoHeader = screen.getByText('任务');
-    const bodyEl = screen.getByText('继续');
-    expect(block.compareDocumentPosition(todoHeader) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(block.compareDocumentPosition(bodyEl) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  });
-
-  it('承接块起始即 N=0（未闭合周期链全收口）→ 整块不渲染（含标题行）', () => {
-    const { rollMsg } = seedRolledSession();
-    useTaskStore.setState({
-      tasks: [
-        makeTask({ id: 't-1', status: 'completed' }),
-        makeTask({ id: 't-2', status: 'cancelled' }),
-      ],
-    });
-    render(
-      <AgentStreamBubble
-        stream={makeStream({ messageId: 'm-roll', status: 'streaming', text: '继续' })}
-        message={rollMsg}
-      />,
-    );
-    expect(screen.queryByTestId('roll-carry-block')).not.toBeInTheDocument();
-    expect(screen.queryByText(/继续等待/)).not.toBeInTheDocument();
-  });
-
-  it('段缺失（链无派发段可反查）→ 条目回落 TaskRow.title + assignee 名', () => {
-    const { rollMsg } = seedRolledSession();
-    const orphan = makeMessage({
-      id: 'm-c3',
-      sender: '@sub:server',
-      streamSessionId: 'ss-3',
-      parentStreamSessionId: 'pm-1',
-      taskId: 't-3',
-    });
-    // 会话内加一条未被旧气泡段覆盖的链（t-3），并置入未闭合周期
-    useSessionStore.setState({
-      messagesBySession: new Map([
-        [
-          rollMsg.sessionId,
-          [makeAnchor(2, ['t-3']), makeMessage({ id: 'm-old', streamSessionId: 'pm-1', status: 'done' }), orphan, rollMsg],
-        ],
-      ]),
-    });
-    useAgentStore.setState({ members: [makeMember({ instanceId: 'inst-x', agentName: 'req-analyst' })] });
-    useTaskStore.setState({
-      tasks: [
-        makeTask({
-          id: 't-3',
-          status: 'waiting_human',
-          title: '梳理支付模块需求边界',
-          assigneeAgentId: 'inst-x',
-          startedAt: NOW - 492_000,
-        }),
-      ],
-    });
-    render(
-      <AgentStreamBubble
-        stream={makeStream({ messageId: 'm-roll', status: 'streaming', text: '继续' })}
-        message={rollMsg}
-      />,
-    );
-    const block = screen.getByTestId('roll-carry-block');
-    expect(screen.getByTestId('roll-carry-line').textContent).toBe('继续等待 1 个子 agent');
-    expect(within(block).getByText('req-analyst')).toBeInTheDocument();
-    expect(within(block).getByText('梳理支付模块需求边界')).toBeInTheDocument();
-    expect(within(block).getByText('8分 12秒')).toBeInTheDocument();
-  });
-
-  it('错误路径：roll 行在场但无未闭合周期（锚点皆 closed / 无锚点）→ 承接块不渲染', () => {
-    const { rollMsg } = seedRolledSession();
-    useSessionStore.setState({
-      messagesBySession: new Map([
-        [
-          rollMsg.sessionId,
-          [
-            makeAnchor(2, ['t-1', 't-2'], 'closed'),
-            makeMessage({ id: 'm-old', streamSessionId: 'pm-1', status: 'done' }),
-            rollMsg,
-          ],
-        ],
-      ]),
-    });
-    useTaskStore.setState({
-      tasks: [makeTask({ id: 't-1', status: 'in_progress' }), makeTask({ id: 't-2', status: 'in_progress' })],
-    });
-    render(
-      <AgentStreamBubble
-        stream={makeStream({ messageId: 'm-roll', status: 'streaming', text: '继续' })}
-        message={rollMsg}
-      />,
-    );
-    expect(screen.queryByTestId('roll-carry-block')).not.toBeInTheDocument();
-  });
-
-  it('二次滚动：a#roll1 行被再滚为 a#roll1#roll2 → 该行同样覆盖标注（两代前缀都在 rolled 集）', () => {
-    const gen1 = makeMessage({ id: 'm-g1', streamSessionId: 'pm-1#roll1', status: 'done' });
-    const gen2 = makeMessage({ id: 'm-g2', streamSessionId: 'pm-1#roll1#roll2', status: 'streaming' });
-    useSessionStore.setState({ messagesBySession: new Map([[gen1.sessionId, [gen1, gen2]]]) });
-    render(<AgentStreamBubble stream={makeStream({ messageId: 'm-g1', status: 'done', text: '第一代' })} message={gen1} />);
-    expect(screen.getByText('已收到你的补充，回应见下方')).toBeInTheDocument();
-    expect(screen.queryByText('已结束')).not.toBeInTheDocument();
-  });
-
-  it('无 roll 会话零影响：普通流式气泡无承接块、无覆盖文案', () => {
-    const msg = makeMessage({ id: 'm-plain', streamSessionId: 'pm-9', status: 'streaming' });
-    useSessionStore.setState({ messagesBySession: new Map([[msg.sessionId, [msg]]]) });
-    render(
-      <AgentStreamBubble
-        stream={makeStream({ messageId: 'm-plain', status: 'streaming', text: '普通正文' })}
-        message={msg}
-      />,
-    );
-    expect(screen.queryByTestId('roll-carry-block')).not.toBeInTheDocument();
-    expect(screen.queryByText(/继续等待/)).not.toBeInTheDocument();
-    expect(screen.queryByText('已收到你的补充，回应见下方')).not.toBeInTheDocument();
-    expect(screen.getByText('普通正文')).toBeInTheDocument();
-  });
-});
 
 describe('AgentStreamBubble — 只读工具分组（v2.1）', () => {
   beforeEach(() => {
