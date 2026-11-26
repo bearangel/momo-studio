@@ -32,6 +32,59 @@ export function buildReceiptMeta(meta: ReceiptMeta): string {
 }
 
 /**
+ * 回执行状态枚举守卫（解析 / 校验单点——读侧不得自抄枚举，写侧加枚举值时
+ * 此处是唯一跟进点；漏跟进会在解析出口显式拒绝而非静默判假）。
+ */
+export function isReceiptStatus(value: unknown): value is ReceiptStatus {
+  return (
+    value === 'completed' ||
+    value === 'failed' ||
+    value === 'needs_input' ||
+    value === 'cancelled'
+  );
+}
+
+/**
+ * 解析 messages.context_json 的回执结构化标记（§8）。逐字段形状校验：
+ * kind='receipt'、taskId 非空字符串、round 正整数、status 四枚举之一——
+ * 形状不合（坏 JSON / 非对象 / 缺键 / 非法枚举）返回 null，按无标记处理。
+ * 读侧消费点：turn-reconstructor 的回执行同键去重与图片重发窗口跳过
+ * （单一来源——写侧加枚举值不会让读侧静默判假，AL 补充 7）。
+ */
+export function parseReceiptMeta(contextJson: string | null): ReceiptMeta | null {
+  if (contextJson === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(contextJson);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null) return null;
+  const v = parsed as { kind?: unknown; taskId?: unknown; round?: unknown; status?: unknown };
+  if (v.kind !== 'receipt') return null;
+  if (typeof v.taskId !== 'string' || v.taskId.length === 0) return null;
+  if (typeof v.round !== 'number' || !Number.isInteger(v.round) || v.round < 1) return null;
+  if (!isReceiptStatus(v.status)) return null;
+  return { kind: 'receipt', taskId: v.taskId, round: v.round, status: v.status };
+}
+
+/**
+ * 解析 steer 事件载荷里内嵌的回执标记（设计 §6.8 落库形状
+ * {taskId, round, status}——无 kind 键，与 context_json 标记形状不同源）。
+ * 形状校验规则与 parseReceiptMeta 一致（taskId 非空串 / round 正整数 /
+ * status 走同一枚举守卫）；形状不合返回 null（按普通用户补充处理，老载荷
+ * 无 receipt 字段恒走此分支，历史零行为变化）。
+ */
+export function parseSteerReceiptMeta(value: unknown): ReceiptMeta | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const v = value as { taskId?: unknown; round?: unknown; status?: unknown };
+  if (typeof v.taskId !== 'string' || v.taskId.length === 0) return null;
+  if (typeof v.round !== 'number' || !Number.isInteger(v.round) || v.round < 1) return null;
+  if (!isReceiptStatus(v.status)) return null;
+  return { kind: 'receipt', taskId: v.taskId, round: v.round, status: v.status };
+}
+
+/**
  * 回执行去重键的任务侧部分：`${taskId}#${round}`（spec §6.3 按「会话 + taskId +
  * 轮次」去重；投递队列等后续消费方以此为链回执的身份键）。
  */

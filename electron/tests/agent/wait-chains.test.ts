@@ -405,15 +405,17 @@ describe('②③④ wait_chains 执行体（dispatch-wait 级）', () => {
     const p1 = dispatchAndWait('ui', 'A 任务', cfg, 'ss-r1', 'ss-pm-w7');
     const taskId = dispatchContents()[0]!.task_id as string;
     // 判定序 ② 集门在 ③ pendingReplies 之前：链需先入周期链集，才会到达
-    // 「已在本轮 dispatch 等待中」note（真实稳态 = 派发→锚点→cycle-context 回程）
+    // 「已在本轮 wait_chains 等待中」note（唯一注册等待的是 wait_chains 自己
+    // ——派发不等待后 dispatch 不再注册等待，旧文案「dispatch 等待中」失真）
     applyCycleContext(sessChatId, 1, [taskId]);
 
     const r = await executeWaitChains([taskId], cfg, sessChatId, 'ss-pm-w7');
     expect(r.done).toHaveLength(0);
     expect(r.notes).toHaveLength(1);
     expect(r.notes[0]).toContain(taskId);
-    expect(r.notes[0]).toContain('等待');
-    expect(__pendingWaitCountForTest()).toBe(1); // 只有原 dispatch 的注册，未重复
+    expect(r.notes[0]).toContain('已在本轮 wait_chains 等待中');
+    expect(r.notes[0]).not.toContain('dispatch 等待中');
+    expect(__pendingWaitCountForTest()).toBe(1); // 只有原 wait_chains 的注册，未重复
 
     // 原等待不受扰：settle 正常送达
     handleTaskReply({ task_id: taskId, status: 'completed', body: '结果A' });

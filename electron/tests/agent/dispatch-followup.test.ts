@@ -285,6 +285,24 @@ describe('executeFollowup 不等待语义（2026-11-26 §6.2）', () => {
     expect(rejectMsg).toBe(`任务链 ${CHAIN} 上一轮仍在进行中——等待它返回后再追问`);
     expect(rejectMsg).not.toContain('自动送达');
   });
+
+  it('发送抛错 → 先回滚刚标记的本地在途再原样抛出（不留永不清除的在途标记）', async () => {
+    const CHAIN = 'T-chain-send-throw';
+    seedFirstRound(CHAIN);
+    // 进程边界注入故障：INTERNAL_EVENT 发送即抛（sendInternalEvent 的
+    // process.send 调用点同步抛错——先标记后发送的顺序下，不回滚会留下一枚
+    // 永不清除的在途标记，同链追问从此被「上一轮仍在进行中」永久拒绝）
+    process.send = ((): never => {
+      throw new Error('IPC 通道炸了');
+    }) as NonNullable<typeof process.send>;
+    try {
+      await expect(executeFollowup(CHAIN, '问', makeConfig(), sessChatId)).rejects.toThrow('IPC 通道炸了');
+    } finally {
+      process.send = originalSend;
+    }
+    // 回滚：标记不在册（抛错路径不残留），追问可重试
+    expect(__localInFlightForTest()).not.toContain(CHAIN);
+  });
 });
 
 // ══════════════════════════════════════════════════════════════════════════

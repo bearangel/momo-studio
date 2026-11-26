@@ -143,7 +143,9 @@ export function __pendingWaitCountForTest(): number {
 // === 本地在途链集（派发不等待——设计 2026-11-26 §6.2） ===
 
 /**
- * 本地在途链集：派出 / 追问发出即标记，终态回执进入 handleTaskReply 即清除。
+ * 本地在途链集：派出 / 追问发出即标记，终态回执进入 handleTaskReply 即清除
+ * （回合启动重放 cacheReplayReceipts 同样逐条清除——AL-R13：队长空闲期落定
+ * 的回执进不了 handleTaskReply 清除点，重放是它唯一的清除机会）。
  * 与 pendingReplies 的语义区别：它不代表「有等待者挂起」（派发不再注册等待），
  * 只代表「本进程侧已知该链有一轮在途」——executeFollowup 校验 b（同链无在途轮）
  * 据此拒绝并发轮次，常驻运行时进程内跨回合持续有效。生命周期与 pendingReplies
@@ -157,8 +159,10 @@ export function markLocalInFlight(taskId: string): void {
 }
 
 /**
- * 终态回执落定即清除（handleTaskReply 消费）。调用点在解析成功、状态非
- * in_progress 之后——任何终态回执（有没有等待者都算）都经过那里。
+ * 本地在途标记清除。两个消费点：① handleTaskReply——终态回执落定即清除
+ * （调用点在解析成功、状态非 in_progress 之后，任何终态回执都经过那里）；
+ * ② 回执注入 drain（runtime-entry）与回合启动重放（cacheReplayReceipts）——
+ * 回执被读进上下文 / 随新回合重放即视为本轮已落定（AL-R13）。
  */
 export function clearLocalInFlight(taskId: string): void {
   localInFlightChains.delete(taskId);
@@ -272,6 +276,12 @@ export function clearCachedReceipt(taskId: string): void {
  * 由该处按入缓存身份发（空串身份沿既有周期链集回执的消费确认语义）。
  * 逐条写入走 enforceWaitReceiptsCap（与 cacheChainReceipt 同一不变量）；
  * 同 taskId 重写即覆盖（以最新回执为准）。
+ *
+ * 本地在途清除（AL-R13）：对**每一条**重放的回执调用 clearLocalInFlight——
+ * 队长空闲期落定的终态回执进不了 handleTaskReply 的清除点（主进程只把回执
+ * 推给正在跑的回合），而队长的运行时是常驻的、本地在途集跨回合存活；重放
+ * 即视为该链本轮已落定，不清则「空闲 → 链完成 → 叫起 → 追问」这条最常见
+ * 的流程里，追问会被永久拒绝「上一轮仍在进行中」。
  */
 export function cacheReplayReceipts(receipts: CycleReplayReceipt[]): void {
   for (const r of receipts) {
@@ -282,6 +292,7 @@ export function cacheReplayReceipts(receipts: CycleReplayReceipt[]): void {
       ackSessionId: '',
       ackAgentUserId: '',
     });
+    clearLocalInFlight(r.taskId);
     enforceWaitReceiptsCap();
   }
 }
@@ -1066,9 +1077,16 @@ export async function executeFollowup(
   clearCachedReceipt(taskId);
 
   // 派发不等待（§6.2）：标记本地在途后发出追问事件，立即返回确认文案——
-  // 回复不再占用本回合，到达后由系统自动送回主 agent
+  // 回复不再占用本回合，到达后由系统自动送回主 agent。先标记后发送的顺序
+  // 下发送一旦抛错会留下永不清除的在途标记（同链追问被永久拒绝），用
+  // try/catch 回滚：清掉刚标记的再原样抛出（错误语义不变，LLM 侧可见真因）
   markLocalInFlight(taskId);
-  sendDispatchEvent(executionSessionId, config.agentUserId, { ...content });
+  try {
+    sendDispatchEvent(executionSessionId, config.agentUserId, { ...content });
+  } catch (err) {
+    clearLocalInFlight(taskId);
+    throw err;
+  }
 
   return followupAckText(taskId);
 }
@@ -1200,8 +1218,11 @@ export function handleTaskReply(content: Record<string, unknown>): void {
         );
         return;
       }
-      // 迟到终态（已超时或已处理，且不属于任何周期链集）
-      console.warn(`[dispatch] 收到迟到的 task_reply（taskId=${reply.task_id}, status=${reply.status}）— 已超时或已处理`);
+      // 迟到的终态回执（无等待者、不在任何周期链集）——派发不等待后这是
+      // **常态路径**（主进程只把回执推给正在跑的回合，队长空闲时几乎恒走
+      // 此路），warn 会刷日志面：降级 trace 留痕。结果不丢：主进程投递队列
+      // 按 D19 核对已读确认，未确认的回执在空闲边沿重投，子进程按需重放。
+      trace('← reply: 迟到终态回执（无等待者 / 集外）', { taskId: reply.task_id, status: reply.status });
     }
     return;
   }
@@ -1317,7 +1338,8 @@ export interface WaitChainsResult {
  *   2. 不在本会话当前周期链集（cycleGuardScope 快照；含无周期语境的空集）
  *      → note 拒绝不整体失败。
  *      interruptedChains 册不再是准入条件（只保留作迟到回执入缓存的身份来源）。
- *   3. pendingReplies 已持有（同轮并行 dispatch 在等）→ 不重复注册，note 说明
+ *   3. pendingReplies 已持有（wait_chains 是派发不等待后唯一注册等待的入口
+ *      ——同轮对同链的重复等待）→ 不重复注册，note 说明
  *   4. 其余（集内在途链）→ 复用 waitForTaskReply 注册等待。集内即周期语境
  *      在场——等待不武装 stage 超时；pmStream 在册，后续注入 / 周期中止
  *      仍可再次中断本等待
@@ -1378,9 +1400,10 @@ export async function executeWaitChains(
       continue;
     }
 
-    // ③ 已在等待中（同轮并行 dispatch）→ 不重复注册，note 说明
+    // ③ 已在等待中（wait_chains 是派发不等待后唯一注册等待的入口——
+    // 同轮对同链的第二次 wait_chains）→ 不重复注册，note 说明
     if (pendingReplies.has(taskId)) {
-      notes.push(`任务链 ${taskId} 已在本轮 dispatch 等待中——回执将由该等待送达，无需重复等待`);
+      notes.push(`任务链 ${taskId} 已在本轮 wait_chains 等待中——回执将由该等待送达，无需重复等待`);
       continue;
     }
 

@@ -55,6 +55,8 @@ import {
   cycleGuardScope,
   handleCycleGuardResponseIpc,
   executeWaitChains,
+  markLocalInFlight,
+  __localInFlightForTest,
   WAIT_RECEIPTS_CAP,
   __resetCycleStateForTest,
   __pendingWaitCountForTest,
@@ -398,6 +400,19 @@ describe('cacheReplayReceipts（回执重放入缓存）', () => {
     } finally {
       process.send = originalSend;
     }
+  });
+
+  it('重放回执逐条清除本地在途标记（AL-R13：队长空闲→链完成→叫起→追问不被「上一轮仍在进行中」拒绝）', () => {
+    // 场景：上一回合派出的链在其空闲期落定（终态回执进不了 handleTaskReply
+    // 的清除点——主进程只把回执推给正在跑的回合）；队长的运行时是常驻的，
+    // 本地在途集跨回合存活。不清的话新回合重放该链回执后，追问会被永久拒绝。
+    markLocalInFlight('t-9');
+    expect(__localInFlightForTest()).toContain('t-9');
+    cacheReplayReceipts([
+      { taskId: 't-9', status: 'completed', body: '结果', toolCallsUsed: 5 },
+    ]);
+    // 重放即视为该链本轮已落定——本地在途标记逐条清除（AL-R13 控制方裁定）
+    expect(__localInFlightForTest()).not.toContain('t-9');
   });
 
   it('空数组 → no-op 不抛不写', () => {

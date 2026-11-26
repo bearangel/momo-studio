@@ -258,6 +258,24 @@ describe('派发与追问不等待（设计 2026-11-26 §6.2）', () => {
     // 追问不再被「上一轮仍在进行中」拒绝
     await expect(executeFollowup(taskId, '继续', makeConfig(), sessChatId, 's-pm')).resolves.toContain('已发出追问');
   });
+
+  it('AL-R10 补：畸形或未知状态的回执不清除本地在途标记（清除点在解析成功且非 in_progress 之后）', async () => {
+    const { taskId } = await executeDispatch('ui', '做点事', makeConfig(), 's-sub', 's-pm', sessChatId);
+    seedChainFirstRow(taskId);
+    // 未知状态值（parseTaskReply 拒收）→ 解析失败早退，不清除
+    handleTaskReply({ task_id: taskId, status: 'mystery', body: 'x', tool_calls_used: 0 });
+    expect(__localInFlightForTest()).toContain(taskId);
+    // 畸形载荷（缺 body / 缺 status）→ 同样早退，不清除
+    handleTaskReply({ task_id: taskId });
+    handleTaskReply({ task_id: taskId, status: 'completed' });
+    expect(__localInFlightForTest()).toContain(taskId);
+    // in_progress 心跳不是终态 → 不清除
+    handleTaskReply({ task_id: taskId, status: 'in_progress', body: '跑着', tool_calls_used: 1 });
+    expect(__localInFlightForTest()).toContain(taskId);
+    // 正常终态仍清除（特征对照）
+    handleTaskReply({ task_id: taskId, status: 'completed', body: '结果', tool_calls_used: 0 });
+    expect(__localInFlightForTest()).not.toContain(taskId);
+  });
 });
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -473,13 +491,15 @@ describe('等待机器语义（waitForTaskReply 原语）', () => {
     expect(warns()).toEqual([]);
   });
 
-  it('集外回执：不进缓存、不发 ack，按迟到回执记 warn', () => {
+  it('集外回执：不进缓存、不发 ack、零 warn（派发不等待后这是常态路径——D19 主进程只推给在跑回合）', () => {
     applyCycleContext('sess-1', 1, ['t1']);
     handleTaskReply({ task_id: 't2', status: 'completed', body: '无关', tool_calls_used: 0 });
     expect(getCachedReceipt('t2')).toBeUndefined();
     expect(ackEvents()).toEqual([]);
-    expect(warns()).toHaveLength(1);
-    expect(warns()[0]).toContain('t2');
+    // 无等待者且不在任何周期链集的终态回执是常态路径（派发不等待后队长几乎
+    // 总走这条）——warn 降级为 trace，不再刷日志面；回执不丢：主进程投递队列
+    // / 空闲补投按 D19 重投，子进程按需重放
+    expect(warns()).toEqual([]);
   });
 
   it('周期闭合后到达的回执不再进缓存（链集随周期语境一并失效）', () => {

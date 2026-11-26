@@ -46,6 +46,10 @@ import {
 import { TOOL_RESULT_MAX_LEN, TRUNCATED_MARKER } from '../compaction/serialize';
 import { listEventsByMessage, type MessageEventRow } from '../storage/messages/events-repo';
 import { mapsToUserRole } from './sender-role';
+// 回执结构化标记的解析 / 校验单源（AL 补充 7）：读侧不再自抄四枚举——
+// context_json 标记与 steer 载荷内嵌标记都走 receipt-meta 的解析器，
+// 写侧将来加枚举值时读侧自动跟进（不会静默判假）
+import { parseReceiptMeta, parseSteerReceiptMeta, receiptKey } from './receipt-meta';
 import type { MessageContext } from '../../../../renderer/src/ipc/types';
 
 /** 孤儿 tool_call（中断时未回 result）的合成 tool result 文案 */
@@ -264,67 +268,17 @@ function shapeValidImages(v: unknown): MessageContext['images'] | null {
 }
 
 /**
- * 回执行 context_json 结构化标记解析（spec 2026-11-26 §8）：解析并逐字段形状
- * 校验 {kind:'receipt', taskId:string, round:正整数, status:四枚举之一}——形状
- * 不合返回 null（按无标记处理，与读侧「形状不合按无标记」纪律一致）。
- * 消费点：① rebuildSessionContext 步骤② 的回执行同键去重判定；② 构造
- * imageReplayTargets 时跳过回执行——回执行虽是用户轮进对话流，但其 context_json
- * 不是 MessageContext，不得占「近 2 轮图片重发」窗口位（否则派发收工后的汇总
- * 回合，用户上一条带图消息会被挤出窗口）。
+ * 回执行 context_json 结构化标记解析：走 receipt-meta.parseReceiptMeta 单源
+ * （AL 补充 7）——形状不合返回 null（按无标记处理，与读侧「形状不合按无标记」
+ * 纪律一致）。消费点：① rebuildSessionContext 步骤② 的回执行同键去重判定；
+ * ② 构造 imageReplayTargets 时跳过回执行——回执行虽是用户轮进对话流，但其
+ * context_json 不是 MessageContext，不得占「近 2 轮图片重发」窗口位（否则
+ * 派发收工后的汇总回合，用户上一条带图消息会被挤出窗口）。
  */
-function parseReceiptContext(contextJson: string | null): {
-  taskId: string;
-  round: number;
-  status: string;
-} | null {
-  if (contextJson === null) return null;
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(contextJson);
-  } catch {
-    return null;
-  }
-  if (typeof parsed !== 'object' || parsed === null) return null;
-  const v = parsed as { kind?: unknown; taskId?: unknown; round?: unknown; status?: unknown };
-  if (v.kind !== 'receipt') return null;
-  if (typeof v.taskId !== 'string' || v.taskId.length === 0) return null;
-  if (typeof v.round !== 'number' || !Number.isInteger(v.round) || v.round < 1) return null;
-  if (
-    v.status !== 'completed' &&
-    v.status !== 'failed' &&
-    v.status !== 'needs_input' &&
-    v.status !== 'cancelled'
-  ) {
-    return null;
-  }
-  return { taskId: v.taskId, round: v.round, status: v.status };
-}
+const parseReceiptContext = parseReceiptMeta;
 
-/**
- * steer 事件载荷里内嵌的回执标记解析（设计 2026-11-26 §6.8）：形状
- * {taskId:string, round:正整数, status:四枚举之一}（无 kind 键——与
- * context_json 的标记形状不同源）。形状不合返回 null（按普通用户补充处理，
- * 历史零行为变化——老载荷无 receipt 字段恒走此分支）。
- */
-function parseSteerReceipt(value: unknown): {
-  taskId: string;
-  round: number;
-  status: 'completed' | 'failed' | 'needs_input' | 'cancelled';
-} | null {
-  if (typeof value !== 'object' || value === null) return null;
-  const v = value as { taskId?: unknown; round?: unknown; status?: unknown };
-  if (typeof v.taskId !== 'string' || v.taskId.length === 0) return null;
-  if (typeof v.round !== 'number' || !Number.isInteger(v.round) || v.round < 1) return null;
-  if (
-    v.status !== 'completed' &&
-    v.status !== 'failed' &&
-    v.status !== 'needs_input' &&
-    v.status !== 'cancelled'
-  ) {
-    return null;
-  }
-  return { taskId: v.taskId, round: v.round, status: v.status };
-}
+/** steer 事件载荷内嵌回执标记解析：走 receipt-meta.parseSteerReceiptMeta 单源 */
+const parseSteerReceipt = parseSteerReceiptMeta;
 
 /**
  * 只读 images 的 expander 复用入口（Task 9 共享读取 helper）：
@@ -492,7 +446,7 @@ function rebuildStreamMessages(
         // ——步骤② 对时间窗内的回执行做同键去重
         const receipt = parseSteerReceipt(ev.payload.receipt);
         if (receipt !== null) {
-          receiptSteerKeys.push(`${receipt.taskId}#${receipt.round}`);
+          receiptSteerKeys.push(receiptKey(receipt.taskId, receipt.round));
         }
         // 其后是否仍有输出（drain 判定）；会话重建模式下未 drain 也渲染
         //（其后无任何输出，事件位渲染与流末渲染时序等价）
@@ -749,7 +703,7 @@ export function rebuildSessionContext(
         //（D18：空闲期落行 / 注入事件缺失时落库行是唯一呈现形态）
         const receipt = parseReceiptContext(u.row.contextJson);
         if (receipt !== null) {
-          const key = `${receipt.taskId}#${receipt.round}`;
+          const key = receiptKey(receipt.taskId, receipt.round);
           return !families.some((f) => f.receiptSteerKeys.includes(key));
         }
         // 既有 steer 行去重：窗内 owner 行 = steer 消息行（先落库、后由族内
