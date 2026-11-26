@@ -2,12 +2,14 @@
 //
 // v2.9 事件驱动 dispatch（spec 2026-09-24）：RouterService 自动送达链路测试。
 // P1 runtime（2026-11-24 单回合响应）：链事件不再唤醒队长新回合——未消费的
-// 回执只落库为链内系统行。覆盖：
-//   1. followup 链终态 → PM 空闲即落回执行（dispatch-result 行落库 + 推送；
-//      不再 routeUserChat systemKickoff 唤醒）
-//   2. PM 忙碌 → 落行推迟至 onPmIdle 边沿（busy 门保留）
-//   3. 非 followup（bg/sync）链：未经历 PM 空闲快照 → 不落行（回合内消费模型）；
-//      markPmIdle 后在途翻转 → 落行
+// 回执只落库为链内系统行。2026-11-26 起落行即时化（D11）与行形状更新（D18），
+// 覆盖：
+//   1. followup 链终态 → 即时落回执行（dispatch-result 行落库 + 推送；不带流
+//      id、context_json 带结构化回执标记；不再 routeUserChat systemKickoff 唤醒）
+//   2. PM 忙碌 → 也即时落行（D11：busy 门不再推迟落行；idle 边沿只余查重
+//      兜底与落库失败补试）
+//   3. 非 followup（bg/sync）链：markPmIdle 后在途翻转 → 落行（「未经历空闲
+//      快照不落行」旧口径已随 D11 即时落行退役）
 //   4. in_progress 心跳：registry 续命、不触发落行
 //   5. routeDispatch 同链在途重复轮 → 拒绝（steer 提示 PM，不重复 executeTask）
 //
@@ -183,12 +185,16 @@ describe('followup 终态自动送达', () => {
 
     // 消息行已落库：sender=system（spec §5.2：回执行系统角色落库，非 owner）
     // + taskId=链 ID（进链历史，后续 followup 重建聚合）
-    // + streamSessionId 独立生成（链内系统行，不再与唤醒流共享——唤醒已退役）
+    // + 不带 streamSessionId（2026-11-26 D18：带流 id 的系统行会被会话历史
+    //   重建当空流族整族丢弃，回执永不进主 agent 后续回合的历史）
     const rows = listMessagesBySession(sessChatId).filter((r) => r.taskId === 'T-fu-1');
     expect(rows).toHaveLength(1);
     expect(rows[0]?.sender).toBe('system'); // spec §5.2：回执行系统角色落库
     expect(rows[0]?.body).toContain('追问的完整答复');
-    expect((rows[0]?.streamSessionId ?? '').length).toBeGreaterThan(0);
+    expect(rows[0]?.streamSessionId).toBeNull();
+    // §8：context_json 是合法回执标记（键序固定 kind,taskId,round,status）
+    const meta = JSON.parse(rows[0]?.contextJson ?? '{}') as Record<string, unknown>;
+    expect(meta).toEqual({ kind: 'receipt', taskId: 'T-fu-1', round: 1, status: 'completed' });
 
     // §6.4 推送回归锁（P0-2 前科）：回执行随落库实时推送 renderer——删掉
     // persistChainReceipt 里的 pushSessionMessage 一行则此处红（行在 DB，重启前不可见）
@@ -199,7 +205,7 @@ describe('followup 终态自动送达', () => {
     expect(pushed[0]?.id).toBe(rows[0]?.id); // 推送即落库行（同一 MessageRow 直通）
   });
 
-  it('PM 忙碌 → 落行推迟（busy 门）；onPmIdle 边沿补落', async () => {
+  it('PM 忙碌 → 也即时落行（D11：busy 门不再推迟落行）；idle 边沿不重复落', async () => {
     dispatchRegistry.register({
       taskId: 'T-fu-2',
       pmAssignmentId: 'inst-pm',
@@ -218,44 +224,28 @@ describe('followup 终态自动送达', () => {
       null,
       'inst-pm',
     );
-    expect(spies.executeTask).not.toHaveBeenCalled();
-    // busy 门：PM 回合中不落行（留待 idle 边沿）
-    expect(hasReceiptRow(sessChatId, 'T-fu-2')).toBe(false);
-
-    // PM 回合结束（busy 归零）→ AgentRunner onIdle 边沿 → 补落
-    spies.setBusy(false);
-    svc.onPmIdle('inst-pm');
+    expect(spies.executeTask).not.toHaveBeenCalled(); // 落行不唤醒
+    // D11：链落定即落行，不等主 agent 空闲——busy 中行已在库，带结构化标记
     expect(hasReceiptRow(sessChatId, 'T-fu-2')).toBe(true);
     const rows = listMessagesBySession(sessChatId).filter((r) => r.taskId === 'T-fu-2');
+    expect(rows).toHaveLength(1);
     expect(rows[0]?.body).toContain('已失败');
     expect(rows[0]?.body).toContain('执行失败详情');
+    expect(rows[0]?.streamSessionId).toBeNull(); // D18：不带流 id
+    const meta = JSON.parse(rows[0]?.contextJson ?? '{}') as Record<string, unknown>;
+    expect(meta).toMatchObject({ kind: 'receipt', taskId: 'T-fu-2', round: 1, status: 'failed' });
+
+    // idle 边沿补试通道不重复落行（按「会话+taskId+轮次」查重兜底）
+    spies.setBusy(false);
+    svc.onPmIdle('inst-pm');
+    expect(listMessagesBySession(sessChatId).filter((r) => r.taskId === 'T-fu-2')).toHaveLength(1);
     expect(spies.executeTask).not.toHaveBeenCalled();
   });
 });
 
 describe('非 followup 链投递边界', () => {
-  it('bg/sync 链：未经历空闲快照 → 终态不落行（回合内 gather 消费模型）', async () => {
-    dispatchRegistry.register({
-      taskId: 'T-bg-1',
-      pmAssignmentId: 'inst-pm',
-      subAssignmentId: 'inst-sub',
-      sessionId: sessChatId,
-      isFollowupRound: false,
-    });
-    const { runner, spies } = mkRunner(false);
-    const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
-
-    await svc.routeEvent(
-      mkEvent('io.momo-studio.task_reply', {
-        task_id: 'T-bg-1', status: 'completed', body: 'bg 结果', reply_to: 'inst-pm',
-      }, sessChatId),
-      'owner',
-      null,
-      'inst-pm',
-    );
-    expect(spies.executeTask).not.toHaveBeenCalled();
-    expect(hasReceiptRow(sessChatId, 'T-bg-1')).toBe(false);
-  });
+  // 「未经历空闲快照 → 终态不落行（T-bg-1）」已随 D11 即时落行退役（2026-11-26）：
+  // 落行不再依赖 PM 空闲快照，链落定即落行——该用例锁定的是被推翻的旧行为。
 
   it('链在途期间 PM 回合结束（markPmIdle）→ 迟到终态落行（bg 挂起不丢失）', async () => {
     dispatchRegistry.register({
@@ -638,10 +628,12 @@ describe('B6 落行串行化（同步逐条 + delivered 查重）', () => {
 });
 
 // ══════════════════════════════════════════════════════════════════════════
-// B4（质量 review）：强制退出补投 + 复用前补投。
+// B4（质量 review）：强制退出补投。「复用前补投」两用例（T-reuse-1 /
+// T-reuse-busy）已随 D11 即时落行与 routeDispatch 补落分支退役（2026-11-26）：
+// 链落定即落行后，done 链不再存在「从未落行」的迟到形态。
 // ══════════════════════════════════════════════════════════════════════════
 
-describe('B4 强制退出补投 + 复用前补投', () => {
+describe('B4 强制退出补投', () => {
   it('done-未落行的 bg 链：正常收尾 onPmIdle 不补落；forcedExit=true 补落（不唤醒）', async () => {
     dispatchRegistry.register({
       taskId: 'T-forced-1',
@@ -667,75 +659,6 @@ describe('B4 强制退出补投 + 复用前补投', () => {
     const rows = listMessagesBySession(sessChatId).filter((r) => r.taskId === 'T-forced-1');
     expect(rows[0]?.body).toContain('回合内完成的结果');
     expect(spies.executeTask).not.toHaveBeenCalled();
-  });
-
-  it('复用 done-未落行链（routeDispatch 前置补落）→ 上一轮结果落行为链内系统行', async () => {
-    dispatchRegistry.register({
-      taskId: 'T-reuse-1',
-      pmAssignmentId: 'inst-pm',
-      subAssignmentId: 'inst-sub',
-      sessionId: sessChatId,
-      isFollowupRound: false,
-    });
-    dispatchRegistry.settle('T-reuse-1', 'completed', '上一轮未投递的结果', 1);
-
-    const { runner: subRunner, spies: subSpies } = mkRunner(false);
-    const { runner: pmRunner, spies: pmSpies } = mkRunner(false);
-    const svc = new RouterService({
-      runners: new Map([['inst-sub', subRunner], ['inst-pm', pmRunner]]),
-    });
-
-    // 新一轮派发复用该链 → 前置补落：上一轮回执行入链历史 + 新轮正常派发
-    await svc.routeEvent(
-      mkEvent('io.momo-studio.dispatch', {
-        body: '新一轮', task_id: 'T-reuse-1', dispatch_from: 'inst-pm', dispatch_to: 'inst-sub',
-      }, sessChatId, 'agent-pm-01'),
-      'owner', null, 'inst-sub',
-    );
-    expect(subSpies.executeTask).toHaveBeenCalledTimes(1); // 新轮派发
-    expect(hasReceiptRow(sessChatId, 'T-reuse-1')).toBe(true); // 上一轮补落
-    const rows = listMessagesBySession(sessChatId).filter((r) => r.taskId === 'T-reuse-1');
-    expect(rows[0]?.body).toContain('上一轮未投递的结果');
-    expect(pmSpies.executeTask).not.toHaveBeenCalled(); // 不唤醒
-    // 链已复位为新一轮在途
-    expect(dispatchRegistry.get('T-reuse-1')?.status).toBe('in_flight');
-    expect(dispatchRegistry.get('T-reuse-1')?.round).toBe(2);
-  });
-
-  it('R3 回归锁：PM 忙碌时复用链 → 补投挂起不并发投递；idle 边沿送达（串行化不绕过）', async () => {
-    dispatchRegistry.register({
-      taskId: 'T-reuse-busy',
-      pmAssignmentId: 'inst-pm',
-      subAssignmentId: 'inst-sub',
-      sessionId: sessChatId,
-      isFollowupRound: false,
-    });
-    dispatchRegistry.settle('T-reuse-busy', 'completed', '忙碌期补投的结果', 1);
-
-    const { runner: subRunner } = mkRunner(false);
-    const { runner: pmRunner, spies: pmSpies } = mkRunner(true); // PM 在回合中
-    const setBusy = pmSpies.setBusy;
-    const svc = new RouterService({
-      runners: new Map([['inst-sub', subRunner], ['inst-pm', pmRunner]]),
-    });
-
-    await svc.routeEvent(
-      mkEvent('io.momo-studio.dispatch', {
-        body: '新轮', task_id: 'T-reuse-busy', dispatch_from: 'inst-pm', dispatch_to: 'inst-sub',
-      }, sessChatId, 'agent-pm-01'),
-      'owner', null, 'inst-sub',
-    );
-    // busy 门生效：PM 回合中不落行（补落推迟到 idle 边沿）
-    expect(pmSpies.executeTask).not.toHaveBeenCalled();
-    expect(hasReceiptRow(sessChatId, 'T-reuse-busy')).toBe(false);
-
-    // 回合结束 → idle 边沿 → 补落回执行（不唤醒）
-    setBusy(false);
-    svc.onPmIdle('inst-pm');
-    expect(hasReceiptRow(sessChatId, 'T-reuse-busy')).toBe(true);
-    const rows = listMessagesBySession(sessChatId).filter((r) => r.taskId === 'T-reuse-busy');
-    expect(rows[0]?.body).toContain('忙碌期补投的结果');
-    expect(pmSpies.executeTask).not.toHaveBeenCalled();
   });
 });
 

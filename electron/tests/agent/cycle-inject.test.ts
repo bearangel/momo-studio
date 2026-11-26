@@ -671,10 +671,12 @@ describe('②⑤⑥b 主进程侧：裁决 steer 注入 / 回落 / 收割（Rout
     expect(steerBody).toContain(ADJUDICATION.title);
     expect(steerCtx).toBeUndefined();
     expect(steerKind).toBe('adjudication');
-    // 不唤醒新回合（spec §10：改为挂起回合注入）、不落唤醒行
+    // 不唤醒新回合（spec §10：改为挂起回合注入）、不落独立【需裁决】行。
+    // 2026-11-26 §6.3：需裁决并入统一回执行（正文内层含裁决模板标题【需裁决】），
+    // 存在性判定须按行首前缀——子串判定会被统一回执误判（AL-R4）
     expect(pmExec).not.toHaveBeenCalled();
     expect(
-      listMessagesBySession(sessChatId).some((r) => r.body.includes('【需裁决】')),
+      listMessagesBySession(sessChatId).some((r) => r.body.startsWith('【需裁决】')),
     ).toBe(false);
     // 链 waiting_leader 语义不变：in_flight + outcome=needs_input + run/task waiting_human
     const h = dispatchRegistry.get('T-adj-inject');

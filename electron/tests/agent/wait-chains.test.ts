@@ -850,7 +850,7 @@ function mkEvent(type: string, content: Record<string, unknown>, sender: string)
 }
 
 describe('① 主进程侧：消费确认防唤醒风暴（RouterService 级）', () => {
-  it('wait_chains 消费链 ack → registry delivered → 空闲零补投零唤醒行；对照组（无 ack）唤醒机器照常', async () => {
+  it('wait_chains 消费链 ack → registry delivered → 空闲零补投零唤醒（回执行已即时落库）；对照组（无 ack）唤醒机器照常', async () => {
     const pm = mkMockRunner();
     const sub = mkMockRunner();
     const svc = new RouterService({
@@ -909,17 +909,19 @@ describe('① 主进程侧：消费确认防唤醒风暴（RouterService 级）'
       );
     }
 
-    // 回合结束（PM 空闲快照 + 强制截断补投窗口全开）→ 零补投、零唤醒行、零新回合
+    // 回合结束（PM 空闲快照 + 强制截断补投窗口全开）→ 零补投、零唤醒、零新回合
     dispatchRegistry.markPmIdle('inst-pm', { deliverSettledUndelivered: true, roundStartedAt: 0 });
     expect(dispatchRegistry.takeNextDeliverable('inst-pm')).toBeUndefined();
     expect(pm.executeTask).not.toHaveBeenCalled();
-    // C1-I1 验收句：零独立唤醒——无任何「回执自动送达」唤醒 system 行
-    //（routeDispatch 落的周期锚点行是周期模型合法产物，不计入唤醒）
+    // C1-I1 验收句（2026-11-26 D11 更新）：ack 防的是「已消费回执的补投风暴」
+    // ——补投队列零候选、零唤醒。回执行不再由空闲边沿补投产出（即时落行）：
+    // 3 条回执行在 settle 时已落库，「空闲零回执行」的旧断言随 D11 退役
+    //（routeDispatch 落的周期锚点行是周期模型合法产物，不计入）
     expect(
       listMessagesBySession(sessChatId).filter(
         (r) => r.sender === 'system' && r.body.includes('回执自动送达'),
       ),
-    ).toHaveLength(0);
+    ).toHaveLength(3);
 
     // 对照组（3 新链，PM 未消费无 ack）：空闲后补投机器照常——wait_chains
     // 不吞结果语义，只防「已消费回执的重复补投风暴」
