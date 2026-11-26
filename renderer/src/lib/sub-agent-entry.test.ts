@@ -299,32 +299,38 @@ describe('isChainInFlight（Task 5 评审 Minor ②：链口径在途谓词，�
   });
 });
 
-describe('isChainExecuting（AL-R31：回复组等待态单源——链「仍在执行」谓词）', () => {
-  it('执行相两值（active / queued）与 standby → 仍在执行；waiting_leader / waiting_human 是「等人」→ 不算', () => {
-    // active：仍在跑（附录 A 第 3 步的 coder-fix）
-    expect(isChainExecuting(makeTask({ id: 't1', status: 'in_progress' }), makeLane({ taskId: 't1', phase: 'active' }))).toBe(true);
-    // queued / standby：非终态且非等人——仍在执行侧（待续期链按主进程口径仍算在途）
-    expect(isChainExecuting(makeTask({ id: 't1', status: 'in_progress' }), makeLane({ taskId: 't1', phase: 'queued' }))).toBe(true);
-    expect(isChainExecuting(makeTask({ id: 't1', status: 'in_progress' }), makeLane({ taskId: 't1', phase: 'standby' }))).toBe(true);
-    // 已提交待验收（submitted → waiting_leader）：不算在途
-    expect(isChainExecuting(makeTask({ id: 't1', status: 'submitted' }), makeLane({ taskId: 't1', phase: 'waiting_leader' }))).toBe(false);
-    // 等用户答复（waiting_human）：不算在途
-    expect(isChainExecuting(makeTask({ id: 't1', status: 'waiting_human' }), makeLane({ taskId: 't1', phase: 'waiting_human' }))).toBe(false);
+describe('isChainExecuting（AL-R31 + R-8 补充裁定：回复组等待态单源——链「仍在执行」谓词）', () => {
+  // 表驱动逐格对照 deriveLanePhase 的相位枚举（LanePhase 六值全覆盖）：
+  // 在途 = 相位不属于 { terminal, waiting_leader, waiting_human, standby }。
+  // standby（任务 paused，用户暂停）不算——主进程在用户暂停时已结算该链并
+  // 立即投递（Task 6），不再等它（与主进程攒齐判定在 standby 一格上的差异
+  // 见 R-8 裁定）。
+  const sixPhases: Array<[LanePhase, boolean]> = [
+    ['active', true],
+    ['queued', true],
+    ['waiting_leader', false],
+    ['waiting_human', false],
+    ['standby', false],
+    ['terminal', false],
+  ];
+
+  it('任务行 in_progress + live 相位 → 六相位逐格', () => {
+    for (const [phase, expected] of sixPhases) {
+      expect(isChainExecuting(makeTask({ id: 't1', status: 'in_progress' }), makeLane({ taskId: 't1', phase }))).toBe(expected);
+    }
   });
 
-  it('终态三值 → 不在执行；任务行终态压过 live 陈旧执行态', () => {
+  it('任务行缺 + live 相位 → 六相位逐格（live 单独在场不构成 chain 口径的任务行真值，但相位可判）', () => {
+    for (const [phase, expected] of sixPhases) {
+      expect(isChainExecuting(undefined, makeLane({ taskId: 't1', phase }))).toBe(expected);
+    }
+  });
+
+  it('任务行终态压过 live 陈旧执行态；双缺 → queued 兜底（非终态、非等人、非暂停）', () => {
     expect(isChainExecuting(makeTask({ id: 't1', status: 'completed' }), undefined)).toBe(false);
     expect(isChainExecuting(makeTask({ id: 't1', status: 'failed' }), undefined)).toBe(false);
     expect(isChainExecuting(makeTask({ id: 't1', status: 'cancelled' }), undefined)).toBe(false);
     expect(isChainExecuting(makeTask({ id: 't1', status: 'completed' }), makeLane({ taskId: 't1', phase: 'active' }))).toBe(false);
-  });
-
-  it('任务行缺 + live 在场 → 按 live 相位（口径与 isChainInFlight 同构，仅排除「等人」）', () => {
-    expect(isChainExecuting(undefined, makeLane({ taskId: 't1', phase: 'active' }))).toBe(true);
-    expect(isChainExecuting(undefined, makeLane({ taskId: 't1', phase: 'waiting_leader' }))).toBe(false);
-    expect(isChainExecuting(undefined, makeLane({ taskId: 't1', phase: 'waiting_human' }))).toBe(false);
-    expect(isChainExecuting(undefined, makeLane({ taskId: 't1', phase: 'terminal' }))).toBe(false);
-    // 双缺 → queued 兜底（非终态非等人）：与 isChainInFlight 同款保守回落
     expect(isChainExecuting(undefined, undefined)).toBe(true);
   });
 });

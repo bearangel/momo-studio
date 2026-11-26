@@ -526,8 +526,9 @@ describe('AgentReplyGroup — 修复环第 1 轮（C1 / I1 / I3 / I4）', () => 
   /**
    * C1 主场景种子（设计附录 A 第 2 步）：open 周期（t-1/t-2）+ 主 agent 行
    * （派发段两段、终态 done——派出后收工）+ 两条子消息行（taskId 反查命中）
-   * + 两链在途。夹具必须真的构造出出问题的路径：派发段在场（否则组级
-   * bodyTaskIds 为空集，绕开排除逻辑）、子消息行在场（否则反查 miss）。
+   * + 两链在途。夹具必须真的构造出出问题的路径：派发段在场（否则组内派发
+   * 段命中不了当前周期的链）、子消息行在场（否则 taskId 反查 miss，派发段
+   * 命中判定同样失效）。
    */
   function seedDispatchedAndWait(): ImMessage {
     const pmRow = makeMsg({ id: 'm-pm', streamSessionId: 'pm-1', body: '派出后收工' });
@@ -955,5 +956,206 @@ describe('AgentReplyGroup — 修复环第 2 轮（R-1 / R-2 / R-3 / R-4 / R-6�
     const { getByTestId } = renderGroup([pmRow]);
     expect(getByTestId('reply-group-status')).toHaveTextContent('已中断');
     expect(getByTestId('reply-group-status').textContent).not.toContain('等待');
+  });
+});
+
+describe('AgentReplyGroup — 修复环第 3 轮（C-1 / R-8 / M-1 / M-2 / M-3）', () => {
+  /** 工具调用一条（流富内容的低成本构造） */
+  const oneTool = { callId: 'c1', toolName: 'read_file', args: {}, result: 'ok', success: true };
+
+  /**
+   * 生产时序种子（C-1 主场景，时间戳按生产真实顺序——复审核实）：
+   * 主 agent 行 = 流 start 落库（1000，早）；周期锚点 = 第一次派发落库（2000）；
+   * 子消息行 = 子流 start 落库（3000，晚于派发）。**派出本周期链的组，其主
+   * agent 行必然早于锚点**——上一轮夹具把派发行放在锚点之后（2500 > 2000），
+   * 生产里不会出现。
+   */
+  function seedCycleWithDispatch(phase1: 'active' | 'submitted', phase2: 'active' | 'submitted'): ImMessage {
+    const pmRow = makeMsg({ id: 'm-pm', streamSessionId: 'pm-1', body: '派出两个子 agent 后收工', createdAt: 1000 });
+    const anchor = anchorRow('an-1', ['t-1', 't-2']);
+    anchor.createdAt = 2000;
+    const child1 = makeMsg({
+      id: 'm-c1', sender: '@sub:server', streamSessionId: 'ss-1',
+      parentStreamSessionId: 'pm-1', taskId: 't-1', createdAt: 3000,
+    });
+    const child2 = makeMsg({
+      id: 'm-c2', sender: '@sub:server', streamSessionId: 'ss-2',
+      parentStreamSessionId: 'pm-1', taskId: 't-2', createdAt: 3000,
+    });
+    useSessionStore.setState({
+      messagesBySession: new Map([['ses-1', [pmRow, anchor, child1, child2]]]),
+    });
+    useTaskStore.setState({
+      tasks: [
+        phase1 === 'active' ? makeTask({ id: 't-1', status: 'in_progress' }) : makeTask({ id: 't-1', status: 'submitted' }),
+        phase2 === 'active' ? makeTask({ id: 't-2', status: 'in_progress' }) : makeTask({ id: 't-2', status: 'submitted' }),
+      ],
+    });
+    useLaneStore.setState({
+      laneStatusByTask: new Map([
+        ['t-1', makeLane({ taskId: 't-1', phase: phase1 === 'active' ? 'active' : 'waiting_leader' })],
+        ['t-2', makeLane({ taskId: 't-2', phase: phase2 === 'active' ? 'active' : 'waiting_leader' })],
+      ]),
+    });
+    return pmRow;
+  }
+
+  /** 给种子追加主行流（status 由调用方定——done = 已收工 / streaming = 仍在输出）。
+   *  1 次工具：流式文案的计数段要求族计数 > 0（既有文案规则），否则降级纯
+   *  「处理中」、在途段不出现。chainSsis = 两条链的子流 ssi（派发段反查键，
+   *  必须与子消息行的 streamSessionId 一致） */
+  function seedPmStream(pmRow: ImMessage, status: 'done' | 'streaming', chainSsis: readonly [string, string] = ['ss-1', 'ss-2']): void {
+    useStreamStore.setState({
+      streams: new Map([
+        [
+          pmRow.id,
+          makeStream({
+            messageId: pmRow.id,
+            status,
+            text: status === 'done' ? '派出去了，我收工等结果。' : '派出去了，我继续干活。',
+            toolCalls: [{ callId: 'c1', toolName: 'read_file', args: {}, result: 'ok', success: true }],
+            dispatches: [
+              { callId: 'd1', toolName: 'dispatch:研究员', subStreamSessionId: chainSsis[0], subAgentName: '研究员', task: '', status: 'dispatched' },
+              { callId: 'd2', toolName: 'dispatch:码农', subStreamSessionId: chainSsis[1], subAgentName: '码农', task: '', status: 'dispatched' },
+            ],
+          }),
+        ],
+      ]),
+    });
+  }
+
+  it('C-1 用例 1：主 agent 行早于锚点、已收工、组内派发段命中两链 → 等待 2（生产时序）', () => {
+    const pmRow = seedCycleWithDispatch('active', 'active');
+    seedPmStream(pmRow, 'done');
+    const { getByTestId } = renderGroup([pmRow]);
+    expect(getByTestId('reply-group-status')).toHaveTextContent('等待 2 个子 agent 返回');
+    expect(getByTestId('reply-group-status').textContent).not.toContain('已结束');
+  });
+
+  it('C-1 用例 2：同一组、主 agent 仍在输出 → 流式文案含 2 个子任务在途（周期外门不压流式）', () => {
+    const pmRow = seedCycleWithDispatch('active', 'active');
+    seedPmStream(pmRow, 'streaming');
+    const { getByTestId } = renderGroup([pmRow]);
+    const status = getByTestId('reply-group-status');
+    expect(status).toHaveTextContent('处理中');
+    expect(status).toHaveTextContent('2 个子任务在途');
+    expect(status.textContent).not.toContain('已结束');
+  });
+
+  it('R-8：一条 standby（用户暂停）、一条在跑 → 等待 1（被暂停的链不算在途）', () => {
+    const pmRow = makeMsg({ id: 'm-pm9', streamSessionId: 'pm-9', body: '派出后收工', createdAt: 1000 });
+    const anchor = anchorRow('an-9', ['t-9a', 't-9b']);
+    anchor.createdAt = 2000;
+    const childA = makeMsg({
+      id: 'm-c9a', sender: '@sub:server', streamSessionId: 'ss-9a',
+      parentStreamSessionId: 'pm-9', taskId: 't-9a', createdAt: 3000,
+    });
+    const childB = makeMsg({
+      id: 'm-c9b', sender: '@sub:server', streamSessionId: 'ss-9b',
+      parentStreamSessionId: 'pm-9', taskId: 't-9b', createdAt: 3000,
+    });
+    useSessionStore.setState({
+      messagesBySession: new Map([['ses-1', [pmRow, anchor, childA, childB]]]),
+    });
+    seedPmStream(pmRow, 'done', ['ss-9a', 'ss-9b']);
+    useTaskStore.setState({
+      tasks: [makeTask({ id: 't-9a', status: 'paused' }), makeTask({ id: 't-9b', status: 'in_progress' })],
+    });
+    useLaneStore.setState({
+      laneStatusByTask: new Map([
+        ['t-9a', makeLane({ taskId: 't-9a', phase: 'standby' })],
+        ['t-9b', makeLane({ taskId: 't-9b', phase: 'active' })],
+      ]),
+    });
+    const { getByTestId } = renderGroup([pmRow]);
+    expect(getByTestId('reply-group-status')).toHaveTextContent('等待 1 个子 agent 返回');
+    expect(getByTestId('reply-group-status').textContent).not.toContain('等待 2');
+  });
+
+  it('M-2：一提交一在跑 → 流式文案显示 · 1 个子任务在途（流式口径与等待态一致）', () => {
+    const pmRow = seedCycleWithDispatch('submitted', 'active');
+    seedPmStream(pmRow, 'streaming');
+    const { getByTestId } = renderGroup([pmRow]);
+    const status = getByTestId('reply-group-status');
+    expect(status).toHaveTextContent('1 个子任务在途');
+    expect(status.textContent).not.toContain('2 个子任务在途');
+  });
+
+  /** M-1 共用种子：无锚点会话（R-4 场景），派发段经已落库子行反查命中 t-m1 */
+  function seedOrphanChainDispatch(): ImMessage {
+    const pmRow = makeMsg({ id: 'm-m1', streamSessionId: 'pm-m1' });
+    const child = makeMsg({
+      id: 'm-m1sub', sender: '@sub:server', streamSessionId: 'ss-m1',
+      parentStreamSessionId: 'pm-m1', taskId: 't-m1',
+    });
+    useSessionStore.setState({
+      messagesBySession: new Map([['ses-1', [pmRow, child]]]),
+    });
+    useStreamStore.setState({
+      streams: new Map([
+        [
+          pmRow.id,
+          makeStream({
+            messageId: pmRow.id,
+            status: 'streaming',
+            text: '派出后台链后继续干活',
+            toolCalls: [oneTool],
+            dispatches: [
+              { callId: 'd1', toolName: 'dispatch:研究员', subStreamSessionId: 'ss-m1', subAgentName: '研究员', task: '', status: 'dispatched' },
+            ],
+          }),
+        ],
+      ]),
+    });
+    useTaskStore.setState({ tasks: [makeTask({ id: 't-m1', status: 'in_progress' })] });
+    useLaneStore.setState({
+      laneStatusByTask: new Map([['t-m1', makeLane({ taskId: 't-m1', phase: 'active' })]]),
+    });
+    return pmRow;
+  }
+
+  it('M-1a：只动任务行（completed，live 仍 active）→ 在途即时退场（task key 单源锁）', () => {
+    const pmRow = seedOrphanChainDispatch();
+    const { getByTestId } = renderGroup([pmRow]);
+    expect(getByTestId('reply-group-status')).toHaveTextContent('1 个子任务在途');
+    act(() => {
+      // 只动 task store：live 保持 active——在途退场只能来自任务行终态权威
+      // （deriveLanePhase 的任务行优先），刷新只能来自覆盖组内派发段命中链的
+      // task key
+      useTaskStore.setState({ tasks: [makeTask({ id: 't-m1', status: 'completed' })] });
+    });
+    expect(getByTestId('reply-group-status').textContent).not.toContain('个子任务在途');
+  });
+
+  it('M-1b：只动 live（terminal，任务行仍 in_progress）→ 在途即时退场（lane key 单源锁）', () => {
+    const pmRow = seedOrphanChainDispatch();
+    const { getByTestId } = renderGroup([pmRow]);
+    expect(getByTestId('reply-group-status')).toHaveTextContent('1 个子任务在途');
+    act(() => {
+      // 只动 lane store：任务行保持 in_progress——在途退场只能来自 live 相位
+      // 推送，刷新只能来自覆盖组内派发段命中链的 lane key
+      useLaneStore.setState({
+        laneStatusByTask: new Map([['t-m1', makeLane({ taskId: 't-m1', phase: 'terminal' })]]),
+      });
+    });
+    expect(getByTestId('reply-group-status').textContent).not.toContain('个子任务在途');
+  });
+
+  it('M-3：无 streamSessionId 的行加一次工具后，状态行计数即时更新（R-5 锁）', () => {
+    const row = makeMsg({ id: 'm-nossi', streamSessionId: null, body: '' });
+    // 流经 applyEventBatch 的真实重聚合路径种入（直种流会被批次按 events 替换）
+    useStreamStore.getState().applyEventBatch([
+      { id: 'e0', messageId: row.id, seq: 0, eventType: 'tool_call_start', payload: { callId: 'c1', toolName: 'read_file', args: {} }, createdAt: 1 },
+      { id: 'e1', messageId: row.id, seq: 1, eventType: 'tool_call_result', payload: { callId: 'c1', result: 'ok', success: true }, createdAt: 2 },
+    ]);
+    const { getByTestId } = renderGroup([row]);
+    expect(getByTestId('reply-group-status')).toHaveTextContent('已调用工具 1 次');
+    act(() => {
+      useStreamStore.getState().applyEventBatch([
+        { id: 'e2', messageId: row.id, seq: 2, eventType: 'tool_call_start', payload: { callId: 'c2', toolName: 'read_file', args: {} }, createdAt: 3 },
+        { id: 'e3', messageId: row.id, seq: 3, eventType: 'tool_call_result', payload: { callId: 'c2', result: 'ok', success: true }, createdAt: 4 },
+      ]);
+    });
+    expect(getByTestId('reply-group-status')).toHaveTextContent('已调用工具 2 次');
   });
 });

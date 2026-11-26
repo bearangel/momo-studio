@@ -1022,6 +1022,76 @@ describe('MessageList 回复组呈现（Task 11）', () => {
     expect(boxOf()).toBe(0);
   });
 
+  /**
+   * C-1 全链路种子（生产时序，复审核实）：主 agent 行 = 流 start 落库（1000，
+   * 早）；周期锚点 = 第一次派发落库（2000）；子消息行 = 子流 start 落库（3000）。
+   * 派出本周期链的组，其主 agent 行必然早于锚点。
+   */
+  function seedProdTimingScene(mainStatus: 'done' | 'streaming'): ImMessage {
+    const mainRow = makeMsg({
+      id: 'm-main', sender: 'agent-x', streamSessionId: 'pm-1',
+      body: mainStatus === 'done' ? '派出去了，我收工等结果。' : '派出去了，我继续干活。',
+      createdAt: 1000,
+    });
+    const anchor = makeMsg({
+      id: 'an-1', sender: 'system', eventType: 'cycle_anchor', createdAt: 2000,
+      body: JSON.stringify({ cycleNo: 1, taskIds: ['T-1', 'T-2'], status: 'open' }),
+    });
+    const child1 = makeMsg({ id: 'm-c1', sender: 'agent-sub', streamSessionId: 'ss-1', parentStreamSessionId: 'pm-1', taskId: 'T-1', createdAt: 3000 });
+    const child2 = makeMsg({ id: 'm-c2', sender: 'agent-sub', streamSessionId: 'ss-2', parentStreamSessionId: 'pm-1', taskId: 'T-2', createdAt: 3000 });
+    sessionState.messagesBySession = new Map([['sess-room', [mainRow, anchor, child1, child2]]]);
+    const dispatches = [
+      { callId: 'd1', toolName: 'dispatch:研究员', subStreamSessionId: 'ss-1', subAgentName: '研究员', task: '', status: 'dispatched' as const },
+      { callId: 'd2', toolName: 'dispatch:码农', subStreamSessionId: 'ss-2', subAgentName: '码农', task: '', status: 'dispatched' as const },
+    ];
+    // 组内行的流（组渲染走真实 AgentReplyGroup——mock store 经 getState 读流表）。
+    // 1 次工具：流式文案的计数段要求族计数 > 0（既有文案规则），否则降级纯
+    // 「处理中」、在途段不出现
+    streamState.streams = new Map([
+      [
+        mainRow.id,
+        {
+          thinking: '', text: mainRow.body, todos: [],
+          toolCalls: [{ callId: 'c1', toolName: 'read_file', args: {}, result: 'ok', success: true }],
+          dispatches,
+          status: mainStatus, events: [], messageId: mainRow.id, startedAt: 0,
+          segments: dispatches.map((d) => ({ kind: 'dispatch' as const, ...d })),
+        },
+      ],
+    ]);
+    const taskOf = (id: string): TaskRow => ({
+      ...makeDispatchTask(id, id === 'T-1' ? '研究员链' : '码农链'),
+      status: 'in_progress',
+    });
+    taskState.tasks = [taskOf('T-1'), taskOf('T-2')];
+    laneState.laneStatusByTask = new Map([
+      ['T-1', { sessionId: 'sess-room', toolCalls: 0, fileChanges: 0, phase: 'active' as const, updatedAt: 0, taskId: 'T-1' }],
+      ['T-2', { sessionId: 'sess-room', toolCalls: 0, fileChanges: 0, phase: 'active' as const, updatedAt: 0, taskId: 'T-2' }],
+    ]);
+    return mainRow;
+  }
+
+  it('C-1 全链路 1：主行早于锚点、已收工、派发命中两链 → 等待 2（经真实 MessageList，生产时序）', () => {
+    seedProdTimingScene('done');
+    render(<MessageList />);
+    expect(document.querySelectorAll('[data-testid="reply-group-box"]')).toHaveLength(1);
+    const status = document.querySelector('[data-testid="reply-group-status"]');
+    expect(status).not.toBeNull();
+    expect(status).toHaveTextContent('等待 2 个子 agent 返回');
+    expect(status!.textContent).not.toContain('已结束');
+  });
+
+  it('C-1 全链路 2：同一组、主行仍在输出 → 流式文案含 2 个子任务在途（周期外门不压流式）', () => {
+    seedProdTimingScene('streaming');
+    render(<MessageList />);
+    expect(document.querySelectorAll('[data-testid="reply-group-box"]')).toHaveLength(1);
+    const status = document.querySelector('[data-testid="reply-group-status"]');
+    expect(status).not.toBeNull();
+    expect(status).toHaveTextContent('处理中');
+    expect(status).toHaveTextContent('2 个子任务在途');
+    expect(status!.textContent).not.toContain('已结束');
+  });
+
   it('交接行打断外框并带链入口 chip（§7.5：沿用里程碑行顶层渲染）', () => {
     window.HTMLElement.prototype.scrollIntoView = () => {};
     taskState.tasks = [makeDispatchTask('T-h1', '实现登录页')];

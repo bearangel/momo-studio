@@ -403,20 +403,38 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
   // 组态判定（§7.4 三态）＋ 终态优先（I1）：末行 failed / aborted / awaiting_renewal
   // 优先于等待态——错误框与续期卡是用户能继续任务的入口，任何时候不被
   // 「等待 N 个子 agent」压掉（组内仍有行在输出时 streaming 仍最优先）。
-  // AL-R32：等待态只作用于与当前周期有交集的回复组——组的末行不早于周期
-  // 锚点行；周期开始之前的老组保持原终态。锚点行时刻取 CycleIndexEntry.anchor
-  // 的 createdAt（渲染层周期索引自带）；锚点行缺失/坏载荷（不入索引）时保守
-  // 沿用现状（显示等待）
+  // AL-R32（修订，C-1）：与当前周期有交集的判定有两条，满足其一即算——
+  // ① 组的末行不早于周期锚点行；② 组内派发段命中当前周期的链。**生产时序**
+  // （stream-relay / router-service 复审核实）：主 agent 行在流 start 落库、
+  // 锚点在第一次派发时才落库——派出本周期链的组，其主 agent 行必然早于锚点，
+  // 只看末行时刻会把这一组判成周期外。锚点行缺失/坏载荷（不入索引）时
+  // openCycleEntry 为 null、在途数为 0，组显示「已结束」（不存在「显示等待」
+  // 的路径）；「不在周期内」只压 waiting——组里仍有行在输出时照常显示流式文案
   const hasStreamingRow = rowStreams.some((s) => s?.status === 'streaming');
   const lastTerminalCritical =
     !hasStreamingRow &&
     (endedStatus === 'failed' || endedStatus === 'aborted' || endedStatus === 'awaiting_renewal');
   const anchorAt = openCycleEntry?.anchorAt ?? null;
   const lastMessageAt = messages[messages.length - 1]?.createdAt ?? 0;
-  const groupInCycle = anchorAt === null || lastMessageAt >= anchorAt;
-  const runState = lastTerminalCritical || !groupInCycle
-    ? { kind: 'ended' as const }
-    : deriveGroupRunState(rowStreams, openCycleInFlight);
+  const lastRowInCycle = anchorAt === null || lastMessageAt >= anchorAt;
+  const dispatchesHitCycle = useMemo(() => {
+    if (openCycleEntry === null) return false;
+    const streams = useStreamStore.getState().streams;
+    const cycleChainIds = new Set(openCycleEntry.taskIds);
+    for (const m of agentRows) {
+      for (const d of streams.get(m.id)?.dispatches ?? []) {
+        if (cycleChainIds.has(streamTaskIdMap.get(d.subStreamSessionId) ?? '')) return true;
+      }
+    }
+    return false;
+  }, [openCycleEntry, agentRows, streamTaskIdMap]);
+  const groupInCycle = lastRowInCycle || dispatchesHitCycle;
+  const runState = (() => {
+    if (hasStreamingRow) return deriveGroupRunState(rowStreams, openCycleInFlight);
+    if (lastTerminalCritical) return { kind: 'ended' as const };
+    if (!groupInCycle) return { kind: 'ended' as const }; // AL-R32：周期外的组只压等待
+    return deriveGroupRunState(rowStreams, openCycleInFlight);
+  })();
 
   // 断开衔接（§7.4）：continuedBelow 为真且末行已断开（末行 ssi 在滚动集里）、
   // 且末行不在输出中——流式文案优先（「处理中」不该被覆盖）
