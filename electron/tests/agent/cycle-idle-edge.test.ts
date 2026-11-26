@@ -31,9 +31,12 @@ vi.mock('electron', () => ({
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { insertCycleAnchor, hasOpenCycle } from '../../src/main/agent/cycle-state';
-import { listMessagesBySession } from '../../src/main/storage/messages/repo';
+import { listMessagesBySession, insertMessage } from '../../src/main/storage/messages/repo';
+import { insertEvent } from '../../src/main/storage/messages/events-repo';
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import { insertHumanRequest } from '../../src/main/storage/tasks/human-requests-repo';
+import { rebuildSessionContext } from '../../src/main/agent/turn-reconstructor';
+import { buildHandoffMeta } from '../../src/main/agent/receipt-meta';
 import {
   __resetDispatchRegistryForTest,
 } from '../../src/main/agent/dispatch-registry';
@@ -377,6 +380,47 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
     expect(latestSystemRowsFor(sess1, 't-1').map((r) => r.body)).toContainEqual(
       expect.stringContaining('【待验收】子 agent 已提交交付，主 agent 结束时未验收。'),
     );
+    // N-2 写侧标记锁：经真实闭合落库的交接行带 handoff 结构化标记（逐键等于
+    // buildHandoffMeta 输出）——读侧「窗内去重豁免」的依据；删写侧 contextJson
+    // 此断言红（I-3 无声复发）
+    const handoffRow = listMessagesBySession(sess1).find(
+      (r) => r.sender === 'system' && r.taskId === 't-1' && r.body.startsWith('【待验收】'),
+    );
+    expect(handoffRow).toBeDefined();
+    expect(handoffRow!.contextJson).toBe(
+      buildHandoffMeta({ kind: 'handoff', taskId: 't-1', state: 'submitted' }),
+    );
+  });
+
+  it('N-2：闭合落库的交接行经 rebuildSessionContext 恰一次进入上下文（真实闭合路径 + 族窗内场景）', async () => {
+    await submitChain(sess1, 't-1');
+    idle(sess1, { finishReason: 'stop' }); // 提醒
+    await flushWake();
+    idle(sess1, { finishReason: 'stop' }); // 闭合并落交接行（真实写路径）
+    await flushWake();
+    // 种一条前一流族（真实流行 + 输出事件形态），并把交接行的落库时刻改写到
+    // 与族首行 / 族末事件**同一毫秒**（收尾调用链同步写库的真实边界——
+    // flushWake 推进 fake 时钟后两者天然错开，显式改写复现同毫秒竞态）
+    const familyRow = insertMessage({
+      sessionId: sess1,
+      sender: 'agent-inst-pm',
+      eventType: 'm.room.message',
+      body: '阶段性回应',
+      streamSessionId: 'ss-family',
+    });
+    insertEvent({ messageId: familyRow.id, seq: 1, eventType: 'text_delta', payload: { delta: '阶段性回应' } });
+    const handoff = listMessagesBySession(sess1).find(
+      (r) => r.sender === 'system' && r.taskId === 't-1' && r.body.startsWith('【待验收】'),
+    );
+    expect(handoff).toBeDefined(); // 前提自证：真实闭合确实落了交接行
+    getDb()
+      .prepare('UPDATE messages SET created_at = ? WHERE id IN (?, ?)')
+      .run(handoff!.createdAt, familyRow.id, handoff!.id);
+    const ctx = rebuildSessionContext(sess1);
+    const handoffRows = ctx.messages.filter(
+      (m) => m.role === 'user' && typeof m.content === 'string' && m.content.includes('【待验收】子 agent 已提交交付'),
+    );
+    expect(handoffRows).toHaveLength(1); // 恰一次
   });
 
   it('提醒标记按周期计：新周期重新提醒', async () => {
@@ -438,6 +482,51 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
 });
 
 describe('强制收尾不闭合（设计 D16）', () => {
+  it('AL-R22 门（N-1）(a)：非 leader 的正常空闲边沿零动作——子 agent 不被叫起、周期仍开、无交接行；队长的边沿才提醒并闭合', async () => {
+    await submitChain(sess1, 't-1'); // 周期开 + 一条已提交待验收链
+    expect(hasOpenCycle(sess1).open).toBe(true);
+    expect(wakeCount()).toBe(0);
+    // 子 agent 的 dispatch 流在子 agent 的 runner 上执行、executionSessionId 是
+    // 队长的会话——其收尾边沿以 (会话, 'inst-sub') 到达。非 leader 边沿必须
+    // no-op（N-1：无门时提醒被派给子 agent、再一拍落交接行并误闭合）
+    svc.onPmIdle(sess1, 'inst-sub', false, 0, 'stop');
+    await flushWake();
+    svc.onPmIdle(sess1, 'inst-sub', false, 0, 'stop');
+    await flushWake();
+    expect(wakeCallsFor(sess2)).toHaveLength(0); // 子 agent 零叫起
+    expect(hasOpenCycle(sess1).open).toBe(true); // 周期仍开
+    // 交接行 0 条（latestSystemRowsFor 含回执行——按交接行正文过滤）
+    expect(
+      latestSystemRowsFor(sess1, 't-1').filter((r) =>
+        r.body.includes('【待验收】子 agent 已提交交付'),
+      ),
+    ).toHaveLength(0);
+    expect(wakeCount()).toBe(0); // 队长也零叫起（提醒未被非 leader 边沿消耗）
+    // 队长自己的边沿才走提醒 → 闭合
+    idle(sess1, { finishReason: 'stop' });
+    await flushWake();
+    expect(wakeCount()).toBe(1);
+    expect(lastWake().body).toContain('- t-1：待验收');
+    idle(sess1, { finishReason: 'stop' });
+    await flushWake();
+    expect(hasOpenCycle(sess1).open).toBe(false);
+    expect(latestSystemRowsFor(sess1, 't-1').map((r) => r.body)).toContainEqual(
+      expect.stringContaining('【待验收】子 agent 已提交交付，主 agent 结束时未验收。'),
+    );
+  });
+
+  it('AL-R22 门（N-1）(b)：非 leader 的预算耗尽边沿不挂起队长的队列——needs_input 例外照常叫起队长', async () => {
+    await submitChain(sess1, 't-1');
+    await dispatchOne(sess1, 't-2');
+    // 子 agent 自己的流以预算耗尽收尾（它没有队列可挂——队长的队列不得被挂起）
+    svc.onPmIdle(sess1, 'inst-sub', true, 0, 'budget_exhausted');
+    await flushWake();
+    await settleIn(sess1, 't-2', 'needs_input'); // 需队长裁决 = 例外，应立即叫起队长
+    await flushWake();
+    expect(wakeCount()).toBe(1);
+    expect(heldItemsOf(sess1)).toEqual([]); // 待发集合为空（未被挂起吞掉）
+  });
+
   it('预算耗尽收尾：不闭合、不提醒、挂起期间不叫起；续期回合开启后恢复', async () => {
     await submitChain(sess1, 't-1');
     await dispatchOne(sess1, 't-2');

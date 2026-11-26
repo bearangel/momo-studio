@@ -13,6 +13,8 @@ import {
   parseReceiptMeta,
   parseSteerReceiptMeta,
   isReceiptStatus,
+  buildHandoffMeta,
+  parseHandoffMeta,
 } from '../../src/main/agent/receipt-meta';
 
 describe('parseReceiptMeta（context_json 解析——四个枚举值都成功）', () => {
@@ -93,5 +95,47 @@ describe('isReceiptStatus（枚举守卫单点）', () => {
     expect(isReceiptStatus('')).toBe(false);
     expect(isReceiptStatus(null)).toBe(false);
     expect(isReceiptStatus(1)).toBe(false);
+  });
+});
+
+describe('parseHandoffMeta（交接行 context_json 解析——AL-R23）', () => {
+  it('三个合法 state：逐字段解析成功（build / parse 往返）', () => {
+    for (const state of ['submitted', 'waiting_leader', 'waiting_user'] as const) {
+      const meta = parseHandoffMeta(buildHandoffMeta({ kind: 'handoff', taskId: 't-1', state }));
+      expect(meta).toEqual({ kind: 'handoff', taskId: 't-1', state });
+    }
+  });
+
+  it('buildHandoffMeta 键序固定：kind, taskId, state', () => {
+    expect(buildHandoffMeta({ kind: 'handoff', taskId: 't-1', state: 'submitted' })).toBe(
+      '{"kind":"handoff","taskId":"t-1","state":"submitted"}',
+    );
+  });
+
+  it('形状不合返回 null：坏 JSON / 非对象 / 缺 kind 键', () => {
+    expect(parseHandoffMeta('{not json')).toBeNull();
+    expect(parseHandoffMeta('42')).toBeNull();
+    expect(parseHandoffMeta('"str"')).toBeNull();
+    expect(parseHandoffMeta('null')).toBeNull();
+    expect(parseHandoffMeta(JSON.stringify({ taskId: 't-1', state: 'submitted' }))).toBeNull();
+  });
+
+  it('形状不合返回 null：缺键（taskId / state）与空 taskId', () => {
+    expect(parseHandoffMeta(JSON.stringify({ kind: 'handoff', state: 'submitted' }))).toBeNull();
+    expect(parseHandoffMeta(JSON.stringify({ kind: 'handoff', taskId: 't-1' }))).toBeNull();
+    expect(parseHandoffMeta(JSON.stringify({ kind: 'handoff', taskId: '', state: 'submitted' }))).toBeNull();
+  });
+
+  it('形状不合返回 null：state 非法枚举（回执状态词 / 未知值 / 非字符串）', () => {
+    expect(parseHandoffMeta(JSON.stringify({ kind: 'handoff', taskId: 't-1', state: 'completed' }))).toBeNull();
+    expect(parseHandoffMeta(JSON.stringify({ kind: 'handoff', taskId: 't-1', state: 'in_flight' }))).toBeNull();
+    expect(parseHandoffMeta(JSON.stringify({ kind: 'handoff', taskId: 't-1', state: 'meh' }))).toBeNull();
+    expect(parseHandoffMeta(JSON.stringify({ kind: 'handoff', taskId: 't-1', state: 7 }))).toBeNull();
+  });
+
+  it('kind 为 receipt 的标记不误读为 handoff（两标记互不串扰）', () => {
+    expect(
+      parseHandoffMeta(buildReceiptMeta({ kind: 'receipt', taskId: 't-1', round: 1, status: 'completed' })),
+    ).toBeNull();
   });
 });

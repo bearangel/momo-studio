@@ -720,6 +720,57 @@ describe('applyRecentImageReplay（近 2 轮图片重发窗口）', () => {
     getDb().prepare('UPDATE messages SET created_at = ? WHERE id = ?').run(ts, row.id);
   }
 
+  /** 交接行形状夹具（照抄 writeHandoffRows 落库形态：system + 无流 id + handoff 标记） */
+  function handoffRow(taskId: string, state: 'submitted' | 'waiting_leader' | 'waiting_user', ts: number): void {
+    const row = insertMessage({
+      sessionId: SESSION_ID,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body:
+        state === 'submitted'
+          ? `【待验收】子 agent 已提交交付，主 agent 结束时未验收。你可以让主 agent 验收（accept_task），或在运行面板查看。`
+          : `【需裁决】子 agent 在等一个裁决，主 agent 结束时未处理，该链已随周期结束中止。你可以告诉主 agent 如何决定，或重新派发。`,
+      taskId,
+      contextJson: buildHandoffMeta({ kind: 'handoff', taskId, state }),
+    });
+    getDb().prepare('UPDATE messages SET created_at = ? WHERE id = ?').run(ts, row.id);
+  }
+
+  it('N-6 交接行不占图片重发窗口位：带图用户轮 + 交接行 + 无图新消息 → 窗口仍含该带图用户轮', async () => {
+    const T0 = Date.now();
+    writeImage('u1.png', 1);
+    ownerRowWithImages('第一轮带图', T0 + 100, ['u1.png']);
+    startStream('s-ho', T0 + 150);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-ho', delta: '答一' });
+    __flushEventBufferForTest();
+    bumpStreamEventTs('s-ho', T0 + 160);
+    endStream('s-ho', 'stop');
+    setStreamEventTs('s-ho', T0 + 170);
+    // 周期闭合：交接行落库（用户轮形态但不带 MessageContext）
+    handoffRow('T-ho-1', 'submitted', T0 + 200);
+    // 闭合后用户发一条不带图的新消息——若无排除，交接行会挤占窗口位，
+    // 「第一轮带图」被挤出「近 2 轮」不再重发
+    ownerRow('闭合后追问', T0 + 300);
+
+    const ctx = rebuildSessionContext(SESSION_ID);
+    // 交接行不进 targets：窗口 = [第一轮带图, 闭合后追问]（变异：去掉排除 →
+    // targets 变 3 个，slice(-2) 后带图轮出局）
+    expect(ctx.imageReplayTargets).toHaveLength(2);
+    expect(ctx.imageReplayTargets!.map((t) => t.contextJson)).toEqual([
+      expect.stringContaining('u1.png'),
+      null,
+    ]);
+    await applyRecentImageReplay(ctx, { vision: true, budget: 6 });
+    expect(ctx.messages[0]!.images).toHaveLength(1);
+    expect(ctx.messages[0]!.images![0]).toMatchObject({ path: 'u1.png' });
+    // 交接行在上下文里（作为用户轮），但不带图
+    const handoffMsg = ctx.messages.find(
+      (m) => typeof m.content === 'string' && m.content.includes('【待验收】子 agent 已提交交付'),
+    );
+    expect(handoffMsg).toBeDefined();
+    expect(handoffMsg!.images).toBeUndefined();
+  });
+
   it('回执行不占图片重发窗口位：带图用户轮 + 两条回执行 → 窗口仍含该用户轮（I-2）', async () => {
     const T0 = Date.now();
     writeImage('u1.png', 1);

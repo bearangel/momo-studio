@@ -2224,6 +2224,21 @@ export class RouterService {
     roundStartedAt = 0,
     finishReason?: FinishReason,
   ): void {
+    // 0. leader 门（N-1，修复环 2）：结束回合的 agent 必须是该会话的 leader。
+    //    dispatch 流在子 agent 的 runner 上执行、executionSessionId 是队长的
+    //    会话——子 agent 流收尾的边沿以 (队长会话, 子 agent id) 到达；无门时
+    //    队长的挂起 / 重投 / 收尾提醒 / 闭合会被成员边沿驱动（提醒派给成员、
+    //    成员预算耗尽挂起队长的队列）。与 maintainCycleAnchor 的锚点门、以及
+    //    被删的 listOpenCycleSessionsForLeader 同口径（session_members.is_leader）。
+    if (!isSessionLeader(sessionId, assignmentId)) {
+      logger.debug('非 leader 的空闲边沿，忽略（空闲边沿按会话 leader 生效）', {
+        sessionId,
+        assignmentId,
+        forcedExit,
+        finishReason: finishReason ?? 'stop',
+      });
+      return;
+    }
     // 1. 预算耗尽优先挂起（AL-R22 修订序 / D16）：挂起中 onLeaderIdle 恒
     //    false——先把挂起落位再谈投递，预算耗尽的边沿零投递动作
     if (forcedExit && finishReason === 'budget_exhausted') {

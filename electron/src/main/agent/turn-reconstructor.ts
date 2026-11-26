@@ -760,8 +760,13 @@ export function rebuildSessionContext(
         timestamps.push(u.row.createdAt);
         // 回执行也是用户轮，但它的 context_json 是回执结构化标记（§8）而非
         // MessageContext——不得占「近 2 轮图片重发」窗口位（I-2：否则用户带图
-        // 消息 → 两条回执落库后，汇总回合里该图被挤出窗口不再重发）
-        if (parseReceiptContext(u.row.contextJson) === null) {
+        // 消息 → 两条回执落库后，汇总回合里该图被挤出窗口不再重发）。
+        // 收尾交接行同理（N-6，AL-R23 标记）：它是用户轮但不带 MessageContext
+        // ——闭合后用户发新消息时，上一条带图消息会被交接行挤出窗口
+        if (
+          parseReceiptContext(u.row.contextJson) === null &&
+          parseHandoffContext(u.row.contextJson) === null
+        ) {
           imageReplayTargets.push({
             msgIndex: messages.length - 1,
             workspaceId: u.row.workspaceId,
