@@ -27,6 +27,7 @@ import { deriveLanePhase } from '../../lib/task-status';
 import { deriveSessionType } from '../../lib/session-type';
 import { buildCycleIndex, type CycleIndexEntry } from '../../lib/cycle-rows';
 import { isTopLevelMessage, isLaneMilestoneRow } from '../../lib/locate-message';
+import { isReceiptRow } from '../../lib/receipt-meta';
 import { EmptyState } from '../ui/EmptyState';
 import { Switch } from '../ui/Switch';
 import { RunChainCard } from './RunChainCard';
@@ -239,6 +240,9 @@ export function RunPanelBody({ sessionId }: { sessionId: string; workspaceId?: s
   /**
    * 链内过程行收集：taskId 命中面板链集合（周期锚点链 ∪ 未分组兜底链）且
    * 按顶层口径非顶层的行归链卡 body（里程碑保持顶层不折入）。
+   * 回执行豁免（autonomous-leader 设计 §7.8）：带合法结构化标记的回执行
+   * 顶层口径已改为顶层（进对话流），但仍留链卡 body——对话流与运行面板
+   * 双承载；只带前缀没有标记的旧回执行照旧仅在此处可见。
    */
   const chainRowsByTask = useMemo(() => {
     const panelChains = new Set<string>();
@@ -252,7 +256,7 @@ export function RunPanelBody({ sessionId }: { sessionId: string; workspaceId?: s
       if (
         m.taskId !== null &&
         isPanelChain(m.taskId) &&
-        !isTopLevelMessage(m, isPanelChain) &&
+        (!isTopLevelMessage(m, isPanelChain) || isReceiptRow(m)) &&
         !isLaneMilestoneRow(m)
       ) {
         const list = out.get(m.taskId);

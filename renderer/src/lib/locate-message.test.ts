@@ -373,3 +373,27 @@ describe('isTopLevelMessage 周期行口径（C3）', () => {
     ).toBe(true);
   });
 });
+
+// ────────────────────────────────────────────────────────────────────────────
+// 回执行进对话流（spec 2026-11-26-autonomous-leader-continuous-reply §7.8）：
+// 带合法结构化标记（contextJson kind=receipt）的回执行从此是顶层行、进对话流；
+// 没有标记的旧回执行维持今天的泳道口径（不进对话流，只在运行面板可见）。
+describe('isTopLevelMessage 回执行标记口径', () => {
+  const receiptBody = '【dispatch 回执自动送达】任务链 t-1（第 1 轮）已完成。';
+  const metaOf = (taskId: string): string =>
+    JSON.stringify({ kind: 'receipt', taskId, round: 1, status: 'completed' });
+  const receiptWithMeta = (taskId: string): ImMessage =>
+    makeMsg({ sender: 'system', taskId, body: receiptBody, contextJson: metaOf(taskId) });
+  const legacyReceipt = (taskId: string): ImMessage =>
+    makeMsg({ sender: 'system', taskId, body: receiptBody, contextJson: null });
+
+  it('带标记的回执行是顶层行；无标记的旧回执行不是', () => {
+    expect(isTopLevelMessage(receiptWithMeta('t-1'), () => true)).toBe(true);
+    expect(isTopLevelMessage(legacyReceipt('t-1'), () => true)).toBe(false);
+  });
+
+  it('无谓词语境（定位链路）下带标记回执行同样顶层（与旧回执行口径一致——定位行为零漂移）', () => {
+    expect(isTopLevelMessage(receiptWithMeta('t-1'))).toBe(true);
+    expect(isTopLevelMessage(legacyReceipt('t-1'))).toBe(true);
+  });
+});
