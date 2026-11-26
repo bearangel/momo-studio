@@ -41,6 +41,9 @@ describe('formatDispatchHint 派发提示退役回归锁（§6.9/§6.10 / prompt
     expect(hint).toContain('结果齐了系统会把你叫起来接着做');
     expect(hint).toContain('可以直接结束，不写任何内容');
     expect(hint).toContain('系统会把这些事项转给用户');
+    // AL-R24（设计 §6.10 补记）：代问教学补回——机制未退役，只是 §6.10 替换文本漏带
+    expect(hint).toContain('用 request_human(kind="question"');
+    expect(hint).toContain('relatedTaskId=该链');
     expect(hint).not.toContain('必须留在本回合内等齐');
     expect(hint).not.toContain('不得结束回合');
     expect(hint).not.toContain('回合结束守卫');
