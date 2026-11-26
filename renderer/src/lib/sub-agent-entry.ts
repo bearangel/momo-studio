@@ -44,7 +44,7 @@ export function deriveEntryState(
 
 /**
  * 条目在途谓词（P3-R7 / §9.1 末条单源）：chain 模式看相位（非 terminal），
- * fallback 模式看段状态（executing|queued）。**当前消费方 = 气泡在途计数**
+ * fallback 模式看段状态（executing|queued|dispatched）。**当前消费方 = 气泡在途计数**
  * （AgentStreamBubble 的「等待 N/M 子任务完成」与「Z 个子任务在途」）；条目
  * 侧对它的直接消费已随 P3-R11 归零（条目只按 entryVisualFor 渲染状态，不再
  * 用谓词做判断）——保留单源导出是为了计数口径不与视觉映射二次漂移。
@@ -52,7 +52,10 @@ export function deriveEntryState(
 export function isEntryInFlight(state: EntryState): boolean {
   return state.kind === 'chain'
     ? state.phase !== 'terminal'
-    : state.status === 'executing' || state.status === 'queued';
+    : state.status === 'executing' ||
+        state.status === 'queued' ||
+        // 派发不等待（设计 2026-11-26 §6.2）：派出确认即子 agent 在途
+        state.status === 'dispatched';
 }
 
 /**
@@ -115,7 +118,7 @@ const TERMINAL_VISUAL: Partial<Record<TaskStatus, EntryVisual>> = {
  */
 const TERMINAL_UNKNOWN_VISUAL: EntryVisual = { icon: 'circle-slash', label: '终态', tone: 'neutral' };
 
-/** §9.2 回落表七格（工具结果段状态；timeout 独立格——P3-R9 不与 failed 归并） */
+/** §9.2 回落表八格（工具结果段状态；timeout 独立格——P3-R9 不与 failed 归并） */
 const FALLBACK_VISUAL: Record<AggregatedDispatch['status'], EntryVisual> = {
   queued: { icon: 'clock', label: '排队', tone: 'neutral' },
   executing: { icon: 'loader', label: '执行中', tone: 'warning' },
@@ -124,6 +127,8 @@ const FALLBACK_VISUAL: Record<AggregatedDispatch['status'], EntryVisual> = {
   timeout: { icon: 'circle-x', label: '超时', tone: 'error' },
   aborted: { icon: 'circle-slash', label: '已中断', tone: 'neutral' },
   delegated: { icon: 'send', label: '已派出', tone: 'neutral' },
+  // 派发不等待（设计 2026-11-26 §6.2）：派出确认是非终态——子 agent 仍在跑
+  dispatched: { icon: 'loader', label: '执行中', tone: 'warning' },
 };
 
 /** §9.2 两表逐字映射：chain 按 phase（terminal 按 taskStatus 细分） / fallback 按段状态 */

@@ -97,7 +97,7 @@ import {
   waitForCycleGuardDecision,
   resolveCycleInject,
   resolveCycleEnded,
-  replyToToolResult,
+  dispatchAckText,
   setDispatchTraceEnabled,
   getSessionDispatchScope,
   applyCycleContext,
@@ -1491,7 +1491,10 @@ export async function runChatLoop(
           toolName: tc.name,
           result,
           success: true,
-          subStatus: 'completed' as const,
+          // 派发不等待（设计 2026-11-26 §6.2）：成功结果是非终态 dispatched——
+          // 子 agent 仍在跑，renderer 据此显示「执行中」而非终态；终态由
+          // 回执路径后续标注（聚合器只把 executing / queued 收敛为中断）
+          subStatus: 'dispatched' as const,
         });
         return result;
       })
@@ -2870,8 +2873,10 @@ export async function doExecuteTool(
     const task = argToString(call.arguments.task, 'task');
     // P3 §6.2：短标题可选实参（≤20 字）——缺省不携带（账本层截断简报兜底）
     const title = typeof call.arguments.title === 'string' ? call.arguments.title : undefined;
-    // v1.5.1：传 abortSignal，PM 在 await dispatch 时也能响应停止按钮
-    // 周期语境（C1 Task 2，spec §5.1）：会话已入周期表 → 等待不武装 stage 超时
+    // 派发不等待（设计 2026-11-26 §6.2）：executeDispatch 派出即返回——工具
+    // 结果是一句确认文案，主 agent 回合不再被挂起；子 agent 的结果由系统随后
+    // 自动送回（回执投递为后续任务），此前「completed 回执计回执工具数追扣
+    // 预算」的映射随等待面一并退役（子任务预算记账由后续任务重建）。
     const reply = await executeDispatch(
       subSlug,
       task,
@@ -2883,12 +2888,7 @@ export async function doExecuteTool(
       title,
       sessionCycleCtx(executionSessionId),
     );
-    // 预算追扣只认 completed（设计 2026-11-24 §6.2）：failed / needs_input / cancelled
-    // 的回执如今也 resolve，但不能计入；控制标记计数恒为 0，一并跳过无行为差异
-    if (reply.status === 'completed' && dispatchInfo) dispatchInfo.toolCallsUsed = reply.toolCallsUsed;
-    // 队长可见的成功 / 失败映射在工具层完成：completed 附验收附注，控制标记原样，
-    // failed / needs_input / cancelled 抛错（文案不变，工具层回失败结果）
-    return replyToToolResult(reply);
+    return dispatchAckText(reply.taskId, reply.subName);
   }
   // === 编排工具路由（设计 2026-11-24 §6.1） ===
   // 后台派发族（dispatch_bg / dispatch_gather / dispatch_status / dispatch_cancel）
@@ -2898,10 +2898,10 @@ export async function doExecuteTool(
   if (name === 'dispatch_followup') {
     const taskId = argToString(call.arguments.taskId, 'taskId');
     const question = argToString(call.arguments.question, 'question');
-    // P1 runtime（设计 §6.6）：追问阻塞化——挂起到回复返回，回复经
-    // replyToToolResult 映射后回到同一回合。第 6 参 subStreamSessionId 缺省
-    // undefined（执行体自生成——每轮新 chip 查找键）；第 7 参 abort 级联
-    // ctx.abortSignal（停止按钮立即生效，与 dispatch: 同款）。
+    // 派发不等待（设计 2026-11-26 §6.2）：校验与追问行落库照旧，发出追问事件
+    // 后立即返回确认文案（executeFollowup 内部）——回复不再占用本回合。
+    // 第 6 参 subStreamSessionId 缺省 undefined（执行体自生成——每轮新 chip
+    // 查找键）；第 7 参 abort 信号保留位置（无等待可中断，形状兼容）。
     return executeFollowup(
       taskId,
       question,

@@ -80,25 +80,14 @@ function mockProviderMultiRound(rounds: StreamDelta[][]): void {
 
 // === 内部事件拦截 ===
 
-interface ReplyPlan {
-  /** 派发事件发出后延迟多少 ms 回执 */
-  delayMs: number;
-  body: string;
-  toolCallsUsed?: number;
-  /** failed 供「单成员失败不拖垮兄弟成员」用例（spec §12 #3） */
-  status?: 'completed' | 'failed';
-}
-
 /**
- * 拦截 process.send：dispatch 内部事件按目标 assignmentId 的计划延迟回执
- * （经真实 handleTaskReply 驱动 pendingReplies——不 mock executeDispatch 内部）。
+ * 拦截 process.send：dispatch 内部事件按目标 assignmentId 记录发出顺序。
+ * 派发不等待（2026-11-26 §6.2）后回执不再驱动工具结果——原「按计划延迟回执」
+ * 的 ReplyPlan 注入随等待面退役（回执注入只会跌进 handleTaskReply 迟到路径）。
  * onSecondDispatch 在第 2 个 dispatch 事件发出时同步触发（并发中断用例的 abort 钩子）。
  * 返回 dispatched 数组（按发出顺序记录 dispatch_to），供断言。
  */
-function installDispatchInterceptor(
-  plans: Record<string, ReplyPlan>,
-  onSecondDispatch?: () => void,
-): string[] {
+function installDispatchInterceptor(onSecondDispatch?: () => void): string[] {
   const dispatched: string[] = [];
   process.send = ((msg: unknown): boolean => {
     const m = msg as {
@@ -108,19 +97,7 @@ function installDispatchInterceptor(
     };
     if (m?.type === 'momo-internal-event' && m.eventType === 'io.momo-studio.dispatch') {
       const target = m.content?.dispatch_to ?? '?';
-      const taskId = m.content?.task_id;
       dispatched.push(target);
-      const plan = plans[target];
-      if (taskId && plan) {
-        setTimeout(() => {
-          handleTaskReply({
-            task_id: taskId,
-            body: plan.body,
-            status: plan.status ?? 'completed',
-            tool_calls_used: plan.toolCallsUsed ?? 0,
-          });
-        }, plan.delayMs);
-      }
       if (dispatched.length === 2 && onSecondDispatch) onSecondDispatch();
     }
     sentChunks.push(msg);
@@ -289,11 +266,9 @@ describe('dispatch 同轮并发执行（spec 2026-08-25）', () => {
       ],
       [{ type: 'text', content: '汇总完成' }, { type: 'done', finishReason: 'stop' }],
     ]);
-    // A 慢（50ms）B 快（10ms）——并发下 B 的派发事件必须在 A 回执处理完成之前发出
-    installDispatchInterceptor({
-      'inst-researcher': { delayMs: 50, body: 'A 结果' },
-      'inst-writer': { delayMs: 10, body: 'B 结果' },
-    });
+    // 派发不等待后两个成员各自立即返回——派发事件仍在 executeDispatch 同步段
+    // 发出，先于任何 tool_result 回填（chip 先行的可见性契约不变）
+    installDispatchInterceptor();
 
     await runChatLoop(parallelSessId, '并行查', makeMainConfig(), makeContext());
 
@@ -301,7 +276,7 @@ describe('dispatch 同轮并发执行（spec 2026-08-25）', () => {
     expect(idxOfDispatchEvent('inst-writer')).toBeLessThan(idxOfChunk('tool_result', 'cA'));
   });
 
-  it('并发批次 chip 同时出现——两个 tool_call chunk 均先于任何 tool_result', async () => {
+  it('并发批次 chip 同时出现——两个 tool_call chunk 均先于任何 tool_result，结果为非终态 dispatched', async () => {
     const cA = { id: 'cA', name: 'dispatch:researcher', arguments: { task: 'A 任务' } };
     const cB = { id: 'cB', name: 'dispatch:writer', arguments: { task: 'B 任务' } };
     mockProviderMultiRound([
@@ -312,10 +287,7 @@ describe('dispatch 同轮并发执行（spec 2026-08-25）', () => {
       ],
       [{ type: 'text', content: '完成' }, { type: 'done', finishReason: 'stop' }],
     ]);
-    installDispatchInterceptor({
-      'inst-researcher': { delayMs: 50, body: 'A 结果' },
-      'inst-writer': { delayMs: 10, body: 'B 结果' },
-    });
+    installDispatchInterceptor();
 
     await runChatLoop(parallelSessId, '并行查', makeMainConfig(), makeContext());
 
@@ -325,8 +297,15 @@ describe('dispatch 同轮并发执行（spec 2026-08-25）', () => {
     );
     expect(idxOfChunk('tool_call', 'cA')).toBeLessThan(firstResultIdx);
     expect(idxOfChunk('tool_call', 'cB')).toBeLessThan(firstResultIdx);
-    // 完成顺序可见：B（10ms）的结果先于 A（50ms）
-    expect(idxOfChunk('tool_result', 'cB')).toBeLessThan(idxOfChunk('tool_result', 'cA'));
+    // 派发不等待（2026-11-26 §6.2）：两个成员的 tool_result 都是非终态
+    // dispatched 确认文案——回执不再驱动完成顺序（原「B 快 A 慢先完成」
+    // 断言的载体随等待面退役）
+    const resultOf = (callId: string): { success: boolean; subStatus?: string; result: string } =>
+      sentChunks[idxOfChunk('tool_result', callId)] as { success: boolean; subStatus?: string; result: string };
+    for (const callId of ['cA', 'cB']) {
+      expect(resultOf(callId)).toMatchObject({ success: true, subStatus: 'dispatched' });
+      expect(resultOf(callId).result).toContain('已派出：');
+    }
   });
 
   it('消息回填按原 toolCalls 顺序——B 先完成仍排在 A 之后（协议 id 对应）', async () => {
@@ -340,10 +319,7 @@ describe('dispatch 同轮并发执行（spec 2026-08-25）', () => {
       ],
       [{ type: 'text', content: '完成' }, { type: 'done', finishReason: 'stop' }],
     ]);
-    installDispatchInterceptor({
-      'inst-researcher': { delayMs: 50, body: 'A 结果' },
-      'inst-writer': { delayMs: 10, body: 'B 结果' },
-    });
+    installDispatchInterceptor();
 
     await runChatLoop(parallelSessId, '并行查', makeMainConfig(), makeContext());
 
@@ -352,44 +328,17 @@ describe('dispatch 同轮并发执行（spec 2026-08-25）', () => {
     expect(toolMsgs.map((m) => (m as { toolCallId?: string }).toolCallId)).toEqual(['cA', 'cB']);
   });
 
-  it('sub-budget 均分（D3）——budget=5 双 dispatch 各拿 3，追扣后预算耗尽', async () => {
-    const cA = { id: 'cA', name: 'dispatch:researcher', arguments: { task: 'A 任务' } };
-    const cB = { id: 'cB', name: 'dispatch:writer', arguments: { task: 'B 任务' } };
-    mockProviderMultiRound([
-      [
-        { type: 'tool_use', toolCall: cA },
-        { type: 'tool_use', toolCall: cB },
-        { type: 'done', finishReason: 'tool_use' },
-      ],
-      [{ type: 'text', content: '完成' }, { type: 'done', finishReason: 'stop' }],
-    ]);
-    installDispatchInterceptor({
-      'inst-researcher': { delayMs: 10, body: 'A 结果', toolCallsUsed: 3 },
-      'inst-writer': { delayMs: 10, body: 'B 结果', toolCallsUsed: 3 },
-    });
-
-    await runChatLoop(
-      parallelSessId,
-      '并行查',
-      makeMainConfig({ maxToolCalls: 5 }),
-      makeContext(),
-    );
-
-    const budgetOf = (target: string): unknown =>
-      (
-        sentChunks.find(
-          (c) =>
-            (c as { type?: string }).type === 'momo-internal-event' &&
-            (c as { content?: { dispatch_to?: string } }).content?.dispatch_to === target,
-        ) as { content?: { tool_budget?: unknown } } | undefined
-      )?.content?.tool_budget;
-    // 2026-11-22 起不再写入 tool_budget——子任务预算跟随用户预设（PM 自身段预扣
-    // 与回执追扣的共享预算记账不受影响，见下方第二轮无工具断言）
-    expect(budgetOf('inst-researcher')).toBeUndefined();
-    expect(budgetOf('inst-writer')).toBeUndefined();
-    // 5 - 2（段预扣）- 3 - 3（回执追扣）= -3 ≤ 0 → 第二轮不带工具
-    expect(chatStreamCalls()[1]!.tools).toBeUndefined();
-  });
+  // ── 随派发不等待退役的用例（2026-11-26 §6.2，处置表见 task-3-report）──
+  //   ①「sub-budget 均分（D3）——budget=5 双 dispatch 各拿 3，追扣后预算耗尽」：
+  //     锁「completed 回执计回执工具数追扣预算」——回执不再回工具结果，追扣
+  //     映射已删；子任务预算记账由 Task 4（回执投递）以新载体重建。
+  //   ②「并发批次中断——两成员均中断、无 tool_result 回填、end(interrupted)」：
+  //     锁「批次挂起等待中被 abort 打断」——派发即返回后批次瞬间完成，
+  //     挂起窗口不复存在；中断级联由 Task 6 接手的 stop-cancel / interrupt
+  //     契约文件锁定。
+  //   ③「单成员失败不拖垮兄弟成员——A 回 failed、B 正常完成」：锁「失败回执
+  //     经工具结果可见且不阻塞兄弟成员」——工具结果恒为成功确认文案，
+  //     失败的呈现改走回执路径（Task 4 接手）。
 
   it('预算不足截断——budget=1 段长 2 只发 1 个 + budget_exhausted，被截成员无 chip', async () => {
     const cA = { id: 'cA', name: 'dispatch:researcher', arguments: { task: 'A 任务' } };
@@ -402,10 +351,7 @@ describe('dispatch 同轮并发执行（spec 2026-08-25）', () => {
       ],
       [{ type: 'text', content: '完成' }, { type: 'done', finishReason: 'stop' }],
     ]);
-    const dispatched = installDispatchInterceptor({
-      'inst-researcher': { delayMs: 10, body: 'A 结果' },
-      'inst-writer': { delayMs: 10, body: 'B 结果' },
-    });
+    const dispatched = installDispatchInterceptor();
 
     const result = await runChatLoop(
       parallelSessId,
@@ -421,86 +367,6 @@ describe('dispatch 同轮并发执行（spec 2026-08-25）', () => {
     expect(result).toBe('(工具预算耗尽)');
   });
 
-  it('并发批次中断——两成员均中断、无 tool_result 回填、end(interrupted)', async () => {
-    const cA = { id: 'cA', name: 'dispatch:researcher', arguments: { task: 'A 任务' } };
-    const cB = { id: 'cB', name: 'dispatch:writer', arguments: { task: 'B 任务' } };
-    mockProviderMultiRound([
-      [
-        { type: 'tool_use', toolCall: cA },
-        { type: 'tool_use', toolCall: cB },
-        { type: 'done', finishReason: 'tool_use' },
-      ],
-      [{ type: 'text', content: '完成' }, { type: 'done', finishReason: 'stop' }],
-    ]);
-    // 回执 500ms 不会到达——abort 在第 2 个派发事件发出时同步触发（先于任何回执）
-    installDispatchInterceptor(
-      {
-        'inst-researcher': { delayMs: 500, body: 'A 结果' },
-        'inst-writer': { delayMs: 500, body: 'B 结果' },
-      },
-      () => {
-        // 模拟主进程 IPC 下发 abort。必须异步派发（真实 IPC 是跨进程异步投递）：
-        // 同步重入会在 executeDispatch 的 async 包装 adopt 等待 Promise 之前触发
-        // onAbort reject——产生生产不可能出现的「reject 先于 handler 挂接」窗口，
-        // 被 vitest 记为 unhandled rejection（exit 1 假红）。setTimeout(0) 对齐
-        // 真实 IPC 的下一轮事件循环送达语义（回执 delayMs=500 仍远在其后）。
-        const startChunk = streamChunks().find((c) => c.type === 'start') as {
-          streamSessionId: string;
-        };
-        setTimeout(() => {
-          emitChildIpcMessage({ type: 'abort', streamSessionId: startChunk.streamSessionId });
-        }, 0);
-      },
-    );
-
-    const result = await runChatLoop(parallelSessId, '并行查', makeMainConfig(), makeContext());
-
-    expect(result).toBe('(中断)');
-    // 2026-11-19 abort-tool-inflight 契约变更：中断退出补合成 tool_result chip
-    //（success=false「用户停止」——悬空 start 是 UI 悬转现场）；LLM 侧仍不回填
-    //（chatStream 只被调用 1 轮 = 无第二轮请求，「中断-重试」死循环防线不变）
-    const resA = streamChunks().find((c) => c.type === 'tool_result' && (c as { callId?: string }).callId === 'cA') as { success: boolean; result: string };
-    expect(resA.success).toBe(false);
-    expect(resA.result).toContain('用户停止');
-    expect(idxOfChunk('tool_result', 'cB')).toBeGreaterThanOrEqual(0);
-    expect(chatStreamCalls()).toHaveLength(1);
-    const endChunk = streamChunks().find((c) => c.type === 'end') as { finishReason: string };
-    expect(endChunk.finishReason).toBe('interrupted');
-  });
-
-  it('单成员失败不拖垮兄弟成员——A 回 failed、B 正常完成（spec §12 #3）', async () => {
-    const cA = { id: 'cA', name: 'dispatch:researcher', arguments: { task: 'A 任务' } };
-    const cB = { id: 'cB', name: 'dispatch:writer', arguments: { task: 'B 任务' } };
-    mockProviderMultiRound([
-      [
-        { type: 'tool_use', toolCall: cA },
-        { type: 'tool_use', toolCall: cB },
-        { type: 'done', finishReason: 'tool_use' },
-      ],
-      [{ type: 'text', content: '完成' }, { type: 'done', finishReason: 'stop' }],
-    ]);
-    installDispatchInterceptor({
-      'inst-researcher': { delayMs: 10, body: 'A 失败原因', status: 'failed' },
-      'inst-writer': { delayMs: 50, body: 'B 结果' },
-    });
-
-    await runChatLoop(parallelSessId, '并行查', makeMainConfig(), makeContext());
-
-    // A 失败：失败 chip + 失败文案回填；B 不受影响：成功 chip
-    const resultOf = (callId: string): { success: boolean; subStatus?: string } =>
-      sentChunks[idxOfChunk('tool_result', callId)] as { success: boolean; subStatus?: string };
-    expect(resultOf('cA')).toMatchObject({ success: false, subStatus: 'failed' });
-    expect(resultOf('cB')).toMatchObject({ success: true, subStatus: 'completed' });
-    // 失败属非 abort 错误——回填按原序保留两条 tool 消息，A 的内容含失败原因
-    const calls = chatStreamCalls();
-    const toolMsgs = calls[1]!.messages.filter((m) => m.role === 'tool');
-    expect(toolMsgs.map((m) => (m as { toolCallId?: string }).toolCallId)).toEqual(['cA', 'cB']);
-    expect((toolMsgs[0] as { content: string }).content).toContain('A 失败原因');
-    // chat loop 正常收敛到 stop（非 interrupted / budget_exhausted）
-    const endChunk = streamChunks().find((c) => c.type === 'end') as { finishReason: string };
-    expect(endChunk.finishReason).toBe('stop');
-  });
-
   it('混排——dispatch / read_file / dispatch 各自原位，read_file 串行保序', async () => {
     const cA = { id: 'cA', name: 'dispatch:researcher', arguments: { task: 'A 任务' } };
     const cR = { id: 'cR', name: 'read_file', arguments: { path: 'a.txt' } };
@@ -514,10 +380,7 @@ describe('dispatch 同轮并发执行（spec 2026-08-25）', () => {
       ],
       [{ type: 'text', content: '完成' }, { type: 'done', finishReason: 'stop' }],
     ]);
-    installDispatchInterceptor({
-      'inst-researcher': { delayMs: 10, body: 'A 结果' },
-      'inst-writer': { delayMs: 10, body: 'B 结果' },
-    });
+    installDispatchInterceptor();
 
     await runChatLoop(parallelSessId, '混合任务', makeMainConfig(), makeContext());
 
@@ -551,9 +414,7 @@ describe('dispatch 同轮并发执行（spec 2026-08-25）', () => {
       ],
       [{ type: 'text', content: '完成' }, { type: 'done', finishReason: 'stop' }],
     ]);
-    const dispatched = installDispatchInterceptor({
-      'inst-researcher': { delayMs: 10, body: 'ok' },
-    });
+    const dispatched = installDispatchInterceptor();
 
     const result = await runChatLoop(parallelSessId, '重复任务', makeMainConfig(), makeContext());
 

@@ -94,8 +94,12 @@ export type StreamChunk =
       toolName: string;
       result: string;
       success: boolean;
-      /** v1.4 嵌套：dispatch 完成状态（completed=成功 / failed=子 agent 报错 / timeout=超时） */
-      subStatus?: 'completed' | 'failed' | 'timeout';
+      /**
+       * v1.4 嵌套：dispatch 状态。completed=成功 / failed=子 agent 报错 /
+       * timeout=超时 / dispatched=已派出仍在跑（派发不等待，2026-11-26 §6.2
+       * 的非终态——聚合器不把它收敛为中断）。
+       */
+      subStatus?: 'completed' | 'failed' | 'timeout' | 'dispatched';
     }
   | {
       /** v1.5 todowrite 全量替换任务列表。每次调用 todowrite 都发一个 chunk，携带完整 todos。 */

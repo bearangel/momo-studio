@@ -96,7 +96,7 @@ interface TestChild {
   sent: Array<Record<string, unknown>>;
 }
 
-let dispatchResult: DispatchReply | null = null;
+let dispatchResult: DispatchReply | { taskId: string; subName: string } | null = null;
 let dispatchError: Error | null = null;
 /** 最近一次 dispatch 事件的 content（超时清理 pending 用） */
 let lastDispatchContent: { task_id: string } | null = null;

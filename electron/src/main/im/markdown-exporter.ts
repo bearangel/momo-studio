@@ -88,6 +88,8 @@ const DISPATCH_STATUS_ICON: Record<ExportDispatchStatus, string> = {
   timeout: '⏱ timeout',
   aborted: '🛑 aborted',
   delegated: '📤 delegated（已派出后台，结果未收割）',
+  // 派发不等待（2026-11-26 §6.2）的派出确认——非终态，与 executing 同为「执行中」
+  dispatched: '⏳ 执行中',
 };
 
 /** 逐行加 `> ` 前缀（工具结果 / 子 agent 嵌套内容用引块呈现） */

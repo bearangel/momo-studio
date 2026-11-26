@@ -164,7 +164,7 @@ describe('entryVisualFor：§9.2 主路径表（8 格逐值——链实时状态
   });
 });
 
-describe('entryVisualFor：§9.2 回落表（7 格逐值——工具结果段状态）', () => {
+describe('entryVisualFor：§9.2 回落表（8 格逐值——工具结果段状态）', () => {
   const cases: Array<[AggregatedDispatch['status'], EntryVisual]> = [
     ['queued', { icon: 'clock', label: '排队', tone: 'neutral' }],
     ['executing', { icon: 'loader', label: '执行中', tone: 'warning' }],
@@ -174,6 +174,8 @@ describe('entryVisualFor：§9.2 回落表（7 格逐值——工具结果段状
     ['timeout', { icon: 'circle-x', label: '超时', tone: 'error' }],
     ['aborted', { icon: 'circle-slash', label: '已中断', tone: 'neutral' }],
     ['delegated', { icon: 'send', label: '已派出', tone: 'neutral' }],
+    // 派发不等待（设计 2026-11-26 §6.2）：派出确认是非终态——子 agent 仍在跑
+    ['dispatched', { icon: 'loader', label: '执行中', tone: 'warning' }],
   ];
 
   it.each(cases)('%s → %j', (status, visual) => {
@@ -258,12 +260,19 @@ describe('isEntryInFlight（P3-R7/P3-R11 单源：在途判定谓词）', () => 
     }
   });
 
-  it('fallback executing / queued → 在途；其余五值 → 不在途', () => {
+  it('fallback executing / queued / dispatched → 在途；其余四值 → 不在途', () => {
     expect(isEntryInFlight({ kind: 'fallback', status: 'executing' })).toBe(true);
     expect(isEntryInFlight({ kind: 'fallback', status: 'queued' })).toBe(true);
+    // 派发不等待（设计 2026-11-26 §6.2）：派出确认即子 agent 在途
+    expect(isEntryInFlight({ kind: 'fallback', status: 'dispatched' })).toBe(true);
     for (const status of ['completed', 'failed', 'timeout', 'aborted', 'delegated'] as const) {
       expect(isEntryInFlight({ kind: 'fallback', status })).toBe(false);
     }
+  });
+
+  it('回落状态 dispatched 显示执行中并计入在途（形状锁）', () => {
+    expect(entryVisualFor({ kind: 'fallback', status: 'dispatched' })).toMatchObject({ label: '执行中' });
+    expect(isEntryInFlight({ kind: 'fallback', status: 'dispatched' })).toBe(true);
   });
 });
 

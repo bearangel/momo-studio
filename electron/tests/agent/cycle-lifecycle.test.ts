@@ -77,6 +77,7 @@ import {
   handleCycleClosedIpc,
   sessionCycleCtx,
   resolveCycleEnded,
+  waitForTaskReply,
   __resetCycleStateForTest,
 } from '../../src/main/agent/dispatch-wait';
 import { insertCycleAnchor, hasOpenCycle, cycleTaskIds } from '../../src/main/agent/cycle-state';
@@ -528,10 +529,14 @@ describe('① 子进程真实语义（dispatch-wait 级）', () => {
 
   it('① resolveCycleEnded：挂起批回填 {"status":"cycle_ended","reason"}；applyCycleClosed 清语境 → 下一次 dispatch 恢复 stage 超时（门禁锁）', async () => {
     const cfg = makeConfig();
-    const p1 = executeDispatch('ui', 'A 任务', cfg, 'ss-c1', 'ss-pm-lead', sessChatId);
-    const p2 = executeDispatch('fe', 'B 任务', cfg, 'ss-c2', 'ss-pm-lead', sessChatId);
+    // 派发不等待（2026-11-26 §6.2）后等待由 waitForTaskReply 显式注册——
+    // 本组（dispatch-wait 级）锁的 cycle_ended 回填 / 语境清语义不受影响
+    executeDispatch('ui', 'A 任务', cfg, 'ss-c1', 'ss-pm-lead', sessChatId);
+    executeDispatch('fe', 'B 任务', cfg, 'ss-c2', 'ss-pm-lead', sessChatId);
     const contents = dispatchContents();
     expect(contents).toHaveLength(2);
+    const p1 = waitForTaskReply(contents[0]!.task_id as string, 'ui', cfg, sessChatId, 'ss-c1', undefined, undefined, 'ss-pm-lead');
+    const p2 = waitForTaskReply(contents[1]!.task_id as string, 'fe', cfg, sessChatId, 'ss-c2', undefined, undefined, 'ss-pm-lead');
     handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
     expect(sessionCycleCtx(sessChatId)).toEqual({ cycleNo: 1 });
 
@@ -556,24 +561,26 @@ describe('① 子进程真实语义（dispatch-wait 级）', () => {
     applyCycleClosed(sessChatId, 2);
     expect(sessionCycleCtx(sessChatId)).toBeUndefined();
 
-    // 门禁锁：语境清后，同会话新 dispatch 不再携带周期语境 → stage 超时恢复（3+6min 拒绝）。
+    // 门禁锁：语境清后，同会话新等待不再携带周期语境 → stage 超时恢复（3+6min 拒绝）。
+    // 派发不等待（2026-11-26 §6.2）后 executeDispatch 不注册等待——超时恢复的
+    // 载体是 waitForTaskReply（wait_chains 的阻塞等待原语，cycleCtx 同为第 7 参）。
     // ctx 解析照生产链（runtime-entry doExecuteTool：sessionCycleCtx(executionSessionId)
-    // 解析后透传 executeDispatch 第 9 参）——先断言解析结果为 undefined 再透传，
+    // 解析后透传）——先断言解析结果为 undefined 再透传，
     // 防「不传参恰好也不装超时」的假等价（T5 评审 2a）。
     // 断言先挂再推时钟——reject 在时钟推进中落地，晚挂 handler 会留一个
     // microtask 边界的无主 rejection（vitest 报 Unhandled）
+    executeDispatch('ui', 'C 任务', cfg, 'ss-c3', 'ss-pm-lead', sessChatId);
     const p3ctx = sessionCycleCtx(sessChatId);
     expect(p3ctx).toBeUndefined();
-    const p3 = executeDispatch(
+    const p3 = waitForTaskReply(
+      dispatchContents().at(-1)!.task_id as string,
       'ui',
-      'C 任务',
       cfg,
-      'ss-c3',
-      'ss-pm-lead',
       sessChatId,
-      undefined,
+      'ss-c3',
       undefined,
       p3ctx,
+      'ss-pm-lead',
     );
     const p3rejection = expect(p3).rejects.toThrow('回执超时');
     await vi.advanceTimersByTimeAsync(180_000 + 360_000);

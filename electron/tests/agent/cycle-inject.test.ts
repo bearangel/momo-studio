@@ -48,6 +48,7 @@ import {
   handleTaskReply,
   handleCycleContextIpc,
   resolveCycleInject,
+  waitForTaskReply,
   __resetCycleStateForTest,
 } from '../../src/main/agent/dispatch-wait';
 import { completedToolResult } from './completed-tool-result';
@@ -481,10 +482,14 @@ describe('⑥ 双序竞态（dispatch-wait 级，先到先处理）', () => {
 
   it('⑥a task-reply 先到 → 已 settle 链不在注入快照；仍挂起的链被中断；全 settle 后注入空转', async () => {
     const cfg = makeConfig();
-    const p1 = executeDispatch('ui', 'A 任务', cfg, 'ss-r1', 'ss-pm-6a', sessChatId);
-    const p2 = executeDispatch('fe', 'B 任务', cfg, 'ss-r2', 'ss-pm-6a', sessChatId);
+    // 派发不等待（2026-11-26 §6.2）后等待由 waitForTaskReply 显式注册——
+    // 本组（dispatch-wait 级）锁的「回执 / 注入双序竞态」语义不受影响
+    executeDispatch('ui', 'A 任务', cfg, 'ss-r1', 'ss-pm-6a', sessChatId);
+    executeDispatch('fe', 'B 任务', cfg, 'ss-r2', 'ss-pm-6a', sessChatId);
     const contents = dispatchContents();
     expect(contents).toHaveLength(2);
+    const p1 = waitForTaskReply(contents[0]!.task_id as string, 'ui', cfg, sessChatId, 'ss-r1', undefined, undefined, 'ss-pm-6a');
+    const p2 = waitForTaskReply(contents[1]!.task_id as string, 'fe', cfg, sessChatId, 'ss-r2', undefined, undefined, 'ss-pm-6a');
     handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
 
     // 回执先到：链1 settle（结果落定）
@@ -507,8 +512,9 @@ describe('⑥ 双序竞态（dispatch-wait 级，先到先处理）', () => {
 
   it('⑥b 注入先到 → 挂起批全量 injected；后到回执走迟到路径不二次翻转', async () => {
     const cfg = makeConfig();
-    const p1 = executeDispatch('ui', 'A 任务', cfg, 'ss-r1', 'ss-pm-6b', sessChatId);
+    executeDispatch('ui', 'A 任务', cfg, 'ss-r1', 'ss-pm-6b', sessChatId);
     const contents = dispatchContents();
+    const p1 = waitForTaskReply(contents[0]!.task_id as string, 'ui', cfg, sessChatId, 'ss-r1', undefined, undefined, 'ss-pm-6b');
     handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
 
     const snap = resolveCycleInject('ss-pm-6b', '先手注入');
@@ -523,9 +529,11 @@ describe('⑥ 双序竞态（dispatch-wait 级，先到先处理）', () => {
 
   it('⑥ 流隔离：注入只中断目标流的等待批，他流等待不受扰', async () => {
     const cfg = makeConfig();
-    const pMine = executeDispatch('ui', '本流任务', cfg, 'ss-m1', 'ss-pm-mine', sessChatId);
-    const pOther = executeDispatch('fe', '他流任务', cfg, 'ss-o1', 'ss-pm-other', sessChatId);
+    executeDispatch('ui', '本流任务', cfg, 'ss-m1', 'ss-pm-mine', sessChatId);
+    executeDispatch('fe', '他流任务', cfg, 'ss-o1', 'ss-pm-other', sessChatId);
     const contents = dispatchContents();
+    const pMine = waitForTaskReply(contents[0]!.task_id as string, 'ui', cfg, sessChatId, 'ss-m1', undefined, undefined, 'ss-pm-mine');
+    const pOther = waitForTaskReply(contents[1]!.task_id as string, 'fe', cfg, sessChatId, 'ss-o1', undefined, undefined, 'ss-pm-other');
     handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
 
     const snap = resolveCycleInject('ss-pm-mine', '定向注入');

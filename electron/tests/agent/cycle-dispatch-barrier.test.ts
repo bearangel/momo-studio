@@ -47,9 +47,10 @@ import {
   executeDispatch,
   handleTaskReply,
   handleCycleContextIpc,
+  waitForTaskReply,
+  __pendingWaitCountForTest,
   __resetCycleStateForTest,
 } from '../../src/main/agent/dispatch-wait';
-import { completedToolResult } from './completed-tool-result';
 
 import {
   insertCycleAnchor,
@@ -189,15 +190,31 @@ describe('① 周期语境等待屏障（dispatch-wait 级）', () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
+  // 派发不等待（2026-11-26 §6.2）后 executeDispatch 不注册等待——周期语境
+  // 「不武装 stage 超时」的载体是 waitForTaskReply（wait_chains 的阻塞等待
+  // 原语）：真实派发事件 + 显式注册，锁定的行为不被设计推翻。
+
   it('首批 3 链并行（cycle-context 通知后到）——7min 快进 stage 超时不触发；心跳不重挂；逐链 settle 后全部回填', async () => {
     const cfg = makeConfig();
     // 首批判：注册在通知到达之前（生产时序——主进程 routeDispatch 落锚点晚于
     // 子进程注册 pending），cycle-context 通知到达时扫描 disarm
-    const ps = [
-      executeDispatch('ui', 'A 任务', cfg, 'ss-a', 'ss-pm', sessChatId),
-      executeDispatch('fe', 'B 任务', cfg, 'ss-b', 'ss-pm', sessChatId),
-      executeDispatch('be', 'C 任务', cfg, 'ss-c', 'ss-pm', sessChatId),
-    ];
+    executeDispatch('ui', 'A 任务', cfg, 'ss-a', 'ss-pm', sessChatId);
+    executeDispatch('fe', 'B 任务', cfg, 'ss-b', 'ss-pm', sessChatId);
+    executeDispatch('be', 'C 任务', cfg, 'ss-c', 'ss-pm', sessChatId);
+    const contents = dispatchContents();
+    expect(contents).toHaveLength(3);
+    const ps = contents.map((c, i) =>
+      waitForTaskReply(
+        c.task_id as string,
+        ['ui', 'fe', 'be'][i]!,
+        cfg,
+        sessChatId,
+        `ss-${['a', 'b', 'c'][i]}`,
+        undefined,
+        undefined,
+        'ss-pm',
+      ),
+    );
     const settled = [false, false, false];
     ps.forEach((p, i) => p.then(() => { settled[i] = true; }, () => { settled[i] = true; }));
 
@@ -215,8 +232,6 @@ describe('① 周期语境等待屏障（dispatch-wait 级）', () => {
     expect(settled).toEqual([false, false, false]);
 
     // 逐链 settle → 全部回填（各链拿到自己的 body）
-    const contents = dispatchContents();
-    expect(contents).toHaveLength(3);
     for (const [i, c] of contents.entries()) {
       handleTaskReply({ task_id: c.task_id, status: 'completed', body: `结果${i}` });
     }
@@ -224,11 +239,21 @@ describe('① 周期语境等待屏障（dispatch-wait 级）', () => {
     expect(results.map((r) => r.body)).toEqual(['结果0', '结果1', '结果2']);
   });
 
-  it('后续轮派发（通知已入 sessionCycle 表）——executeDispatch 携带 cycleCtx 注册即无计时器', async () => {
+  it('后续轮派发（通知已入 sessionCycle 表）——注册携带 cycleCtx 即无计时器', async () => {
     handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
     // 生产链路：doExecuteTool 经 sessionCycleCtx(executionSessionId) 解析后透传
-    //（该接线由 runChatLoop 级用例锁）——此处直测 executeDispatch 接口语义
-    const p = executeDispatch('ui', '任务', makeConfig(), 'ss-x', 'ss-pm', sessChatId, undefined, undefined, { cycleNo: 1 });
+    //（该接线由 runChatLoop 级用例锁）——此处直测等待原语的 cycleCtx 接口语义
+    executeDispatch('ui', '任务', makeConfig(), 'ss-x', 'ss-pm', sessChatId);
+    const p = waitForTaskReply(
+      dispatchContents()[0]!.task_id as string,
+      'ui',
+      makeConfig(),
+      sessChatId,
+      'ss-x',
+      undefined,
+      { cycleNo: 1 },
+      'ss-pm',
+    );
     let done = false;
     p.then(() => { done = true; }, () => { done = true; });
 
@@ -256,7 +281,18 @@ describe('② 非周期语境 stage 超时原样（3/6min 渐进超时）', () =
   afterEach(() => vi.useRealTimers());
 
   it('无 cycleCtx → 3min 进 stage1 不拒绝，6min 后最终拒绝（超时文案面向 agent 可操作）', async () => {
-    const p = executeDispatch('ui', '任务', makeConfig(), 'ss-t', 'ss-pm', sessChatId);
+    // 派发不等待后等待由 waitForTaskReply 显式注册（wait_chains 同款原语）
+    executeDispatch('ui', '任务', makeConfig(), 'ss-t', 'ss-pm', sessChatId);
+    const p = waitForTaskReply(
+      dispatchContents()[0]!.task_id as string,
+      'ui',
+      makeConfig(),
+      sessChatId,
+      'ss-t',
+      undefined,
+      undefined,
+      'ss-pm',
+    );
     let settledFlag = '';
     p.then(() => { settledFlag = 'resolved'; }, () => { settledFlag = 'rejected'; });
 
@@ -368,7 +404,10 @@ describe('① runChatLoop 并行段周期屏障（runtime-entry 级）', () => {
     __resetMemoryProviderForTest();
   });
 
-  it('3 链并行挂起 >6min 超时不触发 → 逐链 settle → allSettled 按序回填进聚合轮', async () => {
+  it('3 链并行派出各自立即返回确认文案（subStatus=dispatched）→ 聚合轮上下文为确认文案、零挂起', async () => {
+    // 派发不等待（2026-11-26 §6.2）后的新行为锁：runChatLoop 并行段派发即返回
+    // ——回合不再被挂起，工具结果是确认文案；周期屏障语义由上方 dispatch-wait
+    // 级用例（waitForTaskReply 载体）与 wait_chains 锁定
     const cA = { id: 'cA', name: 'dispatch:ui', arguments: { task: 'A 任务' } };
     const cB = { id: 'cB', name: 'dispatch:fe', arguments: { task: 'B 任务' } };
     const cC = { id: 'cC', name: 'dispatch:be', arguments: { task: 'C 任务' } };
@@ -391,10 +430,8 @@ describe('① runChatLoop 并行段周期屏障（runtime-entry 级）', () => {
       }),
     });
 
-    let loopDone = false;
-    let loopResult = '';
     const loopPromise = runChatLoop(sessChatId, '并行查', makeMainConfig(), makeContext()).then(
-      (t) => { loopResult = t; loopDone = true; return t; },
+      (t) => t,
     );
 
     // 第一轮 LLM + 3 个 dispatch 事件发出（微任务冲刷）
@@ -402,30 +439,13 @@ describe('① runChatLoop 并行段周期屏障（runtime-entry 级）', () => {
     const contents = dispatchContents();
     expect(contents).toHaveLength(3);
 
-    // 周期语境通知到达（主进程 routeDispatch 落锚点后下发）
+    // 周期语境通知到达（主进程 routeDispatch 落锚点后下发）——语境表照常维护
     handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
 
-    // 快进 7min：3 链均无回执——stage 超时不触发（无 timeout tool_result、回合不结束）
-    await vi.advanceTimersByTimeAsync(7 * 60_000);
-    expect(loopDone).toBe(false);
-    const results = streamChunks().filter((c) => c.type === 'tool_result');
-    expect(results).toHaveLength(0);
-
-    // 逐链 settle → allSettled 回填 → 聚合轮拿到 3 份回执 → 回合收尾
-    for (const [i, c] of contents.entries()) {
-      handleTaskReply({ task_id: c.task_id, status: 'completed', body: `链结果${i}` });
-    }
-    await loopPromise;
-    expect(loopDone).toBe(true);
+    const loopResult = await loopPromise;
     expect(loopResult).toContain('汇总完成');
 
-    // 回填按原 toolCalls 顺序（协议 id 对应），聚合轮上下文含 3 份结果
-    const toolMsgs = chatStreamMessages()[1]!.filter((m) => m.role === 'tool');
-    expect(toolMsgs.map((m) => m.toolCallId)).toEqual(['cA', 'cB', 'cC']);
-    expect(toolMsgs.map((m) => m.content)).toEqual(
-      ['链结果0', '链结果1', '链结果2'].map((body, i) => completedToolResult(contents[i]!.task_id as string, body)),
-    );
-    // tool_result chip 全部就位（无 timeout/failed 终态）
+    // tool_result chip 全部就位：非终态 dispatched + 确认文案（派出即返回）
     for (const id of ['cA', 'cB', 'cC']) {
       const r = streamChunks().find(
         (c): c is Extract<StreamChunk, { type: 'tool_result' }> =>
@@ -433,7 +453,18 @@ describe('① runChatLoop 并行段周期屏障（runtime-entry 级）', () => {
       );
       expect(r).toBeDefined();
       expect(r!.success).toBe(true);
+      expect(r!.subStatus).toBe('dispatched');
+      expect(r!.result).toContain('已派出：');
     }
+
+    // 回填按原 toolCalls 顺序（协议 id 对应），聚合轮上下文含 3 份确认文案
+    const toolMsgs = chatStreamMessages()[1]!.filter((m) => m.role === 'tool');
+    expect(toolMsgs.map((m) => m.toolCallId)).toEqual(['cA', 'cB', 'cC']);
+    for (const m of toolMsgs) {
+      expect(m.content).toContain('结果回来后系统会自动通知你');
+    }
+    // 派发不注册等待（等待面退役——pendingReplies 恒空）
+    expect(__pendingWaitCountForTest()).toBe(0);
   });
 });
 

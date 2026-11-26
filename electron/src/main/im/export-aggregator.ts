@@ -18,7 +18,12 @@ export type ExportDispatchStatus =
   | 'timeout'
   | 'aborted'
   /** F2：dispatch_bg 派发成功、流终态时仍未收割——后台任务可能在途，诚实展示「已派出」而非误判中断 */
-  | 'delegated';
+  | 'delegated'
+  /**
+   * 派发不等待（设计 2026-11-26 §6.2）的派出确认——非终态：子 agent 仍在跑，
+   * 流终态收敛不触碰（只改写 executing / queued）。
+   */
+  | 'dispatched';
 
 export type ExportSegment =
   | { kind: 'text'; text: string }
@@ -108,7 +113,13 @@ export function exportAggregateEvents(events: MessageEventRow[]): ExportAggregat
       }
       case 'tool_call_result': {
         if (typeof p.callId !== 'string') break;
-        if (p.subStatus === 'completed' || p.subStatus === 'failed' || p.subStatus === 'timeout') {
+        // dispatched 与三个终态同样更新派发段状态（派发不等待的派出确认——非终态）
+        if (
+          p.subStatus === 'completed' ||
+          p.subStatus === 'failed' ||
+          p.subStatus === 'timeout' ||
+          p.subStatus === 'dispatched'
+        ) {
           patchDispatch(p.callId, p.subStatus);
           break;
         }
@@ -144,7 +155,10 @@ export function exportAggregateEvents(events: MessageEventRow[]): ExportAggregat
       case 'dispatch_result':
         if (
           typeof p.callId === 'string' &&
-          (p.status === 'completed' || p.status === 'failed' || p.status === 'timeout')
+          (p.status === 'completed' ||
+            p.status === 'failed' ||
+            p.status === 'timeout' ||
+            p.status === 'dispatched')
         ) {
           patchDispatch(p.callId, p.status);
         }

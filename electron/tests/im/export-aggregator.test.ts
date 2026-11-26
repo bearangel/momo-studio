@@ -2,12 +2,55 @@
 // callId 配对、isDispatch 分流、终态收敛、todo 位置快照、畸形事件防御。
 import { describe, it, expect } from 'vitest';
 import { exportAggregateEvents } from '../../src/main/im/export-aggregator';
+import { renderSubMessage } from '../../src/main/im/markdown-exporter';
 import type { MessageEventRow } from '../../src/main/storage/messages/events-repo';
 
 let seq = 0;
 function ev(eventType: MessageEventRow['eventType'], payload: Record<string, unknown>): MessageEventRow {
   seq += 1;
   return { id: `e-${seq}`, messageId: 'm-1', seq, eventType, payload, createdAt: seq };
+}
+
+/** 生产事件形状的 dispatch 开始行（isDispatch tool_call_start——v2 生产链路唯一产生形态） */
+function dispatchStart(callId: string): MessageEventRow {
+  return ev('tool_call_start', {
+    callId,
+    toolName: 'dispatch:coder',
+    args: { task: '写代码' },
+    isDispatch: true,
+    subStreamSessionId: 'ss-' + callId,
+    subAgentName: '码农',
+  });
+}
+
+/** 生产事件形状的 dispatch 结果行（subStatus 携带状态） */
+function dispatchResult(callId: string, status: 'completed' | 'failed' | 'timeout' | 'dispatched'): MessageEventRow {
+  return ev('tool_call_result', { callId, result: '', success: status !== 'failed', subStatus: status });
+}
+
+/** 流终态行 */
+function finalEv(streamStatus: 'done' | 'aborted' | 'failed'): MessageEventRow {
+  return ev('final', { status: streamStatus });
+}
+
+/**
+ * 事件流 → 聚合 → 导出 Markdown 的真实链路（不 mock）：
+ * exportAggregateEvents 聚合段序列 → renderSubMessage 渲染导出文案。
+ * 「派发状态的导出文案表」（markdown-exporter DISPATCH_STATUS_ICON）经此锁定。
+ */
+function exportSession(events: MessageEventRow[]): string {
+  const rich = exportAggregateEvents(events);
+  return renderSubMessage({
+    eventId: 'm-1',
+    roomId: 'sess-1',
+    sender: '@bot.pm:localhost',
+    body: '',
+    eventType: 'm.room.message',
+    content: {},
+    timestamp: 0,
+    botName: 'PM',
+    rich,
+  });
 }
 
 describe('exportAggregateEvents', () => {
@@ -137,5 +180,11 @@ describe('exportAggregateEvents', () => {
     ]);
     expect(r.segments).toEqual([]);
     expect(r.status).toBe('done');
+  });
+
+  it('导出聚合不把 dispatched 收敛为 aborted，文案为「执行中」（派发不等待——非终态）', () => {
+    const doc = exportSession([dispatchStart('c1'), dispatchResult('c1', 'dispatched'), finalEv('done')]);
+    expect(doc).not.toContain('已中断');
+    expect(doc).toContain('执行中');
   });
 });
