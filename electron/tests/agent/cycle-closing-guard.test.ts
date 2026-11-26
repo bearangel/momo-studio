@@ -44,7 +44,6 @@ import {
 import { INTERNAL_EVENT_MSG, type InternalEventMsg } from '../../src/main/agent/internal-event';
 import { setBridgeRouter, handleChildMessage } from '../../src/main/agent/internal-event-bridge';
 import {
-  isChainEscalated,
   listCycleEscalations,
   listUndecidedCycleChains,
   __resetCycleGuardForTest,

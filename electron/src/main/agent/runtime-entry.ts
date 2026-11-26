@@ -96,7 +96,6 @@ import {
   handleCycleContextIpc,
   handleCycleClosedIpc,
   sessionCycleCtx,
-  cycleGuardScope,
   resolveCycleInject,
   cacheReadReceipt,
   resolveCycleEnded,

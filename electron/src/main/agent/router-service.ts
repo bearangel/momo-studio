@@ -58,7 +58,7 @@ import {
   onLaneRegistered,
   LaneBusyError,
 } from './session-lane';
-import { hasOpenCycle, insertCycleAnchor, appendCycleTask, cycleTaskIds, listOpenCycleSessionsForLeader } from './cycle-state';
+import { hasOpenCycle, insertCycleAnchor, appendCycleTask, listOpenCycleSessionsForLeader } from './cycle-state';
 import {
   endCycle as runEndCycle,
   armCycleHardTimeout,
