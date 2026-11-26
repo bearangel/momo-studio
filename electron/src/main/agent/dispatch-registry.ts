@@ -10,11 +10,12 @@
 // 本注册表把链状态上移主进程，补齐事件驱动模型的三块基石：
 //   1. routeDispatch 注册（同步 dispatch / followup 统一入表），
 //      routeTaskReply 心跳（in_progress）与终态翻转——链真相跨 PM 轮次存活
-//   2. PM 空闲快照（markPmIdle）：在途链置 awaitWake——翻转后未消费回执落
-//      dispatch-result 消息行（RouterService 驱动；不唤醒新回合）
+//   2. 回执投递（autonomous-leader 2026-11-26 §6.4）：链落定即落行 + 进每会话
+//      投递队列（ReceiptDelivery——忙则注入、闲则攒齐再叫）；本模块只供真相，
+//      不再承担空闲快照 / 补投机器（markPmIdle / takeNextDeliverable 已退役）
 //   3. 心跳死亡检测：子 agent 每 HEARTBEAT_INTERVAL_MS 上报 in_progress，
 //      超过 HEARTBEAT_DEAD_THRESHOLD_MS 无心跳判无响应——RouterService 清扫
-//      后经统一 task_reply 路径回 failed（同步等待立即 reject，不再死等 9 分钟）
+//      后经统一回执投递路径回 failed（不再死等 9 分钟）
 //
 // 纯逻辑模块：无计时器、无 IPC、无 DB——清扫节奏与投递动作由 RouterService
 // 驱动；时钟可注入（单测 fake clock，momo-test-rules 保真度纪律）。
@@ -65,9 +66,7 @@ export interface DispatchChainHandle {
   /** 最近一次心跳（或注册）时刻——死亡检测基准 */
   lastHeartbeatAt: number;
   completedAt?: number;
-  /** PM 空闲快照置位：在途链翻转后须补落行（仅 done 终态——cancelled 恒不投递） */
-  awaitWake: boolean;
-  /** 已投递标记——防同一终态重复落行 */
+  /** 已投递标记——防同一终态重复落行（task_reply_ack 内联消费路径） */
   delivered: boolean;
   /** 累计轮次：首派 = 1，followup 复用链 ID 递增 */
   round: number;
@@ -151,7 +150,6 @@ export class DispatchRegistry {
       existing.userStopKind = undefined;
       existing.completedAt = undefined;
       existing.delivered = false;
-      existing.awaitWake = false;
       existing.startedAt = this.nowFn();
       existing.lastHeartbeatAt = existing.startedAt;
       existing.subStreamSessionId = input.subStreamSessionId;
@@ -171,7 +169,6 @@ export class DispatchRegistry {
       status: 'in_flight',
       startedAt: now,
       lastHeartbeatAt: now,
-      awaitWake: false,
       delivered: false,
       round: 1,
     });
@@ -207,8 +204,8 @@ export class DispatchRegistry {
    *   不被覆盖——子 agent standby 后不应再有产出，出路由 followup register /
    *   cancel / settleUserStop 承担）
    *
-   * @returns 翻转后的句柄快照（调用方据 isFollowupRound / awaitWake 决定投递；
-   *          needs_input 快照由 router-service 走裁决直投，不经 takeNextDeliverable）
+   * @returns 翻转后的句柄快照（调用方据 isFollowupRound 决定投递语义；
+   *          needs_input 快照由 router-service 走统一回执投递）
    */
   settle(
     taskId: string,
@@ -223,7 +220,6 @@ export class DispatchRegistry {
       h.outcome = 'needs_input';
       h.body = body;
       h.toolCallsUsed = toolCallsUsed ?? 0;
-      h.awaitWake = true;
       return { ...h };
     }
     h.status = 'done';
@@ -330,77 +326,6 @@ export class DispatchRegistry {
       });
     }
     return out;
-  }
-
-  /**
-   * PM 空闲快照（AgentRunner 活跃归零回调消费）：该 PM 全部在途链置 awaitWake——
-   * 此后翻转的终态需要补落行（PM 已结束回合，子进程侧状态随之消失）。
-   * PM 仍在回合内翻转的链不经此路径（子进程内等待已收割并发 ack，正常流）。
-   *
-   * B4(i)（质量 review 2026-09-24）：deliverSettledUndelivered = 回合被强制截断
-   * （预算耗尽/中断/错误/崩溃）——PM 没有公平机会收割，已翻转未落行的链
-   * 一并置 awaitWake 补投；正常收尾不补投（同步等待契约）。
-   * A8（spec §6.2）：roundStartedAt 窗口收紧补投面——只补「本回合窗口内」
-   * （completedAt >= roundStartedAt）settle 的链。老回合遗留的 settled 链即便
-   * 未落行也不翻（子进程重启等场景状态已失，强行补落 = 重复轰炸 ack 丢失前
-   * 已消费的结果）。缺省 0 = 全量补投（B4(i) 原语义，兼容无窗口的调用方）。
-   */
-  markPmIdle(
-    pmAssignmentId: string,
-    opts?: { deliverSettledUndelivered?: boolean; roundStartedAt?: number },
-  ): void {
-    for (const h of this.chains.values()) {
-      if (h.pmAssignmentId !== pmAssignmentId) continue;
-      if (h.status === 'in_flight') {
-        h.awaitWake = true;
-      } else if (
-        opts?.deliverSettledUndelivered &&
-        h.status === 'done' &&
-        h.completedAt !== undefined &&
-        !h.delivered &&
-        !h.isFollowupRound &&
-        h.completedAt >= (opts.roundStartedAt ?? 0) // spec §6.2：仅本回合窗口内翻转的链
-      ) {
-        h.awaitWake = true;
-      }
-    }
-  }
-
-  /**
-   * B6（质量 review 2026-09-24）：单条取走待落行终态链（RouterService 在 PM
-   * 空闲时机落行循环逐条消费）：(isFollowupRound || awaitWake) && done &&
-   * 未投递 → 标记 delivered 并返回快照；busy 时余下链留给下一个 idle 边沿
-   * （不预标 delivered）。
-   * cancelled 恒不投递。take 语义（标记后不再返回）——落行失败由调用方记日志，
-   * 不回滚标记（重试易造成重复落行，宁可一次丢失可查日志）。无候选返回
-   * undefined。
-   */
-  takeNextDeliverable(pmAssignmentId: string): DispatchChainHandle | undefined {
-    for (const h of this.chains.values()) {
-      if (
-        h.pmAssignmentId === pmAssignmentId &&
-        h.status === 'done' &&
-        !h.delivered &&
-        (h.isFollowupRound || h.awaitWake)
-      ) {
-        h.delivered = true;
-        return { ...h };
-      }
-    }
-    return undefined;
-  }
-
-  /**
-   * B4(ii)（质量 review 2026-09-24）：取走 done-未投递链并标记 delivered。
-   * routeDispatch 在链复用（register 会重置回执字段）前调用——上一轮终态
-   * 从未落行时先行入暂存队列补落（注册在同链上进行，不能靠 awaitWake 旗标——
-   * 会被复用重置抹掉）。非该状态 → undefined（no-op）。
-   */
-  requeueUndelivered(taskId: string): DispatchChainHandle | undefined {
-    const h = this.chains.get(taskId);
-    if (!h || h.status !== 'done' || h.delivered) return undefined;
-    h.delivered = true;
-    return { ...h };
   }
 
   /**

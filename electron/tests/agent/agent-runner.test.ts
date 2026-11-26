@@ -808,8 +808,10 @@ describe('AgentRunner child exit 清理链（C2）', () => {
       runner.handleChildExit(child, 1);
       expect(runner.activeTaskCount()).toBe(0);
       expect(onIdle).toHaveBeenCalledTimes(1);
-      // 崩溃 = forcedExit；第三参 roundStartedAt（A8 窗口锚点）随行透传
-      expect(onIdle).toHaveBeenCalledWith('inst1', true, expect.any(Number));
+      // 崩溃 = forcedExit；第三参 roundStartedAt（A8 窗口锚点）随行透传；
+      // 第四参 finishReason（2026-11-26 onIdle 扩展）：exit 路径未见 end chunk
+      // → 无 finishReason（undefined）
+      expect(onIdle).toHaveBeenCalledWith('inst1', true, expect.any(Number), undefined);
     }
 
     // (b) 例行退出（活跃表已空——正常收尾后 warmPool.release kill 到达）→ 不触发

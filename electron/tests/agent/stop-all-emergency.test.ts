@@ -14,7 +14,7 @@
 //      两形态；与本次会话无关的看板验收卡不在此 scope）
 //   ⑤ endCycle(sessionId, 'user')（周期立即闭合：Task 2 语义——不聚合、不登记、
 //      未收口链 verdict interrupted）
-//   ⑥ pendingDeliveries.clear()——既有
+//   ⓪ receiptDelivery.clear(sessionId)——投递队列清空（pendingDeliveries 已随投递队列退役）
 //
 // 与裸 endCycle('user') 的区别（Task 2 实证）：stopAll 的 ③ abort 命中队长流
 // 本身——回合直接中断、无收尾轮；裸 endCycle 不 abort 队长流（挂起等待由链

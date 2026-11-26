@@ -68,6 +68,7 @@ import {
   RouterService,
   type InternalEvent,
 } from '../../src/main/agent/router-service';
+import { clearLaneIfMatch, getLane } from '../../src/main/agent/session-lane';
 import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
 import { dispatchRegistry, __resetDispatchRegistryForTest } from '../../src/main/agent/dispatch-registry';
 import {
@@ -844,8 +845,8 @@ function mkEvent(type: string, content: Record<string, unknown>, sender: string)
   };
 }
 
-describe('① 主进程侧：消费确认防唤醒风暴（RouterService 级）', () => {
-  it('wait_chains 消费链 ack → registry delivered → 空闲零补投零唤醒（回执行已即时落库）；对照组（无 ack）唤醒机器照常', async () => {
+describe('① 主进程侧：消费确认与投递（RouterService 级，2026-11-26 投递队列接线改写）', () => {
+  it('wait_chains 消费链 ack → 已投递回执在空闲边沿零重投（攒齐批次恰好一次）；对照组（新链归零）照常叫起', async () => {
     const pm = mkMockRunner();
     const sub = mkMockRunner();
     const svc = new RouterService({
@@ -904,34 +905,37 @@ describe('① 主进程侧：消费确认防唤醒风暴（RouterService 级）'
       );
     }
 
-    // 回合结束（PM 空闲快照 + 强制截断补投窗口全开）→ 零补投、零唤醒、零新回合
-    dispatchRegistry.markPmIdle('inst-pm', { deliverSettledUndelivered: true, roundStartedAt: 0 });
-    expect(dispatchRegistry.takeNextDeliverable('inst-pm')).toBeUndefined();
-    expect(pm.executeTask).not.toHaveBeenCalled();
-    // C1-I1 验收句（2026-11-26 D11 更新）：ack 防的是「已消费回执的补投风暴」
-    // ——补投队列零候选、零唤醒。回执行不再由空闲边沿补投产出（即时落行）：
-    // 3 条回执行在 settle 时已落库，「空闲零回执行」的旧断言随 D11 退役
-    //（routeDispatch 落的周期锚点行是周期模型合法产物，不计入）
+    // 3 链在途归零 → 投递队列攒齐一次叫起（批次含全部 3 条——decideDelivery
+    // 的 held 并入语义）；回执行在 settle 时已落库（D11）
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pm.executeTask).toHaveBeenCalledTimes(1);
+    const wakeBody = (pm.executeTask.mock.calls[0]![0] as { body: string }).body;
+    for (const id of ids) expect(wakeBody).toContain(`- ${id}（已完成）`);
     expect(
       listMessagesBySession(sessChatId).filter(
         (r) => r.sender === 'system' && r.body.includes('回执自动送达'),
       ),
-    ).toHaveLength(3);
+    ).toHaveLength(3); // routeDispatch 落的周期锚点行是周期簿记产物，不计入
 
-    // 对照组（3 新链，PM 未消费无 ack）：空闲后补投机器照常——wait_chains
-    // 不吞结果语义，只防「已消费回执的重复补投风暴」
+    // 空闲边沿（markPmIdle / 补投机器已退役）：已消费（ack）且已投递的链零重投
+    svc.onPmIdle('inst-pm', false, 0, 'stop');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pm.executeTask).toHaveBeenCalledTimes(1);
+
+    // 对照组（3 新链，无 ack）：在途归零 → 攒齐再叫一次（只含新 3 条——
+    // 旧回执已投递不重复；wait_chains 不吞结果语义不变）。第一次叫起的回合
+    // 真实收尾（清车道条目）——否则第二次叫起会按 D20 注入仍在场的回合
+    //（mock 的 steer 恒真、回合永不结束，生产中由 agent-runner 收尾清除）
+    const wakeLane = getLane(sessChatId);
+    if (wakeLane) clearLaneIfMatch(sessChatId, wakeLane.streamSessionId);
     const ids2 = ['T-wc-4', 'T-wc-5', 'T-wc-6'];
     for (const id of ids2) await seed(id);
     for (const id of ids2) await reply(id);
-    dispatchRegistry.markPmIdle('inst-pm', { deliverSettledUndelivered: true, roundStartedAt: 0 });
-    // takeNextDeliverable 单条取走（P4 清场后复数版退役）——循环收割全部候选
-    const deliveredTaskIds: string[] = [];
-    for (;;) {
-      const head = dispatchRegistry.takeNextDeliverable('inst-pm');
-      if (!head) break;
-      deliveredTaskIds.push(head.taskId);
-    }
-    expect(deliveredTaskIds.sort()).toEqual([...ids2].sort());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pm.executeTask).toHaveBeenCalledTimes(2);
+    const wakeBody2 = (pm.executeTask.mock.calls[1]![0] as { body: string }).body;
+    for (const id of ids2) expect(wakeBody2).toContain(`- ${id}（已完成）`);
+    expect(wakeBody2).not.toContain('T-wc-1（已完成）'); // 旧回执不重复
   });
 });
 

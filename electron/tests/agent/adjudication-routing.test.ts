@@ -10,12 +10,10 @@
 //      fake 时钟快进 3×60s+ 断言不判死，对照组普通在途链同时钟已判死）
 //   ② 裁决路由：run → waiting_human（lifecycle-runs enterWaitingHuman 单写者）
 //      + task 投影 waiting_human + **不创建 human_requests 行**（队长不是
-//      human）+ PM 立即投递：insertMessage 【需裁决】系统行（sender='system'
-//      带 taskId，正文含 title/prompt/options 摘要）并随落库推送——不再
-//      routeUserChat systemKickoff 唤醒（P1 runtime：链事件不触发队长新
-//      回合，行在即留痕）（steer 不触发）
-//   ③ 旧格式 payload（无 adjudication 结构）→ 维持旧行为：requestHuman
-//      question 用户卡（存量链防御），PM 不唤醒、无【需裁决】行
+//      human）+ PM 立即投递（2026-11-26 §6.4 例外）：统一回执行落库 +
+//      经投递队列立即叫起（deliverAdjudicationToPm 专用 steer 直投退役）
+//   ③ 旧格式 payload（无 adjudication 结构）→ requestHuman question 用户卡
+//      （存量链防御）+ 统一回执行落库并例外叫起（无独立【需裁决】行）
 //   ④ 队长拍板 followup dispatch(taskId)：needs_input 等待中的链被复用复位
 //      （register 接管）→ 旧 run cancelled（followup 重派复位）+ 新 run running
 //      + 链回 in_flight（round+1、outcome/awaitWake 清零）+ task in_progress
@@ -225,10 +223,9 @@ describe('registry needs_input 语义（链不进 done + 心跳判死豁免）',
     });
 
     const h = reg.settle('T-adj-sw', 'needs_input', ADJUDICATION_BODY, 3);
-    // 链不进 done：等待队长拍板 followup 复位
+    // 链不进 done：等待队长拍板 followup 复位（awaitWake 标志已随补投机器退役）
     expect(h?.status).toBe('in_flight');
     expect(h?.outcome).toBe('needs_input');
-    expect(h?.awaitWake).toBe(true);
     expect(h?.body).toBe(ADJUDICATION_BODY);
     expect(h?.toolCallsUsed).toBe(3);
     expect(reg.get('T-adj-sw')?.status).toBe('in_flight');
@@ -277,7 +274,6 @@ describe('registry needs_input 语义（链不进 done + 心跳判死豁免）',
     expect(h?.status).toBe('in_flight');
     expect(h?.outcome).toBeUndefined();
     expect(h?.body).toBeUndefined();
-    expect(h?.awaitWake).toBe(false);
     expect(h?.round).toBe(2);
 
     // 普通在途链重复派发仍拒绝（幂等保护不变）
@@ -312,8 +308,15 @@ describe('needs_input 裁决路由（PM 投递）', () => {
     // 队长不是 human——不创建 human_requests 行
     expect(listByTask(CHAIN)).toHaveLength(0);
 
-    // PM 立即投递（裁定③：阻塞性事件不等空闲边沿）：落行不唤醒 + steer 不触发
-    expect(pm.executeTask).not.toHaveBeenCalled();
+    // PM 立即投递（2026-11-26 §6.4：需裁决属例外——不等空闲边沿，经统一
+    // 投递队列立即叫起；deliverAdjudicationToPm 的 pmStreamSessionId 直投退役，
+    // mock 无 hasActiveForSession → 视为空闲 → 例外叫起一次 turnKind='wake'；
+    // 旧裁决专用 steer 通道不再触发）
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pm.executeTask).toHaveBeenCalledTimes(1);
+    const wakeTask = pm.executeTask.mock.calls[0]![0] as TaskConfig;
+    expect(wakeTask.turnKind).toBe('wake');
+    expect(wakeTask.body).toContain('- T-adj-route（待你裁决）：');
     expect(pm.steer).not.toHaveBeenCalled();
 
     // 统一回执行（2026-11-26 §6.3）：该链恰一条 system 行——正文以回执标题开头、
@@ -350,12 +353,18 @@ describe('needs_input 裁决路由（PM 投递）', () => {
     expect(getActiveRun(CHAIN)?.status).toBe('waiting_human');
     expect(getTask(CHAIN)?.status).toBe('waiting_human');
 
-    // PM 不唤醒（用户卡路径无 PM 唤醒语义）、无【需裁决】行
+    // 统一投递（§6.3：需裁决也走统一回执——旧格式无 adjudication 结构时正文
+    // 内层退化为原 body）：回执行落库 + 例外叫起；独立【需裁决】行不产生
+    //（该前缀只留给历史行）
     await new Promise((r) => setTimeout(r, 20));
-    expect(pm.executeTask).not.toHaveBeenCalled();
+    expect(pm.executeTask).toHaveBeenCalledTimes(1);
+    const legacyWake = pm.executeTask.mock.calls[0]![0] as TaskConfig;
+    expect(legacyWake.turnKind).toBe('wake');
+    // 独立【需裁决】行不存在性按行首前缀判定（AL-R4 先例：统一回执的正文
+    // 内层含裁决模板标题，子串判定会误判）
     expect(
       listMessagesBySession(sessChatId).some(
-        (r) => r.sender === 'system' && r.taskId === CHAIN && r.body.includes('【需裁决】'),
+        (r) => r.sender === 'system' && r.taskId === CHAIN && r.body.startsWith('【需裁决】'),
       ),
     ).toBe(false);
 
@@ -379,11 +388,10 @@ describe('followup 复位：needs_input 等待中的链被拍板接管', () => {
     // 队长拍板 → dispatch_followup 派发（followup_round=true）
     await seedFirstDispatch(svc, CHAIN, { followupRound: true });
 
-    // 链复用复位：in_flight 新一轮，outcome/awaitWake 清零，round+1
+    // 链复用复位：in_flight 新一轮，outcome 清零，round+1
     const h = dispatchRegistry.get(CHAIN);
     expect(h?.status).toBe('in_flight');
     expect(h?.outcome).toBeUndefined();
-    expect(h?.awaitWake).toBe(false);
     expect(h?.round).toBe(2);
     expect(h?.isFollowupRound).toBe(true);
 

@@ -29,6 +29,34 @@ export interface LaneEntry {
 
 const lane = new Map<string, LaneEntry>();
 
+// ═══ 按 (会话, agent) 的在跑顶层流表（autonomous-leader AL-R9 / INV-2 缺口补齐）═══
+// 单条目 lane 表是「每会话一条活跃流」的呈现面：别的成员的回合会覆盖队长的条目。
+// 投递注入 / 占道判定不能依赖它——另维护一张按 (sessionId, assignmentId) 的表：
+// registerLane 写入、clearLaneIfMatch 按 stream id 清除，getLaneOf 查询。
+// 车道是每会话单条目，而主 agent 的回合可以与成员回合在单条目覆盖下并行存活——
+// 这张表保证「发给队长的消息 / 回执注入」永远找到队长自己的在跑回合。
+
+/** sessionId → (assignmentId → 车道条目)：每 agent 至多一个在跑顶层回合 */
+const activeStreamsByAgent = new Map<string, Map<string, LaneEntry>>();
+
+/** 查询该会话上指定 agent 自己的在跑顶层流（与单条目 lane 表无关——AL-R9） */
+export function getLaneOf(sessionId: string, assignmentId: string): LaneEntry | null {
+  return activeStreamsByAgent.get(sessionId)?.get(assignmentId) ?? null;
+}
+
+/** 按 stream id 从在跑表摘除（clearLaneIfMatch 共用——迟到收尾误清由上游匹配保护） */
+function removeActiveStream(sessionId: string, streamSessionId: string): void {
+  const byAgent = activeStreamsByAgent.get(sessionId);
+  if (!byAgent) return;
+  for (const [assignmentId, entry] of byAgent) {
+    if (entry.streamSessionId === streamSessionId) {
+      byAgent.delete(assignmentId);
+      break;
+    }
+  }
+  if (byAgent.size === 0) activeStreamsByAgent.delete(sessionId);
+}
+
 /**
  * 注册（upsert）车道条目。
  * kickoff=true 时无条件覆盖——executor 已保证放行前车道空闲，覆盖仅发生在
@@ -50,6 +78,13 @@ export function registerLane(
     });
   }
   lane.set(sessionId, entry);
+  // AL-R9：同步写 (会话, agent) 在跑表——单条目被其他成员覆盖后队长条目仍可寻址
+  let byAgent = activeStreamsByAgent.get(sessionId);
+  if (!byAgent) {
+    byAgent = new Map();
+    activeStreamsByAgent.set(sessionId, byAgent);
+  }
+  byAgent.set(entry.assignmentId, entry);
   clearClaim(sessionId, entry.assignmentId);
   wakeWaiters(sessionId, entry.assignmentId);
   notifyListeners(sessionId, entry);
@@ -61,6 +96,8 @@ export function clearLaneIfMatch(sessionId: string, streamSessionId: string): vo
   if (cur && cur.streamSessionId === streamSessionId) {
     lane.delete(sessionId);
   }
+  // AL-R9：在跑表按 stream id 摘除（单条目被覆盖后队长流收尾仍清自己的条目）
+  removeActiveStream(sessionId, streamSessionId);
 }
 
 /** 查询车道条目（steer 分流目标判定用） */
@@ -115,7 +152,9 @@ export class LaneBusyError extends Error {
 
 /** 本 agent 的车道条目或占道标记在场 → null；否则登记占道并返回释放函数 */
 export function tryClaimLane(sessionId: string, assignmentId: string): (() => void) | null {
-  if (lane.get(sessionId)?.assignmentId === assignmentId) return null;
+  // 「车道条目属于本 agent」按在跑表判（AL-R9）——单条目被其他成员覆盖后，
+  // 队长的在跑回合仍挡住本 agent 的占道（否则会并行开出第二个队长回合）
+  if (activeStreamsByAgent.get(sessionId)?.has(assignmentId)) return null;
   if (hasLaneClaim(sessionId, assignmentId)) return null;
   const token: object = {};
   let byAssignment = claims.get(sessionId);
@@ -161,8 +200,8 @@ function wakeWaiters(sessionId: string, assignmentId: string): void {
 
 /** 等到本 agent 在该会话的车道完成登记，或占道被释放 */
 export function whenLaneRegistered(sessionId: string, assignmentId: string): Promise<void> {
-  // 本 agent 的车道条目已在场 → 立即完成（等一个已经发生的事件只会白等）
-  if (lane.get(sessionId)?.assignmentId === assignmentId) return Promise.resolve();
+  // 本 agent 的车道条目已在场 → 立即完成（按在跑表判——AL-R9 同口径）
+  if (activeStreamsByAgent.get(sessionId)?.has(assignmentId)) return Promise.resolve();
   return new Promise<void>((resolve) => {
     let byAssignment = waiters.get(sessionId);
     if (!byAssignment) {
@@ -206,6 +245,7 @@ function notifyListeners(sessionId: string, entry: LaneEntry): void {
 /** 测试用：清空车道 */
 export function __clearLaneForTest(): void {
   lane.clear();
+  activeStreamsByAgent.clear(); // AL-R9 在跑表一并清空
   // 占道标记与监听方一并清空；等待方直接丢弃（不 resolve）——
   // 否则前一个用例的残留占道会把同文件后面的用例挡死
   claims.clear();

@@ -37,6 +37,7 @@ vi.mock('electron', () => ({
 }));
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { listMessagesBySession } from '../../src/main/storage/messages/repo';
 import { insertSession } from '../../src/main/storage/sessions/repo';
 import { __setElectronApisForTest } from '../../src/main/electron-access';
 import {
@@ -211,16 +212,15 @@ describe('用户停掉的链以 cancelled 回执回到队长（toPmReceipt）', 
       'inst-pm',
     );
 
-    expect(spies.notifyTaskReply).toHaveBeenCalledTimes(1);
-    expect(spies.notifyTaskReply).toHaveBeenCalledWith({
-      taskId,
-      status: 'cancelled',
-      body: '【系统回执】该子 agent 已被用户停止。不要重新派发这条链，等用户指示后再处理。',
-      toolCallsUsed: 0,
-    });
+    // 转发通道退役（AL-R15）：迟到的回执经 settle 幂等忽略（链已 cancelled），
+    // 队长的取消知晓由止损回执承担——cancelChain / settleUserStop 的补落与
+    // 投递统一归 Task 6（届时经 deliverReceipt 落行 + 例外投递，toPmReceipt
+    // 改写语义随迁）；中间态断言零转发 + registry 终态不变
+    expect(spies.notifyTaskReply).not.toHaveBeenCalled();
+    expect(dispatchRegistry.get(taskId)?.status).toBe('cancelled');
   });
 
-  it('用户停止后子 agent 迟到的 failed (中断) 回执：同样改写为 cancelled（两路汇一语义）', async () => {
+  it('用户停止后子 agent 迟到的 failed (中断) 回执：停止联动直推保留（Task 6 前），迟到回执不再经转发通道', async () => {
     const taskId = 'T-cn-late';
     ledgerInsertDispatch({
       taskId,
@@ -254,16 +254,16 @@ describe('用户停掉的链以 cancelled 回执回到队长（toPmReceipt）', 
       'inst-pm',
     );
 
-    // 两条通知语义一致：均为 cancelled 系统回执，绝无 failed (中断) 原文到达队长
-    expect(spies.notifyTaskReply).toHaveBeenCalledTimes(2);
-    for (const call of spies.notifyTaskReply.mock.calls) {
-      expect(call[0]).toEqual({
-        taskId,
-        status: 'cancelled',
-        body: '【系统回执】该子 agent 已被用户停止。不要重新派发这条链，等用户指示后再处理。',
-        toolCallsUsed: 0,
-      });
-    }
+    // 第一路（停止联动 settleChainsOnAgentStop 直推——止损路径本任务不动，
+    // Task 6 统一经投递队列）仍达队长且为 cancelled 改写；第二路（迟到回执经
+    // routeTaskReply 转发）随转发通道退役——链已终态，settle 幂等忽略
+    expect(spies.notifyTaskReply).toHaveBeenCalledTimes(1);
+    expect(spies.notifyTaskReply.mock.calls[0]![0]).toEqual({
+      taskId,
+      status: 'cancelled',
+      body: '【系统回执】该子 agent 已被用户停止。不要重新派发这条链，等用户指示后再处理。',
+      toolCallsUsed: 0,
+    });
   });
 
   it('回执先于取消到达：以注册表为准，仍发 cancelled', async () => {
@@ -298,14 +298,10 @@ describe('用户停掉的链以 cancelled 回执回到队长（toPmReceipt）', 
       'inst-pm',
     );
 
-    // 以注册表为准：队长收到 cancelled 系统回执，而非子 agent 的 completed
-    expect(spies.notifyTaskReply).toHaveBeenCalledTimes(1);
-    expect(spies.notifyTaskReply).toHaveBeenCalledWith({
-      taskId,
-      status: 'cancelled',
-      body: '【系统回执】该子 agent 已被用户停止。不要重新派发这条链，等用户指示后再处理。',
-      toolCallsUsed: 0,
-    });
+    // 转发通道退役（AL-R15）：竞态回执被 settle 幂等忽略——链终态以注册表为
+    // 准（cancelled）；「队长知晓取消」的回执载体归 Task 6 止损路径统一投递
+    expect(spies.notifyTaskReply).not.toHaveBeenCalled();
+    expect(dispatchRegistry.get(taskId)?.status).toBe('cancelled');
   });
 
   it('正常终结的链：原样转发', async () => {
@@ -339,16 +335,16 @@ describe('用户停掉的链以 cancelled 回执回到队长（toPmReceipt）', 
       'inst-pm',
     );
 
-    // 原样转发：字段一字不改（不被 toPmReceipt 改写）
-    expect(spies.notifyTaskReply).toHaveBeenCalledTimes(1);
-    expect(spies.notifyTaskReply).toHaveBeenCalledWith({
-      taskId,
-      status: 'completed',
-      body: '结果正文',
-      toolCallsUsed: 3,
-    });
+    // 转发通道退役（AL-R15）：正常终结的回执经投递队列（该用例直接 registry
+    // register、无周期锚点 → 投递判定丢弃，只落行）；无用户动作 → 无改写，
+    // 回执行正文含原文与 toolCallsUsed 透传（遥测不丢）
+    expect(spies.notifyTaskReply).not.toHaveBeenCalled();
     // 链正常终结：done，无用户停止标记
     expect(dispatchRegistry.get(taskId)?.status).toBe('done');
     expect(dispatchRegistry.get(taskId)?.userStopped).toBeFalsy();
+    const rows = listMessagesBySession(sessChatId).filter((r) => r.taskId === taskId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.body).toContain('结果正文');
+    expect(rows[0]!.body).toContain('工具调用 3 次');
   });
 });

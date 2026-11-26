@@ -158,6 +158,26 @@ export interface TaskReplyNotification {
   toolCallsUsed?: number;
 }
 
+/** 回合收尾原因（onIdle 第四参——Task 7 据此区分正常收工与强制收尾） */
+export type FinishReason = 'stop' | 'budget_exhausted' | 'interrupted' | 'error';
+
+/**
+ * steer 第 6 参选项（设计 2026-11-26-autonomous-leader-continuous-reply §6.8）：
+ * 回执注入的载荷与强制滚动标记。receipt 形状与子进程侧
+ * parseSteerReceiptPayload 的校验契约一致（缺字段整条回执会被拒收重投）。
+ */
+export interface SteerOptions {
+  /** 回执标记（§6.8 落库形状 {taskId, round, status} + toolCallsUsed——子进程追扣预算用） */
+  receipt?: {
+    taskId: string;
+    round: number;
+    status: import('./receipt-meta').ReceiptStatus;
+    toolCallsUsed: number;
+  };
+  /** 强制滚动（D12 / INV-6）：无新文本也先换行——回执行落在两行之间 */
+  forceRoll?: true;
+}
+
 /** AgentRunner 构造选项 */
 export interface AgentRunnerOpts {
   /** agent_assignment 主键（instanceId） */
@@ -193,8 +213,15 @@ export interface AgentRunnerOpts {
    * A8（spec §6.2）：roundStartedAt = 本回合 executeTask 入口时刻——Router
    * 据此把 forcedExit 补投收紧到「本回合窗口内 settle 的链」（ack 丢失兜底
    * 不放大为陈年链重复轰炸）。
+   * autonomous-leader（2026-11-26）：finishReason = 本回合收尾原因（见
+   * FinishReason）——Task 7 周期闭合判定据此区分正常收工与强制收尾。
    */
-  onIdle?: (assignmentId: string, forcedExit: boolean, roundStartedAt: number) => void;
+  onIdle?: (
+    assignmentId: string,
+    forcedExit: boolean,
+    roundStartedAt: number,
+    finishReason?: FinishReason,
+  ) => void;
 }
 
 /** 活跃 task 记录——keyed by streamSessionId */
@@ -212,7 +239,7 @@ interface ActiveTask {
   /** 注册到 child 的 message handler，destroy/end 时用于 off 反注册 */
   messageHandler: (msg: unknown) => void;
   /** 最近一次 end chunk 的完成状态（task-end 终态映射依据；未见 end 时 undefined） */
-  lastFinish?: { finishReason: 'stop' | 'budget_exhausted' | 'interrupted' | 'error'; error?: string };
+  lastFinish?: { finishReason: FinishReason; error?: string };
   /** C3 安全兜底计时器（end 之后武装，task-end / exit / destroy 时清除） */
   safetyTimer?: NodeJS.Timeout;
 }
@@ -351,15 +378,17 @@ export class AgentRunner {
    * v2.9：活跃归零时触发 onIdle 回调（ephemeral end / task-end 收尾 / 子进程
    * 退出路径在删除活跃表项后调用）。电平触发：调用时刻 activeTasks 为空即触发
    * （R1 复审修正——实现并非边沿锁存，连续两次空调用会两次触发；各调用方
-   * 的触发时机互斥于回合生命周期，消费端 markPmIdle/persistUndeliveredReceipts 幂等）。
+   * 的触发时机互斥于回合生命周期，消费端幂等）。
    * B4(i)：forcedExit = 本轮收尾非正常 stop（预算耗尽/中断/错误/崩溃/未见
    * end chunk 的兜底）——正常收尾 false。
+   * autonomous-leader（2026-11-26）：finishReason 透传给 onIdle 第四参
+   * （Task 7 周期闭合判定「正常收尾才闭合」的数据源）。
    */
-  private maybeFireIdle(forcedExit: boolean): void {
+  private maybeFireIdle(forcedExit: boolean, finishReason?: FinishReason): void {
     if (this.activeTasks.size > 0) return;
     if (!this.opts.onIdle) return;
     try {
-      this.opts.onIdle(this.opts.agentAssignmentId, forcedExit, this.lastRoundStartedAt);
+      this.opts.onIdle(this.opts.agentAssignmentId, forcedExit, this.lastRoundStartedAt, finishReason);
     } catch (err) {
       logger.warn('onIdle 回调抛错（不影响收尾链路）', {
         assignmentId: this.opts.agentAssignmentId,
@@ -468,6 +497,7 @@ export class AgentRunner {
           // B4(i)：end chunk 的 finishReason 非 stop（预算/中断/错误）= 强制截断
           this.maybeFireIdle(
             active?.lastFinish ? active.lastFinish.finishReason !== 'stop' : true,
+            active?.lastFinish?.finishReason,
           );
         } else if (active) {
           // task-driven：不 kill（C3）——end 之后子进程还要发 task_reply / task-end；
@@ -753,6 +783,7 @@ export class AgentRunner {
     // B4(i)：未见 end chunk 的兜底收尾（safetyTimer/exit 路径）视为强制截断
     this.maybeFireIdle(
       active.lastFinish ? active.lastFinish.finishReason !== 'stop' : true,
+      active.lastFinish?.finishReason,
     );
     // v2.2 记忆 P2（spec §6.4 触发点）：任务正常收尾（非 error/abort/预算耗尽）→
     // fire-and-forget 触发记忆提取。gate 口径与 transitionTaskTerminal 的
@@ -1158,8 +1189,9 @@ export class AgentRunner {
     streamSessionId: string,
     body: string,
     context?: ExpandedContext,
-    injectKind?: 'adjudication' | 'user_note',
+    injectKind?: 'adjudication' | 'user_note' | 'receipt',
     cycleEnded?: 'user' | 'timeout',
+    opts?: SteerOptions,
   ): boolean {
     const active = this.activeTasks.get(streamSessionId);
     if (!active) return false;
@@ -1171,6 +1203,8 @@ export class AgentRunner {
         ...(context ? { context } : {}),
         ...(injectKind ? { injectKind } : {}),
         ...(cycleEnded ? { cycleEnded } : {}),
+        ...(opts?.receipt ? { receipt: opts.receipt } : {}),
+        ...(opts?.forceRoll === true ? { forceRoll: true } : {}),
       });
       return true;
     } catch {
