@@ -15,11 +15,14 @@ import {
   entryElapsedMs,
   entryToolCount,
   entryVisualFor,
+  formatElapsed,
+  firstLine,
   isChainInFlight,
   isEntryInFlight,
   isRollStreamId,
   buildStreamTaskIdMap,
   collectRolledStreamIds,
+  receiptRowModel,
   type EntryState,
   type EntryVisual,
 } from './sub-agent-entry';
@@ -426,5 +429,40 @@ describe('collectRolledStreamIds（气泡滚动判定：#roll<N> 后缀行 → �
 
   it('形近后缀不误判（#rollback 等非纯数字尾缀不入集）', () => {
     expect(collectRolledStreamIds([makeMsg({ id: 'm1', streamSessionId: 'plan#rollback' })]).size).toBe(0);
+  });
+});
+
+describe('receiptRowModel（设计 2026-11-26-autonomous-leader-continuous-reply §7.3：回执行四态定值表）', () => {
+  it('receiptRowModel 表', () => {
+    expect(receiptRowModel('completed', undefined, 0)).toMatchObject({ statusWord: '已返回', tone: 'success', icon: 'circle-check', summary: null, elapsedMs: null });
+    expect(receiptRowModel('failed', undefined, 0)).toMatchObject({ statusWord: '失败', tone: 'error', icon: 'circle-x' });
+    expect(receiptRowModel('cancelled', undefined, 0)).toMatchObject({ statusWord: '已中断', tone: 'neutral', icon: 'circle-slash' });
+    expect(receiptRowModel('needs_input', undefined, 0)).toMatchObject({ statusWord: '待你裁决', tone: 'warning', icon: 'hourglass' });
+  });
+
+  it('摘要取任务行标题的首行（多行压首行）；没有任务行 → summary 为 null', () => {
+    expect(receiptRowModel('completed', makeTask({ id: 't1', title: '修复回调\n第二行补充' }), 0).summary).toBe('修复回调');
+    expect(receiptRowModel('completed', makeTask({ id: 't1', title: '' }), 0).summary).toBeNull();
+  });
+
+  it('耗时口径同 entryElapsedMs：终态界点定格（两段式验收），非执行态不随 now 增长', () => {
+    const task = makeTask({ id: 't1', startedAt: 1_000, submittedAt: 1_000 + 125_000 });
+    expect(receiptRowModel('completed', task, 999_999)).toMatchObject({ elapsedMs: 125_000 });
+    // 终态且三界点全缺 → null（P3-R10 同纪律：缺数据不显示）
+    expect(receiptRowModel('completed', makeTask({ id: 't1', startedAt: 1_000, status: 'completed' }), 999_999).elapsedMs).toBeNull();
+  });
+});
+
+describe('formatElapsed / firstLine（从 SubAgentEntry 上移的呈现 helpers——条目与回执行共用）', () => {
+  it('formatElapsed：「X分 Y秒」，秒补零（预览 A/B 组定值）', () => {
+    expect(formatElapsed(125_000)).toBe('2分 05秒');
+    expect(formatElapsed(0)).toBe('0分 00秒');
+    expect(formatElapsed(754_000)).toBe('12分 34秒');
+  });
+
+  it('firstLine：取首个非空行；仅空白 → null（与条目摘要同纪律）', () => {
+    expect(firstLine('修复回调\n第二行')).toBe('修复回调');
+    expect(firstLine('  \n 修复回调 \n')).toBe('修复回调');
+    expect(firstLine('  \n\t\n ')).toBeNull();
   });
 });

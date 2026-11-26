@@ -270,7 +270,7 @@ describe('SubAgentEntry — 8 主态渲染（§9.2 表一：icon + toneCls 逐�
   });
 });
 
-describe('SubAgentEntry — 回落 7 值（§9.2 表二：派单空窗/历史会话）', () => {
+describe('SubAgentEntry — 回落 8 值（§9.2 表二：派单空窗/历史会话）', () => {
   const cases: Array<{
     status: AggregatedDispatch['status'];
     icon: string;
@@ -286,6 +286,10 @@ describe('SubAgentEntry — 回落 7 值（§9.2 表二：派单空窗/历史会
     { status: 'timeout', icon: 'lucide-circle-x', toneCls: 'bg-status-error-tint text-status-error' },
     { status: 'aborted', icon: 'lucide-circle-slash', toneCls: 'bg-surface-3 text-secondary' },
     { status: 'delegated', icon: 'lucide-send', toneCls: 'bg-surface-3 text-secondary' },
+    // 派发不等待（设计 2026-11-26 §6.2）：派出确认即子 agent 在途——组件级补格，
+    // 与 lib FALLBACK_VISUAL.dispatched（loader/执行中/warning）同源（此前 lib 已识别、
+    // 组件级回落表漏锁）
+    { status: 'dispatched', icon: 'lucide-loader-circle', toneCls: 'bg-status-warning-tint text-status-warning', spin: true },
   ];
 
   it.each(cases)('taskId 缺 + 段 status=$status → $icon + $toneCls（不崩溃）', ({ status, icon, toneCls, spin }) => {

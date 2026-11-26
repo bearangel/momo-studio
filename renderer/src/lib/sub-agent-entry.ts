@@ -13,6 +13,7 @@
 //   空窗、已归档的历史会话）才回落到工具结果里的段状态（§9.2 回落表）。
 import type { AggregatedDispatch } from './stream-aggregator';
 import { deriveLanePhase, type LaneStatusLike } from './task-status';
+import type { ReceiptStatus } from './receipt-meta';
 import type { ImMessage, LanePhase, LaneStatus, TaskRow, TaskStatus } from '../ipc/types';
 
 /** 条目状态：chain = 链实时态（相位 + 任务行状态）；fallback = 工具结果段状态 */
@@ -165,6 +166,64 @@ export function entryElapsedMs(task: TaskRow | undefined, now: number): number |
  */
 export function entryToolCount(live: LaneStatus | undefined, task: TaskRow | undefined): number | null {
   return live?.toolCalls ?? task?.toolCallsUsed ?? null;
+}
+
+// ===== 呈现 helpers（从 SubAgentEntry 上移——条目与回执行两处共用，杜绝同格式两份漂移）=====
+
+/** 摘要/原因取首个非空行（超宽由 CSS truncate 收口——与旧 chip 结果摘要同纪律） */
+export function firstLine(text: string): string | null {
+  const line = text
+    .split('\n')
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+  return line ?? null;
+}
+
+/** 耗时格式（预览 A/B 组定值：「X分 Y秒」，秒补零） */
+export function formatElapsed(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return `${min}分 ${String(sec).padStart(2, '0')}秒`;
+}
+
+// ===== 回执行模型（设计 2026-11-26-autonomous-leader-continuous-reply §7.3）=====
+
+/**
+ * §7.3 定值表：回执行四态 → 状态词/色调/图标。状态词是回执落定时刻的快照
+ * （结构化标记携带），不随链实时态改写——回执行的语义是「那次结果如何」。
+ * tone/icon 与 §9.2 条目口径同源（EntryTone/EntryIcon 既有值，不新造色）。
+ */
+const RECEIPT_VISUAL: Record<ReceiptStatus, EntryVisual> = {
+  completed: { icon: 'circle-check', label: '已返回', tone: 'success' },
+  failed: { icon: 'circle-x', label: '失败', tone: 'error' },
+  cancelled: { icon: 'circle-slash', label: '已中断', tone: 'neutral' },
+  needs_input: { icon: 'hourglass', label: '待你裁决', tone: 'warning' },
+};
+
+/** 回执行一行的展示模型（ReceiptRow 组件的渲染输入——§7.3 定值的单源产出） */
+export interface ReceiptRowModel {
+  statusWord: string;
+  tone: EntryTone;
+  icon: EntryIcon;
+  summary: string | null;
+  elapsedMs: number | null;
+}
+
+/**
+ * 回执行展示模型（§7.3）：状态词/色调/图标取结构化标记四态定值表；摘要取
+ * 任务行标题的首行（没有任务行 → null——派单空窗/归档时如实省略）；耗时
+ * 口径同条目（entryElapsedMs：终态界点定格，执行态取 now 差值）。
+ */
+export function receiptRowModel(status: ReceiptStatus, task: TaskRow | undefined, now: number): ReceiptRowModel {
+  const visual = RECEIPT_VISUAL[status];
+  return {
+    statusWord: visual.label,
+    tone: visual.tone,
+    icon: visual.icon,
+    summary: firstLine(task?.title ?? ''),
+    elapsedMs: entryElapsedMs(task, now),
+  };
 }
 
 /**

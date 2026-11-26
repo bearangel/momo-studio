@@ -38,6 +38,8 @@ import {
   entryElapsedMs,
   entryToolCount,
   entryVisualFor,
+  firstLine,
+  formatElapsed,
   type EntryIcon,
   type EntryTone,
   type EntryVisual,
@@ -89,23 +91,6 @@ const ENTRY_ICON: Record<EntryIcon, typeof Clock> = {
  * 预览方案 B）。
  */
 const ENTRY_TONE_CLS: Record<EntryTone, string> = BADGE_TONE_CLASSES;
-
-/** 摘要/原因取首个非空行（超宽由 CSS truncate 收口——与旧 chip 结果摘要同纪律） */
-function firstLine(text: string): string | null {
-  const line = text
-    .split('\n')
-    .map((l) => l.trim())
-    .find((l) => l.length > 0);
-  return line ?? null;
-}
-
-/** 耗时格式（预览 A/B 组定值：「X分 Y秒」，秒补零） */
-function formatElapsed(ms: number): string {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  const min = Math.floor(totalSec / 60);
-  const sec = totalSec % 60;
-  return `${min}分 ${String(sec).padStart(2, '0')}秒`;
-}
 
 /** 一帧的呈现快照（断开定格的最小面：状态视觉 + 摘要 + 右侧元信息） */
 interface EntrySnapshot {
