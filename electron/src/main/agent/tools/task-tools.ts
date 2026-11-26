@@ -1102,11 +1102,11 @@ export class TaskTools implements ToolModule {
       {
         name: 'accept_task',
         description:
-          '验收通过（队长/任务发起方专用）：对已提交待验收（submitted）的任务执行验收，run 与任务落终态 completed。dispatch 链的回执随阻塞派发的工具结果内联返回，凭结果内的任务 ID 即可调用（无需等通知；未内联消费的回执以系统行落库且不唤醒）——执行 agent 自己没有完成权限（submit_task 只提交不完成），也不得验收自己正在执行的任务；origin=user 的用户任务验收权在用户的验收卡；dispatch 链任务只有创建该链的队长（发起方）本人可验收——三者都会被机械拒绝。任务未提交或已在终态会被人话拒绝。',
+          '验收通过（队长/任务发起方专用）：对已提交待验收（submitted）的任务执行验收，run 与任务落终态 completed。回执提示该链已提交待验收时由队长调用，凭回执里的任务 ID 即可调用——执行 agent 自己没有完成权限（submit_task 只提交不完成），也不得验收自己正在执行的任务；origin=user 的用户任务验收权在用户的验收卡；dispatch 链任务只有创建该链的队长（发起方）本人可验收——三者都会被机械拒绝。任务未提交或已在终态会被人话拒绝。',
         inputSchema: {
           type: 'object',
           properties: {
-            taskId: { type: 'string', description: '任务 ID（dispatch 链 ID——随阻塞派发的工具结果内联返回）' },
+            taskId: { type: 'string', description: '任务 ID（回执里的任务链 ID）' },
           },
           required: ['taskId'],
         },
@@ -1118,7 +1118,7 @@ export class TaskTools implements ToolModule {
         inputSchema: {
           type: 'object',
           properties: {
-            taskId: { type: 'string', description: '任务 ID（dispatch 链 ID——随阻塞派发的工具结果内联返回）' },
+            taskId: { type: 'string', description: '任务 ID（回执里的任务链 ID）' },
             reason: {
               type: 'string',
               description: '打回理由（必填——写清哪里不合格、期望的修正方向）',

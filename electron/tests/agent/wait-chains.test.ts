@@ -602,7 +602,7 @@ describe('wait_chains 路由（doExecuteTool）', () => {
     expect(JSON.parse(out)).toEqual({ done: [], notes: [] });
   });
 
-  it('工具面：getOrchestrationToolDefs 含 wait_chains，schema {taskIds} 必填，描述含等待本周期链', () => {
+  it('工具面：getOrchestrationToolDefs 含 wait_chains，schema {taskIds} 必填，描述为可选阻塞口径', () => {
     const defs = getOrchestrationToolDefs([
       { slug: 'ui', assignmentId: 'inst-sub1', description: 'UI' },
     ]);
@@ -611,7 +611,7 @@ describe('wait_chains 路由（doExecuteTool）', () => {
     const schema = def!.inputSchema as { properties: Record<string, unknown>; required?: string[] };
     expect(Object.keys(schema.properties)).toEqual(['taskIds']);
     expect(schema.required).toEqual(['taskIds']);
-    expect(def!.description).toContain('等待本周期仍在执行的链给出结果');
+    expect(def!.description).toContain('可选。在本次回复里阻塞等待指定链的结果');
     expect(def!.description).toContain('已出结果的链立即返回');
   });
 });
@@ -935,13 +935,13 @@ describe('① 主进程侧：消费确认与投递（RouterService 级，2026-11
 // 消费，文案单源于此，逐字锁定防漂移）
 // ══════════════════════════════════════════════════════════════════════════
 
-describe('completedSystemNote 验收附注（设计 2026-11-24 §6.2 原文）', () => {
+describe('completedSystemNote 验收附注（设计 2026-11-24 §6.2 原文 + Task 8 不等待结尾）', () => {
   it('四处内插真实任务链 ID，不留占位符', () => {
     const out = completedSystemNote('t-note');
     expect(out).toBe(
       '---【系统附注】taskId=t-note。该子 agent 已提交交付，等待你验收：' +
         '通过用 accept_task(t-note)；打回用 reject_task(t-note, reason)，' +
-        '打回后用 dispatch_followup(t-note, …) 下达返工要求并等待结果。',
+        '打回后用 dispatch_followup(t-note, …) 下达返工要求，回复到达后系统会自动通知你。',
     );
     expect(out).not.toContain('<taskId>');
     expect(out).not.toContain('(taskId');

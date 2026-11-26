@@ -1184,7 +1184,7 @@ export function completedSystemNote(taskId: string): string {
   return (
     `---【系统附注】taskId=${taskId}。该子 agent 已提交交付，等待你验收：` +
     `通过用 accept_task(${taskId})；打回用 reject_task(${taskId}, reason)，` +
-    `打回后用 dispatch_followup(${taskId}, …) 下达返工要求并等待结果。`
+    `打回后用 dispatch_followup(${taskId}, …) 下达返工要求，回复到达后系统会自动通知你。`
   );
 }
 

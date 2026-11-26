@@ -1042,32 +1042,32 @@ describe('③⑤ 用户输入注入合批与回落（RouterService 级）', () =
 });
 
 // ══════════════════════════════════════════════════════════════════════════
-// C2 Task 2：恢复等待纪律文案（getDefs 断言）——dispatch:<slug> 与 wait_chains
-// 描述互为指涉，防文案回归丢失
+// Task 8（2026-11-26 §6.10）：派发工具描述不等待口径回归锁——dispatch:<slug> 与
+// wait_chains 描述防回归（旧「恢复等待纪律」「回合结束守卫」说法不得回潮）
 // ══════════════════════════════════════════════════════════════════════════
 
-describe('C2-③ 恢复等待纪律在工具描述中（getDefs 断言）', () => {
-  it('dispatch:<slug> 描述带恢复等待纪律（显名描述与缺省 fallback 两分支都带）', () => {
+describe('派发工具描述不等待口径（getDefs 断言，Task 8）', () => {
+  it('dispatch:<slug> 描述带不等待口径（显名描述与缺省 fallback 两分支都带）', () => {
     const defs = getDispatchToolDefs([
       { slug: 'ui', assignmentId: 'inst-sub1', description: 'UI 专家' },
       { slug: 'fe', assignmentId: 'inst-sub2', description: '' },
     ]);
     expect(defs).toHaveLength(2);
     for (const d of defs) {
-      expect(d.description).toContain('被中途输入打断后');
-      expect(d.description).toContain('wait_chains 恢复等待');
-      expect(d.description).toContain('勿对在途工作重新 dispatch');
+      expect(d.description).toContain('派出后立即返回');
+      expect(d.description).toContain('结果到达后系统会自动通知你');
     }
     expect(defs[0]!.description).toContain('UI 专家');
   });
 
-  it('wait_chains 描述采用 §6.9 原文（等待本周期链——旧恢复等待纪律文案已随后台派发族退役改写）', () => {
+  it('wait_chains 描述为可选阻塞口径（不再指涉已退役的回合结束守卫）', () => {
     const defs = getOrchestrationToolDefs([
       { slug: 'ui', assignmentId: 'inst-sub1', description: 'UI' },
     ]);
     const wait = defs.find((d) => d.name === 'wait_chains');
     expect(wait).toBeDefined();
-    expect(wait!.description).toContain('等待本周期仍在执行的链给出结果');
+    expect(wait!.description).toContain('可选。在本次回复里阻塞等待指定链的结果');
     expect(wait!.description).toContain('已出结果的链立即返回');
+    expect(wait!.description).not.toContain('回合结束守卫');
   });
 });
