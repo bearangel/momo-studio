@@ -7,11 +7,11 @@
 //   - AgentReplyGroup（§7.2 外框定值逐项、§7.7 空回合、§7.4 组级状态行三态、
 //     AL-R28 回执行外边距、AL-R29 之外的组内呈现、continuedBelow 断开衔接文案）
 // mock 纪律：store 边界真实 zustand store（setState 种入）——同 AgentStreamBubble.test。
-import { describe, it, expect, beforeEach } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, waitFor } from '@testing-library/react';
 import type { RenderResult } from '@testing-library/react';
 import type { StreamState, StreamSegment } from '../../stores/stream.store';
-import type { ImMessage, LaneStatus, TaskRow, WorkspaceAgentMember } from '../../ipc/types';
+import type { ImMessage, JournalEntryView, LaneStatus, TaskRow, WorkspaceAgentMember } from '../../ipc/types';
 import { groupTimelineRows } from '../../lib/reply-group';
 import { deriveGroupRunState, AgentReplyGroup } from './AgentReplyGroup';
 import { AgentStreamSegments, StreamStatusRow } from './AgentStreamBubble';
@@ -20,6 +20,9 @@ import { useSessionStore } from '../../stores/session.store';
 import { useTaskStore } from '../../stores/task.store';
 import { useLaneStore } from '../../stores/lane.store';
 import { useAgentStore } from '../../stores/agent.store';
+
+/** journal.list 桩（ChangesChip 挂载即懒查——AL-R30 用例的账本数据源） */
+const journalListMock = vi.fn().mockResolvedValue([]);
 
 /**
  * 造 StreamState（简化自 AgentStreamBubble.test）：未显式提供 segments 时按
@@ -213,10 +216,19 @@ function renderItems(items: ReturnType<typeof groupTimelineRows>): RenderResult 
 
 beforeEach(() => {
   useStreamStore.setState({ streams: new Map() });
-  useSessionStore.setState({ messagesBySession: new Map() });
+  useSessionStore.setState({ messagesBySession: new Map(), activeSessionId: 'ses-1' });
   useTaskStore.setState({ tasks: [] });
   useLaneStore.setState({ laneStatusByTask: new Map() });
   useAgentStore.setState({ members: [] });
+  journalListMock.mockReset().mockResolvedValue([]);
+  // ChangesChip 挂载即懒查 journal（ipc 链路 → window.api.journal.list）
+  (globalThis as unknown as { window: { api: unknown } }).window.api = {
+    journal: { list: journalListMock },
+  };
+});
+
+afterEach(() => {
+  delete (globalThis as unknown as { window: { api?: unknown } }).window.api;
 });
 
 describe('deriveGroupRunState（§7.4 组运行态判定表）', () => {
@@ -399,5 +411,97 @@ describe('AgentReplyGroup — 空回合与空组（§7.7）', () => {
     expect(container.querySelector('[data-testid="reply-group-box"]')).not.toBeNull();
     expect(getByText('实在的话')).toBeInTheDocument();
     expect(container.textContent).not.toContain('undefined');
+  });
+});
+
+describe('AgentReplyGroup — 变更 chip 与撤回入口（AL-R30）', () => {
+  /** 完整 JournalEntryView 形状（同 AgentStreamBubble.test 的账本条目，仅保最少字段差异） */
+  function makeJournalEntry(): JournalEntryView {
+    return {
+      id: 'je-1',
+      workspaceId: 'ws-1',
+      taskId: null,
+      sessionId: 'ses-1',
+      streamSessionId: 'ss-1',
+      toolName: 'write_file',
+      path: 'src/app.ts',
+      op: 'modify',
+      beforeHash: 'h-before',
+      afterHash: 'h-after',
+      oldPath: null,
+      createdAt: 1757000001000,
+      beforeText: 'old',
+      afterText: 'new',
+    };
+  }
+
+  /** 有富内容的终态行（走 AgentStreamSegments 分支——chip 的挂载语境，条件与气泡同源） */
+  function richRow(id: string, ssi: string, status: 'done' | 'streaming' | 'aborted', text: string): ImMessage {
+    const row = makeMsg({ id, body: '', streamSessionId: ssi, workspaceId: 'ws-1' });
+    useStreamStore.setState({
+      streams: new Map([
+        ...Array.from(useStreamStore.getState().streams.entries()),
+        [
+          id,
+          makeStream({ messageId: id, status, text, toolCalls: [{ callId: 'c1', toolName: 'read_file', args: {}, result: 'ok', success: true }] }),
+        ],
+      ]),
+    });
+    return row;
+  }
+
+  it('第一段有变更、第二段没有 → chip 恰一次，位置在第一段之后、第二段正文之前（AL-R30 内联）', async () => {
+    journalListMock.mockResolvedValue([makeJournalEntry()]);
+    const first = richRow('m-1', 'ss-1', 'done', '第一段正文');
+    const second = makeMsg({ id: 'm-2', body: '第二段正文' });
+    const { container } = renderGroup([first, second]);
+    const chips = await screen.findAllByRole('button', { name: /1 处变更/ });
+    expect(chips).toHaveLength(1);
+    // 位置：chip 在第一段正文之后、第二段正文之前（行级内联，不是框底汇总）
+    const box = container.querySelector('[data-testid="reply-group-box"]')!;
+    expect(box.contains(chips[0]!)).toBe(true);
+    const firstText = screen.getByText('第一段正文');
+    const secondText = screen.getByText('第二段正文');
+    expect(firstText.compareDocumentPosition(chips[0]!) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(chips[0]!.compareDocumentPosition(secondText) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
+  it('各段都没有变更 → 没有 chip（空账不渲染）', async () => {
+    journalListMock.mockResolvedValue([]);
+    const first = richRow('m-1', 'ss-1', 'done', '第一段正文');
+    const second = makeMsg({ id: 'm-2', body: '第二段正文' });
+    renderGroup([first, second]);
+    await waitFor(() => expect(journalListMock).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole('button', { name: /处变更/ })).not.toBeInTheDocument();
+  });
+
+  it('输出中的行、aborted 的行不渲染 chip（条件与气泡一致：不在输出中且非 aborted）', async () => {
+    journalListMock.mockResolvedValue([makeJournalEntry()]);
+    const streaming = richRow('m-s', 'ss-s', 'streaming', '正在输出');
+    const aborted = richRow('m-a', 'ss-a', 'aborted', '被中断');
+    renderGroup([streaming, aborted]);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(journalListMock).not.toHaveBeenCalled();
+    expect(screen.queryByRole('button', { name: /处变更/ })).not.toBeInTheDocument();
+  });
+
+  it('组是会话最新内容（末行是会话最后一条消息）→ 撤回入口照常渲染（TurnUndoButton 在新结构下保留）', () => {
+    const last = makeMsg({ id: 'm-last', body: '最后一段', workspaceId: 'ws-1' });
+    useSessionStore.setState({
+      activeSessionId: 'ses-1',
+      messagesBySession: new Map([['ses-1', [makeMsg({ id: 'm-0', body: '前一段' }), last]]]),
+    });
+    const { getByTestId } = renderGroup([makeMsg({ id: 'm-0', body: '前一段' }), last]);
+    expect(getByTestId('turn-undo-button')).toBeInTheDocument();
+  });
+
+  it('组的末行不是会话最后一条消息 → 撤回入口不渲染（isLastOfSession 门控照旧）', () => {
+    const last = makeMsg({ id: 'm-notlast', body: '不是最新', workspaceId: 'ws-1' });
+    useSessionStore.setState({
+      activeSessionId: 'ses-1',
+      messagesBySession: new Map([['ses-1', [last, makeMsg({ id: 'm-newer', sender: 'owner', body: '更新的用户消息' })]]]),
+    });
+    const { queryByTestId } = renderGroup([last]);
+    expect(queryByTestId('turn-undo-button')).not.toBeInTheDocument();
   });
 });

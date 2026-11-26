@@ -37,6 +37,7 @@ import { MarkdownBody } from './MarkdownBody';
 import { BubbleToolbar } from './BubbleToolbar';
 import { BudgetRenewalCard } from './BudgetRenewalCard';
 import { ReceiptRow } from './ReceiptRow';
+import { ChangesChip } from './ChangesChip';
 import { BADGE_TONE_CLASSES } from '../ui/Badge';
 import {
   AgentStreamSegments,
@@ -143,11 +144,19 @@ function GroupAgentRow({ message }: { message: ImMessage }) {
   return (
     <div id={`msg-${message.id}`}>
       {hasStreamContent(stream) ? (
-        <AgentStreamSegments
-          stream={stream}
-          message={message}
-          isStreaming={stream.status === 'streaming'}
-        />
+        <>
+          <AgentStreamSegments
+            stream={stream}
+            message={message}
+            isStreaming={stream.status === 'streaming'}
+          />
+          {/* 变更 chip（AL-R30）：与改动前的气泡同位同行级——该行内容底部、
+              下一行之前；条件与气泡一致（不在输出中且非 aborted）。纯正文行
+              走静态气泡口径，不挂（气泡今天的静态分支同样不挂） */}
+          {stream.status !== 'streaming' && stream.status !== 'aborted' && (
+            <ChangesChip message={message} />
+          )}
+        </>
       ) : (
         message.body.trim() !== '' && <MarkdownBody>{message.body}</MarkdownBody>
       )}
