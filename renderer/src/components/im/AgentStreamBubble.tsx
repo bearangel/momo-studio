@@ -23,6 +23,11 @@
 //     回应见下方」，内部条目 frozen 定格断开时刻（旧气泡视图不随链推进改写）
 //   - 承接行（本行 ssi 带 '#roll<N>' 后缀）：气泡开头给「继续等待 N 个子 agent」
 //     + 这些链的条目重复视图（live）；N=0（未闭合周期全部收口）整块隐藏
+// Task 11（2026-11-26-autonomous-leader-continuous-reply）重构拆分：
+//   - AgentStreamSegments：内联 todo 区 + 五类段落（思考/工具/派发条目/上下文组/
+//     正文）——对话流回复组内的行与本气泡（运行面板链卡经 MessageBubble）共用
+//   - StreamStatusRow：底部状态行（徽章/计数/动作簇/续期卡/错误框）——labelOverride
+//     供断开衔接文案覆盖；本气泡行为逐字不变
 import { useMemo } from 'react';
 import { Hourglass, CircleCheck, CircleX, CircleSlash, Loader2, PauseCircle } from 'lucide-react';
 import { cn } from '../../lib/cn';
@@ -44,7 +49,7 @@ import { BADGE_TONE_CLASSES } from '../ui/Badge';
 import { BubbleToolbar } from './BubbleToolbar';
 import { BudgetRenewalCard } from './BudgetRenewalCard';
 import type { StreamSegment } from '../../stores/stream.store';
-import type { AggregatedDispatch } from '../../lib/stream-aggregator';
+import type { AggregatedDispatch, AggregatedStream } from '../../lib/stream-aggregator';
 import { groupToolSegments } from '../../lib/group-tool-segments';
 import { countFamilyToolCalls } from '../../lib/stream-family';
 import {
@@ -188,6 +193,125 @@ function DispatchSegment({
   );
 }
 
+/**
+ * 段落渲染（Task 11 自气泡提出，两处共用）：内联 todo 区 + 五类段落（思考 /
+ * 工具 / 派发条目 / 上下文组 / 正文）按流内时序交错。派发段反查两表与周期语境
+ * （§9.3）由本组件自行构建——签名只收 stream/message/isStreaming，取数口径与
+ * 原气泡内联实现逐字一致；流式光标的 keyframes 一并随迁（组件内注入，仓库惯例）。
+ */
+export function AgentStreamSegments({ stream, message, isStreaming }: {
+  stream: AggregatedStream;
+  message: ImMessage;
+  isStreaming: boolean;
+}): JSX.Element {
+  // 会话消息全量（子 agent 消息行带 parentStreamSessionId，被 MessageList 过滤
+  // 出顶层列表，但仍留在 messagesBySession——下方反查两表全量取用）
+  const sessionMessages = useSessionStore((s) => s.messagesBySession.get(message.sessionId));
+  // P3 条目反查两表（§9.3）：子 agent 消息行 streamSessionId → 链 taskId
+  // （条目状态/点击定位键）；锚点行 taskIds → 周期号（focusChain 的 cycleNo）。
+  const streamTaskIdMap = useMemo(() => buildStreamTaskIdMap(sessionMessages ?? []), [sessionMessages]);
+  const cycleIndex = useMemo(() => buildCycleIndex(sessionMessages ?? []), [sessionMessages]);
+  const chainCycleNoMap = useMemo(() => buildChainCycleNoMap(cycleIndex), [cycleIndex]);
+
+  // rolled 行判定（P3-R5）：本行 ssi 出现在某条 '#roll<N>' 行的前缀里 = 本气泡
+  // 已被用户补充消息断开——派发段条目定格断开时刻（frozen，capture-on-flip）。
+  const rolledStreamIds = useMemo(
+    () => collectRolledStreamIds(sessionMessages ?? []),
+    [sessionMessages],
+  );
+  const isRolledRow =
+    message.streamSessionId !== null && rolledStreamIds.has(message.streamSessionId);
+
+  /**
+   * 派单空窗的组级定位键（终审 I-1）：派发必然发生在当前 open 周期内（写入端
+   * appendCycleTask 在派发时即写 taskIds、锚点行先于子 agent 首行到达），空窗
+   * 一律回落「最大 open 周期号」；无 open 周期（后台派发 / 存量会话）为 null，
+   * 条目走无目标 no-op 形态。
+   */
+  const openCycleNo = useMemo(() => {
+    let no: number | null = null;
+    for (const [cycleNo, entry] of cycleIndex) {
+      if (entry.anchorBody?.status === 'open' && (no === null || cycleNo > no)) no = cycleNo;
+    }
+    return no;
+  }, [cycleIndex]);
+
+  // v2.1：渲染前分段分组（连续只读工具合并为 context-group / todowrite 去冗余）
+  const renderSegments = useMemo(() => groupToolSegments(stream.segments), [stream.segments]);
+
+  return (
+    <>
+      {stream.todos.length > 0 && <TodoSection todos={stream.todos} isStreaming={isStreaming} />}
+      {renderSegments.map((seg, i) => {
+        const isLastSegment = i === renderSegments.length - 1;
+        switch (seg.kind) {
+          case 'thinking':
+            return (
+              <ThinkingSection
+                key={`seg-thinking-${i}`}
+                content={seg.text}
+                isStreaming={isStreaming && isLastSegment}
+                truncated={stream.thinkingTruncated}
+                messageId={message.id}
+                fallbackBody={message.body}
+              />
+            );
+          case 'tool_call':
+            return (
+              <ToolCallChip
+                key={`seg-tool-${seg.callId}-${i}`}
+                toolName={seg.toolName}
+                args={seg.args}
+                result={seg.result ?? undefined}
+                success={seg.success ?? true}
+                isExecuting={seg.result === null}
+                defaultExpanded={false}
+                resultTruncated={seg.resultTruncated}
+                messageId={message.id}
+              />
+            );
+          case 'dispatch': {
+            // 反查一次、本段复用：taskId（条目状态/链级定位键）→ 周期号（组级定位键）
+            const tid = streamTaskIdMap.get(seg.subStreamSessionId);
+            return (
+              <DispatchSegment
+                key={`seg-dispatch-${seg.callId}-${i}`}
+                segment={seg}
+                taskId={tid}
+                cycleNo={tid !== undefined ? (chainCycleNoMap.get(tid) ?? null) : openCycleNo}
+                frozen={isRolledRow}
+              />
+            );
+          }
+          case 'context-group':
+            return <ContextGroupChip key={`seg-ctx-${i}`} group={seg} />;
+          case 'text':
+            return (
+              <div key={`seg-text-${i}`} style={{ marginBottom: 8 }}>
+                <MarkdownBody deferHighlight={isStreaming && isLastSegment}>{seg.text}</MarkdownBody>
+                {isStreaming && isLastSegment && (
+                  <span
+                    aria-label="流式光标"
+                    className="bg-accent-500"
+                    style={{
+                      display: 'inline-block',
+                      width: 2,
+                      height: 14,
+                      marginLeft: 2,
+                      verticalAlign: 'text-bottom',
+                      animation: 'momo-stream-blink 1s infinite',
+                    }}
+                  />
+                )}
+              </div>
+            );
+        }
+      })}
+      <style>{`@keyframes momo-stream-blink{0%,50%{opacity:1}51%,100%{opacity:0}}`}</style>
+    </>
+  );
+}
+
 /** 主进程 llm-provider 的流式错误双层分隔符（契约：electron/src/main/agent/llm-provider.ts） */
 const STREAM_ERROR_DETAILS_SEP = '\n||details||\n';
 
@@ -207,6 +331,164 @@ function StreamErrorBox({ error }: { error: string }) {
             {details}
           </pre>
         </details>
+      )}
+    </div>
+  );
+}
+
+/**
+ * 底部状态行（Task 11 自气泡提出，两处共用）：上边线壳 + 状态徽章（文案/图标/
+ * tone 按流状态；labelOverride 覆盖为断开衔接文案——中性 tone + Hourglass）+
+ * 终态计数摘要 + 动作簇（终态）+ 软续期卡 + 错误框。族计数与在途计数的取数
+ * 门控（P1-1 惯例：selector 原始值字符串 key）自气泡原样随迁。
+ */
+export function StreamStatusRow({ stream, message, labelOverride }: {
+  stream: AggregatedStream;
+  message: ImMessage;
+  /** 断开衔接文案覆盖（rolled 旧行「已收到你的补充，回应见下方」）：终态徽章换中性 + Hourglass */
+  labelOverride?: string;
+}): JSX.Element | null {
+  const isStreaming = stream.status === 'streaming';
+
+  // 会话消息全量（子 agent 消息行被 MessageList 过滤出顶层列表，但仍留在
+  // messagesBySession——族计数与派发段反查全量取用）
+  const sessionMessages = useSessionStore((s) => s.messagesBySession.get(message.sessionId));
+  // P1-1（2026-10-14 流式期 O(n²) 修复）：不再整表订阅 rawStreams（每 50ms flush
+  // 换 Map 引用 → 全部已挂载气泡重渲染 + 族计数重算）。改为 selector 返回原始值
+  // 字符串——族内各流工具数不变时 Object.is 命中，零重渲染；计数变化只重渲染
+  // 受影响气泡。countFamilyToolCalls 的全量扫描由 key 变化门控。
+  const familyMessageIds = useMemo(() => {
+    if (!message.streamSessionId) return [];
+    const base = message.streamSessionId.split('#')[0]!;
+    const ids: string[] = [];
+    for (const m of sessionMessages ?? []) {
+      if (m.segmentOf !== null) continue;
+      const inFamily =
+        (m.parentStreamSessionId !== null && m.parentStreamSessionId.split('#')[0] === base) ||
+        (m.parentStreamSessionId === null && m.streamSessionId !== null && m.streamSessionId.split('#')[0] === base);
+      if (inFamily) ids.push(m.id);
+    }
+    return ids;
+  }, [sessionMessages, message.streamSessionId]);
+  const familyCountKey = useStreamStore((s) => {
+    let key = '';
+    for (const id of familyMessageIds) key += `${(s.streams.get(id)?.toolCalls.length ?? 0).toString()},`;
+    return key;
+  });
+
+  // 派发段反查表（在途计数：streamSessionId → 链 taskId，§9.3）
+  const streamTaskIdMap = useMemo(() => buildStreamTaskIdMap(sessionMessages ?? []), [sessionMessages]);
+
+  // spec §8 族计数：own 含 roll 族（roll 不归零），sub 为直接子链求和（裁剪行
+  // 如实降级 0）。streamSessionId 为空 → 无族概念，降级显示本行可见值
+  // （spec §8.2 降级条款：不伪造合计）
+  const familyCount = useMemo(
+    () =>
+      message.streamSessionId
+        ? countFamilyToolCalls(sessionMessages ?? [], useStreamStore.getState().streams, message.streamSessionId)
+        : { own: stream.toolCalls.length, sub: 0 },
+    // familyCountKey 门控：族内工具数无变化时不重算（streams 非响应式读取）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [sessionMessages, message.streamSessionId, stream.toolCalls.length, familyCountKey],
+  );
+  const familyTotal = familyCount.own + familyCount.sub;
+
+  // ── 在途/完成计数换源（§9.1 末条，P3-R7）──
+  // 旧口径按 AggregatedDispatch.status 工具结果算：等待被打断（用户补充/裁决
+  // 请求）后段已落 completed 而链还在跑 → 误判「已完成」。新口径按段逐条
+  // deriveEntryState 取链实时态：在途 = chain 模式 phase ≠ terminal / fallback
+  // 模式 status ∈ executing|queued（fallback 即历史会话——与旧口径行为一致）。
+  // key 门控（P1-1 惯例，同 familyCountKey）：相关链的 task 状态 / lane phase
+  // 无变化不重算（派发段逐条 find 是低频路径；非响应式读取 getState）
+  const dispatchTaskKey = useTaskStore((s) => {
+    let key = '';
+    for (const d of stream.dispatches) {
+      const id = streamTaskIdMap.get(d.subStreamSessionId);
+      const t = id !== undefined ? s.tasks.find((row) => row.id === id) : undefined;
+      key += `${id ?? '?'}:${t?.status ?? 'none'};`;
+    }
+    return key;
+  });
+  const dispatchLaneKey = useLaneStore((s) => {
+    let key = '';
+    for (const d of stream.dispatches) {
+      const id = streamTaskIdMap.get(d.subStreamSessionId);
+      key += `${id ?? '?'}:${(id !== undefined ? s.laneStatusByTask.get(id)?.phase : undefined) ?? 'none'};`;
+    }
+    return key;
+  });
+  const inFlightSubs = useMemo(() => {
+    const tasks = useTaskStore.getState().tasks;
+    const lanes = useLaneStore.getState().laneStatusByTask;
+    let n = 0;
+    for (const d of stream.dispatches) {
+      const taskId = streamTaskIdMap.get(d.subStreamSessionId);
+      const task = taskId !== undefined ? tasks.find((row) => row.id === taskId) : undefined;
+      const live = taskId !== undefined ? lanes.get(taskId) : undefined;
+      // 在途谓词单源（isDispatchInFlight → lib isChainInFlight / isEntryInFlight）
+      if (isDispatchInFlight(task, live, d.status)) n += 1;
+    }
+    return n;
+    // dispatchTaskKey/dispatchLaneKey 门控：链状态无变化不重算（tasks/lanes 非响应式读取）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [stream.dispatches, streamTaskIdMap, dispatchTaskKey, dispatchLaneKey]);
+
+  // 流式态进度线索（spec §8.2，D6 计数的族化扩展）：计数含子链 + 在途数。
+  // sub=0 不拼「含子链」段（单 agent 无子链不加噪声，保留 D6 旧文案形态）；
+  // 零工具降级纯「处理中」
+  const countText =
+    familyCount.sub > 0
+      ? `已调用工具 ${familyCount.own} 次（含子链 ${familyCount.sub}）`
+      : `已调用工具 ${familyCount.own} 次`;
+  const streamingLabel =
+    familyTotal > 0
+      ? `处理中 · ${countText}` + (inFlightSubs > 0 ? `· ${inFlightSubs} 个子任务在途` : '')
+      : '处理中';
+
+  // 断开衔接文案覆盖（rolled 旧行）：文案覆盖要求 stream.status 已落 done，而
+  // 冻结只看 isRolledRow——两者之间存在一帧差（roll 行先到、旧行终态化事件后到）：
+  // 这一帧里条目已冻结、文案还是「处理中」。方向是安全的——冻早不冻晚。
+  const showRolledLabel = labelOverride !== undefined && stream.status === 'done';
+  const statusText = showRolledLabel && labelOverride !== undefined ? labelOverride : STATUS_TEXT[stream.status];
+  const StatusIcon = showRolledLabel ? Hourglass : STATUS_ICON[stream.status];
+
+  return (
+    <div className="mt-2 flex flex-col gap-1 border-t border-subtle pt-1.5 text-[11px]">
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <span
+          className={cn(
+            'inline-flex h-5 items-center gap-1 rounded px-2 font-medium',
+            // P3-R14：断开标注的中性徽章（预览 D 组 After 的 plain）优先于流状态色
+            showRolledLabel ? ROLLED_TONE_CLS : STATUS_TONE[stream.status],
+          )}
+        >
+          <StatusIcon
+            size={11}
+            strokeWidth={1.75}
+            aria-hidden
+            className={isStreaming ? 'animate-spin' : undefined}
+          />
+          {isStreaming ? streamingLabel : statusText}
+        </span>
+        {/* spec §8.2 终态摘要：计数不随流式结束消失（roll/子链工作量留痕） */}
+        {!isStreaming && familyTotal > 0 && (
+          <span className="text-tertiary">
+            工具 {familyCount.own} 次{familyCount.sub > 0 ? `（含子链 ${familyCount.sub}）` : ''}
+          </span>
+        )}
+        {/* P2 停止切片：streaming 不渲染气泡工具条（停止按钮退役——停止收敛
+            输入框会话级急停；终态才挂撤回/复制动作簇，预览 C 组 After） */}
+        {!isStreaming && (
+          <BubbleToolbar message={message} canUndo={stream.status !== 'aborted'} />
+        )}
+      </div>
+      {/* 软续期卡：预算耗尽待决策（错误框与卡片互斥——卡片自身承载完整语义） */}
+      {!isStreaming && stream.status === 'awaiting_renewal' && (
+        <BudgetRenewalCard sessionId={message.sessionId} toolCallsUsed={stream.toolCalls.length} />
+      )}
+
+      {!isStreaming && stream.error && stream.status !== 'awaiting_renewal' && (
+        <StreamErrorBox error={stream.error} />
       )}
     </div>
   );
@@ -235,21 +517,14 @@ export function AgentStreamBubble({ stream, message, senderName }: Props) {
     }
     return ids;
   }, [sessionMessages, message.streamSessionId]);
-  const familyCountKey = useStreamStore((s) => {
-    let key = '';
-    for (const id of familyMessageIds) key += `${(s.streams.get(id)?.toolCalls.length ?? 0).toString()},`;
-    return key;
-  });
 
   // P3 条目反查两表（§9.3）：子 agent 消息行 streamSessionId → 链 taskId
   // （条目状态/点击定位键）；锚点行 taskIds → 周期号（focusChain 的 cycleNo）。
   // 子 agent 消息行带 parentStreamSessionId，被 MessageList 过滤出顶层列表，
   // 但仍留在 messagesBySession——此处全量取用。
   const streamTaskIdMap = useMemo(() => buildStreamTaskIdMap(sessionMessages ?? []), [sessionMessages]);
-  // 周期索引单次构建（Task 5 评审 Minor ④）：链→周期号表与承接块「未闭合周期」
-  // 同源共用，避免同一次渲染里 buildCycleIndex 跑两遍（O(n) 扫描 × 2）
+  // 周期索引单次构建（Task 5 评审 Minor ④）：承接块「未闭合周期」取数面。
   const cycleIndex = useMemo(() => buildCycleIndex(sessionMessages ?? []), [sessionMessages]);
-  const chainCycleNoMap = useMemo(() => buildChainCycleNoMap(cycleIndex), [cycleIndex]);
 
   // ── 气泡断开衔接（§9.1 衔接段，P3-R4/R5）──
   // rolled 行判定（P3-R5）：本行 ssi 出现在某条 '#roll<N>' 行的前缀里 = 本气泡
@@ -285,17 +560,6 @@ export function AgentStreamBubble({ stream, message, senderName }: Props) {
   // 收口（P3-R5「旧气泡定格」）：既不渲染承接块，也省掉该行的段反查与 N 计算。
   const openCycle = isLatestCarryRow ? openCycleEntry : null;
   const openCycleTaskIds = openCycle?.taskIds ?? NO_TASK_IDS;
-  /**
-   * 派单空窗的组级定位键（终审 I-1）：`chainCycleNoMap` 的键就是 taskId，
-   * 子 agent 消息行未落库时 `tid === undefined`——旧写法此处写死 null，
-   * SubAgentEntry 的 `taskId === undefined && cycleNo !== null` 分支（focusCycle）
-   * 在生产永不成立，空窗点击彻底 no-op（spec §9.3「反查不到时点击定位到所属
-   * 周期分组」失守；空窗窗口秒级到十几秒，spawn 失败时永久）。
-   * 派发必然发生在当前 open 周期内（写入端 appendCycleTask 在派发时即写
-   * taskIds、锚点行先于子 agent 首行到达），故空窗一律回落到「最大 open 周期号」；
-   * 无 open 周期（后台派发 / 存量会话）仍为 null，条目走无目标 no-op 形态。
-   */
-  const openCycleNo = openCycleEntry?.cycleNo ?? null;
 
   // 本行正文已渲染的链（P3-R13）：这些链不再进承接块（同气泡二次视图），
   // 也不计入 N——「继续等待 N 个子 agent」= 从这个气泡之后仍要继续等待的链。
@@ -372,22 +636,6 @@ export function AgentStreamBubble({ stream, message, senderName }: Props) {
   // 还是「处理中」。方向是安全的——冻早不冻晚（早冻结最多损失一帧推进，
   // 晚冻结会让旧气泡跟着链跑，正是 §9.1 要禁的）。
   const showRolledLabel = isRolledRow && stream.status === 'done';
-  const statusText = showRolledLabel ? ROLLED_STATUS_TEXT : STATUS_TEXT[stream.status];
-  const StatusIcon = showRolledLabel ? Hourglass : STATUS_ICON[stream.status];
-
-  // spec §8 族计数：own 含 roll 族（roll 不归零），sub 为直接子链求和（裁剪行
-  // 如实降级 0）。streamSessionId 为空 → 无族概念，降级显示本行可见值
-  // （spec §8.2 降级条款：不伪造合计）
-  const familyCount = useMemo(
-    () =>
-      message.streamSessionId
-        ? countFamilyToolCalls(sessionMessages ?? [], useStreamStore.getState().streams, message.streamSessionId)
-        : { own: stream.toolCalls.length, sub: 0 },
-    // familyCountKey 门控：族内工具数无变化时不重算（streams 非响应式读取）
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [sessionMessages, message.streamSessionId, stream.toolCalls.length, familyCountKey],
-  );
-  const familyTotal = familyCount.own + familyCount.sub;
 
   // ── 在途/完成计数换源（§9.1 末条，P3-R7）──
   // 旧口径按 AggregatedDispatch.status 工具结果算：等待被打断（用户补充/裁决
@@ -432,21 +680,6 @@ export function AgentStreamBubble({ stream, message, senderName }: Props) {
   const dispatchCompleted = dispatchTotal - inFlightSubs;
   const showProgress = inFlightSubs > 0;
 
-  // 流式态进度线索（spec §8.2，D6 计数的族化扩展）：计数含子链 + 在途数。
-  // sub=0 不拼「含子链」段（单 agent 无子链不加噪声，保留 D6 旧文案形态）；
-  // 零工具降级纯「处理中」
-  const countText =
-    familyCount.sub > 0
-      ? `已调用工具 ${familyCount.own} 次（含子链 ${familyCount.sub}）`
-      : `已调用工具 ${familyCount.own} 次`;
-  const streamingLabel =
-    familyTotal > 0
-      ? `处理中 · ${countText}` + (inFlightSubs > 0 ? `· ${inFlightSubs} 个子任务在途` : '')
-      : '处理中';
-
-  // v2.1：渲染前分段分组（连续只读工具合并为 context-group / todowrite 去冗余）
-  const renderSegments = useMemo(() => groupToolSegments(stream.segments), [stream.segments]);
-
   return (
     <MessageFrame
       sender={message.sender}
@@ -489,74 +722,9 @@ export function AgentStreamBubble({ stream, message, senderName }: Props) {
           ))}
         </div>
       )}
-      {stream.todos.length > 0 && (
-        <TodoSection todos={stream.todos} isStreaming={isStreaming} />
-      )}
-      {renderSegments.map((seg, i) => {
-        const isLastSegment = i === renderSegments.length - 1;
-        switch (seg.kind) {
-          case 'thinking':
-            return (
-              <ThinkingSection
-                key={`seg-thinking-${i}`}
-                content={seg.text}
-                isStreaming={isStreaming && isLastSegment}
-                truncated={stream.thinkingTruncated}
-                messageId={message.id}
-                fallbackBody={message.body}
-              />
-            );
-          case 'tool_call':
-            return (
-              <ToolCallChip
-                key={`seg-tool-${seg.callId}-${i}`}
-                toolName={seg.toolName}
-                args={seg.args}
-                result={seg.result ?? undefined}
-                success={seg.success ?? true}
-                isExecuting={seg.result === null}
-                defaultExpanded={false}
-                resultTruncated={seg.resultTruncated}
-                messageId={message.id}
-              />
-            );
-          case 'dispatch': {
-            // 反查一次、本段复用：taskId（条目状态/链级定位键）→ 周期号（组级定位键）
-            const tid = streamTaskIdMap.get(seg.subStreamSessionId);
-            return (
-              <DispatchSegment
-                key={`seg-dispatch-${seg.callId}-${i}`}
-                segment={seg}
-                taskId={tid}
-                cycleNo={tid !== undefined ? (chainCycleNoMap.get(tid) ?? null) : openCycleNo}
-                frozen={isRolledRow}
-              />
-            );
-          }
-          case 'context-group':
-            return <ContextGroupChip key={`seg-ctx-${i}`} group={seg} />;
-          case 'text':
-            return (
-              <div key={`seg-text-${i}`} style={{ marginBottom: 8 }}>
-                <MarkdownBody deferHighlight={isStreaming && isLastSegment}>{seg.text}</MarkdownBody>
-                {isStreaming && isLastSegment && (
-                  <span
-                    aria-label="流式光标"
-                    className="bg-accent-500"
-                    style={{
-                      display: 'inline-block',
-                      width: 2,
-                      height: 14,
-                      marginLeft: 2,
-                      verticalAlign: 'text-bottom',
-                      animation: 'momo-stream-blink 1s infinite',
-                    }}
-                  />
-                )}
-              </div>
-            );
-        }
-      })}
+      {/* Task 11：内联 todo 区 + 五类段落（思考/工具/派发条目/上下文组/正文）
+          提出为 AgentStreamSegments（两处共用）——DOM 结构与拆分前逐字一致 */}
+      <AgentStreamSegments stream={stream} message={message} isStreaming={isStreaming} />
 
       {/* P3-R15（终审 M-1）：rolled 旧气泡不渲染进度行——旧气泡条目已定格，
           仍在跳的「等待 N/M 子任务完成」与静态条目自相矛盾；在途信息由新气泡
@@ -571,46 +739,13 @@ export function AgentStreamBubble({ stream, message, senderName }: Props) {
           无变更时组件自渲染 null。不进工具条——工具条是动作区，chip 是查看元素 */}
       {!isStreaming && stream.status !== 'aborted' && <ChangesChip message={message} />}
 
-      <div className="mt-2 flex flex-col gap-1 border-t border-subtle pt-1.5 text-[11px]">
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-          <span
-            className={cn(
-              'inline-flex h-5 items-center gap-1 rounded px-2 font-medium',
-              // P3-R14：断开标注的中性徽章（预览 D 组 After 的 plain）优先于流状态色
-              showRolledLabel ? ROLLED_TONE_CLS : STATUS_TONE[stream.status],
-            )}
-          >
-            <StatusIcon
-              size={11}
-              strokeWidth={1.75}
-              aria-hidden
-              className={isStreaming ? 'animate-spin' : undefined}
-            />
-            {isStreaming ? streamingLabel : statusText}
-          </span>
-          {/* spec §8.2 终态摘要：计数不随流式结束消失（roll/子链工作量留痕） */}
-          {!isStreaming && familyTotal > 0 && (
-            <span className="text-tertiary">
-              工具 {familyCount.own} 次{familyCount.sub > 0 ? `（含子链 ${familyCount.sub}）` : ''}
-            </span>
-          )}
-          {/* P2 停止切片：streaming 不渲染气泡工具条（停止按钮退役——停止收敛
-              输入框会话级急停；终态才挂撤回/复制动作簇，预览 C 组 After） */}
-          {!isStreaming && (
-            <BubbleToolbar message={message} canUndo={stream.status !== 'aborted'} />
-          )}
-        </div>
-        {/* 软续期卡：预算耗尽待决策（错误框与卡片互斥——卡片自身承载完整语义） */}
-        {!isStreaming && stream.status === 'awaiting_renewal' && (
-          <BudgetRenewalCard sessionId={message.sessionId} toolCallsUsed={stream.toolCalls.length} />
-        )}
-
-        {!isStreaming && stream.error && stream.status !== 'awaiting_renewal' && (
-          <StreamErrorBox error={stream.error} />
-        )}
-      </div>
-
-      <style>{`@keyframes momo-stream-blink{0%,50%{opacity:1}51%,100%{opacity:0}}`}</style>
+      {/* Task 11：底部状态行（徽章/计数/动作簇/续期卡/错误框）提出为 StreamStatusRow
+          （两处共用）；rolled 旧气泡的断开衔接文案经 labelOverride 覆盖 */}
+      <StreamStatusRow
+        stream={stream}
+        message={message}
+        labelOverride={showRolledLabel ? ROLLED_STATUS_TEXT : undefined}
+      />
     </MessageFrame>
   );
 }
