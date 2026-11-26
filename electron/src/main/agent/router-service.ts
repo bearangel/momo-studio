@@ -48,7 +48,15 @@ import type { AdjudicationSignalPayload } from './tools/types';
 import { closeSessionHumanRequests } from '../task/lifecycle-runs';
 import type { AgentRunner, TaskConfig } from './agent-runner';
 import type { TaskDispatcher } from '../task/dispatcher';
-import { registerLane, getLane } from './session-lane';
+import {
+  registerLane,
+  getLane,
+  clearLaneIfMatch,
+  tryClaimLane,
+  hasLaneClaim,
+  whenLaneRegistered,
+  LaneBusyError,
+} from './session-lane';
 import { hasOpenCycle, insertCycleAnchor, appendCycleTask, cycleTaskIds } from './cycle-state';
 import {
   endCycle as runEndCycle,
@@ -453,86 +461,166 @@ export class RouterService {
       }
     }
 
-    // v2.3 steer 分流（spec §5.1）：活跃流期间用户手输 → 注入当前流而非新流。
-    // 分流键 = (sessionId, assignmentId)：@ 其他成员不 steer（目标 runner 不同）
-    // typeof guard：真实 AgentRunner 必有 steer；测试中 mock 是结构子集（仅 executeTask/notifyTaskReply），
-    //   兼容旧测试避免 steer undefined 崩溃（生产路径不变）
-    if (!input.systemKickoff && typeof runner.steer === 'function') {
-      const laneEntry = getLane(input.sessionId);
-      if (laneEntry && laneEntry.assignmentId === input.assignmentId) {
-        const steered = runner.steer(laneEntry.streamSessionId, input.body, expandedContext);
-        if (steered) return;
-        // 死通道回退（spec §5.4）：流恰好结束——继续走正常派发，消息不丢
-        logger.info('steer 通道已关，回退正常派发', {
-          sessionId: input.sessionId,
-          streamSessionId: laneEntry.streamSessionId,
-        });
-      }
+    // 同步占道（autonomous-leader D20 / INV-2）：kickoff 既有覆盖语义不变——
+    // 不占道、不 steer，无条件派发；其余输入走共享占道循环（派发前先占道，
+    // 车道被本 agent 占用时优先注入当前回合，堵住两个入口前后脚各开一个回合
+    // 的窗口——原 v2.3 steer 分流分支已并入循环的 a/b 两步）
+    if (input.systemKickoff === true) {
+      await this.dispatchChatTask(runner, input, expandedContext);
+      return;
     }
-
-    await this.dispatchChatTask(runner, input, expandedContext);
+    await this.dispatchClaimingLane(runner, input, expandedContext);
   }
 
   /**
-   * 正常派发尾巴（routeUserChat 主路径 / 周期注入回落共用）：vision 双解析 →
-   * 构造 ephemeral TaskConfig → executeTask → 会话车道注册。
+   * 共享占道循环（autonomous-leader D20 / INV-2 §6「同步占道」）：routeUserChat
+   * 主路径 / 周期注入回落共用。每「趟」判定序（命中即执行，至多 3 趟）：
+   *   a. 车道条目属于本 agent 且 steer 可用 → 注入当前回合（steerAlreadyFailed
+   *      只跳过第一趟的这次调用——调用方刚注入失败过，不重复试同一死通道）；
+   *   b. 条目属于本 agent 却没注入成功（死通道：那条流已经不在场）→ 收掉死
+   *      条目——必须在 c/d 之前做，否则带死条目时先后到达的两条输入都会
+   *      「直接派发」各开一个回合，正是本机制要堵的洞；
+   *   c. 本 agent 有在途派发（占道标记在场，车道尚未登记）→ 等登记（等待方
+   *      只被本 agent 的登记或占道释放唤醒，无关事件不烧重试预算）；
+   *   d. 占道派发；读状态与占道之间被抢先（LaneBusyError）→ 等登记重试。
+   * 第 3 趟仍占不到道回落直接派发（skipLaneClaim，消息不丢）——等待总有生产者：
+   * 占道持有方就是 dispatchChatTask 的 try/catch，executeTask 必然落定（运行时
+   * 启动有 30 秒就绪超时），无需超时兜底。
+   */
+  private async dispatchClaimingLane(
+    runner: AgentRunner,
+    input: RouteUserChatInput,
+    expandedContext: ExpandedContext | undefined,
+    opts?: { steerAlreadyFailed?: boolean },
+  ): Promise<void> {
+    // typeof guard（原 steer 分流同款）：真实 AgentRunner 必有 steer；测试中
+    // mock 是结构子集（仅 executeTask/notifyTaskReply）时视为不可注入
+    let steerAlreadyFailed = opts?.steerAlreadyFailed === true;
+    for (let trip = 1; trip <= 3; trip++) {
+      const entry = getLane(input.sessionId);
+      const entryMine = entry !== null && entry.assignmentId === input.assignmentId;
+      // a. 注入当前回合
+      if (entryMine && typeof runner.steer === 'function' && !steerAlreadyFailed) {
+        if (runner.steer(entry.streamSessionId, input.body, expandedContext)) return;
+      }
+      steerAlreadyFailed = false;
+      // b. 死通道：本 agent 的条目在场却没注入成功 → 收掉死条目再走派发
+      if (entryMine) {
+        logger.info('steer 通道已关，回退正常派发', {
+          sessionId: input.sessionId,
+          streamSessionId: entry.streamSessionId,
+        });
+        clearLaneIfMatch(input.sessionId, entry.streamSessionId);
+      }
+      // c. 本 agent 在途派发未登记 → 等登记（或占道释放）后重判
+      if (hasLaneClaim(input.sessionId, input.assignmentId)) {
+        if (trip === 3) {
+          await this.dispatchChatTask(runner, input, expandedContext, { skipLaneClaim: true });
+          return;
+        }
+        await whenLaneRegistered(input.sessionId, input.assignmentId);
+        continue;
+      }
+      // d. 占道派发
+      try {
+        await this.dispatchChatTask(runner, input, expandedContext);
+        return;
+      } catch (err) {
+        if (err instanceof LaneBusyError) {
+          // 读状态与占道之间被本 agent 的另一条输入抢先 → 等登记重试；
+          // 第 3 趟回落直接派发（消息不丢）。其它错误原样抛出
+          if (trip === 3) {
+            await this.dispatchChatTask(runner, input, expandedContext, { skipLaneClaim: true });
+            return;
+          }
+          await whenLaneRegistered(input.sessionId, input.assignmentId);
+          continue;
+        }
+        throw err;
+      }
+    }
+  }
+
+  /**
+   * 正常派发尾巴（routeUserChat 主路径 / 周期注入回落共用）：同步占道 →
+   * vision 双解析 → 构造 ephemeral TaskConfig → executeTask → 会话车道注册。
+   *
+   * 同步占道（autonomous-leader D20 / INV-2）：函数体第一件事是占道——
+   * kickoff（input.systemKickoff，既有覆盖语义不变）与占道循环第 3 趟回落
+   * （opts.skipLaneClaim）不占道；否则 tryClaimLane 失败即抛 LaneBusyError，
+   * 此刻任何其它工作（vision 解析 / 周期语境 / TaskConfig 构造）都还没做。
+   * 占道成功后派发失败先释放占道再原样抛出；成功路径由 registerLane 清标记。
    */
   private async dispatchChatTask(
     runner: AgentRunner,
     input: RouteUserChatInput,
     expandedContext: ExpandedContext | undefined,
+    opts?: { skipLaneClaim?: boolean },
   ): Promise<void> {
-    // 多模态（spec 2026-09-26-image-input-multimodal §8 场景 2）：消息带图才解析
-    // 团队路由提示（DB 查询门控在 images 非空上——无图消息零额外开销）；快速/
-    // 单 agent 会话、接待者可视觉、无 vision 成员 → undefined（不附字段）
-    const visionHint =
-      input.context?.images && input.context.images.length > 0
-        ? this.buildVisionHint(input.sessionId, input.assignmentId)
-        : undefined;
+    let releaseClaim: (() => void) | null = null;
+    if (input.systemKickoff !== true && opts?.skipLaneClaim !== true) {
+      releaseClaim = tryClaimLane(input.sessionId, input.assignmentId);
+      if (!releaseClaim) throw new LaneBusyError(input.sessionId, input.assignmentId);
+    }
+    try {
+      // 多模态（spec 2026-09-26-image-input-multimodal §8 场景 2）：消息带图才解析
+      // 团队路由提示（DB 查询门控在 images 非空上——无图消息零额外开销）；快速/
+      // 单 agent 会话、接待者可视觉、无 vision 成员 → undefined（不附字段）
+      const visionHint =
+        input.context?.images && input.context.images.length > 0
+          ? this.buildVisionHint(input.sessionId, input.assignmentId)
+          : undefined;
 
-    // 多模态能力每消息现解析（2026-09-26 P0）：带图消息附 vision——用户改开关
-    // 后下一条消息即生效，不受 warm runtime AGENT_CONFIG 定型影响（v2.2 教义）；
-    // 门控在输入意图（pre-expand，与 visionHint 同门）——展开即便丢弃图片，
-    // runtime 降级/占位行仍需正确 vision；无图消息零查询开销不附
-    const visionNow =
-      (input.context?.images?.length ?? 0) > 0
-        ? this.resolveTargetVision(input.assignmentId)
-        : undefined;
+      // 多模态能力每消息现解析（2026-09-26 P0）：带图消息附 vision——用户改开关
+      // 后下一条消息即生效，不受 warm runtime AGENT_CONFIG 定型影响（v2.2 教义）；
+      // 门控在输入意图（pre-expand，与 visionHint 同门）——展开即便丢弃图片，
+      // runtime 降级/占位行仍需正确 vision；无图消息零查询开销不附
+      const visionNow =
+        (input.context?.images?.length ?? 0) > 0
+          ? this.resolveTargetVision(input.assignmentId)
+          : undefined;
 
-    // P1 Task 8（设计 2026-11-24 §6.7）：周期未闭合时新回合携带周期语境与
-    // 已有回执（典型：上一回合异常结束、周期未闭合的续作场景——回执重放随
-    // task-config 原子下发，补齐新子进程空缓存）。无周期 → 字段缺席（旧形态
-    // 零变化）。buildCycleTurnContext 内 hasOpenCycle 查询失败自兜底 undefined
-    // （宁少周期不可断会话），不阻断派发。
-    const cycleCtx = buildCycleTurnContext(input.sessionId);
+      // P1 Task 8（设计 2026-11-24 §6.7）：周期未闭合时新回合携带周期语境与
+      // 已有回执（典型：上一回合异常结束、周期未闭合的续作场景——回执重放随
+      // task-config 原子下发，补齐新子进程空缓存）。无周期 → 字段缺席（旧形态
+      // 零变化）。buildCycleTurnContext 内 hasOpenCycle 查询失败自兜底 undefined
+      // （宁少周期不可断会话），不阻断派发。
+      const cycleCtx = buildCycleTurnContext(input.sessionId);
 
-    const task: TaskConfig = {
-      taskId: null,
-      // 任务宿主回合标记（turn reconciliation spec §6）：kickoff 来源任务 ID
-      // 沿既有 sourceTaskId 透传链织入（executor sendKickoff → sendUserMessage →
-      // 此处）。不走 taskId 通道——taskId 非空会触发 agent-runner 的 task-driven
-      // 生命周期语义（task-end 终态自动转换），kickoff 流必须保持 ephemeral。
-      ...(input.sourceTaskId ? { hostTaskId: input.sourceTaskId } : {}),
-      executionSessionId: input.sessionId,
-      body: input.body,
-      streamSessionId: input.streamSessionId ?? randomUUID(),
-      ...(expandedContext ? { context: expandedContext } : {}),
-      ...(visionHint ? { visionHint } : {}),
-      ...(visionNow !== undefined ? { vision: visionNow } : {}),
-      ...(cycleCtx ? { cycleCtx } : {}),
-    };
-    await runner.executeTask(task);
-    // v2.3 会话车道注册（spec §4.1）：顶层流派发即占道；dispatch 子流走
-    // routeDispatch 不经此路径，天然不注册（并行委派能力保留）
-    registerLane(
-      input.sessionId,
-      {
-        taskId: input.sourceTaskId ?? null,
-        streamSessionId: task.streamSessionId,
-        assignmentId: input.assignmentId,
-      },
-      { kickoff: input.systemKickoff === true },
-    );
+      const task: TaskConfig = {
+        taskId: null,
+        // 任务宿主回合标记（turn reconciliation spec §6）：kickoff 来源任务 ID
+        // 沿既有 sourceTaskId 透传链织入（executor sendKickoff → sendUserMessage →
+        // 此处）。不走 taskId 通道——taskId 非空会触发 agent-runner 的 task-driven
+        // 生命周期语义（task-end 终态自动转换），kickoff 流必须保持 ephemeral。
+        ...(input.sourceTaskId ? { hostTaskId: input.sourceTaskId } : {}),
+        executionSessionId: input.sessionId,
+        body: input.body,
+        streamSessionId: input.streamSessionId ?? randomUUID(),
+        ...(expandedContext ? { context: expandedContext } : {}),
+        ...(visionHint ? { visionHint } : {}),
+        ...(visionNow !== undefined ? { vision: visionNow } : {}),
+        ...(cycleCtx ? { cycleCtx } : {}),
+      };
+      await runner.executeTask(task);
+      // v2.3 会话车道注册（spec §4.1）：顶层流派发即占道；dispatch 子流走
+      // routeDispatch 不经此路径，天然不注册（并行委派能力保留）。
+      // 同步占道下 registerLane 同时是在途占道标记的收口（session-lane 内清标记
+      // 并唤醒等待方）
+      registerLane(
+        input.sessionId,
+        {
+          taskId: input.sourceTaskId ?? null,
+          streamSessionId: task.streamSessionId,
+          assignmentId: input.assignmentId,
+        },
+        { kickoff: input.systemKickoff === true },
+      );
+    } catch (err) {
+      // 派发失败释放占道（令牌比对，登记后迟到释放是 no-op），原样抛出
+      releaseClaim?.();
+      throw err;
+    }
   }
 
   /**
@@ -576,8 +664,15 @@ export class RouterService {
    * vision 门控字段）；多条合成 body + 合并展开上下文（raw context 无法逐条
    * 合并，vision 双解析门控在合成输入上自然降级——记录在案的有意取舍）。
    * runner 缺失写 spawn 失败气泡（行为锁⑤——消息不丢）。
+   * 派发经共享占道循环（D20）——直接 dispatchChatTask 的话占道失败（LaneBusyError）
+   * 会落进 .catch，待注入的消息就丢了；steerAlreadyFailed 透传（fireCycleUserInject
+   * 刚注入失败过，循环第一趟不重复 steer；周期闭合回流不传——回流尚未试过注入）。
    */
-  private dispatchCycleInjectFallback(sessionId: string, entries: PendingCycleInject[]): void {
+  private dispatchCycleInjectFallback(
+    sessionId: string,
+    entries: PendingCycleInject[],
+    opts?: { steerAlreadyFailed?: boolean },
+  ): void {
     const mergedContext = mergeExpandedContexts(
       entries.map((e) => e.expanded).filter((c): c is ExpandedContext => c !== undefined),
     );
@@ -602,7 +697,9 @@ export class RouterService {
       );
       return;
     }
-    void this.dispatchChatTask(runner, fallbackInput, mergedContext).catch((err: unknown) =>
+    void this.dispatchClaimingLane(runner, fallbackInput, mergedContext, {
+      steerAlreadyFailed: opts?.steerAlreadyFailed === true,
+    }).catch((err: unknown) =>
       logger.error('周期注入回落派发失败', {
         sessionId,
         error: err instanceof Error ? err.message : String(err),
@@ -652,7 +749,9 @@ export class RouterService {
       sessionId,
       merged: entries.length,
     });
-    this.dispatchCycleInjectFallback(sessionId, entries);
+    // steerAlreadyFailed=true：上方刚对同一车道流注入失败（死通道 / 不活跃），
+    // 占道循环第一趟不重复 steer
+    this.dispatchCycleInjectFallback(sessionId, entries, { steerAlreadyFailed: true });
   }
 
   /**
@@ -1259,9 +1358,9 @@ export class RouterService {
    *
    * 终审 I-1：闭合时注入合批窗口内的待注入用户消息**回流**而非丢弃——队长
    * 终文/闭合恰是用户追问高发时刻，入队后 ≤8s 内周期闭合会让消息永不被
-   * 处理。周期已闭合 = 正常语境，直接走回落尾巴派发新回合（dispatchChatTask），
-   * 绝不 steer——闭合后车道可能仍在（队长聚合轮收尾中），注入只会打进已死
-   * 上下文。
+   * 处理。回流经共享占道循环派发（2026-11-26 D20；不传 steerAlreadyFailed——
+   * 回流本身没试过注入）：车道上队长流仍活则注入当前回合，流已收尾车道
+   * 已清（生产上 natural 闭合的常态）则占道派发新回合。
    * P2 停止切片注记：reason='user' 只经 stopAll 到达（步骤①已预清注入队列，
    * 此处回流恒拿空集——原 cycle:end 直达路径已退役）。
    */
