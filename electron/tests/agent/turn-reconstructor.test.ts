@@ -43,6 +43,7 @@ import {
   rebuildSessionContext,
   INTERRUPTED_TOOL_RESULT,
 } from '../../src/main/agent/turn-reconstructor';
+import { buildReceiptMeta } from '../../src/main/agent/receipt-meta';
 
 // === DB 测试夹具（global-defaults 模式） ===
 
@@ -835,5 +836,43 @@ describe('rebuildTurn 主消息 context 重放（I1 + M3）', async () => {
       setExpanderDeps({});
       fs.rmSync(badDir, { recursive: true, force: true });
     }
+  });
+});
+
+// ══ D18 回归锁（spec 2026-11-26-autonomous-leader-continuous-reply §6.3/§9 先复现再修清单）══
+// 今天的回执行带独立流 id，rebuildSessionContext 把它当「无输出流族」整族丢弃——
+// 回执永不进入主 agent 后续回合的历史（11-24 设计的「进队长下一回合的历史」实际
+// 未成立）。修复在写侧（persistChainReceipt 落行不再带流 id），读侧「带流 id 的
+// 系统行不当用户轮」规则不变；本用例锁定回执行行形状确实作为用户轮重建在场。
+
+describe('回执行进入会话重建上下文（D18）', () => {
+  /**
+   * 回执行行形状夹具——照抄 persistChainReceipt 落库形态（D18 修复后）：
+   * sender='system' + taskId + context_json 结构化标记，**不带 streamSessionId**
+   * （修复前带独立流 id，被本重建器当「无输出流族」整族丢弃——先红后绿的
+   * 回归锁：红版夹具带 randomUUID() 流 id 时本用例失败，见任务报告）。
+   */
+  function insertReceiptRow(sessionId: string, taskId: string, body: string): void {
+    insertMessage({
+      sessionId,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body,
+      taskId,
+      contextJson: buildReceiptMeta({ kind: 'receipt', taskId, round: 1, status: 'completed' }),
+    });
+  }
+
+  it('回执行作为用户轮进入后续回合的重建上下文', () => {
+    insertReceiptRow(
+      'sess-r',
+      't-9',
+      '【dispatch 回执自动送达】任务链 t-9（第 1 轮）已完成。--- 回执正文 ---\n结果 A\n--- 回执结束 ---',
+    );
+    const ctx = rebuildSessionContext('sess-r', { limitTurns: 20, excludeTrailingOwnerRow: false });
+    expect(ctx.messages).toContainEqual({
+      role: 'user',
+      content: expect.stringContaining('结果 A'),
+    });
   });
 });

@@ -1,0 +1,305 @@
+// electron/tests/agent/dispatch-receipt-row.test.ts
+//
+// 回执行落库统一回归锁（spec 2026-11-26-autonomous-leader-continuous-reply
+// §6.3 + D11/D13/D18）：
+//   1. 链落定即落回执行，不等主 agent 空闲（D11——busy 门退役）
+//   2. 回执行不带流 id（D18——带流 id 的系统行会被会话历史重建当空流族整族
+//      丢弃）、context_json 带结构化标记 {kind:'receipt', taskId, round, status}（§8）
+//   3. 按「会话 + taskId + 轮次」去重：追问轮每轮各一行（每轮回执都要进对话流
+//      与历史）
+//   4. 完成类正文带两段式验收指引（accept_task / reject_task / dispatch_followup）
+//   5. 需裁决也落统一回执行（正文沿用裁决通知模板），不再产生独立【需裁决】
+//      里程碑行（该前缀只留给历史行）
+//   6. 旧回执行（无 context_json 标记）按第 1 轮参与去重
+//
+// fixture 保真度（momo-test-rules）：真实 SQLite + 真实 RouterService /
+// dispatchRegistry / dispatch-task-ledger + 真实 routeEvent(task_reply) 事件路由；
+// mock 仅 runner（进程边界）。注册链 + 经 routeEvent 回执的既有套路沿用
+// dispatch-cancelled-receipt.test.ts。
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { randomUUID } from 'node:crypto';
+
+// mock electron：stream-relay 的 BrowserWindow 推送在测试环境静默降级（同款模式）。
+const { mockSend } = vi.hoisted(() => ({
+  mockSend: vi.fn<(channel: string, payload?: unknown) => void>(),
+}));
+
+vi.mock('electron', () => ({
+  BrowserWindow: {
+    getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: mockSend } }],
+  },
+  ipcMain: { handle: vi.fn(), on: vi.fn() },
+}));
+
+import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import {
+  insertMessage,
+  hasReceiptRow,
+  listMessagesBySession,
+} from '../../src/main/storage/messages/repo';
+import { __setElectronApisForTest } from '../../src/main/electron-access';
+import { RouterService, type InternalEvent } from '../../src/main/agent/router-service';
+import {
+  dispatchRegistry,
+  __resetDispatchRegistryForTest,
+} from '../../src/main/agent/dispatch-registry';
+import { ledgerInsertDispatch } from '../../src/main/agent/dispatch-task-ledger';
+import { TASK_REPLY_EVENT_TYPE } from '../../src/main/agent/dispatch';
+import type { AgentRunner } from '../../src/main/agent/agent-runner';
+
+const tmpRoot = path.join(
+  os.tmpdir(),
+  `ap-dispatch-receipt-row-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+);
+
+/** 固定会话 id（任务书用例字面值）；resolveSender 需要真实会话行反查 workspace */
+const SESS = 'sess-1';
+/** PM runner key（任务书用例字面值） */
+const PM = 'pm-1';
+/** 子 agent assignmentId（真实身份反查行：agent_user_id → inst-sub） */
+const SUB = 'inst-sub';
+/** 子 agent 本地身份（生产值形态：config.agentUserId） */
+const SUB_USER = 'agent-inst-sub';
+
+// —— runner（进程边界 mock）：busy 可变——D11 用例验证「忙时也即时落行」；
+// steer 直投放行（需裁决用例锁「落回执行 + steer 直投并存，无独立里程碑行」）
+const busyFlags = new Map<string, boolean>();
+let svc: RouterService | undefined;
+
+function ensureSvc(): RouterService {
+  if (!svc) {
+    const runner = {
+      executeTask: vi.fn(async (t: { streamSessionId: string }) => ({
+        streamSessionId: t.streamSessionId,
+      })),
+      steer: vi.fn((): boolean => true),
+      notifyTaskReply: vi.fn(async (): Promise<void> => undefined),
+      get busy(): boolean {
+        return busyFlags.get(PM) ?? false;
+      },
+    } as unknown as AgentRunner;
+    svc = new RouterService({ runners: new Map([[PM, runner]]) });
+  }
+  return svc;
+}
+
+/** 翻转 PM runner 的 busy 态（getter 直读——真实 AgentRunner.busy 同语义） */
+function setRunnerBusy(assignmentId: string, busy: boolean): void {
+  busyFlags.set(assignmentId, busy);
+}
+
+/** 内部事件构造（dispatch-cancelled-receipt 同款：真实 routeEvent 入口的 event 形状） */
+function mkEvent(type: string, content: Record<string, unknown>, sender: string): InternalEvent {
+  return {
+    getType: () => type,
+    getContent: () => content,
+    getSender: () => sender,
+    getRoomId: () => SESS,
+  };
+}
+
+/** 注册一条链（账本投影 + 注册表——生产次序：派发时两者都落） */
+function registerChain(input: { taskId: string; pmAssignmentId: string; sessionId: string }): void {
+  ledgerInsertDispatch({
+    taskId: input.taskId,
+    body: `${input.taskId} 任务正文`,
+    pmAssignmentId: input.pmAssignmentId,
+    subAssignmentId: SUB,
+    sessionId: input.sessionId,
+  });
+  dispatchRegistry.register({
+    taskId: input.taskId,
+    pmAssignmentId: input.pmAssignmentId,
+    subAssignmentId: SUB,
+    sessionId: input.sessionId,
+    isFollowupRound: false,
+  });
+}
+
+/**
+ * 子 agent task_reply 终态经真实 routeEvent（routeTaskReply → applyRegistryReply）。
+ * 落行发生在 routeEvent 的同步前缀内——调用返回时行已在库（同步 it 无需 await）。
+ */
+function settleViaReply(
+  taskId: string,
+  status: 'completed' | 'failed' | 'needs_input',
+  body: string,
+): void {
+  void ensureSvc().routeEvent(
+    mkEvent(
+      TASK_REPLY_EVENT_TYPE,
+      { task_id: taskId, status, body, tool_calls_used: 1, reply_to: PM },
+      SUB_USER,
+    ),
+    'owner',
+    null,
+    PM,
+  );
+}
+
+/** 第 n 轮落定（前置自证：注册表轮次与预期一致——防夹具静默错轮） */
+function settleRound(taskId: string, round: number): void {
+  expect(dispatchRegistry.get(taskId)?.round).toBe(round);
+  settleViaReply(taskId, 'completed', `第 ${round} 轮结果正文`);
+}
+
+/** followup 重注册（链复用：round+1——生产 dispatch_followup 同路径） */
+function registerFollowup(taskId: string): void {
+  const ok = dispatchRegistry.register({
+    taskId,
+    pmAssignmentId: PM,
+    subAssignmentId: SUB,
+    sessionId: SESS,
+    isFollowupRound: true,
+  });
+  if (!ok) throw new Error('fixture：followup 重注册被拒（链在途？）');
+}
+
+/** 时序最后的链回执行行（system + taskId；测试断言用的窄形状） */
+interface ReceiptRowView {
+  streamSessionId: string | null;
+  contextJson: string | null;
+  body: string;
+}
+
+function latestReceiptRow(sessionId: string, taskId: string): ReceiptRowView {
+  const row = getDb()
+    .prepare(
+      `SELECT stream_session_id AS streamSessionId, context_json AS contextJson, body
+       FROM messages
+       WHERE session_id = ? AND task_id = ? AND sender = 'system'
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT 1`,
+    )
+    .get(sessionId, taskId) as ReceiptRowView | undefined;
+  if (!row) throw new Error(`fixture：链回执行不存在（sess=${sessionId} task=${taskId}）`);
+  return row;
+}
+
+/** 会话内按谓词计数（任意 sender——【需裁决】里程碑行的存在性断言用） */
+function countRows(sessionId: string, pred: (r: { body: string }) => boolean): number {
+  return listMessagesBySession(sessionId).filter((r) => pred({ body: r.body })).length;
+}
+
+/** 会话内某链的回执行条数（system + 回执标题前缀——「每轮各一行」的行数断言用） */
+function countReceiptRows(sessionId: string, taskId: string): number {
+  return listMessagesBySession(sessionId).filter(
+    (r) => r.taskId === taskId && r.sender === 'system' && r.body.startsWith('【dispatch 回执自动送达】'),
+  ).length;
+}
+
+/** 旧回执行行形状（2026-11-26 前）：sender=system、带独立流 id、无 context_json */
+function insertLegacyReceiptRow(sessionId: string, taskId: string): void {
+  insertMessage({
+    sessionId,
+    sender: 'system',
+    eventType: 'm.room.message',
+    body: `【dispatch 回执自动送达】任务链 ${taskId}（第 1 轮）已完成（旧形状行）`,
+    taskId,
+    streamSessionId: randomUUID(),
+  });
+}
+
+/** 裁决载荷正文（线协议：JSON.stringify({adjudication: payload})，同子 agent signalAdjudication 形态） */
+function adjudicationBody(prompt: string): string {
+  return JSON.stringify({ adjudication: { title: '方案抉择', prompt } });
+}
+
+beforeEach(() => {
+  mockSend.mockClear();
+  busyFlags.clear();
+  svc = undefined;
+  __setElectronApisForTest({
+    BrowserWindow: {
+      getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: mockSend } }],
+    },
+  });
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  process.env.AP_USER_DATA_DIR = tmpRoot;
+  runMigrations();
+  const db = getDb();
+  db.prepare(
+    `INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES ('ws', 'T', '/tmp', '@o')`,
+  ).run();
+  // B2 fail-closed 身份校验需要真实成员行：子 agent 身份 → inst-sub（task_reply sender 反查）
+  db.prepare(
+    `INSERT INTO agent_definitions
+       (id, name, slug, version, runtime, system_prompt, default_tools, default_mcps,
+        default_skills, source, description, icon_emoji, model_provider_id, model_name, task_driven)
+     VALUES (?, ?, ?, '1.0.0', 'declarative', 'p', '[]', '[]', '[]', 'custom', '', '🤖', 'prov-1', 'm', 1)`,
+  ).run(SUB, SUB, SUB);
+  db.prepare(
+    `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
+     VALUES (?, 'ws', ?, ?)`,
+  ).run(SUB, SUB, SUB_USER);
+  const now = Date.now();
+  db.prepare(
+    `INSERT INTO sessions (id, workspace_id, title, created_at, updated_at) VALUES (?, 'ws', 'receipt-row', ?, ?)`,
+  ).run(SESS, now, now);
+  __resetDispatchRegistryForTest();
+});
+
+afterEach(() => {
+  __setElectronApisForTest(null); // 还原真实探测（不泄漏到同进程其他测试文件）
+  closeDb();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  delete process.env.AP_USER_DATA_DIR;
+});
+
+describe('回执行即时落库统一（D11/D13/D18）', () => {
+  it('链落定即落回执行，不等主 agent 空闲', () => {
+    registerChain({ taskId: 't-1', pmAssignmentId: 'pm-1', sessionId: 'sess-1' });
+    setRunnerBusy('pm-1', true);
+    settleViaReply('t-1', 'completed', '做完了');
+    expect(hasReceiptRow('sess-1', 't-1')).toBe(true);
+  });
+
+  it('回执行不带流 id，带结构化标记', () => {
+    registerChain({ taskId: 't-1', pmAssignmentId: 'pm-1', sessionId: 'sess-1' });
+    settleViaReply('t-1', 'completed', '做完了');
+    const row = latestReceiptRow('sess-1', 't-1');
+    expect(row.streamSessionId).toBeNull();
+    expect(JSON.parse(row.contextJson!)).toEqual({
+      kind: 'receipt',
+      taskId: 't-1',
+      round: 1,
+      status: 'completed',
+    });
+  });
+
+  it('追问轮每轮各落一行', () => {
+    registerChain({ taskId: 't-1', pmAssignmentId: 'pm-1', sessionId: 'sess-1' });
+    settleRound('t-1', 1);
+    registerFollowup('t-1');
+    settleRound('t-1', 2);
+    expect(hasReceiptRow('sess-1', 't-1', 1)).toBe(true);
+    expect(hasReceiptRow('sess-1', 't-1', 2)).toBe(true);
+    // 行数锁（防两参 hasReceiptRow 旧语义下被单行误命中而假绿）：
+    // 今天「同链只落一行」口径下 round-1 行缺席（只有 1 条），新口径恰 2 条
+    expect(countReceiptRows('sess-1', 't-1')).toBe(2);
+  });
+
+  it('完成类正文含验收指引', () => {
+    registerChain({ taskId: 't-1', pmAssignmentId: 'pm-1', sessionId: 'sess-1' });
+    settleViaReply('t-1', 'completed', '做完了');
+    expect(latestReceiptRow('sess-1', 't-1').body).toContain(`accept_task(t-1)`);
+    expect(latestReceiptRow('sess-1', 't-1').body).toContain(`reject_task(t-1, reason)`);
+  });
+
+  it('需裁决落回执行，不再产生【需裁决】里程碑行', () => {
+    registerChain({ taskId: 't-2', pmAssignmentId: 'pm-1', sessionId: 'sess-1' });
+    settleViaReply('t-2', 'needs_input', adjudicationBody('选哪个方案'));
+    expect(JSON.parse(latestReceiptRow('sess-1', 't-2').contextJson!).status).toBe('needs_input');
+    expect(latestReceiptRow('sess-1', 't-2').body).toContain('选哪个方案');
+    expect(countRows('sess-1', (r) => r.body.startsWith('【需裁决】'))).toBe(0);
+  });
+
+  it('旧回执行（无标记）按第 1 轮参与去重', () => {
+    insertLegacyReceiptRow('sess-1', 't-3'); // sender=system、带流 id、无 context_json
+    expect(hasReceiptRow('sess-1', 't-3', 1)).toBe(true);
+    expect(hasReceiptRow('sess-1', 't-3', 2)).toBe(false);
+  });
+});

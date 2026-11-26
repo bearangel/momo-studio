@@ -214,7 +214,7 @@ describe('① persistChainReceipt 周期链兜底（Task 3 留痕回归锁）', 
 });
 
 describe('② followup 轮恒落行（裁决闭环的结果回传通道）', () => {
-  it('open 周期内 followup 轮 settle → 回执照常落行（不唤醒）', async () => {
+  it('open 周期内 followup 轮 settle → 首轮 + 追问轮每轮各落一行（不唤醒）', async () => {
     const CHAIN = 'T-rt-followup';
     const { svc, pm } = mkRouter();
 
@@ -233,11 +233,15 @@ describe('② followup 轮恒落行（裁决闭环的结果回传通道）', () 
     await seedDispatch(svc, CHAIN, { followupRound: true });
     await settleCompleted(svc, CHAIN, '追问结论');
 
-    // followup 恒落行：恰一条回执行（不唤醒）
+    // followup 轮落行（spec 2026-11-26 §6.3：按「会话+taskId+轮次」去重——
+    // 每轮回执都要进对话流与历史，不再「同链只落一行」）：首轮 + followup 轮
+    // 各恰一条，零唤醒
     const receipts = systemReceiptRows();
-    expect(receipts).toHaveLength(1);
+    expect(receipts).toHaveLength(2);
     expect(receipts[0]!.taskId).toBe(CHAIN);
-    expect(receipts[0]!.body).toContain('追问结论');
+    expect(receipts[0]!.body).toContain('首轮结论');
+    expect(receipts[1]!.taskId).toBe(CHAIN);
+    expect(receipts[1]!.body).toContain('追问结论');
     expect(pm.executeTask).not.toHaveBeenCalled();
     // 前提自证：周期 open 且链在锚点集（周期语境成立——恒落行不是门没生效）
     expect(anchorBody()).toMatchObject({ status: 'open' });
