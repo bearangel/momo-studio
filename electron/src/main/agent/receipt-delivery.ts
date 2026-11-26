@@ -34,8 +34,17 @@ export interface ReceiptItem {
   taskId: string;
   round: number;
   status: ReceiptStatus;
-  /** 回执正文（落库行全文——忙时注入需要自包含，§6.8） */
+  /**
+   * 回执内层正文（结果本身；needs_input 即裁决模板）——叫起清单行的
+   * 「正文首行」取它（I-6 / §6.7：触发语只列清单、不重复落库包装标题）。
+   */
   body: string;
+  /**
+   * 回执落库行全文（含标题行与验收指引）——忙时注入的正文用它（§6.8「正文
+   * 用回执全文，回合内看不到回执行，必须自包含」：busy 场景模型读不到回执行，
+   * 注入行缺 taskId 与 accept_task 指引即无法验收）。缺省回落 body。
+   */
+  fullBody?: string;
   kind: ReceiptKind;
   /** 子链工具调用数（随注入下发，子进程 drain 据此追扣预算；恒带数值，缺省 0） */
   toolCallsUsed: number;
@@ -363,6 +372,16 @@ export class ReceiptDelivery {
   /** 清空该会话的全部队列状态（stopAll 急停 / 会话删除） */
   clear(sessionId: string): void {
     this.states.delete(sessionId);
+  }
+
+  /**
+   * 该会话是否仍有队列状态（I-3 延伸）：stopAll 的 clear 是删除式（区别于
+   * onLeaderIdle 只清未确认表）——叫起派发的异步链（await ensureRunner）在
+   * 挂起期间会话可能已被停止，恢复后据此复核，已清除则放弃叫起（INV-9：
+   * 停止之后不投递）。
+   */
+  hasSessionState(sessionId: string): boolean {
+    return this.states.has(sessionId);
   }
 
   /** 读待发集合（流程测试读队列状态） */

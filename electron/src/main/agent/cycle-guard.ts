@@ -151,14 +151,16 @@ export function listUndecidedCycleChains(sessionId: string, cycleNo: number): Un
 
 /**
  * 周期内等待主 agent 处理（非在途）的链——listUndecidedCycleChains 中
- * `state ∈ { submitted, waiting_leader, waiting_user }` 三类（in_flight 不算，
- * 它由 countInFlightCycleChains 单独计）。消费方：叫起正文的「待验收 /
- * 待你裁决」清单行（ReceiptDelivery → buildBatchWakeBody / buildExceptionWakeBody）。
+ * `state ∈ { submitted, waiting_leader }` 两类（in_flight 由
+ * countInFlightCycleChains 单独计；waiting_user 等的是**用户**答复，不是「等
+ * 它处理的链」——§6.7 清单只有 `待验收` / `待你裁决` 两种，不列，I-6）。
+ * 消费方：叫起正文的清单行（ReceiptDelivery → buildBatchWakeBody /
+ * buildExceptionWakeBody）。
  */
 export function awaitingLeaderChains(sessionId: string, cycleNo: number): AwaitingItem[] {
   return listUndecidedCycleChains(sessionId, cycleNo)
-    .filter((c): c is UndecidedChain & { state: 'submitted' | 'waiting_leader' | 'waiting_user' } =>
-      c.state !== 'in_flight',
+    .filter((c): c is UndecidedChain & { state: 'submitted' | 'waiting_leader' } =>
+      c.state === 'submitted' || c.state === 'waiting_leader',
     )
     .map((c) => ({ taskId: c.taskId, state: c.state }));
 }

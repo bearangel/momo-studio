@@ -270,6 +270,39 @@ describe('ReceiptDelivery 类级流程', () => {
     expect(injected).toHaveLength(0);
   });
 
+  // ── I-4：注入失败回落（§6.8「steer 失败 → 回落空闲路径」是 D19 的安全网）──
+  it('注入失败回落（一）：空闲且在途归零 → 回落为叫起', () => {
+    const { ports, wakes, injected, setBusy, setInFlight } = mkPorts({ injectResult: false });
+    const q = new ReceiptDelivery(ports);
+    setBusy(true); // 判定忙 → inject
+    setInFlight(0);
+    q.settle(mk('t-1', 'normal'));
+    expect(injected).toHaveLength(0); // inject 返回 false（未确认表不入）
+    expect(wakes).toHaveLength(1); // 回落空闲路径 → 叫起
+    expect(wakes[0]!.variant).toBe('batch');
+    expect(q.heldItems('sess-1')).toEqual([]);
+  });
+
+  it('注入失败回落（二）：仍有在途链 → 回落为暂存', () => {
+    const { ports, wakes, setBusy, setInFlight } = mkPorts({ injectResult: false });
+    const q = new ReceiptDelivery(ports);
+    setBusy(true);
+    setInFlight(2); // 回落判定时仍有在途 → 攒齐暂存
+    q.settle(mk('t-1', 'normal'));
+    expect(wakes).toHaveLength(0);
+    expect(q.heldItems('sess-1').map((i) => i.taskId)).toEqual(['t-1']);
+  });
+
+  it('注入失败回落（三）：周期已闭合 → 回落为丢弃', () => {
+    const { ports, wakes, setBusy, setCycleOpen } = mkPorts({ injectResult: false });
+    const q = new ReceiptDelivery(ports);
+    setBusy(true);
+    setCycleOpen(false); // 回落判定时周期已闭合 → 迟到回执只落行
+    q.settle(mk('t-1', 'normal'));
+    expect(wakes).toHaveLength(0);
+    expect(q.heldItems('sess-1')).toEqual([]);
+  });
+
   it('AL-R16：一个已读确认把该 (taskId, round) 的两个未确认项都标记为已确认', () => {
     const { ports, wakes, injected, setBusy } = mkPorts();
     const q = new ReceiptDelivery(ports);

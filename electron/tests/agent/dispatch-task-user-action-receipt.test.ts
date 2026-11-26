@@ -214,6 +214,43 @@ describe('任务级取消/暂停回执（task-level user-action receipts）', ()
     expect(task?.status).toBe('cancelled');
   });
 
+  it('首轮链（isFollowupRound=false）任务级取消 → 同样落回执行（I-1：基线 awaitWake 必真，落行不随轮次分流）', async () => {
+    seedAuditRows('T-tuc-firstround', 2);
+    seedJournalRows('T-tuc-firstround', 1);
+    ledgerInsertDispatch({
+      taskId: 'T-tuc-firstround',
+      body: '首轮普通派发的任务',
+      pmAssignmentId: 'inst-pm',
+      subAssignmentId: 'inst-sub',
+      sessionId: sessChatId,
+    });
+    dispatchRegistry.register({
+      taskId: 'T-tuc-firstround',
+      pmAssignmentId: 'inst-pm',
+      subAssignmentId: 'inst-sub',
+      sessionId: sessChatId,
+      isFollowupRound: false, // 首轮——非阻塞模型下 awaitWake 基线必真
+    });
+    const { runner, spies } = mkRunner();
+    const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
+    setTaskUserActionHandler((taskId, action) =>
+      svc.settleChainForTaskUserAction(taskId, action),
+    );
+
+    await cancelTask('T-tuc-firstround');
+
+    // 落行（D14 必达：不随轮次分流）；结构化标记 cancelled
+    const rows = listMessagesBySession(sessChatId).filter(
+      (r) => r.taskId === 'T-tuc-firstround' && r.body.includes('【dispatch 回执自动送达】'),
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.body).toContain('已被用户取消');
+    const meta = JSON.parse(rows[0]!.contextJson ?? '{}') as Record<string, unknown>;
+    expect(meta).toMatchObject({ kind: 'receipt', taskId: 'T-tuc-firstround', status: 'cancelled' });
+    // 止损路径本任务不投递（Task 6 接线）——零派发
+    expect(spies.executeTask).not.toHaveBeenCalled();
+  });
+
   it('任务级暂停（task:transition paused 分支同构）→ 「任务已被用户暂停」回执，任务行维持 paused', async () => {
     seedAuditRows('T-tup-1', 1);
     seedJournalRows('T-tup-1', 2);

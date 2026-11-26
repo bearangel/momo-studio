@@ -26,7 +26,15 @@ vi.mock('electron', () => ({
   ipcMain: { handle: vi.fn(), on: vi.fn() },
 }));
 
+// getSession 经 vi.fn 包装（mock 透传真实实现）——degrade 用例单次注入抛错
+// 造「环境性 DB 失败」（closeDb 造不了：getDb 惰性重开会破解 degrade 场景）
+vi.mock('../../src/main/storage/sessions/repo', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/storage/sessions/repo')>();
+  return { ...actual, getSession: vi.fn(actual.getSession) };
+});
+
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { getSession } from '../../src/main/storage/sessions/repo';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { listMessagesBySession, hasReceiptRow } from '../../src/main/storage/messages/repo';
 import {
@@ -42,6 +50,7 @@ import {
 } from '../../src/main/agent/dispatch';
 import { RouterService, type InternalEvent } from '../../src/main/agent/router-service';
 import { registerLane, clearLaneIfMatch, __clearLaneForTest } from '../../src/main/agent/session-lane';
+import { logger } from '../../src/main/logger';
 import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
 import { __resetCycleStateForTest } from '../../src/main/agent/dispatch-wait';
 
@@ -264,6 +273,7 @@ beforeEach(() => {
 
 afterEach(() => {
   svc.stop();
+  vi.useRealTimers(); // 心跳判死用例开 fake timers——逐用例还原，防泄漏到后续用例
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   delete process.env.AP_USER_DATA_DIR;
@@ -290,8 +300,13 @@ describe('receipt-delivery-flow 攒齐再叫与例外', () => {
     expect(heldItemsOf(sess1).map((i) => i.taskId)).toEqual(['t-1']);
     await settleIn(sess1, 't-2');
     await expectWakeCount(1);
-    expect(lastWake().body).toContain('- t-1（已完成）：');
-    expect(lastWake().body).toContain('- t-2（已完成）：');
+    // I-6：清单行的首行是**结果本身**（句柄内层正文），不是落库包装标题；
+    // 触发语只列清单不重复整段回执正文（§6.7 反目标「不双送」）
+    expect(lastWake().body).toContain('- t-1（已完成）：做完了');
+    expect(lastWake().body).toContain('- t-2（已完成）：做完了');
+    expect(lastWake().body).not.toContain('【dispatch 回执自动送达】');
+    // 本批的链 settle 后即 submitted——不得再以「待验收」重复列出（每条出现两次）
+    expect(lastWake().body).not.toContain('：待验收');
     expect(lastWake().turnKind).toBe('wake');
   });
 
@@ -383,8 +398,23 @@ describe('receipt-delivery-flow 攒齐再叫与例外', () => {
   it('会话停止后队列清空，不再叫起', async () => {
     await dispatchTwo();
     await settleIn(sess1, 't-1');
-    svc.stopAll(sess1); // ② cancelBySession 把 t-2 一并取消 + 队列 clear
+    // 前提自证：t-1 已在待发集合（clear 的直接作用对象——摘掉 stopAll 的
+    // receiptDelivery.clear 本断言即红，D14 / INV-9 的唯一接线锁）
+    expect(heldItemsOf(sess1)).toHaveLength(1);
+    svc.stopAll(sess1); // ② cancelBySession 把 t-2 一并取消 + ⓪ 队列 clear
+    expect(heldItemsOf(sess1)).toEqual([]);
     await settleIn(sess1, 't-2'); // registry 已 cancelled——settle 幂等忽略，零投递
+    await expectWakeCount(0);
+  });
+
+  it('忙时注入未确认 → stopAll → 回合收尾 → 空闲边沿零叫起', async () => {
+    await dispatchOne();
+    leaderBusyWithStream('ssi-stop');
+    await settleIn(sess1, 't-1'); // 忙 → 注入（待确认）
+    svc.stopAll(sess1); // ⓪ clear 连未确认表一并清
+    leaderRoundEnded('ssi-stop'); // 回合收尾
+    svc.onPmIdle('inst-pm', false, 0, 'stop');
+    // 停止之后产生的空闲边沿不叫起（D14 / INV-9）
     await expectWakeCount(0);
   });
 
@@ -407,6 +437,31 @@ describe('receipt-delivery-flow 攒齐再叫与例外', () => {
     await settleIn(sess1, 't-1');
     expect(ensureRunner).toHaveBeenCalledWith('inst-pm');
     await expectWakeCount(1);
+  });
+
+  it('叫起派发的 ensureRunner 挂起期间会话被 stopAll → 恢复后放弃叫起（AL-R17 / I-3 延伸）', async () => {
+    // ensureRunner 受控挂起：wake 进入 await 期间，stopAll 清掉队列；await
+    // 返回后必须复核投递状态，已清除则放弃（否则停止后仍叫起——INV-9 违例）
+    let releaseEnsure!: () => void;
+    const ensureGate = new Promise<void>((r) => {
+      releaseEnsure = r;
+    });
+    runners.delete('inst-pm');
+    ensureRunner.mockImplementation(async () => {
+      await ensureGate;
+      runners.set('inst-pm', pm.runner);
+    });
+    await dispatchOne();
+    await settleIn(sess1, 't-1'); // 触发叫起（卡在 ensureRunner 的 await 上）
+    svc.stopAll(sess1); // await 期间清队列
+    releaseEnsure();
+    // 给 wake 的 continuation 一个完整的执行窗口——releaseEnsure 之后的
+    // 微任务里 wake 会恢复并（若无复核）派发；先冲刷再断言才是有效锁
+    await new Promise((r) => setTimeout(r, 20));
+    await expectWakeCount(0);
+    await expectWakeCount(0);
+    // 队列确实被清过、ensureRunner 确实被调（双前提自证——排除假绿）
+    expect(ensureRunner).toHaveBeenCalledWith('inst-pm');
   });
 
   it('叫起回合里再派发：新链结果回来再次叫起，旧回执不重复', async () => {
@@ -515,6 +570,145 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
       (r) => r.taskId === 't-adj' && r.sender === 'system',
     );
     expect(row?.body).toContain('请拍板');
+  });
+
+  it('I-4：忙但注入通道已关（steer 返回 false）→ 回落空闲路径，批次不丢', async () => {
+    // 替换 pm 为 steer 恒败的 runner，并把它的 hasActiveForSession 置忙
+    //（isLeaderBusy 端口读 runners 里在位的 runner——替换后 leaderBusyWithStream
+    // 操作的 pm 已不在位，忙碌标记直接打在新 runner 上）
+    const deadPm = mkRunner({ steerResult: false });
+    runners.set('inst-pm', deadPm.runner);
+    deadPm.setActiveForSession(true);
+    await dispatchOne();
+    registerLane(sess1, { taskId: null, streamSessionId: 'ssi-dead', assignmentId: 'inst-pm' });
+    await settleIn(sess1, 't-1');
+    // 注入尝试过（ReceiptDelivery.inject 一次 + 回落叫起经占道循环 a 步再试
+    // 一次——steer 通道恒败），批次不丢。派发发生在替换后的 deadPm 上
+    //（wakeCount 统计 pm 的 mock，此处不适用）
+    expect(deadPm.steer.mock.calls.length).toBeGreaterThanOrEqual(1);
+    await vi.waitFor(() => {
+      const wakes = deadPm.executeTask.mock.calls
+        .map((c) => c[0] as TaskConfig)
+        .filter((t) => t.turnKind === 'wake');
+      expect(wakes).toHaveLength(1);
+      expect(wakes[0]!.body).toContain('- t-1（已完成）：');
+    });
+    expect(heldItemsOf(sess1)).toEqual([]);
+  });
+
+  it('AL-R17：叫起时 ensureRunner 拉起失败 → 不抛、error 留痕含任务号、零派发不重试', async () => {
+    runners.delete('inst-pm'); // 只删队长——dispatchOne 仍需 inst-sub 在位
+    ensureRunner.mockRejectedValue(new Error('供应商 API key 丢失'));
+    const errorSpy = vi.spyOn(logger, 'error');
+    await dispatchOne();
+    await settleIn(sess1, 't-1'); // 触发叫起（内部 ensureRunner reject——不外抛）
+    await new Promise((r) => setTimeout(r, 20));
+    // 不抛（routeEvent 正常返回）、留痕含会话与任务号、零派发（不自动重试）
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    const logged = JSON.stringify(errorSpy.mock.calls[0]?.[1] ?? {});
+    expect(logged).toContain('t-1');
+    expect(errorSpy.mock.calls[0]?.[0]).toContain('不重试');
+    expect(wakeCount()).toBe(0);
+    expect(ensureRunner).toHaveBeenCalledTimes(1); // 只试一次
+    errorSpy.mockRestore();
+  });
+
+  it('AL-R17：叫起派发 executeTask 失败 → 不抛、error 留痕含任务号、不重试', async () => {
+    pm.executeTask.mockRejectedValueOnce(new Error('runtime 崩溃'));
+    const errorSpy = vi.spyOn(logger, 'error');
+    await dispatchOne();
+    await settleIn(sess1, 't-1'); // 叫起派发（executeTask reject——不外抛）
+    await new Promise((r) => setTimeout(r, 20));
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    const logged = JSON.stringify(errorSpy.mock.calls[0]?.[1] ?? {});
+    expect(logged).toContain('t-1');
+    expect(errorSpy.mock.calls[0]?.[0]).toContain('不重试');
+    // 不重试：批次已出队，失败后不二次派发（派发调用恰一次即证）
+    expect(pm.executeTask).toHaveBeenCalledTimes(1);
+    errorSpy.mockRestore();
+  });
+
+  it('I-4：receipt_read 形状非法 → 丢弃（未确认项保留，空闲边沿照常重投）', async () => {
+    await dispatchOne();
+    leaderBusyWithStream('ssi-shape');
+    await settleIn(sess1, 't-1');
+    // round 非正整数 / task_id 缺失——两条非法确认
+    await svc.routeEvent(
+      mkEvent(RECEIPT_READ_EVENT_TYPE, { task_id: 't-1', round: 0 }, sess1, 'agent-inst-pm'),
+      'owner', null, 'inst-pm',
+    );
+    await svc.routeEvent(
+      mkEvent(RECEIPT_READ_EVENT_TYPE, { round: 1 }, sess1, 'agent-inst-pm'),
+      'owner', null, 'inst-pm',
+    );
+    leaderRoundEnded('ssi-shape');
+    svc.onPmIdle('inst-pm', false, 0, 'stop');
+    await expectWakeCount(1); // 未被伪造确认标记 → 照常重投
+  });
+
+  it('I-4：receipt_read 指向不在册链 → 丢弃（不误标任何链）', async () => {
+    await dispatchOne();
+    leaderBusyWithStream('ssi-ghost');
+    await settleIn(sess1, 't-1');
+    // 幽灵 taskId 的确认（registry 无此链——无法验证身份，fail-closed）
+    await svc.routeEvent(
+      mkEvent(RECEIPT_READ_EVENT_TYPE, { task_id: 't-ghost', round: 1 }, sess1, 'agent-inst-pm'),
+      'owner', null, 'inst-pm',
+    );
+    leaderRoundEnded('ssi-ghost');
+    svc.onPmIdle('inst-pm', false, 0, 'stop');
+    await expectWakeCount(1); // t-1 的未确认状态不受幽灵确认影响
+  });
+
+  it('I-4：receipt_read 的 resolveSender 环境性失败（degrade）→ 丢弃', async () => {
+    await dispatchOne();
+    leaderBusyWithStream('ssi-degrade');
+    await settleIn(sess1, 't-1');
+    leaderRoundEnded('ssi-degrade'); // 回合真实收尾——重投才能派发新回合
+    // 环境性 DB 失败：resolveSender 的 getSession 单次抛错 → SenderLookup degrade
+    vi.mocked(getSession).mockImplementationOnce(() => {
+      throw new Error('db down');
+    });
+    await svc.routeEvent(
+      mkEvent(RECEIPT_READ_EVENT_TYPE, { task_id: 't-1', round: 1 }, sess1, 'agent-inst-pm'),
+      'owner', null, 'inst-pm',
+    );
+    svc.onPmIdle('inst-pm', false, 0, 'stop');
+    await expectWakeCount(1); // degrade 丢弃——宁重投不误读
+  });
+
+  it('I-7：在途链重复派发且目标 runner 缺失 → 按重复轮拒绝处理，不强制落 failed', async () => {
+    await dispatchIn(sess1, 't-dup'); // 链已注册在途
+    runners.delete('inst-sub'); // 目标 runner 缺失（且拉起失败）
+    ensureRunner.mockRejectedValue(new Error('拉起失败'));
+    await svc.routeEvent(
+      mkEvent(
+        DISPATCH_EVENT_TYPE,
+        {
+          body: '重复派发同链',
+          task_id: 't-dup',
+          dispatch_from: 'inst-pm',
+          dispatch_to: 'inst-sub',
+          sub_stream_session_id: 'ss-t-dup-2',
+          tool_stream_session_id: 'ss-pm-cur',
+        },
+        sess1,
+        'agent-inst-pm',
+      ),
+      'owner',
+      null,
+      'inst-sub',
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    // 链保持在途（不被目标 runner 缺失的失败分支强制落 failed——I-7）
+    expect(dispatchRegistry.get('t-dup')?.status).toBe('in_flight');
+    expect(dispatchRegistry.get('t-dup')?.round).toBe(1);
+    // 走既有重复轮拒绝：steer 提示 PM（不静默丢）
+    expect(pm.steer).toHaveBeenCalledTimes(1);
+    expect(pm.steer.mock.calls[0]![1]).toContain('已有在途轮次');
+    // 零落行、零叫起
+    expect(hasReceiptRowIn(sess1, 't-dup')).toBe(false);
+    await expectWakeCount(0);
   });
 
   it('已读确认的发送者不是该链主 agent → 丢弃（fail-closed）', async () => {

@@ -777,6 +777,61 @@ describe('AgentRunner child exit 清理链（C2）', () => {
     expect((JSON.parse(final!.payload_json) as { status: string }).status).toBe('failed');
   });
 
+  it('I-8：steer IPC 载荷形状锁——带 receipt/forceRoll 时 child.send 收到完整形状；缺省不带这两个键', async () => {
+    const child = mkMockChild();
+    const warmPool = new WarmPool({ spawn: vi.fn().mockResolvedValue(child) });
+    await warmPool.warm('inst1');
+    const runner = new AgentRunner({
+      agentAssignmentId: 'inst1',
+      agentUserId: 'agent-bot-x1',
+      workspaceId: 'ws-1',
+      warmPool,
+    });
+    await runner.executeTask({
+      taskId: null,
+      executionSessionId: '!r:home',
+      body: 'x',
+      streamSessionId: 'ss-i8',
+    });
+    child.send.mockClear();
+
+    // 带 receipt + forceRoll 的回执注入：完整形状（Task 4 子进程侧解析的发送方）
+    const sent = runner.steer('ss-i8', '做完了', undefined, 'receipt', undefined, {
+      receipt: { taskId: 't-9', round: 2, status: 'completed', toolCallsUsed: 3 },
+      forceRoll: true,
+    });
+    expect(sent).toBe(true);
+    expect(child.send).toHaveBeenCalledTimes(1);
+    expect(child.send.mock.calls[0]![0]).toEqual({
+      type: 'steer',
+      streamSessionId: 'ss-i8',
+      body: '做完了',
+      injectKind: 'receipt',
+      receipt: { taskId: 't-9', round: 2, status: 'completed', toolCallsUsed: 3 },
+      forceRoll: true,
+    });
+
+    // 缺省 steer（无 injectKind / 无 opts）：载荷无 receipt / forceRoll 键
+    child.send.mockClear();
+    expect(runner.steer('ss-i8', '普通补充', undefined)).toBe(true);
+    const plain = child.send.mock.calls[0]![0] as Record<string, unknown>;
+    expect(plain).toEqual({
+      type: 'steer',
+      streamSessionId: 'ss-i8',
+      body: '普通补充',
+    });
+    expect('receipt' in plain).toBe(false);
+    expect('forceRoll' in plain).toBe(false);
+
+    // 无活跃流 → false 且不 send
+    child.send.mockClear();
+    expect(runner.steer('ss-ghost', 'x', undefined, 'receipt', undefined, {
+      receipt: { taskId: 't-x', round: 1, status: 'failed', toolCallsUsed: 0 },
+      forceRoll: true,
+    })).toBe(false);
+    expect(child.send).not.toHaveBeenCalled();
+  });
+
   it('R1 回归锁（复审）：退出路径 forced 空闲边沿仅在中止活跃任务时触发——崩溃触发、例行退出不触发、关机不触发', async () => {
     // 三用例共用夹具构造helper
     const mk = async () => {

@@ -635,14 +635,15 @@ const ADJUDICATION = {
 };
 const ADJUDICATION_BODY = JSON.stringify({ adjudication: ADJUDICATION });
 
-/** 组装 PM + 子 agent 双 mock runner 的真实 RouterService */
-function mkRouter(pmSteer = false): {
+/** 组装 PM + 子 agent 双 mock runner 的真实 RouterService；pmAlive = 队长在忙
+ * （hasActiveForSession=true——投递队列 isLeaderBusy 端口的真实读面） */
+function mkRouter(pmSteer = false, pmAlive?: boolean): {
   svc: RouterService;
   pmExec: ReturnType<typeof vi.fn>;
   pmSteerFn: ReturnType<typeof vi.fn>;
   subExec: ReturnType<typeof vi.fn>;
 } {
-  const pm = mkMockRunner(pmSteer);
+  const pm = mkMockRunner(pmSteer, pmAlive);
   const sub = mkMockRunner(false);
   const svc = new RouterService({
     runners: new Map([
@@ -729,30 +730,34 @@ describe('②⑤⑥b 主进程侧：裁决 steer 注入 / 回落 / 收割（Rout
     expect(listByTask('T-adj-inject')).toHaveLength(0);
   });
 
-  it('⑤ 需裁决回执：统一回执行即时落库（needs_input，无独立【需裁决】行）+ 例外叫起（旧 steer 尝试退役）', async () => {
-    const { svc, pmExec, pmSteerFn } = mkRouter(false);
+  it('⑤ I-4：队长在忙、注入通道关（steer 返回 false）→ 真尝试注入后回落空闲路径，材料不丢（行在 + 叫起）', async () => {
+    const { svc, pmExec, pmSteerFn } = mkRouter(false, true); // steer 关 + 队长在忙
     await seedDispatch(svc, 'T-adj-fallback', { pmStream: 'ss-pm-dead' });
+    // 车道条目在位（注入目标 = 队长自己的在跑流，AL-R9 表）
+    registerLane(sessChatId, { taskId: null, streamSessionId: 'ss-pm-dead', assignmentId: 'inst-pm' });
 
     await reply(svc, 'T-adj-fallback', 'needs_input', ADJUDICATION_BODY);
     await new Promise((r) => setTimeout(r, 20));
 
-    // 旧「steer 尝试失败回落」分支随 deliverAdjudicationToPm 退役：裁决材料
-    // 经统一投递（例外叫起）呈现；统一回执行在 settle 时即时落库（D11）——
-    // 该链恰一条 system 行：回执标题开头 + needs_input 标记 + 裁决材料在正文内
-    expect(pmSteerFn).not.toHaveBeenCalled();
+    // §6.8 安全网：忙 → inject 真尝试（steer 载荷带 injectKind='receipt'）→
+    // 通道关 → 回落空闲路径 → 需裁决属例外 → 立即叫起（批次不丢、材料不丢）
+    expect(pmSteerFn).toHaveBeenCalled();
+    const attempt = pmSteerFn.mock.calls[0] as unknown as [
+      string, string, unknown, string, unknown, { receipt?: unknown },
+    ];
+    expect(attempt[3]).toBe('receipt');
+    expect(attempt[5]?.receipt).toMatchObject({ taskId: 'T-adj-fallback', round: 1, status: 'needs_input' });
+    // 统一回执行即时落库（D11）：该链恰一条 system 行，裁决材料在正文内
     const rows = listMessagesBySession(sessChatId).filter(
       (r) => r.sender === 'system' && r.taskId === 'T-adj-fallback',
     );
     expect(rows).toHaveLength(1);
     expect(rows[0]!.body.startsWith('【dispatch 回执自动送达】')).toBe(true);
-    const meta = JSON.parse(rows[0]!.contextJson ?? '{}') as Record<string, unknown>;
-    expect(meta).toMatchObject({
-      kind: 'receipt',
-      taskId: 'T-adj-fallback',
-      status: 'needs_input',
-    });
     expect(rows[0]!.body).toContain(ADJUDICATION.title);
-    expect(pmExec).toHaveBeenCalledTimes(1); // 例外叫起（§6.4）
+    // 回落叫起（§6.4）：批次不丢
+    expect(pmExec).toHaveBeenCalledTimes(1);
+    expect((pmExec.mock.calls[0]![0] as TaskConfig).turnKind).toBe('wake');
+    expect((pmExec.mock.calls[0]![0] as TaskConfig).body).toContain('- T-adj-fallback（待你裁决）：');
   });
 
   it('⑤ 链无 pmStream 定位键（旧消息残链）→ 统一回执行即时落库 + 例外叫起（定位键不再参与投递），零回归', async () => {
@@ -876,6 +881,36 @@ describe('③⑤ 用户输入注入合批与回落（RouterService 级）', () =
     await vi.advanceTimersByTimeAsync(INJECT_DEBOUNCE_MS);
     expect(steer).toHaveBeenCalledTimes(2);
     expect((steer.mock.calls[1] as unknown[])[1]).toBe('第二批'); // 单条不套序号
+  });
+
+  it('I-5（AL-R9 注入路径）：队长回合在跑、单条目被成员覆盖 → 周期用户消息注入队长的流而非成员的流', async () => {
+    insertCycleAnchor(sessChatId, []);
+    const leader = mkMockRunner(true, true); // steer 可注入 + 队长回合活跃
+    const other = mkMockRunner(true, true);
+    const svc = new RouterService({
+      runners: new Map([
+        ['inst-pm', leader.runner],
+        ['inst-other', other.runner],
+      ]),
+    });
+    // 队长回合注册（在跑表写入）→ 成员回合覆盖单条目车道
+    registerLane(sessChatId, { taskId: null, streamSessionId: 'ssi-leader', assignmentId: 'inst-pm' });
+    registerLane(sessChatId, { taskId: null, streamSessionId: 'ssi-other', assignmentId: 'inst-other' });
+
+    await svc.routeUserChat({ sessionId: sessChatId, assignmentId: 'inst-pm', body: '给队长的修正' });
+    await vi.advanceTimersByTimeAsync(INJECT_DEBOUNCE_MS);
+
+    // 注入目标 = 队长自己的在跑流（AL-R9 在跑表——单条目已指向成员），
+    // user_note 语义与防抖合批不变
+    expect(leader.steer).toHaveBeenCalledTimes(1);
+    const [stream, , , kind] = leader.steer.mock.calls[0] as [string, string, unknown, string];
+    expect(stream).toBe('ssi-leader');
+    expect(kind).toBe('user_note');
+    expect(leader.steer.mock.calls[0]![1]).toBe('给队长的修正');
+    // 不落到成员的流、不派发新回合
+    expect(other.steer).not.toHaveBeenCalled();
+    expect(leader.executeTask).not.toHaveBeenCalled();
+    expect(other.executeTask).not.toHaveBeenCalled();
   });
 
   it('③-续 会话清理钩子：窗口内清理 → 到期不注入不派发（deleteSessionOp 接线 + 直接钩子）', async () => {

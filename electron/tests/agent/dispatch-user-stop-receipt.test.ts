@@ -204,6 +204,41 @@ describe('用户停止回执（stop-truthful receipts）', () => {
     expect(task?.errorMessage).toBe('agent 运行已被用户停止');
   });
 
+  it('首轮链（isFollowupRound=false）被停止 → 同样落回执行（I-1：基线 awaitWake 必真，落行不随轮次分流）', async () => {
+    seedAuditRows('T-stop-firstround', 2);
+    seedJournalRows('T-stop-firstround', 1);
+    ledgerInsertDispatch({
+      taskId: 'T-stop-firstround',
+      body: '首轮普通派发的任务',
+      pmAssignmentId: 'inst-pm',
+      subAssignmentId: 'inst-sub',
+      sessionId: sessChatId,
+    });
+    dispatchRegistry.register({
+      taskId: 'T-stop-firstround',
+      pmAssignmentId: 'inst-pm',
+      subAssignmentId: 'inst-sub',
+      sessionId: sessChatId,
+      isFollowupRound: false, // 首轮——非阻塞模型下队长派发后收工即空闲，awaitWake 基线必真
+    });
+    const { runner, spies } = mkRunner();
+    const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
+    setAgentStopHandler((instanceId) => svc.settleChainsOnAgentStop(instanceId));
+
+    await stopAgentRuntime('inst-sub');
+
+    // 落行（D14 必达：不随轮次分流）；队长空闲时 notifyTaskReply 无活跃流可收
+    // ——行是队长知晓止损的唯一载体
+    const rows = listMessagesBySession(sessChatId).filter(
+      (r) => r.taskId === 'T-stop-firstround' && r.body.includes('【dispatch 回执自动送达】'),
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.body).toContain('被用户停止');
+    // §8 结构化标记：cancelled（用户止损 → 状态词取法同一口径）
+    const meta = JSON.parse(rows[0]!.contextJson ?? '{}') as Record<string, unknown>;
+    expect(meta).toMatchObject({ kind: 'receipt', taskId: 'T-stop-firstround', status: 'cancelled' });
+  });
+
   it('停止后 sweepDead 不再翻案：心跳静默 5 分钟也无超时回执（事故回归锁）', async () => {
     vi.useFakeTimers();
     try {
