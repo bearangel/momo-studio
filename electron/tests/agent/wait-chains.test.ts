@@ -53,7 +53,6 @@ import {
   executeWaitChains,
   handleTaskReply,
   handleCycleContextIpc,
-  handleCycleGuardResponseIpc,
   resolveCycleInject,
   applyCycleContext,
   cacheReplayReceipts,
@@ -782,16 +781,6 @@ describe('① wait_chains 非空结果回填（runChatLoop 级特征锁——退
     handleTaskReply({ task_id: ids[1]!, status: 'completed', body: '结果二', tool_calls_used: 1 });
     handleTaskReply({ task_id: ids[2]!, status: 'completed', body: '结果三', tool_calls_used: 4 });
     await vi.advanceTimersByTimeAsync(0);
-    // 周期链集非空 → 回合末守卫真实发火。按真实主进程行为应答 allow（三链
-    // 均已 settle 并消费 ack，无未决链）；直接调生产消费函数
-    // handleCycleGuardResponseIpc——IPC 分发面另由 cycle-lifecycle /
-    // cycle-closing-guard 契约锁覆盖，此处不重复装配
-    handleCycleGuardResponseIpc({
-      type: 'cycle-guard-response',
-      sessionId: sessChatId,
-      cycleNo: 1,
-      decision: 'allow',
-    });
     const loopResult = await loopPromise;
     expect(loopResult).toContain('三链结果已收齐，汇总回复');
 

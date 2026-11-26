@@ -1,7 +1,7 @@
 // electron/tests/agent/cycle-summary.test.ts
 //
 // 对话周期模型 C2 Task 4：汇总卡（数据层）+ 问题包锚点引用 回归锁
-//（spec §6 汇总卡生成 / §8.4 问题包 + T3 评审两加固）。六向覆盖：
+//（spec §6 汇总卡生成 / §8.4 问题包 + T3 评审两加固）。覆盖：
 //   ① 正常闭合 → normal 卡（verdicts 与 lifecycle accept 记录一致）
 //   ② endCycle('user') → user_ended 变体 + 未收口链一律 interrupted（P2 停止
 //      语义改写——旧「未决链升级人工」收口退役；零登记 / 零问题包引用）
@@ -9,8 +9,6 @@
 //   ④ 问题包卡带锚点引用（request_human 周期语境——payload.cycleRef +
 //      contextNote 前缀「周期 #N 收尾」；非周期会话零变化）
 //   ⑤ 幂等（闭合后二次产卡 no-op；endCycle 二次调用 no_open_cycle）
-//   ⑥ T3 评审两加固：非 leader 守卫查询被拒（warn+不响应，周期保持 open）+
-//      守卫响应周期号错位 → 丢弃迟到响应（不 resolve 当前等待者，超时兜底放行）
 //   ⑦ T5 minor 三清理：insertCycleSummary 落库失败返回 {status:'failed'} 诚实
 //      语义（SELECT 挪 try 后整函数 fail-soft）+ getCycleSummary verdicts
 //      outcome 枚举校验（损坏载荷防御）
@@ -21,10 +19,15 @@
 //      interrupted（electron 产 / renderer 读契约的产端半边）+ conclusion
 //      四段计数与 user_ended 文案钉死值
 //
+// 历史注记（Task 7 守卫退役）：原 ⑥「T3 评审两加固」（非 leader 守卫查询被拒
+// / 守卫响应周期号错位）随回合结束守卫一并退役——守卫线协议已删，读侧对历史
+// guard 变体卡的解析保留（renderer cycle-rows）。① 的闭合触发从守卫查询改为
+// 直接 endCycle('natural')（新模型：闭合挂主 agent 空闲边沿，行为锁在
+// cycle-idle-edge.test.ts）。
+//
 // 夹具保真度（momo-test-rules）：真实 SQLite + 真实 repo + 真实 RouterService /
-// 内部事件桥 / routeDispatch / routeTaskReply / routeCycleGuardQuery / endCycle；
-// mock 只落在进程边界（process.send / llm-provider / electron BrowserWindow）与
-// PM runner（结构 mock——cycle-closing-guard.test.ts 同款）。
+// 内部事件桥 / routeDispatch / routeTaskReply / endCycle；mock 只落在进程边界
+//（process.send / electron BrowserWindow）与 PM runner（结构 mock）。
 //
 // 备查（协议裁定，报告在案）：问题包卡的锚点引用落 payloadJson.cycleRef 而
 // 非 human_requests.task_id——task_id 有 tasks(id) 外键（ON DELETE CASCADE，
@@ -36,7 +39,6 @@ import path from 'node:path';
 import os from 'node:os';
 
 // mock electron：stream-relay 的 BrowserWindow 推送在测试环境静默降级
-//（cycle-closing-guard.test.ts 同款）
 vi.mock('electron', () => ({
   BrowserWindow: {
     getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: vi.fn() } }],
@@ -52,11 +54,6 @@ const { pushSessionMessageMock } = vi.hoisted(() => ({
 vi.mock('../../src/main/agent/stream-relay', async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
   pushSessionMessage: pushSessionMessageMock,
-}));
-
-// 必须在 import runtime-entry 之前 mock llm-provider（vi.mock 会被 hoist）
-vi.mock('../../src/main/agent/llm-provider', () => ({
-  createLLMProvider: vi.fn(),
 }));
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
@@ -91,17 +88,12 @@ import {
 } from '../../src/main/agent/cycle-summary';
 import {
   __resetCycleStateForTest,
-  waitForCycleGuardDecision,
-  handleCycleGuardResponseIpc,
-  GUARD_QUERY_TIMEOUT_MS,
 } from '../../src/main/agent/dispatch-wait';
 import { __resetCycleTimersForTest } from '../../src/main/agent/cycle-lifecycle';
-import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
 import { requestHumanFromAgent } from '../../src/main/agent/tools/task-tools';
 import { __clearLaneForTest } from '../../src/main/agent/session-lane';
-import { emitChildIpcMessage } from './child-ipc-sim';
 
-// === 夹具（cycle-closing-guard.test.ts 同款骨架） ===
+// === 夹具 ===
 
 const tmpRoot = path.join(
   os.tmpdir(),
@@ -128,37 +120,19 @@ function seedAgentInstance(instanceId: string): void {
   ).run(instanceId, instanceId, `agent-${instanceId}`);
 }
 
-/** PM 结构 mock runner：下行 IPC 按 AgentRunner 线协议直投本进程监听面 */
-function mkPmRunner(): { runner: AgentRunner; guardRespond: ReturnType<typeof vi.fn> } {
-  const guardRespond = vi.fn();
+/** PM 结构 mock runner（守卫退役后不再有守卫应答面） */
+function mkPmRunner(): { runner: AgentRunner } {
   const runner = {
     executeTask: vi.fn(async (t: TaskConfig): Promise<{ streamSessionId: string }> => ({
       streamSessionId: t.streamSessionId,
     })),
     steer: vi.fn((): boolean => false),
     hasActiveForSession: vi.fn((): boolean => true),
-    notifyTaskReply: vi.fn(async (reply: { taskId: string; status: string; body: string }): Promise<void> => {
-      emitChildIpcMessage({ type: 'task-reply', reply: { ...reply, toolCallsUsed: 0 } });
-    }),
-    notifyCycleContext: vi.fn((sessionId: string, cycleNo: number, taskIds?: string[]) => {
-      emitChildIpcMessage({ type: 'cycle-context', sessionId, cycleNo, ...(taskIds !== undefined ? { taskIds } : {}) });
-    }),
-    notifyCycleClosed: vi.fn((sessionId: string, cycleNo: number) => {
-      emitChildIpcMessage({ type: 'cycle-closed', sessionId, cycleNo });
-    }),
-    notifyCycleGuardResponse: guardRespond.mockImplementation(
-      (sessionId: string, cycleNo: number, decision: string, instruction?: string) => {
-        emitChildIpcMessage({
-          type: 'cycle-guard-response',
-          sessionId,
-          cycleNo,
-          decision,
-          ...(instruction !== undefined ? { instruction } : {}),
-        });
-      },
-    ),
+    notifyTaskReply: vi.fn(async (): Promise<void> => {}),
+    notifyCycleContext: vi.fn(),
+    notifyCycleClosed: vi.fn(),
   } as unknown as AgentRunner;
-  return { runner, guardRespond };
+  return { runner };
 }
 
 /** 组装 RouterService（PM 结构 mock + sub 结构 mock）并挂真实桥 */
@@ -207,17 +181,6 @@ function replyChain(taskId: string, status: string, body: string): void {
     sessionId: sessChatId,
     sender: 'agent-inst-sub1',
     content: { task_id: taskId, status, body, reply_to: 'inst-pm' },
-  });
-}
-
-/** 经真实内部事件桥发守卫查询（sender 可指定——⑥ 非 leader 用例换 sub 身份） */
-function guardQuery(taskIds: string[], sender = 'agent-inst-pm'): void {
-  handleChildMessage({
-    type: INTERNAL_EVENT_MSG,
-    eventType: 'io.momo-studio.cycle-guard-query',
-    sessionId: sessChatId,
-    sender,
-    content: { session_id: sessChatId, cycle_no: 1, task_ids: taskIds },
   });
 }
 
@@ -305,8 +268,7 @@ afterEach(() => {
 
 describe('①②③⑤ 汇总卡（数据层）', () => {
   it('① 正常闭合 → normal 卡：verdicts 与 lifecycle accept 记录一致', async () => {
-    const pm = mkPmRunner();
-    mkSvc(pm);
+    const svc = mkSvc(mkPmRunner());
     seedChain('T-n-a', 'ss-n-a');
     seedChain('T-n-b', 'ss-n-b');
     await settleUntil(() => dispatchRegistry.get('T-n-a')?.status === 'in_flight', '链注册');
@@ -320,10 +282,8 @@ describe('①②③⑤ 汇总卡（数据层）', () => {
     expect(getTask('T-n-a')?.status).toBe('completed');
     expect(getTask('T-n-b')?.status).toBe('completed');
 
-    // 守卫查询：全部已表态 → natural 闭合 + 产卡
-    guardQuery(['T-n-a', 'T-n-b']);
-    await settleUntil(() => pm.guardRespond.mock.calls.length >= 1, '裁决到达');
-    expect((pm.guardRespond.mock.calls[0] as unknown[])[2]).toBe('allow');
+    // 直接闭合（守卫退役：闭合挂主 agent 空闲边沿，行为锁在 cycle-idle-edge）
+    expect(svc.endCycle(sessChatId, 'natural').status).toBe('closed');
     expect(hasOpenCycle(sessChatId).open).toBe(false);
 
     // normal 卡：verdicts 与 accept 记录一致（taskId + outcome 逐链对账）
@@ -494,102 +454,6 @@ describe('④ 问题包卡带锚点引用', () => {
     const payload = JSON.parse(row.payloadJson ?? '{}') as Record<string, unknown>;
     expect(payload['cycleRef']).toBeUndefined();
     expect(payload['contextNote']).toBe('备注');
-  });
-});
-
-// ══════════════════════════════════════════════════════════════════════════
-// ⑥ T3 评审两加固回归
-// ══════════════════════════════════════════════════════════════════════════
-
-describe('⑥ 两加固回归', () => {
-  it('⑥a 非 leader 查询被拒：warn + 不响应（零 notifyCycleGuardResponse），周期保持 open', async () => {
-    const pm = mkPmRunner();
-    mkSvc(pm);
-    seedChain('T-nl', 'ss-nl');
-    await settleUntil(() => dispatchRegistry.get('T-nl')?.status === 'in_flight', '链注册');
-
-    // 成员（非 leader）以自身身份发守卫查询——sender 反查通过但非会话 leader
-    guardQuery(['T-nl'], 'agent-inst-sub1');
-    await vi.advanceTimersByTimeAsync(50);
-
-    // 不响应：守卫裁决面零调用；周期保持 open；未产卡
-    expect(pm.guardRespond).not.toHaveBeenCalled();
-    expect(hasOpenCycle(sessChatId).open).toBe(true);
-    expect(cycleSummaryRowCount()).toBe(0);
-
-    // 对照：leader 身份同查询 → 正常裁决（intercept，链未决）
-    guardQuery(['T-nl']);
-    await settleUntil(() => pm.guardRespond.mock.calls.length >= 1, 'leader 裁决到达');
-    expect((pm.guardRespond.mock.calls[0] as unknown[])[2]).toBe('intercept');
-  });
-
-  it('⑥b 守卫响应周期号错位 → 丢弃迟到响应：不 resolve 当前等待者，5s 超时兜底放行', async () => {
-    // 不挂 RouterService（桥上无路由——查询事件被安全丢弃），单锁子进程等待面
-    const config = {
-      agentAssignmentId: 'inst-pm',
-      agentUserId: 'agent-inst-pm',
-      systemPrompt: 'x',
-      modelName: 'm',
-      llmApiKey: 'k',
-      workspaceDir: '/tmp',
-      workspaceId: 'ws',
-      role: 'main',
-      isLeader: true,
-      subAgents: [],
-      skills: [],
-      mcpNames: [],
-      allowedTools: [],
-      deniedTools: [],
-      devMode: false,
-      maxToolCalls: -1,
-      contextWindow: 0,
-      outputTokens: 0,
-    } as RuntimeConfig;
-
-    let resolved: { decision: string; degraded?: boolean } | undefined;
-    const wait = waitForCycleGuardDecision(sessChatId, { cycleNo: 2, taskIds: [] }, config);
-    void wait.then((d) => {
-      resolved = { decision: d.decision, ...(d.degraded ? { degraded: d.degraded } : {}) };
-    });
-    await vi.advanceTimersByTimeAsync(20);
-
-    // 迟到的旧周期（cycleNo=1）intercept 响应——必须被丢弃：等待者仍挂起
-    handleCycleGuardResponseIpc({
-      type: 'cycle-guard-response',
-      sessionId: sessChatId,
-      cycleNo: 1,
-      decision: 'intercept',
-      instruction: '旧周期迟到指令',
-    });
-    await vi.advanceTimersByTimeAsync(100);
-    expect(resolved).toBeUndefined();
-
-    // 匹配周期号（cycleNo=2）的响应正常 resolve（不因加固误伤）
-    handleCycleGuardResponseIpc({
-      type: 'cycle-guard-response',
-      sessionId: sessChatId,
-      cycleNo: 2,
-      decision: 'intercept',
-      instruction: '当前周期指令',
-    });
-    await settleUntil(() => resolved !== undefined, '匹配响应 resolve');
-    expect(resolved).toEqual({ decision: 'intercept' });
-
-    // 再造一个等待者：只有错位响应到达 → 5s 超时 fail-open 放行
-    let timedOut: { decision: string; degraded?: boolean } | undefined;
-    const wait2 = waitForCycleGuardDecision(sessChatId, { cycleNo: 3, taskIds: [] }, config);
-    void wait2.then((d) => {
-      timedOut = { decision: d.decision, ...(d.degraded ? { degraded: d.degraded } : {}) };
-    });
-    await vi.advanceTimersByTimeAsync(20);
-    handleCycleGuardResponseIpc({
-      type: 'cycle-guard-response',
-      sessionId: sessChatId,
-      cycleNo: 2,
-      decision: 'intercept',
-    });
-    await vi.advanceTimersByTimeAsync(GUARD_QUERY_TIMEOUT_MS + 100);
-    expect(timedOut).toEqual({ decision: 'allow', degraded: true });
   });
 });
 

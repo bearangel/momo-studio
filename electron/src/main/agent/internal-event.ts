@@ -11,7 +11,6 @@ import {
   ABORT_DISPATCH_EVENT_TYPE,
   TASK_REPLY_ACK_EVENT_TYPE,
   RECEIPT_READ_EVENT_TYPE,
-  CYCLE_GUARD_QUERY_EVENT_TYPE,
 } from './dispatch';
 
 export const INTERNAL_EVENT_MSG = 'momo-internal-event';
@@ -65,8 +64,4 @@ export function sendReceiptReadEvent(
   content: { task_id: string; round: number },
 ): void {
   sendInternalEvent({ eventType: RECEIPT_READ_EVENT_TYPE, sessionId, sender: from, content });
-}
-/** C2 Task 3：回合结束守卫查询（队长子进程 → 主进程，同步等待 cycle-guard-response） */
-export function sendCycleGuardQueryEvent(sessionId: string, from: string, content: Record<string, unknown>): void {
-  sendInternalEvent({ eventType: CYCLE_GUARD_QUERY_EVENT_TYPE, sessionId, sender: from, content });
 }

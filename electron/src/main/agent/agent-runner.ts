@@ -1320,27 +1320,6 @@ export class AgentRunner {
   }
 
   /**
-   * 回合结束守卫响应（C2 Task 3，spec §6）：守卫查询的同步应答——
-   * {type:'cycle-guard-response', sessionId, cycleNo, decision, instruction?}。
-   * 照 notifyCycleContext 形态（5 行同构）：转发给全部活跃子进程，子进程按
-   * (sessionId, cycleNo) 精确匹配守卫等待者，不命中仅忽略。
-   */
-  notifyCycleGuardResponse(
-    sessionId: string,
-    cycleNo: number,
-    decision: 'allow' | 'intercept' | 'escalated',
-    instruction?: string,
-  ): void {
-    for (const active of this.activeTasks.values()) {
-      this.safeSend(
-        active.runtime.child,
-        { type: 'cycle-guard-response', sessionId, cycleNo, decision, ...(instruction !== undefined ? { instruction } : {}) },
-        'cycle-guard-response',
-      );
-    }
-  }
-
-  /**
    * 父→子发信护栏（2026-10-14 EPIPE 主进程崩溃修复）：中断级联/自然退出杀死
    * 子进程后，在途 task_reply / 广播 / abort 仍会路由到该 runner——child.send
    * 对已关闭的 IPC 通道同步抛 EPIPE，抛穿 IPC message handler（internal-event-

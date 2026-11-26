@@ -47,7 +47,6 @@ import {
   executeDispatch,
   handleTaskReply,
   handleCycleContextIpc,
-  handleCycleGuardResponseIpc,
   resolveCycleInject,
   waitForTaskReply,
   __pendingWaitCountForTest,
@@ -261,15 +260,6 @@ function chatStreamMessages(): Array<Array<{ role: string; toolCallId?: string; 
   );
 }
 
-/** 轮询等待回合末守卫查询发出（守卫等待者就位后再应答——过早应答会被丢弃） */
-async function waitGuardQuery(): Promise<void> {
-  for (let i = 0; i < 20; i++) {
-    if (sentEvents.some((e) => e.eventType === 'io.momo-studio.cycle-guard-query')) return;
-    await vi.advanceTimersByTimeAsync(0);
-  }
-  throw new Error('守卫查询未发出（回合未到达终局守卫）');
-}
-
 describe('①②④ 等待批注入 / 非挂起退化（runChatLoop 级·wait_chains 载体）', () => {
   // 载体迁移说明（2026-11-26 派发不等待 §6.2）：本组原本以「executeDispatch 挂起
   // 等待」为可被注入打断的等待——派发即返回后该载体退役（工具结果恒为确认文案，
@@ -346,10 +336,6 @@ describe('①②④ 等待批注入 / 非挂起退化（runChatLoop 级·wait_ch
     });
 
     await vi.advanceTimersByTimeAsync(0);
-    // 回合末守卫（周期链集非空）→ 按真实主进程行为应答 allow（注入中断的两链
-    // 由主进程注册表兜底，不在本用例断言面）
-    await waitGuardQuery();
-    handleCycleGuardResponseIpc({ type: 'cycle-guard-response', sessionId: sessChatId, cycleNo: 1, decision: 'allow' });
     const loopResult = await loopPromise;
 
     // 决策轮上下文：注入合成行在（drain 既有机器）
@@ -423,8 +409,6 @@ describe('①②④ 等待批注入 / 非挂起退化（runChatLoop 级·wait_ch
     });
 
     await vi.advanceTimersByTimeAsync(0);
-    await waitGuardQuery();
-    handleCycleGuardResponseIpc({ type: 'cycle-guard-response', sessionId: sessChatId, cycleNo: 1, decision: 'allow' });
     const loopResult = await loopPromise;
     const round2 = chatStreamMessages()[1]!;
     // 同路径：裁决材料经 [用户中途补充] 进入决策轮上下文
@@ -493,8 +477,6 @@ describe('①②④ 等待批注入 / 非挂起退化（runChatLoop 级·wait_ch
     expect(__pendingWaitCountForTest()).toBe(1);
     handleTaskReply({ task_id: taskId, status: 'completed', body: '结果A' });
 
-    await waitGuardQuery();
-    handleCycleGuardResponseIpc({ type: 'cycle-guard-response', sessionId: sessChatId, cycleNo: 1, decision: 'allow' });
     const loopResult = await loopPromise;
     const round2 = chatStreamMessages()[1]!;
     expect(
@@ -965,7 +947,7 @@ describe('③⑤ 用户输入注入合批与回落（RouterService 级）', () =
   });
 
   // ════════════════════════════════════════════════════════════════════════
-  // 终审 I-1：natural/guard 闭合丢弃防抖窗口内用户消息——闭合清队列改回流。
+  // 终审 I-1：natural 闭合丢弃防抖窗口内用户消息——闭合清队列改回流。
   // 队长终文/闭合恰是用户追问高发时刻，旧实现 clearPendingCycleInject 只删
   // 队列不回流 → 入队后 ≤8s 内周期闭合的消息永不被处理
   // ════════════════════════════════════════════════════════════════════════

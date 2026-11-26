@@ -3,11 +3,11 @@
 // 对话周期模型 C1 Task 5：周期中止与硬超时（spec §5.4）。
 //
 // 职责三件：
-//   1. endCycle(sessionId, reason)——周期闭合的唯一执行体（C2 回合守卫交付前，
-//      全部闭合路径〔用户停止 / 硬超时〕都经此）：
+//   1. endCycle(sessionId, reason)——周期闭合的唯一执行体（闭合路径〔用户停止 /
+//      硬超时 / Task 7 起的空闲边沿 natural〕都经此）：
 //      a. 幂等门（hasOpenCycle）——closed 后二次调用 no-op
 //      b0. 未决链收口登记（仅 timeout——P2 停止切片改写：user = 停止不登记，
-//          未收口链 verdict 一律 interrupted；natural/guard 由守卫前置判定/登记）
+//          未收口链 verdict 一律 interrupted；natural 由空闲边沿闭合前置判定）
 //      b. abort 周期内全部在途链（复用 routeAbortDispatch 族三件套：registry
 //         cancel + 账本投影 + 按 subStreamSessionId 广播 abortStream）
 //      c. 队长 steer 注入 cycle_ended 标记（仅 timeout——P2 起停止不注入聚合
@@ -35,7 +35,7 @@ import { hasOpenCycle, cycleTaskIds, updateCycleAnchorStatus } from './cycle-sta
 import { dispatchRegistry } from './dispatch-registry';
 import { ledgerCancelDispatch } from './dispatch-task-ledger';
 import { getLane } from './session-lane';
-import { resetGuardCountersForSession, listUndecidedCycleChains, registerCycleEscalations, registerCycleEscalation, listCycleEscalations } from './cycle-guard';
+import { listUndecidedCycleChains, registerCycleEscalations, registerCycleEscalation, listCycleEscalations } from './cycle-guard';
 import { insertCycleSummary, buildCycleVerdicts, type CycleSummaryVariant } from './cycle-summary';
 
 /** endCycle 依赖注入：runner 面 + lane-status 推送钩子（RouterService 装配） */
@@ -157,38 +157,35 @@ const CLOSE_ESCALATION_NOTE: Record<'timeout', string> = {
   timeout: '周期硬超时未表态，升级人工',
 };
 
-/** 闭合 reason → 汇总卡变体（guard 闭合由守卫路径前置登记，natural 无未决） */
+/** 闭合 reason → 汇总卡变体（natural 无未决；guard 变体已随守卫退役——读侧
+ * 对历史 guard 卡的解析保留在 cycle-summary / renderer） */
 const SUMMARY_VARIANT_BY_REASON: Record<CycleEndReason, CycleSummaryVariant> = {
   natural: 'normal',
   user: 'user_ended',
   timeout: 'timeout',
-  guard: 'guard',
 };
 
 /**
- * 周期闭合 reason（C2 Task 3 扩展为四值；P2 停止切片改写 user 语义）：
+ * 周期闭合 reason（C2 Task 3 曾为四值；Task 7 守卫退役收敛为三值）：
  *   - user：**停止**（P2 §8，2026-11-25）：不注入聚合 steer（c 步跳过）、不登记
  *     问题包（b0 跳过）、未收口链 verdict 一律 interrupted（e 步传 userStop）。
  *     停止是急停不是收尾——不要求队长以部分结果聚合，在途流由 stopAll 的
  *     abort 层直接中断（Task 3 接线；本 reason 的生产入口收敛为 stopAll 步骤 ⑤）
  *   - timeout：C1 既有中止路径（steer 注入 cycle_ended 部分结果语境聚合 +
  *     未决链升级人工兜底——硬超时无人在场，b0 登记是唯一兜底）
- *   - natural：回合结束守卫通过（全部链已表态）——聚合轮自然闭合主路径
- *   - guard：守卫连续拦截 3 次的升级闭合（未决链全部登记问题包 escalated）
- * natural / guard 的闭合点在守卫响应往返内（队长回合同步等待裁决），不再
- * steer 注入 cycle_ended——回合按守卫裁决正常收尾，注入只会成为死上下文噪音。
+ *   - natural：主 agent 正常收尾的空闲边沿闭合（全部链已表态）——设计
+ *     2026-11-26 §6.6 主路径。原 guard（守卫升级闭合）已随回合结束守卫退役。
  */
-export type CycleEndReason = 'user' | 'timeout' | 'natural' | 'guard';
+export type CycleEndReason = 'user' | 'timeout' | 'natural';
 
 /**
  * 周期闭合执行体。执行序：
  *   幂等门 → 看门狗取消 → 未决链收口登记（b0——仅 timeout：硬超时无人在场，
- *   未决链升级人工是唯一兜底；user = 停止不登记〔P2〕，natural〔守卫刚判无
- *   未决〕/ guard〔升级闭合已前置登记〕无需复扫）→ 在途链收口（族三件套）→
- *   队长 steer 注入（仅 timeout——user 停止不注入 / natural / guard 的闭合点
- *   在守卫响应往返内，见 CycleEndReason）→ cycle-closed 广播 → 汇总卡（闭合
- *   即产卡，锚点 closed 前；user 停止时 verdicts 走 userStop 判定序——未收口
- *   链一律 interrupted）→ 锚点 closed → 守卫计数重置
+ *   未决链升级人工是唯一兜底；user = 停止不登记〔P2〕，natural〔空闲边沿闭合
+ *   前置判定无未决〕无需复扫）→ 在途链收口（族三件套）→
+ *   队长 steer 注入（仅 timeout——user 停止不注入 / natural 无未决无需聚合）→
+ *   cycle-closed 广播 → 汇总卡（闭合即产卡，锚点 closed 前；user 停止时
+ *   verdicts 走 userStop 判定序——未收口链一律 interrupted）→ 锚点 closed
  *
  * 各步 fail-soft（族语义）：链收口 / 注入 / 通知 / 产卡失败只 warn——锚点闭合是
  * 周期终态的权威信号，闭合后残留的在途等待由既有兜底机器收敛（心跳死亡
@@ -210,8 +207,8 @@ export function endCycle(
   // b0. 未决链收口登记：仅 timeout。硬超时无人在场（看门狗直火 endCycle），
   //     未决链升级人工是唯一兜底（登记即周期视角合法终态，汇总卡 verdicts
   //     据此渲染 escalated）。user = 停止：不登记——停止不升级，未收口链由
-  //     e 步 userStop 判定序落 interrupted（P2-R2）；natural（守卫刚判无未决）/
-  //     guard（升级闭合已前置登记）无需复扫。timeout 路径必须在下方 abort
+  //     e 步 userStop 判定序落 interrupted（P2-R2）；natural（空闲边沿闭合
+  //     前置判定无未决）无需复扫。timeout 路径必须在下方 abort
   //     循环**之前**：listUndecidedCycleChains 以 registry in_flight 判未决，
   //     abort 翻 cancelled 后在途链会漏判。
   if (reason === 'timeout') {
@@ -250,12 +247,12 @@ export function endCycle(
 
   // c. 注入 cycle_ended 标记——仅 timeout（P2 停止切片：user = 停止不注入——
   //    停止是急停不是收尾，不要求队长聚合部分结果；停止时在途流由 stopAll
-  //    的 abort 层直接中断，见 CycleEndReason 注释）。T3 注入通道真实形状
+  //    的 abort 层直接中断，见 CycleEndReason 注释；natural 空闲边沿闭合时
+  //    队长回合已结束，无可注入目标）。T3 注入通道真实形状
   //    （injectKind='user_note' + 第 5 载荷字段 cycleEnded）：子进程挂起批
   //    race resolve 为 {"status":"cycle_ended","reason"}，回合进入聚合（部分
-  //    结果语境）。natural / guard 闭合不注入（CycleEndReason 注释）。队长流
-  //    不可注入（无车道 / 流已关 / runner 不活跃）时无需中断——挂起等待随链
-  //    cancel 由兜底机器收敛，记 info 即可。
+  //    结果语境）。队长流不可注入（无车道 / 流已关 / runner 不活跃）时无需
+  //    中断——挂起等待随链 cancel 由兜底机器收敛，记 info 即可。
   if (reason === 'timeout') {
     const note = CYCLE_END_NOTE.timeout;
     const lane = getLane(sessionId);
@@ -285,13 +282,12 @@ export function endCycle(
 
   // e. 闭合即产卡（汇总卡是闭合的组成部——必须在锚点 closed 前产出；幂等：
   //    同周期已有 summary 行 no-op）+ 锚点闭合（周期终态权威信号；
-  //    updateCycleAnchorStatus 幂等）+ 守卫计数重置（closed 后下一次开启从
-  //    0 计——spec §6.3 计数器口径）。user 停止时 verdicts 走 userStop 判定序
+  //    updateCycleAnchorStatus 幂等）。user 停止时 verdicts 走 userStop 判定序
   //    （P2-R2：未收口链一律 interrupted——停止不升级）；其余 reason 默认判定序
   const verdicts = buildCycleVerdicts(sessionId, cycleNo, { userStop: reason === 'user' });
   // 兜底桶同步登记（终审 I-2，§6.4 绑定分叉）：verdicts 落 escalated 兜底桶
-  // （过渡态残链——如重启对账后无 registry 条目的 in_progress 链：守卫按已
-  // 表态放行、b0 也不判未决）而未入 escalationRegistry 的链，产卡前补登
+  // （过渡态残链——如重启对账后无 registry 条目的 in_progress 链：闭合判定
+  // 按已表态放行、b0 也不判未决）而未入 escalationRegistry 的链，产卡前补登
   // source='close'——否则汇总卡有 escalated verdict 却无 questionBundleRef/
   // 问题卡对账键（登记面与裁决面单点对齐）
   const registeredEscalations = new Set(
@@ -304,7 +300,6 @@ export function endCycle(
   }
   insertCycleSummary(sessionId, cycleNo, verdicts, SUMMARY_VARIANT_BY_REASON[reason]);
   updateCycleAnchorStatus(sessionId, cycleNo, 'closed');
-  resetGuardCountersForSession(sessionId);
   logger.info('周期已闭合', { sessionId, cycleNo, reason, abortedChains: abortedChains.length });
   return { status: 'closed', cycleNo, abortedChains };
 }

@@ -55,7 +55,6 @@ import {
   getCachedReceipt,
   sessionCycleCtx,
   cycleGuardScope,
-  handleCycleGuardResponseIpc,
   executeWaitChains,
   markLocalInFlight,
   __localInFlightForTest,
@@ -609,25 +608,8 @@ describe('runTaskChatLoop 接线锁（首次 LLM 请求前应用周期语境）'
     vi.useFakeTimers();
     vi.mocked(createLLMProvider).mockReset();
     __setMemoryProviderForTest(stubMemoryProvider);
-    // process.send 拦截：内部事件照收 + 守卫查询自动应答 allow——模拟真实主
-    // 进程 routeCycleGuardQuery 裁决回路（agent-threads 项目 env 哨兵
-    // MOMO_RUNTIME_CHILD=1 使守卫真实发火：注册 waiter + 5s 计时器；fake
-    // timers 下无人应答即永挂。与 wait-chains.test.ts ①的共同点仅在「按真实
-    // 主进程行为答 allow」——那边是测试体在受控时点手动应答，此处是拦截器
-    // 看到守卫查询即自动应答，无时序依赖）
-    process.send = ((msg: unknown): boolean => {
-      const m = msg as { type?: string; eventType?: string };
-      if (m?.type === 'momo-internal-event' && m.eventType === 'io.momo-studio.cycle-guard-query') {
-        const content = (msg as { content?: { session_id?: unknown; cycle_no?: unknown } }).content;
-        handleCycleGuardResponseIpc({
-          type: 'cycle-guard-response',
-          sessionId: typeof content?.session_id === 'string' ? content.session_id : '',
-          cycleNo: typeof content?.cycle_no === 'number' ? content.cycle_no : 0,
-          decision: 'allow',
-        });
-      }
-      return true;
-    }) as NonNullable<typeof process.send>;
+    // process.send 拦截：内部事件照收（回合末守卫查询已随守卫退役——无需应答）
+    process.send = ((): boolean => true) as NonNullable<typeof process.send>;
   });
   afterEach(() => {
     vi.useRealTimers();
@@ -667,8 +649,8 @@ describe('runTaskChatLoop 接线锁（首次 LLM 请求前应用周期语境）'
       makeRunConfig(),
       makeRunContext(),
     );
-    // 冲刷真实 IO 轮次（ensureSandboxProbed 的 spawn 探测）；守卫查询由
-    // process.send 拦截器自动应答 allow——无需手动应答
+    // 冲刷真实 IO 轮次（ensureSandboxProbed 的 spawn 探测）——回合直接收尾，
+    // 无守卫查询（守卫已退役）
     await vi.advanceTimersByTimeAsync(500);
     await loopPromise;
 

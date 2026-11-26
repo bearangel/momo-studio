@@ -45,7 +45,6 @@ import { insertMessage } from '../../src/main/storage/messages/repo';
 import {
   executeDispatch,
   handleCycleContextIpc,
-  handleCycleGuardResponseIpc,
   __localInFlightForTest,
   __pendingWaitCountForTest,
   __resetCycleStateForTest,
@@ -136,7 +135,7 @@ function installSendInterceptor(onMessage?: (msg: unknown) => void): void {
   }) as NonNullable<typeof process.send>;
 }
 
-/** 已发出的内部事件（dispatch / receipt_read / cycle-guard-query 等） */
+/** 已发出的内部事件（dispatch / receipt_read 等） */
 function internalEvents(): InternalEventMsg[] {
   return sentEvents;
 }
@@ -297,15 +296,6 @@ function runLoop(
   );
 }
 
-/** 轮询等待回合末守卫查询发出（守卫等待者就位后再应答——过早应答会被丢弃） */
-async function waitGuardQuery(): Promise<void> {
-  for (let i = 0; i < 20; i++) {
-    if (sentEvents.some((e) => e.eventType === 'io.momo-studio.cycle-guard-query')) return;
-    await vi.advanceTimersByTimeAsync(0);
-  }
-  throw new Error('守卫查询未发出（回合未到达终局守卫）');
-}
-
 describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫起回合', () => {
   beforeEach(() => {
     fs.mkdirSync(tmpRoot, { recursive: true });
@@ -445,9 +435,6 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     // 注入 needs_input 回执：先唤醒挂起等待批（injected 标记），再入队
     emitReceiptSteer('ss-pm-rc4', taskId, 'needs_input', '裁决材料');
     await vi.advanceTimersByTimeAsync(0);
-    // 回合末守卫：周期链集非空 → 查询挂起 → 按真实主进程行为应答 allow
-    await waitGuardQuery();
-    handleCycleGuardResponseIpc({ type: 'cycle-guard-response', sessionId: sessChatId, cycleNo: 1, decision: 'allow' });
     const final = await loopPromise;
     expect(final).toContain('已把裁决材料并入本轮');
 
@@ -657,9 +644,6 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     // 否则挂到无超时的周期语境里永不返回（AL-R15 裁定的悬挂面）
     emitReceiptSteer('ss-pm-rc11', taskId, 'completed', '结果A');
     await vi.advanceTimersByTimeAsync(0);
-    // 回合末守卫应答 allow（周期链集非空）
-    await waitGuardQuery();
-    handleCycleGuardResponseIpc({ type: 'cycle-guard-response', sessionId: sessChatId, cycleNo: 1, decision: 'allow' });
     const final = await loopPromise;
     expect(final).toContain('结果已在手，继续推进');
 
@@ -774,9 +758,6 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     // round-2 的再次 wait_chains 命中缓存立即返回——不再注册等待
     await vi.advanceTimersByTimeAsync(0);
     expect(__pendingWaitCountForTest()).toBe(0);
-    // 回合末守卫应答 allow（周期链集非空）
-    await waitGuardQuery();
-    handleCycleGuardResponseIpc({ type: 'cycle-guard-response', sessionId: sessChatId, cycleNo: 1, decision: 'allow' });
     const final = await loopPromise;
     expect(final).toContain('结果在手，收尾');
 

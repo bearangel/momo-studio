@@ -96,7 +96,6 @@ import { __clearLaneForTest } from '../../src/main/agent/session-lane';
 import {
   isChainEscalated,
   listCycleEscalations,
-  guardInterceptCount,
   __resetCycleGuardForTest,
 } from '../../src/main/agent/cycle-guard';
 import { __resetCycleTimersForTest } from '../../src/main/agent/cycle-lifecycle';
@@ -760,7 +759,6 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     // 恢复 stage 超时语境）
     expect(dispatchWaitMod.sessionCycleCtx(sessId)).toBeUndefined();
     // 守卫计数随闭合重置（spec §6.3 计数器口径）
-    expect(guardInterceptCount(sessId, 1)).toBe(0);
 
     // 零独立唤醒：PM 侧 task-config 恰 1 条（首回合）；三子各恰 1 条（链回合）
     const pmTaskConfigs = rigs.pmRigs.flatMap((r) => sentTaskConfigs(r.sent));
@@ -998,9 +996,8 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     expect(summary.conclusion).toContain('升级闭合');
     expect(summary.questionBundleRef).toBe(anchorRowId());
 
-    // 锚点 closed + 守卫计数重置
+    // 锚点 closed
     expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'closed' });
-    expect(guardInterceptCount(sessId, 1)).toBe(0);
   });
 
   it('⑤ 队长代问：request_human(relatedTaskId) 后守卫放行 → natural 闭合 → 该链 verdict escalated + questionBundleRef', async () => {
@@ -1085,9 +1082,8 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     const escalation = listCycleEscalations(sessId, 1).find((e) => e.taskId === chainId);
     expect(escalation).toMatchObject({ source: 'leader', cycleNo: 1 });
 
-    // 周期自然闭合（natural——守卫通过而非升级闭合）：锚点 closed + 计数重置
+    // 周期自然闭合（natural）：锚点 closed
     expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'closed' });
-    expect(guardInterceptCount(sessId, 1)).toBe(0);
 
     // 汇总卡：normal 变体 + 该链 verdict escalated（队长登记的问题包）+
     // questionBundleRef 指锚点（问题卡对账键）

@@ -51,7 +51,6 @@ import {
   buildDispatchMessage,
   buildAbortDispatchMessage,
   parseTaskReply,
-  type CycleGuardResponseDecision,
 } from './dispatch';
 import type { CycleReplayReceipt } from './dispatch';
 import type { DispatchContent } from './dispatch';
@@ -59,8 +58,6 @@ import {
   sendDispatchEvent,
   sendAbortDispatchEvent,
   sendTaskReplyAckEvent,
-  sendCycleGuardQueryEvent,
-  hasChildIpcChannel,
 } from './internal-event';
 import type { RuntimeConfig } from './runtime-config';
 import type { SubAgentRef } from './builtin-tools';
@@ -366,7 +363,7 @@ interface CycleSessionEntry {
  * 周期语境会话表：主进程锚点通知（routeDispatch 落锚点后经 cycle-context IPC
  * 下发）维护。后续该会话的 executeDispatch 注册即携带 cycleCtx（stage 超时
  * 不武装）；C2 Task 3 起链集快照随通知携带（锚点建立=[新链] / 追加=全量
- * 快照幂等替换），回合结束守卫的本地门控与查询载荷据此（主进程以锚点为
+ * 快照幂等替换），wait_chains 的准入判定据此（主进程以锚点为
  * 权威，快照用于双源对账）。进程级生命周期与 pendingReplies 一致（runtime
  * 子进程退出即失效，周期闭合清理由 endCycle 交付）。
  */
@@ -402,9 +399,9 @@ export function sessionCycleCtx(sessionId: string | undefined): { cycleNo: numbe
 }
 
 /**
- * 守卫门控面（C2 Task 3）：会话周期语境 + 链集快照。runChatLoop 回合末守卫
- * 的本地门控（链集非空才查询——空集 = 通知丢失的降级态，守卫 fail-open
- * 不触发）与查询载荷（task_ids 字段）。
+ * 周期链集快照（cycleGuardScope，wait_chains 准入消费）：会话周期语境 + 链集
+ * 快照。历史注记（Task 7）：回合结束守卫退役后本函数不再服务守卫门控与查询
+ * 载荷，仅保留 wait_chains 的准入判定（集内链才可注册等待）。
  */
 export function cycleGuardScope(sessionId: string): { cycleNo: number; taskIds: string[] } | undefined {
   const entry = cycleSessions.get(sessionId);
@@ -452,7 +449,7 @@ export function handleCycleContextIpc(msg: unknown): void {
  * C1 Task 3 起一并清空 pendingReplies（注入解析的等待账本——残留跨用例会污染
  * 后续注入快照；清前逐条 clearTimeout，防 fake/real 切换后孤儿计时器触发 reject）。
  * C2 Task 1 起一并清空 wait_chains 支持状态（中断链册 + 缓存回执表）；
- * C2 Task 3 起一并清空守卫等待者（同批 clearTimeout） */
+ * 守卫等待者已随回合结束守卫退役（Task 7）一并移除 */
 export function __resetCycleStateForTest(): void {
   cycleSessions.clear();
   for (const pending of pendingReplies.values()) {
@@ -463,8 +460,6 @@ export function __resetCycleStateForTest(): void {
   interruptedChains.clear();
   chainReceipts.clear();
   localInFlightChains.clear();
-  for (const waiter of guardWaiters.values()) clearTimeout(waiter.timer);
-  guardWaiters.clear();
 }
 
 // === C1 Task 3：cycle-inject 注入解析（spec §5.3，裁定 1「注入=可中断等待」） ===
@@ -585,113 +580,6 @@ export function handleCycleClosedIpc(msg: unknown): void {
     return;
   }
   applyCycleClosed(m.sessionId, m.cycleNo);
-}
-
-// === C2 Task 3：回合结束守卫——子进程同步等待面（waitForTaskReply 同款范式） ===
-
-/** 守卫裁决结果：decision 三值 + intercept 附续跑指令（立即进回合上下文，不排队） */
-export interface CycleGuardDecision {
-  decision: CycleGuardResponseDecision;
-  instruction?: string;
-  /** 非 query 通道得出的放行（发送通道缺失 / 响应超时 / 陈旧周期响应）——日志可辨 */
-  degraded?: boolean;
-}
-
-/** 守卫响应超时（主进程不可达 / 判定故障）：fail-open 放行——守卫是收尾增强，不楔死回合 */
-export const GUARD_QUERY_TIMEOUT_MS = 5_000;
-
-interface GuardWaiter {
-  cycleNo: number;
-  resolve: (decision: CycleGuardDecision) => void;
-  timer: NodeJS.Timeout;
-}
-
-/** 守卫等待者：sessionId 单飞（一会话至多一个进行中回合终局查询） */
-const guardWaiters = new Map<string, GuardWaiter>();
-
-/**
- * 发送守卫查询并同步等待裁决（runChatLoop 回合末 / runTaskChatLoop 错误路径
- * 消费）。协议：cycle-guard-query 内部事件（载荷 = 周期语境快照）→ 主进程
- * routeCycleGuardQuery 判定 → AgentRunner.notifyCycleGuardResponse → 本模块
- * handleCycleGuardResponseIpc resolve。等待纪律：
- *   - 通道缺失（宿主进程非 runtime 子进程）→ 立即 allow 降级（零行为变化）
- *   - 5s 超时 → allow 降级（主进程故障不楔死回合——fail-open）
- *   - 响应 cycleNo 与查询错位（周期已翻新的迟到响应）→ 丢弃不消费，等待者
- *     继续等本周期响应（handleCycleGuardResponseIpc 加固②）
- */
-export function waitForCycleGuardDecision(
-  sessionId: string,
-  scope: { cycleNo: number; taskIds: string[] },
-  config: RuntimeConfig,
-): Promise<CycleGuardDecision> {
-  if (!hasChildIpcChannel()) {
-    return Promise.resolve({ decision: 'allow', degraded: true });
-  }
-  const prev = guardWaiters.get(sessionId);
-  if (prev) {
-    // 上一查询未收口（理论竞态）：清掉旧等待按 allow 降级，本查询接管
-    clearTimeout(prev.timer);
-    guardWaiters.delete(sessionId);
-    prev.resolve({ decision: 'allow', degraded: true });
-  }
-  return new Promise<CycleGuardDecision>((resolve) => {
-    const timer = setTimeout(() => {
-      const w = guardWaiters.get(sessionId);
-      if (w) guardWaiters.delete(sessionId);
-      resolve({ decision: 'allow', degraded: true });
-    }, GUARD_QUERY_TIMEOUT_MS);
-    timer.unref?.();
-    guardWaiters.set(sessionId, { cycleNo: scope.cycleNo, resolve, timer });
-    sendCycleGuardQueryEvent(sessionId, config.agentUserId, {
-      session_id: sessionId,
-      cycle_no: scope.cycleNo,
-      task_ids: scope.taskIds,
-    });
-  });
-}
-
-/**
- * 消费主进程下发的 cycle-guard-response IPC 消息（AgentRunner.
- * notifyCycleGuardResponse → child.send）：形状校验后 resolve 匹配的守卫
- * 等待者（sessionId 命中 + cycleNo 一致）。非法载荷静默忽略（等待者由超时
- * 兜底）。周期号错位（周期翻新后的迟到响应）→ **丢弃且不 resolve 当前
- * 等待者**（T3 评审加固②）：当前等待者仍在等自己周期的裁决，误 resolve
- * 会让新周期的守卫被旧响应短路——丢弃后由本周期响应或 5s 超时收口。
- */
-export function handleCycleGuardResponseIpc(msg: unknown): void {
-  if (typeof msg !== 'object' || msg === null) return;
-  const m = msg as {
-    type?: string;
-    sessionId?: unknown;
-    cycleNo?: unknown;
-    decision?: unknown;
-    instruction?: unknown;
-  };
-  if (m.type !== 'cycle-guard-response') return;
-  if (
-    typeof m.sessionId !== 'string' ||
-    typeof m.cycleNo !== 'number' ||
-    !Number.isFinite(m.cycleNo) ||
-    (m.decision !== 'allow' && m.decision !== 'intercept' && m.decision !== 'escalated')
-  ) {
-    return;
-  }
-  const waiter = guardWaiters.get(m.sessionId);
-  if (!waiter) return;
-  if (waiter.cycleNo !== m.cycleNo) {
-    trace('守卫响应周期号错位，丢弃迟到响应（不 resolve 当前等待者）', {
-      sessionId: m.sessionId,
-      waiterCycleNo: waiter.cycleNo,
-      responseCycleNo: m.cycleNo,
-    });
-    return;
-  }
-  guardWaiters.delete(m.sessionId);
-  clearTimeout(waiter.timer);
-  waiter.resolve({
-    decision: m.decision,
-    ...(typeof m.instruction === 'string' ? { instruction: m.instruction } : {}),
-  });
 }
 
 /**
@@ -1282,7 +1170,7 @@ export function handleTaskReply(content: Record<string, unknown>): void {
 /**
  * completed 结果末尾追加的系统附注（设计 2026-11-24 §6.2 原文）。dispatch 链的回执
  * 一律把任务落到 submitted（两段式验收），附注把验收指引放进结果——队长通常
- * 会在写终文之前完成 accept_task / reject_task，而不是等回合末守卫来拦。
+ * 会在写终文之前完成 accept_task / reject_task（回执随后即达，无守卫拦截回合）。
  *
  * 四个 taskId 位置全部内插真实链 ID（reply.taskId）：accept_task / reject_task /
  * dispatch_followup 的可执行参数 + 附注头部的 taskId= 说明。若不内插，队长看到的
@@ -1371,8 +1259,8 @@ export interface WaitChainsResult {
  * 条目带真实状态（终态回执一律 resolve——设计 §6.2）：failed / needs_input /
  * cancelled 不再被记成 completed，正文为回执原文；等待再次被注入打断 / 周期
  * 结束时同样如实带出 injected / cycle_ended。completed 条目在 notes 追加一行
- * 验收指引（§6.5——与 §6.2 系统附注同文：队长通常在写终文前完成验收，而非
- * 等回合末守卫拦截）。超时的 reject 转为 done 条目（status=failed，正文为
+ * 验收指引（§6.5——与 §6.2 系统附注同文：队长通常在写终文前完成验收）。超时的
+ * reject 转为 done 条目（status=failed，正文为
  * 超时文案）——并行段 allSettled 兼容，失败可见不被吞；PM abort 原样 reject
  * （回合中断不是收割结果——与 executeDispatch 的 abort 纪律一致）。
  */
