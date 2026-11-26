@@ -1964,7 +1964,7 @@ export async function runChatLoop(
         continue;
       }
       // 回执未读不收工（设计 2026-11-26 §6.8 INV-6）：回合正要结束时队列里
-      // 仍有回执项 → 先把本轮终文压回上下文（守卫拦截分支同款——不压则本轮
+      // 仍有回执项 → 先把本轮终文压回上下文（不压则本轮
       // 产物从后续请求的上下文里消失），置「需要滚动」（回执行落新行）后
       // continue 再走一轮。用户中途补充不触发：流末未消费的补充保留在会话
       // 历史（消息已落库），下轮对话可见——既有语义不变。
@@ -2017,7 +2017,7 @@ export async function runChatLoop(
       }
       // 预算耗尽的收尾统一（设计 2026-11-24 §6.10）：预算扣完后模型已无工具
       // 可用（本轮请求不传 tools），终文不是「做完了」——收尾 B（回执追扣到
-      // 0/负后模型机械 stop，守卫被跳过、无续期卡）并入收尾 A（工具前耗尽
+      // 0/负后模型机械 stop，回合直接收尾、无续期卡）并入收尾 A（工具前耗尽
       // 出续期卡）：finishReason 统一 budget_exhausted，下游 stream-relay →
       // renderer awaiting_renewal 续期卡走既有链路。恰为 0 同判（模型无工具
       // 可用，收尾不是完成）；Infinity（-1 无限）恒为 stop 不受影响。
@@ -2604,7 +2604,7 @@ function buildImageTurnPayload(cfg: TaskConfig): ImageTurnPayload | undefined {
  * cycleCtx 在**首次 LLM 请求前**消费（runTaskChatLoop 回合入口调用；调用点早
  * 于 runChatLoop——LLM 请求全部发生在其内部）：
  *   1) applyCycleContext：周期语境 + 链集快照入子进程会话表（本回合 dispatch
- *      的等待注册即刻免 stage 超时 / wait_chains 与回合末守卫的链集判定数据源）
+ *      的等待注册即刻免 stage 超时 / wait_chains 的链集准入判定数据源）
  *   2) cacheReplayReceipts：非在途链回执灌入缓存（wait_chains 命中即返，已出
  *      结果的链绝不空等）
  * 缺 cycleCtx 或 executionSessionId 空串（旧 task-config / 子任务派发 /

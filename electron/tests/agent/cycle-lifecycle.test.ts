@@ -78,6 +78,7 @@ import {
   sessionCycleCtx,
   resolveCycleEnded,
   waitForTaskReply,
+  __pendingWaitCountForTest,
   __resetCycleStateForTest,
 } from '../../src/main/agent/dispatch-wait';
 import { insertCycleAnchor, hasOpenCycle, cycleTaskIds } from '../../src/main/agent/cycle-state';
@@ -226,6 +227,7 @@ function mkLifecycleRunner(opts: { steerResult?: boolean } = {}): {
   runner: AgentRunner;
   executeTask: ReturnType<typeof vi.fn>;
   steer: ReturnType<typeof vi.fn>;
+  hasActiveForSession: ReturnType<typeof vi.fn>;
   notifyCycleContext: ReturnType<typeof vi.fn>;
   notifyCycleClosed: ReturnType<typeof vi.fn>;
   abortStream: ReturnType<typeof vi.fn>;
@@ -736,31 +738,39 @@ describe('① 周期中止标记 → 回合聚合（runChatLoop 级）', () => {
     __resetMemoryProviderForTest();
   });
 
-  it('① 挂起中周期中止（steer cycleEnded）→ 两链 pending 全量 cycle_ended 回填 + 决策轮含周期结束注入行 + 聚合收尾', async () => {
-    const cA = { id: 'cA', name: 'dispatch:ui', arguments: { task: 'A 任务' } };
-    const cB = { id: 'cB', name: 'dispatch:fe', arguments: { task: 'B 任务' } };
+  it('① 挂起中周期中止（steer cycleEnded）→ wait_chains 两链等待全量 cycle_ended 解除 + 决策轮含周期结束注入行 + 聚合收尾', async () => {
+    // 载体重建（Task 7/C 段第 9 条——只换载体、保留断言意图）：派发不再等待
+    // （2026-11-26 §6.2）后「队内挂起等待」的唯一入口是 wait_chains——队长
+    // 回合在跑、对两条裸派发链 wait_chains 挂起在册，收到 cycleEnded 的
+    // steer 后两个等待以 cycle_ended 解除，周期结束的注入行进入上下文。
+    // （原载体 = dispatch 工具各自挂起，派发不等待后失效，2026-11-26 起红。）
+    const cfg = makeConfig();
+    // 裸派发两链（真实派发事件，不注册等待者）+ 周期链集快照（wait_chains
+    // 准入门的前提，主进程 routeDispatch 落锚点后下发的生产时序）
+    executeDispatch('ui', 'A 任务', cfg, 'ss-c1', 'ss-pm-lead', sessChatId);
+    executeDispatch('fe', 'B 任务', cfg, 'ss-c2', 'ss-pm-lead', sessChatId);
+    const contents = dispatchContents();
+    expect(contents).toHaveLength(2);
+    const ids = contents.map((c) => c.task_id as string);
+    handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1, taskIds: ids });
+
+    // 队长回合首轮：对两链 wait_chains（挂起等回执）
+    const cW = { id: 'cW', name: 'wait_chains', arguments: { taskIds: ids } };
     let callIndex = 0;
-    const rounds: StreamDelta[][] = [
-      [
-        { type: 'tool_use', toolCall: cA },
-        { type: 'tool_use', toolCall: cB },
-        { type: 'done', finishReason: 'tool_use' },
-      ],
-      [
-        { type: 'text', content: '阶段性总结：A 链部分结果可用，B 链被中止' },
-        { type: 'done', finishReason: 'stop' },
-      ],
-    ];
     vi.mocked(createLLMProvider).mockReturnValue({
       chat: vi.fn(),
       chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
-        const deltas = rounds[callIndex] ?? rounds[rounds.length - 1]!;
-        callIndex++;
-        for (const d of deltas) yield d;
+        if (callIndex === 0) {
+          callIndex++;
+          yield { type: 'tool_use', toolCall: cW };
+          yield { type: 'done', finishReason: 'tool_use' };
+          return;
+        }
+        yield { type: 'text', content: '阶段性总结：A 链部分结果可用，B 链被中止' };
+        yield { type: 'done', finishReason: 'stop' };
       }),
     });
 
-    let loopResult = '';
     const loopPromise = runChatLoop(
       sessChatId,
       '并行查',
@@ -770,18 +780,11 @@ describe('① 周期中止标记 → 回合聚合（runChatLoop 级）', () => {
       undefined,
       undefined,
       'ss-cyc-1',
-    ).then((t) => {
-      loopResult = t;
-      return t;
-    });
+    );
 
-    // 第一轮 LLM + 2 个 dispatch 事件发出（微任务冲刷）
+    // 首轮 LLM + wait_chains 注册等待挂起（微任务冲刷）——两链等待全部在册
     await vi.advanceTimersByTimeAsync(0);
-    const contents = dispatchContents();
-    expect(contents).toHaveLength(2);
-
-    // 周期语境通知（主进程 routeDispatch 落锚点后下发的生产时序）
-    handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
+    expect(__pendingWaitCountForTest()).toBe(2);
 
     // 周期中止注入到达（endCycle 注入载荷的子进程消费半边：user_note + cycleEnded）
     emitChildIpcMessage({
@@ -792,13 +795,20 @@ describe('① 周期中止标记 → 回合聚合（runChatLoop 级）', () => {
       cycleEnded: 'user',
     });
 
-    await loopPromise;
-    // 工具结果 = cycle_ended 标记：两链都被回填（不是 injected、不是 reject）
+    const loopResult = await loopPromise;
+    // wait_chains 等待以 cycle_ended 解除：两链都被回填（不是 injected、不是
+    // reject——工具结果正常回填，allSettled 并行段不进中断分支）
     const round2 = chatStreamMessages()[1]!;
-    const toolMsgs = round2.filter((m) => m.role === 'tool');
-    expect(toolMsgs.map((m) => m.toolCallId)).toEqual(['cA', 'cB']);
-    for (const t of toolMsgs) {
-      expect(JSON.parse(t.content)).toEqual({ status: 'cycle_ended', reason: 'user' });
+    const waitResultMsg = round2.find((m) => m.role === 'tool' && m.toolCallId === 'cW');
+    expect(waitResultMsg).toBeDefined();
+    const parsed = JSON.parse(waitResultMsg!.content) as {
+      done: Array<{ taskId: string; status: string; body: string }>;
+      notes: string[];
+    };
+    expect(parsed.done.map((d) => d.taskId)).toEqual(ids);
+    for (const entry of parsed.done) {
+      expect(entry.status).toBe('cycle_ended');
+      expect(JSON.parse(entry.body)).toEqual({ status: 'cycle_ended', reason: 'user' });
     }
     // 周期结束说明经 [用户中途补充] 进入聚合轮上下文（部分结果语境）
     expect(

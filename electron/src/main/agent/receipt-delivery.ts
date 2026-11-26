@@ -122,9 +122,17 @@ const WAKE_HEADING = '【子 agent 结果已返回】';
 /** 叫起结尾行（§6.7 模板逐字） */
 const WAKE_TAIL = '完整回执见上方回执行与运行面板。请继续处理。';
 
-/** 单条回执的清单行：`- <taskId>（<状态词>）：<正文首行>`（只列首行，不重复正文） */
+/**
+ * 单条回执的清单行：`- <taskId>（<状态词>）：<正文首行>`（只列首行，不重复正文）。
+ * AL-R20：cancelled（用户止损）回执的正文首行是「…可用 dispatch_followup(t-x)
+ * 续作」形态——照抄进触发语会引导主 agent 去追问一条被用户停掉的链。该行改用
+ * 固定指示（「不要重新派发」不再只活在回执行的尾注里），不取正文首行。
+ */
 function itemLine(item: ReceiptItem): string {
-  const firstLine = item.body.split('\n', 1)[0] ?? '';
+  const firstLine =
+    item.status === 'cancelled'
+      ? '不要重新派发这条链，等用户指示后再处理。'
+      : (item.body.split('\n', 1)[0] ?? '');
   return `- ${item.taskId}（${STATUS_WORD[item.status]}）：${firstLine}`;
 }
 

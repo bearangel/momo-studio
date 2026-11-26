@@ -103,6 +103,37 @@ it('receiptIdentity：三元组身份——同链同轮不同状态是不同回�
   expect(receiptIdentity('t-1', 2, 'completed')).not.toBe(receiptIdentity('t-1', 1, 'completed'));
 });
 
+/** AL-R20 用例助手：cancelled 回执（用户止损——正文首行是「…可用 dispatch_followup 续作」形态） */
+function mkCancelled(taskId: string): ReceiptItem {
+  return {
+    key: receiptIdentity(taskId, 1, 'cancelled'),
+    sessionId: 'sess-1',
+    pmAssignmentId: 'pm-1',
+    taskId,
+    round: 1,
+    status: 'cancelled',
+    body: '用户已主动停止子 agent 运行 · 已产出文件变更 3 处 · 工具调用 5 次（截至停止）。产出已落盘，可用 dispatch_followup(t-x) 续作。',
+    kind: 'exception',
+    toolCallsUsed: 5,
+  };
+}
+
+// AL-R20（控制方裁定）：cancelled 回执的正文首行是「…可用 dispatch_followup(t-x) 续作」——
+// 照抄进叫起触发语会引导主 agent 去追问一条被用户停掉的链（真实行为风险）。
+// 该行改用固定指示，「不要重新派发」不再只活在回执行的尾注里。
+
+it('AL-R20：批次叫起正文里 cancelled 回执的清单行用固定指示，不取正文首行', () => {
+  const body = buildBatchWakeBody([mkCancelled('t-x')], [], []);
+  expect(body).toContain('- t-x（已中断）：不要重新派发这条链，等用户指示后再处理。');
+  expect(body).not.toContain('可用 dispatch_followup');
+});
+
+it('AL-R20：例外叫起正文里 cancelled 回执的清单行同样用固定指示', () => {
+  const body = buildExceptionWakeBody(mkCancelled('t-y'), [], [], []);
+  expect(body).toContain('- t-y（已中断）：不要重新派发这条链，等用户指示后再处理。');
+  expect(body).not.toContain('可用 dispatch_followup');
+});
+
 // ══════════════════════════════════════════════════════════════════════════
 // ReceiptDelivery 类级流程（假端口）
 // ══════════════════════════════════════════════════════════════════════════

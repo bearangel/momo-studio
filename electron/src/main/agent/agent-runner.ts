@@ -1293,8 +1293,8 @@ export class AgentRunner {
    * runtime-entry 消费入会话周期表并 disarm 该会话已注册 dispatch 等待的
    * stage 计时器（等待持续到 settle / 周期事件）。照 notifyTaskReply 形态：
    * 转发给全部活跃子进程，子进程按 sessionId 精确匹配，不命中仅忽略。
-   * C2 Task 3：可选 taskIds（链集快照）——回合结束守卫的本地门控与查询
-   * 载荷依据（追加链时全量快照幂等替换）。
+   * C2 Task 3：可选 taskIds（链集快照）——wait_chains 准入判定的链集口径
+   * （回合结束守卫已退役，追加链时全量快照幂等替换）。
    */
   notifyCycleContext(sessionId: string, cycleNo: number, taskIds?: string[]): void {
     for (const active of this.activeTasks.values()) {

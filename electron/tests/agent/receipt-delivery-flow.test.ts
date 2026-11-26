@@ -525,6 +525,20 @@ describe('receipt-delivery-flow 忙时注入与占道循环（AL-R9 / D20）', (
     expect(task.cycleCtx).toBeDefined();
     expect(task.cycleCtx?.receipts.map((r) => r.taskId)).toContain('t-1');
   });
+
+  it('AL-R13 后半（止损路径）：用户停掉的链在叫起的 cycleCtx.receipts 回放为 cancelled', async () => {
+    await dispatchOne();
+    // 用户止损（settleChainsOnAgentStop：done + failed + userStopped）→ 例外
+    // 立即叫起。周期回放若只看链 status（done）会把止损链报成 failed——主
+    // agent 据此向用户报「失败」而非「已停止」（Task 6 评审延后项）
+    svc.settleChainsOnAgentStop('inst-sub');
+    await expectWakeCount(1);
+    const task = lastWake();
+    expect(task.turnKind).toBe('wake');
+    const replayed = task.cycleCtx?.receipts.find((r) => r.taskId === 't-1');
+    expect(replayed).toBeDefined();
+    expect(replayed!.status).toBe('cancelled');
+  });
 });
 
 describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {

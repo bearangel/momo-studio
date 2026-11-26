@@ -354,20 +354,19 @@ export function countInFlightCycleChains(sessionId: string): number {
  *     stage 超时、回执生产者已不存在——等待无解除路径（评审 Important-1）。
  *     收敛后 wait_chains 对丢失链走集外分支立即 note 拒绝，非阻塞语义
  *     恢复。
- *     守卫并非不受影响：主进程守卫以锚点为权威
- *     （listUndecidedCycleChains 读锚点 + 任务行），锚点链集仍有在册链时
- *     丢失链被引导 accept / reject 路径（任务工具可独立操作，无需回执）；
- *     但全丢失边界（锚点链集非空而 registry 全无记录）下本快照为空集，
- *     子进程守卫发火门随空集静默关闭（无链不触发查询）——链的收口退化为
- *     兜底机器（硬超时看门狗 / sweeper / 下次派发对账），这是 R17 取舍的
- *     已知代价，注册在此防止「守卫不受影响」的过度声明。
+ *     闭合判定同样以锚点为权威（listUndecidedCycleChains 读锚点 + 任务行），
+ *     锚点链集仍有在册链时丢失链被引导 accept / reject 路径（任务工具可
+ *     独立操作，无需回执）；但全丢失边界（锚点链集非空而 registry 全无记录）
+ *     下该链对闭合判定不可见——链的收口退化为兜底机器（硬超时看门狗 /
+ *     sweeper / 下次派发对账），这是 R17 取舍的已知代价，注册在此。
  *   - receipts：非在途链的回执快照，**不论是否已消费都重放**（§6.7——新队长
  *     子进程的缓存是空的，已消费的链在旧进程死亡时缓存随之丢失）。逐链查
  *     dispatchRegistry：纯 in_flight（无 outcome）跳过——等待本回合自然
- *     settle，不伪造回执；其余生成回执（status：cancelled 取 'cancelled'，
- *     needs_input 链〔in_flight + outcome='needs_input'，子 agent standby 挂起
- *     中〕与其余 done 链一律取 chain.outcome ?? 'completed'——outcome 缺席的
- *     done 链按 completed 兜底）。
+ *     settle，不伪造回执；其余生成回执（status：链 cancelled 或用户止损
+ *     〔done + failed + userStopped〕取 'cancelled'，needs_input 链
+ *     〔in_flight + outcome='needs_input'，子 agent standby 挂起中〕与其余
+ *     done 链一律取 chain.outcome ?? 'completed'——outcome 缺席的 done 链按
+ *     completed 兜底）。
  * 消费方：RouterService.dispatchChatTask 构造 TaskConfig 时填充。
  */
 export function buildCycleTurnContext(sessionId: string): CycleTurnContext | undefined {
@@ -386,7 +385,13 @@ export function buildCycleTurnContext(sessionId: string): CycleTurnContext | und
     if (chain.status === 'in_flight' && chain.outcome !== 'needs_input') continue;
     receipts.push({
       taskId,
-      status: chain.status === 'cancelled' ? 'cancelled' : (chain.outcome ?? 'completed'),
+      // 用户止损的链（done + failed + userStopped，Task 6 的三种止损入口）
+      // 回放为 cancelled——只看链 status 会把它报成 failed，主 agent 据此向
+      // 用户报「失败」而非「已被用户停止」（Task 6 评审延后项 / C 段第 8 条）
+      status:
+        chain.status === 'cancelled' || chain.userStopped === true
+          ? 'cancelled'
+          : (chain.outcome ?? 'completed'),
       body: chain.body ?? '',
       toolCallsUsed: chain.toolCallsUsed ?? 0,
     });

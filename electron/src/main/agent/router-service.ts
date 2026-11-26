@@ -319,7 +319,7 @@ const cycleInjectTimers = new Map<string, NodeJS.Timeout>();
 /** 已停止会话的标记集（进程内存态；stopAll 打标，新周期 / 用户发消息清除） */
 const stoppedSessions = new Set<string>();
 
-// === 收尾提醒标记（D22，与守卫拦截计数同一做法——进程内存态）===
+// === 收尾提醒标记（D22，与已退役守卫的拦截计数同一做法——进程内存态）===
 // 键 `${sessionId}#${cycleNo}`：本周期已提醒过一次。周期闭合时清除（应用重启
 // 后会多提醒一次，可接受——设计 §6.6）。
 
@@ -1371,9 +1371,9 @@ export class RouterService {
     // 超时）。维护失败只 warn——派发链路不受影响（宁少周期不可断会话）。
     // C1 Task 5（spec §5.4）：新锚点落库时武装周期硬超时看门狗（settings
     // cycle_hard_timeout_min，默认 60，0=关），到点 endCycle('timeout')。
-    // C2 Task 3：通知携带链集快照（taskIds）——PM 子进程回合结束守卫的本地
-    // 门控与查询载荷依据（锚点为权威，快照用于双源对账；快照丢失 = 守卫
-    // 降级不触发，fail-open）。
+    // C2 Task 3：通知携带链集快照（taskIds）——wait_chains 准入判定的链集
+    // 口径（回合结束守卫已退役，快照不再服务守卫门控与查询载荷；锚点为权威，
+    // 快照 = 锚点链集 ∩ registry 在册链）。
     // 裁定 R18（2026-11-24）：快照收敛为「锚点链集 ∩ registry 在册链」——与
     // buildCycleTurnContext（task-config 的 cycleCtx.taskIds，R17）共享
     // registeredCycleChainIds 同一口径。锚点全量会让丢失链（驱逐 / 崩溃重启
@@ -2168,7 +2168,8 @@ export class RouterService {
    * 回执统一投递（Step 5 四类落定点的收口，spec §6.3/§6.4）：落回执行 →
    * classifyReceipt → 投递队列（忙则注入 / 闲则攒齐再叫 / 例外立即叫起）。
    * 调用点：applyRegistryReply 三种落定状态、sweepOnce 心跳判死、routeDispatch
-   * 「子 agent 未能启动」失败回执（Task 6 的止损路径随后续任务接线）。
+   * 「子 agent 未能启动」失败回执、cancelChain / settleChainsOnAgentStop /
+   * settleChainForTaskUserAction 三条用户止损路径（Task 6 已接线）。
    * ReceiptItem 的正文与落库行同源（buildChainReceiptBody 单一来源）；
    * kind 分类按回执状态与追问轮判定（D10：追问轮恒例外）。
    */
