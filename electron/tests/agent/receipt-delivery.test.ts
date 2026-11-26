@@ -108,7 +108,9 @@ it('receiptIdentity：三元组身份——同链同轮不同状态是不同回�
 // ══════════════════════════════════════════════════════════════════════════
 
 /** 可控假端口：记录 inject / wake 调用，周期 / 在途 / 忙碌三态测试体手翻 */
-function mkPorts(opts: { injectResult?: boolean } = {}): {
+function mkPorts(
+  opts: { injectResult?: boolean; onInject?: () => void } = {},
+): {
   ports: ReceiptDeliveryPorts;
   injected: ReceiptItem[];
   wakes: Array<{ items: ReceiptItem[]; variant: 'batch' | 'exception' }>;
@@ -126,6 +128,7 @@ function mkPorts(opts: { injectResult?: boolean } = {}): {
     inFlightCount: () => inFlight,
     isLeaderBusy: () => busy,
     inject: (item) => {
+      opts.onInject?.(); // 注入尝试的副作用钩子（I-4：模拟尝试期间周期闭合）
       if (opts.injectResult === false) return false;
       injected.push(item);
       return true;
@@ -293,11 +296,16 @@ describe('ReceiptDelivery 类级流程', () => {
     expect(q.heldItems('sess-1').map((i) => i.taskId)).toEqual(['t-1']);
   });
 
-  it('注入失败回落（三）：周期已闭合 → 回落为丢弃', () => {
-    const { ports, wakes, setBusy, setCycleOpen } = mkPorts({ injectResult: false });
+  it('注入失败回落（三）：注入尝试期间周期闭合 → 回落重判为丢弃（I-4：走真实两段路径）', () => {
+    const { ports, wakes, setBusy, setCycleOpen } = mkPorts({
+      injectResult: false,
+      // inject 端口在返回 false 的同时把周期翻成 false——模拟「注入尝试期间
+      // 周期闭合」的竞态：首次判定走 inject（open）→ 失败 → 回落重判（closed）
+      // → 丢弃。若回落实现错误（如直接叫起），本用例红
+      onInject: () => setCycleOpen(false),
+    });
     const q = new ReceiptDelivery(ports);
     setBusy(true);
-    setCycleOpen(false); // 回落判定时周期已闭合 → 迟到回执只落行
     q.settle(mk('t-1', 'normal'));
     expect(wakes).toHaveLength(0);
     expect(q.heldItems('sess-1')).toEqual([]);

@@ -778,7 +778,9 @@ export class RouterService {
       }
     }
     if (!runner) {
-      logger.warn('回执叫起未找到 runner（回执行已落库不丢）', {
+      // AL-R17（第三分支：ensureRunner 成功返回但 runner 仍未注册）：error 留痕
+      // 含会话与任务号、不自动重试——与前两个失败分支同口径
+      logger.error('回执叫起未找到 runner（回执行已落库，不重试）', {
         sessionId,
         assignmentId,
         taskIds: items.map((i) => i.taskId),
@@ -836,7 +838,6 @@ export class RouterService {
     if (!lane) return false;
     const laneRunner = this.opts.runners.get(lane.assignmentId);
     if (!laneRunner || typeof laneRunner.steer !== 'function') return false;
-    // typeof guard（与上方 steer 分流同款）：mock 是结构子集时无此方法
     if (typeof laneRunner.hasActiveForSession !== 'function') return true;
     return laneRunner.hasActiveForSession(sessionId);
   }

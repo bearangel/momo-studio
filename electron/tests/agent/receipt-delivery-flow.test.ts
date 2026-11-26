@@ -613,6 +613,23 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
     errorSpy.mockRestore();
   });
 
+  it('AL-R17（第三分支）：ensureRunner 成功返回但 runner 仍未注册 → error 留痕含任务号、零派发', async () => {
+    runners.delete('inst-pm');
+    // 拉起「成功」返回但 runners 里仍没有该实例（注册失败的病态形态）
+    ensureRunner.mockImplementation(async () => undefined);
+    const errorSpy = vi.spyOn(logger, 'error');
+    await dispatchOne();
+    await settleIn(sess1, 't-1');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(ensureRunner).toHaveBeenCalledTimes(1); // 只试一次
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy.mock.calls[0]?.[0]).toContain('不重试');
+    const logged = JSON.stringify(errorSpy.mock.calls[0]?.[1] ?? {});
+    expect(logged).toContain('t-1');
+    expect(wakeCount()).toBe(0); // 零派发（不自动重试）
+    errorSpy.mockRestore();
+  });
+
   it('AL-R17：叫起派发 executeTask 失败 → 不抛、error 留痕含任务号、不重试', async () => {
     pm.executeTask.mockRejectedValueOnce(new Error('runtime 崩溃'));
     const errorSpy = vi.spyOn(logger, 'error');
@@ -632,13 +649,10 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
     await dispatchOne();
     leaderBusyWithStream('ssi-shape');
     await settleIn(sess1, 't-1');
-    // round 非正整数 / task_id 缺失——两条非法确认
+    // round 类型非法但值可匹配（'1' → receiptKey('t-1', 1) 同键）——形状门
+    // 必须在键匹配之前拦下（弱锁修正：round: 0 的键 t-1#0 本就不匹配，无判别力）
     await svc.routeEvent(
-      mkEvent(RECEIPT_READ_EVENT_TYPE, { task_id: 't-1', round: 0 }, sess1, 'agent-inst-pm'),
-      'owner', null, 'inst-pm',
-    );
-    await svc.routeEvent(
-      mkEvent(RECEIPT_READ_EVENT_TYPE, { round: 1 }, sess1, 'agent-inst-pm'),
+      mkEvent(RECEIPT_READ_EVENT_TYPE, { task_id: 't-1', round: '1' }, sess1, 'agent-inst-pm'),
       'owner', null, 'inst-pm',
     );
     leaderRoundEnded('ssi-shape');

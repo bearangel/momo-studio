@@ -753,6 +753,13 @@ describe('②⑤⑥b 主进程侧：裁决 steer 注入 / 回落 / 收割（Rout
     );
     expect(rows).toHaveLength(1);
     expect(rows[0]!.body.startsWith('【dispatch 回执自动送达】')).toBe(true);
+    // §8 结构化标记（与「链无 pmStream」用例的 meta 断言同类锁）
+    const meta = JSON.parse(rows[0]!.contextJson ?? '{}') as Record<string, unknown>;
+    expect(meta).toMatchObject({
+      kind: 'receipt',
+      taskId: 'T-adj-fallback',
+      status: 'needs_input',
+    });
     expect(rows[0]!.body).toContain(ADJUDICATION.title);
     // 回落叫起（§6.4）：批次不丢
     expect(pmExec).toHaveBeenCalledTimes(1);
@@ -886,7 +893,10 @@ describe('③⑤ 用户输入注入合批与回落（RouterService 级）', () =
   it('I-5（AL-R9 注入路径）：队长回合在跑、单条目被成员覆盖 → 周期用户消息注入队长的流而非成员的流', async () => {
     insertCycleAnchor(sessChatId, []);
     const leader = mkMockRunner(true, true); // steer 可注入 + 队长回合活跃
-    const other = mkMockRunner(true, true);
+    // 成员 steer 可注入但**不活跃**（hasActiveForSession=false）——探活若回退
+    // 到单条目 getLane 会命中成员条目并判死（不活跃 → 落穿派发），用例即红；
+    // 走 AL-R9 在跑表则命中队长条目（活跃）→ 注入队长的流
+    const other = mkMockRunner(true, false);
     const svc = new RouterService({
       runners: new Map([
         ['inst-pm', leader.runner],
