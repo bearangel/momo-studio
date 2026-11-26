@@ -47,7 +47,9 @@ vi.mock('../../src/main/agent/llm-provider', () => ({
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
+import { insertMessage } from '../../src/main/storage/messages/repo';
 import { buildCycleTurnContext } from '../../src/main/agent/cycle-lifecycle';
+import { buildReceiptMeta } from '../../src/main/agent/receipt-meta';
 import {
   cacheReplayReceipts,
   getCachedReceipt,
@@ -706,5 +708,79 @@ describe('runTaskChatLoop 接线锁（首次 LLM 请求前应用周期语境）'
     expect(snapshots).toHaveLength(1);
     expect(snapshots[0]!.cycle).toBeUndefined();
     expect(snapshots[0]!.receiptBody).toBeUndefined();
+  });
+
+  it('叫起回合（turnKind wake）历史重建带最新回执行；普通回合剔除（I-4 接线锁，经真实 runTaskChatLoop）', async () => {
+    // 锁两处接线：① runTaskChatLoop 第 12 参 turnKind 透传（:2738——摘掉即
+    // turnKind 恒 undefined，wake 用例落入普通分支）；② runChatLoop 的 wake
+    // 重建选项（:1082——摘掉即恒 excludeTrailingOwnerRow，最新回执行被剔）。
+    // 预置回执行（生产标记 buildReceiptMeta，D18 修复后形态：system 行 +
+    // context_json 结构化标记 + 无流 id）——它是时序最后的用户轮：
+    //   普通回合 excludeTrailingOwnerRow 剔掉它（当前轮输入防双拼的既有语义）
+    //   wake 回合不剔（时序末位用户轮正是本轮输入的最新回执行）
+    // 正文用回执行专属标记（本轮 body 不含）——断言只认回执行，不被当前轮
+    // 输入污染。
+    insertMessage({
+      sessionId: sessChatId,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body: '【dispatch 回执自动送达】任务链 t-rc（第 1 轮）已完成。--- 回执正文 ---\nRXQ7 回执行专属正文\n--- 回执结束 ---',
+      taskId: 't-rc',
+      contextJson: buildReceiptMeta({ kind: 'receipt', taskId: 't-rc', round: 1, status: 'completed' }),
+    });
+
+    const captureFirstRound = (): { messages: Array<{ role: string; content: string }> } => {
+      const state: { messages: Array<{ role: string; content: string }> } = { messages: [] };
+      vi.mocked(createLLMProvider).mockReturnValue({
+        chat: vi.fn(),
+        chatStream: vi.fn(async function* (
+          messages: Array<{ role: string; content: string }>,
+        ): AsyncGenerator<StreamDelta> {
+          state.messages = messages.map((m) => ({ role: m.role, content: m.content ?? '' }));
+          yield { type: 'text', content: '已读到回执' };
+          yield { type: 'done', finishReason: 'stop' };
+        }),
+      } as never);
+      return state;
+    };
+
+    // wake 回合：首轮请求含回执行（历史重建不剔时序末位用户轮）
+    const wakeState = captureFirstRound();
+    const wakeLoop = runTaskChatLoop(
+      {
+        type: 'task-config',
+        taskId: null,
+        executionSessionId: sessChatId,
+        body: '【子 agent 结果已返回】\n- t-rc（已完成）：结果 R 首行\n请继续处理。',
+        streamSessionId: 'ss-wake-wire-1',
+        turnKind: 'wake',
+      },
+      makeRunConfig(),
+      makeRunContext(),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    await wakeLoop;
+    expect(
+      wakeState.messages.some((m) => m.role === 'user' && m.content.includes('RXQ7')),
+    ).toBe(true);
+
+    // 对照（变异另一半）：普通回合同一 DB 形态 → 时序末位用户轮被剔（不含回执行）
+    const normalState = captureFirstRound();
+    const normalLoop = runTaskChatLoop(
+      {
+        type: 'task-config',
+        taskId: null,
+        executionSessionId: sessChatId,
+        body: '继续',
+        streamSessionId: 'ss-wake-wire-2',
+      },
+      makeRunConfig(),
+      makeRunContext(),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    await normalLoop;
+    expect(
+      normalState.messages.some((m) => m.role === 'user' && m.content.includes('RXQ7')),
+    ).toBe(false);
   });
 });

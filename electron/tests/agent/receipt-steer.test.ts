@@ -41,10 +41,12 @@ vi.mock('../../src/main/agent/llm-provider', () => ({
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
+import { insertMessage } from '../../src/main/storage/messages/repo';
 import {
   executeDispatch,
   handleCycleContextIpc,
   handleCycleGuardResponseIpc,
+  __localInFlightForTest,
   __pendingWaitCountForTest,
   __resetCycleStateForTest,
 } from '../../src/main/agent/dispatch-wait';
@@ -583,5 +585,162 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     } finally {
       errSpy.mockRestore();
     }
+  });
+
+  it('两条并行链的回执各扣各的（均分重建）：预算 10 = 预扣 2 + 追扣 3+4 = 余 1 → 恰好耗尽', async () => {
+    // 算术分辨力（I-1）：丢掉任何一条回执的追扣，余量 ≥ 4，两个工具后仍余
+    // ≥ 2 → 第三轮终文以 stop 收尾——finishReason 翻成 stop 即红。
+    mockRounds([
+      {
+        deltas: [
+          toolUse('cD1', 'dispatch:ui', { task: '链一' }),
+          toolUse('cD2', 'dispatch:fe', { task: '链二' }),
+          done('tool_use'),
+        ],
+        emitAtEnd: () => {
+          emitReceiptSteer('ss-rc-9', 't-1', 'completed', '链一结果', { toolCallsUsed: 3 });
+          emitReceiptSteer('ss-rc-9', 't-2', 'completed', '链二结果', { toolCallsUsed: 4 });
+        },
+      },
+      {
+        deltas: [
+          toolUse('cT1', 'read_file', { path: 'a.txt' }),
+          toolUse('cT2', 'read_file', { path: 'b.txt' }),
+          done('tool_use'),
+        ],
+      },
+      { deltas: [text('收尾'), done('stop')] },
+    ]);
+    await runLoop('ss-rc-9', { maxToolCalls: 10 });
+    expect(endChunks().at(-1)!.finishReason).toBe('budget_exhausted');
+  });
+
+  it('AL-R14：failed 回执带 toolCallsUsed 同样追扣（用量不得凭空消失——不分状态）', async () => {
+    // 预算 10：派发预扣 1（余 9）+ failed 回执追扣 7（余 2）→ 两个工具耗尽。
+    // 只认 completed 的旧口径下不追扣（余 9 → 两个工具后余 7 → 终文 stop），
+    // 断言 budget_exhausted 即红。
+    mockRounds([
+      {
+        deltas: [toolUse('cD', 'dispatch:ui', { task: '子任务' }), done('tool_use')],
+        emitAtEnd: () => emitReceiptSteer('ss-rc-10', 't-1', 'failed', '失败详情', { toolCallsUsed: 7 }),
+      },
+      {
+        deltas: [
+          toolUse('cT1', 'read_file', { path: 'a.txt' }),
+          toolUse('cT2', 'read_file', { path: 'b.txt' }),
+          done('tool_use'),
+        ],
+      },
+      { deltas: [text('收尾'), done('stop')] },
+    ]);
+    await runLoop('ss-rc-10', { maxToolCalls: 10 });
+    expect(endChunks().at(-1)!.finishReason).toBe('budget_exhausted');
+  });
+
+  it('AL-R15：completed 回执注入同样解除 wait_chains 在册等待，回执行经注入呈现一次', async () => {
+    const cfg = makeConfig();
+    // 裸派发（不注册等待者）+ 链入周期链集——wait_chains 准入门 ② 的前提
+    executeDispatch('ui', '已完成的任务', cfg, 'ss-r-rc11', 'ss-pm-rc11', sessChatId);
+    const taskId = dispatchContents()[0]!.task_id as string;
+    handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1, taskIds: [taskId] });
+
+    const cW = { id: 'cW', name: 'wait_chains', arguments: { taskIds: [taskId] } };
+    mockRounds([
+      { deltas: [toolUse(cW.id, cW.name, cW.arguments), done('tool_use')] },
+      { deltas: [text('结果已在手，继续推进'), done('stop')] },
+    ]);
+    const loopPromise = runLoop('ss-pm-rc11');
+    // 首轮 LLM + wait_chains 注册等待挂起（微任务冲刷）
+    await vi.advanceTimersByTimeAsync(0);
+    expect(__pendingWaitCountForTest()).toBe(1);
+    // 主进程只注入 completed 回执（不推 task-reply）——等待必须被注入解除，
+    // 否则挂到无超时的周期语境里永不返回（AL-R15 裁定的悬挂面）
+    emitReceiptSteer('ss-pm-rc11', taskId, 'completed', '结果A');
+    await vi.advanceTimersByTimeAsync(0);
+    // 回合末守卫应答 allow（周期链集非空）
+    await waitGuardQuery();
+    handleCycleGuardResponseIpc({ type: 'cycle-guard-response', sessionId: sessChatId, cycleNo: 1, decision: 'allow' });
+    const final = await loopPromise;
+    expect(final).toContain('结果已在手，继续推进');
+
+    const round2 = chatStreamMessages()[1]!;
+    // 等待以 injected 解除（与裁决注入同一机制——不悬挂）
+    const waitMsg = round2.find((m) => m.role === 'tool' && m.toolCallId === 'cW');
+    expect(waitMsg).toBeDefined();
+    const parsed = JSON.parse(waitMsg!.content) as WaitChainsResult;
+    expect(parsed.done).toHaveLength(1);
+    expect(parsed.done[0]).toMatchObject({ taskId, status: 'injected' });
+    // 回执只经注入呈现一次：上下文得到 [子 agent 已返回] 行（不再是等待回执双份）
+    expect(round2).toContainEqual({ role: 'user', content: '[子 agent 已返回] 结果A' });
+  });
+
+  it('I-4b 接线锁：注入清除本地在途——派出 → 注入 → 同链追问成功（不再被「上一轮仍在进行中」拒绝）', async () => {
+    // 时序对齐生产：注入在 round-2 期间到达（LLM 调用中）→ round-3 顶 drain
+    // 清本地在途 + 注入行进上下文 → round-3 LLM 调 dispatch_followup——
+    // 校验 b（同链无在途轮）必须通过。动态 taskId：round-1 派发后测试体才
+    // 知道链 id——round-2 用受控门停靠，测试体在门内 seed 链行（校验 a/c
+    // 前提）+ 注入回执。
+    let releaseRound2!: () => void;
+    const round2Gate = new Promise<void>((r) => {
+      releaseRound2 = r;
+    });
+    let chainedTaskId = '';
+    let callIndex = 0;
+    vi.mocked(createLLMProvider).mockReturnValue({
+      chat: vi.fn(),
+      chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+        callIndex++;
+        if (callIndex === 1) {
+          yield toolUse('cD', 'dispatch:ui', { task: '子任务' });
+          yield done('tool_use');
+          return;
+        }
+        if (callIndex === 2) {
+          await round2Gate;
+          yield toolUse('cT', 'read_file', { path: 'a.txt' });
+          yield done('tool_use');
+          return;
+        }
+        if (callIndex === 3) {
+          yield toolUse('cF', 'dispatch_followup', { taskId: chainedTaskId, question: '进展如何' });
+          yield done('tool_use');
+          return;
+        }
+        yield text('追问已发，等回复');
+        yield done('stop');
+      }),
+    } as never);
+
+    const loopPromise = runLoop('ss-rc-12');
+    await vi.advanceTimersByTimeAsync(0);
+    // round-1 派发完成：真实链 id 已知（buildDispatchMessage 单点生成）
+    chainedTaskId = dispatchContents()[0]!.task_id as string;
+    expect(__localInFlightForTest()).toContain(chainedTaskId);
+    // 链行落库（executeFollowup 校验 a：messages 表 (task_id, session_id) 双键；
+    // 校验 c：sender 反查 assignment——夹具 seedAgentInstance('inst-sub1') + subAgents ui）
+    insertMessage({
+      sessionId: sessChatId,
+      sender: 'agent-inst-sub1',
+      eventType: 'm.room.message',
+      body: '链首子行',
+      taskId: chainedTaskId,
+    });
+    // 注入该链回执（round-2 期间到达）→ round-3 顶 drain 清本地在途（被测接线）
+    emitReceiptSteer('ss-rc-12', chainedTaskId, 'completed', '子任务结果');
+    releaseRound2();
+    await vi.advanceTimersByTimeAsync(0);
+    await loopPromise;
+
+    // 追问事件已发出：同链（taskId 沿用）+ followup_round 标记（DispatchRegistry 恒投递输入）
+    const followups = dispatchContents().slice(1);
+    expect(followups).toHaveLength(1);
+    expect(followups[0]!.task_id).toBe(chainedTaskId);
+    expect(followups[0]!.followup_round).toBe(true);
+    // 工具结果是确认文案而非「上一轮仍在进行中」拒绝（round-4 请求的 messages）
+    const round4 = chatStreamMessages()[3]!;
+    const followMsg = round4.find((m) => m.role === 'tool' && m.toolCallId === 'cF');
+    expect(followMsg).toBeDefined();
+    expect(followMsg!.content).toContain('已发出追问');
+    expect(followMsg!.content).not.toContain('上一轮仍在进行中');
   });
 });

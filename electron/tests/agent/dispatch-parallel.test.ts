@@ -331,14 +331,18 @@ describe('dispatch 同轮并发执行（spec 2026-08-25）', () => {
   // ── 随派发不等待退役的用例（2026-11-26 §6.2，处置表见 task-3-report）──
   //   ①「sub-budget 均分（D3）——budget=5 双 dispatch 各拿 3，追扣后预算耗尽」：
   //     锁「completed 回执计回执工具数追扣预算」——回执不再回工具结果，追扣
-  //     映射已删；子任务预算记账由 Task 4（回执投递）以新载体重建。
+  //     映射已删。**已由 Task 4 以新载体重建**：receipt-steer.test.ts
+  //     「两条并行链的回执各扣各的（均分重建）」（预算 10 = 预扣 2 + 双链回执
+  //     追扣 3+4 = 余 1 → 恰好耗尽；追扣口径 AL-R14 起不分状态，failed 同例
+  //     另锁）。
   //   ②「并发批次中断——两成员均中断、无 tool_result 回填、end(interrupted)」：
   //     锁「批次挂起等待中被 abort 打断」——派发即返回后批次瞬间完成，
   //     挂起窗口不复存在；中断级联由 Task 6 接手的 stop-cancel / interrupt
   //     契约文件锁定。
   //   ③「单成员失败不拖垮兄弟成员——A 回 failed、B 正常完成」：锁「失败回执
   //     经工具结果可见且不阻塞兄弟成员」——工具结果恒为成功确认文案，
-  //     失败的呈现改走回执路径（Task 4 接手）。
+  //     失败的呈现改走回执路径（已由 Task 4 重建：receipt-steer.test.ts
+  //     「两条回执（completed + failed）先后注入」用例）。
 
   it('预算不足截断——budget=1 段长 2 只发 1 个 + budget_exhausted，被截成员无 chip', async () => {
     const cA = { id: 'cA', name: 'dispatch:researcher', arguments: { task: 'A 任务' } };

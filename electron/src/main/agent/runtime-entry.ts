@@ -80,6 +80,10 @@ import { buildTaskReply } from './dispatch';
 // v2（P1 Task 5）：内部事件桥——dispatch/task_reply/abort_dispatch 经 child IPC
 // 直达主进程 RouterService，取代 Matrix 自定义 event 传输
 import { sendTaskReplyEvent, sendReceiptReadEvent, hasChildIpcChannel } from './internal-event';
+// 回执状态枚举守卫（裁量③：入站载荷校验不另造一份枚举——runtime-entry 的
+// receipt 字面量联合与 isReceiptStatus 判定都收敛到写侧单源，将来加第五个
+// 状态时此处自动跟进，不会把合法回执静默判非法、拒收 + 反复补投）
+import { isReceiptStatus, type ReceiptStatus } from './receipt-meta';
 // 任务生命周期 v2（P1 修复 2026-11-14）：agent 工具（submit_task / request_human
 // / fail_task）在本子进程内 emit 的 run/human 推送事件，经消息泵转发主进程——
 // boot 时把 lifecycle-runs 的两 sink 接到 process.send
@@ -870,34 +874,29 @@ export function buildImageTurnNotice(
 
 /**
  * 回执注入标记（设计 2026-11-26-autonomous-leader-continuous-reply §6.8）：
- * steer 载荷里 receipt 字段的形状与四个状态枚举。toolCallsUsed 只在
- * abortListener 入口校验消费（回合内预算追扣账），不随 steer 事件落库。
+ * steer 载荷里 receipt 字段的形状；status 枚举沿用 receipt-meta 的
+ * ReceiptStatus（单源，裁量③）。toolCallsUsed 只在 abortListener 入口校验
+ * 消费（回合内预算追扣账），不随 steer 事件落库。
  */
 interface ReceiptSteerMeta {
   taskId: string;
   round: number;
-  status: 'completed' | 'failed' | 'needs_input' | 'cancelled';
+  status: ReceiptStatus;
   toolCallsUsed: number;
 }
 
 /**
  * steer 载荷 receipt 字段形状校验（§6.8）：合法返回规范化载荷，非法返回 null。
- * 校验纪律（D19 不丢不误读）：不合法不入队、不发已读确认——主进程按未读
- * 补投兜底，宁重投不误读。
+ * status 判定走 receipt-meta.isReceiptStatus 单点守卫（裁量③——不在本文件
+ * 复刻四枚举）。校验纪律（D19 不丢不误读）：不合法不入队、不发已读确认——
+ * 主进程按未读补投兜底，宁重投不误读。
  */
 function parseSteerReceiptPayload(value: unknown): ReceiptSteerMeta | null {
   if (typeof value !== 'object' || value === null) return null;
   const v = value as { taskId?: unknown; round?: unknown; status?: unknown; toolCallsUsed?: unknown };
   if (typeof v.taskId !== 'string' || v.taskId.length === 0) return null;
   if (typeof v.round !== 'number' || !Number.isInteger(v.round) || v.round < 1) return null;
-  if (
-    v.status !== 'completed' &&
-    v.status !== 'failed' &&
-    v.status !== 'needs_input' &&
-    v.status !== 'cancelled'
-  ) {
-    return null;
-  }
+  if (!isReceiptStatus(v.status)) return null;
   if (typeof v.toolCallsUsed !== 'number' || !Number.isFinite(v.toolCallsUsed) || v.toolCallsUsed < 0) {
     return null;
   }
@@ -905,7 +904,7 @@ function parseSteerReceiptPayload(value: unknown): ReceiptSteerMeta | null {
 }
 
 /** 回执注入进上下文的标签（§6.8）：完成 / 失败 / 中断 → 已返回；需裁决 → 请求裁决 */
-function receiptLabel(status: ReceiptSteerMeta['status']): string {
+function receiptLabel(status: ReceiptStatus): string {
   return status === 'needs_input' ? '[子 agent 请求裁决] ' : '[子 agent 已返回] ';
 }
 
@@ -1455,13 +1454,19 @@ export async function runChatLoop(
           );
           return;
         }
-        if (receipt.status === 'needs_input') {
-          const snippet = m.body.length > 60 ? `${m.body.slice(0, 60)}…` : m.body;
-          resolveCycleInject(
-            streamSessionId,
-            `裁决请求已注入（${snippet}）——本等待被中断标记，裁决材料见本轮 [子 agent 请求裁决] 注入内容，拍板后以 dispatch_followup 下达决定`,
-          );
-        }
+        // AL-R15（裁定）：任何状态的合法回执注入一律先解除本流全部在册等待
+        //（resolveCycleInject，与裁决注入同一机制）再入队——回执只经注入呈现
+        // 一次，等待永不悬挂（只解除 needs_input 会让 completed / failed 注入
+        // 后的 wait_chains 挂到无超时的周期语境里），预算也只记 drain 一处。
+        // needs_input 保持既有文案（含「裁决请求已注入」——既有用例依赖）；
+        // 其它状态另写准确的解除说明。
+        const snippet = m.body.length > 60 ? `${m.body.slice(0, 60)}…` : m.body;
+        resolveCycleInject(
+          streamSessionId,
+          receipt.status === 'needs_input'
+            ? `裁决请求已注入（${snippet}）——本等待被中断标记，裁决材料见本轮 [子 agent 请求裁决] 注入内容，拍板后以 dispatch_followup 下达决定`
+            : `子 agent 结果已注入（${snippet}）——本等待被解除标记，回执全文见本轮 [子 agent 已返回] 注入内容，请基于该结果继续`,
+        );
         pendingSteers.push({
           orig: m.body,
           context: isExpandedContext(m.context) ? m.context : undefined,
@@ -1633,8 +1638,12 @@ export async function runChatLoop(
       // 展开收口点：本回合内 LLM 视图渲染包装体（块在前正文在后，与
       // task-config.context 注入语义一致）；线协议 emit 原文 + context 元数据
       const rendered = renderTurnBody(item.orig, item.context);
-      // mandate.steers 只收用户中途补充——回执注入已是独立 user 消息进上下文，
-      // 再进「中途补充」清单即双份呈现（且溢出重放会以错误标签复读）
+      // mandate.steers 的取舍：既有用户补充走 mandate 是为了跨回合内压缩
+      // 逐字存活（压缩吃掉早前 user 行后，中途补充清单仍把指令带回 system
+      // 段）。回执注入**不**进去——①它已是独立 user 消息进上下文，再进清单
+      // 即双份呈现；②溢出重放会把 mandate.steers 按 [用户中途补充] 标签复
+      // 读，回执被贴错标签。代价：回合内压缩后，更早的回执只剩压缩摘要——
+      // 回合结束后从 DB 历史（回执行落库行）完整回来，不丢。
       if (item.receipt === undefined) mandate.steers.push(rendered);
       // 多模态（Task 9 D6，spec §7/§9）：steer 载荷 context.images 消费——
       // 此前无消费点（中途补充的图静默丢）。vision=true 附到本条合成 user
@@ -1670,18 +1679,15 @@ export async function runChatLoop(
         content: steerContent,
         ...(steerAttach ? { images: steerAttach } : {}),
       });
-      // 回执消费三件事（设计 §6.8 / D19）：① 清本地在途链标记（终态回执已被
-      // 读进上下文，同链追问的「无在途轮」校验解除）；② 完成的回执按
-      // toolCallsUsed 追扣预算（与派发预扣同一处账，预算无限不扣——回执侧
-      // 工具消耗进入本回合预算口径）；③ 回已读确认（主进程据此标记送达，
-      // 回合末未确认的回执会被重投——确认即幂等键）
+      // 回执消费三件事（设计 §6.8 / D19 / AL-R14）：① 清本地在途链标记（终态
+      // 回执已被读进上下文，同链追问的「无在途轮」校验解除）；② 凡
+      // toolCallsUsed > 0 的回执一律追扣预算——**不分状态**（设计 §6.4：
+      // 「子 agent 的用量不得在主 agent 的预算约束里凭空消失」，只认 completed
+      // 的旧口径会让失败/取消链的工具消耗凭空蒸发；预算无限不扣）；③ 回已读
+      // 确认（主进程据此标记送达，回合末未确认的回执会被重投——确认即幂等键）
       if (item.receipt !== undefined) {
         clearLocalInFlight(item.receipt.taskId);
-        if (
-          item.receipt.status === 'completed' &&
-          item.receipt.toolCallsUsed > 0 &&
-          budgetRemaining !== Infinity
-        ) {
+        if (item.receipt.toolCallsUsed > 0 && budgetRemaining !== Infinity) {
           budgetRemaining -= item.receipt.toolCallsUsed;
         }
         sendReceiptReadEvent(roomId, config.agentUserId, {
