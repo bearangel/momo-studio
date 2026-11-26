@@ -62,7 +62,7 @@ import {
 import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
 import { dispatchRegistry, __resetDispatchRegistryForTest } from '../../src/main/agent/dispatch-registry';
 import { TASK_REPLY_EVENT_TYPE, DISPATCH_EVENT_TYPE } from '../../src/main/agent/dispatch';
-import { registerLane, clearLaneIfMatch, __clearLaneForTest } from '../../src/main/agent/session-lane';
+import { registerLane, __clearLaneForTest } from '../../src/main/agent/session-lane';
 import { getDispatchToolDefs, getOrchestrationToolDefs } from '../../src/main/agent/builtin-tools';
 import { INTERNAL_EVENT_MSG, type InternalEventMsg } from '../../src/main/agent/internal-event';
 import { createLLMProvider } from '../../src/main/agent/llm-provider';
@@ -884,17 +884,12 @@ describe('③⑤ 用户输入注入合批与回落（RouterService 级）', () =
     expect(steer).not.toHaveBeenCalled();
     expect(exec).not.toHaveBeenCalled();
 
-    // 队长流已收尾（生产上 natural 闭合的常态——流收尾先清车道，闭合在其后）：
-    // 2026-11-26 同步占道起，闭合回流经共享占道循环，车道上队长流仍活时消息
-    // 会注入当前回合（D20 忙 → 注入）；此处流已收尾车道已清 → 派发新回合
-    clearLaneIfMatch(sessChatId, 'ss-lane-cycle');
-
     // 周期自然闭合（队长终文时刻）→ 队列不丢：回落派发新回合
     const out = svc.endCycle(sessChatId, 'natural');
     expect(out.status).toBe('closed');
 
-    // 回落走 dispatchClaimingLane 占道循环派发新回合（周期已闭合=正常语境）：
-    // 车道已清，无条目可 steer → 直接占道派发
+    // 回落走 dispatchChatTask 新回合（周期已闭合=正常语境），绝不 steer——
+    // 闭合后车道可能仍在（队长聚合轮收尾中），注入只会打进已死上下文
     expect(steer).not.toHaveBeenCalled();
     expect(exec).toHaveBeenCalledTimes(1);
     const task = exec.mock.calls[0]?.[0] as TaskConfig;

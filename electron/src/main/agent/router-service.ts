@@ -475,11 +475,11 @@ export class RouterService {
   /**
    * 共享占道循环（autonomous-leader D20 / INV-2 §6「同步占道」）：routeUserChat
    * 主路径 / 周期注入回落共用。每「趟」判定序（命中即执行，至多 3 趟）：
-   *   a. 车道条目属于本 agent 且 steer 可用 → 注入当前回合（steerAlreadyFailed
-   *      只跳过第一趟的这次调用——调用方刚注入失败过，不重复试同一死通道）；
-   *   b. 条目属于本 agent 却没注入成功（死通道：那条流已经不在场）→ 收掉死
-   *      条目——必须在 c/d 之前做，否则带死条目时先后到达的两条输入都会
-   *      「直接派发」各开一个回合，正是本机制要堵的洞；
+   *   a. 车道条目属于本 agent 且 steer 可用 → 注入当前回合（skipSteer 只跳过
+   *      第一趟的这次调用，之后置为假——第二趟起条目若仍在场仍可注入）；
+   *   b. 条目属于本 agent 却没注入成功（死通道：那条流已经不在场，或调用方
+   *      明令不得注入）→ 收掉条目——必须在 c/d 之前做，否则带死条目时先后
+   *      到达的两条输入都会「直接派发」各开一个回合，正是本机制要堵的洞；
    *   c. 本 agent 有在途派发（占道标记在场，车道尚未登记）→ 等登记（等待方
    *      只被本 agent 的登记或占道释放唤醒，无关事件不烧重试预算）；
    *   d. 占道派发；读状态与占道之间被抢先（LaneBusyError）→ 等登记重试。
@@ -491,19 +491,19 @@ export class RouterService {
     runner: AgentRunner,
     input: RouteUserChatInput,
     expandedContext: ExpandedContext | undefined,
-    opts?: { steerAlreadyFailed?: boolean },
+    opts?: { skipSteer?: boolean },
   ): Promise<void> {
     // typeof guard（原 steer 分流同款）：真实 AgentRunner 必有 steer；测试中
     // mock 是结构子集（仅 executeTask/notifyTaskReply）时视为不可注入
-    let steerAlreadyFailed = opts?.steerAlreadyFailed === true;
+    let skipSteer = opts?.skipSteer === true;
     for (let trip = 1; trip <= 3; trip++) {
       const entry = getLane(input.sessionId);
       const entryMine = entry !== null && entry.assignmentId === input.assignmentId;
       // a. 注入当前回合
-      if (entryMine && typeof runner.steer === 'function' && !steerAlreadyFailed) {
+      if (entryMine && typeof runner.steer === 'function' && !skipSteer) {
         if (runner.steer(entry.streamSessionId, input.body, expandedContext)) return;
       }
-      steerAlreadyFailed = false;
+      skipSteer = false;
       // b. 死通道：本 agent 的条目在场却没注入成功 → 收掉死条目再走派发
       if (entryMine) {
         logger.info('steer 通道已关，回退正常派发', {
@@ -665,13 +665,14 @@ export class RouterService {
    * 合并，vision 双解析门控在合成输入上自然降级——记录在案的有意取舍）。
    * runner 缺失写 spawn 失败气泡（行为锁⑤——消息不丢）。
    * 派发经共享占道循环（D20）——直接 dispatchChatTask 的话占道失败（LaneBusyError）
-   * 会落进 .catch，待注入的消息就丢了；steerAlreadyFailed 透传（fireCycleUserInject
-   * 刚注入失败过，循环第一趟不重复 steer；周期闭合回流不传——回流尚未试过注入）。
+   * 会落进 .catch，待注入的消息就丢了。skipSteer 透传，两个调用方理由不同：
+   * fireCycleUserInject（true）——上方刚对同一车道流注入失败，不重复试同一
+   * 死通道；endCycle 闭合回流（true，AL-R8）——绝不注入，见 endCycle docstring。
    */
   private dispatchCycleInjectFallback(
     sessionId: string,
     entries: PendingCycleInject[],
-    opts?: { steerAlreadyFailed?: boolean },
+    opts?: { skipSteer?: boolean },
   ): void {
     const mergedContext = mergeExpandedContexts(
       entries.map((e) => e.expanded).filter((c): c is ExpandedContext => c !== undefined),
@@ -698,7 +699,7 @@ export class RouterService {
       return;
     }
     void this.dispatchClaimingLane(runner, fallbackInput, mergedContext, {
-      steerAlreadyFailed: opts?.steerAlreadyFailed === true,
+      skipSteer: opts?.skipSteer === true,
     }).catch((err: unknown) =>
       logger.error('周期注入回落派发失败', {
         sessionId,
@@ -749,9 +750,9 @@ export class RouterService {
       sessionId,
       merged: entries.length,
     });
-    // steerAlreadyFailed=true：上方刚对同一车道流注入失败（死通道 / 不活跃），
-    // 占道循环第一趟不重复 steer
-    this.dispatchCycleInjectFallback(sessionId, entries, { steerAlreadyFailed: true });
+    // skipSteer=true：上方刚对同一车道流注入失败（死通道 / 不活跃），占道循环
+    // 第一趟不重复 steer
+    this.dispatchCycleInjectFallback(sessionId, entries, { skipSteer: true });
   }
 
   /**
@@ -1358,9 +1359,13 @@ export class RouterService {
    *
    * 终审 I-1：闭合时注入合批窗口内的待注入用户消息**回流**而非丢弃——队长
    * 终文/闭合恰是用户追问高发时刻，入队后 ≤8s 内周期闭合会让消息永不被
-   * 处理。回流经共享占道循环派发（2026-11-26 D20；不传 steerAlreadyFailed——
-   * 回流本身没试过注入）：车道上队长流仍活则注入当前回合，流已收尾车道
-   * 已清（生产上 natural 闭合的常态）则占道派发新回合。
+   * 处理。回流经共享占道循环派发（2026-11-26 D20），但**绝不注入**（AL-R8，
+   * natural / timeout / user / guard 四种闭合一致）：闭合发生在回合结束守卫
+   * 查询期间（routeCycleGuardQuery 判定全部链已表态 → endCycle → 回 allow，
+   * 回合这才结束），队长回合仍在收尾——此刻车道条目在场、IPC 层 steer 会
+   * 成功，但注入的内容落进一个马上结束的回合等于丢消息。skipSteer 让循环
+   * 跳过注入、按死通道收掉条目（该流马上结束，它自己的 clearLaneIfMatch 之后
+   * 成为空操作）、占道派发新回合，车道随即指向新流。
    * P2 停止切片注记：reason='user' 只经 stopAll 到达（步骤①已预清注入队列，
    * 此处回流恒拿空集——原 cycle:end 直达路径已退役）。
    */
@@ -1377,7 +1382,9 @@ export class RouterService {
           reason,
           merged: entries.length,
         });
-        this.dispatchCycleInjectFallback(sessionId, entries);
+        // AL-R8：闭合回流绝不注入（闭合时队长回合仍在收尾，注入落进即将结束
+        // 的回合等于丢消息）——skipSteer 让循环收掉条目、占道派发新回合
+        this.dispatchCycleInjectFallback(sessionId, entries, { skipSteer: true });
       }
     }
     return out;
