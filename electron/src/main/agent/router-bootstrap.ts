@@ -76,8 +76,8 @@ export async function ensureRouterService(
   // v2.9 事件驱动 dispatch：runner 空闲边沿 → PM 空闲快照 + 未消费回执落行
   // （B4(i)：forcedExit = 强制截断——Router 据此补投已翻转未投递的链；
   //  A8：roundStartedAt = 本回合起点——补投窗口收紧，ack 丢失兜底不轰炸陈年链）
-  setRunnerIdleHandler((assignmentId, forcedExit, roundStartedAt) =>
-    currentRouterService?.onPmIdle(assignmentId, forcedExit, roundStartedAt),
+  setRunnerIdleHandler((assignmentId, forcedExit, roundStartedAt, finishReason) =>
+    currentRouterService?.onPmIdle(assignmentId, forcedExit, roundStartedAt, finishReason),
   );
   // 用户停止 agent runtime → 该子 agent 名下在途链以真实原因落终态 + 投递回执
   //（2026-11-04 事故 A 面——防 sweepDead 把用户停止误判成心跳超时死亡）
