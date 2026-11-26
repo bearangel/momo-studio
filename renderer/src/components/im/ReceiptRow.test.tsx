@@ -66,12 +66,15 @@ function makeTask(overrides: Partial<TaskRow> & { id: string }): TaskRow {
   };
 }
 
+/** 回执行落库时刻（本地时区 2026-06-15 14:05——用本地 Date 构造，断言写死 HH:MM 与 lib/time.test.ts 同款时区无关写法） */
+const RECEIPT_AT = new Date(2026, 5, 15, 14, 5).getTime();
+
 function makeMsg(overrides: Partial<ImMessage> = {}): ImMessage {
   return {
     id: 'm-1', sessionId: 'ses-1', sender: 'system', body: '', eventType: 'm.room.message',
     streamSessionId: null, parentStreamSessionId: null, segmentOf: null, segmentIndex: null,
     status: 'done', source: 'local', workspaceId: 'ws-1', taskId: null, contextJson: null,
-    createdAt: 1, updatedAt: 1, ...overrides,
+    createdAt: RECEIPT_AT, updatedAt: RECEIPT_AT, ...overrides,
   };
 }
 
@@ -146,7 +149,7 @@ describe('ReceiptRow — 容器定值（§7.3：淡底 / 左条 / 图标 / 文�
     }
   });
 
-  it('文字分色照 §7.3：名字 text-primary 500、状态词吃容器状态色、摘要 11px text-secondary、耗时 11px text-tertiary', () => {
+  it('文字分色照 §7.3：名字 text-primary 500、状态词吃容器状态色、摘要 11px text-secondary、右侧「耗时 · 时刻」11px text-tertiary', () => {
     seedTask({ id: 't-1', title: '修复回调', startedAt: 1_000, submittedAt: 1_000 + 125_000 });
     const row = renderRow('t-1', 1, 'completed');
     const nameEl = screen.getByText('coder-fix');
@@ -157,7 +160,10 @@ describe('ReceiptRow — 容器定值（§7.3：淡底 / 左条 / 图标 / 文�
     const summaryEl = screen.getByText('修复回调');
     expect(summaryEl.className).toContain('text-secondary');
     expect(summaryEl.className).toContain('truncate');
-    expect(screen.getByText('2分 05秒').className).toContain('text-tertiary');
+    // 右侧一段（AL-R27 预览定值）：耗时与落库时刻同 span、同款 11px text-tertiary、分隔符「 · 」
+    const metaEl = screen.getByText('2分 05秒 · 14:05');
+    expect(metaEl.className).toContain('text-tertiary');
+    expect(metaEl.className).toContain('text-[11px]');
     // 行基字号 12px（§7.3「文本 12px」）
     expect(row.className).toContain('text-xs');
   });
@@ -168,7 +174,7 @@ describe('ReceiptRow — 摘要/耗时/点击定位（§7.3 右侧与点击行�
     seedTask({ id: 't-1', startedAt: 1_000, submittedAt: 1_000 + 125_000, title: '修复回调' });
     vi.spyOn(useRunPanelStore.getState(), 'focusChain');
     render(<ReceiptRow message={receipt('t-1', 1, 'completed')} name="coder-fix" cycleNo={2} />);
-    expect(screen.getByRole('button', { name: 'coder-fix，已返回，修复回调，2分 05秒，打开运行面板' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'coder-fix，已返回，修复回调，2分 05秒，14:05，打开运行面板' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button'));
     expect(useRunPanelStore.getState().focusChain).toHaveBeenCalledWith('t-1', 2);
   });
@@ -181,15 +187,16 @@ describe('ReceiptRow — 摘要/耗时/点击定位（§7.3 右侧与点击行�
     expect(useRunPanelStore.getState().focusChain).toHaveBeenCalledWith('t-1', null);
   });
 
-  it('没有任务行（派单空窗/归档）→ 摘要与耗时段如实省略，可达名只剩名字、状态词、打开运行面板', () => {
+  it('没有任务行（派单空窗/归档）→ 摘要与耗时段如实省略，时刻仍在（来自消息行落库时间），可达名只剩名字、状态词、时刻、打开运行面板', () => {
     const row = renderRow('t-1', 1, 'completed');
-    expect(row).toHaveAccessibleName('coder-fix，已返回，打开运行面板');
+    expect(row).toHaveAccessibleName('coder-fix，已返回，14:05，打开运行面板');
+    expect(screen.getByText('14:05').className).toContain('text-tertiary');
   });
 
   it('多行标题 → 摘要取首行（与条目摘要同纪律：CSS truncate 收口）', () => {
     seedTask({ id: 't-1', title: '修复回调\n第二行补充' });
     const row = renderRow('t-1', 1, 'completed');
-    expect(row).toHaveAccessibleName('coder-fix，已返回，修复回调，打开运行面板');
+    expect(row).toHaveAccessibleName('coder-fix，已返回，修复回调，14:05，打开运行面板');
     expect(screen.queryByText(/第二行补充/)).not.toBeInTheDocument();
   });
 });

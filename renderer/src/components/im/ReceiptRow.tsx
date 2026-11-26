@@ -32,6 +32,7 @@ import {
 } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import { parseReceiptMeta } from '../../lib/receipt-meta';
+import { formatHHmm } from '../../lib/time';
 import {
   formatElapsed,
   receiptRowModel,
@@ -97,6 +98,10 @@ export function ReceiptRow({ message, name, cycleNo }: ReceiptRowProps): JSX.Ele
   const StatusIcon = ENTRY_ICON[model.icon];
   // 摘要已在模型里压成首行（无任务行 → null）；耗时口径同条目
   const elapsedText = model.elapsedMs !== null ? formatElapsed(model.elapsedMs) : null;
+  // 落库时刻（AL-R27：预览定值「耗时 · 时刻」——时刻 = 回执行这一行落库的时间，
+  // 来自消息行自身 createdAt，恒在场；格式复用消息时间单源 formatHHmm，与
+  // MessageFrame 头部时间同款）
+  const timeText = formatHHmm(message.createdAt);
 
   // 点击整行 → 运行面板链级定位（§7.3「同条目」）：taskId 来自结构化标记
   // （parse 已验证非空），恒有链级目标——focusChain(taskId, cycleNo)，cycleNo
@@ -106,15 +111,21 @@ export function ReceiptRow({ message, name, cycleNo }: ReceiptRowProps): JSX.Ele
     focusChain(meta.taskId, cycleNo);
   };
 
+  // 耗时 · 时刻（AL-R27 预览定值，分隔符「 · 」）：耗时缺省（无任务行/缺界点）
+  // 时只显示时刻——时刻来自消息行本身，恒在场，右侧段恒渲染
+  const metaText = elapsedText !== null ? `${elapsedText} · ${timeText}` : timeText;
+
   /**
-   * 整行可达名（§7.3「同条目的可达名纪律」）：名字，状态词，摘要，耗时，打开
-   * 运行面板；摘要/耗时缺省时该段整段省略（Label in Name——可达名含全部可见文本）。
+   * 整行可达名（§7.3「同条目的可达名纪律」+ AL-R27）：名字，状态词，摘要，耗时，
+   * 时刻，打开运行面板；摘要/耗时缺省时该段整段省略（时刻恒在），Label in
+   * Name——可达名含全部可见文本。
    */
   const ariaLabel = [
     name,
     model.statusWord,
     ...(model.summary !== null ? [model.summary] : []),
     ...(elapsedText !== null ? [elapsedText] : []),
+    timeText,
     '打开运行面板',
   ].join('，');
 
@@ -141,10 +152,8 @@ export function ReceiptRow({ message, name, cycleNo }: ReceiptRowProps): JSX.Ele
           {model.summary}
         </span>
       )}
-      {/* 右侧：耗时（11px text-tertiary，口径同条目）+「打开运行面板」图标 */}
-      {elapsedText !== null && (
-        <span className="ml-auto shrink-0 whitespace-nowrap text-[11px] text-tertiary">{elapsedText}</span>
-      )}
+      {/* 右侧一段（§7.3 + AL-R27）：「耗时 · 时刻」同款 11px text-tertiary +「打开运行面板」图标 */}
+      <span className="ml-auto shrink-0 whitespace-nowrap text-[11px] text-tertiary">{metaText}</span>
       <PanelRightOpen size={12} strokeWidth={1.75} aria-hidden className="shrink-0 text-tertiary" />
     </button>
   );

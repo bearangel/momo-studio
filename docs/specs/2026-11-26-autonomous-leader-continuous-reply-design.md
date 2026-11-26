@@ -338,9 +338,11 @@
 | 图标 | 12px、描边 1.75：完成 `CircleCheck`、失败 `CircleX`、中断 `CircleSlash`、需裁决 `Hourglass` |
 | 文本 | 12px：子 agent 名（`text-primary`、500）+ 状态词（同状态色）+ 摘要首行（11px `text-secondary`，超宽截断） |
 | 状态词与色调 | 完成 →「已返回」success；失败 →「失败」error；中断 →「已中断」neutral；需裁决 →「待你裁决」warning |
-| 右侧 | 耗时（11px `text-tertiary`，口径同条目）+ `PanelRightOpen` 12px `text-tertiary` |
+| 右侧 | 耗时 · 时刻（耗时 11px `text-tertiary` 口径同条目；时刻 = 回执行落库的时刻，`HH:MM`，同耗时样式）+ `PanelRightOpen` 12px `text-tertiary` |
 | 点击 | 打开运行面板并定位到该链（`focusChain`，同条目） |
-| 可达名 | `名字，状态词，摘要，耗时，打开运行面板`（同条目的可达名纪律） |
+| 可达名 | `名字，状态词，摘要，耗时，时刻，打开运行面板`（同条目的可达名纪律） |
+
+修订（2026-11-27 实施期，AL-R27）：预览页的回执行右侧带落库时刻，定值表誊写时遗漏，现补回。
 
 子 agent 名、标题、耗时的来源与 `SubAgentEntry` 同源（`taskId` → task store 与 lane store，`lib/sub-agent-entry.ts`）。回执行行自身只带 `taskId` 与结构化标记（§8）。
 
