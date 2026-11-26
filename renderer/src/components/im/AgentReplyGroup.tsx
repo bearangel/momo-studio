@@ -16,12 +16,15 @@
 // 数据纪律：
 //   - 状态色不重造：waiting 徽章 warning 淡底引 BADGE_TONE_CLASSES（徽章同源），
 //     流状态徽章/文案/图标引 AgentStreamBubble 的 STATUS_* 表（同源常量）
-//   - 在途口径单源：isDispatchInFlight / isChainInFlight（lib），等待 N = 未闭合
-//     周期链集里 isChainInFlight 为真的条数（与原承接块 carryRows 同口径，排除
-//     组内正文已渲染的链——同链二次视图不重复计数）
+//   - 在途口径单源：isChainInFlight / isChainInFlight（lib），等待 N = 未闭合
+//     周期链集里 isChainInFlight 为真的条数（任务书口径，无排除——组级状态行
+//     只有一个数字，没有「同链二次视图」，排除无依据；C1 修复）
+//   - 终态优先（I1）：末行 failed / aborted / awaiting_renewal 优先于等待态——
+//     错误框与续期卡是用户能继续任务的入口，不被「等待 N 个子 agent」压掉；
+//     非末行的失败回合在该行内挂错误框（改动前每个气泡都有自己的错误框）
 //   - 回执行名（AL-R29 之外的组内呈现）：派发段反查优先、成员表兜底、未知成员
 //     垫底——原 fallbackCarrySegment 的取法
-import { useMemo } from 'react';
+import { memo, useMemo } from 'react';
 import { Hourglass, Loader2 } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import type { StreamState } from '../../stores/stream.store';
@@ -137,8 +140,14 @@ export function resolveReceiptAgentName(
  * 组内单个 agent 行（自订阅该行流，50ms flush 只重渲染自己——不拖整组）：
  * 有流内容 → AgentStreamSegments；只有正文 → MarkdownBody；空行 → 不渲染
  * （§7.7 空回合行不渲染占位）。锚点 `msg-<id>` 逐行保留（§7.9）。
+ * memo（I3）：props（message / showInlineError）在组重渲染时引用稳定——流式
+ * 增量批次只重渲染组容器与输出中的行，已结束行（及其 Markdown 解析）零跟随。
  */
-function GroupAgentRow({ message }: { message: ImMessage }) {
+const GroupAgentRow = memo(function GroupAgentRow({ message, showInlineError }: {
+  message: ImMessage;
+  /** 非末行 = true：该行自身的失败错误框在行内挂（末行走组级状态行，不重复） */
+  showInlineError: boolean;
+}) {
   const stream = useStreamStore((s) => s.streams.get(message.id));
   if (isBlankAgentRow(message, stream)) return null;
   return (
@@ -150,6 +159,12 @@ function GroupAgentRow({ message }: { message: ImMessage }) {
             message={message}
             isStreaming={stream.status === 'streaming'}
           />
+          {/* 行内错误框（I1）：非末行的失败回合——改动前每个气泡都有自己的
+              错误框；末行的错误框在组级状态行（不重复渲染） */}
+          {showInlineError &&
+            stream.status !== 'streaming' &&
+            stream.status !== 'awaiting_renewal' &&
+            stream.error && <StreamErrorBox error={stream.error} />}
           {/* 变更 chip（AL-R30）：与改动前的气泡同位同行级——该行内容底部、
               下一行之前；条件与气泡一致（不在输出中且非 aborted）。纯正文行
               走静态气泡口径，不挂（气泡今天的静态分支同样不挂） */}
@@ -162,7 +177,7 @@ function GroupAgentRow({ message }: { message: ImMessage }) {
       )}
     </div>
   );
-}
+});
 
 interface Props {
   /** 组的 agent sender（分组规则记下的 agent） */
@@ -238,32 +253,10 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
   // §7.7：整组只有空行 → 不渲染该组（无外框、无头部）
   const allBlank = agentRows.every((m, i) => isBlankAgentRow(m, rowStreams[i]));
 
-  // 组内正文已渲染的链（P3-R13 组级化）：这些链不计入 waiting N——同链二次
-  // 视图不重复计数
-  const bodyTaskIds = useMemo(() => {
-    const ids = new Set<string>();
-    const streams = useStreamStore.getState().streams;
-    for (const m of agentRows) {
-      for (const d of streams.get(m.id)?.dispatches ?? []) {
-        const taskId = streamTaskIdMap.get(d.subStreamSessionId);
-        if (taskId !== undefined) ids.add(taskId);
-      }
-    }
-    return ids;
-  }, [agentRows, streamTaskIdMap]);
-
-  // 链状态门控 key（组内派发段 + 未闭合周期链集的 task 状态 / lane 相位）：
-  // tasks/lanes 非响应式读取的重算门（P1-1 惯例）
+  // 链状态门控 key（未闭合周期链集的 task 状态 / lane 相位）：tasks/lanes 非响应
+  // 式读取的重算门（P1-1 惯例）
   const aggregateTaskKey = useTaskStore((s) => {
     let key = '';
-    const streams = useStreamStore.getState().streams;
-    for (const m of agentRows) {
-      for (const d of streams.get(m.id)?.dispatches ?? []) {
-        const id = streamTaskIdMap.get(d.subStreamSessionId);
-        const t = id !== undefined ? s.tasks.find((row) => row.id === id) : undefined;
-        key += `${id ?? '?'}:${t?.status ?? 'none'};`;
-      }
-    }
     for (const id of openCycleEntry?.taskIds ?? []) {
       key += `${id}:${s.tasks.find((row) => row.id === id)?.status ?? 'none'};`;
     }
@@ -271,41 +264,52 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
   });
   const aggregateLaneKey = useLaneStore((s) => {
     let key = '';
-    const streams = useStreamStore.getState().streams;
-    for (const m of agentRows) {
-      for (const d of streams.get(m.id)?.dispatches ?? []) {
-        const id = streamTaskIdMap.get(d.subStreamSessionId);
-        key += `${id ?? '?'}:${(id !== undefined ? s.laneStatusByTask.get(id)?.phase : undefined) ?? 'none'};`;
-      }
-    }
     for (const id of openCycleEntry?.taskIds ?? []) {
       key += `${id}:${s.laneStatusByTask.get(id)?.phase ?? 'none'};`;
     }
     return key;
   });
 
-  // 未闭合周期链集的在途数（§7.4 waiting N）：isChainInFlight 为真的条数
-  //（任务行/live 推送合成相位 ≠ terminal；与原承接块 carryRows 同口径）
+  // 未闭合周期链集的在途数（§7.4 waiting N）：isChainInFlight 为真的条数。
+  // C1 修复：不排除本组派出的链——组级状态行只有一个数字，没有「同链二次
+  // 视图」可重复，排除无依据（旧承接块的排除只针对其条目重复视图）；派单
+  // 空窗期（子消息行未落库）链同样计入，子行落库后计数不翻转
   const openCycleInFlight = useMemo(() => {
     if (openCycleEntry === null) return 0;
     const tasks = useTaskStore.getState().tasks;
     const lanes = useLaneStore.getState().laneStatusByTask;
     let n = 0;
     for (const taskId of openCycleEntry.taskIds) {
-      if (bodyTaskIds.has(taskId)) continue;
       const task = tasks.find((row) => row.id === taskId);
       if (isChainInFlight(task, lanes.get(taskId))) n += 1;
     }
     return n;
     // aggregateTaskKey/aggregateLaneKey 门控：链状态无变化不重算
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [openCycleEntry, bodyTaskIds, aggregateTaskKey, aggregateLaneKey]);
+  }, [openCycleEntry, aggregateTaskKey, aggregateLaneKey]);
 
   // 组级聚合计数（§7.4「计数跨组聚合」）：各行族计数求和（own 含 roll 族）+
-  // 派发段在途求和。key 门控同 P1-1 惯例（族内工具数 / 链状态无变化不重算）
+  // 派发段在途求和。
+  // I4 修复：key 覆盖流族各行的工具数（roll 族 / 子链行）——子链流新增工具
+  // 调用时计数实时跟随（原 key 只盯组内 agent 行自己的流，子链增量不触发）。
+  const familyRowIds = useMemo(() => {
+    const ids: string[] = [];
+    for (const m of agentRows) {
+      if (m.streamSessionId === null) continue;
+      const base = m.streamSessionId.split('#')[0]!;
+      for (const sm of sessionMessages ?? []) {
+        if (sm.segmentOf !== null) continue;
+        const inFamily =
+          (sm.parentStreamSessionId !== null && sm.parentStreamSessionId.split('#')[0] === base) ||
+          (sm.parentStreamSessionId === null && sm.streamSessionId !== null && sm.streamSessionId.split('#')[0] === base);
+        if (inFamily && !ids.includes(sm.id)) ids.push(sm.id);
+      }
+    }
+    return ids;
+  }, [agentRows, sessionMessages]);
   const familyCountKey = useStreamStore((s) => {
     let key = '';
-    for (const m of agentRows) key += `${s.streams.get(m.id)?.toolCalls.length ?? 0},`;
+    for (const id of familyRowIds) key += `${s.streams.get(id)?.toolCalls.length ?? 0},`;
     return key;
   });
   const aggregate = useMemo(() => {
@@ -336,11 +340,23 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [agentRows, sessionMessages, streamTaskIdMap, familyCountKey, aggregateTaskKey, aggregateLaneKey]);
 
-  // 组态判定（§7.4 三态）
-  const runState = deriveGroupRunState(rowStreams, openCycleInFlight);
-
+  // 末行与末行流（组态判定与终态字共用）
   const lastAgentRow = agentRows[agentRows.length - 1];
   const lastStream = rowStreams[rowStreams.length - 1];
+  // 终态字（§7.4）：末行流状态（无流末行 → 已结束）
+  const endedStatus: StreamState['status'] = lastStream?.status ?? 'done';
+
+  // 组态判定（§7.4 三态）＋ 终态优先（I1）：末行 failed / aborted / awaiting_renewal
+  // 优先于等待态——错误框与续期卡是用户能继续任务的入口，任何时候不被
+  // 「等待 N 个子 agent」压掉（组内仍有行在输出时 streaming 仍最优先）
+  const hasStreamingRow = rowStreams.some((s) => s?.status === 'streaming');
+  const lastTerminalCritical =
+    !hasStreamingRow &&
+    (endedStatus === 'failed' || endedStatus === 'aborted' || endedStatus === 'awaiting_renewal');
+  const runState = lastTerminalCritical
+    ? { kind: 'ended' as const }
+    : deriveGroupRunState(rowStreams, openCycleInFlight);
+
   // 断开衔接（§7.4）：continuedBelow 为真且末行已断开（末行 ssi 在滚动集里）、
   // 且末行不在输出中——流式文案优先（「处理中」不该被覆盖）
   const continuedLabel =
@@ -349,8 +365,6 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
     lastAgentRow.streamSessionId !== null &&
     rolledStreamIds.has(lastAgentRow.streamSessionId) &&
     lastStream?.status !== 'streaming';
-  // 终态字（§7.4）：末行流状态（无流末行 → 已结束）
-  const endedStatus: StreamState['status'] = lastStream?.status ?? 'done';
   // 组正文（复制取整组正文——回执行不是正文）
   const groupBody = agentRows
     .map((m) => m.body.trim())
@@ -393,7 +407,11 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
             />
           </div>
         ) : (
-          <GroupAgentRow key={m.id} message={m} />
+          <GroupAgentRow
+            key={m.id}
+            message={m}
+            showInlineError={lastAgentRow === undefined || m.id !== lastAgentRow.id}
+          />
         ),
       )}
 
@@ -402,7 +420,7 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
         className="mt-2 flex flex-col gap-1 border-t border-subtle pt-1.5 text-[11px]"
         data-testid="reply-group-status"
       >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
           {runState.kind === 'streaming' && (
             <span
               className={cn('inline-flex h-5 items-center gap-1 rounded px-2 font-medium', STATUS_TONE.streaming)}

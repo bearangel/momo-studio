@@ -7,11 +7,23 @@
 //   - AgentReplyGroup（§7.2 外框定值逐项、§7.7 空回合、§7.4 组级状态行三态、
 //     AL-R28 回执行外边距、AL-R29 之外的组内呈现、continuedBelow 断开衔接文案）
 // mock 纪律：store 边界真实 zustand store（setState 种入）——同 AgentStreamBubble.test。
+// MarkdownBody 计数包装（I3 探针）：透传真实组件只计数，渲染行为零改变——
+// 组内已结束行的正文重解析次数由此观测（memo 生效 → 流式增量批次不再计数）。
+const { mdBodyCalls } = vi.hoisted(() => ({ mdBodyCalls: [] as string[] }));
+vi.mock('./MarkdownBody', async () => {
+  const actual = await vi.importActual<typeof import('./MarkdownBody')>('./MarkdownBody');
+  const Counting = (props: ComponentProps<typeof actual.MarkdownBody>) => {
+    mdBodyCalls.push(typeof props.children === 'string' ? props.children : '');
+    return <actual.MarkdownBody {...props} />;
+  };
+  return { MarkdownBody: Counting };
+});
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, act } from '@testing-library/react';
 import type { RenderResult } from '@testing-library/react';
+import type { ComponentProps } from 'react';
 import type { StreamState, StreamSegment } from '../../stores/stream.store';
-import type { ImMessage, JournalEntryView, LaneStatus, TaskRow, WorkspaceAgentMember } from '../../ipc/types';
+import type { ImMessage, JournalEntryView, LaneStatus, MessageEventRow, TaskRow, WorkspaceAgentMember } from '../../ipc/types';
 import { groupTimelineRows } from '../../lib/reply-group';
 import { deriveGroupRunState, AgentReplyGroup } from './AgentReplyGroup';
 import { AgentStreamSegments, StreamStatusRow } from './AgentStreamBubble';
@@ -221,6 +233,7 @@ beforeEach(() => {
   useLaneStore.setState({ laneStatusByTask: new Map() });
   useAgentStore.setState({ members: [] });
   journalListMock.mockReset().mockResolvedValue([]);
+  mdBodyCalls.length = 0;
   // ChangesChip 挂载即懒查 journal（ipc 链路 → window.api.journal.list）
   (globalThis as unknown as { window: { api: unknown } }).window.api = {
     journal: { list: journalListMock },
@@ -503,5 +516,210 @@ describe('AgentReplyGroup — 变更 chip 与撤回入口（AL-R30）', () => {
     });
     const { queryByTestId } = renderGroup([last]);
     expect(queryByTestId('turn-undo-button')).not.toBeInTheDocument();
+  });
+});
+
+describe('AgentReplyGroup — 修复环第 1 轮（C1 / I1 / I3 / I4）', () => {
+  /** 工具调用一条（流富内容的低成本构造） */
+  const oneTool = { callId: 'c1', toolName: 'read_file', args: {}, result: 'ok', success: true };
+
+  /**
+   * C1 主场景种子（设计附录 A 第 2 步）：open 周期（t-1/t-2）+ 主 agent 行
+   * （派发段两段、终态 done——派出后收工）+ 两条子消息行（taskId 反查命中）
+   * + 两链在途。夹具必须真的构造出出问题的路径：派发段在场（否则组级
+   * bodyTaskIds 为空集，绕开排除逻辑）、子消息行在场（否则反查 miss）。
+   */
+  function seedDispatchedAndWait(): ImMessage {
+    const pmRow = makeMsg({ id: 'm-pm', streamSessionId: 'pm-1', body: '派出后收工' });
+    const child1 = makeMsg({
+      id: 'm-c1', sender: '@sub:server', streamSessionId: 'ss-1',
+      parentStreamSessionId: 'pm-1', taskId: 't-1',
+    });
+    const child2 = makeMsg({
+      id: 'm-c2', sender: '@sub:server', streamSessionId: 'ss-2',
+      parentStreamSessionId: 'pm-1', taskId: 't-2',
+    });
+    useSessionStore.setState({
+      messagesBySession: new Map([['ses-1', [anchorRow('an-1', ['t-1', 't-2']), pmRow, child1, child2]]]),
+    });
+    useStreamStore.setState({
+      streams: new Map([
+        [
+          pmRow.id,
+          makeStream({
+            messageId: pmRow.id,
+            status: 'done',
+            text: '两个子 agent 还在跑，我收工等结果。',
+            dispatches: [
+              { callId: 'd1', toolName: 'dispatch:研究员', subStreamSessionId: 'ss-1', subAgentName: '研究员', task: '', status: 'completed' },
+              { callId: 'd2', toolName: 'dispatch:码农', subStreamSessionId: 'ss-2', subAgentName: '码农', task: '', status: 'completed' },
+            ],
+          }),
+        ],
+      ]),
+    });
+    useTaskStore.setState({
+      tasks: [makeTask({ id: 't-1', status: 'in_progress' }), makeTask({ id: 't-2', status: 'in_progress' })],
+    });
+    useLaneStore.setState({
+      laneStatusByTask: new Map([
+        ['t-1', makeLane({ taskId: 't-1', phase: 'active' })],
+        ['t-2', makeLane({ taskId: 't-2', phase: 'active' })],
+      ]),
+    });
+    return pmRow;
+  }
+
+  it('等待态计数含本组派出的链：派发段在场 + 子消息行在场 + 两链在途 → 等待 2（C1）', () => {
+    const pmRow = seedDispatchedAndWait();
+    const { getByTestId } = renderGroup([pmRow]);
+    expect(getByTestId('reply-group-status')).toHaveTextContent('等待 2 个子 agent 返回');
+    expect(getByTestId('reply-group-status').textContent).not.toContain('已结束');
+  });
+
+  it('链收口后等待态退场：两链终态 → 已结束（C1 的对照）', () => {
+    const pmRow = seedDispatchedAndWait();
+    useTaskStore.setState({
+      tasks: [makeTask({ id: 't-1', status: 'completed' }), makeTask({ id: 't-2', status: 'completed' })],
+    });
+    useLaneStore.setState({
+      laneStatusByTask: new Map([
+        ['t-1', makeLane({ taskId: 't-1', phase: 'terminal' })],
+        ['t-2', makeLane({ taskId: 't-2', phase: 'terminal' })],
+      ]),
+    });
+    const { getByTestId } = renderGroup([pmRow]);
+    expect(getByTestId('reply-group-status')).toHaveTextContent('已结束');
+    expect(getByTestId('reply-group-status').textContent).not.toContain('等待');
+  });
+
+  it('非末行的失败回合：错误框在该行内可见（I1）', () => {
+    const failedRow = makeMsg({ id: 'm-f', streamSessionId: 'ss-f' });
+    useStreamStore.setState({
+      streams: new Map([
+        [failedRow.id, makeStream({ messageId: failedRow.id, status: 'failed', error: '派发后回合失败：模型服务不可用', toolCalls: [oneTool] })],
+      ]),
+    });
+    useTaskStore.setState({ tasks: [makeTask({ id: 't-r1' })] });
+    useAgentStore.setState({ members: [makeMember({ instanceId: 'inst-coder', agentName: 'coder-fix' })] });
+    const okRow = makeMsg({ id: 'm-ok', body: '后续完成' });
+    const { container } = renderGroup([failedRow, receiptRow('r1', 'coder-fix'), okRow]);
+    // 错误文案在该行的锚点容器内（行级挂载——非末行），而不是组级状态行
+    const wrap = document.getElementById('msg-m-f');
+    expect(wrap).not.toBeNull();
+    expect(wrap!.textContent).toContain('派发后回合失败：模型服务不可用');
+    expect(container.querySelector('[data-testid="reply-group-status"]')!.textContent).not.toContain(
+      '派发后回合失败：模型服务不可用',
+    );
+  });
+
+  it('末行失败且周期内有在途链：错误框与「出错」优先于等待态（I1）', () => {
+    const pmRow = makeMsg({ id: 'm-pm2', streamSessionId: 'pm-2' });
+    useSessionStore.setState({
+      messagesBySession: new Map([['ses-1', [anchorRow('an-1', ['t-1']), pmRow]]]),
+    });
+    useStreamStore.setState({
+      streams: new Map([
+        [pmRow.id, makeStream({ messageId: pmRow.id, status: 'failed', error: '派发后回合失败', toolCalls: [oneTool] })],
+      ]),
+    });
+    useTaskStore.setState({ tasks: [makeTask({ id: 't-1', status: 'in_progress' })] });
+    useLaneStore.setState({
+      laneStatusByTask: new Map([['t-1', makeLane({ taskId: 't-1', phase: 'active' })]]),
+    });
+    const { getByTestId } = renderGroup([pmRow]);
+    const status = getByTestId('reply-group-status');
+    expect(status).toHaveTextContent('出错');
+    expect(status).toHaveTextContent('派发后回合失败');
+    expect(status.textContent).not.toContain('等待');
+  });
+
+  it('末行待续期且周期内有在途链：续期卡不被等待态压掉（I1）', () => {
+    const pmRow = makeMsg({ id: 'm-pm3', streamSessionId: 'pm-3' });
+    useSessionStore.setState({
+      messagesBySession: new Map([['ses-1', [anchorRow('an-1', ['t-1']), pmRow]]]),
+    });
+    useStreamStore.setState({
+      streams: new Map([
+        [pmRow.id, makeStream({ messageId: pmRow.id, status: 'awaiting_renewal', toolCalls: [oneTool] })],
+      ]),
+    });
+    useTaskStore.setState({ tasks: [makeTask({ id: 't-1', status: 'in_progress' })] });
+    useLaneStore.setState({
+      laneStatusByTask: new Map([['t-1', makeLane({ taskId: 't-1', phase: 'active' })]]),
+    });
+    const { getByTestId } = renderGroup([pmRow]);
+    expect(getByTestId('reply-group-status').textContent).not.toContain('等待');
+    expect(getByTestId('reply-group-status')).toHaveTextContent('待续期');
+    // 续期卡入口在场（用户能继续任务的入口——任何时候不被等待态压掉）
+    expect(screen.getByRole('button', { name: '继续任务' })).toBeInTheDocument();
+  });
+
+  it('流式增量到来时，已结束行的正文不再重解析（I3：行组件 memo）', () => {
+    const DONE_TEXT = '已结束行的唯一正文';
+    const doneRow = makeMsg({ id: 'm-done', streamSessionId: 'ss-done' });
+    const streamingRow = makeMsg({ id: 'm-live', streamSessionId: 'ss-live' });
+    useStreamStore.setState({
+      streams: new Map([
+        [doneRow.id, makeStream({ messageId: doneRow.id, status: 'done', text: DONE_TEXT, toolCalls: [oneTool] })],
+        [streamingRow.id, makeStream({ messageId: streamingRow.id, status: 'streaming', thinking: '' })],
+      ]),
+    });
+    renderGroup([doneRow, streamingRow]);
+    const doneCallsOf = (): number => mdBodyCalls.filter((c) => c.includes(DONE_TEXT)).length;
+    expect(doneCallsOf()).toBe(1);
+    // 流式行的 thinking 增量批次 ×5：组重渲染，但已结束行（memo）不跟随——
+    // 其正文不再被重解析（修复前：每批 1 次，5 批 5 次）
+    act(() => {
+      for (let i = 0; i < 5; i++) {
+        useStreamStore.getState().applyEventBatch([
+          { id: `x${i}`, messageId: streamingRow.id, seq: i, eventType: 'thinking_delta', payload: { delta: '想' }, createdAt: i + 1 },
+        ]);
+      }
+    });
+    expect(doneCallsOf()).toBe(1);
+    // 对照：流式行自己的正文段（无 text 段 → 不产生计数）不误证——断言只盯 DONE_TEXT
+  });
+
+  it('组级聚合计数实时跟随子链工具数（I4：key 覆盖流族各行）', () => {
+    const pmRow = makeMsg({ id: 'm-pm4', streamSessionId: 'pm-4' });
+    const child = makeMsg({
+      id: 'm-sub4', sender: '@sub:server', streamSessionId: 'ss-4',
+      parentStreamSessionId: 'pm-4', taskId: 't-4',
+    });
+    useSessionStore.setState({
+      messagesBySession: new Map([['ses-1', [pmRow, child]]]),
+    });
+    useStreamStore.setState({
+      streams: new Map([
+        [
+          pmRow.id,
+          makeStream({
+            messageId: pmRow.id,
+            status: 'streaming',
+            toolCalls: [oneTool],
+            dispatches: [
+              { callId: 'd1', toolName: 'dispatch:研究员', subStreamSessionId: 'ss-4', subAgentName: '研究员', task: '', status: 'completed' },
+            ],
+          }),
+        ],
+        // 子流初始零工具（后续工具数经 applyEventBatch 的真实重聚合路径加入——
+        // 直种的流会被批次按 events 重聚合替换，不能混用两种来源）
+        [child.id, makeStream({ messageId: child.id, status: 'streaming' })],
+      ]),
+    });
+    const { getByTestId } = renderGroup([pmRow]);
+    // 初始：own 1 + 子链 0 → 「已调用工具 1 次」（sub=0 不拼「含子链」段）
+    expect(getByTestId('reply-group-status')).toHaveTextContent('已调用工具 1 次');
+    expect(getByTestId('reply-group-status').textContent).not.toContain('含子链');
+    // 子链流新增 3 次工具调用（applyEventBatch 重聚合——与生产同路径）→ 含子链 3
+    act(() => {
+      const batch: MessageEventRow[] = [0, 1, 2].flatMap((i): MessageEventRow[] => [
+        { id: `s${i}a`, messageId: child.id, seq: i * 2, eventType: 'tool_call_start', payload: { callId: `nc${i}`, toolName: 'bash', args: {} }, createdAt: i + 1 },
+        { id: `s${i}b`, messageId: child.id, seq: i * 2 + 1, eventType: 'tool_call_result', payload: { callId: `nc${i}`, result: 'ok', success: true }, createdAt: i + 2 },
+      ]);
+      useStreamStore.getState().applyEventBatch(batch);
+    });
+    expect(getByTestId('reply-group-status')).toHaveTextContent('已调用工具 1 次（含子链 3）');
   });
 });

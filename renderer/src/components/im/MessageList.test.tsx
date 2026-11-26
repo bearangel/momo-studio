@@ -131,6 +131,14 @@ function renderWith(messages: ImMessage[]): void {
   render(<MessageList />);
 }
 
+/** 顶层渲染单元计数（Task 11 组化后）：回复组外框 + 独立行气泡桩 */
+function topUnitCount(): number {
+  return (
+    document.querySelectorAll('[data-testid="reply-group-box"]').length +
+    screen.queryAllByTestId('bubble').length
+  );
+}
+
 beforeEach(() => {
   // jsdom 未实现 Element.scrollTo，MessageList 的滚动 useEffect 依赖它
   window.HTMLElement.prototype.scrollTo = () => {};
@@ -153,6 +161,8 @@ describe('MessageList v1.4 过滤', () => {
     ]);
     expect(screen.getByText('普通消息')).toBeInTheDocument();
     expect(screen.queryByText('委派内容')).not.toBeInTheDocument();
+    // 顶层渲染单元恰 1（普通 agent 行成组；dispatch 行被过滤不占位）
+    expect(topUnitCount()).toBe(1);
   });
 
   it('过滤 io.momo-studio.task_reply 事件', () => {
@@ -166,6 +176,7 @@ describe('MessageList v1.4 过滤', () => {
     ]);
     expect(screen.getByText('用户提问')).toBeInTheDocument();
     expect(screen.queryByText('回执内容')).not.toBeInTheDocument();
+    expect(topUnitCount()).toBe(1);
   });
 
   it('过滤含 parentStreamSessionId 的 m.room.message', () => {
@@ -180,6 +191,7 @@ describe('MessageList v1.4 过滤', () => {
     expect(screen.getByText('PM 回复')).toBeInTheDocument();
     // 子 agent 回复被过滤（应由 PM 气泡的 dispatch chip 承载，不独立渲染）
     expect(screen.queryByText('子 agent 嵌套回复')).not.toBeInTheDocument();
+    expect(topUnitCount()).toBe(1);
   });
 
   it('普通消息 + 三类过滤事件混合 → 仅普通消息渲染', () => {
@@ -207,6 +219,9 @@ describe('MessageList v1.4 过滤', () => {
     expect(screen.queryByText('委派')).not.toBeInTheDocument();
     expect(screen.queryByText('回执')).not.toBeInTheDocument();
     expect(screen.queryByText('子回复')).not.toBeInTheDocument();
+    // 顶层渲染单元恰 1：两条普通行是同一 agent 的连续行，中间的被过滤行不
+    // 打断分组 → 同框（过滤断言与分组断言各司其职）
+    expect(topUnitCount()).toBe(1);
   });
 
   it('无 parentStreamSessionId 的普通 m.room.message 不被过滤', () => {
@@ -219,9 +234,10 @@ describe('MessageList v1.4 过滤', () => {
     ]);
     // 仅含 streamSessionId（非 parent_）的消息应正常渲染
     expect(screen.getByText('正常 agent 回复')).toBeInTheDocument();
+    expect(topUnitCount()).toBe(1);
   });
 
-  it('全部消息都被过滤时 → 渲染空（不报错，无 bubble）', () => {
+  it('全部消息都被过滤时 → 渲染空（不报错，无顶层渲染单元）', () => {
     renderWith([
       makeMsg({
         id: 'm1',
@@ -229,7 +245,12 @@ describe('MessageList v1.4 过滤', () => {
         eventType: 'io.momo-studio.dispatch',
       }),
     ]);
+    // Task 11 组化后的顶层渲染单元 = 回复组外框 + 独立行气泡桩；被过滤的行
+    // 两者都不产生（计数断言在组化后依然有效，不空转）
+    expect(document.querySelectorAll('[data-testid="reply-group-box"]')).toHaveLength(0);
     expect(screen.queryAllByTestId('bubble')).toHaveLength(0);
+    expect(document.querySelectorAll('[id^="msg-"]')).toHaveLength(0);
+    expect(screen.queryByText('委派')).not.toBeInTheDocument();
   });
 });
 
@@ -343,6 +364,8 @@ describe('MessageList v2.0 分段行渲染契约（富信息不丢）', () => {
     // 分段行是 body 快照冗余，不独立渲染
     expect(screen.queryByText('第一段快照')).not.toBeInTheDocument();
     expect(screen.queryByText('第二段快照')).not.toBeInTheDocument();
+    // 顶层渲染单元恰 2：用户消息桩 + 父消息组
+    expect(topUnitCount()).toBe(2);
   });
 
   it('孤儿分段行（父消息不在当前列表）同样不渲染（数据异常走数据修复，UI 不兜底）', () => {
@@ -357,6 +380,7 @@ describe('MessageList v2.0 分段行渲染契约（富信息不丢）', () => {
     ]);
     expect(screen.getByText('普通消息')).toBeInTheDocument();
     expect(screen.queryByText('孤儿分段')).not.toBeInTheDocument();
+    expect(topUnitCount()).toBe(1);
   });
 });
 
@@ -973,12 +997,13 @@ describe('MessageList 回复组呈现（Task 11）', () => {
     expect(boxOf()).toBe(2);
   });
 
-  it('旧会话单回合呈现不变（一个用户消息 + 一个 agent 行 = 一个组）', () => {
+  it('旧会话的单回合呈现为一个回复组（§7.8 同规则渲染、无迁移——外框是用户的明确选择）', () => {
     renderWith([
       makeMsg({ id: 'u1', sender: 'owner', body: '问题' }),
       makeMsg({ id: 'a1', sender: 'agent-x', body: '回答' }),
     ]);
-    expect(boxOf()).toBe(1);
+    // 单回合 = 一个组（恰一个外框），正文在场
+    expect(document.querySelectorAll('[data-testid="reply-group-box"]')).toHaveLength(1);
     expect(screen.getByText('回答')).toBeInTheDocument();
   });
 
