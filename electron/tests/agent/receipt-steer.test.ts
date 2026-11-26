@@ -743,4 +743,72 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     expect(followMsg!.content).toContain('已发出追问');
     expect(followMsg!.content).not.toContain('上一轮仍在进行中');
   });
+
+  it('C9：已读的回执写进缓存——同回合再次 wait_chains 该链立即返回（不注册无生产者的等待）', async () => {
+    // 场景（Task 5 报告 §必带项 9）：链注入并确认后仍在周期链集内（未验收），
+    // 同回合再次 wait_chains 时准入只查缓存 / 周期链集 / 在册——无缓存会在册
+    // 命中并注册一个没有任何生产者的等待（主进程不会重投已确认的回执）。
+    // drain 消费回执即写缓存后，再次 wait_chains 命中缓存立即返回。
+    const cfg = makeConfig();
+    // 裸派发 + 链入周期链集（wait_chains 准入门 ② 的前提）
+    executeDispatch('ui', '已完成再等的任务', cfg, 'ss-r-c9', 'ss-pm-c9', sessChatId);
+    const taskId = dispatchContents()[0]!.task_id as string;
+    handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1, taskIds: [taskId] });
+
+    const cW1 = { id: 'cW1', name: 'wait_chains', arguments: { taskIds: [taskId] } };
+    const cW2 = { id: 'cW2', name: 'wait_chains', arguments: { taskIds: [taskId] } };
+    mockRounds([
+      { deltas: [toolUse(cW1.id, cW1.name, cW1.arguments), done('tool_use')] },
+      // round-2：drain 已在回执（写缓存）→ 本轮 LLM 再次 wait_chains 同链
+      { deltas: [toolUse(cW2.id, cW2.name, cW2.arguments), done('tool_use')] },
+      { deltas: [text('结果在手，收尾'), done('stop')] },
+    ]);
+    const loopPromise = runLoop('ss-pm-c9');
+    // round-1：wait_chains 注册等待挂起
+    await vi.advanceTimersByTimeAsync(0);
+    expect(__pendingWaitCountForTest()).toBe(1);
+    // 回执注入 → 解除挂起（injected 标记）→ 回执进 round-2 上下文并回已读
+    emitReceiptSteer('ss-pm-c9', taskId, 'completed', '结果A 全文');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(internalEvents().filter((e) => e.eventType === RECEIPT_READ_EVENT_TYPE)).toHaveLength(1);
+    // round-2 的再次 wait_chains 命中缓存立即返回——不再注册等待
+    await vi.advanceTimersByTimeAsync(0);
+    expect(__pendingWaitCountForTest()).toBe(0);
+    // 回合末守卫应答 allow（周期链集非空）
+    await waitGuardQuery();
+    handleCycleGuardResponseIpc({ type: 'cycle-guard-response', sessionId: sessChatId, cycleNo: 1, decision: 'allow' });
+    const final = await loopPromise;
+    expect(final).toContain('结果在手，收尾');
+
+    // round-3 的请求里 wait_chains 的 tool 结果 = completed 条目（缓存收割，
+    // 而非挂起超时的降级文案）
+    const round3 = chatStreamMessages()[2]!;
+    const wait2 = round3.find((m) => m.role === 'tool' && m.toolCallId === 'cW2');
+    expect(wait2).toBeDefined();
+    const parsed = JSON.parse(wait2!.content) as WaitChainsResult;
+    expect(parsed.done).toHaveLength(1);
+    expect(parsed.done[0]).toMatchObject({ taskId, status: 'completed' });
+    expect(parsed.done[0]!.body).toBe('结果A 全文');
+  });
+
+  it('C11：静默叫起回合末到达回执 → 再走一轮不压空正文的 assistant 消息', async () => {
+    // 静默回合（正文与 toolCalls 皆空——叫起回合的常见形态）+ 回合末恰有回执
+    // 到达：回合末「压回上下文」的守卫若无条件 push，第二次请求会含
+    // assistant content: '' 并把一个空行定格
+    mockRounds([
+      {
+        deltas: [done('stop')], // 静默：无文本无工具
+        emitAtEnd: () => emitReceiptSteer('ss-c11', 't-c11', 'completed', '迟到的结果'),
+      },
+      { deltas: [text('基于结果继续'), done('stop')] },
+    ]);
+    await runLoop('ss-c11', { turnKind: 'wake' });
+    const round2 = chatStreamMessages()[1]!;
+    // 空正文的 assistant 消息不存在（无 push）
+    expect(
+      round2.some((m) => m.role === 'assistant' && (m.content === '' || m.content === undefined)),
+    ).toBe(false);
+    // 回执照常进上下文、回合继续
+    expect(round2).toContainEqual({ role: 'user', content: '[子 agent 已返回] 迟到的结果' });
+  });
 });

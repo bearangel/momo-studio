@@ -465,7 +465,16 @@ function rebuildStreamMessages(
                 : '[子 agent 已返回] ';
           agg.appendMessage({ role: 'user', content: `${label}${steerBody}` });
         } else {
-          steers.push({ body, ...(context ? { context } : {}) });
+          // 未 drain → 随 resume 载荷重放（C10）：回执标记透传（剥 ReceiptMeta
+          // 的 kind 键——与落库 payload 三键同型），drain 走回执分支而非
+          // [用户中途补充] 重放
+          steers.push({
+            body,
+            ...(context ? { context } : {}),
+            ...(receipt !== null
+              ? { receipt: { taskId: receipt.taskId, round: receipt.round, status: receipt.status } }
+              : {}),
+          });
         }
         break;
       }

@@ -312,6 +312,33 @@ describe('turn-reconstructor：九场景矩阵', async () => {
     expect(turn.degenerate).toBe(false);
   });
 
+  it('7b. 带回执标记的 steer 事件未 drain → 重放项保留 receipt 标记（C10：续跑重放走回执分支）', async () => {
+    insertOwnerMessage(SESSION_ID, '聚合收尾');
+    startStream('ss-steer-receipt');
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-steer-receipt', delta: '进行中' });
+    __flushEventBufferForTest();
+    // 回执注入事件（落库形状三键——stream-relay steer 分支的 payload；
+    // 主进程下发回执但断点前未 drain——崩溃续跑的重放输入）
+    insertRawEvent(
+      streamMessageId('ss-steer-receipt'),
+      'steer',
+      JSON.stringify({
+        body: '子任务结果：构建通过',
+        receipt: { taskId: 't-r1', round: 1, status: 'completed' },
+      }),
+    );
+
+    const turn = await rebuildTurn('ss-steer-receipt');
+
+    // 未 drain → 进 steers[] 且保留 receipt 标记：续跑重放进 pendingSteers 后
+    // 由 drain 走回执分支（贴回执标签 / 清在途 / 回已读），而非按
+    // [用户中途补充] 重放（不确认、不清在途——历史里双份）
+    expect(turn.steers).toEqual([
+      { body: '子任务结果：构建通过', receipt: { taskId: 't-r1', round: 1, status: 'completed' } },
+    ]);
+    expect(turn.degenerate).toBe(false);
+  });
+
   it('8. 未知事件类型（future_thing）→ 跳过不炸，其余事件正常聚合', async () => {
     insertOwnerMessage(SESSION_ID, '分析一下');
     startStream('ss-unknown-1');

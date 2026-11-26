@@ -319,6 +319,14 @@ export interface SteerReplayItem {
   body: string;
   /** steer 到达时的展开上下文；undefined = 无上下文 / 历史载荷（向后兼容） */
   context?: ExpandedContext;
+  /**
+   * 回执注入标记（autonomous-leader Task 5 C10，设计 §6.8）：三键落库形状
+   * （与 stream-relay steer 分支的 payload.receipt 同型，toolCallsUsed 不进
+   * 历史）。断点续跑重放时随项透传——drain 走回执分支（贴回执标签 / 清本地
+   * 在途 / 回已读），而非按 [用户中途补充] 重放（不确认、不清在途——历史里
+   * 双份）。历史载荷无此字段 → undefined（向后兼容）。
+   */
+  receipt?: { taskId: string; round: number; status: import('./receipt-meta').ReceiptStatus };
 }
 
 /**

@@ -100,6 +100,7 @@ import {
   cycleGuardScope,
   waitForCycleGuardDecision,
   resolveCycleInject,
+  cacheReadReceipt,
   resolveCycleEnded,
   dispatchAckText,
   setDispatchTraceEnabled,
@@ -1411,7 +1412,18 @@ export async function runChatLoop(
   // 同步 / steer 事件落库三件事由 drain 统一完成）。不在此预写 mandate.steers：
   // drain 循环自身会 push，预写 = mandate 段与溢出重放双份重复
   if (resumeTurn && resumeTurn.steers.length > 0) {
-    pendingSteers.push(...resumeTurn.steers.map((s) => ({ orig: s.body, context: s.context })));
+    // C10（Task 5）：回执标记随重放透传——历史载荷三键（无 toolCallsUsed），
+    // 补位 0 成 ReceiptSteerMeta（drain 追扣分支 0 不扣：用量经主进程重投面
+    // 记账，此处不凭空补扣）；drain 据此走回执分支（贴标签 / 清在途 / 回已读）
+    pendingSteers.push(
+      ...resumeTurn.steers.map((s) => ({
+        orig: s.body,
+        context: s.context,
+        ...(s.receipt
+          ? { receipt: { ...s.receipt, toolCallsUsed: 0 as number } }
+          : {}),
+      })),
+    );
   }
   // v2.3.1 消息滚动：自上次 roll 后是否产过新文本——drain 时据此决定是否换行
   //（防「连续 steer 在同一等待期」产生空新行，spec §2.2）
@@ -1687,6 +1699,15 @@ export async function runChatLoop(
       // 确认（主进程据此标记送达，回合末未确认的回执会被重投——确认即幂等键）
       if (item.receipt !== undefined) {
         clearLocalInFlight(item.receipt.taskId);
+        // C9（Task 5）：已读回执写进子进程缓存（ack 身份留空——已读确认已在
+        // 上方发出）。链未验收前仍在周期链集内，同回合再次 wait_chains 的准入
+        // 只查缓存 / 周期链集 / 在册——无缓存会在册命中并注册一个没有任何
+        // 生产者的等待（主进程不会重投已确认的回执）；写缓存后命中即返
+        cacheReadReceipt(item.receipt.taskId, {
+          status: item.receipt.status,
+          body: item.orig,
+          toolCallsUsed: item.receipt.toolCallsUsed,
+        });
         if (item.receipt.toolCallsUsed > 0 && budgetRemaining !== Infinity) {
           budgetRemaining -= item.receipt.toolCallsUsed;
         }
@@ -1984,17 +2005,24 @@ export async function runChatLoop(
       // 产物从后续请求的上下文里消失），置「需要滚动」（回执行落新行）后
       // continue 再走一轮。用户中途补充不触发：流末未消费的补充保留在会话
       // 历史（消息已落库），下轮对话可见——既有语义不变。
+      // C11（Task 5）：静默回合（正文与 toolCalls 皆空——叫起回合的常见形态）
+      // 不 push、不置滚动位——push 空正文 assistant 会让下一请求含
+      // `assistant content: ''` 并把一个空行定格；回执行自身落新行（下一轮
+      // drain 时 forceRoll 已带滚动语义），无需空 assistant 占位。
       if (pendingSteers.some((s) => s.receipt !== undefined)) {
-        messages.push({
-          role: 'assistant',
-          content: accumulatedText,
-          ...(toolCalls.length > 0 ? { toolCalls } : {}),
-        });
-        for (const tc of toolCalls) {
-          messages.push({ role: 'tool', content: RECONCILE_UNEXECUTED_TOOL_RESULT, toolCallId: tc.id });
+        const silentRound = accumulatedText === '' && toolCalls.length === 0;
+        if (!silentRound) {
+          messages.push({
+            role: 'assistant',
+            content: accumulatedText,
+            ...(toolCalls.length > 0 ? { toolCalls } : {}),
+          });
+          for (const tc of toolCalls) {
+            messages.push({ role: 'tool', content: RECONCILE_UNEXECUTED_TOOL_RESULT, toolCallId: tc.id });
+          }
+          hasNewTextSinceLastRoll = true;
         }
         accumulatedText = '';
-        hasNewTextSinceLastRoll = true;
         continue;
       }
       process.off('message', abortListener);
