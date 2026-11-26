@@ -48,6 +48,7 @@ import {
 } from '../../src/main/agent/dispatch-registry';
 import { ledgerInsertDispatch } from '../../src/main/agent/dispatch-task-ledger';
 import { TASK_REPLY_EVENT_TYPE } from '../../src/main/agent/dispatch';
+import { rebuildSessionContext } from '../../src/main/agent/turn-reconstructor';
 import type { AgentRunner } from '../../src/main/agent/agent-runner';
 
 const tmpRoot = path.join(
@@ -301,5 +302,20 @@ describe('回执行即时落库统一（D11/D13/D18）', () => {
     insertLegacyReceiptRow('sess-1', 't-3'); // sender=system、带流 id、无 context_json
     expect(hasReceiptRow('sess-1', 't-3', 1)).toBe(true);
     expect(hasReceiptRow('sess-1', 't-3', 2)).toBe(false);
+  });
+
+  it('真实落库的回执行进入后续回合的重建上下文', () => {
+    registerChain({ taskId: 't-1', pmAssignmentId: 'pm-1', sessionId: 'sess-1' });
+    settleViaReply('t-1', 'completed', '做完了');
+    // 端到端（评审 I-1）：persistChainReceipt **真实写出的行**必须能作为用户轮
+    // 被 rebuildSessionContext 重建——写侧（dispatch-receipt-row 本文件的行形状
+    // 用例）与读侧（turn-reconstructor 手抄夹具用例）各自对齐不够，手抄夹具会
+    // 漂移；唯有生产写路径直通读路径才锁得住 D18（回执行进主 agent 历史）。
+    // 红证据：persistChainReceipt 临时带回流 id 时本用例红（行被整族丢弃）。
+    const ctx = rebuildSessionContext('sess-1', { limitTurns: 20, excludeTrailingOwnerRow: false });
+    expect(ctx.messages).toContainEqual({
+      role: 'user',
+      content: expect.stringContaining('做完了'),
+    });
   });
 });

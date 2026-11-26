@@ -687,51 +687,82 @@ describe('②⑤⑥b 主进程侧：裁决 steer 注入 / 回落 / 收割（Rout
     expect(listByTask('T-adj-inject')).toHaveLength(0);
   });
 
-  it('⑤ 裁决注入失败（steer 通道关）→ 回落兜底落【需裁决】行（不唤醒）', async () => {
+  it('⑤ 裁决注入失败（steer 通道关）→ 统一回执行已即时落库（needs_input，无独立【需裁决】行）（不唤醒）', async () => {
     const { svc, pmExec, pmSteerFn } = mkRouter(false);
     await seedDispatch(svc, 'T-adj-fallback', { pmStream: 'ss-pm-dead' });
 
     await reply(svc, 'T-adj-fallback', 'needs_input', ADJUDICATION_BODY);
 
-    // steer 尝试过但通道关（false）→ 兜底落行（不唤醒）
+    // steer 尝试过但通道关（false）→ 无兜底落行（分支已随统一落库退役）；统一
+    // 回执行已在 settle 时即时落库（D11）——该链恰一条 system 行：回执标题开头 +
+    // needs_input 标记 + 裁决材料在正文内（兜底分支若复活多落一行，此处即红）
     expect(pmSteerFn).toHaveBeenCalledTimes(1);
-    const row = listMessagesBySession(sessChatId).find(
-      (r) => r.sender === 'system' && r.body.includes('【需裁决】'),
+    const rows = listMessagesBySession(sessChatId).filter(
+      (r) => r.sender === 'system' && r.taskId === 'T-adj-fallback',
     );
-    expect(row).toBeDefined();
-    expect(row?.taskId).toBe('T-adj-fallback');
-    expect(row?.body).toContain(ADJUDICATION.title);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.body.startsWith('【dispatch 回执自动送达】')).toBe(true);
+    const meta = JSON.parse(rows[0]!.contextJson ?? '{}') as Record<string, unknown>;
+    expect(meta).toMatchObject({
+      kind: 'receipt',
+      taskId: 'T-adj-fallback',
+      status: 'needs_input',
+    });
+    expect(rows[0]!.body).toContain(ADJUDICATION.title);
     expect(pmExec).not.toHaveBeenCalled(); // 不唤醒
   });
 
-  it('⑤ 链无 pmStream 定位键（旧消息残链）→ 直接走兜底落行（不唤醒），零回归', async () => {
+  it('⑤ 链无 pmStream 定位键（旧消息残链）→ 统一回执行即时落库（无独立【需裁决】行）（不唤醒），零回归', async () => {
     const { svc, pmExec, pmSteerFn } = mkRouter(true);
     await seedDispatch(svc, 'T-adj-nostream'); // 无 tool_stream_session_id
 
     await reply(svc, 'T-adj-nostream', 'needs_input', ADJUDICATION_BODY);
     expect(pmSteerFn).not.toHaveBeenCalled(); // 无定位键不尝试 steer——与 P2 行为一致
     expect(pmExec).not.toHaveBeenCalled(); // 不唤醒
-    const row = listMessagesBySession(sessChatId).find(
-      (r) => r.sender === 'system' && r.body.includes('【需裁决】'),
+    // 统一回执行（无兜底分支）：恰一条 system 行，needs_input 标记 + 裁决材料
+    const rows = listMessagesBySession(sessChatId).filter(
+      (r) => r.sender === 'system' && r.taskId === 'T-adj-nostream',
     );
-    expect(row).toBeDefined();
-    expect(row?.taskId).toBe('T-adj-nostream');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.body.startsWith('【dispatch 回执自动送达】')).toBe(true);
+    const meta = JSON.parse(rows[0]!.contextJson ?? '{}') as Record<string, unknown>;
+    expect(meta).toMatchObject({
+      kind: 'receipt',
+      taskId: 'T-adj-nostream',
+      status: 'needs_input',
+    });
+    expect(rows[0]!.body).toContain(ADJUDICATION.prompt);
   });
 
-  it('⑥b-续 主进程收割：注入中断的链 settle done 未落行 → 下一轮重派时 B4(ii) 补落回执行', async () => {
+  it('⑥b-续 主进程收割：注入中断的链 settle done → 回执行即时落库；下一轮重派不新增（无 B4(ii) 补落通道）', async () => {
     const { svc, pmExec } = mkRouter(true);
     await seedDispatch(svc, 'T-race-harvest', { pmStream: 'ss-pm-hv' });
     // 模拟注入先到（runtime 侧消费为 injected）→ 随后真实回执到达：主进程照常 settle
     await reply(svc, 'T-race-harvest', 'completed', '迟到结果全文');
     expect(dispatchRegistry.get('T-race-harvest')?.status).toBe('done');
 
-    // 队长下一轮工具重派（followup）→ requeueUndelivered → 回执补落入链历史（不唤醒）
-    await seedDispatch(svc, 'T-race-harvest', { followupRound: true, pmStream: 'ss-pm-hv' });
-    const rows = listMessagesBySession(sessChatId).filter(
-      (r) => r.taskId === 'T-race-harvest' && r.body.includes('回执自动送达'),
+    // D11 即时落行：settle 时行已在库（回执标题开头 + completed 标记）——
+    // 「settle done 未落行、待重派补落」的旧前提随 routeDispatch 补落分支退役
+    const rowsBefore = listMessagesBySession(sessChatId).filter(
+      (r) =>
+        r.taskId === 'T-race-harvest' &&
+        r.sender === 'system' &&
+        r.body.startsWith('【dispatch 回执自动送达】'),
     );
-    expect(rows).toHaveLength(1);
-    expect(rows[0]?.body).toContain('迟到结果全文');
+    expect(rowsBefore).toHaveLength(1);
+    expect(rowsBefore[0]!.body).toContain('迟到结果全文');
+    const meta = JSON.parse(rowsBefore[0]!.contextJson ?? '{}') as Record<string, unknown>;
+    expect(meta).toMatchObject({ kind: 'receipt', taskId: 'T-race-harvest', status: 'completed' });
+
+    // 队长下一轮工具重派（followup）→ 不新增行（行在重派之前就已存在、重派零增量）
+    await seedDispatch(svc, 'T-race-harvest', { followupRound: true, pmStream: 'ss-pm-hv' });
+    const rowsAfter = listMessagesBySession(sessChatId).filter(
+      (r) =>
+        r.taskId === 'T-race-harvest' &&
+        r.sender === 'system' &&
+        r.body.startsWith('【dispatch 回执自动送达】'),
+    );
+    expect(rowsAfter).toHaveLength(1);
     expect(pmExec).not.toHaveBeenCalled();
   });
 });

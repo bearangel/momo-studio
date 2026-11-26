@@ -298,7 +298,7 @@ describe('registry needs_input 语义（链不进 done + 心跳判死豁免）',
 // ══════════════════════════════════════════════════════════════════════════
 
 describe('needs_input 裁决路由（PM 投递）', () => {
-  it('adjudication 载荷 → run waiting_human + 无 human_requests + PM 落【需裁决】系统行（不唤醒）', async () => {
+  it('adjudication 载荷 → run waiting_human + 无 human_requests + 统一回执行落库（needs_input，无独立【需裁决】行）（不唤醒）', async () => {
     const CHAIN = 'T-adj-route';
     const { svc, pm } = mkRouter();
     await seedFirstDispatch(svc, CHAIN);
@@ -316,13 +316,18 @@ describe('needs_input 裁决路由（PM 投递）', () => {
     expect(pm.executeTask).not.toHaveBeenCalled();
     expect(pm.steer).not.toHaveBeenCalled();
 
-    // 会话落【需裁决】系统行：sender='system' + taskId 归链 + prompt 与 options 摘要
-    const row = listMessagesBySession(sessChatId).find(
-      (r) => r.sender === 'system' && r.taskId === CHAIN && r.body.includes('【需裁决】'),
+    // 统一回执行（2026-11-26 §6.3）：该链恰一条 system 行——正文以回执标题开头、
+    // context_json 标记 status='needs_input'、prompt 与 options 摘要在正文内；
+    // 独立【需裁决】行已随统一落库退役（若兜底分支复活多落一行，此处即红）
+    const rows = listMessagesBySession(sessChatId).filter(
+      (r) => r.sender === 'system' && r.taskId === CHAIN,
     );
-    expect(row).toBeDefined();
-    expect(row?.body).toContain(ADJUDICATION.prompt);
-    expect(row?.body).toContain('方案A JWT');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.body.startsWith('【dispatch 回执自动送达】')).toBe(true);
+    const meta = JSON.parse(rows[0]!.contextJson ?? '{}') as Record<string, unknown>;
+    expect(meta).toMatchObject({ kind: 'receipt', taskId: CHAIN, status: 'needs_input' });
+    expect(rows[0]!.body).toContain(ADJUDICATION.prompt);
+    expect(rows[0]!.body).toContain('方案A JWT');
 
     // registry 语义联动：链 in_flight + outcome='needs_input'
     const h = dispatchRegistry.get(CHAIN);

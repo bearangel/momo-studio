@@ -264,6 +264,36 @@ function shapeValidImages(v: unknown): MessageContext['images'] | null {
 }
 
 /**
+ * 回执行 context_json 结构化标记判定（spec 2026-11-26 §8）：解析并逐字段形状
+ * 校验 {kind:'receipt', taskId:string, round:正整数, status:四枚举之一}——形状
+ * 不合按无标记处理（与读侧「形状不合按无标记」纪律一致）。本地小判定，不引
+ * 写侧 receipt-meta 模块：读侧独立校验，写侧契约漂移时此处仍按实际形状把关。
+ * 消费点：rebuildSessionContext 构造 imageReplayTargets 时跳过回执行——回执行
+ * 虽是用户轮进对话流，但其 context_json 不是 MessageContext，不得占「近 2 轮
+ * 图片重发」窗口位（否则派发收工后的汇总回合，用户上一条带图消息会被挤出窗口）。
+ */
+function isReceiptContext(contextJson: string | null): boolean {
+  if (contextJson === null) return false;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(contextJson);
+  } catch {
+    return false;
+  }
+  if (typeof parsed !== 'object' || parsed === null) return false;
+  const v = parsed as { kind?: unknown; taskId?: unknown; round?: unknown; status?: unknown };
+  if (v.kind !== 'receipt') return false;
+  if (typeof v.taskId !== 'string' || v.taskId.length === 0) return false;
+  if (typeof v.round !== 'number' || !Number.isInteger(v.round) || v.round < 1) return false;
+  return (
+    v.status === 'completed' ||
+    v.status === 'failed' ||
+    v.status === 'needs_input' ||
+    v.status === 'cancelled'
+  );
+}
+
+/**
  * 只读 images 的 expander 复用入口（Task 9 共享读取 helper）：
  * {skills:[], files:[], images} 形状调 expandMessageContext——workspace 解析 /
  * WorkspaceFS 路径防御 / 8MB base64 上限 / 失败剔除+warn 全部同源，
@@ -679,11 +709,16 @@ export function rebuildSessionContext(
       if (u.kind === 'owner') {
         messages.push({ role: 'user', content: u.row.body });
         timestamps.push(u.row.createdAt);
-        imageReplayTargets.push({
-          msgIndex: messages.length - 1,
-          workspaceId: u.row.workspaceId,
-          contextJson: u.row.contextJson,
-        });
+        // 回执行也是用户轮，但它的 context_json 是回执结构化标记（§8）而非
+        // MessageContext——不得占「近 2 轮图片重发」窗口位（I-2：否则用户带图
+        // 消息 → 两条回执落库后，汇总回合里该图被挤出窗口不再重发）
+        if (!isReceiptContext(u.row.contextJson)) {
+          imageReplayTargets.push({
+            msgIndex: messages.length - 1,
+            workspaceId: u.row.workspaceId,
+            contextJson: u.row.contextJson,
+          });
+        }
       } else {
         messages.push(...u.messages);
         for (let i = 0; i < u.messages.length; i++) timestamps.push(u.endTs);

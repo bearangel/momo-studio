@@ -794,8 +794,9 @@ describe('P1 Task 5：回执不唤醒', () => {
     expect(hasReceiptRow(sessChatId, 'T-nowake-2')).toBe(false);
   });
 
-  it('裁决注入通道已关：落【需裁决】行，不唤醒', async () => {
-    // 链 outcome=needs_input，pmRunner.steer 返回 false（注入通道关闭 → 兜底分支）
+  it('裁决注入通道已关：统一回执行即时落库（needs_input，无独立【需裁决】行），不唤醒', async () => {
+    // 链 outcome=needs_input，pmRunner.steer 返回 false（注入通道关闭——兜底
+    // 分支已随统一落库退役，行由 settle 时即时落库承担）
     const CHAIN = 'T-nowake-adj';
     const { runner: subRunner } = mkRunner(false);
     const { runner: pmRunner } = mkRunner(false, false); // steer 返回 false
@@ -812,7 +813,9 @@ describe('P1 Task 5：回执不唤醒', () => {
       'owner', null, 'inst-sub',
     );
 
-    // needs_input + adjudication 载荷 → deliverAdjudicationToPm：steer 尝试失败 → 兜底
+    // needs_input + adjudication 载荷 → steer 尝试失败 → 无兜底落行；统一回执行
+    // 已即时落库（D11）：该链恰一条 system 行——正文回执标题开头、needs_input
+    // 标记、裁决材料在正文内（兜底分支若复活多落一行独立【需裁决】行，此处即红）
     await svc.routeEvent(
       mkEvent('io.momo-studio.task_reply', {
         task_id: CHAIN,
@@ -829,9 +832,14 @@ describe('P1 Task 5：回执不唤醒', () => {
       'owner', null, 'inst-pm',
     );
 
-    expect(insertMessage).toHaveBeenCalledWith(
-      expect.objectContaining({ taskId: CHAIN, body: expect.stringContaining('【需裁决】') }),
+    const rows = listMessagesBySession(sessChatId).filter(
+      (r) => r.sender === 'system' && r.taskId === CHAIN,
     );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.body.startsWith('【dispatch 回执自动送达】')).toBe(true);
+    const meta = JSON.parse(rows[0]!.contextJson ?? '{}') as Record<string, unknown>;
+    expect(meta).toMatchObject({ kind: 'receipt', taskId: CHAIN, status: 'needs_input' });
+    expect(rows[0]!.body).toContain('JWT 与 session 两套登录方案冲突，请拍板择一推进');
     expect(routeUserChatSpy).not.toHaveBeenCalled();
   });
 });

@@ -26,6 +26,7 @@ import {
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertMessage } from '../../src/main/storage/messages/repo';
 import { insertEvent } from '../../src/main/storage/messages/events-repo';
+import { buildReceiptMeta } from '../../src/main/agent/receipt-meta';
 import {
   rebuildSessionContext,
   applyRecentImageReplay,
@@ -647,5 +648,77 @@ describe('applyRecentImageReplay（近 2 轮图片重发窗口）', () => {
     expect(ctx.messages[3]!.content).toBe('第二轮');
     expect(ctx.messages[3]!.images).toHaveLength(1);
     expect(ctx.messages[3]!.images![0]).toMatchObject({ path: 'h2.png' });
+  });
+
+  /** 回执行行形状夹具（照抄 persistChainReceipt D18 后形态：system + 无流 id + 回执标记） */
+  function receiptRow(taskId: string, ts: number): void {
+    const row = insertMessage({
+      sessionId: SESSION_ID,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body:
+        `【dispatch 回执自动送达】任务链 ${taskId}（第 1 轮）已完成（工具调用 1 次）。\n` +
+        '--- 回执正文 ---\n结果\n--- 回执结束 ---\n',
+      taskId,
+      contextJson: buildReceiptMeta({ kind: 'receipt', taskId, round: 1, status: 'completed' }),
+    });
+    getDb().prepare('UPDATE messages SET created_at = ? WHERE id = ?').run(ts, row.id);
+  }
+
+  it('回执行不占图片重发窗口位：带图用户轮 + 两条回执行 → 窗口仍含该用户轮（I-2）', async () => {
+    const T0 = Date.now();
+    writeImage('u1.png', 1);
+    ownerRowWithImages('第一轮带图', T0 + 100, ['u1.png']);
+    startStream('s-rr', T0 + 150);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-rr', delta: '派发完成' });
+    __flushEventBufferForTest();
+    bumpStreamEventTs('s-rr', T0 + 160);
+    endStream('s-rr', 'stop');
+    setStreamEventTs('s-rr', T0 + 170);
+    // 派发收工：两条回执行在空闲时落库（D11 即时落行的典型时序）
+    receiptRow('T-rr-1', T0 + 200);
+    receiptRow('T-rr-2', T0 + 300);
+
+    const ctx = rebuildSessionContext(SESSION_ID);
+    await applyRecentImageReplay(ctx, { vision: true, budget: 6 });
+
+    // 修复前：targets = [用户轮, 回执行, 回执行]，slice(-2) 窗口后用户轮被挤出
+    // ——汇总回合丢图。修复后：回执行不进 targets，窗口恰为该用户轮，图照常恢复
+    expect(ctx.imageReplayTargets).toHaveLength(1);
+    expect(ctx.imageReplayTargets![0]!.workspaceId).toBe(WS_ID);
+    expect(ctx.imageReplayTargets![0]!.contextJson).toContain('u1.png');
+    expect(ctx.messages[0]!.content).toBe('第一轮带图');
+    expect(ctx.messages[0]!.images).toHaveLength(1);
+    expect(ctx.messages[0]!.images![0]).toMatchObject({ path: 'u1.png' });
+  });
+
+  it('反向对照：两条带图用户轮间夹回执行 → 窗口仍是那两条用户轮（I-2）', async () => {
+    const T0 = Date.now();
+    writeImage('a.png', 1);
+    writeImage('b.png', 2);
+    ownerRowWithImages('第一轮', T0 + 100, ['a.png']);
+    startStream('s-rr2a', T0 + 150);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-rr2a', delta: '答一' });
+    __flushEventBufferForTest();
+    bumpStreamEventTs('s-rr2a', T0 + 160);
+    endStream('s-rr2a', 'stop');
+    setStreamEventTs('s-rr2a', T0 + 170);
+    receiptRow('T-rc-1', T0 + 200);
+    ownerRowWithImages('第二轮', T0 + 300, ['b.png']);
+    startStream('s-rr2b', T0 + 350);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-rr2b', delta: '答二' });
+    __flushEventBufferForTest();
+    bumpStreamEventTs('s-rr2b', T0 + 360);
+    endStream('s-rr2b', 'stop');
+    setStreamEventTs('s-rr2b', T0 + 370);
+    receiptRow('T-rc-2', T0 + 400);
+
+    const ctx = rebuildSessionContext(SESSION_ID);
+
+    // 窗口 = 最后 2 个「用户轮」目标：夹在中间的回执行不挤占——两轮带图消息
+    // 都在窗口内（修复前 targets 被 2 条回执行顶掉，两条用户轮全部出局）
+    expect(ctx.imageReplayTargets).toHaveLength(2);
+    expect(ctx.imageReplayTargets![0]!.contextJson).toContain('a.png');
+    expect(ctx.imageReplayTargets![1]!.contextJson).toContain('b.png');
   });
 });
