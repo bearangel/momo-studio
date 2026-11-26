@@ -29,6 +29,22 @@ describe('parseReceiptMeta（context_json 解析——四个枚举值都成功�
   );
 });
 
+// 契约锁镜像（三处对应——**漂移必须两侧同改**）：
+//   ① 写侧构造：electron/src/main/agent/receipt-meta.ts `buildReceiptMeta`
+//     （显式逐键拼装，键序固定 kind,taskId,round,status）
+//   ② 主进程镜像用例：本条 toBe 字面量——钉死写侧输出
+//   ③ 渲染层契约锁：renderer/src/lib/receipt-meta.test.ts 的 META_LITERAL
+//     （同 taskId / 轮次 / 状态、逐字符相同——读侧 parseReceiptMeta 必须恰好
+//     接受主进程写出的东西；两 workspace 不能互相 import，靠同字面量咬合）
+// 主进程改标记形状（键序 / 字段 / 枚举）时：①② 与渲染层模块 + 契约锁同步跟进。
+describe('buildReceiptMeta 键序钉死字面量（与渲染层契约锁镜像）', () => {
+  it('输出与 renderer 契约锁 META_LITERAL 逐字符相同（t-1 / 第 2 轮 / completed）', () => {
+    expect(
+      buildReceiptMeta({ kind: 'receipt', taskId: 't-1', round: 2, status: 'completed' }),
+    ).toBe('{"kind":"receipt","taskId":"t-1","round":2,"status":"completed"}');
+  });
+});
+
 describe('parseReceiptMeta（形状不合返回 null——按无标记处理）', () => {
   it('坏 JSON / 非对象 / 缺 kind 键', () => {
     expect(parseReceiptMeta('{not json')).toBeNull();
