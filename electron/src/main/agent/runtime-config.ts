@@ -428,6 +428,14 @@ export interface TaskConfig {
    * TaskConfig.cycleCtx 同型。
    */
   cycleCtx?: CycleTurnContext;
+  /**
+   * 叫起回合标记（设计 2026-11-26-autonomous-leader-continuous-reply §6.7）：
+   * 'wake' = 主进程回执投递叫起的回合——回合结束时既无产出文本也无工具调用
+   * → 安静收工（终文空串，不填「(空回复)」，D9）；历史重建不带
+   * excludeTrailingOwnerRow（时序最后的用户轮正是最新一条回执行）。缺省 =
+   * 普通回合，旧线协议零变化。与 agent-runner.ts 的 TaskConfig.turnKind 同型。
+   */
+  turnKind?: 'wake';
 }
 
 /**

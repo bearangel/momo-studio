@@ -343,6 +343,35 @@ describe('AgentRunner task-config IPC 透传（跨进程契约锁）', () => {
 
     expect(taskConfigPayload(child)).not.toHaveProperty('cycleCtx');
   });
+
+  it('TaskConfig.turnKind → child.send 载荷携带 turnKind: \'wake\' 原样透传（叫起回合线协议锁）', async () => {
+    const { runner, child } = await mkRunner();
+    await runner.executeTask({
+      taskId: null,
+      executionSessionId: sessChatId,
+      body: '叫起',
+      streamSessionId: 'ss-wake-tk',
+      turnKind: 'wake',
+    });
+
+    expect(taskConfigPayload(child)).toMatchObject({
+      type: 'task-config',
+      streamSessionId: 'ss-wake-tk',
+      turnKind: 'wake',
+    });
+  });
+
+  it('TaskConfig 无 turnKind（普通回合）→ 载荷不带该字段（旧线协议零变化）', async () => {
+    const { runner, child } = await mkRunner();
+    await runner.executeTask({
+      taskId: null,
+      executionSessionId: sessChatId,
+      body: 'hi',
+      streamSessionId: 'ss-plain-tk',
+    });
+
+    expect(taskConfigPayload(child)).not.toHaveProperty('turnKind');
+  });
 });
 
 // ══════════════════════════════════════════════════════════════════════════

@@ -264,33 +264,66 @@ function shapeValidImages(v: unknown): MessageContext['images'] | null {
 }
 
 /**
- * 回执行 context_json 结构化标记判定（spec 2026-11-26 §8）：解析并逐字段形状
+ * 回执行 context_json 结构化标记解析（spec 2026-11-26 §8）：解析并逐字段形状
  * 校验 {kind:'receipt', taskId:string, round:正整数, status:四枚举之一}——形状
- * 不合按无标记处理（与读侧「形状不合按无标记」纪律一致）。本地小判定，不引
- * 写侧 receipt-meta 模块：读侧独立校验，写侧契约漂移时此处仍按实际形状把关。
- * 消费点：rebuildSessionContext 构造 imageReplayTargets 时跳过回执行——回执行
- * 虽是用户轮进对话流，但其 context_json 不是 MessageContext，不得占「近 2 轮
- * 图片重发」窗口位（否则派发收工后的汇总回合，用户上一条带图消息会被挤出窗口）。
+ * 不合返回 null（按无标记处理，与读侧「形状不合按无标记」纪律一致）。
+ * 消费点：① rebuildSessionContext 步骤② 的回执行同键去重判定；② 构造
+ * imageReplayTargets 时跳过回执行——回执行虽是用户轮进对话流，但其 context_json
+ * 不是 MessageContext，不得占「近 2 轮图片重发」窗口位（否则派发收工后的汇总
+ * 回合，用户上一条带图消息会被挤出窗口）。
  */
-function isReceiptContext(contextJson: string | null): boolean {
-  if (contextJson === null) return false;
+function parseReceiptContext(contextJson: string | null): {
+  taskId: string;
+  round: number;
+  status: string;
+} | null {
+  if (contextJson === null) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(contextJson);
   } catch {
-    return false;
+    return null;
   }
-  if (typeof parsed !== 'object' || parsed === null) return false;
+  if (typeof parsed !== 'object' || parsed === null) return null;
   const v = parsed as { kind?: unknown; taskId?: unknown; round?: unknown; status?: unknown };
-  if (v.kind !== 'receipt') return false;
-  if (typeof v.taskId !== 'string' || v.taskId.length === 0) return false;
-  if (typeof v.round !== 'number' || !Number.isInteger(v.round) || v.round < 1) return false;
-  return (
-    v.status === 'completed' ||
-    v.status === 'failed' ||
-    v.status === 'needs_input' ||
-    v.status === 'cancelled'
-  );
+  if (v.kind !== 'receipt') return null;
+  if (typeof v.taskId !== 'string' || v.taskId.length === 0) return null;
+  if (typeof v.round !== 'number' || !Number.isInteger(v.round) || v.round < 1) return null;
+  if (
+    v.status !== 'completed' &&
+    v.status !== 'failed' &&
+    v.status !== 'needs_input' &&
+    v.status !== 'cancelled'
+  ) {
+    return null;
+  }
+  return { taskId: v.taskId, round: v.round, status: v.status };
+}
+
+/**
+ * steer 事件载荷里内嵌的回执标记解析（设计 2026-11-26 §6.8）：形状
+ * {taskId:string, round:正整数, status:四枚举之一}（无 kind 键——与
+ * context_json 的标记形状不同源）。形状不合返回 null（按普通用户补充处理，
+ * 历史零行为变化——老载荷无 receipt 字段恒走此分支）。
+ */
+function parseSteerReceipt(value: unknown): {
+  taskId: string;
+  round: number;
+  status: 'completed' | 'failed' | 'needs_input' | 'cancelled';
+} | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const v = value as { taskId?: unknown; round?: unknown; status?: unknown };
+  if (typeof v.taskId !== 'string' || v.taskId.length === 0) return null;
+  if (typeof v.round !== 'number' || !Number.isInteger(v.round) || v.round < 1) return null;
+  if (
+    v.status !== 'completed' &&
+    v.status !== 'failed' &&
+    v.status !== 'needs_input' &&
+    v.status !== 'cancelled'
+  ) {
+    return null;
+  }
+  return { taskId: v.taskId, round: v.round, status: v.status };
 }
 
 /**
@@ -395,6 +428,11 @@ interface StreamRebuildResult {
   degenerate: boolean;
   /** 流末 DB 时刻 = 全部关联事件 createdAt 最大值（无事件回落流行 createdAt）——会话重建 steer 时间窗右端点 */
   endTs: number;
+  /**
+   * 族内回执注入事件的同键清单（`${taskId}#${round}`，设计 §6.8）——会话重建
+   * 步骤② 据此判定时间窗内的回执行是否已被注入呈现（同键在册才跳过落库行）。
+   */
+  receiptSteerKeys: string[];
 }
 
 /**
@@ -409,11 +447,13 @@ function rebuildStreamMessages(
   // 流行定位失败 = 从未执行（assigned 等）→ 纯重派降级
   const baseRow = getMessageByStreamSessionId(streamSessionId);
   if (!baseRow) {
-    return { messages: [], toolCallsUsed: 0, steers: [], degenerate: true, endTs: 0 };
+    return { messages: [], toolCallsUsed: 0, steers: [], degenerate: true, endTs: 0, receiptSteerKeys: [] };
   }
 
   const agg = createAssistantRoundAggregator();
   const steers: SteerReplayItem[] = [];
+  /** 族内回执注入事件的同键清单（步骤② 回执行去重输入） */
+  const receiptSteerKeys: string[] = [];
   let endTs = baseRow.createdAt;
 
   if (opts.includeUser) {
@@ -448,6 +488,12 @@ function rebuildStreamMessages(
         // 回合重建仅原文（一次性注入，spec D2——每经一回合重建重放一次
         // <user-context> 即跨回合泄漏）
         const context = isExpandedContext(ev.payload.context) ? ev.payload.context : undefined;
+        // 回执注入标记（设计 §6.8）：按状态贴标签并记同键（taskId#round）
+        // ——步骤② 对时间窗内的回执行做同键去重
+        const receipt = parseSteerReceipt(ev.payload.receipt);
+        if (receipt !== null) {
+          receiptSteerKeys.push(`${receipt.taskId}#${receipt.round}`);
+        }
         // 其后是否仍有输出（drain 判定）；会话重建模式下未 drain 也渲染
         //（其后无任何输出，事件位渲染与流末渲染时序等价）
         const drained = events.slice(i + 1).some(isOutputEvent);
@@ -455,7 +501,15 @@ function rebuildStreamMessages(
           agg.closeRound();
           const steerBody =
             opts.expandSteerContext === true ? renderTurnBody(body, context) : body;
-          agg.appendMessage({ role: 'user', content: `[用户中途补充] ${steerBody}` });
+          // 标签分流（设计 §6.8，与 runtime-entry drain 同一组）：回执按状态
+          // → [子 agent 已返回] / [子 agent 请求裁决]；用户补充 → [用户中途补充]
+          const label =
+            receipt === null
+              ? '[用户中途补充] '
+              : receipt.status === 'needs_input'
+                ? '[子 agent 请求裁决] '
+                : '[子 agent 已返回] ';
+          agg.appendMessage({ role: 'user', content: `${label}${steerBody}` });
         } else {
           steers.push({ body, ...(context ? { context } : {}) });
         }
@@ -476,7 +530,7 @@ function rebuildStreamMessages(
   // toolCalls 而无对应 tool 响应」被 OpenAI 兼容供应商整请求 400 拒收。
   const messages = repairDanglingToolCalls(agg.messages);
   const degenerate = !messages.some((m) => m.role !== 'user');
-  return { messages, toolCallsUsed: agg.toolCallsUsed, steers, degenerate, endTs };
+  return { messages, toolCallsUsed: agg.toolCallsUsed, steers, degenerate, endTs, receiptSteerKeys };
 }
 
 /**
@@ -590,7 +644,15 @@ const DEFAULT_LIMIT_TURNS = 20;
 /** 回合单位：user 轮消息行（owner / system 等，kind 名沿用 owner）| agent 流族（base + #roll，#seg 排除） */
 type SessionUnit =
   | { kind: 'owner'; row: MessageRow }
-  | { kind: 'family'; baseSsi: string; startTs: number; endTs: number; messages: LLMMessage[] };
+  | {
+      kind: 'family';
+      baseSsi: string;
+      startTs: number;
+      endTs: number;
+      messages: LLMMessage[];
+      /** 族内回执注入事件的同键清单（步骤② 回执行同键去重输入） */
+      receiptSteerKeys: string[];
+    };
 
 /**
  * 重建会话跨轮 LLM 上下文（同步；纯读取）。
@@ -661,6 +723,7 @@ export function rebuildSessionContext(
           startTs: row.createdAt,
           endTs: rebuilt.endTs,
           messages: excluded ? [] : rebuilt.messages,
+          receiptSteerKeys: rebuilt.receiptSteerKeys,
         });
       } catch (err) {
         logger.warn('rebuildSessionContext 单族重建失败，跳过该族', {
@@ -676,9 +739,22 @@ export function rebuildSessionContext(
     );
     let rendered = units.filter((u) => {
       if (u.kind === 'owner') {
-        return !families.some(
+        const inWindow = families.some(
           (f) => u.row.createdAt >= f.startTs && u.row.createdAt <= f.endTs,
         );
+        if (!inWindow) return true;
+        // 回执行去重（设计 2026-11-26 §6.3 去重口径改定）：回执行是用户轮，
+        // 落库时刻常落在回合窗内——同时间窗内存在同键（taskId#round）注入
+        // 事件（忙时注入已呈现一次）才跳过；否则保留用户轮形态，回执行不丢
+        //（D18：空闲期落行 / 注入事件缺失时落库行是唯一呈现形态）
+        const receipt = parseReceiptContext(u.row.contextJson);
+        if (receipt !== null) {
+          const key = `${receipt.taskId}#${receipt.round}`;
+          return !families.some((f) => f.receiptSteerKeys.includes(key));
+        }
+        // 既有 steer 行去重：窗内 owner 行 = steer 消息行（先落库、后由族内
+        // steer 事件渲染 [用户中途补充]），跳过防双渲染
+        return false;
       }
       return u.messages.length > 0; // 零输出事件的族（含 aborted 空转）整体跳过
     });
@@ -712,7 +788,7 @@ export function rebuildSessionContext(
         // 回执行也是用户轮，但它的 context_json 是回执结构化标记（§8）而非
         // MessageContext——不得占「近 2 轮图片重发」窗口位（I-2：否则用户带图
         // 消息 → 两条回执落库后，汇总回合里该图被挤出窗口不再重发）
-        if (!isReceiptContext(u.row.contextJson)) {
+        if (parseReceiptContext(u.row.contextJson) === null) {
           imageReplayTargets.push({
             msgIndex: messages.length - 1,
             workspaceId: u.row.workspaceId,

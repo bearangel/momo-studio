@@ -876,3 +876,115 @@ describe('回执行进入会话重建上下文（D18）', () => {
     });
   });
 });
+
+// ══ 回执行去重规则改定（spec 2026-11-26 §6.3 去重口径 / §6.8 忙时注入）══
+// 旧行为：时间窗内的 owner 行一律跳过（既有 steer 行去重）——回执行落库时刻
+// 落在回合窗内时被整条跳过，而忙时注入只发生在「主 agent 在忙」的回合；空闲期
+// 落行的回执行若被后续回合的族窗口盖住也会丢。新规则：回执行（带回执结构化
+// 标记的用户行）只有同时间窗内存在同键（taskId#round）注入事件才跳过（忙时
+// 注入已呈现一次），否则保留用户轮形态（D18 回执行不丢）。
+
+describe('回执行去重：同时间窗内存在同键注入事件才跳过', () => {
+  /** 本 describe 用独立会话（不与九场景矩阵的 SESSION_ID 互相污染） */
+  const SESS_D = 'sess-d';
+
+  /** 参数化 startStream（独立会话 + 独立流 id） */
+  function startStreamOn(sessionId: string, ssi: string): void {
+    __routeChunkToBufferForTest({
+      type: 'start',
+      streamSessionId: ssi,
+      sessionId,
+      senderAgentId: AGENT_SENDER,
+    });
+  }
+
+  /** 把某行的 created_at 钉到指定毫秒（确定性时间窗，替代自旋等钟） */
+  function pinRowCreatedAt(sessionId: string, where: string, ts: number): void {
+    getDb()
+      .prepare(`UPDATE messages SET created_at = ? WHERE session_id = ? AND ${where}`)
+      .run(ts, sessionId);
+  }
+
+  /**
+   * seed 一族：owner 行 + agent 流族（单条 text 正文）——返回族时间窗
+   * [startTs, endTs]。owner 行钉到窗前（防同毫秒边界反跳污染断言）。
+   */
+  function seedFamily(
+    sessionId: string,
+    ssi: string,
+    text: string,
+  ): { startTs: number; endTs: number } {
+    insertOwnerMessage(sessionId, '发起任务');
+    startStreamOn(sessionId, ssi);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: ssi, delta: text });
+    __flushEventBufferForTest();
+    const base = getMessageByStreamSessionId(ssi)!;
+    const endRow = getDb()
+      .prepare('SELECT MAX(created_at) AS m FROM message_events WHERE message_id = ?')
+      .get(base.id) as { m: number | null };
+    const startTs = base.createdAt;
+    const endTs = Math.max(endRow.m ?? startTs, startTs);
+    pinRowCreatedAt(sessionId, "sender = 'owner'", startTs - 10);
+    return { startTs, endTs };
+  }
+
+  /** 回执行行（D18 修复后形态：system + 结构化标记 + 无流 id），created_at 钉到 ts */
+  function insertReceiptRowAt(
+    sessionId: string,
+    taskId: string,
+    round: number,
+    body: string,
+    ts: number,
+  ): void {
+    insertMessage({
+      sessionId,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body,
+      taskId,
+      contextJson: buildReceiptMeta({ kind: 'receipt', taskId, round, status: 'completed' }),
+    });
+    pinRowCreatedAt(sessionId, `task_id = '${taskId}' AND sender = 'system'`, ts);
+  }
+
+  /** 族内 steer 注入事件（receipt 载荷——落库形状见 stream-relay steer 分支） */
+  function appendSteerEvent(
+    ssi: string,
+    payload: { body: string; receipt: { taskId: string; round: number; status: string } },
+  ): void {
+    insertRawEvent(streamMessageId(ssi), 'steer', JSON.stringify(payload));
+  }
+
+  function rebuild(sessId: string): ReturnType<typeof rebuildSessionContext> {
+    return rebuildSessionContext(sessId, { limitTurns: 20, excludeTrailingOwnerRow: false });
+  }
+
+  it('回合时间窗内的回执行：流内有同键注入事件才去重，否则保留', () => {
+    const family = seedFamily(SESS_D, 'ss-d-1', '正文');
+    const rowTs = family.startTs; // 窗内（>= startTs 且 <= endTs，边界为闭区间）
+    insertReceiptRowAt(
+      SESS_D,
+      't-5',
+      1,
+      '【dispatch 回执自动送达】任务链 t-5（第 1 轮）已完成。--- 回执正文 ---\n回执全文\n--- 回执结束 ---',
+      rowTs,
+    );
+    // 无同键注入事件：回执行保留用户轮形态（不被族窗口整条吞掉——D18）
+    expect(
+      rebuild(SESS_D).messages.some((m) => m.role === 'user' && m.content.includes('t-5')),
+    ).toBe(true);
+
+    // 同键注入事件进入族内：回执行去重（注入侧已呈现一次），注入行按状态贴标签
+    appendSteerEvent('ss-d-1', {
+      body: '回执全文',
+      receipt: { taskId: 't-5', round: 1, status: 'completed' },
+    });
+    const ctx = rebuild(SESS_D);
+    expect(
+      ctx.messages.filter(
+        (m) => m.role === 'user' && (m.content.includes('t-5') || m.content.includes('回执全文')),
+      ),
+    ).toHaveLength(1);
+    expect(ctx.messages).toContainEqual({ role: 'user', content: '[子 agent 已返回] 回执全文' });
+  });
+});

@@ -233,7 +233,6 @@ describe('doExecuteTool 编排工具路由', () => {
       makeRoutingCtx(ac.signal),
       config,
       undefined,
-      undefined,
       'ss-pm',
       'sess-exec',
     );

@@ -1,0 +1,587 @@
+// electron/tests/agent/receipt-steer.test.ts
+//
+// 回执注入（设计 2026-11-26-autonomous-leader-continuous-reply §6.8 忙时注入 +
+// D19 已读确认 + §6.7 叫起回合 D9 安静收工）——子进程侧接收与消费的回归锁：
+//   ① 回执注入以「子 agent 已返回」标签进入上下文，读入即回已读确认
+//     （io.momo-studio.receipt_read，content = { task_id, round }）
+//   ② forceRoll：没有新文本也先滚动（旧行定格，回执行落新行——INV-6）
+//   ③ 回合正要结束时队列里仍有回执 → 不结束再走一轮；本轮终文先压回上下文
+//     （守卫拦截分支同款——不压则终文从后续请求消失）
+//   ④ 需裁决回执注入打断 wait_chains 挂起等待（真实 runChatLoop 驱动——
+//     resolveCycleInject 唯一调用点是 runChatLoop 注册的 abortListener，
+//     循环外直调 executeWaitChains 没有东西能打断它）
+//   ⑤ 叫起回合（turnKind='wake'）安静收工：无文本无工具 → 终文空串
+//   ⑥ 注入路径追扣子链工具用量（完成的回执按 toolCallsUsed 扣预算；
+//     派发预扣 1 + 回执追扣与今天的回执追扣同一处账）
+//   ⑦ 两条回执（completed + failed）先后注入：都进上下文、各自成行，互不吞并
+//   ⑧ 载荷形状校验：不合法回执不入队、不发已读确认、记 warn 留痕
+//     （主进程按未读补投兜底——宁重投不误读）
+//
+// fixture 保真度（momo-test-rules）：真实 SQLite + 真实 repo；runChatLoop /
+// dispatch 等待机器 / handleTaskReply 全走真实实现；mock 只落进程边界
+// （process.send / llm-provider / electron BrowserWindow）。
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+
+// mock electron：stream-relay 的 BrowserWindow 推送在测试环境静默降级
+//（cycle-inject.test.ts 同款）
+vi.mock('electron', () => ({
+  BrowserWindow: {
+    getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: vi.fn() } }],
+  },
+  ipcMain: { handle: vi.fn(), on: vi.fn() },
+}));
+
+// 必须在 import runtime-entry 之前 mock llm-provider（vi.mock 会被 hoist）
+vi.mock('../../src/main/agent/llm-provider', () => ({
+  createLLMProvider: vi.fn(),
+}));
+
+import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
+import {
+  executeDispatch,
+  handleCycleContextIpc,
+  handleCycleGuardResponseIpc,
+  __pendingWaitCountForTest,
+  __resetCycleStateForTest,
+} from '../../src/main/agent/dispatch-wait';
+import { RECEIPT_READ_EVENT_TYPE } from '../../src/main/agent/dispatch';
+import { __resetCycleInjectForTest } from '../../src/main/agent/router-service';
+import { __resetDispatchRegistryForTest } from '../../src/main/agent/dispatch-registry';
+import { INTERNAL_EVENT_MSG, type InternalEventMsg } from '../../src/main/agent/internal-event';
+import { createLLMProvider } from '../../src/main/agent/llm-provider';
+import type { StreamDelta } from '../../src/main/agent/llm-provider';
+import { runChatLoop, type RuntimeContext } from '../../src/main/agent/runtime-entry';
+import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
+import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
+import { buildToolRegistry } from '../../src/main/agent/tools';
+import {
+  __setMemoryProviderForTest,
+  __resetMemoryProviderForTest,
+  type MemoryProvider,
+} from '../../src/main/memory';
+import { emitChildIpcMessage } from './child-ipc-sim';
+import type { WaitChainsResult } from '../../src/main/agent/dispatch-wait';
+
+// === 共享夹具（cycle-inject.test.ts / wait-chains.test.ts 同款） ===
+
+const tmpRoot = path.join(
+  os.tmpdir(),
+  `ap-receipt-steer-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+);
+
+const sentEvents: InternalEventMsg[] = [];
+const originalSend = process.send;
+/** beforeEach seed 的会话 id（insertSession 自生成 uuid，测试体经此引用） */
+let sessChatId = '';
+
+/** seed agent 定义 + workspace 成员行（agent_user_id = `agent-<inst>`） */
+function seedAgentInstance(instanceId: string): void {
+  const db = getDb();
+  db.prepare(
+    `INSERT INTO agent_definitions
+       (id, name, slug, version, runtime, system_prompt, default_tools, default_mcps,
+        default_skills, source, description, icon_emoji, model_provider_id, model_name, task_driven)
+     VALUES (?, ?, ?, '1.0.0', 'declarative', 'p', '[]', '[]', '[]', 'custom', '', '🤖', 'prov-1', 'm', 1)`,
+  ).run(instanceId, instanceId, instanceId);
+  db.prepare(
+    `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
+     VALUES (?, 'ws', ?, ?)`,
+  ).run(instanceId, instanceId, `agent-${instanceId}`);
+}
+
+function makeConfig(overrides: Partial<RuntimeConfig> = {}): RuntimeConfig {
+  return {
+    agentAssignmentId: 'inst-pm',
+    agentUserId: 'agent-inst-pm',
+    systemPrompt: 'x',
+    modelName: 'm',
+    llmApiKey: 'k',
+    workspaceDir: '/tmp',
+    workspaceId: 'ws',
+    role: 'main',
+    subAgents: [
+      { slug: 'ui', assignmentId: 'inst-sub1', description: 'UI' },
+      { slug: 'fe', assignmentId: 'inst-sub2', description: 'FE' },
+    ],
+    skills: [],
+    mcpNames: [],
+    allowedTools: [],
+    deniedTools: [],
+    isLeader: false,
+    devMode: false,
+    maxToolCalls: -1,
+    contextWindow: 0,
+    outputTokens: 0,
+    ...overrides,
+  };
+}
+
+function makeMainConfig(overrides: Partial<RuntimeConfig> = {}): RuntimeConfig {
+  return makeConfig({ isLeader: true, ...overrides });
+}
+
+/** 拦截 process.send：内部事件入 sentEvents（runChatLoop 级另收全部消息） */
+function installSendInterceptor(onMessage?: (msg: unknown) => void): void {
+  process.send = ((msg: unknown): boolean => {
+    const m = msg as InternalEventMsg;
+    if (m?.type === INTERNAL_EVENT_MSG) sentEvents.push(m);
+    onMessage?.(msg);
+    return true;
+  }) as NonNullable<typeof process.send>;
+}
+
+/** 已发出的内部事件（dispatch / receipt_read / cycle-guard-query 等） */
+function internalEvents(): InternalEventMsg[] {
+  return sentEvents;
+}
+
+/** 已发出的 dispatch 内部事件 content（按发出顺序） */
+function dispatchContents(): Array<Record<string, unknown>> {
+  return sentEvents
+    .filter((e) => e.eventType === 'io.momo-studio.dispatch')
+    .map((e) => e.content);
+}
+
+const sentChunks: unknown[] = [];
+
+function endChunks(): Array<{ finishReason?: string }> {
+  return sentChunks.filter((c) => (c as { type?: string }).type === 'end') as Array<{
+    finishReason?: string;
+  }>;
+}
+
+function steerChunks(): Array<{ body?: string; receipt?: Record<string, unknown> }> {
+  return sentChunks.filter((c) => (c as { type?: string }).type === 'steer') as Array<{
+    body?: string;
+    receipt?: Record<string, unknown>;
+  }>;
+}
+
+/** runChatLoop 测试用 ctx（工具面含 read_file / 编排工具 + 权限放行） */
+function makeLoopContext(overrides: Partial<RuntimeContext> = {}): RuntimeContext {
+  const mockWsFs = {
+    readFile: vi.fn().mockResolvedValue(Buffer.from('mock file content')),
+    writeFile: vi.fn().mockResolvedValue(undefined),
+    listDir: vi.fn().mockResolvedValue([]),
+    assertInWorkspace: (p: string) => path.resolve('/tmp/test', p),
+  } as unknown as WorkspaceFS;
+  const mockSkillRegistry = {
+    list: () => [],
+    getIndex: () => '',
+  } as unknown as RuntimeContext['skillRegistry'];
+  return {
+    wsFs: mockWsFs,
+    skillRegistry: mockSkillRegistry,
+    tools: [],
+    systemPrompt: 'You are a helpful assistant.',
+    workspaceId: 'ws',
+    workspaceDir: '/tmp/test',
+    creatorUserId: '@owner:test',
+    roomId: '!room:localhost',
+    streamSessionId: 'test-session',
+    sendStreamChunk: () => {},
+    toolModules: buildToolRegistry({
+      wsFs: mockWsFs,
+      workspaceId: 'ws',
+      workspaceDir: '/tmp/test',
+      creatorUserId: '@owner:test',
+      skillRegistry: mockSkillRegistry,
+      streamSessionId: 'test-session',
+      roomId: '!room:localhost',
+      sendStreamChunk: () => {},
+      permissionConfig: { allowedTools: [], deniedTools: [] },
+    }),
+    ...overrides,
+  };
+}
+
+/** 读取 chatStream 各轮调用参数（messages） */
+function chatStreamMessages(): Array<Array<{ role: string; toolCallId?: string; content: string }>> {
+  const provider = vi.mocked(createLLMProvider).mock.results[0]!.value as {
+    chatStream: ReturnType<typeof vi.fn>;
+  };
+  return provider.chatStream.mock.calls.map(
+    (call) => call[0] as Array<{ role: string; toolCallId?: string; content: string }>,
+  );
+}
+
+// === 轮次脚本助手 ===
+
+interface RoundSpec {
+  deltas: StreamDelta[];
+  /** 本轮流开始前等待的门（测试体控制时序） */
+  gate?: Promise<void>;
+  /** 流末（最后一个 delta yield 后、generator 返回前）执行——本轮终文生成期的注入点 */
+  emitAtEnd?: () => void;
+}
+
+/** 按 RoundSpec 序列 mock createLLMProvider（每轮一个 generator） */
+function mockRounds(rounds: RoundSpec[]): void {
+  let callIndex = 0;
+  vi.mocked(createLLMProvider).mockReturnValue({
+    chat: vi.fn(),
+    chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+      const spec = rounds[Math.min(callIndex, rounds.length - 1)]!;
+      callIndex++;
+      if (spec.gate) await spec.gate;
+      for (const d of spec.deltas) yield d;
+      spec.emitAtEnd?.();
+    }),
+  } as never);
+}
+
+function text(content: string): StreamDelta {
+  return { type: 'text', content };
+}
+
+function done(finishReason: 'stop' | 'tool_use'): StreamDelta {
+  return { type: 'done', finishReason };
+}
+
+function toolUse(id: string, name: string, args: Record<string, unknown>): StreamDelta {
+  return { type: 'tool_use', toolCall: { id, name, arguments: args } };
+}
+
+/** 注入一条回执 steer（主进程 → 子进程 IPC 真实形状，Task 5 接线的发送方载荷） */
+function emitReceiptSteer(
+  ssi: string,
+  taskId: string,
+  status: 'completed' | 'failed' | 'needs_input' | 'cancelled',
+  body: string,
+  extra?: { toolCallsUsed?: number; forceRoll?: true; round?: number },
+): void {
+  emitChildIpcMessage({
+    type: 'steer',
+    streamSessionId: ssi,
+    body,
+    injectKind: 'receipt',
+    receipt: {
+      taskId,
+      round: extra?.round ?? 1,
+      status,
+      toolCallsUsed: extra?.toolCallsUsed ?? 0,
+    },
+    ...(extra?.forceRoll ? { forceRoll: true } : {}),
+  });
+}
+
+/** 注入一条任意形状的 steer 载荷（载荷校验用例的畸形输入通道） */
+function emitRawSteer(ssi: string, fields: Record<string, unknown>): void {
+  emitChildIpcMessage({ type: 'steer', streamSessionId: ssi, body: 'x', ...fields });
+}
+
+/** 以给定选项启动顶层队长回合（parentStreamSessionId 缺省——历史重建真实路径） */
+function runLoop(
+  ssi: string,
+  opts: { maxToolCalls?: number; turnKind?: 'wake' } = {},
+): Promise<string> {
+  return runChatLoop(
+    sessChatId,
+    '开工',
+    makeMainConfig(opts.maxToolCalls !== undefined ? { maxToolCalls: opts.maxToolCalls } : {}),
+    makeLoopContext(),
+    undefined,
+    undefined,
+    undefined,
+    ssi,
+    undefined,
+    undefined,
+    undefined,
+    opts.turnKind,
+  );
+}
+
+/** 轮询等待回合末守卫查询发出（守卫等待者就位后再应答——过早应答会被丢弃） */
+async function waitGuardQuery(): Promise<void> {
+  for (let i = 0; i < 20; i++) {
+    if (sentEvents.some((e) => e.eventType === 'io.momo-studio.cycle-guard-query')) return;
+    await vi.advanceTimersByTimeAsync(0);
+  }
+  throw new Error('守卫查询未发出（回合未到达终局守卫）');
+}
+
+describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫起回合', () => {
+  beforeEach(() => {
+    fs.mkdirSync(tmpRoot, { recursive: true });
+    process.env.AP_USER_DATA_DIR = tmpRoot;
+    runMigrations();
+    const db = getDb();
+    db.prepare(`INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES ('ws', 'T', '/tmp', '@o')`).run();
+    for (const inst of ['inst-pm', 'inst-sub1', 'inst-sub2']) seedAgentInstance(inst);
+    const sess = insertSession({ workspaceId: 'ws', title: 'receipt-steer' });
+    addSessionMember(sess.id, 'inst-pm', true);
+    addSessionMember(sess.id, 'inst-sub1', false);
+    addSessionMember(sess.id, 'inst-sub2', false);
+    sessChatId = sess.id;
+
+    __resetCycleStateForTest();
+    __resetDispatchRegistryForTest();
+    __resetCycleInjectForTest();
+    sentEvents.length = 0;
+    sentChunks.length = 0;
+    vi.useFakeTimers();
+    vi.mocked(createLLMProvider).mockReset();
+    __setMemoryProviderForTest({
+      getTaskContext: async () => null,
+      getConversationContext: async () => ({ messages: [] }),
+      getAgentContext: async () => ({ preferences: [], learnedPatterns: [] }),
+      getUserContext: async () => ({ preferences: [] }),
+      getWorkspaceContext: async () => null,
+      getPinnedContext: async () => ({ hint: '', truncatedCount: 0, pinnedIds: [] }),
+      searchMemories: async () => {
+        throw new Error('测试 stub 不落库');
+      },
+      saveMemory: async () => {
+        throw new Error('测试 stub 不落库');
+      },
+      deleteMemory: async () => {
+        throw new Error('测试 stub 不落库');
+      },
+    });
+    installSendInterceptor((msg) => sentChunks.push(msg));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    process.send = originalSend;
+    __resetMemoryProviderForTest();
+    __resetCycleStateForTest();
+    __resetDispatchRegistryForTest();
+    __resetCycleInjectForTest();
+    closeDb();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    delete process.env.AP_USER_DATA_DIR;
+  });
+
+  it('回执注入以「子 agent 已返回」标签进入上下文并回已读确认', async () => {
+    mockRounds([
+      {
+        deltas: [text('先做着'), done('stop')],
+        emitAtEnd: () => emitReceiptSteer('ss-rc-1', 't-1', 'completed', 'R1', { toolCallsUsed: 3 }),
+      },
+      { deltas: [text('收到结果，继续'), done('stop')] },
+    ]);
+    const final = await runLoop('ss-rc-1');
+    expect(final).toContain('收到结果，继续');
+    expect(chatStreamMessages()).toHaveLength(2);
+    // 标签精确形状：完成态 → [子 agent 已返回]（无 [用户中途补充] 前缀混用）
+    expect(chatStreamMessages()[1]).toContainEqual({ role: 'user', content: '[子 agent 已返回] R1' });
+    // D19 已读确认：读到即回，content = { task_id, round }
+    expect(internalEvents()).toContainEqual(
+      expect.objectContaining({
+        eventType: RECEIPT_READ_EVENT_TYPE,
+        content: { task_id: 't-1', round: 1 },
+      }),
+    );
+    // 落库的 steer 事件带 receipt（历史重建同键去重与标签的输入）
+    expect(steerChunks()).toContainEqual(
+      expect.objectContaining({
+        body: 'R1',
+        receipt: { taskId: 't-1', round: 1, status: 'completed' },
+      }),
+    );
+  });
+
+  it('forceRoll：没有新文本也先滚动', async () => {
+    mockRounds([
+      {
+        deltas: [toolUse('c1', 'read_file', { path: 'a.txt' }), done('tool_use')],
+        // 注入点在首轮流末（工具游标执行前）——次轮 drain 前队列已含 forceRoll 项；
+        // 本轮无任何文本输出（hasNewTextSinceLastRoll=false），滚动只能来自 forceRoll
+        emitAtEnd: () =>
+          emitReceiptSteer('ss-rc-2', 't-1', 'completed', 'R1', { forceRoll: true }),
+      },
+      { deltas: [text('读完了'), done('stop')] },
+    ]);
+    await runLoop('ss-rc-2');
+    expect(sentChunks).toContainEqual(expect.objectContaining({ type: 'message_roll' }));
+  });
+
+  it('回合正要结束时收到回执注入：不结束，再走一轮；本轮终文先压回上下文', async () => {
+    mockRounds([
+      {
+        deltas: [text('快说完了'), done('stop')],
+        emitAtEnd: () => emitReceiptSteer('ss-rc-3', 't-1', 'completed', 'R1'),
+      },
+      { deltas: [text('收到回执，补充说明'), done('stop')] },
+    ]);
+    await runLoop('ss-rc-3');
+    // 未带着未读回执结束：两次 LLM 请求
+    expect(chatStreamMessages()).toHaveLength(2);
+    const round2 = chatStreamMessages()[1]!;
+    expect(round2).toContainEqual(
+      expect.objectContaining({ role: 'user', content: '[子 agent 已返回] R1' }),
+    );
+    // continue 前本轮终文（assistant 消息）已压回 messages——否则刚生成的终文
+    // 从后续请求的上下文里消失；且在回执 user 消息之前（时序正确）
+    const finalIdx = round2.findIndex((m) => m.role === 'assistant' && m.content === '快说完了');
+    const receiptIdx = round2.findIndex((m) => m.role === 'user' && m.content === '[子 agent 已返回] R1');
+    expect(finalIdx).toBeGreaterThanOrEqual(0);
+    expect(receiptIdx).toBeGreaterThan(finalIdx);
+  });
+
+  it('需裁决回执注入打断 wait_chains 等待（真实 runChatLoop 驱动）', async () => {
+    const cfg = makeConfig();
+    // 裸派发（不注册等待者）+ 链入周期链集——wait_chains 准入门 ② 的前提
+    executeDispatch('ui', '要裁决的任务', cfg, 'ss-r-rc4', 'ss-pm-rc4', sessChatId);
+    const taskId = dispatchContents()[0]!.task_id as string;
+    handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1, taskIds: [taskId] });
+
+    const cW = { id: 'cW', name: 'wait_chains', arguments: { taskIds: [taskId] } };
+    mockRounds([
+      { deltas: [toolUse(cW.id, cW.name, cW.arguments), done('tool_use')] },
+      { deltas: [text('已把裁决材料并入本轮'), done('stop')] },
+    ]);
+    const loopPromise = runLoop('ss-pm-rc4');
+    // 首轮 LLM + wait_chains 注册等待挂起（微任务冲刷）
+    await vi.advanceTimersByTimeAsync(0);
+    expect(__pendingWaitCountForTest()).toBe(1);
+    // 注入 needs_input 回执：先唤醒挂起等待批（injected 标记），再入队
+    emitReceiptSteer('ss-pm-rc4', taskId, 'needs_input', '裁决材料');
+    await vi.advanceTimersByTimeAsync(0);
+    // 回合末守卫：周期链集非空 → 查询挂起 → 按真实主进程行为应答 allow
+    await waitGuardQuery();
+    handleCycleGuardResponseIpc({ type: 'cycle-guard-response', sessionId: sessChatId, cycleNo: 1, decision: 'allow' });
+    const final = await loopPromise;
+    expect(final).toContain('已把裁决材料并入本轮');
+
+    const round2 = chatStreamMessages()[1]!;
+    // 等待以 injected 解除：工具结果 = WaitChainsResult JSON，body 含注入摘要
+    const waitResultMsg = round2.find((m) => m.role === 'tool' && m.toolCallId === 'cW');
+    expect(waitResultMsg).toBeDefined();
+    const parsed = JSON.parse(waitResultMsg!.content) as WaitChainsResult;
+    expect(parsed.done).toHaveLength(1);
+    expect(parsed.done[0]).toMatchObject({ taskId, status: 'injected' });
+    expect(parsed.done[0]!.body).toContain('裁决请求已注入');
+    // 裁决材料同步进上下文：需裁决 → [子 agent 请求裁决] 标签
+    expect(round2).toContainEqual({ role: 'user', content: '[子 agent 请求裁决] 裁决材料' });
+  });
+
+  it('叫起回合安静收工：没有文本也没有工具时终文为空串', async () => {
+    mockRounds([{ deltas: [done('stop')] }]);
+    const wakeFinal = await runLoop('ss-rc-5', { turnKind: 'wake' });
+    expect(wakeFinal).toBe('');
+    expect(wakeFinal).not.toContain('空回复');
+    // 对照（变异另一半）：普通回合同样静默 → 既有「(空回复)」兜底不变
+    mockRounds([{ deltas: [done('stop')] }]);
+    const normalFinal = await runLoop('ss-rc-5b');
+    expect(normalFinal).toBe('(空回复)');
+  });
+
+  it('注入路径追扣子链工具用量（完成的回执按 toolCallsUsed 扣预算）', async () => {
+    // 变体一：预算 10 = 派发预扣 1（余 9）+ 回执追扣 7（余 2）→ 第 3 个工具前耗尽
+    mockRounds([
+      {
+        deltas: [toolUse('cD', 'dispatch:ui', { task: '子任务' }), done('tool_use')],
+        emitAtEnd: () => emitReceiptSteer('ss-rc-6', 't-1', 'completed', 'R1', { toolCallsUsed: 7 }),
+      },
+      {
+        deltas: [
+          toolUse('cT1', 'read_file', { path: 'a.txt' }),
+          toolUse('cT2', 'read_file', { path: 'b.txt' }),
+          toolUse('cT3', 'read_file', { path: 'c.txt' }),
+          done('tool_use'),
+        ],
+      },
+      { deltas: [text('收尾'), done('stop')] },
+    ]);
+    await runLoop('ss-rc-6', { maxToolCalls: 10 });
+    expect(endChunks().at(-1)!.finishReason).toBe('budget_exhausted');
+
+    // 变体二：回执 toolCallsUsed=0 不追扣——余 9 走完 3 工具 + 终文 → stop
+    vi.mocked(createLLMProvider).mockReset();
+    mockRounds([
+      {
+        deltas: [toolUse('cD', 'dispatch:ui', { task: '子任务' }), done('tool_use')],
+        emitAtEnd: () => emitReceiptSteer('ss-rc-6b', 't-1', 'completed', 'R1', { toolCallsUsed: 0 }),
+      },
+      {
+        deltas: [
+          toolUse('cT1', 'read_file', { path: 'a.txt' }),
+          toolUse('cT2', 'read_file', { path: 'b.txt' }),
+          toolUse('cT3', 'read_file', { path: 'c.txt' }),
+          done('tool_use'),
+        ],
+      },
+      { deltas: [text('收尾'), done('stop')] },
+    ]);
+    await runLoop('ss-rc-6b', { maxToolCalls: 10 });
+    expect(endChunks().at(-1)!.finishReason).toBe('stop');
+  });
+
+  it('两条回执（completed + failed）先后注入：都进上下文、各自成行互不吞并，各回各的已读确认', async () => {
+    mockRounds([
+      {
+        deltas: [text('开工'), done('stop')],
+        emitAtEnd: () => {
+          emitReceiptSteer('ss-rc-7', 't-1', 'completed', 'R1');
+          emitReceiptSteer('ss-rc-7', 't-2', 'failed', 'R2 失败详情');
+        },
+      },
+      { deltas: [text('两条都收到'), done('stop')] },
+    ]);
+    await runLoop('ss-rc-7');
+    const round2 = chatStreamMessages()[1]!;
+    // FIFO 各自成行：completed 与 failed 都以「子 agent 已返回」标签进上下文，
+    // 不被后者吞并（合并成单条即此断言红）
+    expect(round2).toContainEqual({ role: 'user', content: '[子 agent 已返回] R1' });
+    expect(round2).toContainEqual({ role: 'user', content: '[子 agent 已返回] R2 失败详情' });
+    expect(internalEvents()).toContainEqual(
+      expect.objectContaining({
+        eventType: RECEIPT_READ_EVENT_TYPE,
+        content: { task_id: 't-1', round: 1 },
+      }),
+    );
+    expect(internalEvents()).toContainEqual(
+      expect.objectContaining({
+        eventType: RECEIPT_READ_EVENT_TYPE,
+        content: { task_id: 't-2', round: 1 },
+      }),
+    );
+  });
+
+  it('不合法回执载荷不入队、不发已读确认（主进程按未读补投兜底）', async () => {
+    const errSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      mockRounds([
+        {
+          deltas: [text('干活'), done('stop')],
+          emitAtEnd: () => {
+            // 四种非法形态：缺 taskId / round 非正整数 / 非法状态 / toolCallsUsed 非有限非负
+            emitRawSteer('ss-rc-8', {
+              injectKind: 'receipt',
+              receipt: { round: 1, status: 'completed', toolCallsUsed: 0 },
+            });
+            emitRawSteer('ss-rc-8', {
+              injectKind: 'receipt',
+              receipt: { taskId: 't-1', round: 0, status: 'completed', toolCallsUsed: 0 },
+            });
+            emitRawSteer('ss-rc-8', {
+              injectKind: 'receipt',
+              receipt: { taskId: 't-1', round: 1, status: 'weird', toolCallsUsed: 0 },
+            });
+            emitRawSteer('ss-rc-8', {
+              injectKind: 'receipt',
+              receipt: { taskId: 't-1', round: 1, status: 'completed', toolCallsUsed: -1 },
+            });
+          },
+        },
+      ]);
+      const final = await runLoop('ss-rc-8');
+      // 四条全部被拒：回合正常收工（1 次请求），无注入行、无已读确认
+      expect(chatStreamMessages()).toHaveLength(1);
+      expect(final).toContain('干活');
+      expect(internalEvents().filter((e) => e.eventType === RECEIPT_READ_EVENT_TYPE)).toHaveLength(0);
+      expect(steerChunks()).toHaveLength(0);
+      // 每条非法载荷一条 warn 留痕（排查注入丢失的抓手）
+      const warns = errSpy.mock.calls.filter((c) => String(c[0]).includes('回执注入载荷'));
+      expect(warns).toHaveLength(4);
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+});

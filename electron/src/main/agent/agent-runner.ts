@@ -137,6 +137,16 @@ export interface TaskConfig {
    * 与 runtime-config.ts 的 TaskConfig.cycleCtx 同型。
    */
   cycleCtx?: CycleTurnContext;
+  /**
+   * 叫起回合标记（设计 2026-11-26-autonomous-leader-continuous-reply §6.7）：
+   * 'wake' = 回执投递叫起的回合（主进程投递队列填充）。executeTask 条件展开
+   * 透传到子进程 task-config 载荷（设置时带、缺省不带——wire 零变化）；
+   * 子进程侧消费语义见 runtime-config.ts 的 TaskConfig.turnKind 注释。
+   * 接线锁：tests/agent/cycle-turn-start.test.ts「IPC 透传」turnKind 两用例
+   * ——摘掉 executeTask 的条件展开该锁必红（字段静默丢失不报错）。
+   * 与 runtime-config.ts 的 TaskConfig.turnKind 同型。
+   */
+  turnKind?: 'wake';
 }
 
 /** notifyTaskReply 的入参——camelCase（由 RouterService 从 task_reply event 转换而来） */
@@ -537,6 +547,10 @@ export class AgentRunner {
       // 同型：旧 TaskConfig 无该字段 → 载荷不带（子进程消费侧 no-op）。接线锁：
       // tests/agent/cycle-turn-start.test.ts「IPC 透传」两用例——摘掉即红。
       ...(task.cycleCtx ? { cycleCtx: task.cycleCtx } : {}),
+      // 叫起回合标记（设计 2026-11-26 §6.7）：同型条件展开——载荷逐字段展开的
+      // 形态下不显式透传该字段永远到不了子进程（叫起回合会退化成普通回合）。
+      // 接线锁：tests/agent/cycle-turn-start.test.ts「IPC 透传」turnKind 两用例。
+      ...(task.turnKind ? { turnKind: task.turnKind } : {}),
     });
 
     return { streamSessionId: task.streamSessionId };

@@ -6,6 +6,7 @@
 
 import type { TodoItem } from './tools/todo-types';
 import type { ExpandedContext } from './runtime-config';
+import type { ReceiptStatus } from './receipt-meta';
 
 /**
  * 流式 IPC 消息（子进程 → 主进程 → renderer）。
@@ -174,6 +175,14 @@ export type StreamChunk =
       body: string;
       /** steer 到达时的展开上下文元数据；无上下文时缺省（线协议零变化，老载荷兼容） */
       context?: ExpandedContext;
+      /**
+       * 回执注入标记（设计 2026-11-26 §6.8）：injectKind='receipt' 的 drain 事件
+       * 随带（不含 toolCallsUsed——它是回合内预算账，不进历史）。stream-relay
+       * 落库 payload.receipt；turn-reconstructor 历史重建据此贴
+       * [子 agent 已返回] / [子 agent 请求裁决] 标签并做同键（taskId#round）去重。
+       * 普通用户补充 steer 不带（线协议零变化）。
+       */
+      receipt?: { taskId: string; round: number; status: ReceiptStatus };
     };
 
 /**
