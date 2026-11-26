@@ -6,8 +6,11 @@
 // 得出「基础设施问题，一行代码都没写」的错误结论（子 agent 实际已产出
 // 30+ 文件）。本文件锁定新语义：
 //   1. stopAgentRuntime（真实入口）→ 该子 agent 名下在途链立即以
-//      「用户已主动停止」落终态 + 落行真实产出回执（审计/账本实数；不唤醒）
-//   2. 回执不出现「心跳超时」；标题行为「被用户停止」（非「失败」）
+//      「用户已主动停止」落终态 + 落行真实产出回执（审计/账本实数）；Task 6
+//      起止损回执经投递队列例外投递（本夹具直连注册无周期锚点 → 判定丢弃，
+//      行是队长知晓的唯一载体），旧 notifyTaskReply 直推退役（AL-R15 后半）
+//   2. 回执不出现「心跳超时」；标题行为「被用户停止」（非「失败」）；不重派
+//      指示由落库尾注承载（AL-R19）
 //   3. 用户停止后 sweepDead 不再翻案（事故回归锁）
 //   4. 真超时判死语义保持（既有心跳超时文案不被本次改动吃掉）
 //   5. 任务行维持 paused（K7-1 既有投影），不被停止回执覆盖成 failed
@@ -181,18 +184,15 @@ describe('用户停止回执（stop-truthful receipts）', () => {
     expect(receiptBody).toContain('被用户停止');
     // 回执行落库：sender=system + taskId=链 ID（与既有回执同路）
     expect(rows[0]?.sender).toBe('system');
-    // 不唤醒：PM runner 零派发
+    // 不唤醒：PM runner 零派发（直连注册无周期锚点——投递判定丢弃，行是唯一载体）
     expect(spies.executeTask).not.toHaveBeenCalled();
 
-    // 同步等待立即解除：PM runner 收到 cancelled 系统回执（Task 11：明确的
-    // 「不要重派」指示，而非会被队长立刻重派的 failed）
-    const notified = spies.notifyTaskReply.mock.calls
-      .map((c) => c[0] as { taskId: string; status: string; body: string })
-      .find((n) => n.taskId === 'T-stop-1');
-    expect(notified).toBeDefined();
-    expect(notified?.status).toBe('cancelled');
-    expect(notified?.body).toContain('已被用户停止');
-    expect(notified?.body).toContain('不要重新派发');
+    // AL-R19：不重派指示由落库尾注承载（toPmReceipt 转发通道退役后的唯一载体）
+    expect(receiptBody).toContain('不要重新派发这条链，等用户指示后再处理。');
+
+    // AL-R15 后半（同一回执只走一条通道）：notifyTaskReply 直推退役——
+    // 止损回执只经投递队列，禁止「转发 + 注入」双份呈现
+    expect(spies.notifyTaskReply).not.toHaveBeenCalled();
 
     // 链终态：done + userStopped（persistChainReceipt 标题分支的依据）
     expect(dispatchRegistry.get('T-stop-1')?.status).toBe('done');

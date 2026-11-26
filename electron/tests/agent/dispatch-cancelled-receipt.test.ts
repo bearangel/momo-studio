@@ -1,25 +1,26 @@
 // electron/tests/agent/dispatch-cancelled-receipt.test.ts
 //
-// 用户停掉的链以 cancelled 回执回到队长（Task 11）：
-// 链因用户动作（停止 agent runtime / 任务级取消 / 任务级暂停 / abort 取消）落
-// 终态后，队长内联等待（dispatch-wait waitForTaskReply）曾收到子 agent 中止后
-// 自发的 failed (中断) 回执——队长会把用户止损误读成子 agent 失败而立刻重派。
-// 本文件锁定新语义（三处 notifyTaskReply 转发统一经 toPmReceipt）：
-//   1. 三种用户动作 kind（runtime-stopped / task-cancelled / task-paused）→
-//      队长收到 status='cancelled' + 明确「不要重新派发」正文（verb 随 kind 细分）
-//   2. userStopKind 缺省（链经 abort 取消，status='cancelled'）→ verb 落「停止」；
-//      子 agent 迟到的 failed (中断) 回执同样被改写
-//   3. 用户停止后子 agent 迟到的 (中断) 回执：与停止联动回执一致为 cancelled
-//      （两条通知路径汇到同一语义，不重派指示一致）
-//   4. 竞态：回执先于取消到达（子 agent 回 completed、链已 cancelled）→
-//      以注册表为准仍发 cancelled
-//   5. 正常终结的链（无用户动作）→ 原样转发子 agent 回执
+// 用户止损的三条路径落回执行并立即投递（Task 6，设计 2026-11-26 §6.5 / D14）：
+// 在途任务面板停止单链（cancelChain）/ 停掉子 agent 运行（settleChainsOnAgentStop）/
+// 任务面板取消或暂停（settleChainForTaskUserAction）——三种都落回执行（结构化状态
+// cancelled）并作为例外立即叫起主 agent；会话停止（stopAll）不投递、不补行
+//（stop-all-emergency.test.ts 锁）。
+//
+// AL-R19（2026-11-27 控制方裁定）：userStopped 回执的落库尾注统一为
+// 「不要重新派发这条链，等用户指示后再处理。」——这是「不得重派」唯一的结构化
+// 载体（自退役的 toPmReceipt 转发通道迁入）；cancelChain 的 settleUserStop 正文
+// 只留第一句「【系统回执】该子 agent 已被用户停止。」，另两条路径的 W4 正文
+// （真实产出统计）一字不改。
+//
+// AL-R15 后半：同一回执只走一条通道——止损回执只经 deliverReceipt（忙则注入、
+// 闲则例外叫起）；旧 notifyTaskReply 直推退役（又转发又注入会双份呈现），在册
+// wait_chains 等待由回执注入解除（Task 4）。
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 RouterService /
-// dispatchRegistry / dispatch-task-ledger / 真实 stopAgentRuntime / cancelTask /
-// transitionTaskStatus + abortTaskExecution / 真实 routeEvent 事件路由；mock 仅
-// runner（进程边界）。
-import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
+// dispatchRegistry / dispatch-task-ledger / 真实 routeEvent 事件路由（dispatch
+// 注册链 + 锚点落库）/ 真实 stopAgentRuntime；mock 只落 runner 进程边界
+//（executeTask / steer / hasActiveForSession 结构子集）与 electron BrowserWindow。
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -38,57 +39,149 @@ vi.mock('electron', () => ({
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { listMessagesBySession } from '../../src/main/storage/messages/repo';
-import { insertSession } from '../../src/main/storage/sessions/repo';
+import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
+import { getTask } from '../../src/main/storage/tasks/repo';
 import { __setElectronApisForTest } from '../../src/main/electron-access';
 import {
   RouterService,
   setAgentStopHandler,
-  setTaskUserActionHandler,
   type InternalEvent,
 } from '../../src/main/agent/router-service';
 import {
   dispatchRegistry,
   __resetDispatchRegistryForTest,
 } from '../../src/main/agent/dispatch-registry';
-import { ledgerInsertDispatch } from '../../src/main/agent/dispatch-task-ledger';
-import { TASK_REPLY_EVENT_TYPE } from '../../src/main/agent/dispatch';
+import { DISPATCH_EVENT_TYPE, TASK_REPLY_EVENT_TYPE } from '../../src/main/agent/dispatch';
 import { stopAgentRuntime } from '../../src/main/agent/runtime-registry';
-import { cancelTask, abortTaskExecution } from '../../src/main/task/lifecycle';
-import { transitionTaskStatus } from '../../src/main/storage/tasks/repo';
-import type { AgentRunner } from '../../src/main/agent/agent-runner';
+import { __clearLaneForTest } from '../../src/main/agent/session-lane';
+import { __resetCycleStateForTest } from '../../src/main/agent/dispatch-wait';
+import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
 
 const tmpRoot = path.join(
   os.tmpdir(),
   `ap-dispatch-cancelled-${Date.now()}-${Math.random().toString(36).slice(2)}`,
 );
 
-let sessChatId = '';
+let sess1 = '';
 
-/** PM runner mock（dispatch-user-stop-receipt 同款） */
-function mkRunner(): { runner: AgentRunner; spies: { executeTask: Mock; notifyTaskReply: Mock } } {
-  const executeTask = vi.fn(async (t: { streamSessionId: string }) => ({
+/** mock runner：进程边界结构子集——executeTask 捕获 TaskConfig、steer / 忙碌可控 */
+function mkRunner(): AgentRunner {
+  const executeTask = vi.fn(async (t: TaskConfig): Promise<{ streamSessionId: string }> => ({
     streamSessionId: t.streamSessionId,
   }));
-  const notifyTaskReply = vi.fn(async (): Promise<void> => undefined);
-  const runner = {
+  const steer = vi.fn((): boolean => true);
+  let activeForSession = false;
+  return {
     executeTask,
-    steer: vi.fn((): boolean => true),
-    notifyTaskReply,
-    get busy(): boolean {
-      return false;
+    steer,
+    notifyTaskReply: vi.fn(async (): Promise<void> => undefined),
+    abortTasksBySession: vi.fn((): boolean => false),
+    hasActiveForSession: (_sessionId: string): boolean => activeForSession,
+    setActiveForSession: (busy: boolean): void => {
+      activeForSession = busy;
     },
   } as unknown as AgentRunner;
-  return { runner, spies: { executeTask, notifyTaskReply } };
 }
 
-/** 内部事件构造（wait-chains 同款：真实 routeEvent 入口的 event 形状） */
-function mkEvent(type: string, content: Record<string, unknown>, sender: string): InternalEvent {
+let pm: { runner: AgentRunner; executeTask: ReturnType<typeof vi.fn> };
+let sub: { runner: AgentRunner; executeTask: ReturnType<typeof vi.fn> };
+let svc: RouterService;
+const runners = new Map<string, AgentRunner>();
+
+/** 内部事件构造（receipt-delivery-flow 同款：真实 routeEvent 入口的 event 形状） */
+function mkEvent(
+  type: string,
+  content: Record<string, unknown>,
+  roomId: string,
+  sender: string,
+): InternalEvent {
   return {
     getType: () => type,
     getContent: () => content,
     getSender: () => sender,
-    getRoomId: () => sessChatId,
+    getRoomId: () => roomId,
   };
+}
+
+/** 单链派发（真实 routeDispatch：注册链 + 锚点落库 + 账本投影 + 子 runner 派发） */
+async function dispatchOne(): Promise<void> {
+  await svc.routeEvent(
+    mkEvent(
+      DISPATCH_EVENT_TYPE,
+      {
+        body: '任务 t-1',
+        task_id: 't-1',
+        dispatch_from: 'inst-pm',
+        dispatch_to: 'inst-sub',
+        sub_stream_session_id: 'ss-t-1',
+      },
+      sess1,
+      'agent-inst-pm',
+    ),
+    'owner',
+    null,
+    'inst-sub',
+  );
+}
+
+/** 子 agent 终态回执（真实 routeTaskReply：settle + 落行 + 投递队列） */
+async function replyIn(
+  taskId: string,
+  status: 'completed' | 'failed' | 'needs_input',
+  body: string,
+): Promise<void> {
+  await svc.routeEvent(
+    mkEvent(
+      TASK_REPLY_EVENT_TYPE,
+      { task_id: taskId, status, body, reply_to: 'inst-pm' },
+      sess1,
+      'agent-inst-sub',
+    ),
+    'owner',
+    null,
+    'inst-pm',
+  );
+}
+
+/** wake 派发是异步落地的（占道循环 / executeTask 均 await）——等稳再断言 */
+async function expectWakeCount(n: number): Promise<void> {
+  await vi.waitFor(() => {
+    expect(wakeCount()).toBe(n);
+  });
+}
+
+function wakeCount(): number {
+  return pm.executeTask.mock.calls
+    .map((c) => c[0] as TaskConfig)
+    .filter((t) => t.turnKind === 'wake' && t.executionSessionId === sess1).length;
+}
+
+/** 时序最后的链回执行行（system + taskId；测试断言用的窄形状） */
+interface ReceiptRowView {
+  streamSessionId: string | null;
+  contextJson: string | null;
+  body: string;
+}
+
+function latestReceiptRow(sessionId: string, taskId: string): ReceiptRowView {
+  const row = getDb()
+    .prepare(
+      `SELECT stream_session_id AS streamSessionId, context_json AS contextJson, body
+       FROM messages
+       WHERE session_id = ? AND task_id = ? AND sender = 'system'
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT 1`,
+    )
+    .get(sessionId, taskId) as ReceiptRowView | undefined;
+  if (!row) throw new Error(`fixture：链回执行不存在（sess=${sessionId} task=${taskId}）`);
+  return row;
+}
+
+/** 会话内某链的回执行条数（system + 回执标题前缀） */
+function countReceiptRows(sessionId: string, taskId: string): number {
+  return listMessagesBySession(sessionId).filter(
+    (r) => r.taskId === taskId && r.sender === 'system' && r.body.startsWith('【dispatch 回执自动送达】'),
+  ).length;
 }
 
 beforeEach(() => {
@@ -102,8 +195,10 @@ beforeEach(() => {
   process.env.AP_USER_DATA_DIR = tmpRoot;
   runMigrations();
   const db = getDb();
-  db.prepare(`INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES ('ws', 'T', '/tmp', '@o')`).run();
-  for (const [inst, uid] of [['inst-pm', 'agent-pm-01'], ['inst-sub', 'agent-inst-sub']] as const) {
+  db.prepare(
+    `INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES ('ws', 'T', '/tmp', '@o')`,
+  ).run();
+  for (const inst of ['inst-pm', 'inst-sub']) {
     db.prepare(
       `INSERT INTO agent_definitions
          (id, name, slug, version, runtime, system_prompt, default_tools, default_mcps,
@@ -113,238 +208,159 @@ beforeEach(() => {
     db.prepare(
       `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
        VALUES (?, 'ws', ?, ?)`,
-    ).run(inst, inst, uid);
+    ).run(inst, inst, `agent-${inst}`);
   }
-  const sess = insertSession({ workspaceId: 'ws', title: 'cancelled-receipt' });
-  sessChatId = sess.id;
+  const s1 = insertSession({ workspaceId: 'ws', title: 'cancelled-receipt' });
+  addSessionMember(s1.id, 'inst-pm', true);
+  addSessionMember(s1.id, 'inst-sub', false);
+  sess1 = s1.id;
   __resetDispatchRegistryForTest();
+  __clearLaneForTest();
+  __resetCycleStateForTest();
+  pm = { runner: mkRunner(), executeTask: undefined as unknown as ReturnType<typeof vi.fn> };
+  // executeTask spy 从 runner 上取回（mkRunner 内部 vi.fn——保持同一引用计数）
+  pm.executeTask = (pm.runner as unknown as { executeTask: ReturnType<typeof vi.fn> }).executeTask;
+  sub = { runner: mkRunner(), executeTask: undefined as unknown as ReturnType<typeof vi.fn> };
+  sub.executeTask = (sub.runner as unknown as { executeTask: ReturnType<typeof vi.fn> }).executeTask;
+  runners.clear();
+  runners.set('inst-pm', pm.runner);
+  runners.set('inst-sub', sub.runner);
+  svc = new RouterService({ runners, ensureRunner: vi.fn(async (): Promise<void> => undefined) });
 });
 
 afterEach(() => {
   setAgentStopHandler(null); // 用例内绑定必须在收尾解绑（模块级单例跨用例共享）
-  setTaskUserActionHandler(null);
+  svc.stop();
   __setElectronApisForTest(null);
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   delete process.env.AP_USER_DATA_DIR;
+  __resetDispatchRegistryForTest();
+  __clearLaneForTest();
+  __resetCycleStateForTest();
 });
 
-describe('用户停掉的链以 cancelled 回执回到队长（toPmReceipt）', () => {
+// ════════════════════════════════════════════════════════════════════════
+// 任务书 Step 1：四种用户止损——落回执行（cancelled）+ 例外立即叫起
+// ════════════════════════════════════════════════════════════════════════
+
+describe('用户止损落回执行并立即投递（§6.5 / D14）', () => {
   it.each([
-    ['runtime-stopped', '停止'],
-    ['task-cancelled', '取消'],
-    ['task-paused', '暂停'],
-  ])('用户动作 kind=%s：队长收到 cancelled 与不重派指示', async (kind, verb) => {
-    const taskId = `T-cn-${kind}`;
-    ledgerInsertDispatch({
-      taskId,
-      body: '重构登录模块',
-      pmAssignmentId: 'inst-pm',
-      subAssignmentId: 'inst-sub',
-      sessionId: sessChatId,
-    });
-    dispatchRegistry.register({
-      taskId,
-      pmAssignmentId: 'inst-pm',
-      subAssignmentId: 'inst-sub',
-      sessionId: sessChatId,
-      isFollowupRound: true, // 内联等待形态——PM 显式在等答案
-    });
-    const { runner, spies } = mkRunner();
-    const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
-    // 生产接线形态：bootstrap 把 RouterService 方法绑到模块级停止/任务动作处理器
-    setAgentStopHandler((instanceId) => svc.settleChainsOnAgentStop(instanceId));
-    setTaskUserActionHandler((tid, action) => svc.settleChainForTaskUserAction(tid, action));
-
-    // 各 kind 的真实用户动作入口
-    if (kind === 'runtime-stopped') {
-      await stopAgentRuntime('inst-sub');
-    } else if (kind === 'task-cancelled') {
-      await cancelTask(taskId);
-    } else {
-      transitionTaskStatus(taskId, 'paused');
-      abortTaskExecution(taskId);
-    }
-
-    // 链句柄确实带该 kind（verb 细分的真实依据）
-    expect(dispatchRegistry.get(taskId)?.userStopKind).toBe(kind);
-    // 契约字面量（momo-boundary-rules：回执文案是协议，字面断言锁死）
-    expect(spies.notifyTaskReply).toHaveBeenCalledWith({
-      taskId,
-      status: 'cancelled',
-      body: `【系统回执】该子 agent 已被用户${verb}。不要重新派发这条链，等用户指示后再处理。`,
-      toolCallsUsed: 0,
-    });
+    ['在途任务面板停止单链', (r: RouterService) => r.cancelChain({ taskId: 't-1' })],
+    ['停掉子 agent 运行', (r: RouterService) => r.settleChainsOnAgentStop('inst-sub')],
+    ['任务面板取消', (r: RouterService) => r.settleChainForTaskUserAction('t-1', 'cancelled')],
+    ['任务面板暂停', (r: RouterService) => r.settleChainForTaskUserAction('t-1', 'paused')],
+  ])('%s：落回执行并立即投递', async (_name, act) => {
+    await dispatchOne();
+    act(svc);
+    const row = latestReceiptRow(sess1, 't-1');
+    expect(JSON.parse(row.contextJson!).status).toBe('cancelled');
+    expect(row.body).toMatch(/已被用户(停止|取消|暂停)/);
+    expect(row.body).toContain('不要重新派发');
+    await expectWakeCount(1);
   });
 
-  it('链已 abort 取消（userStopKind 缺省）：迟到的 failed (中断) 回执改写为 cancelled + 「停止」', async () => {
-    const taskId = 'T-cn-abort';
-    ledgerInsertDispatch({
-      taskId,
-      body: '中断改写用例',
-      pmAssignmentId: 'inst-pm',
-      subAssignmentId: 'inst-sub',
-      sessionId: sessChatId,
-    });
-    dispatchRegistry.register({
-      taskId,
-      pmAssignmentId: 'inst-pm',
-      subAssignmentId: 'inst-sub',
-      sessionId: sessChatId,
-      isFollowupRound: true,
-    });
-    const { runner, spies } = mkRunner();
-    const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
+  it.each([
+    ['在途任务面板停止单链', (r: RouterService) => r.cancelChain({ taskId: 't-1' })],
+    ['停掉子 agent 运行', (r: RouterService) => r.settleChainsOnAgentStop('inst-sub')],
+    ['任务面板取消', (r: RouterService) => r.settleChainForTaskUserAction('t-1', 'cancelled')],
+    ['任务面板暂停', (r: RouterService) => r.settleChainForTaskUserAction('t-1', 'paused')],
+  ])('%s：「不要重新派发」在落库行里恰好出现一次（AL-R19：尾注唯一载体，防正文重复）', async (_name, act) => {
+    await dispatchOne();
+    act(svc);
+    const body = latestReceiptRow(sess1, 't-1').body;
+    expect(body.split('不要重新派发')).toHaveLength(2); // 1 次出现 → 恰 2 段
+  });
 
+  it('cancelChain：正文只留第一句（AL-R19 第 2 条），链 done+userStopped，账本投影不变', async () => {
+    await dispatchOne();
+    const res = svc.cancelChain({ taskId: 't-1' });
+    expect(res).toEqual({ status: 'cancelled' }); // 返回形状不变
+    expect(latestReceiptRow(sess1, 't-1').body).toContain('【系统回执】该子 agent 已被用户停止。');
+    // 链终态：done + userStopped（旧 registry cancelled 终态退役——迟到回执幂等
+    // 门同样关死：settle 的非 in_flight 门禁两种终态等效）
+    expect(dispatchRegistry.get('t-1')?.status).toBe('done');
+    expect(dispatchRegistry.get('t-1')?.userStopped).toBe(true);
+    expect(dispatchRegistry.get('t-1')?.userStopKind).toBe('runtime-stopped');
+    // D4 账本投影保持：tasks 行 cancelled（ledgerCancelDispatch 原样保留）
+    expect(getTask('t-1')?.status).toBe('cancelled');
+  });
+
+  it.each([
+    ['在途任务面板停止单链', (r: RouterService) => r.cancelChain({ taskId: 't-1' })],
+    ['停掉子 agent 运行', (r: RouterService) => r.settleChainsOnAgentStop('inst-sub')],
+    ['任务面板取消', (r: RouterService) => r.settleChainForTaskUserAction('t-1', 'cancelled')],
+    ['任务面板暂停', (r: RouterService) => r.settleChainForTaskUserAction('t-1', 'paused')],
+  ])('%s 止损后迟到的真实回执：幂等忽略——不新增回执行、不二次叫起', async (_name, act) => {
+    await dispatchOne();
+    act(svc);
+    await expectWakeCount(1);
+    const rowsBefore = countReceiptRows(sess1, 't-1');
+    // 子 agent 迟到的 completed 回执（真实 routeTaskReply 入口——注册表幂等门：
+    // 非 in_flight 一律忽略，迟到回执不得对已止损的链补行或再叫起）
+    await replyIn('t-1', 'completed', '迟到的结果');
+    expect(countReceiptRows(sess1, 't-1')).toBe(rowsBefore);
+    await expectWakeCount(1);
+  });
+});
+
+// ════════════════════════════════════════════════════════════════════════
+// abort / 会话级取消族（registry.cancel——cancelled 恒不投递语义保持）
+// ════════════════════════════════════════════════════════════════════════
+
+describe('registry.cancel 族（abort_dispatch / cancelBySession）：cancelled 恒不落行不投递', () => {
+  it('链已 abort 取消：迟到的 failed (中断) 回执幂等忽略——零落行、零投递', async () => {
+    await dispatchOne();
     // abort_dispatch 的注册表侧动作（routeAbortDispatch 消费同入口）：status='cancelled'，
-    // 不带 userStopped / userStopKind——toPmReceipt 的缺省 verb 分支
-    dispatchRegistry.cancel(taskId);
+    // 不带 userStopped——cancelled 恒不投递的既有语义（stopAll / endCascade 同族）
+    dispatchRegistry.cancel('t-1');
 
     // 子 agent 被中止后自发的 failed (中断) 迟到回执（runtime-entry 中止路径产物）
-    await svc.routeEvent(
-      mkEvent(
-        TASK_REPLY_EVENT_TYPE,
-        { task_id: taskId, status: 'failed', body: '(中断)', reply_to: 'inst-pm' },
-        'agent-inst-sub',
-      ),
-      'owner',
-      null,
-      'inst-pm',
-    );
+    await replyIn('t-1', 'failed', '(中断)');
 
-    // 转发通道退役（AL-R15）：迟到的回执经 settle 幂等忽略（链已 cancelled），
-    // 队长的取消知晓由止损回执承担——cancelChain / settleUserStop 的补落与
-    // 投递统一归 Task 6（届时经 deliverReceipt 落行 + 例外投递，toPmReceipt
-    // 改写语义随迁）；中间态断言零转发 + registry 终态不变
-    expect(spies.notifyTaskReply).not.toHaveBeenCalled();
-    expect(dispatchRegistry.get(taskId)?.status).toBe('cancelled');
+    // 链终态保持 cancelled；无止损回执行（cancel 族不落行不投递——与单链止损
+    // settleUserStop 族的区别正是本文件的被测面）
+    expect(dispatchRegistry.get('t-1')?.status).toBe('cancelled');
+    expect(countReceiptRows(sess1, 't-1')).toBe(0);
+    await expectWakeCount(0);
   });
 
-  it('用户停止后子 agent 迟到的 failed (中断) 回执：停止联动直推保留（Task 6 前），迟到回执不再经转发通道', async () => {
-    const taskId = 'T-cn-late';
-    ledgerInsertDispatch({
-      taskId,
-      body: '迟到回执用例',
-      pmAssignmentId: 'inst-pm',
-      subAssignmentId: 'inst-sub',
-      sessionId: sessChatId,
-    });
-    dispatchRegistry.register({
-      taskId,
-      pmAssignmentId: 'inst-pm',
-      subAssignmentId: 'inst-sub',
-      sessionId: sessChatId,
-      isFollowupRound: true,
-    });
-    const { runner, spies } = mkRunner();
-    const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
+  it('正常终结的链：回执行含原文与工具数透传，完成类走普通投递', async () => {
+    await dispatchOne();
+    await replyIn('t-1', 'completed', '结果正文');
+    expect(dispatchRegistry.get('t-1')?.status).toBe('done');
+    expect(dispatchRegistry.get('t-1')?.userStopped).toBeFalsy();
+    expect(countReceiptRows(sess1, 't-1')).toBe(1);
+    expect(latestReceiptRow(sess1, 't-1').body).toContain('结果正文');
+    // 遥测不丢：完成类正文带真实工具调用数（此处 routeEvent 未带 tool_calls_used → 诚实 0）
+    expect(latestReceiptRow(sess1, 't-1').body).toContain('工具调用 0 次');
+    await expectWakeCount(1);
+  });
+});
+
+// ════════════════════════════════════════════════════════════════════════
+// 生产接线形态：stopAgentRuntime → notifyAgentStopped → settleChainsOnAgentStop
+//（bootstrap 把 RouterService 方法绑到模块级停止处理器——真实入口全链）
+// ════════════════════════════════════════════════════════════════════════
+
+describe('stopAgentRuntime 真实入口联动', () => {
+  it('停止子 agent 运行 → 链落回执行 + 例外叫起（W4 事故回归：绝不报心跳超时）', async () => {
+    await dispatchOne();
     setAgentStopHandler((instanceId) => svc.settleChainsOnAgentStop(instanceId));
 
-    // 第一路：停止联动即时回执
     await stopAgentRuntime('inst-sub');
-    // 第二路：子 agent 自发的 failed (中断) 迟到回执（经 routeTaskReply 转发）
-    await svc.routeEvent(
-      mkEvent(
-        TASK_REPLY_EVENT_TYPE,
-        { task_id: taskId, status: 'failed', body: '(中断)', reply_to: 'inst-pm' },
-        'agent-inst-sub',
-      ),
-      'owner',
-      null,
-      'inst-pm',
-    );
 
-    // 第一路（停止联动 settleChainsOnAgentStop 直推——止损路径本任务不动，
-    // Task 6 统一经投递队列）仍达队长且为 cancelled 改写；第二路（迟到回执经
-    // routeTaskReply 转发）随转发通道退役——链已终态，settle 幂等忽略
-    expect(spies.notifyTaskReply).toHaveBeenCalledTimes(1);
-    expect(spies.notifyTaskReply.mock.calls[0]![0]).toEqual({
-      taskId,
-      status: 'cancelled',
-      body: '【系统回执】该子 agent 已被用户停止。不要重新派发这条链，等用户指示后再处理。',
-      toolCallsUsed: 0,
-    });
-  });
-
-  it('回执先于取消到达：以注册表为准，仍发 cancelled', async () => {
-    const taskId = 'T-cn-race';
-    ledgerInsertDispatch({
-      taskId,
-      body: '竞态用例',
-      pmAssignmentId: 'inst-pm',
-      subAssignmentId: 'inst-sub',
-      sessionId: sessChatId,
-    });
-    dispatchRegistry.register({
-      taskId,
-      pmAssignmentId: 'inst-pm',
-      subAssignmentId: 'inst-sub',
-      sessionId: sessChatId,
-      isFollowupRound: true,
-    });
-    const { runner, spies } = mkRunner();
-    const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
-
-    // 子 agent 回 completed，而链已 cancelled（回执先于取消到达的竞态镜像）
-    dispatchRegistry.cancel(taskId);
-    await svc.routeEvent(
-      mkEvent(
-        TASK_REPLY_EVENT_TYPE,
-        { task_id: taskId, status: 'completed', body: '结果正文', reply_to: 'inst-pm' },
-        'agent-inst-sub',
-      ),
-      'owner',
-      null,
-      'inst-pm',
-    );
-
-    // 转发通道退役（AL-R15）：竞态回执被 settle 幂等忽略——链终态以注册表为
-    // 准（cancelled）；「队长知晓取消」的回执载体归 Task 6 止损路径统一投递
-    expect(spies.notifyTaskReply).not.toHaveBeenCalled();
-    expect(dispatchRegistry.get(taskId)?.status).toBe('cancelled');
-  });
-
-  it('正常终结的链：原样转发', async () => {
-    const taskId = 'T-cn-ok';
-    ledgerInsertDispatch({
-      taskId,
-      body: '正常终结用例',
-      pmAssignmentId: 'inst-pm',
-      subAssignmentId: 'inst-sub',
-      sessionId: sessChatId,
-    });
-    dispatchRegistry.register({
-      taskId,
-      pmAssignmentId: 'inst-pm',
-      subAssignmentId: 'inst-sub',
-      sessionId: sessChatId,
-      isFollowupRound: true,
-    });
-    const { runner, spies } = mkRunner();
-    const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
-
-    // 无用户动作：子 agent 正常 completed 回执（含遥测字段透传）
-    await svc.routeEvent(
-      mkEvent(
-        TASK_REPLY_EVENT_TYPE,
-        { task_id: taskId, status: 'completed', body: '结果正文', tool_calls_used: 3, reply_to: 'inst-pm' },
-        'agent-inst-sub',
-      ),
-      'owner',
-      null,
-      'inst-pm',
-    );
-
-    // 转发通道退役（AL-R15）：正常终结的回执经投递队列（该用例直接 registry
-    // register、无周期锚点 → 投递判定丢弃，只落行）；无用户动作 → 无改写，
-    // 回执行正文含原文与 toolCallsUsed 透传（遥测不丢）
-    expect(spies.notifyTaskReply).not.toHaveBeenCalled();
-    // 链正常终结：done，无用户停止标记
-    expect(dispatchRegistry.get(taskId)?.status).toBe('done');
-    expect(dispatchRegistry.get(taskId)?.userStopped).toBeFalsy();
-    const rows = listMessagesBySession(sessChatId).filter((r) => r.taskId === taskId);
-    expect(rows).toHaveLength(1);
-    expect(rows[0]!.body).toContain('结果正文');
-    expect(rows[0]!.body).toContain('工具调用 3 次');
+    const row = latestReceiptRow(sess1, 't-1');
+    expect(JSON.parse(row.contextJson!).status).toBe('cancelled');
+    // W4 反面断言：用户停止是独立事实，绝不出现超时误判文案
+    expect(row.body).toContain('用户已主动停止子 agent 运行');
+    expect(row.body).not.toContain('心跳超时');
+    expect(row.body).toContain('不要重新派发');
+    await expectWakeCount(1);
+    // 同一回执只走一条通道（AL-R15 后半）：直推通道退役——notifyTaskReply 零调用
+    const notify = (
+      pm.runner as unknown as { notifyTaskReply: ReturnType<typeof vi.fn> }
+    ).notifyTaskReply;
+    expect(notify).not.toHaveBeenCalled();
   });
 });

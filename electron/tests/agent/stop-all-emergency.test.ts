@@ -50,6 +50,7 @@ import { insertSession, addSessionMember } from '../../src/main/storage/sessions
 import {
   insertMessage,
   getMessageByStreamSessionId,
+  listMessagesBySession,
 } from '../../src/main/storage/messages/repo';
 import { getTask, transitionTaskStatus } from '../../src/main/storage/tasks/repo';
 import {
@@ -546,5 +547,35 @@ describe('stopAll 完整急停（六步执行序，spec §8.2 / 锁 7）', () =>
     expect(getHumanRequest(pending.id)?.status).toBe('cancelled'); // ④ 照常
     expect(hasOpenCycle(sessChatId).open).toBe(false); // ⑤ 照常
     expect(getCycleSummary(sessChatId, 1)?.variant).toBe('user_ended');
+  });
+});
+
+// ════════════════════════════════════════════════════════════════════════
+// Task 6 / D14：会话停止是「不算例外」的止损——不投递、不补行（与三种单链
+// 止损的分界线：单链止损落回执行并立即投递，见 dispatch-cancelled-receipt）
+// ════════════════════════════════════════════════════════════════════════
+
+describe('会话停止：不落回执行、不投递、不补行（D14 / 设计 §6.5）', () => {
+  it('stopAll 取消在途链——零回执行、零叫起', async () => {
+    // wake 回合的观察口：叫起经 PM runner.executeTask（turnKind='wake'）——
+    // spy 先于 stopAll 挂上，任何意外叫起都会被抓到
+    const pmExecSpy = vi.spyOn(pmRunner, 'executeTask');
+    await seedDispatch(svc, 'T-stop-norc');
+    // 前提自证：链确实在途（cancelBySession 的作用对象）
+    expect(dispatchRegistry.get('T-stop-norc')?.status).toBe('in_flight');
+
+    svc.stopAll(sessChatId);
+
+    // ② 链已取消（registry 层），但 cancel 族不落回执行
+    expect(dispatchRegistry.get('T-stop-norc')?.status).toBe('cancelled');
+    const receipts = listMessagesBySession(sessChatId).filter(
+      (r) =>
+        r.taskId === 'T-stop-norc' &&
+        r.sender === 'system' &&
+        r.body.startsWith('【dispatch 回执自动送达】'),
+    );
+    expect(receipts).toHaveLength(0);
+    // 不投递：零 wake 回合（停止之后主 agent 不被叫起）
+    expect(pmExecSpy.mock.calls.some((c) => c[0]?.turnKind === 'wake')).toBe(false);
   });
 });

@@ -318,4 +318,42 @@ describe('回执行即时落库统一（D11/D13/D18）', () => {
       content: expect.stringContaining('做完了'),
     });
   });
+
+  // ── Task 6 / AL-R16 落库侧：去重键从 (taskId, round) 升级为三元组 ──
+
+  it('同一轮先 needs_input 后 cancelled：两行都在、状态各异（AL-R16 三元组查重）', () => {
+    registerChain({ taskId: 't-ni', pmAssignmentId: 'pm-1', sessionId: 'sess-1' });
+    settleViaReply('t-ni', 'needs_input', adjudicationBody('选哪个方案'));
+    expect(JSON.parse(latestReceiptRow('sess-1', 't-ni').contextJson!).status).toBe('needs_input');
+    // 用户在任务面板取消该链：needs_input 是 in_flight 特殊态，settleUserStop
+    // 门禁放行——第二轮落定的回执状态不同，必须各落一行（按轮查重的旧口径会
+    // 把取消回执行吞掉，历史里只剩需裁决行，主 agent 会误以为还在等它裁决）
+    ensureSvc().settleChainForTaskUserAction('t-ni', 'cancelled');
+    expect(JSON.parse(latestReceiptRow('sess-1', 't-ni').contextJson!).status).toBe('cancelled');
+    expect(latestReceiptRow('sess-1', 't-ni').body).toContain('不要重新派发');
+    // 两行都在、状态各异；状态查重不误吞（completed 未落行）
+    expect(countReceiptRows('sess-1', 't-ni')).toBe(2);
+    expect(hasReceiptRow('sess-1', 't-ni', 1, 'needs_input')).toBe(true);
+    expect(hasReceiptRow('sess-1', 't-ni', 1, 'cancelled')).toBe(true);
+    expect(hasReceiptRow('sess-1', 't-ni', 1, 'completed')).toBe(false);
+  });
+
+  it('同键同状态重复落定：仍只一行（registry 幂等先挡，行侧三元组查重兜底）', () => {
+    registerChain({ taskId: 't-dup2', pmAssignmentId: 'pm-1', sessionId: 'sess-1' });
+    settleViaReply('t-dup2', 'completed', '做完了');
+    settleViaReply('t-dup2', 'completed', '做完了'); // 重复落定（真实入口二次驱动）
+    // 可观察结果：恰一行。第一道门是 registry settle 幂等（handle undefined →
+    // 零二次投递）；第二道门是 persistChainReceipt 的 (taskId, round, status)
+    // 查重——两道合起来锁「同键同状态重复落定只落一行」
+    expect(countReceiptRows('sess-1', 't-dup2')).toBe(1);
+  });
+
+  it('旧回执行（无结构化标记）按状态查重不命中——升级边界（在途链跨升级再次落定可能多落一行，接受）', () => {
+    insertLegacyReceiptRow('sess-1', 't-legacy');
+    // 不带状态的既有口径不变：任意轮次命中即真
+    expect(hasReceiptRow('sess-1', 't-legacy', 1)).toBe(true);
+    // 带状态的新口径：旧行无 context_json 结构化标记 → json_extract 为 NULL，
+    // 状态等值条件不命中——查重放行（宁可多落一行，不吞新回执）
+    expect(hasReceiptRow('sess-1', 't-legacy', 1, 'completed')).toBe(false);
+  });
 });

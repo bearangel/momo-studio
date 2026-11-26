@@ -2,8 +2,9 @@
 //
 // D3 复现红测·段 1-4（验收报告 2026-10-31 T15：「停止 Smith 的子任务」点击无效）。
 // 入口 = DispatchChip 停止按钮的真实 IPC 面：dispatch:cancelChain({subStreamSessionId})
-// → RouterService.cancelChain → dispatchRegistry.cancel + broadcastAbortDispatch →
-// runners Map → runner.abortStream → child.send({type:'abort'})。
+// → RouterService.cancelChain → dispatchRegistry.settleUserStop 落回执行（Task 6：
+// done + userStopped + 例外投递）+ broadcastAbortDispatch → runners Map →
+// runner.abortStream → child.send({type:'abort'})。
 //
 // 段 5（子进程反应）由 subtask-stop-child-reaction.test.ts 独立锁绿——本文件用
 // mock 子进程壳只验「下发到达」（interrupt-cascade-e2e 场景 1 锁的是 PM-abort
@@ -306,8 +307,11 @@ describe('D3 段 1-4：cancelChain 入口（DispatchChip 停止按钮的真实 I
       { timeout: 2000 },
     );
     expect(subChildAborts[0]!.streamSessionId).toBe(subCfg.streamSessionId);
-    // 链终态
-    expect(dispatchRegistry.get(chainId)?.status).toBe('cancelled');
+    // 链终态：Task 6 起单链止损落回执行——cancelChain 走 settleUserStop
+    //（done + userStopped），旧 registry cancelled 终态退役；迟到回执幂等门
+    //（非 in_flight → undefined）两种终态等效
+    expect(dispatchRegistry.get(chainId)?.status).toBe('done');
+    expect(dispatchRegistry.get(chainId)?.userStopped).toBe(true);
 
     // D4 账本投影（全链集成）：register 落行 + cancelChain 投影 cancelled
     const row = getTask(chainId);

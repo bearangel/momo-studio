@@ -267,11 +267,16 @@ export function resolveStreamOwner(streamSessionId: string): StreamOwner | null 
 }
 
 /**
- * 是否已存在该链回执行（spec 2026-11-26 §6.3：按「会话 + taskId + 轮次」去重）
- * ——system 行 + 同 taskId。
+ * 是否已存在该链回执行（spec 2026-11-26 §6.3 / AL-R16 落库侧：按「会话 + taskId +
+ * 轮次 + 状态」三元组去重）——system 行 + 同 taskId。
  * - 传 round：追加轮次条件 `COALESCE(json_extract(context_json, '$.round'), 1) = ?`
  *   ——追问轮每轮各一行，每轮回执都要进对话流与历史；旧回执行（2026-11-26 前，
  *   无 context_json 标记）json_extract 为 NULL，COALESCE 归一为第 1 轮参与去重。
+ * - 传 status（Task 6 / AL-R16 落库侧）：追加状态条件
+ *   `json_extract(context_json, '$.status') = ?`——同链同轮先后落定两次（先
+ *   needs_input 后 cancelled）状态不同，各落一行；同键同状态重复落定才命中
+ *   去重。已知边界（接受）：升级前落的旧回执行没有结构化标记，按状态查重时
+ *   不命中——在途链跨升级再次落定可能多落一行（宁多落不吞行）。
  * - 不传 round：行为不变（任意轮次命中即真——查重兜底口径）。
  * 回执行无 parent（persistChainReceipt 落库不带 parentStreamSessionId）；
  * followup 追问行（appendFollowupQuestionRow）同为 system + taskId 但
@@ -279,7 +284,12 @@ export function resolveStreamOwner(streamSessionId: string): StreamOwner | null 
  * parent IS NULL 排除，否则追问行误命中查重，followup 补投整条被吞
  * （结果永不送达且零提示，终审 N-1）。
  */
-export function hasReceiptRow(sessionId: string, taskId: string, round?: number): boolean {
+export function hasReceiptRow(
+  sessionId: string,
+  taskId: string,
+  round?: number,
+  status?: string,
+): boolean {
   const db = getDb();
   // 动态拼 WHERE：条件与参数同步追加（同 listMessagesBySession 的既有拼装纪律）
   const conds = [
@@ -293,6 +303,10 @@ export function hasReceiptRow(sessionId: string, taskId: string, round?: number)
   if (round !== undefined) {
     conds.push("COALESCE(json_extract(context_json, '$.round'), 1) = ?");
     params.push(round);
+  }
+  if (status !== undefined) {
+    conds.push("json_extract(context_json, '$.status') = ?");
+    params.push(status);
   }
   const row = db
     .prepare(`SELECT 1 FROM messages WHERE ${conds.join(' AND ')} LIMIT 1`)

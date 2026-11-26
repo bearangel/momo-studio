@@ -377,15 +377,6 @@ export interface RouterServiceOpts {
   ensureRunner?: (assignmentId: string) => Promise<void>;
 }
 
-/** notifyTaskReply 的入参（camelCase；由 task_reply event 的 snake_case content 转换而来） */
-export interface TaskReplyNotification {
-  taskId: string;
-  status: string;
-  body: string;
-  progressPct?: number;
-  toolCallsUsed?: number;
-}
-
 /** routeUserChat 的 plain 入参——任意输入源（event shape 适配、IPC、CLI）共用 */
 export interface RouteUserChatInput {
   /** 目标会话 id（session_id 或未来的 CLI session id） */
@@ -1405,36 +1396,6 @@ export class RouterService {
   }
 
   /**
-   * 队长侧回执改写（Task 11）：链因用户动作落终态（status='cancelled' 或
-   * userStopped）时，发给 PM 的回执统一改写为 cancelled 系统回执——队长内联
-   * 等待（dispatch-wait）收到的是明确的「不要重派」正文，而非子 agent 被中止
-   * 后自发的 failed (中断)（否则队长会把用户止损误读成子 agent 失败而立刻重派）。
-   * 回执先于取消到达的竞态（子 agent 回 completed、链已 cancelled）同理以注册
-   * 表为准——本函数只看句柄，天然覆盖。正常终结（无用户动作）原样返回 fallback。
-   *
-   * @param h 链句柄（转发时刻的注册表真相——迟到回执不覆盖终态，句柄即权威）
-   * @param fallback 无用户动作时的原样回执（子 agent 原始 task_reply 转换结果
-   *        或 settle 联动的 failed 回执）
-   */
-  private toPmReceipt(
-    h: DispatchChainHandle,
-    fallback: TaskReplyNotification,
-  ): TaskReplyNotification {
-    if (h.status === 'cancelled' || h.userStopped === true) {
-      // verb 随用户动作细分：暂停 / 取消 / 停止（runtime 停止与缺省同文案）
-      const verb =
-        h.userStopKind === 'task-paused' ? '暂停' : h.userStopKind === 'task-cancelled' ? '取消' : '停止';
-      return {
-        taskId: h.taskId,
-        status: 'cancelled',
-        body: '【系统回执】该子 agent 已被用户' + verb + '。不要重新派发这条链，等用户指示后再处理。',
-        toolCallsUsed: 0,
-      };
-    }
-    return fallback;
-  }
-
-  /**
    * task_reply event → 链落定（applyRegistryReply）→ 统一回执投递。
    *
    * 旧「向主 agent runner 转发 task-reply（notifyTaskReply）」的两处通道已退役
@@ -1882,6 +1843,14 @@ export class RouterService {
    * 链级取消（spec §7.6，IPC dispatch:cancelChain）——renderer 只持
    * subStreamSessionId（chip 查找键），taskId 入口留给主进程内部调用。
    * 查无 / 已终态 → not_found（幂等：取消一条非在途链没有可观察效果）。
+   *
+   * Task 6（设计 §6.5 / D14）：单链止损是投递例外——旧「registry.cancel 置
+   * cancelled 恒不投递」让主 agent 永远不知道这条链被停了。现改为
+   * settleUserStop 落回执行（done + userStopped）+ deliverReceipt 例外立即
+   * 投递（忙则注入、闲则叫起）。settleUserStop 相比旧 cancel 只差 status 值
+   * （cancelled → done+failed+userStopped）：completedAt 与 settled 容量驱逐
+   * 两者都有，迟到回执幂等门（非 in_flight → undefined）等效；
+   * ledgerCancelDispatch / lane-status / abort 广播三步原样保留。
    */
   cancelChain(arg: { taskId?: string; subStreamSessionId?: string }): { status: 'cancelled' | 'not_found' } {
     const chain =
@@ -1892,10 +1861,17 @@ export class RouterService {
           : undefined;
 
     if (!chain || chain.status !== 'in_flight') return { status: 'not_found' };
-    dispatchRegistry.cancel(chain.taskId);
+    // 正文只留第一句（AL-R19 第 2 条）：「不要重新派发」由落库尾注统一承载
+    //（buildChainReceiptBody 的 userStopped 分支），不在此重复
+    const handle = dispatchRegistry.settleUserStop(
+      chain.taskId,
+      '【系统回执】该子 agent 已被用户停止。',
+      'runtime-stopped',
+    );
     ledgerCancelDispatch(chain.taskId); // D4：账本投影
     this.maybePushLaneStatus(chain.taskId); // lane-status：取消终态即时推送
     if (chain.subStreamSessionId) this.broadcastAbortDispatch(chain.taskId, chain.subStreamSessionId);
+    if (handle) this.deliverReceipt(handle); // 落回执行 + 例外立即投递
     return { status: 'cancelled' };
   }
 
@@ -2127,14 +2103,19 @@ export class RouterService {
             parseAdjudicationBody(h.body) ?? { title: '需裁决', prompt: h.body ?? '' },
           )
         : (h.body ?? '');
-    // 尾部指引按状态细分（§6.3）：完成 = 两段式验收指引（打回带 dispatch_followup
-    // 返工入口）；需裁决的模板自含下达方式；失败/停止/取消沿用既有文案
+    // 尾部指引按状态细分（§6.3 / AL-R19）：完成 = 两段式验收指引（打回带
+    // dispatch_followup 返工入口）；需裁决的模板自含下达方式；用户止损
+    //（userStopped）= 固定「不得重派」尾注——这是该指示唯一落库载体（自退役的
+    // toPmReceipt 转发通道迁入，2026-11-27 AL-R19，D14 三种止损入口都带上）；
+    // 其余失败沿用既有文案
     const tail =
       status === 'completed'
         ? `该子 agent 已提交交付，等待你验收：通过用 accept_task(${h.taskId})；打回用 reject_task(${h.taskId}, reason)，打回后用 dispatch_followup(${h.taskId}, …) 下达返工要求。`
         : status === 'needs_input'
           ? ''
-          : `如需就该结果继续追问，使用 dispatch_followup(${chainIdText})；本通知已持久化到会话历史。`;
+          : h.userStopped === true
+            ? '不要重新派发这条链，等用户指示后再处理。'
+            : `如需就该结果继续追问，使用 dispatch_followup(${chainIdText})；本通知已持久化到会话历史。`;
     return {
       status,
       body: `${title}--- 回执正文 ---\n${inner}\n--- 回执结束 ---\n${tail}`,
@@ -2151,18 +2132,20 @@ export class RouterService {
    */
   private persistChainReceipt(h: DispatchChainHandle): void {
     try {
-      if (hasReceiptRow(h.sessionId, h.taskId, h.round)) {
-        // 同链同轮已有回执行（重复触发的幂等出口）。注意：命中**只跳过落行**，
-        // 不代表该回执已投递——AL-R16 场景（同链同轮先 needs_input 后 cancelled）
-        // 的第二个回执正文不同，落库侧的 (taskId, round) 查重由下一任务改，
-        // 此处照常进投递队列
-        logger.info('dispatch 回执查重命中（同链同轮已落行）——跳过落行', {
+      // 先算回执状态再查重：去重键是 (taskId, round, status) 三元组（AL-R16
+      // 落库侧）——同链同轮先「需裁决」后「已被用户取消」的两次落定状态不同，
+      // 各落一行；同键同状态重复落定才命中幂等出口
+      const { status, body } = this.buildChainReceiptBody(h);
+      if (hasReceiptRow(h.sessionId, h.taskId, h.round, status)) {
+        // 同链同轮同状态已有回执行（重复触发的幂等出口）。注意：命中**只跳过
+        // 落行**，不代表该回执已投递——投递去重在队列侧按同键三元组承担
+        logger.info('dispatch 回执查重命中（同链同轮同状态已落行）——跳过落行', {
           taskId: h.taskId,
           round: h.round,
+          status,
         });
         return;
       }
-      const { status, body } = this.buildChainReceiptBody(h);
       const row = insertMessage({
         sessionId: h.sessionId,
         sender: 'system', // spec §5.2：系统生成行——PM 重建时经 sender-role 映射仍为 user 轮
@@ -2253,7 +2236,9 @@ export class RouterService {
    * - 回执计数读真：审计 tool_calls + 账本 journal_entries（W2 助手，故障降级 0）
    * - 账本投影不重复落：stopAgentRuntime 的 pauseRunningTasksForAgent 已把任务行
    *   转 paused（K7-1 保留恢复价值），此处不覆盖
-   * - 后半段与 sweepOnce 同构：notifyTaskReply 解除 PM 同步等待 + 落行判定
+   * - 后半段与 sweepOnce 同构：落回执行 + 经投递队列例外立即投递（Task 6；
+   *   旧 notifyTaskReply 直推退役——又转发又注入会让同一条回执双份呈现，
+   *   在册 wait_chains 等待由回执注入解除，Task 4）
    */
   settleChainsOnAgentStop(instanceId: string): void {
     for (const taskId of dispatchRegistry.inFlightTaskIdsBySubAgent(instanceId)) {
@@ -2267,25 +2252,10 @@ export class RouterService {
       if (!handle) continue; // 并发已终态（幂等忽略）
       logger.info('dispatch 链因用户停止 agent runtime 落终态', { taskId, instanceId });
       this.maybePushLaneStatus(taskId); // lane-status：终态即时推送
-      const runner = this.opts.runners.get(handle.pmAssignmentId);
-      runner
-        ?.notifyTaskReply(
-          // Task 11：改写为 cancelled 系统回执（「不要重派」正文）——用户止损
-          // 不能被队长误读成子 agent 失败而立刻重派
-          this.toPmReceipt(handle, { taskId, status: 'failed', body }),
-        )
-        .catch((err: unknown) =>
-          logger.warn('用户停止回执通知 PM 失败', {
-            taskId,
-            error: err instanceof Error ? err.message : String(err),
-          }),
-        );
-      // 落行（I-1 修复：无条件——基线是非阻塞模型，队长派发后收工即空闲，
-      // 在途链的 awaitWake 必为真、旧补投循环对所有止损链都落行；只保
-      // isFollowupRound 会让首轮链回退成「无行、无投递、无叫起」，违反 D14
-      // 必达与 §6.5「第三种今天已落」）。persistChainReceipt 的 hasReceiptRow
-      // 查重幂等；统一经 deliverReceipt 的投递化归 Task 6 止损路径接线
-      this.persistChainReceipt(handle);
+      // 终态统一后半段（Task 6 / §6.5 的投递化）：落回执行 + 经投递队列例外
+      // 立即投递；「不要重新派发」由落库尾注统一承载（AL-R19）。W4 正文
+      //（真实产出统计）一字不改（AL-R19 第 3 条）
+      this.deliverReceipt(handle);
     }
   }
 
@@ -2298,8 +2268,9 @@ export class RouterService {
    * - 回执计数读真：审计 tool_calls + 账本 journal_entries（W2 助手，故障降级 0）
    * - 任务行投影不重复落：调用方（cancelTask / task:transition paused 分支）的
    *   transition 已把行转 cancelled/paused（权威），此处不覆盖
-   * - 后半段与 settleChainsOnAgentStop 同构：notifyTaskReply 解除 PM 同步等待 +
-   *   落行判定；幂等：非在途（已由 agent 停止/清扫落终态）→ no-op 不双落
+   * - 后半段与 settleChainsOnAgentStop 同构：落回执行 + 经投递队列例外立即
+   *   投递（Task 6；旧 notifyTaskReply 直推退役，理由同上）；幂等：非在途
+   *   （已由 agent 停止/清扫落终态）→ no-op 不双落
    */
   settleChainForTaskUserAction(taskId: string, action: TaskUserAction): void {
     const chain = dispatchRegistry.get(taskId);
@@ -2322,23 +2293,9 @@ export class RouterService {
     if (!handle) return; // 并发已终态（幂等忽略）
     logger.info('dispatch 链因任务级用户动作落终态', { taskId, action });
     this.maybePushLaneStatus(taskId); // lane-status：终态即时推送
-    const runner = this.opts.runners.get(handle.pmAssignmentId);
-    runner
-      ?.notifyTaskReply(
-        // Task 11：改写为 cancelled 系统回执（「不要重派」正文，verb 随取消/暂停
-        // 细分）——用户止损不能被队长误读成子 agent 失败而立刻重派
-        this.toPmReceipt(handle, { taskId, status: 'failed', body }),
-      )
-      .catch((err: unknown) =>
-        logger.warn('任务级用户动作回执通知 PM 失败', {
-          taskId,
-          action,
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
-    // 落行（I-1 修复：无条件，同 settleChainsOnAgentStop——首轮链止损回执必达；
-    // 投递化归 Task 6）
-    this.persistChainReceipt(handle);
+    // 终态统一后半段（Task 6）：落回执行 + 经投递队列例外立即投递；「不要
+    // 重新派发」由落库尾注统一承载（AL-R19）。W4 正文一字不改（AL-R19 第 3 条）
+    this.deliverReceipt(handle);
   }
 
   /**

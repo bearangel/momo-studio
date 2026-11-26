@@ -51,6 +51,7 @@ import {
   type MessageRow,
 } from '../../src/main/storage/messages/repo';
 import { appendFollowupQuestionRow } from '../../src/main/agent/chain-writer';
+import { buildReceiptMeta } from '../../src/main/agent/receipt-meta';
 import { insertToolCall } from '../../src/main/audit/insert';
 import { __setElectronApisForTest } from '../../src/main/electron-access';
 import { RouterService } from '../../src/main/agent/router-service';
@@ -510,15 +511,25 @@ describe('回执计数读真', () => {
 // ══════════════════════════════════════════════════════════════════════════
 
 describe('A9 投递前查重兜底', () => {
-  it('同链已有回执行 → 整条跳过（不落行不唤醒，spec §6.3 终极兜底）', async () => {
-    // 预置同 taskId 的 system 回执行（真实落库——模拟上游缺陷场景：行已存在
-    // 但 delivered 标记 / ack 状态丢失，投递被再次触发）
+  it('同链同轮同状态已有回执行 → 整条跳过（不落行不唤醒，spec §6.3 终极兜底）', async () => {
+    // 预置同 taskId 的 system 回执行（真实落库形状——带 §8 结构化标记，模拟
+    // 上游缺陷场景：行已存在但 delivered 标记 / ack 状态丢失，投递被再次触发）。
+    // Task 6 / AL-R16 起查重按 (taskId, round, status) 三元组：无标记的历史残留
+    // 行不再命中状态查重（升级边界——在途链跨升级可能多落一行，接受；见
+    // dispatch-receipt-row「旧回执行按状态查重不命中」用例），故预置行必须带
+    // completed 标记才能锁住「同键同状态 → 跳过」的兜底语义
     insertMessage({
       sessionId: sessChatId,
       sender: 'system',
       eventType: 'm.room.message',
       body: '【dispatch 回执自动送达】任务链 T-dup-rct（第 1 轮）已完成（历史残留回执行）',
       taskId: 'T-dup-rct',
+      contextJson: buildReceiptMeta({
+        kind: 'receipt',
+        taskId: 'T-dup-rct',
+        round: 1,
+        status: 'completed',
+      }),
     });
     dispatchRegistry.register({
       taskId: 'T-dup-rct',
