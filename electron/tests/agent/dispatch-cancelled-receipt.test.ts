@@ -256,6 +256,8 @@ describe('用户止损落回执行并立即投递（§6.5 / D14）', () => {
     const row = latestReceiptRow(sess1, 't-1');
     expect(JSON.parse(row.contextJson!).status).toBe('cancelled');
     expect(row.body).toMatch(/已被用户(停止|取消|暂停)/);
+    // 标题无叠字：状态词不接「已」字，拼装处统一加（曾产生「已已」叠字）
+    expect(row.body).not.toContain('已已');
     expect(row.body).toContain('不要重新派发');
     await expectWakeCount(1);
   });

@@ -2071,13 +2071,14 @@ export class RouterService {
             : 'completed';
     // 标题行（2026-11-04 事故 A 面）沿用：用户停止是独立事实——不显示「失败」，
     // 更不携带心跳超时语义（超时文案只可能来自 sweepDead 注入的 body）。
-    // kind 细分：runtime 停止「被用户停止」/ 任务级取消/暂停「已被用户取消/
-    // 已被用户暂停」；需裁决「待你裁决」（不接「已」字）
+    // kind 细分：runtime 停止「被用户停止」/ 任务级取消/暂停「被用户取消/
+    // 被用户暂停」——状态词不接「已」字，标题拼装处统一加（曾产生「已已」
+    // 叠字，2026-11-27 修正）；需裁决「待你裁决」（同不接「已」字）
     const stopText =
       h.userStopKind === 'task-cancelled'
-        ? '已被用户取消'
+        ? '被用户取消'
         : h.userStopKind === 'task-paused'
-          ? '已被用户暂停'
+          ? '被用户暂停'
           : '被用户停止';
     const statusText =
       status === 'cancelled'
@@ -2110,7 +2111,7 @@ export class RouterService {
     // 其余失败沿用既有文案
     const tail =
       status === 'completed'
-        ? `该子 agent 已提交交付，等待你验收：通过用 accept_task(${h.taskId})；打回用 reject_task(${h.taskId}, reason)，打回后用 dispatch_followup(${h.taskId}, …) 下达返工要求。`
+        ? `该子 agent 已提交交付，等待你验收：通过用 accept_task(${chainIdText})；打回用 reject_task(${chainIdText}, reason)，打回后用 dispatch_followup(${chainIdText}, …) 下达返工要求。`
         : status === 'needs_input'
           ? ''
           : h.userStopped === true
