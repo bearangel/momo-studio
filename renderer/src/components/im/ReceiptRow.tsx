@@ -39,6 +39,7 @@ import {
   type EntryIcon,
   type EntryTone,
 } from '../../lib/sub-agent-entry';
+import { BADGE_TONE_CLASSES } from '../ui/Badge';
 import type { ImMessage } from '../../ipc/types';
 import { useTaskStore } from '../../stores/task.store';
 import { useRunPanelStore } from '../../stores/run-panel.store';
@@ -65,21 +66,21 @@ const ENTRY_ICON: Record<EntryIcon, typeof Clock> = {
 };
 
 /**
- * 回执行容器 tone → 类名（§7.3：状态色调淡底 + 状态色文字 + 2px 同色相实色
- * 左条）。底色/文字六格与 `BADGE_TONE_CLASSES` 逐字相同（同源不另造色对），
- * 每格附加左条 border 色：success/warning/error/violet 取同色相状态实色
- * （语义 token border-status-*，border-l-2 写法同 HumanRequestPanel 引用块）；
- * neutral 无状态色相（徽章 neutral 口径 = surface-3/secondary），左条取中性
- * border-strong。回执行四态只落在 success/error/neutral/warning 四格，全六键
- * 是 Record<EntryTone, string> 的类型完整性要求。
+ * 回执行 tone → 左条 border 类（§7.3「左侧 2px 同色相实色内嵌条」）：容器 className
+ * = 基类 + `BADGE_TONE_CLASSES[tone]`（淡底 + 文字色，与 SubAgentEntry / 徽章同一个
+ * 同源常量——design-system「禁止重造状态色映射」）+ 本表左条色。success/warning/
+ * error/violet 取同色相状态实色（语义 token border-status-*，border-l-2 写法同
+ * HumanRequestPanel 引用块）；neutral 无状态色相（徽章 neutral 口径无 border 色），
+ * 左条取中性 border-strong。回执行四态只落 success/error/neutral/warning 四格，
+ * 全六键是 Record<EntryTone, string> 的类型完整性要求。
  */
-const RECEIPT_TONE_CLS: Record<EntryTone, string> = {
-  neutral: 'bg-surface-3 text-secondary border-strong',
-  accent: 'bg-surface-active text-accent-600 dark:text-accent-300 border-accent-500',
-  success: 'bg-status-success-tint text-status-success border-status-success',
-  warning: 'bg-status-warning-tint text-status-warning border-status-warning',
-  error: 'bg-status-error-tint text-status-error border-status-error',
-  violet: 'bg-status-violet-tint text-status-violet border-status-violet',
+const RECEIPT_BAR_CLS: Record<EntryTone, string> = {
+  neutral: 'border-strong',
+  accent: 'border-accent-500',
+  success: 'border-status-success',
+  warning: 'border-status-warning',
+  error: 'border-status-error',
+  violet: 'border-status-violet',
 };
 
 export function ReceiptRow({ message, name, cycleNo }: ReceiptRowProps): JSX.Element | null {
@@ -135,11 +136,13 @@ export function ReceiptRow({ message, name, cycleNo }: ReceiptRowProps): JSX.Ele
       onClick={handleClick}
       aria-label={ariaLabel}
       // 行基字号 12px（§7.3「文本 12px」）；padding/圆角与条目行同款
-      // （py-1 px-2 rounded）；左条 border-l-2 由 tone 表提供色（占位 2px 与
-      // 预览的 inset 2px 条视觉同构）
+      // （py-1 px-2 rounded）；淡底与文字色引用徽章同源常量（I-1），左条
+      // border-l-2 由 RECEIPT_BAR_CLS 提供色（占位 2px 与预览的 inset 2px 条
+      // 视觉同构）
       className={cn(
         'flex w-full cursor-pointer items-center gap-1.5 rounded border-l-2 px-2 py-1 text-left text-xs transition-colors',
-        RECEIPT_TONE_CLS[model.tone],
+        BADGE_TONE_CLASSES[model.tone],
+        RECEIPT_BAR_CLS[model.tone],
       )}
     >
       <StatusIcon size={12} strokeWidth={1.75} aria-hidden />

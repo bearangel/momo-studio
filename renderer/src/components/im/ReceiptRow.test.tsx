@@ -15,6 +15,8 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import type { ImMessage, TaskRow } from '../../ipc/types';
 import { RECEIPT_ROW_PREFIX, type ReceiptStatus } from '../../lib/receipt-meta';
+import { receiptRowModel, type EntryTone } from '../../lib/sub-agent-entry';
+import { BADGE_TONE_CLASSES } from '../ui/Badge';
 import { useTaskStore } from '../../stores/task.store';
 import { useRunPanelStore } from '../../stores/run-panel.store';
 import { ReceiptRow } from './ReceiptRow';
@@ -146,6 +148,23 @@ describe('ReceiptRow — 容器定值（§7.3：淡底 / 左条 / 图标 / 文�
       const row = renderRow('t-1', 1, status);
       expect(row.className).toContain(tint);
       expect(row.className).toContain(bar);
+    }
+  });
+
+  it('淡底与文字色引用徽章同源常量（I-1：断引用关系本身——期望值从 BADGE_TONE_CLASSES 动态取，徽章改色回执行自动跟随；实现若手抄副本，徽章一改即红）', () => {
+    seedTask({ id: 't-1', title: '修复回调' });
+    const cases: Array<[ReceiptStatus, EntryTone]> = [
+      ['completed', 'success'],
+      ['failed', 'error'],
+      ['cancelled', 'neutral'],
+      ['needs_input', 'warning'],
+    ];
+    for (const [status, tone] of cases) {
+      const row = renderRow('t-1', 1, status);
+      // 该状态的 tone 与 §7.3 定值表（lib receiptRowModel）对齐
+      expect(receiptRowModel(status, undefined, 0).tone).toBe(tone);
+      // 容器类名包含徽章同源常量串（底色 + 文字色同一段）——引用关系的直接断言
+      expect(row.className).toContain(BADGE_TONE_CLASSES[tone]);
     }
   });
 
