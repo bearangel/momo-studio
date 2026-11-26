@@ -53,6 +53,7 @@ import {
   executeWaitChains,
   handleTaskReply,
   handleCycleContextIpc,
+  handleCycleGuardResponseIpc,
   resolveCycleInject,
   applyCycleContext,
   cacheReplayReceipts,
@@ -75,12 +76,18 @@ import {
   TASK_REPLY_ACK_EVENT_TYPE,
 } from '../../src/main/agent/dispatch';
 import { INTERNAL_EVENT_MSG, type InternalEventMsg } from '../../src/main/agent/internal-event';
-import { doExecuteTool, type RuntimeContext } from '../../src/main/agent/runtime-entry';
+import { createLLMProvider } from '../../src/main/agent/llm-provider';
+import type { StreamDelta } from '../../src/main/agent/llm-provider';
+import { runChatLoop, doExecuteTool, type RuntimeContext } from '../../src/main/agent/runtime-entry';
 import { getOrchestrationToolDefs } from '../../src/main/agent/builtin-tools';
 import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
 import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
 import { buildToolRegistry } from '../../src/main/agent/tools';
-import { emitChildIpcMessage } from './child-ipc-sim';
+import {
+  __setMemoryProviderForTest,
+  __resetMemoryProviderForTest,
+  type MemoryProvider,
+} from '../../src/main/memory';
 
 // === 共享夹具（cycle-inject.test.ts 同款） ===
 
@@ -612,12 +619,196 @@ describe('wait_chains 路由（doExecuteTool）', () => {
 
 // ══════════════════════════════════════════════════════════════════════════
 // ①（runChatLoop 级）：「3 链挂起 → 注入中断 → wait_chains 恢复 → settle 回注」
-//    已随派发不等待退役（2026-11-26 §6.2）——runChatLoop 的派发段不再注册
-//    等待，注入中断无等待批可打；等待被注入打断与恢复等待的语义由本文件
-//    dispatch-wait 级用例（waitForTaskReply 载体）锁定，runChatLoop 级注入
-//    接线锁由 cycle-inject.test.ts 承担（后续任务接手）。
-//    零独立唤醒（C1-I1）的主进程半边契约由下方 RouterService 级用例保留。
+//    的**注入半边**已随派发不等待退役（2026-11-26 §6.2）——runChatLoop 的派发
+//    段不再注册等待，注入中断无等待批可打；等待被注入打断与恢复等待的语义由
+//    本文件 dispatch-wait 级用例（waitForTaskReply 载体）锁定，runChatLoop 级
+//    注入接线锁由 cycle-inject.test.ts 承担（后续任务接手）。
+//
+//    **回填半边**（wait_chains 非空结果经真实 runChatLoop 回填为 tool 消息 +
+//    消费 ack + 零独立 steer）仍然有效（wait_chains 按设计保留 D7）——由下方
+//    「wait_chains 非空结果回填（runChatLoop 级特征锁）」用例保留：链由
+//    dispatchAndWait 预注册、LLM 首轮直接调 wait_chains（等待注册路径），
+//    handleTaskReply settle 后回注，与退役用例的决策轮回注同一条机器。
 // ══════════════════════════════════════════════════════════════════════════
+
+/** MemoryProvider stub（dispatch-parallel.test.ts 同款）：空对话 + 无 task（不落库） */
+const stubMemoryProvider: MemoryProvider = {
+  getTaskContext: async () => null,
+  getConversationContext: async () => ({ messages: [] }),
+  getAgentContext: async () => ({ preferences: [], learnedPatterns: [] }),
+  getUserContext: async () => ({ preferences: [] }),
+  getWorkspaceContext: async () => null,
+  getPinnedContext: async () => ({ hint: '', truncatedCount: 0, pinnedIds: [] }),
+  searchMemories: async () => {
+    throw new Error('测试 stub 不落库');
+  },
+  saveMemory: async () => {
+    throw new Error('测试 stub 不落库');
+  },
+  deleteMemory: async () => {
+    throw new Error('测试 stub 不落库');
+  },
+};
+
+const sentChunks: unknown[] = [];
+
+function steerChunks(): Array<{ body?: string }> {
+  return sentChunks.filter((c) => (c as { type?: string }).type === 'steer') as Array<{
+    body?: string;
+  }>;
+}
+
+/** runChatLoop 测试用 ctx（makeContext——工具面含 wait_chains + 权限放行） */
+function makeLoopContext(overrides: Partial<RuntimeContext> = {}): RuntimeContext {
+  const mockWsFs = {
+    readFile: vi.fn().mockResolvedValue(Buffer.from('mock file content')),
+    writeFile: vi.fn().mockResolvedValue(undefined),
+    listDir: vi.fn().mockResolvedValue([]),
+    assertInWorkspace: (p: string) => path.resolve('/tmp/test', p),
+  } as unknown as WorkspaceFS;
+  const mockSkillRegistry = {
+    list: () => [],
+    getIndex: () => '',
+  } as unknown as RuntimeContext['skillRegistry'];
+  return {
+    wsFs: mockWsFs,
+    skillRegistry: mockSkillRegistry,
+    tools: [],
+    systemPrompt: 'You are a helpful assistant.',
+    workspaceId: 'ws',
+    workspaceDir: '/tmp/test',
+    creatorUserId: '@owner:test',
+    roomId: '!room:localhost',
+    streamSessionId: 'test-session',
+    sendStreamChunk: () => {},
+    toolModules: buildToolRegistry({
+      wsFs: mockWsFs,
+      workspaceId: 'ws',
+      workspaceDir: '/tmp/test',
+      creatorUserId: '@owner:test',
+      skillRegistry: mockSkillRegistry,
+      streamSessionId: 'test-session',
+      roomId: '!room:localhost',
+      sendStreamChunk: () => {},
+      permissionConfig: { allowedTools: [], deniedTools: [] },
+    }),
+    ...overrides,
+  };
+}
+
+function makeMainConfig(overrides: Partial<RuntimeConfig> = {}): RuntimeConfig {
+  return makeConfig({ isLeader: true, ...overrides });
+}
+
+/** 读取 chatStream 各轮调用参数（messages） */
+function chatStreamMessages(): Array<Array<{ role: string; toolCallId?: string; content: string }>> {
+  const provider = vi.mocked(createLLMProvider).mock.results[0]!.value as {
+    chatStream: ReturnType<typeof vi.fn>;
+  };
+  return provider.chatStream.mock.calls.map(
+    (call) => call[0] as Array<{ role: string; toolCallId?: string; content: string }>,
+  );
+}
+
+describe('① wait_chains 非空结果回填（runChatLoop 级特征锁——退役用例的回填半边）', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    sentChunks.length = 0;
+    vi.mocked(createLLMProvider).mockReset();
+    __setMemoryProviderForTest(stubMemoryProvider);
+    installSendInterceptor((msg) => sentChunks.push(msg));
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    __resetMemoryProviderForTest();
+  });
+
+  it('首轮直接调 wait_chains（3 链预注册挂起）→ settle 回注 tool 消息 = WaitChainsResult JSON + 各链全文 + ack + 零独立 steer', async () => {
+    const cfg = makeConfig();
+    // 派发不等待（2026-11-26 §6.2）：链经 dispatchAndWait 预注册（真实派发事件
+    // + waitForTaskReply 等待注册——wait_chains 准入与注册等待的载体）
+    const p1 = dispatchAndWait('ui', '任务一', cfg, 'ss-rn1', 'ss-pm-waitnew');
+    const p2 = dispatchAndWait('fe', '任务二', cfg, 'ss-rn2', 'ss-pm-waitnew');
+    const p3 = dispatchAndWait('ui', '任务三', cfg, 'ss-rn3', 'ss-pm-waitnew');
+    const ids = dispatchContents().map((c) => c.task_id as string);
+    expect(ids).toHaveLength(3);
+    // P1 Task 7：周期语境必须带链集快照——wait_chains 准入按周期链集判定
+    handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1, taskIds: ids });
+
+    const cW = { id: 'cW', name: 'wait_chains', arguments: { taskIds: ids } };
+    let callIndex = 0;
+    vi.mocked(createLLMProvider).mockReturnValue({
+      chat: vi.fn(),
+      chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+        if (callIndex === 0) {
+          callIndex++;
+          // 首轮：直接对预注册的链恢复等待——链已 settle 入缓存，wait_chains
+          // 命中缓存立即返回非空结果（「已出结果的链立即返回」，绝不空等）
+          yield { type: 'tool_use', toolCall: cW };
+          yield { type: 'done', finishReason: 'tool_use' };
+          return;
+        }
+        yield { type: 'text', content: '三链结果已收齐，汇总回复' };
+        yield { type: 'done', finishReason: 'stop' };
+      }),
+    });
+
+    // 兄弟链跑完 → settle（waitForTaskReply 等待各归各 + 回执入缓存）——
+    // 队长下一轮 wait_chains 命中缓存收割（§6.7 回合启动收割的 runChatLoop 级形态）
+    handleTaskReply({ task_id: ids[0]!, status: 'completed', body: '结果一', tool_calls_used: 2 });
+    handleTaskReply({ task_id: ids[1]!, status: 'completed', body: '结果二', tool_calls_used: 1 });
+    handleTaskReply({ task_id: ids[2]!, status: 'completed', body: '结果三', tool_calls_used: 4 });
+    const replies = await Promise.all([p1, p2, p3]);
+    expect(replies.map((r) => r.body)).toEqual(['结果一', '结果二', '结果三']);
+    expect(__pendingWaitCountForTest()).toBe(0);
+
+    const loopPromise = runChatLoop(
+      sessChatId,
+      '并行查',
+      makeMainConfig(),
+      makeLoopContext(),
+      undefined,
+      undefined,
+      undefined,
+      'ss-wait-new',
+    );
+
+    // 首轮 LLM + wait_chains 即返 + 第二轮终文（微任务冲刷）
+    await vi.advanceTimersByTimeAsync(0);
+    // 周期链集非空 → 回合末守卫真实发火。按真实主进程行为应答 allow（三链
+    // 均已 settle 并消费 ack，无未决链）；直接调生产消费函数
+    // handleCycleGuardResponseIpc——IPC 分发面另由 cycle-lifecycle /
+    // cycle-closing-guard 契约锁覆盖，此处不重复装配
+    handleCycleGuardResponseIpc({
+      type: 'cycle-guard-response',
+      sessionId: sessChatId,
+      cycleNo: 1,
+      decision: 'allow',
+    });
+    const loopResult = await loopPromise;
+    expect(loopResult).toContain('三链结果已收齐，汇总回复');
+
+    // 回填半边核心断言：第二轮上下文的 tool 消息 = WaitChainsResult JSON，
+    // done 含各链全文（顺序即入参顺序），completed 各带一行验收指引
+    const round2 = chatStreamMessages()[1]!;
+    const waitResultMsg = round2.find((m) => m.role === 'tool' && m.toolCallId === 'cW');
+    expect(waitResultMsg).toBeDefined();
+    const parsed = JSON.parse(waitResultMsg!.content) as WaitChainsResult;
+    expect(parsed.done.map((d) => d.taskId)).toEqual(ids);
+    expect(parsed.done.every((d) => d.status === 'completed')).toBe(true);
+    const bodies = parsed.done.map((d) => d.body);
+    expect(bodies).toEqual(['结果一', '结果二', '结果三']);
+    expect(parsed.notes).toHaveLength(3);
+    expect(parsed.notes.every((n) => n.includes('accept_task'))).toBe(true);
+
+    // 零独立唤醒：回执 settle 不产生任何 steer / 唤醒 chunk
+    expect(steerChunks()).toHaveLength(0);
+    // 消费确认：三链 ack 全部发出（主进程据此 delivered——不触发空闲补投唤醒）
+    for (const id of ids) {
+      expect(ackContents().some((c) => c.task_id === id)).toBe(true);
+    }
+  });
+});
 
 // ══════════════════════════════════════════════════════════════════════════
 // ①（RouterService 级）：wait_chains 消费确认 → registry delivered →
