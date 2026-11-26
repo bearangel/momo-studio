@@ -163,9 +163,9 @@ describe('用户停止回执（stop-truthful receipts）', () => {
     const { runner, spies } = mkRunner();
     const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
     // 生产接线形态：bootstrap 把 RouterService 方法绑到模块级停止处理器
-    setAgentStopHandler((instanceId) => svc.settleChainsOnAgentStop(instanceId));
+    setAgentStopHandler((instanceId, trigger) => svc.settleChainsOnAgentStop(instanceId, trigger));
 
-    await stopAgentRuntime('inst-sub');
+    await stopAgentRuntime('inst-sub', { by: 'user', cause: '用户停止' });
 
     // 落行发生：回执行入链历史（不唤醒——P1 runtime）
     const rows = listMessagesBySession(sessChatId).filter(
@@ -223,9 +223,9 @@ describe('用户停止回执（stop-truthful receipts）', () => {
     });
     const { runner, spies } = mkRunner();
     const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
-    setAgentStopHandler((instanceId) => svc.settleChainsOnAgentStop(instanceId));
+    setAgentStopHandler((instanceId, trigger) => svc.settleChainsOnAgentStop(instanceId, trigger));
 
-    await stopAgentRuntime('inst-sub');
+    await stopAgentRuntime('inst-sub', { by: 'user', cause: '用户停止' });
 
     // 落行（D14 必达：不随轮次分流）；队长空闲时 notifyTaskReply 无活跃流可收
     // ——行是队长知晓止损的唯一载体
@@ -259,11 +259,11 @@ describe('用户停止回执（stop-truthful receipts）', () => {
       });
       const { runner, spies } = mkRunner();
       const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
-      setAgentStopHandler((instanceId) => svc.settleChainsOnAgentStop(instanceId));
+      setAgentStopHandler((instanceId, trigger) => svc.settleChainsOnAgentStop(instanceId, trigger));
       svc.start(); // 启动心跳死亡清扫计时器（60s 周期）
 
       // t=0 用户停止；随后心跳静默 5 分钟（远超 233 秒死亡阈值）
-      await stopAgentRuntime('inst-sub');
+      await stopAgentRuntime('inst-sub', { by: 'user', cause: '用户停止' });
       await vi.advanceTimersByTimeAsync(5 * 60_000);
 
       // 仍然只有 1 条回执行，且全文无「心跳超时」
@@ -303,7 +303,7 @@ describe('用户停止回执（stop-truthful receipts）', () => {
       });
       const { runner, spies } = mkRunner();
       const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
-      setAgentStopHandler((instanceId) => svc.settleChainsOnAgentStop(instanceId));
+      setAgentStopHandler((instanceId, trigger) => svc.settleChainsOnAgentStop(instanceId, trigger));
       svc.start();
 
       // 无人停止，心跳静默 4 分钟（> 3×60s 死亡阈值）
@@ -346,8 +346,8 @@ describe('用户停止回执（stop-truthful receipts）', () => {
     const { runner, spies } = mkRunner();
     const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
 
-    svc.settleChainsOnAgentStop('inst-sub');
-    svc.settleChainsOnAgentStop('inst-sub'); // 重复（链已终态）
+    svc.settleChainsOnAgentStop('inst-sub', { by: 'user', cause: '用户停止' });
+    svc.settleChainsOnAgentStop('inst-sub', { by: 'user', cause: '用户停止' }); // 重复（链已终态）
 
     // 恰一条回执行（幂等），零唤醒
     expect(spies.executeTask).not.toHaveBeenCalled();

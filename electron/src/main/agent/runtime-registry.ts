@@ -13,7 +13,7 @@
 //     （Task 13 起 v1 spawnAgent 双轨已删除，本模块是唯一的 runtime 执行入口）
 //   - createTaskDrivenRuntime(opts)：为单个 assignment 创建 WarmPool + AgentRunner + 注册
 //     （与 ensureTaskDrivenRuntime 共享内层 registerTaskDrivenRuntime——minor-13 收敛）
-//   - stopAgentRuntime(instanceId)：统一停止入口（销毁 runner/pool + DB last_running=0）
+//   - stopAgentRuntime(instanceId, trigger)：统一停止入口（销毁 runner/pool + DB last_running=0；trigger 透传触发源——AL-R21）
 //   - destroyAllTaskDrivenRuntimes()：进程退出时清理（before-quit 调用）
 //
 // v2（Task 10）：dispatch_to/reply_to 值已是 assignmentId，RouterService 直接以 runners
@@ -280,7 +280,8 @@ export async function drainRespawnQueue(instanceId: string): Promise<void> {
   if (!pendingRespawn.has(instanceId)) return;
   pendingRespawn.delete(instanceId);
   try {
-    await stopAgentRuntime(instanceId);
+    // 系统动作：空闲换芯（回合归零后 stop + 按最新配置拉起，spec §8 自改场景——AL-R21 触发源）
+    await stopAgentRuntime(instanceId, { by: 'system', cause: '空闲换芯' });
     // 动态 import 打破 start-chain ↔ runtime-registry 回环（resource-ops-bridge 同款纪律）
     const { ensureMemberRuntime } = await import('./start-chain');
     await ensureMemberRuntime(instanceId);
@@ -297,6 +298,19 @@ export async function __drainRespawnQueueForTest(instanceId?: string): Promise<v
 }
 
 /**
+ * agent 停止触发源（AL-R21）：stopAgentRuntime 的必填参。
+ * 停止 runtime 不只由用户「停止」触发——插件重载 / 成员能力变更 / 空闲换芯 /
+ * 配置更新等系统动作同样走这里，而在途链的止损回执必须如实归因（系统触发
+ * 写「已被系统重启（原因）」，用户触发沿用「用户已主动停止」W4 正文）。
+ */
+export interface AgentStopTrigger {
+  /** 触发方：user = 用户动作（停止按钮 / 移除成员 / 删除定义）；system = 系统动作 */
+  by: 'user' | 'system';
+  /** 简短中文原因（系统触发时进止损回执正文，如「插件重载」「配置变更」「成员移除」） */
+  cause: string;
+}
+
+/**
  * 统一的 agent 停止入口。
  * 销毁 task-driven runtime（runner + WarmPool）+ 写 DB last_running=0。
  *
@@ -305,9 +319,13 @@ export async function __drainRespawnQueueForTest(instanceId?: string): Promise<v
  * 不主动转状态任务将永远卡 in_progress。转 paused（非 failed/cancelled）
  * 保留任务价值，用户可经「恢复」重启执行链。
  *
+ * AL-R21：trigger 必填——类型检查逼出全部调用点逐个声明触发源，禁止
+ * 「默认当作用户动作」的错误归因回潮。
+ *
  * @param instanceId agent_assignment 主键
+ * @param trigger 停止触发源（user / system + 中文原因）
  */
-export async function stopAgentRuntime(instanceId: string): Promise<void> {
+export async function stopAgentRuntime(instanceId: string, trigger: AgentStopTrigger): Promise<void> {
   // 首行清 respawn 标记（spec §8）：防 stop→idle→重复 respawn——用户手动停止
   // 即撤销待定的自动换芯，成员保持停止态
   pendingRespawn.delete(instanceId);
@@ -316,10 +334,11 @@ export async function stopAgentRuntime(instanceId: string): Promise<void> {
   getDb()
     .prepare('UPDATE workspace_agent_members SET last_running = 0 WHERE instance_id = ?')
     .run(instanceId);
-  // 用户停止联动（2026-11-04 事故 A 面）：该 agent 名下在途 dispatch 链立即以
-  // 「用户已主动停止」落终态并投递真实产出回执——不留给 sweepDead 误判成心跳超时
-  notifyAgentStopped(instanceId);
-  logger.info('stopAgentRuntime 完成（销毁 runtime + DB 同步）', { instanceId });
+  // 停止联动（2026-11-04 事故 A 面）：该 agent 名下在途 dispatch 链立即落终态并
+  // 投递真实产出回执——不留给 sweepDead 误判成心跳超时；触发源沿线透传（AL-R21），
+  // 系统触发的止损回执如实写明原因
+  notifyAgentStopped(instanceId, trigger);
+  logger.info('stopAgentRuntime 完成（销毁 runtime + DB 同步）', { instanceId, by: trigger.by, cause: trigger.cause });
 }
 
 /** K7-1：该 agent 的 in_progress 任务逐个转 paused（pauseForTask 服务单点，

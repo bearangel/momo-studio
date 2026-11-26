@@ -712,7 +712,8 @@ describe('updateCapabilities', () => {
         { background: false, callerInstanceId: 'unrelated-caller' })) as UpdateCapabilitiesResult;
       expect(r.appliedTo).toBe('definition');
       expect(r.stoppedInstances).toBeGreaterThanOrEqual(1);
-      expect(vi.mocked(stopAgentRuntime)).toHaveBeenCalledWith(sm);
+      // definition 分支停机走 stopRunningInstancesByDefinition（定义级配置变更）
+      expect(vi.mocked(stopAgentRuntime)).toHaveBeenCalledWith(sm, { by: 'system', cause: '配置变更' });
     } finally {
       vi.mocked(isAgentRunning).mockReturnValue(false);
     }
@@ -737,7 +738,7 @@ describe('updateCapabilities', () => {
     const r = (await executeResourceOp('updateCapabilities',
       { agent: m1, add: { skills: ['weather'] } }, wsId, undefined, { background: false, callerInstanceId: 'someone-else' })) as UpdateCapabilitiesResult;
     expect(r.restarted).toBe(true);
-    expect(vi.mocked(stopAgentRuntime)).toHaveBeenCalledWith(m1);
+    expect(vi.mocked(stopAgentRuntime)).toHaveBeenCalledWith(m1, { by: 'system', cause: '成员配置变更' });
     expect(vi.mocked(ensureMemberRuntime)).toHaveBeenCalledWith(m1);
     vi.mocked(isAgentRunning).mockReturnValue(false);
   });
@@ -938,7 +939,8 @@ describe('updateProfile', () => {
       const r = (await executeResourceOp('updateProfile',
         { agent: sm, name: '新名' }, wsId, undefined, { background: false })) as UpdateProfileResult;
       expect(r.stoppedInstances).toBeGreaterThanOrEqual(1);
-      expect(vi.mocked(stopAgentRuntime)).toHaveBeenCalledWith(sm);
+      // definition 分支停机走 stopRunningInstancesByDefinition（定义级配置变更）
+      expect(vi.mocked(stopAgentRuntime)).toHaveBeenCalledWith(sm, { by: 'system', cause: '配置变更' });
     } finally {
       vi.mocked(isAgentRunning).mockReturnValue(false);
     }
@@ -958,7 +960,7 @@ describe('updateProfile', () => {
       { agent: om, name: 'x' }, wsId, undefined, { background: false, callerInstanceId: m1 })) as UpdateProfileResult;
     expect(r.stoppedInstances).toBe(1);
     expect(r.effectiveFrom).toBeUndefined();
-    expect(vi.mocked(stopAgentRuntime)).toHaveBeenCalledWith(om);
+    expect(vi.mocked(stopAgentRuntime)).toHaveBeenCalledWith(om, { by: 'system', cause: '配置变更' });
     expect(vi.mocked(requestRespawnAfterIdle)).not.toHaveBeenCalled();
     vi.mocked(isAgentRunning).mockReturnValue(false);
   });

@@ -391,13 +391,13 @@ describe('任务级取消/暂停回执（task-level user-action receipts）', ()
     const { runner, spies } = mkRunner();
     const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
     // 生产接线形态：两个模块级处理器都绑到同一 RouterService
-    setAgentStopHandler((instanceId) => svc.settleChainsOnAgentStop(instanceId));
+    setAgentStopHandler((instanceId, trigger) => svc.settleChainsOnAgentStop(instanceId, trigger));
     setTaskUserActionHandler((taskId, action) =>
       svc.settleChainForTaskUserAction(taskId, action),
     );
 
     // 先停止 agent（W4 语义：链 done + 「用户已主动停止」回执落行；任务行转 paused）
-    await stopAgentRuntime('inst-sub');
+    await stopAgentRuntime('inst-sub', { by: 'user', cause: '用户停止' });
     // 后取消任务（paused→cancelled 合法转换；链已终态 → settle 幂等 no-op）
     await cancelTask('T-tuc-3');
     await new Promise((r) => setTimeout(r, 20));

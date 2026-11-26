@@ -268,7 +268,7 @@ describe('agent:removeMember handler', () => {
     crudMocks.removeMember.mockReturnValueOnce({ ok: true });
     const res = await ipcHandlers.get('agent:removeMember')!({} as never, 'inst-9');
     expect(res).toEqual({ ok: true });
-    expect(runtimeRegistryMocks.stopAgentRuntime).toHaveBeenCalledWith('inst-9');
+    expect(runtimeRegistryMocks.stopAgentRuntime).toHaveBeenCalledWith('inst-9', { by: 'user', cause: '成员移除' });
     expect(keychainMocks.deleteSecret).toHaveBeenCalledWith('agent.inst-9.api_key_override');
   });
 

@@ -247,7 +247,7 @@ afterEach(() => {
 describe('用户止损落回执行并立即投递（§6.5 / D14）', () => {
   it.each([
     ['在途任务面板停止单链', (r: RouterService) => r.cancelChain({ taskId: 't-1' })],
-    ['停掉子 agent 运行', (r: RouterService) => r.settleChainsOnAgentStop('inst-sub')],
+    ['停掉子 agent 运行', (r: RouterService) => r.settleChainsOnAgentStop('inst-sub', { by: 'user', cause: '用户停止' })],
     ['任务面板取消', (r: RouterService) => r.settleChainForTaskUserAction('t-1', 'cancelled')],
     ['任务面板暂停', (r: RouterService) => r.settleChainForTaskUserAction('t-1', 'paused')],
   ])('%s：落回执行并立即投递', async (_name, act) => {
@@ -264,7 +264,7 @@ describe('用户止损落回执行并立即投递（§6.5 / D14）', () => {
 
   it.each([
     ['在途任务面板停止单链', (r: RouterService) => r.cancelChain({ taskId: 't-1' })],
-    ['停掉子 agent 运行', (r: RouterService) => r.settleChainsOnAgentStop('inst-sub')],
+    ['停掉子 agent 运行', (r: RouterService) => r.settleChainsOnAgentStop('inst-sub', { by: 'user', cause: '用户停止' })],
     ['任务面板取消', (r: RouterService) => r.settleChainForTaskUserAction('t-1', 'cancelled')],
     ['任务面板暂停', (r: RouterService) => r.settleChainForTaskUserAction('t-1', 'paused')],
   ])('%s：「不要重新派发」在落库行里恰好出现一次（AL-R19：尾注唯一载体，防正文重复）', async (_name, act) => {
@@ -290,7 +290,7 @@ describe('用户止损落回执行并立即投递（§6.5 / D14）', () => {
 
   it.each([
     ['在途任务面板停止单链', (r: RouterService) => r.cancelChain({ taskId: 't-1' })],
-    ['停掉子 agent 运行', (r: RouterService) => r.settleChainsOnAgentStop('inst-sub')],
+    ['停掉子 agent 运行', (r: RouterService) => r.settleChainsOnAgentStop('inst-sub', { by: 'user', cause: '用户停止' })],
     ['任务面板取消', (r: RouterService) => r.settleChainForTaskUserAction('t-1', 'cancelled')],
     ['任务面板暂停', (r: RouterService) => r.settleChainForTaskUserAction('t-1', 'paused')],
   ])('%s 止损后迟到的真实回执：幂等忽略——不新增回执行、不二次叫起', async (_name, act) => {
@@ -348,9 +348,9 @@ describe('registry.cancel 族（abort_dispatch / cancelBySession）：cancelled 
 describe('stopAgentRuntime 真实入口联动', () => {
   it('停止子 agent 运行 → 链落回执行 + 例外叫起（W4 事故回归：绝不报心跳超时）', async () => {
     await dispatchOne();
-    setAgentStopHandler((instanceId) => svc.settleChainsOnAgentStop(instanceId));
+    setAgentStopHandler((instanceId, trigger) => svc.settleChainsOnAgentStop(instanceId, trigger));
 
-    await stopAgentRuntime('inst-sub');
+    await stopAgentRuntime('inst-sub', { by: 'user', cause: '用户停止' });
 
     const row = latestReceiptRow(sess1, 't-1');
     expect(JSON.parse(row.contextJson!).status).toBe('cancelled');
@@ -364,5 +364,57 @@ describe('stopAgentRuntime 真实入口联动', () => {
       pm.runner as unknown as { notifyTaskReply: ReturnType<typeof vi.fn> }
     ).notifyTaskReply;
     expect(notify).not.toHaveBeenCalled();
+  });
+});
+
+// ════════════════════════════════════════════════════════════════════════
+// AL-R21 止损触发源透传：stopAgentRuntime 不只由用户「停止」触发，插件重载 /
+// 能力变更 / 空闲换芯等系统动作同样走到 settleChainsOnAgentStop（router-bootstrap
+// 钩子）——系统触发的回执必须如实写「被系统重启（原因）」并标「已被系统中止」，
+// 而非错误归因为「用户已主动停止」
+// ════════════════════════════════════════════════════════════════════════
+
+describe('系统触发的止损回执（AL-R21 触发源透传）', () => {
+  it('settleChainsOnAgentStop(system)：正文写「已被系统重启（插件重载）」，标题「已被系统中止」无叠字，照常投递', async () => {
+    await dispatchOne();
+    svc.settleChainsOnAgentStop('inst-sub', { by: 'system', cause: '插件重载' });
+    const row = latestReceiptRow(sess1, 't-1');
+    // 结构化状态仍是 cancelled（与用户止损同族——context_json 口径不变）
+    expect(JSON.parse(row.contextJson!).status).toBe('cancelled');
+    // 正文如实归因：系统重启 + 括注原因，绝不写「用户已主动停止」
+    expect(row.body).toContain('子 agent 运行时已被系统重启（插件重载）');
+    expect(row.body).not.toContain('用户已主动停止');
+    // 标题「已被系统中止」且无叠字（状态词不接「已」字，拼装处统一加）
+    expect(row.body).toContain('已被系统中止');
+    expect(row.body).not.toContain('已已');
+    // 尾注沿用：不重派 + 等用户指示（系统重启后保守等待示意）
+    expect(row.body).toContain('不要重新派发这条链，等用户指示后再处理。');
+    // 照常投递：例外立即叫起一次
+    await expectWakeCount(1);
+  });
+
+  it('stopAgentRuntime 透传 trigger（真实入口全链）：系统触发原因沿钩子到达回执正文', async () => {
+    await dispatchOne();
+    setAgentStopHandler((instanceId, trigger) => svc.settleChainsOnAgentStop(instanceId, trigger));
+
+    await stopAgentRuntime('inst-sub', { by: 'system', cause: '成员能力变更' });
+
+    const row = latestReceiptRow(sess1, 't-1');
+    // 钩子确实把 trigger 透传到位（正文出现括注的 cause）
+    expect(row.body).toContain('已被系统重启（成员能力变更）');
+    expect(row.body).toContain('已被系统中止');
+    expect(row.body).not.toContain('用户已主动停止');
+    await expectWakeCount(1);
+  });
+
+  it('user 触发的正文一字不改（W4 原文——既有逐字断言保持绿）', async () => {
+    await dispatchOne();
+    svc.settleChainsOnAgentStop('inst-sub', { by: 'user', cause: '用户停止' });
+    const row = latestReceiptRow(sess1, 't-1');
+    expect(row.body).toContain('用户已主动停止子 agent 运行');
+    expect(row.body).toContain('已被用户停止');
+    expect(row.body).not.toContain('已被系统重启');
+    expect(row.body).not.toContain('已被系统中止');
+    await expectWakeCount(1);
   });
 });

@@ -35,8 +35,10 @@ export type ChainOutcome = 'completed' | 'failed' | 'needs_input';
  * - runtime-stopped：用户停止 agent runtime（W4，2026-11-04 事故 A 面）
  * - task-cancelled / task-paused：用户任务级取消/暂停（W4 残留缺口——链被单独
  *   中断流但不清链，曾 233 秒后被 sweepDead 误判成心跳超时）
+ * - runtime-restarted：系统重启 agent runtime（AL-R21——插件重载 / 配置变更 /
+ *   空闲换芯等系统动作触发的 stopAgentRuntime，非用户动作，标题写「被系统中止」）
  */
-export type UserStopKind = 'runtime-stopped' | 'task-cancelled' | 'task-paused';
+export type UserStopKind = 'runtime-stopped' | 'task-cancelled' | 'task-paused' | 'runtime-restarted';
 
 /** 单条 dispatch 链的主进程侧句柄 */
 export interface DispatchChainHandle {
@@ -60,7 +62,7 @@ export interface DispatchChainHandle {
   toolCallsUsed?: number;
   /** 用户停止 agent runtime 判停（settleUserStop 置位）——回执标题行据此显示「被用户停止」而非「失败」（2026-11-04 事故 A 面） */
   userStopped?: boolean;
-  /** 用户停止细分（settleUserStop 置位）——标题行据此区分「被用户停止/已被用户取消/已被用户暂停」 */
+  /** 用户停止细分（settleUserStop 置位）——标题行据此区分「被用户停止/被用户取消/被用户暂停/被系统中止」 */
   userStopKind?: UserStopKind;
   startedAt: number;
   /** 最近一次心跳（或注册）时刻——死亡检测基准 */

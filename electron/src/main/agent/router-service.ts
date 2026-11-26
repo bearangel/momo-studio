@@ -43,6 +43,7 @@ import { getTask } from '../storage/tasks/repo';
 import { getDb } from '../storage/db';
 import { writeStreamStartFailure, pushSessionMessage, pushLaneStatus } from './stream-relay';
 import type { AdjudicationSignalPayload } from './tools/types';
+import type { AgentStopTrigger } from './runtime-registry';
 // closeSessionHumanRequests 值导入（stopAll 步骤④）——人工请求写入必须经
 // lifecycle-runs 单点出口（唯一写者纪律），RouterService 不直写 repo
 import { closeSessionHumanRequests } from '../task/lifecycle-runs';
@@ -139,22 +140,24 @@ export function notifyRunnerIdle(
   }
 }
 
-// === 用户停止 agent runtime → dispatch 链停止回执（2026-11-04 事故 A 面）===
+// === 停止 agent runtime → dispatch 链止损回执（2026-11-04 事故 A 面）===
 // 模块级间接（与 runnerIdleHandler 同法）：runtime-registry 的 stopAgentRuntime →
 // notifyAgentStopped → bootstrap 绑定的 settleChainsOnAgentStop。经模块函数而非
 // 直连 router-bootstrap 实例，避免 runtime-registry → router-bootstrap 构造期环。
 
 /** 模块级停止处理器（ensureRouterService 注入 / destroyRouterService 置空） */
-let agentStopHandler: ((instanceId: string) => void) | null = null;
+let agentStopHandler: ((instanceId: string, trigger: AgentStopTrigger) => void) | null = null;
 
-export function setAgentStopHandler(handler: ((instanceId: string) => void) | null): void {
+export function setAgentStopHandler(
+  handler: ((instanceId: string, trigger: AgentStopTrigger) => void) | null,
+): void {
   agentStopHandler = handler;
 }
 
-/** stopAgentRuntime 联动入口（handler 未绑定 / 抛错都只记日志——停止主链路不受影响） */
-export function notifyAgentStopped(instanceId: string): void {
+/** stopAgentRuntime 联动入口（handler 未绑定 / 抛错都只记日志——停止主链路不受影响）；触发源沿线透传（AL-R21） */
+export function notifyAgentStopped(instanceId: string, trigger: AgentStopTrigger): void {
   try {
-    agentStopHandler?.(instanceId);
+    agentStopHandler?.(instanceId, trigger);
   } catch (err) {
     logger.warn('agent 停止通知处理失败', { instanceId, error: String(err) });
   }
@@ -2063,14 +2066,17 @@ export class RouterService {
     // 标题行（2026-11-04 事故 A 面）沿用：用户停止是独立事实——不显示「失败」，
     // 更不携带心跳超时语义（超时文案只可能来自 sweepDead 注入的 body）。
     // kind 细分：runtime 停止「被用户停止」/ 任务级取消/暂停「被用户取消/
-    // 被用户暂停」——状态词不接「已」字，标题拼装处统一加（曾产生「已已」
-    // 叠字，2026-11-27 修正）；需裁决「待你裁决」（同不接「已」字）
+    // 被用户暂停」/ 系统重启「被系统中止」（AL-R21）——状态词不接「已」字，
+    // 标题拼装处统一加（曾产生「已已」叠字，2026-11-27 修正）；需裁决
+    //「待你裁决」（同不接「已」字）
     const stopText =
       h.userStopKind === 'task-cancelled'
         ? '被用户取消'
         : h.userStopKind === 'task-paused'
           ? '被用户暂停'
-          : '被用户停止';
+          : h.userStopKind === 'runtime-restarted'
+            ? '被系统中止'
+            : '被用户停止';
     const statusText =
       status === 'cancelled'
         ? stopText
@@ -2367,10 +2373,13 @@ export class RouterService {
   }
 
   /**
-   * 用户停止 agent runtime 联动（2026-11-04 事故 A 面，notifyAgentStopped 消费）：
-   * 该子 agent 名下全部在途链立即以「用户已主动停止」落终态——不再留给
-   * sweepDead 在 233 秒后把用户停止误判成心跳超时死亡（事故中 PM 据假回执
+   * 停止 agent runtime 联动（2026-11-04 事故 A 面，notifyAgentStopped 消费）：
+   * 该子 agent 名下全部在途链立即以真实原因落终态——不再留给
+   * sweepDead 在 233 秒后把停止误判成心跳超时死亡（事故中 PM 据假回执
    * 得出「基础设施问题」结论，而子 agent 实际已产出 30+ 文件）。
+   * AL-R21（2026-11-27）：触发源透传——用户动作沿用 W4 正文一字不改（既有
+   * 逐字断言保持绿）；系统触发的重启（插件重载 / 配置变更 / 换芯等）如实写
+   * 「已被系统重启（原因）」，不再错误归因为「用户已主动停止」。
    * - 回执计数读真：审计 tool_calls + 账本 journal_entries（W2 助手，故障降级 0）
    * - 账本投影不重复落：stopAgentRuntime 的 pauseRunningTasksForAgent 已把任务行
    *   转 paused（K7-1 保留恢复价值），此处不覆盖
@@ -2378,17 +2387,31 @@ export class RouterService {
    *   旧 notifyTaskReply 直推退役——又转发又注入会让同一条回执双份呈现，
    *   在册 wait_chains 等待由回执注入解除，Task 4）
    */
-  settleChainsOnAgentStop(instanceId: string): void {
+  settleChainsOnAgentStop(instanceId: string, trigger: AgentStopTrigger): void {
     for (const taskId of dispatchRegistry.inFlightTaskIdsBySubAgent(instanceId)) {
       const toolCalls = countToolCallsForTask(taskId);
       const changes = countJournalChangesForTask(taskId);
       // B3：taskId 经净化插值（防伪造消息结构注入 PM 上下文）
+      const idText = safeTaskIdText(taskId);
+      // AL-R21：触发源区分正文——user 沿用 W4 原文（一字不改）；system 写明重启原因
       const body =
-        `用户已主动停止子 agent 运行 · 已产出文件变更 ${changes} 处 · ` +
-        `工具调用 ${toolCalls} 次（截至停止）。产出已落盘，可用 dispatch_followup(${safeTaskIdText(taskId)}) 续作。`;
-      const handle = dispatchRegistry.settleUserStop(taskId, body);
+        trigger.by === 'system'
+          ? `子 agent 运行时已被系统重启（${trigger.cause}）· 已产出文件变更 ${changes} 处 · ` +
+            `工具调用 ${toolCalls} 次（截至重启）。产出已落盘，可用 dispatch_followup(${idText}) 续作。`
+          : `用户已主动停止子 agent 运行 · 已产出文件变更 ${changes} 处 · ` +
+            `工具调用 ${toolCalls} 次（截至停止）。产出已落盘，可用 dispatch_followup(${idText}) 续作。`;
+      const handle = dispatchRegistry.settleUserStop(
+        taskId,
+        body,
+        trigger.by === 'system' ? 'runtime-restarted' : 'runtime-stopped',
+      );
       if (!handle) continue; // 并发已终态（幂等忽略）
-      logger.info('dispatch 链因用户停止 agent runtime 落终态', { taskId, instanceId });
+      logger.info('dispatch 链因 agent runtime 停止落终态', {
+        taskId,
+        instanceId,
+        by: trigger.by,
+        cause: trigger.cause,
+      });
       this.maybePushLaneStatus(taskId); // lane-status：终态即时推送
       // 终态统一后半段（Task 6 / §6.5 的投递化）：落回执行 + 经投递队列例外
       // 立即投递；「不要重新派发」由落库尾注统一承载（AL-R19）。W4 正文

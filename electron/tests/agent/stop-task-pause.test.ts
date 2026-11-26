@@ -80,7 +80,7 @@ describe('K7-1: stopAgentRuntime → in_progress 任务转 paused', () => {
     seedAgentMember('inst-a');
     const taskId = seedInProgressTask('T-k7a', 'inst-a');
 
-    await stopAgentRuntime('inst-a');
+    await stopAgentRuntime('inst-a', { by: 'user', cause: '用户停止' });
 
     const row = getTask(taskId)!;
     expect(row.status).toBe('paused');
@@ -92,7 +92,7 @@ describe('K7-1: stopAgentRuntime → in_progress 任务转 paused', () => {
     seedAgentMember('inst-b');
     const otherTask = seedInProgressTask('T-k7b', 'inst-b');
 
-    await stopAgentRuntime('inst-a');
+    await stopAgentRuntime('inst-a', { by: 'user', cause: '用户停止' });
 
     expect(getTask(otherTask)!.status).toBe('in_progress');
   });
@@ -107,13 +107,13 @@ describe('K7-1: stopAgentRuntime → in_progress 任务转 paused', () => {
       status: 'assigned',
     });
 
-    await stopAgentRuntime('inst-a');
+    await stopAgentRuntime('inst-a', { by: 'user', cause: '用户停止' });
 
     expect(getTask(t.id)!.status).toBe('assigned');
   });
 
   it('无 runner / 无任务的 agent 停止是安全 no-op', async () => {
     seedAgentMember('inst-empty');
-    await expect(stopAgentRuntime('inst-empty')).resolves.toBeUndefined();
+    await expect(stopAgentRuntime('inst-empty', { by: 'user', cause: '用户停止' })).resolves.toBeUndefined();
   });
 });

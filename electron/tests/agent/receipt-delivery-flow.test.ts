@@ -531,7 +531,7 @@ describe('receipt-delivery-flow 忙时注入与占道循环（AL-R9 / D20）', (
     // 用户止损（settleChainsOnAgentStop：done + failed + userStopped）→ 例外
     // 立即叫起。周期回放若只看链 status（done）会把止损链报成 failed——主
     // agent 据此向用户报「失败」而非「已停止」（Task 6 评审延后项）
-    svc.settleChainsOnAgentStop('inst-sub');
+    svc.settleChainsOnAgentStop('inst-sub', { by: 'user', cause: '用户停止' });
     await expectWakeCount(1);
     const task = lastWake();
     expect(task.turnKind).toBe('wake');
