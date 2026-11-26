@@ -16,12 +16,16 @@
 // 数据纪律：
 //   - 状态色不重造：waiting 徽章 warning 淡底引 BADGE_TONE_CLASSES（徽章同源），
 //     流状态徽章/文案/图标引 AgentStreamBubble 的 STATUS_* 表（同源常量）
-//   - 在途口径单源：isChainInFlight / isChainInFlight（lib），等待 N = 未闭合
-//     周期链集里 isChainInFlight 为真的条数（任务书口径，无排除——组级状态行
-//     只有一个数字，没有「同链二次视图」，排除无依据；C1 修复）
+//   - 在途口径单源（AL-R31）：isChainExecuting（lib）= 链「仍在执行」——等待
+//     态的 N 与流式文案的「K 个子任务在途」都数它；已提交待验收（waiting_leader）、
+//     等用户答复（waiting_human）、终态的链不算在途（与主进程攒齐判定同口径）。
+//     派单空窗（无任务行）回落段状态；**不改 isChainInFlight**（运行面板链卡
+//     与条目的在途计数口径不变）
 //   - 终态优先（I1）：末行 failed / aborted / awaiting_renewal 优先于等待态——
 //     错误框与续期卡是用户能继续任务的入口，不被「等待 N 个子 agent」压掉；
 //     非末行的失败回合在该行内挂错误框（改动前每个气泡都有自己的错误框）
+//   - 等待态的作用域（AL-R32）：只作用于与当前周期有交集的回复组（组的末行
+//     不早于周期锚点）——周期开始之前的老组保持原终态
 //   - 回执行名（AL-R29 之外的组内呈现）：派发段反查优先、成员表兜底、未知成员
 //     垫底——原 fallbackCarrySegment 的取法
 import { memo, useMemo } from 'react';
@@ -29,7 +33,7 @@ import { Hourglass, Loader2 } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import type { StreamState } from '../../stores/stream.store';
 import type { AggregatedDispatch } from '../../lib/stream-aggregator';
-import type { ImMessage, TaskRow } from '../../ipc/types';
+import type { ImMessage, LaneStatus, TaskRow } from '../../ipc/types';
 import { useSessionStore } from '../../stores/session.store';
 import { useStreamStore } from '../../stores/stream.store';
 import { useTaskStore } from '../../stores/task.store';
@@ -48,9 +52,14 @@ import {
   STATUS_ICON,
   STATUS_TEXT,
   STATUS_TONE,
-  isDispatchInFlight,
 } from './AgentStreamBubble';
-import { buildStreamTaskIdMap, collectRolledStreamIds, isChainInFlight } from '../../lib/sub-agent-entry';
+import {
+  buildStreamTaskIdMap,
+  collectRolledStreamIds,
+  deriveEntryState,
+  isChainExecuting,
+  isEntryInFlight,
+} from '../../lib/sub-agent-entry';
 import { countFamilyToolCalls } from '../../lib/stream-family';
 import { buildChainCycleNoMap, buildCycleIndex } from '../../lib/cycle-rows';
 import { isReceiptRow } from '../../lib/receipt-meta';
@@ -99,6 +108,20 @@ function hasStreamContent(stream: StreamState | undefined): stream is StreamStat
 /** 空回合行（§7.7）：无流内容且正文为空——不渲染任何占位 */
 function isBlankAgentRow(message: ImMessage, stream: StreamState | undefined): boolean {
   return !hasStreamContent(stream) && message.body.trim() === '';
+}
+
+/**
+ * 组级派发段的在途判定（AL-R31 口径，R-1）：任务行在场走 isChainExecuting
+ * （仍在执行——已提交待验收 / 等用户答复 / 终态不算）；派单空窗（无任务行）
+ * 回落段状态——与 isDispatchInFlight 同构，仅链口径换新谓词。
+ */
+function isDispatchExecuting(
+  task: TaskRow | undefined,
+  live: LaneStatus | undefined,
+  status: AggregatedDispatch['status'],
+): boolean {
+  if (task !== undefined) return isChainExecuting(task, live);
+  return isEntryInFlight(deriveEntryState(undefined, live, status));
 }
 
 /**
@@ -201,13 +224,17 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
   const chainCycleNoMap = useMemo(() => buildChainCycleNoMap(cycleIndex), [cycleIndex]);
   const streamTaskIdMap = useMemo(() => buildStreamTaskIdMap(sessionMessages ?? []), [sessionMessages]);
   // 未闭合周期（§7.4 waiting 的链集）：单会话至多一个 open 周期（写入端保证）；
-  // 异常多开取号最大者
+  // 异常多开取号最大者。anchorAt = 锚点行落库时刻（AL-R32 的组周期交集判定）
   const openCycleEntry = useMemo(() => {
-    let found: { cycleNo: number; taskIds: readonly string[] } | null = null;
+    let found: { cycleNo: number; taskIds: readonly string[]; anchorAt: number | null } | null = null;
     for (const [cycleNo, entry] of cycleIndex) {
       if (entry.anchorBody?.status !== 'open') continue;
       if (found === null || cycleNo > found.cycleNo) {
-        found = { cycleNo, taskIds: entry.anchorBody.taskIds };
+        found = {
+          cycleNo,
+          taskIds: entry.anchorBody.taskIds,
+          anchorAt: entry.anchor?.createdAt ?? null,
+        };
       }
     }
     return found;
@@ -253,10 +280,19 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
   // §7.7：整组只有空行 → 不渲染该组（无外框、无头部）
   const allBlank = agentRows.every((m, i) => isBlankAgentRow(m, rowStreams[i]));
 
-  // 链状态门控 key（未闭合周期链集的 task 状态 / lane 相位）：tasks/lanes 非响应
-  // 式读取的重算门（P1-1 惯例）
+  // 链状态门控 key（R-4）：覆盖「锚点 taskIds ∪ 组内派发段命中的链 id」——
+  // 链不在锚点里（无锚点会话 / 锚点维护失败 / 硬超时中途闭合）时，链状态变化
+  // 也能触发聚合重算（tasks/lanes 非响应式读取的重算门，P1-1 惯例）
   const aggregateTaskKey = useTaskStore((s) => {
     let key = '';
+    const streams = useStreamStore.getState().streams;
+    for (const m of agentRows) {
+      for (const d of streams.get(m.id)?.dispatches ?? []) {
+        const id = streamTaskIdMap.get(d.subStreamSessionId);
+        const t = id !== undefined ? s.tasks.find((row) => row.id === id) : undefined;
+        key += `${id ?? '?'}:${t?.status ?? 'none'};`;
+      }
+    }
     for (const id of openCycleEntry?.taskIds ?? []) {
       key += `${id}:${s.tasks.find((row) => row.id === id)?.status ?? 'none'};`;
     }
@@ -264,16 +300,21 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
   });
   const aggregateLaneKey = useLaneStore((s) => {
     let key = '';
+    const streams = useStreamStore.getState().streams;
+    for (const m of agentRows) {
+      for (const d of streams.get(m.id)?.dispatches ?? []) {
+        const id = streamTaskIdMap.get(d.subStreamSessionId);
+        key += `${id ?? '?'}:${(id !== undefined ? s.laneStatusByTask.get(id)?.phase : undefined) ?? 'none'};`;
+      }
+    }
     for (const id of openCycleEntry?.taskIds ?? []) {
       key += `${id}:${s.laneStatusByTask.get(id)?.phase ?? 'none'};`;
     }
     return key;
   });
 
-  // 未闭合周期链集的在途数（§7.4 waiting N）：isChainInFlight 为真的条数。
-  // C1 修复：不排除本组派出的链——组级状态行只有一个数字，没有「同链二次
-  // 视图」可重复，排除无依据（旧承接块的排除只针对其条目重复视图）；派单
-  // 空窗期（子消息行未落库）链同样计入，子行落库后计数不翻转
+  // 未闭合周期链集的在途数（§7.4 waiting N，AL-R31）：**仍在执行**的链条数
+  //（isChainExecuting——已提交待验收 / 等用户答复 / 终态不算）。
   const openCycleInFlight = useMemo(() => {
     if (openCycleEntry === null) return 0;
     const tasks = useTaskStore.getState().tasks;
@@ -281,21 +322,26 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
     let n = 0;
     for (const taskId of openCycleEntry.taskIds) {
       const task = tasks.find((row) => row.id === taskId);
-      if (isChainInFlight(task, lanes.get(taskId))) n += 1;
+      if (isChainExecuting(task, lanes.get(taskId))) n += 1;
     }
     return n;
     // aggregateTaskKey/aggregateLaneKey 门控：链状态无变化不重算
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openCycleEntry, aggregateTaskKey, aggregateLaneKey]);
 
-  // 组级聚合计数（§7.4「计数跨组聚合」）：各行族计数求和（own 含 roll 族）+
-  // 派发段在途求和。
-  // I4 修复：key 覆盖流族各行的工具数（roll 族 / 子链行）——子链流新增工具
-  // 调用时计数实时跟随（原 key 只盯组内 agent 行自己的流，子链增量不触发）。
+  // 组级聚合计数（§7.4「计数跨组聚合」）：族计数 + 派发段在途求和。
+  // R-3：族级去重——基行与 #roll 承接行同属一个流族（baseSsi 相同），族计数
+  // 只算一次（逐行累加会把同一族算两遍：基行 2 次 + 承接行 1 次 → 6 而非 3）。
+  // R-1：派发段在途走「仍在执行」口径（isDispatchExecuting）。
+  // I4：key 覆盖流族各行的工具数——子链流新增工具调用时计数实时跟随。
+  // R-5：streamSessionId 为 null 的组内行按消息 id 纳入 key（计数走工具数回落）。
   const familyRowIds = useMemo(() => {
     const ids: string[] = [];
     for (const m of agentRows) {
-      if (m.streamSessionId === null) continue;
+      if (m.streamSessionId === null) {
+        ids.push(m.id); // 无 ssi 行：本行即计数面（R-5）
+        continue;
+      }
       const base = m.streamSessionId.split('#')[0]!;
       for (const sm of sessionMessages ?? []) {
         if (sm.segmentOf !== null) continue;
@@ -319,20 +365,28 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
     let own = 0;
     let sub = 0;
     let inFlight = 0;
+    const familyBaseDone = new Set<string>();
     for (const m of agentRows) {
       const st = streams.get(m.id);
       if (st === undefined) continue;
-      // 族计数（streamSessionId 缺失降级本行可见值——同 StreamStatusRow 口径）
-      const fam = m.streamSessionId
-        ? countFamilyToolCalls(sessionMessages ?? [], streams, m.streamSessionId)
-        : { own: st.toolCalls.length, sub: 0 };
-      own += fam.own;
-      sub += fam.sub;
+      if (m.streamSessionId !== null) {
+        // 族计数（streamSessionId 缺失降级本行可见值——同 StreamStatusRow 口径）；
+        // 同族（base 相同）只算一次（R-3：基行 + 承接行不重复）
+        const base = m.streamSessionId.split('#')[0]!;
+        if (!familyBaseDone.has(base)) {
+          familyBaseDone.add(base);
+          const fam = countFamilyToolCalls(sessionMessages ?? [], streams, m.streamSessionId);
+          own += fam.own;
+          sub += fam.sub;
+        }
+      } else {
+        own += st.toolCalls.length;
+      }
       for (const d of st.dispatches) {
         const taskId = streamTaskIdMap.get(d.subStreamSessionId);
         const task = taskId !== undefined ? tasks.find((row) => row.id === taskId) : undefined;
         const live = taskId !== undefined ? lanes.get(taskId) : undefined;
-        if (isDispatchInFlight(task, live, d.status)) inFlight += 1;
+        if (isDispatchExecuting(task, live, d.status)) inFlight += 1;
       }
     }
     return { own, sub, inFlight, total: own + sub };
@@ -348,12 +402,19 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
 
   // 组态判定（§7.4 三态）＋ 终态优先（I1）：末行 failed / aborted / awaiting_renewal
   // 优先于等待态——错误框与续期卡是用户能继续任务的入口，任何时候不被
-  // 「等待 N 个子 agent」压掉（组内仍有行在输出时 streaming 仍最优先）
+  // 「等待 N 个子 agent」压掉（组内仍有行在输出时 streaming 仍最优先）。
+  // AL-R32：等待态只作用于与当前周期有交集的回复组——组的末行不早于周期
+  // 锚点行；周期开始之前的老组保持原终态。锚点行时刻取 CycleIndexEntry.anchor
+  // 的 createdAt（渲染层周期索引自带）；锚点行缺失/坏载荷（不入索引）时保守
+  // 沿用现状（显示等待）
   const hasStreamingRow = rowStreams.some((s) => s?.status === 'streaming');
   const lastTerminalCritical =
     !hasStreamingRow &&
     (endedStatus === 'failed' || endedStatus === 'aborted' || endedStatus === 'awaiting_renewal');
-  const runState = lastTerminalCritical
+  const anchorAt = openCycleEntry?.anchorAt ?? null;
+  const lastMessageAt = messages[messages.length - 1]?.createdAt ?? 0;
+  const groupInCycle = anchorAt === null || lastMessageAt >= anchorAt;
+  const runState = lastTerminalCritical || !groupInCycle
     ? { kind: 'ended' as const }
     : deriveGroupRunState(rowStreams, openCycleInFlight);
 

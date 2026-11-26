@@ -163,6 +163,9 @@ describe('MessageList v1.4 过滤', () => {
     expect(screen.queryByText('委派内容')).not.toBeInTheDocument();
     // 顶层渲染单元恰 1（普通 agent 行成组；dispatch 行被过滤不占位）
     expect(topUnitCount()).toBe(1);
+    // 被过滤行无锚点（第二道锁：同 sender 的被过滤行若漏出会并入同一外框，
+    // 上面的计数分辨不出——锚点逐行在场才可分辨）
+    expect(document.getElementById('msg-m2')).toBeNull();
   });
 
   it('过滤 io.momo-studio.task_reply 事件', () => {
@@ -177,6 +180,8 @@ describe('MessageList v1.4 过滤', () => {
     expect(screen.getByText('用户提问')).toBeInTheDocument();
     expect(screen.queryByText('回执内容')).not.toBeInTheDocument();
     expect(topUnitCount()).toBe(1);
+    // 被过滤行无锚点（第二道锁，理由同上）
+    expect(document.getElementById('msg-m2')).toBeNull();
   });
 
   it('过滤含 parentStreamSessionId 的 m.room.message', () => {
@@ -192,6 +197,8 @@ describe('MessageList v1.4 过滤', () => {
     // 子 agent 回复被过滤（应由 PM 气泡的 dispatch chip 承载，不独立渲染）
     expect(screen.queryByText('子 agent 嵌套回复')).not.toBeInTheDocument();
     expect(topUnitCount()).toBe(1);
+    // 被过滤行无锚点（第二道锁，理由同上）
+    expect(document.getElementById('msg-m2')).toBeNull();
   });
 
   it('普通消息 + 三类过滤事件混合 → 仅普通消息渲染', () => {

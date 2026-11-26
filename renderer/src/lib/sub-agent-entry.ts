@@ -60,10 +60,9 @@ export function isEntryInFlight(state: EntryState): boolean {
 }
 
 /**
- * 链在途谓词（chain 口径，Task 5 评审 Minor ②）：任务行 / live 推送经
- * deriveLanePhase 合成的相位 ≠ terminal。气泡侧两处「在途」判定（承接块
- * 行收集、正文派发段在途计数）共用本函数——相位口径只此一处，杜绝手写
- * `!== 'terminal'` 的第三次复制。
+ * 链口径在途谓词（chain 口径，Task 5 评审 Minor ②）：任务行 / live 推送经
+ * deriveLanePhase 合成的相位 ≠ terminal。运行面板链卡与条目的在途计数共用——
+ * 相位口径只此一处，杜绝手写 `!== 'terminal'` 的第三次复制。
  *
  * 注意：任务行与 live 双缺（派单空窗/归档）时 deriveLanePhase 回落 'queued'
  * （非终端）——本谓词无从分辨「还没开始」与「无从查证」，消费方需自己对
@@ -74,6 +73,25 @@ export function isChainInFlight(
   live: LaneStatusLike | undefined,
 ): boolean {
   return deriveLanePhase(task, live) !== 'terminal';
+}
+
+/**
+ * 链「仍在执行」谓词（AL-R31，2026-11-27 控制方裁定，已补进设计 §7.4）：
+ * 相位非终态、也非「等人」（waiting_leader 等裁决 / waiting_human 等用户答复）
+ * ——已提交待验收的、等用户答复的、已进入终态的链都不算在途，与主进程攒齐
+ * 判定同口径（链一落定即不在途，否则攒齐叫起永远不会触发）。「等人」之前
+ * 的执行相（active / queued / standby）仍在执行侧。
+ *
+ * ⚠️ 单一消费方 = 回复组等待态的 N 与组级流式文案的「K 个子任务在途」
+ * （AgentReplyGroup）。**不要**用它替换 isChainInFlight——运行面板链卡与
+ * 条目的在途计数口径不在本裁定范围内变。
+ */
+export function isChainExecuting(
+  task: Pick<TaskRow, 'status'> | undefined,
+  live: LaneStatusLike | undefined,
+): boolean {
+  const phase = deriveLanePhase(task, live);
+  return phase !== 'terminal' && phase !== 'waiting_leader' && phase !== 'waiting_human';
 }
 
 /** 条目状态色（与徽章 tone / ToolCallChip 色调同源——§9.2 不新造色） */
