@@ -495,7 +495,7 @@ describe('B3 中断级联：stopAll / cancelChain（abortTurn 已退役，级联
     expect(dispatchRegistry.get('t-a')?.status).toBe('cancelled');
 
     // PM forcedExit 空闲边沿：老链在补投窗口外不被落行 + cancelled 链迟到回执幂等忽略
-    routerSvc!.onPmIdle('inst-pm', true, Date.now());
+    routerSvc!.onPmIdle(sessChatId, 'inst-pm', true, Date.now());
     expect(dispatchRegistry.settle('t-a', 'completed', '迟到回执')).toBeUndefined();
     expect(dispatchRegistry.get('t-a')?.status).toBe('cancelled');
     await new Promise((resolve) => setTimeout(resolve, 30));
@@ -532,7 +532,7 @@ describe('B3 中断级联：stopAll / cancelChain（abortTurn 已退役，级联
     // 待投递队列已清空（⓪ receiptDelivery.clear——stopAll 的队列态整会话删除，
     // 替代旧 pendingDeliveries 私有字段）——下一 idle 边沿不再投递排队回执
     expect(routerSvc!.__receiptDeliveryForTest().heldItems(sessChatId)).toEqual([]);
-    routerSvc!.onPmIdle('inst-pm');
+    routerSvc!.onPmIdle(sessChatId, 'inst-pm');
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(routeChatSpy).not.toHaveBeenCalled();
   }, 10_000);

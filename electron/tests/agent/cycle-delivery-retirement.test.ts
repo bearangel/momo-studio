@@ -207,7 +207,7 @@ describe('① persistChainReceipt 周期链兜底（Task 3 留痕回归锁）', 
     expect(task.turnKind).toBe('wake');
     expect(task.executionSessionId).toBe(sessChatId);
     // forcedExit 补投已退役：onPmIdle 不再产生第二次派发或新行
-    svc.onPmIdle('inst-pm', true, Date.now());
+    svc.onPmIdle(sessChatId, 'inst-pm', true, Date.now());
     await new Promise((r) => setTimeout(r, 20));
     expect(systemReceiptRows()).toHaveLength(1);
     expect(pm.executeTask).toHaveBeenCalledTimes(1);

@@ -499,6 +499,36 @@ describe('⑦ T5 minor 三清理', () => {
     expect(ok).not.toBeNull();
     expect(ok!.verdicts.map((v) => v.outcome)).toEqual(['accepted', 'rejected', 'escalated']);
   });
+
+  it('⑦c 读侧兼容：历史 guard 变体卡照常解析（守卫已退役，读侧按任务书保留——基线无此用例，F-2 补锁）', () => {
+    // 历史形态（守卫退役前的升级闭合卡，cycle-summary 旧版 buildConclusion 的
+    // guard 分支所产）：variant='guard' 合法、conclusion 取落库原文不被重写
+    const put = (cycleNo: number, body: Record<string, unknown>): void => {
+      insertMessage({
+        sessionId: sessChatId,
+        sender: 'system',
+        eventType: 'cycle_summary',
+        body: JSON.stringify(body),
+      });
+    };
+    put(9, {
+      cycleNo: 9,
+      variant: 'guard',
+      verdicts: [
+        { taskId: 'T-g-sub', outcome: 'escalated', note: '守卫连续拦截 3 次，升级人工处理' },
+        { taskId: 'T-g-fly', outcome: 'escalated', note: '守卫连续拦截 3 次，升级人工处理' },
+      ],
+      conclusion: '周期 #9 升级闭合（守卫连续拦截 3 次）——2 条链：0 验收 / 0 驳回 / 2 升级人工 / 0 已中断。',
+      questionBundleRef: 42,
+    });
+    const summary = getCycleSummary(sessChatId, 9);
+    expect(summary).not.toBeNull();
+    expect(summary!.variant).toBe('guard');
+    expect(summary!.cycleNo).toBe(9);
+    expect(summary!.verdicts.map((v) => v.taskId)).toEqual(['T-g-sub', 'T-g-fly']);
+    expect(summary!.questionBundleRef).toBe(42);
+    expect(summary!.conclusion).toContain('升级闭合（守卫连续拦截 3 次）');
+  });
 });
 
 // ══════════════════════════════════════════════════════════════════════════

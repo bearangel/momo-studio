@@ -34,7 +34,7 @@ import type { CycleReplayReceipt, CycleTurnContext } from './dispatch';
 import { hasOpenCycle, cycleTaskIds, updateCycleAnchorStatus } from './cycle-state';
 import { dispatchRegistry } from './dispatch-registry';
 import { ledgerCancelDispatch } from './dispatch-task-ledger';
-import { getLane } from './session-lane';
+import { getLaneOf } from './session-lane';
 import { listUndecidedCycleChains, registerCycleEscalations, registerCycleEscalation, listCycleEscalations } from './cycle-guard';
 import { insertCycleSummary, buildCycleVerdicts, type CycleSummaryVariant } from './cycle-summary';
 
@@ -46,6 +46,14 @@ export interface CycleLifecycleDeps {
    * 增强，缺省跳过（结构子集 mock runner 的测试构造不注入）
    */
   pushLaneStatus?: (taskId: string) => void;
+  /**
+   * 该会话队长的 assignmentId（AL-R23/I-2，修复环 1）：timeout 聚合指令的
+   * 注入目标按 **队长自己的在跑流**（getLaneOf(sessionId, leaderAssignmentId)
+   * ——AL-R9 表）解析，不再用单条目 getLane（被成员回合覆盖时指令会注进
+   * 成员的流）。仅 timeout 注入消费；缺席时注入退化为 no-op 并如实上报
+   * aggregateInjected=false，调用方走超时叫起兜底。
+   */
+  leaderAssignmentId?: string;
 }
 
 /** endCycle 返回：closed=本次执行闭合；no_open_cycle=幂等 no-op（无未闭合周期） */
@@ -54,6 +62,12 @@ export interface CycleEndOutcome {
   cycleNo?: number;
   /** 被中止的周期内链清单（registry in_flight ∩ 锚点 taskIds） */
   abortedChains: string[];
+  /**
+   * 聚合指令是否确实注进了**队长自己的**流（仅 timeout 闭合携带——I-2）：
+   * false / 缺席 = 队长没有经注入收到超时指令，调用方必须走叫起收尾兜底
+   * （不可按「车道在场」推断已注入——车道条目可能指向已死的流）。
+   */
+  aggregateInjected?: boolean;
 }
 
 /**
@@ -251,15 +265,22 @@ export function endCycle(
   //    队长回合已结束，无可注入目标）。T3 注入通道真实形状
   //    （injectKind='user_note' + 第 5 载荷字段 cycleEnded）：子进程挂起批
   //    race resolve 为 {"status":"cycle_ended","reason"}，回合进入聚合（部分
-  //    结果语境）。队长流不可注入（无车道 / 流已关 / runner 不活跃）时无需
-  //    中断——挂起等待随链 cancel 由兜底机器收敛，记 info 即可。
+  //    结果语境）。注入目标 = 队长自己的在跑流（I-2 / AL-R9 表——单条目车道
+  //    被其他成员的回合覆盖后队长的在跑回合仍可寻址；deps.leaderAssignmentId
+  //    缺席 = 无队长身份可查，跳过注入）。队长流不可注入（无车道 / 流已关 /
+  //    runner 不活跃）时 aggregateInjected 如实记 false——调用方（超时收尾）
+  //    据此走叫起兜底，不再按车道在场推断「已注入」。
+  let aggregateInjected = false;
   if (reason === 'timeout') {
     const note = CYCLE_END_NOTE.timeout;
-    const lane = getLane(sessionId);
-    const laneRunner = lane ? deps.runners.get(lane.assignmentId) : undefined;
-    let injected = false;
+    const lane = deps.leaderAssignmentId !== undefined
+      ? getLaneOf(sessionId, deps.leaderAssignmentId)
+      : null;
+    const laneRunner = lane && deps.leaderAssignmentId !== undefined
+      ? deps.runners.get(deps.leaderAssignmentId)
+      : undefined;
     if (lane && laneRunner && typeof laneRunner.steer === 'function') {
-      injected = laneRunner.steer(
+      aggregateInjected = laneRunner.steer(
         lane.streamSessionId,
         `${note}被中止链的等待已以 cycle_ended 标记回填——请基于当前已收回的结果聚合收尾，输出阶段性总结。`,
         undefined,
@@ -267,8 +288,12 @@ export function endCycle(
         reason,
       );
     }
-    if (!injected) {
-      logger.info('周期结束时队长流不可注入（无车道/流已关）', { sessionId, cycleNo, reason });
+    if (!aggregateInjected) {
+      logger.info('周期结束时队长流不可注入（无车道/流已关），超时收尾转叫起兜底', {
+        sessionId,
+        cycleNo,
+        reason,
+      });
     }
   }
 
@@ -301,7 +326,13 @@ export function endCycle(
   insertCycleSummary(sessionId, cycleNo, verdicts, SUMMARY_VARIANT_BY_REASON[reason]);
   updateCycleAnchorStatus(sessionId, cycleNo, 'closed');
   logger.info('周期已闭合', { sessionId, cycleNo, reason, abortedChains: abortedChains.length });
-  return { status: 'closed', cycleNo, abortedChains };
+  return {
+    status: 'closed',
+    cycleNo,
+    abortedChains,
+    // I-2：仅 timeout 携带（其余 reason 不注入，字段缺席）
+    ...(reason === 'timeout' ? { aggregateInjected } : {}),
+  };
 }
 
 // === P1 Task 8（设计 2026-11-24 §6.7）：新回合周期语境构造 ===

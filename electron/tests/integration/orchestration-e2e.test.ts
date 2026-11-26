@@ -521,7 +521,7 @@ describe('forcedExit 补投幂等：同步消费链零重投零唤醒，周期�
 
     // ── PM forcedExit（A8：roundStartedAt 窗口内 settle 的链补投）——周期已
     //    闭合，链 B 迟到回执落行（恰一条 system 行、零唤醒——P1 runtime）──
-    svc.onPmIdle('inst-pm', true, roundStartedAt);
+    svc.onPmIdle(sessChatId, 'inst-pm', true, roundStartedAt);
 
     // 链 B：零唤醒（链事件不触发 PM 新回合——PM child 零 task-config）
     expect(wakeSpy).toHaveBeenCalledTimes(0);
@@ -565,7 +565,7 @@ describe('forcedExit 补投幂等：同步消费链零重投零唤醒，周期�
     expect(dispatchRegistry.get(chainA)).toMatchObject({ status: 'done', delivered: true, awaitWake: false });
 
     // ── 重复 forcedExit：零增量（take 语义已标 delivered 挡板）──
-    svc.onPmIdle('inst-pm', true, roundStartedAt);
+    svc.onPmIdle(sessChatId, 'inst-pm', true, roundStartedAt);
     await new Promise((resolve) => setTimeout(resolve, 120));
     expect(wakeSpy).toHaveBeenCalledTimes(0);
     expect(pmKickoffs).toHaveLength(0);

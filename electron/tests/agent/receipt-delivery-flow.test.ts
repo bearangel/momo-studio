@@ -339,7 +339,7 @@ describe('receipt-delivery-flow 攒齐再叫与例外', () => {
     // 同一回执只走一条通道：notifyTaskReply 转发已退役（AL-R15 后半）
     expect(pm.runner.notifyTaskReply).not.toHaveBeenCalled();
     await receiptRead('t-1', 1);
-    svc.onPmIdle('inst-pm', false, 0, 'stop');
+    svc.onPmIdle(sess1, 'inst-pm', false, 0, 'stop');
     await expectWakeCount(0);
   });
 
@@ -358,7 +358,7 @@ describe('receipt-delivery-flow 攒齐再叫与例外', () => {
     // 回合真实收尾（agent-runner 收尾同款：清车道条目 + 活跃归零）——重投
     // 经占道循环才会派发新回合（条目在场时循环 a 步会注入当前回合，D20）
     leaderRoundEnded('ssi-1');
-    svc.onPmIdle('inst-pm', false, 0, 'stop');
+    svc.onPmIdle(sess1, 'inst-pm', false, 0, 'stop');
     await expectWakeCount(1);
     expect(lastWake().body).toContain('- t-1（已完成）：');
   });
@@ -413,7 +413,7 @@ describe('receipt-delivery-flow 攒齐再叫与例外', () => {
     await settleIn(sess1, 't-1'); // 忙 → 注入（待确认）
     svc.stopAll(sess1); // ⓪ clear 连未确认表一并清
     leaderRoundEnded('ssi-stop'); // 回合收尾
-    svc.onPmIdle('inst-pm', false, 0, 'stop');
+    svc.onPmIdle(sess1, 'inst-pm', false, 0, 'stop');
     // 停止之后产生的空闲边沿不叫起（D14 / INV-9）
     await expectWakeCount(0);
   });
@@ -469,7 +469,7 @@ describe('receipt-delivery-flow 攒齐再叫与例外', () => {
     await settleIn(sess1, 't-1'); // 第一次叫起
     await expectWakeCount(1);
     await dispatchIn(sess1, 't-9'); // 叫起回合里派了新活
-    svc.onPmIdle('inst-pm', false, 0, 'stop'); // 叫起回合收工（无未确认注入 → 零额外叫起）
+    svc.onPmIdle(sess1, 'inst-pm', false, 0, 'stop'); // 叫起回合收工（无未确认注入 → 零额外叫起）
     await expectWakeCount(1);
     // 叫起回合真实收尾（agent-runner 收尾同款清车道）——否则 t-9 的回执会按
     // D20 注入仍在场的叫起回合而非另开（注入不进 wake 计数，断言即假红）
@@ -670,7 +670,7 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
       'owner', null, 'inst-pm',
     );
     leaderRoundEnded('ssi-shape');
-    svc.onPmIdle('inst-pm', false, 0, 'stop');
+    svc.onPmIdle(sess1, 'inst-pm', false, 0, 'stop');
     await expectWakeCount(1); // 未被伪造确认标记 → 照常重投
   });
 
@@ -684,7 +684,7 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
       'owner', null, 'inst-pm',
     );
     leaderRoundEnded('ssi-ghost');
-    svc.onPmIdle('inst-pm', false, 0, 'stop');
+    svc.onPmIdle(sess1, 'inst-pm', false, 0, 'stop');
     await expectWakeCount(1); // t-1 的未确认状态不受幽灵确认影响
   });
 
@@ -701,7 +701,7 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
       mkEvent(RECEIPT_READ_EVENT_TYPE, { task_id: 't-1', round: 1 }, sess1, 'agent-inst-pm'),
       'owner', null, 'inst-pm',
     );
-    svc.onPmIdle('inst-pm', false, 0, 'stop');
+    svc.onPmIdle(sess1, 'inst-pm', false, 0, 'stop');
     await expectWakeCount(1); // degrade 丢弃——宁重投不误读
   });
 
@@ -751,7 +751,7 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
       'inst-pm',
     );
     leaderRoundEnded('ssi-1'); // 回合真实收尾——重投才能派发新回合
-    svc.onPmIdle('inst-pm', false, 0, 'stop');
+    svc.onPmIdle(sess1, 'inst-pm', false, 0, 'stop');
     // 未被伪造确认标记 → 空闲边沿照常重投
     await expectWakeCount(1);
   });

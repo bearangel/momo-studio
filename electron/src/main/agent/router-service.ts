@@ -38,7 +38,7 @@ import {
 } from './dispatch-task-ledger';
 import { countToolCallsForTask } from '../audit/query';
 import { insertMessage, hasReceiptRow } from '../storage/messages/repo';
-import { buildReceiptMeta, receiptKey, type ReceiptStatus } from './receipt-meta';
+import { buildReceiptMeta, buildHandoffMeta, receiptKey, type ReceiptStatus, type HandoffState } from './receipt-meta';
 import { getTask } from '../storage/tasks/repo';
 import { getDb } from '../storage/db';
 import { writeStreamStartFailure, pushSessionMessage, pushLaneStatus } from './stream-relay';
@@ -58,7 +58,7 @@ import {
   onLaneRegistered,
   LaneBusyError,
 } from './session-lane';
-import { hasOpenCycle, insertCycleAnchor, appendCycleTask, listOpenCycleSessionsForLeader } from './cycle-state';
+import { hasOpenCycle, insertCycleAnchor, appendCycleTask } from './cycle-state';
 import {
   endCycle as runEndCycle,
   armCycleHardTimeout,
@@ -105,6 +105,7 @@ let runnerIdleHandler:
       assignmentId: string,
       forcedExit: boolean,
       roundStartedAt: number,
+      executionSessionId: string,
       finishReason?: FinishReason,
     ) => void)
   | null = null;
@@ -115,6 +116,7 @@ export function setRunnerIdleHandler(
         assignmentId: string,
         forcedExit: boolean,
         roundStartedAt: number,
+        executionSessionId: string,
         finishReason?: FinishReason,
       ) => void)
     | null,
@@ -127,10 +129,11 @@ export function notifyRunnerIdle(
   assignmentId: string,
   forcedExit = false,
   roundStartedAt = 0,
+  executionSessionId = '',
   finishReason?: FinishReason,
 ): void {
   try {
-    runnerIdleHandler?.(assignmentId, forcedExit, roundStartedAt, finishReason);
+    runnerIdleHandler?.(assignmentId, forcedExit, roundStartedAt, executionSessionId, finishReason);
   } catch (err) {
     logger.warn('runner 空闲通知处理失败', { assignmentId, error: String(err) });
   }
@@ -1649,10 +1652,12 @@ export class RouterService {
    * P2 停止切片注记：reason='user' 只经 stopAll 到达（步骤①已预清注入队列，
    * 此处回流恒拿空集——原 cycle:end 直达路径已退役）。
    */
-  endCycle(sessionId: string, reason: CycleEndReason): CycleEndOutcome {
+  endCycle(sessionId: string, reason: CycleEndReason, leaderAssignmentId?: string): CycleEndOutcome {
     const out = runEndCycle(sessionId, reason, {
       runners: this.opts.runners,
       pushLaneStatus: (taskId) => this.maybePushLaneStatus(taskId),
+      // I-2：timeout 聚合指令的注入目标 = 队长自己的在跑流（仅 timeout 消费）
+      leaderAssignmentId,
     });
     if (out.status === 'closed') {
       // 闭合之后的清理（Task 7 必带项 5）：投递队列整份清除（未确认的注入
@@ -1696,20 +1701,14 @@ export class RouterService {
         error: err instanceof Error ? err.message : String(err),
       });
     }
-    const out = this.endCycle(sessionId, 'timeout');
+    const out = this.endCycle(sessionId, 'timeout', assignmentId);
     if (out.status !== 'closed') return; // 竞态兜底：周期已被先行闭合 → 无收尾投递
-    // 判忙：主 agent 自己的在跑流（AL-R9 口径——单条目被其他成员覆盖后队长
-    // 仍可寻址）。runner 不在位 / 结构子集无 hasActiveForSession → 保守视为闲
-    //（叫起回落到占道循环的注入步处理竞态——与回执叫起同语义）
-    const runner = this.opts.runners.get(assignmentId);
-    const lane = getLaneOf(sessionId, assignmentId);
-    const busy =
-      runner !== undefined &&
-      lane !== null &&
-      typeof runner.hasActiveForSession === 'function' &&
-      runner.hasActiveForSession(sessionId);
-    if (busy) {
-      logger.info('周期硬超时收尾：主 agent 在忙，聚合指令已注入当前回合（不另起回合）', {
+    // I-2：跳过叫起的唯一条件 = 聚合指令确实注进了队长自己的流
+    //（aggregateInjected 出参——不再按「车道在场 / hasActiveForSession」推断：
+    // 车道条目可能指向已死的流，推断注入成功会让队长整轮收不到任何超时指令）。
+    // 注入失败（无车道 / 流已关）→ 照常叫起收尾，正文自包含超时语境。
+    if (out.aggregateInjected === true) {
+      logger.info('周期硬超时收尾：聚合指令已注入队长当前回合（不另起回合）', {
         sessionId,
         cycleNo,
         assignmentId,
@@ -2196,69 +2195,61 @@ export class RouterService {
   }
   /**
    * PM 空闲入口（AgentRunner onIdle → notifyRunnerIdle → 本方法，设计 §6.4 D19
-   * / §6.6 闭合 / D16 / D22）。
+   * / §6.6 闭合 / D16 / D22）。**按会话生效**（AL-R22，修复环 1）：sessionId =
+   * 结束回合的 executionSessionId（必填）——forcedExit / finishReason 来自刚
+   * 结束的那个回合，只对该会话有意义，不波及主 agent 名下其它会话（否则会话
+   * A 预算耗尽会把 B 的队列一并挂起、B 的正常收尾又会对挂起中的 A 误闭合）。
    *
-   * 每会话序列（控制方裁定，2026-11-26）：
-   *   1. `receiptDelivery.onLeaderIdle(sessionId)`——仍有未确认注入的回执按
-   *      「未投递」回到空闲路径重投（一次叫起全部）；若因此叫起了回合，
-   *      本会话到此为止（回合开启会清待发集合，闭合判定无意义）
-   *   2. 只要 `forcedExit` 为真：`finishReason === 'budget_exhausted'` 时先
-   *      `suspend(sessionId)`（D16 挂起——挂起期间暂停投递，待发回执保留，
-   *      续期回合从历史读到），随后一律返回（不闭合、不提醒）——不论原因是
-   *      预算耗尽、被中断还是出错。出错收尾不挂起：投护照常，空闲叫起继续
-   *      把主 agent 叫起来（D16 原文）
-   *   3. 正常收尾（forcedExit 为假）才走闭合判定：
-   *      a. `countInFlightCycleChains > 0` → 返回（在途归零的那次叫起会顺带
-   *         处理，§6.6「仍有在途链时不提醒」）
-   *      b. 无未决链（listUndecidedCycleChains 空）→ `endCycle('natural')`
-   *      c. 本周期未提醒过 → 记标记（键 `会话#周期号`，闭合时清除）并叫起
-   *         `buildReminderBody`（D22 提醒一次）
-   *      d. 已提醒过 → 落交接行（§7.5，逐链一行系统行交到用户面前），
-   *         再 `endCycle('natural')`
-   * 遍历域 = 该主 agent 名下有未闭合周期的会话 ∪ 投递队列有状态的会话
-   * （前者覆盖闭合判定，后者覆盖无周期时的队列重投——挂起中的会话含在
-   * activeSessions 里，重投时 onLeaderIdle 自判挂起返回 false）。
-   * forcedExit / roundStartedAt / finishReason 的透传语义自此承载闭合判定；
-   * 补投机器（markPmIdle / persistUndeliveredReceipts）已随投递队列退役。
+   * 序列（AL-R22 修订序）：
+   *   1. `forcedExit && finishReason === 'budget_exhausted'` → `suspend(sessionId)`
+   *      并直接返回（D16 挂起优先——不重投、不闭合、不提醒；挂起期间暂停投递，
+   *      待发回执保留，续期回合从历史读到。Minor-10：重投排在预算判定之后，
+   *      预算耗尽的边沿不再为未确认注入先叫起一个绕过续期卡的回合）
+   *   2. `receiptDelivery.onLeaderIdle(sessionId)`——仍有未确认注入的回执按
+   *      「未投递」回到空闲路径重投（一次叫起全部）；若因此叫起了回合，返回
+   *   3. 只要 `forcedExit` 为真 → 返回（出错 / 被中断：不闭合，投护照常——
+   *      空闲叫起会继续把主 agent 叫起来）
+   *   4. 正常收尾才走闭合判定 `closeOrRemindOnIdle(sessionId)`：
+   *      a. 在途 > 0 → 返回
+   *      b. 无未决链 → `endCycle('natural')`
+   *      c. 未提醒过 → 记标记（键 `会话#周期号`，闭合时清除）+ 叫起提醒（D22）
+   *      d. 已提醒过 → 落交接行（§7.5）再 `endCycle('natural')`
+   * forcedExit / roundStartedAt / finishReason 自此承载闭合判定；补投机器
+   * （markPmIdle / persistUndeliveredReceipts）已随投递队列退役。
    */
   onPmIdle(
+    sessionId: string,
     assignmentId: string,
     forcedExit = false,
     roundStartedAt = 0,
     finishReason?: FinishReason,
   ): void {
-    const sessionIds = new Set<string>([
-      ...listOpenCycleSessionsForLeader(assignmentId),
-      ...this.receiptDelivery.activeSessions()
-        .filter((s) => s.pmAssignmentId === assignmentId)
-        .map((s) => s.sessionId),
-    ]);
-    for (const sessionId of sessionIds) {
-      // 1. 空闲边沿重投未确认回执（D19）；叫起了回合 → 本会话到此为止
-      if (this.receiptDelivery.onLeaderIdle(sessionId)) {
-        logger.info('空闲边沿重投未确认回执（叫起新回合）', {
-          sessionId,
-          assignmentId,
-          forcedExit,
-          roundStartedAt,
-          finishReason: finishReason ?? 'stop',
-        });
-        continue;
-      }
-      // 2. 强制收尾：一律不做闭合判定（D16——闭合判定只在正常收尾时做）
-      if (forcedExit) {
-        if (finishReason === 'budget_exhausted') {
-          this.receiptDelivery.suspend(sessionId);
-          logger.info('预算耗尽挂起：周期不闭合、投递暂停（D16）', {
-            sessionId,
-            assignmentId,
-          });
-        }
-        continue;
-      }
-      // 3. 正常收尾的闭合判定（§6.6）
-      this.closeOrRemindOnIdle(sessionId, assignmentId);
+    // 1. 预算耗尽优先挂起（AL-R22 修订序 / D16）：挂起中 onLeaderIdle 恒
+    //    false——先把挂起落位再谈投递，预算耗尽的边沿零投递动作
+    if (forcedExit && finishReason === 'budget_exhausted') {
+      this.receiptDelivery.suspend(sessionId);
+      logger.info('预算耗尽挂起：该会话不重投、不闭合、不提醒（D16）', {
+        sessionId,
+        assignmentId,
+      });
+      return;
     }
+    // 2. 空闲边沿重投未确认回执（D19）；叫起了回合 → 到此为止
+    if (this.receiptDelivery.onLeaderIdle(sessionId)) {
+      logger.info('空闲边沿重投未确认回执（叫起新回合）', {
+        sessionId,
+        assignmentId,
+        forcedExit,
+        roundStartedAt,
+        finishReason: finishReason ?? 'stop',
+      });
+      return;
+    }
+    // 3. 强制收尾（非预算）：一律不做闭合判定（D16——闭合判定只在正常收尾做；
+    //    出错 / 被中断不闭合、投护照常）
+    if (forcedExit) return;
+    // 4. 正常收尾的闭合判定（§6.6）
+    this.closeOrRemindOnIdle(sessionId, assignmentId);
   }
 
   /**
@@ -2318,6 +2309,10 @@ export class RouterService {
    * 把不带流 id 的系统行映射为用户轮，与回执行/人工答复行同形态进入主 agent
    * 后续回合上下文，恰好呈现一次）。落库失败只 warn 不抛（fail-soft，与
    * 回执行降级纪律一致）。
+   * AL-R23（修复环 1）：context_json 携带 `{"kind":"handoff","taskId","state"}`
+   * 结构化标记（buildHandoffMeta 键序固定）——交接行在收尾调用链里同步落库，
+   * 常与前一流族末事件同一毫秒，读侧窗内 steer 行去重按此标记豁免（否则同毫
+   * 边界下交接行会被误当 steer 行跳过，从主 agent 后续上下文消失）。
    */
   private writeHandoffRows(
     sessionId: string,
@@ -2325,8 +2320,10 @@ export class RouterService {
     undecided: UndecidedChain[],
   ): void {
     for (const c of undecided) {
+      // in_flight 态已被前置挡住（a 步）——flatMap 收窄仅满足类型表达
+      const handoffState: HandoffState = c.state === 'in_flight' ? 'waiting_leader' : c.state;
       const line =
-        c.state === 'submitted'
+        handoffState === 'submitted'
           ? '【待验收】子 agent 已提交交付，主 agent 结束时未验收。你可以让主 agent 验收（accept_task），或在运行面板查看。'
           : c.state === 'waiting_leader'
             ? '【需裁决】子 agent 在等一个裁决，主 agent 结束时未处理，该链已随周期结束中止。你可以告诉主 agent 如何决定，或重新派发。'
@@ -2338,6 +2335,9 @@ export class RouterService {
           eventType: 'm.room.message',
           body: line,
           taskId: c.taskId,
+          // AL-R23：结构化标记（读侧窗内去重豁免的依据；无标记的旧交接行按
+          // 既有口径处理，本标记只对今后的行生效）
+          contextJson: buildHandoffMeta({ kind: 'handoff', taskId: c.taskId, state: handoffState }),
         });
         pushSessionMessage(row); // 实时可见（回执行落库同款推送契约）
       } catch (err) {

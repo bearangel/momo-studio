@@ -419,12 +419,4 @@ export class ReceiptDelivery {
   heldItems(sessionId: string): ReceiptItem[] {
     return [...(this.states.get(sessionId)?.held ?? [])];
   }
-
-  /** 有队列状态的会话清单（onPmIdle 遍历的输入——挂起中的会话含在内，重投时再判） */
-  activeSessions(): Array<{ sessionId: string; pmAssignmentId: string }> {
-    return [...this.states.entries()].map(([sessionId, st]) => ({
-      sessionId,
-      pmAssignmentId: st.pmAssignmentId,
-    }));
-  }
 }

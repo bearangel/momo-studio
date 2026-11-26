@@ -49,7 +49,7 @@ import { mapsToUserRole } from './sender-role';
 // 回执结构化标记的解析 / 校验单源（AL 补充 7）：读侧不再自抄四枚举——
 // context_json 标记与 steer 载荷内嵌标记都走 receipt-meta 的解析器，
 // 写侧将来加枚举值时读侧自动跟进（不会静默判假）
-import { parseReceiptMeta, parseSteerReceiptMeta, receiptKey } from './receipt-meta';
+import { parseReceiptMeta, parseSteerReceiptMeta, parseHandoffMeta, receiptKey } from './receipt-meta';
 import type { MessageContext } from '../../../../renderer/src/ipc/types';
 
 /** 孤儿 tool_call（中断时未回 result）的合成 tool result 文案 */
@@ -276,6 +276,10 @@ function shapeValidImages(v: unknown): MessageContext['images'] | null {
  * 派发收工后的汇总回合，用户上一条带图消息会被挤出窗口）。
  */
 const parseReceiptContext = parseReceiptMeta;
+
+/** 交接行 context_json 结构化标记解析：走 receipt-meta.parseHandoffMeta 单源
+ * （AL-R23——窗内 steer 行去重的豁免判定；形状不合按无标记处理） */
+const parseHandoffContext = parseHandoffMeta;
 
 /** steer 事件载荷内嵌回执标记解析：走 receipt-meta.parseSteerReceiptMeta 单源 */
 const parseSteerReceipt = parseSteerReceiptMeta;
@@ -715,6 +719,12 @@ export function rebuildSessionContext(
           const key = receiptKey(receipt.taskId, receipt.round);
           return !families.some((f) => f.receiptSteerKeys.includes(key));
         }
+        // 收尾交接行豁免（AL-R23，修复环 1）：交接行（sender='system'、无流 id、
+        // context_json 带 handoff 标记）在收尾调用链里**同步**落库，常与前一流族
+        // 末事件同一毫秒——窗内判定会把它误当 steer 消息行跳过，从主 agent 后续
+        // 上下文消失。带标记即保留（无注入事件可对账——它本来就不走注入通道，
+        // 落库行是唯一呈现形态）
+        if (parseHandoffContext(u.row.contextJson) !== null) return true;
         // 既有 steer 行去重：窗内 owner 行 = steer 消息行（先落库、后由族内
         // steer 事件渲染 [用户中途补充]），跳过防双渲染
         return false;

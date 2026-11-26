@@ -241,7 +241,7 @@ describe('followup 终态自动送达', () => {
 
     // idle 边沿不再驱动补投（补投机器已退役）：不重复落行、零叫起
     spies.setBusy(false);
-    svc.onPmIdle('inst-pm');
+    svc.onPmIdle(sessChatId, 'inst-pm');
     await new Promise((r) => setTimeout(r, 20));
     expect(listMessagesBySession(sessChatId).filter((r) => r.taskId === 'T-fu-2')).toHaveLength(1);
     expect(spies.executeTask).not.toHaveBeenCalled();
@@ -637,7 +637,7 @@ describe('B6 落行串行化（同步逐条 + delivered 查重）', () => {
     expect(spies.executeTask).not.toHaveBeenCalled(); // 零叫起（无周期语境 → 投递判定丢弃）
 
     // idle 边沿不再驱动补投：再次 onPmIdle 零新增、零叫起
-    svc.onPmIdle('inst-pm');
+    svc.onPmIdle(sessChatId, 'inst-pm');
     await new Promise((r) => setTimeout(r, 20));
     expect(rowsFor('T-ser-1')).toHaveLength(1);
     expect(rowsFor('T-ser-2')).toHaveLength(1);
@@ -666,10 +666,10 @@ describe('B4 强制退出补投（已随 D11 即时落行退役）', () => {
     // 生产入口已退役：落定统一走 routeTaskReply → deliverReceipt）
     dispatchRegistry.settle('T-forced-1', 'completed', '回合内完成的结果', 2);
     // 正常收尾与强制截断的 onPmIdle 都不再补投（投递队列承担投递）
-    svc.onPmIdle('inst-pm');
+    svc.onPmIdle(sessChatId, 'inst-pm');
     await new Promise((r) => setTimeout(r, 20));
     expect(hasReceiptRow(sessChatId, 'T-forced-1')).toBe(false);
-    svc.onPmIdle('inst-pm', true);
+    svc.onPmIdle(sessChatId, 'inst-pm', true);
     await new Promise((r) => setTimeout(r, 20));
     expect(hasReceiptRow(sessChatId, 'T-forced-1')).toBe(false);
     expect(spies.executeTask).not.toHaveBeenCalled();
@@ -805,7 +805,7 @@ describe('P1 Task 5 语义收口（2026-11-26 投递队列接线）', () => {
     const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
     const routeUserChatSpy = vi.spyOn(svc, 'routeUserChat');
 
-    svc.onPmIdle('inst-pm');
+    svc.onPmIdle(sessChatId, 'inst-pm');
     await new Promise((r) => setTimeout(r, 20));
 
     expect(hasReceiptRow(sessChatId, 'T-nowake-1')).toBe(false);

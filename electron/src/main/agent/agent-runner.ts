@@ -220,6 +220,8 @@ export interface AgentRunnerOpts {
     assignmentId: string,
     forcedExit: boolean,
     roundStartedAt: number,
+    /** 结束回合的 executionSessionId（AL-R22：空闲边沿按会话生效——必填，逼出全部触发点） */
+    executionSessionId: string,
     finishReason?: FinishReason,
   ) => void;
 }
@@ -383,12 +385,19 @@ export class AgentRunner {
    * end chunk 的兜底）——正常收尾 false。
    * autonomous-leader（2026-11-26）：finishReason 透传给 onIdle 第四参
    * （Task 7 周期闭合判定「正常收尾才闭合」的数据源）。
+   * AL-R22（修复环 1）：executionSessionId 透传给 onIdle 第五参——空闲边沿
+   * 按会话生效（forcedExit / finishReason 来自刚结束的回合，只对该回合的
+   * 会话有意义，不再波及主 agent 名下其它会话）。
    */
-  private maybeFireIdle(forcedExit: boolean, finishReason?: FinishReason): void {
+  private maybeFireIdle(
+    forcedExit: boolean,
+    finishReason: FinishReason | undefined,
+    executionSessionId: string,
+  ): void {
     if (this.activeTasks.size > 0) return;
     if (!this.opts.onIdle) return;
     try {
-      this.opts.onIdle(this.opts.agentAssignmentId, forcedExit, this.lastRoundStartedAt, finishReason);
+      this.opts.onIdle(this.opts.agentAssignmentId, forcedExit, this.lastRoundStartedAt, executionSessionId, finishReason);
     } catch (err) {
       logger.warn('onIdle 回调抛错（不影响收尾链路）', {
         assignmentId: this.opts.agentAssignmentId,
@@ -498,6 +507,7 @@ export class AgentRunner {
           this.maybeFireIdle(
             active?.lastFinish ? active.lastFinish.finishReason !== 'stop' : true,
             active?.lastFinish?.finishReason,
+            task.executionSessionId,
           );
         } else if (active) {
           // task-driven：不 kill（C3）——end 之后子进程还要发 task_reply / task-end；
@@ -784,6 +794,7 @@ export class AgentRunner {
     this.maybeFireIdle(
       active.lastFinish ? active.lastFinish.finishReason !== 'stop' : true,
       active.lastFinish?.finishReason,
+      active.executionSessionId,
     );
     // v2.2 记忆 P2（spec §6.4 触发点）：任务正常收尾（非 error/abort/预算耗尽）→
     // fire-and-forget 触发记忆提取。gate 口径与 transitionTaskTerminal 的
@@ -1013,9 +1024,11 @@ export class AgentRunner {
     // R1（复审 2026-09-24）：cleanedAny 标记本次退出是否确实中止了活跃任务——
     // 仅此情形才在收尾后触发 forced 空闲边沿（崩溃/中断语义）。
     let cleanedAny = false;
+    const exitedSessionIds = new Set<string>();
     for (const active of [...this.activeTasks.values()]) {
       if (active.runtime.child !== child) continue;
       cleanedAny = true;
+      exitedSessionIds.add(active.executionSessionId);
       active.runtime.child.off('message', active.messageHandler);
       if (active.safetyTimer) {
         clearTimeout(active.safetyTimer);
@@ -1062,7 +1075,11 @@ export class AgentRunner {
     // （cleanedAny = 崩溃/中断）才触发；关机期（shuttingDown）不触发——
     // 避免应用退出时经补投拉起新 PM 回合。
     if (cleanedAny && !shuttingDown && this.activeTasks.size === 0) {
-      this.maybeFireIdle(true);
+      // AL-R22：逐会话触发（崩溃可能同时中止多个会话的回合——每个会话各得
+      // 一个带自己 executionSessionId 的强制收尾边沿）
+      for (const sessionId of exitedSessionIds) {
+        this.maybeFireIdle(true, undefined, sessionId);
+      }
     }
   }
 

@@ -907,7 +907,7 @@ describe('① 主进程侧：消费确认与投递（RouterService 级，2026-11
     ).toHaveLength(3); // routeDispatch 落的周期锚点行是周期簿记产物，不计入
 
     // 空闲边沿（markPmIdle / 补投机器已退役）：已消费（ack）且已投递的链零重投
-    svc.onPmIdle('inst-pm', false, 0, 'stop');
+    svc.onPmIdle(sessChatId, 'inst-pm', false, 0, 'stop');
     await new Promise((r) => setTimeout(r, 20));
     expect(pm.executeTask).toHaveBeenCalledTimes(1);
 

@@ -43,7 +43,7 @@ import {
   RECEIPT_READ_EVENT_TYPE,
 } from '../../src/main/agent/dispatch';
 import { RouterService, __resetCycleInjectForTest, __resetIdleEdgeStateForTest, type InternalEvent } from '../../src/main/agent/router-service';
-import { registerLane, clearLaneIfMatch, __clearLaneForTest } from '../../src/main/agent/session-lane';
+import { registerLane, clearLaneIfMatch, getLaneOf, __clearLaneForTest } from '../../src/main/agent/session-lane';
 import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
 import { __resetCycleStateForTest } from '../../src/main/agent/dispatch-wait';
 import { __resetCycleTimersForTest } from '../../src/main/agent/cycle-lifecycle';
@@ -58,6 +58,8 @@ const tmpRoot = path.join(
 const DEFAULT_TIMEOUT_MIN = 60;
 
 let sess1 = '';
+/** 同一主 agent 的第二个会话（AL-R22 双会话用例） */
+let sess2 = '';
 
 /** mock runner：进程边界结构子集——executeTask 捕获 TaskConfig、steer / 忙碌可控 */
 interface MockRunner {
@@ -208,12 +210,21 @@ async function settleNeedsInput(sessionId: string, taskId: string): Promise<void
   await settleIn(sessionId, taskId, 'needs_input');
 }
 
-/** PM 空闲入口（任务书 idle 助手：onPmIdle 直调） */
+/**
+ * PM 空闲入口（任务书 idle 助手，F-1 保真度修订）：如实仿真「回合结束」的
+ * 完整语义再调 onPmIdle——清该队长在跑的车道条目 + 活跃表归零（agent-runner
+ * 收尾同款），然后带结束回合的会话 id 调 onPmIdle（AL-R22：空闲边沿按会话
+ * 生效）。此前忽略 _pmId 且不清车道，让「第二次 idle 在叫起回合车道仍登记时
+ * 调用」这种生产中不会出现的边沿进了用例。
+ */
 function idle(
-  _pmId: string,
+  sessionId: string,
   opts: { forcedExit?: boolean; finishReason?: 'stop' | 'budget_exhausted' | 'error' | 'interrupted' } = {},
 ): void {
-  svc.onPmIdle('inst-pm', opts.forcedExit ?? false, 0, opts.finishReason ?? 'stop');
+  const lane = getLaneOf(sessionId, 'inst-pm');
+  if (lane) clearLaneIfMatch(sessionId, lane.streamSessionId);
+  pm.setActiveForSession(false);
+  svc.onPmIdle(sessionId, 'inst-pm', opts.forcedExit ?? false, 0, opts.finishReason ?? 'stop');
 }
 
 /** wake 派发是异步落地的（ensureRunner / 占道循环 / executeTask 均 await）——等稳再断言 */
@@ -294,6 +305,11 @@ beforeEach(() => {
   addSessionMember(s1.id, 'inst-pm', true);
   addSessionMember(s1.id, 'inst-sub', false);
   sess1 = s1.id;
+  // 双会话夹具（AL-R22 用例）：同一主 agent 的第二个会话（B）
+  const s2 = insertSession({ workspaceId: 'ws', title: 'idle-edge-b' });
+  addSessionMember(s2.id, 'inst-pm', true);
+  addSessionMember(s2.id, 'inst-sub', false);
+  sess2 = s2.id;
   updateGlobalSettings({ cycleHardTimeoutMin: DEFAULT_TIMEOUT_MIN });
   __resetDispatchRegistryForTest();
   __clearLaneForTest();
@@ -331,13 +347,13 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
   it('正常收工且无未决链：周期自然闭合', async () => {
     insertCycleAnchor(sess1, []);
     expect(hasOpenCycle(sess1).open).toBe(true);
-    idle('pm-1', { finishReason: 'stop' });
+    idle(sess1, { finishReason: 'stop' });
     expect(hasOpenCycle(sess1).open).toBe(false);
   });
 
   it('仍有在途链：不闭合、不提醒', async () => {
     await dispatchOne(sess1);
-    idle('pm-1', { finishReason: 'stop' });
+    idle(sess1, { finishReason: 'stop' });
     await flushWake();
     expect(hasOpenCycle(sess1).open).toBe(true);
     expect(wakeCount()).toBe(0);
@@ -345,7 +361,7 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
 
   it('已提交未验收：第一次收工提醒一次，第二次闭合并落交接行', async () => {
     await submitChain(sess1, 't-1');
-    idle('pm-1', { finishReason: 'stop' });
+    idle(sess1, { finishReason: 'stop' });
     await flushWake();
     expect(wakeCount()).toBe(1);
     expect(lastWake().body).toContain('【以下事项还在等你处理】');
@@ -354,7 +370,7 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
       '请处理后再结束；确实需要用户先决定的，说明后结束，系统会把这些事项转给用户。',
     );
     expect(hasOpenCycle(sess1).open).toBe(true);
-    idle('pm-1', { finishReason: 'stop' });
+    idle(sess1, { finishReason: 'stop' });
     await flushWake();
     expect(wakeCount()).toBe(1);
     expect(hasOpenCycle(sess1).open).toBe(false);
@@ -365,13 +381,13 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
 
   it('提醒标记按周期计：新周期重新提醒', async () => {
     await submitChain(sess1, 't-1');
-    idle('pm-1', { finishReason: 'stop' });
+    idle(sess1, { finishReason: 'stop' });
     await flushWake();
-    idle('pm-1', { finishReason: 'stop' });
+    idle(sess1, { finishReason: 'stop' });
     await flushWake();
     expect(wakeCount()).toBe(1); // 第一周期：提醒一次后闭合
     await submitChainInNewCycle(sess1, 't-2');
-    idle('pm-1', { finishReason: 'stop' });
+    idle(sess1, { finishReason: 'stop' });
     await flushWake();
     expect(wakeCount()).toBe(2); // 第二周期重新提醒
   });
@@ -379,9 +395,9 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
   it('需裁决链在主 agent 表态前阻止闭合', async () => {
     await settleNeedsInput(sess1, 't-1'); // 例外叫起一次
     await flushWake();
-    idle('pm-1', { finishReason: 'stop' }); // 提醒
+    idle(sess1, { finishReason: 'stop' }); // 提醒
     await flushWake();
-    idle('pm-1', { finishReason: 'stop' }); // 闭合并交接
+    idle(sess1, { finishReason: 'stop' }); // 闭合并交接
     await flushWake();
     expect(hasOpenCycle(sess1).open).toBe(false);
     expect(latestSystemRowsFor(sess1, 't-1').map((r) => r.body)).toContainEqual(
@@ -409,10 +425,10 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
     // 回执叫起回合真实收尾（mock runner 无自动收尾——不清车道会让提醒叫起
     // 被占道循环 a 步注入到残留流而不派发，D20 语义；flow 文件同款做法）
     leaderRoundEnded(lastWake().streamSessionId);
-    idle('pm-1', { finishReason: 'stop' }); // 提醒
+    idle(sess1, { finishReason: 'stop' }); // 提醒
     await flushWake();
     expect(lastWake().body).toContain('- t-wu：等用户答复，未登记问题包');
-    idle('pm-1', { finishReason: 'stop' }); // 闭合并交接
+    idle(sess1, { finishReason: 'stop' }); // 闭合并交接
     await flushWake();
     expect(hasOpenCycle(sess1).open).toBe(false);
     expect(latestSystemRowsFor(sess1, 't-wu').map((r) => r.body)).toContainEqual(
@@ -425,7 +441,7 @@ describe('强制收尾不闭合（设计 D16）', () => {
   it('预算耗尽收尾：不闭合、不提醒、挂起期间不叫起；续期回合开启后恢复', async () => {
     await submitChain(sess1, 't-1');
     await dispatchOne(sess1, 't-2');
-    idle('pm-1', { forcedExit: true, finishReason: 'budget_exhausted' });
+    idle(sess1, { forcedExit: true, finishReason: 'budget_exhausted' });
     await flushWake();
     expect(hasOpenCycle(sess1).open).toBe(true);
     expect(wakeCount()).toBe(0);
@@ -440,7 +456,7 @@ describe('强制收尾不闭合（设计 D16）', () => {
   it('出错收尾：不闭合，后续回执照常投递', async () => {
     await submitChain(sess1, 't-1');
     await dispatchOne(sess1, 't-2');
-    idle('pm-1', { forcedExit: true, finishReason: 'error' });
+    idle(sess1, { forcedExit: true, finishReason: 'error' });
     await flushWake();
     expect(hasOpenCycle(sess1).open).toBe(true);
     await settle('t-2');
@@ -450,15 +466,73 @@ describe('强制收尾不闭合（设计 D16）', () => {
 
   it('强制收尾一律不做闭合判定：唯一链已提交待验收、无在途，forcedExit 仍保持周期开着；正常收尾才提醒', async () => {
     await submitChain(sess1, 't-1');
-    idle('pm-1', { forcedExit: true, finishReason: 'error' });
+    idle(sess1, { forcedExit: true, finishReason: 'error' });
     await flushWake();
     // 与「在途而不闭合」的分辨：此刻无在途链，不闭合只因强制收尾
     expect(hasOpenCycle(sess1).open).toBe(true);
     expect(wakeCount()).toBe(0);
-    idle('pm-1', { finishReason: 'stop' }); // 随后的正常收尾
+    idle(sess1, { finishReason: 'stop' }); // 随后的正常收尾
     await flushWake();
     expect(wakeCount()).toBe(1); // 才走提醒
     expect(lastWake().body).toContain('- t-1：待验收');
+  });
+
+  it('AL-R22 双会话 (a)：A 预算耗尽收尾只挂起 A，B 的回执照常叫起（挂起不波及同主 agent 其它会话）', async () => {
+    // 会话 A：提交待验收链（周期开、有等它处理的链）；会话 B：一条在途链
+    await submitChain(sess1, 't-a1');
+    await dispatchIn(sess2, 't-b1');
+    idle(sess1, { forcedExit: true, finishReason: 'budget_exhausted' }); // A 挂起
+    await flushWake();
+    // B 归零落定：挂起若按主 agent 生效（旧实现），B 会被一并挂起 → 回执进
+    // 待发集合、零叫起——此断言红
+    await settleIn(sess2, 't-b1');
+    await flushWake();
+    expect(wakeCallsFor(sess2)).toHaveLength(1); // B 的回执照常叫起
+    expect(lastWake(sess2).executionSessionId).toBe(sess2);
+    expect(heldItemsOf(sess2)).toEqual([]); // B 无待发残留
+    // 对照：A 的队列不因 B 的叫起受扰
+    expect(wakeCallsFor(sess1)).toHaveLength(0);
+  });
+
+  it('AL-R22 双会话 (b)：B 的正常收尾不对挂起中的 A 走闭合判定（A 仍开着、待发还在）', async () => {
+    // A：提交待验收链 + 挂起 + 挂起中落的待发回执；B：在途链归零后正常收工
+    await submitChain(sess1, 't-a1');
+    await dispatchIn(sess2, 't-b1');
+    idle(sess1, { forcedExit: true, finishReason: 'budget_exhausted' }); // A 挂起
+    await dispatchIn(sess1, 't-a2');
+    await settleIn(sess1, 't-a2'); // 挂起中：A 的回执只进待发集合
+    await flushWake();
+    expect(heldItemsOf(sess1).map((i) => i.taskId)).toEqual(['t-a2']);
+    // B 归零并正常收工（B 无未决链 → B 自己的周期闭合）
+    await settleIn(sess2, 't-b1');
+    await flushWake();
+    idle(sess2, { finishReason: 'stop' });
+    await flushWake();
+    // B 的收尾不得波及 A：A 周期仍开着（旧实现遍历主 agent 名下会话会对 A
+    // 走闭合判定——A 有待验收链被叫起一个绕过续期卡的提醒回合）、零 A 叫起
+    expect(hasOpenCycle(sess1).open).toBe(true);
+    expect(wakeCallsFor(sess1)).toHaveLength(0);
+    // A 的待发集合仍在（续期后从历史读到）
+    expect(heldItemsOf(sess1).map((i) => i.taskId)).toEqual(['t-a2']);
+  });
+
+  it('AL-R22 + Minor-10 (c)：预算耗尽的边沿上有未确认注入——不重投、零叫起、直接挂起', async () => {
+    // 忙时注入未确认（回合正要结束时队列里仍有回执的形态）
+    await dispatchOne(sess1, 't-1');
+    leaderBusyWithStream('ssi-1');
+    await settleIn(sess1, 't-1');
+    expect(pm.steer).toHaveBeenCalledTimes(1); // 前提自证：忙时注入已发生
+    idle(sess1, { forcedExit: true, finishReason: 'budget_exhausted' });
+    await flushWake();
+    // 旧序（重投排在预算判定前）会在挂起前把未确认项重投叫起一个绕过续期卡
+    // 的回合——零叫起即「预算优先」的锁
+    expect(wakeCount()).toBe(0);
+    // 挂起已生效：挂起中的落定只进待发集合
+    await dispatchIn(sess1, 't-2');
+    await settleIn(sess1, 't-2');
+    await flushWake();
+    expect(wakeCount()).toBe(0);
+    expect(heldItemsOf(sess1).map((i) => i.taskId)).toEqual(['t-2']);
   });
 });
 
@@ -473,24 +547,33 @@ describe('硬超时收尾（设计 D17）', () => {
     expect(lastWake().turnKind).toBe('wake');
   });
 
-  it('硬超时：主 agent 在忙则注入，不另起回合', async () => {
+  it('硬超时：主 agent 在忙则注入队长自己的流，不另起回合（I-2 注入目标锁）', async () => {
     await dispatchOne(sess1);
     leaderBusyWithStream('ssi-1');
     await fireHardTimeout(sess1);
     await flushWake();
     expect(wakeCount()).toBe(0);
-    // 忙路径：聚合指令注入照旧（endCycle 既有 c 步）
-    expect(pm.steer).toHaveBeenCalled();
+    // I-2：聚合指令注入目标是队长自己的流（steer 第一实参 = 队长流 id）且
+    // 恰一次——注到成员流 / 重复注入即红（变异锁）
+    expect(pm.steer).toHaveBeenCalledTimes(1);
+    expect(pm.steer.mock.calls[0]![0]).toBe('ssi-1');
   });
 
-  it('硬超时判忙按队长自己的在跑流：单条目车道被其他成员覆盖后仍不误叫起', async () => {
+  it('硬超时：车道单条目被成员覆盖，聚合指令仍注进队长自己的流（不叫起、不误注成员流）', async () => {
     await dispatchOne(sess1);
     leaderBusyWithStream('ssi-1');
-    // 另一成员的回合覆盖单条目车道（队长回合仍在跑——hasActiveForSession=true）
+    // 另一成员的回合覆盖单条目车道（队长回合仍在跑）
     registerLane(sess1, { taskId: null, streamSessionId: 'ssi-sub', assignmentId: 'inst-sub' });
     await fireHardTimeout(sess1);
     await flushWake();
-    expect(wakeCount()).toBe(0);
+    // 注入目标 = 队长自己的在跑流（getLaneOf 按 (会话, 队长) 查——I-2 前单条目
+    // getLane 会把「请聚合收尾」+ cycle_ended 注进成员流，队长整轮收不到超时指令）
+    expect(pm.steer).toHaveBeenCalledTimes(1);
+    expect(pm.steer.mock.calls[0]![0]).toBe('ssi-1');
+    expect(pm.steer.mock.calls[0]![1]).toContain('聚合收尾');
+    expect(wakeCount()).toBe(0); // 注入成功 → 不另起回合
+    // 成员的流零注入（对照面——注入目标错到成员时此断言红）
+    expect(sub.steer).not.toHaveBeenCalled();
   });
 
   it('硬超时叫起不受投递队列已清影响（先 clear 后叫起——复核只判停止标记）', async () => {

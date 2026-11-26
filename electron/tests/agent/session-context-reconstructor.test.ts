@@ -26,7 +26,7 @@ import {
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertMessage } from '../../src/main/storage/messages/repo';
 import { insertEvent } from '../../src/main/storage/messages/events-repo';
-import { buildReceiptMeta } from '../../src/main/agent/receipt-meta';
+import { buildReceiptMeta, buildHandoffMeta } from '../../src/main/agent/receipt-meta';
 import {
   rebuildSessionContext,
   applyRecentImageReplay,
@@ -171,8 +171,63 @@ describe('rebuildSessionContext（spec 2026-09-14 §4.5 回归矩阵）', () => 
     expect(bodies.filter((b) => b === '[用户中途补充] 顺便也看看百度')).toHaveLength(1);
   });
 
-  it('T3b 未 drain steer（无事件）：owner 行是唯一记录，渲染为 user 消息', () => {
+  it('AL-R23 收尾交接行：与流族末事件同一毫秒落库也恰一次进上下文（窗内 steer 去重豁免）', () => {
     const T0 = Date.now();
+    ownerRow('查点资料', T0 + 100);
+    startStream('s-handoff', T0 + 200);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-handoff', delta: '阶段性回应' });
+    __flushEventBufferForTest();
+    endStream('s-handoff', 'stop');
+    setStreamEventTs('s-handoff', T0 + 220); // 族末事件时刻
+    // 收尾交接行（writeHandoffRows 的落库形态）：sender='system'、无流 id、
+    // context_json 带 handoff 标记——落库时刻**与族末事件同一毫秒**（收尾调用
+    // 链同步写库的真实边界）。无豁免时窗内判定会把它误当 steer 行跳过
+    const ho = insertMessage({
+      sessionId: SESSION_ID,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body: '【待验收】子 agent 已提交交付，主 agent 结束时未验收。你可以让主 agent 验收（accept_task），或在运行面板查看。',
+      taskId: 'T-ho',
+      contextJson: buildHandoffMeta({ kind: 'handoff', taskId: 'T-ho', state: 'submitted' }),
+    });
+    getDb().prepare('UPDATE messages SET created_at = ? WHERE id = ?').run(T0 + 220, ho.id);
+
+    const ctx = rebuildSessionContext(SESSION_ID);
+    const bodies = ctx.messages.map((m) => m.content);
+    const handoffRows = bodies.filter(
+      (b) => typeof b === 'string' && b.includes('【待验收】子 agent 已提交交付'),
+    );
+    expect(handoffRows).toHaveLength(1); // 恰一次（变异：去掉豁免 → 0，红）
+    // 它是用户轮形态（主 agent 后续回合的上下文来源）
+    const handoffMsg = ctx.messages.find(
+      (m) => m.role === 'user' && typeof m.content === 'string' && m.content.includes('【待验收】'),
+    );
+    expect(handoffMsg).toBeDefined();
+  });
+
+  it('AL-R23 对照：窗内无标记的 system 行仍按既有 steer 去重跳过（豁免只认 handoff 标记）', () => {
+    const T0 = Date.now();
+    ownerRow('查点资料', T0 + 100);
+    startStream('s-plain', T0 + 200);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's-plain', delta: '回应' });
+    __flushEventBufferForTest();
+    endStream('s-plain', 'stop');
+    setStreamEventTs('s-plain', T0 + 220);
+    // 无标记的窗内 system 行（旧形态 / steer 消息行）——既有去重不变
+    const plain = insertMessage({
+      sessionId: SESSION_ID,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body: '【需裁决】任务链 T-x（第 1 轮）：二选一',
+      taskId: 'T-x',
+    });
+    getDb().prepare('UPDATE messages SET created_at = ? WHERE id = ?').run(T0 + 220, plain.id);
+
+    const bodies = rebuildSessionContext(SESSION_ID).messages.map((m) => m.content);
+    expect(bodies.filter((b) => typeof b === 'string' && b.includes('【需裁决】任务链 T-x'))).toHaveLength(0);
+  });
+
+  it('T3b 未 drain steer（无事件）：owner 行是唯一记录，渲染为 user 消息', () => {    const T0 = Date.now();
     ownerRow('查点资料', T0 + 100);
     startStream('s3b', T0 + 200);
     __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's3b', delta: '正在查询' });

@@ -91,3 +91,52 @@ export function parseSteerReceiptMeta(value: unknown): ReceiptMeta | null {
 export function receiptKey(taskId: string, round: number): string {
   return `${taskId}#${round}`;
 }
+
+// === 收尾交接行的结构化标记（AL-R23，修复环 1） ===
+
+/** 交接行的链状态（§7.5 三行：待验收 / 等裁决 / 等用户答复未登记问题包） */
+export type HandoffState = 'submitted' | 'waiting_leader' | 'waiting_user';
+
+/** 交接行 context_json 的结构化标记形状（AL-R23） */
+export interface HandoffMeta {
+  kind: 'handoff';
+  taskId: string;
+  state: HandoffState;
+}
+
+/**
+ * 构造交接行的 context_json（AL-R23）。键序固定为 kind, taskId, state——
+ * 显式逐键拼装，与 buildReceiptMeta 同纪律。
+ */
+export function buildHandoffMeta(meta: HandoffMeta): string {
+  return JSON.stringify({
+    kind: meta.kind,
+    taskId: meta.taskId,
+    state: meta.state,
+  });
+}
+
+/**
+ * 解析 messages.context_json 的交接行结构化标记（AL-R23）。逐字段形状校验：
+ * kind='handoff'、taskId 非空字符串、state 三枚举之一——形状不合（坏 JSON /
+ * 非对象 / 缺键 / 非法枚举）返回 null，按无标记处理。读侧消费点：
+ * turn-reconstructor 步骤② 的窗内 steer 行去重豁免（交接行常与前一流族末
+ * 事件同一毫秒落库——无豁免会被误当 steer 行跳过，从主 agent 后续上下文消失）。
+ */
+export function parseHandoffMeta(contextJson: string | null): HandoffMeta | null {
+  if (contextJson === null) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(contextJson);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null) return null;
+  const v = parsed as { kind?: unknown; taskId?: unknown; state?: unknown };
+  if (v.kind !== 'handoff') return null;
+  if (typeof v.taskId !== 'string' || v.taskId.length === 0) return null;
+  if (v.state !== 'submitted' && v.state !== 'waiting_leader' && v.state !== 'waiting_user') {
+    return null;
+  }
+  return { kind: 'handoff', taskId: v.taskId, state: v.state };
+}
