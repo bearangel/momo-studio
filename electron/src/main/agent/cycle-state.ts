@@ -221,3 +221,33 @@ export function cycleTaskIds(sessionId: string, cycleNo: number): string[] {
   const hit = findAnchor(sessionId, cycleNo);
   return hit ? hit.body.taskIds : [];
 }
+
+/**
+ * 该主 agent（会话 leader）名下有未闭合周期的会话清单（空闲边沿闭合判定的
+ * 遍历输入——设计 2026-11-26 §6.6「onPmIdle 对该主 agent 名下每个未闭合周期
+ * 的会话依次执行」）。leader 归属按 session_members.is_leader 快照判定（与
+ * RouterService.isSessionLeader 同源口径）；逐会话 hasOpenCycle 复核。
+ * 查询 / 复核失败按「无会话」处理（闭合判定是收尾增强，绝不阻断空闲边沿——
+ * 宁少周期不可断会话同纪律）。
+ */
+export function listOpenCycleSessionsForLeader(assignmentId: string): string[] {
+  let rows: Array<{ session_id: string }>;
+  try {
+    rows = getDb()
+      .prepare(
+        'SELECT session_id FROM session_members WHERE instance_id = ? AND is_leader = 1',
+      )
+      .all(assignmentId) as Array<{ session_id: string }>;
+  } catch {
+    return [];
+  }
+  const out: string[] = [];
+  for (const row of rows) {
+    try {
+      if (hasOpenCycle(row.session_id).open) out.push(row.session_id);
+    } catch {
+      // 单会话复核失败不影响其余会话（fire-safe）
+    }
+  }
+  return out;
+}

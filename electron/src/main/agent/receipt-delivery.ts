@@ -166,6 +166,39 @@ export function buildExceptionWakeBody(
   return buildWakeBody([...held, item], awaiting, inFlightTaskIds);
 }
 
+/** 收尾提醒清单行状态词（§6.6 提醒变体——与叫起清单的 AWAITING_WORD 不同：
+ * waiting_user 在提醒里点名「等用户答复，未登记问题包」） */
+const REMINDER_WORD: Record<AwaitingItem['state'], string> = {
+  submitted: '待验收',
+  waiting_leader: '待你裁决',
+  waiting_user: '等用户答复，未登记问题包',
+};
+
+/** 收尾提醒标题行（§6.6 模板逐字） */
+const REMINDER_HEADING = '【以下事项还在等你处理】';
+/** 收尾提醒结尾行（§6.6 模板逐字） */
+const REMINDER_TAIL =
+  '请处理后再结束；确实需要用户先决定的，说明后结束，系统会把这些事项转给用户。';
+
+/**
+ * 收尾提醒正文（D22 / §6.6 提醒变体，RouterService 空闲边沿消费）：主 agent
+ * 正常收工、周期内已无在途链，但仍有等它处理的链——叫起一次，正文即清单。
+ */
+export function buildReminderBody(pending: AwaitingItem[]): string {
+  const lines: string[] = [REMINDER_HEADING];
+  for (const a of pending) lines.push(`- ${a.taskId}：${REMINDER_WORD[a.state]}`);
+  lines.push(REMINDER_TAIL);
+  return lines.join('\n');
+}
+
+/**
+ * 硬超时收尾正文（D17 / §6.6：周期已闭合后向主 agent 投递的专用指令——
+ * 走叫起入口，不进回执队列）。RouterService 空闲边沿超时回调消费。
+ */
+export function buildCycleTimeoutBody(cycleNo: number): string {
+  return `【周期已到时限】周期 #${cycleNo} 已到硬超时，在途的子 agent 已中止。已返回的结果见上方回执行，请基于已有结果向用户说明进展；不要再派发。`;
+}
+
 /** RouterService 装配的端口面（本模块只依赖形状，不 import 实现） */
 export interface ReceiptDeliveryPorts {
   /** 该会话是否有未闭合周期（hasOpenCycle 同口径） */
@@ -369,19 +402,9 @@ export class ReceiptDelivery {
     st.suspended = true;
   }
 
-  /** 清空该会话的全部队列状态（stopAll 急停 / 会话删除） */
+  /** 清空该会话的全部队列状态（stopAll 急停 / 会话删除 / 周期闭合清理） */
   clear(sessionId: string): void {
     this.states.delete(sessionId);
-  }
-
-  /**
-   * 该会话是否仍有队列状态（I-3 延伸）：stopAll 的 clear 是删除式（区别于
-   * onLeaderIdle 只清未确认表）——叫起派发的异步链（await ensureRunner）在
-   * 挂起期间会话可能已被停止，恢复后据此复核，已清除则放弃叫起（INV-9：
-   * 停止之后不投递）。
-   */
-  hasSessionState(sessionId: string): boolean {
-    return this.states.has(sessionId);
   }
 
   /** 读待发集合（流程测试读队列状态） */

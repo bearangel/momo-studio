@@ -1,0 +1,530 @@
+// electron/tests/agent/cycle-idle-edge.test.ts
+//
+// 周期闭合挂主 agent 空闲边沿（设计 2026-11-26-autonomous-leader-continuous-reply
+// §6.6 / §6.7 / D16 / D17 / D22 / §7.5）——回合结束守卫退役后的闭合主路径：
+//   · 正常收尾（forcedExit=false）才有闭合判定：无未决 → natural 闭合；
+//     有等它处理的链 → 提醒一次（D22）→ 已提醒过则落交接行再闭合
+//   · 强制收尾一律不做闭合判定（D16）：预算耗尽先挂起（挂起期间暂停投递），
+//     出错 / 被中断不闭合、投护照常
+//   · 硬超时（D17）：clear 投递队列 → endCycle('timeout') → 队长闲则叫起
+//     收尾一次；忙则不另起回合（既有聚合指令注入照旧）
+//   · 停止标记复核：叫起派发的异步链（await ensureRunner）挂起期间被 stopAll
+//     → 放弃叫起（停止之后不投递，INV-9）
+//
+// fixture 保真度（momo-test-rules）：真实 SQLite + 真实 RouterService /
+// dispatchRegistry / cycle-lifecycle / 真实看门狗（fake 时钟推进）全链；mock
+// 只落在 runner 进程边界（executeTask / steer / hasActiveForSession 结构子集）
+// 与 electron BrowserWindow（stream-relay 推送降级）。夹具与
+// receipt-delivery-flow.test.ts 同款。
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+
+vi.mock('electron', () => ({
+  BrowserWindow: {
+    getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: vi.fn() } }],
+  },
+  ipcMain: { handle: vi.fn(), on: vi.fn() },
+}));
+
+import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
+import { insertCycleAnchor, hasOpenCycle } from '../../src/main/agent/cycle-state';
+import { listMessagesBySession } from '../../src/main/storage/messages/repo';
+import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
+import { insertHumanRequest } from '../../src/main/storage/tasks/human-requests-repo';
+import {
+  __resetDispatchRegistryForTest,
+} from '../../src/main/agent/dispatch-registry';
+import {
+  DISPATCH_EVENT_TYPE,
+  TASK_REPLY_EVENT_TYPE,
+  RECEIPT_READ_EVENT_TYPE,
+} from '../../src/main/agent/dispatch';
+import { RouterService, __resetCycleInjectForTest, __resetIdleEdgeStateForTest, type InternalEvent } from '../../src/main/agent/router-service';
+import { registerLane, clearLaneIfMatch, __clearLaneForTest } from '../../src/main/agent/session-lane';
+import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
+import { __resetCycleStateForTest } from '../../src/main/agent/dispatch-wait';
+import { __resetCycleTimersForTest } from '../../src/main/agent/cycle-lifecycle';
+import { __resetCycleGuardForTest } from '../../src/main/agent/cycle-guard';
+import { updateGlobalSettings } from '../../src/main/settings/crud';
+
+const tmpRoot = path.join(
+  os.tmpdir(),
+  `ap-cycle-idle-edge-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+);
+
+const DEFAULT_TIMEOUT_MIN = 60;
+
+let sess1 = '';
+
+/** mock runner：进程边界结构子集——executeTask 捕获 TaskConfig、steer / 忙碌可控 */
+interface MockRunner {
+  runner: AgentRunner;
+  executeTask: ReturnType<typeof vi.fn>;
+  steer: ReturnType<typeof vi.fn>;
+  setActiveForSession: (busy: boolean) => void;
+}
+
+function mkRunner(opts: { steerResult?: boolean } = {}): MockRunner {
+  const executeTask = vi.fn(async (t: TaskConfig): Promise<{ streamSessionId: string }> => ({
+    streamSessionId: t.streamSessionId,
+  }));
+  const steer = vi.fn((): boolean => opts.steerResult ?? true);
+  let activeForSession = false;
+  const runner = {
+    executeTask,
+    steer,
+    notifyTaskReply: vi.fn(async (): Promise<void> => undefined),
+    abortTasksBySession: vi.fn((): boolean => false),
+    hasActiveForSession: (_sessionId: string): boolean => activeForSession,
+    setActiveForSession: (busy: boolean): void => {
+      activeForSession = busy;
+    },
+  } as unknown as AgentRunner;
+  return {
+    runner,
+    executeTask,
+    steer,
+    setActiveForSession: (busy) => {
+      activeForSession = busy;
+    },
+  };
+}
+
+let pm: MockRunner;
+let sub: MockRunner;
+let svc: RouterService;
+let ensureRunner: ReturnType<typeof vi.fn>;
+const runners = new Map<string, AgentRunner>();
+
+function mkEvent(
+  type: string,
+  content: Record<string, unknown>,
+  roomId: string,
+  sender: string,
+): InternalEvent {
+  return {
+    getType: () => type,
+    getContent: () => content,
+    getSender: () => sender,
+    getRoomId: () => roomId,
+  };
+}
+
+/** PM 派发（真实 routeDispatch：注册链 + 落锚点 + 武装硬超时看门狗） */
+async function dispatchIn(sessionId: string, taskId: string): Promise<void> {
+  await svc.routeEvent(
+    mkEvent(
+      DISPATCH_EVENT_TYPE,
+      {
+        body: `任务 ${taskId}`,
+        task_id: taskId,
+        dispatch_from: 'inst-pm',
+        dispatch_to: 'inst-sub',
+        sub_stream_session_id: `ss-${taskId}`,
+      },
+      sessionId,
+      'agent-inst-pm',
+    ),
+    'owner',
+    null,
+    'inst-sub',
+  );
+}
+
+async function dispatchOne(sessionId: string, taskId = 't-1'): Promise<void> {
+  await dispatchIn(sessionId, taskId);
+}
+
+/** 子 agent 终态回执（真实 routeTaskReply：settle + 落行 + 投递队列） */
+async function settleIn(
+  sessionId: string,
+  taskId: string,
+  status: 'completed' | 'failed' | 'needs_input' = 'completed',
+): Promise<void> {
+  await svc.routeEvent(
+    mkEvent(
+      TASK_REPLY_EVENT_TYPE,
+      {
+        task_id: taskId,
+        status,
+        body:
+          status === 'completed'
+            ? '做完了'
+            : status === 'needs_input'
+              ? JSON.stringify({
+                  adjudication: { title: '二选一', prompt: '请拍板', options: [{ id: 'a', label: 'A' }] },
+                })
+              : '失败了',
+        tool_calls_used: 0,
+        reply_to: 'inst-pm',
+      },
+      sessionId,
+      'agent-inst-sub',
+    ),
+    'owner',
+    null,
+    'inst-pm',
+  );
+}
+
+async function settle(taskId: string): Promise<void> {
+  await settleIn(sess1, taskId);
+}
+
+/** 队长子进程已读确认（Task 4 线协议 content = { task_id, round }） */
+async function receiptRead(taskId: string, round: number): Promise<void> {
+  await svc.routeEvent(
+    mkEvent(RECEIPT_READ_EVENT_TYPE, { task_id: taskId, round }, sess1, 'agent-inst-pm'),
+    'owner',
+    null,
+    'inst-pm',
+  );
+}
+
+/**
+ * submitChain：让该链的任务行落 submitted、周期里没有在途链。
+ * 回执经真实的忙时注入 + 已读确认路径被队长「读过」（task_reply_ACK 同义）——
+ * 不产生叫起，也不留待确认项（提交待验收态进入空闲边沿判定的干净前提）。
+ */
+async function submitChain(sessionId: string, taskId: string): Promise<void> {
+  await dispatchIn(sessionId, taskId);
+  leaderBusyWithStream(`ssi-${taskId}`, sessionId);
+  await settleIn(sessionId, taskId);
+  await receiptRead(taskId, 1);
+  leaderRoundEnded(`ssi-${taskId}`, sessionId);
+}
+
+/** 提交一条链进**新周期**（第一周期已闭合后的再派发走真实锚点翻新） */
+async function submitChainInNewCycle(sessionId: string, taskId: string): Promise<void> {
+  await submitChain(sessionId, taskId);
+}
+
+/** 例外回执落定（needs_input → 例外立即叫起一次） */
+async function settleNeedsInput(sessionId: string, taskId: string): Promise<void> {
+  await dispatchIn(sessionId, taskId);
+  await settleIn(sessionId, taskId, 'needs_input');
+}
+
+/** PM 空闲入口（任务书 idle 助手：onPmIdle 直调） */
+function idle(
+  _pmId: string,
+  opts: { forcedExit?: boolean; finishReason?: 'stop' | 'budget_exhausted' | 'error' | 'interrupted' } = {},
+): void {
+  svc.onPmIdle('inst-pm', opts.forcedExit ?? false, 0, opts.finishReason ?? 'stop');
+}
+
+/** wake 派发是异步落地的（ensureRunner / 占道循环 / executeTask 均 await）——等稳再断言 */
+async function flushWake(): Promise<void> {
+  await vi.advanceTimersByTimeAsync(20);
+}
+
+function wakeCallsFor(sessionId: string): TaskConfig[] {
+  return pm.executeTask.mock.calls
+    .map((c) => c[0] as TaskConfig)
+    .filter((t) => t.turnKind === 'wake' && t.executionSessionId === sessionId);
+}
+
+function wakeCount(): number {
+  return wakeCallsFor(sess1).length;
+}
+
+function lastWake(sessionId: string = sess1): TaskConfig {
+  const calls = wakeCallsFor(sessionId);
+  return calls[calls.length - 1]!;
+}
+
+function heldItemsOf(sessionId: string): Array<{ taskId: string }> {
+  return svc.__receiptDeliveryForTest().heldItems(sessionId);
+}
+
+/** 主 agent 在忙（有活跃回合）：hasActiveForSession=true + 车道条目（注入目标） */
+function leaderBusyWithStream(streamSessionId: string, sessionId: string = sess1): void {
+  pm.setActiveForSession(true);
+  registerLane(sessionId, { taskId: null, streamSessionId, assignmentId: 'inst-pm' });
+}
+
+/** 主 agent 回合真实收尾（agent-runner 收尾同款：清车道条目 + 活跃表归零） */
+function leaderRoundEnded(streamSessionId: string, sessionId: string = sess1): void {
+  pm.setActiveForSession(false);
+  clearLaneIfMatch(sessionId, streamSessionId);
+}
+
+/** leaderTurnStarts：续期回合开启（registerLane 触发 onLaneRegistered 监听方） */
+function leaderTurnStarts(streamSessionId: string, sessionId: string = sess1): void {
+  registerLane(sessionId, { taskId: null, streamSessionId, assignmentId: 'inst-pm' });
+}
+
+/** 会话内该链的系统行（交接行断言源） */
+function latestSystemRowsFor(sessionId: string, taskId: string): Array<{ body: string }> {
+  return listMessagesBySession(sessionId)
+    .filter((m) => m.taskId === taskId && m.sender === 'system')
+    .map((m) => ({ body: m.body }));
+}
+
+/** fireHardTimeout：fake 时钟推进过默认硬超时（走真看门狗——不造状态） */
+async function fireHardTimeout(sessionId: string): Promise<void> {
+  void sessionId;
+  await vi.advanceTimersByTimeAsync(DEFAULT_TIMEOUT_MIN * 60_000 + 1_000);
+}
+
+beforeEach(() => {
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  process.env.AP_USER_DATA_DIR = tmpRoot;
+  runMigrations();
+  const db = getDb();
+  db.prepare(
+    `INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES ('ws', 'T', '/tmp', '@o')`,
+  ).run();
+  for (const inst of ['inst-pm', 'inst-sub']) {
+    db.prepare(
+      `INSERT INTO agent_definitions
+         (id, name, slug, version, runtime, system_prompt, default_tools, default_mcps,
+          default_skills, source, description, icon_emoji, model_provider_id, model_name, task_driven)
+       VALUES (?, ?, ?, '1.0.0', 'declarative', 'p', '[]', '[]', '[]', 'custom', '', '🤖', 'prov-1', 'm', 1)`,
+    ).run(inst, inst, inst);
+    db.prepare(
+      `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
+       VALUES (?, 'ws', ?, ?)`,
+    ).run(inst, inst, `agent-${inst}`);
+  }
+  const s1 = insertSession({ workspaceId: 'ws', title: 'idle-edge' });
+  addSessionMember(s1.id, 'inst-pm', true);
+  addSessionMember(s1.id, 'inst-sub', false);
+  sess1 = s1.id;
+  updateGlobalSettings({ cycleHardTimeoutMin: DEFAULT_TIMEOUT_MIN });
+  __resetDispatchRegistryForTest();
+  __clearLaneForTest();
+  __resetCycleStateForTest();
+  __resetCycleTimersForTest();
+  __resetCycleGuardForTest();
+  __resetCycleInjectForTest();
+  __resetIdleEdgeStateForTest();
+  pm = mkRunner();
+  sub = mkRunner();
+  ensureRunner = vi.fn(async (): Promise<void> => undefined);
+  runners.clear();
+  runners.set('inst-pm', pm.runner);
+  runners.set('inst-sub', sub.runner);
+  svc = new RouterService({ runners, ensureRunner });
+  vi.useFakeTimers();
+});
+
+afterEach(() => {
+  svc.stop();
+  vi.useRealTimers();
+  closeDb();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  delete process.env.AP_USER_DATA_DIR;
+  __resetDispatchRegistryForTest();
+  __clearLaneForTest();
+  __resetCycleStateForTest();
+  __resetCycleTimersForTest();
+  __resetCycleGuardForTest();
+  __resetCycleInjectForTest();
+  __resetIdleEdgeStateForTest();
+});
+
+describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
+  it('正常收工且无未决链：周期自然闭合', async () => {
+    insertCycleAnchor(sess1, []);
+    expect(hasOpenCycle(sess1).open).toBe(true);
+    idle('pm-1', { finishReason: 'stop' });
+    expect(hasOpenCycle(sess1).open).toBe(false);
+  });
+
+  it('仍有在途链：不闭合、不提醒', async () => {
+    await dispatchOne(sess1);
+    idle('pm-1', { finishReason: 'stop' });
+    await flushWake();
+    expect(hasOpenCycle(sess1).open).toBe(true);
+    expect(wakeCount()).toBe(0);
+  });
+
+  it('已提交未验收：第一次收工提醒一次，第二次闭合并落交接行', async () => {
+    await submitChain(sess1, 't-1');
+    idle('pm-1', { finishReason: 'stop' });
+    await flushWake();
+    expect(wakeCount()).toBe(1);
+    expect(lastWake().body).toContain('【以下事项还在等你处理】');
+    expect(lastWake().body).toContain('- t-1：待验收');
+    expect(lastWake().body).toContain(
+      '请处理后再结束；确实需要用户先决定的，说明后结束，系统会把这些事项转给用户。',
+    );
+    expect(hasOpenCycle(sess1).open).toBe(true);
+    idle('pm-1', { finishReason: 'stop' });
+    await flushWake();
+    expect(wakeCount()).toBe(1);
+    expect(hasOpenCycle(sess1).open).toBe(false);
+    expect(latestSystemRowsFor(sess1, 't-1').map((r) => r.body)).toContainEqual(
+      expect.stringContaining('【待验收】子 agent 已提交交付，主 agent 结束时未验收。'),
+    );
+  });
+
+  it('提醒标记按周期计：新周期重新提醒', async () => {
+    await submitChain(sess1, 't-1');
+    idle('pm-1', { finishReason: 'stop' });
+    await flushWake();
+    idle('pm-1', { finishReason: 'stop' });
+    await flushWake();
+    expect(wakeCount()).toBe(1); // 第一周期：提醒一次后闭合
+    await submitChainInNewCycle(sess1, 't-2');
+    idle('pm-1', { finishReason: 'stop' });
+    await flushWake();
+    expect(wakeCount()).toBe(2); // 第二周期重新提醒
+  });
+
+  it('需裁决链在主 agent 表态前阻止闭合', async () => {
+    await settleNeedsInput(sess1, 't-1'); // 例外叫起一次
+    await flushWake();
+    idle('pm-1', { finishReason: 'stop' }); // 提醒
+    await flushWake();
+    idle('pm-1', { finishReason: 'stop' }); // 闭合并交接
+    await flushWake();
+    expect(hasOpenCycle(sess1).open).toBe(false);
+    expect(latestSystemRowsFor(sess1, 't-1').map((r) => r.body)).toContainEqual(
+      expect.stringContaining('【需裁决】子 agent 在等一个裁决，主 agent 结束时未处理'),
+    );
+  });
+
+  it('等用户答复且未登记问题包的链：提醒后闭合并落「等用户答复」交接行', async () => {
+    await dispatchOne(sess1, 't-wu');
+    // 真实载体（waiting_user 未决形态）：子 agent 提交时该链挂未决人工请求 →
+    // 账本投影 completed 走 enterWaitingHuman（任务行 waiting_human），registry
+    // 链已 settle（done）——周期视角「等用户答复，未登记问题包」（队长代问
+    // 的 payloadJson.cycleRef 不在场）
+    const run = getActiveRun('t-wu')!;
+    insertHumanRequest({
+      sessionId: sess1,
+      kind: 'manual_action',
+      title: '需要人工操作',
+      prompt: '在运行面板确认',
+      taskId: 't-wu',
+      runId: run.id,
+    });
+    await settle('t-wu');
+    await flushWake();
+    // 回执叫起回合真实收尾（mock runner 无自动收尾——不清车道会让提醒叫起
+    // 被占道循环 a 步注入到残留流而不派发，D20 语义；flow 文件同款做法）
+    leaderRoundEnded(lastWake().streamSessionId);
+    idle('pm-1', { finishReason: 'stop' }); // 提醒
+    await flushWake();
+    expect(lastWake().body).toContain('- t-wu：等用户答复，未登记问题包');
+    idle('pm-1', { finishReason: 'stop' }); // 闭合并交接
+    await flushWake();
+    expect(hasOpenCycle(sess1).open).toBe(false);
+    expect(latestSystemRowsFor(sess1, 't-wu').map((r) => r.body)).toContainEqual(
+      expect.stringContaining('【需裁决】子 agent 在等用户答复，主 agent 结束时没有登记问题包'),
+    );
+  });
+});
+
+describe('强制收尾不闭合（设计 D16）', () => {
+  it('预算耗尽收尾：不闭合、不提醒、挂起期间不叫起；续期回合开启后恢复', async () => {
+    await submitChain(sess1, 't-1');
+    await dispatchOne(sess1, 't-2');
+    idle('pm-1', { forcedExit: true, finishReason: 'budget_exhausted' });
+    await flushWake();
+    expect(hasOpenCycle(sess1).open).toBe(true);
+    expect(wakeCount()).toBe(0);
+    await settle('t-2');
+    await flushWake();
+    expect(wakeCount()).toBe(0); // 挂起中：回执只进待发集合
+    expect(heldItemsOf(sess1).map((i) => i.taskId)).toEqual(['t-2']);
+    leaderTurnStarts('ss-renew'); // 续期
+    expect(heldItemsOf(sess1)).toEqual([]);
+  });
+
+  it('出错收尾：不闭合，后续回执照常投递', async () => {
+    await submitChain(sess1, 't-1');
+    await dispatchOne(sess1, 't-2');
+    idle('pm-1', { forcedExit: true, finishReason: 'error' });
+    await flushWake();
+    expect(hasOpenCycle(sess1).open).toBe(true);
+    await settle('t-2');
+    await flushWake();
+    expect(wakeCount()).toBe(1);
+  });
+
+  it('强制收尾一律不做闭合判定：唯一链已提交待验收、无在途，forcedExit 仍保持周期开着；正常收尾才提醒', async () => {
+    await submitChain(sess1, 't-1');
+    idle('pm-1', { forcedExit: true, finishReason: 'error' });
+    await flushWake();
+    // 与「在途而不闭合」的分辨：此刻无在途链，不闭合只因强制收尾
+    expect(hasOpenCycle(sess1).open).toBe(true);
+    expect(wakeCount()).toBe(0);
+    idle('pm-1', { finishReason: 'stop' }); // 随后的正常收尾
+    await flushWake();
+    expect(wakeCount()).toBe(1); // 才走提醒
+    expect(lastWake().body).toContain('- t-1：待验收');
+  });
+});
+
+describe('硬超时收尾（设计 D17）', () => {
+  it('硬超时：周期闭合后主 agent 空闲则被叫起收尾', async () => {
+    await dispatchOne(sess1);
+    await fireHardTimeout(sess1);
+    await flushWake();
+    expect(hasOpenCycle(sess1).open).toBe(false);
+    expect(wakeCount()).toBe(1);
+    expect(lastWake().body).toContain('【周期已到时限】周期 #1 已到硬超时');
+    expect(lastWake().turnKind).toBe('wake');
+  });
+
+  it('硬超时：主 agent 在忙则注入，不另起回合', async () => {
+    await dispatchOne(sess1);
+    leaderBusyWithStream('ssi-1');
+    await fireHardTimeout(sess1);
+    await flushWake();
+    expect(wakeCount()).toBe(0);
+    // 忙路径：聚合指令注入照旧（endCycle 既有 c 步）
+    expect(pm.steer).toHaveBeenCalled();
+  });
+
+  it('硬超时判忙按队长自己的在跑流：单条目车道被其他成员覆盖后仍不误叫起', async () => {
+    await dispatchOne(sess1);
+    leaderBusyWithStream('ssi-1');
+    // 另一成员的回合覆盖单条目车道（队长回合仍在跑——hasActiveForSession=true）
+    registerLane(sess1, { taskId: null, streamSessionId: 'ssi-sub', assignmentId: 'inst-sub' });
+    await fireHardTimeout(sess1);
+    await flushWake();
+    expect(wakeCount()).toBe(0);
+  });
+
+  it('硬超时叫起不受投递队列已清影响（先 clear 后叫起——复核只判停止标记）', async () => {
+    await dispatchOne(sess1);
+    // 超时回调的序列：clear → endCycle → 叫起。投递状态在 clear 后不存在，
+    // 叫起仍必须发生（超时收尾不进回执队列——唯一例外投递）
+    svc.__receiptDeliveryForTest().clear(sess1);
+    await fireHardTimeout(sess1);
+    await flushWake();
+    expect(hasOpenCycle(sess1).open).toBe(false);
+    expect(wakeCount()).toBe(1);
+  });
+
+  it('硬超时叫起派发的挂起期间会话被 stopAll → 放弃叫起（停止标记复核）', async () => {
+    await dispatchOne(sess1);
+    let releaseEnsure!: () => void;
+    const ensureGate = new Promise<void>((r) => {
+      releaseEnsure = r;
+    });
+    runners.delete('inst-pm');
+    ensureRunner.mockImplementation(async () => {
+      await ensureGate;
+      runners.set('inst-pm', pm.runner);
+    });
+    const timeoutPromise = fireHardTimeout(sess1);
+    // 超时回调卡在 ensureRunner 的 await 上时 stopAll：打停止标记 + 清队列
+    await vi.advanceTimersByTimeAsync(DEFAULT_TIMEOUT_MIN * 60_000);
+    svc.stopAll(sess1);
+    releaseEnsure();
+    await timeoutPromise;
+    await flushWake();
+    // 前提自证：ensureRunner 确实被调（叫起确实发起过）、周期已闭合
+    expect(ensureRunner).toHaveBeenCalledWith('inst-pm');
+    expect(hasOpenCycle(sess1).open).toBe(false);
+    expect(wakeCount()).toBe(0);
+  });
+});

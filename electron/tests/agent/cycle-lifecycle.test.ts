@@ -238,15 +238,28 @@ function mkLifecycleRunner(opts: { steerResult?: boolean } = {}): {
   const notifyCycleContext = vi.fn();
   const notifyCycleClosed = vi.fn();
   const abortStream = vi.fn();
+  // hasActiveForSession（Task 7 超时收尾的判忙端口）：车道条目登记即视为有
+  // 活跃回合（真实 AgentRunner 面的保守对齐——缺此方法时 RouterService 保守
+  // 判闲，超时收尾会叫起并在占道循环被注入同一流，steer 计数翻倍）
+  const hasActiveForSession = vi.fn((): boolean => true);
   const runner = {
     executeTask,
     notifyTaskReply,
     steer,
+    hasActiveForSession,
     notifyCycleContext,
     notifyCycleClosed,
     abortStream,
   } as unknown as AgentRunner;
-  return { runner, executeTask, steer, notifyCycleContext, notifyCycleClosed, abortStream };
+  return {
+    runner,
+    executeTask,
+    steer,
+    hasActiveForSession,
+    notifyCycleContext,
+    notifyCycleClosed,
+    abortStream,
+  };
 }
 
 function mkEvent(type: string, content: Record<string, unknown>, sender: string): InternalEvent {
@@ -446,9 +459,7 @@ describe('⑤ endCycle(user) 停止语义（P2 Task 2）', () => {
     await seedDispatch(svc, 'T-p2-a', { pmStream: 'ss-lane-stop' });
     await seedDispatch(svc, 'T-p2-b', { pmStream: 'ss-lane-stop' });
     return { svc, pm, sub };
-  }
-
-  it('⑤a 停止：零 registerCycleEscalations 调用（spy）+ 零登记（行为）+ 零 steer + verdicts 全 interrupted + user_ended 卡含「由用户停止」', async () => {
+  }  it('⑤a 停止：零 registerCycleEscalations 调用（spy）+ 零登记（行为）+ 零 steer + verdicts 全 interrupted + user_ended 卡含「由用户停止」', async () => {
     const { svc, pm, sub } = await setupStopCycle();
     expect(cycleTaskIds(sessChatId, 1)).toEqual(['T-p2-a', 'T-p2-b']);
 
@@ -488,6 +499,9 @@ describe('⑤ endCycle(user) 停止语义（P2 Task 2）', () => {
 
   it('⑤b 已验收链保留原结论：停止前 completed 的链 verdict=accepted（已验收是真实终局，不随停止改写）', async () => {
     const { svc, pm } = await setupStopCycle();
+    // 链 A 回执到达时队长回合已收尾（hasActiveForSession=false）——回执走
+    // 攒齐暂存而非忙时注入，endCycle 的「零 steer」断言不被回执注入污染
+    pm.hasActiveForSession.mockReturnValue(false);
     // 链 A 回执 submitted → 验收 completed（真实 lifecycle accept 路径）
     await svc.routeEvent(
       mkEvent(

@@ -58,7 +58,7 @@ import {
   onLaneRegistered,
   LaneBusyError,
 } from './session-lane';
-import { hasOpenCycle, insertCycleAnchor, appendCycleTask, cycleTaskIds } from './cycle-state';
+import { hasOpenCycle, insertCycleAnchor, appendCycleTask, cycleTaskIds, listOpenCycleSessionsForLeader } from './cycle-state';
 import {
   endCycle as runEndCycle,
   armCycleHardTimeout,
@@ -74,14 +74,18 @@ import {
 import {
   listUndecidedCycleChains,
   awaitingLeaderChains,
+  type UndecidedChain,
 } from './cycle-guard';
 import {
   ReceiptDelivery,
   classifyReceipt,
   buildBatchWakeBody,
   buildExceptionWakeBody,
+  buildReminderBody,
+  buildCycleTimeoutBody,
   receiptIdentity,
   type ReceiptItem,
+  type AwaitingItem,
 } from './receipt-delivery';
 import { getSession } from '../storage/sessions/repo';
 import { expandMessageContext } from '../im/context-expander';
@@ -304,6 +308,29 @@ interface PendingCycleInject {
 const pendingCycleInjects = new Map<string, PendingCycleInject[]>();
 /** sessionId → 合批定时器（unref 不阻塞退出；会话删除/实例停机回收） */
 const cycleInjectTimers = new Map<string, NodeJS.Timeout>();
+
+// === 会话停止标记（Task 7 必带项 3，INV-9）===
+// stopAll 给会话打标记；叫起派发的异步链（await ensureRunner）恢复后据此复核，
+// 「await 期间会话被停止」→ 放弃叫起。判「是否被停止」而非「投递状态在不在」：
+// 硬超时收尾先 clear 投递队列再叫起，按状态存在性判会把超时收尾吞掉。
+// 清除时机：新周期开启（maintainCycleAnchor 落新锚点）或用户下次发消息
+// （routeUserChat 主路径派发）——两者都是用户明确让该会话继续工作的信号。
+
+/** 已停止会话的标记集（进程内存态；stopAll 打标，新周期 / 用户发消息清除） */
+const stoppedSessions = new Set<string>();
+
+// === 收尾提醒标记（D22，与守卫拦截计数同一做法——进程内存态）===
+// 键 `${sessionId}#${cycleNo}`：本周期已提醒过一次。周期闭合时清除（应用重启
+// 后会多提醒一次，可接受——设计 §6.6）。
+
+/** 已提醒标记：`sessionId#cycleNo` → true */
+const cycleReminderMarks = new Set<string>();
+
+/** 测试用：清空停止标记与提醒标记（用例隔离） */
+export function __resetIdleEdgeStateForTest(): void {
+  stoppedSessions.clear();
+  cycleReminderMarks.clear();
+}
 
 /** 原子取走该会话的全部待注入条目（清队列 + 清定时器并返回条目） */
 function takePendingCycleInjects(sessionId: string): PendingCycleInject[] {
@@ -532,6 +559,10 @@ export class RouterService {
       await this.dispatchChatTask(runner, input, expandedContext);
       return;
     }
+    // 用户发消息（主路径派发）：该会话的停止标记清除（用户明确让会话继续——
+    // 停止标记复核据此恢复放行；kickoff 分支不清——kickoff 是任务宿主回合，
+    // 不是用户对会话的恢复操作）
+    stoppedSessions.delete(input.sessionId);
     await this.dispatchClaimingLane(runner, input, expandedContext);
   }
 
@@ -728,14 +759,10 @@ export class RouterService {
 
   /**
    * 回执叫起（ReceiptDelivery 的 wake 端口，设计 §6.7）：取该批链的主 agent
-   * （pmAssignmentId——dispatch_from 即队长，链注册时已定型），运行时不在位先
-   * ensureRunner 自动拉起，再走共享占道循环派发叫起回合（turnKind='wake'）。
-   * 不经 routeUserChat——因此不进 8 秒用户注入合批窗口（§6.9）；叫起派发时
-   * 若主 agent 的回合恰好还活着（判定空闲之后才变忙的竞态），占道循环 a 步
-   * 会把它注入当前回合而非另开回合（INV-2）。
+   * （pmAssignmentId——dispatch_from 即队长，链注册时已定型），构造叫起正文后
+   * 经共用叫起入口 wakeLeader 派发（turnKind='wake'）。
    * 正文：batch → buildBatchWakeBody；exception → buildExceptionWakeBody
    * （items 的最后一条为触发例外，其余为暂存条目——与 decideDelivery 的序一致）。
-   * 本方法不捕获 LaneBusyError——占道循环内部已含重试与回落语义（控制方裁定）。
    */
   private async wakeForReceipts(
     items: ReceiptItem[],
@@ -745,43 +772,6 @@ export class RouterService {
     if (!first) return;
     const sessionId = first.sessionId;
     const assignmentId = first.pmAssignmentId;
-    let runner = this.opts.runners.get(assignmentId);
-    if (!runner && this.opts.ensureRunner) {
-      try {
-        await this.opts.ensureRunner(assignmentId);
-        runner = this.opts.runners.get(assignmentId);
-      } catch (err) {
-        // AL-R17：error 留痕（拉不起来 = 回执暂时无法送达；不自动重试，用户
-        // 下次发消息时回合从历史读到回执行）
-        logger.error('回执叫起自动拉起失败（回执行已落库，不重试）', {
-          sessionId,
-          assignmentId,
-          taskIds: items.map((i) => i.taskId),
-          error: err instanceof Error ? err.message : String(err),
-        });
-        return;
-      }
-    }
-    if (!runner) {
-      // AL-R17（第三分支：ensureRunner 成功返回但 runner 仍未注册）：error 留痕
-      // 含会话与任务号、不自动重试——与前两个失败分支同口径
-      logger.error('回执叫起未找到 runner（回执行已落库，不重试）', {
-        sessionId,
-        assignmentId,
-        taskIds: items.map((i) => i.taskId),
-      });
-      return;
-    }
-    // I-3 延伸：await ensureRunner 挂起期间会话可能已被 stopAll 清队列（INV-9
-    // 停止之后不投递）——恢复后复核，已清除则放弃叫起并留痕
-    if (!this.receiptDelivery.hasSessionState(sessionId)) {
-      logger.info('叫起恢复后发现投递队列已被清除（会话已停止），放弃叫起', {
-        sessionId,
-        assignmentId,
-        taskIds: items.map((i) => i.taskId),
-      });
-      return;
-    }
     // 叫起正文的清单面：仍在执行的链 + 等它处理的链（§6.7）。等它处理的清单
     // **排除本批**——本批链 settle 后任务行即 submitted，不排除会在正文里每条
     // 出现两次（I-6）
@@ -803,11 +793,84 @@ export class RouterService {
             awaiting,
             inFlightTaskIds,
           );
-    await this.dispatchClaimingLane(
-      runner,
-      { sessionId, assignmentId, body, turnKind: 'wake' },
-      undefined,
-    );
+    await this.wakeLeader(sessionId, assignmentId, body, {
+      taskIds: items.map((i) => i.taskId),
+    });
+  }
+
+  /**
+   * 按正文叫起队长的共用入口（Task 7 必带项 2）：回执叫起、收尾提醒（D22）、
+   * 硬超时收尾（D17）三处共用。经共享占道循环派发叫起回合（turnKind='wake'）、
+   * 运行时不在位先 ensureRunner 自动拉起，并沿用 Task 5 的三条裁定（AL-R17）：
+   * 不向调用方抛错、error 留痕（含会话与任务号或原因）、不自动重试（运行时
+   * 拉不起来时重试只会循环；用户下次发消息时回合从历史读到落库行）。
+   *
+   * 停止标记复核（必带项 3，INV-9）：await ensureRunner 挂起期间会话可能已被
+   * stopAll 停止——恢复后复核**停止标记**（而非投递状态存在性：硬超时收尾
+   * 先 clear 投递队列再叫起，按状态存在性判会把超时收尾的叫起吞掉）。
+   */
+  private async wakeLeader(
+    sessionId: string,
+    assignmentId: string,
+    body: string,
+    trace: { taskIds?: string[]; reason?: string },
+  ): Promise<void> {
+    let runner = this.opts.runners.get(assignmentId);
+    if (!runner && this.opts.ensureRunner) {
+      try {
+        await this.opts.ensureRunner(assignmentId);
+        runner = this.opts.runners.get(assignmentId);
+      } catch (err) {
+        // AL-R17：error 留痕（拉不起来 = 暂时无法送达；不自动重试，用户
+        // 下次发消息时回合从历史读到落库行）
+        logger.error('叫起自动拉起失败（不重试）', {
+          sessionId,
+          assignmentId,
+          taskIds: trace.taskIds,
+          reason: trace.reason,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return;
+      }
+    }
+    if (!runner) {
+      // AL-R17（第三分支：ensureRunner 成功返回但 runner 仍未注册）：error 留痕
+      // 含会话与任务号或原因、不自动重试——与前两个失败分支同口径
+      logger.error('叫起未找到 runner（不重试）', {
+        sessionId,
+        assignmentId,
+        taskIds: trace.taskIds,
+        reason: trace.reason,
+      });
+      return;
+    }
+    if (stoppedSessions.has(sessionId)) {
+      // await ensureRunner 挂起期间会话已被 stopAll（INV-9 停止之后不投递）
+      logger.info('叫起恢复后发现会话已被停止，放弃叫起', {
+        sessionId,
+        assignmentId,
+        taskIds: trace.taskIds,
+        reason: trace.reason,
+      });
+      return;
+    }
+    try {
+      await this.dispatchClaimingLane(
+        runner,
+        { sessionId, assignmentId, body, turnKind: 'wake' },
+        undefined,
+      );
+    } catch (err) {
+      // AL-R17：派发失败不抛（占道循环内部已含 LaneBusyError 的重试与回落，
+      // 此处兜其余异常——落库行已在，消息不丢）、留痕、不自动重试
+      logger.error('叫起派发失败（不重试）', {
+        sessionId,
+        assignmentId,
+        taskIds: trace.taskIds,
+        reason: trace.reason,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   /**
@@ -1475,7 +1538,12 @@ export class RouterService {
       } else {
         cycleNo = insertCycleAnchor(roomId, [taskId]);
         cycleTaskSnapshot = registeredCycleChainIds(roomId, cycleNo);
-        armCycleHardTimeout(roomId, cycleNo, () => this.endCycle(roomId, 'timeout'));
+        // 新周期开启：该会话的停止标记清除（用户让这条会话继续工作——
+        // 停止标记复核据此恢复放行，见 wakeLeader）
+        stoppedSessions.delete(roomId);
+        armCycleHardTimeout(roomId, cycleNo, () =>
+          this.onCycleHardTimeout(roomId, cycleNo, dispatchFrom),
+        );
       }
       const pmRunner = this.opts.runners.get(dispatchFrom);
       // typeof guard：测试/旧构造的结构子集 runner 无此方法（steer 同法）
@@ -1587,6 +1655,13 @@ export class RouterService {
       pushLaneStatus: (taskId) => this.maybePushLaneStatus(taskId),
     });
     if (out.status === 'closed') {
+      // 闭合之后的清理（Task 7 必带项 5）：投递队列整份清除（未确认的注入
+      // 随之消失——闭合后零叫起，迟到回执只落行）、本周期提醒标记清除
+      //（新周期重新提醒）。processedKeys 等会话状态随 states.delete 一并释放。
+      this.receiptDelivery.clear(sessionId);
+      if (out.cycleNo !== undefined) {
+        cycleReminderMarks.delete(`${sessionId}#${out.cycleNo}`);
+      }
       const entries = takePendingCycleInjects(sessionId);
       if (entries.length > 0) {
         logger.info('周期闭合时仍有待注入用户消息，回落派发新回合', {
@@ -1600,6 +1675,51 @@ export class RouterService {
       }
     }
     return out;
+  }
+
+  /**
+   * 周期硬超时回调（D17 / Task 7 必带项 4，看门狗直火）：到点后周期照旧立即
+   * 闭合——先清投递队列（闭合后不再有回执投递；唯一例外是本方法的超时收尾
+   * 指令，它在闭合之后投递、不进回执队列）→ endCycle('timeout')（既有步骤
+   * 不变：中止在途链、在忙时注入聚合指令、产 timeout 卡）→ 车道上没有主
+   * agent 自己的活跃流时叫起收尾一次（判忙按队长在跑表——getLaneOf + 
+   * hasActiveForSession，不用单条目 getLane：别的成员的回合会覆盖它）。
+   * 在忙时不另起回合（聚合指令注入已在 endCycle 内完成）；各步 fail-soft。
+   */
+  private onCycleHardTimeout(sessionId: string, cycleNo: number, assignmentId: string): void {
+    try {
+      this.receiptDelivery.clear(sessionId);
+    } catch (err) {
+      logger.warn('周期硬超时清投递队列失败（继续闭合）', {
+        sessionId,
+        cycleNo,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    const out = this.endCycle(sessionId, 'timeout');
+    if (out.status !== 'closed') return; // 竞态兜底：周期已被先行闭合 → 无收尾投递
+    // 判忙：主 agent 自己的在跑流（AL-R9 口径——单条目被其他成员覆盖后队长
+    // 仍可寻址）。runner 不在位 / 结构子集无 hasActiveForSession → 保守视为闲
+    //（叫起回落到占道循环的注入步处理竞态——与回执叫起同语义）
+    const runner = this.opts.runners.get(assignmentId);
+    const lane = getLaneOf(sessionId, assignmentId);
+    const busy =
+      runner !== undefined &&
+      lane !== null &&
+      typeof runner.hasActiveForSession === 'function' &&
+      runner.hasActiveForSession(sessionId);
+    if (busy) {
+      logger.info('周期硬超时收尾：主 agent 在忙，聚合指令已注入当前回合（不另起回合）', {
+        sessionId,
+        cycleNo,
+        assignmentId,
+      });
+      return;
+    }
+    logger.info('周期硬超时收尾：叫起主 agent', { sessionId, cycleNo, assignmentId });
+    void this.wakeLeader(sessionId, assignmentId, buildCycleTimeoutBody(cycleNo), {
+      reason: `周期硬超时收尾（周期 #${cycleNo}）`,
+    });
   }
 
   /**
@@ -1631,6 +1751,11 @@ export class RouterService {
     // ⓪ 投递队列清空（Step 5，替代原 ⑥ pendingDeliveries.clear——用户停止
     //    之后产生的回执只落行不再投递，设计 §6.5 / D14「不投递」口径）
     this.receiptDelivery.clear(sessionId);
+    // ⓪b 停止标记（Task 7 必带项 3）：叫起派发的异步链（await ensureRunner）
+    //    恢复后据此复核放弃（判「是否被停止」而非「投递状态在不在」——硬超时
+    //    收尾先 clear 再叫起，按状态存在性判会把超时收尾吞掉）。新周期开启或
+    //    用户下次发消息时清除
+    stoppedSessions.add(sessionId);
     // ① 注入合批队列作废（先清——⑤ 的 endCycle 回流拿空集，停止中入队的
     //    补充消息作废而非回流派发）
     try {
@@ -2069,12 +2194,31 @@ export class RouterService {
     });
   }
   /**
-   * PM 空闲入口（AgentRunner.onIdle → notifyRunnerIdle → 本方法，设计 §6.4
-   * D19）：对该主 agent 名下每个有队列状态的会话调 onLeaderIdle——仍有未确认
-   * 注入的回执按「未投递」回到空闲路径重投（一次叫起全部）。
-   * forcedExit / roundStartedAt / finishReason：Task 7 周期闭合判定消费
-   * （正常收尾才做闭合），补投机器（markPmIdle / persistUndeliveredReceipts）
-   * 已随投递队列退役，参数仅透传日志留痕。
+   * PM 空闲入口（AgentRunner onIdle → notifyRunnerIdle → 本方法，设计 §6.4 D19
+   * / §6.6 闭合 / D16 / D22）。
+   *
+   * 每会话序列（控制方裁定，2026-11-26）：
+   *   1. `receiptDelivery.onLeaderIdle(sessionId)`——仍有未确认注入的回执按
+   *      「未投递」回到空闲路径重投（一次叫起全部）；若因此叫起了回合，
+   *      本会话到此为止（回合开启会清待发集合，闭合判定无意义）
+   *   2. 只要 `forcedExit` 为真：`finishReason === 'budget_exhausted'` 时先
+   *      `suspend(sessionId)`（D16 挂起——挂起期间暂停投递，待发回执保留，
+   *      续期回合从历史读到），随后一律返回（不闭合、不提醒）——不论原因是
+   *      预算耗尽、被中断还是出错。出错收尾不挂起：投护照常，空闲叫起继续
+   *      把主 agent 叫起来（D16 原文）
+   *   3. 正常收尾（forcedExit 为假）才走闭合判定：
+   *      a. `countInFlightCycleChains > 0` → 返回（在途归零的那次叫起会顺带
+   *         处理，§6.6「仍有在途链时不提醒」）
+   *      b. 无未决链（listUndecidedCycleChains 空）→ `endCycle('natural')`
+   *      c. 本周期未提醒过 → 记标记（键 `会话#周期号`，闭合时清除）并叫起
+   *         `buildReminderBody`（D22 提醒一次）
+   *      d. 已提醒过 → 落交接行（§7.5，逐链一行系统行交到用户面前），
+   *         再 `endCycle('natural')`
+   * 遍历域 = 该主 agent 名下有未闭合周期的会话 ∪ 投递队列有状态的会话
+   * （前者覆盖闭合判定，后者覆盖无周期时的队列重投——挂起中的会话含在
+   * activeSessions 里，重投时 onLeaderIdle 自判挂起返回 false）。
+   * forcedExit / roundStartedAt / finishReason 的透传语义自此承载闭合判定；
+   * 补投机器（markPmIdle / persistUndeliveredReceipts）已随投递队列退役。
    */
   onPmIdle(
     assignmentId: string,
@@ -2082,8 +2226,14 @@ export class RouterService {
     roundStartedAt = 0,
     finishReason?: FinishReason,
   ): void {
-    for (const { sessionId, pmAssignmentId } of this.receiptDelivery.activeSessions()) {
-      if (pmAssignmentId !== assignmentId) continue;
+    const sessionIds = new Set<string>([
+      ...listOpenCycleSessionsForLeader(assignmentId),
+      ...this.receiptDelivery.activeSessions()
+        .filter((s) => s.pmAssignmentId === assignmentId)
+        .map((s) => s.sessionId),
+    ]);
+    for (const sessionId of sessionIds) {
+      // 1. 空闲边沿重投未确认回执（D19）；叫起了回合 → 本会话到此为止
       if (this.receiptDelivery.onLeaderIdle(sessionId)) {
         logger.info('空闲边沿重投未确认回执（叫起新回合）', {
           sessionId,
@@ -2091,6 +2241,110 @@ export class RouterService {
           forcedExit,
           roundStartedAt,
           finishReason: finishReason ?? 'stop',
+        });
+        continue;
+      }
+      // 2. 强制收尾：一律不做闭合判定（D16——闭合判定只在正常收尾时做）
+      if (forcedExit) {
+        if (finishReason === 'budget_exhausted') {
+          this.receiptDelivery.suspend(sessionId);
+          logger.info('预算耗尽挂起：周期不闭合、投递暂停（D16）', {
+            sessionId,
+            assignmentId,
+          });
+        }
+        continue;
+      }
+      // 3. 正常收尾的闭合判定（§6.6）
+      this.closeOrRemindOnIdle(sessionId, assignmentId);
+    }
+  }
+
+  /**
+   * 正常收尾的闭合判定（设计 §6.6 / D22，onPmIdle 第 3 步展开）。失败只
+   * warn 不抛——空闲边沿是收尾增强，判定异常不得拖垮收尾链路。
+   */
+  private closeOrRemindOnIdle(sessionId: string, assignmentId: string): void {
+    try {
+      const probe = hasOpenCycle(sessionId);
+      if (!probe.open || probe.cycleNo === undefined) return;
+      const cycleNo = probe.cycleNo;
+      // a. 仍有在途链 → 等 in-flight 归零的那次叫起（§6.6：不提醒）
+      if (countInFlightCycleChains(sessionId) > 0) return;
+      // b. 无未决链 → 自然闭合
+      const undecided = listUndecidedCycleChains(sessionId, cycleNo);
+      if (undecided.length === 0) {
+        this.endCycle(sessionId, 'natural');
+        return;
+      }
+      const reminderKey = `${sessionId}#${cycleNo}`;
+      if (!cycleReminderMarks.has(reminderKey)) {
+        // c. 提醒一次（D22）——清单含 submitted / waiting_leader / waiting_user
+        //    三类（in_flight 态已被 a 步挡住，此处 flatMap 仅满足类型收窄的
+        //    防御性表达）
+        cycleReminderMarks.add(reminderKey);
+        const pending: AwaitingItem[] = undecided.flatMap((c) =>
+          c.state === 'in_flight' ? [] : [{ taskId: c.taskId, state: c.state }],
+        );
+        logger.info('空闲边沿收尾提醒（本周期首次）', {
+          sessionId,
+          cycleNo,
+          assignmentId,
+          pending: pending.length,
+        });
+        void this.wakeLeader(sessionId, assignmentId, buildReminderBody(pending), {
+          reason: `收尾提醒（周期 #${cycleNo}）`,
+        });
+        return;
+      }
+      // d. 已提醒过 → 落交接行（§7.5）再闭合（等裁决的链随闭合被中止——
+      //    endCycle 既有收口；已提交待验收的链不受影响、仍可随时验收）
+      this.writeHandoffRows(sessionId, cycleNo, undecided);
+      this.endCycle(sessionId, 'natural');
+    } catch (err) {
+      logger.warn('空闲边沿闭合判定失败（不阻断收尾链路）', {
+        sessionId,
+        assignmentId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  /**
+   * 收尾交接行（设计 §7.5 逐字文案）：每条仍等主 agent 处理的链在对话流里
+   * 落一行系统行，把这些事项交到用户面前。行形状 = 里程碑系统行（sender=
+   * 'system'、带 taskId、不带流 id 与回执标记——它们不是回执行；历史重建
+   * 把不带流 id 的系统行映射为用户轮，与回执行/人工答复行同形态进入主 agent
+   * 后续回合上下文，恰好呈现一次）。落库失败只 warn 不抛（fail-soft，与
+   * 回执行降级纪律一致）。
+   */
+  private writeHandoffRows(
+    sessionId: string,
+    cycleNo: number,
+    undecided: UndecidedChain[],
+  ): void {
+    for (const c of undecided) {
+      const line =
+        c.state === 'submitted'
+          ? '【待验收】子 agent 已提交交付，主 agent 结束时未验收。你可以让主 agent 验收（accept_task），或在运行面板查看。'
+          : c.state === 'waiting_leader'
+            ? '【需裁决】子 agent 在等一个裁决，主 agent 结束时未处理，该链已随周期结束中止。你可以告诉主 agent 如何决定，或重新派发。'
+            : '【需裁决】子 agent 在等用户答复，主 agent 结束时没有登记问题包，该链已随周期结束中止。你可以告诉主 agent 如何处理，或重新派发。';
+      try {
+        const row = insertMessage({
+          sessionId,
+          sender: 'system',
+          eventType: 'm.room.message',
+          body: line,
+          taskId: c.taskId,
+        });
+        pushSessionMessage(row); // 实时可见（回执行落库同款推送契约）
+      } catch (err) {
+        logger.warn('收尾交接行落库失败（行缺由日志留痕）', {
+          sessionId,
+          cycleNo,
+          taskId: c.taskId,
+          error: err instanceof Error ? err.message : String(err),
         });
       }
     }
