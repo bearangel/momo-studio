@@ -27,6 +27,7 @@ import { listByTask } from '../storage/tasks/human-requests-repo';
 import { logger } from '../logger';
 import { dispatchRegistry } from './dispatch-registry';
 import { cycleTaskIds } from './cycle-state';
+import type { AwaitingItem } from './receipt-delivery';
 
 /** 守卫连续拦截上限（spec §6.3 / §7：3 次拦截仍不过 → 放行为升级闭合） */
 export const GUARD_INTERCEPT_LIMIT = 3;
@@ -144,6 +145,22 @@ export function listUndecidedCycleChains(sessionId: string, cycleNo: number): Un
     }
   }
   return undecided;
+}
+
+// === 投递队列的「等它处理的链」清单（设计 2026-11-26 §6.7） ===
+
+/**
+ * 周期内等待主 agent 处理（非在途）的链——listUndecidedCycleChains 中
+ * `state ∈ { submitted, waiting_leader, waiting_user }` 三类（in_flight 不算，
+ * 它由 countInFlightCycleChains 单独计）。消费方：叫起正文的「待验收 /
+ * 待你裁决」清单行（ReceiptDelivery → buildBatchWakeBody / buildExceptionWakeBody）。
+ */
+export function awaitingLeaderChains(sessionId: string, cycleNo: number): AwaitingItem[] {
+  return listUndecidedCycleChains(sessionId, cycleNo)
+    .filter((c): c is UndecidedChain & { state: 'submitted' | 'waiting_leader' | 'waiting_user' } =>
+      c.state !== 'in_flight',
+    )
+    .map((c) => ({ taskId: c.taskId, state: c.state }));
 }
 
 // === 拦截计数（(sessionId, cycleNo) 键控——周期闭合重置） ===

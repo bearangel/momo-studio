@@ -1,0 +1,380 @@
+// electron/src/main/agent/receipt-delivery.ts
+//
+// 回执投递队列（设计 2026-11-26-autonomous-leader-continuous-reply §6.4 / §6.5 /
+// §6.7 / §6.8）——「结果按用户中途插话的方式回到主 agent」的主进程发送方判定面。
+//
+// 职责分两层：
+//   - 纯函数判定（classifyReceipt / decideDelivery / buildBatchWakeBody /
+//     buildExceptionWakeBody）：无状态、可表格化测试；
+//   - ReceiptDelivery 类：每会话一份队列状态（待发集合 / 已注入未确认表 /
+//     挂起标记 / 已处理键），settle 落定入口按 decideDelivery 执行投递动作。
+//
+// 端口（ReceiptDeliveryPorts）由 RouterService 装配——本模块不 import
+// RouterService / cycle-lifecycle / session-lane（避免环），只定义形状。
+//
+// AL-R16（控制方裁定）：回执的身份是 (taskId, round, status) 三元组——同链同轮
+// 先「需裁决」后「已被用户取消」的两次落定都要投递；已读确认事件仍按
+// (taskId, round) 匹配（Task 4 线协议契约 { task_id, round } 有形状锁不变）。
+//
+// 不变量锚点：INV-1（一条链一轮至多读到一次——去重键即 receiptIdentity）、
+// INV-3（空闲且有在途 → 完成类只暂存）、INV-6（注入以子进程「已读」确认为准，
+// 未确认的在空闲边沿重投）。
+import { logger } from '../logger';
+import type { ReceiptStatus } from './receipt-meta';
+
+/** 回执类别：normal 完成类（攒齐再叫）；exception 例外（立即投递） */
+export type ReceiptKind = 'normal' | 'exception';
+
+/** 投递队列的单条回执（落定即构造——正文与落库行同源，见 RouterService） */
+export interface ReceiptItem {
+  /** 队列去重键：receiptIdentity(taskId, round, status)——AL-R16 三元组身份 */
+  key: string;
+  sessionId: string;
+  pmAssignmentId: string;
+  taskId: string;
+  round: number;
+  status: ReceiptStatus;
+  /** 回执正文（落库行全文——忙时注入需要自包含，§6.8） */
+  body: string;
+  kind: ReceiptKind;
+  /** 子链工具调用数（随注入下发，子进程 drain 据此追扣预算；恒带数值，缺省 0） */
+  toolCallsUsed: number;
+}
+
+/** 叫起时「等它处理的链」条目（§6.7：submitted 待验收 / waiting_leader·waiting_user 待你裁决） */
+export interface AwaitingItem {
+  taskId: string;
+  state: 'submitted' | 'waiting_leader' | 'waiting_user';
+}
+
+/** decideDelivery 的判定输出（类按 kind 执行） */
+export type DeliveryAction =
+  | { kind: 'inject'; item: ReceiptItem }
+  | { kind: 'wake'; items: ReceiptItem[]; variant: 'batch' | 'exception' }
+  | { kind: 'hold' }
+  | { kind: 'drop' };
+
+/**
+ * 回执身份键（AL-R16）：`${taskId}#${round}#${status}`。taskId 不含 `#`
+ * （主进程 SAFE_TASK_ID_RE 保证），解析歧义不存在；队列去重与「已注入未确认」
+ * 表都以此为键——同键同状态重复落定才丢弃。
+ */
+export function receiptIdentity(taskId: string, round: number, status: ReceiptStatus): string {
+  return `${taskId}#${round}#${status}`;
+}
+
+/** 例外判定（§6.5 / D10）：完成是普通；失败 / 需裁决 / 取消与追问轮一律例外 */
+export function classifyReceipt(status: ReceiptStatus, opts: { isFollowupRound: boolean }): ReceiptKind {
+  if (opts.isFollowupRound) return 'exception';
+  return status === 'completed' ? 'normal' : 'exception';
+}
+
+/**
+ * 路由判定表（§6.4 出队判定序，任务书 Step 1 判定表逐条）：
+ *   1. 周期已闭合 → 丢弃（迟到回执只落行）；
+ *   2. 主 agent 在忙 → 注入当前回合（§6.8）；
+ *   3. 例外 → 立即叫起（暂存条目并入，variant='exception'）；
+ *   4. 普通且仍有在途链 → 移入待发集合（攒齐，INV-3）；
+ *   5. 普通且在途归零 → 待发集合连同本项一次叫起（variant='batch'）。
+ */
+export function decideDelivery(input: {
+  cycleOpen: boolean;
+  leaderBusy: boolean;
+  item: ReceiptItem;
+  held: ReceiptItem[];
+  inFlightCount: number;
+}): DeliveryAction {
+  if (!input.cycleOpen) return { kind: 'drop' };
+  if (input.leaderBusy) return { kind: 'inject', item: input.item };
+  if (input.item.kind === 'exception') {
+    return { kind: 'wake', items: [...input.held, input.item], variant: 'exception' };
+  }
+  if (input.inFlightCount > 0) return { kind: 'hold' };
+  return { kind: 'wake', items: [...input.held, input.item], variant: 'batch' };
+}
+
+/** 回执状态 → 叫起条目状态词（§6.7：已完成 / 失败 / 待你裁决 / 已中断） */
+const STATUS_WORD: Record<ReceiptStatus, string> = {
+  completed: '已完成',
+  failed: '失败',
+  needs_input: '待你裁决',
+  cancelled: '已中断',
+};
+
+/** 等它处理的链状态 → 行内标签（§6.7：待验收 / 待你裁决） */
+const AWAITING_WORD: Record<AwaitingItem['state'], string> = {
+  submitted: '待验收',
+  waiting_leader: '待你裁决',
+  waiting_user: '待你裁决',
+};
+
+/** 叫起标题行（§6.7 模板逐字） */
+const WAKE_HEADING = '【子 agent 结果已返回】';
+/** 叫起结尾行（§6.7 模板逐字） */
+const WAKE_TAIL = '完整回执见上方回执行与运行面板。请继续处理。';
+
+/** 单条回执的清单行：`- <taskId>（<状态词>）：<正文首行>`（只列首行，不重复正文） */
+function itemLine(item: ReceiptItem): string {
+  const firstLine = item.body.split('\n', 1)[0] ?? '';
+  return `- ${item.taskId}（${STATUS_WORD[item.status]}）：${firstLine}`;
+}
+
+/** 叫起正文公共拼装：标题 → 条目行 → 仍在执行 → 待处理链 → 结尾（§6.7） */
+function buildWakeBody(
+  items: ReceiptItem[],
+  awaiting: AwaitingItem[],
+  inFlightTaskIds: string[],
+): string {
+  const lines: string[] = [WAKE_HEADING];
+  for (const item of items) lines.push(itemLine(item));
+  if (inFlightTaskIds.length > 0) {
+    lines.push(`仍在执行，结果到了会再通知你：${inFlightTaskIds.join('、')}`);
+  }
+  for (const a of awaiting) lines.push(`- ${a.taskId}：${AWAITING_WORD[a.state]}`);
+  lines.push(WAKE_TAIL);
+  return lines.join('\n');
+}
+
+/** 批次叫起正文（攒齐归零的一次性投递——§6.7 模板） */
+export function buildBatchWakeBody(
+  items: ReceiptItem[],
+  awaiting: AwaitingItem[],
+  inFlightTaskIds: string[],
+): string {
+  return buildWakeBody(items, awaiting, inFlightTaskIds);
+}
+
+/**
+ * 例外叫起正文（失败 / 需裁决 / 追问轮的立即投递）：条目序与 decideDelivery 的
+ * items 序一致（暂存在前、触发的例外在后）——item 为最后一条，held 为其余条目。
+ */
+export function buildExceptionWakeBody(
+  item: ReceiptItem,
+  held: ReceiptItem[],
+  awaiting: AwaitingItem[],
+  inFlightTaskIds: string[],
+): string {
+  return buildWakeBody([...held, item], awaiting, inFlightTaskIds);
+}
+
+/** RouterService 装配的端口面（本模块只依赖形状，不 import 实现） */
+export interface ReceiptDeliveryPorts {
+  /** 该会话是否有未闭合周期（hasOpenCycle 同口径） */
+  isCycleOpen(sessionId: string): boolean;
+  /** 该会话周期内的在途链数（in_flight 且 outcome !== 'needs_input'） */
+  inFlightCount(sessionId: string): number;
+  /** 主 agent 是否有活跃回合（runner.hasActiveForSession 同口径） */
+  isLeaderBusy(sessionId: string, pmAssignmentId: string): boolean;
+  /** 忙时注入当前回合；steer 发出即 true，送达以 onReceiptRead 为准（D19） */
+  inject(item: ReceiptItem): boolean;
+  /** 空闲叫起新回合（batch=攒齐批次 / exception=例外） */
+  wake(items: ReceiptItem[], variant: 'batch' | 'exception'): void;
+}
+
+/** 每会话队列状态（ReceiptDelivery 内部——按会话分份） */
+interface SessionQueueState {
+  /** 待发集合：攒齐期间暂存的完成类回执（§6.4） */
+  held: ReceiptItem[];
+  /** 已注入未确认的回执（key=receiptIdentity）——D19 空闲边沿重投的依据 */
+  awaitingConfirm: Map<string, ReceiptItem>;
+  /** 已处理键（receiptIdentity 全集）——同键重复落定的查重依据（INV-1） */
+  processedKeys: Set<string>;
+  /** 挂起（预算耗尽等——D16 挂起期间暂停投递，待发保留） */
+  suspended: boolean;
+  /** 本会话链的主 agent（首个落定条目的 pmAssignmentId——onPmIdle 过滤用） */
+  pmAssignmentId: string;
+}
+
+/**
+ * 每会话回执投递队列。落定入口 settle 的执行序：
+ *   查重（同 receiptIdentity 已处理 → 丢弃记日志）→ 挂起中直进待发集合 →
+ *   否则 decideDelivery 执行（inject 失败回落空闲路径 §6.8）。
+ */
+export class ReceiptDelivery {
+  private readonly states = new Map<string, SessionQueueState>();
+
+  constructor(private readonly ports: ReceiptDeliveryPorts) {}
+
+  /** 取（或惰性建）该会话的队列状态；已有状态时 pmAssignmentId 以先到者为准 */
+  private stateOf(sessionId: string, pmAssignmentId: string): SessionQueueState {
+    let st = this.states.get(sessionId);
+    if (!st) {
+      st = {
+        held: [],
+        awaitingConfirm: new Map(),
+        processedKeys: new Set(),
+        suspended: false,
+        pmAssignmentId,
+      };
+      this.states.set(sessionId, st);
+    } else if (st.pmAssignmentId === '' && pmAssignmentId !== '') {
+      // suspend 先于首条落定建状态的补位：真实归属以首个落定条目为准
+      st.pmAssignmentId = pmAssignmentId;
+    }
+    return st;
+  }
+
+  /**
+   * 落定入口（链落定 → 落回执行 → 本方法）：判重、判挂起、执行投递动作。
+   * 同键（taskId+round+status）重复落定丢弃并记日志——INV-1 的队列侧守卫。
+   */
+  settle(item: ReceiptItem): void {
+    const st = this.stateOf(item.sessionId, item.pmAssignmentId);
+    if (st.processedKeys.has(item.key)) {
+      logger.info('回执重复落定，按已处理丢弃', {
+        sessionId: item.sessionId,
+        taskId: item.taskId,
+        round: item.round,
+        status: item.status,
+      });
+      return;
+    }
+    st.processedKeys.add(item.key);
+    // 挂起期间暂停投递（D16）：不叫起不注入，待发回执保留（续期后的回合从历史读到）
+    if (st.suspended) {
+      st.held.push(item);
+      logger.info('主 agent 挂起中，回执进待发集合暂存', {
+        sessionId: item.sessionId,
+        taskId: item.taskId,
+        held: st.held.length,
+      });
+      return;
+    }
+    const action = decideDelivery({
+      cycleOpen: this.ports.isCycleOpen(item.sessionId),
+      leaderBusy: this.ports.isLeaderBusy(item.sessionId, item.pmAssignmentId),
+      item,
+      held: st.held,
+      inFlightCount: this.ports.inFlightCount(item.sessionId),
+    });
+    this.execute(item.sessionId, st, action, item);
+  }
+
+  /** 执行判定输出（settle 与注入失败回落的共用出口；item = 本条落定的回执） */
+  private execute(sessionId: string, st: SessionQueueState, action: DeliveryAction, item: ReceiptItem): void {
+    switch (action.kind) {
+      case 'drop':
+        // 迟到回执只落行不投递（§6.4 出队第 1 步）
+        logger.info('回执迟到（周期已闭合），只落行不投递', { sessionId, taskId: item.taskId });
+        break;
+      case 'hold':
+        st.held.push(item);
+        logger.info('回执暂存（攒齐：主 agent 空闲且周期内仍有在途链）', {
+          sessionId,
+          taskId: item.taskId,
+          held: st.held.length,
+          inFlight: this.ports.inFlightCount(sessionId),
+        });
+        break;
+      case 'inject':
+        if (this.ports.inject(action.item)) {
+          st.awaitingConfirm.set(action.item.key, action.item);
+          logger.info('回执已注入主 agent 当前回合（待已读确认）', {
+            sessionId,
+            taskId: action.item.taskId,
+          });
+        } else {
+          // steer 失败（流恰好结束）→ 回落空闲路径（§6.8）：按不忙重判一次
+          logger.info('注入通道不可用，回落空闲路径', { sessionId, taskId: action.item.taskId });
+          const fallback = decideDelivery({
+            cycleOpen: this.ports.isCycleOpen(sessionId),
+            leaderBusy: false,
+            item: action.item,
+            held: st.held,
+            inFlightCount: this.ports.inFlightCount(sessionId),
+          });
+          this.execute(sessionId, st, fallback, item);
+        }
+        break;
+      case 'wake':
+        st.held = []; // 暂存条目已并入叫起批次
+        this.ports.wake(action.items, action.variant);
+        logger.info('回执叫起主 agent 新回合', {
+          sessionId,
+          variant: action.variant,
+          count: action.items.length,
+        });
+        break;
+    }
+  }
+
+  /**
+   * 已读确认（D19）：key 为 receiptKey(taskId, round) 形状（Task 4 线协议
+   * content = { task_id, round } 不变）——该链该轮的**全部**未确认项（不论状态，
+   * AL-R16）标记为已确认并记入已处理键。
+   */
+  onReceiptRead(key: string): void {
+    for (const st of this.states.values()) {
+      for (const [itemKey, item] of st.awaitingConfirm) {
+        if (`${item.taskId}#${item.round}` === key) {
+          st.awaitingConfirm.delete(itemKey);
+          st.processedKeys.add(itemKey);
+        }
+      }
+    }
+  }
+
+  /**
+   * 主 agent 开启新回合（任意入口：用户消息 / 人工答复 / 叫起——车道登记通知）：
+   * 待发回执已在它的历史里（行已落库、cycleCtx.receipts 原子重放），清空待发
+   * 集合并解除挂起；已注入未确认的项一并清——它们同样已进本回合历史（重放
+   * 承担呈现），保留会在「重放不回已读 → 空闲重投 → 又重放」间成环。
+   */
+  onLeaderTurnStarted(sessionId: string): void {
+    const st = this.states.get(sessionId);
+    if (!st) return;
+    const heldCount = st.held.length;
+    const pendingCount = st.awaitingConfirm.size;
+    st.held = [];
+    st.awaitingConfirm.clear();
+    st.suspended = false;
+    if (heldCount > 0 || pendingCount > 0) {
+      logger.info('主 agent 开启新回合，队列暂存与未确认项清空（回执行已进本回合历史）', {
+        sessionId,
+        held: heldCount,
+        pendingConfirm: pendingCount,
+      });
+    }
+  }
+
+  /**
+   * 空闲边沿（主 agent 回合结束，D19）：仍有未确认的注入 → 按未投递回到空闲
+   * 路径重投（一次叫起全部），返回是否因此叫起了回合；无未确认项返回 false。
+   */
+  onLeaderIdle(sessionId: string): boolean {
+    const st = this.states.get(sessionId);
+    if (!st) return false;
+    if (st.suspended) return false; // 挂起期间暂停投递（D16）
+    if (st.awaitingConfirm.size === 0) return false;
+    const items = [...st.awaitingConfirm.values()];
+    st.awaitingConfirm.clear();
+    this.ports.wake(items, 'batch');
+    logger.info('空闲边沿重投未确认回执', { sessionId, count: items.length });
+    return true;
+  }
+
+  /** 挂起（预算耗尽——D16：挂起期间暂停投递，待发回执保留） */
+  suspend(sessionId: string): void {
+    // pmAssignmentId 以空串占位——首个落定条目经 stateOf 的补位分支回填
+    const st = this.stateOf(sessionId, '');
+    st.suspended = true;
+  }
+
+  /** 清空该会话的全部队列状态（stopAll 急停 / 会话删除） */
+  clear(sessionId: string): void {
+    this.states.delete(sessionId);
+  }
+
+  /** 读待发集合（流程测试读队列状态） */
+  heldItems(sessionId: string): ReceiptItem[] {
+    return [...(this.states.get(sessionId)?.held ?? [])];
+  }
+
+  /** 有队列状态的会话清单（onPmIdle 遍历的输入——挂起中的会话含在内，重投时再判） */
+  activeSessions(): Array<{ sessionId: string; pmAssignmentId: string }> {
+    return [...this.states.entries()].map(([sessionId, st]) => ({
+      sessionId,
+      pmAssignmentId: st.pmAssignmentId,
+    }));
+  }
+}

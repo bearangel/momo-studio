@@ -327,6 +327,27 @@ export function registeredCycleChainIds(sessionId: string, cycleNo: number): str
 }
 
 /**
+ * 周期内**在途**链清单（设计 2026-11-26 §6.5 口径）：registeredCycleChainIds
+ * 中 `status === 'in_flight'` 且 `outcome !== 'needs_input'` 的链。等待裁决的
+ * 链不算在途——它等的是主 agent（例外叫起的触发面，不算攒齐障碍）。
+ * 消费方：投递队列的攒齐判定（countInFlightCycleChains）与叫起正文的
+ * 「仍在执行」清单（RouterService.wake）。
+ */
+export function inFlightCycleChainIds(sessionId: string): string[] {
+  const probe = hasOpenCycle(sessionId);
+  if (!probe.open || probe.cycleNo === undefined) return [];
+  return registeredCycleChainIds(sessionId, probe.cycleNo).filter((taskId) => {
+    const chain = dispatchRegistry.get(taskId);
+    return chain !== undefined && chain.status === 'in_flight' && chain.outcome !== 'needs_input';
+  });
+}
+
+/** 周期内仍在执行的链数（投递队列攒齐判定的在途计数——§6.4 出队第 4 步） */
+export function countInFlightCycleChains(sessionId: string): number {
+  return inFlightCycleChainIds(sessionId).length;
+}
+
+/**
  * 构造新回合的周期语境（§6.7 周期同步下发）：会话无未闭合周期 → undefined
  * （TaskConfig 不带 cycleCtx，旧形态零变化）。有未闭合周期 →
  * { cycleNo, taskIds, receipts }：
