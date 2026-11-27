@@ -366,12 +366,15 @@ describe('用户停止回执（stop-truthful receipts）', () => {
   });
 
   it('B3 逐链隔离：一条链投递抛错 → 其余链仍落定、仍投递，warn 留痕（不静默吞）', () => {
-    // 两条在途链同一 sub agent。链 A 的投递（忙时注入）抛错——真实边界：mock
-    // runner 的 steer（mock 仅 runner，进程边界；ReceiptDelivery.execute 的
-    // inject 分支对端口异常无防护，异常原样逃到 settleChainsOnAgentStop 循环）。
-    // 修复前：异常中断循环——链 B 完全不落定（registry 停在 in_flight、无回
-    // 执行），之后被 sweepDead 判死误报超时（W4 同族）；修复后：链 A 记 warn
-    // 继续，链 B 照常落定 + 投递
+    // 两条在途链同一 sub agent。链 A 的收口抛错——真实边界：mock runner 的
+    // hasActiveForSession（isLeaderBusy 端口在投递队列的判定入参求值时调用，
+    // 在 ReceiptDelivery 的端口防护之外、异常原样逃到 settleChainsOnAgentStop
+    // 循环）。13-B1 起抛点是 steer（mock 注入通道炸）——13-D1b 的 B13 之后
+    // steer 抛错被投递队列按「未注入」处理回落（批次不丢），不再传播到逐链
+    // 隔离层，抛点换到仍会传播的 isLeaderBusy 端口（B12 用例同款），用例
+    // 意图与断言强度不变。修复前：异常中断循环——链 B 完全不落定（registry
+    // 停在 in_flight、无回执行），之后被 sweepDead 判死误报超时（W4 同族）；
+    // 修复后：链 A 记 warn 继续，链 B 照常落定 + 投递
     seedAuditRows('T-iso-a', 1);
     seedJournalRows('T-iso-a', 1);
     seedAuditRows('T-iso-b', 1);
@@ -397,16 +400,16 @@ describe('用户停止回执（stop-truthful receipts）', () => {
     const executeTask = vi.fn(async (t: { streamSessionId: string }) => ({
       streamSessionId: t.streamSessionId,
     }));
-    const steer = vi.fn<(ssi: string, body: string) => boolean>()
+    const steer = vi.fn<(ssi: string, body: string) => boolean>().mockReturnValue(true);
+    const hasActiveForSession = vi.fn((): boolean => true)
       .mockImplementationOnce(() => {
-        throw new Error('注入通道炸了');
-      })
-      .mockReturnValue(true);
+        throw new Error('忙态探测炸了'); // 仅链 A 的判定抛错——链 B 照常判忙
+      });
     const runner = {
       executeTask,
       steer,
       notifyTaskReply: vi.fn(async (): Promise<void> => undefined),
-      hasActiveForSession: (): boolean => true, // 队长在忙 → 投递走忙时注入
+      hasActiveForSession, // 队长在忙 → 投递走忙时注入
       get busy(): boolean {
         return true;
       },
@@ -418,7 +421,7 @@ describe('用户停止回执（stop-truthful receipts）', () => {
 
     svc.settleChainsOnAgentStop('inst-sub', { by: 'user', cause: '用户停止' });
 
-    // 链 A：落定完成、回执行已落（抛错发生在落库之后的投递环节——行已落、
+    // 链 A：落定完成、回执行已落（抛错发生在落库之后的投递判定环节——行已落、
     // 只是没投递，修复环 Minor 5 补行数断言钉住）；warn 带上下文（taskId /
     // instanceId / trigger / cause / 错误）留痕——不是静默吞
     expect(dispatchRegistry.get('T-iso-a')?.status).toBe('done');
@@ -433,17 +436,17 @@ describe('用户停止回执（stop-truthful receipts）', () => {
         instanceId: 'inst-sub',
         trigger: 'user',
         cause: '用户停止', // 修复环 Minor 6：warn 与成功日志同带 cause
-        error: '注入通道炸了', // 修复环 Minor 5：error 字段非空（精确到注入的错）
+        error: '忙态探测炸了', // 修复环 Minor 5：error 字段非空（精确到注入的错）
       }),
     );
     // 链 B：仍被落定、仍投递（修复前循环在链 A 中断——链 B 停在 in_flight、
-    // 无回执行、steer 只被调用 1 次）
+    // 无回执行、steer 从未被调用）
     expect(dispatchRegistry.get('T-iso-b')?.status).toBe('done');
     const rowsB = listMessagesBySession(sessChatId).filter(
       (r) => r.taskId === 'T-iso-b' && r.body.includes('【dispatch 回执自动送达】'),
     );
     expect(rowsB).toHaveLength(1);
-    expect(steer).toHaveBeenCalledTimes(2); // 链 B 的注入真实发生
+    expect(steer).toHaveBeenCalledTimes(1); // 链 B 的注入真实发生（链 A 在判定处已抛，steer 未被触达）
     expect(executeTask).not.toHaveBeenCalled(); // 注入成功不叫起
   });
 });

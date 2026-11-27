@@ -325,8 +325,24 @@ export class ReceiptDelivery {
           inFlight: this.ports.inFlightCount(sessionId),
         });
         break;
-      case 'inject':
-        if (this.ports.inject(action.item)) {
+      case 'inject': {
+        // B13（13-D1b）：注入端口抛错按「未注入」处理（带上下文 warn）——与
+        // 返回 false 同走回落路径（§6.8「steer 调用失败 → 回落空闲路径」，
+        // 抛错是调用失败的一种）。否则异常一路向上传播，而键已在 processedKeys
+        // ——既不在待确认、也不在暂存，该回执永远不会重投（主 agent 永远
+        // 收不到）。绿灯路径逐字不变：端口正常返回 true / false 的行为与
+        // 改前完全相同。
+        let injected = false;
+        try {
+          injected = this.ports.inject(action.item);
+        } catch (err) {
+          logger.warn('注入端口抛错，按未注入处理、回落空闲路径', {
+            sessionId,
+            taskId: action.item.taskId,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
+        if (injected) {
           st.awaitingConfirm.set(action.item.key, action.item);
           logger.info('回执已注入主 agent 当前回合（待已读确认）', {
             sessionId,
@@ -345,6 +361,7 @@ export class ReceiptDelivery {
           this.execute(sessionId, st, fallback, item);
         }
         break;
+      }
       case 'wake':
         st.held = []; // 暂存条目已并入叫起批次
         this.ports.wake(action.items, action.variant);

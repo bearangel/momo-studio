@@ -664,6 +664,43 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
     expect(heldItemsOf(sess1)).toEqual([]);
   });
 
+  it('B13：忙时注入端口抛错（steer 抛错）→ 按未注入处理、回落空闲路径，批次不丢', async () => {
+    // B13（13-D1b）：此前只有注入端口**返回 false** 才回落（I-4）；**抛错**
+    // 则一路向上传播，且该回执的键已进 processedKeys——既不在待确认、也不在
+    // 暂存，永远不会重投（链已 done、回执行已落、主 agent 永远不知道结果）。
+    // 设计 §6.8：「steer 调用失败（流恰好结束）→ 回落到空闲路径（§6.4 第 4
+    // 步）」——抛错是调用失败的一种。抛点在真实边界（runner.steer 本身抛错），
+    // 投递队列与 RouterService 全链真实；回落叫起的占道循环 a 步对同一死车道
+    // 再试（D20），此后通道已关返回 false 走 b/d 步派发。
+    const warnSpy = vi.spyOn(logger, 'warn');
+    const throwPm = mkRunner();
+    runners.set('inst-pm', throwPm.runner);
+    throwPm.steer.mockImplementationOnce(() => {
+      throw new Error('steer 通道异常（桩）');
+    });
+    throwPm.steer.mockReturnValue(false);
+    throwPm.setActiveForSession(true, sess1);
+    await dispatchOne();
+    registerLane(sess1, { taskId: null, streamSessionId: 'ssi-throw', assignmentId: 'inst-pm' });
+    // 锁本体 1：settle 不抛（修复前异常一路向上传播，此行直接炸）
+    await settleIn(sess1, 't-1');
+    // 抛错按未注入处理：带上下文 warn 留痕（不静默吞）
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('注入'),
+      expect.objectContaining({ sessionId: sess1, taskId: 't-1', error: expect.stringContaining('steer 通道异常') }),
+    );
+    // 锁本体 2：批次不丢——回落空闲路径叫起，主 agent 最终收到该回执
+    await vi.waitFor(() => {
+      const wakes = throwPm.executeTask.mock.calls
+        .map((c) => c[0] as TaskConfig)
+        .filter((t) => t.turnKind === 'wake');
+      expect(wakes).toHaveLength(1);
+      expect(wakes[0]!.body).toContain('- t-1（已完成）：');
+    });
+    expect(heldItemsOf(sess1)).toEqual([]);
+    warnSpy.mockRestore();
+  });
+
   it('AL-R17：叫起时 ensureRunner 拉起失败 → 不抛、error 留痕含任务号、零派发不重试', async () => {
     runners.delete('inst-pm'); // 只删队长——dispatchOne 仍需 inst-sub 在位
     ensureRunner.mockRejectedValue(new Error('供应商 API key 丢失'));
