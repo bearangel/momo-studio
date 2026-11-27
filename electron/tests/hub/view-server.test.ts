@@ -54,6 +54,7 @@ beforeEach(() => {
   process.env.AP_USER_DATA_DIR = tmpRoot;
   setKeychainImpl(memKeychain);
   runMigrations();
+  nextEventSeq = 0; // F57：序号按用例复位（每用例全新库，同消息内必不重复）
 });
 afterEach(() => {
   for (const s of liveServers.splice(0)) s.destroy();
@@ -83,12 +84,20 @@ function insertMessage(sessionId: string, sender: string): string {
   return id;
 }
 
+// F57：每用例复位的确定性事件序号。此前 `Math.floor(Math.random() * 1e6)` 在
+// (message_id, seq) 唯一约束下有生日碰撞——「批上限 200」用例同消息插 205 条，
+// 约 2% 概率 UNIQUE constraint failed（全量偶发失败）。view 层全部按 rowid
+// 排序/过滤/投影（本文件所有断言消费的都是 insertEvent 的返回值 = rowid），
+// seq 列的值不参与任何断言，换单调序号零影响
+let nextEventSeq = 0;
+
 function insertEvent(messageId: string, eventType: string, payload: Record<string, unknown>): number {
+  nextEventSeq += 1;
   const info = getDb()
     .prepare(
       'INSERT INTO message_events (id, message_id, seq, event_type, payload_json, created_at) VALUES (?, ?, ?, ?, ?, ?)',
     )
-    .run(`evt-${randomUUID().slice(0, 8)}`, messageId, Math.floor(Math.random() * 1e6), eventType, JSON.stringify(payload), Date.now());
+    .run(`evt-${randomUUID().slice(0, 8)}`, messageId, nextEventSeq, eventType, JSON.stringify(payload), Date.now());
   return Number(info.lastInsertRowid);
 }
 

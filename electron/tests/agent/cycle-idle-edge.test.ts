@@ -479,7 +479,7 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
     expect(__idleEdgeStateForTest().reminders).toEqual([]);
   });
 
-  it('B5：RouterService.stop() 归零停止标记与提醒标记（服务生命周期结束，进程态不跨实例泄漏）', async () => {
+  it('B5：RouterService.stop() 归零停止标记与提醒标记（服务级停止退出时归零模块态——同进程重建不继承旧态）', async () => {
     // B5 核实结论（2026-11-28）：router-service.ts 的 clear 语句在
     // __resetIdleEdgeStateForTest（模块级测试隔离函数）里，不在任何 stop 里。
     // 语义区分：stopAll（会话急停）对 stoppedSessions 的正确动作是**打标**
@@ -498,12 +498,42 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
     // stop() 时刻容器若为空，「摘掉 stoppedSessions.clear()」的变异照样全绿
     //（半边空转）——stop() 之前让一个标记**确实在场**：急停 sess2 再自证
     svc.stopAll(sess2);
-    expect(__idleEdgeStateForTest().stopped).toEqual([sess2]); // 前置自证：标记在场
+    // 前置自证：标记在场。本自证兼锁 maintainCycleAnchor 新周期开启的运行期
+    // 清除点（router-service.ts「新周期开启：该会话的停止标记清除」）——上方
+    // submitChain 开新周期已走过它（sess1 标记被清才使容器恰为 [sess2]），
+    // 摘掉该清除点此处变 [sess1, sess2] 红（L38 的「新周期清除点」变异证据）
+    expect(__idleEdgeStateForTest().stopped).toEqual([sess2]);
     svc.stop(); // 服务级停止：实例生命周期结束
-    // 锁本体：两容器归零——变异「只摘 stoppedSessions.clear()」红在上一断言、
-    // 「只摘 cycleReminderMarks.clear()」红在下一断言（各自独立，已在副本验证）
+    // 锁本体：两容器归零——变异「只摘 stoppedSessions.clear()」红在紧随其后
+    // 的 stopped 断言、「只摘 cycleReminderMarks.clear()」红在再下一条
+    // reminders 断言（红点是下方两条锁断言自身；各自独立，已在副本验证）
     expect(__idleEdgeStateForTest().stopped).toEqual([]);
     expect(__idleEdgeStateForTest().reminders).toEqual([]);
+  });
+
+  it('L38：用户发消息清除停止标记（routeUserChat 主路径的运行期清除点）——此后叫起不再被复核放弃', async () => {
+    // L38（Task 13）：routeUserChat 主路径派发前的 stoppedSessions.delete 没有
+    // 专锁（摘掉它 electron 全量零红）。锁两点：
+    //  ① 标记确实消失（锁本体——变异「摘掉主路径的 delete」红在这条断言；
+    //     断言时序在 settleNeedsInput 的锚点翻新**之前**，不受 :1552 兜底干扰：
+    //     stopAll 已把周期闭合，此后的清除只可能来自主路径本身）；
+    //  ② 清除之后的叫起放行（变异「复核放弃不查标记、恒放弃」红在 wake 计数
+    //     ——锁的是 wakeLeader 复核点在标记消失后放行的行为本身）。
+    // stopAll 会闭合周期（⑤ 步 user 闭合），routeUserChat 走主路径；
+    // settleNeedsInput 为 t-b 落新锚点（maintainCycleAnchor 的 :1552 清除点
+    // 幂等再清一次——锁①已在它之前红过变异）。
+    await submitChain(sess1, 't-a'); // 周期 open、t-a submitted、车道已收尾
+    svc.stopAll(sess1); // 会话急停：打停止标记（INV-9）+ 闭合周期 + 取消链
+    expect(__idleEdgeStateForTest().stopped).toContain(sess1); // 前置自证：标记在场
+    await svc.routeUserChat({ sessionId: sess1, assignmentId: 'inst-pm', body: '继续' });
+    // 锁本体①：用户发消息清除停止标记
+    expect(__idleEdgeStateForTest().stopped).not.toContain(sess1);
+    idle(sess1); // 用户回合真实收尾（清车道 + 活跃归零）——否则叫起被 D20 注入该回合而非另开
+    await settleNeedsInput(sess1, 't-b'); // 新周期锚点 + needs_input 例外回执 → 立即叫起
+    await flushWake();
+    // 锁本体②：此后的叫起不被复核放弃拦下
+    expect(wakeCount()).toBe(1);
+    expect(lastWake().body).toContain('- t-b（待你裁决）：');
   });
 
   it('需裁决链在主 agent 表态前阻止闭合', async () => {

@@ -480,6 +480,8 @@ describe('①②③ endCycle / 幂等 / 硬超时（RouterService 级）', () =>
     // 仍 open、没有汇总卡、看门狗表已清。有意识的决定（控制方裁定）：**不在**
     // catch 里补一次闭合或重挂看门狗——主 agent 已被收尾叫起通知一次，周期
     // 由下一个空闲边沿（idle 判定的 closeOrRemindOnIdle / 用户急停）收口
+    // （对照：正常闭合路径落的最终汇总卡变体是 `normal` 而不是 `timeout`——
+    // 本用例断言的是「没有汇总卡」这一事实，与变体取值无关）
     expect(hasOpenCycle(sessChatId).open).toBe(true);
     expect(getCycleSummary(sessChatId, 1)).toBeNull();
     expect(__cycleHardTimersForTest()).toEqual([]);

@@ -26,7 +26,9 @@
 //     追扣后余量恰好耗到 0，「多扣」红在第 4 轮请求长度断言、「少扣」红在其
 //     finishReason 断言；L35——发生过非零追扣而余量为正的回合收尾必为 stop，
 //     误报 budget_exhausted 红在该断言；L37——追扣后余量为正的下一轮请求
-//     仍带 tools 实参，「追扣后即便余量 > 0 也不传 tools」红在该断言）
+//     仍带 tools 且内容断言锁到 wait_chains 在场（13-D1b 起，L39 加固为与
+//     第 1 轮逐字相等的完整工具面），「追扣后即便余量 > 0 也不传 tools」与
+//     「追扣后只保留 wait_chains」两种变异红在该断言）
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 repo；runChatLoop /
 // executeDispatch（派出即返回）/ handleTaskReply 全走真实实现；mock 只落
@@ -1046,14 +1048,15 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     expect(chatStreamMessages()).toHaveLength(4);
     const round4 = chatStreamMessages()[3]!;
     expect(round4).toContainEqual(expect.objectContaining({ role: 'tool', toolCallId: 'cT2' }));
-    // 锁本体：余量 1 > 0 → 第 4 轮请求带 tools，且是**可用工具面**（含编排
-    // 工具——夹具 leader 的工具面只有 dispatch_followup / wait_chains，取
-    // wait_chains 做内容断言）。修复环 Minor 2：toBeDefined() 太弱——变异
+    // 锁本体：余量 1 > 0 → 第 4 轮请求带 tools，且是**完整工具面**（L39，
+    // 13-D1b：与第 1 轮请求的 tools 实参逐字相等——既有 arrayContaining 只
+    // 锁到 wait_chains 在场，「追扣后只保留 wait_chains（丢 dispatch_followup
+    // 等其余工具）」的变异照绿；逐字相等下该变异红）。复核探针确认第 4 轮与
+    // 第 1 轮的 tools 逐字相同（同一 builtin 工具面构造，两轮间无工具面变更）。
+    // 修复环 Minor 2 历史注：toBeDefined() 太弱——变异
     // 「追扣后传空数组 []」照绿（同样调不了工具）；内容断言下「不传 tools」
     // 与「传空数组」两种变异都红，报错也直接落在 tools 实参上
-    expect(chatStreamToolsArgs()[3]).toEqual(
-      expect.arrayContaining([expect.objectContaining({ name: 'wait_chains' })]),
-    );
+    expect(chatStreamToolsArgs()[3]).toEqual(chatStreamToolsArgs()[0]);
     // 余量未耗尽 → 正常收尾 stop（顺带锁；变异下此断言不红——上面的 tools
     // 内容断言才是分辨点）
     expect(endChunks().at(-1)!.finishReason).toBe('stop');
