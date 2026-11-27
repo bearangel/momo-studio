@@ -389,10 +389,11 @@ describe('T0 场景 1：同步 dispatch——中止 PM 流后 ID 全链对齐、
 
     // ── PM 侧收尾：回合落幕（载体换新——Task 3 派发不等待后 PM 不再阻塞在
     //    dispatch 上，旧『(中断)』文案属阻塞等待模型；本 mock 忽略 abort 信号，
-    //    回合由真实防循环守卫强制终止，落幕本身即被锁对象）
-    expect(typeof result).toBe('string');
+    //    回合由真实防循环守卫强制终止——终文含终止文案、finishReason=stop，
+    //    两格都是被锁对象：文案漂移 / finishReason 变化即红）
+    expect(result).toContain('已强制终止防循环');
     const endChunk = streamChunks().find((c) => c.type === 'end') as { finishReason: string };
-    expect(endChunk?.finishReason).toBeDefined();
+    expect(endChunk?.finishReason).toBe('stop');
 
     // ── H1 裁决点：ID 全链对齐（PM 预生成 → dispatch 事件 → routeDispatch
     //    spawn 用值 → 注册表，四点同值——P0-7 ID 回收病理不复发；原第五点

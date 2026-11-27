@@ -678,8 +678,22 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
   });
 
   it('两条并行链的回执各扣各的（均分重建）：预算 10 = 预扣 2 + 追扣 3+4 = 余 1 → 恰好耗尽', async () => {
-    // 算术分辨力（I-1）：丢掉任何一条回执的追扣，余量 ≥ 4，两个工具后仍余
-    // ≥ 2 → 第三轮终文以 stop 收尾——finishReason 翻成 stop 即红。
+    // L6（Task 13）「=」锁收紧：第二轮只调 1 个工具，并断言其结果进入第 3 轮
+    // 请求。旧 2 工具版只能判定「追扣后余量 ≤ 2」——「少扣 1」（3+4 误记
+    // 3+3）时两工具后恰归 0，仍是 budget_exhausted（≥ 锁不红）。1 工具版把
+    // 追扣后余量钉死在 1：正确行为下该工具执行后归 0 → 第 3 轮请求不带
+    // tools、模型机械收尾（budget_exhausted）；任一追扣丢失或算术缩水则余量
+    // ≥ 1 → 第 3 轮带 tools → 终文 stop，finishReason 断言即红。工具结果
+    // 断言锁收尾 B 形态：预算归 0 前最后执行的工具，其结果必须先进入下一轮
+    // 请求（模型先看到结果再机械收尾），而不是被掐断不呈现。
+    // L8（Task 13）夹具保真：注入用真实链 id + 受控门时序——流末 emitAtEnd
+    // 早于 dispatch 工具执行（taskId 尚未生成，旧静态 taskId 使 drain 的
+    // clearLocalInFlight 空转）；round-2 门停靠点在派发之后、第 3 轮 drain
+    // 之前，与生产「回执到达时链在途」一致。
+    let releaseRound2!: () => void;
+    const round2Gate = new Promise<void>((r) => {
+      releaseRound2 = r;
+    });
     mockRounds([
       {
         deltas: [
@@ -687,43 +701,66 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
           toolUse('cD2', 'dispatch:fe', { task: '链二' }),
           done('tool_use'),
         ],
-        emitAtEnd: () => {
-          emitReceiptSteer('ss-rc-9', 't-1', 'completed', '链一结果', { toolCallsUsed: 3 });
-          emitReceiptSteer('ss-rc-9', 't-2', 'completed', '链二结果', { toolCallsUsed: 4 });
-        },
       },
       {
-        deltas: [
-          toolUse('cT1', 'read_file', { path: 'a.txt' }),
-          toolUse('cT2', 'read_file', { path: 'b.txt' }),
-          done('tool_use'),
-        ],
+        deltas: [toolUse('cT1', 'read_file', { path: 'a.txt' }), done('tool_use')],
+        gate: round2Gate,
       },
       { deltas: [text('收尾'), done('stop')] },
     ]);
-    await runLoop('ss-rc-9', { maxToolCalls: 10 });
+    const loopPromise = runLoop('ss-rc-9', { maxToolCalls: 10 });
+    // round-1 派发完成：真实链 id 已知（buildDispatchMessage 单点生成——
+    // 夹具自证：两条链都真实派出，缺一后续追扣断言即失真）
+    await vi.advanceTimersByTimeAsync(0);
+    const ids = dispatchContents().map((c) => c.task_id as string);
+    expect(ids).toHaveLength(2);
+    emitReceiptSteer('ss-rc-9', ids[0]!, 'completed', '链一结果', { toolCallsUsed: 3 });
+    emitReceiptSteer('ss-rc-9', ids[1]!, 'completed', '链二结果', { toolCallsUsed: 4 });
+    releaseRound2();
+    await loopPromise;
     expect(endChunks().at(-1)!.finishReason).toBe('budget_exhausted');
+    // L6＝锁：第 3 轮请求存在，且 round-2 工具的结果在其中（收尾 B——预算
+    // 归 0 后模型不带工具，先看到该工具结果再机械收尾）
+    const round3 = chatStreamMessages()[2]!;
+    expect(round3).toContainEqual(expect.objectContaining({ role: 'tool', toolCallId: 'cT1' }));
   });
 
   it('AL-R14：failed 回执带 toolCallsUsed 同样追扣（用量不得凭空消失——不分状态）', async () => {
-    // 预算 10：派发预扣 1（余 9）+ failed 回执追扣 7（余 2）→ 两个工具耗尽。
-    // 只认 completed 的旧口径下不追扣（余 9 → 两个工具后余 7 → 终文 stop），
+    // 预算 10：派发预扣 1（余 9）→ round-2 两个工具（余 7）→ 第 3 轮请求前
+    // drain 追扣 failed 回执 7（余 0）→ 第 3 轮不带 tools 机械收尾。
+    // 只认 completed 的旧口径下不追扣（余 7 → 第 3 轮带 tools → 终文 stop），
     // 断言 budget_exhausted 即红。
+    // L8（Task 13）夹具保真：注入用真实链 id + 受控门时序（同 I-1 用例注——
+    // 流末 emitAtEnd 早于 dispatch 工具执行，静态 taskId 使 clearLocalInFlight
+    // 空转）。
+    let releaseRound2!: () => void;
+    const round2Gate = new Promise<void>((r) => {
+      releaseRound2 = r;
+    });
     mockRounds([
-      {
-        deltas: [toolUse('cD', 'dispatch:ui', { task: '子任务' }), done('tool_use')],
-        emitAtEnd: () => emitReceiptSteer('ss-rc-10', 't-1', 'failed', '失败详情', { toolCallsUsed: 7 }),
-      },
+      { deltas: [toolUse('cD', 'dispatch:ui', { task: '子任务' }), done('tool_use')] },
       {
         deltas: [
           toolUse('cT1', 'read_file', { path: 'a.txt' }),
           toolUse('cT2', 'read_file', { path: 'b.txt' }),
           done('tool_use'),
         ],
+        gate: round2Gate,
       },
       { deltas: [text('收尾'), done('stop')] },
     ]);
-    await runLoop('ss-rc-10', { maxToolCalls: 10 });
+    const loopPromise = runLoop('ss-rc-10', { maxToolCalls: 10 });
+    await vi.advanceTimersByTimeAsync(0);
+    const chainId = dispatchContents()[0]!.task_id as string;
+    // L8（Task 13）：动态 taskId 后本用例真实行使「注入清本地在途」链路——
+    // 门内时点派发已完成（在途在位），drain 消费后必须清空；clearLocalInFlight
+    // 删除的变异下，结束后仍含 chainId，收尾断言红（静态 't-1' 夹具下此链路
+    // 空转、变异零红）
+    expect(__localInFlightForTest()).toContain(chainId);
+    emitReceiptSteer('ss-rc-10', chainId, 'failed', '失败详情', { toolCallsUsed: 7 });
+    releaseRound2();
+    await loopPromise;
+    expect(__localInFlightForTest()).toHaveLength(0);
     expect(endChunks().at(-1)!.finishReason).toBe('budget_exhausted');
   });
 
@@ -804,6 +841,46 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     expect(round2).toContainEqual({ role: 'user', content: '[子 agent 已返回] 失败结果' });
   });
 
+  it('AL-R15（四态补全）：cancelled 回执注入同样解除 wait_chains 在册等待', async () => {
+    // L33（Task 13）：解除在册等待声称四态不分家（AL-R15），但 cancelled 此前
+    // 没有变体——把 resolveCycleInject 包进 if (receipt.status !== 'cancelled')
+    // 后全量零红（缺口实证）。needs_input 见「需裁决回执注入打断 wait_chains」、
+    // completed / failed 见上两条；本条补 cancelled 变体并用 F41 的有界断言
+    // 写法：cancelled 门变异下 pendingWaitCount 恒 1，此处红线先于超时。
+    const cfg = makeConfig();
+    executeDispatch('ui', '被止损的任务', cfg, 'ss-r-rc15', 'ss-pm-rc15', sessChatId);
+    const taskId = dispatchContents()[0]!.task_id as string;
+    handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1, taskIds: [taskId] });
+
+    const cW = { id: 'cW', name: 'wait_chains', arguments: { taskIds: [taskId] } };
+    mockRounds([
+      { deltas: [toolUse(cW.id, cW.name, cW.arguments), done('tool_use')] },
+      { deltas: [text('止损结果已在手，继续推进'), done('stop')] },
+    ]);
+    const loopPromise = runLoop('ss-pm-rc15');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(__pendingWaitCountForTest()).toBe(1);
+    // 主进程只注入 cancelled 回执——等待必须被注入解除（四态不分家），
+    // 回执进 round-2 上下文
+    emitReceiptSteer('ss-pm-rc15', taskId, 'cancelled', '止损结果');
+    await vi.advanceTimersByTimeAsync(0);
+    // F41 有界断言：cancelled 被状态门挡掉（不解除等待）的变异下恒 1，
+    // 本断言先红
+    expect(__pendingWaitCountForTest()).toBe(0);
+    const final = await loopPromise;
+    expect(final).toContain('止损结果已在手，继续推进');
+
+    const round2 = chatStreamMessages()[1]!;
+    // 等待以 injected 解除（不悬挂）
+    const waitMsg = round2.find((m) => m.role === 'tool' && m.toolCallId === 'cW');
+    expect(waitMsg).toBeDefined();
+    const parsed = JSON.parse(waitMsg!.content) as WaitChainsResult;
+    expect(parsed.done).toHaveLength(1);
+    expect(parsed.done[0]).toMatchObject({ taskId, status: 'injected' });
+    // cancelled 回执照常进上下文（终态 → 「子 agent 已返回」标签——receiptLabel 四态映射）
+    expect(round2).toContainEqual({ role: 'user', content: '[子 agent 已返回] 止损结果' });
+  });
+
   it('I-4b 接线锁：注入清除本地在途——派出 → 注入 → 同链追问成功（不再被「上一轮仍在进行中」拒绝）', async () => {
     // 时序对齐生产：注入在 round-2 期间到达（LLM 调用中）→ round-3 顶 drain
     // 清本地在途 + 注入行进上下文 → round-3 LLM 调 dispatch_followup——
@@ -847,13 +924,17 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     chainedTaskId = dispatchContents()[0]!.task_id as string;
     expect(__localInFlightForTest()).toContain(chainedTaskId);
     // 链行落库（executeFollowup 校验 a：messages 表 (task_id, session_id) 双键；
-    // 校验 c：sender 反查 assignment——夹具 seedAgentInstance('inst-sub1') + subAgents ui）
+    // 校验 c：sender 反查 assignment——夹具 seedAgentInstance('inst-sub1') + subAgents ui）。
+    // L8（Task 13）：带 streamSessionId 与生产链行对齐——生产的链行由子 agent
+    // 流落库（stream-relay 按 start chunk 建行，stream_session_id = 子流 id），
+    // 无流 id 是回执行的形状（persistChainReceipt D18），不是链行的
     insertMessage({
       sessionId: sessChatId,
       sender: 'agent-inst-sub1',
       eventType: 'm.room.message',
       body: '链首子行',
       taskId: chainedTaskId,
+      streamSessionId: 'ss-rc-12-sub',
     });
     // 注入该链回执（round-2 期间到达）→ round-3 顶 drain 清本地在途（被测接线）
     emitReceiptSteer('ss-rc-12', chainedTaskId, 'completed', '子任务结果');

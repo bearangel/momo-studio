@@ -52,6 +52,7 @@ import {
 } from '../../src/main/storage/messages/repo';
 import { appendFollowupQuestionRow } from '../../src/main/agent/chain-writer';
 import { buildReceiptMeta } from '../../src/main/agent/receipt-meta';
+import { insertCycleAnchor } from '../../src/main/agent/cycle-state';
 import { insertToolCall } from '../../src/main/audit/insert';
 import { __setElectronApisForTest } from '../../src/main/electron-access';
 import { RouterService } from '../../src/main/agent/router-service';
@@ -506,18 +507,24 @@ describe('回执计数读真', () => {
 });
 
 // ══════════════════════════════════════════════════════════════════════════
-// A9（spec §6.3）：投递前查重兜底——同链已有 system 回执行 → 整条跳过
-//（不落行不唤醒；防上游状态机缺陷重复污染会话的终极兜底）。
+// A9（spec §6.3）：同键查重兜底与迟到投递判定——落行侧查重（同链同键已有
+// 回执行 → 不落第二行）+ 投递侧按周期状态判定（无锚点 = 周期已闭合 → 迟到
+// 丢弃不叫起；有锚点 + followup 例外 → 照常叫起，查重只跳落行不拦投递）。
 // ══════════════════════════════════════════════════════════════════════════
 
-describe('A9 投递前查重兜底', () => {
-  it('同链同轮同状态已有回执行 → 整条跳过（不落行不唤醒，spec §6.3 终极兜底）', async () => {
+describe('A9 同键查重兜底与迟到投递判定', () => {
+  it('同链同轮同状态已有回执行 → 不落第二行；无周期锚点 → 迟到丢弃不叫起（§6.3 兜底 + §6.4 判定表第 1 行）', async () => {
     // 预置同 taskId 的 system 回执行（真实落库形状——带 §8 结构化标记，模拟
     // 上游缺陷场景：行已存在但 delivered 标记 / ack 状态丢失，投递被再次触发）。
     // Task 6 / AL-R16 起查重按 (taskId, round, status) 三元组：无标记的历史残留
     // 行不再命中状态查重（升级边界——在途链跨升级可能多落一行，接受；见
     // dispatch-receipt-row「旧回执行按状态查重不命中」用例），故预置行必须带
-    // completed 标记才能锁住「同键同状态 → 跳过」的兜底语义
+    // completed 标记才能锁住「同键同状态 → 跳过落行」的兜底语义。
+    // L13（Task 13）标题与断言前提改准：本夹具直接 registry.register（无
+    // dispatch 事件 → 无周期锚点）→ 投递判定按「周期已闭合 → 迟到丢弃」走
+    // （decideDelivery 第 1 行）——「不唤醒」断言锁的是 drop 门（变异删掉
+    // drop 门则 followup 例外照常叫起、断言红），查重守卫锁的是「不落第二
+    // 行」。查重不拦投递的另一半（有锚点 → 照常叫起）见下一条。
     insertMessage({
       sessionId: sessChatId,
       sender: 'system',
@@ -559,6 +566,54 @@ describe('A9 投递前查重兜底', () => {
     // §6.4 反向锁：查重跳过也不推送（预置行为测试直插 DB，不经投递路径——
     // 推送账本里出现该 taskId 行 = 守卫失效或推送越界）
     expect(sentSessionMessages().filter((m) => m.taskId === 'T-dup-rct')).toHaveLength(0);
+  });
+
+  it('同键已有回执行 + 周期开窗：落行被查重跳过、投递照常（followup 例外叫起恰一次）', async () => {
+    // L13（Task 13）拆条②：上一条的前提是「周期已闭合」（无锚点 → 迟到丢弃），
+    // 「不唤醒」锁的是 drop 门。本条给有周期锚点的前提：followup 例外必投——
+    // 行侧查重只跳落行、不拦投递（persistChainReceipt：「命中只跳过落行，
+    // 不代表该回执已投递——投递去重在队列侧按同键三元组」）。变异「查重命中
+    // 连投递一起跳过」（deliverReceipt 查重命中即 return）下，本条的叫起断言红。
+    insertCycleAnchor(sessChatId, []);
+    insertMessage({
+      sessionId: sessChatId,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body: '【dispatch 回执自动送达】任务链 T-dup-rct-open（第 1 轮）已完成（预置同键行）',
+      taskId: 'T-dup-rct-open',
+      contextJson: buildReceiptMeta({
+        kind: 'receipt',
+        taskId: 'T-dup-rct-open',
+        round: 1,
+        status: 'completed',
+      }),
+    });
+    dispatchRegistry.register({
+      taskId: 'T-dup-rct-open',
+      pmAssignmentId: 'inst-pm',
+      subAssignmentId: 'inst-sub',
+      sessionId: sessChatId,
+      isFollowupRound: true, // followup 恒投递——有锚点语境下唯一能拦投递的只有投递门，而查重不是投递门
+    });
+    const { runner, spies } = mkRunner(false);
+    const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
+
+    await svc.routeEvent(
+      mkEvent('io.momo-studio.task_reply', {
+        task_id: 'T-dup-rct-open', status: 'completed', body: '重复触发回执', reply_to: 'inst-pm',
+      }, sessChatId),
+      'owner', null, 'inst-pm',
+    );
+    // 投递照常：例外叫起恰一次（查重命中没有把它拦在投递之外）
+    await vi.waitFor(() => { expect(spies.executeTask).toHaveBeenCalledTimes(1); });
+    const task = spies.executeTask.mock.calls[0]?.[0] as { turnKind?: string };
+    expect(task.turnKind).toBe('wake');
+    // 不落第二行：同键同状态查重命中预置行，落定没有重复落行
+    const rows = listMessagesBySession(sessChatId).filter((r) => r.taskId === 'T-dup-rct-open');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.body).toContain('预置同键行');
+    // 零推送：落行被跳过，推送账本里没有该 taskId（推送只随落库走）
+    expect(sentSessionMessages().filter((m) => m.taskId === 'T-dup-rct-open')).toHaveLength(0);
   });
 
   it('N-1 回归锁：同链已有 followup 追问行（生产写入链落库）→ 落行放行（行在、不唤醒）', async () => {

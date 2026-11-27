@@ -891,6 +891,9 @@ describe('③⑤ 用户输入注入合批与回落（RouterService 级）', () =
     registerLane(sessChatId, { taskId: null, streamSessionId: 'ssi-other', assignmentId: 'inst-other' });
 
     await svc.routeUserChat({ sessionId: sessChatId, assignmentId: 'inst-pm', body: '给队长的修正' });
+    // L9（Task 13）：防抖语义进锁——窗口内零注入。防抖被移除的变异（入队即
+    // 同步 fire）下本断言先红，而非只能靠到期后的调用次数分辨注入次数
+    expect(leader.steer).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(INJECT_DEBOUNCE_MS);
 
     // 注入目标 = 队长自己的在跑流（AL-R9 在跑表——单条目已指向成员），

@@ -53,7 +53,7 @@ import {
 } from '../../src/main/agent/dispatch-registry';
 import { DISPATCH_EVENT_TYPE, TASK_REPLY_EVENT_TYPE } from '../../src/main/agent/dispatch';
 import { stopAgentRuntime } from '../../src/main/agent/runtime-registry';
-import { __clearLaneForTest } from '../../src/main/agent/session-lane';
+import { __clearLaneForTest, registerLane } from '../../src/main/agent/session-lane';
 import { __resetCycleStateForTest } from '../../src/main/agent/dispatch-wait';
 import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
 
@@ -272,6 +272,39 @@ describe('用户止损落回执行并立即投递（§6.5 / D14）', () => {
     act(svc);
     const body = latestReceiptRow(sess1, 't-1').body;
     expect(body.split('不要重新派发')).toHaveLength(2); // 1 次出现 → 恰 2 段
+  });
+
+  it('主 agent 忙碌：止损注入当前回合（steer 带 cancelled 回执、正文含「不要重新派发」、零叫起）', async () => {
+    // L10（Task 13）：忙碌开关 setActiveForSession 此前从未被使用——上方
+    // it.each 只锁「主 agent 空闲 → 止损例外叫起」半边。本变体锁忙碌半边
+    // （§6.4 判定表第 2 行：主 agent 在忙 → 注入当前回合）：PM 车道在位 +
+    // hasActiveForSession 真值 → decideDelivery 走 inject，steer 载荷带
+    // cancelled 回执与落库行全文（「不要重新派发」随 fullBody 下发），零新回合。
+    registerLane(sess1, { taskId: null, streamSessionId: 'ss-pm-busy', assignmentId: 'inst-pm' });
+    (pm.runner as unknown as { setActiveForSession: (busy: boolean) => void }).setActiveForSession(true);
+    await dispatchOne();
+    await svc.cancelChain({ taskId: 't-1' });
+
+    // 注入通道：steer 恰一次，receipt 三键与正文（全文含尾注）对得上
+    const pmSteer = (pm.runner as unknown as { steer: ReturnType<typeof vi.fn> }).steer;
+    expect(pmSteer).toHaveBeenCalledTimes(1);
+    const [stream, body, , kind, , extra] = pmSteer.mock.calls[0] as [
+      string,
+      string,
+      unknown,
+      string,
+      unknown,
+      { receipt?: { taskId?: string; status?: string }; forceRoll?: boolean },
+    ];
+    expect(stream).toBe('ss-pm-busy');
+    expect(kind).toBe('receipt');
+    expect(extra.receipt).toMatchObject({ taskId: 't-1', status: 'cancelled' });
+    expect(extra.forceRoll).toBe(true);
+    expect(body).toContain('不要重新派发');
+    // 零叫起：忙碌注入不派发新回合（20ms 沉降——异步派发完全落地后仍为零）
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(pm.executeTask).not.toHaveBeenCalled();
+    expect(wakeCount()).toBe(0);
   });
 
   it('cancelChain：正文只留第一句（AL-R19 第 2 条），链 done+userStopped，账本投影不变', async () => {

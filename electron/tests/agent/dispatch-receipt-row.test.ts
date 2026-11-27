@@ -1,16 +1,18 @@
 // electron/tests/agent/dispatch-receipt-row.test.ts
 //
 // 回执行落库统一回归锁（spec 2026-11-26-autonomous-leader-continuous-reply
-// §6.3 + D11/D13/D18）：
+// §6.3 + D11/D13/D18 + AL-R16）：
 //   1. 链落定即落回执行，不等主 agent 空闲（D11——busy 门退役）
 //   2. 回执行不带流 id（D18——带流 id 的系统行会被会话历史重建当空流族整族
 //      丢弃）、context_json 带结构化标记 {kind:'receipt', taskId, round, status}（§8）
-//   3. 按「会话 + taskId + 轮次」去重：追问轮每轮各一行（每轮回执都要进对话流
-//      与历史）
+//   3. 按「会话 + taskId + 轮次 + 状态」三元组去重（AL-R16 落库侧）：追问轮
+//      每轮各一行（每轮回执都要进对话流与历史）；同轮状态各异各一行
+//      （先「需裁决」后「已被取消」不互吞），同键同状态重复落定才跳过
 //   4. 完成类正文带两段式验收指引（accept_task / reject_task / dispatch_followup）
 //   5. 需裁决也落统一回执行（正文沿用裁决通知模板），不再产生独立【需裁决】
 //      里程碑行（该前缀只留给历史行）
-//   6. 旧回执行（无 context_json 标记）按第 1 轮参与去重
+//   6. 旧回执行（无 context_json 标记）按第 1 轮参与去重；按状态查重不命中
+//      （升级边界——宁多落一行不吞新回执）
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 RouterService /
 // dispatchRegistry / dispatch-task-ledger + 真实 routeEvent(task_reply) 事件路由；
@@ -47,6 +49,7 @@ import {
   __resetDispatchRegistryForTest,
 } from '../../src/main/agent/dispatch-registry';
 import { ledgerInsertDispatch } from '../../src/main/agent/dispatch-task-ledger';
+import { buildReceiptMeta } from '../../src/main/agent/receipt-meta';
 import { TASK_REPLY_EVENT_TYPE } from '../../src/main/agent/dispatch';
 import { rebuildSessionContext } from '../../src/main/agent/turn-reconstructor';
 import type { AgentRunner } from '../../src/main/agent/agent-runner';
@@ -347,14 +350,31 @@ describe('回执行即时落库统一（D11/D13/D18）', () => {
     expect(hasReceiptRow('sess-1', 't-ni', 1, 'completed')).toBe(false);
   });
 
-  it('同键同状态重复落定：仍只一行（registry 幂等先挡，行侧三元组查重兜底）', () => {
+  it('同键同状态重复落定：仍只一行（行侧三元组查重——预置同键行 + 新注册链）', () => {
+    // L11（Task 13）：旧形态「settle 两次」由 registry 幂等先挡——第二次
+    // routeEvent 的 reply 对 done 链直接忽略（非 in_flight 门），根本走不到
+    // persistChainReceipt，行侧 (taskId, round, status) 查重从未参与、删掉它
+    // 零红。改为「预置同键同状态回执行 + 新注册链 + 真实落定」：registry 在途
+    // 放行，行侧查重是唯一防线（persistChainReceipt 的 hasReceiptRow 幂等出口）
     registerChain({ taskId: 't-dup2', pmAssignmentId: 'pm-1', sessionId: 'sess-1' });
+    // 预置同键同状态回执行（persistChainReceipt 的行形状——system + §8 标记 +
+    // 回执标题前缀；模拟上游状态机缺陷：行已存在但 delivered / ack 状态丢失）
+    insertMessage({
+      sessionId: SESS,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body: '【dispatch 回执自动送达】任务链 t-dup2（第 1 轮）已完成（预置同键行）',
+      taskId: 't-dup2',
+      contextJson: buildReceiptMeta({ kind: 'receipt', taskId: 't-dup2', round: 1, status: 'completed' }),
+    });
+    // 真实落定（registry 在途 → applyRegistryReply 放行 → persistChainReceipt
+    // 查重命中预置行 → 跳过落行）
     settleViaReply('t-dup2', 'completed', '做完了');
-    settleViaReply('t-dup2', 'completed', '做完了'); // 重复落定（真实入口二次驱动）
-    // 可观察结果：恰一行。第一道门是 registry settle 幂等（handle undefined →
-    // 零二次投递）；第二道门是 persistChainReceipt 的 (taskId, round, status)
-    // 查重——两道合起来锁「同键同状态重复落定只落一行」
+    // 可观察结果：恰一行（预置行），落定没有再落第二行——行侧守卫真实参与
     expect(countReceiptRows('sess-1', 't-dup2')).toBe(1);
+    expect(
+      listMessagesBySession(SESS).filter((r) => r.body.includes('预置同键行')),
+    ).toHaveLength(1);
   });
 
   it('旧回执行（无结构化标记）按状态查重不命中——升级边界（在途链跨升级再次落定可能多落一行，接受）', () => {

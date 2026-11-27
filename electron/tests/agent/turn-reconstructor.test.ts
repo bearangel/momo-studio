@@ -1075,4 +1075,28 @@ describe('回执行去重：同时间窗内存在同键注入事件才跳过', (
     });
     expect(ctx.messages).toContainEqual({ role: 'user', content: '[子 agent 已返回] 注入正文 第二轮' });
   });
+
+  // ── L32（Task 13）：同键去重的正例格——读侧（:719 一带 owner 行算键）与
+  // 收集侧（rebuildStreamMessages 收集 receiptSteerKeys）键须同构。上面的
+  // 反例只覆盖收集侧；读侧单独丢轮次（receiptKey(taskId, round) 退化成
+  // receiptKey(taskId, 1)）时「第 2 轮回执行 + 同窗第 2 轮注入」不去重、
+  // 回执双份呈现，且既有用例全绿——本正例把该变异变成红线 ──
+
+  it('去重正例：同链同轮（第 2 轮）回执行 + 同窗第 2 轮注入事件 → 去重只剩注入行', () => {
+    const family = seedFamily(SESS_D, 'ss-l32', '正文');
+    // 第 2 轮回执行落行窗内；族内注入事件是同链同轮（第 2 轮）的回执——
+    // 同键 t-l32#2，忙时注入已呈现一次，落库行必须被读侧去重吞掉
+    insertReceiptRowAt(SESS_D, 't-l32', 2, '回执正文 第二轮', family.startTs);
+    appendSteerEvent('ss-l32', {
+      body: '注入正文 第二轮',
+      receipt: { taskId: 't-l32', round: 2, status: 'completed' },
+    });
+    const ctx = rebuild(SESS_D);
+    // 恰一次呈现：只剩注入行（读侧丢轮次的变异下，回执行键退化成 t-l32#1
+    // 与注入事件 t-l32#2 不匹配 → 落库行复活成双份，本断言红）
+    expect(
+      ctx.messages.filter((m) => m.role === 'user' && m.content.includes('第二轮')),
+    ).toHaveLength(1);
+    expect(ctx.messages).toContainEqual({ role: 'user', content: '[子 agent 已返回] 注入正文 第二轮' });
+  });
 });
