@@ -92,6 +92,21 @@ describe('groupTimelineRows（§7.1 表格）', () => {
     expect(groupTimelineRows([r1])).toEqual([{ kind: 'row', message: r1 }]);
   });
 
+  it('连续两条回执行（无当前组）：各自单独成行、不自己开组（L20 补格）', () => {
+    // 首条开组会让第二条归入它——AL-R29 的「回执行不套外框」被绕开
+    const r2 = receipt('r2');
+    expect(groupTimelineRows([r1, r2])).toEqual([
+      { kind: 'row', message: r1 },
+      { kind: 'row', message: r2 },
+    ]);
+  });
+
+  it('单条 agent 行：开新组（一组恰一行）——「孤立 agent 行不成组」的回归在此红（L20 补格）', () => {
+    expect(groupTimelineRows([a1])).toEqual([
+      { kind: 'group', sender: 'agent-x', messages: [a1] },
+    ]);
+  });
+
   it('回执行后首条 agent 行开启新组（回执行在其前单独在场）', () => {
     expect(groupTimelineRows([r1, a1])).toEqual([
       { kind: 'row', message: r1 },
@@ -143,7 +158,7 @@ describe('交接行（handoff 标记）的分组与顶层口径', () => {
     ]);
   });
 
-  it('交接行是顶层行（沿用 isLaneMilestoneRow 既有口径：前缀命中即顶层，渲染时带链入口）', () => {
+  it('交接行是顶层行（沿用 isLaneMilestoneRow 既有口径：前缀命中即顶层——本用例只锁这两个谓词；「渲染时带链入口」还要链在 dispatch store，不在本用例断言面）', () => {
     for (const prefix of ['【待验收】', '【需裁决】']) {
       const h = handoff('h1', prefix);
       expect(isLaneMilestoneRow(h)).toBe(true);

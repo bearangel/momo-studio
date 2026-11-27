@@ -1043,6 +1043,36 @@ describe('AgentReplyGroup — 修复环第 3 轮（C-1 / R-8 / M-1 / M-2 / M-3�
     expect(status.textContent).not.toContain('已结束');
   });
 
+  it('L21：真周期外（末行早于锚点且派发段不命中周期链）且仍有行在输出 → 流式分支独有文案「已调用工具 1 次」', () => {
+    // AL-R32 修订（§7.4 末）：「不在周期内」只压等待、不压流式。这个行为
+    // 此前没有独立回归锁——门控改回「无条件落已结束」的变异下，既有用例
+    // 全绿（C-1 用例 2 的组靠派发段命中周期链，走不到「周期外」分支）。
+    // 本格的组两条交集判定都不满足：末行 1000 早于锚点 2000（生产时序：
+    // 主 agent 行流 start 落库、锚点第一次派发才落库，本组早于本周期开周期），
+    // 组内无任何派发段（更谈不上命中周期链 t-c1）。断言流式分支独有的
+    // 「已调用工具 1 次」——不能用「含处理中 / 不含已结束」：变异（门控
+    // 无条件落已结束）下末行流状态仍是 streaming，ended 分支的徽章文案恰是
+    // STATUS_TEXT.streaming = '处理中'、摘要行「工具 1 次」（无「已调用」
+    // 前缀），照样不含「已结束」——只有「已调用工具 N 次」能分辨两分支
+    const oldRow = makeMsg({ id: 'm-old-l21', streamSessionId: null, body: '', createdAt: 1000 });
+    useStreamStore.setState({
+      streams: new Map([
+        [oldRow.id, makeStream({ messageId: oldRow.id, status: 'streaming', toolCalls: [oneTool] })],
+      ]),
+    });
+    const anchor = anchorRow('an-l21', ['t-c1']);
+    anchor.createdAt = 2000;
+    useSessionStore.setState({
+      messagesBySession: new Map([['ses-1', [oldRow, anchor]]]),
+    });
+    useTaskStore.setState({ tasks: [makeTask({ id: 't-c1', status: 'in_progress' })] });
+    useLaneStore.setState({
+      laneStatusByTask: new Map([['t-c1', makeLane({ taskId: 't-c1', phase: 'active' })]]),
+    });
+    const { getByTestId } = renderGroup([oldRow]);
+    expect(getByTestId('reply-group-status').textContent).toContain('已调用工具 1 次');
+  });
+
   it('R-8：一条 standby（用户暂停）、一条在跑 → 等待 1（被暂停的链不算在途）', () => {
     const pmRow = makeMsg({ id: 'm-pm9', streamSessionId: 'pm-9', body: '派出后收工', createdAt: 1000 });
     const anchor = anchorRow('an-9', ['t-9a', 't-9b']);

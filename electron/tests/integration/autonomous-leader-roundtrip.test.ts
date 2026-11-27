@@ -951,5 +951,26 @@ describe('自主主 agent 整链往返回归锁（spec 2026-11-26 §6.3–§6.8�
       ctx.messages.filter((m) => m.role === 'user' && m.content.includes(needle)).length;
     expect(userMessagesContaining('结果甲')).toBe(1);
     expect(userMessagesContaining('结果乙')).toBe(1);
+
+    // L24（Task 13）：上面断言的是测试自建的重建结果——真实叫起回合读到的
+    // 上下文由 runtime-entry 组装（turnKind='wake' 不带 excludeTrailingOwnerRow，
+    // runtime-entry 叫起回合分支），以夹具快照的 LLM 输入为准。注意真实输入
+    // 有两层提到回执正文：叫起清单行（§6.7 itemLine 引用正文首行，设计如此）
+    // 与重建的历史回执行——D18「每条回执恰好一次」锁的是**回执行形态**这一层
+    // （按【dispatch 回执自动送达】标记过滤）：变异「叫起回合也带
+    // excludeTrailingOwnerRow」下末条回执行从历史消失（清单行仍在，过滤后
+    // 不受干扰）、流族过滤（回执行不带流 id 被丢）或双份落行都会偏离恰一次。
+    // pmChatCalls[2] 即叫起回合（[0] 派发轮、[1] 文本轮之后）
+    const wakeInput = pmChatCalls[2];
+    expect(wakeInput).toBeDefined();
+    const receiptRowsInWake = (needle: string): number =>
+      wakeInput!.filter(
+        (m) =>
+          m.role === 'user' &&
+          m.content.includes('【dispatch 回执自动送达】') &&
+          m.content.includes(needle),
+      ).length;
+    expect(receiptRowsInWake('结果甲')).toBe(1);
+    expect(receiptRowsInWake('结果乙')).toBe(1);
   });
 });
