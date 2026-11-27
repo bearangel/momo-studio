@@ -50,7 +50,6 @@ import {
 } from '../../src/main/agent/dispatch-registry';
 import { ledgerInsertDispatch } from '../../src/main/agent/dispatch-task-ledger';
 import { buildReceiptMeta } from '../../src/main/agent/receipt-meta';
-import { logger } from '../../src/main/logger';
 import { TASK_REPLY_EVENT_TYPE } from '../../src/main/agent/dispatch';
 import { rebuildSessionContext } from '../../src/main/agent/turn-reconstructor';
 import type { AgentRunner } from '../../src/main/agent/agent-runner';
@@ -391,11 +390,11 @@ describe('回执行即时落库统一（D11/D13/D18）', () => {
 
   it('B7：坏 JSON 的 context_json 不让查重抛错——落库不吞行，回执行照常落下', () => {
     // B7（清单 L26 同源）：预置一行 context_json 为坏 JSON 的同链消息——
-    // hasReceiptRow 的 json_extract 在 SQLite 层抛 malformed JSON，修复前
+    // hasReceiptRow 的 json_extract 在 SQLite 层抛 malformed JSON，最初形态
     // persistChainReceipt 的外层 catch 把它当「落库失败」吞掉：该链的回执行
     // 永远落不下去（每次落定都撞同一坏行），投递照常而行缺——主 agent 历史
-    // 永远看不到这条回执。修复：查重单独包护，坏 JSON 时降级为「视为无行」
-    // 照常落行（宁多落不吞行——repo 侧「宁多落一行」同口径），warn 留痕
+    // 永远看不到这条回执。最终修法（控制方裁定）在查询层：repo 侧 json_valid
+    // 守卫，坏行不参与匹配、查询不抛——本用例锁行为面（落库不吞行、不抛）
     insertMessage({
       sessionId: SESS,
       sender: 'system',
@@ -405,14 +404,42 @@ describe('回执行即时落库统一（D11/D13/D18）', () => {
       contextJson: '{not valid json',
     });
     registerChain({ taskId: 't-b7', pmAssignmentId: 'pm-1', sessionId: 'sess-1' });
-    const warnSpy = vi.spyOn(logger, 'warn');
     settleViaReply('t-b7', 'completed', '做完了');
-    // 落库不吞行：回执行照常落下（修复前外层 catch 吞行——恰 0 行）
+    // 落库不吞行：回执行照常落下（最初形态外层 catch 吞行——恰 0 行）
     expect(countReceiptRows('sess-1', 't-b7')).toBe(1);
-    // 查重失败 warn 带上下文留痕（不静默吞）
-    expect(warnSpy).toHaveBeenCalledWith(
-      expect.stringContaining('查重失败'),
-      expect.objectContaining({ taskId: 't-b7' }),
-    );
+  });
+
+  it('B7（更正）：坏 JSON 行不参与查重——同一条回执落两次行不产生重复行（查询层守卫锁）', () => {
+    // 控制方裁定（2026-11-28）：调用侧 try/catch 降级（判定写死为「无重复」）
+    // 是「错误处理里硬编码吞状态」，改到查询层——hasReceiptRow 用 json_valid
+    // 守卫，坏行不参与匹配、好行照常匹配（精确判定）。本用例分辨两种修法：
+    //   调用侧降级（旧修法）：查重抛 → 降级不查重 → 两次落定各落一行 → 2 行（红）
+    //   查询层守卫（新修法）：坏行不命中、第一次落的好行命中 → 第二次被查重
+    //   拦住 → 1 行（绿）
+    // 「落两次行」的夹具：坏行预置在先，第一次真实落定；重置注册表 + 重新
+    // 注册（绕开 registry 幂等门——生产对应「重复触发的落定」形态，行侧
+    // 三元组查重是唯一防线，L11 同款；第二次不重复插账本行）
+    insertMessage({
+      sessionId: SESS,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body: '历史坏行（人工改库 / 旧版本缺陷形态）',
+      taskId: 't-b7b',
+      contextJson: '{not valid json',
+    });
+    registerChain({ taskId: 't-b7b', pmAssignmentId: 'pm-1', sessionId: 'sess-1' });
+    settleViaReply('t-b7b', 'completed', '做完了'); // 第一次落定
+    __resetDispatchRegistryForTest();
+    dispatchRegistry.register({
+      taskId: 't-b7b',
+      pmAssignmentId: 'pm-1',
+      subAssignmentId: SUB,
+      sessionId: SESS,
+      isFollowupRound: false,
+    });
+    settleViaReply('t-b7b', 'completed', '做完了'); // 同一条回执第二次落定
+    // 查重精确：坏行不参与、第一次落的好行命中 → 第二次跳过（旧修法降级下
+    // 第二次同样落行 → 2 行，本断言红）
+    expect(countReceiptRows('sess-1', 't-b7b')).toBe(1);
   });
 });

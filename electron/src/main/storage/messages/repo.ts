@@ -269,15 +269,21 @@ export function resolveStreamOwner(streamSessionId: string): StreamOwner | null 
 /**
  * 是否已存在该链回执行（spec 2026-11-26 §6.3 / AL-R16 落库侧：按「会话 + taskId +
  * 轮次 + 状态」三元组去重）——system 行 + 同 taskId。
- * - 传 round：追加轮次条件 `COALESCE(json_extract(context_json, '$.round'), 1) = ?`
- *   ——追问轮每轮各一行，每轮回执都要进对话流与历史；旧回执行（2026-11-26 前，
- *   无 context_json 标记）json_extract 为 NULL，COALESCE 归一为第 1 轮参与去重。
- * - 传 status（Task 6 / AL-R16 落库侧）：追加状态条件
- *   `json_extract(context_json, '$.status') = ?`——同链同轮先后落定两次（先
- *   needs_input 后 cancelled）状态不同，各落一行；同键同状态重复落定才命中
- *   去重。已知边界（接受）：升级前落的旧回执行没有结构化标记，按状态查重时
- *   不命中——在途链跨升级再次落定可能多落一行（宁多落不吞行）。
+ * - 传 round：追加轮次条件（B7 守卫形态，见下）——追问轮每轮各一行，每轮
+ *   回执都要进对话流与历史；旧回执行（2026-11-26 前，无 context_json 标记）
+ *   json_extract 为 NULL，归一为第 1 轮参与去重。
+ * - 传 status（Task 6 / AL-R16 落库侧）：追加状态条件——同链同轮先后落定
+ *   两次（先 needs_input 后 cancelled）状态不同，各落一行；同键同状态重复
+ *   落定才命中去重。已知边界（接受）：升级前落的旧回执行没有结构化标记，
+ *   按状态查重时不命中——在途链跨升级再次落定可能多落一行（宁多落不吞行）。
  * - 不传 round：行为不变（任意轮次命中即真——查重兜底口径）。
+ * - B7（2026-11-28 控制方裁定：守卫在查询层）：context_json 为**坏 JSON** 的
+ *   行不参与查重且查询不抛——裸 json_extract 遇 malformed JSON 会在 SQLite
+ *   层抛错，此前调用方兜底会吞行。守卫写法：CASE WHEN 按序惰性求值，
+ *   json_extract 只在 json_valid=1 的行上执行——坏行（含空串）两个条件均
+ *   得 NULL、不命中任何键；无标记行（context_json IS NULL）在 round 条件
+ *   归一为第 1 轮（既有口径）、在 status 条件不命中（既有口径）；好行取值
+ *   与旧写法逐字同义。
  * 回执行无 parent（persistChainReceipt 落库不带 parentStreamSessionId）；
  * followup 追问行（appendFollowupQuestionRow）同为 system + taskId 但
  * parent_stream_session_id 非空，且时序上恒先于 followup 补投落库——必须用
@@ -301,11 +307,16 @@ export function hasReceiptRow(
   ];
   const params: Array<string | number> = [sessionId, taskId];
   if (round !== undefined) {
-    conds.push("COALESCE(json_extract(context_json, '$.round'), 1) = ?");
+    conds.push(
+      "CASE WHEN context_json IS NULL THEN 1 " +
+        "WHEN json_valid(context_json) THEN COALESCE(json_extract(context_json, '$.round'), 1) END = ?",
+    );
     params.push(round);
   }
   if (status !== undefined) {
-    conds.push("json_extract(context_json, '$.status') = ?");
+    conds.push(
+      "CASE WHEN json_valid(context_json) THEN json_extract(context_json, '$.status') END = ?",
+    );
     params.push(status);
   }
   const row = db
