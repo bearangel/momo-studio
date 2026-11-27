@@ -184,39 +184,43 @@ function mkSvc(pm: ReturnType<typeof mkPmRunner>): RouterService {
 // 未决判定：队长主动升级（判定即登记）与各类不命中形态
 // ══════════════════════════════════════════════════════════════════════════
 
+/** 真实锚点行 rowid（生产 payloadJson.cycleRef 的对账键——按真实形状构造） */
+function anchorRowId(): number {
+  const row = getDb()
+    .prepare(
+      `SELECT rowid AS rid FROM messages
+       WHERE session_id = ? AND sender = 'system' AND event_type = 'cycle_anchor' LIMIT 1`,
+    )
+    .get(sessChatId) as { rid: number } | undefined;
+  if (!row) throw new Error('锚点行不存在');
+  return row.rid;
+}
+
+/** 种一条队长代问的 human_requests 行（周期号 / kind / payload 按用例变化；
+ *  已答复路径不在此翻状态——用真实 tryAnswer 原子门闩，见对应用例） */
+function seedLeaderQuestion(overrides: {
+  cycleNo?: number;
+  kind?: 'question' | 'manual_action' | 'tool_gate';
+  payloadJson?: string | null;
+} = {}): { id: string } {
+  return insertHumanRequest({
+    sessionId: sessChatId,
+    kind: overrides.kind ?? 'question',
+    title: '验收口径',
+    prompt: '按原口径验收吗？',
+    taskId: 'T-leader-q',
+    payloadJson:
+      overrides.payloadJson !== undefined
+        ? overrides.payloadJson
+        : JSON.stringify({ cycleRef: { cycleNo: overrides.cycleNo ?? 1, anchorRowId: anchorRowId() } }),
+  });
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// 未决判定：队长主动升级（判定即登记）与各类不命中形态
+// ══════════════════════════════════════════════════════════════════════════
+
 describe('listUndecidedCycleChains：队长代问的问题包与各类不命中形态', () => {
-  /** 真实锚点行 rowid（生产 payloadJson.cycleRef 的对账键——按真实形状构造） */
-  function anchorRowId(): number {
-    const row = getDb()
-      .prepare(
-        `SELECT rowid AS rid FROM messages
-         WHERE session_id = ? AND sender = 'system' AND event_type = 'cycle_anchor' LIMIT 1`,
-      )
-      .get(sessChatId) as { rid: number } | undefined;
-    if (!row) throw new Error('锚点行不存在');
-    return row.rid;
-  }
-
-  /** 种一条队长代问的 human_requests 行（周期号 / kind / payload 按用例变化；
-   *  已答复路径不在此翻状态——用真实 tryAnswer 原子门闩，见对应用例） */
-  function seedLeaderQuestion(overrides: {
-    cycleNo?: number;
-    kind?: 'question' | 'manual_action' | 'tool_gate';
-    payloadJson?: string | null;
-  } = {}): { id: string } {
-    return insertHumanRequest({
-      sessionId: sessChatId,
-      kind: overrides.kind ?? 'question',
-      title: '验收口径',
-      prompt: '按原口径验收吗？',
-      taskId: 'T-leader-q',
-      payloadJson:
-        overrides.payloadJson !== undefined
-          ? overrides.payloadJson
-          : JSON.stringify({ cycleRef: { cycleNo: overrides.cycleNo ?? 1, anchorRowId: anchorRowId() } }),
-    });
-  }
-
   it('队长已就该链向用户提问（绑链 question、周期号一致、待答复）→ 判为已表态并登记问题包（source=leader）', async () => {
     const pm = mkPmRunner();
     mkSvc(pm);
@@ -310,5 +314,118 @@ describe('listUndecidedCycleChains：队长代问的问题包与各类不命中�
     expect(listUndecidedCycleChains(sessChatId, 1)).toEqual([
       { taskId: 'T-retired', state: 'in_flight' },
     ]);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// 闭合中止步骤对「已代问的链」的放行（AL-R35，设计 §6.6）
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('endCycle 中止步骤：已代问的链按 AL-R35 放行', () => {
+  /** 种链 + 真实 task_reply（needs_input + 裁决载荷）→ 裁决分流 + 例外投递。
+   *  与文件内其余用例同口径：真实桥 + 真实 routeTaskReply（registry / 账本 /
+   *  回执行 / 投递队列全真实），不驱动子进程回合。 */
+  async function seedAdjudicationChain(taskId: string): Promise<void> {
+    seedChain(taskId, `ss-${taskId}`);
+    await settleUntil(() => dispatchRegistry.get(taskId)?.status === 'in_flight', '链注册');
+    handleChildMessage({
+      type: INTERNAL_EVENT_MSG,
+      eventType: 'io.momo-studio.task_reply',
+      sessionId: sessChatId,
+      sender: 'agent-inst-sub1',
+      content: {
+        task_id: taskId,
+        status: 'needs_input',
+        body: JSON.stringify({
+          adjudication: { title: '登录方案二选一', prompt: '请拍板', options: [] },
+        }),
+        reply_to: 'inst-pm',
+      },
+    });
+    await settleUntil(
+      () => dispatchRegistry.get(taskId)?.outcome === 'needs_input',
+      '链进入裁决等待（needs_input）',
+    );
+  }
+
+  it('(a) natural 闭合：已代问的在途裁决链被放行——registry 仍在途、任务行 waiting_human、问题卡 pending、不在 abortedChains', async () => {
+    const pm = mkPmRunner();
+    const svc = mkSvc(pm);
+    await seedAdjudicationChain('T-leader-q');
+    seedLeaderQuestion();
+
+    // 生产空闲边沿的第一步：closeOrRemindOnIdle → listUndecidedCycleChains——
+    // 规则 1.5「判定即登记」（队长代问 → 就地登记问题包 → 判为已表态）在此
+    // 发生；AL-R35 放行的正是这条已登记的链。未决为空即判定的直接证据
+    expect(listUndecidedCycleChains(sessChatId, 1)).toEqual([]);
+
+    const out = svc.endCycle(sessChatId, 'natural');
+    expect(out).toMatchObject({ status: 'closed', cycleNo: 1 });
+    expect(out.abortedChains).not.toContain('T-leader-q');
+    // AL-R35：链继续等用户（registry 在途 + 裁决态、任务行等人、卡待答复）
+    expect(dispatchRegistry.get('T-leader-q')).toMatchObject({
+      status: 'in_flight',
+      outcome: 'needs_input',
+    });
+    expect(
+      getDb().prepare('SELECT status FROM tasks WHERE id = ?').get('T-leader-q'),
+    ).toMatchObject({ status: 'waiting_human' });
+    const card = getDb()
+      .prepare(`SELECT status, payload_json FROM human_requests WHERE task_id = ? AND kind = 'question'`)
+      .get('T-leader-q') as { status: string; payload_json: string | null };
+    expect(card.status).toBe('pending');
+    expect(JSON.parse(card.payload_json ?? '{}')).toMatchObject({
+      cycleRef: { cycleNo: 1, anchorRowId: anchorRowId() },
+    });
+    // 汇总卡对该链落「队长已代问用户」（cycle-summary 判定序：escalationRegistry 命中）
+    const summaryRow = getDb()
+      .prepare(`SELECT body FROM messages WHERE session_id = ? AND event_type = 'cycle_summary'`)
+      .get(sessChatId) as { body: string };
+    const summary = JSON.parse(summaryRow.body) as {
+      verdicts: Array<{ taskId: string; outcome: string; note: string }>;
+    };
+    expect(summary.verdicts).toEqual([
+      { taskId: 'T-leader-q', outcome: 'escalated', note: '队长已代问用户，等待答复' },
+    ]);
+    // 锚点 closed、登记面在案
+    expect(hasOpenCycle(sessChatId)).toMatchObject({ open: false });
+    expect(listCycleEscalations(sessChatId, 1)).toHaveLength(1);
+  });
+
+  it('(b) natural 闭合：needs_input 但没有队长问题（提醒后仍未表态）→ 照旧被中止', async () => {
+    const pm = mkPmRunner();
+    const svc = mkSvc(pm);
+    await seedAdjudicationChain('T-noq');
+
+    const out = svc.endCycle(sessChatId, 'natural');
+    expect(out.abortedChains).toEqual(['T-noq']);
+    expect(dispatchRegistry.get('T-noq')?.status).toBe('cancelled');
+    expect(
+      getDb().prepare('SELECT status FROM tasks WHERE id = ?').get('T-noq'),
+    ).toMatchObject({ status: 'cancelled' });
+  });
+
+  it('(c) user 闭合：代问过的链照旧被中止（急停不受 AL-R35 影响）', async () => {
+    const pm = mkPmRunner();
+    const svc = mkSvc(pm);
+    await seedAdjudicationChain('T-leader-q');
+    seedLeaderQuestion();
+
+    const out = svc.endCycle(sessChatId, 'user');
+    expect(out.abortedChains).toEqual(['T-leader-q']);
+    expect(dispatchRegistry.get('T-leader-q')?.status).toBe('cancelled');
+  });
+
+  it('(d) timeout 闭合：代问过的链照旧被中止（到点仍中止在途链）', async () => {
+    const pm = mkPmRunner();
+    const svc = mkSvc(pm);
+    await seedAdjudicationChain('T-leader-q');
+    seedLeaderQuestion();
+
+    const out = svc.endCycle(sessChatId, 'timeout', 'inst-pm');
+    expect(out.abortedChains).toEqual(['T-leader-q']);
+    expect(dispatchRegistry.get('T-leader-q')?.status).toBe('cancelled');
+    // timeout 的未决登记兜底仍在（b0——硬超时无人在场）
+    expect(listCycleEscalations(sessChatId, 1).find((e) => e.taskId === 'T-leader-q')).toBeDefined();
   });
 });

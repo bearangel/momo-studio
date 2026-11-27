@@ -35,7 +35,7 @@ import { hasOpenCycle, cycleTaskIds, updateCycleAnchorStatus } from './cycle-sta
 import { dispatchRegistry } from './dispatch-registry';
 import { ledgerCancelDispatch } from './dispatch-task-ledger';
 import { getLaneOf } from './session-lane';
-import { listUndecidedCycleChains, registerCycleEscalations, registerCycleEscalation, listCycleEscalations } from './cycle-guard';
+import { listUndecidedCycleChains, registerCycleEscalations, registerCycleEscalation, listCycleEscalations, hasOpenLeaderQuestion } from './cycle-guard';
 import { insertCycleSummary, buildCycleVerdicts, type CycleSummaryVariant } from './cycle-summary';
 
 /** endCycle 依赖注入：runner 面 + lane-status 推送钩子（RouterService 装配） */
@@ -238,12 +238,30 @@ export function endCycle(
     }
   }
 
-  // b. abort 周期内全部在途链——registry in_flight 链按锚点 taskIds 过滤为
-  //    周期链集合（followup 重派沿用原链 taskId，天然在集合内）
+  // b. abort 周期内的在途链——registry in_flight 链按锚点 taskIds 过滤为周期
+  //    链集合（followup 重派沿用原链 taskId，天然在集合内）。AL-R35（设计 §6.6
+  //    「已代问的链不随周期闭合中止」）：reason='natural' 时放过本周期已有队长
+  //    待答复问题（hasOpenLeaderQuestion）的链——未决判定（cycle-guard 规则
+  //    1.5）早已把代问判为已表态放行闭合，中止步骤与它同口径：链继续等用户
+  //    答复（registry 在途 + needs_input、任务行 waiting_human、问题卡保持
+  //    pending），答复经既有注入分流回到主 agent、由它 dispatch_followup 下达
+  //    （跨周期追问由 maintainCycleAnchor 开新周期或追加）。user（急停）与
+  //    timeout（到点）不受影响——仍中止全部在途链。
   const cycleTasks = new Set(cycleTaskIds(sessionId, cycleNo));
   const abortedChains: string[] = [];
   for (const chain of dispatchRegistry.listInFlight(sessionId)) {
     if (!cycleTasks.has(chain.taskId)) continue;
+    if (
+      reason === 'natural' &&
+      hasOpenLeaderQuestion(chain.taskId, cycleNo)
+    ) {
+      logger.info('已代问的链不随周期闭合中止（AL-R35）', {
+        sessionId,
+        cycleNo,
+        taskId: chain.taskId,
+      });
+      continue;
+    }
     dispatchRegistry.cancel(chain.taskId);
     ledgerCancelDispatch(chain.taskId);
     deps.pushLaneStatus?.(chain.taskId);
