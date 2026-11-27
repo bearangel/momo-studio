@@ -84,6 +84,7 @@ import * as dispatchWaitMod from '../../src/main/agent/dispatch-wait';
 import { __clearLaneForTest } from '../../src/main/agent/session-lane';
 import { hasOpenCycle } from '../../src/main/agent/cycle-state';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { getTask } from '../../src/main/storage/tasks/repo';
 import {
   insertSession,
   addSessionMember,
@@ -710,10 +711,19 @@ describe('自主主 agent 整链往返回归锁（spec 2026-11-26 §6.3–§6.8�
 
     // 验收轮 accept×2 → 终文 → 空闲边沿：无在途、无未决 → natural 闭合（§6.6 b 步）
     await settleUntil(() => hasOpenCycle(sessId).open === false, '周期 natural 闭合');
-    // 两段式第二段完成（验收归队长，任务行 completed）
+    // 两段式第二段完成（验收归队长）：任务行 completed（lifecycle accept 投影）+
+    // registry done + 汇总卡 verdicts 逐链 accepted（cycle-summary 判定序第 1 步）
     for (const id of chainIds) {
+      expect(getTask(id)!.status).toBe('completed');
       expect(dispatchRegistry.get(id)?.status).toBe('done');
     }
+    const summary1 = summaryPayload(sessId) as {
+      cycleNo: number;
+      variant: string;
+      verdicts: Array<{ taskId: string; outcome: string }>;
+    };
+    expect(summary1.verdicts.map((v) => v.outcome)).toEqual(['accepted', 'accepted']);
+    expect([...summary1.verdicts.map((v) => v.taskId)].sort()).toEqual([...chainIds].sort());
     // 汇总卡：normal 变体（natural 闭合；无 guard 变体——守卫已退役）
     expect(summaryPayload(sessId)).toMatchObject({ cycleNo: 1, variant: 'normal' });
     // 回执行恰两条（每链一条，D11）；无收尾提醒叫起（验收后无未决链）

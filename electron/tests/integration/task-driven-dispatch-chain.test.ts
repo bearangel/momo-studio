@@ -284,7 +284,12 @@ describe('task-driven dispatch chain（Matrix event → RouterService → AgentR
     );
     expect(dispatchRegistry.get('t-progress')?.status).toBe('in_flight');
 
-    // 心跳：in_progress → registry.heartbeat 续命；零转发、零回执行
+    // 心跳：in_progress → registry.heartbeat 续命；零转发、零回执行。
+    // 续命的咬合断言：heartbeat 推进 lastHeartbeatAt（心跳判死的计时基准——
+    // 删掉 heartbeat 调用后时间戳停在 register 时刻，此断言变红）。真实 5ms
+    // 间隔保证两次 Date.now() 必然推进（本文件用真实时钟）
+    const beforeHeartbeat = dispatchRegistry.get('t-progress')!.lastHeartbeatAt;
+    await new Promise((resolve) => setTimeout(resolve, 5));
     await svc.routeEvent(
       mkMockEvent(
         'io.momo-studio.task_reply',
@@ -302,6 +307,7 @@ describe('task-driven dispatch chain（Matrix event → RouterService → AgentR
       null,
     );
     expect(dispatchRegistry.get('t-progress')?.status).toBe('in_flight');
+    expect(dispatchRegistry.get('t-progress')!.lastHeartbeatAt).toBeGreaterThan(beforeHeartbeat);
     expect(hasReceiptRow('!room:home', 't-progress')).toBe(false);
     expect(pmRunner.notifyTaskReply).not.toHaveBeenCalled();
 
