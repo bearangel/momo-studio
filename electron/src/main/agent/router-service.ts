@@ -753,13 +753,8 @@ export class RouterService {
       },
       forceRoll: true,
     });
-    if (ok) {
-      logger.info('回执注入已发出', {
-        sessionId: item.sessionId,
-        taskId: item.taskId,
-        streamSessionId: mine.streamSessionId,
-      });
-    }
+    // B8：注入动作的 info 单一来源在 ReceiptDelivery（「回执已注入主 agent
+    // 当前回合」）——此前的「回执注入已发出」与之重复，每个投递动作只留一条
     return ok;
   }
 
@@ -2149,14 +2144,15 @@ export class RouterService {
    * 都可调用——链落定即落行，不等主 agent 空闲。行形状与去重口径见
    * buildChainReceiptBody 与 hasReceiptRow；落库失败只 warn 不抛（行缺由日志
    * 留痕，同键回执的投递不受影响——投递的去重在 ReceiptDelivery 按
-   * (taskId, round, status) 三元组，AL-R16）。
+   * (taskId, round, status) 三元组，AL-R16）。B8：正文由调用方（deliverReceipt）
+   * 预计算传入——每条回执只计算一次，落库行与投递项同源不变。
    */
-  private persistChainReceipt(h: DispatchChainHandle): void {
+  private persistChainReceipt(
+    h: DispatchChainHandle,
+    receipt: { status: ReceiptStatus; body: string },
+  ): void {
+    const { status, body } = receipt;
     try {
-      // 先算回执状态再查重：去重键是 (taskId, round, status) 三元组（AL-R16
-      // 落库侧）——同链同轮先「需裁决」后「已被用户取消」的两次落定状态不同，
-      // 各落一行；同键同状态重复落定才命中幂等出口
-      const { status, body } = this.buildChainReceiptBody(h);
       // B7：查重单独包护——坏 JSON 的 context_json 会让 hasReceiptRow 的
       // json_extract 在 SQLite 层抛 malformed JSON；不隔离时外层 catch 把它当
       // 「落库失败」吞行，该链的回执行永远落不下去（每次落定都撞同一坏行）。
@@ -2217,22 +2213,24 @@ export class RouterService {
    * kind 分类按回执状态与追问轮判定（D10：追问轮恒例外）。
    */
   private deliverReceipt(h: DispatchChainHandle): void {
-    this.persistChainReceipt(h);
-    const { status, body: full, inner } = this.buildChainReceiptBody(h);
-    const kind = classifyReceipt(status, { isFollowupRound: h.isFollowupRound });
+    // B8：每条回执只计算一次——落库与投递共用本次结果（正文同源：落库行与
+    // ReceiptItem 的 full/body 都出自同一份输出）
+    const receipt = this.buildChainReceiptBody(h);
+    this.persistChainReceipt(h, receipt);
+    const kind = classifyReceipt(receipt.status, { isFollowupRound: h.isFollowupRound });
     this.receiptDelivery.settle({
-      key: receiptIdentity(h.taskId, h.round, status),
+      key: receiptIdentity(h.taskId, h.round, receipt.status),
       sessionId: h.sessionId,
       pmAssignmentId: h.pmAssignmentId,
       taskId: h.taskId,
       round: h.round,
-      status,
+      status: receipt.status,
       // I-6：队列条目带**内层正文**（结果本身，needs_input 即裁决模板）——
       // 叫起清单行的「正文首行」是结果首行（§6.7 不重复落库包装标题）；
       // fullBody 带落库行全文——忙时注入用它（§6.8 自包含：busy 场景模型读
       // 不到回执行，注入行缺 taskId 与验收指引即无法验收）
-      body: inner,
-      fullBody: full,
+      body: receipt.inner,
+      fullBody: receipt.body,
       kind,
       toolCallsUsed: h.toolCallsUsed ?? 0,
     });
@@ -2262,14 +2260,16 @@ export class RouterService {
    *      b. 无未决链 → `endCycle('natural')`
    *      c. 未提醒过 → 记标记（键 `会话#周期号`，闭合时清除）+ 叫起提醒（D22）
    *      d. 已提醒过 → 落交接行（§7.5）再 `endCycle('natural')`
-   * forcedExit / roundStartedAt / finishReason 自此承载闭合判定；补投机器
-   * （markPmIdle / persistUndeliveredReceipts）已随投递队列退役。
+   * forcedExit / finishReason 自此承载闭合判定；补投机器（markPmIdle /
+   * persistUndeliveredReceipts）已随投递队列退役。roundStartedAt 形参保留
+   * 签名形状（5 参调用方兼容）、已无消费方（B8：重投日志收敛到
+   * ReceiptDelivery 单一来源后，此处的重复日志删除）——`_` 前缀即此意。
    */
   onPmIdle(
     sessionId: string,
     assignmentId: string,
     forcedExit = false,
-    roundStartedAt = 0,
+    _roundStartedAt = 0,
     finishReason?: FinishReason,
   ): void {
     // 0. leader 门（N-1，修复环 2）：结束回合的 agent 必须是该会话的 leader。
@@ -2298,16 +2298,9 @@ export class RouterService {
       return;
     }
     // 2. 空闲边沿重投未确认回执（D19）；叫起了回合 → 到此为止
-    if (this.receiptDelivery.onLeaderIdle(sessionId)) {
-      logger.info('空闲边沿重投未确认回执（叫起新回合）', {
-        sessionId,
-        assignmentId,
-        forcedExit,
-        roundStartedAt,
-        finishReason: finishReason ?? 'stop',
-      });
-      return;
-    }
+    //（B8：重投动作的 info 单一来源在 ReceiptDelivery「空闲边沿重投未确认
+    // 回执」——此前的「…（叫起新回合）」与之重复，每个投递动作只留一条）
+    if (this.receiptDelivery.onLeaderIdle(sessionId)) return;
     // 3. 强制收尾（非预算）：一律不做闭合判定（D16——闭合判定只在正常收尾做；
     //    出错 / 被中断不闭合、投护照常）
     if (forcedExit) return;

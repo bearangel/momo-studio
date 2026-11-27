@@ -46,6 +46,7 @@ import {
   RECEIPT_READ_EVENT_TYPE,
 } from '../../src/main/agent/dispatch';
 import { RouterService, __resetCycleInjectForTest, __resetIdleEdgeStateForTest, type InternalEvent } from '../../src/main/agent/router-service';
+import { logger } from '../../src/main/logger';
 import { acceptTask } from '../../src/main/task/lifecycle-runs';
 import { registerLane, clearLaneIfMatch, getLaneOf, __clearLaneForTest } from '../../src/main/agent/session-lane';
 import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
@@ -458,6 +459,8 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
     expect(wakeCount()).toBe(2); // 第二周期重新提醒
   });
 
+
+
   it('需裁决链在主 agent 表态前阻止闭合', async () => {
     await settleNeedsInput(sess1, 't-1'); // 例外叫起一次
     await flushWake();
@@ -500,6 +503,42 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
     expect(latestSystemRowsFor(sess1, 't-wu').map((r) => r.body)).toContainEqual(
       expect.stringContaining('【需裁决】子 agent 在等用户答复，主 agent 结束时没有登记问题包'),
     );
+  });
+});
+
+describe('B8 回执正文单一来源与投递日志去重', () => {
+  it('回执正文每条只计算一次；注入与空闲重投各恰一条 info', async () => {
+    // B8（清单 L16 同批）：buildChainReceiptBody 此前被计算两遍（persistChainReceipt
+    // 落库一次 + deliverReceipt 投递一次）；注入动作打两条 info（ReceiptDelivery
+    // 「回执已注入主 agent 当前回合」+ RouterService「回执注入已发出」）、空闲
+    // 重投同样两条（ReceiptDelivery「空闲边沿重投未确认回执」+ RouterService
+    // 「…（叫起新回合）」）。收敛后：每条回执算一次、每个投递动作一条 info
+    // （动作日志单一来源在 ReceiptDelivery）；投递项正文与落库行的同源不变
+    //（buildChainReceiptBody 单一来源，既有逐字断言全量咬合）
+    const svcSpyTarget = svc as unknown as {
+      buildChainReceiptBody: (h: unknown) => unknown;
+    };
+    const buildSpy = vi.spyOn(svcSpyTarget, 'buildChainReceiptBody');
+    const infoSpy = vi.spyOn(logger, 'info');
+
+    // 注入路径：派发 → 队长在忙（车道 + 活跃表）→ 回执 settle → 忙时注入
+    await dispatchIn(sess1, 't-b8');
+    leaderBusyWithStream('ssi-t-b8');
+    await settleIn(sess1, 't-b8');
+    expect(buildSpy).toHaveBeenCalledTimes(1); // 修复前：2（落库 + 投递各一次）
+    const injectInfos = infoSpy.mock.calls.filter((c) => String(c[0]).includes('回执已注入主 agent'));
+    expect(injectInfos).toHaveLength(1);
+    expect(infoSpy.mock.calls.some((c) => String(c[0]).includes('回执注入已发出'))).toBe(false);
+
+    // 空闲重投路径：不回已读确认 → 空闲边沿 → onLeaderIdle 重投（叫起新回合）
+    infoSpy.mockClear();
+    leaderRoundEnded('ssi-t-b8');
+    idle(sess1, { finishReason: 'stop' });
+    await flushWake();
+    const redeliverInfos = infoSpy.mock.calls.filter((c) =>
+      String(c[0]).includes('空闲边沿重投未确认回执'),
+    );
+    expect(redeliverInfos).toHaveLength(1); // 修复前：2
   });
 });
 
