@@ -50,6 +50,7 @@ import {
 } from '../../src/main/agent/dispatch-registry';
 import { ledgerInsertDispatch } from '../../src/main/agent/dispatch-task-ledger';
 import { buildReceiptMeta } from '../../src/main/agent/receipt-meta';
+import { logger } from '../../src/main/logger';
 import { TASK_REPLY_EVENT_TYPE } from '../../src/main/agent/dispatch';
 import { rebuildSessionContext } from '../../src/main/agent/turn-reconstructor';
 import type { AgentRunner } from '../../src/main/agent/agent-runner';
@@ -386,5 +387,32 @@ describe('回执行即时落库统一（D11/D13/D18）', () => {
     // 带状态的新口径：旧行无 context_json 结构化标记 → json_extract 为 NULL，
     // 状态等值条件不命中——查重放行（宁可多落一行，不吞新回执）
     expect(hasReceiptRow('sess-1', 't-legacy', 1, 'completed')).toBe(false);
+  });
+
+  it('B7：坏 JSON 的 context_json 不让查重抛错——落库不吞行，回执行照常落下', () => {
+    // B7（清单 L26 同源）：预置一行 context_json 为坏 JSON 的同链消息——
+    // hasReceiptRow 的 json_extract 在 SQLite 层抛 malformed JSON，修复前
+    // persistChainReceipt 的外层 catch 把它当「落库失败」吞掉：该链的回执行
+    // 永远落不下去（每次落定都撞同一坏行），投递照常而行缺——主 agent 历史
+    // 永远看不到这条回执。修复：查重单独包护，坏 JSON 时降级为「视为无行」
+    // 照常落行（宁多落不吞行——repo 侧「宁多落一行」同口径），warn 留痕
+    insertMessage({
+      sessionId: SESS,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body: '历史坏行（人工改库 / 旧版本缺陷形态）',
+      taskId: 't-b7',
+      contextJson: '{not valid json',
+    });
+    registerChain({ taskId: 't-b7', pmAssignmentId: 'pm-1', sessionId: 'sess-1' });
+    const warnSpy = vi.spyOn(logger, 'warn');
+    settleViaReply('t-b7', 'completed', '做完了');
+    // 落库不吞行：回执行照常落下（修复前外层 catch 吞行——恰 0 行）
+    expect(countReceiptRows('sess-1', 't-b7')).toBe(1);
+    // 查重失败 warn 带上下文留痕（不静默吞）
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('查重失败'),
+      expect.objectContaining({ taskId: 't-b7' }),
+    );
   });
 });

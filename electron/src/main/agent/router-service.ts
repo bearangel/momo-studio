@@ -2157,7 +2157,22 @@ export class RouterService {
       // 落库侧）——同链同轮先「需裁决」后「已被用户取消」的两次落定状态不同，
       // 各落一行；同键同状态重复落定才命中幂等出口
       const { status, body } = this.buildChainReceiptBody(h);
-      if (hasReceiptRow(h.sessionId, h.taskId, h.round, status)) {
+      // B7：查重单独包护——坏 JSON 的 context_json 会让 hasReceiptRow 的
+      // json_extract 在 SQLite 层抛 malformed JSON；不隔离时外层 catch 把它当
+      // 「落库失败」吞行，该链的回执行永远落不下去（每次落定都撞同一坏行）。
+      // 降级为「视为无行」照常落行（宁多落不吞行——repo 侧「宁多落一行」
+      // 同口径；投递去重仍由队列侧三元组承担，AL-R16），warn 带上下文留痕
+      let alreadyRow = false;
+      try {
+        alreadyRow = hasReceiptRow(h.sessionId, h.taskId, h.round, status);
+      } catch (err) {
+        logger.warn('dispatch 回执行查重失败（context_json 疑似坏 JSON）——降级为不查重直接落行', {
+          taskId: h.taskId,
+          round: h.round,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      if (alreadyRow) {
         // 同链同轮同状态已有回执行（重复触发的幂等出口）。注意：命中**只跳过
         // 落行**，不代表该回执已投递——投递去重在队列侧按同键三元组承担
         logger.info('dispatch 回执查重命中（同链同轮同状态已落行）——跳过落行', {
