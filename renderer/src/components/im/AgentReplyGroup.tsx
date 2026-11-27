@@ -461,7 +461,7 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
       : `已调用工具 ${aggregate.own} 次`;
   const streamingLabel =
     aggregate.total > 0
-      ? `处理中 · ${countText}` + (aggregate.inFlight > 0 ? `· ${aggregate.inFlight} 个子任务在途` : '')
+      ? `处理中 · ${countText}` + (aggregate.inFlight > 0 ? ` · ${aggregate.inFlight} 个子任务在途` : '')
       : '处理中';
   const EndedStatusIcon = STATUS_ICON[endedStatus];
 

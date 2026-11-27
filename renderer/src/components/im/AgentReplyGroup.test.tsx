@@ -1117,6 +1117,10 @@ describe('AgentReplyGroup — 修复环第 3 轮（C-1 / R-8 / M-1 / M-2 / M-3�
     const status = getByTestId('reply-group-status');
     expect(status).toHaveTextContent('1 个子任务在途');
     expect(status.textContent).not.toContain('2 个子任务在途');
+    // B14（13-D1b）：在途段与计数段之间的间隔点逐字锁——此前第二个 `·` 前缺
+    // 空格（「已调用工具 1 次· 1 个子任务在途」）。整行正则锁定「次 · 1 个」
+    // 的空格分隔（变异「去掉补的空格」红在本断言）；上方两条既有子串断言保留
+    expect(status).toHaveTextContent(/^处理中 · 已调用工具 1 次 · 1 个子任务在途$/);
   });
 
   /** M-1 共用种子：无锚点会话（R-4 场景），派发段经已落库子行反查命中 t-m1 */
