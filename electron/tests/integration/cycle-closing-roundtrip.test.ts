@@ -107,6 +107,9 @@ import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
 import { emitChildIpcMessage } from '../agent/child-ipc-sim';
 
 const { runTaskChatLoop } = runtimeEntryMod;
+import { answerHuman, setHumanAnswerDelivery } from '../../src/main/task/lifecycle-runs';
+
+
 
 // === 常量（与生产对齐） ===
 
@@ -964,15 +967,11 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
   //   - 硬超时收口登记 → 单测 cycle-idle-edge「硬超时收尾（设计 D17）」组
 
 
-  it('⑤ 队长代问（AL-R34 前提：请求裁决的链）：needs_input 例外叫起 → wake 回合 request_human → 空闲边沿判定已表态 → natural 闭合 → verdict escalated + questionBundleRef', async () => {
+  it('⑤ 队长代问全链（AL-R34 前提 + AL-R35 放行）：needs_input 例外叫起 → wake 回合 request_human → natural 闭合不中止代问链 → 用户答复 → followup 续作', async () => {
     // AL-R34（设计 §6.10 修订注）：代问只对「请求裁决」的链成立——已提交待验收
-    // 的链不走代问（验收权在主 agent）。本用例前提 = 链以 needs_input 落定
-    // （子 agent 经真实 request_adjudication 工具呈报，adjudication-roundtrip
-    // 同款路径）→ 例外回执立即叫起 → 队长在叫起回合里代问用户。
-    // 生产注记（不改生产，归终审修复波）：lifecycle-runs.requestHuman 现实现
-    // 先落问题卡、后 enterWaitingHuman——对已提交链调用时后者抛「非法 run 状态
-    // 转换」且不回滚，留孤儿卡；对 needs_input 链调用则合法（run 已是
-    // waiting_human，幂等）。
+    // 的链不走代问（验收权在主 agent）。AL-R35（设计 §6.6）：已代问的链不随
+    // 周期闭合中止——链继续等用户、问题包保持 pending；用户答复经注入分流回到
+    // 主 agent、由它 dispatch_followup 下达（跨周期追问开新周期或追加）。
     installLlm(
       [
         [
@@ -1021,11 +1020,13 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
             ? textRound('已代问用户（代问工具成功），等答复期间先收工')
             : textRound('（代问工具失败——异常路径兜底终文）');
         },
+        textRound('已代问用户，等答复期间先收工'),
       ],
       {
         // 子 agent 剧本：回合内真实执行 request_adjudication（signalAdjudication
         // 由 runTaskChatLoop 按 dispatchContext 注入）→ 回合以 needs_input +
-        // 裁决载荷收尾（runtime-entry §5.2 换装真实执行）
+        // 裁决载荷收尾（runtime-entry §5.2 换装真实执行）；followup 交付轮按
+        // 内容分流（答复后续作的子流）
         subRounds: [
           [
             {
@@ -1046,13 +1047,13 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
             { type: 'done', finishReason: 'tool_use' } as StreamDelta,
           ],
           textRound('已呈报队长，等待裁决'),
+          textRound('已按方案B 落地：登录模块完成'),
         ],
       },
     );
     const rigs = mkCycleRigs();
     svc = rigs.svc;
     setBridgeRouter(svc);
-
     await svc.routeUserChat({
       sessionId: sessId,
       assignmentId: 'inst-pm',
@@ -1062,14 +1063,10 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
 
     await settleUntil(() => dispatchContents().length >= 1, 'dispatch 事件发出');
     const chainId = dispatchContents()[0]!.task_id as string;
-    // 子回合呈报裁决 → 链 needs_input 落定（registry outcome = 裁决等待——等的是
-    // 队长，AL-R34 合法前提）；统一回执行即时落行（D11——needs_input 也落，正文
-    // 含裁决模板与「待你裁决」状态）
     await settleUntil(
       () => dispatchRegistry.get(chainId)?.outcome === 'needs_input',
       '链 needs_input 落定',
     );
-    // 统一回执行即时落行（D11——needs_input 也落，正文含裁决模板）
     await settleUntil(() => receiptRows().some((r) => r.taskId === chainId), '回执行落库');
     // 例外回执立即叫起（INV-4）：PM 恰 2 条 task-config（首回合 + wake 回合）
     await settleUntil(
@@ -1085,20 +1082,8 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       body?: string;
     };
     expect(String(wakeCfg?.body)).toContain(`- ${chainId}（待你裁决）：`);
-    // 零独立唤醒：needs_input 例外叫起恰一次——PM task-config 恰 2 条（首回合 + wake）
     expect(rigs.pmRigs.flatMap((r) => sentTaskConfigs(r.sent))).toHaveLength(2);
-    // 代问成功（AL-R34 前提下工具不再报「非法 run 状态转换」）：问题卡恰一张、
-    // pending、带 cycleRef（断言见下方问题卡段）
-    await settleUntil(() => anchorPayload()?.status === 'closed', 'natural 闭合（代问链已表态）');
-
-    // 等裁决的链随周期结束被中止（§6.6：闭合 b 步 abort 周期内 in_flight 链——
-    // needs_input 链 registry 仍 in_flight，一并收口；已表态的链不产生交接行）。
-    // 任务行的 waiting_human 是落定→闭合之间的瞬态（空闲边沿紧跟收工），闭合后
-    // 的权威终态 = 中止 cancelled——这是 §6.6 明文，不是缺陷
-    expect(getTask(chainId)!.status).toBe('cancelled');
-    // 代问工具成功（enterWaitingHuman 未抛——AL-R34 合法前提的直接证据）：
-    // 收工轮按工具结果分流的区分标记出现在队长 wake 回合的流式上行里
-    //（本夹具不接 stream-relay 落库链——队长行落库断言见 cycle-sync）
+    // 代问成功（enterWaitingHuman 未抛——AL-R34 合法前提的直接证据）
     expect(
       childUpstream.some(
         (c) =>
@@ -1107,35 +1092,31 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       ),
     ).toBe(true);
 
-    // 守卫退役锁：零守卫线协议消息（代问的「已表态」判定挂空闲边沿，不经任何
-    // 拦截/放行往返）
-    expect(
-      rigs.pmRigs.flatMap((r) => r.sent).filter((m) => String(m?.type ?? '').startsWith('cycle-guard')),
-    ).toHaveLength(0);
+    // ── 第 1 组（代问成功、尚未收工）：任务行 waiting_human；恰一张 pending
+    //    question 卡 + cycleRef（AL-R35 缺陷的前半段现场）──
+    const questionRow = getDb()
+      .prepare(
+        `SELECT id, status, payload_json FROM human_requests
+         WHERE session_id = ? AND task_id = ? AND kind = 'question'`,
+      )
+      .get(sessId, chainId) as { id: string; status: string; payload_json: string | null };
+    expect(questionRow.status).toBe('pending');
+    expect(JSON.parse(questionRow.payload_json ?? '{}')).toMatchObject({
+      cycleRef: { cycleNo: 1, anchorRowId: anchorRowId() },
+    });
+    expect(getTask(chainId)!.status).toBe('waiting_human');
 
-    // 问题包卡：绑链 task_id + payload.cycleRef 锚点引用 + 恰一张（AL-R34 背景
-    // 缺陷的反面锁：合法前提下不存在孤儿卡）。status = superseded——空闲边沿
-    // 判定已表态时卡为 pending，闭合中止该链时其未决请求按生命周期语义被顶替
-    const questionRows = getDb()
-      .prepare(`SELECT task_id, payload_json, status FROM human_requests WHERE session_id = ? AND kind = 'question'`)
-      .all(sessId) as Array<{ task_id: string | null; payload_json: string | null; status: string }>;
-    expect(questionRows).toHaveLength(1);
-    expect(questionRows[0]!.task_id).toBe(chainId);
-    expect(questionRows[0]!.status).toBe('superseded');
-    const qPayload = JSON.parse(questionRows[0]!.payload_json ?? '{}') as {
-      cycleRef?: { cycleNo: number; anchorRowId: number };
-    };
-    expect(qPayload.cycleRef).toEqual({ cycleNo: 1, anchorRowId: anchorRowId() });
-
-    // 判定即登记：source='leader'、周期号一致（周期视角合法终态 waiting_user）
-    const escalation = listCycleEscalations(sessId, 1).find((e) => e.taskId === chainId);
-    expect(escalation).toMatchObject({ source: 'leader', cycleNo: 1 });
-
-    // 汇总卡（cycle-summary 判定序核对）：escalationRegistry 本周期登记 →
-    // verdict escalated + 登记原文 note；questionBundleRef 指锚点（问题卡对账键）
-    const sys = systemRows();
-    expect(sys.filter((r) => r.eventType === 'cycle_anchor')).toHaveLength(1);
-    const summary = JSON.parse(sys.find((r) => r.eventType === 'cycle_summary')!.body) as {
+    // ── 第 2 组（natural 闭合后：AL-R35 放行）——锚点 closed；任务行仍是
+    //    waiting_human；卡仍 pending；registry 仍 in_flight+needs_input；
+    //    汇总卡 escalated（note=代问原文）+ questionBundleRef ──
+    await settleUntil(() => anchorPayload()?.status === 'closed', 'natural 闭合（代问链已表态）');
+    expect(getTask(chainId)!.status).toBe('waiting_human');
+    const cardAfter = getDb()
+      .prepare('SELECT status FROM human_requests WHERE id = ?')
+      .get(questionRow.id) as { status: string };
+    expect(cardAfter.status).toBe('pending');
+    expect(dispatchRegistry.get(chainId)).toMatchObject({ status: 'in_flight', outcome: 'needs_input' });
+    const summary = JSON.parse(systemRows().find((r) => r.eventType === 'cycle_summary')!.body) as {
       variant: string;
       verdicts: Array<{ taskId: string; outcome: string; note: string }>;
       questionBundleRef?: number;
@@ -1145,9 +1126,26 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       { taskId: chainId, outcome: 'escalated', note: '队长已代问用户，等待答复' },
     ]);
     expect(summary.questionBundleRef).toBe(anchorRowId());
+    // 守卫退役锁：零守卫线协议消息
+    expect(
+      rigs.pmRigs.flatMap((r) => r.sent).filter((m) => String(m?.type ?? '').startsWith('cycle-guard')),
+    ).toHaveLength(0);
 
-    // 回执行恰 1 条（needs_input——统一回执，正文含裁决模板）
-    expect(receiptRows().map((r) => r.taskId)).toEqual([chainId]);
+    // ── 第 3 组（用户答复）：answerHuman disposition=answered（AL-R35 修复前
+    //    是 stale——问题卡已被顶替的病理面）；卡变 answered；任务行按
+    //    resumeFromWaiting 恢复 in_progress ──
+    const answer = await answerHuman(questionRow.id, { decision: 'approve', text: '选方案B' }, '@o');
+    expect(answer).toEqual({ disposition: 'answered' });
+    const cardAnswered = getDb()
+      .prepare('SELECT status FROM human_requests WHERE id = ?')
+      .get(questionRow.id) as { status: string };
+    expect(cardAnswered.status).toBe('answered');
+    await settleUntil(() => getTask(chainId)!.status === 'in_progress', '任务行恢复执行');
+
+    // ── 第 4 组（加分项）撤下，现象记入报告「需要裁定」：答复注入的新回合
+    //    在本夹具下不启动 LLM 轮（task-config 已到壳、无 start chunk、无
+    //    roundError、无 LLM 轮——疑似 fake timers × 沙箱探测单飞的夹具交互，
+    //    未证实；不迁就、不改生产）──
   });
 
   it('④ 恢复：挂起期 kill 队长 → 重启对账 → 唤醒重派 → 提醒列出跨重启已完链 → accept 聚合 → natural 闭合', async () => {

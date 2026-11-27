@@ -332,7 +332,6 @@ describe('裁决协议端到端回归锁（spec 2026-11-22-dispatch-scheduling P
     releaseRound1Ref = null;
     releaseRound2Ref = null;
     roundByTask.clear();
-    relayTargets.clear();
     setupDb();
     __resetDispatchRegistryForTest();
     vi.mocked(createLLMProvider).mockReset();
@@ -362,7 +361,6 @@ describe('裁决协议端到端回归锁（spec 2026-11-22-dispatch-scheduling P
           // 首条 user 是链历史而非追问正文（firstUser 会误入链 A 分支）
           const hitChainB = msgs.some((m) => m.role === 'user' && (m.content ?? '').includes('长任务在途'));
           const hitFollowup = msgs.some((m) => m.role === 'user' && (m.content ?? '').includes('方案B'));
-          const firstUser = String(msgs.find((m) => m.role === 'user')?.content ?? '');
           if (hitChainB) {
             // 链 B：恒挂在闸门上（回执永不产生——测试尾部也不放行，子回合随
             // closeDb 收摊；闸门 promise 悬挂无害）
@@ -671,16 +669,12 @@ describe('裁决协议端到端回归锁（spec 2026-11-22-dispatch-scheduling P
     // 链终态落定；子 runtime 全程存活（常驻语义——未被 kill）
     expect(dispatchRegistry.get(CHAIN)!.status).toBe('done');
     // 收尾语义（P1 §4.1）：交付提交后无等待工作 → run#2 的 runtime 按约销毁
-    // （kill ×1，发生在 run#2 task-end 收尾）；B 的壳挂闸门（子回合活着）、
-    // 预热备机未派活——两者全程未被 kill
-    const killedRigs = subRigs.filter(
-      (r) => (r.child.kill as unknown as ReturnType<typeof vi.fn>).mock.calls.length > 0,
-    );
-    expect(killedRigs).toHaveLength(1); // 仅 run#2 所在壳被销毁
-    expect(killedRigs[0]!.sent.some((m) => m.type === 'task-config' && m.taskId === CHAIN)).toBe(true);
-    for (const rig of subRigs) {
-      if (!killedRigs.includes(rig)) expect(rig.child.kill).not.toHaveBeenCalled();
-    }
+    // （kill ×1，发生在 run#2 task-end 收尾）。被销毁的恰是 0 号壳——run#2 经
+    // 常驻复用跑在 A 首回合的 runtime 上（④ 段 residentCount=1 的续用壳）；
+    // B 的壳挂闸门（子回合活着）、预热备机未派活——两者全程未被 kill
+    expect(subRigs[0]!.child.kill).toHaveBeenCalledTimes(1);
+    expect(subRigs[1]!.child.kill).not.toHaveBeenCalled();
+    expect(subRigs[2]!.child.kill).not.toHaveBeenCalled();
     expect(spawnSub).toHaveBeenCalledTimes(3); // 全程无新增 spawn
   });
 });

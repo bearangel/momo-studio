@@ -726,7 +726,7 @@ async function startMockHub(): Promise<void> {
         // + ToolNameCodec）：内部动态工具名 `dispatch:<slug>` 出站经
         // `name.replace(/[^a-zA-Z0-9_-]/g, '_')` 消毒——**保留集合含连字符**
         // （字符类末尾的 `-` 是字面连字符），只有冒号被替换为下划线。故 slug
-        // E2E_FLOW_MEMBER_SLUG 的线上名是 `dispatch_e2e-flow-member`（连字符
+        // hub.e2eFlowMemberSlug 的线上名是 `dispatch_e2e-flow-member`（连字符
         // 保留，基线 18a0d256 的 `dispatch_e2e-stop-member` 同构旁证）。该规则
         // 的可执行锁在 tests/agent/llm-provider.test.ts 的「带连字符 slug 的
         // dispatch 工具名」用例——此处**按同一条规则计算**线上名（不手抄字面
@@ -741,10 +741,12 @@ async function startMockHub(): Promise<void> {
           { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
         ];
         // 前置检查（第二道防线）：队长本轮请求的 tools 面里必须确有这个名字
-        // （请求已先经上方 hub.llmRequests 记录）
+        // （请求已先经上方 hub.llmRequests 记录）。失败返回 400——provider 的
+        // 重试判定只对 429/500/502/503 重试（RETRYABLE_STATUS），400 不在集合内
+        // → 当场失败不自动重试，重试会吃掉后续剧本步
         const leaderReq = hub.llmRequests.at(-1);
         if (!leaderReq || !leaderReq.tools.includes(wireToolName)) {
-          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({
             error: 'e2e 剧本前置断言失败：本轮请求 tools 面无 ' + wireToolName +
               '（fixture slug 与剧本漂移？实际 tools=' + JSON.stringify(leaderReq?.tools ?? []) + '）',
