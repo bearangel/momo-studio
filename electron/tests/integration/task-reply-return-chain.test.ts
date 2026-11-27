@@ -1,30 +1,29 @@
 // electron/tests/integration/task-reply-return-chain.test.ts
 //
-// Task 13 A 线：task_reply 回传全链路集成测试（主子调度生产可用性的关键回归）。
+// Task 13 A 线：task_reply 回传全链路集成测试（2026-11-26 自主主 agent 改写）。
 //
 // 覆盖完整链路（全部真实组件，仅 mock LLM / 子进程壳 / process.send）：
 //   PM 侧                                        SUB 侧
 //   ─────────────────────────────────────────────────────────────────
-//   executeDispatch（真实）                        runTaskChatLoop（真实）
+//   executeDispatch（真实，§6.2 派出即返回）       runTaskChatLoop（真实）
 //     → sendDispatchEvent → process.send            → LLM mock 返回文本
 //       → internal-event-bridge（真实）              → dispatchContext 设置
 //         → RouterService.routeEvent（真实）           → sendTaskReplyEvent
 //           → routeDispatch                           → process.send
 //             → subRunner.executeTask（真实）            → bridge → routeTaskReply
-//               → SUB mock child 收 task-config          → reply_to 精确路由
-//                                                          → pmRunner.notifyTaskReply（真实）
-//                                                          → PM mock child 收 task-reply
-//                                                          → handleTaskReply（真实）
-//                                                          → dispatch promise RESOLVE
+//               → SUB mock child 收 task-config            → 链 settle + 回执行落库
+//                                                          → 投递队列（主 agent 在忙
+//                                                            注入失败回落 → 叫起）
+//                                                          → wakeLeader → PM child
+//                                                            收 turnKind='wake' 回合
 //
-// Task 13 之前链路在三处断裂（本测试的 RED 失败点）：
-//   1. runTaskChatLoop 完成 dispatch 任务后不发 task_reply
-//   2. AgentRunner.notifyTaskReply 按 active.taskId 匹配——PM 的活跃
-//      ephemeral chat taskId=null，永不命中 → 回执静默丢弃
-//   3. PM 侧 taskMessageListener 不处理 'task-reply' IPC
+// 旧断言（dispatch promise resolve / notifyTaskReply 转发）随阻塞模型退役：
+//   - executeDispatch 派出即返回确认 {taskId, subName}（§6.2），不再等待回执
+//   - 主进程不再向主 agent runner 转发 task-reply（AL-R15 后半）——同一条回执
+//     只经注入/叫起这一条通道到达主 agent
 //
-// 断言核心：PM 的 dispatch promise 在 sub 完成后及时 RESOLVE（而非 9 分钟
-// 渐进式超时 reject），且回执携带正确的 task_id / body / status。
+// 断言核心：回执 wire 形状正确（task_id / body / status / reply_to）+ 派发确认
+// 立即返回 + 回执经投递队列把主 agent 叫起来（turnKind='wake' 回合到达 PM child）。
 
 import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import type { StreamDelta } from '../../src/main/agent/llm-provider';
@@ -42,12 +41,7 @@ vi.mock('../../src/main/agent/llm-provider', () => ({
 import { createLLMProvider } from '../../src/main/agent/llm-provider';
 import { runTaskChatLoop, type RuntimeContext } from '../../src/main/agent/runtime-entry';
 import type { RuntimeConfig, TaskConfig } from '../../src/main/agent/runtime-config';
-import {
-  executeDispatch,
-  handleTaskReply,
-  handleTaskReplyIpc,
-  type DispatchReply,
-} from '../../src/main/agent/dispatch-wait';
+import { executeDispatch, handleTaskReply } from '../../src/main/agent/dispatch-wait';
 import { runMigrations, getDb } from '../../src/main/storage/db';
 import { addSessionMember } from '../../src/main/storage/sessions/repo';
 import { AgentRunner } from '../../src/main/agent/agent-runner';
@@ -96,9 +90,12 @@ interface TestChild {
   sent: Array<Record<string, unknown>>;
 }
 
-let dispatchResult: DispatchReply | { taskId: string; subName: string } | null = null;
+let dispatchAck: { taskId: string; subName: string } | null = null;
+/** 全部派发确认（首条 = 用户回合的派发；后续 = 叫起回合触发的再派发） */
+const dispatchAcks: Array<{ taskId: string; subName: string }> = [];
 let dispatchError: Error | null = null;
-/** 最近一次 dispatch 事件的 content（超时清理 pending 用） */
+/** 首条 dispatch 事件的 content（回执 wire 形状对账用——只记首条，叫起回合
+ *  触发的二次派发不覆盖） */
 let lastDispatchContent: { task_id: string } | null = null;
 
 const TEAM_SESSION = '!team:reply-chain';
@@ -163,7 +160,7 @@ function makeContext(overrides: Partial<RuntimeContext> = {}): RuntimeContext {
   };
 }
 
-/** 构造 mock 子进程：send() 收到 task-config / task-reply 时执行测试编排逻辑 */
+/** 构造 mock 子进程：send() 收到 task-config 时执行测试编排逻辑 */
 function mkPmChild(pmConfig: RuntimeConfig): TestChild {
   const sent: Array<Record<string, unknown>> = [];
   const handlers: Record<string, (...args: unknown[]) => void> = {};
@@ -180,33 +177,16 @@ function mkPmChild(pmConfig: RuntimeConfig): TestChild {
       const m = msg as { type?: string };
       if (m.type === 'task-config') {
         // 模拟 PM runtime：LLM 选中 dispatch:worker 工具 → 真实 executeDispatch
-        // （executionSessionId = TEAM_SESSION——会话边界校验按它查成员快照）
+        // （executionSessionId = TEAM_SESSION——会话边界校验按它查成员快照）。
+        // 派发不等待（§6.2）：确认对象立即返回，不产生阻塞等待
         void executeDispatch('worker', '写报告', pmConfig, 'pm-stream-1', undefined, TEAM_SESSION)
           .then((r) => {
-            dispatchResult = r;
+            dispatchAck = r;
+            dispatchAcks.push(r);
           })
           .catch((e: unknown) => {
             dispatchError = e instanceof Error ? e : new Error(String(e));
           });
-      } else if (m.type === 'task-reply') {
-        // 模拟 PM runtime taskMessageListener 的 task-reply 分支：
-        // camelCase 通知 → snake_case content → 真实 handleTaskReply
-        const reply = (m as {
-          reply: {
-            taskId: string;
-            status: string;
-            body: string;
-            toolCallsUsed?: number;
-            progressPct?: number;
-          };
-        }).reply;
-        handleTaskReply({
-          task_id: reply.taskId,
-          status: reply.status,
-          body: reply.body,
-          ...(reply.toolCallsUsed !== undefined ? { tool_calls_used: reply.toolCallsUsed } : {}),
-          ...(reply.progressPct !== undefined ? { progress_pct: reply.progressPct } : {}),
-        });
       }
       return true;
     }),
@@ -273,14 +253,15 @@ runMigrations();
   addSessionMember(TEAM_SESSION, 'inst-sub', false);
 }
 
-describe('task_reply 回传全链路（PM dispatch → SUB 执行 → 回执 → PM resolve）', () => {
+describe('task_reply 回传全链路（PM dispatch 即返回 → SUB 执行 → 回执 → 叫起回合）', () => {
   let exitSpy: MockInstance<typeof process.exit>;
   const originalSend = process.send;
   let pmChildRef: TestChild | null = null;
 
   beforeEach(() => {
     internalEvents.length = 0;
-    dispatchResult = null;
+    dispatchAck = null;
+    dispatchAcks.length = 0;
     dispatchError = null;
     lastDispatchContent = null;
     pmChildRef = null;
@@ -309,7 +290,12 @@ describe('task_reply 回传全链路（PM dispatch → SUB 执行 → 回执 →
         // 真实内部事件桥 → RouterService.routeEvent
         handleChildMessage(msg);
         const evt = msg as { eventType?: string; content?: { task_id?: string } };
-        if (evt.eventType === 'io.momo-studio.dispatch' && evt.content?.task_id) {
+        // 只记首条 dispatch（叫起回合的二次派发不覆盖——回执 wire 对账基准）
+        if (
+          evt.eventType === 'io.momo-studio.dispatch' &&
+          evt.content?.task_id &&
+          lastDispatchContent === null
+        ) {
           lastDispatchContent = { task_id: evt.content.task_id };
         }
       }
@@ -327,7 +313,8 @@ describe('task_reply 回传全链路（PM dispatch → SUB 执行 → 回执 →
     __resetMemoryProviderForTest();
     exitSpy.mockRestore();
     setBridgeRouter(null);
-    // 兜底清理 pending dispatch（RED 阶段 promise 未 resolve 时防止 3 分钟计时器悬挂）
+    // 兜底清理 pending 等待（wait_chains 类等待若悬挂，防计时器残留；
+    // executeDispatch 派发不等待后通常无在册等待——miss 路径零副作用）
     if (lastDispatchContent) {
       handleTaskReply({
         task_id: lastDispatchContent.task_id,
@@ -337,7 +324,7 @@ describe('task_reply 回传全链路（PM dispatch → SUB 执行 → 回执 →
     }
   });
 
-  it('sub 完成 → task_reply 经 RouterService 精确路由 → PM dispatch promise 及时 resolve', async () => {
+  it('sub 完成 → task_reply 经 RouterService 落链落行 → 回执叫起主 agent（wake 回合到达）', async () => {
     // ── 组装：真实 RouterService + 真实 AgentRunner × 2（PM + SUB） ──
     const pmConfig = makeConfig();
     const subConfig = makeConfig({
@@ -403,24 +390,41 @@ describe('task_reply 回传全链路（PM dispatch → SUB 执行 → 回执 →
     expect(replyEvt.content.body).toBe('报告完成');
     expect(replyEvt.content.reply_to).toBe('inst-pm');
 
-    // ── 断言 2：PM 子进程收到了 task-reply IPC（notifyTaskReply 转发） ──
+    // ── 断言 2（§6.2 派出即返回）：dispatch 确认对象立即返回——不再等待回执。
+    //    断言首条（用户回合的派发）；后续条目属叫起回合的再派发，不在本断言面 ──
     await vi.waitFor(
       () => {
-        expect(
-          pmChild.sent.some((m) => m.type === 'task-reply'),
-        ).toBe(true);
-      },
-      { timeout: 2000 },
-    );
-
-    // ── 断言 3：PM 的 dispatch promise 及时 resolve（核心——不是 9 分钟超时） ──
-    await vi.waitFor(
-      () => {
-        expect(dispatchResult).not.toBeNull();
+        expect(dispatchAcks.length).toBeGreaterThanOrEqual(1);
       },
       { timeout: 2000 },
     );
     expect(dispatchError).toBeNull();
-    expect(dispatchResult).toEqual({ taskId: lastDispatchContent!.task_id, status: 'completed', body: '报告完成', toolCallsUsed: 0 });
+    expect(dispatchAcks[0]).toEqual({ taskId: lastDispatchContent!.task_id, subName: 'worker' });
+
+    // ── 断言 3（结果必达，§6.4→§6.7）：回执经投递队列把主 agent 叫起来——
+    //    PM child 收到 turnKind='wake' 的叫起回合（触发语以【子 agent 结果已返回】
+    //    开头、按清单行列出链与状态；不双送回执正文） ──
+    await vi.waitFor(
+      () => {
+        expect(
+          pmChild.sent.some(
+            (m) =>
+              m.type === 'task-config' &&
+              (m as { turnKind?: string }).turnKind === 'wake',
+          ),
+        ).toBe(true);
+      },
+      { timeout: 4000 },
+    );
+    const wakeCfg = pmChild.sent.find(
+      (m) => m.type === 'task-config' && (m as { turnKind?: string }).turnKind === 'wake',
+    ) as { body?: string };
+    expect(String(wakeCfg.body).startsWith('【子 agent 结果已返回】')).toBe(true);
+    expect(String(wakeCfg.body)).toContain('- ' + lastDispatchContent!.task_id + '（已完成）：报告完成');
+    expect(String(wakeCfg.body)).not.toContain('--- 回执正文 ---');
+
+    // ── 断言 4（转发退役，AL-R15 后半）：主进程不再向主 agent 转发 task-reply——
+    //    同一条回执只经注入/叫起这一条通道到达主 agent ──
+    expect(pmChild.sent.some((m) => m.type === 'task-reply')).toBe(false);
   });
 });
