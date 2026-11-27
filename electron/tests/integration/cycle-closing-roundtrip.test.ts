@@ -1380,7 +1380,9 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     const answer = await answerHuman(questionRows[0]!.id, { decision: 'approve', text: '选方案B' }, '@o');
     expect(answer).toEqual({ disposition: 'answered' });
     // 答复足迹（同步落库）：deliverHumanAnswer 落的 human_answer 系统行恰 1 条
-    // ——「投递没落行 / 正文缺标记 / 没开新回合」三种失败在这条上分开红
+    // ——实测三种失败只有「投递没落行」在这条上分开红；「正文缺标记」红在
+    // 下方 cfg3 正文断言、【人工答复】缺失处，「没开新回合」红在上方
+    // 「答复注入开新回合」的收敛超时
     expect(
       listMessagesBySession(sessId).filter((m) => m.eventType === 'human_answer'),
     ).toHaveLength(1);

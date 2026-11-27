@@ -201,8 +201,10 @@ function anchorRowId(): number {
  *  已答复路径不在此翻状态——用真实 tryAnswer 原子门闩，见对应用例）。
  *  卡按生产形态（AL-R36）绑该链的活动 run——task-tools 的 request_human 落卡
  *  时，被问链是本会话活动任务即绑 activeRun.id（executionSessionId 对上本会话）；
- *  链被中止时该卡先命中 cancelActiveRun 的按 run 顶替（superseded）。无活动
- *  run（判定面用例的仅注册链）则不绑，与生产 boundRunId=null 分支同形。 */
+ *  链被中止时该卡先命中 cancelActiveRun 的按 run 顶替（superseded）。判定面
+ *  用例的链经真实 routeDispatch 已有活动 run，本文件的 seed 实际都会绑上
+ *  activeRun.id——「无活动 run 则不绑」的生产 boundRunId=null 回落分支在本
+ *  文件走不到，别把它当本桩的既有覆盖面。 */
 function seedLeaderQuestion(overrides: {
   cycleNo?: number;
   kind?: 'question' | 'manual_action' | 'tool_gate';
