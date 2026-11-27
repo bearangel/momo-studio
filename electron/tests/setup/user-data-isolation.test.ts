@@ -6,8 +6,9 @@
 // 宏任务）重新 getDb()，经 defaultUserDataDir() 落到真实 ~/.momo-studio/state.db；
 // getDb() 缓存连接，下一条用例拿到的是这个回落的库。整改（setup/user-data-isolation.ts
 // 第 3 条）：__setDefaultUserDataDirForTest(isolatedRoot) 让回落本身不再是真实目录。
-// 本文件四个子项分别锁：显式变量行为不变 (i)、9 个导出全覆盖 (ii)、事故形态复刻
-// (iii)、真实开库路径 (iv)。只断言路径，不真跑迁移（(iv) 开库后立即 closeDb）。
+// 本文件五个子项分别锁：显式变量行为不变 (i)、8 个解析导出全覆盖 (ii)、事故
+// 形态复刻 (iii)、真实开库路径 (iv)、vi.resetModules() 后的新模块图 (v)。
+// 只断言路径，不真跑迁移（(iv) 开库前先校验落点，开过立即 closeDb）。
 import { describe, it, expect, vi } from 'vitest';
 import os from 'node:os';
 import path from 'node:path';
@@ -97,11 +98,14 @@ describe('user-data-isolation 回归锁：env 真空窗口的回落（2026-11-27
 
   it('(iv) 真实路径：删变量后 getDb() 打开的库在 os.tmpdir() 之下（开过即关）', () => {
     delete process.env.AP_USER_DATA_DIR;
+    // 开库前先校验落点（评审 Minor 修复环 1）：锁变红时不得自己去开回落的
+    // 库——裸跑 pnpm test 时那就是用户的真实库与日志。红保持，但不碰库。
+    const expectedDbPath = pathsMod.resolveDbPath();
+    expect(under(os.tmpdir(), expectedDbPath), `resolveDbPath()=${expectedDbPath} 应在 os.tmpdir() 之下（开库前校验——不满足就不开库）`).toBe(true);
     try {
-      // PRAGMA database_list 是探针同款的库文件路径读取面（better-sqlite3 12.x
-      // 实例上无 .name 属性，旧版字段已移除）。macOS 下 /var/folders 是
-      // /private/var/folders 的符号链接，SQLite 打开文件后可能返回 realpath
-      // 化路径——比较前两边都归一到真实路径
+      // PRAGMA database_list 读的是 SQLite 实际打开的文件（探针同款读取面）。
+      // macOS 下 /var/folders 是 /private/var/folders 的符号链接，SQLite 打开
+      // 文件后可能返回 realpath 化路径——比较前两边都归一到真实路径
       const rows = getDb().prepare('PRAGMA database_list').all() as Array<{ file: string }>;
       const file = rows.map((r) => r.file).find((f) => f !== '') ?? '';
       expect(file).not.toBe('');

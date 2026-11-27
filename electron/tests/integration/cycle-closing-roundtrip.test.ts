@@ -776,7 +776,10 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     // ① 广播 abort——runChatLoop 的 abortListener 按 streamSessionId 自过滤，
     //    挂起闸门里等着的 loop 同样被解除；
     // ② 真实宏任务冲刷——abort 收尾（终态落库 / end chunk / task-end 上行）
-    //    在 env 与库仍在位的窗口内走完，不留续体到钩子之外；
+    //    在 env 与库仍在位的窗口内走完。注意 10 轮让步不是收敛保证：此刻假
+    //    时钟还装着，挂在 fake timer 上的续体不会被冲刷，而是随后被
+    //    vi.useRealTimers() 丢弃（实测每个用例收干后仍剩 1 个）——真正的
+    //    中止靠 ① 的 abort 与 ③ 的 destroy，冲刷只是给它们一个落地窗口；
     // ③ runner.destroy() 清活跃表与 safetyTimer、WarmPool.destroyAll() 回收
     //    壳 child、svc.stop() 清 RouterService 计时器（下方既有调用）。
     for (const ssi of activeLoopSsis) {
@@ -1380,9 +1383,9 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     const answer = await answerHuman(questionRows[0]!.id, { decision: 'approve', text: '选方案B' }, '@o');
     expect(answer).toEqual({ disposition: 'answered' });
     // 答复足迹（同步落库）：deliverHumanAnswer 落的 human_answer 系统行恰 1 条
-    // ——实测三种失败只有「投递没落行」在这条上分开红；「正文缺标记」红在
-    // 下方 cfg3 正文断言、【人工答复】缺失处，「没开新回合」红在上方
-    // 「答复注入开新回合」的收敛超时
+    // ——实测三种失败只有「投递没落行」在这条上分开红；「没开新回合」红在
+    // 下方「答复注入开新回合」的收敛超时，而「正文缺标记」红在更下方 cfg3
+    // 正文断言、【人工答复】缺失处（两者都在本足迹断言之下）
     expect(
       listMessagesBySession(sessId).filter((m) => m.eventType === 'human_answer'),
     ).toHaveLength(1);
