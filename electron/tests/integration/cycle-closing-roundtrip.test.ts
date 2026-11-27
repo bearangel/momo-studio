@@ -122,6 +122,7 @@ import { insertSession, addSessionMember } from '../../src/main/storage/sessions
 import { listMessagesBySession } from '../../src/main/storage/messages/repo';
 import { parseReceiptMeta } from '../../src/main/agent/receipt-meta';
 import { getTask } from '../../src/main/storage/tasks/repo';
+import { getHumanRequest, type HumanRequestRow } from '../../src/main/storage/tasks/human-requests-repo';
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
 import { emitChildIpcMessage } from '../agent/child-ipc-sim';
@@ -1695,13 +1696,16 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       title: '验收口径',
       prompt: '按原口径验收吗？',
     });
-    // 卡身份三键读库（修复环 1）：创建时快照不做数——库里的行才是权威
-    const cardInDb = (): { status: string; task_id: string | null; payload_json: string | null } =>
-      getDb()
-        .prepare('SELECT status, task_id, payload_json FROM human_requests WHERE id = ?')
-        .get(card.id) as { status: string; task_id: string | null; payload_json: string | null };
-    expect(cardInDb().task_id).toBe('T-l23');
-    expect(JSON.parse(cardInDb().payload_json ?? '{}')).toMatchObject({
+    // 卡身份三键读库（修复环 1）：创建时快照不做数——库里的行才是权威。
+    // F51（Task 13）：改走 repo 单点 getHumanRequest（camelCase 行），先断言
+    // 行在位——行缺失时以断言失败呈现，而非裸 .get() 强转后的 TypeError
+    const cardInDb = (): HumanRequestRow => {
+      const row = getHumanRequest(card.id);
+      expect(row).not.toBeNull();
+      return row!;
+    };
+    expect(cardInDb().taskId).toBe('T-l23');
+    expect(JSON.parse(cardInDb().payloadJson ?? '{}')).toMatchObject({
       cycleRef: { cycleNo: 1, anchorRowId: anchorRowId() },
     });
     // 有活动 run → requestHuman 内部 enterWaitingHuman（任务行等人）；子回合
@@ -1725,9 +1729,13 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     expect(
       systemRows().filter((r) => r.taskId === 'T-l23' && r.body.includes('【需裁决】')),
     ).toHaveLength(0);
-    const summaryL23 = JSON.parse(
-      systemRows().find((r) => r.eventType === 'cycle_summary')!.body,
-    ) as { verdicts: Array<{ taskId: string; outcome: string; note: string }> };
+    // F51（Task 13）：汇总行先断言在位——行缺失时以断言失败呈现，而非
+    // .find(…)!.body 的 TypeError
+    const summaryRow = systemRows().find((r) => r.eventType === 'cycle_summary');
+    expect(summaryRow).toBeDefined();
+    const summaryL23 = JSON.parse(summaryRow!.body) as {
+      verdicts: Array<{ taskId: string; outcome: string; note: string }>;
+    };
     expect(summaryL23.verdicts).toEqual([
       { taskId: 'T-l23', outcome: 'escalated', note: '队长已代问用户，等待答复' },
     ]);

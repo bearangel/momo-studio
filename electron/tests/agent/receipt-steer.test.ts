@@ -22,8 +22,10 @@
 //   ⑩ Task 13 补锁：空 / 非字符串正文两格形状门（L4——空正文照常注入并回
 //     已读；非字符串整条被 typeof 门忽略）与 AL-R15 的 failed 变体（L31——
 //     解除在册等待不分状态，completed / needs_input 见 ④⑨，cancelled 见 L33）
-//   ⑪ Task 13 三段补锁：预算追扣的「多扣」方向变体（L34——追扣后余量仍为
-//     正 → stop；「少扣」方向由 ⑥ 的 I-1 专锁）
+//   ⑪ Task 13 三段补锁：预算追扣的方向分辨（L34「=」锁——第 3 轮 2 工具把
+//     追扣后余量恰好耗到 0，「多扣」红在第 4 轮请求长度断言、「少扣」红在其
+//     finishReason 断言；L35——发生过非零追扣而余量为正的回合收尾必为 stop，
+//     误报 budget_exhausted 红在该断言）
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 repo；runChatLoop /
 // executeDispatch（派出即返回）/ handleTaskReply 全走真实实现；mock 只落
@@ -890,17 +892,20 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
   });
 
   it('追扣后余量仍为正的变体：预算 12 = 预扣 2 + 1 工具 + 追扣 3+4 → 余 2 → 第 3 轮恰耗完', async () => {
-    // L34（Task 13）：I-1 的「=」锁只咬「少扣」方向——追扣 ×2（多扣）在全量
-    // 下零红（runtime-entry 写明「预算也只记 drain 一处」，若将来到达点与 drain
-    // 各扣一次没有任何用例会红）。
+    // L34（Task 13）：I-1 的「=」锁咬不到「多扣」方向——追扣 ×2（多扣）此前
+    // 在全量下零红（runtime-entry 写明「预算也只记 drain 一处」，若将来到达
+    // 点与 drain 各扣一次没有任何用例会红）；本变体收紧后该形态红在下方第 4
+    // 轮请求长度断言，「少扣」方向也红在本变体的 finishReason 断言。
     // 修复环 1 收紧为「=」锁：第 3 轮调 2 个工具，把追扣后的余量恰好耗到 0——
     // 正确行为下两工具都执行、两个工具结果都进入第 4 轮请求（budget 归 0 后
     // 第 4 轮不带 tools，机械收尾 budget_exhausted）。变异「第一笔追扣多扣 1」
     // （余 9-8=1）：第 3 轮第 2 个工具执行前的预算检查（:2083）直接终止回合
     // ——不发第 4 轮请求，第 4 轮长度断言与两工具结果断言红；追扣 ×2（余
     // 9-14=-5）第 3 轮第 1 个工具前即终止，同样红。「少扣 / 丢追扣」（余量
-    // >0）方向由 I-1 专锁（少扣时第 4 轮带 tools → 模型正常收尾 stop，
-    // finishReason 断言红）。注入时序与 I-1 同款（受控门——round-2 流开始前
+    // >0）本变体同样分辨（少扣时第 4 轮带 tools → 模型正常收尾 stop，
+    // finishReason 断言红）；「发生过非零追扣而余量为正就误报
+    // budget_exhausted」由下方 L35 变体专锁（I-1 变体二的追扣为零，锁不到
+    // 这个方向）。注入时序与 I-1 同款（受控门——round-2 流开始前
     // 停靠，派发已完成、真实链 id 在位）。
     let releaseRound2!: () => void;
     const round2Gate = new Promise<void>((r) => {
@@ -944,6 +949,52 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     // budget_exhausted）：任一追扣丢失或算术缩水则余量 >0 → 第 4 轮带 tools
     // → 模型正常收尾 stop，此断言红（「少扣」方向的兜底分辨力）
     expect(endChunks().at(-1)!.finishReason).toBe('budget_exhausted');
+  });
+
+  it('L35：发生过非零追扣而余量仍为正 → 正常收尾 stop（误报 budget_exhausted 专锁）', async () => {
+    // L35（Task 13）：L34 的「=」锁在算术上锁不了「余量为正」方向——
+    // 「发生过追扣就误报 budget_exhausted」的回归在既有用例里零红：I-1 变体
+    // 二的回执 toolCallsUsed=0（零追扣，其 stop 断言锁的是「无追扣」形态）、
+    // L34 / L6 / AL-R14 的收尾本就预期 budget_exhausted。本变体补上窄锁：
+    // 非零追扣（3+4）之后余量 2 > 0，第 3 轮文本收尾 → finishReason 必须是
+    // stop。变异「收尾判定混入『发生过追扣』条件」（任何发生过追扣的回合都
+    // 报 budget_exhausted）全文件仅本变体红。
+    // 预算 12 = 预扣 2（双链派发）+ 1 工具 + 追扣 3+4 → 余 2。注入时序与
+    // L34 / I-1 同款（受控门——round-2 流开始前停靠，派发已完成、真实链 id
+    // 在位）。
+    let releaseRound2!: () => void;
+    const round2Gate = new Promise<void>((r) => {
+      releaseRound2 = r;
+    });
+    mockRounds([
+      {
+        deltas: [
+          toolUse('cD1', 'dispatch:ui', { task: '链一' }),
+          toolUse('cD2', 'dispatch:fe', { task: '链二' }),
+          done('tool_use'),
+        ],
+      },
+      { deltas: [toolUse('cT1', 'read_file', { path: 'a.txt' }), done('tool_use')], gate: round2Gate },
+      { deltas: [text('余量充足，正常收尾'), done('stop')] },
+    ]);
+    const loopPromise = runLoop('ss-rc-18', { maxToolCalls: 12 });
+    // round-1 派发完成：真实链 id 已知（buildDispatchMessage 单点生成）
+    await vi.advanceTimersByTimeAsync(0);
+    const ids = dispatchContents().map((c) => c.task_id as string);
+    expect(ids).toHaveLength(2);
+    emitReceiptSteer('ss-rc-18', ids[0]!, 'completed', '链一结果', { toolCallsUsed: 3 });
+    emitReceiptSteer('ss-rc-18', ids[1]!, 'completed', '链二结果', { toolCallsUsed: 4 });
+    releaseRound2();
+    await loopPromise;
+    // 追扣真实发生的前提自证：第 3 轮请求存在，且两条回执行都在其中
+    //（drain 已消费——否则「发生过追扣」的前提不成立，断言失真）
+    expect(chatStreamMessages()).toHaveLength(3);
+    const round3 = chatStreamMessages()[2]!;
+    expect(round3).toContainEqual({ role: 'user', content: '[子 agent 已返回] 链一结果' });
+    expect(round3).toContainEqual({ role: 'user', content: '[子 agent 已返回] 链二结果' });
+    // 余量 2 > 0 → 正常收尾 stop：收尾判定混入「发生过追扣」的变异下此处
+    // 变 budget_exhausted，即此断言红
+    expect(endChunks().at(-1)!.finishReason).toBe('stop');
   });
 
   it('I-4b 接线锁：注入清除本地在途——派出 → 注入 → 同链追问成功（不再被「上一轮仍在进行中」拒绝）', async () => {
