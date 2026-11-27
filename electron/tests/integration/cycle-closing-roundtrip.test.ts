@@ -61,11 +61,15 @@ vi.mock('../../src/main/memory/extraction', () => ({
 
 // router-bootstrap 单例打桩：生产 deliverHumanAnswer 的投递落点是
 // getRouterService()（router-bootstrap 模块单例）——测试没有走 bootstrap 装配，
-// 用 vi.hoisted 容器把单例指到测试组装的 RouterService（⑤ 答复续作依赖它）
+// 用 vi.hoisted 容器把单例指到测试组装的 RouterService（⑤ 答复续作依赖它）。
+// importOriginal 展开真实模块、只覆盖 getRouterService 一项——整模块替换会把
+// ensureRouterService / destroyRouterService 等其余导出一起打掉，用例面与
+// 生产模块形状脱钩
 const routerHolder = vi.hoisted(() => ({ svc: null as null | { routeUserChat: (input: unknown) => Promise<void> } }));
-vi.mock('../../src/main/agent/router-bootstrap', () => ({
-  getRouterService: () => routerHolder.svc,
-}));
+vi.mock('../../src/main/agent/router-bootstrap', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/agent/router-bootstrap')>();
+  return { ...actual, getRouterService: () => routerHolder.svc };
+});
 
 // 必须在 import runtime-entry 之前 mock llm-provider（vi.mock 会被 hoist）
 vi.mock('../../src/main/agent/llm-provider', () => ({
@@ -73,7 +77,7 @@ vi.mock('../../src/main/agent/llm-provider', () => ({
 }));
 
 import { createLLMProvider } from '../../src/main/agent/llm-provider';
-import type { StreamDelta } from '../../src/main/agent/llm-provider';
+import type { StreamDelta, LLMToolCall } from '../../src/main/agent/llm-provider';
 import * as runtimeEntryMod from '../../src/main/agent/runtime-entry';
 import type { RuntimeContext } from '../../src/main/agent/runtime-entry';
 import type { RuntimeConfig, TaskConfig } from '../../src/main/agent/runtime-config';
@@ -123,13 +127,6 @@ import { emitChildIpcMessage } from '../agent/child-ipc-sim';
 const { runTaskChatLoop } = runtimeEntryMod;
 import { answerHuman, setHumanAnswerDelivery } from '../../src/main/task/lifecycle-runs';
 import { deliverHumanAnswer } from '../../src/main/task/human-answer-inject';
-import { executeFollowup } from '../../src/main/agent/dispatch-wait';
-
-/** ⑤ 的链 id（运行时赋值——答复轮的 followup 下达引用，taskId 由
- *  buildDispatchMessage 单点生成、测试侧拿不到字面量） */
-let CHAIN_TASK_ID = '';
-
-
 
 // === 常量（与生产对齐） ===
 
@@ -388,7 +385,6 @@ function anchorPayloadOf(sessionId: string, cycleNo: number): {
   }
 }
 
-
 /** 锚点行 rowid（问题包 cycleRef / 汇总卡 questionBundleRef 的对账键） */
 function anchorRowId(): number {
   const row = getDb()
@@ -418,15 +414,6 @@ function subInstOf(taskId: string, chainIds: string[]): string {
  * resolve（终审 I-3 实证 probe），必须用 faking 前捕获的真身 */
 const realSetImmediate = setImmediate.bind(globalThis);
 
-/** 真实 setTimeout 真身（fake timers 劫持前捕获——第 4 组冷 spawn 需要真实时钟转动） */
-const realSetTimeout = setTimeout.bind(globalThis);
-
-/** 真实时钟等待（fake timers 期间给真实异步——如 WarmPool 冷 spawn 的真实
- *  fork——留出完成时间；settleUntil 的 fake 窗口只有 ~85ms 真实时长） */
-function realSleep(ms: number): Promise<void> {
-  return new Promise((resolve) => realSetTimeout(resolve, ms));
-}
-
 /** fake 时钟下的确定性收敛：小步推进直至谓词成立。每步先真实事件循环让步
  * （微任务+macrotask 双冲刷）再推进 fake 时钟——fork 池高负载下真实 hop
  * 慢于 fake 时钟步进，纯 fake 步进会饿死链路中的真实回调段（终审 I-3①）；
@@ -439,7 +426,6 @@ async function settleUntil(pred: () => boolean, what: string, maxMs = 20_000): P
   }
   if (!pred()) {
     // 超时诊断快照（事件面/上行面/队长轮次——失败排查的一手现场）
-     
     console.error('settleUntil 超时现场', {
       what,
       internalEvents: internalEvents.map(
@@ -456,7 +442,14 @@ async function settleUntil(pred: () => boolean, what: string, maxMs = 20_000): P
 
 // === LLM mock：脚本轮 + 函数轮 ===
 
-type ChatMsg = { role: string; toolCallId?: string; content: string };
+type ChatMsg = {
+  role: string;
+  toolCallId?: string;
+  content: string;
+  /** role='assistant' 时的工具调用列表（LLMToolCall 原样——链 id 从
+   *  request_human 调用参数回取的消费面） */
+  toolCalls?: LLMToolCall[];
+};
 
 /** 单轮脚本：静态 delta 序列，或按本轮 messages 动态产出（真实 taskId 驱动） */
 type RoundScript = StreamDelta[] | ((msgs: ChatMsg[]) => StreamDelta[]);
@@ -579,7 +572,6 @@ function installLlm(pmRounds: RoundScript[], opts?: { subRounds?: RoundScript[] 
       return {
         chat: vi.fn(),
         chatStream: vi.fn(async function* (msgs: unknown): AsyncGenerator<StreamDelta> {
-           
           // 快照：runChatLoop 跨轮复用并增长同一 messages 数组——按引用存会看到
           // 后续轮追加的 tool 行，断言口径失真
           pmChatCalls.push(
@@ -750,6 +742,11 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       process.off('message', prodListener);
       prodListener = null;
     }
+    // ⑤ 的进程级模块态复位（setHumanAnswerDelivery / routerHolder.svc 是模块
+    // 单例——生产由 destroyRouterService 同款注销写法归 null；不清会残留到
+    // 同文件后续用例的投递面）
+    setHumanAnswerDelivery(null);
+    routerHolder.svc = null;
     setRunnerIdleHandler(null);
     svc?.stop();
     svc = null;
@@ -1024,6 +1021,23 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
 
 
   it('⑤ 队长代问全链（AL-R34 前提 + AL-R35 放行）：needs_input 例外叫起 → wake 回合代问（任务行 waiting_human）→ natural 闭合不中止代问链（卡保持 pending）→ 用户答复 answered → 答复回合 dispatch_followup（新锚点 #2）→ 交付回执叫起 → 验收 → 周期 #2 闭合', async () => {
+    // W1：答复回合 dispatch_followup 的工具结果原文（工具结果轮脚本记录进此处，
+    // 用例体断言确认文案——mock 内的 expect 会被回合错误处理吞掉）
+    let followupToolResult = '';
+    // W2：收工轮 LLM 入口取样的真中间态快照（「代问成功、尚未收工」只存在于
+    // 此刻；用例体在流程结束后逐项断言，不在 mock 里写 expect）
+    let midSnapshot: {
+      visited: boolean;
+      chainId: string;
+      anchorStatus: string | undefined;
+      laneBusy: boolean;
+      taskStatus: string | undefined;
+      runs: Array<{ status: string }>;
+      questionCards: Array<{ id: string; status: string; task_id: string | null; payload_json: string | null }>;
+      registry: { status: string | undefined; outcome: string | undefined } | null;
+      escalationCount: number;
+      summaryCount: number;
+    } | null = null;
     // AL-R34（设计 §6.10 修订注）：代问只对「请求裁决」的链成立——已提交待验收
     // 的链不走代问（验收权在主 agent）。AL-R35（设计 §6.6）：已代问的链不随
     // 周期闭合中止——链继续等用户、问题包保持 pending；用户答复经注入分流回到
@@ -1067,42 +1081,89 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
         },
         // 代问完成 → 收工。收工文本按 request_human 的工具结果分流：成功
         // （{"status":"waiting"}——enterWaitingHuman 未抛，AL-R34 合法前提的
-        // 直接证据）产出区分标记文案；失败产出失败标记（测试据此断言工具成功）
+        // 直接证据）产出区分标记文案；失败产出失败标记（测试据此断言工具成功）。
+        // 本函数是收工轮的 LLM 入口——「代问成功、尚未收工」的真中间态只存在
+        // 于此刻（request_human 已落卡、空闲边沿尚未判定、周期未闭合）：在此
+        // 取快照（各项值深拷贝进用例作用域），用例体在流程结束后逐项断言
+        // （不在 mock 里写 expect——mock 内抛错会被回合错误处理吞掉，变异时不红）
         (msgs) => {
           const ok = msgs.some(
             (m) => m.role === 'tool' && m.content.includes('"status":"waiting"'),
           );
+          // 链 id 同样从上下文取：本回合 msgs 里就有本轮 request_human 调用
+          // 的 assistant 记录（toolCalls[].arguments.relatedTaskId）
+          const ctxChainId = String(
+            msgs
+              .flatMap((m) => (m.role === 'assistant' ? m.toolCalls ?? [] : []))
+              .find((tc) => tc.name === 'request_human')?.arguments['relatedTaskId'] ?? '',
+          );
+          const reg = ctxChainId ? dispatchRegistry.get(ctxChainId) : undefined;
+          midSnapshot = {
+            visited: true,
+            chainId: ctxChainId,
+            anchorStatus: anchorPayload()?.status,
+            laneBusy: getLaneOf(sessId, 'inst-pm') !== null,
+            taskStatus: ctxChainId ? getTask(ctxChainId)?.status : undefined,
+            runs: ctxChainId
+              ? (
+                  getDb()
+                    .prepare('SELECT status FROM task_runs WHERE task_id = ?')
+                    .all(ctxChainId) as Array<{ status: string }>
+                ).map((r) => ({ ...r }))
+              : [],
+            questionCards: (
+              getDb()
+                .prepare(
+                  `SELECT id, status, task_id, payload_json FROM human_requests
+                   WHERE session_id = ? AND kind = 'question'`,
+                )
+                .all(sessId) as Array<{
+                id: string;
+                status: string;
+                task_id: string | null;
+                payload_json: string | null;
+              }>
+            ).map((r) => ({ ...r })),
+            registry: reg ? { status: reg.status, outcome: reg.outcome } : null,
+            escalationCount: listCycleEscalations(sessId, 1).length,
+            summaryCount: systemRows().filter((r) => r.eventType === 'cycle_summary').length,
+          };
           return ok
             ? textRound('已代问用户（代问工具成功），等答复期间先收工')
             : textRound('（代问工具失败——异常路径兜底终文）');
         },
-        // 答复回合（第 4 组）：答复经 deliverHumanAnswer 注入分流开新回合——
-        // 上下文末条 user 即【人工答复】行。此处断言「答复作为一轮 user 输入
-        // 到达」，并直调真实 executeFollowup 下达（§6.10 代问教学；校验/追问行
-        // 落库/派发全真实——orchestration-e2e 同款直调先例；runChatLoop 工具
-        // 循环路径的 followup 在本仓库无独立锁，维持现状）
+        // 答复回合（第 4 组）：答复经 deliverHumanAnswer 注入分流开新回合，
+        // 上下文末条 user 即【人工答复】行。本轮经 runChatLoop 的工具循环真实
+        // 发出 dispatch_followup（§6.10 代问教学；校验/追问行落库/派发全真实
+        // ——此前直调 executeFollowup 不经过工具循环，确认与失败文案都被空
+        // 回调丢弃）。链 id 从上下文取：队长此前的 request_human 调用参数里
+        // 就有 relatedTaskId（§6.7 清单行解析的产物，跨模块 ID 契约），不借
+        // 测试闭包变量
         (msgs) => {
-          const answerMsg = [...msgs]
-            .reverse()
-            .find((m) => m.role === 'user' && m.content.includes('【人工答复】'));
-          expect(answerMsg).toBeDefined();
-          expect(answerMsg!.content).toContain('选方案B');
-          if (!CHAIN_TASK_ID) return textRound('（链 id 未就绪——兜底终文）');
-          executeFollowup(
-            CHAIN_TASK_ID,
-            '用户已答复：选方案B',
-            makeConfig(),
-            sessId,
-            'ss-pm-fu-pm',
-            'ss-pm-fu-sub',
-          ).then(
-            (ack) => {
-               
-            },
-            (err: unknown) => {
-               
-            },
+          const ctxChainId = String(
+            msgs
+              .flatMap((m) => (m.role === 'assistant' ? m.toolCalls ?? [] : []))
+              .find((tc) => tc.name === 'request_human')?.arguments['relatedTaskId'] ?? '',
           );
+          if (!ctxChainId) return textRound('（上下文未见 request_human 调用——兜底终文）');
+          return [
+            {
+              type: 'tool_use',
+              toolCall: {
+                id: 'c-fu',
+                name: 'dispatch_followup',
+                arguments: { taskId: ctxChainId, question: '用户已答复：选方案B' },
+              },
+            } as StreamDelta,
+            { type: 'done', finishReason: 'tool_use' } as StreamDelta,
+          ];
+        },
+        // 工具结果回合：dispatch_followup 的工具结果原文记录进用例作用域
+        // （成功 = followupAckText 确认文案；失败 = 「工具执行失败: …」带真因
+        // ——用例体据此断言），随后终文收工
+        (msgs) => {
+          followupToolResult =
+            msgs.find((m) => m.role === 'tool' && m.toolCallId === 'c-fu')?.content ?? '';
           return textRound('已把用户的决定下达给子 agent，等它返回');
         },
         // 验收回合（交付回执的攒齐叫起 / 收尾提醒变体）：从触发语解析可验收链
@@ -1132,8 +1193,8 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       {
         // 子 agent 剧本：回合内真实执行 request_adjudication（signalAdjudication
         // 由 runTaskChatLoop 按 dispatchContext 注入）→ 回合以 needs_input +
-        // 裁决载荷收尾（runtime-entry §5.2 换装真实执行）；followup 交付轮按
-        // 内容分流（答复后续作的子流）
+        // 裁决载荷收尾（runtime-entry §5.2 换装真实执行）；后续两段按剧本下标
+        // 顺序消费——followup 追问轮回复、再交付轮（第 2 轮 completed）
         subRounds: [
           [
             {
@@ -1173,7 +1234,6 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
 
     await settleUntil(() => dispatchContents().length >= 1, 'dispatch 事件发出');
     const chainId = dispatchContents()[0]!.task_id as string;
-    CHAIN_TASK_ID = chainId;
     await settleUntil(
       () => dispatchRegistry.get(chainId)?.outcome === 'needs_input',
       '链 needs_input 落定',
@@ -1203,8 +1263,12 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       ),
     ).toBe(true);
 
-    // ── 第 1 组（代问成功、尚未收工）：任务行 waiting_human；恰一张 pending
-    //    question 卡 + cycleRef（AL-R35 缺陷的前半段现场）──
+    // ── 闭合后（AL-R35 放行；原「第 1 组」断言实测在闭合后才求值——撤掉放行
+    //    判据时首红就在卡状态断言上、与第 2 组字段逐项相同，已并入本组）——
+    //    锚点 closed；卡恰一张、pending、绑该链、cycleRef 指锚点（M9 孤儿卡
+    //    回归锁）；任务行仍 waiting_human；registry 仍 in_flight+needs_input；
+    //    汇总卡 escalated（note=代问原文）+ questionBundleRef ──
+    await settleUntil(() => anchorPayload()?.status === 'closed', 'natural 闭合（代问链已表态）');
     const questionRows = getDb()
       .prepare(
         `SELECT id, status, task_id, payload_json FROM human_requests
@@ -1215,21 +1279,10 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     expect(questionRows).toHaveLength(1);
     expect(questionRows[0]!.status).toBe('pending');
     expect(questionRows[0]!.task_id).toBe(chainId);
-    const questionRow = questionRows[0]!;
-    expect(JSON.parse(questionRow.payload_json ?? '{}')).toMatchObject({
+    expect(JSON.parse(questionRows[0]!.payload_json ?? '{}')).toMatchObject({
       cycleRef: { cycleNo: 1, anchorRowId: anchorRowId() },
     });
     expect(getTask(chainId)!.status).toBe('waiting_human');
-
-    // ── 第 2 组（natural 闭合后：AL-R35 放行）——锚点 closed；任务行仍是
-    //    waiting_human；卡仍 pending；registry 仍 in_flight+needs_input；
-    //    汇总卡 escalated（note=代问原文）+ questionBundleRef ──
-    await settleUntil(() => anchorPayload()?.status === 'closed', 'natural 闭合（代问链已表态）');
-    expect(getTask(chainId)!.status).toBe('waiting_human');
-    const cardAfter = getDb()
-      .prepare('SELECT status FROM human_requests WHERE id = ?')
-      .get(questionRow.id) as { status: string };
-    expect(cardAfter.status).toBe('pending');
     expect(dispatchRegistry.get(chainId)).toMatchObject({ status: 'in_flight', outcome: 'needs_input' });
     const summary = JSON.parse(systemRows().find((r) => r.eventType === 'cycle_summary')!.body) as {
       variant: string;
@@ -1246,33 +1299,63 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       rigs.pmRigs.flatMap((r) => r.sent).filter((m) => String(m?.type ?? '').startsWith('cycle-guard')),
     ).toHaveLength(0);
 
-    // ── 第 3 组（用户答复）：answerHuman disposition=answered（AL-R35 修复前
-    //    是 stale——问题卡已被顶替的病理面）；卡变 answered；任务行按
-    //    resumeFromWaiting 恢复 in_progress ──
-    // ── 第 4 组（AL-R35 下游全链，正式用例）：生产 deliverHumanAnswer 接线 →
-    //    答复作为一轮 user 输入注入新回合 → 队长 dispatch_followup 下达 →
-    //    新锚点 #2 含该链 → 子 agent 交付回执叫起 → 验收 → 周期 #2 闭合 ──
+    // ── 接回三把断言（闭合之后、用户答复之前的时点）──
+    const escalated = listCycleEscalations(sessId, 1).find((e) => e.taskId === chainId);
+    expect(escalated).toBeDefined();
+    expect(escalated).toMatchObject({ source: 'leader', cycleNo: 1 });
+    expect(receiptRows().filter((r) => r.taskId === chainId)).toHaveLength(1);
+    expect(systemRows().filter((r) => r.eventType === 'cycle_anchor')).toHaveLength(1);
+
+    // ── 真中间态快照复盘（取样点 = 收工轮 LLM 入口：代问已落卡、尚未收工、
+    //    周期未闭合——原「第 1 组」断言挪入此快照后不再有「闭合后才求值」的
+    //    时序失真）──
+    expect(midSnapshot).not.toBeNull();
+    expect(midSnapshot!.visited).toBe(true);
+    expect(midSnapshot!.chainId).toBe(chainId);
+    expect(midSnapshot!.anchorStatus).toBe('open');
+    expect(midSnapshot!.laneBusy).toBe(true);
+    expect(midSnapshot!.taskStatus).toBe('waiting_human');
+    expect(midSnapshot!.runs).toEqual([{ status: 'waiting_human' }]);
+    expect(midSnapshot!.questionCards).toHaveLength(1);
+    expect(midSnapshot!.questionCards[0]).toMatchObject({ status: 'pending', task_id: chainId });
+    expect(JSON.parse(midSnapshot!.questionCards[0]!.payload_json ?? '{}')).toMatchObject({
+      cycleRef: { cycleNo: 1, anchorRowId: anchorRowId() },
+    });
+    expect(midSnapshot!.registry).toMatchObject({ status: 'in_flight', outcome: 'needs_input' });
+    expect(midSnapshot!.escalationCount).toBe(0);
+    expect(midSnapshot!.summaryCount).toBe(0);
+
+    // ── 用户答复（AL-R35 修复前 disposition 是 stale——问题卡已被顶替的病理
+    //    面）；卡变 answered；任务行按 resumeFromWaiting 恢复 in_progress ──
     setHumanAnswerDelivery(deliverHumanAnswer);
-    // 等 wake 回合收尾清车道（getLaneOf 清空 = 流已收尾）——否则答复注入走
-    // steer 打进正在收尾的流里丢失（与回合收尾竞速）
+    // 等 wake 回合收尾清车道（getLaneOf 清空 = 流已收尾）——车道在册时
+    // routeUserChat 走 steer 注入既有回合，清空后才回落开新回合
     await settleUntil(() => getLaneOf(sessId, 'inst-pm') === null, 'wake 回合收尾清车道');
-    const answer = await answerHuman(questionRow.id, { decision: 'approve', text: '选方案B' }, '@o');
-     
+    const answer = await answerHuman(questionRows[0]!.id, { decision: 'approve', text: '选方案B' }, '@o');
     expect(answer).toEqual({ disposition: 'answered' });
     const cardAnswered = getDb()
       .prepare('SELECT status FROM human_requests WHERE id = ?')
-      .get(questionRow.id) as { status: string };
+      .get(questionRows[0]!.id) as { status: string };
     expect(cardAnswered.status).toBe('answered');
     await settleUntil(() => getTask(chainId)!.status === 'in_progress', '任务行恢复执行');
-    // 答复回合开启（第 3 条 task-config）；followup 派出（第 2 条 dispatch，
-    // followup_round 标记）。冷 spawn 需真实时钟——先真实让步 400ms
-    await realSleep(400);
+    // 答复回合开启（第 3 条 task-config，正文 = 注入触发语）
     await settleUntil(
       () => rigs.pmRigs.flatMap((r) => sentTaskConfigs(r.sent)).length >= 3,
       '答复注入开新回合',
     );
-     
-    await realSleep(400);
+    // 答复作为一轮 user 输入到达主 agent：第 3 条 task-config 正文即注入触发语
+    // 【人工答复】行（含答复决定原文）
+    const cfg3 = rigs.pmRigs.flatMap((r) => sentTaskConfigs(r.sent))[2] as { body?: string };
+    expect(String(cfg3?.body)).toContain('【人工答复】');
+    expect(String(cfg3?.body)).toContain('选方案B');
+    // 工具循环真实执行 dispatch_followup：等脚本工具结果轮记录下原文
+    await settleUntil(() => followupToolResult !== '', '答复回合进入工具结果轮');
+    // 工具结果原文 = 确认文案（followupAckText——校验 a/b/c 全过的直接证据），
+    // 非失败原因（目标解析失败的变异在这里红，失败文案整体可见，不是一句
+    // settle 超时）
+    expect(followupToolResult).toBe(`已发出追问：${chainId}。回复到达后系统会自动通知你。`);
+    expect(followupToolResult).not.toContain('工具执行失败');
+    // followup 派出（第 2 条 dispatch，followup_round 标记）
     await settleUntil(() => dispatchContents().length >= 2, 'followup 派出');
     const followupEvt = dispatchContents()[1]!;
     expect(followupEvt.task_id).toBe(chainId);
@@ -1282,7 +1365,6 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     expect(anchorPayloadOf(sessId, 2)).toMatchObject({ cycleNo: 2, taskIds: [chainId] });
     expect(anchorPayloadOf(sessId, 1)?.status).toBe('closed');
     // 子 agent 交付 → 第 2 轮 completed 回执行落行（round 1 needs_input + round 2 completed）
-    await realSleep(400);
     await settleUntil(
       () => receiptRows().filter((r) => r.taskId === chainId).length >= 2,
       '第 2 轮交付回执落行',
@@ -1292,7 +1374,6 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       .map((r) => parseReceiptMeta(r.contextJson));
     expect(metas.map((m) => `${m!.round}:${m!.status}`)).toEqual(['1:needs_input', '2:completed']);
     // 第 2 轮完成 → 攒齐归零叫起一次：第 4 条 task-config 正文以【子 agent 结果已返回】开头
-    await realSleep(400);
     await settleUntil(
       () => rigs.pmRigs.flatMap((r) => sentTaskConfigs(r.sent)).length >= 4,
       '交付回执叫起第 4 回合',
@@ -1307,11 +1388,6 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     ) as { cycleNo: number; verdicts: Array<{ taskId: string; outcome: string }> };
     expect(summary2.cycleNo).toBe(2);
     expect(summary2.verdicts).toEqual([expect.objectContaining({ taskId: chainId, outcome: 'accepted' })]);
-
-    // ── 第 4 组（加分项）撤下，现象记入报告「需要裁定」：答复注入的新回合
-    //    在本夹具下不启动 LLM 轮（task-config 已到壳、无 start chunk、无
-    //    roundError、无 LLM 轮——疑似 fake timers × 沙箱探测单飞的夹具交互，
-    //    未证实；不迁就、不改生产）──
   });
 
   it('④ 恢复：挂起期 kill 队长 → 重启对账 → 唤醒重派 → 提醒列出跨重启已完链 → accept 聚合 → natural 闭合', async () => {
