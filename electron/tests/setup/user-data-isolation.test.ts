@@ -8,7 +8,7 @@
 // 第 3 条）：__setDefaultUserDataDirForTest(isolatedRoot) 让回落本身不再是真实目录。
 // 本文件四个子项分别锁：显式变量行为不变 (i)、9 个导出全覆盖 (ii)、事故形态复刻
 // (iii)、真实开库路径 (iv)。只断言路径，不真跑迁移（(iv) 开库后立即 closeDb）。
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
@@ -112,5 +112,17 @@ describe('user-data-isolation 回归锁：env 真空窗口的回落（2026-11-27
     } finally {
       closeDb();
     }
+  });
+
+  it('(v) vi.resetModules() 之后的新 paths 实例仍落 os.tmpdir() 之下', async () => {
+    // 评审 Important 修复环 1：注入值曾存模块级变量——reset 后动态 import 的
+    // 全新 paths 实例里它是 undefined，回落变回 <HOME>/.momo-studio（实测
+    // resource-ops-restart / preload-hub-channel-contract / single-instance
+    // 三个文件的 reset 后新库都曾落到一次性 HOME）。改进程级槽位后此锁转绿。
+    // 放在文件末尾：resetModules 会影响其后导入的模块，不影响前四条用例。
+    delete process.env.AP_USER_DATA_DIR;
+    vi.resetModules();
+    const fresh = await import('../../src/main/paths');
+    expect(under(os.tmpdir(), fresh.resolveDbPath()), `reset 后新实例的 resolveDbPath()=${fresh.resolveDbPath()} 应在 os.tmpdir() 之下`).toBe(true);
   });
 });

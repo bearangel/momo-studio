@@ -21,9 +21,13 @@
 // setupDb() 之后拿到的就是这个回落的库，迁移与夹具全写进了真实目录。原
 // 「??= + beforeEach 钉变量」防不住：测试框架在相邻钩子之间会让出微任务
 // 队列，残留续体恰好在那条缝里调用同步的 getDb()；vi.mock / 单独覆盖
-// resolveUserDataDir 也防不住：paths.ts 的 9 个导出全部内部绑模块局部函数。
-// 现在为什么够了：回落本身不再是真实目录，与钩子顺序、微任务时序无关，
-// 9 个导出全覆盖（生产路径注入值恒为 undefined，行为逐字不变）。
+// resolveUserDataDir 也防不住：paths.ts 的 8 个解析导出全部内部绑模块局部
+// 函数。现在为什么够了：回落本身不再是真实目录，与钩子顺序、微任务时序
+// 无关；注入值存进程级槽位，覆盖本 vitest worker 内的全部模块图——包括
+// vi.resetModules() 之后动态 import 的新实例（修复环 1：模块级变量会被
+// reset 重建的图重置，resource-ops-restart 等三个文件实测踩中）。
+// 覆盖面边界：测试 fork / spawn 出来的真实子进程有自己的模块图，靠 env
+// 继承隔离，不在本注入口覆盖面内。生产路径注入值恒无写入者，行为逐字不变。
 import { beforeEach } from 'vitest';
 import os from 'node:os';
 import path from 'node:path';

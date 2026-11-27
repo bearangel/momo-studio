@@ -3,12 +3,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 
-// 测试注入口的存储（__setDefaultUserDataDirForTest 写入）。生产路径下恒为
-// undefined——defaultUserDataDir() 的回落行为逐字不变（2026-11-27 事故整改 A1）。
-let injectedDefaultUserDataDir: string | undefined;
+// 测试注入口的存储（2026-11-27 事故整改 A1；修复环 1 改进程级槽位）。
+// 为什么不用模块级变量：vi.resetModules() 会重建模块图，reset 后动态 import
+// 到的全新 paths 实例里模块级变量是 undefined，回落又变回 os.homedir() ——
+// 实测受影响：resource-ops-restart / preload-hub-channel-contract /
+// single-instance 三个测试文件的 reset 后新实例都曾落到 <HOME>/.momo-studio。
+// Symbol.for 进程级槽位跨模块图存活；生产代码没有写入者，回落行为逐字不变。
+const INJECTED_SLOT = Symbol.for('momo-studio.paths.injectedDefaultUserDataDir');
+const slot = globalThis as unknown as Record<symbol, string | undefined>;
 
 function defaultUserDataDir(): string {
-  return injectedDefaultUserDataDir ?? path.join(os.homedir(), '.momo-studio');
+  return slot[INJECTED_SLOT] ?? path.join(os.homedir(), '.momo-studio');
 }
 
 /**
@@ -20,13 +25,14 @@ function defaultUserDataDir(): string {
  * 用例的残留异步恰在该窗口重新 getDb()，夹具数据写进了真实
  * ~/.momo-studio/state.db，并被下一条用例的缓存连接复用。
  *
- * 为什么在模块内注入而不是 vi.mock / 全局钉变量：本模块 9 个导出全部内部
- * 调用 resolveUserDataDir()（绑模块内局部函数），mock 单个导出拦不住其余；
- * 钩子里重设 env 也挡不住相邻钩子之间微任务队列让步缝里的同步调用。注入
- * 之后回落本身不再是真实目录，与钩子顺序、微任务时序无关。
+ * 为什么在模块内注入而不是 vi.mock / 全局钉变量：本模块 8 个解析导出全部
+ * 内部调用 resolveUserDataDir()（绑模块内局部函数），mock 单个导出拦不住
+ * 其余；钩子里重设 env 也挡不住相邻钩子之间微任务队列让步缝里的同步调用。
+ * 注入之后回落本身不再是真实目录，与钩子顺序、微任务时序无关；注入值存
+ * 进程级槽位（见上方注释），vi.resetModules() 之后的新模块图同样生效。
  */
 export function __setDefaultUserDataDirForTest(dir: string | undefined): void {
-  injectedDefaultUserDataDir = dir;
+  slot[INJECTED_SLOT] = dir;
 }
 
 export function resolveUserDataDir(): string {
