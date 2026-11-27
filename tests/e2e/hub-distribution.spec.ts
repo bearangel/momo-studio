@@ -199,6 +199,9 @@ function semverCompare(a: string, b: string): number {
 }
 
 const hub = {
+  /** 场景 16 的成员 slug（fixture 与派发剧本共用的单一事实源——线上工具名由
+   *  `dispatch:${slug}` 按消毒规则推导，见 leader-dispatch-member 剧本步） */
+  e2eFlowMemberSlug: 'e2e-flow-member',
   server: null as HttpServer | null,
   baseUrl: '',
   /** slug → 资源（type + 归属 + 全版本）——M5.0：ownerNodeId 领地判定输入 */
@@ -719,22 +722,26 @@ async function startMockHub(): Promise<void> {
         return;
       }
       if (step === 'leader-dispatch-member') {
-        // 场景 16：队长回合派发。工具名的来源（llm-provider.ts ToolNameCodec）：
-        // 内部动态工具名 `dispatch:<slug>` 出站经 `name.replace(/[^a-zA-Z0-9_-]/g,
-        // '_')` 消毒——只有冒号被替换为下划线，slug 里的连字符是合法字符原样保留。
-        // 故 slug `e2e-flow-member`（见下方 fixture 的 createCustom）的 wire 工具名
-        // 是 `dispatch_e2e_flow_member`。若 fixture 改 slug，此处必须同步改——
-        // 下方的 tools 前置断言会在名字对不上时当场报错（未知名经 decode 原样
-        // 透传 → 未知工具不派发 → 场景静默走不下去，此前版本正是栽在这里）。
-        const wireToolName = 'dispatch_e2e_flow_member';
+        // 场景 16：队长回合派发。线上工具名的来源（llm-provider.ts:98 消毒规则
+        // + ToolNameCodec）：内部动态工具名 `dispatch:<slug>` 出站经
+        // `name.replace(/[^a-zA-Z0-9_-]/g, '_')` 消毒——**保留集合含连字符**
+        // （字符类末尾的 `-` 是字面连字符），只有冒号被替换为下划线。故 slug
+        // E2E_FLOW_MEMBER_SLUG 的线上名是 `dispatch_e2e-flow-member`（连字符
+        // 保留，基线 18a0d256 的 `dispatch_e2e-stop-member` 同构旁证）。该规则
+        // 的可执行锁在 tests/agent/llm-provider.test.ts 的「带连字符 slug 的
+        // dispatch 工具名」用例——此处**按同一条规则计算**线上名（不手抄字面
+        // 量），slug 改动会自动跟着变；下方的 tools 前置断言是第二道防线，
+        // 名字对不上时当场报错（未知名经 decode 原样透传 → 未知工具不派发 →
+        // 场景静默走不下去）。
+        const wireToolName = `dispatch:${hub.e2eFlowMemberSlug}`.replace(/[^a-zA-Z0-9_-]/g, '_');
         const args = JSON.stringify({ task: '写一个大文件' });
         const chunks = [
           { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_e2e_d3_dispatch', function: { name: wireToolName, arguments: '' } }] } }] },
           { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: args } }] } }] },
           { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
         ];
-        // 前置检查：队长本轮请求的 tools 面里必须确有这个名字（请求已先经上方
-        // hub.llmRequests 记录）——fixture slug 与剧本漂移时当场报错而非静默不派发
+        // 前置检查（第二道防线）：队长本轮请求的 tools 面里必须确有这个名字
+        // （请求已先经上方 hub.llmRequests 记录）
         const leaderReq = hub.llmRequests.at(-1);
         if (!leaderReq || !leaderReq.tools.includes(wireToolName)) {
           res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -2210,7 +2217,7 @@ test.describe.serial('hub 分发链 / readonly 即时拒 / 版本链（M2.3 Task
         modelProviderId: prov.id, modelName: 'e2e-mock-model',
       });
       const member = await w.api.agent.createCustom({
-        name: D3_MEMBER, slug: 'e2e-flow-member', description: 'd3 flow member fixture',
+        name: D3_MEMBER, slug: hub.e2eFlowMemberSlug, description: 'd3 flow member fixture',
         systemPrompt: `你是${D3_MEMBER}。`, scope: 'global',
         modelProviderId: prov.id, modelName: 'e2e-mock-model',
       });

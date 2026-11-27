@@ -112,6 +112,35 @@ describe('llm-provider 工具名 wire 编解码（冒号工具名 400 修复）'
     expect(tu?.toolCall?.name).toBe('dispatch:coder');
   });
 
+  it('回归锁：带连字符 slug 的 dispatch 工具名只有冒号被替换（dispatch:e2e-flow-member → dispatch_e2e-flow-member），响应回映不变', async () => {
+    // 消毒正则 /[^a-zA-Z0-9_-]/g 的保留集合含连字符（字符类末尾的 `-` 是字面
+    // 连字符）——slug 里的 `-` 原样出站，只有冒号变下划线。e2e 场景 16 的剧本
+    // 按同一条规则推导线上工具名（hub-distribution.spec.ts），本用例是该规则的
+    // 可执行锁。
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        choices: [{
+          message: {
+            content: '',
+            tool_calls: [{ id: 'tc-hyphen', type: 'function', function: { name: 'dispatch_e2e-flow-member', arguments: '{"task":"干活"}' } }],
+          },
+          finish_reason: 'tool_calls',
+        }],
+      }),
+    });
+    const provider = createLLMProvider({ provider: 'openai', model: 'gpt-4o' }, 'k');
+    const result = await provider.chat([{ role: 'user', content: '派活' }], [
+      { name: 'dispatch:e2e-flow-member', description: '调度子 agent', inputSchema: { type: 'object' } },
+    ]);
+
+    const body = JSON.parse((mockFetch.mock.calls[0]![1] as { body: string }).body);
+    const names = (body.tools as Array<{ function: { name: string } }>).map((t) => t.function.name);
+    expect(names).toEqual(['dispatch_e2e-flow-member']);
+    // 响应 wire 名 → 内部名回映不变（runtime 匹配 dispatch:e2e-flow-member）
+    expect(result.toolCalls[0]!.name).toBe('dispatch:e2e-flow-member');
+  });
+
   it('回归锁：wire 合法名（read_file 等）出站字节不变', async () => {
     mockFetch.mockResolvedValueOnce({
       ok: true,
