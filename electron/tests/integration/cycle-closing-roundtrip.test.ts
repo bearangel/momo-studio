@@ -1334,6 +1334,11 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     await settleUntil(() => getLaneOf(sessId, 'inst-pm') === null, 'wake 回合收尾清车道');
     const answer = await answerHuman(questionRows[0]!.id, { decision: 'approve', text: '选方案B' }, '@o');
     expect(answer).toEqual({ disposition: 'answered' });
+    // 答复足迹（同步落库）：deliverHumanAnswer 落的 human_answer 系统行恰 1 条
+    // ——「投递没落行 / 正文缺标记 / 没开新回合」三种失败在这条上分开红
+    expect(
+      listMessagesBySession(sessId).filter((m) => m.eventType === 'human_answer'),
+    ).toHaveLength(1);
     const cardAnswered = getDb()
       .prepare('SELECT status FROM human_requests WHERE id = ?')
       .get(questionRows[0]!.id) as { status: string };
