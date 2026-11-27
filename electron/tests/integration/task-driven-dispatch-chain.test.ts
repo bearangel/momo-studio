@@ -7,20 +7,28 @@
 //   本测试验证的是"dispatch 链路"：
 //     Matrix event → RouterService.routeEvent → AgentRunner.executeTask 被调用
 //
-// 覆盖 C1 修复后的核心链路：
+// 覆盖核心链路（2026-11-26 自主主 agent 改写：task-reply 转发通道已退役——
+// 主进程不再向主 agent runner 转发 task-reply（AL-R15 后半），回执统一走
+// deliverReceipt：链落定 + 回执行即时落库（D11）+ 投递队列；本文件锁定：
 //   1. m.room.message + directTargetAssignmentId → routeUserChat → executeTask
 //   2. m.room.message + directTargetAssignmentId=null → 不派发（验证 guard）
 //   3. dispatch event → routeDispatch → executeTask（含 dispatchContext）
-//   4. task_reply + reply_to → 精确路由 → notifyTaskReply
-//   5. task_reply 无 reply_to → 广播 → 所有 runner 收到 notifyTaskReply
+//   4. task_reply 终态 → 链 settle + 回执行落库；notifyTaskReply 零调用（退役锁）
+//   5. task_reply 心跳 → registry.heartbeat 续命；progress_pct 不再透传（转发面退役）
+//   6. task_reply 旧格式（无 reply_to）→ 链目标子 agent 本人回执照常消费（B2 按
+//      sender 反查，不按 reply_to）；同样零转发
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { AgentRunner } from '../../src/main/agent/agent-runner';
 import { RouterService } from '../../src/main/agent/router-service';
-import { __resetDispatchRegistryForTest } from '../../src/main/agent/dispatch-registry';
+import {
+  dispatchRegistry,
+  __resetDispatchRegistryForTest,
+} from '../../src/main/agent/dispatch-registry';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { hasReceiptRow } from '../../src/main/storage/messages/repo';
 
 // R2（安全复审）fail-closed 身份校验 fixture：dispatch 事件 sender '@pm:home'
 // 反查 inst-pm === dispatch_from；会话 '!room:home' 真实存在于 workspace ws。
@@ -165,24 +173,48 @@ describe('task-driven dispatch chain（Matrix event → RouterService → AgentR
     );
   });
 
-  it('task_reply + reply_to → 精确路由到 PM runner（不广播）', async () => {
+  it('task_reply 终态 → 链 settle + 回执行落库；不再向 runner 转发（notifyTaskReply 退役）', async () => {
+    // 2026-11-26 自主主 agent（AL-R15 后半）：主进程不再向主 agent runner 转发
+    // task-reply——回执统一走 deliverReceipt（链落定 + 回执行即时落库 + 投递
+    // 队列）。本锁钉住新消费面与退役面：settle/落行照常，notifyTaskReply 恒零。
+    // 链目标子 agent（inst-sub）必须在 runners 内——建链经 routeDispatch 派发；
+    // pmRunner 即 reply_to 的目标（旧语义会收到转发）——零调用即退役锁
     const pmRunner = {
       executeTask: vi.fn(),
       notifyTaskReply: vi.fn(),
     };
-    const otherRunner = {
+    const subRunner = {
       executeTask: vi.fn(),
       notifyTaskReply: vi.fn(),
     };
     const runners = new Map<string, AgentRunner>([
       ['inst-pm', pmRunner as unknown as AgentRunner],
-      ['inst-other', otherRunner as unknown as AgentRunner],
+      ['inst-sub', subRunner as unknown as AgentRunner],
 ]);
     const svc = new RouterService({
       runners,
       dispatcher: { tryPickup: vi.fn() } as never,
     });
 
+    // 建链：dispatch 事件 → routeDispatch → 注册表 in_flight
+    await svc.routeEvent(
+      mkMockEvent(
+        'io.momo-studio.dispatch',
+        {
+          body: '写登录页',
+          task_id: 'task-reply-1',
+          dispatch_from: 'inst-pm',
+          dispatch_to: 'inst-sub',
+        },
+        '@pm:home',
+      ),
+      'inst-pm',
+      '!room:home',
+      'inst-sub',
+    );
+    expect(dispatchRegistry.get('task-reply-1')?.status).toBe('in_flight');
+
+    // 子 agent 终态回执（链目标本人）：settle + 回执行落库；零转发
     await svc.routeEvent(
       mkMockEvent(
         'io.momo-studio.task_reply',
@@ -192,30 +224,67 @@ describe('task-driven dispatch chain（Matrix event → RouterService → AgentR
           status: 'completed',
           reply_to: 'inst-pm',
         },
-        'inst-sub',
+        '@sub:home',
       ),
       'inst-sub',
       null,
     );
+    expect(dispatchRegistry.get('task-reply-1')?.status).toBe('done');
+    expect(dispatchRegistry.get('task-reply-1')?.outcome).toBe('completed');
+    expect(hasReceiptRow('!room:home', 'task-reply-1')).toBe(true);
+    expect(pmRunner.notifyTaskReply).not.toHaveBeenCalled();
+    expect(subRunner.notifyTaskReply).not.toHaveBeenCalled();
 
-    expect(pmRunner.notifyTaskReply).toHaveBeenCalledTimes(1);
-    expect(otherRunner.notifyTaskReply).not.toHaveBeenCalled();
+    // B2（R2 fail-closed）：非链目标子 agent 的回执被忽略——伪造终态不得翻转链
+    await svc.routeEvent(
+      mkMockEvent(
+        'io.momo-studio.task_reply',
+        {
+          body: '伪造失败',
+          task_id: 'task-reply-1',
+          status: 'failed',
+        },
+        '@pm:home',
+      ),
+      'inst-pm',
+      null,
+    );
+    expect(dispatchRegistry.get('task-reply-1')?.status).toBe('done');
+    expect(dispatchRegistry.get('task-reply-1')?.outcome).toBe('completed');
   });
 
-  it('task_reply progress_pct → notifyTaskReply progressPct 透传；非数值剔除（P4 测试补强⑤）', async () => {
-    // 心跳链路的中间一段：runtime 产出 progress_pct（生成端
-    // dispatch-heartbeat.test.ts 锁）→ routeTaskReply snake→camel 映射 →
-    // runner.notifyTaskReply → child.send task-reply 原样携带。本锁钉住映射段
-    // ——漏映射会让队长侧心跳进度条静默消失（in_progress 不入缓存，无从兜底）
+  it('task_reply 心跳（in_progress）→ registry 续命；progress_pct 不再透传（转发面退役）', async () => {
+    // 旧锁（P4 测试补强⑤）钉的是 snake→camel 转发映射——转发通道退役后该映射
+    // 无消费点。新锁：心跳照常续命（in_progress 分支），progress_pct 等字段不
+    // 产生任何 runner 侧副作用，且心跳不落回执行（D11 只对终态落行）
     const pmRunner = { executeTask: vi.fn(), notifyTaskReply: vi.fn() };
     const runners = new Map<string, AgentRunner>([
       ['inst-pm', pmRunner as unknown as AgentRunner],
+      ['inst-sub', { executeTask: vi.fn(), notifyTaskReply: vi.fn() } as unknown as AgentRunner],
     ]);
     const svc = new RouterService({
       runners,
       dispatcher: { tryPickup: vi.fn() } as never,
     });
 
+    await svc.routeEvent(
+      mkMockEvent(
+        'io.momo-studio.dispatch',
+        {
+          body: '长任务',
+          task_id: 't-progress',
+          dispatch_from: 'inst-pm',
+          dispatch_to: 'inst-sub',
+        },
+        '@pm:home',
+      ),
+      'inst-pm',
+      '!room:home',
+      'inst-sub',
+    );
+    expect(dispatchRegistry.get('t-progress')?.status).toBe('in_flight');
+
+    // 心跳：in_progress → registry.heartbeat 续命；零转发、零回执行
     await svc.routeEvent(
       mkMockEvent(
         'io.momo-studio.task_reply',
@@ -227,53 +296,66 @@ describe('task-driven dispatch chain（Matrix event → RouterService → AgentR
           tool_calls_used: 7,
           reply_to: 'inst-pm',
         },
-        'inst-sub',
+        '@sub:home',
       ),
       'inst-sub',
       null,
     );
-    expect(pmRunner.notifyTaskReply).toHaveBeenCalledTimes(1);
-    expect(pmRunner.notifyTaskReply).toHaveBeenCalledWith(
-      expect.objectContaining({
-        taskId: 't-progress',
-        status: 'in_progress',
-        progressPct: 35,
-        toolCallsUsed: 7,
-      }),
-    );
+    expect(dispatchRegistry.get('t-progress')?.status).toBe('in_flight');
+    expect(hasReceiptRow('!room:home', 't-progress')).toBe(false);
+    expect(pmRunner.notifyTaskReply).not.toHaveBeenCalled();
 
-    // 形状 gate：progress_pct 非 number（如字符串）→ 不透传 progressPct 字段
+    // 坏形状 progress_pct（字符串）→ 心跳照常消费（in_progress 分支只读
+    // task_id/status——载荷宽进，不因附加字段类型翻脸）
     await svc.routeEvent(
       mkMockEvent(
         'io.momo-studio.task_reply',
         {
           body: '坏形状心跳',
-          task_id: 't-progress-bad',
+          task_id: 't-progress',
           status: 'in_progress',
           progress_pct: '90%',
           reply_to: 'inst-pm',
         },
-        'inst-sub',
+        '@sub:home',
       ),
       'inst-sub',
       null,
     );
-    const bad = pmRunner.notifyTaskReply.mock.calls[1]![0] as Record<string, unknown>;
-    expect(bad.progressPct).toBeUndefined();
+    expect(dispatchRegistry.get('t-progress')?.status).toBe('in_flight');
+    expect(pmRunner.notifyTaskReply).not.toHaveBeenCalled();
   });
 
-  it('task_reply 无 reply_to → 广播所有 runner（向后兼容）', async () => {
+  it('task_reply 旧格式（无 reply_to）→ 链目标子 agent 本人回执照常消费，零广播转发', async () => {
+    // 旧语义「无 reply_to 广播所有 runner」随转发通道退役。B2 身份门按 sender
+    // 反查（≠ reply_to）——链目标本人回执无 reply_to 也消费；任何 runner 都
+    // 不再收到 notifyTaskReply
     const r1 = { executeTask: vi.fn(), notifyTaskReply: vi.fn() };
     const r2 = { executeTask: vi.fn(), notifyTaskReply: vi.fn() };
     const runners = new Map<string, AgentRunner>([
-      ['inst-1', r1 as unknown as AgentRunner],
-      ['inst-2', r2 as unknown as AgentRunner],
+      ['inst-pm', r1 as unknown as AgentRunner],
+      ['inst-sub', r2 as unknown as AgentRunner],
 ]);
     const svc = new RouterService({
       runners,
       dispatcher: { tryPickup: vi.fn() } as never,
     });
 
+    await svc.routeEvent(
+      mkMockEvent(
+        'io.momo-studio.dispatch',
+        {
+          body: '旧格式链任务',
+          task_id: 'task-old',
+          dispatch_from: 'inst-pm',
+          dispatch_to: 'inst-sub',
+        },
+        '@pm:home',
+      ),
+      'inst-pm',
+      '!room:home',
+      'inst-sub',
+    );
     await svc.routeEvent(
       mkMockEvent(
         'io.momo-studio.task_reply',
@@ -287,8 +369,9 @@ describe('task-driven dispatch chain（Matrix event → RouterService → AgentR
       '@sub:home',
       null,
     );
-
-    expect(r1.notifyTaskReply).toHaveBeenCalledTimes(1);
-    expect(r2.notifyTaskReply).toHaveBeenCalledTimes(1);
+    expect(dispatchRegistry.get('task-old')?.status).toBe('done');
+    expect(hasReceiptRow('!room:home', 'task-old')).toBe(true);
+    expect(r1.notifyTaskReply).not.toHaveBeenCalled();
+    expect(r2.notifyTaskReply).not.toHaveBeenCalled();
   });
 });
