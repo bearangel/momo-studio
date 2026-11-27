@@ -1617,10 +1617,11 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     expect(
       sys.some((r) => r.taskId === 'T-rec-b' && r.body.includes('【任务链中断】')),
     ).toBe(true);
-    // 回执行恰两条链各一行（顺序不敏感——行序随运行翻转，逐字断言会误导）
+    // 回执行恰两条链各一行、不多不少（精确相等锁「重复落行」）。
+    // F34 注：行序随运行翻转（SELECT 无 ORDER BY），期望值与实际值同源——
+    // 两边各自排序后逐位比较，判定与顺序无关
     const receiptTaskIds = receiptRows().map((r) => r.taskId);
-    expect(receiptTaskIds).toHaveLength(2);
-    expect(receiptTaskIds).toEqual(expect.arrayContaining(['T-rec-a', chainC]));
+    expect(receiptTaskIds.slice().sort()).toEqual(['T-rec-a', chainC].sort());
     const summaryRow = sys.find((r) => r.eventType === 'cycle_summary');
     expect(summaryRow).toBeDefined();
     const summary = JSON.parse(summaryRow!.body) as {
