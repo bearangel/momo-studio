@@ -2507,17 +2507,31 @@ export class RouterService {
    * 心跳死亡清扫（周期 = HEARTBEAT_INTERVAL_MS）：判死链已由 sweepDead 在
    * 注册表内 settle failed，此处走终态统一后半段——落回执行 + 经投递队列
    * 例外立即投递（Step 5；设计 §6.5「失败（含心跳超时判死）」属例外）。
+   * B12（13-D1b）：循环体逐链隔离——一条判死链的收口抛错（如投递队列端口
+   * 的环境性失败）只 warn 带上下文并继续下一条；否则其余判死链全部没有账本
+   * 投影、回执行与投递（主 agent 永远不知道它们死了——sweepDead 在循环前
+   * 已把它们置终态，没有第二次机会）。
    */
   private sweepOnce(): void {
     for (const d of dispatchRegistry.sweepDead()) {
-      logger.warn('dispatch 链心跳超时判死', { taskId: d.taskId, reason: d.reason });
-      ledgerFailDispatch(d.taskId, d.reason); // D4：账本投影（failed+原因）
-      this.maybePushLaneStatus(d.taskId); // lane-status：终态即时推送
-      const handle = dispatchRegistry.get(d.taskId);
-      if (!handle) continue;
-      // 终态统一后半段（Step 5）：落回执行 + 经投递队列例外立即投递（失败 =
-      // exception——队长在忙被注入、空闲被叫起，替代旧 notifyTaskReply 直推）
-      this.deliverReceipt(handle);
+      try {
+        logger.warn('dispatch 链心跳超时判死', { taskId: d.taskId, reason: d.reason });
+        ledgerFailDispatch(d.taskId, d.reason); // D4：账本投影（failed+原因）
+        this.maybePushLaneStatus(d.taskId); // lane-status：终态即时推送
+        const handle = dispatchRegistry.get(d.taskId);
+        if (!handle) continue;
+        // 终态统一后半段（Step 5）：落回执行 + 经投递队列例外立即投递（失败 =
+        // exception——队长在忙被注入、空闲被叫起，替代旧 notifyTaskReply 直推）
+        this.deliverReceipt(handle);
+      } catch (err) {
+        // B12：逐链隔离——单链收口抛错只 warn 带上下文（触发原因 = 判死理由），
+        // 循环继续；不静默吞（心跳判死是批量收口，一条炸掉不能拖住其余链）
+        logger.warn('心跳判死链收口逐链处理失败（继续处理其余判死链）', {
+          taskId: d.taskId,
+          reason: d.reason,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
   }
 

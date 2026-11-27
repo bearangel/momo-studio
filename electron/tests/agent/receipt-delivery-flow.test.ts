@@ -343,6 +343,46 @@ describe('receipt-delivery-flow 攒齐再叫与例外', () => {
     expect(lastWake().body).toContain('- t-1（失败）：');
   });
 
+  it('B12：心跳判死收口逐链隔离——第一条判死链处理抛错，其余判死链仍有账本投影、回执行与投递', async () => {
+    // B12（13-D1b）：sweepOnce 的循环体没有逐链隔离——sweepDead 在循环前已把
+    // 全部死亡链置终态，循环体一条炸掉，其余判死链全部没有账本投影、回执行与
+    // 投递（主 agent 永远不知道它们死了）。抛点用 isLeaderBusy 端口的环境性
+    // 失败（hasActiveForSession 第一次调用抛错——循环体其余步骤
+    // ledgerFailDispatch / maybePushLaneStatus 自带吞错，只有投递队列的端口
+    // 调用会传播）。照 B3 的做法逐链包 try/catch + 带上下文 warn，继续下一条。
+    vi.useFakeTimers();
+    svc.start();
+    await dispatchIn(sess1, 't-1');
+    await dispatchIn(sess1, 't-2');
+    const busySpy = vi.spyOn(pm.runner, 'hasActiveForSession');
+    let busyCalls = 0;
+    busySpy.mockImplementation((sessionId: string) => {
+      busyCalls += 1;
+      if (busyCalls === 1) throw new Error('runtime 注册表损坏（环境性失败桩）');
+      void sessionId;
+      return false;
+    });
+    const warnSpy = vi.spyOn(logger, 'warn');
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_DEAD_THRESHOLD_MS + HEARTBEAT_INTERVAL_MS);
+    // 前提自证：两条链都已被 sweepDead 判死（registry 终态）——隔离的是收口，不是判死本身
+    expect(dispatchRegistry.get('t-1')?.status).toBe('done');
+    expect(dispatchRegistry.get('t-2')?.status).toBe('done');
+    // 锁本体：第二条判死链完整收口（账本投影 + 回执行 + 投递）——修复前
+    // 循环死在 t-1 的收口（settle 内端口抛错向上传播），t-2 三样全无
+    expect(getDb().prepare('SELECT status FROM tasks WHERE id = ?').get('t-2')).toMatchObject({ status: 'failed' });
+    expect(hasReceiptRowIn(sess1, 't-2')).toBe(true);
+    expect(wakeCount()).toBe(1);
+    expect(lastWake().body).toContain('- t-2（失败）：');
+    // 抛错链带上下文 warn（taskId + error），不静默吞（既有「心跳超时判死」
+    // warn 不带 error 字段——本断言只被修复后的逐链隔离 warn 命中）
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('判死'),
+      expect.objectContaining({ taskId: 't-1', error: expect.stringContaining('runtime 注册表损坏') }),
+    );
+    busySpy.mockRestore();
+    warnSpy.mockRestore();
+  });
+
   it('主 agent 在忙时注入并标记待确认；确认后不再重投（steer 六实参形状锁）', async () => {
     await dispatchOne();
     leaderBusyWithStream('ssi-1');
