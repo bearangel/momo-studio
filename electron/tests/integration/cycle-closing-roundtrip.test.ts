@@ -778,8 +778,9 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     // ② 真实宏任务冲刷——abort 收尾（终态落库 / end chunk / task-end 上行）
     //    在 env 与库仍在位的窗口内走完。注意 10 轮让步不是收敛保证：此刻假
     //    时钟还装着，挂在 fake timer 上的续体不会被冲刷，而是随后被
-    //    vi.useRealTimers() 丢弃（实测每个用例收干后仍剩 1 个）——真正的
-    //    中止靠 ① 的 abort 与 ③ 的 destroy，冲刷只是给它们一个落地窗口；
+    //    vi.useRealTimers() 丢弃（13-A 复审实测：10 轮让步后首条用例剩 2 个、
+    //    其余 1 个）——真正的中止靠 ① 的 abort 与 ③ 的 destroy，冲刷只是
+    //    给它们一个落地窗口；
     // ③ runner.destroy() 清活跃表与 safetyTimer、WarmPool.destroyAll() 回收
     //    壳 child、svc.stop() 清 RouterService 计时器（下方既有调用）。
     for (const ssi of activeLoopSsis) {
@@ -1446,7 +1447,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     expect(summary2.verdicts).toEqual([expect.objectContaining({ taskId: chainId, outcome: 'accepted' })]);
   });
 
-  it('④ 恢复：挂起期 kill 队长 → 重启对账 → 唤醒重派 → 提醒列出跨重启已完链 → accept 聚合 → natural 闭合', async () => {
+  it('④ 恢复：挂起期 kill 队长 → 重启对账 → 唤醒重派 → 攒齐叫起列出跨重启已完链 → accept 聚合 → natural 闭合', async () => {
     installLlm([
       [
         {
@@ -1456,7 +1457,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
         { type: 'done', finishReason: 'tool_use' },
       ],
       textRound('重做链已派出，我先收工'),
-      // 提醒回合：按触发语逐链验收（已完成的新链 + 待验收的跨重启已完链）
+      // 攒齐叫起回合：按触发语逐链验收（已完成的新链 + 待验收的跨重启已完链）
       acceptFromWakeRound(),
       textRound('跨重启链已验收，周期收尾'),
     ]);
@@ -1616,7 +1617,10 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     expect(
       sys.some((r) => r.taskId === 'T-rec-b' && r.body.includes('【任务链中断】')),
     ).toBe(true);
-    expect(receiptRows().map((r) => r.taskId).sort()).toEqual(['T-rec-a', chainC].sort());
+    // 回执行恰两条链各一行（顺序不敏感——行序随运行翻转，逐字断言会误导）
+    const receiptTaskIds = receiptRows().map((r) => r.taskId);
+    expect(receiptTaskIds).toHaveLength(2);
+    expect(receiptTaskIds).toEqual(expect.arrayContaining(['T-rec-a', chainC]));
     const summaryRow = sys.find((r) => r.eventType === 'cycle_summary');
     expect(summaryRow).toBeDefined();
     const summary = JSON.parse(summaryRow!.body) as {
@@ -1635,7 +1639,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     const escalatedB = listCycleEscalations(sessId, 1).find((e) => e.taskId === 'T-rec-b');
     expect(escalatedB).toBeDefined();
     expect(escalatedB!.cycleNo).toBe(1);
-    // 守卫退役锁：重启后的聚合也走「提醒 → 验收 → 空闲边沿闭合」，零守卫往返
+    // 守卫退役锁：重启后的聚合也走「攒齐叫起 → 验收 → 空闲边沿闭合」，零守卫往返
     expect(
       rigs.pmRigs.flatMap((r) => r.sent).filter((m) => String(m?.type ?? '').startsWith('cycle-guard')),
     ).toHaveLength(0);

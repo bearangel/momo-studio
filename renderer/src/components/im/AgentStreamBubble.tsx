@@ -84,14 +84,19 @@ interface Props {
 const ROLLED_TONE_CLS = BADGE_TONE_CLASSES.neutral;
 
 /**
- * 段级在途判定（组级状态行与流式文案共用的唯一入口，评审 Minor ②）：任务行
- * 在场走链口径 `isChainInFlight`（相位 ≠ terminal，与未闭合周期链集同源）；
- * 派单空窗 / 历史归档（无任务行）才回落工具结果段状态（executing|queued）。
+ * 段级在途判定（气泡流式文案「Z 个子任务在途」的计数入口，评审 Minor ②）：
+ * 任务行在场走链口径 `isChainInFlight`（相位 ≠ terminal）；派单空窗 / 历史
+ * 归档（无任务行）才回落工具结果段状态（executing|queued|dispatched）。
+ *
+ * AL-R31 分叉注（设计 §7.4 修订）：回复组组级等待态的 N **不再**走本函数——
+ * 组级口径是 isChainExecuting（已提交待验收 / 等用户答复 / 被用户暂停不算
+ * 在途，与主进程攒齐判定一致）；本函数保留气泡侧「非 terminal 即在途」口径，
+ * 两者并存。「与未闭合周期链集同源」的旧说法随分叉失效。
  *
  * 为什么不直接一律 isChainInFlight：`deriveLanePhase(undefined, undefined)`
  * 回落 'queued'（非终端）——空窗段若已 completed 会被误计入途，「在途」计数
- * 将永久挂在已结束的段上。本函数与换源前口径逐字等价（deriveEntryState 的
- * chain 分支就是 isChainInFlight），只是把相位判定收敛到 lib 单源。
+ * 将永久挂在已结束的段上。任务行在场时 chain 分支就是 isChainInFlight，
+ * 相位判定收敛在 lib 单源。
  */
 export function isDispatchInFlight(
   task: TaskRow | undefined,

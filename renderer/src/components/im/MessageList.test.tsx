@@ -24,7 +24,8 @@ const { sessionState, taskState, laneState, streamState, legacyLockFlags } = vi.
     pendingDispatchBySession: new Map<string, unknown>(),
   },
   // P3 泳道分组退役后 lane store 不再被 MessageList 订阅；task store 本体
-  // 仍订阅（链集合对账 useTaskStore((s) => s.tasks)，见 MessageList.tsx:77）。
+  // 仍订阅（链集合对账 useTaskStore((s) => s.tasks)，MessageList.tsx「链集合
+  // 对账」段）。
   // 两个 mock 保留的原因是锁 12 迁移用例（P4-R4 自 AgentStreamBubble.test 迁入）：
   // 其真实渲染链 MessageBubble → AgentStreamBubble → SubAgentEntry 仍订阅
   // useTaskStore / useLaneStore（链状态映射 + live 元信息），mock 走轻量桩

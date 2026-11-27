@@ -29,7 +29,6 @@ vi.mock('../../src/main/agent/llm-provider', () => ({
 import { createLLMProvider } from '../../src/main/agent/llm-provider';
 import { runChatLoop, type RuntimeContext } from '../../src/main/agent/runtime-entry';
 import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
-import { handleTaskReply } from '../../src/main/agent/dispatch-wait';
 import { buildToolRegistry } from '../../src/main/agent/tools';
 import { formatDispatchHint } from '../../src/main/agent/prompt-hints';
 import {
@@ -37,7 +36,6 @@ import {
   __resetMemoryProviderForTest,
   type MemoryProvider,
 } from '../../src/main/memory';
-import { emitChildIpcMessage } from './child-ipc-sim';
 
 // MemoryProvider stub：空对话 + 无 task（与 runtime-stream.test.ts 同款）
 const stubMemoryProvider: MemoryProvider = {
@@ -308,7 +306,7 @@ describe('dispatch 同轮并发执行（spec 2026-08-25）', () => {
     }
   });
 
-  it('消息回填按原 toolCalls 顺序——B 先完成仍排在 A 之后（协议 id 对应）', async () => {
+  it('消息回填按原 toolCalls 序（协议 id 对应——派发即返回后无「完成顺序」可言）', async () => {
     const cA = { id: 'cA', name: 'dispatch:researcher', arguments: { task: 'A 任务' } };
     const cB = { id: 'cB', name: 'dispatch:writer', arguments: { task: 'B 任务' } };
     mockProviderMultiRound([

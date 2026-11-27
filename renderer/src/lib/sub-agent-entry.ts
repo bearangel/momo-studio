@@ -1,8 +1,11 @@
 // renderer/src/lib/sub-agent-entry.ts
 //
-// 子 agent 条目数据层（P3 spec 2026-11-24-single-turn-response §9.1-§9.3）：
-// 队长气泡派发段 → 条目行的状态映射 / 耗时 / 工具计数 / 定位键纯函数。
-// Task 3（条目组件）/ Task 4（点击定位）/ Task 5（气泡衔接）消费——签名冻结。
+// 子 agent 条目数据层（P3 spec 2026-11-24-single-turn-response §9.1-§9.3 起家，
+// 现另覆盖回执行呈现面 §7.3）：派发段 → 条目行的状态映射 / 耗时 / 工具计数 /
+// 定位键纯函数 + 回执行呈现模型 receiptRowModel（AL-R27 六段口径）。
+// 消费方：条目组件 SubAgentEntry / 气泡 AgentStreamBubble / 回复组
+// AgentReplyGroup / MessageList / 回执行 ReceiptRow（+ lib/task-status 复用
+// formatElapsed）——新增导出前先核对全部消费面。
 //
 // 为什么「条目代表链，不是那次工具调用」（spec §9.1）：
 //   等待被用户补充或裁决请求打断后，原派发工具调用已经返回（段状态落
@@ -45,10 +48,11 @@ export function deriveEntryState(
 
 /**
  * 条目在途谓词（P3-R7 / §9.1 末条单源）：chain 模式看相位（非 terminal），
- * fallback 模式看段状态（executing|queued|dispatched）。**当前消费方 = 气泡在途计数**
- * （AgentStreamBubble 的「等待 N/M 子任务完成」与「Z 个子任务在途」）；条目
- * 侧对它的直接消费已随 P3-R11 归零（条目只按 entryVisualFor 渲染状态，不再
- * 用谓词做判断）——保留单源导出是为了计数口径不与视觉映射二次漂移。
+ * fallback 模式看段状态（executing|queued|dispatched）。消费方：气泡流式
+ * 状态行的「Z 个子任务在途」（AgentStreamBubble）与回复组组级派发段在途
+ * 判定的空窗回落（AgentReplyGroup，AL-R31 R-1）；条目侧的直接消费已随
+ * P3-R11 归零（条目只按 entryVisualFor 渲染状态，不再用谓词做判断）——
+ * 保留单源导出是为了计数口径不与视觉映射二次漂移。
  */
 export function isEntryInFlight(state: EntryState): boolean {
   return state.kind === 'chain'
@@ -271,23 +275,15 @@ export function buildStreamTaskIdMap(messages: ImMessage[]): Map<string, string>
   return map;
 }
 
-/** 消息滚动后缀（stream-relay L579：'<ssi>#roll<N>'，N 从 1 起自增） */
+/** 消息滚动后缀（主进程 stream-relay 消息滚动换行：'<ssi>#roll<N>'，N 从 1 起自增） */
 const ROLL_SUFFIX_RE = /^(.+)#roll\d+$/;
-
-/**
- * 本行 streamSessionId 是否带滚动后缀（即「承接行」——被滚动切开后承接后续
- * 输出的新行）。Task 5 评审 Minor ③：判定口径只在 lib 定义一次，气泡侧
- * 不再自备一份正则（二次滚动 `a#roll1#roll2` 同样命中——后缀在最右端）。
- */
-export function isRollStreamId(streamSessionId: string): boolean {
-  return ROLL_SUFFIX_RE.test(streamSessionId);
-}
 
 /**
  * 已滚动的基础 streamSessionId 集（Task 5 旧气泡定格判定键）：行 ssi 带
  * '#roll<N>' 后缀 → 其前缀（被滚动的那一代 ssi）入集。二次滚动时两代前缀
  * 都在集（a#roll1 滚为 a#roll1#roll2 → 'a' 与 'a#roll1' 都视为已滚动）。
- * 无 roll 行 → 空集（普通会话零影响）。
+ * 无 roll 行 → 空集（普通会话零影响）。滚动后缀正则的形态细则（二次滚动、
+ * 'rollback' 不误命中）由 collectRolledStreamIds 的用例覆盖。
  */
 export function collectRolledStreamIds(messages: ImMessage[]): Set<string> {
   const rolled = new Set<string>();

@@ -712,7 +712,7 @@ describe('AgentStreamBubble — dispatch 段链状态接线（P3：taskId 反查
     });
   });
 
-  it('多周期异常并开时取号最大者（与承接块「未闭合周期」同口径）', () => {
+  it('多周期异常并开时取号最大者（回落取最大 open 周期号）', () => {
     const anchor2 = makeAnchorFor(2, 'open');
     const anchor5 = makeAnchorFor(5, 'open');
     const parentMsg = makeMessage({ id: 'm-gap', streamSessionId: 'ss-gap', sessionId: '!gap:server' });

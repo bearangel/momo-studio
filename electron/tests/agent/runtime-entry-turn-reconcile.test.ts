@@ -26,7 +26,6 @@ import type { LLMMessage, StreamDelta } from '../../src/main/agent/llm-provider'
 import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
 import type { TodoItem } from '../../src/main/agent/tools/todo-types';
 import type { TaskRow } from '../../src/main/storage/tasks/repo';
-import type { DispatchReply } from '../../src/main/agent/dispatch-wait';
 
 vi.mock('../../src/main/agent/llm-provider', () => ({
   createLLMProvider: vi.fn(),
@@ -57,10 +56,10 @@ vi.mock('../../src/main/storage/tasks/runs-repo', () => ({
   listRuns: vi.fn(() => [{ runNo: 1 }]),
 }));
 
-// dispatch-wait 执行体边界替换（momo-test-rules）：executeDispatch 的等待/
+// dispatch-wait 执行体边界替换（momo-test-rules）：executeDispatch 的派发/
 // 回执语义已由 dispatch-wait.test.ts / dispatch-parallel.test.ts 用真实实现
-// 锁定；本文件锁终局块收尾决策，回执直接 resolve 为真实形状 DispatchReply
-//（completed + toolCallsUsed=1——§5.2 回执追扣的唯一到负路径）。其余导出
+// 锁定；本文件锁终局块收尾决策，派出即返回真实形状 { taskId, subName }
+//（派发不等待 §6.2——回执不再经本边界回流）。其余导出
 //（cycleGuardScope / handleTaskReplyIpc 等）保持真实实现。
 vi.mock('../../src/main/agent/dispatch-wait', async (importOriginal) => {
   const actual = await importOriginal<
@@ -68,11 +67,9 @@ vi.mock('../../src/main/agent/dispatch-wait', async (importOriginal) => {
   >();
   return {
     ...actual,
-    executeDispatch: vi.fn(async (): Promise<DispatchReply> => ({
+    executeDispatch: vi.fn(async (): Promise<{ taskId: string; subName: string }> => ({
       taskId: 'T-dispatch-sub',
-      status: 'completed',
-      body: '子任务已完成：资料已整理',
-      toolCallsUsed: 1,
+      subName: 'researcher',
     })),
   };
 });
@@ -574,9 +571,10 @@ describe('预算耗尽的收尾统一（设计 §6.10）', () => {
   //   0  → maxToolCalls=0 = 配置『禁用工具』档——预算从未启用，不是耗尽（R21）：
   //        budgetRemaining 恒 0 但全程无追扣（本轮请求不传 tools），
   //        终文以 stop 收尾，不误弹续期卡
-  //   -1 → maxToolCalls=1 + 首轮 dispatch（回执 toolCallsUsed=1）：段预扣
-  //        1-1=0 后被回执追扣到 -1（追扣无钳制，唯一到负路径——§5.2），
-  //        第二轮不传工具、终文以 budget_exhausted 收尾，守卫被跳过（brief 现状场景）
+  //   -1 → maxToolCalls=1 + 首轮 dispatch：段预扣 1-1=0（派发不等待后本夹具
+  //        无回执回流、无追扣——名义 -1 档实际落在 0，与 0 档的差异在
+  //        maxToolCalls≠0），第二轮不传工具、终文以 budget_exhausted 收尾，
+  //        守卫被跳过（brief 现状场景）
   it.each([[0, 'stop'], [-1, 'budget_exhausted'], [1, 'stop']])(
     '剩余预算 %i → finishReason 为 %s',
     async (remaining, reason) => {

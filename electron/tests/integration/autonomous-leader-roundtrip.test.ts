@@ -316,7 +316,6 @@ async function settleUntil(pred: () => boolean, what: string, maxMs = 20_000): P
     await vi.advanceTimersByTimeAsync(20);
   }
   if (!pred()) {
-    // eslint-disable-next-line no-console
     console.error('settleUntil 超时现场', {
       what,
       internalEvents: internalEvents.map(
@@ -531,12 +530,6 @@ function receiptRows(sessionId: string): MessageRow[] {
   );
 }
 
-/** 队长的顶层消息行（cycle-sync-roundtrip 同款判等口径：m.room.message +
- *  无 parent + 无 segment——roll 行同属顶层，回合 = 一个流族多行） */
-function topLevelLeaderRows(sessionId: string): MessageRow[] {
-  return topLevelRows(sessionId).filter((m) => m.sender === LEADER_AGENT_USER_ID);
-}
-
 /** 汇总卡行 body（无 → null） */
 function summaryPayload(sessionId: string): { cycleNo: number; variant: string } | null {
   const row = listMessagesBySession(sessionId).find((m) => m.eventType === 'cycle_summary');
@@ -616,8 +609,9 @@ describe('自主主 agent 整链往返回归锁（spec 2026-11-26 §6.3–§6.8�
     // ② 真实宏任务冲刷——abort 收尾（终态落库 / end chunk / task-end 上行）
     //    在 env 与库仍在位的窗口内走完。注意 10 轮让步不是收敛保证：此刻假
     //    时钟还装着，挂在 fake timer 上的续体不会被冲刷，而是随后被
-    //    vi.useRealTimers() 丢弃（实测每个用例收干后仍剩 1 个）——真正的
-    //    中止靠 ① 的 abort 与 ③ 的 destroy，冲刷只是给它们一个落地窗口；
+    //    vi.useRealTimers() 丢弃（13-A 复审实测：10 轮让步后首条用例剩 2 个、
+    //    其余 1 个）——真正的中止靠 ① 的 abort 与 ③ 的 destroy，冲刷只是
+    //    给它们一个落地窗口；
     // ③ runner.destroy() 清活跃表与 safetyTimer、WarmPool.destroyAll() 回收
     //    壳 child、svc.stop() 清 RouterService 计时器（下方既有调用）。
     for (const ssi of activeLoopSsis) {

@@ -61,7 +61,6 @@ const tmpRoot = path.join(
   `ap-cycle-guard-${Date.now()}-${Math.random().toString(36).slice(2)}`,
 );
 
-const sentEvents: InternalEventMsg[] = [];
 const originalSend = process.send;
 let sessChatId = '';
 
@@ -95,9 +94,11 @@ function seedAgentInstance(instanceId: string): void {
   ).run(instanceId, instanceId, `agent-${instanceId}`);
 }
 
-/** fake 时钟下的确定性收敛：小步推进直至谓词成立 */
+/** fake 时钟下的确定性收敛：小步推进直至谓词成立。
+ * realSetImmediate 在模块装载（真时钟）时捕获——本文件 beforeEach 先装假
+ * 定时器，函数体内现取会拿到假的 setImmediate（靠 advanceTimers 冲刷才收敛） */
+const realSetImmediate = setImmediate.bind(globalThis);
 async function settleUntil(pred: () => boolean, what: string, maxMs = 20_000): Promise<void> {
-  const realSetImmediate = setImmediate.bind(globalThis);
   for (let elapsed = 0; elapsed < maxMs; elapsed += 20) {
     if (pred()) return;
     await new Promise<void>((resolve) => realSetImmediate(resolve));
@@ -139,15 +140,14 @@ beforeEach(() => {
   __resetCycleStateForTest();
   __resetCycleGuardForTest();
   __resetCycleTimersForTest();
-  sentEvents.length = 0;
   vi.useFakeTimers();
 
-  // process.send 桩：内部事件照收（本文件不驱动子进程回合——只防通道缺失噪声）
+  // process.send 桩：内部事件照收并驱动 RouterService（handleChildMessage 是
+  // 本文件装配真实链的唯一事件入口），不收集、不断言——防通道缺失噪声
   process.env.MOMO_RUNTIME_CHILD = '1';
   process.send = ((msg: unknown, callback?: (err: Error | null) => void): boolean => {
     const m = msg as InternalEventMsg;
     if (m?.type === INTERNAL_EVENT_MSG) {
-      sentEvents.push(m);
       handleChildMessage(msg, m.sender);
     }
     if (callback) callback(null);

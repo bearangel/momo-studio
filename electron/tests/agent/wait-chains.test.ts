@@ -5,10 +5,11 @@
 // 裁决链 X 时兄弟链 Y/Z 一并 injected，队长决策后无「恢复等待」手段
 // （dispatch 恒新 taskId 重复劳动 / followup 异步即返 → 纯确认场景退化为
 // P2 唤醒风暴）。四向行为锁（brief）+ 错误路径专项：
-//   ① 3 链挂起 → 注入中断 → wait_chains(3) → 兄弟链继续 → settle 回注 →
-//      全程零独立唤醒消息（runChatLoop 级：零 steer 唤醒 + 回执以工具结果
-//      回注；RouterService 级：消费 ack → registry delivered → 空闲零补投
-//      零 system 唤醒行——C1-I1 验收句）
+//   ① 「3 链挂起 → 注入中断 → wait_chains(3) → settle 回注」的注入半边已随
+//      派发不等待退役（2026-11-26 §6.2，详见下方 ① 区块注释）；现存锁定：
+//      runChatLoop 级回填半边（非空结果回填 tool 消息 + ack + 零独立 steer）
+//      + RouterService 级（消费 ack → registry delivered → 攒齐叫起恰一次、
+//      已投递零重投——C1-I1 验收句）
 //   ② 已 settle 链立即返回缓存回执（注入中断后链在决策轮期间 settle →
 //      迟到终态回执子进程侧缓存）
 //   ③ 混合态（1 settle + 2 在途）部分即时部分等待；周期语境等待无 stage
@@ -24,8 +25,9 @@
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 repo；mock 只落进程
 // 边界（process.send / llm-provider / electron BrowserWindow）与 RouterService
-// 的 runner 注入。dispatch / handleTaskReply / resolveCycleInject / waitForTaskReply
-// / runChatLoop 并行段全部真实实现；task_id 由真实 buildDispatchMessage 生成。
+// 的 runner 注入。executeDispatch / handleTaskReply / resolveCycleInject /
+// waitForTaskReply 全部真实实现；runChatLoop 仅回填特征锁用例真实驱动
+// （注入半边已退役）；task_id 由真实 buildDispatchMessage 生成。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -767,7 +769,7 @@ describe('① wait_chains 非空结果回填（runChatLoop 级特征锁——退
     );
 
     // 首轮 LLM + wait_chains 注册等待挂起（微任务冲刷）——④ 真实发生：
-    // 三条链的等待全部在册（dispatchExecutionId 经 doExecuteTool 透传进
+    // 三条链的等待全部在册（executionSessionId 经 doExecuteTool 透传进
     // executeWaitChains，准入门 ② 与注册路径都在真实链路上受检）
     await vi.advanceTimersByTimeAsync(0);
     expect(__pendingWaitCountForTest()).toBe(3);

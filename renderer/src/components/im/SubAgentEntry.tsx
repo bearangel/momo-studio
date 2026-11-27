@@ -78,16 +78,16 @@ const ENTRY_ICON: Record<EntryIcon, typeof Clock> = {
  * ⚠️ P3-R12 约束（改 BADGE_TONE_CLASSES.neutral 前必读）：neutral 必须是
  * `bg-surface-3`——生产气泡（AgentStreamBubble）底色是 surface-2，条目若取
  * surface-2 则行面与气泡同色「消失」（排队/已中断/已派出/终态未知四格）。
- * 徽章与条目共用同源表，故 neutral 只能维持 surface-3（已获用户确认的补丁
- * 预览方案 B）。
+ * 徽章、条目与回执行（ReceiptRow 的 tone 淡底同样引本表）三方共用同源表，
+ * 故 neutral 只能维持 surface-3（已获用户确认的补丁预览方案 B）。
  */
 const ENTRY_TONE_CLS: Record<EntryTone, string> = BADGE_TONE_CLASSES;
 
-/** 条目的呈现快照面（状态视觉 + 摘要 + 右侧元信息） */
+/** 条目单次渲染的呈现面（状态视觉 + 摘要 + 右侧元信息；逐渲染重算——旧定格快照机制已退役） */
 interface EntrySnapshot {
   visual: EntryVisual;
   summary: string | null;
-  /** 摘要是否走「失败原因」位（error 色——与摘要同帧冻结，否则色与文案错配） */
+  /** 摘要是否走「失败原因」位（error 色——与摘要取自同一次渲染的同一份数据，否则色与文案错配） */
   summaryIsReason: boolean;
   elapsedMs: number | null;
   toolCount: number | null;

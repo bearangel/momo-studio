@@ -227,7 +227,8 @@ describe('rebuildSessionContext（spec 2026-09-14 §4.5 回归矩阵）', () => 
     expect(bodies.filter((b) => typeof b === 'string' && b.includes('【需裁决】任务链 T-x'))).toHaveLength(0);
   });
 
-  it('T3b 未 drain steer（无事件）：owner 行是唯一记录，渲染为 user 消息', () => {    const T0 = Date.now();
+  it('T3b 未 drain steer（无事件）：owner 行是唯一记录，渲染为 user 消息', () => {
+    const T0 = Date.now();
     ownerRow('查点资料', T0 + 100);
     startStream('s3b', T0 + 200);
     __routeChunkToBufferForTest({ type: 'text', streamSessionId: 's3b', delta: '正在查询' });

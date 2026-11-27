@@ -5,7 +5,8 @@
 // formatDispatchHint 撤下；阻塞回合模型（「留在本回合内等齐」「回合结束守卫」
 // 「稍后再送不存在」）也已退役（Task 8，2026-11-26 §6.10）——两节替换为
 // 「派发工具 / 工作方式」不等待口径。禁词清单是负断言，「工作方式」与
-// wait_chains(taskIds) 是正断言——只做包含性断言，不断言整段全文。
+// wait_chains(taskIds) 是包含性正断言；§6.10 两节另有整段逐字锁（设计原文
+// 单字面量，任何一字改动即红——见「两节整段逐字锁」用例）。
 import { describe, it, expect } from 'vitest';
 import { formatDispatchHint } from '../../src/main/agent/prompt-hints';
 import type { RuntimeConfig } from '../../src/main/agent/runtime-config';

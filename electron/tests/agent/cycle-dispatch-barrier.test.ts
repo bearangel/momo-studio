@@ -543,7 +543,8 @@ describe('③ routeDispatch 派发时锚点', () => {
       'inst-sub1',
     );
     __resetDispatchRegistryForTest();
-    // C2 Task 3：通知携带链集快照（守卫查询载荷 / 双源对账依据）
+    // C2 Task 3：通知携带链集快照（子进程侧周期链集语境——wait_chains 准入
+    // 与迟到回执入缓存的判定面；回合末守卫已退役）
     expect(pmRunner.notifyCycleContext).toHaveBeenCalledWith(sessChatId, 1, ['T-cycle-notify']);
     expect(subRunner.notifyCycleContext).not.toHaveBeenCalled();
   });

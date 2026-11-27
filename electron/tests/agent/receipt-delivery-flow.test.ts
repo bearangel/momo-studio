@@ -67,31 +67,45 @@ interface MockRunner {
   runner: AgentRunner;
   executeTask: ReturnType<typeof vi.fn>;
   steer: ReturnType<typeof vi.fn>;
-  setActiveForSession: (busy: boolean) => void;
+  setActiveForSession: (busy: boolean, sessionId?: string) => void;
 }
 
 function mkRunner(opts: { steerResult?: boolean } = {}): MockRunner {
-  const executeTask = vi.fn(async (t: TaskConfig): Promise<{ streamSessionId: string }> => ({
-    streamSessionId: t.streamSessionId,
-  }));
+  // 保真度两处（F5）：①忙碌按会话记——生产 hasActiveForSession 按 sessionId
+  // 判，旧单旗标会把 sess1 的忙假溢出到 sess2；②executeTask 在跑即置忙——
+  // 生产回合派发后会话进入活跃态，直到回合收尾（测试里由 leaderRoundEnded
+  // 显式收尾，与生产 agent-runner 收尾清活跃同相）
+  const activeBySession = new Map<string, boolean>();
+  const executeTask = vi.fn(async (t: TaskConfig): Promise<{ streamSessionId: string }> => {
+    activeBySession.set(t.executionSessionId ?? '', true);
+    return { streamSessionId: t.streamSessionId };
+  });
   const steer = vi.fn((): boolean => opts.steerResult ?? true);
-  let activeForSession = false;
   const runner = {
     executeTask,
     steer,
     notifyTaskReply: vi.fn(async (): Promise<void> => undefined),
     abortTasksBySession: vi.fn((): boolean => false),
-    hasActiveForSession: (_sessionId: string): boolean => activeForSession,
-    setActiveForSession: (busy: boolean): void => {
-      activeForSession = busy;
+    hasActiveForSession: (sessionId: string): boolean => activeBySession.get(sessionId) ?? false,
+    setActiveForSession: (busy: boolean, sessionId?: string): void => {
+      if (sessionId === undefined) {
+        // 未指名会话 = 对全部已知会话置位（等价旧单旗标的整体语义）
+        for (const key of activeBySession.keys()) activeBySession.set(key, busy);
+        return;
+      }
+      activeBySession.set(sessionId, busy);
     },
   } as unknown as AgentRunner;
   return {
     runner,
     executeTask,
     steer,
-    setActiveForSession: (busy) => {
-      activeForSession = busy;
+    setActiveForSession: (busy, sessionId) => {
+      if (sessionId === undefined) {
+        for (const key of activeBySession.keys()) activeBySession.set(key, busy);
+        return;
+      }
+      activeBySession.set(sessionId, busy);
     },
   };
 }
@@ -217,13 +231,13 @@ function heldItemsOf(sessionId: string): Array<{ taskId: string }> {
 
 /** 主 agent 在忙（有活跃回合）：hasActiveForSession=true + 车道条目（注入目标） */
 function leaderBusyWithStream(streamSessionId: string, sessionId: string = sess1): void {
-  pm.setActiveForSession(true);
+  pm.setActiveForSession(true, sessionId);
   registerLane(sessionId, { taskId: null, streamSessionId, assignmentId: 'inst-pm' });
 }
 
 /** 主 agent 回合真实收尾（agent-runner 收尾同款：清车道条目 + 活跃表归零） */
 function leaderRoundEnded(streamSessionId: string, sessionId: string = sess1): void {
-  pm.setActiveForSession(false);
+  pm.setActiveForSession(false, sessionId);
   clearLaneIfMatch(sessionId, streamSessionId);
 }
 
@@ -592,7 +606,7 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
     // 操作的 pm 已不在位，忙碌标记直接打在新 runner 上）
     const deadPm = mkRunner({ steerResult: false });
     runners.set('inst-pm', deadPm.runner);
-    deadPm.setActiveForSession(true);
+    deadPm.setActiveForSession(true, sess1);
     await dispatchOne();
     registerLane(sess1, { taskId: null, streamSessionId: 'ssi-dead', assignmentId: 'inst-pm' });
     await settleIn(sess1, 't-1');

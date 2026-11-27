@@ -35,7 +35,6 @@ import { createLLMProvider } from '../../src/main/agent/llm-provider';
 import { runChatLoop, type RuntimeContext } from '../../src/main/agent/runtime-entry';
 import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
 import type { StreamDelta } from '../../src/main/agent/llm-provider';
-import type { StreamChunk } from '../../src/main/agent/stream-chunk';
 import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
 import { handleTaskReply } from '../../src/main/agent/dispatch-wait';
 import { getTask } from '../../src/main/storage/tasks/repo';
@@ -233,7 +232,22 @@ beforeEach(() => {
     workspaceId: 'ws',
     warmPool: new WarmPool({ spawn: vi.fn().mockResolvedValue(mkSubChild()) }),
   });
-  routerSvc = new RouterService({ runners: new Map([['inst-smith', subRunner]]) });
+  // 占位主 agent runner（纯记录、无断言消费）：单链止损的例外投递会叫起队长
+  //（inst-pm）——夹具不注册时每次落定都走 AL-R17 的 error 留痕（绿用例的
+  // 日志噪声）。executeTask 立即返回即回合落幕，不注册车道、不触碰被断言状态
+  const pmPlaceholder = {
+    executeTask: vi.fn(async (t: { streamSessionId?: string }): Promise<{ streamSessionId: string }> => ({
+      streamSessionId: t.streamSessionId ?? 'ss-pm-placeholder',
+    })),
+    steer: vi.fn((): boolean => false),
+    hasActiveForSession: vi.fn((): boolean => false),
+  } as unknown as AgentRunner;
+  routerSvc = new RouterService({
+    runners: new Map([
+      ['inst-smith', subRunner],
+      ['inst-pm', pmPlaceholder],
+    ]),
+  });
   setBridgeRouter(routerSvc);
 
   process.send = ((msg: unknown): boolean => {
@@ -263,8 +277,8 @@ afterEach(async () => {
 });
 
 describe('D3 段 1-4：cancelChain 入口（DispatchChip 停止按钮的真实 IPC 面）', () => {
-  it('同步 dispatch 在途 → cancelChain(subStreamSessionId) → 链 cancelled + 子壳秒级收到 abort（streamSessionId 精确匹配）', async () => {
-    // PM 首轮派发 dispatch:smith（同步，永不回执——壳不模拟回复，链停在 in_flight）
+  it('dispatch 在途（壳不回执）→ cancelChain(subStreamSessionId) → 链止损落回执（registry done+userStopped、任务行 cancelled）+ 子壳秒级收到 abort（streamSessionId 精确匹配）', async () => {
+    // PM 首轮派发 dispatch:smith（派发即返回；壳不模拟回复——链停在 in_flight）
     mockProviderMultiRound([
       [
         {

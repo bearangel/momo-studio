@@ -11,14 +11,14 @@
 //
 // 驱动方式（momo-test-rules 保真度——mock 只收窄到进程/LLM 边界）：
 //   - PM 角色 = 本测试进程内真实 runChatLoop（dispatch-parallel.test.ts 模式）：
-//     真实 executeDispatch / waitForTaskReply（dispatch-wait 全真实）
+//     真实 executeDispatch（派出即返回，dispatch-wait 全真实）
 //   - 真实内部事件桥：process.send → handleChildMessage → RouterService.routeEvent →
 //     routeDispatch / routeAbortDispatch（真）→ AgentRunner（真）→ mock 子进程壳
 //   - mock 子进程壳 capture-only：记录 task-config 与 {type:'abort'} 下发——abort 下发
 //     仅在 runner.activeTasks 键命中时发生（abortStream 未命中 no-op），因此「壳收到
 //     abort」⟺「H1 键匹配成立 + 广播到达」
-//   - abort 触发 = process.listeners('message') 注入 {type:'abort', streamSessionId}
-//     （与 dispatch-parallel.test.ts:446 / runtime-stream.test.ts 同款——生产中主进程
+//   - abort 触发 = 子进程 IPC 通道注入 {type:'abort', streamSessionId}
+//     （与 dispatch-parallel.test.ts / runtime-stream.test.ts 同款——生产中主进程
 //     abortStreamBySessionId → runner.abortStream → child.send 即此消息；PM 侧
 //     abortListener → AbortController.abort() 的真实运行时语义由本进程内真实
 //     runChatLoop 的 abortListener 承担）
@@ -29,7 +29,11 @@
 //   - H2 不成立（chat loop 三检查点 + LLM fetch 全程 signal 感知；
 //     dispatch-parallel.test.ts「并发批次中断」既有锁 + 定向代码审查）
 //   - H3 成立（生产 DB 实证 dispatch_bg:researcher + 场景 2 红点复现：PM abort 后
-//     bg 链零 abort_dispatch、零广播、registry 恒 in_flight——22 分钟病理的实验室版）
+//     bg 链零 abort_dispatch、零广播、registry 恒 in_flight——22 分钟病理的实验室版）。
+//     复审补注（2026-11-27，按现码）：abort 钩子仍在（dispatch-wait onAbort 仍发
+//     abort_dispatch）；不携带 sub_stream_session_id 的链，其 abort 事件会被
+//     routeAbortDispatch 的关键字段门丢弃（warn 不抛错）——「零广播」在现码上
+//     由形状门兜底成立，stopAll 级联侧则按 registry 无 subStreamSessionId 跳过广播
 //
 // 场景 2 红点原为 it.fails（锁病理机制）。B3 落地后已按 findings §5.3 转正：
 // abort 入口改接主进程级联 API（harness 的 PM 是进程内 runChatLoop、不经
@@ -317,7 +321,23 @@ beforeEach(() => {
     workspaceId: 'ws',
     warmPool: new WarmPool({ spawn: vi.fn().mockResolvedValue(mkSubChild()) }),
   });
-  routerSvc = new RouterService({ runners: new Map([['inst-researcher', subRunner]]) });
+  // 占位主 agent runner（纯记录、无断言消费）：单链止损 / stopAll 的例外投递
+  // 会叫起队长（inst-pm）——夹具不注册时每次落定都走 AL-R17 的 error 留痕
+  //（绿用例的日志噪声）。executeTask 立即返回即回合落幕，不注册车道、不触碰
+  // 被断言状态；stopAll 错误路径用例自建空 Map 的 RouterService，不受此影响
+  const pmPlaceholder = {
+    executeTask: vi.fn(async (t: { streamSessionId?: string }): Promise<{ streamSessionId: string }> => ({
+      streamSessionId: t.streamSessionId ?? 'ss-pm-placeholder',
+    })),
+    steer: vi.fn((): boolean => false),
+    hasActiveForSession: vi.fn((): boolean => false),
+  } as unknown as AgentRunner;
+  routerSvc = new RouterService({
+    runners: new Map([
+      ['inst-researcher', subRunner],
+      ['inst-pm', pmPlaceholder],
+    ]),
+  });
   setBridgeRouter(routerSvc);
 
   // ── process.send：全部 IPC 记录 + 内部事件转交真实桥（orchestration-e2e 模式） ──

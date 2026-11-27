@@ -1,7 +1,7 @@
 // renderer/src/components/im/SubAgentEntry.test.tsx
 //
 // SubAgentEntry 组件契约（P3 spec 2026-11-24-single-turn-response §9.1-§9.3，锁 9 组件面）：
-//   - 8 主态 + 回落 7 值的图标/色调渲染（icon/label/tone 单源 entryVisualFor——
+//   - 8 主态 + 回落 8 值（派发不等待新增 dispatched 格）的图标/色调渲染（icon/label/tone 单源 entryVisualFor——
 //     组件零映射表；label 不进可见文本〔§9.1 行形态五段无状态文字位，预览 A/D 组
 //     同口径〕，只作整行 aria-label 的状态位来源（终审 M-6）；测试按 svg 类名 +
 //     容器 toneCls 逐值断言，另有一条可达名断言锁 label 接线）

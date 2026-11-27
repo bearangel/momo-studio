@@ -398,9 +398,9 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
     await flushWake();
     idle(sess1, { finishReason: 'stop' }); // 闭合并落交接行（真实写路径）
     await flushWake();
-    // 种一条前一流族（真实流行 + 输出事件形态），并把交接行的落库时刻改写到
-    // 与族首行 / 族末事件**同一毫秒**（收尾调用链同步写库的真实边界——
-    // flushWake 推进 fake 时钟后两者天然错开，显式改写复现同毫秒竞态）
+    // 种一条前一流族（真实流行 + 输出事件形态），并把交接行与族首行的落库
+    // 时刻改写到**同一毫秒**（UPDATE 一并拨两行——收尾调用链同步写库的真实
+    // 边界；flushWake 推进 fake 时钟后两者天然错开，显式改写复现同毫秒竞态）
     const familyRow = insertMessage({
       sessionId: sess1,
       sender: 'agent-inst-pm',

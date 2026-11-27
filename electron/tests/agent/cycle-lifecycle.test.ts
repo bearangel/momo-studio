@@ -461,7 +461,9 @@ describe('⑤ endCycle(user) 停止语义（P2 Task 2）', () => {
     await seedDispatch(svc, 'T-p2-a', { pmStream: 'ss-lane-stop' });
     await seedDispatch(svc, 'T-p2-b', { pmStream: 'ss-lane-stop' });
     return { svc, pm, sub };
-  }  it('⑤a 停止：零 registerCycleEscalations 调用（spy）+ 零登记（行为）+ 零 steer + verdicts 全 interrupted + user_ended 卡含「由用户停止」', async () => {
+  }
+
+  it('⑤a 停止：零 registerCycleEscalations 调用（spy）+ 零登记（行为）+ 零 steer + verdicts 全 interrupted + user_ended 卡含「由用户停止」', async () => {
     const { svc, pm, sub } = await setupStopCycle();
     expect(cycleTaskIds(sessChatId, 1)).toEqual(['T-p2-a', 'T-p2-b']);
 
@@ -499,7 +501,7 @@ describe('⑤ endCycle(user) 停止语义（P2 Task 2）', () => {
     expect(hasOpenCycle(sessChatId).open).toBe(false);
   });
 
-  it('⑤b 已验收链保留原结论：停止前 completed 的链 verdict=accepted（已验收是真实终局，不随停止改写）', async () => {
+  it('⑤b 已验收链保留原结论：回执 → submitted，验收后 completed 的链 verdict=accepted（已验收是真实终局，不随停止改写）', async () => {
     const { svc, pm } = await setupStopCycle();
     // 链 A 回执到达时队长回合已收尾（hasActiveForSession=false）——回执走
     // 攒齐暂存而非忙时注入，endCycle 的「零 steer」断言不被回执注入污染

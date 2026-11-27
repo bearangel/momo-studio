@@ -704,7 +704,7 @@ describe('AgentReplyGroup — 修复环第 1 轮（C1 / I1 / I3 / I4）', () => 
             status: 'streaming',
             toolCalls: [oneTool],
             dispatches: [
-              { callId: 'd1', toolName: 'dispatch:研究员', subStreamSessionId: 'ss-4', subAgentName: '研究员', task: '', status: 'completed' },
+              { callId: 'd1', toolName: 'dispatch:研究员', subStreamSessionId: 'ss-4', subAgentName: '研究员', task: '', status: 'dispatched' },
             ],
           }),
         ],
@@ -928,8 +928,9 @@ describe('AgentReplyGroup — 修复环第 2 轮（R-1 / R-2 / R-3 / R-4 / R-6�
     });
     const { getByTestId } = renderGroup([pmRow]);
     expect(getByTestId('reply-group-status')).toHaveTextContent('1 个子任务在途');
-    // 链完成（任务行终态）→ 在途数退场。**只动 task store**——会话消息、流
-    // 族工具数都不变，刷新只能来自覆盖了组内派发段命中链的门控 key（R-4）
+    // 链完成（任务行翻终态 + lane 相位落 terminal，两个 store 同时动）→ 在途
+    // 数退场。会话消息、流族工具数都不变，刷新只能来自覆盖了组内派发段命中
+    // 链的门控 key（R-4）
     act(() => {
       useTaskStore.setState({ tasks: [makeTask({ id: 't-bg', status: 'completed' })] });
       useLaneStore.setState({

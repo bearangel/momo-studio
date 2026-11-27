@@ -217,11 +217,11 @@ beforeEach(() => {
   __resetDispatchRegistryForTest();
   __clearLaneForTest();
   __resetCycleStateForTest();
-  pm = { runner: mkRunner(), executeTask: undefined as unknown as ReturnType<typeof vi.fn> };
   // executeTask spy 从 runner 上取回（mkRunner 内部 vi.fn——保持同一引用计数）
-  pm.executeTask = (pm.runner as unknown as { executeTask: ReturnType<typeof vi.fn> }).executeTask;
-  sub = { runner: mkRunner(), executeTask: undefined as unknown as ReturnType<typeof vi.fn> };
-  sub.executeTask = (sub.runner as unknown as { executeTask: ReturnType<typeof vi.fn> }).executeTask;
+  const pmRunner = mkRunner();
+  pm = { runner: pmRunner, executeTask: (pmRunner as unknown as { executeTask: ReturnType<typeof vi.fn> }).executeTask };
+  const subRunner = mkRunner();
+  sub = { runner: subRunner, executeTask: (subRunner as unknown as { executeTask: ReturnType<typeof vi.fn> }).executeTask };
   runners.clear();
   runners.set('inst-pm', pm.runner);
   runners.set('inst-sub', sub.runner);
@@ -297,6 +297,9 @@ describe('用户止损落回执行并立即投递（§6.5 / D14）', () => {
     await dispatchOne();
     act(svc);
     await expectWakeCount(1);
+    // 20ms 沉降：叫起的异步派发（占道循环 / executeTask）完全落地后迟到回执
+    // 才入场——此后若再叫起必是迟到回执所致，幂等断言才有效
+    await new Promise((resolve) => setTimeout(resolve, 20));
     const rowsBefore = countReceiptRows(sess1, 't-1');
     // 子 agent 迟到的 completed 回执（真实 routeTaskReply 入口——注册表幂等门：
     // 非 in_flight 一律忽略，迟到回执不得对已止损的链补行或再叫起）

@@ -22,8 +22,9 @@
 //
 // setBridgeRouter（internal-event-bridge）/ logger 全部 mock，
 // 测试聚焦于 router-bootstrap 模块自身的状态机。
-// 用例 6 另把 RouterService 换成记录型 fake（捕获实例——钩子是 bootstrap
-// 内部绑定的闭包，只能经实例方法观测透传结果）；其余 handler 绑定保持真实。
+// RouterService 经 vi.mock 在模块级整体替换为记录型 fake（捕获每个实例——
+// 钩子是 bootstrap 内部绑定的闭包，只能经实例方法观测透传结果），
+// 全部用例的 handler 绑定都在 fake 上观测。
 
 import { describe, it, expect, beforeEach, vi, type Mock } from 'vitest';
 

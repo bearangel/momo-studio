@@ -4,8 +4,9 @@
 // （applyEventBatch 聚合），messages 引用不变——旧滚动 effect 只依赖
 // [messages, activeSessionId]，流式期间永不触发，滚动条不贴底。
 // 本文件用真实 session.store + 真实 stream.store 驱动（mock 收窄：仅
-// useBotNames 与 MessageBubble 桩），jsdom 无布局——scrollHeight/clientHeight
-// 经 defineProperty 手工模拟内容增长。
+// useBotNames 与 MessageBubble 桩——桩只覆盖独立行；回复组行由真实
+// AgentReplyGroup 渲染，不经 MessageBubble），jsdom 无布局——scrollHeight/
+// clientHeight 经 defineProperty 手工模拟内容增长。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, fireEvent, act, waitFor } from '@testing-library/react';
 import type { ImMessage, MessageEventRow } from '../../ipc/types';

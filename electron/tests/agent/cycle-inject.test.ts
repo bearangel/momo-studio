@@ -875,10 +875,11 @@ describe('③⑤ 用户输入注入合批与回落（RouterService 级）', () =
   it('I-5（AL-R9 注入路径）：队长回合在跑、单条目被成员覆盖 → 周期用户消息注入队长的流而非成员的流', async () => {
     insertCycleAnchor(sessChatId, []);
     const leader = mkMockRunner(true, true); // steer 可注入 + 队长回合活跃
-    // 成员 steer 可注入但**不活跃**（hasActiveForSession=false）——探活若回退
-    // 到单条目 getLane 会命中成员条目并判死（不活跃 → 落穿派发），用例即红；
-    // 走 AL-R9 在跑表则命中队长条目（活跃）→ 注入队长的流
-    const other = mkMockRunner(true, false);
+    // 成员死流（不活跃 + steer 通道关——同文件约定 alive=false 须配
+    // steerResult=false）：探活若回退到单条目 getLane 会命中成员条目并判死
+    //（死流 → 落穿派发），用例即红；走 AL-R9 在跑表则命中队长条目（活跃）
+    // → 注入队长的流
+    const other = mkMockRunner(false, false);
     const svc = new RouterService({
       runners: new Map([
         ['inst-pm', leader.runner],

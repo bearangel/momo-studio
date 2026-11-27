@@ -115,7 +115,6 @@ import {
 } from '../../src/main/storage/tasks/human-requests-repo';
 import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
 import { emitChildIpcMessage } from '../agent/child-ipc-sim';
-import { completedToolResult } from '../agent/completed-tool-result';
 
 const { runTaskChatLoop } = runtimeEntryMod;
 
@@ -391,13 +390,6 @@ function topLevelLeaderRows(sessionId: string): MessageRow[] {
   );
 }
 
-/** 会话内 body 以指定前缀过滤的消息行（P1 Task 13 断言源；【待验收】/
- *  【需裁决】类系统行的判别口径 = isLaneMilestoneRow 的 body 前缀面——
- *  deliverAcceptanceToPm 通道退役后周期内应为零） */
-function messageRowsWithBodyPrefix(sessionId: string, prefix: string): MessageRow[] {
-  return listMessagesBySession(sessionId).filter((m) => m.body.startsWith(prefix));
-}
-
 /** 回执行行（context_json 带 receipt 结构化标记的 system 行——D11 断言源） */
 function receiptRows(sessionId: string): MessageRow[] {
   return listMessagesBySession(sessionId).filter(
@@ -452,7 +444,6 @@ async function settleUntil(pred: () => boolean, what: string, maxMs = 20_000): P
   }
   if (!pred()) {
     // 超时诊断快照（事件面/上行面/队长轮次——失败排查的一手现场）
-    // eslint-disable-next-line no-console
     console.error('settleUntil 超时现场', {
       what,
       internalEvents: internalEvents.map(
@@ -1189,13 +1180,6 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
       reply_to: 'inst-pm',
     });
     await settleUntil(() => getTask('T-rec-a')?.status === 'submitted', '链 A submitted');
-    // 已完链聚合材料：子 agent 输出行在库（mock 子回合无流行——手工代表）
-    getDb()
-      .prepare(
-        `INSERT INTO messages (id, session_id, sender, event_type, body, task_id, status, created_at, updated_at)
-         VALUES ('m-receipt-a', ?, 'agent-inst-sub1', 'm.room.message', '链A结果回执', 'T-rec-a', 'done', ?, ?)`,
-      )
-      .run(sessId, Date.now(), Date.now());
 
     // 挂起期崩溃：SIGKILL 语义（无 end/task-end、无收尾）→ 关库
     crashPm.child.kill!();
@@ -1220,12 +1204,17 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
       (m) => m.taskId === 'T-rec-b' && m.sender === 'system' && m.body.includes('【任务链中断】'),
     );
     expect(milestone).toBeDefined();
+    // 已完链 A 的回执行是重启对账的聚合材料（settle 时已落库、跨崩溃存活）——
+    // 断言真实落库行（包装标题 + 原文）而非手插行
     expect(
-      listMessagesBySession(sessId).some((m) => m.taskId === 'T-rec-a' && m.body === '链A结果回执'),
+      listMessagesBySession(sessId).some(
+        (m) => m.taskId === 'T-rec-a' && m.body.includes('【dispatch 回执自动送达】') && m.body.includes('链A结果'),
+      ),
     ).toBe(true);
     expect(getTask('T-rec-a')!.status).toBe('submitted');
 
-    // 唤醒：重启后用户消息 → 周期 open 注入合批 → 车道已随进程消亡 → 回落正常派发
+    // 唤醒：重启后用户消息 → 周期 open 注入合批 → 探活失败（车道已随进程
+    // 消亡）→ 立即派发新回合（不是「注入失败后回落」——探活先于注入）
     const wakePm = mkPlainChild();
     const svc2 = new RouterService({
       runners: new Map<string, AgentRunner>([
@@ -1243,7 +1232,8 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     expect(wakeCfg).toHaveLength(1); // 回落派发——消息不丢（Review Focus ③）
     expect((wakeCfg[0] as { body?: unknown }).body).toBe('继续汇总');
     expect((wakeCfg[0] as { executionSessionId?: unknown }).executionSessionId).toBe(sessId);
-    // 唤醒不翻周期：锚点仍 open（闭合归 C2 回合守卫 / 用户 endCycle）
+    // 唤醒不翻周期：锚点仍 open（闭合归自然闭合 / stopAll 急停 / 用户 endCycle
+    // ——回合结束守卫已退役）
     expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'open' });
     svc2.stop();
   });

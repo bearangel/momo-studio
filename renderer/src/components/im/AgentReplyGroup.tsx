@@ -18,14 +18,19 @@
 //     流状态徽章/文案/图标引 AgentStreamBubble 的 STATUS_* 表（同源常量）
 //   - 在途口径单源（AL-R31）：isChainExecuting（lib）= 链「仍在执行」——等待
 //     态的 N 与流式文案的「K 个子任务在途」都数它；已提交待验收（waiting_leader）、
-//     等用户答复（waiting_human）、终态的链不算在途（与主进程攒齐判定同口径）。
-//     派单空窗（无任务行）回落段状态；**不改 isChainInFlight**（运行面板链卡
-//     与条目的在途计数口径不变）
+//     等用户答复（waiting_human）、被用户暂停（standby）、终态的链不算在途
+//     （与主进程攒齐判定同口径；standby 是其上的收紧——用户暂停时主进程已
+//     结算该链并立即投递）。派单空窗（无任务行）回落段状态；
+//     **不改 isChainInFlight**（气泡 isDispatchInFlight 的在途计数口径不变
+//     ——条目不消费谓词，唯一消费方是 AgentStreamBubble）
 //   - 终态优先（I1）：末行 failed / aborted / awaiting_renewal 优先于等待态——
 //     错误框与续期卡是用户能继续任务的入口，不被「等待 N 个子 agent」压掉；
 //     非末行的失败回合在该行内挂错误框（改动前每个气泡都有自己的错误框）
-//   - 等待态的作用域（AL-R32）：只作用于与当前周期有交集的回复组（组的末行
-//     不早于周期锚点）——周期开始之前的老组保持原终态
+//   - 等待态的作用域（AL-R32，经复审修正）：只作用于与当前周期有交集的回复
+//     组。交集判定两条满足其一：组的末行不早于周期锚点，**或组内的派发段命中
+//     了当前周期的链**（主 agent 消息行在流开始时就落库、锚点到首次派发才落，
+//     只看末行会漏掉派出本周期链的组）——周期开始之前、与本周期链无关的老组
+//     保持原终态
 //   - 回执行名（AL-R29 之外的组内呈现）：派发段反查优先、成员表兜底、未知成员
 //     垫底——原 fallbackCarrySegment 的取法
 import { memo, useMemo } from 'react';
@@ -112,8 +117,8 @@ function isBlankAgentRow(message: ImMessage, stream: StreamState | undefined): b
 
 /**
  * 组级派发段的在途判定（AL-R31 口径，R-1）：任务行在场走 isChainExecuting
- * （仍在执行——已提交待验收 / 等用户答复 / 终态不算）；派单空窗（无任务行）
- * 回落段状态——与 isDispatchInFlight 同构，仅链口径换新谓词。
+ * （仍在执行——已提交待验收 / 等用户答复 / 被用户暂停 / 终态不算）；派单空窗
+ * （无任务行）回落段状态——与 isDispatchInFlight 同构，仅链口径换新谓词。
  */
 function isDispatchExecuting(
   task: TaskRow | undefined,
@@ -314,7 +319,7 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
   });
 
   // 未闭合周期链集的在途数（§7.4 waiting N，AL-R31）：**仍在执行**的链条数
-  //（isChainExecuting——已提交待验收 / 等用户答复 / 终态不算）。
+  //（isChainExecuting——已提交待验收 / 等用户答复 / 被用户暂停 / 终态不算）。
   const openCycleInFlight = useMemo(() => {
     if (openCycleEntry === null) return 0;
     const tasks = useTaskStore.getState().tasks;

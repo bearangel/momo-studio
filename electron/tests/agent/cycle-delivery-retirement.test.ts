@@ -217,7 +217,7 @@ describe('① persistChainReceipt 周期链兜底（Task 3 留痕回归锁）', 
 });
 
 describe('② followup 轮恒落行（裁决闭环的结果回传通道）', () => {
-  it('open 周期内 followup 轮 settle → 首轮 + 追问轮每轮各落一行（不唤醒）', async () => {
+  it('open 周期内 followup 轮 settle → 首轮 + 追问轮每轮各落一行（两轮各自经投递队列叫起——追问轮恒例外，D10）', async () => {
     const CHAIN = 'T-rt-followup';
     const { svc, pm } = mkRouter();
 

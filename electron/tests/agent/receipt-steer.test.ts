@@ -11,15 +11,20 @@
 //     resolveCycleInject 唯一调用点是 runChatLoop 注册的 abortListener，
 //     循环外直调 executeWaitChains 没有东西能打断它）
 //   ⑤ 叫起回合（turnKind='wake'）安静收工：无文本无工具 → 终文空串
-//   ⑥ 注入路径追扣子链工具用量（完成的回执按 toolCallsUsed 扣预算；
-//     派发预扣 1 + 回执追扣与今天的回执追扣同一处账）
+//   ⑥ 注入路径追扣子链工具用量（回执按 toolCallsUsed 追扣预算——AL-R14 起
+//     不分状态；派发段预扣与回执追扣同一处账）
 //   ⑦ 两条回执（completed + failed）先后注入：都进上下文、各自成行，互不吞并
 //   ⑧ 载荷形状校验：不合法回执不入队、不发已读确认、记 warn 留痕
 //     （主进程按未读补投兜底——宁重投不误读）
+//   ⑨ Task 5 修复轮（0c869ef0）四条补锁：并行双链各扣各的（均分重建）/
+//     AL-R14 failed 回执同扣 / AL-R15 completed 回执解除在册等待 /
+//     I-4b 注入清除本地在途
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 repo；runChatLoop /
-// dispatch 等待机器 / handleTaskReply 全走真实实现；mock 只落进程边界
-// （process.send / llm-provider / electron BrowserWindow）。
+// executeDispatch（派出即返回）/ handleTaskReply 全走真实实现；mock 只落
+// 进程边界（process.send / llm-provider / electron BrowserWindow）。
+// llm-provider 的 mockReturnValue 以 as never 逃逸完整 LLMProvider 形状检查
+// （chatStream 是生成器桩；yield 的 delta 仍是真实 StreamDelta 形状）。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -62,7 +67,6 @@ import { buildToolRegistry } from '../../src/main/agent/tools';
 import {
   __setMemoryProviderForTest,
   __resetMemoryProviderForTest,
-  type MemoryProvider,
 } from '../../src/main/memory';
 import { emitChildIpcMessage } from './child-ipc-sim';
 import type { WaitChainsResult } from '../../src/main/agent/dispatch-wait';
@@ -461,7 +465,7 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     expect(normalFinal).toBe('(空回复)');
   });
 
-  it('注入路径追扣子链工具用量（完成的回执按 toolCallsUsed 扣预算）', async () => {
+  it('注入路径追扣子链工具用量（回执按 toolCallsUsed 扣预算，不分状态）', async () => {
     // 变体一：预算 10 = 派发预扣 1（余 9）+ 回执追扣 7（余 2）→ 第 3 个工具前耗尽
     mockRounds([
       {

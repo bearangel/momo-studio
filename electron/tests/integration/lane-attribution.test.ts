@@ -185,7 +185,7 @@ describe('泳道归属集成回归锁（spec §6，生产端→推送→落库�
     delete process.env.AP_USER_DATA_DIR;
   });
 
-  it('① settle completed：回执行带 taskId 落库（不唤醒）+ lane-status 推 waiting_leader（两段式待验收）', async () => {
+  it('① settle completed：回执行带 taskId 落库（周期未开 → 只落行不投递）+ lane-status 推 waiting_leader（两段式待验收）', async () => {
     const pm = mkRunner();
     const sub = mkRunner();
     const svc = new RouterService({
@@ -212,7 +212,8 @@ describe('泳道归属集成回归锁（spec §6，生产端→推送→落库�
     expect(lanePayloads('T-lane-done')[0]!.sessionId).toBe(sessId);
 
     // 子 agent 完成回执：settle → submitRun（task submitted）→ lane-status 推送
-    // + persistUndeliveredReceipts → persistChainReceipt（回执行落库 + 推送；不唤醒）
+    // + persistChainReceipt（回执行落库 + 推送；周期未开 → 只落行不投递，设计
+    // §6.4 出队第 1 步）
     await svc.routeEvent(
       taskReplyEvent('T-lane-done', 'completed', '登录重构完成：迁移 087 + 回归锁全绿'),
       'owner',
@@ -227,7 +228,7 @@ describe('泳道归属集成回归锁（spec §6，生产端→推送→落库�
     expect(receipt!.taskId).toBe('T-lane-done');
     expect(receipt!.body).toContain('T-lane-done');
     expect(receipt!.body).toContain('登录重构完成');
-    // 断言 2b：不唤醒（P1 runtime——链事件不触发队长新回合）
+    // 断言 2b：不投递不叫起（周期未开 → 只落行不投递，设计 §6.4 出队第 1 步）
     expect(pm.executeTask).not.toHaveBeenCalled();
     expect(sub.executeTask).toHaveBeenCalledTimes(1); // 派发照常（仅首轮）
     // 断言 3：lane-status 终态推送 phase='waiting_leader'（submitted 待验收——
@@ -236,7 +237,7 @@ describe('泳道归属集成回归锁（spec §6，生产端→推送→落库�
     expect(phases[phases.length - 1]).toBe('waiting_leader');
   });
 
-  it('② needs_input 裁决 settle：【需裁决】里程碑行带 taskId（不唤醒）+ lane-status 推 waiting_leader', async () => {
+  it('② needs_input 裁决 settle：【需裁决】里程碑行带 taskId（周期未开 → 只落行不投递）+ lane-status 推 waiting_leader', async () => {
     const pm = mkRunner();
     const sub = mkRunner();
     const svc = new RouterService({
@@ -271,13 +272,14 @@ describe('泳道归属集成回归锁（spec §6，生产端→推送→落库�
 
     // 断言 1：任务 waiting_human（裁决分流——enterWaitingHuman，无用户卡）
     expect(getTask('T-lane-adj')!.status).toBe('waiting_human');
-    // 断言 2：【需裁决】里程碑行落库带 taskId（泳道归属 + 顶层可见；不唤醒）
+    // 断言 2：【需裁决】里程碑行落库带 taskId（泳道归属 + 顶层可见；周期未开
+    // → 只落行不投递，设计 §6.4 出队第 1 步）
     const milestone = findSystemRow('需裁决');
     expect(milestone).toBeDefined();
     expect(milestone!.taskId).toBe('T-lane-adj');
     expect(milestone!.body).toContain('T-lane-adj');
     expect(milestone!.body).toContain('ENDPOINT 路径已被占用');
-    expect(pm.executeTask).not.toHaveBeenCalled(); // 不唤醒
+    expect(pm.executeTask).not.toHaveBeenCalled(); // 周期未开 → 只落行不投递，§6.4 出队第 1 步
     // 断言 3：链不进 done（等队长 dispatch_followup 复位——registry 需要输入态）
     const chain = dispatchRegistry.get('T-lane-adj');
     expect(chain?.status).toBe('in_flight');

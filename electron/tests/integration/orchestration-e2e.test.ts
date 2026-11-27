@@ -264,7 +264,23 @@ beforeEach(() => {
     workspaceId: 'ws',
     warmPool: new WarmPool({ spawn: vi.fn().mockResolvedValue(mkSubChild()) }),
   });
-  sharedRouter = new RouterService({ runners: new Map([['inst-sub', subRunner]]) });
+  // 占位主 agent runner（纯记录、无断言消费）：链落定的例外投递会叫起队长
+  //（inst-pm）——不注册时每次落定都走 AL-R17 的 error 留痕（绿用例的日志
+  // 噪声；该 error 路径的专项锁在 dispatch-cancelled-receipt / receipt-delivery-flow）。
+  // executeTask 立即返回即回合落幕，不注册车道、不触碰被断言状态
+  const pmPlaceholder = {
+    executeTask: vi.fn(async (t: { streamSessionId?: string }): Promise<{ streamSessionId: string }> => ({
+      streamSessionId: t.streamSessionId ?? 'ss-pm-placeholder',
+    })),
+    steer: vi.fn((): boolean => false),
+    hasActiveForSession: vi.fn((): boolean => false),
+  } as unknown as AgentRunner;
+  sharedRouter = new RouterService({
+    runners: new Map([
+      ['inst-sub', subRunner],
+      ['inst-pm', pmPlaceholder],
+    ]),
+  });
   setBridgeRouter(sharedRouter);
 
   // ── process.send：内部事件记录 + 转交真实桥（同 task-reply-return-chain 模式） ──
@@ -383,7 +399,7 @@ describe('followup 端到端（dispatch 即返回 → 回复落库 → followup 
     // ── 再 followup：重建器读到两轮完整链（assistant → 回执行 user → 追问 user
     //    → assistant → 回执行 user）——回执行进链历史（D11），每轮结果对后续
     //    followup 恰好呈现一次 ──
-    const p3 = executeFollowup(CHAIN, '再问一句', cfg, sessChatId, 'ss-pm-r3', 'ss-r3');
+    executeFollowup(CHAIN, '再问一句', cfg, sessChatId, 'ss-pm-r3', 'ss-r3');
     await waitForCapture(3);
     const cfg3 = capturedConfigs[2]!;
     expect(cfg3.taskId).toBe(CHAIN);
@@ -427,7 +443,7 @@ describe('followup 端到端（dispatch 即返回 → 回复落库 → followup 
 // 落定时即时落库，持久性由 SQLite 消息表直接承载；重启后的重复回执不得重落
 // ══════════════════════════════════════════════════════════════════════════
 
-describe('崩溃重启后的回执持久性：回执行仍在历史里恰一次，重复回执不重落不唤醒', () => {
+describe('主进程级崩溃重启后的回执持久性（关库重开 + 内存态清零，非完整 App 重启对账）：回执行仍在历史里恰一次，重复回执不重落不唤醒', () => {
   /** 某链在会话里的回执行行数（system + taskId + 无 parent——hasReceiptRow 的计数形态） */
   function countReceiptRows(taskId: string): number {
     return (
@@ -444,16 +460,29 @@ describe('崩溃重启后的回执持久性：回执行仍在历史里恰一次�
   it('链 A/B 回执落行（registry 在册期重复回执幂等）→ 崩溃重启 → 回执行仍在历史里恰一次 + 锚点链集完整；重启后未注册链的迟到回执 no-op 零唤醒', async () => {
     const cfg = makeConfig();
 
-    // 本场景私有路由：仅 sub runner——队长回合不在本锁范围。队长 runner 缺席
-    // = 「主 agent 收工后进程崩溃」的等价形态；回执投递的叫起按 AL-R17 error
-    // 留痕不抛（不阻断落库链路）
+    // 本场景私有路由：sub runner（真实）+ 队长占位 runner（纯记录）。崩溃重启
+    // 的形态 = 关库重开 + 内存态清零（主进程级）——叫起经占位 runner 静默落地，
+    // 不阻断落库链路；AL-R17「runner 缺席 error 留痕」的专项锁在
+    // dispatch-cancelled-receipt / receipt-delivery-flow
     const subRunner = new AgentRunner({
       agentAssignmentId: 'inst-sub',
       agentUserId: 'agent-inst-sub',
       workspaceId: 'ws',
       warmPool: new WarmPool({ spawn: vi.fn().mockResolvedValue(mkSubChild()) }),
     });
-    const svc = new RouterService({ runners: new Map([['inst-sub', subRunner]]) });
+    const pmPlaceholder = {
+      executeTask: vi.fn(async (t: { streamSessionId?: string }): Promise<{ streamSessionId: string }> => ({
+        streamSessionId: t.streamSessionId ?? 'ss-pm-placeholder',
+      })),
+      steer: vi.fn((): boolean => false),
+      hasActiveForSession: vi.fn((): boolean => false),
+    } as unknown as AgentRunner;
+    const svc = new RouterService({
+      runners: new Map([
+        ['inst-sub', subRunner],
+        ['inst-pm', pmPlaceholder],
+      ]),
+    });
     const wakeSpy = vi.spyOn(svc, 'routeUserChat');
     setBridgeRouter(svc);
 
@@ -496,7 +525,7 @@ describe('崩溃重启后的回执持久性：回执行仍在历史里恰一次�
       expect(countReceiptRows(chainB)).toBe(1);
     });
     // 零 routeUserChat 唤醒（叫起走 wakeLeader 专用入口——退役通道不复活；
-    // PM runner 缺席时 AL-R17 error 留痕，不向调用方抛错）
+    // 经占位 runner 静默落地，不经 routeUserChat）
     expect(wakeSpy).toHaveBeenCalledTimes(0);
 
     // ── registry 在册期的重复回执：settle 幂等（重复落定返回 undefined → 不
@@ -508,9 +537,13 @@ describe('崩溃重启后的回执持久性：回执行仍在历史里恰一次�
       sender: 'agent-inst-sub',
       content: { task_id: chainA, status: 'completed', body: '同步结论A', tool_calls_used: 1, reply_to: 'inst-pm' },
     });
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(countReceiptRows(chainA)).toBe(1);
-    expect(wakeSpy).toHaveBeenCalledTimes(0);
+    // 负面断言先给桥完整处理窗口：vi.waitFor 轮询直至通过——比固定 50ms 更能
+    // 兜住慢机器上的在途异步；若重复回执意外重落/唤醒，轮询即红
+    await vi.waitFor(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(countReceiptRows(chainA)).toBe(1);
+      expect(wakeSpy).toHaveBeenCalledTimes(0);
+    });
 
     // ── 周期锚点：链 A 首派开窗、链 B 追加（周期地基沿用，C1 Task 2） ──
     expect(hasOpenCycle(sessChatId)).toMatchObject({ open: true, cycleNo: 1 });
@@ -546,9 +579,12 @@ describe('崩溃重启后的回执持久性：回执行仍在历史里恰一次�
       sender: 'agent-inst-sub',
       content: { task_id: chainA, status: 'completed', body: '同步结论A', tool_calls_used: 1, reply_to: 'inst-pm' },
     });
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(countReceiptRows(chainA)).toBe(1);
-    expect(countReceiptRows(chainB)).toBe(1);
-    expect(wakeSpy).toHaveBeenCalledTimes(0);
+    // 负面断言同上：先给桥完整处理窗口（vi.waitFor 轮询）再断言零新行零唤醒
+    await vi.waitFor(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(countReceiptRows(chainA)).toBe(1);
+      expect(countReceiptRows(chainB)).toBe(1);
+      expect(wakeSpy).toHaveBeenCalledTimes(0);
+    });
   });
 });

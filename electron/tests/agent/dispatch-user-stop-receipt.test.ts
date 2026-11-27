@@ -167,7 +167,8 @@ describe('用户停止回执（stop-truthful receipts）', () => {
 
     await stopAgentRuntime('inst-sub', { by: 'user', cause: '用户停止' });
 
-    // 落行发生：回执行入链历史（不唤醒——P1 runtime）
+    // 落行发生：回执行入链历史（直连注册无周期锚点 → 周期未开只落行不投递，
+    // 设计 §6.4 出队第 1 步）
     const rows = listMessagesBySession(sessChatId).filter(
       (r) => r.taskId === 'T-stop-1' && r.body.includes('【dispatch 回执自动送达】'),
     );
@@ -204,7 +205,7 @@ describe('用户停止回执（stop-truthful receipts）', () => {
     expect(task?.errorMessage).toBe('agent 运行已被用户停止');
   });
 
-  it('首轮链（isFollowupRound=false）被停止 → 同样落回执行（I-1：基线 awaitWake 必真，落行不随轮次分流）', async () => {
+  it('首轮链（isFollowupRound=false）被停止 → 同样落回执行（I-1：落行不随轮次分流）', async () => {
     seedAuditRows('T-stop-firstround', 2);
     seedJournalRows('T-stop-firstround', 1);
     ledgerInsertDispatch({
@@ -221,14 +222,14 @@ describe('用户停止回执（stop-truthful receipts）', () => {
       sessionId: sessChatId,
       isFollowupRound: false, // 首轮——非阻塞模型下队长派发后收工即空闲，awaitWake 基线必真
     });
-    const { runner, spies } = mkRunner();
+    const { runner } = mkRunner();
     const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
     setAgentStopHandler((instanceId, trigger) => svc.settleChainsOnAgentStop(instanceId, trigger));
 
     await stopAgentRuntime('inst-sub', { by: 'user', cause: '用户停止' });
 
-    // 落行（D14 必达：不随轮次分流）；队长空闲时 notifyTaskReply 无活跃流可收
-    // ——行是队长知晓止损的唯一载体
+    // 落行（D14 必达：不随轮次分流）；直连注册无周期锚点——无投递，
+    // 行是队长知晓止损的唯一载体
     const rows = listMessagesBySession(sessChatId).filter(
       (r) => r.taskId === 'T-stop-firstround' && r.body.includes('【dispatch 回执自动送达】'),
     );
@@ -262,7 +263,7 @@ describe('用户停止回执（stop-truthful receipts）', () => {
       setAgentStopHandler((instanceId, trigger) => svc.settleChainsOnAgentStop(instanceId, trigger));
       svc.start(); // 启动心跳死亡清扫计时器（60s 周期）
 
-      // t=0 用户停止；随后心跳静默 5 分钟（远超 233 秒死亡阈值）
+      // t=0 用户停止；随后心跳静默 5 分钟（远超 3×60s 死亡阈值）
       await stopAgentRuntime('inst-sub', { by: 'user', cause: '用户停止' });
       await vi.advanceTimersByTimeAsync(5 * 60_000);
 
