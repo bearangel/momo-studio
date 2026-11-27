@@ -1713,10 +1713,12 @@ export class RouterService {
     try {
       out = this.endCycle(sessionId, 'timeout', assignmentId);
     } catch (err) {
-      // B4：闭合调用整体包护——本方法是定时器回调，异常逃出去就是主进程的
-      // 未捕获异常（看门狗 fire 的兜底只吞异常记 error，收尾叫起随之丢失：
-      // 主 agent 与用户都不知道周期到了时限）。闭合失败之后仍然执行收尾
-      // 叫起——与 docstring「各步 fail-soft」一致
+      // B4：闭合调用整体包护（修复环 Minor 3 改准）：本方法是定时器回调，
+      // 但异常并不直接逃到进程——看门狗 fire 早有兜底（armCycleHardTimeout
+      // 的 try/catch，吞掉异常并记 error），**原缺陷是闭合抛错时收尾叫起
+      // 随之丢失**：异常在本方法内未包、直接冒到 fire 的兜底被吞，主 agent
+      // 与用户都不知道周期到了时限。闭合失败之后仍然执行收尾叫起——与
+      // docstring「各步 fail-soft」一致
       logger.warn('周期硬超时闭合失败（仍执行收尾叫起）', {
         sessionId,
         cycleNo,
@@ -2455,6 +2457,7 @@ export class RouterService {
           taskId,
           instanceId,
           trigger: trigger.by,
+          cause: trigger.cause, // 修复环 Minor 6：与成功日志（:2439 一带）同带 cause
           error: err instanceof Error ? err.message : String(err),
         });
       }
@@ -2541,12 +2544,12 @@ export class RouterService {
       clearPendingCycleInject(sessionId);
     }
     disarmAllCycleHardTimers();
-    // B5：服务级停止 = 本实例生命周期结束，进程内会话态归零——停止标记残留
-    // 会让重建的新实例把叫起误判「await 期间被停止」（INV-9 复核只看标记
-    // 存在性）、提醒标记残留会让新实例在同周期号的提醒判定上失真。注意与
-    // stopAll（会话急停）的区分：stopAll 对 stoppedSessions 的动作是**打标**
-    // （INV-9：叫起恢复后复核放弃），运行期清除点是用户发消息 / 新周期开启；
-    // 在 stopAll 里 clear 是行为回归，不做
+    // B5（修复环 Minor 8 改准）：服务级停止在生产里的触发点只有 before-quit
+    // （app 退出）——这里做的是**退出时归零模块态**（停止标记 / 提醒标记都是
+    // 进程内存态，随退出一起消失；不归零则同进程内重建 RouterService 的场景
+    // 会继承旧态）。注意与 stopAll（会话急停）的区分：stopAll 对
+    // stoppedSessions 的动作是**打标**（INV-9：叫起恢复后复核放弃），运行期
+    // 清除点是用户发消息 / 新周期开启；在 stopAll 里 clear 是行为回归，不做
     stoppedSessions.clear();
     cycleReminderMarks.clear();
   }
