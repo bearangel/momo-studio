@@ -10,6 +10,10 @@
 //     收尾一次；忙则不另起回合（既有聚合指令注入照旧）
 //   · 停止标记复核：叫起派发的异步链（await ensureRunner）挂起期间被 stopAll
 //     → 放弃叫起（停止之后不投递，INV-9）
+//   · Task 13 补锁（13-D1a 及其修复环）：提醒标记闭合清除的存储面直锁（L16）；
+//     RouterService.stop() 归零两容器（B5——stop() 前标记在场自证，两个 clear
+//     各有独立变异红点）；回执正文每条只算一次、注入与空闲重投各恰一条 info
+//     （B8——spy 计数）
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 RouterService /
 // dispatchRegistry / cycle-lifecycle / 真实看门狗（fake 时钟推进）全链；mock
@@ -481,17 +485,23 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
     // 语义区分：stopAll（会话急停）对 stoppedSessions 的正确动作是**打标**
     // （INV-9：叫起恢复后复核放弃；运行期清除点 = 用户发消息 / 新周期开启，
     // 各有既有用例锁着）——在 stopAll 里 clear 是行为回归，不做；本条修的是
-    // RouterService.stop()（服务级停止）不清模块级容器：残留的停止标记会让
-    // 重建的新实例把叫起误判「await 期间被停止」、提醒标记残留会让新实例在
-    // 同周期号的提醒判定上失真
+    // RouterService.stop()（服务级停止）不清模块级容器：生产触发点是 before-quit，
+    // 退出时把模块态归零（残留的停止标记 / 提醒标记只活在进程内存，随退出
+    // 一起消失——不归零则同进程内重建 RouterService 的场景会继承旧态）
     svc.stopAll(sess1); // 会话急停：打停止标记（INV-9 语义本身）
     expect(__idleEdgeStateForTest().stopped).toContain(sess1); // 前置自证：急停打了标
-    await submitChain(sess1, 't-b5'); // 新周期（maintainCycleAnchor 的既有清除点会清停止标记）
+    await submitChain(sess1, 't-b5'); // 新周期（maintainCycleAnchor 的既有清除点会清 sess1 标记）
     idle(sess1, { finishReason: 'stop' }); // 提醒边沿：记提醒标记
     await flushWake();
     expect(__idleEdgeStateForTest().reminders).toHaveLength(1); // 前置自证
+    // 修复环 1（Important）：submitChain 开新周期已把 sess1 的停止标记清掉，
+    // stop() 时刻容器若为空，「摘掉 stoppedSessions.clear()」的变异照样全绿
+    //（半边空转）——stop() 之前让一个标记**确实在场**：急停 sess2 再自证
+    svc.stopAll(sess2);
+    expect(__idleEdgeStateForTest().stopped).toEqual([sess2]); // 前置自证：标记在场
     svc.stop(); // 服务级停止：实例生命周期结束
-    // 锁本体：两容器归零——变异「去掉 stop() 的 clear」下各自红
+    // 锁本体：两容器归零——变异「只摘 stoppedSessions.clear()」红在上一断言、
+    // 「只摘 cycleReminderMarks.clear()」红在下一断言（各自独立，已在副本验证）
     expect(__idleEdgeStateForTest().stopped).toEqual([]);
     expect(__idleEdgeStateForTest().reminders).toEqual([]);
   });

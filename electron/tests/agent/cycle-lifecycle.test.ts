@@ -14,6 +14,10 @@
 //      0=关 → 保持 open；RouterService.start() 接线
 //   ⑤ P2 停止切片 Task 2——endCycle('user') 停止语义锁：零问题包登记（spy +
 //      行为）、零 steer、verdicts 全 interrupted、user_ended 汇总卡「由用户停止」
+//   ⑥ Task 13（13-D1a 及其修复环）：中止循环逐链隔离（B4——一条链 abortStream
+//      抛错 → 其余链收口、锚点闭合、warn 带 error 留痕）与硬超时回调 fail-soft
+//      （B4——endCycle 抛错不丢收尾叫起，半闭合状态钉住：锚点仍 open / 无汇总卡 /
+//      看门狗表空）
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 repo + 真实 routeDispatch /
 // routeEvent / dispatchRegistry / dispatch-wait；mock 只落在进程边界（process.send /
@@ -401,7 +405,12 @@ describe('①②③ endCycle / 幂等 / 硬超时（RouterService 级）', () =>
     // warn 带上下文（taskId / sessionId / cycleNo / 错误）留痕——不静默吞
     expect(warnSpy).toHaveBeenCalledWith(
       expect.stringContaining('收口失败'),
-      expect.objectContaining({ taskId: 'T-cyc-a', sessionId: sessChatId, cycleNo: 1 }),
+      expect.objectContaining({
+        taskId: 'T-cyc-a',
+        sessionId: sessChatId,
+        cycleNo: 1,
+        error: 'abort 广播炸了', // 修复环 Minor 5：error 字段非空（精确到注入的错）
+      }),
     );
   });
 
@@ -456,12 +465,24 @@ describe('①②③ endCycle / 幂等 / 硬超时（RouterService 级）', () =>
     expect(errorSpy).not.toHaveBeenCalled();
     expect(warnSpy).toHaveBeenCalledWith(
       expect.stringContaining('硬超时'),
-      expect.objectContaining({ sessionId: sessChatId, cycleNo: 1, assignmentId: 'inst-pm' }),
+      expect.objectContaining({
+        sessionId: sessChatId,
+        cycleNo: 1,
+        assignmentId: 'inst-pm',
+        error: 'cycle-closed 广播炸了', // 修复环 Minor 5：error 字段非空（精确到注入的错）
+      }),
     );
     // 闭合失败之后仍然执行收尾叫起——让主 agent 和用户知道周期到了时限
     expect(pm.executeTask).toHaveBeenCalledTimes(1);
     const cfg = pm.executeTask.mock.calls[0]![0] as TaskConfig;
     expect(cfg.turnKind).toBe('wake');
+    // 修复环 Minor 4：半闭合状态钉住（评审探针实测的三项）——闭合失败后锚点
+    // 仍 open、没有汇总卡、看门狗表已清。有意识的决定（控制方裁定）：**不在**
+    // catch 里补一次闭合或重挂看门狗——主 agent 已被收尾叫起通知一次，周期
+    // 由下一个空闲边沿（idle 判定的 closeOrRemindOnIdle / 用户急停）收口
+    expect(hasOpenCycle(sessChatId).open).toBe(true);
+    expect(getCycleSummary(sessChatId, 1)).toBeNull();
+    expect(__cycleHardTimersForTest()).toEqual([]);
   });
 
   it('③ 0=关：settings 关闭看门狗——锚点落库不武装，超时不触发', async () => {

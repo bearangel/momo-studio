@@ -14,6 +14,9 @@
 //   3. 用户停止后 sweepDead 不再翻案（事故回归锁）
 //   4. 真超时判死语义保持（既有心跳超时文案不被本次改动吃掉）
 //   5. 任务行维持 paused（K7-1 既有投影），不被停止回执覆盖成 failed
+//   6. Task 13（13-D1a 及其修复环）：止损落定逐链隔离（B3——一条链投递抛错
+//      → 其余链仍落定仍投递，warn 带 taskId/instanceId/trigger/cause/error
+//      留痕；抛错链的回执行已落、只是没投递）
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 RouterService /
 // dispatchRegistry / dispatch-task-ledger / 真实 stopAgentRuntime（含 DB 投影）；
@@ -415,12 +418,23 @@ describe('用户停止回执（stop-truthful receipts）', () => {
 
     svc.settleChainsOnAgentStop('inst-sub', { by: 'user', cause: '用户停止' });
 
-    // 链 A：落定完成、回执行已落（抛错发生在落库之后的投递环节）；warn 带
-    // 上下文（taskId / instanceId / trigger / 错误）留痕——不是静默吞
+    // 链 A：落定完成、回执行已落（抛错发生在落库之后的投递环节——行已落、
+    // 只是没投递，修复环 Minor 5 补行数断言钉住）；warn 带上下文（taskId /
+    // instanceId / trigger / cause / 错误）留痕——不是静默吞
     expect(dispatchRegistry.get('T-iso-a')?.status).toBe('done');
+    const rowsA = listMessagesBySession(sessChatId).filter(
+      (r) => r.taskId === 'T-iso-a' && r.body.includes('【dispatch 回执自动送达】'),
+    );
+    expect(rowsA).toHaveLength(1);
     expect(warnSpy).toHaveBeenCalledWith(
       expect.stringContaining('逐链处理失败'),
-      expect.objectContaining({ taskId: 'T-iso-a', instanceId: 'inst-sub', trigger: 'user' }),
+      expect.objectContaining({
+        taskId: 'T-iso-a',
+        instanceId: 'inst-sub',
+        trigger: 'user',
+        cause: '用户停止', // 修复环 Minor 6：warn 与成功日志同带 cause
+        error: '注入通道炸了', // 修复环 Minor 5：error 字段非空（精确到注入的错）
+      }),
     );
     // 链 B：仍被落定、仍投递（修复前循环在链 A 中断——链 B 停在 in_flight、
     // 无回执行、steer 只被调用 1 次）

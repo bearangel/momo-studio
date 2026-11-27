@@ -1046,11 +1046,16 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     expect(chatStreamMessages()).toHaveLength(4);
     const round4 = chatStreamMessages()[3]!;
     expect(round4).toContainEqual(expect.objectContaining({ role: 'tool', toolCallId: 'cT2' }));
-    // 锁本体：余量 1 > 0 → 第 4 轮请求带 tools（实参非空）。变异「发生过追扣
-    // 后即便余量 > 0 也不传 tools」下此处为 undefined，恰是唯一红点
-    expect(chatStreamToolsArgs()[3]).toBeDefined();
+    // 锁本体：余量 1 > 0 → 第 4 轮请求带 tools，且是**可用工具面**（含编排
+    // 工具——夹具 leader 的工具面只有 dispatch_followup / wait_chains，取
+    // wait_chains 做内容断言）。修复环 Minor 2：toBeDefined() 太弱——变异
+    // 「追扣后传空数组 []」照绿（同样调不了工具）；内容断言下「不传 tools」
+    // 与「传空数组」两种变异都红，报错也直接落在 tools 实参上
+    expect(chatStreamToolsArgs()[3]).toEqual(
+      expect.arrayContaining([expect.objectContaining({ name: 'wait_chains' })]),
+    );
     // 余量未耗尽 → 正常收尾 stop（顺带锁；变异下此断言不红——上面的 tools
-    // 实参断言才是分辨点）
+    // 内容断言才是分辨点）
     expect(endChunks().at(-1)!.finishReason).toBe('stop');
   });
 

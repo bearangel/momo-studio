@@ -13,6 +13,9 @@
 //      里程碑行（该前缀只留给历史行）
 //   6. 旧回执行（无 context_json 标记）按第 1 轮参与去重；按状态查重不命中
 //      （升级边界——宁多落一行不吞新回执）
+//   7. 坏 JSON 的 context_json：repo 侧 json_valid 守卫（B7 及其更正）——查重
+//      不抛、落库不吞行；坏行不参与匹配（同链回执落两次行不产生重复行），
+//      只带 status 的形态同守卫（直调断言）
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 RouterService /
 // dispatchRegistry / dispatch-task-ledger + 真实 routeEvent(task_reply) 事件路由；
@@ -403,6 +406,10 @@ describe('回执行即时落库统一（D11/D13/D18）', () => {
       taskId: 't-b7',
       contextJson: '{not valid json',
     });
+    // 修复环 Minor 1：只带 status 的形态同守卫——坏行不得命中 status 查重
+    // （变异「status 条件去守卫（裸 json_extract）」下坏行参与求值、查询抛
+    // malformed JSON，本断言即红；现有调用都同时传 round，无此句时该变异全绿）
+    expect(hasReceiptRow(SESS, 't-b7', undefined, 'completed')).toBe(false);
     registerChain({ taskId: 't-b7', pmAssignmentId: 'pm-1', sessionId: 'sess-1' });
     settleViaReply('t-b7', 'completed', '做完了');
     // 落库不吞行：回执行照常落下（最初形态外层 catch 吞行——恰 0 行）
