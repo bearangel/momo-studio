@@ -310,6 +310,21 @@ describe('getOrchestrationToolDefs 工具面（设计 2026-11-24 §6.1）', () =
     expect(waitSchema.required).toEqual(['taskIds']);
   });
 
+  it('L19：wait_chains 的 taskIds 参数说明逐字（模型可见文本——三要点钉死）', () => {
+    // taskIds 的 description 是模型可见文本（inputSchema 进 LLM 工具定义）：
+    // 取值来源（被中断等待回填的 pendingChains / 叫起正文「仍在执行」清单）
+    // 与上限（最多 8 条）此前没有锁——文案漂移（如上限改动不同步教学、来源
+    // 描述失实）即静默进模型上下文。变异改 builtin-tools.ts 该 description
+    // → 本条红。
+    const byName = new Map(getOrchestrationToolDefs(subs).map((d) => [d.name, d]));
+    const waitSchema = byName.get('wait_chains')!.inputSchema as {
+      properties: Record<string, { description?: string }>;
+    };
+    expect(waitSchema.properties.taskIds?.description).toBe(
+      '要等待的任务链 taskId 列表（取自被中断等待回填的 pendingChains，或叫起正文里「仍在执行」列出的链，最多 8 条）',
+    );
+  });
+
   it('描述采用不等待口径（followup 立即返回 / wait_chains 可选阻塞，无回合结束守卫）', () => {
     const text = getOrchestrationToolDefs(subs)
       .map((d) => d.description)

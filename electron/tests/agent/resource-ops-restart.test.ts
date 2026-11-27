@@ -20,7 +20,8 @@ vi.mock('../../src/main/agent/runtime-status', () => ({
 }));
 
 const tmpRoot = path.join(os.tmpdir(), `ap-restart-${Date.now()}`);
-let wsId = '';
+// wsId 变量已删（13-C3a：本文件改动批次的 lint 清理——定义后零读取的既有
+// unused-var；workspace id 在 SQL 里以字面量 'ws-x' 使用，不需要变量承载）
 let m1 = '';
 
 beforeEach(() => {
@@ -42,7 +43,6 @@ beforeEach(() => {
     `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
      VALUES ('mem-1', 'ws-x', 'def-1', '@a:1')`,
   ).run();
-  wsId = 'ws-x';
   m1 = 'mem-1';
 });
 
@@ -99,5 +99,30 @@ describe('respawn-on-idle（runtime-registry）', () => {
     // 标记已被 stop 清掉：idle 电平不再触发拉起（成员保持停止态，下次派发自然拉起）
     expect(ensure).not.toHaveBeenCalled();
     expect(lastRunningOf(m1)).toBe(0);
+  });
+
+  it('AL-R21 归因锁（L17）：respawn 的停止触发源 = { by: "system", cause: "空闲换芯" }', async () => {
+    // drainRespawnQueue 是 settleChainsOnAgentStop 的第三个上游调用点：自改
+    // 场景的回合后换芯是**系统动作**，触发源此前没有归因断言——漂移成 user
+    // 即把系统重启误写成「用户已主动停止」。stopAgentRuntime 是模块内直调
+    //（命名空间 spy 拦不到），归因观察走真实可观测面：notifyAgentStopped 的
+    // agentStopHandler 钩子（生产由 router-bootstrap 绑定 settleChainsOnAgentStop
+    // ——测试里注册纯记录 spy 等价于在真实链路上插记录点）。变异改
+    // runtime-registry.ts 该调用点的 trigger 字面量 → 本条红。
+    vi.resetModules();
+    const ensure = vi.fn();
+    vi.doMock('../../src/main/agent/start-chain', () => ({ ensureMemberRuntime: ensure }));
+    const reg = await import('../../src/main/agent/runtime-registry');
+    const { setAgentStopHandler } = await import('../../src/main/agent/router-service');
+    const stopSpy = vi.fn();
+    setAgentStopHandler(stopSpy);
+    try {
+      reg.requestRespawnAfterIdle(m1);
+      await reg.__drainRespawnQueueForTest();
+      expect(stopSpy).toHaveBeenCalledWith(m1, { by: 'system', cause: '空闲换芯' });
+    } finally {
+      setAgentStopHandler(null);
+    }
+    expect(ensure).toHaveBeenCalledTimes(1); // 换芯后按最新配置拉起
   });
 });

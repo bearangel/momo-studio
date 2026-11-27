@@ -748,8 +748,52 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
     // 走既有重复轮拒绝：steer 提示 PM（不静默丢）
     expect(pm.steer).toHaveBeenCalledTimes(1);
     expect(pm.steer.mock.calls[0]![1]).toContain('已有在途轮次');
+    // L18（Task 13）：拒绝提示整句逐字（目标 runner 缺失分支——router-service
+    // routeDispatch 的 register 被拒路径）。文案漂移（哪怕只动一个词）即红
+    expect(pm.steer.mock.calls[0]![1]).toBe(
+      '【系统提示】任务链 t-dup 已有在途轮次，本次重复派发被拒绝——该链仍在执行，结果到了系统会自动通知你，无需重发。',
+    );
     // 零落行、零叫起
     expect(hasReceiptRowIn(sess1, 't-dup')).toBe(false);
+    await expectWakeCount(0);
+  });
+
+  it('L18：在途链重复派发（runner 在位）→ 拒绝提示 steer 到 PM 当前流——整句逐字，不静默丢', async () => {
+    // router-service routeDispatch 的正常路径 register 被拒分支（与上方 I-7 的
+    // 「目标 runner 缺失」分支同文案、不同代码路径）此前完全没有锁——
+    // 拒绝被改成静默丢（删掉 steer 提示）时全量零红。本条锁该分支：
+    // steer 恰一次、目标是 PM 当前流（tool_stream_session_id）、正文整句逐字。
+    await dispatchIn(sess1, 't-dup2'); // 链已注册在途
+    await svc.routeEvent(
+      mkEvent(
+        DISPATCH_EVENT_TYPE,
+        {
+          body: '重复派发同链',
+          task_id: 't-dup2',
+          dispatch_from: 'inst-pm',
+          dispatch_to: 'inst-sub',
+          sub_stream_session_id: 'ss-t-dup2-2',
+          tool_stream_session_id: 'ss-pm-cur',
+        },
+        sess1,
+        'agent-inst-pm',
+      ),
+      'owner',
+      null,
+      'inst-sub',
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    // 链保持在途（重复轮不改变既有链状态）、轮次不前进
+    expect(dispatchRegistry.get('t-dup2')?.status).toBe('in_flight');
+    expect(dispatchRegistry.get('t-dup2')?.round).toBe(1);
+    // 拒绝不静默：steer 恰一次、注入目标是 PM 的当前流、正文整句逐字
+    expect(pm.steer).toHaveBeenCalledTimes(1);
+    expect(pm.steer.mock.calls[0]![0]).toBe('ss-pm-cur');
+    expect(pm.steer.mock.calls[0]![1]).toBe(
+      '【系统提示】任务链 t-dup2 已有在途轮次，本次重复派发被拒绝——该链仍在执行，结果到了系统会自动通知你，无需重发。',
+    );
+    // 零落行、零叫起（拒绝只是提示，不产生投递面副作用）
+    expect(hasReceiptRowIn(sess1, 't-dup2')).toBe(false);
     await expectWakeCount(0);
   });
 

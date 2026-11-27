@@ -530,6 +530,13 @@ function receiptRows(sessionId: string): MessageRow[] {
   );
 }
 
+/** 行的物理 rowid（L25：created_at 并列时的落库次序仲裁——先后断言的显式依据） */
+function rowidOf(id: string): number {
+  return (
+    getDb().prepare('SELECT rowid AS rid FROM messages WHERE id = ?').get(id) as { rid: number }
+  ).rid;
+}
+
 /** 汇总卡行 body（无 → null） */
 function summaryPayload(sessionId: string): { cycleNo: number; variant: string } | null {
   const row = listMessagesBySession(sessionId).find((m) => m.eventType === 'cycle_summary');
@@ -812,6 +819,9 @@ describe('自主主 agent 整链往返回归锁（spec 2026-11-26 §6.3–§6.8�
     // 回执到达时主 agent 仍在回合里：wait_chains 已注册等待（回合活跃的确定性证据）
     await settleUntil(() => dispatchWaitMod.__pendingWaitCountForTest() >= 1, 'wait_chains 等待注册');
 
+    // L25：reply 前推进时钟——回执行与其前行的落库时刻分开，顶层行序不再
+    // 依赖 created_at 并列时的隐式返回序
+    await vi.advanceTimersByTimeAsync(10);
     reply(chainId, 'completed', '结果甲');
     // 忙 → 注入当前回合（§6.4 出队第 2 步）；steer 载荷带 receipt 标记 + forceRoll
     await settleUntil(
@@ -833,6 +843,11 @@ describe('自主主 agent 整链往返回归锁（spec 2026-11-26 §6.3–§6.8�
     // 承接行（含对回执的处理）。回执行落在两行之间 = 因果顺序与阅读顺序一致
     const kinds = topLevelRows(sessId).map(rowKind);
     expect(kinds.slice(-3)).toEqual(['agent', `receipt:${chainId}`, 'agent']);
+    // L25：行种类序列之外，「回执行在承接行之前」显式落成 rowid 断言——
+    // 注入 roll 前后两行的落库时刻可能并列（同一毫秒），先后此前只靠隐式的
+    // rowid 返回序；变异「承接行先于回执行落库 / 读取序倒挂」下本断言红
+    const lastThree = topLevelRows(sessId).slice(-3);
+    expect(rowidOf(lastThree[1]!.id)).toBeLessThan(rowidOf(lastThree[2]!.id));
     // 注入正文 = 回执全文（§6.8 自包含——回合内看不到回执行）
     const steerMsg = rigs.pmRigs[0]!.sent.find((m) => m?.type === 'steer') as { body?: string };
     expect(String(steerMsg?.body)).toContain('【dispatch 回执自动送达】');
@@ -865,18 +880,23 @@ describe('自主主 agent 整链往返回归锁（spec 2026-11-26 §6.3–§6.8�
     const chainId = dispatchContents()[0]!.task_id as string;
     await leaderTurnDone(rigs, 1);
 
-    // 用户插话：主 agent 已收工 → 插话开启一次回应（D6 沿用——新回合非注入）
+    // 用户插话：主 agent 已收工 → 插话开启一次回应（D6 沿用——新回合非注入）。
+    // L25：插话前推进时钟——插话行与其前行的落库时刻分开
+    await vi.advanceTimersByTimeAsync(10);
     await userSays('顺便补一句', 'ss-al-t3-user2');
     await leaderTurnDone(rigs, 2);
 
-    // 回执到达：主 agent 空闲且在途归零 → 叫起续写（§6.4 出队第 5 步）
+    // 回执到达：主 agent 空闲且在途归零 → 叫起续写（§6.4 出队第 5 步）。
+    // L25：reply 前推进时钟——回执行与回应行的落库时刻分开
+    await vi.advanceTimersByTimeAsync(10);
     reply(chainId, 'completed', '结果甲');
     await leaderTurnDone(rigs, 3);
     await settleUntil(() => hasOpenCycle(sessId).open === false, '周期 natural 闭合');
 
     // 顶层行种类序列：用户行 / 队长行 / 插话 / 回应 / 回执行 / 叫起续写——
     // 插话行断开组（INV-7：外框只在用户消息处断开）；回执行归插话回应之后的组
-    expect(topLevelRows(sessId).map(rowKind)).toEqual([
+    const topRows = topLevelRows(sessId);
+    expect(topRows.map(rowKind)).toEqual([
       'user',
       'agent',
       'user',
@@ -884,6 +904,11 @@ describe('自主主 agent 整链往返回归锁（spec 2026-11-26 §6.3–§6.8�
       `receipt:${chainId}`,
       'agent',
     ]);
+    // L25：「插话在回应之前」「回执行在叫起续写之前」显式落成 rowid 断言——
+    // 插话行与回应行、回执行与续写行的落库时刻可能并列（同一毫秒），先后
+    // 此前只靠隐式的 rowid 返回序；变异「写入序或读取序倒挂」下本断言红
+    expect(rowidOf(topRows[2]!.id)).toBeLessThan(rowidOf(topRows[3]!.id));
+    expect(rowidOf(topRows[4]!.id)).toBeLessThan(rowidOf(topRows[5]!.id));
   });
 
   it('④ 历史重建：每条回执在后续回合的上下文里恰好一次', async () => {

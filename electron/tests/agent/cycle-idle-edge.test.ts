@@ -46,6 +46,7 @@ import {
   RECEIPT_READ_EVENT_TYPE,
 } from '../../src/main/agent/dispatch';
 import { RouterService, __resetCycleInjectForTest, __resetIdleEdgeStateForTest, type InternalEvent } from '../../src/main/agent/router-service';
+import { acceptTask } from '../../src/main/task/lifecycle-runs';
 import { registerLane, clearLaneIfMatch, getLaneOf, __clearLaneForTest } from '../../src/main/agent/session-lane';
 import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
 import { __resetCycleStateForTest } from '../../src/main/agent/dispatch-wait';
@@ -354,6 +355,27 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
     expect(hasOpenCycle(sess1).open).toBe(false);
   });
 
+  it('链全部验收后空闲边沿 natural 闭合（§6.6 b 步的实链前提——不提醒、零叫起）', async () => {
+    // L14（Task 13）：退役前「链全部验收后空闲边沿 natural 闭合」的用例没随
+    // 迁移带过来——上一条用空链集锚点（没有链）。「已提交未验收」的链会先
+    // 提醒再闭合，唯一能让 b 步（无未决 → natural 闭合）在**有链**时命中的
+    // 前提就是链已全部验收：submitChain（两段式第一段）→ 真实 acceptTask
+    // （任务 completed = 判定序已表态）→ 空闲边沿直接闭合，一次提醒都不走。
+    // 判定序把 completed 误判未决的变异下，本条与 guard 文件的 accepted
+    // 直接锁同红。
+    await submitChain(sess1, 't-1');
+    expect(hasOpenCycle(sess1).open).toBe(true);
+    await acceptTask('t-1');
+    expect(getDb().prepare('SELECT status FROM tasks WHERE id = ?').get('t-1')).toMatchObject({
+      status: 'completed',
+    });
+    idle(sess1, { finishReason: 'stop' });
+    await flushWake();
+    // 已验收 = 无未决：不走提醒（c 步）、不落交接行，直接 b 步闭合
+    expect(wakeCount()).toBe(0);
+    expect(hasOpenCycle(sess1).open).toBe(false);
+  });
+
   it('仍有在途链：不闭合、不提醒', async () => {
     await dispatchOne(sess1);
     idle(sess1, { finishReason: 'stop' });
@@ -493,7 +515,15 @@ describe('强制收尾不闭合（设计 D16）', () => {
     await flushWake();
     svc.onPmIdle(sess1, 'inst-sub', false, 0, 'stop');
     await flushWake();
-    expect(wakeCallsFor(sess2)).toHaveLength(0); // 子 agent 零叫起
+    // L15（改前 → 改后，收紧）：旧断言 `expect(wakeCallsFor(sess2)).toHaveLength(0)`
+    // 读的是主 agent runner 的 executeTask 按 sess2 过滤的结果——无门变异下提醒
+    // 落在**子 agent 的 runner**（wake 以 (sess1, 'inst-sub') 派给 sub.executeTask），
+    // 旧断言恒真、整条用例不红。改为直接断言子 agent runner 的 executeTask 零
+    // wake 调用（其 dispatch 轮次的 turnKind 不是 wake——过滤后恒空，变异下 ≥1）
+    const subWakes = sub.executeTask.mock.calls
+      .map((c) => c[0] as TaskConfig)
+      .filter((t) => t.turnKind === 'wake');
+    expect(subWakes).toHaveLength(0); // 子 agent 零叫起
     expect(hasOpenCycle(sess1).open).toBe(true); // 周期仍开
     // 交接行 0 条（latestSystemRowsFor 含回执行——按交接行正文过滤）
     expect(

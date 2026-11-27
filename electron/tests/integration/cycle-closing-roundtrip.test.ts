@@ -110,17 +110,20 @@ import * as dispatchWaitMod from '../../src/main/agent/dispatch-wait';
 import { __clearLaneForTest, getLaneOf } from '../../src/main/agent/session-lane';
 import {
   listCycleEscalations,
+  listUndecidedCycleChains,
   __resetCycleGuardForTest,
 } from '../../src/main/agent/cycle-guard';
 import { __resetCycleTimersForTest } from '../../src/main/agent/cycle-lifecycle';
 import { handleStreamChunk, __resetEventBufferForTest } from '../../src/main/agent/stream-relay';
 import type { StreamChunk } from '../../src/main/agent/stream-chunk';
 import { reconcileDispatchTasksAtBoot } from '../../src/main/agent/dispatch-task-ledger';
+import { requestHumanFromAgent } from '../../src/main/agent/tools/task-tools';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { listMessagesBySession } from '../../src/main/storage/messages/repo';
 import { parseReceiptMeta } from '../../src/main/agent/receipt-meta';
 import { getTask } from '../../src/main/storage/tasks/repo';
+import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
 import { emitChildIpcMessage } from '../agent/child-ipc-sim';
 
@@ -1644,5 +1647,72 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     expect(
       rigs.pmRigs.flatMap((r) => r.sent).filter((m) => String(m?.type ?? '').startsWith('cycle-guard')),
     ).toHaveLength(0);
+  });
+
+  it('③ 退役碎片的集成补锁（L23）：会话级 request_human 自动绑定链 → 判已表态（cycle-guard 判定序 1.5）', async () => {
+    // 原 ③（升级闭合）退役时，「requestHumanFromAgent 不带 relatedTaskId 时
+    // 自动绑定该会话最新活动任务 + 周期 open 自动带 cycleRef → 闭合判定判已
+    // 表态」这条路径的集成锁随之消失——单测 cycle-closing-guard 用
+    // seedLeaderQuestion 手工种卡，未覆盖 task-tools 的自动绑定与 cycleRef
+    // 写入这半边。本条走真实装配：真实 routeDispatch 落锚点（真实 runner +
+    // 壳侧子回合）→ 真实 requestHumanFromAgent（自动绑定 + cycleRef）→
+    // 真实 listUndecidedCycleChains 判已表态。
+    // 变异（cycle-guard 判定 1.5 删除）下链 waiting_human 未登记问题包 →
+    // 未决非空，toEqual([]) 红。
+    installLlm([]); // 无脚本——队长/子回合走耗尽兜底（子回合「回执:<正文>」单轮即收）
+    const rigs = mkCycleRigs();
+    svc = rigs.svc;
+    setBridgeRouter(svc);
+    // 直投 dispatch 事件（真实 routeDispatch：B2 身份校验 + 注册链 + 真实锚点
+    // ——cycle-closing-guard 的 seedChain 同款入口；真实子壳跑兜底回合收尾，
+    // task_reply 真实回传 settle）
+    handleChildMessage({
+      type: INTERNAL_EVENT_MSG,
+      eventType: 'io.momo-studio.dispatch',
+      sessionId: sessId,
+      sender: 'agent-inst-pm',
+      content: {
+        body: '实现模块',
+        task_id: 'T-l23',
+        dispatch_from: 'inst-pm',
+        dispatch_to: 'inst-sub1',
+        sub_stream_session_id: 'ss-l23-sub',
+      },
+    });
+    await settleUntil(() => getActiveRun('T-l23') !== undefined, '链派发（活动 run 已记账）');
+    expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'open', taskIds: ['T-l23'] });
+    // 会话级 request_human（不带 relatedTaskId）：自动绑定 = 该会话最新活动
+    // 任务（execution_session_id = 队长会话的链任务）；周期 open → 卡自动带
+    // cycleRef（C2 Task 4 的自动注入面）。同步落卡——必须抢在链 settle 与
+    // 攒齐叫起的空闲边沿之前（兜底子回合与 PM 兜底回合都会立即收工，卡晚落
+    // 则周期先被闭合、任务被中止，自动绑定的前提随之消失——这正是生产代问
+    // 语境「周期收尾时队长还在场」的时序前提）
+    const card = requestHumanFromAgent({
+      sessionId: sessId,
+      kind: 'question',
+      title: '验收口径',
+      prompt: '按原口径验收吗？',
+    });
+    expect(card.taskId).toBe('T-l23');
+    expect(card.status).toBe('pending');
+    expect(JSON.parse(card.payloadJson ?? '{}')).toMatchObject({
+      cycleRef: { cycleNo: 1, anchorRowId: anchorRowId() },
+    });
+    // 有活动 run → requestHuman 内部 enterWaitingHuman（任务行等人）；子回合
+    // 随后的兜底收尾回执经 settle 前置闸（run 等待中 + 未决卡在先）保持等人
+    await settleUntil(
+      () => getTask('T-l23')?.status === 'waiting_human',
+      '任务行 waiting_human（requestHuman 挂等人体）',
+    );
+    await settleUntil(() => receiptRows().some((r) => r.taskId === 'T-l23'), '回执行落库（链真实 settle）');
+    // 判定序 1.5：绑链待答复 question + 周期号一致 → 判已表态并就地登记
+    // （source=leader）——空闲边沿闭合判定据此放行该链
+    expect(listUndecidedCycleChains(sessId, 1)).toEqual([]);
+    expect(listCycleEscalations(sessId, 1)).toMatchObject([
+      { taskId: 'T-l23', source: 'leader', note: '队长已代问用户，等待答复' },
+    ]);
+    // 卡保持 pending（AL-R35：已代问的链不随兜底回合触发的闭合判定中止——
+    // 若周期已闭合且链被中止，此断言红）
+    expect(card.status).toBe('pending');
   });
 });

@@ -281,6 +281,22 @@ describe('agent:removeMember handler', () => {
   });
 });
 
+describe('agent:stop handler', () => {
+  it('AL-R21 归因锁（L17）：停止按钮的触发源 = { by: "user", cause: "用户停止" }——止损回执正文的归因输入', async () => {
+    // agent:stop 是 settleChainsOnAgentStop 的上游调用点之一：trigger.by 决定
+    // 在途链止损回执写「用户已主动停止」还是「已被系统重启」。handler 的
+    // 触发源此前没有归因断言（removeMember 有）——漂移成 system 即把用户
+    // 停止误写成系统重启，回执正文归因失真。变异改 handler 的 trigger 字面量
+    // → 本条红。
+    const res = await ipcHandlers.get('agent:stop')!({} as never, 'inst-stop-1');
+    expect(res).toEqual({ ok: true });
+    expect(runtimeRegistryMocks.stopAgentRuntime).toHaveBeenCalledWith('inst-stop-1', {
+      by: 'user',
+      cause: '用户停止',
+    });
+  });
+});
+
 describe('agent 成员读写平移通道', () => {
   it('agent:listMembers 委托 listMembers(workspaceId)', async () => {
     crudMocks.listMembers.mockReturnValueOnce([{ instanceId: 'inst-1' }]);

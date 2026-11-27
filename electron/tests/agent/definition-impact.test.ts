@@ -231,4 +231,27 @@ describe('deleteDefinition / disablePreset — 事务化级联', () => {
     await deleteDefinition('def-x');
     expect(await memKeychain.getSecret('agent.inst-1.api_key_override')).toBeNull();
   });
+
+  it('AL-R21 归因锁（L17）：级联停止的触发源 = { by: "user", cause: "定义删除" }', async () => {
+    // cascadeRemoveDefinition 是 settleChainsOnAgentStop 的上游调用点之一：
+    // 删除 custom 定义 / 停用 builtin 的级联停止此前没有归因断言——trigger.by
+    // 决定在途链止损回执写「用户已主动停止」还是「已被系统重启」，漂移即归因
+    // 失真。变异改 crud.ts 该调用点的 trigger 字面量 → 本条红。
+    const { isAgentRunning } = await import('../../src/main/agent/runtime-status');
+    const { stopAgentRuntime } = await import('../../src/main/agent/runtime-registry');
+    vi.mocked(isAgentRunning).mockReturnValue(true);
+    try {
+      seedWorkspace('ws-a', '空间A');
+      seedDef('def-x', 'x', 'custom');
+      seedMember('inst-1', 'ws-a', 'def-x');
+
+      await deleteDefinition('def-x');
+      expect(vi.mocked(stopAgentRuntime)).toHaveBeenCalledWith('inst-1', {
+        by: 'user',
+        cause: '定义删除',
+      });
+    } finally {
+      vi.mocked(isAgentRunning).mockReturnValue(false);
+    }
+  });
 });

@@ -78,6 +78,7 @@ import {
 } from '../../src/main/agent/stream-relay';
 import { RouterService } from '../../src/main/agent/router-service';
 import { cycleTaskIds, hasOpenCycle } from '../../src/main/agent/cycle-state';
+import { rebuildSessionContext } from '../../src/main/agent/turn-reconstructor';
 import { AgentRunner } from '../../src/main/agent/agent-runner';
 import { WarmPool } from '../../src/main/agent/warm-pool';
 import { setBridgeRouter, handleChildMessage } from '../../src/main/agent/internal-event-bridge';
@@ -573,6 +574,20 @@ describe('主进程级崩溃重启后的回执持久性（关库重开 + 内存�
     // 锚点行同样持久：周期 open、链集完整（崩溃不清账）
     expect(hasOpenCycle(sessChatId)).toMatchObject({ open: true, cycleNo: 1 });
     expect(cycleTaskIds(sessChatId, 1)).toEqual([chainA, chainB]);
+
+    // F31 锁（Task 13）：重启后的可观测面不止「行在库里」——队长下次回合的
+    // 上下文从 rebuildSessionContext 读历史，回执行必须以用户轮形态出现在
+    // 重建上下文里恰一次（D18 读侧——无流 id 的 system 行映射为用户轮）。
+    // 变异「重建器丢回执行」（owner 单位跳过带 receipt 标记的行）下本断言红
+    const ctx = rebuildSessionContext(sessChatId, {
+      limitTurns: 20,
+      excludeTrailingOwnerRow: false,
+    });
+    const inCtx = (needle: string): number =>
+      ctx.messages.filter((m) => m.role === 'user' && m.content.includes(needle)).length;
+    expect(inCtx('【dispatch 回执自动送达】')).toBe(2);
+    expect(inCtx('同步结论A')).toBe(1);
+    expect(inCtx('后台结论B')).toBe(1);
 
     // ── 重启后同一回执迟到重放：链不在注册表（内存态已清）→ applyRegistryReply
     //    对未注册链 no-op——零新行、零唤醒（回执已在历史里，用户下次发消息时

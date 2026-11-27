@@ -50,6 +50,7 @@ import {
 } from '../../src/main/agent/cycle-guard';
 import { insertHumanRequest, tryAnswer } from '../../src/main/storage/tasks/human-requests-repo';
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
+import { acceptTask } from '../../src/main/task/lifecycle-runs';
 import { hasOpenCycle } from '../../src/main/agent/cycle-state';
 import { __resetCycleStateForTest } from '../../src/main/agent/dispatch-wait';
 import { __resetCycleTimersForTest } from '../../src/main/agent/cycle-lifecycle';
@@ -299,6 +300,45 @@ describe('listUndecidedCycleChains：队长代问的问题包与各类不命中�
     expect(listCycleEscalations(sessChatId, 1)).toHaveLength(0);
   });
 
+  it('已验收（accepted → completed）：判为已表态——闭合判定不再等它（L14 直接锁）', async () => {
+    // 判定序第 3 步「completed=accepted = 已表态」此前没有直接锁：既有用例
+    // 只覆盖 submitted（未决）与 needs_input（裁决等待）两格。本条走真实全链
+    // ——settle（submitRun → 任务 submitted）→ 真实 acceptTask（两段式第二段
+    // → 任务 completed）——把「已表态」格钉进锁面：判定序把 completed 误判
+    // 未决的变异下，本条与 idle-edge 的「链全部验收后 natural 闭合」同红。
+    const pm = mkPmRunner();
+    mkSvc(pm);
+    seedChain('T-accepted', 'ss-accepted');
+    await settleUntil(() => dispatchRegistry.get('T-accepted')?.status === 'in_flight', '链注册');
+    handleChildMessage({
+      type: INTERNAL_EVENT_MSG,
+      eventType: 'io.momo-studio.task_reply',
+      sessionId: sessChatId,
+      sender: 'agent-inst-sub1',
+      content: {
+        task_id: 'T-accepted',
+        status: 'completed',
+        body: '交付完成',
+        tool_calls_used: 1,
+        reply_to: 'inst-pm',
+      },
+    });
+    await settleUntil(
+      () =>
+        (getDb().prepare('SELECT status FROM tasks WHERE id = ?').get('T-accepted') as
+          | { status: string }
+          | undefined)?.status === 'submitted',
+      '链两段式第一段（submitted）',
+    );
+    await acceptTask('T-accepted');
+    expect(
+      (getDb().prepare('SELECT status FROM tasks WHERE id = ?').get('T-accepted') as { status: string }).status,
+    ).toBe('completed');
+    // 已验收 = 已表态：未决判定为空、无问题包登记
+    expect(listUndecidedCycleChains(sessChatId, 1)).toEqual([]);
+    expect(listCycleEscalations(sessChatId, 1)).toHaveLength(0);
+  });
+
   it('守卫线协议已退役：内部事件桥不再接受 cycle-guard-query 路由（回归锁）', async () => {
     const pm = mkPmRunner();
     mkSvc(pm);
@@ -456,5 +496,60 @@ describe('endCycle 中止步骤：已代问的链按 AL-R35 放行', () => {
     ).toMatchObject({ status: 'superseded' });
     // timeout 的未决登记兜底仍在（b0——硬超时无人在场）
     expect(listCycleEscalations(sessChatId, 1).find((e) => e.taskId === 'T-leader-q')).toBeDefined();
+  });
+
+  it('(e) 未绑 run 的卡走任务级兜底：链账本 settle 落下的「等待人工输入」卡（无 runId）在闭合中止后 → cancelled', async () => {
+    // L27（必做，Task 12 熔断后控制方裁定延后）：markTaskCancelled →
+    // cancelPendingByTask 的任务级兜底此前走不到——(c)(d) 的代问卡按生产
+    // 形态绑了链的活动 run，中止时 cancelActiveRun 的按 run 顶替
+    //（supersedePendingByRun）先命中，撤掉 cancelPendingByTask 全套件零红。
+    // 本条按生产形态构造未绑 run 的卡：链账本 settle 的 needs_input **无
+    // adjudication 结构** → dispatch-task-ledger requestHuman 落卡（不传 runId
+    // → run_id=null），链被中止时按 run 顶替命中不了它——只有
+    // cancelPendingByTask 能把它关掉。变异撤该调用 → 卡恒 pending，此断言红。
+    const pm = mkPmRunner();
+    const svc = mkSvc(pm);
+    seedChain('T-norun', 'ss-T-norun');
+    await settleUntil(() => dispatchRegistry.get('T-norun')?.status === 'in_flight', '链注册');
+    // needs_input + 普通文本 body（无 adjudication）→ 账本走 requestHuman 落卡
+    handleChildMessage({
+      type: INTERNAL_EVENT_MSG,
+      eventType: 'io.momo-studio.task_reply',
+      sessionId: sessChatId,
+      sender: 'agent-inst-sub1',
+      content: {
+        task_id: 'T-norun',
+        status: 'needs_input',
+        body: '需要人工补充凭据（无裁决结构）',
+        reply_to: 'inst-pm',
+      },
+    });
+    // 前提自证（生产形态）：卡 pending 且未绑 run；任务行经 requestHuman 的
+    // enterWaitingHuman 落 waiting_human
+    await settleUntil(() => {
+      const card = getDb()
+        .prepare(`SELECT status, run_id FROM human_requests WHERE task_id = 'T-norun' AND kind = 'question'`)
+        .get() as { status: string; run_id: string | null } | undefined;
+      return card !== undefined && card.status === 'pending';
+    }, '链账本落卡（等待人工输入）');
+    const cardBefore = getDb()
+      .prepare(`SELECT status, run_id FROM human_requests WHERE task_id = 'T-norun' AND kind = 'question'`)
+      .get() as { status: string; run_id: string | null };
+    expect(cardBefore.run_id).toBeNull();
+    expect(
+      getDb().prepare('SELECT status FROM tasks WHERE id = ?').get('T-norun'),
+    ).toMatchObject({ status: 'waiting_human' });
+
+    const out = svc.endCycle(sessChatId, 'user');
+    expect(out.abortedChains).toEqual(['T-norun']);
+    expect(dispatchRegistry.get('T-norun')?.status).toBe('cancelled');
+    // 任务级兜底：卡未绑 run（按 run 顶替命中不了）→ cancelPendingByTask
+    // 把它关成 cancelled。变异撤 markTaskCancelled 尾行的 cancelPendingByTask
+    // → 卡恒 pending，此断言红
+    expect(
+      getDb()
+        .prepare(`SELECT status FROM human_requests WHERE task_id = 'T-norun' AND kind = 'question'`)
+        .get(),
+    ).toMatchObject({ status: 'cancelled' });
   });
 });
