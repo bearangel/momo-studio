@@ -440,6 +440,16 @@ function wakeAwaitingIds(msgs: ChatMsg[]): string[] {
   ].map((m) => m[1]!);
 }
 
+/** 从叫起触发语解析需裁决链 taskId（§6.7 清单行 `- <taskId>（待你裁决）：<首行>`——
+ *  needs_input 回执的清单行，与「等它处理的链」的冒号格式不同） */
+function wakeAdjudicationIds(msgs: ChatMsg[]): string[] {
+  const wakeMsg = [...msgs]
+    .reverse()
+    .find((m) => m.role === 'user' && m.content.includes('【子 agent 结果已返回】'));
+  if (!wakeMsg) return [];
+  return [...wakeMsg.content.matchAll(/^- (\S+)（待你裁决）：/gm)].map((m) => m[1]!);
+}
+
 /** 从回执注入 steer 解析已完成链 taskId（§6.8 标签 + 回执行标题「任务链 X（第 N 轮）」） */
 function injectedReceiptIds(msgs: ChatMsg[]): string[] {
   const ids: string[] = [];
@@ -503,12 +513,14 @@ function textRound(text: string): StreamDelta[] {
   ];
 }
 
-/** 装配 LLM mock：PM 按脚本逐轮（脚本耗尽 → 终文兜底）；子 agent 按任务
- *  正文回执（可被闸门挂起/中止） */
-function installLlm(pmRounds: RoundScript[]): void {
+/** 装配 LLM mock：PM 按脚本逐轮（脚本耗尽 → 终文兜底）；子 agent 按任务正文
+ *  回执（可被闸门挂起/中止），或按 subRounds 剧本逐轮（真实工具调用路径——
+ *  如 request_adjudication 呈报裁决） */
+function installLlm(pmRounds: RoundScript[], opts?: { subRounds?: RoundScript[] }): void {
   vi.mocked(createLLMProvider).mockReset();
   pmChatCalls.length = 0;
   let pmRound = 0;
+  let subRound = 0;
   vi.mocked(createLLMProvider).mockImplementation(((model: { model?: string }) => {
     const isPm = model?.model === 'pm-model';
     if (isPm) {
@@ -553,6 +565,20 @@ function installLlm(pmRounds: RoundScript[]): void {
             e.name = 'AbortError';
             throw e;
           }
+        }
+        // 子剧本模式（可选）：按脚本逐轮产出（真实工具调用路径——如
+        // request_adjudication 呈报裁决）；未配置时走「回执:<正文>」单轮兜底
+        if (opts?.subRounds) {
+          const subEntry = opts.subRounds[subRound];
+          const subDeltas =
+            subEntry === undefined
+              ? textRound('（子剧本耗尽兜底）')
+              : typeof subEntry === 'function'
+                ? subEntry((msgs as ChatMsg[]).map((m) => ({ ...m })))
+                : subEntry;
+          subRound += 1;
+          for (const d of subDeltas) yield d;
+          return;
         }
         yield { type: 'text', content: `回执:${firstUser}` };
         yield { type: 'done', finishReason: 'stop' };
@@ -938,45 +964,91 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
   //   - 硬超时收口登记 → 单测 cycle-idle-edge「硬超时收尾（设计 D17）」组
 
 
-  it('⑤ 队长代问：request_human(relatedTaskId) 后收工 → 空闲边沿判定已表态 → natural 闭合 → 该链 verdict escalated + questionBundleRef', async () => {
-    installLlm([
+  it('⑤ 队长代问（AL-R34 前提：请求裁决的链）：needs_input 例外叫起 → wake 回合 request_human → 空闲边沿判定已表态 → natural 闭合 → verdict escalated + questionBundleRef', async () => {
+    // AL-R34（设计 §6.10 修订注）：代问只对「请求裁决」的链成立——已提交待验收
+    // 的链不走代问（验收权在主 agent）。本用例前提 = 链以 needs_input 落定
+    // （子 agent 经真实 request_adjudication 工具呈报，adjudication-roundtrip
+    // 同款路径）→ 例外回执立即叫起 → 队长在叫起回合里代问用户。
+    // 生产注记（不改生产，归终审修复波）：lifecycle-runs.requestHuman 现实现
+    // 先落问题卡、后 enterWaitingHuman——对已提交链调用时后者抛「非法 run 状态
+    // 转换」且不回滚，留孤儿卡；对 needs_input 链调用则合法（run 已是
+    // waiting_human，幂等）。
+    installLlm(
       [
-        {
-          type: 'tool_use',
-          toolCall: { id: 'c-ui', name: 'dispatch:ui', arguments: { task: '实现UI模块' } },
-        },
-        { type: 'done', finishReason: 'tool_use' },
-      ],
-      // 队长代问（P2 §5.3 + P1 Task 9 能力保留，AL-R24）：request_human 绑
-      // relatedTaskId（周期 open → 卡带 cycleRef 锚点引用；绑链 runId 恒不绑）。
-      // 链 id 从派发确认文案解析（生产队长的信息源——§6.2 确认文案逐字含真实
-      // taskId，跨模块 ID 契约；不依赖测试闭包时序）
-      (msgs) => {
-        const ids = dispatchedAckIds(msgs);
-        if (ids.length === 0) {
-          return textRound('（未见派发确认——兜底终文）');
-        }
-        return [
+        [
           {
             type: 'tool_use',
-            toolCall: {
-              id: 'c-rh',
-              name: 'request_human',
-              arguments: {
-                kind: 'question',
-                title: '验收口径需拍板',
-                prompt: '按原口径验收吗？',
-                relatedTaskId: ids[0],
-                contextNote: '交付口径存疑',
+            toolCall: { id: 'c-ui', name: 'dispatch:ui', arguments: { task: '实现UI模块' } },
+          },
+          { type: 'done', finishReason: 'tool_use' },
+        ],
+        // 首回合收工（链此时仍在途/呈报中——派发不等待，收工不被拦截）
+        textRound('已派出，先做自己的部分'),
+        // 叫起回合（needs_input 例外——INV-4）：对呈报裁决的链代问用户（P2 §5.3
+        // + P1 Task 9 能力保留，AL-R24/AL-R34）。链 id 从触发语的「待你裁决」
+        // 清单行解析（§6.7 清单行格式——生产队长的信息源，跨模块 ID 契约）
+        (msgs) => {
+          const ids = wakeAdjudicationIds(msgs);
+          if (ids.length === 0) {
+            return textRound('（叫起触发语未见需裁决链——兜底终文）');
+          }
+          return [
+            {
+              type: 'tool_use',
+              toolCall: {
+                id: 'c-rh',
+                name: 'request_human',
+                arguments: {
+                  kind: 'question',
+                  title: '验收口径需拍板',
+                  prompt: '按原口径验收吗？',
+                  relatedTaskId: ids[0],
+                  contextNote: '交付口径存疑',
+                },
               },
-            },
-          } as StreamDelta,
-          { type: 'done', finishReason: 'tool_use' } as StreamDelta,
-        ];
+            } as StreamDelta,
+            { type: 'done', finishReason: 'tool_use' } as StreamDelta,
+          ];
+        },
+        // 代问完成 → 收工。收工文本按 request_human 的工具结果分流：成功
+        // （{"status":"waiting"}——enterWaitingHuman 未抛，AL-R34 合法前提的
+        // 直接证据）产出区分标记文案；失败产出失败标记（测试据此断言工具成功）
+        (msgs) => {
+          const ok = msgs.some(
+            (m) => m.role === 'tool' && m.content.includes('"status":"waiting"'),
+          );
+          return ok
+            ? textRound('已代问用户（代问工具成功），等答复期间先收工')
+            : textRound('（代问工具失败——异常路径兜底终文）');
+        },
+      ],
+      {
+        // 子 agent 剧本：回合内真实执行 request_adjudication（signalAdjudication
+        // 由 runTaskChatLoop 按 dispatchContext 注入）→ 回合以 needs_input +
+        // 裁决载荷收尾（runtime-entry §5.2 换装真实执行）
+        subRounds: [
+          [
+            {
+              type: 'tool_use',
+              toolCall: {
+                id: 'call-sub-adj',
+                name: 'request_adjudication',
+                arguments: {
+                  title: '登录方案二选一',
+                  prompt: 'JWT 与 session 两套登录方案冲突，请拍板择一推进',
+                  options: [
+                    { id: 'opt-a', label: '方案A JWT', description: '无状态，扩缩容友好' },
+                    { id: 'opt-b', label: '方案B Session' },
+                  ],
+                },
+              },
+            } as StreamDelta,
+            { type: 'done', finishReason: 'tool_use' } as StreamDelta,
+          ],
+          textRound('已呈报队长，等待裁决'),
+        ],
       },
-      // 收工（INV-5）：回执已在回合内注入并验收材料在案——空闲边沿做闭合判定
-      textRound('已代问用户，等答复期间先收工'),
-    ]);
+    );
     const rigs = mkCycleRigs();
     svc = rigs.svc;
     setBridgeRouter(svc);
@@ -990,24 +1062,66 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
 
     await settleUntil(() => dispatchContents().length >= 1, 'dispatch 事件发出');
     const chainId = dispatchContents()[0]!.task_id as string;
-    await settleUntil(() => dispatchRegistry.get(chainId)?.status === 'done', '链 settle');
-    // 回执行即时落行（D11）——收工前已在历史里
+    // 子回合呈报裁决 → 链 needs_input 落定（registry outcome = 裁决等待——等的是
+    // 队长，AL-R34 合法前提）；统一回执行即时落行（D11——needs_input 也落，正文
+    // 含裁决模板与「待你裁决」状态）
+    await settleUntil(
+      () => dispatchRegistry.get(chainId)?.outcome === 'needs_input',
+      '链 needs_input 落定',
+    );
+    // 统一回执行即时落行（D11——needs_input 也落，正文含裁决模板）
     await settleUntil(() => receiptRows().some((r) => r.taskId === chainId), '回执行落库');
+    // 例外回执立即叫起（INV-4）：PM 恰 2 条 task-config（首回合 + wake 回合）
+    await settleUntil(
+      () =>
+        rigs.pmRigs
+          .flatMap((r) => sentTaskConfigs(r.sent))
+          .some((m) => String((m as { body?: string }).body ?? '').startsWith('【子 agent 结果已返回】')),
+      'needs_input 例外叫起 wake 回合',
+    );
+    const wakeCfg = rigs.pmRigs
+      .flatMap((r) => sentTaskConfigs(r.sent))
+      .find((m) => String((m as { body?: string }).body ?? '').startsWith('【子 agent 结果已返回】')) as {
+      body?: string;
+    };
+    expect(String(wakeCfg?.body)).toContain(`- ${chainId}（待你裁决）：`);
+    // 零独立唤醒：needs_input 例外叫起恰一次——PM task-config 恰 2 条（首回合 + wake）
+    expect(rigs.pmRigs.flatMap((r) => sentTaskConfigs(r.sent))).toHaveLength(2);
+    // 代问成功（AL-R34 前提下工具不再报「非法 run 状态转换」）：问题卡恰一张、
+    // pending、带 cycleRef（断言见下方问题卡段）
     await settleUntil(() => anchorPayload()?.status === 'closed', 'natural 闭合（代问链已表态）');
 
-    // 守卫退役锁：零守卫线协议消息（代问的「已表态」判定挂空闲边沿的
-    // settleLeaderQuestionChain，不经任何拦截/放行往返）
+    // 等裁决的链随周期结束被中止（§6.6：闭合 b 步 abort 周期内 in_flight 链——
+    // needs_input 链 registry 仍 in_flight，一并收口；已表态的链不产生交接行）。
+    // 任务行的 waiting_human 是落定→闭合之间的瞬态（空闲边沿紧跟收工），闭合后
+    // 的权威终态 = 中止 cancelled——这是 §6.6 明文，不是缺陷
+    expect(getTask(chainId)!.status).toBe('cancelled');
+    // 代问工具成功（enterWaitingHuman 未抛——AL-R34 合法前提的直接证据）：
+    // 收工轮按工具结果分流的区分标记出现在队长 wake 回合的流式上行里
+    //（本夹具不接 stream-relay 落库链——队长行落库断言见 cycle-sync）
+    expect(
+      childUpstream.some(
+        (c) =>
+          c.type === 'text' &&
+          String((c as { delta?: string }).delta ?? '').includes('已代问用户（代问工具成功）'),
+      ),
+    ).toBe(true);
+
+    // 守卫退役锁：零守卫线协议消息（代问的「已表态」判定挂空闲边沿，不经任何
+    // 拦截/放行往返）
     expect(
       rigs.pmRigs.flatMap((r) => r.sent).filter((m) => String(m?.type ?? '').startsWith('cycle-guard')),
     ).toHaveLength(0);
 
-    // 问题包卡：绑链 task_id + payload.cycleRef 锚点引用（队长代问经真实
-    // request_human 工具落 human_requests）
+    // 问题包卡：绑链 task_id + payload.cycleRef 锚点引用 + 恰一张（AL-R34 背景
+    // 缺陷的反面锁：合法前提下不存在孤儿卡）。status = superseded——空闲边沿
+    // 判定已表态时卡为 pending，闭合中止该链时其未决请求按生命周期语义被顶替
     const questionRows = getDb()
-      .prepare(`SELECT task_id, payload_json FROM human_requests WHERE session_id = ? AND kind = 'question'`)
-      .all(sessId) as Array<{ task_id: string | null; payload_json: string | null }>;
+      .prepare(`SELECT task_id, payload_json, status FROM human_requests WHERE session_id = ? AND kind = 'question'`)
+      .all(sessId) as Array<{ task_id: string | null; payload_json: string | null; status: string }>;
     expect(questionRows).toHaveLength(1);
     expect(questionRows[0]!.task_id).toBe(chainId);
+    expect(questionRows[0]!.status).toBe('superseded');
     const qPayload = JSON.parse(questionRows[0]!.payload_json ?? '{}') as {
       cycleRef?: { cycleNo: number; anchorRowId: number };
     };
@@ -1017,8 +1131,8 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     const escalation = listCycleEscalations(sessId, 1).find((e) => e.taskId === chainId);
     expect(escalation).toMatchObject({ source: 'leader', cycleNo: 1 });
 
-    // 汇总卡：normal 变体 + 该链 verdict escalated（队长登记的问题包）+
-    // questionBundleRef 指锚点（问题卡对账键）；回执行 1 条 + 锚点 + 汇总卡
+    // 汇总卡（cycle-summary 判定序核对）：escalationRegistry 本周期登记 →
+    // verdict escalated + 登记原文 note；questionBundleRef 指锚点（问题卡对账键）
     const sys = systemRows();
     expect(sys.filter((r) => r.eventType === 'cycle_anchor')).toHaveLength(1);
     const summary = JSON.parse(sys.find((r) => r.eventType === 'cycle_summary')!.body) as {
@@ -1028,15 +1142,12 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     };
     expect(summary.variant).toBe('normal');
     expect(summary.verdicts).toEqual([
-      expect.objectContaining({ taskId: chainId, outcome: 'escalated' }),
+      { taskId: chainId, outcome: 'escalated', note: '队长已代问用户，等待答复' },
     ]);
     expect(summary.questionBundleRef).toBe(anchorRowId());
 
-    // 任务行随代问挂等人（HITL 语义——lifecycle-runs.requestHuman 绑链即
-    // enterWaitingHuman）：等的是用户答复，不是验收结论；判定只认问题包登记
-    expect(getTask(chainId)!.status).toBe('waiting_human');
-    // 全程零独立唤醒：回执在忙时注入，代问后空闲边沿直接闭合——PM task-config 恰 1 条
-    expect(rigs.pmRigs.flatMap((r) => sentTaskConfigs(r.sent))).toHaveLength(1);
+    // 回执行恰 1 条（needs_input——统一回执，正文含裁决模板）
+    expect(receiptRows().map((r) => r.taskId)).toEqual([chainId]);
   });
 
   it('④ 恢复：挂起期 kill 队长 → 重启对账 → 唤醒重派 → 提醒列出跨重启已完链 → accept 聚合 → natural 闭合', async () => {
