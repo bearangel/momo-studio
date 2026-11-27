@@ -578,6 +578,96 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     }
   });
 
+  it('不合法载荷不入队（drain 真实发生路径）：后续工具轮顶 drain 后仍零注入行、零已读确认', async () => {
+    // L3（Task 13）收紧：上一条用例的回合在首轮即收工，「不入队」经由「回合数
+    // 不变」间接体现。本用例让 drain 真实发生（首轮工具调用 → 第二轮顶 drain），
+    // 非法载荷若被误入队会在 drain 时贴标签注入——注入行与已读确认直接红。
+    const errSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      mockRounds([
+        {
+          deltas: [toolUse('cT', 'read_file', { path: 'a.txt' }), done('tool_use')],
+          emitAtEnd: () => {
+            emitRawSteer('ss-rc-8b', {
+              injectKind: 'receipt',
+              receipt: { round: 1, status: 'completed', toolCallsUsed: 0 }, // 缺 taskId——非法
+            });
+          },
+        },
+        { deltas: [text('工具轮后的终文'), done('stop')] },
+      ]);
+      const final = await runLoop('ss-rc-8b');
+      expect(final).toContain('工具轮后的终文');
+      // drain 已真实发生（第 2 轮请求存在）：误入队的载荷此刻必然已被消费
+      expect(chatStreamMessages()).toHaveLength(2);
+      // 零注入行（steer 事件）与零已读确认——「不入队」的直接断言
+      expect(steerChunks()).toHaveLength(0);
+      expect(internalEvents().filter((e) => e.eventType === RECEIPT_READ_EVENT_TYPE)).toHaveLength(0);
+      // warn 留痕恰 1 条（校验拒绝即留痕，放行变异下为 0 → 同红）
+      const warns = errSpy.mock.calls.filter((c) => String(c[0]).includes('回执注入载荷'));
+      expect(warns).toHaveLength(1);
+    } finally {
+      errSpy.mockRestore();
+    }
+  });
+
+  it('回执正文为空串：不抛错，照常入队注入并回已读确认（正文空不拦注入）', async () => {
+    // L4（Task 13）：空正文不是校验拒绝条件（形状校验只看 receipt 三键 +
+    // toolCallsUsed）——注入行以「标签 + 空正文」形态进上下文，已读照回。
+    mockRounds([
+      {
+        deltas: [text('干活'), done('stop')],
+        emitAtEnd: () => emitReceiptSteer('ss-rc-13', 't-empty', 'completed', ''),
+      },
+      { deltas: [text('收到空正文回执'), done('stop')] },
+    ]);
+    const final = await runLoop('ss-rc-13');
+    expect(final).toContain('收到空正文回执');
+    expect(chatStreamMessages()).toHaveLength(2);
+    // 注入行 = 标签 + 空正文（无异常兜底文案混入）
+    expect(chatStreamMessages()[1]).toContainEqual({ role: 'user', content: '[子 agent 已返回] ' });
+    // 已读确认照发（空正文不按未读补投）
+    expect(internalEvents()).toContainEqual(
+      expect.objectContaining({
+        eventType: RECEIPT_READ_EVENT_TYPE,
+        content: { task_id: 't-empty', round: 1 },
+      }),
+    );
+  });
+
+  it('回执正文非字符串：整条注入被 typeof 门忽略——零注入行、零已读、回合数不变', async () => {
+    // L4（Task 13）：非字符串 body 连 steer 分支都不进（abortListener 的
+    // typeof m.body === 'string' 门在 injectKind 判定之前）——不抛错、不注入、
+    // 不回已读（主进程按未读补投），回合正常收工。第二个 spec 无 emitAtEnd：
+    // mockRounds 越轮会重复末位 spec——若被误入队，重复注入将无限续轮（变异
+    // 下以此形态红，而非挂死单轮断言）。
+    mockRounds([
+      {
+        deltas: [text('干活'), done('stop')],
+        emitAtEnd: () => {
+          emitRawSteer('ss-rc-13b', {
+            body: 123, // 非字符串正文（receipt 本身合法）
+            injectKind: 'receipt',
+            receipt: { taskId: 't-num', round: 1, status: 'completed', toolCallsUsed: 0 },
+          });
+        },
+      },
+      { deltas: [text('收工'), done('stop')] },
+    ]);
+    const final = await runLoop('ss-rc-13b');
+    expect(final).toContain('干活');
+    expect(chatStreamMessages()).toHaveLength(1);
+    expect(steerChunks()).toHaveLength(0);
+    expect(internalEvents().filter((e) => e.eventType === RECEIPT_READ_EVENT_TYPE)).toHaveLength(0);
+  });
+
+  it('D19 线协议形状钉死：receipt_read 事件类型字面量为 io.momo-studio.receipt_read', () => {
+    // L5（Task 13）：既有用例以导入常量比较 eventType——常量改名测试照绿，
+    // 线协议字面量本身无锁。子进程回给主进程的已读确认走 INTERNAL_EVENT_MSG
+    // 信封 + 该 eventType，主进程 receipt-delivery 按字面量路由，漂移即全断。
+    expect(RECEIPT_READ_EVENT_TYPE).toBe('io.momo-studio.receipt_read');
+  });
+
   it('两条并行链的回执各扣各的（均分重建）：预算 10 = 预扣 2 + 追扣 3+4 = 余 1 → 恰好耗尽', async () => {
     // 算术分辨力（I-1）：丢掉任何一条回执的追扣，余量 ≥ 4，两个工具后仍余
     // ≥ 2 → 第三轮终文以 stop 收尾——finishReason 翻成 stop 即红。
@@ -660,6 +750,42 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     expect(parsed.done[0]).toMatchObject({ taskId, status: 'injected' });
     // 回执只经注入呈现一次：上下文得到 [子 agent 已返回] 行（不再是等待回执双份）
     expect(round2).toContainEqual({ role: 'user', content: '[子 agent 已返回] 结果A' });
+  });
+
+  it('AL-R15（不分状态）：failed 回执注入同样解除 wait_chains 在册等待', async () => {
+    // L31（Task 13）：解除在册等待声称「不分状态」（AL-R15——任何状态的合法
+    // 回执注入一律先 resolveCycleInject 再入队）。needs_input 变体见上方
+    // 「需裁决回执注入打断 wait_chains」、completed 变体见上一条；本条补
+    // failed 变体——只解除 needs_input 的旧口径下，failed 注入后本用例的
+    // wait_chains 挂到无超时的周期语境里永不返回（用例超时即红）。
+    const cfg = makeConfig();
+    executeDispatch('ui', '会失败的任务', cfg, 'ss-r-rc14', 'ss-pm-rc14', sessChatId);
+    const taskId = dispatchContents()[0]!.task_id as string;
+    handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1, taskIds: [taskId] });
+
+    const cW = { id: 'cW', name: 'wait_chains', arguments: { taskIds: [taskId] } };
+    mockRounds([
+      { deltas: [toolUse(cW.id, cW.name, cW.arguments), done('tool_use')] },
+      { deltas: [text('失败结果已在手，继续推进'), done('stop')] },
+    ]);
+    const loopPromise = runLoop('ss-pm-rc14');
+    await vi.advanceTimersByTimeAsync(0);
+    expect(__pendingWaitCountForTest()).toBe(1);
+    // 主进程只注入 failed 回执——等待必须被注入解除，回执进 round-2 上下文
+    emitReceiptSteer('ss-pm-rc14', taskId, 'failed', '失败结果');
+    await vi.advanceTimersByTimeAsync(0);
+    const final = await loopPromise;
+    expect(final).toContain('失败结果已在手，继续推进');
+
+    const round2 = chatStreamMessages()[1]!;
+    // 等待以 injected 解除（不悬挂）
+    const waitMsg = round2.find((m) => m.role === 'tool' && m.toolCallId === 'cW');
+    expect(waitMsg).toBeDefined();
+    const parsed = JSON.parse(waitMsg!.content) as WaitChainsResult;
+    expect(parsed.done).toHaveLength(1);
+    expect(parsed.done[0]).toMatchObject({ taskId, status: 'injected' });
+    // failed 回执照常进上下文（终态 → 「子 agent 已返回」标签）
+    expect(round2).toContainEqual({ role: 'user', content: '[子 agent 已返回] 失败结果' });
   });
 
   it('I-4b 接线锁：注入清除本地在途——派出 → 注入 → 同链追问成功（不再被「上一轮仍在进行中」拒绝）', async () => {

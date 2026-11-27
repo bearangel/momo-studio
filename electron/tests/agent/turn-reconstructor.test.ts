@@ -1014,4 +1014,65 @@ describe('回执行去重：同时间窗内存在同键注入事件才跳过', (
     ).toHaveLength(1);
     expect(ctx.messages).toContainEqual({ role: 'user', content: '[子 agent 已返回] 回执全文' });
   });
+
+  // ── L1（Task 13）：注入行标签逐格锁（§6.8 标签分流） ──
+  // 既有用例只锁了 completed（→ 已返回）与无 receipt（→ 中途补充）两格；
+  // needs_input / cancelled（以及 failed）的标签此前无锁——标签分流改坏
+  // （needs_input 误归「已返回」/ 终态格漏字）本表即红。
+
+  it.each([
+    ['completed', '[子 agent 已返回] '],
+    ['failed', '[子 agent 已返回] '],
+    ['needs_input', '[子 agent 请求裁决] '],
+    ['cancelled', '[子 agent 已返回] '],
+  ] as const)('注入行标签逐格：%s 回执 → 标签「%s」', (status, label) => {
+    const ssi = `ss-l1-${status}`;
+    seedFamily(SESS_D, ssi, '正文');
+    appendSteerEvent(ssi, {
+      body: `回执-${status}`,
+      receipt: { taskId: `t-l1-${status}`, round: 1, status },
+    });
+    expect(rebuild(SESS_D).messages).toContainEqual({
+      role: 'user',
+      content: `${label}回执-${status}`,
+    });
+  });
+
+  // ── L2（Task 13）：同键去重的反例格——键 = taskId + 轮次，两者任一不同
+  // 都不算同键，回执行不得被吞 ──
+
+  it('去重键反例①：异 taskId 的注入事件不吞回执行（两行都在）', () => {
+    const family = seedFamily(SESS_D, 'ss-l2-a', '正文');
+    // 回执行 t-l2a（第 1 轮）落行窗内；族内注入事件是另一条链 t-l2b 的回执
+    insertReceiptRowAt(SESS_D, 't-l2a', 1, '回执正文 甲', family.startTs);
+    appendSteerEvent('ss-l2-a', {
+      body: '注入正文 乙',
+      receipt: { taskId: 't-l2b', round: 1, status: 'completed' },
+    });
+    const ctx = rebuild(SESS_D);
+    // 去重键含 taskId：异链注入（t-l2b#1 ≠ t-l2a#1）不算同键——回执行保留
+    expect(ctx.messages).toContainEqual({
+      role: 'user',
+      content: expect.stringContaining('回执正文 甲'),
+    });
+    // 注入行本身也按标签呈现（不被「保留的回执行」顶掉）
+    expect(ctx.messages).toContainEqual({ role: 'user', content: '[子 agent 已返回] 注入正文 乙' });
+  });
+
+  it('去重键反例②：同 taskId 异轮次的注入事件不吞回执行（两行都在）', () => {
+    const family = seedFamily(SESS_D, 'ss-l2-c', '正文');
+    // 回执行 t-l2c 第 1 轮落行窗内；族内注入事件是同链第 2 轮的回执
+    insertReceiptRowAt(SESS_D, 't-l2c', 1, '回执正文 第一轮', family.startTs);
+    appendSteerEvent('ss-l2-c', {
+      body: '注入正文 第二轮',
+      receipt: { taskId: 't-l2c', round: 2, status: 'completed' },
+    });
+    const ctx = rebuild(SESS_D);
+    // 去重键含轮次：t-l2c#1 ≠ t-l2c#2——第 1 轮回执行保留
+    expect(ctx.messages).toContainEqual({
+      role: 'user',
+      content: expect.stringContaining('回执正文 第一轮'),
+    });
+    expect(ctx.messages).toContainEqual({ role: 'user', content: '[子 agent 已返回] 注入正文 第二轮' });
+  });
 });

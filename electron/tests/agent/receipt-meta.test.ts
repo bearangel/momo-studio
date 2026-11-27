@@ -15,6 +15,7 @@ import {
   isReceiptStatus,
   buildHandoffMeta,
   parseHandoffMeta,
+  receiptKey,
 } from '../../src/main/agent/receipt-meta';
 
 describe('parseReceiptMeta（context_json 解析——四个枚举值都成功）', () => {
@@ -42,6 +43,19 @@ describe('buildReceiptMeta 键序钉死字面量（与渲染层契约锁镜像�
     expect(
       buildReceiptMeta({ kind: 'receipt', taskId: 't-1', round: 2, status: 'completed' }),
     ).toBe('{"kind":"receipt","taskId":"t-1","round":2,"status":"completed"}');
+  });
+
+  it('L26：键序不依赖入参对象的书写序（乱序入参仍输出 kind,taskId,round,status）', () => {
+    // 写侧是显式逐键拼装（receipt-meta.ts buildReceiptMeta 注释）——若改成
+    // JSON.stringify(meta) 直序列化入参，乱序书写入参即产生乱序键序，本条红
+    expect(
+      buildReceiptMeta({ status: 'completed', round: 2, taskId: 't-1', kind: 'receipt' }),
+    ).toBe('{"kind":"receipt","taskId":"t-1","round":2,"status":"completed"}');
+  });
+
+  it('L26：receiptKey 键序——taskId 在前、#round 后缀（去重键格式逐字锁）', () => {
+    // 历史重建步骤② 与投递去重共用的身份键格式（receipt-meta.ts receiptKey）
+    expect(receiptKey('t-1', 2)).toBe('t-1#2');
   });
 });
 

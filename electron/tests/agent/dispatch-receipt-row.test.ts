@@ -283,11 +283,20 @@ describe('回执行即时落库统一（D11/D13/D18）', () => {
     expect(countReceiptRows('sess-1', 't-1')).toBe(2);
   });
 
-  it('完成类正文含验收指引', () => {
+  it('完成类正文含验收指引（尾句整句逐字锁）', () => {
     registerChain({ taskId: 't-1', pmAssignmentId: 'pm-1', sessionId: 'sess-1' });
     settleViaReply('t-1', 'completed', '做完了');
-    expect(latestReceiptRow('sess-1', 't-1').body).toContain(`accept_task(t-1)`);
-    expect(latestReceiptRow('sess-1', 't-1').body).toContain(`reject_task(t-1, reason)`);
+    // L26（Task 13）：原为两段子串锁（accept_task(t-1) / reject_task(t-1, reason)），
+    // 指引句子中间与结尾的措辞（dispatch_followup 返工入口、句号）无锁。改为
+    // 整句逐字锁（与 buildChainReceiptBody 的 completed tail 模板逐字对齐，
+    // chainIdText 经 safeTaskIdText 净化后即 t-1），并以 endsWith 钉住「尾句
+    // 在正文末尾」——模板任何一字漂移即红。子串断言被整句涵盖（更紧，非弱化）。
+    expect(
+      latestReceiptRow('sess-1', 't-1').body.endsWith(
+        '该子 agent 已提交交付，等待你验收：通过用 accept_task(t-1)；' +
+          '打回用 reject_task(t-1, reason)，打回后用 dispatch_followup(t-1, …) 下达返工要求。',
+      ),
+    ).toBe(true);
   });
 
   it('需裁决落回执行，不再产生【需裁决】里程碑行', () => {
