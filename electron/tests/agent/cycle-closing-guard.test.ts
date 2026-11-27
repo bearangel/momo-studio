@@ -216,7 +216,6 @@ function seedLeaderQuestion(overrides: {
   });
 }
 
-
 describe('listUndecidedCycleChains：队长代问的问题包与各类不命中形态', () => {
   it('队长已就该链向用户提问（绑链 question、周期号一致、待答复）→ 判为已表态并登记问题包（source=leader）', async () => {
     const pm = mkPmRunner();
@@ -411,6 +410,19 @@ describe('endCycle 中止步骤：已代问的链按 AL-R35 放行', () => {
     const out = svc.endCycle(sessChatId, 'user');
     expect(out.abortedChains).toEqual(['T-leader-q']);
     expect(dispatchRegistry.get('T-leader-q')?.status).toBe('cancelled');
+    // 结局与 (b) 的任务行口径对称：中止走 ledgerCancelDispatch → markTaskCancelled
+    // ——任务行 cancelled
+    expect(
+      getDb().prepare('SELECT status FROM tasks WHERE id = ?').get('T-leader-q'),
+    ).toMatchObject({ status: 'cancelled' });
+    // 代问卡结局（实测行为）：markTaskCancelled 的 cancelPendingByTask 把该任务
+    // 全部 pending 翻 cancelled（「任务取消即全部请求失效」；superseded 只翻
+    // 带 run_id 的活动 run 请求，代问卡无 run_id 不走那条）
+    expect(
+      getDb()
+        .prepare(`SELECT status FROM human_requests WHERE task_id = ? AND kind = 'question'`)
+        .get('T-leader-q'),
+    ).toMatchObject({ status: 'cancelled' });
   });
 
   it('(d) timeout 闭合：代问过的链照旧被中止（到点仍中止在途链）', async () => {
@@ -422,6 +434,15 @@ describe('endCycle 中止步骤：已代问的链按 AL-R35 放行', () => {
     const out = svc.endCycle(sessChatId, 'timeout', 'inst-pm');
     expect(out.abortedChains).toEqual(['T-leader-q']);
     expect(dispatchRegistry.get('T-leader-q')?.status).toBe('cancelled');
+    // 结局与 (c) 对称：任务行 cancelled + 代问卡 cancelled
+    expect(
+      getDb().prepare('SELECT status FROM tasks WHERE id = ?').get('T-leader-q'),
+    ).toMatchObject({ status: 'cancelled' });
+    expect(
+      getDb()
+        .prepare(`SELECT status FROM human_requests WHERE task_id = ? AND kind = 'question'`)
+        .get('T-leader-q'),
+    ).toMatchObject({ status: 'cancelled' });
     // timeout 的未决登记兜底仍在（b0——硬超时无人在场）
     expect(listCycleEscalations(sessChatId, 1).find((e) => e.taskId === 'T-leader-q')).toBeDefined();
   });
