@@ -14,8 +14,9 @@
 //   ③ 信封经真实 internal-event-bridge（process.send 桩 → handleChildMessage →
 //      RouterService.routeEvent）→ routeTaskReply：链 in_flight+outcome='needs_input'
 //      （不进 done）+ run#1/task waiting_human + **human_requests 零行**（队长不是
-//      human）+ PM 会话落【需裁决】系统行（不唤醒——P1 runtime：链事件不触发
-//      队长新回合）；迟到 task-end 的 runner 自动提交被 run 状态机非法边
+//      human）+ 统一回执行即时落库（D11：正文含裁决模板）+ **例外回执立即叫起**
+//      （INV-4：PM child 恰一条 turnKind='wake' 回合——旧「链事件不唤醒队长」随
+//      阻塞模型退役）；迟到 task-end 的 runner 自动提交被 run 状态机非法边
 //      （waiting_human → submitted）拦下——等人态原样保留
 //   ④ 队长拍板：dispatch followup(taskId) 带裁决指令（同桥真实 routeDispatch）→
 //      run#1 cancelled('followup 重派复位') + run#2 产生 + 链回 in_flight（round=2，
@@ -23,8 +24,9 @@
 //      再 spawn——P1 §4.1 常驻在裁决等待期生效的端到端证据）
 //   ⑤ 子 agent run#2 交付（task_reply completed → ledgerSettleDispatch → submitRun）
 //      → run#2 submitted + **全程零用户验收卡**（human_requests 仍零行）+ 回执
-//      落行【dispatch 回执自动送达】（不唤醒——待验收通知通道已退役）；
-//      run#2 迟到 task-end 是同 run 重复钩子（submitted 幂等闸）
+//      即时落行（D11 / AL-R16：与第 1 轮 needs_input 各一行——旧 A9「同链只落
+//      一行」查重口径已退役）；周期已闭合 → 投递判定按迟到丢弃（§6.4 出队第 1 步，
+//      零叫起）；run#2 迟到 task-end 是同 run 重复钩子（submitted 幂等闸）
 //   ⑥ 队长 accept_task（真实 TaskTools.execute，ctx 无 taskId——验收权限闸放行）
 //      → run#2 accepted + 任务 completed（两段式验收闭环）
 //
@@ -506,14 +508,22 @@ describe('裁决协议端到端回归锁（spec 2026-11-22-dispatch-scheduling P
     const h1 = dispatchRegistry.get(CHAIN)!;
     expect(h1.status).toBe('in_flight');
     expect(h1.outcome).toBe('needs_input');
-    // PM 会话落【需裁决】系统行（title/prompt/options 摘要）
+    // PM 会话落统一回执行（D11 即时落库；正文内层 = 裁决通知模板——title/prompt/
+    // options 摘要，标题行仍为【dispatch 回执自动送达】前缀，D13 不改）
     const adjRow = findSystemRow(CHAIN, '【需裁决】');
     expect(adjRow).toBeDefined();
+    expect(adjRow!.body).toContain('【dispatch 回执自动送达】');
     expect(adjRow!.body).toContain(ADJUDICATION.title);
     expect(adjRow!.body).toContain(ADJUDICATION.prompt);
     expect(adjRow!.body).toContain('方案A JWT');
-    // 队长不被唤醒（P1 runtime：链事件不触发新回合）——PM child 零 task-config
-    expect(sentTaskConfigs(pmRig.sent)).toHaveLength(0);
+    // 例外回执立即叫起（§6.5 / INV-4）：PM child 恰一条 turnKind='wake' 回合，
+    // 触发语清单行列「待你裁决」（旧「链事件不唤醒队长」随阻塞模型退役）。
+    // 叫起经 runner→WarmPool spawn 数个异步跳，vi.waitFor 等它落地
+    await vi.waitFor(() => expect(sentTaskConfigs(pmRig.sent)).toHaveLength(1), { timeout: 2000 });
+    const wakeCfg = sentTaskConfigs(pmRig.sent)[0] as { turnKind?: string; body?: string };
+    expect(wakeCfg?.turnKind).toBe('wake');
+    expect(String(wakeCfg?.body).startsWith('【子 agent 结果已返回】')).toBe(true);
+    expect(String(wakeCfg?.body)).toContain(`- ${CHAIN}（待你裁决）：`);
     // 常驻（P1 §4.1）：task-end 收尾经 hasWaitingDispatchWork 判定转 standby——
     // 未 kill、入常驻表（冷启动 spawn ×1 + 池预热补充 ×1，备机零派活）
     for (const rig of subRigs) expect(rig.child.kill).not.toHaveBeenCalled();
@@ -571,18 +581,20 @@ describe('裁决协议端到端回归锁（spec 2026-11-22-dispatch-scheduling P
     expect(getTask(CHAIN)!.status).toBe('submitted');
     // 全程零用户卡：验收权归队长，不建 acceptance 用户卡（§5.4）
     expect(listByTask(CHAIN)).toHaveLength(0);
-    // PM 不再收【待验收】（通道退役，零唤醒——链事件不触发队长新回合）
+    // 【待验收】行零落（deliverAcceptanceToPm 通道退役，零唤醒——completed 回执
+    // 在本场景被按迟到丢弃，见下）
     expect(findSystemRow(CHAIN, '【待验收】')).toBeUndefined();
-    expect(sentTaskConfigs(pmRig.sent)).toHaveLength(0);
-    // A9 查重语义（保留）：③ 落的【需裁决】系统行（parent NULL + 同 taskId）
-    // 占据查重面 → run#2 followup 回执行被查重跳过——同链裁决材料已在库，
-    // 不重复污染会话（旧代码同语义：deliverChainResult 亦被此查重拦下）
+    // D11 / AL-R16（取代旧 A9「同链只落一行」查重口径）：回执按 (链, 轮次, 状态)
+    // 三元组落行——第 1 轮 needs_input（③）与第 2 轮 completed（本步）各一行，
+    // 两行正文都以【dispatch 回执自动送达】为标题前缀（D13）
+    const receiptRowsForChain = listMessagesBySession(sessId).filter(
+      (r) => r.taskId === CHAIN && r.body.includes('【dispatch 回执自动送达】'),
+    );
+    expect(receiptRowsForChain).toHaveLength(2);
     expect(hasReceiptRow(sessId, CHAIN)).toBe(true);
-    expect(
-      listMessagesBySession(sessId).some(
-        (r) => r.taskId === CHAIN && r.body.includes('【dispatch 回执自动送达】'),
-      ),
-    ).toBe(false);
+    // 周期已闭合 → completed 回执按迟到丢弃（§6.4 出队第 1 步：只落行不投递）——
+    // PM child 仍是 ③ 的那一条叫起回合，零增量
+    expect(sentTaskConfigs(pmRig.sent)).toHaveLength(1);
     // run#2 迟到 task-end 是同 run 重复钩子（submitted 幂等闸——不重试 submitRun）
     expect(listRuns(CHAIN)).toHaveLength(2);
     expect(getActiveRun(CHAIN)!.status).toBe('submitted');
