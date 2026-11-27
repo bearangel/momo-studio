@@ -541,8 +541,9 @@ describe('主进程级崩溃重启后的回执持久性（关库重开 + 内存�
     });
     // 负面断言的处理窗口：vi.waitFor 首轮即对断言求值（负面断言一开始就
     // 成立、首轮即通过）——窗口由回调内的休眠给定（50ms，与旧固定
-    // setTimeout(50) 形式同宽，不弱于它）；若重复回执意外重落/唤醒，
-    // 窗口后断言即红
+    // setTimeout(50) 形式同宽，不弱于它）；若重复回执意外重落行，
+    // 窗口后断言即红（唤醒不在此观察面——叫起走 wakeLeader，wakeSpy
+    // 盯的 routeUserChat 看不到它）
     await vi.waitFor(async () => {
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(countReceiptRows(chainA)).toBe(1);
@@ -584,7 +585,8 @@ describe('主进程级崩溃重启后的回执持久性（关库重开 + 内存�
       content: { task_id: chainA, status: 'completed', body: '同步结论A', tool_calls_used: 1, reply_to: 'inst-pm' },
     });
     // 负面断言同上：处理窗口由回调内 50ms 休眠给定（首轮即求值、负面断言
-    // 一开始就成立），再断言零新行零唤醒
+    // 一开始就成立），再断言零新行（与 routeUserChat 零调用——真实叫起走
+    // wakeLeader，不经 wakeSpy 观察面）
     await vi.waitFor(async () => {
       await new Promise((resolve) => setTimeout(resolve, 50));
       expect(countReceiptRows(chainA)).toBe(1);

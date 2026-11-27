@@ -19,6 +19,9 @@
 //   ⑨ Task 5 修复轮（0c869ef0）四条补锁：并行双链各扣各的（均分重建）/
 //     AL-R14 failed 回执同扣 / AL-R15 completed 回执解除在册等待 /
 //     I-4b 注入清除本地在途
+//   ⑩ Task 13 补锁：空 / 非字符串正文两格形状门（L4——空正文照常注入并回
+//     已读；非字符串整条被 typeof 门忽略）与 AL-R15 的 failed 变体（L31——
+//     解除在册等待不分状态，completed / needs_input 见 ④⑨，cancelled 见 L33）
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 repo；runChatLoop /
 // executeDispatch（派出即返回）/ handleTaskReply 全走真实实现；mock 只落
@@ -563,6 +566,12 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
             });
           },
         },
+        // F40（Task 13）：第二个 spec 不带 emitAtEnd——mockRounds 越轮重复末位
+        // spec，只此一个 spec 时载荷校验回归（放行）会每轮重发同一批载荷：
+        // 第 1 条被放行 → 注入 → 续轮 → 再重发，无限续轮饿死事件循环、15 秒
+        // 超时到不了。终止 spec 让续轮停在第二轮：放行的载荷注入进上下文，
+        // 下面的长度断言即在一条红线上失败（而非整文件挂死）
+        { deltas: [text('收工'), done('stop')] },
       ]);
       const final = await runLoop('ss-rc-8');
       // 四条全部被拒：回合正常收工（1 次请求），无注入行、无已读确认
@@ -738,6 +747,10 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     // 否则挂到无超时的周期语境里永不返回（AL-R15 裁定的悬挂面）
     emitReceiptSteer('ss-pm-rc11', taskId, 'completed', '结果A');
     await vi.advanceTimersByTimeAsync(0);
+    // F41（Task 13）有界断言：注入冲刷后在册等待必须已清零——解除变异
+    // （resolveCycleInject 不跑）下下方 loopPromise 会挂到用例超时（15s，
+    // 不可定位），本断言让失败先落在一条确定的红线上（C9 同款写法）
+    expect(__pendingWaitCountForTest()).toBe(0);
     const final = await loopPromise;
     expect(final).toContain('结果已在手，继续推进');
 
@@ -774,6 +787,9 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     // 主进程只注入 failed 回执——等待必须被注入解除，回执进 round-2 上下文
     emitReceiptSteer('ss-pm-rc14', taskId, 'failed', '失败结果');
     await vi.advanceTimersByTimeAsync(0);
+    // F41（Task 13）有界断言（同 completed 变体）：解除变异下本断言先红，
+    // 而非 loopPromise 挂到用例超时
+    expect(__pendingWaitCountForTest()).toBe(0);
     const final = await loopPromise;
     expect(final).toContain('失败结果已在手，继续推进');
 
