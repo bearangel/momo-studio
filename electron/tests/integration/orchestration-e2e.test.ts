@@ -267,7 +267,9 @@ beforeEach(() => {
   // 占位主 agent runner（纯记录、无断言消费）：链落定的例外投递会叫起队长
   //（inst-pm）——不注册时每次落定都走 AL-R17 的 error 留痕（绿用例的日志
   // 噪声；该 error 路径的专项锁在 dispatch-cancelled-receipt / receipt-delivery-flow）。
-  // executeTask 立即返回即回合落幕，不注册车道、不触碰被断言状态
+  // 注意：占位 runner 会经 dispatchClaimingLane 真实派发一次并登记车道、触发
+  // onLeaderTurnStarted（清该会话的待发、未确认、挂起态）；断言待发集合或
+  // 车道状态的用例不要用
   const pmPlaceholder = {
     executeTask: vi.fn(async (t: { streamSessionId?: string }): Promise<{ streamSessionId: string }> => ({
       streamSessionId: t.streamSessionId ?? 'ss-pm-placeholder',
@@ -537,10 +539,12 @@ describe('主进程级崩溃重启后的回执持久性（关库重开 + 内存�
       sender: 'agent-inst-sub',
       content: { task_id: chainA, status: 'completed', body: '同步结论A', tool_calls_used: 1, reply_to: 'inst-pm' },
     });
-    // 负面断言先给桥完整处理窗口：vi.waitFor 轮询直至通过——比固定 50ms 更能
-    // 兜住慢机器上的在途异步；若重复回执意外重落/唤醒，轮询即红
+    // 负面断言的处理窗口：vi.waitFor 首轮即对断言求值（负面断言一开始就
+    // 成立、首轮即通过）——窗口由回调内的休眠给定（50ms，与旧固定
+    // setTimeout(50) 形式同宽，不弱于它）；若重复回执意外重落/唤醒，
+    // 窗口后断言即红
     await vi.waitFor(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await new Promise((resolve) => setTimeout(resolve, 50));
       expect(countReceiptRows(chainA)).toBe(1);
       expect(wakeSpy).toHaveBeenCalledTimes(0);
     });
@@ -579,9 +583,10 @@ describe('主进程级崩溃重启后的回执持久性（关库重开 + 内存�
       sender: 'agent-inst-sub',
       content: { task_id: chainA, status: 'completed', body: '同步结论A', tool_calls_used: 1, reply_to: 'inst-pm' },
     });
-    // 负面断言同上：先给桥完整处理窗口（vi.waitFor 轮询）再断言零新行零唤醒
+    // 负面断言同上：处理窗口由回调内 50ms 休眠给定（首轮即求值、负面断言
+    // 一开始就成立），再断言零新行零唤醒
     await vi.waitFor(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 20));
+      await new Promise((resolve) => setTimeout(resolve, 50));
       expect(countReceiptRows(chainA)).toBe(1);
       expect(countReceiptRows(chainB)).toBe(1);
       expect(wakeSpy).toHaveBeenCalledTimes(0);

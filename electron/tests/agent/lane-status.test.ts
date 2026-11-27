@@ -331,12 +331,7 @@ describe('lane-status：phase 推导矩阵（registry + tasks 双源）', () => 
     seedLedgerTask('T-cc', '取消任务');
     registerChain('T-cc');
     seedAuditRows('T-cc', 1);
-    // 占位主 agent runner（纯记录）：止损例外投递会叫起队长——空 Map 会走
-    // AL-R17 的 error 留痕（绿用例噪声）；叫起路径不产生链级 lane-status 推送，
-    // 本用例「恰 1 条 terminal 推送」的断言不受影响
-    const svc = new RouterService({
-      runners: new Map([['inst-pm', mockRunner()], ['inst-sub', mockRunner()]]),
-    });
+    const svc = new RouterService({ runners: new Map() });
     const res = svc.cancelChain({ taskId: 'T-cc' });
     expect(res).toEqual({ status: 'cancelled' });
     const calls = laneStatusCalls();

@@ -234,7 +234,9 @@ beforeEach(() => {
   });
   // 占位主 agent runner（纯记录、无断言消费）：单链止损的例外投递会叫起队长
   //（inst-pm）——夹具不注册时每次落定都走 AL-R17 的 error 留痕（绿用例的
-  // 日志噪声）。executeTask 立即返回即回合落幕，不注册车道、不触碰被断言状态
+  // 日志噪声）。注意：占位 runner 会经 dispatchClaimingLane 真实派发一次并
+  // 登记车道、触发 onLeaderTurnStarted（清该会话的待发、未确认、挂起态）；
+  // 断言待发集合或车道状态的用例不要用
   const pmPlaceholder = {
     executeTask: vi.fn(async (t: { streamSessionId?: string }): Promise<{ streamSessionId: string }> => ({
       streamSessionId: t.streamSessionId ?? 'ss-pm-placeholder',

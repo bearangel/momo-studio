@@ -455,6 +455,15 @@ describe('collectRolledStreamIds（气泡滚动判定：#roll<N> 后缀行 → �
   it('形近后缀不误判（#rollback 等非纯数字尾缀不入集）', () => {
     expect(collectRolledStreamIds([makeMsg({ id: 'm1', streamSessionId: 'plan#rollback' })]).size).toBe(0);
   });
+
+  it('正则边界两格：多位数 #roll12 入集；不带数字的 a#roll 不入集', () => {
+    // 多位数：\d+ 须吃满两位数字（变异 \d 只吃一位时 ssi-1#roll12 不匹配 → 红）
+    expect(
+      collectRolledStreamIds([makeMsg({ id: 'm1', streamSessionId: 'ssi-1#roll12' })]).has('ssi-1'),
+    ).toBe(true);
+    // 不带数字：#roll 后必须有数字（变异 \d* 允许零位时 a#roll 误命中 → 红）
+    expect(collectRolledStreamIds([makeMsg({ id: 'm2', streamSessionId: 'a#roll' })]).size).toBe(0);
+  });
 });
 
 describe('receiptRowModel（设计 2026-11-26-autonomous-leader-continuous-reply §7.3：回执行四态定值表）', () => {

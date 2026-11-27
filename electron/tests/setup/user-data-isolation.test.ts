@@ -128,6 +128,10 @@ describe('user-data-isolation 回归锁：env 真空窗口的回落（2026-11-27
     delete process.env.AP_USER_DATA_DIR;
     vi.resetModules();
     const fresh = await import('../../src/main/paths');
+    // L28 加固：动态 import 拿到的必须是 reset 后的新模块图（≠ 顶部导入的
+    // 同一实例）。若将来 vitest 让动态 import 绕过模块缓存恒返回顶部实例，
+    // 下面的落点断言会因「顶部实例本就正确」而悄悄恒绿——先锁实例身份
+    expect(fresh).not.toBe(pathsMod);
     expect(under(os.tmpdir(), fresh.resolveDbPath()), `reset 后新实例的 resolveDbPath()=${fresh.resolveDbPath()} 应在 os.tmpdir() 之下`).toBe(true);
   });
 });

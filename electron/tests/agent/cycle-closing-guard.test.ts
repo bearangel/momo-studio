@@ -96,7 +96,7 @@ function seedAgentInstance(instanceId: string): void {
 
 /** fake 时钟下的确定性收敛：小步推进直至谓词成立。
  * realSetImmediate 在模块装载（真时钟）时捕获——本文件 beforeEach 先装假
- * 定时器，函数体内现取会拿到假的 setImmediate（靠 advanceTimers 冲刷才收敛） */
+ * 定时器，函数体内现取会拿到假的 setImmediate（不捕获会挂到用例超时） */
 const realSetImmediate = setImmediate.bind(globalThis);
 async function settleUntil(pred: () => boolean, what: string, maxMs = 20_000): Promise<void> {
   for (let elapsed = 0; elapsed < maxMs; elapsed += 20) {

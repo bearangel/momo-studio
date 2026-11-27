@@ -465,7 +465,7 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     expect(normalFinal).toBe('(空回复)');
   });
 
-  it('注入路径追扣子链工具用量（回执按 toolCallsUsed 扣预算，不分状态）', async () => {
+  it('注入路径追扣子链工具用量（completed 变体——追扣不分状态由下方 AL-R14 用例锁）', async () => {
     // 变体一：预算 10 = 派发预扣 1（余 9）+ 回执追扣 7（余 2）→ 第 3 个工具前耗尽
     mockRounds([
       {

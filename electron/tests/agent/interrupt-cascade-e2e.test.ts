@@ -321,23 +321,7 @@ beforeEach(() => {
     workspaceId: 'ws',
     warmPool: new WarmPool({ spawn: vi.fn().mockResolvedValue(mkSubChild()) }),
   });
-  // 占位主 agent runner（纯记录、无断言消费）：单链止损 / stopAll 的例外投递
-  // 会叫起队长（inst-pm）——夹具不注册时每次落定都走 AL-R17 的 error 留痕
-  //（绿用例的日志噪声）。executeTask 立即返回即回合落幕，不注册车道、不触碰
-  // 被断言状态；stopAll 错误路径用例自建空 Map 的 RouterService，不受此影响
-  const pmPlaceholder = {
-    executeTask: vi.fn(async (t: { streamSessionId?: string }): Promise<{ streamSessionId: string }> => ({
-      streamSessionId: t.streamSessionId ?? 'ss-pm-placeholder',
-    })),
-    steer: vi.fn((): boolean => false),
-    hasActiveForSession: vi.fn((): boolean => false),
-  } as unknown as AgentRunner;
-  routerSvc = new RouterService({
-    runners: new Map([
-      ['inst-researcher', subRunner],
-      ['inst-pm', pmPlaceholder],
-    ]),
-  });
+  routerSvc = new RouterService({ runners: new Map([['inst-researcher', subRunner]]) });
   setBridgeRouter(routerSvc);
 
   // ── process.send：全部 IPC 记录 + 内部事件转交真实桥（orchestration-e2e 模式） ──
