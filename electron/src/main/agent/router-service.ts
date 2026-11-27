@@ -1709,13 +1709,27 @@ export class RouterService {
         error: err instanceof Error ? err.message : String(err),
       });
     }
-    const out = this.endCycle(sessionId, 'timeout', assignmentId);
-    if (out.status !== 'closed') return; // 竞态兜底：周期已被先行闭合 → 无收尾投递
+    let out: CycleEndOutcome | null = null;
+    try {
+      out = this.endCycle(sessionId, 'timeout', assignmentId);
+    } catch (err) {
+      // B4：闭合调用整体包护——本方法是定时器回调，异常逃出去就是主进程的
+      // 未捕获异常（看门狗 fire 的兜底只吞异常记 error，收尾叫起随之丢失：
+      // 主 agent 与用户都不知道周期到了时限）。闭合失败之后仍然执行收尾
+      // 叫起——与 docstring「各步 fail-soft」一致
+      logger.warn('周期硬超时闭合失败（仍执行收尾叫起）', {
+        sessionId,
+        cycleNo,
+        assignmentId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    if (out && out.status !== 'closed') return; // 竞态兜底：周期已被先行闭合 → 无收尾投递
     // I-2：跳过叫起的唯一条件 = 聚合指令确实注进了队长自己的流
     //（aggregateInjected 出参——不再按「车道在场 / hasActiveForSession」推断：
     // 车道条目可能指向已死的流，推断注入成功会让队长整轮收不到任何超时指令）。
     // 注入失败（无车道 / 流已关）→ 照常叫起收尾，正文自包含超时语境。
-    if (out.aggregateInjected === true) {
+    if (out && out.aggregateInjected === true) {
       logger.info('周期硬超时收尾：聚合指令已注入队长当前回合（不另起回合）', {
         sessionId,
         cycleNo,
@@ -2402,34 +2416,46 @@ export class RouterService {
    */
   settleChainsOnAgentStop(instanceId: string, trigger: AgentStopTrigger): void {
     for (const taskId of dispatchRegistry.inFlightTaskIdsBySubAgent(instanceId)) {
-      const toolCalls = countToolCallsForTask(taskId);
-      const changes = countJournalChangesForTask(taskId);
-      // B3：taskId 经净化插值（防伪造消息结构注入 PM 上下文）
-      const idText = safeTaskIdText(taskId);
-      // AL-R21：触发源区分正文——user 沿用 W4 原文（一字不改）；system 写明重启原因
-      const body =
-        trigger.by === 'system'
-          ? `子 agent 运行时已被系统重启（${trigger.cause}）· 已产出文件变更 ${changes} 处 · ` +
-            `工具调用 ${toolCalls} 次（截至重启）。产出已落盘，可用 dispatch_followup(${idText}) 续作。`
-          : `用户已主动停止子 agent 运行 · 已产出文件变更 ${changes} 处 · ` +
-            `工具调用 ${toolCalls} 次（截至停止）。产出已落盘，可用 dispatch_followup(${idText}) 续作。`;
-      const handle = dispatchRegistry.settleUserStop(
-        taskId,
-        body,
-        trigger.by === 'system' ? 'runtime-restarted' : 'runtime-stopped',
-      );
-      if (!handle) continue; // 并发已终态（幂等忽略）
-      logger.info('dispatch 链因 agent runtime 停止落终态', {
-        taskId,
-        instanceId,
-        by: trigger.by,
-        cause: trigger.cause,
-      });
-      this.maybePushLaneStatus(taskId); // lane-status：终态即时推送
-      // 终态统一后半段（Task 6 / §6.5 的投递化）：落回执行 + 经投递队列例外
-      // 立即投递；「不要重新派发」由落库尾注统一承载（AL-R19）。W4 正文
-      //（真实产出统计）一字不改（AL-R19 第 3 条）
-      this.deliverReceipt(handle);
+      try {
+        const toolCalls = countToolCallsForTask(taskId);
+        const changes = countJournalChangesForTask(taskId);
+        // B3：taskId 经净化插值（防伪造消息结构注入 PM 上下文）
+        const idText = safeTaskIdText(taskId);
+        // AL-R21：触发源区分正文——user 沿用 W4 原文（一字不改）；system 写明重启原因
+        const body =
+          trigger.by === 'system'
+            ? `子 agent 运行时已被系统重启（${trigger.cause}）· 已产出文件变更 ${changes} 处 · ` +
+              `工具调用 ${toolCalls} 次（截至重启）。产出已落盘，可用 dispatch_followup(${idText}) 续作。`
+            : `用户已主动停止子 agent 运行 · 已产出文件变更 ${changes} 处 · ` +
+              `工具调用 ${toolCalls} 次（截至停止）。产出已落盘，可用 dispatch_followup(${idText}) 续作。`;
+        const handle = dispatchRegistry.settleUserStop(
+          taskId,
+          body,
+          trigger.by === 'system' ? 'runtime-restarted' : 'runtime-stopped',
+        );
+        if (!handle) continue; // 并发已终态（幂等忽略）
+        logger.info('dispatch 链因 agent runtime 停止落终态', {
+          taskId,
+          instanceId,
+          by: trigger.by,
+          cause: trigger.cause,
+        });
+        this.maybePushLaneStatus(taskId); // lane-status：终态即时推送
+        // 终态统一后半段（Task 6 / §6.5 的投递化）：落回执行 + 经投递队列例外
+        // 立即投递；「不要重新派发」由落库尾注统一承载（AL-R19）。W4 正文
+        //（真实产出统计）一字不改（AL-R19 第 3 条）
+        this.deliverReceipt(handle);
+      } catch (err) {
+        // B3：逐链隔离——单链落定/投递抛错（如投递端口异常）只 warn 带上下文，
+        // 循环继续。用户点「停止」是批量收口：一条链炸掉会让其余链留在在途，
+        // 之后被 sweepDead 判死误报超时（与 W4 停止误判同族）；warn 不静默吞
+        logger.warn('止损落定逐链处理失败（继续处理其余在途链）', {
+          taskId,
+          instanceId,
+          trigger: trigger.by,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
   }
 

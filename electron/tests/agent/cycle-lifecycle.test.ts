@@ -69,6 +69,7 @@ vi.mock('../../src/main/agent/cycle-guard', async (importOriginal) => {
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { getTask } from '../../src/main/storage/tasks/repo';
+import { logger } from '../../src/main/logger';
 import {
   executeDispatch,
   applyCycleContext,
@@ -372,6 +373,38 @@ describe('①②③ endCycle / 幂等 / 硬超时（RouterService 级）', () =>
     expect(__cycleHardTimersForTest()).toEqual([]);
   });
 
+  it('①-B4 逐链隔离：一条链收口抛错（abortStream）→ 其余链仍收口、锚点仍闭合，warn 留痕', async () => {
+    // B4（清单 C22 同族）：中止循环此前裸奔——链 A 的 abort 广播抛错时异常
+    // 从 endCycle 逃出，链 B 不收口、后续步骤（注解 / 汇总卡 / 锚点 closed）
+    // 全部不执行。真实边界：mock runner 的 abortStream（广播面——mock 仅
+    // runner，进程边界）。修复前：本用例在 endCycle 调用处直接炸（异常未捕获）
+    const { svc, pm, sub } = await setupCycle();
+    sub.abortStream.mockImplementation((ssi: string) => {
+      if (ssi === 'ss-T-cyc-a') throw new Error('abort 广播炸了');
+      return undefined;
+    });
+    const warnSpy = vi.spyOn(logger, 'warn');
+
+    const out = svc.endCycle(sessChatId, 'user');
+
+    expect(out.status).toBe('closed');
+    // 链 A 已 cancel 但广播炸——如实不在 abortedChains（收口未完成）；链 B
+    // 照常收口（修复前：循环在链 A 中断，链 B 停在 in_flight）
+    expect(out.abortedChains).toEqual(['T-cyc-b']);
+    expect(dispatchRegistry.get('T-cyc-a')?.status).toBe('cancelled');
+    expect(dispatchRegistry.get('T-cyc-b')?.status).toBe('cancelled');
+    expect(getTask('T-cyc-b')?.status).toBe('cancelled');
+    expect(sub.abortStream).toHaveBeenCalledWith('ss-T-cyc-b');
+    // 循环后的步骤照常执行：cycle-closed 广播 + 锚点 closed
+    expect(pm.notifyCycleClosed).toHaveBeenCalledWith(sessChatId, 1);
+    expect(hasOpenCycle(sessChatId).open).toBe(false);
+    // warn 带上下文（taskId / sessionId / cycleNo / 错误）留痕——不静默吞
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('收口失败'),
+      expect.objectContaining({ taskId: 'T-cyc-a', sessionId: sessChatId, cycleNo: 1 }),
+    );
+  });
+
   it('② 幂等：closed 后二次 endCycle no-op（steer 不重发、返回 no_open_cycle）', async () => {
     const { svc, pm } = await setupCycle();
     expect(svc.endCycle(sessChatId, 'user').status).toBe('closed');
@@ -399,6 +432,36 @@ describe('①②③ endCycle / 幂等 / 硬超时（RouterService 级）', () =>
     const [, , , , sEnded] = pm.steer.mock.calls[0]! as [string, string, unknown, string, string];
     expect(sEnded).toBe('timeout');
     expect(pm.notifyCycleClosed).toHaveBeenCalledWith(sessChatId, 1);
+  });
+
+  it('③-B4 硬超时回调 fail-soft：endCycle 抛错不逃出回调——warn 留痕，收尾叫起仍发出', async () => {
+    // B4：onCycleHardTimeout 的 endCycle 调用此前没有包——闭合抛错时异常冒到
+    // 看门狗 fire 的兜底 catch（记 error 吞掉），收尾叫起随之丢失：主 agent 与
+    // 用户都不知道周期到了时限（docstring「各步 fail-soft」失实）。真实抛点：
+    // mock runner 的 notifyCycleClosed（d 步广播循环内无保护——mock 仅 runner，
+    // 进程边界）。场景无车道：收尾叫起直接派发 executeTask（可观察）
+    const { svc, pm } = mkRouter();
+    await seedDispatch(svc, 'T-b4-t'); // 落锚点 + 武装看门狗（生产时序）
+    pm.notifyCycleClosed.mockImplementation(() => {
+      throw new Error('cycle-closed 广播炸了');
+    });
+    const warnSpy = vi.spyOn(logger, 'warn');
+    const errorSpy = vi.spyOn(logger, 'error');
+
+    await vi.advanceTimersByTimeAsync(60 * 60_000 + 1_000);
+
+    // 修复前：异常逃出 onCycleHardTimeout → fire 兜底记 error；收尾叫起永不
+    // 发生（executeTask 0 次）——两条断言均红。修复后：闭合失败自兜底
+    // （warn 带上下文），fire 的 error 兜底不再触发
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('硬超时'),
+      expect.objectContaining({ sessionId: sessChatId, cycleNo: 1, assignmentId: 'inst-pm' }),
+    );
+    // 闭合失败之后仍然执行收尾叫起——让主 agent 和用户知道周期到了时限
+    expect(pm.executeTask).toHaveBeenCalledTimes(1);
+    const cfg = pm.executeTask.mock.calls[0]![0] as TaskConfig;
+    expect(cfg.turnKind).toBe('wake');
   });
 
   it('③ 0=关：settings 关闭看门狗——锚点落库不武装，超时不触发', async () => {

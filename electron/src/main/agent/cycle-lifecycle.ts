@@ -205,9 +205,12 @@ export type CycleEndReason = 'user' | 'timeout' | 'natural';
  *   cycle-closed 广播 → 汇总卡（闭合即产卡，锚点 closed 前；user 停止时
  *   verdicts 走 userStop 判定序——未收口链一律 interrupted）→ 锚点 closed
  *
- * 各步 fail-soft（族语义）：链收口 / 注入 / 通知 / 产卡失败只 warn——锚点闭合是
- * 周期终态的权威信号，闭合后残留的在途等待由既有兜底机器收敛（心跳死亡
- * 清扫 / 迟到回执丢弃 / 子进程 stage 超时）。
+ * 各步 fail-soft（族语义）：链收口逐链隔离（单链 cancel / 账本 / abort 广播
+ * 抛错 warn 后继续其余链——C22：本 docstring 所述「链收口失败只 warn」自此
+ * 与实现一致）；注入 / 通知 / 产卡抛错仍会中断闭合，由调用方兜底（stopAll /
+ * 硬超时回调 / 空闲边沿闭合各自包护）——锚点闭合是周期终态的权威信号，
+ * 闭合后残留的在途等待由既有兜底机器收敛（心跳死亡清扫 / 迟到回执丢弃 /
+ * 子进程 stage 超时）。
  */
 export function endCycle(
   sessionId: string,
@@ -266,19 +269,33 @@ export function endCycle(
       });
       continue;
     }
-    dispatchRegistry.cancel(chain.taskId);
-    ledgerCancelDispatch(chain.taskId);
-    deps.pushLaneStatus?.(chain.taskId);
-    if (chain.subStreamSessionId !== undefined) {
-      // broadcastAbortDispatch 同构：对全部 runner 广播 abortStream，各 runner
-      // 活跃表自然过滤（typeof guard：结构子集 mock runner 无此方法）
-      for (const runner of deps.runners.values()) {
-        if (typeof runner.abortStream === 'function') {
-          runner.abortStream(chain.subStreamSessionId);
+    try {
+      dispatchRegistry.cancel(chain.taskId);
+      ledgerCancelDispatch(chain.taskId);
+      deps.pushLaneStatus?.(chain.taskId);
+      if (chain.subStreamSessionId !== undefined) {
+        // broadcastAbortDispatch 同构：对全部 runner 广播 abortStream，各 runner
+        // 活跃表自然过滤（typeof guard：结构子集 mock runner 无此方法）
+        for (const runner of deps.runners.values()) {
+          if (typeof runner.abortStream === 'function') {
+            runner.abortStream(chain.subStreamSessionId);
+          }
         }
       }
+      abortedChains.push(chain.taskId);
+    } catch (err) {
+      // B4：逐链隔离——单链 cancel / 账本投影 / abort 广播抛错只 warn 带上下文，
+      // 循环继续。中止是闭合的收口步骤：一条链炸掉会让其余在途链不收口、
+      // 后续步骤（注解 / 汇总卡 / 锚点 closed）全部不执行；warn 不静默吞。
+      // 收口未完成的链如实不进 abortedChains（cancel 已做的部分不回滚——
+      // registry 终态是幂等的，迟到回执按已闭合周期丢弃）
+      logger.warn('周期链收口失败（继续处理其余在途链）', {
+        sessionId,
+        cycleNo,
+        taskId: chain.taskId,
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
-    abortedChains.push(chain.taskId);
   }
 
   // c. 注入 cycle_ended 标记——仅 timeout（P2 停止切片：user = 停止不注入——
