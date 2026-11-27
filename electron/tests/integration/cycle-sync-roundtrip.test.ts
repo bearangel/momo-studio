@@ -864,10 +864,12 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     // routeUserChat——计数必须来自真实测量）
     expect(routeUserChatKickoffCount()).toBe(0);
 
-    // 常驻保留：闭合挂在空闲边沿——回合收尾的常驻判定（hasWaitingDispatchWork
-    // 读锚点）先于 onPmIdle 的闭合执行，提醒回合收尾时锚点仍 open → releaseResident
-    // 保活；闭合本身不触发销毁（下一回合零冷启动）。与守卫时代「闭合后销毁」的
-    // 差异源于闭合挂点的迁移，非夹具放松
+    // 周期闭合不销毁主 agent 运行时（AL-R33，设计 §6.7）：闭合挂在空闲边沿、
+    // 晚于回合收尾的常驻判定（agent-runner end 分支先按 hasWaitingDispatchWork
+    // 决定去留，彼时锚点仍 open → releaseResident 保活），闭合本身无销毁动作；
+    // 闭合后运行时按常驻池既有规则回收（同 agent 只留一条 / 空闲 10 分钟 / 池
+    // 上限）。守卫时代「闭合后销毁」的锁是闭合先于回合收尾判定的时序副产物，
+    // 非设计行为——本锁按 AL-R33 翻转为「不销毁」
     await settleUntil(() => anchorPayload()?.status === 'closed', '周期闭合落定');
     await new Promise<void>((resolve) => realSetImmediate(resolve));
     expect(killCalls(rigs.pmRigs[0]!.child)).toBe(0);
@@ -1246,7 +1248,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     svc2.stop();
   });
 
-  it('⑤ 停止全链（P2 §8.2 + D14）：stopAll 急停 → 链收口 + 队列清空 + 零 steer → 新消息开新周期（回执叫起验收闭合）', async () => {
+  it('⑤ 停止全链（P2 §8.2 + D14）：队长在忙（wait_chains 挂住回合）时 stopAll 急停 → 队长流 aborted + 销毁 → 链收口 + 队列清空 → 新消息开新周期', async () => {
     installLlm([
       [
         {
@@ -1259,11 +1261,20 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
         },
         { type: 'done', finishReason: 'tool_use' },
       ],
-      // 收工（派发不等待——队长回合在 stopAll 前已自然结束，顶层行终态 done）
-      [
-        { type: 'text', content: '两条链在跑，我先收工' },
-        { type: 'done', finishReason: 'stop' },
-      ],
+      // 队长在本回复里等结果（D7 wait_chains）——回合挂住、队长在忙：恢复
+      // 「队长在忙时急停」的前提（AL-R33 末句：用户停止中止在跑回合不受
+      // 「闭合不销毁」影响；P2 §8 stopAll 急停含队长流 abort + 回收）
+      (msgs) => {
+        const ids = dispatchedAckIds(msgs);
+        if (ids.length === 0) return textRound('（未见派发确认——兜底终文）');
+        return [
+          {
+            type: 'tool_use',
+            toolCall: { id: 'k-wait', name: 'wait_chains', arguments: { taskIds: ids } },
+          } as StreamDelta,
+          { type: 'done', finishReason: 'tool_use' } as StreamDelta,
+        ];
+      },
       // 停止后新回合（新周期 #2）：派一条快链（不挂闸门，立即完成）
       [
         {
@@ -1285,8 +1296,10 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
       ],
     ]);
     // 双慢链闸门：仅 A/B 挂闸（正文含「慢链」）——新周期链 C 不挂闸，停止后的
-    // 新周期可以完整走完「派出 → 回执 → 叫起验收 → 闭合」。A/B 在途时 stopAll
-    // 急停，子回合的唯一出口是 abort 广播（chatStream race 的 abort 腿）
+    // 新周期可以完整走完「派出 → 回执 → 叫起验收 → 闭合」。队长回合被
+    // wait_chains 挂住（在忙），A/B 的子回合在闸门上；stopAll 急停时队长流与
+    // 两条子流同批 abort（chatStream race 的 abort 腿——wait_chains 的等待批
+    // 与子回合随 abort 中断收敛）
     gatePromise = new Promise<void>(() => {});
     gateMatch = (content) => content.includes('慢链');
 
@@ -1308,13 +1321,8 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     );
     const chainA = dispatchContents()[0]!.task_id as string;
     const chainB = dispatchContents()[1]!.task_id as string;
-    await settleUntil(
-      () =>
-        childUpstream.some(
-          (c) => c.type === 'end' && c.streamSessionId === 'ss-pm-stop1' && c.finishReason === 'stop',
-        ),
-      '队长收工（回合已自然结束——派发不等待）',
-    );
+    // 队长回合挂住（wait_chains 在册——队长在忙的可观测证据）
+    await settleUntil(() => dispatchWaitMod.__pendingWaitCountForTest() >= 2, '队长 wait_chains 挂住回合');
     expect(anchorPayloadOf(1)).toMatchObject({ cycleNo: 1, status: 'open' });
     expect(anchorPayloadOf(1)!.taskIds).toEqual([chainA, chainB]);
 
@@ -1336,17 +1344,23 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
       prompt: '与本次停止无关',
     });
 
-    // ── 急停（真链路；返回形状 = 命中流 runner 数 / 取消链数——队长回合已
-    //    自然结束，命中流只剩两条子流）──
+    // ── 急停（真链路；返回形状 = 命中流 runner 数 / 取消链数——队长回合在忙，
+    //    队长流与两条子流同批中止，共 3 条）──
     const out = svc.stopAll(sessId);
-    expect(out).toEqual({ stoppedStreams: 2, cancelledChains: 2 });
+    expect(out).toEqual({ stoppedStreams: 3, cancelledChains: 2 });
 
-    // 队长顶层行终态 done（stopAll 前回合已自然收工——派发不等待，无收尾轮概念）
+    // 队长流 aborted：恰一条顶层队长消息行（P2 §8——stopAll ③ 步直接 abort
+    // 队长 ephemeral 流，无收尾轮；AL-R33 末句：用户停止中止在跑回合不受
+    // 「闭合不销毁」影响）
     await settleUntil(
-      () => topLevelLeaderRows(sessId).length === 1 && topLevelLeaderRows(sessId)[0]!.status === 'done',
-      '队长顶层行 done（回合自然收工）',
+      () => topLevelLeaderRows(sessId).length === 1 && topLevelLeaderRows(sessId)[0]!.status === 'aborted',
+      '队长流 aborted（恰一条顶层队长消息行）',
     );
-    // abort IPC 命中两条子流（② 广播 + ③ 会话广播双路命中；行经真实 handleStreamChunk 落库）
+    // abort IPC 命中队长 ephemeral 流（③ 步 abortTasksBySession 按 executionSessionId）
+    expect(
+      rigs.pmRigs[0]!.sent.some((m) => m.type === 'abort' && m.streamSessionId === 'ss-pm-stop1'),
+    ).toBe(true);
+    // 两条子流同样 aborted（② 广播 + ③ 会话广播双路命中；行经真实 handleStreamChunk 落库）
     await settleUntil(
       () =>
         dispatchContents().every((c) => {
@@ -1390,6 +1404,10 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     expect(
       [...rigs.pmRigs, ...rigs.subRigs].flatMap((r) => r.sent).some((m) => m?.type === 'steer'),
     ).toBe(false);
+
+    // 队长流被中止（非正常收尾）→ ephemeral 回收判定锚点已 closed → 无等待工作
+    // → release → kill（停止后销毁——在跑回合的急停回收，非 AL-R33 的闭合销毁）
+    await settleUntil(() => killCalls(rigs.pmRigs[0]!.child) > 0, '停止后队长销毁（在跑回合急停回收）');
 
     // ── 停止后用户发新消息 → 新周期（合法新周期非唤醒）：新锚点 #2 + 队长新回合 ──
     await svc.routeUserChat({
