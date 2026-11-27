@@ -286,6 +286,9 @@ describe('用户止损落回执行并立即投递（§6.5 / D14）', () => {
     await svc.cancelChain({ taskId: 't-1' });
 
     // 注入通道：steer 恰一次，receipt 三键与正文（全文含尾注）对得上
+    // （F44：恰 1 次与下方「零叫起」两条在本夹具不是判别点——忙时注入分支
+    // 删掉后走叫起路径，占位循环对已登记车道 steer 成功即返回，同样零
+    // executeTask；咬合靠上面的注入 kind / receipt 三键断言）
     const pmSteer = (pm.runner as unknown as { steer: ReturnType<typeof vi.fn> }).steer;
     expect(pmSteer).toHaveBeenCalledTimes(1);
     const [stream, body, , kind, , extra] = pmSteer.mock.calls[0] as [
@@ -301,7 +304,10 @@ describe('用户止损落回执行并立即投递（§6.5 / D14）', () => {
     expect(extra.receipt).toMatchObject({ taskId: 't-1', status: 'cancelled' });
     expect(extra.forceRoll).toBe(true);
     expect(body).toContain('不要重新派发');
-    // 零叫起：忙碌注入不派发新回合（20ms 沉降——异步派发完全落地后仍为零）
+    // 零叫起：忙碌注入不派发新回合（20ms 沉降——异步派发完全落地后仍为零）。
+    // F44：这两条在本夹具不是判别点（变异下走叫起路径、占位循环对已登记
+    // 车道 steer 成功即返回，同样零 executeTask）——留作口径自证，咬合靠
+    // 上方注入 kind / receipt 三键断言
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(pm.executeTask).not.toHaveBeenCalled();
     expect(wakeCount()).toBe(0);

@@ -372,6 +372,8 @@ describe('回执行即时落库统一（D11/D13/D18）', () => {
     settleViaReply('t-dup2', 'completed', '做完了');
     // 可观察结果：恰一行（预置行），落定没有再落第二行——行侧守卫真实参与
     expect(countReceiptRows('sess-1', 't-dup2')).toBe(1);
+    // F44：下面这条是前置自证不是锁（预置行仍在——守卫失效变异下预置行也
+    // 在场，红的是上面那条恰一行）；真正咬合行侧守卫的是 :374
     expect(
       listMessagesBySession(SESS).filter((r) => r.body.includes('预置同键行')),
     ).toHaveLength(1);

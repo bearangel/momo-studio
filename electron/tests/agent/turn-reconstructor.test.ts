@@ -1087,6 +1087,13 @@ describe('回执行去重：同时间窗内存在同键注入事件才跳过', (
     // 第 2 轮回执行落行窗内；族内注入事件是同链同轮（第 2 轮）的回执——
     // 同键 t-l32#2，忙时注入已呈现一次，落库行必须被读侧去重吞掉
     insertReceiptRowAt(SESS_D, 't-l32', 2, '回执正文 第二轮', family.startTs);
+    // F45（Task 13）前置自证（同文件旧用例的两步写法）：注入事件缺席时第 2
+    // 轮回执行照常呈现恰一次——否则「解析器拒绝 round > 1 → 注入事件与去重
+    // 键双双缺席 → 回执行被既有 steer 行去重整条吞掉，只剩注入行」与「去重
+    // 只剩注入行」殊途同归，本文件全绿
+    expect(
+      rebuild(SESS_D).messages.filter((m) => m.role === 'user' && m.content.includes('第二轮')),
+    ).toHaveLength(1);
     appendSteerEvent('ss-l32', {
       body: '注入正文 第二轮',
       receipt: { taskId: 't-l32', round: 2, status: 'completed' },

@@ -22,6 +22,8 @@
 //   ⑩ Task 13 补锁：空 / 非字符串正文两格形状门（L4——空正文照常注入并回
 //     已读；非字符串整条被 typeof 门忽略）与 AL-R15 的 failed 变体（L31——
 //     解除在册等待不分状态，completed / needs_input 见 ④⑨，cancelled 见 L33）
+//   ⑪ Task 13 三段补锁：预算追扣的「多扣」方向变体（L34——追扣后余量仍为
+//     正 → stop；「少扣」方向由 ⑥ 的 I-1 专锁）
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 repo；runChatLoop /
 // executeDispatch（派出即返回）/ handleTaskReply 全走真实实现；mock 只落
@@ -442,6 +444,9 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     // 注入 needs_input 回执：先唤醒挂起等待批（injected 标记），再入队
     emitReceiptSteer('ss-pm-rc4', taskId, 'needs_input', '裁决材料');
     await vi.advanceTimersByTimeAsync(0);
+    // F49（Task 13）有界断言（同 F41 三变体的写法）：解除变异下本断言先红，
+    // 而非 loopPromise 挂到用例超时（15s，不可定位）
+    expect(__pendingWaitCountForTest()).toBe(0);
     const final = await loopPromise;
     expect(final).toContain('已把裁决材料并入本轮');
 
@@ -721,6 +726,9 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     expect(endChunks().at(-1)!.finishReason).toBe('budget_exhausted');
     // L6＝锁：第 3 轮请求存在，且 round-2 工具的结果在其中（收尾 B——预算
     // 归 0 后模型不带工具，先看到该工具结果再机械收尾）
+    // F46（Task 13）：先断言第 3 轮请求存在——缺失时以断言失败呈现，而不是
+    // 下方 [2]! 解引用抛 TypeError（断言消息丢失）
+    expect(chatStreamMessages()).toHaveLength(3);
     const round3 = chatStreamMessages()[2]!;
     expect(round3).toContainEqual(expect.objectContaining({ role: 'tool', toolCallId: 'cT1' }));
   });
@@ -881,6 +889,44 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     expect(round2).toContainEqual({ role: 'user', content: '[子 agent 已返回] 止损结果' });
   });
 
+  it('追扣后余量仍为正的变体：预算 12 = 预扣 2 + 1 工具 + 追扣 3+4 → 余 2 → 正常收尾 stop', async () => {
+    // L34（Task 13）：I-1 的「=」锁只咬「少扣」方向——追扣 ×2（多扣）在全量
+    // 下零红（runtime-entry 写明「预算也只记 drain 一处」，若将来到达点与 drain
+    // 各扣一次没有任何用例会红）。本变体把追扣后的余量钉死在 2：正确行为下
+    // 余量 > 0 → 第 3 轮请求带 tools、模型正常收尾（stop）；追扣 ×2（余
+    // 9-14=-5）或多扣任一形态即透支成负 → 第 3 轮不带 tools、终文
+    // budget_exhausted，stop 断言红。「少扣」方向由 I-1 专锁。
+    // 注入时序与 I-1 同款（受控门——round-2 流开始前停靠，派发已完成、
+    // 真实链 id 在位）。
+    let releaseRound2!: () => void;
+    const round2Gate = new Promise<void>((r) => {
+      releaseRound2 = r;
+    });
+    mockRounds([
+      {
+        deltas: [
+          toolUse('cD1', 'dispatch:ui', { task: '链一' }),
+          toolUse('cD2', 'dispatch:fe', { task: '链二' }),
+          done('tool_use'),
+        ],
+      },
+      { deltas: [toolUse('cT1', 'read_file', { path: 'a.txt' }), done('tool_use')], gate: round2Gate },
+      { deltas: [text('余量充足，正常收尾'), done('stop')] },
+    ]);
+    const loopPromise = runLoop('ss-rc-16', { maxToolCalls: 12 });
+    // round-1 派发完成：真实链 id 已知（buildDispatchMessage 单点生成）
+    await vi.advanceTimersByTimeAsync(0);
+    const ids = dispatchContents().map((c) => c.task_id as string);
+    expect(ids).toHaveLength(2);
+    emitReceiptSteer('ss-rc-16', ids[0]!, 'completed', '链一结果', { toolCallsUsed: 3 });
+    emitReceiptSteer('ss-rc-16', ids[1]!, 'completed', '链二结果', { toolCallsUsed: 4 });
+    releaseRound2();
+    await loopPromise;
+    // 追扣 7 后余 2（>0）→ 第 3 轮请求带 tools、正常收尾；追扣 ×2 变异下
+    // budgetRemaining 透支成负 → budget_exhausted，此断言红
+    expect(endChunks().at(-1)!.finishReason).toBe('stop');
+  });
+
   it('I-4b 接线锁：注入清除本地在途——派出 → 注入 → 同链追问成功（不再被「上一轮仍在进行中」拒绝）', async () => {
     // 时序对齐生产：注入在 round-2 期间到达（LLM 调用中）→ round-3 顶 drain
     // 清本地在途 + 注入行进上下文 → round-3 LLM 调 dispatch_followup——
@@ -927,14 +973,19 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     // 校验 c：sender 反查 assignment——夹具 seedAgentInstance('inst-sub1') + subAgents ui）。
     // L8（Task 13）：带 streamSessionId 与生产链行对齐——生产的链行由子 agent
     // 流落库（stream-relay 按 start chunk 建行，stream_session_id = 子流 id），
-    // 无流 id 是回执行的形状（persistChainReceipt D18），不是链行的
+    // 无流 id 是回执行的形状（persistChainReceipt D18），不是链行的。
+    // F48（Task 13）：对齐补全——streamSessionId 取真实派发事件的
+    // sub_stream_session_id（不再手写常量），并补 parentStreamSessionId
+    //（生产 start chunk 建行两字段同源，stream-relay.ts insertMessage 处）
+    const subStreamId = dispatchContents()[0]!.sub_stream_session_id as string;
     insertMessage({
       sessionId: sessChatId,
       sender: 'agent-inst-sub1',
       eventType: 'm.room.message',
       body: '链首子行',
       taskId: chainedTaskId,
-      streamSessionId: 'ss-rc-12-sub',
+      streamSessionId: subStreamId,
+      parentStreamSessionId: 'ss-rc-12',
     });
     // 注入该链回执（round-2 期间到达）→ round-3 顶 drain 清本地在途（被测接线）
     emitReceiptSteer('ss-rc-12', chainedTaskId, 'completed', '子任务结果');

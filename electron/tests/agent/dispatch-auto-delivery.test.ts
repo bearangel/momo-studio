@@ -543,7 +543,7 @@ describe('A9 同键查重兜底与迟到投递判定', () => {
       pmAssignmentId: 'inst-pm',
       subAssignmentId: 'inst-sub',
       sessionId: sessChatId,
-      isFollowupRound: true, // followup 恒投递——正常必投，唯一能拦住的就是查重守卫
+      isFollowupRound: true, // followup 恒投递——正常必投，无锚点时被 drop 门拦下
     });
     const { runner, spies } = mkRunner(false);
     const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
@@ -554,7 +554,7 @@ describe('A9 同键查重兜底与迟到投递判定', () => {
       }, sessChatId),
       'owner', null, 'inst-pm',
     );
-    // 给投递异步循环一个窗口（同 B6 的 20ms 模式）——证明其确实运行过且被守卫拦下
+    // 给投递异步循环一个窗口（同 B6 的 20ms 模式）——证明其确实运行过且无锚点时被 drop 门丢弃
     await new Promise((r) => setTimeout(r, 20));
 
     // 不唤醒：routeUserChat 零调用（executeTask 为其派发终点 spy）
