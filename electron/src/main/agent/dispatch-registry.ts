@@ -31,7 +31,8 @@ export type ChainStatus = 'in_flight' | 'done' | 'cancelled';
 export type ChainOutcome = 'completed' | 'failed' | 'needs_input';
 
 /**
- * 用户停止链的细分（persistChainReceipt 标题分支依据）：
+ * 链止损（userStopped）的细分（persistChainReceipt 标题分支依据）——AL-R21 起
+ * 涵盖用户动作与系统触发的重启两类：
  * - runtime-stopped：用户停止 agent runtime（W4，2026-11-04 事故 A 面）
  * - task-cancelled / task-paused：用户任务级取消/暂停（W4 残留缺口——链被单独
  *   中断流但不清链，曾 233 秒后被 sweepDead 误判成心跳超时）
@@ -200,7 +201,7 @@ export class DispatchRegistry {
    * - completed / failed：链 → done + outcome 落定（幂等：非在途 → undefined，
    *   迟到回执不覆盖终态）
    * - needs_input（P2 裁决协议）：链**不进 done**——status 保持 in_flight +
-   *   outcome='needs_input' + awaitWake=true + body 存裁决载荷原文；等待队长
+   *   outcome='needs_input' + body 存裁决载荷原文；等待队长
    *   拍板 followup register 接管复位。等待期间幂等：重复 needs_input →
    *   undefined（防重复触发 PM 裁决投递）；迟到终态回执 → undefined（等待态
    *   不被覆盖——子 agent standby 后不应再有产出，出路由 followup register /

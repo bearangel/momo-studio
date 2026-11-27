@@ -50,7 +50,9 @@ export interface ReceiptItem {
   toolCallsUsed: number;
 }
 
-/** 叫起时「等它处理的链」条目（§6.7：submitted 待验收 / waiting_leader·waiting_user 待你裁决） */
+/** 叫起时「等它处理的链」条目（§6.7：submitted 待验收 / waiting_leader 待你裁决；
+ * waiting_user（等用户答复，未登记问题包）不进叫起清单——awaitingLeaderChains
+ * 已把它过滤掉，等的是用户不是主 agent，I-6） */
 export interface AwaitingItem {
   taskId: string;
   state: 'submitted' | 'waiting_leader' | 'waiting_user';
@@ -110,7 +112,11 @@ const STATUS_WORD: Record<ReceiptStatus, string> = {
   cancelled: '已中断',
 };
 
-/** 等它处理的链状态 → 行内标签（§6.7：待验收 / 待你裁决） */
+/** 等它处理的链状态 → 行内标签（§6.7：待验收 / 待你裁决）。waiting_user 一格
+ * 是类型完备性要求的不可达映射：数据源 awaitingLeaderChains 只产 submitted /
+ * waiting_leader（waiting_user 被过滤——等用户答复不进清单），本格运行时永不
+ * 消费；字面量仅为满足 Record 完整性而保留，删格需改 AwaitingItem 类型面（非
+ * 注释清扫范围）。提醒清单另用 REMINDER_WORD，对 waiting_user 有真实词条。 */
 const AWAITING_WORD: Record<AwaitingItem['state'], string> = {
   submitted: '待验收',
   waiting_leader: '待你裁决',
@@ -124,9 +130,10 @@ const WAKE_TAIL = '完整回执见上方回执行与运行面板。请继续处�
 
 /**
  * 单条回执的清单行：`- <taskId>（<状态词>）：<正文首行>`（只列首行，不重复正文）。
- * AL-R20：cancelled（用户止损）回执的正文首行是「…可用 dispatch_followup(t-x)
- * 续作」形态——照抄进触发语会引导主 agent 去追问一条被用户停掉的链。该行改用
- * 固定指示（「不要重新派发」不再只活在回执行的尾注里），不取正文首行。
+ * AL-R20：cancelled（止损——用户停止/取消/暂停或系统重启，AL-R21）回执的正文
+ * 首行是「…可用 dispatch_followup(t-x) 续作」形态（用户止损）——照抄进触发语
+ * 会引导主 agent 去追问一条被停掉的链。该行改用固定指示（「不要重新派发」
+ * 不再只活在回执行的尾注里），不取正文首行；系统重启同样不应重派，共用本行。
  */
 function itemLine(item: ReceiptItem): string {
   const firstLine =
@@ -231,7 +238,9 @@ interface SessionQueueState {
   processedKeys: Set<string>;
   /** 挂起（预算耗尽等——D16 挂起期间暂停投递，待发保留） */
   suspended: boolean;
-  /** 本会话链的主 agent（首个落定条目的 pmAssignmentId——onPmIdle 过滤用） */
+  /** 本会话链的主 agent（首个落定条目的 pmAssignmentId）。当前无读取方——
+   * onPmIdle 按 sessionId 过滤、isLeaderBusy 用条目自带的 pmAssignmentId，
+   * 本字段只写不读（清单 C6 可选项：确认死代码后可整字段删除，本期不动） */
   pmAssignmentId: string;
 }
 

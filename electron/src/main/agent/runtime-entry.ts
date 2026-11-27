@@ -1450,8 +1450,9 @@ export async function runChatLoop(
         resolveCycleEnded(streamSessionId, m.cycleEnded);
       } else if (m.injectKind === 'receipt') {
         // 回执注入（设计 2026-11-26 §6.8/D19）：载荷形状校验不过不入队、
-        // 不发已读确认（主进程按未读补投兜底——宁重投不误读）；需裁决先
-        // 唤醒挂起等待批（injected 标记），再入队等 drain 贴标签进上下文
+        // 不发已读确认（主进程按未读补投兜底——宁重投不误读）；合法回执一律
+        // 先唤醒挂起等待批（injected 标记——AL-R15 起不限 needs_input），再入队
+        // 等 drain 贴标签进上下文
         const receipt = parseSteerReceiptPayload(m.receipt);
         if (receipt === null) {
           process.stderr.write(
@@ -1548,7 +1549,9 @@ export async function runChatLoop(
    * 单个 dispatch 工具调用的执行体——并发批次的成员。
    * 同步段：预生成 subStreamSessionId + 发 tool_call chip（批次启动时 K 个 chip 即刻全部出现，
    *   P0-7 查找键语义不变——renderer 子 agent 条目据此反查链 taskId 关联子流）。
-   * 异步段：executeTool（内部 executeDispatch 发内部事件等 task_reply）→ settle 时发 tool_result chip。
+   * 异步段：executeTool（内部 executeDispatch 派出即返回，不等 task_reply）→
+   *   随即发 tool_result chip，subStatus='dispatched'（非终态——子 agent 仍在跑，
+   *   终态由回执路径后续标注）。
    * 非 abort 错误转 result 字符串返回（allSettled 不短路，LLM 下一轮可见自行纠正，与串行语义一致）；
    * abort 错误原样 reject（批次边界统一走中断退出，不回填 tool result——防「中断-重试」死循环）。
    */
@@ -1600,7 +1603,8 @@ export async function runChatLoop(
         pendingToolResults.delete(tc.id);
         const errMsg = errWithTrace(err); // I1：工具失败带栈（LLM 侧可见真因）
         const result = `工具执行失败: ${errMsg}`;
-        // dispatch 超时（executeDispatch 渐进式计时器 reject）→ 'timeout'；其它 → 'failed'
+        // 错误文案含「超时」（如 executeFollowup 的等待语义错误）→ 'timeout'；
+        // 其它 → 'failed'（executeDispatch 的渐进式计时器已随等待面退役）
         const subStatus = errMsg.includes('超时') ? ('timeout' as const) : ('failed' as const);
         sendStreamChunk({
           type: 'tool_result',

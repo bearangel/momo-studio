@@ -30,7 +30,8 @@ import type { ReceiptStatus } from './receipt-meta';
  * - tool_call.isDispatch: 标记该 tool_call 是 PM 的 dispatch 委派（与普通工具调用区分）
  * - tool_call.subStreamSessionId: PM 发起的本次子 agent 流 session ID（与子 start 的
  *   streamSessionId 对应，renderer 据此把子 stream 关联到 dispatch chip）
- * - tool_result.subStatus: dispatch 完成状态（completed / failed / timeout），用于更新 chip 状态
+ * - tool_result.subStatus: dispatch 状态（completed / failed / timeout / dispatched
+ *   ——dispatched 为派发不等待的非终态），用于更新 chip 状态
  */
 export type StreamChunk =
   | {

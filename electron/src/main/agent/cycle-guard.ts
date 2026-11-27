@@ -30,7 +30,7 @@ import type { AwaitingItem } from './receipt-delivery';
 /** 未决链的周期视角状态（spec §6.4 禁止状态的补集——三态之外的过渡态） */
 export type UndecidedChainState = 'in_flight' | 'waiting_leader' | 'waiting_user' | 'submitted';
 
-/** 未决链条目（拦截指令逐链列出） */
+/** 未决链条目（闭合判定与硬超时收口消费——拦截指令已随回合结束守卫退役） */
 export interface UndecidedChain {
   taskId: string;
   state: UndecidedChainState;
@@ -166,8 +166,9 @@ export function awaitingLeaderChains(sessionId: string, cycleNo: number): Awaiti
 // === 问题包登记表（内存态 keyed by taskId——判定面；卡片聚合归 C3 渲染层） ===
 
 /**
- * 登记条目：source=guard（升级闭合强制登记）/ leader（队长周期内主动升级）/
- * close（endCycle user/timeout 中止时未决链收口登记——Task 4）
+ * 登记条目来源：close（endCycle timeout 未决链收口登记 + verdicts 兜底桶补登——
+ * user 停止不登记，P2-R2）/ leader（队长周期内主动升级或代问判定就地登记）/
+ * guard（升级闭合强制登记——守卫已退役，无生产写入者，历史数据兼容保留）
  */
 export interface CycleEscalationEntry {
   sessionId: string;
@@ -188,7 +189,12 @@ export function registerCycleEscalation(taskId: string, entry: Omit<CycleEscalat
   escalationRegistry.set(taskId, { ...entry, at: Date.now() });
 }
 
-/** 批量登记（升级闭合路径）——返回本次新登记的 taskId 清单 */
+/**
+ * 批量登记（endCycle timeout 未决链收口——升级闭合路径已随守卫退役）——返回
+ * 本次新登记的 taskId 清单。source 形参默认值 'guard' 为退役来源的兼容保留：
+ * 生产唯一调用点（cycle-lifecycle.endCycle b0 步）恒显式传 'close'，默认值
+ * 不可达，仅为满足既有签名的测试/历史调用形态。
+ */
 export function registerCycleEscalations(
   sessionId: string,
   cycleNo: number,

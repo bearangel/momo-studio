@@ -880,12 +880,14 @@ export class RouterService {
   }
 
   /**
-   * 周期注入目标探活（C1-I2）：车道当前流是否可注入。与 fireCycleUserInject
+   * 周期注入目标探活（C1-I2）：该 agent 自己的在跑流（AL-R9 表）是否可注入。
+   * 与 fireCycleUserInject
    * 的 steer 成功前置同构——车道命中 + runner 在位 + steer 可用 + 该会话在
    * runner 上有活跃回合（AgentRunner.hasActiveForSession 既有公开只读面，
    * 零新增导出）。探活方法不可用（结构 mock / 旧构造）→ 保守视为活，照旧
    * 走防抖注入（回落兜底仍在 fireCycleUserInject——宁多等 8s 不可误杀活流）。
-   */  private cycleInjectLaneAlive(sessionId: string, assignmentId: string): boolean {
+   */
+  private cycleInjectLaneAlive(sessionId: string, assignmentId: string): boolean {
     // 探活目标 = 该 agent 自己的在跑流（AL-R9 表——单条目被其他成员覆盖后
     // 队长回合仍可寻址；I-5 与 dispatchClaimingLane a 步同口径）
     const lane = getLaneOf(sessionId, assignmentId);
@@ -965,7 +967,8 @@ export class RouterService {
   }
 
   /**
-   * 合批窗口到期：合并单发注入。目标 = 会话车道当前流（周期中即挂起中的队长
+   * 合批窗口到期：合并单发注入。目标 = 该批输入目标 agent 自己的在跑流
+   * （AL-R9 表；周期中即挂起中的队长
    * 回合——子进程侧等待批被 race resolve 为 injected，队长下一轮 drain 后自然
    * 决策）。steer 失败 / 车道缺失 / runner 不活跃（周期孤儿锚点，Review Focus
    * ③）→ 回落正常派发新回合（行为锁 ⑤——消息不丢）。
@@ -1639,7 +1642,9 @@ export class RouterService {
   /**
    * 周期中止/闭合（C1 Task 5；P2 停止切片起调用方为 stopAll 步骤⑤ /
    * 硬超时看门狗 / 【Task 7 起】空闲边沿闭合判定——IPC cycle:end 通道已退役）：
-   * 结束会话当前未闭合周期——abort 周期内全部在途链（routeAbortDispatch 族三件套）+
+   * 结束会话当前未闭合周期——abort 周期内在途链（routeAbortDispatch 族三件套；
+   * natural 闭合放过本周期已有队长待答复问题的链——AL-R35 设计 §6.6，user 急停
+   * 与 timeout 到点仍中止全部在途链）+
    * 队长 steer 注入 cycle_ended 标记（仅 timeout——P2 起 user = 停止不注入，挂起等待部分结果语境聚合）+
    * 子进程周期语境清广播 + 锚点 closed + 硬超时定时器取消。
    * 幂等（无未闭合周期 no-op）。
@@ -1726,8 +1731,13 @@ export class RouterService {
 
   /**
    * 会话级急停（spec §8.2，IPC session:stopAll / hub delegation stopSession 共用）。
-   * P2 停止切片起扩展为六步完整急停（执行序固定；各步 fail-soft 同族——单步
-   * 失败只 warn，不阻断后续步骤）：
+   * P2 停止切片起扩展为完整急停（Task 7 再加投递队列清空与停止标记——执行序
+   * 固定；各步 fail-soft 同族——单步失败只 warn，不阻断后续步骤）：
+   *   ⓪ receiptDelivery.clear()——投递队列整份清除（Task 7 必带项 5，替代原
+   *      ⑥ pendingDeliveries.clear 并前移到最前）：排队回执不再于下一 idle 边沿
+   *      投递——用户停止之后产生的回执只落行不再投递（设计 §6.5 / D14「不投递」）
+   *   ⓪b stoppedSessions 停止标记（Task 7 必带项 3）：叫起派发的异步链恢复后
+   *      据此复核放弃（INV-9 停止之后不投递）
    *   ① clearPendingCycleInject——注入合批队列作废（先清，⑤ endCycle 回流拿
    *      空集；停止竞态窗口内新到的消息走 fireCycleUserInject 的既有回落=新
    *      回合，语义正确「停止后的下一句话开新周期」，§8.1.7）
@@ -1742,7 +1752,6 @@ export class RouterService {
    *      看板验收卡不在此 scope）
    *   ⑤ endCycle(sessionId, 'user')——周期立即闭合出汇总卡（Task 2 语义：
    *      不聚合、不登记、未收口链 verdict interrupted；无未闭合周期幂等 no-op）
-   *   ⑥ pendingDeliveries.clear()——排队回执不再于下一 idle 边沿投递——既有
    *
    * 任务行不显式取消（设计 §8.2 新增清单无此项）：链收口走 ② 的 registry
    * cancel + 既有 settleChainsOnAgentStop（bootstrap 停止回调），任务行保持
@@ -2207,6 +2216,10 @@ export class RouterService {
    * A 预算耗尽会把 B 的队列一并挂起、B 的正常收尾又会对挂起中的 A 误闭合）。
    *
    * 序列（AL-R22 修订序）：
+   *   0. leader 门（N-1，修复环 2）：结束回合的 agent 必须是该会话的 leader
+   *      （session_members.is_leader）——非 leader 的空闲边沿（如子 agent 流收尾
+   *      以「队长会话, 子 agent id」到达的边沿）直接忽略，不进入后续步骤
+   *      （否则队长的挂起 / 重投 / 提醒 / 闭合会被成员边沿驱动）
    *   1. `forcedExit && finishReason === 'budget_exhausted'` → `suspend(sessionId)`
    *      并直接返回（D16 挂起优先——不重投、不闭合、不提醒；挂起期间暂停投递，
    *      待发回执保留，续期回合从历史读到。Minor-10：重投排在预算判定之后，

@@ -204,9 +204,9 @@ export interface AgentRunnerOpts {
   /**
    * v2.9 事件驱动 dispatch（spec 2026-09-24）：活跃 task 归零回调——PM 一轮
    * 结束（ephemeral end / task-end 收尾 / 兜底计时器强制收尾 / 子进程退出
-   * 均含）时触发。RouterService 据此做 PM 空闲快照（在途 dispatch 链置
-   * awaitWake）并落行未消费的已就绪回执（persistUndeliveredReceipts——不唤醒
-   * 新回合）。fire-and-forget：回调抛错只记
+   * 均含）时触发。RouterService.onPmIdle 据此驱动空闲边沿（未确认注入重投 /
+   * 周期闭合判定 / 收尾提醒——原「PM 空闲快照 + persistUndeliveredReceipts
+   * 落行」机器已随统一回执投递队列退役）。fire-and-forget：回调抛错只记
    * 日志，绝不影响收尾链路。
    * B4(i)：forcedExit 标记回合是被强制截断（预算/中断/错误/崩溃）——Router
    * 据此对已翻转未投递的链补投。
@@ -373,7 +373,9 @@ export class AgentRunner {
   get assignmentId(): string { return this.opts.agentAssignmentId; }
   get agentUserId(): string { return this.opts.agentUserId; }
   get workspaceId(): string { return this.opts.workspaceId; }
-  /** v2.9：是否有活跃 task（RouterService 落行循环据此让路——busy = 回合进行中，落行推迟至 idle 边沿） */
+  /** v2.9：是否有活跃 task（回合进行中）。原「RouterService 落行循环据此让路——
+   * 落行推迟至 idle 边沿」的落行循环已随投递队列退役；主进程判忙走
+   * hasActiveForSession（isLeaderBusy 端口） */
   get busy(): boolean { return this.activeTasks.size > 0; }
 
   /**

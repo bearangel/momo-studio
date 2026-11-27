@@ -608,7 +608,11 @@ export async function updateAgentApiKey(instanceId: string, newKey: string): Pro
 /** 停止某定义的全部运行中实例（编辑 def 后调用，让用户手动重启应用新配置）。
  *  opts.excludeInstanceId：豁免该实例不停——会话内自改场景发起者正等 op 回包，
  *  mid-call 杀自己会让工具调用永无回包（spec §8 不变量；由调用方登记
- *  respawn-on-idle 在回合结束后换芯） */
+ *  respawn-on-idle 在回合结束后换芯）。
+ *  N3 注记：本路径 stop-only——只停不启，新配置在下次派发自然拉起。被停实例
+ *  在途链的止损回执沿 AL-R21 统一正文写「已被系统重启（配置变更）」，对本案
+ *  （没有重启动作）略有失真；标题「已被系统中止」足以澄清，正文不改（逐字
+ *  断言保持，清单 Task 13 N3 只记注释）。 */
 export async function stopRunningInstancesByDefinition(
   definitionId: string,
   opts?: { excludeInstanceId?: string },

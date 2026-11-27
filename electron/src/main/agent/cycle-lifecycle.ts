@@ -8,8 +8,10 @@
 //      a. 幂等门（hasOpenCycle）——closed 后二次调用 no-op
 //      b0. 未决链收口登记（仅 timeout——P2 停止切片改写：user = 停止不登记，
 //          未收口链 verdict 一律 interrupted；natural 由空闲边沿闭合前置判定）
-//      b. abort 周期内全部在途链（复用 routeAbortDispatch 族三件套：registry
-//         cancel + 账本投影 + 按 subStreamSessionId 广播 abortStream）
+//      b. abort 周期内在途链（复用 routeAbortDispatch 族三件套：registry
+//         cancel + 账本投影 + 按 subStreamSessionId 广播 abortStream）——
+//         user（急停）与 timeout（到点）中止全部在途链；natural（空闲边沿
+//         闭合）放过本周期已有队长待答复问题的链（AL-R35，设计 §6.6）
 //      c. 队长 steer 注入 cycle_ended 标记（仅 timeout——P2 起停止不注入聚合
 //         标记，T3 注入通道真实形状：injectKind='user_note' + 第 5 载荷字段
 //         cycleEnded）——子进程挂起批 race resolve 为
@@ -60,7 +62,8 @@ export interface CycleLifecycleDeps {
 export interface CycleEndOutcome {
   status: 'closed' | 'no_open_cycle';
   cycleNo?: number;
-  /** 被中止的周期内链清单（registry in_flight ∩ 锚点 taskIds） */
+  /** 被中止的周期内链清单（registry in_flight ∩ 锚点 taskIds；natural 闭合
+   *  放过本周期已代问的链——AL-R35，不在本清单内） */
   abortedChains: string[];
   /**
    * 聚合指令是否确实注进了**队长自己的**流（仅 timeout 闭合携带——I-2）：
@@ -196,7 +199,8 @@ export type CycleEndReason = 'user' | 'timeout' | 'natural';
  * 周期闭合执行体。执行序：
  *   幂等门 → 看门狗取消 → 未决链收口登记（b0——仅 timeout：硬超时无人在场，
  *   未决链升级人工是唯一兜底；user = 停止不登记〔P2〕，natural〔空闲边沿闭合
- *   前置判定无未决〕无需复扫）→ 在途链收口（族三件套）→
+ *   前置判定无未决〕无需复扫）→ 在途链收口（族三件套；natural 放过本周期
+ *   已有队长待答复问题的链——AL-R35，user/timeout 仍全部中止）→
  *   队长 steer 注入（仅 timeout——user 停止不注入 / natural 无未决无需聚合）→
  *   cycle-closed 广播 → 汇总卡（闭合即产卡，锚点 closed 前；user 停止时
  *   verdicts 走 userStop 判定序——未收口链一律 interrupted）→ 锚点 closed

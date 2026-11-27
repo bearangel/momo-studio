@@ -6,8 +6,8 @@ import os from 'node:os';
 // 测试注入口的存储（2026-11-27 事故整改 A1；修复环 1 改进程级槽位）。
 // 为什么不用模块级变量：vi.resetModules() 会重建模块图，reset 后动态 import
 // 到的全新 paths 实例里模块级变量是 undefined，回落又变回 os.homedir() ——
-// 实测受影响：resource-ops-restart / preload-hub-channel-contract /
-// single-instance 三个测试文件的 reset 后新实例都曾落到 <HOME>/.momo-studio。
+// reset 后新实例的回落是 <HOME>/.momo-studio（resource-ops-restart /
+// preload-hub-channel-contract / single-instance 三个测试文件涉及该场景）。
 // Symbol.for 进程级槽位跨模块图存活；生产代码没有写入者，回落行为逐字不变。
 const INJECTED_SLOT = Symbol.for('momo-studio.paths.injectedDefaultUserDataDir');
 const slot = globalThis as unknown as Record<symbol, string | undefined>;

@@ -3,14 +3,15 @@
 // PM 侧 dispatch 等待机器（Task 13 自 runtime-entry.ts 迁出）。
 //
 // executeDispatch：构建 dispatch 消息经内部事件桥发出（child IPC → 主进程
-// RouterService.routeDispatch → sub-agent executeTask），并注册 pendingReplies
-// 等待对应 task_id 的 task_reply；回执经反向链路回来——
+// RouterService.routeDispatch → sub-agent executeTask）。派发不等待（见下方
+// 「派发不等待」段）后不再注册 pendingReplies 等待；task_reply 仍经反向链路
+// 回来（进 handleTaskReply：入缓存 / 迟到路径，投递由主进程统一承担）——
 //   sub runTaskChatLoop → sendTaskReplyEvent → RouterService.routeTaskReply
 //   → AgentRunner.notifyTaskReply → child.send({type:'task-reply'})
-//   → runtime-entry taskMessageListener → handleTaskReplyIpc → handleTaskReply
-//   → resolve/reject pending promise。
+//   → runtime-entry taskMessageListener → handleTaskReplyIpc → handleTaskReply。
 //
-// 渐进式超时：3 分钟 → 6 分钟两阶段；收到 in_progress 回执重置当前阶段。
+// 渐进式超时：3 分钟 → 6 分钟两阶段；收到 in_progress 回执重置当前阶段——
+// 仅 waitForTaskReply（wait_chains 的阻塞等待原语）注册的等待仍武装。
 // 周期语境（C1 Task 2，spec §5.1）：会话经主进程 cycle-context 通知入周期后，
 // 同步 dispatch 等待不武装 stage 超时（持续到 settle / 周期事件）；非周期
 // 语境（无锚点会话）渐进超时原样。
@@ -105,7 +106,7 @@ interface PendingReply {
    */
   cycleCtx?: { cycleNo: number };
   /**
-   * 等待所属的 PM 流 id（C1 Task 3，spec §5.3）：executeDispatch 注册时的
+   * 等待所属的 PM 流 id（C1 Task 3，spec §5.3）：waitForTaskReply 注册时的
    * pmStreamSessionId——cycle-inject 到达时按它定位「该流上的等待批」做
    * race resolve（只中断本流，他流等待不受扰）。缺省（旧调用形态）不可注入。
    */
@@ -126,7 +127,8 @@ interface PendingReply {
   ackAgentUserId: string;
 }
 
-/** pending dispatch 回执：task_id → 等待中的 Promise（主 agent 发出 dispatch 后注册） */
+/** pending dispatch 回执：task_id → 等待中的 Promise（wait_chains 经
+ * waitForTaskReply 注册——派发不等待后 executeDispatch / executeFollowup 不再注册） */
 const pendingReplies = new Map<string, PendingReply>();
 
 /**
@@ -361,7 +363,7 @@ interface CycleSessionEntry {
 
 /**
  * 周期语境会话表：主进程锚点通知（routeDispatch 落锚点后经 cycle-context IPC
- * 下发）维护。后续该会话的 executeDispatch 注册即携带 cycleCtx（stage 超时
+ * 下发）维护。该会话的 waitForTaskReply 注册即携带 cycleCtx（stage 超时
  * 不武装）；C2 Task 3 起链集快照随通知携带（锚点建立=[新链] / 追加=全量
  * 快照幂等替换），wait_chains 的准入判定据此（主进程以锚点为
  * 权威，快照用于双源对账）。进程级生命周期与 pendingReplies 一致（runtime
@@ -373,8 +375,8 @@ const cycleSessions = new Map<string, CycleSessionEntry>();
  * 应用周期语境（cycle-context IPC 消费）：
  *  1) 记录会话 → {cycleNo, taskIds}（幂等——重复通知同值 no-op；taskIds
  *     缺席时保留既有快照，兼容 C1 两参通知形态）
- *  2) 该会话已注册且尚未携带 cycleCtx 的 pending 立即 disarm——首批判的注册
- *     先于主进程锚点落库（注册→发送→routeDispatch 落锚点→通知回程的时序），
+ *  2) 该会话在册等待（waitForTaskReply 注册）尚未携带 cycleCtx 的立即
+ *     disarm——注册先于主进程锚点落库（注册→通知回程的时序），
  *     通知到达时扫描补挂，覆盖同批并行成员
  */
 export function applyCycleContext(sessionId: string, cycleNo: number, taskIds?: string[]): void {
@@ -476,13 +478,13 @@ export interface InjectedChainSnapshot {
  * agent 循环下一轮 drain pendingSteers 后由队长自然决策（可再派发继续等待）。
  * 不造「挂起体内嵌 LLM 调用」的特殊机器——复用自然循环。
  *
- * 匹配键 = PendingReply.pmStream（executeDispatch 注册时的 PM 当前流 id）：
+ * 匹配键 = PendingReply.pmStream（waitForTaskReply 注册时的 PM 当前流 id）：
  * 只中断本流的等待批，他流 / 无主等待不受扰；已 settle 的链天然不在
  * pendingReplies——pendingChains 只含被中断的等待中链。
  *
  * 注入不消费回执、不发 ack——主进程链态（registry / 账本）不受影响；settle
- * 后到的回执走 handleTaskReply 迟到 warn 路径，由主进程注册表兜底收割
- * （B4(ii) 链复用补投 + PM idle 落行投递，既有机器）。
+ * 后到的回执走 handleTaskReply 无等待者路径（子进程侧缓存入册 / 迟到留痕），
+ * 投递由主进程统一回执投递队列承担（落行 + 忙注入 / 闲叫起，设计 §6.4）。
  *
  * @param note 注入摘要（runtime-entry 按 injectKind + steer 内容构造）
  * @returns 被中断的链快照（空数组 = 本流无挂起等待——退化为纯 pendingSteers 排队）
@@ -553,8 +555,8 @@ export function resolveCycleEnded(streamSessionId: string, reason: 'user' | 'tim
 
 /**
  * 周期语境闭合（cycle-closed IPC 消费）：从周期会话表移除该会话——后续
- * executeDispatch 解析 sessionCycleCtx 为 undefined，恢复既有渐进式 stage
- * 超时语义（T2 评审 Important 门禁项：endCycle 必须清子进程 cycleSessions）。
+ * executeWaitChains 解析 sessionCycleCtx / 链集快照为空集，一切链按集外
+ * note 拒绝（无周期链集可注册等待）。
  * 仅当记录的 cycleNo 一致时清除——迟到的旧周期闭合不清掉新周期语境。
  */
 export function applyCycleClosed(sessionId: string, cycleNo: number): void {
@@ -653,8 +655,8 @@ interface DispatchOnceOpts {
 
 /**
  * 派发内部共用（T4 抽出）：定位子 agent → 会话边界校验 → 构建 dispatch 消息 →
- * （onBuilt 注册等待态）→ 经内部事件桥发出。返回 taskId（buildDispatchMessage
- * 单点生成的链 ID）。
+ * （onBuilt 回调——派发不等待后在此标记本地在途链）→ 经内部事件桥发出。返回
+ * taskId（buildDispatchMessage 单点生成的链 ID）。
  */
 function dispatchOnce(
   subSlug: string,
@@ -693,12 +695,12 @@ function dispatchOnce(
 }
 
 /**
- * 注册 pendingReplies 等待 task_reply（executeDispatch / executeFollowup 共用
- * 等待封装，v2.8.0 T6 抽出——两执行体的渐进式超时与 abort 清理语义完全一致）。
+ * 注册 pendingReplies 等待 task_reply（wait_chains 的阻塞等待原语——派发不等待
+ * 后 executeDispatch / executeFollowup 不再注册等待，本函数保留给 wait_chains
+ * 恢复等待与其缓存收割路径）。
  *
- * 防竞态纪律：本函数必须同步调用于 dispatch 事件发送**之前**（Promise executor
- * 同步执行，pendingReplies.set 先于 sendDispatchEvent 返回）——子 agent 极快
- * 回执时 reply 不因注册迟到而丢失。
+ * 防竞态纪律：本函数必须同步调用于依赖该等待的动作之前（Promise executor
+ * 同步执行，pendingReplies.set 即刻生效）——极快回执不因注册迟到而丢失。
  *
  * abort 语义（v1.5.1 起）：signal 触发即清理 entry + reject(AbortError)，不等
  * 渐进式超时；settle 路径（reply 到达 / 超时）经 abortCleanup 移除监听器，
@@ -706,7 +708,7 @@ function dispatchOnce(
  *
  * 返回值与 reject 面（设计 2026-11-24 §6.2）：终态回执与控制标记一律 resolve 为
  * DispatchReply（带真实状态）；reject 只剩超时与 abort 两种——它们都不是回执。
- * 导出：测试需以指定 taskId 注册等待（executeDispatch 的 taskId 由
+ * 导出：wait_chains 与测试需以指定 taskId 注册等待（派发的 taskId 由
  * buildDispatchMessage 单点生成，调用方指定不了）。
  */
 export function waitForTaskReply(
@@ -970,8 +972,8 @@ export async function executeFollowup(
     sub_stream_session_id: resolvedSubStream,
     // 空前缀（degraded / 链行无可聚合事件）不携带字段——T2 语义空数组等价无前缀
     ...(rebuilt.messages.length > 0 ? { history_prefix: rebuilt.messages } : {}),
-    // v2.9：追问轮标记——主进程 DispatchRegistry 据此走「恒投递」（P1 runtime：
-    // settle 即落行入链历史、零唤醒——阻塞等待的结果在工具结果内回传）
+    // v2.9：追问轮标记——主进程 DispatchRegistry 据此走「恒投递」（isFollowupRound
+    // 恒判例外——settle 即落行并经统一投递队列立即投递，不再依赖阻塞等待回传）
     followup_round: true,
   };
 
@@ -1093,7 +1095,8 @@ export function handleTaskReply(content: Record<string, unknown>): void {
       // C2 Task 1：注入中断链的迟到终态回执 → 子进程侧缓存（等待返回同款
       // 语义）——决策轮期间链已 settle 但无等待者在册（注入消费掉了注册），
       // 回执不丢弃：wait_chains 恢复等待时立即返回。缓存不主动 ack——若队长
-      // 始终未恢复等待，主进程空闲补投（B4(ii)）兜底送达，结果不丢。
+      // 始终未恢复等待，主进程统一回执投递（落行 + 忙注入/闲叫起，§6.4）
+      // 兜底送达，结果不丢。
       const interrupted = interruptedChains.get(reply.task_id);
       if (interrupted) {
         interruptedChains.delete(reply.task_id);

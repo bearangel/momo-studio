@@ -421,8 +421,12 @@ function selfNodeIdOrNull(): string | null {
  * P2 队长代问（spec 2026-11-22-dispatch-scheduling §5.3）：relatedTaskId 显式
  * 绑链优先于会话活动任务自动绑定（队长会话无活动任务，绑的是子 agent 的
  * dispatch 链任务）；contextNote 队长加注并入 payloadJson（与 manualAction
- * steps 键并列）。绑了显式 relatedTaskId 时 runId 恒不绑——该任务的活动 run
- * 属子 agent 执行会话，绑上会让队长的问题被子 agent 的 run 收尾顶替。
+ * steps 键并列）。runId 绑定按 AL-R36（设计 §6.10 修订注）口径：被问的链恰是
+ * 该会话最新活动任务时，绑该链的活动运行（仍要求该 run 属本会话——链的运行
+ * 收尾时问题卡一并了结，不留「为已停的链做决定」的悬空卡）；被问的链不是
+ * 该会话最新活动任务时不绑 run（显式 null），终态窗口判定见 answerHuman。
+ * （旧注释「绑了显式 relatedTaskId 时 runId 恒不绑」与实现相反，已按
+ * AL-R36 改正——行为不动，只改注释。）
  *
  * C2 Task 4 周期语境（spec §6 问题包）：会话存在未闭合周期时，问题卡自动
  * 带 payloadJson.cycleRef={cycleNo, anchorRowId}（锚点行 rowid——多问聚合
@@ -452,7 +456,9 @@ export function requestHumanFromAgent(input: {
   }
   const boundTaskId = input.relatedTaskId ?? activeTask?.id ?? null;
   const activeRun = activeTask ? getActiveRun(activeTask.id) : null;
-  // 显式绑链（代问）时 runId 恒 null（见函数头注释）；自动绑定路径维持原判定
+  // runId 绑定按 AL-R36 口径（见函数头注释）：被问链 = 该会话最新活动任务时
+  // 绑其活动运行（仍要求 run 属本会话）；被问链是其它链时不绑（显式 null）。
+  // 自动绑定路径维持原判定
   const boundRunId =
     input.relatedTaskId !== undefined && input.relatedTaskId !== activeTask?.id
       ? null

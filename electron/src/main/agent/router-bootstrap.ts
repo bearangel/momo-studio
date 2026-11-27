@@ -41,7 +41,10 @@ let currentRouterService: RouterService | null = null;
  * 幂等 lazy 启动 RouterService。
  *
  * - 已启动（currentRouterService 非 null）→ no-op
- * - 首次调用 → 创建 RouterService + setBridgeRouter
+ * - 首次调用 → 创建 RouterService（注入 ensureRunner 自动拉起）并完成全套
+ *   接线：setBridgeRouter（内部事件桥）、setSessionRouter、setFinalListener、
+ *   启动期排队补偿（flushPendingDispatches）、setRunnerIdleHandler（空闲边沿
+ *   → onPmIdle）、setAgentStopHandler、setTaskUserActionHandler
  *
  * Task 9 修复：零 runner（runners.size === 0）也创建——router 携带 ensureRunner
  * 自动拉起能力，「用户停掉全部 agent 后重启」的 boot 状态恰恰最需要它在位。
