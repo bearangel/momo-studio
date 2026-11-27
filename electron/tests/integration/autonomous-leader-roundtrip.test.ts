@@ -120,6 +120,18 @@ const childUpstream: Array<Record<string, unknown>> = [];
 /** 各「子进程」壳注册的 runner 侧 message handler（上行广播目标——各自按流过滤） */
 const childMessageHandlers = new Set<(msg: unknown) => void>();
 
+// ── 在途回合收干登记（2026-11-27 事故整改 A5，cycle-closing-roundtrip 同款）──
+// 目标：一条用例中途失败时不留异步到下一条——残留续体不得跨用例经 getDb()
+// 缓存连接把夹具数据写进错误的库。
+/** 壳侧启动过的回合流 id（mkRoundChild 收 task-config 时登记）——afterEach
+ *  广播 abort 的目标集；runChatLoop 的 abortListener 按 streamSessionId 自过滤，
+ *  已收尾流广播空转，Set 语义自动去重 */
+const activeLoopSsis = new Set<string>();
+/** 本文件创建的全部 AgentRunner / WarmPool——afterEach 统一 destroy /
+ *  destroyAll（runner.destroy 清活跃表与 safetyTimer；pool.destroyAll 回收壳 child） */
+const liveRunners: AgentRunner[] = [];
+const livePools: WarmPool[] = [];
+
 /** 生产 taskMessageListener（监听器工厂产出——cycle-context / steer 消费面） */
 let prodListener: ((msg: unknown) => Promise<void>) | null = null;
 
@@ -270,6 +282,7 @@ function mkRoundChild(config: RuntimeConfig): { child: ChildProcess; sent: Array
       sent.push(msg as Record<string, unknown>);
       const m = msg as { type?: string };
       if (m?.type === 'task-config') {
+        activeLoopSsis.add(String((msg as TaskConfig).streamSessionId ?? ''));
         void runTaskChatLoop(msg as TaskConfig, config, makeCtx());
       } else {
         emitChildIpcMessage(msg);
@@ -462,15 +475,20 @@ function mkCycleRigs(): {
       subRigs.push(rig);
       return rig.child;
     });
-  const mkRunner = (assignmentId: string, spawn: () => Promise<ChildProcess>): AgentRunner =>
-    new AgentRunner({
+  const mkRunner = (assignmentId: string, spawn: () => Promise<ChildProcess>): AgentRunner => {
+    const pool = new WarmPool({ spawn });
+    livePools.push(pool);
+    const runner = new AgentRunner({
       agentAssignmentId: assignmentId,
       agentUserId: `agent-${assignmentId}`,
       workspaceId: 'ws',
-      warmPool: new WarmPool({ spawn }),
+      warmPool: pool,
       taskEndGraceMs: 60_000,
       onIdle: notifyRunnerIdle,
     });
+    liveRunners.push(runner);
+    return runner;
+  };
   const runners = new Map<string, AgentRunner>([
     ['inst-pm', mkRunner('inst-pm', spawnPm)],
     ['inst-sub1', mkRunner('inst-sub1', mkSpawnSub('inst-sub1'))],
@@ -533,6 +551,13 @@ describe('自主主 agent 整链往返回归锁（spec 2026-11-26 §6.3–§6.8�
   let svc: RouterService | null = null;
 
   beforeEach(() => {
+    // 整改 A5：先关掉上一条用例可能残留的缓存连接（getDb 单例跨用例存活——
+    // 若上条用例死后残留续体已把连接指到回落目录，不关则本条 setupDb 之后
+    // 拿到的仍是那个库，事故即从这里放大）。
+    closeDb();
+    activeLoopSsis.clear();
+    liveRunners.length = 0;
+    livePools.length = 0;
     internalEvents.length = 0;
     childUpstream.length = 0;
     childMessageHandlers.clear();
@@ -576,11 +601,30 @@ describe('自主主 agent 整链往返回归锁（spec 2026-11-26 §6.3–§6.8�
     exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     if (prodListener) {
       process.off('message', prodListener);
       prodListener = null;
     }
+    // ── 在途回合收干（整改 A5，先于一切 env / 临时目录拆除；cycle-closing
+    //    同款三步）──
+    // 用例中途失败时，壳侧 runTaskChatLoop 的 promise 链还在跑；下方既有同步
+    // 复位链跑完后，残留续体会在 AP_USER_DATA_DIR 已删的窗口里 getDb() 落到
+    // 回落目录（事故本体）。按真实中止面收口：
+    // ① 广播 abort——runChatLoop 的 abortListener 按 streamSessionId 自过滤，
+    //    挂起闸门里等着的 loop 同样被解除；
+    // ② 真实宏任务冲刷——abort 收尾（终态落库 / end chunk / task-end 上行）
+    //    在 env 与库仍在位的窗口内走完，不留续体到钩子之外；
+    // ③ runner.destroy() 清活跃表与 safetyTimer、WarmPool.destroyAll() 回收
+    //    壳 child、svc.stop() 清 RouterService 计时器（下方既有调用）。
+    for (const ssi of activeLoopSsis) {
+      emitChildIpcMessage({ type: 'abort', streamSessionId: ssi });
+    }
+    for (let flush = 0; flush < 10; flush += 1) {
+      await new Promise<void>((resolve) => realSetImmediate(resolve));
+    }
+    for (const runner of liveRunners) runner.destroy();
+    for (const pool of livePools) pool.destroyAll();
     setRunnerIdleHandler(null);
     svc?.stop();
     svc = null;
