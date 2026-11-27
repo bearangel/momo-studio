@@ -25,7 +25,8 @@
 //   ⑪ Task 13 三段补锁：预算追扣的方向分辨（L34「=」锁——第 3 轮 2 工具把
 //     追扣后余量恰好耗到 0，「多扣」红在第 4 轮请求长度断言、「少扣」红在其
 //     finishReason 断言；L35——发生过非零追扣而余量为正的回合收尾必为 stop，
-//     误报 budget_exhausted 红在该断言）
+//     误报 budget_exhausted 红在该断言；L37——追扣后余量为正的下一轮请求
+//     仍带 tools 实参，「追扣后即便余量 > 0 也不传 tools」红在该断言）
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 repo；runChatLoop /
 // executeDispatch（派出即返回）/ handleTaskReply 全走真实实现；mock 只落
@@ -219,6 +220,14 @@ function chatStreamMessages(): Array<Array<{ role: string; toolCallId?: string; 
   return provider.chatStream.mock.calls.map(
     (call) => call[0] as Array<{ role: string; toolCallId?: string; content: string }>,
   );
+}
+
+/** 读取 chatStream 各轮调用的 tools 实参（第 2 参——L37 追扣后余量为正仍带工具的锁） */
+function chatStreamToolsArgs(): Array<unknown> {
+  const provider = vi.mocked(createLLMProvider).mock.results[0]!.value as {
+    chatStream: ReturnType<typeof vi.fn>;
+  };
+  return provider.chatStream.mock.calls.map((call) => call[1]);
 }
 
 // === 轮次脚本助手 ===
@@ -986,14 +995,62 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     emitReceiptSteer('ss-rc-18', ids[1]!, 'completed', '链二结果', { toolCallsUsed: 4 });
     releaseRound2();
     await loopPromise;
-    // 追扣真实发生的前提自证：第 3 轮请求存在，且两条回执行都在其中
-    //（drain 已消费——否则「发生过追扣」的前提不成立，断言失真）
+    // 前提自证：只证明 drain 已消费两条回执（第 3 轮请求里两条回执行在场）
+    // ——追扣本身在本夹具不可观测（「不追扣」变异下本用例照绿，该方向由
+    // I-1 / L6 / AL-R14 / L34 锁着），注释只声明这里证明得了的部分
     expect(chatStreamMessages()).toHaveLength(3);
     const round3 = chatStreamMessages()[2]!;
     expect(round3).toContainEqual({ role: 'user', content: '[子 agent 已返回] 链一结果' });
     expect(round3).toContainEqual({ role: 'user', content: '[子 agent 已返回] 链二结果' });
     // 余量 2 > 0 → 正常收尾 stop：收尾判定混入「发生过追扣」的变异下此处
     // 变 budget_exhausted，即此断言红
+    expect(endChunks().at(-1)!.finishReason).toBe('stop');
+  });
+
+  it('L37：发生过非零追扣而余量仍为正 → 下一轮请求仍带 tools（追扣不没收后续工具权）', async () => {
+    // L37（13-C3b 必做）：「余量为正 → 下一轮仍带工具」此前全仓无锁——变异
+    // 「发生过追扣后即便余量 > 0 也不传 tools」（runtime-entry 的 tools 三元
+    // 判定混入追扣条件）下 electron 全量零红，后果是主 agent 被追扣过之后
+    // 调不了 accept_task（两段式验收里提交方永远等不到验收入口）。夹具与
+    // L35 同款起步（非零追扣 3+4 后余 2），扩展出第 3 轮 1 工具（余 1）与
+    // 第 4 轮——断言第 4 轮请求的 tools 实参在场（chatStream 第 2 参）。
+    // 变异下第 4 轮 tools 变 undefined 而 finishReason 仍是 stop（模型桩按
+    // 脚本收尾）——只有 tools 实参断言能分辨。
+    let releaseRound2!: () => void;
+    const round2Gate = new Promise<void>((r) => {
+      releaseRound2 = r;
+    });
+    mockRounds([
+      {
+        deltas: [
+          toolUse('cD1', 'dispatch:ui', { task: '链一' }),
+          toolUse('cD2', 'dispatch:fe', { task: '链二' }),
+          done('tool_use'),
+        ],
+      },
+      { deltas: [toolUse('cT1', 'read_file', { path: 'a.txt' }), done('tool_use')], gate: round2Gate },
+      { deltas: [toolUse('cT2', 'read_file', { path: 'd.txt' }), done('tool_use')] },
+      { deltas: [text('余量仍为正，收尾'), done('stop')] },
+    ]);
+    const loopPromise = runLoop('ss-rc-19', { maxToolCalls: 12 });
+    // round-1 派发完成：真实链 id 已知（buildDispatchMessage 单点生成）
+    await vi.advanceTimersByTimeAsync(0);
+    const ids = dispatchContents().map((c) => c.task_id as string);
+    expect(ids).toHaveLength(2);
+    emitReceiptSteer('ss-rc-19', ids[0]!, 'completed', '链一结果', { toolCallsUsed: 3 });
+    emitReceiptSteer('ss-rc-19', ids[1]!, 'completed', '链二结果', { toolCallsUsed: 4 });
+    releaseRound2();
+    await loopPromise;
+    // 前置自证：恰 4 轮请求（预算 12 = 预扣 2（双链派发）+ 1 工具 + 追扣 3+4
+    // → 余 2；第 3 轮 1 工具 → 余 1），第 3 轮的工具结果进入第 4 轮请求
+    expect(chatStreamMessages()).toHaveLength(4);
+    const round4 = chatStreamMessages()[3]!;
+    expect(round4).toContainEqual(expect.objectContaining({ role: 'tool', toolCallId: 'cT2' }));
+    // 锁本体：余量 1 > 0 → 第 4 轮请求带 tools（实参非空）。变异「发生过追扣
+    // 后即便余量 > 0 也不传 tools」下此处为 undefined，恰是唯一红点
+    expect(chatStreamToolsArgs()[3]).toBeDefined();
+    // 余量未耗尽 → 正常收尾 stop（顺带锁；变异下此断言不红——上面的 tools
+    // 实参断言才是分辨点）
     expect(endChunks().at(-1)!.finishReason).toBe('stop');
   });
 

@@ -45,7 +45,7 @@ import {
   TASK_REPLY_EVENT_TYPE,
   RECEIPT_READ_EVENT_TYPE,
 } from '../../src/main/agent/dispatch';
-import { RouterService, __resetCycleInjectForTest, __resetIdleEdgeStateForTest, type InternalEvent } from '../../src/main/agent/router-service';
+import { RouterService, __resetCycleInjectForTest, __resetIdleEdgeStateForTest, __idleEdgeStateForTest, type InternalEvent } from '../../src/main/agent/router-service';
 import { logger } from '../../src/main/logger';
 import { acceptTask } from '../../src/main/task/lifecycle-runs';
 import { registerLane, clearLaneIfMatch, getLaneOf, __clearLaneForTest } from '../../src/main/agent/session-lane';
@@ -459,7 +459,42 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
     expect(wakeCount()).toBe(2); // 第二周期重新提醒
   });
 
+  it('L16：提醒标记在周期闭合时被清除（存储面直锁——闭合路径的 cycleReminderMarks.delete）', async () => {
+    // L16（Task 13）：既有「新周期重新提醒」用例锁不住闭合清除——键含周期号，
+    // cycleNo 会话内递增永不复用，旧周期的残留标记与新周期键永不碰撞（变异
+    // 「去掉闭合路径的 delete」下该用例照绿）。本条经 __idleEdgeStateForTest
+    // 直读容器，把「闭合 → 标记被删」本身锁住
+    await submitChain(sess1, 't-l16');
+    idle(sess1, { finishReason: 'stop' }); // c 分支：记标记 + 叫起提醒
+    await flushWake();
+    expect(__idleEdgeStateForTest().reminders).toEqual([`${sess1}#1`]); // 前置自证：标记=本周期键
+    idle(sess1, { finishReason: 'stop' }); // d 分支：落交接行 + natural 闭合
+    await flushWake();
+    expect(hasOpenCycle(sess1).open).toBe(false); // 前提自证：确实闭合
+    // 锁本体：闭合清除本周期标记——变异「去掉闭合路径的 delete」下仍残留 → 红
+    expect(__idleEdgeStateForTest().reminders).toEqual([]);
+  });
 
+  it('B5：RouterService.stop() 归零停止标记与提醒标记（服务生命周期结束，进程态不跨实例泄漏）', async () => {
+    // B5 核实结论（2026-11-28）：router-service.ts 的 clear 语句在
+    // __resetIdleEdgeStateForTest（模块级测试隔离函数）里，不在任何 stop 里。
+    // 语义区分：stopAll（会话急停）对 stoppedSessions 的正确动作是**打标**
+    // （INV-9：叫起恢复后复核放弃；运行期清除点 = 用户发消息 / 新周期开启，
+    // 各有既有用例锁着）——在 stopAll 里 clear 是行为回归，不做；本条修的是
+    // RouterService.stop()（服务级停止）不清模块级容器：残留的停止标记会让
+    // 重建的新实例把叫起误判「await 期间被停止」、提醒标记残留会让新实例在
+    // 同周期号的提醒判定上失真
+    svc.stopAll(sess1); // 会话急停：打停止标记（INV-9 语义本身）
+    expect(__idleEdgeStateForTest().stopped).toContain(sess1); // 前置自证：急停打了标
+    await submitChain(sess1, 't-b5'); // 新周期（maintainCycleAnchor 的既有清除点会清停止标记）
+    idle(sess1, { finishReason: 'stop' }); // 提醒边沿：记提醒标记
+    await flushWake();
+    expect(__idleEdgeStateForTest().reminders).toHaveLength(1); // 前置自证
+    svc.stop(); // 服务级停止：实例生命周期结束
+    // 锁本体：两容器归零——变异「去掉 stop() 的 clear」下各自红
+    expect(__idleEdgeStateForTest().stopped).toEqual([]);
+    expect(__idleEdgeStateForTest().reminders).toEqual([]);
+  });
 
   it('需裁决链在主 agent 表态前阻止闭合', async () => {
     await settleNeedsInput(sess1, 't-1'); // 例外叫起一次

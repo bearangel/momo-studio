@@ -1033,7 +1033,7 @@ describe('AgentReplyGroup — 修复环第 3 轮（C-1 / R-8 / M-1 / M-2 / M-3�
     expect(getByTestId('reply-group-status').textContent).not.toContain('已结束');
   });
 
-  it('C-1 用例 2：同一组、主 agent 仍在输出 → 流式文案含 2 个子任务在途（周期外门不压流式）', () => {
+  it('C-1 用例 2：同一组、主 agent 仍在输出 → 流式文案含 2 个子任务在途（组在周期内——派发段命中周期链，非周期外形态）', () => {
     const pmRow = seedCycleWithDispatch('active', 'active');
     seedPmStream(pmRow, 'streaming');
     const { getByTestId } = renderGroup([pmRow]);
@@ -1054,6 +1054,10 @@ describe('AgentReplyGroup — 修复环第 3 轮（C-1 / R-8 / M-1 / M-2 / M-3�
     // 无条件落已结束）下末行流状态仍是 streaming，ended 分支的徽章文案恰是
     // STATUS_TEXT.streaming = '处理中'、摘要行「工具 1 次」（无「已调用」
     // 前缀），照样不含「已结束」——只有「已调用工具 N 次」能分辨两分支
+    // 夹具两处抽象在生产里的形态（F52）：streamSessionId=null + 零派发段
+    // = 派发后子流首行尚未落库的反查空窗（组按锚点/派发段反查链时链不在
+    // 场，此刻组内行仍在输出）；或团队会话里非队长成员仍在输出的组——
+    // 队长已开周期，但该组不携带派发段
     const oldRow = makeMsg({ id: 'm-old-l21', streamSessionId: null, body: '', createdAt: 1000 });
     useStreamStore.setState({
       streams: new Map([
@@ -1070,7 +1074,10 @@ describe('AgentReplyGroup — 修复环第 3 轮（C-1 / R-8 / M-1 / M-2 / M-3�
       laneStatusByTask: new Map([['t-c1', makeLane({ taskId: 't-c1', phase: 'active' })]]),
     });
     const { getByTestId } = renderGroup([oldRow]);
-    expect(getByTestId('reply-group-status').textContent).toContain('已调用工具 1 次');
+    // F52：toContain 收成整行精确断言——「已调用工具 1 次」必须以完整的
+    // 「处理中 · 已调用工具 1 次」状态行呈现（ended 分支变异的「处理中
+    // 工具 1 次」（无 · 分隔、无「已调用」）在此同样红）
+    expect(getByTestId('reply-group-status')).toHaveTextContent(/^处理中 · 已调用工具 1 次$/);
   });
 
   it('R-8：一条 standby（用户暂停）、一条在跑 → 等待 1（被暂停的链不算在途）', () => {

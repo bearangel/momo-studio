@@ -158,7 +158,7 @@ describe('交接行（handoff 标记）的分组与顶层口径', () => {
     ]);
   });
 
-  it('交接行是顶层行（沿用 isLaneMilestoneRow 既有口径：前缀命中即顶层——本用例只锁这两个谓词；「渲染时带链入口」还要链在 dispatch store，不在本用例断言面）', () => {
+  it('交接行是顶层行（沿用 isLaneMilestoneRow 既有口径：前缀命中即顶层——本用例只锁这两个谓词；「渲染时带链入口」还要链的 dispatch 簿记行在 task store，不在本用例断言面）', () => {
     for (const prefix of ['【待验收】', '【需裁决】']) {
       const h = handoff('h1', prefix);
       expect(isLaneMilestoneRow(h)).toBe(true);

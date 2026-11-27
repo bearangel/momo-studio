@@ -338,6 +338,11 @@ export function __resetIdleEdgeStateForTest(): void {
   cycleReminderMarks.clear();
 }
 
+/** 测试用：读取停止标记与提醒标记的快照（只读——B5 / L16 的生命周期断言面） */
+export function __idleEdgeStateForTest(): { stopped: string[]; reminders: string[] } {
+  return { stopped: [...stoppedSessions], reminders: [...cycleReminderMarks] };
+}
+
 /** 原子取走该会话的全部待注入条目（清队列 + 清定时器并返回条目） */
 function takePendingCycleInjects(sessionId: string): PendingCycleInject[] {
   const entries = pendingCycleInjects.get(sessionId) ?? [];
@@ -2547,5 +2552,13 @@ export class RouterService {
       clearPendingCycleInject(sessionId);
     }
     disarmAllCycleHardTimers();
+    // B5：服务级停止 = 本实例生命周期结束，进程内会话态归零——停止标记残留
+    // 会让重建的新实例把叫起误判「await 期间被停止」（INV-9 复核只看标记
+    // 存在性）、提醒标记残留会让新实例在同周期号的提醒判定上失真。注意与
+    // stopAll（会话急停）的区分：stopAll 对 stoppedSessions 的动作是**打标**
+    // （INV-9：叫起恢复后复核放弃），运行期清除点是用户发消息 / 新周期开启；
+    // 在 stopAll 里 clear 是行为回归，不做
+    stoppedSessions.clear();
+    cycleReminderMarks.clear();
   }
 }

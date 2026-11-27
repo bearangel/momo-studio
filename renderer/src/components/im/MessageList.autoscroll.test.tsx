@@ -127,6 +127,10 @@ describe('MessageList 流式生成自动贴底（v2.2 修复）', () => {
       expect(
         document.querySelector('[data-testid="reply-group-status"]')?.textContent ?? '',
       ).toContain('处理中');
+      // F53（13-C3b 评审）：「处理中」不是流式分支独有文案——组级状态行之外，
+      // 加对组内行正文的断言（容器文本里有 text_delta 的内容），才算真正
+      // 观察「组内行」而不只是组级状态行
+      expect(document.body.textContent).toContain('内容增长');
     });
   });
 

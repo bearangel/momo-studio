@@ -946,6 +946,10 @@ describe('自主主 agent 整链往返回归锁（spec 2026-11-26 §6.3–§6.8�
     // 叫起回合的上下文重建（§6.7：不带 excludeTrailingOwnerRow——最后的用户轮
     // 正是最新一条回执行）：每条回执作为用户轮恰好出现一次（D18：回执行不带
     // 流 id → 不被流族丢弃；不双送——本回合无注入，回执行是唯一载体）
+    // F54：这里的库状态与真实叫起时**不同**——叫起行与回执行同毫秒落库，
+    // 回执行落进叫起族的时间窗，真实重建会把窗内回执行丢掉；它恰好因此成为
+    // 「窗内回执行被丢」的唯一锁。不要「对齐夹具」把它改成真实叫起的时序，
+    // 否则这层巧合就没了（真实叫起面的断言在下方 L24 的 LLM 输入锁上）
     const ctx = rebuildSessionContext(sessId, { limitTurns: 20, excludeTrailingOwnerRow: false });
     const userMessagesContaining = (needle: string): number =>
       ctx.messages.filter((m) => m.role === 'user' && m.content.includes(needle)).length;
@@ -960,9 +964,24 @@ describe('自主主 agent 整链往返回归锁（spec 2026-11-26 §6.3–§6.8�
     // （按【dispatch 回执自动送达】标记过滤）：变异「叫起回合也带
     // excludeTrailingOwnerRow」下末条回执行从历史消失（清单行仍在，过滤后
     // 不受干扰）、流族过滤（回执行不带流 id 被丢）或双份落行都会偏离恰一次。
-    // pmChatCalls[2] 即叫起回合（[0] 派发轮、[1] 文本轮之后）
-    const wakeInput = pmChatCalls[2];
-    expect(wakeInput).toBeDefined();
+    // F54：按结构识别叫起回合（末条 user 以【子 agent 结果已返回】开头——
+    // wakeCompletedIds 同款解析），不按下标取：夹具轮次演化时下标会静默漂移
+    const wakeRound = [...pmChatCalls]
+      .reverse()
+      .find((round) => {
+        const lastUser = [...round].reverse().find((m) => m.role === 'user');
+        return lastUser !== undefined && lastUser.content.startsWith('【子 agent 结果已返回】');
+      });
+    expect(wakeRound).toBeDefined();
+    const wakeInput = wakeRound!;
+    // F54：带标记的行恰 2 条——堵住「两条回执被并进一条 user 消息仍各计 1」
+    // 的盲点（下方按 needle 计数的断言在并行情况下也各命中 1，只有行数锁
+    // 能分辨「两行」与「一行含两标记」）
+    expect(
+      wakeInput.filter(
+        (m) => m.role === 'user' && m.content.includes('【dispatch 回执自动送达】'),
+      ),
+    ).toHaveLength(2);
     const receiptRowsInWake = (needle: string): number =>
       wakeInput!.filter(
         (m) =>
