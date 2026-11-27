@@ -19,10 +19,14 @@
 //      → 用户消息唤醒回落派发 → 队长重派新链（锚点追加 + 周期语境经
 //      cycle-context 重建）→ 回执攒齐叫起 → wake 回合 accept（跨重启已完链 +
 //      新链）→ natural 闭合 + 汇总卡（中断链如实标 escalated）
-//   ⑤ 队长代问（P1 Task 9 保留面）——request_human(relatedTaskId) 绑链代问用户
-//      （周期 open → 卡带 cycleRef 锚点引用）→ 收工 → 空闲边沿：该链已表态
-//      （登记 source='leader'）→ natural 闭合 → normal 汇总卡该链 verdict
-//      escalated + questionBundleRef；任务行保持 submitted
+//   ⑤ 队长代问全链（P1 Task 9 保留面 + AL-R34/AL-R35）——链呈报裁决
+//      （needs_input 例外叫起）→ wake 回合 request_human(relatedTaskId) 绑链
+//      代问用户（周期 open → 卡带 cycleRef 锚点引用；任务行 waiting_human）→
+//      收工 → 空闲边沿：该链已表态（登记 source='leader'）→ natural 闭合
+//      **不中止代问链**（AL-R35：链继续等用户，卡保持 pending）→ 用户答复
+//      （disposition=answered）→ 答复注入开新回合 → dispatch_followup 下达
+//      （新锚点 #2）→ 子 agent 交付 → 回执叫起 → 验收 → 周期 #2 闭合
+//      （verdict accepted）
 //
 // 原 ③「升级闭合：3 次拦截 → guard 变体卡」随回合结束守卫整体退役（设计 §6.6：
 // 守卫查询路由、拦截计数、升级闭合随之退役）；其仍有效的碎片——问题包 cycleRef
@@ -53,6 +57,14 @@ vi.mock('electron', () => ({
 // extraction 最小 mock，防真实提取链跨模块读写测试库（adjudication-roundtrip 同款）
 vi.mock('../../src/main/memory/extraction', () => ({
   scheduleExtraction: vi.fn(),
+}));
+
+// router-bootstrap 单例打桩：生产 deliverHumanAnswer 的投递落点是
+// getRouterService()（router-bootstrap 模块单例）——测试没有走 bootstrap 装配，
+// 用 vi.hoisted 容器把单例指到测试组装的 RouterService（⑤ 答复续作依赖它）
+const routerHolder = vi.hoisted(() => ({ svc: null as null | { routeUserChat: (input: unknown) => Promise<void> } }));
+vi.mock('../../src/main/agent/router-bootstrap', () => ({
+  getRouterService: () => routerHolder.svc,
 }));
 
 // 必须在 import runtime-entry 之前 mock llm-provider（vi.mock 会被 hoist）
@@ -91,12 +103,14 @@ import {
   type InternalEventMsg,
 } from '../../src/main/agent/internal-event';
 import * as dispatchWaitMod from '../../src/main/agent/dispatch-wait';
-import { __clearLaneForTest } from '../../src/main/agent/session-lane';
+import { __clearLaneForTest, getLaneOf } from '../../src/main/agent/session-lane';
 import {
   listCycleEscalations,
   __resetCycleGuardForTest,
 } from '../../src/main/agent/cycle-guard';
 import { __resetCycleTimersForTest } from '../../src/main/agent/cycle-lifecycle';
+import { handleStreamChunk, __resetEventBufferForTest } from '../../src/main/agent/stream-relay';
+import type { StreamChunk } from '../../src/main/agent/stream-chunk';
 import { reconcileDispatchTasksAtBoot } from '../../src/main/agent/dispatch-task-ledger';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
@@ -108,6 +122,12 @@ import { emitChildIpcMessage } from '../agent/child-ipc-sim';
 
 const { runTaskChatLoop } = runtimeEntryMod;
 import { answerHuman, setHumanAnswerDelivery } from '../../src/main/task/lifecycle-runs';
+import { deliverHumanAnswer } from '../../src/main/task/human-answer-inject';
+import { executeFollowup } from '../../src/main/agent/dispatch-wait';
+
+/** ⑤ 的链 id（运行时赋值——答复轮的 followup 下达引用，taskId 由
+ *  buildDispatchMessage 单点生成、测试侧拿不到字面量） */
+let CHAIN_TASK_ID = '';
 
 
 
@@ -331,11 +351,12 @@ function systemRows(): Array<{ eventType: string; body: string; taskId: string |
     .map((m) => ({ eventType: m.eventType ?? '', body: m.body, taskId: m.taskId ?? null }));
 }
 
-/** 回执行行（context_json 带 receipt 结构化标记的 system 行——D11 断言源） */
-function receiptRows(): Array<{ taskId: string; body: string }> {
+/** 回执行行（context_json 带 receipt 结构化标记的 system 行——D11 断言源；
+ *  保留 contextJson 原文供 round/status 解析） */
+function receiptRows(): Array<{ taskId: string; body: string; contextJson: string | null }> {
   return listMessagesBySession(sessId)
     .filter((m) => m.sender === 'system' && parseReceiptMeta(m.contextJson) !== null)
-    .map((m) => ({ taskId: m.taskId ?? '', body: m.body }));
+    .map((m) => ({ taskId: m.taskId ?? '', body: m.body, contextJson: m.contextJson }));
 }
 
 /** 周期锚点行 body 载荷（无锚点 → null） */
@@ -343,6 +364,30 @@ function anchorPayload(): { cycleNo: number; taskIds: string[]; status: string }
   const row = systemRows().find((r) => r.eventType === 'cycle_anchor');
   return row ? JSON.parse(row.body) : null;
 }
+
+/** 按周期号取锚点行 body 载荷（无该周期 → null）——⑤ 第 4 组的周期 #2 断言源 */
+function anchorPayloadOf(sessionId: string, cycleNo: number): {
+  cycleNo: number;
+  taskIds: string[];
+  status: string;
+} | null {
+  const row = listMessagesBySession(sessionId)
+    .filter((m) => m.sender === 'system' && m.eventType === 'cycle_anchor')
+    .find((m) => {
+      try {
+        return (JSON.parse(m.body) as { cycleNo?: number }).cycleNo === cycleNo;
+      } catch {
+        return false;
+      }
+    });
+  if (!row) return null;
+  try {
+    return JSON.parse(row.body) as { cycleNo: number; taskIds: string[]; status: string };
+  } catch {
+    return null;
+  }
+}
+
 
 /** 锚点行 rowid（问题包 cycleRef / 汇总卡 questionBundleRef 的对账键） */
 function anchorRowId(): number {
@@ -367,16 +412,20 @@ function subInstOf(taskId: string, chainIds: string[]): string {
   return `inst-sub${idx + 1}`;
 }
 
-/** 壳 child 的 kill 调用计数（壳内 kill 是 vi.fn——常驻/销毁断言源） */
-function killCalls(child: ChildProcess): number {
-  return (child.kill as unknown as ReturnType<typeof vi.fn>).mock.calls.length;
-}
-
 /** 真实事件循环让步句柄：模块加载时（任何 useFakeTimers 之前）捕获的函数值。
  * vitest fake timers 会一并 fake setImmediate——测试体内裸写
  * `new Promise(r => setImmediate(r))` 挂在 fake 时钟上，无 clock 推进永不
  * resolve（终审 I-3 实证 probe），必须用 faking 前捕获的真身 */
 const realSetImmediate = setImmediate.bind(globalThis);
+
+/** 真实 setTimeout 真身（fake timers 劫持前捕获——第 4 组冷 spawn 需要真实时钟转动） */
+const realSetTimeout = setTimeout.bind(globalThis);
+
+/** 真实时钟等待（fake timers 期间给真实异步——如 WarmPool 冷 spawn 的真实
+ *  fork——留出完成时间；settleUntil 的 fake 窗口只有 ~85ms 真实时长） */
+function realSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => realSetTimeout(resolve, ms));
+}
 
 /** fake 时钟下的确定性收敛：小步推进直至谓词成立。每步先真实事件循环让步
  * （微任务+macrotask 双冲刷）再推进 fake 时钟——fork 池高负载下真实 hop
@@ -390,7 +439,7 @@ async function settleUntil(pred: () => boolean, what: string, maxMs = 20_000): P
   }
   if (!pred()) {
     // 超时诊断快照（事件面/上行面/队长轮次——失败排查的一手现场）
-    // eslint-disable-next-line no-console
+     
     console.error('settleUntil 超时现场', {
       what,
       internalEvents: internalEvents.map(
@@ -530,6 +579,7 @@ function installLlm(pmRounds: RoundScript[], opts?: { subRounds?: RoundScript[] 
       return {
         chat: vi.fn(),
         chatStream: vi.fn(async function* (msgs: unknown): AsyncGenerator<StreamDelta> {
+           
           // 快照：runChatLoop 跨轮复用并增长同一 messages 数组——按引用存会看到
           // 后续轮追加的 tool 行，断言口径失真
           pmChatCalls.push(
@@ -658,6 +708,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     __resetCycleGuardForTest();
     __resetCycleInjectForTest();
     __resetCycleTimersForTest();
+    __resetEventBufferForTest();
     __setMemoryProviderForTest(stubMemoryProvider);
     vi.useFakeTimers();
 
@@ -672,6 +723,10 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
         handleChildMessage(msg, env.sender);
       } else {
         childUpstream.push(msg as Record<string, unknown>);
+        // 提高保真度（生产同款接线）：子 agent / 队长流式 chunk 经 stream-relay
+        // 落库（子 agent 流行、回执链行语义的「链首子行」都在这里产生）——
+        // dispatch_followup 校验 c 与链历史重建依赖这些行真实在库
+        handleStreamChunk(msg as StreamChunk);
         for (const h of [...childMessageHandlers]) h(msg);
       }
       if (callback) callback(null);
@@ -710,6 +765,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     __resetCycleGuardForTest();
     __resetCycleInjectForTest();
     __resetCycleTimersForTest();
+    __resetEventBufferForTest();
     closeDb();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
     delete process.env.AP_USER_DATA_DIR;
@@ -967,7 +1023,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
   //   - 硬超时收口登记 → 单测 cycle-idle-edge「硬超时收尾（设计 D17）」组
 
 
-  it('⑤ 队长代问全链（AL-R34 前提 + AL-R35 放行）：needs_input 例外叫起 → wake 回合 request_human → natural 闭合不中止代问链 → 用户答复 → followup 续作', async () => {
+  it('⑤ 队长代问全链（AL-R34 前提 + AL-R35 放行）：needs_input 例外叫起 → wake 回合代问（任务行 waiting_human）→ natural 闭合不中止代问链（卡保持 pending）→ 用户答复 answered → 答复回合 dispatch_followup（新锚点 #2）→ 交付回执叫起 → 验收 → 周期 #2 闭合', async () => {
     // AL-R34（设计 §6.10 修订注）：代问只对「请求裁决」的链成立——已提交待验收
     // 的链不走代问（验收权在主 agent）。AL-R35（设计 §6.6）：已代问的链不随
     // 周期闭合中止——链继续等用户、问题包保持 pending；用户答复经注入分流回到
@@ -1020,7 +1076,58 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
             ? textRound('已代问用户（代问工具成功），等答复期间先收工')
             : textRound('（代问工具失败——异常路径兜底终文）');
         },
-        textRound('已代问用户，等答复期间先收工'),
+        // 答复回合（第 4 组）：答复经 deliverHumanAnswer 注入分流开新回合——
+        // 上下文末条 user 即【人工答复】行。此处断言「答复作为一轮 user 输入
+        // 到达」，并直调真实 executeFollowup 下达（§6.10 代问教学；校验/追问行
+        // 落库/派发全真实——orchestration-e2e 同款直调先例；runChatLoop 工具
+        // 循环路径的 followup 在本仓库无独立锁，维持现状）
+        (msgs) => {
+          const answerMsg = [...msgs]
+            .reverse()
+            .find((m) => m.role === 'user' && m.content.includes('【人工答复】'));
+          expect(answerMsg).toBeDefined();
+          expect(answerMsg!.content).toContain('选方案B');
+          if (!CHAIN_TASK_ID) return textRound('（链 id 未就绪——兜底终文）');
+          executeFollowup(
+            CHAIN_TASK_ID,
+            '用户已答复：选方案B',
+            makeConfig(),
+            sessId,
+            'ss-pm-fu-pm',
+            'ss-pm-fu-sub',
+          ).then(
+            (ack) => {
+               
+            },
+            (err: unknown) => {
+               
+            },
+          );
+          return textRound('已把用户的决定下达给子 agent，等它返回');
+        },
+        // 验收回合（交付回执的攒齐叫起 / 收尾提醒变体）：从触发语解析可验收链
+        // （第 2 轮 completed——两段式第二段，验收归队长）
+        (msgs) => {
+          const last = [...msgs].reverse().find((m) => m.role === 'user')?.content ?? '';
+          const ids = [
+            ...new Set([
+              ...[...last.matchAll(/^- (\S+)（已完成）：/gm)].map((x) => x[1]!),
+              ...[...last.matchAll(/^- (\S+)：待验收$/gm)].map((x) => x[1]!),
+            ]),
+          ];
+          if (ids.length === 0) return textRound('（无可验收链——兜底终文）');
+          return [
+            ...ids.map(
+              (taskId, i) =>
+                ({
+                  type: 'tool_use',
+                  toolCall: { id: `c-acc-g4-${i}`, name: 'accept_task', arguments: { taskId } },
+                }) as StreamDelta,
+            ),
+            { type: 'done', finishReason: 'tool_use' } as StreamDelta,
+          ];
+        },
+        textRound('续作已验收，周期收尾'),
       ],
       {
         // 子 agent 剧本：回合内真实执行 request_adjudication（signalAdjudication
@@ -1054,6 +1161,9 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     const rigs = mkCycleRigs();
     svc = rigs.svc;
     setBridgeRouter(svc);
+    // 生产 deliverHumanAnswer 的投递落点 = router-bootstrap 单例——指向测试 svc
+    // （答复经 getRouterService().routeUserChat 注入分流回到队长）
+    routerHolder.svc = svc as unknown as { routeUserChat: (input: unknown) => Promise<void> };
     await svc.routeUserChat({
       sessionId: sessId,
       assignmentId: 'inst-pm',
@@ -1063,6 +1173,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
 
     await settleUntil(() => dispatchContents().length >= 1, 'dispatch 事件发出');
     const chainId = dispatchContents()[0]!.task_id as string;
+    CHAIN_TASK_ID = chainId;
     await settleUntil(
       () => dispatchRegistry.get(chainId)?.outcome === 'needs_input',
       '链 needs_input 落定',
@@ -1094,13 +1205,17 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
 
     // ── 第 1 组（代问成功、尚未收工）：任务行 waiting_human；恰一张 pending
     //    question 卡 + cycleRef（AL-R35 缺陷的前半段现场）──
-    const questionRow = getDb()
+    const questionRows = getDb()
       .prepare(
-        `SELECT id, status, payload_json FROM human_requests
-         WHERE session_id = ? AND task_id = ? AND kind = 'question'`,
+        `SELECT id, status, task_id, payload_json FROM human_requests
+         WHERE session_id = ? AND kind = 'question'`,
       )
-      .get(sessId, chainId) as { id: string; status: string; payload_json: string | null };
-    expect(questionRow.status).toBe('pending');
+      .all(sessId) as Array<{ id: string; status: string; task_id: string | null; payload_json: string | null }>;
+    // 会话级恰一张 question 卡、pending、绑该链（M9 孤儿卡变异的回归锁）
+    expect(questionRows).toHaveLength(1);
+    expect(questionRows[0]!.status).toBe('pending');
+    expect(questionRows[0]!.task_id).toBe(chainId);
+    const questionRow = questionRows[0]!;
     expect(JSON.parse(questionRow.payload_json ?? '{}')).toMatchObject({
       cycleRef: { cycleNo: 1, anchorRowId: anchorRowId() },
     });
@@ -1134,13 +1249,64 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     // ── 第 3 组（用户答复）：answerHuman disposition=answered（AL-R35 修复前
     //    是 stale——问题卡已被顶替的病理面）；卡变 answered；任务行按
     //    resumeFromWaiting 恢复 in_progress ──
+    // ── 第 4 组（AL-R35 下游全链，正式用例）：生产 deliverHumanAnswer 接线 →
+    //    答复作为一轮 user 输入注入新回合 → 队长 dispatch_followup 下达 →
+    //    新锚点 #2 含该链 → 子 agent 交付回执叫起 → 验收 → 周期 #2 闭合 ──
+    setHumanAnswerDelivery(deliverHumanAnswer);
+    // 等 wake 回合收尾清车道（getLaneOf 清空 = 流已收尾）——否则答复注入走
+    // steer 打进正在收尾的流里丢失（与回合收尾竞速）
+    await settleUntil(() => getLaneOf(sessId, 'inst-pm') === null, 'wake 回合收尾清车道');
     const answer = await answerHuman(questionRow.id, { decision: 'approve', text: '选方案B' }, '@o');
+     
     expect(answer).toEqual({ disposition: 'answered' });
     const cardAnswered = getDb()
       .prepare('SELECT status FROM human_requests WHERE id = ?')
       .get(questionRow.id) as { status: string };
     expect(cardAnswered.status).toBe('answered');
     await settleUntil(() => getTask(chainId)!.status === 'in_progress', '任务行恢复执行');
+    // 答复回合开启（第 3 条 task-config）；followup 派出（第 2 条 dispatch，
+    // followup_round 标记）。冷 spawn 需真实时钟——先真实让步 400ms
+    await realSleep(400);
+    await settleUntil(
+      () => rigs.pmRigs.flatMap((r) => sentTaskConfigs(r.sent)).length >= 3,
+      '答复注入开新回合',
+    );
+     
+    await realSleep(400);
+    await settleUntil(() => dispatchContents().length >= 2, 'followup 派出');
+    const followupEvt = dispatchContents()[1]!;
+    expect(followupEvt.task_id).toBe(chainId);
+    expect(followupEvt.followup_round).toBe(true);
+    // 新锚点 #2 含该链；周期 #1 与 #2 均 closed（cycle 1 闭合不中止代问链的续作语境）
+    await settleUntil(() => anchorPayloadOf(sessId, 2) !== null, '新锚点 #2 落库');
+    expect(anchorPayloadOf(sessId, 2)).toMatchObject({ cycleNo: 2, taskIds: [chainId] });
+    expect(anchorPayloadOf(sessId, 1)?.status).toBe('closed');
+    // 子 agent 交付 → 第 2 轮 completed 回执行落行（round 1 needs_input + round 2 completed）
+    await realSleep(400);
+    await settleUntil(
+      () => receiptRows().filter((r) => r.taskId === chainId).length >= 2,
+      '第 2 轮交付回执落行',
+    );
+    const metas = receiptRows()
+      .filter((r) => r.taskId === chainId)
+      .map((r) => parseReceiptMeta(r.contextJson));
+    expect(metas.map((m) => `${m!.round}:${m!.status}`)).toEqual(['1:needs_input', '2:completed']);
+    // 第 2 轮完成 → 攒齐归零叫起一次：第 4 条 task-config 正文以【子 agent 结果已返回】开头
+    await realSleep(400);
+    await settleUntil(
+      () => rigs.pmRigs.flatMap((r) => sentTaskConfigs(r.sent)).length >= 4,
+      '交付回执叫起第 4 回合',
+    );
+    const cfg4 = rigs.pmRigs.flatMap((r) => sentTaskConfigs(r.sent))[3] as { body?: string };
+    expect(String(cfg4?.body).startsWith('【子 agent 结果已返回】')).toBe(true);
+    // 验收回合 accept → 周期 #2 natural 闭合 → 汇总卡 #2 verdict accepted
+    await settleUntil(() => anchorPayloadOf(sessId, 2)?.status === 'closed', '周期 #2 natural 闭合');
+    expect(getTask(chainId)!.status).toBe('completed');
+    const summary2 = JSON.parse(
+      systemRows().filter((r) => r.eventType === 'cycle_summary').at(-1)!.body,
+    ) as { cycleNo: number; verdicts: Array<{ taskId: string; outcome: string }> };
+    expect(summary2.cycleNo).toBe(2);
+    expect(summary2.verdicts).toEqual([expect.objectContaining({ taskId: chainId, outcome: 'accepted' })]);
 
     // ── 第 4 组（加分项）撤下，现象记入报告「需要裁定」：答复注入的新回合
     //    在本夹具下不启动 LLM 轮（task-config 已到壳、无 start chunk、无
