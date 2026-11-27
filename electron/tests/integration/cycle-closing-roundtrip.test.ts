@@ -1191,10 +1191,11 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
         textRound('续作已验收，周期收尾'),
       ],
       {
-        // 子 agent 剧本：回合内真实执行 request_adjudication（signalAdjudication
-        // 由 runTaskChatLoop 按 dispatchContext 注入）→ 回合以 needs_input +
-        // 裁决载荷收尾（runtime-entry §5.2 换装真实执行）；后续两段按剧本下标
-        // 顺序消费——followup 追问轮回复、再交付轮（第 2 轮 completed）
+        // 子 agent 剧本（按剧本下标顺序消费）：下标 0 的回合内真实执行
+        // request_adjudication（signalAdjudication 由 runTaskChatLoop 按
+        // dispatchContext 注入）；下标 1 是该首回合的工具结果轮——终文收尾
+        // （needs_input 载荷已随回合落定）；下标 2 才是 followup 追问轮，
+        // 一次调用直接交付（第 2 轮 completed）
         subRounds: [
           [
             {
