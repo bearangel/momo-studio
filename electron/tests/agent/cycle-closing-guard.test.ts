@@ -49,6 +49,7 @@ import {
   __resetCycleGuardForTest,
 } from '../../src/main/agent/cycle-guard';
 import { insertHumanRequest, tryAnswer } from '../../src/main/storage/tasks/human-requests-repo';
+import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import { hasOpenCycle } from '../../src/main/agent/cycle-state';
 import { __resetCycleStateForTest } from '../../src/main/agent/dispatch-wait';
 import { __resetCycleTimersForTest } from '../../src/main/agent/cycle-lifecycle';
@@ -197,18 +198,24 @@ function anchorRowId(): number {
 }
 
 /** 种一条队长代问的 human_requests 行（周期号 / kind / payload 按用例变化；
- *  已答复路径不在此翻状态——用真实 tryAnswer 原子门闩，见对应用例） */
+ *  已答复路径不在此翻状态——用真实 tryAnswer 原子门闩，见对应用例）。
+ *  卡按生产形态（AL-R36）绑该链的活动 run——task-tools 的 request_human 落卡
+ *  时，被问链是本会话活动任务即绑 activeRun.id（executionSessionId 对上本会话）；
+ *  链被中止时该卡先命中 cancelActiveRun 的按 run 顶替（superseded）。无活动
+ *  run（判定面用例的仅注册链）则不绑，与生产 boundRunId=null 分支同形。 */
 function seedLeaderQuestion(overrides: {
   cycleNo?: number;
   kind?: 'question' | 'manual_action' | 'tool_gate';
   payloadJson?: string | null;
 } = {}): { id: string } {
+  const activeRun = getActiveRun('T-leader-q');
   return insertHumanRequest({
     sessionId: sessChatId,
     kind: overrides.kind ?? 'question',
     title: '验收口径',
     prompt: '按原口径验收吗？',
     taskId: 'T-leader-q',
+    ...(activeRun ? { runId: activeRun.id } : {}),
     payloadJson:
       overrides.payloadJson !== undefined
         ? overrides.payloadJson
@@ -415,14 +422,15 @@ describe('endCycle 中止步骤：已代问的链按 AL-R35 放行', () => {
     expect(
       getDb().prepare('SELECT status FROM tasks WHERE id = ?').get('T-leader-q'),
     ).toMatchObject({ status: 'cancelled' });
-    // 代问卡结局（实测行为）：markTaskCancelled 的 cancelPendingByTask 把该任务
-    // 全部 pending 翻 cancelled（「任务取消即全部请求失效」；superseded 只翻
-    // 带 run_id 的活动 run 请求，代问卡无 run_id 不走那条）
+    // 代问卡结局（AL-R36 按生产形态）：生产代问的卡绑了链的活动 run（task-tools
+    // 的 request_human 落卡——被问链是本会话活动任务即绑 runId），链被中止时
+    // cancelActiveRun 的 supersedePendingByRun 先命中按 run 顶替 → superseded；
+    // markTaskCancelled 的 cancelPendingByTask 只兜底未绑 run 的卡
     expect(
       getDb()
         .prepare(`SELECT status FROM human_requests WHERE task_id = ? AND kind = 'question'`)
         .get('T-leader-q'),
-    ).toMatchObject({ status: 'cancelled' });
+    ).toMatchObject({ status: 'superseded' });
   });
 
   it('(d) timeout 闭合：代问过的链照旧被中止（到点仍中止在途链）', async () => {
@@ -434,7 +442,8 @@ describe('endCycle 中止步骤：已代问的链按 AL-R35 放行', () => {
     const out = svc.endCycle(sessChatId, 'timeout', 'inst-pm');
     expect(out.abortedChains).toEqual(['T-leader-q']);
     expect(dispatchRegistry.get('T-leader-q')?.status).toBe('cancelled');
-    // 结局与 (c) 对称：任务行 cancelled + 代问卡 cancelled
+    // 结局与 (c) 对称：任务行 cancelled + 代问卡 superseded（卡绑链的活动 run，
+    // 中止时先命中按 run 顶替——同 (c) 的生产形态依据）
     expect(
       getDb().prepare('SELECT status FROM tasks WHERE id = ?').get('T-leader-q'),
     ).toMatchObject({ status: 'cancelled' });
@@ -442,7 +451,7 @@ describe('endCycle 中止步骤：已代问的链按 AL-R35 放行', () => {
       getDb()
         .prepare(`SELECT status FROM human_requests WHERE task_id = ? AND kind = 'question'`)
         .get('T-leader-q'),
-    ).toMatchObject({ status: 'cancelled' });
+    ).toMatchObject({ status: 'superseded' });
     // timeout 的未决登记兜底仍在（b0——硬超时无人在场）
     expect(listCycleEscalations(sessChatId, 1).find((e) => e.taskId === 'T-leader-q')).toBeDefined();
   });
