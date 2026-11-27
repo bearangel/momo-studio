@@ -110,7 +110,6 @@ import * as dispatchWaitMod from '../../src/main/agent/dispatch-wait';
 import { __clearLaneForTest, getLaneOf } from '../../src/main/agent/session-lane';
 import {
   listCycleEscalations,
-  listUndecidedCycleChains,
   __resetCycleGuardForTest,
 } from '../../src/main/agent/cycle-guard';
 import { __resetCycleTimersForTest } from '../../src/main/agent/cycle-lifecycle';
@@ -1656,9 +1655,12 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     // seedLeaderQuestion 手工种卡，未覆盖 task-tools 的自动绑定与 cycleRef
     // 写入这半边。本条走真实装配：真实 routeDispatch 落锚点（真实 runner +
     // 壳侧子回合）→ 真实 requestHumanFromAgent（自动绑定 + cycleRef）→
-    // 真实 listUndecidedCycleChains 判已表态。
-    // 变异（cycle-guard 判定 1.5 删除）下链 waiting_human 未登记问题包 →
-    // 未决非空，toEqual([]) 红。
+    // 行为面断言：判定 1.5 让该链判已表态 → 空闲边沿闭合直接放行——全程
+    // 恰一次攒齐叫起（无收尾提醒叫起）、零交接行、汇总卡 verdicts 带队长
+    // 代问 note。
+    // 修复环 1（13-C3a）：卡取证一律读库——insertHumanRequest 返回的是创建
+    // 时内存快照（status 写死 'pending'），对库内后续变化失明；判定面
+    // toEqual([]) 也不判别（断言时周期已闭合、登记面有条目，第 1 步短路）。
     installLlm([]); // 无脚本——队长/子回合走耗尽兜底（子回合「回执:<正文>」单轮即收）
     const rigs = mkCycleRigs();
     svc = rigs.svc;
@@ -1693,9 +1695,13 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       title: '验收口径',
       prompt: '按原口径验收吗？',
     });
-    expect(card.taskId).toBe('T-l23');
-    expect(card.status).toBe('pending');
-    expect(JSON.parse(card.payloadJson ?? '{}')).toMatchObject({
+    // 卡身份三键读库（修复环 1）：创建时快照不做数——库里的行才是权威
+    const cardInDb = (): { status: string; task_id: string | null; payload_json: string | null } =>
+      getDb()
+        .prepare('SELECT status, task_id, payload_json FROM human_requests WHERE id = ?')
+        .get(card.id) as { status: string; task_id: string | null; payload_json: string | null };
+    expect(cardInDb().task_id).toBe('T-l23');
+    expect(JSON.parse(cardInDb().payload_json ?? '{}')).toMatchObject({
       cycleRef: { cycleNo: 1, anchorRowId: anchorRowId() },
     });
     // 有活动 run → requestHuman 内部 enterWaitingHuman（任务行等人）；子回合
@@ -1705,14 +1711,28 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       '任务行 waiting_human（requestHuman 挂等人体）',
     );
     await settleUntil(() => receiptRows().some((r) => r.taskId === 'T-l23'), '回执行落库（链真实 settle）');
-    // 判定序 1.5：绑链待答复 question + 周期号一致 → 判已表态并就地登记
-    // （source=leader）——空闲边沿闭合判定据此放行该链
-    expect(listUndecidedCycleChains(sessId, 1)).toEqual([]);
-    expect(listCycleEscalations(sessId, 1)).toMatchObject([
-      { taskId: 'T-l23', source: 'leader', note: '队长已代问用户，等待答复' },
+    // 行为面（修复环 1）：判定 1.5 的直接后果——空闲边沿闭合判定看到「绑链
+    // 待答复 question + 周期号一致」就地登记并判已表态 → b 步（无未决）
+    // natural 闭合放行，不走 c/d 步（提醒叫起 / 交接行）。变异（判定 1.5
+    // 删除）下链 waiting_human 未登记问题包 → 未决非空 → 提醒叫起（第 2 条
+    // task-config）→ 落交接行 → 汇总卡 note 变兜底文案——三条断言全红。
+    await settleUntil(() => anchorPayload()?.status === 'closed', 'natural 闭合（代问链已表态）');
+    const pmTaskConfigs = rigs.pmRigs.flatMap((r) => sentTaskConfigs(r.sent));
+    expect(pmTaskConfigs).toHaveLength(1);
+    expect(String((pmTaskConfigs[0] as { body?: string }).body ?? '')).toMatch(
+      /^【子 agent 结果已返回】/,
+    );
+    expect(
+      systemRows().filter((r) => r.taskId === 'T-l23' && r.body.includes('【需裁决】')),
+    ).toHaveLength(0);
+    const summaryL23 = JSON.parse(
+      systemRows().find((r) => r.eventType === 'cycle_summary')!.body,
+    ) as { verdicts: Array<{ taskId: string; outcome: string; note: string }> };
+    expect(summaryL23.verdicts).toEqual([
+      { taskId: 'T-l23', outcome: 'escalated', note: '队长已代问用户，等待答复' },
     ]);
-    // 卡保持 pending（AL-R35：已代问的链不随兜底回合触发的闭合判定中止——
-    // 若周期已闭合且链被中止，此断言红）
-    expect(card.status).toBe('pending');
+    // 卡保持 pending（读库——AL-R35：已代问的链不随闭合中止；变异「闭合时
+    // 取消周期内任务的未决卡」下库内变 cancelled，此断言红）
+    expect(cardInDb().status).toBe('pending');
   });
 });

@@ -518,7 +518,8 @@ describe('强制收尾不闭合（设计 D16）', () => {
     // L15（改前 → 改后，收紧）：旧断言 `expect(wakeCallsFor(sess2)).toHaveLength(0)`
     // 读的是主 agent runner 的 executeTask 按 sess2 过滤的结果——无门变异下提醒
     // 落在**子 agent 的 runner**（wake 以 (sess1, 'inst-sub') 派给 sub.executeTask），
-    // 旧断言恒真、整条用例不红。改为直接断言子 agent runner 的 executeTask 零
+    // 旧断言恒真、是全用例唯一的空转半边（紧随其后的「周期仍开 / 零交接行」
+    // 断言在门变异下本就会红）。改为直接断言子 agent runner 的 executeTask 零
     // wake 调用（其 dispatch 轮次的 turnKind 不是 wake——过滤后恒空，变异下 ≥1）
     const subWakes = sub.executeTask.mock.calls
       .map((c) => c[0] as TaskConfig)

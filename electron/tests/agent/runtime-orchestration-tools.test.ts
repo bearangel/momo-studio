@@ -59,6 +59,7 @@ import {
   executeFollowup,
   dispatchAckText,
   followupAckText,
+  WAIT_CHAINS_LIMIT,
 } from '../../src/main/agent/dispatch-wait';
 import { getOrchestrationToolDefs } from '../../src/main/agent/builtin-tools';
 import { buildToolRegistry } from '../../src/main/agent/tools';
@@ -322,6 +323,11 @@ describe('getOrchestrationToolDefs 工具面（设计 2026-11-24 §6.1）', () =
     };
     expect(waitSchema.properties.taskIds?.description).toBe(
       '要等待的任务链 taskId 列表（取自被中断等待回填的 pendingChains，或叫起正文里「仍在执行」列出的链，最多 8 条）',
+    );
+    // 修复环 1：文案里的上限绑到实现来源（WAIT_CHAINS_LIMIT）——上限常量
+    // 改动而文案不同步时，逐字锁照绿、本条红（「最多 8 条」漂成「最多 10 条」）
+    expect(waitSchema.properties.taskIds?.description).toContain(
+      `最多 ${WAIT_CHAINS_LIMIT} 条`,
     );
   });
 

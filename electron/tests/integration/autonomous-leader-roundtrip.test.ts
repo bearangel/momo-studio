@@ -819,8 +819,10 @@ describe('自主主 agent 整链往返回归锁（spec 2026-11-26 §6.3–§6.8�
     // 回执到达时主 agent 仍在回合里：wait_chains 已注册等待（回合活跃的确定性证据）
     await settleUntil(() => dispatchWaitMod.__pendingWaitCountForTest() >= 1, 'wait_chains 等待注册');
 
-    // L25：reply 前推进时钟——回执行与其前行的落库时刻分开，顶层行序不再
-    // 依赖 created_at 并列时的隐式返回序
+    // L25：reply 前推进时钟——回执行与其前行的落库时刻分开。注意这不足以
+    // 把回执行与承接行拉开（注入 roll 前后两行仍可同一毫秒）：行种类序列
+    // 断言仍按 created_at 读序，真正咬合「回执行在承接行之前」的是下方
+    // 新增的 rowid 断言
     await vi.advanceTimersByTimeAsync(10);
     reply(chainId, 'completed', '结果甲');
     // 忙 → 注入当前回合（§6.4 出队第 2 步）；steer 载荷带 receipt 标记 + forceRoll

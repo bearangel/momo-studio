@@ -889,15 +889,19 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     expect(round2).toContainEqual({ role: 'user', content: '[子 agent 已返回] 止损结果' });
   });
 
-  it('追扣后余量仍为正的变体：预算 12 = 预扣 2 + 1 工具 + 追扣 3+4 → 余 2 → 正常收尾 stop', async () => {
+  it('追扣后余量仍为正的变体：预算 12 = 预扣 2 + 1 工具 + 追扣 3+4 → 余 2 → 第 3 轮恰耗完', async () => {
     // L34（Task 13）：I-1 的「=」锁只咬「少扣」方向——追扣 ×2（多扣）在全量
     // 下零红（runtime-entry 写明「预算也只记 drain 一处」，若将来到达点与 drain
-    // 各扣一次没有任何用例会红）。本变体把追扣后的余量钉死在 2：正确行为下
-    // 余量 > 0 → 第 3 轮请求带 tools、模型正常收尾（stop）；追扣 ×2（余
-    // 9-14=-5）或多扣任一形态即透支成负 → 第 3 轮不带 tools、终文
-    // budget_exhausted，stop 断言红。「少扣」方向由 I-1 专锁。
-    // 注入时序与 I-1 同款（受控门——round-2 流开始前停靠，派发已完成、
-    // 真实链 id 在位）。
+    // 各扣一次没有任何用例会红）。
+    // 修复环 1 收紧为「=」锁：第 3 轮调 2 个工具，把追扣后的余量恰好耗到 0——
+    // 正确行为下两工具都执行、两个工具结果都进入第 4 轮请求（budget 归 0 后
+    // 第 4 轮不带 tools，机械收尾 budget_exhausted）。变异「第一笔追扣多扣 1」
+    // （余 9-8=1）：第 3 轮第 2 个工具执行前的预算检查（:2083）直接终止回合
+    // ——不发第 4 轮请求，第 4 轮长度断言与两工具结果断言红；追扣 ×2（余
+    // 9-14=-5）第 3 轮第 1 个工具前即终止，同样红。「少扣 / 丢追扣」（余量
+    // >0）方向由 I-1 专锁（少扣时第 4 轮带 tools → 模型正常收尾 stop，
+    // finishReason 断言红）。注入时序与 I-1 同款（受控门——round-2 流开始前
+    // 停靠，派发已完成、真实链 id 在位）。
     let releaseRound2!: () => void;
     const round2Gate = new Promise<void>((r) => {
       releaseRound2 = r;
@@ -911,7 +915,14 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
         ],
       },
       { deltas: [toolUse('cT1', 'read_file', { path: 'a.txt' }), done('tool_use')], gate: round2Gate },
-      { deltas: [text('余量充足，正常收尾'), done('stop')] },
+      {
+        deltas: [
+          toolUse('cT3a', 'read_file', { path: 'b.txt' }),
+          toolUse('cT3b', 'read_file', { path: 'c.txt' }),
+          done('tool_use'),
+        ],
+      },
+      { deltas: [text('预算恰好用完，收尾'), done('stop')] },
     ]);
     const loopPromise = runLoop('ss-rc-16', { maxToolCalls: 12 });
     // round-1 派发完成：真实链 id 已知（buildDispatchMessage 单点生成）
@@ -922,9 +933,17 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     emitReceiptSteer('ss-rc-16', ids[1]!, 'completed', '链二结果', { toolCallsUsed: 4 });
     releaseRound2();
     await loopPromise;
-    // 追扣 7 后余 2（>0）→ 第 3 轮请求带 tools、正常收尾；追扣 ×2 变异下
-    // budgetRemaining 透支成负 → budget_exhausted，此断言红
-    expect(endChunks().at(-1)!.finishReason).toBe('stop');
+    // ＝锁：第 4 轮请求存在，且 round-3 两个工具的结果都在其中（两工具都
+    // 真实执行、预算逐工具扣减 2→0）；第一笔追扣多扣 1 / 追扣 ×2 的变异下
+    // 回合在第 3 轮工具执行前终止、第 4 轮请求不存在，长度断言先红
+    expect(chatStreamMessages()).toHaveLength(4);
+    const round4 = chatStreamMessages()[3]!;
+    expect(round4).toContainEqual(expect.objectContaining({ role: 'tool', toolCallId: 'cT3a' }));
+    expect(round4).toContainEqual(expect.objectContaining({ role: 'tool', toolCallId: 'cT3b' }));
+    // 预算恰耗尽后的机械收尾（budgetRemaining=0 → 第 4 轮不带 tools →
+    // budget_exhausted）：任一追扣丢失或算术缩水则余量 >0 → 第 4 轮带 tools
+    // → 模型正常收尾 stop，此断言红（「少扣」方向的兜底分辨力）
+    expect(endChunks().at(-1)!.finishReason).toBe('budget_exhausted');
   });
 
   it('I-4b 接线锁：注入清除本地在途——派出 → 注入 → 同链追问成功（不再被「上一轮仍在进行中」拒绝）', async () => {
