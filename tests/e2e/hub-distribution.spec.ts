@@ -228,9 +228,9 @@ const hub = {
   conns: new Map<string, WsLike>(),
   allSockets: new Set<WsLike>(),
   /** mock LLM：SSE 剧本（消费即清；hold=T3 worker 保持 running 无终态——单 chunk
-   *  后 SSE 挂起不收尾；dead-think=D3 死流；leader-dispatch-member=场景 16 派发
-   *  工具调用；member-done=场景 16 成员延迟完成；wake-final=场景 16 叫起续写） */
-  llmScript: [] as Array<'deny-write' | 'final-text' | 'hold' | 'leader-dispatch-member' | 'dead-think' | 'member-done' | 'wake-final'>,
+   *  后 SSE 挂起不收尾；leader-dispatch-member=场景 16 派发工具调用；
+   *  member-done=场景 16 成员延迟完成；wake-final=场景 16 叫起续写） */
+  llmScript: [] as Array<'deny-write' | 'final-text' | 'hold' | 'leader-dispatch-member' | 'member-done' | 'wake-final'>,
   /** M4.0 T3：委派账本（taskId → 路由元数据——task.delegate 记账，answer/progress 定向用） */
   delegations: new Map<string, { leaderNodeId: string; workerNodeId: string; workspaceName: string }>(),
   /** task.answer 收包记录（leader 决策对账断言面） */
@@ -697,14 +697,6 @@ async function startMockHub(): Promise<void> {
         setTimeout(() => res.end(), 300_000);
         return;
       }
-      if (step === 'dead-think') {
-        // D3（验收报告 2026-10-31 T14/T15）：死流剧本——一条 thinking delta 后
-        // 挂起不收尾（无 FIN/RST 的 socket 黑洞语义，300s 安全阀同 hold）
-        res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
-        res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: '开始深度思考大任务……' } }] })}\n\n`);
-        setTimeout(() => res.end(), 300_000);
-        return;
-      }
       if (step === 'member-done') {
         // 场景 16（派发不等待改写）：成员延迟完成——给「外框等待态」留出可断言
         // 的时间窗（队长收工在先、成员返回在后，≥5s）
@@ -727,14 +719,31 @@ async function startMockHub(): Promise<void> {
         return;
       }
       if (step === 'leader-dispatch-member') {
-        // D3 场景 16：leader 回合派发（工具名用 wire 形态 dispatch_<slug>——
-        // provider 层 codec 消毒后回映内部 dispatch:<slug>）
+        // 场景 16：队长回合派发。工具名的来源（llm-provider.ts ToolNameCodec）：
+        // 内部动态工具名 `dispatch:<slug>` 出站经 `name.replace(/[^a-zA-Z0-9_-]/g,
+        // '_')` 消毒——只有冒号被替换为下划线，slug 里的连字符是合法字符原样保留。
+        // 故 slug `e2e-flow-member`（见下方 fixture 的 createCustom）的 wire 工具名
+        // 是 `dispatch_e2e_flow_member`。若 fixture 改 slug，此处必须同步改——
+        // 下方的 tools 前置断言会在名字对不上时当场报错（未知名经 decode 原样
+        // 透传 → 未知工具不派发 → 场景静默走不下去，此前版本正是栽在这里）。
+        const wireToolName = 'dispatch_e2e_flow_member';
         const args = JSON.stringify({ task: '写一个大文件' });
         const chunks = [
-          { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_e2e_d3_dispatch', function: { name: 'dispatch_e2e-stop-member', arguments: '' } }] } }] },
+          { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_e2e_d3_dispatch', function: { name: wireToolName, arguments: '' } }] } }] },
           { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: args } }] } }] },
           { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
         ];
+        // 前置检查：队长本轮请求的 tools 面里必须确有这个名字（请求已先经上方
+        // hub.llmRequests 记录）——fixture slug 与剧本漂移时当场报错而非静默不派发
+        const leaderReq = hub.llmRequests.at(-1);
+        if (!leaderReq || !leaderReq.tools.includes(wireToolName)) {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            error: 'e2e 剧本前置断言失败：本轮请求 tools 面无 ' + wireToolName +
+              '（fixture slug 与剧本漂移？实际 tools=' + JSON.stringify(leaderReq?.tools ?? []) + '）',
+          }));
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
         for (const c of chunks) res.write(`data: ${JSON.stringify(c)}\n\n`);
         res.write('data: [DONE]\n\n');
@@ -2257,12 +2266,14 @@ test.describe.serial('hub 分发链 / readonly 即时拒 / 版本链（M2.3 Task
 
     // ── 拍 4（队长被叫起续写，§6.7）：回执叫起队长的续写回合（第 3 次流式请求），
     //    续写文本（区分标记）落在同一回复组外框之内（INV-7：外框只在用户消息处
-    //    断开——叫起回合不再另起一个气泡）
+    //    断开——叫起回合不再另起一个气泡）。用下限断言：续写回合（r3）只出文本
+    //    不验收，收工即触发 D22 收尾提醒（r4 紧随其后），r3→r4 是亚秒级窗口，
+    //    轮询可能从 2 直接跳过 3——精确相等会漏拍
     await expect
       .poll(() => hub.llmRequests.slice(d3Base).filter((r) => r.stream && r.system.includes(D3_LEADER)).length, {
         timeout: 60_000, intervals: [1000], message: '回执应叫起队长的续写回合（第 3 次流式请求）',
       })
-      .toBe(3);
+      .toBeGreaterThanOrEqual(3);
     await expect(groupBox.getByText('已收到子 agent 结果，汇总完成。').first()).toBeVisible({ timeout: 60_000 });
   });
 });
