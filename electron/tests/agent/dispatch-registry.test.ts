@@ -16,12 +16,20 @@
 //   8. 级联原语（P0-B1）：cancelBySession 会话级联取消（回合级 cancelByPmStream
 //      已随 P4 清场退役——生产零消费）/
 //      listInFlight 在途视图（可选 session 过滤）/ findBySubStream 链级反查
-import { describe, it, expect } from 'vitest';
+//   9. 出口监听（并发上限 spec 2026-11-28 §5.5）：5 个出口逐链触发一次；
+//      needs_input / heartbeat 与幂等路径零触发；监听器抛错就地隔离
+//      （logger.error 记痕，不抛穿——状态已翻转后抛错会断掉回执投递路径）
+//  10. 排队标记（并发上限 spec 2026-11-28 §5.7）：markQueued 仅在途可标 /
+//      clearQueued 双刷计时基准（fake clock）/ sweepDead 排队豁免与出队重计 /
+//      listInFlight 透传 queued（仅 true 时携带）/ 复用链重置 queued
+import { describe, it, expect, vi } from 'vitest';
 import {
   DispatchRegistry,
   HEARTBEAT_DEAD_THRESHOLD_MS,
   CHAIN_SETTLED_CAP,
+  type ChainExit,
 } from '../../src/main/agent/dispatch-registry';
+import { logger } from '../../src/main/logger';
 
 /** fake clock：手动推进的毫秒计数器 */
 function mkClock(start = 1_000_000): { now: () => number; advance: (ms: number) => void } {
@@ -228,5 +236,257 @@ describe('DispatchRegistry 级联原语（P0-B1，spec §7.3/§7.5/§7.6/§9）'
 
     reg.settle('t-1', 'completed', 'done', 0);
     expect(reg.findBySubStream('sub-ssi-1')?.status).toBe('done');
+  });
+});
+
+describe('DispatchRegistry 出口监听（并发上限 spec 2026-11-28 §5.5）', () => {
+  /** 5 个出口的驱动步骤——真实调用各出口方法（状态真正翻转），exit 为监听器应收到的出口类别 */
+  const EXIT_CASES: Array<{
+    case: string;
+    exit: ChainExit;
+    act: (reg: DispatchRegistry, clock: ReturnType<typeof mkClock>) => void;
+  }> = [
+    {
+      case: 'settle-completed',
+      exit: 'settle',
+      act: (reg) => {
+        reg.settle('T-1', 'completed', '答', 1);
+      },
+    },
+    {
+      case: 'settle-failed',
+      exit: 'settle',
+      act: (reg) => {
+        reg.settle('T-1', 'failed', '败', 1);
+      },
+    },
+    {
+      case: 'user_stop',
+      exit: 'user_stop',
+      act: (reg) => {
+        reg.settleUserStop('T-1', '停');
+      },
+    },
+    {
+      case: 'cancel',
+      exit: 'cancel',
+      act: (reg) => {
+        reg.cancel('T-1');
+      },
+    },
+    {
+      case: 'session_cancel',
+      exit: 'session_cancel',
+      act: (reg) => {
+        reg.cancelBySession('sess-1');
+      },
+    },
+    {
+      case: 'dead',
+      exit: 'dead',
+      act: (reg, clock) => {
+        clock.advance(HEARTBEAT_DEAD_THRESHOLD_MS + 1);
+        reg.sweepDead();
+      },
+    },
+  ];
+
+  it.each(EXIT_CASES.map((c) => [c.case]))('出口 %s 触发监听一次', (testCase) => {
+    const { reg, clock } = mkRegistry();
+    const calls: Array<[string, ChainExit]> = [];
+    reg.setExitListener((taskId, exit) => {
+      calls.push([taskId, exit]);
+    });
+    reg.register({ ...CHAIN_INPUT });
+
+    const c = EXIT_CASES.find((x) => x.case === testCase)!;
+    c.act(reg, clock);
+    expect(calls).toEqual([['T-1', c.exit]]);
+  });
+
+  it('needs_input 与 heartbeat 不触发监听（链保持 in_flight，不是出口）', () => {
+    const { reg } = mkRegistry();
+    const calls: Array<[string, ChainExit]> = [];
+    reg.setExitListener((taskId, exit) => {
+      calls.push([taskId, exit]);
+    });
+    reg.register({ ...CHAIN_INPUT });
+
+    expect(reg.heartbeat('T-1')).toBe(true);
+    const h = reg.settle('T-1', 'needs_input', '需要裁决', 0);
+    expect(h?.status).toBe('in_flight'); // 裁决等待态：链未离开 in_flight
+    expect(calls).toEqual([]);
+  });
+
+  it('对已不在途的链再调用不触发监听（幂等早退路径零出口）', () => {
+    const { reg } = mkRegistry();
+    const calls: Array<[string, ChainExit]> = [];
+    reg.setExitListener((taskId, exit) => {
+      calls.push([taskId, exit]);
+    });
+    reg.register({ ...CHAIN_INPUT });
+    reg.cancel('T-1'); // 唯一真出口
+    expect(calls).toEqual([['T-1', 'cancel']]);
+
+    // 此后全部幂等 / 早退调用：不新增回调
+    expect(reg.cancel('T-1')).toBeUndefined(); // 已 cancelled
+    expect(reg.settle('T-1', 'completed', '迟到', 0)).toBeUndefined(); // 已 cancelled
+    expect(reg.settleUserStop('T-1', '迟到')).toBeUndefined(); // 已 cancelled
+    expect(reg.settle('T-none', 'failed', '未知链', 0)).toBeUndefined(); // 链不存在
+    expect(reg.cancelBySession('sess-1')).toEqual([]); // 无在途可取消
+    expect(reg.sweepDead()).toEqual([]); // 无死链
+
+    // needs_input 等待态被终态回执命中：settle 早退 undefined，同样不是出口
+    reg.register({ taskId: 'T-ni', pmAssignmentId: 'pm', subAssignmentId: 'sub', sessionId: 'sess-1', isFollowupRound: false });
+    reg.settle('T-ni', 'needs_input', '等', 0);
+    expect(reg.settle('T-ni', 'completed', '等待态不被覆盖', 0)).toBeUndefined();
+
+    expect(calls).toEqual([['T-1', 'cancel']]);
+  });
+
+  it('监听器抛错被就地隔离：各出口照常返回句柄、状态照常翻转，logger.error 记痕（带 taskId 与 exit）', () => {
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    try {
+      const { reg, clock } = mkRegistry();
+      reg.setExitListener(() => {
+        throw new Error('监听器炸了');
+      });
+      for (const [i, sessionId] of ['sess-1', 'sess-1', 'sess-1', 'sess-1', 'sess-2'].entries()) {
+        reg.register({ taskId: `T-${i + 1}`, pmAssignmentId: 'pm', subAssignmentId: 'sub', sessionId, isFollowupRound: false });
+      }
+
+      expect(reg.settle('T-1', 'completed', '答', 0)?.status).toBe('done');
+      expect(reg.settleUserStop('T-2', '停')?.userStopped).toBe(true);
+      expect(reg.cancel('T-3')?.status).toBe('cancelled');
+      expect(reg.cancelBySession('sess-1')).toEqual(['T-4']); // T-5 在另一会话不受牵连
+      clock.advance(HEARTBEAT_DEAD_THRESHOLD_MS + 1);
+      expect(reg.sweepDead()).toHaveLength(1); // T-5 照常判死
+
+      // 5 个出口各记痕一次，taskId / exit 入日志上下文
+      expect(errorSpy).toHaveBeenCalledTimes(5);
+      const loggedExits = errorSpy.mock.calls.map((call) => (call[1] as { exit: ChainExit }).exit);
+      expect(loggedExits.sort()).toEqual(['cancel', 'dead', 'session_cancel', 'settle', 'user_stop']);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('setExitListener(null) 注销后不再触发；重复注册为替换不叠加', () => {
+    const { reg } = mkRegistry();
+    const first: Array<[string, ChainExit]> = [];
+    reg.setExitListener((taskId, exit) => {
+      first.push([taskId, exit]);
+    });
+    reg.register({ ...CHAIN_INPUT });
+    reg.cancel('T-1');
+    expect(first).toEqual([['T-1', 'cancel']]);
+
+    reg.setExitListener(null);
+    reg.register({ ...CHAIN_INPUT, isFollowupRound: true });
+    reg.cancel('T-1');
+    expect(first).toEqual([['T-1', 'cancel']]); // 无新增
+
+    const second: Array<[string, ChainExit]> = [];
+    reg.setExitListener((taskId, exit) => {
+      second.push([taskId, exit]);
+    });
+    reg.register({ ...CHAIN_INPUT, isFollowupRound: true });
+    reg.cancel('T-1');
+    expect(second).toEqual([['T-1', 'cancel']]);
+    expect(first).toEqual([['T-1', 'cancel']]); // 旧监听器不再被调（替换不叠加）
+  });
+});
+
+describe('DispatchRegistry 排队标记（并发上限 spec 2026-11-28 §5.7）', () => {
+  it('markQueued：在途链 → true；链不存在 / 已落定 → false 且不改任何东西', () => {
+    const { reg } = mkRegistry();
+    expect(reg.markQueued('T-none')).toBe(false);
+
+    reg.register({ ...CHAIN_INPUT });
+    expect(reg.markQueued('T-1')).toBe(true);
+    expect(reg.get('T-1')?.queued).toBe(true);
+
+    reg.settle('T-1', 'completed', '答', 0);
+    // 已落定链句柄保留 queued 值（不清理——listInFlight 只列在途）
+    expect(reg.get('T-1')?.queued).toBe(true);
+    // 已落定再 markQueued → false，且保留原值（不改任何东西，而非错置 false）
+    expect(reg.markQueued('T-1')).toBe(false);
+    expect(reg.get('T-1')?.queued).toBe(true);
+  });
+
+  it('clearQueued：链存在 → 置 false 并把 lastHeartbeatAt / startedAt 刷为当前时刻；链不存在 → false', () => {
+    const { reg, clock } = mkRegistry();
+    expect(reg.clearQueued('T-none')).toBe(false);
+
+    reg.register({ ...CHAIN_INPUT }); // 注册 @ t=1_000_000
+    reg.markQueued('T-1');
+    clock.advance(200_000); // 排队 200 秒
+    expect(reg.clearQueued('T-1')).toBe(true); // 出队 @ t=1_200_000
+
+    const h = reg.get('T-1')!;
+    expect(h.queued).toBe(false);
+    // 双刷（注入时钟）：静默基准从出队重计；已运行从出队起算（排队时间不算执行时长）
+    expect(h.lastHeartbeatAt).toBe(1_200_000);
+    expect(h.startedAt).toBe(1_200_000);
+  });
+
+  it('sweepDead 跳过排队中的链（静默远超阈值也不判死）；clearQueued 之后重新计时、超阈值照常判死', () => {
+    const { reg, clock } = mkRegistry();
+    reg.register({ ...CHAIN_INPUT });
+    reg.markQueued('T-1');
+
+    clock.advance(HEARTBEAT_DEAD_THRESHOLD_MS * 2); // 排队期静默远超 3 分钟阈值
+    expect(reg.sweepDead()).toEqual([]); // 排队豁免：无心跳是排队常态，不判死
+
+    reg.clearQueued('T-1'); // 出队——静默基准从此刻重计
+    clock.advance(HEARTBEAT_DEAD_THRESHOLD_MS); // 恰好阈值：不判死（与现有边界口径一致）
+    expect(reg.sweepDead()).toEqual([]);
+
+    clock.advance(1); // 超阈值 1ms
+    const dead = reg.sweepDead();
+    expect(dead).toHaveLength(1);
+    expect(dead[0]?.taskId).toBe('T-1');
+    expect(reg.get('T-1')?.outcome).toBe('failed');
+  });
+
+  it('listInFlight 透传 queued：排队链快照带 queued:true；非排队链不带该字段（仅 true 时携带）', () => {
+    const { reg } = mkRegistry();
+    reg.register({ taskId: 't-1', pmAssignmentId: 'pm', subAssignmentId: 'sub', sessionId: 's1', isFollowupRound: false });
+    reg.markQueued('t-1');
+    reg.register({ taskId: 't-2', pmAssignmentId: 'pm', subAssignmentId: 'sub', sessionId: 's1', isFollowupRound: false });
+
+    const views = reg.listInFlight('s1');
+    expect(views[0]).toEqual({
+      taskId: 't-1',
+      round: 1,
+      sessionId: 's1',
+      pmAssignmentId: 'pm',
+      subAssignmentId: 'sub',
+      startedAt: expect.any(Number),
+      queued: true,
+    });
+    expect(views[1]).toEqual({
+      taskId: 't-2',
+      round: 1,
+      sessionId: 's1',
+      pmAssignmentId: 'pm',
+      subAssignmentId: 'sub',
+      startedAt: expect.any(Number),
+    });
+    expect('queued' in views[1]!).toBe(false);
+  });
+
+  it('register 复用重置 queued：上一轮排队豁免不带入新轮（未排队直启路径无 clearQueued，必须在此复位）', () => {
+    const { reg, clock } = mkRegistry();
+    reg.register({ ...CHAIN_INPUT });
+    reg.markQueued('T-1');
+    reg.cancel('T-1'); // 排队中被取消——句柄带 queued=true 落定（按裁定不清理）
+    expect(reg.get('T-1')?.queued).toBe(true);
+
+    reg.register({ ...CHAIN_INPUT, isFollowupRound: true }); // 队长 followup 复用链
+    expect(reg.get('T-1')?.queued).toBeUndefined(); // 新轮未排队——豁免不得继承
+
+    clock.advance(HEARTBEAT_DEAD_THRESHOLD_MS + 1);
+    expect(reg.sweepDead()).toHaveLength(1); // 新轮不在豁免——静默照常判死
   });
 });
