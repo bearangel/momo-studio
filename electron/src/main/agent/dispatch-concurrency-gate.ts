@@ -10,8 +10,11 @@
 // （只依赖 storage/db，无环）；spawn-helpers.resolveDispatchProviderId 同源。
 //
 // 术语（spec §5.1）：在跑 = 已通过闸门并启动、持有一个名额；排队 = 已注册、未启动、
-// 不占名额。有效在跑数 = max(闸门在跑集合大小, countActiveDispatchRounds)——取最大值
-// 而非相加（裁定 C12）：闸门放行的链两边都会数到；配额续跑的任务只有数据库这边数得到。
+// 不占名额。有效在跑数 = 并集口径（2026-11-28 控制方裁定，修订设计附录 C12 原「取最大值」）：
+// |闸门在跑集合| + 库口径里 taskId 不在闸门在跑集合中的轮数——闸门放行且库行也在跑的链
+// 只数一次（记在闸门这边）；闸门里等裁决的链记在闸门这边；配额续跑这类仅库口径的轮次
+// 记在库这边。取最大值两个方向都失真：库口径偏大时补位循环看不到拉起增量（超发，
+// 真实在跑超过上限），闸门在跑偏大时（等裁决的链）少数实际负载。
 
 import { getDb } from '../storage/db';
 import { logger } from '../logger';
@@ -101,37 +104,30 @@ function capFor(providerId: string): number {
  * （run 已 failed、任务行停在 in_progress 等续派）；等待裁决/答复的链不计入
  * （任务行 waiting_human / submitted）。
  *
- * excludeTaskId（仅 release 传）：把刚归还的这条链排除在数据库口径之外——链落定时
- * registry.settle（归还名额）先于 ledgerSettleDispatch（账本落定），归还那一刻
+ * excludeTaskIds（模块内部参数，不进公开契约）：并集口径（修订 C12）下库这边只数
+ * 「闸门在跑集合之外」的轮次——调用方传入该供应商的闸门在跑集合，闸门放行且库行
+ * 也在跑的链只由闸门这边数一次。另加「刚归还、账本行尚未落定」的一条（仅 release 传）：
+ * 链落定时 registry.settle（归还名额）先于 ledgerSettleDispatch（账本落定），归还那一刻
  * 该链的库行仍是 in_progress + run running，不排除则补位判定永远等于上限，
  * 「一个子任务做完、下一个开始」要等下一次 pumpAll（最长 30 秒）。
+ * NOT IN 的占位符按集合大小动态拼接，值全部走参数绑定；集合为空不拼这一句。
  */
-function countActiveDispatchRounds(providerId: string, excludeTaskId?: string): number {
+function countActiveDispatchRounds(providerId: string, excludeTaskIds?: ReadonlySet<string>): number {
   try {
-    const row =
-      excludeTaskId === undefined
-        ? (getDb()
-            .prepare(
-              `SELECT COUNT(*) AS n
-               FROM tasks t
-               JOIN task_runs r ON r.id = t.current_run_id
-               JOIN workspace_agent_members m ON m.instance_id = t.assignee_agent_id
-               JOIN agent_definitions d ON d.id = m.agent_definition_id
-               WHERE t.origin = 'dispatch' AND t.status = 'in_progress' AND r.status = 'running'
-                 AND d.model_provider_id = ?`,
-            )
-            .get(providerId) as { n: number })
-        : (getDb()
-            .prepare(
-              `SELECT COUNT(*) AS n
-               FROM tasks t
-               JOIN task_runs r ON r.id = t.current_run_id
-               JOIN workspace_agent_members m ON m.instance_id = t.assignee_agent_id
-               JOIN agent_definitions d ON d.id = m.agent_definition_id
-               WHERE t.origin = 'dispatch' AND t.status = 'in_progress' AND r.status = 'running'
-                 AND d.model_provider_id = ? AND t.id <> ?`,
-            )
-            .get(providerId, excludeTaskId) as { n: number });
+    const exclusions = excludeTaskIds ? [...excludeTaskIds] : [];
+    const excludeClause =
+      exclusions.length > 0 ? `AND t.id NOT IN (${exclusions.map(() => '?').join(', ')})` : '';
+    const row = getDb()
+      .prepare(
+        `SELECT COUNT(*) AS n
+         FROM tasks t
+         JOIN task_runs r ON r.id = t.current_run_id
+         JOIN workspace_agent_members m ON m.instance_id = t.assignee_agent_id
+         JOIN agent_definitions d ON d.id = m.agent_definition_id
+         WHERE t.origin = 'dispatch' AND t.status = 'in_progress' AND r.status = 'running'
+           AND d.model_provider_id = ? ${excludeClause}`,
+      )
+      .get(providerId, ...exclusions) as { n: number };
     return row.n;
   } catch (err) {
     logger.warn('在跑派发轮计数查询失败，按 0 处理', {
@@ -142,17 +138,24 @@ function countActiveDispatchRounds(providerId: string, excludeTaskId?: string): 
   }
 }
 
-/** 有效在跑数 = max(闸门在跑集合大小, 数据库口径)——取最大值而非相加（裁定 C12） */
-function effectiveRunning(providerId: string, excludeTaskId?: string): number {
-  const gateRunning = states.get(providerId)?.running.size ?? 0;
-  return Math.max(gateRunning, countActiveDispatchRounds(providerId, excludeTaskId));
+/**
+ * 有效在跑数 = 并集口径（2026-11-28 控制方裁定，修订 C12 原「取最大值」）：
+ * |闸门在跑集合| + 库口径里 taskId 不在闸门在跑集合中的轮数。
+ * justReleasedTaskId（模块内部参数）：刚归还、账本行尚未落定的那条链——它刚离开
+ * 闸门在跑集合、库行还满口径，两边都不能数（仅 release 传）。
+ */
+function effectiveRunning(providerId: string, justReleasedTaskId?: string): number {
+  const running = states.get(providerId)?.running;
+  const exclude = new Set(running ?? []);
+  if (justReleasedTaskId !== undefined) exclude.add(justReleasedTaskId);
+  return (running?.size ?? 0) + countActiveDispatchRounds(providerId, exclude);
 }
 
-/** 该供应商此刻是否有空位（0 = 不限制视为永远有空位）；excludeTaskId 语义同 countActiveDispatchRounds */
-function hasFreeCapacity(providerId: string, excludeTaskId?: string): boolean {
+/** 该供应商此刻是否有空位（0 = 不限制视为永远有空位）；justReleasedTaskId 语义同 effectiveRunning */
+function hasFreeCapacity(providerId: string, justReleasedTaskId?: string): boolean {
   const cap = capFor(providerId);
   if (cap === 0) return true;
-  return effectiveRunning(providerId, excludeTaskId) < cap;
+  return effectiveRunning(providerId, justReleasedTaskId) < cap;
 }
 
 function notifyQueueChanged(providerId: string): void {
@@ -196,15 +199,26 @@ function launchQueued(providerId: string, entry: GateQueueEntry): void {
 
 /**
  * 补位是同步的：归还名额 / 上限调大后立即评估，只要队列非空且有空位就拉起到上限为止。
- * 先 launchQueued 再通知队列变化——通知若未被隔离也会先保住「条目已启动」这一事实。
+ * 循环条件用「起点快照 + 已启动条数」（2026-11-28 第二轮裁定）：循环开始前取一次
+ * base = effectiveRunning(P)，每启动一条 launched += 1，判 base + launched < cap——
+ * 不在循环里重查库。并集口径下 base + launched 是精确值：新启动的条目此刻已进闸门
+ * 在跑集合（配额记在闸门这边），它们的账本行要等微任务里的 start 真正跑起来才会计
+ * 入库口径；修前在循环里按取最大值口径重算，库口径大于闸门在跑时 max 不随拉起增长，
+ * 循环会一直拉到「闸门在跑 = 上限」，多拉的数量正好是仅库口径的轮次数（超发）。
+ * 先 launchQueued 再通知队列变化：launchQueued 只是把启动排进微任务，通知那一刻
+ * 条目还没有真正启动——这里的先后保证的是「条目已出队、名额已记账」先于监听器
+ * 执行（监听器另有异常隔离，顺序不再是异常安全性的依赖）。
  */
-function pump(providerId: string, excludeTaskId?: string): void {
+function pump(providerId: string, justReleasedTaskId?: string): void {
   const s = states.get(providerId);
   if (!s || s.queue.length === 0) return;
   const cap = capFor(providerId);
-  while (s.queue.length > 0 && (cap === 0 || effectiveRunning(providerId, excludeTaskId) < cap)) {
+  const base = cap === 0 ? 0 : effectiveRunning(providerId, justReleasedTaskId);
+  let launched = 0;
+  while (s.queue.length > 0 && (cap === 0 || base + launched < cap)) {
     const entry = s.queue.shift()!;
     s.running.add(entry.taskId);
+    launched += 1;
     launchQueued(providerId, entry);
     notifyQueueChanged(providerId);
   }
@@ -399,8 +413,10 @@ export function __resetDispatchGateForTest(): void {
  */
 export const dispatchGate = {
   capFor,
-  countActiveDispatchRounds,
-  effectiveRunning,
+  // 公开契约（任务书 Interfaces）只收 providerId：排除集合（闸门在跑集合 + 刚归还链）
+  // 是模块内部补位用的修正量，不进公开签名——委托内部函数时不传
+  countActiveDispatchRounds: (providerId: string): number => countActiveDispatchRounds(providerId),
+  effectiveRunning: (providerId: string): number => effectiveRunning(providerId),
   admitOrEnqueue,
   release,
   providerCapChanged,

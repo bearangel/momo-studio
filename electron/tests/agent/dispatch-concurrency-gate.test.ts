@@ -3,7 +3,7 @@
 // 派发并发闸门（migration 088 + 并发上限 spec §5.3/§5.12）：按供应商准入、排队、
 // 补位、自愈。覆盖：四步准入判定 / 先进先出 / 供应商隔离 / 上限变更（只补位不抢占）/
 // capFor 三态 / start 抛错韧性 / reconcile 自愈 / countActiveDispatchRounds 数据库口径 /
-// effectiveRunning 取最大值 / 监听器 / resolveDispatchProviderId / updateProvider 通知。
+// effectiveRunning 并集口径（2026-11-28 裁定修订 C12 的取最大值）/ 监听器 / 补位循环精确补到上限。
 // 夹具：真实 SQLite + 真实 insertTask/startRun 建在跑轮次（不 mock DB）。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
@@ -321,7 +321,7 @@ describe('dispatchGate 准入与排队（spec §5.3 四步判定）', () => {
     expect(order).toEqual([]);
   });
 
-  it('在跑的链落定（库行仍 in_progress/running）时 release：下一个立即启动，容量释放监听被调用', async () => {
+  it('在跑的链落定（库行仍 in_progress/running）时 release：下一个立即启动；并集口径下补位后恰满上限、容量监听不触发', async () => {
     insertProviderRow('prov-a', 3);
     seedMember('inst-a', 'prov-a');
     const order: string[] = [];
@@ -353,11 +353,15 @@ describe('dispatchGate 准入与排队（spec §5.3 四步判定）', () => {
     // ledgerSettleDispatch 在后——归还此刻 t1 的库行仍 in_progress、run 仍 running
     dispatchGate.release('t1');
     await flush();
-    // 下一个立即启动（不等 pumpAll 的最长 30 秒）；容量释放监听被调用（排除 t1 后有空位）
+    // 下一个立即启动（不等 pumpAll 的最长 30 秒）。并集口径下补位判定（排除闸门在跑 +
+    // 刚归还的 t1）算出 2 + 已启动的 t2 恰好 = 3 = 上限，无空位 → 容量监听不触发
+    // （取最大值口径少数闸门增量会误报有空位——正是本轮修掉的反向错）。
+    // 公开口径（不带排除集合）此刻 t1 的账本行尚未落定、仍被库口径数着：1 + 3 = 4
     expect(order).toEqual(['t2']);
     expect(dispatchGate.isRunning('t1')).toBe(false);
     expect(dispatchGate.isRunning('t2')).toBe(true);
-    expect(fired).toHaveLength(1);
+    expect(dispatchGate.effectiveRunning('prov-a')).toBe(4);
+    expect(fired).toEqual([]);
   });
 
   it('start 抛错（同步抛与异步 reject）：不影响调用方，名额被归还，下一个照常启动', async () => {
@@ -498,7 +502,7 @@ describe('dispatchGate 数据库口径（spec §5.12）', () => {
     expect(dispatchGate.countActiveDispatchRounds('prov-b')).toBe(1);
   });
 
-  it('effectiveRunning 取最大值而不是相加：闸门 1、库 3 → 3', () => {
+  it('effectiveRunning 并集计数：闸门 1 + 仅库口径 3 → 4（2026-11-28 裁定修订 C12 的取最大值）', () => {
     insertProviderRow('prov-a', 5);
     seedMember('inst-a', 'prov-a');
     seedActiveDispatchRound('db-1', 'inst-a');
@@ -507,8 +511,10 @@ describe('dispatchGate 数据库口径（spec §5.12）', () => {
     const order: string[] = [];
     const r = dispatchGate.admitOrEnqueue({ taskId: 't-gate', providerId: 'prov-a', start: startRecorder(order, 't-gate') });
     expect(r).toMatchObject({ queued: false, acquired: true });
+    // t-gate 尚未 startRun（无库行）→ 库口径 3 条全是仅库口径轮次
     expect(dispatchGate.countActiveDispatchRounds('prov-a')).toBe(3);
-    expect(dispatchGate.effectiveRunning('prov-a')).toBe(3);
+    // 并集 = 闸门在跑 1 + 库口径里不在闸门集合的 3 = 4（取最大值会得 3，少数闸门增量）
+    expect(dispatchGate.effectiveRunning('prov-a')).toBe(4);
   });
 
   it('库已满、闸门低于上限时 admitOrEnqueue 排队', () => {
@@ -536,6 +542,174 @@ describe('dispatchGate 数据库口径（spec §5.12）', () => {
     expect(dispatchGate.isBlockedForResume('inst-nullp')).toBe(false);
     expect(dispatchGate.isBlockedForResume('inst-zero')).toBe(false);
     expect(dispatchGate.isBlockedForResume('inst-missing')).toBe(false);
+  });
+});
+
+describe('dispatchGate 补位循环与并集口径（2026-11-28 第二轮裁定）', () => {
+  it('纯闸门 release：归还一个只补一个', async () => {
+    insertProviderRow('prov-a', 3);
+    seedMember('inst-a', 'prov-a');
+    const order: string[] = [];
+    for (const id of ['t1', 't2', 't3']) {
+      dispatchGate.admitOrEnqueue({ taskId: id, providerId: 'prov-a', start: startRecorder(order, id) });
+    }
+    dispatchGate.admitOrEnqueue({ taskId: 't4', providerId: 'prov-a', start: startRecorder(order, 't4') });
+    expect(dispatchGate.queuedTaskIds('prov-a')).toEqual(['t4']);
+    dispatchGate.release('t1');
+    await flush();
+    expect(order).toEqual(['t4']);
+    expect(dispatchGate.queuedTaskIds('prov-a')).toEqual([]);
+    expect(dispatchGate.isRunning('t1')).toBe(false);
+    expect(dispatchGate.isRunning('t4')).toBe(true);
+  });
+
+  it('混合 release（复审探针场景）：仅库口径续跑并存时归还一个只补一个，不超发', async () => {
+    insertProviderRow('prov-a', 3);
+    seedMember('inst-a', 'prov-a');
+    // 1 条仅库口径的配额续跑（不经闸门，只有数据库口径数着）→ 库口径 1
+    seedActiveDispatchRound('db-q1', 'inst-a');
+    const order: string[] = [];
+    // 闸门 t1、t2 在跑（合计有效在跑 3 = 上限），队列 t3、t4
+    for (const id of ['t1', 't2']) {
+      dispatchGate.admitOrEnqueue({ taskId: id, providerId: 'prov-a', start: startRecorder(order, id) });
+    }
+    for (const id of ['t3', 't4']) {
+      dispatchGate.admitOrEnqueue({ taskId: id, providerId: 'prov-a', start: startRecorder(order, id) });
+    }
+    expect(dispatchGate.queuedTaskIds('prov-a')).toEqual(['t3', 't4']);
+    dispatchGate.release('t1');
+    await flush();
+    // 修前取最大值口径：循环条件不随拉起增长（库口径 1 > 闸门在跑 1），t3、t4 都被拉起，
+    // 真实在跑 4 > 上限 3——多拉的正好是那条仅库口径轮次
+    expect(order).toEqual(['t3']);
+    expect(dispatchGate.queuedTaskIds('prov-a')).toEqual(['t4']);
+    expect(dispatchGate.isRunning('t3')).toBe(true);
+    expect(dispatchGate.isRunning('t4')).toBe(false);
+    // 并集口径：闸门 {t2,t3} = 2 + 仅库口径 db-q1 = 1 → 3（恰满上限，不超发）
+    expect(dispatchGate.effectiveRunning('prov-a')).toBe(3);
+  });
+
+  it('混合 pumpAll：库口径与闸门合计在跑 3（1 条仅库口径续跑），库口径下降后只补到上限', async () => {
+    insertProviderRow('prov-a', 3);
+    seedMember('inst-a', 'prov-a');
+    // 1 条仅库口径的配额续跑 → 库口径 1
+    seedActiveDispatchRound('db-q1', 'inst-a');
+    const order: string[] = [];
+    // 闸门 t1、t2 准入后照生产时序 startRun（真实库行 running）→ 库口径 3、闸门 2、并集 3
+    for (const id of ['t1', 't2']) {
+      insertTask({
+        id,
+        workspaceId: 'ws',
+        title: `派发 ${id}`,
+        creatorUserId: '@o',
+        origin: 'dispatch',
+        status: 'in_progress',
+        assigneeAgentId: 'inst-a',
+      });
+      dispatchGate.admitOrEnqueue({ taskId: id, providerId: 'prov-a', start: startRecorder(order, id) });
+      startRun(id);
+    }
+    // 队列 3 条
+    for (const id of ['t3', 't4', 't5']) {
+      dispatchGate.admitOrEnqueue({ taskId: id, providerId: 'prov-a', start: startRecorder(order, id) });
+    }
+    expect(dispatchGate.queuedTaskIds('prov-a')).toEqual(['t3', 't4', 't5']);
+    expect(dispatchGate.countActiveDispatchRounds('prov-a')).toBe(3);
+    // 那条续跑进入等待裁决（真实 API）→ 库口径 3 → 2；闸门收不到事件
+    enterWaitingHuman('db-q1');
+    expect(dispatchGate.countActiveDispatchRounds('prov-a')).toBe(2);
+    dispatchGate.pumpAll();
+    await flush();
+    // 并集口径：有效在跑 = 闸门 2（t1/t2 的库行在闸门集合里被排除，不计入库口径）+ 库 0 = 2，
+    // 只补 1 条到上限；其余留在队列
+    expect(order).toEqual(['t3']);
+    expect(dispatchGate.queuedTaskIds('prov-a')).toEqual(['t4', 't5']);
+    expect(dispatchGate.isRunning('t3')).toBe(true);
+    expect(dispatchGate.effectiveRunning('prov-a')).toBe(3);
+  });
+
+  it('窗口场景：库计数先降、队列已有 4 条 → 只补到上限，其余留在队列', async () => {
+    insertProviderRow('prov-a', 3);
+    seedMember('inst-a', 'prov-a');
+    // 3 条真实在跑轮次 → 库口径满（上限 3）
+    seedActiveDispatchRound('db-1', 'inst-a');
+    seedActiveDispatchRound('db-2', 'inst-a');
+    seedActiveDispatchRound('db-3', 'inst-a');
+    const order: string[] = [];
+    // 队列里先积到 4 条（3 条以上）
+    for (const id of ['t1', 't2', 't3', 't4']) {
+      dispatchGate.admitOrEnqueue({ taskId: id, providerId: 'prov-a', start: startRecorder(order, id) });
+    }
+    expect(dispatchGate.queuedTaskIds('prov-a')).toEqual(['t1', 't2', 't3', 't4']);
+    // 库计数先降（真实 API：一条续跑等待裁决）→ 2；闸门收不到事件
+    enterWaitingHuman('db-1');
+    expect(dispatchGate.countActiveDispatchRounds('prov-a')).toBe(2);
+    dispatchGate.pumpAll();
+    await flush();
+    // 只补 1 条到上限（2 + 1 = 3）；其余留在队列（修前取最大值口径连拉 3 条 → 真实在跑 5 > 上限 3）
+    expect(order).toEqual(['t1']);
+    expect(dispatchGate.queuedTaskIds('prov-a')).toEqual(['t2', 't3', 't4']);
+    expect(dispatchGate.effectiveRunning('prov-a')).toBe(3);
+  });
+
+  it('同一 tick 内 release 补位后又调大上限：providerCapChanged 再补一个', async () => {
+    insertProviderRow('prov-a', 2);
+    seedMember('inst-a', 'prov-a');
+    const order: string[] = [];
+    for (const id of ['t1', 't2']) {
+      dispatchGate.admitOrEnqueue({ taskId: id, providerId: 'prov-a', start: startRecorder(order, id) });
+    }
+    for (const id of ['t3', 't4']) {
+      dispatchGate.admitOrEnqueue({ taskId: id, providerId: 'prov-a', start: startRecorder(order, id) });
+    }
+    expect(dispatchGate.queuedTaskIds('prov-a')).toEqual(['t3', 't4']);
+    // 同一 tick：release 补 1 个（在跑 2），随后立刻把上限调到 3 并通知闸门 → 再补 1 个
+    dispatchGate.release('t1');
+    getDb().prepare('UPDATE model_providers SET max_concurrency = 3 WHERE id = ?').run('prov-a');
+    dispatchGate.providerCapChanged('prov-a');
+    await flush();
+    expect(order).toEqual(['t3', 't4']);
+    expect(dispatchGate.queuedTaskIds('prov-a')).toEqual([]);
+    expect(dispatchGate.isRunning('t2')).toBe(true);
+    expect(dispatchGate.isRunning('t3')).toBe(true);
+    expect(dispatchGate.isRunning('t4')).toBe(true);
+    expect(dispatchGate.effectiveRunning('prov-a')).toBe(3);
+  });
+
+  it('并集计数：闸门里 2 条等裁决 + 库里 2 条仅库口径续跑 → effectiveRunning 4、新派发排队、续跑让位', () => {
+    insertProviderRow('prov-a', 3);
+    seedMember('inst-a', 'prov-a');
+    const order: string[] = [];
+    // 闸门 t1、t2 准入并 startRun（生产时序：ledgerInsert → 准入 → startRun）
+    for (const id of ['t1', 't2']) {
+      insertTask({
+        id,
+        workspaceId: 'ws',
+        title: `派发 ${id}`,
+        creatorUserId: '@o',
+        origin: 'dispatch',
+        status: 'in_progress',
+        assigneeAgentId: 'inst-a',
+      });
+      dispatchGate.admitOrEnqueue({ taskId: id, providerId: 'prov-a', start: startRecorder(order, id) });
+      startRun(id);
+    }
+    // 2 条仅库口径的配额续跑（不经闸门）→ 库口径 4
+    seedActiveDispatchRound('db-q1', 'inst-a');
+    seedActiveDispatchRound('db-q2', 'inst-a');
+    expect(dispatchGate.countActiveDispatchRounds('prov-a')).toBe(4);
+    // 闸门里两条链先后进入等待裁决（真实 API）：库行 waiting_human 不计入库口径，
+    // 闸门名额继续持有（裁定：等裁决的链算闸门这边）
+    enterWaitingHuman('t1');
+    enterWaitingHuman('t2');
+    expect(dispatchGate.countActiveDispatchRounds('prov-a')).toBe(2);
+    // 并集 = 闸门 2（等裁决的链）+ 库 2（仅库口径续跑）= 4；取最大值口径是 max(2,2)=2，少数 2 条
+    expect(dispatchGate.effectiveRunning('prov-a')).toBe(4);
+    // 新派发：4 ≥ 上限 3 → 排队
+    const r = dispatchGate.admitOrEnqueue({ taskId: 't3', providerId: 'prov-a', start: startRecorder(order, 't3') });
+    expect(r).toMatchObject({ queued: true, acquired: false, running: 4, cap: 3 });
+    // 配额续跑让位判定：有效在跑达上限 → true（取最大值口径下这里是 2 < 3 → false，漏让位）
+    expect(dispatchGate.isBlockedForResume('inst-a')).toBe(true);
   });
 });
 
