@@ -198,8 +198,10 @@ interface InterruptedChainRecord {
 
 /**
  * 被注入中断的链册（本 PM 流派发、等待曾被 resolveCycleInject 打断）：
- * **只保留作迟到终态回执入缓存的身份来源**（handleTaskReply 无等待者路径
- * 据此取与原 dispatch 注册同源的 ack 身份）。P1 Task 7（设计 §6.5）起不再
+ * 唯一读点在 handleTaskReply 的迟到分支（据此取与原 dispatch 注册同源的
+ * ack 身份）——该函数生产触发已随 task-reply 直推退役（见文件头），本册
+ * 在生产**只写不读**（写入仅 resolveCycleInject；保留为等待面语义与测试）。
+ * P1 Task 7（设计 §6.5）起不再
  * 是 wait_chains 的准入条件——准入改按周期链集判定，本册链与否与能否等待
  * 无关。生命周期与 pendingReplies 一致（runtime 子进程退出即失效；跨轮在途
  * 由主进程 DispatchRegistry 兜底）。
@@ -487,8 +489,9 @@ export interface InjectedChainSnapshot {
  * pendingReplies——pendingChains 只含被中断的等待中链。
  *
  * 注入不消费回执、不发 ack——主进程链态（registry / 账本）不受影响；settle
- * 后到的回执走 handleTaskReply 无等待者路径（子进程侧缓存入册 / 迟到留痕），
- * 投递由主进程统一回执投递队列承担（落行 + 忙注入 / 闲叫起，设计 §6.4）。
+ * 后到的回执由主进程统一回执投递队列送达（落行 + 忙注入 / 闲叫起 + 未确认
+ * 空闲重投，设计 §6.4）——不经本进程等待面；handleTaskReply 的无等待者分支
+ * （子进程侧缓存入册 / 迟到留痕）生产触发已随直推退役、不可达（见文件头）。
  *
  * @param note 注入摘要（runtime-entry 按 injectKind + steer 内容构造）
  * @returns 被中断的链快照（空数组 = 本流无挂起等待——退化为纯 pendingSteers 排队）
@@ -508,9 +511,11 @@ export function resolveCycleInject(
   }));
   const body = JSON.stringify({ status: 'injected', pendingChains, note });
   for (const { taskId, pending } of hit) {
-    // C2 Task 1：被中断链入册（ack 身份快照取自原注册 entry）——决策轮期间
-    // settle 的迟到终态回执据此进 chainReceipts 缓存（handleTaskReply 迟到
-    // 路径），wait_chains 恢复等待时立即返回；同一链再次被中断则重写同键。
+    // C2 Task 1：被中断链入册（ack 身份快照取自原注册 entry）——迟到终态回执
+    // 若经 handleTaskReply 的迟到分支消费会据此以同源身份入 chainReceipts 缓存
+    // （该分支生产不可达——触发已随直推退役，见文件头；本入册本身在生产仍
+    // 发生、只写不读），wait_chains 恢复等待时命中缓存立即返回；同一链再次
+    // 被中断则重写同键。
     interruptedChains.set(taskId, {
       ackSessionId: pending.ackSessionId,
       ackAgentUserId: pending.ackAgentUserId,
@@ -783,7 +788,9 @@ export function waitForTaskReply(
  * { taskId, subName }——工具结果由调用方（doExecuteTool 派发分支）映射为
  * dispatchAckText 确认文案；子 agent 的结果由系统随后自动送回主 agent
  * （回执投递为后续任务）。此前「先注册 pending 再发送」的防竞态纪律随
- * 等待面退役——handleTaskReply 对无等待者的终态回执有缓存 / 迟到兜底路径。
+ * 等待面退役——送达兜底由主进程投递队列承担（落行 + 忙注入 / 闲叫起 +
+ * 未确认空闲重投，见文件头）；handleTaskReply 的缓存 / 迟到兜底分支生产
+ * 不可达，不构成送达保证。
  */
 export async function executeDispatch(
   subSlug: string,
@@ -1066,6 +1073,8 @@ function sendTaskReplyAckForEntry(
 
 /**
  * 处理收到的 task_reply：若匹配某个 pending dispatch 则 resolve 其 Promise。
+ * （保留函数——生产触发已随 task-reply 直推通道退役、生产不可达，见文件头；
+ * 现仅等待面语义与测试触达。）
  * in_progress → 进度通知，保持 pending（子 agent 处理中途合法地先发此状态）；
  * 终态（completed / failed / needs_input / cancelled）→ 一律 resolve 为带状态的
  * DispatchReply（设计 2026-11-24 §6.2），等待返回即入回执缓存并发消费确认。
@@ -1201,11 +1210,14 @@ export function completedSystemNote(taskId: string): string {
 }
 
 /**
- * 消费主进程下发的 task-reply IPC 消息（AgentRunner.notifyTaskReply → child.send）。
+ * 消费 task-reply IPC 消息（保留函数——生产触发已退役：唯一发送方
+ * AgentRunner.notifyTaskReply 在生产零调用点，回执改由主进程投递队列统一
+ * 送达（忙注入 / 闲叫起 + 重放），见文件头；runtime-entry 注册的 task-reply
+ * IPC handler 生产不可达，仅等待面语义与测试仍触达）。
  *
- * 消息体是 camelCase 的 TaskReplyNotification（RouterService 从 snake_case event
- * content 转换而来）；本函数转回 snake_case content 交给 handleTaskReply，
- * 由 pendingReplies 按 task_id 精确匹配并 resolve/reject 对应 dispatch promise。
+ * 消息体是 camelCase 的 TaskReplyNotification；本函数转回 snake_case content
+ * 交给 handleTaskReply，按 task_id 精确匹配并 resolve 等待（终态一律 resolve
+ * ——设计 2026-11-24 §6.2；reject 只属超时 / abort 路径，不经本函数）。
  */
 export function handleTaskReplyIpc(msg: unknown): void {
   if (typeof msg !== 'object' || msg === null) return;
@@ -1260,7 +1272,8 @@ export interface WaitChainsResult {
  *      needs_input 回执缓存在册）在这里立即返回，队长不空等。
  *   2. 不在本会话当前周期链集（cycleGuardScope 快照；含无周期语境的空集）
  *      → note 拒绝不整体失败。
- *      interruptedChains 册不再是准入条件（只保留作迟到回执入缓存的身份来源）。
+ *      interruptedChains 册不再是准入条件（其唯一读点在 handleTaskReply 迟到
+ *      分支——生产不可达，见该册 docstring；保留为等待面语义与测试）。
  *   3. pendingReplies 已持有（wait_chains 是派发不等待后唯一注册等待的入口
  *      ——同轮对同链的重复等待）→ 不重复注册，note 说明
  *   4. 其余（集内在途链）→ 复用 waitForTaskReply 注册等待。集内即周期语境

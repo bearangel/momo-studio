@@ -462,8 +462,9 @@ export class ReceiptDelivery {
    * 分支成功后的登记同一写法。未回已读的条目在空闲边沿照常重投（D19「调用
    * 成功不等于送达」）；已读确认走 onReceiptRead 的既有匹配（taskId#round）。
    * B18（13-D1c 复审 Minor N2）：只登记**已存在**的会话状态——撞车叫起挂
-   * 占道循环 c 步等登记期间队列被 clear（周期闭合清理；stopAll 急停与会话
-   * 删除同样调用）后，迟到的注入不得经 stateOf 惰性重建状态；若惰性重建，
+   * 占道循环 c 步等登记期间队列被 clear（调用方仅三处，都在 router-service.ts：
+   * endCycle 周期闭合、onCycleHardTimeout 硬超时闭合、stopAll 急停）后，
+   * 迟到的注入不得经 stateOf 惰性重建状态；若惰性重建，
    * 子进程未回已读时闭合后的收尾边沿仍会重投叫起一次。
    * B20（13-D2a 评审）：B18 的残余窗口——闭合与迟到登记之间若有回执经
    * settle 进队列，settle 首句的 stateOf 会在判 drop 之前重建状态，「状态
@@ -543,7 +544,7 @@ export class ReceiptDelivery {
     st.suspended = true;
   }
 
-  /** 清空该会话的全部队列状态（stopAll 急停 / 会话删除 / 周期闭合清理） */
+  /** 清空该会话的全部队列状态（调用方仅三处，都在 router-service.ts：endCycle 周期闭合 / onCycleHardTimeout 硬超时闭合 / stopAll 急停） */
   clear(sessionId: string): void {
     this.states.delete(sessionId);
   }
