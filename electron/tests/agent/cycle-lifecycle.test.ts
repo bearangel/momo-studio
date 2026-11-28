@@ -14,6 +14,10 @@
 //      0=关 → 保持 open；RouterService.start() 接线
 //   ⑤ P2 停止切片 Task 2——endCycle('user') 停止语义锁：零问题包登记（spy +
 //      行为）、零 steer、verdicts 全 interrupted、user_ended 汇总卡「由用户停止」
+//   ⑥ Task 13（13-D1a 及其修复环）：中止循环逐链隔离（B4——一条链 abortStream
+//      抛错 → 其余链收口、锚点闭合、warn 带 error 留痕）与硬超时回调 fail-soft
+//      （B4——endCycle 抛错不丢收尾叫起，半闭合状态钉住：锚点仍 open / 无汇总卡 /
+//      看门狗表空）
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 repo + 真实 routeDispatch /
 // routeEvent / dispatchRegistry / dispatch-wait；mock 只落在进程边界（process.send /
@@ -69,6 +73,7 @@ vi.mock('../../src/main/agent/cycle-guard', async (importOriginal) => {
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { getTask } from '../../src/main/storage/tasks/repo';
+import { logger } from '../../src/main/logger';
 import {
   executeDispatch,
   applyCycleContext,
@@ -77,6 +82,8 @@ import {
   handleCycleClosedIpc,
   sessionCycleCtx,
   resolveCycleEnded,
+  waitForTaskReply,
+  __pendingWaitCountForTest,
   __resetCycleStateForTest,
 } from '../../src/main/agent/dispatch-wait';
 import { insertCycleAnchor, hasOpenCycle, cycleTaskIds } from '../../src/main/agent/cycle-state';
@@ -225,6 +232,7 @@ function mkLifecycleRunner(opts: { steerResult?: boolean } = {}): {
   runner: AgentRunner;
   executeTask: ReturnType<typeof vi.fn>;
   steer: ReturnType<typeof vi.fn>;
+  hasActiveForSession: ReturnType<typeof vi.fn>;
   notifyCycleContext: ReturnType<typeof vi.fn>;
   notifyCycleClosed: ReturnType<typeof vi.fn>;
   abortStream: ReturnType<typeof vi.fn>;
@@ -237,15 +245,28 @@ function mkLifecycleRunner(opts: { steerResult?: boolean } = {}): {
   const notifyCycleContext = vi.fn();
   const notifyCycleClosed = vi.fn();
   const abortStream = vi.fn();
+  // hasActiveForSession（Task 7 超时收尾的判忙端口）：车道条目登记即视为有
+  // 活跃回合（真实 AgentRunner 面的保守对齐——缺此方法时 RouterService 保守
+  // 判闲，超时收尾会叫起并在占道循环被注入同一流，steer 计数翻倍）
+  const hasActiveForSession = vi.fn((): boolean => true);
   const runner = {
     executeTask,
     notifyTaskReply,
     steer,
+    hasActiveForSession,
     notifyCycleContext,
     notifyCycleClosed,
     abortStream,
   } as unknown as AgentRunner;
-  return { runner, executeTask, steer, notifyCycleContext, notifyCycleClosed, abortStream };
+  return {
+    runner,
+    executeTask,
+    steer,
+    hasActiveForSession,
+    notifyCycleContext,
+    notifyCycleClosed,
+    abortStream,
+  };
 }
 
 function mkEvent(type: string, content: Record<string, unknown>, sender: string): InternalEvent {
@@ -356,6 +377,43 @@ describe('①②③ endCycle / 幂等 / 硬超时（RouterService 级）', () =>
     expect(__cycleHardTimersForTest()).toEqual([]);
   });
 
+  it('①-B4 逐链隔离：一条链收口抛错（abortStream）→ 其余链仍收口、锚点仍闭合，warn 留痕', async () => {
+    // B4（清单 C22 同族）：中止循环此前裸奔——链 A 的 abort 广播抛错时异常
+    // 从 endCycle 逃出，链 B 不收口、后续步骤（注解 / 汇总卡 / 锚点 closed）
+    // 全部不执行。真实边界：mock runner 的 abortStream（广播面——mock 仅
+    // runner，进程边界）。修复前：本用例在 endCycle 调用处直接炸（异常未捕获）
+    const { svc, pm, sub } = await setupCycle();
+    sub.abortStream.mockImplementation((ssi: string) => {
+      if (ssi === 'ss-T-cyc-a') throw new Error('abort 广播炸了');
+      return undefined;
+    });
+    const warnSpy = vi.spyOn(logger, 'warn');
+
+    const out = svc.endCycle(sessChatId, 'user');
+
+    expect(out.status).toBe('closed');
+    // 链 A 已 cancel 但广播炸——如实不在 abortedChains（收口未完成）；链 B
+    // 照常收口（修复前：循环在链 A 中断，链 B 停在 in_flight）
+    expect(out.abortedChains).toEqual(['T-cyc-b']);
+    expect(dispatchRegistry.get('T-cyc-a')?.status).toBe('cancelled');
+    expect(dispatchRegistry.get('T-cyc-b')?.status).toBe('cancelled');
+    expect(getTask('T-cyc-b')?.status).toBe('cancelled');
+    expect(sub.abortStream).toHaveBeenCalledWith('ss-T-cyc-b');
+    // 循环后的步骤照常执行：cycle-closed 广播 + 锚点 closed
+    expect(pm.notifyCycleClosed).toHaveBeenCalledWith(sessChatId, 1);
+    expect(hasOpenCycle(sessChatId).open).toBe(false);
+    // warn 带上下文（taskId / sessionId / cycleNo / 错误）留痕——不静默吞
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('收口失败'),
+      expect.objectContaining({
+        taskId: 'T-cyc-a',
+        sessionId: sessChatId,
+        cycleNo: 1,
+        error: 'abort 广播炸了', // 修复环 Minor 5：error 字段非空（精确到注入的错）
+      }),
+    );
+  });
+
   it('② 幂等：closed 后二次 endCycle no-op（steer 不重发、返回 no_open_cycle）', async () => {
     const { svc, pm } = await setupCycle();
     expect(svc.endCycle(sessChatId, 'user').status).toBe('closed');
@@ -383,6 +441,50 @@ describe('①②③ endCycle / 幂等 / 硬超时（RouterService 级）', () =>
     const [, , , , sEnded] = pm.steer.mock.calls[0]! as [string, string, unknown, string, string];
     expect(sEnded).toBe('timeout');
     expect(pm.notifyCycleClosed).toHaveBeenCalledWith(sessChatId, 1);
+  });
+
+  it('③-B4 硬超时回调 fail-soft：endCycle 抛错不逃出回调——warn 留痕，收尾叫起仍发出', async () => {
+    // B4：onCycleHardTimeout 的 endCycle 调用此前没有包——闭合抛错时异常冒到
+    // 看门狗 fire 的兜底 catch（记 error 吞掉），收尾叫起随之丢失：主 agent 与
+    // 用户都不知道周期到了时限（docstring「各步 fail-soft」失实）。真实抛点：
+    // mock runner 的 notifyCycleClosed（d 步广播循环内无保护——mock 仅 runner，
+    // 进程边界）。场景无车道：收尾叫起直接派发 executeTask（可观察）
+    const { svc, pm } = mkRouter();
+    await seedDispatch(svc, 'T-b4-t'); // 落锚点 + 武装看门狗（生产时序）
+    pm.notifyCycleClosed.mockImplementation(() => {
+      throw new Error('cycle-closed 广播炸了');
+    });
+    const warnSpy = vi.spyOn(logger, 'warn');
+    const errorSpy = vi.spyOn(logger, 'error');
+
+    await vi.advanceTimersByTimeAsync(60 * 60_000 + 1_000);
+
+    // 修复前：异常逃出 onCycleHardTimeout → fire 兜底记 error；收尾叫起永不
+    // 发生（executeTask 0 次）——两条断言均红。修复后：闭合失败自兜底
+    // （warn 带上下文），fire 的 error 兜底不再触发
+    expect(errorSpy).not.toHaveBeenCalled();
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('硬超时'),
+      expect.objectContaining({
+        sessionId: sessChatId,
+        cycleNo: 1,
+        assignmentId: 'inst-pm',
+        error: 'cycle-closed 广播炸了', // 修复环 Minor 5：error 字段非空（精确到注入的错）
+      }),
+    );
+    // 闭合失败之后仍然执行收尾叫起——让主 agent 和用户知道周期到了时限
+    expect(pm.executeTask).toHaveBeenCalledTimes(1);
+    const cfg = pm.executeTask.mock.calls[0]![0] as TaskConfig;
+    expect(cfg.turnKind).toBe('wake');
+    // 修复环 Minor 4：半闭合状态钉住（评审探针实测的三项）——闭合失败后锚点
+    // 仍 open、没有汇总卡、看门狗表已清。有意识的决定（控制方裁定）：**不在**
+    // catch 里补一次闭合或重挂看门狗——主 agent 已被收尾叫起通知一次，周期
+    // 由下一个空闲边沿（idle 判定的 closeOrRemindOnIdle / 用户急停）收口
+    // （对照：正常闭合路径落的最终汇总卡变体是 `normal` 而不是 `timeout`——
+    // 本用例断言的是「没有汇总卡」这一事实，与变体取值无关）
+    expect(hasOpenCycle(sessChatId).open).toBe(true);
+    expect(getCycleSummary(sessChatId, 1)).toBeNull();
+    expect(__cycleHardTimersForTest()).toEqual([]);
   });
 
   it('③ 0=关：settings 关闭看门狗——锚点落库不武装，超时不触发', async () => {
@@ -485,8 +587,11 @@ describe('⑤ endCycle(user) 停止语义（P2 Task 2）', () => {
     expect(hasOpenCycle(sessChatId).open).toBe(false);
   });
 
-  it('⑤b 已验收链保留原结论：停止前 completed 的链 verdict=accepted（已验收是真实终局，不随停止改写）', async () => {
+  it('⑤b 已验收链保留原结论：回执 → submitted，验收后 completed 的链 verdict=accepted（已验收是真实终局，不随停止改写）', async () => {
     const { svc, pm } = await setupStopCycle();
+    // 链 A 回执到达时队长回合已收尾（hasActiveForSession=false）——回执走
+    // 攒齐暂存而非忙时注入，endCycle 的「零 steer」断言不被回执注入污染
+    pm.hasActiveForSession.mockReturnValue(false);
     // 链 A 回执 submitted → 验收 completed（真实 lifecycle accept 路径）
     await svc.routeEvent(
       mkEvent(
@@ -528,10 +633,14 @@ describe('① 子进程真实语义（dispatch-wait 级）', () => {
 
   it('① resolveCycleEnded：挂起批回填 {"status":"cycle_ended","reason"}；applyCycleClosed 清语境 → 下一次 dispatch 恢复 stage 超时（门禁锁）', async () => {
     const cfg = makeConfig();
-    const p1 = executeDispatch('ui', 'A 任务', cfg, 'ss-c1', 'ss-pm-lead', sessChatId);
-    const p2 = executeDispatch('fe', 'B 任务', cfg, 'ss-c2', 'ss-pm-lead', sessChatId);
+    // 派发不等待（2026-11-26 §6.2）后等待由 waitForTaskReply 显式注册——
+    // 本组（dispatch-wait 级）锁的 cycle_ended 回填 / 语境清语义不受影响
+    executeDispatch('ui', 'A 任务', cfg, 'ss-c1', 'ss-pm-lead', sessChatId);
+    executeDispatch('fe', 'B 任务', cfg, 'ss-c2', 'ss-pm-lead', sessChatId);
     const contents = dispatchContents();
     expect(contents).toHaveLength(2);
+    const p1 = waitForTaskReply(contents[0]!.task_id as string, 'ui', cfg, sessChatId, 'ss-c1', undefined, undefined, 'ss-pm-lead');
+    const p2 = waitForTaskReply(contents[1]!.task_id as string, 'fe', cfg, sessChatId, 'ss-c2', undefined, undefined, 'ss-pm-lead');
     handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
     expect(sessionCycleCtx(sessChatId)).toEqual({ cycleNo: 1 });
 
@@ -556,24 +665,26 @@ describe('① 子进程真实语义（dispatch-wait 级）', () => {
     applyCycleClosed(sessChatId, 2);
     expect(sessionCycleCtx(sessChatId)).toBeUndefined();
 
-    // 门禁锁：语境清后，同会话新 dispatch 不再携带周期语境 → stage 超时恢复（3+6min 拒绝）。
+    // 门禁锁：语境清后，同会话新等待不再携带周期语境 → stage 超时恢复（3+6min 拒绝）。
+    // 派发不等待（2026-11-26 §6.2）后 executeDispatch 不注册等待——超时恢复的
+    // 载体是 waitForTaskReply（wait_chains 的阻塞等待原语，cycleCtx 同为第 7 参）。
     // ctx 解析照生产链（runtime-entry doExecuteTool：sessionCycleCtx(executionSessionId)
-    // 解析后透传 executeDispatch 第 9 参）——先断言解析结果为 undefined 再透传，
+    // 解析后透传）——先断言解析结果为 undefined 再透传，
     // 防「不传参恰好也不装超时」的假等价（T5 评审 2a）。
     // 断言先挂再推时钟——reject 在时钟推进中落地，晚挂 handler 会留一个
     // microtask 边界的无主 rejection（vitest 报 Unhandled）
+    executeDispatch('ui', 'C 任务', cfg, 'ss-c3', 'ss-pm-lead', sessChatId);
     const p3ctx = sessionCycleCtx(sessChatId);
     expect(p3ctx).toBeUndefined();
-    const p3 = executeDispatch(
+    const p3 = waitForTaskReply(
+      dispatchContents().at(-1)!.task_id as string,
       'ui',
-      'C 任务',
       cfg,
-      'ss-c3',
-      'ss-pm-lead',
       sessChatId,
-      undefined,
+      'ss-c3',
       undefined,
       p3ctx,
+      'ss-pm-lead',
     );
     const p3rejection = expect(p3).rejects.toThrow('回执超时');
     await vi.advanceTimersByTimeAsync(180_000 + 360_000);
@@ -715,31 +826,39 @@ describe('① 周期中止标记 → 回合聚合（runChatLoop 级）', () => {
     __resetMemoryProviderForTest();
   });
 
-  it('① 挂起中周期中止（steer cycleEnded）→ 两链 pending 全量 cycle_ended 回填 + 决策轮含周期结束注入行 + 聚合收尾', async () => {
-    const cA = { id: 'cA', name: 'dispatch:ui', arguments: { task: 'A 任务' } };
-    const cB = { id: 'cB', name: 'dispatch:fe', arguments: { task: 'B 任务' } };
+  it('① 挂起中周期中止（steer cycleEnded）→ wait_chains 两链等待全量 cycle_ended 解除 + 决策轮含周期结束注入行 + 聚合收尾', async () => {
+    // 载体重建（Task 7/C 段第 9 条——只换载体、保留断言意图）：派发不再等待
+    // （2026-11-26 §6.2）后「队内挂起等待」的唯一入口是 wait_chains——队长
+    // 回合在跑、对两条裸派发链 wait_chains 挂起在册，收到 cycleEnded 的
+    // steer 后两个等待以 cycle_ended 解除，周期结束的注入行进入上下文。
+    // （原载体 = dispatch 工具各自挂起，派发不等待后失效，2026-11-26 起红。）
+    const cfg = makeConfig();
+    // 裸派发两链（真实派发事件，不注册等待者）+ 周期链集快照（wait_chains
+    // 准入门的前提，主进程 routeDispatch 落锚点后下发的生产时序）
+    executeDispatch('ui', 'A 任务', cfg, 'ss-c1', 'ss-pm-lead', sessChatId);
+    executeDispatch('fe', 'B 任务', cfg, 'ss-c2', 'ss-pm-lead', sessChatId);
+    const contents = dispatchContents();
+    expect(contents).toHaveLength(2);
+    const ids = contents.map((c) => c.task_id as string);
+    handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1, taskIds: ids });
+
+    // 队长回合首轮：对两链 wait_chains（挂起等回执）
+    const cW = { id: 'cW', name: 'wait_chains', arguments: { taskIds: ids } };
     let callIndex = 0;
-    const rounds: StreamDelta[][] = [
-      [
-        { type: 'tool_use', toolCall: cA },
-        { type: 'tool_use', toolCall: cB },
-        { type: 'done', finishReason: 'tool_use' },
-      ],
-      [
-        { type: 'text', content: '阶段性总结：A 链部分结果可用，B 链被中止' },
-        { type: 'done', finishReason: 'stop' },
-      ],
-    ];
     vi.mocked(createLLMProvider).mockReturnValue({
       chat: vi.fn(),
       chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
-        const deltas = rounds[callIndex] ?? rounds[rounds.length - 1]!;
-        callIndex++;
-        for (const d of deltas) yield d;
+        if (callIndex === 0) {
+          callIndex++;
+          yield { type: 'tool_use', toolCall: cW };
+          yield { type: 'done', finishReason: 'tool_use' };
+          return;
+        }
+        yield { type: 'text', content: '阶段性总结：A 链部分结果可用，B 链被中止' };
+        yield { type: 'done', finishReason: 'stop' };
       }),
     });
 
-    let loopResult = '';
     const loopPromise = runChatLoop(
       sessChatId,
       '并行查',
@@ -749,18 +868,11 @@ describe('① 周期中止标记 → 回合聚合（runChatLoop 级）', () => {
       undefined,
       undefined,
       'ss-cyc-1',
-    ).then((t) => {
-      loopResult = t;
-      return t;
-    });
+    );
 
-    // 第一轮 LLM + 2 个 dispatch 事件发出（微任务冲刷）
+    // 首轮 LLM + wait_chains 注册等待挂起（微任务冲刷）——两链等待全部在册
     await vi.advanceTimersByTimeAsync(0);
-    const contents = dispatchContents();
-    expect(contents).toHaveLength(2);
-
-    // 周期语境通知（主进程 routeDispatch 落锚点后下发的生产时序）
-    handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
+    expect(__pendingWaitCountForTest()).toBe(2);
 
     // 周期中止注入到达（endCycle 注入载荷的子进程消费半边：user_note + cycleEnded）
     emitChildIpcMessage({
@@ -771,13 +883,20 @@ describe('① 周期中止标记 → 回合聚合（runChatLoop 级）', () => {
       cycleEnded: 'user',
     });
 
-    await loopPromise;
-    // 工具结果 = cycle_ended 标记：两链都被回填（不是 injected、不是 reject）
+    const loopResult = await loopPromise;
+    // wait_chains 等待以 cycle_ended 解除：两链都被回填（不是 injected、不是
+    // reject——工具结果正常回填，allSettled 并行段不进中断分支）
     const round2 = chatStreamMessages()[1]!;
-    const toolMsgs = round2.filter((m) => m.role === 'tool');
-    expect(toolMsgs.map((m) => m.toolCallId)).toEqual(['cA', 'cB']);
-    for (const t of toolMsgs) {
-      expect(JSON.parse(t.content)).toEqual({ status: 'cycle_ended', reason: 'user' });
+    const waitResultMsg = round2.find((m) => m.role === 'tool' && m.toolCallId === 'cW');
+    expect(waitResultMsg).toBeDefined();
+    const parsed = JSON.parse(waitResultMsg!.content) as {
+      done: Array<{ taskId: string; status: string; body: string }>;
+      notes: string[];
+    };
+    expect(parsed.done.map((d) => d.taskId)).toEqual(ids);
+    for (const entry of parsed.done) {
+      expect(entry.status).toBe('cycle_ended');
+      expect(JSON.parse(entry.body)).toEqual({ status: 'cycle_ended', reason: 'user' });
     }
     // 周期结束说明经 [用户中途补充] 进入聚合轮上下文（部分结果语境）
     expect(

@@ -10,7 +10,8 @@
 //
 // 设计纪律：
 //   - icon/label/tone 语义单源 = lib/sub-agent-entry.ts 的 entryVisualFor——
-//     本组件零映射表，只做 EntryIcon → lucide 组件的渲染映射
+//     本组件零状态映射表；EntryIcon → lucide 组件的渲染映射也收敛到
+//     entry-icon 共用模块（D5，与回执行 ReceiptRow 同一查表）
 //   - toneCls 六档与 ToolCallChip / 徽章 tone 同源（§9.2 不新造色，P3-R6：
 //     accent 取 BADGE_TONE_CLASSES.accent 同对 token、violet 沿用旧 chip 对）
 //   - 不可展开（锁 9 / §9.4）：点击整行走运行面板定位（focusChain，面板自动
@@ -19,18 +20,7 @@
 //   - 旧 chip 的活动提示 / 最后活动指示 / 每秒跳动计时器 / 自动展开 / 展开
 //     箭头均随 §9.4 退役——耗时显示随重渲染刷新（lane 推送 ≥5s/链 + 任务行
 //     事件驱动），不再本地武装 timer
-import {
-  Clock,
-  CircleCheck,
-  CircleSlash,
-  CircleX,
-  Hourglass,
-  Loader2,
-  PanelRightOpen,
-  PauseCircle,
-  Send,
-} from 'lucide-react';
-import { useRef } from 'react';
+import { PanelRightOpen } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import type { AggregatedDispatch } from '../../lib/stream-aggregator';
 import {
@@ -38,11 +28,13 @@ import {
   entryElapsedMs,
   entryToolCount,
   entryVisualFor,
-  type EntryIcon,
+  firstLine,
+  formatElapsed,
   type EntryTone,
   type EntryVisual,
 } from '../../lib/sub-agent-entry';
 import { BADGE_TONE_CLASSES } from '../ui/Badge';
+import { ENTRY_ICON } from './entry-icon';
 import { useTaskStore } from '../../stores/task.store';
 import { useLaneStore } from '../../stores/lane.store';
 import { useRunPanelStore } from '../../stores/run-panel.store';
@@ -54,27 +46,7 @@ export interface SubAgentEntryProps {
   taskId: string | undefined;
   /** 链所属周期号（点击定位键；未分组 / 空窗 = null） */
   cycleNo: number | null;
-  /**
-   * 断开定格（Task 5 气泡衔接）：rolled 行的条目定格为断开瞬间的呈现——
-   * 首次收到 frozen=true 的那一帧快照 visual / 摘要 / 元信息（capture-on-flip），
-   * 此后链继续推进不再改写；历史加载时已 rolled 的行即 mount 帧快照
-   * （spec §9.1「同一条链在两个气泡里各有一个视图，旧气泡里的定格为断开时刻
-   * 的状态」）。live 条目（新气泡承接块）frozen 缺省 false。
-   */
-  frozen?: boolean;
 }
-
-/** EntryIcon → lucide 组件（纯渲染映射；语义单源在 entryVisualFor） */
-const ENTRY_ICON: Record<EntryIcon, typeof Clock> = {
-  clock: Clock,
-  loader: Loader2,
-  hourglass: Hourglass,
-  'circle-check': CircleCheck,
-  'pause-circle': PauseCircle,
-  'circle-slash': CircleSlash,
-  'circle-x': CircleX,
-  send: Send,
-};
 
 /**
  * toneCls 六档（预览 A/B 组定值——§9.2 与 ToolCallChip、徽章 tone 同源）：
@@ -85,39 +57,22 @@ const ENTRY_ICON: Record<EntryIcon, typeof Clock> = {
  * ⚠️ P3-R12 约束（改 BADGE_TONE_CLASSES.neutral 前必读）：neutral 必须是
  * `bg-surface-3`——生产气泡（AgentStreamBubble）底色是 surface-2，条目若取
  * surface-2 则行面与气泡同色「消失」（排队/已中断/已派出/终态未知四格）。
- * 徽章与条目共用同源表，故 neutral 只能维持 surface-3（已获用户确认的补丁
- * 预览方案 B）。
+ * 徽章、条目与回执行（ReceiptRow 的 tone 淡底同样引本表）三方共用同源表，
+ * 故 neutral 只能维持 surface-3（已获用户确认的补丁预览方案 B）。
  */
 const ENTRY_TONE_CLS: Record<EntryTone, string> = BADGE_TONE_CLASSES;
 
-/** 摘要/原因取首个非空行（超宽由 CSS truncate 收口——与旧 chip 结果摘要同纪律） */
-function firstLine(text: string): string | null {
-  const line = text
-    .split('\n')
-    .map((l) => l.trim())
-    .find((l) => l.length > 0);
-  return line ?? null;
-}
-
-/** 耗时格式（预览 A/B 组定值：「X分 Y秒」，秒补零） */
-function formatElapsed(ms: number): string {
-  const totalSec = Math.max(0, Math.floor(ms / 1000));
-  const min = Math.floor(totalSec / 60);
-  const sec = totalSec % 60;
-  return `${min}分 ${String(sec).padStart(2, '0')}秒`;
-}
-
-/** 一帧的呈现快照（断开定格的最小面：状态视觉 + 摘要 + 右侧元信息） */
+/** 条目单次渲染的呈现面（状态视觉 + 摘要 + 右侧元信息；逐渲染重算——旧定格快照机制已退役） */
 interface EntrySnapshot {
   visual: EntryVisual;
   summary: string | null;
-  /** 摘要是否走「失败原因」位（error 色——与摘要同帧冻结，否则色与文案错配） */
+  /** 摘要是否走「失败原因」位（error 色——与摘要取自同一次渲染的同一份数据，否则色与文案错配） */
   summaryIsReason: boolean;
   elapsedMs: number | null;
   toolCount: number | null;
 }
 
-export function SubAgentEntry({ segment, taskId, cycleNo, frozen = false }: SubAgentEntryProps) {
+export function SubAgentEntry({ segment, taskId, cycleNo }: SubAgentEntryProps) {
   // store 订阅粒度（接口冻结）：taskId 缺 → undefined 不订阅具体行
   const task = useTaskStore((s) => (taskId !== undefined ? s.tasks.find((t) => t.id === taskId) : undefined));
   const live = useLaneStore((s) => (taskId !== undefined ? s.laneStatusByTask.get(taskId) : undefined));
@@ -149,12 +104,7 @@ export function SubAgentEntry({ segment, taskId, cycleNo, frozen = false }: SubA
     toolCount,
   };
 
-  // 断开定格（capture-on-flip，Task 5）：首次收到 frozen 的那一帧存快照，之后
-  // 一律按快照渲染——旧气泡条目不再随链推进改写（store 订阅照旧，只是不消费）。
-  // 历史会话加载时该行为已 rolled → mount 帧即快照（等价「断开时刻的最优值」）。
-  const frozenSnapshot = useRef<EntrySnapshot | null>(null);
-  if (frozen && frozenSnapshot.current === null) frozenSnapshot.current = current;
-  const shown = frozen ? frozenSnapshot.current ?? current : current;
+  const shown = current;
 
   const StatusIcon = ENTRY_ICON[shown.visual.icon];
   const isExecutingVisual = shown.visual.icon === 'loader';
@@ -214,9 +164,7 @@ export function SubAgentEntry({ segment, taskId, cycleNo, frozen = false }: SubA
         size={12}
         strokeWidth={1.75}
         aria-hidden
-        // 定格条目不再转（Task 5 评审 Minor ⑥）：已断开的旧气泡若还在转，等于
-        // 视觉上宣称「这条链此刻仍活着」，与定格语义相反
-        className={isExecutingVisual && !frozen ? 'animate-spin' : undefined}
+        className={isExecutingVisual ? 'animate-spin' : undefined}
       />
       {/* 子 agent 名占工具名位（text-primary 同位同色，非等宽——§9.1） */}
       <span className="shrink-0 text-primary">{segment.subAgentName}</span>

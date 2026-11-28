@@ -60,6 +60,12 @@ beforeEach(() => {
     `INSERT INTO sessions (id, workspace_id, title, title_auto, kind, settings_json, created_at, updated_at)
      VALUES ('!room:home', 'ws', 'T', 0, 'chat', NULL, ?, ?)`,
   ).run(Date.now(), Date.now());
+  // PM 是会话 leader（isSessionLeader 门控）：拉起失败的链要入周期锚点，其
+  // 例外回执才能经投递队列叫起队长（无 leader 行 → cycleOpen=false → 只落行）
+  db.prepare(
+    `INSERT INTO session_members (session_id, instance_id, is_leader, added_at)
+     VALUES ('!room:home', 'inst-pm', 1, ?)`,
+  ).run(Date.now());
   __resetDispatchRegistryForTest();
 });
 
@@ -148,15 +154,13 @@ describe('routeDispatch 目标成员无 runner → 自动拉起（D1 回归锁�
     expect(ensureRunner).toHaveBeenCalledWith('inst-sub');
     // 无 runner 注册 → 子任务不派发
     expect(runners.has('inst-sub')).toBe(false);
-    // PM 收到 failed 回执（routeTaskReply 同款通道）——等待方被唤醒，死锁打破
-    expect(pmRunner.notifyTaskReply).toHaveBeenCalledWith(
-      expect.objectContaining({
-        taskId: 'task-d1-fail',
-        status: 'failed',
-      }),
-    );
-    // PM 自身不被误派发子任务
-    expect(pmRunner.executeTask).not.toHaveBeenCalled();
+    // PM 知晓失败（2026-11-26 统一投递：notifyTaskReply 通道退役——派发不再
+    // 等待后无等待者接它，失败经投递队列例外立即叫起，队长在忙则被注入）
+    expect(pmRunner.notifyTaskReply).not.toHaveBeenCalled();
+    expect(pmRunner.executeTask).toHaveBeenCalledTimes(1);
+    const wakeTask = pmRunner.executeTask.mock.calls[0]![0] as { turnKind?: string; body: string };
+    expect(wakeTask.turnKind).toBe('wake');
+    expect(wakeTask.body).toContain('- task-d1-fail（失败）：');
   });
 
   it('runner 已在位 → 直接派发，不触发 ensureRunner（避免无效拉起，现状绿）', async () => {

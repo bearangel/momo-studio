@@ -41,7 +41,7 @@ import { createLLMProvider } from '../../src/main/agent/llm-provider';
 import { runTaskChatLoop, type RuntimeContext } from '../../src/main/agent/runtime-entry';
 import { __setStreamRetryDelaysForTest } from '../../src/main/agent/runtime-entry';
 import type { RuntimeConfig, TaskConfig, ExpandedImageItem } from '../../src/main/agent/runtime-config';
-import { executeDispatch, handleTaskReplyIpc } from '../../src/main/agent/dispatch-wait';
+import { executeDispatch, handleTaskReplyIpc, waitForTaskReply } from '../../src/main/agent/dispatch-wait';
 import { buildToolRegistry } from '../../src/main/agent/tools';
 import {
   __setMemoryProviderForTest,
@@ -911,11 +911,10 @@ describe('handleTaskReplyIpc（PM 侧 task-reply IPC 消费，Task 13 A 线）',
       subAgents: [{ slug: 'worker', assignmentId: 'inst-worker', description: '执行者' }],
     });
 
-    const dispatchPromise = executeDispatch(
-      'worker', '干活', config, undefined, undefined, boundarySessId,
-    ).catch((err: Error) => {
-      throw err;
-    });
+    // 派发不等待（2026-11-26 §6.2）后 executeDispatch 不注册等待——等待由
+    // waitForTaskReply 显式注册（wait_chains 同款原语），锁「camelCase →
+    // snake_case 转换 + 按 task_id 精确 resolve」的 IPC 消费契约
+    executeDispatch('worker', '干活', config, undefined, undefined, boundarySessId);
 
     // 从捕获的内部事件里取 dispatch 的 task_id（子进程侧不可预知）
     const dispatchEvt = sentIpc.find(
@@ -925,13 +924,21 @@ describe('handleTaskReplyIpc（PM 侧 task-reply IPC 消费，Task 13 A 线）',
     ) as { content: { task_id: string } };
     expect(dispatchEvt).toBeDefined();
 
+    const pending = waitForTaskReply(
+      dispatchEvt.content.task_id,
+      'worker',
+      config,
+      boundarySessId,
+      undefined,
+    );
+
     // 模拟主进程 AgentRunner.notifyTaskReply 下发的 IPC 消息（camelCase）
     handleTaskReplyIpc({
       type: 'task-reply',
       reply: { taskId: dispatchEvt.content.task_id, status: 'completed', body: '干完了', toolCallsUsed: 3 },
     });
 
-    await expect(dispatchPromise).resolves.toEqual({ taskId: dispatchEvt.content.task_id, status: 'completed', body: '干完了', toolCallsUsed: 3 });
+    await expect(pending).resolves.toEqual({ taskId: dispatchEvt.content.task_id, status: 'completed', body: '干完了', toolCallsUsed: 3 });
   });
 
   it('非 task-reply 消息（shutdown / task-config）→ 忽略不抛错', () => {

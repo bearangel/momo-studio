@@ -389,19 +389,19 @@ describe('agent/builtin-tools getDispatchToolDefs（主→子调度工具）', (
     ];
     const defs = getDispatchToolDefs(subs);
     expect(defs.map((d) => d.name)).toEqual(['dispatch:coder', 'dispatch:reviewer']);
-    // C1-I2：描述 = 子 agent 描述 + 恢复等待纪律（原文精确锁）
+    // Task 8（2026-11-26 §6.10）：描述 = 子 agent 描述 + 不等待口径（原文精确锁）
     expect(defs[0]!.description).toBe(
-      '写代码。被中途输入打断后，若决策无需改动链，用 wait_chains 恢复等待；勿对在途工作重新 dispatch。',
+      '写代码。派出后立即返回，结果到达后系统会自动通知你。',
     );
     expect(defs[0]!.inputSchema.required).toEqual(['task']);
   });
 
-  it('sub 描述为空时回退到通用描述（纪律句同样追加）', () => {
+  it('sub 描述为空时回退到通用描述（不等待口径句同样追加）', () => {
     const defs = getDispatchToolDefs([
       { slug: 'worker', assignmentId: 'inst-worker', description: '' },
     ]);
     expect(defs[0]!.description).toBe(
-      '调度子 agent: worker。被中途输入打断后，若决策无需改动链，用 wait_chains 恢复等待；勿对在途工作重新 dispatch。',
+      '调度子 agent: worker。派出后立即返回，结果到达后系统会自动通知你。',
     );
   });
 

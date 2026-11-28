@@ -47,14 +47,17 @@ vi.mock('../../src/main/agent/llm-provider', () => ({
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
+import { insertMessage } from '../../src/main/storage/messages/repo';
 import { buildCycleTurnContext } from '../../src/main/agent/cycle-lifecycle';
+import { buildReceiptMeta } from '../../src/main/agent/receipt-meta';
 import {
   cacheReplayReceipts,
   getCachedReceipt,
   sessionCycleCtx,
   cycleGuardScope,
-  handleCycleGuardResponseIpc,
   executeWaitChains,
+  markLocalInFlight,
+  __localInFlightForTest,
   WAIT_RECEIPTS_CAP,
   __resetCycleStateForTest,
   __pendingWaitCountForTest,
@@ -343,6 +346,35 @@ describe('AgentRunner task-config IPC 透传（跨进程契约锁）', () => {
 
     expect(taskConfigPayload(child)).not.toHaveProperty('cycleCtx');
   });
+
+  it('TaskConfig.turnKind → child.send 载荷携带 turnKind: \'wake\' 原样透传（叫起回合线协议锁）', async () => {
+    const { runner, child } = await mkRunner();
+    await runner.executeTask({
+      taskId: null,
+      executionSessionId: sessChatId,
+      body: '叫起',
+      streamSessionId: 'ss-wake-tk',
+      turnKind: 'wake',
+    });
+
+    expect(taskConfigPayload(child)).toMatchObject({
+      type: 'task-config',
+      streamSessionId: 'ss-wake-tk',
+      turnKind: 'wake',
+    });
+  });
+
+  it('TaskConfig 无 turnKind（普通回合）→ 载荷不带该字段（旧线协议零变化）', async () => {
+    const { runner, child } = await mkRunner();
+    await runner.executeTask({
+      taskId: null,
+      executionSessionId: sessChatId,
+      body: 'hi',
+      streamSessionId: 'ss-plain-tk',
+    });
+
+    expect(taskConfigPayload(child)).not.toHaveProperty('turnKind');
+  });
 });
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -369,6 +401,19 @@ describe('cacheReplayReceipts（回执重放入缓存）', () => {
     } finally {
       process.send = originalSend;
     }
+  });
+
+  it('重放回执逐条清除本地在途标记（AL-R13：队长空闲→链完成→叫起→追问不被「上一轮仍在进行中」拒绝）', () => {
+    // 场景：上一回合派出的链在其空闲期落定（终态回执进不了 handleTaskReply
+    // 的清除点——主进程只把回执推给正在跑的回合）；队长的运行时是常驻的，
+    // 本地在途集跨回合存活。不清的话新回合重放该链回执后，追问会被永久拒绝。
+    markLocalInFlight('t-9');
+    expect(__localInFlightForTest()).toContain('t-9');
+    cacheReplayReceipts([
+      { taskId: 't-9', status: 'completed', body: '结果', toolCallsUsed: 5 },
+    ]);
+    // 重放即视为该链本轮已落定——本地在途标记逐条清除（AL-R13 控制方裁定）
+    expect(__localInFlightForTest()).not.toContain('t-9');
   });
 
   it('空数组 → no-op 不抛不写', () => {
@@ -436,6 +481,72 @@ describe('applyCycleCtxFromTaskConfig（task-config 消费）', () => {
         cycleCtx: { cycleNo: 3, taskIds: [], receipts: [] },
       }),
     ).not.toThrow();
+  });
+
+  // ── 终审 N1（修复波）：无 cycleCtx 的顶层回合启动清本会话的本地在途标记 ──
+  // 场景：队长空闲等待子 agent 时用户点「停止」——会话停止按 D14 不落回执、
+  // 不投递，常驻运行时里的本地在途标记因此永不清除（生产清除点只有回执注入
+  // drain 与回合启动重放〔仅当周期未闭合〕），之后对被停的链 dispatch_followup
+  // 一律被「上一轮仍在进行中」拒绝。依据：会话没有未闭合周期时不可能有合法
+  // 在途链（主进程注册表仍是重复轮的权威），顶层回合（taskId=null）启动即整
+  // 会话清除；子任务派发回合（taskId 非空）与带 cycleCtx 的回合不受此判定。
+  it('无 cycleCtx 的顶层回合（taskId=null）启动清掉本会话的在途标记；别的会话不动', () => {
+    markLocalInFlight('t-n1-self', sessChatId);
+    markLocalInFlight('t-n1-other', 'sess-n1-another');
+    expect(__localInFlightForTest()).toContain('t-n1-self');
+
+    applyCycleCtxFromTaskConfig({
+      type: 'task-config',
+      taskId: null,
+      executionSessionId: sessChatId,
+      body: '让刚才那条继续做，改用方案 B',
+      streamSessionId: 'ss-apply-n1',
+    });
+
+    // 本会话：周期已闭合（无 cycleCtx）→ 不可能有合法在途链——整会话清除
+    expect(__localInFlightForTest()).not.toContain('t-n1-self');
+    // 别的会话的标记不受本回合启动影响
+    expect(__localInFlightForTest()).toContain('t-n1-other');
+  });
+
+  it('子任务派发回合（taskId 非空、无 cycleCtx）不清本会话的在途标记', () => {
+    markLocalInFlight('t-n1-sub', sessChatId);
+
+    applyCycleCtxFromTaskConfig({
+      type: 'task-config',
+      taskId: 'T-host-task',
+      executionSessionId: sessChatId,
+      body: '子任务',
+      streamSessionId: 'ss-apply-n1-sub',
+    });
+
+    // 子任务派发回合的在途链不属于顶层会话语境——不清理
+    expect(__localInFlightForTest()).toContain('t-n1-sub');
+  });
+
+  it('周期未闭合（带 cycleCtx）→ 在途标记只按回执重放逐条清，未重放的在途链保留', () => {
+    markLocalInFlight('t-n1-replayed', sessChatId);
+    markLocalInFlight('t-n1-still', sessChatId);
+
+    applyCycleCtxFromTaskConfig({
+      type: 'task-config',
+      taskId: null,
+      executionSessionId: sessChatId,
+      body: '继续',
+      streamSessionId: 'ss-apply-n1-cyc',
+      cycleCtx: {
+        cycleNo: 2,
+        taskIds: ['t-n1-replayed', 't-n1-still'],
+        receipts: [
+          { taskId: 't-n1-replayed', status: 'completed', body: '结果', toolCallsUsed: 0 },
+        ],
+      },
+    });
+
+    // 重放的链本轮已落定——逐条清（既有 AL-R13 语义）
+    expect(__localInFlightForTest()).not.toContain('t-n1-replayed');
+    // 周期未闭合：未重放的链可能真的在途——保留，不得整会话清除
+    expect(__localInFlightForTest()).toContain('t-n1-still');
   });
 });
 
@@ -563,25 +674,8 @@ describe('runTaskChatLoop 接线锁（首次 LLM 请求前应用周期语境）'
     vi.useFakeTimers();
     vi.mocked(createLLMProvider).mockReset();
     __setMemoryProviderForTest(stubMemoryProvider);
-    // process.send 拦截：内部事件照收 + 守卫查询自动应答 allow——模拟真实主
-    // 进程 routeCycleGuardQuery 裁决回路（agent-threads 项目 env 哨兵
-    // MOMO_RUNTIME_CHILD=1 使守卫真实发火：注册 waiter + 5s 计时器；fake
-    // timers 下无人应答即永挂。与 wait-chains.test.ts ①的共同点仅在「按真实
-    // 主进程行为答 allow」——那边是测试体在受控时点手动应答，此处是拦截器
-    // 看到守卫查询即自动应答，无时序依赖）
-    process.send = ((msg: unknown): boolean => {
-      const m = msg as { type?: string; eventType?: string };
-      if (m?.type === 'momo-internal-event' && m.eventType === 'io.momo-studio.cycle-guard-query') {
-        const content = (msg as { content?: { session_id?: unknown; cycle_no?: unknown } }).content;
-        handleCycleGuardResponseIpc({
-          type: 'cycle-guard-response',
-          sessionId: typeof content?.session_id === 'string' ? content.session_id : '',
-          cycleNo: typeof content?.cycle_no === 'number' ? content.cycle_no : 0,
-          decision: 'allow',
-        });
-      }
-      return true;
-    }) as NonNullable<typeof process.send>;
+    // process.send 拦截：内部事件照收（回合末守卫查询已随守卫退役——无需应答）
+    process.send = ((): boolean => true) as NonNullable<typeof process.send>;
   });
   afterEach(() => {
     vi.useRealTimers();
@@ -621,8 +715,8 @@ describe('runTaskChatLoop 接线锁（首次 LLM 请求前应用周期语境）'
       makeRunConfig(),
       makeRunContext(),
     );
-    // 冲刷真实 IO 轮次（ensureSandboxProbed 的 spawn 探测）；守卫查询由
-    // process.send 拦截器自动应答 allow——无需手动应答
+    // 冲刷真实 IO 轮次（ensureSandboxProbed 的 spawn 探测）——回合直接收尾，
+    // 无守卫查询（守卫已退役）
     await vi.advanceTimersByTimeAsync(500);
     await loopPromise;
 
@@ -662,5 +756,79 @@ describe('runTaskChatLoop 接线锁（首次 LLM 请求前应用周期语境）'
     expect(snapshots).toHaveLength(1);
     expect(snapshots[0]!.cycle).toBeUndefined();
     expect(snapshots[0]!.receiptBody).toBeUndefined();
+  });
+
+  it('叫起回合（turnKind wake）历史重建带最新回执行；普通回合剔除（I-4 接线锁，经真实 runTaskChatLoop）', async () => {
+    // 锁两处接线：① runTaskChatLoop 第 12 参 turnKind 透传（:2738——摘掉即
+    // turnKind 恒 undefined，wake 用例落入普通分支）；② runChatLoop 的 wake
+    // 重建选项（:1082——摘掉即恒 excludeTrailingOwnerRow，最新回执行被剔）。
+    // 预置回执行（生产标记 buildReceiptMeta，D18 修复后形态：system 行 +
+    // context_json 结构化标记 + 无流 id）——它是时序最后的用户轮：
+    //   普通回合 excludeTrailingOwnerRow 剔掉它（当前轮输入防双拼的既有语义）
+    //   wake 回合不剔（时序末位用户轮正是本轮输入的最新回执行）
+    // 正文用回执行专属标记（本轮 body 不含）——断言只认回执行，不被当前轮
+    // 输入污染。
+    insertMessage({
+      sessionId: sessChatId,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body: '【dispatch 回执自动送达】任务链 t-rc（第 1 轮）已完成。--- 回执正文 ---\nRXQ7 回执行专属正文\n--- 回执结束 ---',
+      taskId: 't-rc',
+      contextJson: buildReceiptMeta({ kind: 'receipt', taskId: 't-rc', round: 1, status: 'completed' }),
+    });
+
+    const captureFirstRound = (): { messages: Array<{ role: string; content: string }> } => {
+      const state: { messages: Array<{ role: string; content: string }> } = { messages: [] };
+      vi.mocked(createLLMProvider).mockReturnValue({
+        chat: vi.fn(),
+        chatStream: vi.fn(async function* (
+          messages: Array<{ role: string; content: string }>,
+        ): AsyncGenerator<StreamDelta> {
+          state.messages = messages.map((m) => ({ role: m.role, content: m.content ?? '' }));
+          yield { type: 'text', content: '已读到回执' };
+          yield { type: 'done', finishReason: 'stop' };
+        }),
+      } as never);
+      return state;
+    };
+
+    // wake 回合：首轮请求含回执行（历史重建不剔时序末位用户轮）
+    const wakeState = captureFirstRound();
+    const wakeLoop = runTaskChatLoop(
+      {
+        type: 'task-config',
+        taskId: null,
+        executionSessionId: sessChatId,
+        body: '【子 agent 结果已返回】\n- t-rc（已完成）：结果 R 首行\n请继续处理。',
+        streamSessionId: 'ss-wake-wire-1',
+        turnKind: 'wake',
+      },
+      makeRunConfig(),
+      makeRunContext(),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    await wakeLoop;
+    expect(
+      wakeState.messages.some((m) => m.role === 'user' && m.content.includes('RXQ7')),
+    ).toBe(true);
+
+    // 对照（变异另一半）：普通回合同一 DB 形态 → 时序末位用户轮被剔（不含回执行）
+    const normalState = captureFirstRound();
+    const normalLoop = runTaskChatLoop(
+      {
+        type: 'task-config',
+        taskId: null,
+        executionSessionId: sessChatId,
+        body: '继续',
+        streamSessionId: 'ss-wake-wire-2',
+      },
+      makeRunConfig(),
+      makeRunContext(),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    await normalLoop;
+    expect(
+      normalState.messages.some((m) => m.role === 'user' && m.content.includes('RXQ7')),
+    ).toBe(false);
   });
 });

@@ -13,6 +13,11 @@
 //     字段（sender='owner' / eventType='m.room.message' / body=正文）
 //
 // 九场景矩阵 + seq 乱序（plan Task 1 Step 1 全清单）。
+//
+// Task 13-D2b 补锁（L41）：回执行去重键（receiptIdentity 三元组）的回归锁——
+// 同链同轮先 needs_input（被注入）后 cancelled（只落行）两行各呈现恰一次；
+// 修复环 1 补 needs_input 回执行落行（生产恒落行）：收集侧 / 读侧任一侧键
+// 退化（status 定格 completed）也各有红线。
 import { describe, it, expect, vi, beforeEach, afterEach, beforeAll, afterAll } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -43,6 +48,7 @@ import {
   rebuildSessionContext,
   INTERRUPTED_TOOL_RESULT,
 } from '../../src/main/agent/turn-reconstructor';
+import { buildReceiptMeta, type ReceiptStatus } from '../../src/main/agent/receipt-meta';
 
 // === DB 测试夹具（global-defaults 模式） ===
 
@@ -308,6 +314,33 @@ describe('turn-reconstructor：九场景矩阵', async () => {
     ]);
     // Task 6 审查修复：steers[] 元素 = {body} 形状（原文 + 可选 context 元数据）
     expect(turn.steers).toEqual([{ body: '记得补测试' }]);
+    expect(turn.degenerate).toBe(false);
+  });
+
+  it('7b. 带回执标记的 steer 事件未 drain → 重放项保留 receipt 标记（C10：续跑重放走回执分支）', async () => {
+    insertOwnerMessage(SESSION_ID, '聚合收尾');
+    startStream('ss-steer-receipt');
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-steer-receipt', delta: '进行中' });
+    __flushEventBufferForTest();
+    // 回执注入事件（落库形状三键——stream-relay steer 分支的 payload；
+    // 主进程下发回执但断点前未 drain——崩溃续跑的重放输入）
+    insertRawEvent(
+      streamMessageId('ss-steer-receipt'),
+      'steer',
+      JSON.stringify({
+        body: '子任务结果：构建通过',
+        receipt: { taskId: 't-r1', round: 1, status: 'completed' },
+      }),
+    );
+
+    const turn = await rebuildTurn('ss-steer-receipt');
+
+    // 未 drain → 进 steers[] 且保留 receipt 标记：续跑重放进 pendingSteers 后
+    // 由 drain 走回执分支（贴回执标签 / 清在途 / 回已读），而非按
+    // [用户中途补充] 重放（不确认、不清在途——历史里双份）
+    expect(turn.steers).toEqual([
+      { body: '子任务结果：构建通过', receipt: { taskId: 't-r1', round: 1, status: 'completed' } },
+    ]);
     expect(turn.degenerate).toBe(false);
   });
 
@@ -835,5 +868,488 @@ describe('rebuildTurn 主消息 context 重放（I1 + M3）', async () => {
       setExpanderDeps({});
       fs.rmSync(badDir, { recursive: true, force: true });
     }
+  });
+});
+
+// ══ D18 回归锁（spec 2026-11-26-autonomous-leader-continuous-reply §6.3/§9 先复现再修清单）══
+// 今天的回执行带独立流 id，rebuildSessionContext 把它当「无输出流族」整族丢弃——
+// 回执永不进入主 agent 后续回合的历史（11-24 设计的「进队长下一回合的历史」实际
+// 未成立）。修复在写侧（persistChainReceipt 落行不再带流 id），读侧「带流 id 的
+// 系统行不当用户轮」规则不变；本用例锁定回执行行形状确实作为用户轮重建在场。
+
+describe('回执行进入会话重建上下文（D18）', () => {
+  /**
+   * 回执行行形状夹具——照抄 persistChainReceipt 落库形态（D18 修复后）：
+   * sender='system' + taskId + context_json 结构化标记，**不带 streamSessionId**
+   * （修复前带独立流 id，被本重建器当「无输出流族」整族丢弃——先红后绿的
+   * 回归锁：红版夹具带 randomUUID() 流 id 时本用例失败，见任务报告）。
+   */
+  function insertReceiptRow(sessionId: string, taskId: string, body: string): void {
+    insertMessage({
+      sessionId,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body,
+      taskId,
+      contextJson: buildReceiptMeta({ kind: 'receipt', taskId, round: 1, status: 'completed' }),
+    });
+  }
+
+  it('回执行作为用户轮进入后续回合的重建上下文', () => {
+    insertReceiptRow(
+      'sess-r',
+      't-9',
+      '【dispatch 回执自动送达】任务链 t-9（第 1 轮）已完成。--- 回执正文 ---\n结果 A\n--- 回执结束 ---',
+    );
+    const ctx = rebuildSessionContext('sess-r', { limitTurns: 20, excludeTrailingOwnerRow: false });
+    expect(ctx.messages).toContainEqual({
+      role: 'user',
+      content: expect.stringContaining('结果 A'),
+    });
+  });
+});
+
+// ══ 回执行去重规则改定（spec 2026-11-26 §6.3 去重口径 / §6.8 忙时注入；
+// 修订 AL-R40 + 13-D1c 修复环 Important 2）══
+// 旧行为：时间窗内的 owner 行一律跳过（既有 steer 行去重）——回执行落库时刻
+// 落在回合窗内时被整条跳过，而忙时注入只发生在「主 agent 在忙」的回合；空闲期
+// 落行的回执行若被后续回合的族窗口盖住也会丢。现行规则（turn-reconstructor.ts
+// owner 行算键处）：回执行（带回执结构化标记的用户行）——会话里存在同键
+// （taskId + 轮次 + 状态，receiptIdentity 三元组）的回执注入事件就跳过（忙时
+// 注入已呈现一次），**不限时间窗**（撞车叫起下回执行先落库、注入落在之后的
+// 回合，窗外不命中会让它在后续上下文里出现两次）；经叫起送达的回执没有注入
+// 事件，仍从回执行呈现（D18 回执行不丢）。
+
+describe('回执行去重：存在同键（taskId + 轮次 + 状态）注入事件即跳过——不限时间窗', () => {
+  /** 本 describe 用独立会话（不与九场景矩阵的 SESSION_ID 互相污染） */
+  const SESS_D = 'sess-d';
+
+  /** 参数化 startStream（独立会话 + 独立流 id） */
+  function startStreamOn(sessionId: string, ssi: string): void {
+    __routeChunkToBufferForTest({
+      type: 'start',
+      streamSessionId: ssi,
+      sessionId,
+      senderAgentId: AGENT_SENDER,
+    });
+  }
+
+  /** 把某行的 created_at 钉到指定毫秒（确定性时间窗，替代自旋等钟） */
+  function pinRowCreatedAt(sessionId: string, where: string, ts: number): void {
+    getDb()
+      .prepare(`UPDATE messages SET created_at = ? WHERE session_id = ? AND ${where}`)
+      .run(ts, sessionId);
+  }
+
+  /**
+   * seed 一族：owner 行 + agent 流族（单条 text 正文）——返回族时间窗
+   * [startTs, endTs]。owner 行钉到窗前（防同毫秒边界反跳污染断言）。
+   */
+  function seedFamily(
+    sessionId: string,
+    ssi: string,
+    text: string,
+  ): { startTs: number; endTs: number } {
+    insertOwnerMessage(sessionId, '发起任务');
+    startStreamOn(sessionId, ssi);
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: ssi, delta: text });
+    __flushEventBufferForTest();
+    const base = getMessageByStreamSessionId(ssi)!;
+    const endRow = getDb()
+      .prepare('SELECT MAX(created_at) AS m FROM message_events WHERE message_id = ?')
+      .get(base.id) as { m: number | null };
+    const startTs = base.createdAt;
+    const endTs = Math.max(endRow.m ?? startTs, startTs);
+    pinRowCreatedAt(sessionId, "sender = 'owner'", startTs - 10);
+    return { startTs, endTs };
+  }
+
+  /** 回执行行（D18 修复后形态：system + 结构化标记 + 无流 id），created_at 钉到 ts。
+   *  status 缺省 completed（L41：同链同轮异状态的用例传别的状态） */
+  function insertReceiptRowAt(
+    sessionId: string,
+    taskId: string,
+    round: number,
+    body: string,
+    ts: number,
+    status: ReceiptStatus = 'completed',
+  ): void {
+    insertMessage({
+      sessionId,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body,
+      taskId,
+      contextJson: buildReceiptMeta({ kind: 'receipt', taskId, round, status }),
+    });
+    pinRowCreatedAt(sessionId, `task_id = '${taskId}' AND sender = 'system'`, ts);
+  }
+
+  /** 族内 steer 注入事件（receipt 载荷——落库形状见 stream-relay steer 分支） */
+  function appendSteerEvent(
+    ssi: string,
+    payload: { body: string; receipt: { taskId: string; round: number; status: string } },
+  ): void {
+    insertRawEvent(streamMessageId(ssi), 'steer', JSON.stringify(payload));
+  }
+
+  function rebuild(sessId: string): ReturnType<typeof rebuildSessionContext> {
+    return rebuildSessionContext(sessId, { limitTurns: 20, excludeTrailingOwnerRow: false });
+  }
+
+  it('窗内落行的回执行：存在同键注入事件即去重（判定不限窗——本例恰在窗内），否则保留', () => {
+    const family = seedFamily(SESS_D, 'ss-d-1', '正文');
+    const rowTs = family.startTs; // 窗内（>= startTs 且 <= endTs，边界为闭区间）
+    insertReceiptRowAt(
+      SESS_D,
+      't-5',
+      1,
+      '【dispatch 回执自动送达】任务链 t-5（第 1 轮）已完成。--- 回执正文 ---\n回执全文\n--- 回执结束 ---',
+      rowTs,
+    );
+    // 无同键注入事件：回执行保留用户轮形态（经叫起送达的回执没有注入事件，
+    // 落库行是唯一呈现形态——D18）
+    expect(
+      rebuild(SESS_D).messages.some((m) => m.role === 'user' && m.content.includes('t-5')),
+    ).toBe(true);
+
+    // 同键注入事件进入族内：回执行去重（注入侧已呈现一次），注入行按状态贴标签
+    appendSteerEvent('ss-d-1', {
+      body: '回执全文',
+      receipt: { taskId: 't-5', round: 1, status: 'completed' },
+    });
+    const ctx = rebuild(SESS_D);
+    expect(
+      ctx.messages.filter(
+        (m) => m.role === 'user' && (m.content.includes('t-5') || m.content.includes('回执全文')),
+      ),
+    ).toHaveLength(1);
+    expect(ctx.messages).toContainEqual({ role: 'user', content: '[子 agent 已返回] 回执全文' });
+  });
+
+  // ── L1（Task 13）：注入行标签逐格锁（§6.8 标签分流） ──
+  // 既有用例只锁了 completed（→ 已返回）与无 receipt（→ 中途补充）两格；
+  // needs_input / cancelled（以及 failed）的标签此前无锁——标签分流改坏
+  // （needs_input 误归「已返回」/ 终态格漏字）本表即红。
+
+  it.each([
+    ['completed', '[子 agent 已返回] '],
+    ['failed', '[子 agent 已返回] '],
+    ['needs_input', '[子 agent 请求裁决] '],
+    ['cancelled', '[子 agent 已返回] '],
+  ] as const)('注入行标签逐格：%s 回执 → 标签「%s」', (status, label) => {
+    const ssi = `ss-l1-${status}`;
+    seedFamily(SESS_D, ssi, '正文');
+    appendSteerEvent(ssi, {
+      body: `回执-${status}`,
+      receipt: { taskId: `t-l1-${status}`, round: 1, status },
+    });
+    expect(rebuild(SESS_D).messages).toContainEqual({
+      role: 'user',
+      content: `${label}回执-${status}`,
+    });
+  });
+
+  // ── L2（Task 13）：同键去重的反例格——键 = receiptIdentity 三元组
+  // （taskId + 轮次 + 状态）；本组两例各自只动一维（taskId / 轮次，状态
+  // 相同），任一不同都不算同键，回执行不得被吞 ──
+
+  it('去重键反例①：异 taskId 的注入事件不吞回执行（两行都在）', () => {
+    const family = seedFamily(SESS_D, 'ss-l2-a', '正文');
+    // 回执行 t-l2a（第 1 轮）落行窗内；族内注入事件是另一条链 t-l2b 的回执
+    insertReceiptRowAt(SESS_D, 't-l2a', 1, '回执正文 甲', family.startTs);
+    appendSteerEvent('ss-l2-a', {
+      body: '注入正文 乙',
+      receipt: { taskId: 't-l2b', round: 1, status: 'completed' },
+    });
+    const ctx = rebuild(SESS_D);
+    // 去重键含 taskId：异链注入（taskId 不同、轮次与状态相同）不算同键——回执行保留
+    expect(ctx.messages).toContainEqual({
+      role: 'user',
+      content: expect.stringContaining('回执正文 甲'),
+    });
+    // 注入行本身也按标签呈现（不被「保留的回执行」顶掉）
+    expect(ctx.messages).toContainEqual({ role: 'user', content: '[子 agent 已返回] 注入正文 乙' });
+  });
+
+  it('去重键反例②：同 taskId 异轮次的注入事件不吞回执行（两行都在）', () => {
+    const family = seedFamily(SESS_D, 'ss-l2-c', '正文');
+    // 回执行 t-l2c 第 1 轮落行窗内；族内注入事件是同链第 2 轮的回执
+    insertReceiptRowAt(SESS_D, 't-l2c', 1, '回执正文 第一轮', family.startTs);
+    appendSteerEvent('ss-l2-c', {
+      body: '注入正文 第二轮',
+      receipt: { taskId: 't-l2c', round: 2, status: 'completed' },
+    });
+    const ctx = rebuild(SESS_D);
+    // 去重键含轮次：taskId 与状态相同、轮次不同（1 ≠ 2）不算同键——第 1 轮回执行保留
+    expect(ctx.messages).toContainEqual({
+      role: 'user',
+      content: expect.stringContaining('回执正文 第一轮'),
+    });
+    expect(ctx.messages).toContainEqual({ role: 'user', content: '[子 agent 已返回] 注入正文 第二轮' });
+  });
+
+  // ── L32（Task 13）：同键去重的正例格——读侧（owner 行算键处）与
+  // 收集侧（rebuildStreamMessages 收集 receiptSteerKeys）键须同构。上面的
+  // 反例只覆盖收集侧；读侧单独丢轮次（键的轮次维定格成 1）时「第 2 轮
+  // 回执行 + 同链同轮第 2 轮注入」不去重、回执双份呈现，且既有用例全绿
+  // ——本正例把该变异变成红线 ──
+
+  it('去重正例：同链同轮（第 2 轮）回执行 + 同键第 2 轮注入事件 → 去重只剩注入行', () => {
+    const family = seedFamily(SESS_D, 'ss-l32', '正文');
+    // 第 2 轮回执行落行窗内；族内注入事件是同链同轮（第 2 轮）的回执——
+    // 同键 receiptIdentity(t-l32, 2, completed)，忙时注入已呈现一次，落库行必须被读侧去重吞掉
+    insertReceiptRowAt(SESS_D, 't-l32', 2, '回执正文 第二轮', family.startTs);
+    // F45（Task 13）前置自证（同文件旧用例的两步写法）：注入事件缺席时第 2
+    // 轮回执行照常呈现恰一次——否则「解析器拒绝 round > 1 → 注入事件与去重
+    // 键双双缺席 → 回执行被既有 steer 行去重整条吞掉，只剩注入行」与「去重
+    // 只剩注入行」殊途同归，本文件全绿
+    expect(
+      rebuild(SESS_D).messages.filter((m) => m.role === 'user' && m.content.includes('第二轮')),
+    ).toHaveLength(1);
+    appendSteerEvent('ss-l32', {
+      body: '注入正文 第二轮',
+      receipt: { taskId: 't-l32', round: 2, status: 'completed' },
+    });
+    const ctx = rebuild(SESS_D);
+    // 恰一次呈现：只剩注入行（读侧丢轮次的变异下，回执行键的轮次维定格成 1，
+    // 与注入事件键的轮次 2 不匹配 → 落库行复活成双份，本断言红）
+    expect(
+      ctx.messages.filter((m) => m.role === 'user' && m.content.includes('第二轮')),
+    ).toHaveLength(1);
+    expect(ctx.messages).toContainEqual({ role: 'user', content: '[子 agent 已返回] 注入正文 第二轮' });
+  });
+
+  // ── L41（13-D1c 复审 Minor N1）：去重键含状态（receiptIdentity 三元组的
+  // 状态维）。同链同轮先 needs_input（被注入）后 cancelled（只落行、未被注入）
+  // 是两条回执——两类回执行都落行（生产里 needs_input 的回执行恒落行，
+  // settle 落行与注入呈现是两条独立面），事件顺序按生产（行先落、注入事件
+  // 后到）。needs_input 行是「单侧键退化」的判别点：收集侧 / 读侧任一侧把
+  // status 定格 completed 都会让它躲过同键注入的吞并而复活（needs_input 行
+  // 断言红）；两侧同时退回二元时 cancelled 行被注入键命中吞掉（cancelled
+  // 行断言红）——三个变异各有独立红线。
+
+  it('去重键含状态：同链同轮 needs_input 注入 + cancelled 只落行 → 两行各呈现恰一次', () => {
+    const family = seedFamily(SESS_D, 'ss-l41', '正文');
+    // 两类回执行落行（同链同轮；cancelled 未被注入、needs_input 的呈现由
+    // 注入承担）——顺序按生产：settle 落行在前、注入事件在后
+    insertReceiptRowAt(SESS_D, 't-l41', 1, '回执正文 已取消', family.startTs, 'cancelled');
+    insertReceiptRowAt(SESS_D, 't-l41', 1, '回执正文 需裁决', family.startTs, 'needs_input');
+    // 前置自证（同文件两步写法）：注入事件缺席时 cancelled 回执行照常呈现
+    // 恰一次——否则「解析器拒收 → 键双双缺席 → 行被既有 steer 行去重吞掉」
+    // 与「去重」殊途同归，本文件全绿
+    expect(
+      rebuild(SESS_D).messages.filter((m) => m.role === 'user' && m.content.includes('已取消')),
+    ).toHaveLength(1);
+    // 同链同轮 needs_input 的注入事件进入族内
+    appendSteerEvent('ss-l41', {
+      body: '注入正文 裁决',
+      receipt: { taskId: 't-l41', round: 1, status: 'needs_input' },
+    });
+    const ctx = rebuild(SESS_D);
+    // needs_input 注入行恰一次（裁决标签呈现）
+    expect(ctx.messages).toContainEqual({ role: 'user', content: '[子 agent 请求裁决] 注入正文 裁决' });
+    // needs_input 回执行被同键（三元组）注入吞掉——不再以回执行形态出现；
+    // 只退收集侧 / 只退读侧（status 定格 completed）的变异下该行复活，本断言红
+    expect(
+      ctx.messages.filter((m) => m.role === 'user' && m.content.includes('回执正文 需裁决')),
+    ).toHaveLength(0);
+    // cancelled 回执行不被 needs_input 的注入误跳（键含状态）——之后回合的
+    // 上下文里仍恰一次；两侧同时退回二元时该行被注入键命中吞掉，本断言红
+    expect(
+      ctx.messages.filter((m) => m.role === 'user' && m.content.includes('已取消')),
+    ).toHaveLength(1);
+  });
+});
+
+// ══ 人工答复行进历史（终审 N2 修复波）══
+// 既有骨架判定 `mapsToUser && !row.streamSessionId` 才把一行当 user 单位——而
+// 答复行（human-answer-inject.ts 落库形状）是 sender='system' + eventType=
+// 'human_answer' + **带流 id**，被当「无输出流族」整行丢弃：答复回合看不到它
+// 前面的回执行（被 excludeTrailingOwnerRow 当「当前轮输入」剔掉的正是答复行
+// 修后归位——它就是当前轮输入），之后任何回合也看不到答复文本。修法（一行）：
+// `mapsToUser && (!row.streamSessionId || row.eventType === 'human_answer')`。
+// 修后行为：新回合路径上答复行是时序最后的 owner 单位（被
+// excludeTrailingOwnerRow 剔除），它前面的回执行留下；后续回合答复行作为
+// 用户轮呈现一次；忙时注入路径上答复行落在流族窗内、被既有规则当 steer 行
+// 跳过，由 steer 事件呈现一次。
+//
+// 已知残留（终审核实，不构成本修法的回归面，注释留档）：
+//   ① 8 秒合批窗口跨越回合收尾时，答复行既在窗内又没有 steer 事件——后续
+//      回合里不出现（改前也是如此）；
+//   ② 答复行从此占一个「近 2 轮图片重发」窗口位（它的 context_json 无
+//      MessageContext / 回执 / 交接标记，展平步按普通 owner 行入窗）。
+
+describe('人工答复行进历史（终审 N2 修复波）', () => {
+  const SESS_ANS = 'sess-answer';
+  /** 基准毫秒（确定性时序——真实钟远大于该值，族内事件 createdAt 恒在窗内） */
+  const BASE = 1_700_000_000_000;
+
+  function pinCreatedAt(sessionId: string, where: string, ts: number): void {
+    getDb()
+      .prepare(`UPDATE messages SET created_at = ? WHERE session_id = ? AND ${where}`)
+      .run(ts, sessionId);
+  }
+
+  /**
+   * 把某流的族内事件（status_change / text_delta，挂在 agent 流行行上）钉到
+   * 指定毫秒。messages 行 pin 不覆盖 message_events.created_at——族窗的
+   * endTs 取族内事件时刻，不钉会把窗拉到真实钟（远大于 BASE 域），让答复
+   * 行误入窗内走忙时注入路径的窗内去重。
+   */
+  function pinEventsCreatedAt(ssi: string, ts: number): void {
+    getDb()
+      .prepare(
+        `UPDATE message_events SET created_at = ? WHERE message_id IN
+         (SELECT id FROM messages WHERE stream_session_id = ? AND sender LIKE 'agent-%')`,
+      )
+      .run(ts, ssi);
+  }
+
+  /** 答复行（human-answer-inject.ts:45-53 落库形状：system + human_answer + 带流 id） */
+  function insertAnswerRow(sessionId: string, ssi: string, body: string, ts: number): void {
+    insertMessage({
+      sessionId,
+      sender: 'system',
+      eventType: 'human_answer',
+      body,
+      streamSessionId: ssi,
+    });
+    pinCreatedAt(sessionId, `stream_session_id = '${ssi}'`, ts);
+  }
+
+  /** 回执行（D18 修复后形态：system + 结构化标记 + 无流 id），钉到 ts */
+  function insertReceiptRow(
+    sessionId: string,
+    taskId: string,
+    body: string,
+    ts: number,
+  ): void {
+    insertMessage({
+      sessionId,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body,
+      taskId,
+      contextJson: buildReceiptMeta({ kind: 'receipt', taskId, round: 1, status: 'needs_input' }),
+    });
+    pinCreatedAt(sessionId, `task_id = '${taskId}' AND sender = 'system'`, ts);
+  }
+
+  it('答复回合（excludeTrailingOwnerRow）保留它前面的回执行——裁决材料不再被当「当前轮输入」剔掉', () => {
+    const RECEIPT_BODY =
+      '【dispatch 回执自动送达】任务链 t-ans（第 1 轮）待你裁决。--- 回执正文 ---\n【需裁决】任务链 t-ans（第 1 轮）：二选一\n--- 裁决问题 ---\n用 A 还是 B？\n--- 结束 ---';
+    const ANSWER_BODY = '【人工答复】「子 agent 请求裁决：二选一」\n已选：opt-b';
+    const answerSsi = 'ss-answer-row';
+
+    // 行序：owner → 队长流族 → 回执行（裁决材料）→ 答复行（带流 id）→ 答复回合流族
+    insertOwnerMessage(SESS_ANS, '帮我做 P3');
+    pinCreatedAt(SESS_ANS, "sender = 'owner'", BASE);
+    __routeChunkToBufferForTest({
+      type: 'start',
+      streamSessionId: 'ss-ans-pm',
+      sessionId: SESS_ANS,
+      senderAgentId: AGENT_SENDER,
+    });
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-ans-pm', delta: '已派出，等结果' });
+    __flushEventBufferForTest();
+    pinCreatedAt(SESS_ANS, "stream_session_id = 'ss-ans-pm'", BASE + 10);
+    pinEventsCreatedAt('ss-ans-pm', BASE + 15);
+    insertReceiptRow(SESS_ANS, 't-ans', RECEIPT_BODY, BASE + 20);
+    insertAnswerRow(SESS_ANS, answerSsi, ANSWER_BODY, BASE + 30);
+    // 答复回合流族：回落新回合路径 start chunk 与答复行共享流 id（第二行）
+    __routeChunkToBufferForTest({
+      type: 'start',
+      streamSessionId: answerSsi,
+      sessionId: SESS_ANS,
+      senderAgentId: AGENT_SENDER,
+    });
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: answerSsi, delta: '好的，按 B 下达' });
+    __flushEventBufferForTest();
+    pinCreatedAt(SESS_ANS, `stream_session_id = '${answerSsi}' AND sender LIKE 'agent-%'`, BASE + 40);
+    pinEventsCreatedAt(answerSsi, BASE + 45);
+
+    // 答复回合（新回合路径）：答复行是当前轮输入（turnMessages 已含）被剔；
+    // 它前面的回执行（裁决材料）留在上下文——修前答复行不认账（整行被当
+    // 流族丢弃），时序最后的 owner 单位是回执行、被当「当前轮输入」剔掉，
+    // 裁决材料在答复回合里丢失
+    const answerTurn = rebuildSessionContext(SESS_ANS, { excludeTrailingOwnerRow: true });
+    const answerText = answerTurn.messages.map((m) => m.content).join('\n<<<>>>\n');
+    expect(answerText).not.toContain(ANSWER_BODY);
+    expect(answerText).toContain('裁决问题');
+  });
+
+  it('后续回合：答复文本作为用户轮恰一次（修前答复行被当流族整行丢弃）', () => {
+    const RECEIPT_BODY =
+      '【dispatch 回执自动送达】任务链 t-ans2（第 1 轮）待你裁决。--- 回执正文 ---\n【需裁决】任务链 t-ans2（第 1 轮）：二选一\n--- 裁决问题 ---\n用 A 还是 B？\n--- 结束 ---';
+    const ANSWER_BODY = '【人工答复】「子 agent 请求裁决：二选一」\n已选：opt-b';
+    const answerSsi = 'ss-answer-row-b';
+
+    insertOwnerMessage(SESS_ANS, '帮我做 P3');
+    pinCreatedAt(SESS_ANS, "sender = 'owner'", BASE);
+    __routeChunkToBufferForTest({
+      type: 'start',
+      streamSessionId: 'ss-ans-pm-b',
+      sessionId: SESS_ANS,
+      senderAgentId: AGENT_SENDER,
+    });
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-ans-pm-b', delta: '已派出，等结果' });
+    __flushEventBufferForTest();
+    pinCreatedAt(SESS_ANS, "stream_session_id = 'ss-ans-pm-b'", BASE + 10);
+    pinEventsCreatedAt('ss-ans-pm-b', BASE + 15);
+    insertReceiptRow(SESS_ANS, 't-ans2', RECEIPT_BODY, BASE + 20);
+    insertAnswerRow(SESS_ANS, answerSsi, ANSWER_BODY, BASE + 30);
+    __routeChunkToBufferForTest({
+      type: 'start',
+      streamSessionId: answerSsi,
+      sessionId: SESS_ANS,
+      senderAgentId: AGENT_SENDER,
+    });
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: answerSsi, delta: '好的，按 B 下达' });
+    __flushEventBufferForTest();
+    pinCreatedAt(SESS_ANS, `stream_session_id = '${answerSsi}' AND sender LIKE 'agent-%'`, BASE + 40);
+    pinEventsCreatedAt(answerSsi, BASE + 45);
+
+    // 后续任一回合（无选项）：裁决材料仍在（夹具有效对照）+ 答复文本作为
+    // user 消息恰一条
+    const later = rebuildSessionContext(SESS_ANS);
+    const laterText = later.messages.map((m) => m.content).join('\n<<<>>>\n');
+    expect(laterText).toContain('裁决问题');
+    expect(
+      later.messages.filter((m) => m.role === 'user' && m.content === ANSWER_BODY),
+    ).toHaveLength(1);
+  });
+
+  it('忙时注入：答复行落在流族窗内且有 steer 事件 → 行被跳过，注入呈现恰一次', () => {
+    const ANSWER_BODY_2 = '【人工答复】「要不要改用方案 B」\n确认改用 B';
+    const answerSsi2 = 'ss-answer-row-2';
+
+    // 行序：owner → 队长在跑流族 → 答复行（落库时刻在族窗内——忙时注入路径）
+    insertOwnerMessage(SESS_ANS, '发起任务');
+    pinCreatedAt(SESS_ANS, "sender = 'owner'", BASE);
+    __routeChunkToBufferForTest({
+      type: 'start',
+      streamSessionId: 'ss-ans-inj',
+      sessionId: SESS_ANS,
+      senderAgentId: AGENT_SENDER,
+    });
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-ans-inj', delta: '工作中' });
+    __flushEventBufferForTest();
+    pinCreatedAt(SESS_ANS, "stream_session_id = 'ss-ans-inj'", BASE + 10);
+    // 族末事件钉到 BASE+50：答复行（BASE+20）落在族窗 [BASE+10, BASE+50] 内
+    // ——忙时注入路径的窗内去重形态（生产时序：答复先落库、回合还在跑）
+    pinEventsCreatedAt('ss-ans-inj', BASE + 50);
+    insertAnswerRow(SESS_ANS, answerSsi2, ANSWER_BODY_2, BASE + 20);
+    // 忙时注入：steer 事件落在队长流行族内（routeUserChat 注入分流的生产形态
+    // ——payload = {body: 答复正文}，无 receipt 标记）
+    insertRawEvent(streamMessageId('ss-ans-inj'), 'steer', JSON.stringify({ body: ANSWER_BODY_2 }));
+
+    const ctx = rebuildSessionContext(SESS_ANS);
+    // steer 注入恰一次（[用户中途补充] 呈现）
+    expect(ctx.messages).toContainEqual({ role: 'user', content: `[用户中途补充] ${ANSWER_BODY_2}` });
+    // 答复行不再以独立 user 行复活（窗内规则跳过——防双渲染）
+    expect(
+      ctx.messages.filter((m) => m.role === 'user' && m.content === ANSWER_BODY_2),
+    ).toHaveLength(0);
   });
 });

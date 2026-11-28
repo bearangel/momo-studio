@@ -425,7 +425,8 @@ async function cascadeRemoveDefinition(defId: string): Promise<{ stoppedInstance
   const stopped: string[] = [];
   for (const row of rows) {
     if (isAgentRunning(row.instance_id)) {
-      await stopAgentRuntime(row.instance_id);
+      // 用户动作：删除 custom 定义 / 停用 builtin 的级联停止（AL-R21 触发源）
+      await stopAgentRuntime(row.instance_id, { by: 'user', cause: '定义删除' });
       stopped.push(row.instance_id);
     }
   }
@@ -607,7 +608,11 @@ export async function updateAgentApiKey(instanceId: string, newKey: string): Pro
 /** 停止某定义的全部运行中实例（编辑 def 后调用，让用户手动重启应用新配置）。
  *  opts.excludeInstanceId：豁免该实例不停——会话内自改场景发起者正等 op 回包，
  *  mid-call 杀自己会让工具调用永无回包（spec §8 不变量；由调用方登记
- *  respawn-on-idle 在回合结束后换芯） */
+ *  respawn-on-idle 在回合结束后换芯）。
+ *  N3 注记：本路径 stop-only——只停不启，新配置在下次派发自然拉起。被停实例
+ *  在途链的止损回执沿 AL-R21 统一正文写「已被系统重启（配置变更）」，对本案
+ *  （没有重启动作）略有失真；标题「已被系统中止」足以澄清，正文不改（逐字
+ *  断言保持，清单 Task 13 N3 只记注释）。 */
 export async function stopRunningInstancesByDefinition(
   definitionId: string,
   opts?: { excludeInstanceId?: string },
@@ -616,7 +621,8 @@ export async function stopRunningInstancesByDefinition(
   for (const instanceId of listRunningInstanceIdsByDefinition(definitionId)) {
     if (opts?.excludeInstanceId !== undefined && instanceId === opts.excludeInstanceId) continue;
     if (isAgentRunning(instanceId)) {
-      await stopAgentRuntime(instanceId);
+      // 系统动作：定义编辑后的配置更新停止（AL-R21 触发源——非用户点击停止）
+      await stopAgentRuntime(instanceId, { by: 'system', cause: '配置变更' });
       stopped.push(instanceId);
     }
   }

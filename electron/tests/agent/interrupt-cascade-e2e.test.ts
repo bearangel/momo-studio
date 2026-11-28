@@ -11,14 +11,14 @@
 //
 // 驱动方式（momo-test-rules 保真度——mock 只收窄到进程/LLM 边界）：
 //   - PM 角色 = 本测试进程内真实 runChatLoop（dispatch-parallel.test.ts 模式）：
-//     真实 executeDispatch / waitForTaskReply（dispatch-wait 全真实）
+//     真实 executeDispatch（派出即返回，dispatch-wait 全真实）
 //   - 真实内部事件桥：process.send → handleChildMessage → RouterService.routeEvent →
 //     routeDispatch / routeAbortDispatch（真）→ AgentRunner（真）→ mock 子进程壳
 //   - mock 子进程壳 capture-only：记录 task-config 与 {type:'abort'} 下发——abort 下发
 //     仅在 runner.activeTasks 键命中时发生（abortStream 未命中 no-op），因此「壳收到
 //     abort」⟺「H1 键匹配成立 + 广播到达」
-//   - abort 触发 = process.listeners('message') 注入 {type:'abort', streamSessionId}
-//     （与 dispatch-parallel.test.ts:446 / runtime-stream.test.ts 同款——生产中主进程
+//   - abort 触发 = 子进程 IPC 通道注入 {type:'abort', streamSessionId}
+//     （与 dispatch-parallel.test.ts / runtime-stream.test.ts 同款——生产中主进程
 //     abortStreamBySessionId → runner.abortStream → child.send 即此消息；PM 侧
 //     abortListener → AbortController.abort() 的真实运行时语义由本进程内真实
 //     runChatLoop 的 abortListener 承担）
@@ -29,7 +29,11 @@
 //   - H2 不成立（chat loop 三检查点 + LLM fetch 全程 signal 感知；
 //     dispatch-parallel.test.ts「并发批次中断」既有锁 + 定向代码审查）
 //   - H3 成立（生产 DB 实证 dispatch_bg:researcher + 场景 2 红点复现：PM abort 后
-//     bg 链零 abort_dispatch、零广播、registry 恒 in_flight——22 分钟病理的实验室版）
+//     bg 链零 abort_dispatch、零广播、registry 恒 in_flight——22 分钟病理的实验室版）。
+//     复审补注（2026-11-27，按现码）：abort 钩子仍在（dispatch-wait onAbort 仍发
+//     abort_dispatch）；不携带 sub_stream_session_id 的链，其 abort 事件会被
+//     routeAbortDispatch 的关键字段门丢弃（warn 不抛错）——「零广播」在现码上
+//     由形状门兜底成立，stopAll 级联侧则按 registry 无 subStreamSessionId 跳过广播
 //
 // 场景 2 红点原为 it.fails（锁病理机制）。B3 落地后已按 findings §5.3 转正：
 // abort 入口改接主进程级联 API（harness 的 PM 是进程内 runChatLoop、不经
@@ -73,7 +77,6 @@ import { handleTaskReply } from '../../src/main/agent/dispatch-wait';
 import {
   dispatchRegistry,
   __resetDispatchRegistryForTest,
-  type DispatchChainHandle,
 } from '../../src/main/agent/dispatch-registry';
 import { RouterService } from '../../src/main/agent/router-service';
 import { AgentRunner } from '../../src/main/agent/agent-runner';
@@ -355,9 +358,10 @@ afterEach(async () => {
 // 场景 1（H1 裁决·预期绿）：同步 dispatch 链的中断级联——ID 全链对齐 + 广播到达
 // ══════════════════════════════════════════════════════════════════════════
 
-describe('T0 场景 1：同步 dispatch——中止 PM 后级联到达子 runner（H1 裁决）', () => {
-  it('PM 流等待 dispatch 时被中止 → abort_dispatch 产生 + subStreamSessionId 与 activeTasks 键全链对齐 + 子壳 ≤2s 收到 abort + 链 cancelled', async () => {
-    // PM 首轮：一个 dispatch:researcher（同步，永不回执——子壳不模拟回复）
+describe('T0 场景 1：同步 dispatch——中止 PM 流后 ID 全链对齐、子链不受级联（H1 裁决）', () => {
+  it('PM 流在派发后被中止 → PM 回合落幕 + subStreamSessionId 全链对齐 + 在途子链不受影响（非阻塞模型）', async () => {
+    // PM 首轮：一个 dispatch:researcher（派发不等待——Task 3 起 PM 回合不再
+    // 挂起等子链；mock LLM 每轮重复同一 dispatch，由真实防循环守卫落幕）
     mockProviderMultiRound([
       [
         {
@@ -379,36 +383,30 @@ describe('T0 场景 1：同步 dispatch——中止 PM 后级联到达子 runner
     const spawnedSubSsi = subCfg.streamSessionId;
     const realPmSsi = pmStreamIdFromStartChunk();
 
-    // PM 阻塞在 dispatch 段（无回执）——此刻用户按下停止
+    // 用户按下停止（中止 PM 本流——旧阻塞模型此处在等子链）
     abortPmStream(realPmSsi);
     const result = await loopDone;
 
-    // ── PM 侧收尾：中断退出（真实 chat loop abort 语义）──
-    expect(result).toBe('(中断)');
+    // ── PM 侧收尾：回合落幕（载体换新——Task 3 派发不等待后 PM 不再阻塞在
+    //    dispatch 上，旧『(中断)』文案属阻塞等待模型；本 mock 忽略 abort 信号，
+    //    回合由真实防循环守卫强制终止——终文含终止文案、finishReason=stop，
+    //    两格都是被锁对象：文案漂移 / finishReason 变化即红）
+    expect(result).toContain('已强制终止防循环');
     const endChunk = streamChunks().find((c) => c.type === 'end') as { finishReason: string };
-    expect(endChunk.finishReason).toBe('interrupted');
+    expect(endChunk?.finishReason).toBe('stop');
 
-    // ── H1 裁决点 1：ID 全链对齐（PM 预生成 → dispatch 事件 → routeDispatch
-    //    spawn 用值 → 注册表 → abort_dispatch 广播目标，五点同值）──
+    // ── H1 裁决点：ID 全链对齐（PM 预生成 → dispatch 事件 → routeDispatch
+    //    spawn 用值 → 注册表，四点同值——P0-7 ID 回收病理不复发；原第五点
+    //    abort_dispatch 广播目标随阻塞等待退役，见下方非级联断言）
     expect(dispatchEvt.content.sub_stream_session_id).toBe(spawnedSubSsi);
     expect(dispatchRegistry.get(chainId)?.subStreamSessionId).toBe(spawnedSubSsi);
 
-    // ── 级联交付：abort_dispatch 事件产生且 ≤2s 广播到达子 runner ──
-    //    （子壳收到 abort ⟺ activeTasks 键命中——abortStream 未命中时 no-op 不下发）
-    const t0 = Date.now();
-    await vi.waitFor(
-      () => { expect(subChildAborts.some((a) => a.streamSessionId === spawnedSubSsi)).toBe(true); },
-      { timeout: 2000 },
-    );
-    expect(Date.now() - t0).toBeLessThan(2000);
-
-    // ── H1 裁决点 2：abort_dispatch 载荷与 spawn 用 ID 一致 ──
-    const abortEvt = internalEvents('io.momo-studio.abort_dispatch')[0]!;
-    expect(abortEvt.content.task_id).toBe(chainId);
-    expect(abortEvt.content.sub_stream_session_id).toBe(spawnedSubSsi);
-
-    // ── 链注册表：cancelled（迟到回执不唤醒 PM 的挡板）──
-    expect(dispatchRegistry.get(chainId)?.status).toBe('cancelled');
+    // ── 非阻塞模型语义：中止 PM 本流不级联子链——无 abort_dispatch 事件、
+    //    子壳零 abort 下发、链保持 in_flight（单链止损归 cancelChain，见下方
+    //    B3 用例；会话止损归 stopAll——D14 口径）
+    expect(internalEvents('io.momo-studio.abort_dispatch')).toHaveLength(0);
+    expect(subChildAborts).toHaveLength(0);
+    expect(dispatchRegistry.get(chainId)?.status).toBe('in_flight');
   }, 10_000);
 });
 
@@ -418,11 +416,6 @@ describe('T0 场景 1：同步 dispatch——中止 PM 后级联到达子 runner
 // stopAll / cancelChain——seed 车道 + 链注册表 + subRunner 活跃流，
 // 直接驱动主进程 API（IPC 接线是 B2 范畴，此处锁 RouterService 语义）
 // ══════════════════════════════════════════════════════════════════════════
-
-/** pendingDeliveries 私有态的类型安全观察口（无公共访问器——直测唯一途径） */
-function pendingDeliveriesView(svc: RouterService): Map<string, DispatchChainHandle[]> {
-  return (svc as unknown as { pendingDeliveries: Map<string, DispatchChainHandle[]> }).pendingDeliveries;
-}
 
 function seedChain(input: {
   taskId: string;
@@ -451,6 +444,42 @@ async function seedActiveStream(streamSessionId: string, executionSessionId = se
   });
 }
 
+/** 经真实 routeDispatch 注册一条链（锚点落库 + 账本投影 + 子 runner 真实派发） */
+async function dispatchEvtIn(taskId: string, subStreamSessionId?: string): Promise<void> {
+  await routerSvc!.routeEvent(
+    {
+      getType: () => 'io.momo-studio.dispatch',
+      getContent: () => ({
+        body: `任务 ${taskId}`,
+        task_id: taskId,
+        dispatch_from: 'inst-pm',
+        dispatch_to: 'inst-researcher',
+        ...(subStreamSessionId !== undefined ? { sub_stream_session_id: subStreamSessionId } : {}),
+      }),
+      getSender: () => 'agent-inst-pm',
+      getRoomId: () => sessChatId,
+    },
+    'owner',
+    null,
+    'inst-researcher',
+  );
+}
+
+/** 经真实 routeTaskReply 落定一条链（settle + 落行 + 投递队列） */
+async function settleEvtIn(taskId: string, body: string): Promise<void> {
+  await routerSvc!.routeEvent(
+    {
+      getType: () => 'io.momo-studio.task_reply',
+      getContent: () => ({ task_id: taskId, status: 'completed', body, reply_to: 'inst-pm' }),
+      getSender: () => 'agent-inst-researcher',
+      getRoomId: () => sessChatId,
+    },
+    'owner',
+    null,
+    'inst-pm',
+  );
+}
+
 describe('B3 中断级联：stopAll / cancelChain（abortTurn 已退役，级联断言并入 stopAll）', () => {
   it('stopAll 级联：链取消 + 流中止 + 零补投零新唤醒（原 abortTurn 执行序用例并入，spec §7.5 / §11.3-11）', async () => {
     registerLane(sessChatId, { taskId: null, streamSessionId: 'ss-pm-turn', assignmentId: 'inst-pm' });
@@ -471,7 +500,7 @@ describe('B3 中断级联：stopAll / cancelChain（abortTurn 已退役，级联
     expect(dispatchRegistry.get('t-a')?.status).toBe('cancelled');
 
     // PM forcedExit 空闲边沿：老链在补投窗口外不被落行 + cancelled 链迟到回执幂等忽略
-    routerSvc!.onPmIdle('inst-pm', true, Date.now());
+    routerSvc!.onPmIdle(sessChatId, 'inst-pm', true, Date.now());
     expect(dispatchRegistry.settle('t-a', 'completed', '迟到回执')).toBeUndefined();
     expect(dispatchRegistry.get('t-a')?.status).toBe('cancelled');
     await new Promise((resolve) => setTimeout(resolve, 30));
@@ -483,13 +512,18 @@ describe('B3 中断级联：stopAll / cancelChain（abortTurn 已退役，级联
     expect(subChildAborts.length).toBe(0);
   });
 
-  it('stopAll：全部流 aborted + 全链 cancelled + pendingDeliveries 清空（spec §7.5）', async () => {
-    seedChain({ taskId: 't-s1', subStreamSessionId: 'ss-sub-s1', pmStreamSessionId: 'ss-pm-x' });
-    seedChain({ taskId: 't-s2', pmStreamSessionId: 'ss-pm-x' }); // 无 subStreamSessionId——只取消不广播
-    seedChain({ taskId: 't-q' });
-    const queued = dispatchRegistry.settle('t-q', 'completed', '排队回执');
-    pendingDeliveriesView(routerSvc!).set('inst-pm', [queued!]);
-    await seedActiveStream('ss-sub-s1');
+  it('stopAll：全部流 aborted + 全链 cancelled + 投递队列清空（spec §7.5，Task 5 载体 receiptDelivery.clear）', async () => {
+    // 三条链全部经真实 routeDispatch 注册（锚点落库——t-q 的回执要进「攒齐」
+    // 待发集合，前提是同周期仍有在途链；直连注册不进锚点集，攒齐判定数不到）
+    await dispatchEvtIn('t-s1', 'ss-sub-s1');
+    await dispatchEvtIn('t-s2'); // 无 subStreamSessionId——取消时不广播
+    await dispatchEvtIn('t-q');
+    // t-q 先落一轮回执：同周期 t-s1/t-s2 在途 → INV-3 攒齐暂存（前提自证——
+    // 摘掉本前提 stopAll 的 clear 断言即空转）
+    await settleEvtIn('t-q', '排队回执');
+    expect(routerSvc!.__receiptDeliveryForTest().heldItems(sessChatId).map((i) => i.taskId)).toEqual([
+      't-q',
+    ]);
     await seedActiveStream('ss-sub-other', 'sess-other'); // 他会话活跃流——不误杀
     const routeChatSpy = vi.spyOn(routerSvc!, 'routeUserChat');
 
@@ -500,14 +534,15 @@ describe('B3 中断级联：stopAll / cancelChain（abortTurn 已退役，级联
     expect(subChildAborts.some((a) => a.streamSessionId === 'ss-sub-s1')).toBe(true);
     expect(subChildAborts.some((a) => a.streamSessionId === 'ss-sub-other')).toBe(false);
 
-    // 待投递队列已清空——下一 idle 边沿不再投递排队回执
-    expect(pendingDeliveriesView(routerSvc!).size).toBe(0);
-    routerSvc!.onPmIdle('inst-pm');
+    // 待投递队列已清空（⓪ receiptDelivery.clear——stopAll 的队列态整会话删除，
+    // 替代旧 pendingDeliveries 私有字段）——下一 idle 边沿不再投递排队回执
+    expect(routerSvc!.__receiptDeliveryForTest().heldItems(sessChatId)).toEqual([]);
+    routerSvc!.onPmIdle(sessChatId, 'inst-pm');
     await new Promise((resolve) => setTimeout(resolve, 30));
     expect(routeChatSpy).not.toHaveBeenCalled();
   }, 10_000);
 
-  it('cancelChain：subStreamSessionId / taskId 双入口 → cancelled + 广播；查无 / 已终态 / 空参 → not_found（spec §7.6）', async () => {
+  it('cancelChain：subStreamSessionId / taskId 双入口 → 落回执行 + 广播；查无 / 已终态 / 空参 → not_found（spec §7.6）', async () => {
     seedChain({ taskId: 't-c1', subStreamSessionId: 'ss-sub-c1' });
     seedChain({ taskId: 't-c2', subStreamSessionId: 'ss-sub-c2' });
     seedChain({ taskId: 't-c3', subStreamSessionId: 'ss-sub-c3' });
@@ -515,11 +550,16 @@ describe('B3 中断级联：stopAll / cancelChain（abortTurn 已退役，级联
     await seedActiveStream('ss-sub-c1');
 
     expect(routerSvc!.cancelChain({ subStreamSessionId: 'ss-sub-c1' })).toEqual({ status: 'cancelled' });
-    expect(dispatchRegistry.get('t-c1')?.status).toBe('cancelled');
+    // 广播语义不变：subStreamSessionId 入口命中活跃流 → abort 下发
     expect(subChildAborts.some((a) => a.streamSessionId === 'ss-sub-c1')).toBe(true);
+    // 链终态：Task 6 起单链止损落回执行（done + userStopped）——旧 cancelled
+    // 终态退役；迟到回执幂等门（非 in_flight → undefined）两种终态等效
+    expect(dispatchRegistry.get('t-c1')?.status).toBe('done');
+    expect(dispatchRegistry.get('t-c1')?.userStopped).toBe(true);
 
     expect(routerSvc!.cancelChain({ taskId: 't-c2' })).toEqual({ status: 'cancelled' });
-    expect(dispatchRegistry.get('t-c2')?.status).toBe('cancelled');
+    expect(dispatchRegistry.get('t-c2')?.status).toBe('done');
+    expect(dispatchRegistry.get('t-c2')?.userStopped).toBe(true);
 
     expect(routerSvc!.cancelChain({ subStreamSessionId: 'ss-sub-c1' })).toEqual({ status: 'not_found' }); // 已终态（幂等）
     expect(routerSvc!.cancelChain({ subStreamSessionId: 'ss-none' })).toEqual({ status: 'not_found' }); // 查无
@@ -550,9 +590,10 @@ describe('B3 中断级联：stopAll / cancelChain（abortTurn 已退役，级联
 
     expect(routerSvc!.cancelChain({ subStreamSessionId: 'ss-sub-x1' })).toEqual({ status: 'cancelled' });
 
-    // 单链：aborted + cancelled
+    // 单链：aborted + 落回执行（done + userStopped，Task 6）
     expect(subChildAborts.some((a) => a.streamSessionId === 'ss-sub-x1')).toBe(true);
-    expect(dispatchRegistry.get('t-x1')?.status).toBe('cancelled');
+    expect(dispatchRegistry.get('t-x1')?.status).toBe('done');
+    expect(dispatchRegistry.get('t-x1')?.userStopped).toBe(true);
 
     // 兄弟链不受影响：仍 in_flight、零 abort 下发
     expect(dispatchRegistry.get('t-x2')?.status).toBe('in_flight');

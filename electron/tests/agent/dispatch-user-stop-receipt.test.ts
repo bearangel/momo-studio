@@ -6,11 +6,17 @@
 // 得出「基础设施问题，一行代码都没写」的错误结论（子 agent 实际已产出
 // 30+ 文件）。本文件锁定新语义：
 //   1. stopAgentRuntime（真实入口）→ 该子 agent 名下在途链立即以
-//      「用户已主动停止」落终态 + 落行真实产出回执（审计/账本实数；不唤醒）
-//   2. 回执不出现「心跳超时」；标题行为「被用户停止」（非「失败」）
+//      「用户已主动停止」落终态 + 落行真实产出回执（审计/账本实数）；Task 6
+//      起止损回执经投递队列例外投递（本夹具直连注册无周期锚点 → 判定丢弃，
+//      行是队长知晓的唯一载体），旧 notifyTaskReply 直推退役（AL-R15 后半）
+//   2. 回执不出现「心跳超时」；标题行为「被用户停止」（非「失败」）；不重派
+//      指示由落库尾注承载（AL-R19）
 //   3. 用户停止后 sweepDead 不再翻案（事故回归锁）
 //   4. 真超时判死语义保持（既有心跳超时文案不被本次改动吃掉）
 //   5. 任务行维持 paused（K7-1 既有投影），不被停止回执覆盖成 failed
+//   6. Task 13（13-D1a 及其修复环）：止损落定逐链隔离（B3——一条链投递抛错
+//      → 其余链仍落定仍投递，warn 带 taskId/instanceId/trigger/cause/error
+//      留痕；抛错链的回执行已落、只是没投递）
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 RouterService /
 // dispatchRegistry / dispatch-task-ledger / 真实 stopAgentRuntime（含 DB 投影）；
@@ -48,6 +54,9 @@ import {
 } from '../../src/main/agent/dispatch-registry';
 import { ledgerInsertDispatch } from '../../src/main/agent/dispatch-task-ledger';
 import { stopAgentRuntime } from '../../src/main/agent/runtime-registry';
+import { insertCycleAnchor } from '../../src/main/agent/cycle-state';
+import { registerLane, __clearLaneForTest } from '../../src/main/agent/session-lane';
+import { logger } from '../../src/main/logger';
 import type { AgentRunner } from '../../src/main/agent/agent-runner';
 
 const tmpRoot = path.join(
@@ -129,6 +138,7 @@ beforeEach(() => {
   const sess = insertSession({ workspaceId: 'ws', title: 'user-stop' });
   sessChatId = sess.id;
   __resetDispatchRegistryForTest();
+  __clearLaneForTest();
 });
 
 afterEach(() => {
@@ -160,11 +170,12 @@ describe('用户停止回执（stop-truthful receipts）', () => {
     const { runner, spies } = mkRunner();
     const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
     // 生产接线形态：bootstrap 把 RouterService 方法绑到模块级停止处理器
-    setAgentStopHandler((instanceId) => svc.settleChainsOnAgentStop(instanceId));
+    setAgentStopHandler((instanceId, trigger) => svc.settleChainsOnAgentStop(instanceId, trigger));
 
-    await stopAgentRuntime('inst-sub');
+    await stopAgentRuntime('inst-sub', { by: 'user', cause: '用户停止' });
 
-    // 落行发生：回执行入链历史（不唤醒——P1 runtime）
+    // 落行发生：回执行入链历史（直连注册无周期锚点 → 周期未开只落行不投递，
+    // 设计 §6.4 出队第 1 步）
     const rows = listMessagesBySession(sessChatId).filter(
       (r) => r.taskId === 'T-stop-1' && r.body.includes('【dispatch 回执自动送达】'),
     );
@@ -181,18 +192,15 @@ describe('用户停止回执（stop-truthful receipts）', () => {
     expect(receiptBody).toContain('被用户停止');
     // 回执行落库：sender=system + taskId=链 ID（与既有回执同路）
     expect(rows[0]?.sender).toBe('system');
-    // 不唤醒：PM runner 零派发
+    // 不唤醒：PM runner 零派发（直连注册无周期锚点——投递判定丢弃，行是唯一载体）
     expect(spies.executeTask).not.toHaveBeenCalled();
 
-    // 同步等待立即解除：PM runner 收到 cancelled 系统回执（Task 11：明确的
-    // 「不要重派」指示，而非会被队长立刻重派的 failed）
-    const notified = spies.notifyTaskReply.mock.calls
-      .map((c) => c[0] as { taskId: string; status: string; body: string })
-      .find((n) => n.taskId === 'T-stop-1');
-    expect(notified).toBeDefined();
-    expect(notified?.status).toBe('cancelled');
-    expect(notified?.body).toContain('已被用户停止');
-    expect(notified?.body).toContain('不要重新派发');
+    // AL-R19：不重派指示由落库尾注承载（toPmReceipt 转发通道退役后的唯一载体）
+    expect(receiptBody).toContain('不要重新派发这条链，等用户指示后再处理。');
+
+    // AL-R15 后半（同一回执只走一条通道）：notifyTaskReply 直推退役——
+    // 止损回执只经投递队列，禁止「转发 + 注入」双份呈现
+    expect(spies.notifyTaskReply).not.toHaveBeenCalled();
 
     // 链终态：done + userStopped（persistChainReceipt 标题分支的依据）
     expect(dispatchRegistry.get('T-stop-1')?.status).toBe('done');
@@ -202,6 +210,41 @@ describe('用户停止回执（stop-truthful receipts）', () => {
     const task = getTask('T-stop-1');
     expect(task?.status).toBe('paused');
     expect(task?.errorMessage).toBe('agent 运行已被用户停止');
+  });
+
+  it('首轮链（isFollowupRound=false）被停止 → 同样落回执行（I-1：落行不随轮次分流）', async () => {
+    seedAuditRows('T-stop-firstround', 2);
+    seedJournalRows('T-stop-firstround', 1);
+    ledgerInsertDispatch({
+      taskId: 'T-stop-firstround',
+      body: '首轮普通派发的任务',
+      pmAssignmentId: 'inst-pm',
+      subAssignmentId: 'inst-sub',
+      sessionId: sessChatId,
+    });
+    dispatchRegistry.register({
+      taskId: 'T-stop-firstround',
+      pmAssignmentId: 'inst-pm',
+      subAssignmentId: 'inst-sub',
+      sessionId: sessChatId,
+      isFollowupRound: false, // 首轮——非阻塞模型下队长派发后收工即空闲，awaitWake 基线必真
+    });
+    const { runner } = mkRunner();
+    const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
+    setAgentStopHandler((instanceId, trigger) => svc.settleChainsOnAgentStop(instanceId, trigger));
+
+    await stopAgentRuntime('inst-sub', { by: 'user', cause: '用户停止' });
+
+    // 落行（D14 必达：不随轮次分流）；直连注册无周期锚点——无投递，
+    // 行是队长知晓止损的唯一载体
+    const rows = listMessagesBySession(sessChatId).filter(
+      (r) => r.taskId === 'T-stop-firstround' && r.body.includes('【dispatch 回执自动送达】'),
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.body).toContain('被用户停止');
+    // §8 结构化标记：cancelled（用户止损 → 状态词取法同一口径）
+    const meta = JSON.parse(rows[0]!.contextJson ?? '{}') as Record<string, unknown>;
+    expect(meta).toMatchObject({ kind: 'receipt', taskId: 'T-stop-firstround', status: 'cancelled' });
   });
 
   it('停止后 sweepDead 不再翻案：心跳静默 5 分钟也无超时回执（事故回归锁）', async () => {
@@ -224,11 +267,11 @@ describe('用户停止回执（stop-truthful receipts）', () => {
       });
       const { runner, spies } = mkRunner();
       const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
-      setAgentStopHandler((instanceId) => svc.settleChainsOnAgentStop(instanceId));
+      setAgentStopHandler((instanceId, trigger) => svc.settleChainsOnAgentStop(instanceId, trigger));
       svc.start(); // 启动心跳死亡清扫计时器（60s 周期）
 
-      // t=0 用户停止；随后心跳静默 5 分钟（远超 233 秒死亡阈值）
-      await stopAgentRuntime('inst-sub');
+      // t=0 用户停止；随后心跳静默 5 分钟（远超 3×60s 死亡阈值）
+      await stopAgentRuntime('inst-sub', { by: 'user', cause: '用户停止' });
       await vi.advanceTimersByTimeAsync(5 * 60_000);
 
       // 仍然只有 1 条回执行，且全文无「心跳超时」
@@ -268,7 +311,7 @@ describe('用户停止回执（stop-truthful receipts）', () => {
       });
       const { runner, spies } = mkRunner();
       const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
-      setAgentStopHandler((instanceId) => svc.settleChainsOnAgentStop(instanceId));
+      setAgentStopHandler((instanceId, trigger) => svc.settleChainsOnAgentStop(instanceId, trigger));
       svc.start();
 
       // 无人停止，心跳静默 4 分钟（> 3×60s 死亡阈值）
@@ -311,8 +354,8 @@ describe('用户停止回执（stop-truthful receipts）', () => {
     const { runner, spies } = mkRunner();
     const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
 
-    svc.settleChainsOnAgentStop('inst-sub');
-    svc.settleChainsOnAgentStop('inst-sub'); // 重复（链已终态）
+    svc.settleChainsOnAgentStop('inst-sub', { by: 'user', cause: '用户停止' });
+    svc.settleChainsOnAgentStop('inst-sub', { by: 'user', cause: '用户停止' }); // 重复（链已终态）
 
     // 恰一条回执行（幂等），零唤醒
     expect(spies.executeTask).not.toHaveBeenCalled();
@@ -320,5 +363,103 @@ describe('用户停止回执（stop-truthful receipts）', () => {
       (r) => r.taskId === 'T-stop-3' && r.body.includes('【dispatch 回执自动送达】'),
     );
     expect(receipts).toHaveLength(1);
+  });
+
+  it('B3 逐链隔离：一条链投递抛错 → 其余链仍落定、仍投递，warn 留痕（不静默吞）', () => {
+    // 两条在途链同一 sub agent。链 A 的收口抛错——真实边界：mock runner 的
+    // hasActiveForSession（isLeaderBusy 端口在投递队列的判定入参求值时调用，
+    // 在 ReceiptDelivery 的端口防护之外、异常原样逃到 settleChainsOnAgentStop
+    // 循环）。生产 hasActiveForSession 是纯内存遍历不会抛，此桩代表判定入参
+    // 求值阶段的环境性失败。13-D1a 起抛点是 steer（mock 注入通道炸）——
+    // 13-D1b 的 B13 之后 steer 抛错被投递队列按「未注入」处理回落（批次不丢），
+    // 不再传播到逐链隔离层，抛点换到仍会传播的 isLeaderBusy 端口（B12 用例
+    // 同款），用例意图与断言强度不变。修复前：异常中断循环——链 B 完全不落定
+    //（registry 停在 in_flight、无回执行），之后被 sweepDead 判死误报超时
+    //（W4 同族）；修复后：链 A 记 warn 继续，链 B 照常落定 + 投递
+    seedAuditRows('T-iso-a', 1);
+    seedJournalRows('T-iso-a', 1);
+    seedAuditRows('T-iso-b', 1);
+    seedJournalRows('T-iso-b', 1);
+    for (const tid of ['T-iso-a', 'T-iso-b']) {
+      ledgerInsertDispatch({
+        taskId: tid,
+        body: `${tid} 任务正文`,
+        pmAssignmentId: 'inst-pm',
+        subAssignmentId: 'inst-sub',
+        sessionId: sessChatId,
+      });
+      dispatchRegistry.register({
+        taskId: tid,
+        pmAssignmentId: 'inst-pm',
+        subAssignmentId: 'inst-sub',
+        sessionId: sessChatId,
+        isFollowupRound: true,
+      });
+    }
+    // 投递条件：周期开放（isCycleOpen）+ 队长在忙（isLeaderBusy → inject 分支）
+    insertCycleAnchor(sessChatId, ['T-iso-a', 'T-iso-b']);
+    const executeTask = vi.fn(async (t: { streamSessionId: string }) => ({
+      streamSessionId: t.streamSessionId,
+    }));
+    const steer = vi.fn<(ssi: string, body: string) => boolean>().mockReturnValue(true);
+    const hasActiveForSession = vi.fn((): boolean => true)
+      .mockImplementationOnce(() => {
+        throw new Error('忙态探测炸了'); // 仅链 A 的判定抛错——链 B 照常判忙
+      });
+    const runner = {
+      executeTask,
+      steer,
+      notifyTaskReply: vi.fn(async (): Promise<void> => undefined),
+      hasActiveForSession, // 队长在忙 → 投递走忙时注入
+      get busy(): boolean {
+        return true;
+      },
+    } as unknown as AgentRunner;
+    const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
+    setAgentStopHandler((instanceId, trigger) => svc.settleChainsOnAgentStop(instanceId, trigger));
+    registerLane(sessChatId, { taskId: null, streamSessionId: 'ss-lane-b3', assignmentId: 'inst-pm' });
+    const warnSpy = vi.spyOn(logger, 'warn');
+
+    svc.settleChainsOnAgentStop('inst-sub', { by: 'user', cause: '用户停止' });
+
+    // 链 A：落定完成、回执行已落（抛错发生在落库之后的投递判定环节——行已落、
+    // 只是没投递，修复环 Minor 5 补行数断言钉住）；warn 带上下文（taskId /
+    // instanceId / trigger / cause / 错误）留痕——不是静默吞
+    expect(dispatchRegistry.get('T-iso-a')?.status).toBe('done');
+    const rowsA = listMessagesBySession(sessChatId).filter(
+      (r) => r.taskId === 'T-iso-a' && r.body.includes('【dispatch 回执自动送达】'),
+    );
+    expect(rowsA).toHaveLength(1);
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('逐链处理失败'),
+      expect.objectContaining({
+        taskId: 'T-iso-a',
+        instanceId: 'inst-sub',
+        trigger: 'user',
+        cause: '用户停止', // 修复环 Minor 6：warn 与成功日志同带 cause
+        error: '忙态探测炸了', // 修复环 Minor 5：error 字段非空（精确到注入的错）
+      }),
+    );
+    // 链 B：仍被落定、仍投递（修复前循环在链 A 中断——链 B 停在 in_flight、
+    // 无回执行、steer 从未被调用）
+    expect(dispatchRegistry.get('T-iso-b')?.status).toBe('done');
+    const rowsB = listMessagesBySession(sessChatId).filter(
+      (r) => r.taskId === 'T-iso-b' && r.body.includes('【dispatch 回执自动送达】'),
+    );
+    expect(rowsB).toHaveLength(1);
+    expect(steer).toHaveBeenCalledTimes(1); // 链 B 的注入真实发生（链 A 在判定处已抛，steer 未被触达）
+    // L40③（13-D1c）：链 B 的注入钉到内容上——目标是链 A 注册的车道流（:420
+    // 的 ss-lane-b3），六参形态与忙时注入一致（injectKind='receipt'），正文含
+    // 链 B 自己的 taskId（防「注入了链 A 的正文」这类内容张冠李戴在次数断言
+    // 下漏网）
+    expect(steer).toHaveBeenCalledWith(
+      'ss-lane-b3',
+      expect.stringContaining('T-iso-b'),
+      undefined,
+      'receipt',
+      undefined,
+      expect.objectContaining({ receipt: expect.objectContaining({ taskId: 'T-iso-b' }) }),
+    );
+    expect(executeTask).not.toHaveBeenCalled(); // 注入成功不叫起
   });
 });

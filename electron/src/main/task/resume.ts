@@ -435,6 +435,12 @@ export async function resumeTask(taskId: string): Promise<{ streamSessionId: str
   // 流未收尾）→ 二次恢复会给同一 child 发双 task-config 跑双 chat loop，必须拒绝。
   // registerLane 先于 executeTask 且收尾时 clearLaneIfMatch 清道，故同流 lane 命中
   // 即等价「该任务已在恢复中」。
+  // 已知边界（Task 2 评审 M7，非回归——只记注释不改行为）：本函数「先登记后
+  // 派发」，在 executeTask 把流跑活跃之前的窗口内，另一条进入共享占道循环的
+  // 输入（router-service.dispatchClaimingLane）会在 a 步 steer 失败后按 b 步
+  // 「本 agent 条目在场却注入不成功 → 收掉死条目」把刚登记的条目
+  // clearLaneIfMatch 收掉——此后第二次 resumeTask 查不到条目，不再被本守卫
+  // 拒绝。结局与基线（无守卫）相同：守卫是收窄保护，失效即退回既有行为。
   if (lane && lane.streamSessionId === cfg.streamSessionId) {
     throw new Error(`resumeTask：该任务已在恢复中（stream=${cfg.streamSessionId}），勿重复恢复`);
   }

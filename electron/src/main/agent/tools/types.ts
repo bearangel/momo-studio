@@ -12,6 +12,18 @@ import type { ReadTracker } from './shared/read-tracker';
 import type { SandboxedExecRequest, SandboxedExecResult } from './shared/sandboxed-exec';
 
 /**
+ * request_human / request_adjudication 的候选方案项（D9 收敛——原在
+ * AdjudicationSignalPayload 与 requestHumanFromAgent 各内联一份逐字相同的
+ * 字面量）。形状即线协议载荷（P2 裁决协议 / request_human 工具入参），别名
+ * 透明：既有调用方与线协议形状零变化。
+ */
+export interface HumanOptionItem {
+  id: string;
+  label: string;
+  description?: string;
+}
+
+/**
  * P2 裁决协议（spec 2026-11-22 §5.2）：request_adjudication 的裁决载荷
  * （子 agent → 队长，options 与 request_human 同形）。不落 human_requests——
  * 队长不是 human，不占用户请求面；随 task_reply needs_input 回执投递。
@@ -22,7 +34,7 @@ export interface AdjudicationSignalPayload {
   /** 问题全文 + 证据摘要（队长据此拍板或转述给用户） */
   prompt: string;
   /** 候选方案（可选） */
-  options?: Array<{ id: string; label: string; description?: string }>;
+  options?: HumanOptionItem[];
 }
 
 /** 工具执行时的共享上下文。runtime-entry 在每次工具调用前组装并传入。 */

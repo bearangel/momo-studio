@@ -4,17 +4,19 @@
 //
 // 背景：runtime 子进程每轮 task-end 即退出——PM 子进程内的 pendingReplies
 // 状态不跨轮存活。PM 回合结束后子 agent 的迟到回执在
-// RouterService.notifyTaskReply 侧因无活跃子进程被静默丢弃；PM 对子 agent
+// RouterService.notifyTaskReply 侧因无活跃子进程被静默丢弃（该直推通道现已
+// 整体退役——本注册表即其替代面）；PM 对子 agent
 // 是否仍在运行零感知（followup 盲等 9 分钟的根因）。
 //
 // 本注册表把链状态上移主进程，补齐事件驱动模型的三块基石：
 //   1. routeDispatch 注册（同步 dispatch / followup 统一入表），
 //      routeTaskReply 心跳（in_progress）与终态翻转——链真相跨 PM 轮次存活
-//   2. PM 空闲快照（markPmIdle）：在途链置 awaitWake——翻转后未消费回执落
-//      dispatch-result 消息行（RouterService 驱动；不唤醒新回合）
+//   2. 回执投递（autonomous-leader 2026-11-26 §6.4）：链落定即落行 + 进每会话
+//      投递队列（ReceiptDelivery——忙则注入、闲则攒齐再叫）；本模块只供真相，
+//      不再承担空闲快照 / 补投机器（markPmIdle / takeNextDeliverable 已退役）
 //   3. 心跳死亡检测：子 agent 每 HEARTBEAT_INTERVAL_MS 上报 in_progress，
 //      超过 HEARTBEAT_DEAD_THRESHOLD_MS 无心跳判无响应——RouterService 清扫
-//      后经统一 task_reply 路径回 failed（同步等待立即 reject，不再死等 9 分钟）
+//      后经统一回执投递路径回 failed（不再死等 9 分钟）
 //
 // 纯逻辑模块：无计时器、无 IPC、无 DB——清扫节奏与投递动作由 RouterService
 // 驱动；时钟可注入（单测 fake clock，momo-test-rules 保真度纪律）。
@@ -30,12 +32,15 @@ export type ChainStatus = 'in_flight' | 'done' | 'cancelled';
 export type ChainOutcome = 'completed' | 'failed' | 'needs_input';
 
 /**
- * 用户停止链的细分（persistChainReceipt 标题分支依据）：
+ * 链止损（userStopped）的细分（persistChainReceipt 标题分支依据）——AL-R21 起
+ * 涵盖用户动作与系统触发的重启两类：
  * - runtime-stopped：用户停止 agent runtime（W4，2026-11-04 事故 A 面）
  * - task-cancelled / task-paused：用户任务级取消/暂停（W4 残留缺口——链被单独
  *   中断流但不清链，曾 233 秒后被 sweepDead 误判成心跳超时）
+ * - runtime-restarted：系统重启 agent runtime（AL-R21——插件重载 / 配置变更 /
+ *   空闲换芯等系统动作触发的 stopAgentRuntime，非用户动作，标题写「被系统中止」）
  */
-export type UserStopKind = 'runtime-stopped' | 'task-cancelled' | 'task-paused';
+export type UserStopKind = 'runtime-stopped' | 'task-cancelled' | 'task-paused' | 'runtime-restarted';
 
 /** 单条 dispatch 链的主进程侧句柄 */
 export interface DispatchChainHandle {
@@ -57,17 +62,15 @@ export interface DispatchChainHandle {
   outcome?: ChainOutcome;
   body?: string;
   toolCallsUsed?: number;
-  /** 用户停止 agent runtime 判停（settleUserStop 置位）——回执标题行据此显示「被用户停止」而非「失败」（2026-11-04 事故 A 面） */
+  /** 止损判停置位（settleUserStop 置位，AL-R21 起含系统触发）——回执标题行据此显示「被用户停止 / 被系统中止」而非「失败」（2026-11-04 事故 A 面） */
   userStopped?: boolean;
-  /** 用户停止细分（settleUserStop 置位）——标题行据此区分「被用户停止/已被用户取消/已被用户暂停」 */
+  /** 止损细分（settleUserStop 置位）——标题行据此区分「被用户停止/被用户取消/被用户暂停/被系统中止」 */
   userStopKind?: UserStopKind;
   startedAt: number;
   /** 最近一次心跳（或注册）时刻——死亡检测基准 */
   lastHeartbeatAt: number;
   completedAt?: number;
-  /** PM 空闲快照置位：在途链翻转后须补落行（仅 done 终态——cancelled 恒不投递） */
-  awaitWake: boolean;
-  /** 已投递标记——防同一终态重复落行 */
+  /** 已投递标记——防同一终态重复落行（task_reply_ack 内联消费路径） */
   delivered: boolean;
   /** 累计轮次：首派 = 1，followup 复用链 ID 递增 */
   round: number;
@@ -151,7 +154,6 @@ export class DispatchRegistry {
       existing.userStopKind = undefined;
       existing.completedAt = undefined;
       existing.delivered = false;
-      existing.awaitWake = false;
       existing.startedAt = this.nowFn();
       existing.lastHeartbeatAt = existing.startedAt;
       existing.subStreamSessionId = input.subStreamSessionId;
@@ -171,7 +173,6 @@ export class DispatchRegistry {
       status: 'in_flight',
       startedAt: now,
       lastHeartbeatAt: now,
-      awaitWake: false,
       delivered: false,
       round: 1,
     });
@@ -201,14 +202,14 @@ export class DispatchRegistry {
    * - completed / failed：链 → done + outcome 落定（幂等：非在途 → undefined，
    *   迟到回执不覆盖终态）
    * - needs_input（P2 裁决协议）：链**不进 done**——status 保持 in_flight +
-   *   outcome='needs_input' + awaitWake=true + body 存裁决载荷原文；等待队长
+   *   outcome='needs_input' + body 存裁决载荷原文；等待队长
    *   拍板 followup register 接管复位。等待期间幂等：重复 needs_input →
    *   undefined（防重复触发 PM 裁决投递）；迟到终态回执 → undefined（等待态
    *   不被覆盖——子 agent standby 后不应再有产出，出路由 followup register /
    *   cancel / settleUserStop 承担）
    *
-   * @returns 翻转后的句柄快照（调用方据 isFollowupRound / awaitWake 决定投递；
-   *          needs_input 快照由 router-service 走裁决直投，不经 takeNextDeliverable）
+   * @returns 翻转后的句柄快照（调用方据 isFollowupRound 决定投递语义；
+   *          needs_input 快照由 router-service 走统一回执投递）
    */
   settle(
     taskId: string,
@@ -223,7 +224,6 @@ export class DispatchRegistry {
       h.outcome = 'needs_input';
       h.body = body;
       h.toolCallsUsed = toolCallsUsed ?? 0;
-      h.awaitWake = true;
       return { ...h };
     }
     h.status = 'done';
@@ -236,11 +236,12 @@ export class DispatchRegistry {
   }
 
   /**
-   * 用户停止链判停统一入口（stopAgentRuntime / 任务级取消/暂停联动）：
-   * in_flight → done failed + userStopped 置位（kind 细分标题行——W4「被用户
-   * 停止」/ 任务级「已被用户取消/已被用户暂停」）——区别于 sweepDead 的心跳
-   * 超时误判（用户动作 233 秒后曾被报成「判定无响应」，PM 据假回执误判基础
-   * 设施故障）。回执正文由调用方注入（含审计/账本实数）。幂等：非在途 → undefined。
+   * 止损链判停统一入口（stopAgentRuntime / 任务级取消/暂停联动；AL-R21 起含
+   * 系统触发的 runtime 重启）：in_flight → done failed + userStopped 置位
+   * （kind 细分标题行——W4「被用户停止」/ 任务级「被用户取消/被用户暂停」/
+   * 系统重启「被系统中止」）——区别于 sweepDead 的心跳超时误判（用户动作
+   * 233 秒后曾被报成「判定无响应」，PM 据假回执误判基础设施故障）。回执正文
+   * 由调用方注入（含审计/账本实数）。幂等：非在途 → undefined。
    */
   settleUserStop(taskId: string, body: string, kind: UserStopKind = 'runtime-stopped'): DispatchChainHandle | undefined {
     const h = this.chains.get(taskId);
@@ -267,10 +268,13 @@ export class DispatchRegistry {
 
   /**
    * 消费确认（task_reply_ack 消费，spec §6.1）：PM 子进程已内联消费该链结果
-   * （waitForTaskReply resolve / 同步等待收割）——等同已投递，永不补落行。
-   * 幂等；句柄不存在（被容量驱逐 / 迟到）no-op。
-   * 顺序保证：settle 先于子进程转发（routeTaskReply 内 applyRegistryReply 先于
-   * notifyTaskReply），ack 必然到达于 settle 之后，无需预缓存分支。
+   * ——等同已投递，永不补落行。生产 ack 只剩 wait_chains 缓存收割一条触发
+   * （旧「waitForTaskReply 回执到达 resolve」的触发已随直推通道退役）。幂等；
+   * 句柄不存在（被容量驱逐 / 迟到）no-op。
+   * 顺序保证：settle 先于 ack 到达——主进程 routeTaskReply 的 applyRegistryReply
+   * （settle）先于投递（忙注入 / 闲叫起），PM 子进程收割回执后才回 ack（旧表述
+   * 的 notifyTaskReply 直推转发已退役），故 ack 必然到达于 settle 之后，无需预
+   * 缓存分支。
    */
   markConsumed(taskId: string): void {
     const h = this.chains.get(taskId);
@@ -330,77 +334,6 @@ export class DispatchRegistry {
       });
     }
     return out;
-  }
-
-  /**
-   * PM 空闲快照（AgentRunner 活跃归零回调消费）：该 PM 全部在途链置 awaitWake——
-   * 此后翻转的终态需要补落行（PM 已结束回合，子进程侧状态随之消失）。
-   * PM 仍在回合内翻转的链不经此路径（子进程内等待已收割并发 ack，正常流）。
-   *
-   * B4(i)（质量 review 2026-09-24）：deliverSettledUndelivered = 回合被强制截断
-   * （预算耗尽/中断/错误/崩溃）——PM 没有公平机会收割，已翻转未落行的链
-   * 一并置 awaitWake 补投；正常收尾不补投（同步等待契约）。
-   * A8（spec §6.2）：roundStartedAt 窗口收紧补投面——只补「本回合窗口内」
-   * （completedAt >= roundStartedAt）settle 的链。老回合遗留的 settled 链即便
-   * 未落行也不翻（子进程重启等场景状态已失，强行补落 = 重复轰炸 ack 丢失前
-   * 已消费的结果）。缺省 0 = 全量补投（B4(i) 原语义，兼容无窗口的调用方）。
-   */
-  markPmIdle(
-    pmAssignmentId: string,
-    opts?: { deliverSettledUndelivered?: boolean; roundStartedAt?: number },
-  ): void {
-    for (const h of this.chains.values()) {
-      if (h.pmAssignmentId !== pmAssignmentId) continue;
-      if (h.status === 'in_flight') {
-        h.awaitWake = true;
-      } else if (
-        opts?.deliverSettledUndelivered &&
-        h.status === 'done' &&
-        h.completedAt !== undefined &&
-        !h.delivered &&
-        !h.isFollowupRound &&
-        h.completedAt >= (opts.roundStartedAt ?? 0) // spec §6.2：仅本回合窗口内翻转的链
-      ) {
-        h.awaitWake = true;
-      }
-    }
-  }
-
-  /**
-   * B6（质量 review 2026-09-24）：单条取走待落行终态链（RouterService 在 PM
-   * 空闲时机落行循环逐条消费）：(isFollowupRound || awaitWake) && done &&
-   * 未投递 → 标记 delivered 并返回快照；busy 时余下链留给下一个 idle 边沿
-   * （不预标 delivered）。
-   * cancelled 恒不投递。take 语义（标记后不再返回）——落行失败由调用方记日志，
-   * 不回滚标记（重试易造成重复落行，宁可一次丢失可查日志）。无候选返回
-   * undefined。
-   */
-  takeNextDeliverable(pmAssignmentId: string): DispatchChainHandle | undefined {
-    for (const h of this.chains.values()) {
-      if (
-        h.pmAssignmentId === pmAssignmentId &&
-        h.status === 'done' &&
-        !h.delivered &&
-        (h.isFollowupRound || h.awaitWake)
-      ) {
-        h.delivered = true;
-        return { ...h };
-      }
-    }
-    return undefined;
-  }
-
-  /**
-   * B4(ii)（质量 review 2026-09-24）：取走 done-未投递链并标记 delivered。
-   * routeDispatch 在链复用（register 会重置回执字段）前调用——上一轮终态
-   * 从未落行时先行入暂存队列补落（注册在同链上进行，不能靠 awaitWake 旗标——
-   * 会被复用重置抹掉）。非该状态 → undefined（no-op）。
-   */
-  requeueUndelivered(taskId: string): DispatchChainHandle | undefined {
-    const h = this.chains.get(taskId);
-    if (!h || h.status !== 'done' || h.delivered) return undefined;
-    h.delivered = true;
-    return { ...h };
   }
 
   /**

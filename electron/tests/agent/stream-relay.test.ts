@@ -766,3 +766,57 @@ describe('I2：steer 事件 egress 投影（wire 剥离 context / DB 保留）',
     expect(steer!.payload).toEqual({ body: '纯文本补充' });
   });
 });
+
+// === 回执注入标记落库形状锁（设计 2026-11-26 §6.8 数据契约） ===
+//
+// 摘掉 stream-relay steer 分支的 receipt 透传不会让 runtime 例试例红——历史
+// 重建会静默退回 [用户中途补充] 标签且同键去重失效，此后每回合回执行与注入
+// 行双份呈现。本锁（boundary-rules：数据契约字段补形状锁）断言 DB payload 的
+// receipt 三键（taskId / round / status），与 context 的 DB 保留锁（上方 I2
+// 先例）同型。
+
+describe('回执 steer 事件落库带 receipt 标记（DB 形状锁）', () => {
+  beforeEach(() => {
+    setupDb();
+    __resetEventBufferForTest();
+  });
+
+  afterEach(() => {
+    __resetEventBufferForTest();
+    teardownDb();
+  });
+
+  it('injectKind=receipt 的 drain 事件：payload.receipt 三键（taskId / round / status）落库', () => {
+    __routeChunkToBufferForTest({
+      type: 'start', streamSessionId: 'ss-receipt-db-1', sessionId: '!room:e', senderAgentId: '@bot:localhost',
+    });
+    __flushEventBufferForTest();
+    __routeChunkToBufferForTest({
+      type: 'steer',
+      streamSessionId: 'ss-receipt-db-1',
+      body: '回执全文',
+      receipt: { taskId: 't-7', round: 2, status: 'needs_input' },
+    });
+    __flushEventBufferForTest();
+
+    const msg = getMessageByStreamSessionId('ss-receipt-db-1')!;
+    const dbSteer = listEventsByMessage(msg.id).find((e) => e.eventType === 'steer');
+    expect(dbSteer).toBeDefined();
+    // 三键精确形状：多键（如 toolCallsUsed）少键（透传断裂）都红
+    expect(dbSteer!.payload.receipt).toEqual({ taskId: 't-7', round: 2, status: 'needs_input' });
+  });
+
+  it('普通用户补充 steer：payload 无 receipt 字段（线协议零变化）', () => {
+    __routeChunkToBufferForTest({
+      type: 'start', streamSessionId: 'ss-receipt-db-2', sessionId: '!room:e', senderAgentId: '@bot:localhost',
+    });
+    __flushEventBufferForTest();
+    __routeChunkToBufferForTest({ type: 'steer', streamSessionId: 'ss-receipt-db-2', body: '用户插话' });
+    __flushEventBufferForTest();
+
+    const msg = getMessageByStreamSessionId('ss-receipt-db-2')!;
+    const dbSteer = listEventsByMessage(msg.id).find((e) => e.eventType === 'steer');
+    expect(dbSteer).toBeDefined();
+    expect(dbSteer!.payload).toEqual({ body: '用户插话' });
+  });
+});

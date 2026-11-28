@@ -46,6 +46,11 @@ import {
 import { TOOL_RESULT_MAX_LEN, TRUNCATED_MARKER } from '../compaction/serialize';
 import { listEventsByMessage, type MessageEventRow } from '../storage/messages/events-repo';
 import { mapsToUserRole } from './sender-role';
+// 回执结构化标记的解析 / 校验单源（AL 补充 7）：读侧不再自抄四枚举——
+// context_json 标记与 steer 载荷内嵌标记都走 receipt-meta 的解析器，
+// 写侧将来加枚举值时读侧自动跟进（不会静默判假）
+import { parseReceiptMeta, parseSteerReceiptMeta, parseHandoffMeta, receiptInjectLabel } from './receipt-meta';
+import { receiptIdentity } from './receipt-delivery';
 import type { MessageContext } from '../../../../renderer/src/ipc/types';
 
 /** 孤儿 tool_call（中断时未回 result）的合成 tool result 文案 */
@@ -264,6 +269,23 @@ function shapeValidImages(v: unknown): MessageContext['images'] | null {
 }
 
 /**
+ * 回执行 context_json 结构化标记解析：走 receipt-meta.parseReceiptMeta 单源
+ * （AL 补充 7）——形状不合返回 null（按无标记处理，与读侧「形状不合按无标记」
+ * 纪律一致）。消费点：① rebuildSessionContext 步骤② 的回执行同键去重判定；
+ * ② 构造 imageReplayTargets 时跳过回执行——回执行虽是用户轮进对话流，但其
+ * context_json 不是 MessageContext，不得占「近 2 轮图片重发」窗口位（否则
+ * 派发收工后的汇总回合，用户上一条带图消息会被挤出窗口）。
+ */
+const parseReceiptContext = parseReceiptMeta;
+
+/** 交接行 context_json 结构化标记解析：走 receipt-meta.parseHandoffMeta 单源
+ * （AL-R23——窗内 steer 行去重的豁免判定；形状不合按无标记处理） */
+const parseHandoffContext = parseHandoffMeta;
+
+/** steer 事件载荷内嵌回执标记解析：走 receipt-meta.parseSteerReceiptMeta 单源 */
+const parseSteerReceipt = parseSteerReceiptMeta;
+
+/**
  * 只读 images 的 expander 复用入口（Task 9 共享读取 helper）：
  * {skills:[], files:[], images} 形状调 expandMessageContext——workspace 解析 /
  * WorkspaceFS 路径防御 / 8MB base64 上限 / 失败剔除+warn 全部同源，
@@ -365,6 +387,13 @@ interface StreamRebuildResult {
   degenerate: boolean;
   /** 流末 DB 时刻 = 全部关联事件 createdAt 最大值（无事件回落流行 createdAt）——会话重建 steer 时间窗右端点 */
   endTs: number;
+  /**
+   * 族内回执注入事件的同键清单（receiptIdentity：taskId#round#status 三元组，
+   * AL-R16）——步骤② 据此判定回执行是否已被注入呈现：会话里存在同键注入
+   * 事件即跳过落库行，**不限时间窗**（13-D1c 修复环裁定——窗外的第 2 轮
+   * 回执行同键也去重，防双份呈现）。
+   */
+  receiptSteerKeys: string[];
 }
 
 /**
@@ -379,11 +408,13 @@ function rebuildStreamMessages(
   // 流行定位失败 = 从未执行（assigned 等）→ 纯重派降级
   const baseRow = getMessageByStreamSessionId(streamSessionId);
   if (!baseRow) {
-    return { messages: [], toolCallsUsed: 0, steers: [], degenerate: true, endTs: 0 };
+    return { messages: [], toolCallsUsed: 0, steers: [], degenerate: true, endTs: 0, receiptSteerKeys: [] };
   }
 
   const agg = createAssistantRoundAggregator();
   const steers: SteerReplayItem[] = [];
+  /** 族内回执注入事件的同键清单（步骤② 回执行去重输入） */
+  const receiptSteerKeys: string[] = [];
   let endTs = baseRow.createdAt;
 
   if (opts.includeUser) {
@@ -418,6 +449,13 @@ function rebuildStreamMessages(
         // 回合重建仅原文（一次性注入，spec D2——每经一回合重建重放一次
         // <user-context> 即跨回合泄漏）
         const context = isExpandedContext(ev.payload.context) ? ev.payload.context : undefined;
+        // 回执注入标记（设计 §6.8）：按状态贴标签并记同键（taskId#round#status
+        // 三元组，AL-R16——同链同轮先需裁决后取消是两条不同回执，两键会让
+        // 其中一条的落库行被另一条的注入误跳）——步骤② 的回执行去重判定
+        const receipt = parseSteerReceipt(ev.payload.receipt);
+        if (receipt !== null) {
+          receiptSteerKeys.push(receiptIdentity(receipt.taskId, receipt.round, receipt.status));
+        }
         // 其后是否仍有输出（drain 判定）；会话重建模式下未 drain 也渲染
         //（其后无任何输出，事件位渲染与流末渲染时序等价）
         const drained = events.slice(i + 1).some(isOutputEvent);
@@ -425,9 +463,23 @@ function rebuildStreamMessages(
           agg.closeRound();
           const steerBody =
             opts.expandSteerContext === true ? renderTurnBody(body, context) : body;
-          agg.appendMessage({ role: 'user', content: `[用户中途补充] ${steerBody}` });
+          // 标签分流（设计 §6.8）：用户补充 → [用户中途补充]；回执按状态贴
+          // 标签（[子 agent 已返回] / [子 agent 请求裁决]）——标签映射单一
+          // 来源 receiptInjectLabel（D1 收敛，与 runtime-entry drain 同一组）
+          const label =
+            receipt === null ? '[用户中途补充] ' : receiptInjectLabel(receipt.status);
+          agg.appendMessage({ role: 'user', content: `${label}${steerBody}` });
         } else {
-          steers.push({ body, ...(context ? { context } : {}) });
+          // 未 drain → 随 resume 载荷重放（C10）：回执标记透传（剥 ReceiptMeta
+          // 的 kind 键——与落库 payload 三键同型），drain 走回执分支而非
+          // [用户中途补充] 重放
+          steers.push({
+            body,
+            ...(context ? { context } : {}),
+            ...(receipt !== null
+              ? { receipt: { taskId: receipt.taskId, round: receipt.round, status: receipt.status } }
+              : {}),
+          });
         }
         break;
       }
@@ -446,7 +498,7 @@ function rebuildStreamMessages(
   // toolCalls 而无对应 tool 响应」被 OpenAI 兼容供应商整请求 400 拒收。
   const messages = repairDanglingToolCalls(agg.messages);
   const degenerate = !messages.some((m) => m.role !== 'user');
-  return { messages, toolCallsUsed: agg.toolCallsUsed, steers, degenerate, endTs };
+  return { messages, toolCallsUsed: agg.toolCallsUsed, steers, degenerate, endTs, receiptSteerKeys };
 }
 
 /**
@@ -560,7 +612,15 @@ const DEFAULT_LIMIT_TURNS = 20;
 /** 回合单位：user 轮消息行（owner / system 等，kind 名沿用 owner）| agent 流族（base + #roll，#seg 排除） */
 type SessionUnit =
   | { kind: 'owner'; row: MessageRow }
-  | { kind: 'family'; baseSsi: string; startTs: number; endTs: number; messages: LLMMessage[] };
+  | {
+      kind: 'family';
+      baseSsi: string;
+      startTs: number;
+      endTs: number;
+      messages: LLMMessage[];
+      /** 族内回执注入事件的同键清单（步骤② 回执行同键去重输入） */
+      receiptSteerKeys: string[];
+    };
 
 /**
  * 重建会话跨轮 LLM 上下文（同步；纯读取）。
@@ -604,7 +664,13 @@ export function rebuildSessionContext(
       // 子 agent 流行跳过（父流 dispatch 工具结果已携带其回复）；
       // user 轮行（owner 手输 / system 追问行）带 parent（dispatch_followup）保留为 user 单位
       if (row.parentStreamSessionId !== null && !mapsToUser) continue;
-      if (mapsToUser && !row.streamSessionId) {
+      // 人工答复行（human-answer-inject 落库形状：sender='system' +
+      // eventType='human_answer' + 带 streamSessionId——该流 id 只在回落新
+      // 回合路径构成回合标识）同样按 user 单位呈现：终审 N2 修复波——不带
+      // 此豁免它被当「无输出流族」整行丢弃，答复回合看不到它前面的回执行
+      //（回执行被 excludeTrailingOwnerRow 当「当前轮输入」剔掉），后续回合
+      // 也看不到答复文本
+      if (mapsToUser && (!row.streamSessionId || row.eventType === 'human_answer')) {
         units.push({ kind: 'owner', row });
         continue;
       }
@@ -631,6 +697,7 @@ export function rebuildSessionContext(
           startTs: row.createdAt,
           endTs: rebuilt.endTs,
           messages: excluded ? [] : rebuilt.messages,
+          receiptSteerKeys: rebuilt.receiptSteerKeys,
         });
       } catch (err) {
         logger.warn('rebuildSessionContext 单族重建失败，跳过该族', {
@@ -646,9 +713,34 @@ export function rebuildSessionContext(
     );
     let rendered = units.filter((u) => {
       if (u.kind === 'owner') {
-        return !families.some(
+        // 回执行去重（设计 2026-11-26 §6.3 去重口径 / D18「每条回执在后续回合
+        // 的上下文里恰好一次」；13-D1c 修复环 Important 2 放开）：回执行是
+        // 用户轮，注入事件带全文自包含——**只要会话里存在同键（taskId + 轮次
+        // + 状态）的回执注入事件就跳过这条回执行**，不再要求它落在回合窗内。
+        // 生产撞车（S2：占道在握时回执落定 → 叫起等登记 → 第 2 趟注入）下
+        // 回执行早于该回合首行（窗外），旧的「窗内才去重」会双份呈现（评审
+        // 探针 S2：回执行与 [子 agent 已返回] 注入各一份）。经叫起送达的回执
+        // （无注入事件）仍从回执行呈现——不跳过（D18：空闲期落库行是唯一
+        // 呈现形态）；S1 形态（窗内同键）本就跳过，行为不变；交接行带自己的
+        // 结构化标记（AL-R23），不在本判定内（下方原序保留）
+        const receipt = parseReceiptContext(u.row.contextJson);
+        if (receipt !== null) {
+          const key = receiptIdentity(receipt.taskId, receipt.round, receipt.status);
+          return !families.some((f) => f.receiptSteerKeys.includes(key));
+        }
+        const inWindow = families.some(
           (f) => u.row.createdAt >= f.startTs && u.row.createdAt <= f.endTs,
         );
+        if (!inWindow) return true;
+        // 收尾交接行豁免（AL-R23，修复环 1）：交接行（sender='system'、无流 id、
+        // context_json 带 handoff 标记）在收尾调用链里**同步**落库，常与前一流族
+        // 末事件同一毫秒——窗内判定会把它误当 steer 消息行跳过，从主 agent 后续
+        // 上下文消失。带标记即保留（无注入事件可对账——它本来就不走注入通道，
+        // 落库行是唯一呈现形态）
+        if (parseHandoffContext(u.row.contextJson) !== null) return true;
+        // 既有 steer 行去重：窗内 owner 行 = steer 消息行（先落库、后由族内
+        // steer 事件渲染 [用户中途补充]），跳过防双渲染
+        return false;
       }
       return u.messages.length > 0; // 零输出事件的族（含 aborted 空转）整体跳过
     });
@@ -679,11 +771,21 @@ export function rebuildSessionContext(
       if (u.kind === 'owner') {
         messages.push({ role: 'user', content: u.row.body });
         timestamps.push(u.row.createdAt);
-        imageReplayTargets.push({
-          msgIndex: messages.length - 1,
-          workspaceId: u.row.workspaceId,
-          contextJson: u.row.contextJson,
-        });
+        // 回执行也是用户轮，但它的 context_json 是回执结构化标记（§8）而非
+        // MessageContext——不得占「近 2 轮图片重发」窗口位（I-2：否则用户带图
+        // 消息 → 两条回执落库后，汇总回合里该图被挤出窗口不再重发）。
+        // 收尾交接行同理（N-6，AL-R23 标记）：它是用户轮但不带 MessageContext
+        // ——闭合后用户发新消息时，上一条带图消息会被交接行挤出窗口
+        if (
+          parseReceiptContext(u.row.contextJson) === null &&
+          parseHandoffContext(u.row.contextJson) === null
+        ) {
+          imageReplayTargets.push({
+            msgIndex: messages.length - 1,
+            workspaceId: u.row.workspaceId,
+            contextJson: u.row.contextJson,
+          });
+        }
       } else {
         messages.push(...u.messages);
         for (let i = 0; i < u.messages.length; i++) timestamps.push(u.endTs);

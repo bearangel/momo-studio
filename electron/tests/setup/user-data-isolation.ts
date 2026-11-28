@@ -11,10 +11,27 @@
 //   1. 顶层缺省注入：env 未设时指向本文件级 temp 目录——??= 不覆盖测试自设值
 //   2. beforeEach 重断言：兜住「同文件先行用例 afterEach delete env」的洞
 //      （paths.test.ts 先例）
-// logger.ts 的 resolvePathFn 懒解析（每次写入才解析路径），env 生效即时。
+//   3. 路径模块回落注入口（2026-11-27 事故整改 A2）：
+//      __setDefaultUserDataDirForTest(isolatedRoot)——env 真空窗口里的回落
+//      本身不再是真实目录。
+//
+// 事故与为什么原来不够（2026-11-27 实证）：失败用例的 afterEach 关库并删掉
+// env 后，残留异步（promise 续体）重新 getDb()，经 defaultUserDataDir() 落到
+// 真实 ~/.momo-studio/state.db；getDb() 缓存连接，下一条用例的 beforeEach 在
+// setupDb() 之后拿到的就是这个回落的库，迁移与夹具全写进了真实目录。原
+// 「??= + beforeEach 钉变量」防不住：测试框架在相邻钩子之间会让出微任务
+// 队列，残留续体恰好在那条缝里调用同步的 getDb()；vi.mock / 单独覆盖
+// resolveUserDataDir 也防不住：paths.ts 的 8 个解析导出全部内部绑模块局部
+// 函数。现在为什么够了：回落本身不再是真实目录，与钩子顺序、微任务时序
+// 无关；注入值存进程级槽位，覆盖本 vitest worker 内的全部模块图——包括
+// vi.resetModules() 之后动态 import 的新实例（修复环 1：模块级变量会被
+// reset 重建的图重置，resource-ops-restart 等三个文件实测踩中）。
+// 覆盖面边界：测试 fork / spawn 出来的真实子进程有自己的模块图，靠 env
+// 继承隔离，不在本注入口覆盖面内。生产路径注入值恒无写入者，行为逐字不变。
 import { beforeEach } from 'vitest';
 import os from 'node:os';
 import path from 'node:path';
+import { __setDefaultUserDataDirForTest } from '../../src/main/paths';
 
 const isolatedRoot = path.join(
   os.tmpdir(),
@@ -22,6 +39,9 @@ const isolatedRoot = path.join(
 );
 
 process.env.AP_USER_DATA_DIR ??= isolatedRoot;
+
+// 回落注入口（整改 A2，见头注释第 3 条）：env 真空窗口的兜底。
+__setDefaultUserDataDirForTest(isolatedRoot);
 
 beforeEach(() => {
   process.env.AP_USER_DATA_DIR ??= isolatedRoot;

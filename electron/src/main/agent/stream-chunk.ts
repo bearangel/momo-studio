@@ -6,6 +6,7 @@
 
 import type { TodoItem } from './tools/todo-types';
 import type { ExpandedContext } from './runtime-config';
+import type { ReceiptStatus } from './receipt-meta';
 
 /**
  * 流式 IPC 消息（子进程 → 主进程 → renderer）。
@@ -29,7 +30,8 @@ import type { ExpandedContext } from './runtime-config';
  * - tool_call.isDispatch: 标记该 tool_call 是 PM 的 dispatch 委派（与普通工具调用区分）
  * - tool_call.subStreamSessionId: PM 发起的本次子 agent 流 session ID（与子 start 的
  *   streamSessionId 对应，renderer 据此把子 stream 关联到 dispatch chip）
- * - tool_result.subStatus: dispatch 完成状态（completed / failed / timeout），用于更新 chip 状态
+ * - tool_result.subStatus: dispatch 状态（completed / failed / timeout / dispatched
+ *   ——dispatched 为派发不等待的非终态），用于更新 chip 状态
  */
 export type StreamChunk =
   | {
@@ -94,8 +96,12 @@ export type StreamChunk =
       toolName: string;
       result: string;
       success: boolean;
-      /** v1.4 嵌套：dispatch 完成状态（completed=成功 / failed=子 agent 报错 / timeout=超时） */
-      subStatus?: 'completed' | 'failed' | 'timeout';
+      /**
+       * v1.4 嵌套：dispatch 状态。completed=成功 / failed=子 agent 报错 /
+       * timeout=超时 / dispatched=已派出仍在跑（派发不等待，2026-11-26 §6.2
+       * 的非终态——聚合器不把它收敛为中断）。
+       */
+      subStatus?: 'completed' | 'failed' | 'timeout' | 'dispatched';
     }
   | {
       /** v1.5 todowrite 全量替换任务列表。每次调用 todowrite 都发一个 chunk，携带完整 todos。 */
@@ -170,6 +176,14 @@ export type StreamChunk =
       body: string;
       /** steer 到达时的展开上下文元数据；无上下文时缺省（线协议零变化，老载荷兼容） */
       context?: ExpandedContext;
+      /**
+       * 回执注入标记（设计 2026-11-26 §6.8）：injectKind='receipt' 的 drain 事件
+       * 随带（不含 toolCallsUsed——它是回合内预算账，不进历史）。stream-relay
+       * 落库 payload.receipt；turn-reconstructor 历史重建据此贴
+       * [子 agent 已返回] / [子 agent 请求裁决] 标签并按同键（taskId#round#status 三元组，AL-R16）去重。
+       * 普通用户补充 steer 不带（线协议零变化）。
+       */
+      receipt?: { taskId: string; round: number; status: ReceiptStatus };
     };
 
 /**

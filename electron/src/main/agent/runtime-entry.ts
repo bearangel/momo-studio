@@ -1,7 +1,8 @@
 // electron/src/main/agent/runtime-entry.ts
 //
 // Agent runtime 子进程入口（task-driven 单轨）。由 runtime-spawner.ts fork 启动，
-// 配置经 AGENT_CONFIG（JSON）传入；入站经 task-config / task-reply / shutdown IPC，
+// 配置经 AGENT_CONFIG（JSON）传入；入站经 task-config / shutdown IPC（task-reply
+// IPC handler 仍注册、生产无发送方——直推已退役，见 createTaskMessageListener），
 // 出站 dispatch/task_reply/abort 经内部事件桥（child IPC → 主进程 RouterService），
 // 最终消息由 chunk 路径落 SQLite。
 //
@@ -79,7 +80,11 @@ import { McpToolError } from '../mcp/types';
 import { buildTaskReply } from './dispatch';
 // v2（P1 Task 5）：内部事件桥——dispatch/task_reply/abort_dispatch 经 child IPC
 // 直达主进程 RouterService，取代 Matrix 自定义 event 传输
-import { sendTaskReplyEvent, hasChildIpcChannel } from './internal-event';
+import { sendTaskReplyEvent, sendReceiptReadEvent, hasChildIpcChannel } from './internal-event';
+// 回执状态枚举守卫（裁量③：入站载荷校验不另造一份枚举——runtime-entry 的
+// receipt 字面量联合与 isReceiptStatus 判定都收敛到写侧单源，将来加第五个
+// 状态时此处自动跟进，不会把合法回执静默判非法、拒收 + 反复补投）
+import { isReceiptStatus, receiptInjectLabel, type ReceiptStatus } from './receipt-meta';
 // 任务生命周期 v2（P1 修复 2026-11-14）：agent 工具（submit_task / request_human
 // / fail_task）在本子进程内 emit 的 run/human 推送事件，经消息泵转发主进程——
 // boot 时把 lifecycle-runs 的两 sink 接到 process.send
@@ -91,17 +96,17 @@ import {
   handleTaskReplyIpc,
   handleCycleContextIpc,
   handleCycleClosedIpc,
-  handleCycleGuardResponseIpc,
   sessionCycleCtx,
-  cycleGuardScope,
-  waitForCycleGuardDecision,
   resolveCycleInject,
+  cacheReadReceipt,
   resolveCycleEnded,
-  replyToToolResult,
+  dispatchAckText,
   setDispatchTraceEnabled,
   getSessionDispatchScope,
   applyCycleContext,
   cacheReplayReceipts,
+  clearLocalInFlight,
+  clearLocalInFlightOfSession,
 } from './dispatch-wait';
 // v2.9 事件驱动 dispatch：仅取心跳间隔契约常量（与主进程 DispatchRegistry
 // 死亡检测共享同一数值源；模块为纯逻辑，子进程引入无副作用）
@@ -516,8 +521,10 @@ export function createStandbyWatchdog(
 
 /**
  * 子进程下行 IPC 消息监听器工厂（main() 装配 + 进程内集成测试复用）。
- * 分发表：task-config 起回合 / task-reply 回执 / cycle-context 周期语境 /
- * cycle-closed 周期闭合 / 各 op result / shutdown——消费函数均为生产实体。
+ * 分发表：task-config 起回合 / task-reply 回执（通道仍注册、生产无发送方——
+ * 直推已退役，消费函数 handleTaskReplyIpc 为保留实体）/ cycle-context 周期
+ * 语境 / cycle-closed 周期闭合 / 各 op result / shutdown——其余消费函数均为
+ * 生产实体。
  * 工厂形态使 main() 之外的宿主（测试进程 process.on('message', ...)）能注册
  * 与生产逐字节一致的分发面，IPC 消费链路不再依赖 main() 才可达。
  */
@@ -547,10 +554,6 @@ export function createTaskMessageListener(
       // C1 Task 5：主进程周期闭合通知（endCycle 经 AgentRunner.notifyCycleClosed
       // 下发）——会话出周期语境表，后续 dispatch 恢复 stage 超时语义
       handleCycleClosedIpc(msg);
-    } else if (m.type === 'cycle-guard-response') {
-      // C2 Task 3：守卫查询的同步应答（AgentRunner.notifyCycleGuardResponse
-      // 下发）——resolve 匹配的守卫等待者
-      handleCycleGuardResponseIpc(msg);
     } else if (m.type === 'browser-op:result') {
       handleBrowserOpResult(msg);
     } else if (m.type === 'net-trust-op:result') {
@@ -611,8 +614,11 @@ async function main(): Promise<void> {
   // 注入 task 配置，runtime 收到后调 runTaskChatLoop 跑一回合 chat loop；回合结束后
   // standby 等待下一个 task-config / shutdown（spec §4.1 任务期常驻——监听器常驻
   // 注册，天然支持多回合）。
-  // task-reply IPC handler：主进程 AgentRunner.notifyTaskReply 转发的子 agent 回执，
-  // 经 handleTaskReplyIpc 消费（resolve 本进程 pendingReplies 里的 dispatch promise）。
+  // task-reply IPC handler：经 handleTaskReplyIpc 消费（resolve 本进程
+  // pendingReplies 里的 dispatch promise）。通道保留但**生产无发送方**——旧
+  // 发送方 AgentRunner.notifyTaskReply 直推已退役（生产零调用点），生产回执由
+  // 主进程投递队列统一送达（忙注入 / 闲叫起 + 回合启动重放），本通道现仅测试
+  // 触达。
   // shutdown handler：runtime-spawner.stopRuntime 发此消息优雅退出。
   //
   // C1 Task 6：本体抽出为 createTaskMessageListener 工厂（main() 装配不变）——
@@ -868,6 +874,37 @@ export function buildImageTurnNotice(
 }
 
 /**
+ * 回执注入标记（设计 2026-11-26-autonomous-leader-continuous-reply §6.8）：
+ * steer 载荷里 receipt 字段的形状；status 枚举沿用 receipt-meta 的
+ * ReceiptStatus（单源，裁量③）。toolCallsUsed 只在 abortListener 入口校验
+ * 消费（回合内预算追扣账），不随 steer 事件落库。
+ */
+interface ReceiptSteerMeta {
+  taskId: string;
+  round: number;
+  status: ReceiptStatus;
+  toolCallsUsed: number;
+}
+
+/**
+ * steer 载荷 receipt 字段形状校验（§6.8）：合法返回规范化载荷，非法返回 null。
+ * status 判定走 receipt-meta.isReceiptStatus 单点守卫（裁量③——不在本文件
+ * 复刻四枚举）。校验纪律（D19 不丢不误读）：不合法不入队、不发已读确认——
+ * 主进程按未读补投兜底，宁重投不误读。
+ */
+function parseSteerReceiptPayload(value: unknown): ReceiptSteerMeta | null {
+  if (typeof value !== 'object' || value === null) return null;
+  const v = value as { taskId?: unknown; round?: unknown; status?: unknown; toolCallsUsed?: unknown };
+  if (typeof v.taskId !== 'string' || v.taskId.length === 0) return null;
+  if (typeof v.round !== 'number' || !Number.isInteger(v.round) || v.round < 1) return null;
+  if (!isReceiptStatus(v.status)) return null;
+  if (typeof v.toolCallsUsed !== 'number' || !Number.isFinite(v.toolCallsUsed) || v.toolCallsUsed < 0) {
+    return null;
+  }
+  return { taskId: v.taskId, round: v.round, status: v.status, toolCallsUsed: v.toolCallsUsed };
+}
+
+/**
  * resume 重建段的图片门控（Task 9 D2，spec §9「断点续跑」）。
  *
  * 断点消息是 resume 语义的「当前轮」：rebuildTurn 侧无条件保留 base64 载荷
@@ -958,6 +995,14 @@ export async function runChatLoop(
    * 注入，不落库）。缺省时行为与历史版本逐字节一致（无图消息零变化）。
    */
   imageTurn?: ImageTurnPayload,
+  /**
+   * 叫起回合标记（设计 2026-11-26-autonomous-leader-continuous-reply §6.7）：
+   * 'wake' = 回执投递叫起的回合——① 历史重建不带 excludeTrailingOwnerRow
+   * （该选项剔掉时序最后的用户轮；对叫起回合来说那正是最新一条回执行，
+   * 剔掉它回执就不进上下文）；② 终文兜底空串（安静收工 D9——无文本无工具
+   * 时不产「(空回复)」）。缺省 undefined = 普通回合，既有行为零变化。
+   */
+  turnKind?: 'wake',
 ): Promise<string> {
   // 供应商预设：思维配置随 AGENT_CONFIG 定型（缺省 = 不发参数）；
   // P0-3：outputTokens 透传为 LLM max_tokens（model-catalog 单点配置，
@@ -1026,7 +1071,10 @@ export async function runChatLoop(
         ? Promise.resolve(null)
         : Promise.resolve(rebuildSessionContext(roomId, {
             limitTurns: 20,
-            excludeTrailingOwnerRow: true,
+            // 叫起回合（设计 §6.7）不带 excludeTrailingOwnerRow：时序最后的
+            // 用户轮正是最新一条回执行，剔除它回执就不进本回合上下文；
+            // 普通回合保持既有剔除（当前轮输入由 turnMessages 携带，防双拼）
+            ...(turnKind === 'wake' ? {} : { excludeTrailingOwnerRow: true }),
             ...(resumeTurn && resumeTurn.messages.length > 0 && streamSessionIdOverride
               ? { excludeFamilySsi: streamSessionIdOverride }
               : {}),
@@ -1344,13 +1392,33 @@ export async function runChatLoop(
   // 元数据，<user-context> 包装收口到 drain 消费点（注入渲染 / mandate /
   // steer chunk emit 原文）。包装体若在 push 点定型会随 steer 事件落库，
   // 在每一后续回合的会话重建里重复注入 skill/文件展开（spec D2 一次性注入）。
-  const pendingSteers: { orig: string; context?: ExpandedContext }[] = [];
+  // 回执注入（设计 2026-11-26 §6.8）：元素扩 receipt / forceRoll 两个可选字段
+  // ——drain 据此贴标签、清本地在途、追扣预算、回已读确认与强制滚动。
+  const pendingSteers: {
+    orig: string;
+    context?: ExpandedContext;
+    /** 回执注入标记（形状已在 abortListener 入口校验） */
+    receipt?: ReceiptSteerMeta;
+    /** 强制滚动（§6.8）：无新文本也先换行——回执行落在两行之间（INV-6） */
+    forceRoll?: true;
+  }[] = [];
   // v2.6.0 断点续跑：未消费 steer 重放——断点前到达但从未进入 LLM 上下文的
   // 中途补充重放进 pendingSteers，经既有 drain 路径注入（user 消息 / mandate
   // 同步 / steer 事件落库三件事由 drain 统一完成）。不在此预写 mandate.steers：
   // drain 循环自身会 push，预写 = mandate 段与溢出重放双份重复
   if (resumeTurn && resumeTurn.steers.length > 0) {
-    pendingSteers.push(...resumeTurn.steers.map((s) => ({ orig: s.body, context: s.context })));
+    // C10（Task 5）：回执标记随重放透传——历史载荷三键（无 toolCallsUsed），
+    // 补位 0 成 ReceiptSteerMeta（drain 追扣分支 0 不扣：用量经主进程重投面
+    // 记账，此处不凭空补扣）；drain 据此走回执分支（贴标签 / 清在途 / 回已读）
+    pendingSteers.push(
+      ...resumeTurn.steers.map((s) => ({
+        orig: s.body,
+        context: s.context,
+        ...(s.receipt
+          ? { receipt: { ...s.receipt, toolCallsUsed: 0 as number } }
+          : {}),
+      })),
+    );
   }
   // v2.3.1 消息滚动：自上次 roll 后是否产过新文本——drain 时据此决定是否换行
   //（防「连续 steer 在同一等待期」产生空新行，spec §2.2）
@@ -1363,6 +1431,8 @@ export async function runChatLoop(
       context?: unknown;
       injectKind?: unknown;
       cycleEnded?: unknown;
+      receipt?: unknown;
+      forceRoll?: unknown;
     };
     if (m.streamSessionId !== streamSessionId) return;
     if (m.type === 'abort') {
@@ -1380,6 +1450,38 @@ export async function runChatLoop(
       // 结果语境），不走 injected 路径。
       if (m.cycleEnded === 'user' || m.cycleEnded === 'timeout') {
         resolveCycleEnded(streamSessionId, m.cycleEnded);
+      } else if (m.injectKind === 'receipt') {
+        // 回执注入（设计 2026-11-26 §6.8/D19）：载荷形状校验不过不入队、
+        // 不发已读确认（主进程按未读补投兜底——宁重投不误读）；合法回执一律
+        // 先唤醒挂起等待批（injected 标记——AL-R15 起不限 needs_input），再入队
+        // 等 drain 贴标签进上下文
+        const receipt = parseSteerReceiptPayload(m.receipt);
+        if (receipt === null) {
+          process.stderr.write(
+            `回执注入载荷形状非法（已忽略：不入队、不回已读确认，主进程按未读补投）: ${JSON.stringify(m.receipt)}\n`,
+          );
+          return;
+        }
+        // AL-R15（裁定）：任何状态的合法回执注入一律先解除本流全部在册等待
+        //（resolveCycleInject，与裁决注入同一机制）再入队——回执只经注入呈现
+        // 一次，等待永不悬挂（只解除 needs_input 会让 completed / failed 注入
+        // 后的 wait_chains 挂到无超时的周期语境里），预算也只记 drain 一处。
+        // needs_input 保持既有文案（含「裁决请求已注入」——既有用例依赖）；
+        // 其它状态另写准确的解除说明。
+        const snippet = m.body.length > 60 ? `${m.body.slice(0, 60)}…` : m.body;
+        resolveCycleInject(
+          streamSessionId,
+          receipt.status === 'needs_input'
+            ? `裁决请求已注入（${snippet}）——本等待被中断标记，裁决材料见本轮 [子 agent 请求裁决] 注入内容，拍板后以 dispatch_followup 下达决定`
+            : `子 agent 结果已注入（${snippet}）——本等待被解除标记，回执全文见本轮 [子 agent 已返回] 注入内容，请基于该结果继续`,
+        );
+        pendingSteers.push({
+          orig: m.body,
+          context: isExpandedContext(m.context) ? m.context : undefined,
+          receipt,
+          ...(m.forceRoll === true ? { forceRoll: true } : {}),
+        });
+        return;
       } else if (m.injectKind === 'adjudication' || m.injectKind === 'user_note') {
         const snippet = m.body.length > 60 ? `${m.body.slice(0, 60)}…` : m.body;
         resolveCycleInject(
@@ -1449,14 +1551,14 @@ export async function runChatLoop(
    * 单个 dispatch 工具调用的执行体——并发批次的成员。
    * 同步段：预生成 subStreamSessionId + 发 tool_call chip（批次启动时 K 个 chip 即刻全部出现，
    *   P0-7 查找键语义不变——renderer 子 agent 条目据此反查链 taskId 关联子流）。
-   * 异步段：executeTool（内部 executeDispatch 发内部事件等 task_reply）→ settle 时发 tool_result chip。
+   * 异步段：executeTool（内部 executeDispatch 派出即返回，不等 task_reply）→
+   *   随即发 tool_result chip，subStatus='dispatched'（非终态——子 agent 仍在跑，
+   *   终态由回执路径后续标注）。
    * 非 abort 错误转 result 字符串返回（allSettled 不短路，LLM 下一轮可见自行纠正，与串行语义一致）；
    * abort 错误原样 reject（批次边界统一走中断退出，不回填 tool result——防「中断-重试」死循环）。
    */
   const execDispatchCall = (
     tc: LLMToolCall,
-    /** 本成员独立的回执计数（§6.3 禁止跨成员共享对象，预算追扣据此） */
-    dispatchInfo: { toolCallsUsed: number },
   ): Promise<string> => {
     const subStreamSessionId = randomUUID();
     const subSlug = tc.name.slice('dispatch:'.length);
@@ -1479,7 +1581,7 @@ export async function runChatLoop(
     // 2026-11-19 abort-tool-inflight：race 兜底——dispatch 成员的子任务链可能
     // 卡在任何环节（sub agent 工具不监听 signal 同款病理），signal 触发即 reject
     return raceToolWithAbort(
-      executeTool(tc, ctx, config, dispatchInfo, subStreamSessionId, streamSessionId, roomId),
+      executeTool(tc, ctx, config, subStreamSessionId, streamSessionId, roomId),
       abortController.signal,
     )
       .then((result) => {
@@ -1491,7 +1593,10 @@ export async function runChatLoop(
           toolName: tc.name,
           result,
           success: true,
-          subStatus: 'completed' as const,
+          // 派发不等待（设计 2026-11-26 §6.2）：成功结果是非终态 dispatched——
+          // 子 agent 仍在跑，renderer 据此显示「执行中」而非终态；终态由
+          // 回执路径后续标注（聚合器只把 executing / queued 收敛为中断）
+          subStatus: 'dispatched' as const,
         });
         return result;
       })
@@ -1500,7 +1605,10 @@ export async function runChatLoop(
         pendingToolResults.delete(tc.id);
         const errMsg = errWithTrace(err); // I1：工具失败带栈（LLM 侧可见真因）
         const result = `工具执行失败: ${errMsg}`;
-        // dispatch 超时（executeDispatch 渐进式计时器 reject）→ 'timeout'；其它 → 'failed'
+        // 错误文案含「超时」→ 'timeout'；其它 → 'failed'（C18 改准：本 catch
+        // 只包 dispatch:* 调用，executeDispatch 的渐进式计时器已随等待面退役，
+        // executeFollowup 的三类校验文案也不含「超时」——该分支目前没有已知
+        // 来源，按形状门保留，非 abort 错误统一落 'failed'）
         const subStatus = errMsg.includes('超时') ? ('timeout' as const) : ('failed' as const);
         sendStreamChunk({
           type: 'tool_result',
@@ -1522,11 +1630,14 @@ export async function runChatLoop(
     refreshSystem();
     // v2.3 steer 注入（spec §5.2）：每轮构建 LLM 请求前 drain——上一轮工具
     // 执行期间到达的用户补充在此进入上下文；最后一轮自然结束后未消费的
-    // 补充保留在会话历史（消息已落库），下轮对话可见，不重派发
+    // 补充保留在会话历史（消息已落库），下轮对话可见，不重派发。
+    // 回执注入（设计 2026-11-26 §6.8）同一通道：队列仍有项时按下方规则消费。
     if (pendingSteers.length > 0) {
-      // v2.3.1 消息滚动（spec §2.2）：有新文本先换行——旧行定格，新行承接本轮
-      //（切点安全：drain 在工具循环结束后，无悬空 tool_call 事件对）
-      if (hasNewTextSinceLastRoll) {
+      // v2.3.1 消息滚动（spec §2.2）+ D12（设计 §6.8）：有新文本 **或** 队列里
+      // 有 forceRoll 项先换行——旧行定格，新行承接本轮（切点安全：drain 在
+      // 工具循环结束后，无悬空 tool_call 事件对）。回执行正好落在两行之间。
+      const hasForceRoll = pendingSteers.some((s) => s.forceRoll === true);
+      if (hasNewTextSinceLastRoll || hasForceRoll) {
         sendStreamChunk({ type: 'message_roll', streamSessionId });
         hasNewTextSinceLastRoll = false;
       }
@@ -1540,7 +1651,13 @@ export async function runChatLoop(
       // 展开收口点：本回合内 LLM 视图渲染包装体（块在前正文在后，与
       // task-config.context 注入语义一致）；线协议 emit 原文 + context 元数据
       const rendered = renderTurnBody(item.orig, item.context);
-      mandate.steers.push(rendered);
+      // mandate.steers 的取舍：既有用户补充走 mandate 是为了跨回合内压缩
+      // 逐字存活（压缩吃掉早前 user 行后，中途补充清单仍把指令带回 system
+      // 段）。回执注入**不**进去——①它已是独立 user 消息进上下文，再进清单
+      // 即双份呈现；②溢出重放会把 mandate.steers 按 [用户中途补充] 标签复
+      // 读，回执被贴错标签。代价：回合内压缩后，更早的回执只剩压缩摘要——
+      // 回合结束后从 DB 历史（回执行落库行）完整回来，不丢。
+      if (item.receipt === undefined) mandate.steers.push(rendered);
       // 多模态（Task 9 D6，spec §7/§9）：steer 载荷 context.images 消费——
       // 此前无消费点（中途补充的图静默丢）。vision=true 附到本条合成 user
       // 消息（同 T8 当前轮语义：LLM 请求组装 seam，不落库）；vision=false 走
@@ -1565,24 +1682,62 @@ export async function runChatLoop(
               mime, base64, w, h, ...(path !== undefined ? { path } : {}),
             }))
           : undefined;
+      // 标签分流（设计 §6.8）：用户补充 → [用户中途补充]；回执按状态 →
+      // [子 agent 已返回]（完成/失败/中断）或 [子 agent 请求裁决]（需裁决）
+      const label = item.receipt === undefined ? '[用户中途补充] ' : receiptInjectLabel(item.receipt.status);
       const steerContent =
-        steerNotice === '' ? `[用户中途补充] ${rendered}` : `[用户中途补充] ${rendered}\n${steerNotice}`;
+        steerNotice === '' ? `${label}${rendered}` : `${label}${rendered}\n${steerNotice}`;
       messages.push({
         role: 'user',
         content: steerContent,
         ...(steerAttach ? { images: steerAttach } : {}),
       });
+      // 回执消费三件事（设计 §6.8 / D19 / AL-R14）：① 清本地在途链标记（终态
+      // 回执已被读进上下文，同链追问的「无在途轮」校验解除）；② 凡
+      // toolCallsUsed > 0 的回执一律追扣预算——**不分状态**（设计 §6.4：
+      // 「子 agent 的用量不得在主 agent 的预算约束里凭空消失」，只认 completed
+      // 的旧口径会让失败/取消链的工具消耗凭空蒸发；预算无限不扣）；③ 回已读
+      // 确认（主进程据此标记送达，回合末未确认的回执会被重投——确认即幂等键）
+      if (item.receipt !== undefined) {
+        clearLocalInFlight(item.receipt.taskId);
+        // C9（Task 5）：已读回执写进子进程缓存（ack 身份留空——已读确认已在
+        // 上方发出）。链未验收前仍在周期链集内，同回合再次 wait_chains 的准入
+        // 只查缓存 / 周期链集 / 在册——无缓存会在册命中并注册一个没有任何
+        // 生产者的等待（主进程不会重投已确认的回执）；写缓存后命中即返
+        cacheReadReceipt(item.receipt.taskId, {
+          status: item.receipt.status,
+          body: item.orig,
+          toolCallsUsed: item.receipt.toolCallsUsed,
+        });
+        if (item.receipt.toolCallsUsed > 0 && budgetRemaining !== Infinity) {
+          budgetRemaining -= item.receipt.toolCallsUsed;
+        }
+        sendReceiptReadEvent(roomId, config.agentUserId, {
+          task_id: item.receipt.taskId,
+          round: item.receipt.round,
+        });
+      }
       // v2.6.0 断点续跑：steer 事件持久化（spec §2 + v2.5 C1 教训）。
       // 走既有 event buffer 落库（event_type='steer' / payload={body: 原文,
-      // context?}），重启后 turn-reconstructor 据此重建本条 [用户中途补充]
-      // user 消息（重建点 renderTurnBody 重放展开），已 drain steer 不会进
-      // steers[]，未 drain 由流末判定入 steers[]。纯事件追加（不动消息行
-      // 状态），与 thinking/text/todo_update 同型。
+      // context?}），重启后 turn-reconstructor 据此重建本条注入 user 消息
+      // （重建点按 receipt 状态贴标签），已 drain steer 不会进 steers[]，未
+      // drain 由流末判定入 steers[]。纯事件追加（不动消息行状态），与
+      // thinking/text/todo_update 同型。回执注入随带 receipt 标记（落库形状
+      // 三键，toolCallsUsed 不进历史）——历史重建的标签分流与同键去重输入。
       sendStreamChunk({
         type: 'steer',
         streamSessionId,
         body: item.orig,
         ...(item.context ? { context: item.context } : {}),
+        ...(item.receipt
+          ? {
+              receipt: {
+                taskId: item.receipt.taskId,
+                round: item.receipt.round,
+                status: item.receipt.status,
+              },
+            }
+          : {}),
       });
       drained = true;
     }
@@ -1815,24 +1970,18 @@ export async function runChatLoop(
         accumulatedText = '';
         continue;
       }
-      // C2 Task 3 回合结束守卫（spec §6 闭合不变量）：周期语境且链集非空的
-      // **顶层队长回合**（parentStreamSessionId==null——链回合是派发 worker，
-      // 其终局不是周期闭合事件），终局前同步查询主进程裁决——存在未决链
-      // （in_flight / 等待表态 / submitted 未验收）则拦截续跑（F1 收尾校验轮
-      // 同款机器：续跑指令直接进上下文 + continue，回合继续），守卫通过
-      // （自然闭合）/ 升级闭合（escalated）才放行真正的回合终止。指令随守卫
-      // 响应立即注入（不经用户注入 8s 防抖——通道隔离，Review Focus ⑤）；
-      // 链集空 = cycle-context 通知丢失的降级态，守卫 fail-open 不触发；
-      // 预算耗尽时模型无工具可表态，同样跳过（兜底交给硬超时看门狗 / sweeper）。
-      const guardScope = cycleGuardScope(roomId);
-      if (
-        guardScope &&
-        guardScope.taskIds.length > 0 &&
-        parentStreamSessionId == null &&
-        budgetRemaining > 0
-      ) {
-        const guardVerdict = await waitForCycleGuardDecision(roomId, guardScope, config);
-        if (guardVerdict.decision === 'intercept' && guardVerdict.instruction !== undefined) {
+      // 回执未读不收工（设计 2026-11-26 §6.8 INV-6）：回合正要结束时队列里
+      // 仍有回执项 → 先把本轮终文压回上下文（不压则本轮
+      // 产物从后续请求的上下文里消失），置「需要滚动」（回执行落新行）后
+      // continue 再走一轮。用户中途补充不触发：流末未消费的补充保留在会话
+      // 历史（消息已落库），下轮对话可见——既有语义不变。
+      // C11（Task 5）：静默回合（正文与 toolCalls 皆空——叫起回合的常见形态）
+      // 不 push、不置滚动位——push 空正文 assistant 会让下一请求含
+      // `assistant content: ''` 并把一个空行定格；回执行自身落新行（下一轮
+      // drain 时 forceRoll 已带滚动语义），无需空 assistant 占位。
+      if (pendingSteers.some((s) => s.receipt !== undefined)) {
+        const silentRound = accumulatedText === '' && toolCalls.length === 0;
+        if (!silentRound) {
           messages.push({
             role: 'assistant',
             content: accumulatedText,
@@ -1841,13 +1990,15 @@ export async function runChatLoop(
           for (const tc of toolCalls) {
             messages.push({ role: 'tool', content: RECONCILE_UNEXECUTED_TOOL_RESULT, toolCallId: tc.id });
           }
-          messages.push({ role: 'user', content: guardVerdict.instruction });
-          accumulatedText = '';
-          continue;
+          hasNewTextSinceLastRoll = true;
         }
+        accumulatedText = '';
+        continue;
       }
       process.off('message', abortListener);
-      const finalText = buildFinalText('(空回复)');
+      // 终文兜底按回合类型分流（设计 §6.7 D9）：叫起回合安静收工——无文本无
+      // 工具时终文为空串，不产「(空回复)」；普通回合保持既有占位文案
+      const finalText = buildFinalText(turnKind === 'wake' ? '' : '(空回复)');
       // 回合收尾 todo 收敛（P0「最后一项永不完成」）：LLM 的 todowrite 是转移
       // 驱动，最后一项的完成动作与终文重合、无下一项触发簿记——终文即交付，
       // in_progress 项由 harness 机械标 completed。收敛 chunk 必须先于 end：
@@ -1873,7 +2024,7 @@ export async function runChatLoop(
       }
       // 预算耗尽的收尾统一（设计 2026-11-24 §6.10）：预算扣完后模型已无工具
       // 可用（本轮请求不传 tools），终文不是「做完了」——收尾 B（回执追扣到
-      // 0/负后模型机械 stop，守卫被跳过、无续期卡）并入收尾 A（工具前耗尽
+      // 0/负后模型机械 stop，回合直接收尾、无续期卡）并入收尾 A（工具前耗尽
       // 出续期卡）：finishReason 统一 budget_exhausted，下游 stream-relay →
       // renderer awaiting_renewal 续期卡走既有链路。恰为 0 同判（模型无工具
       // 可用，收尾不是完成）；Infinity（-1 无限）恒为 stop 不受影响。
@@ -2109,15 +2260,16 @@ export async function runChatLoop(
         }
 
         const seg = toolCalls.slice(ti, segEnd);
-        // 段开始一次性预扣 K（spec §5.2）；回执追扣见下方 dispatchInfos 段
+        // 段开始一次性预扣 K（spec §5.2）；子链回执的工具数追扣由回执注入
+        // drain 统一承载（设计 2026-11-26 §6.8——派发不等待后回执不再回工具
+        // 结果，逐成员的 dispatchInfos 计数管线随之退役）
         if (budgetRemaining !== Infinity) {
           budgetRemaining -= seg.length;
         }
-        const dispatchInfos = seg.map(() => ({ toolCallsUsed: 0 }));
 
-        // 并发执行（§4.1）：execDispatchCall 同步段先发全部 K 个 tool_call chip，再各自等回执
+        // 并发执行（§4.1）：execDispatchCall 同步段先发全部 K 个 tool_call chip（派出即返回）
         const settled = await Promise.allSettled(
-          seg.map((member, idx) => execDispatchCall(member, dispatchInfos[idx]!)),
+          seg.map((member) => execDispatchCall(member)),
         );
 
         // 中断（§6.1）：任一成员 AbortError / 信号已触发 → 统一中断退出，不回填 tool result
@@ -2135,15 +2287,11 @@ export async function runChatLoop(
         }
 
         // 消息回填（§4.2）：按原 toolCalls 顺序（协议要求与 assistant.toolCalls 的 id 一一对应，
-        // 不按完成顺序）；预算按各成员回执追扣（§5.2）
+        // 不按完成顺序）
         for (let idx = 0; idx < seg.length; idx++) {
           const r = settled[idx] as PromiseFulfilledResult<string>;
           messages.push({ role: 'tool', content: r.value, toolCallId: seg[idx]!.id });
           toolCallCount++;
-          const info = dispatchInfos[idx]!;
-          if (info.toolCallsUsed > 0 && budgetRemaining !== Infinity) {
-            budgetRemaining -= info.toolCallsUsed;
-          }
         }
 
         // 段内截断（§4.3）：已执行成员的回执已发，按截断原因退出
@@ -2174,7 +2322,7 @@ export async function runChatLoop(
         // 2026-11-19 abort-tool-inflight：race 兜底——不依赖工具自身监听
         // signal（grep 等未接 signal 的工具在 abort 后照跑到自然返回）
         result = await raceToolWithAbort(
-          executeTool(tc, ctx, config, undefined, undefined, streamSessionId, roomId),
+          executeTool(tc, ctx, config, undefined, streamSessionId, roomId),
           abortController.signal,
         );
         pendingToolResults.delete(tc.id);
@@ -2240,7 +2388,9 @@ export async function runChatLoop(
  *     （活跃回合解除巡检——评审 Important）
  *
  * 主进程 → runtime IPC 契约：
- *   - 入：{ type: 'task-config', ... } / { type: 'task-reply', reply }（PM 等 dispatch 回执）
+ *   - 入：{ type: 'task-config', ... }；{ type: 'task-reply', reply } 通道保留
+ *     但生产无发送方（dispatch 派出即返回不等待回执、旧直推 notifyTaskReply
+ *     已退役——生产回执走内部事件桥 → 主进程投递队列），现仅测试触达
  *   - 出：{ type: 'task-end', streamSessionId, taskId }（task 完成或 abort 后发）
  *   - 出：dispatch / task_reply / abort_dispatch 内部事件（momo-internal-event 信封）
  *   - chunk 流：sendStreamChunk（start/thinking/text/tool_call/tool_result/todo_update/segment_boundary/message_roll/steer/end）
@@ -2463,7 +2613,7 @@ function buildImageTurnPayload(cfg: TaskConfig): ImageTurnPayload | undefined {
  * cycleCtx 在**首次 LLM 请求前**消费（runTaskChatLoop 回合入口调用；调用点早
  * 于 runChatLoop——LLM 请求全部发生在其内部）：
  *   1) applyCycleContext：周期语境 + 链集快照入子进程会话表（本回合 dispatch
- *      的等待注册即刻免 stage 超时 / wait_chains 与回合末守卫的链集判定数据源）
+ *      的等待注册即刻免 stage 超时 / wait_chains 的链集准入判定数据源）
  *   2) cacheReplayReceipts：非在途链回执灌入缓存（wait_chains 命中即返，已出
  *      结果的链绝不空等）
  * 缺 cycleCtx 或 executionSessionId 空串（旧 task-config / 子任务派发 /
@@ -2472,8 +2622,18 @@ function buildImageTurnPayload(cfg: TaskConfig): ImageTurnPayload | undefined {
  * 通知先立语境，重放的链集快照按锚点行幂等替换）。
  */
 export function applyCycleCtxFromTaskConfig(cfg: TaskConfig): void {
-  const { cycleCtx, executionSessionId } = cfg;
-  if (cycleCtx === undefined || executionSessionId === '') return;
+  const { cycleCtx, executionSessionId, taskId } = cfg;
+  if (executionSessionId === '') return;
+  if (cycleCtx === undefined) {
+    // 终审 N1（修复波）：无 cycleCtx 的顶层回合（taskId=null）启动 = 该会话
+    // 没有未闭合周期——不可能有合法在途链，整会话清除本地在途标记。会话
+    // 停止（D14 不落回执、不投递）后被停链的标记没有常规清除点可达（drain
+    // 碰不到、重放仅当周期未闭合），不清则常驻运行时回收前对被停链的追问
+    // 一律被「上一轮仍在进行中」拒绝。子任务派发回合（taskId 非空）的在途
+    // 链不属于顶层会话语境，不清。
+    if (taskId === null) clearLocalInFlightOfSession(executionSessionId);
+    return;
+  }
   applyCycleContext(executionSessionId, cycleCtx.cycleNo, cycleCtx.taskIds);
   cacheReplayReceipts(cycleCtx.receipts);
 }
@@ -2489,7 +2649,7 @@ export async function runTaskChatLoop(
   activeStandbyWatchdog?.disarm();
   await ensureSandboxProbed();
   ensureBrowserToolsBridged();
-  const { taskId, hostTaskId, executionSessionId: roomId, body, streamSessionId, dispatchContext, resume, historyPrefix, context } = cfg;
+  const { taskId, hostTaskId, executionSessionId: roomId, body, streamSessionId, dispatchContext, resume, historyPrefix, context, turnKind } = cfg;
 
   // P1 Task 8（设计 §6.7）：新回合周期语境应用——必须在首次 LLM 请求前
   //（runChatLoop 内部发起全部 LLM 请求）：周期语境表先立，本回合 dispatch 的
@@ -2588,11 +2748,17 @@ export async function runTaskChatLoop(
       // 旧线协议载荷可能缺 images/droppedImages 字段，?? 空数组兜底；全空且无
       // visionHint 时传 undefined（无图消息零变化）。
       buildImageTurnPayload(cfg),
+      // 叫起回合标记（设计 2026-11-26 §6.7）：cfg.turnKind 透传——wake 回合
+      // 安静收工（终文空串兜底）+ 历史重建带最新回执行（不剔时序末位用户轮）。
+      // 缺省 undefined = 普通回合，既有行为零变化。
+      turnKind,
     );
     // 心跳先停再发终态回执——防终态 reply 后 timer 再发 in_progress 翻活主进程链
     stopHeartbeat?.();
-    // dispatch 任务完成 → 经内部事件桥回 task_reply（reply_to 精确路由回 PM，
-    // RouterService → notifyTaskReply → PM 子进程 handleTaskReply resolve dispatch）
+    // dispatch 任务完成 → 经内部事件桥回 task_reply（reply_to 精确路由回队长
+    // 会话；RouterService routeTaskReply → 注册表翻转 + 投递队列统一送达：忙
+    // 注入 / 闲叫起 + 回合启动重放。旧「notifyTaskReply 直推 → PM 子进程
+    // handleTaskReply resolve dispatch」链路已退役）
     if (dispatchContext) {
       // P2 裁决协议（spec §5.2）：回合内 request_adjudication 置位 → 回合以
       // needs_input 收尾，body 换装 adjudication 载荷（主进程侧队长路由分流
@@ -2637,15 +2803,6 @@ export async function runTaskChatLoop(
         finishReason: 'error',
         error: msg,
       });
-    }
-    // C2 Task 3 错误路径守卫（行为锁 ⑤——双点覆盖）：顶层队长回合异常死亡
-    // 同样过守卫账——查询经主进程判定（未决在场则计数拦截；计数达上限触发
-    // 升级闭合：未决链登记问题包 + endCycle('guard')），但回合已死无法续跑，
-    // 裁决指令弃用、失败回执照发（死亡必须向上传播，不得静默吞）。链回合
-    // （parentStreamSessionId 在场）/ 无周期语境 / 链集空时零开销跳过。
-    const errGuardScope = cycleGuardScope(roomId);
-    if (errGuardScope && errGuardScope.taskIds.length > 0 && parentStreamSessionId == null) {
-      await waitForCycleGuardDecision(roomId, errGuardScope, config);
     }
     // dispatch 任务失败也要回执（status=failed）——否则 PM 的 dispatch promise
     // 挂到渐进式超时才 reject，主子调度不可用
@@ -2703,7 +2860,6 @@ async function executeTool(
   call: LLMToolCall,
   ctx: RuntimeContext,
   config: RuntimeConfig,
-  dispatchInfo?: { toolCallsUsed: number },
   /** dispatch 工具的子 agent 流 id（PM 预生成） */
   toolStreamSessionId?: string,
   /** PM 自身流 id（runChatLoop 作用域——子 agent 消息 parentStreamSessionId 的来源） */
@@ -2721,7 +2877,7 @@ async function executeTool(
   };
   trace(`→ 工具: ${call.name}`, { input: `${JSON.stringify(call.arguments).length}字` });
   try {
-    output = await doExecuteTool(call, ctx, config, dispatchInfo, toolStreamSessionId, pmStreamSessionId, executionSessionId, decisionSink);
+    output = await doExecuteTool(call, ctx, config, toolStreamSessionId, pmStreamSessionId, executionSessionId, decisionSink);
     trace(`← 工具: ${call.name}`, { ms: Date.now() - startTime, ok: '✓' });
     return output;
   } catch (err) {
@@ -2762,7 +2918,6 @@ export async function doExecuteTool(
   call: LLMToolCall,
   ctx: RuntimeContext,
   config: RuntimeConfig,
-  dispatchInfo?: { toolCallsUsed: number },
   toolStreamSessionId?: string,
   pmStreamSessionId?: string,
   executionSessionId?: string,
@@ -2870,8 +3025,10 @@ export async function doExecuteTool(
     const task = argToString(call.arguments.task, 'task');
     // P3 §6.2：短标题可选实参（≤20 字）——缺省不携带（账本层截断简报兜底）
     const title = typeof call.arguments.title === 'string' ? call.arguments.title : undefined;
-    // v1.5.1：传 abortSignal，PM 在 await dispatch 时也能响应停止按钮
-    // 周期语境（C1 Task 2，spec §5.1）：会话已入周期表 → 等待不武装 stage 超时
+    // 派发不等待（设计 2026-11-26 §6.2）：executeDispatch 派出即返回——工具
+    // 结果是一句确认文案，主 agent 回合不再被挂起；子 agent 的结果由系统随后
+    // 自动送回（回执注入，§6.8），子链的工具数消耗在回执被读进上下文时由
+    // drain 处追扣预算（本文件 runChatLoop drain 循环——回执追扣的唯一账位）。
     const reply = await executeDispatch(
       subSlug,
       task,
@@ -2883,12 +3040,7 @@ export async function doExecuteTool(
       title,
       sessionCycleCtx(executionSessionId),
     );
-    // 预算追扣只认 completed（设计 2026-11-24 §6.2）：failed / needs_input / cancelled
-    // 的回执如今也 resolve，但不能计入；控制标记计数恒为 0，一并跳过无行为差异
-    if (reply.status === 'completed' && dispatchInfo) dispatchInfo.toolCallsUsed = reply.toolCallsUsed;
-    // 队长可见的成功 / 失败映射在工具层完成：completed 附验收附注，控制标记原样，
-    // failed / needs_input / cancelled 抛错（文案不变，工具层回失败结果）
-    return replyToToolResult(reply);
+    return dispatchAckText(reply.taskId, reply.subName);
   }
   // === 编排工具路由（设计 2026-11-24 §6.1） ===
   // 后台派发族（dispatch_bg / dispatch_gather / dispatch_status / dispatch_cancel）
@@ -2898,10 +3050,10 @@ export async function doExecuteTool(
   if (name === 'dispatch_followup') {
     const taskId = argToString(call.arguments.taskId, 'taskId');
     const question = argToString(call.arguments.question, 'question');
-    // P1 runtime（设计 §6.6）：追问阻塞化——挂起到回复返回，回复经
-    // replyToToolResult 映射后回到同一回合。第 6 参 subStreamSessionId 缺省
-    // undefined（执行体自生成——每轮新 chip 查找键）；第 7 参 abort 级联
-    // ctx.abortSignal（停止按钮立即生效，与 dispatch: 同款）。
+    // 派发不等待（设计 2026-11-26 §6.2）：校验与追问行落库照旧，发出追问事件
+    // 后立即返回确认文案（executeFollowup 内部）——回复不再占用本回合。
+    // 第 6 参 subStreamSessionId 缺省 undefined（执行体自生成——每轮新 chip
+    // 查找键）；第 7 参 abort 信号保留位置（无等待可中断，形状兼容）。
     return executeFollowup(
       taskId,
       question,

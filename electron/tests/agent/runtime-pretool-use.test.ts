@@ -128,7 +128,6 @@ describe('I1：effectiveArgs 终值透传', () => {
       undefined,
       undefined,
       undefined,
-      undefined,
       sink as never,
     );
     expect(sink.effectiveArgs).toEqual({ path: 'b.txt', content: 'x' });
@@ -144,7 +143,6 @@ describe('I1：effectiveArgs 终值透传', () => {
       { id: 'c1', name: 'exists', arguments: { path: 'z.txt' } },
       ctx,
       config(),
-      undefined,
       undefined,
       undefined,
       undefined,

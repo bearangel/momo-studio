@@ -84,14 +84,14 @@ export function getVirtualToolDefs(skillRegistry: SkillRegistry): LLMToolDef[] {
 
 /**
  * 为主 agent 构建 dispatch:<slug> 工具定义——每个归属的 sub agent 一个。
- * 仅主 agent 调用。执行时构建 dispatch 消息发到 team room 并等待 task_reply。
+ * 仅主 agent 调用。执行时构建 dispatch 消息发出（派出即返回——2026-11-26 §6.2，
+ * 不等待 task_reply），子 agent 的结果由系统随后自动送回主 agent。
  */
 export function getDispatchToolDefs(subAgents: SubAgentRef[]): LLMToolDef[] {
   return subAgents.map((sub) => ({
     name: `dispatch:${sub.slug}`,
-    // C1-I2 恢复等待纪律：注入打断后优先 wait_chains 恢复既有链等待，勿对
-    // 在途工作重新 dispatch（与 wait_chains 自身描述互为指涉）
-    description: `${sub.description || `调度子 agent: ${sub.slug}`}。被中途输入打断后，若决策无需改动链，用 wait_chains 恢复等待；勿对在途工作重新 dispatch。`,
+    // Task 8（2026-11-26 §6.10）：不等待口径——派出即返回，结果由系统自动通知
+    description: `${sub.description || `调度子 agent: ${sub.slug}`}。派出后立即返回，结果到达后系统会自动通知你。`,
     inputSchema: {
       type: 'object',
       properties: {
@@ -104,20 +104,20 @@ export function getDispatchToolDefs(subAgents: SubAgentRef[]): LLMToolDef[] {
 }
 
 /**
- * 编排工具定义（设计 2026-11-24 §6.1 / §6.9）：后台派发族（dispatch_bg /
+ * 编排工具定义（设计 2026-11-24 §6.1 / 2026-11-26 §6.10）：后台派发族（dispatch_bg /
  * dispatch_gather / dispatch_status / dispatch_cancel）已退役，队长工具面只保留
  * 两个静态工具，与 getDispatchToolDefs 同门注入（sessionSubs 非空的多成员会话
  * leader），执行体在 dispatch-wait.ts，路由在 runtime-entry doExecuteTool。
- *   - dispatch_followup：对已有链追问 / 下达裁决 / 返工要求（阻塞式，回复回到同一回合）。
- *   - wait_chains：等待本周期仍在执行的链给出结果。
- * 描述采用设计 §6.9 的原文（仅取冒号后的描述正文，工具签名已在 name/schema）。
+ *   - dispatch_followup：对已有链追问 / 下达裁决 / 返工要求（发出后立即返回）。
+ *   - wait_chains：可选——想在本次回复里等到结果再继续时阻塞等待。
+ * 描述采用设计 §6.10 的不等待口径（工具签名已在 name/schema）。
  */
 export function getOrchestrationToolDefs(subAgents: SubAgentRef[]): LLMToolDef[] {
   void subAgents;
   return [
     {
       name: 'dispatch_followup',
-      description: '对已有链追问、下达裁决或返工要求。同样挂起到回复返回。',
+      description: '对已有链追问、下达裁决或返工要求。发出后立即返回；回复到达后系统会自动通知你。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -130,14 +130,14 @@ export function getOrchestrationToolDefs(subAgents: SubAgentRef[]): LLMToolDef[]
     {
       name: 'wait_chains',
       description:
-        '等待本周期仍在执行的链给出结果。taskIds 取自被中断等待回填的 pendingChains，或回合结束守卫指令里列出的链。已出结果的链立即返回。',
+        '可选。在本次回复里阻塞等待指定链的结果；已出结果的链立即返回。',
       inputSchema: {
         type: 'object',
         properties: {
           taskIds: {
             type: 'array',
             items: { type: 'string' },
-            description: '要等待的任务链 taskId 列表（来自被中断等待回填的 pendingChains 或回合结束守卫指令，最多 8 条）',
+            description: '要等待的任务链 taskId 列表（取自被中断等待回填的 pendingChains，或叫起正文里「仍在执行」列出的链，最多 8 条）',
           },
         },
         required: ['taskIds'],

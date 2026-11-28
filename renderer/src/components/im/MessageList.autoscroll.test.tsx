@@ -4,8 +4,9 @@
 // （applyEventBatch 聚合），messages 引用不变——旧滚动 effect 只依赖
 // [messages, activeSessionId]，流式期间永不触发，滚动条不贴底。
 // 本文件用真实 session.store + 真实 stream.store 驱动（mock 收窄：仅
-// useBotNames 与 MessageBubble 桩），jsdom 无布局——scrollHeight/clientHeight
-// 经 defineProperty 手工模拟内容增长。
+// useBotNames 与 MessageBubble 桩——桩只覆盖独立行；回复组行由真实
+// AgentReplyGroup 渲染，不经 MessageBubble），jsdom 无布局——scrollHeight/
+// clientHeight 经 defineProperty 手工模拟内容增长。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, fireEvent, act, waitFor } from '@testing-library/react';
 import type { ImMessage, MessageEventRow } from '../../ipc/types';
@@ -115,6 +116,21 @@ describe('MessageList 流式生成自动贴底（v2.2 修复）', () => {
 
     await waitFor(() => {
       expect(scrollToCalls.some((c) => c.top === 1600)).toBe(true);
+    });
+
+    // L22（Task 13，可选补锁）：贴底断言之外，直接观察组内行的真实渲染——
+    // 本文件的 MessageBubble 桩只覆盖独立行，agent 行走真实 AgentReplyGroup；
+    // 其组级状态行由真实流聚合驱动（text_delta 到达 → streaming → 「处理中」）。
+    // 「组内行渲染 / 分组本身」回归（行被桩接管、不再成组）时贴底断言照旧绿，
+    // 本断言红
+    await waitFor(() => {
+      expect(
+        document.querySelector('[data-testid="reply-group-status"]')?.textContent ?? '',
+      ).toContain('处理中');
+      // F53（13-C3b 评审）：「处理中」不是流式分支独有文案——组级状态行之外，
+      // 加对组内行正文的断言（容器文本里有 text_delta 的内容），才算真正
+      // 观察「组内行」而不只是组级状态行
+      expect(document.body.textContent).toContain('内容增长');
     });
   });
 

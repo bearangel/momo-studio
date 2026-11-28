@@ -24,7 +24,8 @@ const { sessionState, taskState, laneState, streamState, legacyLockFlags } = vi.
     pendingDispatchBySession: new Map<string, unknown>(),
   },
   // P3 泳道分组退役后 lane store 不再被 MessageList 订阅；task store 本体
-  // 仍订阅（链集合对账 useTaskStore((s) => s.tasks)，见 MessageList.tsx:77）。
+  // 仍订阅（链集合对账 useTaskStore((s) => s.tasks)，MessageList.tsx「链集合
+  // 对账」段）。
   // 两个 mock 保留的原因是锁 12 迁移用例（P4-R4 自 AgentStreamBubble.test 迁入）：
   // 其真实渲染链 MessageBubble → AgentStreamBubble → SubAgentEntry 仍订阅
   // useTaskStore / useLaneStore（链状态映射 + live 元信息），mock 走轻量桩
@@ -131,6 +132,14 @@ function renderWith(messages: ImMessage[]): void {
   render(<MessageList />);
 }
 
+/** 顶层渲染单元计数（Task 11 组化后）：回复组外框 + 独立行气泡桩 */
+function topUnitCount(): number {
+  return (
+    document.querySelectorAll('[data-testid="reply-group-box"]').length +
+    screen.queryAllByTestId('bubble').length
+  );
+}
+
 beforeEach(() => {
   // jsdom 未实现 Element.scrollTo，MessageList 的滚动 useEffect 依赖它
   window.HTMLElement.prototype.scrollTo = () => {};
@@ -153,7 +162,11 @@ describe('MessageList v1.4 过滤', () => {
     ]);
     expect(screen.getByText('普通消息')).toBeInTheDocument();
     expect(screen.queryByText('委派内容')).not.toBeInTheDocument();
-    expect(screen.getAllByTestId('bubble')).toHaveLength(1);
+    // 顶层渲染单元恰 1（普通 agent 行成组；dispatch 行被过滤不占位）
+    expect(topUnitCount()).toBe(1);
+    // 被过滤行无锚点（第二道锁：同 sender 的被过滤行若漏出会并入同一外框，
+    // 上面的计数分辨不出——锚点逐行在场才可分辨）
+    expect(document.getElementById('msg-m2')).toBeNull();
   });
 
   it('过滤 io.momo-studio.task_reply 事件', () => {
@@ -167,7 +180,9 @@ describe('MessageList v1.4 过滤', () => {
     ]);
     expect(screen.getByText('用户提问')).toBeInTheDocument();
     expect(screen.queryByText('回执内容')).not.toBeInTheDocument();
-    expect(screen.getAllByTestId('bubble')).toHaveLength(1);
+    expect(topUnitCount()).toBe(1);
+    // 被过滤行无锚点（第二道锁，理由同上）
+    expect(document.getElementById('msg-m2')).toBeNull();
   });
 
   it('过滤含 parentStreamSessionId 的 m.room.message', () => {
@@ -182,7 +197,9 @@ describe('MessageList v1.4 过滤', () => {
     expect(screen.getByText('PM 回复')).toBeInTheDocument();
     // 子 agent 回复被过滤（应由 PM 气泡的 dispatch chip 承载，不独立渲染）
     expect(screen.queryByText('子 agent 嵌套回复')).not.toBeInTheDocument();
-    expect(screen.getAllByTestId('bubble')).toHaveLength(1);
+    expect(topUnitCount()).toBe(1);
+    // 被过滤行无锚点（第二道锁，理由同上）
+    expect(document.getElementById('msg-m2')).toBeNull();
   });
 
   it('普通消息 + 三类过滤事件混合 → 仅普通消息渲染', () => {
@@ -205,13 +222,14 @@ describe('MessageList v1.4 过滤', () => {
       }),
       makeMsg({ id: 'm5', body: '第二条普通' }),
     ]);
-    const bubbles = screen.getAllByTestId('bubble');
-    expect(bubbles).toHaveLength(2);
     expect(screen.getByText('第一条普通')).toBeInTheDocument();
     expect(screen.getByText('第二条普通')).toBeInTheDocument();
     expect(screen.queryByText('委派')).not.toBeInTheDocument();
     expect(screen.queryByText('回执')).not.toBeInTheDocument();
     expect(screen.queryByText('子回复')).not.toBeInTheDocument();
+    // 顶层渲染单元恰 1：两条普通行是同一 agent 的连续行，中间的被过滤行不
+    // 打断分组 → 同框（过滤断言与分组断言各司其职）
+    expect(topUnitCount()).toBe(1);
   });
 
   it('无 parentStreamSessionId 的普通 m.room.message 不被过滤', () => {
@@ -224,10 +242,10 @@ describe('MessageList v1.4 过滤', () => {
     ]);
     // 仅含 streamSessionId（非 parent_）的消息应正常渲染
     expect(screen.getByText('正常 agent 回复')).toBeInTheDocument();
-    expect(screen.getAllByTestId('bubble')).toHaveLength(1);
+    expect(topUnitCount()).toBe(1);
   });
 
-  it('全部消息都被过滤时 → 渲染空（不报错，无 bubble）', () => {
+  it('全部消息都被过滤时 → 渲染空（不报错，无顶层渲染单元）', () => {
     renderWith([
       makeMsg({
         id: 'm1',
@@ -235,7 +253,12 @@ describe('MessageList v1.4 过滤', () => {
         eventType: 'io.momo-studio.dispatch',
       }),
     ]);
+    // Task 11 组化后的顶层渲染单元 = 回复组外框 + 独立行气泡桩；被过滤的行
+    // 两者都不产生（计数断言在组化后依然有效，不空转）
+    expect(document.querySelectorAll('[data-testid="reply-group-box"]')).toHaveLength(0);
     expect(screen.queryAllByTestId('bubble')).toHaveLength(0);
+    expect(document.querySelectorAll('[id^="msg-"]')).toHaveLength(0);
+    expect(screen.queryByText('委派')).not.toBeInTheDocument();
   });
 });
 
@@ -349,8 +372,8 @@ describe('MessageList v2.0 分段行渲染契约（富信息不丢）', () => {
     // 分段行是 body 快照冗余，不独立渲染
     expect(screen.queryByText('第一段快照')).not.toBeInTheDocument();
     expect(screen.queryByText('第二段快照')).not.toBeInTheDocument();
-    // 恰 2 条顶层气泡：用户消息 + 父消息
-    expect(screen.getAllByTestId('bubble')).toHaveLength(2);
+    // 顶层渲染单元恰 2：用户消息桩 + 父消息组
+    expect(topUnitCount()).toBe(2);
   });
 
   it('孤儿分段行（父消息不在当前列表）同样不渲染（数据异常走数据修复，UI 不兜底）', () => {
@@ -365,7 +388,7 @@ describe('MessageList v2.0 分段行渲染契约（富信息不丢）', () => {
     ]);
     expect(screen.getByText('普通消息')).toBeInTheDocument();
     expect(screen.queryByText('孤儿分段')).not.toBeInTheDocument();
-    expect(screen.getAllByTestId('bubble')).toHaveLength(1);
+    expect(topUnitCount()).toBe(1);
   });
 });
 
@@ -386,13 +409,17 @@ describe('MessageList 存量进度分段行平铺兼容（P3 退役后）', () =
       makeMsg({ id: 'p2', sender: 'system', body: progressBody('阶段二', 4, 2) }),
       makeMsg({ id: 'n2', body: '尾条普通' }),
     ]);
-    // 全部 4 条顶层可见（旧折叠卡曾把 p1/p2 收敛为单卡）
-    expect(screen.getAllByTestId('bubble')).toHaveLength(4);
+    // 全部 4 条顶层可见（旧折叠卡曾把 p1/p2 收敛为单卡）；agent 普通行成组
+    // 呈现（Task 11），顶层可见性与锚点不变
+    expect(screen.getByText('首条普通')).toBeInTheDocument();
     expect(screen.getByText(progressBody('阶段一', 1, 0))).toBeInTheDocument();
     expect(screen.getByText(progressBody('阶段二', 4, 2))).toBeInTheDocument();
+    expect(screen.getByText('尾条普通')).toBeInTheDocument();
     // 每行独立锚点（折叠时代非首行无锚点）
     expect(document.getElementById('msg-p1')).not.toBeNull();
     expect(document.getElementById('msg-p2')).not.toBeNull();
+    expect(document.getElementById('msg-n1')).not.toBeNull();
+    expect(document.getElementById('msg-n2')).not.toBeNull();
   });
 });
 
@@ -878,9 +905,212 @@ describe('MessageList 周期行渲染（C3）', () => {
 });
 
 // ────────────────────────────────────────────────────────────────────────────
-// 锁 12 存量会话呈现（§9.5：delegated 段 + 旧系统行）——P4-R4 自
-// AgentStreamBubble.test 迁入：用例本体渲染的是 MessageList（历史会话入口），
-// 归属测试随组件走。用例内容等价迁移；scrollTo patch 走本文件全局 beforeEach。
+// Task 11 回复组呈现（spec 2026-11-26-autonomous-leader-continuous-reply §7.1/
+// §7.7/§7.8 + AL-R29）：连续 agent 行与回执行同框；用户消息断开；旧会话单回合
+// 呈现不变；无组回执行走回执行组件；交接行打断外框并带链入口 chip。
+describe('MessageList 回复组呈现（Task 11）', () => {
+  /** origin='dispatch' 簿记行 lite 版（链集合对账——泳道 describe 内同形状 helper 的最小副本） */
+  function makeDispatchTask(id: string, title: string): TaskRow {
+    return {
+      id,
+      workspaceId: 'ws-1',
+      title,
+      description: '',
+      status: 'in_progress',
+      sourceSessionId: 'sess-room',
+      sourceMessageId: null,
+      creatorUserId: 'agent:pm',
+      executionSessionId: null,
+      assigneeAgentId: null,
+      targetTeamId: null,
+      targetSessionId: null,
+      recurrenceParentId: null,
+      recurrenceChainRoot: null,
+      priority: 0,
+      scheduledAt: null,
+      recurrenceRule: null,
+      deadlineAt: null,
+      queuePosition: null,
+      runtimeInstanceId: null,
+      estimatedTokens: null,
+      actualTokens: null,
+      toolCallsUsed: 0,
+      errorMessage: null,
+      sourceNodeId: null,
+      createdAt: 0,
+      updatedAt: 0,
+      startedAt: null,
+      completedAt: null,
+      currentRunId: null,
+      submittedAt: null,
+      acceptedAt: null,
+      delegationRole: null,
+      autoAccept: false,
+      groupId: null,
+      pinnedAt: null,
+      archivedAt: null,
+      routing: { mode: 'local' },
+      delegationId: null,
+      origin: 'dispatch',
+      parentTaskId: null,
+    };
+  }
+
+  /** 带结构化标记的回执行（isReceiptRow 命中 → 归入当前组） */
+  function receiptMsg(id: string, taskId: string): ImMessage {
+    return makeMsg({
+      id,
+      sender: 'system',
+      taskId,
+      body: `【dispatch 回执自动送达】任务链 ${taskId}（第 1 轮）已完成。`,
+      contextJson: JSON.stringify({ kind: 'receipt', taskId, round: 1, status: 'completed' }),
+    });
+  }
+
+  /** 交接行（【待验收】前缀 + handoff 标记——不是回执行，打断分组 §7.5） */
+  function handoffMsg(id: string, taskId: string): ImMessage {
+    return makeMsg({
+      id,
+      sender: 'system',
+      taskId,
+      body: `【待验收】任务链 ${taskId}（交付验收）：子 agent 已提交交付，等待验收。`,
+      contextJson: JSON.stringify({ kind: 'handoff', taskId, state: 'submitted' }),
+    });
+  }
+
+  const boxOf = (): number => document.querySelectorAll('[data-testid="reply-group-box"]').length;
+
+  it('连续 agent 行与回执行同框（组内保原序：正文 < 回执 < 正文）', () => {
+    renderWith([
+      makeMsg({ id: 'a1', sender: 'agent-x', body: '第一段回应' }),
+      receiptMsg('r1', 'T-g1'),
+      makeMsg({ id: 'a2', sender: 'agent-x', body: '第二段回应' }),
+    ]);
+    expect(boxOf()).toBe(1);
+    const text = document.querySelector('[data-testid="reply-group-box"]')!.textContent!;
+    expect(text.indexOf('第一段回应')).toBeLessThan(text.indexOf('已返回'));
+    expect(text.indexOf('已返回')).toBeLessThan(text.indexOf('第二段回应'));
+    // 回执行组件在场（不再是通用系统卡）
+    expect(screen.getByText('已返回')).toBeInTheDocument();
+    // 锚点逐行保留
+    expect(document.getElementById('msg-r1')).not.toBeNull();
+  });
+
+  it('用户消息断开外框（前后 agent 行分属两组）', () => {
+    renderWith([
+      makeMsg({ id: 'a1', sender: 'agent-x', body: '第一段回应' }),
+      makeMsg({ id: 'u1', sender: 'owner', body: '插话' }),
+      makeMsg({ id: 'a2', sender: 'agent-x', body: '第二段回应' }),
+    ]);
+    expect(boxOf()).toBe(2);
+  });
+
+  it('旧会话的单回合呈现为一个回复组（§7.8 同规则渲染、无迁移——外框是用户的明确选择）', () => {
+    renderWith([
+      makeMsg({ id: 'u1', sender: 'owner', body: '问题' }),
+      makeMsg({ id: 'a1', sender: 'agent-x', body: '回答' }),
+    ]);
+    // 单回合 = 一个组（恰一个外框），正文在场
+    expect(document.querySelectorAll('[data-testid="reply-group-box"]')).toHaveLength(1);
+    expect(screen.getByText('回答')).toBeInTheDocument();
+  });
+
+  it('会话开头就是一条回执行（前面没有 agent 行）→ 对话流里出现的是回执行组件（AL-R29）', () => {
+    renderWith([receiptMsg('r1', 'T-g2')]);
+    // 用回执行组件作为单独的行渲染：状态词在场
+    expect(screen.getByText('已返回')).toBeInTheDocument();
+    // 不套外框、不单独成组
+    expect(boxOf()).toBe(0);
+  });
+
+  /**
+   * C-1 全链路种子（生产时序，复审核实）：主 agent 行 = 流 start 落库（1000，
+   * 早）；周期锚点 = 第一次派发落库（2000）；子消息行 = 子流 start 落库（3000）。
+   * 派出本周期链的组，其主 agent 行必然早于锚点。
+   */
+  function seedProdTimingScene(mainStatus: 'done' | 'streaming'): ImMessage {
+    const mainRow = makeMsg({
+      id: 'm-main', sender: 'agent-x', streamSessionId: 'pm-1',
+      body: mainStatus === 'done' ? '派出去了，我收工等结果。' : '派出去了，我继续干活。',
+      createdAt: 1000,
+    });
+    const anchor = makeMsg({
+      id: 'an-1', sender: 'system', eventType: 'cycle_anchor', createdAt: 2000,
+      body: JSON.stringify({ cycleNo: 1, taskIds: ['T-1', 'T-2'], status: 'open' }),
+    });
+    const child1 = makeMsg({ id: 'm-c1', sender: 'agent-sub', streamSessionId: 'ss-1', parentStreamSessionId: 'pm-1', taskId: 'T-1', createdAt: 3000 });
+    const child2 = makeMsg({ id: 'm-c2', sender: 'agent-sub', streamSessionId: 'ss-2', parentStreamSessionId: 'pm-1', taskId: 'T-2', createdAt: 3000 });
+    sessionState.messagesBySession = new Map([['sess-room', [mainRow, anchor, child1, child2]]]);
+    const dispatches = [
+      { callId: 'd1', toolName: 'dispatch:研究员', subStreamSessionId: 'ss-1', subAgentName: '研究员', task: '', status: 'dispatched' as const },
+      { callId: 'd2', toolName: 'dispatch:码农', subStreamSessionId: 'ss-2', subAgentName: '码农', task: '', status: 'dispatched' as const },
+    ];
+    // 组内行的流（组渲染走真实 AgentReplyGroup——mock store 经 getState 读流表）。
+    // 1 次工具：流式文案的计数段要求族计数 > 0（既有文案规则），否则降级纯
+    // 「处理中」、在途段不出现
+    streamState.streams = new Map([
+      [
+        mainRow.id,
+        {
+          thinking: '', text: mainRow.body, todos: [],
+          toolCalls: [{ callId: 'c1', toolName: 'read_file', args: {}, result: 'ok', success: true }],
+          dispatches,
+          status: mainStatus, events: [], messageId: mainRow.id, startedAt: 0,
+          segments: dispatches.map((d) => ({ kind: 'dispatch' as const, ...d })),
+        },
+      ],
+    ]);
+    const taskOf = (id: string): TaskRow => ({
+      ...makeDispatchTask(id, id === 'T-1' ? '研究员链' : '码农链'),
+      status: 'in_progress',
+    });
+    taskState.tasks = [taskOf('T-1'), taskOf('T-2')];
+    laneState.laneStatusByTask = new Map([
+      ['T-1', { sessionId: 'sess-room', toolCalls: 0, fileChanges: 0, phase: 'active' as const, updatedAt: 0, taskId: 'T-1' }],
+      ['T-2', { sessionId: 'sess-room', toolCalls: 0, fileChanges: 0, phase: 'active' as const, updatedAt: 0, taskId: 'T-2' }],
+    ]);
+    return mainRow;
+  }
+
+  it('C-1 全链路 1：主行早于锚点、已收工、派发命中两链 → 等待 2（经真实 MessageList，生产时序）', () => {
+    seedProdTimingScene('done');
+    render(<MessageList />);
+    expect(document.querySelectorAll('[data-testid="reply-group-box"]')).toHaveLength(1);
+    const status = document.querySelector('[data-testid="reply-group-status"]');
+    expect(status).not.toBeNull();
+    expect(status).toHaveTextContent('等待 2 个子 agent 返回');
+    expect(status!.textContent).not.toContain('已结束');
+  });
+
+  it('C-1 全链路 2：同一组、主行仍在输出 → 流式文案含 2 个子任务在途（周期外门不压流式）', () => {
+    seedProdTimingScene('streaming');
+    render(<MessageList />);
+    expect(document.querySelectorAll('[data-testid="reply-group-box"]')).toHaveLength(1);
+    const status = document.querySelector('[data-testid="reply-group-status"]');
+    expect(status).not.toBeNull();
+    expect(status).toHaveTextContent('处理中');
+    expect(status).toHaveTextContent('2 个子任务在途');
+    expect(status!.textContent).not.toContain('已结束');
+  });
+
+  it('交接行打断外框并带链入口 chip（§7.5：沿用里程碑行顶层渲染）', () => {
+    window.HTMLElement.prototype.scrollIntoView = () => {};
+    taskState.tasks = [makeDispatchTask('T-h1', '实现登录页')];
+    renderWith([
+      makeMsg({ id: 'a1', sender: 'agent-x', body: '第一段回应' }),
+      handoffMsg('h1', 'T-h1'),
+      makeMsg({ id: 'a2', sender: 'agent-x', body: '第二段回应' }),
+    ]);
+    // 交接行打断：前后两组 + 交接行顶层
+    expect(boxOf()).toBe(2);
+    expect(screen.getByText(/【待验收】任务链 T-h1/)).toBeInTheDocument();
+    // 链入口 chip：点击 → focusChain（沿用里程碑路径）
+    fireEvent.click(screen.getByTitle('实现登录页'));
+    expect(useRunPanelStore.getState().focus).toMatchObject({ targetTaskId: 'T-h1' });
+  });
+});
+
+
 describe('MessageList — 锁 12 存量会话呈现（§9.5：delegated 段 + 旧系统行）', () => {
   // 真实 MessageBubble 渲染链放行（describe 级开关——其余用例维持桩）
   beforeEach(() => {

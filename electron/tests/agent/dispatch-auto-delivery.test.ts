@@ -1,15 +1,15 @@
 // electron/tests/agent/dispatch-auto-delivery.test.ts
 //
-// v2.9 事件驱动 dispatch（spec 2026-09-24）：RouterService 自动送达链路测试。
-// P1 runtime（2026-11-24 单回合响应）：链事件不再唤醒队长新回合——未消费的
-// 回执只落库为链内系统行。覆盖：
-//   1. followup 链终态 → PM 空闲即落回执行（dispatch-result 行落库 + 推送；
-//      不再 routeUserChat systemKickoff 唤醒）
-//   2. PM 忙碌 → 落行推迟至 onPmIdle 边沿（busy 门保留）
-//   3. 非 followup（bg/sync）链：未经历 PM 空闲快照 → 不落行（回合内消费模型）；
-//      markPmIdle 后在途翻转 → 落行
-//   4. in_progress 心跳：registry 续命、不触发落行
-//   5. routeDispatch 同链在途重复轮 → 拒绝（steer 提示 PM，不重复 executeTask）
+// 回执落行与投递链路测试（v2.9 事件驱动 dispatch → 2026-11-26 投递队列接线）。
+// 链落定即落回执行（D11 / D18）并经每会话投递队列投递（设计 §6.4：忙则注入、
+// 闲则攒齐再叫、例外立即）；「回执不唤醒」的旧口径已被 D2 推翻——本文件的
+// 唤醒断言按新行为改写，补投机器（markPmIdle / takeNextDeliverable /
+// persistUndeliveredReceipts）的用例随退役改写为「即时落行」载体。覆盖：
+//   1. followup 链终态 → 即时落回执行（行落库 + 推送；不带流 id、context_json
+//      带结构化回执标记）+ 投递队列立即叫起（追问轮恒例外，D10）
+//   2. PM 忙碌 → 即时落行 + 忙时注入当前回合（无锚点语境的 bg 链仍只落行）
+//   3. in_progress 心跳：registry 续命、不触发落行
+//   4. routeDispatch 同链在途重复轮 → 拒绝（steer 提示 PM，不重复 executeTask）
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite（dispatch-result 行真实落库）+
 // 真实 RouterService / dispatchRegistry；mock 仅 runner（进程边界）与
@@ -51,6 +51,8 @@ import {
   type MessageRow,
 } from '../../src/main/storage/messages/repo';
 import { appendFollowupQuestionRow } from '../../src/main/agent/chain-writer';
+import { buildReceiptMeta } from '../../src/main/agent/receipt-meta';
+import { insertCycleAnchor } from '../../src/main/agent/cycle-state';
 import { insertToolCall } from '../../src/main/audit/insert';
 import { __setElectronApisForTest } from '../../src/main/electron-access';
 import { RouterService } from '../../src/main/agent/router-service';
@@ -63,8 +65,8 @@ const tmpRoot = path.join(
 
 let sessChatId = '';
 
-/** PM runner mock（busy 可变——用 getter 让 onPmIdle 前的「回合结束」可翻转；
- *  steerResult 可调——裁决注入通道用例需要 steer 返回 false 走兜底分支） */
+/** PM runner mock（忙碌可变——hasActiveForSession 是投递队列 isLeaderBusy 端口
+ *  的真实读面；steerResult 可调——注入通道用例需要 steer 返回 false 走回落） */
 function mkRunner(initialBusy = false, steerResult = true): { runner: AgentRunner; spies: {
   executeTask: Mock;
   steer: Mock;
@@ -79,9 +81,7 @@ function mkRunner(initialBusy = false, steerResult = true): { runner: AgentRunne
     executeTask,
     steer,
     notifyTaskReply,
-    get busy(): boolean {
-      return busyNow;
-    },
+    hasActiveForSession: (_sessionId: string): boolean => busyNow,
   } as unknown as AgentRunner;
   return { runner, spies: { executeTask, steer, notifyTaskReply, setBusy: (b) => { busyNow = b; } } };
 }
@@ -177,18 +177,26 @@ describe('followup 终态自动送达', () => {
       'inst-pm',
     );
 
-    // 不唤醒：链事件不触发队长新回合（P1 runtime 语义）
+    // 本用例的链直接 registry.register（无 dispatch 事件 → 无周期锚点）→
+    // 投递判定按「周期闭合后迟到回执」丢弃（decideDelivery 表已锁）——本文件
+    // 锁行形状与推送；带锚点的例外叫起由 receipt-delivery-flow / cycle-
+    // delivery-retirement 文件锁定。不经 routeUserChat（无 systemKickoff 形态）
+    await new Promise((r) => setTimeout(r, 20));
     expect(routeUserChatSpy).not.toHaveBeenCalled();
     expect(spies.executeTask).not.toHaveBeenCalled();
 
     // 消息行已落库：sender=system（spec §5.2：回执行系统角色落库，非 owner）
     // + taskId=链 ID（进链历史，后续 followup 重建聚合）
-    // + streamSessionId 独立生成（链内系统行，不再与唤醒流共享——唤醒已退役）
+    // + 不带 streamSessionId（2026-11-26 D18：带流 id 的系统行会被会话历史
+    //   重建当空流族整族丢弃，回执永不进主 agent 后续回合的历史）
     const rows = listMessagesBySession(sessChatId).filter((r) => r.taskId === 'T-fu-1');
     expect(rows).toHaveLength(1);
     expect(rows[0]?.sender).toBe('system'); // spec §5.2：回执行系统角色落库
     expect(rows[0]?.body).toContain('追问的完整答复');
-    expect((rows[0]?.streamSessionId ?? '').length).toBeGreaterThan(0);
+    expect(rows[0]?.streamSessionId).toBeNull();
+    // §8：context_json 是合法回执标记（键序固定 kind,taskId,round,status）
+    const meta = JSON.parse(rows[0]?.contextJson ?? '{}') as Record<string, unknown>;
+    expect(meta).toEqual({ kind: 'receipt', taskId: 'T-fu-1', round: 1, status: 'completed' });
 
     // §6.4 推送回归锁（P0-2 前科）：回执行随落库实时推送 renderer——删掉
     // persistChainReceipt 里的 pushSessionMessage 一行则此处红（行在 DB，重启前不可见）
@@ -199,7 +207,7 @@ describe('followup 终态自动送达', () => {
     expect(pushed[0]?.id).toBe(rows[0]?.id); // 推送即落库行（同一 MessageRow 直通）
   });
 
-  it('PM 忙碌 → 落行推迟（busy 门）；onPmIdle 边沿补落', async () => {
+  it('PM 忙碌 → 也即时落行（D11：busy 门不再推迟落行）；idle 边沿不重复落', async () => {
     dispatchRegistry.register({
       taskId: 'T-fu-2',
       pmAssignmentId: 'inst-pm',
@@ -207,7 +215,7 @@ describe('followup 终态自动送达', () => {
       sessionId: sessChatId,
       isFollowupRound: true,
     });
-    const { runner, spies } = mkRunner(true); // busy
+    const { runner, spies } = mkRunner(true); // busy（hasActiveForSession=true）
     const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
 
     await svc.routeEvent(
@@ -218,46 +226,34 @@ describe('followup 终态自动送达', () => {
       null,
       'inst-pm',
     );
+    // 关键面：不再有「忙则推迟落行」；本链直接 register（无周期锚点）→
+    // 投递判定丢弃 → 零叫起（带锚点的忙时注入由 receipt-delivery-flow 锁定）
+    await new Promise((r) => setTimeout(r, 20));
     expect(spies.executeTask).not.toHaveBeenCalled();
-    // busy 门：PM 回合中不落行（留待 idle 边沿）
-    expect(hasReceiptRow(sessChatId, 'T-fu-2')).toBe(false);
-
-    // PM 回合结束（busy 归零）→ AgentRunner onIdle 边沿 → 补落
-    spies.setBusy(false);
-    svc.onPmIdle('inst-pm');
+    // D11：链落定即落行，不等主 agent 空闲——busy 中行已在库，带结构化标记
     expect(hasReceiptRow(sessChatId, 'T-fu-2')).toBe(true);
     const rows = listMessagesBySession(sessChatId).filter((r) => r.taskId === 'T-fu-2');
+    expect(rows).toHaveLength(1);
     expect(rows[0]?.body).toContain('已失败');
     expect(rows[0]?.body).toContain('执行失败详情');
+    expect(rows[0]?.streamSessionId).toBeNull(); // D18：不带流 id
+    const meta = JSON.parse(rows[0]?.contextJson ?? '{}') as Record<string, unknown>;
+    expect(meta).toMatchObject({ kind: 'receipt', taskId: 'T-fu-2', round: 1, status: 'failed' });
+
+    // idle 边沿不再驱动补投（补投机器已退役）：不重复落行、零叫起
+    spies.setBusy(false);
+    svc.onPmIdle(sessChatId, 'inst-pm');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(listMessagesBySession(sessChatId).filter((r) => r.taskId === 'T-fu-2')).toHaveLength(1);
     expect(spies.executeTask).not.toHaveBeenCalled();
   });
 });
 
 describe('非 followup 链投递边界', () => {
-  it('bg/sync 链：未经历空闲快照 → 终态不落行（回合内 gather 消费模型）', async () => {
-    dispatchRegistry.register({
-      taskId: 'T-bg-1',
-      pmAssignmentId: 'inst-pm',
-      subAssignmentId: 'inst-sub',
-      sessionId: sessChatId,
-      isFollowupRound: false,
-    });
-    const { runner, spies } = mkRunner(false);
-    const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
+  // 「未经历空闲快照 → 终态不落行（T-bg-1）」已随 D11 即时落行退役（2026-11-26）：
+  // 落行不再依赖 PM 空闲快照，链落定即落行——该用例锁定的是被推翻的旧行为。
 
-    await svc.routeEvent(
-      mkEvent('io.momo-studio.task_reply', {
-        task_id: 'T-bg-1', status: 'completed', body: 'bg 结果', reply_to: 'inst-pm',
-      }, sessChatId),
-      'owner',
-      null,
-      'inst-pm',
-    );
-    expect(spies.executeTask).not.toHaveBeenCalled();
-    expect(hasReceiptRow(sessChatId, 'T-bg-1')).toBe(false);
-  });
-
-  it('链在途期间 PM 回合结束（markPmIdle）→ 迟到终态落行（bg 挂起不丢失）', async () => {
+  it('非 followup（bg）链完成 → 即时落行；无周期语境的投递判定按迟到丢弃（只落行不叫起）', async () => {
     dispatchRegistry.register({
       taskId: 'T-bg-2',
       pmAssignmentId: 'inst-pm',
@@ -268,9 +264,9 @@ describe('非 followup 链投递边界', () => {
     const { runner, spies } = mkRunner(false);
     const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
 
-    // PM 结束回合时链仍在途（gather 超时 pending → PM 收尾）→ awaitWake 快照
-    svc.onPmIdle('inst-pm');
-    // 子 agent 随后完成 → 回执落行（不唤醒）
+    // 「未经历空闲快照不落行」与 markPmIdle 快照口径已随投递队列退役——
+    // 链落定即落行（D11）；本链无 dispatch 事件（无周期锚点）→ 投递判定按
+    // cycleOpen=false 丢弃（decideDelivery 表已锁），只落行不叫起
     await svc.routeEvent(
       mkEvent('io.momo-studio.task_reply', {
         task_id: 'T-bg-2', status: 'completed', body: '迟到但没丢', reply_to: 'inst-pm',
@@ -279,6 +275,7 @@ describe('非 followup 链投递边界', () => {
       null,
       'inst-pm',
     );
+    await new Promise((r) => setTimeout(r, 20));
     expect(spies.executeTask).not.toHaveBeenCalled();
     expect(hasReceiptRow(sessChatId, 'T-bg-2')).toBe(true);
     const rows = listMessagesBySession(sessChatId).filter((r) => r.taskId === 'T-bg-2');
@@ -510,27 +507,43 @@ describe('回执计数读真', () => {
 });
 
 // ══════════════════════════════════════════════════════════════════════════
-// A9（spec §6.3）：投递前查重兜底——同链已有 system 回执行 → 整条跳过
-//（不落行不唤醒；防上游状态机缺陷重复污染会话的终极兜底）。
+// A9（spec §6.3）：同键查重兜底与迟到投递判定——落行侧查重（同链同键已有
+// 回执行 → 不落第二行）+ 投递侧按周期状态判定（无锚点 = 周期已闭合 → 迟到
+// 丢弃不叫起；有锚点 + followup 例外 → 照常叫起，查重只跳落行不拦投递）。
 // ══════════════════════════════════════════════════════════════════════════
 
-describe('A9 投递前查重兜底', () => {
-  it('同链已有回执行 → 整条跳过（不落行不唤醒，spec §6.3 终极兜底）', async () => {
-    // 预置同 taskId 的 system 回执行（真实落库——模拟上游缺陷场景：行已存在
-    // 但 delivered 标记 / ack 状态丢失，投递被再次触发）
+describe('A9 同键查重兜底与迟到投递判定', () => {
+  it('同链同轮同状态已有回执行 → 不落第二行；无周期锚点 → 迟到丢弃不叫起（§6.3 兜底 + §6.4 判定表第 1 行）', async () => {
+    // 预置同 taskId 的 system 回执行（真实落库形状——带 §8 结构化标记，模拟
+    // 上游缺陷场景：行已存在但 delivered 标记 / ack 状态丢失，投递被再次触发）。
+    // Task 6 / AL-R16 起查重按 (taskId, round, status) 三元组：无标记的历史残留
+    // 行不再命中状态查重（升级边界——在途链跨升级可能多落一行，接受；见
+    // dispatch-receipt-row「旧回执行按状态查重不命中」用例），故预置行必须带
+    // completed 标记才能锁住「同键同状态 → 跳过落行」的兜底语义。
+    // L13（Task 13）标题与断言前提改准：本夹具直接 registry.register（无
+    // dispatch 事件 → 无周期锚点）→ 投递判定按「周期已闭合 → 迟到丢弃」走
+    // （decideDelivery 第 1 行）——「不唤醒」断言锁的是 drop 门（变异删掉
+    // drop 门则 followup 例外照常叫起、断言红），查重守卫锁的是「不落第二
+    // 行」。查重不拦投递的另一半（有锚点 → 照常叫起）见下一条。
     insertMessage({
       sessionId: sessChatId,
       sender: 'system',
       eventType: 'm.room.message',
       body: '【dispatch 回执自动送达】任务链 T-dup-rct（第 1 轮）已完成（历史残留回执行）',
       taskId: 'T-dup-rct',
+      contextJson: buildReceiptMeta({
+        kind: 'receipt',
+        taskId: 'T-dup-rct',
+        round: 1,
+        status: 'completed',
+      }),
     });
     dispatchRegistry.register({
       taskId: 'T-dup-rct',
       pmAssignmentId: 'inst-pm',
       subAssignmentId: 'inst-sub',
       sessionId: sessChatId,
-      isFollowupRound: true, // followup 恒投递——正常必投，唯一能拦住的就是查重守卫
+      isFollowupRound: true, // followup 恒投递——正常必投，无锚点时被 drop 门拦下
     });
     const { runner, spies } = mkRunner(false);
     const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
@@ -541,7 +554,7 @@ describe('A9 投递前查重兜底', () => {
       }, sessChatId),
       'owner', null, 'inst-pm',
     );
-    // 给投递异步循环一个窗口（同 B6 的 20ms 模式）——证明其确实运行过且被守卫拦下
+    // 给投递异步循环一个窗口（同 B6 的 20ms 模式）——证明其确实运行过且无锚点时被 drop 门丢弃
     await new Promise((r) => setTimeout(r, 20));
 
     // 不唤醒：routeUserChat 零调用（executeTask 为其派发终点 spy）
@@ -553,6 +566,54 @@ describe('A9 投递前查重兜底', () => {
     // §6.4 反向锁：查重跳过也不推送（预置行为测试直插 DB，不经投递路径——
     // 推送账本里出现该 taskId 行 = 守卫失效或推送越界）
     expect(sentSessionMessages().filter((m) => m.taskId === 'T-dup-rct')).toHaveLength(0);
+  });
+
+  it('同键已有回执行 + 周期开窗：落行被查重跳过、投递照常（followup 例外叫起恰一次）', async () => {
+    // L13（Task 13）拆条②：上一条的前提是「周期已闭合」（无锚点 → 迟到丢弃），
+    // 「不唤醒」锁的是 drop 门。本条给有周期锚点的前提：followup 例外必投——
+    // 行侧查重只跳落行、不拦投递（persistChainReceipt：「命中只跳过落行，
+    // 不代表该回执已投递——投递去重在队列侧按同键三元组」）。变异「查重命中
+    // 连投递一起跳过」（deliverReceipt 查重命中即 return）下，本条的叫起断言红。
+    insertCycleAnchor(sessChatId, []);
+    insertMessage({
+      sessionId: sessChatId,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body: '【dispatch 回执自动送达】任务链 T-dup-rct-open（第 1 轮）已完成（预置同键行）',
+      taskId: 'T-dup-rct-open',
+      contextJson: buildReceiptMeta({
+        kind: 'receipt',
+        taskId: 'T-dup-rct-open',
+        round: 1,
+        status: 'completed',
+      }),
+    });
+    dispatchRegistry.register({
+      taskId: 'T-dup-rct-open',
+      pmAssignmentId: 'inst-pm',
+      subAssignmentId: 'inst-sub',
+      sessionId: sessChatId,
+      isFollowupRound: true, // followup 恒投递——有锚点语境下唯一能拦投递的只有投递门，而查重不是投递门
+    });
+    const { runner, spies } = mkRunner(false);
+    const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
+
+    await svc.routeEvent(
+      mkEvent('io.momo-studio.task_reply', {
+        task_id: 'T-dup-rct-open', status: 'completed', body: '重复触发回执', reply_to: 'inst-pm',
+      }, sessChatId),
+      'owner', null, 'inst-pm',
+    );
+    // 投递照常：例外叫起恰一次（查重命中没有把它拦在投递之外）
+    await vi.waitFor(() => { expect(spies.executeTask).toHaveBeenCalledTimes(1); });
+    const task = spies.executeTask.mock.calls[0]?.[0] as { turnKind?: string };
+    expect(task.turnKind).toBe('wake');
+    // 不落第二行：同键同状态查重命中预置行，落定没有重复落行
+    const rows = listMessagesBySession(sessChatId).filter((r) => r.taskId === 'T-dup-rct-open');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.body).toContain('预置同键行');
+    // 零推送：落行被跳过，推送账本里没有该 taskId（推送只随落库走）
+    expect(sentSessionMessages().filter((m) => m.taskId === 'T-dup-rct-open')).toHaveLength(0);
   });
 
   it('N-1 回归锁：同链已有 followup 追问行（生产写入链落库）→ 落行放行（行在、不唤醒）', async () => {
@@ -628,21 +689,25 @@ describe('B6 落行串行化（同步逐条 + delivered 查重）', () => {
     expect(rowsFor('T-ser-1')[0]?.body).toContain('一');
     expect(rowsFor('T-ser-2')).toHaveLength(1);
     expect(rowsFor('T-ser-2')[0]?.body).toContain('二');
-    expect(spies.executeTask).not.toHaveBeenCalled(); // 零唤醒
+    expect(spies.executeTask).not.toHaveBeenCalled(); // 零叫起（无周期语境 → 投递判定丢弃）
 
-    // delivered 标记防重复落行：再次 idle 边沿零新增
-    svc.onPmIdle('inst-pm');
+    // idle 边沿不再驱动补投：再次 onPmIdle 零新增、零叫起
+    svc.onPmIdle(sessChatId, 'inst-pm');
+    await new Promise((r) => setTimeout(r, 20));
     expect(rowsFor('T-ser-1')).toHaveLength(1);
     expect(rowsFor('T-ser-2')).toHaveLength(1);
+    expect(spies.executeTask).not.toHaveBeenCalled();
   });
 });
 
 // ══════════════════════════════════════════════════════════════════════════
-// B4（质量 review）：强制退出补投 + 复用前补投。
+// B4（质量 review）：强制退出补投。「复用前补投」两用例（T-reuse-1 /
+// T-reuse-busy）已随 D11 即时落行与 routeDispatch 补落分支退役（2026-11-26）：
+// 链落定即落行后，done 链不再存在「从未落行」的迟到形态。
 // ══════════════════════════════════════════════════════════════════════════
 
-describe('B4 强制退出补投 + 复用前补投', () => {
-  it('done-未落行的 bg 链：正常收尾 onPmIdle 不补落；forcedExit=true 补落（不唤醒）', async () => {
+describe('B4 强制退出补投（已随 D11 即时落行退役）', () => {
+  it('「回合内翻转未落行」形态已不存在：链落定即落行，onPmIdle 零补落零叫起', async () => {
     dispatchRegistry.register({
       taskId: 'T-forced-1',
       pmAssignmentId: 'inst-pm',
@@ -650,92 +715,43 @@ describe('B4 强制退出补投 + 复用前补投', () => {
       sessionId: sessChatId,
       isFollowupRound: false,
     });
-    // PM 回合内翻转（未 gather 即回合结束）→ done + 未落行 + 无 awaitWake
-    dispatchRegistry.settle('T-forced-1', 'completed', '回合内完成的结果', 2);
-
     const { runner, spies } = mkRunner(false);
     const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
-
-    // 正常收尾：不补落（gather 契约）
-    svc.onPmIdle('inst-pm');
-    expect(spies.executeTask).not.toHaveBeenCalled();
+    // 落定不经 routeTaskReply（纯 registry settle）——无落行无投递（该形态的
+    // 生产入口已退役：落定统一走 routeTaskReply → deliverReceipt）
+    dispatchRegistry.settle('T-forced-1', 'completed', '回合内完成的结果', 2);
+    // 正常收尾与强制截断的 onPmIdle 都不再补投（投递队列承担投递）
+    svc.onPmIdle(sessChatId, 'inst-pm');
+    await new Promise((r) => setTimeout(r, 20));
     expect(hasReceiptRow(sessChatId, 'T-forced-1')).toBe(false);
-
-    // 强制截断（预算/中断/崩溃）：补落回执行（不唤醒）
-    svc.onPmIdle('inst-pm', true);
-    expect(hasReceiptRow(sessChatId, 'T-forced-1')).toBe(true);
-    const rows = listMessagesBySession(sessChatId).filter((r) => r.taskId === 'T-forced-1');
-    expect(rows[0]?.body).toContain('回合内完成的结果');
+    svc.onPmIdle(sessChatId, 'inst-pm', true);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(hasReceiptRow(sessChatId, 'T-forced-1')).toBe(false);
     expect(spies.executeTask).not.toHaveBeenCalled();
   });
 
-  it('复用 done-未落行链（routeDispatch 前置补落）→ 上一轮结果落行为链内系统行', async () => {
+  it('经 routeTaskReply 落定的 bg 链：即时落行（原「补落」诉求的新载体）', async () => {
     dispatchRegistry.register({
-      taskId: 'T-reuse-1',
+      taskId: 'T-forced-2',
       pmAssignmentId: 'inst-pm',
       subAssignmentId: 'inst-sub',
       sessionId: sessChatId,
       isFollowupRound: false,
     });
-    dispatchRegistry.settle('T-reuse-1', 'completed', '上一轮未投递的结果', 1);
-
-    const { runner: subRunner, spies: subSpies } = mkRunner(false);
-    const { runner: pmRunner, spies: pmSpies } = mkRunner(false);
-    const svc = new RouterService({
-      runners: new Map([['inst-sub', subRunner], ['inst-pm', pmRunner]]),
-    });
-
-    // 新一轮派发复用该链 → 前置补落：上一轮回执行入链历史 + 新轮正常派发
+    const { runner, spies } = mkRunner(false);
+    const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
     await svc.routeEvent(
-      mkEvent('io.momo-studio.dispatch', {
-        body: '新一轮', task_id: 'T-reuse-1', dispatch_from: 'inst-pm', dispatch_to: 'inst-sub',
-      }, sessChatId, 'agent-pm-01'),
-      'owner', null, 'inst-sub',
+      mkEvent('io.momo-studio.task_reply', {
+        task_id: 'T-forced-2', status: 'completed', body: '回合内完成的结果', reply_to: 'inst-pm',
+      }, sessChatId),
+      'owner', null, 'inst-pm',
     );
-    expect(subSpies.executeTask).toHaveBeenCalledTimes(1); // 新轮派发
-    expect(hasReceiptRow(sessChatId, 'T-reuse-1')).toBe(true); // 上一轮补落
-    const rows = listMessagesBySession(sessChatId).filter((r) => r.taskId === 'T-reuse-1');
-    expect(rows[0]?.body).toContain('上一轮未投递的结果');
-    expect(pmSpies.executeTask).not.toHaveBeenCalled(); // 不唤醒
-    // 链已复位为新一轮在途
-    expect(dispatchRegistry.get('T-reuse-1')?.status).toBe('in_flight');
-    expect(dispatchRegistry.get('T-reuse-1')?.round).toBe(2);
-  });
-
-  it('R3 回归锁：PM 忙碌时复用链 → 补投挂起不并发投递；idle 边沿送达（串行化不绕过）', async () => {
-    dispatchRegistry.register({
-      taskId: 'T-reuse-busy',
-      pmAssignmentId: 'inst-pm',
-      subAssignmentId: 'inst-sub',
-      sessionId: sessChatId,
-      isFollowupRound: false,
-    });
-    dispatchRegistry.settle('T-reuse-busy', 'completed', '忙碌期补投的结果', 1);
-
-    const { runner: subRunner } = mkRunner(false);
-    const { runner: pmRunner, spies: pmSpies } = mkRunner(true); // PM 在回合中
-    const setBusy = pmSpies.setBusy;
-    const svc = new RouterService({
-      runners: new Map([['inst-sub', subRunner], ['inst-pm', pmRunner]]),
-    });
-
-    await svc.routeEvent(
-      mkEvent('io.momo-studio.dispatch', {
-        body: '新轮', task_id: 'T-reuse-busy', dispatch_from: 'inst-pm', dispatch_to: 'inst-sub',
-      }, sessChatId, 'agent-pm-01'),
-      'owner', null, 'inst-sub',
-    );
-    // busy 门生效：PM 回合中不落行（补落推迟到 idle 边沿）
-    expect(pmSpies.executeTask).not.toHaveBeenCalled();
-    expect(hasReceiptRow(sessChatId, 'T-reuse-busy')).toBe(false);
-
-    // 回合结束 → idle 边沿 → 补落回执行（不唤醒）
-    setBusy(false);
-    svc.onPmIdle('inst-pm');
-    expect(hasReceiptRow(sessChatId, 'T-reuse-busy')).toBe(true);
-    const rows = listMessagesBySession(sessChatId).filter((r) => r.taskId === 'T-reuse-busy');
-    expect(rows[0]?.body).toContain('忙碌期补投的结果');
-    expect(pmSpies.executeTask).not.toHaveBeenCalled();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(hasReceiptRow(sessChatId, 'T-forced-2')).toBe(true);
+    const rows = listMessagesBySession(sessChatId).filter((r) => r.taskId === 'T-forced-2');
+    expect(rows[0]?.body).toContain('回合内完成的结果');
+    // 无周期语境（bg 链无锚点）→ 投递判定丢弃，零叫起
+    expect(spies.executeTask).not.toHaveBeenCalled();
   });
 });
 
@@ -828,9 +844,10 @@ describe('R2 fail-closed 身份校验', () => {
 // 用例已同步反转为「行在、routeUserChat 未被以 systemKickoff 调用」。
 // ══════════════════════════════════════════════════════════════════════════
 
-describe('P1 Task 5：回执不唤醒', () => {
-  it('队长空闲后链终结：落回执行，不唤醒', async () => {
-    // 注册一条 isFollowupRound=true 的链并翻为 done（这样它才会被取走处理）；PM runner 空闲
+describe('P1 Task 5 语义收口（2026-11-26 投递队列接线）', () => {
+  it('链终结不经 routeTaskReply（纯 registry settle）→ 无落行无投递；onPmIdle 零副作用', async () => {
+    // 「落行靠 onPmIdle 补投」的通道已退役——经 routeTaskReply 落定的链即时
+    // 落行（上一 describe 已锁）；本用例锁定 onPmIdle 不再有补投副作用
     dispatchRegistry.register({
       taskId: 'T-nowake-1',
       pmAssignmentId: 'inst-pm',
@@ -843,13 +860,14 @@ describe('P1 Task 5：回执不唤醒', () => {
     const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
     const routeUserChatSpy = vi.spyOn(svc, 'routeUserChat');
 
-    svc.onPmIdle('inst-pm');
+    svc.onPmIdle(sessChatId, 'inst-pm');
+    await new Promise((r) => setTimeout(r, 20));
 
-    expect(hasReceiptRow(sessChatId, 'T-nowake-1')).toBe(true);
-    expect(routeUserChatSpy).not.toHaveBeenCalledWith(expect.objectContaining({ systemKickoff: true }));
+    expect(hasReceiptRow(sessChatId, 'T-nowake-1')).toBe(false);
+    expect(routeUserChatSpy).not.toHaveBeenCalled();
   });
 
-  it('回执行落库失败：不抛、不唤醒', async () => {
+  it('回执行落库失败：不抛、零行留痕（经 routeTaskReply 的统一落行载体）', async () => {
     dispatchRegistry.register({
       taskId: 'T-nowake-2',
       pmAssignmentId: 'inst-pm',
@@ -857,25 +875,33 @@ describe('P1 Task 5：回执不唤醒', () => {
       sessionId: sessChatId,
       isFollowupRound: true,
     });
-    dispatchRegistry.settle('T-nowake-2', 'completed', '落库失败的回执正文', 1);
     const { runner } = mkRunner(false);
     const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
     const routeUserChatSpy = vi.spyOn(svc, 'routeUserChat');
 
     vi.mocked(insertMessage).mockImplementationOnce(() => { throw new Error('db down'); });
-    expect(() => svc.onPmIdle('inst-pm')).not.toThrow();
+    // 落库失败被 persistChainReceipt 捕获（warn 不抛）；投递去重按队列键
+    //（AL-R16）不受落行失败影响——无周期语境下本链投递判定丢弃，零叫起
+    await expect(
+      svc.routeEvent(
+        mkEvent('io.momo-studio.task_reply', {
+          task_id: 'T-nowake-2', status: 'completed', body: '落库失败的回执正文', reply_to: 'inst-pm',
+        }, sessChatId),
+        'owner', null, 'inst-pm',
+      ),
+    ).resolves.toBeUndefined();
     expect(routeUserChatSpy).not.toHaveBeenCalled();
-    // 零行断言（P4 测试补强④）：落库失败 = 行缺由日志留痕（persistChainReceipt
-    // 的「行在即送达」契约），不得留半截行——任何写入残留都会让下一轮查重
-    // hasReceiptRow 误命中、真实回执反被跳过
+    // 零行断言（P4 测试补强④）：落库失败 = 行缺由日志留痕，不得留半截行——
+    // 任何写入残留都会让下一轮查重 hasReceiptRow 误命中、真实回执反被跳过
     expect(hasReceiptRow(sessChatId, 'T-nowake-2')).toBe(false);
   });
 
-  it('裁决注入通道已关：落【需裁决】行，不唤醒', async () => {
-    // 链 outcome=needs_input，pmRunner.steer 返回 false（注入通道关闭 → 兜底分支）
+  it('裁决注入通道已关：统一回执行即时落库（needs_input，无独立【需裁决】行），不唤醒', async () => {
+    // 链 outcome=needs_input，pmRunner.steer 返回 false（注入通道关闭——兜底
+    // 分支已随统一落库退役，行由 settle 时即时落库承担）
     const CHAIN = 'T-nowake-adj';
     const { runner: subRunner } = mkRunner(false);
-    const { runner: pmRunner } = mkRunner(false, false); // steer 返回 false
+    const { runner: pmRunner, spies: pmSpies } = mkRunner(false, false); // steer 返回 false
     const svc = new RouterService({
       runners: new Map([['inst-sub', subRunner], ['inst-pm', pmRunner]]),
     });
@@ -889,7 +915,10 @@ describe('P1 Task 5：回执不唤醒', () => {
       'owner', null, 'inst-sub',
     );
 
-    // needs_input + adjudication 载荷 → deliverAdjudicationToPm：steer 尝试失败 → 兜底
+    // needs_input + adjudication 载荷 → 统一回执行即时落库（D11）+ 例外叫起
+    //（§6.4：需裁决属例外；deliverAdjudicationToPm 的专用 steer 直投退役——
+    // pmRunner.steer 是 spy，若直投复活此处即红）：该链恰一条 system 行——
+    // 正文回执标题开头、needs_input 标记、裁决材料在正文内
     await svc.routeEvent(
       mkEvent('io.momo-studio.task_reply', {
         task_id: CHAIN,
@@ -905,10 +934,21 @@ describe('P1 Task 5：回执不唤醒', () => {
       }, sessChatId),
       'owner', null, 'inst-pm',
     );
+    await new Promise((r) => setTimeout(r, 20));
 
-    expect(insertMessage).toHaveBeenCalledWith(
-      expect.objectContaining({ taskId: CHAIN, body: expect.stringContaining('【需裁决】') }),
+    const rows = listMessagesBySession(sessChatId).filter(
+      (r) => r.sender === 'system' && r.taskId === CHAIN,
     );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.body.startsWith('【dispatch 回执自动送达】')).toBe(true);
+    const meta = JSON.parse(rows[0]!.contextJson ?? '{}') as Record<string, unknown>;
+    expect(meta).toMatchObject({ kind: 'receipt', taskId: CHAIN, status: 'needs_input' });
+    expect(rows[0]!.body).toContain('JWT 与 session 两套登录方案冲突，请拍板择一推进');
+    // 本文件未 seed session_members → dispatch 无锚点 → 投递判定丢弃零叫起
+    //（带锚点的 needs_input 例外叫起由 adjudication-routing ② 与
+    // receipt-delivery-flow 锁定）；专用 steer 直投退役：pmRunner.steer 恒零调用
+    expect(pmSpies.executeTask).not.toHaveBeenCalled();
+    expect(pmSpies.steer).not.toHaveBeenCalled();
     expect(routeUserChatSpy).not.toHaveBeenCalled();
   });
 });

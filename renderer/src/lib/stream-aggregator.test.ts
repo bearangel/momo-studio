@@ -616,3 +616,37 @@ describe('aggregateEvents：tool 结果截断标志', () => {
     expect(s2.toolCalls[0]!.resultFullLength).toBeUndefined();
   });
 });
+
+// ══════════════════════════════════════════════════════════════════════════
+// 派发不等待（设计 2026-11-26 §6.2）：非终态 dispatched 形状锁
+// ══════════════════════════════════════════════════════════════════════════
+
+/** 生产事件形状的 dispatch 开始行（isDispatch tool_call_start——v2 生产链路唯一产生形态） */
+function dispatchStart(callId: string): MessageEventRow {
+  return mkEvent(1, 'tool_call_start', {
+    callId,
+    toolName: 'dispatch:coder',
+    args: { task: '写代码' },
+    isDispatch: true,
+    subStreamSessionId: 'ss-' + callId,
+    subAgentName: '码农',
+  });
+}
+
+/** 生产事件形状的 dispatch 结果行（subStatus 携带状态） */
+function dispatchResult(callId: string, status: 'completed' | 'failed' | 'timeout' | 'dispatched'): MessageEventRow {
+  return mkEvent(2, 'tool_call_result', { callId, result: '', success: status !== 'failed', subStatus: status });
+}
+
+/** 流终态行 */
+function final(streamStatus: 'done' | 'aborted' | 'failed'): MessageEventRow {
+  return mkEvent(3, 'final', { status: streamStatus });
+}
+
+describe('aggregateEvents：非终态 dispatched（派发不等待）', () => {
+  it('subStatus=dispatched 的派发段：状态为 dispatched，流终态后不收敛为 aborted', () => {
+    const s = aggregateEvents([dispatchStart('c1'), dispatchResult('c1', 'dispatched'), final('done')]);
+    expect(s.dispatches[0]!.status).toBe('dispatched');
+    expect(s.segments[0]).toMatchObject({ kind: 'dispatch', status: 'dispatched' });
+  });
+});

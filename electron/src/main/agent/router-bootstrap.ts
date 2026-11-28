@@ -41,7 +41,10 @@ let currentRouterService: RouterService | null = null;
  * 幂等 lazy 启动 RouterService。
  *
  * - 已启动（currentRouterService 非 null）→ no-op
- * - 首次调用 → 创建 RouterService + setBridgeRouter
+ * - 首次调用 → 创建 RouterService（注入 ensureRunner 自动拉起）并完成全套
+ *   接线：setBridgeRouter（内部事件桥）、setSessionRouter、setFinalListener、
+ *   启动期排队补偿（flushPendingDispatches）、setRunnerIdleHandler（空闲边沿
+ *   → onPmIdle）、setAgentStopHandler、setTaskUserActionHandler
  *
  * Task 9 修复：零 runner（runners.size === 0）也创建——router 携带 ensureRunner
  * 自动拉起能力，「用户停掉全部 agent 后重启」的 boot 状态恰恰最需要它在位。
@@ -73,16 +76,25 @@ export async function ensureRouterService(
     });
   });
   setFinalListener(onLeaderFinal);
-  // v2.9 事件驱动 dispatch：runner 空闲边沿 → PM 空闲快照 + 未消费回执落行
-  // （B4(i)：forcedExit = 强制截断——Router 据此补投已翻转未投递的链；
-  //  A8：roundStartedAt = 本回合起点——补投窗口收紧，ack 丢失兜底不轰炸陈年链）
-  setRunnerIdleHandler((assignmentId, forcedExit, roundStartedAt) =>
-    currentRouterService?.onPmIdle(assignmentId, forcedExit, roundStartedAt),
+  // v2.9 事件驱动 dispatch：runner 空闲边沿 → 队长空闲处理（onPmIdle：leader
+  // 门 → 预算耗尽挂起 → 未确认回执空闲重投 → 正常收尾的闭合判定；C21 改准
+  // ——旧「PM 空闲快照 + 未消费回执落行」的补投机器已随投递队列退役，
+  // forcedExit / finishReason 自此承载挂起与闭合判定，不再有落行补投）
+  setRunnerIdleHandler((assignmentId, forcedExit, roundStartedAt, sessionId, finishReason) =>
+    currentRouterService?.onPmIdle(
+      // AL-R22：sessionId = 结束回合的 executionSessionId——空闲边沿按会话生效
+      sessionId,
+      assignmentId,
+      forcedExit,
+      roundStartedAt,
+      finishReason,
+    ),
   );
-  // 用户停止 agent runtime → 该子 agent 名下在途链以真实原因落终态 + 投递回执
-  //（2026-11-04 事故 A 面——防 sweepDead 把用户停止误判成心跳超时死亡）
-  setAgentStopHandler((instanceId) =>
-    currentRouterService?.settleChainsOnAgentStop(instanceId),
+  // 停止 agent runtime → 该子 agent 名下在途链以真实原因落终态 + 投递回执
+  //（2026-11-04 事故 A 面——防 sweepDead 把停止误判成心跳超时死亡；
+  // AL-R21：触发源沿线透传，系统触发的重启如实归因）
+  setAgentStopHandler((instanceId, trigger) =>
+    currentRouterService?.settleChainsOnAgentStop(instanceId, trigger),
   );
   // 任务级用户取消/暂停 → 该任务名下在途链以真实原因落终态 + 投递回执
   //（W4 残留缺口——同构防 sweepDead 把任务级中断误判成心跳超时死亡）

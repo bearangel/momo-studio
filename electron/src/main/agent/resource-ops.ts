@@ -634,6 +634,9 @@ async function opUpdateCapabilities(
     // 发起者自身若是该定义的运行成员：豁免停机（spec §8 绝不 mid-call 杀自己），
     // 回合结束后 respawn-on-idle 换芯；其它运行实例停机语义不变
     const stopped = await stopRunningInstancesByDefinition(def.id, { excludeInstanceId: ctx?.callerInstanceId });
+    // N3 注记：本分支 stop-only（只停不启，下次派发自然拉起新配置）——被停
+    // 实例在途链的止损回执正文「已被系统重启」略有失真，标题「已被系统中止」
+    // 足以澄清，不改正文（见 crud.ts stopRunningInstancesByDefinition）
     const effectiveFrom = await callerRespawnOnIdle(def.id, ctx);
     // 审计（F3 T5③）：对齐 member 分支审计面，definition 分支补记 op/defId/stoppedInstances
     logger.info('会话内更新定义能力', {
@@ -699,7 +702,8 @@ async function opUpdateCapabilities(
     // 他人在跑：stop + 立即拉起（新配置下次回合生效）。动态 import 打破
     // runtime-registry → runtime-spawner → resource-ops-bridge → 本模块 回环
     const { stopAgentRuntime } = await import('./runtime-registry');
-    await stopAgentRuntime(member.instanceId);
+    // 系统动作：成员能力/配置变更后的换芯重启（AL-R21 触发源）
+    await stopAgentRuntime(member.instanceId, { by: 'system', cause: '成员配置变更' });
     const { ensureMemberRuntime } = await import('./start-chain');
     await ensureMemberRuntime(member.instanceId);
     restarted = true;

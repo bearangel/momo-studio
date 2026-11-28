@@ -2,8 +2,9 @@
 //
 // D3 复现红测·段 1-4（验收报告 2026-10-31 T15：「停止 Smith 的子任务」点击无效）。
 // 入口 = DispatchChip 停止按钮的真实 IPC 面：dispatch:cancelChain({subStreamSessionId})
-// → RouterService.cancelChain → dispatchRegistry.cancel + broadcastAbortDispatch →
-// runners Map → runner.abortStream → child.send({type:'abort'})。
+// → RouterService.cancelChain → dispatchRegistry.settleUserStop 落回执行（Task 6：
+// done + userStopped + 例外投递）+ broadcastAbortDispatch → runners Map →
+// runner.abortStream → child.send({type:'abort'})。
 //
 // 段 5（子进程反应）由 subtask-stop-child-reaction.test.ts 独立锁绿——本文件用
 // mock 子进程壳只验「下发到达」（interrupt-cascade-e2e 场景 1 锁的是 PM-abort
@@ -34,7 +35,6 @@ import { createLLMProvider } from '../../src/main/agent/llm-provider';
 import { runChatLoop, type RuntimeContext } from '../../src/main/agent/runtime-entry';
 import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
 import type { StreamDelta } from '../../src/main/agent/llm-provider';
-import type { StreamChunk } from '../../src/main/agent/stream-chunk';
 import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
 import { handleTaskReply } from '../../src/main/agent/dispatch-wait';
 import { getTask } from '../../src/main/storage/tasks/repo';
@@ -232,7 +232,24 @@ beforeEach(() => {
     workspaceId: 'ws',
     warmPool: new WarmPool({ spawn: vi.fn().mockResolvedValue(mkSubChild()) }),
   });
-  routerSvc = new RouterService({ runners: new Map([['inst-smith', subRunner]]) });
+  // 占位主 agent runner（纯记录、无断言消费）：单链止损的例外投递会叫起队长
+  //（inst-pm）——夹具不注册时每次落定都走 AL-R17 的 error 留痕（绿用例的
+  // 日志噪声）。注意：占位 runner 会经 dispatchClaimingLane 真实派发一次并
+  // 登记车道、触发 onLeaderTurnStarted（清该会话的待发、未确认、挂起态）；
+  // 断言待发集合或车道状态的用例不要用
+  const pmPlaceholder = {
+    executeTask: vi.fn(async (t: { streamSessionId?: string }): Promise<{ streamSessionId: string }> => ({
+      streamSessionId: t.streamSessionId ?? 'ss-pm-placeholder',
+    })),
+    steer: vi.fn((): boolean => false),
+    hasActiveForSession: vi.fn((): boolean => false),
+  } as unknown as AgentRunner;
+  routerSvc = new RouterService({
+    runners: new Map([
+      ['inst-smith', subRunner],
+      ['inst-pm', pmPlaceholder],
+    ]),
+  });
   setBridgeRouter(routerSvc);
 
   process.send = ((msg: unknown): boolean => {
@@ -262,8 +279,8 @@ afterEach(async () => {
 });
 
 describe('D3 段 1-4：cancelChain 入口（DispatchChip 停止按钮的真实 IPC 面）', () => {
-  it('同步 dispatch 在途 → cancelChain(subStreamSessionId) → 链 cancelled + 子壳秒级收到 abort（streamSessionId 精确匹配）', async () => {
-    // PM 首轮派发 dispatch:smith（同步，永不回执——壳不模拟回复，链停在 in_flight）
+  it('dispatch 在途（壳不回执）→ cancelChain(subStreamSessionId) → 链止损落回执（registry done+userStopped、任务行 cancelled）+ 子壳秒级收到 abort（streamSessionId 精确匹配）', async () => {
+    // PM 首轮派发 dispatch:smith（派发即返回；壳不模拟回复——链停在 in_flight）
     mockProviderMultiRound([
       [
         {
@@ -306,8 +323,11 @@ describe('D3 段 1-4：cancelChain 入口（DispatchChip 停止按钮的真实 I
       { timeout: 2000 },
     );
     expect(subChildAborts[0]!.streamSessionId).toBe(subCfg.streamSessionId);
-    // 链终态
-    expect(dispatchRegistry.get(chainId)?.status).toBe('cancelled');
+    // 链终态：Task 6 起单链止损落回执行——cancelChain 走 settleUserStop
+    //（done + userStopped），旧 registry cancelled 终态退役；迟到回执幂等门
+    //（非 in_flight → undefined）两种终态等效
+    expect(dispatchRegistry.get(chainId)?.status).toBe('done');
+    expect(dispatchRegistry.get(chainId)?.userStopped).toBe(true);
 
     // D4 账本投影（全链集成）：register 落行 + cancelChain 投影 cancelled
     const row = getTask(chainId);

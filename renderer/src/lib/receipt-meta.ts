@@ -1,0 +1,78 @@
+// renderer/src/lib/receipt-meta.ts
+//
+// 回执行结构化标记的渲染层解析（spec 2026-11-26-autonomous-leader-continuous-reply §8）。
+// 主进程落库形状（electron/src/main/agent/receipt-meta.ts `buildReceiptMeta`，
+// 键序固定 kind,taskId,round,status）：
+//   { "kind": "receipt", "taskId": "<string>", "round": <number>,
+//     "status": "completed" | "failed" | "needs_input" | "cancelled" }
+// 读侧解析须做形状校验，形状不合按无标记处理（不进对话流，维持旧口径）。
+// 两个 workspace 不能互相 import——本文件的校验逻辑与主进程 parseReceiptMeta
+// 保持对称（renderer/src/lib/receipt-meta.test.ts 以同字面量锁两端契约，
+// **漂移必须两侧同改**）。
+import type { ImMessage } from '../ipc/types';
+
+/** 回执行正文前缀（D13 固定文案；locate-message 的过程行前缀单源自此处引入） */
+export const RECEIPT_ROW_PREFIX = '【dispatch 回执自动送达】';
+
+/** 回执行状态枚举（§8：完成 / 失败 / 需裁决 / 取消或被用户停止） */
+export type ReceiptStatus = 'completed' | 'failed' | 'needs_input' | 'cancelled';
+
+/** 回执行 context_json 的结构化标记形状 */
+export interface ReceiptMeta {
+  kind: 'receipt';
+  taskId: string;
+  round: number;
+  status: ReceiptStatus;
+}
+
+/**
+ * 回执行状态枚举守卫（与主进程 isReceiptStatus 同构——写侧加枚举值时两侧
+ * 同步跟进，漏跟进会在解析出口显式拒绝而非静默判假）。
+ */
+function isReceiptStatus(value: unknown): value is ReceiptStatus {
+  return (
+    value === 'completed' ||
+    value === 'failed' ||
+    value === 'needs_input' ||
+    value === 'cancelled'
+  );
+}
+
+/**
+ * 解析 messages.context_json 的回执结构化标记（§8）。逐字段形状校验，与主进程
+ * parseReceiptMeta 对称：kind='receipt'、taskId 非空字符串、round 正整数、
+ * status 四枚举之一——形状不合（坏 JSON / 非对象 / 缺键 / 非法枚举 / null /
+ * undefined）返回 null，按无标记处理。
+ */
+export function parseReceiptMeta(contextJson: string | null | undefined): ReceiptMeta | null {
+  if (contextJson === null || contextJson === undefined) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(contextJson);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== 'object' || parsed === null) return null;
+  const v = parsed as { kind?: unknown; taskId?: unknown; round?: unknown; status?: unknown };
+  if (v.kind !== 'receipt') return null;
+  if (typeof v.taskId !== 'string' || v.taskId.length === 0) return null;
+  if (typeof v.round !== 'number' || !Number.isInteger(v.round) || v.round < 1) return null;
+  if (!isReceiptStatus(v.status)) return null;
+  return { kind: 'receipt', taskId: v.taskId, round: v.round, status: v.status };
+}
+
+/**
+ * 回执行判定（四条件同时成立）：sender='system'、taskId 非空、正文以
+ * 「【dispatch 回执自动送达】」开头、结构化标记合法。只带前缀没有标记的
+ * 旧回执行**不是**（维持不进对话流的旧口径）；交接行（【待验收】/【需裁决】
+ * 前缀 + kind=handoff 标记，AL-R23）也不是。
+ */
+export function isReceiptRow(msg: ImMessage): boolean {
+  return (
+    msg.sender === 'system' &&
+    msg.taskId !== null &&
+    msg.taskId.length > 0 &&
+    msg.body.startsWith(RECEIPT_ROW_PREFIX) &&
+    parseReceiptMeta(msg.contextJson) !== null
+  );
+}

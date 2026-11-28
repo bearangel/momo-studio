@@ -92,7 +92,6 @@ function mkPmRunner(): {
       emitChildIpcMessage({ type: 'cycle-context', sessionId, cycleNo, ...(taskIds !== undefined ? { taskIds } : {}) });
     }),
     notifyCycleClosed: vi.fn(),
-    notifyCycleGuardResponse: vi.fn(),
   } as unknown as AgentRunner;
   return { runner, cycleNotify };
 }

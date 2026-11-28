@@ -38,8 +38,18 @@ export interface AggregatedDispatch {
    * 与 tool_call 段的 '(已中断)' 收敛同源。
    * delegated = dispatch_bg 后台委派在流终态时仍未收割（F2）——派发成功、
    * 后台任务可能在途或已完成后未收割，诚实展示「已派出」，不再误判中断。
+   * dispatched = 派发不等待（设计 2026-11-26 §6.2）的派出确认——非终态：
+   * 子 agent 仍在跑，终态收敛不触碰（只改写 executing / queued）。
    */
-  status: 'queued' | 'executing' | 'completed' | 'failed' | 'timeout' | 'aborted' | 'delegated';
+  status:
+    | 'queued'
+    | 'executing'
+    | 'completed'
+    | 'failed'
+    | 'timeout'
+    | 'aborted'
+    | 'delegated'
+    | 'dispatched';
 }
 
 export interface AggregatedStream {
@@ -191,9 +201,14 @@ export function aggregateEvents(events: MessageEventRow[]): AggregatedStream {
       }
       case 'tool_call_result': {
         if (typeof p.callId === 'string') {
-          // dispatch 回执：subStatus 携带完成/失败/超时——更新 dispatch 段状态，
+          // dispatch 回执：subStatus 携带完成/失败/超时/已派出——更新 dispatch 段状态，
           // 不进普通 toolResults（避免 dispatch 出现在平铺 toolCalls 造成双重渲染）
-          if (p.subStatus === 'completed' || p.subStatus === 'failed' || p.subStatus === 'timeout') {
+          if (
+            p.subStatus === 'completed' ||
+            p.subStatus === 'failed' ||
+            p.subStatus === 'timeout' ||
+            p.subStatus === 'dispatched'
+          ) {
             dispatchStatuses.set(p.callId, p.subStatus);
             for (let i = segments.length - 1; i >= 0; i--) {
               const seg = segments[i]!;
@@ -261,7 +276,10 @@ export function aggregateEvents(events: MessageEventRow[]): AggregatedStream {
       case 'dispatch_result':
         if (
           typeof p.callId === 'string' &&
-          (p.status === 'completed' || p.status === 'failed' || p.status === 'timeout')
+          (p.status === 'completed' ||
+            p.status === 'failed' ||
+            p.status === 'timeout' ||
+            p.status === 'dispatched')
         ) {
           dispatchStatuses.set(p.callId, p.status);
           for (let i = segments.length - 1; i >= 0; i--) {

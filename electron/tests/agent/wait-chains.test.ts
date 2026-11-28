@@ -5,10 +5,11 @@
 // 裁决链 X 时兄弟链 Y/Z 一并 injected，队长决策后无「恢复等待」手段
 // （dispatch 恒新 taskId 重复劳动 / followup 异步即返 → 纯确认场景退化为
 // P2 唤醒风暴）。四向行为锁（brief）+ 错误路径专项：
-//   ① 3 链挂起 → 注入中断 → wait_chains(3) → 兄弟链继续 → settle 回注 →
-//      全程零独立唤醒消息（runChatLoop 级：零 steer 唤醒 + 回执以工具结果
-//      回注；RouterService 级：消费 ack → registry delivered → 空闲零补投
-//      零 system 唤醒行——C1-I1 验收句）
+//   ① 「3 链挂起 → 注入中断 → wait_chains(3) → settle 回注」的注入半边已随
+//      派发不等待退役（2026-11-26 §6.2，详见下方 ① 区块注释）；现存锁定：
+//      runChatLoop 级回填半边（非空结果回填 tool 消息 + ack + 零独立 steer）
+//      + RouterService 级（消费 ack → registry delivered → 攒齐叫起恰一次、
+//      已投递零重投——C1-I1 验收句）
 //   ② 已 settle 链立即返回缓存回执（注入中断后链在决策轮期间 settle →
 //      迟到终态回执子进程侧缓存）
 //   ③ 混合态（1 settle + 2 在途）部分即时部分等待；周期语境等待无 stage
@@ -24,8 +25,9 @@
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 repo；mock 只落进程
 // 边界（process.send / llm-provider / electron BrowserWindow）与 RouterService
-// 的 runner 注入。dispatch / handleTaskReply / resolveCycleInject / waitForTaskReply
-// / runChatLoop 并行段全部真实实现；task_id 由真实 buildDispatchMessage 生成。
+// 的 runner 注入。executeDispatch / handleTaskReply / resolveCycleInject /
+// waitForTaskReply 全部真实实现；runChatLoop 仅回填特征锁用例真实驱动
+// （注入半边已退役）；task_id 由真实 buildDispatchMessage 生成。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -53,18 +55,21 @@ import {
   executeWaitChains,
   handleTaskReply,
   handleCycleContextIpc,
-  handleCycleGuardResponseIpc,
   resolveCycleInject,
   applyCycleContext,
   cacheReplayReceipts,
+  completedSystemNote,
+  waitForTaskReply,
   __resetCycleStateForTest,
   __pendingWaitCountForTest,
   type WaitChainsResult,
+  type DispatchReply,
 } from '../../src/main/agent/dispatch-wait';
 import {
   RouterService,
   type InternalEvent,
 } from '../../src/main/agent/router-service';
+import { clearLaneIfMatch, getLane } from '../../src/main/agent/session-lane';
 import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
 import { dispatchRegistry, __resetDispatchRegistryForTest } from '../../src/main/agent/dispatch-registry';
 import {
@@ -85,7 +90,6 @@ import {
   __resetMemoryProviderForTest,
   type MemoryProvider,
 } from '../../src/main/memory';
-import { emitChildIpcMessage } from './child-ipc-sim';
 
 // === 共享夹具（cycle-inject.test.ts 同款） ===
 
@@ -158,6 +162,24 @@ function dispatchContents(): Array<Record<string, unknown>> {
     .map((e) => e.content);
 }
 
+/**
+ * 派发不等待（2026-11-26 §6.2）后的等待载体：真实 executeDispatch 发出派发
+ * 事件，waitForTaskReply 显式注册等待（wait_chains 的阻塞等待原语）——
+ * 原以「executeDispatch 挂起等待」为载体的用例以此保留断言意图（taskId 取
+ * 本调用派发事件的 task_id；pmStream 匹配键与原 executeDispatch 第 5 参同值）。
+ */
+function dispatchAndWait(
+  subSlug: string,
+  task: string,
+  cfg: RuntimeConfig,
+  ssR: string,
+  ssPm: string,
+): Promise<DispatchReply> {
+  executeDispatch(subSlug, task, cfg, ssR, ssPm, sessChatId);
+  const taskId = dispatchContents().at(-1)!.task_id as string;
+  return waitForTaskReply(taskId, subSlug, cfg, sessChatId, ssR, undefined, undefined, ssPm);
+}
+
 /** 已发出的 task_reply_ack 内部事件 content（wait_chains 消费确认——防主进程补投唤醒） */
 function ackContents(): Array<Record<string, unknown>> {
   return sentEvents
@@ -203,7 +225,7 @@ describe('②③④ wait_chains 执行体（dispatch-wait 级）', () => {
 
   it('② 已 settle 链立即返回缓存回执（决策轮期间 settle 的迟到终态 → 子进程缓存）+ 消费确认 ack', async () => {
     const cfg = makeConfig();
-    const p1 = executeDispatch('ui', 'A 任务', cfg, 'ss-r1', 'ss-pm-w2', sessChatId);
+    const p1 = dispatchAndWait('ui', 'A 任务', cfg, 'ss-r1', 'ss-pm-w2');
     const taskId = dispatchContents()[0]!.task_id as string;
     handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
     const snap = resolveCycleInject('ss-pm-w2', '决策注入');
@@ -235,7 +257,7 @@ describe('②③④ wait_chains 执行体（dispatch-wait 级）', () => {
 
   it('② 补：中断链迟到终态回执不走「迟到」warn 路径——入子进程缓存（P4 测试补强①）', async () => {
     const cfg = makeConfig();
-    const p1 = executeDispatch('ui', 'A 任务', cfg, 'ss-r1b', 'ss-pm-w2b', sessChatId);
+    const p1 = dispatchAndWait('ui', 'A 任务', cfg, 'ss-r1b', 'ss-pm-w2b');
     const taskId = dispatchContents()[0]!.task_id as string;
     handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
     expect(resolveCycleInject('ss-pm-w2b', '决策注入')).toHaveLength(1);
@@ -266,9 +288,9 @@ describe('②③④ wait_chains 执行体（dispatch-wait 级）', () => {
 
   it('③ 混合态：1 链决策轮 settle（缓存即时）+ 2 链在途（注册等待）→ 全部 settle 后一并回注；周期语境无 stage 超时', async () => {
     const cfg = makeConfig();
-    const p1 = executeDispatch('ui', '任务一', cfg, 'ss-r1', 'ss-pm-w3', sessChatId);
-    const p2 = executeDispatch('fe', '任务二', cfg, 'ss-r2', 'ss-pm-w3', sessChatId);
-    const p3 = executeDispatch('ui', '任务三', cfg, 'ss-r3', 'ss-pm-w3', sessChatId);
+    const p1 = dispatchAndWait('ui', '任务一', cfg, 'ss-r1', 'ss-pm-w3');
+    const p2 = dispatchAndWait('fe', '任务二', cfg, 'ss-r2', 'ss-pm-w3');
+    const p3 = dispatchAndWait('ui', '任务三', cfg, 'ss-r3', 'ss-pm-w3');
     const ids = dispatchContents().map((c) => c.task_id as string);
     expect(ids).toHaveLength(3);
     // P1 Task 7：周期语境必须带链集快照——wait_chains 准入改按周期链集判定
@@ -311,7 +333,7 @@ describe('②③④ wait_chains 执行体（dispatch-wait 级）', () => {
   it('④ 前台链收割同款：已出结果链（缓存）立即收 / 周期集内在途链注册等待 / 集外链 note 不整体失败', async () => {
     const cfg = makeConfig();
     // 已出结果的链：真实前台 dispatch + settle（settle 路径入缓存——Task 2）
-    const pA = executeDispatch('ui', '前台A', cfg, 'ss-fa', 'ss-pm-w4', sessChatId);
+    const pA = dispatchAndWait('ui', '前台A', cfg, 'ss-fa', 'ss-pm-w4');
     const idA = dispatchContents()[0]!.task_id as string;
     // 周期链集快照：'t-left' = 上一回合留下的在途链（本进程无等待记录，
     // 唯一准入依据是链集快照）；ghost-9 集外
@@ -342,7 +364,7 @@ describe('②③④ wait_chains 执行体（dispatch-wait 级）', () => {
 
   it('④ 无周期语境（会话不在周期表）：一切链集外 → note 拒绝，不注册等待', async () => {
     const cfg = makeConfig();
-    const p1 = executeDispatch('ui', 'A 任务', cfg, 'ss-r1', 'ss-pm-w5', sessChatId);
+    const p1 = dispatchAndWait('ui', 'A 任务', cfg, 'ss-r1', 'ss-pm-w5');
     const taskId = dispatchContents()[0]!.task_id as string;
     // 不入周期表（无 cycle-context）——注入仍按流中断（裁决注入不分周期），
     // 但中断链不再是准入条件：无周期语境 = 空链集，一律集外拒绝
@@ -366,7 +388,7 @@ describe('②③④ wait_chains 执行体（dispatch-wait 级）', () => {
 
   it('幂等与去重：已缓存链重复等待返回同一回执；同 taskId 重复入参只计一条', async () => {
     const cfg = makeConfig();
-    const p1 = executeDispatch('ui', 'A 任务', cfg, 'ss-r1', 'ss-pm-w6', sessChatId);
+    const p1 = dispatchAndWait('ui', 'A 任务', cfg, 'ss-r1', 'ss-pm-w6');
     const taskId = dispatchContents()[0]!.task_id as string;
     handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1 });
     resolveCycleInject('ss-pm-w6', '决策注入');
@@ -382,18 +404,20 @@ describe('②③④ wait_chains 执行体（dispatch-wait 级）', () => {
 
   it('在途 dispatch 持有的链（同轮并行）→ 不重复注册，note 说明', async () => {
     const cfg = makeConfig();
-    const p1 = executeDispatch('ui', 'A 任务', cfg, 'ss-r1', 'ss-pm-w7', sessChatId);
+    const p1 = dispatchAndWait('ui', 'A 任务', cfg, 'ss-r1', 'ss-pm-w7');
     const taskId = dispatchContents()[0]!.task_id as string;
     // 判定序 ② 集门在 ③ pendingReplies 之前：链需先入周期链集，才会到达
-    // 「已在本轮 dispatch 等待中」note（真实稳态 = 派发→锚点→cycle-context 回程）
+    // 「已在本轮 wait_chains 等待中」note（唯一注册等待的是 wait_chains 自己
+    // ——派发不等待后 dispatch 不再注册等待，旧文案「dispatch 等待中」失真）
     applyCycleContext(sessChatId, 1, [taskId]);
 
     const r = await executeWaitChains([taskId], cfg, sessChatId, 'ss-pm-w7');
     expect(r.done).toHaveLength(0);
     expect(r.notes).toHaveLength(1);
     expect(r.notes[0]).toContain(taskId);
-    expect(r.notes[0]).toContain('等待');
-    expect(__pendingWaitCountForTest()).toBe(1); // 只有原 dispatch 的注册，未重复
+    expect(r.notes[0]).toContain('已在本轮 wait_chains 等待中');
+    expect(r.notes[0]).not.toContain('dispatch 等待中');
+    expect(__pendingWaitCountForTest()).toBe(1); // 只有原 wait_chains 的注册，未重复
 
     // 原等待不受扰：settle 正常送达
     handleTaskReply({ task_id: taskId, status: 'completed', body: '结果A' });
@@ -473,7 +497,7 @@ describe('②③④ wait_chains 执行体（dispatch-wait 级）', () => {
   it('本回合已返回过结果的链：命中缓存立即返回', async () => {
     const cfg = makeConfig();
     // 先完成一次真实 dispatch 等待——settle 路径把回执写入缓存（Task 2）
-    const p1 = executeDispatch('ui', 'A 任务', cfg, 'ss-r1', 'ss-pm-w10', sessChatId);
+    const p1 = dispatchAndWait('ui', 'A 任务', cfg, 'ss-r1', 'ss-pm-w10');
     const taskId = dispatchContents()[0]!.task_id as string;
     handleTaskReply({ task_id: taskId, status: 'completed', body: '结果A', tool_calls_used: 2 });
     await p1;
@@ -496,7 +520,7 @@ describe('②③④ wait_chains 执行体（dispatch-wait 级）', () => {
     const cfg = makeConfig();
     // 构造：链派出 → 裁决类注入打断队长等待 → 子 agent needs_input 回执迟到
     // 到达（无等待者在册）→ 中断链身份入缓存（既有迟到路径）
-    const p1 = executeDispatch('ui', '裁决任务', cfg, 'ss-r1', 'ss-pm-w11', sessChatId);
+    const p1 = dispatchAndWait('ui', '裁决任务', cfg, 'ss-r1', 'ss-pm-w11');
     const taskId = dispatchContents()[0]!.task_id as string;
     handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1, taskIds: [taskId] });
     resolveCycleInject('ss-pm-w11', '裁决注入');
@@ -552,7 +576,6 @@ describe('wait_chains 路由（doExecuteTool）', () => {
         makeRoutingCtx(),
         makeConfig(),
         undefined,
-        undefined,
         'ss-pm',
         sessChatId,
       ),
@@ -562,7 +585,6 @@ describe('wait_chains 路由（doExecuteTool）', () => {
         { id: 'cw-2', name: 'wait_chains', arguments: { taskIds: ['ok', 42] } },
         makeRoutingCtx(),
         makeConfig(),
-        undefined,
         undefined,
         'ss-pm',
         sessChatId,
@@ -576,14 +598,13 @@ describe('wait_chains 路由（doExecuteTool）', () => {
       makeRoutingCtx(),
       makeConfig(),
       undefined,
-      undefined,
       'ss-pm',
       sessChatId,
     );
     expect(JSON.parse(out)).toEqual({ done: [], notes: [] });
   });
 
-  it('工具面：getOrchestrationToolDefs 含 wait_chains，schema {taskIds} 必填，描述含等待本周期链', () => {
+  it('工具面：getOrchestrationToolDefs 含 wait_chains，schema {taskIds} 必填，描述为可选阻塞口径', () => {
     const defs = getOrchestrationToolDefs([
       { slug: 'ui', assignmentId: 'inst-sub1', description: 'UI' },
     ]);
@@ -592,16 +613,27 @@ describe('wait_chains 路由（doExecuteTool）', () => {
     const schema = def!.inputSchema as { properties: Record<string, unknown>; required?: string[] };
     expect(Object.keys(schema.properties)).toEqual(['taskIds']);
     expect(schema.required).toEqual(['taskIds']);
-    expect(def!.description).toContain('等待本周期仍在执行的链给出结果');
+    expect(def!.description).toContain('可选。在本次回复里阻塞等待指定链的结果');
     expect(def!.description).toContain('已出结果的链立即返回');
   });
 });
 
 // ══════════════════════════════════════════════════════════════════════════
-// ①（runChatLoop 级）：3 链注入中断 → 决策轮 wait_chains → settle 回注 →
-//    全程零独立唤醒（唯一 steer = 注入本身；回执以工具结果回注）
+// ①（runChatLoop 级）：「3 链挂起 → 注入中断 → wait_chains 恢复 → settle 回注」
+//    的**注入半边**已随派发不等待退役（2026-11-26 §6.2）——runChatLoop 的派发
+//    段不再注册等待，注入中断无等待批可打；等待被注入打断与恢复等待的语义由
+//    本文件 dispatch-wait 级用例（waitForTaskReply 载体）锁定，runChatLoop 级
+//    注入接线锁由 cycle-inject.test.ts 承担（后续任务接手）。
+//
+//    **回填半边**（wait_chains 非空结果经真实 runChatLoop 回填为 tool 消息 +
+//    消费 ack + 零独立 steer）仍然有效（wait_chains 按设计保留 D7）——由下方
+//    「wait_chains 非空结果回填（runChatLoop 级特征锁）」用例保留：链裸派出
+//    （无等待者）入周期链集，runChatLoop 首轮 wait_chains 走准入门 ② + ④
+//    注册等待挂起，handleTaskReply settle 后解除并回注——派发不等待后在途链
+//    唯一的生产等待路径。
 // ══════════════════════════════════════════════════════════════════════════
 
+/** MemoryProvider stub（dispatch-parallel.test.ts 同款）：空对话 + 无 task（不落库） */
 const stubMemoryProvider: MemoryProvider = {
   getTaskContext: async () => null,
   getConversationContext: async () => ({ messages: [] }),
@@ -628,7 +660,8 @@ function steerChunks(): Array<{ body?: string }> {
   }>;
 }
 
-function makeContext(overrides: Partial<RuntimeContext> = {}): RuntimeContext {
+/** runChatLoop 测试用 ctx（makeContext——工具面含 wait_chains + 权限放行） */
+function makeLoopContext(overrides: Partial<RuntimeContext> = {}): RuntimeContext {
   const mockWsFs = {
     readFile: vi.fn().mockResolvedValue(Buffer.from('mock file content')),
     writeFile: vi.fn().mockResolvedValue(undefined),
@@ -679,23 +712,7 @@ function chatStreamMessages(): Array<Array<{ role: string; toolCallId?: string; 
   );
 }
 
-/** 从决策轮 messages 解析被中断链快照 taskId（真实队长信息来源——injected 标记回填） */
-function extractInterruptedIds(messages: Array<{ role: string; content: string }>): string[] {
-  for (const m of messages) {
-    if (m.role !== 'tool') continue;
-    try {
-      const parsed = JSON.parse(m.content) as { status?: string; pendingChains?: Array<{ taskId: string }> };
-      if (parsed.status === 'injected' && parsed.pendingChains && parsed.pendingChains.length > 0) {
-        return parsed.pendingChains.map((p) => p.taskId);
-      }
-    } catch {
-      // 非 JSON 工具结果（真实回执等）——继续找 injected 标记
-    }
-  }
-  return [];
-}
-
-describe('① 恢复等待全链（runChatLoop 级）——零独立唤醒', () => {
+describe('① wait_chains 非空结果回填（runChatLoop 级特征锁——退役用例的回填半边，真实等待注册路径）', () => {
   beforeEach(() => {
     vi.useFakeTimers();
     sentChunks.length = 0;
@@ -708,30 +725,29 @@ describe('① 恢复等待全链（runChatLoop 级）——零独立唤醒', () 
     __resetMemoryProviderForTest();
   });
 
-  it('3 链挂起 → 注入中断 → 队长决策轮 wait_chains(3) → settle 回注工具结果 → 零独立唤醒消息', async () => {
-    const cA = { id: 'cA', name: 'dispatch:ui', arguments: { task: '任务一' } };
-    const cB = { id: 'cB', name: 'dispatch:fe', arguments: { task: '任务二' } };
-    const cC = { id: 'cC', name: 'dispatch:ui', arguments: { task: '任务三' } };
-    const cW = { id: 'cW', name: 'wait_chains', arguments: { taskIds: [] as string[] } };
+  it('首轮直接调 wait_chains（裸派发 3 链入周期链集）→ ④ 注册等待挂起 → settle 解除并回注 tool 消息 = WaitChainsResult JSON + 各链全文 + ack + 零独立 steer', async () => {
+    const cfg = makeConfig();
+    // 派发不等待（2026-11-26 §6.2）：链裸派出（真实派发事件，不注册等待者），
+    // 周期链集快照是 wait_chains 准入门 ② 的前提——dispatch-wait 级用例已锁
+    // 「pendingReplies 已有等待 → ③ note 不重复注册」，本用例锁的是 ④：
+    // loop 内 wait_chains 对集内无等待者的链注册等待挂起、settle 解除并回注。
+    executeDispatch('ui', '任务一', cfg, 'ss-rn1', 'ss-pm-waitnew', sessChatId);
+    executeDispatch('fe', '任务二', cfg, 'ss-rn2', 'ss-pm-waitnew', sessChatId);
+    executeDispatch('ui', '任务三', cfg, 'ss-rn3', 'ss-pm-waitnew', sessChatId);
+    const ids = dispatchContents().map((c) => c.task_id as string);
+    expect(ids).toHaveLength(3);
+    // 真实 IPC 形态：主进程 routeDispatch 落锚点后经 cycle-context 通知下发链集快照
+    handleCycleContextIpc({ type: 'cycle-context', sessionId: sessChatId, cycleNo: 1, taskIds: ids });
+
+    const cW = { id: 'cW', name: 'wait_chains', arguments: { taskIds: ids } };
     let callIndex = 0;
     vi.mocked(createLLMProvider).mockReturnValue({
       chat: vi.fn(),
-      chatStream: vi.fn(async function* (
-        messages: Array<{ role: string; content: string }>,
-      ): AsyncGenerator<StreamDelta> {
+      chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
         if (callIndex === 0) {
           callIndex++;
-          yield { type: 'tool_use', toolCall: cA };
-          yield { type: 'tool_use', toolCall: cB };
-          yield { type: 'tool_use', toolCall: cC };
-          yield { type: 'done', finishReason: 'tool_use' };
-          return;
-        }
-        if (callIndex === 1) {
-          callIndex++;
-          // 决策轮：无需改动链 → 对被中断的 3 条兄弟链恢复等待（taskId 取自
-          // injected 标记回填——真实队长的信息来源，跨模块 ID 契约）
-          cW.arguments.taskIds = extractInterruptedIds(messages);
+          // 首轮：直接对周期链集内的在途链注册等待（挂起等回执——派发不等待
+          // 后在途链唯一的生产等待路径）
           yield { type: 'tool_use', toolCall: cW };
           yield { type: 'done', finishReason: 'tool_use' };
           return;
@@ -745,82 +761,53 @@ describe('① 恢复等待全链（runChatLoop 级）——零独立唤醒', () 
       sessChatId,
       '并行查',
       makeMainConfig(),
-      makeContext(),
+      makeLoopContext(),
       undefined,
       undefined,
       undefined,
-      'ss-wait-1',
+      'ss-wait-new',
     );
 
-    // 轮 1：3 个 dispatch 派出（微任务冲刷）
+    // 首轮 LLM + wait_chains 注册等待挂起（微任务冲刷）——④ 真实发生：
+    // 三条链的等待全部在册（executionSessionId 经 doExecuteTool 透传进
+    // executeWaitChains，准入门 ② 与注册路径都在真实链路上受检）
     await vi.advanceTimersByTimeAsync(0);
-    const contents = dispatchContents();
-    expect(contents).toHaveLength(3);
-    // P1 Task 7：周期语境带链集快照——wait_chains 准入按周期链集判定
-    handleCycleContextIpc({
-      type: 'cycle-context',
-      sessionId: sessChatId,
-      cycleNo: 1,
-      taskIds: contents.map((c) => c.task_id as string),
-    });
+    expect(__pendingWaitCountForTest()).toBe(3);
+    // 无等待者路径（裸派发 + 链未 settle）不发 ack——此刻的 ack 只可能为空，
+    // 后面出现的 ack 全部来自 wait_chains 注册的等待者在 settle 时的消费确认
+    expect(ackContents()).toEqual([]);
 
-    // 挂起中注入（user_note）→ 3 等待全量 injected → 决策轮
-    emitChildIpcMessage({
-      type: 'steer',
-      streamSessionId: 'ss-wait-1',
-      body: '方向修正：按原计划即可',
-      injectKind: 'user_note',
-    });
-    await vi.advanceTimersByTimeAsync(50);
-
-    // 决策轮上下文：3 个 injected 标记 + [用户中途补充]
-    const round2 = chatStreamMessages()[1]!;
-    expect(cW.arguments.taskIds).toHaveLength(3);
-    const dispatchedIds = contents.map((c) => c.task_id as string);
-    expect(cW.arguments.taskIds.every((id) => dispatchedIds.includes(id))).toBe(true);
-    expect(
-      round2.some((m) => m.role === 'user' && m.content.includes('[用户中途补充]')),
-    ).toBe(true);
-
-    // 兄弟链继续跑完 → settle 回注为 wait_chains 工具结果（回合继续，不另起唤醒）
-    handleTaskReply({ task_id: dispatchedIds[0]!, status: 'completed', body: '结果一', tool_calls_used: 2 });
-    handleTaskReply({ task_id: dispatchedIds[1]!, status: 'completed', body: '结果二', tool_calls_used: 1 });
-    handleTaskReply({ task_id: dispatchedIds[2]!, status: 'completed', body: '结果三', tool_calls_used: 4 });
-    // 周期链集非空 → 回合末守卫真实发火（本地门控：链集非空才查询——P1
-    // Task 7 前链集恒空、守卫从不触发）。按真实主进程行为应答 allow（三链
-    // 均已消费 ack，无未决链）；直接调生产消费函数 handleCycleGuardResponseIpc
-    // ——IPC 分发面（createTaskMessageListener）另由 cycle-lifecycle /
-    // cycle-closing-guard 契约锁覆盖，此处不重复装配
+    // 兄弟链跑完 → settle：wait_chains 注册的等待解除，结果回注为工具结果
+    //（回合继续，不另起唤醒）
+    handleTaskReply({ task_id: ids[0]!, status: 'completed', body: '结果一', tool_calls_used: 2 });
+    handleTaskReply({ task_id: ids[1]!, status: 'completed', body: '结果二', tool_calls_used: 1 });
+    handleTaskReply({ task_id: ids[2]!, status: 'completed', body: '结果三', tool_calls_used: 4 });
     await vi.advanceTimersByTimeAsync(0);
-    handleCycleGuardResponseIpc({
-      type: 'cycle-guard-response',
-      sessionId: sessChatId,
-      cycleNo: 1,
-      decision: 'allow',
-    });
     const loopResult = await loopPromise;
+    expect(loopResult).toContain('三链结果已收齐，汇总回复');
 
-    // 回执以工具结果回注（第三轮上下文）——三链全文在场
-    const round3 = chatStreamMessages()[2]!;
-    const waitResultMsg = round3.find((m) => m.role === 'tool' && m.toolCallId === 'cW');
+    // 回注核心断言：第二轮上下文的 tool 消息 = WaitChainsResult JSON，
+    // done 含各链全文（顺序即入参顺序），completed 各带一行验收指引
+    const round2 = chatStreamMessages()[1]!;
+    const waitResultMsg = round2.find((m) => m.role === 'tool' && m.toolCallId === 'cW');
     expect(waitResultMsg).toBeDefined();
     const parsed = JSON.parse(waitResultMsg!.content) as WaitChainsResult;
-    expect(parsed.done.map((d) => d.taskId).sort()).toEqual([...dispatchedIds].sort());
+    expect(parsed.done.map((d) => d.taskId)).toEqual(ids);
     expect(parsed.done.every((d) => d.status === 'completed')).toBe(true);
     const bodies = parsed.done.map((d) => d.body);
-    expect(bodies).toContain('结果一');
-    expect(bodies).toContain('结果二');
-    expect(bodies).toContain('结果三');
+    expect(bodies).toEqual(['结果一', '结果二', '结果三']);
+    expect(parsed.notes).toHaveLength(3);
+    expect(parsed.notes.every((n) => n.includes('accept_task'))).toBe(true);
 
-    // C1-I1 验收句：全程零独立唤醒——唯一 steer 事件 = 注入本身；settle 不产生
-    // 任何新 steer / 唤醒 chunk（若有独立唤醒消息，此处 > 1 即红）
-    expect(steerChunks()).toHaveLength(1);
-    expect(steerChunks()[0]!.body).toContain('方向修正：按原计划即可');
-    // 消费确认：三链 ack 全部发出（主进程据此 delivered——不触发空闲补投唤醒）
-    for (const id of dispatchedIds) {
+    // 零独立唤醒：回执 settle 不产生任何 steer / 唤醒 chunk
+    expect(steerChunks()).toHaveLength(0);
+    // 消费确认：三链 ack 全部发出（wait_chains 等待者 settle 时发——主进程据此
+    // delivered，不触发空闲补投唤醒）
+    for (const id of ids) {
       expect(ackContents().some((c) => c.task_id === id)).toBe(true);
     }
-    expect(loopResult).toContain('三链结果已收齐，汇总回复');
+    // 等待全部解除：settle 后无残留等待（注册与解除配对）
+    expect(__pendingWaitCountForTest()).toBe(0);
   });
 });
 
@@ -849,8 +836,8 @@ function mkEvent(type: string, content: Record<string, unknown>, sender: string)
   };
 }
 
-describe('① 主进程侧：消费确认防唤醒风暴（RouterService 级）', () => {
-  it('wait_chains 消费链 ack → registry delivered → 空闲零补投零唤醒行；对照组（无 ack）唤醒机器照常', async () => {
+describe('① 主进程侧：消费确认与投递（RouterService 级，2026-11-26 投递队列接线改写）', () => {
+  it('wait_chains 消费链 ack → 已投递回执在空闲边沿零重投（攒齐批次恰好一次）；对照组（新链归零）照常叫起', async () => {
     const pm = mkMockRunner();
     const sub = mkMockRunner();
     const svc = new RouterService({
@@ -909,31 +896,56 @@ describe('① 主进程侧：消费确认防唤醒风暴（RouterService 级）'
       );
     }
 
-    // 回合结束（PM 空闲快照 + 强制截断补投窗口全开）→ 零补投、零唤醒行、零新回合
-    dispatchRegistry.markPmIdle('inst-pm', { deliverSettledUndelivered: true, roundStartedAt: 0 });
-    expect(dispatchRegistry.takeNextDeliverable('inst-pm')).toBeUndefined();
-    expect(pm.executeTask).not.toHaveBeenCalled();
-    // C1-I1 验收句：零独立唤醒——无任何「回执自动送达」唤醒 system 行
-    //（routeDispatch 落的周期锚点行是周期模型合法产物，不计入唤醒）
+    // 3 链在途归零 → 投递队列攒齐一次叫起（批次含全部 3 条——decideDelivery
+    // 的 held 并入语义）；回执行在 settle 时已落库（D11）
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pm.executeTask).toHaveBeenCalledTimes(1);
+    const wakeBody = (pm.executeTask.mock.calls[0]![0] as { body: string }).body;
+    for (const id of ids) expect(wakeBody).toContain(`- ${id}（已完成）`);
     expect(
       listMessagesBySession(sessChatId).filter(
         (r) => r.sender === 'system' && r.body.includes('回执自动送达'),
       ),
-    ).toHaveLength(0);
+    ).toHaveLength(3); // routeDispatch 落的周期锚点行是周期簿记产物，不计入
 
-    // 对照组（3 新链，PM 未消费无 ack）：空闲后补投机器照常——wait_chains
-    // 不吞结果语义，只防「已消费回执的重复补投风暴」
+    // 空闲边沿（markPmIdle / 补投机器已退役）：已消费（ack）且已投递的链零重投
+    svc.onPmIdle(sessChatId, 'inst-pm', false, 0, 'stop');
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pm.executeTask).toHaveBeenCalledTimes(1);
+
+    // 对照组（3 新链，无 ack）：在途归零 → 攒齐再叫一次（只含新 3 条——
+    // 旧回执已投递不重复；wait_chains 不吞结果语义不变）。第一次叫起的回合
+    // 真实收尾（清车道条目）——否则第二次叫起会按 D20 注入仍在场的回合
+    //（mock 的 steer 恒真、回合永不结束，生产中由 agent-runner 收尾清除）
+    const wakeLane = getLane(sessChatId);
+    if (wakeLane) clearLaneIfMatch(sessChatId, wakeLane.streamSessionId);
     const ids2 = ['T-wc-4', 'T-wc-5', 'T-wc-6'];
     for (const id of ids2) await seed(id);
     for (const id of ids2) await reply(id);
-    dispatchRegistry.markPmIdle('inst-pm', { deliverSettledUndelivered: true, roundStartedAt: 0 });
-    // takeNextDeliverable 单条取走（P4 清场后复数版退役）——循环收割全部候选
-    const deliveredTaskIds: string[] = [];
-    for (;;) {
-      const head = dispatchRegistry.takeNextDeliverable('inst-pm');
-      if (!head) break;
-      deliveredTaskIds.push(head.taskId);
-    }
-    expect(deliveredTaskIds.sort()).toEqual([...ids2].sort());
+    await new Promise((r) => setTimeout(r, 20));
+    expect(pm.executeTask).toHaveBeenCalledTimes(2);
+    const wakeBody2 = (pm.executeTask.mock.calls[1]![0] as { body: string }).body;
+    for (const id of ids2) expect(wakeBody2).toContain(`- ${id}（已完成）`);
+    expect(wakeBody2).not.toContain('T-wc-1（已完成）'); // 旧回执不重复
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// completedSystemNote 文案锁——自 dispatch-result-shape.test.ts 迁入
+// （2026-11-26 派发不等待：该文件随 replyToToolResult 退役；附注仍被 wait_chains
+// 的 completed 条目 notes（上方 result!.notes 断言）与测试夹具 completed-tool-result
+// 消费，文案单源于此，逐字锁定防漂移）
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('completedSystemNote 验收附注（设计 2026-11-24 §6.2 原文 + Task 8 不等待结尾）', () => {
+  it('四处内插真实任务链 ID，不留占位符', () => {
+    const out = completedSystemNote('t-note');
+    expect(out).toBe(
+      '---【系统附注】taskId=t-note。该子 agent 已提交交付，等待你验收：' +
+        '通过用 accept_task(t-note)；打回用 reject_task(t-note, reason)，' +
+        '打回后用 dispatch_followup(t-note, …) 下达返工要求，回复到达后系统会自动通知你。',
+    );
+    expect(out).not.toContain('<taskId>');
+    expect(out).not.toContain('(taskId');
   });
 });

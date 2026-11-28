@@ -6,8 +6,11 @@
 // sweepDead 误判成「子 agent 心跳超时」。与 W4（stopAgentRuntime 误判）同构。
 // 本文件锁定新语义：
 //   1. cancelTask / 任务级暂停（task:transition paused 分支同构驱动）→ 该任务
-//      在途链立即以「任务已被用户取消/暂停」落终态 + 落行真实产出回执（不唤醒）
-//   2. 回执不出现「心跳超时」；标题行为「已被用户取消/已被用户暂停」
+//      在途链立即以「任务已被用户取消/暂停」落终态 + 落行真实产出回执；Task 6
+//      起止损回执经投递队列例外投递（本夹具直连注册无周期锚点 → 判定丢弃），
+//      旧 notifyTaskReply 直推退役（AL-R15 后半）
+//   2. 回执不出现「心跳超时」；标题行为「已被用户取消/已被用户暂停」；不重派
+//      指示由落库尾注承载（AL-R19）
 //   3. 无链普通任务取消 → no-op（无回执、无崩溃）
 //   4. 幂等：任务级取消后 sweepDead 不翻案；agent 停止先落终态后取消迟到
 //      → 均不产生第二份回执
@@ -174,7 +177,7 @@ describe('任务级取消/暂停回执（task-level user-action receipts）', ()
     // 真实入口（task:cancel handler 主体 = cancelTask）
     await cancelTask('T-tuc-1');
 
-    // 落行发生：回执行入链历史（不唤醒——P1 runtime）
+    // 落行发生：回执行入链历史（不唤醒——直连注册无周期锚点，投递判定丢弃）
     const rows = listMessagesBySession(sessChatId).filter(
       (r) => r.taskId === 'T-tuc-1' && r.body.includes('【dispatch 回执自动送达】'),
     );
@@ -191,18 +194,14 @@ describe('任务级取消/暂停回执（task-level user-action receipts）', ()
     expect(receiptBody).toContain('已被用户取消');
     // 回执行落库：sender=system + taskId=链 ID（与既有回执同路）
     expect(rows[0]?.sender).toBe('system');
-    // 不唤醒：PM runner 零派发
+    // 不唤醒：PM runner 零派发（直连注册无周期锚点——投递判定丢弃）
     expect(spies.executeTask).not.toHaveBeenCalled();
 
-    // 同步等待立即解除：PM runner 收到 cancelled 系统回执（Task 11：明确的
-    // 「不要重派」指示，而非会被队长立刻重派的 failed）
-    const notified = spies.notifyTaskReply.mock.calls
-      .map((c) => c[0] as { taskId: string; status: string; body: string })
-      .find((n) => n.taskId === 'T-tuc-1');
-    expect(notified).toBeDefined();
-    expect(notified?.status).toBe('cancelled');
-    expect(notified?.body).toContain('已被用户取消');
-    expect(notified?.body).toContain('不要重新派发');
+    // AL-R19：不重派指示由落库尾注承载（转发通道退役后的唯一载体）
+    expect(receiptBody).toContain('不要重新派发这条链，等用户指示后再处理。');
+
+    // AL-R15 后半（同一回执只走一条通道）：notifyTaskReply 直推退役
+    expect(spies.notifyTaskReply).not.toHaveBeenCalled();
 
     // 链终态：done + userStopped + userStopKind（persistChainReceipt 标题分支的依据）
     expect(dispatchRegistry.get('T-tuc-1')?.status).toBe('done');
@@ -212,6 +211,44 @@ describe('任务级取消/暂停回执（task-level user-action receipts）', ()
     // 任务行投影权威：cancelled 由 cancelTask 的 transition 落定，不被覆盖成 failed
     const task = getTask('T-tuc-1');
     expect(task?.status).toBe('cancelled');
+  });
+
+  it('首轮链（isFollowupRound=false）任务级取消 → 同样落回执行（I-1：基线 awaitWake 必真，落行不随轮次分流）', async () => {
+    seedAuditRows('T-tuc-firstround', 2);
+    seedJournalRows('T-tuc-firstround', 1);
+    ledgerInsertDispatch({
+      taskId: 'T-tuc-firstround',
+      body: '首轮普通派发的任务',
+      pmAssignmentId: 'inst-pm',
+      subAssignmentId: 'inst-sub',
+      sessionId: sessChatId,
+    });
+    dispatchRegistry.register({
+      taskId: 'T-tuc-firstround',
+      pmAssignmentId: 'inst-pm',
+      subAssignmentId: 'inst-sub',
+      sessionId: sessChatId,
+      isFollowupRound: false, // 首轮——非阻塞模型下 awaitWake 基线必真
+    });
+    const { runner, spies } = mkRunner();
+    const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
+    setTaskUserActionHandler((taskId, action) =>
+      svc.settleChainForTaskUserAction(taskId, action),
+    );
+
+    await cancelTask('T-tuc-firstround');
+
+    // 落行（D14 必达：不随轮次分流）；结构化标记 cancelled
+    const rows = listMessagesBySession(sessChatId).filter(
+      (r) => r.taskId === 'T-tuc-firstround' && r.body.includes('【dispatch 回执自动送达】'),
+    );
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.body).toContain('已被用户取消');
+    const meta = JSON.parse(rows[0]!.contextJson ?? '{}') as Record<string, unknown>;
+    expect(meta).toMatchObject({ kind: 'receipt', taskId: 'T-tuc-firstround', status: 'cancelled' });
+    // 首轮链同样进投递队列（Task 6 落地）；本夹具直连注册无周期锚点 →
+    // 判定丢弃——零派发，行是队长知晓止损的唯一载体
+    expect(spies.executeTask).not.toHaveBeenCalled();
   });
 
   it('任务级暂停（task:transition paused 分支同构）→ 「任务已被用户暂停」回执，任务行维持 paused', async () => {
@@ -354,13 +391,13 @@ describe('任务级取消/暂停回执（task-level user-action receipts）', ()
     const { runner, spies } = mkRunner();
     const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
     // 生产接线形态：两个模块级处理器都绑到同一 RouterService
-    setAgentStopHandler((instanceId) => svc.settleChainsOnAgentStop(instanceId));
+    setAgentStopHandler((instanceId, trigger) => svc.settleChainsOnAgentStop(instanceId, trigger));
     setTaskUserActionHandler((taskId, action) =>
       svc.settleChainForTaskUserAction(taskId, action),
     );
 
     // 先停止 agent（W4 语义：链 done + 「用户已主动停止」回执落行；任务行转 paused）
-    await stopAgentRuntime('inst-sub');
+    await stopAgentRuntime('inst-sub', { by: 'user', cause: '用户停止' });
     // 后取消任务（paused→cancelled 合法转换；链已终态 → settle 幂等 no-op）
     await cancelTask('T-tuc-3');
     await new Promise((r) => setTimeout(r, 20));
@@ -371,12 +408,9 @@ describe('任务级取消/暂停回执（task-level user-action receipts）', ()
     );
     expect(receipts).toHaveLength(1);
     expect(receipts[0]?.body).toContain('用户已主动停止');
-    expect(spies.executeTask).not.toHaveBeenCalled(); // 不唤醒
-    // 同步等待通知也只发生一次
-    const notifies = spies.notifyTaskReply.mock.calls
-      .map((c) => c[0] as { taskId: string })
-      .filter((n) => n.taskId === 'T-tuc-3');
-    expect(notifies).toHaveLength(1);
+    expect(spies.executeTask).not.toHaveBeenCalled(); // 不唤醒（无周期锚点，投递判定丢弃）
+    // 转发通道退役（AL-R15 后半）：两路触发都只经投递队列，零直推
+    expect(spies.notifyTaskReply).not.toHaveBeenCalled();
     // 链句柄保持 W4 落定态（未被任务级 settle 改写）
     expect(dispatchRegistry.get('T-tuc-3')?.userStopKind).toBe('runtime-stopped');
     // 任务行以迟到的取消动作为准（cancelled 终态）

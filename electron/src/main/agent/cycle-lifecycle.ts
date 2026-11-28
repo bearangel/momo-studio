@@ -3,13 +3,15 @@
 // 对话周期模型 C1 Task 5：周期中止与硬超时（spec §5.4）。
 //
 // 职责三件：
-//   1. endCycle(sessionId, reason)——周期闭合的唯一执行体（C2 回合守卫交付前，
-//      全部闭合路径〔用户停止 / 硬超时〕都经此）：
+//   1. endCycle(sessionId, reason)——周期闭合的唯一执行体（闭合路径〔用户停止 /
+//      硬超时 / Task 7 起的空闲边沿 natural〕都经此）：
 //      a. 幂等门（hasOpenCycle）——closed 后二次调用 no-op
 //      b0. 未决链收口登记（仅 timeout——P2 停止切片改写：user = 停止不登记，
-//          未收口链 verdict 一律 interrupted；natural/guard 由守卫前置判定/登记）
-//      b. abort 周期内全部在途链（复用 routeAbortDispatch 族三件套：registry
-//         cancel + 账本投影 + 按 subStreamSessionId 广播 abortStream）
+//          未收口链 verdict 一律 interrupted；natural 由空闲边沿闭合前置判定）
+//      b. abort 周期内在途链（复用 routeAbortDispatch 族三件套：registry
+//         cancel + 账本投影 + 按 subStreamSessionId 广播 abortStream）——
+//         user（急停）与 timeout（到点）中止全部在途链；natural（空闲边沿
+//         闭合）放过本周期已有队长待答复问题的链（AL-R35，设计 §6.6）
 //      c. 队长 steer 注入 cycle_ended 标记（仅 timeout——P2 起停止不注入聚合
 //         标记，T3 注入通道真实形状：injectKind='user_note' + 第 5 载荷字段
 //         cycleEnded）——子进程挂起批 race resolve 为
@@ -34,8 +36,8 @@ import type { CycleReplayReceipt, CycleTurnContext } from './dispatch';
 import { hasOpenCycle, cycleTaskIds, updateCycleAnchorStatus } from './cycle-state';
 import { dispatchRegistry } from './dispatch-registry';
 import { ledgerCancelDispatch } from './dispatch-task-ledger';
-import { getLane } from './session-lane';
-import { resetGuardCountersForSession, listUndecidedCycleChains, registerCycleEscalations, registerCycleEscalation, listCycleEscalations } from './cycle-guard';
+import { getLaneOf } from './session-lane';
+import { listUndecidedCycleChains, registerCycleEscalations, registerCycleEscalation, listCycleEscalations, hasOpenLeaderQuestion } from './cycle-guard';
 import { insertCycleSummary, buildCycleVerdicts, type CycleSummaryVariant } from './cycle-summary';
 
 /** endCycle 依赖注入：runner 面 + lane-status 推送钩子（RouterService 装配） */
@@ -46,14 +48,29 @@ export interface CycleLifecycleDeps {
    * 增强，缺省跳过（结构子集 mock runner 的测试构造不注入）
    */
   pushLaneStatus?: (taskId: string) => void;
+  /**
+   * 该会话队长的 assignmentId（AL-R23/I-2，修复环 1）：timeout 聚合指令的
+   * 注入目标按 **队长自己的在跑流**（getLaneOf(sessionId, leaderAssignmentId)
+   * ——AL-R9 表）解析，不再用单条目 getLane（被成员回合覆盖时指令会注进
+   * 成员的流）。仅 timeout 注入消费；缺席时注入退化为 no-op 并如实上报
+   * aggregateInjected=false，调用方走超时叫起兜底。
+   */
+  leaderAssignmentId?: string;
 }
 
 /** endCycle 返回：closed=本次执行闭合；no_open_cycle=幂等 no-op（无未闭合周期） */
 export interface CycleEndOutcome {
   status: 'closed' | 'no_open_cycle';
   cycleNo?: number;
-  /** 被中止的周期内链清单（registry in_flight ∩ 锚点 taskIds） */
+  /** 被中止的周期内链清单（registry in_flight ∩ 锚点 taskIds；natural 闭合
+   *  放过本周期已代问的链——AL-R35，不在本清单内） */
   abortedChains: string[];
+  /**
+   * 聚合指令是否确实注进了**队长自己的**流（仅 timeout 闭合携带——I-2）：
+   * false / 缺席 = 队长没有经注入收到超时指令，调用方必须走叫起收尾兜底
+   * （不可按「车道在场」推断已注入——车道条目可能指向已死的流）。
+   */
+  aggregateInjected?: boolean;
 }
 
 /**
@@ -157,42 +174,43 @@ const CLOSE_ESCALATION_NOTE: Record<'timeout', string> = {
   timeout: '周期硬超时未表态，升级人工',
 };
 
-/** 闭合 reason → 汇总卡变体（guard 闭合由守卫路径前置登记，natural 无未决） */
+/** 闭合 reason → 汇总卡变体（natural 无未决；guard 变体已随守卫退役——读侧
+ * 对历史 guard 卡的解析保留在 cycle-summary / renderer） */
 const SUMMARY_VARIANT_BY_REASON: Record<CycleEndReason, CycleSummaryVariant> = {
   natural: 'normal',
   user: 'user_ended',
   timeout: 'timeout',
-  guard: 'guard',
 };
 
 /**
- * 周期闭合 reason（C2 Task 3 扩展为四值；P2 停止切片改写 user 语义）：
+ * 周期闭合 reason（C2 Task 3 曾为四值；Task 7 守卫退役收敛为三值）：
  *   - user：**停止**（P2 §8，2026-11-25）：不注入聚合 steer（c 步跳过）、不登记
  *     问题包（b0 跳过）、未收口链 verdict 一律 interrupted（e 步传 userStop）。
  *     停止是急停不是收尾——不要求队长以部分结果聚合，在途流由 stopAll 的
  *     abort 层直接中断（Task 3 接线；本 reason 的生产入口收敛为 stopAll 步骤 ⑤）
  *   - timeout：C1 既有中止路径（steer 注入 cycle_ended 部分结果语境聚合 +
  *     未决链升级人工兜底——硬超时无人在场，b0 登记是唯一兜底）
- *   - natural：回合结束守卫通过（全部链已表态）——聚合轮自然闭合主路径
- *   - guard：守卫连续拦截 3 次的升级闭合（未决链全部登记问题包 escalated）
- * natural / guard 的闭合点在守卫响应往返内（队长回合同步等待裁决），不再
- * steer 注入 cycle_ended——回合按守卫裁决正常收尾，注入只会成为死上下文噪音。
+ *   - natural：主 agent 正常收尾的空闲边沿闭合（全部链已表态）——设计
+ *     2026-11-26 §6.6 主路径。原 guard（守卫升级闭合）已随回合结束守卫退役。
  */
-export type CycleEndReason = 'user' | 'timeout' | 'natural' | 'guard';
+export type CycleEndReason = 'user' | 'timeout' | 'natural';
 
 /**
  * 周期闭合执行体。执行序：
  *   幂等门 → 看门狗取消 → 未决链收口登记（b0——仅 timeout：硬超时无人在场，
- *   未决链升级人工是唯一兜底；user = 停止不登记〔P2〕，natural〔守卫刚判无
- *   未决〕/ guard〔升级闭合已前置登记〕无需复扫）→ 在途链收口（族三件套）→
- *   队长 steer 注入（仅 timeout——user 停止不注入 / natural / guard 的闭合点
- *   在守卫响应往返内，见 CycleEndReason）→ cycle-closed 广播 → 汇总卡（闭合
- *   即产卡，锚点 closed 前；user 停止时 verdicts 走 userStop 判定序——未收口
- *   链一律 interrupted）→ 锚点 closed → 守卫计数重置
+ *   未决链升级人工是唯一兜底；user = 停止不登记〔P2〕，natural〔空闲边沿闭合
+ *   前置判定无未决〕无需复扫）→ 在途链收口（族三件套；natural 放过本周期
+ *   已有队长待答复问题的链——AL-R35，user/timeout 仍全部中止）→
+ *   队长 steer 注入（仅 timeout——user 停止不注入 / natural 无未决无需聚合）→
+ *   cycle-closed 广播 → 汇总卡（闭合即产卡，锚点 closed 前；user 停止时
+ *   verdicts 走 userStop 判定序——未收口链一律 interrupted）→ 锚点 closed
  *
- * 各步 fail-soft（族语义）：链收口 / 注入 / 通知 / 产卡失败只 warn——锚点闭合是
- * 周期终态的权威信号，闭合后残留的在途等待由既有兜底机器收敛（心跳死亡
- * 清扫 / 迟到回执丢弃 / 子进程 stage 超时）。
+ * 各步 fail-soft（族语义）：链收口逐链隔离（单链 cancel / 账本 / abort 广播
+ * 抛错 warn 后继续其余链——C22：本 docstring 所述「链收口失败只 warn」自此
+ * 与实现一致）；注入 / 通知 / 产卡抛错仍会中断闭合，由调用方兜底（stopAll /
+ * 硬超时回调 / 空闲边沿闭合各自包护）——锚点闭合是周期终态的权威信号，
+ * 闭合后残留的在途等待由既有兜底机器收敛（心跳死亡清扫 / 迟到回执丢弃 /
+ * 子进程 stage 超时）。
  */
 export function endCycle(
   sessionId: string,
@@ -210,8 +228,8 @@ export function endCycle(
   // b0. 未决链收口登记：仅 timeout。硬超时无人在场（看门狗直火 endCycle），
   //     未决链升级人工是唯一兜底（登记即周期视角合法终态，汇总卡 verdicts
   //     据此渲染 escalated）。user = 停止：不登记——停止不升级，未收口链由
-  //     e 步 userStop 判定序落 interrupted（P2-R2）；natural（守卫刚判无未决）/
-  //     guard（升级闭合已前置登记）无需复扫。timeout 路径必须在下方 abort
+  //     e 步 userStop 判定序落 interrupted（P2-R2）；natural（空闲边沿闭合
+  //     前置判定无未决）无需复扫。timeout 路径必须在下方 abort
   //     循环**之前**：listUndecidedCycleChains 以 registry in_flight 判未决，
   //     abort 翻 cancelled 后在途链会漏判。
   if (reason === 'timeout') {
@@ -227,42 +245,81 @@ export function endCycle(
     }
   }
 
-  // b. abort 周期内全部在途链——registry in_flight 链按锚点 taskIds 过滤为
-  //    周期链集合（followup 重派沿用原链 taskId，天然在集合内）
+  // b. abort 周期内的在途链——registry in_flight 链按锚点 taskIds 过滤为周期
+  //    链集合（followup 重派沿用原链 taskId，天然在集合内）。AL-R35（设计 §6.6
+  //    「已代问的链不随周期闭合中止」）：reason='natural' 时放过本周期已有队长
+  //    待答复问题（hasOpenLeaderQuestion）的链——未决判定（cycle-guard 规则
+  //    1.5）早已把代问判为已表态放行闭合，中止步骤与它同口径：链继续等用户
+  //    答复（registry 在途 + needs_input、任务行 waiting_human、问题卡保持
+  //    pending），答复经既有注入分流回到主 agent、由它 dispatch_followup 下达
+  //    （跨周期追问由 maintainCycleAnchor 开新周期或追加）。user（急停）与
+  //    timeout（到点）不受影响——仍中止全部在途链。
   const cycleTasks = new Set(cycleTaskIds(sessionId, cycleNo));
   const abortedChains: string[] = [];
   for (const chain of dispatchRegistry.listInFlight(sessionId)) {
     if (!cycleTasks.has(chain.taskId)) continue;
-    dispatchRegistry.cancel(chain.taskId);
-    ledgerCancelDispatch(chain.taskId);
-    deps.pushLaneStatus?.(chain.taskId);
-    if (chain.subStreamSessionId !== undefined) {
-      // broadcastAbortDispatch 同构：对全部 runner 广播 abortStream，各 runner
-      // 活跃表自然过滤（typeof guard：结构子集 mock runner 无此方法）
-      for (const runner of deps.runners.values()) {
-        if (typeof runner.abortStream === 'function') {
-          runner.abortStream(chain.subStreamSessionId);
+    if (
+      reason === 'natural' &&
+      hasOpenLeaderQuestion(chain.taskId, cycleNo)
+    ) {
+      logger.info('已代问的链不随周期闭合中止（AL-R35）', {
+        sessionId,
+        cycleNo,
+        taskId: chain.taskId,
+      });
+      continue;
+    }
+    try {
+      dispatchRegistry.cancel(chain.taskId);
+      ledgerCancelDispatch(chain.taskId);
+      deps.pushLaneStatus?.(chain.taskId);
+      if (chain.subStreamSessionId !== undefined) {
+        // broadcastAbortDispatch 同构：对全部 runner 广播 abortStream，各 runner
+        // 活跃表自然过滤（typeof guard：结构子集 mock runner 无此方法）
+        for (const runner of deps.runners.values()) {
+          if (typeof runner.abortStream === 'function') {
+            runner.abortStream(chain.subStreamSessionId);
+          }
         }
       }
+      abortedChains.push(chain.taskId);
+    } catch (err) {
+      // B4：逐链隔离——单链 cancel / 账本投影 / abort 广播抛错只 warn 带上下文，
+      // 循环继续。中止是闭合的收口步骤：一条链炸掉会让其余在途链不收口、
+      // 后续步骤（注解 / 汇总卡 / 锚点 closed）全部不执行；warn 不静默吞。
+      // 收口未完成的链如实不进 abortedChains（cancel 已做的部分不回滚——
+      // registry 终态是幂等的，迟到回执按已闭合周期丢弃）
+      logger.warn('周期链收口失败（继续处理其余在途链）', {
+        sessionId,
+        cycleNo,
+        taskId: chain.taskId,
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
-    abortedChains.push(chain.taskId);
   }
 
   // c. 注入 cycle_ended 标记——仅 timeout（P2 停止切片：user = 停止不注入——
   //    停止是急停不是收尾，不要求队长聚合部分结果；停止时在途流由 stopAll
-  //    的 abort 层直接中断，见 CycleEndReason 注释）。T3 注入通道真实形状
+  //    的 abort 层直接中断，见 CycleEndReason 注释；natural 空闲边沿闭合时
+  //    队长回合已结束，无可注入目标）。T3 注入通道真实形状
   //    （injectKind='user_note' + 第 5 载荷字段 cycleEnded）：子进程挂起批
   //    race resolve 为 {"status":"cycle_ended","reason"}，回合进入聚合（部分
-  //    结果语境）。natural / guard 闭合不注入（CycleEndReason 注释）。队长流
-  //    不可注入（无车道 / 流已关 / runner 不活跃）时无需中断——挂起等待随链
-  //    cancel 由兜底机器收敛，记 info 即可。
+  //    结果语境）。注入目标 = 队长自己的在跑流（I-2 / AL-R9 表——单条目车道
+  //    被其他成员的回合覆盖后队长的在跑回合仍可寻址；deps.leaderAssignmentId
+  //    缺席 = 无队长身份可查，跳过注入）。队长流不可注入（无车道 / 流已关 /
+  //    runner 不活跃）时 aggregateInjected 如实记 false——调用方（超时收尾）
+  //    据此走叫起兜底，不再按车道在场推断「已注入」。
+  let aggregateInjected = false;
   if (reason === 'timeout') {
     const note = CYCLE_END_NOTE.timeout;
-    const lane = getLane(sessionId);
-    const laneRunner = lane ? deps.runners.get(lane.assignmentId) : undefined;
-    let injected = false;
+    const lane = deps.leaderAssignmentId !== undefined
+      ? getLaneOf(sessionId, deps.leaderAssignmentId)
+      : null;
+    const laneRunner = lane && deps.leaderAssignmentId !== undefined
+      ? deps.runners.get(deps.leaderAssignmentId)
+      : undefined;
     if (lane && laneRunner && typeof laneRunner.steer === 'function') {
-      injected = laneRunner.steer(
+      aggregateInjected = laneRunner.steer(
         lane.streamSessionId,
         `${note}被中止链的等待已以 cycle_ended 标记回填——请基于当前已收回的结果聚合收尾，输出阶段性总结。`,
         undefined,
@@ -270,8 +327,12 @@ export function endCycle(
         reason,
       );
     }
-    if (!injected) {
-      logger.info('周期结束时队长流不可注入（无车道/流已关）', { sessionId, cycleNo, reason });
+    if (!aggregateInjected) {
+      logger.info('周期结束时队长流不可注入（无车道/流已关），超时收尾转叫起兜底', {
+        sessionId,
+        cycleNo,
+        reason,
+      });
     }
   }
 
@@ -285,13 +346,12 @@ export function endCycle(
 
   // e. 闭合即产卡（汇总卡是闭合的组成部——必须在锚点 closed 前产出；幂等：
   //    同周期已有 summary 行 no-op）+ 锚点闭合（周期终态权威信号；
-  //    updateCycleAnchorStatus 幂等）+ 守卫计数重置（closed 后下一次开启从
-  //    0 计——spec §6.3 计数器口径）。user 停止时 verdicts 走 userStop 判定序
+  //    updateCycleAnchorStatus 幂等）。user 停止时 verdicts 走 userStop 判定序
   //    （P2-R2：未收口链一律 interrupted——停止不升级）；其余 reason 默认判定序
   const verdicts = buildCycleVerdicts(sessionId, cycleNo, { userStop: reason === 'user' });
   // 兜底桶同步登记（终审 I-2，§6.4 绑定分叉）：verdicts 落 escalated 兜底桶
-  // （过渡态残链——如重启对账后无 registry 条目的 in_progress 链：守卫按已
-  // 表态放行、b0 也不判未决）而未入 escalationRegistry 的链，产卡前补登
+  // （过渡态残链——如重启对账后无 registry 条目的 in_progress 链：闭合判定
+  // 按已表态放行、b0 也不判未决）而未入 escalationRegistry 的链，产卡前补登
   // source='close'——否则汇总卡有 escalated verdict 却无 questionBundleRef/
   // 问题卡对账键（登记面与裁决面单点对齐）
   const registeredEscalations = new Set(
@@ -304,9 +364,14 @@ export function endCycle(
   }
   insertCycleSummary(sessionId, cycleNo, verdicts, SUMMARY_VARIANT_BY_REASON[reason]);
   updateCycleAnchorStatus(sessionId, cycleNo, 'closed');
-  resetGuardCountersForSession(sessionId);
   logger.info('周期已闭合', { sessionId, cycleNo, reason, abortedChains: abortedChains.length });
-  return { status: 'closed', cycleNo, abortedChains };
+  return {
+    status: 'closed',
+    cycleNo,
+    abortedChains,
+    // I-2：仅 timeout 携带（其余 reason 不注入，字段缺席）
+    ...(reason === 'timeout' ? { aggregateInjected } : {}),
+  };
 }
 
 // === P1 Task 8（设计 2026-11-24 §6.7）：新回合周期语境构造 ===
@@ -327,6 +392,27 @@ export function registeredCycleChainIds(sessionId: string, cycleNo: number): str
 }
 
 /**
+ * 周期内**在途**链清单（设计 2026-11-26 §6.5 口径）：registeredCycleChainIds
+ * 中 `status === 'in_flight'` 且 `outcome !== 'needs_input'` 的链。等待裁决的
+ * 链不算在途——它等的是主 agent（例外叫起的触发面，不算攒齐障碍）。
+ * 消费方：投递队列的攒齐判定（countInFlightCycleChains）与叫起正文的
+ * 「仍在执行」清单（RouterService.wake）。
+ */
+export function inFlightCycleChainIds(sessionId: string): string[] {
+  const probe = hasOpenCycle(sessionId);
+  if (!probe.open || probe.cycleNo === undefined) return [];
+  return registeredCycleChainIds(sessionId, probe.cycleNo).filter((taskId) => {
+    const chain = dispatchRegistry.get(taskId);
+    return chain !== undefined && chain.status === 'in_flight' && chain.outcome !== 'needs_input';
+  });
+}
+
+/** 周期内仍在执行的链数（投递队列攒齐判定的在途计数——§6.4 出队第 4 步） */
+export function countInFlightCycleChains(sessionId: string): number {
+  return inFlightCycleChainIds(sessionId).length;
+}
+
+/**
  * 构造新回合的周期语境（§6.7 周期同步下发）：会话无未闭合周期 → undefined
  * （TaskConfig 不带 cycleCtx，旧形态零变化）。有未闭合周期 →
  * { cycleNo, taskIds, receipts }：
@@ -338,20 +424,19 @@ export function registeredCycleChainIds(sessionId: string, cycleNo: number): str
  *     stage 超时、回执生产者已不存在——等待无解除路径（评审 Important-1）。
  *     收敛后 wait_chains 对丢失链走集外分支立即 note 拒绝，非阻塞语义
  *     恢复。
- *     守卫并非不受影响：主进程守卫以锚点为权威
- *     （listUndecidedCycleChains 读锚点 + 任务行），锚点链集仍有在册链时
- *     丢失链被引导 accept / reject 路径（任务工具可独立操作，无需回执）；
- *     但全丢失边界（锚点链集非空而 registry 全无记录）下本快照为空集，
- *     子进程守卫发火门随空集静默关闭（无链不触发查询）——链的收口退化为
- *     兜底机器（硬超时看门狗 / sweeper / 下次派发对账），这是 R17 取舍的
- *     已知代价，注册在此防止「守卫不受影响」的过度声明。
+ *     闭合判定同样以锚点为权威（listUndecidedCycleChains 读锚点 + 任务行），
+ *     锚点链集仍有在册链时丢失链被引导 accept / reject 路径（任务工具可
+ *     独立操作，无需回执）；但全丢失边界（锚点链集非空而 registry 全无记录）
+ *     下该链对闭合判定不可见——链的收口退化为兜底机器（硬超时看门狗 /
+ *     sweeper / 下次派发对账），这是 R17 取舍的已知代价，注册在此。
  *   - receipts：非在途链的回执快照，**不论是否已消费都重放**（§6.7——新队长
  *     子进程的缓存是空的，已消费的链在旧进程死亡时缓存随之丢失）。逐链查
  *     dispatchRegistry：纯 in_flight（无 outcome）跳过——等待本回合自然
- *     settle，不伪造回执；其余生成回执（status：cancelled 取 'cancelled'，
- *     needs_input 链〔in_flight + outcome='needs_input'，子 agent standby 挂起
- *     中〕与其余 done 链一律取 chain.outcome ?? 'completed'——outcome 缺席的
- *     done 链按 completed 兜底）。
+ *     settle，不伪造回执；其余生成回执（status：链 cancelled 或用户止损
+ *     〔done + failed + userStopped〕取 'cancelled'，needs_input 链
+ *     〔in_flight + outcome='needs_input'，子 agent standby 挂起中〕与其余
+ *     done 链一律取 chain.outcome ?? 'completed'——outcome 缺席的 done 链按
+ *     completed 兜底）。
  * 消费方：RouterService.dispatchChatTask 构造 TaskConfig 时填充。
  */
 export function buildCycleTurnContext(sessionId: string): CycleTurnContext | undefined {
@@ -370,7 +455,13 @@ export function buildCycleTurnContext(sessionId: string): CycleTurnContext | und
     if (chain.status === 'in_flight' && chain.outcome !== 'needs_input') continue;
     receipts.push({
       taskId,
-      status: chain.status === 'cancelled' ? 'cancelled' : (chain.outcome ?? 'completed'),
+      // 用户止损的链（done + failed + userStopped，Task 6 的三种止损入口）
+      // 回放为 cancelled——只看链 status 会把它报成 failed，主 agent 据此向
+      // 用户报「失败」而非「已被用户停止」（Task 6 评审延后项 / C 段第 8 条）
+      status:
+        chain.status === 'cancelled' || chain.userStopped === true
+          ? 'cancelled'
+          : (chain.outcome ?? 'completed'),
       body: chain.body ?? '',
       toolCallsUsed: chain.toolCallsUsed ?? 0,
     });

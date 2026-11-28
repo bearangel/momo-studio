@@ -7,12 +7,13 @@
 //   3. settle：completed / failed → done；needs_input → 裁决等待态（in_flight +
 //      outcome='needs_input'，P2 裁决协议）；迟到回执幂等忽略（终态/等待态不覆盖）
 //   4. cancel：在途 → cancelled；终态幂等；cancelled 恒不投递
-//   5. markPmIdle + takeNextDeliverable：awaitWake 快照 / followup 恒投递 /
-//      delivered 一次性 take / 非 followup 未快照不投递
-//   6. sweepDead：阈值内不误杀；超阈值判死（fake clock 推进）
-//   7. settled 容量驱逐（CHAIN_SETTLED_CAP）：最旧 settled 逐出、in_flight 永不逐出
-//   8. markConsumed：内联消费置 delivered（settle 不覆盖）；takeNextDeliverable 不再取走
-//   9. 级联原语（P0-B1）：cancelBySession 会话级联取消（回合级 cancelByPmStream
+//   （2026-11-26 投递队列接线：markPmIdle / takeNextDeliverable / requeueUndelivered
+//    / awaitWake 随补投机器退役——落行与投递去重改由 RouterService.deliverReceipt
+//    与 ReceiptDelivery 承担，原 5/8 项的用例同步退役或收窄）
+//   5. sweepDead：阈值内不误杀；超阈值判死（fake clock 推进）
+//   6. settled 容量驱逐（CHAIN_SETTLED_CAP）：最旧 settled 逐出、in_flight 永不逐出
+//   7. markConsumed：内联消费置 delivered（settle 不覆盖）
+//   8. 级联原语（P0-B1）：cancelBySession 会话级联取消（回合级 cancelByPmStream
 //      已随 P4 清场退役——生产零消费）/
 //      listInFlight 在途视图（可选 session 过滤）/ findBySubStream 链级反查
 import { describe, it, expect } from 'vitest';
@@ -64,7 +65,6 @@ describe('DispatchRegistry register', () => {
     expect(h?.isFollowupRound).toBe(true);
     expect(h?.body).toBeUndefined();
     expect(h?.delivered).toBe(false);
-    expect(h?.awaitWake).toBe(false);
   });
 });
 
@@ -88,7 +88,6 @@ describe('DispatchRegistry heartbeat / settle / cancel', () => {
     // P2 裁决协议：链不进 done——保持 in_flight 等待队长拍板 followup 接管
     expect(h1?.status).toBe('in_flight');
     expect(h1?.outcome).toBe('needs_input');
-    expect(h1?.awaitWake).toBe(true);
     expect(h1?.body).toBe('需要输入');
     expect(h1?.toolCallsUsed).toBe(2);
 
@@ -110,47 +109,6 @@ describe('DispatchRegistry heartbeat / settle / cancel', () => {
   });
 });
 
-describe('DispatchRegistry 投递语义（markPmIdle / takeNextDeliverable）', () => {
-  it('非 followup 链：PM 未空闲快照前 settle → 不投递（回合内 gather 消费模型）', () => {
-    const { reg } = mkRegistry();
-    reg.register({ ...CHAIN_INPUT });
-    reg.settle('T-1', 'completed', '答', 1);
-    expect(reg.takeNextDeliverable('inst-pm')).toBeUndefined();
-  });
-
-  it('非 followup 链：PM 空闲快照后 settle → 投递一次（delivered 幂等）', () => {
-    const { reg } = mkRegistry();
-    reg.register({ ...CHAIN_INPUT });
-    reg.markPmIdle('inst-pm');
-    expect(reg.get('T-1')?.awaitWake).toBe(true);
-    reg.settle('T-1', 'completed', '答', 1);
-    const got = reg.takeNextDeliverable('inst-pm');
-    expect(got?.taskId).toBe('T-1');
-    // take 语义：第二次取不再返回
-    expect(reg.takeNextDeliverable('inst-pm')).toBeUndefined();
-  });
-
-  it('followup 轮恒投递（无需空闲快照）；cancelled 恒不投递', () => {
-    const { reg } = mkRegistry();
-    reg.register({ ...CHAIN_INPUT, isFollowupRound: true });
-    reg.settle('T-1', 'completed', '追答', 4);
-    expect(reg.takeNextDeliverable('inst-pm')?.taskId).toBe('T-1');
-
-    reg.register({ taskId: 'T-2', pmAssignmentId: 'inst-pm', subAssignmentId: 'inst-sub', sessionId: 'sess-1', isFollowupRound: true });
-    reg.cancel('T-2');
-    expect(reg.takeNextDeliverable('inst-pm')).toBeUndefined();
-  });
-
-  it('markPmIdle 只影响该 PM 的链', () => {
-    const { reg } = mkRegistry();
-    reg.register({ ...CHAIN_INPUT });
-    reg.register({ taskId: 'T-o', pmAssignmentId: 'inst-other', subAssignmentId: 'inst-sub', sessionId: 'sess-1', isFollowupRound: false });
-    reg.markPmIdle('inst-other');
-    expect(reg.get('T-1')?.awaitWake).toBe(false);
-    expect(reg.get('T-o')?.awaitWake).toBe(true);
-  });
-});
-
 describe('DispatchRegistry markConsumed（spec §6.1 内联消费 = 已投递）', () => {
   it('在途链 markConsumed → delivered=true；settle 不覆盖该标志；不存在句柄 no-op 不抛错', () => {
     const { reg } = mkRegistry();
@@ -164,58 +122,9 @@ describe('DispatchRegistry markConsumed（spec §6.1 内联消费 = 已投递）
     expect(() => reg.markConsumed('t-evicted')).not.toThrow(); // 迟到/被驱逐 no-op
   });
 
-  it('已消费链 takeNextDeliverable 不再取走；未消费 followup 链仍可取（对照锁）', () => {
-    const { reg } = mkRegistry();
-    reg.register({ ...CHAIN_INPUT, isFollowupRound: true }); // 已消费链
-    reg.register({ ...CHAIN_INPUT, taskId: 'T-2', isFollowupRound: true }); // 对照：未消费
-    reg.markConsumed('T-1');
-    reg.settle('T-1', 'completed', 'done', 5);
-    reg.settle('T-2', 'completed', 'done', 5);
-    expect(reg.takeNextDeliverable('inst-pm')?.taskId).toBe('T-2');
-    expect(reg.takeNextDeliverable('inst-pm')).toBeUndefined();
-  });
-});
-
-describe('DispatchRegistry markPmIdle 补投窗口（spec §6.2，A8 ack 丢失兜底）', () => {
-  // 窗口语义：deliverSettledUndelivered 补投只翻「本回合窗口内」（completedAt >=
-  // roundStartedAt）settle 的链——老回合遗留链零补投（修复 spring-mcp 重复轰炸：
-  // forcedExit 补投把陈年 settled 链再次唤醒）。mkRegistry 的注入 clock 等价表达
-  // brief 的 fake timers 方案（settle 用 this.nowFn()，clock.advance 即时间推进）。
-  it('roundStartedAt 窗口：只翻本回合内 settle 的链——老链零补投、新链补投', () => {
-    const { reg, clock } = mkRegistry();
-    // 老回合链：completedAt = 1_000_000（早于窗口起点）
-    reg.register({ taskId: 't-old', pmAssignmentId: 'pm', subAssignmentId: 'sub', sessionId: 's', isFollowupRound: false });
-    reg.settle('t-old', 'completed', 'old');
-    const roundStartedAt = clock.now() + 30_000; // 窗口起点：两条链 settle 时刻之间
-    clock.advance(60_000);
-    reg.register({ taskId: 't-new', pmAssignmentId: 'pm', subAssignmentId: 'sub', sessionId: 's', isFollowupRound: false });
-    reg.settle('t-new', 'completed', 'new'); // completedAt = 1_060_000，窗口内
-    reg.markPmIdle('pm', { deliverSettledUndelivered: true, roundStartedAt });
-    expect(reg.get('t-old')?.awaitWake).toBe(false); // 老链零补投
-    expect(reg.get('t-new')?.awaitWake).toBe(true); // 本回合链补投
-  });
-
-  it('roundStartedAt 缺省（0）保持 B4(i) 全量补投兼容；边界 completedAt === roundStartedAt 计入窗口（>=）', () => {
-    const { reg } = mkRegistry();
-    // 缺省窗口：不传 roundStartedAt → 全量补投（旧调用方语义不变）
-    reg.register({ taskId: 't-a', pmAssignmentId: 'pm', subAssignmentId: 'sub', sessionId: 's', isFollowupRound: false });
-    reg.settle('t-a', 'completed', 'a');
-    reg.markPmIdle('pm', { deliverSettledUndelivered: true });
-    expect(reg.get('t-a')?.awaitWake).toBe(true);
-
-    // 边界：completedAt 恰等于 roundStartedAt → 计入（>=，窗口留在安全侧）
-    reg.register({ taskId: 't-b', pmAssignmentId: 'pm', subAssignmentId: 'sub', sessionId: 's', isFollowupRound: false });
-    reg.settle('t-b', 'completed', 'b'); // completedAt = 1_000_000
-    reg.markPmIdle('pm', { deliverSettledUndelivered: true, roundStartedAt: 1_000_000 });
-    expect(reg.get('t-b')?.awaitWake).toBe(true);
-  });
-
-  it('窗口只收紧 else-if 补投分支：in_flight → awaitWake 主路径不受窗口影响', () => {
-    const { reg } = mkRegistry();
-    reg.register({ taskId: 't-flight', pmAssignmentId: 'pm', subAssignmentId: 'sub', sessionId: 's', isFollowupRound: false });
-    reg.markPmIdle('pm', { deliverSettledUndelivered: true, roundStartedAt: 9_999_999 }); // 远期窗口
-    expect(reg.get('t-flight')?.awaitWake).toBe(true); // 在途链照常置 awaitWake
-  });
+  // 「已消费链 takeNextDeliverable 不再取走」用例随补投机器（takeNextDeliverable）
+  // 退役——delivered 标志的置位与幂等面已由上一用例锁定；投递去重现由
+  // ReceiptDelivery 按 (taskId, round, status) 三元组承担（AL-R16）。
 });
 
 describe('DispatchRegistry sweepDead（fake clock）', () => {
@@ -279,7 +188,6 @@ describe('DispatchRegistry 级联原语（P0-B1，spec §7.3/§7.5/§7.6/§9）'
     // 幂等：非在途不重复取消
     expect(reg.cancelBySession('s1')).toEqual([]);
     // cancelled 恒不投递（followup 轮也拦下）+ 迟到回执不覆盖 cancelled
-    expect(reg.takeNextDeliverable('pm')).toBeUndefined();
     expect(reg.settle('t-s1a', 'completed', '迟到', 0)).toBeUndefined();
     expect(reg.get('t-s1a')?.outcome).toBeUndefined();
   });

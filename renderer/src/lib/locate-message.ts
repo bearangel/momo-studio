@@ -17,6 +17,7 @@ import { useUiStore } from '../stores/ui.store';
 import { showToast } from '../components/ui/Toast';
 import { flashMessage } from '../components/common/MessageFlash';
 import type { ImMessage } from '../ipc/types';
+import { isReceiptRow, RECEIPT_ROW_PREFIX } from './receipt-meta';
 
 export type LocateResult = 'located' | 'entered' | 'message-missing';
 
@@ -36,22 +37,18 @@ export type DispatchChainPredicate = (taskId: string) => boolean;
  */
 const LANE_MILESTONE_PREFIXES = ['【需裁决】', '【待验收】', '【任务链中断】'] as const;
 
-/**
- * 泳道过程行 body 前缀：链内例行过程记录，归泳道 body（不占顶层）。
- * 当前生产端唯一形态 = persistChainReceipt 的回执行；裁决超时催办、用户兜底
- * 提醒等面向用户可见性的系统行**不在**此列（保持顶层，防折叠态丢可见性）。
- */
-const LANE_PROCESS_PREFIX = '【dispatch 回执自动送达】';
-
 /** 泳道里程碑行判定（body 前缀类，sender 必须 system）——保持顶层 */
 export function isLaneMilestoneRow(msg: ImMessage): boolean {
   return msg.sender === 'system' && LANE_MILESTONE_PREFIXES.some((p) => msg.body.startsWith(p));
 }
 
 /**
- * 顶层口径（P3 泳道调整，spec §6.2）：
+ * 顶层口径（P3 泳道调整，spec §6.2；回执行标记口径见 autonomous-leader 设计 §7.8）：
  *   - 子 agent 行（parentStreamSessionId）维持非顶层（归泳道 body）
  *   - 里程碑行（isLaneMilestoneRow 前缀类）保持顶层——决策入口不折叠
+ *   - 带合法结构化标记的回执行（isReceiptRow）→ 顶层（回执行进对话流，
+ *     §7.8——判定先于「过程行 → 非顶层」，否则会被泳道口径吞掉）；没有
+ *     标记的旧回执行维持泳道口径（不进对话流，只在运行面板可见）
  *   - 过程行（回执行前缀）且 taskId 命中 dispatch 链 → 非顶层（归泳道 body）；
  *     两 ID 空间口径：消息行 taskId 与 task store 对账（origin='dispatch' 簿记行
  *     id 即链 id），origin='user' 任务行（kickoff T-xxx）与未命中行不归泳道
@@ -68,9 +65,12 @@ export function isTopLevelMessage(msg: ImMessage, isDispatchChain?: DispatchChai
   if (msg.segmentOf !== null) return false;
   if (msg.sender === 'system' && msg.taskId !== null) {
     if (isLaneMilestoneRow(msg)) return true;
+    // 带合法结构化标记的回执行 → 顶层（回执行进对话流）；须先于「过程行 →
+    // 非顶层」判定——isReceiptRow 为假（无标记旧回执行 / 交接行）落到下方原口径
+    if (isReceiptRow(msg)) return true;
     if (
       isDispatchChain !== undefined &&
-      msg.body.startsWith(LANE_PROCESS_PREFIX) &&
+      msg.body.startsWith(RECEIPT_ROW_PREFIX) &&
       isDispatchChain(msg.taskId)
     ) {
       return false;

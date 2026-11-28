@@ -15,8 +15,8 @@
 // 核心断言：
 //   1. 注入面：leader 会话 LLM 首轮可见 2 个静态编排工具（dispatch_followup /
 //      wait_chains）；单成员会话（非 leader 域）零注入
-//   2. 路由透传：dispatch_followup → executeFollowup（P1 runtime 阻塞——第 6 参
-//      subStream 缺省自生成、第 7 参 abort 级联，回复回到同一回合）
+//   2. 路由透传：dispatch_followup → executeFollowup（派发不等待——第 6 参
+//      subStream 缺省自生成、第 7 参 abort 保留位置，工具结果为确认文案）
 //   3. 白名单同步：带 allowedTools 的 leader 可调编排工具（不被 permission 拒绝）
 //   4. 提示词教学段：退役回归锁由 prompt-hints-dispatch.test.ts 独立锁定
 
@@ -36,12 +36,14 @@ vi.mock('../../src/main/agent/llm-provider', () => ({
 }));
 
 // dispatch-wait：执行体边界 spy（真实语义已在专项测试文件锁定，见文件头注释）。
+// 追问确认文案直接引用导出的 followupAckText——不留第二份手抄来源（Task 8 评审
+// 延后项：文案漂移时 spy 与真实实现同进退，不会出现「mock 说 A 生产说 B」）。
 vi.mock('../../src/main/agent/dispatch-wait', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/main/agent/dispatch-wait')>();
   return {
     ...actual,
     executeFollowup: vi.fn(
-      async () => '任务链 T-1 第 2 轮回复：返工完成（阻塞到回复——结果回到同一回合）',
+      async () => actual.followupAckText('T-1'),
     ),
   };
 });
@@ -55,6 +57,9 @@ import {
 import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
 import {
   executeFollowup,
+  dispatchAckText,
+  followupAckText,
+  WAIT_CHAINS_LIMIT,
 } from '../../src/main/agent/dispatch-wait';
 import { getOrchestrationToolDefs } from '../../src/main/agent/builtin-tools';
 import { buildToolRegistry } from '../../src/main/agent/tools';
@@ -217,6 +222,20 @@ function clearExecutorMocks(): void {
   vi.mocked(executeFollowup).mockClear();
 }
 
+// === 派发确认文案逐字锁（设计 2026-11-26 §6.2——前序评审延后项补锁） ===
+
+describe('派发确认文案逐字锁（设计 2026-11-26 §6.2）', () => {
+  it('dispatchAckText 逐字等于 §6.2 固定文案', () => {
+    expect(dispatchAckText('t-1', 'ui')).toBe(
+      '已派出：t-1（ui）。结果回来后系统会自动通知你，你不必在这里等。该子 agent 提交后需要你验收（accept_task / reject_task）。',
+    );
+  });
+
+  it('followupAckText 逐字等于 §6.2 追问句', () => {
+    expect(followupAckText('t-1')).toBe('已发出追问：t-1。回复到达后系统会自动通知你。');
+  });
+});
+
 // === Part 1：doExecuteTool 编排工具路由（执行体接线 + 实参形态） ===
 
 describe('doExecuteTool 编排工具路由', () => {
@@ -225,7 +244,7 @@ describe('doExecuteTool 编排工具路由', () => {
     clearExecutorMocks();
   });
 
-  it('dispatch_followup → executeFollowup(taskId, question, config, executionSessionId, pmStreamSessionId, undefined, abortSignal) 阻塞到回复返回', async () => {
+  it('dispatch_followup → executeFollowup(taskId, question, config, executionSessionId, pmStreamSessionId, undefined, abortSignal) 返回确认文案', async () => {
     const config = makeMainConfig();
     const ac = new AbortController();
     const out = await doExecuteTool(
@@ -233,12 +252,11 @@ describe('doExecuteTool 编排工具路由', () => {
       makeRoutingCtx(ac.signal),
       config,
       undefined,
-      undefined,
       'ss-pm',
       'sess-exec',
     );
-    // P1 runtime：工具结果即回复正文（挂起等待由执行体承担，回到同一回合）
-    expect(out).toContain('第 2 轮回复');
+    // 派发不等待（2026-11-26 §6.2）：工具结果即追问确认文案（回复不占用本回合）
+    expect(out).toContain('已发出追问：T-1');
     expect(executeFollowup).toHaveBeenCalledTimes(1);
     expect(vi.mocked(executeFollowup).mock.calls[0]!.slice(0, 5)).toEqual([
       'T-1',
@@ -293,13 +311,38 @@ describe('getOrchestrationToolDefs 工具面（设计 2026-11-24 §6.1）', () =
     expect(waitSchema.required).toEqual(['taskIds']);
   });
 
-  it('描述采用设计 §6.9 原文（followup 阻塞派发 / wait_chains 等待本周期链）', () => {
+  it('L19：wait_chains 的 taskIds 参数说明逐字（模型可见文本——三要点钉死）', () => {
+    // taskIds 的 description 是模型可见文本（inputSchema 进 LLM 工具定义）：
+    // 取值来源（被中断等待回填的 pendingChains / 叫起正文「仍在执行」清单）
+    // 与上限（最多 8 条）此前没有锁——文案漂移（如上限改动不同步教学、来源
+    // 描述失实）即静默进模型上下文。变异改 builtin-tools.ts 该 description
+    // → 本条红。
+    const byName = new Map(getOrchestrationToolDefs(subs).map((d) => [d.name, d]));
+    const waitSchema = byName.get('wait_chains')!.inputSchema as {
+      properties: Record<string, { description?: string }>;
+    };
+    expect(waitSchema.properties.taskIds?.description).toBe(
+      '要等待的任务链 taskId 列表（取自被中断等待回填的 pendingChains，或叫起正文里「仍在执行」列出的链，最多 8 条）',
+    );
+    // 修复环 1：文案里的上限绑到实现来源（WAIT_CHAINS_LIMIT）——上限常量
+    // 改动而文案不同步时，逐字锁照绿、本条红（「最多 8 条」漂成「最多 10 条」）
+    expect(waitSchema.properties.taskIds?.description).toContain(
+      `最多 ${WAIT_CHAINS_LIMIT} 条`,
+    );
+  });
+
+  it('描述采用不等待口径（followup 立即返回 / wait_chains 可选阻塞，无回合结束守卫）', () => {
     const text = getOrchestrationToolDefs(subs)
       .map((d) => d.description)
       .join('\n');
     expect(text).toContain('对已有链追问、下达裁决或返工要求');
-    expect(text).toContain('等待本周期仍在执行的链给出结果');
+    expect(text).toContain('发出后立即返回');
+    expect(text).toContain('回复到达后系统会自动通知你');
+    expect(text).toContain('可选。在本次回复里阻塞等待指定链的结果');
     expect(text).toContain('已出结果的链立即返回');
+    // 旧阻塞口径与已退役的守卫说法不再出现
+    expect(text).not.toContain('挂起');
+    expect(text).not.toContain('回合结束守卫');
     // 后台派发族已退役——描述不含任何 bg/gather 教学
     expect(text).not.toContain('dispatch_bg');
     expect(text).not.toContain('gather');
@@ -363,7 +406,7 @@ describe('runChatLoop 注入面', () => {
     delete process.env.AP_USER_DATA_DIR;
   });
 
-  it('leader 会话 → LLM 首轮可见 2 个编排工具（dispatch_followup + wait_chains）+ system prompt 含回合纪律', async () => {
+  it('leader 会话 → LLM 首轮可见 2 个编排工具（dispatch_followup + wait_chains）+ system prompt 含工作方式', async () => {
     mockProviderMultiRound([[{ type: 'text', content: 'ok' }, { type: 'done', finishReason: 'stop' }]]);
     await runChatLoop(leaderSessId, '查', makeMainConfig(), makeLoopContext());
 
@@ -378,9 +421,9 @@ describe('runChatLoop 注入面', () => {
     // 既有 dispatch:<slug> 同门注入不受影响
     expect(names).toContain('dispatch:researcher');
     expect(names).toContain('dispatch:writer');
-    // system prompt 教学段（staticSystem 含 dispatchHint）
+    // system prompt 教学段（staticSystem 含 dispatchHint——§6.10 不等待口径）
     const sys = chatStreamCalls()[0]!.messages[0]!.content;
-    expect(sys).toContain('回合纪律');
+    expect(sys).toContain('工作方式');
   });
 
   it('单成员会话（非 leader 域）→ 编排工具零注入', async () => {
@@ -420,7 +463,7 @@ describe('runChatLoop 注入面', () => {
     expect(names).not.toContain('dispatch_followup');
     expect(names).not.toContain('wait_chains');
     // 门一致性另一半：isLeader=false → dispatchHint 空串（system 无教学段）
-    expect(first.messages[0]!.content).not.toContain('回合纪律');
+    expect(first.messages[0]!.content).not.toContain('工作方式');
   });
 
   it('allowedTools 白名单同步——带白名单的 leader 可调编排工具（不被 permission 拒绝）', async () => {
@@ -442,5 +485,45 @@ describe('runChatLoop 注入面', () => {
     // 未同步白名单时 assertToolAllowed 会先抛「不在允许列表中」，执行体零调用
     expect(executeFollowup).toHaveBeenCalledTimes(1);
     expect(vi.mocked(executeFollowup).mock.calls[0]![0]).toBe('T-1');
+  });
+
+  it('dispatch: 派发分支确认文案（真实 doExecuteTool + executeDispatch）：name 优先、缺 name 回落 slug、任务号 = 派发事件 task_id', async () => {
+    // researcher 带 name『研究员』、writer 不带 name——同一配置锁两分支。
+    // 真实链路：doExecuteTool → executeDispatch → dispatchOnce →
+    // buildDispatchMessage（taskId 单点生成）→ 内部事件桥（process.send 拦截）
+    const cR = { id: 'cR', name: 'dispatch:researcher', arguments: { task: '调研' } };
+    const cW = { id: 'cW', name: 'dispatch:writer', arguments: { task: '撰稿' } };
+    const ackR = await doExecuteTool(
+      cR,
+      makeLoopContext(),
+      makeMainConfig(),
+      undefined,
+      undefined,
+      leaderSessId,
+    );
+    const ackW = await doExecuteTool(
+      cW,
+      makeLoopContext(),
+      makeMainConfig(),
+      undefined,
+      undefined,
+      leaderSessId,
+    );
+    // 从拦截的内部事件取真实派发的 task_id（与确认文案同源比对）
+    const dispatchEvents = sentChunks.filter(
+      (c) =>
+        (c as { type?: string }).type === 'momo-internal-event' &&
+        (c as { eventType?: string }).eventType === 'io.momo-studio.dispatch',
+    ) as Array<{ content?: { task_id?: string; dispatch_to?: string } }>;
+    const taskIdOf = (to: string): string | undefined =>
+      dispatchEvents.find((e) => e.content?.dispatch_to === to)?.content?.task_id;
+    const rId = taskIdOf('inst-researcher');
+    const wId = taskIdOf('inst-writer');
+    expect(rId).toBeDefined();
+    expect(wId).toBeDefined();
+    // name 优先：researcher 带 name『研究员』；返回值逐字等于 dispatchAckText
+    expect(ackR).toBe(dispatchAckText(rId!, '研究员'));
+    // 缺 name 回落 slug：writer 无 name 字段
+    expect(ackW).toBe(dispatchAckText(wId!, 'writer'));
   });
 });

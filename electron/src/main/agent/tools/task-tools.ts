@@ -68,7 +68,7 @@ import { listMembers, listAgentDefinitions } from '../agent-queries';
 import { listTeams } from '../team';
 import { listSessionsByWorkspace, listSessionMembers } from '../../storage/sessions/repo';
 import type { LLMToolDef } from '../llm-provider';
-import type { ToolContext, ToolModule } from './types';
+import type { HumanOptionItem, ToolContext, ToolModule } from './types';
 import { buildCatalog, type ToolCatalogEntry, type ToolMeta } from './catalog-entry';
 import { parseStringArg } from './shared/arg-parse';
 import { hasPendingUserTodos } from './todo-tools';
@@ -406,9 +406,9 @@ function selfNodeIdOrNull(): string | null {
 /**
  * requestHumanFromAgent：发起人工请求（spec §6 HITL，question / manual_action）。
  *
- * 任务绑定：无需（也不接受）任务 ID 入参——按会话解析活动任务
- * （execution_session_id = sessionId 且非终态，取最新一条）；会话无活动任务时
- * 落会话级请求（task_id NULL，仅会话徽标，T11 语义）。
+ * 任务绑定：显式 relatedTaskId 优先于自动解析——缺省按会话解析活动任务
+ * （execution_session_id = sessionId 且非终态，取最新一条）；会话无活动任务
+ * 且未显式绑链时落会话级请求（task_id NULL，仅会话徽标，T11 语义）。
  * runId 绑定策略（T11 review carry）：仅当活动任务的活动 run 属于本会话
  * （run.execution_session_id === sessionId）时绑定——绑了 run 的请求在 run 收尾
  * （fail/cancel）时被顶替，任务语义干净；run 不属本会话（旧链路未回填）时
@@ -419,10 +419,15 @@ function selfNodeIdOrNull(): string | null {
  * 自然收尾（turn 纪律由 turn-reconcile 催促）。
  *
  * P2 队长代问（spec 2026-11-22-dispatch-scheduling §5.3）：relatedTaskId 显式
- * 绑链优先于会话活动任务自动绑定（队长会话无活动任务，绑的是子 agent 的
- * dispatch 链任务）；contextNote 队长加注并入 payloadJson（与 manualAction
- * steps 键并列）。绑了显式 relatedTaskId 时 runId 恒不绑——该任务的活动 run
- * 属子 agent 执行会话，绑上会让队长的问题被子 agent 的 run 收尾顶替。
+ * 绑链优先于会话活动任务自动绑定（链任务的 execution_session_id 就是队长
+ * 会话——被问链正是该会话的活动任务，自动解析与本参数通常命中同一条）；
+ * contextNote 队长加注并入 payloadJson（与 manualAction
+ * steps 键并列）。runId 绑定按 AL-R36（设计 §6.10 修订注）口径：被问的链恰是
+ * 该会话最新活动任务时，绑该链的活动运行（仍要求该 run 属本会话——链的运行
+ * 收尾时问题卡一并了结，不留「为已停的链做决定」的悬空卡）；被问的链不是
+ * 该会话最新活动任务时不绑 run（显式 null），终态窗口判定见 answerHuman。
+ * （旧注释「绑了显式 relatedTaskId 时 runId 恒不绑」与实现相反，已按
+ * AL-R36 改正——行为不动，只改注释。）
  *
  * C2 Task 4 周期语境（spec §6 问题包）：会话存在未闭合周期时，问题卡自动
  * 带 payloadJson.cycleRef={cycleNo, anchorRowId}（锚点行 rowid——多问聚合
@@ -433,7 +438,8 @@ export function requestHumanFromAgent(input: {
   kind: 'question' | 'manual_action';
   title: string;
   prompt: string;
-  options?: Array<{ id: string; label: string; description?: string }>;
+  // 候选方案项形状单源 HumanOptionItem（D9 收敛——与 request_adjudication 载荷同形）
+  options?: HumanOptionItem[];
   steps?: Array<{ id: string; label: string }>;
   deadlineMinutes?: number;
   relatedTaskId?: string;
@@ -447,14 +453,33 @@ export function requestHumanFromAgent(input: {
     );
   // 显式 relatedTaskId 优先；幻觉 ID 防御——任务不存在即人话拒绝（否则 FK 违约
   // 或孤儿引用，用户卡片 chip 无从渲染）
-  if (input.relatedTaskId !== undefined && !getTask(input.relatedTaskId)) {
+  const related = input.relatedTaskId !== undefined ? getTask(input.relatedTaskId) : null;
+  if (input.relatedTaskId !== undefined && related === null) {
     throw new Error(`参数 "relatedTaskId" 指向的任务 ${input.relatedTaskId} 不存在`);
   }
-  const boundTaskId = input.relatedTaskId ?? activeTask?.id ?? null;
-  const activeRun = activeTask ? getActiveRun(activeTask.id) : null;
-  // 显式绑链（代问）时 runId 恒 null（见函数头注释）；自动绑定路径维持原判定
+  // 已提交待验收的链在落卡之前拒绝代问（AL-R34，终审修复波）：验收权在主
+  // agent（accept_task / reject_task），状态机不允许「已提交」进入「等用户」
+  // ——旧实现先落问题卡、再进等待态报错且不回滚，每次重试多一张孤儿卡。
+  // 只挡已提交的链，不扩大到在途链：「在途链代问 → 进等待人工 → 周期可收口」
+  // 是有锁的既有语义（cycle-closing-roundtrip / cycle-summary / B20）。
+  if (related !== null && related.origin === 'dispatch' && related.status === 'submitted') {
+    throw new Error(
+      `任务 ${related.id} 已提交待验收——验收权在你：通过用 accept_task，打回用 reject_task；确实需要用户先决定，向用户说明后结束，系统会把这些事项转给用户`,
+    );
+  }
+  // 自动绑定解析到 submitted 的 dispatch 链时视同无活动任务——落会话级请求
+  //（taskId null），不把已提交的链绑进人工请求（同 AL-R34：该链等验收，不等人）
+  const autoTask =
+    activeTask !== null && activeTask.origin === 'dispatch' && activeTask.status === 'submitted'
+      ? null
+      : activeTask;
+  const boundTaskId = input.relatedTaskId ?? autoTask?.id ?? null;
+  const activeRun = autoTask ? getActiveRun(autoTask.id) : null;
+  // runId 绑定按 AL-R36 口径（见函数头注释）：被问链 = 该会话最新活动任务时
+  // 绑其活动运行（仍要求 run 属本会话）；被问链是其它链时不绑（显式 null）。
+  // 自动绑定路径维持原判定
   const boundRunId =
-    input.relatedTaskId !== undefined && input.relatedTaskId !== activeTask?.id
+    input.relatedTaskId !== undefined && input.relatedTaskId !== autoTask?.id
       ? null
       : activeRun?.executionSessionId === input.sessionId
         ? activeRun.id
@@ -710,10 +735,8 @@ function parseStringArrayArgOptional(value: unknown, name: string): string[] | u
   return value as string[];
 }
 
-/** request_human 的 options（仅 question）：Array<{id,label,description?}>，异形人话抛错 */
-function parseOptionItemsArg(
-  value: unknown,
-): Array<{ id: string; label: string; description?: string }> | undefined {
+/** request_human 的 options（仅 question）：HumanOptionItem[]，异形人话抛错 */
+function parseOptionItemsArg(value: unknown): HumanOptionItem[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value)) throw new Error('参数 "options" 不是数组');
   return value.map((item, i) => {
@@ -1102,11 +1125,11 @@ export class TaskTools implements ToolModule {
       {
         name: 'accept_task',
         description:
-          '验收通过（队长/任务发起方专用）：对已提交待验收（submitted）的任务执行验收，run 与任务落终态 completed。dispatch 链的回执随阻塞派发的工具结果内联返回，凭结果内的任务 ID 即可调用（无需等通知；未内联消费的回执以系统行落库且不唤醒）——执行 agent 自己没有完成权限（submit_task 只提交不完成），也不得验收自己正在执行的任务；origin=user 的用户任务验收权在用户的验收卡；dispatch 链任务只有创建该链的队长（发起方）本人可验收——三者都会被机械拒绝。任务未提交或已在终态会被人话拒绝。',
+          '验收通过（队长/任务发起方专用）：对已提交待验收（submitted）的任务执行验收，run 与任务落终态 completed。回执提示该链已提交待验收时由队长调用，凭回执里的任务 ID 即可调用——执行 agent 自己没有完成权限（submit_task 只提交不完成），也不得验收自己正在执行的任务；origin=user 的用户任务验收权在用户的验收卡；dispatch 链任务只有创建该链的队长（发起方）本人可验收——三者都会被机械拒绝。任务未提交或已在终态会被人话拒绝。',
         inputSchema: {
           type: 'object',
           properties: {
-            taskId: { type: 'string', description: '任务 ID（dispatch 链 ID——随阻塞派发的工具结果内联返回）' },
+            taskId: { type: 'string', description: '任务 ID（回执里的任务链 ID）' },
           },
           required: ['taskId'],
         },
@@ -1118,7 +1141,7 @@ export class TaskTools implements ToolModule {
         inputSchema: {
           type: 'object',
           properties: {
-            taskId: { type: 'string', description: '任务 ID（dispatch 链 ID——随阻塞派发的工具结果内联返回）' },
+            taskId: { type: 'string', description: '任务 ID（回执里的任务链 ID）' },
             reason: {
               type: 'string',
               description: '打回理由（必填——写清哪里不合格、期望的修正方向）',

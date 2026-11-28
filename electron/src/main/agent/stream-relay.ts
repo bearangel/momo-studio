@@ -511,12 +511,18 @@ export function routeChunkToBuffer(chunk: StreamChunk): void {
         // turn-reconstructor 据此重建 [用户中途补充] user 消息或入 steers[]。
         // Task 6 审查修复：payload 携带原文 + context 元数据（无 context 时缺省，
         // 线协议零变化）——包装在重建消费点 renderTurnBody 渲染，不在落库侧定型。
+        // 回执注入（设计 2026-11-26 §6.8）：receipt 标记随 payload 落库——历史
+        // 重建的标签分流与同键去重输入（普通 steer 不带，payload 形状零变化）。
         const messageId = resolveMessageId(chunk.streamSessionId);
         if (!messageId) return;
         getEventBuffer().append({
           messageId,
           eventType: 'steer',
-          payload: { body: chunk.body, ...(chunk.context ? { context: chunk.context } : {}) },
+          payload: {
+            body: chunk.body,
+            ...(chunk.context ? { context: chunk.context } : {}),
+            ...(chunk.receipt ? { receipt: chunk.receipt } : {}),
+          },
         });
         return;
       }

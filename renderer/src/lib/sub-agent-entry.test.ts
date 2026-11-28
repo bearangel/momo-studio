@@ -15,11 +15,14 @@ import {
   entryElapsedMs,
   entryToolCount,
   entryVisualFor,
+  formatElapsed,
+  firstLine,
+  isChainExecuting,
   isChainInFlight,
   isEntryInFlight,
-  isRollStreamId,
   buildStreamTaskIdMap,
   collectRolledStreamIds,
+  receiptRowModel,
   type EntryState,
   type EntryVisual,
 } from './sub-agent-entry';
@@ -164,7 +167,7 @@ describe('entryVisualFor：§9.2 主路径表（8 格逐值——链实时状态
   });
 });
 
-describe('entryVisualFor：§9.2 回落表（7 格逐值——工具结果段状态）', () => {
+describe('entryVisualFor：§9.2 回落表（8 格逐值——工具结果段状态）', () => {
   const cases: Array<[AggregatedDispatch['status'], EntryVisual]> = [
     ['queued', { icon: 'clock', label: '排队', tone: 'neutral' }],
     ['executing', { icon: 'loader', label: '执行中', tone: 'warning' }],
@@ -174,6 +177,8 @@ describe('entryVisualFor：§9.2 回落表（7 格逐值——工具结果段状
     ['timeout', { icon: 'circle-x', label: '超时', tone: 'error' }],
     ['aborted', { icon: 'circle-slash', label: '已中断', tone: 'neutral' }],
     ['delegated', { icon: 'send', label: '已派出', tone: 'neutral' }],
+    // 派发不等待（设计 2026-11-26 §6.2）：派出确认是非终态——子 agent 仍在跑
+    ['dispatched', { icon: 'loader', label: '执行中', tone: 'warning' }],
   ];
 
   it.each(cases)('%s → %j', (status, visual) => {
@@ -258,16 +263,23 @@ describe('isEntryInFlight（P3-R7/P3-R11 单源：在途判定谓词）', () => 
     }
   });
 
-  it('fallback executing / queued → 在途；其余五值 → 不在途', () => {
+  it('fallback executing / queued / dispatched → 在途；其余四值 → 不在途', () => {
     expect(isEntryInFlight({ kind: 'fallback', status: 'executing' })).toBe(true);
     expect(isEntryInFlight({ kind: 'fallback', status: 'queued' })).toBe(true);
+    // 派发不等待（设计 2026-11-26 §6.2）：派出确认即子 agent 在途
+    expect(isEntryInFlight({ kind: 'fallback', status: 'dispatched' })).toBe(true);
     for (const status of ['completed', 'failed', 'timeout', 'aborted', 'delegated'] as const) {
       expect(isEntryInFlight({ kind: 'fallback', status })).toBe(false);
     }
   });
+
+  it('回落状态 dispatched 显示执行中并计入在途（形状锁）', () => {
+    expect(entryVisualFor({ kind: 'fallback', status: 'dispatched' })).toMatchObject({ label: '执行中' });
+    expect(isEntryInFlight({ kind: 'fallback', status: 'dispatched' })).toBe(true);
+  });
 });
 
-describe('isChainInFlight（Task 5 评审 Minor ②：链口径在途谓词，承接块与派发段计数共用）', () => {
+describe('isChainInFlight（Task 5 评审 Minor ②：链口径在途谓词，气泡 isDispatchInFlight 单源）', () => {
   it('任务行非终态 → 在途；任务行终态压过 live 陈旧态 → 不在途', () => {
     expect(isChainInFlight(makeTask({ id: 't1', status: 'in_progress' }), undefined)).toBe(true);
     expect(isChainInFlight(makeTask({ id: 't1', status: 'in_progress' }), makeLane({ taskId: 't1', phase: 'active' }))).toBe(true);
@@ -286,14 +298,39 @@ describe('isChainInFlight（Task 5 评审 Minor ②：链口径在途谓词，�
   });
 });
 
-describe('isRollStreamId（Task 5 评审 Minor ③：滚动后缀判定单源）', () => {
-  it('#roll<N> 后缀命中（含二次滚动）；普通 ssi / 形近后缀不命中', () => {
-    expect(isRollStreamId('pm-1#roll1')).toBe(true);
-    expect(isRollStreamId('pm-1#roll12')).toBe(true);
-    expect(isRollStreamId('pm-1#roll1#roll2')).toBe(true);
-    expect(isRollStreamId('pm-1')).toBe(false);
-    expect(isRollStreamId('plan#rollback')).toBe(false);
-    expect(isRollStreamId('a#roll')).toBe(false);
+describe('isChainExecuting（AL-R31 + R-8 补充裁定：回复组等待态单源——链「仍在执行」谓词）', () => {
+  // 表驱动逐格对照 deriveLanePhase 的相位枚举（LanePhase 六值全覆盖）：
+  // 在途 = 相位不属于 { terminal, waiting_leader, waiting_human, standby }。
+  // standby（任务 paused，用户暂停）不算——主进程在用户暂停时已结算该链并
+  // 立即投递（Task 6），不再等它（与主进程攒齐判定在 standby 一格上的差异
+  // 见 R-8 裁定）。
+  const sixPhases: Array<[LanePhase, boolean]> = [
+    ['active', true],
+    ['queued', true],
+    ['waiting_leader', false],
+    ['waiting_human', false],
+    ['standby', false],
+    ['terminal', false],
+  ];
+
+  it('任务行 in_progress + live 相位 → 六相位逐格', () => {
+    for (const [phase, expected] of sixPhases) {
+      expect(isChainExecuting(makeTask({ id: 't1', status: 'in_progress' }), makeLane({ taskId: 't1', phase }))).toBe(expected);
+    }
+  });
+
+  it('任务行缺 + live 相位 → 六相位逐格（live 单独在场不构成 chain 口径的任务行真值，但相位可判）', () => {
+    for (const [phase, expected] of sixPhases) {
+      expect(isChainExecuting(undefined, makeLane({ taskId: 't1', phase }))).toBe(expected);
+    }
+  });
+
+  it('任务行终态压过 live 陈旧执行态；双缺 → queued 兜底（非终态、非等人、非暂停）', () => {
+    expect(isChainExecuting(makeTask({ id: 't1', status: 'completed' }), undefined)).toBe(false);
+    expect(isChainExecuting(makeTask({ id: 't1', status: 'failed' }), undefined)).toBe(false);
+    expect(isChainExecuting(makeTask({ id: 't1', status: 'cancelled' }), undefined)).toBe(false);
+    expect(isChainExecuting(makeTask({ id: 't1', status: 'completed' }), makeLane({ taskId: 't1', phase: 'active' }))).toBe(false);
+    expect(isChainExecuting(undefined, undefined)).toBe(true);
   });
 });
 
@@ -417,5 +454,49 @@ describe('collectRolledStreamIds（气泡滚动判定：#roll<N> 后缀行 → �
 
   it('形近后缀不误判（#rollback 等非纯数字尾缀不入集）', () => {
     expect(collectRolledStreamIds([makeMsg({ id: 'm1', streamSessionId: 'plan#rollback' })]).size).toBe(0);
+  });
+
+  it('正则边界两格：多位数 #roll12 入集；不带数字的 a#roll 不入集', () => {
+    // 多位数：\d+ 须吃满两位数字（变异 \d 只吃一位时 ssi-1#roll12 不匹配 → 红）
+    expect(
+      collectRolledStreamIds([makeMsg({ id: 'm1', streamSessionId: 'ssi-1#roll12' })]).has('ssi-1'),
+    ).toBe(true);
+    // 不带数字：#roll 后必须有数字（变异 \d* 允许零位时 a#roll 误命中 → 红）
+    expect(collectRolledStreamIds([makeMsg({ id: 'm2', streamSessionId: 'a#roll' })]).size).toBe(0);
+  });
+});
+
+describe('receiptRowModel（设计 2026-11-26-autonomous-leader-continuous-reply §7.3：回执行四态定值表）', () => {
+  it('receiptRowModel 表', () => {
+    expect(receiptRowModel('completed', undefined, 0)).toMatchObject({ statusWord: '已返回', tone: 'success', icon: 'circle-check', summary: null, elapsedMs: null });
+    expect(receiptRowModel('failed', undefined, 0)).toMatchObject({ statusWord: '失败', tone: 'error', icon: 'circle-x' });
+    expect(receiptRowModel('cancelled', undefined, 0)).toMatchObject({ statusWord: '已中断', tone: 'neutral', icon: 'circle-slash' });
+    expect(receiptRowModel('needs_input', undefined, 0)).toMatchObject({ statusWord: '待你裁决', tone: 'warning', icon: 'hourglass' });
+  });
+
+  it('摘要取任务行标题的首行（多行压首行）；没有任务行 → summary 为 null', () => {
+    expect(receiptRowModel('completed', makeTask({ id: 't1', title: '修复回调\n第二行补充' }), 0).summary).toBe('修复回调');
+    expect(receiptRowModel('completed', makeTask({ id: 't1', title: '' }), 0).summary).toBeNull();
+  });
+
+  it('耗时口径同 entryElapsedMs：终态界点定格（两段式验收），非执行态不随 now 增长', () => {
+    const task = makeTask({ id: 't1', startedAt: 1_000, submittedAt: 1_000 + 125_000 });
+    expect(receiptRowModel('completed', task, 999_999)).toMatchObject({ elapsedMs: 125_000 });
+    // 终态且三界点全缺 → null（P3-R10 同纪律：缺数据不显示）
+    expect(receiptRowModel('completed', makeTask({ id: 't1', startedAt: 1_000, status: 'completed' }), 999_999).elapsedMs).toBeNull();
+  });
+});
+
+describe('formatElapsed / firstLine（从 SubAgentEntry 上移的呈现 helpers——条目与回执行共用）', () => {
+  it('formatElapsed：「X分 Y秒」，秒补零（预览 A/B 组定值）', () => {
+    expect(formatElapsed(125_000)).toBe('2分 05秒');
+    expect(formatElapsed(0)).toBe('0分 00秒');
+    expect(formatElapsed(754_000)).toBe('12分 34秒');
+  });
+
+  it('firstLine：取首个非空行；仅空白 → null（与条目摘要同纪律）', () => {
+    expect(firstLine('修复回调\n第二行')).toBe('修复回调');
+    expect(firstLine('  \n 修复回调 \n')).toBe('修复回调');
+    expect(firstLine('  \n\t\n ')).toBeNull();
   });
 });

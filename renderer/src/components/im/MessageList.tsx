@@ -7,13 +7,16 @@
 // v2.0 A 子系统：不再在列表底部追加 activeRoomStreams（旧 v1.4 逻辑）。
 // 每条 message 是否流式由 MessageBubble 内部按 message.id 查 stream.store 判断——
 // streaming 时 MessageBubble 渲染 AgentStreamBubble，否则渲染静态消息。
+// Task 11（2026-11-26-autonomous-leader-continuous-reply §7.1）：顶层行经
+// groupTimelineRows 分成「回复组」与「独立行」——组内行由 AgentReplyGroup 直接
+// 渲染（外框 + 段落 + 组级状态行，不经 MessageBubble）；独立行保持原形态。
 import { useEffect, useMemo, useRef } from 'react';
 import { ChevronRight, MessageSquare } from 'lucide-react';
 import { useSessionStore } from '../../stores/session.store';
 import { useStreamStore } from '../../stores/stream.store';
 import { useTaskStore } from '../../stores/task.store';
 import { useRunPanelStore } from '../../stores/run-panel.store';
-import { useBotNameMap } from '../../lib/useBotNames';
+import { useBotNameMap, useAgentNameByInstance } from '../../lib/useBotNames';
 import { MessageBubble } from './MessageBubble';
 import { TaskChip } from './TaskChip';
 import { EmptyState } from '../ui/EmptyState';
@@ -27,6 +30,11 @@ import {
   parseCycleAnchorBody,
   parseCycleSummaryBody,
 } from '../../lib/cycle-rows';
+import { groupTimelineRows, type TimelineItem } from '../../lib/reply-group';
+import { isReceiptRow } from '../../lib/receipt-meta';
+import { collectRolledStreamIds } from '../../lib/sub-agent-entry';
+import { AgentReplyGroup, buildDispatchSegmentByTaskId, resolveReceiptAgentName } from './AgentReplyGroup';
+import { ReceiptRow } from './ReceiptRow';
 import { isTurnAnchor } from '../../lib/sender';
 import { PendingDispatchBubble } from './PendingDispatchBubble';
 import type { ImMessage, TaskRow } from '../../ipc/types';
@@ -100,11 +108,14 @@ export function MessageList() {
   /**
    * 顶层时间线行构造（单次线性扫描）。链行剔除口径 = isTopLevelMessage 单源
    * （终审 C2 消除双口径）：链命中且按顶层口径非顶层的行不进对话流——
-   *   - 剔除（呈现进运行面板）：过程行（【dispatch 回执自动送达】前缀）、子
-   *     agent 流行（parentStreamSessionId）、dispatch/task_reply/分段行。
-   *   - 保持顶层：里程碑行（isLaneMilestoneRow，渲染时带链入口 chip）与
-   *     其余系统行——配额续跑 / 裁决超时提醒 / 用户兜底行（spec §5.5 明文
-   *     顶层，黑名单降级会埋掉用户可见性）
+   *   - 剔除（呈现进运行面板）：**没有结构化标记的旧回执行**（【dispatch 回执
+   *     自动送达】前缀且无 receipt 标记——维持旧口径 §7.8）、子 agent 流行
+   *     （parentStreamSessionId）、dispatch/task_reply/分段行。带合法标记的
+   *     回执行按 isReceiptRow 顶层进对话流（Task 11 回复组，locate-message
+   *     §7.8 口径），不在剔除之列。
+   *   - 保持顶层：里程碑行（isLaneMilestoneRow，渲染时带链入口 chip；交接行
+   *     handoff 标记 AL-R23 沿用此路径）与其余系统行——配额续跑 / 裁决超时
+   *     提醒 / 用户兜底行（spec §5.5 明文顶层，黑名单降级会埋掉用户可见性）
    *   - 周期行（C3，spec §8.2/§8.4；UX rev2 ①方案 B 收敛后）：对话流零周期行
    *     ——锚点行只维护 open 周期游标后跳过，汇总行（含锚点缺失的孤儿汇总
    *     行）一律跳过，不再合并成卡也不独立占位（周期呈现全在右侧运行面板；
@@ -145,6 +156,38 @@ export function MessageList() {
     }
     return out;
   }, [messages, dispatchTaskById]);
+
+  // ── Task 11 回复组（spec 2026-11-26-autonomous-leader-continuous-reply §7.1）──
+  // 顶层行 → 条目（回复组与独立行，纯函数单源）：agent 行归入当前组（同一
+  // agent）、带标记回执行归入当前组、其他行打断分组。组由 AgentReplyGroup 渲染
+  // 外框；独立行保持今天的形态（里程碑行带链入口 chip）。
+  const items = useMemo<TimelineItem[]>(
+    () => groupTimelineRows(rows.map((row) => row.message)),
+    [rows],
+  );
+  // row 条目的附加标记查回表（cycleDelivered 只在 owner 行——组条目不含 owner 行）
+  const rowById = useMemo(() => new Map(rows.map((row) => [row.message.id, row])), [rows]);
+  // 已滚动基础 ssi 集（continuedBelow 的「末行已断开」判定数据源）
+  const rolledStreamIds = useMemo(() => collectRolledStreamIds(messages ?? []), [messages]);
+  // 回执行名解析（独立回执行 AL-R29；组内回执行名在组组件内解析）
+  const agentNameByInstance = useAgentNameByInstance();
+  const segmentByTaskId = useMemo(
+    () => buildDispatchSegmentByTaskId(messages ?? []),
+    [messages],
+  );
+  /**
+   * continuedBelow（§7.4 断开衔接）：组的末行是滚动承接基行（其 ssi 在已滚动集）
+   * 且下一条目是用户消息——用户插话把它的回应断开，回应在新组（下方）。
+   */
+  const continuedBelowOf = (index: number, item: TimelineItem): boolean => {
+    if (item.kind !== 'group') return false;
+    const next = items[index + 1];
+    if (next === undefined || next.kind !== 'row' || next.message.sender !== currentUserId) {
+      return false;
+    }
+    const last = item.messages[item.messages.length - 1];
+    return last !== undefined && last.streamSessionId !== null && rolledStreamIds.has(last.streamSessionId);
+  };
 
   const handleScroll = () => {
     const el = scrollRef.current;
@@ -261,18 +304,45 @@ export function MessageList() {
         <div className="text-center text-xs text-tertiary py-2">— 已到顶部 —</div>
       )}
       {/* 消息锚点归一（G2 spec §4.2）：全部顶层可见行由包装 div 提供 `msg-<id>` 锚点
-          （owner 静态气泡此前无锚点）；闪烁 keyframes 常驻挂载，供定位视觉共用 */}
+          （owner 静态气泡此前无锚点）；闪烁 keyframes 常驻挂载，供定位视觉共用。
+          Task 11：组条目整组一个外框，组内每行的锚点由 AgentReplyGroup 逐行提供 */}
       <MessageFlashStyle />
-      {rows.map((row) => {
-        const message = row.message;
+      {items.map((item, index) => {
+        if (item.kind === 'group') {
+          return (
+            <AgentReplyGroup
+              key={`grp-${item.messages[0]!.id}`}
+              sender={item.sender}
+              senderName={botNameByUserId.get(item.sender)}
+              messages={item.messages}
+              continuedBelow={continuedBelowOf(index, item)}
+            />
+          );
+        }
+        const message = item.message;
         const milestoneTask =
           message.taskId !== null && isLaneMilestoneRow(message)
             ? dispatchTaskById.get(message.taskId)
             : undefined;
+        // 独立回执行（AL-R29）：不在任何组里的回执行用回执行组件作为单独的行
+        // 渲染——不套外框、不单独成组（今天的通用系统卡只认旧标题，其余状态
+        // 的回执行会降级成一段摘要）
+        if (isReceiptRow(message)) {
+          return (
+            <div key={message.id} id={`msg-${message.id}`} className="px-4 py-1">
+              <ReceiptRow
+                message={message}
+                name={resolveReceiptAgentName(message, segmentByTaskId, agentNameByInstance, dispatchTaskById)}
+                cycleNo={message.taskId !== null ? (chainCycleNoByTask.get(message.taskId) ?? null) : null}
+              />
+            </div>
+          );
+        }
         return (
           <div key={message.id} id={`msg-${message.id}`}>
             {/* 里程碑行链入口（P3 spec §6.2）：chip 点击「在面板查看」——focusChain
-                定位面板链卡片（链不在任何锚点下 → 未分组兜底组，cycleNo=null） */}
+                定位面板链卡片（链不在任何锚点下 → 未分组兜底组，cycleNo=null）。
+                交接行（handoff 标记，AL-R23）沿用此路径——打断外框并带链入口（§7.5） */}
             {milestoneTask !== undefined && (
               <div
                 className="mb-0.5 flex items-center justify-center gap-1"
@@ -289,7 +359,7 @@ export function MessageList() {
               message={message}
               isSelf={message.sender === currentUserId}
               senderName={botNameByUserId.get(message.sender)}
-              cycleDelivered={row.cycleDelivered}
+              cycleDelivered={rowById.get(message.id)?.cycleDelivered}
             />
           </div>
         );

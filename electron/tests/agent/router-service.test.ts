@@ -301,7 +301,7 @@ describe('RouterService', () => {
       expect(called.streamSessionId.length).toBeGreaterThan(0);
     });
 
-    it('task_reply → 通知正在执行的 PM task（IPC 推送）', async () => {
+    it('task_reply → 不再转发 notifyTaskReply（AL-R15：回执只经投递队列，同一条回执不双通道）', async () => {
       const mockRunner = {
         executeTask: vi.fn(),
         notifyTaskReply: vi.fn(),
@@ -320,9 +320,9 @@ describe('RouterService', () => {
         'inst-pm',
       );
 
-      expect(mockRunner.notifyTaskReply).toHaveBeenCalledWith(
-        expect.objectContaining({ taskId: 'task-123' }),
-      );
+      // 转发通道退役（2026-11-26 Step 5）：子进程靠回执注入解除 wait_chains
+      // 等待，转发 + 注入会双份呈现——回执只经 deliverReceipt 投递
+      expect(mockRunner.notifyTaskReply).not.toHaveBeenCalled();
     });
 
     it('dispatch 未传 directTargetAssignmentId 时 dispatch_to（assignmentId）直接定位 runner', async () => {
@@ -369,7 +369,7 @@ describe('RouterService', () => {
       expect(mockRunner.executeTask).not.toHaveBeenCalled();
     });
 
-    it('task_reply 带 reply_to（assignmentId）时精确路由到目标 PM（不广播）', async () => {
+    it('task_reply 带 reply_to 也不再经 notifyTaskReply 路由（转发通道整体退役）', async () => {
       const pmRunner = { executeTask: vi.fn(), notifyTaskReply: vi.fn() };
       const otherRunner = { executeTask: vi.fn(), notifyTaskReply: vi.fn() };
       const runners = new Map<string, AgentRunner>([
@@ -389,11 +389,11 @@ describe('RouterService', () => {
         '!room:home',
       );
 
-      expect(pmRunner.notifyTaskReply).toHaveBeenCalledTimes(1);
+      expect(pmRunner.notifyTaskReply).not.toHaveBeenCalled();
       expect(otherRunner.notifyTaskReply).not.toHaveBeenCalled();
     });
 
-    it('task_reply 无 reply_to 且无 assignmentId 时广播（向后兼容）', async () => {
+    it('task_reply 无 reply_to 时也不广播 notifyTaskReply（广播兜底随转发通道退役）', async () => {
       const r1 = { executeTask: vi.fn(), notifyTaskReply: vi.fn() };
       const r2 = { executeTask: vi.fn(), notifyTaskReply: vi.fn() };
       const runners = new Map<string, AgentRunner>([
@@ -412,8 +412,8 @@ describe('RouterService', () => {
         null,
       );
 
-      expect(r1.notifyTaskReply).toHaveBeenCalledTimes(1);
-      expect(r2.notifyTaskReply).toHaveBeenCalledTimes(1);
+      expect(r1.notifyTaskReply).not.toHaveBeenCalled();
+      expect(r2.notifyTaskReply).not.toHaveBeenCalled();
     });
   });
 

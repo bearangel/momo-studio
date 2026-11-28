@@ -137,15 +137,46 @@ export interface TaskConfig {
    * 与 runtime-config.ts 的 TaskConfig.cycleCtx 同型。
    */
   cycleCtx?: CycleTurnContext;
+  /**
+   * 叫起回合标记（设计 2026-11-26-autonomous-leader-continuous-reply §6.7）：
+   * 'wake' = 回执投递叫起的回合（主进程投递队列填充）。executeTask 条件展开
+   * 透传到子进程 task-config 载荷（设置时带、缺省不带——wire 零变化）；
+   * 子进程侧消费语义见 runtime-config.ts 的 TaskConfig.turnKind 注释。
+   * 接线锁：tests/agent/cycle-turn-start.test.ts「IPC 透传」turnKind 两用例
+   * ——摘掉 executeTask 的条件展开该锁必红（字段静默丢失不报错）。
+   * 与 runtime-config.ts 的 TaskConfig.turnKind 同型。
+   */
+  turnKind?: 'wake';
 }
 
-/** notifyTaskReply 的入参——camelCase（由 RouterService 从 task_reply event 转换而来） */
+/** notifyTaskReply 的入参——camelCase（旧直推时代由 RouterService 从 task_reply
+ *  event 转换而来；该转换与调用已随直推通道退役，接口仅为保留方法的形状存在） */
 export interface TaskReplyNotification {
   taskId: string;
   status: string;
   body: string;
   progressPct?: number;
   toolCallsUsed?: number;
+}
+
+/** 回合收尾原因（onIdle 第四参——Task 7 据此区分正常收工与强制收尾） */
+export type FinishReason = 'stop' | 'budget_exhausted' | 'interrupted' | 'error';
+
+/**
+ * steer 第 6 参选项（设计 2026-11-26-autonomous-leader-continuous-reply §6.8）：
+ * 回执注入的载荷与强制滚动标记。receipt 形状与子进程侧
+ * parseSteerReceiptPayload 的校验契约一致（缺字段整条回执会被拒收重投）。
+ */
+export interface SteerOptions {
+  /** 回执标记（§6.8 落库形状 {taskId, round, status} + toolCallsUsed——子进程追扣预算用） */
+  receipt?: {
+    taskId: string;
+    round: number;
+    status: import('./receipt-meta').ReceiptStatus;
+    toolCallsUsed: number;
+  };
+  /** 强制滚动（D12 / INV-6）：无新文本也先换行——回执行落在两行之间 */
+  forceRoll?: true;
 }
 
 /** AgentRunner 构造选项 */
@@ -174,17 +205,26 @@ export interface AgentRunnerOpts {
   /**
    * v2.9 事件驱动 dispatch（spec 2026-09-24）：活跃 task 归零回调——PM 一轮
    * 结束（ephemeral end / task-end 收尾 / 兜底计时器强制收尾 / 子进程退出
-   * 均含）时触发。RouterService 据此做 PM 空闲快照（在途 dispatch 链置
-   * awaitWake）并落行未消费的已就绪回执（persistUndeliveredReceipts——不唤醒
-   * 新回合）。fire-and-forget：回调抛错只记
+   * 均含）时触发。RouterService.onPmIdle 据此驱动空闲边沿（未确认注入重投 /
+   * 周期闭合判定 / 收尾提醒——原「PM 空闲快照 + persistUndeliveredReceipts
+   * 落行」机器已随统一回执投递队列退役）。fire-and-forget：回调抛错只记
    * 日志，绝不影响收尾链路。
    * B4(i)：forcedExit 标记回合是被强制截断（预算/中断/错误/崩溃）——Router
    * 据此对已翻转未投递的链补投。
    * A8（spec §6.2）：roundStartedAt = 本回合 executeTask 入口时刻——Router
    * 据此把 forcedExit 补投收紧到「本回合窗口内 settle 的链」（ack 丢失兜底
    * 不放大为陈年链重复轰炸）。
+   * autonomous-leader（2026-11-26）：finishReason = 本回合收尾原因（见
+   * FinishReason）——Task 7 周期闭合判定据此区分正常收工与强制收尾。
    */
-  onIdle?: (assignmentId: string, forcedExit: boolean, roundStartedAt: number) => void;
+  onIdle?: (
+    assignmentId: string,
+    forcedExit: boolean,
+    roundStartedAt: number,
+    /** 结束回合的 executionSessionId（AL-R22：空闲边沿按会话生效——必填，逼出全部触发点） */
+    executionSessionId: string,
+    finishReason?: FinishReason,
+  ) => void;
 }
 
 /** 活跃 task 记录——keyed by streamSessionId */
@@ -202,7 +242,7 @@ interface ActiveTask {
   /** 注册到 child 的 message handler，destroy/end 时用于 off 反注册 */
   messageHandler: (msg: unknown) => void;
   /** 最近一次 end chunk 的完成状态（task-end 终态映射依据；未见 end 时 undefined） */
-  lastFinish?: { finishReason: 'stop' | 'budget_exhausted' | 'interrupted' | 'error'; error?: string };
+  lastFinish?: { finishReason: FinishReason; error?: string };
   /** C3 安全兜底计时器（end 之后武装，task-end / exit / destroy 时清除） */
   safetyTimer?: NodeJS.Timeout;
 }
@@ -334,22 +374,33 @@ export class AgentRunner {
   get assignmentId(): string { return this.opts.agentAssignmentId; }
   get agentUserId(): string { return this.opts.agentUserId; }
   get workspaceId(): string { return this.opts.workspaceId; }
-  /** v2.9：是否有活跃 task（RouterService 落行循环据此让路——busy = 回合进行中，落行推迟至 idle 边沿） */
+  /** v2.9：是否有活跃 task（回合进行中）。原「RouterService 落行循环据此让路——
+   * 落行推迟至 idle 边沿」的落行循环已随投递队列退役；主进程判忙走
+   * hasActiveForSession（isLeaderBusy 端口） */
   get busy(): boolean { return this.activeTasks.size > 0; }
 
   /**
    * v2.9：活跃归零时触发 onIdle 回调（ephemeral end / task-end 收尾 / 子进程
    * 退出路径在删除活跃表项后调用）。电平触发：调用时刻 activeTasks 为空即触发
    * （R1 复审修正——实现并非边沿锁存，连续两次空调用会两次触发；各调用方
-   * 的触发时机互斥于回合生命周期，消费端 markPmIdle/persistUndeliveredReceipts 幂等）。
+   * 的触发时机互斥于回合生命周期，消费端幂等）。
    * B4(i)：forcedExit = 本轮收尾非正常 stop（预算耗尽/中断/错误/崩溃/未见
    * end chunk 的兜底）——正常收尾 false。
+   * autonomous-leader（2026-11-26）：finishReason 透传给 onIdle 第四参
+   * （Task 7 周期闭合判定「正常收尾才闭合」的数据源）。
+   * AL-R22（修复环 1）：executionSessionId 透传给 onIdle 第五参——空闲边沿
+   * 按会话生效（forcedExit / finishReason 来自刚结束的回合，只对该回合的
+   * 会话有意义，不再波及主 agent 名下其它会话）。
    */
-  private maybeFireIdle(forcedExit: boolean): void {
+  private maybeFireIdle(
+    forcedExit: boolean,
+    finishReason: FinishReason | undefined,
+    executionSessionId: string,
+  ): void {
     if (this.activeTasks.size > 0) return;
     if (!this.opts.onIdle) return;
     try {
-      this.opts.onIdle(this.opts.agentAssignmentId, forcedExit, this.lastRoundStartedAt);
+      this.opts.onIdle(this.opts.agentAssignmentId, forcedExit, this.lastRoundStartedAt, executionSessionId, finishReason);
     } catch (err) {
       logger.warn('onIdle 回调抛错（不影响收尾链路）', {
         assignmentId: this.opts.agentAssignmentId,
@@ -458,6 +509,8 @@ export class AgentRunner {
           // B4(i)：end chunk 的 finishReason 非 stop（预算/中断/错误）= 强制截断
           this.maybeFireIdle(
             active?.lastFinish ? active.lastFinish.finishReason !== 'stop' : true,
+            active?.lastFinish?.finishReason,
+            task.executionSessionId,
           );
         } else if (active) {
           // task-driven：不 kill（C3）——end 之后子进程还要发 task_reply / task-end；
@@ -537,6 +590,10 @@ export class AgentRunner {
       // 同型：旧 TaskConfig 无该字段 → 载荷不带（子进程消费侧 no-op）。接线锁：
       // tests/agent/cycle-turn-start.test.ts「IPC 透传」两用例——摘掉即红。
       ...(task.cycleCtx ? { cycleCtx: task.cycleCtx } : {}),
+      // 叫起回合标记（设计 2026-11-26 §6.7）：同型条件展开——载荷逐字段展开的
+      // 形态下不显式透传该字段永远到不了子进程（叫起回合会退化成普通回合）。
+      // 接线锁：tests/agent/cycle-turn-start.test.ts「IPC 透传」turnKind 两用例。
+      ...(task.turnKind ? { turnKind: task.turnKind } : {}),
     });
 
     return { streamSessionId: task.streamSessionId };
@@ -739,6 +796,8 @@ export class AgentRunner {
     // B4(i)：未见 end chunk 的兜底收尾（safetyTimer/exit 路径）视为强制截断
     this.maybeFireIdle(
       active.lastFinish ? active.lastFinish.finishReason !== 'stop' : true,
+      active.lastFinish?.finishReason,
+      active.executionSessionId,
     );
     // v2.2 记忆 P2（spec §6.4 触发点）：任务正常收尾（非 error/abort/预算耗尽）→
     // fire-and-forget 触发记忆提取。gate 口径与 transitionTaskTerminal 的
@@ -968,9 +1027,11 @@ export class AgentRunner {
     // R1（复审 2026-09-24）：cleanedAny 标记本次退出是否确实中止了活跃任务——
     // 仅此情形才在收尾后触发 forced 空闲边沿（崩溃/中断语义）。
     let cleanedAny = false;
+    const exitedSessionIds = new Set<string>();
     for (const active of [...this.activeTasks.values()]) {
       if (active.runtime.child !== child) continue;
       cleanedAny = true;
+      exitedSessionIds.add(active.executionSessionId);
       active.runtime.child.off('message', active.messageHandler);
       if (active.safetyTimer) {
         clearTimeout(active.safetyTimer);
@@ -1017,7 +1078,11 @@ export class AgentRunner {
     // （cleanedAny = 崩溃/中断）才触发；关机期（shuttingDown）不触发——
     // 避免应用退出时经补投拉起新 PM 回合。
     if (cleanedAny && !shuttingDown && this.activeTasks.size === 0) {
-      this.maybeFireIdle(true);
+      // AL-R22：逐会话触发（崩溃可能同时中止多个会话的回合——每个会话各得
+      // 一个带自己 executionSessionId 的强制收尾边沿）
+      for (const sessionId of exitedSessionIds) {
+        this.maybeFireIdle(true, undefined, sessionId);
+      }
     }
   }
 
@@ -1144,8 +1209,9 @@ export class AgentRunner {
     streamSessionId: string,
     body: string,
     context?: ExpandedContext,
-    injectKind?: 'adjudication' | 'user_note',
+    injectKind?: 'adjudication' | 'user_note' | 'receipt',
     cycleEnded?: 'user' | 'timeout',
+    opts?: SteerOptions,
   ): boolean {
     const active = this.activeTasks.get(streamSessionId);
     if (!active) return false;
@@ -1157,6 +1223,8 @@ export class AgentRunner {
         ...(context ? { context } : {}),
         ...(injectKind ? { injectKind } : {}),
         ...(cycleEnded ? { cycleEnded } : {}),
+        ...(opts?.receipt ? { receipt: opts.receipt } : {}),
+        ...(opts?.forceRoll === true ? { forceRoll: true } : {}),
       });
       return true;
     } catch {
@@ -1212,9 +1280,11 @@ export class AgentRunner {
   }
 
   /**
-   * 通知正在执行任务的 runtime 收到了 task_reply（来自子 agent 的回执），
-   * 通过 IPC 推给本 runner 的全部活跃子进程，由 runtime-entry 的 pendingReplies
-   * 等待逻辑按 task_id 精确匹配消费。
+   * 【生产不可达——保留方法】通知正在执行任务的 runtime 收到了 task_reply（来自
+   * 子 agent 的回执）：通过 IPC 推给本 runner 的全部活跃子进程，由 runtime-entry
+   * 的 pendingReplies 等待逻辑按 task_id 精确匹配消费。旧直推通道已退役
+   * （AL-R15）：生产回执由主进程投递队列统一送达（RouterService：忙注入 /
+   * 闲叫起 + 回合启动重放），本方法生产零调用点，仅在 mock / 测试里作为形状保留。
    *
    * 不在 runner 侧按 reply.taskId 过滤：dispatch 的 task_id 由 PM 子进程内的
    * executeDispatch 生成（buildDispatchMessage randomUUID），runner 无法感知；
@@ -1245,8 +1315,8 @@ export class AgentRunner {
    * runtime-entry 消费入会话周期表并 disarm 该会话已注册 dispatch 等待的
    * stage 计时器（等待持续到 settle / 周期事件）。照 notifyTaskReply 形态：
    * 转发给全部活跃子进程，子进程按 sessionId 精确匹配，不命中仅忽略。
-   * C2 Task 3：可选 taskIds（链集快照）——回合结束守卫的本地门控与查询
-   * 载荷依据（追加链时全量快照幂等替换）。
+   * C2 Task 3：可选 taskIds（链集快照）——wait_chains 准入判定的链集口径
+   * （回合结束守卫已退役，追加链时全量快照幂等替换）。
    */
   notifyCycleContext(sessionId: string, cycleNo: number, taskIds?: string[]): void {
     for (const active of this.activeTasks.values()) {
@@ -1268,27 +1338,6 @@ export class AgentRunner {
   notifyCycleClosed(sessionId: string, cycleNo: number): void {
     for (const active of this.activeTasks.values()) {
       this.safeSend(active.runtime.child, { type: 'cycle-closed', sessionId, cycleNo }, 'cycle-closed');
-    }
-  }
-
-  /**
-   * 回合结束守卫响应（C2 Task 3，spec §6）：守卫查询的同步应答——
-   * {type:'cycle-guard-response', sessionId, cycleNo, decision, instruction?}。
-   * 照 notifyCycleContext 形态（5 行同构）：转发给全部活跃子进程，子进程按
-   * (sessionId, cycleNo) 精确匹配守卫等待者，不命中仅忽略。
-   */
-  notifyCycleGuardResponse(
-    sessionId: string,
-    cycleNo: number,
-    decision: 'allow' | 'intercept' | 'escalated',
-    instruction?: string,
-  ): void {
-    for (const active of this.activeTasks.values()) {
-      this.safeSend(
-        active.runtime.child,
-        { type: 'cycle-guard-response', sessionId, cycleNo, decision, ...(instruction !== undefined ? { instruction } : {}) },
-        'cycle-guard-response',
-      );
     }
   }
 

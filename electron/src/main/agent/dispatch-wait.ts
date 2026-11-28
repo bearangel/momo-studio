@@ -3,17 +3,19 @@
 // PM 侧 dispatch 等待机器（Task 13 自 runtime-entry.ts 迁出）。
 //
 // executeDispatch：构建 dispatch 消息经内部事件桥发出（child IPC → 主进程
-// RouterService.routeDispatch → sub-agent executeTask），并注册 pendingReplies
-// 等待对应 task_id 的 task_reply；回执经反向链路回来——
-//   sub runTaskChatLoop → sendTaskReplyEvent → RouterService.routeTaskReply
-//   → AgentRunner.notifyTaskReply → child.send({type:'task-reply'})
-//   → runtime-entry taskMessageListener → handleTaskReplyIpc → handleTaskReply
-//   → resolve/reject pending promise。
+// RouterService.routeDispatch → sub-agent executeTask）。派发不等待（见下方
+// 「派发不等待」段）后不再注册 pendingReplies 等待；子 agent 结果也不再经
+// 反向 task_reply 链路回 PM——AL-R15 起旧「主进程直推 task-reply
+// （notifyTaskReply）」通道退役（生产零调用点），回执由主进程投递队列统一
+// 承担（落行 + 忙注入 / 闲叫起），运行时经回执注入 drain（runtime-entry）
+// 消费并清本地在途。handleTaskReply / handleTaskReplyIpc 保留（等待面语义
+// 与测试仍用），但其生产触发已随直推通道退役。
 //
-// 渐进式超时：3 分钟 → 6 分钟两阶段；收到 in_progress 回执重置当前阶段。
-// 周期语境（C1 Task 2，spec §5.1）：会话经主进程 cycle-context 通知入周期后，
-// 同步 dispatch 等待不武装 stage 超时（持续到 settle / 周期事件）；非周期
-// 语境（无锚点会话）渐进超时原样。
+// 渐进式超时：3 分钟 → 6 分钟两阶段；收到 in_progress 回执重置当前阶段——
+// 仅 waitForTaskReply（wait_chains 的阻塞等待原语）注册的等待仍武装。
+// 周期语境（C1 Task 2，spec §5.1；C20 改准主语）：会话经主进程 cycle-context
+// 通知入周期后，waitForTaskReply 的周期语境等待不武装 stage 超时（持续到
+// settle / 周期事件）；非周期语境（无锚点会话）渐进超时原样。
 //
 // P4 清场（2026-11-25，spec §14 切片 4）：后台派发执行体族（dispatch_bg /
 // dispatch_gather / dispatch_status / dispatch_cancel 及其 bg 句柄表、gather
@@ -35,17 +37,23 @@
 // 本文件不再有 bg 分支（P4 清场已删执行体族）；
 // completed 条目在返回值 notes 追加一行验收指引。
 //
-// P1 runtime（2026-11-24 单回合响应 §6.6）：executeFollowup 阻塞化——追问
-// 先注册 waitForTaskReply 等待、后发送派发事件（与 executeDispatch 相同的
-// 防竞态纪律），挂起到回复返回；回复经 replyToToolResult 作为工具结果回到
-// 同一回合。v2.9 的 inFlightFollowups 独立在途集退役——在途判定改由
-// pendingReplies 的存在性承载。
+// P1 runtime（2026-11-24 单回合响应 §6.6）：executeFollowup 曾阻塞化——追问
+// 先注册 waitForTaskReply 等待、后发送派发事件，挂起到回复返回。
+//
+// 派发不等待（2026-11-26 自主主 agent 设计 §6.2）：executeDispatch /
+// executeFollowup 派出即返回——不再注册 pendingReplies 等待，工具结果是一句
+// 确认文案（dispatchAckText / followupAckText），子 agent 的结果由系统随后
+// 自动送回主 agent（回执投递为后续任务）。同链「无在途轮」校验改由
+// **本地在途链集**（localInFlightChains）承载：派出 / 追问发出时标记，
+// 终态回执经注入由 drain 清（runtime-entry 回执消费；AL-R15 起主进程不再
+// 直推 task-reply——handleTaskReply 的清除点生产路径不可达，回合启动重放
+// cacheReplayReceipts 同样逐条清）。
+// waitForTaskReply 保留：wait_chains 的阻塞等待原语仍基于它。
 
 import {
   buildDispatchMessage,
   buildAbortDispatchMessage,
   parseTaskReply,
-  type CycleGuardResponseDecision,
 } from './dispatch';
 import type { CycleReplayReceipt } from './dispatch';
 import type { DispatchContent } from './dispatch';
@@ -53,8 +61,6 @@ import {
   sendDispatchEvent,
   sendAbortDispatchEvent,
   sendTaskReplyAckEvent,
-  sendCycleGuardQueryEvent,
-  hasChildIpcChannel,
 } from './internal-event';
 import type { RuntimeConfig } from './runtime-config';
 import type { SubAgentRef } from './builtin-tools';
@@ -102,7 +108,7 @@ interface PendingReply {
    */
   cycleCtx?: { cycleNo: number };
   /**
-   * 等待所属的 PM 流 id（C1 Task 3，spec §5.3）：executeDispatch 注册时的
+   * 等待所属的 PM 流 id（C1 Task 3，spec §5.3）：waitForTaskReply 注册时的
    * pmStreamSessionId——cycle-inject 到达时按它定位「该流上的等待批」做
    * race resolve（只中断本流，他流等待不受扰）。缺省（旧调用形态）不可注入。
    */
@@ -123,7 +129,8 @@ interface PendingReply {
   ackAgentUserId: string;
 }
 
-/** pending dispatch 回执：task_id → 等待中的 Promise（主 agent 发出 dispatch 后注册） */
+/** pending dispatch 回执：task_id → 等待中的 Promise（wait_chains 经
+ * waitForTaskReply 注册——派发不等待后 executeDispatch / executeFollowup 不再注册） */
 const pendingReplies = new Map<string, PendingReply>();
 
 /**
@@ -132,6 +139,84 @@ const pendingReplies = new Map<string, PendingReply>();
  */
 export function __pendingWaitCountForTest(): number {
   return pendingReplies.size;
+}
+
+// === 本地在途链集（派发不等待——设计 2026-11-26 §6.2） ===
+
+/**
+ * 本地在途链集：派出 / 追问发出即标记，终态回执经注入由 drain 清（runtime-entry
+ * 回执消费）；回合启动重放 cacheReplayReceipts 同样逐条清除（AL-R13：队长空闲
+ * 期落定的回执没有直推通道送进 handleTaskReply 清除点，重放是它唯一的清除机会）。
+ * 与 pendingReplies 的语义区别：它不代表「有等待者挂起」（派发不再注册等待），
+ * 只代表「本进程侧已知该链有一轮在途」——executeFollowup 校验 b（同链无在途轮）
+ * 据此拒绝并发轮次，常驻运行时进程内跨回合持续有效。生命周期与 pendingReplies
+ * 一致（runtime 子进程退出即失效）。
+ */
+const localInFlightChains = new Set<string>();
+
+/**
+ * 在途标记的会话归属（taskId → 派出/追问发出时的执行会话）：会话停止路径
+ * （stopAll，设计 D14）不落回执、不投递——运行时侧的两个常规清除点（回执
+ * 注入 drain / 回合启动重放）都碰不到被停的链，标记会存活到常驻运行时回收。
+ * 本表让「回合启动」按会话整批清除成为可能：会话没有未闭合周期时不可能有
+ * 合法在途链（applyCycleCtxFromTaskConfig 消费），据此清除后同一进程对被停
+ * 链的追问即可放行（主进程注册表仍是重复轮的权威）。生命周期与
+ * localInFlightChains 一致（runtime 子进程退出即失效）。
+ */
+const localInFlightSession = new Map<string, string>();
+
+/** 派出 / 追问发出时标记该链本地在途（executeDispatch / executeFollowup 消费）；sessionId 记归属会话 */
+export function markLocalInFlight(taskId: string, sessionId?: string): void {
+  localInFlightChains.add(taskId);
+  if (sessionId !== undefined) localInFlightSession.set(taskId, sessionId);
+}
+
+/**
+ * 本地在途标记清除。生产消费点：回执注入 drain（runtime-entry）与回合启动
+ * 重放（cacheReplayReceipts）——回执被读进上下文 / 随新回合重放即视为本轮
+ * 已落定（AL-R13）。handleTaskReply 的清除调用仍在（AL-R10 语义保留），但其
+ * 生产触发（task-reply IPC——notifyTaskReply 直推）已退役，生产路径只有
+ * drain / 重放两处。
+ */
+export function clearLocalInFlight(taskId: string): void {
+  localInFlightChains.delete(taskId);
+  localInFlightSession.delete(taskId);
+}
+
+/**
+ * 清除某会话的全部本地在途标记（终审 N1 修复波）：会话停止（D14 不落回执、
+ * 不投递）后，被停链的标记没有任何常规清除点可达——常驻运行时回收前
+ * dispatch_followup 一律被「上一轮仍在进行中」拒绝。生产消费点：
+ * applyCycleCtxFromTaskConfig（runtime-entry）——无 cycleCtx 的顶层回合
+ * （taskId=null）启动时该会话没有未闭合周期，不可能有合法在途链，整会话
+ * 清除即放行被停链的追问；子任务派发回合（taskId 非空）与带 cycleCtx 的
+ * 回合（周期未闭合——在途链可能真的在跑）不受此判定。
+ */
+export function clearLocalInFlightOfSession(sessionId: string): void {
+  for (const [taskId, sess] of localInFlightSession) {
+    if (sess === sessionId) {
+      localInFlightChains.delete(taskId);
+      localInFlightSession.delete(taskId);
+    }
+  }
+}
+
+/** 测试用：读取当前本地在途链 id 列表 */
+export function __localInFlightForTest(): string[] {
+  return [...localInFlightChains];
+}
+
+/**
+ * 派出确认文案（设计 2026-11-26 §6.2 原文——派发不等待后工具结果的固定形状）。
+ * subName 优先 agent_definitions.name（chip 显示名同源），缺省回退 slug。
+ */
+export function dispatchAckText(taskId: string, subName: string): string {
+  return `已派出：${taskId}（${subName}）。结果回来后系统会自动通知你，你不必在这里等。该子 agent 提交后需要你验收（accept_task / reject_task）。`;
+}
+
+/** 追问确认文案（设计 2026-11-26 §6.2 原文） */
+export function followupAckText(taskId: string): string {
+  return `已发出追问：${taskId}。回复到达后系统会自动通知你。`;
 }
 
 // === C2 Task 1：wait_chains 恢复等待的支持状态（C1 终审 Important-1） ===
@@ -144,8 +229,10 @@ interface InterruptedChainRecord {
 
 /**
  * 被注入中断的链册（本 PM 流派发、等待曾被 resolveCycleInject 打断）：
- * **只保留作迟到终态回执入缓存的身份来源**（handleTaskReply 无等待者路径
- * 据此取与原 dispatch 注册同源的 ack 身份）。P1 Task 7（设计 §6.5）起不再
+ * 唯一读点在 handleTaskReply 的迟到分支（据此取与原 dispatch 注册同源的
+ * ack 身份）——该函数生产触发已随 task-reply 直推退役（见文件头），本册
+ * 在生产**只写不读**（写入仅 resolveCycleInject；保留为等待面语义与测试）。
+ * P1 Task 7（设计 §6.5）起不再
  * 是 wait_chains 的准入条件——准入改按周期链集判定，本册链与否与能否等待
  * 无关。生命周期与 pendingReplies 一致（runtime 子进程退出即失效；跨轮在途
  * 由主进程 DispatchRegistry 兜底）。
@@ -162,11 +249,11 @@ export type ReplyStatus =
   'completed' | 'failed' | 'needs_input' | 'cancelled' | 'injected' | 'cycle_ended';
 
 /**
- * 派发等待的返回值（设计 2026-11-24 §6.2）：终态回执与控制标记一律 resolve，
- * 成功 / 失败的映射由 replyToToolResult 在工具层完成。taskId 恒为 pendingReplies
- * 的键（handleTaskReply 取 reply.task_id；resolveCycleInject / resolveCycleEnded
- * 逐链取各自的键）——replyToToolResult 据此把验收附注内插成真实链 ID，否则队长
- * 拿到的是无法执行的 accept_task(taskId)。
+ * 派发等待的返回值（设计 2026-11-24 §6.2）：终态回执与控制标记一律 resolve。
+ * 派发不等待后 executeDispatch / executeFollowup 不再产生该值——唯一生产面是
+ * waitForTaskReply（wait_chains 的阻塞等待原语）与其缓存收割路径。
+ * taskId 恒为 pendingReplies 的键（handleTaskReply 取 reply.task_id；
+ * resolveCycleInject / resolveCycleEnded 逐链取各自的键）。
  */
 export interface DispatchReply {
   taskId: string;
@@ -214,6 +301,29 @@ export function clearCachedReceipt(taskId: string): void {
 }
 
 /**
+ * 已读回执入缓存（autonomous-leader Task 5 C9，runtime-entry drain 消费回执
+ * 注入后调用）：ack 身份留空串——已读确认（sendReceiptReadEvent）在 drain 时
+ * 已发出，再次 ack 会让主进程重复标记（幂等但无意义），且此处没有可证明的
+ * 注册身份来源（与 cacheReplayReceipts 同语义）。写入动机：链未验收前仍在
+ * 周期链集内，同回合再次 wait_chains 的准入若只查缓存 / 周期链集 / 在册，会
+ * 在册命中并注册一个没有任何生产者的等待（主进程不会重投已确认的回执）——
+ * 写缓存后命中即返。同 taskId 重写即覆盖（以最新回执为准）。
+ */
+export function cacheReadReceipt(
+  taskId: string,
+  receipt: { status: ChainReceiptStatus; body: string; toolCallsUsed: number },
+): void {
+  chainReceipts.set(taskId, {
+    status: receipt.status,
+    body: receipt.body,
+    toolCallsUsed: receipt.toolCallsUsed,
+    ackSessionId: '',
+    ackAgentUserId: '',
+  });
+  enforceWaitReceiptsCap();
+}
+
+/**
  * P1 Task 8（设计 2026-11-24 §6.7）：回合启动回执重放——把主进程
  * buildCycleTurnContext 构造的已有链回执灌入缓存（新队长回合的
  * wait_chains 命中即返，已出结果的链绝不空等）。生产调用链：
@@ -224,6 +334,13 @@ export function clearCachedReceipt(taskId: string): void {
  * 由该处按入缓存身份发（空串身份沿既有周期链集回执的消费确认语义）。
  * 逐条写入走 enforceWaitReceiptsCap（与 cacheChainReceipt 同一不变量）；
  * 同 taskId 重写即覆盖（以最新回执为准）。
+ *
+ * 本地在途清除（AL-R13）：对**每一条**重放的回执调用 clearLocalInFlight——
+ * 队长空闲期落定的终态回执只经投递队列送达（忙时注入正在跑的回合 / 空闲叫起
+ * 新回合），运行时侧的清除机会只有 drain（当回合注入消费）与重放（本函数）；
+ * 而队长的运行时是常驻的、本地在途集跨回合存活；重放
+ * 即视为该链本轮已落定，不清则「空闲 → 链完成 → 叫起 → 追问」这条最常见
+ * 的流程里，追问会被永久拒绝「上一轮仍在进行中」。
  */
 export function cacheReplayReceipts(receipts: CycleReplayReceipt[]): void {
   for (const r of receipts) {
@@ -234,6 +351,7 @@ export function cacheReplayReceipts(receipts: CycleReplayReceipt[]): void {
       ackSessionId: '',
       ackAgentUserId: '',
     });
+    clearLocalInFlight(r.taskId);
     enforceWaitReceiptsCap();
   }
 }
@@ -282,9 +400,9 @@ interface CycleSessionEntry {
 
 /**
  * 周期语境会话表：主进程锚点通知（routeDispatch 落锚点后经 cycle-context IPC
- * 下发）维护。后续该会话的 executeDispatch 注册即携带 cycleCtx（stage 超时
+ * 下发）维护。该会话的 waitForTaskReply 注册即携带 cycleCtx（stage 超时
  * 不武装）；C2 Task 3 起链集快照随通知携带（锚点建立=[新链] / 追加=全量
- * 快照幂等替换），回合结束守卫的本地门控与查询载荷据此（主进程以锚点为
+ * 快照幂等替换），wait_chains 的准入判定据此（主进程以锚点为
  * 权威，快照用于双源对账）。进程级生命周期与 pendingReplies 一致（runtime
  * 子进程退出即失效，周期闭合清理由 endCycle 交付）。
  */
@@ -294,8 +412,8 @@ const cycleSessions = new Map<string, CycleSessionEntry>();
  * 应用周期语境（cycle-context IPC 消费）：
  *  1) 记录会话 → {cycleNo, taskIds}（幂等——重复通知同值 no-op；taskIds
  *     缺席时保留既有快照，兼容 C1 两参通知形态）
- *  2) 该会话已注册且尚未携带 cycleCtx 的 pending 立即 disarm——首批判的注册
- *     先于主进程锚点落库（注册→发送→routeDispatch 落锚点→通知回程的时序），
+ *  2) 该会话在册等待（waitForTaskReply 注册）尚未携带 cycleCtx 的立即
+ *     disarm——注册先于主进程锚点落库（注册→通知回程的时序），
  *     通知到达时扫描补挂，覆盖同批并行成员
  */
 export function applyCycleContext(sessionId: string, cycleNo: number, taskIds?: string[]): void {
@@ -320,9 +438,9 @@ export function sessionCycleCtx(sessionId: string | undefined): { cycleNo: numbe
 }
 
 /**
- * 守卫门控面（C2 Task 3）：会话周期语境 + 链集快照。runChatLoop 回合末守卫
- * 的本地门控（链集非空才查询——空集 = 通知丢失的降级态，守卫 fail-open
- * 不触发）与查询载荷（task_ids 字段）。
+ * 周期链集快照（cycleGuardScope，wait_chains 准入消费）：会话周期语境 + 链集
+ * 快照。历史注记（Task 7）：回合结束守卫退役后本函数不再服务守卫门控与查询
+ * 载荷，仅保留 wait_chains 的准入判定（集内链才可注册等待）。
  */
 export function cycleGuardScope(sessionId: string): { cycleNo: number; taskIds: string[] } | undefined {
   const entry = cycleSessions.get(sessionId);
@@ -370,7 +488,7 @@ export function handleCycleContextIpc(msg: unknown): void {
  * C1 Task 3 起一并清空 pendingReplies（注入解析的等待账本——残留跨用例会污染
  * 后续注入快照；清前逐条 clearTimeout，防 fake/real 切换后孤儿计时器触发 reject）。
  * C2 Task 1 起一并清空 wait_chains 支持状态（中断链册 + 缓存回执表）；
- * C2 Task 3 起一并清空守卫等待者（同批 clearTimeout） */
+ * 守卫等待者已随回合结束守卫退役（Task 7）一并移除 */
 export function __resetCycleStateForTest(): void {
   cycleSessions.clear();
   for (const pending of pendingReplies.values()) {
@@ -380,8 +498,8 @@ export function __resetCycleStateForTest(): void {
   pendingReplies.clear();
   interruptedChains.clear();
   chainReceipts.clear();
-  for (const waiter of guardWaiters.values()) clearTimeout(waiter.timer);
-  guardWaiters.clear();
+  localInFlightChains.clear();
+  localInFlightSession.clear();
 }
 
 // === C1 Task 3：cycle-inject 注入解析（spec §5.3，裁定 1「注入=可中断等待」） ===
@@ -398,13 +516,14 @@ export interface InjectedChainSnapshot {
  * agent 循环下一轮 drain pendingSteers 后由队长自然决策（可再派发继续等待）。
  * 不造「挂起体内嵌 LLM 调用」的特殊机器——复用自然循环。
  *
- * 匹配键 = PendingReply.pmStream（executeDispatch 注册时的 PM 当前流 id）：
+ * 匹配键 = PendingReply.pmStream（waitForTaskReply 注册时的 PM 当前流 id）：
  * 只中断本流的等待批，他流 / 无主等待不受扰；已 settle 的链天然不在
  * pendingReplies——pendingChains 只含被中断的等待中链。
  *
  * 注入不消费回执、不发 ack——主进程链态（registry / 账本）不受影响；settle
- * 后到的回执走 handleTaskReply 迟到 warn 路径，由主进程注册表兜底收割
- * （B4(ii) 链复用补投 + PM idle 落行投递，既有机器）。
+ * 后到的回执由主进程统一回执投递队列送达（落行 + 忙注入 / 闲叫起 + 未确认
+ * 空闲重投，设计 §6.4）——不经本进程等待面；handleTaskReply 的无等待者分支
+ * （子进程侧缓存入册 / 迟到留痕）生产触发已随直推退役、不可达（见文件头）。
  *
  * @param note 注入摘要（runtime-entry 按 injectKind + steer 内容构造）
  * @returns 被中断的链快照（空数组 = 本流无挂起等待——退化为纯 pendingSteers 排队）
@@ -424,9 +543,11 @@ export function resolveCycleInject(
   }));
   const body = JSON.stringify({ status: 'injected', pendingChains, note });
   for (const { taskId, pending } of hit) {
-    // C2 Task 1：被中断链入册（ack 身份快照取自原注册 entry）——决策轮期间
-    // settle 的迟到终态回执据此进 chainReceipts 缓存（handleTaskReply 迟到
-    // 路径），wait_chains 恢复等待时立即返回；同一链再次被中断则重写同键。
+    // C2 Task 1：被中断链入册（ack 身份快照取自原注册 entry）——迟到终态回执
+    // 若经 handleTaskReply 的迟到分支消费会据此以同源身份入 chainReceipts 缓存
+    // （该分支生产不可达——触发已随直推退役，见文件头；本入册本身在生产仍
+    // 发生、只写不读），wait_chains 恢复等待时命中缓存立即返回；同一链再次
+    // 被中断则重写同键。
     interruptedChains.set(taskId, {
       ackSessionId: pending.ackSessionId,
       ackAgentUserId: pending.ackAgentUserId,
@@ -434,7 +555,9 @@ export function resolveCycleInject(
     pending.abortCleanup?.();
     clearTimeout(pending.timer);
     pendingReplies.delete(taskId);
-    // 控制标记不是回执：不进回执缓存、不发 ack（ack 由终态回执到达时的 handleTaskReply 发）
+    // 控制标记不是回执：不进回执缓存、不发 ack（ack 由终态回执的消费方发——
+    // wait_chains 收割缓存回执时；handleTaskReply 的内联消费触发已随
+    // task-reply 直推退役）
     pending.resolve({ taskId, status: 'injected', body, toolCallsUsed: 0 });
   }
   return pendingChains;
@@ -475,8 +598,8 @@ export function resolveCycleEnded(streamSessionId: string, reason: 'user' | 'tim
 
 /**
  * 周期语境闭合（cycle-closed IPC 消费）：从周期会话表移除该会话——后续
- * executeDispatch 解析 sessionCycleCtx 为 undefined，恢复既有渐进式 stage
- * 超时语义（T2 评审 Important 门禁项：endCycle 必须清子进程 cycleSessions）。
+ * executeWaitChains 解析 sessionCycleCtx / 链集快照为空集，一切链按集外
+ * note 拒绝（无周期链集可注册等待）。
  * 仅当记录的 cycleNo 一致时清除——迟到的旧周期闭合不清掉新周期语境。
  */
 export function applyCycleClosed(sessionId: string, cycleNo: number): void {
@@ -502,113 +625,6 @@ export function handleCycleClosedIpc(msg: unknown): void {
     return;
   }
   applyCycleClosed(m.sessionId, m.cycleNo);
-}
-
-// === C2 Task 3：回合结束守卫——子进程同步等待面（waitForTaskReply 同款范式） ===
-
-/** 守卫裁决结果：decision 三值 + intercept 附续跑指令（立即进回合上下文，不排队） */
-export interface CycleGuardDecision {
-  decision: CycleGuardResponseDecision;
-  instruction?: string;
-  /** 非 query 通道得出的放行（发送通道缺失 / 响应超时 / 陈旧周期响应）——日志可辨 */
-  degraded?: boolean;
-}
-
-/** 守卫响应超时（主进程不可达 / 判定故障）：fail-open 放行——守卫是收尾增强，不楔死回合 */
-export const GUARD_QUERY_TIMEOUT_MS = 5_000;
-
-interface GuardWaiter {
-  cycleNo: number;
-  resolve: (decision: CycleGuardDecision) => void;
-  timer: NodeJS.Timeout;
-}
-
-/** 守卫等待者：sessionId 单飞（一会话至多一个进行中回合终局查询） */
-const guardWaiters = new Map<string, GuardWaiter>();
-
-/**
- * 发送守卫查询并同步等待裁决（runChatLoop 回合末 / runTaskChatLoop 错误路径
- * 消费）。协议：cycle-guard-query 内部事件（载荷 = 周期语境快照）→ 主进程
- * routeCycleGuardQuery 判定 → AgentRunner.notifyCycleGuardResponse → 本模块
- * handleCycleGuardResponseIpc resolve。等待纪律：
- *   - 通道缺失（宿主进程非 runtime 子进程）→ 立即 allow 降级（零行为变化）
- *   - 5s 超时 → allow 降级（主进程故障不楔死回合——fail-open）
- *   - 响应 cycleNo 与查询错位（周期已翻新的迟到响应）→ 丢弃不消费，等待者
- *     继续等本周期响应（handleCycleGuardResponseIpc 加固②）
- */
-export function waitForCycleGuardDecision(
-  sessionId: string,
-  scope: { cycleNo: number; taskIds: string[] },
-  config: RuntimeConfig,
-): Promise<CycleGuardDecision> {
-  if (!hasChildIpcChannel()) {
-    return Promise.resolve({ decision: 'allow', degraded: true });
-  }
-  const prev = guardWaiters.get(sessionId);
-  if (prev) {
-    // 上一查询未收口（理论竞态）：清掉旧等待按 allow 降级，本查询接管
-    clearTimeout(prev.timer);
-    guardWaiters.delete(sessionId);
-    prev.resolve({ decision: 'allow', degraded: true });
-  }
-  return new Promise<CycleGuardDecision>((resolve) => {
-    const timer = setTimeout(() => {
-      const w = guardWaiters.get(sessionId);
-      if (w) guardWaiters.delete(sessionId);
-      resolve({ decision: 'allow', degraded: true });
-    }, GUARD_QUERY_TIMEOUT_MS);
-    timer.unref?.();
-    guardWaiters.set(sessionId, { cycleNo: scope.cycleNo, resolve, timer });
-    sendCycleGuardQueryEvent(sessionId, config.agentUserId, {
-      session_id: sessionId,
-      cycle_no: scope.cycleNo,
-      task_ids: scope.taskIds,
-    });
-  });
-}
-
-/**
- * 消费主进程下发的 cycle-guard-response IPC 消息（AgentRunner.
- * notifyCycleGuardResponse → child.send）：形状校验后 resolve 匹配的守卫
- * 等待者（sessionId 命中 + cycleNo 一致）。非法载荷静默忽略（等待者由超时
- * 兜底）。周期号错位（周期翻新后的迟到响应）→ **丢弃且不 resolve 当前
- * 等待者**（T3 评审加固②）：当前等待者仍在等自己周期的裁决，误 resolve
- * 会让新周期的守卫被旧响应短路——丢弃后由本周期响应或 5s 超时收口。
- */
-export function handleCycleGuardResponseIpc(msg: unknown): void {
-  if (typeof msg !== 'object' || msg === null) return;
-  const m = msg as {
-    type?: string;
-    sessionId?: unknown;
-    cycleNo?: unknown;
-    decision?: unknown;
-    instruction?: unknown;
-  };
-  if (m.type !== 'cycle-guard-response') return;
-  if (
-    typeof m.sessionId !== 'string' ||
-    typeof m.cycleNo !== 'number' ||
-    !Number.isFinite(m.cycleNo) ||
-    (m.decision !== 'allow' && m.decision !== 'intercept' && m.decision !== 'escalated')
-  ) {
-    return;
-  }
-  const waiter = guardWaiters.get(m.sessionId);
-  if (!waiter) return;
-  if (waiter.cycleNo !== m.cycleNo) {
-    trace('守卫响应周期号错位，丢弃迟到响应（不 resolve 当前等待者）', {
-      sessionId: m.sessionId,
-      waiterCycleNo: waiter.cycleNo,
-      responseCycleNo: m.cycleNo,
-    });
-    return;
-  }
-  guardWaiters.delete(m.sessionId);
-  clearTimeout(waiter.timer);
-  waiter.resolve({
-    decision: m.decision,
-    ...(typeof m.instruction === 'string' ? { instruction: m.instruction } : {}),
-  });
 }
 
 /**
@@ -672,16 +688,18 @@ interface DispatchOnceOpts {
   /** 泳道/看板短标题（P3 §6.2）——dispatch 工具 title? 实参，随 content 透传 */
   title?: string;
   /**
-   * 消息构建后、发送前的同步回调：注册等待态（pendingReplies）——维持
-   * 「先注册后发送」防竞态纪律，子 agent 极快回执时 reply 不因注册迟到而丢失。
+   * 消息构建后、发送前的同步回调：派发不等待后在此标记本地在途链
+   * （markLocalInFlight）——不再注册 pendingReplies 等待态（等待面退役，
+   * 设计 2026-11-26 §6.2；终态回执由主进程投递队列统一送达、经注入由
+   * drain 消费，不存在「注册迟到且回执」竞态）。
    */
   onBuilt?: (taskId: string, sub: SubAgentRef) => void;
 }
 
 /**
  * 派发内部共用（T4 抽出）：定位子 agent → 会话边界校验 → 构建 dispatch 消息 →
- * （onBuilt 注册等待态）→ 经内部事件桥发出。返回 taskId（buildDispatchMessage
- * 单点生成的链 ID）。
+ * （onBuilt 回调——派发不等待后在此标记本地在途链）→ 经内部事件桥发出。返回
+ * taskId（buildDispatchMessage 单点生成的链 ID）。
  */
 function dispatchOnce(
   subSlug: string,
@@ -720,20 +738,21 @@ function dispatchOnce(
 }
 
 /**
- * 注册 pendingReplies 等待 task_reply（executeDispatch / executeFollowup 共用
- * 等待封装，v2.8.0 T6 抽出——两执行体的渐进式超时与 abort 清理语义完全一致）。
+ * 注册 pendingReplies 等待 task_reply（wait_chains 的阻塞等待原语——派发不等待
+ * 后 executeDispatch / executeFollowup 不再注册等待，本函数保留给 wait_chains
+ * 恢复等待与其缓存收割路径）。
  *
- * 防竞态纪律：本函数必须同步调用于 dispatch 事件发送**之前**（Promise executor
- * 同步执行，pendingReplies.set 先于 sendDispatchEvent 返回）——子 agent 极快
- * 回执时 reply 不因注册迟到而丢失。
+ * 防竞态纪律：本函数必须同步调用于依赖该等待的动作之前（Promise executor
+ * 同步执行，pendingReplies.set 即刻生效）——极快回执不因注册迟到而丢失。
  *
  * abort 语义（v1.5.1 起）：signal 触发即清理 entry + reject(AbortError)，不等
- * 渐进式超时；settle 路径（reply 到达 / 超时）经 abortCleanup 移除监听器，
- * 防 reply 后再 abort 重复发 abort_dispatch（minor-10）。
+ * 渐进式超时；settle 路径（resolve：终态回执〔该触发的生产通道已退役，现生产
+ * resolve 只剩注入中断 / 周期中止两种控制标记〕/ reject：超时）经 abortCleanup
+ * 移除监听器，防 reply 后再 abort 重复发 abort_dispatch（minor-10）。
  *
  * 返回值与 reject 面（设计 2026-11-24 §6.2）：终态回执与控制标记一律 resolve 为
  * DispatchReply（带真实状态）；reject 只剩超时与 abort 两种——它们都不是回执。
- * 导出：测试需以指定 taskId 注册等待（executeDispatch 的 taskId 由
+ * 导出：wait_chains 与测试需以指定 taskId 注册等待（派发的 taskId 由
  * buildDispatchMessage 单点生成，调用方指定不了）。
  */
 export function waitForTaskReply(
@@ -783,7 +802,9 @@ export function waitForTaskReply(
         reject(err);
       };
       const cleanup = (): void => signal.removeEventListener('abort', onAbort);
-      // settle 路径（reply 到达 / 超时 reject）需调 cleanup 移除监听器——否则
+      // settle 路径（resolve / reject 均含——resolve 现生产只剩注入中断 / 周期
+      // 中止两种控制标记，「回执到达」触发已随 task-reply 直推退役；reject 为
+      // 超时）需调 cleanup 移除监听器——否则
       // 后续 abort 会再次触发 onAbort（即便 entry 已删，仍会发 abort_dispatch
       // 给本不存在的子 agent / 污染 send 计数）
       const entry = pendingReplies.get(taskId);
@@ -797,10 +818,14 @@ export function waitForTaskReply(
 /**
  * 主 agent 执行 dispatch：<slug> 工具——经内部事件桥发送 dispatch 消息
  * （child IPC → internal-event-bridge → RouterService.routeDispatch），
- * 然后等待对应 task_id 的 task_reply（渐进式超时）。
- *
- * 防竞态：必须先注册 pending 再发送消息。若先发送后注册，子 agent 极快回执时
- * task_reply 会在 pending.set 之前到达，handleTaskReply 找不到 pending 导致回执丢失。
+ * **派出即返回**（设计 2026-11-26 §6.2）：不再等待 task_reply，onBuilt 里
+ * 改为标记本地在途链（markLocalInFlight）并记下任务号，函数返回
+ * { taskId, subName }——工具结果由调用方（doExecuteTool 派发分支）映射为
+ * dispatchAckText 确认文案；子 agent 的结果由系统随后自动送回主 agent
+ * （回执投递为后续任务）。此前「先注册 pending 再发送」的防竞态纪律随
+ * 等待面退役——送达兜底由主进程投递队列承担（落行 + 忙注入 / 闲叫起 +
+ * 未确认空闲重投，见文件头）；handleTaskReply 的缓存 / 迟到兜底分支生产
+ * 不可达，不构成送达保证。
  */
 export async function executeDispatch(
   subSlug: string,
@@ -822,43 +847,41 @@ export async function executeDispatch(
    */
   executionSessionId?: string,
   /**
-   * v1.5.1：PM chat loop 的 abortSignal。被 abort 时立即 reject（清理 pendingReplies），
-   * 否则 PM 会阻塞到渐进式超时（3+6=9 分钟）才退出，期间停止按钮无效。
+   * 保留位置（后续任务接线用）：派发不等待后当前无等待可中断——回执投递
+   * 任务接线时按需消费，参数形状不变以保持调用方兼容。
    */
-  signal?: AbortSignal,
+  _signal?: AbortSignal,
   /** 泳道/看板短标题（P3 §6.2）——dispatch 工具 title? 实参透传 */
   title?: string,
   /**
-   * 周期语境（C1 Task 2，spec §5.1）：携带时等待不武装渐进式 stage 超时——
-   * 由 doExecuteTool 按 sessionCycleCtx(executionSessionId) 解析透传
-   * （cycleNo 经主进程 cycle-context IPC 通知入子进程会话表）。
+   * 保留位置（后续任务接线用）：周期语境曾用于等待不武装 stage 超时——
+   * 派发不等待后等待面退役，参数形状不变以保持调用方兼容。
    */
-  cycleCtx?: { cycleNo: number },
-): Promise<DispatchReply> {
+  _cycleCtx?: { cycleNo: number },
+): Promise<{ taskId: string; subName: string }> {
   // dispatchOnce 恒调 onBuilt（本调用必给）——onBuilt 同步执行于发送前，
-  // resultPromise 在 return 前必已赋值
-  let resultPromise!: Promise<DispatchReply>;
+  // taskId / subName 在 return 前必已赋值
+  let taskId = '';
+  let subName = '';
   dispatchOnce(subSlug, task, config, {
     subStreamSessionId,
     pmStreamSessionId,
     executionSessionId,
     traceLabel: '→ dispatch',
     ...(title !== undefined ? { title } : {}),
-    onBuilt: (taskId) => {
-      resultPromise = waitForTaskReply(
-        taskId,
-        subSlug,
-        config,
-        executionSessionId,
-        subStreamSessionId,
-        signal,
-        cycleCtx,
-        pmStreamSessionId,
-      );
+    onBuilt: (builtTaskId, sub) => {
+      taskId = builtTaskId;
+      subName = sub.name ?? sub.slug;
+      // 派发不等待：本地在途标记承载「同链无在途轮」校验（executeFollowup
+      // 校验 b）——终态回执经注入由 drain 清（runtime-entry 回执消费；AL-R15
+      // 起主进程不再直推 task-reply，handleTaskReply 清除点在生产路径已不可达）。
+      // 会话归属随标记入册（终审 N1）：会话停止路径不落回执，无归属则
+      // 回合启动无法按会话整批清除被停链的标记
+      markLocalInFlight(builtTaskId, executionSessionId);
     },
   });
 
-  return resultPromise;
+  return { taskId, subName };
 }
 
 // === v2.8.0 T6：followup 执行体（dispatch_followup，spec §3） ===
@@ -883,26 +906,26 @@ function targetUnresolvableMsg(taskId: string): string {
 /**
  * 主 agent 执行 dispatch_followup——对已 dispatch 的链追问（replay 续接）。
  *
- * P1 runtime（2026-11-24 单回合响应 §6.6）：**阻塞化**——校验通过后先注册
- * waitForTaskReply 等待、再发送派发事件（与 executeDispatch 相同的防竞态
- * 纪律），然后挂起到回复返回；回复经 replyToToolResult 映射为工具结果回到
- * 同一回合（completed → 正文 + 验收附注；failed / needs_input / cancelled →
- * 抛错）。周期语境随会话表解析（周期内等待不武装渐进式 stage 超时）；abort
- * 级联 signal（被中断时立即 reject，不等超时）。
+ * 派发不等待（2026-11-26 自主主 agent 设计 §6.2）：**派出即返回**——校验
+ * 通过后发出追问事件并返回 followupAckText 确认文案，不再注册等待、不再
+ * 挂起本回合；回复到达后由系统自动送回主 agent（回执投递为后续任务）。
+ * 同链「无在途轮」校验改由本地在途链集承载（markLocalInFlight /
+ * clearLocalInFlight）；abort 级联参数保留位置（无等待可中断）。
  *
  * 流程：校验三连 → rebuildSubConversation 重建链历史 → 追问 user 行落库 →
  * 重派前清旧缓存回执 → 沿用原链 taskId 派发（body=question +
- * history_prefix=重建前缀 + followup_round=true + 新 subStreamSessionId）
- * → 注册等待 → 发送 → await 回复。
+ * history_prefix=重建前缀 + followup_round=true + 新 subStreamSessionId）→
+ * 标记本地在途 → 发送 → 返回确认文案。
  *
  * 校验三连（顺序即依赖序）：
  *   a. 链存在——messages 表 (task_id, session_id) 双键有行。executionSessionId
  *      缺失时无法安全定位链（所有权=会话边界），按链不存在处理。
- *   b. 同链无在途——pendingReplies 命中该 taskId 即拒绝（spec §2.2 不变量 1：
- *      上轮 settle 后才可再 followup）。P1 runtime 起追问自身注册
- *      pendingReplies——在途判定由其存在性承载（v2.9 的 inFlightFollowups
- *      独立在途集随之退役）；P4 清场删除了后台句柄的在途分支，在途来源只剩
- *      同步等待。终态（done / cancelled）不阻塞。
+ *   b. 同链无在途——localInFlightChains 命中该 taskId 即拒绝（spec §2.2
+ *      不变量 1：上轮 settle 后才可再 followup）。派出 / 追问发出即标记，
+ *      终态回执由 drain 清（runtime-entry 回执消费；AL-R15 起主进程不再
+ *      直推 task-reply——handleTaskReply 的清除点生产路径已不可达，回合
+ *      启动重放 cacheReplayReceipts 同样逐条清）。终态（done / cancelled）
+ *      不阻塞。
  *   c. 会话边界——链首子消息 sender（子 agent 的 agentUserId）经
  *      workspace_agent_members 反查 assignment，在 config.subAgents 中匹配后
  *      走 assertSessionDispatchAllowed（既有单成员 / 跨会话 / 非 leader 拒绝）。
@@ -932,7 +955,6 @@ export async function executeFollowup(
    * PM 自身流 id——追问行 parent_stream_session_id 的来源（与 executeDispatch
    * 的 pmStreamSessionId 参数同源：工具调用上下文传入，renderer 据此把追问行
    * 定位到 PM 当前流的本轮工具调用区）。缺省空串（行仍带双键打标，重建不受影响）。
-   * 同时是等待的 pmStream 匹配键（cycle-inject / endCycle 据它中断本流等待批）。
    */
   pmStreamSessionId?: string,
   /**
@@ -942,10 +964,10 @@ export async function executeFollowup(
    */
   subStreamSessionId?: string,
   /**
-   * PM chat loop 的 abortSignal（与 executeDispatch 同语义）：被中断时等待
-   * 立即 reject（AbortError）并清理注册，不等渐进式超时——停止按钮级联。
+   * 保留位置（后续任务接线用）：派发不等待后无等待可中断——参数形状不变
+   * 以保持调用方兼容。
    */
-  signal?: AbortSignal,
+  _signal?: AbortSignal,
 ): Promise<string> {
   // --- 校验 a：链存在（(task_id, session_id) 双键） ---
   if (!executionSessionId) throw new Error(chainNotFoundMsg(taskId));
@@ -955,8 +977,8 @@ export async function executeFollowup(
     .get(taskId, executionSessionId);
   if (!chainExists) throw new Error(chainNotFoundMsg(taskId));
 
-  // --- 校验 b：同链无在途轮次（追问自身注册 pendingReplies——存在性即在途） ---
-  if (pendingReplies.has(taskId)) {
+  // --- 校验 b：同链无在途轮次（派出 / 追问发出即标记本地在途——存在性即在途） ---
+  if (localInFlightChains.has(taskId)) {
     throw new Error(`任务链 ${taskId} 上一轮仍在进行中——等待它返回后再追问`);
   }
 
@@ -1003,8 +1025,8 @@ export async function executeFollowup(
     sub_stream_session_id: resolvedSubStream,
     // 空前缀（degraded / 链行无可聚合事件）不携带字段——T2 语义空数组等价无前缀
     ...(rebuilt.messages.length > 0 ? { history_prefix: rebuilt.messages } : {}),
-    // v2.9：追问轮标记——主进程 DispatchRegistry 据此走「恒投递」（P1 runtime：
-    // settle 即落行入链历史、零唤醒——阻塞等待的结果在工具结果内回传）
+    // v2.9：追问轮标记——主进程 DispatchRegistry 据此走「恒投递」（isFollowupRound
+    // 恒判例外——settle 即落行并经统一投递队列立即投递，不再依赖阻塞等待回传）
     followup_round: true,
   };
 
@@ -1020,26 +1042,20 @@ export async function executeFollowup(
   // needs_input 回执短路返回 + 误发 ack
   clearCachedReceipt(taskId);
 
-  // 防竞态纪律（与 executeDispatch 相同）：先注册等待、后发送派发事件——
-  // 子 agent 极快回执时 reply 不因注册迟到而丢失。注册同步完成于本函数
-  // 同步段（async 函数首个 await 之前），调用方拿到 Promise 时注册与派发
-  // 均已就绪；同批并行的第二次追问在本轮返回前即被校验 b 拒绝
-  const replyPromise = waitForTaskReply(
-    taskId,
-    sub.slug,
-    config,
-    executionSessionId,
-    resolvedSubStream,
-    signal,
-    sessionCycleCtx(executionSessionId),
-    pmStreamSessionId,
-  );
-  sendDispatchEvent(executionSessionId, config.agentUserId, { ...content });
+  // 派发不等待（§6.2）：标记本地在途后发出追问事件，立即返回确认文案——
+  // 回复不再占用本回合，到达后由系统自动送回主 agent。先标记后发送的顺序
+  // 下发送一旦抛错会留下永不清除的在途标记（同链追问被永久拒绝），用
+  // try/catch 回滚：清掉刚标记的再原样抛出（错误语义不变，LLM 侧可见真因）。
+  // 会话归属随标记入册（终审 N1，同 executeDispatch）
+  markLocalInFlight(taskId, executionSessionId);
+  try {
+    sendDispatchEvent(executionSessionId, config.agentUserId, { ...content });
+  } catch (err) {
+    clearLocalInFlight(taskId);
+    throw err;
+  }
 
-  // 阻塞到回复返回（§6.6）：回复作为工具结果回到同一回合（completed →
-  // 正文 + 验收附注；失败态抛错；injected / cycle_ended 控制标记原样返回）
-  const reply = await replyPromise;
-  return replyToToolResult(reply);
+  return followupAckText(taskId);
 }
 
 /**
@@ -1078,11 +1094,14 @@ function armDispatchTimer(taskId: string): void {
   }
 
 /**
- * task_reply_ack 消费回执（spec 2026-10-13 §6.1）：PM 内联消费（waitForTaskReply
- * 于回执到达 / wait_chains 缓存收割）后发往主进程，registry 据此置 delivered——
- * 杜绝 forcedExit 补投把已消费结果重投 PM。身份取该链注册时快照（与 dispatch /
+ * task_reply_ack 消费回执（spec 2026-10-13 §6.1）：PM 内联消费后发往主进程，
+ * registry 据此置 delivered（消费标记——forcedExit 补投机器已随投递队列退役，
+ * 该标记在 electron/src 内已无读点，保留写入是为如实记录「已消费」事实）。
+ * 生产触发只剩 wait_chains 缓存收割一条（waitForTaskReply 的「回执到达」触发已随
+ * task-reply 直推退役；控制标记 injected / cycle_ended 不是回执、不发 ack）。
+ * 身份取该链注册时快照（与 dispatch /
  * abort_dispatch 事件同源）；身份缺失（回执重放 / 周期链集迟到回执）不发——
- * 宁可漏 ack 回退既有补投语义，不伪造身份。
+ * 宁可漏 ack（结果已由统一回执投递在 settle 时落行），不伪造身份。
  */
 function sendTaskReplyAckForEntry(
   taskId: string,
@@ -1095,10 +1114,13 @@ function sendTaskReplyAckForEntry(
 
 /**
  * 处理收到的 task_reply：若匹配某个 pending dispatch 则 resolve 其 Promise。
+ * （保留函数——生产触发已随 task-reply 直推通道退役、生产不可达，见文件头；
+ * 现仅等待面语义与测试触达。）
  * in_progress → 进度通知，保持 pending（子 agent 处理中途合法地先发此状态）；
  * 终态（completed / failed / needs_input / cancelled）→ 一律 resolve 为带状态的
- * DispatchReply（设计 2026-11-24 §6.2），等待返回即入回执缓存并发消费确认——
- * 成功 / 失败的区分后移到 replyToToolResult。
+ * DispatchReply（设计 2026-11-24 §6.2），等待返回即入回执缓存并发消费确认。
+ * 派发不等待后本函数还承载本地在途标记的清除（AL-R10）：任何终态回执进入
+ * （有没有等待者都算）即清除。
  *
  * 状态值不在合法枚举内的回执在解析入口即被拒绝（parseTaskReply 返回 null）：
  * 记 warn 后丢弃，不 resolve、不缓存。必须留痕——这类回执对应的等待会一直挂到
@@ -1121,13 +1143,20 @@ export function handleTaskReply(content: Record<string, unknown>): void {
     }
     return;
   }
+  // 本地在途标记清除（AL-R10）：任何终态回执进入 handleTaskReply（有没有等待者
+  // 都算）即清除该链的本地在途标记——派发不等待后不再注册等待，回执几乎总走
+  // 无等待者路径（入缓存的两种，或被当作迟到丢弃）；只清「有等待者」的路径等于
+  // 永不清除，同链追问会被永久拒绝「上一轮仍在进行中」。一行覆盖下方全部分支。
+  if (reply.status !== 'in_progress') clearLocalInFlight(reply.task_id);
   const pending = pendingReplies.get(reply.task_id);
   if (!pending) {
     if (reply.status !== 'in_progress') {
       // C2 Task 1：注入中断链的迟到终态回执 → 子进程侧缓存（等待返回同款
       // 语义）——决策轮期间链已 settle 但无等待者在册（注入消费掉了注册），
-      // 回执不丢弃：wait_chains 恢复等待时立即返回。缓存不主动 ack——若队长
-      // 始终未恢复等待，主进程空闲补投（B4(ii)）兜底送达，结果不丢。
+      // 回执不丢弃：wait_chains 恢复等待时立即返回。缓存不主动 ack（ack 只在
+      // 缓存收割时发）；主进程侧该链的统一回执投递（落行 + 忙注入/闲叫起，
+      // §6.4）在 settle 时已独立完成，结果不丢。（本函数生产不可达——生产
+      // 回执走内部事件桥 routeTaskReply，不经此 PM 侧路径。）
       const interrupted = interruptedChains.get(reply.task_id);
       if (interrupted) {
         interruptedChains.delete(reply.task_id);
@@ -1163,8 +1192,13 @@ export function handleTaskReply(content: Record<string, unknown>): void {
         );
         return;
       }
-      // 迟到终态（已超时或已处理，且不属于任何周期链集）
-      console.warn(`[dispatch] 收到迟到的 task_reply（taskId=${reply.task_id}, status=${reply.status}）— 已超时或已处理`);
+      // 迟到的终态回执（无等待者、不在任何周期链集）——**夹具/测试面路径，
+      // 生产到不了**：直推通道退役后本函数生产无触发（见文件头），队长空闲期
+      // 落定的回执由主进程投递队列在回合启动时重放送达、忙时经注入通道进入
+      // 本进程，都不经此处。warn 会刷日志面：降级 trace 留痕。结果不丢：主
+      // 进程投递队列按 D19 核对已读确认，未确认的回执在空闲边沿重投，子进程
+      // 按需重放。
+      trace('← reply: 迟到终态回执（无等待者 / 集外）', { taskId: reply.task_id, status: reply.status });
     }
     return;
   }
@@ -1180,7 +1214,7 @@ export function handleTaskReply(content: Record<string, unknown>): void {
   pending.abortCleanup?.();
   clearTimeout(pending.timer);
   pendingReplies.delete(reply.task_id);
-  // 终态回执一律 resolve 并带真实状态（成功 / 失败的区分在 replyToToolResult）；
+  // 终态回执一律 resolve 并带真实状态（缓存类型不变量见 ChainReceiptStatus）；
   // 等待返回即入回执缓存——ack 身份取注册时的 entry（与派发事件同源）。
   // status 注解已收窄：此处 reply.status 经上方 in_progress 早退收窄为四终态
   //（in_progress 不是终态、控制标记不经 parseTaskReply——缓存类型不变量成立）
@@ -1200,41 +1234,34 @@ export function handleTaskReply(content: Record<string, unknown>): void {
 
 /**
  * completed 结果末尾追加的系统附注（设计 2026-11-24 §6.2 原文）。dispatch 链的回执
- * 一律把任务落到 submitted（两段式验收），附注把验收指引放进工具结果——队长通常
- * 会在写终文之前完成 accept_task / reject_task，而不是等回合末守卫来拦。
+ * 一律把任务落到 submitted（两段式验收），附注把验收指引放进结果——队长通常
+ * 会在写终文之前完成 accept_task / reject_task（回执随后即达，无守卫拦截回合）。
  *
  * 四个 taskId 位置全部内插真实链 ID（reply.taskId）：accept_task / reject_task /
  * dispatch_followup 的可执行参数 + 附注头部的 taskId= 说明。若不内插，队长看到的
  * 是字面 `accept_task(taskId)`，无法执行。
+ *
+ * 派发不等待（2026-11-26 §6.2）后不再进 dispatch 工具结果，唯二消费方：
+ * wait_chains 的 completed 条目 notes（本文件下方）与测试夹具
+ * tests/agent/completed-tool-result.ts（文案单源）。
  */
-function completedSystemNote(taskId: string): string {
+export function completedSystemNote(taskId: string): string {
   return (
     `---【系统附注】taskId=${taskId}。该子 agent 已提交交付，等待你验收：` +
     `通过用 accept_task(${taskId})；打回用 reject_task(${taskId}, reason)，` +
-    `打回后用 dispatch_followup(${taskId}, …) 下达返工要求并等待结果。`
+    `打回后用 dispatch_followup(${taskId}, …) 下达返工要求，回复到达后系统会自动通知你。`
   );
 }
 
 /**
- * 等待返回值 → 队长可见的工具结果（设计 2026-11-24 §6.2）。成功 / 失败映射与
- * resolve 化之前一致，只是从等待层后移到工具层：
- *   - completed：正文 + 末尾的系统附注（成功结果，附注内插真实链 ID）；
- *   - injected / cycle_ended：控制标记正文原样返回（成功结果）；
- *   - failed / needs_input / cancelled：抛错，文案沿用
- *     `子 agent 回复状态 "<status>": <body>`——工具层据此回失败结果。
- */
-export function replyToToolResult(reply: DispatchReply): string {
-  if (reply.status === 'completed') return `${reply.body}\n\n${completedSystemNote(reply.taskId)}`;
-  if (reply.status === 'injected' || reply.status === 'cycle_ended') return reply.body;
-  throw new Error(`子 agent 回复状态 "${reply.status}": ${reply.body}`);
-}
-
-/**
- * 消费主进程下发的 task-reply IPC 消息（AgentRunner.notifyTaskReply → child.send）。
+ * 消费 task-reply IPC 消息（保留函数——生产触发已退役：唯一发送方
+ * AgentRunner.notifyTaskReply 在生产零调用点，回执改由主进程投递队列统一
+ * 送达（忙注入 / 闲叫起 + 重放），见文件头；runtime-entry 注册的 task-reply
+ * IPC handler 生产不可达，仅等待面语义与测试仍触达）。
  *
- * 消息体是 camelCase 的 TaskReplyNotification（RouterService 从 snake_case event
- * content 转换而来）；本函数转回 snake_case content 交给 handleTaskReply，
- * 由 pendingReplies 按 task_id 精确匹配并 resolve/reject 对应 dispatch promise。
+ * 消息体是 camelCase 的 TaskReplyNotification；本函数转回 snake_case content
+ * 交给 handleTaskReply，按 task_id 精确匹配并 resolve 等待（终态一律 resolve
+ * ——设计 2026-11-24 §6.2；reject 只属超时 / abort 路径，不经本函数）。
  */
 export function handleTaskReplyIpc(msg: unknown): void {
   if (typeof msg !== 'object' || msg === null) return;
@@ -1289,8 +1316,10 @@ export interface WaitChainsResult {
  *      needs_input 回执缓存在册）在这里立即返回，队长不空等。
  *   2. 不在本会话当前周期链集（cycleGuardScope 快照；含无周期语境的空集）
  *      → note 拒绝不整体失败。
- *      interruptedChains 册不再是准入条件（只保留作迟到回执入缓存的身份来源）。
- *   3. pendingReplies 已持有（同轮并行 dispatch 在等）→ 不重复注册，note 说明
+ *      interruptedChains 册不再是准入条件（其唯一读点在 handleTaskReply 迟到
+ *      分支——生产不可达，见该册 docstring；保留为等待面语义与测试）。
+ *   3. pendingReplies 已持有（wait_chains 是派发不等待后唯一注册等待的入口
+ *      ——同轮对同链的重复等待）→ 不重复注册，note 说明
  *   4. 其余（集内在途链）→ 复用 waitForTaskReply 注册等待。集内即周期语境
  *      在场——等待不武装 stage 超时；pmStream 在册，后续注入 / 周期中止
  *      仍可再次中断本等待
@@ -1299,8 +1328,8 @@ export interface WaitChainsResult {
  * 条目带真实状态（终态回执一律 resolve——设计 §6.2）：failed / needs_input /
  * cancelled 不再被记成 completed，正文为回执原文；等待再次被注入打断 / 周期
  * 结束时同样如实带出 injected / cycle_ended。completed 条目在 notes 追加一行
- * 验收指引（§6.5——与 §6.2 系统附注同文：队长通常在写终文前完成验收，而非
- * 等回合末守卫拦截）。超时的 reject 转为 done 条目（status=failed，正文为
+ * 验收指引（§6.5——与 §6.2 系统附注同文：队长通常在写终文前完成验收）。超时的
+ * reject 转为 done 条目（status=failed，正文为
  * 超时文案）——并行段 allSettled 兼容，失败可见不被吞；PM abort 原样 reject
  * （回合中断不是收割结果——与 executeDispatch 的 abort 纪律一致）。
  */
@@ -1351,9 +1380,10 @@ export async function executeWaitChains(
       continue;
     }
 
-    // ③ 已在等待中（同轮并行 dispatch）→ 不重复注册，note 说明
+    // ③ 已在等待中（wait_chains 是派发不等待后唯一注册等待的入口——
+    // 同轮对同链的第二次 wait_chains）→ 不重复注册，note 说明
     if (pendingReplies.has(taskId)) {
-      notes.push(`任务链 ${taskId} 已在本轮 dispatch 等待中——回执将由该等待送达，无需重复等待`);
+      notes.push(`任务链 ${taskId} 已在本轮 wait_chains 等待中——回执将由该等待送达，无需重复等待`);
       continue;
     }
 

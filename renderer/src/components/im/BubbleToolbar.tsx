@@ -9,6 +9,9 @@
 // P2 停止切片（spec 2026-11-24 §8）：streaming 分支的停止按钮退役——
 // 停止收敛输入框会话级急停，工具条只在终态渲染（AgentStreamBubble 调用点
 // 以 !isStreaming 条件挂载，预览 C 组 After）。
+// Task 11（2026-11-26-autonomous-leader-continuous-reply §7.4）：动作簇整组
+// 一份时，复制文本取整组正文——copyText 可选参数缺省 message.body（既有
+// 调用点零变化）。
 import type { ImMessage } from '../../ipc/types';
 import { CopyButton } from '../ui/CopyButton';
 import { TurnUndoButton } from './TurnUndoButton';
@@ -17,13 +20,15 @@ interface Props {
   message: ImMessage;
   /** 终态且非 aborted（撤回入口的挂载条件） */
   canUndo: boolean;
+  /** 复制文本覆盖（回复组取整组正文；缺省 message.body） */
+  copyText?: string;
 }
 
-export function BubbleToolbar({ message, canUndo }: Props) {
+export function BubbleToolbar({ message, canUndo, copyText }: Props) {
   return (
     <div className="ml-auto flex items-center gap-1.5" data-testid="bubble-toolbar">
       {canUndo && <TurnUndoButton message={message} />}
-      <CopyButton text={message.body} className="hover:border-strong hover:text-primary" />
+      <CopyButton text={copyText ?? message.body} className="hover:border-strong hover:text-primary" />
     </div>
   );
 }

@@ -34,7 +34,8 @@ import { logger } from '../logger';
 import { cycleTaskIds, pushCycleRow } from './cycle-state';
 import { listCycleEscalations } from './cycle-guard';
 
-/** 汇总卡变体（闭合路径四值）：normal=守卫通过 / user_ended=用户停止（P2 语义）/ timeout=硬超时 / guard=升级闭合 */
+/** 汇总卡变体：normal=自然闭合（空闲边沿）/ user_ended=用户停止（P2 语义）/ timeout=硬超时——
+ * 现行闭合路径三值；guard=升级闭合（守卫已随 Task 7 退役，仅为历史卡读侧兼容保留） */
 export type CycleSummaryVariant = 'normal' | 'user_ended' | 'timeout' | 'guard';
 
 /** 逐链周期终态（spec §6.1 三态 + P2 停止第四值 interrupted——user 停止时未收口链） */
@@ -125,8 +126,8 @@ function buildUserStopCycleVerdicts(sessionId: string, cycleNo: number): CycleVe
  *   3. 任务行 failed → rejected（errorMessage 入 note）
  *   4. 任务行 cancelled → rejected（链已取消，周期三态无 cancelled 桶）
  *   5. 任务行 assigned（链已 done/cancelled 而任务回 assigned）→ rejected
- *      （打回返工——与守卫「assigned=rejected 返工」同口径；返工理由取末次
- *      rejected run 的 reject_reason，缺记录时如实标注）
+ *      （打回返工——返工理由取末次 rejected run 的 reject_reason，缺记录时
+ *      如实标注）
  *   6. 其余过渡态（submitted / waiting_human / in_progress 等未收口残态）
  *      → escalated 兜底（周期闭合时未获验收结论——宁升人工不静默吞）
  *

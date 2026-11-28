@@ -39,7 +39,7 @@ vi.mock('../../src/main/agent/runtime-status', () => ({
 }));
 vi.mock('../../src/main/agent/runtime-registry', () => ({
   startAgentRuntime: (opts: unknown) => spawnAgentMock(opts),
-  stopAgentRuntime: async (id: string) => stopAgentMock(id),
+  stopAgentRuntime: async (id: string, trigger: unknown) => stopAgentMock(id, trigger),
 }));
 
 // mock allocation：避免依赖 workspace_allocations 表，返回空分配即可
@@ -136,7 +136,7 @@ describe('setDefaultAgent 自动重启（v25）', () => {
     await handler({}, wsId, instanceId);
 
     expect(stopAgentMock).toHaveBeenCalledTimes(1);
-    expect(stopAgentMock).toHaveBeenCalledWith(instanceId);
+    expect(stopAgentMock).toHaveBeenCalledWith(instanceId, { by: 'system', cause: '配置变更' });
     expect(spawnAgentMock).toHaveBeenCalledTimes(1);
     const opts = spawnAgentMock.mock.calls[0]![0] as Record<string, unknown>;
     expect(opts.instanceId).toBe(instanceId);

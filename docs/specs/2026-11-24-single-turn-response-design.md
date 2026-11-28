@@ -1,6 +1,7 @@
 # 2026-11-24 单回合应答模型设计（子 agent = 阻塞工具调用）
 
 > 状态：**已确认**（2026-11-24 用户确认：「一次应答」按回合理解——你补充几句就有几个气泡；派发即等待，不做「边等边干」）
+> **已被取代**（2026-11-28）：本设计自 2026-11-28 起被 `docs/specs/2026-11-26-autonomous-leader-continuous-reply-design.md` 部分取代——D1 / D2 / D10、反目标前两条、INV-2 / INV-3 / INV-4 / INV-5 与 §6 运行时设计不再适用；保留 §8 停止设计、§9.1–§9.3 / §9.5 条目设计与点击定位、D6 / D7 / D9；逐条对应见新设计附录 B。
 > 分支：`feat/dispatch-scheduling-p1`
 > 上游：`docs/specs/2026-11-22-conversation-cycle-model-design.md`（对话周期模型）、`docs/analysis/2026-11-23-dispatch-dual-path-assessment.md`（双派发链路评估）
 > 关系：本设计**取代**周期模型 spec §5.1 末条（`dispatch_bg` 逃生口）与 §9 中全部「仅保留给 dispatch_bg」的保留项；评估备忘「保留两入口」的结论**作废**（其 §五的「同一张考卷」由本设计作答）。

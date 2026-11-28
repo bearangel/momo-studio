@@ -18,6 +18,8 @@ interface Props {
   isSelf: boolean;
   /** 根元素锚点 id（透传给 DOM）——头部任务进度按钮「定位到消息」用（如 `msg-{messageId}`） */
   id?: string;
+  /** 内层气泡 data-testid（透传给 DOM）——回复组外框等定值断言面用 */
+  testId?: string;
   /** bot 配置名（优先于 shortName）；自己消息不显示名字 */
   senderName?: string;
   /** 消息时间戳（epoch ms）——agent 消息显示在名字行旁，自己消息显示在气泡下方 */
@@ -49,6 +51,7 @@ export function MessageFrame({
   sender,
   isSelf,
   id,
+  testId,
   senderName,
   timestamp,
   bubbleClassName,
@@ -83,6 +86,7 @@ export function MessageFrame({
           </span>
         )}
         <div
+          data-testid={testId}
           className={cn('rounded-lg px-3 py-2 text-sm break-words', bubbleClassName)}
           style={{ overflow: 'hidden', minWidth: 0, width: fillWidth ? '100%' : undefined, maxWidth: '100%' }}
         >

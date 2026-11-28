@@ -100,7 +100,9 @@ export interface TaskReplyContent {
   /**
    * in_progress = 心跳；其余为终态。cancelled 不由子 agent 自己发出——链因用户
    * 动作落终态时由主进程合成（设计 2026-11-24 §6.2）。解析器必须放行它：
-   * 否则队长侧 handleTaskReply 在解析入口就把它当畸形回执丢弃，等待一直挂到超时。
+   * 否则解析入口把它当畸形回执丢弃（旧消费点 PM 子进程侧 handleTaskReply 已随
+   * 直推退役，现消费方是主进程 RouterService 的 routeTaskReply——注册表翻转
+   * 与投递都吃不到被丢弃的回执）。
    */
   status: 'in_progress' | 'completed' | 'failed' | 'needs_input' | 'cancelled';
   progress_pct?: number;
@@ -131,15 +133,13 @@ export const ABORT_DISPATCH_EVENT_TYPE = 'io.momo-studio.abort_dispatch';
 export const TASK_REPLY_ACK_EVENT_TYPE = 'io.momo-studio.task_reply_ack';
 
 /**
- * C2 Task 3（spec §6 回合结束守卫）：队长回合终局前的守卫查询内部事件——
- * 子进程携带周期链集快照同步等待主进程裁决（allow / intercept+续跑指令 /
- * escalated 升级闭合）。响应经 child IPC cycle-guard-response 下发（AgentRunner.
- * notifyCycleGuardResponse），不经内部事件桥（child→main 单向）。
+ * 回执已读确认（设计 2026-11-26-autonomous-leader-continuous-reply D19）：
+ * 队长子进程把注入的回执读进上下文后回执主进程（content = { task_id, round }），
+ * 主进程据此标记该次注入已送达；回合结束时仍未确认的回执按「未投递」回到
+ * 空闲路径重投。子进程发送方 = runtime-entry drain（internal-event.
+ * sendReceiptReadEvent）；主进程消费方在 Task 5（投递队列）接线。
  */
-export const CYCLE_GUARD_QUERY_EVENT_TYPE = 'io.momo-studio.cycle-guard-query';
-
-/** 守卫裁决三值：放行 / 拦截（附续跑指令）/ 已升级闭合（回合照常收尾） */
-export type CycleGuardResponseDecision = 'allow' | 'intercept' | 'escalated';
+export const RECEIPT_READ_EVENT_TYPE = 'io.momo-studio.receipt_read';
 
 /** 构造一条 abort_dispatch 消息（PM 中断时通知子 agent 终止） */
 export function buildAbortDispatchMessage(opts: {

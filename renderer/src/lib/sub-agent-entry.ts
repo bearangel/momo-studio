@@ -1,8 +1,11 @@
 // renderer/src/lib/sub-agent-entry.ts
 //
-// 子 agent 条目数据层（P3 spec 2026-11-24-single-turn-response §9.1-§9.3）：
-// 队长气泡派发段 → 条目行的状态映射 / 耗时 / 工具计数 / 定位键纯函数。
-// Task 3（条目组件）/ Task 4（点击定位）/ Task 5（气泡衔接）消费——签名冻结。
+// 子 agent 条目数据层（P3 spec 2026-11-24-single-turn-response §9.1-§9.3 起家，
+// 现另覆盖回执行呈现面 §7.3）：派发段 → 条目行的状态映射 / 耗时 / 工具计数 /
+// 定位键纯函数 + 回执行呈现模型 receiptRowModel（AL-R27 六段口径）。
+// 消费方：条目组件 SubAgentEntry / 气泡 AgentStreamBubble / 回复组
+// AgentReplyGroup / MessageList / 回执行 ReceiptRow（+ lib/task-status 复用
+// formatElapsed）——新增导出前先核对全部消费面。
 //
 // 为什么「条目代表链，不是那次工具调用」（spec §9.1）：
 //   等待被用户补充或裁决请求打断后，原派发工具调用已经返回（段状态落
@@ -13,6 +16,7 @@
 //   空窗、已归档的历史会话）才回落到工具结果里的段状态（§9.2 回落表）。
 import type { AggregatedDispatch } from './stream-aggregator';
 import { deriveLanePhase, type LaneStatusLike } from './task-status';
+import type { ReceiptStatus } from './receipt-meta';
 import type { ImMessage, LanePhase, LaneStatus, TaskRow, TaskStatus } from '../ipc/types';
 
 /** 条目状态：chain = 链实时态（相位 + 任务行状态）；fallback = 工具结果段状态 */
@@ -44,22 +48,27 @@ export function deriveEntryState(
 
 /**
  * 条目在途谓词（P3-R7 / §9.1 末条单源）：chain 模式看相位（非 terminal），
- * fallback 模式看段状态（executing|queued）。**当前消费方 = 气泡在途计数**
- * （AgentStreamBubble 的「等待 N/M 子任务完成」与「Z 个子任务在途」）；条目
- * 侧对它的直接消费已随 P3-R11 归零（条目只按 entryVisualFor 渲染状态，不再
- * 用谓词做判断）——保留单源导出是为了计数口径不与视觉映射二次漂移。
+ * fallback 模式看段状态（executing|queued|dispatched）。消费方：气泡流式
+ * 状态行的「Z 个子任务在途」（AgentStreamBubble）与回复组组级派发段在途
+ * 判定的空窗回落（AgentReplyGroup，AL-R31 R-1）；条目侧的直接消费已随
+ * P3-R11 归零（条目只按 entryVisualFor 渲染状态，不再用谓词做判断）——
+ * 保留单源导出是为了计数口径不与视觉映射二次漂移。
  */
 export function isEntryInFlight(state: EntryState): boolean {
   return state.kind === 'chain'
     ? state.phase !== 'terminal'
-    : state.status === 'executing' || state.status === 'queued';
+    : state.status === 'executing' ||
+        state.status === 'queued' ||
+        // 派发不等待（设计 2026-11-26 §6.2）：派出确认即子 agent 在途
+        state.status === 'dispatched';
 }
 
 /**
- * 链在途谓词（chain 口径，Task 5 评审 Minor ②）：任务行 / live 推送经
- * deriveLanePhase 合成的相位 ≠ terminal。气泡侧两处「在途」判定（承接块
- * 行收集、正文派发段在途计数）共用本函数——相位口径只此一处，杜绝手写
- * `!== 'terminal'` 的第三次复制。
+ * 链口径在途谓词（chain 口径，Task 5 评审 Minor ②）：任务行 / live 推送经
+ * deriveLanePhase 合成的相位 ≠ terminal。唯一消费方 = AgentStreamBubble 的
+ * isDispatchInFlight（链状态接线 / 空窗回落的在途计数；条目组件本身不消费
+ * 谓词，只按 entryVisualFor 渲染）——相位口径只此一处，杜绝手写
+ * `!== 'terminal'` 的复制。
  *
  * 注意：任务行与 live 双缺（派单空窗/归档）时 deriveLanePhase 回落 'queued'
  * （非终端）——本谓词无从分辨「还没开始」与「无从查证」，消费方需自己对
@@ -70,6 +79,31 @@ export function isChainInFlight(
   live: LaneStatusLike | undefined,
 ): boolean {
   return deriveLanePhase(task, live) !== 'terminal';
+}
+
+/**
+ * 链「仍在执行」谓词（AL-R31 + R-8 补充裁定，回复组等待态单源）：相位不属于
+ * { terminal, waiting_leader（等裁决）, waiting_human（等用户答复）, standby
+ * （用户暂停）}。已提交待验收、等用户答复、被用户暂停、终态的链都不算在途
+ * ——与主进程攒齐判定同口径（链一落定即不在途，否则攒齐叫起永远不会触发）；
+ * standby 一格是主进程口径之外的收紧：用户暂停时主进程已结算该链并立即投递
+ * （Task 6），不再等它。
+ *
+ * ⚠️ 单一消费方 = 回复组等待态的 N 与组级流式文案的「K 个子任务在途」
+ * （AgentReplyGroup）。**不要**用它替换 isChainInFlight——运行面板链卡的
+ * 在途计数口径不在本裁定范围内变。
+ */
+export function isChainExecuting(
+  task: Pick<TaskRow, 'status'> | undefined,
+  live: LaneStatusLike | undefined,
+): boolean {
+  const phase = deriveLanePhase(task, live);
+  return (
+    phase !== 'terminal' &&
+    phase !== 'waiting_leader' &&
+    phase !== 'waiting_human' &&
+    phase !== 'standby'
+  );
 }
 
 /** 条目状态色（与徽章 tone / ToolCallChip 色调同源——§9.2 不新造色） */
@@ -115,7 +149,7 @@ const TERMINAL_VISUAL: Partial<Record<TaskStatus, EntryVisual>> = {
  */
 const TERMINAL_UNKNOWN_VISUAL: EntryVisual = { icon: 'circle-slash', label: '终态', tone: 'neutral' };
 
-/** §9.2 回落表七格（工具结果段状态；timeout 独立格——P3-R9 不与 failed 归并） */
+/** §9.2 回落表八格（工具结果段状态；timeout 独立格——P3-R9 不与 failed 归并） */
 const FALLBACK_VISUAL: Record<AggregatedDispatch['status'], EntryVisual> = {
   queued: { icon: 'clock', label: '排队', tone: 'neutral' },
   executing: { icon: 'loader', label: '执行中', tone: 'warning' },
@@ -124,6 +158,8 @@ const FALLBACK_VISUAL: Record<AggregatedDispatch['status'], EntryVisual> = {
   timeout: { icon: 'circle-x', label: '超时', tone: 'error' },
   aborted: { icon: 'circle-slash', label: '已中断', tone: 'neutral' },
   delegated: { icon: 'send', label: '已派出', tone: 'neutral' },
+  // 派发不等待（设计 2026-11-26 §6.2）：派出确认是非终态——子 agent 仍在跑
+  dispatched: { icon: 'loader', label: '执行中', tone: 'warning' },
 };
 
 /** §9.2 两表逐字映射：chain 按 phase（terminal 按 taskStatus 细分） / fallback 按段状态 */
@@ -162,6 +198,64 @@ export function entryToolCount(live: LaneStatus | undefined, task: TaskRow | und
   return live?.toolCalls ?? task?.toolCallsUsed ?? null;
 }
 
+// ===== 呈现 helpers（从 SubAgentEntry 上移——条目与回执行两处共用，杜绝同格式两份漂移）=====
+
+/** 摘要/原因取首个非空行（超宽由 CSS truncate 收口——与旧 chip 结果摘要同纪律） */
+export function firstLine(text: string): string | null {
+  const line = text
+    .split('\n')
+    .map((l) => l.trim())
+    .find((l) => l.length > 0);
+  return line ?? null;
+}
+
+/** 耗时格式（预览 A/B 组定值：「X分 Y秒」，秒补零） */
+export function formatElapsed(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return `${min}分 ${String(sec).padStart(2, '0')}秒`;
+}
+
+// ===== 回执行模型（设计 2026-11-26-autonomous-leader-continuous-reply §7.3）=====
+
+/**
+ * §7.3 定值表：回执行四态 → 状态词/色调/图标。状态词是回执落定时刻的快照
+ * （结构化标记携带），不随链实时态改写——回执行的语义是「那次结果如何」。
+ * tone/icon 与 §9.2 条目口径同源（EntryTone/EntryIcon 既有值，不新造色）。
+ */
+const RECEIPT_VISUAL: Record<ReceiptStatus, EntryVisual> = {
+  completed: { icon: 'circle-check', label: '已返回', tone: 'success' },
+  failed: { icon: 'circle-x', label: '失败', tone: 'error' },
+  cancelled: { icon: 'circle-slash', label: '已中断', tone: 'neutral' },
+  needs_input: { icon: 'hourglass', label: '待你裁决', tone: 'warning' },
+};
+
+/** 回执行一行的展示模型（ReceiptRow 组件的渲染输入——§7.3 定值的单源产出） */
+export interface ReceiptRowModel {
+  statusWord: string;
+  tone: EntryTone;
+  icon: EntryIcon;
+  summary: string | null;
+  elapsedMs: number | null;
+}
+
+/**
+ * 回执行展示模型（§7.3）：状态词/色调/图标取结构化标记四态定值表；摘要取
+ * 任务行标题的首行（没有任务行 → null——派单空窗/归档时如实省略）；耗时
+ * 口径同条目（entryElapsedMs：终态界点定格，执行态取 now 差值）。
+ */
+export function receiptRowModel(status: ReceiptStatus, task: TaskRow | undefined, now: number): ReceiptRowModel {
+  const visual = RECEIPT_VISUAL[status];
+  return {
+    statusWord: visual.label,
+    tone: visual.tone,
+    icon: visual.icon,
+    summary: firstLine(task?.title ?? ''),
+    elapsedMs: entryElapsedMs(task, now),
+  };
+}
+
 /**
  * streamSessionId → taskId 反查表（spec §9.3：派发段只有 subStreamSessionId，
  * 子 agent 消息行的 streamSessionId 就是它，取该行的 taskId——不改 wire 协议）。
@@ -181,23 +275,15 @@ export function buildStreamTaskIdMap(messages: ImMessage[]): Map<string, string>
   return map;
 }
 
-/** 消息滚动后缀（stream-relay L579：'<ssi>#roll<N>'，N 从 1 起自增） */
+/** 消息滚动后缀（主进程 stream-relay 消息滚动换行：'<ssi>#roll<N>'，N 从 1 起自增） */
 const ROLL_SUFFIX_RE = /^(.+)#roll\d+$/;
-
-/**
- * 本行 streamSessionId 是否带滚动后缀（即「承接行」——被滚动切开后承接后续
- * 输出的新行）。Task 5 评审 Minor ③：判定口径只在 lib 定义一次，气泡侧
- * 不再自备一份正则（二次滚动 `a#roll1#roll2` 同样命中——后缀在最右端）。
- */
-export function isRollStreamId(streamSessionId: string): boolean {
-  return ROLL_SUFFIX_RE.test(streamSessionId);
-}
 
 /**
  * 已滚动的基础 streamSessionId 集（Task 5 旧气泡定格判定键）：行 ssi 带
  * '#roll<N>' 后缀 → 其前缀（被滚动的那一代 ssi）入集。二次滚动时两代前缀
  * 都在集（a#roll1 滚为 a#roll1#roll2 → 'a' 与 'a#roll1' 都视为已滚动）。
- * 无 roll 行 → 空集（普通会话零影响）。
+ * 无 roll 行 → 空集（普通会话零影响）。滚动后缀正则的形态细则（二次滚动、
+ * 'rollback' 不误命中）由 collectRolledStreamIds 的用例覆盖。
  */
 export function collectRolledStreamIds(messages: ImMessage[]): Set<string> {
   const rolled = new Set<string>();

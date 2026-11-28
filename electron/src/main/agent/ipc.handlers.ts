@@ -86,7 +86,8 @@ export async function removeAgentMember(instanceId: string): Promise<RemoveMembe
   if (!result.ok) {
     return result;
   }
-  await stopAgentRuntime(instanceId);
+  // 用户动作：成员移除（AL-R21 触发源）
+  await stopAgentRuntime(instanceId, { by: 'user', cause: '成员移除' });
   await deleteSecret(`agent.${instanceId}.api_key_override`).catch(() => {});
   logger.info('Agent 成员已移除', { instanceId });
   return result;
@@ -313,7 +314,8 @@ export function registerAgentHandlers(): void {
   });
 
   ipcMain.handle('agent:stop', async (_evt, instanceId: string) => {
-    await stopAgentRuntime(instanceId);
+    // 用户动作：停止按钮（AL-R21 触发源）
+    await stopAgentRuntime(instanceId, { by: 'user', cause: '用户停止' });
     return { ok: true };
   });
 

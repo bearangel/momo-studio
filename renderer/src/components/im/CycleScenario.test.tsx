@@ -73,10 +73,12 @@ vi.mock('../../stores/workspace.store', () => ({
   useWorkspaceStore: (selector: (s: typeof workspaceState) => unknown) => selector(workspaceState),
 }));
 vi.mock('../../stores/stream.store', () => ({
+  // mock 形状对齐真实 zustand store 接口：selector + subscribe（流式贴底）+
+  // getState（Task 11 组渲染的段反查表经 getState 非响应式读流表，缺方法会崩）
   useStreamStore: Object.assign(
     (selector: (s: { streams: Map<string, unknown> }) => unknown) =>
       selector({ streams: new Map() }),
-    { subscribe: () => () => {} },
+    { subscribe: () => () => {}, getState: () => ({ streams: new Map() }) },
   ),
 }));
 vi.mock('../../lib/useBotNames', () => ({

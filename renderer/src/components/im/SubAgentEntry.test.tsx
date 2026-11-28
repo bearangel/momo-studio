@@ -1,7 +1,7 @@
 // renderer/src/components/im/SubAgentEntry.test.tsx
 //
 // SubAgentEntry 组件契约（P3 spec 2026-11-24-single-turn-response §9.1-§9.3，锁 9 组件面）：
-//   - 8 主态 + 回落 7 值的图标/色调渲染（icon/label/tone 单源 entryVisualFor——
+//   - 8 主态 + 回落 8 值（派发不等待新增 dispatched 格）的图标/色调渲染（icon/label/tone 单源 entryVisualFor——
 //     组件零映射表；label 不进可见文本〔§9.1 行形态五段无状态文字位，预览 A/D 组
 //     同口径〕，只作整行 aria-label 的状态位来源（终审 M-6）；测试按 svg 类名 +
 //     容器 toneCls 逐值断言，另有一条可达名断言锁 label 接线）
@@ -270,7 +270,7 @@ describe('SubAgentEntry — 8 主态渲染（§9.2 表一：icon + toneCls 逐�
   });
 });
 
-describe('SubAgentEntry — 回落 7 值（§9.2 表二：派单空窗/历史会话）', () => {
+describe('SubAgentEntry — 回落 8 值（§9.2 表二：派单空窗/历史会话）', () => {
   const cases: Array<{
     status: AggregatedDispatch['status'];
     icon: string;
@@ -286,6 +286,10 @@ describe('SubAgentEntry — 回落 7 值（§9.2 表二：派单空窗/历史会
     { status: 'timeout', icon: 'lucide-circle-x', toneCls: 'bg-status-error-tint text-status-error' },
     { status: 'aborted', icon: 'lucide-circle-slash', toneCls: 'bg-surface-3 text-secondary' },
     { status: 'delegated', icon: 'lucide-send', toneCls: 'bg-surface-3 text-secondary' },
+    // 派发不等待（设计 2026-11-26 §6.2）：派出确认即子 agent 在途——组件级补格，
+    // 与 lib FALLBACK_VISUAL.dispatched（loader/执行中/warning）同源（此前 lib 已识别、
+    // 组件级回落表漏锁）
+    { status: 'dispatched', icon: 'lucide-loader-circle', toneCls: 'bg-status-warning-tint text-status-warning', spin: true },
   ];
 
   it.each(cases)('taskId 缺 + 段 status=$status → $icon + $toneCls（不崩溃）', ({ status, icon, toneCls, spin }) => {
@@ -553,10 +557,18 @@ describe('SubAgentEntry — 元信息（§9.1 右侧：进行中/已结束/缺�
   });
 });
 
-describe('SubAgentEntry — 冻结快照（Task 5 气泡断开衔接：capture-on-flip）', () => {
+// ────────────────────────────────────────────────────────────────────────────
+// 【退役说明】Task 11（spec 2026-11-26-autonomous-leader-continuous-reply §7.6）：
+// 原「冻结快照（Task 5 气泡断开衔接：capture-on-flip）」describe 随本提交退役
+// ——frozen 属性与 capture-on-flip 从 SubAgentEntry 一并删除，组内条目始终取
+// 链的实时态。断言意图迁移：live 条目随链推进更新的对照用例改写为纯 live 用例
+// （下方「条目随链推进更新」，断言不变——accent → success）；定格相关三条
+// （mount 快照 / capture-on-flip / 空窗定格）锁的行为本身随设计退役。
+// ────────────────────────────────────────────────────────────────────────────
+describe('SubAgentEntry — 条目随链推进更新（live 实时态，Task 11 改写版）', () => {
   /**
-   * 定格断言基准时刻：冻结系统时钟（Task 6 双 ws 并发实测——collect→run 间隔
-   * 可达数秒，`12分 34秒` 会漂成 `35秒` 假红）。冻结后 startedAt 差值恒定。
+   * 断言基准时刻：冻结系统时钟（沿用原 frozen 对照用例的防漂移手法——双 ws
+   * 并发跑时 collect→run 间隔可达数秒，耗时断言会假红）。
    */
   let NOW = Date.now();
 
@@ -570,7 +582,7 @@ describe('SubAgentEntry — 冻结快照（Task 5 气泡断开衔接：capture-o
     vi.useRealTimers();
   });
 
-  /** 断开时刻的链路：执行中 + 工具 5 次 */
+  /** 链路（执行中）：in_progress + active + 工具 5 次 */
   function seedActiveChain(): void {
     seedChain(
       makeTask({ id: TASK_ID, status: 'in_progress', startedAt: NOW - 754_000 }),
@@ -578,10 +590,7 @@ describe('SubAgentEntry — 冻结快照（Task 5 气泡断开衔接：capture-o
     );
   }
 
-  /** 链推进后的链路：已验收（terminal/completed）+ 工具 9 次。
-   *  终审 M-2：区间必须物理可能（完成晚于开始）——旧 fixture 的 completedAt
-   *  早于 startedAt，被 clamp 成「0分 00秒」，使下方 `queryByText('18分 40秒')`
-   *  负断言恒真（不校验任何东西）。真实区间 = 18分 40秒，负断言才有效对照。 */
+  /** 链推进后的链路：已验收（terminal/completed）+ 工具 9 次（区间物理可能） */
   function seedCompletedChain(): void {
     seedChain(
       makeTask({
@@ -594,31 +603,7 @@ describe('SubAgentEntry — 冻结快照（Task 5 气泡断开衔接：capture-o
     );
   }
 
-  it('frozen：mount 时快照 visual + 元信息，链随后推进行不变（旧气泡定格）', () => {
-    seedActiveChain();
-    const { container, rerender } = render(
-      <SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={2} frozen />,
-    );
-    expect(container.querySelector('button')!.className).toContain('bg-surface-active');
-    expect(screen.getByText('12分 34秒 · 工具 5 次')).toBeInTheDocument();
-    // 定格条目不再转（评审 Minor：已断开的旧气泡不该还在「活」转——冻结即静止）
-    const frozenIcon = container.querySelector('svg.lucide-loader-circle');
-    expect(frozenIcon).not.toBeNull();
-    expect(frozenIcon!.getAttribute('class') ?? '').not.toContain('animate-spin');
-
-    act(() => {
-      seedCompletedChain();
-    });
-    rerender(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={2} frozen />);
-
-    // 定格：仍执行中视觉 + 断开时刻元信息（不被链推进改写为已验收 / 18分 40秒）
-    expect(container.querySelector('button')!.className).toContain('bg-surface-active');
-    expect(container.querySelector('button')!.className).not.toContain('bg-status-success-tint');
-    expect(screen.getByText('12分 34秒 · 工具 5 次')).toBeInTheDocument();
-    expect(screen.queryByText('18分 40秒')).not.toBeInTheDocument();
-  });
-
-  it('对照：frozen 缺省（false）时随链推进更新（accent → success）', () => {
+  it('live 条目随链推进更新（accent 执行中 → success 已验收）', () => {
     seedActiveChain();
     const { container, rerender } = render(
       <SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />,
@@ -629,38 +614,6 @@ describe('SubAgentEntry — 冻结快照（Task 5 气泡断开衔接：capture-o
     });
     rerender(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />);
     expect(container.querySelector('button')!.className).toContain('bg-status-success-tint');
-  });
-
-  it('capture-on-flip：frozen 由 false 翻 true 时取翻转那一刻的值（此后不再跟随）', () => {
-    seedActiveChain();
-    const { container, rerender } = render(
-      <SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />,
-    );
-    // 翻转前链已推进一档（工具 7 次）——快照应取翻转时刻的 7 而非 mount 时的 5
-    act(() => {
-      useLaneStore.setState({
-        laneStatusByTask: new Map([[TASK_ID, makeLane({ taskId: TASK_ID, phase: 'active', toolCalls: 7 })]]),
-      });
-    });
-    rerender(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} frozen />);
-    expect(screen.getByText('12分 34秒 · 工具 7 次')).toBeInTheDocument();
-
-    // 翻转后再推进 → 冻结
-    act(() => {
-      seedCompletedChain();
-    });
-    rerender(<SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} frozen />);
-    expect(container.querySelector('button')!.className).toContain('bg-surface-active');
-    expect(screen.getByText('12分 34秒 · 工具 7 次')).toBeInTheDocument();
-  });
-
-  it('frozen + 派单空窗（taskId 缺 → 回落段状态）同样定格段状态视觉', () => {
-    const { container } = render(
-      <SubAgentEntry segment={makeDispatch({ status: 'executing' })} taskId={undefined} cycleNo={null} frozen />,
-    );
-    // 回落 executing = warning + Loader2（快照不改变回落路径）
-    expect(container.querySelector('button')!.className).toContain('bg-status-warning-tint');
-    expect(container.querySelector('svg.lucide-loader-circle')).not.toBeNull();
   });
 });
 

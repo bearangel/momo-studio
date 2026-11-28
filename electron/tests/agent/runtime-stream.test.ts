@@ -21,7 +21,7 @@ vi.mock('../../src/main/agent/llm-provider', () => ({
 import { createLLMProvider } from '../../src/main/agent/llm-provider';
 import { runChatLoop, type RuntimeContext, type RunChatLoopStats } from '../../src/main/agent/runtime-entry';
 import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
-import { executeDispatch, handleTaskReply } from '../../src/main/agent/dispatch-wait';
+import { executeDispatch, handleTaskReply, waitForTaskReply } from '../../src/main/agent/dispatch-wait';
 import { formatBudgetHint } from '../../src/main/agent/prompt-hints';
 import { buildToolRegistry } from '../../src/main/agent/tools';
 import {
@@ -515,13 +515,23 @@ describe('dispatch 共享预算扣减', () => {
       subAgents: [{ slug: 'researcher', assignmentId: 'inst-researcher', description: 'Research' }],
     });
 
-    const dispatchPromise = executeDispatch(
-      'researcher', '帮我查资料', config, undefined, undefined, boundarySessId,
-    );
+    // 派发不等待（2026-11-26 §6.2）后 executeDispatch 不再注册等待——
+    // waitForTaskReply（wait_chains 的阻塞等待原语）承载回执形状锁
+    executeDispatch('researcher', '帮我查资料', config, undefined, undefined, boundarySessId);
 
     const dispatchContent = findInternalEventContent('io.momo-studio.dispatch') as {
       task_id: string;
     };
+    const p = waitForTaskReply(
+      dispatchContent.task_id,
+      'researcher',
+      config,
+      boundarySessId,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    );
     handleTaskReply({
       task_id: dispatchContent.task_id,
       body: '资料已找到',
@@ -529,7 +539,7 @@ describe('dispatch 共享预算扣减', () => {
       tool_calls_used: 5,
     });
 
-    const result = await dispatchPromise;
+    const result = await p;
     expect(result).toEqual({ taskId: dispatchContent.task_id, status: 'completed', body: '资料已找到', toolCallsUsed: 5 });
   });
 
@@ -539,20 +549,28 @@ describe('dispatch 共享预算扣减', () => {
       subAgents: [{ slug: 'researcher', assignmentId: 'inst-researcher', description: 'Research' }],
     });
 
-    const dispatchPromise = executeDispatch(
-      'researcher', '任务', config, undefined, undefined, boundarySessId,
-    );
+    executeDispatch('researcher', '任务', config, undefined, undefined, boundarySessId);
 
     const dispatchContent = findInternalEventContent('io.momo-studio.dispatch') as {
       task_id: string;
     };
+    const p = waitForTaskReply(
+      dispatchContent.task_id,
+      'researcher',
+      config,
+      boundarySessId,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+    );
     handleTaskReply({
       task_id: dispatchContent.task_id,
       body: '完成了',
       status: 'completed',
     });
 
-    const result = await dispatchPromise;
+    const result = await p;
     expect(result).toEqual({ taskId: dispatchContent.task_id, status: 'completed', body: '完成了', toolCallsUsed: 0 });
   });
 });
@@ -616,23 +634,9 @@ describe('v1.4 嵌套：dispatch 流式 chip', () => {
       [{ type: 'text', content: '汇总完成' }, { type: 'done', finishReason: 'stop' }],
     ]);
 
-    // process.send 拦截 dispatch 内部事件，自动回 task_reply 来 resolve pending。
-    // executeDispatch 同步注册 pending 后同步 send——事件到达时 pending 已就绪。
+    // 派发不等待（2026-11-26 §6.2）后回执不再驱动工具结果——只拦截记录内部
+    // 事件，不再注入 task_reply（回执迟到 warn 是噪声）
     const dispatchInterceptor = (msg: unknown): boolean => {
-      const m = msg as { type?: string; eventType?: string; content?: { task_id?: string } };
-      if (m?.type === 'momo-internal-event' && m.eventType === 'io.momo-studio.dispatch') {
-        const taskId = m.content?.task_id;
-        if (taskId) {
-          setTimeout(() => {
-            handleTaskReply({
-              task_id: taskId,
-              body: '资料已找到',
-              status: 'completed',
-              tool_calls_used: 0,
-            });
-          }, 0);
-        }
-      }
       sentChunks.push(msg);
       return true;
     };
@@ -675,20 +679,6 @@ describe('v1.4 嵌套：dispatch 流式 chip', () => {
       [{ type: 'text', content: '汇总完成' }, { type: 'done', finishReason: 'stop' }],
     ]);
     const dispatchInterceptor = (msg: unknown): boolean => {
-      const m = msg as { type?: string; eventType?: string; content?: { task_id?: string } };
-      if (m?.type === 'momo-internal-event' && m.eventType === 'io.momo-studio.dispatch') {
-        const taskId = m.content?.task_id;
-        if (taskId) {
-          setTimeout(() => {
-            handleTaskReply({
-              task_id: taskId,
-              body: '资料已找到',
-              status: 'completed',
-              tool_calls_used: 0,
-            });
-          }, 0);
-        }
-      }
       sentChunks.push(msg);
       return true;
     };
@@ -708,7 +698,7 @@ describe('v1.4 嵌套：dispatch 流式 chip', () => {
     expect(toolCallChunk.subAgentName).not.toContain('什么都可以问');
   });
 
-  it('dispatch 成功后 tool_result chunk 携带 subStatus=completed', async () => {
+  it('dispatch 派出后 tool_result chunk 携带非终态 subStatus=dispatched', async () => {
     const toolCall = {
       id: 'c1',
       name: 'dispatch:researcher',
@@ -721,15 +711,6 @@ describe('v1.4 嵌套：dispatch 流式 chip', () => {
     ]);
 
     const dispatchInterceptor = (msg: unknown): boolean => {
-      const m = msg as { type?: string; eventType?: string; content?: { task_id?: string } };
-      if (m?.type === 'momo-internal-event' && m.eventType === 'io.momo-studio.dispatch') {
-        const taskId = m.content?.task_id;
-        if (taskId) {
-          setTimeout(() => {
-            handleTaskReply({ task_id: taskId, body: 'ok', status: 'completed', tool_calls_used: 0 });
-          }, 0);
-        }
-      }
       sentChunks.push(msg);
       return true;
     };
@@ -747,7 +728,8 @@ describe('v1.4 嵌套：dispatch 流式 chip', () => {
       (c) => c.type === 'tool_result',
     ) as { subStatus?: string; success: boolean };
     expect(toolResultChunk.success).toBe(true);
-    expect(toolResultChunk.subStatus).toBe('completed');
+    // 派发不等待（2026-11-26 §6.2）：成功结果是非终态 dispatched（子 agent 仍在跑）
+    expect(toolResultChunk.subStatus).toBe('dispatched');
   });
 
   it('子 agent start chunk 携带 parentStreamSessionId + subAgentName/Avatar', async () => {

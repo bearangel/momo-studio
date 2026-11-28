@@ -643,6 +643,31 @@ describe('RunPanel 未分组兜底组', () => {
   });
 });
 
+// ── 回执行进对话流（spec 2026-11-26-autonomous-leader-continuous-reply §7.8）：
+// 带合法结构化标记的回执行从此是顶层行（进对话流）——本用例锁它**仍留在链卡
+// body**（顶层口径变化后链卡收集条件同步豁免回执行，运行面板承载不回退）。
+describe('RunPanel 回执行标记口径', () => {
+  it('回执行进对话流后仍留在链卡 body', () => {
+    setCollabSession([
+      makeMsg({
+        id: 'rc-meta',
+        sender: 'system',
+        taskId: 'T-meta',
+        body: '【dispatch 回执自动送达】任务链 T-meta（第 1 轮）已完成。',
+        contextJson: '{"kind":"receipt","taskId":"T-meta","round":1,"status":"completed"}',
+      }),
+    ]);
+    taskState.tasks = [makeTask('T-meta', 'completed', '带标记链')];
+    render(<RunPanel />);
+    const ungrouped = screen.getByTestId('run-cycle-ungrouped');
+    // 展开链卡（既有链卡用例的查询方式：fireEvent 点头行 → run-chain-body 在场）
+    fireEvent.click(within(ungrouped).getByTestId('run-chain-header'));
+    expect(within(ungrouped).getByTestId('run-chain-body').textContent).toContain(
+      '任务链 T-meta（第 1 轮）已完成',
+    );
+  });
+});
+
 // ── P2 停止切片 Task 2：user_ended 变体标签（预览 D 组钉死值）──────────────
 describe('RunPanel 汇总变体标签（P2 停止切片 Task 2）', () => {
   it('user_ended 历史组标签「用户停止」（旧「用户结束」退役）；interrupted verdict 卡照常配对渲染', () => {

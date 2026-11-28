@@ -199,6 +199,9 @@ function semverCompare(a: string, b: string): number {
 }
 
 const hub = {
+  /** 场景 16 的成员 slug（fixture 与派发剧本共用的单一事实源——线上工具名由
+   *  `dispatch:${slug}` 按消毒规则推导，见 leader-dispatch-member 剧本步） */
+  e2eFlowMemberSlug: 'e2e-flow-member',
   server: null as HttpServer | null,
   baseUrl: '',
   /** slug → 资源（type + 归属 + 全版本）——M5.0：ownerNodeId 领地判定输入 */
@@ -227,9 +230,10 @@ const hub = {
   /** nodeId → 活跃 ws 连接（定向下发面） */
   conns: new Map<string, WsLike>(),
   allSockets: new Set<WsLike>(),
-  /** mock LLM：SSE 剧本（'deny-write' | 'final-text' | 'hold'，消费即清；hold=T3
-   *  worker 保持 running 无终态——单 chunk 后 SSE 挂起不收尾） */
-  llmScript: [] as Array<'deny-write' | 'final-text' | 'hold'>,
+  /** mock LLM：SSE 剧本（消费即清；hold=T3 worker 保持 running 无终态——单 chunk
+   *  后 SSE 挂起不收尾；leader-dispatch-member=场景 16 派发工具调用；
+   *  member-done=场景 16 成员延迟完成；wake-final=场景 16 叫起续写） */
+  llmScript: [] as Array<'deny-write' | 'final-text' | 'hold' | 'leader-dispatch-member' | 'member-done' | 'wake-final'>,
   /** M4.0 T3：委派账本（taskId → 路由元数据——task.delegate 记账，answer/progress 定向用） */
   delegations: new Map<string, { leaderNodeId: string; workerNodeId: string; workspaceName: string }>(),
   /** task.answer 收包记录（leader 决策对账断言面） */
@@ -696,23 +700,59 @@ async function startMockHub(): Promise<void> {
         setTimeout(() => res.end(), 300_000);
         return;
       }
-      if (step === 'dead-think') {
-        // D3（验收报告 2026-10-31 T14/T15）：死流剧本——一条 thinking delta 后
-        // 挂起不收尾（无 FIN/RST 的 socket 黑洞语义，300s 安全阀同 hold）
+      if (step === 'member-done') {
+        // 场景 16（派发不等待改写）：成员延迟完成——给「外框等待态」留出可断言
+        // 的时间窗（队长收工在先、成员返回在后，≥5s）
         res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
-        res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: '开始深度思考大任务……' } }] })}\n\n`);
-        setTimeout(() => res.end(), 300_000);
+        setTimeout(() => {
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '成员任务已完成。' } }] })}\n\n`);
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+        }, 5_000);
+        return;
+      }
+      if (step === 'wake-final') {
+        // 场景 16：回执叫起的续写回合——文本带区分标记，供「续写落框」断言
+        res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: '已收到子 agent 结果，汇总完成。' } }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: {}, finish_reason: 'stop' }] })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
         return;
       }
       if (step === 'leader-dispatch-member') {
-        // D3 场景 16：leader 回合派发（工具名用 wire 形态 dispatch_<slug>——
-        // provider 层 codec 消毒后回映内部 dispatch:<slug>）
+        // 场景 16：队长回合派发。线上工具名的来源（llm-provider.ts:98 消毒规则
+        // + ToolNameCodec）：内部动态工具名 `dispatch:<slug>` 出站经
+        // `name.replace(/[^a-zA-Z0-9_-]/g, '_')` 消毒——**保留集合含连字符**
+        // （字符类末尾的 `-` 是字面连字符），只有冒号被替换为下划线。故 slug
+        // hub.e2eFlowMemberSlug 的线上名是 `dispatch_e2e-flow-member`（连字符
+        // 保留，基线 18a0d256 的 `dispatch_e2e-stop-member` 同构旁证）。该规则
+        // 的可执行锁在 tests/agent/llm-provider.test.ts 的「带连字符 slug 的
+        // dispatch 工具名」用例——此处**按同一条规则计算**线上名（不手抄字面
+        // 量），slug 改动会自动跟着变；下方的 tools 前置断言是第二道防线，
+        // 名字对不上时当场报错（未知名经 decode 原样透传 → 未知工具不派发 →
+        // 场景静默走不下去）。
+        const wireToolName = `dispatch:${hub.e2eFlowMemberSlug}`.replace(/[^a-zA-Z0-9_-]/g, '_');
         const args = JSON.stringify({ task: '写一个大文件' });
         const chunks = [
-          { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_e2e_d3_dispatch', function: { name: 'dispatch_e2e-stop-member', arguments: '' } }] } }] },
+          { choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_e2e_d3_dispatch', function: { name: wireToolName, arguments: '' } }] } }] },
           { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: args } }] } }] },
           { choices: [{ delta: {}, finish_reason: 'tool_calls' }] },
         ];
+        // 前置检查（第二道防线）：队长本轮请求的 tools 面里必须确有这个名字
+        // （请求已先经上方 hub.llmRequests 记录）。失败返回 400——provider 的
+        // 重试判定只对 429/500/502/503 重试（RETRYABLE_STATUS），400 不在集合内
+        // → 当场失败不自动重试，重试会吃掉后续剧本步
+        const leaderReq = hub.llmRequests.at(-1);
+        if (!leaderReq || !leaderReq.tools.includes(wireToolName)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({
+            error: 'e2e 剧本前置断言失败：本轮请求 tools 面无 ' + wireToolName +
+              '（fixture slug 与剧本漂移？实际 tools=' + JSON.stringify(leaderReq?.tools ?? []) + '）',
+          }));
+          return;
+        }
         res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8' });
         for (const c of chunks) res.write(`data: ${JSON.stringify(c)}\n\n`);
         res.write('data: [DONE]\n\n');
@@ -2136,11 +2176,12 @@ test.describe.serial('hub 分发链 / readonly 即时拒 / 版本链（M2.3 Task
     expect(unresolved.filter((u) => u.startsWith('modelBinding:'))).toEqual([]);
   });
 
-  test('场景16 D3 止损全链：本地团队会话派发死流成员 → UI 点击子任务停止 → 秒级中断（真实 App + 真实子进程 + 真实 abort）', async () => {
+  test('场景16 派发不等待全链：派发后队长收工 → 外框显示等待子 agent 返回 → 回执行出现在框内 → 队长被叫起续写（真实 App + 真实子进程）', async () => {
     test.setTimeout(240_000);
     expect(winBHitl, '依赖场景3/7 的实例 B').not.toBeNull();
 
-    const D3_MEMBER = 'D3 死流成员';
+    const D3_MEMBER = 'D3 派发成员';
+    const D3_LEADER = 'D3 派发队长';
 
     // B 侧 fixture：mock LLM provider + leader/member 双 agent + 团队 + 本地协作会话
     const d3SessionId = await winBHitl!.evaluate(async ([llmBase, wsName]) => {
@@ -2173,34 +2214,36 @@ test.describe.serial('hub 分发链 / readonly 即时拒 / 版本链（M2.3 Task
           defaultModel: 'e2e-mock-model', platform: 'openai',
         });
       const leader = await w.api.agent.createCustom({
-        name: 'D3 止损队长', slug: 'e2e-stop-leader', description: 'd3 stop leader fixture',
-        systemPrompt: '你是 D3 止损队长，负责派发。', scope: 'global',
+        name: D3_LEADER, slug: 'e2e-flow-leader', description: 'd3 flow leader fixture',
+        systemPrompt: `你是${D3_LEADER}，负责派发与汇总。`, scope: 'global',
         modelProviderId: prov.id, modelName: 'e2e-mock-model',
       });
       const member = await w.api.agent.createCustom({
-        name: 'D3 死流成员', slug: 'e2e-stop-member', description: 'd3 dead-stream member fixture',
-        systemPrompt: '你是 D3 死流成员。', scope: 'global',
+        name: D3_MEMBER, slug: hub.e2eFlowMemberSlug, description: 'd3 flow member fixture',
+        systemPrompt: `你是${D3_MEMBER}。`, scope: 'global',
         modelProviderId: prov.id, modelName: 'e2e-mock-model',
       });
-      const lm = await w.api.agent.assign(ws.id, leader.id, 'agent-e2e-stop-leader-01');
-      const mm = await w.api.agent.assign(ws.id, member.id, 'agent-e2e-stop-member-01');
+      const lm = await w.api.agent.assign(ws.id, leader.id, 'agent-e2e-flow-leader-01');
+      const mm = await w.api.agent.assign(ws.id, member.id, 'agent-e2e-flow-member-01');
       const team = await w.api.team.create(ws.id, {
-        name: 'e2e 止损组',
+        name: 'e2e 派发组',
         memberInstanceIds: [lm.instanceId, mm.instanceId], leaderInstanceId: lm.instanceId,
       });
-      const sess = await w.api.session.createCollab(ws.id, 'D3 止损验证', { type: 'team', teamId: team.id });
+      const sess = await w.api.session.createCollab(ws.id, 'D3 派发验证', { type: 'team', teamId: team.id });
       return sess.id;
     }, [`${hub.baseUrl}/v1`, WS_NAME] as const);
 
-    // 剧本：leader 派发 → 成员死流（thinking 后静默）→ leader 收到失败回执后收尾
-    hub.llmScript = ['leader-dispatch-member', 'dead-think', 'final-text'];
+    // 剧本：队长 r1 派发（工具调用，立即返回确认）→ r2 收工终文；成员延迟 5s
+    // 完成（给「外框等待态」留出可断言窗口）→ 回执叫起队长 r3 续写（区分文本）。
+    // 其后轮次（提醒/交接，如触发）走剧本耗尽的默认终文
+    hub.llmScript = ['leader-dispatch-member', 'final-text', 'member-done', 'wake-final'];
     const d3Base = hub.llmRequests.length;
 
     // B 切到该会话：先回会话导航（场景15 后 B 停在看板），再点会话行
     await winBHitl!.getByRole('button', { name: '会话', exact: true }).click();
-    await winBHitl!.getByText('D3 止损验证').first().click();
+    await winBHitl!.getByText('D3 派发验证').first().click();
 
-    // 发消息触发 leader 接待 → 派发 → 成员进入死流
+    // 发消息触发队长接待 → 派发（不等待）
     await winBHitl!.evaluate(async (sessionId) => {
       const w = window as unknown as {
         api: { session: { send(sessionId: string, body: string): Promise<unknown> } };
@@ -2208,49 +2251,38 @@ test.describe.serial('hub 分发链 / readonly 即时拒 / 版本链（M2.3 Task
       await w.api.session.send(sessionId, '开始执行');
     }, d3SessionId);
 
-    // 成员的死流 LLM 请求已到达（system 含成员 prompt 标记——证明子进程已 spawn
-    // 并阻塞在死流读循环中，而非尚未启动）
+    // ── 拍 1（派发后队长收工）：队长的收工终文轮（第 2 次流式请求）已到达——
+    //    派发不等待的直接证据：队长在成员尚未返回时即开启收工轮（INV-5 不被拦截；
+    //    旧阻塞模型下队长此时仍挂起在 dispatch 等待上，不会发起第二次请求）
     await expect
-      .poll(() => hub.llmRequests.slice(d3Base).some((r) => r.stream && r.system.includes('D3 死流成员')), {
-        timeout: 60_000, intervals: [1000], message: '成员子进程应发出死流 LLM 请求',
+      .poll(() => hub.llmRequests.slice(d3Base).filter((r) => r.stream && r.system.includes(D3_LEADER)).length, {
+        timeout: 60_000, intervals: [1000], message: '队长应在派发后开启收工终文轮（第 2 次流式请求）',
       })
-      .toBe(true);
+      .toBe(2);
 
-    // 子 agent 条目（P3 SubAgentEntry）忙态在场：条目行内旋转 Loader2
-    // （12px lucide-loader-circle）可见即证明条目渲染且链在途——旧 chip 的
-    // 行内停止按钮已随条目退役（P3-R8：单链停止唯一保留面 = 在途任务面板）
-    const entry = winBHitl!.locator('button', { hasText: D3_MEMBER }).first();
-    await expect(entry.locator('svg.lucide-loader-circle')).toBeVisible({ timeout: 30_000 });
+    // ── 拍 2（外框等待态，§7.4 + Task 11 testid）：回复组各行已结束、周期内仍有
+    //    在途链 → 组级状态行显示「等待 1 个子 agent 返回」+ 自动续写提示
+    const groupBox = winBHitl!.locator('[data-testid="reply-group-box"]').first();
+    const groupStatus = groupBox.locator('[data-testid="reply-group-status"]');
+    await expect(groupStatus).toContainText('等待 1 个子 agent 返回', { timeout: 30_000 });
+    await expect(groupStatus).toContainText('结果到了主 agent 会自动接着回复', { timeout: 10_000 });
 
-    // 打开「在途任务」面板（会话头部入口）→ 行内停止按钮
-    await winBHitl!.getByRole('button', { name: /在途任务/ }).first().click();
-    const stopBtn = winBHitl!.locator(`button[aria-label="停止 ${D3_MEMBER} 的任务"]`).first();
-    await expect(stopBtn).toBeVisible({ timeout: 30_000 });
+    // ── 拍 3（回执行即时落库且在框内，D11 / §7.1）：成员完成（延迟剧本）→ 回执
+    //    落行进对话流——回执行行（ReceiptRow，可达名含成员名与状态词「已返回」）
+    //    出现在回复组外框之内
+    const receiptInGroup = groupBox.locator('button').filter({ hasText: D3_MEMBER }).filter({ hasText: '已返回' });
+    await expect(receiptInGroup.first()).toBeVisible({ timeout: 90_000 });
 
-    // ── 被测动作：UI 点击子任务停止（真实 click → IPC → cancelChain → 广播 →
-    //    真实子进程 abort → 真实 fetch 中断）──
-    const t0 = Date.now();
-    await stopBtn.click();
-
-    // 条目离开忙态翻终态（≤15s——报告病理是 7 分钟无效）。中断经失败回执
-    // 落态：子流 abort → task_reply failed → 条目状态图标翻终态
-    // （lucide-circle-x 失败 / lucide-circle-slash 已中断——条目无状态文字，
-    // 按图标类断言）
-    let flipped = false;
-    for (let i = 0; i < 30 && !flipped; i++) {
-      await winBHitl!.waitForTimeout(500);
-      const statusIconCls = await entry.locator('svg').first().getAttribute('class') ?? '';
-      flipped = statusIconCls.includes('lucide-circle-x') || statusIconCls.includes('lucide-circle-slash');
-    }
-    expect(flipped, '子任务停止应秒级生效：条目离开执行中翻终态').toBe(true);
-    const elapsed = Date.now() - t0;
-    expect(elapsed, `止损耗时 ${elapsed}ms 应 < 15s`).toBeLessThan(15_000);
-
-    // leader 收到失败回执后收尾（final-text）——回合不悬死
+    // ── 拍 4（队长被叫起续写，§6.7）：回执叫起队长的续写回合（第 3 次流式请求），
+    //    续写文本（区分标记）落在同一回复组外框之内（INV-7：外框只在用户消息处
+    //    断开——叫起回合不再另起一个气泡）。用下限断言：续写回合（r3）只出文本
+    //    不验收，收工即触发 D22 收尾提醒（r4 紧随其后），r3→r4 是亚秒级窗口，
+    //    轮询可能从 2 直接跳过 3——精确相等会漏拍
     await expect
-      .poll(() => hub.llmRequests.slice(d3Base).some((r) => r.stream && r.system.includes('D3 止损队长') && hub.llmRequests.indexOf(r) > d3Base + 1), {
-        timeout: 30_000, intervals: [1000], message: 'leader 应回执驱动第二回合（final-text）',
+      .poll(() => hub.llmRequests.slice(d3Base).filter((r) => r.stream && r.system.includes(D3_LEADER)).length, {
+        timeout: 60_000, intervals: [1000], message: '回执应叫起队长的续写回合（第 3 次流式请求）',
       })
-      .toBe(true);
+      .toBeGreaterThanOrEqual(3);
+    await expect(groupBox.getByText('已收到子 agent 结果，汇总完成。').first()).toBeVisible({ timeout: 60_000 });
   });
 });
