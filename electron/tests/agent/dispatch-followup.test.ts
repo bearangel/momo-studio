@@ -726,8 +726,10 @@ describe('会话停止（队长空闲）后被停的链可追问（终审 N1 流
     );
     expect(receiptRows).toHaveLength(0);
 
-    // ④ 队长运行时是常驻的（上一回合收尾时周期已闭合 → 不 releaseResident）；
-    //    同一进程的下一回合启动：无 cycleCtx 的顶层回合（taskId=null）清本会话标记
+    // ④ 队长运行时是常驻的（上一回合收尾时周期未闭合、它仍是该会话的队长 →
+    //    hasWaitingDispatchWork 命中 → releaseResident：入常驻表不 kill，下一回合
+    //    acquire 优先复用同一进程，模块态原样）；同一进程的下一回合启动：无
+    //    cycleCtx 的顶层回合（taskId=null）清本会话标记
     applyCycleCtxFromTaskConfig({
       type: 'task-config',
       taskId: null,

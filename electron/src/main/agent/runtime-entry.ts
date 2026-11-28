@@ -2616,8 +2616,10 @@ function buildImageTurnPayload(cfg: TaskConfig): ImageTurnPayload | undefined {
  *      的等待注册即刻免 stage 超时 / wait_chains 的链集准入判定数据源）
  *   2) cacheReplayReceipts：非在途链回执灌入缓存（wait_chains 命中即返，已出
  *      结果的链绝不空等）
- * 缺 cycleCtx 或 executionSessionId 空串（旧 task-config / 子任务派发 /
- * WarmPool 预 spawn 占位）→ no-op 不抛。幂等：applyCycleContext 同值 no-op、
+ * executionSessionId 空串（旧 task-config / WarmPool 预 spawn 占位）→ no-op
+ * 不抛。缺 cycleCtx 时（AL-R41，终审修复波）：顶层回合（taskId === null）
+ * 清掉本会话的全部本地在途标记——会话没有未闭合周期，不可能有合法在途链;
+ * 子任务派发回合（taskId 非空）no-op。幂等：applyCycleContext 同值 no-op、
  * 缓存同 taskId 重写即覆盖（与主进程 cycle-context IPC 通知互通——先到的
  * 通知先立语境，重放的链集快照按锚点行幂等替换）。
  */
@@ -2654,7 +2656,8 @@ export async function runTaskChatLoop(
   // P1 Task 8（设计 §6.7）：新回合周期语境应用——必须在首次 LLM 请求前
   //（runChatLoop 内部发起全部 LLM 请求）：周期语境表先立，本回合 dispatch 的
   // 等待注册即刻免 stage 超时；非在途链回执先入缓存，wait_chains 命中即返。
-  // 无 cycleCtx（旧 task-config / 子任务派发）no-op。接线锁：
+  // 无 cycleCtx：顶层回合清本会话的在途标记（AL-R41），子任务派发回合 no-op。
+  // 接线锁：
   // tests/agent/cycle-turn-start.test.ts「runTaskChatLoop 接线锁」两用例——
   // 应用点晚于首次 LLM 请求则红。
   applyCycleCtxFromTaskConfig(cfg);
