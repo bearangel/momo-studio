@@ -45,6 +45,26 @@ export function isReceiptStatus(value: unknown): value is ReceiptStatus {
 }
 
 /**
+ * 回执三字段的共用校验段（D2 收敛——parseReceiptMeta 与 parseSteerReceiptMeta
+ * 曾各自复写同三行判定）：taskId 非空字符串 / round 正整数 / status 走枚举
+ * 守卫。全过返回 true（并收窄字段类型）；解析入口的前置分支（context_json 的
+ * JSON 解析 / kind 键）由各解析器自持，判定序不变（taskId → round → status，
+ * 短路即原逐行 return null 的等价展开）。
+ */
+function hasValidReceiptFields(
+  v: { taskId?: unknown; round?: unknown; status?: unknown },
+): v is { taskId: string; round: number; status: ReceiptStatus } {
+  return (
+    typeof v.taskId === 'string' &&
+    v.taskId.length > 0 &&
+    typeof v.round === 'number' &&
+    Number.isInteger(v.round) &&
+    v.round >= 1 &&
+    isReceiptStatus(v.status)
+  );
+}
+
+/**
  * 解析 messages.context_json 的回执结构化标记（§8）。逐字段形状校验：
  * kind='receipt'、taskId 非空字符串、round 正整数、status 四枚举之一——
  * 形状不合（坏 JSON / 非对象 / 缺键 / 非法枚举）返回 null，按无标记处理。
@@ -62,9 +82,7 @@ export function parseReceiptMeta(contextJson: string | null): ReceiptMeta | null
   if (typeof parsed !== 'object' || parsed === null) return null;
   const v = parsed as { kind?: unknown; taskId?: unknown; round?: unknown; status?: unknown };
   if (v.kind !== 'receipt') return null;
-  if (typeof v.taskId !== 'string' || v.taskId.length === 0) return null;
-  if (typeof v.round !== 'number' || !Number.isInteger(v.round) || v.round < 1) return null;
-  if (!isReceiptStatus(v.status)) return null;
+  if (!hasValidReceiptFields(v)) return null;
   return { kind: 'receipt', taskId: v.taskId, round: v.round, status: v.status };
 }
 
@@ -72,24 +90,36 @@ export function parseReceiptMeta(contextJson: string | null): ReceiptMeta | null
  * 解析 steer 事件载荷里内嵌的回执标记（设计 §6.8 落库形状
  * {taskId, round, status}——无 kind 键，与 context_json 标记形状不同源）。
  * 形状校验规则与 parseReceiptMeta 一致（taskId 非空串 / round 正整数 /
- * status 走同一枚举守卫）；形状不合返回 null（按普通用户补充处理，老载荷
- * 无 receipt 字段恒走此分支，历史零行为变化）。
+ * status 走同一枚举守卫，共用 hasValidReceiptFields）；形状不合返回 null
+ * （按普通用户补充处理，老载荷无 receipt 字段恒走此分支，历史零行为变化）。
  */
 export function parseSteerReceiptMeta(value: unknown): ReceiptMeta | null {
   if (typeof value !== 'object' || value === null) return null;
   const v = value as { taskId?: unknown; round?: unknown; status?: unknown };
-  if (typeof v.taskId !== 'string' || v.taskId.length === 0) return null;
-  if (typeof v.round !== 'number' || !Number.isInteger(v.round) || v.round < 1) return null;
-  if (!isReceiptStatus(v.status)) return null;
+  if (!hasValidReceiptFields(v)) return null;
   return { kind: 'receipt', taskId: v.taskId, round: v.round, status: v.status };
 }
 
 /**
- * 回执行去重键的任务侧部分：`${taskId}#${round}`（spec §6.3 按「会话 + taskId +
- * 轮次」去重；投递队列等后续消费方以此为链回执的身份键）。
+ * 已读确认的线协议匹配键：`${taskId}#${round}`（Task 4 线协议 content =
+ * { task_id, round }，receipt-delivery.onReceiptRead 按 `taskId#round` 匹配，
+ * RouterService 的 receipt_read 事件入口构造）。历史注记（C25 改准）：读侧
+ * 对回执行的去重与投递队列的身份键已升级为 receiptIdentity（taskId#round#
+ * status 三元组，AL-R16）——本函数不再承担去重，只剩线协议匹配一个用途。
  */
 export function receiptKey(taskId: string, round: number): string {
   return `${taskId}#${round}`;
+}
+
+/**
+ * 回执注入进上下文的标签（§6.8 单一来源——D1 收敛）：needs_input → 请求裁决；
+ * 其余三态（completed / failed / cancelled 终态呈现）→ 已返回。runtime-entry
+ * 的 drain 渲染与 turn-reconstructor 的 steer 行重放此前各持一份逐字相同的
+ * 映射，收敛后共用本函数（标签措辞是主 agent 上下文的可见文本，两处漂移即
+ * 「同一回执经两条路径呈现不同标签」）。
+ */
+export function receiptInjectLabel(status: ReceiptStatus): string {
+  return status === 'needs_input' ? '[子 agent 请求裁决] ' : '[子 agent 已返回] ';
 }
 
 // === 收尾交接行的结构化标记（AL-R23，修复环 1） ===

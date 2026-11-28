@@ -49,7 +49,7 @@ import { mapsToUserRole } from './sender-role';
 // 回执结构化标记的解析 / 校验单源（AL 补充 7）：读侧不再自抄四枚举——
 // context_json 标记与 steer 载荷内嵌标记都走 receipt-meta 的解析器，
 // 写侧将来加枚举值时读侧自动跟进（不会静默判假）
-import { parseReceiptMeta, parseSteerReceiptMeta, parseHandoffMeta } from './receipt-meta';
+import { parseReceiptMeta, parseSteerReceiptMeta, parseHandoffMeta, receiptInjectLabel } from './receipt-meta';
 import { receiptIdentity } from './receipt-delivery';
 import type { MessageContext } from '../../../../renderer/src/ipc/types';
 
@@ -461,14 +461,11 @@ function rebuildStreamMessages(
           agg.closeRound();
           const steerBody =
             opts.expandSteerContext === true ? renderTurnBody(body, context) : body;
-          // 标签分流（设计 §6.8，与 runtime-entry drain 同一组）：回执按状态
-          // → [子 agent 已返回] / [子 agent 请求裁决]；用户补充 → [用户中途补充]
+          // 标签分流（设计 §6.8）：用户补充 → [用户中途补充]；回执按状态贴
+          // 标签（[子 agent 已返回] / [子 agent 请求裁决]）——标签映射单一
+          // 来源 receiptInjectLabel（D1 收敛，与 runtime-entry drain 同一组）
           const label =
-            receipt === null
-              ? '[用户中途补充] '
-              : receipt.status === 'needs_input'
-                ? '[子 agent 请求裁决] '
-                : '[子 agent 已返回] ';
+            receipt === null ? '[用户中途补充] ' : receiptInjectLabel(receipt.status);
           agg.appendMessage({ role: 'user', content: `${label}${steerBody}` });
         } else {
           // 未 drain → 随 resume 载荷重放（C10）：回执标记透传（剥 ReceiptMeta

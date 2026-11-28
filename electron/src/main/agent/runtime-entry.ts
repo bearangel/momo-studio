@@ -83,7 +83,7 @@ import { sendTaskReplyEvent, sendReceiptReadEvent, hasChildIpcChannel } from './
 // 回执状态枚举守卫（裁量③：入站载荷校验不另造一份枚举——runtime-entry 的
 // receipt 字面量联合与 isReceiptStatus 判定都收敛到写侧单源，将来加第五个
 // 状态时此处自动跟进，不会把合法回执静默判非法、拒收 + 反复补投）
-import { isReceiptStatus, type ReceiptStatus } from './receipt-meta';
+import { isReceiptStatus, receiptInjectLabel, type ReceiptStatus } from './receipt-meta';
 // 任务生命周期 v2（P1 修复 2026-11-14）：agent 工具（submit_task / request_human
 // / fail_task）在本子进程内 emit 的 run/human 推送事件，经消息泵转发主进程——
 // boot 时把 lifecycle-runs 的两 sink 接到 process.send
@@ -897,11 +897,6 @@ function parseSteerReceiptPayload(value: unknown): ReceiptSteerMeta | null {
   return { taskId: v.taskId, round: v.round, status: v.status, toolCallsUsed: v.toolCallsUsed };
 }
 
-/** 回执注入进上下文的标签（§6.8）：完成 / 失败 / 中断 → 已返回；需裁决 → 请求裁决 */
-function receiptLabel(status: ReceiptStatus): string {
-  return status === 'needs_input' ? '[子 agent 请求裁决] ' : '[子 agent 已返回] ';
-}
-
 /**
  * resume 重建段的图片门控（Task 9 D2，spec §9「断点续跑」）。
  *
@@ -1680,7 +1675,7 @@ export async function runChatLoop(
           : undefined;
       // 标签分流（设计 §6.8）：用户补充 → [用户中途补充]；回执按状态 →
       // [子 agent 已返回]（完成/失败/中断）或 [子 agent 请求裁决]（需裁决）
-      const label = item.receipt === undefined ? '[用户中途补充] ' : receiptLabel(item.receipt.status);
+      const label = item.receipt === undefined ? '[用户中途补充] ' : receiptInjectLabel(item.receipt.status);
       const steerContent =
         steerNotice === '' ? `${label}${rendered}` : `${label}${rendered}\n${steerNotice}`;
       messages.push({
