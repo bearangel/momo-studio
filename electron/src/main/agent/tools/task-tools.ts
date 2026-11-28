@@ -453,16 +453,33 @@ export function requestHumanFromAgent(input: {
     );
   // 显式 relatedTaskId 优先；幻觉 ID 防御——任务不存在即人话拒绝（否则 FK 违约
   // 或孤儿引用，用户卡片 chip 无从渲染）
-  if (input.relatedTaskId !== undefined && !getTask(input.relatedTaskId)) {
+  const related = input.relatedTaskId !== undefined ? getTask(input.relatedTaskId) : null;
+  if (input.relatedTaskId !== undefined && related === null) {
     throw new Error(`参数 "relatedTaskId" 指向的任务 ${input.relatedTaskId} 不存在`);
   }
-  const boundTaskId = input.relatedTaskId ?? activeTask?.id ?? null;
-  const activeRun = activeTask ? getActiveRun(activeTask.id) : null;
+  // 已提交待验收的链在落卡之前拒绝代问（AL-R34，终审修复波）：验收权在主
+  // agent（accept_task / reject_task），状态机不允许「已提交」进入「等用户」
+  // ——旧实现先落问题卡、再进等待态报错且不回滚，每次重试多一张孤儿卡。
+  // 只挡已提交的链，不扩大到在途链：「在途链代问 → 进等待人工 → 周期可收口」
+  // 是有锁的既有语义（cycle-closing-roundtrip / cycle-summary / B20）。
+  if (related !== null && related.origin === 'dispatch' && related.status === 'submitted') {
+    throw new Error(
+      `任务 ${related.id} 已提交待验收——验收权在你：通过用 accept_task，打回用 reject_task；确实需要用户先决定，向用户说明后结束，系统会把这些事项转给用户`,
+    );
+  }
+  // 自动绑定解析到 submitted 的 dispatch 链时视同无活动任务——落会话级请求
+  //（taskId null），不把已提交的链绑进人工请求（同 AL-R34：该链等验收，不等人）
+  const autoTask =
+    activeTask !== null && activeTask.origin === 'dispatch' && activeTask.status === 'submitted'
+      ? null
+      : activeTask;
+  const boundTaskId = input.relatedTaskId ?? autoTask?.id ?? null;
+  const activeRun = autoTask ? getActiveRun(autoTask.id) : null;
   // runId 绑定按 AL-R36 口径（见函数头注释）：被问链 = 该会话最新活动任务时
   // 绑其活动运行（仍要求 run 属本会话）；被问链是其它链时不绑（显式 null）。
   // 自动绑定路径维持原判定
   const boundRunId =
-    input.relatedTaskId !== undefined && input.relatedTaskId !== activeTask?.id
+    input.relatedTaskId !== undefined && input.relatedTaskId !== autoTask?.id
       ? null
       : activeRun?.executionSessionId === input.sessionId
         ? activeRun.id
