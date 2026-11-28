@@ -369,12 +369,13 @@ describe('用户停止回执（stop-truthful receipts）', () => {
     // 两条在途链同一 sub agent。链 A 的收口抛错——真实边界：mock runner 的
     // hasActiveForSession（isLeaderBusy 端口在投递队列的判定入参求值时调用，
     // 在 ReceiptDelivery 的端口防护之外、异常原样逃到 settleChainsOnAgentStop
-    // 循环）。13-B1 起抛点是 steer（mock 注入通道炸）——13-D1b 的 B13 之后
-    // steer 抛错被投递队列按「未注入」处理回落（批次不丢），不再传播到逐链
-    // 隔离层，抛点换到仍会传播的 isLeaderBusy 端口（B12 用例同款），用例
-    // 意图与断言强度不变。修复前：异常中断循环——链 B 完全不落定（registry
-    // 停在 in_flight、无回执行），之后被 sweepDead 判死误报超时（W4 同族）；
-    // 修复后：链 A 记 warn 继续，链 B 照常落定 + 投递
+    // 循环）。生产 hasActiveForSession 是纯内存遍历不会抛，此桩代表判定入参
+    // 求值阶段的环境性失败。13-D1a 起抛点是 steer（mock 注入通道炸）——
+    // 13-D1b 的 B13 之后 steer 抛错被投递队列按「未注入」处理回落（批次不丢），
+    // 不再传播到逐链隔离层，抛点换到仍会传播的 isLeaderBusy 端口（B12 用例
+    // 同款），用例意图与断言强度不变。修复前：异常中断循环——链 B 完全不落定
+    //（registry 停在 in_flight、无回执行），之后被 sweepDead 判死误报超时
+    //（W4 同族）；修复后：链 A 记 warn 继续，链 B 照常落定 + 投递
     seedAuditRows('T-iso-a', 1);
     seedJournalRows('T-iso-a', 1);
     seedAuditRows('T-iso-b', 1);

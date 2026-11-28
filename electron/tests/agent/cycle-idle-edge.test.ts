@@ -13,7 +13,8 @@
 //   · Task 13 补锁（13-D1a 及其修复环）：提醒标记闭合清除的存储面直锁（L16）；
 //     RouterService.stop() 归零两容器（B5——stop() 前标记在场自证，两个 clear
 //     各有独立变异红点）；回执正文每条只算一次、注入与空闲重投各恰一条 info
-//     （B8——spy 计数）
+//     （B8——spy 计数）；用户发消息清除停止标记（L38——routeUserChat 主路径
+//     的运行期清除点，此后叫起不再被复核放弃）
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 RouterService /
 // dispatchRegistry / cycle-lifecycle / 真实看门狗（fake 时钟推进）全链；mock

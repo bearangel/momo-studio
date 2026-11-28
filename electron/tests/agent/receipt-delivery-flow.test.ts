@@ -9,6 +9,9 @@
 //   · AL-R13：叫起 TaskConfig.cycleCtx.receipts 带本次回执
 //   · AL-R15 后半：同一回执只走一条通道（notifyTaskReply 转发退役）
 //   · 叫起走共享占道循环（D20）：竞态窗口注入当前回合而不另开回合
+//   · Task 13 补锁（13-D1b / 13-D1c）：心跳判死收口逐链隔离（B12）；注入端口
+//     抛错按未注入处理回落（B13）；清单行取清单句不重复裁决标题（B6）；
+//     落库失败叫起正文自包含（B2）；叫起撞车走回执注入通道（B1）
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 RouterService /
 // dispatchRegistry / cycle-lifecycle 全链；mock 只落在 runner 进程边界
@@ -702,12 +705,14 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
 
   it('B13：忙时注入端口抛错（steer 抛错）→ 按未注入处理、回落空闲路径，批次不丢', async () => {
     // B13（13-D1b）：此前只有注入端口**返回 false** 才回落（I-4）；**抛错**
-    // 则一路向上传播，且该回执的键已进 processedKeys——既不在待确认、也不在
-    // 暂存，永远不会重投（链已 done、回执行已落、主 agent 永远不知道结果）。
-    // 设计 §6.8：「steer 调用失败（流恰好结束）→ 回落到空闲路径（§6.4 第 4
-    // 步）」——抛错是调用失败的一种。抛点在真实边界（runner.steer 本身抛错），
-    // 投递队列与 RouterService 全链真实；回落叫起的占道循环 a 步对同一死车道
-    // 再试（D20），此后通道已关返回 false 走 b/d 步派发。
+    // 则向上传播到 routeEvent 的兜底 catch（吞成「RouterService 路由失败」的
+    // error 日志），且该回执的键已进 processedKeys——既不在待确认、也不在
+    // 暂存，永远不会重投（链已 done、回执行已落——丢的是队列的投递与叫起，
+    // 下一回合会从历史重放读到正文，但即时通知没了）。设计 §6.8：「steer
+    // 调用失败（流恰好结束）→ 回落到空闲路径（§6.4 第 4 步）」——抛错是调用
+    // 失败的一种。抛点在真实边界（runner.steer 本身抛错），投递队列与
+    // RouterService 全链真实；回落叫起的占道循环 a 步对同一死车道再试（D20），
+    // 此后通道已关返回 false 走 b/d 步派发。
     const warnSpy = vi.spyOn(logger, 'warn');
     const throwPm = mkRunner();
     runners.set('inst-pm', throwPm.runner);
@@ -718,7 +723,8 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
     throwPm.setActiveForSession(true, sess1);
     await dispatchOne();
     registerLane(sess1, { taskId: null, streamSessionId: 'ssi-throw', assignmentId: 'inst-pm' });
-    // 锁本体 1：settle 不抛（修复前异常一路向上传播，此行直接炸）
+    // 锁本体 1：settle 不抛（修复前异常逃出 settle 后被 routeEvent 的兜底 catch
+    // 吞成 error 日志——此行并不炸，但键已进 processedKeys，批次静默丢失）
     await settleIn(sess1, 't-1');
     // 抛错按未注入处理：带上下文 warn 留痕（不静默吞）；B17：round / status
     // 收紧（同文件查重日志同款字段——摘掉任一字段即红）
