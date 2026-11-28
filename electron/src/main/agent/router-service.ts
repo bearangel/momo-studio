@@ -610,13 +610,42 @@ export class RouterService {
       if (mineEntry && typeof runner.steer === 'function' && !skipSteer) {
         // B1：receipts 在场（回执叫起撞车）→ 逐条走 §6.8 忙时注入通道
         //（injectKind='receipt' + receipt 载荷 + forceRoll + 回执全文自包含，
-        // 按 receipt 状态贴标签、不落成用户行）；全部成功才视为已注入，任一
+        // 按 receipt 状态贴标签、不落成用户行）。length 门（[].every 恒真——
+        // 上游 wakeForReceipts 有空批门，此处再守一道）。B13 同款：注入抛错
+        // 按「未注入」处理（warn 留痕、继续批次判定）——不包护会冒到
+        // wakeLeader 的 catch 把整批叫起变成 error 留痕。全部成功才视为已
+        // 注入并登记待确认（D19：注入不登记 = 丢已读确认与空闲重投）；任一
         // 失败落回 b/c/d（死通道收条目 / 占道派发——失败条目由新回合从历史
         // 读到；极端时序下已成功条目会与清单行并存，可接受——同一流同一时刻
         // 的 steer 成败一致，常态是全部成功或全部失败）。routeUserChat 与
         // 周期注入回落不带 receipts，走既有三参 steer（行为不变）
-        if (opts?.receipts) {
-          if (opts.receipts.every((item) => this.injectReceipt(item))) return;
+        if (opts?.receipts && opts.receipts.length > 0) {
+          const items = opts.receipts;
+          let allInjected = true;
+          for (const item of items) {
+            let ok = false;
+            try {
+              ok = this.injectReceipt(item);
+            } catch (err) {
+              logger.warn('撞车注入端口抛错，按未注入处理（批次将落回叫起判定）', {
+                sessionId: input.sessionId,
+                taskId: item.taskId,
+                round: item.round,
+                status: item.status,
+                error: err instanceof Error ? err.message : String(err),
+              });
+            }
+            if (!ok) {
+              allInjected = false;
+              break;
+            }
+          }
+          if (allInjected) {
+            // D19（Important 1）：与队列 inject 分支成功后的登记同一写法——
+            // 未回已读的条目在空闲边沿照常重投
+            this.receiptDelivery.markInjected(items);
+            return;
+          }
         } else if (runner.steer(mineEntry.streamSessionId, input.body, expandedContext)) {
           return;
         }

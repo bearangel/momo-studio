@@ -423,6 +423,20 @@ export class ReceiptDelivery {
   }
 
   /**
+   * 撞车注入的登记（D19 / 13-D1c 修复环 Important 1）：回执叫起与「主 agent
+   * 刚开一个回合」撞车时，占道循环 a 步逐条注入不经 settle 的 inject 分支——
+   * 注入成功后由调用方把本批登记进待确认表，与队列 inject 分支成功后的登记
+   * 同一写法。未回已读的条目在空闲边沿照常重投（D19「调用成功不等于送达」）；
+   * 已读确认走 onReceiptRead 的既有匹配（taskId#round）。
+   */
+  markInjected(items: ReceiptItem[]): void {
+    for (const item of items) {
+      const st = this.stateOf(item.sessionId, item.pmAssignmentId);
+      st.awaitingConfirm.set(item.key, item);
+    }
+  }
+
+  /**
    * 已读确认（D19）：key 为 receiptKey(taskId, round) 形状（Task 4 线协议
    * content = { task_id, round } 不变）——该链该轮的**全部**未确认项（不论状态，
    * AL-R16）标记为已确认并记入已处理键。

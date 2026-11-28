@@ -59,7 +59,7 @@ import {
   RECEIPT_READ_EVENT_TYPE,
 } from '../../src/main/agent/dispatch';
 import { RouterService, type InternalEvent } from '../../src/main/agent/router-service';
-import { registerLane, clearLaneIfMatch, __clearLaneForTest } from '../../src/main/agent/session-lane';
+import { registerLane, clearLaneIfMatch, tryClaimLane, __clearLaneForTest } from '../../src/main/agent/session-lane';
 import { logger } from '../../src/main/logger';
 import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
 import { __resetCycleStateForTest } from '../../src/main/agent/dispatch-wait';
@@ -581,15 +581,10 @@ describe('receipt-delivery-flow 忙时注入与占道循环（AL-R9 / D20）', (
     expect(pm.executeTask).not.toHaveBeenCalled();
   });
 
-  it('B1：叫起与主 agent 忙时撞车 → 占道循环 a 步按回执注入通道注入（injectKind=receipt + 全文 + forceRoll），不落用户补充行', async () => {
-    // B1（13-D1c）：叫起（decideDelivery 判定空闲 → wake）与「主 agent 刚开始
-    // 一个回合」撞车时，占道循环 a 步把叫起正文当**普通 steer** 注入当前回合
-    // ——不带 injectKind，子进程把不带种类的 steer 一律标成 [用户中途补充]、
-    // 历史重建再落成一条用户行（§6.9：只有用户插话叫用户中途补充）。设计
-    // §6.4（AL-R6/R8/R9）：三条入口共用同一条占道判定，「该主 agent 的回合在
-    // 跑则注入」——回执叫起撞车时注入走 §6.8 的忙时注入通道（injectKind=
-    // 'receipt' + receipt 载荷 + forceRoll + 回执全文自包含），与忙时到达的
-    // 回执同一形态；用户消息经同一个 a 步的行为不变（AL-R9 用例锁三参 steer）。
+  it('B1（S1 形态）：车道条目在场、忙态探测仍为假 → 占道循环 a 步按回执注入通道注入（injectKind=receipt + 全文 + forceRoll）', async () => {
+    // B1（13-D1c）S1 时序：先登记车道、hasActiveForSession 仍 false（竞态窗口
+    // 的人工形状——生产里 activeTasks.set 早于 registerLane，到不了这个形状；
+    // 保留为夹具面锁，生产形态见下方 S2 用例）
     await dispatchOne();
     // 竞态窗口的真实形状：车道条目在场（队长回合刚开）、hasActiveForSession 仍 false
     registerLane(sess1, { taskId: null, streamSessionId: 'ssi-b1', assignmentId: 'inst-pm' });
@@ -607,6 +602,96 @@ describe('receipt-delivery-flow 忙时注入与占道循环（AL-R9 / D20）', (
       { receipt: { taskId: 't-1', round: 1, status: 'completed', toolCallsUsed: 0 }, forceRoll: true },
     );
     expect(pm.executeTask).not.toHaveBeenCalled(); // 不另开队长回合（INV-2）
+  });
+
+  it('B1（S2 生产形态）：占道在握（车道未登记）→ 回执判空闲叫起 → c 步等登记 → 第 2 趟按回执注入通道注入', async () => {
+    // 生产撞车的真实时序（评审探针 S2 / P8）：主 agent 回合在跑、tryClaimLane
+    // 占道在握（activeTasks 未置、车道未登记）→ 回执落定判空闲 → wake → 占道
+    // 循环 c 步等登记 → registerLane（executeTask resolve 后）唤醒 → 第 2 趟
+    // a 步按 §6.8 通道注入。设计 §6.4（AL-R6/R8/R9）「该主 agent 的回合在跑
+    // 则注入」——生产里唯一到得了 a 步的撞车形态
+    await dispatchOne();
+    const release = tryClaimLane(sess1, 'inst-pm');
+    expect(release).not.toBeNull();
+    expect(pm.runner.hasActiveForSession(sess1)).toBe(false); // activeTasks 未置
+    await settleIn(sess1, 't-1', 'failed'); // 判空闲 → wake → c 步等登记
+    expect(pm.steer).toHaveBeenCalledTimes(0); // 登记前不注入
+    expect(wakeCount()).toBe(0);
+    // 用户回合完成登记（生产里 registerLane 在 executeTask resolve 之后）——
+    // 此刻队长在忙（activeTasks 已置）
+    registerLane(sess1, { taskId: null, streamSessionId: 'ssi-b1-s2', assignmentId: 'inst-pm' });
+    pm.setActiveForSession(true, sess1);
+    await vi.waitFor(() => { if (pm.steer.mock.calls.length !== 1) throw new Error(`steer=${pm.steer.mock.calls.length}`); });
+    expect(pm.steer).toHaveBeenCalledTimes(1);
+    expect(pm.steer).toHaveBeenCalledWith(
+      'ssi-b1-s2',
+      expect.stringContaining('--- 回执正文 ---'),
+      undefined,
+      'receipt',
+      undefined,
+      { receipt: { taskId: 't-1', round: 1, status: 'failed', toolCallsUsed: 0 }, forceRoll: true },
+    );
+    expect(pm.executeTask).not.toHaveBeenCalled(); // 撞车注入不另开回合（INV-2）
+  });
+
+  it('Important 1（D19）：S2 撞车注入未回已读 → 回合收尾空闲边沿重投一次', async () => {
+    // 评审探针 P8 实测（未登记形态）：awaitingConfirm 空、回合收尾空闲边沿
+    // 零重投——失败类回执静默丢失（既无即时通知也无兜底叫起）。设计 §6.8 D19：
+    // 「调用成功不等于送达，以子进程回的已读确认为准；回合结束时仍未确认的
+    // 回执，回到空闲路径重投」——撞车注入必须登记进待确认
+    await dispatchOne();
+    const release = tryClaimLane(sess1, 'inst-pm');
+    expect(release).not.toBeNull();
+    await settleIn(sess1, 't-1', 'failed'); // 判空闲 → wake → c 步等登记
+    registerLane(sess1, { taskId: null, streamSessionId: 'ssi-d19', assignmentId: 'inst-pm' });
+    pm.setActiveForSession(true, sess1);
+    await vi.waitFor(() => { if (pm.steer.mock.calls.length !== 1) throw new Error(`steer=${pm.steer.mock.calls.length}`); });
+    // 前提自证：注入已发生（摘掉 markInjected 时本用例红在收尾零重投）
+    expect(pm.steer).toHaveBeenCalledTimes(1);
+    leaderRoundEnded('ssi-d19'); // 撞车回合真实收尾（清车道 + 活跃归零）——子进程没回已读
+    svc.onPmIdle(sess1, 'inst-pm', false, 0, 'stop');
+    await expectWakeCount(1); // 未确认 → 空闲边沿重投一次
+    expect(lastWake().body).toContain('- t-1（失败）：'); // 重投批次带该回执
+  });
+
+  it('Important 1（D19）：S2 撞车注入已回已读 → 不重投', async () => {
+    await dispatchOne();
+    const release = tryClaimLane(sess1, 'inst-pm');
+    expect(release).not.toBeNull();
+    await settleIn(sess1, 't-1', 'failed'); // 判空闲 → wake → c 步等登记
+    registerLane(sess1, { taskId: null, streamSessionId: 'ssi-d19b', assignmentId: 'inst-pm' });
+    pm.setActiveForSession(true, sess1);
+    await vi.waitFor(() => { if (pm.steer.mock.calls.length !== 1) throw new Error(`steer=${pm.steer.mock.calls.length}`); });
+    await receiptRead('t-1', 1); // 子进程回已读（Task 4 线协议）
+    leaderRoundEnded('ssi-d19b'); // 撞车回合收尾
+    svc.onPmIdle(sess1, 'inst-pm', false, 0, 'stop');
+    await expectWakeCount(0); // 已确认 → 零重投
+  });
+
+  it('B1 混合成败：撞车批次第 1 条注入成功、第 2 条失败 → 落回叫起回合（批次不丢）', async () => {
+    // every 短路换 some 时（任一成功即视为送达）本用例红——「全部成功才算
+    // 已注入」的方向锁；失败条目随新回合从 cycleCtx.receipts 重放读到
+    await dispatchTwo();
+    let n = 0;
+    pm.steer.mockImplementation(() => {
+      n += 1;
+      return n === 1; // 第 1 条成功、第 2 条失败
+    });
+    registerLane(sess1, { taskId: null, streamSessionId: 'ssi-mix', assignmentId: 'inst-pm' });
+    await settleIn(sess1, 't-1'); // 在途 [t-2] → 暂存
+    expect(heldItemsOf(sess1)).toHaveLength(1);
+    await settleIn(sess1, 't-2'); // 归零 → 批次叫起 [t-1, t-2] → 撞车注入：1 成 1 败
+    await vi.waitFor(async () => {
+      if (wakeCount() !== 1) throw new Error(`wake=${wakeCount()}`);
+    });
+    expect(pm.steer).toHaveBeenCalledTimes(2); // 两条都试过注入（批次序）
+    expect((pm.steer.mock.calls[0]![5] as { receipt?: { taskId: string } }).receipt?.taskId).toBe('t-1');
+    expect((pm.steer.mock.calls[1]![5] as { receipt?: { taskId: string } }).receipt?.taskId).toBe('t-2');
+    const task = lastWake();
+    expect(task.body).toContain('- t-1（已完成）：'); // 叫起清单含全部条目（批次不丢）
+    expect(task.body).toContain('- t-2（已完成）：');
+    expect(task.cycleCtx?.receipts.map((r) => r.taskId)).toContain('t-1'); // 新回合从重放读到
+    expect(task.cycleCtx?.receipts.map((r) => r.taskId)).toContain('t-2');
   });
 
   it('AL-R13 后半：叫起的 TaskConfig.cycleCtx.receipts 包含本次投递的回执', async () => {
