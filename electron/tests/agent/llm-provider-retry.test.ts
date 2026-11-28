@@ -22,15 +22,49 @@ function errorResponse(status: number): Response {
 /** 文件级 stdout 截获：实现的重试日志不漏到测试输出（beforeEach 装配 / afterEach 还原） */
 let stdoutSpy: MockInstance<typeof process.stdout.write>;
 
+/** 已执行的用例计数：供「默认随机源」用例的顺序护栏断言自己是本文件首个用例 */
+let testsRun = 0;
+
 beforeEach(() => {
   mockFetch.mockReset();
   stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
+  testsRun += 1;
 });
 
 afterEach(() => {
   stdoutSpy.mockRestore(); // 与 beforeEach 的装配配对还原
   __setRetryJitterForTest(Math.random); // 恢复默认随机源，不串到别的用例
   vi.useRealTimers();
+});
+
+// ── 默认随机源（必须排在全文件最前——顺序护栏见用例体第一行）──────────────────
+describe('llm-provider 重试抖动 · 默认随机源', () => {
+  it('不设随机源时，上界不变且默认源确实在抖', async () => {
+    // 本用例必须先于任何 __setRetryJitterForTest 调用执行：文件级 afterEach 会把随机源
+    // 恢复成 Math.random 字面量，排在其后就读不到模块的初始默认值——「默认源被改成
+    // 恒等 1」这种回归会被掩蔽。挪动用例顺序前先读这段。
+    expect(testsRun).toBe(1);
+    vi.useFakeTimers();
+    // 刻意不调用 __setRetryJitterForTest（默认 Math.random）：delay ∈ [500, 1000]
+    mockFetch
+      .mockResolvedValueOnce(errorResponse(429))
+      .mockResolvedValueOnce(
+        okResponse({
+          choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
+        }),
+      );
+
+    const provider = createLLMProvider({ provider: 'openai', model: 'gpt-4o' }, 'key');
+    const p = provider.chat([{ role: 'user', content: 'hi' }]);
+    // 首次重试落在 [500, 999]（Math.random 取不到 1）→ 默认随机源确实在抖：
+    // 999ms 内重试已发生（若默认源被改成恒等 1——完全不抖——这里只会有 1 次请求）
+    await vi.advanceTimersByTimeAsync(999);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    // 上界不变：第二次重试最早在 t₁+500 ≥ 1500ms——再推 1ms（共 1000ms）仍是 2 次
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    await p;
+  });
 });
 
 describe('llm-provider 重试逻辑', () => {
@@ -235,29 +269,6 @@ describe('llm-provider 重试抖动', () => {
     // 抖动后 delay=500ms，但 Retry-After 主导：max(500, min(3000, 60000)) = 3000ms
     await vi.advanceTimersByTimeAsync(2999);
     expect(mockFetch).toHaveBeenCalledTimes(1);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(mockFetch).toHaveBeenCalledTimes(2);
-    await p;
-  });
-
-  it('不设随机源时，上界不变且默认源确实在抖', async () => {
-    vi.useFakeTimers();
-    // 刻意不调用 __setRetryJitterForTest（默认 Math.random）：delay ∈ [500, 1000]
-    mockFetch
-      .mockResolvedValueOnce(errorResponse(429))
-      .mockResolvedValueOnce(
-        okResponse({
-          choices: [{ message: { content: 'ok' }, finish_reason: 'stop' }],
-        }),
-      );
-
-    const provider = createLLMProvider({ provider: 'openai', model: 'gpt-4o' }, 'key');
-    const p = provider.chat([{ role: 'user', content: 'hi' }]);
-    // 首次重试落在 [500, 999]（Math.random 取不到 1）→ 默认随机源确实在抖：
-    // 999ms 内重试已发生（若默认源被改成恒等 1——完全不抖——这里只会有 1 次请求）
-    await vi.advanceTimersByTimeAsync(999);
-    expect(mockFetch).toHaveBeenCalledTimes(2);
-    // 上界不变：第二次重试最早在 t₁+500 ≥ 1500ms——再推 1ms（共 1000ms）仍是 2 次
     await vi.advanceTimersByTimeAsync(1);
     expect(mockFetch).toHaveBeenCalledTimes(2);
     await p;
