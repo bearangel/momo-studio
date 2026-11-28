@@ -20,6 +20,10 @@
 //     （派发入口三道门都拒绝非 leader），换成生产可达的 natural 闭合载体：
 //     AL-R35 放过的已代问链（needs_input 裁决等待）在闭合后被 cancelChain
 //     落回执（B20 用例）
+//   · Task 13-E1（B22）：parsed 分支的纯空白 title 不作清单句——回落 prompt
+//     首行（配合法 options、parse 放行的形态；B21 补用例只覆盖 parse 整体
+//     拒绝侧）；副作用格——空白 title + prompt 缺失（parse 整体拒绝）清单句
+//     为原始 JSON 首行，锁定既有回落链（B22 两格）
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 RouterService /
 // dispatchRegistry / cycle-lifecycle 全链；mock 只落在 runner 进程边界
@@ -1353,6 +1357,67 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
     await expectWakeCount(1);
     // 清单句 = prompt 的第一个非空行（内层模板首行「【需裁决】…：需裁决」不出现）
     expect(lastWake().body.split('\n')).toContain('- t-blanktitle（待你裁决）：先回答范围问题再动手');
+  });
+
+  it('B22：纯空白 title 配合法 options（parse 放行）→ 清单句仍回落 prompt，不作回执模板首行', async () => {
+    // B22（13-D2b 复审，13-E1）：B21 补用例的 options 是非法的（parse 整体拒绝、
+    // 走 else 分支回落）——「title 纯空白 + options 合法」时 parseAdjudicationBody
+    // 的 length===0 门放行，parsed 分支此前直接 listLine=parsed.title（'   '），
+    // itemLine 兜底回落回执正文第一个非空行 = 外层模板首行「【dispatch 回执自动
+    // 送达】任务链…待你裁决…」（B6 要消除的重复标题形态）。修法与 else 分支
+    // B21 同方向：parsed 分支里 title 修剪后为空 → 回落 prompt 的第一个非空行。
+    // 变异「parsed 分支摘掉 trim 门（listLine=parsed.title）」→ 红在下方断言
+    await dispatchIn(sess1, 't-blanktitle-okopt');
+    await svc.routeEvent(
+      mkEvent(
+        TASK_REPLY_EVENT_TYPE,
+        {
+          task_id: 't-blanktitle-okopt',
+          status: 'needs_input',
+          body: JSON.stringify({
+            adjudication: { title: '   ', prompt: '先回答范围问题再动手', options: [{ id: 'a', label: 'A' }] },
+          }),
+          tool_calls_used: 0,
+          reply_to: 'inst-pm',
+        },
+        sess1,
+        'agent-inst-sub',
+      ),
+      'owner', null, 'inst-pm',
+    );
+    await expectWakeCount(1);
+    // 清单句 = prompt 首行；外层模板首行「【dispatch 回执自动送达】…」不进清单行
+    expect(lastWake().body.split('\n')).toContain('- t-blanktitle-okopt（待你裁决）：先回答范围问题再动手');
+    expect(lastWake().body).not.toContain('（待你裁决）：【dispatch 回执自动送达】');
+  });
+
+  it('B22 副作用格：纯空白 title 且 prompt 缺失（parse 整体拒绝）→ 清单句为原始 JSON 首行（与空 title 既有行为对齐）', async () => {
+    // B21 补的未披露副作用补锁（13-E1）：title 纯空白 + prompt 缺失时
+    // parseAdjudicationBody 因「prompt 非 string」整体拒绝——走 else 分支：
+    // fallbackTitle / fallbackPrompt 均 undefined → listLine 取原始 JSON 串
+    // （h.body）的第一个非空行。这与空 title 的既有行为对齐（该回落链是 B19
+    // N7 定下的形状，不另改行为——本格锁定现状，防日后再动回落链时无锁）
+    await dispatchIn(sess1, 't-blanktitle-noprompt');
+    await svc.routeEvent(
+      mkEvent(
+        TASK_REPLY_EVENT_TYPE,
+        {
+          task_id: 't-blanktitle-noprompt',
+          status: 'needs_input',
+          body: JSON.stringify({ adjudication: { title: '   ', options: [{ id: 'a', label: 'A' }] } }),
+          tool_calls_used: 0,
+          reply_to: 'inst-pm',
+        },
+        sess1,
+        'agent-inst-sub',
+      ),
+      'owner', null, 'inst-pm',
+    );
+    await expectWakeCount(1);
+    // 清单句 = 原始 JSON（h.body）首行——JSON.stringify 单行串，整个即首行
+    expect(lastWake().body).toContain(
+      `- t-blanktitle-noprompt（待你裁决）：{"adjudication":{"title":"   ","options":[{"id":"a","label":"A"}]}}`,
+    );
   });
 
   it('Minor 11：查重命中（同键行已在历史）→ persistChainReceipt 返回 true，触发语保持清单形态', async () => {

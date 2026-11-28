@@ -2225,7 +2225,16 @@ export class RouterService {
       const parsed = parseAdjudicationBody(h.body);
       if (parsed !== undefined) {
         inner = buildAdjudicationNoticeBody(chainIdText, h.round, parsed);
-        listLine = parsed.title;
+        // B22：parseAdjudicationBody 的 title 门只查 length===0——纯空白 title
+        // 配合法 options 时 parse 放行，title.trim() 后为空。空白 title 与空
+        // title 同样没有清单句价值（B21 裁定）：回落 prompt 的第一个非空行，
+        // 不让 itemLine 兜底回落成回执正文首个非空行（外层模板标题——B6 要
+        // 消除的重复标题形态）。prompt 同为空白时回落仍空，交 itemLine 既有
+        // 兜底（EMPTY_LIST_BODY_PLACEHOLDER 前的正文首行——与空 title 既有
+        // 行为对齐）
+        listLine = parsed.title.trim().length > 0
+          ? parsed.title
+          : firstNonEmptyLine(parsed.prompt);
       } else {
         // 旧格式（无 adjudication 结构的纯文本）：fallback 标题「需裁决」与
         // 状态词「待你裁决」重复且无信息（修复环 1 Minor）——清单句取正文
