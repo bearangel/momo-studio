@@ -162,8 +162,9 @@ function notifyQueueChanged(providerId: string): void {
   try {
     queueChangedListener?.(providerId);
   } catch (err) {
-    // 监听器异常隔离：绝不顺着归还栈向外抛（pump 在条目已出队后通知，抛出会让
-    // 该条目占着名额却永远不启动；判定④先入队再通知，抛出会把异常甩给派发调用方）
+    // 监听器异常隔离：绝不顺着归还栈向外抛（pump 在条目已出队后通知，此刻抛出不会让
+    // 该条目丢启动——launchQueued 已把它排进微任务、终会执行；真正丢的是本轮剩余队列
+    // 的补位。判定④先入队再通知，抛出会把异常甩给派发调用方）
     logger.error('队列变化监听器抛错（已隔离，不影响闸门结果）', {
       providerId,
       error: err instanceof Error ? err.message : String(err),
@@ -199,12 +200,15 @@ function launchQueued(providerId: string, entry: GateQueueEntry): void {
 
 /**
  * 补位是同步的：归还名额 / 上限调大后立即评估，只要队列非空且有空位就拉起到上限为止。
- * 循环条件用「起点快照 + 已启动条数」（2026-11-28 第二轮裁定）：循环开始前取一次
- * base = effectiveRunning(P)，每启动一条 launched += 1，判 base + launched < cap——
- * 不在循环里重查库。并集口径下 base + launched 是精确值：新启动的条目此刻已进闸门
- * 在跑集合（配额记在闸门这边），它们的账本行要等微任务里的 start 真正跑起来才会计
- * 入库口径；修前在循环里按取最大值口径重算，库口径大于闸门在跑时 max 不随拉起增长，
- * 循环会一直拉到「闸门在跑 = 上限」，多拉的数量正好是仅库口径的轮次数（超发）。
+ * 循环条件对重入稳健（2026-11-28 第三轮裁定）：循环前只查一次库——dbOnly = 库口径里
+ * 不在闸门在跑集合中的轮数，排除集合沿用现有逻辑 = 该供应商的闸门在跑集合 + release
+ * 传进来的刚归还那条（与 effectiveRunning 同口径；cap 为 0 不限时条件恒真，不查库）；
+ * 循环内不再重查库，每轮对 s.running.size 实时求值，判 dbOnly + s.running.size < cap。
+ * 语义与并集口径一致：新启动的条目此刻已在在跑集合里（配额记在闸门这边），自然被计入；
+ * notifyQueueChanged 是扩展点，监听器若同步重入 release 把在跑数拉小、或重入准入把它
+ * 拉大，条件都跟着实时变化——不再依赖「循环内没有别的代码改在跑集合」的假设（修前
+ * 「起点快照 base + 已启动计数 launched」在该假设被监听器打破时会超发：复审探针上限 4、
+ * 队列 8 条、监听器每轮归还一条 → 在跑数被拉到 6，超上限 2）。
  * 先 launchQueued 再通知队列变化：launchQueued 只是把启动排进微任务，通知那一刻
  * 条目还没有真正启动——这里的先后保证的是「条目已出队、名额已记账」先于监听器
  * 执行（监听器另有异常隔离，顺序不再是异常安全性的依赖）。
@@ -213,12 +217,12 @@ function pump(providerId: string, justReleasedTaskId?: string): void {
   const s = states.get(providerId);
   if (!s || s.queue.length === 0) return;
   const cap = capFor(providerId);
-  const base = cap === 0 ? 0 : effectiveRunning(providerId, justReleasedTaskId);
-  let launched = 0;
-  while (s.queue.length > 0 && (cap === 0 || base + launched < cap)) {
+  const exclude = new Set(s.running);
+  if (justReleasedTaskId !== undefined) exclude.add(justReleasedTaskId);
+  const dbOnly = cap === 0 ? 0 : countActiveDispatchRounds(providerId, exclude);
+  while (s.queue.length > 0 && (cap === 0 || dbOnly + s.running.size < cap)) {
     const entry = s.queue.shift()!;
     s.running.add(entry.taskId);
-    launched += 1;
     launchQueued(providerId, entry);
     notifyQueueChanged(providerId);
   }
