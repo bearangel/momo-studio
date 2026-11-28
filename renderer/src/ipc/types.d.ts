@@ -2913,10 +2913,14 @@ export interface ApiSurface {
       presetKey?: string;
       /** D6：创建即已验证（onboarding「验证并继续」先测后存）→ 后端记 last_verified_at */
       verifiedAtCreation?: boolean;
+      /** 派发并发上限（migration 088）；缺省 / null = 未设置（闸门按默认 3），0 = 不限制；非法值由主进程校验拒绝 */
+      maxConcurrency?: number | null;
     }): Promise<ModelProvider>;
     update(input: {
       id: string; name?: string; baseUrl?: string; apiKey?: string;
       defaultModel?: string; isDefault?: boolean; platform?: ProviderPlatform;
+      /** 派发并发上限（migration 088）；缺省 / null = 未设置（闸门按默认 3），0 = 不限制；非法值由主进程校验拒绝 */
+      maxConcurrency?: number | null;
     }): Promise<ModelProvider>;
     delete(id: string): Promise<{ ok: boolean }>;
     setDefault(id: string): Promise<{ ok: boolean }>;

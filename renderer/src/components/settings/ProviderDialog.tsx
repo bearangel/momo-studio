@@ -7,6 +7,7 @@ import { useEffect, useState, type FormEvent } from 'react';
 import { Link2 } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import { useProviderStore } from '../../stores/provider.store';
+import { MAX_CONCURRENCY_ERROR_TEXT, MAX_CONCURRENCY_PLACEHOLDER, isMaxConcurrencyError, toMaxConcurrencyInput } from '../../lib/provider-concurrency';
 import type { ModelProvider, ProviderPreset, ProviderPlatform } from '../../ipc/types';
 import { Dialog } from '../ui/Dialog';
 import { Button } from '../ui/Button';
@@ -30,6 +31,8 @@ export function ProviderDialog({ open, onClose, onSaved }: Props) {
   const [baseUrl, setBaseUrl] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [isDefault, setIsDefault] = useState(false);
+  const [maxConcurrencyRaw, setMaxConcurrencyRaw] = useState('');
+  const [maxConcurrencyError, setMaxConcurrencyError] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string; warning?: string } | null>(null);
   const [saving, setSaving] = useState(false);
@@ -42,6 +45,7 @@ export function ProviderDialog({ open, onClose, onSaved }: Props) {
     setView('select');
     setPreset(null);
     setName(''); setBaseUrl(''); setApiKey(''); setIsDefault(false);
+    setMaxConcurrencyRaw(''); setMaxConcurrencyError(null);
     setTestResult(null);
     void loadProviders();
     ipc.provider.listPresets().then(setPresets).catch(() => setPresets([]));
@@ -74,11 +78,18 @@ export function ProviderDialog({ open, onClose, onSaved }: Props) {
     try {
       const created = await ipc.provider.create({
         name, baseUrl, apiKey, platform, isDefault,
+        // 键始终带：留空时值是 null（按默认值 3 生效），非法值由主进程校验拒绝
+        maxConcurrency: toMaxConcurrencyInput(maxConcurrencyRaw),
         ...(view === 'form' && preset ? { presetKey: preset.key } : {}),
       });
       onSaved(created);
       onClose();
     } catch (err) {
+      if (isMaxConcurrencyError(err)) {
+        // 该字段的校验错误内联显示在字段下方，对话框不关闭；其他保存错误仍走 alert
+        setMaxConcurrencyError(MAX_CONCURRENCY_ERROR_TEXT);
+        return;
+      }
       alert(`保存失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
       setSaving(false);
@@ -138,6 +149,15 @@ export function ProviderDialog({ open, onClose, onSaved }: Props) {
           placeholder="https://open.bigmodel.cn/api/paas/v4" />
         <Input label="API Key" type="password" value={apiKey} onChange={(e) => setApiKey(e.target.value)} required />
         <Checkbox label="设为默认供应商" checked={isDefault} onChange={(e) => setIsDefault(e.target.checked)} />
+        <div className="flex flex-col gap-1">
+          <Input label="并发上限" type="text" inputMode="numeric" placeholder={MAX_CONCURRENCY_PLACEHOLDER}
+            className="w-24" value={maxConcurrencyRaw}
+            onChange={(e) => { setMaxConcurrencyRaw(e.target.value); setMaxConcurrencyError(null); }} />
+          <p className="text-xs text-tertiary">同时执行的派发子任务数上限，超出时自动排队。0 = 不限制，留空 = 3</p>
+          {maxConcurrencyError !== null && (
+            <p className="text-xs text-status-error" role="alert">{maxConcurrencyError}</p>
+          )}
+        </div>
         <div className="flex items-center gap-2">
           <Button type="button" variant="secondary" size="sm" onClick={handleTest} disabled={testing || !apiKey || !baseUrl}>
             {testing ? '测试中…' : '测试连接'}
