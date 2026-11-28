@@ -68,7 +68,7 @@ import { listMembers, listAgentDefinitions } from '../agent-queries';
 import { listTeams } from '../team';
 import { listSessionsByWorkspace, listSessionMembers } from '../../storage/sessions/repo';
 import type { LLMToolDef } from '../llm-provider';
-import type { ToolContext, ToolModule } from './types';
+import type { HumanOptionItem, ToolContext, ToolModule } from './types';
 import { buildCatalog, type ToolCatalogEntry, type ToolMeta } from './catalog-entry';
 import { parseStringArg } from './shared/arg-parse';
 import { hasPendingUserTodos } from './todo-tools';
@@ -437,7 +437,8 @@ export function requestHumanFromAgent(input: {
   kind: 'question' | 'manual_action';
   title: string;
   prompt: string;
-  options?: Array<{ id: string; label: string; description?: string }>;
+  // 候选方案项形状单源 HumanOptionItem（D9 收敛——与 request_adjudication 载荷同形）
+  options?: HumanOptionItem[];
   steps?: Array<{ id: string; label: string }>;
   deadlineMinutes?: number;
   relatedTaskId?: string;
@@ -716,10 +717,8 @@ function parseStringArrayArgOptional(value: unknown, name: string): string[] | u
   return value as string[];
 }
 
-/** request_human 的 options（仅 question）：Array<{id,label,description?}>，异形人话抛错 */
-function parseOptionItemsArg(
-  value: unknown,
-): Array<{ id: string; label: string; description?: string }> | undefined {
+/** request_human 的 options（仅 question）：HumanOptionItem[]，异形人话抛错 */
+function parseOptionItemsArg(value: unknown): HumanOptionItem[] | undefined {
   if (value === undefined) return undefined;
   if (!Array.isArray(value)) throw new Error('参数 "options" 不是数组');
   return value.map((item, i) => {
