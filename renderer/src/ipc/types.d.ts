@@ -1097,6 +1097,8 @@ export interface ModelProvider {
   presetKey: string | null;
   /** 最近一次「检查连接」成功时间（ISO）；null/缺省 = 未验证（D7 徽标依据，主进程透传） */
   lastVerifiedAt?: string | null;
+  /** 派发并发上限（migration 088）：null/缺省 = 未设置（主进程闸门按默认 3）；0 = 不限制 */
+  maxConcurrency?: number | null;
 }
 
 /** 默认模型引用：指向某供应商模型列表中的一个模型（v2.0 P2 起） */

@@ -1,6 +1,10 @@
 // provider-ipc handler 委托 + testConnection 成功/URL 构造测试。
 // 与 provider-ipc.test.ts（仅测 testConnection 失败路径）互补。
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, beforeAll, afterEach } from 'vitest';
+import path from 'node:path';
+import os from 'node:os';
+import fs from 'node:fs';
+import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 
 const { ipcHandlers, crudMocks, fetchMock } = vi.hoisted(() => {
   const ipcHandlers = new Map<string, (...args: unknown[]) => unknown>();
@@ -165,5 +169,61 @@ describe('provider-ipc testConnection 成功与 URL 构造', () => {
     await testProviderConnection({ baseUrl: 'https://x/v1', apiKey: 'sk-token', model: 'm' });
     const opts = fetchMock.mock.calls[0]![1] as { headers: Record<string, string> };
     expect(opts.headers.Authorization).toBe('Bearer sk-token');
+  });
+});
+
+// ─── 并发上限契约（migration 088，spec 2026-11-28-dispatch-provider-concurrency）─────
+// IPC 层对 renderer 的两件事：坏值 reject 校验原文案（不吞错不换形）、list 透出
+// maxConcurrency 字段。校验单点在 provider-crud 写库前——本文件 crud 整模块 mock，
+// 这两条经 vi.importActual 把真实现接入本次调用 + 真 SQLite（mock 造假会绕过校验，
+// 违反 momo-test-rules 铁律 1）。真路径不触 keychain（坏值先抛、list 只读库）。
+describe('provider-ipc 并发上限契约（migration 088）', () => {
+  type CrudModule = typeof import('../../src/main/agent/provider-crud');
+  let realCrud: CrudModule;
+  const tmpRoot = path.join(os.tmpdir(), `ap-provider-ipc-mc-${Date.now()}`);
+
+  beforeAll(async () => {
+    realCrud = await vi.importActual<CrudModule>('../../src/main/agent/provider-crud');
+  });
+
+  beforeEach(() => {
+    fs.mkdirSync(tmpRoot, { recursive: true });
+    process.env.AP_USER_DATA_DIR = tmpRoot;
+    runMigrations();
+  });
+
+  afterEach(() => {
+    closeDb();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    delete process.env.AP_USER_DATA_DIR;
+  });
+
+  it('provider:update 传非法 maxConcurrency → 以校验原文案 reject（不吞错）', async () => {
+    getDb()
+      .prepare(
+        'INSERT INTO model_providers (id, name, base_url, api_key_ref) VALUES (?, ?, ?, ?)',
+      )
+      .run('p-mc-bad', '并发坏值户', 'https://x/v1', 'ref-bad');
+    const input = { id: 'p-mc-bad', maxConcurrency: 99 };
+    crudMocks.updateProvider.mockImplementationOnce(
+      () => realCrud.updateProvider(input) as Promise<{ id: string }>,
+    );
+    await expect(ipcHandlers.get('provider:update')!({} as never, input)).rejects.toThrow(
+      '并发上限必须是 0–64 的整数（0 = 不限制）',
+    );
+  });
+
+  it('provider:list 读回项带 maxConcurrency 字段', () => {
+    getDb()
+      .prepare(
+        'INSERT INTO model_providers (id, name, base_url, api_key_ref, max_concurrency) VALUES (?, ?, ?, ?, ?)',
+      )
+      .run('p-mc-list', '并发读回户', 'https://x/v1', 'ref-list', 7);
+    crudMocks.listProviders.mockImplementationOnce(() => realCrud.listProviders() as never);
+    const res = ipcHandlers.get('provider:list')!() as Array<{
+      id: string;
+      maxConcurrency?: unknown;
+    }>;
+    expect(res.find((p) => p.id === 'p-mc-list')?.maxConcurrency).toBe(7);
   });
 });

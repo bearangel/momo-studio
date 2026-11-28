@@ -101,10 +101,9 @@ describe('migration 087 Momo 裁决/验收三工具回填（62 → 65）', () =>
     expect(new Set(MOMO_P2_ALL_BUILTIN_TOOL_REFS).size).toBe(MOMO_P2_ALL_BUILTIN_TOOL_REFS.length);
   });
 
-  it('用例 E：087 注册为最新迁移（末位哨兵自 086 测试移入，070→080→082→083→084→085 先例）', () => {
+  it('用例 E：087 注册在迁移链中（末位哨兵随 088 落地移交其测试，070→080→082→083→084→085→086 先例）', () => {
     const versions = loadMigrations().map((m) => m.version);
     expect(versions).toContain(87);
-    expect(versions[versions.length - 1]).toBe(87);
     // 版本唯一性（重复注册会让 runner 静默跳过第二条，属契约破坏）
     expect(new Set(versions).size).toBe(versions.length);
   });

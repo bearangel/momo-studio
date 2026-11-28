@@ -60,6 +60,7 @@ import * as migration084 from './084_recurrence_chain_root';
 import { migration085 } from './085_momo_git_tools_removal';
 import * as migration086 from './086_task_runs_outcome';
 import { migration087 } from './087_momo_acceptance_tools';
+import { migration088 } from './088_model_providers_max_concurrency';
 import * as migration082 from './082_task_lifecycle_backfill';
 import { migration083 } from './083_momo_lifecycle_v2_tools';
 
@@ -1292,6 +1293,13 @@ ALTER TABLE agent_definitions ADD COLUMN thinking_json TEXT;
     // SQL 住在独立模块 087_momo_acceptance_tools.ts。
     version: migration087.version,
     sql: migration087.sql,
+  },
+  {
+    // 供应商派发并发上限（spec 2026-11-28-dispatch-provider-concurrency）：
+    // model_providers + max_concurrency 列（NULL=未设置按默认 3，0=不限制）。
+    // SQL 住在独立模块 088_model_providers_max_concurrency.ts（约定同 032-087）。
+    version: migration088.version,
+    sql: migration088.sql,
   },
 ];
 
