@@ -11,11 +11,11 @@
 // P3-R2（Task 4）：展开态**全受控**——expanded/onToggle 由 RunPanel 单一持有
 // （expandedChains），组件不再持有内部 useState：条目点击定位自动展开（§9.3）
 // 与用户手开/手合同写一张表，避免「受控值 vs 内部态」双源分叉。
-import { ChevronDown, ChevronRight, FileDiff, Wrench } from 'lucide-react';
+import { ChevronDown, ChevronRight, Clock, FileDiff, Wrench } from 'lucide-react';
 import type { ImMessage, LaneStatus, TaskRow } from '../../ipc/types';
 import { cn } from '../../lib/cn';
 import { formatAgoLabel } from '../../lib/relative-time';
-import { deriveLanePhase, lanePhaseStyle } from '../../lib/task-status';
+import { deriveLanePhase, formatQueuePosition, lanePhaseStyle } from '../../lib/task-status';
 import { MessageBubble } from './MessageBubble';
 
 interface RunChainCardProps {
@@ -70,6 +70,9 @@ export function RunChainCard({
 }: RunChainCardProps) {
   const phase = deriveLanePhase(task, status);
   const phaseStyle = lanePhaseStyle(phase);
+  // 并发上限 spec §5.9：queuePosition 只在闸门排队时出现；typeof 收窄——
+  // 冷启动窗口数据会带值为 undefined 的键，不能用 in / !== undefined 判断
+  const queuePosition = status?.queuePosition;
   const latest = messages.length > 0 ? messages[messages.length - 1]! : null;
   return (
     <div
@@ -103,10 +106,19 @@ export function RunChainCard({
           )}
         </button>
         <ChainTitle taskId={taskId} task={task} agentName={agentName} />
-        <span className={cn('shrink-0', phaseStyle.className)} data-testid="lane-phase">
-          {phaseStyle.label}
-        </span>
-        {status !== undefined && (
+        {phase === 'queued' && typeof queuePosition === 'number' ? (
+          // C2–C5：带位次徽标——色调类仍来自 lanePhaseStyle('queued') 单源，只拼 gap-1
+          <span className={cn('shrink-0', phaseStyle.className, 'gap-1')} data-testid="lane-phase">
+            <Clock size={12} strokeWidth={1.75} aria-hidden />
+            {formatQueuePosition(queuePosition)}
+          </span>
+        ) : (
+          <span className={cn('shrink-0', phaseStyle.className)} data-testid="lane-phase">
+            {phaseStyle.label}
+          </span>
+        )}
+        {/* C7：排队链（无论有没有位次）不渲染计数块——排队期间计数恒为 0 没有信息量 */}
+        {status !== undefined && phase !== 'queued' && (
           <span className="ml-auto flex shrink-0 items-center gap-2 text-[11px] text-tertiary" data-testid="lane-counts">
             <span className="inline-flex items-center gap-0.5" title="工具调用累计">
               <Wrench size={11} strokeWidth={1.75} aria-hidden />

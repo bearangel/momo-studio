@@ -7,7 +7,7 @@
 // MessageBubble 桩化（展开体另有 RunPanel 套件锁）。
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
-import type { ImMessage, TaskRow } from '../../ipc/types';
+import type { ImMessage, LaneStatus, TaskRow } from '../../ipc/types';
 import { RunChainCard } from './RunChainCard';
 
 vi.mock('./MessageBubble', () => ({
@@ -86,15 +86,21 @@ function makeMsg(overrides: Partial<ImMessage> & { id: string }): ImMessage {
   };
 }
 
-/** 受控壳：expanded/onToggle 由调用方持有（生产由 RunPanel expandedChains 持有） */
-function renderCard(overrides: { expanded?: boolean; messages?: ImMessage[] } = {}) {
+/** 受控壳：expanded/onToggle 由调用方持有（生产由 RunPanel expandedChains 持有）。
+ *  Task 11 起支持传 status（lane-status 推送）与 task 覆盖——不传时行为与既有用例一致。 */
+function renderCard(overrides: {
+  expanded?: boolean;
+  messages?: ImMessage[];
+  status?: LaneStatus | undefined;
+  task?: TaskRow | undefined;
+} = {}) {
   const onToggle = vi.fn();
   const view = render(
     <RunChainCard
       taskId={TASK_ID}
-      task={makeTask()}
+      task={overrides.task ?? makeTask()}
       messages={overrides.messages ?? []}
-      status={undefined}
+      status={overrides.status}
       agentName="coder"
       botNameByUserId={new Map()}
       expanded={overrides.expanded ?? false}
@@ -217,5 +223,88 @@ describe('RunChainCard 受控展开（Task 4 / P3-R2：内部 useState 删除）
       />,
     );
     expect(screen.getByTestId('run-chain-body')).toBeInTheDocument();
+  });
+});
+
+// === Task 11（并发上限 spec §5.9）：排队链的位次徽标与计数隐藏 ===
+describe('RunChainCard 排队位次（并发上限 spec §5.9）', () => {
+  /** 排队链的 lane-status 推送（phase=queued + 位次；位次 0 = 下一个开始） */
+  const queuedStatus: LaneStatus = {
+    sessionId: 'ses-collab',
+    taskId: TASK_ID,
+    toolCalls: 0,
+    fileChanges: 0,
+    phase: 'queued',
+    updatedAt: 1_700_000_000_000,
+    queuePosition: 2,
+  };
+
+  it('排队且前面有 2 个：显示「排队 · 前面 2 个」', () => {
+    renderCard({ status: queuedStatus });
+    const badge = screen.getByTestId('lane-phase');
+    // 间隔点是 U+00B7，前后各一个半角空格
+    expect(badge.textContent).toBe('排队 \u00b7 前面 2 个');
+    // C2：位次徽标在 queued 相位样式上拼 gap-1（色调类仍来自 lanePhaseStyle 单源）
+    expect(badge.className).toContain('gap-1');
+    expect(badge.className).toContain('bg-surface-3');
+    expect(badge.className).toContain('text-secondary');
+    // C3：时钟图标 12px / stroke 1.75，是徽标第一个子元素
+    const icon = badge.firstElementChild;
+    expect(icon?.tagName.toLowerCase()).toBe('svg');
+    expect(icon).toHaveAttribute('width', '12');
+    expect(icon).toHaveAttribute('height', '12');
+    expect(icon).toHaveAttribute('stroke-width', '1.75');
+  });
+
+  it('排队且位次为 0：显示「排队 · 下一个开始」', () => {
+    renderCard({ status: { ...queuedStatus, queuePosition: 0 } });
+    expect(screen.getByTestId('lane-phase').textContent).toBe('排队 \u00b7 下一个开始');
+  });
+
+  it('排队中的链卡不渲染右侧计数区', () => {
+    renderCard({ status: { ...queuedStatus, toolCalls: 7, fileChanges: 3 } });
+    expect(screen.queryByTestId('lane-counts')).toBeNull();
+    expect(screen.queryByTitle('工具调用累计')).toBeNull();
+    expect(screen.queryByTitle('文件变更累计')).toBeNull();
+  });
+
+  it('执行中的链卡显示计数，不显示位次', () => {
+    const activeStatus: LaneStatus = {
+      sessionId: 'ses-collab',
+      taskId: TASK_ID,
+      toolCalls: 4,
+      fileChanges: 1,
+      phase: 'active',
+      updatedAt: 1_700_000_000_000,
+    };
+    renderCard({ status: activeStatus });
+    expect(screen.getByTestId('lane-counts')).toBeInTheDocument();
+    expect(screen.getByTestId('lane-phase').textContent).toBe('执行中');
+    const card = screen.getByTestId(`run-chain-${TASK_ID}`);
+    expect(card.textContent).not.toContain('前面');
+    expect(card.textContent).not.toContain('下一个开始');
+  });
+
+  it('排队但没有位次：徽标仍是「排队」，同样不渲染计数区', () => {
+    // (a) live 相位 queued、位次未随帧带上（冷启动拉起子 agent 的窗口）
+    const noPositionStatus: LaneStatus = {
+      sessionId: 'ses-collab',
+      taskId: TASK_ID,
+      toolCalls: 7,
+      fileChanges: 0,
+      phase: 'queued',
+      updatedAt: 1_700_000_000_000,
+    };
+    const first = renderCard({ status: noPositionStatus });
+    expect(screen.getByTestId('lane-phase').textContent).toBe('排队');
+    expect(screen.getByTestId('lane-phase').querySelector('svg')).toBeNull();
+    expect(screen.queryByTestId('lane-counts')).toBeNull();
+    first.unmount();
+
+    // (b) 切会话/重启后的历史态：无 live，任务行 assigned → queued
+    renderCard({ status: undefined, task: makeTask({ status: 'assigned' }) });
+    expect(screen.getByTestId('lane-phase').textContent).toBe('排队');
+    expect(screen.getByTestId('lane-phase').querySelector('svg')).toBeNull();
+    expect(screen.queryByTestId('lane-counts')).toBeNull();
   });
 });

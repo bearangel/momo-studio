@@ -502,3 +502,83 @@ describe('InFlightPanel — 最后活动指示（D8）', () => {
     expect(screen.getByTestId('last-activity')).toHaveTextContent('活动 0s 前');
   });
 });
+
+// === Task 11（并发上限 spec §5.9）：排队链的行内呈现——位次文案、不转圈、保留时长与停止 ===
+describe('InFlightPanel — 排队链（并发上限 spec §5.9）', () => {
+  beforeEach(() => {
+    // 隔离前序 describe 的 store 残留（会话消息 / 流 / 等待授权位图）
+    useSessionStore.setState({ messagesBySession: new Map() });
+    useStreamStore.setState({ streams: new Map() });
+    useWriteGrantStore.getState().__resetForTest();
+  });
+
+  it('queued 的链显示「排队」与位次', async () => {
+    listInFlightMock.mockResolvedValue([
+      makeChain({ taskId: 'task-a', queued: true, queuePosition: 2, subStreamSessionId: undefined }),
+      makeChain({ taskId: 'task-b', queued: true, queuePosition: 0, subStreamSessionId: undefined }),
+    ]);
+    const { container } = render(<InFlightPanel sessionId="sess-1" />);
+    await openPanel();
+
+    // D3：位次文案与链卡同一句（间隔点 U+00B7，前后各一个半角空格）
+    expect(screen.getByText('排队 \u00b7 前面 2 个')).toBeInTheDocument();
+    expect(screen.getByText('排队 \u00b7 下一个开始')).toBeInTheDocument();
+    // D4：位次顶替「第 N 轮」（两条链 round 均为 2）
+    expect(screen.queryByText('第 2 轮')).not.toBeInTheDocument();
+    // D5：每行仍有停止按钮（排队链取消的唯一入口）
+    expect(screen.getAllByRole('button', { name: /停止/ })).toHaveLength(2);
+    // D2：排队行图标不转圈
+    expect(container.querySelector('svg.animate-spin')).toBeNull();
+    // 右侧时长保留（两条链均 60s 前启动 → 各一个 1m）
+    expect(screen.getAllByText('1m')).toHaveLength(2);
+  });
+
+  it('在跑的链不显示排队标签', async () => {
+    listInFlightMock.mockResolvedValue([makeChain()]);
+    render(<InFlightPanel sessionId="sess-1" />);
+    await openPanel();
+    expect(screen.getByText('第 2 轮')).toBeInTheDocument();
+    expect(screen.queryByText(/排队/)).not.toBeInTheDocument();
+  });
+
+  it('queued 但位次缺失：只显示「排队」', async () => {
+    listInFlightMock.mockResolvedValue([makeChain({ queued: true, subStreamSessionId: undefined })]);
+    render(<InFlightPanel sessionId="sess-1" />);
+    await openPanel();
+    expect(screen.getByText('排队')).toBeInTheDocument();
+    expect(screen.queryByText(/前面/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/下一个开始/)).not.toBeInTheDocument();
+    expect(screen.queryByText('第 2 轮')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '停止 码农 的任务' })).toBeInTheDocument();
+  });
+
+  it('queued 优先于等待授权：显示位次，不出现授权/拒绝', async () => {
+    // 照 F3 用例（第 217 行起）的写法：sandbox mock + 给 s-sub-1 种入等待授权条目
+    (globalThis as unknown as { window: { api: unknown } }).window.api = {
+      dispatch: { listInFlight: listInFlightMock, cancelChain: cancelChainMock },
+      sandbox: {
+        grantWrite: vi.fn().mockResolvedValue(undefined),
+        denyWrite: vi.fn().mockResolvedValue(undefined),
+      },
+    };
+    useWriteGrantStore.getState().receiveWriteBlocked({
+      sessionId: 'sess-1',
+      workspaceId: 'ws-1',
+      dirs: ['/ws/out'],
+      command: 'mkdir -p out',
+      streamSessionId: 's-sub-1',
+      sourceAgentName: 'coder',
+      sessionTitle: '团队功能与分工介绍',
+    });
+    // queued 行保留默认的 subStreamSessionId='s-sub-1'（等待条目就挂在它上面）
+    listInFlightMock.mockResolvedValue([makeChain({ queued: true, queuePosition: 1 })]);
+    render(<InFlightPanel sessionId="sess-1" />);
+    await openPanel();
+
+    expect(screen.getByText('排队 \u00b7 前面 1 个')).toBeInTheDocument();
+    expect(screen.queryByText('等待授权')).not.toBeInTheDocument();
+    expect(screen.queryByText('授权')).not.toBeInTheDocument();
+    expect(screen.queryByText('拒绝')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '停止 码农 的任务' })).toBeInTheDocument();
+  });
+});
