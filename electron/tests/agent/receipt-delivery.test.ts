@@ -8,7 +8,7 @@
 //   ③ 叫起正文：清单式、只列首行、带仍在执行的链（§6.7——反目标「不双送」）
 //   ④ ReceiptDelivery 类级流程（假端口：记录 inject / wake 调用、可控的
 //      isCycleOpen / inFlightCount / isLeaderBusy）——同键去重、攒齐、例外
-//      直投、挂起、未确认重投、clear、AL-R16 三元组身份
+//      直投、挂起、未确认重投、clear、AL-R16 三元组身份、B18 闭合后迟到登记
 //
 // AL-R16（控制方裁定）：回执的身份是 (taskId, round, status) 三元组——同链同轮
 // 先 needs_input 后 cancelled 的两次落定都要投递；已读确认仍按 (taskId, round)
@@ -347,6 +347,21 @@ describe('ReceiptDelivery 类级流程', () => {
   });
 
   // ── AL-R16：回执身份 = (taskId, round, status) 三元组 ──
+  it('B18：撞车登记等待期间周期闭合（队列已 clear）→ 迟到登记不重建状态，闭合后收尾边沿零重投', () => {
+    // 生产时序：撞车叫起挂占道循环 c 步等登记期间，硬超时 / 停止触发周期闭合
+    //（receiptDelivery.clear 整份删除队列状态）——迟到的 markInjected 不得经
+    // stateOf 惰性重建状态，否则子进程未回已读时，闭合后的收尾边沿
+    //（onLeaderIdle）会把这笔幽灵待确认重投叫起一次
+    const { ports, wakes, setBusy } = mkPorts();
+    const q = new ReceiptDelivery(ports);
+    setBusy(true);
+    q.settle(mk('t-1', 'normal')); // 先有真实队列状态（常规注入路径产生）
+    q.clear('sess-1'); // 周期闭合清理：状态整份删除
+    q.markInjected([mk('t-2', 'normal')]); // 迟到的撞车登记（c 步）——状态已不存在
+    expect(q.onLeaderIdle('sess-1')).toBe(false); // 闭合后的收尾边沿：零重投
+    expect(wakes).toHaveLength(0);
+  });
+
   it('AL-R16：同一 (taskId, round) 先 needs_input 后 cancelled 两次都投递；同键同状态重复只投一次', () => {
     const { ports, wakes, injected } = mkPorts();
     const q = new ReceiptDelivery(ports);

@@ -455,15 +455,21 @@ export class ReceiptDelivery {
   }
 
   /**
-   * 撞车注入的登记（D19 / 13-D1c 修复环 Important 1）：回执叫起与「主 agent
-   * 刚开一个回合」撞车时，占道循环 a 步逐条注入不经 settle 的 inject 分支——
-   * 注入成功后由调用方把本批登记进待确认表，与队列 inject 分支成功后的登记
-   * 同一写法。未回已读的条目在空闲边沿照常重投（D19「调用成功不等于送达」）；
-   * 已读确认走 onReceiptRead 的既有匹配（taskId#round）。
+   * 撞车注入的登记（D19 / 13-D1c 修复环 Important 1；B18 收窄）：回执叫起与
+   * 「主 agent 刚开一个回合」撞车时，占道循环 a 步逐条注入不经 settle 的
+   * inject 分支——注入成功后由调用方把本批登记进待确认表，与队列 inject
+   * 分支成功后的登记同一写法。未回已读的条目在空闲边沿照常重投（D19「调用
+   * 成功不等于送达」）；已读确认走 onReceiptRead 的既有匹配（taskId#round）。
+   * B18（13-D1c 复审 Minor N2）：只登记**已存在**的会话状态——撞车叫起挂
+   * 占道循环 c 步等登记期间周期闭合（clear 已整份删除队列状态）后，迟到的
+   * 注入不得经 stateOf 惰性重建状态：状态不存在即说明队列已随周期闭合清理，
+   * 本批登记随之失效（回执行已落库，历史重放兜底）；若惰性重建，子进程未回
+   * 已读时闭合后的收尾边沿仍会重投叫起一次。
    */
   markInjected(items: ReceiptItem[]): void {
     for (const item of items) {
-      const st = this.stateOf(item.sessionId, item.pmAssignmentId);
+      const st = this.states.get(item.sessionId);
+      if (!st) continue;
       st.awaitingConfirm.set(item.key, item);
     }
   }
