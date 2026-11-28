@@ -189,4 +189,38 @@ describe('ProviderDialog 并发上限', () => {
       alertSpy.mockRestore();
     }
   });
+
+  it('并发上限：修改输入或重新打开对话框都会清除该字段的错误', async () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    const onSaved = vi.fn();
+    try {
+      const { rerender } = render(<ProviderDialog open onClose={vi.fn()} onSaved={onSaved} />);
+      fillRequiredFields();
+      // 第一次制造内联错误（填 65，主进程以校验文案拒绝）
+      create.mockRejectedValueOnce(new Error(MAX_CONCURRENCY_ERROR_TEXT));
+      fireEvent.change(screen.getByLabelText('并发上限'), { target: { value: '65' } });
+      fireEvent.click(screen.getByRole('button', { name: '保存' }));
+      expect(await screen.findByRole('alert')).toBeInTheDocument();
+
+      // 修改输入即清除（裁定 T10-2）
+      fireEvent.change(screen.getByLabelText('并发上限'), { target: { value: '12' } });
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+      // 第二次制造内联错误
+      create.mockRejectedValueOnce(new Error(MAX_CONCURRENCY_ERROR_TEXT));
+      fireEvent.click(screen.getByRole('button', { name: '保存' }));
+      expect(await screen.findByRole('alert')).toBeInTheDocument();
+
+      // 关掉再打开：open 复位清除（裁定 T10-2）。复位后对话框回到第一步（预设选择），
+      // 表单不可见——再进「自定义供应商」表单观察复位后的输入框（导航本身不复位字段值）
+      rerender(<ProviderDialog open={false} onClose={vi.fn()} onSaved={onSaved} />);
+      rerender(<ProviderDialog open onClose={vi.fn()} onSaved={onSaved} />);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      enterCustomPath();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect((screen.getByLabelText('并发上限') as HTMLInputElement).value).toBe('');
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
 });

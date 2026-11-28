@@ -306,6 +306,27 @@ describe('ProviderSettings 并发上限', () => {
     }
   });
 
+  it('已有供应商：其他保存失败走 alert，输入框回到原值，不显示内联错误', async () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    givenStoredMaxConcurrency(8);
+    try {
+      // 非该字段校验的其他失败（例：供应商已被删）——维持现有 alert 行为
+      update.mockRejectedValueOnce(new Error('供应商不存在: p1'));
+      const input = await mountAndGetInput();
+      fireEvent.change(input, { target: { value: '6' } });
+      fireEvent.blur(input);
+
+      await waitFor(() => expect(alertSpy).toHaveBeenCalledTimes(1));
+      expect(alertSpy.mock.calls[0]![0]).toContain('供应商不存在: p1');
+      // 非该字段的错误不出现内联错误行
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      // 没存上：输入框回到库里的值（8），不显示没存的 6
+      expect((screen.getByLabelText('并发上限') as HTMLInputElement).value).toBe('8');
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
+
   it('maxConcurrency 为 null 时输入框显示占位「3（默认）」', async () => {
     const input = await mountAndGetInput();
     expect(input.value).toBe('');
