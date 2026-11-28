@@ -898,7 +898,7 @@ describe('回执注入 / 已读确认 / 强制滚动 / 未读再走一轮 / 叫�
     const parsed = JSON.parse(waitMsg!.content) as WaitChainsResult;
     expect(parsed.done).toHaveLength(1);
     expect(parsed.done[0]).toMatchObject({ taskId, status: 'injected' });
-    // cancelled 回执照常进上下文（终态 → 「子 agent 已返回」标签——receiptLabel 四态映射）
+    // cancelled 回执照常进上下文（终态 → 「子 agent 已返回」标签——receipt-meta.ts 的 receiptInjectLabel 四态映射）
     expect(round2).toContainEqual({ role: 'user', content: '[子 agent 已返回] 止损结果' });
   });
 

@@ -684,9 +684,8 @@ export class RouterService {
    * 占道循环的「等登记或第 3 趟回落」（D9 收敛——c 步与 d 步 LaneBusyError
    * 分支曾各持一份逐字相同的五语句块）：第 3 趟仍占不到道 → 回落直接派发
    * （skipLaneClaim，消息不丢）并返回 true（调用方随即 return）；否则等登记
-   * 唤醒返回 false（调用方 continue 进下一趟）。等待总有生产者：占道持有方
-   * 就是 dispatchChatTask 的 try/catch，executeTask 必然落定（运行时启动有
-   * 30 秒就绪超时），无需超时兜底（占道循环 docstring 同口径）。
+   * 唤醒返回 false（调用方 continue 进下一趟）。无需超时兜底——等待总有
+   * 生产者（占道循环 docstring 同口径）。
    */
   private async waitLaneRegisteredOrDispatchDirect(
     trip: number,
@@ -2322,7 +2321,9 @@ export class RouterService {
       });
       // B19 N6：整句子串 replace 从头找首个命中——子 agent 正文引用了同一句
       // 时改的是内层正文、模板尾注漏改。尾注恒是构造产物最后一段，按「后缀
-      // 原样裁掉再接新句」只替换模板尾部那一处（句不在场时两种写法同为 no-op）
+      // 原样裁掉再接新句」只替换模板尾部那一处（句不在尾部时本写法是空操作
+      // ——旧整句 replace 在「正文含该句而尾注不含」时会误改正文，正是它被
+      // 换掉的原因）
       const staleTail = '本通知已持久化到会话历史。';
       if (receipt.body.endsWith(staleTail)) {
         receipt.body =

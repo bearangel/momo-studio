@@ -180,7 +180,7 @@ export type StreamChunk =
        * 回执注入标记（设计 2026-11-26 §6.8）：injectKind='receipt' 的 drain 事件
        * 随带（不含 toolCallsUsed——它是回合内预算账，不进历史）。stream-relay
        * 落库 payload.receipt；turn-reconstructor 历史重建据此贴
-       * [子 agent 已返回] / [子 agent 请求裁决] 标签并做同键（taskId#round）去重。
+       * [子 agent 已返回] / [子 agent 请求裁决] 标签并按同键（taskId#round#status 三元组，AL-R16）去重。
        * 普通用户补充 steer 不带（线协议零变化）。
        */
       receipt?: { taskId: string; round: number; status: ReceiptStatus };

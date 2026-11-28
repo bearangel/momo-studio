@@ -4,11 +4,12 @@
 //
 // executeDispatch：构建 dispatch 消息经内部事件桥发出（child IPC → 主进程
 // RouterService.routeDispatch → sub-agent executeTask）。派发不等待（见下方
-// 「派发不等待」段）后不再注册 pendingReplies 等待；task_reply 仍经反向链路
-// 回来（进 handleTaskReply：入缓存 / 迟到路径，投递由主进程统一承担）——
-//   sub runTaskChatLoop → sendTaskReplyEvent → RouterService.routeTaskReply
-//   → AgentRunner.notifyTaskReply → child.send({type:'task-reply'})
-//   → runtime-entry taskMessageListener → handleTaskReplyIpc → handleTaskReply。
+// 「派发不等待」段）后不再注册 pendingReplies 等待；子 agent 结果也不再经
+// 反向 task_reply 链路回 PM——AL-R15 起旧「主进程直推 task-reply
+// （notifyTaskReply）」通道退役（生产零调用点），回执由主进程投递队列统一
+// 承担（落行 + 忙注入 / 闲叫起），运行时经回执注入 drain（runtime-entry）
+// 消费并清本地在途。handleTaskReply / handleTaskReplyIpc 保留（等待面语义
+// 与测试仍用），但其生产触发已随直推通道退役。
 //
 // 渐进式超时：3 分钟 → 6 分钟两阶段；收到 in_progress 回执重置当前阶段——
 // 仅 waitForTaskReply（wait_chains 的阻塞等待原语）注册的等待仍武装。
@@ -44,8 +45,9 @@
 // 确认文案（dispatchAckText / followupAckText），子 agent 的结果由系统随后
 // 自动送回主 agent（回执投递为后续任务）。同链「无在途轮」校验改由
 // **本地在途链集**（localInFlightChains）承载：派出 / 追问发出时标记，
-// 终态回执进入 handleTaskReply 即清除（有没有等待者都算——派发不再注册
-// 等待，回执几乎总走无等待者路径，只清有等待者的路径等于永不清除）。
+// 终态回执经注入由 drain 清（runtime-entry 回执消费；AL-R15 起主进程不再
+// 直推 task-reply——handleTaskReply 的清除点生产路径不可达，回合启动重放
+// cacheReplayReceipts 同样逐条清）。
 // waitForTaskReply 保留：wait_chains 的阻塞等待原语仍基于它。
 
 import {
@@ -142,9 +144,9 @@ export function __pendingWaitCountForTest(): number {
 // === 本地在途链集（派发不等待——设计 2026-11-26 §6.2） ===
 
 /**
- * 本地在途链集：派出 / 追问发出即标记，终态回执进入 handleTaskReply 即清除
- * （回合启动重放 cacheReplayReceipts 同样逐条清除——AL-R13：队长空闲期落定
- * 的回执进不了 handleTaskReply 清除点，重放是它唯一的清除机会）。
+ * 本地在途链集：派出 / 追问发出即标记，终态回执经注入由 drain 清（runtime-entry
+ * 回执消费）；回合启动重放 cacheReplayReceipts 同样逐条清除（AL-R13：队长空闲
+ * 期落定的回执没有直推通道送进 handleTaskReply 清除点，重放是它唯一的清除机会）。
  * 与 pendingReplies 的语义区别：它不代表「有等待者挂起」（派发不再注册等待），
  * 只代表「本进程侧已知该链有一轮在途」——executeFollowup 校验 b（同链无在途轮）
  * 据此拒绝并发轮次，常驻运行时进程内跨回合持续有效。生命周期与 pendingReplies
@@ -158,10 +160,11 @@ export function markLocalInFlight(taskId: string): void {
 }
 
 /**
- * 本地在途标记清除。两个消费点：① handleTaskReply——终态回执落定即清除
- * （调用点在解析成功、状态非 in_progress 之后，任何终态回执都经过那里）；
- * ② 回执注入 drain（runtime-entry）与回合启动重放（cacheReplayReceipts）——
- * 回执被读进上下文 / 随新回合重放即视为本轮已落定（AL-R13）。
+ * 本地在途标记清除。生产消费点：回执注入 drain（runtime-entry）与回合启动
+ * 重放（cacheReplayReceipts）——回执被读进上下文 / 随新回合重放即视为本轮
+ * 已落定（AL-R13）。handleTaskReply 的清除调用仍在（AL-R10 语义保留），但其
+ * 生产触发（task-reply IPC——notifyTaskReply 直推）已退役，生产路径只有
+ * drain / 重放两处。
  */
 export function clearLocalInFlight(taskId: string): void {
   localInFlightChains.delete(taskId);
@@ -300,8 +303,9 @@ export function cacheReadReceipt(
  * 同 taskId 重写即覆盖（以最新回执为准）。
  *
  * 本地在途清除（AL-R13）：对**每一条**重放的回执调用 clearLocalInFlight——
- * 队长空闲期落定的终态回执进不了 handleTaskReply 的清除点（主进程只把回执
- * 推给正在跑的回合），而队长的运行时是常驻的、本地在途集跨回合存活；重放
+ * 队长空闲期落定的终态回执只经投递队列送达（忙时注入正在跑的回合 / 空闲叫起
+ * 新回合），运行时侧的清除机会只有 drain（当回合注入消费）与重放（本函数）；
+ * 而队长的运行时是常驻的、本地在途集跨回合存活；重放
  * 即视为该链本轮已落定，不清则「空闲 → 链完成 → 叫起 → 追问」这条最常见
  * 的流程里，追问会被永久拒绝「上一轮仍在进行中」。
  */
@@ -514,7 +518,9 @@ export function resolveCycleInject(
     pending.abortCleanup?.();
     clearTimeout(pending.timer);
     pendingReplies.delete(taskId);
-    // 控制标记不是回执：不进回执缓存、不发 ack（ack 由终态回执到达时的 handleTaskReply 发）
+    // 控制标记不是回执：不进回执缓存、不发 ack（ack 由终态回执的消费方发——
+    // wait_chains 收割缓存回执时；handleTaskReply 的内联消费触发已随
+    // task-reply 直推退役）
     pending.resolve({ taskId, status: 'injected', body, toolCallsUsed: 0 });
   }
   return pendingChains;
@@ -647,8 +653,8 @@ interface DispatchOnceOpts {
   /**
    * 消息构建后、发送前的同步回调：派发不等待后在此标记本地在途链
    * （markLocalInFlight）——不再注册 pendingReplies 等待态（等待面退役，
-   * 设计 2026-11-26 §6.2；无等待者的终态回执由 handleTaskReply 的
-   * 缓存 / 迟到路径兜底，不存在「注册迟到且回执」竞态）。
+   * 设计 2026-11-26 §6.2；终态回执由主进程投递队列统一送达、经注入由
+   * drain 消费，不存在「注册迟到且回执」竞态）。
    */
   onBuilt?: (taskId: string, sub: SubAgentRef) => void;
 }
