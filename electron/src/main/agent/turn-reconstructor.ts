@@ -49,7 +49,8 @@ import { mapsToUserRole } from './sender-role';
 // 回执结构化标记的解析 / 校验单源（AL 补充 7）：读侧不再自抄四枚举——
 // context_json 标记与 steer 载荷内嵌标记都走 receipt-meta 的解析器，
 // 写侧将来加枚举值时读侧自动跟进（不会静默判假）
-import { parseReceiptMeta, parseSteerReceiptMeta, parseHandoffMeta, receiptKey } from './receipt-meta';
+import { parseReceiptMeta, parseSteerReceiptMeta, parseHandoffMeta } from './receipt-meta';
+import { receiptIdentity } from './receipt-delivery';
 import type { MessageContext } from '../../../../renderer/src/ipc/types';
 
 /** 孤儿 tool_call（中断时未回 result）的合成 tool result 文案 */
@@ -446,11 +447,12 @@ function rebuildStreamMessages(
         // 回合重建仅原文（一次性注入，spec D2——每经一回合重建重放一次
         // <user-context> 即跨回合泄漏）
         const context = isExpandedContext(ev.payload.context) ? ev.payload.context : undefined;
-        // 回执注入标记（设计 §6.8）：按状态贴标签并记同键（taskId#round）
-        // ——步骤② 对时间窗内的回执行做同键去重
+        // 回执注入标记（设计 §6.8）：按状态贴标签并记同键（taskId#round#status
+        // 三元组，AL-R16——同链同轮先需裁决后取消是两条不同回执，两键会让
+        // 其中一条的落库行被另一条的注入误跳）——步骤② 的回执行去重判定
         const receipt = parseSteerReceipt(ev.payload.receipt);
         if (receipt !== null) {
-          receiptSteerKeys.push(receiptKey(receipt.taskId, receipt.round));
+          receiptSteerKeys.push(receiptIdentity(receipt.taskId, receipt.round, receipt.status));
         }
         // 其后是否仍有输出（drain 判定）；会话重建模式下未 drain 也渲染
         //（其后无任何输出，事件位渲染与流末渲染时序等价）
@@ -706,19 +708,25 @@ export function rebuildSessionContext(
     );
     let rendered = units.filter((u) => {
       if (u.kind === 'owner') {
+        // 回执行去重（设计 2026-11-26 §6.3 去重口径 / D18「每条回执在后续回合
+        // 的上下文里恰好一次」；13-D1c 修复环 Important 2 放开）：回执行是
+        // 用户轮，注入事件带全文自包含——**只要会话里存在同键（taskId + 轮次
+        // + 状态）的回执注入事件就跳过这条回执行**，不再要求它落在回合窗内。
+        // 生产撞车（S2：占道在握时回执落定 → 叫起等登记 → 第 2 趟注入）下
+        // 回执行早于该回合首行（窗外），旧的「窗内才去重」会双份呈现（评审
+        // 探针 S2：回执行与 [子 agent 已返回] 注入各一份）。经叫起送达的回执
+        // （无注入事件）仍从回执行呈现——不跳过（D18：空闲期落库行是唯一
+        // 呈现形态）；S1 形态（窗内同键）本就跳过，行为不变；交接行带自己的
+        // 结构化标记（AL-R23），不在本判定内（下方原序保留）
+        const receipt = parseReceiptContext(u.row.contextJson);
+        if (receipt !== null) {
+          const key = receiptIdentity(receipt.taskId, receipt.round, receipt.status);
+          return !families.some((f) => f.receiptSteerKeys.includes(key));
+        }
         const inWindow = families.some(
           (f) => u.row.createdAt >= f.startTs && u.row.createdAt <= f.endTs,
         );
         if (!inWindow) return true;
-        // 回执行去重（设计 2026-11-26 §6.3 去重口径改定）：回执行是用户轮，
-        // 落库时刻常落在回合窗内——同时间窗内存在同键（taskId#round）注入
-        // 事件（忙时注入已呈现一次）才跳过；否则保留用户轮形态，回执行不丢
-        //（D18：空闲期落行 / 注入事件缺失时落库行是唯一呈现形态）
-        const receipt = parseReceiptContext(u.row.contextJson);
-        if (receipt !== null) {
-          const key = receiptKey(receipt.taskId, receipt.round);
-          return !families.some((f) => f.receiptSteerKeys.includes(key));
-        }
         // 收尾交接行豁免（AL-R23，修复环 1）：交接行（sender='system'、无流 id、
         // context_json 带 handoff 标记）在收尾调用链里**同步**落库，常与前一流族
         // 末事件同一毫秒——窗内判定会把它误当 steer 消息行跳过，从主 agent 后续
