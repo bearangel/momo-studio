@@ -33,10 +33,17 @@ vi.mock('../../src/main/storage/sessions/repo', async (importOriginal) => {
   return { ...actual, getSession: vi.fn(actual.getSession) };
 });
 
+// insertMessage 经 vi.fn 包装（mock 透传真实实现）——B2 用例单次注入抛错
+// 造「落库环境性失败」（存储端口，mock 边界合规；其余用例透传真实实现零变化）
+vi.mock('../../src/main/storage/messages/repo', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/storage/messages/repo')>();
+  return { ...actual, insertMessage: vi.fn(actual.insertMessage) };
+});
+
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { getSession } from '../../src/main/storage/sessions/repo';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
-import { listMessagesBySession, hasReceiptRow } from '../../src/main/storage/messages/repo';
+import { listMessagesBySession, hasReceiptRow, insertMessage } from '../../src/main/storage/messages/repo';
 import {
   dispatchRegistry,
   __resetDispatchRegistryForTest,
@@ -933,5 +940,53 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
     await settleIn(sess1, 't-f', 'failed');
     await expectWakeCount(4);
     expect(lastWake().body.split('\n')).toContain('- t-f（失败）：失败了');
+  });
+
+  it('B2：落库失败时叫起正文自包含（带完整回执正文），不再指回「上方回执行」', async () => {
+    // B2（13-D1c）：deliverReceipt 先 persistChainReceipt 再入队；落库失败只
+    // warn，而叫起的清单行只有正文首行、结尾是「完整回执见上方回执行与运行
+    // 面板」——可那一行并不存在（§6.7「正文已由回执行进入历史」的前提被打破），
+    // 完整结果到不了主 agent（忙时注入走全文，不受影响）。修复：persistChainReceipt
+    // 把「行是否真的落下去了」告诉调用方，未落行的条目在触发语里自包含
+    //（§6.8 忙时注入同款：带全文）、尾行不再指回。抛点在真实边界（messages/repo
+    // 的 insertMessage——存储端口，mock 边界合规；被测链路全真实）。装桩在
+    // dispatchOne 之后——dispatch 阶段的周期锚点行也走 insertMessage，先让它
+    // 正常落，桩只命中回执行那一次。
+    await dispatchOne();
+    vi.mocked(insertMessage).mockImplementationOnce(() => {
+      throw new Error('db full（桩）');
+    });
+    const warnSpy = vi.spyOn(logger, 'warn');
+    await settleIn(sess1, 't-1');
+    await expectWakeCount(1);
+    const body = lastWake().body;
+    // 前提自证：行确实没落（修复前后的共同形态——落库失败只 warn 不抛）
+    expect(hasReceiptRowIn(sess1, 't-1')).toBe(false);
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('落库失败'),
+      expect.objectContaining({ taskId: 't-1' }),
+    );
+    // 锁本体 1：叫起正文自包含——带落库行全文的标志段（标题行 + 回执正文 + 验收指引）
+    expect(body).toContain('【dispatch 回执自动送达】任务链 t-1（第 1 轮）');
+    expect(body).toContain('--- 回执正文 ---');
+    expect(body).toContain('做完了');
+    expect(body).toContain('accept_task(t-1)');
+    // 锁本体 2：尾行不再指回「上方回执行」（那一行不存在），换自包含指认
+    expect(body).not.toContain('完整回执见上方回执行');
+    expect(body.split('\n')).toContain(
+      '完整回执正文已附在对应条目内（其回执行未能落库）。请继续处理。',
+    );
+    warnSpy.mockRestore();
+  });
+
+  it('B2 回归：落库成功时叫起正文逐字不变（清单行 + 原尾行）', async () => {
+    // 逐字锁：绿灯路径的触发语一个字都不动——只有「未落行」的条目才改走
+    // 自包含形态（§6.7 清单式触发语的原形态由本条锁死）
+    await dispatchOne();
+    await settleIn(sess1, 't-1');
+    await expectWakeCount(1);
+    expect(lastWake().body).toBe(
+      '【子 agent 结果已返回】\n- t-1（已完成）：做完了\n完整回执见上方回执行与运行面板。请继续处理。',
+    );
   });
 });

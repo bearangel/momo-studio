@@ -52,6 +52,14 @@ export interface ReceiptItem {
    * firstNonEmptyLine(body)；修剪后仍为空由 itemLine 兜底。
    */
   listLine?: string;
+  /**
+   * 回执行是否真的落了库（B2）：persistChainReceipt 的落库结果——查重命中
+   * （行已进历史）与落行成功为 true，落库异常为 false；缺省 true（历史条目
+   * 与既有构造方）。false 时 §6.7「正文已由回执行进入历史」的前提被打破：
+   * 叫起触发语对该条自包含（清单行带全文）、批次尾行不再指回「上方回执行」；
+   * 忙时注入恒用全文（fullBody），不受本标记影响。
+   */
+  rowPersisted?: boolean;
   kind: ReceiptKind;
   /** 子链工具调用数（随注入下发，子进程 drain 据此追扣预算；恒带数值，缺省 0） */
   toolCallsUsed: number;
@@ -151,6 +159,8 @@ const EMPTY_LIST_BODY_PLACEHOLDER = '（无正文）';
 const WAKE_HEADING = '【子 agent 结果已返回】';
 /** 叫起结尾行（§6.7 模板逐字） */
 const WAKE_TAIL = '完整回执见上方回执行与运行面板。请继续处理。';
+/** B2：批次里有回执行未落库时的结尾行——「上方回执行」不存在，不再指回 */
+const WAKE_TAIL_ROW_MISSING = '完整回执正文已附在对应条目内（其回执行未能落库）。请继续处理。';
 
 /**
  * 单条回执的清单行：`- <taskId>（<状态词>）：<正文首行>`（只列一行，不重复正文）。
@@ -160,8 +170,14 @@ const WAKE_TAIL = '完整回执见上方回执行与运行面板。请继续处�
  * 不再只活在回执行的尾注里），不取正文首行；系统重启同样不应重派，共用本行。
  * B6：正文段优先用生成侧给定的 listLine（needs_input = 裁决标题，不再重复
  * 内层标题）；缺省回落第一个非空行并修剪；修剪后仍为空用兜底句。
+ * B2：回执行未落库的条目（rowPersisted === false）改带全文——§6.7「正文已由
+ * 回执行进入历史」的前提被打破，清单行自包含（§6.8 忙时注入同款取 fullBody）；
+ * cancelled 的固定指示优先于全文（AL-R20 的「不得重派」语义不被正文覆盖）。
  */
 function itemLine(item: ReceiptItem): string {
+  if (item.rowPersisted === false && item.status !== 'cancelled') {
+    return `- ${item.taskId}（${STATUS_WORD[item.status]}）：${item.fullBody ?? item.body}`;
+  }
   const tail =
     item.status === 'cancelled'
       ? '不要重新派发这条链，等用户指示后再处理。'
@@ -183,7 +199,9 @@ function buildWakeBody(
     lines.push(`仍在执行，结果到了会再通知你：${inFlightTaskIds.join('、')}`);
   }
   for (const a of awaiting) lines.push(`- ${a.taskId}：${AWAITING_WORD[a.state]}`);
-  lines.push(WAKE_TAIL);
+  // B2：批次里有条目的回执行未落库时，尾行不指回「上方回执行」（那一行不在
+  // 历史里——指回会让主 agent 找不到正文）；全部落行时逐字维持原尾行
+  lines.push(items.some((i) => i.rowPersisted === false) ? WAKE_TAIL_ROW_MISSING : WAKE_TAIL);
   return lines.join('\n');
 }
 

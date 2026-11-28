@@ -2163,11 +2163,14 @@ export class RouterService {
    * 留痕，同键回执的投递不受影响——投递的去重在 ReceiptDelivery 按
    * (taskId, round, status) 三元组，AL-R16）。B8：正文由调用方（deliverReceipt）
    * 预计算传入——每条回执只计算一次，落库行与投递项同源不变。
+   * B2：返回「行是否真的落了库」——查重命中（行已进历史）与落行成功为 true、
+   * 落库异常为 false；调用方据此给投递项打 rowPersisted 标记（未落行的条目在
+   * 叫起触发语里自包含，§6.7「正文已由回执行进入历史」的前提只在落库成功时成立）。
    */
   private persistChainReceipt(
     h: DispatchChainHandle,
     receipt: { status: ReceiptStatus; body: string },
-  ): void {
+  ): boolean {
     const { status, body } = receipt;
     try {
       // 查重：去重键是 (taskId, round, status) 三元组（AL-R16 落库侧）——同链
@@ -2182,7 +2185,7 @@ export class RouterService {
           round: h.round,
           status,
         });
-        return;
+        return true; // 行已在历史里——触发语可照常指回
       }
       const row = insertMessage({
         sessionId: h.sessionId,
@@ -2200,12 +2203,15 @@ export class RouterService {
         }),
       });
       pushSessionMessage(row); // spec §6.4：实时可见——回执行随落库推送 renderer
+      return true;
     } catch (err) {
-      // 落库失败只 warn 不抛：行缺由日志留痕（错误路径专项用例锁定）
+      // 落库失败只 warn 不抛：行缺由日志留痕（错误路径专项用例锁定）；
+      // B2：返回 false——调用方给投递项打「未落行」标记，叫起触发语自包含
       logger.warn('dispatch 回执行落库失败（行缺由日志留痕）', {
         taskId: h.taskId,
         error: err instanceof Error ? err.message : String(err),
       });
+      return false;
     }
   }
 
@@ -2220,9 +2226,11 @@ export class RouterService {
    */
   private deliverReceipt(h: DispatchChainHandle): void {
     // B8：每条回执只计算一次——落库与投递共用本次结果（正文同源：落库行与
-    // ReceiptItem 的 full/body 都出自同一份输出）
+    // ReceiptItem 的 full/body 都出自同一份输出）。B2：落库结果随条目下发
+    //（未落行的条目在叫起触发语里自包含——§6.7 的「正文已由回执行进入历史」
+    // 只在行真的落下时成立）
     const receipt = this.buildChainReceiptBody(h);
-    this.persistChainReceipt(h, receipt);
+    const rowPersisted = this.persistChainReceipt(h, receipt);
     const kind = classifyReceipt(receipt.status, { isFollowupRound: h.isFollowupRound });
     this.receiptDelivery.settle({
       key: receiptIdentity(h.taskId, h.round, receipt.status),
@@ -2240,6 +2248,8 @@ export class RouterService {
       // B6：清单行的正文段由生成侧给定（裁决标题 / 第一个非空行）——投递
       // 队列不再自行取首行
       listLine: receipt.listLine,
+      // B2：行未落库的条目在叫起触发语里自包含（忙时注入恒带全文，不受影响）
+      rowPersisted,
       kind,
       toolCallsUsed: h.toolCallsUsed ?? 0,
     });
