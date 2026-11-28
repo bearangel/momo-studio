@@ -137,6 +137,18 @@ describe('ReceiptRow — 容器定值（§7.3：淡底 / 左条 / 图标 / 文�
     expect(row.querySelector('svg.lucide-panel-right-open')).not.toBeNull();
   });
 
+  it('其余三态图标逐格（L43）：failed→CircleX、cancelled→CircleSlash、needs_input→Hourglass——回执行可达的四个图标键（lib RECEIPT_VISUAL × entry-icon ENTRY_ICON 映射）在组件层全覆盖', () => {
+    seedTask({ id: 't-1', title: '修复回调' });
+    const cases: Array<[ReceiptStatus, string]> = [
+      ['failed', 'svg.lucide-circle-x'],
+      ['cancelled', 'svg.lucide-circle-slash'],
+      ['needs_input', 'svg.lucide-hourglass'],
+    ];
+    for (const [status, icon] of cases) {
+      expect(renderRow('t-1', 1, status).querySelector(icon)).not.toBeNull();
+    }
+  });
+
   it('四态左条/淡底逐格同色相（§7.3「状态色调的淡底 + 同色相左条」）', () => {
     seedTask({ id: 't-1', title: '修复回调' });
     const cases: Array<[ReceiptStatus, string, string]> = [

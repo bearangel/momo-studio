@@ -112,6 +112,11 @@ describe('parseSteerReceiptMeta（steer 载荷内嵌形状——无 kind 键）'
     expect(parseSteerReceiptMeta({ taskId: 't-2', round: 1 })).toBeNull();
     expect(parseSteerReceiptMeta({ taskId: 't-2', round: 0, status: 'completed' })).toBeNull();
     expect(parseSteerReceiptMeta({ taskId: 't-2', round: 1, status: 'weird' })).toBeNull();
+    // L43：空串 taskId / 非整数 round 两条子谓词在 steer 侧也有锁（与
+    // parseReceiptMeta 侧的空 taskId / 1.5 round 同形——hasValidReceiptFields
+    // 单点的两侧覆盖；变异摘掉对应子谓词时本两条红）
+    expect(parseSteerReceiptMeta({ taskId: '', round: 1, status: 'completed' })).toBeNull();
+    expect(parseSteerReceiptMeta({ taskId: 't-2', round: 1.5, status: 'completed' })).toBeNull();
   });
 });
 

@@ -43,7 +43,7 @@ import {
   rebuildSessionContext,
   INTERRUPTED_TOOL_RESULT,
 } from '../../src/main/agent/turn-reconstructor';
-import { buildReceiptMeta } from '../../src/main/agent/receipt-meta';
+import { buildReceiptMeta, type ReceiptStatus } from '../../src/main/agent/receipt-meta';
 
 // === DB 测试夹具（global-defaults 模式） ===
 
@@ -955,13 +955,15 @@ describe('回执行去重：同时间窗内存在同键注入事件才跳过', (
     return { startTs, endTs };
   }
 
-  /** 回执行行（D18 修复后形态：system + 结构化标记 + 无流 id），created_at 钉到 ts */
+  /** 回执行行（D18 修复后形态：system + 结构化标记 + 无流 id），created_at 钉到 ts。
+   *  status 缺省 completed（L41：同链同轮异状态的用例传别的状态） */
   function insertReceiptRowAt(
     sessionId: string,
     taskId: string,
     round: number,
     body: string,
     ts: number,
+    status: ReceiptStatus = 'completed',
   ): void {
     insertMessage({
       sessionId,
@@ -969,7 +971,7 @@ describe('回执行去重：同时间窗内存在同键注入事件才跳过', (
       eventType: 'm.room.message',
       body,
       taskId,
-      contextJson: buildReceiptMeta({ kind: 'receipt', taskId, round, status: 'completed' }),
+      contextJson: buildReceiptMeta({ kind: 'receipt', taskId, round, status }),
     });
     pinRowCreatedAt(sessionId, `task_id = '${taskId}' AND sender = 'system'`, ts);
   }
@@ -1105,5 +1107,35 @@ describe('回执行去重：同时间窗内存在同键注入事件才跳过', (
       ctx.messages.filter((m) => m.role === 'user' && m.content.includes('第二轮')),
     ).toHaveLength(1);
     expect(ctx.messages).toContainEqual({ role: 'user', content: '[子 agent 已返回] 注入正文 第二轮' });
+  });
+
+  // ── L41（13-D1c 复审 Minor N1）：去重键含状态（receiptIdentity 三元组的
+  // 状态维）。同链同轮先 needs_input（被注入）后 cancelled（只落行、未被注入）
+  // 是两条回执——键退回二元（taskId#round）会让 cancelled 的回执行被
+  // needs_input 的注入误跳（两侧同时退回二元的变异下本用例红）。
+
+  it('去重键含状态：同链同轮 needs_input 注入 + cancelled 只落行 → 两行各呈现恰一次', () => {
+    const family = seedFamily(SESS_D, 'ss-l41', '正文');
+    // cancelled 回执行落行（同链同轮；未被注入——落库行是唯一呈现形态）
+    insertReceiptRowAt(SESS_D, 't-l41', 1, '回执正文 已取消', family.startTs, 'cancelled');
+    // 前置自证（同文件两步写法）：注入事件缺席时 cancelled 回执行照常呈现
+    // 恰一次——否则「解析器拒收 → 键双双缺席 → 行被既有 steer 行去重吞掉」
+    // 与「去重」殊途同归，本文件全绿
+    expect(
+      rebuild(SESS_D).messages.filter((m) => m.role === 'user' && m.content.includes('已取消')),
+    ).toHaveLength(1);
+    // 同链同轮 needs_input 的注入事件进入族内
+    appendSteerEvent('ss-l41', {
+      body: '注入正文 裁决',
+      receipt: { taskId: 't-l41', round: 1, status: 'needs_input' },
+    });
+    const ctx = rebuild(SESS_D);
+    // needs_input 注入行恰一次（裁决标签呈现）
+    expect(ctx.messages).toContainEqual({ role: 'user', content: '[子 agent 请求裁决] 注入正文 裁决' });
+    // cancelled 回执行不被 needs_input 的注入误跳（键含状态）——之后回合的
+    // 上下文里仍恰一次；键退回二元时该行被注入键命中吞掉，本断言红
+    expect(
+      ctx.messages.filter((m) => m.role === 'user' && m.content.includes('已取消')),
+    ).toHaveLength(1);
   });
 });
