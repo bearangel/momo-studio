@@ -154,9 +154,21 @@ export function __pendingWaitCountForTest(): number {
  */
 const localInFlightChains = new Set<string>();
 
-/** 派出 / 追问发出时标记该链本地在途（executeDispatch / executeFollowup 消费） */
-export function markLocalInFlight(taskId: string): void {
+/**
+ * 在途标记的会话归属（taskId → 派出/追问发出时的执行会话）：会话停止路径
+ * （stopAll，设计 D14）不落回执、不投递——运行时侧的两个常规清除点（回执
+ * 注入 drain / 回合启动重放）都碰不到被停的链，标记会存活到常驻运行时回收。
+ * 本表让「回合启动」按会话整批清除成为可能：会话没有未闭合周期时不可能有
+ * 合法在途链（applyCycleCtxFromTaskConfig 消费），据此清除后同一进程对被停
+ * 链的追问即可放行（主进程注册表仍是重复轮的权威）。生命周期与
+ * localInFlightChains 一致（runtime 子进程退出即失效）。
+ */
+const localInFlightSession = new Map<string, string>();
+
+/** 派出 / 追问发出时标记该链本地在途（executeDispatch / executeFollowup 消费）；sessionId 记归属会话 */
+export function markLocalInFlight(taskId: string, sessionId?: string): void {
   localInFlightChains.add(taskId);
+  if (sessionId !== undefined) localInFlightSession.set(taskId, sessionId);
 }
 
 /**
@@ -168,6 +180,25 @@ export function markLocalInFlight(taskId: string): void {
  */
 export function clearLocalInFlight(taskId: string): void {
   localInFlightChains.delete(taskId);
+  localInFlightSession.delete(taskId);
+}
+
+/**
+ * 清除某会话的全部本地在途标记（终审 N1 修复波）：会话停止（D14 不落回执、
+ * 不投递）后，被停链的标记没有任何常规清除点可达——常驻运行时回收前
+ * dispatch_followup 一律被「上一轮仍在进行中」拒绝。生产消费点：
+ * applyCycleCtxFromTaskConfig（runtime-entry）——无 cycleCtx 的顶层回合
+ * （taskId=null）启动时该会话没有未闭合周期，不可能有合法在途链，整会话
+ * 清除即放行被停链的追问；子任务派发回合（taskId 非空）与带 cycleCtx 的
+ * 回合（周期未闭合——在途链可能真的在跑）不受此判定。
+ */
+export function clearLocalInFlightOfSession(sessionId: string): void {
+  for (const [taskId, sess] of localInFlightSession) {
+    if (sess === sessionId) {
+      localInFlightChains.delete(taskId);
+      localInFlightSession.delete(taskId);
+    }
+  }
 }
 
 /** 测试用：读取当前本地在途链 id 列表 */
@@ -468,6 +499,7 @@ export function __resetCycleStateForTest(): void {
   interruptedChains.clear();
   chainReceipts.clear();
   localInFlightChains.clear();
+  localInFlightSession.clear();
 }
 
 // === C1 Task 3：cycle-inject 注入解析（spec §5.3，裁定 1「注入=可中断等待」） ===
@@ -842,8 +874,10 @@ export async function executeDispatch(
       subName = sub.name ?? sub.slug;
       // 派发不等待：本地在途标记承载「同链无在途轮」校验（executeFollowup
       // 校验 b）——终态回执经注入由 drain 清（runtime-entry 回执消费；AL-R15
-      // 起主进程不再直推 task-reply，handleTaskReply 清除点在生产路径已不可达）
-      markLocalInFlight(builtTaskId);
+      // 起主进程不再直推 task-reply，handleTaskReply 清除点在生产路径已不可达）。
+      // 会话归属随标记入册（终审 N1）：会话停止路径不落回执，无归属则
+      // 回合启动无法按会话整批清除被停链的标记
+      markLocalInFlight(builtTaskId, executionSessionId);
     },
   });
 
@@ -1011,8 +1045,9 @@ export async function executeFollowup(
   // 派发不等待（§6.2）：标记本地在途后发出追问事件，立即返回确认文案——
   // 回复不再占用本回合，到达后由系统自动送回主 agent。先标记后发送的顺序
   // 下发送一旦抛错会留下永不清除的在途标记（同链追问被永久拒绝），用
-  // try/catch 回滚：清掉刚标记的再原样抛出（错误语义不变，LLM 侧可见真因）
-  markLocalInFlight(taskId);
+  // try/catch 回滚：清掉刚标记的再原样抛出（错误语义不变，LLM 侧可见真因）。
+  // 会话归属随标记入册（终审 N1，同 executeDispatch）
+  markLocalInFlight(taskId, executionSessionId);
   try {
     sendDispatchEvent(executionSessionId, config.agentUserId, { ...content });
   } catch (err) {

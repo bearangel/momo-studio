@@ -106,6 +106,7 @@ import {
   applyCycleContext,
   cacheReplayReceipts,
   clearLocalInFlight,
+  clearLocalInFlightOfSession,
 } from './dispatch-wait';
 // v2.9 事件驱动 dispatch：仅取心跳间隔契约常量（与主进程 DispatchRegistry
 // 死亡检测共享同一数值源；模块为纯逻辑，子进程引入无副作用）
@@ -2621,8 +2622,18 @@ function buildImageTurnPayload(cfg: TaskConfig): ImageTurnPayload | undefined {
  * 通知先立语境，重放的链集快照按锚点行幂等替换）。
  */
 export function applyCycleCtxFromTaskConfig(cfg: TaskConfig): void {
-  const { cycleCtx, executionSessionId } = cfg;
-  if (cycleCtx === undefined || executionSessionId === '') return;
+  const { cycleCtx, executionSessionId, taskId } = cfg;
+  if (executionSessionId === '') return;
+  if (cycleCtx === undefined) {
+    // 终审 N1（修复波）：无 cycleCtx 的顶层回合（taskId=null）启动 = 该会话
+    // 没有未闭合周期——不可能有合法在途链，整会话清除本地在途标记。会话
+    // 停止（D14 不落回执、不投递）后被停链的标记没有常规清除点可达（drain
+    // 碰不到、重放仅当周期未闭合），不清则常驻运行时回收前对被停链的追问
+    // 一律被「上一轮仍在进行中」拒绝。子任务派发回合（taskId 非空）的在途
+    // 链不属于顶层会话语境，不清。
+    if (taskId === null) clearLocalInFlightOfSession(executionSessionId);
+    return;
+  }
   applyCycleContext(executionSessionId, cycleCtx.cycleNo, cycleCtx.taskIds);
   cacheReplayReceipts(cycleCtx.receipts);
 }

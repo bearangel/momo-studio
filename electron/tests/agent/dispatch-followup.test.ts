@@ -51,6 +51,7 @@ import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { insertMessage, listMessagesBySession } from '../../src/main/storage/messages/repo';
 import {
+  executeDispatch,
   executeFollowup,
   handleTaskReply,
   applyCycleContext,
@@ -59,7 +60,9 @@ import {
   __pendingWaitCountForTest,
   __resetCycleStateForTest,
 } from '../../src/main/agent/dispatch-wait';
-import { __resetDispatchRegistryForTest } from '../../src/main/agent/dispatch-registry';
+import { __resetDispatchRegistryForTest, dispatchRegistry } from '../../src/main/agent/dispatch-registry';
+import { hasOpenCycle } from '../../src/main/agent/cycle-state';
+import { applyCycleCtxFromTaskConfig } from '../../src/main/agent/runtime-entry';
 import {
   __routeChunkToBufferForTest,
   __resetEventBufferForTest,
@@ -665,5 +668,78 @@ describe('AgentRunner.executeTask historyPrefix 透传（task-config 接线锁�
       .find((m) => m?.type === 'task-config');
     expect(cfgMsg).toBeDefined();
     expect('historyPrefix' in (cfgMsg ?? {})).toBe(false);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// 会话停止后追问放行（终审 N1 修复波流程锁）
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('会话停止（队长空闲）后被停的链可追问（终审 N1 流程锁）', () => {
+  it('真实路由 → 队长空闲 → stopAll（D14 不落回执不投递）→ 同一常驻进程的回合启动清标记 → executeFollowup 放行', async () => {
+    // ① 队长回合 N（本测试进程 = 队长的常驻运行时）：派出即返回，本地在途标记在册
+    const { taskId } = await executeDispatch(
+      'ui',
+      '实现登录页',
+      makeConfig(),
+      'ss-sub-stop',
+      'ss-pm-stop',
+      sessChatId,
+    );
+    expect(__localInFlightForTest()).toContain(taskId);
+
+    // ② 主进程侧：真实 RouterService 路由该 dispatch（注册链 + 落锚点 + 账本行）
+    const runner = {
+      executeTask: async (t: { streamSessionId: string }): Promise<{ streamSessionId: string }> => ({
+        streamSessionId: t.streamSessionId,
+      }),
+      abortTasksBySession: (): boolean => false,
+    } as unknown as AgentRunner;
+    const router = new RouterService({ runners: new Map([['inst-sub', runner]]) });
+    const evt = sentEvents.find((e) => e.eventType === 'io.momo-studio.dispatch')!;
+    await router.routeEvent(
+      {
+        getType: () => 'io.momo-studio.dispatch',
+        getContent: () => evt.content,
+        getSender: () => 'agent-inst-pm',
+        getRoomId: () => sessChatId,
+      },
+      'owner',
+      null,
+      'inst-sub',
+    );
+    expect(dispatchRegistry.get(taskId)?.status).toBe('in_flight');
+    expect(hasOpenCycle(sessChatId).open).toBe(true);
+    // 子 agent 流行（链存在的依据——executeFollowup 校验 a）
+    seedFirstRound(taskId);
+
+    // ③ 队长已收工（空闲等待子 agent）→ 用户点「停止」
+    router.stopAll(sessChatId);
+    expect(dispatchRegistry.get(taskId)?.status).toBe('cancelled');
+    expect(hasOpenCycle(sessChatId).open).toBe(false);
+    // D14：会话停止不落回执、不投递——运行时无从得知该轮已终
+    const receiptRows = listMessagesBySession(sessChatId).filter(
+      (r) =>
+        r.taskId === taskId &&
+        r.sender === 'system' &&
+        r.body.startsWith('【dispatch 回执自动送达】'),
+    );
+    expect(receiptRows).toHaveLength(0);
+
+    // ④ 队长运行时是常驻的（上一回合收尾时周期已闭合 → 不 releaseResident）；
+    //    同一进程的下一回合启动：无 cycleCtx 的顶层回合（taskId=null）清本会话标记
+    applyCycleCtxFromTaskConfig({
+      type: 'task-config',
+      taskId: null,
+      executionSessionId: sessChatId,
+      body: '让刚才那条继续做，改用方案 B',
+      streamSessionId: 'ss-pm-stop2',
+    });
+    expect(__localInFlightForTest()).not.toContain(taskId);
+
+    // ⑤ 对被停链的追问放行（修前：被「上一轮仍在进行中」永久拒绝）
+    await expect(
+      executeFollowup(taskId, '继续做，改用方案 B', makeConfig(), sessChatId, 'ss-pm-stop2'),
+    ).resolves.toContain(`已发出追问：${taskId}`);
   });
 });

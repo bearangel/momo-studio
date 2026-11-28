@@ -482,6 +482,72 @@ describe('applyCycleCtxFromTaskConfig（task-config 消费）', () => {
       }),
     ).not.toThrow();
   });
+
+  // ── 终审 N1（修复波）：无 cycleCtx 的顶层回合启动清本会话的本地在途标记 ──
+  // 场景：队长空闲等待子 agent 时用户点「停止」——会话停止按 D14 不落回执、
+  // 不投递，常驻运行时里的本地在途标记因此永不清除（生产清除点只有回执注入
+  // drain 与回合启动重放〔仅当周期未闭合〕），之后对被停的链 dispatch_followup
+  // 一律被「上一轮仍在进行中」拒绝。依据：会话没有未闭合周期时不可能有合法
+  // 在途链（主进程注册表仍是重复轮的权威），顶层回合（taskId=null）启动即整
+  // 会话清除；子任务派发回合（taskId 非空）与带 cycleCtx 的回合不受此判定。
+  it('无 cycleCtx 的顶层回合（taskId=null）启动清掉本会话的在途标记；别的会话不动', () => {
+    markLocalInFlight('t-n1-self', sessChatId);
+    markLocalInFlight('t-n1-other', 'sess-n1-another');
+    expect(__localInFlightForTest()).toContain('t-n1-self');
+
+    applyCycleCtxFromTaskConfig({
+      type: 'task-config',
+      taskId: null,
+      executionSessionId: sessChatId,
+      body: '让刚才那条继续做，改用方案 B',
+      streamSessionId: 'ss-apply-n1',
+    });
+
+    // 本会话：周期已闭合（无 cycleCtx）→ 不可能有合法在途链——整会话清除
+    expect(__localInFlightForTest()).not.toContain('t-n1-self');
+    // 别的会话的标记不受本回合启动影响
+    expect(__localInFlightForTest()).toContain('t-n1-other');
+  });
+
+  it('子任务派发回合（taskId 非空、无 cycleCtx）不清本会话的在途标记', () => {
+    markLocalInFlight('t-n1-sub', sessChatId);
+
+    applyCycleCtxFromTaskConfig({
+      type: 'task-config',
+      taskId: 'T-host-task',
+      executionSessionId: sessChatId,
+      body: '子任务',
+      streamSessionId: 'ss-apply-n1-sub',
+    });
+
+    // 子任务派发回合的在途链不属于顶层会话语境——不清理
+    expect(__localInFlightForTest()).toContain('t-n1-sub');
+  });
+
+  it('周期未闭合（带 cycleCtx）→ 在途标记只按回执重放逐条清，未重放的在途链保留', () => {
+    markLocalInFlight('t-n1-replayed', sessChatId);
+    markLocalInFlight('t-n1-still', sessChatId);
+
+    applyCycleCtxFromTaskConfig({
+      type: 'task-config',
+      taskId: null,
+      executionSessionId: sessChatId,
+      body: '继续',
+      streamSessionId: 'ss-apply-n1-cyc',
+      cycleCtx: {
+        cycleNo: 2,
+        taskIds: ['t-n1-replayed', 't-n1-still'],
+        receipts: [
+          { taskId: 't-n1-replayed', status: 'completed', body: '结果', toolCallsUsed: 0 },
+        ],
+      },
+    });
+
+    // 重放的链本轮已落定——逐条清（既有 AL-R13 语义）
+    expect(__localInFlightForTest()).not.toContain('t-n1-replayed');
+    // 周期未闭合：未重放的链可能真的在途——保留，不得整会话清除
+    expect(__localInFlightForTest()).toContain('t-n1-still');
+  });
 });
 
 // ══════════════════════════════════════════════════════════════════════════
