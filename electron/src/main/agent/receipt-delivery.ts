@@ -316,9 +316,10 @@ interface SessionQueueState {
   processedKeys: Set<string>;
   /** 挂起（预算耗尽等——D16 挂起期间暂停投递，待发保留） */
   suspended: boolean;
-  /** 本会话链的主 agent（首个落定条目的 pmAssignmentId）。当前无读取方——
-   * onPmIdle 按 sessionId 过滤、isLeaderBusy 用条目自带的 pmAssignmentId，
-   * 本字段只写不读（清单 C6 可选项：确认死代码后可整字段删除，本期不动） */
+  /** 本会话链的主 agent（首个落定条目的 pmAssignmentId）。无业务消费方——
+   * onPmIdle 按 sessionId 过滤、isLeaderBusy 用条目自带的 pmAssignmentId；
+   * 唯一的读取点是 stateOf 的补位分支自读（首到条目为空时补位，C19 改准）。
+   * 清单 C6 可选项：确认死代码后可整字段删除，本期不动 */
   pmAssignmentId: string;
 }
 

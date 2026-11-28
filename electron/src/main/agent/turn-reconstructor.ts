@@ -388,8 +388,10 @@ interface StreamRebuildResult {
   /** 流末 DB 时刻 = 全部关联事件 createdAt 最大值（无事件回落流行 createdAt）——会话重建 steer 时间窗右端点 */
   endTs: number;
   /**
-   * 族内回执注入事件的同键清单（`${taskId}#${round}`，设计 §6.8）——会话重建
-   * 步骤② 据此判定时间窗内的回执行是否已被注入呈现（同键在册才跳过落库行）。
+   * 族内回执注入事件的同键清单（receiptIdentity：taskId#round#status 三元组，
+   * AL-R16）——步骤② 据此判定回执行是否已被注入呈现：会话里存在同键注入
+   * 事件即跳过落库行，**不限时间窗**（13-D1c 修复环裁定——窗外的第 2 轮
+   * 回执行同键也去重，防双份呈现）。
    */
   receiptSteerKeys: string[];
 }

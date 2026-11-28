@@ -12,9 +12,9 @@
 //
 // 渐进式超时：3 分钟 → 6 分钟两阶段；收到 in_progress 回执重置当前阶段——
 // 仅 waitForTaskReply（wait_chains 的阻塞等待原语）注册的等待仍武装。
-// 周期语境（C1 Task 2，spec §5.1）：会话经主进程 cycle-context 通知入周期后，
-// 同步 dispatch 等待不武装 stage 超时（持续到 settle / 周期事件）；非周期
-// 语境（无锚点会话）渐进超时原样。
+// 周期语境（C1 Task 2，spec §5.1；C20 改准主语）：会话经主进程 cycle-context
+// 通知入周期后，waitForTaskReply 的周期语境等待不武装 stage 超时（持续到
+// settle / 周期事件）；非周期语境（无锚点会话）渐进超时原样。
 //
 // P4 清场（2026-11-25，spec §14 切片 4）：后台派发执行体族（dispatch_bg /
 // dispatch_gather / dispatch_status / dispatch_cancel 及其 bg 句柄表、gather
@@ -825,7 +825,8 @@ export async function executeDispatch(
       taskId = builtTaskId;
       subName = sub.name ?? sub.slug;
       // 派发不等待：本地在途标记承载「同链无在途轮」校验（executeFollowup
-      // 校验 b）——终态回执到达时 handleTaskReply 清除
+      // 校验 b）——终态回执经注入由 drain 清（runtime-entry 回执消费；AL-R15
+      // 起主进程不再直推 task-reply，handleTaskReply 清除点在生产路径已不可达）
       markLocalInFlight(builtTaskId);
     },
   });
@@ -870,9 +871,11 @@ function targetUnresolvableMsg(taskId: string): string {
  *   a. 链存在——messages 表 (task_id, session_id) 双键有行。executionSessionId
  *      缺失时无法安全定位链（所有权=会话边界），按链不存在处理。
  *   b. 同链无在途——localInFlightChains 命中该 taskId 即拒绝（spec §2.2
- *      不变量 1：上轮 settle 后才可再 followup）。派出 / 追问发出即标记、
- *      终态回执进入 handleTaskReply 即清除（有没有等待者都算）。终态
- *      （done / cancelled）不阻塞。
+ *      不变量 1：上轮 settle 后才可再 followup）。派出 / 追问发出即标记，
+ *      终态回执由 drain 清（runtime-entry 回执消费；AL-R15 起主进程不再
+ *      直推 task-reply——handleTaskReply 的清除点生产路径已不可达，回合
+ *      启动重放 cacheReplayReceipts 同样逐条清）。终态（done / cancelled）
+ *      不阻塞。
  *   c. 会话边界——链首子消息 sender（子 agent 的 agentUserId）经
  *      workspace_agent_members 反查 assignment，在 config.subAgents 中匹配后
  *      走 assertSessionDispatchAllowed（既有单成员 / 跨会话 / 非 leader 拒绝）。

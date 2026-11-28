@@ -1598,8 +1598,10 @@ export async function runChatLoop(
         pendingToolResults.delete(tc.id);
         const errMsg = errWithTrace(err); // I1：工具失败带栈（LLM 侧可见真因）
         const result = `工具执行失败: ${errMsg}`;
-        // 错误文案含「超时」（如 executeFollowup 的等待语义错误）→ 'timeout'；
-        // 其它 → 'failed'（executeDispatch 的渐进式计时器已随等待面退役）
+        // 错误文案含「超时」→ 'timeout'；其它 → 'failed'（C18 改准：本 catch
+        // 只包 dispatch:* 调用，executeDispatch 的渐进式计时器已随等待面退役，
+        // executeFollowup 的三类校验文案也不含「超时」——该分支目前没有已知
+        // 来源，按形状门保留，非 abort 错误统一落 'failed'）
         const subStatus = errMsg.includes('超时') ? ('timeout' as const) : ('failed' as const);
         sendStreamChunk({
           type: 'tool_result',

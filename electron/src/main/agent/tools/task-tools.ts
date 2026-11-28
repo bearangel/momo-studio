@@ -406,9 +406,9 @@ function selfNodeIdOrNull(): string | null {
 /**
  * requestHumanFromAgent：发起人工请求（spec §6 HITL，question / manual_action）。
  *
- * 任务绑定：无需（也不接受）任务 ID 入参——按会话解析活动任务
- * （execution_session_id = sessionId 且非终态，取最新一条）；会话无活动任务时
- * 落会话级请求（task_id NULL，仅会话徽标，T11 语义）。
+ * 任务绑定：显式 relatedTaskId 优先于自动解析——缺省按会话解析活动任务
+ * （execution_session_id = sessionId 且非终态，取最新一条）；会话无活动任务
+ * 且未显式绑链时落会话级请求（task_id NULL，仅会话徽标，T11 语义）。
  * runId 绑定策略（T11 review carry）：仅当活动任务的活动 run 属于本会话
  * （run.execution_session_id === sessionId）时绑定——绑了 run 的请求在 run 收尾
  * （fail/cancel）时被顶替，任务语义干净；run 不属本会话（旧链路未回填）时
@@ -419,8 +419,9 @@ function selfNodeIdOrNull(): string | null {
  * 自然收尾（turn 纪律由 turn-reconcile 催促）。
  *
  * P2 队长代问（spec 2026-11-22-dispatch-scheduling §5.3）：relatedTaskId 显式
- * 绑链优先于会话活动任务自动绑定（队长会话无活动任务，绑的是子 agent 的
- * dispatch 链任务）；contextNote 队长加注并入 payloadJson（与 manualAction
+ * 绑链优先于会话活动任务自动绑定（链任务的 execution_session_id 就是队长
+ * 会话——被问链正是该会话的活动任务，自动解析与本参数通常命中同一条）；
+ * contextNote 队长加注并入 payloadJson（与 manualAction
  * steps 键并列）。runId 绑定按 AL-R36（设计 §6.10 修订注）口径：被问的链恰是
  * 该会话最新活动任务时，绑该链的活动运行（仍要求该 run 属本会话——链的运行
  * 收尾时问题卡一并了结，不留「为已停的链做决定」的悬空卡）；被问的链不是
