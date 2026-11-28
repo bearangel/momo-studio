@@ -18,7 +18,9 @@ import {
   ledgerInsertDispatch,
   ledgerSettleDispatch,
   reconcileDispatchTasksAtBoot,
+  ledgerEnqueueDispatch,
 } from '../../src/main/agent/dispatch-task-ledger';
+import { rejectTask, markSessionQueued } from '../../src/main/task/lifecycle-runs';
 
 const tmpRoot = path.join(
   os.tmpdir(),
@@ -134,5 +136,52 @@ describe('boot 对账新语义（spec §4.4 三分法）', () => {
 
   it('空库幂等：无 dispatch in_progress 行时安静返回不抛错', () => {
     expect(() => reconcileDispatchTasksAtBoot()).not.toThrow();
+  });
+});
+
+// ── 供应商并发闸门排队行的启动对账（spec 2026-11-28-dispatch-provider-concurrency
+// §5.6）：链表纯内存，重启必空——仍带 dispatchQueue 标记的行说明它在排队、从未执行
+// 过，标 failed + 里程碑提示队长 followup 续派（与「重启中断可续派」同口径，不自动续排）。
+// 识别必须按标记：rejectTask 打回后的派发行也是「assigned 且无 quotaRetryCount」的
+// 形态，不能用形态识别（spec §5.6 用途 2）——对照行锁这一条。
+describe('boot 对账：闸门排队行（dispatchQueue 标记）', () => {
+  it('启动对账：带标记的排队行标 failed 并落里程碑；rejectTask 产生的无标记 assigned 行不动', async () => {
+    // 排队形态：闸门入队投影（assigned + dispatchQueue 标记、无 run）
+    ledgerEnqueueDispatch({ ...CHAIN, queueProviderId: 'prov-1' });
+    // 对照形态：提交后被打回的派发行（assigned、routing_json 为 NULL、无标记）
+    ledgerInsertDispatch({ ...CHAIN, taskId: 'boot-reject-001' });
+    ledgerSettleDispatch('boot-reject-001', 'completed');
+    await rejectTask('boot-reject-001', '打回返工');
+    expect(getTask('boot-reject-001')!.status).toBe('assigned');
+    expect(getTask('boot-reject-001')!.routingJson).toBeNull();
+
+    reconcileDispatchTasksAtBoot();
+
+    // 排队行：标 failed + 队长会话里程碑
+    const queued = getTask(CHAIN.taskId)!;
+    expect(queued.status, '重启时仍在排队的行标 failed（可续派）').toBe('failed');
+    expect(queued.errorMessage).toContain('供应商并发队列');
+    const msg = getDb()
+      .prepare(`SELECT session_id, sender, body FROM messages WHERE task_id = ? AND sender = 'system'`)
+      .get(CHAIN.taskId) as { session_id: string; sender: string; body: string } | undefined;
+    expect(msg, '排队中断里程碑应落库').toBeDefined();
+    expect(msg!.session_id).toBe('sess-d4');
+    expect(msg!.body).toContain('仍在排队');
+    expect(msg!.body).toContain(CHAIN.taskId);
+
+    // 对照行：无标记的 assigned 派发行不被对账波及（等队长 followup）
+    expect(getTask('boot-reject-001')!.status).toBe('assigned');
+    expect(getTask('boot-reject-001')!.errorMessage).toBeNull();
+  });
+
+  it('session_queued 形态的排队行同样标 failed（对账选 assigned / session_queued 两个排队态）', () => {
+    ledgerEnqueueDispatch({ ...CHAIN, queueProviderId: 'prov-1' });
+    markSessionQueued(CHAIN.taskId); // executor 车道排队投影（assigned → session_queued 合法边）
+    expect(getTask(CHAIN.taskId)!.status).toBe('session_queued');
+
+    reconcileDispatchTasksAtBoot();
+
+    expect(getTask(CHAIN.taskId)!.status).toBe('failed');
+    expect(getTask(CHAIN.taskId)!.errorMessage).toContain('供应商并发队列');
   });
 });

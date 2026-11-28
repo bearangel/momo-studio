@@ -20,6 +20,8 @@ import {
   ledgerCancelDispatch,
   ledgerFailDispatch,
   reconcileDispatchTasksAtBoot,
+  ledgerEnqueueDispatch,
+  ledgerStartDispatch,
 } from '../../src/main/agent/dispatch-task-ledger';
 import { acceptTask, requestHuman } from '../../src/main/task/lifecycle-runs';
 
@@ -273,5 +275,103 @@ describe('D4 excludeOrigin 过滤（Oracle MUST FIX 1 的 repo 面）', () => {
     // 不过滤则两行都在（对照组——排除确因 origin 生效）
     const all = listTasks({ executionSessionId: 'sess-d4', status: 'in_progress' });
     expect(all).toHaveLength(2);
+  });
+});
+
+// ── 供应商并发闸门排队投影（spec 2026-11-28-dispatch-provider-concurrency §5.6）──
+// 排队行的账本投影生命周期：入队（assigned + dispatchQueue 标记、无 run、
+// 不设 startedAt）→ 闸门补位启动（in_progress + run #1、标记消失）→ 期间可取消。
+describe('ledgerEnqueueDispatch / ledgerStartDispatch（供应商并发排队投影）', () => {
+  it('新链入队：行 assigned、无活动 run、startedAt 为空、带 dispatchQueue 标记', () => {
+    ledgerEnqueueDispatch({ ...CHAIN, queueProviderId: 'prov-1' });
+    const row = getTask(CHAIN.taskId)!;
+    expect(row, '行应落 tasks 表').toBeDefined();
+    expect(row.origin).toBe('dispatch');
+    expect(row.status, '排队行以 assigned 落库（泳道相位 queued 的数据源）').toBe('assigned');
+    expect(row.startedAt, '未启动不设 startedAt').toBeNull();
+    expect(row.autoAccept, 'dispatch 簿记行生而 auto_accept（spec §6.9 同语义）').toBe(true);
+    expect(getActiveRun(CHAIN.taskId), '排队不建 run').toBeNull();
+    const env = JSON.parse(row.routingJson!) as Record<string, unknown>;
+    expect(env.dispatchQueue, 'routing_json 带排队标记').toEqual({
+      providerId: 'prov-1',
+      enqueuedAt: expect.any(Number),
+    });
+  });
+
+  it('启动：行 in_progress、有 run #1、startedAt 非空、标记消失', () => {
+    ledgerEnqueueDispatch({ ...CHAIN, queueProviderId: 'prov-1' });
+    ledgerStartDispatch(CHAIN.taskId, 'sess-d4');
+    const row = getTask(CHAIN.taskId)!;
+    expect(row.status).toBe('in_progress');
+    expect(row.startedAt).not.toBeNull();
+    expect(row.scheduledAt, 'scheduledAt 清零（排队行的放行闸门复位）').toBeNull();
+    expect(row.errorMessage).toBeNull();
+    const run = getActiveRun(CHAIN.taskId)!;
+    expect(run.status).toBe('running');
+    expect(run.trigger, '闸门补位启动 = 首次执行（trigger=initial）').toBe('initial');
+    expect(run.executionSessionId).toBe('sess-d4');
+    const env = JSON.parse(row.routingJson ?? '{}') as Record<string, unknown>;
+    expect(env.dispatchQueue, '启动后排队标记消失').toBeUndefined();
+  });
+
+  it('followup 入队：滞留 run 被终结，行复位 assigned，不建新 run', () => {
+    ledgerInsertDispatch(CHAIN);
+    ledgerSettleDispatch(CHAIN.taskId, 'needs_input', '需要补充素材'); // run → waiting_human（滞留活动 run）
+    expect(getActiveRun(CHAIN.taskId)!.status).toBe('waiting_human');
+
+    ledgerEnqueueDispatch({ ...CHAIN, body: '第二轮任务', queueProviderId: 'prov-1' });
+
+    const row = getTask(CHAIN.taskId)!;
+    expect(row.status).toBe('assigned');
+    expect(getActiveRun(CHAIN.taskId), '滞留 run 已终结且不建新 run').toBeNull();
+    const runs = getDb()
+      .prepare('SELECT status, reject_reason FROM task_runs WHERE task_id = ?')
+      .all(CHAIN.taskId) as Array<{ status: string; reject_reason: string | null }>;
+    expect(runs, '不建新 run（排队行零 run——启动时才建）').toHaveLength(1);
+    expect(runs[0]!.status).toBe('cancelled');
+    expect(runs[0]!.reject_reason).toContain('排队');
+    expect(row.title, 'followup 入队同步更新短标题').toBe('第二轮任务');
+    const env = JSON.parse(row.routingJson!) as Record<string, unknown>;
+    expect(env.dispatchQueue).toEqual({ providerId: 'prov-1', enqueuedAt: expect.any(Number) });
+  });
+
+  it('带旧 quotaRetryCount 的链入队后：有 dispatchQueue，没有 quotaRetryCount', () => {
+    ledgerInsertDispatch(CHAIN);
+    // 配额排队形态（handleQuotaFailureSettle 落下的计数标记）
+    updateTask(CHAIN.taskId, { routingJson: '{"quotaRetryCount":2}' });
+    // 队长 followup 重派又被闸门排队——spec A2 场景：双标记残留会让 executor
+    // 把行当配额续跑拾起
+    ledgerEnqueueDispatch({ ...CHAIN, queueProviderId: 'prov-1' });
+    const env = JSON.parse(getTask(CHAIN.taskId)!.routingJson!) as Record<string, unknown>;
+    expect(env.dispatchQueue).toEqual({ providerId: 'prov-1', enqueuedAt: expect.any(Number) });
+    expect(env.quotaRetryCount, 'quotaRetryCount 被删（executor 拾取谓词的唯一豁免标记归闸门）').toBeUndefined();
+  });
+
+  it('脏 routing_json（非法 JSON、数组、null）：入队不抛错，标记正确写入', () => {
+    ledgerInsertDispatch(CHAIN);
+    for (const dirty of ['not-json{', '[1,2]', null] as Array<string | null>) {
+      updateTask(CHAIN.taskId, { routingJson: dirty });
+      expect(() => ledgerEnqueueDispatch({ ...CHAIN, queueProviderId: null })).not.toThrow();
+      const env = JSON.parse(getTask(CHAIN.taskId)!.routingJson!) as Record<string, unknown>;
+      expect(env.dispatchQueue, `脏原文 ${JSON.stringify(dirty)} 按空对象处理后写入标记`).toEqual({
+        providerId: null,
+        enqueuedAt: expect.any(Number),
+      });
+    }
+  });
+
+  it('入队行被取消：行 cancelled，无 run（取消排队链的账本终态收尾）', () => {
+    ledgerEnqueueDispatch({ ...CHAIN, queueProviderId: 'prov-1' });
+    ledgerCancelDispatch(CHAIN.taskId);
+    const row = getTask(CHAIN.taskId)!;
+    expect(row.status).toBe('cancelled');
+    expect(getActiveRun(CHAIN.taskId)).toBeNull();
+  });
+
+  it('成员行缺失（workspace 无法解析）：入队投影跳过不落行、不抛错（与 insert 同纪律）', () => {
+    expect(() =>
+      ledgerEnqueueDispatch({ ...CHAIN, subAssignmentId: 'inst-ghost', queueProviderId: 'prov-1' }),
+    ).not.toThrow();
+    expect(getTask(CHAIN.taskId)).toBeNull();
   });
 });

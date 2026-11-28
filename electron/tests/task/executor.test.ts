@@ -14,7 +14,7 @@ import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertTask, getTask, listTasks, transitionTaskStatus, updateTask } from '../../src/main/storage/tasks/repo';
 import { setTaskRelations } from '../../src/main/task/relations';
 import { insertSession } from '../../src/main/storage/sessions/repo';
-import { TaskExecutor } from '../../src/main/task/executor';
+import { TaskExecutor, taskExecutor } from '../../src/main/task/executor';
 import type { ExecutorDeps } from '../../src/main/task/executor';
 
 /**
@@ -530,5 +530,79 @@ describe('TaskExecutor.admitOnce dispatch 让位（origin 判向）', () => {
       'in_progress',
     );
     expect(kickoff).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ── 供应商并发闸门排队行排除（spec 2026-11-28-dispatch-provider-concurrency §5.6 I5）──
+// 语义：带 dispatchQueue 标记的 assigned 派发行是闸门的排队行，由闸门补位启动
+// （ledgerStartDispatch），executor 不拾起——否则给子 agent 一个无上下文的空任务头、
+// 还与派发链双跑。含双标记形态：先配额排队、后闸门排队（quotaRetryCount 已被入队
+// 写入删掉，此处直插 DB 锁「NOT LIKE dispatchQueue」谓词兜住脏残留）。
+// 走真实的 taskExecutor.admitOnce()（生产单例），kickoff 走注入 fake。
+describe('TaskExecutor.admitOnce 闸门排队行排除（dispatchQueue 标记）', () => {
+  it('executor 不拾起带 dispatchQueue 标记的 assigned 派发行（kickoff 零注入、不误转 failed）', async () => {
+    seedAgentMember('inst1');
+    insertTask({
+      workspaceId: 'ws1',
+      title: '闸门排队链',
+      creatorUserId: 'agent:inst-pm',
+      assigneeAgentId: 'inst1',
+      status: 'assigned',
+      origin: 'dispatch',
+    });
+    // 入队投影形态（ledgerEnqueueDispatch 落下的标记；生产链路 Task 6 接线，
+    // 此处按标记契约直插 DB——契约测试锁读取方行为）
+    updateTask('T-001', { routingJson: '{"dispatchQueue":{"providerId":"prov-1","enqueuedAt":123}}' });
+    const kickoff = vi.fn().mockResolvedValue(undefined);
+    taskExecutor.init({ sendKickoff: kickoff, getGlobalMax: () => 3 });
+
+    await taskExecutor.admitOnce();
+
+    const row = getTask('T-001')!;
+    expect(row.status, '排队行保持 assigned（闸门补位启动，executor 不拾起）').toBe('assigned');
+    expect(row.errorMessage, '不被误转 failed').toBeNull();
+    expect(kickoff).not.toHaveBeenCalled();
+  });
+
+  it('executor 照常拾起不带标记的配额续跑行（既有豁免不破）', async () => {
+    seedAgentMember('inst1');
+    insertTask({
+      workspaceId: 'ws1',
+      title: '配额续跑链',
+      creatorUserId: 'agent:inst-pm',
+      assigneeAgentId: 'inst1',
+      status: 'assigned',
+      origin: 'dispatch',
+    });
+    updateTask('T-001', { routingJson: '{"quotaRetryCount":1}' });
+    const kickoff = vi.fn().mockResolvedValue(undefined);
+    taskExecutor.init({ sendKickoff: kickoff, getGlobalMax: () => 3 });
+
+    await taskExecutor.admitOnce();
+
+    expect(getTask('T-001')!.status).toBe('in_progress');
+    expect(kickoff).toHaveBeenCalledTimes(1);
+  });
+
+  it('同时带 quotaRetryCount 与 dispatchQueue 的行不被拾起（A2：双标记残留以 dispatchQueue 为准）', async () => {
+    seedAgentMember('inst1');
+    insertTask({
+      workspaceId: 'ws1',
+      title: '双标记残留链',
+      creatorUserId: 'agent:inst-pm',
+      assigneeAgentId: 'inst1',
+      status: 'assigned',
+      origin: 'dispatch',
+    });
+    updateTask('T-001', { routingJson: '{"quotaRetryCount":2,"dispatchQueue":{"providerId":"prov-1","enqueuedAt":456}}' });
+    const kickoff = vi.fn().mockResolvedValue(undefined);
+    taskExecutor.init({ sendKickoff: kickoff, getGlobalMax: () => 3 });
+
+    await taskExecutor.admitOnce();
+
+    const row = getTask('T-001')!;
+    expect(row.status, '排队权归闸门——不按配额续跑拾起').toBe('assigned');
+    expect(row.errorMessage).toBeNull();
+    expect(kickoff).not.toHaveBeenCalled();
   });
 });

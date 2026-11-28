@@ -9,7 +9,7 @@
 //   - notify：写触发入口（100ms 去抖合并）——task 域写通道成功后调用
 //   - start/stop：30s 兜底扫描定时器（丢失通知自愈；origin='dispatch' 的
 //     assigned 行让位不拾起——续派上下文归 PM followup，配额续跑标记行除外，
-//     见 peekNextAssigned）
+//     供应商并发闸门的排队行（dispatchQueue 标记）同样排除，见 peekNextAssigned）
 //
 // 设计要点：
 //   - kickoff 的消息发送通过 deps.sendKickoff 注入（runtime-init 接
@@ -210,7 +210,12 @@ function countInProgress(): number {
  *   的空任务头、还与链驱动竞速双跑。**唯一例外**：配额续跑标记行（routing_json
  *   带 quotaRetryCount——handleQuotaFailureSettle 排队的自动续跑机器，
  *   runtime-init kickoff 分流走 resumeTask task-driven 收尾，2026-11-04 事故
- *   路径，回归锁 runtime-init-quota.test.ts）照常放行。 */
+ *   路径，回归锁 runtime-init-quota.test.ts）照常放行。
+ *   供应商并发排队（spec 2026-11-28-dispatch-provider-concurrency §5.6，I5）：
+ *   带 dispatchQueue 标记的行是供应商并发闸门的排队行，由闸门补位启动
+ *   （ledgerStartDispatch），executor 不拾起——豁免分支追加 NOT LIKE
+ *   dispatchQueue：先配额排队、后闸门排队的链即使残留旧 quotaRetryCount
+ *  （入队写入已删，脏残留兜底），排队权也归闸门。 */
 function peekNextAssigned(slots: number, skip: ReadonlySet<string>): TaskRow | null {
   const skipIds = [...skip];
   // 排除子句只拼接占位符（skip 内容是内部生成的任务 id，仍走参数绑定）
@@ -220,7 +225,9 @@ function peekNextAssigned(slots: number, skip: ReadonlySet<string>): TaskRow | n
     .prepare(
       `SELECT t.id FROM tasks t
        WHERE t.status IN ('assigned', 'session_queued') ${excludeClause}
-       AND (t.origin <> 'dispatch' OR t.routing_json LIKE '%"quotaRetryCount"%')
+       AND (t.origin <> 'dispatch'
+            OR (t.routing_json LIKE '%"quotaRetryCount"%'
+                AND t.routing_json NOT LIKE '%"dispatchQueue"%'))
        AND (t.delegation_role IS NULL
             OR (t.delegation_role <> 'out'
                 AND (t.delegation_role <> 'in' OR t.delegation_id IS NULL)))
