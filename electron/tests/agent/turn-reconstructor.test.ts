@@ -1111,13 +1111,19 @@ describe('回执行去重：同时间窗内存在同键注入事件才跳过', (
 
   // ── L41（13-D1c 复审 Minor N1）：去重键含状态（receiptIdentity 三元组的
   // 状态维）。同链同轮先 needs_input（被注入）后 cancelled（只落行、未被注入）
-  // 是两条回执——键退回二元（taskId#round）会让 cancelled 的回执行被
-  // needs_input 的注入误跳（两侧同时退回二元的变异下本用例红）。
+  // 是两条回执——两类回执行都落行（生产里 needs_input 的回执行恒落行，
+  // settle 落行与注入呈现是两条独立面），事件顺序按生产（行先落、注入事件
+  // 后到）。needs_input 行是「单侧键退化」的判别点：收集侧 / 读侧任一侧把
+  // status 定格 completed 都会让它躲过同键注入的吞并而复活（needs_input 行
+  // 断言红）；两侧同时退回二元时 cancelled 行被注入键命中吞掉（cancelled
+  // 行断言红）——三个变异各有独立红线。
 
   it('去重键含状态：同链同轮 needs_input 注入 + cancelled 只落行 → 两行各呈现恰一次', () => {
     const family = seedFamily(SESS_D, 'ss-l41', '正文');
-    // cancelled 回执行落行（同链同轮；未被注入——落库行是唯一呈现形态）
+    // 两类回执行落行（同链同轮；cancelled 未被注入、needs_input 的呈现由
+    // 注入承担）——顺序按生产：settle 落行在前、注入事件在后
     insertReceiptRowAt(SESS_D, 't-l41', 1, '回执正文 已取消', family.startTs, 'cancelled');
+    insertReceiptRowAt(SESS_D, 't-l41', 1, '回执正文 需裁决', family.startTs, 'needs_input');
     // 前置自证（同文件两步写法）：注入事件缺席时 cancelled 回执行照常呈现
     // 恰一次——否则「解析器拒收 → 键双双缺席 → 行被既有 steer 行去重吞掉」
     // 与「去重」殊途同归，本文件全绿
@@ -1132,8 +1138,13 @@ describe('回执行去重：同时间窗内存在同键注入事件才跳过', (
     const ctx = rebuild(SESS_D);
     // needs_input 注入行恰一次（裁决标签呈现）
     expect(ctx.messages).toContainEqual({ role: 'user', content: '[子 agent 请求裁决] 注入正文 裁决' });
+    // needs_input 回执行被同键（三元组）注入吞掉——不再以回执行形态出现；
+    // 只退收集侧 / 只退读侧（status 定格 completed）的变异下该行复活，本断言红
+    expect(
+      ctx.messages.filter((m) => m.role === 'user' && m.content.includes('回执正文 需裁决')),
+    ).toHaveLength(0);
     // cancelled 回执行不被 needs_input 的注入误跳（键含状态）——之后回合的
-    // 上下文里仍恰一次；键退回二元时该行被注入键命中吞掉，本断言红
+    // 上下文里仍恰一次；两侧同时退回二元时该行被注入键命中吞掉，本断言红
     expect(
       ctx.messages.filter((m) => m.role === 'user' && m.content.includes('已取消')),
     ).toHaveLength(1);
