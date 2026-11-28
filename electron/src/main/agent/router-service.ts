@@ -2142,10 +2142,12 @@ export class RouterService {
    * 裁决载荷的宽进字段提取（B19 N7 / B21）：body 是 JSON 且带
    * adjudication[field] 字符串时返回它——parseAdjudicationBody 整体拒绝的
    * 形状（如空 title / options 非法）下，清单句仍有可用的字段可取，不回落
-   * 成原始 JSON 文本。title 只认非空串（「title 非空时优先取 title」——空串
-   * 没有清单句价值）；prompt 沿用 B19 语义（任意字符串，含空串——空串时清单
-   * 句交由 itemLine 的既有回落，与 B19 改前逐字一致）。非 JSON / 无该字段 /
-   * 类型不符返回 undefined。只服务清单句取材，不做整体校验。
+   * 成原始 JSON 文本。title 只认**修剪后非空**的串（「title 非空时优先取
+   * title」；空白 title 与空串同样没有清单句价值——B21 补：纯空白此前被
+   * length 判据放过，清单句跌回内层模板首行）；prompt 沿用 B19 语义（任意
+   * 字符串，含空串——空串时清单句交由 itemLine 的既有回落，清单句取材面
+   * 与 B19 之前不同：B19 起多一层「载荷 prompt 字段」可取）。非 JSON /
+   * 无该字段 / 类型不符返回 undefined。只服务清单句取材，不做整体校验。
    */
   private adjudicationFieldOf(body: string | undefined, field: 'title' | 'prompt'): string | undefined {
     if (typeof body !== 'string' || body.length === 0) return undefined;
@@ -2160,7 +2162,7 @@ export class RouterService {
     if (typeof adj !== 'object' || adj === null) return undefined;
     const value = (adj as Record<string, unknown>)[field];
     if (typeof value !== 'string') return undefined;
-    if (field === 'title' && value.length === 0) return undefined;
+    if (field === 'title' && value.trim().length === 0) return undefined;
     return value;
   }
 

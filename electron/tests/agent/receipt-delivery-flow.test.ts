@@ -1230,6 +1230,35 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
     expect(lastWake().body.split('\n')).toContain('- t-badopt（待你裁决）：选部署窗口');
   });
 
+  it('B21 补（修复环 1）：纯空白的 title 不作清单句——清单句回落 prompt 的第一个非空行', async () => {
+    // title 只含空白（length > 0）此前被当成非空可用：fallbackTitle='   ' →
+    // listLine=firstNonEmptyLine('   ')='' → itemLine 回落 item.body 第一个
+    // 非空行 = 内层模板首行「【需裁决】任务链…：需裁决」——比取 prompt 更差
+    // （重复标题噪声）。裁定：空白 title 与空 title 同样没有清单句价值，
+    // 回落到 prompt（title 的可用判据 = trim 后非空）
+    await dispatchIn(sess1, 't-blanktitle');
+    await svc.routeEvent(
+      mkEvent(
+        TASK_REPLY_EVENT_TYPE,
+        {
+          task_id: 't-blanktitle',
+          status: 'needs_input',
+          body: JSON.stringify({
+            adjudication: { title: '   ', prompt: '先回答范围问题再动手', options: [{ id: 1, label: 'x' }] },
+          }),
+          tool_calls_used: 0,
+          reply_to: 'inst-pm',
+        },
+        sess1,
+        'agent-inst-sub',
+      ),
+      'owner', null, 'inst-pm',
+    );
+    await expectWakeCount(1);
+    // 清单句 = prompt 的第一个非空行（内层模板首行「【需裁决】…：需裁决」不出现）
+    expect(lastWake().body.split('\n')).toContain('- t-blanktitle（待你裁决）：先回答范围问题再动手');
+  });
+
   it('Minor 11：查重命中（同键行已在历史）→ persistChainReceipt 返回 true，触发语保持清单形态', async () => {
     // persistChainReceipt 的「查重命中返回 true」分支此前无锁——变异改回 false
     // 时触发语会误切全文形态（把已在历史里的回执行当成未落行）
