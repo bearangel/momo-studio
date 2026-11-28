@@ -23,6 +23,10 @@ const { resolveVisionCapabilityMock } = vi.hoisted(() => ({
 
 vi.mock('../../src/main/agent/spawn-helpers', () => ({
   resolveVisionCapability: resolveVisionCapabilityMock,
+  // routeDispatch 准入闸门（并发上限 spec §5.4）消费同模块的供应商解析——
+  // partial mock 必须覆盖它，否则路由在此抛错被 routeEvent 吞掉（本夹具的
+  // 定义行 model_provider_id 均为 'prov-1'，与真实实现同值）
+  resolveDispatchProviderId: vi.fn(() => 'prov-1'),
 }));
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';

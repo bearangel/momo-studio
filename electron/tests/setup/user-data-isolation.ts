@@ -32,6 +32,7 @@ import { beforeEach } from 'vitest';
 import os from 'node:os';
 import path from 'node:path';
 import { __setDefaultUserDataDirForTest } from '../../src/main/paths';
+import { __resetDispatchGateForTest } from '../../src/main/agent/dispatch-concurrency-gate';
 
 const isolatedRoot = path.join(
   os.tmpdir(),
@@ -45,4 +46,10 @@ __setDefaultUserDataDirForTest(isolatedRoot);
 
 beforeEach(() => {
   process.env.AP_USER_DATA_DIR ??= isolatedRoot;
+  // 派发并发闸门的模块态隔离（并发上限 spec 2026-11-28）：routeDispatch 现在会
+  // 向闸门准入（模块级单例、跨用例存活）。多数派发路由测试不落链终态（mock
+  // runner 直接 resolve、无 task_reply），在跑条目会跨用例累积——3 条后同文件
+  // 内后续派发全部排队（实证 2026-11-29：9 个既有文件 27 用例红）。闸门纯内存、
+  // 清态零副作用，放全局 setup 与「每文件重跑」同层，一处覆盖全部测试文件。
+  __resetDispatchGateForTest();
 });
