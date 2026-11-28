@@ -2140,13 +2140,15 @@ export class RouterService {
   }
 
   /**
-   * 裁决载荷的宽进 prompt 提取（B19 N7）：body 是 JSON 且带 adjudication.prompt
-   * 字符串时返回它——parseAdjudicationBody 整体拒绝的形状（如空 title）下，
-   * 清单句仍有可用的 prompt 可取，不回落成原始 JSON 文本。非 JSON / 无该字段 /
-   * 非字符串返回 undefined（纯文本旧格式走原回落，历史零行为变化）。只服务
-   * 清单句取材，不做 title / options 校验。
+   * 裁决载荷的宽进字段提取（B19 N7 / B21）：body 是 JSON 且带
+   * adjudication[field] 字符串时返回它——parseAdjudicationBody 整体拒绝的
+   * 形状（如空 title / options 非法）下，清单句仍有可用的字段可取，不回落
+   * 成原始 JSON 文本。title 只认非空串（「title 非空时优先取 title」——空串
+   * 没有清单句价值）；prompt 沿用 B19 语义（任意字符串，含空串——空串时清单
+   * 句交由 itemLine 的既有回落，与 B19 改前逐字一致）。非 JSON / 无该字段 /
+   * 类型不符返回 undefined。只服务清单句取材，不做整体校验。
    */
-  private adjudicationPromptOf(body: string | undefined): string | undefined {
+  private adjudicationFieldOf(body: string | undefined, field: 'title' | 'prompt'): string | undefined {
     if (typeof body !== 'string' || body.length === 0) return undefined;
     let raw: unknown;
     try {
@@ -2157,8 +2159,10 @@ export class RouterService {
     if (typeof raw !== 'object' || raw === null) return undefined;
     const adj = (raw as { adjudication?: unknown }).adjudication;
     if (typeof adj !== 'object' || adj === null) return undefined;
-    const prompt = (adj as { prompt?: unknown }).prompt;
-    return typeof prompt === 'string' ? prompt : undefined;
+    const value = (adj as Record<string, unknown>)[field];
+    if (typeof value !== 'string') return undefined;
+    if (field === 'title' && value.length === 0) return undefined;
+    return value;
   }
 
   /**
@@ -2226,10 +2230,13 @@ export class RouterService {
         // 状态词「待你裁决」重复且无信息（修复环 1 Minor）——清单句取正文
         // 第一个非空行（prompt 本身）；inner 仍走同一模板（绿灯逐字不变）。
         // B19 N7：形状不合法但确为裁决 JSON（如空 title——parse 整体拒绝）
-        // 时清单句取载荷里的 prompt 字段，不把原始 JSON 文本当正文
-        const fallbackPrompt = this.adjudicationPromptOf(h.body);
+        // 时清单句取载荷里的 prompt 字段，不把原始 JSON 文本当正文。
+        // B21：title 合法（parse 因 options 等其余字段整体拒绝）时清单句
+        // 优先取 title——prompt 是裁决问题全文，标题才是清单句该有的一句话
+        const fallbackPrompt = this.adjudicationFieldOf(h.body, 'prompt');
+        const fallbackTitle = this.adjudicationFieldOf(h.body, 'title');
         inner = buildAdjudicationNoticeBody(chainIdText, h.round, { title: '需裁决', prompt: h.body ?? '' });
-        listLine = firstNonEmptyLine(fallbackPrompt ?? h.body ?? '');
+        listLine = firstNonEmptyLine(fallbackTitle ?? fallbackPrompt ?? h.body ?? '');
       }
     } else {
       inner = h.body ?? '';

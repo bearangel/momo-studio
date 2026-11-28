@@ -362,6 +362,24 @@ describe('ReceiptDelivery 类级流程', () => {
     expect(wakes).toHaveLength(0);
   });
 
+  // ── B20（13-D2a 评审）：B18 的残余窗口——闭合与迟到登记之间若有回执经
+  // settle 进队列，settle 首句的 stateOf 会在判 drop 之前重建状态，「状态
+  // 存在」不再说明本批仍有效。修法：登记条件加「该键仍在 processedKeys 里」
+  //（键只经 settle 入处理集；闭合后队列清空，重建的状态不含旧批的键）。
+  it('B20：闭合后又有一条别的回执进队列（settle 重建状态）→ 迟到的撞车登记不生效，收尾边沿零重投', () => {
+    const { ports, wakes, setBusy, setCycleOpen } = mkPorts();
+    const q = new ReceiptDelivery(ports);
+    setBusy(true);
+    q.settle(mk('t-1', 'normal')); // 撞车批先经 settle（键进旧状态的 processedKeys）
+    q.clear('sess-1'); // 撞车等待期间周期闭合：状态整份删除
+    setCycleOpen(false);
+    q.settle(mk('t-3', 'normal')); // 闭合后另一条回执进队列：settle 首句重建状态（判定 drop，只落行）
+    q.markInjected([mk('t-1', 'normal'), mk('t-2', 'normal')]); // 迟到的撞车登记——旧批键不在新状态的 processedKeys
+    // 去掉键存在条件的变异下：旧批登记进重建的状态，本断言红（true）且 wakes 1
+    expect(q.onLeaderIdle('sess-1')).toBe(false); // 收尾边沿：零重投
+    expect(wakes).toHaveLength(0);
+  });
+
   it('AL-R16：同一 (taskId, round) 先 needs_input 后 cancelled 两次都投递；同键同状态重复只投一次', () => {
     const { ports, wakes, injected } = mkPorts();
     const q = new ReceiptDelivery(ports);

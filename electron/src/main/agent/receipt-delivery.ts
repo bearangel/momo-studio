@@ -462,15 +462,21 @@ export class ReceiptDelivery {
    * 分支成功后的登记同一写法。未回已读的条目在空闲边沿照常重投（D19「调用
    * 成功不等于送达」）；已读确认走 onReceiptRead 的既有匹配（taskId#round）。
    * B18（13-D1c 复审 Minor N2）：只登记**已存在**的会话状态——撞车叫起挂
-   * 占道循环 c 步等登记期间周期闭合（clear 已整份删除队列状态）后，迟到的
-   * 注入不得经 stateOf 惰性重建状态：状态不存在即说明队列已随周期闭合清理，
-   * 本批登记随之失效（回执行已落库，历史重放兜底）；若惰性重建，子进程未回
-   * 已读时闭合后的收尾边沿仍会重投叫起一次。
+   * 占道循环 c 步等登记期间队列被 clear（周期闭合清理；stopAll 急停与会话
+   * 删除同样调用）后，迟到的注入不得经 stateOf 惰性重建状态；若惰性重建，
+   * 子进程未回已读时闭合后的收尾边沿仍会重投叫起一次。
+   * B20（13-D2a 评审）：B18 的残余窗口——闭合与迟到登记之间若有回执经
+   * settle 进队列，settle 首句的 stateOf 会在判 drop 之前重建状态，「状态
+   * 存在」不再说明本批仍有效。登记再加一道：该键仍在 processedKeys 里
+   * （键只经 settle 入处理集；闭合后队列清空，重建的状态不含旧批的键，
+   * 即说明这一批已随周期作废——回执行已落库，历史重放兜底）。绿灯路径
+   * 逐字不变：常规撞车注入的键都先经 settle 入了处理集，登记不受影响。
    */
   markInjected(items: ReceiptItem[]): void {
     for (const item of items) {
       const st = this.states.get(item.sessionId);
       if (!st) continue;
+      if (!st.processedKeys.has(item.key)) continue;
       st.awaitingConfirm.set(item.key, item);
     }
   }

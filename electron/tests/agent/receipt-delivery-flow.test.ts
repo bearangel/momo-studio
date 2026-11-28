@@ -1204,6 +1204,32 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
     expect(lastWake().body.split('\n')).toContain('- t-badtitle（待你裁决）：先回答范围问题再动手');
   });
 
+  it('B21：形状不合法但 title 合法（options 非法）→ 清单句优先取 title，不取 prompt', async () => {
+    // parseAdjudicationBody 对 options 形状不合法整体拒绝（title 本身合法可用）
+    // ——清单句此前取 prompt（裁决问题全文）；title 非空时优先取 title（标题
+    // 才是清单句该有的一句话）。变异「清单句链路去掉 title 优先」→ 红在下方
+    await dispatchIn(sess1, 't-badopt');
+    await svc.routeEvent(
+      mkEvent(
+        TASK_REPLY_EVENT_TYPE,
+        {
+          task_id: 't-badopt',
+          status: 'needs_input',
+          body: JSON.stringify({
+            adjudication: { title: '选部署窗口', prompt: '先回答范围问题再动手', options: [{ id: 1, label: 'x' }] },
+          }),
+          tool_calls_used: 0,
+          reply_to: 'inst-pm',
+        },
+        sess1,
+        'agent-inst-sub',
+      ),
+      'owner', null, 'inst-pm',
+    );
+    await expectWakeCount(1);
+    expect(lastWake().body.split('\n')).toContain('- t-badopt（待你裁决）：选部署窗口');
+  });
+
   it('Minor 11：查重命中（同键行已在历史）→ persistChainReceipt 返回 true，触发语保持清单形态', async () => {
     // persistChainReceipt 的「查重命中返回 true」分支此前无锁——变异改回 false
     // 时触发语会误切全文形态（把已在历史里的回执行当成未落行）
