@@ -695,6 +695,31 @@ describe('receipt-delivery-flow 忙时注入与占道循环（AL-R9 / D20）', (
     expect(task.cycleCtx?.receipts.map((r) => r.taskId)).toContain('t-2');
   });
 
+  it('B1：撞车注入端口抛错 → 按未注入处理（warn 留痕），批次落回叫起判定不丢', async () => {
+    // Minor（修复环 1）：a 步直调 injectReceipt 的抛错此前无包护——会冒到
+    // wakeLeader 的 catch 把整批叫起变成 error 留痕（零派发）。照 B13 同款
+    // 包护：抛错按「未注入」处理（warn 带上下文）→ 全批落回 b/c/d 叫起
+    const warnSpy = vi.spyOn(logger, 'warn');
+    await dispatchOne();
+    let n = 0;
+    pm.steer.mockImplementation(() => {
+      n += 1;
+      if (n === 1) throw new Error('撞车注入通道炸了（桩）');
+      return true;
+    });
+    registerLane(sess1, { taskId: null, streamSessionId: 'ssi-b1-throw', assignmentId: 'inst-pm' });
+    await settleIn(sess1, 't-1'); // 叫起 → 撞车 a 步注入抛错 → 落回 b/c/d
+    await vi.waitFor(() => { if (wakeCount() !== 1) throw new Error(`wake=${wakeCount()}`); });
+    expect(pm.steer).toHaveBeenCalledTimes(1); // 抛错那次（b 步已收死条目，不再重试注入）
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('撞车注入端口抛错'),
+      expect.objectContaining({ taskId: 't-1', error: expect.stringContaining('撞车注入通道炸了') }),
+    );
+    // 批次不丢：叫起回合真实派出（清单带该回执）
+    expect(lastWake().body).toContain('- t-1（已完成）：');
+    warnSpy.mockRestore();
+  });
+
   it('AL-R13 后半：叫起的 TaskConfig.cycleCtx.receipts 包含本次投递的回执', async () => {
     await dispatchOne();
     await settleIn(sess1, 't-1');
