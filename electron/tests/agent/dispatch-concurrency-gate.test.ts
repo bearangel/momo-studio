@@ -3,7 +3,9 @@
 // 派发并发闸门（migration 088 + 并发上限 spec §5.3/§5.12）：按供应商准入、排队、
 // 补位、自愈。覆盖：四步准入判定 / 先进先出 / 供应商隔离 / 上限变更（只补位不抢占）/
 // capFor 三态 / start 抛错韧性 / reconcile 自愈 / countActiveDispatchRounds 数据库口径 /
-// effectiveRunning 并集口径（2026-11-28 裁定修订 C12 的取最大值）/ 监听器 / 补位循环精确补到上限。
+// effectiveRunning 并集口径（2026-11-28 裁定修订 C12 的取最大值）/ 监听器 / 补位循环精确补到上限；
+// 整分支评审修复波追加：三个 catch 的降级方向（上限查询失败按 3 / 计数失败按 0 / 解析失败
+// 按不让位）与「上限调小后队列等到在跑数降下来才补位」（设计 §7.1 的后半句）。
 // 夹具：真实 SQLite + 真实 insertTask/startRun 建在跑轮次（不 mock DB）。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
@@ -988,5 +990,168 @@ describe('agent-model-ref 叶子模块（instance → 模型引用解析单点�
     seedMember('inst-nullp', null);
     expect(resolveAgentModelRef('inst-nullp')).toEqual({ providerId: null, modelName: 'm' });
     expect(resolveAgentModelRef('inst-missing')).toBeNull();
+  });
+});
+
+// ─── 降级分支（整分支评审修复波：错误路径专项用例，AGENTS.md 红线）─────────────
+//
+// 闸门的三个 catch 此前没有专项用例。三个降级方向都是 fail-safe（查询失败时不妨碍
+// 派发 / 续跑），本组只锁住方向与可观测结果，不改行为：
+//   - capFor：上限查询抛错 → 按默认 3
+//   - countActiveDispatchRounds：计数查询抛错 → 按 0
+//   - isBlockedForResume：供应商解析抛错 → 不让位（false）
+describe('dispatchGate 降级分支（三个 catch 的 fail-safe 方向）', () => {
+  /**
+   * 让当前连接上 db.prepare 的第 n 次调用抛错、其余照常——模拟单条查询的环境性失败
+   *（库文件损坏 / 表缺失 / busy 之外的 I/O 错误），别的查询不受影响。
+   * 返回还原函数（必须在 finally 里调：afterEach 的 closeDb 之前把实例方法还原）。
+   */
+  function failNthPrepare(n: number, message: string): () => void {
+    const db = getDb();
+    const realPrepare: typeof db.prepare = db.prepare.bind(db);
+    let calls = 0;
+    const spy = vi.spyOn(db, 'prepare');
+    spy.mockImplementation(((sql: string) => {
+      calls += 1;
+      if (calls === n) throw new Error(message);
+      return realPrepare(sql);
+    }) as unknown as typeof db.prepare);
+    return () => spy.mockRestore();
+  }
+
+  it('capFor：上限查询抛错 → warn 并按默认 3（供应商实际设的是 1）', () => {
+    insertProviderRow('prov-a', 1);
+    seedMember('inst-a', 'prov-a');
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const restore = failNthPrepare(1, '模拟上限查询失败');
+    try {
+      expect(dispatchGate.capFor('prov-a')).toBe(DEFAULT_PROVIDER_MAX_CONCURRENCY);
+      expect(warnSpy.mock.calls.some((c) => String(c[0]).includes('供应商并发上限查询失败'))).toBe(true);
+    } finally {
+      restore();
+      warnSpy.mockRestore();
+    }
+    // 查询恢复后照常读回真实上限
+    expect(dispatchGate.capFor('prov-a')).toBe(1);
+  });
+
+  it('capFor 降级的准入后果：供应商已满（1/1）时上限查询抛错 → 新派发按默认 3 立即准入、不排队', () => {
+    insertProviderRow('prov-a', 1);
+    seedMember('inst-a', 'prov-a');
+    const order: string[] = [];
+    dispatchGate.admitOrEnqueue({ taskId: 'a1', providerId: 'prov-a', start: startRecorder(order, 'a1') });
+    expect(
+      dispatchGate.admitOrEnqueue({ taskId: 'a2', providerId: 'prov-a', start: startRecorder(order, 'a2') }),
+    ).toMatchObject({ queued: true, acquired: false }); // 对照：查询正常时排队
+    dispatchGate.release('a2'); // 把 a2 从队列移走，回到「a1 在跑、队列空」
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const restore = failNthPrepare(1, '模拟上限查询失败'); // 第 1 次 prepare = capFor
+    try {
+      expect(
+        dispatchGate.admitOrEnqueue({ taskId: 'a3', providerId: 'prov-a', start: startRecorder(order, 'a3') }),
+      ).toMatchObject({ queued: false, acquired: true });
+      expect(dispatchGate.isRunning('a3')).toBe(true);
+      expect(warnSpy.mock.calls.some((c) => String(c[0]).includes('供应商并发上限查询失败'))).toBe(true);
+    } finally {
+      restore();
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('countActiveDispatchRounds：计数查询抛错 → warn 并按 0；准入后果是「库里已满」的派发照常启动', () => {
+    insertProviderRow('prov-a', 3);
+    seedMember('inst-a', 'prov-a');
+    seedActiveDispatchRound('db-1', 'inst-a');
+    seedActiveDispatchRound('db-2', 'inst-a');
+    seedActiveDispatchRound('db-3', 'inst-a');
+    expect(dispatchGate.countActiveDispatchRounds('prov-a')).toBe(3); // 对照：查询正常
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    let restore = failNthPrepare(1, '模拟计数查询失败');
+    try {
+      expect(dispatchGate.countActiveDispatchRounds('prov-a')).toBe(0);
+      expect(warnSpy.mock.calls.some((c) => String(c[0]).includes('在跑派发轮计数查询失败'))).toBe(true);
+    } finally {
+      restore();
+    }
+    // 准入路径：第 1 次 prepare = capFor（照常，上限 3），第 2 次 = 计数查询（抛错 → 按 0 → 有空位）
+    const order: string[] = [];
+    restore = failNthPrepare(2, '模拟计数查询失败');
+    try {
+      expect(
+        dispatchGate.admitOrEnqueue({ taskId: 't1', providerId: 'prov-a', start: startRecorder(order, 't1') }),
+      ).toMatchObject({ queued: false, acquired: true });
+      expect(warnSpy.mock.calls.filter((c) => String(c[0]).includes('在跑派发轮计数查询失败'))).toHaveLength(2);
+    } finally {
+      restore();
+      warnSpy.mockRestore();
+    }
+    expect(dispatchGate.countActiveDispatchRounds('prov-a')).toBe(3); // 查询恢复后照常
+  });
+
+  it('isBlockedForResume：供应商解析抛错 → warn 并按不让位（false）——续跑不被查询失败卡住', () => {
+    insertProviderRow('prov-a', 1);
+    seedMember('inst-a', 'prov-a');
+    seedActiveDispatchRound('db-1', 'inst-a'); // prov-a 已满（1/1）→ 查询正常时让位
+    expect(dispatchGate.isBlockedForResume('inst-a')).toBe(true); // 对照
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const restore = failNthPrepare(1, '模拟供应商解析失败'); // 第 1 次 prepare = resolveAgentModelRef
+    try {
+      expect(dispatchGate.isBlockedForResume('inst-a')).toBe(false);
+      expect(warnSpy.mock.calls.some((c) => String(c[0]).includes('配额续跑供应商解析失败'))).toBe(true);
+    } finally {
+      restore();
+      warnSpy.mockRestore();
+    }
+    expect(dispatchGate.isBlockedForResume('inst-a')).toBe(true); // 查询恢复后照常让位
+  });
+});
+
+// ─── 上限调小（设计 §7.1 后半句；此前只有「不抢占在跑的」半句有用例）────────────
+describe('dispatchGate 上限调小：在跑的不被抢占，队列等到在跑数降下来才补位', () => {
+  it('上限 3 → 2：调小后队列不启动；落定 1 条仍在跑 2 = 新上限、仍不启动；落定 2 条后队首启动', async () => {
+    insertProviderRow('prov-a', 3);
+    seedMember('inst-a', 'prov-a');
+    const order: string[] = [];
+    for (const id of ['a1', 'a2', 'a3']) {
+      dispatchGate.admitOrEnqueue({ taskId: id, providerId: 'prov-a', start: startRecorder(order, id) });
+    }
+    dispatchGate.admitOrEnqueue({ taskId: 'a4', providerId: 'prov-a', start: startRecorder(order, 'a4') });
+    expect(dispatchGate.queuedTaskIds('prov-a')).toEqual(['a4']);
+
+    await updateProvider({ id: 'prov-a', maxConcurrency: 2 }); // 真实 CRUD → providerCapChanged
+    await flush();
+    expect(order).toEqual([]); // 在跑 3 > 新上限 2：队列等着，不抢占也不补位
+    expect(dispatchGate.queuedTaskIds('prov-a')).toEqual(['a4']);
+
+    dispatchGate.release('a1');
+    await flush();
+    expect(order).toEqual([]); // 在跑 2 = 新上限：仍没有空位
+    dispatchGate.release('a2');
+    await flush();
+    expect(order).toEqual(['a4']); // 在跑 1 < 2：队首这时才启动
+    expect(dispatchGate.queuedTaskIds('prov-a')).toEqual([]);
+    expect(dispatchGate.isRunning('a3')).toBe(true);
+    expect(dispatchGate.isRunning('a4')).toBe(true);
+  });
+
+  it('上限 3 → 1：落定 2 条后仍有 1 条在跑（= 新上限）不启动；第 3 条落定才补位', async () => {
+    insertProviderRow('prov-a', 3);
+    seedMember('inst-a', 'prov-a');
+    const order: string[] = [];
+    for (const id of ['a1', 'a2', 'a3']) {
+      dispatchGate.admitOrEnqueue({ taskId: id, providerId: 'prov-a', start: startRecorder(order, id) });
+    }
+    dispatchGate.admitOrEnqueue({ taskId: 'a4', providerId: 'prov-a', start: startRecorder(order, 'a4') });
+
+    await updateProvider({ id: 'prov-a', maxConcurrency: 1 });
+    await flush();
+    dispatchGate.release('a1');
+    dispatchGate.release('a2');
+    await flush();
+    expect(order).toEqual([]); // 在跑 1 = 新上限 1：有效在跑数还没有降到上限以下
+    expect(dispatchGate.queuedTaskIds('prov-a')).toEqual(['a4']);
+    dispatchGate.release('a3');
+    await flush();
+    expect(order).toEqual(['a4']);
   });
 });

@@ -80,6 +80,12 @@ function pruneIfEmpty(providerId: string): void {
  * 语义：NULL / 行不存在 → 默认 3；0 → 不限制；1–64 → 上限。
  * 查询失败 fail-safe 按默认 3（warn 不抛——准入判定不值得炸派发路径，
  * 同 resolveTargetVision 的降级口径）。
+ *
+ * 降级方向（整分支评审 FR-4 定案，不改行为）：按**默认 3**，不是 0（不限）也不是 1。
+ * 查询失败多半是瞬时的环境性问题，默认值就是「没设置时的正常上限」——与绝大多数
+ * 供应商的实际配置一致：既不像按 0 那样在故障期间放开全部并发，也不像按 1 那样把
+ * 正常的 2–3 路并发误判成超限而排队。方向锁在
+ * tests/agent/dispatch-concurrency-gate.test.ts「dispatchGate 降级分支」。
  */
 function capFor(providerId: string): number {
   try {
@@ -111,6 +117,12 @@ function capFor(providerId: string): number {
  * 该链的库行仍是 in_progress + run running，不排除则补位判定永远等于上限，
  * 「一个子任务做完、下一个开始」要等下一次 pumpAll（最长 30 秒）。
  * NOT IN 的占位符按集合大小动态拼接，值全部走参数绑定；集合为空不拼这一句。
+ *
+ * 查询失败降级方向（整分支评审 FR-4 定案，不改行为）：按 **0**——fail-open，查询失败
+ * 不妨碍派发。闸门在跑集合仍是准确的下界（放行的链只数一次），按 0 只会让仅库口径的
+ * 轮次（配额续跑）在失败的那一次判定里被漏数；反过来若按「满」处理，一次查询故障就会
+ * 把该供应商的派发全部排队。方向锁在 tests/agent/dispatch-concurrency-gate.test.ts
+ * 「dispatchGate 降级分支」。
  */
 function countActiveDispatchRounds(providerId: string, excludeTaskIds?: ReadonlySet<string>): number {
   try {
@@ -326,6 +338,12 @@ function queuePositionOf(taskId: string): number | undefined {
  * 配额续跑的让位判定（spec §5.12）：供应商无法解析或上限 0 → 不让位；
  * 否则有效在跑数达上限 → 让位（行保持 assigned，等容量释放监听 / 30 秒兜底扫描重试）。
  * 供应商解析走叶子模块，查询异常 fail-safe 按不让位（warn 不抛——让位判定不值得炸续跑路径）。
+ *
+ * 降级方向（整分支评审 FR-4 定案，不改行为）：按**不让位**（false）——fail-open，与
+ * routeDispatch 的供应商解析失败同向（按无法解析 → 不限）。让位是公平性优化而不是保护
+ * （上限只约束派发，续跑行到点后照常走 startTask）；解析失败时若按让位，一条坏成员行
+ * 会让续跑每一轮评估都失败、永远停在 assigned。方向锁在
+ * tests/agent/dispatch-concurrency-gate.test.ts「dispatchGate 降级分支」。
  */
 function isBlockedForResume(assigneeInstanceId: string): boolean {
   let providerId: string | null;

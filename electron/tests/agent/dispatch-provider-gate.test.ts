@@ -34,6 +34,16 @@
 //   15. 入队瞬间不闪 active 相位（队列变化监听只推已打 queued 标记的链）
 //   16. 「落定后队首启动」补账本启动投影断言（in_progress / run / startedAt / 无标记）
 //
+// 整分支评审修复波（Important 1 / 2 / 3 / 4）追加：
+//   17. routeDispatch 的 await 窗口内链被取消（stopAll 两种形态 / cancelChain）：复核后
+//       不准入、不落账本、不提示队长——不留「排队中」僵尸行、不启动已取消的链
+//   18. 补位启动的 ABA：拉起挂起期间取消排队链 + followup 同一 taskId——旧续体放弃、
+//       新轮的名额不被放掉
+//   19. executeTask 抛错后立即落定链（失败语义的有意变更，DPC-R15）：链 / 账本行 failed、
+//       回执投递、名额立即腾出；未排队分支仍原样上抛、补位路径不上抛
+//   20. 降级分支的专项用例：供应商解析抛错（按无法解析放行）、补位失败路径的回执
+//       投递抛错（只 warn）、sweepOnce 自愈段抛错（心跳判死照常）
+//
 // fixture 保真度（momo-test-rules）：真实 SQLite（tmp + AP_USER_DATA_DIR +
 // runMigrations）+ 真实 RouterService / dispatchRegistry / dispatchGate / 账本
 // 投影；mock 只落在 runner（进程边界）与 electron 推送。上限均为 3（除另说）。
@@ -61,6 +71,7 @@ import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import { __setElectronApisForTest } from '../../src/main/electron-access';
 import { RouterService } from '../../src/main/agent/router-service';
 import { logger } from '../../src/main/logger';
+import * as spawnHelpers from '../../src/main/agent/spawn-helpers';
 import {
   dispatchRegistry,
   HEARTBEAT_INTERVAL_MS,
@@ -1287,6 +1298,200 @@ describe('整分支评审修复波：executeTask 抛错后立即落定链（Impo
     } finally {
       errorSpy.mockRestore();
       warnSpy.mockRestore();
+    }
+  });
+});
+
+// ─── 整分支评审修复波（Important 4）：本分支新增的降级分支补专项用例 ───────────
+//
+// 三条错误路径此前没有用例（AGENTS.md 红线「错误路径必须有专项用例」）。都是 fail-safe：
+// 失败被隔离成 warn，主流程照常。日志用 spy 截获并静音，断言降级后的可观测结果。
+describe('整分支评审修复波：降级分支的专项用例（供应商解析 / 回执投递 / sweepOnce 自愈）', () => {
+  /** 上限调到 1 */
+  function capToOne(providerId = 'prov-a'): void {
+    getDb().prepare('UPDATE model_providers SET max_concurrency = 1 WHERE id = ?').run(providerId);
+  }
+
+  /** 某条链的回执行（「【dispatch 回执自动送达】」开头的系统行） */
+  function receiptRows(taskId: string): Array<{ body: string }> {
+    return listMessagesBySession(sessChatId)
+      .filter((r) => r.taskId === taskId && r.body.includes('【dispatch 回执自动送达】'))
+      .map((r) => ({ body: r.body }));
+  }
+
+  it('供应商解析抛错：warn 留痕 + 按「无法解析」放行——不排队、不计数、照常启动；降级只影响那一次', async () => {
+    capToOne();
+    const h = makeHarness();
+    await route(h, dispatchContent('t1')); // 占满唯一名额（1/1）
+    expect(dispatchGate.isRunning('t1')).toBe(true);
+
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    // 解析函数只对下一次调用抛错（模块导出可 spy——同 tests/hub/tracking-session.test.ts 的写法）
+    const resolveSpy = vi
+      .spyOn(spawnHelpers, 'resolveDispatchProviderId')
+      .mockImplementationOnce(() => {
+        throw new Error('模拟供应商解析失败');
+      });
+    try {
+      await route(h, dispatchContent('t2'));
+
+      // warn 留痕带 taskId；没有 error（链不靠抛错炸掉去等心跳判死）
+      expect(
+        warnSpy.mock.calls.some(
+          (c) => String(c[0]).includes('dispatch 供应商解析失败') && JSON.stringify(c[1]).includes('t2'),
+        ),
+      ).toBe(true);
+      expect(errorSpy).not.toHaveBeenCalled();
+      // 照常启动：executeTask 被调、账本行 in_progress + run、链在途
+      expect(executedTaskIds(h.exec('inst-sub'))).toEqual(['t1', 't2']);
+      expect(getTask('t2')?.status).toBe('in_progress');
+      expect(getActiveRun('t2')).not.toBeNull();
+      expect(dispatchRegistry.get('t2')?.status).toBe('in_flight');
+      // 不排队、不计数：名额明明满了，t2 既不在队列也不在闸门在跑集合；队长没有「已排队」提示
+      expect(dispatchGate.isQueued('t2')).toBe(false);
+      expect(dispatchGate.isRunning('t2')).toBe(false);
+      expect(dispatchGate.queuedTaskIds('prov-a')).toEqual([]);
+      expect(h.pmSteer).not.toHaveBeenCalled();
+      // 降级只影响那一次：解析恢复后的派发照常按上限排队（第二次解析走真实实现）
+      await route(h, dispatchContent('t3'));
+      expect(dispatchGate.isQueued('t3')).toBe(true);
+      expect(executedTaskIds(h.exec('inst-sub'))).toEqual(['t1', 't2']);
+      expect(resolveSpy).toHaveBeenCalledTimes(2);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      resolveSpy.mockRestore();
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('补位失败路径里 deliverReceipt 抛错：只 warn、链已落定、名额已归还、之后的派发照常', async () => {
+    capToOne();
+    const sub = mkSubRunner(); // t1 的 runner（随后从 Map 删掉，补位只能靠恒失败的 ensureRunner）
+    const pmSteer = vi.fn(() => true);
+    const pmExecute = vi.fn(async (t: { streamSessionId: string }) => t);
+    const runners = new Map<string, AgentRunner>([
+      [
+        'inst-pm',
+        { executeTask: pmExecute, steer: pmSteer, abortTasksBySession: vi.fn(() => 0) } as unknown as AgentRunner,
+      ],
+      ['inst-sub', sub.runner],
+    ]);
+    const svc = new RouterService({
+      runners,
+      ensureRunner: async (): Promise<void> => {
+        throw new Error('模拟拉起失败');
+      },
+    });
+    svc.start();
+    activeSvc = svc;
+    const h: Harness = {
+      svc,
+      exec: (id) => {
+        if (id === 'inst-sub') return sub.executeTask;
+        throw new Error(`夹具错误：runner ${id} 无 executeTask mock`);
+      },
+      pmSteer,
+      pmExecute,
+    };
+
+    await route(h, dispatchContent('t1'));
+    await route(h, dispatchContent('t2')); // 排队
+    expect(dispatchGate.isQueued('t2')).toBe(true);
+    runners.delete('inst-sub');
+
+    // 投递端口异常：只让 t2 的失败回执那一次 settle 抛（t1 的完成回执照常进队列）
+    const delivery = svc.__receiptDeliveryForTest();
+    const realSettle = delivery.settle.bind(delivery);
+    const settleSpy = vi.spyOn(delivery, 'settle').mockImplementation((item) => {
+      if (item.taskId === 't2' && item.status === 'failed') throw new Error('模拟投递端口异常');
+      return realSettle(item);
+    });
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    try {
+      await reply(h, 't1', 'completed', 't1 交付完成');
+      await flush(); // t1 落定 → 名额归还 → t2 补位 → 拉起失败 → 链 failed → 投递抛错（就地隔离）
+
+      // 链已 failed 落定、账本行 failed（可续派原因）、名额已归还
+      expect(dispatchRegistry.get('t2')?.status).toBe('done');
+      expect(dispatchRegistry.get('t2')?.outcome).toBe('failed');
+      expect(getTask('t2')?.status).toBe('failed');
+      expect(getTask('t2')?.errorMessage).toBe('模拟拉起失败');
+      expect(dispatchGate.isRunning('t2')).toBe(false);
+      expect(dispatchGate.isQueued('t2')).toBe(false);
+      // 回执行已落库（丢的只是即时投递）
+      expect(receiptRows('t2')).toHaveLength(1);
+      expect(String(receiptRows('t2')[0]?.body)).toContain('子 agent 未能启动，任务未执行。原因：模拟拉起失败');
+      // 投递抛错只 warn（带 taskId）
+      expect(
+        warnSpy.mock.calls.some(
+          (c) => String(c[0]).includes('启动失败链的回执投递抛错') && JSON.stringify(c[1]).includes('t2'),
+        ),
+      ).toBe(true);
+      // 没有落进闸门 .catch 的「闸门补位启动失败」；error 只有 runner 不可用那一条留痕
+      expect(errorSpy.mock.calls.some((c) => String(c[0]).includes('闸门补位启动失败'))).toBe(false);
+      expect(errorSpy).toHaveBeenCalledTimes(1);
+      expect(errorSpy.mock.calls[0]?.[0]).toContain('补位启动目标 runner 不可用');
+
+      // 之后的派发照常：runner 放回后 t3 立即启动（名额已空出），它的回执照常进投递队列
+      runners.set('inst-sub', sub.runner);
+      await route(h, dispatchContent('t3'));
+      expect(dispatchGate.isQueued('t3')).toBe(false);
+      expect(dispatchGate.isRunning('t3')).toBe(true);
+      expect(executedTaskIds(sub.executeTask)).toEqual(['t1', 't3']);
+      await reply(h, 't3', 'completed', 't3 交付完成');
+      expect(receiptRows('t3')).toHaveLength(1);
+      expect(settleSpy).toHaveBeenCalledTimes(3); // t1 完成 / t2 失败（抛）/ t3 完成
+    } finally {
+      settleSpy.mockRestore();
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('sweepOnce 自愈段 reconcile 抛错：只 warn，心跳判死照常继续（链落定、账本 failed、回执投递）', async () => {
+    vi.useFakeTimers(); // 清扫计时器要在假时钟下武装（svc.start 的 setInterval）
+    capToOne();
+    const h = makeHarness();
+    await route(h, dispatchContent('t1')); // 在跑、有账本行
+    expect(dispatchRegistry.get('t1')?.status).toBe('in_flight');
+    expect(getTask('t1')?.status).toBe('in_progress');
+
+    // 第一次清扫的 reconcile 抛错（之后的照常）
+    const reconcileSpy = vi
+      .spyOn(dispatchGate, 'reconcile')
+      .mockImplementationOnce(() => {
+        throw new Error('模拟自愈失败');
+      });
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    try {
+      // 推进 4 个清扫周期（心跳判死阈值 = 3 个周期）：第一次 reconcile 抛错，之后的清扫照跑
+      await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS * 4);
+
+      // fail-soft：warn 带原始错误，不抛出、不记 error
+      expect(
+        warnSpy.mock.calls.some(
+          (c) => String(c[0]).includes('名额自愈 / 排队标记反向核对失败') && JSON.stringify(c[1]).includes('模拟自愈失败'),
+        ),
+      ).toBe(true);
+      expect(errorSpy).not.toHaveBeenCalled();
+      // sweepDead 照常继续：同一个清扫周期里 t1 被判死（阈值外在第 4 个周期）并收口
+      expect(reconcileSpy).toHaveBeenCalledTimes(4);
+      expect(warnSpy.mock.calls.some((c) => String(c[0]).includes('dispatch 链心跳超时判死'))).toBe(true);
+      expect(dispatchRegistry.get('t1')?.status).toBe('done');
+      expect(dispatchRegistry.get('t1')?.outcome).toBe('failed');
+      expect(getTask('t1')?.status).toBe('failed');
+      expect(getTask('t1')?.errorMessage).toContain('心跳超时');
+      expect(dispatchGate.isRunning('t1')).toBe(false); // 判死落定 → 出口监听归还名额
+      expect(receiptRows('t1')).toHaveLength(1);
+    } finally {
+      reconcileSpy.mockRestore();
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+      vi.useRealTimers();
     }
   });
 });
