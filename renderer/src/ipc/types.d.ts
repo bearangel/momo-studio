@@ -2138,7 +2138,11 @@ export interface InFlightChainView {
   startedAt: number;
   /** 该链是否在供应商并发闸门里排队（只在为 true 时带） */
   queued?: boolean;
-  /** 排队位次（0 = 下一个开始）；只在 queued 为 true 时带 */
+  /**
+   * 排队位次（0 = 下一个开始）；只在 queued 为 true 且位次已知时出现——位次未知
+   * （补位启动已出队、冷启动拉起子 agent 的那几秒）**不带该键**，不是带 undefined
+   * （与 LaneStatus.queuePosition 同口径）。消费方按 typeof === 'number' 判断。
+   */
   queuePosition?: number;
   /** 子 agent 展示名（D1 主进程解析 agentName；成员已删 / 解析失败 → null，UI 降级短 taskId） */
   subAgentName: string | null;

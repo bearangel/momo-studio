@@ -23,6 +23,8 @@
 //     buildNameMaps 同源——listMembers 是唯一名映射数据源，不造第二套映射）
 //   - 成员已删 / DB 异常 → subAgentName null（降级不抛错，UI 降级短 taskId 由 D2）
 //   - 只返 in_flight；sessionId 过滤；可选流 id 键的缺省不出现（契约形状）
+//   - 排队链透传 queued / queuePosition；位次未知时不带 queuePosition 键（并发上限
+//     spec §5.9，整分支评审修复波 DPC-R18——与 lane-status 统一成「没有位次 = 不带键」）
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
@@ -371,5 +373,19 @@ describe('dispatch:listInFlight 数据面（真 registry + 真 SQLite）', () =>
     const a = views.find((v) => v.taskId === 'task-q-a');
     expect('queued' in a!).toBe(false);
     expect('queuePosition' in a!).toBe(false);
+  });
+
+  it('排队但位次未知：带 queued、不带 queuePosition 键（与 lane-status 同口径——没有位次 = 不带键，不是带 undefined）', () => {
+    // 真实形态：补位启动已把条目移出供应商队列、冷启动拉起子 agent 的那几秒——
+    // 链带排队标记（clearQueued 在启动时才复位），闸门里却取不到位次
+    seedChain('task-q-orphan', 'inst-researcher-d1');
+    expect(dispatchRegistry.markQueued('task-q-orphan')).toBe(true);
+
+    const views = realListInFlightHandler()(undefined, undefined) as InFlightChainView[];
+    const v = views.find((x) => x.taskId === 'task-q-orphan');
+    expect(v?.queued).toBe(true);
+    expect('queuePosition' in v!).toBe(false); // 键不存在（区分「键不存在」与「值 undefined」）
+    expect(v).not.toHaveProperty('queuePosition');
+    expect(Object.keys(v!)).not.toContain('queuePosition');
   });
 });
