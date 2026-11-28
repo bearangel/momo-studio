@@ -4,6 +4,7 @@
 > 前置：`docs/specs/2026-11-26-autonomous-leader-continuous-reply-design.md`（派发不等待 / 回执投递队列）。**本设计不改变它的任何语义。**
 > 触发事件：会话「验收测试1-5」（2026-11-28 19:54–19:56）
 > 文中「用户裁定」= 用户在对话里明确决定的；「控制方裁定」= 设计者替用户做的决定，用户可否决（汇总见附录 C）。
+> 状态更新（2026-11-29）：**已实施**（提交 `608ff271` … `b0afba8f`）。实施期与本文不一致之处以**附录 D**（DPC-R1–DPC-R14）为准，受影响的节内有行内注；正文保持设计评审时的原貌、未删改（§5.3 接口块内新增的四个成员已标注）。
 
 ## 0. 一句话
 
@@ -173,6 +174,8 @@
 - 建议文案：标签「并发上限」；说明「同时执行的派发子任务数上限，超出时自动排队。0 = 不限制，留空 = 3」。
 - 具体落在卡片的哪个位置、输入框的样式，以预览为准。
 
+> **实施期修订（DPC-R11）**：界面已按用户确认的静态预览定值实现——输入框是文本框（`type="text" inputMode="numeric"`，不设 `min` / `max` / `step`）、宽度 `w-24`、占位「3（默认）」，标签与说明文案逐字同上；已有供应商的并发上限在「供应商配置」卡底部独立一行，失焦或回车即存、只送该字段；该字段的校验错误内联显示在字段下方，其他保存错误仍走 `alert`。详见附录 D。
+
 ### 5.3 闸门模块
 
 新文件 `electron/src/main/agent/dispatch-concurrency-gate.ts`，纯内存，无定时器。
@@ -202,10 +205,18 @@ export function queuePositionOf(taskId: string): number | undefined;
 export function reconcile(registry: DispatchRegistry): void;              // 自愈，见下
 export function __resetDispatchGateForTest(): void;
 export function effectiveRunning(providerId: string): number;              // max(闸门在跑, 数据库口径)，见 5.12
+// ↑ 实施期修订（DPC-R3）：上一行的 max(…) 口径已作废，现为并集口径——闸门在跑集合的大小 + 库口径里不在该集合中的轮数，见 5.12
 export function isBlockedForResume(assigneeInstanceId: string): boolean;   // executor 对配额续跑行的让位判定
 export function pumpAll(): void;                                             // 重新评估所有有排队条目的供应商
 export function setCapacityFreedListener(fn: (() => void) | null): void;
+// —— 以下四项为实施期新增（DPC-R1），按实施后的签名誊写 ——
+export function isRunning(taskId: string): boolean;                          // 该链是否在闸门「在跑」集合里（补位启动的复核消费）
+export function isQueued(taskId: string): boolean;                           // 该 taskId 是否在某个供应商的排队队列里（sweepOnce 反向核对消费）
+export function queuedTaskIds(providerId: string): string[];                 // 某供应商的队列，按先进先出（位次推送消费）
+export function setQueueChangedListener(fn: ((providerId: string) => void) | null): void;  // 队列入队 / 出队 / 被移除之后通知（位次推送）
 ```
+
+> **实施期修订（DPC-R1）**：上面四项为实施期新增（块内已补，按实施后的签名誊写）。实施后的导出形态与本块不同——闸门的全部方法挂在单一对象 `dispatchGate` 上导出（不另导出同名顶层函数，`release` 这类泛名会污染调用方命名空间），顶层具名导出只有 `DEFAULT_PROVIDER_MAX_CONCURRENCY` 与 `__resetDispatchGateForTest`；`capFor` 与 `countActiveDispatchRounds` 随之公开，但后者的公开签名只收 `providerId`（排除集合是模块内部的修正量，不进公开契约）；`reconcile` 的入参收窄为 `Pick<DispatchRegistry, 'get'>`。详见附录 D。
 
 `admitOrEnqueue` 按顺序判定：
 
@@ -213,6 +224,8 @@ export function setCapacityFreedListener(fn: (() => void) | null): void;
 2. **`providerId` 为 `null`，或该供应商的上限是「不限」** → `{ queued: false, acquired: false }`，不计数。
 3. **有效在跑数 < 上限**（口径见 5.12）→ 记入「在跑」，返回 `{ queued: false, acquired: true }`。闸门**不**在此时调用 `start`，调用方沿用现有代码继续启动。
 4. **其余** → 入队尾，返回 `{ queued: true, acquired: false, position, running, cap }`。`start` 留给补位时调用。
+
+> **实施期修订（DPC-R2）**：判定③之前先看该供应商的队列——队列非空时新来的直接入队尾（不插队不变量的防御：数据库口径先于补位下降时会出现「队列非空但判定③成立」的瞬态）；判定①同时扫队列，taskId 已在某队列里则返回 `{ queued: true, acquired: false, position }`、不重复入队。详见附录 D。
 
 其他规则：
 
@@ -223,7 +236,11 @@ export function setCapacityFreedListener(fn: (() => void) | null): void;
 - `providerCapChanged`：只补位，不抢占。上限调小后，在跑的继续跑完，队列等在跑数降到新上限以下。
 - `release` 幂等，并且在所有供应商里查找该 taskId。
 
+> **实施期修订（DPC-R5）**：两类监听器（容量释放、队列变化）的调用都做异常隔离（`try/catch` + error 日志）——补位的调用栈接不住异常；`pump` 里先启动补位再通知。供应商解析抽到只依赖 `storage/db` 的叶子模块 `electron/src/main/agent/agent-model-ref.ts`（`resolveAgentModelRef`），闸门与 `spawn-helpers.resolveDispatchProviderId` 共用。详见附录 D。
+
 **自愈（防 A4）**：`RouterService.sweepOnce` 每 60 秒调用一次 `reconcile(dispatchRegistry)`。对闸门里每个在跑的 taskId，若链表里该链已不是 `in_flight`，说明有出口漏了归还——归还并打 warn 日志；队列里链已不在 `in_flight` 的条目直接丢弃。漏归还的最长存活时间因此是 60 秒。
+
+> **实施期修订（DPC-R9）**：`sweepOnce` 在 `dispatchGate.reconcile` 之后增加反向核对——链带 `queued === true` 却既不在任何供应商的排队队列里、也不在闸门的在跑集合里 → 清掉排队标记并打 warn（`sweepDead` 豁免带排队标记的链，闸门队列一旦丢了条目，这条链永远不会被判死、周期永不能闭合）。`reconcile` 先丢弃在途已断的排队条目、再归还在跑条目。详见附录 D。
 
 ### 5.4 接入 `routeDispatch`
 
@@ -249,6 +266,12 @@ export function setCapacityFreedListener(fn: (() => void) | null): void;
 4. `maybePushLaneStatus(taskId)`，然后为同一供应商里仍在排队的链各推一次 lane-status（位次都减了 1）。
 5. `await runner.executeTask(task)`；抛错 → `release(taskId)` 并记 error 日志，不上抛（调用方是 5.3 里的 `.catch`）。
 
+> **实施期修订（DPC-R5）**：第 2 步的 `resolveDispatchProviderId` 保留名字、一行委托叶子模块 `electron/src/main/agent/agent-model-ref.ts` 的 `resolveAgentModelRef`（原来闸门与 `spawn-helpers` 各有一份逐字拷贝、已漂移）。详见附录 D。
+
+> **实施期修订（DPC-R7）**：第 0 步的复核抽成私有方法 `recheckDispatchRound(taskId)`，在第 0 步与 `await ensureRunner` 返回之后各调一次——自动拉起是真实的进程拉起、可能耗时数秒，这段等待与微任务窗口同属「落定与启动的竞态」；第二次不成立时直接返回（名额已由出口监听归还）。已知残留：复核只认 taskId，窗口内同一 taskId 被 `dispatch_followup` 复用链时存在 ABA 残留。详见附录 D。
+
+> **实施期修订（DPC-R8）**：`routeDispatch` 里解析供应商抛错时降级为 warn + `providerId = null`（不计数、不排队，与 `capFor` 的 fail-safe 同向）；第 1 步失败路径的 `deliverReceipt` 包 `try/catch` 只 warn。详见附录 D。
+
 **控制方裁定：排队的那一轮用派发那一刻的上下文。** 现状是派发那一刻采集「近 2 轮」的图片。排队几分钟后启动时如果重采，窗口会漂到用户后来的消息上。沿用派发那一刻的 `TaskConfig`，子 agent 拿到的仍是队长派它时看到的上下文。
 
 **控制方裁定：等待裁决期间不让出名额。** 子 agent 以 `needs_input` 进入等待（等队长裁决，或向用户提问）时链仍是 `in_flight`，名额继续占着。原因：向用户提问的那条恢复路径（用户答复 → 子 agent 续跑）不经过 `routeDispatch`，闸门看不到它重新开始，让出之后再限就会失准（破坏 I1）。代价是等待期间这一份额度闲置。第一版取「绝不超过上限」。
@@ -261,6 +284,8 @@ export function setCapacityFreedListener(fn: (() => void) | null): void;
 - 在 `settle`（completed / failed）、`settleUserStop`、`cancel`、`cancelBySession`（逐链）、`sweepDead`（逐链）里，**状态真正翻转之后**调用。这些方法在链本就不在 `in_flight` 时返回 `undefined`，那种情况不触发。
 - `needs_input` 不是出口，不触发。
 - `RouterService.start()` 里注册：`dispatchRegistry.setExitListener((taskId) => dispatchGate.release(taskId))`。
+
+> **实施期修订（DPC-R4、DPC-R9）**：`release(taskId)` 归还在跑的链时，这一次的补位与空位判断把该 taskId 排除在数据库口径之外——链落定时归还名额先于账本落定，归还那一刻该链的库行仍是 `in_progress` + run `running`，不排除则补位判定永远等于上限；链落定后、账本行落定前公开的在跑数会暂时超限，这不是「超限」信号。出口监听在注册表内部做异常隔离（监听器一抛会让 `settle` 在状态已翻转之后抛出，回执路径就此断掉）；回调带两个参数 `(taskId, exit)`，`exit` 是出口类别（`settle` / `user_stop` / `cancel` / `session_cancel` / `dead`）。`RouterService.stop()` 里注销出口监听与队列变化监听。详见附录 D。
 
 ### 5.6 账本
 
@@ -286,6 +311,8 @@ export function setCapacityFreedListener(fn: (() => void) | null): void;
 - 新链：`insertTask({ …, status: 'assigned', autoAccept: true, routingJson: 带标记 })`。不设 `startedAt`，不建 run。
 - followup 复用链：按现有写法先终结滞留的活动 run，然后 `authoritativeReset(taskId, { status: 'assigned', title, errorMessage: null, startedAt: null, completedAt / submittedAt / acceptedAt / archivedAt: null, assigneeAgentId, scheduledAt: null, routingJson })`，不建 run。`authoritativeReset` 要求调用点注明权威来源——这里是「注册表链复用」，与现有的 followup 复位同源，注释写明。
 
+> **实施期修订（DPC-R6）**：新链的标记不是经 `insertTask` 入参落列的——`insertTask` 写侧不透传 `routingJson`（只认 `routing` canonical），实际是 `insertTask` 之后紧接着 `updateTask({ routingJson: 带标记 })`，两步在同一同步调用栈内、无「`assigned` 且无标记」的窗口。详见附录 D。
+
 **`ledgerStartDispatch(taskId, sessionId)`**
 
 - 调用 `task/lifecycle-runs.ts` 新增的服务函数 `startRunFromQueue(taskId, { executionSessionId })`：
@@ -293,6 +320,8 @@ export function setCapacityFreedListener(fn: (() => void) | null): void;
   2. `updateTask(taskId, { startedAt: now, scheduledAt: null, errorMessage: null, routingJson: 去掉标记 })`。
 - 顺序不能反：先 `startRun` 再去标记。两步都是同步的，中间不会有 executor 插进来，所以任何时刻都不会出现「`assigned` 且无标记」的窗口。
 - 写路径回归锁：新函数在 `lifecycle-runs.ts` 内，属于白名单文件；`updateTask` 这一处不带 status。
+
+> **实施期修订（DPC-R6）**：排队标记的出口补全（设计只规定了写入与「启动时清除」）——(a) 账本在「启动对账的排队段」「`ledgerFailDispatch`」「`ledgerCancelDispatch`」三处清除标记（`updateTask({ routingJson: withoutDispatchQueueMarker(…) })`，非 status 写）；(b) `ledgerInsertDispatch` 的 followup 复位补丁在该行带标记时追加去标记的 `routingJson`（不带标记时不加这个键，对存量行零行为变化）。标记的辅助函数放叶子模块 `electron/src/main/task/dispatch-queue-marker.ts`。详见附录 D。
 
 **`ledgerSettleDispatch` 的小改**：迟到的 `failed` 投影遇到 `assigned` / `session_queued` 行时现有逻辑是忽略并记一条「行已排队配额自动续跑」。这个行为对闸门排队行同样正确，只需把日志文案改成两种排队都说得通的说法。
 
@@ -306,6 +335,8 @@ export function setCapacityFreedListener(fn: (() => void) | null): void;
 - `sweepDead` 跳过 `h.queued === true` 的链，写法与现有的 `needs_input` 豁免并列。
 - 链开始执行时 `clearQueued`，从那一刻起 `lastHeartbeatAt` 才开始有意义（`register` 时已置为当时，需在 `clearQueued` 里刷新为当前时刻，否则刚启动的链可能带着排队期间累积的静默时长被判死）。
 
+> **实施期修订（DPC-R9）**：`clearQueued` 除了刷新 `lastHeartbeatAt`，也把 `startedAt` 刷成出队时刻——排队中的链 `startedAt` 是入队时刻，不刷新的话启动后在途视图会把排队时间算进「已运行」；`InFlightChainView.startedAt` 的语义是「本轮开始执行的时刻（排队链为出队时刻）」。另外 `register` 复用链时复位 `queued`（排队豁免是单轮瞬态，未排队直启路径不经过 `clearQueued`，不复位会把判死豁免泄漏进新轮）。详见附录 D。
+
 **规则：凡是把排队中的链落定的路径，都必须同时给账本行一个终态。** 有两处现成机制都不会替你收尾：`ledgerSettleDispatch(failed)` 对 `assigned` 行是忽略的；`pauseRunningTasksForAgent` 只管 `in_progress` 的行。漏掉的话，行会永远停在「排队中」，而它已经不在队列里了。
 
 | 路径 | 链 | 账本行 | 闸门 |
@@ -317,6 +348,8 @@ export function setCapacityFreedListener(fn: (() => void) | null): void;
 | 心跳判死（`sweepDead`） | 排队链豁免 | — | — |
 | 应用重启（启动对账） | 链表的内存态已丢 | 带标记的行 → `failed` + 里程碑（5.6） | — |
 
+> **实施期修订（DPC-R10）**：表中「子 agent 运行时被停止或被系统重启」一行的账本落定经 `ledgerFailDispatch`（不是直调 `markTaskFailed`——前者顺带清排队标记，见 DPC-R6），并按触发源分 system / user 两种失败原因；回执正文与失败原因的逐字文案见 §5.8 的修订注与附录 D。
+
 ### 5.8 告知队长
 
 排队时发一条系统提示，做法与「重复派发被拒」的提示完全同款：`runner.steer(pmStreamSessionId, text)`。建议文案：
@@ -327,6 +360,8 @@ export function setCapacityFreedListener(fn: (() => void) | null): void;
 - `steer` 返回 false（队长的回合已经结束）只记日志，不另起回合。队长稍后仍会从回执得知结果，任务卡上也看得到「排队」。
 - 任务开始执行时不发提示。
 - 一个派发一条提示。同一批排队的多条提示会先后注入队长当前回合。
+
+> **实施期修订（DPC-R10）**：文案已逐字定稿——`【系统提示】任务链 ${label} 已排队：${providerName} 的派发并发已满（${running}/${cap}），${位次}。有空位会自动开始，无需重发；结果到了系统会自动通知你。`（`label` 为 `${taskId}（${title}）`，title 修剪后为空时只用 taskId；位次 0 为「下一个开始」，否则「前面还有 N 个」；`providerName` 取 `getProvider(providerId)?.name ?? providerId`）。排队链因「子 agent 运行时被停止」落定时的回执正文与账本失败原因也一并定稿，全文见附录 D。
 
 ### 5.9 界面呈现
 
@@ -343,6 +378,8 @@ export function setCapacityFreedListener(fn: (() => void) | null): void;
 - 链卡（`RunChainCard`）显示「排队 · 前面 N 个」，N 为 0 时「排队 · 下一个开始」。具体样式以预览为准。
 - 在途面板（`InFlightPanel`）：`InFlightChain` → `InFlightChainView` 透传 `queued?: boolean` 与 `queuePosition?: number`，排队中的链标「排队」。
 
+> **实施期修订（DPC-R11）**：位次文案单源 `formatQueuePosition`（`renderer/src/lib/task-status.ts`）——`排队 · 下一个开始` / `排队 · 前面 N 个`，链卡徽标与在途面板共用；链卡在相位 `queued` 时不渲染计数块（无论有没有位次）；在途面板的排队行不显示「第 N 轮」与活动时间、保留时长与停止按钮，`queued` 优先于「等待授权」分支。「没有位次」在两个载荷里的编码不一致、两种形态都合法：在途视图对排队链恒带 `queuePosition` 键、位次未知时值为 `undefined`（键在、值是 undefined）；lane-status 没有位次时不带这个键。冷启动拉起子 agent 的那几秒里拿不到位次——界面一律用 `typeof === 'number'` 判断（不用 `in`），没有位次时链卡徽标与面板都回落成「排队」。这是留给后续统一的口径。队列变化监听器只对已打 `queued` 标记的链推（入队瞬间账本行未落、标记未打，否则泳道头部会闪一帧 `active`）。对话流里的子 agent 条目本次不带位次。详见附录 D。
+
 ### 5.10 重试抖动
 
 只改 `electron/src/main/agent/llm-provider.ts` 的 `fetchWithRetry`。
@@ -352,6 +389,8 @@ export function setCapacityFreedListener(fn: (() => void) | null): void;
 - Retry-After 的处理不变：`delay = max(delay, min(retryAfterMs, 60s))`。
 - 随机源可注入：`__setRetryJitterForTest(rand: () => number)`，默认 `Math.random`。现有测试把它设成恒等 1（`delay = base`），断言的就是原来的精确时长。
 - 重试次数不变，仍是 5 次。
+
+> **实施期修订（DPC-R13）**：抖动后的延迟向下取整到毫秒（`delay = Math.floor(base / 2 + rand() * base / 2)`）；随机源每次重试各取一次；`Retry-After` 仍取 `max(抖动后的 delay, min(retryAfter × 1000, 60 秒))`。详见附录 D。
 
 **控制方裁定：不给 429 额外增加重试次数。** 次数一多，真正失败时要等更久才报出来。有了闸门之后 429 应当少见，先观察。
 
@@ -383,6 +422,8 @@ WHERE t.origin = 'dispatch' AND t.status = 'in_progress' AND r.status = 'running
 
 **有效在跑数**：`effectiveRunning(P) = max(闸门在跑集合的大小, countActiveDispatchRounds(P))`。取最大值而不是相加——闸门放行的链两边都会数到；等待裁决的链只有闸门这边数着（5.4 的裁定），配额续跑的任务只有数据库这边数得到。
 
+> **实施期修订（DPC-R3）**：「取最大值」已作废，现为并集——`effectiveRunning(P) = 闸门在跑集合的大小 + 库口径里 taskId 不在闸门在跑集合中的轮数`（`countActiveDispatchRounds` 用 `NOT IN` 排除闸门在跑集合）。`max` 有两个方向的错：库口径大于闸门在跑时补位循环内超发（循环看不到拉起增量）；闸门里有等裁决的链（库行 `waiting_human`，不计入库口径）且同供应商有仅库口径的轮次时，实际负载被少数。补位循环改为「库口径只查一次 + 循环条件用实时的在跑集合大小」（对监听器的同步重入稳健）。详见附录 D。
+
 **闸门侧**
 
 - `admitOrEnqueue` 的判定 3 用 `effectiveRunning`。配额续跑占满了供应商时，队长的派发照样排队。
@@ -395,6 +436,8 @@ WHERE t.origin = 'dispatch' AND t.status = 'in_progress' AND r.status = 'running
 - `admitOnce` 的循环末尾调用 `dispatchGate.pumpAll()`。续跑任务结束时数据库计数下降，排队中的派发要能随后补位。
 - 这一步只对带配额标记的派发行生效：看板任务不受影响；闸门排队的行到不了这里（5.6 的 executor 排除）。
 - executor 直接 import 闸门模块（它已经直接 import `agent/session-lane` 与 `agent/team`）；闸门不 import executor，反向通知经监听注入，不成环。
+
+> **实施期修订（DPC-R12）**：落点与上述一致，实施时定在——让位判断放在 `launch` 里 `validateTarget` 之后、会话车道检查之前，条件为「`assigneeAgentId` 非空 且 `origin === 'dispatch'` 且 `isQuotaResumePending(task.id)` 且 `dispatchGate.isBlockedForResume(assigneeAgentId)`」（最贵的查询放最后）；`dispatchGate.pumpAll()` 在 `admitOnce` 的 `try` 块内、循环之后；`dispatchGate.setCapacityFreedListener(() => notifyExecutor())`。既有弱点（非本设计引入，留待后续）：`admitOnce` 在飞时来的 `notify()` 会丢失，最坏等 30 秒兜底扫描。详见附录 D。
 
 **看得见的效果**：续跑任务让位时，看板上仍是「排队中」，原有的「将于 hh:mm 自动续跑」提示不变；实际开始时间可能晚几十秒。
 
@@ -475,10 +518,15 @@ WHERE t.origin = 'dispatch' AND t.status = 'in_progress' AND r.status = 'running
 
 - `countActiveDispatchRounds`：数到 `in_progress` 且 run 为 `running` 的派发行；不计 `waiting_human` 的行、run 已 `failed` 的中断行、其他供应商的行。
 - 闸门取最大值：闸门在跑 1、数据库口径 3（含 2 个续跑）时，有效在跑数是 3 而不是 4；闸门放行的链只数一次。
+
+  > **实施期修订（DPC-R3）**：口径改为并集后这条的场景不变、结果仍是 3，理由要改准——闸门放行的那条链两边都数到、只数一次（记在闸门这边），仅库口径的 2 个续跑记在库这边，合计 3。实际落地的用例按并集口径断言（闸门 1 + 仅库口径 3 → 4；闸门里 2 条等裁决 + 库里 2 条仅库口径续跑 → 4），见 `electron/tests/agent/dispatch-concurrency-gate.test.ts`。
+
 - 闸门在跑数低于上限、数据库口径已满时，`admitOrEnqueue` 排队。
 - executor：供应商已满时，带配额标记的派发行被跳过并保持 `assigned`；有空位时启动；看板行不受影响；被跳过的行在下一轮评估时启动。
 - 归还名额且仍有空位时监听被调用；续跑任务结束后 `pumpAll` 让排队中的派发补位。
 - 端到端：3 个同时到点的续跑，上限 3，已有 1 个闸门链在跑 → 2 个续跑启动、1 个等待；一个结束后第三个启动。
+
+> **实施期修订（DPC-R14）**：上面点名的测试文件有一处与计划不同——lane-status 位次的三条用例落在 `electron/tests/agent/dispatch-provider-gate.test.ts`（计划写的是 `lane-status.test.ts`），在途视图的一条落在 `electron/tests/agent/interrupt-ipc.test.ts`；分支新增与追加的全部测试文件及各自覆盖的主题见附录 D。
 
 ### 7.2 验收
 
@@ -568,7 +616,59 @@ WHERE t.origin = 'dispatch' AND t.status = 'in_progress' AND r.status = 'running
 - C10 位次变化即时推送，不受 5 秒节流窗约束。
 - C11 子 agent 运行时被停止时，排队中的链显式标失败（未开始执行，可续派）。
 - C12 有效在跑数取「闸门在跑集合」与「数据库口径」的最大值，不相加。
+
+  > **实施期修订（DPC-R3）**：实施期改为并集——闸门在跑集合的大小 + 库口径里不在该集合中的轮数，闸门放行的链只数一次。详见附录 D。
+
 - C13 续跑让位时行保持 `assigned`（看板显示排队中），不另设状态或位次。
 - C14 executor 直接引用闸门模块；反向通知经监听注入，不成环。
 
 **评审记录**：独立评审读稿（2026-11-28）提出 1 个范围问题（U3）、2 处现状描述有误、3 处实现时会遇到的竞态。控制方逐条读码核实，全部属实，已并入本文；U3 由用户裁定为轻量兜底（5.12）。
+
+## 附录 D：实施期修订（2026-11-28 至 11-29）
+
+实施过程中读码与评审发现的问题，由控制方裁定后对已批准的设计做了下列修订。每条都同步在对应的节里（引用块「实施期修订（DPC-Rn）」），此处汇总；正文保持设计评审时的原貌、未删改（§5.3 接口块内新增的四个成员已标注）。各条涉及的标识符、签名与文案以 `b0afba8f` 的源码为准逐项核过；提交号以 `git log 7c781a2d..b0afba8f` 为准。
+
+| 编号 | 修订内容 | 来源 |
+|---|---|---|
+| DPC-R1 | **§5.3 接口**。闸门在设计的接口块之外新增四个成员：`isRunning(taskId): boolean`（该链是否在闸门「在跑」集合里——补位启动的复核消费）、`isQueued(taskId): boolean`（该 taskId 是否在某个供应商的排队队列里——`sweepOnce` 反向核对消费）、`queuedTaskIds(providerId): string[]`（某供应商的队列，按先进先出——位次推送消费）、`setQueueChangedListener(fn)`（`fn` 入参是该 providerId，传 `null` 注销；队列入队、出队、被移除之后通知，供位次推送）。`capFor(providerId)` 与 `countActiveDispatchRounds(providerId)` 随之公开。导出形态也与接口块不同：全部方法挂在单一对象 `dispatchGate` 上导出（不另导出同名顶层函数——`release` 这类泛名会污染调用方命名空间），顶层具名导出只有 `DEFAULT_PROVIDER_MAX_CONCURRENCY` 与 `__resetDispatchGateForTest`；`countActiveDispatchRounds` 的公开签名只收 `providerId`，排除集合是模块内部的修正量、不进公开契约（见 DPC-R3）；`reconcile` 的入参收窄为 `Pick<DispatchRegistry, 'get'>`。接口块内已补上四个新成员 | 计划派单前的冲突扫描（`562876d9`——T6 的第 0 步复核与位次推送需要它们）；`isRunning` / `queuedTaskIds` / `setQueueChangedListener` 落在 `ed772ad1`，`isQueued` 落在 `beab4f26`（Task 6 的反向核对需要）；公开签名收窄见 `8881a1cc` |
+| DPC-R2 | **§5.3 判定顺序**。在判定③之前先看该供应商的队列——队列非空时新来的直接入队尾（数据库口径先于补位下降时会出现「队列非空但判定③成立」的瞬态，这是不插队不变量的防御）；判定①同时扫队列——taskId 已在某队列里则返回 `{ queued: true, acquired: false, position }`，不重复入队（不变量 I2 的防御） | Task 3 评审（`4598b87b`） |
+| DPC-R3 | **§5.12 有效在跑数**。从 `max(闸门在跑, 库口径)` 改为并集——闸门在跑集合的大小 + 库口径里 taskId 不在闸门在跑集合中的轮数（`countActiveDispatchRounds` 用 `NOT IN` 排除闸门在跑集合）。`max` 有两个方向的错：库口径大于闸门在跑时补位循环内超发；闸门里有等裁决的链（库行 `waiting_human`，不计入库口径）且同供应商有仅库口径的轮次时，实际负载被少数。补位循环改为「库口径只查一次 + 循环条件用实时的在跑集合大小」（对监听器的同步重入稳健） | Task 3 复审（`8881a1cc`、`e45682eb`） |
+| DPC-R4 | **§5.5 归还**。`release(taskId)` 归还在跑的链时，这一次的补位与空位判断把该 taskId 排除在数据库口径之外——链落定时归还名额（`registry.settle`）先于账本落定（`ledgerSettleDispatch`），归还那一刻该链的库行仍是 `in_progress` + run `running`，不排除则补位判定永远等于上限；链落定后、账本行落定前公开的在跑数会暂时超限，这不是「超限」信号 | Task 3 评审（`4598b87b`） |
+| DPC-R5 | **§5.3 监听器与供应商解析**。两类监听器（容量释放、队列变化）的调用都做异常隔离（`try/catch` + error 日志）——补位的调用栈接不住异常；`pump` 里先启动补位再通知。供应商解析抽到只依赖 `storage/db` 的叶子模块 `electron/src/main/agent/agent-model-ref.ts`（`resolveAgentModelRef(instanceId)`，返回 `{ providerId, modelName }`，成员行缺失返回 `null`），闸门的 `isBlockedForResume` 与 `spawn-helpers.resolveDispatchProviderId` 共用（原来两处逐字拷贝已漂移——闸门那份有降级、spawn-helpers 那份直接抛） | Task 3 评审（`4598b87b`） |
+| DPC-R6 | **§5.6 排队标记的写入与出口**。设计只规定了标记的写入与「启动时清除」，漏了其余出口。补全：(a) 账本在「启动对账的排队段」「`ledgerFailDispatch`」「`ledgerCancelDispatch`」三处清除标记（私有函数 `stripDispatchQueueMarker`，经 `updateTask({ routingJson: withoutDispatchQueueMarker(…) })`，非 status 写）；(b) `ledgerInsertDispatch` 的 followup 复位补丁在该行带标记时追加去标记的 `routingJson`（不带标记时不加这个键——对存量行零行为变化）。标记的辅助函数放叶子模块 `electron/src/main/task/dispatch-queue-marker.ts`（`DISPATCH_QUEUE_MARKER` / `withDispatchQueueMarker` / `hasDispatchQueueMarker` / `withoutDispatchQueueMarker`，零 import——账本与 `lifecycle-runs.ts` 两侧共用，放进任何一边都会成环）。另一处与设计字面不同：新链入队的标记不是 `insertTask` 入参落列（`insertTask` 写侧只认 `routing` canonical、不透传 `routingJson`），而是 `insertTask` 之后紧接 `updateTask({ routingJson })`，两步在同一同步调用栈内、无「`assigned` 且无标记」的窗口 | Task 5 评审（`4cbcd79d`）；两步写入见 `b642928b`（实现者顾虑①，评审判成立） |
+| DPC-R7 | **§5.4 补位启动的复核**。复核抽成私有方法 `recheckDispatchRound(taskId)`，在第 0 步与 `await ensureRunner` 返回之后各调一次；第二次不成立时直接返回（名额已由出口监听归还）。自动拉起是真实的进程拉起、可能耗时数秒，这段等待与微任务窗口同属「落定与启动的竞态」——等待期间链被停止 / 取消后，续体若不复核会经 `startRunFromQueue` 给已取消的行建 run、清 `errorMessage`、落 `startedAt`。已知残留：复核只认 taskId，窗口内同一 taskId 被 `dispatch_followup` 复用链时存在 ABA 残留（窗口只有拉起那几秒） | Task 6 评审（`2f28aaf8`） |
+| DPC-R8 | **§5.4 降级**。`routeDispatch` 里解析供应商抛错时降级为 warn + `providerId = null`（不计数、不排队，与 `capFor` 的 fail-safe 同向——此时链已 `register`、锚点已维护，抛错炸掉派发的话链只能等三分钟心跳判死）；补位启动失败路径的 `deliverReceipt` 包 `try/catch` 只 warn（抛出会落进闸门 `launchQueued` 的 `.catch`，被记成语义不符的「闸门补位启动失败」） | Task 6 评审（`2f28aaf8`） |
+| DPC-R9 | **§5.5 链表、§5.7 排队标记、§5.3 自愈**。(1) `clearQueued`（出队启动时）除了刷新 `lastHeartbeatAt`，也把 `startedAt` 刷成当前时刻——排队中的链 `startedAt` 是入队时刻，启动后在途视图会把排队时间算进「已运行」；`InFlightChainView.startedAt` 的语义是「本轮开始执行的时刻（排队链为出队时刻）」。(2) 链表的出口监听在注册表内部做异常隔离（`notifyExit` 的 `try/catch` + `logger.error`）；监听器签名是 `(taskId, exit: ChainExit)`，比设计多一个出口类别参数（`settle` / `user_stop` / `cancel` / `session_cancel` / `dead`）。(3) `register` 复用链时复位 `queued`——排队豁免是单轮瞬态，未排队直启路径不经过 `clearQueued`，不复位会把判死豁免泄漏进新轮。(4) `sweepOnce` 增加反向核对（在 `dispatchGate.reconcile` 之后、心跳判死之前）：链带 `queued === true` 却既不在任何供应商的排队队列里、也不在闸门的在跑集合里 → 清掉排队标记并打 warn——`sweepDead` 豁免带排队标记的链，闸门队列一旦丢了条目（例如补位启动在 `clearQueued` 之前失败、名额已归还但链仍在途且仍带标记），这条链永远不会被判死、周期永不能闭合；清掉之后正常的心跳判死在 3 分钟后接管。(5) `reconcile` 先丢弃在途已断的排队条目、再归还在跑条目——防中间态 `pump` 把注定丢弃的条目拉起 | Task 4 / Task 6 评审与派单裁定（`3e3cf779`、`beab4f26`） |
+| DPC-R10 | **§5.8 文案定稿**。设计只给了建议文案与要点，实施期逐字定稿（以 `electron/src/main/agent/router-service.ts` 的字面量为准）。队长排队提示：`【系统提示】任务链 ${label} 已排队：${providerName} 的派发并发已满（${running}/${cap}），${位次}。有空位会自动开始，无需重发；结果到了系统会自动通知你。`——`label` 为 `${taskId}（${title}）`（title 修剪后为空时只用 taskId；taskId 经 `safeTaskIdText` 净化），位次 0 为「下一个开始」、否则「前面还有 N 个」，`providerName` 取 `getProvider(providerId)?.name ?? providerId`。排队链因「子 agent 运行时被停止」落定时的回执正文——system：`子 agent 运行时已被系统重启（${cause}），任务尚未开始执行。可用 dispatch_followup(${idText}) 续作。`；user：`用户已主动停止子 agent 运行，任务尚未开始执行。可用 dispatch_followup(${idText}) 续作。`。账本失败原因——system：`子 agent 运行时已被系统重启，任务未开始执行（可续派）`；user：`子 agent 运行时已停止，任务未开始执行（可续派）`。§5.7 收口表该行的账本落定经 `ledgerFailDispatch`（不是直调 `markTaskFailed`——前者顺带清排队标记）；排队链不先算 `toolCalls` / `changes` 再丢弃 | Task 6 派单裁定与修复轮（`beab4f26`、`2f28aaf8`） |
+| DPC-R11 | **§5.9 界面、§5.2 设置界面**。(1) lane-status 同相位下位次变化即时放行，不受 5 秒节流窗限制（排队中的链没有心跳）；队列变化监听器只对 `queued === true` 的链推（入队瞬间账本行未落、标记未打，否则泳道头部会闪一帧 `active`）。(2) `InFlightChainView` 透出 `queued` / `queuePosition`。「没有位次」在两个载荷里的编码**不一致**，两种形态都合法：在途视图（`InFlightChainView`）对排队链**恒带** `queuePosition` 键，位次未知时值为 `undefined`（`electron/src/main/agent/inflight-view.ts:64`）；lane-status（`LaneStatus`）**没有位次时不带这个键**（`electron/src/main/agent/router-service.ts:2366` 的条件展开；`:2340` 的注释写明「不是带 undefined」；行号以 `b0afba8f` 为准）。冷启动拉起子 agent 的那几秒里拿不到位次：在途视图带 `queued: true` 与 `queuePosition: undefined`（键在、值是 undefined），lane-status 则是不带 `queuePosition` 键的 `queued` 载荷。界面一律用 `typeof === 'number'` 判断（不用 `in`——`in` 会把「键在、值是 undefined」当成有位次），没有位次时链卡徽标与面板都回落成「排队」。**这是留给后续统一的口径**（建议后续在协议字段注释里写明两种编码，或统一成一种编码）。(3) 位次文案单源 `formatQueuePosition`（`renderer/src/lib/task-status.ts`）：`排队 · 下一个开始` / `排队 · 前面 N 个`，链卡徽标与在途面板共用；链卡在相位 `queued` 时不渲染计数块（无论有没有位次）；在途面板的排队行不显示「第 N 轮」与活动时间、保留时长与停止按钮，`queued` 优先于「等待授权」分支（排队链没有流，不可能在等授权）。(4) 设置界面：渲染层常量与转换放 `renderer/src/lib/provider-concurrency.ts`（校验只在主进程，渲染层只做转换——数字输入框的原生校验会先把 65 这类值拦下、主进程收不到，所以用文本框 `type="text" inputMode="numeric"`，不设 `min` / `max` / `step`）；`types.d.ts` 的 create / update 入参补可选的 `maxConcurrency`（`number` 或 `null`）；已有供应商的并发上限单独保存只送 `{ id, maxConcurrency }`（不带表单草稿，值没变不提交）；该字段的校验错误内联显示在字段下方（`role="alert"`），其他保存错误仍走 `alert`；被拒后输入框回到库里的值。界面定值出自用户确认过的预览与定值清单（`.omo/previews/2026-11-28-dispatch-provider-concurrency.html` 与同目录的 checklist，不入库）；class 串按集合核对、不要求连写顺序。对话流里的子 agent 条目（`SubAgentEntry`）本次不带位次 | Task 7 / 10 / 11 及其评审（`8065e416`、`169796cd`、`934d0f4a`、`d16a08d9`、`b0afba8f`）；(2) 的编码不一致由 Task 11 复审指出 |
+| DPC-R12 | **§5.12 executor 的落点**。让位判断放在 `launch` 里 `validateTarget` 之后、会话车道检查之前，条件为「`assigneeAgentId` 非空 且 `origin === 'dispatch'` 且 `isQuotaResumePending(task.id)` 且 `dispatchGate.isBlockedForResume(task.assigneeAgentId)`」（最贵的查询放最后；让位判定到 `startTask` 事务之间没有 `await`）；`dispatchGate.pumpAll()` 在 `admitOnce` 的 `try` 块内、循环之后；`dispatchGate.setCapacityFreedListener(() => notifyExecutor())`。与设计一致，记录落点。既有弱点（非本设计引入，留待后续）：`admitOnce` 在飞时来的 `notify()` 会丢失——100ms 去抖后 `admitOnce` 因 `admitting` 直接返回且不重排，最坏等 30 秒兜底扫描；新的容量监听继承了这个弱点 | Task 8（`9f862faf`；端到端用例 `714fcb68`） |
+| DPC-R13 | **§5.10 抖动**。`delay = Math.floor(base / 2 + rand() * base / 2)`（向下取整到毫秒——`sleepAbortable` 以毫秒为单位，不取整的话假时钟断言会受小数影响）；随机源可经 `__setRetryJitterForTest` 注入（默认 `Math.random`，每次重试各取一次）；`Retry-After` 仍取 `max(抖动后的 delay, min(retryAfter × 1000, 60 秒))` | Task 9 及其评审（`2be6d8f5`、`6fed8b84`、`67160a9a`） |
+| DPC-R14 | **测试落位与计划的差异**。与计划不同的落位：lane-status 位次的三条用例在 `electron/tests/agent/dispatch-provider-gate.test.ts`（计划写的是 `lane-status.test.ts`——那里的夹具没有供应商与上限，为这几条用例再造一套是重复劳动）、在途视图的一条在 `electron/tests/agent/interrupt-ipc.test.ts`；renderer 与主进程文案一致性的契约测试在 `electron/tests/agent/provider-max-concurrency-contract.test.ts`。另有配套的测试隔离：闸门状态纳入全局 `beforeEach` 重置（`electron/tests/setup/user-data-isolation.ts`）。分支新增与追加的测试文件、各自覆盖的主题见下表 | Task 7 / 10（`8065e416`、`169796cd`）；测试隔离 `754324b1` |
+
+**DPC-R14 附表：分支新增 / 追加的测试文件与覆盖的主题**（范围 `7c781a2d..b0afba8f`，经 `git diff --name-status` 核对）
+
+| 测试文件 | 状态 | 覆盖的主题 |
+|---|---|---|
+| `electron/tests/agent/dispatch-concurrency-gate.test.ts` | 新建 | 闸门单测：四步准入、先进先出、供应商隔离、上限变更、队列非空不插队、`release` 排除刚落定的链、并集口径与补位循环（一次补位多条、对重入稳健）、监听器异常隔离、`reconcile` 自愈、`isRunning` / `isQueued` / `queuedTaskIds` / 队列变化监听、`agent-model-ref` 叶子模块 |
+| `electron/tests/agent/dispatch-provider-gate.test.ts` | 新建 | `routeDispatch` 接入闸门的集成：6 条派发 3 启 3 排队、队长的排队提示（逐字形状）、取消 / 停止会话 / 周期结束的收口、补位时 `ensureRunner` 失败、自动拉起之后再次复核、`executeTask` 抛错的两条路径、`settleChainsOnAgentStop` 的排队链文案、`sweepOnce` 的自愈与反向核对、入队瞬间不闪相位、lane-status 位次推送 |
+| `electron/tests/agent/provider-max-concurrency-contract.test.ts` | 新建 | 主进程校验文案与 renderer 常量逐字一致的契约锁 |
+| `electron/tests/storage/migration-088-model-providers-max-concurrency.test.ts` | 新建 | 迁移 088 的注册、nullable 列、边界值往返 |
+| `electron/tests/task/dispatch-queue-marker.test.ts` | 新建 | 排队标记的合并 / 去除 / 判定（脏数据不抛、按键的解析结果判定而非字符串包含） |
+| `renderer/src/lib/provider-concurrency.test.ts` | 新建 | `toMaxConcurrencyInput` 与 `isMaxConcurrencyError` |
+| `electron/tests/agent/dispatch-registry.test.ts` | 追加 | 出口监听（五个出口 / 非出口 / 异常隔离 / 注销）与排队标记（`markQueued` / `clearQueued` / 判死豁免 / `register` 复位） |
+| `electron/tests/agent/interrupt-ipc.test.ts` | 追加 | 在途视图透传 `queued` / `queuePosition` |
+| `electron/tests/agent/llm-provider-retry.test.ts` | 追加 | 重试抖动：默认随机源、逐档区间、Retry-After 仍生效、多路不同拍 |
+| `electron/tests/agent/provider-crud.test.ts` | 追加 | `maxConcurrency` 的 CRUD 与 `parseMaxConcurrency` 校验（非法值在写库源头拒绝） |
+| `electron/tests/agent/provider-ipc-handlers.test.ts` | 追加 | `provider:update` 非法值 reject、`provider:list` 透出字段 |
+| `electron/tests/task/boot-reconcile-interrupt.test.ts` | 追加 | 启动对账的闸门排队行与出口清除（后果 A / B） |
+| `electron/tests/task/dispatch-task-ledger.test.ts` | 追加 | 入队 / 启动两个投影、标记的出口清除、不带标记行的零行为变化锁 |
+| `electron/tests/task/executor.test.ts` | 追加 | executor 排除带标记的排队行；配额续跑让位（含三个续跑分批启动的端到端） |
+| `electron/tests/task/runtime-init-quota.test.ts` | 追加 | 容量释放监听接到 `notifyExecutor` |
+| `renderer/src/components/im/InFlightPanel.test.tsx` | 追加 | 在途面板的排队行：位次、无位次回落、优先于等待授权、不显示活动时间 |
+| `renderer/src/components/im/RunChainCard.test.tsx` | 追加 | 链卡位次徽标、相位 `queued` 不渲染计数块 |
+| `renderer/src/components/settings/ProviderDialog.test.tsx` | 追加 | 新建对话框的并发上限：留空 / 数值 / 内联错误 / 其他错误走 alert / 清除时机 |
+| `renderer/src/components/settings/ProviderSettings.test.tsx` | 追加 | 已有供应商的并发上限：失焦 / 回车保存、只送该字段、被拒回原值、占位、不在表单里 |
+| `renderer/src/lib/task-status.test.ts` | 追加 | `formatQueuePosition` 逐字 |
+| `renderer/src/stores/lane.store.test.ts` | 追加 | `queuePosition` 进四值去重 |
+
+只补夹具或配套、不含本功能的用例的测试文件：`electron/tests/agent/router-dispatch-images.test.ts`（partial mock 补 `resolveDispatchProviderId`）、`electron/tests/storage/087-momo-acceptance-tools.test.ts`（迁移链末位哨兵随 088 移交）、renderer 的 `DefinitionEditor` / `EnablePresetDialog` / `MemberEditDialog` / `ProviderModelPicker` / `ProviderMissingBanner` / `ProviderStep` / `ResourceDetail` / `DefaultModelSettings` / `ProviderDialog.preset` / `MainShell` 十个测试文件（供应商夹具补 `maxConcurrency: null`，`7edfc766` / `bd6eb946`）。
