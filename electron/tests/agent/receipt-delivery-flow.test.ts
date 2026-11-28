@@ -673,6 +673,76 @@ describe('receipt-delivery-flow 忙时注入与占道循环（AL-R9 / D20）', (
     await expectWakeCount(0); // 已确认 → 零重投
   });
 
+  it('B20：撞车叫起等登记期间周期硬超时闭合（队列已清）→ 迟到的第 2 趟登记不生效——闭合后零次叫起', async () => {
+    // B20（13-D2a 评审 / B18 的残余窗口）：B18 只挡「闭合后无任何落定」的迟到
+    // 登记——闭合与迟到登记之间若有回执经 settle 进队列，settle 首句的
+    // stateOf 会重建状态，旧批照样登记并在收尾边沿重投。流程级锁（类级锁见
+    // receipt-delivery ④ 的 B20 用例）：撞车叫起挂占道循环等登记 →
+    // endCycle('timeout') 清队列并闭合 → 闭合后另一条回执 settle（stateOf
+    // 重建状态、其键入处理集）→ 第 2 趟注入成功但登记被「该键仍在处理集」
+    // 条件拦下 → 收尾空闲边沿零次叫起。变异（摘键存在条件）→ 空闲边沿重投
+    // 叫起一次（重投派发走 d 步——registerLane 已收口占道，同 D19 用例形态）
+    await dispatchOne(); // 周期开启，t-1 在途（周期链集内）
+    const release = tryClaimLane(sess1, 'inst-pm');
+    expect(release).not.toBeNull();
+    await settleIn(sess1, 't-1', 'failed'); // 判空闲 → wake → c 步等登记
+    expect(pm.steer).toHaveBeenCalledTimes(0); // 登记前不注入
+    expect(wakeCount()).toBe(0);
+    // 周期硬超时闭合（onCycleHardTimeout 的闭合步同参）：投递队列整份清除、
+    // 周期链集内的在途链中止（t-1 → cancelled）、周期闭合
+    svc.endCycle(sess1, 'timeout', 'inst-pm');
+    // 闭合后另一条回执进队列（状态被重建）的载体：子 agent 发起的链 t-9——
+    // dispatch_from 非 leader，maintainCycleAnchor 跳过（不开新周期）；不在
+    // 周期 1 链集、未被闭合中止。其回执 settle：落行 + 投递判定按「周期已
+    // 闭合」丢弃，但 settle 首句的 stateOf 已重建状态、t-9 的键入处理集
+    getDb().prepare(
+      `INSERT INTO agent_definitions
+         (id, name, slug, version, runtime, system_prompt, default_tools, default_mcps,
+          default_skills, source, description, icon_emoji, model_provider_id, model_name, task_driven)
+       VALUES ('inst-sub2', 'inst-sub2', 'inst-sub2', '1.0.0', 'declarative', 'p', '[]', '[]', '[]', 'custom', '', '🤖', 'prov-1', 'm', 1)`,
+    ).run();
+    getDb().prepare(
+      `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
+       VALUES ('inst-sub2', 'ws', 'inst-sub2', 'agent-inst-sub2')`,
+    ).run();
+    runners.set('inst-sub2', mkRunner().runner);
+    await svc.routeEvent(
+      mkEvent(
+        DISPATCH_EVENT_TYPE,
+        {
+          body: '任务 t-9',
+          task_id: 't-9',
+          dispatch_from: 'inst-sub',
+          dispatch_to: 'inst-sub2',
+          sub_stream_session_id: 'ss-t-9',
+        },
+        sess1,
+        'agent-inst-sub',
+      ),
+      'owner', null, 'inst-sub2',
+    );
+    await svc.routeEvent(
+      mkEvent(
+        TASK_REPLY_EVENT_TYPE,
+        { task_id: 't-9', status: 'completed', body: '做完了', tool_calls_used: 0, reply_to: 'inst-sub' },
+        sess1,
+        'agent-inst-sub2',
+      ),
+      'owner', null, 'inst-sub',
+    );
+    // 用户回合完成登记（registerLane 无条件收口占道）+ 置忙——撞车叫起苏醒，
+    // 第 2 趟 a 步按回执注入通道注入
+    registerLane(sess1, { taskId: null, streamSessionId: 'ssi-b20', assignmentId: 'inst-pm' });
+    pm.setActiveForSession(true, sess1);
+    await vi.waitFor(() => { if (pm.steer.mock.calls.length !== 1) throw new Error(`steer=${pm.steer.mock.calls.length}`); });
+    // 前提自证：注入发生；登记被键条件拦下（重建的状态只含 t-9 的键）
+    expect(pm.steer).toHaveBeenCalledTimes(1);
+    // 撞车回合收尾（子进程未回已读）→ 收尾空闲边沿：闭合后零次叫起
+    leaderRoundEnded('ssi-b20');
+    svc.onPmIdle(sess1, 'inst-pm', false, 0, 'stop');
+    await expectWakeCount(0);
+  });
+
   it('B1 混合成败：撞车批次第 1 条注入成功、第 2 条失败 → 落回叫起回合（批次不丢）', async () => {
     // every 短路换 some 时（任一成功即视为送达）本用例红——「全部成功才算
     // 已注入」的方向锁；失败条目随新回合从 cycleCtx.receipts 重放读到
