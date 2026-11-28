@@ -36,13 +36,26 @@
 //
 // 整分支评审修复波（Important 1 / 2 / 3 / 4）追加：
 //   17. routeDispatch 的 await 窗口内链被取消（stopAll 两种形态 / cancelChain）：复核后
-//       不准入、不落账本、不提示队长——不留「排队中」僵尸行、不启动已取消的链
+//       不准入、不提示队长——不留「排队中」僵尸行、不启动已取消的链；账本行按链的终态
+//       投影（补充修复：取消类落 cancelled、子 agent 运行时被停止落 failed，行不再是
+//       「不存在」；周期判定在行补出来之后不再打「账本投影缺口」——窗口内出口自己叫起
+//       队长那一刻的判定仍会打一条，行要到续体恢复才落，见 expectOnlyInWindowGapWarn）
 //   18. 补位启动的 ABA：拉起挂起期间取消排队链 + followup 同一 taskId——旧续体放弃、
 //       新轮的名额不被放掉
 //   19. executeTask 抛错后立即落定链（失败语义的有意变更，DPC-R15）：链 / 账本行 failed、
 //       回执投递、名额立即腾出；未排队分支仍原样上抛、补位路径不上抛
 //   20. 降级分支的专项用例：供应商解析抛错（按无法解析放行）、补位失败路径的回执
 //       投递抛错（只 warn）、sweepOnce 自愈段抛错（心跳判死照常）
+//
+// 补充修复（修复波复审在 HEAD 上用探针复现的三个窄窗口残留）追加：
+//   21. 启动失败的轮次 / 句柄守卫：executeTask 挂起期间「取消 + followup 同一 taskId」，
+//       第一轮迟到的 reject 不落定第二轮、不放名额、不告警（未排队分支 / 补位路径第
+//       5 步 / 句柄被容量驱逐后轮次从 1 重新起算三种形态）
+//   22. 补位启动第二次复核的句柄身份比较：排队链落定即被容量驱逐、followup 新建句柄
+//       （轮次与当初相等）——旧续体仍放弃、不放新一轮的名额
+//   23. await 窗口内账本投影的终态分类：取消类 → cancelled（与正常路径取消的排队行
+//       逐字段一致）；子 agent 运行时被停止 → failed（可续派原因）；未识别的终态
+//       （句柄已驱逐 / settle 出口）不投影、记一条 warn
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite（tmp + AP_USER_DATA_DIR +
 // runMigrations）+ 真实 RouterService / dispatchRegistry / dispatchGate / 账本
@@ -66,15 +79,18 @@ vi.mock('electron', () => ({
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { listMessagesBySession } from '../../src/main/storage/messages/repo';
-import { getTask } from '../../src/main/storage/tasks/repo';
+import { getTask, type TaskRow } from '../../src/main/storage/tasks/repo';
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import { __setElectronApisForTest } from '../../src/main/electron-access';
 import { RouterService } from '../../src/main/agent/router-service';
 import { logger } from '../../src/main/logger';
 import * as spawnHelpers from '../../src/main/agent/spawn-helpers';
+import { hasOpenCycle } from '../../src/main/agent/cycle-state';
+import { listUndecidedCycleChains } from '../../src/main/agent/cycle-guard';
 import {
   dispatchRegistry,
   HEARTBEAT_INTERVAL_MS,
+  CHAIN_SETTLED_CAP,
   __resetDispatchRegistryForTest,
 } from '../../src/main/agent/dispatch-registry';
 import {
@@ -244,6 +260,11 @@ function laneStatusCalls(): Array<Record<string, unknown>> {
   return mockSend.mock.calls
     .filter((c) => c[0] === 'session:onLaneStatus')
     .map((c) => c[1] as Record<string, unknown>);
+}
+
+/** spy 的最小结构：vi.spyOn 返回 MockInstance、vi.fn 返回 Mock，两者都带 calls */
+interface SpyCalls {
+  mock: { calls: unknown[][] };
 }
 
 beforeEach(() => {
@@ -978,11 +999,15 @@ describe('排队位次推送（Task 7，spec §5.9）', () => {
 
 // ─── 整分支评审修复波（Important 1 / 2 / 3）──────────────────────────────────
 //
-// 三处竞态与一处失败语义变更的回归锁。窗口不靠 vi.mock / spyOn 制造：
+// 三处竞态与一处失败语义变更的回归锁，外加补充修复的三条。窗口不靠 vi.mock / spyOn 制造：
 //   - await 窗口（A1）：不 await route()、紧接着同步调 stopAll / cancelChain——
 //     routeDispatch 在 collectRecentSessionImages 的 await 上第一次让出，续体必须
 //     等当前同步代码跑完，这次调用必然落在窗口内（确定性来自微任务顺序，不 flake）
 //   - 拉起等待窗口（A2）：经构造参数注入受控的 ensureRunner（deferred Promise）
+//   - executeTask 窗口（补充修复 S1）：经构造参数 runners 注入受控 executeTask（每次
+//     调用一个 deferred，由测试决定何时 resolve / reject）——模拟挂在 warmPool.acquire 上
+//   - 句柄驱逐（补充修复 S2 / S3）：直调注册表塞满已落定容量上限（CHAIN_SETTLED_CAP），
+//     让目标链落定即被驱逐——不经闸门、不落账本，只占「已落定条目」的计数
 describe('整分支评审修复波：routeDispatch 的 await 窗口与补位启动的轮次复核', () => {
   /** 上限调到 1（「一条在跑、其余排队」形态——beforeEach 种的是 3） */
   function capToOne(providerId = 'prov-a'): void {
@@ -996,7 +1021,153 @@ describe('整分支评审修复波：routeDispatch 的 await 窗口与补位启�
       .map((r) => ({ body: r.body }));
   }
 
-  it('await 窗口内 stopAll（供应商被别的会话占满）：不准入、不落账本、不提示队长——不留「排队中」僵尸行', async () => {
+  /** 队长 runner 假件（steer / executeTask 可断言） */
+  function mkPmRunner(): { runner: AgentRunner; steer: Mock; execute: Mock } {
+    const execute = vi.fn(async (t: { streamSessionId: string }) => t);
+    const steer = vi.fn((): boolean => true);
+    return {
+      runner: { executeTask: execute, steer, abortTasksBySession: vi.fn(() => 0) } as unknown as AgentRunner,
+      steer,
+      execute,
+    };
+  }
+
+  /**
+   * 受控 executeTask 的子 agent 假件（经构造参数 runners 注入——不是 vi.mock / spyOn）：
+   * 每次被调就挂在一个由测试决定何时 resolve / reject 的 deferred 上，模拟生产里
+   * executeTask 挂在 warmPool.acquire 上的那段时间（冷启动慢或挂住）
+   */
+  function makeHangingSubHarness(): {
+    h: Harness;
+    pending: Array<{ resolve: () => void; reject: (e: Error) => void }>;
+    bodies: string[];
+  } {
+    const pending: Array<{ resolve: () => void; reject: (e: Error) => void }> = [];
+    const bodies: string[] = [];
+    const executeTask = vi.fn((t: { body: string; streamSessionId: string }) => {
+      bodies.push(t.body);
+      return new Promise<{ streamSessionId: string }>((resolve, reject) => {
+        pending.push({ resolve: () => resolve({ streamSessionId: t.streamSessionId }), reject });
+      });
+    });
+    const pm = mkPmRunner();
+    const svc = new RouterService({
+      runners: new Map<string, AgentRunner>([
+        ['inst-pm', pm.runner],
+        ['inst-sub', { executeTask, abortTasksBySession: vi.fn(() => 0) } as unknown as AgentRunner],
+      ]),
+    });
+    svc.start();
+    activeSvc = svc;
+    return { h: { svc, exec: () => executeTask, pmSteer: pm.steer, pmExecute: pm.execute }, pending, bodies };
+  }
+
+  /**
+   * 受控 ensureRunner 的夹具（经构造参数注入：每次被调就挂起，由测试决定何时返回）——
+   * 补位启动卡在 await ensureRunner 的等待窗口；子 agent 的 runner 由测试删掉 / 放回
+   */
+  function makeEnsureDeferredHarness(
+    subRunner: AgentRunner,
+    subExec: Mock,
+  ): { h: Harness; runners: Map<string, AgentRunner>; ensureResolvers: Array<() => void> } {
+    const pm = mkPmRunner();
+    const runners = new Map<string, AgentRunner>([
+      ['inst-pm', pm.runner],
+      ['inst-sub', subRunner],
+    ]);
+    const ensureResolvers: Array<() => void> = [];
+    const svc = new RouterService({
+      runners,
+      ensureRunner: (): Promise<void> =>
+        new Promise<void>((resolve) => {
+          ensureResolvers.push(resolve);
+        }),
+    });
+    svc.start();
+    activeSvc = svc;
+    return {
+      h: {
+        svc,
+        exec: (id) => {
+          if (id === 'inst-sub') return subExec;
+          throw new Error(`夹具错误：runner ${id} 无 executeTask mock`);
+        },
+        pmSteer: pm.steer,
+        pmExecute: pm.execute,
+      },
+      runners,
+      ensureResolvers,
+    };
+  }
+
+  /**
+   * 在当前已注册的链之后注册 CHAIN_SETTLED_CAP 条填充链并全部落定（直调注册表）——
+   * 已落定条目到上限；此后每落定一条，按插入序最旧的已落定条目就被驱逐。先于填充链
+   * 注册的那条链一落定，被驱逐的正是它自己（句柄从注册表消失；同 id 再注册会新建
+   * 句柄、轮次从 1 重新起算）
+   */
+  function fillSettledCap(): void {
+    for (let i = 0; i < CHAIN_SETTLED_CAP; i++) {
+      const id = `filler-${i}`;
+      dispatchRegistry.register({
+        taskId: id,
+        pmAssignmentId: 'inst-pm',
+        subAssignmentId: 'inst-sub',
+        sessionId: sessChatId,
+        isFollowupRound: false,
+      });
+      dispatchRegistry.cancel(id);
+    }
+  }
+
+  /** 「迟到的启动失败被忽略」的 info 日志（补充修复 S1） */
+  function staleStartFailureLogs(infoSpy: SpyCalls, taskId: string): unknown[][] {
+    return infoSpy.mock.calls.filter(
+      (c) => String(c[0]).includes('回执属于旧轮次') && JSON.stringify(c[1]).includes(taskId),
+    );
+  }
+
+  /**
+   * 会投递回执的出口（cancelChain / 子 agent 运行时被停止）落在 await 窗口内时的周期判定。
+   * 出口投递回执叫起队长那一刻（wakeForReceipts 开头同步跑 awaitingLeaderChains），续体
+   * 还没恢复、账本行还没补出来——判定读不到行，仍打一条「账本投影缺口」。这一刻在
+   * routeDispatch 续体之前，早返回处的补投影（行要到续体恢复才落）管不到；窗口由此
+   * 存在（register 与准入之间有一次 await）。锁两件事：那条 warn 恰好 1 条且是唯一的
+   * warn；续体补出行之后再判定读得到行（取消 / 失败 = 已表态），不再有 warn
+   */
+  function expectOnlyInWindowGapWarn(warnSpy: SpyCalls): void {
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(String(warnSpy.mock.calls[0]?.[0])).toContain('账本投影缺口');
+    const cycleNo = hasOpenCycle(sessChatId).cycleNo;
+    expect(cycleNo).toBeDefined();
+    if (cycleNo === undefined) return;
+    expect(listUndecidedCycleChains(sessChatId, cycleNo)).toEqual([]);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+  }
+
+  /** 账本行里「从未执行的排队行被取消」应当一致的列（排除 id / 标题 / 简报与时间戳） */
+  function cancelledShape(row: TaskRow): Record<string, unknown> {
+    return {
+      status: row.status,
+      errorMessage: row.errorMessage,
+      startedAt: row.startedAt,
+      scheduledAt: row.scheduledAt,
+      currentRunId: row.currentRunId,
+      submittedAt: row.submittedAt,
+      acceptedAt: row.acceptedAt,
+      routingJson: row.routingJson,
+      origin: row.origin,
+      workspaceId: row.workspaceId,
+      creatorUserId: row.creatorUserId,
+      assigneeAgentId: row.assigneeAgentId,
+      executionSessionId: row.executionSessionId,
+      sourceSessionId: row.sourceSessionId,
+      autoAccept: row.autoAccept,
+      archivedAt: row.archivedAt,
+    };
+  }
+
+  it('await 窗口内 stopAll（供应商被别的会话占满）：不准入、不提示队长，账本按终态落 cancelled 行——不留「排队中」僵尸行', async () => {
     capToOne();
     const h = makeHarness();
     // 另一个会话 S2 的链占满唯一名额（S1 的 stopAll 不波及它——名额保持满）
@@ -1009,18 +1180,18 @@ describe('整分支评审修复波：routeDispatch 的 await 窗口与补位启�
     expect(dispatchGate.isRunning('t0')).toBe(true);
     sessChatId = s1;
 
-    // 不 await：route 停在 collectRecentSessionImages 的 await 上（已 register、账本未落）
-    const pending = route(h, dispatchContent('t2'));
-    expect(dispatchRegistry.get('t2')?.status).toBe('in_flight');
-    expect(getTask('t2')).toBeNull();
-    h.svc.stopAll(s1); // 窗口内急停 S1
-
     // 「链已落定 → 放弃」是本用例的预期路径（info）——静音并顺带断言续体确实复核了；
-    // warn / error 一并截获：这条路径不该有任何告警
+    // warn / error 从窗口之前就开始截获：整段窗口不该有任何告警
     const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
     const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
     try {
+      // 不 await：route 停在 collectRecentSessionImages 的 await 上（已 register、账本未落）
+      const pending = route(h, dispatchContent('t2'));
+      expect(dispatchRegistry.get('t2')?.status).toBe('in_flight');
+      expect(getTask('t2')).toBeNull();
+      h.svc.stopAll(s1); // 窗口内急停 S1
+
       await pending;
       await flush();
 
@@ -1029,10 +1200,13 @@ describe('整分支评审修复波：routeDispatch 的 await 窗口与补位启�
       // 闸门：从未被准入——不靠之后的 pump / reconcile 自愈
       expect(dispatchGate.isQueued('t2')).toBe(false);
       expect(dispatchGate.isRunning('t2')).toBe(false);
-      // 账本：没有留下「排队中」的行——行不存在，或至多是 cancelled；没有 run
+      // 账本（补充修复）：行按链的终态落 cancelled——与正常路径下排队链被 stopAll 取消
+      // 同形（无 run、startedAt 空、标记已清、errorMessage 空），不再是「行不存在」的投影缺口
       const row = getTask('t2');
-      expect(row === null || row.status === 'cancelled').toBe(true);
-      if (row !== null) expect(row.routingJson ?? '').not.toContain('dispatchQueue');
+      expect(row?.status).toBe('cancelled');
+      expect(row?.errorMessage).toBeNull();
+      expect(row?.startedAt).toBeNull();
+      expect(row?.routingJson).toBe('{}');
       expect(getActiveRun('t2')).toBeNull();
       // 队长：没有收到「已排队…有空位会自动开始」；子 agent：只执行过 t0
       expect(h.pmSteer).not.toHaveBeenCalled();
@@ -1050,7 +1224,7 @@ describe('整分支评审修复波：routeDispatch 的 await 窗口与补位启�
       await reply(h, 't0', 'completed', 't0 交付完成');
       await flush();
       expect(executedTaskIds(h.exec('inst-sub'))).toEqual(['t0']);
-      expect(getTask('t2')?.status ?? 'absent').not.toBe('assigned');
+      expect(getTask('t2')?.status).toBe('cancelled');
       expect(dispatchGate.isRunning('t2')).toBe(false);
     } finally {
       infoSpy.mockRestore();
@@ -1067,14 +1241,14 @@ describe('整分支评审修复波：routeDispatch 的 await 窗口与补位启�
     await route(h, dispatchContent('t1'));
     expect(dispatchGate.isRunning('t1')).toBe(true);
 
-    const pending = route(h, dispatchContent('t2'));
-    expect(dispatchRegistry.get('t2')?.status).toBe('in_flight');
-    h.svc.stopAll(sessChatId); // t1、t2 一起被 cancelBySession 取消，名额空出
-
     const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
     const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
     try {
+      const pending = route(h, dispatchContent('t2'));
+      expect(dispatchRegistry.get('t2')?.status).toBe('in_flight');
+      h.svc.stopAll(sessChatId); // t1、t2 一起被 cancelBySession 取消，名额空出
+
       await pending;
       await flush();
 
@@ -1083,8 +1257,13 @@ describe('整分支评审修复波：routeDispatch 的 await 窗口与补位启�
       expect(executedTaskIds(h.exec('inst-sub'))).toEqual(['t1']); // 已取消的 t2 没有启动
       expect(dispatchGate.isRunning('t2')).toBe(false);
       expect(dispatchGate.isQueued('t2')).toBe(false);
+      // 账本（补充修复）：行按链的终态落 cancelled——从未执行过的形态（无 run、startedAt 空、
+      // 标记已清），与正常路径下排队链被 stopAll 取消同形
       const row = getTask('t2');
-      expect(row === null || row.status === 'cancelled').toBe(true);
+      expect(row?.status).toBe('cancelled');
+      expect(row?.errorMessage).toBeNull();
+      expect(row?.startedAt).toBeNull();
+      expect(row?.routingJson).toBe('{}');
       expect(getActiveRun('t2')).toBeNull();
       expect(h.pmSteer).not.toHaveBeenCalled();
       expect(warnSpy).not.toHaveBeenCalled();
@@ -1102,21 +1281,19 @@ describe('整分支评审修复波：routeDispatch 的 await 窗口与补位启�
     }
   });
 
-  it('await 窗口内 cancelChain（有空位）：已取消的链不被启动、不占名额，账本不留 in_progress 行', async () => {
+  it('await 窗口内 cancelChain（有空位）：已取消的链不被启动、不占名额，账本行落 cancelled、补出行之后周期判定不再告警', async () => {
     capToOne();
     const h = makeHarness();
 
-    const pending = route(h, dispatchContent('t1'));
-    expect(dispatchRegistry.get('t1')?.status).toBe('in_flight');
-
     // 日志截获从 cancelChain 之前就开始：它投递的「被用户停止」回执会叫起队长，叫起
-    // 正文的周期判定读到的链已在周期锚点里、账本行却不存在（派发被放弃、行从不落）——
-    // 周期判定按「已表态」处理并打一条已知的 warn（cycle-guard「账本投影缺口」，修前
-    // 那一刻行同样不存在）；本用例断言它是唯一一条 warn，不让噪音漏进输出
+    // 正文的周期判定读这条链的账本行。窗口内那一刻读不到行（见 expectOnlyInWindowGapWarn）；
+    // 续体按链的终态把行补成 cancelled 之后，判定读得到（取消 = 已表态），不再告警
     const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
     const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
     try {
+      const pending = route(h, dispatchContent('t1'));
+      expect(dispatchRegistry.get('t1')?.status).toBe('in_flight');
       expect(h.svc.cancelChain({ taskId: 't1' }).status).toBe('cancelled'); // 窗口内单链止损
       await pending;
       await flush();
@@ -1128,21 +1305,20 @@ describe('整分支评审修复波：routeDispatch 的 await 窗口与补位启�
       expect(dispatchGate.isQueued('t1')).toBe(false);
       expect(dispatchRegistry.get('t1')?.status).toBe('done');
       expect(dispatchRegistry.get('t1')?.userStopped).toBe(true);
-      // 账本：行不存在或 cancelled；没有 run
+      // 账本（补充修复）：行按链的终态落 cancelled（cancelChain 走 ledgerCancelDispatch）——
+      // 从未执行过的形态：无 run、startedAt 空、标记已清；不再是「行不存在」
       const row = getTask('t1');
-      expect(row === null || row.status === 'cancelled').toBe(true);
+      expect(row?.status).toBe('cancelled');
+      expect(row?.errorMessage).toBeNull();
+      expect(row?.startedAt).toBeNull();
+      expect(row?.routingJson).toBe('{}');
       expect(getActiveRun('t1')).toBeNull();
       // 队长只收到 cancelChain 自己的「被用户停止」回执，没有「已排队」提示
       expect(h.pmSteer.mock.calls.some((c) => String(c[1]).includes('已排队'))).toBe(false);
       expect(receiptRows('t1')).toHaveLength(1);
       expect(String(receiptRows('t1')[0]?.body)).toContain('被用户停止');
-      // 唯一的 warn 是上面那条已知的「账本投影缺口」；没有 error
-      expect(
-        warnSpy.mock.calls.some(
-          (c) => String(c[0]).includes('账本投影缺口') && JSON.stringify(c[1]).includes('t1'),
-        ),
-      ).toBe(true);
-      expect(warnSpy.mock.calls.every((c) => String(c[0]).includes('账本投影缺口'))).toBe(true);
+      // 周期判定：窗口内那一刻的一条「账本投影缺口」是唯一的 warn；补出行之后不再有。没有 error
+      expectOnlyInWindowGapWarn(warnSpy);
       expect(errorSpy).not.toHaveBeenCalled();
 
       // 之后的派发立即启动，不被已取消的链挡住
@@ -1239,6 +1415,416 @@ describe('整分支评审修复波：routeDispatch 的 await 窗口与补位启�
       expect(errorSpy).not.toHaveBeenCalled();
     } finally {
       infoSpy.mockRestore();
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  // ─── 补充修复 S1：启动失败收口的轮次 / 句柄守卫（修复波引入的退化）────────────
+
+  it('启动失败的轮次守卫（未排队分支）：executeTask 挂起期间「取消 + followup 同一 taskId」——第一轮迟到的 reject 被忽略，第二轮不被误落成 failed、名额不放、不告警', async () => {
+    // 缺陷条件（复审探针 D-ABA）：第一轮的 executeTask 还挂在 warmPool.acquire 上时，用户
+    // 停掉链、队长 followup 同一 taskId 开出第二轮；第二轮启动成功之后第一轮才 reject——
+    // 收口若不带轮次守卫，落定的是此刻占着这个 taskId 的第二轮（链 done + failed、名额
+    // 放掉、账本行 failed、队长收到「第 2 轮已失败」），第二轮之后的回执全被幂等门忽略
+    capToOne();
+    const { h, pending, bodies } = makeHangingSubHarness();
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    try {
+      // 第一轮：executeTask 挂起——链在途、名额已占、账本行 in_progress + run
+      const p1 = route(h, dispatchContent('t1', { body: '第一轮简报' }));
+      await flush();
+      expect(pending).toHaveLength(1);
+      // 等待期间：用户停掉链 → 队长 followup 同一 taskId（句柄原地复用，第二轮）
+      expect(h.svc.cancelChain({ taskId: 't1' }).status).toBe('cancelled');
+      const p2 = route(
+        h,
+        dispatchContent('t1', { followup_round: true, body: '第二轮简报', sub_stream_session_id: 'ss-sub-t1-r2' }),
+      );
+      await flush();
+      expect(dispatchRegistry.get('t1')?.round).toBe(2);
+      expect(pending).toHaveLength(2);
+      pending[1]!.resolve(); // 第二轮启动成功（子 agent 收到任务）
+      await p2;
+
+      // 第一轮的 acquire 这时才失败——迟到的 reject 属于已被取代的那一轮
+      pending[0]!.reject(new Error('第一轮拉起失败'));
+      await p1;
+      await flush();
+
+      // 第二轮不受影响：链仍在途、名额没被放掉、账本行与 run 照旧
+      expect(dispatchRegistry.get('t1')?.status).toBe('in_flight');
+      expect(dispatchRegistry.get('t1')?.round).toBe(2);
+      expect(dispatchGate.isRunning('t1')).toBe(true);
+      expect(getTask('t1')?.status).toBe('in_progress');
+      expect(getTask('t1')?.errorMessage).toBeNull();
+      expect(getActiveRun('t1')?.status).toBe('running');
+      // 回执只有该有的那一条：cancelChain 自己的「被用户停止」（第 1 轮）；没有「第 2 轮已失败」
+      const receipts = receiptRows('t1');
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0]?.body).toContain('（第 1 轮）已被用户停止');
+      expect(receipts.some((r) => r.body.includes('（第 2 轮）已失败'))).toBe(false);
+      // 迟到的 reject：只记一条 info（带 taskId）；没有 error（不上抛——上抛会被 routeEvent
+      // 的边界记成对第二轮的「路由失败」误报）、没有 warn
+      expect(staleStartFailureLogs(infoSpy, 't1')).toHaveLength(1);
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(warnSpy).not.toHaveBeenCalled();
+      // 名额确实还被第二轮占着：上限 1 下再派一条仍排队。先断言再 await p3——万一被错误
+      // 放行，executeTask 会挂在受控 deferred 上（pending 多出一个）
+      const p3 = route(h, dispatchContent('t3'));
+      await flush();
+      expect(dispatchGate.isQueued('t3')).toBe(true);
+      expect(pending).toHaveLength(2);
+      await p3;
+      expect(bodies).toEqual(['第一轮简报', '第二轮简报']);
+    } finally {
+      infoSpy.mockRestore();
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('启动失败的轮次守卫（补位路径第 5 步）：补位启动的 executeTask 挂起期间「取消 + followup 同一 taskId」——迟到的 reject 被忽略，且不记「补位启动的 executeTask 抛错」', async () => {
+    // 与上一条同一个窗口、同一个缺口，另一个调用点：补位启动第 5 步的 executeTask
+    capToOne();
+    const { h, pending, bodies } = makeHangingSubHarness();
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    try {
+      const p0 = route(h, dispatchContent('t0', { body: '占位简报' }));
+      await flush();
+      pending[0]!.resolve();
+      await p0; // t0 在跑，占满唯一名额
+      await route(h, dispatchContent('t2')); // 排队
+
+      // t0 落定 → 补位启动 t2：第 5 步的 executeTask 挂起
+      await reply(h, 't0', 'completed', 't0 交付完成');
+      await flush();
+      expect(pending).toHaveLength(2);
+      expect(dispatchRegistry.get('t2')?.status).toBe('in_flight');
+      expect(dispatchGate.isRunning('t2')).toBe(true);
+
+      // 等待期间：用户停掉 t2 → 队长 followup 同一 taskId（第二轮）
+      expect(h.svc.cancelChain({ taskId: 't2' }).status).toBe('cancelled');
+      const p2 = route(
+        h,
+        dispatchContent('t2', { followup_round: true, body: '第二轮简报', sub_stream_session_id: 'ss-sub-t2-r2' }),
+      );
+      await flush();
+      expect(dispatchRegistry.get('t2')?.round).toBe(2);
+      expect(pending).toHaveLength(3);
+      pending[2]!.resolve(); // 第二轮启动成功
+      await p2;
+
+      // 第一轮的 acquire 这时才失败
+      pending[1]!.reject(new Error('第一轮拉起失败'));
+      await flush();
+
+      expect(dispatchRegistry.get('t2')?.status).toBe('in_flight');
+      expect(dispatchRegistry.get('t2')?.round).toBe(2);
+      expect(dispatchGate.isRunning('t2')).toBe(true);
+      expect(getTask('t2')?.status).toBe('in_progress');
+      expect(getActiveRun('t2')?.status).toBe('running');
+      const receipts = receiptRows('t2');
+      expect(receipts).toHaveLength(1);
+      expect(receipts[0]?.body).toContain('（第 1 轮）已被用户停止');
+      expect(receipts.some((r) => r.body.includes('（第 2 轮）已失败'))).toBe(false);
+      expect(staleStartFailureLogs(infoSpy, 't2')).toHaveLength(1);
+      // 补位路径的 error 留痕只在轮次相符时才记；迟到的 reject 也不落进闸门的 .catch
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(warnSpy).not.toHaveBeenCalled();
+      const p3 = route(h, dispatchContent('t3'));
+      await flush();
+      expect(dispatchGate.isQueued('t3')).toBe(true);
+      expect(pending).toHaveLength(3);
+      await p3;
+      expect(bodies).toEqual(['占位简报', '子任务 t2 的简报', '第二轮简报']);
+    } finally {
+      infoSpy.mockRestore();
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('启动失败的句柄守卫：取消的链被容量驱逐后 followup 新建句柄、轮次从 1 重新起算——只比轮次拦不住，迟到的 reject 仍须被忽略', async () => {
+    // D-ABA 的 compound 形态：取消那一刻已落定条目超过 CHAIN_SETTLED_CAP，第一轮的句柄
+    // 被驱逐；followup 新建的句柄轮次 = 1，与第一轮 executeTask 之前记下的轮次相等——
+    // 守卫必须同时比较句柄对象身份（驱逐重建：异对象、轮次可能相同；原地复用：同对象、轮次变）
+    capToOne();
+    const { h, pending, bodies } = makeHangingSubHarness();
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    try {
+      const p1 = route(h, dispatchContent('t1', { body: '第一轮简报' }));
+      await flush();
+      expect(pending).toHaveLength(1);
+      // t1 之后塞满已落定条目：t1 一落定就超限，按插入序最旧的已落定条目正是 t1 自己
+      fillSettledCap();
+      expect(h.svc.cancelChain({ taskId: 't1' }).status).toBe('cancelled');
+      expect(dispatchRegistry.get('t1')).toBeUndefined(); // 句柄已被驱逐
+      const p2 = route(
+        h,
+        dispatchContent('t1', { followup_round: true, body: '第二轮简报', sub_stream_session_id: 'ss-sub-t1-r2' }),
+      );
+      await flush();
+      expect(dispatchRegistry.get('t1')?.round).toBe(1); // 新句柄：轮次从 1 起算
+      expect(pending).toHaveLength(2);
+      pending[1]!.resolve();
+      await p2;
+
+      pending[0]!.reject(new Error('第一轮拉起失败'));
+      await p1;
+      await flush();
+
+      expect(dispatchRegistry.get('t1')?.status).toBe('in_flight');
+      expect(dispatchRegistry.get('t1')?.round).toBe(1);
+      expect(dispatchGate.isRunning('t1')).toBe(true);
+      expect(getTask('t1')?.status).toBe('in_progress');
+      expect(getActiveRun('t1')?.status).toBe('running');
+      expect(receiptRows('t1')).toHaveLength(1);
+      expect(staleStartFailureLogs(infoSpy, 't1')).toHaveLength(1);
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(warnSpy).not.toHaveBeenCalled();
+      const p3 = route(h, dispatchContent('t3'));
+      await flush();
+      expect(dispatchGate.isQueued('t3')).toBe(true);
+      expect(pending).toHaveLength(2);
+      await p3;
+      expect(bodies).toEqual(['第一轮简报', '第二轮简报']);
+    } finally {
+      infoSpy.mockRestore();
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  // ─── 补充修复 S2：补位启动第二次复核的句柄身份比较 ───────────────────────────
+
+  it('补位启动的 ABA（句柄被容量驱逐）：拉起挂起期间取消的排队链落定即被驱逐、followup 新建句柄轮次从 1 起算——旧续体仍放弃，新轮的名额不被放掉', async () => {
+    // 缺陷条件（复审探针 E-ABA）：DPC-R17 的轮次比较靠 chain.round !== roundAtLaunch；
+    // 句柄被驱逐后同一 taskId 重新注册，round 从 1 起算——与 roundAtLaunch（1）相等，
+    // 轮次比较通过，原 ABA（用第一轮的 TaskConfig 把新一轮再跑一遍）原样复现
+    capToOne();
+    const old = mkSubRunner(); // 第一轮 t1 / t2 的 runner（随后被回收）
+    const fresh = mkSubRunner(); // followup 时注册的新 runner
+    const { h, runners, ensureResolvers } = makeEnsureDeferredHarness(old.runner, fresh.executeTask);
+
+    await route(h, dispatchContent('t1'));
+    await route(h, dispatchContent('t2')); // 排队
+    expect(dispatchGate.isQueued('t2')).toBe(true);
+    // 在 t2 之后塞满已落定条目：t1 落定时先把自己挤出去，t2 落定时被挤出去的正是 t2 自己
+    fillSettledCap();
+    runners.delete('inst-sub'); // 子 agent 的 runner 已被空闲回收：补位只能冷启动
+
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    try {
+      await reply(h, 't1', 'completed', 't1 交付完成');
+      await flush(); // 补位启动推进到 await ensureRunner 处挂起
+      expect(ensureResolvers).toHaveLength(1);
+      expect(old.executeTask).toHaveBeenCalledTimes(1);
+      expect(dispatchRegistry.get('t1')).toBeUndefined(); // t1 落定即被驱逐（最旧的已落定条目）
+
+      // 等待期间：用户停掉 t2 → 落定即被驱逐 → 队长收到「被用户停止」被叫起 → 立刻 followup 同一 taskId
+      expect(h.svc.cancelChain({ taskId: 't2' }).status).toBe('cancelled');
+      expect(dispatchRegistry.get('t2')).toBeUndefined(); // 句柄已驱逐
+      expect(receiptRows('t2')).toHaveLength(1);
+      runners.set('inst-sub', fresh.runner);
+      await route(
+        h,
+        dispatchContent('t2', { followup_round: true, body: '第二轮简报', sub_stream_session_id: 'ss-sub-t2-r2' }),
+      );
+      expect(dispatchRegistry.get('t2')?.round).toBe(1); // 新句柄：轮次从 1 起算——与 roundAtLaunch 相等
+      expect(fresh.executeTask).toHaveBeenCalledTimes(1); // 第二轮启动一次
+
+      // 冷启动完成 → 旧续体恢复：必须放弃（轮次相等，靠句柄对象不同识别）
+      ensureResolvers[0]!();
+      await flush();
+      expect(fresh.executeTask).toHaveBeenCalledTimes(1);
+      expect(fresh.executeTask.mock.calls.map((c) => (c[0] as { body: string }).body)).toEqual(['第二轮简报']);
+      // 新一轮的名额没有被旧续体放掉：t2 仍在闸门在跑集合里
+      expect(dispatchGate.isRunning('t2')).toBe(true);
+      expect(dispatchGate.isQueued('t2')).toBe(false);
+      expect(dispatchRegistry.get('t2')?.status).toBe('in_flight');
+      expect(dispatchRegistry.get('t2')?.round).toBe(1);
+      expect(
+        infoSpy.mock.calls.some(
+          (c) => String(c[0]).includes('补位启动复核失败') && JSON.stringify(c[1]).includes('t2'),
+        ),
+      ).toBe(true);
+      // 上限 1：此时再派一条仍应排队（「复核失败即 release」会把 t3 直接放行）
+      await route(h, dispatchContent('t3'));
+      expect(dispatchGate.isQueued('t3')).toBe(true);
+      expect(fresh.executeTask).toHaveBeenCalledTimes(1);
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      infoSpy.mockRestore();
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  // ─── 补充修复 S3：await 窗口内账本投影的终态分类 ─────────────────────────────
+  //
+  // 窗口内出口自己的账本投影跑在行还不存在的时候（空操作），续体按句柄的终态把行补出来：
+  // 先用 ledgerEnqueueDispatch 建出「从未执行」的形态（assigned + 标记、不建 run、不设
+  // startedAt），再走出口投影（取消 → cancelled；子 agent 运行时被停止 → failed）。
+
+  it('await 窗口内子 agent 运行时被系统重启：账本行按 failed 投影——可续派原因、无 run、无标记、startedAt 空', async () => {
+    capToOne();
+    const h = makeHarness();
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    try {
+      const pending = route(h, dispatchContent('t1'));
+      expect(dispatchRegistry.get('t1')?.status).toBe('in_flight');
+      expect(getTask('t1')).toBeNull();
+      h.svc.settleChainsOnAgentStop('inst-sub', { by: 'system', cause: '插件重载' }); // 窗口内
+      expect(dispatchRegistry.get('t1')?.status).toBe('done');
+      await pending;
+      await flush();
+
+      expect(h.exec('inst-sub')).not.toHaveBeenCalled(); // 不准入、不启动
+      expect(dispatchGate.isRunning('t1')).toBe(false);
+      expect(dispatchGate.isQueued('t1')).toBe(false);
+      // 行与正常路径下排队链被系统重启停止同形（文案逐字取自 settleChainsOnAgentStop）
+      const row = getTask('t1');
+      expect(row?.status).toBe('failed');
+      expect(row?.errorMessage).toBe('子 agent 运行时已被系统重启，任务未开始执行（可续派）');
+      expect(row?.startedAt).toBeNull();
+      expect(row?.routingJson).toBe('{}');
+      expect(getActiveRun('t1')).toBeNull();
+      // 回执已由出口在窗口内投出（早返回不再投递、不推 lane-status）。周期判定同 cancelChain
+      // 变体（见 expectOnlyInWindowGapWarn）：窗口内出口叫起队长那一刻的一条「账本投影缺口」
+      // 是唯一的 warn，补出行之后不再有
+      expect(receiptRows('t1')).toHaveLength(1);
+      expectOnlyInWindowGapWarn(warnSpy);
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(
+        infoSpy.mock.calls.some(
+          (c) => String(c[0]).includes('派发路由期间链已落定') && JSON.stringify(c[1]).includes('t1'),
+        ),
+      ).toBe(true);
+    } finally {
+      infoSpy.mockRestore();
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('await 窗口内子 agent 运行时被用户停止：账本行按 failed 投影——用户停止的可续派原因', async () => {
+    capToOne();
+    const h = makeHarness();
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    try {
+      const pending = route(h, dispatchContent('t1'));
+      h.svc.settleChainsOnAgentStop('inst-sub', { by: 'user', cause: '用户点击停止' }); // 窗口内
+      await pending;
+      await flush();
+
+      expect(h.exec('inst-sub')).not.toHaveBeenCalled();
+      const row = getTask('t1');
+      expect(row?.status).toBe('failed');
+      expect(row?.errorMessage).toBe('子 agent 运行时已停止，任务未开始执行（可续派）');
+      expect(row?.startedAt).toBeNull();
+      expect(row?.routingJson).toBe('{}');
+      expect(getActiveRun('t1')).toBeNull();
+      expect(receiptRows('t1')).toHaveLength(1);
+      // 周期判定同上：窗口内一条「账本投影缺口」是唯一的 warn，补出行之后不再有
+      expectOnlyInWindowGapWarn(warnSpy);
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('await 窗口内取消的账本行与正常路径取消的排队行逐列一致（终态 / 失败原因 / startedAt / run / 标记 / 归属）', async () => {
+    capToOne();
+    const h = makeHarness();
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    try {
+      await route(h, dispatchContent('t0')); // 占满唯一名额
+      await route(h, dispatchContent('t9')); // 正常路径：排队 → 取消
+      expect(dispatchGate.isQueued('t9')).toBe(true);
+      expect(h.svc.cancelChain({ taskId: 't9' }).status).toBe('cancelled');
+      const normal = getTask('t9');
+      expect(normal?.status).toBe('cancelled');
+
+      // 窗口路径：同一会话再派一条，stopAll 落在 await 窗口内
+      const pending = route(h, dispatchContent('t2'));
+      expect(getTask('t2')).toBeNull();
+      h.svc.stopAll(sessChatId);
+      await pending;
+
+      const windowed = getTask('t2');
+      expect(windowed).not.toBeNull();
+      expect(cancelledShape(windowed!)).toEqual(cancelledShape(normal!));
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('await 窗口内遇到未识别的终态（上一轮迟到的回执经 settle 出口落定）：不投影、记一条 warn——不猜', async () => {
+    const h = makeHarness();
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    try {
+      const pending = route(h, dispatchContent('t1'));
+      expect(dispatchRegistry.get('t1')?.status).toBe('in_flight');
+      await reply(h, 't1', 'completed', '上一轮的迟到回执'); // 窗口内经 settle 出口落定：done、无 userStopped
+      expect(dispatchRegistry.get('t1')?.status).toBe('done');
+      await pending;
+
+      expect(h.exec('inst-sub')).not.toHaveBeenCalled();
+      expect(getTask('t1')).toBeNull(); // 不投影——行与修前一样不存在
+      expect(
+        warnSpy.mock.calls.filter(
+          (c) => String(c[0]).includes('未预期的终态') && JSON.stringify(c[1]).includes('t1'),
+        ),
+      ).toHaveLength(1);
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('await 窗口内链落定即被容量驱逐（读不到终态）：不投影、记一条 warn', async () => {
+    capToOne();
+    const h = makeHarness();
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    try {
+      const pending = route(h, dispatchContent('t1'));
+      expect(dispatchRegistry.get('t1')?.status).toBe('in_flight');
+      fillSettledCap(); // t1 之后塞满已落定条目
+      h.svc.stopAll(sessChatId); // 窗口内急停：t1 落定即被驱逐
+      expect(dispatchRegistry.get('t1')).toBeUndefined();
+      await pending;
+
+      expect(h.exec('inst-sub')).not.toHaveBeenCalled();
+      expect(dispatchGate.isRunning('t1')).toBe(false);
+      expect(getTask('t1')).toBeNull();
+      expect(
+        warnSpy.mock.calls.filter(
+          (c) => String(c[0]).includes('未预期的终态') && JSON.stringify(c[1]).includes('t1'),
+        ),
+      ).toHaveLength(1);
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
       warnSpy.mockRestore();
       errorSpy.mockRestore();
     }
