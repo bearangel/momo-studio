@@ -10,6 +10,7 @@
 // 会话 → workspace 反查成员行取 agentName；成员已删 / 会话缺失 / DB 异常 →
 // null（不抛错——在途面板不因成员表异常白屏，UI 降级短 taskId 由 D2 处理）。
 import { dispatchRegistry } from './dispatch-registry';
+import { dispatchGate } from './dispatch-concurrency-gate';
 import { listMembers } from './agent-queries';
 import { getSession } from '../storage/sessions/repo';
 import { logger } from '../logger';
@@ -48,6 +49,10 @@ export function listInFlightViews(sessionId?: string): InFlightChainView[] {
   const nameMaps = new Map<string, Map<string, string>>();
   return dispatchRegistry.listInFlight(sessionId).map((chain) => {
     const names = nameMapForSession(chain.sessionId, nameMaps);
+    // 排队位次（派发按供应商并发上限 spec §5.9）：只在排队中的链上透传——
+    // 位次取自并发闸门（0 = 下一个开始）；在跑链不带 queued/queuePosition 键。
+    // 闸门对链表只有类型导入，此处导入闸门不成环。
+    const queued = chain.queued === true;
     return {
       taskId: chain.taskId,
       round: chain.round,
@@ -56,6 +61,7 @@ export function listInFlightViews(sessionId?: string): InFlightChainView[] {
       subAssignmentId: chain.subAssignmentId,
       ...(chain.subStreamSessionId !== undefined ? { subStreamSessionId: chain.subStreamSessionId } : {}),
       ...(chain.pmStreamSessionId !== undefined ? { pmStreamSessionId: chain.pmStreamSessionId } : {}),
+      ...(queued ? { queued: true, queuePosition: dispatchGate.queuePositionOf(chain.taskId) } : {}),
       startedAt: chain.startedAt,
       subAgentName: names.get(chain.subAssignmentId) ?? null,
     };

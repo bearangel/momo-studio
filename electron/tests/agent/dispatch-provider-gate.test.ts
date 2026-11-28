@@ -862,3 +862,69 @@ describe('Task 6 修复轮（合并评审 Important 与采纳项）', () => {
     expect(t4Calls[0]?.phase).toBe('queued');
   });
 });
+
+// ─── 排队位次推送（Task 7，spec §5.9）─────────────────────────────────────────
+//
+// lane-status 带排队位次：排队中的链（queued 标记 + 闸门队列位次）推送 phase
+// queued 且带 queuePosition（0 = 下一个开始）；位次变化即时推送——不受 5 秒
+// 节流窗约束（排队中的链没有心跳，走节流窗位次会长期陈旧）；不在排队中的链
+// 载荷里没有 queuePosition 这个键（in 断言——区分「键不存在」与「值 undefined」）。
+describe('排队位次推送（Task 7，spec §5.9）', () => {
+  /** 上限调到 1（位次用例的「t1 在跑、t2/t3 排队」形态——beforeEach 种的是 3） */
+  function capToOne(providerId = 'prov-a'): void {
+    getDb().prepare('UPDATE model_providers SET max_concurrency = 1 WHERE id = ?').run(providerId);
+  }
+
+  it('排队中的链推送 queued 相位并带位次；在跑链的载荷没有 queuePosition 键', async () => {
+    capToOne();
+    const h = makeHarness();
+    await route(h, dispatchContent('t1'));
+    await route(h, dispatchContent('t2'));
+    await route(h, dispatchContent('t3'));
+
+    // t1 在跑：active，载荷无 queuePosition 键
+    const t1Calls = laneStatusCalls().filter((c) => c.taskId === 't1');
+    expect(t1Calls).toHaveLength(1);
+    expect(t1Calls[0]?.phase).toBe('active');
+    expect('queuePosition' in t1Calls[0]!).toBe(false);
+    // t2、t3 排队：queued 相位 + 各自位次（0 = 下一个开始）
+    const t2Calls = laneStatusCalls().filter((c) => c.taskId === 't2');
+    expect(t2Calls.some((c) => c.phase === 'queued' && c.queuePosition === 0)).toBe(true);
+    const t3Calls = laneStatusCalls().filter((c) => c.taskId === 't3');
+    expect(t3Calls.some((c) => c.phase === 'queued' && c.queuePosition === 1)).toBe(true);
+  });
+
+  it('位次在 5 秒节流窗内变化也立即推送（t1 落定 → t3 位次前移、t2 出队转 active）', async () => {
+    capToOne();
+    const h = makeHarness();
+    await route(h, dispatchContent('t1'));
+    await route(h, dispatchContent('t2'));
+    await route(h, dispatchContent('t3'));
+
+    // real timers 下距 t2/t3 的排队推送仅数毫秒（远小于 5s 节流窗）——位次
+    // 变化若受节流窗约束会被吞，此处断言它即时发出；用例不等待
+    await reply(h, 't1', 'completed', 't1 交付完成');
+    await flush(); // t2 的补位启动是微任务（launchQueued → startDispatchRound）
+
+    // t3 位次 1 → 0：节流窗内即时前移
+    const t3Calls = laneStatusCalls().filter((c) => c.taskId === 't3');
+    expect(t3Calls.some((c) => c.phase === 'queued' && c.queuePosition === 0)).toBe(true);
+    // t2 出队：queued → active 翻转即时推送，载荷无 queuePosition 键
+    const t2Calls = laneStatusCalls().filter((c) => c.taskId === 't2');
+    expect(t2Calls.some((c) => c.phase === 'active' && !('queuePosition' in c))).toBe(true);
+  });
+
+  it('取消排队中的链，后面的位次立即前移', async () => {
+    capToOne();
+    const h = makeHarness();
+    await route(h, dispatchContent('t1'));
+    await route(h, dispatchContent('t2'));
+    await route(h, dispatchContent('t3'));
+
+    h.svc.cancelChain({ taskId: 't2' });
+
+    // 队列 [t2, t3] 移除 t2 → t3 位次 1 → 0 即时推送（取消同步收口，无需 flush）
+    const t3Calls = laneStatusCalls().filter((c) => c.taskId === 't3');
+    expect(t3Calls.some((c) => c.phase === 'queued' && c.queuePosition === 0)).toBe(true);
+  });
+});

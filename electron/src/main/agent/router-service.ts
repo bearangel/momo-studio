@@ -2261,11 +2261,18 @@ export class RouterService {
   /**
    * lane-status 推送节流间隔（P3 spec §6.3）：同链两条推送的最小时间距离。
    * 事件时判定（心跳 piggyback / settle / cancel 翻转点的时间检查），无定时器；
-   * phase 翻转即时放行（罕见事件，泳道头部状态必须及时——仍受值去重保护）。
+   * phase 翻转、排队位次变化即时放行（罕见事件，泳道头部状态必须及时——仍受值去重保护）。
    */
   private readonly laneStatusLast = new Map<
     string,
-    { toolCalls: number; fileChanges: number; phase: LanePhase; sentAt: number }
+    {
+      toolCalls: number;
+      fileChanges: number;
+      phase: LanePhase;
+      /** 排队位次（排队中的链才有；不在排队 = undefined——位次变化即时放行的比较基准） */
+      queuePosition?: number;
+      sentAt: number;
+    }
   >();
 
   /**
@@ -2315,9 +2322,10 @@ export class RouterService {
    * 2min 刷屏消息退役，链进度改走不落库的实时通道）：
    *   - 数据源：countToolCallsForTask / countJournalChangesForTask（W2 助手，
    *     故障降级 0）+ deriveLanePhase
-   *   - 节流：每链 ≥5s 且值（计数或 phase）变化才发；phase 翻转即时发；
-   *     终态推送后清节流位（防 Map 无界增长；followup 复用链重新起算，
-   *     晚到的重复终态推送对 renderer 是同值幂等覆盖）
+   *   - 节流：每链 ≥5s 且值（计数或 phase）变化才发；phase 翻转、排队位次变化
+   *     即时发（排队中的链没有心跳，位次走节流窗会长期陈旧）；终态推送后清
+   *     节流位（防 Map 无界增长；followup 复用链重新起算，晚到的重复终态推送
+   *     对 renderer 是同值幂等覆盖）
    *   - fire-safe：compute/push 任一步失败只 warn——可见性是增强不是前提
    *     （与回执行降级纪律一致）
    * 挂点：心跳 piggyback（applyRegistryReply）、settle、register、cancel 族、
@@ -2328,24 +2336,35 @@ export class RouterService {
       const chain = dispatchRegistry.get(taskId);
       if (!chain) return; // 未注册链（历史遗留 / 伪造 task_id）零推送
       const phase = this.deriveLanePhase(taskId, chain);
+      // 排队位次（spec §5.9）：只在链处于供应商并发闸门的排队中时取——不在
+      // 排队中的链载荷里没有 queuePosition 这个键（不是带 undefined）
+      const queuePosition = chain.queued === true ? dispatchGate.queuePositionOf(taskId) : undefined;
       const toolCalls = countToolCallsForTask(taskId);
       const fileChanges = countJournalChangesForTask(taskId);
       const now = Date.now();
       const last = this.laneStatusLast.get(taskId);
       if (last !== undefined) {
         if (last.phase === phase) {
-          // 值未变，或纯计数变化未过节流窗口 → 抑制
-          if (last.toolCalls === toolCalls && last.fileChanges === fileChanges) return;
-          if (now - last.sentAt < LANE_STATUS_MIN_INTERVAL_MS) return;
+          // 排队位次变化 → 即时放行（与相位翻转同等对待——排队中的链没有
+          // 心跳，若受节流窗约束位次会长期陈旧）
+          if (last.queuePosition === queuePosition) {
+            // 值未变，或纯计数变化未过节流窗口 → 抑制
+            if (last.toolCalls === toolCalls && last.fileChanges === fileChanges) return;
+            if (now - last.sentAt < LANE_STATUS_MIN_INTERVAL_MS) return;
+          }
         }
         // phase 翻转 → 即时放行（下方落位新节流状态，同值重复翻转发不出）
       }
       if (phase === 'terminal') {
         this.laneStatusLast.delete(taskId);
       } else {
-        this.laneStatusLast.set(taskId, { toolCalls, fileChanges, phase, sentAt: now });
+        this.laneStatusLast.set(taskId, { toolCalls, fileChanges, phase, queuePosition, sentAt: now });
       }
-      pushLaneStatus(chain.sessionId, taskId, { toolCalls, fileChanges, phase, updatedAt: now });
+      pushLaneStatus(
+        chain.sessionId,
+        taskId,
+        { toolCalls, fileChanges, phase, updatedAt: now, ...(queuePosition !== undefined ? { queuePosition } : {}) },
+      );
     } catch (err) {
       logger.warn('lane-status 推送失败（不影响主链路）', {
         taskId,

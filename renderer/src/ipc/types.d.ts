@@ -2043,7 +2043,7 @@ export interface SessionApiSurface {
   /**
    * 订阅任务泳道实时状态（session:onLaneStatus，spec
    * 2026-11-22-dispatch-scheduling-linearization §6.3）。**不落库**——主进程
-   * 按链聚合节流推送（≥5s/链且值变化；phase 翻转即时），renderer 渲染于泳道
+   * 按链聚合节流推送（≥5s/链且值变化；phase 翻转、排队位次变化即时），renderer 渲染于泳道
    * header 状态行；历史加载按 task_runs 聚合，不依赖本通道。
    */
   onLaneStatus(callback: (status: LaneStatus) => void): () => void;
@@ -2076,6 +2076,8 @@ export interface LaneStatus {
   phase: LanePhase;
   /** 推送时刻（epoch ms） */
   updatedAt: number;
+  /** 排队位次（0 = 下一个开始）；只在链处于供应商并发闸门的排队中时出现 */
+  queuePosition?: number;
 }
 
 /**
@@ -2132,8 +2134,12 @@ export interface InFlightChainView {
   subStreamSessionId?: string;
   /** PM 当前流 id */
   pmStreamSessionId?: string;
-  /** 链注册时刻（epoch ms） */
+  /** 本轮开始执行的时刻（排队链为出队时刻——epoch ms） */
   startedAt: number;
+  /** 该链是否在供应商并发闸门里排队（只在为 true 时带） */
+  queued?: boolean;
+  /** 排队位次（0 = 下一个开始）；只在 queued 为 true 时带 */
+  queuePosition?: number;
   /** 子 agent 展示名（D1 主进程解析 agentName；成员已删 / 解析失败 → null，UI 降级短 taskId） */
   subAgentName: string | null;
 }

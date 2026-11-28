@@ -54,6 +54,10 @@ import {
   dispatchRegistry,
   __resetDispatchRegistryForTest,
 } from '../../src/main/agent/dispatch-registry';
+import {
+  dispatchGate,
+  __resetDispatchGateForTest,
+} from '../../src/main/agent/dispatch-concurrency-gate';
 import type { InFlightChainView } from '../../../renderer/src/ipc/types';
 
 /** 构造三方法 vi.fn 桩（返回值可区分，验证回传链路） */
@@ -281,6 +285,7 @@ describe('dispatch:listInFlight 数据面（真 registry + 真 SQLite）', () =>
 
   afterEach(() => {
     __resetDispatchRegistryForTest();
+    __resetDispatchGateForTest();
     closeDb();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
     delete process.env.AP_USER_DATA_DIR;
@@ -338,5 +343,33 @@ describe('dispatch:listInFlight 数据面（真 registry + 真 SQLite）', () =>
     expect(views).toHaveLength(1);
     expect(views[0]!.subAgentName).toBeNull();
     expect(views[0]!.subStreamSessionId).toBe('ssi-c');
+  });
+
+  it('排队链视图透传 queued 与 queuePosition（位次取自并发闸门；在跑链无 queued 键）', () => {
+    // 供应商行（上限 1）夹具照 dispatch-concurrency-gate.test.ts（直 INSERT，不走 createProvider）
+    getDb()
+      .prepare(
+        `INSERT INTO model_providers (id, name, base_url, api_key_ref, default_model, is_default, platform, preset_key, last_verified_at, max_concurrency)
+         VALUES ('prov-q', '供应商-prov-q', 'https://example.invalid/v1', 'ref-q', NULL, 0, 'openai', NULL, NULL, 1)`,
+      )
+      .run();
+    seedChain('task-q-a', 'inst-researcher-d1');
+    seedChain('task-q-b', 'inst-researcher-d1');
+    // a 直接准入（acquired），b 排队（queued）+ 打排队标记（生产 markQueued 时机）
+    expect(
+      dispatchGate.admitOrEnqueue({ taskId: 'task-q-a', providerId: 'prov-q', start: async () => {} }),
+    ).toMatchObject({ queued: false, acquired: true });
+    expect(
+      dispatchGate.admitOrEnqueue({ taskId: 'task-q-b', providerId: 'prov-q', start: async () => {} }),
+    ).toMatchObject({ queued: true, acquired: false, position: 0 });
+    expect(dispatchRegistry.markQueued('task-q-b')).toBe(true);
+
+    const views = realListInFlightHandler()(undefined, undefined) as InFlightChainView[];
+    const b = views.find((v) => v.taskId === 'task-q-b');
+    expect(b?.queued).toBe(true);
+    expect(b?.queuePosition).toBe(0);
+    const a = views.find((v) => v.taskId === 'task-q-a');
+    expect('queued' in a!).toBe(false);
+    expect('queuePosition' in a!).toBe(false);
   });
 });

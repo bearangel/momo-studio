@@ -1,8 +1,8 @@
 // renderer/src/stores/lane.store.ts
 //
 // 任务泳道实时状态（P3 spec 2026-11-22-dispatch-scheduling-linearization §6.3）：
-// session:onLaneStatus 推送（主进程按链聚合节流，≥5s/链且值变化、phase 翻转即时）
-// 的 renderer 侧落点。不落库、不回填——切会话/重启后的历史态由运行面板链卡按
+// session:onLaneStatus 推送（主进程按链聚合节流，≥5s/链且值变化、phase 翻转 /
+// 排队位次变化即时）的 renderer 侧落点。不落库、不回填——切会话/重启后的历史态由运行面板链卡按
 // task store 现值推导（deriveLanePhase），live 推送只覆盖在途链。
 import { create } from 'zustand';
 import { ipc } from '../ipc/client';
@@ -26,7 +26,8 @@ export const useLaneStore = create<LaneState>((set) => ({
         prev !== undefined &&
         prev.phase === status.phase &&
         prev.toolCalls === status.toolCalls &&
-        prev.fileChanges === status.fileChanges
+        prev.fileChanges === status.fileChanges &&
+        prev.queuePosition === status.queuePosition
       ) {
         return {};
       }

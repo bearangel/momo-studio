@@ -193,3 +193,26 @@ describe('lane.store × task.store 补行接线（终审 C1）', () => {
     expect(mockApi.task.get).not.toHaveBeenCalled();
   });
 });
+
+// ── Task 7：queuePosition 进四值去重（位次更新不被当成同值吞掉）──────────────
+describe('lane.store × queuePosition 去重（Task 7）', () => {
+  it('仅 queuePosition 变化（2 → 1）→ 产生新引用且新值入 store', () => {
+    useTaskStore.setState({ tasks: [mkChainTask('T-chain-1')] }); // 不牵扯补行
+    useLaneStore.getState().receiveLaneStatus(mkStatus({ phase: 'queued', queuePosition: 2 }));
+    const prev = useLaneStore.getState().laneStatusByTask;
+    useLaneStore.getState().receiveLaneStatus(mkStatus({ phase: 'queued', queuePosition: 1 }));
+    const next = useLaneStore.getState().laneStatusByTask;
+    expect(next).not.toBe(prev);
+    expect(next.get('T-chain-1')?.queuePosition).toBe(1);
+  });
+
+  it('四值全同（含 queuePosition）的重复推送 → 引用不变', () => {
+    useTaskStore.setState({ tasks: [mkChainTask('T-chain-1')] });
+    useLaneStore.getState().receiveLaneStatus(mkStatus({ phase: 'queued', queuePosition: 1 }));
+    const prev = useLaneStore.getState().laneStatusByTask;
+    useLaneStore
+      .getState()
+      .receiveLaneStatus(mkStatus({ phase: 'queued', queuePosition: 1, updatedAt: 9_999 }));
+    expect(useLaneStore.getState().laneStatusByTask).toBe(prev);
+  });
+});
