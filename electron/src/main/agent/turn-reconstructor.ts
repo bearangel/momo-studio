@@ -664,7 +664,13 @@ export function rebuildSessionContext(
       // 子 agent 流行跳过（父流 dispatch 工具结果已携带其回复）；
       // user 轮行（owner 手输 / system 追问行）带 parent（dispatch_followup）保留为 user 单位
       if (row.parentStreamSessionId !== null && !mapsToUser) continue;
-      if (mapsToUser && !row.streamSessionId) {
+      // 人工答复行（human-answer-inject 落库形状：sender='system' +
+      // eventType='human_answer' + 带 streamSessionId——该流 id 只在回落新
+      // 回合路径构成回合标识）同样按 user 单位呈现：终审 N2 修复波——不带
+      // 此豁免它被当「无输出流族」整行丢弃，答复回合看不到它前面的回执行
+      //（回执行被 excludeTrailingOwnerRow 当「当前轮输入」剔掉），后续回合
+      // 也看不到答复文本
+      if (mapsToUser && (!row.streamSessionId || row.eventType === 'human_answer')) {
         units.push({ kind: 'owner', row });
         continue;
       }

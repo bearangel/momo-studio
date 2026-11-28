@@ -1161,3 +1161,195 @@ describe('回执行去重：存在同键（taskId + 轮次 + 状态）注入事�
     ).toHaveLength(1);
   });
 });
+
+// ══ 人工答复行进历史（终审 N2 修复波）══
+// 既有骨架判定 `mapsToUser && !row.streamSessionId` 才把一行当 user 单位——而
+// 答复行（human-answer-inject.ts 落库形状）是 sender='system' + eventType=
+// 'human_answer' + **带流 id**，被当「无输出流族」整行丢弃：答复回合看不到它
+// 前面的回执行（被 excludeTrailingOwnerRow 当「当前轮输入」剔掉的正是答复行
+// 修后归位——它就是当前轮输入），之后任何回合也看不到答复文本。修法（一行）：
+// `mapsToUser && (!row.streamSessionId || row.eventType === 'human_answer')`。
+// 修后行为：新回合路径上答复行是时序最后的 owner 单位（被
+// excludeTrailingOwnerRow 剔除），它前面的回执行留下；后续回合答复行作为
+// 用户轮呈现一次；忙时注入路径上答复行落在流族窗内、被既有规则当 steer 行
+// 跳过，由 steer 事件呈现一次。
+//
+// 已知残留（终审核实，不构成本修法的回归面，注释留档）：
+//   ① 8 秒合批窗口跨越回合收尾时，答复行既在窗内又没有 steer 事件——后续
+//      回合里不出现（改前也是如此）；
+//   ② 答复行从此占一个「近 2 轮图片重发」窗口位（它的 context_json 无
+//      MessageContext / 回执 / 交接标记，展平步按普通 owner 行入窗）。
+
+describe('人工答复行进历史（终审 N2 修复波）', () => {
+  const SESS_ANS = 'sess-answer';
+  /** 基准毫秒（确定性时序——真实钟远大于该值，族内事件 createdAt 恒在窗内） */
+  const BASE = 1_700_000_000_000;
+
+  function pinCreatedAt(sessionId: string, where: string, ts: number): void {
+    getDb()
+      .prepare(`UPDATE messages SET created_at = ? WHERE session_id = ? AND ${where}`)
+      .run(ts, sessionId);
+  }
+
+  /**
+   * 把某流的族内事件（status_change / text_delta，挂在 agent 流行行上）钉到
+   * 指定毫秒。messages 行 pin 不覆盖 message_events.created_at——族窗的
+   * endTs 取族内事件时刻，不钉会把窗拉到真实钟（远大于 BASE 域），让答复
+   * 行误入窗内走忙时注入路径的窗内去重。
+   */
+  function pinEventsCreatedAt(ssi: string, ts: number): void {
+    getDb()
+      .prepare(
+        `UPDATE message_events SET created_at = ? WHERE message_id IN
+         (SELECT id FROM messages WHERE stream_session_id = ? AND sender LIKE 'agent-%')`,
+      )
+      .run(ts, ssi);
+  }
+
+  /** 答复行（human-answer-inject.ts:45-53 落库形状：system + human_answer + 带流 id） */
+  function insertAnswerRow(sessionId: string, ssi: string, body: string, ts: number): void {
+    insertMessage({
+      sessionId,
+      sender: 'system',
+      eventType: 'human_answer',
+      body,
+      streamSessionId: ssi,
+    });
+    pinCreatedAt(sessionId, `stream_session_id = '${ssi}'`, ts);
+  }
+
+  /** 回执行（D18 修复后形态：system + 结构化标记 + 无流 id），钉到 ts */
+  function insertReceiptRow(
+    sessionId: string,
+    taskId: string,
+    body: string,
+    ts: number,
+  ): void {
+    insertMessage({
+      sessionId,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body,
+      taskId,
+      contextJson: buildReceiptMeta({ kind: 'receipt', taskId, round: 1, status: 'needs_input' }),
+    });
+    pinCreatedAt(sessionId, `task_id = '${taskId}' AND sender = 'system'`, ts);
+  }
+
+  it('答复回合（excludeTrailingOwnerRow）保留它前面的回执行——裁决材料不再被当「当前轮输入」剔掉', () => {
+    const RECEIPT_BODY =
+      '【dispatch 回执自动送达】任务链 t-ans（第 1 轮）待你裁决。--- 回执正文 ---\n【需裁决】任务链 t-ans（第 1 轮）：二选一\n--- 裁决问题 ---\n用 A 还是 B？\n--- 结束 ---';
+    const ANSWER_BODY = '【人工答复】「子 agent 请求裁决：二选一」\n已选：opt-b';
+    const answerSsi = 'ss-answer-row';
+
+    // 行序：owner → 队长流族 → 回执行（裁决材料）→ 答复行（带流 id）→ 答复回合流族
+    insertOwnerMessage(SESS_ANS, '帮我做 P3');
+    pinCreatedAt(SESS_ANS, "sender = 'owner'", BASE);
+    __routeChunkToBufferForTest({
+      type: 'start',
+      streamSessionId: 'ss-ans-pm',
+      sessionId: SESS_ANS,
+      senderAgentId: AGENT_SENDER,
+    });
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-ans-pm', delta: '已派出，等结果' });
+    __flushEventBufferForTest();
+    pinCreatedAt(SESS_ANS, "stream_session_id = 'ss-ans-pm'", BASE + 10);
+    pinEventsCreatedAt('ss-ans-pm', BASE + 15);
+    insertReceiptRow(SESS_ANS, 't-ans', RECEIPT_BODY, BASE + 20);
+    insertAnswerRow(SESS_ANS, answerSsi, ANSWER_BODY, BASE + 30);
+    // 答复回合流族：回落新回合路径 start chunk 与答复行共享流 id（第二行）
+    __routeChunkToBufferForTest({
+      type: 'start',
+      streamSessionId: answerSsi,
+      sessionId: SESS_ANS,
+      senderAgentId: AGENT_SENDER,
+    });
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: answerSsi, delta: '好的，按 B 下达' });
+    __flushEventBufferForTest();
+    pinCreatedAt(SESS_ANS, `stream_session_id = '${answerSsi}' AND sender LIKE 'agent-%'`, BASE + 40);
+    pinEventsCreatedAt(answerSsi, BASE + 45);
+
+    // 答复回合（新回合路径）：答复行是当前轮输入（turnMessages 已含）被剔；
+    // 它前面的回执行（裁决材料）留在上下文——修前答复行不认账（整行被当
+    // 流族丢弃），时序最后的 owner 单位是回执行、被当「当前轮输入」剔掉，
+    // 裁决材料在答复回合里丢失
+    const answerTurn = rebuildSessionContext(SESS_ANS, { excludeTrailingOwnerRow: true });
+    const answerText = answerTurn.messages.map((m) => m.content).join('\n<<<>>>\n');
+    expect(answerText).not.toContain(ANSWER_BODY);
+    expect(answerText).toContain('裁决问题');
+  });
+
+  it('后续回合：答复文本作为用户轮恰一次（修前答复行被当流族整行丢弃）', () => {
+    const RECEIPT_BODY =
+      '【dispatch 回执自动送达】任务链 t-ans2（第 1 轮）待你裁决。--- 回执正文 ---\n【需裁决】任务链 t-ans2（第 1 轮）：二选一\n--- 裁决问题 ---\n用 A 还是 B？\n--- 结束 ---';
+    const ANSWER_BODY = '【人工答复】「子 agent 请求裁决：二选一」\n已选：opt-b';
+    const answerSsi = 'ss-answer-row-b';
+
+    insertOwnerMessage(SESS_ANS, '帮我做 P3');
+    pinCreatedAt(SESS_ANS, "sender = 'owner'", BASE);
+    __routeChunkToBufferForTest({
+      type: 'start',
+      streamSessionId: 'ss-ans-pm-b',
+      sessionId: SESS_ANS,
+      senderAgentId: AGENT_SENDER,
+    });
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-ans-pm-b', delta: '已派出，等结果' });
+    __flushEventBufferForTest();
+    pinCreatedAt(SESS_ANS, "stream_session_id = 'ss-ans-pm-b'", BASE + 10);
+    pinEventsCreatedAt('ss-ans-pm-b', BASE + 15);
+    insertReceiptRow(SESS_ANS, 't-ans2', RECEIPT_BODY, BASE + 20);
+    insertAnswerRow(SESS_ANS, answerSsi, ANSWER_BODY, BASE + 30);
+    __routeChunkToBufferForTest({
+      type: 'start',
+      streamSessionId: answerSsi,
+      sessionId: SESS_ANS,
+      senderAgentId: AGENT_SENDER,
+    });
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: answerSsi, delta: '好的，按 B 下达' });
+    __flushEventBufferForTest();
+    pinCreatedAt(SESS_ANS, `stream_session_id = '${answerSsi}' AND sender LIKE 'agent-%'`, BASE + 40);
+    pinEventsCreatedAt(answerSsi, BASE + 45);
+
+    // 后续任一回合（无选项）：裁决材料仍在（夹具有效对照）+ 答复文本作为
+    // user 消息恰一条
+    const later = rebuildSessionContext(SESS_ANS);
+    const laterText = later.messages.map((m) => m.content).join('\n<<<>>>\n');
+    expect(laterText).toContain('裁决问题');
+    expect(
+      later.messages.filter((m) => m.role === 'user' && m.content === ANSWER_BODY),
+    ).toHaveLength(1);
+  });
+
+  it('忙时注入：答复行落在流族窗内且有 steer 事件 → 行被跳过，注入呈现恰一次', () => {
+    const ANSWER_BODY_2 = '【人工答复】「要不要改用方案 B」\n确认改用 B';
+    const answerSsi2 = 'ss-answer-row-2';
+
+    // 行序：owner → 队长在跑流族 → 答复行（落库时刻在族窗内——忙时注入路径）
+    insertOwnerMessage(SESS_ANS, '发起任务');
+    pinCreatedAt(SESS_ANS, "sender = 'owner'", BASE);
+    __routeChunkToBufferForTest({
+      type: 'start',
+      streamSessionId: 'ss-ans-inj',
+      sessionId: SESS_ANS,
+      senderAgentId: AGENT_SENDER,
+    });
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-ans-inj', delta: '工作中' });
+    __flushEventBufferForTest();
+    pinCreatedAt(SESS_ANS, "stream_session_id = 'ss-ans-inj'", BASE + 10);
+    // 族末事件钉到 BASE+50：答复行（BASE+20）落在族窗 [BASE+10, BASE+50] 内
+    // ——忙时注入路径的窗内去重形态（生产时序：答复先落库、回合还在跑）
+    pinEventsCreatedAt('ss-ans-inj', BASE + 50);
+    insertAnswerRow(SESS_ANS, answerSsi2, ANSWER_BODY_2, BASE + 20);
+    // 忙时注入：steer 事件落在队长流行族内（routeUserChat 注入分流的生产形态
+    // ——payload = {body: 答复正文}，无 receipt 标记）
+    insertRawEvent(streamMessageId('ss-ans-inj'), 'steer', JSON.stringify({ body: ANSWER_BODY_2 }));
+
+    const ctx = rebuildSessionContext(SESS_ANS);
+    // steer 注入恰一次（[用户中途补充] 呈现）
+    expect(ctx.messages).toContainEqual({ role: 'user', content: `[用户中途补充] ${ANSWER_BODY_2}` });
+    // 答复行不再以独立 user 行复活（窗内规则跳过——防双渲染）
+    expect(
+      ctx.messages.filter((m) => m.role === 'user' && m.content === ANSWER_BODY_2),
+    ).toHaveLength(0);
+  });
+});
