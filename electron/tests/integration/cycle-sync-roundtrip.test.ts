@@ -105,6 +105,14 @@ import {
 } from '../../src/main/storage/sessions/repo';
 import { listMessagesBySession } from '../../src/main/storage/messages/repo';
 import type { MessageRow } from '../../src/main/storage/messages/repo';
+import {
+  acceptFromWakeRound,
+  dispatchedAckIds,
+  subInstOf,
+  textRound,
+  type ChatMsg,
+  type RoundScript,
+} from './roundtrip-helpers';
 import { parseReceiptMeta, parseHandoffMeta } from '../../src/main/agent/receipt-meta';
 import { handleStreamChunk, __resetEventBufferForTest } from '../../src/main/agent/stream-relay';
 import type { StreamChunk } from '../../src/main/agent/stream-chunk';
@@ -331,12 +339,9 @@ function dispatchContents(): Array<Record<string, unknown>> {
     .map((e) => e.content);
 }
 
-/** 链 id → 子 agent assignment（dispatch 顺序 0→inst-sub1 / 1→inst-sub2 / 2→inst-sub3
- *  ——task_reply 的 B2 身份校验按「sender 反查 = 链目标」放行） */
-function subOf(taskId: string, chainIds: string[]): string {
-  const idx = chainIds.indexOf(taskId);
-  return `inst-sub${idx + 1}`;
-}
+// subInstOf（本文件原名 subOf——与 cycle-closing 逐字同体、只是命名不同）收敛
+// 到 ./roundtrip-helpers（D8）；dispatchContents / systemRows / anchorPayload /
+// anchorPayloadOf 读本文件的模块级事件数组与会话 id，维持原位
 
 /** 会话内系统行（sender='system'——周期簿记断言的权威面） */
 function systemRows(): Array<{ eventType: string; body: string; taskId: string | null }> {
@@ -459,59 +464,9 @@ async function settleUntil(pred: () => boolean, what: string, maxMs = 20_000): P
 }
 
 // === LLM mock：脚本轮 + 函数轮 ===
-
-type ChatMsg = { role: string; toolCallId?: string; content: string };
-
-/** 单轮脚本：静态 delta 序列，或按本轮 messages 动态产出（真实 taskId 驱动） */
-type RoundScript = StreamDelta[] | ((msgs: ChatMsg[]) => StreamDelta[]);
-
-/** 静态终文轮（恒为数组形态） */
-function textRound(text: string): StreamDelta[] {
-  return [
-    { type: 'text', content: text } as StreamDelta,
-    { type: 'done', finishReason: 'stop' } as StreamDelta,
-  ];
-}
-
-/** 从派发确认文案解析链 taskId（§6.2「已派出：<taskId>（<名>）」——生产队长的
- *  信息来源，跨模块 ID 契约） */
-function dispatchedAckIds(msgs: ChatMsg[]): string[] {
-  const ids: string[] = [];
-  for (const m of msgs) {
-    if (m.role !== 'tool') continue;
-    ids.push(...[...m.content.matchAll(/已派出：(\S+)（/g)].map((x) => x[1]!));
-  }
-  return ids;
-}
-
-/** 从叫起触发语解析已完成链 taskId（§6.7 清单行 `- <taskId>（已完成）：<首行>`） */
-function wakeCompletedIds(msgs: ChatMsg[]): string[] {
-  const wakeMsg = [...msgs]
-    .reverse()
-    .find((m) => m.role === 'user' && m.content.includes('【子 agent 结果已返回】'));
-  if (!wakeMsg) return [];
-  return [...wakeMsg.content.matchAll(/^- (\S+)（已完成）：/gm)].map((m) => m[1]!);
-}
-
-/** 函数轮：按叫起触发语逐链 accept_task（两段式第二段——验收归队长） */
-function acceptFromWakeRound(): RoundScript {
-  return (msgs) => {
-    const ids = wakeCompletedIds(msgs);
-    if (ids.length === 0) {
-      return textRound('（叫起触发语未见已完成链——兜底终文）');
-    }
-    return [
-      ...ids.map(
-        (taskId, i) =>
-          ({
-            type: 'tool_use',
-            toolCall: { id: `c-acc-${i}`, name: 'accept_task', arguments: { taskId } },
-          }) as StreamDelta,
-      ),
-      { type: 'done', finishReason: 'tool_use' } as StreamDelta,
-    ];
-  };
-}
+// ChatMsg / RoundScript / textRound / dispatchedAckIds / wakeCompletedIds /
+// acceptFromWakeRound 与共享 ./roundtrip-helpers 逐字相同（D8 收敛——三个
+// roundtrip 夹具曾各持一份副本）
 
 /** 装配 LLM mock：PM 按脚本逐轮；子 agent 按任务正文回执（可被闸门挂起/中止） */
 function installLlm(pmRounds: RoundScript[]): void {
@@ -776,7 +731,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
 
     // 回执落定：A/B 暂存（攒齐——仍有在途），C 归零一次叫起（§6.4 / INV-3）
     for (const id of chainIds.slice(0, 2)) {
-      sendTaskReplyEvent(sessId, `agent-${subOf(id, chainIds)}`, {
+      sendTaskReplyEvent(sessId, `agent-${subInstOf(id, chainIds)}`, {
         task_id: id,
         status: 'completed',
         body: `回执:${id}`,
@@ -788,7 +743,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     expect(rigs.svc.__receiptDeliveryForTest().heldItems(sessId)).toHaveLength(2);
     expect(rigs.pmRigs.flatMap((r) => sentTaskConfigs(r.sent))).toHaveLength(1); // 未叫起
 
-    sendTaskReplyEvent(sessId, `agent-${subOf(chainIds[2]!, chainIds)}`, {
+    sendTaskReplyEvent(sessId, `agent-${subInstOf(chainIds[2]!, chainIds)}`, {
       task_id: chainIds[2]!,
       status: 'completed',
       body: `回执:${chainIds[2]!}`,

@@ -120,6 +120,12 @@ import { requestHumanFromAgent } from '../../src/main/agent/tools/task-tools';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { listMessagesBySession } from '../../src/main/storage/messages/repo';
+import {
+  dispatchedAckIds,
+  injectedReceiptIds,
+  textRound,
+  wakeCompletedIds,
+} from './roundtrip-helpers';
 import { parseReceiptMeta } from '../../src/main/agent/receipt-meta';
 import { getTask } from '../../src/main/storage/tasks/repo';
 import { getHumanRequest, type HumanRequestRow } from '../../src/main/storage/tasks/human-requests-repo';
@@ -472,25 +478,12 @@ type ChatMsg = {
 /** 单轮脚本：静态 delta 序列，或按本轮 messages 动态产出（真实 taskId 驱动） */
 type RoundScript = StreamDelta[] | ((msgs: ChatMsg[]) => StreamDelta[]);
 
-/** 从派发确认文案解析链 taskId（§6.2「已派出：<taskId>（<名>）」——生产队长的
- *  信息来源，跨模块 ID 契约） */
-function dispatchedAckIds(msgs: ChatMsg[]): string[] {
-  const ids: string[] = [];
-  for (const m of msgs) {
-    if (m.role !== 'tool') continue;
-    ids.push(...[...m.content.matchAll(/已派出：(\S+)（/g)].map((x) => x[1]!));
-  }
-  return ids;
-}
-
-/** 从叫起触发语解析已完成链 taskId（§6.7 清单行 `- <taskId>（已完成）：<首行>`） */
-function wakeCompletedIds(msgs: ChatMsg[]): string[] {
-  const wakeMsg = [...msgs]
-    .reverse()
-    .find((m) => m.role === 'user' && m.content.includes('【子 agent 结果已返回】'));
-  if (!wakeMsg) return [];
-  return [...wakeMsg.content.matchAll(/^- (\S+)（已完成）：/gm)].map((m) => m[1]!);
-}
+// dispatchedAckIds / wakeCompletedIds / injectedReceiptIds / textRound 与共享
+// ./roundtrip-helpers 逐字相同（D8 收敛——三个 roundtrip 夹具曾各持一份副本）。
+// 本文件特有、未收敛：ChatMsg / RoundScript（函数轮要从 assistant 消息读
+// toolCalls——比共享的公共三字段形状多一个可选字段）、wakeAwaitingIds /
+// wakeAdjudicationIds（仅本文件使用）、acceptFromWakeRound 变体（下方——
+// 已完成 + 待验收两类都验收、兜底轮内联数组，与共享的「只验收已完成」不同）
 
 /** 从叫起触发语解析「等它处理的链」taskId（§6.7 清单行 `- <taskId>：待验收/待你裁决`） */
 function wakeAwaitingIds(msgs: ChatMsg[]): string[] {
@@ -511,17 +504,6 @@ function wakeAdjudicationIds(msgs: ChatMsg[]): string[] {
     .find((m) => m.role === 'user' && m.content.includes('【子 agent 结果已返回】'));
   if (!wakeMsg) return [];
   return [...wakeMsg.content.matchAll(/^- (\S+)（待你裁决）：/gm)].map((m) => m[1]!);
-}
-
-/** 从回执注入 steer 解析已完成链 taskId（§6.8 标签 + 回执行标题「任务链 X（第 N 轮）」） */
-function injectedReceiptIds(msgs: ChatMsg[]): string[] {
-  const ids: string[] = [];
-  for (const m of msgs) {
-    if (m.role !== 'user') continue;
-    if (!m.content.includes('[子 agent 已返回]')) continue;
-    ids.push(...[...m.content.matchAll(/任务链 (\S+)（第 \d+ 轮）/g)].map((x) => x[1]!));
-  }
-  return ids;
 }
 
 /** 函数轮：按叫起触发语逐链 accept_task（已完成 + 待验收两类都验收——两段式
@@ -566,14 +548,6 @@ function waitChainsRound(): RoundScript {
       { type: 'done', finishReason: 'tool_use' } as StreamDelta,
     ];
   };
-}
-
-/** 静态终文轮（恒为数组形态——脚本耗尽兜底与 ternary 收窄的类型基线） */
-function textRound(text: string): StreamDelta[] {
-  return [
-    { type: 'text', content: text } as StreamDelta,
-    { type: 'done', finishReason: 'stop' } as StreamDelta,
-  ];
 }
 
 /** 装配 LLM mock：PM 按脚本逐轮（脚本耗尽 → 终文兜底）；子 agent 按任务正文
