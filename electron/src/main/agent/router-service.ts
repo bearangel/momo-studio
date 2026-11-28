@@ -1516,6 +1516,20 @@ export class RouterService {
         error: err instanceof Error ? err.message : String(err),
       });
     }
+    // 复核（整分支评审 Important 1，DPC-R16）：上面 collectRecentSessionImages 的 await 窗口内，
+    // 链可能已被 stopAll / endCycle / cancelChain / 判死落定。账本投影在准入判定之后
+    //（排队 / 直启两种投影取决于准入结果），窗口内的取消投影不到行——不复核则：排队形态
+    // 留下 assigned + dispatchQueue 标记的僵尸行（看板永久「排队中」、队长被告知「已排队」，
+    // 要等下次重启的对账才被标 failed），直启形态给已取消的行建 run 并启动（会话已被用户
+    // 停掉，子任务却跑起来）。不成立直接返回：不准入、不落账本、不提示队长；这里不调
+    // dispatchGate.release（什么都还没进闸门）、不再推 lane-status（取消路径已推过终态）。
+    if (dispatchRegistry.get(taskId)?.status !== 'in_flight') {
+      logger.info('派发路由期间链已落定，放弃（不准入、不落账本、不提示队长）', {
+        taskId,
+        chainStatus: dispatchRegistry.get(taskId)?.status ?? null,
+      });
+      return;
+    }
     const task: TaskConfig = {
       taskId,
       executionSessionId: event.getRoomId() ?? '',
@@ -1572,51 +1586,77 @@ export class RouterService {
     });
     // lane-status：链诞生首轮推送（active + 计数起点）——泳道随首条链消息就位
     this.maybePushLaneStatus(taskId);
-    if (decision.acquired) {
-      // 本次调用为该链新占了一个名额：executeTask 抛错先归还名额再原样上抛
-      //（保持现状的失败语义）。此前的账本投影 / lane-status 内部只 warn 不抛，
-      // 不会漏还（见 §5.4 未排队分支注）。
-      try {
-        await runner.executeTask(task);
-      } catch (err) {
-        dispatchGate.release(taskId);
-        throw err;
-      }
-    } else {
+    // executeTask 抛错 = 运行时没收到任务（抛错主站点在 warmPool.acquire，早于 child.send）
+    // ——整分支评审 Important 3（DPC-R15，对既有失败语义的有意变更）：照「runner 不可用」
+    // 路径立即以 failed 落定链、投影账本、投递回执，再原样上抛（routeEvent 的边界照旧记
+    // 「RouterService 路由失败」，留痕不变）。落定触发的出口监听归还名额——acquired 为
+    // false 时链不在闸门在跑集合里（无供应商 / 不限），或正是该还的（已在跑的 followup
+    // 续轮）；不再手写 dispatchGate.release（落定是唯一归还点，手写的 release 在「抛错前
+    // 链已被同 id 的新一轮复用」时会错误放掉新轮的名额）。此前链留在 in_flight、账本行
+    //（in_progress + running run）仍被数进在跑数，容量要等三分钟心跳判死才腾出来。
+    try {
       await runner.executeTask(task);
+    } catch (err) {
+      this.failDispatchRoundOnStartError(taskId, err instanceof Error ? err.message : String(err));
+      throw err;
     }
   }
 
   /**
-   * 补位启动复核（并发上限 spec §5.4 第 0 步）：链在链表里仍是 in_flight，且
-   * 名额仍在闸门的「在跑」集合——成立返回 true。不成立（停止会话 / 周期结束 /
-   * 取消已把链落定）记日志、归还名额（幂等）并返回 false——放弃本轮启动。
+   * 补位启动复核（并发上限 spec §5.4 第 0 步）。三种不成立各有各的处置：
+   *   ① 链已不在途（停止 / 取消 / 判死已把链落定）——旧名额确实该还：release 幂等
+   *     （出口监听可能已还过）
+   *   ② 同一 taskId 已进入新轮次（ABA，整分支评审 Important 2 / DPC-R17）——await
+   *     ensureRunner 期间链被取消、队长 followup 复用了同一 taskId（句柄原地改、轮次
+   *     +1、可能已重新占住名额或在队列里）：旧续体只返回、**绝不 release**，那个名额 /
+   *     队列位属于新一轮；也不得 throw（会落进闸门 launchQueued 的 .catch，按 taskId
+   *     release，同样放掉新轮的名额）
+   *   ③ 链仍在途、轮次未变，但名额已不在（reconcile / 出口监听归还过）——放弃本轮启动
+   * 调用点两处：(a) 补位微任务开跑时——补位走微任务，而停止会话（stopAll 第②步的
+   * cancelBySession）与周期结束（endCycle）是同步循环，归还名额触发的补位可能在同一个
+   * 调用栈里排到一条即将被取消的链；(b) ensureRunner 返回之后——自动拉起是真实的进程
+   * 拉起（await 等待，可能数秒），等待期间链可能被落定，续体不再复核就会启动出没人管
+   * 的回合，还会经 startRunFromQueue 给已取消的行建 run、清 errorMessage、落 startedAt
+   *（把账本行改坏）；等待期间同一 taskId 被 followup 复用时，旧续体会用第一轮的
+   * TaskConfig 把第二轮再跑一遍。
    *
-   * 调用点两处：① 补位微任务开跑时——补位走微任务，而停止会话（stopAll 第②步
-   * 的 cancelBySession）与周期结束（endCycle）是同步循环，归还名额触发的补位
-   * 可能在同一个调用栈里排到一条即将被取消的链；② ensureRunner 返回之后——
-   * 自动拉起是真实的进程拉起（await 等待），等待期间链可能被落定，续体不再
-   * 复核就会启动出没人管的回合，还会经 startRunFromQueue 给已取消的行建 run、
-   * 清 errorMessage、落 startedAt（把账本行改坏）。
+   * @param roundAtLaunch 调用方在 await 之前记下的 chain.round；调用点 (a)（前方无
+   *   await）不传——不比较轮次
    */
-  private recheckDispatchRound(taskId: string): boolean {
+  private recheckDispatchRound(taskId: string, roundAtLaunch?: number): boolean {
     const chain = dispatchRegistry.get(taskId);
-    if (chain?.status === 'in_flight' && dispatchGate.isRunning(taskId)) return true;
-    // 预期路径（带排队链的 stopAll / endCycle 每次都会走到）——info 级即可
-    logger.info('补位启动复核失败：链已不在途或名额已被归还，放弃本轮启动', {
-      taskId,
-      chainStatus: chain?.status ?? null,
-    });
-    dispatchGate.release(taskId); // 幂等——两个调用点可能各归还一次
-    return false;
+    if (chain?.status !== 'in_flight') {
+      // 预期路径（带排队链的 stopAll / endCycle 每次都会走到）——info 级即可
+      logger.info('补位启动复核失败：链已不在途，放弃本轮启动', {
+        taskId,
+        chainStatus: chain?.status ?? null,
+      });
+      dispatchGate.release(taskId); // 幂等——两个调用点可能各归还一次
+      return false;
+    }
+    if (roundAtLaunch !== undefined && chain.round !== roundAtLaunch) {
+      logger.info('补位启动复核失败：同一 taskId 已进入新轮次，旧续体放弃（名额归新轮，不归还）', {
+        taskId,
+        roundAtLaunch,
+        roundNow: chain.round,
+      });
+      return false;
+    }
+    if (!dispatchGate.isRunning(taskId)) {
+      logger.info('补位启动复核失败：名额已被归还，放弃本轮启动', { taskId });
+      dispatchGate.release(taskId); // 幂等补一次，无妨
+      return false;
+    }
+    return true;
   }
 
   /**
    * 补位启动（供应商并发闸门 spec 2026-11-28 §5.4）：只服务「排队后被闸门补位」
    * 的启动——立即启动不由本方法承担（routeDispatch 未排队分支沿用现有代码）。
    * 调用方是闸门 launchQueued 的 Promise.resolve().then(start)——本方法向上抛
-   * 的错误由闸门的 .catch 记 error 日志并归还名额；第 5 步的 executeTask 抛错
-   * 在方法内就地收口（名额先归还，不上抛）。
+   * 的错误由闸门的 .catch 记 error 日志并归还名额；启动失败（runner 不可用 /
+   * 第 5 步 executeTask 抛错）在方法内就地收口：链以 failed 落定（名额经落定触发的
+   * 出口监听归还）、账本 failed、回执投递，不上抛（DPC-R15）。
    */
   private async startDispatchRound(input: {
     taskId: string;
@@ -1627,6 +1667,11 @@ export class RouterService {
     const { taskId } = input;
     // 第 0 步复核（spec §5.4，详见 recheckDispatchRound）——任一不成立即放弃
     if (!this.recheckDispatchRound(taskId)) return;
+    // ABA 防线（整分支评审 Important 2 / DPC-R17）：记下此刻的轮次。await ensureRunner
+    // 期间同一 taskId 可能被 dispatch_followup 复用（句柄原地改、轮次 +1），第二次复核
+    // 据此识别「已不是当初那条轮」——只认 taskId 的话复核会在新一轮的名额上通过，旧续体
+    // 用第一轮的 TaskConfig 把第二轮再跑一遍
+    const roundAtLaunch = dispatchRegistry.get(taskId)?.round;
     // 第 1 步取 runner（D1 同款：缺失经 ensureRunner 自动拉起——同 routeUserChat
     // 语义，spec v25 §4.6）。取不到 → 走「子 agent 未能启动」失败回执路径：链以
     // failed 落定（settle 触发出口监听归还名额，不在此手动 release）→
@@ -1648,10 +1693,11 @@ export class RouterService {
       }
     }
     // 自动拉起是真实的进程拉起（await 等待）：等待期间链可能被停止 / 取消 /
-    // 判死落定——续体必须再次复核（合并评审 Important 1：第 0 步只守住了微任务
-    // 窗口，守不住这个等待）。不成立直接 return：名额已由那次落定触发的出口
-    // 监听归还，这里 recheck 内的 release 是幂等补一次，无妨。
-    if (!this.recheckDispatchRound(taskId)) return;
+    // 判死落定，或被 followup 复用成新一轮——续体必须再次复核（合并评审
+    // Important 1：第 0 步只守住了微任务窗口，守不住这个等待）。链已落定 → 名额
+    // 已由那次落定触发的出口监听归还，复核内的 release 是幂等补一次；轮次已变
+    // → 只返回，名额归新轮
+    if (!this.recheckDispatchRound(taskId, roundAtLaunch)) return;
     if (!runner) {
       const reason = pullUpError ?? `runner 未找到（assignmentId=${input.assignmentId}）`;
       logger.error('补位启动目标 runner 不可用，链以 failed 落定并经统一投递', {
@@ -1659,24 +1705,7 @@ export class RouterService {
         taskId,
         reason,
       });
-      const failBody = `【系统回执】子 agent 未能启动，任务未执行。原因：${reason}`;
-      const handle = dispatchRegistry.settle(taskId, 'failed', failBody, 0);
-      ledgerFailDispatch(taskId, reason);
-      this.maybePushLaneStatus(taskId);
-      if (handle) {
-        try {
-          this.deliverReceipt(handle);
-        } catch (err) {
-          // 投递收口抛出会落进闸门 launchQueued 的 .catch，被记成语义不符的
-          // 「闸门补位启动失败」——就地 warn（逐链隔离同 sweepOnce B12）：链已
-          // failed 落定、回执行已落库，丢的只是即时投递（叫起兜底 / 下回合
-          // 历史重放仍在）
-          logger.warn('补位启动失败链的回执投递抛错（不影响落定）', {
-            taskId,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
+      this.failDispatchRoundOnStartError(taskId, reason);
       return;
     }
     // 第 2 步账本启动投影（行 assigned → in_progress、建 run、去 dispatchQueue
@@ -1687,13 +1716,50 @@ export class RouterService {
     dispatchRegistry.clearQueued(taskId);
     // 第 4 步 lane-status（行已 in_progress → 相位 active）
     this.maybePushLaneStatus(taskId);
-    // 第 5 步执行。抛错 → 归还名额并记 error，不上抛（调用方是闸门里的 .catch）；
-    // 正常结束的名额归还由链落定（task_reply settle）触发的出口监听完成。
+    // 第 5 步执行。抛错 = 运行时没收到任务——照「runner 不可用」同款立即落定
+    //（整分支评审 Important 3 / DPC-R15），不上抛（调用方是闸门里的 .catch，抛出会被
+    // 记成语义不符的「闸门补位启动失败」）；名额由落定触发的出口监听归还，不手写
+    // release。正常结束的名额归还同样由链落定（task_reply settle）触发的出口监听完成。
     try {
       await runner.executeTask(input.task);
     } catch (err) {
-      dispatchGate.release(taskId);
-      logger.error('补位启动的 executeTask 抛错，已归还名额', {
+      const reason = err instanceof Error ? err.message : String(err);
+      logger.error('补位启动的 executeTask 抛错，链以 failed 落定（名额经出口监听归还）', {
+        taskId,
+        error: reason,
+      });
+      this.failDispatchRoundOnStartError(taskId, reason);
+    }
+  }
+
+  /**
+   * 启动失败收口（整分支评审 Important 3，DPC-R15）：运行时根本没收到任务（runner
+   * 不可用；或 executeTask 抛错——抛错主站点在 warmPool.acquire，早于 child.send），
+   * 链没有理由留在途等三分钟心跳判死——立即以 failed 落定并投递。三个调用点共用：
+   * 补位启动的「runner 不可用」与第 5 步 executeTask 抛错、routeDispatch 未排队分支的
+   * executeTask 抛错（后者落定后仍原样上抛，由 routeEvent 的边界留痕）。四步：
+   *   1. settle(failed)——触发出口监听归还名额（落定是唯一归还点，不手写 release：
+   *      等待期间链若已被同 id 的新一轮复用，release 会错误放掉新轮的名额）
+   *   2. ledgerFailDispatch——账本行有活动 run（直启 / 补位启动两种形态都是
+   *      in_progress + run）→ failRun；排队标记若还在顺带清掉。失败原因 = reason
+   *   3. lane-status 终态
+   *   4. 统一投递（回执正文与「runner 不可用」路径同一模板）
+   * 链已被并发落定（等待期间用户停了）→ settle 返回 undefined：账本与投递跳过，
+   * 不重复投递。
+   */
+  private failDispatchRoundOnStartError(taskId: string, reason: string): void {
+    const failBody = `【系统回执】子 agent 未能启动，任务未执行。原因：${reason}`;
+    const handle = dispatchRegistry.settle(taskId, 'failed', failBody, 0);
+    ledgerFailDispatch(taskId, reason);
+    this.maybePushLaneStatus(taskId);
+    if (!handle) return;
+    try {
+      this.deliverReceipt(handle);
+    } catch (err) {
+      // 投递收口抛出会落进闸门 launchQueued 的 .catch（补位路径）或 routeEvent 的边界
+      //（直启路径），被记成语义不符的日志——就地 warn（逐链隔离同 sweepOnce B12）：
+      // 链已 failed 落定、回执行已落库，丢的只是即时投递（叫起兜底 / 下回合历史重放仍在）
+      logger.warn('启动失败链的回执投递抛错（不影响落定）', {
         taskId,
         error: err instanceof Error ? err.message : String(err),
       });
@@ -2585,7 +2651,9 @@ export class RouterService {
    * classifyReceipt → 投递队列（忙则注入 / 闲则攒齐再叫 / 例外立即叫起）。
    * 调用点：applyRegistryReply 三种落定状态、sweepOnce 心跳判死、routeDispatch
    * 「子 agent 未能启动」失败回执、cancelChain / settleChainsOnAgentStop /
-   * settleChainForTaskUserAction 三条用户止损路径（Task 6 已接线）。
+   * settleChainForTaskUserAction 三条用户止损路径（Task 6 已接线）、启动失败收口
+   * failDispatchRoundOnStartError（补位 runner 不可用 / 两条启动路径的 executeTask
+   * 抛错，DPC-R15）。
    * ReceiptItem 的正文与落库行同源（buildChainReceiptBody 单一来源）；
    * kind 分类按回执状态与追问轮判定（D10：追问轮恒例外）。
    */
