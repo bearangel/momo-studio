@@ -47,6 +47,7 @@ import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { getSession } from '../../src/main/storage/sessions/repo';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { listMessagesBySession, hasReceiptRow, insertMessage } from '../../src/main/storage/messages/repo';
+import { buildReceiptMeta } from '../../src/main/agent/receipt-meta';
 import {
   dispatchRegistry,
   __resetDispatchRegistryForTest,
@@ -1092,12 +1093,72 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
     expect(body).toContain('--- 回执正文 ---');
     expect(body).toContain('做完了');
     expect(body).toContain('accept_task(t-1)');
-    // 锁本体 2：尾行不再指回「上方回执行」（那一行不存在），换自包含指认
-    expect(body).not.toContain('完整回执见上方回执行');
+    // 锁本体 2：尾行不再指回「上方回执行」的旧句（那一行不存在）；修复环 1
+    // Minor：尾行文案对混合批次改准——只对未落库条目说「已附」、已落库条目
+    // 仍指回「上方回执行」
+    expect(body).not.toContain('完整回执见上方回执行与运行面板');
     expect(body.split('\n')).toContain(
-      '完整回执正文已附在对应条目内（其回执行未能落库）。请继续处理。',
+      '未落库的回执正文已附在对应条目内；其余见上方回执行与运行面板。请继续处理。',
     );
+    // 修复环 1 Minor：全文续行缩进两格——正文里顶格的 `- ` 行不被读成同批
+    // 另一个条目（首行接在清单行冒号后不缩进）
+    expect(body).toContain('\n  --- 回执正文 ---');
+    expect(body).toContain('\n  --- 回执结束 ---');
     warnSpy.mockRestore();
+  });
+
+  it('修复环 1 Minor：未落行的 failed 回执触发语不再说「已持久化到会话历史」', async () => {
+    // failed 态的尾注原句「本通知已持久化到会话历史。」在落库失败路径上不属实
+    // ——persistChainReceipt 的 catch 改准构造产物（settle 消费之前）
+    await dispatchOne();
+    vi.mocked(insertMessage).mockImplementationOnce(() => {
+      throw new Error('db full（桩）');
+    });
+    await settleIn(sess1, 't-1', 'failed');
+    await expectWakeCount(1);
+    const body = lastWake().body;
+    expect(body).toContain('--- 回执正文 ---'); // 自包含形态（B2 前提）
+    expect(body).not.toContain('本通知已持久化到会话历史');
+    expect(body).toContain('本通知未能持久化到会话历史（落库失败），完整正文随本条触发语送达。');
+  });
+
+  it('Minor 11：查重命中（同键行已在历史）→ persistChainReceipt 返回 true，触发语保持清单形态', async () => {
+    // persistChainReceipt 的「查重命中返回 true」分支此前无锁——变异改回 false
+    // 时触发语会误切全文形态（把已在历史里的回执行当成未落行）
+    await dispatchOne();
+    insertMessage({
+      sessionId: sess1,
+      sender: 'system',
+      eventType: 'm.room.message',
+      body: '【dispatch 回执自动送达】任务链 t-1（第 1 轮）已完成（预插的同键行）。',
+      taskId: 't-1',
+      contextJson: buildReceiptMeta({ kind: 'receipt', taskId: 't-1', round: 1, status: 'completed' }),
+    });
+    await settleIn(sess1, 't-1'); // persistChainReceipt 查重命中 → true（跳过落行）
+    await expectWakeCount(1);
+    const body = lastWake().body;
+    expect(hasReceiptRowIn(sess1, 't-1')).toBe(true);
+    // 行已在历史 → 触发语保持清单形态（不切全文、尾行照常指回）
+    expect(body.split('\n')).toContain('- t-1（已完成）：做完了');
+    expect(body).toContain('完整回执见上方回执行与运行面板。请继续处理。');
+    expect(body).not.toContain('--- 回执正文 ---');
+  });
+
+  it('修复环 1 Minor：旧格式 needs_input（无 adjudication 结构）清单句取正文首行，不再重复「需裁决」', async () => {
+    // parse 失败的旧格式（纯文本 body）：fallback 标题「需裁决」与状态词重复
+    // 且无信息——清单句改取正文第一个非空行（prompt 本身）
+    await dispatchIn(sess1, 't-legacy');
+    await svc.routeEvent(
+      mkEvent(
+        TASK_REPLY_EVENT_TYPE,
+        { task_id: 't-legacy', status: 'needs_input', body: '请拍板：REST 还是 GraphQL', tool_calls_used: 0, reply_to: 'inst-pm' },
+        sess1,
+        'agent-inst-sub',
+      ),
+      'owner', null, 'inst-pm',
+    );
+    await expectWakeCount(1);
+    expect(lastWake().body.split('\n')).toContain('- t-legacy（待你裁决）：请拍板：REST 还是 GraphQL');
   });
 
   it('B2 回归：落库成功时叫起正文逐字不变（清单行 + 原尾行）', async () => {

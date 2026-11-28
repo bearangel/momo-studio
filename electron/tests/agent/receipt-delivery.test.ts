@@ -171,6 +171,40 @@ it('B6 回归：failed / cancelled 的清单行不随 listLine 消费改造而�
   );
 });
 
+it('修复环 1 Minor：cancelled 未落库时固定指示后附全文（尾行「正文已附」有载体）', () => {
+  // cancelled + rowPersisted=false：固定指示在前（AL-R20「不得重派」语义不被
+  // 覆盖）、全文随后整体缩进两格——上一版清单行只有固定指示，B2 尾行说
+  // 「正文已附」而正文没有载体
+  const item: ReceiptItem = {
+    ...mkCancelled('t-cx'),
+    rowPersisted: false,
+    fullBody:
+      '【dispatch 回执自动送达】任务链 t-cx（第 1 轮）已被用户停止（工具调用 5 次）。\n不要重新派发这条链，等用户指示后再处理。',
+  };
+  const body = buildBatchWakeBody([item], [], []);
+  // 固定指示行逐字（形态不变）
+  expect(body.split('\n')).toContain('- t-cx（已中断）：不要重新派发这条链，等用户指示后再处理。');
+  // 全文随后（整体缩进两格——不被读成同批另一个条目）
+  expect(body).toContain(
+    '\n  【dispatch 回执自动送达】任务链 t-cx（第 1 轮）已被用户停止（工具调用 5 次）。',
+  );
+  expect(body).toContain('\n  不要重新派发这条链，等用户指示后再处理。');
+});
+
+it('修复环 1 Minor：firstNonEmptyLine 跳过分隔线与代码围栏；listLine 空白先回落正文第一个非空行', () => {
+  // --- 与 ``` 开头的行没有清单句价值——跳过取下一行（上一版会把「---」当清单句）
+  const divider = mk('t-dv', 'normal', '---\n做完了');
+  expect(buildBatchWakeBody([divider], [], []).split('\n')).toContain('- t-dv（已完成）：做完了');
+  const fence = mk('t-fc', 'normal', '```\ncode here\n```');
+  expect(buildBatchWakeBody([fence], [], []).split('\n')).toContain('- t-fc（已完成）：code here');
+  // listLine 为空白 → 先回落正文第一个非空行（parse 出空 title 的旧格式
+  // needs_input 有 prompt 可用），仍为空才落「（无正文）」
+  const blankListLine: ReceiptItem = { ...mk('t-bl', 'normal'), listLine: '   ' };
+  expect(buildBatchWakeBody([blankListLine], [], []).split('\n')).toContain('- t-bl（已完成）：做完了');
+  const allEmpty: ReceiptItem = { ...mk('t-ne', 'normal', '  '), listLine: '' };
+  expect(buildBatchWakeBody([allEmpty], [], []).split('\n')).toContain('- t-ne（已完成）：（无正文）');
+});
+
 // ══════════════════════════════════════════════════════════════════════════
 // ReceiptDelivery 类级流程（假端口）
 // ══════════════════════════════════════════════════════════════════════════

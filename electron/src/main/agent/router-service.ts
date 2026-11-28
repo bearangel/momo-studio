@@ -2181,10 +2181,17 @@ export class RouterService {
     let inner: string;
     let listLine: string;
     if (status === 'needs_input') {
-      const adjudication =
-        parseAdjudicationBody(h.body) ?? { title: '需裁决', prompt: h.body ?? '' };
-      inner = buildAdjudicationNoticeBody(chainIdText, h.round, adjudication);
-      listLine = adjudication.title;
+      const parsed = parseAdjudicationBody(h.body);
+      if (parsed !== undefined) {
+        inner = buildAdjudicationNoticeBody(chainIdText, h.round, parsed);
+        listLine = parsed.title;
+      } else {
+        // 旧格式（无 adjudication 结构的纯文本）：fallback 标题「需裁决」与
+        // 状态词「待你裁决」重复且无信息（修复环 1 Minor）——清单句取正文
+        // 第一个非空行（prompt 本身）；inner 仍走同一模板（绿灯逐字不变）
+        inner = buildAdjudicationNoticeBody(chainIdText, h.round, { title: '需裁决', prompt: h.body ?? '' });
+        listLine = firstNonEmptyLine(h.body ?? '');
+      }
     } else {
       inner = h.body ?? '';
       listLine = firstNonEmptyLine(inner);
@@ -2260,11 +2267,17 @@ export class RouterService {
       return true;
     } catch (err) {
       // 落库失败只 warn 不抛：行缺由日志留痕（错误路径专项用例锁定）；
-      // B2：返回 false——调用方给投递项打「未落行」标记，叫起触发语自包含
+      // B2：返回 false——调用方给投递项打「未落行」标记，叫起触发语自包含。
+      // 修复环 1 Minor：failed 态尾注「本通知已持久化到会话历史」在这条路上
+      // 不属实——改准（receipt 在 settle 消费之前，改的是构造产物本身）
       logger.warn('dispatch 回执行落库失败（行缺由日志留痕）', {
         taskId: h.taskId,
         error: err instanceof Error ? err.message : String(err),
       });
+      receipt.body = receipt.body.replace(
+        '本通知已持久化到会话历史。',
+        '本通知未能持久化到会话历史（落库失败），完整正文随本条触发语送达。',
+      );
       return false;
     }
   }

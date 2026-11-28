@@ -141,12 +141,15 @@ const AWAITING_WORD: Record<AwaitingItem['state'], string> = {
 /**
  * 取第一个非空行并修剪首尾空白（B6：清单行「正文首行」段的取法——内层正文
  * 以空行开头时旧取法（第一行）为空，冒号后悬空；生成侧（buildChainReceiptBody）
- * 与回落侧（listLine 缺省）共用本函数，避免两份重复）。
+ * 与回落侧（listLine 缺省）共用本函数，避免两份重复）。分隔线（`---`）与代码
+ * 围栏（``` 开头）行没有信息量——跳过取下一行（修复环 1 Minor：首行是这类行
+ * 时会把「---」当成清单句）。
  */
 export function firstNonEmptyLine(text: string): string {
   for (const line of text.split('\n')) {
     const trimmed = line.trim();
-    if (trimmed.length > 0) return trimmed;
+    if (trimmed.length === 0 || trimmed === '---' || trimmed.startsWith('```')) continue;
+    return trimmed;
   }
   return '';
 }
@@ -159,8 +162,28 @@ const EMPTY_LIST_BODY_PLACEHOLDER = '（无正文）';
 const WAKE_HEADING = '【子 agent 结果已返回】';
 /** 叫起结尾行（§6.7 模板逐字） */
 const WAKE_TAIL = '完整回执见上方回执行与运行面板。请继续处理。';
-/** B2：批次里有回执行未落库时的结尾行——「上方回执行」不存在，不再指回 */
-const WAKE_TAIL_ROW_MISSING = '完整回执正文已附在对应条目内（其回执行未能落库）。请继续处理。';
+/** B2：批次里有回执行未落库时的结尾行——「上方回执行」不覆盖未落库条目（修复环
+ * 1 Minor：混合批次对已落库条目有歧义，改成只对未落库条目说「已附」） */
+const WAKE_TAIL_ROW_MISSING =
+  '未落库的回执正文已附在对应条目内；其余见上方回执行与运行面板。请继续处理。';
+
+/** 全文的续行缩进两格（修复环 1 Minor：多行全文顶格接在清单行后，正文里顶格
+ * 的 `- ` 行会被读成同批的另一个条目；first 行接在冒号后不缩进） */
+function indentContinuation(text: string): string {
+  return text
+    .split('\n')
+    .map((line, i) => (i === 0 ? line : `  ${line}`))
+    .join('\n');
+}
+
+/** 全文整体缩进两格（cancelled 未落库形态——全文在固定指示的下一行起，不在
+ * 冒号后，每行都缩进以示从属） */
+function indentAll(text: string): string {
+  return text
+    .split('\n')
+    .map((line) => `  ${line}`)
+    .join('\n');
+}
 
 /**
  * 单条回执的清单行：`- <taskId>（<状态词>）：<正文首行>`（只列一行，不重复正文）。
@@ -169,22 +192,31 @@ const WAKE_TAIL_ROW_MISSING = '完整回执正文已附在对应条目内（其�
  * 会引导主 agent 去追问一条被停掉的链。该行改用固定指示（「不要重新派发」
  * 不再只活在回执行的尾注里），不取正文首行；系统重启同样不应重派，共用本行。
  * B6：正文段优先用生成侧给定的 listLine（needs_input = 裁决标题，不再重复
- * 内层标题）；缺省回落第一个非空行并修剪；修剪后仍为空用兜底句。
+ * 内层标题）；缺省回落第一个非空行并修剪；listLine 为空白时先回落正文第一个
+ * 非空行（修复环 1 Minor——parse 出空 title 的旧格式 needs_input 有 prompt
+ * 可用），仍为空才用兜底句。
  * B2：回执行未落库的条目（rowPersisted === false）改带全文——§6.7「正文已由
- * 回执行进入历史」的前提被打破，清单行自包含（§6.8 忙时注入同款取 fullBody）；
- * cancelled 的固定指示优先于全文（AL-R20 的「不得重派」语义不被正文覆盖）。
+ * 回执行进入历史」的前提被打破，清单行自包含（§6.8 忙时注入同款取 fullBody，
+ * 续行缩进两格防被读成另一个条目）；cancelled 未落库时固定指示在前、全文随后
+ * （修复环 1 Minor：尾行说「正文已附」就得真的附）。
  */
 function itemLine(item: ReceiptItem): string {
-  if (item.rowPersisted === false && item.status !== 'cancelled') {
-    return `- ${item.taskId}（${STATUS_WORD[item.status]}）：${item.fullBody ?? item.body}`;
+  const head = `- ${item.taskId}（${STATUS_WORD[item.status]}）：`;
+  if (item.rowPersisted === false) {
+    const full = item.fullBody ?? item.body;
+    if (item.status === 'cancelled') {
+      return `${head}不要重新派发这条链，等用户指示后再处理。\n${indentAll(full)}`;
+    }
+    return `${head}${indentContinuation(full)}`;
   }
-  const tail =
-    item.status === 'cancelled'
-      ? '不要重新派发这条链，等用户指示后再处理。'
-      : (item.listLine ?? firstNonEmptyLine(item.body));
+  if (item.status === 'cancelled') {
+    return `${head}不要重新派发这条链，等用户指示后再处理。`;
+  }
+  const tail = item.listLine ?? firstNonEmptyLine(item.body);
   const trimmed = tail.trim();
-  const bodyText = trimmed.length > 0 ? trimmed : EMPTY_LIST_BODY_PLACEHOLDER;
-  return `- ${item.taskId}（${STATUS_WORD[item.status]}）：${bodyText}`;
+  const bodyText =
+    trimmed.length > 0 ? trimmed : (firstNonEmptyLine(item.body) || EMPTY_LIST_BODY_PLACEHOLDER);
+  return `${head}${bodyText}`;
 }
 
 /** 叫起正文公共拼装：标题 → 条目行 → 仍在执行 → 待处理链 → 结尾（§6.7） */
