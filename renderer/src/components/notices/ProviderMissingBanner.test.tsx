@@ -17,6 +17,7 @@ const providerList = vi.fn();
 const PROVIDER: ModelProvider = {
   id: 'p1', name: '智谱 GLM', baseUrl: 'https://a', defaultModel: null,
   isDefault: false, createdAt: '', platform: 'openai', presetKey: 'zhipu',
+  maxConcurrency: null,
 };
 
 beforeEach(() => {

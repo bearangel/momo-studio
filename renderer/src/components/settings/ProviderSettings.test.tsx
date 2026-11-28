@@ -13,9 +13,9 @@ import { useProviderStore } from '../../stores/provider.store';
 import type { ModelProvider } from '../../ipc/types';
 
 const PROVIDERS: ModelProvider[] = [
-  { id: 'p1', name: 'P1', baseUrl: 'https://a.example.com/v1', defaultModel: null, isDefault: true, createdAt: '', platform: 'openai', presetKey: null },
-  { id: 'p2', name: 'P2', baseUrl: 'https://b.example.com', defaultModel: null, isDefault: false, createdAt: '', platform: 'anthropic', presetKey: null, lastVerifiedAt: '2026-10-01T00:00:00Z' },
-  { id: 'p3', name: 'P3', baseUrl: 'https://c.example.com', defaultModel: null, isDefault: false, createdAt: '', platform: 'openai', presetKey: null, lastVerifiedAt: null },
+  { id: 'p1', name: 'P1', baseUrl: 'https://a.example.com/v1', defaultModel: null, isDefault: true, createdAt: '', platform: 'openai', presetKey: null, maxConcurrency: null },
+  { id: 'p2', name: 'P2', baseUrl: 'https://b.example.com', defaultModel: null, isDefault: false, createdAt: '', platform: 'anthropic', presetKey: null, lastVerifiedAt: '2026-10-01T00:00:00Z', maxConcurrency: null },
+  { id: 'p3', name: 'P3', baseUrl: 'https://c.example.com', defaultModel: null, isDefault: false, createdAt: '', platform: 'openai', presetKey: null, lastVerifiedAt: null, maxConcurrency: null },
 ];
 const P1_MODELS = [
   // thinking 三字段为 v31 数据形状升级（Task 9）；断言语义不变

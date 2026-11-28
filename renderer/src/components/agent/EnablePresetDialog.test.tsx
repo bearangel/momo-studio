@@ -73,8 +73,8 @@ beforeEach(() => {
   };
   useProviderStore.setState({
     providers: [
-      { id: 'p1', name: '供应商1', baseUrl: 'https://a', defaultModel: null, isDefault: false, createdAt: '', platform: 'openai' as const, presetKey: null },
-      { id: 'p2', name: '供应商2', baseUrl: 'https://b', defaultModel: null, isDefault: false, createdAt: '', platform: 'anthropic' as const, presetKey: null },
+      { id: 'p1', name: '供应商1', baseUrl: 'https://a', defaultModel: null, isDefault: false, createdAt: '', platform: 'openai' as const, presetKey: null, maxConcurrency: null },
+      { id: 'p2', name: '供应商2', baseUrl: 'https://b', defaultModel: null, isDefault: false, createdAt: '', platform: 'anthropic' as const, presetKey: null, maxConcurrency: null },
     ],
     loading: false,
     loadProviders: vi.fn().mockResolvedValue(undefined),

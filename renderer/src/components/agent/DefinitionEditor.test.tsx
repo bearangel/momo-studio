@@ -71,7 +71,7 @@ beforeEach(() => {
 
   useProviderStore.setState({
     providers: [
-      { id: 'prov-1', name: 'P1', baseUrl: 'https://a', defaultModel: 'gpt-4o', isDefault: true, createdAt: '', platform: 'openai' as const, presetKey: null },
+      { id: 'prov-1', name: 'P1', baseUrl: 'https://a', defaultModel: 'gpt-4o', isDefault: true, createdAt: '', platform: 'openai' as const, presetKey: null, maxConcurrency: null },
     ],
     loading: false,
     loadProviders: vi.fn(),
