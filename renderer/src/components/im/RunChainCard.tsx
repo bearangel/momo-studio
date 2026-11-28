@@ -70,9 +70,10 @@ export function RunChainCard({
 }: RunChainCardProps) {
   const phase = deriveLanePhase(task, status);
   const phaseStyle = lanePhaseStyle(phase);
-  // 并发上限 spec §5.9：queuePosition 只在闸门排队时出现。位次只认数字：
-  // `in` 会把「键在、值是 undefined」（冷启动拉起窗口的真实形态）当成有位次；
-  // null 等非数字值也一律回落
+  // 并发上限 spec §5.9：queuePosition 只在闸门排队时出现。位次只认数字——防御性判定：
+  // lane-status 载荷没有位次时不带该键（补位启动已出队、冷启动拉起子 agent 的那几秒；
+  // 在途视图同口径，DPC-R18），`typeof === 'number'` 对「键不存在」与「键在、值不是数字」
+  // 一律回落成「排队」，不用 `in`（`in` 会把后者当成有位次）
   const queuePosition = status?.queuePosition;
   const latest = messages.length > 0 ? messages[messages.length - 1]! : null;
   return (

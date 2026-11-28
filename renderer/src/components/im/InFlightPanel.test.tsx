@@ -334,59 +334,60 @@ describe('InFlightPanel — 关闭态徽标刷新（P1-2）', () => {
 // 同款两态指示（tertiary 常态 / >STALL_WARN_MS warning 呼吸闪烁）；数据源
 // stream.store.lastEventAt（subStreamSessionId → messageId 反查）；「等待授权」
 // 行不叠加（已 warning 态）；子流无活动数据（消息未到/纯历史）不渲染。
+
+/** 子 agent 消息行（streamSessionId 与 makeChain 默认 s-sub-1 对齐）——D8 与排队链两组共用 */
+function makeSubMessage(overrides: Partial<ImMessage> = {}): ImMessage {
+  return {
+    id: 'm-sub-1',
+    sessionId: 'sess-1',
+    sender: '@sub:server',
+    body: '',
+    eventType: 'm.room.message',
+    streamSessionId: 's-sub-1',
+    parentStreamSessionId: 's-pm-1',
+    segmentOf: null,
+    segmentIndex: null,
+    status: 'streaming',
+    source: 'local',
+    workspaceId: null,
+    taskId: null,
+    contextJson: null,
+    createdAt: 0,
+    updatedAt: 0,
+    ...overrides,
+  };
+}
+
+/** 子流 StreamState（仅 lastEventAt 相关面，其余字段与真实聚合输出同形）——两组共用 */
+function makeSubStream(lastEventAt: number | undefined): StreamState {
+  return {
+    thinking: '',
+    text: '',
+    toolCalls: [],
+    todos: [],
+    dispatches: [],
+    status: 'streaming',
+    events: [],
+    segments: [],
+    messageId: 'm-sub-1',
+    startedAt: 0,
+    ...(lastEventAt !== undefined ? { lastEventAt } : {}),
+  };
+}
+
+/** 种入反查链：会话消息行 + streams 条目（缺省只种消息、无流）——两组共用 */
+function seedSubStream(lastEventAt?: number, withMessage = true): void {
+  useSessionStore.setState({
+    messagesBySession: new Map(
+      withMessage ? [['sess-1', [makeSubMessage()]]] : [],
+    ),
+  });
+  useStreamStore.setState({
+    streams: new Map(lastEventAt !== undefined ? [['m-sub-1', makeSubStream(lastEventAt)]] : []),
+  });
+}
+
 describe('InFlightPanel — 最后活动指示（D8）', () => {
-  /** 子 agent 消息行（streamSessionId 与 makeChain 默认 s-sub-1 对齐） */
-  function makeSubMessage(overrides: Partial<ImMessage> = {}): ImMessage {
-    return {
-      id: 'm-sub-1',
-      sessionId: 'sess-1',
-      sender: '@sub:server',
-      body: '',
-      eventType: 'm.room.message',
-      streamSessionId: 's-sub-1',
-      parentStreamSessionId: 's-pm-1',
-      segmentOf: null,
-      segmentIndex: null,
-      status: 'streaming',
-      source: 'local',
-      workspaceId: null,
-      taskId: null,
-      contextJson: null,
-      createdAt: 0,
-      updatedAt: 0,
-      ...overrides,
-    };
-  }
-
-  /** 子流 StreamState（仅 lastEventAt 相关面，其余字段与真实聚合输出同形） */
-  function makeSubStream(lastEventAt: number | undefined): StreamState {
-    return {
-      thinking: '',
-      text: '',
-      toolCalls: [],
-      todos: [],
-      dispatches: [],
-      status: 'streaming',
-      events: [],
-      segments: [],
-      messageId: 'm-sub-1',
-      startedAt: 0,
-      ...(lastEventAt !== undefined ? { lastEventAt } : {}),
-    };
-  }
-
-  /** 种入反查链：会话消息行 + streams 条目（缺省只种消息、无流） */
-  function seedSubStream(lastEventAt?: number, withMessage = true): void {
-    useSessionStore.setState({
-      messagesBySession: new Map(
-        withMessage ? [['sess-1', [makeSubMessage()]]] : [],
-      ),
-    });
-    useStreamStore.setState({
-      streams: new Map(lastEventAt !== undefined ? [['m-sub-1', makeSubStream(lastEventAt)]] : []),
-    });
-  }
-
   beforeEach(() => {
     useSessionStore.setState({ messagesBySession: new Map() });
     useStreamStore.setState({ streams: new Map() });
@@ -542,8 +543,8 @@ describe('InFlightPanel — 排队链（并发上限 spec §5.9）', () => {
   });
 
   it('queued 但位次缺失：只显示「排队」', async () => {
-    // 夹具显式带值为 undefined 的 queuePosition 键——在途视图拼载荷时键总在（真实形态），
-    // 锁「位次只认数字」：`in` 判断对这种夹具会误判成有位次
+    // 防御性夹具：键在、值为 undefined。在途视图自 DPC-R18 起没有位次时不带该键（真实
+    // 形态见下一条），这里保留显式 undefined 的形态锁「位次只认数字」：`in` 判断会误判成有位次
     listInFlightMock.mockResolvedValue([
       makeChain({ queued: true, queuePosition: undefined, subStreamSessionId: undefined }),
     ]);
@@ -556,43 +557,20 @@ describe('InFlightPanel — 排队链（并发上限 spec §5.9）', () => {
     expect(screen.getByRole('button', { name: '停止 码农 的任务' })).toBeInTheDocument();
   });
 
-  /** 照 D8 组 seedSubStream 的写法：给 s-sub-1 种消息行 + 带 lastEventAt 的流，
-   *  使该行 lastEventAt 反查链有数据（排队的流 id 挂在默认 subStreamSessionId 上） */
-  function seedStreamForQueuedRow(): void {
-    const message: ImMessage = {
-      id: 'm-sub-1',
-      sessionId: 'sess-1',
-      sender: '@sub:server',
-      body: '',
-      eventType: 'm.room.message',
-      streamSessionId: 's-sub-1',
-      parentStreamSessionId: 's-pm-1',
-      segmentOf: null,
-      segmentIndex: null,
-      status: 'streaming',
-      source: 'local',
-      workspaceId: null,
-      taskId: null,
-      contextJson: null,
-      createdAt: 0,
-      updatedAt: 0,
-    };
-    const stream: StreamState = {
-      thinking: '',
-      text: '',
-      toolCalls: [],
-      todos: [],
-      dispatches: [],
-      status: 'streaming',
-      events: [],
-      segments: [],
-      messageId: 'm-sub-1',
-      startedAt: 0,
-      lastEventAt: 1_000_000 - 4_000,
-    };
-    useSessionStore.setState({ messagesBySession: new Map([['sess-1', [message]]]) });
-    useStreamStore.setState({ streams: new Map([['m-sub-1', stream]]) });
-  }
+  it('queued 且载荷不带 queuePosition 键（在途视图位次未知时的真实形态）：只显示「排队」', async () => {
+    // 主进程 listInFlightViews 对排队链按「位次是数字才带键」展开（DPC-R18，与 lane-status
+    // 同口径）——补位启动已出队、冷启动拉起子 agent 的那几秒就是这种载荷
+    const chain = makeChain({ queued: true, subStreamSessionId: undefined });
+    expect('queuePosition' in chain).toBe(false);
+    listInFlightMock.mockResolvedValue([chain]);
+    render(<InFlightPanel sessionId="sess-1" />);
+    await openPanel();
+    expect(screen.getByText('排队')).toBeInTheDocument();
+    expect(screen.queryByText(/前面/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/下一个开始/)).not.toBeInTheDocument();
+    expect(screen.queryByText('第 2 轮')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '停止 码农 的任务' })).toBeInTheDocument();
+  });
 
   it('queued 优先于等待授权：显示位次，不出现授权/拒绝，也不显示活动时间', async () => {
     // 照 F3 用例（第 217 行起）的写法：sandbox mock + 给 s-sub-1 种入等待授权条目
@@ -612,9 +590,10 @@ describe('InFlightPanel — 排队链（并发上限 spec §5.9）', () => {
       sourceAgentName: 'coder',
       sessionTitle: '团队功能与分工介绍',
     });
-    // D4 锁的前置：给 s-sub-1 种上消息 + lastEventAt，使「活动 N 前」若被渲染必现身
-    // （排队链没有流本来算不出，这里特意把数据种满，防止该锁空转）
-    seedStreamForQueuedRow();
+    // D4 锁的前置：给 s-sub-1 种上消息 + lastEventAt（D8 组的种子帮助函数，与原先这里
+    // 内联的一份逐字相同），使「活动 N 前」若被渲染必现身（排队链没有流本来算不出，
+    // 这里特意把数据种满，防止该锁空转）
+    seedSubStream(1_000_000 - 4_000);
     // queued 行保留默认的 subStreamSessionId='s-sub-1'（等待条目就挂在它上面）
     listInFlightMock.mockResolvedValue([makeChain({ queued: true, queuePosition: 1 })]);
     render(<InFlightPanel sessionId="sess-1" />);

@@ -289,9 +289,9 @@ describe('RunChainCard 排队位次（并发上限 spec §5.9）', () => {
   });
 
   it('排队但没有位次：徽标仍是「排队」，同样不渲染计数区', () => {
-    // (a) live 相位 queued、位次未随帧带上。夹具显式带值为 undefined 的 queuePosition 键——
-    // 这是冷启动拉起子 agent 窗口里推送的真实形态（主进程拼载荷时键总在），锁「位次只认数字」：
-    // `in` 判断对这种夹具会误判成有位次（typeof === 'number' / !== undefined 都正确回落）
+    // (a) live 相位 queued、没有位次——lane-status 的真实形态是**不带 queuePosition 键**
+    //（主进程按位次是不是数字条件展开；在途视图同口径，DPC-R18）：冷启动拉起子 agent 的
+    // 那几秒。锁「键不存在」这一形态
     const noPositionStatus: LaneStatus = {
       sessionId: 'ses-collab',
       taskId: TASK_ID,
@@ -299,13 +299,22 @@ describe('RunChainCard 排队位次（并发上限 spec §5.9）', () => {
       fileChanges: 0,
       phase: 'queued',
       updatedAt: 1_700_000_000_000,
-      queuePosition: undefined,
     };
+    expect('queuePosition' in noPositionStatus).toBe(false);
     const first = renderCard({ status: noPositionStatus });
     expect(screen.getByTestId('lane-phase').textContent).toBe('排队');
     expect(screen.getByTestId('lane-phase').querySelector('svg')).toBeNull();
     expect(screen.queryByTestId('lane-counts')).toBeNull();
     first.unmount();
+
+    // (a') 防御性夹具：键在、值不是数字（undefined）——生产载荷不会这样拼，保留它是为了
+    // 锁「位次只认数字」：`in` 判断对这种夹具会误判成有位次
+    const undefinedKeyStatus: LaneStatus = { ...noPositionStatus, queuePosition: undefined };
+    const second = renderCard({ status: undefinedKeyStatus });
+    expect(screen.getByTestId('lane-phase').textContent).toBe('排队');
+    expect(screen.getByTestId('lane-phase').querySelector('svg')).toBeNull();
+    expect(screen.queryByTestId('lane-counts')).toBeNull();
+    second.unmount();
 
     // (b) 切会话/重启后的历史态：无 live，任务行 assigned → queued
     renderCard({ status: undefined, task: makeTask({ status: 'assigned' }) });

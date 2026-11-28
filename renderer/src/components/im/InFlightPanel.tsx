@@ -116,8 +116,9 @@ export function InFlightPanel({ sessionId }: { sessionId: string }) {
           {chains.length === 0 && <p className="py-2 text-center text-xs text-tertiary">当前没有运行中的子任务</p>}
           {chains.map((c) => {
             // 并发上限 spec §5.9：排队链优先于等待授权分支（排队链没有流，不可能在等授权）。
-            // 位次只认数字：`in` 会把「键在、值是 undefined」（冷启动拉起窗口的真实形态）
-            // 当成有位次；null 等非数字值也一律回落
+            // 位次只认数字——防御性判定：在途视图没有位次时不带 queuePosition 键（补位启动
+            // 已出队、冷启动拉起子 agent 的那几秒；与 lane-status 同口径，DPC-R18），
+            // `typeof === 'number'` 对「键不存在」与「键在、值不是数字」一律回落，不用 `in`
             const queued = c.queued === true;
             const waiting = c.subStreamSessionId != null ? waitingByStream.get(c.subStreamSessionId) : undefined;
             const ev = waiting?.event;
@@ -135,7 +136,7 @@ export function InFlightPanel({ sessionId }: { sessionId: string }) {
                 <span className="text-secondary">{c.subAgentName ?? c.taskId.slice(0, 8)}</span>
                 {queued ? (
                   // D3/D4：位次文案顶替「第 N 轮」与最后活动——排队链没有流，本无最后活动时间；
-                  // 位次未随帧带上（冷启动窗口）→ 回落只显示「排队」
+                  // 位次未知（冷启动窗口，载荷不带该键）→ 回落只显示「排队」
                   <span className="text-tertiary">
                     {typeof c.queuePosition === 'number' ? formatQueuePosition(c.queuePosition) : '排队'}
                   </span>

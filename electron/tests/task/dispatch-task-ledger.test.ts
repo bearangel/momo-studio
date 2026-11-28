@@ -405,9 +405,30 @@ describe('ledgerEnqueueDispatch / ledgerStartDispatch（供应商并发排队投
 
   it('零行为变化锁：不带标记的行 followup 复位，routing_json 逐字保留（复位补丁不含 routingJson 键）', () => {
     ledgerInsertDispatch(CHAIN);
-    updateTask(CHAIN.taskId, { routingJson: '{"hub":"x"}' });
+    // 夹具带空白：routing_json 一旦被重新序列化（「无条件加 routingJson 键」的回归），
+    // '{"hub": "x"}' 会变成 '{"hub":"x"}'——逐字比对拦得住；规范形式的 '{"hub":"x"}' 拦不住
+    updateTask(CHAIN.taskId, { routingJson: '{"hub": "x"}' });
     ledgerInsertDispatch(CHAIN); // followup 复位（不带标记 → 当且仅当带标记才写 routingJson）
     expect(getTask(CHAIN.taskId)!.status).toBe('in_progress');
-    expect(getTask(CHAIN.taskId)!.routingJson, '无标记行复位不触碰 routing_json').toBe('{"hub":"x"}');
+    expect(getTask(CHAIN.taskId)!.routingJson, '无标记行复位不触碰 routing_json').toBe('{"hub": "x"}');
+  });
+
+  // ── followup 复位去标记（裁定双保险之 (b)）的真分支。此前没有用例走到它——经账本
+  // 出口离队的排队行（取消 / 判死 / 启动对账）都先被 (a) 清过标记，删掉条件展开用例仍
+  // 全绿。真分支只被「不经账本出口的离队」走到：任务级取消 / 暂停（cancelTask 直接调
+  // markTaskCancelled）、分组归档级联这类直接写行的路径留下的带标记行。
+  it('followup 复位去标记（(b) 的真分支）：入队后不经任何出口直接 ledgerInsertDispatch → 标记被清掉、同对象的其它键保留', () => {
+    ledgerEnqueueDispatch({ ...CHAIN, queueProviderId: 'prov-1' });
+    // 标记之外再造一个同对象的其它键：锁「只去掉 dispatchQueue、不误伤别的键」
+    updateTask(CHAIN.taskId, {
+      routingJson: '{"hub":"x","dispatchQueue":{"providerId":"prov-1","enqueuedAt":1}}',
+    });
+    ledgerInsertDispatch({ ...CHAIN, body: '第二轮任务' }); // followup 复用——不经取消 / 判死 / 对账
+
+    const row = getTask(CHAIN.taskId)!;
+    expect(row.status).toBe('in_progress');
+    expect(row.title).toBe('第二轮任务');
+    expect(getActiveRun(CHAIN.taskId)?.status, 'followup 复位建新 run').toBe('running');
+    expect(row.routingJson, '排队标记随复位一并去掉，其余键原样保留').toBe('{"hub":"x"}');
   });
 });

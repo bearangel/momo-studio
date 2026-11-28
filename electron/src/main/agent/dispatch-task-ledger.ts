@@ -176,12 +176,18 @@ export function ledgerInsertDispatch(input: DispatchLedgerInput): void {
       authoritativeReset(input.taskId, {
         status: 'in_progress',
         startedAt: Date.now(),
-        // followup 复活兜底（2026-11-29 评审裁定双保险之 (b)）：上一轮若带排队
-        // 标记（闸门排队后链被取消再 followup 等形态），**当且仅当**带标记时在
-        // 复位补丁里一并去掉——不带标记时不加这个键，存量行的 routing_json
-        // 逐字不变（零行为变化锁 dispatch-task-ledger.test.ts）。残留标记会把
-        // 复活后的 in_progress 行污染成「排队行」：再撞配额时 executor 谓词
-        // 排除续跑行（后果 A），被打回时启动对账误标 failed（后果 B）。
+        // followup 复活兜底（2026-11-29 评审裁定双保险之 (b)）：行若带着排队标记到达
+        // followup，**当且仅当**带标记时在复位补丁里一并去掉——不带标记时不加这个键，
+        // 存量行的 routing_json 逐字不变（零行为变化锁 dispatch-task-ledger.test.ts）。
+        // 这是 (a)（取消 / 判死 / 启动对账三处显式清标记，见 stripDispatchQueueMarker）
+        // 的兜底：经账本出口离队的排队行——闸门排队后被 cancelChain / stopAll /
+        // abort 取消再 followup、判死、重启对账——到这里之前标记已被 (a) 清掉，走的是
+        // 下面的假分支；真分支只被「不经账本出口的离队」走到，例如任务级取消 / 暂停
+        //（cancelTask 直接调 markTaskCancelled、settleChainForTaskUserAction 不投影
+        // 排队行）、分组归档级联这类直接写行的路径留下的带标记行，或 (a) 将来新增出口
+        // 时的漏网（回归锁：dispatch-task-ledger.test.ts「followup 复位去标记（(b) 的
+        // 真分支）」）。残留标记会把复活后的 in_progress 行污染成「排队行」：再撞配额时
+        // executor 谓词排除续跑行（后果 A），被打回时启动对账误标 failed（后果 B）。
         ...(hasDispatchQueueMarker(existing.routingJson)
           ? { routingJson: withoutDispatchQueueMarker(existing.routingJson) }
           : {}),

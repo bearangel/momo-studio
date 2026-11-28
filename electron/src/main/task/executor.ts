@@ -5,7 +5,10 @@
 // 职责：
 //   - admitOnce：全局并发 gate（count(in_progress) < maxConcurrentTasks）
 //     → 按优先级/计划时间/创建时间取队首 assigned → 校验目标 → startTask
-//     → 向执行会话注入 kickoff 消息
+//     → 向执行会话注入 kickoff 消息；配额续跑的派发行在启动前按供应商并发上限
+//     让位（launch 返回 false、行保持 assigned，见 isBlockedForResume 的调用点）；
+//     循环末尾 dispatchGate.pumpAll() 让闸门队列里等待的派发补位
+//     （续跑落定后数据库口径的在跑数下降，闸门收不到事件，并发上限 spec §5.12）
 //   - notify：写触发入口（100ms 去抖合并）——task 域写通道成功后调用
 //   - start/stop：30s 兜底扫描定时器（丢失通知自愈；origin='dispatch' 的
 //     assigned 行让位不拾起——续派上下文归 PM followup，配额续跑标记行除外，
@@ -105,17 +108,21 @@ export class TaskExecutor {
       // 末位 ?? 3 与 settings/crud 读侧默认对齐（GlobalSettings 类型上该字段可选）
       const max = this.deps.getGlobalMax?.() ?? getGlobalSettings().maxConcurrentTasks ?? 3;
       let slots = max - countInProgress();
-      // 本轮已处理且未放行成功的候选：目标无效者已转 failed（自然出队），
-      // startTask 抛错者仍 assigned——必须显式排除，否则同一候选会在
-      // while 内被反复选中（持久性 DB 故障时热循环）
+      // 本轮已处理且未放行成功的候选，必须显式排除，否则同一候选会在 while 内被反复
+      // 选中（持久性 DB 故障时热循环）。launch 返回 false 的五种来源：
+      //   - 目标无效 → 已转 failed（自然出队）
+      //   - 配额续跑让位（供应商并发已满，并发上限 spec §5.12）→ 仍 assigned，留给下一轮
+      //   - 目标会话车道被占 → 已转 session_queued，等车道让路
+      //   - startTask 抛错 → 仍 assigned，留给兜底扫描重试
+      //   - kickoff 注入失败 → 已转 failed
       const skipped = new Set<string>();
       while (slots > 0) {
         const candidate = peekNextAssigned(slots, skipped);
         if (!candidate) break;
         const launched = await this.launch(candidate);
         if (!launched) {
-          skipped.add(candidate.id); // 本轮跳过，留给兜底扫描重试
-          continue; // 目标无效转 failed 不占槽 → 继续看下一候选
+          skipped.add(candidate.id); // 本轮跳过，留给兜底扫描 / 容量释放后的下一轮评估重试
+          continue; // 不占槽 → 继续看下一候选
         }
         slots = max - countInProgress(); // 以 DB 为准重查
       }
@@ -127,7 +134,7 @@ export class TaskExecutor {
     }
   }
 
-  /** 单候选放行：目标校验 → 车道 gate → startTask → kickoff。返回是否占槽 */
+  /** 单候选放行：目标校验 → 配额续跑让位 → 车道 gate → startTask → kickoff。返回是否占槽 */
   private async launch(task: TaskRow): Promise<boolean> {
     const invalid = validateTarget(task);
     if (invalid) {
