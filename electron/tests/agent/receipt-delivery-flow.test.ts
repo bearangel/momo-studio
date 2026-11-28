@@ -14,6 +14,8 @@
 //     落库失败叫起正文自包含（B2）；叫起撞车走回执注入通道（B1）
 //   · Task 13-D2a：尾注改写只动模板尾部（B19 N6）+ 空 title 裁决 JSON 清单句
 //     取 prompt（B19 N7）
+//   · Task 13-D2b：清单句 title 非空时优先取 title（B21）；修复环 1 补——
+//     纯空白的 title 不作清单句，回落 prompt 的第一个非空行（B21 补）
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 RouterService /
 // dispatchRegistry / cycle-lifecycle 全链；mock 只落在 runner 进程边界

@@ -3,13 +3,16 @@
 // 三个 roundtrip 集成夹具（autonomous-leader / cycle-closing / cycle-sync）曾
 // 各持一份逐字相同的纯函数助手——D8 收敛到本文件单一来源（差异只是命名的按
 // 共享名统一：dispatchedIds → dispatchedAckIds、subOf → subInstOf）。
+// 逐字相同但依赖模块级状态、未抽（留在原文件——读各自夹具的模块级事件数组
+// 与会话变量，抽到共享文件须参数化，超出逐字收敛的最小改动）：
+//   - settleUntil（三份，函数体逐字同——仅 autonomous-leader 版缺一行行内
+//     注释）/ dispatchContents（三份）/ systemRows（CC=CS 两份）/ anchorPayload
+//     （CC=CS 两份）
 // 形似而神不同、未收敛（留在原文件）：
 //   - cycle-closing 的 acceptFromWakeRound（已完成 + 待验收两类都验收、兜底轮
 //     内联数组——与本文件的「只验收已完成」变体不同）
 //   - autonomous-leader 的 taskIdToSub（无 chainIds 参数、按 dispatchContents
 //     反查、硬编码 sub1/sub2 两槽——与本文件 subInstOf 的签名与语义都不同）
-//   - settleUntil / dispatchContents / systemRows / anchorPayload（读各自文件
-//     的模块级事件数组与会话 id——参数化超出逐字收敛的最小改动，维持原位）
 //   - cycle-closing 的 ChatMsg / RoundScript（函数轮要从 assistant 消息读
 //     toolCalls——比本文件的公共三字段形状多一个可选字段）
 import type { StreamDelta } from '../../src/main/agent/llm-provider';

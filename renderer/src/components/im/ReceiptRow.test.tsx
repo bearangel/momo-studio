@@ -2,6 +2,8 @@
 //
 // 回执行组件契约（spec 2026-11-26-autonomous-leader-continuous-reply §7.3）：
 //   - 四态状态词渲染（icon/tone/状态词语义单源 = lib receiptRowModel——§7.3 定值表）
+//   - 四态图标逐格（L43：failed→circle-x / cancelled→circle-slash /
+//     needs_input→hourglass，circle-check 既有——锁 RECEIPT_VISUAL 的图标映射）
 //   - 容器定值：状态 tint 淡底 + 左侧 2px 同色相实色条 + 状态词同状态色 + 最右 PanelRightOpen
 //   - 摘要 = 任务行标题首行；耗时口径同 entryElapsedMs；无任务行时两段如实省略
 //   - 点击整行 → focusChain(taskId, cycleNo)（spy 沿用 SubAgentEntry 点击定位的验证面）

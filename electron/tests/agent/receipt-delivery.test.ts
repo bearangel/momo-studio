@@ -8,7 +8,8 @@
 //   ③ 叫起正文：清单式、只列首行、带仍在执行的链（§6.7——反目标「不双送」）
 //   ④ ReceiptDelivery 类级流程（假端口：记录 inject / wake 调用、可控的
 //      isCycleOpen / inFlightCount / isLeaderBusy）——同键去重、攒齐、例外
-//      直投、挂起、未确认重投、clear、AL-R16 三元组身份、B18 闭合后迟到登记
+//      直投、挂起、未确认重投、clear、AL-R16 三元组身份、B18 闭合后迟到
+//      登记、B20 迟到登记须该键仍在处理集内
 //
 // AL-R16（控制方裁定）：回执的身份是 (taskId, round, status) 三元组——同链同轮
 // 先 needs_input 后 cancelled 的两次落定都要投递；已读确认仍按 (taskId, round)

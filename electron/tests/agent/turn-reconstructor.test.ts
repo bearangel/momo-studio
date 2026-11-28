@@ -13,6 +13,11 @@
 //     字段（sender='owner' / eventType='m.room.message' / body=正文）
 //
 // 九场景矩阵 + seq 乱序（plan Task 1 Step 1 全清单）。
+//
+// Task 13-D2b 补锁（L41）：回执行去重键（receiptIdentity 三元组）的回归锁——
+// 同链同轮先 needs_input（被注入）后 cancelled（只落行）两行各呈现恰一次；
+// 修复环 1 补 needs_input 回执行落行（生产恒落行）：收集侧 / 读侧任一侧键
+// 退化（status 定格 completed）也各有红线。
 import { describe, it, expect, vi, beforeEach, afterEach, beforeAll, afterAll } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
