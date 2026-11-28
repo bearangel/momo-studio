@@ -45,6 +45,13 @@ export interface ReceiptItem {
    * 注入行缺 taskId 与 accept_task 指引即无法验收）。缺省回落 body。
    */
   fullBody?: string;
+  /**
+   * 清单行「正文首行」段该用的那一句（B6 / §6.7：由生成侧给出——needs_input
+   * 即裁决标题，内层正文首行是「【需裁决】任务链…」标题，直接取它会把任务号
+   * 与「裁决」各写两遍；其余状态为内层正文第一个非空行并修剪）。缺省回落
+   * firstNonEmptyLine(body)；修剪后仍为空由 itemLine 兜底。
+   */
+  listLine?: string;
   kind: ReceiptKind;
   /** 子链工具调用数（随注入下发，子进程 drain 据此追扣预算；恒带数值，缺省 0） */
   toolCallsUsed: number;
@@ -123,24 +130,45 @@ const AWAITING_WORD: Record<AwaitingItem['state'], string> = {
   waiting_user: '待你裁决',
 };
 
+/**
+ * 取第一个非空行并修剪首尾空白（B6：清单行「正文首行」段的取法——内层正文
+ * 以空行开头时旧取法（第一行）为空，冒号后悬空；生成侧（buildChainReceiptBody）
+ * 与回落侧（listLine 缺省）共用本函数，避免两份重复）。
+ */
+export function firstNonEmptyLine(text: string): string {
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    if (trimmed.length > 0) return trimmed;
+  }
+  return '';
+}
+
+/** 清单行正文段的空兜底（B6：§6.7 模板未规定空正文形态——修剪后仍为空时
+ * 显式告知「无正文」，胜过悬挂冒号；cancelled 不走本兜底，AL-R20 固定指示优先） */
+const EMPTY_LIST_BODY_PLACEHOLDER = '（无正文）';
+
 /** 叫起标题行（§6.7 模板逐字） */
 const WAKE_HEADING = '【子 agent 结果已返回】';
 /** 叫起结尾行（§6.7 模板逐字） */
 const WAKE_TAIL = '完整回执见上方回执行与运行面板。请继续处理。';
 
 /**
- * 单条回执的清单行：`- <taskId>（<状态词>）：<正文首行>`（只列首行，不重复正文）。
+ * 单条回执的清单行：`- <taskId>（<状态词>）：<正文首行>`（只列一行，不重复正文）。
  * AL-R20：cancelled（止损——用户停止/取消/暂停或系统重启，AL-R21）回执的正文
  * 首行是「…可用 dispatch_followup(t-x) 续作」形态（用户止损）——照抄进触发语
  * 会引导主 agent 去追问一条被停掉的链。该行改用固定指示（「不要重新派发」
  * 不再只活在回执行的尾注里），不取正文首行；系统重启同样不应重派，共用本行。
+ * B6：正文段优先用生成侧给定的 listLine（needs_input = 裁决标题，不再重复
+ * 内层标题）；缺省回落第一个非空行并修剪；修剪后仍为空用兜底句。
  */
 function itemLine(item: ReceiptItem): string {
-  const firstLine =
+  const tail =
     item.status === 'cancelled'
       ? '不要重新派发这条链，等用户指示后再处理。'
-      : (item.body.split('\n', 1)[0] ?? '');
-  return `- ${item.taskId}（${STATUS_WORD[item.status]}）：${firstLine}`;
+      : (item.listLine ?? firstNonEmptyLine(item.body));
+  const trimmed = tail.trim();
+  const bodyText = trimmed.length > 0 ? trimmed : EMPTY_LIST_BODY_PLACEHOLDER;
+  return `- ${item.taskId}（${STATUS_WORD[item.status]}）：${bodyText}`;
 }
 
 /** 叫起正文公共拼装：标题 → 条目行 → 仍在执行 → 待处理链 → 结尾（§6.7） */

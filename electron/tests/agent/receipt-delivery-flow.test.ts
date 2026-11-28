@@ -890,4 +890,48 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
     // 未被伪造确认标记 → 空闲边沿照常重投
     await expectWakeCount(1);
   });
+
+  it('B6：叫起清单行——needs_input 不重复裁决标题；首行空的 completed 取第一个非空行；failed 行不变', async () => {
+    // B6（13-D1b）：清单行是 `- <taskId>（<状态词>）：<正文首行>`，此前取
+    // item.body（内层正文）的首行——needs_input 的内层正文首行本身就是一行
+    // 标题（【需裁决】任务链 <taskId>（第 N 轮）：<标题>），清单行变成
+    // 「- X（待你裁决）：【需裁决】任务链 X（第 1 轮）：…」——任务号与「裁决」
+    // 各出现两次；内层正文以空行开头时首行为空，冒号后什么都没有。设计
+    // §6.7：清单是摘要（「触发语只列清单、不重复整段回执正文」）——修复在
+    // 生成正文的地方给出清单句（buildChainReceiptBody 返回 listLine），
+    // needs_input 直接用裁决标题、首行取第一个非空行并修剪。
+    // 格 1：needs_input——清单行冒号后直接是裁决标题
+    await dispatchIn(sess1, 't-adj');
+    await settleIn(sess1, 't-adj', 'needs_input');
+    await expectWakeCount(1);
+    expect(lastWake().body.split('\n')).toContain('- t-adj（待你裁决）：二选一');
+    expect(lastWake().body).not.toContain('【需裁决】任务链');
+    leaderRoundEnded(lastWake().streamSessionId); // 叫起回合真实收尾（下一格才能再叫起）
+    // 格 2：首行为空的 completed——取第一个非空行并修剪首尾空白
+    await dispatchIn(sess1, 't-blank');
+    await svc.routeEvent(
+      mkEvent(
+        TASK_REPLY_EVENT_TYPE,
+        { task_id: 't-blank', status: 'completed', body: '\n\n  做完了  ', tool_calls_used: 0, reply_to: 'inst-pm' },
+        sess1,
+        'agent-inst-sub',
+      ),
+      'owner', null, 'inst-pm',
+    );
+    await expectWakeCount(2);
+    expect(lastWake().body.split('\n')).toContain('- t-blank（已完成）：做完了');
+    leaderRoundEnded(lastWake().streamSessionId); // 叫起回合真实收尾
+    // 格 3（回归）：正常 completed 清单行形态不变（逐字）
+    await dispatchIn(sess1, 't-ok');
+    await settleIn(sess1, 't-ok');
+    await expectWakeCount(3);
+    expect(lastWake().body.split('\n')).toContain('- t-ok（已完成）：做完了');
+    leaderRoundEnded(lastWake().streamSessionId); // 叫起回合真实收尾
+    // 格 4（回归）：failed 清单行形态不变（逐字）；cancelled 的固定指示
+    //（AL-R20）由 receipt-delivery.test.ts 既有两例逐字锁
+    await dispatchIn(sess1, 't-f');
+    await settleIn(sess1, 't-f', 'failed');
+    await expectWakeCount(4);
+    expect(lastWake().body.split('\n')).toContain('- t-f（失败）：失败了');
+  });
 });

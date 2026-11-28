@@ -85,6 +85,7 @@ import {
   buildReminderBody,
   buildCycleTimeoutBody,
   receiptIdentity,
+  firstNonEmptyLine,
   type ReceiptItem,
   type AwaitingItem,
 } from './receipt-delivery';
@@ -2078,6 +2079,8 @@ export class RouterService {
     status: ReceiptStatus;
     body: string;
     inner: string;
+    /** B6：叫起清单行的正文段该用的那一句（裁决标题 / 第一个非空行） */
+    listLine: string;
   } {
     // 状态取法（§8 枚举）：止损判停（用户停止 / 任务取消暂停 / 系统重启）/ 链取消 → cancelled，否则随链 outcome
     const status: ReceiptStatus =
@@ -2117,15 +2120,21 @@ export class RouterService {
       `【dispatch 回执自动送达】任务链 ${chainIdText}（第 ${h.round} 轮）` +
       (status === 'needs_input' ? `待你裁决${countText}。\n` : `已${statusText}${countText}。\n`);
     // 正文内层：需裁决沿用裁决通知模板（标题/问题/候选方案/下达方式）；其余
-    // 沿用链回执原文（无 adjudication 结构的旧格式退化为原 body）
-    const inner =
-      status === 'needs_input'
-        ? buildAdjudicationNoticeBody(
-            chainIdText,
-            h.round,
-            parseAdjudicationBody(h.body) ?? { title: '需裁决', prompt: h.body ?? '' },
-          )
-        : (h.body ?? '');
+    // 沿用链回执原文（无 adjudication 结构的旧格式退化为原 body）。B6：清单行
+    // 的「正文首行」段（listLine）在此一并给出——needs_input 直接用裁决标题
+    //（内层首行是「【需裁决】任务链…」标题，再取它会把任务号与「裁决」各写
+    // 两遍）；其余取内层第一个非空行并修剪
+    let inner: string;
+    let listLine: string;
+    if (status === 'needs_input') {
+      const adjudication =
+        parseAdjudicationBody(h.body) ?? { title: '需裁决', prompt: h.body ?? '' };
+      inner = buildAdjudicationNoticeBody(chainIdText, h.round, adjudication);
+      listLine = adjudication.title;
+    } else {
+      inner = h.body ?? '';
+      listLine = firstNonEmptyLine(inner);
+    }
     // 尾部指引按状态细分（§6.3 / AL-R19）：完成 = 两段式验收指引（打回带
     // dispatch_followup 返工入口）；需裁决的模板自含下达方式；止损判停
     //（userStopped——AL-R21 起含系统触发的重启）= 固定「不得重派」尾注——
@@ -2143,6 +2152,7 @@ export class RouterService {
       status,
       body: `${title}--- 回执正文 ---\n${inner}\n--- 回执结束 ---\n${tail}`,
       inner,
+      listLine,
     };
   }
 
@@ -2227,6 +2237,9 @@ export class RouterService {
       // 不到回执行，注入行缺 taskId 与验收指引即无法验收）
       body: receipt.inner,
       fullBody: receipt.body,
+      // B6：清单行的正文段由生成侧给定（裁决标题 / 第一个非空行）——投递
+      // 队列不再自行取首行
+      listLine: receipt.listLine,
       kind,
       toolCallsUsed: h.toolCallsUsed ?? 0,
     });

@@ -134,6 +134,43 @@ it('AL-R20：例外叫起正文里 cancelled 回执的清单行同样用固定�
   expect(body).not.toContain('可用 dispatch_followup');
 });
 
+// B6（13-D1b）：清单行的正文段优先用生成侧给定的 listLine（needs_input = 裁决
+// 标题——内层正文首行是「【需裁决】任务链…」标题，直接取它会把任务号与
+// 「裁决」各写两遍）；缺省回落第一个非空行并修剪；修剪后仍为空用兜底句。
+
+it('B6：清单行用 listLine（needs_input 不重复裁决标题）；缺省回落第一个非空行并修剪', () => {
+  // needs_input：生成侧给定的清单句 = 裁决标题——内层正文首行是双重标题形态
+  const adj: ReceiptItem = {
+    ...mk('t-adj', 'exception'),
+    status: 'needs_input',
+    key: receiptIdentity('t-adj', 1, 'needs_input'),
+    body: '【需裁决】任务链 t-adj（第 1 轮）：二选一\n--- 裁决问题 ---\n请拍板',
+    listLine: '二选一',
+  };
+  const body = buildBatchWakeBody([adj], [], []);
+  // 逐字断言整行（清单行冒号后直接是裁决标题）
+  expect(body.split('\n')).toContain('- t-adj（待你裁决）：二选一');
+  expect(body).not.toContain('【需裁决】任务链');
+  // 缺省回落：首行是空行 → 取第一个非空行并修剪首尾空白
+  const fallback = mk('t-1', 'normal', '\n  \n  做完了  \n细节：改了三个文件');
+  expect(buildBatchWakeBody([fallback], [], []).split('\n')).toContain('- t-1（已完成）：做完了');
+});
+
+it('B6：正文修剪后为空 → 清单行用兜底句，冒号不再悬空', () => {
+  const empty = mk('t-e', 'normal', '\n  \n');
+  expect(buildBatchWakeBody([empty], [], []).split('\n')).toContain('- t-e（已完成）：（无正文）');
+});
+
+it('B6 回归：failed / cancelled 的清单行不随 listLine 消费改造而变', () => {
+  // failed：缺省回落取第一个非空行——既有形态「- t-2（失败）：失败了」逐字不变
+  const failed = mk('t-2', 'exception', '失败了\n原因：编译不过');
+  expect(buildBatchWakeBody([failed], [], []).split('\n')).toContain('- t-2（失败）：失败了');
+  // cancelled：固定指示优先（AL-R20 既有逐字锁的同款形态，此处随 B6 再钉一次）
+  expect(buildBatchWakeBody([mkCancelled('t-x')], [], []).split('\n')).toContain(
+    '- t-x（已中断）：不要重新派发这条链，等用户指示后再处理。',
+  );
+});
+
 // ══════════════════════════════════════════════════════════════════════════
 // ReceiptDelivery 类级流程（假端口）
 // ══════════════════════════════════════════════════════════════════════════
