@@ -19,6 +19,9 @@ import {
 import { lookupModelLimits, lookupReasoningCapability } from '../llm/model-catalog';
 // 本机回环域名（允许 http，如本地 Ollama）。与 provider-ipc.ts testConnection 的校验互为镜像
 import { isLoopbackHost } from '../util/url-guard';
+// 并发上限变更通知（migration 088 / 并发上限 spec §5.2）：闸门直接查库读 max_concurrency，
+// 不反向 import 本模块——依赖单向：provider-crud → 闸门，零环
+import { dispatchGate } from './dispatch-concurrency-gate';
 export interface ModelProviderRow {
   id: string;
   name: string;
@@ -243,6 +246,9 @@ export async function updateProvider(input: {
     await setSecret(providerApiKeyRef(input.id), input.apiKey);
   }
   if (input.isDefault) setDefaultProvider(input.id);
+  // 并发上限变更即时生效（并发上限 spec §5.2/§5.3）：通知闸门补位——只补位，不抢占。
+  // 经 dispatchGate 对象调用（非解构导入），保证测试 vi.spyOn(dispatchGate, ...) 可观察
+  dispatchGate.providerCapChanged(input.id);
   return getProvider(input.id)!;
 }
 

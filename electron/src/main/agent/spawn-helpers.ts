@@ -346,6 +346,26 @@ export function resolveVisionCapability(providerId: string, modelId: string): bo
 }
 
 /**
+ * 解析派发目标实例的供应商 id（并发上限 spec 2026-11-28 §5.3）：
+ * 与 RouterService.resolveTargetVision（router-service.ts）同一条 JOIN，取 d.model_provider_id。
+ * 成员行缺失 / 定义未配供应商 → null（闸门按「无法解析 → 不限、不计数」处理）。
+ * 闸门模块不得反向 import 本模块（闸门被 provider-crud 依赖，反向引用会结成
+ * 闸门→spawn-helpers→provider-crud→闸门 长环），故 dispatch-concurrency-gate 的
+ * isBlockedForResume 在闸门内持有同形 JOIN——两处互为镜像，改 JOIN 时两边同改。
+ */
+export function resolveDispatchProviderId(instanceId: string): string | null {
+  const row = getDb()
+    .prepare(
+      `SELECT d.model_provider_id AS providerId
+       FROM workspace_agent_members m
+       JOIN agent_definitions d ON m.agent_definition_id = d.id
+       WHERE m.instance_id = ?`,
+    )
+    .get(instanceId) as { providerId: string | null } | undefined;
+  return row?.providerId ?? null;
+}
+
+/**
  * 构建完整的 AgentRuntimeOpts，供 spawnAgent 使用。
  *
  * v1.3 改造：
