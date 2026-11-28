@@ -32,7 +32,7 @@ import {
   isQuotaLimitError,
   resetQuotaRetryCount,
 } from '../task/quota-resume';
-import { withDispatchQueueMarker } from '../task/dispatch-queue-marker';
+import { hasDispatchQueueMarker, withDispatchQueueMarker, withoutDispatchQueueMarker } from '../task/dispatch-queue-marker';
 import { getActiveRun, updateRun } from '../storage/tasks/runs-repo';
 import { countPendingNonAcceptance } from '../storage/tasks/human-requests-repo';
 import { pushSessionMessage } from './stream-relay';
@@ -121,6 +121,31 @@ function followupResetBasePatch(title: string, assigneeAgentId: string): Partial
 }
 
 /**
+ * 显式清除排队标记（2026-11-29 评审裁定双保险之 (a)——标记只有入口没有出口的
+ * 出口补全）：行存在、origin='dispatch' 且 routing_json 带 dispatchQueue 键时经
+ * updateTask 原样透传去标记（不带 status 的既有写路，与 quota-resume
+ * .resetQuotaRetryCount 同一条，不触碰写路径回归锁）。
+ * 消费方=排队行离队的三个非启动出口（启动出口由 startRunFromQueue 自清）：
+ *   - 启动对账排队段（重启时仍在排队 → failed，标记不清会在后续复活链残留）
+ *   - ledgerFailDispatch / ledgerCancelDispatch（判死 / 取消落终态）
+ * 幂等 no-op：无标记行（含全部存量行）零写入；try/catch 只 warn——兜底清理
+ * 不得影响调用方的主投影（模块韧性纪律）。
+ */
+function stripDispatchQueueMarker(taskId: string): void {
+  try {
+    const row = getTask(taskId);
+    if (!row || row.origin !== 'dispatch') return;
+    if (!hasDispatchQueueMarker(row.routingJson)) return;
+    updateTask(taskId, { routingJson: withoutDispatchQueueMarker(row.routingJson) });
+  } catch (err) {
+    logger.warn('dispatch 账本排队标记清除失败（不影响主投影）', {
+      taskId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+/**
  * register 投影：直插 in_progress + run #1 记账 + auto_accept=1（spec §6.9
  * dispatch 簿记行强制自动验收——082 迁移对存量行的口径，spawn 侧同语义）。
  * 绕开 draft→assigned 放行面（executor 只认 assigned/session_queued，天然隔离）。
@@ -151,6 +176,15 @@ export function ledgerInsertDispatch(input: DispatchLedgerInput): void {
       authoritativeReset(input.taskId, {
         status: 'in_progress',
         startedAt: Date.now(),
+        // followup 复活兜底（2026-11-29 评审裁定双保险之 (b)）：上一轮若带排队
+        // 标记（闸门排队后链被取消再 followup 等形态），**当且仅当**带标记时在
+        // 复位补丁里一并去掉——不带标记时不加这个键，存量行的 routing_json
+        // 逐字不变（零行为变化锁 dispatch-task-ledger.test.ts）。残留标记会把
+        // 复活后的 in_progress 行污染成「排队行」：再撞配额时 executor 谓词
+        // 排除续跑行（后果 A），被打回时启动对账误标 failed（后果 B）。
+        ...(hasDispatchQueueMarker(existing.routingJson)
+          ? { routingJson: withoutDispatchQueueMarker(existing.routingJson) }
+          : {}),
         ...followupResetBasePatch(title, input.subAssignmentId),
       });
       startRun(input.taskId, { trigger: 'initial', executionSessionId: input.sessionId });
@@ -441,6 +475,9 @@ export function ledgerCancelDispatch(taskId: string): void {
     // v2 收敛（§9.3 行10）：markTaskCancelled——有活动 run → cancelActiveRun
     //（run cancelled + 未决请求 superseded），排队行（无 run）直接投影 cancelled
     markTaskCancelled(taskId, '编排链取消');
+    // 出口清除（评审裁定 (a)）：取消是排队行的常规离队出口，标记一并清掉
+    //（无标记行幂等 no-op）
+    stripDispatchQueueMarker(taskId);
   } catch (err) {
     logger.warn('dispatch 账本 cancel 投影失败（不影响运行链）', {
       taskId,
@@ -487,6 +524,9 @@ export function ledgerFailDispatch(taskId: string, reason: string): void {
     resetQuotaRetryCount(taskId);
     // v2 收敛（§9.3 行5）：markTaskFailed——有活动 run → failRun，排队行投影 failed
     markTaskFailed(taskId, reason.slice(0, 200));
+    // 出口清除（评审裁定 (a)）：判死是排队行的离队出口之一，标记一并清掉
+    //（无标记行幂等 no-op）
+    stripDispatchQueueMarker(taskId);
   } catch (err) {
     logger.warn('dispatch 账本判死投影失败（不影响运行链）', {
       taskId,
@@ -544,6 +584,9 @@ export function reconcileDispatchTasksAtBoot(): void {
         const t = getTask(r.id);
         if (!t || t.origin !== 'dispatch') continue;
         markTaskFailed(r.id, '应用重启时任务仍在供应商并发队列中，未开始执行（可续派）');
+        // 出口清除（评审裁定 (a)）：排队行落终态时显式去标记——不清则标记残留，
+        // 队长 followup 复活后污染复活链（后果 A/B，见 stripDispatchQueueMarker 注）
+        stripDispatchQueueMarker(r.id);
         insertBootInterruptMilestone(
           t,
           `【任务链中断】应用重启时任务仍在排队，未执行（可续派，taskId=${t.id}）——请队长 followup 续派`,

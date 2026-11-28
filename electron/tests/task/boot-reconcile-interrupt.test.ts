@@ -7,7 +7,7 @@
 //   waiting_human / paused → 用户权威态原样保留（答复/恢复照常走 followup）
 // 样板照抄 dispatch-task-ledger.test.ts（AP_USER_DATA_DIR 临时库 + seedMembers，
 // 经 ledgerInsertDispatch 造真实 dispatch 簿记行——不走手写 INSERT 旁路）。
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -21,6 +21,7 @@ import {
   ledgerEnqueueDispatch,
 } from '../../src/main/agent/dispatch-task-ledger';
 import { rejectTask, markSessionQueued } from '../../src/main/task/lifecycle-runs';
+import { taskExecutor } from '../../src/main/task/executor';
 
 const tmpRoot = path.join(
   os.tmpdir(),
@@ -100,15 +101,18 @@ describe('boot 对账新语义（spec §4.4 三分法）', () => {
       .get(CHAIN.taskId) as { status: string; outcome: string | null; reject_reason: string | null };
     expect(run.status).toBe('failed');
     expect(run.outcome).toBe('interrupted');
-    expect(run.reject_reason).toContain('应用重启');
-    // 里程碑：system 消息落队长会话（sourceSessionId），正文含中断语义 + taskId
+    expect(run.reject_reason, 'reject_reason 逐字（调度线性化 §4.4 文案）').toBe(
+      '应用重启，编排链中断（可续派）',
+    );
+    // 里程碑：system 消息落队长会话（sourceSessionId），正文逐字 + taskId
     const msg = getDb()
       .prepare(`SELECT session_id, sender, body FROM messages WHERE task_id = ? AND sender = 'system'`)
       .get(CHAIN.taskId) as { session_id: string; sender: string; body: string } | undefined;
     expect(msg, '中断里程碑消息应落库').toBeDefined();
     expect(msg!.session_id).toBe('sess-d4');
-    expect(msg!.body).toContain('中断');
-    expect(msg!.body).toContain(CHAIN.taskId);
+    expect(msg!.body).toBe(
+      `【任务链中断】应用重启中断（可续派，taskId=${CHAIN.taskId}）——请队长 followup 续派`,
+    );
   });
 
   it('waiting_human dispatch 行：完全不动（无 run 改写、无消息、未决请求保留）', () => {
@@ -157,17 +161,22 @@ describe('boot 对账：闸门排队行（dispatchQueue 标记）', () => {
 
     reconcileDispatchTasksAtBoot();
 
-    // 排队行：标 failed + 队长会话里程碑
+    // 排队行：标 failed（errorMessage 逐字）+ 清排队标记 + 队长会话里程碑（正文逐字）
     const queued = getTask(CHAIN.taskId)!;
     expect(queued.status, '重启时仍在排队的行标 failed（可续派）').toBe('failed');
-    expect(queued.errorMessage).toContain('供应商并发队列');
+    expect(queued.errorMessage).toBe('应用重启时任务仍在供应商并发队列中，未开始执行（可续派）');
+    expect(
+      JSON.parse(queued.routingJson ?? '{}') as Record<string, unknown>,
+      '对账出口显式清除排队标记——残留会污染后续复活链（后果 A/B）',
+    ).not.toHaveProperty('dispatchQueue');
     const msg = getDb()
       .prepare(`SELECT session_id, sender, body FROM messages WHERE task_id = ? AND sender = 'system'`)
       .get(CHAIN.taskId) as { session_id: string; sender: string; body: string } | undefined;
     expect(msg, '排队中断里程碑应落库').toBeDefined();
     expect(msg!.session_id).toBe('sess-d4');
-    expect(msg!.body).toContain('仍在排队');
-    expect(msg!.body).toContain(CHAIN.taskId);
+    expect(msg!.body).toBe(
+      `【任务链中断】应用重启时任务仍在排队，未执行（可续派，taskId=${CHAIN.taskId}）——请队长 followup 续派`,
+    );
 
     // 对照行：无标记的 assigned 派发行不被对账波及（等队长 followup）
     expect(getTask('boot-reject-001')!.status).toBe('assigned');
@@ -182,6 +191,78 @@ describe('boot 对账：闸门排队行（dispatchQueue 标记）', () => {
     reconcileDispatchTasksAtBoot();
 
     expect(getTask(CHAIN.taskId)!.status).toBe('failed');
-    expect(getTask(CHAIN.taskId)!.errorMessage).toContain('供应商并发队列');
+    expect(getTask(CHAIN.taskId)!.errorMessage).toBe(
+      '应用重启时任务仍在供应商并发队列中，未开始执行（可续派）',
+    );
+  });
+
+  // ── 出口清除的复活链回归锁（2026-11-29 评审 Important：标记只有入口没有出口）──
+  // 缺陷条件还原：入队 → 重启对账（行 failed，标记必须在此清掉）→ 队长 followup
+  // 复活（直接启动）→ 后续离队。若对账/复活不清标记，陈旧标记随行复活：
+  //   后果 A：复活行撞配额 → 配额续跑排队（assigned + quotaRetryCount + 旧
+  //           dispatchQueue 残留）→ executor 新谓词排除 → 「将于 HH:MM 自动续跑」
+  //           通知永不兑现；
+  //   后果 B：复活行被打回 → assigned + 陈旧标记 → 下次启动被对账误标 failed
+  //           （「应用重启时任务仍在排队」——它从没进过闸门队列）。
+  it('出口清除（后果 A）：对账清标记后复活→撞配额→续跑行只带 quotaRetryCount，executor 可拾起', async () => {
+    ledgerEnqueueDispatch({ ...CHAIN, queueProviderId: 'prov-1' });
+    reconcileDispatchTasksAtBoot();
+    expect(getTask(CHAIN.taskId)!.status).toBe('failed');
+
+    // 队长 followup 续派：followup 权威复位（直接启动）→ in_progress + run#1
+    ledgerInsertDispatch(CHAIN);
+    expect(getTask(CHAIN.taskId)!.status).toBe('in_progress');
+
+    // 撞配额（真实 handleQuotaFailureSettle）：HTTP 429 + 配额措辞 + 未来重置时刻
+    const resetAt = new Date(Date.now() + 3_600_000);
+    const p = (n: number): string => String(n).padStart(2, '0');
+    const resetText =
+      `${resetAt.getFullYear()}-${p(resetAt.getMonth() + 1)}-${p(resetAt.getDate())} ` +
+      `${p(resetAt.getHours())}:${p(resetAt.getMinutes())}:${p(resetAt.getSeconds())}`;
+    ledgerSettleDispatch(
+      CHAIN.taskId,
+      'failed',
+      `HTTP 429 已达到使用上限。您的限额将在 ${resetText} 重置。`,
+    );
+
+    const row = getTask(CHAIN.taskId)!;
+    expect(row.status, '配额续跑排队：assigned + scheduled_at').toBe('assigned');
+    const env = JSON.parse(row.routingJson!) as Record<string, unknown>;
+    expect(env.quotaRetryCount, '配额计数标记在').toBe(1);
+    expect(
+      env.dispatchQueue,
+      '旧排队标记已清——残留会让 executor 谓词排除本行，续跑通知永不兑现（后果 A）',
+    ).toBeUndefined();
+    expect(row.scheduledAt).not.toBeNull();
+
+    // 到点（scheduled_at 推回过去）→ executor 拾起走配额续跑放行链
+    getDb().prepare('UPDATE tasks SET scheduled_at = ? WHERE id = ?').run(Date.now() - 1, CHAIN.taskId);
+    const kickoff = vi.fn().mockResolvedValue(undefined);
+    taskExecutor.init({ sendKickoff: kickoff, getGlobalMax: () => 3 });
+    await taskExecutor.admitOnce();
+
+    expect(getTask(CHAIN.taskId)!.status, '配额续跑行被 executor 拾起').toBe('in_progress');
+    expect(kickoff).toHaveBeenCalledTimes(1);
+    expect(kickoff.mock.calls[0]![0].taskId).toBe(CHAIN.taskId);
+  });
+
+  it('出口清除（后果 B）：对账清标记后复活→打回→ assigned 无标记，再次对账不误标 failed', async () => {
+    ledgerEnqueueDispatch({ ...CHAIN, queueProviderId: 'prov-1' });
+    reconcileDispatchTasksAtBoot();
+    ledgerInsertDispatch(CHAIN); // followup 复活（直接启动）
+    ledgerSettleDispatch(CHAIN.taskId, 'completed'); // → submitted（停队长验收）
+    await rejectTask(CHAIN.taskId, '打回返工'); // → assigned（reject_task 打回形态）
+
+    const row = getTask(CHAIN.taskId)!;
+    expect(row.status).toBe('assigned');
+    expect(
+      JSON.parse(row.routingJson ?? '{}') as Record<string, unknown>,
+      '打回行无陈旧排队标记',
+    ).not.toHaveProperty('dispatchQueue');
+
+    // 再次启动对账：无标记的 assigned 派发行不被误判「重启时仍在排队」
+    reconcileDispatchTasksAtBoot();
+    expect(getTask(CHAIN.taskId)!.status).toBe('assigned');
+    expect(getTask(CHAIN.taskId)!.errorMessage).toBeNull();
   });
 });

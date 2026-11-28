@@ -374,4 +374,40 @@ describe('ledgerEnqueueDispatch / ledgerStartDispatch（供应商并发排队投
     ).not.toThrow();
     expect(getTask(CHAIN.taskId)).toBeNull();
   });
+
+  // ── 出口清除（2026-11-29 评审裁定双保险之 (a)）：排队行从闸门队列离队的每个
+  // 出口都要显式清标记——否则陈旧标记随行进终态/复活链，污染对账识别与 executor
+  // 谓词（后果 A/B，回归锁详版见 boot-reconcile-interrupt.test.ts）。
+  it('出口清除（取消）：入队行被取消 → cancelled 且无 dispatchQueue 标记', () => {
+    ledgerEnqueueDispatch({ ...CHAIN, queueProviderId: 'prov-1' });
+    ledgerCancelDispatch(CHAIN.taskId);
+    const row = getTask(CHAIN.taskId)!;
+    expect(row.status).toBe('cancelled');
+    expect(
+      JSON.parse(row.routingJson ?? '{}') as Record<string, unknown>,
+      '取消出口清除排队标记',
+    ).not.toHaveProperty('dispatchQueue');
+    // 入队新链的原文只有标记一个键——清完应恰好是空对象
+    expect(row.routingJson).toBe('{}');
+  });
+
+  it('出口清除（判死）：入队行被判死 → failed 且无 dispatchQueue 标记', () => {
+    ledgerEnqueueDispatch({ ...CHAIN, queueProviderId: 'prov-1' });
+    ledgerFailDispatch(CHAIN.taskId, '心跳超时判死');
+    const row = getTask(CHAIN.taskId)!;
+    expect(row.status).toBe('failed');
+    expect(row.errorMessage).toBe('心跳超时判死');
+    expect(
+      JSON.parse(row.routingJson ?? '{}') as Record<string, unknown>,
+      '判死出口清除排队标记',
+    ).not.toHaveProperty('dispatchQueue');
+  });
+
+  it('零行为变化锁：不带标记的行 followup 复位，routing_json 逐字保留（复位补丁不含 routingJson 键）', () => {
+    ledgerInsertDispatch(CHAIN);
+    updateTask(CHAIN.taskId, { routingJson: '{"hub":"x"}' });
+    ledgerInsertDispatch(CHAIN); // followup 复位（不带标记 → 当且仅当带标记才写 routingJson）
+    expect(getTask(CHAIN.taskId)!.status).toBe('in_progress');
+    expect(getTask(CHAIN.taskId)!.routingJson, '无标记行复位不触碰 routing_json').toBe('{"hub":"x"}');
+  });
 });

@@ -51,6 +51,16 @@ export function withDispatchQueueMarker(
 }
 
 /**
+ * 行上是否带排队标记（按解析结果判断——是 JSON 对象且**有自己的 dispatchQueue 键**；
+ * 不做字符串包含，值里的字面出现不算）。脏数据（null / undefined / 非法 JSON /
+ * 数组 / 标量）→ false，不抛。
+ * 消费方：账本的出口清除（对账 / 判死 / 取消）与 followup 复活兜底。
+ */
+export function hasDispatchQueueMarker(raw: string | null | undefined): boolean {
+  return Object.prototype.hasOwnProperty.call(readObject(raw), DISPATCH_QUEUE_MARKER);
+}
+
+/**
  * 去掉排队标记（保留其余键）。原文为空（null / undefined）→ 返回 null（本来就是
  * 空，不产生 "{}" 写放大）；否则返回 JSON 字符串。原文不是 JSON 对象（非法 JSON /
  * 数组 / 标量）→ 原样返回，不抛、不毁写。

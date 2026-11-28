@@ -1055,6 +1055,7 @@ export function interruptRunForRestart(taskId: string, reason: string): void {
  * 转换（spec §3.4 修正案，旧直写路径的语义在服务内保留）。只供既有权威路径
  * 消费（调用点注释须注明权威来源）：
  *   - dispatch 账本 followup 复位（registry 复用链 id → in_progress + 新 run）
+ *   - dispatch 账本入队复位（供应商并发闸门排队投影 → assigned、不建 run）
  *   - hub 远端介入桥的账本权威覆写（remote-intervene-bridge，T15 白名单豁免）
  *   - 其余生命周期转换一律走具名服务函数，不得借用本原语
  * （dispatch 启动对账曾是消费方——2026-11-22 调度线性化 §4.4 改中断续派后移除）

@@ -12,6 +12,7 @@ import {
   DISPATCH_QUEUE_MARKER,
   withDispatchQueueMarker,
   withoutDispatchQueueMarker,
+  hasDispatchQueueMarker,
 } from '../../src/main/task/dispatch-queue-marker';
 
 function parse(raw: string): Record<string, unknown> {
@@ -92,5 +93,32 @@ describe('withoutDispatchQueueMarker（去标记）', () => {
     const out = withoutDispatchQueueMarker('{"quotaRetryCount":1}');
     expect(out).not.toBeNull();
     expect(parse(out!)).toEqual({ quotaRetryCount: 1 });
+  });
+});
+
+describe('hasDispatchQueueMarker（出口清除 / followup 兜底的判定，按解析结果判断）', () => {
+  it('带标记 → true；标记与其他键并存 → true', () => {
+    expect(hasDispatchQueueMarker('{"dispatchQueue":{"providerId":"p","enqueuedAt":1}}')).toBe(true);
+    expect(
+      hasDispatchQueueMarker('{"hub":"x","dispatchQueue":{"providerId":null,"enqueuedAt":2}}'),
+    ).toBe(true);
+  });
+
+  it('不带标记 → false（普通信封 / 空对象 / 只有其他键）', () => {
+    expect(hasDispatchQueueMarker('{"hub":"x"}')).toBe(false);
+    expect(hasDispatchQueueMarker('{"quotaRetryCount":1}')).toBe(false);
+    expect(hasDispatchQueueMarker('{}')).toBe(false);
+  });
+
+  it('脏数据：非法 JSON / 数组 / null / undefined → false，不抛', () => {
+    expect(hasDispatchQueueMarker('not-json{')).toBe(false);
+    expect(hasDispatchQueueMarker('[1,2]')).toBe(false);
+    expect(hasDispatchQueueMarker(null)).toBe(false);
+    expect(hasDispatchQueueMarker(undefined)).toBe(false);
+    expect(() => hasDispatchQueueMarker('not-json{')).not.toThrow();
+  });
+
+  it('值里出现 dispatchQueue 字样但不是键 → false（不用字符串包含——避免误判触发出口清除/兜底）', () => {
+    expect(hasDispatchQueueMarker('{"note":"dispatchQueue"}')).toBe(false);
   });
 });
