@@ -661,11 +661,7 @@ export class RouterService {
       }
       // c. 本 agent 在途派发未登记 → 等登记（或占道释放）后重判
       if (hasLaneClaim(input.sessionId, input.assignmentId)) {
-        if (trip === 3) {
-          await this.dispatchChatTask(runner, input, expandedContext, { skipLaneClaim: true });
-          return;
-        }
-        await whenLaneRegistered(input.sessionId, input.assignmentId);
+        if (await this.waitLaneRegisteredOrDispatchDirect(trip, runner, input, expandedContext)) return;
         continue;
       }
       // d. 占道派发
@@ -675,17 +671,35 @@ export class RouterService {
       } catch (err) {
         if (err instanceof LaneBusyError) {
           // 读状态与占道之间被本 agent 的另一条输入抢先 → 等登记重试；
-          // 第 3 趟回落直接派发（消息不丢）。其它错误原样抛出
-          if (trip === 3) {
-            await this.dispatchChatTask(runner, input, expandedContext, { skipLaneClaim: true });
-            return;
-          }
-          await whenLaneRegistered(input.sessionId, input.assignmentId);
+          // 其它错误原样抛出（等登记 / 第 3 趟回落与 c 步共用同一写法——D9）
+          if (await this.waitLaneRegisteredOrDispatchDirect(trip, runner, input, expandedContext)) return;
           continue;
         }
         throw err;
       }
     }
+  }
+
+  /**
+   * 占道循环的「等登记或第 3 趟回落」（D9 收敛——c 步与 d 步 LaneBusyError
+   * 分支曾各持一份逐字相同的五语句块）：第 3 趟仍占不到道 → 回落直接派发
+   * （skipLaneClaim，消息不丢）并返回 true（调用方随即 return）；否则等登记
+   * 唤醒返回 false（调用方 continue 进下一趟）。等待总有生产者：占道持有方
+   * 就是 dispatchChatTask 的 try/catch，executeTask 必然落定（运行时启动有
+   * 30 秒就绪超时），无需超时兜底（占道循环 docstring 同口径）。
+   */
+  private async waitLaneRegisteredOrDispatchDirect(
+    trip: number,
+    runner: AgentRunner,
+    input: RouteUserChatInput,
+    expandedContext: ExpandedContext | undefined,
+  ): Promise<boolean> {
+    if (trip === 3) {
+      await this.dispatchChatTask(runner, input, expandedContext, { skipLaneClaim: true });
+      return true;
+    }
+    await whenLaneRegistered(input.sessionId, input.assignmentId);
+    return false;
   }
 
   /**
@@ -2492,12 +2506,17 @@ export class RouterService {
     undecided: UndecidedChain[],
   ): void {
     for (const c of undecided) {
-      // in_flight 态已被前置挡住（a 步）——flatMap 收窄仅满足类型表达
+      // in_flight 态不可达兜底（D4 统一）：a 步已挡住（count 在途 = 0 才到
+      // 这里——在途计数排除 needs_input，故 needs_input 链以 waiting_leader
+      // 到场），handoffState 的映射仅满足类型完备。文案与结构化标记统一按
+      // handoffState 取材：原二、三分支判 c.state，若 in_flight 真到达会与
+      // 首分支的兜底口径分叉（标记写 waiting_leader、文案却落「等用户答复」
+      // 行）——统一后兜底映射同源
       const handoffState: HandoffState = c.state === 'in_flight' ? 'waiting_leader' : c.state;
       const line =
         handoffState === 'submitted'
           ? '【待验收】子 agent 已提交交付，主 agent 结束时未验收。你可以让主 agent 验收（accept_task），或在运行面板查看。'
-          : c.state === 'waiting_leader'
+          : handoffState === 'waiting_leader'
             ? '【需裁决】子 agent 在等一个裁决，主 agent 结束时未处理，该链已随周期结束中止。你可以告诉主 agent 如何决定，或重新派发。'
             : '【需裁决】子 agent 在等用户答复，主 agent 结束时没有登记问题包，该链已随周期结束中止。你可以告诉主 agent 如何处理，或重新派发。';
       try {
