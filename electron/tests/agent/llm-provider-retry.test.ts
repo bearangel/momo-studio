@@ -5,7 +5,7 @@
 // 重试抖动（spec 2026-11-28 §5.10）：退避落在 [base/2, base]，随机源可注入
 // （__setRetryJitterForTest）——恒等 1 即得未抖动的固定延迟（既有用例靠它保持精确时长）。
 
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import { createLLMProvider, __setRetryJitterForTest } from '../../src/main/agent/llm-provider';
 
 const mockFetch = vi.fn();
@@ -19,11 +19,16 @@ function errorResponse(status: number): Response {
   return { ok: false, status, text: async () => `HTTP ${status}` } as unknown as Response;
 }
 
+/** 文件级 stdout 截获：实现的重试日志不漏到测试输出（beforeEach 装配 / afterEach 还原） */
+let stdoutSpy: MockInstance<typeof process.stdout.write>;
+
 beforeEach(() => {
   mockFetch.mockReset();
+  stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
 });
 
 afterEach(() => {
+  stdoutSpy.mockRestore(); // 与 beforeEach 的装配配对还原
   __setRetryJitterForTest(Math.random); // 恢复默认随机源，不串到别的用例
   vi.useRealTimers();
 });
@@ -170,15 +175,16 @@ describe('llm-provider 重试抖动', () => {
     await vi.advanceTimersByTimeAsync(499);
     expect(mockFetch).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
-    await p;
     expect(mockFetch).toHaveBeenCalledTimes(2);
+    await p;
   });
 
   it('固定种子下每档延迟落在 [base/2, base]', async () => {
     vi.useFakeTimers();
-    // 同种子镜像两个生成器：一个注入实现（它每次重试各取一次数），一个留在
-    // 测试侧按相同顺序取数算期望——两边序列一致又不互抢随机数
-    __setRetryJitterForTest(mulberry32(20261128));
+    // 同种子镜像两个生成器：一个注入实现（包 vi.fn 锁「每次重试各取一次」），
+    // 一个留在测试侧按相同顺序取数算期望——两边序列一致又不互抢随机数
+    const randSpy = vi.fn(mulberry32(20261128));
+    __setRetryJitterForTest(randSpy);
     const expectedRand = mulberry32(20261128);
     mockFetch.mockResolvedValue(errorResponse(500));
 
@@ -191,7 +197,13 @@ describe('llm-provider 重试抖动', () => {
     for (let i = 0; i < JITTER_BASES.length; i++) {
       const r = expectedRand();
       const expected = Math.floor(JITTER_BASES[i]! / 2 + r * JITTER_BASES[i]! / 2);
+      // 区间断言：标题承诺的 [base/2, base]
+      expect(expected).toBeGreaterThanOrEqual(JITTER_BASES[i]! / 2);
+      expect(expected).toBeLessThanOrEqual(JITTER_BASES[i]!);
       await vi.advanceTimersByTimeAsync(expected - 1);
+      // 此刻第 i+1 次请求已返回 500、实现已为这一档取过一次数、定时器未触发
+      // ——恰好 i+1 次；若实现改成循环外一次预取五个，第一档这里就会看到 5 次
+      expect(randSpy).toHaveBeenCalledTimes(i + 1);
       expect(mockFetch).toHaveBeenCalledTimes(i + 1);
       await vi.advanceTimersByTimeAsync(1);
       expect(mockFetch).toHaveBeenCalledTimes(i + 2);
@@ -224,11 +236,11 @@ describe('llm-provider 重试抖动', () => {
     await vi.advanceTimersByTimeAsync(2999);
     expect(mockFetch).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(1);
-    await p;
     expect(mockFetch).toHaveBeenCalledTimes(2);
+    await p;
   });
 
-  it('不设随机源时，上界不变', async () => {
+  it('不设随机源时，上界不变且默认源确实在抖', async () => {
     vi.useFakeTimers();
     // 刻意不调用 __setRetryJitterForTest（默认 Math.random）：delay ∈ [500, 1000]
     mockFetch
@@ -241,40 +253,48 @@ describe('llm-provider 重试抖动', () => {
 
     const provider = createLLMProvider({ provider: 'openai', model: 'gpt-4o' }, 'key');
     const p = provider.chat([{ role: 'user', content: 'hi' }]);
-    // 无论随机数取到多少：第一次重试不晚于 1000ms；第二次重试最早在
-    // t₁+500 ≥ 1500ms——推进 1000ms 恰好 2 次请求
-    await vi.advanceTimersByTimeAsync(1000);
-    await p;
+    // 首次重试落在 [500, 999]（Math.random 取不到 1）→ 默认随机源确实在抖：
+    // 999ms 内重试已发生（若默认源被改成恒等 1——完全不抖——这里只会有 1 次请求）
+    await vi.advanceTimersByTimeAsync(999);
     expect(mockFetch).toHaveBeenCalledTimes(2);
+    // 上界不变：第二次重试最早在 t₁+500 ≥ 1500ms——再推 1ms（共 1000ms）仍是 2 次
+    await vi.advanceTimersByTimeAsync(1);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    await p;
   });
 
-  it('两个调用方在同一刻失败：固定种子下五档延迟不全相同', async () => {
+  it('两个调用方在同一刻失败：同一档重试的延迟不同（不同拍）', async () => {
     vi.useFakeTimers();
     __setRetryJitterForTest(mulberry32(42));
     mockFetch.mockResolvedValue(errorResponse(500));
 
-    // 截获重试日志（mock 吞掉输出，不漏到测试 stdout），收集退避值
-    const stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation(() => true);
-    try {
-      const provider = createLLMProvider({ provider: 'openai', model: 'gpt-4o' }, 'key');
-      const p1 = provider.chat([{ role: 'user', content: 'a' }]);
-      const p2 = provider.chat([{ role: 'user', content: 'b' }]);
-      p1.catch(() => {});
-      p2.catch(() => {});
+    const provider = createLLMProvider({ provider: 'openai', model: 'gpt-4o' }, 'key');
+    const p1 = provider.chat([{ role: 'user', content: 'a' }]);
+    const p2 = provider.chat([{ role: 'user', content: 'b' }]);
+    p1.catch(() => {});
+    p2.catch(() => {});
 
-      await vi.advanceTimersByTimeAsync(35_000);
-      await Promise.allSettled([p1, p2]);
+    await vi.advanceTimersByTimeAsync(35_000);
+    await Promise.allSettled([p1, p2]);
 
-      const delays: number[] = [];
-      for (const call of stdoutSpy.mock.calls) {
-        const m = String(call[0]).match(/退避=(\d+)ms/);
-        if (m) delays.push(Number(m[1]));
+    // 从文件级 stdoutSpy 的截获里解析每条重试日志的序号 + 退避值，按档分组
+    const delaysByAttempt = new Map<number, number[]>();
+    for (const call of stdoutSpy.mock.calls) {
+      const m = String(call[0]).match(/重试 #(\d+).*退避=(\d+)ms/);
+      if (m) {
+        const attempt = Number(m[1]);
+        const group = delaysByAttempt.get(attempt) ?? [];
+        group.push(Number(m[2]));
+        delaysByAttempt.set(attempt, group);
       }
-      // 两个调用方 × 五档重试 = 十条退避日志；抖动后去重不止一个值（不同拍）
-      expect(delays).toHaveLength(10);
-      expect(new Set(delays).size).toBeGreaterThan(1);
-    } finally {
-      stdoutSpy.mockRestore();
+    }
+    // 两个调用方 × 五档重试 = 十条日志，分属五档、每档恰好两路；
+    // 锁的性质：同一档重试，两个调用方的延迟不同（不同拍）——
+    // 抖动整个去掉（每档两路都等于基准）或随机数只取一次（两路每档同值）都会在此变红
+    expect(delaysByAttempt.size).toBe(5);
+    for (const [attempt, delays] of delaysByAttempt) {
+      expect(delays, `重试 #${attempt} 应恰有两条日志`).toHaveLength(2);
+      expect(delays[0], `重试 #${attempt} 两路延迟不同拍`).not.toBe(delays[1]);
     }
   });
 });
