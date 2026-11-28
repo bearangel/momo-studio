@@ -909,14 +909,18 @@ describe('回执行进入会话重建上下文（D18）', () => {
   });
 });
 
-// ══ 回执行去重规则改定（spec 2026-11-26 §6.3 去重口径 / §6.8 忙时注入）══
+// ══ 回执行去重规则改定（spec 2026-11-26 §6.3 去重口径 / §6.8 忙时注入；
+// 修订 AL-R40 + 13-D1c 修复环 Important 2）══
 // 旧行为：时间窗内的 owner 行一律跳过（既有 steer 行去重）——回执行落库时刻
 // 落在回合窗内时被整条跳过，而忙时注入只发生在「主 agent 在忙」的回合；空闲期
-// 落行的回执行若被后续回合的族窗口盖住也会丢。新规则：回执行（带回执结构化
-// 标记的用户行）只有同时间窗内存在同键（taskId#round）注入事件才跳过（忙时
-// 注入已呈现一次），否则保留用户轮形态（D18 回执行不丢）。
+// 落行的回执行若被后续回合的族窗口盖住也会丢。现行规则（turn-reconstructor.ts
+// owner 行算键处）：回执行（带回执结构化标记的用户行）——会话里存在同键
+// （taskId + 轮次 + 状态，receiptIdentity 三元组）的回执注入事件就跳过（忙时
+// 注入已呈现一次），**不限时间窗**（撞车叫起下回执行先落库、注入落在之后的
+// 回合，窗外不命中会让它在后续上下文里出现两次）；经叫起送达的回执没有注入
+// 事件，仍从回执行呈现（D18 回执行不丢）。
 
-describe('回执行去重：同时间窗内存在同键注入事件才跳过', () => {
+describe('回执行去重：存在同键（taskId + 轮次 + 状态）注入事件即跳过——不限时间窗', () => {
   /** 本 describe 用独立会话（不与九场景矩阵的 SESSION_ID 互相污染） */
   const SESS_D = 'sess-d';
 
@@ -993,7 +997,7 @@ describe('回执行去重：同时间窗内存在同键注入事件才跳过', (
     return rebuildSessionContext(sessId, { limitTurns: 20, excludeTrailingOwnerRow: false });
   }
 
-  it('回合时间窗内的回执行：流内有同键注入事件才去重，否则保留', () => {
+  it('窗内落行的回执行：存在同键注入事件即去重（判定不限窗——本例恰在窗内），否则保留', () => {
     const family = seedFamily(SESS_D, 'ss-d-1', '正文');
     const rowTs = family.startTs; // 窗内（>= startTs 且 <= endTs，边界为闭区间）
     insertReceiptRowAt(
@@ -1003,7 +1007,8 @@ describe('回执行去重：同时间窗内存在同键注入事件才跳过', (
       '【dispatch 回执自动送达】任务链 t-5（第 1 轮）已完成。--- 回执正文 ---\n回执全文\n--- 回执结束 ---',
       rowTs,
     );
-    // 无同键注入事件：回执行保留用户轮形态（不被族窗口整条吞掉——D18）
+    // 无同键注入事件：回执行保留用户轮形态（经叫起送达的回执没有注入事件，
+    // 落库行是唯一呈现形态——D18）
     expect(
       rebuild(SESS_D).messages.some((m) => m.role === 'user' && m.content.includes('t-5')),
     ).toBe(true);
@@ -1045,8 +1050,9 @@ describe('回执行去重：同时间窗内存在同键注入事件才跳过', (
     });
   });
 
-  // ── L2（Task 13）：同键去重的反例格——键 = taskId + 轮次，两者任一不同
-  // 都不算同键，回执行不得被吞 ──
+  // ── L2（Task 13）：同键去重的反例格——键 = receiptIdentity 三元组
+  // （taskId + 轮次 + 状态）；本组两例各自只动一维（taskId / 轮次，状态
+  // 相同），任一不同都不算同键，回执行不得被吞 ──
 
   it('去重键反例①：异 taskId 的注入事件不吞回执行（两行都在）', () => {
     const family = seedFamily(SESS_D, 'ss-l2-a', '正文');
@@ -1057,7 +1063,7 @@ describe('回执行去重：同时间窗内存在同键注入事件才跳过', (
       receipt: { taskId: 't-l2b', round: 1, status: 'completed' },
     });
     const ctx = rebuild(SESS_D);
-    // 去重键含 taskId：异链注入（t-l2b#1 ≠ t-l2a#1）不算同键——回执行保留
+    // 去重键含 taskId：异链注入（taskId 不同、轮次与状态相同）不算同键——回执行保留
     expect(ctx.messages).toContainEqual({
       role: 'user',
       content: expect.stringContaining('回执正文 甲'),
@@ -1075,7 +1081,7 @@ describe('回执行去重：同时间窗内存在同键注入事件才跳过', (
       receipt: { taskId: 't-l2c', round: 2, status: 'completed' },
     });
     const ctx = rebuild(SESS_D);
-    // 去重键含轮次：t-l2c#1 ≠ t-l2c#2——第 1 轮回执行保留
+    // 去重键含轮次：taskId 与状态相同、轮次不同（1 ≠ 2）不算同键——第 1 轮回执行保留
     expect(ctx.messages).toContainEqual({
       role: 'user',
       content: expect.stringContaining('回执正文 第一轮'),
@@ -1083,16 +1089,16 @@ describe('回执行去重：同时间窗内存在同键注入事件才跳过', (
     expect(ctx.messages).toContainEqual({ role: 'user', content: '[子 agent 已返回] 注入正文 第二轮' });
   });
 
-  // ── L32（Task 13）：同键去重的正例格——读侧（:719 一带 owner 行算键）与
+  // ── L32（Task 13）：同键去重的正例格——读侧（owner 行算键处）与
   // 收集侧（rebuildStreamMessages 收集 receiptSteerKeys）键须同构。上面的
-  // 反例只覆盖收集侧；读侧单独丢轮次（receiptKey(taskId, round) 退化成
-  // receiptKey(taskId, 1)）时「第 2 轮回执行 + 同窗第 2 轮注入」不去重、
-  // 回执双份呈现，且既有用例全绿——本正例把该变异变成红线 ──
+  // 反例只覆盖收集侧；读侧单独丢轮次（键的轮次维定格成 1）时「第 2 轮
+  // 回执行 + 同链同轮第 2 轮注入」不去重、回执双份呈现，且既有用例全绿
+  // ——本正例把该变异变成红线 ──
 
-  it('去重正例：同链同轮（第 2 轮）回执行 + 同窗第 2 轮注入事件 → 去重只剩注入行', () => {
+  it('去重正例：同链同轮（第 2 轮）回执行 + 同键第 2 轮注入事件 → 去重只剩注入行', () => {
     const family = seedFamily(SESS_D, 'ss-l32', '正文');
     // 第 2 轮回执行落行窗内；族内注入事件是同链同轮（第 2 轮）的回执——
-    // 同键 t-l32#2，忙时注入已呈现一次，落库行必须被读侧去重吞掉
+    // 同键 receiptIdentity(t-l32, 2, completed)，忙时注入已呈现一次，落库行必须被读侧去重吞掉
     insertReceiptRowAt(SESS_D, 't-l32', 2, '回执正文 第二轮', family.startTs);
     // F45（Task 13）前置自证（同文件旧用例的两步写法）：注入事件缺席时第 2
     // 轮回执行照常呈现恰一次——否则「解析器拒绝 round > 1 → 注入事件与去重
@@ -1106,8 +1112,8 @@ describe('回执行去重：同时间窗内存在同键注入事件才跳过', (
       receipt: { taskId: 't-l32', round: 2, status: 'completed' },
     });
     const ctx = rebuild(SESS_D);
-    // 恰一次呈现：只剩注入行（读侧丢轮次的变异下，回执行键退化成 t-l32#1
-    // 与注入事件 t-l32#2 不匹配 → 落库行复活成双份，本断言红）
+    // 恰一次呈现：只剩注入行（读侧丢轮次的变异下，回执行键的轮次维定格成 1，
+    // 与注入事件键的轮次 2 不匹配 → 落库行复活成双份，本断言红）
     expect(
       ctx.messages.filter((m) => m.role === 'user' && m.content.includes('第二轮')),
     ).toHaveLength(1);
