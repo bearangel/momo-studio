@@ -3,11 +3,11 @@
 // 派发并发闸门（并发上限 spec 2026-11-28 §5.3/§5.12）：按模型供应商限制同时在跑的
 // 派发轮数量，超出上限的派发排队，名额归还后按先进先出同步补位。纯内存，无定时器。
 //
-// 依赖方向（防环）：本模块只 import storage/db 与 logger；**不 import provider-crud**
-// ——provider-crud 要在 updateProvider 末尾通知本模块（providerCapChanged），
-// 反向再 import 即成环，故 capFor 直接查库。isBlockedForResume 需要的
-// instance→provider 解析在本模块持有同形 JOIN（与 spawn-helpers.resolveDispatchProviderId
-// 互为镜像，两处注释互指防漂移）——同样为避免 闸门→spawn-helpers→provider-crud→闸门 长环。
+// 依赖方向（防环）：本模块只 import storage/db、logger 与叶子模块 agent-model-ref；
+// **不 import provider-crud**——provider-crud 要在 updateProvider 末尾通知本模块
+// （providerCapChanged），反向再 import 即成环，故 capFor 直接查库。
+// isBlockedForResume 需要的 instance→provider 解析走叶子模块 agent-model-ref
+// （只依赖 storage/db，无环）；spawn-helpers.resolveDispatchProviderId 同源。
 //
 // 术语（spec §5.1）：在跑 = 已通过闸门并启动、持有一个名额；排队 = 已注册、未启动、
 // 不占名额。有效在跑数 = max(闸门在跑集合大小, countActiveDispatchRounds)——取最大值
@@ -15,6 +15,7 @@
 
 import { getDb } from '../storage/db';
 import { logger } from '../logger';
+import { resolveAgentModelRef } from './agent-model-ref';
 import type { DispatchRegistry } from './dispatch-registry';
 
 /** 上限缺省值：列 NULL（未设置）或供应商行不存在时按 3（与任务看板默认一致，保守值） */
@@ -99,20 +100,38 @@ function capFor(providerId: string): number {
  * 当前 run running 的行，按目标 agent 定义的供应商归账。被中断的链不计入
  * （run 已 failed、任务行停在 in_progress 等续派）；等待裁决/答复的链不计入
  * （任务行 waiting_human / submitted）。
+ *
+ * excludeTaskId（仅 release 传）：把刚归还的这条链排除在数据库口径之外——链落定时
+ * registry.settle（归还名额）先于 ledgerSettleDispatch（账本落定），归还那一刻
+ * 该链的库行仍是 in_progress + run running，不排除则补位判定永远等于上限，
+ * 「一个子任务做完、下一个开始」要等下一次 pumpAll（最长 30 秒）。
  */
-function countActiveDispatchRounds(providerId: string): number {
+function countActiveDispatchRounds(providerId: string, excludeTaskId?: string): number {
   try {
-    const row = getDb()
-      .prepare(
-        `SELECT COUNT(*) AS n
-         FROM tasks t
-         JOIN task_runs r ON r.id = t.current_run_id
-         JOIN workspace_agent_members m ON m.instance_id = t.assignee_agent_id
-         JOIN agent_definitions d ON d.id = m.agent_definition_id
-         WHERE t.origin = 'dispatch' AND t.status = 'in_progress' AND r.status = 'running'
-           AND d.model_provider_id = ?`,
-      )
-      .get(providerId) as { n: number };
+    const row =
+      excludeTaskId === undefined
+        ? (getDb()
+            .prepare(
+              `SELECT COUNT(*) AS n
+               FROM tasks t
+               JOIN task_runs r ON r.id = t.current_run_id
+               JOIN workspace_agent_members m ON m.instance_id = t.assignee_agent_id
+               JOIN agent_definitions d ON d.id = m.agent_definition_id
+               WHERE t.origin = 'dispatch' AND t.status = 'in_progress' AND r.status = 'running'
+                 AND d.model_provider_id = ?`,
+            )
+            .get(providerId) as { n: number })
+        : (getDb()
+            .prepare(
+              `SELECT COUNT(*) AS n
+               FROM tasks t
+               JOIN task_runs r ON r.id = t.current_run_id
+               JOIN workspace_agent_members m ON m.instance_id = t.assignee_agent_id
+               JOIN agent_definitions d ON d.id = m.agent_definition_id
+               WHERE t.origin = 'dispatch' AND t.status = 'in_progress' AND r.status = 'running'
+                 AND d.model_provider_id = ? AND t.id <> ?`,
+            )
+            .get(providerId, excludeTaskId) as { n: number });
     return row.n;
   } catch (err) {
     logger.warn('在跑派发轮计数查询失败，按 0 处理', {
@@ -124,20 +143,40 @@ function countActiveDispatchRounds(providerId: string): number {
 }
 
 /** 有效在跑数 = max(闸门在跑集合大小, 数据库口径)——取最大值而非相加（裁定 C12） */
-function effectiveRunning(providerId: string): number {
+function effectiveRunning(providerId: string, excludeTaskId?: string): number {
   const gateRunning = states.get(providerId)?.running.size ?? 0;
-  return Math.max(gateRunning, countActiveDispatchRounds(providerId));
+  return Math.max(gateRunning, countActiveDispatchRounds(providerId, excludeTaskId));
 }
 
-/** 该供应商此刻是否有空位（0 = 不限制视为永远有空位） */
-function hasFreeCapacity(providerId: string): boolean {
+/** 该供应商此刻是否有空位（0 = 不限制视为永远有空位）；excludeTaskId 语义同 countActiveDispatchRounds */
+function hasFreeCapacity(providerId: string, excludeTaskId?: string): boolean {
   const cap = capFor(providerId);
   if (cap === 0) return true;
-  return effectiveRunning(providerId) < cap;
+  return effectiveRunning(providerId, excludeTaskId) < cap;
 }
 
 function notifyQueueChanged(providerId: string): void {
-  queueChangedListener?.(providerId);
+  try {
+    queueChangedListener?.(providerId);
+  } catch (err) {
+    // 监听器异常隔离：绝不顺着归还栈向外抛（pump 在条目已出队后通知，抛出会让
+    // 该条目占着名额却永远不启动；判定④先入队再通知，抛出会把异常甩给派发调用方）
+    logger.error('队列变化监听器抛错（已隔离，不影响闸门结果）', {
+      providerId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+function notifyCapacityFreed(providerId: string): void {
+  try {
+    capacityFreedListener?.();
+  } catch (err) {
+    logger.error('容量释放监听器抛错（已隔离，不影响闸门结果）', {
+      providerId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
 }
 
 /** 补位启动不走直接调用——补位发生在归还名额的调用栈里，那里接不住启动抛出的异常 */
@@ -155,31 +194,21 @@ function launchQueued(providerId: string, entry: GateQueueEntry): void {
     });
 }
 
-/** 补位是同步的：归还名额 / 上限调大后立即评估，只要队列非空且有空位就拉起到上限为止 */
-function pump(providerId: string): void {
+/**
+ * 补位是同步的：归还名额 / 上限调大后立即评估，只要队列非空且有空位就拉起到上限为止。
+ * 先 launchQueued 再通知队列变化——通知若未被隔离也会先保住「条目已启动」这一事实。
+ */
+function pump(providerId: string, excludeTaskId?: string): void {
   const s = states.get(providerId);
   if (!s || s.queue.length === 0) return;
   const cap = capFor(providerId);
-  while (s.queue.length > 0 && (cap === 0 || effectiveRunning(providerId) < cap)) {
+  while (s.queue.length > 0 && (cap === 0 || effectiveRunning(providerId, excludeTaskId) < cap)) {
     const entry = s.queue.shift()!;
     s.running.add(entry.taskId);
-    notifyQueueChanged(providerId);
     launchQueued(providerId, entry);
+    notifyQueueChanged(providerId);
   }
   pruneIfEmpty(providerId);
-}
-
-/** instance → 供应商解析。与 spawn-helpers.resolveDispatchProviderId 同一条 JOIN（镜像，防漂移互指见文件头） */
-function resolveProviderIdForInstance(instanceId: string): string | null {
-  const row = getDb()
-    .prepare(
-      `SELECT d.model_provider_id AS providerId
-       FROM workspace_agent_members m
-       JOIN agent_definitions d ON m.agent_definition_id = d.id
-       WHERE m.instance_id = ?`,
-    )
-    .get(instanceId) as { providerId: string | null } | undefined;
-  return row?.providerId ?? null;
 }
 
 /** 四步准入判定（spec §5.3）。同步；立即准入时闸门不调用 start。 */
@@ -190,6 +219,14 @@ function admitOrEnqueue(input: GateAdmitInput): GateAdmitResult {
       return { queued: false, acquired: false };
     }
   }
+  // 1b. 已在某供应商的队列里（不变量 I2：一条链要么在跑、要么排队，只居其一）→
+  // 返回当前位次，不重复入队
+  for (const s of states.values()) {
+    const idx = s.queue.findIndex((entry) => entry.taskId === input.taskId);
+    if (idx >= 0) {
+      return { queued: true, acquired: false, position: idx };
+    }
+  }
   // 2. 供应商无法解析，或上限为「不限」（0）→ 放行、不计数
   if (input.providerId === null) {
     return { queued: false, acquired: false };
@@ -198,17 +235,19 @@ function admitOrEnqueue(input: GateAdmitInput): GateAdmitResult {
   if (cap === 0) {
     return { queued: false, acquired: false };
   }
-  // 3. 有效在跑数 < 上限 → 记入在跑（闸门不调 start，调用方继续现有启动流程）
-  const effective = effectiveRunning(input.providerId);
-  if (effective < cap) {
-    stateFor(input.providerId).running.add(input.taskId);
-    return { queued: false, acquired: true };
-  }
-  // 4. 其余 → 入队尾
   const s = stateFor(input.providerId);
-  s.queue.push({ ...input, enqueuedAt: Date.now() });
-  notifyQueueChanged(input.providerId);
-  return { queued: true, acquired: false, position: s.queue.length - 1, running: effective, cap };
+  const effective = effectiveRunning(input.providerId);
+  // 3+4. 队列非空 → 一律入队尾（设计 §5.3：补位是同步的，队列非空时在跑数必等于上限；
+  // 数据库口径下降——配额续跑落定——闸门收不到事件，从那一刻到下一次 pumpAll 之间
+  // 有效在跑数会小于上限，此处若仍按「< 上限即准入」就会插到更早排队的链前面）；
+  // 队列为空且有效在跑数 < 上限 → 记入在跑（闸门不调 start，调用方继续现有启动流程）
+  if (s.queue.length > 0 || effective >= cap) {
+    s.queue.push({ ...input, enqueuedAt: Date.now() });
+    notifyQueueChanged(input.providerId);
+    return { queued: true, acquired: false, position: s.queue.length - 1, running: effective, cap };
+  }
+  s.running.add(input.taskId);
+  return { queued: false, acquired: true };
 }
 
 /**
@@ -219,8 +258,10 @@ function admitOrEnqueue(input: GateAdmitInput): GateAdmitResult {
 function release(taskId: string): void {
   for (const [providerId, s] of states) {
     if (s.running.delete(taskId)) {
-      pump(providerId);
-      if (hasFreeCapacity(providerId)) capacityFreedListener?.();
+      // 补位与空位判断都把刚归还的链排除在数据库口径之外（链落定时账本行尚未落定，
+      // 不排除则有效在跑数永远等于上限——见 countActiveDispatchRounds 注释）
+      pump(providerId, taskId);
+      if (hasFreeCapacity(providerId, taskId)) notifyCapacityFreed(providerId);
       pruneIfEmpty(providerId);
       return;
     }
@@ -240,7 +281,7 @@ function release(taskId: string): void {
  */
 function providerCapChanged(providerId: string): void {
   pump(providerId);
-  if (hasFreeCapacity(providerId)) capacityFreedListener?.();
+  if (hasFreeCapacity(providerId)) notifyCapacityFreed(providerId);
 }
 
 /** 对每个有排队条目的供应商重新评估一次容量（executor admitOnce 循环末尾调用） */
@@ -248,7 +289,7 @@ function pumpAll(): void {
   for (const [providerId, s] of [...states]) {
     if (s.queue.length === 0) continue;
     pump(providerId);
-    if (hasFreeCapacity(providerId)) capacityFreedListener?.();
+    if (hasFreeCapacity(providerId)) notifyCapacityFreed(providerId);
   }
 }
 
@@ -266,11 +307,12 @@ function queuePositionOf(taskId: string): number | undefined {
 /**
  * 配额续跑的让位判定（spec §5.12）：供应商无法解析或上限 0 → 不让位；
  * 否则有效在跑数达上限 → 让位（行保持 assigned，等容量释放监听 / 30 秒兜底扫描重试）。
+ * 供应商解析走叶子模块，查询异常 fail-safe 按不让位（warn 不抛——让位判定不值得炸续跑路径）。
  */
 function isBlockedForResume(assigneeInstanceId: string): boolean {
   let providerId: string | null;
   try {
-    providerId = resolveProviderIdForInstance(assigneeInstanceId);
+    providerId = resolveAgentModelRef(assigneeInstanceId)?.providerId ?? null;
   } catch (err) {
     logger.warn('配额续跑供应商解析失败，按不让位处理', {
       assigneeInstanceId,

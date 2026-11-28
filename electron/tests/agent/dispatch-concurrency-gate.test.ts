@@ -16,6 +16,8 @@ import { getActiveRun, updateRun } from '../../src/main/storage/tasks/runs-repo'
 import { startRun, enterWaitingHuman } from '../../src/main/task/lifecycle-runs';
 import { updateProvider } from '../../src/main/agent/provider-crud';
 import { resolveDispatchProviderId } from '../../src/main/agent/spawn-helpers';
+import { resolveAgentModelRef } from '../../src/main/agent/agent-model-ref';
+import { logger } from '../../src/main/logger';
 import {
   dispatchGate,
   DEFAULT_PROVIDER_MAX_CONCURRENCY,
@@ -280,9 +282,89 @@ describe('dispatchGate 准入与排队（spec §5.3 四步判定）', () => {
     expect(order).toEqual([]);
   });
 
+  it('已在队列里的 taskId 再次准入：不重复入队，返回当前位次（不变量 I2 防御）', () => {
+    insertProviderRow('prov-a', 2);
+    seedMember('inst-a', 'prov-a');
+    const order: string[] = [];
+    for (const id of ['t1', 't2']) {
+      dispatchGate.admitOrEnqueue({ taskId: id, providerId: 'prov-a', start: startRecorder(order, id) });
+    }
+    dispatchGate.admitOrEnqueue({ taskId: 't3', providerId: 'prov-a', start: startRecorder(order, 't3') });
+    dispatchGate.admitOrEnqueue({ taskId: 't4', providerId: 'prov-a', start: startRecorder(order, 't4') });
+    expect(dispatchGate.queuedTaskIds('prov-a')).toEqual(['t3', 't4']);
+    // t4 已在队列里（位次 1）：再准入返回原位次，不重复入队
+    const again = dispatchGate.admitOrEnqueue({ taskId: 't4', providerId: 'prov-a', start: startRecorder(order, 't4') });
+    expect(again).toEqual({ queued: true, acquired: false, position: 1 });
+    expect(dispatchGate.queuedTaskIds('prov-a')).toEqual(['t3', 't4']);
+    expect(order).toEqual([]);
+  });
+
+  it('库计数下降后、pumpAll 之前，新派发排在既有队列之后（不插队）', () => {
+    insertProviderRow('prov-a', 3);
+    seedMember('inst-a', 'prov-a');
+    // 3 条真实在跑轮次 → 数据库口径满（上限 3）
+    seedActiveDispatchRound('db-1', 'inst-a');
+    seedActiveDispatchRound('db-2', 'inst-a');
+    seedActiveDispatchRound('db-3', 'inst-a');
+    const order: string[] = [];
+    // 先来的派发排队（设计 §5.3：队列非空时在跑数必等于上限）
+    const r1 = dispatchGate.admitOrEnqueue({ taskId: 't1', providerId: 'prov-a', start: startRecorder(order, 't1') });
+    expect(r1).toMatchObject({ queued: true, acquired: false, position: 0 });
+    // 一条配额续跑等待裁决（真实 API enterWaitingHuman：run → waiting_human）→
+    // 库计数降到 2（§5.12：等待裁决的链不计入库口径；闸门收不到事件、未 pumpAll）
+    enterWaitingHuman('db-3');
+    expect(dispatchGate.countActiveDispatchRounds('prov-a')).toBe(2);
+    // 此刻队列非空：新派发必须排在 t1 之后（位次 1），而不是经判定③插队准入
+    const r2 = dispatchGate.admitOrEnqueue({ taskId: 't2', providerId: 'prov-a', start: startRecorder(order, 't2') });
+    expect(r2).toEqual({ queued: true, acquired: false, position: 1, running: 2, cap: 3 });
+    expect(dispatchGate.queuedTaskIds('prov-a')).toEqual(['t1', 't2']);
+    expect(order).toEqual([]);
+  });
+
+  it('在跑的链落定（库行仍 in_progress/running）时 release：下一个立即启动，容量释放监听被调用', async () => {
+    insertProviderRow('prov-a', 3);
+    seedMember('inst-a', 'prov-a');
+    const order: string[] = [];
+    // 两条配额续跑形态的在跑轮次（不经闸门，只有数据库口径数着）→ 库计数 2
+    seedActiveDispatchRound('db-q1', 'inst-a');
+    seedActiveDispatchRound('db-q2', 'inst-a');
+    // t1 经闸门准入后 startRun（生产时序：ledgerInsert → 准入 → startRun）→ 库计数 3
+    insertTask({
+      id: 't1',
+      workspaceId: 'ws',
+      title: '派发 t1',
+      creatorUserId: '@o',
+      origin: 'dispatch',
+      status: 'in_progress',
+      assigneeAgentId: 'inst-a',
+    });
+    expect(dispatchGate.admitOrEnqueue({ taskId: 't1', providerId: 'prov-a', start: startRecorder(order, 't1') }))
+      .toMatchObject({ queued: false, acquired: true });
+    startRun('t1');
+    expect(dispatchGate.countActiveDispatchRounds('prov-a')).toBe(3);
+    // t2 满库排队
+    expect(dispatchGate.admitOrEnqueue({ taskId: 't2', providerId: 'prov-a', start: startRecorder(order, 't2') }))
+      .toMatchObject({ queued: true, acquired: false, position: 0 });
+    const fired: number[] = [];
+    dispatchGate.setCapacityFreedListener(() => {
+      fired.push(1);
+    });
+    // 链落定的真实次序（router-service applyRegistryReply）：registry.settle（归还名额）在前，
+    // ledgerSettleDispatch 在后——归还此刻 t1 的库行仍 in_progress、run 仍 running
+    dispatchGate.release('t1');
+    await flush();
+    // 下一个立即启动（不等 pumpAll 的最长 30 秒）；容量释放监听被调用（排除 t1 后有空位）
+    expect(order).toEqual(['t2']);
+    expect(dispatchGate.isRunning('t1')).toBe(false);
+    expect(dispatchGate.isRunning('t2')).toBe(true);
+    expect(fired).toHaveLength(1);
+  });
+
   it('start 抛错（同步抛与异步 reject）：不影响调用方，名额被归还，下一个照常启动', async () => {
     insertProviderRow('prov-a', 1);
     seedMember('inst-a', 'prov-a');
+    // 设计要求「记 error 日志」——spy 断言（mockImplementation 静音，消掉测试输出噪音）
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
     const order: string[] = [];
     dispatchGate.admitOrEnqueue({ taskId: 't1', providerId: 'prov-a', start: startRecorder(order, 't1') });
     dispatchGate.admitOrEnqueue({
@@ -316,11 +398,49 @@ describe('dispatchGate 准入与排队（spec §5.3 四步判定）', () => {
     expect(order).toEqual(['t3', 't4']);
     expect(dispatchGate.isRunning('t4')).toBe(false);
     expect(dispatchGate.queuedTaskIds('prov-a')).toEqual([]);
+    // 两次失败各记一条 error 日志（taskId 可定位）
+    expect(errorSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('监听器抛错不影响补位、归还与 updateProvider 的结果', async () => {
+    insertProviderRow('prov-a', 2);
+    seedMember('inst-a', 'prov-a');
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    const order: string[] = [];
+    dispatchGate.admitOrEnqueue({ taskId: 't1', providerId: 'prov-a', start: startRecorder(order, 't1') });
+    dispatchGate.admitOrEnqueue({ taskId: 't2', providerId: 'prov-a', start: startRecorder(order, 't2') });
+    // 挂两个必抛的监听器
+    dispatchGate.setQueueChangedListener(() => {
+      throw new Error('队列监听炸');
+    });
+    dispatchGate.setCapacityFreedListener(() => {
+      throw new Error('容量监听炸');
+    });
+    // 判定④入队触发队列变化通知——不外抛、条目已入队
+    expect(() =>
+      dispatchGate.admitOrEnqueue({ taskId: 't3', providerId: 'prov-a', start: startRecorder(order, 't3') }),
+    ).not.toThrow();
+    expect(dispatchGate.queuedTaskIds('prov-a')).toEqual(['t3']);
+    // 归还 → 补位：监听器抛错被隔离，排队条目照常启动、名额不泄漏
+    expect(() => dispatchGate.release('t1')).not.toThrow();
+    await flush();
+    expect(order).toEqual(['t3']);
+    expect(dispatchGate.isRunning('t1')).toBe(false);
+    expect(dispatchGate.isRunning('t2')).toBe(true);
+    expect(dispatchGate.isRunning('t3')).toBe(true);
+    // updateProvider 内部 providerCapChanged 触发容量监听抛错——照常返回
+    await expect(updateProvider({ id: 'prov-a', maxConcurrency: 5 })).resolves.toBeDefined();
+    expect(dispatchGate.isRunning('t2')).toBe(true);
+    expect(dispatchGate.isRunning('t3')).toBe(true);
+    // 三次通知（入队 / 补位出队 / 上限调大空位）各记一条 error，绝不向外抛
+    expect(errorSpy).toHaveBeenCalledTimes(3);
   });
 
   it('reconcile：链已不在途的在跑条目被归还；同样条件的排队条目被丢弃', () => {
     insertProviderRow('prov-a', 3);
     seedMember('inst-a', 'prov-a');
+    // 设计要求「打 warn 日志」——spy 断言（mockImplementation 静音，消掉测试输出噪音）
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     const order: string[] = [];
     for (const id of ['t1', 't2', 't3']) {
       dispatchGate.admitOrEnqueue({ taskId: id, providerId: 'prov-a', start: startRecorder(order, id) });
@@ -346,6 +466,8 @@ describe('dispatchGate 准入与排队（spec §5.3 四步判定）', () => {
     expect(dispatchGate.isRunning('t3')).toBe(true);
     expect(dispatchGate.queuePositionOf('t4')).toBeUndefined();
     expect(dispatchGate.queuedTaskIds('prov-a')).toEqual([]);
+    // 两处各记一条 warn（丢弃排队条目 / 归还在跑条目）
+    expect(warnSpy).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -502,5 +624,62 @@ describe('dispatchGate 监听器与辅助查询', () => {
     expect(spy).toHaveBeenCalledTimes(1);
     expect(spy).toHaveBeenCalledWith('prov-a');
     expect(dispatchGate.capFor('prov-a')).toBe(5);
+  });
+
+  it('providerCapChanged：上限调大后触发容量释放监听（经真实 updateProvider）', async () => {
+    insertProviderRow('prov-a', 1);
+    seedMember('inst-a', 'prov-a');
+    const order: string[] = [];
+    dispatchGate.admitOrEnqueue({ taskId: 't1', providerId: 'prov-a', start: startRecorder(order, 't1') });
+    dispatchGate.admitOrEnqueue({ taskId: 't2', providerId: 'prov-a', start: startRecorder(order, 't2') });
+    const fired: number[] = [];
+    dispatchGate.setCapacityFreedListener(() => {
+      fired.push(1);
+    });
+    await updateProvider({ id: 'prov-a', maxConcurrency: 3 });
+    await flush();
+    // 排队者补位；补位后仍有空位（2 < 3）→ 监听被调用
+    expect(order).toEqual(['t2']);
+    expect(dispatchGate.isRunning('t2')).toBe(true);
+    expect(fired).toHaveLength(1);
+  });
+
+  it('pumpAll：有排队条目的供应商补位，没有的不动', async () => {
+    insertProviderRow('prov-a', 3);
+    insertProviderRow('prov-b', 3);
+    seedMember('inst-a', 'prov-a');
+    seedMember('inst-b', 'prov-b');
+    // prov-a：库口径 3 条在跑轮次 → t1 排队；随后一条等待裁决 → 库计数 2（闸门收不到事件）
+    seedActiveDispatchRound('db-a1', 'inst-a');
+    seedActiveDispatchRound('db-a2', 'inst-a');
+    seedActiveDispatchRound('db-a3', 'inst-a');
+    const order: string[] = [];
+    dispatchGate.admitOrEnqueue({ taskId: 't1', providerId: 'prov-a', start: startRecorder(order, 't1') });
+    expect(dispatchGate.queuedTaskIds('prov-a')).toEqual(['t1']);
+    // prov-b：b1 立即准入、无排队
+    dispatchGate.admitOrEnqueue({ taskId: 'b1', providerId: 'prov-b', start: startRecorder(order, 'b1') });
+    enterWaitingHuman('db-a3');
+    dispatchGate.pumpAll();
+    await flush();
+    // prov-a 的排队条目补位启动；prov-b 无排队、在跑集合不动
+    expect(order).toEqual(['t1']);
+    expect(dispatchGate.isRunning('t1')).toBe(true);
+    expect(dispatchGate.queuedTaskIds('prov-a')).toEqual([]);
+    expect(dispatchGate.isRunning('b1')).toBe(true);
+    expect(dispatchGate.queuedTaskIds('prov-b')).toEqual([]);
+  });
+});
+
+describe('agent-model-ref 叶子模块（instance → 模型引用解析单点）', () => {
+  it('成员在：返回 providerId 与 modelName', () => {
+    insertProviderRow('prov-a', null);
+    seedMember('inst-a', 'prov-a');
+    expect(resolveAgentModelRef('inst-a')).toEqual({ providerId: 'prov-a', modelName: 'm' });
+  });
+
+  it('定义未配供应商 → providerId 为 null；成员行缺失 → null', () => {
+    seedMember('inst-nullp', null);
+    expect(resolveAgentModelRef('inst-nullp')).toEqual({ providerId: null, modelName: 'm' });
+    expect(resolveAgentModelRef('inst-missing')).toBeNull();
   });
 });
