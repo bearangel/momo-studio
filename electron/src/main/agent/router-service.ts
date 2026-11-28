@@ -2126,6 +2126,28 @@ export class RouterService {
   }
 
   /**
+   * 裁决载荷的宽进 prompt 提取（B19 N7）：body 是 JSON 且带 adjudication.prompt
+   * 字符串时返回它——parseAdjudicationBody 整体拒绝的形状（如空 title）下，
+   * 清单句仍有可用的 prompt 可取，不回落成原始 JSON 文本。非 JSON / 无该字段 /
+   * 非字符串返回 undefined（纯文本旧格式走原回落，历史零行为变化）。只服务
+   * 清单句取材，不做 title / options 校验。
+   */
+  private adjudicationPromptOf(body: string | undefined): string | undefined {
+    if (typeof body !== 'string' || body.length === 0) return undefined;
+    let raw: unknown;
+    try {
+      raw = JSON.parse(body);
+    } catch {
+      return undefined;
+    }
+    if (typeof raw !== 'object' || raw === null) return undefined;
+    const adj = (raw as { adjudication?: unknown }).adjudication;
+    if (typeof adj !== 'object' || adj === null) return undefined;
+    const prompt = (adj as { prompt?: unknown }).prompt;
+    return typeof prompt === 'string' ? prompt : undefined;
+  }
+
+  /**
    * 组装一条链回执的落库正文（persistChainReceipt 与 deliverReceipt 共用单一
    * 来源——忙时注入需要自包含全文，正文分裂两处必漂移）。
    */
@@ -2188,9 +2210,12 @@ export class RouterService {
       } else {
         // 旧格式（无 adjudication 结构的纯文本）：fallback 标题「需裁决」与
         // 状态词「待你裁决」重复且无信息（修复环 1 Minor）——清单句取正文
-        // 第一个非空行（prompt 本身）；inner 仍走同一模板（绿灯逐字不变）
+        // 第一个非空行（prompt 本身）；inner 仍走同一模板（绿灯逐字不变）。
+        // B19 N7：形状不合法但确为裁决 JSON（如空 title——parse 整体拒绝）
+        // 时清单句取载荷里的 prompt 字段，不把原始 JSON 文本当正文
+        const fallbackPrompt = this.adjudicationPromptOf(h.body);
         inner = buildAdjudicationNoticeBody(chainIdText, h.round, { title: '需裁决', prompt: h.body ?? '' });
-        listLine = firstNonEmptyLine(h.body ?? '');
+        listLine = firstNonEmptyLine(fallbackPrompt ?? h.body ?? '');
       }
     } else {
       inner = h.body ?? '';
@@ -2274,10 +2299,15 @@ export class RouterService {
         taskId: h.taskId,
         error: err instanceof Error ? err.message : String(err),
       });
-      receipt.body = receipt.body.replace(
-        '本通知已持久化到会话历史。',
-        '本通知未能持久化到会话历史（落库失败），完整正文随本条触发语送达。',
-      );
+      // B19 N6：整句子串 replace 从头找首个命中——子 agent 正文引用了同一句
+      // 时改的是内层正文、模板尾注漏改。尾注恒是构造产物最后一段，按「后缀
+      // 原样裁掉再接新句」只替换模板尾部那一处（句不在场时两种写法同为 no-op）
+      const staleTail = '本通知已持久化到会话历史。';
+      if (receipt.body.endsWith(staleTail)) {
+        receipt.body =
+          receipt.body.slice(0, receipt.body.length - staleTail.length) +
+          '本通知未能持久化到会话历史（落库失败），完整正文随本条触发语送达。';
+      }
       return false;
     }
   }

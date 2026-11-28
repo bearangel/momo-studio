@@ -12,6 +12,8 @@
 //   · Task 13 补锁（13-D1b / 13-D1c）：心跳判死收口逐链隔离（B12）；注入端口
 //     抛错按未注入处理回落（B13）；清单行取清单句不重复裁决标题（B6）；
 //     落库失败叫起正文自包含（B2）；叫起撞车走回执注入通道（B1）
+//   · Task 13-D2a：尾注改写只动模板尾部（B19 N6）+ 空 title 裁决 JSON 清单句
+//     取 prompt（B19 N7）
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 RouterService /
 // dispatchRegistry / cycle-lifecycle 全链；mock 只落在 runner 进程边界
@@ -1145,6 +1147,61 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
     expect(body).toContain('--- 回执正文 ---'); // 自包含形态（B2 前提）
     expect(body).not.toContain('本通知已持久化到会话历史');
     expect(body).toContain('本通知未能持久化到会话历史（落库失败），完整正文随本条触发语送达。');
+  });
+
+  it('B19 N6：落库失败改尾注只替换模板尾部那一处——正文里（子 agent 原文）的同句不被误改', async () => {
+    // 整句子串 replace 从头找首个命中——子 agent 正文引用了同一句时改的是
+    // 内层正文、模板尾注漏改。钉「只替换尾部那一处」：内层同句保持原样、
+    // 尾注改准（桩抛点与上方 B2 用例同款：存储端口单次注入失败）
+    await dispatchIn(sess1, 't-tailnote');
+    vi.mocked(insertMessage).mockImplementationOnce(() => {
+      throw new Error('db full（桩）');
+    });
+    await svc.routeEvent(
+      mkEvent(
+        TASK_REPLY_EVENT_TYPE,
+        {
+          task_id: 't-tailnote',
+          status: 'failed',
+          body: '内层正文引用模板句：本通知已持久化到会话历史。（子 agent 原文）',
+          tool_calls_used: 0,
+          reply_to: 'inst-pm',
+        },
+        sess1,
+        'agent-inst-sub',
+      ),
+      'owner', null, 'inst-pm',
+    );
+    await expectWakeCount(1);
+    const body = lastWake().body;
+    // 内层正文的原句保持原样（未被误改）
+    expect(body).toContain('内层正文引用模板句：本通知已持久化到会话历史。（子 agent 原文）');
+    // 模板尾注改准
+    expect(body).toContain('本通知未能持久化到会话历史（落库失败），完整正文随本条触发语送达。');
+  });
+
+  it('B19 N7：旧格式 needs_input 形状不合法（空 title）→ 清单句取载荷里的 prompt，不回落原始 JSON', async () => {
+    // parseAdjudicationBody 对空 title 整体拒绝 → 落旧格式分支；清单句原取
+    // 「正文第一个非空行」= 原始 JSON 文本（序列化噪声当正文）——改取载荷
+    // 里的 prompt 字段
+    await dispatchIn(sess1, 't-badtitle');
+    await svc.routeEvent(
+      mkEvent(
+        TASK_REPLY_EVENT_TYPE,
+        {
+          task_id: 't-badtitle',
+          status: 'needs_input',
+          body: JSON.stringify({ adjudication: { title: '', prompt: '先回答范围问题再动手', options: [] } }),
+          tool_calls_used: 0,
+          reply_to: 'inst-pm',
+        },
+        sess1,
+        'agent-inst-sub',
+      ),
+      'owner', null, 'inst-pm',
+    );
+    await expectWakeCount(1);
+    expect(lastWake().body.split('\n')).toContain('- t-badtitle（待你裁决）：先回答范围问题再动手');
   });
 
   it('Minor 11：查重命中（同键行已在历史）→ persistChainReceipt 返回 true，触发语保持清单形态', async () => {
