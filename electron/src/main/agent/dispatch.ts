@@ -100,7 +100,9 @@ export interface TaskReplyContent {
   /**
    * in_progress = 心跳；其余为终态。cancelled 不由子 agent 自己发出——链因用户
    * 动作落终态时由主进程合成（设计 2026-11-24 §6.2）。解析器必须放行它：
-   * 否则队长侧 handleTaskReply 在解析入口就把它当畸形回执丢弃，等待一直挂到超时。
+   * 否则解析入口把它当畸形回执丢弃（旧消费点 PM 子进程侧 handleTaskReply 已随
+   * 直推退役，现消费方是主进程 RouterService 的 routeTaskReply——注册表翻转
+   * 与投递都吃不到被丢弃的回执）。
    */
   status: 'in_progress' | 'completed' | 'failed' | 'needs_input' | 'cancelled';
   progress_pct?: number;

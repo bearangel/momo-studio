@@ -1,7 +1,8 @@
 // electron/src/main/agent/runtime-entry.ts
 //
 // Agent runtime 子进程入口（task-driven 单轨）。由 runtime-spawner.ts fork 启动，
-// 配置经 AGENT_CONFIG（JSON）传入；入站经 task-config / task-reply / shutdown IPC，
+// 配置经 AGENT_CONFIG（JSON）传入；入站经 task-config / shutdown IPC（task-reply
+// IPC handler 仍注册、生产无发送方——直推已退役，见 createTaskMessageListener），
 // 出站 dispatch/task_reply/abort 经内部事件桥（child IPC → 主进程 RouterService），
 // 最终消息由 chunk 路径落 SQLite。
 //
@@ -610,8 +611,11 @@ async function main(): Promise<void> {
   // 注入 task 配置，runtime 收到后调 runTaskChatLoop 跑一回合 chat loop；回合结束后
   // standby 等待下一个 task-config / shutdown（spec §4.1 任务期常驻——监听器常驻
   // 注册，天然支持多回合）。
-  // task-reply IPC handler：主进程 AgentRunner.notifyTaskReply 转发的子 agent 回执，
-  // 经 handleTaskReplyIpc 消费（resolve 本进程 pendingReplies 里的 dispatch promise）。
+  // task-reply IPC handler：经 handleTaskReplyIpc 消费（resolve 本进程
+  // pendingReplies 里的 dispatch promise）。通道保留但**生产无发送方**——旧
+  // 发送方 AgentRunner.notifyTaskReply 直推已退役（生产零调用点），生产回执由
+  // 主进程投递队列统一送达（忙注入 / 闲叫起 + 回合启动重放），本通道现仅测试
+  // 触达。
   // shutdown handler：runtime-spawner.stopRuntime 发此消息优雅退出。
   //
   // C1 Task 6：本体抽出为 createTaskMessageListener 工厂（main() 装配不变）——
@@ -2381,7 +2385,9 @@ export async function runChatLoop(
  *     （活跃回合解除巡检——评审 Important）
  *
  * 主进程 → runtime IPC 契约：
- *   - 入：{ type: 'task-config', ... } / { type: 'task-reply', reply }（PM 等 dispatch 回执）
+ *   - 入：{ type: 'task-config', ... }；{ type: 'task-reply', reply } 通道保留
+ *     但生产无发送方（dispatch 派出即返回不等待回执、旧直推 notifyTaskReply
+ *     已退役——生产回执走内部事件桥 → 主进程投递队列），现仅测试触达
  *   - 出：{ type: 'task-end', streamSessionId, taskId }（task 完成或 abort 后发）
  *   - 出：dispatch / task_reply / abort_dispatch 内部事件（momo-internal-event 信封）
  *   - chunk 流：sendStreamChunk（start/thinking/text/tool_call/tool_result/todo_update/segment_boundary/message_roll/steer/end）
@@ -2736,8 +2742,10 @@ export async function runTaskChatLoop(
     );
     // 心跳先停再发终态回执——防终态 reply 后 timer 再发 in_progress 翻活主进程链
     stopHeartbeat?.();
-    // dispatch 任务完成 → 经内部事件桥回 task_reply（reply_to 精确路由回 PM，
-    // RouterService → notifyTaskReply → PM 子进程 handleTaskReply resolve dispatch）
+    // dispatch 任务完成 → 经内部事件桥回 task_reply（reply_to 精确路由回队长
+    // 会话；RouterService routeTaskReply → 注册表翻转 + 投递队列统一送达：忙
+    // 注入 / 闲叫起 + 回合启动重放。旧「notifyTaskReply 直推 → PM 子进程
+    // handleTaskReply resolve dispatch」链路已退役）
     if (dispatchContext) {
       // P2 裁决协议（spec §5.2）：回合内 request_adjudication 置位 → 回合以
       // needs_input 收尾，body 换装 adjudication 载荷（主进程侧队长路由分流

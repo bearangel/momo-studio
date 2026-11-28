@@ -714,8 +714,9 @@ function dispatchOnce(
  * 同步执行，pendingReplies.set 即刻生效）——极快回执不因注册迟到而丢失。
  *
  * abort 语义（v1.5.1 起）：signal 触发即清理 entry + reject(AbortError)，不等
- * 渐进式超时；settle 路径（reply 到达 / 超时）经 abortCleanup 移除监听器，
- * 防 reply 后再 abort 重复发 abort_dispatch（minor-10）。
+ * 渐进式超时；settle 路径（resolve：终态回执〔该触发的生产通道已退役，现生产
+ * resolve 只剩注入中断 / 周期中止两种控制标记〕/ reject：超时）经 abortCleanup
+ * 移除监听器，防 reply 后再 abort 重复发 abort_dispatch（minor-10）。
  *
  * 返回值与 reject 面（设计 2026-11-24 §6.2）：终态回执与控制标记一律 resolve 为
  * DispatchReply（带真实状态）；reject 只剩超时与 abort 两种——它们都不是回执。
@@ -1056,9 +1057,11 @@ function armDispatchTimer(taskId: string): void {
   }
 
 /**
- * task_reply_ack 消费回执（spec 2026-10-13 §6.1）：PM 内联消费（waitForTaskReply
- * 于回执到达 / wait_chains 缓存收割）后发往主进程，registry 据此置 delivered——
- * 杜绝 forcedExit 补投把已消费结果重投 PM。身份取该链注册时快照（与 dispatch /
+ * task_reply_ack 消费回执（spec 2026-10-13 §6.1）：PM 内联消费后发往主进程，
+ * registry 据此置 delivered——杜绝 forcedExit 补投把已消费结果重投 PM。生产
+ * 触发只剩 wait_chains 缓存收割一条（waitForTaskReply 的「回执到达」触发已随
+ * task-reply 直推退役；控制标记 injected / cycle_ended 不是回执、不发 ack）。
+ * 身份取该链注册时快照（与 dispatch /
  * abort_dispatch 事件同源）；身份缺失（回执重放 / 周期链集迟到回执）不发——
  * 宁可漏 ack 回退既有补投语义，不伪造身份。
  */
@@ -1150,10 +1153,12 @@ export function handleTaskReply(content: Record<string, unknown>): void {
         );
         return;
       }
-      // 迟到的终态回执（无等待者、不在任何周期链集）——派发不等待后这是
-      // **常态路径**（主进程只把回执推给正在跑的回合，队长空闲时几乎恒走
-      // 此路），warn 会刷日志面：降级 trace 留痕。结果不丢：主进程投递队列
-      // 按 D19 核对已读确认，未确认的回执在空闲边沿重投，子进程按需重放。
+      // 迟到的终态回执（无等待者、不在任何周期链集）——**夹具/测试面路径，
+      // 生产到不了**：直推通道退役后本函数生产无触发（见文件头），队长空闲期
+      // 落定的回执由主进程投递队列在回合启动时重放送达、忙时经注入通道进入
+      // 本进程，都不经此处。warn 会刷日志面：降级 trace 留痕。结果不丢：主
+      // 进程投递队列按 D19 核对已读确认，未确认的回执在空闲边沿重投，子进程
+      // 按需重放。
       trace('← reply: 迟到终态回执（无等待者 / 集外）', { taskId: reply.task_id, status: reply.status });
     }
     return;

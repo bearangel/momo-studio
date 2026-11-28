@@ -149,7 +149,8 @@ export interface TaskConfig {
   turnKind?: 'wake';
 }
 
-/** notifyTaskReply 的入参——camelCase（由 RouterService 从 task_reply event 转换而来） */
+/** notifyTaskReply 的入参——camelCase（旧直推时代由 RouterService 从 task_reply
+ *  event 转换而来；该转换与调用已随直推通道退役，接口仅为保留方法的形状存在） */
 export interface TaskReplyNotification {
   taskId: string;
   status: string;
@@ -1279,9 +1280,11 @@ export class AgentRunner {
   }
 
   /**
-   * 通知正在执行任务的 runtime 收到了 task_reply（来自子 agent 的回执），
-   * 通过 IPC 推给本 runner 的全部活跃子进程，由 runtime-entry 的 pendingReplies
-   * 等待逻辑按 task_id 精确匹配消费。
+   * 【生产不可达——保留方法】通知正在执行任务的 runtime 收到了 task_reply（来自
+   * 子 agent 的回执）：通过 IPC 推给本 runner 的全部活跃子进程，由 runtime-entry
+   * 的 pendingReplies 等待逻辑按 task_id 精确匹配消费。旧直推通道已退役
+   * （AL-R15）：生产回执由主进程投递队列统一送达（RouterService：忙注入 /
+   * 闲叫起 + 回合启动重放），本方法生产零调用点，仅在 mock / 测试里作为形状保留。
    *
    * 不在 runner 侧按 reply.taskId 过滤：dispatch 的 task_id 由 PM 子进程内的
    * executeDispatch 生成（buildDispatchMessage randomUUID），runner 无法感知；

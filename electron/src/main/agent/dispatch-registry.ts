@@ -4,7 +4,8 @@
 //
 // 背景：runtime 子进程每轮 task-end 即退出——PM 子进程内的 pendingReplies
 // 状态不跨轮存活。PM 回合结束后子 agent 的迟到回执在
-// RouterService.notifyTaskReply 侧因无活跃子进程被静默丢弃；PM 对子 agent
+// RouterService.notifyTaskReply 侧因无活跃子进程被静默丢弃（该直推通道现已
+// 整体退役——本注册表即其替代面）；PM 对子 agent
 // 是否仍在运行零感知（followup 盲等 9 分钟的根因）。
 //
 // 本注册表把链状态上移主进程，补齐事件驱动模型的三块基石：
@@ -267,10 +268,13 @@ export class DispatchRegistry {
 
   /**
    * 消费确认（task_reply_ack 消费，spec §6.1）：PM 子进程已内联消费该链结果
-   * （waitForTaskReply resolve / 同步等待收割）——等同已投递，永不补落行。
-   * 幂等；句柄不存在（被容量驱逐 / 迟到）no-op。
-   * 顺序保证：settle 先于子进程转发（routeTaskReply 内 applyRegistryReply 先于
-   * notifyTaskReply），ack 必然到达于 settle 之后，无需预缓存分支。
+   * ——等同已投递，永不补落行。生产 ack 只剩 wait_chains 缓存收割一条触发
+   * （旧「waitForTaskReply 回执到达 resolve」的触发已随直推通道退役）。幂等；
+   * 句柄不存在（被容量驱逐 / 迟到）no-op。
+   * 顺序保证：settle 先于 ack 到达——主进程 routeTaskReply 的 applyRegistryReply
+   * （settle）先于投递（忙注入 / 闲叫起），PM 子进程收割回执后才回 ack（旧表述
+   * 的 notifyTaskReply 直推转发已退役），故 ack 必然到达于 settle 之后，无需预
+   * 缓存分支。
    */
   markConsumed(taskId: string): void {
     const h = this.chains.get(taskId);
