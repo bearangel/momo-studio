@@ -115,8 +115,9 @@ export function InFlightPanel({ sessionId }: { sessionId: string }) {
           <p className="mb-1.5 text-xs font-medium text-primary">在途子任务（{chains.length}）</p>
           {chains.length === 0 && <p className="py-2 text-center text-xs text-tertiary">当前没有运行中的子任务</p>}
           {chains.map((c) => {
-            // 并发上限 spec §5.9：排队链优先于等待授权分支（排队链没有流，不可能在等授权）；
-            // 位次判断用 typeof 收窄——冷启动窗口数据会带值为 undefined 的键
+            // 并发上限 spec §5.9：排队链优先于等待授权分支（排队链没有流，不可能在等授权）。
+            // 位次只认数字：`in` 会把「键在、值是 undefined」（冷启动拉起窗口的真实形态）
+            // 当成有位次；null 等非数字值也一律回落
             const queued = c.queued === true;
             const waiting = c.subStreamSessionId != null ? waitingByStream.get(c.subStreamSessionId) : undefined;
             const ev = waiting?.event;

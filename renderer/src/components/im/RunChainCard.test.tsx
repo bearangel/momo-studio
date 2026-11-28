@@ -8,6 +8,7 @@
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import type { ImMessage, LaneStatus, TaskRow } from '../../ipc/types';
+import { lanePhaseStyle } from '../../lib/task-status';
 import { RunChainCard } from './RunChainCard';
 
 vi.mock('./MessageBubble', () => ({
@@ -244,10 +245,12 @@ describe('RunChainCard 排队位次（并发上限 spec §5.9）', () => {
     const badge = screen.getByTestId('lane-phase');
     // 间隔点是 U+00B7，前后各一个半角空格
     expect(badge.textContent).toBe('排队 \u00b7 前面 2 个');
-    // C2：位次徽标在 queued 相位样式上拼 gap-1（色调类仍来自 lanePhaseStyle 单源）
-    expect(badge.className).toContain('gap-1');
-    expect(badge.className).toContain('bg-surface-3');
-    expect(badge.className).toContain('text-secondary');
+    // C2：class 断言是集合相等锁——shrink-0 + gap-1 + lanePhaseStyle('queued') 全集，
+    // 多一个少一个都红（类集一致的手写串也绿：锁的是集合不是拼装来源，裁定 T11-3）
+    const badgeClasses = badge.className.split(/\s+/);
+    expect(new Set(badgeClasses)).toEqual(
+      new Set(['shrink-0', 'gap-1', ...lanePhaseStyle('queued').className.split(/\s+/)]),
+    );
     // C3：时钟图标 12px / stroke 1.75，是徽标第一个子元素
     const icon = badge.firstElementChild;
     expect(icon?.tagName.toLowerCase()).toBe('svg');
@@ -286,7 +289,9 @@ describe('RunChainCard 排队位次（并发上限 spec §5.9）', () => {
   });
 
   it('排队但没有位次：徽标仍是「排队」，同样不渲染计数区', () => {
-    // (a) live 相位 queued、位次未随帧带上（冷启动拉起子 agent 的窗口）
+    // (a) live 相位 queued、位次未随帧带上。夹具显式带值为 undefined 的 queuePosition 键——
+    // 这是冷启动拉起子 agent 窗口里推送的真实形态（主进程拼载荷时键总在），锁「位次只认数字」：
+    // `in` 判断对这种夹具会误判成有位次（typeof === 'number' / !== undefined 都正确回落）
     const noPositionStatus: LaneStatus = {
       sessionId: 'ses-collab',
       taskId: TASK_ID,
@@ -294,6 +299,7 @@ describe('RunChainCard 排队位次（并发上限 spec §5.9）', () => {
       fileChanges: 0,
       phase: 'queued',
       updatedAt: 1_700_000_000_000,
+      queuePosition: undefined,
     };
     const first = renderCard({ status: noPositionStatus });
     expect(screen.getByTestId('lane-phase').textContent).toBe('排队');

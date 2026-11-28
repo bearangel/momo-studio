@@ -70,8 +70,9 @@ export function RunChainCard({
 }: RunChainCardProps) {
   const phase = deriveLanePhase(task, status);
   const phaseStyle = lanePhaseStyle(phase);
-  // 并发上限 spec §5.9：queuePosition 只在闸门排队时出现；typeof 收窄——
-  // 冷启动窗口数据会带值为 undefined 的键，不能用 in / !== undefined 判断
+  // 并发上限 spec §5.9：queuePosition 只在闸门排队时出现。位次只认数字：
+  // `in` 会把「键在、值是 undefined」（冷启动拉起窗口的真实形态）当成有位次；
+  // null 等非数字值也一律回落
   const queuePosition = status?.queuePosition;
   const latest = messages.length > 0 ? messages[messages.length - 1]! : null;
   return (
