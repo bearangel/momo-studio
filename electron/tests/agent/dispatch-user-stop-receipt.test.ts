@@ -448,6 +448,18 @@ describe('用户停止回执（stop-truthful receipts）', () => {
     );
     expect(rowsB).toHaveLength(1);
     expect(steer).toHaveBeenCalledTimes(1); // 链 B 的注入真实发生（链 A 在判定处已抛，steer 未被触达）
+    // L40③（13-D1c）：链 B 的注入钉到内容上——目标是链 A 注册的车道流（:420
+    // 的 ss-lane-b3），六参形态与忙时注入一致（injectKind='receipt'），正文含
+    // 链 B 自己的 taskId（防「注入了链 A 的正文」这类内容张冠李戴在次数断言
+    // 下漏网）
+    expect(steer).toHaveBeenCalledWith(
+      'ss-lane-b3',
+      expect.stringContaining('T-iso-b'),
+      undefined,
+      'receipt',
+      undefined,
+      expect.objectContaining({ receipt: expect.objectContaining({ taskId: 'T-iso-b' }) }),
+    );
     expect(executeTask).not.toHaveBeenCalled(); // 注入成功不叫起
   });
 });

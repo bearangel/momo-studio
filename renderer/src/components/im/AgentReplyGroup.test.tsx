@@ -1123,6 +1123,35 @@ describe('AgentReplyGroup — 修复环第 3 轮（C-1 / R-8 / M-1 / M-2 / M-3�
     expect(status).toHaveTextContent(/^处理中 · 已调用工具 1 次 · 1 个子任务在途$/);
   });
 
+  it('L40②：含子链形态的分隔逐字锁——「已调用工具 1 次（含子链 2） · 1 个子任务在途」', () => {
+    // L40②（13-D1c）：B14 的逐字锁只覆盖 sub=0 形态——「（含子链 N）」段与
+    // 「K 个子任务在途」段之间的分隔点没有锁。补 sub>0 且在途>0 的整行锁；
+    // 子链流直接种（本用例不走 applyEventBatch，无批次重聚合替换问题）
+    const pmRow = seedCycleWithDispatch('submitted', 'active');
+    seedPmStream(pmRow, 'streaming');
+    // 子链流带 2 次工具（messageId = seedCycleWithDispatch 内 child1 的行 id）
+    useStreamStore.setState((prev) => ({
+      streams: new Map([
+        ...prev.streams,
+        [
+          'm-c1',
+          makeStream({
+            messageId: 'm-c1',
+            status: 'streaming',
+            toolCalls: [
+              { ...oneTool, callId: 'c1' },
+              { ...oneTool, callId: 'c2' },
+            ],
+          }),
+        ],
+      ]),
+    }));
+    const { getByTestId } = renderGroup([pmRow]);
+    const status = getByTestId('reply-group-status');
+    // 整行逐字：含子链段与在途段之间的 ` · `（变异「去掉补的空格」红在本断言）
+    expect(status).toHaveTextContent(/^处理中 · 已调用工具 1 次（含子链 2） · 1 个子任务在途$/);
+  });
+
   /** M-1 共用种子：无锚点会话（R-4 场景），派发段经已落库子行反查命中 t-m1 */
   function seedOrphanChainDispatch(): ImMessage {
     const pmRow = makeMsg({ id: 'm-m1', streamSessionId: 'pm-m1' });

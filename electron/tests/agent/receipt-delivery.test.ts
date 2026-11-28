@@ -379,6 +379,38 @@ describe('ReceiptDelivery 类级流程', () => {
     expect(q.heldItems('sess-1')).toEqual([]);
   });
 
+  it('L40①：注入端口**抛错**回落（B13 路径）到 hold——普通回执且回落重判时仍有在途 → 攒齐暂存', () => {
+    // B13 之后注入端口抛错按「未注入」处理、走同一 fallback 重判。上方回落
+    // （二）（三）走的是「返回 false」路径（不经 catch）——本条与下条钉
+    // **抛错**形态的 hold / drop 两个分支，防住「catch 分支不再回落」的回归
+    const { ports, wakes, setBusy, setInFlight } = mkPorts({
+      onInject: () => {
+        throw new Error('注入通道炸了（桩）');
+      },
+    });
+    const q = new ReceiptDelivery(ports);
+    setBusy(true);
+    setInFlight(2); // 回落重判时仍有在途 → 攒齐暂存
+    q.settle(mk('t-1', 'normal'));
+    expect(wakes).toHaveLength(0);
+    expect(q.heldItems('sess-1').map((i) => i.taskId)).toEqual(['t-1']);
+  });
+
+  it('L40①：注入端口**抛错**回落（B13 路径）到 drop——回落重判时周期已闭合 → 丢弃', () => {
+    const { ports, wakes, setBusy, setCycleOpen } = mkPorts({
+      onInject: () => {
+        // 抛错的同时翻转周期——模拟「注入尝试期间周期闭合」的竞态
+        setCycleOpen(false);
+        throw new Error('注入通道炸了（桩）');
+      },
+    });
+    const q = new ReceiptDelivery(ports);
+    setBusy(true);
+    q.settle(mk('t-1', 'normal'));
+    expect(wakes).toHaveLength(0);
+    expect(q.heldItems('sess-1')).toEqual([]);
+  });
+
   it('AL-R16：一个已读确认把该 (taskId, round) 的两个未确认项都标记为已确认', () => {
     const { ports, wakes, injected, setBusy } = mkPorts();
     const q = new ReceiptDelivery(ports);
