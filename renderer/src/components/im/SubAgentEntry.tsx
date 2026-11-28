@@ -10,7 +10,8 @@
 //
 // 设计纪律：
 //   - icon/label/tone 语义单源 = lib/sub-agent-entry.ts 的 entryVisualFor——
-//     本组件零映射表，只做 EntryIcon → lucide 组件的渲染映射
+//     本组件零状态映射表；EntryIcon → lucide 组件的渲染映射也收敛到
+//     entry-icon 共用模块（D5，与回执行 ReceiptRow 同一查表）
 //   - toneCls 六档与 ToolCallChip / 徽章 tone 同源（§9.2 不新造色，P3-R6：
 //     accent 取 BADGE_TONE_CLASSES.accent 同对 token、violet 沿用旧 chip 对）
 //   - 不可展开（锁 9 / §9.4）：点击整行走运行面板定位（focusChain，面板自动
@@ -19,17 +20,7 @@
 //   - 旧 chip 的活动提示 / 最后活动指示 / 每秒跳动计时器 / 自动展开 / 展开
 //     箭头均随 §9.4 退役——耗时显示随重渲染刷新（lane 推送 ≥5s/链 + 任务行
 //     事件驱动），不再本地武装 timer
-import {
-  Clock,
-  CircleCheck,
-  CircleSlash,
-  CircleX,
-  Hourglass,
-  Loader2,
-  PanelRightOpen,
-  PauseCircle,
-  Send,
-} from 'lucide-react';
+import { PanelRightOpen } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import type { AggregatedDispatch } from '../../lib/stream-aggregator';
 import {
@@ -39,11 +30,11 @@ import {
   entryVisualFor,
   firstLine,
   formatElapsed,
-  type EntryIcon,
   type EntryTone,
   type EntryVisual,
 } from '../../lib/sub-agent-entry';
 import { BADGE_TONE_CLASSES } from '../ui/Badge';
+import { ENTRY_ICON } from './entry-icon';
 import { useTaskStore } from '../../stores/task.store';
 import { useLaneStore } from '../../stores/lane.store';
 import { useRunPanelStore } from '../../stores/run-panel.store';
@@ -56,18 +47,6 @@ export interface SubAgentEntryProps {
   /** 链所属周期号（点击定位键；未分组 / 空窗 = null） */
   cycleNo: number | null;
 }
-
-/** EntryIcon → lucide 组件（纯渲染映射；语义单源在 entryVisualFor） */
-const ENTRY_ICON: Record<EntryIcon, typeof Clock> = {
-  clock: Clock,
-  loader: Loader2,
-  hourglass: Hourglass,
-  'circle-check': CircleCheck,
-  'pause-circle': PauseCircle,
-  'circle-slash': CircleSlash,
-  'circle-x': CircleX,
-  send: Send,
-};
 
 /**
  * toneCls 六档（预览 A/B 组定值——§9.2 与 ToolCallChip、徽章 tone 同源）：

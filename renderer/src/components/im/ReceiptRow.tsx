@@ -20,27 +20,17 @@
 //   Enter/Space 激活链）；淡底取 status-*-tint，左条 border-l-2 + 同色相实色
 //   （neutral 无状态色相——沿用徽章 neutral 口径 surface-3/secondary，左条取
 //   中性 border-strong）。
-import {
-  CircleCheck,
-  CircleSlash,
-  CircleX,
-  Hourglass,
-  Loader2,
-  PanelRightOpen,
-  PauseCircle,
-  Clock,
-  Send,
-} from 'lucide-react';
+import { PanelRightOpen } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import { parseReceiptMeta } from '../../lib/receipt-meta';
 import { formatHHmm } from '../../lib/time';
 import {
   formatElapsed,
   receiptRowModel,
-  type EntryIcon,
   type EntryTone,
 } from '../../lib/sub-agent-entry';
 import { BADGE_TONE_CLASSES } from '../ui/Badge';
+import { ENTRY_ICON } from './entry-icon';
 import type { ImMessage } from '../../ipc/types';
 import { useTaskStore } from '../../stores/task.store';
 import { useRunPanelStore } from '../../stores/run-panel.store';
@@ -53,18 +43,6 @@ export interface ReceiptRowProps {
   /** 链所属周期号（点击定位键；未分组 / 空窗 = null） */
   cycleNo: number | null;
 }
-
-/** EntryIcon → lucide 组件（纯渲染映射；语义单源在 receiptRowModel——与 SubAgentEntry 同形查表） */
-const ENTRY_ICON: Record<EntryIcon, typeof Clock> = {
-  clock: Clock,
-  loader: Loader2,
-  hourglass: Hourglass,
-  'circle-check': CircleCheck,
-  'pause-circle': PauseCircle,
-  'circle-slash': CircleSlash,
-  'circle-x': CircleX,
-  send: Send,
-};
 
 /**
  * 回执行 tone → 左条 border 类（§7.3「左侧 2px 同色相实色内嵌条」）：容器 className
