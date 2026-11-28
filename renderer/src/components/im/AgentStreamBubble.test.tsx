@@ -994,8 +994,11 @@ describe('AgentStreamBubble — 流族计数接线（spec §8.2 D4）', () => {
     // 3 派单 1 终态（completed）→ 在途 = 3-1 = 2；子链 32+30+54 = 116
     const { pmStream, pmMsg } = seedFamily('streaming', ['completed', 'executing', 'executing']);
     render(<AgentStreamBubble stream={pmStream} message={pmMsg} />);
+    // B16（13-D1b）：在途段与计数段之间的间隔点逐字锁（与 B14 / 9a6a82b3 同形）
+    // ——此前第二个 `·` 前缺空格（「已调用工具 95 次（含子链 116）· 2 个子任务
+    // 在途」）。^…$ 全行锚定（变异「去掉补的空格」红在本断言）
     expect(
-      screen.getByText(/处理中 · 已调用工具 95 次（含子链 116）· 2 个子任务在途/),
+      screen.getByText(/^处理中 · 已调用工具 95 次（含子链 116） · 2 个子任务在途$/),
     ).toBeInTheDocument();
   });
 

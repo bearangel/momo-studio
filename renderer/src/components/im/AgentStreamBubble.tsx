@@ -16,7 +16,7 @@
 //   - segments 先经 groupToolSegments 分组（连续只读工具合并 context-group）
 //   - MessageFrame 补时间戳；终态显示消息级复制按钮（hover 气泡显形）
 // v2.1 D4 计数聚合（spec 2026-10-13 §8.2）：
-//   - 状态行计数族化：流式「处理中 · 已调用工具 X 次（含子链 Y）· Z 个子任务在途」，
+//   - 状态行计数族化：流式「处理中 · 已调用工具 X 次（含子链 Y） · Z 个子任务在途」，
 //     终态保留「工具 X 次（含子链 Y）」摘要（数据来自 stream-family，roll 不归零）
 // P3 气泡断开衔接（spec 2026-11-24-single-turn-response §9.1 衔接段，P3-R4/R5）：
 //   - rolled 旧气泡（本行 ssi 被 '#roll<N>' 行覆盖）：状态标签改「已收到你的补充，
@@ -399,7 +399,7 @@ export function StreamStatusRow({ stream, message, labelOverride }: {
       : `已调用工具 ${familyCount.own} 次`;
   const streamingLabel =
     familyTotal > 0
-      ? `处理中 · ${countText}` + (inFlightSubs > 0 ? `· ${inFlightSubs} 个子任务在途` : '')
+      ? `处理中 · ${countText}` + (inFlightSubs > 0 ? ` · ${inFlightSubs} 个子任务在途` : '')
       : '处理中';
 
   // 断开衔接文案覆盖（rolled 旧行）：文案覆盖要求 stream.status 已落 done，而
