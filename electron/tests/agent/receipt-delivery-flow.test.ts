@@ -16,10 +16,12 @@
 //     取 prompt（B19 N7）
 //   · Task 13-D2b：清单句 title 非空时优先取 title（B21）；修复环 1 补——
 //     纯空白的 title 不作清单句，回落 prompt 的第一个非空行（B21 补）
-//   · Task 13-E1（L44）：B20 流程锁重做载体——「子发起链 t-9」在生产到不了
-//     （派发入口三道门都拒绝非 leader），换成生产可达的 natural 闭合载体：
-//     AL-R35 放过的已代问链（needs_input 裁决等待）在闭合后被 cancelChain
-//     落回执（B20 用例）
+//   · Task 13-E1（L44）：B20 流程锁的闭合载体必须是生产可达的——「子发起链
+//     t-9」与「占道挂起窗口里的 natural 闭合」都生产到不了（前者派发入口三道
+//     门都拒绝非 leader；后者空闲边沿只源于回合收尾同步链，占道在握、车道未
+//     登记的窗口里没有回合收尾边沿），换成生产可达的硬超时闭合载体：周期 1
+//     代问链按 AL-R35 放过 → 周期 2 撞车叫起挂占道循环 c 步期间硬超时闭合
+//     清队列 → 闭合后 cancelChain 落回执重建状态（B20 用例）
 //   · Task 13-E1（B22）：parsed 分支的纯空白 title 不作清单句——回落 prompt
 //     首行（配合法 options、parse 放行的形态；B21 补用例只覆盖 parse 整体
 //     拒绝侧）；副作用格——空白 title + prompt 缺失（parse 整体拒绝）清单句
@@ -72,10 +74,10 @@ import {
   RECEIPT_READ_EVENT_TYPE,
 } from '../../src/main/agent/dispatch';
 import { RouterService, type InternalEvent } from '../../src/main/agent/router-service';
-import { registerLane, clearLaneIfMatch, tryClaimLane, getLaneOf, __clearLaneForTest } from '../../src/main/agent/session-lane';
+import { registerLane, clearLaneIfMatch, tryClaimLane, getLaneOf, hasLaneClaim, __clearLaneForTest } from '../../src/main/agent/session-lane';
 import { hasOpenCycle } from '../../src/main/agent/cycle-state';
-import { insertHumanRequest } from '../../src/main/storage/tasks/human-requests-repo';
-import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
+import { requestHumanFromAgent } from '../../src/main/agent/tools/task-tools';
+import { updateGlobalSettings } from '../../src/main/settings/crud';
 import { logger } from '../../src/main/logger';
 import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
 import { __resetCycleStateForTest } from '../../src/main/agent/dispatch-wait';
@@ -269,18 +271,6 @@ function leaderRoundEnded(streamSessionId: string, sessionId: string = sess1): v
 
 function hasReceiptRowIn(sessionId: string, taskId: string): boolean {
   return hasReceiptRow(sessionId, taskId, 1);
-}
-
-/** 真实锚点行 rowid（生产 payloadJson.cycleRef 的对账键——B20 代问卡按生产形状构造） */
-function anchorRowIdOf(sessionId: string): number {
-  const row = getDb()
-    .prepare(
-      `SELECT rowid AS rid FROM messages
-       WHERE session_id = ? AND sender = 'system' AND event_type = 'cycle_anchor' LIMIT 1`,
-    )
-    .get(sessionId) as { rid: number } | undefined;
-  if (!row) throw new Error('锚点行不存在');
-  return row.rid;
 }
 
 beforeEach(() => {
@@ -696,78 +686,111 @@ describe('receipt-delivery-flow 忙时注入与占道循环（AL-R9 / D20）', (
     await expectWakeCount(0); // 已确认 → 零重投
   });
 
-  it('B20：撞车叫起等登记期间周期 natural 闭合（队列已清）→ 迟到的第 2 趟登记不生效——闭合后零次叫起', async () => {
-    // B20（13-D2a 评审 / B18 的残余窗口；L44 重做载体 2026-11-28）：B18 只挡
-    // 「闭合后无任何落定」的迟到登记——闭合与迟到登记之间若有回执经 settle 进
-    // 队列，settle 首句的 stateOf 会重建状态，旧批照样登记并在收尾边沿重投。
-    // 流程级锁（类级锁见 receipt-delivery ④ 的 B20 用例）。
+  it('B20：撞车叫起等登记期间周期硬超时闭合（队列已清）→ 迟到的第 2 趟登记不生效——闭合后零次叫起', async () => {
+    // B20（13-D2a 评审 / B18 的残余窗口；L44 修复环 1 如实改标载体 2026-11-28）：
+    // B18 只挡「闭合后无任何落定」的迟到登记——闭合与迟到登记之间若有回执经
+    // settle 进队列，settle 首句的 stateOf 会重建状态，旧批照样登记并在收尾
+    // 边沿重投。流程级锁（类级锁见 receipt-delivery ④ 的 B20 用例）。
     //
-    // 载体 = 生产可达的 natural 闭合（L44：此前的「子发起链 t-9」夹具在生产
-    // 到不了——运行时派发入口三道门都拒绝非 leader，派发者恒为会话 leader；
-    // 「硬超时闭合」形态也组不出来，timeout 闭合一律中止周期集内全部在途链）：
-    // 链 t-2 队长已代问（pending question 绑链 + 周期号一致的 cycleRef，生产
-    // request_human 形态）且 needs_input 裁决等待（registry in_flight、不计
-    // 在途）→ 队长回合正常收尾的空闲边沿判无未决 → endCycle('natural') 放过
-    // t-2（AL-R35：已代问的链不随周期闭合中止，cycle-lifecycle）→ 周期闭合
-    // 清投递队列。闭合后用户在链 chip 上点取消（IPC dispatch:cancelChain 的
-    // 服务入口 cancelChain）落回执 → settle 判 drop 只落行，但 stateOf 已重建
-    // 状态、t-2(cancelled) 的键入处理集。撞车叫起苏醒后第 2 趟注入成功，登记
-    // 被「该键仍在处理集」条件拦下（重建的状态不含 t-1 的键）→ 收尾空闲边沿
-    // 零次叫起。变异（摘键存在条件）→ 空闲边沿重投叫起一次（重投派发走 d 步
-    // ——registerLane 已收口占道，同 D19 用例形态）
-    // ① 周期开启：t-1 承载撞车批，t-2 承载 AL-R35 放过链
-    await dispatchIn(sess1, 't-1');
+    // 载体可达性（为什么是硬超时、不是 natural）：空闲边沿（onPmIdle）只有一
+    // 个来源——回合收尾的同步链（agent-runner maybeFireIdle :510/:797/:1084 →
+    // notifyRunnerIdle router-service:130 → router-bootstrap :84 → onPmIdle），
+    // 而回合收尾的车道让步（clearLaneIfMatch）与 maybeFireIdle 同在收尾同步块
+    // 里（:506→:510）；已登记的回合挡住占道（session-lane tryClaimLane 查在跑
+    // 表），所以「占道在握、车道未登记」的窗口里不可能有回合收尾边沿——叫起
+    // 挂在占道循环 c 步等登记期间，natural 闭合到不了（本用例旧载体直接调
+    // svc.onPmIdle 驱动闭合，生产无对应事件——夹具面，13-E 修复环 1 改建）。
+    // 生产可达的闭合 = 硬超时看门狗：定时器驱动（armCycleHardTimeout 的
+    // setTimeout → onCycleHardTimeout 真实入口），与回合生命周期解耦，可落在
+    // 挂起窗口里；硬超时只中止本周期链集的在途链（endCycle b 步按锚点链集
+    // 过滤），上一周期 AL-R35 放过的 t-2 不在其中。逐步事件来源见报告。
+    // ── 周期 1：队长就 t-2 代问 → natural 闭合按 AL-R35 放过 t-2 ──
     await dispatchIn(sess1, 't-2');
-    // ② 队长就 t-2 代问（卡按生产形状：绑链、绑活动 run〔AL-R36〕、cycleRef
-    //    指本周期锚点行）→ needs_input 裁决等待（例外立即叫起）
-    const activeRun = getActiveRun('t-2');
-    insertHumanRequest({
+    // 队长代问走生产入口 requestHumanFromAgent（cycleRef / runId 绑定自动落，
+    // 与 IPC dispatch:cancelChain 同为真实服务入口——不手写 payload）
+    requestHumanFromAgent({
       sessionId: sess1,
       kind: 'question',
       title: '验收口径',
       prompt: '按原口径验收吗？',
-      taskId: 't-2',
-      ...(activeRun ? { runId: activeRun.id } : {}),
-      payloadJson: JSON.stringify({ cycleRef: { cycleNo: 1, anchorRowId: anchorRowIdOf(sess1) } }),
+      relatedTaskId: 't-2',
     });
     await settleIn(sess1, 't-2', 'needs_input');
     await expectWakeCount(1); // 前提自证：代问例外已叫起（下称 wake #1）
     // wake #1 派发完全落地（executeTask resolve 后 registerLane 注册车道、收口
-    // 占道标记）——不等稳，④ 的 tryClaimLane 会撞上尚未收口的占道标记
+    // 占道标记）——不等稳，后面的用户插话派发会撞上尚未收口的占道标记
     await vi.waitFor(() => { if (getLaneOf(sess1, 'inst-pm') === null) throw new Error('wake #1 车道未注册'); });
-    // ③ wake #1 回合真实收尾（正常收尾：清车道条目 + 活跃归零）——t-1 纯在途，
-    //    闭合判定被在途计数挡住
+    // wake #1 回合真实收尾（正常收尾：清车道条目 + 活跃归零）→ 空闲边沿闭合：
+    // t-2 已代问（规则 1.5 判已表态）→ natural 闭合，AL-R35 放过 t-2
     leaderRoundEnded(lastWake().streamSessionId);
     svc.onPmIdle(sess1, 'inst-pm', false, 0, 'stop');
-    // ④ 占道在握（生产 S2 形态：tryClaimLane 在握、activeTasks 未置）
-    const release = tryClaimLane(sess1, 'inst-pm');
-    expect(release).not.toBeNull();
-    // ⑤ t-1 失败 → 例外立即 → 判空闲 → 叫起 → 占道循环 c 步等登记（撞车挂起）
+    // 前提自证 A（其一）：周期 1 闭合确已发生、t-2 未被中止（它是「闭合后仍能
+    // 落回执的链」的载体——路由层若收紧，这里先红，锁不会静默退化）
+    expect(hasOpenCycle(sess1).open).toBe(false);
+    expect(dispatchRegistry.get('t-2')?.status).toBe('in_flight');
+    // ── 周期 2：硬超时 1 分钟（真实看门狗定时器，fake timers 推进到点）──
+    updateGlobalSettings({ cycleHardTimeoutMin: 1 });
+    vi.useFakeTimers();
+    await dispatchIn(sess1, 't-1'); // 新锚点 → 周期 2 开启 → 看门狗武装
+    // 队长开新回合（用户插话，routeUserChat 真实入口）：executeTask 挂起模拟
+    // 「占道在握、车道未登记」的生产窗口（warmPool.acquire 的异步间隙——
+    // 生产里活跃表置位与车道登记都发生在 executeTask 内/后，见 dispatchChatTask）
+    let releaseUserTurn!: () => void;
+    const userTurnGate = new Promise<void>((resolve) => { releaseUserTurn = resolve; });
+    let userTurnStreamId = '';
+    pm.executeTask.mockImplementationOnce((task: TaskConfig) =>
+      userTurnGate.then(() => {
+        userTurnStreamId = task.streamSessionId; // 生产流 id 在 TaskConfig（input 缺省即 randomUUID）
+        pm.setActiveForSession(true, sess1); // 生产 executeTask 派发即置忙（F5）
+        return { streamSessionId: task.streamSessionId };
+      }),
+    );
+    void svc.routeUserChat({ sessionId: sess1, assignmentId: 'inst-pm', body: '用户插话' });
+    await vi.advanceTimersByTimeAsync(1); // 只冲微任务（60s 看门狗未到点）
+    expect(hasLaneClaim(sess1, 'inst-pm')).toBe(true); // 前提自证：占道在握、车道未登记
+    // t-1 失败 → 例外立即 → 判空闲（回合未置忙）→ 叫起 → 占道循环 c 步等登记
+    //（撞车挂起，批次 [t-1 failed]）
     await settleIn(sess1, 't-1', 'failed');
     expect(pm.steer).toHaveBeenCalledTimes(0); // 登记前不注入
     expect(wakeCount()).toBe(1); // 仍是 wake #1——撞车叫起不另派回合
-    // ⑥ 队长回合正常收尾 → 空闲边沿闭合：t-1 已表态（failed）、t-2 已代问
-    //    （规则 1.5 判已表态）→ 无未决 → natural 闭合，AL-R35 放过 t-2，
-    //    投递队列整份清除
-    svc.onPmIdle(sess1, 'inst-pm', false, 0, 'stop');
-    // 前提自证：闭合确已发生；t-2 被放过（仍在途——「闭合后仍能落回执的链」
-    // 的生产可达形态。路由层若收紧，这两行先红，锁不会静默退化）
+    // 周期 2 硬超时到点（onCycleHardTimeout 真实入口，定时器直火——落在挂起
+    // 窗口里）：先清投递队列（整份作废）→ endCycle('timeout')（本周期链集
+    // {t-1} 已落定、无在途可中止；上一周期的 t-2 不在链集内不被中止）→ 队长
+    // 流不可注入 → 超时收尾叫起（同样挂 c 步等登记）
+    await vi.advanceTimersByTimeAsync(60_000);
+    vi.useRealTimers();
+    // 前提自证 A（其二）：硬超时闭合确已发生、t-2 仍未被中止（两个周期都闭合，
+    // t-2 是「闭合后仍能落回执」的唯一活链）
     expect(hasOpenCycle(sess1).open).toBe(false);
     expect(dispatchRegistry.get('t-2')?.status).toBe('in_flight');
-    // ⑦ 闭合后用户取消该链 → 落回执 → settle 判 drop 只落行，stateOf 重建
-    //    状态、t-2(cancelled) 键入处理集
+    // 闭合后用户取消上一周期放过的链（IPC dispatch:cancelChain 的服务入口——
+    // 用户在链 chip 上点取消）→ 落回执 → settle 判 drop 只落行，但 stateOf 已
+    // 重建状态、t-2(cancelled) 的键入处理集
+    const settleSpy = vi.spyOn(svc.__receiptDeliveryForTest(), 'settle');
     expect(svc.cancelChain({ taskId: 't-2' }).status).toBe('cancelled');
+    // 前提自证 B（状态确已重建）：settle 收到 t-2#1#cancelled，且重建的队列
+    // 状态处理集恰含该键、不含已随周期作废旧批的键（变异：路由层不投递 /
+    // 队列层不落状态 → 两断言各红）
+    expect(settleSpy).toHaveBeenCalledWith(expect.objectContaining({ key: 't-2#1#cancelled' }));
+    expect(svc.__receiptDeliveryForTest().__processedKeysForTest(sess1)).toEqual(['t-2#1#cancelled']);
     expect(dispatchRegistry.get('t-2')?.status).toBe('done'); // 止损落定形态
     expect(hasReceiptRow(sess1, 't-2', 1, 'cancelled')).toBe(true); // cancelled 行已落
-    // ⑧ 用户回合完成登记（无条件收口占道）+ 置忙——撞车叫起苏醒，第 2 趟 a 步注入
-    registerLane(sess1, { taskId: null, streamSessionId: 'ssi-b20', assignmentId: 'inst-pm' });
-    pm.setActiveForSession(true, sess1);
-    await vi.waitFor(() => { if (pm.steer.mock.calls.length !== 1) throw new Error(`steer=${pm.steer.mock.calls.length}`); });
-    // 前提自证：注入发生；登记被键条件拦下（重建的状态只含 t-2(cancelled) 的键）
-    expect(pm.steer).toHaveBeenCalledTimes(1);
-    // ⑨ 撞车回合收尾（子进程未回已读）→ 收尾空闲边沿：闭合后零次叫起
-    leaderRoundEnded('ssi-b20');
+    // 用户回合完成登记（executeTask resolve → registerLane 无条件收口占道并
+    // 唤醒两趟挂起的叫起）：回执批走 a 步 §6.8 注入；超时收尾叫起走普通插话
+    // 注入。撞车回执的登记被「该键仍在处理集」条件拦下（重建的状态只含
+    // t-2(cancelled) 的键）
+    releaseUserTurn();
+    await vi.waitFor(() => { if (pm.steer.mock.calls.length !== 2) throw new Error(`steer=${pm.steer.mock.calls.length}`); });
+    // 前提自证：注入恰 2 次（回执批 + 超时收尾插话），两趟叫起都被吸收不另派回合
+    expect(pm.steer).toHaveBeenCalledTimes(2);
+    expect(wakeCount()).toBe(1);
+    // 用户回合真实收尾（子进程未回已读）→ 收尾空闲边沿：闭合后零次叫起
+    leaderRoundEnded(userTurnStreamId);
     svc.onPmIdle(sess1, 'inst-pm', false, 0, 'stop');
+    // 先冲净微任务再断言：变异形态下本边沿会重投叫起（纯微任务链——宏任务
+    // 边界前必已落地），直接 waitFor 会被「当前计数恰为 1」首查放过（漏掉
+    // 迟到的重投派发）
+    await new Promise<void>((resolve) => setImmediate(resolve));
     await expectWakeCount(1); // 全程仅 wake #1——锁本体：迟到的登记不生效
   });
 
@@ -1359,13 +1382,15 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
     expect(lastWake().body.split('\n')).toContain('- t-blanktitle（待你裁决）：先回答范围问题再动手');
   });
 
-  it('B22：纯空白 title 配合法 options（parse 放行）→ 清单句仍回落 prompt，不作回执模板首行', async () => {
-    // B22（13-D2b 复审，13-E1）：B21 补用例的 options 是非法的（parse 整体拒绝、
-    // 走 else 分支回落）——「title 纯空白 + options 合法」时 parseAdjudicationBody
-    // 的 length===0 门放行，parsed 分支此前直接 listLine=parsed.title（'   '），
-    // itemLine 兜底回落回执正文第一个非空行 = 外层模板首行「【dispatch 回执自动
-    // 送达】任务链…待你裁决…」（B6 要消除的重复标题形态）。修法与 else 分支
-    // B21 同方向：parsed 分支里 title 修剪后为空 → 回落 prompt 的第一个非空行。
+  it('B22：纯空白 title 配合法 options（parse 放行）→ 清单句仍回落 prompt，不重复内层通知标题', async () => {
+    // B22（13-D2b 复审，13-E1；13-E 修复环 1 注释改准）：B21 补用例的 options
+    // 是非法的（parse 整体拒绝、走 else 分支回落）——「title 纯空白 + options
+    // 合法」时 parseAdjudicationBody 的 length===0 门放行，parsed 分支此前直接
+    // listLine=parsed.title（'   '），itemLine 兜底回落回执正文第一个非空行 =
+    // 内层通知标题「【需裁决】任务链 t-…（第 1 轮）：<空白 title>」（清单句里
+    // 任务号与「裁决」各写两遍——AL-R37 要消除的形态；修前版本确实含该串，
+    // 见下方否定断言）。修法与 else 分支 B21 同方向：parsed 分支里 title 修剪
+    // 后为空 → 回落 prompt 的第一个非空行。
     // 变异「parsed 分支摘掉 trim 门（listLine=parsed.title）」→ 红在下方断言
     await dispatchIn(sess1, 't-blanktitle-okopt');
     await svc.routeEvent(
@@ -1386,9 +1411,9 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
       'owner', null, 'inst-pm',
     );
     await expectWakeCount(1);
-    // 清单句 = prompt 首行；外层模板首行「【dispatch 回执自动送达】…」不进清单行
+    // 清单句 = prompt 首行；内层通知标题「【需裁决】任务链 …」不进清单行
     expect(lastWake().body.split('\n')).toContain('- t-blanktitle-okopt（待你裁决）：先回答范围问题再动手');
-    expect(lastWake().body).not.toContain('（待你裁决）：【dispatch 回执自动送达】');
+    expect(lastWake().body).not.toContain('（待你裁决）：【需裁决】任务链');
   });
 
   it('B22 副作用格：纯空白 title 且 prompt 缺失（parse 整体拒绝）→ 清单句为原始 JSON 首行（与空 title 既有行为对齐）', async () => {

@@ -553,4 +553,11 @@ export class ReceiptDelivery {
   heldItems(sessionId: string): ReceiptItem[] {
     return [...(this.states.get(sessionId)?.held ?? [])];
   }
+
+  /** 读已处理键快照（流程测试读队列状态，只读——B20 流程锁的前提自证「状态
+   * 确已重建」用：闭合清队列后经 settle 惰性重建的状态里，处理集应恰含迟到
+   * 落定那条的键、不含已随周期作废旧批的键） */
+  __processedKeysForTest(sessionId: string): string[] {
+    return [...(this.states.get(sessionId)?.processedKeys ?? [])];
+  }
 }
