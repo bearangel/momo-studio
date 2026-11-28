@@ -4,8 +4,9 @@
 // executor 的 kickoff 依赖在此注入（sendUserMessage 包装）——避免 executor
 // → im/session-service → task/activation → executor 的 import 环。
 import { TaskScheduler } from './scheduler';
-import { taskExecutor, type ExecutorDeps } from './executor';
+import { taskExecutor, notifyExecutor, type ExecutorDeps } from './executor';
 import { sendUserMessage, broadcastSessionListChanged } from '../im/session-service';
+import { dispatchGate } from '../agent/dispatch-concurrency-gate';
 import { isQuotaResumePending } from './quota-resume';
 import { resumeTask } from './resume';
 import { logger } from '../logger';
@@ -60,6 +61,10 @@ export function initTaskRuntime(opts?: InitTaskRuntimeOpts): void {
     // K10：自动放行新建执行会话 → 通知 renderer 刷新会话列表
     onSessionListChanged: broadcastSessionListChanged,
   });
+
+  // 并发上限 spec §5.12：闸门归还名额后若仍有空位，立即让 executor 重新评估——
+  // 等待中的配额续跑不必等 30 秒的兜底扫描。
+  dispatchGate.setCapacityFreedListener(() => notifyExecutor());
 
   scheduler.start();
   taskExecutor.start();

@@ -22,6 +22,8 @@ vi.mock('../../src/main/im/session-service', () => ({
 import { resumeTask } from '../../src/main/task/resume';
 import { sendUserMessage } from '../../src/main/im/session-service';
 import { initTaskRuntime, stopTaskRuntime } from '../../src/main/task/runtime-init';
+import { taskExecutor } from '../../src/main/task/executor';
+import { dispatchGate, __resetDispatchGateForTest } from '../../src/main/agent/dispatch-concurrency-gate';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { getTask } from '../../src/main/storage/tasks/repo';
 import { insertSession } from '../../src/main/storage/sessions/repo';
@@ -102,5 +104,40 @@ describe('runtime-init kickoff 分流：配额续跑行走 resumeTask（task-dri
 
     expect(sendUserMessage).toHaveBeenCalledTimes(1);
     expect(resumeTask).not.toHaveBeenCalled();
+  });
+});
+
+// ── 装配：闸门容量释放监听接到 notifyExecutor（并发上限 spec 2026-11-28 §5.12）──
+// 语义：initTaskRuntime 在 taskExecutor.init 之后调用 setCapacityFreedListener——
+// 闸门归还名额并补位之后若仍有空位，立即让 executor 重新评估，等待中的配额续跑
+// 不必等 30 秒的兜底扫描。闸门用真实单例（用例后 __resetDispatchGateForTest 清态）。
+describe('runtime-init 装配：容量释放监听接到 notifyExecutor（并发上限 spec §5.12）', () => {
+  afterEach(() => {
+    __resetDispatchGateForTest();
+  });
+
+  it('装配：容量释放监听接到 notifyExecutor', () => {
+    // 上限 1 的供应商行（capFor 直查库，闸门不读 provider-crud）
+    getDb()
+      .prepare(
+        `INSERT INTO model_providers (id, name, base_url, api_key_ref, default_model, is_default, platform, preset_key, last_verified_at, max_concurrency)
+         VALUES ('prov-1', '供应商-prov-1', 'https://example.invalid/v1', 'ref-prov-1', NULL, 0, 'openai', NULL, NULL, 1)`,
+      )
+      .run();
+    initTaskRuntime(); // 装配点：setCapacityFreedListener(() => notifyExecutor())
+
+    const notifySpy = vi.spyOn(taskExecutor, 'notify');
+    try {
+      expect(
+        dispatchGate.admitOrEnqueue({ taskId: 'g1', providerId: 'prov-1', start: async () => {} }),
+      ).toMatchObject({ queued: false, acquired: true }); // 有效在跑数 0 < 1
+
+      dispatchGate.release('g1'); // 归还后 hasFreeCapacity 为真 → 监听器触发 → notify
+
+      expect(notifySpy).toHaveBeenCalledTimes(1);
+    } finally {
+      notifySpy.mockRestore();
+      stopTaskRuntime();
+    }
   });
 });

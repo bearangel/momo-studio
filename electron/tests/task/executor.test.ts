@@ -16,6 +16,9 @@ import { setTaskRelations } from '../../src/main/task/relations';
 import { insertSession } from '../../src/main/storage/sessions/repo';
 import { TaskExecutor, taskExecutor } from '../../src/main/task/executor';
 import type { ExecutorDeps } from '../../src/main/task/executor';
+import { startRun, enterWaitingHuman } from '../../src/main/task/lifecycle-runs';
+import { dispatchGate, __resetDispatchGateForTest } from '../../src/main/agent/dispatch-concurrency-gate';
+import { logger } from '../../src/main/logger';
 
 /**
  * startTask 抛错路径回归锁专用：模块级 mock + 闭包开关。
@@ -604,5 +607,207 @@ describe('TaskExecutor.admitOnce 闸门排队行排除（dispatchQueue 标记）
     expect(row.status, '排队权归闸门——不按配额续跑拾起').toBe('assigned');
     expect(row.errorMessage).toBeNull();
     expect(kickoff).not.toHaveBeenCalled();
+  });
+});
+
+// ── 配额续跑让位（并发上限 spec 2026-11-28-dispatch-provider-concurrency §5.12）──
+// 语义：带 quotaRetryCount 标记、到点的 assigned 派发行在 launch 放行前，先看目标
+// agent 所在供应商的有效在跑数（闸门在跑 ∪ 库口径在跑）；已满则跳过本轮——行保持
+// assigned，由下一轮评估重试（任务结束的 notifyExecutor / 闸门归还名额的容量释放
+// 监听 / 30s 兜底扫描）。只对「派发来源 + 带配额标记」生效：看板行不受影响；闸门
+// 排队行（dispatchQueue 标记）在 peekNextAssigned 已排除，到不了这里。
+// 夹具照 dispatch-concurrency-gate.test.ts：真实 SQLite + 真实 insertTask/startRun
+// 建库口径在跑轮次；闸门是真实单例（用例间 __resetDispatchGateForTest 防串状态）。
+
+/** 直接 INSERT 供应商行（不走 createProvider——它写 keychain，本套件不需要密钥） */
+function insertProviderRow(id: string, maxConcurrency: number): void {
+  getDb()
+    .prepare(
+      `INSERT INTO model_providers (id, name, base_url, api_key_ref, default_model, is_default, platform, preset_key, last_verified_at, max_concurrency)
+       VALUES (?, ?, 'https://example.invalid/v1', ?, NULL, 0, 'openai', NULL, NULL, ?)`,
+    )
+    .run(id, `供应商-${id}`, `ref-${id}`, maxConcurrency);
+}
+
+/** 种一个成员行：agent 定义（model_provider_id 指向供应商）+ ws1 成员（照闸门套件的夹具） */
+function seedProviderMember(instanceId: string, providerId: string): void {
+  const db = getDb();
+  db.prepare(
+    `INSERT INTO agent_definitions
+       (id, name, slug, version, runtime, system_prompt, default_tools, default_mcps,
+        default_skills, source, description, icon_emoji, model_provider_id, model_name, task_driven)
+     VALUES (?, ?, ?, '1.0.0', 'declarative', 'p', '[]', '[]', '[]', 'custom', '', '🤖', ?, 'm', 1)`,
+  ).run(instanceId, instanceId, instanceId, providerId);
+  db.prepare(
+    `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
+     VALUES (?, 'ws1', ?, ?)`,
+  ).run(instanceId, instanceId, `agent-${instanceId}`);
+}
+
+/** 种一条「在跑的派发轮」：真实 insertTask（origin=dispatch、in_progress）+ 真实 startRun
+ * （事务内建 running run + current_run_id 回写）——与生产 startTask 落出的库内形状一致 */
+function seedActiveDispatchRound(taskId: string, instanceId: string): void {
+  insertTask({
+    id: taskId,
+    workspaceId: 'ws1',
+    title: `派发 ${taskId}`,
+    creatorUserId: '@o',
+    origin: 'dispatch',
+    status: 'in_progress',
+    assigneeAgentId: instanceId,
+  });
+  startRun(taskId);
+}
+
+/** 种一条到点的配额续跑行：assigned 派发行 + quotaRetryCount 标记 + scheduled_at 已到点
+ *（handleQuotaFailureSettle 排队形态；insertTask 不落 routingJson 列，经 updateTask 原样透传）*/
+function seedDueResumeTask(taskId: string, instanceId: string): void {
+  insertTask({
+    id: taskId,
+    workspaceId: 'ws1',
+    title: `配额续跑 ${taskId}`,
+    creatorUserId: 'agent:inst-pm',
+    assigneeAgentId: instanceId,
+    status: 'assigned',
+    origin: 'dispatch',
+    scheduledAt: Date.now() - 1000, // 续跑时刻已到
+  });
+  updateTask(taskId, { routingJson: JSON.stringify({ quotaRetryCount: 1 }) });
+}
+
+/** 闸门补位启动经 Promise.resolve().then 投到微任务——setTimeout(0) 前全部微任务跑完 */
+function flushGateLaunch(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+describe('TaskExecutor.admitOnce 配额续跑让位（供应商并发上限 spec §5.12）', () => {
+  beforeEach(() => {
+    __resetDispatchGateForTest();
+  });
+  afterEach(() => {
+    __resetDispatchGateForTest();
+  });
+
+  it('供应商已满：带配额标记的派发行被跳过并保持 assigned，sendKickoff 未被调用', async () => {
+    insertProviderRow('prov-1', 1);
+    seedProviderMember('inst-sub', 'prov-1');
+    seedActiveDispatchRound('r-running', 'inst-sub'); // 库口径在跑 1 = 上限
+    seedDueResumeTask('r-resume', 'inst-sub');
+    const kickoff = vi.fn().mockResolvedValue(undefined);
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    taskExecutor.init({ sendKickoff: kickoff, getGlobalMax: () => 3 });
+    try {
+      await taskExecutor.admitOnce();
+
+      expect(kickoff).not.toHaveBeenCalled();
+      expect(getTask('r-resume')!.status).toBe('assigned');
+      expect(infoSpy.mock.calls.some((c) => c[0] === '配额续跑让位：供应商并发已满')).toBe(true);
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+
+  it('有空位时同一行照常启动', async () => {
+    insertProviderRow('prov-1', 1);
+    seedProviderMember('inst-sub', 'prov-1');
+    seedDueResumeTask('r-resume', 'inst-sub'); // 无在跑轮 → 有效在跑数 0 < 上限
+    const kickoff = vi.fn().mockResolvedValue(undefined);
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    taskExecutor.init({ sendKickoff: kickoff, getGlobalMax: () => 3 });
+    try {
+      await taskExecutor.admitOnce();
+
+      expect(kickoff).toHaveBeenCalledTimes(1);
+      expect(kickoff.mock.calls[0]![0].taskId).toBe('r-resume');
+      expect(getTask('r-resume')!.status).toBe('in_progress');
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+
+  it('看板行不受影响', async () => {
+    insertProviderRow('prov-1', 1);
+    seedProviderMember('inst-sub', 'prov-1');
+    seedActiveDispatchRound('r-running', 'inst-sub'); // 供应商已满
+    // 看板任务：非派发来源，assignee 是同一个子 agent 实例（同一供应商）
+    insertTask({
+      id: 'r-board',
+      workspaceId: 'ws1',
+      title: '看板任务',
+      creatorUserId: 'o',
+      assigneeAgentId: 'inst-sub',
+      status: 'assigned',
+    });
+    const kickoff = vi.fn().mockResolvedValue(undefined);
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    taskExecutor.init({ sendKickoff: kickoff, getGlobalMax: () => 3 });
+    try {
+      await taskExecutor.admitOnce();
+
+      expect(kickoff).toHaveBeenCalledTimes(1);
+      expect(kickoff.mock.calls[0]![0].taskId).toBe('r-board');
+      expect(getTask('r-board')!.status).toBe('in_progress');
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+
+  it('被拦下的候选在一轮里只评估一次，不热循环', async () => {
+    insertProviderRow('prov-1', 1);
+    seedProviderMember('inst-sub', 'prov-1');
+    seedActiveDispatchRound('r-running', 'inst-sub'); // 供应商已满
+    seedDueResumeTask('r-resume-1', 'inst-sub');
+    seedDueResumeTask('r-resume-2', 'inst-sub');
+    const kickoff = vi.fn().mockResolvedValue(undefined);
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    taskExecutor.init({ sendKickoff: kickoff, getGlobalMax: () => 3 });
+    try {
+      await taskExecutor.admitOnce(); // 能 resolve 本身即「无热循环」证据
+
+      expect(kickoff).not.toHaveBeenCalled();
+      expect(getTask('r-resume-1')!.status).toBe('assigned');
+      expect(getTask('r-resume-2')!.status).toBe('assigned');
+      const blockedLogs = infoSpy.mock.calls.filter(
+        (c) => c[0] === '配额续跑让位：供应商并发已满',
+      );
+      expect(blockedLogs).toHaveLength(2);
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+
+  it('续跑任务结束后，admitOnce 末尾的 pumpAll 让排队中的派发补位', async () => {
+    insertProviderRow('prov-1', 2);
+    seedProviderMember('inst-sub', 'prov-1');
+    seedActiveDispatchRound('r1', 'inst-sub'); // 库口径在跑 1（闸门收不到它的事件）
+    const startG1 = vi.fn().mockResolvedValue(undefined);
+    expect(
+      dispatchGate.admitOrEnqueue({ taskId: 'g1', providerId: 'prov-1', start: startG1 }),
+    ).toMatchObject({ queued: false, acquired: true }); // 有效在跑数 1 < 2
+    const startG2 = vi.fn().mockResolvedValue(undefined);
+    expect(
+      dispatchGate.admitOrEnqueue({ taskId: 'g2', providerId: 'prov-1', start: startG2 }),
+    ).toMatchObject({ queued: true, acquired: false }); // 有效在跑数 2 = 上限 → 排队
+    await flushGateLaunch();
+    expect(startG2).not.toHaveBeenCalled(); // 满员，无人补位
+
+    // r1 转等待人工：库口径不再计入（有效在跑数降到 1），但闸门收不到事件
+    enterWaitingHuman('r1');
+    expect(getTask('r1')!.status).toBe('waiting_human');
+    await flushGateLaunch();
+    expect(startG2).not.toHaveBeenCalled();
+
+    // executor 评估一轮（无 assigned 候选、循环空转），末尾 pumpAll 重估闸门容量 → g2 补位
+    const kickoff = vi.fn().mockResolvedValue(undefined);
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    taskExecutor.init({ sendKickoff: kickoff, getGlobalMax: () => 3 });
+    try {
+      await taskExecutor.admitOnce();
+      await flushGateLaunch();
+
+      expect(startG2).toHaveBeenCalledTimes(1);
+    } finally {
+      infoSpy.mockRestore();
+    }
   });
 });

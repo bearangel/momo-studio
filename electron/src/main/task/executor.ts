@@ -28,6 +28,8 @@ import { teamExists } from '../agent/team';
 import { getSession } from '../storage/sessions/repo';
 import { getGlobalSettings } from '../settings/crud';
 import { isLaneOccupied } from '../agent/session-lane';
+import { dispatchGate } from '../agent/dispatch-concurrency-gate';
+import { isQuotaResumePending } from './quota-resume';
 import { logger } from '../logger';
 
 /** kickoff 注入依赖（runtime-init 装配时注入 sendUserMessage 包装） */
@@ -117,6 +119,9 @@ export class TaskExecutor {
         }
         slots = max - countInProgress(); // 以 DB 为准重查
       }
+      // 续跑任务结束时数据库口径的在跑数下降，闸门收不到事件；循环末尾对每个
+      // 有排队条目的供应商重新评估一次容量，排队中的派发才能随后补位（spec §5.12）。
+      dispatchGate.pumpAll();
     } finally {
       this.admitting = false;
     }
@@ -127,6 +132,23 @@ export class TaskExecutor {
     const invalid = validateTarget(task);
     if (invalid) {
       failQuietly(task.id, invalid);
+      return false;
+    }
+    // 配额续跑让位（并发上限 spec §5.12）：带配额标记的派发行到点放行前，先看目标 agent
+    // 所在供应商的有效在跑数是否已满。满了就跳过这一轮——行保持 assigned，由下一轮评估
+    // 重试（任务结束时的 notifyExecutor、闸门归还名额时的监听，或 30 秒兜底扫描）。
+    // 只对带配额标记的派发行生效：看板行不受影响；闸门排队行（dispatchQueue 标记）在
+    // peekNextAssigned 就已排除，到不了这里。
+    if (
+      task.assigneeAgentId != null &&
+      task.origin === 'dispatch' &&
+      isQuotaResumePending(task.id) &&
+      dispatchGate.isBlockedForResume(task.assigneeAgentId)
+    ) {
+      logger.info('配额续跑让位：供应商并发已满', {
+        taskId: task.id,
+        assigneeAgentId: task.assigneeAgentId,
+      });
       return false;
     }
     // v2.3 会话车道（spec §4.3）：目标会话已有顶层活跃流（内存 ∪ DB 兜底）→
