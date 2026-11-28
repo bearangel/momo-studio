@@ -375,9 +375,9 @@ export class ReceiptDelivery {
         // B13（13-D1b）：注入端口抛错按「未注入」处理（带上下文 warn）——与
         // 返回 false 同走回落路径（§6.8「steer 调用失败 → 回落空闲路径」，
         // 抛错是调用失败的一种）。否则异常一路向上传播，而键已在 processedKeys
-        // ——既不在待确认、也不在暂存，该回执永远不会重投（主 agent 永远
-        // 收不到）。绿灯路径逐字不变：端口正常返回 true / false 的行为与
-        // 改前完全相同。
+        // ——既不在待确认、也不在暂存，队列对它的投递与叫起就此丢失（回执行
+        // 本身已落库，下一回合会从历史重放读到——丢的不是结果，是即时通知）。
+        // 绿灯路径逐字不变：端口正常返回 true / false 的行为与改前完全相同。
         let injected = false;
         try {
           injected = this.ports.inject(action.item);
@@ -385,6 +385,8 @@ export class ReceiptDelivery {
           logger.warn('注入端口抛错，按未注入处理、回落空闲路径', {
             sessionId,
             taskId: action.item.taskId,
+            round: action.item.round,
+            status: action.item.status,
             error: err instanceof Error ? err.message : String(err),
           });
         }

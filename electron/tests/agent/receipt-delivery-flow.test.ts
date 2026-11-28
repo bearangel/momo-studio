@@ -380,11 +380,12 @@ describe('receipt-delivery-flow 攒齐再叫与例外', () => {
     expect(hasReceiptRowIn(sess1, 't-2')).toBe(true);
     expect(wakeCount()).toBe(1);
     expect(lastWake().body).toContain('- t-2（失败）：');
-    // 抛错链带上下文 warn（taskId + error），不静默吞（既有「心跳超时判死」
-    // warn 不带 error 字段——本断言只被修复后的逐链隔离 warn 命中）
+    // 抛错链带上下文 warn（taskId + pmAssignmentId + error），不静默吞（既有
+    //「心跳超时判死」warn 不带 error 字段——本断言只被修复后的逐链隔离 warn
+    // 命中；B17：pmAssignmentId 收紧——sweepDead 的返回自带，摘掉字段即红）
     expect(warnSpy).toHaveBeenCalledWith(
       expect.stringContaining('判死'),
-      expect.objectContaining({ taskId: 't-1', error: expect.stringContaining('runtime 注册表损坏') }),
+      expect.objectContaining({ taskId: 't-1', pmAssignmentId: 'inst-pm', error: expect.stringContaining('runtime 注册表损坏') }),
     );
     busySpy.mockRestore();
     warnSpy.mockRestore();
@@ -719,10 +720,11 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
     registerLane(sess1, { taskId: null, streamSessionId: 'ssi-throw', assignmentId: 'inst-pm' });
     // 锁本体 1：settle 不抛（修复前异常一路向上传播，此行直接炸）
     await settleIn(sess1, 't-1');
-    // 抛错按未注入处理：带上下文 warn 留痕（不静默吞）
+    // 抛错按未注入处理：带上下文 warn 留痕（不静默吞）；B17：round / status
+    // 收紧（同文件查重日志同款字段——摘掉任一字段即红）
     expect(warnSpy).toHaveBeenCalledWith(
       expect.stringContaining('注入'),
-      expect.objectContaining({ sessionId: sess1, taskId: 't-1', error: expect.stringContaining('steer 通道异常') }),
+      expect.objectContaining({ sessionId: sess1, taskId: 't-1', round: 1, status: 'completed', error: expect.stringContaining('steer 通道异常') }),
     );
     // 锁本体 2：批次不丢——回落空闲路径叫起，主 agent 最终收到该回执
     await vi.waitFor(() => {

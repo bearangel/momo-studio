@@ -2576,6 +2576,7 @@ export class RouterService {
         // 循环继续；不静默吞（心跳判死是批量收口，一条炸掉不能拖住其余链）
         logger.warn('心跳判死链收口逐链处理失败（继续处理其余判死链）', {
           taskId: d.taskId,
+          pmAssignmentId: d.pmAssignmentId,
           reason: d.reason,
           error: err instanceof Error ? err.message : String(err),
         });
