@@ -2228,10 +2228,10 @@ export class RouterService {
         // B22：parseAdjudicationBody 的 title 门只查 length===0——纯空白 title
         // 配合法 options 时 parse 放行，title.trim() 后为空。空白 title 与空
         // title 同样没有清单句价值（B21 裁定）：回落 prompt 的第一个非空行，
-        // 不让 itemLine 兜底回落成回执正文首个非空行（外层模板标题——B6 要
-        // 消除的重复标题形态）。prompt 同为空白时回落仍空，交 itemLine 既有
-        // 兜底（EMPTY_LIST_BODY_PLACEHOLDER 前的正文首行——与空 title 既有
-        // 行为对齐）
+        // 不让 itemLine 兜底回落成回执正文首个非空行（内层通知标题「【需裁决】
+        // 任务链 …」——清单句里任务号与「裁决」各写两遍，AL-R37 要消除的形态）。
+        // prompt 同为空白时回落仍空，交 itemLine 既有兜底（EMPTY_LIST_BODY_
+        // PLACEHOLDER 前的正文首行——与空 title 既有行为对齐）
         listLine = parsed.title.trim().length > 0
           ? parsed.title
           : firstNonEmptyLine(parsed.prompt);

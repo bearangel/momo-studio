@@ -520,8 +520,10 @@ export function createStandbyWatchdog(
 
 /**
  * 子进程下行 IPC 消息监听器工厂（main() 装配 + 进程内集成测试复用）。
- * 分发表：task-config 起回合 / task-reply 回执 / cycle-context 周期语境 /
- * cycle-closed 周期闭合 / 各 op result / shutdown——消费函数均为生产实体。
+ * 分发表：task-config 起回合 / task-reply 回执（通道仍注册、生产无发送方——
+ * 直推已退役，消费函数 handleTaskReplyIpc 为保留实体）/ cycle-context 周期
+ * 语境 / cycle-closed 周期闭合 / 各 op result / shutdown——其余消费函数均为
+ * 生产实体。
  * 工厂形态使 main() 之外的宿主（测试进程 process.on('message', ...)）能注册
  * 与生产逐字节一致的分发面，IPC 消费链路不再依赖 main() 才可达。
  */

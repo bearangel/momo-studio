@@ -770,7 +770,9 @@ export function waitForTaskReply(
         reject(err);
       };
       const cleanup = (): void => signal.removeEventListener('abort', onAbort);
-      // settle 路径（reply 到达 / 超时 reject）需调 cleanup 移除监听器——否则
+      // settle 路径（resolve / reject 均含——resolve 现生产只剩注入中断 / 周期
+      // 中止两种控制标记，「回执到达」触发已随 task-reply 直推退役；reject 为
+      // 超时）需调 cleanup 移除监听器——否则
       // 后续 abort 会再次触发 onAbort（即便 entry 已删，仍会发 abort_dispatch
       // 给本不存在的子 agent / 污染 send 计数）
       const entry = pendingReplies.get(taskId);
@@ -1058,12 +1060,13 @@ function armDispatchTimer(taskId: string): void {
 
 /**
  * task_reply_ack 消费回执（spec 2026-10-13 §6.1）：PM 内联消费后发往主进程，
- * registry 据此置 delivered——杜绝 forcedExit 补投把已消费结果重投 PM。生产
- * 触发只剩 wait_chains 缓存收割一条（waitForTaskReply 的「回执到达」触发已随
+ * registry 据此置 delivered（消费标记——forcedExit 补投机器已随投递队列退役，
+ * 该标记在 electron/src 内已无读点，保留写入是为如实记录「已消费」事实）。
+ * 生产触发只剩 wait_chains 缓存收割一条（waitForTaskReply 的「回执到达」触发已随
  * task-reply 直推退役；控制标记 injected / cycle_ended 不是回执、不发 ack）。
  * 身份取该链注册时快照（与 dispatch /
  * abort_dispatch 事件同源）；身份缺失（回执重放 / 周期链集迟到回执）不发——
- * 宁可漏 ack 回退既有补投语义，不伪造身份。
+ * 宁可漏 ack（结果已由统一回执投递在 settle 时落行），不伪造身份。
  */
 function sendTaskReplyAckForEntry(
   taskId: string,
@@ -1115,9 +1118,10 @@ export function handleTaskReply(content: Record<string, unknown>): void {
     if (reply.status !== 'in_progress') {
       // C2 Task 1：注入中断链的迟到终态回执 → 子进程侧缓存（等待返回同款
       // 语义）——决策轮期间链已 settle 但无等待者在册（注入消费掉了注册），
-      // 回执不丢弃：wait_chains 恢复等待时立即返回。缓存不主动 ack——若队长
-      // 始终未恢复等待，主进程统一回执投递（落行 + 忙注入/闲叫起，§6.4）
-      // 兜底送达，结果不丢。
+      // 回执不丢弃：wait_chains 恢复等待时立即返回。缓存不主动 ack（ack 只在
+      // 缓存收割时发）；主进程侧该链的统一回执投递（落行 + 忙注入/闲叫起，
+      // §6.4）在 settle 时已独立完成，结果不丢。（本函数生产不可达——生产
+      // 回执走内部事件桥 routeTaskReply，不经此 PM 侧路径。）
       const interrupted = interruptedChains.get(reply.task_id);
       if (interrupted) {
         interruptedChains.delete(reply.task_id);
