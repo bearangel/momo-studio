@@ -577,6 +577,34 @@ describe('receipt-delivery-flow 忙时注入与占道循环（AL-R9 / D20）', (
     expect(pm.executeTask).not.toHaveBeenCalled();
   });
 
+  it('B1：叫起与主 agent 忙时撞车 → 占道循环 a 步按回执注入通道注入（injectKind=receipt + 全文 + forceRoll），不落用户补充行', async () => {
+    // B1（13-D1c）：叫起（decideDelivery 判定空闲 → wake）与「主 agent 刚开始
+    // 一个回合」撞车时，占道循环 a 步把叫起正文当**普通 steer** 注入当前回合
+    // ——不带 injectKind，子进程把不带种类的 steer 一律标成 [用户中途补充]、
+    // 历史重建再落成一条用户行（§6.9：只有用户插话叫用户中途补充）。设计
+    // §6.4（AL-R6/R8/R9）：三条入口共用同一条占道判定，「该主 agent 的回合在
+    // 跑则注入」——回执叫起撞车时注入走 §6.8 的忙时注入通道（injectKind=
+    // 'receipt' + receipt 载荷 + forceRoll + 回执全文自包含），与忙时到达的
+    // 回执同一形态；用户消息经同一个 a 步的行为不变（AL-R9 用例锁三参 steer）。
+    await dispatchOne();
+    // 竞态窗口的真实形状：车道条目在场（队长回合刚开）、hasActiveForSession 仍 false
+    registerLane(sess1, { taskId: null, streamSessionId: 'ssi-b1', assignmentId: 'inst-pm' });
+    await settleIn(sess1, 't-1');
+    await expectWakeCount(0); // 撞车：不另开回合
+    // 注入走 §6.8 通道——六参 steer，载荷形状与忙时注入逐字同款（正文自包含
+    // = 落库行全文，模型在忙时回合内读不到回执行）
+    expect(pm.steer).toHaveBeenCalledTimes(1);
+    expect(pm.steer).toHaveBeenCalledWith(
+      'ssi-b1',
+      expect.stringContaining('--- 回执正文 ---'),
+      undefined,
+      'receipt',
+      undefined,
+      { receipt: { taskId: 't-1', round: 1, status: 'completed', toolCallsUsed: 0 }, forceRoll: true },
+    );
+    expect(pm.executeTask).not.toHaveBeenCalled(); // 不另开队长回合（INV-2）
+  });
+
   it('AL-R13 后半：叫起的 TaskConfig.cycleCtx.receipts 包含本次投递的回执', async () => {
     await dispatchOne();
     await settleIn(sess1, 't-1');

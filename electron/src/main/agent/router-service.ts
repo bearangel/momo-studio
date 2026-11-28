@@ -597,7 +597,7 @@ export class RouterService {
     runner: AgentRunner,
     input: RouteUserChatInput,
     expandedContext: ExpandedContext | undefined,
-    opts?: { skipSteer?: boolean },
+    opts?: { skipSteer?: boolean; receipts?: ReceiptItem[] },
   ): Promise<void> {
     // typeof guard（原 steer 分流同款）：真实 AgentRunner 必有 steer；测试中
     // mock 是结构子集（仅 executeTask/notifyTaskReply）时视为不可注入
@@ -608,7 +608,18 @@ export class RouterService {
       const mineEntry = getLaneOf(input.sessionId, input.assignmentId);
       // a. 注入当前回合
       if (mineEntry && typeof runner.steer === 'function' && !skipSteer) {
-        if (runner.steer(mineEntry.streamSessionId, input.body, expandedContext)) return;
+        // B1：receipts 在场（回执叫起撞车）→ 逐条走 §6.8 忙时注入通道
+        //（injectKind='receipt' + receipt 载荷 + forceRoll + 回执全文自包含，
+        // 按 receipt 状态贴标签、不落成用户行）；全部成功才视为已注入，任一
+        // 失败落回 b/c/d（死通道收条目 / 占道派发——失败条目由新回合从历史
+        // 读到；极端时序下已成功条目会与清单行并存，可接受——同一流同一时刻
+        // 的 steer 成败一致，常态是全部成功或全部失败）。routeUserChat 与
+        // 周期注入回落不带 receipts，走既有三参 steer（行为不变）
+        if (opts?.receipts) {
+          if (opts.receipts.every((item) => this.injectReceipt(item))) return;
+        } else if (runner.steer(mineEntry.streamSessionId, input.body, expandedContext)) {
+          return;
+        }
       }
       skipSteer = false;
       // b. 死通道：本 agent 的条目在场却没注入成功 → 收掉死条目再走派发
@@ -800,9 +811,15 @@ export class RouterService {
             awaiting,
             inFlightTaskIds,
           );
-    await this.wakeLeader(sessionId, assignmentId, body, {
-      taskIds: items.map((i) => i.taskId),
-    });
+    await this.wakeLeader(
+      sessionId,
+      assignmentId,
+      body,
+      {
+        taskIds: items.map((i) => i.taskId),
+      },
+      items,
+    );
   }
 
   /**
@@ -815,12 +832,19 @@ export class RouterService {
    * 停止标记复核（必带项 3，INV-9）：await ensureRunner 挂起期间会话可能已被
    * stopAll 停止——恢复后复核**停止标记**（而非投递状态存在性：硬超时收尾
    * 先 clear 投递队列再叫起，按状态存在性判会把超时收尾的叫起吞掉）。
+   *
+   * B1：receipts 在场（仅回执叫起）时，占道循环 a 步的撞车注入走 §6.8 忙时
+   * 注入通道（injectKind='receipt' + receipt 载荷 + forceRoll + 回执全文），
+   * 不再把叫起正文当普通 steer 注入（子进程会把不带种类的 steer 标成
+   * 「[用户中途补充]」并落成用户行——§6.9 只有用户插话才叫用户中途补充）。
+   * 收尾提醒 / 硬超时收尾不传本参——撞车时维持既有普通 steer 注入行为不变。
    */
   private async wakeLeader(
     sessionId: string,
     assignmentId: string,
     body: string,
     trace: { taskIds?: string[]; reason?: string },
+    receipts?: ReceiptItem[],
   ): Promise<void> {
     let runner = this.opts.runners.get(assignmentId);
     if (!runner && this.opts.ensureRunner) {
@@ -866,6 +890,7 @@ export class RouterService {
         runner,
         { sessionId, assignmentId, body, turnKind: 'wake' },
         undefined,
+        receipts ? { receipts } : undefined,
       );
     } catch (err) {
       // AL-R17：派发失败不抛（占道循环内部已含 LaneBusyError 的重试与回落，
