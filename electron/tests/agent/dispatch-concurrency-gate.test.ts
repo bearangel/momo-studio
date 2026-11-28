@@ -874,6 +874,17 @@ describe('dispatchGate 监听器与辅助查询', () => {
     expect(dispatchGate.isRunning('t-unknown')).toBe(false);
   });
 
+  it('isQueued（Task 6B，sweepOnce 反向核对消费）：排队中的 true；在跑的与未知的 false', () => {
+    insertProviderRow('prov-a', 1);
+    seedMember('inst-a', 'prov-a');
+    const order: string[] = [];
+    dispatchGate.admitOrEnqueue({ taskId: 't1', providerId: 'prov-a', start: startRecorder(order, 't1') });
+    dispatchGate.admitOrEnqueue({ taskId: 't2', providerId: 'prov-a', start: startRecorder(order, 't2') });
+    expect(dispatchGate.isQueued('t2')).toBe(true);
+    expect(dispatchGate.isQueued('t1')).toBe(false);
+    expect(dispatchGate.isQueued('t-unknown')).toBe(false);
+  });
+
   it('queuedTaskIds 按先进先出返回；入队、出队、被移除后队列变化监听被调用，参数是该供应商', () => {
     insertProviderRow('prov-a', 1);
     seedMember('inst-a', 'prov-a');

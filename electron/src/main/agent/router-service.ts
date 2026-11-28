@@ -2742,6 +2742,10 @@ export class RouterService {
    * - 回执计数读真：审计 tool_calls + 账本 journal_entries（W2 助手，故障降级 0）
    * - 账本投影不重复落：stopAgentRuntime 的 pauseRunningTasksForAgent 已把任务行
    *   转 paused（K7-1 保留恢复价值），此处不覆盖
+   * - 例外（并发上限 spec 2026-11-28 §5.7 收口表）：排队中的链（queued 标记在）
+   *   的账本行是 assigned、不建 run，pauseRunningTasksForAgent 不管——本方法对其
+   *   补 ledgerFailDispatch（failed + 可续派原因，顺带清 dispatchQueue 标记），
+   *   回执正文写「尚未开始执行」（不带「已产出文件变更 N 处」——从未执行过）
    * - 后半段与 sweepOnce 同构：落回执行 + 经投递队列例外立即投递（Task 6；
    *   旧 notifyTaskReply 直推退役——又转发又注入会让同一条回执双份呈现，
    *   在册 wait_chains 等待由回执注入解除，Task 4）
@@ -2753,19 +2757,38 @@ export class RouterService {
         const changes = countJournalChangesForTask(taskId);
         // B3：taskId 经净化插值（防伪造消息结构注入 PM 上下文）
         const idText = safeTaskIdText(taskId);
+        // 排队中的链（并发上限 spec §5.7 收口表）：尚在闸门队列里、从未开始执行
+        // ——正文不带「已产出文件变更 N 处」（从未执行过），改写为「尚未开始执行」
+        const wasQueued = dispatchRegistry.get(taskId)?.queued === true;
         // AL-R21：触发源区分正文——user 沿用 W4 原文（一字不改）；system 写明重启原因
         const body =
-          trigger.by === 'system'
-            ? `子 agent 运行时已被系统重启（${trigger.cause}）· 已产出文件变更 ${changes} 处 · ` +
-              `工具调用 ${toolCalls} 次（截至重启）。产出已落盘，可用 dispatch_followup(${idText}) 续作。`
-            : `用户已主动停止子 agent 运行 · 已产出文件变更 ${changes} 处 · ` +
-              `工具调用 ${toolCalls} 次（截至停止）。产出已落盘，可用 dispatch_followup(${idText}) 续作。`;
+          wasQueued
+            ? trigger.by === 'system'
+              ? `子 agent 运行时已被系统重启（${trigger.cause}），任务尚未开始执行。可用 dispatch_followup(${idText}) 续作。`
+              : `用户已主动停止子 agent 运行，任务尚未开始执行。可用 dispatch_followup(${idText}) 续作。`
+            : trigger.by === 'system'
+              ? `子 agent 运行时已被系统重启（${trigger.cause}）· 已产出文件变更 ${changes} 处 · ` +
+                `工具调用 ${toolCalls} 次（截至重启）。产出已落盘，可用 dispatch_followup(${idText}) 续作。`
+              : `用户已主动停止子 agent 运行 · 已产出文件变更 ${changes} 处 · ` +
+                `工具调用 ${toolCalls} 次（截至停止）。产出已落盘，可用 dispatch_followup(${idText}) 续作。`;
         const handle = dispatchRegistry.settleUserStop(
           taskId,
           body,
           trigger.by === 'system' ? 'runtime-restarted' : 'runtime-stopped',
         );
         if (!handle) continue; // 并发已终态（幂等忽略）
+        // 排队行的账本终态（spec §5.7 收口表「规则」）：settleUserStop 只翻链，账本行
+        // 还停在 assigned——排队行不建 run，pauseRunningTasksForAgent 只暂停 in_progress
+        // 的行，没人管它，漏掉则行永远停在「排队中」。用 ledgerFailDispatch 而非直写
+        // markTaskFailed：排队行带着 dispatchQueue 标记，前者顺带清掉（评审裁定 (a)）
+        if (wasQueued) {
+          ledgerFailDispatch(
+            taskId,
+            trigger.by === 'system'
+              ? '子 agent 运行时已被系统重启，任务未开始执行（可续派）'
+              : '子 agent 运行时已停止，任务未开始执行（可续派）',
+          );
+        }
         logger.info('dispatch 链因 agent runtime 停止落终态', {
           taskId,
           instanceId,
@@ -2841,6 +2864,28 @@ export class RouterService {
    * 已把它们置终态，没有第二次机会）。
    */
   private sweepOnce(): void {
+    // 名额自愈 + 排队标记反向核对（spec §5.3 / §5.7）。整段 fail-soft：
+    // 清扫是周期性收口，自愈抛错不能拖垮后面的心跳判死。
+    try {
+      // ① 闸门里「在跑 / 排队」的条目，链已不在途 → 归还 / 丢弃（漏归还的最长存活 60 秒）
+      dispatchGate.reconcile(dispatchRegistry);
+      // ② 反向：链带排队标记、却既不在任何供应商的队列里也不在闸门的在跑集合里
+      //    → 清掉排队标记。否则 sweepDead 对它无条件豁免，这条链永远不会被判死，
+      //    周期也因此永不闭合。清掉之后，正常的心跳判死在 3 分钟后接管。
+      for (const chain of dispatchRegistry.listInFlight()) {
+        if (chain.queued !== true) continue;
+        if (dispatchGate.isQueued(chain.taskId) || dispatchGate.isRunning(chain.taskId)) continue;
+        dispatchRegistry.clearQueued(chain.taskId);
+        logger.warn('排队中的链不在任何供应商队列里，已清除排队标记（心跳判死恢复）', {
+          taskId: chain.taskId,
+          sessionId: chain.sessionId,
+        });
+      }
+    } catch (err) {
+      logger.warn('名额自愈 / 排队标记反向核对失败（不影响心跳判死）', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
     for (const d of dispatchRegistry.sweepDead()) {
       try {
         logger.warn('dispatch 链心跳超时判死', { taskId: d.taskId, reason: d.reason });

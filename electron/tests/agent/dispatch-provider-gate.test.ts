@@ -15,6 +15,16 @@
 //   6. 目标 agent 无供应商 → 不排队直接启动；上限 0（不限）→ 全部立即启动且走
 //      ledgerInsertDispatch 现有路径（回归锁——未排队分支行为与现状一致）
 //
+// Task 6B（收口与自愈，spec §5.3/§5.7）追加：
+//   7. stopAll / endCycle 之后微任务里的补位不启动任何东西（第 0 步复核兜住），
+//      排队链与在跑链一起取消、账本行无 dispatchQueue 标记
+//   8. 补位时 ensureRunner 失败：链以「子 agent 未能启动」落定，下一个照常启动
+//   9. settleChainsOnAgentStop 遇到排队中的链：账本 failed（可续派）、回执写明
+//      「尚未开始执行」；在跑链的止损形态一字不变
+//   10. sweepOnce 的名额自愈（reconcile 归还漏归还名额）与排队标记反向核对
+//       （孤儿标记清除 → 心跳判死恢复）
+//   11. abort_dispatch 取消排队中的链：行 cancelled、闸门出队、位次前移
+//
 // fixture 保真度（momo-test-rules）：真实 SQLite（tmp + AP_USER_DATA_DIR +
 // runMigrations）+ 真实 RouterService / dispatchRegistry / dispatchGate / 账本
 // 投影；mock 只落在 runner（进程边界）与 electron 推送。上限均为 3（除另说）。
@@ -41,8 +51,10 @@ import { getTask } from '../../src/main/storage/tasks/repo';
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import { __setElectronApisForTest } from '../../src/main/electron-access';
 import { RouterService } from '../../src/main/agent/router-service';
+import { logger } from '../../src/main/logger';
 import {
   dispatchRegistry,
+  HEARTBEAT_INTERVAL_MS,
   __resetDispatchRegistryForTest,
 } from '../../src/main/agent/dispatch-registry';
 import {
@@ -220,6 +232,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers(); // 6B 的 sweepOnce 用例挂假时钟——先还原再清理，防泄漏进相邻用例
   activeSvc?.stop();
   activeSvc = undefined;
   __resetDispatchGateForTest();
@@ -378,5 +391,208 @@ describe('routeDispatch 接入供应商并发闸门（Task 6A）', () => {
       expect(getActiveRun(id)).not.toBeNull();
       expect(dispatchRegistry.get(id)?.status).toBe('in_flight');
     }
+  });
+});
+
+describe('闸门收口与自愈（Task 6B，spec §5.3/§5.7）', () => {
+  /** 上限调到 1（6B 用例的「t1 在跑、其余排队」形态——beforeEach 种的是 3） */
+  function capToOne(providerId = 'prov-a'): void {
+    getDb().prepare('UPDATE model_providers SET max_concurrency = 1 WHERE id = ?').run(providerId);
+  }
+
+  it('stopAll 之后，微任务里的补位不启动任何东西', async () => {
+    capToOne();
+    const h = makeHarness();
+    await route(h, dispatchContent('t1'));
+    await route(h, dispatchContent('t2'));
+    expect(executedTaskIds(h.exec('inst-sub'))).toEqual(['t1']);
+    expect(dispatchRegistry.get('t2')?.queued).toBe(true);
+
+    h.svc.stopAll(sessChatId);
+    await flush();
+
+    expect(executedTaskIds(h.exec('inst-sub'))).toEqual(['t1']);
+    expect(dispatchGate.isQueued('t2')).toBe(false);
+    expect(dispatchGate.isRunning('t1')).toBe(false);
+    // stopAll 第②步走 cancelBySession——两条链都 cancelled
+    expect(dispatchRegistry.get('t1')?.status).toBe('cancelled');
+    expect(dispatchRegistry.get('t2')?.status).toBe('cancelled');
+    expect(getTask('t2')?.status).toBe('cancelled');
+    expect(getTask('t2')?.routingJson ?? '').not.toContain('dispatchQueue');
+  });
+
+  it('补位时 ensureRunner 失败：链以「子 agent 未能启动」落定，下一个照常启动', async () => {
+    capToOne();
+    const sub = mkSubRunner(); // t1 的 runner（随后从 Map 删掉）
+    const replacement = mkSubRunner(); // ensureRunner 第 2 次调用放进 Map 的 runner
+    const pmExecute = vi.fn(async (t: { streamSessionId: string }) => ({
+      streamSessionId: t.streamSessionId,
+    }));
+    const runners = new Map<string, AgentRunner>([
+      ['inst-pm', { executeTask: pmExecute, steer: vi.fn(() => true) } as unknown as AgentRunner],
+      ['inst-sub', sub.runner],
+    ]);
+    let ensureCalls = 0;
+    const svc = new RouterService({
+      runners,
+      ensureRunner: async (assignmentId: string): Promise<void> => {
+        ensureCalls += 1;
+        if (ensureCalls === 1) throw new Error('模拟拉起失败');
+        runners.set(assignmentId, replacement.runner);
+      },
+    });
+    svc.start();
+    activeSvc = svc;
+    const h: Harness = {
+      svc,
+      exec: (id) => (id === 'inst-sub' ? sub.executeTask : replacement.executeTask),
+      pmSteer: (runners.get('inst-pm') as unknown as { steer: Mock }).steer,
+      pmExecute,
+    };
+
+    await route(h, dispatchContent('t1'));
+    await route(h, dispatchContent('t2'));
+    await route(h, dispatchContent('t3'));
+    expect(executedTaskIds(sub.executeTask)).toEqual(['t1']);
+    // 删 runner：补位启动只能靠 ensureRunner 重新拉起（第 1 次失败、第 2 次成功）
+    runners.delete('inst-sub');
+
+    await reply(h, 't1', 'completed', 't1 交付完成');
+    await flush();
+
+    // t2 补位 → ensureRunner 第 1 次抛错 → 链以「子 agent 未能启动」failed 落定
+    expect(dispatchRegistry.get('t2')?.status).toBe('done');
+    expect(dispatchRegistry.get('t2')?.outcome).toBe('failed');
+    const rows = listMessagesBySession(sessChatId).filter(
+      (r) => r.taskId === 't2' && r.body.includes('【dispatch 回执自动送达】'),
+    );
+    expect(rows).toHaveLength(1);
+    expect(String(rows[0]?.body)).toContain('子 agent 未能启动');
+    expect(getTask('t2')?.status).toBe('failed');
+    // 下一个照常启动：executeTask 第 2 次调用（第 1 次是 t1）的 taskId 是 t3
+    expect(executedTaskIds(replacement.executeTask)).toEqual(['t3']);
+  });
+
+  it('settleChainsOnAgentStop 遇到排队中的链：行 failed（可续派）、回执写明尚未开始执行', async () => {
+    capToOne();
+    const h = makeHarness();
+    await route(h, dispatchContent('t1'));
+    await route(h, dispatchContent('t2')); // 同一子 agent 实例名下的第二条（排队）
+    expect(dispatchRegistry.get('t2')?.queued).toBe(true);
+
+    h.svc.settleChainsOnAgentStop('inst-sub', { by: 'user', cause: '' });
+
+    // 排队行的账本终态：failed + 可续派原因 + dispatchQueue 标记清除
+    expect(getTask('t2')?.status).toBe('failed');
+    expect(getTask('t2')?.errorMessage).toBe('子 agent 运行时已停止，任务未开始执行（可续派）');
+    expect(getTask('t2')?.routingJson ?? '').not.toContain('dispatchQueue');
+    const rows = listMessagesBySession(sessChatId).filter(
+      (r) => r.taskId === 't2' && r.body.includes('【dispatch 回执自动送达】'),
+    );
+    expect(rows).toHaveLength(1);
+    expect(String(rows[0]?.body)).toContain('任务尚未开始执行');
+    expect(dispatchGate.queuePositionOf('t2')).toBeUndefined();
+    expect(dispatchGate.isQueued('t2')).toBe(false);
+    // 在跑链的止损形态一字不变（回归锁：dispatch-user-stop-receipt 同形状）
+    expect(dispatchRegistry.get('t1')?.status).toBe('done');
+    expect(dispatchRegistry.get('t1')?.userStopped).toBe(true);
+  });
+
+  it('sweepOnce 的自愈：归还已不在途链的名额，排队者照常补位', async () => {
+    // 独立供应商（上限 1）：闸门判定只看本供应商，与 prov-a 的默认 3 无关
+    insertProviderRow('prov-gate', 1);
+    // 生产次序：链先注册再准入（x2 不注册的话 reconcile 会把它当「已不在途」丢弃）
+    dispatchRegistry.register({ taskId: 'x1', pmAssignmentId: 'inst-pm', subAssignmentId: 'inst-sub', sessionId: sessChatId, isFollowupRound: false });
+    dispatchRegistry.register({ taskId: 'x2', pmAssignmentId: 'inst-pm', subAssignmentId: 'inst-sub', sessionId: sessChatId, isFollowupRound: false });
+    const x2Start = vi.fn(async () => {});
+    expect(
+      dispatchGate.admitOrEnqueue({ taskId: 'x1', providerId: 'prov-gate', start: async () => {} }),
+    ).toMatchObject({ queued: false, acquired: true });
+    expect(
+      dispatchGate.admitOrEnqueue({ taskId: 'x2', providerId: 'prov-gate', start: x2Start }),
+    ).toMatchObject({ queued: true, acquired: false, position: 0 });
+    // 出口监听尚未注册（svc.start() 在后）：cancel 归还不了名额——正是要模拟的「漏归还」
+    dispatchRegistry.cancel('x1');
+    expect(dispatchGate.isRunning('x1')).toBe(true);
+
+    vi.useFakeTimers();
+    const svc = new RouterService({ runners: new Map() });
+    activeSvc = svc;
+    svc.start();
+    // advanceTimersByTimeAsync：推进到 sweepOnce 触发，并顺带放行补位启动的微任务
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS);
+
+    expect(dispatchGate.isRunning('x1')).toBe(false);
+    expect(x2Start).toHaveBeenCalledTimes(1);
+  });
+
+  it('sweepOnce 的反向核对：排队标记的孤儿被清除，正常排队链不受影响', async () => {
+    vi.useFakeTimers();
+    capToOne();
+    const h = makeHarness();
+    // 经真实 routeEvent 排队的链 q2（q0 先占满唯一的名额）
+    await route(h, dispatchContent('q0'));
+    await route(h, dispatchContent('q2'));
+    expect(dispatchRegistry.get('q2')?.queued).toBe(true);
+    // 孤儿：链带排队标记，却不在任何供应商队列里也不在在跑集合里
+    dispatchRegistry.register({ taskId: 'q1', pmAssignmentId: 'inst-pm', subAssignmentId: 'inst-sub', sessionId: sessChatId, isFollowupRound: false });
+    dispatchRegistry.markQueued('q1');
+
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS);
+
+      expect(dispatchRegistry.get('q1')?.queued).toBeFalsy();
+      expect(warnSpy.mock.calls.some((c) => String(c[0]).includes('不在任何供应商队列里'))).toBe(true);
+      expect(dispatchRegistry.get('q2')?.queued).toBe(true);
+    } finally {
+      warnSpy.mockRestore(); // 静音只限本用例——不让日志噪音漏进测试输出
+    }
+  });
+
+  it('abort_dispatch 取消排队中的链：行 cancelled、闸门出队、位次前移', async () => {
+    const h = makeHarness();
+    const ids = ['t1', 't2', 't3', 't4', 't5', 't6']; // 上限 3：t1–t3 在跑，队列 [t4, t5, t6]
+    for (const id of ids) await route(h, dispatchContent(id));
+
+    // 写法照 dispatch-cancelled-receipt / routeAbortDispatch 的生产入口
+    await h.svc.routeEvent(
+      {
+        getType: () => 'io.momo-studio.abort_dispatch',
+        getContent: () => ({ task_id: 't5', sub_stream_session_id: 'ss-sub-t5' }),
+        getSender: () => 'agent-inst-pm',
+        getRoomId: () => sessChatId,
+      },
+      'owner',
+      null,
+    );
+
+    expect(dispatchRegistry.get('t5')?.status).toBe('cancelled');
+    expect(getTask('t5')?.status).toBe('cancelled');
+    expect(dispatchGate.isQueued('t5')).toBe(false);
+    // FIFO 出队位次：[t4(0), t5(1), t6(2)] 移除 t5 后 t6 前移到 1，t4 不动
+    expect(dispatchGate.queuePositionOf('t6')).toBe(1);
+    expect(dispatchGate.queuePositionOf('t4')).toBe(0);
+  });
+
+  it('周期结束清空队列：排队链与在跑链一起取消，账本行无排队标记', async () => {
+    capToOne();
+    const h = makeHarness();
+    await route(h, dispatchContent('t1'));
+    await route(h, dispatchContent('t2'));
+    expect(dispatchRegistry.get('t2')?.queued).toBe(true);
+
+    h.svc.endCycle(sessChatId, 'user');
+    await flush();
+
+    expect(dispatchGate.isQueued('t2')).toBe(false);
+    expect(dispatchGate.isRunning('t1')).toBe(false);
+    expect(dispatchRegistry.get('t1')?.status).toBe('cancelled');
+    expect(dispatchRegistry.get('t2')?.status).toBe('cancelled');
+    expect(getTask('t1')?.status).toBe('cancelled');
+    expect(getTask('t2')?.status).toBe('cancelled');
+    expect(getTask('t1')?.routingJson ?? '').not.toContain('dispatchQueue');
+    expect(getTask('t2')?.routingJson ?? '').not.toContain('dispatchQueue');
+    expect(executedTaskIds(h.exec('inst-sub'))).toEqual(['t1']);
   });
 });

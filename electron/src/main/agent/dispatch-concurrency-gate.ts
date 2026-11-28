@@ -383,6 +383,14 @@ function isRunning(taskId: string): boolean {
   return false;
 }
 
+/** 该 taskId 是否在某个供应商的排队队列里（不含在跑的；sweepOnce 反向核对消费） */
+function isQueued(taskId: string): boolean {
+  for (const s of states.values()) {
+    if (s.queue.some((entry) => entry.taskId === taskId)) return true;
+  }
+  return false;
+}
+
 /** 某供应商的队列，按先进先出顺序 */
 function queuedTaskIds(providerId: string): string[] {
   return (states.get(providerId)?.queue ?? []).map((entry) => entry.taskId);
@@ -430,6 +438,7 @@ export const dispatchGate = {
   reconcile,
   setCapacityFreedListener,
   isRunning,
+  isQueued,
   queuedTaskIds,
   setQueueChangedListener,
 };
