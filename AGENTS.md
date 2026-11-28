@@ -34,7 +34,7 @@ v2.0.0 设计取舍一句话：「单进程 Electron + 内置 SessionService + �
 ## 关键命令
 
 ```bash
-# 安装（容器内 pnpm 未全局安装）
+# 安装（命令统一写 npx pnpm@9.0.0，不依赖全局 pnpm 的版本）
 nvm use 24
 npx pnpm@9.0.0 install
 
@@ -84,7 +84,7 @@ cd electron && node scripts/package-win.mjs          # 加 --no-build 复用既�
 
 ## 必须遵守的约束
 
-- **Node 24 LTS**（2026-10-20 起，spec `docs/specs/2026-10-20-node24-electron44-upgrade-design.md`）：工具链与 App 运行时同为 Node 24 线（Electron 44 内嵌 24.22）。Node 20 已 EOL（2026-03）；容器默认 Node 26 不可用于测试（ABI 147 与 bsq v12 单测 prebuild 137 不匹配），必须 `nvm use 24`（根 `.nvmrc` 已钉 24）。
+- **Node 24 LTS**（2026-10-20 起，spec `docs/specs/2026-10-20-node24-electron44-upgrade-design.md`）：工具链与 App 运行时同为 Node 24 线（Electron 44.9 内嵌 Node 24.22；Node 20 已 EOL）。必须 `nvm use 24`（根 `.nvmrc` 已钉 24）。**2026-11-13 起 ABI 统一**：原生模块（better-sqlite3 / keytar）只有 Electron ABI（149）这一份——electron 的测试经 `electron/scripts/test.mjs` 跑在 Electron 二进制的 node 模式下，与 GUI、打包共用；所以 electron 的测试**不要用裸 `vitest` / 裸 `node`**（宿主 Node 24.14 是 ABI 137，加载不了原生模块），也不要再用 `pnpm rebuild` / `prebuild-install` 把原生模块换成 Node 版。
 - **TypeScript strict**：禁止 `any`、`@ts-ignore`、`as any`。ESLint `no-explicit-any: error` 已启用。
 - **Conventional Commits**：`feat:`、`fix:`、`chore:`、`docs:`、`test:`、`refactor:`。
 - **版本号纪律（2026-09-13 起）**：产品版本号与 CHANGELOG.md 研发账本（v2.x 条目）**解耦**。特性 / 修复 commit **一律不动版本号**；合入大特性只把三处 `package.json` 的 alpha 号 +1（当前 `2.1.0-alpha.N`）；发正式版（用户明说「发版」）才定终号——默认打包累积特性定 `2.1.0`，破坏面达 MAJOR 四条则 `3.0.0`。策略全文：`docs/dev/release.md`「研发期版本号策略」。
@@ -120,17 +120,15 @@ docs/       — 设计文档(specs) + 实施计划(plans) + 开发指南(dev)
 
 | 陷阱 | 症状 | 解决 |
 |---|---|---|
-| Node 版本不对 | `better-sqlite3 ERR_DLOPEN_FAILED` 或 `NODE_MODULE_VERSION mismatch` | `nvm use 24 && npx pnpm@9.0.0 rebuild better-sqlite3`。⚠️ P1 实测：workspace 根的 `pnpm rebuild better-sqlite3` 可能静默 no-op（exit 0 但二进制未变）；此时改在包目录跑 `cd node_modules/better-sqlite3 && npx prebuild-install`。验证 ABI 勿用裸 `require('better-sqlite3')`（不触发 dlopen，首构造才加载，假阴性）——用 `new Database(':memory:')` 或直接跑测试 |
+| 原生模块报 ABI 不匹配 | `better-sqlite3 ERR_DLOPEN_FAILED` 或 `NODE_MODULE_VERSION mismatch` | **ABI 统一后（2026-11-13）原生模块只认 Electron 的 ABI 149。** 先看是在哪里报的：在裸 `node` / 裸 `vitest` 下报是正常的——electron 的测试改走 `node scripts/test.mjs`；在 Electron GUI 或 `test.mjs` 下也报，说明二进制被换成了 Node 版，按下一行用 `electron-rebuild` 恢复。**不要**再用 `pnpm rebuild better-sqlite3` / `prebuild-install`（它们默认按宿主 Node 的 ABI 取包，正是「反复横跳」的来源）。验证 ABI 勿用裸 `require('better-sqlite3')`（不触发 dlopen，首构造才加载，假阴性）——在 Electron 的 node 模式下 `new Database(':memory:')`（`ELECTRON_RUN_AS_NODE=1 <electron 二进制> -e …`）或直接跑测试 |
 | Electron native binding 不匹配 | 启动 Electron 时 `NODE_MODULE_VERSION 137 vs 149` | `cd electron && npx electron-rebuild -f -w better-sqlite3 -w keytar`。**2026-11-13 ABI 统一后无需回滚**：electron 测试经 `scripts/test.mjs`（ELECTRON_RUN_AS_NODE）与 GUI 共用 Electron ABI；canvas 恒 Node ABI（renderer 套件不加载 bsq/keytar），两套各固定、零切换 |
 | Windows 工具链版本不足（2026-11-12 实录） | `electron-rebuild` 报 `v8-source-location.h(9,10): fatal error C1083: 无法打开包括文件 "source_location"` | VS2019（MSVC 14.28）的 STL 没有 `<source_location>`，`/std:c++latest` 也救不回来；须装 **VS2022 Build Tools**（MSVC 14.4x）。本机已装 `D:\Program Files\Microsoft Visual Studio\2022\BuildTools`（`--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended`），与 VS2019 并存、node-gyp 自动选新工具集。附带现象：`-w` 仍会尝试重编 `canvas@2.11.2`（renderer 的 jsdom 测试依赖，需 GTK/cairo）并失败——**无害**，canvas 不进 `app.asar` |
 | 安装包虚胖 ~4.5MB | `dist-installers` 安装包明显大于 dist 体量 | `electron-rebuild` 在 `better-sqlite3/build/` 留 `*.iobj`(13.6MB)/`*.ipdb`(3MB)/`*.lib`(6.6MB)，electron-builder 会打进 `app.asar.unpacked`。打包前删掉这些中间文件只留 `.node`（本次 138.5MB → 131.5MB） |
 | ABI 反复横跳后 vitest 全仓 SIGKILL | electron-rebuild ↔ prebuild-install 来回替换 `better_sqlite3.node` 后，macOS AMFI 签名态损坏——vitest worker（含 forks）加载即被击杀，但裸 `node -e "new Database(...)"` 正常 | `codesign --force --sign - node_modules/.pnpm/better-sqlite3@12.11.1/node_modules/better-sqlite3/build/Release/better_sqlite3.node`（ad-hoc 重签即愈；路径按实际 .pnpm 版本目录调整）。判别特征：SIGKILL 而非 SIGSEGV、瞬死无测试输出、`codesign -v` 可能仍报通过 |
-| 容器内启动 Electron | `chrome-sandbox SUID` 错误 | 加 `--no-sandbox` 参数 |
-| vitest 崩溃运行孤儿化 worker | 主机变慢；`ps` 里一堆 `node (vitest N)` 进程 PPID=1 挂后台，持续占内存/CPU | vitest 进程被信号杀死（SIGSEGV/SIGKILL，见上两行）时 tinypool worker 子进程被 launchd 收养成孤儿。**每次 vitest 非正常退出（exit 139/137、Segmentation fault）后必须检查并清理**：`ps -axo pid,ppid,command | grep vitest | grep -v grep`，对 PPID=1 者逐个 `kill <pid>`。预防：electron 的两个测试 project 自 2026-10-28 起**都是 `pool: 'forks'`**（`electron/vitest.config.ts` 头注释有完整脉络），全量与单目录都不需要再加 `--pool=forks` |
+| vitest 崩溃运行孤儿化 worker | 主机变慢；`ps` 里一堆 `node (vitest N)` 进程 PPID=1 挂后台，持续占内存/CPU | vitest 进程被信号杀死（SIGSEGV/SIGKILL，如上方「ABI 反复横跳」一行）时 tinypool worker 子进程被 launchd 收养成孤儿。**每次 vitest 非正常退出（exit 139/137、Segmentation fault）后必须检查并清理**：`ps -axo pid,ppid,command | grep vitest | grep -v grep`，对 PPID=1 者逐个 `kill <pid>`。预防：electron 的两个测试 project 自 2026-10-28 起**都是 `pool: 'forks'`**（`electron/vitest.config.ts` 头注释有完整脉络），全量与单目录都不需要再加 `--pool=forks` |
 | 沿用旧的池经验（`--pool=forks`、`poolMatchGlobs`、threads 池） | 配置与经验对不上：过去 agent 目录用 threads 池、DB 重度目录要显式加 `--pool=forks` | **已过时**（2026-10-28 起）：`electron/vitest.config.ts` 内联两个 project（`agent-threads`〔历史名〕与 `main-forks`），都是 `pool: 'forks'`；根目录没有 vitest 配置，全量是 `pnpm -r test`（两个 workspace 同时跑）。测试怎么跑、为什么不会写进用户真实库，见 `docs/dev/testing.md` |
 | 测试夹具写进用户真实库 | 跑完测试后 `~/.momo-studio/state.db`（或 `-wal`）的修改时间变了；App 里多出测试数据（2026-11-27 实录：多出一个夹具 workspace） | 既有漏洞已封堵（`electron/tests/setup/user-data-isolation.ts` + `paths.ts` 的 `__setDefaultUserDataDirForTest`）；新写测试的用户数据目录一律经 `paths.ts` 的解析函数取，**不要自己拼 `~/.momo-studio`**；跑重测试前后各核对一次 `state.db-wal` 的修改时间。机制见 `docs/dev/testing.md` |
 | 测试命令多带了位置参数 | vitest 把多余的位置参数当成文件名过滤器——以为是全量，实为子集 | 全量命令后面什么都不加（`node scripts/test.mjs` / `vitest run`）；跑完核对汇总行的文件数与用例数（2026-11-28 合入自主主 agent 时：electron 673 文件 / 6919 用例，renderer 276 文件 / 3970 用例） |
-| `git add docs/foo.md` 无输出 | `.gitignore` 历史遗留条目 | 先 `git add docs/` 或 `git add -f docs/foo.md`（v2.0.0 后该裸 `docs` 条目已删，正常 `git add` 即可） |
 
 ## 研发红线（2.0.0 主机验收 8 个 P0 教训沉淀）
 
@@ -140,14 +138,6 @@ docs/       — 设计文档(specs) + 实施计划(plans) + 开发指南(dev)
 - **错误路径与空输入必须有专项测试用例**；禁止错误处理里硬编码吞状态
 - 场景化规则由 skills 自动加载：修 bug → `momo-debug-rules`；写测试/mock → `momo-test-rules`；改 IPC/跨模块/协议 → `momo-boundary-rules`；改 UI/样式/布局 → `momo-ui-preview-rules`（静态预览门禁：P1 布局/新组件/模糊视觉诉求须预览确认后实现，P2 用户指定确切值的单组件小改豁免）；App 级验收 → `momo-acceptance`（隔离实例 + CDP 接管 + 稳定报告）；**改功能/加能力/新入口/新资源类型 → `momo-feature-scope-rules`（消费面矩阵先行——新建×存量×builtin 全覆盖，防「只补单点」）**。完整案例复盘：`docs/dev/rules/engineering.md`
 - **派单里的事实先自己核实**：「可达 / 不可达」「谁调用谁」这类判断必须读码核过才能写进任务书——评审者的范围外旁注只是线索（2026-11-28 实录：三次照搬旁注进派单，三次被证伪）；**否定性结论必须附范围**（「零红」「不存在」「已消除」要附跑了哪些文件 / 什么命令 / 完整清单）；提交的相邻关系以 `git log` 为准，不以实现者回报的排列为准。
-
-## 开发环境
-
-本项目运行在 OrbStack DevContainer（Linux arm64）中。代码同步映射到 macOS 主机 `/Users/stbearangel/dev/AiProject/moo-studio`。
-
-- 容器内无 GUI 显示——测试 Electron GUI 需 `xvfb-run -a --server-args="-screen 0 1280x800x24"`
-- 容器内可用 `nvm use 24`（若未安装先 `nvm install 24`）；默认 shell 是 Node 26
-- macOS 主机上可直接 `cd /Users/stbearangel/dev/AiProject/moo-studio && pnpm dev` 运行 GUI
 
 ## 关键文档
 
@@ -160,7 +150,7 @@ docs/       — 设计文档(specs) + 实施计划(plans) + 开发指南(dev)
 - `docs/specs/2026-07-28-agent-platform-design.md` — v1.x 早期设计（14 节），**已 superseded**；v2.0.0 起仅作历史参考
 - `docs/plans/2026-08-23-v2.0.0-p*.md` — 五期实施计划（p1 会话内核 / p2 UI / p3 收尾 / p4 局域网〔已随 P2P 移除退役〕/ p5 升级）
 - `docs/2026-08-14-system-feature-inventory.md` — 系统功能全景清单（v2.0 spec 的上游输入底座）
-- `.superpowers/sdd/progress.md` — v2.0.0 主线 ledger，gitignored
+- `.superpowers/sdd/<日期>-<计划名>/progress.md` — 各计划的 SDD 执行台账（gitignored；每个计划一个目录，里面是台账、任务书、实现者报告与评审包；2026-09 以前的旧报告散在 `.superpowers/sdd/` 上一层）。在 worktree 里执行的计划，其目录随 worktree，不在这里
 - `docs/dev/testing.md` — 测试运行方式与用户数据隔离（怎么跑、为什么不会写进真实库、新写测试的规则）
 - `docs/dev/release.md` — 发布流程与研发期版本号策略
 - `docs/dev/setup.md` — 新贡献者的开发环境搭建
