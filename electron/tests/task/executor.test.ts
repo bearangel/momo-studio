@@ -660,8 +660,10 @@ function seedActiveDispatchRound(taskId: string, instanceId: string): void {
 }
 
 /** 种一条到点的配额续跑行：assigned 派发行 + quotaRetryCount 标记 + scheduled_at 已到点
- *（handleQuotaFailureSettle 排队形态；insertTask 不落 routingJson 列，经 updateTask 原样透传）*/
-function seedDueResumeTask(taskId: string, instanceId: string): void {
+ *（handleQuotaFailureSettle 排队形态；insertTask 不落 routingJson 列，经 updateTask 原样透传）
+ * scheduledAt 缺省取「1 秒前」；多条续跑行可用显式值拉开排序（peekNextAssigned 按
+ * 优先级、计划时间、创建时间排序）*/
+function seedDueResumeTask(taskId: string, instanceId: string, scheduledAt: number = Date.now() - 1000): void {
   insertTask({
     id: taskId,
     workspaceId: 'ws1',
@@ -670,7 +672,7 @@ function seedDueResumeTask(taskId: string, instanceId: string): void {
     assigneeAgentId: instanceId,
     status: 'assigned',
     origin: 'dispatch',
-    scheduledAt: Date.now() - 1000, // 续跑时刻已到
+    scheduledAt, // 续跑时刻已到
   });
   updateTask(taskId, { routingJson: JSON.stringify({ quotaRetryCount: 1 }) });
 }
@@ -806,6 +808,46 @@ describe('TaskExecutor.admitOnce 配额续跑让位（供应商并发上限 spec
       await flushGateLaunch();
 
       expect(startG2).toHaveBeenCalledTimes(1);
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+
+  it('端到端：三个续跑同时到点，按供应商上限分批启动', async () => {
+    // 额度重置时刻的核心验收场景（spec §5.12 / 附录 A-8）：上限 3，1 条在跑派发轮 +
+    // 3 条同时到点的续跑。第一轮：q1 启动后有效在跑数 1+1=2、q2 启动后 3 = 上限，
+    // q3 被让位保持 assigned；q1 转等待人工后数据库口径降到 2（闸门收不到事件），
+    // 下一轮评估把 q3 补位启动。
+    insertProviderRow('prov-1', 3);
+    seedProviderMember('inst-sub', 'prov-1');
+    seedActiveDispatchRound('r-running', 'inst-sub');
+    seedDueResumeTask('q1', 'inst-sub', Date.now() - 3000);
+    seedDueResumeTask('q2', 'inst-sub', Date.now() - 2000);
+    seedDueResumeTask('q3', 'inst-sub', Date.now() - 1000);
+    const kickoff = vi.fn().mockResolvedValue(undefined);
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    taskExecutor.init({ sendKickoff: kickoff, getGlobalMax: () => 3 });
+    try {
+      // 第一轮：q1、q2 按计划时间序启动，q3 让位
+      await taskExecutor.admitOnce();
+
+      expect(kickoff).toHaveBeenCalledTimes(2);
+      expect(kickoff.mock.calls.map((c) => c[0].taskId)).toEqual(['q1', 'q2']);
+      expect(getTask('q3')!.status).toBe('assigned');
+      expect(
+        infoSpy.mock.calls.filter((c) => c[0] === '配额续跑让位：供应商并发已满'),
+      ).toHaveLength(1);
+
+      // 第二轮：q1 转等待人工（行 + run 都离开在跑口径）→ q3 补位启动，不再新增让位日志
+      enterWaitingHuman('q1');
+      await taskExecutor.admitOnce();
+
+      expect(kickoff).toHaveBeenCalledTimes(3);
+      expect(kickoff.mock.calls[2]![0].taskId).toBe('q3');
+      expect(getTask('q3')!.status).toBe('in_progress');
+      expect(
+        infoSpy.mock.calls.filter((c) => c[0] === '配额续跑让位：供应商并发已满'),
+      ).toHaveLength(1);
     } finally {
       infoSpy.mockRestore();
     }
