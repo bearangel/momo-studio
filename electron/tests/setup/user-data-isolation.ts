@@ -32,7 +32,6 @@ import { beforeEach } from 'vitest';
 import os from 'node:os';
 import path from 'node:path';
 import { __setDefaultUserDataDirForTest } from '../../src/main/paths';
-import { __resetDispatchGateForTest } from '../../src/main/agent/dispatch-concurrency-gate';
 
 const isolatedRoot = path.join(
   os.tmpdir(),
@@ -44,12 +43,18 @@ process.env.AP_USER_DATA_DIR ??= isolatedRoot;
 // 回落注入口（整改 A2，见头注释第 3 条）：env 真空窗口的兜底。
 __setDefaultUserDataDirForTest(isolatedRoot);
 
-beforeEach(() => {
+beforeEach(async () => {
   process.env.AP_USER_DATA_DIR ??= isolatedRoot;
   // 派发并发闸门的模块态隔离（并发上限 spec 2026-11-28）：routeDispatch 现在会
   // 向闸门准入（模块级单例、跨用例存活）。多数派发路由测试不落链终态（mock
   // runner 直接 resolve、无 task_reply），在跑条目会跨用例累积——3 条后同文件
   // 内后续派发全部排队（实证 2026-11-29：9 个既有文件 27 用例红）。闸门纯内存、
   // 清态零副作用，放全局 setup 与「每文件重跑」同层，一处覆盖全部测试文件。
+  // 动态 import（Task 6 修复轮）：静态 import 会把闸门依赖链上的真实模块
+  // （storage/db、logger 等）提前求值进每个测试文件的模块缓存，此后测试文件里
+  // vi.mock('…/storage/db' | '…/logger' | …) 到不了闸门内部——今天无害，是埋雷。
+  // 注意：今后若 vi.mock 闸门模块，工厂必须导出 __resetDispatchGateForTest，
+  // 否则本 beforeEach 会在该文件每个用例前抛错。
+  const { __resetDispatchGateForTest } = await import('../../src/main/agent/dispatch-concurrency-gate');
   __resetDispatchGateForTest();
 });

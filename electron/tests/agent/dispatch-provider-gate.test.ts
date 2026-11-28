@@ -25,6 +25,15 @@
 //       （孤儿标记清除 → 心跳判死恢复）
 //   11. abort_dispatch 取消排队中的链：行 cancelled、闸门出队、位次前移
 //
+// Task 6 修复轮（合并评审）追加：
+//   12. 自动拉起（await ensureRunner）挂起期间链被停止：续体二次复核不过——
+//       不启动、账本行保持 cancelled（第 0 步复核守不住这个等待窗口）
+//   13. executeTask 抛错的两条错误路径回归锁：未排队分支（名额先归还、失败
+//       上传）与补位路径（名额归还、error 留痕带 taskId、不上抛）
+//   14. settleChainsOnAgentStop 系统重启排队链的回执正文与账本 errorMessage 逐字
+//   15. 入队瞬间不闪 active 相位（队列变化监听只推已打 queued 标记的链）
+//   16. 「落定后队首启动」补账本启动投影断言（in_progress / run / startedAt / 无标记）
+//
 // fixture 保真度（momo-test-rules）：真实 SQLite（tmp + AP_USER_DATA_DIR +
 // runMigrations）+ 真实 RouterService / dispatchRegistry / dispatchGate / 账本
 // 投影；mock 只落在 runner（进程边界）与 electron 推送。上限均为 3（除另说）。
@@ -97,12 +106,19 @@ function seedMember(instanceId: string, providerId: string | null): void {
   ).run(instanceId, instanceId, `agent-${instanceId}`);
 }
 
-/** 子 agent runner 假件：只暴露 executeTask（进程边界 mock——momo-test-rules 收窄） */
+/**
+ * 子 agent runner 假件：executeTask + stopAll 会无守卫调用的 abortTasksBySession
+ * （进程边界 mock——momo-test-rules 收窄；缺 abortTasksBySession 时 stopAll 第③步
+ * 逐 runner warn「中止 runner 流失败」，测试输出带 stderr 噪音且停止在降级形态下跑）
+ */
 function mkSubRunner(): { runner: AgentRunner; executeTask: Mock } {
   const executeTask = vi.fn(async (t: { streamSessionId: string }) => ({
     streamSessionId: t.streamSessionId,
   }));
-  return { runner: { executeTask } as unknown as AgentRunner, executeTask };
+  return {
+    runner: { executeTask, abortTasksBySession: vi.fn(() => 0) } as unknown as AgentRunner,
+    executeTask,
+  };
 }
 
 interface Harness {
@@ -125,7 +141,11 @@ function makeHarness(opts?: {
     streamSessionId: t.streamSessionId,
   }));
   const pmSteer = vi.fn(opts?.pmSteerImpl ?? (() => true));
-  const pm = { executeTask: pmExecute, steer: pmSteer } as unknown as AgentRunner;
+  const pm = {
+    executeTask: pmExecute,
+    steer: pmSteer,
+    abortTasksBySession: vi.fn(() => 0),
+  } as unknown as AgentRunner;
   const execById = new Map<string, Mock>([['inst-sub', sub.executeTask]]);
   const runners = new Map<string, AgentRunner>([
     ['inst-pm', pm],
@@ -206,6 +226,13 @@ function executedTaskIds(m: Mock): string[] {
 /** 补位启动经闸门的 Promise.resolve().then 投微任务——setTimeout(0) 前全部跑完 */
 function flush(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+/** 已发出的 lane-status 载荷序列（写法照 lane-status.test.ts） */
+function laneStatusCalls(): Array<Record<string, unknown>> {
+  return mockSend.mock.calls
+    .filter((c) => c[0] === 'session:onLaneStatus')
+    .map((c) => c[1] as Record<string, unknown>);
 }
 
 beforeEach(() => {
@@ -313,6 +340,14 @@ describe('routeDispatch 接入供应商并发闸门（Task 6A）', () => {
     expect(handle?.queued).toBeFalsy();
     expect(dispatchGate.queuePositionOf('t5')).toBe(0);
     expect(dispatchGate.queuePositionOf('t6')).toBe(1);
+    // 账本启动投影锁（Task 6 修复轮补）：漏调 ledgerStartDispatch 时行会停在
+    // assigned + dispatchQueue 标记并被 executor 永久排除，而上面的链态断言
+    // 仍然全绿——所以行状态、run、startedAt、标记四项都要断言
+    const t4row = getTask('t4');
+    expect(t4row?.status).toBe('in_progress');
+    expect(t4row?.startedAt).not.toBeNull();
+    expect(t4row?.routingJson ?? '').not.toContain('dispatchQueue');
+    expect(getActiveRun('t4')).not.toBeNull();
   });
 
   it('steer 返回 false（队长回合已结束）：不抛错，任务保持排队', async () => {
@@ -409,16 +444,24 @@ describe('闸门收口与自愈（Task 6B，spec §5.3/§5.7）', () => {
     expect(dispatchRegistry.get('t2')?.queued).toBe(true);
 
     h.svc.stopAll(sessChatId);
-    await flush();
+    // 「复核未过 → 放弃本轮启动」是带排队链的 stopAll 的预期路径（info）——
+    // 静音并顺带断言它确实走到（Task 6 修复轮：复核日志从 warn 降 info）
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    try {
+      await flush();
 
-    expect(executedTaskIds(h.exec('inst-sub'))).toEqual(['t1']);
-    expect(dispatchGate.isQueued('t2')).toBe(false);
-    expect(dispatchGate.isRunning('t1')).toBe(false);
-    // stopAll 第②步走 cancelBySession——两条链都 cancelled
-    expect(dispatchRegistry.get('t1')?.status).toBe('cancelled');
-    expect(dispatchRegistry.get('t2')?.status).toBe('cancelled');
-    expect(getTask('t2')?.status).toBe('cancelled');
-    expect(getTask('t2')?.routingJson ?? '').not.toContain('dispatchQueue');
+      expect(executedTaskIds(h.exec('inst-sub'))).toEqual(['t1']);
+      expect(dispatchGate.isQueued('t2')).toBe(false);
+      expect(dispatchGate.isRunning('t1')).toBe(false);
+      // stopAll 第②步走 cancelBySession——两条链都 cancelled
+      expect(dispatchRegistry.get('t1')?.status).toBe('cancelled');
+      expect(dispatchRegistry.get('t2')?.status).toBe('cancelled');
+      expect(getTask('t2')?.status).toBe('cancelled');
+      expect(getTask('t2')?.routingJson ?? '').not.toContain('dispatchQueue');
+      expect(infoSpy.mock.calls.some((c) => String(c[0]).includes('补位启动复核失败'))).toBe(true);
+    } finally {
+      infoSpy.mockRestore();
+    }
   });
 
   it('补位时 ensureRunner 失败：链以「子 agent 未能启动」落定，下一个照常启动', async () => {
@@ -429,7 +472,14 @@ describe('闸门收口与自愈（Task 6B，spec §5.3/§5.7）', () => {
       streamSessionId: t.streamSessionId,
     }));
     const runners = new Map<string, AgentRunner>([
-      ['inst-pm', { executeTask: pmExecute, steer: vi.fn(() => true) } as unknown as AgentRunner],
+      [
+        'inst-pm',
+        {
+          executeTask: pmExecute,
+          steer: vi.fn(() => true),
+          abortTasksBySession: vi.fn(() => 0),
+        } as unknown as AgentRunner,
+      ],
       ['inst-sub', sub.runner],
     ]);
     let ensureCalls = 0;
@@ -457,20 +507,32 @@ describe('闸门收口与自愈（Task 6B，spec §5.3/§5.7）', () => {
     // 删 runner：补位启动只能靠 ensureRunner 重新拉起（第 1 次失败、第 2 次成功）
     runners.delete('inst-sub');
 
-    await reply(h, 't1', 'completed', 't1 交付完成');
-    await flush();
+    // 「拉起失败 → 链 failed 落定」是本用例的预期路径——静音 warn/error 并
+    // 顺带断言两条日志都带 t2 上下文
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    try {
+      await reply(h, 't1', 'completed', 't1 交付完成');
+      await flush();
 
-    // t2 补位 → ensureRunner 第 1 次抛错 → 链以「子 agent 未能启动」failed 落定
-    expect(dispatchRegistry.get('t2')?.status).toBe('done');
-    expect(dispatchRegistry.get('t2')?.outcome).toBe('failed');
-    const rows = listMessagesBySession(sessChatId).filter(
-      (r) => r.taskId === 't2' && r.body.includes('【dispatch 回执自动送达】'),
-    );
-    expect(rows).toHaveLength(1);
-    expect(String(rows[0]?.body)).toContain('子 agent 未能启动');
-    expect(getTask('t2')?.status).toBe('failed');
-    // 下一个照常启动：executeTask 第 2 次调用（第 1 次是 t1）的 taskId 是 t3
-    expect(executedTaskIds(replacement.executeTask)).toEqual(['t3']);
+      // t2 补位 → ensureRunner 第 1 次抛错 → 链以「子 agent 未能启动」failed 落定
+      expect(dispatchRegistry.get('t2')?.status).toBe('done');
+      expect(dispatchRegistry.get('t2')?.outcome).toBe('failed');
+      const rows = listMessagesBySession(sessChatId).filter(
+        (r) => r.taskId === 't2' && r.body.includes('【dispatch 回执自动送达】'),
+      );
+      expect(rows).toHaveLength(1);
+      expect(String(rows[0]?.body)).toContain('子 agent 未能启动');
+      expect(getTask('t2')?.status).toBe('failed');
+      // 下一个照常启动：executeTask 第 2 次调用（第 1 次是 t1）的 taskId 是 t3
+      expect(executedTaskIds(replacement.executeTask)).toEqual(['t3']);
+      // 失败路径的两条日志都落在 t2 上（拉起 warn + runner 不可用 error）
+      expect(warnSpy.mock.calls.some((c) => String(c[0]).includes('补位启动自动拉起失败') && JSON.stringify(c[1]).includes('t2'))).toBe(true);
+      expect(errorSpy.mock.calls.some((c) => String(c[0]).includes('补位启动目标 runner 不可用') && JSON.stringify(c[1]).includes('t2'))).toBe(true);
+    } finally {
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+    }
   });
 
   it('settleChainsOnAgentStop 遇到排队中的链：行 failed（可续派）、回执写明尚未开始执行', async () => {
@@ -480,22 +542,28 @@ describe('闸门收口与自愈（Task 6B，spec §5.3/§5.7）', () => {
     await route(h, dispatchContent('t2')); // 同一子 agent 实例名下的第二条（排队）
     expect(dispatchRegistry.get('t2')?.queued).toBe(true);
 
-    h.svc.settleChainsOnAgentStop('inst-sub', { by: 'user', cause: '' });
+    // 排队链落定后闸门出队触发的补位复核不过（链已 done）——预期路径，静音 info
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    try {
+      h.svc.settleChainsOnAgentStop('inst-sub', { by: 'user', cause: '' });
 
-    // 排队行的账本终态：failed + 可续派原因 + dispatchQueue 标记清除
-    expect(getTask('t2')?.status).toBe('failed');
-    expect(getTask('t2')?.errorMessage).toBe('子 agent 运行时已停止，任务未开始执行（可续派）');
-    expect(getTask('t2')?.routingJson ?? '').not.toContain('dispatchQueue');
-    const rows = listMessagesBySession(sessChatId).filter(
-      (r) => r.taskId === 't2' && r.body.includes('【dispatch 回执自动送达】'),
-    );
-    expect(rows).toHaveLength(1);
-    expect(String(rows[0]?.body)).toContain('任务尚未开始执行');
-    expect(dispatchGate.queuePositionOf('t2')).toBeUndefined();
-    expect(dispatchGate.isQueued('t2')).toBe(false);
-    // 在跑链的止损形态一字不变（回归锁：dispatch-user-stop-receipt 同形状）
-    expect(dispatchRegistry.get('t1')?.status).toBe('done');
-    expect(dispatchRegistry.get('t1')?.userStopped).toBe(true);
+      // 排队行的账本终态：failed + 可续派原因 + dispatchQueue 标记清除
+      expect(getTask('t2')?.status).toBe('failed');
+      expect(getTask('t2')?.errorMessage).toBe('子 agent 运行时已停止，任务未开始执行（可续派）');
+      expect(getTask('t2')?.routingJson ?? '').not.toContain('dispatchQueue');
+      const rows = listMessagesBySession(sessChatId).filter(
+        (r) => r.taskId === 't2' && r.body.includes('【dispatch 回执自动送达】'),
+      );
+      expect(rows).toHaveLength(1);
+      expect(String(rows[0]?.body)).toContain('任务尚未开始执行');
+      expect(dispatchGate.queuePositionOf('t2')).toBeUndefined();
+      expect(dispatchGate.isQueued('t2')).toBe(false);
+      // 在跑链的止损形态一字不变（回归锁：dispatch-user-stop-receipt 同形状）
+      expect(dispatchRegistry.get('t1')?.status).toBe('done');
+      expect(dispatchRegistry.get('t1')?.userStopped).toBe(true);
+    } finally {
+      infoSpy.mockRestore();
+    }
   });
 
   it('sweepOnce 的自愈：归还已不在途链的名额，排队者照常补位', async () => {
@@ -519,11 +587,18 @@ describe('闸门收口与自愈（Task 6B，spec §5.3/§5.7）', () => {
     const svc = new RouterService({ runners: new Map() });
     activeSvc = svc;
     svc.start();
-    // advanceTimersByTimeAsync：推进到 sweepOnce 触发，并顺带放行补位启动的微任务
-    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS);
+    // 「闸门自愈：归还漏归还名额」是本用例的预期路径（闸门模块 warn）——静音
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      // advanceTimersByTimeAsync：推进到 sweepOnce 触发，并顺带放行补位启动的微任务
+      await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS);
 
-    expect(dispatchGate.isRunning('x1')).toBe(false);
-    expect(x2Start).toHaveBeenCalledTimes(1);
+      expect(dispatchGate.isRunning('x1')).toBe(false);
+      expect(x2Start).toHaveBeenCalledTimes(1);
+      expect(warnSpy.mock.calls.some((c) => String(c[0]).includes('闸门自愈'))).toBe(true);
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   it('sweepOnce 的反向核对：排队标记的孤儿被清除，正常排队链不受影响', async () => {
@@ -583,16 +658,207 @@ describe('闸门收口与自愈（Task 6B，spec §5.3/§5.7）', () => {
     expect(dispatchRegistry.get('t2')?.queued).toBe(true);
 
     h.svc.endCycle(sessChatId, 'user');
-    await flush();
+    // 复核不过的补位放弃是带排队链的 endCycle 的预期路径（info）——静音
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    try {
+      await flush();
 
-    expect(dispatchGate.isQueued('t2')).toBe(false);
-    expect(dispatchGate.isRunning('t1')).toBe(false);
-    expect(dispatchRegistry.get('t1')?.status).toBe('cancelled');
+      expect(dispatchGate.isQueued('t2')).toBe(false);
+      expect(dispatchGate.isRunning('t1')).toBe(false);
+      expect(dispatchRegistry.get('t1')?.status).toBe('cancelled');
+      expect(dispatchRegistry.get('t2')?.status).toBe('cancelled');
+      expect(getTask('t1')?.status).toBe('cancelled');
+      expect(getTask('t2')?.status).toBe('cancelled');
+      expect(getTask('t1')?.routingJson ?? '').not.toContain('dispatchQueue');
+      expect(getTask('t2')?.routingJson ?? '').not.toContain('dispatchQueue');
+      expect(executedTaskIds(h.exec('inst-sub'))).toEqual(['t1']);
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+});
+
+describe('Task 6 修复轮（合并评审 Important 与采纳项）', () => {
+  /** 上限调到 1（「t1 在跑、t2 排队」形态——beforeEach 种的是 3） */
+  function capToOne(providerId = 'prov-a'): void {
+    getDb().prepare('UPDATE model_providers SET max_concurrency = 1 WHERE id = ?').run(providerId);
+  }
+
+  it('自动拉起挂起期间链被停止：续体二次复核不过——不启动、名额已归还、账本行保持 cancelled', async () => {
+    // 造缺陷条件：补位启动卡在 await ensureRunner（真实进程拉起的等待窗口），
+    // 此刻 stopAll 把链取消；续体若无第二次复核，会照常 ledgerStartDispatch →
+    // executeTask——给已取消的行建 run、清 errorMessage、落 startedAt，并启动
+    // 出一个没人管的回合（第 0 步复核只守住了微任务窗口，守不住这个等待）
+    capToOne();
+    const sub = mkSubRunner(); // t1 的 runner（随后从 Map 删掉）
+    const resumed = mkSubRunner(); // ensureRunner resolve 后注册的 runner
+    const runners = new Map<string, AgentRunner>([
+      [
+        'inst-pm',
+        {
+          executeTask: vi.fn(async (t: { streamSessionId: string }) => t),
+          steer: vi.fn(() => true),
+          abortTasksBySession: vi.fn(() => 0),
+        } as unknown as AgentRunner,
+      ],
+      ['inst-sub', sub.runner],
+    ]);
+    let releaseEnsure: (() => void) | undefined;
+    const svc = new RouterService({
+      runners,
+      ensureRunner: (): Promise<void> =>
+        new Promise<void>((resolve) => {
+          releaseEnsure = resolve; // 由测试控制拉起完成的时刻
+        }),
+    });
+    svc.start();
+    activeSvc = svc;
+    const h: Harness = {
+      svc,
+      exec: (id) => (id === 'inst-sub' ? sub.executeTask : resumed.executeTask),
+      pmSteer: (runners.get('inst-pm') as unknown as { steer: Mock }).steer,
+      pmExecute: (runners.get('inst-pm') as unknown as { executeTask: Mock }).executeTask,
+    };
+
+    await route(h, dispatchContent('t1'));
+    await route(h, dispatchContent('t2'));
+    expect(executedTaskIds(sub.executeTask)).toEqual(['t1']);
+    expect(dispatchRegistry.get('t2')?.queued).toBe(true);
+    runners.delete('inst-sub'); // 补位启动只能走 ensureRunner
+
+    await reply(h, 't1', 'completed', 't1 交付完成');
+    await flush(); // 补位启动推进到 await ensureRunner 处挂起
+    expect(releaseEnsure).toBeDefined();
+    expect(resumed.executeTask).not.toHaveBeenCalled();
+
+    h.svc.stopAll(sessChatId); // 等待期间停止会话：t2 被 cancelBySession 取消
     expect(dispatchRegistry.get('t2')?.status).toBe('cancelled');
-    expect(getTask('t1')?.status).toBe('cancelled');
-    expect(getTask('t2')?.status).toBe('cancelled');
-    expect(getTask('t1')?.routingJson ?? '').not.toContain('dispatchQueue');
-    expect(getTask('t2')?.routingJson ?? '').not.toContain('dispatchQueue');
-    expect(executedTaskIds(h.exec('inst-sub'))).toEqual(['t1']);
+
+    // 「复核未过 → 放弃」是预期路径（info）——静音并顺带断言续体确实复核了
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    try {
+      releaseEnsure?.(); // 拉起完成
+      runners.set('inst-sub', resumed.runner); // 并注册带 executeTask 的 runner
+      await flush();
+
+      expect(executedTaskIds(sub.executeTask)).toEqual(['t1']); // 仍只 1 次
+      expect(resumed.executeTask).not.toHaveBeenCalled(); // 没人管的回合没有启动
+      expect(dispatchRegistry.get('t2')?.status).toBe('cancelled');
+      // 账本行未被续体改坏：仍是 cancelled、startedAt 空、没有新建 run
+      expect(getTask('t2')?.status).toBe('cancelled');
+      expect(getTask('t2')?.startedAt).toBeNull();
+      expect(getActiveRun('t2')).toBeNull();
+      expect(dispatchGate.isRunning('t2')).toBe(false);
+      expect(infoSpy.mock.calls.some((c) => String(c[0]).includes('补位启动复核失败'))).toBe(true);
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+
+  it('未排队分支 executeTask 抛错：名额先归还、失败向上传播，下一条照常启动', async () => {
+    capToOne();
+    const h = makeHarness();
+    h.exec('inst-sub').mockImplementationOnce(async () => {
+      throw new Error('模拟启动失败');
+    });
+
+    // 实测说明：routeEvent 对路由全程自带 try/catch（既有错误边界），routeDispatch
+    // 原样上抛的错误在此被记为 error「RouterService 路由失败」（error: String(err)
+    // 含原消息）——任务书示例的 `routeEvent(...).rejects.toThrow(...)` 与该边界不符，
+    // 经控制方知情后改按可观测等价面断言：error 日志带原消息 + 名额归还 + t2 立即启动
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    try {
+      await route(h, dispatchContent('t1'));
+      expect(
+        errorSpy.mock.calls.some(
+          (c) => String(c[0]).includes('RouterService 路由失败') && String(c[1]?.error).includes('模拟启动失败'),
+        ),
+      ).toBe(true);
+    } finally {
+      errorSpy.mockRestore();
+    }
+
+    expect(dispatchGate.isRunning('t1')).toBe(false); // 名额已归还
+    // 实测补充（与裁定的差异已报告）：t1 的账本行（in_progress + running run）
+    // 在链落定前仍计入并集口径的库侧在跑数（spec §5.12 C12 的设计行为），名额
+    // 单侧归还不即刻空出——生产里这一轮失败后运行时正是以 task_reply failed
+    // 落定链（行转 failed、不再计数），此后 t2 立即启动；此断言同时区分
+    // 「release 缺失」形态（t1 占着闸门在跑集合时 t2 无论何时都进队）
+    await reply(h, 't1', 'failed', '模拟启动失败');
+    await route(h, dispatchContent('t2'));
+    expect(executedTaskIds(h.exec('inst-sub'))).toEqual(['t1', 't2']);
+    expect(dispatchGate.isRunning('t2')).toBe(true);
+  });
+
+  it('补位启动 executeTask 抛错：名额归还、error 留痕带 taskId、异常不上抛', async () => {
+    capToOne();
+    const h = makeHarness();
+    h.exec('inst-sub')
+      .mockImplementationOnce(async (t: { streamSessionId: string }) => t) // t1 正常
+      .mockImplementationOnce(async () => {
+        throw new Error('补位回合失败');
+      }); // t2 补位启动后抛
+    await route(h, dispatchContent('t1'));
+    await route(h, dispatchContent('t2'));
+    expect(dispatchRegistry.get('t2')?.queued).toBe(true);
+
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    try {
+      await reply(h, 't1', 'completed', 't1 交付完成');
+      await flush(); // 用例不抛——闸门 launchQueued 的 .catch 就地收口
+
+      expect(executedTaskIds(h.exec('inst-sub'))).toEqual(['t1', 't2']);
+      expect(dispatchGate.isRunning('t2')).toBe(false); // 抛错后名额已归还
+      // error 留痕且上下文带 t2（momo-debug-rules：错误留痕带上下文）
+      expect(
+        errorSpy.mock.calls.some(
+          (c) => String(c[0]).includes('补位启动的 executeTask 抛错') && JSON.stringify(c[1]).includes('t2'),
+        ),
+      ).toBe(true);
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
+  it('settleChainsOnAgentStop 系统重启排队链：回执正文与账本 errorMessage 逐字', async () => {
+    capToOne();
+    const h = makeHarness();
+    await route(h, dispatchContent('t1'));
+    await route(h, dispatchContent('t2'));
+    expect(dispatchRegistry.get('t2')?.queued).toBe(true);
+
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    try {
+      h.svc.settleChainsOnAgentStop('inst-sub', { by: 'system', cause: '插件重载' });
+
+      // 逐字锁（正文全等——settleUserStop 注入的 body 原样进链句柄与回执行内层）
+      expect(dispatchRegistry.get('t2')?.body).toBe(
+        '子 agent 运行时已被系统重启（插件重载），任务尚未开始执行。可用 dispatch_followup(t2) 续作。',
+      );
+      const rows = listMessagesBySession(sessChatId).filter(
+        (r) => r.taskId === 't2' && r.body.includes('【dispatch 回执自动送达】'),
+      );
+      expect(rows).toHaveLength(1);
+      expect(String(rows[0]?.body)).toContain(
+        '子 agent 运行时已被系统重启（插件重载），任务尚未开始执行。可用 dispatch_followup(t2) 续作。',
+      );
+      expect(getTask('t2')?.errorMessage).toBe('子 agent 运行时已被系统重启，任务未开始执行（可续派）');
+      expect(getTask('t2')?.status).toBe('failed');
+      expect(getTask('t2')?.routingJson ?? '').not.toContain('dispatchQueue');
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+
+  it('入队瞬间不闪 active 相位：t4 的 lane-status 只有 queued 一帧', async () => {
+    // 缺陷条件：闸门入队后同步回调队列变化监听，此刻账本行没落、queued 没打——
+    // 无守卫的监听会推出 deriveLanePhase 兜底的 active，下一拍才是 queued（闪一帧）
+    const h = makeHarness();
+    for (const id of ['t1', 't2', 't3', 't4']) await route(h, dispatchContent(id));
+    expect(dispatchRegistry.get('t4')?.queued).toBe(true);
+
+    const t4Calls = laneStatusCalls().filter((c) => c.taskId === 't4');
+    expect(t4Calls.length).toBe(1); // 入队瞬间的一帧被守卫跳过
+    expect(t4Calls[0]?.phase).toBe('queued');
   });
 });
