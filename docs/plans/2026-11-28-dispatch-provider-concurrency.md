@@ -182,6 +182,9 @@ git commit -m "feat: 供应商并发上限——迁移 088 与 CRUD 读写"
     - `isBlockedForResume(assigneeInstanceId: string): boolean`
     - `reconcile(registry: Pick<DispatchRegistry, 'get'>): void`
     - `setCapacityFreedListener(fn: (() => void) | null): void`
+    - `isRunning(taskId: string): boolean`——该链此刻是否在本闸门的「在跑」集合里
+    - `queuedTaskIds(providerId: string): string[]`——按先进先出顺序
+    - `setQueueChangedListener(fn: ((providerId: string) => void) | null): void`——某个供应商的队列入队、出队、被移除之后调用
   - `interface GateAdmitInput { taskId: string; providerId: string | null; start: () => Promise<void> }`
   - `interface GateAdmitResult { queued: boolean; acquired: boolean; position?: number; running?: number; cap?: number }`
   - `__resetDispatchGateForTest(): void`
@@ -208,6 +211,8 @@ it('countActiveDispatchRounds 不数：waiting_human 行、run 已 failed 的中
 it('effectiveRunning 取最大值而不是相加：闸门 1、库 3 → 3', …);
 it('库已满、闸门低于上限时 admitOrEnqueue 排队', …);
 it('归还后仍有空位时触发容量释放监听', …);
+it('isRunning：在跑的 taskId 为 true；排队中或不在闸门里的为 false', …);
+it('queuedTaskIds 按先进先出返回；入队、出队、被移除后队列变化监听被调用，参数是该供应商', …);
 it('resolveDispatchProviderId：查得到返回 id，成员行缺失返回 null', …);
 it('updateProvider 成功后调用 providerCapChanged', …);
 ```
@@ -410,7 +415,7 @@ Expected: FAIL——6 个全部 `executeTask`。
 
 `settleChainsOnAgentStop`：落定前先记下 `const wasQueued = dispatchRegistry.get(taskId)?.queued === true`；排队链的正文改成「…任务尚未开始执行。可用 dispatch_followup(id) 续作。」，并在 `settleUserStop` 成功后调用 `ledgerFailDispatch(taskId, '子 agent 运行时已停止，任务未开始执行（可续派）')`。
 
-`start()`：`dispatchRegistry.setExitListener((taskId) => dispatchGate.release(taskId))`。`stop()`：置 `null`。`sweepOnce()` 开头：`dispatchGate.reconcile(dispatchRegistry)`。
+`start()`：`dispatchRegistry.setExitListener((taskId) => dispatchGate.release(taskId))`，并注册 `dispatchGate.setQueueChangedListener((providerId) => 为 dispatchGate.queuedTaskIds(providerId) 里的每条链各推一次 lane-status)`——取消排队链、别的链补位都会让位次变化，统一从这里推。`stop()`：两个监听都置 `null`。`sweepOnce()` 开头：`dispatchGate.reconcile(dispatchRegistry)`。触发 `sweepOnce` 的测试照 `electron/tests/agent/dispatch-heartbeat.test.ts` 现有的做法（定时器），不要用类型断言去碰私有方法。
 
 - [ ] **Step 4: 跑测试与相邻回归**
 
