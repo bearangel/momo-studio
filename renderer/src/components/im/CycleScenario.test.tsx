@@ -189,7 +189,6 @@ function attention(over: Partial<SessionAttention>): SessionAttention {
     submitted: false,
     executorSubmitted: false,
     failed: false,
-    dispatchSubmitted: false,
     cycleOpen: false,
     ...over,
   };

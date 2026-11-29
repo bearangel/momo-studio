@@ -66,12 +66,6 @@ export interface SessionAttention {
   submitted: boolean;
   executorSubmitted: boolean;
   failed: boolean;
-  /**
-   * 有 origin='dispatch' 的已提交任务（本机为验收方）——周期模型 C3 徽标
-   * 修正（spec 2026-11-22 §9）：dispatch 链 submitted 是队长职责的周期内态，
-   * 非用户待办，徽标走中性「验收中」而非 accent「待验收」。
-   */
-  dispatchSubmitted: boolean;
   /** 会话存在未闭合周期（open cycle_anchor 行）——徽标「运行中」优先信号 */
   cycleOpen: boolean;
 }
@@ -86,9 +80,8 @@ export interface SessionAttention {
  *      delegation_role IS NULL（本机任务）或 'out'（外派他人——本机是验收方）
  *      → submitted=true；delegation_role='in'（承接外派——本机是执行方）
  *      → executorSubmitted=true；failed → failed=true。
- *      submitted 再按 origin 分流（C3 徽标修正）：origin='dispatch'（编排
- *      子任务簿记行）→ dispatchSubmitted=true（中性验收中），其余 origin
- *      （user / peer_draft）→ submitted=true（用户待办待验收，P2 语义不变）
+ *      （派发链不再出现在 submitted——交回即完成后链直达 completed；历史
+ *      残留的 origin='dispatch' submitted 行按一般 submitted 呈现）
  *   3) 周期面：workspace 会话的 cycle_anchor 行（JOIN sessions 限定 workspace）
  *      body JSON 解析出 status='open' → cycleOpen=true（锚点行数=周期数，
  *      个位到十位数，内存解析无压力；坏载荷行跳过——宁降级不造假）
@@ -104,7 +97,6 @@ export function aggregateAttention(workspaceId: string): Record<string, SessionA
       submitted: false,
       executorSubmitted: false,
       failed: false,
-      dispatchSubmitted: false,
       cycleOpen: false,
     };
     out[sessionId] = fresh;
@@ -123,7 +115,7 @@ export function aggregateAttention(workspaceId: string): Record<string, SessionA
 
   const taskRows = getDb()
     .prepare(
-      `SELECT execution_session_id AS sessionId, status, delegation_role AS role, origin
+      `SELECT execution_session_id AS sessionId, status, delegation_role AS role
        FROM tasks
        WHERE workspace_id = ? AND execution_session_id IS NOT NULL
          AND status IN ('submitted', 'failed') AND archived_at IS NULL`,
@@ -132,7 +124,6 @@ export function aggregateAttention(workspaceId: string): Record<string, SessionA
     sessionId: string;
     status: string;
     role: string | null;
-    origin: string;
   }>;
   for (const row of taskRows) {
     const entry = ensure(row.sessionId);
@@ -141,7 +132,6 @@ export function aggregateAttention(workspaceId: string): Record<string, SessionA
       continue;
     }
     if (row.role === 'in') entry.executorSubmitted = true;
-    else if (row.origin === 'dispatch') entry.dispatchSubmitted = true;
     else entry.submitted = true; // 本机任务（NULL）或外派他人（'out'）——本机是验收方
   }
 

@@ -1195,7 +1195,7 @@ describe('RoomList — 行尾注意力徽标（T23 预览合同 #11/#12/#13）',
   it('等待中 N 计数徽标（warning）：多信号同现仅显最高优先一枚', () => {
     sessionState.sessions = [makeSession({ id: 's1', title: '甲会话' })];
     humanState.attentionBySession = {
-      s1: { waiting: 2, submitted: true, executorSubmitted: false, failed: true, dispatchSubmitted: false, cycleOpen: false },
+      s1: { waiting: 2, submitted: true, executorSubmitted: false, failed: true, cycleOpen: false },
     };
     render(<RoomList />);
     const row = listRowOf('甲会话');
@@ -1212,9 +1212,9 @@ describe('RoomList — 行尾注意力徽标（T23 预览合同 #11/#12/#13）',
       makeSession({ id: 's3', title: '失败会话' }),
     ];
     humanState.attentionBySession = {
-      s1: { waiting: 0, submitted: true, executorSubmitted: false, failed: false, dispatchSubmitted: false, cycleOpen: false },
-      s2: { waiting: 0, submitted: false, executorSubmitted: true, failed: false, dispatchSubmitted: false, cycleOpen: false },
-      s3: { waiting: 0, submitted: false, executorSubmitted: false, failed: true, dispatchSubmitted: false, cycleOpen: false },
+      s1: { waiting: 0, submitted: true, executorSubmitted: false, failed: false, cycleOpen: false },
+      s2: { waiting: 0, submitted: false, executorSubmitted: true, failed: false, cycleOpen: false },
+      s3: { waiting: 0, submitted: false, executorSubmitted: false, failed: true, cycleOpen: false },
     };
     render(<RoomList />);
     expect(within(listRowOf('验收会话')).getByText('待验收')).toHaveClass(
@@ -1231,34 +1231,28 @@ describe('RoomList — 行尾注意力徽标（T23 预览合同 #11/#12/#13）',
     );
   });
 
-  it('徽标三态（C3 T3，spec §11 回归锁 8）：运行中 > 验收中（dispatch 中性）> 待验收（user 不变）', () => {
+  it('徽标两态（回归锁）：运行中（open 周期）> 待验收（user submitted 不变）；「验收中」派发徽标已随交回即完成退役', () => {
     sessionState.sessions = [
       makeSession({ id: 's-run', title: '运行会话' }),
-      makeSession({ id: 's-disp', title: '链验收会话' }),
       makeSession({ id: 's-user', title: '用户验收会话' }),
     ];
     humanState.attentionBySession = {
-      // open 周期 + dispatch submitted 同现 → 运行中优先（周期内态不占徽标）
-      's-run': { waiting: 0, submitted: false, executorSubmitted: false, failed: false, dispatchSubmitted: true, cycleOpen: true },
-      // dispatch 链 submitted（无 open 周期）→ 中性「验收中」——非用户待办
-      's-disp': { waiting: 0, submitted: false, executorSubmitted: false, failed: false, dispatchSubmitted: true, cycleOpen: false },
+      // open 周期 → 运行中优先（周期内态不占徽标）
+      's-run': { waiting: 0, submitted: false, executorSubmitted: false, failed: false, cycleOpen: true },
       // origin=user submitted → accent「待验收」（P2 语义不变）
-      's-user': { waiting: 0, submitted: true, executorSubmitted: false, failed: false, dispatchSubmitted: false, cycleOpen: false },
+      's-user': { waiting: 0, submitted: true, executorSubmitted: false, failed: false, cycleOpen: false },
     };
     render(<RoomList />);
     expect(within(listRowOf('运行会话')).getByText('运行中')).toHaveClass(
       'bg-status-success-tint',
       'text-status-success',
     );
-    expect(within(listRowOf('运行会话')).queryByText('验收中')).not.toBeInTheDocument();
-    expect(within(listRowOf('链验收会话')).getByText('验收中')).toHaveClass(
-      'bg-surface-3',
-      'text-secondary',
-    );
     expect(within(listRowOf('用户验收会话')).getByText('待验收')).toHaveClass(
       'bg-surface-active',
       'text-accent-600',
     );
+    // 「验收中」中性徽标不再存在（dispatchSubmitted 字段已删）
+    expect(within(listRowOf('运行会话')).queryByText('验收中')).not.toBeInTheDocument();
   });
 
   it('无 attention 信号 → 行尾无徽标', () => {
@@ -1283,8 +1277,8 @@ describe('RoomList — 「待处理」折叠分区（T23 预览合同 #14/#15）
       makeSession({ id: 's3', title: '无信号会话' }),
     ];
     humanState.attentionBySession = {
-      s1: { waiting: 0, submitted: true, executorSubmitted: false, failed: false, dispatchSubmitted: false, cycleOpen: false },
-      s2: { waiting: 3, submitted: false, executorSubmitted: false, failed: false, dispatchSubmitted: false, cycleOpen: false },
+      s1: { waiting: 0, submitted: true, executorSubmitted: false, failed: false, cycleOpen: false },
+      s2: { waiting: 3, submitted: false, executorSubmitted: false, failed: false, cycleOpen: false },
     };
   }
 
@@ -1377,7 +1371,7 @@ describe('RoomList — D10 执行中 / 未读标识', () => {
     sessionState.streamingSessions = new Set(['s-run', 's-wait']); // 等待会话也挂着流
     sessionState.readSeqMap = {}; // 全部未读
     humanState.attentionBySession = {
-      's-wait': { waiting: 1, submitted: false, executorSubmitted: false, failed: false, dispatchSubmitted: false, cycleOpen: false },
+      's-wait': { waiting: 1, submitted: false, executorSubmitted: false, failed: false, cycleOpen: false },
     };
     render(<RoomList />);
     const waitRow = document.querySelector('[data-session-id="s-wait"]')!;

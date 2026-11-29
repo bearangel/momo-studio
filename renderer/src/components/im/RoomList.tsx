@@ -81,10 +81,9 @@ interface AttentionBadge {
   tone: BadgeTone;
   text: string;
   /**
-   * 优先级序：等待中 0 > 运行中（open 周期）1 > 待验收 2 > 验收中（dispatch
-   * 链周期内态）3 > 已提交（executor 侧）4 > 失败 5——「待处理」分区内排序键。
-   * 周期模型 C3 徽标修正（spec 2026-11-22 §9）：dispatch submitted 非用户待办
-   * （中性验收中）；open 周期优先呈现运行中；origin=user submitted 待验收不变。
+   * 优先级序：等待中 0 > 运行中（open 周期）1 > 待验收 2 > 已提交（executor
+   * 侧）3 > 失败 4——「待处理」分区内排序键。派发链徽标已随「交回即完成」
+   * 退役（dispatchSubmitted 删除）——链不再停在 submitted。
    */
   rank: number;
 }
@@ -93,9 +92,8 @@ function deriveAttentionBadge(att: SessionAttention): AttentionBadge | null {
   if (att.waiting > 0) return { tone: 'warning', text: `等待中 ${att.waiting}`, rank: 0 };
   if (att.cycleOpen) return { tone: 'success', text: '运行中', rank: 1 };
   if (att.submitted) return { tone: 'accent', text: '待验收', rank: 2 };
-  if (att.dispatchSubmitted) return { tone: 'neutral', text: '验收中', rank: 3 };
-  if (att.executorSubmitted) return { tone: 'neutral', text: '已提交', rank: 4 };
-  if (att.failed) return { tone: 'error', text: '失败', rank: 5 };
+  if (att.executorSubmitted) return { tone: 'neutral', text: '已提交', rank: 3 };
+  if (att.failed) return { tone: 'error', text: '失败', rank: 4 };
   return null;
 }
 

@@ -12,9 +12,8 @@
 //   2) human:answer question → answered + human:changed 推送（sessionId/requestId）+
 //      message 附言并入 answer.text；重答 stale
 //   3) human:attention 聚合：waiting（pending 非验收计数）/ submitted（本机验收方）/
-//      executorSubmitted（delegation_role='in'）/ failed（失败任务）；C3 T3 徽标修正：
-//      dispatchSubmitted（origin='dispatch' 中性验收中）/ cycleOpen（open 锚点行）；
-//      零信号会话不占位
+//      executorSubmitted（delegation_role='in'）/ failed（失败任务）；cycleOpen
+//      （open 锚点行）；零信号会话不占位
 //   4) task:reject 空白理由人话拒 + 有理由打回回 assigned；task:listRuns run_no ASC；
 //      task:submit / task:accept 全链
 //   5) registerHumanIpc 幂等（模块级 flag——重复注册零新增通道）
@@ -228,7 +227,6 @@ describe('3) human:attention 聚合（waiting / submitted / executorSubmitted / 
         submitted: boolean;
         executorSubmitted: boolean;
         failed: boolean;
-        dispatchSubmitted: boolean;
         cycleOpen: boolean;
       }
     >;
@@ -238,7 +236,6 @@ describe('3) human:attention 聚合（waiting / submitted / executorSubmitted / 
       submitted: true,
       executorSubmitted: false,
       failed: false,
-      dispatchSubmitted: false,
       cycleOpen: false,
     });
     expect(map[sIdle]).toBeUndefined(); // 零信号会话不占位
@@ -247,7 +244,6 @@ describe('3) human:attention 聚合（waiting / submitted / executorSubmitted / 
       submitted: false,
       executorSubmitted: true,
       failed: false,
-      dispatchSubmitted: false,
       cycleOpen: false,
     });
     expect(map[sRemote]).toEqual({
@@ -255,7 +251,6 @@ describe('3) human:attention 聚合（waiting / submitted / executorSubmitted / 
       submitted: true,
       executorSubmitted: false,
       failed: false,
-      dispatchSubmitted: false,
       cycleOpen: false,
     });
     expect(map[sFailed]).toEqual({
@@ -263,28 +258,17 @@ describe('3) human:attention 聚合（waiting / submitted / executorSubmitted / 
       submitted: false,
       executorSubmitted: false,
       failed: true,
-      dispatchSubmitted: false,
       cycleOpen: false,
     });
     expect(Object.keys(map).sort()).toEqual([sBusy, sExecutor, sFailed, sRemote].sort());
   });
 
-  // ═══ C3 T3 徽标修正（spec 2026-11-22 §9 / §11 回归锁 8）═══
-  it('dispatch submitted → dispatchSubmitted（中性验收中）；open 锚点 → cycleOpen；user submitted 不变', async () => {
-    const sDispatch = seedSession('dispatch-chain');
+  // ═══ open 周期锚点 → cycleOpen（派发链 dispatchSubmitted 徽标已随交回即完成退役）═══
+  it('open 锚点 → cycleOpen；user submitted 不变；闭合 + 坏载荷锚点不误标', async () => {
     const sUser = seedSession('user-task');
     const sCycle = seedSession('cycle-open');
     const sCycleClosed = seedSession('cycle-closed');
 
-    // dispatch 链簿记行（origin='dispatch'，delegation_role NULL——本机验收方）
-    insertTask({
-      workspaceId: 'ws1',
-      title: 'chain-submitted',
-      creatorUserId: 'u',
-      status: 'submitted',
-      executionSessionId: sDispatch,
-      origin: 'dispatch',
-    });
     // user 任务 submitted——P2 语义不变（待验收）
     insertTask({
       workspaceId: 'ws1',
@@ -317,23 +301,14 @@ describe('3) human:attention 聚合（waiting / submitted / executorSubmitted / 
     const attention = handlers.get('human:attention')!;
     const map = (await attention(null, 'ws1')) as Record<
       string,
-      { submitted: boolean; dispatchSubmitted: boolean; cycleOpen: boolean }
+      { submitted: boolean; cycleOpen: boolean }
     >;
 
-    expect(map[sDispatch]).toEqual({
-      waiting: 0,
-      submitted: false,
-      executorSubmitted: false,
-      failed: false,
-      dispatchSubmitted: true,
-      cycleOpen: false,
-    });
     expect(map[sUser]).toEqual({
       waiting: 0,
       submitted: true,
       executorSubmitted: false,
       failed: false,
-      dispatchSubmitted: false,
       cycleOpen: false,
     });
     expect(map[sCycle]).toEqual({
@@ -341,7 +316,6 @@ describe('3) human:attention 聚合（waiting / submitted / executorSubmitted / 
       submitted: false,
       executorSubmitted: false,
       failed: false,
-      dispatchSubmitted: false,
       cycleOpen: true,
     });
     // 闭合 + 坏载荷锚点行：零任务信号 → 会话不占位（cycleOpen 不误标）
