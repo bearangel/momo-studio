@@ -4,6 +4,7 @@
 
 import type { WorkspaceFS } from '../../files/workspace-fs';
 import type { SkillRegistry } from '../../skill/registry';
+import type { RuntimeRoles } from '../runtime-roles';
 import type { LLMToolDef } from '../llm-provider';
 import type { StreamChunk } from '../stream-chunk';
 import type { ToolCatalogEntry } from './catalog-entry';
@@ -113,6 +114,14 @@ export interface ToolContext {
    * 既有落账行为。
    */
   signalTaskFailure?: () => void;
+  /**
+   * 协作机制按角色注入（设计 2026-11-29-dispatch-chain-off-task-board §5.3 / D2）：
+   * 本回合运行时角色集合（队长 / 子 agent / 执行者，可叠加），runChatLoop 开头
+   * 每回合算一次、doExecuteTool 组装 toolCtx 时随 ctx 透传。Task 3 的服务端闸
+   * 读它核对机制工具调用者的角色（可见面注入是第一道闸，这是第二道）。
+   * 缺省（测试直调旧形态 / 未进 runChatLoop）= 无角色信息。
+   */
+  mechanismRoles?: RuntimeRoles;
 }
 
 /** 工具模块统一接口。每个类别一个实现。 */

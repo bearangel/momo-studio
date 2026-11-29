@@ -58,6 +58,15 @@ import {
   getBuiltinLoopToolDefs,
 } from './builtin-tools';
 import { buildToolRegistry, executeTool as executeToolModule, getAllToolDefs } from './tools';
+// 协作机制按角色注入（设计 2026-11-29-dispatch-chain-off-task-board §5.3 / D2）：
+// 角色判定（Task 1）+ 每轮可见面的机制工具名单
+import {
+  MECHANISM_TOOL_NAMES,
+  hasActiveBoardTask,
+  mechanismToolsFor,
+  resolveRuntimeRoles,
+  type RuntimeRoles,
+} from './runtime-roles';
 import { assembleToolModules, toolSourceFor } from './tools/plugin-tools';
 import type { ToolModule, ToolContext, AdjudicationSignalPayload } from './tools/types';
 import { ReadTracker } from './tools/shared/read-tracker';
@@ -196,6 +205,16 @@ export interface RuntimeContext {
    * completed）。非 dispatch 场景缺省——fail_task 落账行为不受影响。
    */
   signalTaskFailure?: () => void;
+  /**
+   * 协作机制按角色注入（设计 2026-11-29-dispatch-chain-off-task-board §5.3 / D2）：
+   * 本回合的运行时角色集合（队长 / 子 agent / 执行者，可叠加）。runChatLoop 开头
+   * 每回合算一次并写在本 ctx 上（runTaskChatLoop 传入的 per-run 变体——与
+   * ctx.abortSignal 同一做法）；消费方：chatTools 组装层（每轮可见面按角色追加
+   * 机制工具定义）与 doExecuteTool（随 toolCtx 透传，Task 3 服务端闸读它）。
+   * 缺省（测试直调旧形态 / 未进 runChatLoop 的路径）= 无角色信息，机制工具
+   * 可见面照旧缺失（启动面已剔除）。
+   */
+  mechanismRoles?: RuntimeRoles;
 }
 
 let traceEnabled = false;
@@ -787,11 +806,16 @@ ${skillIndex}`
   // 否则 loadSkill / mcp:* / dispatch:* / task_complete 会被先滤掉而进不了白名单。
   // 执行期 assertToolAllowed（doExecuteTool 每次现读 config.allowedTools）仍是
   // 独立兜底——两道闸互不依赖。
+  // 协作机制按角色注入（设计 2026-11-29-dispatch-chain-off-task-board §5.3 / D2）：
+  // 启动可见面整体剔除五个机制工具（含 complete_task 废弃别名）——白名单恒含
+  //（spawn-helpers 恒注入，执行期授权放行），但模型看到的机制工具由 runChatLoop
+  // 每回合按当时角色追加（chatTools 组装层）。权限面与可见面分离：启动时点
+  // 无从判定「这一轮」的角色（执行者探针依赖回合时的 roomId 与任务状态）。
   const visibleTools: LLMToolDef[] = filterVisibleToolDefs(
     tools,
     config.allowedTools,
     config.deniedTools,
-  );
+  ).filter((t) => !MECHANISM_TOOL_NAMES.includes(t.name));
 
   return {
     wsFs,
@@ -1055,6 +1079,27 @@ export async function runChatLoop(
   // dispatch:<slug> 同门（sessionSubs 非空才注入，非 leader 会话工具与教学
   // prompt 均不出现，LLM 不知道自己有这能力）。
   const orchestrationDefs = hasSessionSubs ? getOrchestrationToolDefs(sessionSubs) : [];
+  // 协作机制按角色注入（设计 2026-11-29-dispatch-chain-off-task-board §5.3 / D2）：
+  // 本回合角色每回合算一次（进循环前），写在本 ctx 上——runChatLoop 对 ctx 的
+  // 赋值落在 runTaskChatLoop 传入的 per-run 变体上（与 ctx.abortSignal 同一做法），
+  // doExecuteTool 组装 toolCtx 时随 ctx 透传（Task 3 服务端闸消费）。
+  //   - dispatchContext：本轮带派发上下文（chainTaskId 由 runTaskChatLoop 织入）
+  //   - hasSessionSubs：会话成员 >1 且本 agent 是 leader（上方 getSessionDispatchScope）
+  //   - executorTaskActive：本会话挂着在跑的看板任务（读库探针；看板任务只有
+  //     开场回合带 hostTaskId，人工答复 / 追问 / 叫起回合都不带——执行者角色
+  //     只能靠会话级探针判定）
+  const mechanismRoles = resolveRuntimeRoles({
+    dispatchContext: config.chainTaskId !== undefined,
+    hasSessionSubs,
+    executorTaskActive: hasActiveBoardTask(roomId),
+  });
+  ctx.mechanismRoles = mechanismRoles;
+  // 本角色可见的机制工具定义：从注册中心各模块 getDefs() 按名字过滤（启动面
+  // 已整体剔除，这里按角色补回）——def 取自真实模块，不手抄 schema。
+  const mechanismNames = new Set(mechanismToolsFor(mechanismRoles));
+  const mechanismDefs: LLMToolDef[] = ctx.toolModules
+    .flatMap((m) => m.getDefs())
+    .filter((d) => mechanismNames.has(d.name));
   // 白名单同步：编排工具仅在下方 chatTools 组装层注入（逐轮），不经
   // buildRuntimeContext 的动态工具名扩充（那里只覆盖启动时静态快照）——带
   // allowedTools 白名单的 leader 若不同步，调用编排工具会被 assertToolAllowed
@@ -1767,8 +1812,16 @@ export async function runChatLoop(
           // v2.8.0：编排工具同门注入（现役 dispatch_followup / wait_chains——
           // bg 族四工具已退役，见 builtin-tools getOrchestrationToolDefs）
           ...orchestrationDefs,
+          // 协作机制按角色注入（设计 2026-11-29 §5.3 / D2）：本角色可见的机制
+          // 工具追加在编排工具之后（每轮同面——角色回合内不变，mechanismDefs
+          // 在循环外按本回合角色算好）
+          ...mechanismDefs,
         ]
-      : ctx.tools.filter((t) => !t.name.startsWith('dispatch:'));
+      : [
+          ...ctx.tools.filter((t) => !t.name.startsWith('dispatch:')),
+          // 非 leader 会话同样按角色追加（子 agent / 执行者回合在此）
+          ...mechanismDefs,
+        ];
 
     // ─── auto 阈值自动压缩（spec §6.2，置于每轮 refreshSystem 后） ─────────────
     //
@@ -3018,6 +3071,10 @@ export async function doExecuteTool(
       // 失败回执信号（设计稿 D12）：同上透传（仅 dispatch 场景注入）——
       // fail_task 消费置位回合局部 roundTaskFailed；缺省不影响落账
       ...(ctx.signalTaskFailure ? { signalTaskFailure: ctx.signalTaskFailure } : {}),
+      // 协作机制按角色注入（设计 2026-11-29 §5.3 / D2）：本回合角色随工具上下文
+      // 透传（runChatLoop 开头每回合算一次写在本 ctx 变体上）——Task 3 服务端闸
+      // 读它核对调用者角色；缺省（测试直调旧形态）= 无角色信息
+      ...(ctx.mechanismRoles ? { mechanismRoles: ctx.mechanismRoles } : {}),
       // 归属制：AGENT_CONFIG 已强校验携带 agentAssignmentId（runtime-config parse）
       agentInstanceId: config.agentAssignmentId,
       // 子进程落盘基准（apply_patch 备份）：主进程经 AGENT_CONFIG 定型注入；

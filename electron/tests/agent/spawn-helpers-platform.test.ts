@@ -163,4 +163,28 @@ describe('buildSpawnOpts platform 透传 (P3 Task 1)', () => {
 
     expect(opts.modelBaseUrl).toBe('https://api.custom-ant.com/v1');
   });
+
+  // 派发链摘出任务看板 P2 Task 2（设计 2026-11-29 §5.3 / D2）：协作机制工具
+  // 恒进启动白名单（注入即授权，与 dispatch:* / 编排工具同一先例）；变的只是
+  // 模型可见面（可见面逐轮按角色，runtime-entry 侧回归锁见 runtime-role-tools.test.ts）。
+  // 工具清单为空的自定义 agent（镜像 / def 缺配置，实测 T-034 形态）也必须被补齐。
+  it('工具清单为空的自定义 agent：allowedTools 恒含五个协作机制工具（注入即授权）', async () => {
+    const db = getDb();
+    seedProvider(db, 'pid-ant', 'https://api.custom-ant.com/v1', 'anthropic');
+    seedWorkspaceAndDef(db, 'ws1', 'def1', 'pid-ant');
+
+    const opts = await buildSpawnOpts({
+      instanceId: 'inst1',
+      agentUserId: 'agent-t-ab12cd',
+      workspaceId: 'ws1',
+      workspaceDir: '/tmp',
+      def: makeDef('def1', 'pid-ant'), // defaultTools: [] ——工具清单为空
+      role: 'standalone',
+      llmApiKey: 'k',
+    });
+
+    for (const t of ['submit_task', 'fail_task', 'request_human', 'complete_task', 'request_adjudication']) {
+      expect(opts.allowedTools, `缺机制工具 ${t}`).toContain(t);
+    }
+  });
 });

@@ -22,6 +22,21 @@ export type RuntimeRole = 'leader' | 'sub_agent' | 'executor';
 
 export type RuntimeRoles = ReadonlySet<RuntimeRole>;
 
+/**
+ * 协作机制工具全名清单（P2 Task 2 局部常量；Task 5 迁至工具目录叶子模块并加锁）。
+ * 五个工具恒进启动白名单（注入即授权——与 dispatch:* / 编排工具同一先例），
+ * spawn-helpers 的恒注入与 buildRuntimeContext 的启动可见面剔除都读本名单，
+ * 不各写一份。complete_task（submit_task 的废弃别名）恒注入执行体保留一个
+ * 版本周期，但不在任何角色的可见面表里——对任何角色都不可见。
+ */
+export const MECHANISM_TOOL_NAMES: readonly string[] = [
+  'submit_task',
+  'fail_task',
+  'request_human',
+  'complete_task',
+  'request_adjudication',
+];
+
 /** 角色规范序：resolveRuntimeRoles 的集合展开序与 mechanismToolsFor 的并集序都按它 */
 const ROLE_ORDER: readonly RuntimeRole[] = ['leader', 'sub_agent', 'executor'];
 
@@ -82,15 +97,21 @@ export function hasActiveBoardTask(sessionId: string): boolean {
   // 空串守卫：listTasks 对 executionSessionId 做真值判断，空串等于不过滤（跨会话泄漏）
   // ——与同类探针 getSessionDispatchScope 的空 id 守卫同一先例
   if (!sessionId) return false;
-  const candidates = listTasks({
-    executionSessionId: sessionId,
-    excludeOrigin: 'dispatch',
-    archived: 'all',
-  });
-  for (const task of candidates) {
-    if (isTerminal(task.status)) continue;
-    const run = getActiveRun(task.id);
-    if (run && (run.status === 'running' || run.status === 'waiting_human')) return true;
+  // 库不可用 / 表缺失（如测试空库）——保守视为无在跑任务，不阻塞 chat loop
+  //（与同类探针 getSessionDispatchScope 的 catch 容错同一先例）
+  try {
+    const candidates = listTasks({
+      executionSessionId: sessionId,
+      excludeOrigin: 'dispatch',
+      archived: 'all',
+    });
+    for (const task of candidates) {
+      if (isTerminal(task.status)) continue;
+      const run = getActiveRun(task.id);
+      if (run && (run.status === 'running' || run.status === 'waiting_human')) return true;
+    }
+    return false;
+  } catch {
+    return false;
   }
-  return false;
 }
