@@ -134,16 +134,24 @@ describe('isReceiptStatus（枚举守卫单点）', () => {
 });
 
 describe('parseHandoffMeta（交接行 context_json 解析——AL-R23）', () => {
-  it('三个合法 state：逐字段解析成功（build / parse 往返）', () => {
-    for (const state of ['submitted', 'waiting_leader', 'waiting_user'] as const) {
+  it('三个合法 state 逐字段解析成功：两态走 build / parse 往返，submitted 直读（历史行——写侧已收窄）', () => {
+    // 写侧 buildHandoffMeta 只产 waiting_leader / waiting_user（派发链摘出任务
+    // 看板 P1 Task 5——「【待验收】」交接行不再生产）；submitted 仅存在于旧
+    // 会话的落库行，读侧照常解析（历史数据只读不改）
+    for (const state of ['waiting_leader', 'waiting_user'] as const) {
       const meta = parseHandoffMeta(buildHandoffMeta({ kind: 'handoff', taskId: 't-1', state }));
       expect(meta).toEqual({ kind: 'handoff', taskId: 't-1', state });
     }
+    expect(parseHandoffMeta('{"kind":"handoff","taskId":"t-1","state":"submitted"}')).toEqual({
+      kind: 'handoff',
+      taskId: 't-1',
+      state: 'submitted',
+    });
   });
 
   it('buildHandoffMeta 键序固定：kind, taskId, state', () => {
-    expect(buildHandoffMeta({ kind: 'handoff', taskId: 't-1', state: 'submitted' })).toBe(
-      '{"kind":"handoff","taskId":"t-1","state":"submitted"}',
+    expect(buildHandoffMeta({ kind: 'handoff', taskId: 't-1', state: 'waiting_leader' })).toBe(
+      '{"kind":"handoff","taskId":"t-1","state":"waiting_leader"}',
     );
   });
 

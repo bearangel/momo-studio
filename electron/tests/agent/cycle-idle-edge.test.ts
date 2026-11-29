@@ -731,7 +731,8 @@ describe('强制收尾不闭合（设计 D16）', () => {
   });
 
   it('AL-R22 双会话 (a)：A 预算耗尽收尾只挂起 A，B 的回执照常叫起（挂起不波及同主 agent 其它会话）', async () => {
-    // 会话 A：提交待验收链（周期开、有等它处理的链）；会话 B：一条在途链
+    // 会话 A：一条链（交回即完成——挂起按会话生效，链形态无关判定）；会话 B：
+    // 一条在途链
     await submitChain(sess1, 't-a1');
     await dispatchIn(sess2, 't-b1');
     idle(sess1, { forcedExit: true, finishReason: 'budget_exhausted' }); // A 挂起
@@ -748,7 +749,7 @@ describe('强制收尾不闭合（设计 D16）', () => {
   });
 
   it('AL-R22 双会话 (b)：B 的正常收尾不对挂起中的 A 走闭合判定（A 仍开着、待发还在）', async () => {
-    // A：提交待验收链 + 挂起 + 挂起中落的待发回执；B：在途链归零后正常收工
+    // A：一条链（交回即完成）+ 挂起 + 挂起中落的待发回执；B：在途链归零后正常收工
     await submitChain(sess1, 't-a1');
     await dispatchIn(sess2, 't-b1');
     idle(sess1, { forcedExit: true, finishReason: 'budget_exhausted' }); // A 挂起
@@ -762,7 +763,7 @@ describe('强制收尾不闭合（设计 D16）', () => {
     idle(sess2, { finishReason: 'stop' });
     await flushWake();
     // B 的收尾不得波及 A：A 周期仍开着（旧实现遍历主 agent 名下会话会对 A
-    // 走闭合判定——A 有待验收链被叫起一个绕过续期卡的提醒回合）、零 A 叫起
+    // 走闭合判定——A 有未决链时会被叫起一个绕过续期卡的提醒回合）、零 A 叫起
     expect(hasOpenCycle(sess1).open).toBe(true);
     expect(wakeCallsFor(sess1)).toHaveLength(0);
     // A 的待发集合仍在（续期后从历史读到）

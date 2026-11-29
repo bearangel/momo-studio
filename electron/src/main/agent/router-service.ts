@@ -43,7 +43,7 @@ import {
 } from './dispatch-task-ledger';
 import { countToolCallsForTask } from '../audit/query';
 import { insertMessage, hasReceiptRow } from '../storage/messages/repo';
-import { buildReceiptMeta, buildHandoffMeta, receiptKey, type ReceiptStatus, type HandoffState } from './receipt-meta';
+import { buildReceiptMeta, buildHandoffMeta, receiptKey, type ReceiptStatus } from './receipt-meta';
 import { getTask } from '../storage/tasks/repo';
 import { getDb } from '../storage/db';
 import { writeStreamStartFailure, pushSessionMessage, pushLaneStatus } from './stream-relay';
@@ -888,8 +888,8 @@ export class RouterService {
     const sessionId = first.sessionId;
     const assignmentId = first.pmAssignmentId;
     // 叫起正文的清单面：仍在执行的链 + 等它处理的链（§6.7）。等它处理的清单
-    // **排除本批**——本批链 settle 后任务行即 submitted，不排除会在正文里每条
-    // 出现两次（I-6）
+    // **排除本批**——本批链 settle 后已交回完成（终态、不在未决清单），排除是
+    // 对判定时序的防御（清单行每条只出现一次，I-6）
     const probe = hasOpenCycle(sessionId);
     const batchTaskIds = new Set(items.map((i) => i.taskId));
     const awaiting =
@@ -2929,8 +2929,8 @@ export class RouterService {
       }
       const reminderKey = `${sessionId}#${cycleNo}`;
       if (!cycleReminderMarks.has(reminderKey)) {
-        // c. 提醒一次（D22）——清单含 submitted / waiting_leader / waiting_user
-        //    三类（in_flight 态已被 a 步挡住，此处 flatMap 仅满足类型收窄的
+        // c. 提醒一次（D22）——清单含 waiting_leader / waiting_user 两类
+        //    （in_flight 态已被 a 步挡住，此处 flatMap 仅满足类型收窄的
         //    防御性表达）
         cycleReminderMarks.add(reminderKey);
         const pending: AwaitingItem[] = undecided.flatMap((c) =>
@@ -2947,8 +2947,8 @@ export class RouterService {
         });
         return;
       }
-      // d. 已提醒过 → 落交接行（§7.5）再闭合（等裁决的链随闭合被中止——
-      //    endCycle 既有收口；已提交待验收的链不受影响、仍可随时验收）
+      // d. 已提醒过 → 落交接行（§7.5）再闭合（等裁决 / 等用户答复的链随闭合
+      //    被中止——endCycle 既有收口）
       this.writeHandoffRows(sessionId, cycleNo, undecided);
       this.endCycle(sessionId, 'natural');
     } catch (err) {
@@ -2980,17 +2980,16 @@ export class RouterService {
     for (const c of undecided) {
       // in_flight 态不可达兜底（D4 统一）：a 步已挡住（count 在途 = 0 才到
       // 这里——在途计数排除 needs_input，故 needs_input 链以 waiting_leader
-      // 到场），handoffState 的映射仅满足类型完备。文案与结构化标记统一按
-      // handoffState 取材：原二、三分支判 c.state，若 in_flight 真到达会与
-      // 首分支的兜底口径分叉（标记写 waiting_leader、文案却落「等用户答复」
-      // 行）——统一后兜底映射同源
-      const handoffState: HandoffState = c.state === 'in_flight' ? 'waiting_leader' : c.state;
+      // 到场）。文案与结构化标记统一按 handoffState 取材：若 in_flight 真到达
+      // 会落「等用户答复」行而标记写 waiting_leader——统一后兜底映射同源。
+      // 「【待验收】」行已随交回即完成退役（2026-11-29 设计 §5.2）——未决判定
+      // 收窄后 c.state 只有 waiting_leader / waiting_user 两种到场形态
+      const handoffState: 'waiting_leader' | 'waiting_user' =
+        c.state === 'in_flight' ? 'waiting_leader' : c.state;
       const line =
-        handoffState === 'submitted'
-          ? '【待验收】子 agent 已提交交付，主 agent 结束时未验收。你可以让主 agent 验收（accept_task），或在运行面板查看。'
-          : handoffState === 'waiting_leader'
-            ? '【需裁决】子 agent 在等一个裁决，主 agent 结束时未处理，该链已随周期结束中止。你可以告诉主 agent 如何决定，或重新派发。'
-            : '【需裁决】子 agent 在等用户答复，主 agent 结束时没有登记问题包，该链已随周期结束中止。你可以告诉主 agent 如何处理，或重新派发。';
+        handoffState === 'waiting_leader'
+          ? '【需裁决】子 agent 在等一个裁决，主 agent 结束时未处理，该链已随周期结束中止。你可以告诉主 agent 如何决定，或重新派发。'
+          : '【需裁决】子 agent 在等用户答复，主 agent 结束时没有登记问题包，该链已随周期结束中止。你可以告诉主 agent 如何处理，或重新派发。';
       try {
         const row = insertMessage({
           sessionId,

@@ -124,7 +124,12 @@ export function receiptInjectLabel(status: ReceiptStatus): string {
 
 // === 收尾交接行的结构化标记（AL-R23，修复环 1） ===
 
-/** 交接行的链状态（§7.5 三行：待验收 / 等裁决 / 等用户答复未登记问题包） */
+/**
+ * 交接行的链状态三值：写侧只产 waiting_leader / waiting_user（「【待验收】」
+ * 行已随交回即完成退役——2026-11-29 设计 §5.2，派发链摘出任务看板 P1）；
+ * submitted 仅为历史落库行的读侧兼容保留（旧会话的交接行还要能解析——
+ * parseHandoffMeta 接受三值，历史数据只读不改）。
+ */
 export type HandoffState = 'submitted' | 'waiting_leader' | 'waiting_user';
 
 /** 交接行 context_json 的结构化标记形状（AL-R23） */
@@ -136,9 +141,13 @@ export interface HandoffMeta {
 
 /**
  * 构造交接行的 context_json（AL-R23）。键序固定为 kind, taskId, state——
- * 显式逐键拼装，与 buildReceiptMeta 同纪律。
+ * 显式逐键拼装，与 buildReceiptMeta 同纪律。入参 state 收窄为写侧两态
+ * （waiting_leader / waiting_user）：读侧 HandoffState 的 submitted 值只服务
+ * 历史行解析，写入侧不再产生。
  */
-export function buildHandoffMeta(meta: HandoffMeta): string {
+export function buildHandoffMeta(
+  meta: Omit<HandoffMeta, 'state'> & { state: 'waiting_leader' | 'waiting_user' },
+): string {
   return JSON.stringify({
     kind: meta.kind,
     taskId: meta.taskId,
