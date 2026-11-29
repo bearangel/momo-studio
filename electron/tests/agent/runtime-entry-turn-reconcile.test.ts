@@ -40,6 +40,9 @@ vi.mock('../../src/main/storage/tasks/repo', async (importOriginal) => {
     // complete_task 执行链的终态钩子（真实实现触调度器/executor，测试环境无运行时）
     spawnNextInstanceIfRecurring: vi.fn(),
     notifyExecutor: vi.fn(),
+    // 执行者探针的 DB 边界打桩（P2-R9）：runChatLoop 每回合开跑调 hasActiveBoardTask
+    // → listTasks——本文件无 DB，给空清单而不是依赖生产代码的容错 catch 兜「no such table」
+    listTasks: vi.fn(() => []),
   };
 });
 

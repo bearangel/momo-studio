@@ -145,7 +145,14 @@ export function hasActiveBoardTask(input: { sessionId: string; agentInstanceId?:
       }
     }
     return false;
-  } catch {
+  } catch (err) {
+    // 读库失败留痕（P2-R9：不再静默吞错）——保守视为无在跑任务、不阻塞 chat
+    // loop，但排障需要知道「探针为什么判了 false」。stderr 单行：sessionId /
+    // agentInstanceId / 错误消息（先例：runtime-entry 子进程侧变更账本降级留痕）。
+    const message = err instanceof Error ? err.message : String(err);
+    process.stderr.write(
+      `执行者探针读库失败（保守视为无在跑任务）: sessionId=${sessionId} agentInstanceId=${agentInstanceId} ${message}\n`,
+    );
     return false;
   }
 }

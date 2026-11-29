@@ -18,6 +18,16 @@ vi.mock('../../src/main/agent/llm-provider', () => ({
   createLLMProvider: vi.fn(),
 }));
 
+// 执行者探针的 DB 边界打桩（P2-R9）：runChatLoop 每回合开跑调 hasActiveBoardTask
+// → listTasks——本文件无 DB，给空清单而不是依赖生产代码的容错 catch 兜「no such table」
+vi.mock('../../src/main/storage/tasks/repo', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/storage/tasks/repo')>();
+  return {
+    ...actual,
+    listTasks: vi.fn(() => []),
+  };
+});
+
 import { createLLMProvider } from '../../src/main/agent/llm-provider';
 import { runChatLoop, type RuntimeContext } from '../../src/main/agent/runtime-entry';
 import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
