@@ -1097,6 +1097,8 @@ export interface ModelProvider {
   presetKey: string | null;
   /** 最近一次「检查连接」成功时间（ISO）；null/缺省 = 未验证（D7 徽标依据，主进程透传） */
   lastVerifiedAt?: string | null;
+  /** 派发并发上限（migration 088）：null = 未设置（主进程闸门按默认 3）；0 = 不限制 */
+  maxConcurrency: number | null;
 }
 
 /** 默认模型引用：指向某供应商模型列表中的一个模型（v2.0 P2 起） */
@@ -2041,7 +2043,7 @@ export interface SessionApiSurface {
   /**
    * 订阅任务泳道实时状态（session:onLaneStatus，spec
    * 2026-11-22-dispatch-scheduling-linearization §6.3）。**不落库**——主进程
-   * 按链聚合节流推送（≥5s/链且值变化；phase 翻转即时），renderer 渲染于泳道
+   * 按链聚合节流推送（≥5s/链且值变化；phase 翻转、排队位次变化即时），renderer 渲染于泳道
    * header 状态行；历史加载按 task_runs 聚合，不依赖本通道。
    */
   onLaneStatus(callback: (status: LaneStatus) => void): () => void;
@@ -2074,6 +2076,8 @@ export interface LaneStatus {
   phase: LanePhase;
   /** 推送时刻（epoch ms） */
   updatedAt: number;
+  /** 排队位次（0 = 下一个开始）；只在链处于供应商并发闸门的排队中时出现 */
+  queuePosition?: number;
 }
 
 /**
@@ -2130,8 +2134,16 @@ export interface InFlightChainView {
   subStreamSessionId?: string;
   /** PM 当前流 id */
   pmStreamSessionId?: string;
-  /** 链注册时刻（epoch ms） */
+  /** 本轮开始执行的时刻（排队链为出队时刻——epoch ms） */
   startedAt: number;
+  /** 该链是否在供应商并发闸门里排队（只在为 true 时带） */
+  queued?: boolean;
+  /**
+   * 排队位次（0 = 下一个开始）；只在 queued 为 true 且位次已知时出现——位次未知
+   * （补位启动已出队、冷启动拉起子 agent 的那几秒）**不带该键**，不是带 undefined
+   * （与 LaneStatus.queuePosition 同口径）。消费方按 typeof === 'number' 判断。
+   */
+  queuePosition?: number;
   /** 子 agent 展示名（D1 主进程解析 agentName；成员已删 / 解析失败 → null，UI 降级短 taskId） */
   subAgentName: string | null;
 }
@@ -2905,10 +2917,14 @@ export interface ApiSurface {
       presetKey?: string;
       /** D6：创建即已验证（onboarding「验证并继续」先测后存）→ 后端记 last_verified_at */
       verifiedAtCreation?: boolean;
+      /** 派发并发上限（migration 088）；缺省 / null = 未设置（闸门按默认 3），0 = 不限制；非法值由主进程校验拒绝 */
+      maxConcurrency?: number | null;
     }): Promise<ModelProvider>;
     update(input: {
       id: string; name?: string; baseUrl?: string; apiKey?: string;
       defaultModel?: string; isDefault?: boolean; platform?: ProviderPlatform;
+      /** 派发并发上限（migration 088）三态：缺省 = 不改；null = 清空（按默认 3 生效）；数字 = 写入（0 = 不限制）。非法值由主进程校验拒绝 */
+      maxConcurrency?: number | null;
     }): Promise<ModelProvider>;
     delete(id: string): Promise<{ ok: boolean }>;
     setDefault(id: string): Promise<{ ok: boolean }>;

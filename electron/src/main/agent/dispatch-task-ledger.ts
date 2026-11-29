@@ -23,6 +23,7 @@ import {
   requestHuman,
   authoritativeReset,
   startRun,
+  startRunFromQueue,
   submitRun,
   interruptRunForRestart,
 } from '../task/lifecycle-runs';
@@ -31,6 +32,7 @@ import {
   isQuotaLimitError,
   resetQuotaRetryCount,
 } from '../task/quota-resume';
+import { hasDispatchQueueMarker, withDispatchQueueMarker, withoutDispatchQueueMarker } from '../task/dispatch-queue-marker';
 import { getActiveRun, updateRun } from '../storage/tasks/runs-repo';
 import { countPendingNonAcceptance } from '../storage/tasks/human-requests-repo';
 import { pushSessionMessage } from './stream-relay';
@@ -59,6 +61,90 @@ function resolveWorkspaceId(subAssignmentId: string): string | null {
   return typeof row?.workspace_id === 'string' ? row.workspace_id : null;
 }
 
+/** 成员行反查 workspace；解析失败记 warn 返回 null（调用方跳过投影）——两投影入口共用 */
+function resolveWorkspaceOrWarn(taskId: string, subAssignmentId: string): string | null {
+  const workspaceId = resolveWorkspaceId(subAssignmentId);
+  if (!workspaceId) {
+    logger.warn('dispatch 账本投影跳过：成员行缺失无法解析 workspace', {
+      taskId,
+      subAssignmentId,
+    });
+  }
+  return workspaceId;
+}
+
+/** P3 §6.2 短标题（两投影入口共用）：title? 非空即用（slice(0,20) 硬截——泳道/
+ *  看板 UI 展示上限）；缺省/空白回退截断简报（简报全文仍在 body，不塞标题） */
+function deriveDispatchTitle(body: string, title?: string): string {
+  return title !== undefined && title.trim().length > 0 ? title.slice(0, 20) : body.slice(0, 80);
+}
+
+/** id 与非 dispatch 任务行冲突的 warn（调用方跳过投影，防覆写用户任务行）——两投影入口共用 */
+function warnNonDispatchConflict(taskId: string): void {
+  logger.warn('dispatch 账本投影跳过：id 与非 dispatch 任务行冲突', { taskId });
+}
+
+/**
+ * 终结上轮滞留的活动 run（needs_input 等人后重派形态）——cancelled + endedAt。
+ * 两投影入口（insert 直启 / enqueue 排队）共用；updateRun 直写不归位
+ * cancelActiveRun（T15 复核裁定 Task 18 B2）：cancelActiveRun 会连带投影任务
+ * cancelled（发 taskStatusChanged/Completed 插件事件）再被权威复位覆写，产生
+ * 「先取消再复活」的假事件序列；且顺序敏感：run 终结必须先于后续权威复位 /
+ * startRun（单活动 run 唯一索引）——两处调用点都在同一段同步代码里紧邻其后，
+ * 顺序保证不因抽取改变（P2 随 §14 收口重审）。
+ */
+function cancelLingeringRun(taskId: string, rejectReason: string): void {
+  const lingering = getActiveRun(taskId);
+  if (lingering) {
+    updateRun(lingering.id, { status: 'cancelled', endedAt: Date.now(), rejectReason });
+  }
+}
+
+/**
+ * followup 权威复位的公共字段集合（两投影入口共用）：title 更新 + 清上轮终态
+ * 残值（errorMessage/completedAt/submittedAt/acceptedAt）+ archivedAt: null
+ * （2026-11-12 看板治理：终态簿记行可能已被手动归档——followup 复活运行链必须
+ * 连带解除归档，否则复位后的行被归档隐藏、看板不可见）+ assignee 同步复位为本轮
+ * 派发对象（Task 6 Step 0：AgentRunner hasWaitingDispatchWork 按 assignee_agent_id
+ * 查询常驻判定——followup 复用链若改派他人，残留旧值会令常驻判定命中错误 agent）。
+ */
+function followupResetBasePatch(title: string, assigneeAgentId: string): Partial<TaskRow> {
+  return {
+    title,
+    errorMessage: null,
+    completedAt: null,
+    submittedAt: null,
+    acceptedAt: null,
+    archivedAt: null,
+    assigneeAgentId,
+  };
+}
+
+/**
+ * 显式清除排队标记（2026-11-29 评审裁定双保险之 (a)——标记只有入口没有出口的
+ * 出口补全）：行存在、origin='dispatch' 且 routing_json 带 dispatchQueue 键时经
+ * updateTask 原样透传去标记（不带 status 的既有写路，与 quota-resume
+ * .resetQuotaRetryCount 同一条，不触碰写路径回归锁）。
+ * 消费方=排队行离队的三个非启动出口（启动出口由 startRunFromQueue 自清）：
+ *   - 启动对账排队段（重启时仍在排队 → failed，标记不清会在后续复活链残留）
+ *   - ledgerFailDispatch / ledgerCancelDispatch（判死 / 取消落终态）
+ * 幂等 no-op：无标记行（含全部存量行）零写入；try/catch 只 warn——兜底清理
+ * 不得影响调用方的主投影（模块韧性纪律）。
+ */
+function stripDispatchQueueMarker(taskId: string): void {
+  try {
+    const row = getTask(taskId);
+    if (!row || row.origin !== 'dispatch') return;
+    if (!hasDispatchQueueMarker(row.routingJson)) return;
+    updateTask(taskId, { routingJson: withoutDispatchQueueMarker(row.routingJson) });
+  } catch (err) {
+    logger.warn('dispatch 账本排队标记清除失败（不影响主投影）', {
+      taskId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
 /**
  * register 投影：直插 in_progress + run #1 记账 + auto_accept=1（spec §6.9
  * dispatch 簿记行强制自动验收——082 迁移对存量行的口径，spawn 侧同语义）。
@@ -69,25 +155,13 @@ function resolveWorkspaceId(subAssignmentId: string): string | null {
  */
 export function ledgerInsertDispatch(input: DispatchLedgerInput): void {
   try {
-    const workspaceId = resolveWorkspaceId(input.subAssignmentId);
-    if (!workspaceId) {
-      logger.warn('dispatch 账本投影跳过：成员行缺失无法解析 workspace', {
-        taskId: input.taskId,
-        subAssignmentId: input.subAssignmentId,
-      });
-      return;
-    }
-    // P3 §6.2 短标题：dispatch 工具 title? 非空即用（slice(0,20) 硬截——泳道/
-    // 看板 UI 展示上限）；缺省/空白回退截断简报（既有逻辑零变化——简报全文
-    // 仍在 body，不塞标题）
-    const title =
-      input.title !== undefined && input.title.trim().length > 0
-        ? input.title.slice(0, 20)
-        : input.body.slice(0, 80);
+    const workspaceId = resolveWorkspaceOrWarn(input.taskId, input.subAssignmentId);
+    if (!workspaceId) return;
+    const title = deriveDispatchTitle(input.body, input.title);
     const existing = getTask(input.taskId);
     if (existing) {
       if (existing.origin !== 'dispatch') {
-        logger.warn('dispatch 账本投影跳过：id 与非 dispatch 任务行冲突', { taskId: input.taskId });
+        warnNonDispatchConflict(input.taskId);
         return;
       }
       // followup 链复用：权威复位（终态不可逆转换——registry 复用是权威重置
@@ -95,38 +169,29 @@ export function ledgerInsertDispatch(input: DispatchLedgerInput): void {
       // **禁 DELETE+reinsert**：迁移 555 行的触发器会在 tasks 行删除时把挂链
       // messages.task_id 置 NULL——followup 断链（首轮历史从重建器消失，
       // orchestration-e2e 实证）。
-      // archivedAt: null（2026-11-12 看板治理）：终态簿记行可能已被手动归档——
-      // followup 复活运行链必须连带解除归档，否则复位后的 in_progress 行被归档
-      // 隐藏、看板不可见。completedAt/submittedAt/acceptedAt 清上轮终态残值
-      //（updateTask 全字段直写）；上轮滞留的活动 run（needs_input 等人后重派）
-      // 一并 cancelled 终结——否则 startRun ensure 语义复用旧 run，settle 的
-      // submitRun 会撞 run 状态机非法边（waiting_human → submitted 不通）。
-      // T15 复核裁定（Task 18 B2）：此处 updateRun 直写不归位 cancelActiveRun——
-      // cancelActiveRun 会连带投影任务 cancelled（发 taskStatusChanged/Completed
-      // 插件事件）再被下方 authoritativeReset 覆写为 in_progress，产生「先取消
-      // 再复活」的假事件序列；且顺序敏感：run 终结必须先于 startRun（单活动 run
-      // 唯一索引），拆到服务函数即失去同段顺序保证。保留直写（P2 随 §14 收口重审）
-      const lingering = getActiveRun(input.taskId);
-      if (lingering) {
-        updateRun(lingering.id, {
-          status: 'cancelled',
-          endedAt: Date.now(),
-          rejectReason: 'followup 重派复位',
-        });
-      }
+      // 滞留 run 终结与终态残值清理的裁定见 cancelLingeringRun /
+      // followupResetBasePatch（与 ledgerEnqueueDispatch 共用）。
+      // 权威来源：注册表链复用（authoritativeReset 服务单点要求调用点注明）。
+      cancelLingeringRun(input.taskId, 'followup 重派复位');
       authoritativeReset(input.taskId, {
         status: 'in_progress',
-        title,
-        errorMessage: null,
         startedAt: Date.now(),
-        completedAt: null,
-        submittedAt: null,
-        acceptedAt: null,
-        archivedAt: null,
-        // assignee 同步复位为本轮派发对象（Task 6 Step 0：AgentRunner
-        // hasWaitingDispatchWork 按 assignee_agent_id 查询常驻判定——followup
-        // 复用链若改派他人，残留旧值会令常驻判定命中错误 agent）
-        assigneeAgentId: input.subAssignmentId,
+        // followup 复活兜底（2026-11-29 评审裁定双保险之 (b)）：行若带着排队标记到达
+        // followup，**当且仅当**带标记时在复位补丁里一并去掉——不带标记时不加这个键，
+        // 存量行的 routing_json 逐字不变（零行为变化锁 dispatch-task-ledger.test.ts）。
+        // 这是 (a)（取消 / 判死 / 启动对账三处显式清标记，见 stripDispatchQueueMarker）
+        // 的兜底：经账本出口离队的排队行——闸门排队后被 cancelChain / stopAll /
+        // abort 取消再 followup、判死、重启对账——到这里之前标记已被 (a) 清掉，走的是
+        // 下面的假分支；真分支只被「不经账本出口的离队」走到，例如任务级取消 / 暂停
+        //（cancelTask 直接调 markTaskCancelled、settleChainForTaskUserAction 不投影
+        // 排队行）、分组归档级联这类直接写行的路径留下的带标记行，或 (a) 将来新增出口
+        // 时的漏网（回归锁：dispatch-task-ledger.test.ts「followup 复位去标记（(b) 的
+        // 真分支）」）。残留标记会把复活后的 in_progress 行污染成「排队行」：再撞配额时
+        // executor 谓词排除续跑行（后果 A），被打回时启动对账误标 failed（后果 B）。
+        ...(hasDispatchQueueMarker(existing.routingJson)
+          ? { routingJson: withoutDispatchQueueMarker(existing.routingJson) }
+          : {}),
+        ...followupResetBasePatch(title, input.subAssignmentId),
       });
       startRun(input.taskId, { trigger: 'initial', executionSessionId: input.sessionId });
       return;
@@ -150,6 +215,89 @@ export function ledgerInsertDispatch(input: DispatchLedgerInput): void {
   } catch (err) {
     logger.warn('dispatch 账本投影失败（不影响运行链）', {
       taskId: input.taskId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+/**
+ * enqueue 投影（供应商并发闸门，spec 2026-11-28-dispatch-provider-concurrency
+ * §5.6）：派发被闸门排队时的账本行形态——**不建 run、不设 startedAt**，行以
+ * assigned 停在放行面（泳道相位 queued 的数据源），routing_json 带 dispatchQueue
+ * 标记（executor 由该标记排除拾起——I5；启动对账按它识别重启时仍在排队的行）。
+ * 启动投影见 ledgerStartDispatch。
+ * followup 复用链：先按 insert 同款终结滞留活动 run（reason 注明排队），再权威
+ * 复位 assigned（不建 run）——routingJson 合并写入标记并删掉 quotaRetryCount
+ * （withDispatchQueueMarker 内处理，A2：残留会让 executor 把行当配额续跑拾起）。
+ */
+export function ledgerEnqueueDispatch(
+  input: DispatchLedgerInput & { queueProviderId: string | null },
+): void {
+  try {
+    const workspaceId = resolveWorkspaceOrWarn(input.taskId, input.subAssignmentId);
+    if (!workspaceId) return;
+    const title = deriveDispatchTitle(input.body, input.title);
+    const existing = getTask(input.taskId);
+    if (existing) {
+      if (existing.origin !== 'dispatch') {
+        warnNonDispatchConflict(input.taskId);
+        return;
+      }
+      // followup 复用：滞留 run 终结与残值清理同 insert 的裁定（共用助手）；
+      // **禁 DELETE+reinsert** 同 insert（迁移 555 触发器断链）。
+      cancelLingeringRun(input.taskId, 'followup 重派复位（排队）');
+      // 权威来源：注册表链复用（dispatchRegistry 复用链的权威重置，与
+      // ledgerInsertDispatch 的 followup 复位同源；authoritativeReset 服务单点
+      // 要求调用点注明）。
+      authoritativeReset(input.taskId, {
+        status: 'assigned',
+        startedAt: null,
+        scheduledAt: null,
+        routingJson: withDispatchQueueMarker(existing.routingJson, input.queueProviderId, Date.now()),
+        ...followupResetBasePatch(title, input.subAssignmentId),
+      });
+      return;
+    }
+    insertTask({
+      id: input.taskId,
+      origin: 'dispatch',
+      workspaceId,
+      title,
+      status: 'assigned',
+      // creatorUserId NOT NULL——语义=派发者（PM agent），合成稳定标识即可
+      creatorUserId: `agent:${input.pmAssignmentId}`,
+      assigneeAgentId: input.subAssignmentId,
+      executionSessionId: input.sessionId,
+      sourceSessionId: input.sessionId,
+      autoAccept: true,
+    });
+    // 排队标记落列：insertTask 写侧只认 routing canonical（routingJson 入参不落
+    // 列——repo 契约，executor.test.ts 夹具注释同款裁定），经 updateTask 原样
+    // 透传（配额续跑计数同一条写路）。insertTask→updateTask 同步连续无 await，
+    // 与 startRunFromQueue 的顺序同理：不存在「assigned 且无标记」的拾取窗口。
+    updateTask(input.taskId, {
+      routingJson: withDispatchQueueMarker(null, input.queueProviderId, Date.now()),
+    });
+  } catch (err) {
+    logger.warn('dispatch 账本排队投影失败（不影响运行链）', {
+      taskId: input.taskId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+}
+
+/**
+ * 启动投影（供应商并发闸门补位，spec §5.6）：排队行真正启动时经
+ * lifecycle-runs.startRunFromQueue 落定——行转 in_progress、建 run、去标记。
+ * 账本投影失败只 warn 不阻塞启动（与模块韧性纪律一致——闸门的补位启动照跑，
+ * 簿记断不得断运行链）。
+ */
+export function ledgerStartDispatch(taskId: string, sessionId: string): void {
+  try {
+    startRunFromQueue(taskId, { executionSessionId: sessionId });
+  } catch (err) {
+    logger.warn('dispatch 账本启动投影失败（不影响启动）', {
+      taskId,
       error: err instanceof Error ? err.message : String(err),
     });
   }
@@ -191,8 +339,9 @@ export function ledgerSettleDispatch(
       return;
     }
     if (outcome === 'failed' && (row.status === 'assigned' || row.status === 'session_queued')) {
-      // 另一 settle 入口（task-end）已排配额自动续跑——迟到失败钩子不覆盖排队行
-      logger.info('dispatch 账本 settle：行已排队配额自动续跑，忽略失败投影', {
+      // 另一 settle 入口（task-end）已排配额自动续跑，或行是供应商并发闸门的
+      // 排队行——迟到失败钩子不覆盖排队行
+      logger.info('dispatch 账本 settle：行在排队中（配额续跑或供应商并发队列），忽略失败投影', {
         taskId,
         status: row.status,
       });
@@ -332,6 +481,9 @@ export function ledgerCancelDispatch(taskId: string): void {
     // v2 收敛（§9.3 行10）：markTaskCancelled——有活动 run → cancelActiveRun
     //（run cancelled + 未决请求 superseded），排队行（无 run）直接投影 cancelled
     markTaskCancelled(taskId, '编排链取消');
+    // 出口清除（评审裁定 (a)）：取消是排队行的常规离队出口，标记一并清掉
+    //（无标记行幂等 no-op）
+    stripDispatchQueueMarker(taskId);
   } catch (err) {
     logger.warn('dispatch 账本 cancel 投影失败（不影响运行链）', {
       taskId,
@@ -378,6 +530,9 @@ export function ledgerFailDispatch(taskId: string, reason: string): void {
     resetQuotaRetryCount(taskId);
     // v2 收敛（§9.3 行5）：markTaskFailed——有活动 run → failRun，排队行投影 failed
     markTaskFailed(taskId, reason.slice(0, 200));
+    // 出口清除（评审裁定 (a)）：判死是排队行的离队出口之一，标记一并清掉
+    //（无标记行幂等 no-op）
+    stripDispatchQueueMarker(taskId);
   } catch (err) {
     logger.warn('dispatch 账本判死投影失败（不影响运行链）', {
       taskId,
@@ -392,7 +547,9 @@ export function ledgerFailDispatch(taskId: string, reason: string): void {
  * 本函数对它们零触碰）；in_progress（active round 被重启打断）→ run 落
  * failed/outcome=interrupted（任务保持 in_progress）+ 队长会话落里程碑提示
  * followup 续派（ledgerInsertDispatch 的 followup 权威复位链路承接）——对齐
- * 「从检查点恢复，而非重启」的业界共识。幂等：无目标行时安静返回。
+ * 「从检查点恢复，而非重启」的业界共识。另加一类（并发闸门 spec 2026-11-28
+ * §5.6）：带 dispatchQueue 标记的排队行 → failed + 里程碑（重启时仍在排队、
+ * 未执行过）。幂等：无目标行时安静返回。
  */
 export function reconcileDispatchTasksAtBoot(): void {
   try {
@@ -404,7 +561,10 @@ export function reconcileDispatchTasksAtBoot(): void {
         const t = getTask(r.id);
         if (!t || t.origin !== 'dispatch' || t.status !== 'in_progress') continue;
         interruptRunForRestart(r.id, '应用重启，编排链中断（可续派）');
-        insertBootInterruptMilestone(t);
+        insertBootInterruptMilestone(
+          t,
+          `【任务链中断】应用重启中断（可续派，taskId=${t.id}）——请队长 followup 续派`,
+        );
       } catch (err) {
         logger.warn('启动对账单行失败（继续其余行）', {
           taskId: r.id,
@@ -412,7 +572,42 @@ export function reconcileDispatchTasksAtBoot(): void {
         });
       }
     }
-    logger.info('dispatch 账本启动对账完成（中断可续派口径）', { interrupted: rows.length });
+    // 供应商并发闸门排队行（spec 2026-11-28-dispatch-provider-concurrency §5.6）：
+    // 仍带 dispatchQueue 标记的 assigned/session_queued 行说明重启时它还在排队、
+    // 从未执行过——闸门队列（纯内存）与链表都已丢，标 failed + 里程碑提示队长
+    // followup 续派（控制方裁定：不自动续排，与「重启中断可续派」同口径，不在
+    // 用户没预期时自己跑起来）。识别按标记而非「assigned 且无 quotaRetryCount」
+    // 的形态——rejectTask 打回后的派发行也是该形态，不能波及。
+    const queuedRows = getDb()
+      .prepare(
+        `SELECT id FROM tasks WHERE origin = 'dispatch'
+         AND routing_json LIKE '%"dispatchQueue"%'
+         AND status IN ('assigned', 'session_queued')`,
+      )
+      .all() as Array<{ id: string }>;
+    for (const r of queuedRows) {
+      try {
+        const t = getTask(r.id);
+        if (!t || t.origin !== 'dispatch') continue;
+        markTaskFailed(r.id, '应用重启时任务仍在供应商并发队列中，未开始执行（可续派）');
+        // 出口清除（评审裁定 (a)）：排队行落终态时显式去标记——不清则标记残留，
+        // 队长 followup 复活后污染复活链（后果 A/B，见 stripDispatchQueueMarker 注）
+        stripDispatchQueueMarker(r.id);
+        insertBootInterruptMilestone(
+          t,
+          `【任务链中断】应用重启时任务仍在排队，未执行（可续派，taskId=${t.id}）——请队长 followup 续派`,
+        );
+      } catch (err) {
+        logger.warn('启动对账排队行单行失败（继续其余行）', {
+          taskId: r.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
+    logger.info('dispatch 账本启动对账完成（中断可续派口径）', {
+      interrupted: rows.length,
+      queuedFailed: queuedRows.length,
+    });
   } catch (err) {
     logger.warn('dispatch 账本启动对账失败（不阻塞启动）', {
       error: err instanceof Error ? err.message : String(err),
@@ -423,11 +618,12 @@ export function reconcileDispatchTasksAtBoot(): void {
 /**
  * 重启中断里程碑（spec §4.4 同款语义，范式照抄 agent-runner insertInterruptMilestone /
  * router-service persistChainReceipt 系统行）：向队长会话落一条 system 消息，提示
- * followup 续派。落库字段：sender='system' + insertMessage/pushSessionMessage
- * 同路落库推送，携带 taskId（task_id 列 + 正文内嵌，泳道归属依赖）。
+ * followup 续派。正文由调用方给定（重启中断 / 闸门排队中断两种口径共用本函数）。
+ * 落库字段：sender='system' + insertMessage/pushSessionMessage 同路落库推送，
+ * 携带 taskId（task_id 列 + 正文内嵌，泳道归属依赖）。
  * sessionId 两空则 warn 跳过；失败只 warn 不影响启动对账。
  */
-function insertBootInterruptMilestone(t: TaskRow): void {
+function insertBootInterruptMilestone(t: TaskRow, body: string): void {
   try {
     const sessionId = t.sourceSessionId ?? t.executionSessionId ?? null;
     if (!sessionId) {
@@ -438,7 +634,7 @@ function insertBootInterruptMilestone(t: TaskRow): void {
       sessionId,
       sender: 'system',
       eventType: 'm.room.message',
-      body: `【任务链中断】应用重启中断（可续派，taskId=${t.id}）——请队长 followup 续派`,
+      body,
       taskId: t.id,
     });
     pushSessionMessage(message); // 随落库实时推送 renderer（与回执行同契约）

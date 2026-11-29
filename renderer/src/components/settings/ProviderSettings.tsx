@@ -3,15 +3,17 @@
 // 右列配置卡（名称/平台下拉/BaseURL/APIKey 留空不改/检查连接/保存）+ ProviderModelList 模型管理。
 // defaultModel 字段已从 UI 移除（类型保留 deprecated，agent 定义快捷填充仍读旧列）。
 // v2.1 P1：token 化 + emoji 清零 + 测试结果结构化状态（cn 驱动状态色）。
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
 import { Star, Plus, CircleAlert } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import { cn } from '../../lib/cn';
 import { useProviderStore } from '../../stores/provider.store';
+import { MAX_CONCURRENCY_ERROR_TEXT, MAX_CONCURRENCY_PLACEHOLDER, isMaxConcurrencyError, toMaxConcurrencyInput } from '../../lib/provider-concurrency';
 import { Badge } from '../ui/Badge';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { ProviderDialog } from './ProviderDialog';
 import { ProviderModelList } from './ProviderModelList';
+import { Input } from '../ui/Input';
 import type { ModelProvider, ProviderPlatform } from '../../ipc/types';
 
 export function ProviderSettings() {
@@ -150,6 +152,10 @@ function ProviderConfigCard({ provider, onSaved, onDeleted, onSetDefault }: {
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string; warning?: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  // 并发上限：独立于表单，失焦即存（见下方 saveMaxConcurrency）
+  const [maxConcurrencyRaw, setMaxConcurrencyRaw] = useState(provider.maxConcurrency == null ? '' : String(provider.maxConcurrency));
+  const [maxConcurrencyError, setMaxConcurrencyError] = useState<string | null>(null);
+  const maxConcurrencySaving = useRef(false);
 
   const handleTest = async (): Promise<void> => {
     setTesting(true);
@@ -191,6 +197,25 @@ function ProviderConfigCard({ provider, onSaved, onDeleted, onSetDefault }: {
 
   const handleDelete = (): void => {
     setConfirmingDelete(true);
+  };
+
+  /** 并发上限失焦保存：只送该字段（表单草稿未保存也不受影响）；值没变不提交 */
+  const saveMaxConcurrency = async (): Promise<void> => {
+    if (maxConcurrencySaving.current) return;
+    const next = toMaxConcurrencyInput(maxConcurrencyRaw);
+    if (next === (provider.maxConcurrency ?? null)) return; // 值没变不提交
+    maxConcurrencySaving.current = true;
+    try {
+      await updateProvider({ id: provider.id, maxConcurrency: next });
+      setMaxConcurrencyError(null);
+    } catch (err) {
+      // 没存上：输入框回到库里的值
+      setMaxConcurrencyRaw(provider.maxConcurrency == null ? '' : String(provider.maxConcurrency));
+      if (isMaxConcurrencyError(err)) setMaxConcurrencyError(MAX_CONCURRENCY_ERROR_TEXT);
+      else alert(`保存失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      maxConcurrencySaving.current = false;
+    }
   };
 
   return (
@@ -258,6 +283,35 @@ function ProviderConfigCard({ provider, onSaved, onDeleted, onSetDefault }: {
           onClose={() => setConfirmingDelete(false)}
         />
       )}
+
+      {/* 并发上限：独立于表单，失焦即存（不属于 form，点「保存」不会提交它） */}
+      <div className="border-t border-subtle pt-3 flex flex-col gap-2">
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <div className="text-[13px] text-primary">并发上限</div>
+            <p className="text-xs text-tertiary">同时执行的派发子任务数上限，超出时自动排队。0 = 不限制，留空 = 3</p>
+          </div>
+          <Input
+            aria-label="并发上限"
+            type="text"
+            inputMode="numeric"
+            placeholder={MAX_CONCURRENCY_PLACEHOLDER}
+            className="w-24"
+            value={maxConcurrencyRaw}
+            onChange={(e) => { setMaxConcurrencyRaw(e.target.value); setMaxConcurrencyError(null); }}
+            onBlur={() => void saveMaxConcurrency()}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                e.currentTarget.blur();
+              }
+            }}
+          />
+        </div>
+        {maxConcurrencyError !== null && (
+          <p className="text-xs text-status-error" role="alert">{maxConcurrencyError}</p>
+        )}
+      </div>
     </div>
   );
 }

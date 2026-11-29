@@ -24,6 +24,7 @@ const presets: ProviderPreset[] = [
 const created: ModelProvider = {
   id: 'p1', name: '智谱 GLM', baseUrl: '', defaultModel: null,
   isDefault: false, createdAt: '', platform: 'openai', presetKey: 'zhipu',
+  maxConcurrency: null,
 };
 const create = vi.fn(async (_input: { presetKey?: string; platform?: string }) => created);
 

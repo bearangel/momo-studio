@@ -10,6 +10,7 @@
 // 会话 → workspace 反查成员行取 agentName；成员已删 / 会话缺失 / DB 异常 →
 // null（不抛错——在途面板不因成员表异常白屏，UI 降级短 taskId 由 D2 处理）。
 import { dispatchRegistry } from './dispatch-registry';
+import { dispatchGate } from './dispatch-concurrency-gate';
 import { listMembers } from './agent-queries';
 import { getSession } from '../storage/sessions/repo';
 import { logger } from '../logger';
@@ -48,6 +49,17 @@ export function listInFlightViews(sessionId?: string): InFlightChainView[] {
   const nameMaps = new Map<string, Map<string, string>>();
   return dispatchRegistry.listInFlight(sessionId).map((chain) => {
     const names = nameMapForSession(chain.sessionId, nameMaps);
+    // 排队位次（派发按供应商并发上限 spec §5.9）：只在排队中的链上透传——
+    // 位次取自并发闸门（0 = 下一个开始）；在跑链不带 queued/queuePosition 键。
+    // 「没有位次」= 不带键（整分支评审 Minor 1，DPC-R18——与 lane-status 同口径）：
+    // 补位启动已把条目移出供应商队列、冷启动拉起子 agent 的那几秒，链带排队标记
+    // （clearQueued 在启动时才复位）而闸门里取不到位次；此前这里恒带键、值为
+    // undefined，与 lane-status 的条件展开是两种编码。可选字段「键在值空」在 IPC
+    // 序列化与两套类型声明之间最容易走样，不带键才是 `queuePosition?: number` 的
+    // 自然形态。消费方（链卡 / 在途面板）本就按 `typeof === 'number'` 判断。
+    // 闸门对链表只有类型导入，此处导入闸门不成环。
+    const queued = chain.queued === true;
+    const queuePosition = queued ? dispatchGate.queuePositionOf(chain.taskId) : undefined;
     return {
       taskId: chain.taskId,
       round: chain.round,
@@ -56,6 +68,12 @@ export function listInFlightViews(sessionId?: string): InFlightChainView[] {
       subAssignmentId: chain.subAssignmentId,
       ...(chain.subStreamSessionId !== undefined ? { subStreamSessionId: chain.subStreamSessionId } : {}),
       ...(chain.pmStreamSessionId !== undefined ? { pmStreamSessionId: chain.pmStreamSessionId } : {}),
+      ...(queued
+        ? {
+            queued: true,
+            ...(typeof queuePosition === 'number' ? { queuePosition } : {}),
+          }
+        : {}),
       startedAt: chain.startedAt,
       subAgentName: names.get(chain.subAssignmentId) ?? null,
     };

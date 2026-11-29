@@ -8,7 +8,7 @@
 // 整体退役——本注册表即其替代面）；PM 对子 agent
 // 是否仍在运行零感知（followup 盲等 9 分钟的根因）。
 //
-// 本注册表把链状态上移主进程，补齐事件驱动模型的三块基石：
+// 本注册表把链状态上移主进程，补齐事件驱动模型的四块基石：
 //   1. routeDispatch 注册（同步 dispatch / followup 统一入表），
 //      routeTaskReply 心跳（in_progress）与终态翻转——链真相跨 PM 轮次存活
 //   2. 回执投递（autonomous-leader 2026-11-26 §6.4）：链落定即落行 + 进每会话
@@ -17,9 +17,17 @@
 //   3. 心跳死亡检测：子 agent 每 HEARTBEAT_INTERVAL_MS 上报 in_progress，
 //      超过 HEARTBEAT_DEAD_THRESHOLD_MS 无心跳判无响应——RouterService 清扫
 //      后经统一回执投递路径回 failed（不再死等 9 分钟）
+//   4. 出口监听 + 排队标记（派发按供应商并发上限 spec 2026-11-28 §5.5/§5.7）：
+//      链离开 in_flight 的 5 个出口（settle / settleUserStop / cancel /
+//      cancelBySession / sweepDead）在状态翻转后逐链回调出口监听器（并发闸门
+//      据此归还名额）；queued 链无心跳属排队常态，sweepDead 豁免，出队
+//      clearQueued 把计时基准（lastHeartbeatAt / startedAt）刷回出队时刻
 //
 // 纯逻辑模块：无计时器、无 IPC、无 DB——清扫节奏与投递动作由 RouterService
-// 驱动；时钟可注入（单测 fake clock，momo-test-rules 保真度纪律）。
+// 驱动；时钟可注入（单测 fake clock，momo-test-rules 保真度纪律）。logger
+// 仅用于出口监听器的异常记痕（notifyExit 就地隔离，不改纯逻辑语义）。
+
+import { logger } from '../logger';
 
 /** 链状态：in_flight 在途 / done 已收终态回执 / cancelled 已取消（abort 止损） */
 export type ChainStatus = 'in_flight' | 'done' | 'cancelled';
@@ -42,6 +50,21 @@ export type ChainOutcome = 'completed' | 'failed' | 'needs_input';
  */
 export type UserStopKind = 'runtime-stopped' | 'task-cancelled' | 'task-paused' | 'runtime-restarted';
 
+/**
+ * 链离开 in_flight 的出口类别（派发按供应商并发上限 spec 2026-11-28 §5.5）——
+ * 名额归还钩子的触发依据，恰好对应把链翻出 in_flight 的全部 5 条路径：
+ * - settle：settle(completed / failed) 终态翻转
+ * - user_stop：settleUserStop 止损判停
+ * - cancel：cancel 链级取消
+ * - session_cancel：cancelBySession 会话级联取消（逐链回调）
+ * - dead：sweepDead 心跳判死（逐链回调）
+ * needs_input 不是出口——链保持 in_flight 等待裁决，名额继续占用（控制方裁定）。
+ */
+export type ChainExit = 'settle' | 'user_stop' | 'cancel' | 'session_cancel' | 'dead';
+
+/** 出口监听器（setExitListener 注册；并发闸门据此归还名额，RouterService.start 装配） */
+export type ChainExitListener = (taskId: string, exit: ChainExit) => void;
+
 /** 单条 dispatch 链的主进程侧句柄 */
 export interface DispatchChainHandle {
   /** 链 ID（dispatch 事件的 task_id，单点生成沿线透传） */
@@ -58,6 +81,13 @@ export interface DispatchChainHandle {
   pmStreamSessionId?: string;
   /** 本轮是否 followup 追问轮——恒投递（PM 显式在等答案） */
   isFollowupRound: boolean;
+  /**
+   * 排队标记（派发按供应商并发上限 spec 2026-11-28 §5.7）——并发闸门排队中
+   * （无心跳属排队常态，sweepDead 豁免）；出队 clearQueued 复位并把计时基准
+   * （lastHeartbeatAt / startedAt）刷回出队时刻。排队是链的单轮瞬态——
+   * register 复用即复位，豁免不跨轮继承。
+   */
+  queued?: boolean;
   status: ChainStatus;
   outcome?: ChainOutcome;
   body?: string;
@@ -115,6 +145,8 @@ export interface InFlightChain {
   subAssignmentId: string;
   subStreamSessionId?: string;
   pmStreamSessionId?: string;
+  /** 排队标记——仅排队中（true）时携带（与 subStreamSessionId 同法） */
+  queued?: boolean;
   startedAt: number;
 }
 
@@ -125,9 +157,41 @@ export interface InFlightChain {
 export class DispatchRegistry {
   private readonly chains = new Map<string, DispatchChainHandle>();
   private readonly nowFn: () => number;
+  /** 出口监听器——链离开 in_flight 时逐链回调（闸门归还名额）；null = 未注册 */
+  private exitListener: ChainExitListener | null = null;
 
   constructor(opts?: { now?: () => number }) {
     this.nowFn = opts?.now ?? ((): number => Date.now());
+  }
+
+  /**
+   * 注册出口监听（派发按供应商并发上限 spec 2026-11-28 §5.5）：链离开
+   * in_flight 的 5 个出口（settle / settleUserStop / cancel / cancelBySession /
+   * sweepDead）在状态真正翻转之后逐链回调；needs_input 不是出口。传 null
+   * 注销。单监听器槽位——闸门是唯一消费者（RouterService.start 装配），
+   * 重复注册为替换不叠加。
+   */
+  setExitListener(fn: ChainExitListener | null): void {
+    this.exitListener = fn;
+  }
+
+  /**
+   * 出口回调（内部）：监听器异常必须就地隔离——各出口在状态已翻转之后调用
+   * 本方法，监听器一抛，调用方（回执投递路径）就此断掉。记 error（带
+   * taskId 与 exit）后吞掉，绝不向外抛。
+   */
+  private notifyExit(taskId: string, exit: ChainExit): void {
+    const fn = this.exitListener;
+    if (fn === null) return;
+    try {
+      fn(taskId, exit);
+    } catch (err) {
+      logger.error('链出口监听器抛错（已隔离，不影响链状态翻转）', {
+        taskId,
+        exit,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   /**
@@ -154,6 +218,10 @@ export class DispatchRegistry {
       existing.userStopKind = undefined;
       existing.completedAt = undefined;
       existing.delivered = false;
+      // 排队豁免是新轮瞬态：闸门「未排队直启」路径不经过 clearQueued
+      // （spec 2026-11-28 §5.4），必须在此复位——否则上一轮的排队标记会把
+      // 判死豁免泄漏进新轮
+      existing.queued = undefined;
       existing.startedAt = this.nowFn();
       existing.lastHeartbeatAt = existing.startedAt;
       existing.subStreamSessionId = input.subStreamSessionId;
@@ -189,6 +257,36 @@ export class DispatchRegistry {
     const h = this.chains.get(taskId);
     if (!h || h.status !== 'in_flight') return false;
     h.lastHeartbeatAt = this.nowFn();
+    return true;
+  }
+
+  /**
+   * 标记排队（并发闸门 admitOrEnqueue 排队分支消费，spec 2026-11-28 §5.7）：
+   * 仅 in_flight 链可标。链不存在 / 已落定 → false 且不改任何东西。
+   */
+  markQueued(taskId: string): boolean {
+    const h = this.chains.get(taskId);
+    if (!h || h.status !== 'in_flight') return false;
+    h.queued = true;
+    return true;
+  }
+
+  /**
+   * 出队复位（补位启动 startDispatchRound 消费，spec 2026-11-28 §5.7）：
+   * queued 复位 + 计时基准双刷为当前时刻（注入时钟）——
+   * - lastHeartbeatAt：排队期无心跳属常态，不刷新则刚启动的链带着排队期
+   *   累积静默，sweepDead 一扫即死；
+   * - startedAt：排队轮的注册时刻是入队时刻，本轮真正执行从出队起算——
+   *   在途视图 / 面板「已运行」不把排队时间算进执行时长。
+   * 链不存在 → false。
+   */
+  clearQueued(taskId: string): boolean {
+    const h = this.chains.get(taskId);
+    if (!h) return false;
+    const now = this.nowFn();
+    h.queued = false;
+    h.lastHeartbeatAt = now;
+    h.startedAt = now;
     return true;
   }
 
@@ -232,6 +330,7 @@ export class DispatchRegistry {
     h.toolCallsUsed = toolCallsUsed ?? 0;
     h.completedAt = this.nowFn();
     this.enforceSettledCap();
+    this.notifyExit(taskId, 'settle');
     return { ...h };
   }
 
@@ -254,6 +353,7 @@ export class DispatchRegistry {
     h.toolCallsUsed = h.toolCallsUsed ?? 0;
     h.completedAt = this.nowFn();
     this.enforceSettledCap();
+    this.notifyExit(taskId, 'user_stop');
     return { ...h };
   }
 
@@ -292,6 +392,7 @@ export class DispatchRegistry {
     h.status = 'cancelled';
     h.completedAt = this.nowFn();
     this.enforceSettledCap();
+    this.notifyExit(taskId, 'cancel');
     return { ...h };
   }
 
@@ -302,6 +403,7 @@ export class DispatchRegistry {
       if (h.sessionId !== sessionId || h.status !== 'in_flight') continue;
       h.status = 'cancelled';
       h.completedAt = this.nowFn();
+      this.notifyExit(h.taskId, 'session_cancel');
       out.push(h.taskId);
     }
     if (out.length > 0) this.enforceSettledCap();
@@ -330,6 +432,7 @@ export class DispatchRegistry {
         subAssignmentId: h.subAssignmentId,
         ...(h.subStreamSessionId !== undefined ? { subStreamSessionId: h.subStreamSessionId } : {}),
         ...(h.pmStreamSessionId !== undefined ? { pmStreamSessionId: h.pmStreamSessionId } : {}),
+        ...(h.queued === true ? { queued: true } : {}),
         startedAt: h.startedAt,
       });
     }
@@ -352,6 +455,10 @@ export class DispatchRegistry {
       // 正常的——outcome='needs_input' 的链不判死（终局由队长拍板 followup
       // 复位或链级取消收口）
       if (h.outcome === 'needs_input') continue;
+      // 排队豁免（派发按供应商并发上限 spec 2026-11-28 §5.7）：排队中的链
+      // 尚未开始执行，没有心跳是排队常态而非死亡信号——不判死（出队
+      // clearQueued 会把计时基准刷回出队时刻；终局由取消路径或出队后重计收口）
+      if (h.queued === true) continue;
       const silentMs = now - h.lastHeartbeatAt;
       if (silentMs <= HEARTBEAT_DEAD_THRESHOLD_MS) continue;
       h.status = 'done';
@@ -360,6 +467,7 @@ export class DispatchRegistry {
       h.toolCallsUsed = h.toolCallsUsed ?? 0;
       h.completedAt = now;
       this.enforceSettledCap();
+      this.notifyExit(h.taskId, 'dead');
       dead.push({ taskId: h.taskId, pmAssignmentId: h.pmAssignmentId, reason: h.body });
     }
     return dead;

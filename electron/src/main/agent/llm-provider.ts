@@ -152,6 +152,17 @@ const RETRYABLE_STATUS = new Set([429, 500, 502, 503]);
 /** Retry-After 封顶：服务端给超大值时不无限等（60s） */
 const MAX_RETRY_AFTER_MS = 60_000;
 
+/** 重试抖动的随机源（模块级，默认 Math.random；测试经 __setRetryJitterForTest 注入） */
+let retryJitterRand: () => number = Math.random;
+
+/**
+ * 测试钩子：替换重试抖动的随机源（默认 Math.random）；传 () => 1 即得到
+ * 未加抖动时的固定延迟。
+ */
+export function __setRetryJitterForTest(rand: () => number): void {
+  retryJitterRand = rand;
+}
+
 /**
  * 流式错误消息的技术详情分段标记（renderer 据此切分主文案/技术详情双层呈现）。
  * 主文案在人话层（用户可直接理解并获恢复指引），details 段为原始 HTTP 状态与
@@ -272,7 +283,12 @@ async function fetchWithRetry(
       lastResponse = null;
     }
     if (attempt < maxRetries) {
-      let delay = RETRY_DELAYS_MS[attempt] ?? RETRY_DELAYS_MS[RETRY_DELAYS_MS.length - 1]!;
+      // 对半抖动（spec 2026-11-28 §5.10）：delay = base/2 + rand()*base/2，落在
+      // [base/2, base]——五档上界相加不变（最坏仍 31s），多路同时失败时重试
+      // 时刻错开，不再同拍撞供应商限额。每次重试各取一次随机数；Retry-After
+      // 仍在抖动后的 delay 上取 max，封顶不变。
+      const base = RETRY_DELAYS_MS[attempt] ?? RETRY_DELAYS_MS[RETRY_DELAYS_MS.length - 1]!;
+      let delay = Math.floor(base / 2 + retryJitterRand() * base / 2);
       const retryAfter = lastResponse?.headers?.get('retry-after');
       if (retryAfter !== null && Number.isFinite(Number(retryAfter))) {
         delay = Math.max(delay, Math.min(Number(retryAfter) * 1000, MAX_RETRY_AFTER_MS));

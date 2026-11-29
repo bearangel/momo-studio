@@ -182,6 +182,9 @@ git commit -m "feat: 供应商并发上限——迁移 088 与 CRUD 读写"
     - `isBlockedForResume(assigneeInstanceId: string): boolean`
     - `reconcile(registry: Pick<DispatchRegistry, 'get'>): void`
     - `setCapacityFreedListener(fn: (() => void) | null): void`
+    - `isRunning(taskId: string): boolean`——该链此刻是否在本闸门的「在跑」集合里
+    - `queuedTaskIds(providerId: string): string[]`——按先进先出顺序
+    - `setQueueChangedListener(fn: ((providerId: string) => void) | null): void`——某个供应商的队列入队、出队、被移除之后调用
   - `interface GateAdmitInput { taskId: string; providerId: string | null; start: () => Promise<void> }`
   - `interface GateAdmitResult { queued: boolean; acquired: boolean; position?: number; running?: number; cap?: number }`
   - `__resetDispatchGateForTest(): void`
@@ -208,6 +211,8 @@ it('countActiveDispatchRounds 不数：waiting_human 行、run 已 failed 的中
 it('effectiveRunning 取最大值而不是相加：闸门 1、库 3 → 3', …);
 it('库已满、闸门低于上限时 admitOrEnqueue 排队', …);
 it('归还后仍有空位时触发容量释放监听', …);
+it('isRunning：在跑的 taskId 为 true；排队中或不在闸门里的为 false', …);
+it('queuedTaskIds 按先进先出返回；入队、出队、被移除后队列变化监听被调用，参数是该供应商', …);
 it('resolveDispatchProviderId：查得到返回 id，成员行缺失返回 null', …);
 it('updateProvider 成功后调用 providerCapChanged', …);
 ```
@@ -410,7 +415,7 @@ Expected: FAIL——6 个全部 `executeTask`。
 
 `settleChainsOnAgentStop`：落定前先记下 `const wasQueued = dispatchRegistry.get(taskId)?.queued === true`；排队链的正文改成「…任务尚未开始执行。可用 dispatch_followup(id) 续作。」，并在 `settleUserStop` 成功后调用 `ledgerFailDispatch(taskId, '子 agent 运行时已停止，任务未开始执行（可续派）')`。
 
-`start()`：`dispatchRegistry.setExitListener((taskId) => dispatchGate.release(taskId))`。`stop()`：置 `null`。`sweepOnce()` 开头：`dispatchGate.reconcile(dispatchRegistry)`。
+`start()`：`dispatchRegistry.setExitListener((taskId) => dispatchGate.release(taskId))`，并注册 `dispatchGate.setQueueChangedListener((providerId) => 为 dispatchGate.queuedTaskIds(providerId) 里的每条链各推一次 lane-status)`——取消排队链、别的链补位都会让位次变化，统一从这里推。`stop()`：两个监听都置 `null`。`sweepOnce()` 开头：`dispatchGate.reconcile(dispatchRegistry)`。触发 `sweepOnce` 的测试照 `electron/tests/agent/dispatch-heartbeat.test.ts` 现有的做法（定时器），不要用类型断言去碰私有方法。
 
 - [ ] **Step 4: 跑测试与相邻回归**
 
@@ -574,50 +579,77 @@ git commit -m "fix: 模型请求重试退避加随机抖动——多路同时重
 
 ### Task 10: 供应商设置界面
 
-前提：Task 1 已获用户明确同意。
+前提：Task 1 的预览已获用户明确同意（2026-11-28）。落码以本任务开头的裁定和获准舞台为准。
 
 **Files:**
+- Create: `renderer/src/lib/provider-concurrency.ts`（纯常量与转换函数，不依赖 React）
 - Modify: `renderer/src/components/settings/ProviderDialog.tsx`、`renderer/src/components/settings/ProviderSettings.tsx`
-- Test: `renderer/src/components/settings/ProviderDialog.test.tsx`（追加）、`renderer/src/components/settings/ProviderSettings.test.tsx`（追加）
+- Test: `renderer/src/lib/provider-concurrency.test.ts`（新建，贴源）、`renderer/src/components/settings/ProviderDialog.test.tsx`（追加）、`renderer/src/components/settings/ProviderSettings.test.tsx`（追加）、`electron/tests/agent/provider-max-concurrency-contract.test.ts`（新建，契约锁）
 
 **Interfaces:**
-- Consumes: Task 2 的 `maxConcurrency` 字段与 `ipc.provider.create` / `update`；`renderer/src/stores/provider.store.ts` 现有的 `updateProvider(input)`。
+- Consumes: Task 2 的 `ModelProvider.maxConcurrency: number | null`（必填）、`ipc.provider.create` / `update` 入参的 `maxConcurrency?: number | null`；`renderer/src/stores/provider.store.ts` 现有的 `updateProvider(input)`。
+- Produces:
+  - `export const MAX_CONCURRENCY_ERROR_TEXT = '并发上限必须是 0–64 的整数（0 = 不限制）'`
+  - `export function toMaxConcurrencyInput(raw: string): number | null`——去掉首尾空白；为空返回 `null`；否则返回 `Number(raw)`（可能是 `NaN`）。校验只在主进程，渲染层不做范围判断。
+
+**落码定值**（获准舞台在 `.omo/previews/2026-11-28-dispatch-provider-concurrency.html`；逐项核对同目录的 `2026-11-28-dispatch-provider-concurrency-checklist.md`）：
+- 对话框：`s1-after`（留空）、`s1-valid`、`s1-invalid`。已有供应商：`s2-after`——右列「供应商配置」卡底部独立一行，左边是标签「并发上限」与说明文案，右边是输入框；失焦或回车保存，不点表单里的「保存」。
+- 输入框用 Input 原子件，宽度 `w-24`（96px），`type="text" inputMode="numeric"`，不设 `min` / `max` / `step`，不加 `shrink-0`；占位「3（默认）」。
+- 说明文案逐字：「同时执行的派发子任务数上限，超出时自动排队。0 = 不限制，留空 = 3」。
+- 错误呈现：该字段的校验错误在字段下方内联显示，`<p class="text-xs text-status-error" role="alert">`；判定方式是 IPC 抛出的错误消息里包含 `MAX_CONCURRENCY_ERROR_TEXT`。其他保存错误（重名等）维持现有的 `alert`。对话框不因该字段出错而关闭。
+- 已有供应商输入非法值被拒后，输入框回到原值并显示同一条内联错误。
 
 - [ ] **Step 1: 写失败的测试**
 
 ```ts
+// renderer/src/lib/provider-concurrency.test.ts
+it('toMaxConcurrencyInput：空与纯空白返回 null，其余返回 Number(raw)', () => {
+  expect(toMaxConcurrencyInput('')).toBeNull();
+  expect(toMaxConcurrencyInput('   ')).toBeNull();
+  expect(toMaxConcurrencyInput(' 7 ')).toBe(7);
+  expect(toMaxConcurrencyInput('abc')).toBeNaN();
+});
+// electron/tests/agent/provider-max-concurrency-contract.test.ts
+it('主进程的校验文案与 renderer 常量逐字一致', () => {
+  // 常量从 ../../../../renderer/src/lib/provider-concurrency 导入
+  for (const bad of [65, -1, 2.5, Number.NaN]) {
+    expect(() => parseMaxConcurrency(bad)).toThrow(MAX_CONCURRENCY_ERROR_TEXT);
+  }
+});
 // ProviderDialog.test.tsx
-it('并发上限：留空提交时创建请求不带 maxConcurrency 或为 null', …);
-it('并发上限：填 5 提交时创建请求带 maxConcurrency: 5', …);
-it('并发上限：填 65 提交，界面显示主进程返回的错误文案且对话框不关闭', …);
+it('并发上限：留空提交，创建请求带 maxConcurrency: null', …);
+it('并发上限：填 5 提交，创建请求带 maxConcurrency: 5', …);
+it('并发上限：填 65 提交且主进程以校验文案拒绝，界面内联显示该文案（role=alert），对话框不关闭', …);
+it('其他保存错误仍走 alert', …);                      // mock window.alert；拒绝文案用别的
 // ProviderSettings.test.tsx
-it('已有供应商：修改并发上限并失焦后发出 provider:update', …);
-it('已有供应商：非法输入被拒绝后输入框回到原值并显示错误', …);
+it('已有供应商：修改并发上限并失焦后发出 provider:update，带 maxConcurrency: 5', …);
+it('已有供应商：非法输入被拒后输入框回到原值并内联显示错误', …);
 it('maxConcurrency 为 null 时输入框显示占位「3（默认）」', …);
+it('输入框是文本框：type 为 text、inputMode 为 numeric，没有 min / max / step', …);
 ```
 
 - [ ] **Step 2: 跑测试确认失败**
 
-Run: `cd renderer && npx pnpm@9.0.0 vitest run src/components/settings/ProviderDialog.test.tsx src/components/settings/ProviderSettings.test.tsx`
-Expected: FAIL——找不到「并发上限」。
+Run: `cd renderer && npx pnpm@9.0.0 vitest run src/lib/provider-concurrency.test.ts src/components/settings/ProviderDialog.test.tsx src/components/settings/ProviderSettings.test.tsx`，再 `cd electron && node scripts/test.mjs tests/agent/provider-max-concurrency-contract.test.ts`
+Expected: FAIL——找不到「并发上限」与常量模块。
 
-- [ ] **Step 3: 按预览实现**
+- [ ] **Step 3: 按获准舞台实现**
 
-逐项对照 Task 1 的 checklist。输入保存的交互（失焦 / 回车）照 `renderer/src/components/settings/HubSettingsPanel.tsx` 里「并发上限」的现成做法。
+逐项对照 checklist。同目录 `HubSettingsPanel.tsx` 里「并发上限」的失焦 / 回车保存做法可以参考，但宽度、类型与内联错误以本任务的定值为准。
 
 - [ ] **Step 4: 跑测试、typecheck、lint**
 
 Run: 同 Step 2，再 `npx pnpm@9.0.0 typecheck && npx pnpm@9.0.0 lint`
-Expected: PASS。
+Expected: 测试与 typecheck 通过。lint 的通过标准是相对基线不新增问题：基线是 renderer 2 errors / 9 warnings（`renderer/src/components/layout/RightDock.tsx:14` 与 `renderer/src/components/task/ResumeNotice.tsx:64` 两个未使用变量，早于本功能），electron 0。不要去修这两个文件。
 
 - [ ] **Step 5: 定值核对**
 
-按 checklist 逐项 grep 落码的 class 与样式，全打勾后才算完成。发现预览的定值不合理，回 Task 1 重新确认，不得静默改值。
+按 checklist 逐项 grep 落码的 class 与样式，全打勾后才算完成。发现某条定值不合理，停下回报，不得静默改值。
 
 - [ ] **Step 6: Commit**
 
 ```bash
-git add renderer/src/components/settings/ProviderDialog.tsx renderer/src/components/settings/ProviderSettings.tsx renderer/src/components/settings/ProviderDialog.test.tsx renderer/src/components/settings/ProviderSettings.test.tsx
+git add renderer/src/lib/provider-concurrency.ts renderer/src/lib/provider-concurrency.test.ts renderer/src/components/settings/ProviderDialog.tsx renderer/src/components/settings/ProviderSettings.tsx renderer/src/components/settings/ProviderDialog.test.tsx renderer/src/components/settings/ProviderSettings.test.tsx electron/tests/agent/provider-max-concurrency-contract.test.ts
 git commit -m "feat: 供应商设置里的并发上限——新建对话框与已有供应商"
 ```
 
@@ -625,14 +657,20 @@ git commit -m "feat: 供应商设置里的并发上限——新建对话框与�
 
 ### Task 11: 排队位次与在途面板的呈现
 
-前提：Task 1 已获用户明确同意。
+前提同 Task 10。
 
 **Files:**
-- Modify: `renderer/src/components/im/RunChainCard.tsx`、`renderer/src/components/im/InFlightPanel.tsx`（预览若把位次放在子 agent 条目上，再加 `SubAgentEntry.tsx`）
+- Modify: `renderer/src/components/im/RunChainCard.tsx`、`renderer/src/components/im/InFlightPanel.tsx`
 - Test: `renderer/src/components/im/RunChainCard.test.tsx`（追加）、`renderer/src/components/im/InFlightPanel.test.tsx`（追加）
 
 **Interfaces:**
-- Consumes: Task 7 的 `LaneStatus.queuePosition`、`InFlightChainView.queued / queuePosition`。
+- Consumes: Task 7 的 `LaneStatus.queuePosition`、`InFlightChainView.queued / queuePosition`；`renderer/src/lib/task-status.ts` 的 `deriveLanePhase`。
+
+**落码定值**（获准舞台：链卡 `s3-after`；在途面板 `s4-cand`——带位次的那一个）：
+- 排队中的链卡：徽标显示「排队 · 前面 N 个」，N 为 0 时「排队 · 下一个开始」；沿用 `queued` 相位的现有视觉（中性色、时钟图标，图标 12px、stroke 1.75）。
+- **排队中的链卡不渲染右侧的计数区**（工具调用数、文件变更数、相对时间）。执行中的链卡不变。
+- 在途面板：排队中的链显示「排队」与位次，写法同上；行内图标 11px、stroke 1.75。在跑的链不变。
+- 对话流里的子 agent 条目（`SubAgentEntry.tsx`）不改。不新造状态色。
 
 - [ ] **Step 1: 写失败的测试**
 
@@ -640,7 +678,8 @@ git commit -m "feat: 供应商设置里的并发上限——新建对话框与�
 // RunChainCard.test.tsx
 it('排队且前面有 2 个：显示「排队 · 前面 2 个」', …);
 it('排队且位次为 0：显示「排队 · 下一个开始」', …);
-it('执行中的链不显示位次', …);
+it('排队中的链卡不渲染右侧计数区', …);              // 工具调用数、文件变更数、相对时间都不在
+it('执行中的链卡显示计数，不显示位次', …);
 // InFlightPanel.test.tsx
 it('queued 的链显示「排队」与位次', …);
 it('在跑的链不显示排队标签', …);
@@ -651,20 +690,20 @@ it('在跑的链不显示排队标签', …);
 Run: `cd renderer && npx pnpm@9.0.0 vitest run src/components/im/RunChainCard.test.tsx src/components/im/InFlightPanel.test.tsx`
 Expected: FAIL——找不到「前面 2 个」。
 
-- [ ] **Step 3: 按预览实现**
+- [ ] **Step 3: 按获准舞台实现**
 
-逐项对照 Task 1 的 checklist。位次文案与图标沿用 `renderer/src/lib/sub-agent-entry.ts` 里 `queued` 相位的现有视觉，不新造状态色。
+逐项对照 checklist。
 
 - [ ] **Step 4: 跑测试、typecheck、lint，做定值核对**
 
 Run: 同 Step 2，再 `npx pnpm@9.0.0 typecheck && npx pnpm@9.0.0 lint`
-Expected: PASS。随后按 checklist 逐项核对。
+Expected: 测试与 typecheck 通过；lint 同 Task 10 的标准。随后按 checklist 逐项核对。
 
 - [ ] **Step 5: Commit**
 
 ```bash
 git add renderer/src/components/im/RunChainCard.tsx renderer/src/components/im/InFlightPanel.tsx renderer/src/components/im/RunChainCard.test.tsx renderer/src/components/im/InFlightPanel.test.tsx
-git commit -m "feat: 链卡与在途面板显示排队位次"
+git commit -m "feat: 链卡与在途面板显示排队位次，排队链隐藏计数"
 ```
 
 ---
@@ -700,7 +739,7 @@ git commit -m "docs: 派发按供应商并发上限——账本、AGENTS.md 要�
 - [ ] **Step 1: 类型与 lint**
 
 Run: `npx pnpm@9.0.0 typecheck && npx pnpm@9.0.0 lint`
-Expected: 两个 workspace 都通过。
+Expected: typecheck 两个 workspace 都通过。lint 的通过标准是相对基线不新增问题——基线是 renderer 2 errors / 9 warnings（`renderer/src/components/layout/RightDock.tsx:14`、`renderer/src/components/task/ResumeNotice.tsx:64` 两个未使用变量，早于本功能），electron 0；分支上的数字应与基线相同。不要去修这两个文件，收尾时向用户报告。
 
 - [ ] **Step 2: electron 全量**
 

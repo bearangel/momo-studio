@@ -45,6 +45,7 @@ const EXISTING = {
   createdAt: '',
   platform: 'openai' as const,
   presetKey: 'zhipu',
+  maxConcurrency: null,
 };
 
 const PRESETS = [

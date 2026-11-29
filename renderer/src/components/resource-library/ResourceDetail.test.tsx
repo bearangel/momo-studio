@@ -348,7 +348,7 @@ describe('ResourceDetail — 详情面板验收缺陷回归锁（2026-10-23 D2/D
   it('D4: 定义预览 model 行显示供应商名称，不出现裸 UUID', async () => {
     providerListMock.mockResolvedValue([{
       id: 'prov-uuid-1', name: '智谱 GLM', baseUrl: 'https://a', defaultModel: null,
-      isDefault: false, createdAt: '', platform: 'openai' as const, presetKey: null,
+      isDefault: false, createdAt: '', platform: 'openai' as const, presetKey: null, maxConcurrency: null,
     }]);
     agentListMock.mockResolvedValue([{
       id: 'def-1', name: '边界助手', slug: '边界助手', version: '1.0.0', runtime: 'local',

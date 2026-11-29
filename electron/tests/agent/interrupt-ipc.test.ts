@@ -23,6 +23,8 @@
 //     buildNameMaps 同源——listMembers 是唯一名映射数据源，不造第二套映射）
 //   - 成员已删 / DB 异常 → subAgentName null（降级不抛错，UI 降级短 taskId 由 D2）
 //   - 只返 in_flight；sessionId 过滤；可选流 id 键的缺省不出现（契约形状）
+//   - 排队链透传 queued / queuePosition；位次未知时不带 queuePosition 键（并发上限
+//     spec §5.9，整分支评审修复波 DPC-R18——与 lane-status 统一成「没有位次 = 不带键」）
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
@@ -54,6 +56,10 @@ import {
   dispatchRegistry,
   __resetDispatchRegistryForTest,
 } from '../../src/main/agent/dispatch-registry';
+import {
+  dispatchGate,
+  __resetDispatchGateForTest,
+} from '../../src/main/agent/dispatch-concurrency-gate';
 import type { InFlightChainView } from '../../../renderer/src/ipc/types';
 
 /** 构造三方法 vi.fn 桩（返回值可区分，验证回传链路） */
@@ -281,6 +287,7 @@ describe('dispatch:listInFlight 数据面（真 registry + 真 SQLite）', () =>
 
   afterEach(() => {
     __resetDispatchRegistryForTest();
+    __resetDispatchGateForTest();
     closeDb();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
     delete process.env.AP_USER_DATA_DIR;
@@ -338,5 +345,47 @@ describe('dispatch:listInFlight 数据面（真 registry + 真 SQLite）', () =>
     expect(views).toHaveLength(1);
     expect(views[0]!.subAgentName).toBeNull();
     expect(views[0]!.subStreamSessionId).toBe('ssi-c');
+  });
+
+  it('排队链视图透传 queued 与 queuePosition（位次取自并发闸门；在跑链无 queued 键）', () => {
+    // 供应商行（上限 1）夹具照 dispatch-concurrency-gate.test.ts（直 INSERT，不走 createProvider）
+    getDb()
+      .prepare(
+        `INSERT INTO model_providers (id, name, base_url, api_key_ref, default_model, is_default, platform, preset_key, last_verified_at, max_concurrency)
+         VALUES ('prov-q', '供应商-prov-q', 'https://example.invalid/v1', 'ref-q', NULL, 0, 'openai', NULL, NULL, 1)`,
+      )
+      .run();
+    seedChain('task-q-a', 'inst-researcher-d1');
+    seedChain('task-q-b', 'inst-researcher-d1');
+    // a 直接准入（acquired），b 排队（queued）+ 打排队标记（生产 markQueued 时机）
+    expect(
+      dispatchGate.admitOrEnqueue({ taskId: 'task-q-a', providerId: 'prov-q', start: async () => {} }),
+    ).toMatchObject({ queued: false, acquired: true });
+    expect(
+      dispatchGate.admitOrEnqueue({ taskId: 'task-q-b', providerId: 'prov-q', start: async () => {} }),
+    ).toMatchObject({ queued: true, acquired: false, position: 0 });
+    expect(dispatchRegistry.markQueued('task-q-b')).toBe(true);
+
+    const views = realListInFlightHandler()(undefined, undefined) as InFlightChainView[];
+    const b = views.find((v) => v.taskId === 'task-q-b');
+    expect(b?.queued).toBe(true);
+    expect(b?.queuePosition).toBe(0);
+    const a = views.find((v) => v.taskId === 'task-q-a');
+    expect('queued' in a!).toBe(false);
+    expect('queuePosition' in a!).toBe(false);
+  });
+
+  it('排队但位次未知：带 queued、不带 queuePosition 键（与 lane-status 同口径——没有位次 = 不带键，不是带 undefined）', () => {
+    // 真实形态：补位启动已把条目移出供应商队列、冷启动拉起子 agent 的那几秒——
+    // 链带排队标记（clearQueued 在启动时才复位），闸门里却取不到位次
+    seedChain('task-q-orphan', 'inst-researcher-d1');
+    expect(dispatchRegistry.markQueued('task-q-orphan')).toBe(true);
+
+    const views = realListInFlightHandler()(undefined, undefined) as InFlightChainView[];
+    const v = views.find((x) => x.taskId === 'task-q-orphan');
+    expect(v?.queued).toBe(true);
+    expect('queuePosition' in v!).toBe(false); // 键不存在（区分「键不存在」与「值 undefined」）
+    expect(v).not.toHaveProperty('queuePosition');
+    expect(Object.keys(v!)).not.toContain('queuePosition');
   });
 });

@@ -18,10 +18,12 @@ import type { GlobalSettings, ModelProvider, ProviderModel } from '../../ipc/typ
 const P1: ModelProvider = {
   id: 'p1', name: '智谱 AI', baseUrl: 'https://a.example.com/v1',
   defaultModel: null, isDefault: true, createdAt: '', platform: 'openai', presetKey: null,
+  maxConcurrency: null,
 };
 const P2: ModelProvider = {
   id: 'p2', name: 'DeepSeek', baseUrl: 'https://b.example.com',
   defaultModel: null, isDefault: false, createdAt: '', platform: 'openai', presetKey: null,
+  maxConcurrency: null,
 };
 const P1_MODELS: ProviderModel[] = [
   { providerId: 'p1', modelId: 'glm-4.7', enabled: true, addedAt: 1, contextWindow: null, thinkingJson: null, reasoning: { kind: 'none' }, effectiveWindow: null, vision: false },

@@ -52,6 +52,7 @@ import {
   humanAnswerBody,
   type HumanAnswerInput,
 } from './human-answer-shared';
+import { withoutDispatchQueueMarker } from './dispatch-queue-marker';
 import { spawnNextInstanceIfRecurring } from './recurrence';
 
 /**
@@ -354,6 +355,32 @@ export function startRun(
   })();
   // 竞态兜底路径 run 可能非 running（waiting_human/submitted）——按实际态推送
   emitRunChanged(taskId, run.id, run.status);
+  return run;
+}
+
+/**
+ * 排队行启动（供应商并发闸门补位专用，spec 2026-11-28-dispatch-provider-concurrency
+ * §5.6）：闸门排队的派发行（assigned / session_queued + routing_json 带
+ * dispatchQueue 标记、无 run）真正启动时的投影单点——
+ *   1. startRun（trigger='initial'）：建 run + 任务 → in_progress 投影（行先
+ *      离开 assigned/session_queued 放行面）
+ *   2. updateTask：startedAt 落值 / scheduledAt·errorMessage 清零 / routing_json
+ *      去掉排队标记（标记随启动失效——行已不再是排队行）
+ * **顺序不能反**：先让行离开 assigned 再去标记。反过来会出现「assigned 且无
+ * 标记」的窗口——executor 的扫描可能在该窗口把它当普通派发行拾起。两步都是
+ * 同步写、中间无 await（事件循环原子性），不存在插入窗口。
+ */
+export function startRunFromQueue(
+  taskId: string,
+  opts: { executionSessionId: string | null },
+): TaskRunRow {
+  const run = startRun(taskId, { trigger: 'initial', executionSessionId: opts.executionSessionId });
+  updateTask(taskId, {
+    startedAt: Date.now(),
+    scheduledAt: null,
+    errorMessage: null,
+    routingJson: withoutDispatchQueueMarker(getTask(taskId)?.routingJson),
+  });
   return run;
 }
 
@@ -1028,6 +1055,7 @@ export function interruptRunForRestart(taskId: string, reason: string): void {
  * 转换（spec §3.4 修正案，旧直写路径的语义在服务内保留）。只供既有权威路径
  * 消费（调用点注释须注明权威来源）：
  *   - dispatch 账本 followup 复位（registry 复用链 id → in_progress + 新 run）
+ *   - dispatch 账本入队复位（供应商并发闸门排队投影 → assigned、不建 run）
  *   - hub 远端介入桥的账本权威覆写（remote-intervene-bridge，T15 白名单豁免）
  *   - 其余生命周期转换一律走具名服务函数，不得借用本原语
  * （dispatch 启动对账曾是消费方——2026-11-22 调度线性化 §4.4 改中断续派后移除）

@@ -19,6 +19,9 @@ import {
 import { lookupModelLimits, lookupReasoningCapability } from '../llm/model-catalog';
 // 本机回环域名（允许 http，如本地 Ollama）。与 provider-ipc.ts testConnection 的校验互为镜像
 import { isLoopbackHost } from '../util/url-guard';
+// 并发上限变更通知（migration 088 / 并发上限 spec §5.2）：闸门直接查库读 max_concurrency，
+// 不反向 import 本模块——依赖单向：provider-crud → 闸门，零环
+import { dispatchGate } from './dispatch-concurrency-gate';
 export interface ModelProviderRow {
   id: string;
   name: string;
@@ -31,6 +34,8 @@ export interface ModelProviderRow {
   preset_key: string | null;
   /** migration 055：最近一次验证成功时刻（ISO）；NULL = 从未验证 */
   last_verified_at: string | null;
+  /** migration 088：派发并发上限；NULL = 未设置（按默认 3），0 = 不限制 */
+  max_concurrency: number | null;
 }
 
 export interface ModelProvider {
@@ -46,6 +51,8 @@ export interface ModelProvider {
   presetKey: string | null;
   /** migration 055：最近一次验证成功时刻（ISO）；null = 从未验证（UI「未验证」徽标） */
   lastVerifiedAt: string | null;
+  /** migration 088：派发并发上限；null = 未设置（按默认 3），0 = 不限制，1–64 = 上限 */
+  maxConcurrency: number | null;
 }
 
 /** 供应商协议平台：决定请求体/鉴权头/流式解析格式 */
@@ -95,6 +102,7 @@ function rowToProvider(row: ModelProviderRow): ModelProvider {
     platform: row.platform === 'anthropic' ? 'anthropic' : 'openai',
     presetKey: row.preset_key ?? null,
     lastVerifiedAt: row.last_verified_at ?? null,
+    maxConcurrency: row.max_concurrency ?? null,
   };
 }
 
@@ -141,29 +149,48 @@ export async function getProviderApiKey(id: string): Promise<string | null> {
   return getSecret(providerApiKeyRef(id));
 }
 
+/**
+ * maxConcurrency 校验单点（migration 088，并发上限 spec）：只接受 0–64 的整数；
+ * null = 清空（透传，落 NULL）。其余一律抛同一句人话错误（字符串 '3' / 小数 /
+ * 负数 / NaN / 越界）——坏值在写通道源头拒绝，不落库。undefined 不经本函数，
+ * 由调用方原样跳过（创建落 NULL，更新不改）。
+ */
+export function parseMaxConcurrency(raw: unknown): number | null {
+  if (raw === null) return null;
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 0 || raw > 64) {
+    throw new Error('并发上限必须是 0–64 的整数（0 = 不限制）');
+  }
+  return raw;
+}
+
 export async function createProvider(input: {
   name: string; baseUrl: string; apiKey: string;
   defaultModel?: string; isDefault?: boolean; platform?: ProviderPlatform;
   presetKey?: string;
   /** 创建前刚验证过同一配置（引导页「验证并继续」/对话框先测后存）→ 直接记为已验证 */
   verifiedAtCreation?: boolean;
+  /** 派发并发上限（migration 088）；缺省 null = 未设置（闸门按默认 3），0 = 不限制 */
+  maxConcurrency?: number | null;
 }): Promise<ModelProvider> {
   // 未知预设 key 在写库前拒绝（否则种子阶段抛错会留下孤儿 provider 行 + keychain 密钥）
   if (input.presetKey && !getProviderPreset(input.presetKey)) {
     throw new Error(`未知供应商预设: ${input.presetKey}`);
   }
+  // 并发上限在写库前过校验单点（undefined ?? null → NULL = 未设置）
+  const maxConcurrency = parseMaxConcurrency(input.maxConcurrency ?? null);
   const id = randomUUID();
   const apiKeyRef = providerApiKeyRef(id);
   const db = getDb();
   db.prepare(
-    `INSERT INTO model_providers (id, name, base_url, api_key_ref, default_model, is_default, platform, preset_key, last_verified_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO model_providers (id, name, base_url, api_key_ref, default_model, is_default, platform, preset_key, last_verified_at, max_concurrency)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id, input.name, input.baseUrl, apiKeyRef,
     input.defaultModel ?? null, input.isDefault ? 1 : 0,
     input.platform ?? 'openai',
     input.presetKey ?? null,
     input.verifiedAtCreation === true ? new Date().toISOString() : null,
+    maxConcurrency,
   );
   // keychain 写入与 DB 无法跨存储原子化：失败时回滚 DB 行，避免留下无密钥的孤儿供应商
   try {
@@ -190,13 +217,20 @@ export async function updateProvider(input: {
   id: string; name?: string; baseUrl?: string; apiKey?: string;
   /** null = 显式清空默认模型（区别于 undefined = 不修改）——与下方运行时分支一致 */
   defaultModel?: string | null; isDefault?: boolean; platform?: ProviderPlatform;
+  /** 派发并发上限三态（migration 088）：undefined = 不改；null = 清成 NULL；数字 = 写入（0 = 不限制） */
+  maxConcurrency?: number | null;
 }): Promise<ModelProvider> {
   const existing = getProvider(input.id);
   if (!existing) throw new Error(`供应商不存在: ${input.id}`);
+  // 三态分支：undefined 沿用现存值；null / 数字过校验单点（null 透传 → 落 NULL）
+  const maxConcurrency =
+    input.maxConcurrency === undefined
+      ? existing.maxConcurrency
+      : parseMaxConcurrency(input.maxConcurrency);
   const db = getDb();
   db.prepare(
     `UPDATE model_providers SET
-       name = ?, base_url = ?, default_model = ?, is_default = ?, platform = ?
+       name = ?, base_url = ?, default_model = ?, is_default = ?, platform = ?, max_concurrency = ?
      WHERE id = ?`,
   ).run(
     input.name ?? existing.name,
@@ -204,6 +238,7 @@ export async function updateProvider(input: {
     input.defaultModel !== undefined ? (input.defaultModel ?? null) : existing.defaultModel,
     (input.isDefault ?? existing.isDefault) ? 1 : 0,
     input.platform ?? existing.platform,
+    maxConcurrency,
     input.id,
   );
   // apiKey 非空才更新 keychain（允许只改名字不改密钥）
@@ -211,6 +246,9 @@ export async function updateProvider(input: {
     await setSecret(providerApiKeyRef(input.id), input.apiKey);
   }
   if (input.isDefault) setDefaultProvider(input.id);
+  // 并发上限变更即时生效（并发上限 spec §5.2/§5.3）：通知闸门补位——只补位，不抢占。
+  // 经 dispatchGate 对象调用（非解构导入），保证测试 vi.spyOn(dispatchGate, ...) 可观察
+  dispatchGate.providerCapChanged(input.id);
   return getProvider(input.id)!;
 }
 

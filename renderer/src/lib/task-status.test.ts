@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import type { TaskStatus } from '../ipc/types';
 import {
   PENDING_WRAP_UP_STYLE,
+  formatQueuePosition,
   taskStatusStyle,
   type TaskStatusKey,
 } from './task-status';
@@ -130,5 +131,12 @@ describe('deriveLanePhase（三源合成权威度）', () => {
 
   it('task 与 live 双缺 → queued 兜底', () => {
     expect(deriveLanePhase(undefined, undefined)).toBe('queued');
+  });
+});
+
+describe('formatQueuePosition（排队位次文案——并发上限 spec §5.9）', () => {
+  it('0 = 下一个开始；N > 0 = 前面还有 N 个（间隔点 U+00B7，前后各一个半角空格）', () => {
+    expect(formatQueuePosition(0)).toBe('排队 \u00b7 下一个开始');
+    expect(formatQueuePosition(2)).toBe('排队 \u00b7 前面 2 个');
   });
 });

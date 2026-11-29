@@ -14,6 +14,8 @@ interface ProviderState {
   updateProvider: (input: {
     id: string; name?: string; baseUrl?: string; apiKey?: string;
     defaultModel?: string; isDefault?: boolean; platform?: ProviderPlatform;
+    /** 派发并发上限（migration 088）三态：缺省 = 不改；null = 清空（按默认 3 生效）；数字 = 写入（0 = 不限制）。非法值由主进程校验拒绝 */
+    maxConcurrency?: number | null;
   }) => Promise<void>;
   deleteProvider: (id: string) => Promise<void>;
   setDefault: (id: string) => Promise<void>;

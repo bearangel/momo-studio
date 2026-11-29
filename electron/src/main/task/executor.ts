@@ -5,11 +5,14 @@
 // 职责：
 //   - admitOnce：全局并发 gate（count(in_progress) < maxConcurrentTasks）
 //     → 按优先级/计划时间/创建时间取队首 assigned → 校验目标 → startTask
-//     → 向执行会话注入 kickoff 消息
+//     → 向执行会话注入 kickoff 消息；配额续跑的派发行在启动前按供应商并发上限
+//     让位（launch 返回 false、行保持 assigned，见 isBlockedForResume 的调用点）；
+//     循环末尾 dispatchGate.pumpAll() 让闸门队列里等待的派发补位
+//     （续跑落定后数据库口径的在跑数下降，闸门收不到事件，并发上限 spec §5.12）
 //   - notify：写触发入口（100ms 去抖合并）——task 域写通道成功后调用
 //   - start/stop：30s 兜底扫描定时器（丢失通知自愈；origin='dispatch' 的
 //     assigned 行让位不拾起——续派上下文归 PM followup，配额续跑标记行除外，
-//     见 peekNextAssigned）
+//     供应商并发闸门的排队行（dispatchQueue 标记）同样排除，见 peekNextAssigned）
 //
 // 设计要点：
 //   - kickoff 的消息发送通过 deps.sendKickoff 注入（runtime-init 接
@@ -28,6 +31,8 @@ import { teamExists } from '../agent/team';
 import { getSession } from '../storage/sessions/repo';
 import { getGlobalSettings } from '../settings/crud';
 import { isLaneOccupied } from '../agent/session-lane';
+import { dispatchGate } from '../agent/dispatch-concurrency-gate';
+import { isQuotaResumePending } from './quota-resume';
 import { logger } from '../logger';
 
 /** kickoff 注入依赖（runtime-init 装配时注入 sendUserMessage 包装） */
@@ -103,30 +108,54 @@ export class TaskExecutor {
       // 末位 ?? 3 与 settings/crud 读侧默认对齐（GlobalSettings 类型上该字段可选）
       const max = this.deps.getGlobalMax?.() ?? getGlobalSettings().maxConcurrentTasks ?? 3;
       let slots = max - countInProgress();
-      // 本轮已处理且未放行成功的候选：目标无效者已转 failed（自然出队），
-      // startTask 抛错者仍 assigned——必须显式排除，否则同一候选会在
-      // while 内被反复选中（持久性 DB 故障时热循环）
+      // 本轮已处理且未放行成功的候选，必须显式排除，否则同一候选会在 while 内被反复
+      // 选中（持久性 DB 故障时热循环）。launch 返回 false 的五种来源：
+      //   - 目标无效 → 已转 failed（自然出队）
+      //   - 配额续跑让位（供应商并发已满，并发上限 spec §5.12）→ 仍 assigned，留给下一轮
+      //   - 目标会话车道被占 → 已转 session_queued，等车道让路
+      //   - startTask 抛错 → 仍 assigned，留给兜底扫描重试
+      //   - kickoff 注入失败 → 已转 failed
       const skipped = new Set<string>();
       while (slots > 0) {
         const candidate = peekNextAssigned(slots, skipped);
         if (!candidate) break;
         const launched = await this.launch(candidate);
         if (!launched) {
-          skipped.add(candidate.id); // 本轮跳过，留给兜底扫描重试
-          continue; // 目标无效转 failed 不占槽 → 继续看下一候选
+          skipped.add(candidate.id); // 本轮跳过，留给兜底扫描 / 容量释放后的下一轮评估重试
+          continue; // 不占槽 → 继续看下一候选
         }
         slots = max - countInProgress(); // 以 DB 为准重查
       }
+      // 续跑任务结束时数据库口径的在跑数下降，闸门收不到事件；循环末尾对每个
+      // 有排队条目的供应商重新评估一次容量，排队中的派发才能随后补位（spec §5.12）。
+      dispatchGate.pumpAll();
     } finally {
       this.admitting = false;
     }
   }
 
-  /** 单候选放行：目标校验 → 车道 gate → startTask → kickoff。返回是否占槽 */
+  /** 单候选放行：目标校验 → 配额续跑让位 → 车道 gate → startTask → kickoff。返回是否占槽 */
   private async launch(task: TaskRow): Promise<boolean> {
     const invalid = validateTarget(task);
     if (invalid) {
       failQuietly(task.id, invalid);
+      return false;
+    }
+    // 配额续跑让位（并发上限 spec §5.12）：带配额标记的派发行到点放行前，先看目标 agent
+    // 所在供应商的有效在跑数是否已满。满了就跳过这一轮——行保持 assigned，由下一轮评估
+    // 重试（任务结束时的 notifyExecutor、闸门归还名额时的监听，或 30 秒兜底扫描）。
+    // 只对带配额标记的派发行生效：看板行不受影响；闸门排队行（dispatchQueue 标记）在
+    // peekNextAssigned 就已排除，到不了这里。
+    if (
+      task.assigneeAgentId != null &&
+      task.origin === 'dispatch' &&
+      isQuotaResumePending(task.id) &&
+      dispatchGate.isBlockedForResume(task.assigneeAgentId)
+    ) {
+      logger.info('配额续跑让位：供应商并发已满', {
+        taskId: task.id,
+        assigneeAgentId: task.assigneeAgentId,
+      });
       return false;
     }
     // v2.3 会话车道（spec §4.3）：目标会话已有顶层活跃流（内存 ∪ DB 兜底）→
@@ -210,7 +239,12 @@ function countInProgress(): number {
  *   的空任务头、还与链驱动竞速双跑。**唯一例外**：配额续跑标记行（routing_json
  *   带 quotaRetryCount——handleQuotaFailureSettle 排队的自动续跑机器，
  *   runtime-init kickoff 分流走 resumeTask task-driven 收尾，2026-11-04 事故
- *   路径，回归锁 runtime-init-quota.test.ts）照常放行。 */
+ *   路径，回归锁 runtime-init-quota.test.ts）照常放行。
+ *   供应商并发排队（spec 2026-11-28-dispatch-provider-concurrency §5.6，I5）：
+ *   带 dispatchQueue 标记的行是供应商并发闸门的排队行，由闸门补位启动
+ *   （ledgerStartDispatch），executor 不拾起——豁免分支追加 NOT LIKE
+ *   dispatchQueue：先配额排队、后闸门排队的链即使残留旧 quotaRetryCount
+ *  （入队写入已删，脏残留兜底），排队权也归闸门。 */
 function peekNextAssigned(slots: number, skip: ReadonlySet<string>): TaskRow | null {
   const skipIds = [...skip];
   // 排除子句只拼接占位符（skip 内容是内部生成的任务 id，仍走参数绑定）
@@ -220,7 +254,9 @@ function peekNextAssigned(slots: number, skip: ReadonlySet<string>): TaskRow | n
     .prepare(
       `SELECT t.id FROM tasks t
        WHERE t.status IN ('assigned', 'session_queued') ${excludeClause}
-       AND (t.origin <> 'dispatch' OR t.routing_json LIKE '%"quotaRetryCount"%')
+       AND (t.origin <> 'dispatch'
+            OR (t.routing_json LIKE '%"quotaRetryCount"%'
+                AND t.routing_json NOT LIKE '%"dispatchQueue"%'))
        AND (t.delegation_role IS NULL
             OR (t.delegation_role <> 'out'
                 AND (t.delegation_role <> 'in' OR t.delegation_id IS NULL)))

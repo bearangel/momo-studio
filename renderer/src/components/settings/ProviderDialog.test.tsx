@@ -9,6 +9,7 @@
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { ProviderDialog } from './ProviderDialog';
+import { MAX_CONCURRENCY_ERROR_TEXT } from '../../lib/provider-concurrency';
 
 const create = vi.fn();
 const testConnection = vi.fn();
@@ -106,5 +107,120 @@ describe('ProviderDialog', () => {
     fireEvent.click(screen.getByRole('button', { name: '保存' }));
 
     await waitFor(() => expect(onSaved).toHaveBeenCalled());
+  });
+});
+
+// 并发上限（migration 088，派发按供应商并发上限 spec §5.2 / 清单 A 组）：
+// 留空送 null（键始终带）；有值送 Number(raw)；该字段的校验错误内联显示
+// （role=alert，对话框不关闭），其他保存错误仍走 alert。
+describe('ProviderDialog 并发上限', () => {
+  beforeEach(() => {
+    create.mockReset().mockResolvedValue({ id: 'new-p', platform: 'openai' });
+    testConnection.mockReset();
+  });
+
+  /** 夹具：进自定义路径 + 填名称 / Base URL / API Key 三个必填项 */
+  function fillRequiredFields(): void {
+    enterCustomPath();
+    fireEvent.change(screen.getByLabelText('名称'), { target: { value: 'GLM' } });
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://api.example.com/v1' } });
+    fireEvent.change(screen.getByLabelText(/API Key/), { target: { value: 'sk-x' } });
+  }
+
+  it('并发上限：留空提交，创建请求带 maxConcurrency: null', async () => {
+    renderDialog();
+    fillRequiredFields();
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(create).toHaveBeenCalled());
+    const input = create.mock.calls[0]![0] as Record<string, unknown>;
+    // 键始终带（留空时值是 null，不是缺省）
+    expect('maxConcurrency' in input).toBe(true);
+    expect(input.maxConcurrency).toBeNull();
+  });
+
+  it('并发上限：填 5 提交，创建请求带 maxConcurrency: 5', async () => {
+    renderDialog();
+    fillRequiredFields();
+    fireEvent.change(screen.getByLabelText('并发上限'), { target: { value: '5' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(create).toHaveBeenCalled());
+    expect(create).toHaveBeenCalledWith(expect.objectContaining({ maxConcurrency: 5 }));
+  });
+
+  it('并发上限：填 65 提交且主进程以校验文案拒绝，界面内联显示该文案（role=alert），对话框不关闭', async () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    const onSaved = vi.fn();
+    try {
+      create.mockRejectedValueOnce(new Error(MAX_CONCURRENCY_ERROR_TEXT));
+      renderDialog(onSaved);
+      fillRequiredFields();
+      fireEvent.change(screen.getByLabelText('并发上限'), { target: { value: '65' } });
+      fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+      const alertEl = await screen.findByRole('alert');
+      expect(alertEl.textContent).toBe(MAX_CONCURRENCY_ERROR_TEXT);
+      // 对话框不关闭：保存按钮仍在文档里，onSaved 未被调
+      expect(screen.getByRole('button', { name: '保存' })).toBeInTheDocument();
+      expect(onSaved).not.toHaveBeenCalled();
+      // 输入框保留用户输入
+      expect((screen.getByLabelText('并发上限') as HTMLInputElement).value).toBe('65');
+      // 该字段的错误走内联，不走 alert
+      expect(alertSpy).not.toHaveBeenCalled();
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
+
+  it('其他保存错误仍走 alert', async () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    try {
+      create.mockRejectedValueOnce(new Error('供应商名称已存在'));
+      renderDialog();
+      fillRequiredFields();
+      fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+      await waitFor(() => expect(alertSpy).toHaveBeenCalledTimes(1));
+      expect(alertSpy.mock.calls[0]![0]).toContain('供应商名称已存在');
+      // 非该字段的错误不出现内联错误行
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
+
+  it('并发上限：修改输入或重新打开对话框都会清除该字段的错误', async () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    const onSaved = vi.fn();
+    try {
+      const { rerender } = render(<ProviderDialog open onClose={vi.fn()} onSaved={onSaved} />);
+      fillRequiredFields();
+      // 第一次制造内联错误（填 65，主进程以校验文案拒绝）
+      create.mockRejectedValueOnce(new Error(MAX_CONCURRENCY_ERROR_TEXT));
+      fireEvent.change(screen.getByLabelText('并发上限'), { target: { value: '65' } });
+      fireEvent.click(screen.getByRole('button', { name: '保存' }));
+      expect(await screen.findByRole('alert')).toBeInTheDocument();
+
+      // 修改输入即清除（裁定 T10-2）
+      fireEvent.change(screen.getByLabelText('并发上限'), { target: { value: '12' } });
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+      // 第二次制造内联错误
+      create.mockRejectedValueOnce(new Error(MAX_CONCURRENCY_ERROR_TEXT));
+      fireEvent.click(screen.getByRole('button', { name: '保存' }));
+      expect(await screen.findByRole('alert')).toBeInTheDocument();
+
+      // 关掉再打开：open 复位清除（裁定 T10-2）。复位后对话框回到第一步（预设选择），
+      // 表单不可见——再进「自定义供应商」表单观察复位后的输入框（导航本身不复位字段值）
+      rerender(<ProviderDialog open={false} onClose={vi.fn()} onSaved={onSaved} />);
+      rerender(<ProviderDialog open onClose={vi.fn()} onSaved={onSaved} />);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      enterCustomPath();
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect((screen.getByLabelText('并发上限') as HTMLInputElement).value).toBe('');
+    } finally {
+      alertSpy.mockRestore();
+    }
   });
 });

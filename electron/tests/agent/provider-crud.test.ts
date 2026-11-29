@@ -8,7 +8,7 @@ import { setKeychainImpl, type KeychainImpl } from '../../src/main/storage/keych
 import {
   listProviders, createProvider, updateProvider, deleteProvider,
   setDefaultProvider, getProvider, markProviderVerified,
-  listProviderModels, upsertProviderModel,
+  listProviderModels, upsertProviderModel, parseMaxConcurrency,
 } from '../../src/main/agent/provider-crud';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-provider-test-${Date.now()}`);
@@ -163,5 +163,74 @@ describe('provider-crud 走查修复（D3/D7/D12）', () => {
     upsertProviderModel(p.id, 'm-late');
     const ids = listProviderModels(p.id).map((m) => m.modelId);
     expect(ids.indexOf('m-early')).toBeLessThan(ids.indexOf('m-late'));
+  });
+});
+
+// ─── 供应商并发上限（migration 088，spec docs/specs/2026-11-28-dispatch-provider-concurrency-design.md）───
+// 校验单点 parseMaxConcurrency + create/update 三态 + 读链透出；
+// 边界 0/64 与非法值 65/-1/小数/字符串/NaN 全覆盖（含 keychain 无孤儿副产物）。
+describe('provider-crud 并发上限（migration 088）', () => {
+  const base = {
+    name: '并发上限供应商',
+    baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4',
+    apiKey: 'sk-xxx',
+    platform: 'openai' as const,
+  };
+
+  it('createProvider 写入 maxConcurrency；缺省为 null', async () => {
+    runMigrations();
+    expect((await createProvider({ ...base, name: '并发5', maxConcurrency: 5 })).maxConcurrency).toBe(5);
+    expect((await createProvider({ ...base, name: '并发缺省' })).maxConcurrency).toBeNull();
+    // 显式 null 同缺省（创建即未设置，落 NULL）
+    expect((await createProvider({ ...base, name: '并发空', maxConcurrency: null })).maxConcurrency).toBeNull();
+  });
+
+  it('updateProvider：数值写入，null 清空，undefined 不改', async () => {
+    runMigrations();
+    const p = await createProvider({ ...base, maxConcurrency: 5 });
+    expect((await updateProvider({ id: p.id, maxConcurrency: 0 })).maxConcurrency).toBe(0);
+    expect((await updateProvider({ id: p.id })).maxConcurrency).toBe(0);
+    expect((await updateProvider({ id: p.id, maxConcurrency: null })).maxConcurrency).toBeNull();
+  });
+
+  it('parseMaxConcurrency：0–64 的整数通过，null 透传清空，其余抛错', () => {
+    expect(parseMaxConcurrency(0)).toBe(0);
+    expect(parseMaxConcurrency(64)).toBe(64);
+    expect(parseMaxConcurrency(3)).toBe(3);
+    expect(parseMaxConcurrency(null)).toBeNull();
+    for (const bad of [65, -1, 2.5, '3', Number.NaN]) {
+      expect(() => parseMaxConcurrency(bad)).toThrow('并发上限必须是 0–64 的整数（0 = 不限制）');
+    }
+  });
+
+  it('listProviders / getProvider 透出 maxConcurrency', async () => {
+    runMigrations();
+    const p = await createProvider({ ...base, maxConcurrency: 7 });
+    expect(getProvider(p.id)?.maxConcurrency).toBe(7);
+    expect(listProviders().find((x) => x.id === p.id)?.maxConcurrency).toBe(7);
+  });
+
+  it('边界往返：createProvider 写 0 / 64 落库读回一致（0 = 不限制语义位）', async () => {
+    runMigrations();
+    const zero = await createProvider({ ...base, name: '边界0', maxConcurrency: 0 });
+    const max = await createProvider({ ...base, name: '边界64', maxConcurrency: 64 });
+    expect(getProvider(zero.id)?.maxConcurrency).toBe(0);
+    expect(getProvider(max.id)?.maxConcurrency).toBe(64);
+  });
+
+  it('非法值在写库源头拒绝：create 不留行不留 keychain，update 不改原值', async () => {
+    runMigrations();
+    const rowsBefore = listProviders().length;
+    const keysBefore = memStore.size;
+    await expect(
+      createProvider({ ...base, name: '坏值户', maxConcurrency: 65 }),
+    ).rejects.toThrow('并发上限必须是 0–64 的整数（0 = 不限制）');
+    expect(listProviders().length).toBe(rowsBefore);
+    expect(memStore.size).toBe(keysBefore); // keychain 无孤儿密钥
+    const p = await createProvider({ ...base, name: '存值户', maxConcurrency: 5 });
+    await expect(
+      updateProvider({ id: p.id, maxConcurrency: 2.5 }),
+    ).rejects.toThrow('并发上限必须是 0–64 的整数（0 = 不限制）');
+    expect(getProvider(p.id)?.maxConcurrency).toBe(5); // 原值未被坏值破坏
   });
 });

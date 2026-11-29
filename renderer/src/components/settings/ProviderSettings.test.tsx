@@ -7,15 +7,16 @@
 // - 删除供应商（confirm 确认）
 // v2.1 P1：默认标记 emoji ⭐ → lucide Star；断言改语义查询（getByTitle('默认供应商')）
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within, act } from '@testing-library/react';
 import { ProviderSettings } from './ProviderSettings';
 import { useProviderStore } from '../../stores/provider.store';
+import { MAX_CONCURRENCY_ERROR_TEXT } from '../../lib/provider-concurrency';
 import type { ModelProvider } from '../../ipc/types';
 
 const PROVIDERS: ModelProvider[] = [
-  { id: 'p1', name: 'P1', baseUrl: 'https://a.example.com/v1', defaultModel: null, isDefault: true, createdAt: '', platform: 'openai', presetKey: null },
-  { id: 'p2', name: 'P2', baseUrl: 'https://b.example.com', defaultModel: null, isDefault: false, createdAt: '', platform: 'anthropic', presetKey: null, lastVerifiedAt: '2026-10-01T00:00:00Z' },
-  { id: 'p3', name: 'P3', baseUrl: 'https://c.example.com', defaultModel: null, isDefault: false, createdAt: '', platform: 'openai', presetKey: null, lastVerifiedAt: null },
+  { id: 'p1', name: 'P1', baseUrl: 'https://a.example.com/v1', defaultModel: null, isDefault: true, createdAt: '', platform: 'openai', presetKey: null, maxConcurrency: null },
+  { id: 'p2', name: 'P2', baseUrl: 'https://b.example.com', defaultModel: null, isDefault: false, createdAt: '', platform: 'anthropic', presetKey: null, lastVerifiedAt: '2026-10-01T00:00:00Z', maxConcurrency: null },
+  { id: 'p3', name: 'P3', baseUrl: 'https://c.example.com', defaultModel: null, isDefault: false, createdAt: '', platform: 'openai', presetKey: null, lastVerifiedAt: null, maxConcurrency: null },
 ];
 const P1_MODELS = [
   // thinking 三字段为 v31 数据形状升级（Task 9）；断言语义不变
@@ -232,5 +233,159 @@ describe('D6 检查连接回写（验收报告 2026-10-31）', () => {
     // last_verified_at 的唯一触发件——provider-ipc 机制自有测试）。成功后的
     // loadProviders 刷新为一行邻接代码，真机验收覆盖（隔离渲染的 store 替换
     // 与瞬态重挂载使该断言不稳定，不值得为它堆 mock 债）
+  });
+});
+
+// 并发上限（migration 088，派发按供应商并发上限 spec §5.2 / 清单 B 组）：
+// 配置卡底部独立一行，失焦 / 回车保存（不属于表单，点「保存」不会提交它）；
+// 值没变不提交；被拒后输入框回到库里的值并内联显示错误。
+// D6 describe 的 beforeEach 会把 store 的 loadProviders 换成 spy（setState 是合并），
+// 本 describe 在它之后执行——不能用 getState() 取「真动作」（取到的是 spy），
+// 必须在模块装载时（任何 beforeEach 之前）先存一份原件。
+const REAL_STORE_ACTIONS = {
+  loadProviders: useProviderStore.getState().loadProviders,
+  createProvider: useProviderStore.getState().createProvider,
+  updateProvider: useProviderStore.getState().updateProvider,
+  deleteProvider: useProviderStore.getState().deleteProvider,
+  setDefault: useProviderStore.getState().setDefault,
+  clear: useProviderStore.getState().clear,
+};
+
+describe('ProviderSettings 并发上限', () => {
+  beforeEach(() => {
+    list.mockReset().mockResolvedValue(PROVIDERS);
+    update.mockReset().mockResolvedValue(PROVIDERS[0]);
+    del.mockReset().mockResolvedValue({ ok: true });
+    setDefault.mockReset().mockResolvedValue({ ok: true });
+    listModels.mockReset().mockImplementation(async (id: string) => (id === 'p1' ? P1_MODELS : []));
+    useProviderStore.setState({
+      providers: [], loading: false,
+      ...REAL_STORE_ACTIONS,
+    });
+  });
+
+  /** 夹具：等配置卡挂载（自动选中默认供应商 p1），返回并发上限输入框 */
+  async function mountAndGetInput(): Promise<HTMLInputElement> {
+    render(<ProviderSettings />);
+    await waitFor(() => expect((screen.getByLabelText('名称') as HTMLInputElement).value).toBe('P1'));
+    return screen.getByLabelText('并发上限') as HTMLInputElement;
+  }
+
+  /** 夹具：把库里默认供应商的原值改成 maxConcurrency: 8（「回到原值」区分回原值与被清空的前提） */
+  function givenStoredMaxConcurrency(value: number): void {
+    list.mockResolvedValue([{ ...PROVIDERS[0], maxConcurrency: value }, ...PROVIDERS.slice(1)]);
+  }
+
+  it('已有供应商：修改并发上限并失焦后发出 provider:update，带 maxConcurrency: 5', async () => {
+    const input = await mountAndGetInput();
+    fireEvent.change(input, { target: { value: '5' } });
+    fireEvent.blur(input);
+
+    // 精确匹配：只送 id + maxConcurrency，不带名称 / Base URL / 平台（表单草稿）
+    await waitFor(() => expect(update).toHaveBeenCalledWith({ id: 'p1', maxConcurrency: 5 }));
+    expect(update).toHaveBeenCalledTimes(1);
+  });
+
+  it('已有供应商：非法输入被拒后输入框回到原值并内联显示错误', async () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    givenStoredMaxConcurrency(8);
+    try {
+      update.mockRejectedValueOnce(new Error(MAX_CONCURRENCY_ERROR_TEXT));
+      const input = await mountAndGetInput();
+      fireEvent.change(input, { target: { value: '65' } });
+      fireEvent.blur(input);
+
+      const alertEl = await screen.findByRole('alert');
+      expect(alertEl.textContent).toBe(MAX_CONCURRENCY_ERROR_TEXT);
+      // 没存上：输入框回到库里的值（8），不显示没存的 65
+      expect((screen.getByLabelText('并发上限') as HTMLInputElement).value).toBe('8');
+      // 该字段的错误走内联，不走 alert
+      expect(alertSpy).not.toHaveBeenCalled();
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
+
+  it('已有供应商：其他保存失败走 alert，输入框回到原值，不显示内联错误', async () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    givenStoredMaxConcurrency(8);
+    try {
+      // 非该字段校验的其他失败（例：供应商已被删）——维持现有 alert 行为
+      update.mockRejectedValueOnce(new Error('供应商不存在: p1'));
+      const input = await mountAndGetInput();
+      fireEvent.change(input, { target: { value: '6' } });
+      fireEvent.blur(input);
+
+      await waitFor(() => expect(alertSpy).toHaveBeenCalledTimes(1));
+      expect(alertSpy.mock.calls[0]![0]).toContain('供应商不存在: p1');
+      // 非该字段的错误不出现内联错误行
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      // 没存上：输入框回到库里的值（8），不显示没存的 6
+      expect((screen.getByLabelText('并发上限') as HTMLInputElement).value).toBe('8');
+    } finally {
+      alertSpy.mockRestore();
+    }
+  });
+
+  it('maxConcurrency 为 null 时输入框显示占位「3（默认）」', async () => {
+    const input = await mountAndGetInput();
+    expect(input.value).toBe('');
+    expect(input.placeholder).toBe('3（默认）');
+  });
+
+  it('输入框是文本框：type 为 text、inputMode 为 numeric，没有 min / max / step', async () => {
+    const input = await mountAndGetInput();
+    expect(input.type).toBe('text');
+    expect(input.getAttribute('inputmode')).toBe('numeric');
+    expect(input.getAttribute('min')).toBeNull();
+    expect(input.getAttribute('max')).toBeNull();
+    expect(input.getAttribute('step')).toBeNull();
+    // 清单 G6：宽度来自传给 Input 的 w-24，其余来自原子件；不加 shrink-0
+    expect(input.className).toContain('w-24');
+    expect(input.className).not.toContain('shrink-0');
+  });
+
+  it('已有供应商：回车先失焦，等价于失焦保存', async () => {
+    givenStoredMaxConcurrency(8);
+    const input = await mountAndGetInput();
+    input.focus();
+    fireEvent.change(input, { target: { value: '6' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+
+    await waitFor(() => expect(update).toHaveBeenCalledWith({ id: 'p1', maxConcurrency: 6 }));
+    expect(update).toHaveBeenCalledTimes(1);
+  });
+
+  it('已有供应商：值没变时失焦不提交', async () => {
+    givenStoredMaxConcurrency(8);
+    const input = await mountAndGetInput();
+    // 不改值直接失焦
+    fireEvent.blur(input);
+    // 改成「 8 」——转换后仍是 8，等于没变
+    fireEvent.change(input, { target: { value: ' 8 ' } });
+    fireEvent.blur(input);
+    // 冲刷微任务，确认没有发出任何 update
+    await act(async () => { await Promise.resolve(); });
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it('已有供应商：清空后失焦送 maxConcurrency: null', async () => {
+    givenStoredMaxConcurrency(8);
+    const input = await mountAndGetInput();
+    fireEvent.change(input, { target: { value: '' } });
+    fireEvent.blur(input);
+
+    await waitFor(() => expect(update).toHaveBeenCalledWith({ id: 'p1', maxConcurrency: null }));
+    expect(update).toHaveBeenCalledTimes(1);
+  });
+
+  it('并发上限输入框不在表单里，点表单的「保存」不带它', async () => {
+    const input = await mountAndGetInput();
+    // 不属于 form：点「保存」不会提交它
+    expect(input.closest('form')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => expect(update).toHaveBeenCalledTimes(1));
+    expect('maxConcurrency' in update.mock.calls[0]![0]).toBe(false);
   });
 });

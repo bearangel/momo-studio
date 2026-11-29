@@ -10,11 +10,12 @@
 // D8（2026-10-31）：行内「第 N 轮」后渲染「活动 Ns 前」停滞指示（LastActivity，
 // streamSessionId→messageId 反查 stream.store.lastEventAt；等待授权行不叠加）。
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Loader2, Square, Zap, ShieldQuestion } from 'lucide-react';
+import { Loader2, Square, Zap, ShieldQuestion, Clock } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import { useWriteGrantStore } from '../../stores/write-grant.store';
 import { useSessionStore } from '../../stores/session.store';
 import { useStreamStore } from '../../stores/stream.store';
+import { formatQueuePosition } from '../../lib/task-status';
 import { LastActivity } from './LastActivity';
 import type { InFlightChainView, WriteBlockedEvent } from '../../ipc/types';
 
@@ -114,18 +115,32 @@ export function InFlightPanel({ sessionId }: { sessionId: string }) {
           <p className="mb-1.5 text-xs font-medium text-primary">在途子任务（{chains.length}）</p>
           {chains.length === 0 && <p className="py-2 text-center text-xs text-tertiary">当前没有运行中的子任务</p>}
           {chains.map((c) => {
+            // 并发上限 spec §5.9：排队链优先于等待授权分支（排队链没有流，不可能在等授权）。
+            // 位次只认数字——防御性判定：在途视图没有位次时不带 queuePosition 键（补位启动
+            // 已出队、冷启动拉起子 agent 的那几秒；与 lane-status 同口径，DPC-R18），
+            // `typeof === 'number'` 对「键不存在」与「键在、值不是数字」一律回落，不用 `in`
+            const queued = c.queued === true;
             const waiting = c.subStreamSessionId != null ? waitingByStream.get(c.subStreamSessionId) : undefined;
             const ev = waiting?.event;
             const lastEventAt = lastEventAtByTaskId.get(c.taskId);
             return (
               <div key={c.taskId} className="flex items-center gap-1.5 rounded px-1 py-1 text-xs hover:bg-surface-active">
-                {ev !== undefined ? (
+                {queued ? (
+                  // D2：排队行时钟不转圈（取中性 tertiary，与链卡徽标同语义）
+                  <Clock size={11} strokeWidth={1.75} aria-hidden className="shrink-0 text-tertiary" />
+                ) : ev !== undefined ? (
                   <ShieldQuestion size={11} strokeWidth={1.75} aria-hidden className="shrink-0 text-status-warning" />
                 ) : (
                   <Loader2 size={11} strokeWidth={1.75} aria-hidden className="animate-spin text-accent-500" />
                 )}
                 <span className="text-secondary">{c.subAgentName ?? c.taskId.slice(0, 8)}</span>
-                {ev !== undefined ? (
+                {queued ? (
+                  // D3/D4：位次文案顶替「第 N 轮」与最后活动——排队链没有流，本无最后活动时间；
+                  // 位次未知（冷启动窗口，载荷不带该键）→ 回落只显示「排队」
+                  <span className="text-tertiary">
+                    {typeof c.queuePosition === 'number' ? formatQueuePosition(c.queuePosition) : '排队'}
+                  </span>
+                ) : ev !== undefined ? (
                   <span className="text-status-warning">等待授权</span>
                 ) : (
                   <>
@@ -135,7 +150,7 @@ export function InFlightPanel({ sessionId }: { sessionId: string }) {
                   </>
                 )}
                 <span className="ml-auto text-tertiary">{Math.round((Date.now() - c.startedAt) / 60000)}m</span>
-                {ev !== undefined ? (
+                {!queued && ev !== undefined ? (
                   <>
                     <button
                       type="button"

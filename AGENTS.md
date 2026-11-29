@@ -17,6 +17,7 @@ v2.0.0 已发布（commit ac51236 起合并）。五期重构收官：
 - P3 半成品处置 + IPC 收敛：provider platform 运行时接线、#T 任务 id 端到端、资源注册统一 `resource:*`
 - P5 升级体验：旧库只读导出 Markdown/JSON，备份重命名 `.legacy-v1.bak`，首启一次性提示
 - **2.1 研发期（alpha.77，2026-11-28 合入 main）**：自主主 agent 重构——派发不等待 · 攒齐再叫 · 连续回复框，取代 11-24 的单回合应答模型（设计 `docs/specs/2026-11-26-autonomous-leader-continuous-reply-design.md`）；同期封堵了「测试夹具写进用户真实库」的隔离漏洞（`docs/dev/testing.md`）。
+- **alpha.78（派发按供应商并发上限，2026-11-29 实施）**：每个模型供应商一个并发上限，超限的派发排队、「派发不等待」不变；配额续跑按同一上限让位、模型请求重试退避带随机抖动（设计 `docs/specs/2026-11-28-dispatch-provider-concurrency-design.md`，实施期修订见其附录 D；要点见下文「架构关键点」）。
 
 ## 架构关键点
 
@@ -26,7 +27,8 @@ v2.0.0 设计取舍一句话：「单进程 Electron + 内置 SessionService + �
 - **task-driven runtime**：AgentRunner + WarmPool（K=1 预热——池只对冲新链首次派发的冷启动；任务期常驻，常驻上限 4、空闲 10 分钟回收，调度线性化 spec §4.2）+ MessageEventBuffer（50ms/30 条批落盘）；废弃 v1 双轨 runtime-manager
 - **v25 agent 域（去编排）**：`workspace_agent_members` 成员制（无 role/parent，同 ws 同 def 唯一）取代 `agent_assignments`；agent 定义全局化（`workspace_id` 列已 DROP）；多 agent 协作走「团队」（`teams`/`team_members`，leader+成员），dispatch 注入按会话快照判定（成员>1 且 is_leader，`buildDispatchSnapshot` 在 spawn 时定型）；会话双类型（快速/协作），`workspaces.default_agent_instance_id` 支撑快速会话；依据 `docs/specs/2026-08-31-agent-team-session-redesign.md`
 - **dispatch + stream 事件链**：RouterService 切输入源（Matrix event → SessionService 进程内事件）；dispatch 走内部事件桥；子 agent 的结果**不再经 task_reply 直推**（该通道已退役、生产零调用点，`handleTaskReply` 只剩测试与 IPC 兼容路径），改由主进程的投递队列送达（见下条）
-- **自主主 agent（2026-11-26 设计，2026-11-28 合入）**：取舍一句话「派发不等待 · 攒齐再叫 · 连续回复框」，依据 `docs/specs/2026-11-26-autonomous-leader-continuous-reply-design.md`（实施期修订见其附录 C，AL-R5–AL-R42）。要点：`dispatch` / `dispatch_followup` 立即返回任务号（工具结果带 `subStatus: 'dispatched'`）；链落定即落**回执行**（`sender='system'`、不带 `streamSessionId`、带结构化标记 `{kind:'receipt', taskId, round, status}`；回执身份 = taskId + 轮次 + 状态）；回执经每会话投递队列 `receipt-delivery.ts` 送达——主 agent 忙则注入当前回合、闲则攒齐叫起一次，失败 / 需裁决 / 追问轮例外立即；三类回合入口（用户消息 / 人工答复 / 叫起）共用同步占道 `session-lane.ts`（按「会话 + agent」计）；周期闭合挂在主 agent 的空闲边沿并带一次收尾提醒，未决事项以交接行转给用户；界面把同一 agent 的连续输出与回执行套进回复组外框（`AgentReplyGroup`）。写路径红线不变：任务 / run / 人工请求只经 `lifecycle-runs.ts`。
+- **自主主 agent（2026-11-26 设计，2026-11-28 合入）**：取舍一句话「派发不等待 · 攒齐再叫 · 连续回复框」，依据 `docs/specs/2026-11-26-autonomous-leader-continuous-reply-design.md`（实施期修订见其附录 C，AL-R5–AL-R43）。要点：`dispatch` / `dispatch_followup` 立即返回任务号（工具结果带 `subStatus: 'dispatched'`）；链落定即落**回执行**（`sender='system'`、不带 `streamSessionId`、带结构化标记 `{kind:'receipt', taskId, round, status}`；回执身份 = taskId + 轮次 + 状态）；回执经每会话投递队列 `receipt-delivery.ts` 送达——主 agent 忙则注入当前回合、闲则攒齐叫起一次，失败 / 需裁决 / 追问轮例外立即；三类回合入口（用户消息 / 人工答复 / 叫起）共用同步占道 `session-lane.ts`（按「会话 + agent」计）；周期闭合挂在主 agent 的空闲边沿并带一次收尾提醒，未决事项以交接行转给用户；界面把同一 agent 的连续输出与回执行套进回复组外框（`AgentReplyGroup`）。写路径红线不变：任务 / run / 人工请求只经 `lifecycle-runs.ts`。
+- **派发按供应商并发上限（2026-11-28 设计，11-29 实施）**：取舍一句话「超出上限的派发排队，派发不等待不变」，依据 `docs/specs/2026-11-28-dispatch-provider-concurrency-design.md`（实施期修订见其附录 D，DPC-R1–DPC-R18）。要点：每个模型供应商一个并发上限（留空 = 3、0 = 不限制）；`dispatch-concurrency-gate.ts` 是派发的准入闸门——`routeDispatch` 调 `admitOrEnqueue`，超上限的子任务排队（账本行 `assigned` + `routing_json` 带 `dispatchQueue` 标记、链表 `queued`、泳道相位 `queued`），名额在链落定时归还并补位；有效在跑数取闸门在跑与数据库口径的并集（闸门放行的链只数一次）；配额续跑在 executor 的 `launch` 里按同一上限让位；模型请求重试退避带随机抖动；队长（主 agent）自己的请求、普通会话与任务看板的任务不计入上限。写路径红线不变（排队行的**状态写入**只经 `lifecycle-runs.ts`，排队标记是非 status 写）。
 - **P2P/LSP 已移除（2026-10-20）**：P2P 联网子系统（Ed25519/mDNS/TCP/资源分享/任务镜像）与 LSP 子系统整体删除（spec `docs/specs/2026-10-20-remove-p2p-lsp-design.md`）；后续联网走 momo-hub（**已立项**：独立仓 `momo-hub` v0.7.4+，协议 1.12.0——跨节点任务委派/人工介入/两段式验收/steer 指令通道；studio 经 `electron/package.json` pin `github:bearangel/momo-hub#vX.Y.Z`）、LSP 需求以插件形式回归
 - **任务生命周期 v2（2026-11-13 起，三期已交付）**：spec `docs/specs/2026-11-13-task-human-loop-lifecycle-design.md`——`task_runs`（单活动 run 部分唯一索引）与 `human_requests`（tool_gate/question/manual_action/acceptance 四类，超时五策略 sweeper）两表 + 任务状态机十一态（`waiting_human`/`submitted` 新态，`in_progress→completed` 已删——**两段式验收**：agent 只能 submit，accept/reject 归发起方，打回带理由生成 rework run）；跨节点协议 1.11/1.12（版本门四象限降级）；`lifecycle-runs.ts` 是任务/run/human_requests 的**唯一写者**（十处逃生门收敛 + write-path-consolidation 回归锁）；写路径改动须走该服务，禁止直写 `updateTask({status})`（delegation-sync/桥的 hub 权威镜像豁免在案）
 - **marketplace + skill**：资源库 source（builtin / marketplace / custom / smithery）；内置 agent YAML 落 `electron/resources/agents/*.yaml`（现仅 `general-assistant`；加载与幂等入库 `electron/src/main/agent/builtin.ts`，预设启用 `preset.ts`）；marketplace 目录 `resources/marketplace/catalog.json`
@@ -128,7 +130,7 @@ docs/       — 设计文档(specs) + 实施计划(plans) + 开发指南(dev)
 | vitest 崩溃运行孤儿化 worker | 主机变慢；`ps` 里一堆 `node (vitest N)` 进程 PPID=1 挂后台，持续占内存/CPU | vitest 进程被信号杀死（SIGSEGV/SIGKILL，如上方「ABI 反复横跳」一行）时 tinypool worker 子进程被 launchd 收养成孤儿。**每次 vitest 非正常退出（exit 139/137、Segmentation fault）后必须检查并清理**：`ps -axo pid,ppid,command | grep vitest | grep -v grep`，对 PPID=1 者逐个 `kill <pid>`。预防：electron 的两个测试 project 自 2026-10-28 起**都是 `pool: 'forks'`**（`electron/vitest.config.ts` 头注释有完整脉络），全量与单目录都不需要再加 `--pool=forks` |
 | 沿用旧的池经验（`--pool=forks`、`poolMatchGlobs`、threads 池） | 配置与经验对不上：过去 agent 目录用 threads 池、DB 重度目录要显式加 `--pool=forks` | **已过时**（2026-10-28 起）：`electron/vitest.config.ts` 内联两个 project（`agent-threads`〔历史名〕与 `main-forks`），都是 `pool: 'forks'`；根目录没有 vitest 配置，全量是 `pnpm -r test`（两个 workspace 同时跑）。测试怎么跑、为什么不会写进用户真实库，见 `docs/dev/testing.md` |
 | 测试夹具写进用户真实库 | 跑完测试后 `~/.momo-studio/state.db`（或 `-wal`）的修改时间变了；App 里多出测试数据（2026-11-27 实录：多出一个夹具 workspace） | 既有漏洞已封堵（`electron/tests/setup/user-data-isolation.ts` + `paths.ts` 的 `__setDefaultUserDataDirForTest`）；新写测试的用户数据目录一律经 `paths.ts` 的解析函数取，**不要自己拼 `~/.momo-studio`**；跑重测试前后各核对一次 `state.db-wal` 的修改时间。机制见 `docs/dev/testing.md` |
-| 测试命令多带了位置参数 | vitest 把多余的位置参数当成文件名过滤器——以为是全量，实为子集 | 全量命令后面什么都不加（`node scripts/test.mjs` / `vitest run`）；跑完核对汇总行的文件数与用例数（2026-11-28 合入自主主 agent 时：electron 673 文件 / 6919 用例，renderer 276 文件 / 3970 用例） |
+| 测试命令多带了位置参数 | vitest 把多余的位置参数当成文件名过滤器——以为是全量，实为子集 | 全量命令后面什么都不加（`node scripts/test.mjs` / `vitest run`）；跑完核对汇总行的文件数与用例数（2026-11-28 合入自主主 agent 时：electron 673 文件 / 6919 用例，renderer 276 文件 / 3970 用例；2026-11-29 派发按供应商并发上限分支收尾时：electron 678 文件 / 7077 用例，renderer 277 文件 / 3998 用例） |
 
 ## 研发红线（2.0.0 主机验收 8 个 P0 教训沉淀）
 
@@ -141,9 +143,10 @@ docs/       — 设计文档(specs) + 实施计划(plans) + 开发指南(dev)
 
 ## 关键文档
 
-- `docs/specs/2026-11-26-autonomous-leader-continuous-reply-design.md` — **自主主 agent 现行设计**（派发不等待 / 回执行与投递队列 / 周期闭合挂空闲边沿 / 回复组外框；附录 C 为实施期修订 AL-R5–AL-R42），agent 运行时与投递以此为准
+- `docs/specs/2026-11-26-autonomous-leader-continuous-reply-design.md` — **自主主 agent 现行设计**（派发不等待 / 回执行与投递队列 / 周期闭合挂空闲边沿 / 回复组外框；附录 C 为实施期修订 AL-R5–AL-R43），agent 运行时与投递以此为准
 - `docs/specs/2026-11-22-conversation-cycle-model-design.md` — 对话周期模型（锚点 / 硬超时 / 闭合 / 汇总卡），自主主 agent 的周期地基
 - `docs/specs/2026-11-24-single-turn-response-design.md` — 单回合应答模型（子 agent = 阻塞工具调用），**已被 11-26 设计取代**；仅作历史参考
+- `docs/specs/2026-11-28-dispatch-provider-concurrency-design.md` — 派发按供应商并发上限现行设计（派发准入闸门 / 配额续跑让位 / 重试抖动；附录 D 为实施期修订），agent 派发路径与设置界面实现以此为准
 - `docs/specs/2026-11-13-task-human-loop-lifecycle-design.md` — 任务生命周期 v2 现行设计（状态机十一态/两段式验收/跨节点协议 1.11-1.12），任务/run/人工请求域实现以此为准
 - `docs/specs/2026-08-31-agent-team-session-redesign.md` — v25 agent/会话域现行设计（去编排 + 团队 + 双会话），agent 域实现以此为准
 - `docs/specs/2026-08-23-v2.0.0-platform-refactor-design.md` — v2.0.0 现行架构设计（18 节），所有 2.x 实现的依据

@@ -35,6 +35,7 @@ import {
   hasPluginHooks,
 } from '../plugin/assembly';
 import { getProvider, type ModelProvider } from './provider-crud';
+import { resolveAgentModelRef } from './agent-model-ref';
 import { getSecret } from '../storage/keychain';
 import { getDb } from '../storage/db';
 import { logger } from '../logger';
@@ -343,6 +344,17 @@ export function resolveVisionCapability(providerId: string, modelId: string): bo
   const provider = getProvider(providerId);
   if (!provider?.presetKey) return false;
   return getPresetModel(provider.presetKey, modelId)?.vision === true;
+}
+
+/**
+ * 解析派发目标实例的供应商 id（并发上限 spec 2026-11-28 §5.3）。
+ * 委托叶子模块 agent-model-ref 的 resolveAgentModelRef（与闸门 isBlockedForResume
+ * 同一份数据源，评审裁定收敛单点——原三处逐字拷贝已漂移）；成员行缺失 / 定义未配
+ * 供应商 → null（闸门按「无法解析 → 不限、不计数」处理）。查询异常直接向上抛，
+ * 由派发路径决定降级。
+ */
+export function resolveDispatchProviderId(instanceId: string): string | null {
+  return resolveAgentModelRef(instanceId)?.providerId ?? null;
 }
 
 /**

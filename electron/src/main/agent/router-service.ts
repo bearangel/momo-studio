@@ -29,12 +29,17 @@ import {
   HEARTBEAT_INTERVAL_MS,
   type DispatchChainHandle,
 } from './dispatch-registry';
+// 供应商并发闸门（派发按供应商并发上限 spec 2026-11-28 §5.4）：准入 / 排队 / 补位 / 名额归还
+import { dispatchGate } from './dispatch-concurrency-gate';
 import {
   ledgerInsertDispatch,
+  ledgerEnqueueDispatch,
+  ledgerStartDispatch,
   ledgerSettleDispatch,
   ledgerCancelDispatch,
   ledgerFailDispatch,
   countJournalChangesForTask,
+  type DispatchLedgerInput,
 } from './dispatch-task-ledger';
 import { countToolCallsForTask } from '../audit/query';
 import { insertMessage, hasReceiptRow } from '../storage/messages/repo';
@@ -91,7 +96,8 @@ import {
 } from './receipt-delivery';
 import { getSession } from '../storage/sessions/repo';
 import { expandMessageContext } from '../im/context-expander';
-import { resolveVisionCapability } from './spawn-helpers';
+import { getProvider } from './provider-crud';
+import { resolveDispatchProviderId, resolveVisionCapability } from './spawn-helpers';
 import { collectRecentSessionImages } from './turn-reconstructor';
 import type { ExpandedContext } from './runtime-config';
 import type { MessageContext, LanePhase } from '../../../../renderer/src/ipc/types';
@@ -166,6 +172,55 @@ export function notifyAgentStopped(instanceId: string, trigger: AgentStopTrigger
 
 /** 任务级用户动作（取消/暂停）——settleChainForTaskUserAction 的入参语义 */
 export type TaskUserAction = 'cancelled' | 'paused';
+
+/**
+ * 启动那一刻的链身份（整分支评审修复波的补充修复）——补位启动的第二次复核与启动失败
+ * 收口据此识别「这条链已不是当初要启动的那一轮」。轮次与句柄对象两个条件互补，缺一
+ * 都有洞：
+ *   - 原地复用（followup 复用链）：同一个对象，轮次 +1——只比对象拦不住；
+ *   - 句柄被注册表的已落定容量上限（CHAIN_SETTLED_CAP）驱逐后同一 taskId 再注册：
+ *     新建对象，轮次从 1 重新起算、可能与当初相等——只比轮次拦不住。
+ * 原地复用 = 同对象、轮次变；驱逐重建 = 异对象、轮次可能相同。
+ */
+interface DispatchRoundIdentity {
+  /** 启动那一刻句柄上的轮次（句柄不在册时为 undefined） */
+  round: number | undefined;
+  /** 启动那一刻的句柄对象本身（不在册时为 undefined） */
+  handle: DispatchChainHandle | undefined;
+}
+
+/**
+ * 此刻的链身份。调用点都紧跟在「链在途」的复核之后、与 await 之间没有让出点，句柄必然
+ * 在册；万一不在（防御），取到的身份与任何在册句柄都不相等——比对一律判「已换轮」，
+ * 是保守方向（旧续体放弃、不碰此刻占着这个 taskId 的那一轮）。
+ */
+function dispatchRoundIdentityOf(taskId: string): DispatchRoundIdentity {
+  const handle = dispatchRegistry.get(taskId);
+  return { round: handle?.round, handle };
+}
+
+/** 链此刻是否仍是启动时记下的那一轮：同一个句柄对象，且轮次相等（见 DispatchRoundIdentity） */
+function isSameDispatchRound(taskId: string, launch: DispatchRoundIdentity): boolean {
+  const chain = dispatchRegistry.get(taskId);
+  return chain !== undefined && chain === launch.handle && chain.round === launch.round;
+}
+
+/**
+ * cancelChain 注入链句柄的回执正文（逐字常量）：派发路由窗口内的账本补投影靠它把
+ * cancelChain（→ 行 cancelled）与 settleChainsOnAgentStop 的用户停止（同为
+ * userStopKind='runtime-stopped'，→ 行 failed）区分开——两者只能靠正文分辨。
+ */
+const CHAIN_USER_STOP_RECEIPT_BODY = '【系统回执】该子 agent 已被用户停止。';
+
+/**
+ * 从未开始执行的链因子 agent 运行时停止 / 重启而落定时，账本行的失败原因（可续派）。
+ * settleChainsOnAgentStop（排队链的正常路径）与派发路由窗口内的账本补投影共用——两处
+ * 必须同文案，单点定义。
+ */
+const AGENT_RUNTIME_STOPPED_FAILURE_REASON = {
+  system: '子 agent 运行时已被系统重启，任务未开始执行（可续派）',
+  user: '子 agent 运行时已停止，任务未开始执行（可续派）',
+} as const;
 
 /** 模块级任务级用户动作处理器（ensureRouterService 注入 / destroyRouterService 置空） */
 let taskUserActionHandler: ((taskId: string, action: TaskUserAction) => void) | null = null;
@@ -1459,19 +1514,24 @@ export class RouterService {
     // register 必在册，快照与 open 分支共用同一交集聚合函数（见下方分支内）。
     this.maintainCycleAnchor(roomId, taskId, dispatchFrom);
 
-    // D4 账本投影（spec 2026-10-31-ledger-storage-package §3.2）：registry → tasks
-    // 单向簿记（followup 复用 = updateTask 权威复位；失败只 warn 不断链）；
-    // title = dispatch 短标题（P3 §6.2，缺省账本层截断 body）
-    ledgerInsertDispatch({
-      taskId,
-      body: typeof content.body === 'string' ? content.body : '',
-      ...(typeof content.title === 'string' ? { title: content.title } : {}),
-      pmAssignmentId: dispatchFrom,
-      subAssignmentId: assignmentId,
-      sessionId: roomId,
-    });
-    // lane-status：链诞生首轮推送（active + 计数起点）——泳道随首条链消息就位
-    this.maybePushLaneStatus(taskId);
+    // 供应商并发闸门（派发按供应商并发上限 spec 2026-11-28 §5.4）：解析目标
+    // agent 的供应商 → 组装 TaskConfig（代码不变，只是挪到闸门判定之前——这一步
+    // 只读；排队的那一轮用的必须是派发那一刻组装好的这一份，图片窗口 / 历史前缀
+    // 都不重算，控制方裁定）→ admitOrEnqueue 分流。
+    let providerId: string | null;
+    try {
+      providerId = resolveDispatchProviderId(assignmentId);
+    } catch (err) {
+      // fail-safe 与闸门 capFor 同向（spec §5.3：解析不了 → 不限、不计数）：
+      // 此时链已 register、锚点已维护，解析抛错炸掉派发的话链永远等不到
+      // executeTask，只能等三分钟心跳判死——warn 留痕后按「无法解析」放行
+      logger.warn('dispatch 供应商解析失败，按「无法解析」放行（不限、不计数）', {
+        taskId,
+        assignmentId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      providerId = null;
+    }
 
     const body = this.extractBody(content);
     // P0-7：优先用 PM 预生成的 sub_stream_session_id（与 renderer chip 的查找键
@@ -1506,6 +1566,31 @@ export class RouterService {
         error: err instanceof Error ? err.message : String(err),
       });
     }
+    // 复核（整分支评审 Important 1，DPC-R16）：上面 collectRecentSessionImages 的 await 窗口内，
+    // 链可能已被 stopAll / endCycle / cancelChain / 判死落定。不复核则：已取消的链被准入
+    //（排队形态留下 assigned + dispatchQueue 标记的僵尸行、队长被告知「已排队」；直启
+    // 形态给已取消的行建 run 并启动——会话已被用户停掉，子任务却跑起来）。不成立直接
+    // 返回：不准入、不提示队长；这里不调 dispatchGate.release（什么都还没进闸门）、不再
+    // 推 lane-status（取消路径已推过终态）。账本行按链的终态补投影（补充修复，见
+    // projectChainSettledDuringRoute）——窗口内出口自己的投影跑在行还不存在的时候。
+    const enqueueInput: DispatchLedgerInput & { queueProviderId: string | null } = {
+      taskId,
+      body: typeof content.body === 'string' ? content.body : '',
+      ...(typeof content.title === 'string' ? { title: content.title } : {}),
+      pmAssignmentId: dispatchFrom,
+      subAssignmentId: assignmentId,
+      sessionId: roomId,
+      queueProviderId: providerId,
+    };
+    const chainAfterWindow = dispatchRegistry.get(taskId);
+    if (chainAfterWindow?.status !== 'in_flight') {
+      this.projectChainSettledDuringRoute(taskId, chainAfterWindow, enqueueInput);
+      logger.info('派发路由期间链已落定，放弃（不准入、不提示队长）', {
+        taskId,
+        chainStatus: chainAfterWindow?.status ?? null,
+      });
+      return;
+    }
     const task: TaskConfig = {
       taskId,
       executionSessionId: event.getRoomId() ?? '',
@@ -1523,7 +1608,353 @@ export class RouterService {
       ...(historyPrefix !== undefined ? { historyPrefix } : {}),
       ...(imageContext !== undefined ? { context: imageContext } : {}),
     };
-    await runner.executeTask(task);
+    // 闸门准入（spec §5.3/§5.4）：未排队时闸门不调 start、由本方法继续现有启动
+    // 流程；排队时条目已进该供应商队列，补位由闸门经 startDispatchRound 启动。
+    const decision = dispatchGate.admitOrEnqueue({
+      taskId,
+      providerId,
+      start: () => this.startDispatchRound({ taskId, assignmentId, task, sessionId: roomId }),
+    });
+    if (decision.queued) {
+      // 排队分支（spec §5.4）：账本行以 assigned 落库（带 dispatchQueue 标记、
+      // 不建 run）→ 链句柄置 queued → lane-status（assigned → 相位 queued）→
+      // 告知队长 → 不调 executeTask，启动交给补位。
+      ledgerEnqueueDispatch(enqueueInput);
+      dispatchRegistry.markQueued(taskId);
+      this.maybePushLaneStatus(taskId);
+      this.notifyPmQueued(content, taskId, dispatchFrom, providerId, decision);
+      return;
+    }
+    // 未排队分支：三步相对顺序与现状一致（D4 账本投影 → lane-status → 派发）。
+    // D4 账本投影（spec 2026-10-31-ledger-storage-package §3.2）：registry → tasks
+    // 单向簿记（followup 复用 = updateTask 权威复位；失败只 warn 不断链）；
+    // title = dispatch 短标题（P3 §6.2，缺省账本层截断 body）
+    ledgerInsertDispatch({
+      taskId,
+      body: typeof content.body === 'string' ? content.body : '',
+      ...(typeof content.title === 'string' ? { title: content.title } : {}),
+      pmAssignmentId: dispatchFrom,
+      subAssignmentId: assignmentId,
+      sessionId: roomId,
+    });
+    // lane-status：链诞生首轮推送（active + 计数起点）——泳道随首条链消息就位
+    this.maybePushLaneStatus(taskId);
+    // executeTask 抛错 = 运行时没收到任务（抛错主站点在 warmPool.acquire，早于 child.send）
+    // ——整分支评审 Important 3（DPC-R15，对既有失败语义的有意变更）：照「runner 不可用」
+    // 路径立即以 failed 落定链、投影账本、投递回执，再原样上抛（routeEvent 的边界照旧记
+    // 「RouterService 路由失败」，留痕不变）。落定触发的出口监听归还名额——acquired 为
+    // false 时链不在闸门在跑集合里（无供应商 / 不限），或正是该还的（已在跑的 followup
+    // 续轮）；不手写 dispatchGate.release（落定是唯一归还点）。此前链留在 in_flight、账本行
+    //（in_progress + running run）仍被数进在跑数，容量要等三分钟心跳判死才腾出来。
+    // 启动那一刻的链身份在 await 之前记下（修复波的补充修复，DPC-R15 的补充）：executeTask 可能挂住
+    // 整个队长回合（冷启动慢或挂住），期间「取消 → followup 同一 taskId」之后迟到的
+    // reject 属于旧轮次——不得落定此刻占着 taskId 的新一轮，也不上抛（上抛会被
+    // routeEvent 的边界记成对新一轮的「路由失败」误报）
+    const launch = dispatchRoundIdentityOf(taskId);
+    try {
+      await runner.executeTask(task);
+    } catch (err) {
+      if (!this.failDispatchRoundOnStartError(taskId, err instanceof Error ? err.message : String(err), launch)) {
+        return; // 迟到的旧轮次失败：已忽略（info 留痕）
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * 派发路由窗口内落定的链——账本行按链的终态补投影（整分支评审 Important 1 的补充
+   * 修复，DPC-R16 修订）。窗口 = register 之后到准入判定之前，唯一的让出点是
+   * collectRecentSessionImages 的 await；窗口内能把这条链落定的出口有（已逐一读码）：
+   *   - cancelChain：done + userStopped + userStopKind='runtime-stopped' + 正文是
+   *     CHAIN_USER_STOP_RECEIPT_BODY → 行 cancelled
+   *   - stopAll（cancelBySession）/ endCycle（周期硬超时）/ abort_dispatch：
+   *     status='cancelled' → 行 cancelled
+   *   - settleChainsOnAgentStop（子 agent 运行时被停止 / 重启）：done + userStopped +
+   *     userStopKind='runtime-stopped'（用户）或 'runtime-restarted'（系统）→ 行 failed
+   *     （可续派原因；与正常路径下排队链被停止的结局同形）。窗口内它把这条链当
+   *     「在跑链」处理（queued 标记还没打），不投影账本——回执正文也是在跑变体
+   *   其余出口到不了这条窗口（判死：刚注册、心跳是新的；任务级取消 / 暂停：调用方
+   * cancelTask 对不存在的行先抛）；settle 出口（上一轮迟到的 task_reply）与「句柄
+   * 落定即被容量驱逐」读不出该落哪种终态——不投影、记 warn，不猜。
+   *
+   * 投影顺序与原语（不能换）：先 ledgerEnqueueDispatch 建出「从未执行」的行（assigned +
+   * 标记、不建 run、不设 startedAt；followup 复用链走它的复位分支），再调出口投影
+   *（ledgerCancelDispatch / ledgerFailDispatch，两者都顺带清掉标记）。不能用
+   * ledgerInsertDispatch——它会给一条从未执行的链建 run #1、写 startedAt、发 run 生命
+   * 周期事件、占一次 max_runs 预算，与正常路径下被取消 / 判失败的排队链形状对不上；
+   * 反过来先调出口投影则行还不存在，仍是「账本投影缺口」。
+   *
+   * 这里只补账本：回执由出口在窗口内投过（cancelChain / 子 agent 停止两处投递，其余
+   * 出口本来不投），lane-status 出口已推过终态，闸门里从来没有这条链。
+   */
+  private projectChainSettledDuringRoute(
+    taskId: string,
+    chain: DispatchChainHandle | undefined,
+    enqueueInput: DispatchLedgerInput & { queueProviderId: string | null },
+  ): void {
+    const warnUnexpected = (): void => {
+      logger.warn('派发路由期间链已落定，但遇到未预期的终态（不在已知的窗口内出口里，账本不投影）', {
+        taskId,
+        chainStatus: chain?.status ?? null,
+        outcome: chain?.outcome ?? null,
+        userStopKind: chain?.userStopKind ?? null,
+      });
+    };
+    if (chain === undefined) {
+      warnUnexpected(); // 句柄落定即被容量驱逐：读不到终态
+      return;
+    }
+    const stoppedByAgentRuntime =
+      chain.userStopped === true &&
+      (chain.userStopKind === 'runtime-stopped' || chain.userStopKind === 'runtime-restarted');
+    // cancelChain 与 settleChainsOnAgentStop 的用户停止同为 runtime-stopped，靠正文分辨
+    const cancelled =
+      chain.status === 'cancelled' ||
+      (stoppedByAgentRuntime &&
+        chain.userStopKind === 'runtime-stopped' &&
+        chain.body === CHAIN_USER_STOP_RECEIPT_BODY);
+    if (!cancelled && !stoppedByAgentRuntime) {
+      warnUnexpected(); // settle 出口（上一轮迟到的回执）/ 任务级取消暂停：不猜
+      return;
+    }
+    ledgerEnqueueDispatch(enqueueInput);
+    if (cancelled) {
+      ledgerCancelDispatch(taskId);
+      return;
+    }
+    ledgerFailDispatch(
+      taskId,
+      AGENT_RUNTIME_STOPPED_FAILURE_REASON[chain.userStopKind === 'runtime-restarted' ? 'system' : 'user'],
+    );
+  }
+
+  /**
+   * 补位启动复核（并发上限 spec §5.4 第 0 步）。三种不成立各有各的处置：
+   *   ① 链已不在途（停止 / 取消 / 判死已把链落定）——旧名额确实该还：release 幂等
+   *     （出口监听可能已还过）
+   *   ② 同一 taskId 已不是启动时记下的那一轮（ABA，整分支评审 Important 2 / DPC-R17；
+   *     句柄身份比较见 DPC-R17 的补充）——await ensureRunner 期间链被取消、队长 followup 复用了
+   *     同一 taskId（原地复用：同对象、轮次 +1；或句柄被容量驱逐后重建：异对象、轮次从
+   *     1 重新起算；两种都可能已重新占住名额或在队列里）：旧续体只返回、**绝不
+   *     release**，那个名额 / 队列位属于新一轮；也不得 throw（会落进闸门 launchQueued
+   *     的 .catch，按 taskId release，同样放掉新轮的名额）
+   *   ③ 链仍是那一轮，但名额已不在（reconcile / 出口监听归还过）——放弃本轮启动
+   * 调用点两处：(a) 补位微任务开跑时——补位走微任务，而停止会话（stopAll 第②步的
+   * cancelBySession）与周期结束（endCycle）是同步循环，归还名额触发的补位可能在同一个
+   * 调用栈里排到一条即将被取消的链；(b) ensureRunner 返回之后——自动拉起是真实的进程
+   * 拉起（await 等待，可能数秒），等待期间链可能被落定，续体不再复核就会启动出没人管
+   * 的回合，还会经 startRunFromQueue 给已取消的行建 run、清 errorMessage、落 startedAt
+   *（把账本行改坏）；等待期间同一 taskId 被 followup 复用时，旧续体会用第一轮的
+   * TaskConfig 把第二轮再跑一遍。
+   *
+   * @param launch 调用方在 await 之前记下的链身份（dispatchRoundIdentityOf）；调用点 (a)
+   *   （前方无 await）不传——不比对身份
+   */
+  private recheckDispatchRound(taskId: string, launch?: DispatchRoundIdentity): boolean {
+    const chain = dispatchRegistry.get(taskId);
+    if (chain?.status !== 'in_flight') {
+      // 预期路径（带排队链的 stopAll / endCycle 每次都会走到）——info 级即可
+      logger.info('补位启动复核失败：链已不在途，放弃本轮启动', {
+        taskId,
+        chainStatus: chain?.status ?? null,
+      });
+      dispatchGate.release(taskId); // 幂等——两个调用点可能各归还一次
+      return false;
+    }
+    if (launch !== undefined && !isSameDispatchRound(taskId, launch)) {
+      logger.info('补位启动复核失败：同一 taskId 已进入新轮次或句柄已换，旧续体放弃（名额归新轮，不归还）', {
+        taskId,
+        roundAtLaunch: launch.round ?? null,
+        roundNow: chain.round,
+        handleReplaced: chain !== launch.handle,
+      });
+      return false;
+    }
+    if (!dispatchGate.isRunning(taskId)) {
+      logger.info('补位启动复核失败：名额已被归还，放弃本轮启动', { taskId });
+      dispatchGate.release(taskId); // 幂等补一次，无妨
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * 补位启动（供应商并发闸门 spec 2026-11-28 §5.4）：只服务「排队后被闸门补位」
+   * 的启动——立即启动不由本方法承担（routeDispatch 未排队分支沿用现有代码）。
+   * 调用方是闸门 launchQueued 的 Promise.resolve().then(start)——本方法向上抛
+   * 的错误由闸门的 .catch 记 error 日志并归还名额；启动失败（runner 不可用 /
+   * 第 5 步 executeTask 抛错）在方法内就地收口：链以 failed 落定（名额经落定触发的
+   * 出口监听归还）、账本 failed、回执投递，不上抛（DPC-R15）。
+   */
+  private async startDispatchRound(input: {
+    taskId: string;
+    assignmentId: string;
+    task: TaskConfig;
+    sessionId: string;
+  }): Promise<void> {
+    const { taskId } = input;
+    // 第 0 步复核（spec §5.4，详见 recheckDispatchRound）——任一不成立即放弃
+    if (!this.recheckDispatchRound(taskId)) return;
+    // 记下此刻的链身份（整分支评审 Important 2 / DPC-R17；句柄身份比较是其补充修订）。
+    // await ensureRunner 期间同一 taskId 可能被 dispatch_followup 复用——第二次复核据此
+    // 识别「已不是当初那一轮」：只认 taskId 的话复核会在新一轮的名额上通过，旧续体用
+    // 第一轮的 TaskConfig 把第二轮再跑一遍。轮次与句柄对象都要比：句柄被注册表的已落定
+    // 容量上限驱逐后同一 taskId 再注册的是新句柄、轮次从 1 重新起算，可能与此刻相等
+    const launch = dispatchRoundIdentityOf(taskId);
+    // 第 1 步取 runner（D1 同款：缺失经 ensureRunner 自动拉起——同 routeUserChat
+    // 语义，spec v25 §4.6）。取不到 → 走「子 agent 未能启动」失败回执路径：链以
+    // failed 落定（settle 触发出口监听归还名额，不在此手动 release）→
+    // ledgerFailDispatch（排队行带 dispatchQueue 标记，顺带清掉；不用
+    // markTaskFailed 直写）→ lane-status → 统一投递。
+    let runner = this.opts.runners.get(input.assignmentId);
+    let pullUpError: string | undefined;
+    if (!runner && this.opts.ensureRunner) {
+      try {
+        await this.opts.ensureRunner(input.assignmentId);
+        runner = this.opts.runners.get(input.assignmentId);
+      } catch (err) {
+        pullUpError = err instanceof Error ? err.message : String(err);
+        logger.warn('补位启动自动拉起失败', {
+          assignmentId: input.assignmentId,
+          taskId,
+          error: pullUpError,
+        });
+      }
+    }
+    // 自动拉起是真实的进程拉起（await 等待）：等待期间链可能被停止 / 取消 /
+    // 判死落定，或被 followup 复用成新一轮——续体必须再次复核（合并评审
+    // Important 1：第 0 步只守住了微任务窗口，守不住这个等待）。链已落定 → 名额
+    // 已由那次落定触发的出口监听归还，复核内的 release 是幂等补一次；已换轮
+    // → 只返回，名额归新轮
+    if (!this.recheckDispatchRound(taskId, launch)) return;
+    if (!runner) {
+      const reason = pullUpError ?? `runner 未找到（assignmentId=${input.assignmentId}）`;
+      logger.error('补位启动目标 runner 不可用，链以 failed 落定并经统一投递', {
+        assignmentId: input.assignmentId,
+        taskId,
+        reason,
+      });
+      this.failDispatchRoundOnStartError(taskId, reason, launch); // 紧跟复核、无 await：必是本轮
+      return;
+    }
+    // 第 2 步账本启动投影（行 assigned → in_progress、建 run、去 dispatchQueue
+    // 标记）。投影失败只 warn 不阻塞启动——与现有纪律一致。
+    ledgerStartDispatch(taskId, input.sessionId);
+    // 第 3 步出队复位：queued 复位 + 计时基准刷回出队时刻（心跳判死豁免随之解除，
+    // 排队期不累积静默时长）
+    dispatchRegistry.clearQueued(taskId);
+    // 第 4 步 lane-status（行已 in_progress → 相位 active）
+    this.maybePushLaneStatus(taskId);
+    // 第 5 步执行。抛错 = 运行时没收到任务——照「runner 不可用」同款立即落定
+    //（整分支评审 Important 3 / DPC-R15），不上抛（调用方是闸门里的 .catch，抛出会被
+    // 记成语义不符的「闸门补位启动失败」）；名额由落定触发的出口监听归还，不手写
+    // release。正常结束的名额归还同样由链落定（task_reply settle）触发的出口监听完成。
+    // executeTask 可能挂住整个队长回合，期间「取消 → followup 同一 taskId」之后迟到的
+    // reject 属于旧轮次（DPC-R15 的补充）：不落定、不归还，error 留痕也只在轮次相符时才记
+    try {
+      await runner.executeTask(input.task);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      if (!this.failDispatchRoundOnStartError(taskId, reason, launch)) return; // 迟到的旧轮次失败：已忽略
+      logger.error('补位启动的 executeTask 抛错，链以 failed 落定（名额经出口监听归还）', {
+        taskId,
+        error: reason,
+      });
+    }
+  }
+
+  /**
+   * 启动失败收口（整分支评审 Important 3，DPC-R15）：运行时根本没收到任务（runner
+   * 不可用；或 executeTask 抛错——抛错主站点在 warmPool.acquire，早于 child.send），
+   * 链没有理由留在途等三分钟心跳判死——立即以 failed 落定并投递。三个调用点共用：
+   * 补位启动的「runner 不可用」与第 5 步 executeTask 抛错、routeDispatch 未排队分支的
+   * executeTask 抛错（后者落定后仍原样上抛，由 routeEvent 的边界留痕）。四步：
+   *   1. settle(failed)——触发出口监听归还名额（落定是唯一归还点，不手写 release）
+   *   2. ledgerFailDispatch——账本行有活动 run（直启 / 补位启动两种形态都是
+   *      in_progress + run）→ failRun；排队标记若还在顺带清掉。失败原因 = reason
+   *   3. lane-status 终态
+   *   4. 统一投递（回执正文与「runner 不可用」路径同一模板）
+   * 链已被并发落定（等待期间用户停了）→ settle 返回 undefined：账本与投递跳过，
+   * 不重复投递。
+   *
+   * 轮次 / 句柄守卫（修复波复审残留①，DPC-R15 的补充修订）：launch 是调用方在 await executeTask
+   * 之前记下的链身份。链已是别的一轮（原地复用：轮次变；驱逐重建：句柄换）时
+   * **不落定、不归还、不投影、不投递**，只记一条 info 并返回 false——否则「第一轮
+   * 拉起挂住 → 取消 → followup → 第二轮启动成功 → 第一轮才 reject」时，迟到的 reject
+   * 落定的是此刻占着这个 taskId 的第二轮（链 failed、名额放掉、队长收到「第 2 轮已
+   * 失败」，第二轮之后的回执全被幂等门忽略）。返回 false 时调用方不得上抛、不得记
+   * error——那是新一轮的误报。
+   *
+   * @returns false = 迟到的旧轮次失败，已忽略；true = 已按本轮的失败收口
+   */
+  private failDispatchRoundOnStartError(taskId: string, reason: string, launch: DispatchRoundIdentity): boolean {
+    if (!isSameDispatchRound(taskId, launch)) {
+      logger.info('启动失败收口：启动失败的回执属于旧轮次，新一轮已在途，忽略（不落定、不归还名额）', {
+        taskId,
+        failedRound: launch.round ?? null,
+        roundNow: dispatchRegistry.get(taskId)?.round ?? null,
+      });
+      return false;
+    }
+    const failBody = `【系统回执】子 agent 未能启动，任务未执行。原因：${reason}`;
+    const handle = dispatchRegistry.settle(taskId, 'failed', failBody, 0);
+    ledgerFailDispatch(taskId, reason);
+    this.maybePushLaneStatus(taskId);
+    if (!handle) return true;
+    try {
+      this.deliverReceipt(handle);
+    } catch (err) {
+      // 投递收口抛出会落进闸门 launchQueued 的 .catch（补位路径）或 routeEvent 的边界
+      //（直启路径），被记成语义不符的日志——就地 warn（逐链隔离同 sweepOnce B12）：
+      // 链已 failed 落定、回执行已落库，丢的只是即时投递（叫起兜底 / 下回合历史重放仍在）
+      logger.warn('启动失败链的回执投递抛错（不影响落定）', {
+        taskId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return true;
+  }
+
+  /**
+   * 排队时告知队长（供应商并发上限 spec 2026-11-28 §5.8）：与「重复派发被拒」
+   * 提示同款——队长 runner 的 steer 注入其当前流；流已关（steer 返回 false，
+   * 队长回合已结束）只记日志不另起回合——队长稍后仍会从回执得知结果，任务卡上
+   * 也看得到「排队」。一个派发一条提示；整体 try/catch 只 warn（通知不值得炸
+   * 排队路径）。
+   */
+  private notifyPmQueued(
+    content: Record<string, unknown>,
+    taskId: string,
+    dispatchFrom: string,
+    providerId: string | null,
+    decision: { position?: number; running?: number; cap?: number },
+  ): void {
+    const pmStream = typeof content.tool_stream_session_id === 'string' ? content.tool_stream_session_id : undefined;
+    const pmRunner = this.opts.runners.get(dispatchFrom);
+    if (!pmStream || !pmRunner || typeof pmRunner.steer !== 'function') return;
+    const title = typeof content.title === 'string' ? content.title.trim() : '';
+    const label =
+      title.length > 0 ? `${safeTaskIdText(taskId)}（${title}）` : safeTaskIdText(taskId);
+    const position = decision.position ?? 0;
+    const positionText = position === 0 ? '下一个开始' : `前面还有 ${position} 个`;
+    try {
+      // 供应商名解析挪进 try（Task 6 修复轮）：getProvider 查库，异常不值得
+      // 炸排队提示（与整体 try/catch 同语义）
+      const providerName =
+        providerId !== null ? (getProvider(providerId)?.name ?? providerId) : String(providerId);
+      const text =
+        `【系统提示】任务链 ${label} 已排队：${providerName} 的派发并发已满（${decision.running}/${decision.cap}），` +
+        `${positionText}。有空位会自动开始，无需重发；结果到了系统会自动通知你。`;
+      const accepted = pmRunner.steer(pmStream, text);
+      if (accepted === false) {
+        logger.info('排队提示未送达（队长回合已结束）——结果回执稍后仍会自动通知', { taskId });
+      }
+    } catch (err) {
+      logger.warn('排队提示 steer 失败（不影响排队）', {
+        taskId,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 
   /**
@@ -1952,7 +2383,7 @@ export class RouterService {
     //（buildChainReceiptBody 的 userStopped 分支），不在此重复
     const handle = dispatchRegistry.settleUserStop(
       chain.taskId,
-      '【系统回执】该子 agent 已被用户停止。',
+      CHAIN_USER_STOP_RECEIPT_BODY,
       'runtime-stopped',
     );
     ledgerCancelDispatch(chain.taskId); // D4：账本投影
@@ -2045,11 +2476,18 @@ export class RouterService {
   /**
    * lane-status 推送节流间隔（P3 spec §6.3）：同链两条推送的最小时间距离。
    * 事件时判定（心跳 piggyback / settle / cancel 翻转点的时间检查），无定时器；
-   * phase 翻转即时放行（罕见事件，泳道头部状态必须及时——仍受值去重保护）。
+   * phase 翻转、排队位次变化即时放行（罕见事件，泳道头部状态必须及时——仍受值去重保护）。
    */
   private readonly laneStatusLast = new Map<
     string,
-    { toolCalls: number; fileChanges: number; phase: LanePhase; sentAt: number }
+    {
+      toolCalls: number;
+      fileChanges: number;
+      phase: LanePhase;
+      /** 排队位次（排队中的链才有；不在排队 = undefined——位次变化即时放行的比较基准） */
+      queuePosition?: number;
+      sentAt: number;
+    }
   >();
 
   /**
@@ -2099,9 +2537,10 @@ export class RouterService {
    * 2min 刷屏消息退役，链进度改走不落库的实时通道）：
    *   - 数据源：countToolCallsForTask / countJournalChangesForTask（W2 助手，
    *     故障降级 0）+ deriveLanePhase
-   *   - 节流：每链 ≥5s 且值（计数或 phase）变化才发；phase 翻转即时发；
-   *     终态推送后清节流位（防 Map 无界增长；followup 复用链重新起算，
-   *     晚到的重复终态推送对 renderer 是同值幂等覆盖）
+   *   - 节流：每链 ≥5s 且值（计数或 phase）变化才发；phase 翻转、排队位次变化
+   *     即时发（排队中的链没有心跳，位次走节流窗会长期陈旧）；终态推送后清
+   *     节流位（防 Map 无界增长；followup 复用链重新起算，晚到的重复终态推送
+   *     对 renderer 是同值幂等覆盖）
    *   - fire-safe：compute/push 任一步失败只 warn——可见性是增强不是前提
    *     （与回执行降级纪律一致）
    * 挂点：心跳 piggyback（applyRegistryReply）、settle、register、cancel 族、
@@ -2112,24 +2551,35 @@ export class RouterService {
       const chain = dispatchRegistry.get(taskId);
       if (!chain) return; // 未注册链（历史遗留 / 伪造 task_id）零推送
       const phase = this.deriveLanePhase(taskId, chain);
+      // 排队位次（spec §5.9）：只在链处于供应商并发闸门的排队中时取——不在
+      // 排队中的链载荷里没有 queuePosition 这个键（不是带 undefined）
+      const queuePosition = chain.queued === true ? dispatchGate.queuePositionOf(taskId) : undefined;
       const toolCalls = countToolCallsForTask(taskId);
       const fileChanges = countJournalChangesForTask(taskId);
       const now = Date.now();
       const last = this.laneStatusLast.get(taskId);
       if (last !== undefined) {
         if (last.phase === phase) {
-          // 值未变，或纯计数变化未过节流窗口 → 抑制
-          if (last.toolCalls === toolCalls && last.fileChanges === fileChanges) return;
-          if (now - last.sentAt < LANE_STATUS_MIN_INTERVAL_MS) return;
+          // 排队位次变化 → 即时放行（与相位翻转同等对待——排队中的链没有
+          // 心跳，若受节流窗约束位次会长期陈旧）
+          if (last.queuePosition === queuePosition) {
+            // 值未变，或纯计数变化未过节流窗口 → 抑制
+            if (last.toolCalls === toolCalls && last.fileChanges === fileChanges) return;
+            if (now - last.sentAt < LANE_STATUS_MIN_INTERVAL_MS) return;
+          }
         }
         // phase 翻转 → 即时放行（下方落位新节流状态，同值重复翻转发不出）
       }
       if (phase === 'terminal') {
         this.laneStatusLast.delete(taskId);
       } else {
-        this.laneStatusLast.set(taskId, { toolCalls, fileChanges, phase, sentAt: now });
+        this.laneStatusLast.set(taskId, { toolCalls, fileChanges, phase, queuePosition, sentAt: now });
       }
-      pushLaneStatus(chain.sessionId, taskId, { toolCalls, fileChanges, phase, updatedAt: now });
+      pushLaneStatus(
+        chain.sessionId,
+        taskId,
+        { toolCalls, fileChanges, phase, updatedAt: now, ...(queuePosition !== undefined ? { queuePosition } : {}) },
+      );
     } catch (err) {
       logger.warn('lane-status 推送失败（不影响主链路）', {
         taskId,
@@ -2350,7 +2800,9 @@ export class RouterService {
    * classifyReceipt → 投递队列（忙则注入 / 闲则攒齐再叫 / 例外立即叫起）。
    * 调用点：applyRegistryReply 三种落定状态、sweepOnce 心跳判死、routeDispatch
    * 「子 agent 未能启动」失败回执、cancelChain / settleChainsOnAgentStop /
-   * settleChainForTaskUserAction 三条用户止损路径（Task 6 已接线）。
+   * settleChainForTaskUserAction 三条用户止损路径（Task 6 已接线）、启动失败收口
+   * failDispatchRoundOnStartError（补位 runner 不可用 / 两条启动路径的 executeTask
+   * 抛错，DPC-R15）。
    * ReceiptItem 的正文与落库行同源（buildChainReceiptBody 单一来源）；
    * kind 分类按回执状态与追问轮判定（D10：追问轮恒例外）。
    */
@@ -2572,6 +3024,10 @@ export class RouterService {
    * - 回执计数读真：审计 tool_calls + 账本 journal_entries（W2 助手，故障降级 0）
    * - 账本投影不重复落：stopAgentRuntime 的 pauseRunningTasksForAgent 已把任务行
    *   转 paused（K7-1 保留恢复价值），此处不覆盖
+   * - 例外（并发上限 spec 2026-11-28 §5.7 收口表）：排队中的链（queued 标记在）
+   *   的账本行是 assigned、不建 run，pauseRunningTasksForAgent 不管——本方法对其
+   *   补 ledgerFailDispatch（failed + 可续派原因，顺带清 dispatchQueue 标记），
+   *   回执正文写「尚未开始执行」（不带「已产出文件变更 N 处」——从未执行过）
    * - 后半段与 sweepOnce 同构：落回执行 + 经投递队列例外立即投递（Task 6；
    *   旧 notifyTaskReply 直推退役——又转发又注入会让同一条回执双份呈现，
    *   在册 wait_chains 等待由回执注入解除，Task 4）
@@ -2579,23 +3035,39 @@ export class RouterService {
   settleChainsOnAgentStop(instanceId: string, trigger: AgentStopTrigger): void {
     for (const taskId of dispatchRegistry.inFlightTaskIdsBySubAgent(instanceId)) {
       try {
-        const toolCalls = countToolCallsForTask(taskId);
-        const changes = countJournalChangesForTask(taskId);
+        // 排队中的链（并发上限 spec §5.7 收口表）：尚在闸门队列里、从未开始执行
+        // ——正文不带「已产出文件变更 N 处」（从未执行过），改写为「尚未开始执行」
+        const wasQueued = dispatchRegistry.get(taskId)?.queued === true;
+        // W2 回执计数读真——两条审计聚合查询只在跑的链才消费（排队链从未执行，
+        // 正文不带产出统计；此前先查后丢是白打的两次聚合查询——Task 6 修复轮）
+        const toolCalls = wasQueued ? 0 : countToolCallsForTask(taskId);
+        const changes = wasQueued ? 0 : countJournalChangesForTask(taskId);
         // B3：taskId 经净化插值（防伪造消息结构注入 PM 上下文）
         const idText = safeTaskIdText(taskId);
         // AL-R21：触发源区分正文——user 沿用 W4 原文（一字不改）；system 写明重启原因
         const body =
-          trigger.by === 'system'
-            ? `子 agent 运行时已被系统重启（${trigger.cause}）· 已产出文件变更 ${changes} 处 · ` +
-              `工具调用 ${toolCalls} 次（截至重启）。产出已落盘，可用 dispatch_followup(${idText}) 续作。`
-            : `用户已主动停止子 agent 运行 · 已产出文件变更 ${changes} 处 · ` +
-              `工具调用 ${toolCalls} 次（截至停止）。产出已落盘，可用 dispatch_followup(${idText}) 续作。`;
+          wasQueued
+            ? trigger.by === 'system'
+              ? `子 agent 运行时已被系统重启（${trigger.cause}），任务尚未开始执行。可用 dispatch_followup(${idText}) 续作。`
+              : `用户已主动停止子 agent 运行，任务尚未开始执行。可用 dispatch_followup(${idText}) 续作。`
+            : trigger.by === 'system'
+              ? `子 agent 运行时已被系统重启（${trigger.cause}）· 已产出文件变更 ${changes} 处 · ` +
+                `工具调用 ${toolCalls} 次（截至重启）。产出已落盘，可用 dispatch_followup(${idText}) 续作。`
+              : `用户已主动停止子 agent 运行 · 已产出文件变更 ${changes} 处 · ` +
+                `工具调用 ${toolCalls} 次（截至停止）。产出已落盘，可用 dispatch_followup(${idText}) 续作。`;
         const handle = dispatchRegistry.settleUserStop(
           taskId,
           body,
           trigger.by === 'system' ? 'runtime-restarted' : 'runtime-stopped',
         );
         if (!handle) continue; // 并发已终态（幂等忽略）
+        // 排队行的账本终态（spec §5.7 收口表「规则」）：settleUserStop 只翻链，账本行
+        // 还停在 assigned——排队行不建 run，pauseRunningTasksForAgent 只暂停 in_progress
+        // 的行，没人管它，漏掉则行永远停在「排队中」。用 ledgerFailDispatch 而非直写
+        // markTaskFailed：排队行带着 dispatchQueue 标记，前者顺带清掉（评审裁定 (a)）
+        if (wasQueued) {
+          ledgerFailDispatch(taskId, AGENT_RUNTIME_STOPPED_FAILURE_REASON[trigger.by]);
+        }
         logger.info('dispatch 链因 agent runtime 停止落终态', {
           taskId,
           instanceId,
@@ -2671,6 +3143,28 @@ export class RouterService {
    * 已把它们置终态，没有第二次机会）。
    */
   private sweepOnce(): void {
+    // 名额自愈 + 排队标记反向核对（spec §5.3 / §5.7）。整段 fail-soft：
+    // 清扫是周期性收口，自愈抛错不能拖垮后面的心跳判死。
+    try {
+      // ① 闸门里「在跑 / 排队」的条目，链已不在途 → 归还 / 丢弃（漏归还的最长存活 60 秒）
+      dispatchGate.reconcile(dispatchRegistry);
+      // ② 反向：链带排队标记、却既不在任何供应商的队列里也不在闸门的在跑集合里
+      //    → 清掉排队标记。否则 sweepDead 对它无条件豁免，这条链永远不会被判死，
+      //    周期也因此永不闭合。清掉之后，正常的心跳判死在 3 分钟后接管。
+      for (const chain of dispatchRegistry.listInFlight()) {
+        if (chain.queued !== true) continue;
+        if (dispatchGate.isQueued(chain.taskId) || dispatchGate.isRunning(chain.taskId)) continue;
+        dispatchRegistry.clearQueued(chain.taskId);
+        logger.warn('排队中的链不在任何供应商队列里，已清除排队标记（心跳判死恢复）', {
+          taskId: chain.taskId,
+          sessionId: chain.sessionId,
+        });
+      }
+    } catch (err) {
+      logger.warn('名额自愈 / 排队标记反向核对失败（不影响心跳判死）', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
     for (const d of dispatchRegistry.sweepDead()) {
       try {
         logger.warn('dispatch 链心跳超时判死', { taskId: d.taskId, reason: d.reason });
@@ -2700,6 +3194,21 @@ export class RouterService {
   start(): void {
     logger.info('RouterService 已启动');
     sweepOrphanCycleAnchors();
+    // 名额归还（并发上限 spec 2026-11-28 §5.5）：链离开 in_flight 的 5 个出口
+    // （settle / settleUserStop / cancel / cancelBySession / sweepDead）逐链回调
+    // 出口监听——闸门据此归还名额并补位。在出口监听统一归还而不是在每个调用点
+    // 手工 release——调用点 9 处以上，漏一处就是 A4。
+    dispatchRegistry.setExitListener((taskId) => dispatchGate.release(taskId));
+    // 队列位次变化推送（spec §5.4 第 4 步扩展）：取消排队链、别的链补位都会让
+    // 位次变化——统一从队列变化监听推（闸门在入队 / 出队 / 移除后回调）。
+    // Task 6 修复轮（控制方裁定）：只推已打 queued 标记的链——闸门入队后同步
+    // 回调本监听，此刻账本行还没落、queued 还没打，无守卫的推送会让
+    // deriveLanePhase 兜底闪一帧 active、下一拍才是 queued。
+    dispatchGate.setQueueChangedListener((providerId) => {
+      for (const id of dispatchGate.queuedTaskIds(providerId)) {
+        if (dispatchRegistry.get(id)?.queued === true) this.maybePushLaneStatus(id);
+      }
+    });
     this.sweepTimer = setInterval(() => this.sweepOnce(), HEARTBEAT_INTERVAL_MS);
     this.sweepTimer.unref();
   }
@@ -2712,6 +3221,10 @@ export class RouterService {
       clearInterval(this.sweepTimer);
       this.sweepTimer = undefined;
     }
+    // 并发闸门两个监听注销（spec §5.5——与出口监听/队列监听的注册成对，
+    // 实例销毁防泄漏、防旧实例闭包被 settle 路径误触）
+    dispatchRegistry.setExitListener(null);
+    dispatchGate.setQueueChangedListener(null);
     this.unsubLaneRegistered(); // 车道登记监听退订（实例销毁防泄漏）
     for (const sessionId of [...cycleInjectTimers.keys()]) {
       clearPendingCycleInject(sessionId);

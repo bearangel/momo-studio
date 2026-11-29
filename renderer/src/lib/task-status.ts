@@ -122,6 +122,14 @@ export function lanePhaseStyle(phase: LanePhase): TaskStatusStyle {
 }
 
 /**
+ * 排队位次文案（链卡徽标与在途面板共用，两处逐字一致——并发上限 spec §5.9）：
+ * 0 = 下一个开始；N > 0 = 前面还有 N 个。间隔点是 U+00B7，前后各一个半角空格。
+ */
+export function formatQueuePosition(position: number): string {
+  return position === 0 ? '排队 · 下一个开始' : `排队 · 前面 ${position} 个`;
+}
+
+/**
  * 泳道 phase 迷你点色（C3 锚点行链群点用）：与 LANE_PHASE_TONE 同语义映射的
  * 实心点色。queued/terminal 用 text-tertiary 变量作灰点（语义 token——中性态
  * 无专属 surface 点色，复用三级文本色作最弱可见点）。状态色单源纪律：锚点
