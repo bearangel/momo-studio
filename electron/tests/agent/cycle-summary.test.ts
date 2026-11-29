@@ -330,9 +330,9 @@ describe('①②③⑤ 汇总卡（数据层）', () => {
     expect(summary!.questionBundleRef).toBeUndefined();
     expect(hasOpenCycle(sessChatId).open).toBe(false);
     // 文案钉死值（当前生产文案）：「由用户停止」+ stat 四段计数（含已中断）——
-    // 1 条交付完成记验收、1 条在途记已中断
+    // 1 条交付完成记已返回、1 条在途记已中断
     expect(summary!.conclusion).toBe(
-      '周期 #1 由用户停止——2 条链：1 验收 / 0 驳回 / 0 升级人工 / 1 已中断。',
+      '周期 #1 由用户停止——2 条链：1 已返回 / 0 未完成 / 0 升级人工 / 1 已中断。',
     );
   });
 
@@ -498,7 +498,7 @@ describe('⑦ T5 minor 三清理', () => {
 
     // 对照：三枚举合法载荷完整解析（字段原样）
     put(4, [
-      { taskId: 'T-a', outcome: 'accepted', note: '验收通过' },
+      { taskId: 'T-a', outcome: 'accepted', note: '已返回' },
       { taskId: 'T-r', outcome: 'rejected', note: '任务已取消' },
       { taskId: 'T-e', outcome: 'escalated', note: '升级人工' },
     ]);
@@ -549,7 +549,7 @@ describe('⑧ 汇总卡实时推送（验收 P0 回归锁）', () => {
 
   it('⑧a insertCycleSummary 产卡即推送全行：sender/event_type 正确，body JSON 含 verdicts', () => {
     const verdicts: CycleVerdict[] = [
-      { taskId: 'T-p-a', outcome: 'accepted', note: '验收通过' },
+      { taskId: 'T-p-a', outcome: 'accepted', note: '已返回' },
       { taskId: 'T-p-e', outcome: 'escalated', note: '升级人工' },
     ];
     const out = insertCycleSummary(sessChatId, 1, verdicts, 'normal');
@@ -634,7 +634,7 @@ describe('⑨ userStop 判定序（P2 停止切片）', () => {
     updateRun(run.id, { rejectReason: '测试未覆盖空输入' });
 
     expect(buildCycleVerdicts(sessChatId, 1, { userStop: true })).toEqual([
-      { taskId: 'T-s-done', outcome: 'accepted', note: '验收通过' },
+      { taskId: 'T-s-done', outcome: 'accepted', note: '已返回' },
       { taskId: 'T-s-fail', outcome: 'rejected', note: '任务失败：提供方限流' },
       { taskId: 'T-s-asg', outcome: 'rejected', note: '打回返工：测试未覆盖空输入' },
     ]);
@@ -731,7 +731,7 @@ describe('⑨ userStop 判定序（P2 停止切片）', () => {
 
   it('⑨i conclusion 文案钉死值：stat 四段计数（含 N 已中断）+ 各变体收束句——user_ended 不再带「未决链已升级人工」尾注', () => {
     const verdicts: CycleVerdict[] = [
-      { taskId: 'T-c-a', outcome: 'accepted', note: '验收通过' },
+      { taskId: 'T-c-a', outcome: 'accepted', note: '已返回' },
       { taskId: 'T-c-r', outcome: 'rejected', note: '任务失败：x' },
       { taskId: 'T-c-e', outcome: 'escalated', note: '升级人工' },
       { taskId: 'T-c-i', outcome: 'interrupted', note: '已中断（用户停止）' },
@@ -739,11 +739,21 @@ describe('⑨ userStop 判定序（P2 停止切片）', () => {
     insertCycleSummary(sessChatId, 1, verdicts, 'user_ended');
     insertCycleSummary(sessChatId, 2, verdicts, 'normal');
     expect(getCycleSummary(sessChatId, 1)!.conclusion).toBe(
-      '周期 #1 由用户停止——4 条链：1 验收 / 1 驳回 / 1 升级人工 / 1 已中断。',
+      '周期 #1 由用户停止——4 条链：1 已返回 / 1 未完成 / 1 升级人工 / 1 已中断。',
     );
     // 其余变体同样吃四段计数（默认模式 0 已中断也如实计数）
     expect(getCycleSummary(sessChatId, 2)!.conclusion).toBe(
-      '周期 #2 正常收尾——4 条链：1 验收 / 1 驳回 / 1 升级人工 / 1 已中断。',
+      '周期 #2 正常收尾——4 条链：1 已返回 / 1 未完成 / 1 升级人工 / 1 已中断。',
     );
+  });
+
+  it('⑩ 兜底 verdict 文案钉死值：未收口残态 → escalated「周期闭合时仍未落定，升级人工」（交回即完成后不再有「验收」措辞）', () => {
+    // 判定序第 6 步的兜底桶 note 逐字锁（文案收口——「未获验收结论」随两段式
+    // 验收退役，改「仍未落定」；cycle-sync-roundtrip ① 头注同源）
+    insertCycleAnchor(sessChatId, ['T-fb-run']);
+    seedVerdictTask('T-fb-run', 'in_progress');
+    expect(buildCycleVerdicts(sessChatId, 1)).toEqual([
+      { taskId: 'T-fb-run', outcome: 'escalated', note: '周期闭合时仍未落定，升级人工' },
+    ]);
   });
 });

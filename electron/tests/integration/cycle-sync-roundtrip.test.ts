@@ -768,7 +768,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     );
 
     // 汇总卡：natural 闭合 normal 变体；三链交付完成 → verdict accepted ×3
-    // （note 为当前生产文案「验收通过」——文案改「已返回」是 Task 5 的事）
+    // （note「已返回」——交回即完成，无验收段）
     const summary = summaryPayload(sessId);
     expect(summary).toMatchObject({ cycleNo: 1, variant: 'normal' });
     expect(summary!.verdicts.map((v) => v.outcome)).toEqual(['accepted', 'accepted', 'accepted']);
