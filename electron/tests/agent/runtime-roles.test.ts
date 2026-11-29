@@ -8,8 +8,9 @@
 //      mechanismToolsFor 并集顺序稳定（角色序 → 表内序，去重）+ 空集 → 空数组
 //   3) hasActiveBoardTask（真库无 mock，夹具沿 tests/task/lifecycle-runs-submit.test.ts）：
 //      派发链在跑 false / in_progress + run running true / run waiting_human true /
-//      run submitted false / 任务 completed false / 无任务 false / 他会话任务不算 /
-//      跨节点承接行（delegation_role='in'）true
+//      run submitted false / 任务 completed false / 无任务 false / 他会话任务不算（对照）/
+//      空会话 id false / 跨节点承接行（delegation_role='in'）true / peer_draft 在跑 true /
+//      暂停中的任务仍算执行者（下游拒绝兜底）true
 // 隔离：AP_USER_DATA_DIR 指向临时目录 + runMigrations，不触用户真实库。
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
@@ -17,7 +18,8 @@ import path from 'node:path';
 import os from 'node:os';
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
-import { insertTask, updateTask, getTask } from '../../src/main/storage/tasks/repo';
+import { insertTask, updateTask, getTask, transitionTaskStatus } from '../../src/main/storage/tasks/repo';
+import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import { insertSession } from '../../src/main/storage/sessions/repo';
 import {
   startRun,
@@ -114,6 +116,12 @@ describe('hasActiveBoardTask（真库）', () => {
     const id = seedTask({ origin: 'dispatch' });
     startRun(id, { trigger: 'initial', executionSessionId: execSessionId });
 
+    // 前置自检：链确实在跑（任务 in_progress + run running）——
+    // false 只能来自 origin <> 'dispatch' 的排除，不是没在跑
+    expect(getTask(id)!.origin).toBe('dispatch');
+    expect(getTask(id)!.status).toBe('in_progress');
+    expect(getActiveRun(id)!.status).toBe('running');
+
     expect(hasActiveBoardTask(execSessionId)).toBe(false);
   });
 
@@ -137,6 +145,11 @@ describe('hasActiveBoardTask（真库）', () => {
     startRun(id, { trigger: 'initial', executionSessionId: execSessionId });
     await submitRun(id, { summary: '交付' });
 
+    // 前置自检：任务非终态（submitted）+ 活动 run submitted——
+    // false 只能来自「submitted 不算在跑」，不是终态、不是无 run
+    expect(getTask(id)!.status).toBe('submitted');
+    expect(getActiveRun(id)!.status).toBe('submitted');
+
     expect(hasActiveBoardTask(execSessionId)).toBe(false);
   });
 
@@ -146,15 +159,29 @@ describe('hasActiveBoardTask（真库）', () => {
     await submitRun(id, { summary: '交付' });
     await acceptTask(id);
 
+    expect(getTask(id)!.status).toBe('completed'); // 前置自检：确已终态
     expect(hasActiveBoardTask(execSessionId)).toBe(false);
   });
 
-  it('无任务 → false（空输入专项）；他 会话的看板任务不算本会话', () => {
+  it('无任务 → false（空输入专项）；他会话的看板任务不算本会话（对照）', () => {
     const other = insertSession({ workspaceId: 'ws1', title: '别的会话', kind: 'chat' }).id;
-    seedTask({ executionSessionId: other });
+    const otherTask = seedTask({ executionSessionId: other });
+    startRun(otherTask, { trigger: 'initial', executionSessionId: other });
 
+    // 对照：他会话自己查得到（任务确实在跑）→ 本会话查不到，
+    // 证明 execution_session_id 过滤真实生效（不是任务不在跑而被跳过）
+    expect(hasActiveBoardTask(other)).toBe(true);
     expect(hasActiveBoardTask(execSessionId)).toBe(false);
-    expect(hasActiveBoardTask('ses-not-exist')).toBe(false);
+    expect(hasActiveBoardTask('ses-not-exist')).toBe(false); // 不存在的会话 id（错误路径）
+  });
+
+  it('空会话 id → false（空输入守卫：listTasks 对空串不过滤，探针先行拦截）', () => {
+    // 前置：库里存在在跑的看板任务——false 只能来自空串守卫
+    const id = seedTask();
+    startRun(id, { trigger: 'initial', executionSessionId: execSessionId });
+    expect(hasActiveBoardTask(execSessionId)).toBe(true);
+
+    expect(hasActiveBoardTask('')).toBe(false);
   });
 
   it('跨节点承接行（delegation_role=in、in_progress、run running、执行会话为本会话）→ true（设计 §7 锁 13）', () => {
@@ -164,6 +191,29 @@ describe('hasActiveBoardTask（真库）', () => {
     startRun(id, { trigger: 'initial', executionSessionId: execSessionId });
 
     expect(getTask(id)!.delegationRole).toBe('in'); // 前置自检：承接标记确已落库
+    expect(hasActiveBoardTask(execSessionId)).toBe(true);
+  });
+
+  it('peer_draft 承接行在跑（origin=peer_draft、run running）→ true：peer_draft 算执行者', () => {
+    const id = seedTask({ origin: 'peer_draft' });
+    startRun(id, { trigger: 'initial', executionSessionId: execSessionId });
+
+    expect(getTask(id)!.origin).toBe('peer_draft'); // 前置自检：来源确已落库
+    expect(getActiveRun(id)!.status).toBe('running');
+
+    expect(hasActiveBoardTask(execSessionId)).toBe(true);
+  });
+
+  it('暂停中的任务仍算执行者（下游拒绝兜底）→ true', () => {
+    const id = seedTask();
+    startRun(id, { trigger: 'initial', executionSessionId: execSessionId });
+    transitionTaskStatus(id, 'paused');
+
+    // 前置自检：任务 paused、run 仍 running（pause 不动 run）——
+    // 本探针只按四条件判定，暂停语义由下游 submitRun 的「已暂停」拒绝兜底
+    expect(getTask(id)!.status).toBe('paused');
+    expect(getActiveRun(id)!.status).toBe('running');
+
     expect(hasActiveBoardTask(execSessionId)).toBe(true);
   });
 });

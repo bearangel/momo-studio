@@ -6,8 +6,8 @@
 // 设计要点：
 //   - 三种角色可叠加：队长（会话里有成员且它是 leader）/ 子 agent（本轮带派发上下文）/
 //     执行者（本会话挂着一条在跑的看板任务）
-//   - resolveRuntimeRoles 是纯函数：读库探针（hasActiveBoardTask）由调用方（Task 2 的
-//     runChatLoop）先做再传入，本模块不做 I/O 之外的全部判定
+//   - resolveRuntimeRoles 是纯函数：不做任何 I/O，判定全靠入参；本模块唯一的读库
+//     函数是执行者探针 hasActiveBoardTask，由调用方（Task 2 的 runChatLoop）先做再传入
 //   - MECHANISM_TOOLS_BY_ROLE 逐字照计划 Global Constraints 的「角色 → 工具」表写死；
 //     Task 5 落目录分层后会加一条「表内名字 ⊆ MECHANISM_TOOL_NAMES」的回归锁
 //   - complete_task（submit_task 的废弃别名）不在任何角色的表里——对任何角色都不可见，
@@ -36,10 +36,16 @@ export function resolveRuntimeRoles(input: {
   hasSessionSubs: boolean;
   executorTaskActive: boolean;
 }): RuntimeRoles {
+  // 各角色的判定入参一览——展开序由 ROLE_ORDER 单点决定（与 mechanismToolsFor 同源，不分叉）
+  const flagByRole: Record<RuntimeRole, boolean> = {
+    leader: input.hasSessionSubs,
+    sub_agent: input.dispatchContext,
+    executor: input.executorTaskActive,
+  };
   const roles = new Set<RuntimeRole>();
-  if (input.hasSessionSubs) roles.add('leader');
-  if (input.dispatchContext) roles.add('sub_agent');
-  if (input.executorTaskActive) roles.add('executor');
+  for (const role of ROLE_ORDER) {
+    if (flagByRole[role]) roles.add(role);
+  }
   return roles;
 }
 
@@ -73,6 +79,9 @@ export function mechanismToolsFor(roles: RuntimeRoles): string[] {
  * 上述四个条件，不叠列表默认的归档过滤。
  */
 export function hasActiveBoardTask(sessionId: string): boolean {
+  // 空串守卫：listTasks 对 executionSessionId 做真值判断，空串等于不过滤（跨会话泄漏）
+  // ——与同类探针 getSessionDispatchScope 的空 id 守卫同一先例
+  if (!sessionId) return false;
   const candidates = listTasks({
     executionSessionId: sessionId,
     excludeOrigin: 'dispatch',
