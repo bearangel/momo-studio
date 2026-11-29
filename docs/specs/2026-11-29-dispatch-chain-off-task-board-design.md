@@ -100,13 +100,14 @@ agent 编辑器把这 15 个全摆在「任务」类里让人勾。于是：队�
 |---|---|---|
 | 派发链落定 completed | `electron/src/main/task/lifecycle-runs.ts`（任务 / run 状态的唯一写者） | 新增服务函数：要求活动 run 在 `running`，在**同一个事务**里走完两步——任务行 `in_progress → submitted → completed`、run `running → submitted → accepted`（全部是状态机既有的合法边，状态机与它的回归锁不改），写 `deliverable_json`（摘要 = 回执正文前 200 字）与 `submitted_at` / `accepted_at`；**不建任何 `human_requests` 行**；**只发最终事件** `task:runChanged(accepted)`，不发 `submitted` 事件 |
 | 账本投影 | `electron/src/main/agent/dispatch-task-ledger.ts` `ledgerSettleDispatch` | `outcome === 'completed'` 改调上述函数（今天调 `submitRun`）。`row.status === 'submitted'` 的幂等闸（376–380）改为不变量违例：记 warn 后按终态处理 |
+| 工具侧提交 | `electron/src/main/task/lifecycle-runs.ts` `submitRun` | 派发来源在入口直接转上述落定函数（P1 过渡期子 agent 仍看得到 `submit_task`；P2 起对子 agent 不可见，此分支保留作纵深防御） |
 | followup 复位 | `electron/src/main/agent/agent-runner.ts:856-875`、`dispatch-task-ledger.ts` 的 followup 分支 | 不再需要处理 `submitted` 的派发行（迁移后不存在）。对 `completed` 行的 followup 复活走既有 `authoritativeReset`，不变 |
 | 周期判定 | `electron/src/main/agent/cycle-guard.ts` | `UndecidedChainState` 去掉 `'submitted'`。「未表态」只剩在途、等主 agent 裁决、等用户答复三类 |
 | 周期闭合登记 | `electron/src/main/agent/cycle-lifecycle.ts`（b0 未决链收口登记） | 去掉针对已提交链的「周期硬超时未表态，升级人工」；等裁决 / 等答复链的登记不变 |
 | 汇总卡 | `electron/src/main/agent/cycle-summary.ts` | 判定类别去掉「验收 / 驳回 / 升级人工（已提交）」，改为已返回 / 失败 / 已中断（随周期结束被中止的等待链单列） |
 | 收尾提醒 | `router-service.ts`（D22 实现） | 去掉「已提交待验收」这一支；「等它裁决」「等用户答复但没登记问题包」两支不变 |
 | 交接行 | `router-service.ts:2988-2992`、`receipt-meta.ts`、`receipt-delivery.ts` | 不再生产「【待验收】」行与 `state:'submitted'` 标记；**读取与渲染路径保留**（历史行）。「【需裁决】」两行不变 |
-| 人工请求面板 | `electron/src/main/task/human.ipc.handlers.ts:144`、`renderer/src/components/layout/MiddlePanel.tsx:58` | 去掉派发链已提交的标记项「交付等待裁决（本机任务不在会话内裁决）」 |
+| 会话列表注意态 | `electron/src/main/task/human.ipc.handlers.ts:144`、`renderer/src/ipc/types.d.ts:732`、`renderer/src/components/layout/RoomList.tsx:96` | 去掉派发链已提交的标记 `dispatchSubmitted` 及其「验收中」注意态。`MiddlePanel` 的「交付等待裁决」提示属于用户任务的验收，**不动**（设计稿初版误把它列在这里，写计划时更正） |
 | 终态文案 | `renderer/src/lib/sub-agent-entry.ts` `TERMINAL_VISUAL` | `completed`：「已验收」→「已返回」 |
 
 **回执**：链落定即落回执行并投递（不变）。完成回执的尾部指引（`router-service.ts:2710-2717`）去掉「等待你验收：通过用 accept_task…打回用 reject_task…」；可保留一句追问提示（`dispatch_followup`）。失败 / 已被停止回执的尾部不变。**顺带修一个既有缺陷**：子 agent 在回合内调用了 `fail_task`（run 已落 `failed`）但终文非空时，回合末的回执仍按 `completed` 投递（`runtime-entry.ts:2770-2776` 只看终文）——队长会收到「已完成」。本期改为：回合内调用过 `fail_task` → 回执按 `failed` 投递。
@@ -263,6 +264,8 @@ agent 编辑器把这 15 个全摆在「任务」类里让人勾。于是：队�
 | D8 | 存量定义里的机制工具引用不清、读侧剔除；Momo 的两个验收工具例外（新迁移整列替换） | 设计者裁定：照 087 先例，旧迁移不改 |
 | D11 | 「执行者」按 runtime 运行期判定，不按单回合 | 设计者裁定（评审者指出）：回合级任务标识只在开场回合携带，按回合判会让执行者在人工答复之后拿不到 `submit_task` |
 | D12 | 本期顺带修「子 agent 调 `fail_task` 后回执仍是 completed」的既有缺陷 | 设计者裁定（评审者指出）：本设计把 `fail_task` 定为子 agent 的失败通道，回执却报完成则该通道形同虚设；改动小（回合末回执状态判定 + 一条锁） |
+| D13 | `submitRun` 对派发来源在入口直接转落定函数（写 P1 计划时补） | 设计者裁定：P1 期间子 agent 仍看得到 `submit_task`（隐藏是 P2），只改账本投影的话子 agent 一调提交链又会停在待验收 |
+| D14 | 终态文案「已返回」从 P3 提前到 P1（写 P1 计划时补） | 设计者裁定：P1 合入后链直接完成，条目若仍显示「已验收」会误导 |
 
 ## 附录 B：改动坐标（供计划者核对；以读码为准）
 
@@ -292,7 +295,7 @@ agent 编辑器把这 15 个全摆在「任务」类里让人勾。于是：队�
 - `renderer/src/components/task-board/`：`TaskBoardView.tsx`（105、207、245–254）、`BoardCard.tsx`（122、146、276）、`TaskDetailPanel.tsx`（167、337）、`ArchivePanel.tsx`（77、266）、`useGroupActions.tsx`（54）、`GroupManageList.tsx`（201）、`TaskSidebarPanel.tsx`
 - `renderer/src/lib/task-status.ts`（159–160）、`renderer/src/lib/sub-agent-entry.ts`（130–143）
 - `renderer/src/lib/turn-reconcile.ts`
-- `renderer/src/components/layout/MiddlePanel.tsx`（58）
+- `renderer/src/components/layout/RoomList.tsx`（96）、`renderer/src/ipc/types.d.ts`（732）
 - `renderer/src/components/agent/ToolPickerPanel.tsx`、`CapabilityTabs.tsx`、`AgentCreateWizard.tsx`
 - 会话消费方（不改，靠回归锁 4 保护）：`renderer/src/components/im/RunPanel.tsx`（180）、`AgentReplyGroup.tsx`（254）、`MessageList.tsx`（85）、`renderer/src/components/layout/RightDock.tsx`（45）
 
