@@ -1,16 +1,28 @@
 // electron/tests/task/lifecycle-runs-dispatch-complete.test.ts
 //
 // completeDispatchChain 派发链落定契约锁（spec 2026-11-29-dispatch-chain-off-task-board
-// §5.2、D1：「交回即完成」——提交与自动验收同事务走完，只发最终事件，真实 DB 无 mock）：
+// §5.2、D1、§3 反目标：「交回即完成」——提交与自动验收同事务走完，「待验收」对
+// 任何观察者（runChanged / 插件事件流）不可见，真实 DB 无 mock）：
 //   1) 全链落定：run running→submitted→accepted + 任务行 in_progress→submitted→completed
 //      （submittedAt/acceptedAt/completedAt 时间戳、交付摘要、outcome=agent_submitted 落账）
-//   2) 只发最终事件：runChanged 仅 accepted；不建 human_requests 行
-//   3) 重复落定：第二次抛「无活动 run」，行不变（交付载荷不被覆盖）
-//   4) 非 dispatch origin → 「不是派发链」人话拒，零写入
-//   5) paused → 「已暂停」人话拒，零副作用
-//   6) 无活动 run → 「无活动 run」人话拒
-//   7) run 已 submitted（不变量违例形态，仅测试直写）→ 「不应停在待验收」人话拒
-//   8) 有未决非验收请求 → 「未决人工请求」人话拒
+//   2) 只发最终事件：runChanged 仅 accepted（taskId/runId 逐字段）；不建 human_requests 行
+//   3) 中间态不发插件事件：事件流只有 completed 两步（taskStatusChanged + taskCompleted），
+//      无任何 status==='submitted' 的插件事件（repo.transitionTaskStatus emitPluginEvents 开关）
+//   4) 不调 emitRemoteIntervene：远程干预桥零事件
+//   5) 不调 spawnNextInstanceIfRecurring：循环链落定后续期不触发（不插子实例、不归档）
+//   6) 重复落定：第二次抛「无活动 run」，行不变（交付载荷不被覆盖）
+//   7) 非 dispatch origin → 「不是派发链」人话拒，零写入
+//   8) paused（经生产入口 pauseForTask）→ 「已暂停」人话拒，零副作用
+//   9) 无活动 run → 「无活动 run」人话拒
+//   10) run 已 submitted（不变量违例形态，仅测试直写）→ 「不应停在待验收」人话拒
+//   11) run waiting_human（正常等人态）→ 逐字文案「正在等待人工答复，不能落定」
+//   12) 任务行与 run 不一致（任务行 waiting_human、run running）→ 逐字文案「状态为 waiting_human」
+//   13) 任务不存在 → 逐字文案「任务 nope 不存在」
+//   14) 有未决非验收请求（绑 run 的 question）→ 「未决人工请求」人话拒
+//   15) 只绑 task 的未决请求（tool_gate 无 runId、run 仍 running）→ 「未决人工请求」人话拒
+//       （按任务计数闸——插件 humanGate.create 落行形态）
+//   16) 事务原子性：completed 步被 SQLite 触发器 RAISE(ABORT) 中止 → 全量回滚，
+//       runChanged / remoteIntervene 两通道零事件
 // 隔离：沿 lifecycle-runs-submit.test.ts 形态——每 case 独立 tmp 目录 + closeDb。
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
@@ -18,14 +30,19 @@ import path from 'node:path';
 import os from 'node:os';
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
-import { insertTask, getTask, transitionTaskStatus } from '../../src/main/storage/tasks/repo';
+import { insertTask, getTask, transitionTaskStatus, listTasks } from '../../src/main/storage/tasks/repo';
 import { insertSession } from '../../src/main/storage/sessions/repo';
 import { getActiveRun, listRuns, updateRun } from '../../src/main/storage/tasks/runs-repo';
 import { insertHumanRequest, listByTask } from '../../src/main/storage/tasks/human-requests-repo';
+import { wirePluginEventSources } from '../../src/main/plugin/event-sources';
+import { getPluginBus } from '../../src/main/plugin/bus-instance';
 import {
   startRun,
+  pauseForTask,
   completeDispatchChain,
   setTaskRunChangedSink,
+  setRemoteInterveneSink,
+  type TaskRunChangedEvent,
 } from '../../src/main/task/lifecycle-runs';
 
 const tmpRoot = path.join(
@@ -89,13 +106,51 @@ describe('completeDispatchChain 派发链落定', () => {
     expect(run.outcome).toBe('agent_submitted');
   });
 
-  it('只发最终事件：runChanged 仅 accepted；不建人工请求', () => {
+  it('只发最终事件：runChanged 仅 accepted（taskId/runId 逐字段）；不建人工请求', () => {
     const taskId = seedRunningChain();
-    const seen: string[] = [];
-    setTaskRunChangedSink((e) => { seen.push(e.status); });
+    const seen: TaskRunChangedEvent[] = [];
+    setTaskRunChangedSink((e) => { seen.push(e); });
     try { completeDispatchChain(taskId, { summary: 'x' }); } finally { setTaskRunChangedSink(null); }
-    expect(seen).toEqual(['accepted']);
+    const run = listRuns(taskId).at(-1)!;
+    expect(seen).toEqual([{ taskId, runId: run.id, status: 'accepted' }]);
     expect(listByTask(taskId)).toEqual([]);
+  });
+
+  it('中间态不发插件事件：事件流只有 completed 两步，无任何 submitted', () => {
+    const taskId = seedRunningChain();
+    const seen: Array<{ event: string; payload: unknown }> = [];
+    wirePluginEventSources(getPluginBus(), (event, payload) => { seen.push({ event, payload }); });
+    try { completeDispatchChain(taskId, { summary: 'x' }); } finally {
+      // 恢复缺省接线（no-op emit），收集器不漏到别的用例
+      wirePluginEventSources(getPluginBus(), () => undefined);
+    }
+    const statuses = seen.flatMap((e) => {
+      const p = e.payload as { status?: unknown } | null;
+      return typeof p?.status === 'string' ? [p.status] : [];
+    });
+    expect(statuses).not.toContain('submitted');
+    expect(seen).toEqual([
+      { event: 'taskStatusChanged', payload: { id: taskId, status: 'completed' } },
+      { event: 'taskCompleted', payload: { id: taskId, status: 'completed' } },
+    ]);
+  });
+
+  it('不调 emitRemoteIntervene：远程干预桥零事件', () => {
+    const taskId = seedRunningChain();
+    const seen: unknown[] = [];
+    setRemoteInterveneSink((e) => { seen.push(e); });
+    try { completeDispatchChain(taskId, { summary: 'x' }); } finally { setRemoteInterveneSink(null); }
+    expect(seen).toEqual([]);
+  });
+
+  it('不调 spawnNextInstanceIfRecurring：循环链落定后续期不触发（不插子实例、不归档）', () => {
+    const taskId = seedRunningChain({ recurrenceRule: 'daily@09:00' });
+    completeDispatchChain(taskId, { summary: 'x' });
+    // 续期若发生：插新实例 + 归档旧行（recurrence.ts）——两处都不许出现
+    const all = listTasks({ workspaceId: 'ws1', archived: 'all' });
+    expect(all).toHaveLength(1);
+    expect(all[0]!.id).toBe(taskId);
+    expect(all[0]!.archivedAt).toBeNull();
   });
 
   it('重复落定：第二次抛「无活动 run」，行不变', () => {
@@ -117,9 +172,9 @@ describe('completeDispatchChain 派发链落定', () => {
     expect(getActiveRun(taskId)!.deliverableJson).toBeNull();
   });
 
-  it('前置拒绝：已暂停 → 抛「已暂停」，零副作用', () => {
+  it('前置拒绝：已暂停（生产入口 pauseForTask）→ 抛「已暂停」，零副作用', () => {
     const taskId = seedRunningChain();
-    transitionTaskStatus(taskId, 'paused');
+    pauseForTask(taskId);
     expect(() => completeDispatchChain(taskId, { summary: 'x' })).toThrow(/已暂停/);
     // pauseForTask 只动任务态不动 run——零副作用断言
     expect(getTask(taskId)!.status).toBe('paused');
@@ -149,12 +204,87 @@ describe('completeDispatchChain 派发链落定', () => {
     expect(getActiveRun(taskId)!.deliverableJson).toBeNull();
   });
 
-  it('前置拒绝：有未决人工请求 → 抛「未决人工请求」，零副作用', () => {
+  it('前置拒绝：run 等待人工答复（waiting_human，正常等人态）→ 逐字文案', () => {
     const taskId = seedRunningChain();
-    seedPendingQuestion(taskId, getActiveRun(taskId)!.id);   // 同文件既有夹具形态（insertHumanRequest kind=question）
+    // 正常等人形态：run + 任务行都 waiting_human（enterWaitingHuman 语义，测试直写造形态）
+    updateRun(getActiveRun(taskId)!.id, { status: 'waiting_human' });
+    transitionTaskStatus(taskId, 'waiting_human');
+    expect(() => completeDispatchChain(taskId, { summary: 'x' })).toThrow(
+      `任务 ${taskId} 的 run 正在等待人工答复，不能落定`,
+    );
+    expect(getActiveRun(taskId)!.deliverableJson).toBeNull();
+  });
+
+  it('前置拒绝：任务行与 run 不一致（任务行 waiting_human、run running）→ 逐字文案', () => {
+    const taskId = seedRunningChain();
+    transitionTaskStatus(taskId, 'waiting_human'); // 只动任务行——run 仍 running
+    expect(() => completeDispatchChain(taskId, { summary: 'x' })).toThrow(
+      `任务 ${taskId} 状态为 waiting_human，派发链只能从执行中落定`,
+    );
+    expect(getActiveRun(taskId)!.status).toBe('running');
+  });
+
+  it('前置拒绝：任务不存在 → 逐字文案', () => {
+    expect(() => completeDispatchChain('nope', { summary: 'x' })).toThrow('任务 nope 不存在');
+  });
+
+  it('前置拒绝：有未决人工请求（绑 run 的 question）→ 抛「未决人工请求」，零副作用', () => {
+    const taskId = seedRunningChain();
+    seedPendingQuestion(taskId, getActiveRun(taskId)!.id);
     expect(() => completeDispatchChain(taskId, { summary: 'x' })).toThrow(/未决人工请求/);
     expect(getTask(taskId)!.status).toBe('in_progress');
     expect(getActiveRun(taskId)!.status).toBe('running');
     expect(getActiveRun(taskId)!.deliverableJson).toBeNull();
+  });
+
+  it('前置拒绝：只绑 task 的未决请求（tool_gate 无 runId、run 仍 running）→ 抛「未决人工请求」', () => {
+    const taskId = seedRunningChain();
+    // 插件 humanGate.create 落行形态：tool_gate 带 taskId、无 runId、不
+    // enterWaitingHuman——run 仍 running、任务行仍 in_progress，按任务计数才能闸住
+    insertHumanRequest({
+      sessionId: execSessionId,
+      kind: 'tool_gate',
+      title: '写目录授权',
+      taskId,
+      runId: null,
+    });
+    expect(() => completeDispatchChain(taskId, { summary: 'x' })).toThrow(/未决人工请求/);
+    expect(getTask(taskId)!.status).toBe('in_progress');
+    expect(getActiveRun(taskId)!.status).toBe('running');
+    expect(getActiveRun(taskId)!.deliverableJson).toBeNull();
+    expect(listByTask(taskId)).toHaveLength(1); // 请求行原样保留
+  });
+
+  it('事务原子性：completed 步被触发器 RAISE(ABORT) 中止 → 全量回滚，两通道零事件', () => {
+    const taskId = seedRunningChain();
+    const runChanged: TaskRunChangedEvent[] = [];
+    const remote: unknown[] = [];
+    setTaskRunChangedSink((e) => { runChanged.push(e); });
+    setRemoteInterveneSink((e) => { remote.push(e); });
+    // 临时触发器逼事务中途失败：任务行 UPDATE 到 completed 即中止（finally 必删）
+    getDb().exec(`
+      CREATE TRIGGER block_dispatch_complete
+      BEFORE UPDATE OF status ON tasks
+      WHEN NEW.status = 'completed'
+      BEGIN
+        SELECT RAISE(ABORT, '原子性锁：completed 更新被触发器中止');
+      END
+    `);
+    try {
+      expect(() => completeDispatchChain(taskId, { summary: 'x' })).toThrow(/原子性锁/);
+    } finally {
+      getDb().exec('DROP TRIGGER IF EXISTS block_dispatch_complete');
+      setTaskRunChangedSink(null);
+      setRemoteInterveneSink(null);
+    }
+    // 全量回滚：run 仍 running（无交付落账）、任务行仍 in_progress、三个时间戳均未落
+    expect(getActiveRun(taskId)!.status).toBe('running');
+    expect(getActiveRun(taskId)!.deliverableJson).toBeNull();
+    const task = getTask(taskId)!;
+    expect(task.status).toBe('in_progress');
+    expect([task.submittedAt, task.acceptedAt, task.completedAt]).toEqual([null, null, null]);
+    // 两通道零事件：runChanged 在事务提交后才发（未到）；远程干预桥从不发
+    expect(runChanged).toEqual([]);
+    expect(remote).toEqual([]);
   });
 });

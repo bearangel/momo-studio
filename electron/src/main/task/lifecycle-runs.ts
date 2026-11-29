@@ -39,6 +39,7 @@ import {
 import {
   supersedePendingByRun,
   countPendingNonAcceptance,
+  countPendingNonAcceptanceByTask,
   cancelPendingByTask,
   cancelPendingBySession,
   insertHumanRequest,
@@ -645,18 +646,27 @@ export async function submitRun(id: string, opts: DeliverableInput): Promise<voi
  *   校验：updateRun 每次从库内读当前态，同事务内第二步读到第一步写入的
  *   submitted，submitted→accepted 合法边照走）。
  *
- * 只发最终事件的理由（D1）：四步写入同事务、提交前「待验收」对外不可见，
- * 若再补发 submitted 事件，消费方会对一个已经不存在的中间态做无效刷新——
- * 故事务提交后只发 `task:runChanged(accepted)` 一个事件。同样不建
- * `human_requests` 行（队长不是 human，验收归属 §5.4 既有裁定）、不调
- * `emitRemoteIntervene`（无跨节点提交上报面）、不调
+ * 「待验收」对任何观察者不可见（设计稿 §3 反目标：事件流、行快照、界面都
+ * 看不到派发链处于 submitted）——两条事件通道分别处理：
+ *   - task:runChanged 推送通道：四步写入同事务、提交前对外不可见，事务提交
+ *     后只发 accepted 一个事件——若补发 submitted，消费方会对一个已消失的
+ *     中间态做无效刷新；
+ *   - 插件事件总线：中间步（任务行 → submitted）经 transitionTaskStatus 的
+ *     emitPluginEvents:false 静默（提交即验收的瞬间行已是 completed，
+ *     taskStatusChanged{submitted} 只会误导订阅方）；最终步（→ completed）
+ *     照常发 taskStatusChanged / taskCompleted。
+ * 同样不建 `human_requests` 行（队长不是 human，验收归属 §5.4 既有裁定）、
+ * 不调 `emitRemoteIntervene`（无跨节点提交上报面）、不调
  * `spawnNextInstanceIfRecurring`（循环续期是用户任务 completed 钩子，派发
  * 链不越权触发）。
  *
- * 前置校验顺序（故意先 run 后任务行）：origin → paused → 活动存在且 running
- * → 任务行 in_progress → 无未决非验收请求——「run 已 submitted」的不变量
- * 违例形态命中 run 校验文案；任务行与 run 不一致的其余形态命中任务行校验
- * 文案。同步函数；交付摘要截断（回执正文前 200 字）归调用方处理。
+ * 严格契约：任务行两步直走 transitionTaskStatus（非法边抛错回滚整个事务，
+ * 不用 projectTaskStatus 投影守卫的静默跳过）。前置校验顺序（故意先 run 后
+ * 任务行）：origin → paused → 活动存在且 running（waiting_human 是正常等人
+ * 态、答复后回 running，人话区别于违例；submitted 等其余非 running 态按
+ * 不变量违例文案）→ 任务行 in_progress → 无未决非验收请求（按任务计数——
+ * 覆盖只绑 task 不绑 run 的落行形态，如插件 humanGate 的 tool_gate 行）。
+ * 同步函数；交付摘要截断（回执正文前 200 字）归调用方处理。
  * 调用方：账本投影 ledgerSettleDispatch / submitRun 的 dispatch 入口分支
  * （P1 后续任务接线）。
  */
@@ -671,13 +681,20 @@ export function completeDispatchChain(taskId: string, opts: DeliverableInput): v
     throw new Error(`任务 ${taskId} 已暂停，先恢复或取消`);
   }
   const active = requireActiveRun(taskId);
+  if (active.status === 'waiting_human') {
+    // 正常等人态（HITL 挂起）：不是违例，答复后会回 running——人话区别于下面的不变量文案
+    throw new Error(`任务 ${taskId} 的 run 正在等待人工答复，不能落定`);
+  }
   if (active.status !== 'running') {
     throw new Error(`任务 ${taskId} 的 run 已处于 ${active.status}——派发链不应停在待验收（不变量违例）`);
   }
   if (task.status !== 'in_progress') {
     throw new Error(`任务 ${taskId} 状态为 ${task.status}，派发链只能从执行中落定`);
   }
-  const pending = countPendingNonAcceptance(active.id);
+  // 未决请求按任务计数：只绑 task 不绑 run 的落行形态（插件 humanGate.create——
+  // tool_gate 带 taskId、无 runId、不 enterWaitingHuman，run 照常 running）
+  // 在 run 口径计数下恒为 0，会把带未决请求的链误落定成完成
+  const pending = countPendingNonAcceptanceByTask(taskId);
   if (pending > 0) {
     throw new Error(`任务 ${taskId} 有 ${pending} 条未决人工请求，请先处理未决请求后再落定`);
   }
@@ -691,11 +708,14 @@ export function completeDispatchChain(taskId: string, opts: DeliverableInput): v
       deliverableJson: JSON.stringify({ summary: opts.summary, files, artifacts }),
       outcome: 'agent_submitted',
     });
-    projectTaskStatus(taskId, 'submitted', { submittedAt: now });
+    // 中间步：不发插件事件（见头注释「待验收不可见」）；直走 transitionTaskStatus，
+    // 非法边抛错回滚整个事务（严格契约，不用投影守卫的静默跳过）
+    transitionTaskStatus(taskId, 'submitted', { submittedAt: now }, { emitPluginEvents: false });
     updateRun(active.id, { status: 'accepted', endedAt: now });
-    projectTaskStatus(taskId, 'completed', { acceptedAt: now, completedAt: now });
+    // 最终步：→ completed 照常发插件事件（taskStatusChanged / taskCompleted）
+    transitionTaskStatus(taskId, 'completed', { acceptedAt: now, completedAt: now });
   })();
-  // 「待验收」不可见（§5.2）：事务提交后只发最终事件，不发 submitted
+  // runChanged 推送通道「待验收」不可见（§5.2）：事务提交后只发最终事件，不发 submitted
   emitRunChanged(taskId, active.id, 'accepted');
 }
 

@@ -427,17 +427,32 @@ function taskCompletedStatus(to: string): PluginHookEventLite {
 }
 type PluginHookEventLite = 'taskCompleted' | 'taskStatusChanged';
 
+/** transitionTaskStatus 可选项（第四参；缺省零变化——现有调用点无需改动） */
+export interface TransitionTaskStatusOpts {
+  /**
+   * 是否发插件事件（缺省 true）。false 仅供派发链落定的中间步（任务行 →
+   * submitted）：设计稿 2026-11-29-dispatch-chain-off-task-board §3 反目标
+   * 「任何观察者（事件流、行快照、界面）看得到派发链处于 submitted」——
+   * 提交即验收在同一事务内走完，submitted 只存在于事务内部，事件流不得
+   * 广播这个随事务提交即消失的中间态（最终步 → completed 照常发）。
+   */
+  emitPluginEvents?: boolean;
+}
+
 export function transitionTaskStatus(
   id: string,
   to: TaskStatus,
   extraPatch?: Partial<TaskRow>,
+  opts?: TransitionTaskStatusOpts,
 ): TaskRow {
   const current = getTask(id);
   if (!current) throw new Error(`task ${id} 不存在`);
   assertTransition(current.status, to);
   updateTask(id, { ...extraPatch, status: to });
-  emitPluginEvent('taskStatusChanged', { id, status: to });
-  emitPluginEvent(taskCompletedStatus(to), { id, status: to });
+  if (opts?.emitPluginEvents !== false) {
+    emitPluginEvent('taskStatusChanged', { id, status: to });
+    emitPluginEvent(taskCompletedStatus(to), { id, status: to });
+  }
   return getTask(id)!;
 }
 
