@@ -483,11 +483,11 @@ describe('①②④ 等待批注入 / 非挂起退化（runChatLoop 级·wait_ch
       round2.some((m) => m.role === 'user' && m.content.includes('[用户中途补充]') && m.content.includes('目标平台是 Windows')),
     ).toBe(true);
     const waitMsg = round2.find((m) => m.role === 'tool' && m.toolCallId === 'cW')!;
-    // 真实回执，不是 injected 标记：done[0] 带回执原文 + completed 的验收指引
+    // 真实回执，不是 injected 标记：done[0] 带回执原文 + completed 的交回附注
     const parsed = JSON.parse(waitMsg.content) as WaitChainsResult;
     expect(parsed.done).toHaveLength(1);
     expect(parsed.done[0]).toMatchObject({ taskId, status: 'completed', body: '结果A' });
-    expect(parsed.notes.some((n) => n.includes(taskId) && n.includes('accept_task'))).toBe(true);
+    expect(parsed.notes.some((n) => n.includes(taskId) && n.includes('dispatch_followup'))).toBe(true);
     expect(loopResult).toContain('结合补充继续');
   });
 });

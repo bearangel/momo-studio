@@ -21,7 +21,7 @@
 // P1 Task 7（设计 2026-11-24 §6.5）：准入从「本流被中断的链」扩为「本会话
 // 当前周期的链集」——集外 / 已返回过的链 / 裁决等待中的链三种都必须立即
 // 返回，绝不注册等待（挂住的等待只能靠硬超时解）；completed 条目在 notes
-// 追加一行验收指引（accept_task）。
+// 追加一行交回附注（dispatch_followup 入口）。
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 repo；mock 只落进程
 // 边界（process.send / llm-provider / electron BrowserWindow）与 RouterService
@@ -245,9 +245,9 @@ describe('②③④ wait_chains 执行体（dispatch-wait 级）', () => {
     ]);
     expect(result).toBeDefined();
     expect(result!.done).toEqual([{ taskId, status: 'completed', body: '结果A', toolCallsUsed: 2 }]);
-    // completed 条目在 notes 追加一行验收指引（设计 §6.5——与 §6.2 附注同文）
+    // completed 条目在 notes 追加一行交回附注（与 §6.2 附注同文——交回即结束）
     expect(result!.notes).toHaveLength(1);
-    expect(result!.notes[0]).toContain('accept_task');
+    expect(result!.notes[0]).toContain('dispatch_followup');
     expect(result!.notes[0]).toContain(taskId);
     // 「不该等的一律立即返回」：不注册等待
     expect(__pendingWaitCountForTest()).toBe(0);
@@ -321,9 +321,9 @@ describe('②③④ wait_chains 执行体（dispatch-wait 级）', () => {
     expect(result!.done[1]).toEqual({ taskId: ids[1]!, status: 'completed', body: '结果二', toolCallsUsed: 1 });
     expect(result!.done[2]).toMatchObject({ status: 'failed' });
     expect(result!.done[2]!.body).toContain('失败正文三');
-    // 两条 completed（缓存即时 + 注册等待）各带一行验收指引；failed 不带
+    // 两条 completed（缓存即时 + 注册等待）各带一行交回附注；failed 不带
     expect(result!.notes).toHaveLength(2);
-    expect(result!.notes.every((n) => n.includes('accept_task'))).toBe(true);
+    expect(result!.notes.every((n) => n.includes('dispatch_followup'))).toBe(true);
     // 三链消费确认全部发出（等待注册路径 settle 即 ack——handleTaskReply 既有语义）
     for (const id of ids) {
       expect(ackContents().some((c) => c.task_id === id)).toBe(true);
@@ -356,10 +356,10 @@ describe('②③④ wait_chains 执行体（dispatch-wait 级）', () => {
     expect(result!.done.map((d) => d.taskId)).toEqual([idA, 't-left']);
     expect(result!.done[0]).toMatchObject({ status: 'completed', body: '前台A结果', toolCallsUsed: 3 });
     expect(result!.done[1]).toMatchObject({ status: 'completed', body: '在途结果', toolCallsUsed: 1 });
-    // 集外链：note 不整体失败（gather not_found 先例）；两条 completed 各带一行验收指引
+    // 集外链：note 不整体失败（gather not_found 先例）；两条 completed 各带一行交回附注
     expect(result!.notes.filter((n) => n.includes('ghost-9'))).toHaveLength(1);
     expect(result!.notes.filter((n) => n.includes('ghost-9'))[0]).toContain('不存在');
-    expect(result!.notes.filter((n) => n.includes('accept_task'))).toHaveLength(2);
+    expect(result!.notes.filter((n) => n.includes('dispatch_followup'))).toHaveLength(2);
   });
 
   it('④ 无周期语境（会话不在周期表）：一切链集外 → note 拒绝，不注册等待', async () => {
@@ -456,7 +456,7 @@ describe('②③④ wait_chains 执行体（dispatch-wait 级）', () => {
     handleTaskReply({ task_id: 't-old', status: 'completed', body: '旧链结果', tool_calls_used: 3 });
     await expect(p).resolves.toEqual({
       done: [{ taskId: 't-old', status: 'completed', body: '旧链结果', toolCallsUsed: 3 }],
-      notes: [expect.stringContaining('accept_task')],
+      notes: [expect.stringContaining('dispatch_followup')],
     });
     expect(__pendingWaitCountForTest()).toBe(0);
   });
@@ -479,7 +479,7 @@ describe('②③④ wait_chains 执行体（dispatch-wait 级）', () => {
     applyCycleContext(sessChatId, 7, ['t-done']);
     cacheReplayReceipts([{ taskId: 't-done', status: 'completed', body: '上一轮的结果', toolCallsUsed: 2 }]);
 
-    // wait_chains：缓存命中 → done 条目立即返回 + 验收指引行；已出结果的链
+    // wait_chains：缓存命中 → done 条目立即返回 + 交回附注行；已出结果的链
     // 绝不注册等待（挂住的等待只能靠硬超时解）
     let result: WaitChainsResult | undefined;
     await Promise.race([
@@ -490,7 +490,7 @@ describe('②③④ wait_chains 执行体（dispatch-wait 级）', () => {
     ]);
     expect(result).toBeDefined();
     expect(result!.done).toEqual([{ taskId: 't-done', status: 'completed', body: '上一轮的结果', toolCallsUsed: 2 }]);
-    expect(result!.notes).toEqual([expect.stringContaining('accept_task')]);
+    expect(result!.notes).toEqual([expect.stringContaining('dispatch_followup')]);
     expect(__pendingWaitCountForTest()).toBe(0);
   });
 
@@ -512,7 +512,7 @@ describe('②③④ wait_chains 执行体（dispatch-wait 级）', () => {
     ]);
     expect(result).toBeDefined();
     expect(result!.done).toEqual([{ taskId, status: 'completed', body: '结果A', toolCallsUsed: 2 }]);
-    expect(result!.notes).toEqual([expect.stringContaining('accept_task')]);
+    expect(result!.notes).toEqual([expect.stringContaining('dispatch_followup')]);
     expect(__pendingWaitCountForTest()).toBe(0);
   });
 
@@ -540,7 +540,7 @@ describe('②③④ wait_chains 执行体（dispatch-wait 级）', () => {
     expect(result!.done).toEqual([
       { taskId, status: 'needs_input', body: '需要你裁决：方案 A 还是 B？', toolCallsUsed: 1 },
     ]);
-    expect(result!.notes).toEqual([]); // 非完成态——无验收指引行
+    expect(result!.notes).toEqual([]); // 非完成态——无交回附注行
     expect(__pendingWaitCountForTest()).toBe(0);
     // 消费确认（防主进程空闲补投唤醒）
     expect(ackContents().some((c) => c.task_id === taskId)).toBe(true);
@@ -787,7 +787,7 @@ describe('① wait_chains 非空结果回填（runChatLoop 级特征锁——退
     expect(loopResult).toContain('三链结果已收齐，汇总回复');
 
     // 回注核心断言：第二轮上下文的 tool 消息 = WaitChainsResult JSON，
-    // done 含各链全文（顺序即入参顺序），completed 各带一行验收指引
+    // done 含各链全文（顺序即入参顺序），completed 各带一行交回附注
     const round2 = chatStreamMessages()[1]!;
     const waitResultMsg = round2.find((m) => m.role === 'tool' && m.toolCallId === 'cW');
     expect(waitResultMsg).toBeDefined();
@@ -797,7 +797,7 @@ describe('① wait_chains 非空结果回填（runChatLoop 级特征锁——退
     const bodies = parsed.done.map((d) => d.body);
     expect(bodies).toEqual(['结果一', '结果二', '结果三']);
     expect(parsed.notes).toHaveLength(3);
-    expect(parsed.notes.every((n) => n.includes('accept_task'))).toBe(true);
+    expect(parsed.notes.every((n) => n.includes('dispatch_followup'))).toBe(true);
 
     // 零独立唤醒：回执 settle 不产生任何 steer / 唤醒 chunk
     expect(steerChunks()).toHaveLength(0);
@@ -934,18 +934,18 @@ describe('① 主进程侧：消费确认与投递（RouterService 级，2026-11
 // completedSystemNote 文案锁——自 dispatch-result-shape.test.ts 迁入
 // （2026-11-26 派发不等待：该文件随 replyToToolResult 退役；附注仍被 wait_chains
 // 的 completed 条目 notes（上方 result!.notes 断言）与测试夹具 completed-tool-result
-// 消费，文案单源于此，逐字锁定防漂移）
+// 消费，文案单源于此，逐字锁定防漂移；Task 4 起为交回附注——不再教验收）
 // ══════════════════════════════════════════════════════════════════════════
 
-describe('completedSystemNote 验收附注（设计 2026-11-24 §6.2 原文 + Task 8 不等待结尾）', () => {
-  it('四处内插真实任务链 ID，不留占位符', () => {
+describe('completedSystemNote 交回附注（交回即结束 + dispatch_followup 入口）', () => {
+  it('taskId 内插真实任务链 ID，不留占位符', () => {
     const out = completedSystemNote('t-note');
     expect(out).toBe(
-      '---【系统附注】taskId=t-note。该子 agent 已提交交付，等待你验收：' +
-        '通过用 accept_task(t-note)；打回用 reject_task(t-note, reason)，' +
-        '打回后用 dispatch_followup(t-note, …) 下达返工要求，回复到达后系统会自动通知你。',
+      '---【系统附注】taskId=t-note。该子 agent 已交回结果；' +
+        '需要追问或返工，使用 dispatch_followup(t-note)。',
     );
     expect(out).not.toContain('<taskId>');
     expect(out).not.toContain('(taskId');
+    expect(out).not.toMatch(/accept_task|reject_task|等待你验收/);
   });
 });

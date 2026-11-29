@@ -224,10 +224,10 @@ function clearExecutorMocks(): void {
 
 // === 派发确认文案逐字锁（设计 2026-11-26 §6.2——前序评审延后项补锁） ===
 
-describe('派发确认文案逐字锁（设计 2026-11-26 §6.2）', () => {
-  it('dispatchAckText 逐字等于 §6.2 固定文案', () => {
+describe('派发确认文案逐字锁（派发不等待 §6.2 形状；Task 4 起去验收结尾）', () => {
+  it('dispatchAckText 逐字等于派出确认句', () => {
     expect(dispatchAckText('t-1', 'ui')).toBe(
-      '已派出：t-1（ui）。结果回来后系统会自动通知你，你不必在这里等。该子 agent 提交后需要你验收（accept_task / reject_task）。',
+      '已派出：t-1（ui）。结果回来后系统会自动通知你，你不必在这里等。',
     );
   });
 

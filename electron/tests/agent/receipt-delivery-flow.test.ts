@@ -1238,11 +1238,11 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
       expect.stringContaining('落库失败'),
       expect.objectContaining({ taskId: 't-1' }),
     );
-    // 锁本体 1：叫起正文自包含——带落库行全文的标志段（标题行 + 回执正文 + 验收指引）
+    // 锁本体 1：叫起正文自包含——带落库行全文的标志段（标题行 + 回执正文 + 交回附注）
     expect(body).toContain('【dispatch 回执自动送达】任务链 t-1（第 1 轮）');
     expect(body).toContain('--- 回执正文 ---');
     expect(body).toContain('做完了');
-    expect(body).toContain('accept_task(t-1)');
+    expect(body).toContain('dispatch_followup(t-1)');
     // 锁本体 2：尾行不再指回「上方回执行」的旧句（那一行不存在）；修复环 1
     // Minor：尾行文案对混合批次改准——只对未落库条目说「已附」、已落库条目
     // 仍指回「上方回执行」

@@ -2702,14 +2702,15 @@ export class RouterService {
       inner = h.body ?? '';
       listLine = firstNonEmptyLine(inner);
     }
-    // 尾部指引按状态细分（§6.3 / AL-R19）：完成 = 两段式验收指引（打回带
-    // dispatch_followup 返工入口）；需裁决的模板自含下达方式；止损判停
+    // 尾部指引按状态细分（§6.3 / AL-R19）：完成 = 交回即结束——附
+    // dispatch_followup 追问/返工入口（不再教验收，派发链摘出任务看板 P1
+    // Task 4）；需裁决的模板自含下达方式；止损判停
     //（userStopped——AL-R21 起含系统触发的重启）= 固定「不得重派」尾注——
     // 这是该指示唯一落库载体（自退役的 toPmReceipt 转发通道迁入，2026-11-27
     // AL-R19，各止损入口都带上）；其余失败沿用既有文案
     const tail =
       status === 'completed'
-        ? `该子 agent 已提交交付，等待你验收：通过用 accept_task(${chainIdText})；打回用 reject_task(${chainIdText}, reason)，打回后用 dispatch_followup(${chainIdText}, …) 下达返工要求。`
+        ? `该子 agent 已交回结果。如需追问或返工，使用 dispatch_followup(${chainIdText})；本通知已持久化到会话历史。`
         : status === 'needs_input'
           ? ''
           : h.userStopped === true
@@ -2824,7 +2825,7 @@ export class RouterService {
       // I-6：队列条目带**内层正文**（结果本身，needs_input 即裁决模板）——
       // 叫起清单行的「正文首行」是结果首行（§6.7 不重复落库包装标题）；
       // fullBody 带落库行全文——忙时注入用它（§6.8 自包含：busy 场景模型读
-      // 不到回执行，注入行缺 taskId 与验收指引即无法验收）
+      // 不到回执行，注入行缺 taskId 与追问/返工入口即无法继续）
       body: receipt.inner,
       fullBody: receipt.body,
       // B6：清单行的正文段由生成侧给定（裁决标题 / 第一个非空行）——投递
