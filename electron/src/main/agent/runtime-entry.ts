@@ -2784,13 +2784,14 @@ export async function runTaskChatLoop(
     if (dispatchContext) {
       // P2 裁决协议（spec §5.2）：回合内 request_adjudication 置位 → 回合以
       // needs_input 收尾，body 换装 adjudication 载荷（主进程侧队长路由分流
-      // 在后续任务接线）；未置位时维持既有 minor-6 语义（abort → failed /
-      // finalText 兜底）不变。
+      // 在后续任务接线）。
       // 失败回执（设计稿 D12）：回合内调过 fail_task → 回执按 failed 投递——
       // fail_task 是子 agent 的失败通道（任务行与 run 已落 failed），此前终文
       // 非空时回执错报 completed。判定序收敛到 dispatch-reply-status 单点
-      // 纯函数（判定表 6 行整体单测锁定）。stats.aborted 为可选 boolean，
-      // `=== true` 归一（undefined → 未 abort，语义同旧三元的 falsy 分支）。
+      // 纯函数（判定表整体单测锁定）：adjudication 之后依次 failed/aborted →
+      // failed（含 minor-6 的 abort → failed 语义）、finalText → completed、
+      // 空终文兜底 failed。stats.aborted 为可选 boolean，`=== true` 归一
+      //（undefined → 未 abort，语义同旧三元的 falsy 分支）。
       const replyStatus = resolveDispatchReplyStatus({
         adjudication: roundAdjudication !== null,
         failed: roundTaskFailed,

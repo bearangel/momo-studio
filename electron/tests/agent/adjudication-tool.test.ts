@@ -464,3 +464,116 @@ describe('request_adjudication → runTaskChatLoop needs_input 回执（spec §5
     ).rejects.toThrow(/request_human/);
   });
 });
+
+describe('fail_task 的回合级回执状态锁（设计稿 D12）', () => {
+  // 与上方裁决 describe 共用模块级 harness（makeConfig / makeContext /
+  // makeTaskConfig / stubMemoryProvider / sentIpc），此处只重复装 hook：
+  // process.send 捕获 + 内存桩 + exit 兜底。与直调 TaskTools 的用例不同，
+  // 本用例走真实 runTaskChatLoop（经 doExecuteTool 的 toolCtx 组装）——
+  // 信号注入（runCtx）与传播（toolCtx）任一行被拆，回执都会错报 completed，
+  // 用例即红（修复锁：先红后绿证据见 task-3 修复报告）。
+  let exitSpy: MockInstance<typeof process.exit>;
+  const originalSend = process.send;
+
+  beforeEach(() => {
+    sentChunks.length = 0;
+    sentIpc.length = 0;
+    vi.mocked(createLLMProvider).mockReset();
+    __setMemoryProviderForTest(stubMemoryProvider);
+    process.send = ((
+      msg: unknown,
+      callback?: (err: Error | null) => void,
+    ): boolean => {
+      const m = msg as { type?: string };
+      if (m.type && ['start', 'thinking', 'text', 'tool_call', 'tool_result', 'end'].includes(m.type)) {
+        sentChunks.push(msg);
+      } else {
+        sentIpc.push(msg);
+      }
+      if (callback) callback(null);
+      return true;
+    }) as NonNullable<typeof process.send>;
+    exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
+  });
+
+  afterEach(() => {
+    process.send = originalSend;
+    __resetMemoryProviderForTest();
+    exitSpy.mockRestore();
+  });
+
+  /** 从 sentIpc 里找 task_reply 内部事件信封（按 status 过滤——心跳是 in_progress） */
+  function findReplyEvent(status?: string):
+    | { eventType: string; content: Record<string, unknown> }
+    | undefined {
+    return sentIpc.find(
+      (m) =>
+        (m as { type?: string }).type === 'momo-internal-event' &&
+        (m as { eventType?: string }).eventType === 'io.momo-studio.task_reply' &&
+        (status === undefined ||
+          (m as { content?: { status?: string } }).content?.status === status),
+    ) as
+      | { eventType: string; content: Record<string, unknown> }
+      | undefined;
+  }
+
+  it('回合内调用 fail_task（次轮仍有终文）→ task_reply status=failed，不再错报 completed', async () => {
+    // 真库 + 活动 run：fail_task 走 lifecycle failRun（run 与任务一并落 failed）
+    const sess = insertSession({ workspaceId: 'ws1', title: '失败链执行间', kind: 'task_execution' }).id;
+    const task = seedRunningTask(sess, 'dispatch');
+
+    // 两轮 LLM：第一轮产出 fail_task 工具调用；工具执行后第二轮产出非空终文
+    // ——终文非空正是缺陷路径：修复前该形态回执错报 completed
+    let llmRound = 0;
+    vi.mocked(createLLMProvider).mockReturnValue({
+      chat: vi.fn(),
+      chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+        llmRound += 1;
+        if (llmRound === 1) {
+          yield {
+            type: 'tool_use',
+            toolCall: {
+              id: 'call-fail-1',
+              name: 'fail_task',
+              arguments: { taskId: task.id, reason: '依赖服务持续不可用' },
+            },
+          };
+          yield { type: 'done', finishReason: 'tool_use' };
+        } else {
+          yield { type: 'text', content: '已放弃改造方案，任务失败收尾' };
+          yield { type: 'done', finishReason: 'stop' };
+        }
+      }),
+    });
+
+    await runTaskChatLoop(
+      makeTaskConfig({
+        taskId: task.id,
+        streamSessionId: 'sub-sess-fail',
+        dispatchContext: { fromAssignmentId: 'inst-pm', task_id: task.id },
+      }),
+      makeConfig(),
+      makeContext(),
+    );
+
+    // 回执按失败投递
+    const evt = findReplyEvent('failed');
+    expect(evt).toBeDefined();
+    expect(evt!.eventType).toBe('io.momo-studio.task_reply');
+    expect(evt!.content.task_id).toBe(task.id);
+    expect(evt!.content.status).toBe('failed');
+    expect(evt!.content.reply_to).toBe('inst-pm');
+    // 不存在 completed 回执（缺陷行为正是这一条）
+    expect(findReplyEvent('completed')).toBeUndefined();
+    // body 是终文原样（失败状态不换装 body；短文本不触发落盘摘要）
+    expect(evt!.content.body).toBe('已放弃改造方案，任务失败收尾');
+    // 工具真实执行过（tool_result 成功）+ 真库落账：任务与 run 均 failed
+    const toolResult = sentChunks.find(
+      (c) => (c as StreamChunk).type === 'tool_result',
+    ) as unknown as { toolName: string; success: boolean };
+    expect(toolResult.toolName).toBe('fail_task');
+    expect(toolResult.success).toBe(true);
+    expect(getTask(task.id)!.status).toBe('failed');
+    expect(getTask(task.id)!.errorMessage).toBe('依赖服务持续不可用');
+  });
+});
