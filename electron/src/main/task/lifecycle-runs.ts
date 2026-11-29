@@ -632,6 +632,73 @@ export async function submitRun(id: string, opts: DeliverableInput): Promise<voi
   }
 }
 
+// ── 派发链落定（spec 2026-11-29-dispatch-chain-off-task-board §5.2、D1）──
+
+/**
+ * 派发链落定（「交回即完成」）：子 agent 交回结果后，这条链不再停在待验收等
+ * 队长验收——提交与自动验收两步在**同一个事务**内走完（即 11-13 spec §6.9 的
+ * 「提交即验收通过」，2026-11-29 设计稿 §5.2 改动点表第一行、D1）：
+ *   run `running → submitted（deliverable_json / outcome=agent_submitted）→
+ *   accepted（ended_at）`；任务行 `in_progress → submitted（submitted_at）→
+ *   completed（accepted_at + completed_at）`——全部是状态机既有合法边，
+ *   不新增状态、不新增边（两步 run 更新都经 updateRun 的 canTransitionRun
+ *   校验：updateRun 每次从库内读当前态，同事务内第二步读到第一步写入的
+ *   submitted，submitted→accepted 合法边照走）。
+ *
+ * 只发最终事件的理由（D1）：四步写入同事务、提交前「待验收」对外不可见，
+ * 若再补发 submitted 事件，消费方会对一个已经不存在的中间态做无效刷新——
+ * 故事务提交后只发 `task:runChanged(accepted)` 一个事件。同样不建
+ * `human_requests` 行（队长不是 human，验收归属 §5.4 既有裁定）、不调
+ * `emitRemoteIntervene`（无跨节点提交上报面）、不调
+ * `spawnNextInstanceIfRecurring`（循环续期是用户任务 completed 钩子，派发
+ * 链不越权触发）。
+ *
+ * 前置校验顺序（故意先 run 后任务行）：origin → paused → 活动存在且 running
+ * → 任务行 in_progress → 无未决非验收请求——「run 已 submitted」的不变量
+ * 违例形态命中 run 校验文案；任务行与 run 不一致的其余形态命中任务行校验
+ * 文案。同步函数；交付摘要截断（回执正文前 200 字）归调用方处理。
+ * 调用方：账本投影 ledgerSettleDispatch / submitRun 的 dispatch 入口分支
+ * （P1 后续任务接线）。
+ */
+export function completeDispatchChain(taskId: string, opts: DeliverableInput): void {
+  const task = getTask(taskId);
+  if (!task) throw new Error(`任务 ${taskId} 不存在`);
+  if (task.origin !== 'dispatch') {
+    throw new Error(`任务 ${taskId} 不是派发链（origin=${task.origin}），不能走派发链落定`);
+  }
+  if (task.status === 'paused') {
+    // paused 是用户权威态（§6.6）——暂停中的链不接受落定，先恢复或取消
+    throw new Error(`任务 ${taskId} 已暂停，先恢复或取消`);
+  }
+  const active = requireActiveRun(taskId);
+  if (active.status !== 'running') {
+    throw new Error(`任务 ${taskId} 的 run 已处于 ${active.status}——派发链不应停在待验收（不变量违例）`);
+  }
+  if (task.status !== 'in_progress') {
+    throw new Error(`任务 ${taskId} 状态为 ${task.status}，派发链只能从执行中落定`);
+  }
+  const pending = countPendingNonAcceptance(active.id);
+  if (pending > 0) {
+    throw new Error(`任务 ${taskId} 有 ${pending} 条未决人工请求，请先处理未决请求后再落定`);
+  }
+
+  const files = opts.files ?? [];
+  const artifacts = opts.artifacts ?? [];
+  const now = Date.now();
+  getDb().transaction(() => {
+    updateRun(active.id, {
+      status: 'submitted',
+      deliverableJson: JSON.stringify({ summary: opts.summary, files, artifacts }),
+      outcome: 'agent_submitted',
+    });
+    projectTaskStatus(taskId, 'submitted', { submittedAt: now });
+    updateRun(active.id, { status: 'accepted', endedAt: now });
+    projectTaskStatus(taskId, 'completed', { acceptedAt: now, completedAt: now });
+  })();
+  // 「待验收」不可见（§5.2）：事务提交后只发最终事件，不发 submitted
+  emitRunChanged(taskId, active.id, 'accepted');
+}
+
 /** 找 run 下未决验收请求（submitRun 生成的 acceptance 单；无则 null） */
 function findPendingAcceptance(taskId: string, runId: string): HumanRequestRow | null {
   return (
