@@ -727,7 +727,6 @@ const api: ApiSurface = {
             submitted: boolean;
             executorSubmitted: boolean;
             failed: boolean;
-            dispatchSubmitted: boolean;
             cycleOpen: boolean;
           }
         >

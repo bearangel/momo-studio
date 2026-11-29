@@ -80,8 +80,8 @@ export interface SessionAttention {
  *      delegation_role IS NULL（本机任务）或 'out'（外派他人——本机是验收方）
  *      → submitted=true；delegation_role='in'（承接外派——本机是执行方）
  *      → executorSubmitted=true；failed → failed=true。
- *      （派发链不再出现在 submitted——交回即完成后链直达 completed；历史
- *      残留的 origin='dispatch' submitted 行按一般 submitted 呈现）
+ *      origin='dispatch' 的 submitted 行不设任何标记（T5-R3：派发链不进入
+ *      待验收，出现即违反不变量——显式跳过；failed 的派发链照常带出 failed）
  *   3) 周期面：workspace 会话的 cycle_anchor 行（JOIN sessions 限定 workspace）
  *      body JSON 解析出 status='open' → cycleOpen=true（锚点行数=周期数，
  *      个位到十位数，内存解析无压力；坏载荷行跳过——宁降级不造假）
@@ -115,7 +115,7 @@ export function aggregateAttention(workspaceId: string): Record<string, SessionA
 
   const taskRows = getDb()
     .prepare(
-      `SELECT execution_session_id AS sessionId, status, delegation_role AS role
+      `SELECT execution_session_id AS sessionId, status, delegation_role AS role, origin
        FROM tasks
        WHERE workspace_id = ? AND execution_session_id IS NOT NULL
          AND status IN ('submitted', 'failed') AND archived_at IS NULL`,
@@ -124,6 +124,7 @@ export function aggregateAttention(workspaceId: string): Record<string, SessionA
     sessionId: string;
     status: string;
     role: string | null;
+    origin: string;
   }>;
   for (const row of taskRows) {
     const entry = ensure(row.sessionId);
@@ -132,7 +133,13 @@ export function aggregateAttention(workspaceId: string): Record<string, SessionA
       continue;
     }
     if (row.role === 'in') entry.executorSubmitted = true;
-    else entry.submitted = true; // 本机任务（NULL）或外派他人（'out'）——本机是验收方
+    else if (row.origin === 'dispatch') {
+      // 派发链不进入待验收（设计 2026-11-29-dispatch-chain-off-task-board §5.2，
+      // T5-R3）：链交回即完成、不停在 submitted；迁移 089 已清掉存量，出现该
+      // 形态即违反不变量——显式跳过，不计入任何注意态标记（失败的派发链已在
+      // 上方 failed 分支带出，不受本分支影响）。不能在 SQL 里整体排除
+      // origin='dispatch'——那会把 failed 链一并排除。
+    } else entry.submitted = true; // 本机任务（NULL）或外派他人（'out'）——本机是验收方
   }
 
   // 周期面：open 锚点行 → cycleOpen（锚点 body 与 cycle-state.ts 写入端同契约；

@@ -321,6 +321,54 @@ describe('3) human:attention 聚合（waiting / submitted / executorSubmitted / 
     // 闭合 + 坏载荷锚点行：零任务信号 → 会话不占位（cycleOpen 不误标）
     expect(map[sCycleClosed]).toBeUndefined();
   });
+
+  // ═══ T5-R3（2026-11-29 派发链摘出任务看板 P1 Task 5 收尾裁定）═══
+  it('origin=dispatch 且 status=submitted 的行（不变量违例形态）不计入任何注意态标记', async () => {
+    // 派发链交回即完成后不停在 submitted；迁移 089 已清存量，出现即违反不变量
+    // ——显式跳过（不落 submitted 的「待验收」徽标）。仅测试直写构造该形态
+    //（生产写路径不可达）。对照：failed 的派发链照常带出 failed 标记
+    const sViolation = seedSession('dispatch-violation');
+    const sFailedDispatch = seedSession('dispatch-failed');
+    insertTask({
+      workspaceId: 'ws1',
+      title: 'chain-stuck-submitted',
+      creatorUserId: 'u',
+      status: 'submitted',
+      executionSessionId: sViolation,
+      origin: 'dispatch',
+    });
+    insertTask({
+      workspaceId: 'ws1',
+      title: 'chain-failed',
+      creatorUserId: 'u',
+      status: 'failed',
+      executionSessionId: sFailedDispatch,
+      origin: 'dispatch',
+    });
+
+    const attention = handlers.get('human:attention')!;
+    const map = (await attention(null, 'ws1')) as Record<
+      string,
+      { waiting: number; submitted: boolean; executorSubmitted: boolean; failed: boolean; cycleOpen: boolean }
+    >;
+
+    // 违例行：四项信号全零——但会话占位（ensure 建档；零信号呈现为全零值）
+    expect(map[sViolation]).toEqual({
+      waiting: 0,
+      submitted: false,
+      executorSubmitted: false,
+      failed: false,
+      cycleOpen: false,
+    });
+    // 对照：failed 的派发链不被跳过分支误伤——failed 标记照常带出
+    expect(map[sFailedDispatch]).toEqual({
+      waiting: 0,
+      submitted: false,
+      executorSubmitted: false,
+      failed: true,
+      cycleOpen: false,
+    });
+  });
 });
 
 // ═══ 4) task:reject / listRuns / submit / accept ═══
