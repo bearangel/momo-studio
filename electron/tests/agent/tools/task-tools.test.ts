@@ -9,7 +9,7 @@
 //   - 这里只测函数本身（按 brief 的 API 表面），不重复测底层 repo / memory。
 //   - 测试隔离：每个 case 用独立 tmp 目录 + closeDb + AP_USER_DATA_DIR 重置。
 //     tasks 表有 FK 到 workspaces(id)，故每个 case 都 seed 一个 ws1。
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -29,7 +29,9 @@ import {
   completeTask,
   failTask,
   listTasks,
+  TaskTools,
 } from '../../../src/main/agent/tools/task-tools';
+import type { ToolContext } from '../../../src/main/agent/tools/types';
 import { startRun } from '../../../src/main/task/lifecycle-runs';
 
 const tmpRoot = path.join(
@@ -268,6 +270,67 @@ describe('fail_task', () => {
       .prepare('SELECT outcome FROM task_runs WHERE task_id=? ORDER BY run_no DESC LIMIT 1')
       .get(t.id) as { outcome: string | null };
     expect(run.outcome).toBe('agent_reported_failure');
+  });
+
+  // 设计稿 D12（2026-11-29）：fail_task 是子 agent 的失败通道——回合级信号
+  // 置位后 runtime-entry 收尾把 task_reply 判为 failed（不再错报 completed）。
+  // 这里只锁「调过 fail_task → 信号被调用 1 次」的接线；状态判定表在
+  // dispatch-reply-status.test.ts。
+  it('fail_task 调用后 ctx.signalTaskFailure 被调用一次', async () => {
+    const tools = new TaskTools();
+    const t = insertTask({
+      workspaceId: 'ws1',
+      title: 'T1',
+      creatorUserId: '@owner:home',
+    });
+    transitionTaskStatus(t.id, 'assigned');
+    transitionTaskStatus(t.id, 'in_progress', { executionSessionId: '!room:home' });
+    startRun(t.id, { trigger: 'initial', executionSessionId: '!room:home' });
+    const signalTaskFailure = vi.fn();
+    const ctx: ToolContext = {
+      wsFs: {} as ToolContext['wsFs'],
+      workspaceId: 'ws1',
+      workspaceDir: '/tmp/ws1',
+      skillRegistry: {} as ToolContext['skillRegistry'],
+      streamSessionId: 'ss-1',
+      roomId: '!room:home',
+      sendStreamChunk: () => undefined,
+      permissionConfig: { allowedTools: [], deniedTools: [] },
+      creatorUserId: '@owner:home',
+      signalTaskFailure,
+    };
+    await tools.execute('fail_task', { taskId: t.id, reason: 'LLM 超时' }, ctx);
+    expect(signalTaskFailure).toHaveBeenCalledTimes(1);
+    // 真库落账不变：任务与 run 照旧 failed
+    expect((await readTask(t.id))?.status).toBe('failed');
+  });
+
+  it('ctx 未带 signalTaskFailure 时 fail_task 正常落账不抛错（非 dispatch 场景）', async () => {
+    const tools = new TaskTools();
+    const t = insertTask({
+      workspaceId: 'ws1',
+      title: 'T2',
+      creatorUserId: '@owner:home',
+    });
+    transitionTaskStatus(t.id, 'assigned');
+    transitionTaskStatus(t.id, 'in_progress', { executionSessionId: '!room:home' });
+    startRun(t.id, { trigger: 'initial', executionSessionId: '!room:home' });
+    const ctx: ToolContext = {
+      wsFs: {} as ToolContext['wsFs'],
+      workspaceId: 'ws1',
+      workspaceDir: '/tmp/ws1',
+      skillRegistry: {} as ToolContext['skillRegistry'],
+      streamSessionId: 'ss-1',
+      roomId: '!room:home',
+      sendStreamChunk: () => undefined,
+      permissionConfig: { allowedTools: [], deniedTools: [] },
+      creatorUserId: '@owner:home',
+    };
+    const out = JSON.parse(
+      await tools.execute('fail_task', { taskId: t.id, reason: '依赖服务不可用' }, ctx),
+    ) as { ok: boolean; status: string };
+    expect(out).toMatchObject({ ok: true, status: 'failed' });
+    expect((await readTask(t.id))?.status).toBe('failed');
   });
 });
 

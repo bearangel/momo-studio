@@ -1389,6 +1389,10 @@ export class TaskTools implements ToolModule {
         const taskId = parseStringArg(args.taskId, 'taskId');
         const reason = parseStringArg(args.reason, 'reason');
         await failTask(taskId, reason);
+        // 失败回执信号（设计稿 D12）：仅 dispatch 回合由 runTaskChatLoop 注入——
+        // 置位后回合收尾把 task_reply 判为 failed（此前该路径错报 completed）；
+        // 缺省（非 dispatch 场景 / 测试直调）不影响上方落账行为
+        ctx.signalTaskFailure?.();
         return JSON.stringify({
           ok: true,
           taskId,

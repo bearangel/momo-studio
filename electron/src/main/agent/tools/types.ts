@@ -105,6 +105,14 @@ export interface ToolContext {
    * （非 dispatch 场景 / 测试直调）时该工具人话报错引导 request_human。
    */
   signalAdjudication?: (payload: AdjudicationSignalPayload) => void;
+  /**
+   * 失败回执信号（设计稿 D12，2026-11-29）：回合级信号，由 runTaskChatLoop
+   * 注入（仅 dispatchContext 场景），fail_task 工具调用置位；回合收尾据此把
+   * task_reply 状态判为 failed（fail_task 是子 agent 的失败通道，回执不再
+   * 错报 completed）。缺省（非 dispatch 场景 / 测试直调）不影响 fail_task
+   * 既有落账行为。
+   */
+  signalTaskFailure?: () => void;
 }
 
 /** 工具模块统一接口。每个类别一个实现。 */

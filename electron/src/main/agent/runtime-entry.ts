@@ -85,6 +85,10 @@ import { sendTaskReplyEvent, sendReceiptReadEvent, hasChildIpcChannel } from './
 // receipt 字面量联合与 isReceiptStatus 判定都收敛到写侧单源，将来加第五个
 // 状态时此处自动跟进，不会把合法回执静默判非法、拒收 + 反复补投）
 import { isReceiptStatus, receiptInjectLabel, type ReceiptStatus } from './receipt-meta';
+// 派发回执状态判定（设计稿 D12）：回合末回执状态的单点纯函数——判定序
+// adjudication → needs_input、failed/aborted → failed、finalText 兜底，
+// 判定表整体单测锁定（tests/agent/dispatch-reply-status.test.ts）
+import { resolveDispatchReplyStatus } from './dispatch-reply-status';
 // 任务生命周期 v2（P1 修复 2026-11-14）：agent 工具（submit_task / request_human
 // / fail_task）在本子进程内 emit 的 run/human 推送事件，经消息泵转发主进程——
 // boot 时把 lifecycle-runs 的两 sink 接到 process.send
@@ -185,6 +189,13 @@ export interface RuntimeContext {
    * 非 dispatch 场景缺省——request_adjudication 据此报错引导 request_human。
    */
   signalAdjudication?: (payload: AdjudicationSignalPayload) => void;
+  /**
+   * 失败回执信号（设计稿 D12，2026-11-29）：回合级信号——dispatch 子 agent 调
+   * fail_task 时置位。runTaskChatLoop 注入（仅 dispatchContext 场景），回合收尾
+   * 据此把 task_reply 状态判为 failed（子 agent 已自报失败，回执不再错报
+   * completed）。非 dispatch 场景缺省——fail_task 落账行为不受影响。
+   */
+  signalTaskFailure?: () => void;
 }
 
 let traceEnabled = false;
@@ -2699,7 +2710,12 @@ export async function runTaskChatLoop(
   //    request_adjudication 经它置位回合局部 state（roundAdjudication），回合
   //    收尾据此把 task_reply 翻成 needs_input。非 dispatch 场景不注入（工具
   //    侧据此人话报错引导 request_human，见 task-tools gating）。
+  //    失败回执信号（设计稿 D12）：同形态注入 signalTaskFailure——工具 fail_task
+  //    经它置位 roundTaskFailed，回合收尾据此把 task_reply 判为 failed（此前
+  //    该路径回执错报 completed）。非 dispatch 场景不注入（fail_task 落账
+  //    不受影响）。
   let roundAdjudication: AdjudicationSignalPayload | null = null;
+  let roundTaskFailed = false;
   const runCtx: RuntimeContext = {
     ...ctx,
     streamSessionId,
@@ -2708,6 +2724,9 @@ export async function runTaskChatLoop(
       ? {
           signalAdjudication: (payload: AdjudicationSignalPayload): void => {
             roundAdjudication = payload;
+          },
+          signalTaskFailure: (): void => {
+            roundTaskFailed = true;
           },
         }
       : {}),
@@ -2767,13 +2786,17 @@ export async function runTaskChatLoop(
       // needs_input 收尾，body 换装 adjudication 载荷（主进程侧队长路由分流
       // 在后续任务接线）；未置位时维持既有 minor-6 语义（abort → failed /
       // finalText 兜底）不变。
-      const replyStatus: 'completed' | 'failed' | 'needs_input' = roundAdjudication
-        ? 'needs_input'
-        : stats.aborted
-          ? 'failed'
-          : finalText
-            ? 'completed'
-            : 'failed';
+      // 失败回执（设计稿 D12）：回合内调过 fail_task → 回执按 failed 投递——
+      // fail_task 是子 agent 的失败通道（任务行与 run 已落 failed），此前终文
+      // 非空时回执错报 completed。判定序收敛到 dispatch-reply-status 单点
+      // 纯函数（判定表 6 行整体单测锁定）。stats.aborted 为可选 boolean，
+      // `=== true` 归一（undefined → 未 abort，语义同旧三元的 falsy 分支）。
+      const replyStatus = resolveDispatchReplyStatus({
+        adjudication: roundAdjudication !== null,
+        failed: roundTaskFailed,
+        aborted: stats.aborted === true,
+        hasFinalText: finalText.length > 0,
+      });
       const replyBody = roundAdjudication
         ? JSON.stringify({ adjudication: roundAdjudication })
         : spillDispatchBodyIfNeeded(finalText, dispatchContext.task_id, config.workspaceDir);
@@ -2990,6 +3013,9 @@ export async function doExecuteTool(
       // P2 裁决协议：回合级信号透传（runTaskChatLoop 仅 dispatch 场景注入）——
       // request_adjudication 消费；缺省时该工具报错引导 request_human
       ...(ctx.signalAdjudication ? { signalAdjudication: ctx.signalAdjudication } : {}),
+      // 失败回执信号（设计稿 D12）：同上透传（仅 dispatch 场景注入）——
+      // fail_task 消费置位回合局部 roundTaskFailed；缺省不影响落账
+      ...(ctx.signalTaskFailure ? { signalTaskFailure: ctx.signalTaskFailure } : {}),
       // 归属制：AGENT_CONFIG 已强校验携带 agentAssignmentId（runtime-config parse）
       agentInstanceId: config.agentAssignmentId,
       // 子进程落盘基准（apply_patch 备份）：主进程经 AGENT_CONFIG 定型注入；
