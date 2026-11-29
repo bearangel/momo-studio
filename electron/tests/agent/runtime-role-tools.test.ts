@@ -548,5 +548,45 @@ describe('协作机制工具每轮可见面（P2 §5.3 / D2）', () => {
       // 提交经真实 lifecycle 落账（run → submitted）
       expect(getActiveRun(taskId)!.status).toBe('submitted');
     });
+
+    it('配额续跑形态的回合（dispatchContext + resume 载荷并存）：子 agent 可见面不变', async () => {
+      // 前置：会话无在跑看板任务——sub_agent 角色只来自派发上下文，不掺执行者
+      expect(hasActiveBoardTask({ sessionId: soloSess, agentInstanceId: 'inst-solo' })).toBe(false);
+
+      // 形态照配额续跑链的 cfg（resumeTask 派发上下文补齐后）：taskId 非空 +
+      // dispatchContext + resume 载荷（字段照 TaskConfig.resume 类型定义构造，
+      // 同 rebuildTurn 产物形状——resumeTask 的写法）
+      const config = makeConfig();
+      await runTaskChatLoop(
+        {
+          type: 'task-config',
+          taskId: 'T-chain-resume-1',
+          executionSessionId: soloSess,
+          body: '子任务正文（配额续跑）',
+          streamSessionId: 'sub-resume-1',
+          dispatchContext: { fromAssignmentId: 'inst-solo', task_id: 'T-chain-resume-1' },
+          resume: {
+            messages: [
+              { role: 'user', content: '子任务正文' },
+              { role: 'assistant', content: '做到一半：资料已查完，还差整理' },
+            ],
+            toolCallsUsed: 2,
+            steers: [],
+            degenerate: false,
+          },
+        },
+        config,
+        await makeContext(config),
+      );
+
+      const names = chatStreamToolNames()[0]!;
+      // 子 agent 角色可见面不因 resume 载荷漂移
+      expect(names).toContain('request_adjudication');
+      expect(names).toContain('fail_task');
+      expect(names).not.toContain('submit_task');
+      expect(names).not.toContain('request_human');
+      // 废弃别名对任何角色都不可见
+      expect(names).not.toContain('complete_task');
+    });
   });
 });

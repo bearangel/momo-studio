@@ -424,6 +424,36 @@ export async function resumeTask(taskId: string): Promise<{ streamSessionId: str
     });
   }
 
+  // 派发链配额续跑回合补派发上下文（设计 2026-11-29 派发链摘出任务看板 P2 跟进）：
+  // runtime 侧子 agent 的角色与可见面（chainTaskId 织入）、signalAdjudication /
+  // signalTaskFailure 注入、派发心跳、回合收尾按真实状态发回执，全都以
+  // dispatchContext 为条件——不补则续跑轮退化成普通回合：看不到 request_adjudication /
+  // fail_task，回合结束只靠 task-end 兜底落定，队长拿到通用摘要、状态恒为完成。
+  // fromAssignmentId 重建依据：派发行由 dispatch-task-ledger 创建，行上
+  // creatorUserId = `agent:<PM 实例 id>`（语义 = 派发者 PM agent），取前缀之后的部分。
+  // tool_stream_session_id 无持久化（routing_json 有「存量行逐字不变」的锁），续跑轮
+  // 省略——嵌套渲染少这一跳，记为已知限制。hostTaskId 是看板任务开场回合的标记，
+  // 派发链不用。
+  if (task.origin === 'dispatch') {
+    if (task.creatorUserId.startsWith('agent:')) {
+      cfg.dispatchContext = {
+        fromAssignmentId: task.creatorUserId.slice('agent:'.length),
+        task_id: task.id,
+      };
+    } else {
+      // 不应发生（账本落库恒为 agent:<id>）——脏数据兜底：保持今日行为（退化普通
+      // 回合）并留痕，不静默丢上下文
+      logger.warn(
+        'resumeTask：派发行 creatorUserId 缺 agent: 前缀，续跑不带派发上下文（退化普通回合）',
+        { taskId, creatorUserId: task.creatorUserId },
+      );
+    }
+  }
+  logger.info('resumeTask：续跑派发上下文', {
+    taskId,
+    withDispatchContext: cfg.dispatchContext !== undefined,
+  });
+
   // 车道并发保护：若同会话已有别的活跃流（手输快速消息等），拒绝派发避免串行性破坏
   const lane = getLane(task.executionSessionId);
   if (lane && lane.streamSessionId !== cfg.streamSessionId) {
