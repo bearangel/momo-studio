@@ -58,10 +58,10 @@ function setupDb(): void {
   sessionId = insertSession({ workspaceId: 'ws', title: '协作', kind: 'chat' }).id;
 }
 
-// v2 语义（Task 15 + P2 验收归属）：settle/task-end 的 completed 结局 = submitRun
-// 提交验收（dispatch 行提交后停 submitted 等队长验收——spec 2026-11-22 §5.4；
-// 迟到 task-end 由 agent-runner 的 dispatch+submitted 闸吸收不双计）。种子沿用
-// 生产 spawn 形态（行 + run #1），不弱化任何断言
+// 交回即完成语义（2026-11-29-dispatch-chain-off-task-board §5.2）：settle/task-end
+// 的 completed 结局 = 落定函数直达 completed（2026-11-29 设计 D1/D13；迟到
+// task-end 由 agent-runner 的终态分支吸收不双计）。种子沿用生产 spawn 形态
+// （行 + run #1），不弱化任何断言
 function seedDispatchTask(id: string): void {
   insertTask({
     id,
@@ -324,9 +324,9 @@ describe('AgentRunner task-end usage 累积（task-driven 入口）', () => {
     expect(getTask('T-u6')!.actualTokens).toBeNull();
   });
 
-  it('dispatch 行已由 task_reply 先行提交结算 → 迟到 task-end 同值 usage 不重复计数', async () => {
+  it('dispatch 行已由 task_reply 先行落定 → 迟到 task-end 同值 usage 不重复计数', async () => {
     seedDispatchTask('q-dup-1');
-    // task_reply 入口先行结算（runTaskChatLoop 先发 reply 后发 task-end 的生产时序）
+    // task_reply 入口先行落定（runTaskChatLoop 先发 reply 后发 task-end 的生产时序）
     ledgerSettleDispatch('q-dup-1', 'completed', undefined, { promptTokens: 50, completionTokens: 50 });
     const child = await executeOnRunner('q-dup-1');
 
@@ -339,8 +339,8 @@ describe('AgentRunner task-end usage 累积（task-driven 入口）', () => {
     });
 
     const row = getTask('q-dup-1')!;
-    // P2 §5.4：dispatch 提交停 submitted（等队长）——迟到 task-end 不改态不双计
-    expect(row.status).toBe('submitted');
+    // 交回即完成：链已 completed 终态——迟到 task-end 走终态分支，不改态不双计
+    expect(row.status).toBe('completed');
     expect(row.actualTokens, '同 run 双入口（reply + task-end）只计一次').toBe(100);
   });
 });

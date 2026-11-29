@@ -18,7 +18,7 @@
 //    - task/dispatcher.ts —— 2.1 未接线预留（消费面矩阵 R12/R25 裁定：
 //      接线时随服务原语对齐，不提前改造）
 // 2) 行为级：ipc task:transition(id,'completed') → 人话拒（指路 task:submit/accept/reject）
-// 3) 行为级：dispatch ledger settle completed → submitRun + auto_accept 直达 completed
+// 3) 行为级：dispatch ledger settle completed → 落定函数直达 completed（交回即完成，无验收卡）
 // 4) 行为级：stopAgentRuntime → 任务 paused + 活动 run 状态不动（§6.6 暂停不停 run）
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
@@ -204,8 +204,8 @@ describe('task:transition 白名单收窄（§9.3 行9）', () => {
   });
 });
 
-describe('dispatch ledger settle completed → 提交验收单点', () => {
-  it('origin=dispatch（P2 §5.4）：settle completed → submitted（验收归队长），不建用户验收卡', () => {
+describe('dispatch ledger settle completed → 生命周期落定单点', () => {
+  it('origin=dispatch：settle completed → 任务 completed + run accepted（交回即完成），不建用户验收卡', () => {
     ledgerInsertDispatch({
       taskId: 'wp-chain-1',
       body: '写收敛锁用例',
@@ -213,14 +213,14 @@ describe('dispatch ledger settle completed → 提交验收单点', () => {
       subAssignmentId: 'inst-sub',
       sessionId,
     });
-    expect(getTask('wp-chain-1')!.autoAccept, 'dispatch 簿记行生而 auto_accept（spec §6.9；P2 §5.4 后该旗标让位 origin 判定）').toBe(true);
+    expect(getTask('wp-chain-1')!.autoAccept, 'dispatch 簿记行生而 auto_accept（spec §6.9；交回即完成后该旗标不再参与派发链落定）').toBe(true);
 
     ledgerSettleDispatch('wp-chain-1', 'completed', '交付完成');
 
-    // 提交仍走 submitRun 单点——dispatch 分流：停 submitted 等队长 accept_task
-    expect(getTask('wp-chain-1')!.status).toBe('submitted');
-    expect(getActiveRun('wp-chain-1')!.status).toBe('submitted');
-    // 队长不是 human——无 acceptance 用户卡（PM 投递由 sink 承接，见 acceptance-routing.test）
+    // 落定走 completeDispatchChain 单点（提交与自动验收同事务）——事件流/行快照
+    // 看不到 submitted，无验收卡（2026-11-29 设计 §5.2/D1）
+    expect(getTask('wp-chain-1')!.status).toBe('completed');
+    expect(getActiveRun('wp-chain-1')).toBeNull();
     expect(listByTask('wp-chain-1')).toHaveLength(0);
   });
 });

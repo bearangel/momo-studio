@@ -91,7 +91,6 @@ import {
 } from '../../src/main/agent/dispatch-wait';
 import { __resetCycleTimersForTest } from '../../src/main/agent/cycle-lifecycle';
 import { requestHumanFromAgent } from '../../src/main/agent/tools/task-tools';
-import { listByTask } from '../../src/main/storage/tasks/human-requests-repo';
 import { __clearLaneForTest } from '../../src/main/agent/session-lane';
 
 // === 夹具 ===
@@ -459,52 +458,11 @@ describe('④ 问题包卡带锚点引用', () => {
 });
 
 // ══════════════════════════════════════════════════════════════════════════
-// ④b 已提交待验收的链在落卡前拒绝代问（AL-R34，终审修复波）
-// ══════════════════════════════════════════════════════════════════════════
-
-describe('④b 已提交待验收的链在落卡前拒绝代问（AL-R34）', () => {
-  it('显式 relatedTaskId 指向 submitted 的 dispatch 链 → 人话拒绝、零新增待答复卡', async () => {
-    mkSvc(mkPmRunner());
-    seedChain('T-r34-sub', 'ss-r34-sub');
-    await settleUntil(() => dispatchRegistry.get('T-r34-sub')?.status === 'in_flight', '链注册');
-    replyChain('T-r34-sub', 'completed', '做完了');
-    await settleUntil(() => getTask('T-r34-sub')?.status === 'submitted', '链提交待验收');
-    const before = listByTask('T-r34-sub').length;
-
-    // 既有缺陷：request_human 先落问题卡、再进等待态（状态机拒绝 submitted →
-    // waiting_human）报错且不回滚——每次重试多一张孤儿卡。修后：落卡之前拒绝
-    expect(() =>
-      requestHumanFromAgent({
-        sessionId: sessChatId,
-        kind: 'question',
-        title: '要不要直接上线？',
-        prompt: '请确认',
-        relatedTaskId: 'T-r34-sub',
-      }),
-    ).toThrow(
-      '任务 T-r34-sub 已提交待验收——验收权在你：通过用 accept_task，打回用 reject_task；确实需要用户先决定，向用户说明后结束，系统会把这些事项转给用户',
-    );
-    expect(listByTask('T-r34-sub')).toHaveLength(before);
-  });
-
-  it('自动绑定解析到 submitted 的 dispatch 链 → 落会话级请求（taskId null），链状态不被推进', async () => {
-    mkSvc(mkPmRunner());
-    seedChain('T-r34-auto', 'ss-r34-auto');
-    await settleUntil(() => dispatchRegistry.get('T-r34-auto')?.status === 'in_flight', '链注册');
-    replyChain('T-r34-auto', 'completed', '做完了');
-    await settleUntil(() => getTask('T-r34-auto')?.status === 'submitted', '链提交待验收');
-
-    // 会话最新活动任务 = submitted 的 dispatch 链——自动绑定视同无活动任务
-    const row = requestHumanFromAgent({
-      sessionId: sessChatId,
-      kind: 'question',
-      title: '普通提问',
-      prompt: 'p',
-    });
-    expect(row.taskId).toBeNull();
-    expect(getTask('T-r34-auto')?.status).toBe('submitted');
-  });
-});
+// （2026-11-29 P1 Task 2）原 ④b「已提交待验收的链在落卡前拒绝代问（AL-R34）」
+// 整组删除：requestHumanFromAgent 的已提交闸与 autoTask submitted 特判已随
+// 「交回即完成」拆除（任务书改法 4）——派发链不再出现 submitted 形态，该组
+// 前置（settle completed 停 submitted）已不可构造。在途链代问（④ 组带
+// relatedTaskId 的用例）保留，行为不变。
 
 // ══════════════════════════════════════════════════════════════════════════
 // ⑦ T5 minor 三清理（错误路径专项——momo-test-rules 铁律 3）

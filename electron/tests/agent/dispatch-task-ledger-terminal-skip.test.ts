@@ -17,10 +17,11 @@ vi.mock('../../src/main/memory/extraction', () => ({
 }));
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
-import { getTask, insertTask, updateTask, transitionTaskStatus } from '../../src/main/storage/tasks/repo';
+import { getTask, insertTask, transitionTaskStatus } from '../../src/main/storage/tasks/repo';
+import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import { insertSession } from '../../src/main/storage/sessions/repo';
 import { ledgerCancelDispatch, ledgerFailDispatch, ledgerSettleDispatch } from '../../src/main/agent/dispatch-task-ledger';
-import { acceptTask, startRun } from '../../src/main/task/lifecycle-runs';
+import { startRun } from '../../src/main/task/lifecycle-runs';
 import { listByTask } from '../../src/main/storage/tasks/human-requests-repo';
 import { logger } from '../../src/main/logger';
 
@@ -69,15 +70,14 @@ function seedDispatchTask(id: string): void {
 }
 
 /**
- * v2 生产等价链（P2 验收归属后形态）：行 + run #1 + settle completed 落
- * submitted + 队长 acceptTask 收口——推到 completed 走完整两段式。
+ * completed 派发行（2026-11-29 交回即完成后的生产形态）：settle completed 一跳
+ * 直达 completed（提交与自动验收同事务，run accepted 终态）——不再有队长
+ * acceptTask 第二段。
  */
 function seedCompletedDispatchTask(id: string): void {
   seedDispatchTask(id);
   startRun(id, { trigger: 'initial', executionSessionId: sessionId });
-  updateTask(id, { autoAccept: true });
   ledgerSettleDispatch(id, 'completed', '交付');
-  void acceptTask(id);
 }
 
 beforeEach(() => {
@@ -128,14 +128,15 @@ describe('ledgerSettleDispatch 非法转换预检（迟到钩子不覆盖权威�
     expect(warnSpy).not.toHaveBeenCalled();
   });
 
-  it('正常转换不受预检影响：in_progress + completed settle → 提交待验收（P2 验收归属）', () => {
+  it('正常转换不受预检影响：in_progress + completed settle → 直接落定 completed（交回即完成）', () => {
     seedDispatchTask('tk-normal');
     startRun('tk-normal', { trigger: 'initial', executionSessionId: sessionId });
-    updateTask('tk-normal', { autoAccept: true });
 
     expect(() => ledgerSettleDispatch('tk-normal', 'completed', 'ok')).not.toThrow();
-    // P2 spec §5.4：dispatch 提交不建用户卡、不停 completed——等队长 accept_task
-    expect(getTask('tk-normal')?.status).toBe('submitted');
+    // 2026-11-29 §5.2：提交与自动验收同事务——事件流/行快照看不到 submitted，
+    // 无验收面（队长不是 human）
+    expect(getTask('tk-normal')?.status).toBe('completed');
+    expect(getActiveRun('tk-normal')).toBeNull();
     expect(listByTask('tk-normal')).toHaveLength(0);
     expect(warnSpy).not.toHaveBeenCalled();
   });

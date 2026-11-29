@@ -553,18 +553,24 @@ const LOCAL_ACCEPT_BY = 'user:local';
  * 提交闸（不变量 §5.1-2）：countPendingNonAcceptance(run) 必须为 0；
  * 验收请求 sessionId 挂任务 execution_session_id（无则 source_session_id，
  * 皆无人话拒——请求必须有可操作会话）。
- * auto_accept=1 且非 dispatch origin → 提交即验收，system:auto 答复。
+ * auto_accept=1 → 提交即验收，system:auto 答复。
  *
- * P2 验收归属（spec 2026-11-22-dispatch-scheduling §5.4）：origin='dispatch'
- * → 不建用户 acceptance 卡（验收权归队长，提交停在 submitted——原事务外
- * 投 PM【待验收】通道已随 P4 清场退役）；
- * dispatch 簿记行的 auto_accept=1 旗标自此让位于 origin 判定（提交停在
- * submitted 等队长 accept_task / reject_task）。run 状态机不变（submitted
- * 照落）；origin=user 路径零变化（含 auto_accept 自动验收）。
+ * 派发链入口直转（2026-11-29 设计 D13）：origin='dispatch' → 在入口直接调
+ * completeDispatchChain 落定，「交回即完成」（提交与自动验收同事务走完，不再
+ * 停在 submitted 等队长验收）。P1 期间子 agent 仍看得到 submit_task /
+ * complete_task（工具隐藏归 P2），只改账本投影的话子 agent 一调提交链又会停
+ * 在待验收——故在入口分流，前置校验与事件语义全部由落定函数承载（任一不满足
+ * 人话抛错、零写入）。origin=user / peer_draft 路径零变化（含 auto_accept
+ * 自动验收）。
  */
 export async function submitRun(id: string, opts: DeliverableInput): Promise<void> {
   const task = getTask(id);
   if (!task) throw new Error(`任务 ${id} 不存在`);
+  // 派发链入口直转（D13）：交回即完成——同步落定，不走下方两段式（见头注释）
+  if (task.origin === 'dispatch') {
+    completeDispatchChain(id, opts);
+    return;
+  }
   if (task.status === 'paused') {
     // paused 是用户权威态（§6.6）——暂停中的任务不接受提交，先恢复或取消
     throw new Error(`任务 ${id} 已暂停，先恢复或取消`);
@@ -585,15 +591,13 @@ export async function submitRun(id: string, opts: DeliverableInput): Promise<voi
   const files = opts.files ?? [];
   const artifacts = opts.artifacts ?? [];
   const now = Date.now();
-  const isDispatch = task.origin === 'dispatch';
-  const acceptance = getDb().transaction((): HumanRequestRow | null => {
+  const acceptance = getDb().transaction((): HumanRequestRow => {
     updateRun(active.id, {
       status: 'submitted',
       deliverableJson: JSON.stringify({ summary: opts.summary, files, artifacts }),
       outcome: 'agent_submitted',
     });
     projectTaskStatus(id, 'submitted', { submittedAt: now });
-    if (isDispatch) return null; // 队长不是 human——不占用户请求面（spec §5.4）
     return insertHumanRequest({
       sessionId,
       taskId: id,
@@ -611,9 +615,7 @@ export async function submitRun(id: string, opts: DeliverableInput): Promise<voi
     });
   })();
   emitRunChanged(id, active.id, 'submitted');
-  if (acceptance) {
-    emitHumanChanged({ sessionId, requestId: acceptance.id, kind: 'inserted' });
-  }
+  emitHumanChanged({ sessionId, requestId: acceptance.id, kind: 'inserted' });
   // S2：delegation-bound 任务时主进程桥据此外发 task.report submitted（先于
   // auto_accept 收口——子进程异步转发下桥侧读到的是终态，判定见桥内幂等守卫）
   emitRemoteIntervene({
@@ -623,11 +625,6 @@ export async function submitRun(id: string, opts: DeliverableInput): Promise<voi
     deliverable: { summary: opts.summary, files, artifacts },
   });
 
-  if (isDispatch) {
-    // dispatch 任务不走 autoAccept：验收权归队长，终局由 accept_task /
-    // reject_task 收口（原投 PM【待验收】emit 通道已随 P4 清场退役）
-    return;
-  }
   if (task.autoAccept) {
     completeAcceptance(id, 'system:auto');
   }

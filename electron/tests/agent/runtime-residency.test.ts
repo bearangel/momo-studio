@@ -3,7 +3,8 @@
 // runtime 任务期常驻（spec 2026-11-22-dispatch-scheduling §4.1，Task 6）：
 //   - 回合收尾且 agent 名下有 waiting_human 的 dispatch 工作 → releaseResident
 //     （child 不 kill，residentCount=1）——常驻判定查询键 assignee_agent_id
-//   - 回合收尾且任务终态（submitted→completed）→ release（kill，residentCount=0）
+//   - 回合收尾且任务终态（dispatch 链交回即完成 completed）→ release（kill，
+//     residentCount=0）
 //   - 常驻 runtime 第二回合：旧 streamSessionId 的迟到 task-end 不串入新回合
 //     （messageHandler 按流过滤是既有契约，测试锁它防回归）
 //   - Step 0 检查点：ledgerInsertDispatch 落 assignee_agent_id（常驻判定查询依赖）
@@ -201,7 +202,7 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
     expect(getTask(taskId)!.status).toBe('waiting_human');
   });
 
-  it('回合收尾且无等待工作（dispatch 提交待验收）→ release（kill）', async () => {
+  it('回合收尾且无等待工作（dispatch 交回即完成）→ release（kill）', async () => {
     const child = mkMockChild();
     const warmPool = new WarmPool({ spawn: vi.fn().mockResolvedValue(child) });
     await warmPool.warm('inst-sub');
@@ -212,15 +213,15 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
       warmPool,
       taskEndGraceMs: 10_000,
     });
-    // dispatch 簿记行生产口径 auto_accept=1（P2 §5.4 后该旗标让位 origin 判定：
-    // 提交停 submitted 等队长 accept_task——非等待工作，照常销毁）
+    // 2026-11-29 设计 D13：task-end 收尾经 submitRun 入口直转落定函数——链交回
+    // 即完成（completed 非等待工作，照常销毁）
     const taskId = seedDispatchTask('T-done', { autoAccept: true });
 
     await executeRound(runner, taskId, 'ss-done');
     finishRound(child, 'ss-done');
 
-    // 无等待工作 → 按现状销毁（submitted 非常驻语义——验收归队长，子 agent 无责等待）
-    expect(getTask(taskId)!.status).toBe('submitted');
+    // 无等待工作 → 按现状销毁（completed 终态非常驻语义——链已交付，子 agent 无责等待）
+    expect(getTask(taskId)!.status).toBe('completed');
     expect(child.kill).toHaveBeenCalled();
     expect(warmPool.residentCount()).toBe(0);
     expect(runner.activeTaskCount()).toBe(0);
@@ -261,11 +262,12 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
     expect(runner.activeTaskCount()).toBe(1);
     expect(getTask(taskB)!.status).toBe('in_progress');
 
-    // 新回合自己的收尾正常：taskB 提交待验收（非 auto_accept）
+    // 新回合自己的收尾正常：taskB 交回即完成（D13——dispatch 链 submitRun 入口
+    // 直转落定函数，不再停 submitted）
     handler({ type: 'end', streamSessionId: 'ss-r2', finishReason: 'stop' });
     handler({ type: 'task-end', streamSessionId: 'ss-r2' });
     expect(runner.activeTaskCount()).toBe(0);
-    expect(getTask(taskB)!.status).toBe('submitted');
+    expect(getTask(taskB)!.status).toBe('completed');
     // 旧任务不受串扰，仍等人
     expect(getTask(taskA)!.status).toBe('waiting_human');
     // taskB 收尾时 taskA 仍 waiting → 第二次常驻（同 agent 条目覆写，不 kill）

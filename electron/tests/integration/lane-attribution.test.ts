@@ -185,7 +185,7 @@ describe('泳道归属集成回归锁（spec §6，生产端→推送→落库�
     delete process.env.AP_USER_DATA_DIR;
   });
 
-  it('① settle completed：回执行带 taskId 落库（周期未开 → 只落行不投递）+ lane-status 推 waiting_leader（两段式待验收）', async () => {
+  it('① settle completed：回执行带 taskId 落库（周期未开 → 只落行不投递）+ lane-status 推 terminal（交回即完成）', async () => {
     const pm = mkRunner();
     const sub = mkRunner();
     const svc = new RouterService({
@@ -211,17 +211,17 @@ describe('泳道归属集成回归锁（spec §6，生产端→推送→落库�
     expect(lanePayloads('T-lane-done')[0]!.phase).toBe('active');
     expect(lanePayloads('T-lane-done')[0]!.sessionId).toBe(sessId);
 
-    // 子 agent 完成回执：settle → submitRun（task submitted）→ lane-status 推送
-    // + persistChainReceipt（回执行落库 + 推送；周期未开 → 只落行不投递，设计
-    // §6.4 出队第 1 步）
+    // 子 agent 完成回执：settle → 落定直达 completed（交回即完成）→ lane-status
+    // 推送 + persistChainReceipt（回执行落库 + 推送；周期未开 → 只落行不投递，
+    // 设计 §6.4 出队第 1 步）
     await svc.routeEvent(
       taskReplyEvent('T-lane-done', 'completed', '登录重构完成：迁移 087 + 回归锁全绿'),
       'owner',
       null,
     );
 
-    // 断言 1：任务停 submitted（两段式验收——agent 只能 submit，验收归队长）
-    expect(getTask('T-lane-done')!.status).toBe('submitted');
+    // 断言 1：交回即完成（2026-11-29 设计 §5.2）——任务行直达 completed
+    expect(getTask('T-lane-done')!.status).toBe('completed');
     // 断言 2：回执行落库——sender='system' + taskId 归泳道 + 正文内嵌链 id 与交付
     const receipt = findSystemRow('回执自动送达');
     expect(receipt).toBeDefined();
@@ -231,10 +231,11 @@ describe('泳道归属集成回归锁（spec §6，生产端→推送→落库�
     // 断言 2b：不投递不叫起（周期未开 → 只落行不投递，设计 §6.4 出队第 1 步）
     expect(pm.executeTask).not.toHaveBeenCalled();
     expect(sub.executeTask).toHaveBeenCalledTimes(1); // 派发照常（仅首轮）
-    // 断言 3：lane-status 终态推送 phase='waiting_leader'（submitted 待验收——
+    // 断言 3：lane-status 终态推送 phase='terminal'（链 completed——交回即完成，
+    // 2026-11-29 设计 §5.2；不再有 submitted → waiting_leader 的待验收相位。
     // 若 settle 后投影未同步落定，此处会读到 in_progress→active 而红）
     const phases = lanePayloads('T-lane-done').map((p) => p.phase);
-    expect(phases[phases.length - 1]).toBe('waiting_leader');
+    expect(phases[phases.length - 1]).toBe('terminal');
   });
 
   it('② needs_input 裁决 settle：【需裁决】里程碑行带 taskId（周期未开 → 只落行不投递）+ lane-status 推 waiting_leader', async () => {

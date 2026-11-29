@@ -856,14 +856,6 @@ export class AgentRunner {
       if (row.origin === 'dispatch') resetQuotaRetryCount(taskId);
       return;
     }
-    // P2 验收归属（spec 2026-11-22-dispatch-scheduling §5.4）：dispatch 行已
-    // 提交待验收（task_reply 链路或 submit_task 工具侧先行落 submitted）——
-    // 迟到 task-end 是同 run 重复钩子：只清配额计数，不双计 usage、不重试
-    // submitRun（旧「提交即验收直达 completed」下此场景由上方终态分支吸收）
-    if (row.origin === 'dispatch' && row.status === 'submitted') {
-      resetQuotaRetryCount(taskId);
-      return;
-    }
     // K7-2：用户已主动暂停（先转 paused 再 abort 流）——中断信号到达时
     // 不覆盖为 cancelled，paused 语义保留给「恢复」入口
     if (row.status === 'paused') return;
@@ -890,8 +882,8 @@ export class AgentRunner {
     }
     // v2 写路径收敛（§9.3 行1，Task 15）：in_progress → completed 直达边已删——
     //   - 正常收尾（stop）→ submitRun（两段式第一段：任务 submitted；dispatch
-    //     簿记行 auto_accept 提交即验收直达 completed；循环续期随 completeAcceptance
-    //     单点触发）
+    //     链在 submitRun 入口直转落定函数，交回即完成直达 completed——
+    //     2026-11-29 设计 D13；循环续期随 completeAcceptance 单点触发）
     //   - 失败（error）→ failRun；预算耗尽（budget_exhausted）→ failRun 独立结局
     //     （spec 2026-11-22 §4.3：不按成功掩盖，可 followup 减轻重派）；
     //     中断（interrupted）→ cancelActiveRun
