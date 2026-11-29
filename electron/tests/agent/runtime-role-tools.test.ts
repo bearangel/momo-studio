@@ -22,7 +22,6 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import type { StreamDelta } from '../../src/main/agent/llm-provider';
-import type { LLMMessage } from '../../src/main/agent/llm-provider';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { insertTask, transitionTaskStatus } from '../../src/main/storage/tasks/repo';
@@ -37,7 +36,7 @@ import {
   runTaskChatLoop,
   type RuntimeContext,
 } from '../../src/main/agent/runtime-entry';
-import type { RuntimeConfig, TaskConfig } from '../../src/main/agent/runtime-config';
+import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
 import {
   __setMemoryProviderForTest,
   __resetMemoryProviderForTest,
@@ -549,13 +548,13 @@ describe('协作机制工具每轮可见面（P2 §5.3 / D2）', () => {
       expect(getActiveRun(taskId)!.status).toBe('submitted');
     });
 
-    it('配额续跑形态的回合（dispatchContext + resume 载荷并存）：子 agent 可见面不变', async () => {
+    it('配额续跑形态的回合（dispatchContext + resume 载荷并存）：子 agent 角色不变，但裁决通道已关闭——request_adjudication 不可见', async () => {
       // 前置：会话无在跑看板任务——sub_agent 角色只来自派发上下文，不掺执行者
       expect(hasActiveBoardTask({ sessionId: soloSess, agentInstanceId: 'inst-solo' })).toBe(false);
 
       // 形态照配额续跑链的 cfg（resumeTask 派发上下文补齐后）：taskId 非空 +
-      // dispatchContext + resume 载荷（字段照 TaskConfig.resume 类型定义构造，
-      // 同 rebuildTurn 产物形状——resumeTask 的写法）
+      // dispatchContext（adjudicationClosed——配额失败当轮的 failed 回执已把链在
+      // 队长侧落定，续跑轮的裁决请求无人受理）+ resume 载荷
       const config = makeConfig();
       await runTaskChatLoop(
         {
@@ -564,7 +563,11 @@ describe('协作机制工具每轮可见面（P2 §5.3 / D2）', () => {
           executionSessionId: soloSess,
           body: '子任务正文（配额续跑）',
           streamSessionId: 'sub-resume-1',
-          dispatchContext: { fromAssignmentId: 'inst-solo', task_id: 'T-chain-resume-1' },
+          dispatchContext: {
+            fromAssignmentId: 'inst-solo',
+            task_id: 'T-chain-resume-1',
+            adjudicationClosed: true,
+          },
           resume: {
             messages: [
               { role: 'user', content: '子任务正文' },
@@ -580,9 +583,10 @@ describe('协作机制工具每轮可见面（P2 §5.3 / D2）', () => {
       );
 
       const names = chatStreamToolNames()[0]!;
-      // 子 agent 角色可见面不因 resume 载荷漂移
-      expect(names).toContain('request_adjudication');
+      // 子 agent 角色不因 resume 载荷漂移：fail_task 仍在（报告失败的通道保留）
       expect(names).toContain('fail_task');
+      // 裁决通道已关闭：不向模型展示 request_adjudication（可见即能用）
+      expect(names).not.toContain('request_adjudication');
       expect(names).not.toContain('submit_task');
       expect(names).not.toContain('request_human');
       // 废弃别名对任何角色都不可见

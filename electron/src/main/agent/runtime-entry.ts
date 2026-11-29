@@ -1105,7 +1105,12 @@ export async function runChatLoop(
   // （执行期 assertToolAllowed 仍认 deniedTools）——改动之前它们是被隐藏的。
   // 这里补一道可见面过滤：allowedTools 传本角色的机制工具名单——白名单不再
   // 适用（注入即授权，凡角色表内的名字都视同授权），禁用面照旧。
-  const mechanismNames = mechanismToolsFor(mechanismRoles);
+  // 裁决通道已关闭的回合（派发链配额续跑轮，dispatchContext.adjudicationClosed）
+  // 不向模型展示 request_adjudication——可见即能用：通道已关还摆出来，模型问了也
+  // 只能得到「已关闭」的拒绝
+  const mechanismNames = mechanismToolsFor(mechanismRoles).filter(
+    (name) => !(config.adjudicationClosed === true && name === 'request_adjudication'),
+  );
   const mechanismNameSet = new Set(mechanismNames);
   const mechanismDefs: LLMToolDef[] = filterVisibleToolDefs(
     ctx.toolModules.flatMap((m) => m.getDefs()).filter((d) => mechanismNameSet.has(d.name)),
@@ -2756,6 +2761,7 @@ export async function runTaskChatLoop(
     ...(taskId ? { currentTaskId: taskId } : {}),
     ...(hostTaskId ? { hostTaskId } : {}),
     ...(dispatchContext ? { chainTaskId: dispatchContext.task_id } : {}),
+    ...(dispatchContext?.adjudicationClosed === true ? { adjudicationClosed: true } : {}),
     ...(cfg.maxToolCalls !== undefined ? { maxToolCalls: cfg.maxToolCalls } : {}),
     // 多模态能力每消息覆盖（2026-09-26 P0）：主进程现解析值压过 AGENT_CONFIG
     // 快照——用户改「视觉输入」开关/模型目录后下一条消息即生效（v2.2 教义）
@@ -2788,9 +2794,16 @@ export async function runTaskChatLoop(
     roomId,
     ...(dispatchContext
       ? {
-          signalAdjudication: (payload: AdjudicationSignalPayload): void => {
-            roundAdjudication = payload;
-          },
+          // 裁决通道已关闭的回合（配额续跑轮）不注入 signalAdjudication：注入了，
+          // request_adjudication 就会把链落成 needs_input / waiting_human，而队长侧的
+          // 链早已落定、不会被叫起——链静默挂起（执行体对幻觉调用给人话说明）
+          ...(dispatchContext.adjudicationClosed === true
+            ? {}
+            : {
+                signalAdjudication: (payload: AdjudicationSignalPayload): void => {
+                  roundAdjudication = payload;
+                },
+              }),
           signalTaskFailure: (): void => {
             roundTaskFailed = true;
           },

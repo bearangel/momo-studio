@@ -535,6 +535,57 @@ describe('request_adjudication → runTaskChatLoop needs_input 回执（spec §5
       ),
     ).rejects.toThrow(/request_human/);
   });
+
+  it('2d) 配额续跑轮（裁决通道已关闭）：幻觉调用 request_adjudication → 人话说明通道已关，回执不落 needs_input', async () => {
+    // 续跑轮的 dispatchContext 由 resumeTask 补齐并带 adjudicationClosed（配额失败当轮的
+    // failed 回执已把链在队长侧落定）。工具此时不可见，但模型仍可能编出来调用——
+    // 执行体必须给准确的说明，且回执按终文判 completed：若落 needs_input，链会停在
+    // waiting_human 而队长永远不会被叫起
+    let llmRound = 0;
+    vi.mocked(createLLMProvider).mockReturnValue({
+      chat: vi.fn(),
+      chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+        llmRound += 1;
+        if (llmRound === 1) {
+          yield {
+            type: 'tool_use',
+            toolCall: {
+              id: 'call-adjud-closed',
+              name: 'request_adjudication',
+              arguments: { title: '选型裁决', prompt: '方案 A 还是 B' },
+            },
+          };
+          yield { type: 'done', finishReason: 'tool_use' };
+        } else {
+          yield { type: 'text', content: '按方案 A 做完了' };
+          yield { type: 'done', finishReason: 'stop' };
+        }
+      }),
+    });
+
+    await runTaskChatLoop(
+      makeTaskConfig({
+        taskId: 'task-adjud-resumed',
+        streamSessionId: 'sub-sess-adjud-resumed',
+        dispatchContext: {
+          fromAssignmentId: 'inst-pm',
+          task_id: 'task-adjud-resumed',
+          adjudicationClosed: true,
+        },
+      }),
+      makeConfig(),
+      makeContext(),
+    );
+
+    const toolResult = sentChunks.find(
+      (c) => (c as StreamChunk).type === 'tool_result',
+    ) as unknown as { toolName: string; success: boolean; result: string };
+    expect(toolResult.toolName).toBe('request_adjudication');
+    expect(toolResult.success).toBe(false);
+    expect(toolResult.result).toContain('裁决通道已关闭');
+    expect(findReplyEvent('needs_input')).toBeUndefined();
+    expect(findReplyEvent('completed')).toBeDefined();
+  });
 });
 
 describe('fail_task 的回合级回执状态锁（设计稿 D12）', () => {

@@ -92,6 +92,14 @@ export interface TaskConfig {
     tool_budget?: number;
     /** PM 的 streamSessionId（renderer 据此把子 agent 流嵌套渲染到 PM 气泡内对应 chip） */
     tool_stream_session_id?: string;
+    /**
+     * 裁决通道已关闭（派发链配额续跑轮专用，resumeTask 写入；Ruling P2-R17）：配额失败
+     * 当轮的 failed 回执已把链在队长侧（dispatch-registry）落定，续跑轮的裁决请求无人
+     * 受理。runtime 据此不向模型展示 request_adjudication、不注入 signalAdjudication；
+     * 幻觉调用得到「通道已关闭」的人话说明。缺省 = 通道开放（普通派发轮 / 追问轮）。
+     * 与 runtime-config.ts 的 TaskConfig.dispatchContext 同型（契约对，两端同改）。
+     */
+    adjudicationClosed?: boolean;
   };
   /**
    * v2.6.0 断点续跑（spec §5.2）：断点回合重建段载荷。由 resumeTask 编排层

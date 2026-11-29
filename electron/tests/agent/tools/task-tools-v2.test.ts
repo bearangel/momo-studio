@@ -405,6 +405,15 @@ describe('9) 服务端角色闸：越权调用人话拒绝、零副作用', () =
     expect(signalAdjudication).not.toHaveBeenCalled();
   });
 
+  it('子 agent 在裁决通道已关闭的回合（无 signalAdjudication）调 request_adjudication：人话说明通道已关', async () => {
+    const sess = seedExecSession();
+    await expect(
+      tools.execute('request_adjudication', { title: '需裁决', prompt: 'A 还是 B' }, gateCtx(sess, ['sub_agent'])),
+    ).rejects.toThrow(
+      '裁决通道已关闭：本链已向队长回报过失败（配额续跑轮不受理裁决）——请直接完成任务，或用 fail_task 说明无法完成的原因',
+    );
+  });
+
   it('子 agent 同时带执行者角色时调 request_human：仍拒绝（子 agent 不直连用户）', async () => {
     const sess = seedExecSession();
     const { task } = seedRunningTask(sess);

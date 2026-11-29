@@ -11,8 +11,12 @@
 // 覆写为返回空数组——探针拿到「无在跑看板任务」的确定答案（与生产 catch 兜底
 // 同语义），stderr 保持安静。只覆写这一个导出，其余任务 repo 函数保持真实实现。
 //
-// 用法（各测试文件顶部，与 llm-provider mock 并列）：
-//   vi.mock('../../src/main/storage/tasks/repo', stubExecutorProbeTasksRepo);
+// 用法（各测试文件顶部，与 llm-provider mock 并列；vi.mock 会被 hoist 到 import 之前，
+// 所以工厂体内要经动态 import 取本函数——直接传函数名会撞 TDZ）：
+//   vi.mock('../../src/main/storage/tasks/repo', async (importOriginal) => {
+//     const { stubExecutorProbeTasksRepo } = await import('./stub-executor-probe');
+//     return stubExecutorProbeTasksRepo(importOriginal);
+//   });
 import { vi } from 'vitest';
 import type * as TasksRepo from '../../src/main/storage/tasks/repo';
 

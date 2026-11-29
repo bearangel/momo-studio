@@ -1417,6 +1417,13 @@ export class TaskTools implements ToolModule {
         // 非 dispatch 场景误用（runTaskChatLoop 未注入回调——origin=user 任务 /
         // 快速会话 / @ 直答）：人话报错引导 request_human
         if (!ctx.signalAdjudication) {
+          if (ctx.mechanismRoles?.has('sub_agent') === true) {
+            // 子 agent 回合却没有回调 = 裁决通道已关闭（配额续跑轮，resumeTask 带
+            // adjudicationClosed）。工具此时不可见，这里是幻觉调用的兜底说明
+            throw new Error(
+              '裁决通道已关闭：本链已向队长回报过失败（配额续跑轮不受理裁决）——请直接完成任务，或用 fail_task 说明无法完成的原因',
+            );
+          }
           throw new Error(
             'request_adjudication 仅在 dispatch 子任务中可用（当前无队长裁决通道）。需要直接询问用户请改用 request_human',
           );
