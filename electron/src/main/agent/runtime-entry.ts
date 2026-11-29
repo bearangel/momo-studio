@@ -1100,10 +1100,18 @@ export async function runChatLoop(
   ctx.mechanismRoles = mechanismRoles;
   // 本角色可见的机制工具定义：从注册中心各模块 getDefs() 按名字过滤（启动面
   // 已整体剔除，这里按角色补回）——def 取自真实模块，不手抄 schema。
-  const mechanismNames = new Set(mechanismToolsFor(mechanismRoles));
-  const mechanismDefs: LLMToolDef[] = ctx.toolModules
-    .flatMap((m) => m.getDefs())
-    .filter((d) => mechanismNames.has(d.name));
+  // deniedTools 照旧生效（评审 Minor 2 / P2-R10）：mechanismDefs 不走启动面的
+  // filterVisibleToolDefs，进了 deniedTools 的机制工具会变成「可见但调用即拒」
+  // （执行期 assertToolAllowed 仍认 deniedTools）——改动之前它们是被隐藏的。
+  // 这里补一道可见面过滤：allowedTools 传本角色的机制工具名单——白名单不再
+  // 适用（注入即授权，凡角色表内的名字都视同授权），禁用面照旧。
+  const mechanismNames = mechanismToolsFor(mechanismRoles);
+  const mechanismNameSet = new Set(mechanismNames);
+  const mechanismDefs: LLMToolDef[] = filterVisibleToolDefs(
+    ctx.toolModules.flatMap((m) => m.getDefs()).filter((d) => mechanismNameSet.has(d.name)),
+    mechanismNames,
+    config.deniedTools,
+  );
   // 白名单同步：编排工具仅在下方 chatTools 组装层注入（逐轮），不经
   // buildRuntimeContext 的动态工具名扩充（那里只覆盖启动时静态快照）——带
   // allowedTools 白名单的 leader 若不同步，调用编排工具会被 assertToolAllowed

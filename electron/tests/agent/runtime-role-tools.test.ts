@@ -344,6 +344,22 @@ describe('协作机制工具每轮可见面（P2 §5.3 / D2）', () => {
     expect(names).not.toContain('complete_task');
   });
 
+  it('deniedTools 含机制工具 → 该角色可见面不含它（禁用面照旧）', async () => {
+    const taskId = seedRunningBoardTask(soloSess);
+    // 前置：执行者探针为真——可见面缺 request_human 只能来自 deniedTools，不是没角色
+    expect(hasActiveBoardTask({ sessionId: soloSess, agentInstanceId: 'inst-solo' })).toBe(true);
+
+    const config = makeConfig({ deniedTools: ['request_human'], hostTaskId: taskId });
+    await runChatLoop(soloSess, '执行但禁用了提问', config, await makeContext(config));
+
+    const names = chatStreamToolNames()[0]!;
+    // 其余机制工具照常按角色可见（白名单不再适用——注入即授权）
+    expect(names).toContain('submit_task');
+    expect(names).toContain('fail_task');
+    // denied 的机制工具恢复隐藏（评审 Minor 2 / P2-R10：改前它们是被隐藏的）
+    expect(names).not.toContain('request_human');
+  });
+
   it('队长 + 执行者（多成员会话里执行看板任务）：两套并集', async () => {
     // 队长会话自己挂着一条在跑的看板任务（origin=user，非派发链）——
     // 夹具：任务指派给队长实例（执行者=队长，P2-R6 执行者级判据）

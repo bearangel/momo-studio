@@ -10,7 +10,7 @@
 // catch 来兜「测试无库」——容错语义与测试隔离各归各位（momo-test-rules）。
 // 本文件不建库（listTasks 已打桩；runs-repo / state-machine 纯内存或惰性），
 // AP_USER_DATA_DIR 仅作为「绝不落向用户真实库」的保险设到临时目录。
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -27,7 +27,7 @@ import { listTasks } from '../../src/main/storage/tasks/repo';
 const tmpRoot = path.join(os.tmpdir(), `ap-roles-db-fault-${Date.now()}-${process.pid}`);
 
 describe('hasActiveBoardTask 的 DB 边界（P2-R9 留痕 / P2-R6 守卫）', () => {
-  let stderrSpy: ReturnType<typeof vi.spyOn>;
+  let stderrSpy: MockInstance<typeof process.stderr.write>;
 
   beforeEach(() => {
     fs.mkdirSync(tmpRoot, { recursive: true });
