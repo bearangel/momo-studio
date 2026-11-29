@@ -1,0 +1,87 @@
+// electron/src/main/agent/runtime-roles.ts
+//
+// 运行时角色判定与各角色的协作机制工具集（P2：协作机制按角色注入，计划 Task 1，
+// 设计 docs/specs/2026-11-29-dispatch-chain-off-task-board-design.md §5.3 / §7 锁 13）。
+//
+// 设计要点：
+//   - 三种角色可叠加：队长（会话里有成员且它是 leader）/ 子 agent（本轮带派发上下文）/
+//     执行者（本会话挂着一条在跑的看板任务）
+//   - resolveRuntimeRoles 是纯函数：读库探针（hasActiveBoardTask）由调用方（Task 2 的
+//     runChatLoop）先做再传入，本模块不做 I/O 之外的全部判定
+//   - MECHANISM_TOOLS_BY_ROLE 逐字照计划 Global Constraints 的「角色 → 工具」表写死；
+//     Task 5 落目录分层后会加一条「表内名字 ⊆ MECHANISM_TOOL_NAMES」的回归锁
+//   - complete_task（submit_task 的废弃别名）不在任何角色的表里——对任何角色都不可见，
+//     执行体保留为别名一个版本周期
+//   - mechanismToolsFor 并集顺序稳定：先按角色序 leader → sub_agent → executor，
+//     再按各表内顺序，去重——同一角色组合在任何一轮都得到同一个数组
+import { listTasks } from '../storage/tasks/repo';
+import { getActiveRun } from '../storage/tasks/runs-repo';
+import { isTerminal } from '../storage/tasks/state-machine';
+
+export type RuntimeRole = 'leader' | 'sub_agent' | 'executor';
+
+export type RuntimeRoles = ReadonlySet<RuntimeRole>;
+
+/** 角色规范序：resolveRuntimeRoles 的集合展开序与 mechanismToolsFor 的并集序都按它 */
+const ROLE_ORDER: readonly RuntimeRole[] = ['leader', 'sub_agent', 'executor'];
+
+/**
+ * 判定本轮运行时角色（纯函数）。入参三个布尔（读库探针由调用方先做）：
+ *   - dispatchContext：本轮带派发上下文（Task 2 接线时 = config.chainTaskId !== undefined）
+ *   - hasSessionSubs：当前会话有成员且本 agent 是 leader（既有 getSessionDispatchScope 非空）
+ *   - executorTaskActive：本会话挂着一条在跑的看板任务（hasActiveBoardTask 的结果）
+ */
+export function resolveRuntimeRoles(input: {
+  dispatchContext: boolean;
+  hasSessionSubs: boolean;
+  executorTaskActive: boolean;
+}): RuntimeRoles {
+  const roles = new Set<RuntimeRole>();
+  if (input.hasSessionSubs) roles.add('leader');
+  if (input.dispatchContext) roles.add('sub_agent');
+  if (input.executorTaskActive) roles.add('executor');
+  return roles;
+}
+
+/**
+ * 角色 → 机制工具对照表（逐字照计划 Global Constraints；本任务写死，Task 5 收口）。
+ */
+export const MECHANISM_TOOLS_BY_ROLE: Record<RuntimeRole, readonly string[]> = {
+  leader: ['request_human'],
+  sub_agent: ['request_adjudication', 'fail_task'],
+  executor: ['submit_task', 'fail_task', 'request_human'],
+};
+
+/** 角色集合 → 机制工具并集（顺序稳定：角色序 → 表内序，去重） */
+export function mechanismToolsFor(roles: RuntimeRoles): string[] {
+  const out: string[] = [];
+  for (const role of ROLE_ORDER) {
+    if (!roles.has(role)) continue;
+    for (const tool of MECHANISM_TOOLS_BY_ROLE[role]) {
+      if (!out.includes(tool)) out.push(tool);
+    }
+  }
+  return out;
+}
+
+/**
+ * 本会话是否挂着一条「在跑」的看板任务（执行者角色的读库探针，只读）：
+ * tasks.execution_session_id = ?、非终态（isTerminal）、origin <> 'dispatch'
+ * （派发链不是看板任务）、其活动 run（getActiveRun）状态 ∈ {running, waiting_human}
+ * ——submitted 不算：已交回待验收，同一会话的后续回合不再有提交 / 提问工具
+ * （计划 Review Focus 2）。归档行不排除（archived: 'all'）——执行者判定只看
+ * 上述四个条件，不叠列表默认的归档过滤。
+ */
+export function hasActiveBoardTask(sessionId: string): boolean {
+  const candidates = listTasks({
+    executionSessionId: sessionId,
+    excludeOrigin: 'dispatch',
+    archived: 'all',
+  });
+  for (const task of candidates) {
+    if (isTerminal(task.status)) continue;
+    const run = getActiveRun(task.id);
+    if (run && (run.status === 'running' || run.status === 'waiting_human')) return true;
+  }
+  return false;
+}
