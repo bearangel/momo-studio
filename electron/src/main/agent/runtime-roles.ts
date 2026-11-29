@@ -110,7 +110,7 @@ export function mechanismToolsFor(roles: RuntimeRoles): string[] {
  * 上述条件，不叠列表默认的归档过滤。
  *
  * 查询顺序：先 listTasks；每条候选先比对 assigneeAgentId（不读库），仅未指派时才查
- * 会话成员表（每调用至多一次）——空库环境（如无 seed 的测试）只触一次 listTasks。
+ * 会话成员表（每调用至多一次）——零候选（库空）直接 false。
  */
 export function hasActiveBoardTask(input: { sessionId: string; agentInstanceId?: string }): boolean {
   const { sessionId, agentInstanceId } = input;
@@ -119,8 +119,8 @@ export function hasActiveBoardTask(input: { sessionId: string; agentInstanceId?:
   // 拿不到「本 runtime 的身份」，指派比对无从做起——两者都保守 false
   if (!sessionId) return false;
   if (!agentInstanceId) return false;
-  // 库不可用 / 表缺失（如测试空库）——保守视为无在跑任务，不阻塞 chat loop
-  //（与同类探针 getSessionDispatchScope 的 catch 容错同一先例）
+  // 库不可用 / 表缺失——保守视为无在跑任务，不阻塞 chat loop（读库失败留痕见
+  // 下方 catch：排障需要知道「探针为什么判了 false」）
   try {
     const candidates = listTasks({
       executionSessionId: sessionId,

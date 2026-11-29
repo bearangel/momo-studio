@@ -329,11 +329,15 @@ describe('hasActiveBoardTask ↔ startTask 契约（真实任务启动入口写�
     });
     const result = await startTask(t.id);
 
-    // 前置自检：团队快照成员 + leader 标记 + 任务行确无指派人 + 已进 in_progress
+    // 前置自检：团队快照成员 + leader 标记 + 任务行确无指派人 + 已进 in_progress。
+    // 成员断言无序（listSessionMembers 按 added_at ASC 排，两行同一同步循环插入
+    // 同毫秒并列时顺序无保证——先例 starter-team.test.ts）
     const members = listSessionMembers(result.executionSessionId);
-    expect(members.map((m) => m.instanceId)).toEqual(['leader1', 'member1']);
-    expect(members.find((m) => m.instanceId === 'leader1')!.isLeader).toBe(true);
-    expect(members.find((m) => m.instanceId === 'member1')!.isLeader).toBe(false);
+    expect(members).toHaveLength(2);
+    const leader = members.find((m) => m.instanceId === 'leader1');
+    const member = members.find((m) => m.instanceId === 'member1');
+    expect(leader?.isLeader).toBe(true);
+    expect(member?.isLeader).toBe(false);
     expect(getTask(t.id)!.assigneeAgentId).toBeNull();
     expect(getTask(t.id)!.status).toBe('in_progress');
 
