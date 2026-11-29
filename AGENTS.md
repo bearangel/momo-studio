@@ -17,6 +17,7 @@ v2.0.0 已发布（commit ac51236 起合并）。五期重构收官：
 - P3 半成品处置 + IPC 收敛：provider platform 运行时接线、#T 任务 id 端到端、资源注册统一 `resource:*`
 - P5 升级体验：旧库只读导出 Markdown/JSON，备份重命名 `.legacy-v1.bak`，首启一次性提示
 - **2.1 研发期（alpha.77，2026-11-28 合入 main）**：自主主 agent 重构——派发不等待 · 攒齐再叫 · 连续回复框，取代 11-24 的单回合应答模型（设计 `docs/specs/2026-11-26-autonomous-leader-continuous-reply-design.md`）；同期封堵了「测试夹具写进用户真实库」的隔离漏洞（`docs/dev/testing.md`）。
+- **alpha.78（派发按供应商并发上限，2026-11-29 实施）**：每个模型供应商一个并发上限，超限的派发排队、「派发不等待」不变；配额续跑按同一上限让位、模型请求重试退避带随机抖动（设计 `docs/specs/2026-11-28-dispatch-provider-concurrency-design.md`，实施期修订见其附录 D；要点见下文「架构关键点」）。
 
 ## 架构关键点
 
@@ -129,7 +130,7 @@ docs/       — 设计文档(specs) + 实施计划(plans) + 开发指南(dev)
 | vitest 崩溃运行孤儿化 worker | 主机变慢；`ps` 里一堆 `node (vitest N)` 进程 PPID=1 挂后台，持续占内存/CPU | vitest 进程被信号杀死（SIGSEGV/SIGKILL，如上方「ABI 反复横跳」一行）时 tinypool worker 子进程被 launchd 收养成孤儿。**每次 vitest 非正常退出（exit 139/137、Segmentation fault）后必须检查并清理**：`ps -axo pid,ppid,command | grep vitest | grep -v grep`，对 PPID=1 者逐个 `kill <pid>`。预防：electron 的两个测试 project 自 2026-10-28 起**都是 `pool: 'forks'`**（`electron/vitest.config.ts` 头注释有完整脉络），全量与单目录都不需要再加 `--pool=forks` |
 | 沿用旧的池经验（`--pool=forks`、`poolMatchGlobs`、threads 池） | 配置与经验对不上：过去 agent 目录用 threads 池、DB 重度目录要显式加 `--pool=forks` | **已过时**（2026-10-28 起）：`electron/vitest.config.ts` 内联两个 project（`agent-threads`〔历史名〕与 `main-forks`），都是 `pool: 'forks'`；根目录没有 vitest 配置，全量是 `pnpm -r test`（两个 workspace 同时跑）。测试怎么跑、为什么不会写进用户真实库，见 `docs/dev/testing.md` |
 | 测试夹具写进用户真实库 | 跑完测试后 `~/.momo-studio/state.db`（或 `-wal`）的修改时间变了；App 里多出测试数据（2026-11-27 实录：多出一个夹具 workspace） | 既有漏洞已封堵（`electron/tests/setup/user-data-isolation.ts` + `paths.ts` 的 `__setDefaultUserDataDirForTest`）；新写测试的用户数据目录一律经 `paths.ts` 的解析函数取，**不要自己拼 `~/.momo-studio`**；跑重测试前后各核对一次 `state.db-wal` 的修改时间。机制见 `docs/dev/testing.md` |
-| 测试命令多带了位置参数 | vitest 把多余的位置参数当成文件名过滤器——以为是全量，实为子集 | 全量命令后面什么都不加（`node scripts/test.mjs` / `vitest run`）；跑完核对汇总行的文件数与用例数（2026-11-28 合入自主主 agent 时：electron 673 文件 / 6919 用例，renderer 276 文件 / 3970 用例） |
+| 测试命令多带了位置参数 | vitest 把多余的位置参数当成文件名过滤器——以为是全量，实为子集 | 全量命令后面什么都不加（`node scripts/test.mjs` / `vitest run`）；跑完核对汇总行的文件数与用例数（2026-11-28 合入自主主 agent 时：electron 673 文件 / 6919 用例，renderer 276 文件 / 3970 用例；2026-11-29 派发按供应商并发上限分支收尾时：electron 678 文件 / 7077 用例，renderer 277 文件 / 3998 用例） |
 
 ## 研发红线（2.0.0 主机验收 8 个 P0 教训沉淀）
 
