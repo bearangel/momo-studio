@@ -250,6 +250,7 @@ P1 合入后带着的已知限制。都不破坏 §3 的反目标——没有任
 - **泳道相位的 `submitted` 分支对派发链已不可达，但代码还在**：主进程 `deriveLanePhase` 的 `case 'submitted'` 与界面镜像 `STATUS_TO_LANE_PHASE.submitted` 留给 P3（附录 D 的 Ruling P3）。它们仍服务用户任务的验收单，不能当作死代码删除。
 - **迁移运行器不包事务**（既有行为，非本设计引入）：迁移 089 的两条 UPDATE 之间若中断（先 `task_runs` 后 `tasks`），会留下 run 已 `accepted`、任务行仍 `submitted`、版本未登记的中间态；下次启动重跑后终态一致——两段 UPDATE 的 WHERE 都钉住 `submitted`，重放只补剩下的那一半。
 - **绑在旧 run 上的未决问题卡会拦住 followup 新 run 的落定**：落定前的未决请求闸按任务计数、不区分请求绑的是哪个 run（附录 D 的 Ruling T1-R2 / T2-R3）。追问轮里若上一轮 run 上还挂着一张未答复的问题卡，新 run 交回时不落 `completed`，而是转 `waiting_human`——可恢复（答复后经既有续跑链继续）、可见（会话里有等待态）。完成而悬空一张未决卡更糟，故接受。
+- **子 agent 对另一条活动任务调用 `fail_task` 时，本链的回执会被误报为失败**：失败信号「回合内调过 `fail_task`」不绑定本链任务——`fail_task` 的 `taskId` 是模型给的实参，调用成功即置位，不比对被 fail 的是不是本链（`task-tools.ts` 的 `case 'fail_task'`），随后本链的回执按 `failed` 投递、链落 `failed`。触发条件罕见（子 agent 得拿到另一条活动任务的有效 id 并去 fail 它）；被误报的链可以 `dispatch_followup` 续派。收紧为「仅当被 fail 的任务就是本链任务时才置位」依赖 `ctx.taskId` 在派发回合里恒为本链任务 id（未核实），延后到整分支评审与 P2 再裁（附录 D 的 Ruling T3-R2）。
 
 **已知数据形态（不在本计划范围）**：真实库里既有的 25 条已完成派发行中有 21 条缺 `completed_at` / `accepted_at`——生命周期 v2 之前的历史数据，迁移 081 未回填。迁移 089 只收口停在 `submitted` 的行，不碰它们。
 

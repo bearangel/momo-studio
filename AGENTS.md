@@ -149,6 +149,7 @@ docs/       — 设计文档(specs) + 实施计划(plans) + 开发指南(dev)
 - `docs/specs/2026-11-22-conversation-cycle-model-design.md` — 对话周期模型（锚点 / 硬超时 / 闭合 / 汇总卡），自主主 agent 的周期地基
 - `docs/specs/2026-11-24-single-turn-response-design.md` — 单回合应答模型（子 agent = 阻塞工具调用），**已被 11-26 设计取代**；仅作历史参考
 - `docs/specs/2026-11-28-dispatch-provider-concurrency-design.md` — 派发按供应商并发上限现行设计（派发准入闸门 / 配额续跑让位 / 重试抖动；附录 D 为实施期修订），agent 派发路径与设置界面实现以此为准
+- `docs/specs/2026-11-29-dispatch-chain-off-task-board-design.md` — **派发链摘出任务看板现行设计**（P1 生命周期收口已实施；P2 协作机制按角色注入、P3 看板摘除待实施；实施期修订见其附录 D），派发链的生命周期与验收归属以此为准；它取代 11-22 调度线性化的 §5.4 / 决议⑥ 甲与 11-26 的 D15 / D22 待验收分支，11-13 §6.9 恢复为现行（三份均已就地加注）
 - `docs/specs/2026-11-13-task-human-loop-lifecycle-design.md` — 任务生命周期 v2 现行设计（状态机十一态/两段式验收/跨节点协议 1.11-1.12），任务/run/人工请求域实现以此为准
 - `docs/specs/2026-08-31-agent-team-session-redesign.md` — v25 agent/会话域现行设计（去编排 + 团队 + 双会话），agent 域实现以此为准
 - `docs/specs/2026-08-23-v2.0.0-platform-refactor-design.md` — v2.0.0 现行架构设计（18 节），所有 2.x 实现的依据

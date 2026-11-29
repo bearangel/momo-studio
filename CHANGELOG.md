@@ -34,6 +34,7 @@
 - 泳道相位 `deriveLanePhase` 的 `submitted` 分支与界面 `STATUS_TO_LANE_PHASE.submitted` 映射对派发链已不可达，留给 P3
 - 迁移运行器不包事务（既有行为）：迁移 089 的两条 UPDATE 之间若中断，下次启动重跑后终态一致
 - 绑在旧 run 上的未决问题卡会按任务口径拦住 followup 新 run 的落定并转等待人工（可恢复、可见）
+- 子 agent 若对**另一条**活动任务调用 `fail_task`（`fail_task` 的 `taskId` 是模型给的实参），本链的回执会被误报为失败——失败信号不绑定本链任务；触发条件罕见，被误报的链可以 `dispatch_followup` 续派；收紧方案延后到整分支评审与 P2 再裁（控制方裁定 T3-R2）
 
 ## [未发布] — 派发按供应商并发上限（派发准入闸门 + 重试抖动）
 
