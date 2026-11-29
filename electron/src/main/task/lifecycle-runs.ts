@@ -40,6 +40,7 @@ import {
   supersedePendingByRun,
   countPendingNonAcceptance,
   countPendingNonAcceptanceByTask,
+  detachPendingNonAcceptanceByTask,
   cancelPendingByTask,
   cancelPendingBySession,
   insertHumanRequest,
@@ -664,10 +665,28 @@ export async function submitRun(id: string, opts: DeliverableInput): Promise<voi
  * 不变量违例文案）→ 任务行 in_progress → 无未决非验收请求（按任务计数——
  * 覆盖只绑 task 不绑 run 的落行形态，如插件 humanGate 的 tool_gate 行）。
  * 同步函数；交付摘要截断（回执正文前 200 字）归调用方处理。
- * 调用方：账本投影 ledgerSettleDispatch / submitRun 的 dispatch 入口分支
- * （P1 后续任务接线）。
+ * 调用方：账本投影 ledgerSettleDispatch / submitRun 的 dispatch 入口分支。
+ *
+ * 可选项 rebindPendingRequests（整分支评审 F-R2，取代 T2-R3 的「转等待」；
+ * 缺省 false，行为不变）：完成回执到达时任务上仍有未决的提问 / 授权卡，不再
+ * 把链转去等人——那样队长收到的是「已完成」回执、链卡却停在等待，用户答复后
+ * resumeFromWaiting 把 run 翻回 running 而没有子 agent 在跑（僵尸在跑：被并发
+ * 闸门的库口径数成在跑、约 15 分钟后被孤儿扫描标成 interrupted 并落「可续派」
+ * 里程碑；一直不答复则永久等待、子 agent runtime 常驻、会话不可删除）。为 true
+ * 时跳过「无未决非验收请求」这条前置校验，并在事务内、四步之前把这些请求改绑
+ * 为会话级（repo 的 detachPendingNonAcceptanceByTask：task_id / run_id 置空、
+ * 仍 pending）——与落定同一事务，链照常完成。答复因 task_id 为空而恒 live
+ * （answerHuman 的 live 判定不动），照常送达主 agent，由主 agent 决定是否
+ * followup；只绑 run 的 tool_gate（db-pro 两段式）同样适用——派发链的执行会话
+ * 就是主 agent 的会话。已知瑕疵：卡片上的链 chip 会 stale 到面板下次刷新
+ * （不新增 human:changed 事件种类——那是 IPC 契约；请求仍在同一会话、仍
+ * pending）。run 处于 waiting_human 时本函数照旧拒绝落定（正常等人态由
+ * 账本层的「run 已等待中」幂等闸先一步承接，到不了这里）。
  */
-export function completeDispatchChain(taskId: string, opts: DeliverableInput): void {
+export function completeDispatchChain(
+  taskId: string,
+  opts: DeliverableInput & { rebindPendingRequests?: boolean },
+): void {
   const task = getTask(taskId);
   if (!task) throw new Error(`任务 ${taskId} 不存在`);
   if (task.origin !== 'dispatch') {
@@ -688,18 +707,26 @@ export function completeDispatchChain(taskId: string, opts: DeliverableInput): v
   if (task.status !== 'in_progress') {
     throw new Error(`任务 ${taskId} 状态为 ${task.status}，派发链只能从执行中落定`);
   }
-  // 未决请求按任务计数：只绑 task 不绑 run 的落行形态（插件 humanGate.create——
-  // tool_gate 带 taskId、无 runId、不 enterWaitingHuman，run 照常 running）
-  // 在 run 口径计数下恒为 0，会把带未决请求的链误落定成完成
-  const pending = countPendingNonAcceptanceByTask(taskId);
-  if (pending > 0) {
-    throw new Error(`任务 ${taskId} 有 ${pending} 条未决人工请求，请先处理未决请求后再落定`);
+  const rebindPending = opts.rebindPendingRequests === true;
+  if (!rebindPending) {
+    // 未决请求按任务计数：只绑 task 不绑 run 的落行形态（插件 humanGate.create——
+    // tool_gate 带 taskId、无 runId、不 enterWaitingHuman，run 照常 running）
+    // 在 run 口径计数下恒为 0，会把带未决请求的链误落定成完成
+    const pending = countPendingNonAcceptanceByTask(taskId);
+    if (pending > 0) {
+      throw new Error(`任务 ${taskId} 有 ${pending} 条未决人工请求，请先处理未决请求后再落定`);
+    }
   }
 
   const files = opts.files ?? [];
   const artifacts = opts.artifacts ?? [];
   const now = Date.now();
   getDb().transaction(() => {
+    if (rebindPending) {
+      // 与落定同一事务、先于四步：终态任务不再持有问题卡 / 授权卡（见头注释）。
+      // 中途失败一并回滚——不会留下「请求已改绑而链未落定」的半截
+      detachPendingNonAcceptanceByTask(taskId);
+    }
     updateRun(active.id, {
       status: 'submitted',
       deliverableJson: JSON.stringify({ summary: opts.summary, files, artifacts }),

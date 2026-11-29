@@ -13,7 +13,12 @@ import os from 'node:os';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { getTask, listTasks, updateTask, transitionTaskStatus } from '../../src/main/storage/tasks/repo';
 import { getActiveRun, updateRun } from '../../src/main/storage/tasks/runs-repo';
-import { insertHumanRequest, listByTask, tryAnswer } from '../../src/main/storage/tasks/human-requests-repo';
+import {
+  insertHumanRequest,
+  listByTask,
+  tryAnswer,
+  getHumanRequest,
+} from '../../src/main/storage/tasks/human-requests-repo';
 import {
   ledgerInsertDispatch,
   ledgerSettleDispatch,
@@ -23,7 +28,12 @@ import {
   ledgerEnqueueDispatch,
   ledgerStartDispatch,
 } from '../../src/main/agent/dispatch-task-ledger';
-import { requestHuman, setTaskRunChangedSink } from '../../src/main/task/lifecycle-runs';
+import {
+  requestHuman,
+  setTaskRunChangedSink,
+  answerHuman,
+  setHumanAnswerDelivery,
+} from '../../src/main/task/lifecycle-runs';
 import { logger } from '../../src/main/logger';
 
 const tmpRoot = path.join(
@@ -136,7 +146,8 @@ describe('D4 dispatch-task-ledger（registry → tasks 单向投影）', () => {
     expect(req!.prompt).toBe('需要补充素材');
 
     // 上一段的 question 卡先答复（生产时序：用户答复 → 队长 followup 重派）——
-    // 否则按任务口径的未决预检会把 completed 回执转等待而不是落定
+    // 让完成回执到达时任务上没有未决请求；带未决请求的形态见下方「回执撞未决
+    // 人工请求」describe（改绑会话级后落定，不再转等待）
     tryAnswer(req!.id, JSON.stringify({ text: '素材已补' }), 'user:local');
 
     ledgerInsertDispatch(CHAIN);
@@ -205,8 +216,10 @@ describe('D4 dispatch-task-ledger（registry → tasks 单向投影）', () => {
 });
 
 // ── 交回即完成（2026-11-29-dispatch-chain-off-task-board §5.2 / D1）──
-// settle completed 直达 completed：事件流无 submitted、不变量违例 warn 跳过、
-// 未决请求按任务口径预检（只绑 task 不绑 run 的形态也拦得住）。
+// settle completed 直达 completed：事件流无 submitted、不变量违例 warn 跳过。
+// 完成回执撞未决请求（整分支评审 F-R2，取代 T2-R3 的「转等待」）：任务上仍有
+// 未决的非验收请求时不再转等待——落定的同一事务里把它们改绑会话级，链照常完成；
+// 答复因 task_id 为空而恒 live，照常送达主 agent。
 describe('D4 settle completed 直达 completed（交回即完成）', () => {
   it('链落定 completed → 任务行 completed、run accepted，事件流无 submitted', () => {
     ledgerInsertDispatch(CHAIN); // 内部 startRun 建 run #1（in_progress + running）
@@ -255,18 +268,18 @@ describe('D4 settle completed 直达 completed（交回即完成）', () => {
     }
   });
 
-  it('未决请求只绑 task（tool_gate 无 runId，humanGate 形态）→ settle completed 转等待，不落定', () => {
+  it('未决请求只绑 task（tool_gate 无 runId，humanGate 形态）→ 请求改绑会话级、链落定 completed；答复送达主 agent', () => {
     ledgerInsertDispatch({ ...CHAIN, taskId: 'd4-gate-bytask' });
     // 插件 humanGate.create 落行形态：tool_gate 带 taskId、无 runId、不
     // enterWaitingHuman——run 照常 running，run 口径计数恒 0
-    insertHumanRequest({
+    const reqId = insertHumanRequest({
       sessionId: 'sess-d4',
       kind: 'tool_gate',
       title: '写授权',
       prompt: '请求写入 src/',
       taskId: 'd4-gate-bytask',
       runId: null,
-    });
+    }).id;
     expect(getActiveRun('d4-gate-bytask')!.status).toBe('running');
 
     expect(() =>
@@ -276,20 +289,100 @@ describe('D4 settle completed 直达 completed（交回即完成）', () => {
       }),
     ).not.toThrow();
 
-    // 预检与落定函数同口径（按任务计数）命中 → 转等待，链不落定：
-    // run/task waiting_human，无验收面（落定函数一次都没执行）
-    expect(getTask('d4-gate-bytask')!.status).toBe('waiting_human');
-    expect(getActiveRun('d4-gate-bytask')!.status).toBe('waiting_human');
+    // 链照常落定（不再是转等待）：任务行 completed、run accepted
+    expect(getTask('d4-gate-bytask')!.status).toBe('completed');
+    expect(getActiveRun('d4-gate-bytask'), 'accepted 是终态，无活动 run').toBeNull();
     expect(listByTask('d4-gate-bytask').filter((r) => r.kind === 'acceptance')).toHaveLength(0);
+    // 请求改绑会话级：task_id / run_id 置空、仍 pending、会话不变
+    const after = getHumanRequest(reqId)!;
+    expect([after.taskId, after.runId, after.status, after.sessionId]).toEqual([
+      null,
+      null,
+      'pending',
+      'sess-d4',
+    ]);
+    expect(listByTask('d4-gate-bytask')).toEqual([]);
+
+    // 用户答复 → 送达主 agent（task_id 为空恒 live；投递桩 = 进程边界，finally 注销）
+    const delivered: Array<{ sessionId: string; body: string }> = [];
+    setHumanAnswerDelivery((sessionId, body) => {
+      delivered.push({ sessionId, body });
+    });
+    try {
+      expect(answerHuman(reqId, { decision: 'approve' }, 'user:local')).toEqual({
+        disposition: 'answered',
+      });
+      expect(delivered).toEqual([
+        { sessionId: 'sess-d4', body: expect.stringContaining('决定：批准') },
+      ]);
+      expect(getHumanRequest(reqId)!.status).toBe('answered');
+    } finally {
+      setHumanAnswerDelivery(null);
+    }
+  });
+
+  it('绑在旧 run 上的未决 question 卡（followup 追问轮）→ 改绑会话级、新 run 落定 completed；答复送达主 agent', () => {
+    ledgerInsertDispatch(CHAIN); // run #1
+    const oldRunId = getActiveRun(CHAIN.taskId)!.id;
+    // 第一轮：队长代问（request_human 带 relatedTaskId——被问链是该会话最新活动任务
+    // 时绑其活动 run，AL-R36）经服务入口 requestHuman 落行：question 绑 run #1，
+    // run #1 进等待（enterWaitingHuman）
+    const req = requestHuman({
+      sessionId: 'sess-d4',
+      kind: 'question',
+      title: '代问：补充素材',
+      prompt: '需要补充素材',
+      taskId: CHAIN.taskId,
+      runId: oldRunId,
+    });
+    expect([req.taskId, req.runId], '问题卡绑在 run #1 上').toEqual([CHAIN.taskId, oldRunId]);
+    expect(getActiveRun(CHAIN.taskId)!.status).toBe('waiting_human');
+
+    // followup 复用：滞留 run #1 被终结（不经 cancelActiveRun，未决请求不被顶替）、
+    // 新 run #2 开跑——旧 run 上的问题卡仍 pending、仍绑着任务
+    ledgerInsertDispatch(CHAIN);
+    expect(getActiveRun(CHAIN.taskId)!.id).not.toBe(oldRunId);
+    expect(getActiveRun(CHAIN.taskId)!.status).toBe('running');
+    expect(getHumanRequest(req.id)!.status).toBe('pending');
+    expect(getHumanRequest(req.id)!.taskId).toBe(CHAIN.taskId);
+
+    expect(() => ledgerSettleDispatch(CHAIN.taskId, 'completed', '第二轮交付')).not.toThrow();
+
+    // 旧 run 上的问题卡不再按任务口径拦住新 run：改绑会话级、链落定
+    expect(getTask(CHAIN.taskId)!.status).toBe('completed');
+    expect(getActiveRun(CHAIN.taskId)).toBeNull();
+    const after = getHumanRequest(req.id)!;
+    expect([after.taskId, after.runId, after.status, after.sessionId]).toEqual([
+      null,
+      null,
+      'pending',
+      'sess-d4',
+    ]);
+
+    const delivered: Array<{ sessionId: string; body: string }> = [];
+    setHumanAnswerDelivery((sessionId, body) => {
+      delivered.push({ sessionId, body });
+    });
+    try {
+      expect(answerHuman(req.id, { text: '素材已补' }, 'user:local')).toEqual({
+        disposition: 'answered',
+      });
+      expect(delivered).toEqual([
+        { sessionId: 'sess-d4', body: expect.stringContaining('附言：素材已补') },
+      ]);
+    } finally {
+      setHumanAnswerDelivery(null);
+    }
   });
 });
 
-describe('回执撞未决人工请求 → 转等待（回执不丢）', () => {
-  it('completed 回执撞未决人工请求闸 → run/task 转 waiting_human（不再 warn 丢弃）', () => {
+describe('回执撞未决人工请求', () => {
+  it('run 已因人工请求挂起（waiting_human）→ 迟到的 completed 回执幂等跳过：等待不丢、不落定', () => {
     ledgerInsertDispatch(CHAIN);
     const run = getActiveRun(CHAIN.taskId)!;
-    // 生产形态：子 agent 的 manual_action 未决挂 run 上（run 已投影 waiting_human），
-    // 迟到 completed 回执到达——旧实现 submitRun 抛「有未决人工请求」仅 warn 丢回执
+    // 生产形态：子 agent 的 manual_action 未决挂 run 上（requestHuman 已把 run 投影
+    // waiting_human），迟到 completed 回执到达——由「run 已等待中」幂等闸承接
+    //（终审 M-1），到不了 completed 分支
     requestHuman({
       sessionId: 'sess-d4',
       kind: 'manual_action',
@@ -304,23 +397,22 @@ describe('回执撞未决人工请求 → 转等待（回执不丢）', () => {
       ledgerSettleDispatch(CHAIN.taskId, 'completed', '交付说明', { promptTokens: 100, completionTokens: 50 }),
     ).not.toThrow();
 
-    // 回执不丢：run 停 waiting_human（未提交未失败），任务投影等待——答复后经
-    // 既有 resume 链续跑，交付语义由下一轮 settle/submit 承接
+    // 等待原样保留：run 停 waiting_human（未提交未失败），任务投影等待
     const after = getActiveRun(CHAIN.taskId)!;
     expect(after.status).toBe('waiting_human');
     expect(getTask(CHAIN.taskId)!.status).toBe('waiting_human');
-    // 不建验收面（未过提交闸）
+    // 不建验收面
     expect(listByTask(CHAIN.taskId).filter((r) => r.kind === 'acceptance')).toHaveLength(0);
     // 终审 M-1：run 已等待中 = 重复钩子语义，usage 不累积
     expect(getTask(CHAIN.taskId)!.actualTokens ?? 0).toBe(0);
   });
 
-  it('闸拦幂等（终审 M-1）：running 撞闸转等待的首份回执计一次 usage，重复回执不再累积', () => {
+  it('run 仍在 running 时撞未决请求（F-R2）：首份回执改绑并落定、计一次 usage；重复回执被终态闸跳过不再累积', () => {
     ledgerInsertDispatch({ ...CHAIN, taskId: 'd4-gate-002' });
     const run = getActiveRun('d4-gate-002')!;
     // 生产形态（run 尚 running 时回执到达）：manual_action 挂 run 但 run 未转等待
-    // ——insertHumanRequest 直插不触碰 run 状态，回执由 settle 走闸拦转等待
-    insertHumanRequest({
+    // ——insertHumanRequest 直插不触碰 run 状态
+    const reqId = insertHumanRequest({
       sessionId: 'sess-d4',
       kind: 'manual_action',
       title: '请部署预览',
@@ -329,14 +421,18 @@ describe('回执撞未决人工请求 → 转等待（回执不丢）', () => {
       runId: run.id,
       deadlineAt: null,
       timeoutPolicy: 'keep_waiting',
-    });
+    }).id;
     expect(getActiveRun('d4-gate-002')!.status).toBe('running');
 
     ledgerSettleDispatch('d4-gate-002', 'completed', '第一份回执', { promptTokens: 120, completionTokens: 80 });
     ledgerSettleDispatch('d4-gate-002', 'completed', '第二份重复回执', { promptTokens: 120, completionTokens: 80 });
 
-    expect(getActiveRun('d4-gate-002')!.status).toBe('waiting_human');
-    // 首份计数、重复不双计：两次回执后 usage 只计一次（120+80=200）
+    // 首份回执：未决请求改绑会话级、链落定 completed（不再是转等待）
+    expect(getTask('d4-gate-002')!.status).toBe('completed');
+    expect(getActiveRun('d4-gate-002')).toBeNull();
+    const after = getHumanRequest(reqId)!;
+    expect([after.taskId, after.runId, after.status]).toEqual([null, null, 'pending']);
+    // 首份计数、重复不双计（第二份撞终态闸）：usage 只计一次（120+80=200）
     expect(getTask('d4-gate-002')!.actualTokens).toBe(200);
   });
 });

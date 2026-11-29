@@ -13,7 +13,9 @@
 //      是 origin 而非「是否子 agent」）
 //   4) 队长代问 schema 透传（Task 3）：relatedTaskId 显式绑链优先于会话活动
 //      任务自动绑定（task_id 列）+ runId 不绑子 agent 的 run + contextNote 落
-//      payloadJson；幻觉 ID 人话拒绝；不传两字段时行为与旧版逐字节一致
+//      payloadJson；幻觉 ID 人话拒绝；不传两字段时行为与旧版逐字节一致；
+//      relatedTaskId 指向已终态的链（派发链交回即完成后代问）→ 落会话级卡，
+//      答复送达主 agent（整分支评审 F-R1，用例 4d）
 import { describe, it, expect, beforeEach, afterEach, vi, type MockInstance } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -30,7 +32,12 @@ import {
 } from '../../src/main/storage/tasks/repo';
 import { insertSession } from '../../src/main/storage/sessions/repo';
 import { getHumanRequest } from '../../src/main/storage/tasks/human-requests-repo';
-import { startRun } from '../../src/main/task/lifecycle-runs';
+import {
+  startRun,
+  completeDispatchChain,
+  answerHuman,
+  setHumanAnswerDelivery,
+} from '../../src/main/task/lifecycle-runs';
 import { TaskTools } from '../../src/main/agent/tools/task-tools';
 import type { ToolContext } from '../../src/main/agent/tools/types';
 
@@ -189,6 +196,61 @@ describe('request_human 队长代问扩展（relatedTaskId / contextNote）', ()
         seedCtx(leaderSess),
       ),
     ).rejects.toThrow(/不存在/);
+  });
+
+  it('4d) relatedTaskId 指向已交回（终态）的链 → 落会话级卡（task_id / run_id 均 NULL），答复送达主 agent', async () => {
+    // 整分支评审 Important 1（F-R1）：派发链交回即完成（2026-11-29 设计）后队长
+    // 仍可对这条链代问——旧实现对显式 relatedTaskId 不看终态，问题卡落在已终态
+    // 的任务上，answerHuman 的 live 判定为假、答复被静默吞掉（卡片却显示已答复）。
+    // 修复：终态任务不再持有问题卡——落会话级，答复因 task_id 为空而恒 live
+    const leaderSess = insertSession({ workspaceId: 'ws1', title: '队长会话' }).id;
+    const subSess = insertSession({ workspaceId: 'ws1', title: '执行间', kind: 'task_execution' }).id;
+    const chain = seedRunningTask(subSess, 'dispatch');
+    completeDispatchChain(chain.id, { summary: '已交回' }); // 生产路径：交回即完成
+    expect(getTask(chain.id)!.status).toBe('completed');
+
+    // 投递桩 = 进程边界（deliverHumanAnswer → RouterService）；落库与判定全走真实实现
+    const delivered: Array<{ sessionId: string; body: string }> = [];
+    setHumanAnswerDelivery((sessionId, body) => {
+      delivered.push({ sessionId, body });
+    });
+    try {
+      const out = JSON.parse(
+        await tools.execute(
+          'request_human',
+          {
+            kind: 'question',
+            title: '代问：接口口径',
+            prompt: '子 agent 问：旧版 token 是否继续兼容？',
+            relatedTaskId: chain.id,
+            contextNote: '队长加注：请结合下季度迁移计划答复',
+          },
+          seedCtx(leaderSess),
+        ),
+      );
+      const row = getHumanRequest(out.requestId)!;
+      expect(row).not.toBeNull();
+      const res = answerHuman(row.id, { text: '继续兼容，下季度再迁' }, 'user:local');
+
+      // 用户可见症状先行：答复送达主 agent（修复前 delivered 为空——答复被吞）
+      expect(delivered).toEqual([
+        { sessionId: leaderSess, body: expect.stringContaining('附言：继续兼容，下季度再迁') },
+      ]);
+      expect(res).toEqual({ disposition: 'answered' });
+      expect(getHumanRequest(row.id)!.status).toBe('answered');
+      // 成因：终态链不绑卡——会话级落行（修复前 task_id = chain.id）
+      expect(row.taskId).toBeNull();
+      expect(row.runId).toBeNull();
+      expect(row.sessionId).toBe(leaderSess);
+      // 终态任务不被转回等待（会话级卡不 enterWaitingHuman）
+      expect(getTask(chain.id)!.status).toBe('completed');
+      // contextNote 照旧落 payloadJson
+      expect(JSON.parse(row.payloadJson!)).toEqual({
+        contextNote: '队长加注：请结合下季度迁移计划答复',
+      });
+    } finally {
+      setHumanAnswerDelivery(null);
+    }
   });
 
   it('4c) 两字段缺席 → 与旧版行为一致（会话活动任务自动绑定 + payloadJson 保持旧形状）', async () => {

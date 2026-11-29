@@ -23,6 +23,12 @@
 //       （按任务计数闸——插件 humanGate.create 落行形态）
 //   16) 事务原子性：completed 步被 SQLite 触发器 RAISE(ABORT) 中止 → 全量回滚，
 //       runChanged / remoteIntervene 两通道零事件
+//   17) rebindPendingRequests: true（整分支评审 F-R2）：未决请求在落定的同一事务里
+//       改绑会话级（task_id / run_id 置 NULL、仍 pending、session_id 不变）——绑 run
+//       的 question 与只绑 task 的 tool_gate 两种落行形态都改；已答复的历史行不动；
+//       缺省（false）时第 14 / 15 条的前置拒绝照旧
+//   18) 改绑与落定同事务：completed 步被触发器中止 → 改绑一并回滚，请求仍绑在任务上
+//   19) rebindPendingRequests: true 但任务上没有未决请求（空输入）→ 照常完成，不抛
 // 隔离：沿 lifecycle-runs-submit.test.ts 形态——每 case 独立 tmp 目录 + closeDb。
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
@@ -33,7 +39,12 @@ import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertTask, getTask, transitionTaskStatus, listTasks } from '../../src/main/storage/tasks/repo';
 import { insertSession } from '../../src/main/storage/sessions/repo';
 import { getActiveRun, listRuns, updateRun } from '../../src/main/storage/tasks/runs-repo';
-import { insertHumanRequest, listByTask } from '../../src/main/storage/tasks/human-requests-repo';
+import {
+  insertHumanRequest,
+  listByTask,
+  getHumanRequest,
+  tryAnswer,
+} from '../../src/main/storage/tasks/human-requests-repo';
 import { wirePluginEventSources } from '../../src/main/plugin/event-sources';
 import { getPluginBus } from '../../src/main/plugin/bus-instance';
 import {
@@ -286,5 +297,80 @@ describe('completeDispatchChain 派发链落定', () => {
     // 两通道零事件：runChanged 在事务提交后才发（未到）；远程干预桥从不发
     expect(runChanged).toEqual([]);
     expect(remote).toEqual([]);
+  });
+
+  // ── 未决请求改绑会话级（整分支评审 F-R2，取代 T2-R3 的「转等待」）──
+  it('rebindPendingRequests: true → 未决请求同事务改绑会话级后完成（question 绑 run + tool_gate 只绑 task）', () => {
+    const taskId = seedRunningChain();
+    const runId = getActiveRun(taskId)!.id;
+    const questionId = seedPendingQuestion(taskId, runId); // 绑 run 的提问卡
+    const gateId = insertHumanRequest({
+      // 插件 humanGate.create 落行形态：tool_gate 带 taskId、无 runId
+      sessionId: execSessionId,
+      kind: 'tool_gate',
+      title: '写目录授权',
+      taskId,
+      runId: null,
+    }).id;
+    // 对照行：已答复的提问（历史归属不该被改写）
+    const answeredId = seedPendingQuestion(taskId, runId);
+    expect(tryAnswer(answeredId, JSON.stringify({ text: '已答' }), 'user:local').ok).toBe(true);
+
+    completeDispatchChain(taskId, { summary: 'x', rebindPendingRequests: true });
+
+    // 链照常完成（不被未决请求拦住）
+    expect(getTask(taskId)!.status).toBe('completed');
+    expect(getActiveRun(taskId)).toBeNull();
+    expect(listRuns(taskId).at(-1)!.status).toBe('accepted');
+    // 两张未决卡改绑会话级：task_id / run_id 置空、仍 pending、会话不变
+    for (const id of [questionId, gateId]) {
+      const r = getHumanRequest(id)!;
+      expect([r.taskId, r.runId, r.status, r.sessionId], `请求 ${id}`).toEqual([
+        null,
+        null,
+        'pending',
+        execSessionId,
+      ]);
+    }
+    // 任务上不再挂着任何未决请求；已答复的历史行保持原绑定
+    expect(listByTask(taskId).map((r) => r.id)).toEqual([answeredId]);
+    expect(getHumanRequest(answeredId)!.taskId).toBe(taskId);
+  });
+
+  it('改绑与落定同事务：completed 步被触发器 RAISE(ABORT) 中止 → 改绑一并回滚，请求仍绑在任务上', () => {
+    const taskId = seedRunningChain();
+    const runId = getActiveRun(taskId)!.id;
+    const reqId = seedPendingQuestion(taskId, runId);
+    // 临时触发器逼事务中途失败（与第 16 条同款；finally 必删）
+    getDb().exec(`
+      CREATE TRIGGER block_dispatch_complete
+      BEFORE UPDATE OF status ON tasks
+      WHEN NEW.status = 'completed'
+      BEGIN
+        SELECT RAISE(ABORT, '原子性锁：completed 更新被触发器中止');
+      END
+    `);
+    try {
+      expect(() =>
+        completeDispatchChain(taskId, { summary: 'x', rebindPendingRequests: true }),
+      ).toThrow(/原子性锁/);
+    } finally {
+      getDb().exec('DROP TRIGGER IF EXISTS block_dispatch_complete');
+    }
+    // 改绑随落定一起回滚：请求仍绑在任务与 run 上、仍 pending；链未落定
+    const req = getHumanRequest(reqId)!;
+    expect([req.taskId, req.runId, req.status]).toEqual([taskId, runId, 'pending']);
+    expect(getTask(taskId)!.status).toBe('in_progress');
+    expect(getActiveRun(taskId)!.status).toBe('running');
+  });
+
+  it('rebindPendingRequests: true 但任务上没有未决请求（空输入）→ 照常完成，不抛', () => {
+    const taskId = seedRunningChain();
+    expect(() =>
+      completeDispatchChain(taskId, { summary: 'x', rebindPendingRequests: true }),
+    ).not.toThrow();
+    expect(getTask(taskId)!.status).toBe('completed');
+    expect(getActiveRun(taskId)).toBeNull();
+    expect(listByTask(taskId)).toEqual([]);
   });
 });

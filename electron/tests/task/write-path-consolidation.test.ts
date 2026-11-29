@@ -6,6 +6,8 @@
 // 1) grep 级断言（读源码字符串）：electron/src/main 除白名单外，
 //    - 无 transitionTaskStatus( 直调
 //    - 无 updateTask( 且实参段含 status patch
+//    - 无 detachPendingNonAcceptanceByTask( 直调（人工请求改绑只经 lifecycle-runs；
+//      定义所在的 repo 与 lifecycle-runs 本身除外）
 //    白名单（逐条裁定依据）：
 //    - storage/tasks/repo.ts —— transitionTaskStatus / updateTask 的实现本身
 //    - task/lifecycle-runs.ts —— 生命周期服务单点（projectTaskStatus 内部唯一通道）
@@ -136,6 +138,27 @@ describe('写路径收敛锁（§9.3 grep 级）', () => {
       }
     }
     expect(offenders, `以下调用点绕过生命周期服务直写任务状态：\n${offenders.join('\n')}`).toEqual([]);
+  });
+
+  it('detachPendingNonAcceptanceByTask(（人工请求改绑）只从 lifecycle-runs 调用——写路径红线：人工请求的写入只经 lifecycle-runs', () => {
+    // 整分支评审 F-R2 引入的 repo 层改绑函数：只改绑定列（task_id / run_id）、
+    // 不改 status，但同属人工请求的写路径——唯一调用方是
+    // lifecycle-runs.completeDispatchChain（与落定同事务）
+    const allowed = ['storage/tasks/human-requests-repo.ts', 'task/lifecycle-runs.ts'];
+    const offenders: string[] = [];
+    for (const rel of files) {
+      if (allowed.includes(rel)) continue;
+      const code = stripLineComments(fs.readFileSync(path.join(SRC_ROOT, rel), 'utf8'));
+      if (/detachPendingNonAcceptanceByTask\(/.test(code)) offenders.push(rel);
+    }
+    expect(offenders, `以下文件绕过生命周期服务直调人工请求改绑：${offenders.join(', ')}`).toEqual([]);
+    // 锁不空转：定义在 repo、调用在 lifecycle-runs（函数改名后这两条先红）
+    const repoSrc = stripLineComments(
+      fs.readFileSync(path.join(SRC_ROOT, 'storage/tasks/human-requests-repo.ts'), 'utf8'),
+    );
+    const svcSrc = stripLineComments(fs.readFileSync(path.join(SRC_ROOT, 'task/lifecycle-runs.ts'), 'utf8'));
+    expect(repoSrc).toContain('export function detachPendingNonAcceptanceByTask(');
+    expect(svcSrc).toContain('detachPendingNonAcceptanceByTask(');
   });
 });
 

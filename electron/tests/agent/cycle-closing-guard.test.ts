@@ -50,8 +50,10 @@ import {
   __resetCycleGuardForTest,
 } from '../../src/main/agent/cycle-guard';
 import { logger } from '../../src/main/logger';
-import { insertHumanRequest, tryAnswer } from '../../src/main/storage/tasks/human-requests-repo';
+import { insertHumanRequest, tryAnswer, getHumanRequest } from '../../src/main/storage/tasks/human-requests-repo';
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
+import { getTask } from '../../src/main/storage/tasks/repo';
+import { requestHuman } from '../../src/main/task/lifecycle-runs';
 import { hasOpenCycle } from '../../src/main/agent/cycle-state';
 import { __resetCycleStateForTest } from '../../src/main/agent/dispatch-wait';
 import { __resetCycleTimersForTest } from '../../src/main/agent/cycle-lifecycle';
@@ -406,13 +408,16 @@ describe('listUndecidedCycleChains：队长代问的问题包与各类不命中�
       },
     });
     await settleUntil(() => dispatchRegistry.get('T-adj')?.outcome === 'needs_input', '链进入裁决等待');
-    // waiting_user：链在途时挂一条未决人工请求（manual_action——kind 非
-    // question，判定序 1.5 不命中），随后交回 → 账本投影 completed 走
-    // enterWaitingHuman（任务行 waiting_human）而 registry 已 settle（done）
-    // ——周期视角「等用户答复，未登记问题包」（cycle-idle-edge 同款真实载体）
+    // waiting_user：链在途时先挂一条未决人工请求——manual_action 类代问经服务入口
+    // requestHuman → enterWaitingHuman（任务行 waiting_human；kind 非 question，
+    // 判定序 1.5 不命中），随后交回：账本层「run 已等待中」幂等闸跳过（不落定、
+    // 不改绑）而 registry 已 settle（done）——周期视角「等用户答复，未登记问题包」
+    // （cycle-idle-edge 同款真实载体。整分支评审 F-R2 之后的口径：run 仍 running
+    // 时 completed 回执撞未决请求不再转等待，而是改绑会话级后落定——那种形态
+    // 见 dispatch-task-ledger.test.ts）
     seedChain('T-wait-user', 'ss-wait-user');
     await settleUntil(() => dispatchRegistry.get('T-wait-user')?.status === 'in_flight', '链注册');
-    insertHumanRequest({
+    const waitUserReq = requestHuman({
       sessionId: sessChatId,
       kind: 'manual_action',
       title: '需要人工操作',
@@ -434,12 +439,13 @@ describe('listUndecidedCycleChains：队长代问的问题包与各类不命中�
       },
     });
     await settleUntil(
-      () =>
-        (getDb().prepare('SELECT status FROM tasks WHERE id = ?').get('T-wait-user') as
-          | { status: string }
-          | undefined)?.status === 'waiting_human',
-      '链交回投影 waiting_human（未决人工请求在场）',
+      () => dispatchRegistry.get('T-wait-user')?.status === 'done',
+      '链交回（registry settle）',
     );
+    // 回执到达后链仍在等待：任务行 waiting_human、请求仍绑在任务上（未被改绑、
+    // 链未被落定——run 已等待中的回执由幂等闸承接）
+    expect(getTask('T-wait-user')!.status).toBe('waiting_human');
+    expect(getHumanRequest(waitUserReq.id)!.taskId).toBe('T-wait-user');
     expect(dispatchRegistry.get('T-wait-user')?.status).toBe('done');
 
     expect(listUndecidedCycleChains(sessChatId, 1)).toEqual([

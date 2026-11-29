@@ -432,6 +432,15 @@ function selfNodeIdOrNull(): string | null {
  * C2 Task 4 周期语境（spec §6 问题包）：会话存在未闭合周期时，问题卡自动
  * 带 payloadJson.cycleRef={cycleNo, anchorRowId}（锚点行 rowid——多问聚合
  * 的关联键）+ contextNote 加「周期 #N 收尾」前缀；非周期会话零变化。
+ *
+ * 终态链不绑卡（整分支评审 F-R1）：显式 relatedTaskId 指向**已终态**的任务
+ * （任何来源）时不绑卡——落会话级（taskId / runId 均 null），cycleRef /
+ * contextNote 照旧。理由：派发链交回即完成（2026-11-29 设计 §5.2），链交回后
+ * 队长仍可能对它代问；终态任务不再持有问题卡——绑上去的话 answerHuman 的
+ * 上下文存活性判定为假（任务终态且无活动 run），用户的答复只落「已答复」、
+ * 不注入不投递，队长永远收不到。会话级卡的答复恒 live，照常送达主 agent。
+ * 被问链非终态时绑定行为不变；answerHuman 的 live 判定不动（它锁着「终态
+ * 任务的迟到答复不惊动会话」）。
  */
 export function requestHumanFromAgent(input: {
   sessionId: string;
@@ -458,13 +467,18 @@ export function requestHumanFromAgent(input: {
     throw new Error(`参数 "relatedTaskId" 指向的任务 ${input.relatedTaskId} 不存在`);
   }
   const autoTask = activeTask;
-  const boundTaskId = input.relatedTaskId ?? autoTask?.id ?? null;
+  // 终态链不绑卡（F-R1，见函数头注释）：显式 relatedTaskId 指向已终态的任务
+  // 时落会话级——不绑任务、不绑 run，也不回落到会话活动任务的自动绑定
+  //（那是另一条链，被问的不是它）
+  const relatedTerminal = related !== null && isTerminal(related.status);
+  const boundTaskId = relatedTerminal ? null : (input.relatedTaskId ?? autoTask?.id ?? null);
   const activeRun = autoTask ? getActiveRun(autoTask.id) : null;
   // runId 绑定按 AL-R36 口径（见函数头注释）：被问链 = 该会话最新活动任务时
   // 绑其活动运行（仍要求 run 属本会话）；被问链是其它链时不绑（显式 null）。
   // 自动绑定路径维持原判定
-  const boundRunId =
-    input.relatedTaskId !== undefined && input.relatedTaskId !== autoTask?.id
+  const boundRunId = relatedTerminal
+    ? null
+    : input.relatedTaskId !== undefined && input.relatedTaskId !== autoTask?.id
       ? null
       : activeRun?.executionSessionId === input.sessionId
         ? activeRun.id

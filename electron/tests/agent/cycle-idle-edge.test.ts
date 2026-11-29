@@ -39,7 +39,8 @@ import { insertCycleAnchor, hasOpenCycle } from '../../src/main/agent/cycle-stat
 import { listMessagesBySession, insertMessage } from '../../src/main/storage/messages/repo';
 import { insertEvent } from '../../src/main/storage/messages/events-repo';
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
-import { insertHumanRequest } from '../../src/main/storage/tasks/human-requests-repo';
+import { getTask } from '../../src/main/storage/tasks/repo';
+import { requestHuman } from '../../src/main/task/lifecycle-runs';
 import { rebuildSessionContext } from '../../src/main/agent/turn-reconstructor';
 import { buildHandoffMeta } from '../../src/main/agent/receipt-meta';
 import {
@@ -556,12 +557,16 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
 
   it('等用户答复且未登记问题包的链：提醒后闭合并落「等用户答复」交接行', async () => {
     await dispatchOne(sess1, 't-wu');
-    // 真实载体（waiting_user 未决形态）：子 agent 提交时该链挂未决人工请求 →
-    // 账本投影 completed 走 enterWaitingHuman（任务行 waiting_human），registry
-    // 链已 settle（done）——周期视角「等用户答复，未登记问题包」（队长代问
-    // 的 payloadJson.cycleRef 不在场）
+    // 真实载体（waiting_user 未决形态；整分支评审 F-R2 之后仍在生产的路径）：
+    // 链先因未决人工请求挂起——manual_action 类代问经服务入口 requestHuman →
+    // enterWaitingHuman（任务行 waiting_human），随后子 agent 回合结束的 completed
+    // 回执到达：账本层「run 已等待中」幂等闸跳过（不落定、不改绑），registry 链
+    // 已 settle（done）。请求是 manual_action（非 question），不构成队长代问登记
+    //（hasOpenLeaderQuestion 只认 question）——周期视角「等用户答复，未登记问题包」。
+    // （旧载体「run 仍 running 时 completed 回执撞未决请求 → 转等待」已随 F-R2
+    // 退役：那种回执现在改绑会话级后落定 completed，见 dispatch-task-ledger.test.ts）
     const run = getActiveRun('t-wu')!;
-    insertHumanRequest({
+    requestHuman({
       sessionId: sess1,
       kind: 'manual_action',
       title: '需要人工操作',
@@ -569,7 +574,9 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
       taskId: 't-wu',
       runId: run.id,
     });
+    expect(getActiveRun('t-wu')!.status, '链先挂起（run waiting_human）').toBe('waiting_human');
     await settle('t-wu');
+    expect(getTask('t-wu')!.status, '回执不改绑不落定：任务行仍等待').toBe('waiting_human');
     await flushWake();
     // 回执叫起回合真实收尾（mock runner 无自动收尾——不清车道会让提醒叫起
     // 被占道循环 a 步注入到残留流而不派发，D20 语义；flow 文件同款做法）
