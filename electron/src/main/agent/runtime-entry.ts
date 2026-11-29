@@ -1085,13 +1085,17 @@ export async function runChatLoop(
   // doExecuteTool 组装 toolCtx 时随 ctx 透传（Task 3 服务端闸消费）。
   //   - dispatchContext：本轮带派发上下文（chainTaskId 由 runTaskChatLoop 织入）
   //   - hasSessionSubs：会话成员 >1 且本 agent 是 leader（上方 getSessionDispatchScope）
-  //   - executorTaskActive：本会话挂着在跑的看板任务（读库探针；看板任务只有
-  //     开场回合带 hostTaskId，人工答复 / 追问 / 叫起回合都不带——执行者角色
-  //     只能靠会话级探针判定）
+  //   - executorTaskActive：本 agent 是在跑看板任务的执行者（读库探针，P2-R6 执行者级
+  //     判据——指派给本实例，或未指派时本实例是会话队长）。身份读 config.agentAssignmentId
+  //     （与 doExecuteTool 的 agentInstanceId 同源；runChatLoop 的入参 config 是
+  //     runTaskChatLoop 以启动配置展开的 per-turn RuntimeConfig，身份字段原样保留）。
+  //     看板任务只有开场回合带 hostTaskId，人工答复 / 追问 / 叫起回合都不带——执行者
+  //     角色只能靠探针判定，而执行会话常是多成员的（团队快照 / assignee 入会），按
+  //     会话判会把被派出的子 agent、非指派成员也误判成执行者
   const mechanismRoles = resolveRuntimeRoles({
     dispatchContext: config.chainTaskId !== undefined,
     hasSessionSubs,
-    executorTaskActive: hasActiveBoardTask(roomId),
+    executorTaskActive: hasActiveBoardTask({ sessionId: roomId, agentInstanceId: config.agentAssignmentId }),
   });
   ctx.mechanismRoles = mechanismRoles;
   // 本角色可见的机制工具定义：从注册中心各模块 getDefs() 按名字过滤（启动面

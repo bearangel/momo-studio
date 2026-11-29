@@ -5,7 +5,7 @@
 //
 // 设计要点：
 //   - 三种角色可叠加：队长（会话里有成员且它是 leader）/ 子 agent（本轮带派发上下文）/
-//     执行者（本会话挂着一条在跑的看板任务）
+//     执行者（本 agent 指派有一条在跑的看板任务，或未指派时它是执行会话的队长）
 //   - resolveRuntimeRoles 是纯函数：不做任何 I/O，判定全靠入参；本模块唯一的读库
 //     函数是执行者探针 hasActiveBoardTask，由调用方（Task 2 的 runChatLoop）先做再传入
 //   - MECHANISM_TOOLS_BY_ROLE 逐字照计划 Global Constraints 的「角色 → 工具」表写死；
@@ -17,6 +17,7 @@
 import { listTasks } from '../storage/tasks/repo';
 import { getActiveRun } from '../storage/tasks/runs-repo';
 import { isTerminal } from '../storage/tasks/state-machine';
+import { listSessionMembers } from '../storage/sessions/repo';
 
 export type RuntimeRole = 'leader' | 'sub_agent' | 'executor';
 
@@ -44,7 +45,7 @@ const ROLE_ORDER: readonly RuntimeRole[] = ['leader', 'sub_agent', 'executor'];
  * 判定本轮运行时角色（纯函数）。入参三个布尔（读库探针由调用方先做）：
  *   - dispatchContext：本轮带派发上下文（Task 2 接线时 = config.chainTaskId !== undefined）
  *   - hasSessionSubs：当前会话有成员且本 agent 是 leader（既有 getSessionDispatchScope 非空）
- *   - executorTaskActive：本会话挂着一条在跑的看板任务（hasActiveBoardTask 的结果）
+ *   - executorTaskActive：本 agent 是某条在跑看板任务的执行者（hasActiveBoardTask 的结果）
  */
 export function resolveRuntimeRoles(input: {
   dispatchContext: boolean;
@@ -86,17 +87,38 @@ export function mechanismToolsFor(roles: RuntimeRoles): string[] {
 }
 
 /**
- * 本会话是否挂着一条「在跑」的看板任务（执行者角色的读库探针，只读）：
- * tasks.execution_session_id = ?、非终态（isTerminal）、origin <> 'dispatch'
- * （派发链不是看板任务）、其活动 run（getActiveRun）状态 ∈ {running, waiting_human}
- * ——submitted 不算：已交回待验收，同一会话的后续回合不再有提交 / 提问工具
+ * 本 agent 是否为某条在跑看板任务的执行者（执行者角色的读库探针，只读）。
+ *
+ * 执行者判据（P2-R6：会话级收窄为执行者级）——存在任务 T 满足：
+ *   T.execution_session_id === sessionId
+ *   && !isTerminal(T.status)
+ *   && T.origin !== 'dispatch'（派发链不是看板任务）
+ *   && getActiveRun(T.id)?.status ∈ {running, waiting_human}
+ *   && isExecutorOf(T, agentInstanceId)：
+ *        T.assigneeAgentId === agentInstanceId
+ *        ||（T.assigneeAgentId == null && 本 agent 是该会话的 leader）
+ *
+ * 为什么按 agent 收窄（设计 §5.3「这个 runtime 是为执行一条看板任务而启动的」）：
+ * 看板任务的执行会话常常是多成员的（新房路径 assignee 即成员并标 leader；团队目标
+ * 走团队快照成员）——会话级判定会把被派出的子 agent、与用户聊天的非指派成员都误判
+ * 成执行者。依据：startTask 把 assigneeAgentId 加为执行会话成员（新房路径标 leader）；
+ * 团队目标任务任务行没有指派人，非 @ 消息只由 is_leader 成员接待执行，故未指派时
+ * 以「会话队长」兜底。
+ *
+ * submitted 不算：已交回待验收，同一会话的后续回合不再有提交 / 提问工具
  * （计划 Review Focus 2）。归档行不排除（archived: 'all'）——执行者判定只看
- * 上述四个条件，不叠列表默认的归档过滤。
+ * 上述条件，不叠列表默认的归档过滤。
+ *
+ * 查询顺序：先 listTasks；每条候选先比对 assigneeAgentId（不读库），仅未指派时才查
+ * 会话成员表（每调用至多一次）——空库环境（如无 seed 的测试）只触一次 listTasks。
  */
-export function hasActiveBoardTask(sessionId: string): boolean {
-  // 空串守卫：listTasks 对 executionSessionId 做真值判断，空串等于不过滤（跨会话泄漏）
-  // ——与同类探针 getSessionDispatchScope 的空 id 守卫同一先例
+export function hasActiveBoardTask(input: { sessionId: string; agentInstanceId?: string }): boolean {
+  const { sessionId, agentInstanceId } = input;
+  // 空守卫先于任何读库：sessionId 空串等于不过滤（跨会话泄漏——与同类探针
+  // getSessionDispatchScope 的空 id 守卫同一先例）；agentInstanceId 缺省 / 空串
+  // 拿不到「本 runtime 的身份」，指派比对无从做起——两者都保守 false
   if (!sessionId) return false;
+  if (!agentInstanceId) return false;
   // 库不可用 / 表缺失（如测试空库）——保守视为无在跑任务，不阻塞 chat loop
   //（与同类探针 getSessionDispatchScope 的 catch 容错同一先例）
   try {
@@ -105,13 +127,30 @@ export function hasActiveBoardTask(sessionId: string): boolean {
       excludeOrigin: 'dispatch',
       archived: 'all',
     });
+    // 会话队长只查一次（多条未指派任务不重复读成员表）
+    let leaderChecked = false;
+    let isLeader = false;
     for (const task of candidates) {
       if (isTerminal(task.status)) continue;
       const run = getActiveRun(task.id);
-      if (run && (run.status === 'running' || run.status === 'waiting_human')) return true;
+      if (!run || (run.status !== 'running' && run.status !== 'waiting_human')) continue;
+      // 执行者级判据：先比指派人（纯内存比对），未指派才查会话队长
+      if (task.assigneeAgentId === agentInstanceId) return true;
+      if (task.assigneeAgentId == null) {
+        if (!leaderChecked) {
+          isLeader = isSessionLeader(sessionId, agentInstanceId);
+          leaderChecked = true;
+        }
+        if (isLeader) return true;
+      }
     }
     return false;
   } catch {
     return false;
   }
+}
+
+/** 本 agent 是否为会话 leader（读 session_members，经既有 listSessionMembers——不自行写 SQL） */
+function isSessionLeader(sessionId: string, instanceId: string): boolean {
+  return listSessionMembers(sessionId).some((m) => m.instanceId === instanceId && m.isLeader);
 }

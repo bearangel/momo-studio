@@ -7,10 +7,14 @@
 //   2) MECHANISM_TOOLS_BY_ROLE 逐字对照（计划 Global Constraints 的表）+
 //      mechanismToolsFor 并集顺序稳定（角色序 → 表内序，去重）+ 空集 → 空数组
 //   3) hasActiveBoardTask（真库无 mock，夹具沿 tests/task/lifecycle-runs-submit.test.ts）：
+//      执行者判据按 agent 收窄（控制方裁定 P2-R6：会话级 → 执行者级）——
 //      派发链在跑 false / in_progress + run running true / run waiting_human true /
 //      run submitted false / 任务 completed false / 无任务 false / 他会话任务不算（对照）/
-//      空会话 id false / 跨节点承接行（delegation_role='in'）true / peer_draft 在跑 true /
-//      暂停中的任务仍算执行者（下游拒绝兜底）true
+//      空会话 id false / 指派给别的实例 false / 团队目标任务（无指派）队长 true 成员 false /
+//      agentInstanceId 缺省 false / 跨节点承接行（delegation_role='in'、指派给本实例）true /
+//      peer_draft 在跑 true / 暂停中的任务仍算执行者（下游拒绝兜底）true
+//   4) hasActiveBoardTask ↔ startTask 契约（经真实任务启动入口）：startTask 写下的
+//      （assignee 入执行会话成员 / 团队目标建快照会话标 leader）= 探针读到的
 // 隔离：AP_USER_DATA_DIR 指向临时目录 + runMigrations，不触用户真实库。
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
@@ -20,7 +24,8 @@ import os from 'node:os';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertTask, updateTask, getTask, transitionTaskStatus } from '../../src/main/storage/tasks/repo';
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
-import { insertSession } from '../../src/main/storage/sessions/repo';
+import { insertSession, addSessionMember, listSessionMembers } from '../../src/main/storage/sessions/repo';
+import { startTask } from '../../src/main/task/starter';
 import {
   startRun,
   submitRun,
@@ -72,6 +77,36 @@ function seedTask(extra: Record<string, unknown> = {}): string {
   return t.id;
 }
 
+/** 种 workspace_agent_members 行（session_members / teams 的 FK 前置；每实例一枚独立 def） */
+function seedInstance(instanceId: string): void {
+  const db = getDb();
+  const defId = `def-${instanceId}`;
+  // agent_definitions 当前 NOT NULL 列：id, name, slug, version, system_prompt, model_name
+  // （starter-team.test.ts 同最小列集）
+  db.prepare(
+    `INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name)
+     VALUES (?, ?, ?, '1', 'p', 'm')`,
+  ).run(defId, instanceId, instanceId);
+  db.prepare(
+    `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
+     VALUES (?, 'ws1', ?, ?)`,
+  ).run(instanceId, defId, `agent-${instanceId}`);
+}
+
+/** 团队快照（starter-team.test.ts 同形态）：leader1（队长）+ member1（普通成员） */
+function seedTeam(): void {
+  seedInstance('leader1');
+  seedInstance('member1');
+  const db = getDb();
+  db.prepare(
+    `INSERT INTO teams (id, workspace_id, name, icon_emoji, leader_instance_id, created_at)
+     VALUES ('team1', 'ws1', '组', '👥', 'leader1', 0)`,
+  ).run();
+  const insTm = db.prepare(`INSERT INTO team_members (team_id, instance_id, added_at) VALUES ('team1', ?, 0)`);
+  insTm.run('leader1');
+  insTm.run('member1');
+}
+
 describe('resolveRuntimeRoles 判定表（纯函数）', () => {
   it.each([
     [false, false, false, []],
@@ -111,7 +146,7 @@ describe('MECHANISM_TOOLS_BY_ROLE 与并集', () => {
   });
 });
 
-describe('hasActiveBoardTask（真库）', () => {
+describe('hasActiveBoardTask（真库，执行者级判据 P2-R6）', () => {
   it('派发链在跑（origin=dispatch、run running）→ false：派发链不是看板任务', () => {
     const id = seedTask({ origin: 'dispatch' });
     startRun(id, { trigger: 'initial', executionSessionId: execSessionId });
@@ -122,14 +157,16 @@ describe('hasActiveBoardTask（真库）', () => {
     expect(getTask(id)!.status).toBe('in_progress');
     expect(getActiveRun(id)!.status).toBe('running');
 
-    expect(hasActiveBoardTask(execSessionId)).toBe(false);
+    expect(hasActiveBoardTask({ sessionId: execSessionId, agentInstanceId: 'inst-1' })).toBe(false);
   });
 
-  it('看板任务 in_progress + run running → true', () => {
+  it('看板任务 in_progress + run running（指派给本实例）→ true', () => {
     const id = seedTask();
     startRun(id, { trigger: 'initial', executionSessionId: execSessionId });
 
-    expect(hasActiveBoardTask(execSessionId)).toBe(true);
+    // 前置自检：任务行确指派给 inst-1（true 来自指派人匹配）
+    expect(getTask(id)!.assigneeAgentId).toBe('inst-1');
+    expect(hasActiveBoardTask({ sessionId: execSessionId, agentInstanceId: 'inst-1' })).toBe(true);
   });
 
   it('run waiting_human（HITL 挂起）→ true', () => {
@@ -137,7 +174,7 @@ describe('hasActiveBoardTask（真库）', () => {
     startRun(id, { trigger: 'initial', executionSessionId: execSessionId });
     enterWaitingHuman(id);
 
-    expect(hasActiveBoardTask(execSessionId)).toBe(true);
+    expect(hasActiveBoardTask({ sessionId: execSessionId, agentInstanceId: 'inst-1' })).toBe(true);
   });
 
   it('run submitted（已交回待验收）→ false：提交后同会话不再有提交 / 提问工具', async () => {
@@ -150,7 +187,7 @@ describe('hasActiveBoardTask（真库）', () => {
     expect(getTask(id)!.status).toBe('submitted');
     expect(getActiveRun(id)!.status).toBe('submitted');
 
-    expect(hasActiveBoardTask(execSessionId)).toBe(false);
+    expect(hasActiveBoardTask({ sessionId: execSessionId, agentInstanceId: 'inst-1' })).toBe(false);
   });
 
   it('任务已 completed（终态）→ false', async () => {
@@ -160,7 +197,7 @@ describe('hasActiveBoardTask（真库）', () => {
     await acceptTask(id);
 
     expect(getTask(id)!.status).toBe('completed'); // 前置自检：确已终态
-    expect(hasActiveBoardTask(execSessionId)).toBe(false);
+    expect(hasActiveBoardTask({ sessionId: execSessionId, agentInstanceId: 'inst-1' })).toBe(false);
   });
 
   it('无任务 → false（空输入专项）；他会话的看板任务不算本会话（对照）', () => {
@@ -170,28 +207,28 @@ describe('hasActiveBoardTask（真库）', () => {
 
     // 对照：他会话自己查得到（任务确实在跑）→ 本会话查不到，
     // 证明 execution_session_id 过滤真实生效（不是任务不在跑而被跳过）
-    expect(hasActiveBoardTask(other)).toBe(true);
-    expect(hasActiveBoardTask(execSessionId)).toBe(false);
-    expect(hasActiveBoardTask('ses-not-exist')).toBe(false); // 不存在的会话 id（错误路径）
+    expect(hasActiveBoardTask({ sessionId: other, agentInstanceId: 'inst-1' })).toBe(true);
+    expect(hasActiveBoardTask({ sessionId: execSessionId, agentInstanceId: 'inst-1' })).toBe(false);
+    expect(hasActiveBoardTask({ sessionId: 'ses-not-exist', agentInstanceId: 'inst-1' })).toBe(false); // 不存在的会话 id（错误路径）
   });
 
   it('空会话 id → false（空输入守卫：listTasks 对空串不过滤，探针先行拦截）', () => {
     // 前置：库里存在在跑的看板任务——false 只能来自空串守卫
     const id = seedTask();
     startRun(id, { trigger: 'initial', executionSessionId: execSessionId });
-    expect(hasActiveBoardTask(execSessionId)).toBe(true);
+    expect(hasActiveBoardTask({ sessionId: execSessionId, agentInstanceId: 'inst-1' })).toBe(true);
 
-    expect(hasActiveBoardTask('')).toBe(false);
+    expect(hasActiveBoardTask({ sessionId: '', agentInstanceId: 'inst-1' })).toBe(false);
   });
 
-  it('跨节点承接行（delegation_role=in、in_progress、run running、执行会话为本会话）→ true（设计 §7 锁 13）', () => {
+  it('跨节点承接行（delegation_role=in、指派给本实例、in_progress、run running、执行会话为本会话）→ true（设计 §7 锁 13）', () => {
     const id = seedTask();
     // insertTask 不写 delegation_role 列（该列只在 updateTask 的 SET 里）——经 updateTask 落值
     updateTask(id, { delegationRole: 'in' });
     startRun(id, { trigger: 'initial', executionSessionId: execSessionId });
 
     expect(getTask(id)!.delegationRole).toBe('in'); // 前置自检：承接标记确已落库
-    expect(hasActiveBoardTask(execSessionId)).toBe(true);
+    expect(hasActiveBoardTask({ sessionId: execSessionId, agentInstanceId: 'inst-1' })).toBe(true);
   });
 
   it('peer_draft 承接行在跑（origin=peer_draft、run running）→ true：peer_draft 算执行者', () => {
@@ -201,7 +238,7 @@ describe('hasActiveBoardTask（真库）', () => {
     expect(getTask(id)!.origin).toBe('peer_draft'); // 前置自检：来源确已落库
     expect(getActiveRun(id)!.status).toBe('running');
 
-    expect(hasActiveBoardTask(execSessionId)).toBe(true);
+    expect(hasActiveBoardTask({ sessionId: execSessionId, agentInstanceId: 'inst-1' })).toBe(true);
   });
 
   it('暂停中的任务仍算执行者（下游拒绝兜底）→ true', () => {
@@ -214,6 +251,93 @@ describe('hasActiveBoardTask（真库）', () => {
     expect(getTask(id)!.status).toBe('paused');
     expect(getActiveRun(id)!.status).toBe('running');
 
-    expect(hasActiveBoardTask(execSessionId)).toBe(true);
+    expect(hasActiveBoardTask({ sessionId: execSessionId, agentInstanceId: 'inst-1' })).toBe(true);
+  });
+
+  it('同会话任务指派给别的实例 → 我 false、被指派者 true（执行者级 P2-R6）', () => {
+    const id = seedTask(); // 指派给 inst-1
+    startRun(id, { trigger: 'initial', executionSessionId: execSessionId });
+
+    // 前置自检：任务在跑（被指派者视角探针为真）
+    expect(getTask(id)!.status).toBe('in_progress');
+    expect(getActiveRun(id)!.status).toBe('running');
+    expect(hasActiveBoardTask({ sessionId: execSessionId, agentInstanceId: 'inst-1' })).toBe(true);
+
+    // 同会话同一条在跑任务：非指派实例一律 false——被派出的子 agent /
+    // 与用户聊天的其他成员不再因「会话里挂着任务」而误判成执行者
+    expect(hasActiveBoardTask({ sessionId: execSessionId, agentInstanceId: 'inst-other' })).toBe(false);
+  });
+
+  it('团队目标任务（assignee 为空）→ 会话队长 true、普通成员 false', () => {
+    seedInstance('inst-1');
+    seedInstance('inst-2');
+    addSessionMember(execSessionId, 'inst-1', true);
+    addSessionMember(execSessionId, 'inst-2', false);
+    const id = seedTask({ assigneeAgentId: null });
+    startRun(id, { trigger: 'initial', executionSessionId: execSessionId });
+
+    // 前置自检：任务在跑且确无指派人（团队目标形态）+ 成员表 leader 标记在位
+    expect(getTask(id)!.assigneeAgentId).toBeNull();
+    expect(getActiveRun(id)!.status).toBe('running');
+    expect(listSessionMembers(execSessionId).find((m) => m.instanceId === 'inst-1')!.isLeader).toBe(true);
+
+    expect(hasActiveBoardTask({ sessionId: execSessionId, agentInstanceId: 'inst-1' })).toBe(true);
+    expect(hasActiveBoardTask({ sessionId: execSessionId, agentInstanceId: 'inst-2' })).toBe(false);
+  });
+
+  it('agentInstanceId 缺省（undefined）→ false：无身份无法判定执行者', () => {
+    const id = seedTask();
+    startRun(id, { trigger: 'initial', executionSessionId: execSessionId });
+    // 前置：任务在跑（有身份时探针为真）——false 只能来自身份缺省守卫
+    expect(hasActiveBoardTask({ sessionId: execSessionId, agentInstanceId: 'inst-1' })).toBe(true);
+
+    // 「不读库」维度（listTasks 桩未被调用）见 runtime-roles-db-fault.test.ts
+    expect(hasActiveBoardTask({ sessionId: execSessionId, agentInstanceId: undefined })).toBe(false);
+  });
+});
+
+describe('hasActiveBoardTask ↔ startTask 契约（真实任务启动入口写下的 = 探针读到的）', () => {
+  it('startTask 启动指派给实例 X 的任务 → 执行会话里 X true、别的实例 false', async () => {
+    seedInstance('inst-X');
+    const t = insertTask({
+      workspaceId: 'ws1',
+      title: '契约锁',
+      creatorUserId: '@owner:home',
+      assigneeAgentId: 'inst-X',
+      status: 'assigned',
+    });
+    const result = await startTask(t.id);
+
+    // 前置自检：startTask 落态——任务 in_progress 锁定执行会话、assignee 入成员表
+    expect(getTask(t.id)!.status).toBe('in_progress');
+    expect(getTask(t.id)!.assigneeAgentId).toBe('inst-X');
+    expect(getTask(t.id)!.executionSessionId).toBe(result.executionSessionId);
+    expect(listSessionMembers(result.executionSessionId).map((m) => m.instanceId)).toEqual(['inst-X']);
+
+    expect(hasActiveBoardTask({ sessionId: result.executionSessionId, agentInstanceId: 'inst-X' })).toBe(true);
+    expect(hasActiveBoardTask({ sessionId: result.executionSessionId, agentInstanceId: 'inst-Y' })).toBe(false);
+  });
+
+  it('团队目标任务（无指派）→ startTask 建的执行会话里队长 true、普通成员 false', async () => {
+    seedTeam();
+    const t = insertTask({
+      workspaceId: 'ws1',
+      title: '契约锁·团队',
+      creatorUserId: '@owner:home',
+      targetTeamId: 'team1',
+      status: 'assigned',
+    });
+    const result = await startTask(t.id);
+
+    // 前置自检：团队快照成员 + leader 标记 + 任务行确无指派人 + 已进 in_progress
+    const members = listSessionMembers(result.executionSessionId);
+    expect(members.map((m) => m.instanceId)).toEqual(['leader1', 'member1']);
+    expect(members.find((m) => m.instanceId === 'leader1')!.isLeader).toBe(true);
+    expect(members.find((m) => m.instanceId === 'member1')!.isLeader).toBe(false);
+    expect(getTask(t.id)!.assigneeAgentId).toBeNull();
+    expect(getTask(t.id)!.status).toBe('in_progress');
+
+    expect(hasActiveBoardTask({ sessionId: result.executionSessionId, agentInstanceId: 'leader1' })).toBe(true);
+    expect(hasActiveBoardTask({ sessionId: result.executionSessionId, agentInstanceId: 'member1' })).toBe(false);
   });
 });

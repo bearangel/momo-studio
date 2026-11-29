@@ -145,13 +145,19 @@ function seedAgentInstances(): void {
   }
 }
 
-/** 种一颗跑起来的看板任务（生产同构落态：assigned → in_progress + startRun 记账） */
-function seedRunningBoardTask(sessionId: string): string {
+/** 种一颗跑起来的看板任务（生产同构落态：assigned → in_progress + startRun 记账）。
+ * 指派人缺省 inst-solo（生产形态：任务指派给执行会话里的本 agent——startTask
+ * 新房路径 assignee 即成员并标 leader）；团队目标形态传 assigneeAgentId: null。 */
+function seedRunningBoardTask(
+  sessionId: string,
+  opts: { assigneeAgentId?: string | null } = {},
+): string {
   const task = insertTask({
     workspaceId: 'ws-role',
     title: '看板任务',
     creatorUserId: '@owner:local',
     origin: 'user',
+    assigneeAgentId: opts.assigneeAgentId === undefined ? 'inst-solo' : opts.assigneeAgentId,
   });
   transitionTaskStatus(task.id, 'assigned');
   transitionTaskStatus(task.id, 'in_progress', { executionSessionId: sessionId });
@@ -215,6 +221,8 @@ describe('协作机制工具每轮可见面（P2 §5.3 / D2）', () => {
   });
 
   it('子 agent 回合：见 request_adjudication / fail_task，不见 submit_task / request_human', async () => {
+    // 前置：会话无在跑看板任务——sub_agent 角色只来自 dispatchContext
+    expect(hasActiveBoardTask({ sessionId: soloSess, agentInstanceId: 'inst-solo' })).toBe(false);
     const config = makeConfig({ chainTaskId: 'T-chain-1' });
     await runChatLoop(soloSess, '子任务正文', config, await makeContext(config));
 
@@ -229,10 +237,11 @@ describe('协作机制工具每轮可见面（P2 §5.3 / D2）', () => {
 
   it('执行者回合（看板任务开场）：见 submit_task / fail_task / request_human，不见 request_adjudication', async () => {
     const taskId = seedRunningBoardTask(soloSess);
-    // 前置：执行者探针为真（任务 in_progress + run running）
-    expect(hasActiveBoardTask(soloSess)).toBe(true);
+    // 前置：执行者探针为真（任务指派给本实例 + in_progress + run running）
+    expect(hasActiveBoardTask({ sessionId: soloSess, agentInstanceId: 'inst-solo' })).toBe(true);
 
-    const config = makeConfig();
+    // 生产 kickoff 同构：router-service 把来源任务织入 hostTaskId（taskId 通道保持 null）
+    const config = makeConfig({ hostTaskId: taskId });
     await runChatLoop(soloSess, '开工', config, await makeContext(config));
 
     const names = chatStreamToolNames()[0]!;
@@ -241,7 +250,6 @@ describe('协作机制工具每轮可见面（P2 §5.3 / D2）', () => {
     expect(names).toContain('request_human');
     expect(names).not.toContain('request_adjudication');
     expect(names).not.toContain('complete_task');
-    expect(taskId).toBeTruthy();
   });
 
   it('执行者的人工答复后回合与被叫起回合：工具集与开场回合相同', async () => {
@@ -253,7 +261,7 @@ describe('协作机制工具每轮可见面（P2 §5.3 / D2）', () => {
 
     // 人工答复后：run 转 waiting_human（等人语义），回合不带 hostTaskId / taskId
     enterWaitingHuman(taskId);
-    expect(hasActiveBoardTask(soloSess)).toBe(true); // waiting_human 仍算在跑
+    expect(hasActiveBoardTask({ sessionId: soloSess, agentInstanceId: 'inst-solo' })).toBe(true); // waiting_human 仍算在跑
     await runChatLoop(soloSess, '答复后继续', config, ctx);
     const afterAnswerNames = chatStreamToolNames()[1]!;
     expect(afterAnswerNames.sort()).toEqual([...kickoffNames].sort());
@@ -288,7 +296,7 @@ describe('协作机制工具每轮可见面（P2 §5.3 / D2）', () => {
     // 看板任务两段式验收：submitRun 后 run → submitted（submitted 不算在跑——
     // runtime-roles.ts 的口径：交回待验收的会话不再有提交 / 提问工具）
     await submitRun(taskId, { summary: '已交付' });
-    expect(hasActiveBoardTask(soloSess)).toBe(false);
+    expect(hasActiveBoardTask({ sessionId: soloSess, agentInstanceId: 'inst-solo' })).toBe(false);
 
     await runChatLoop(soloSess, '交回后闲聊', config, ctx);
     const names = chatStreamToolNames()[0]!;
@@ -299,7 +307,7 @@ describe('协作机制工具每轮可见面（P2 §5.3 / D2）', () => {
 
   it('单成员会话的普通聊天：五个机制工具一个都没有', async () => {
     // 前置：无在跑任务（非执行者）且非 leader 域（编排 / 派发工具同样不注入）
-    expect(hasActiveBoardTask(soloSess)).toBe(false);
+    expect(hasActiveBoardTask({ sessionId: soloSess, agentInstanceId: 'inst-solo' })).toBe(false);
     expect(getSessionDispatchScope(soloSess, makeConfig())).toBeNull();
 
     const config = makeConfig();
@@ -329,14 +337,17 @@ describe('协作机制工具每轮可见面（P2 §5.3 / D2）', () => {
     expect(names).not.toContain('submit_task');
     expect(names).not.toContain('fail_task');
     expect(names).not.toContain('request_adjudication');
+    // 废弃别名对任何角色都不可见
+    expect(names).not.toContain('complete_task');
   });
 
   it('队长 + 执行者（多成员会话里执行看板任务）：两套并集', async () => {
-    // 队长会话自己挂着一条在跑的看板任务（origin=user，非派发链）
+    // 队长会话自己挂着一条在跑的看板任务（origin=user，非派发链）——
+    // 夹具：任务指派给队长实例（执行者=队长，P2-R6 执行者级判据）
     seedRunningBoardTask(leaderSess);
     const config = makeLeaderConfig();
-    // 前置：两角色判定同时为真
-    expect(hasActiveBoardTask(leaderSess)).toBe(true);
+    // 前置：两角色判定同时为真（指派人匹配 + 会话边界命中）
+    expect(hasActiveBoardTask({ sessionId: leaderSess, agentInstanceId: 'inst-solo' })).toBe(true);
     expect(getSessionDispatchScope(leaderSess, config)).not.toBeNull();
 
     await runChatLoop(leaderSess, '边带队边干活', config, await makeContext(config));
@@ -353,5 +364,48 @@ describe('协作机制工具每轮可见面（P2 §5.3 / D2）', () => {
     // 子 agent 裁决工具不属于这两角色
     expect(names).not.toContain('request_adjudication');
     expect(names).not.toContain('complete_task');
+  });
+
+  it('团队执行会话里被派出的成员 → 只有子 agent 一套（含 request_adjudication / fail_task，不含 submit_task / request_human）', async () => {
+    // 团队目标形态（设计 §5.4 表第 168 行直接落地）：任务行无指派人，执行会话 =
+    // 团队快照（队长 inst-solo + 成员）；成员研究员被队长派出跑链（带 dispatchContext）
+    seedRunningBoardTask(leaderSess, { assigneeAgentId: null });
+    // 前置：任务确实在跑（队长视角探针为真），但研究员既非指派人也非队长——执行者探针 false
+    expect(hasActiveBoardTask({ sessionId: leaderSess, agentInstanceId: 'inst-solo' })).toBe(true);
+    expect(hasActiveBoardTask({ sessionId: leaderSess, agentInstanceId: 'inst-researcher' })).toBe(false);
+    const config = makeConfig({ agentAssignmentId: 'inst-researcher', chainTaskId: 'T-chain-team-1' });
+    expect(getSessionDispatchScope(leaderSess, config)).toBeNull(); // 研究员非队长——无派发面
+
+    await runChatLoop(leaderSess, '队长派我查资料', config, await makeContext(config));
+
+    const names = chatStreamToolNames()[0]!;
+    // 子 agent 一套
+    expect(names).toContain('request_adjudication');
+    expect(names).toContain('fail_task');
+    // 执行者套与废弃别名都不可见——「会话里挂着团队任务」不再把被派出的成员判成执行者
+    expect(names).not.toContain('submit_task');
+    expect(names).not.toContain('request_human');
+    expect(names).not.toContain('complete_task');
+    // 队长的派发工具同样不注入
+    expect(names).not.toContain('dispatch:researcher');
+  });
+
+  it('同会话的非指派成员单聊 → 五个机制工具都没有', async () => {
+    // 会话挂着一条在跑的看板任务，但指派给队长——非指派成员普通聊天不该看到任何机制工具
+    seedRunningBoardTask(leaderSess);
+    // 前置对照：任务在跑且队长是执行者；writer 非指派、非队长——探针 false
+    expect(hasActiveBoardTask({ sessionId: leaderSess, agentInstanceId: 'inst-solo' })).toBe(true);
+    expect(hasActiveBoardTask({ sessionId: leaderSess, agentInstanceId: 'inst-writer' })).toBe(false);
+    const config = makeConfig({ agentAssignmentId: 'inst-writer' });
+    expect(getSessionDispatchScope(leaderSess, config)).toBeNull();
+
+    await runChatLoop(leaderSess, '非指派成员普通聊天', config, await makeContext(config));
+
+    const names = chatStreamToolNames()[0]!;
+    for (const t of MECHANISM_TOOL_NAMES) {
+      expect(names, `不应含 ${t}`).not.toContain(t);
+    }
+    // 对照：非机制工具照常可见
+    expect(names).toContain('read_file');
   });
 });
