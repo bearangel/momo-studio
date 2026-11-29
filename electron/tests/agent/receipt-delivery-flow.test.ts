@@ -347,7 +347,8 @@ describe('receipt-delivery-flow 攒齐再叫与例外', () => {
     expect(lastWake().body).toContain('- t-1（已完成）：做完了');
     expect(lastWake().body).toContain('- t-2（已完成）：做完了');
     expect(lastWake().body).not.toContain('【dispatch 回执自动送达】');
-    // 本批的链 settle 后即 submitted——不得再以「待验收」重复列出（每条出现两次）
+    // 本批的链 settle 后即交回完成（终态，不在未决清单）——不得再以清单行重复
+    // 列出（每条出现两次）
     expect(lastWake().body).not.toContain('：待验收');
     expect(lastWake().turnKind).toBe('wake');
   });
@@ -1242,7 +1243,14 @@ describe('receipt-delivery-flow 统一投递面（AL-R15 / Step 5）', () => {
     expect(body).toContain('【dispatch 回执自动送达】任务链 t-1（第 1 轮）');
     expect(body).toContain('--- 回执正文 ---');
     expect(body).toContain('做完了');
-    expect(body).toContain('dispatch_followup(t-1)');
+    // 完成态全文的尾注整句锁（收尾文案收口后的现役完成尾——含 dispatch_followup
+    // 追问指引与持久化说明；此前只锁「dispatch_followup(t-1)」子串时，失败尾的
+    // 「中断收口」形态也能满足，锁不住完成态的完整尾注）。本用例是落库失败
+    // 形态：尾注取「未能持久化」变体（persistChainReceipt 失败时改准构造——
+    // 「已持久化」在此不属实）
+    expect(body).toContain(
+      '该子 agent 已交回结果。如需追问或返工，使用 dispatch_followup(t-1)；本通知未能持久化到会话历史（落库失败），完整正文随本条触发语送达。',
+    );
     // 锁本体 2：尾行不再指回「上方回执行」的旧句（那一行不存在）；修复环 1
     // Minor：尾行文案对混合批次改准——只对未落库条目说「已附」、已落库条目
     // 仍指回「上方回执行」

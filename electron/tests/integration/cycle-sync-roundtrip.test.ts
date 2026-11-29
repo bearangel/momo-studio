@@ -5,16 +5,17 @@
 // 四场景在真实全链（RouterService + internal-event-bridge + AgentRunner/WarmPool +
 // runTaskChatLoop + dispatchRegistry + 回执投递队列 + 真实 SQLite）上走完周期闭环：
 //
-//   ① 攒齐再叫 + 收尾提醒一次 + 交接行闭合（§6.4 攒齐 / §6.6 D22 / §7.5）——
+//   ① 攒齐再叫 + 交回即完成 natural 闭合（§6.4 攒齐 / §6.6）——
 //      3 链并行派出（立即返回）→ 队长收工（INV-5 不被拦截）→ 回执行即时落行
-//      （D11）→ 前两条暂存、在途归零一次叫起 → wake 回合收工不验收 → 空闲边沿
-//      收尾提醒一次（【以下事项还在等你处理】）→ 提醒回合仍不处理 → 落交接行
-//      （【待验收】×3，handoff 标记）+ natural 闭合（verdicts 未获验收结论升级
-//      人工——D15）+ 闭合后队长销毁
+//      （D11）→ 前两条暂存、在途归零一次叫起 → wake 回合收工（交回即完成，
+//      无验收面）→ 空闲边沿无未决 → natural 闭合（无提醒、无交接行——断言
+//      直锁两处否定面）+ normal 汇总卡（verdict accepted ×3，note「已返回」）
+//      + 闭合后队长不销毁（AL-R33）
 //   ② 中途修正（§6.9 用户插话不变 + AL-R15 注入解除等待）——wait_chains 挂住
 //      回合等两链 → 挂起中用户输入 → 8s 合批窗口内不打扰 → steer 注入 →
 //      等待以 injected 解除 → 决策轮（上下文含 [用户中途补充]）重派修正链
-//      （锚点追加）→ 回合收工 → 三链回执攒齐叫起 → wake 回合验收×3 → natural 闭合
+//      （锚点追加）→ 回合收工 → 三链回执攒齐叫起 → wake 回合收工（交回即
+//      完成）→ natural 闭合
 //   ③ 停止（P2 §8 语义改写，2026-11-25 Task 2 + D14）——endCycle('user') →
 //      在途链收口（registry/账本 cancelled + 子流 abort 广播）+ 零 steer + 汇总卡
 //      user_ended / 未收口链一律 interrupted + 锚点 closed + 子进程周期语境清 +
@@ -106,7 +107,6 @@ import {
 import { listMessagesBySession } from '../../src/main/storage/messages/repo';
 import type { MessageRow } from '../../src/main/storage/messages/repo';
 import {
-  acceptFromWakeRound,
   dispatchedAckIds,
   subInstOf,
   textRound,
@@ -456,9 +456,10 @@ async function settleUntil(pred: () => boolean, what: string, maxMs = 20_000): P
 }
 
 // === LLM mock：脚本轮 + 函数轮 ===
-// ChatMsg / RoundScript / textRound / dispatchedAckIds / wakeCompletedIds /
-// acceptFromWakeRound 与共享 ./roundtrip-helpers 逐字相同（D8 收敛——三个
-// roundtrip 夹具曾各持一份副本）
+// ChatMsg / RoundScript / textRound / dispatchedAckIds / subInstOf 与共享
+// ./roundtrip-helpers 逐字相同（D8 收敛——三个 roundtrip 夹具曾各持一份副本）。
+// （原共享的 acceptFromWakeRound 已随「交回即完成」退役——wake 回合不再验收，
+// 两段式第二段拆除后共享副本仅剩 autonomous-leader 使用）
 
 /** 装配 LLM mock：PM 按脚本逐轮；子 agent 按任务正文回执（可被闸门挂起/中止） */
 function installLlm(pmRounds: RoundScript[]): void {
@@ -777,6 +778,16 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     for (const id of chainIds) expect(getTask(id)!.status).toBe('completed');
     // 回执行恰 3 条（每链一条，D11）
     expect(receiptRows(sessId)).toHaveLength(3);
+    // 「无提醒、无交接行」的否定断言（标题直锁——三链全部交付完成后无未决，
+    // 空闲边沿走 b 步直接闭合）：无收尾提醒叫起、无 handoff 标记落库行
+    expect(
+      rigs.pmRigs
+        .flatMap((r) => sentTaskConfigs(r.sent))
+        .filter((m) => String((m as { body?: string }).body ?? '').startsWith('【以下事项还在等你处理】')),
+    ).toHaveLength(0);
+    expect(
+      listMessagesBySession(sessId).filter((m) => (m.contextJson ?? '').includes('"kind":"handoff"')),
+    ).toHaveLength(0);
 
     // P1 断言保留：零 systemKickoff 唤醒（叫起经 wakeLeader 专用入口，不经
     // routeUserChat——计数必须来自真实测量）
@@ -793,7 +804,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     expect(killCalls(rigs.pmRigs[0]!.child)).toBe(0);
   });
 
-  it('② 中途修正：wait_chains 挂住回合 → 用户 8s 合批注入 → 等待 injected 解除 → 决策轮重派（锚点追加）→ 攒齐叫起验收闭合', async () => {
+  it('② 中途修正：wait_chains 挂住回合 → 用户 8s 合批注入 → 等待 injected 解除 → 决策轮重派（锚点追加）→ 攒齐叫起交回即完成闭合（全程同一回合 + wake）', async () => {
     installLlm([
       [
         {
@@ -838,10 +849,9 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
         { type: 'text', content: '修正已下达，等结果回来统一汇总' },
         { type: 'done', finishReason: 'stop' },
       ],
-      // wake 回合：按触发语逐链验收（A / B / D）
-      acceptFromWakeRound(),
+      // wake 回合：收工终文（交回即完成——三链已交付，无验收面）→ 空闲边沿闭合
       [
-        { type: 'text', content: '三链验收完成，修正已落实' },
+        { type: 'text', content: '三链交付完成，修正已落实' },
         { type: 'done', finishReason: 'stop' },
       ],
     ]);
@@ -912,7 +922,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     const chainD = dispatchContents()[2]!.task_id as string;
     expect(anchorPayload()?.taskIds).toEqual([chainA, chainB, chainD]);
 
-    // 队长收工（回合结束守卫不拦截）→ 三链回执攒齐 → 归零一次叫起 → wake 验收
+    // 队长收工（回合结束守卫不拦截）→ 三链回执攒齐 → 归零一次叫起 → wake 收工
     await settleUntil(
       () =>
         childUpstream.some(
@@ -930,7 +940,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
       '攒齐归零叫起 wake 回合',
     );
 
-    // wake 回合验收 A/B/D → 终文 → 空闲边沿 natural 闭合（无未决链）
+    // wake 回合收工（交回即完成——三链已交付，无未决）→ 空闲边沿 natural 闭合
     await settleUntil(() => anchorPayload()?.status === 'closed', '周期 natural 闭合');
     const summary = summaryPayload(sessId);
     expect(summary).toMatchObject({ cycleNo: 1, variant: 'normal' });
@@ -938,7 +948,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
       ['accepted', 'accepted', 'accepted'],
     );
     for (const id of [chainA, chainB, chainD]) {
-      expect(getTask(id)!.status).toBe('completed');
+      expect(getTask(id)!.status).toBe('completed'); // 交付后链已是 completed
     }
     // 全程两回合（首回合 + wake 回合）——派发与重派不另起回合（零独立唤醒）
     const pmTaskConfigs = rigs.pmRigs.flatMap((r) => sentTaskConfigs(r.sent));
@@ -1205,15 +1215,14 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
         { type: 'text', content: '新链已派出，等结果回来汇总' },
         { type: 'done', finishReason: 'stop' },
       ],
-      // 新周期 wake 回合：验收 + 终文 → natural 闭合
-      acceptFromWakeRound(),
+      // 新周期 wake 回合：收工终文（交回即完成）→ natural 闭合
       [
         { type: 'text', content: '新周期聚合完成' },
         { type: 'done', finishReason: 'stop' },
       ],
     ]);
     // 双慢链闸门：仅 A/B 挂闸（正文含「慢链」）——新周期链 C 不挂闸，停止后的
-    // 新周期可以完整走完「派出 → 回执 → 叫起验收 → 闭合」。队长回合被
+    // 新周期可以完整走完「派出 → 回执 → 叫起收工 → 闭合」。队长回合被
     // wait_chains 挂住（在忙），A/B 的子回合在闸门上；stopAll 急停时队长流与
     // 两条子流同批 abort（chatStream race 的 abort 腿——wait_chains 的等待批
     // 与子回合随 abort 中断收敛）
@@ -1344,7 +1353,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     await settleUntil(() => topLevelLeaderRows(sessId).length >= 2, '新回合与叫起回合落行');
     expect(topLevelLeaderRows(sessId)[0]!.streamSessionId).toBe('ss-pm-stop1');
     expect(topLevelLeaderRows(sessId)[1]!.streamSessionId).toBe('ss-pm-stop2');
-    // 新周期 C 回执叫起 → wake 验收 → natural 闭合
+    // 新周期 C 回执叫起 → wake 回合收工（交回即完成）→ natural 闭合
     await settleUntil(() => anchorPayloadOf(2)?.status === 'closed', '新周期 natural 闭合');
     expect(getTask(chainC)!.status).toBe('completed');
     // 新回合来自用户消息——合法新周期非唤醒（全程零 systemKickoff 成立）

@@ -151,7 +151,7 @@ describe('boot 对账新语义（spec §4.4 三分法）', () => {
 // rejectTask 打回形态的残留等）也是合法在册形态，不能用形态识别（spec §5.6
 // 用途 2）——对照行锁这一条。
 describe('boot 对账：闸门排队行（dispatchQueue 标记）', () => {
-  it('启动对账：带标记的排队行标 failed 并落里程碑；rejectTask 产生的无标记 assigned 行不动', async () => {
+  it('启动对账：带标记的排队行标 failed 并落里程碑；无标记的 assigned 派发行不动', async () => {
     // 排队形态：闸门入队投影（assigned + dispatchQueue 标记、无 run）
     ledgerEnqueueDispatch({ ...CHAIN, queueProviderId: 'prov-1' });
     // 对照形态：无标记的 assigned 派发行（P1 起打回形态不再产生——交回即完成后
