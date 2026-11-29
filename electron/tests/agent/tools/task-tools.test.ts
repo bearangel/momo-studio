@@ -32,6 +32,7 @@ import {
   TaskTools,
 } from '../../../src/main/agent/tools/task-tools';
 import type { ToolContext } from '../../../src/main/agent/tools/types';
+import type { RuntimeRole } from '../../../src/main/agent/runtime-roles';
 import { startRun } from '../../../src/main/task/lifecycle-runs';
 
 const tmpRoot = path.join(
@@ -287,6 +288,8 @@ describe('fail_task', () => {
     transitionTaskStatus(t.id, 'in_progress', { executionSessionId: '!room:home' });
     startRun(t.id, { trigger: 'initial', executionSessionId: '!room:home' });
     const signalTaskFailure = vi.fn();
+    // 子 agent 对本链任务报失败：ctx.taskId = 本链任务 id（生产里派发回合恒如此），
+    // 失败回执信号才置位（Ruling P2-R16）
     const ctx: ToolContext = {
       wsFs: {} as ToolContext['wsFs'],
       workspaceId: 'ws1',
@@ -297,6 +300,8 @@ describe('fail_task', () => {
       sendStreamChunk: () => undefined,
       permissionConfig: { allowedTools: [], deniedTools: [] },
       creatorUserId: '@owner:home',
+      mechanismRoles: new Set<RuntimeRole>(['sub_agent']),
+      taskId: t.id,
       signalTaskFailure,
     };
     await tools.execute('fail_task', { taskId: t.id, reason: 'LLM 超时' }, ctx);
@@ -325,6 +330,8 @@ describe('fail_task', () => {
       sendStreamChunk: () => undefined,
       permissionConfig: { allowedTools: [], deniedTools: [] },
       creatorUserId: '@owner:home',
+      // 看板任务执行者报失败（非 dispatch 场景）
+      mechanismRoles: new Set<RuntimeRole>(['executor']),
     };
     const out = JSON.parse(
       await tools.execute('fail_task', { taskId: t.id, reason: '依赖服务不可用' }, ctx),

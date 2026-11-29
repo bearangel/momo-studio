@@ -43,6 +43,7 @@ import {
 } from '../../src/main/task/lifecycle-runs';
 import { TaskTools } from '../../src/main/agent/tools/task-tools';
 import type { ToolContext } from '../../src/main/agent/tools/types';
+import type { RuntimeRole } from '../../src/main/agent/runtime-roles';
 
 // 必须在 import runtime-entry 之前 mock llm-provider（vi.mock 会被 hoist）
 vi.mock('../../src/main/agent/llm-provider', () => ({
@@ -66,7 +67,12 @@ const tmpRoot = path.join(
   `ap-adjudication-${Date.now()}-${Math.random().toString(36).slice(2)}`,
 );
 
-function seedCtx(sessionId: string, taskId?: string): ToolContext {
+/**
+ * 执行间场景的 ctx——默认带「执行者」角色（看板任务执行者在自己任务上的调用）。
+ * 服务端角色闸（派发链摘出任务看板 P2）按 ToolContext.mechanismRoles 放行，手造 ctx
+ * 必须带该场景的真实角色：子 agent 场景传 ['sub_agent']、队长代问传 ['leader']。
+ */
+function seedCtx(sessionId: string, taskId?: string, roles: RuntimeRole[] = ['executor']): ToolContext {
   return {
     wsFs: {} as ToolContext['wsFs'],
     workspaceId: 'ws1',
@@ -77,6 +83,7 @@ function seedCtx(sessionId: string, taskId?: string): ToolContext {
     sendStreamChunk: () => undefined,
     permissionConfig: { allowedTools: [], deniedTools: [] },
     creatorUserId: '@owner:home',
+    mechanismRoles: new Set<RuntimeRole>(roles),
     ...(taskId !== undefined ? { taskId } : {}),
   };
 }
@@ -110,10 +117,10 @@ afterEach(() => {
   delete process.env.AP_USER_DATA_DIR;
 });
 
-describe('request_human 对 dispatch 子任务的 gating（spec §5.1）', () => {
+describe('request_human 的服务端角色闸（派发链摘出任务看板 P2：子 agent 拒绝 / 执行者照常）', () => {
   const tools = new TaskTools();
 
-  it('1) origin=dispatch 任务执行者调用 → 人话拒绝并引导 request_adjudication', async () => {
+  it('1) 子 agent（dispatch 任务）调用 → 人话拒绝并引导 request_adjudication', async () => {
     const sess = insertSession({ workspaceId: 'ws1', title: '执行间', kind: 'task_execution' }).id;
     const task = seedRunningTask(sess, 'dispatch');
 
@@ -121,7 +128,7 @@ describe('request_human 对 dispatch 子任务的 gating（spec §5.1）', () =>
       tools.execute(
         'request_human',
         { kind: 'question', title: '问用户', prompt: '选哪个方案？' },
-        seedCtx(sess, task.id),
+        seedCtx(sess, task.id, ['sub_agent']),
       ),
     ).rejects.toThrow(/request_adjudication/);
 
@@ -173,7 +180,7 @@ describe('request_human 队长代问扩展（relatedTaskId / contextNote）', ()
           relatedTaskId: chain.id,
           contextNote: '队长加注：请结合下季度迁移计划答复',
         },
-        seedCtx(leaderSess), // 队长无任务上下文（taskId undefined——代问天然可用）
+        seedCtx(leaderSess, undefined, ['leader']), // 队长无任务上下文（taskId undefined——代问天然可用）
       ),
     );
 
@@ -196,7 +203,7 @@ describe('request_human 队长代问扩展（relatedTaskId / contextNote）', ()
       tools.execute(
         'request_human',
         { kind: 'question', title: '代问', prompt: '？', relatedTaskId: 'T-404' },
-        seedCtx(leaderSess),
+        seedCtx(leaderSess, undefined, ['leader']),
       ),
     ).rejects.toThrow(/不存在/);
   });
@@ -228,7 +235,7 @@ describe('request_human 队长代问扩展（relatedTaskId / contextNote）', ()
             relatedTaskId: chain.id,
             contextNote: '队长加注：请结合下季度迁移计划答复',
           },
-          seedCtx(leaderSess),
+          seedCtx(leaderSess, undefined, ['leader']),
         ),
       );
       const row = getHumanRequest(out.requestId)!;
@@ -269,7 +276,7 @@ describe('request_human 队长代问扩展（relatedTaskId / contextNote）', ()
           prompt: '请去生产环境重启服务',
           steps: [{ id: 's1', label: '确认镜像' }],
         },
-        seedCtx(sess, task.id),
+        seedCtx(sess, task.id, ['leader']),
       ),
     );
 

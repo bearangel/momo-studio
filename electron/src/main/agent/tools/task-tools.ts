@@ -68,6 +68,7 @@ import { listMembers, listAgentDefinitions } from '../agent-queries';
 import { listTeams } from '../team';
 import { listSessionsByWorkspace, listSessionMembers } from '../../storage/sessions/repo';
 import type { LLMToolDef } from '../llm-provider';
+import type { RuntimeRole } from '../runtime-roles';
 import type { HumanOptionItem, ToolContext, ToolModule } from './types';
 import { buildCatalog, type ToolCatalogEntry, type ToolMeta } from './catalog-entry';
 import { parseStringArg } from './shared/arg-parse';
@@ -689,6 +690,59 @@ function assertAcceptanceAuthority(ctx: ToolContext, taskId: string): void {
     throw new Error(
       `任务 #${taskId} 由派发队长（发起方）创建——验收权归队长本人，非创建者成员不得代验收`,
     );
+  }
+}
+
+type MechanismToolName =
+  | 'submit_task'
+  | 'complete_task'
+  | 'request_adjudication'
+  | 'request_human'
+  | 'fail_task';
+
+/**
+ * 协作机制工具的服务端角色闸（设计 2026-11-29 派发链摘出任务看板 §5.3）。
+ * 机制工具恒进启动白名单（注入即授权），可见面由 runtime 逐轮按角色决定（模型看不到
+ * 不等于调不到——幻觉调用仍会到达这里）；本闸是第二层：执行体按 ToolContext.mechanismRoles
+ * 校验调用者当时的角色，越权一律抛人话、零副作用。必须排在各分支首行——任何读库 /
+ * 落账之前。
+ *
+ * 角色表：submit_task / complete_task → 执行者；request_adjudication → 子 agent；
+ * request_human → 队长或执行者；fail_task → 执行者或子 agent。
+ * request_human 对「子 agent」一律拒绝，不论是否同时带有执行者角色——子 agent 拿不定
+ * 主意回头问队长，不直连用户（看板任务恰好指派给该成员时两个角色会叠加，罕见但可达）。
+ * 取代了此前按 task.origin 判定的门：角色为子 agent 的回合必然是派发回合。
+ */
+function assertMechanismToolAllowed(ctx: ToolContext, name: MechanismToolName): void {
+  const roles = ctx.mechanismRoles;
+  const has = (role: RuntimeRole): boolean => roles?.has(role) === true;
+  switch (name) {
+    case 'submit_task':
+    case 'complete_task':
+      if (!has('executor')) {
+        throw new Error(
+          'submit_task 仅在执行看板任务时可用——当前回合不需要提交：做完即结束回合，你的最后一条回复就是交回的结果',
+        );
+      }
+      return;
+    case 'request_adjudication':
+      if (!has('sub_agent')) {
+        throw new Error(
+          'request_adjudication 仅在 dispatch 子任务中可用（当前无队长裁决通道）。需要直接询问用户请改用 request_human',
+        );
+      }
+      return;
+    case 'request_human':
+      if (has('sub_agent') || !(has('leader') || has('executor'))) {
+        throw new Error(
+          'dispatch 子任务不可直连用户提问——请改用 request_adjudication 把问题呈报队长裁决',
+        );
+      }
+      return;
+    case 'fail_task':
+      if (!(has('executor') || has('sub_agent'))) {
+        throw new Error('fail_task 仅在执行任务时可用（看板任务或被派发的子任务）');
+      }
   }
 }
 
@@ -1314,15 +1368,8 @@ export class TaskTools implements ToolModule {
         return JSON.stringify(result);
       }
       case 'request_human': {
-        // P2 裁决协议 gating（spec §5.1）：dispatch 子任务不可直连用户提问——
-        // 问题须呈报队长裁决（request_adjudication）。判定依据 origin 而非
-        // 「是否子 agent」：看板指派任务（origin=user）的执行 agent 仍可直接
-        // 问发起用户；@ 成员直答（无任务上下文，taskId undefined）不受影响。
-        if (ctx.taskId !== undefined && getTask(ctx.taskId)?.origin === 'dispatch') {
-          throw new Error(
-            'dispatch 子任务不可直连用户提问——请改用 request_adjudication 把问题呈报队长裁决',
-          );
-        }
+        // 服务端角色闸（队长或执行者可调；子 agent 一律拒绝——问题须呈报队长裁决）
+        assertMechanismToolAllowed(ctx, 'request_human');
         const kind = args.kind;
         if (kind !== 'question' && kind !== 'manual_action') {
           throw new Error('参数 "kind" 须为 "question"（提问）或 "manual_action"（请人操作系统外的事）');
@@ -1358,6 +1405,7 @@ export class TaskTools implements ToolModule {
         return JSON.stringify({ requestId: row.id, status: 'waiting' });
       }
       case 'request_adjudication': {
+        assertMechanismToolAllowed(ctx, 'request_adjudication');
         const title = parseStringArg(args.title, 'title');
         // ≤40 字约束（spec §5.2）：title 用作【需裁决】行/泳道里程碑标题
         //（裁决经注入送达队长，不产生唤醒消息），超长拒绝
@@ -1380,6 +1428,7 @@ export class TaskTools implements ToolModule {
         });
       }
       case 'submit_task': {
+        assertMechanismToolAllowed(ctx, 'submit_task');
         const taskId = parseStringArg(args.taskId, 'taskId');
         const result = await submitTask(taskId, {
           summary: parseStringArg(args.summary, 'summary'),
@@ -1389,6 +1438,7 @@ export class TaskTools implements ToolModule {
         return JSON.stringify(result);
       }
       case 'complete_task': {
+        assertMechanismToolAllowed(ctx, 'complete_task');
         // v2 别名：等价 submit_task（summary 缺省 ''）；schema 保留旧形状兼容存量提示词
         const taskId = parseStringArg(args.taskId, 'taskId');
         const summary = parseStringArgOptional(args.summary, 'summary');
@@ -1400,13 +1450,18 @@ export class TaskTools implements ToolModule {
         return JSON.stringify(result);
       }
       case 'fail_task': {
+        assertMechanismToolAllowed(ctx, 'fail_task');
         const taskId = parseStringArg(args.taskId, 'taskId');
         const reason = parseStringArg(args.reason, 'reason');
         await failTask(taskId, reason);
         // 失败回执信号（设计稿 D12）：仅 dispatch 回合由 runTaskChatLoop 注入——
-        // 置位后回合收尾把 task_reply 判为 failed（此前该路径错报 completed）；
-        // 缺省（非 dispatch 场景 / 测试直调）不影响上方落账行为
-        ctx.signalTaskFailure?.();
+        // 置位后回合收尾把 task_reply 判为 failed（此前该路径错报 completed）。
+        // 只在「被 fail 的任务就是本回合的任务」时置位（设计附录 D 的 T3-R2）：
+        // taskId 是模型给的实参，子 agent 对另一条活动任务调 fail_task 时，本链的
+        // 回执不得被误报为失败。派发回合的 ctx.taskId 恒为本链任务 id（routeDispatch
+        // 构造 TaskConfig 时 taskId 与 dispatchContext.task_id 是同一变量）。
+        // 缺省（非 dispatch 场景 / ctx 未带 taskId / 测试直调）不置位，不影响上方落账
+        if (taskId === ctx.taskId) ctx.signalTaskFailure?.();
         return JSON.stringify({
           ok: true,
           taskId,
