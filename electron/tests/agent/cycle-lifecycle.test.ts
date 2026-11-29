@@ -579,7 +579,7 @@ describe('⑤ endCycle(user) 停止语义（P2 Task 2）', () => {
       { taskId: 'T-p2-b', outcome: 'interrupted', note: '已中断（用户停止）' },
     ]);
     expect(summary!.conclusion).toBe(
-      '周期 #1 由用户停止——2 条链：0 验收 / 0 驳回 / 0 升级人工 / 2 已中断。',
+      '周期 #1 由用户停止——2 条链：0 已返回 / 0 未完成 / 0 升级人工 / 2 已中断。',
     );
     // cycle-closed 广播照旧（d 步）+ 锚点闭合
     expect(pm.notifyCycleClosed).toHaveBeenCalledWith(sessChatId, 1);
