@@ -23,7 +23,7 @@ describe('resolveDispatchReplyStatus', () => {
       'needs_input',
     ],
     [
-      // 同回合既裁决又失败：裁决优先（裁定通道优先于失败通道）
+      // 同回合既裁决又失败：裁决优先（裁决通道优先于失败通道）
       { adjudication: true, failed: true, aborted: false, hasFinalText: true },
       'needs_input',
     ],

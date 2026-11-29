@@ -2446,11 +2446,12 @@ export class RouterService {
     // 按缺席，不阻塞 settle）
     const usage = parseUsageTotal(content.usage_total);
     const handle = dispatchRegistry.settle(taskId, status, body, toolCallsUsed);
-    // D4：settle → tasks（completed→submitRun / failed→failRun / needs_input→
-    // 裁决分流：adjudication 载荷 → enterWaitingHuman，否则 requestHuman 用户卡）
+    // D4：settle → tasks（completed→completeDispatchChain 交回即完成 / failed→
+    // failRun / needs_input→裁决分流：adjudication 载荷 → enterWaitingHuman，否则
+    // requestHuman 用户卡）
     ledgerSettleDispatch(taskId, status, body, usage);
     // lane-status：settle 翻转即时推送（phase 翻转不受节流窗约束）——投影已
-    // 同步落定（submitRun 前缀同步写 submitted），此处读到的是权威任务态
+    // 同步落定（completeDispatchChain 同步写 completed），此处读到的是权威任务态
     this.maybePushLaneStatus(taskId);
     // Step 5（spec §6.3/§6.4）：三种落定状态（completed / failed / needs_input）
     // 统一走 deliverReceipt——落回执行 → classifyReceipt → 投递队列（忙则注入、
@@ -2980,8 +2981,10 @@ export class RouterService {
     for (const c of undecided) {
       // in_flight 态不可达兜底（D4 统一）：a 步已挡住（count 在途 = 0 才到
       // 这里——在途计数排除 needs_input，故 needs_input 链以 waiting_leader
-      // 到场）。文案与结构化标记统一按 handoffState 取材：若 in_flight 真到达
-      // 会落「等用户答复」行而标记写 waiting_leader——统一后兜底映射同源。
+      // 到场），handoffState 的映射只满足类型完备。文案与结构化标记统一按
+      // handoffState 取材：in_flight 真到达时兜底映射为 waiting_leader——行文
+      //（等一个裁决）与标记同源；若行文改判 c.state，就会同标记 waiting_leader
+      // 分叉、落「等用户答复」行——统一后两者不会分叉。
       // 「【待验收】」行已随交回即完成退役（2026-11-29 设计 §5.2）——未决判定
       // 收窄后 c.state 只有 waiting_leader / waiting_user 两种到场形态
       const handoffState: 'waiting_leader' | 'waiting_user' =

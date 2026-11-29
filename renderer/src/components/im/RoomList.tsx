@@ -18,8 +18,9 @@
 //
 // 任务生命周期 v2 Task 23（预览合同 2026-11-13-task-lifecycle-session §2）：
 // - 行尾注意力徽标（Badge 同源，#11/#12）：优先级 等待中 N > 运行中（open 周期，
-//   C3 徽标修正）> 待验收 > 验收中（dispatch 链周期内态，中性）> 已提交
-//   （executor 侧）> 失败，一行仅显最高一枚；数据源 human.store.attentionBySession
+//   C3 徽标修正）> 待验收 > 已提交（executor 侧）> 失败，一行仅显最高一枚；数据源
+//   human.store.attentionBySession。（原「验收中」徽标——dispatch 链周期内态、
+//   中性——已随「交回即完成」退役：链不再停在 submitted，dispatchSubmitted 删除）
 // - 置顶区上方「待处理 N」可折叠分区（#14/#15）：默认展开、折叠经 collapsedIds
 //   哨兵 id 持久化；行 = 徽标 + 标题 + 类型图标（裁定：attention 无时间戳，
 //   不显示等待时长）；点击走既有 selectSession；空时不渲染、不改下方分桶排序

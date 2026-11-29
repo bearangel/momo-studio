@@ -28,7 +28,8 @@
 //      真链路收口：2 链并行在途（队长回合已自然收工——派发不等待）→ stopAll →
 //      链全 cancelled + 两条子流 aborted + 锚点 closed + user_ended 汇总卡 +
 //      零 steer + 人工请求全 cancelled（会话内 scope）+ 投递队列清空 →
-//      停止后用户发新消息开新周期（新锚点 #2 + 队长新回合 + 回执叫起验收闭合）
+//      停止后用户发新消息开新周期（新锚点 #2 + 队长新回合 + 回执叫起的 wake
+//      回合收工后 natural 闭合——交回即完成，无验收环节）
 //
 // 夹具保真度（momo-test-rules）：真实 RouterService / 桥 / runner / runTaskChatLoop
 // 全链——PM 与子 agent 的「子进程」是收 task-config 即在本进程跑真实回合的壳；
@@ -1349,7 +1350,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     // 旧周期不被新消息翻动：锚点 #1 仍 closed、旧链仍 cancelled
     expect(anchorPayloadOf(1)).toMatchObject({ cycleNo: 1, status: 'closed' });
     expect(dispatchRegistry.get(chainA)?.status).toBe('cancelled');
-    // 新回合 + 回执叫起的验收回合 → 两条新顶层队长行（各自一个流族首行）
+    // 新回合 + 回执叫起的 wake 回合 → 两条新顶层队长行（各自一个流族首行）
     await settleUntil(() => topLevelLeaderRows(sessId).length >= 2, '新回合与叫起回合落行');
     expect(topLevelLeaderRows(sessId)[0]!.streamSessionId).toBe('ss-pm-stop1');
     expect(topLevelLeaderRows(sessId)[1]!.streamSessionId).toBe('ss-pm-stop2');

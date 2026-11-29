@@ -305,10 +305,10 @@ export function clearCachedReceipt(taskId: string): void {
  * 已读回执入缓存（autonomous-leader Task 5 C9，runtime-entry drain 消费回执
  * 注入后调用）：ack 身份留空串——已读确认（sendReceiptReadEvent）在 drain 时
  * 已发出，再次 ack 会让主进程重复标记（幂等但无意义），且此处没有可证明的
- * 注册身份来源（与 cacheReplayReceipts 同语义）。写入动机：链未落定前仍在
- * 周期链集内，同回合再次 wait_chains 的准入若只查缓存 / 周期链集 / 在册，会
- * 在册命中并注册一个没有任何生产者的等待（主进程不会重投已确认的回执）——
- * 写缓存后命中即返。同 taskId 重写即覆盖（以最新回执为准）。
+ * 注册身份来源（与 cacheReplayReceipts 同语义）。写入动机：链落定后到周期
+ * 闭合前仍在周期链集内，同回合再次 wait_chains 的准入若只查缓存 / 周期链集 /
+ * 在册，会在册命中并注册一个没有任何生产者的等待（主进程不会重投已确认的
+ * 回执）——写缓存后命中即返。同 taskId 重写即覆盖（以最新回执为准）。
  */
 export function cacheReadReceipt(
   taskId: string,

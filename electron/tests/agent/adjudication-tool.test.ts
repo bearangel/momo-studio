@@ -16,6 +16,9 @@
 //      payloadJson；幻觉 ID 人话拒绝；不传两字段时行为与旧版逐字节一致；
 //      relatedTaskId 指向已终态的链（派发链交回即完成后代问）→ 落会话级卡，
 //      答复送达主 agent（整分支评审 F-R1，用例 4d）
+//   5) fail_task 的回合级回执状态锁（派发链摘出任务看板 P1 设计稿 D12，Task 3
+//      评审修复）：复用本文件的 runTaskChatLoop harness——回合内调过 fail_task
+//      后回执按 failed 投递（终文非空也不再错报 completed），并断言真库落账
 import { describe, it, expect, beforeEach, afterEach, vi, type MockInstance } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';

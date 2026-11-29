@@ -911,7 +911,8 @@ export class AgentRunner {
         cancelActiveRun(taskId, '用户中断');
       } else {
         // submitRun 是 async 契约（无 await 点，同步落库）；rejected promise
-        // 承接人话边界（无活动 run / 任务已暂停 / 已提交待验收等迟到场景）
+        // 承接人话边界（无活动 run / 任务已暂停 / 派发链 run 非 running、
+        // 用户任务已提交待验收等迟到场景）
         void submitRun(taskId, {
           summary: `回合正常结束（finishReason=${active.lastFinish?.finishReason ?? 'stop'}）`,
         }).catch((err: unknown) => {

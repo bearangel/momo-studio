@@ -1712,9 +1712,10 @@ export async function runChatLoop(
       if (item.receipt !== undefined) {
         clearLocalInFlight(item.receipt.taskId);
         // C9（Task 5）：已读回执写进子进程缓存（ack 身份留空——已读确认已在
-        // 上方发出）。链未验收前仍在周期链集内，同回合再次 wait_chains 的准入
-        // 只查缓存 / 周期链集 / 在册——无缓存会在册命中并注册一个没有任何
-        // 生产者的等待（主进程不会重投已确认的回执）；写缓存后命中即返
+        // 上方发出）。链落定后到周期闭合前仍在周期链集内，同回合再次
+        // wait_chains 的准入只查缓存 / 周期链集 / 在册——无缓存会在册命中并
+        // 注册一个没有任何生产者的等待（主进程不会重投已确认的回执）；
+        // 写缓存后命中即返
         cacheReadReceipt(item.receipt.taskId, {
           status: item.receipt.status,
           body: item.orig,

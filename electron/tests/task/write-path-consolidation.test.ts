@@ -10,7 +10,9 @@
 //      定义所在的 repo 与 lifecycle-runs 本身除外）
 //    白名单（逐条裁定依据）：
 //    - storage/tasks/repo.ts —— transitionTaskStatus / updateTask 的实现本身
-//    - task/lifecycle-runs.ts —— 生命周期服务单点（projectTaskStatus 内部唯一通道）
+//    - task/lifecycle-runs.ts —— 生命周期服务单点（服务内的两条通道：投影守卫
+//      projectTaskStatus 与严格契约的 transitionTaskStatus 直调——后者用于
+//      completeDispatchChain / pauseForTask / markTaskCancelled 等非法边应抛错的路径）
 //    - task/lifecycle.ts —— 既有通道（resumePausedTask 的 K7-5 恢复转换；
 //      cancelTask / kickoff 失败已收敛至服务函数，仅 resume 保留直调）
 //    - task/starter.ts —— 启动服务原语本体（Task 9 裁定：startTask 事务内的

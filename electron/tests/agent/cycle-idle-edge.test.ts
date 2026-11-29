@@ -528,7 +528,7 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
     // stopAll 会闭合周期（⑤ 步 user 闭合），routeUserChat 走主路径；
     // settleNeedsInput 为 t-b 落新锚点（maintainCycleAnchor 的 :1552 清除点
     // 幂等再清一次——锁①已在它之前红过变异）。
-    await submitChain(sess1, 't-a'); // 周期 open、t-a submitted、车道已收尾
+    await submitChain(sess1, 't-a'); // 周期 open、t-a 已交回（completed）、车道已收尾
     svc.stopAll(sess1); // 会话急停：打停止标记（INV-9）+ 闭合周期 + 取消链
     expect(__idleEdgeStateForTest().stopped).toContain(sess1); // 前置自证：标记在场
     await svc.routeUserChat({ sessionId: sess1, assignmentId: 'inst-pm', body: '继续' });

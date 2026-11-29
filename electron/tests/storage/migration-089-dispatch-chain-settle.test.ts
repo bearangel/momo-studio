@@ -5,8 +5,12 @@
 //   - 存量 origin='dispatch' 且 status='submitted' 的任务行 → completed
 //     （completed_at/accepted_at 回填 submitted_at），其 submitted 的 run →
 //     accepted 并补 ended_at；用户任务（origin='user'）一行不动
-//   - 幂等：重复执行不变（WHERE 钉住 submitted，重放集合为空）
-//   - 空输入：库里没有停在待验收的派发行时是无害 no-op
+//   - 幂等：重复执行不变（WHERE 钉住 submitted，重放集合为空）；run 侧 WHERE 只钉
+//     submitted——已 accepted 但缺 ended_at 的 run 不被补写（鉴别力锁）
+//   - 空输入：库里没有停在待验收的派发行时是无害 no-op（无关行 updated_at 不变）
+//   - 真实数据形态（整分支评审 F-R6，锁 COALESCE 的回落分支）：run 缺失的任务行
+//     照常收口；submitted_at 为空时时间戳回落到执行时刻；已归档行收口后
+//     archived_at 不变
 // 种子方式沿用同目录既有 migration 测试模式（082 先例）：内存库 applyUpTo 88
 // （088 终态结构）直接 INSERT 存量形态行，再手动 db.exec(migration089.sql) 断言收口结果。
 // foreign_keys=ON —— 先插 workspaces 父行。
@@ -131,5 +135,83 @@ describe('migration 089 —— 存量派发链收口', () => {
     expect(db.prepare(`SELECT status FROM tasks WHERE id='T-u2'`).get()).toEqual({ status: 'submitted' });
     expect(db.prepare(`SELECT status FROM task_runs WHERE task_id='T-u2'`).get()).toEqual({ status: 'submitted' });
     expect(db.prepare(`SELECT COUNT(*) c FROM task_runs WHERE status='accepted'`).get()).toMatchObject({ c: 0 });
+    // 无关行 updated_at 不变：tasks 的 UPDATE 只刷命中行（T-x 已完成、T-u2 是
+    // 用户任务，种子里的 100 原样保留；run 侧同理）
+    expect(db.prepare(`SELECT id, updated_at FROM tasks ORDER BY id`).all()).toEqual([
+      { id: 'T-u2', updated_at: 100 },
+      { id: 'T-x', updated_at: 100 },
+    ]);
+    expect(db.prepare(`SELECT id, updated_at FROM task_runs`).all()).toEqual([
+      { id: 'R-u2', updated_at: 100 },
+    ]);
+  });
+
+  // ── 真实数据形态（整分支评审 F-R6）：锁 COALESCE 的回落分支与「run 缺失」路径 ──
+
+  it('run 缺失：submitted 派发行没有 run → 任务行照常收口（时间戳取 submitted_at），不抛错', () => {
+    const db = setupTestDbRaw();
+    db.prepare(
+      `INSERT INTO tasks (id, workspace_id, title, status, creator_user_id, created_at, updated_at, origin, submitted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run('T-norun', 'ws', 'n', 'submitted', 'agent:x', 100, 100, 'dispatch', 500);
+    expect(() => db.exec(migration089.sql)).not.toThrow();
+    // 两段 UPDATE 互不依赖：run 侧子查询空集、任务行照常收口
+    expect(db.prepare(`SELECT status, completed_at, accepted_at FROM tasks WHERE id='T-norun'`).get())
+      .toEqual({ status: 'completed', completed_at: 500, accepted_at: 500 });
+    expect(db.prepare(`SELECT COUNT(*) c FROM task_runs WHERE task_id='T-norun'`).get())
+      .toMatchObject({ c: 0 });
+  });
+
+  it('submitted_at 为空：completed_at / accepted_at 回落到执行时刻', () => {
+    const db = setupTestDbRaw();
+    db.prepare(
+      `INSERT INTO tasks (id, workspace_id, title, status, creator_user_id, created_at, updated_at, origin, submitted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run('T-nosub', 'ws', 's', 'submitted', 'agent:x', 100, 100, 'dispatch', null);
+    // 执行时刻的下界（迁移用 strftime('%s','now') 秒级取整——不早于执行前的整秒）
+    const execFloor = Math.floor(Date.now() / 1000) * 1000;
+    db.exec(migration089.sql);
+    const row = db.prepare(`SELECT status, completed_at, accepted_at FROM tasks WHERE id='T-nosub'`).get() as {
+      status: string;
+      completed_at: number | null;
+      accepted_at: number | null;
+    };
+    expect(row.status).toBe('completed');
+    for (const v of [row.completed_at, row.accepted_at]) {
+      expect(v).toBeGreaterThan(0);
+      expect(v).toBeGreaterThanOrEqual(100); // 种子里早于执行的时间戳
+      expect(v).toBeGreaterThanOrEqual(execFloor); // 确是执行时刻，不是更早的某个值
+    }
+    expect(row.completed_at).toBe(row.accepted_at);
+  });
+
+  it('已归档：archived_at 非空的 submitted 派发行 → 收口 completed 且 archived_at 不变', () => {
+    const db = setupTestDbRaw();
+    db.prepare(
+      `INSERT INTO tasks (id, workspace_id, title, status, creator_user_id, created_at, updated_at, origin, submitted_at, archived_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run('T-arch', 'ws', 'a', 'submitted', 'agent:x', 100, 100, 'dispatch', 500, 777);
+    db.exec(migration089.sql);
+    expect(db.prepare(`SELECT status, archived_at, completed_at, accepted_at FROM tasks WHERE id='T-arch'`).get())
+      .toEqual({ status: 'completed', archived_at: 777, completed_at: 500, accepted_at: 500 });
+  });
+
+  it('幂等鉴别力（run 侧 WHERE 只钉 submitted）：已 accepted 但 ended_at 为 NULL 的 run 不被补写', () => {
+    const db = setupTestDbRaw();
+    // 任务行仍 submitted（run 侧子查询命中它），其 run 已 accepted、缺 ended_at
+    db.prepare(
+      `INSERT INTO tasks (id, workspace_id, title, status, creator_user_id, created_at, updated_at, origin, submitted_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run('T-acc', 'ws', 'c', 'submitted', 'agent:x', 100, 100, 'dispatch', 500);
+    db.prepare(
+      `INSERT INTO task_runs (id, task_id, run_no, status, trigger, started_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run('R-acc', 'T-acc', 1, 'accepted', 'initial', 100, 100, 100);
+    db.exec(migration089.sql);
+    // 任务行照常收口；run 侧不动——WHERE 若放宽成「该任务下的 run」就会被补上 ended_at
+    expect(db.prepare(`SELECT status, completed_at, accepted_at FROM tasks WHERE id='T-acc'`).get())
+      .toEqual({ status: 'completed', completed_at: 500, accepted_at: 500 });
+    expect(db.prepare(`SELECT status, ended_at FROM task_runs WHERE task_id='T-acc'`).get())
+      .toEqual({ status: 'accepted', ended_at: null });
   });
 });
