@@ -271,7 +271,7 @@ describe('lane-status：节流（≥5s 且值变化；phase 翻转即时）', ()
       await reply(svc, 'T-flip', 'in_progress', '运行中');
       expect(laneStatusCalls()).toHaveLength(1);
 
-      // +1s（远小于节流窗）settle completed → submitted 待验收即时推送
+      // +1s（远小于节流窗）settle completed → 落定 terminal 即时推送
       now += 1_000;
       vi.setSystemTime(now);
       await reply(svc, 'T-flip', 'completed', '交付完成');
@@ -280,7 +280,7 @@ describe('lane-status：节流（≥5s 且值变化；phase 翻转即时）', ()
       expect(calls[1]).toMatchObject({
         taskId: 'T-flip',
         toolCalls: 2,
-        phase: 'waiting_leader',
+        phase: 'terminal',
       });
       expect(dispatchRegistry.get('T-flip')?.status).toBe('done');
     } finally {

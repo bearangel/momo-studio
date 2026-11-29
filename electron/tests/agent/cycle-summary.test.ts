@@ -61,7 +61,6 @@ import { insertSession, addSessionMember } from '../../src/main/storage/sessions
 import { insertMessage, type MessageRow } from '../../src/main/storage/messages/repo';
 import { getTask, insertTask, type TaskStatus } from '../../src/main/storage/tasks/repo';
 import { insertRun, updateRun } from '../../src/main/storage/tasks/runs-repo';
-import { acceptTask } from '../../src/main/task/lifecycle-runs';
 import {
   RouterService,
   __resetCycleInjectForTest,
@@ -272,13 +271,12 @@ describe('①②③⑤ 汇总卡（数据层）', () => {
     seedChain('T-n-a', 'ss-n-a');
     seedChain('T-n-b', 'ss-n-b');
     await settleUntil(() => dispatchRegistry.get('T-n-a')?.status === 'in_flight', '链注册');
-    // 两链都 settle completed → 账本两段式第一段 submitted；队长逐链 accept
+    // 两链都 settle completed → 交回即完成直达 completed（run accepted 终态，
+    // 2026-11-29 设计 §5.2——无队长 accept 段）
     replyChain('T-n-a', 'completed', '回执:A');
     replyChain('T-n-b', 'completed', '回执:B');
-    await settleUntil(() => getTask('T-n-a')?.status === 'submitted', 'A submitted');
-    await settleUntil(() => getTask('T-n-b')?.status === 'submitted', 'B submitted');
-    await acceptTask('T-n-a');
-    await acceptTask('T-n-b');
+    await settleUntil(() => getTask('T-n-a')?.status === 'completed', 'A completed');
+    await settleUntil(() => getTask('T-n-b')?.status === 'completed', 'B completed');
     expect(getTask('T-n-a')?.status).toBe('completed');
     expect(getTask('T-n-b')?.status).toBe('completed');
 
@@ -309,7 +307,7 @@ describe('①②③⑤ 汇总卡（数据层）', () => {
     seedChain('T-u-sub', 'ss-u-sub');
     await settleUntil(() => dispatchRegistry.get('T-u-fly')?.status === 'in_flight', '链注册');
     replyChain('T-u-sub', 'completed', '回执:sub');
-    await settleUntil(() => getTask('T-u-sub')?.status === 'submitted', 'submitted');
+    await settleUntil(() => getTask('T-u-sub')?.status === 'completed', 'T-u-sub completed');
 
     const out = svc.endCycle(sessChatId, 'user');
     expect(out.status).toBe('closed');
@@ -324,15 +322,17 @@ describe('①②③⑤ 汇总卡（数据层）', () => {
     expect(summary).not.toBeNull();
     expect(summary!.variant).toBe('user_ended');
     const byTask = new Map(summary!.verdicts.map((v) => [v.taskId, v.outcome]));
-    // 在途链（abort 收口 cancelled）与已提交未验收链（submitted）都是「未收口」→ interrupted
+    // 在途链（abort 收口 cancelled）是「未收口」→ interrupted；已交付完成的链
+    // 记 accepted（交回即完成——completed 是真实终局，不随用户停止改写）
     expect(byTask.get('T-u-fly')).toBe('interrupted');
-    expect(byTask.get('T-u-sub')).toBe('interrupted');
+    expect(byTask.get('T-u-sub')).toBe('accepted');
     // 零升级 → 不带问题包引用（questionBundleRef 行为保持现状：有升级才置位）
     expect(summary!.questionBundleRef).toBeUndefined();
     expect(hasOpenCycle(sessChatId).open).toBe(false);
-    // 文案钉死值：「由用户停止」+ stat 四段计数（含已中断）——删旧「未决链已升级人工」尾注
+    // 文案钉死值（当前生产文案）：「由用户停止」+ stat 四段计数（含已中断）——
+    // 1 条交付完成记验收、1 条在途记已中断
     expect(summary!.conclusion).toBe(
-      '周期 #1 由用户停止——2 条链：0 验收 / 0 驳回 / 0 升级人工 / 2 已中断。',
+      '周期 #1 由用户停止——2 条链：1 验收 / 0 驳回 / 0 升级人工 / 1 已中断。',
     );
   });
 

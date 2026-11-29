@@ -1424,7 +1424,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     expect(summary2.verdicts).toEqual([expect.objectContaining({ taskId: chainId, outcome: 'accepted' })]);
   });
 
-  it('④ 恢复：挂起期 kill 队长 → 重启对账 → 唤醒重派 → 攒齐叫起列出跨重启已完链 → accept 聚合 → natural 闭合', async () => {
+  it('④ 恢复：挂起期 kill 队长 → 重启对账 → 唤醒重派 → 攒齐叫起列出跨重启已完链 → natural 闭合（交回即完成——无验收聚合段）', async () => {
     installLlm([
       [
         {
@@ -1434,9 +1434,8 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
         { type: 'done', finishReason: 'tool_use' },
       ],
       textRound('重做链已派出，我先收工'),
-      // 攒齐叫起回合：按触发语逐链验收（已完成的新链 + 待验收的跨重启已完链）
-      acceptFromWakeRound(),
-      textRound('跨重启链已验收，周期收尾'),
+      // 攒齐叫起回合：跨重启已完链（A/新链 C）交回即完成、无验收面——直接收工
+      textRound('跨重启链已交付完成，无需验收，周期收尾'),
     ]);
 
     // 崩溃段宿主 = 纯记录壳（真实 runner + mock child——C1 ④ 范式）
@@ -1486,7 +1485,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     await settleUntil(() => dispatchRegistry.get('T-rec-b')?.status === 'in_flight', '链 B 注册');
     expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'open' });
 
-    // 链 A 完成（真实 task_reply → settle + 两段式 submitted）；B 在途
+    // 链 A 完成（真实 task_reply → settle 直达 completed——交回即完成）；B 在途
     sendTaskReplyEvent(sessId, 'agent-inst-sub1', {
       task_id: 'T-rec-a',
       status: 'completed',
@@ -1494,7 +1493,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       tool_calls_used: 1,
       reply_to: 'inst-pm',
     });
-    await settleUntil(() => getTask('T-rec-a')?.status === 'submitted', '链 A submitted');
+    await settleUntil(() => getTask('T-rec-a')?.status === 'completed', '链 A completed');
 
     // 挂起期崩溃：SIGKILL 语义（无 end/task-end、无收尾）→ 关库
     crashPm.child.kill!();
@@ -1516,7 +1515,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     __resetCycleTimersForTest();
     expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'open' }); // 周期不丢
     expect(anchorPayload()!.taskIds).toEqual(['T-rec-a', 'T-rec-b']);
-    expect(getTask('T-rec-a')!.status).toBe('submitted');
+    expect(getTask('T-rec-a')!.status).toBe('completed');
 
     // 启动对账（P1 机器）：在途链 B 收口 interrupted + 可续派
     reconcileDispatchTasksAtBoot();
@@ -1556,14 +1555,14 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     await settleUntil(() => receiptRows().some((r) => r.taskId === chainC), 'C 回执行落库');
 
     // 空闲边沿前的叫起：C 回执到达时队长已收工且在途归零 → 攒齐一次叫起（§6.7）。
-    // 触发语除列 C（已完成）外，同时列出「等它处理的链」——跨重启的已完链
-    // T-rec-a（submitted 待验收）各列一行，队长在叫起回合内一并验收
+    // 触发语只列新链 C（已完成）——跨重启的已完链 T-rec-a 交回即完成、已表态，
+    // 不再进「等它处理的链」清单（无验收聚合段）
     await settleUntil(
       () =>
         rigs.pmRigs
           .flatMap((r) => sentTaskConfigs(r.sent))
           .some((m) => String((m as { body?: string }).body ?? '').startsWith('【子 agent 结果已返回】')),
-      '攒齐叫起 wake 回合（触发语列新链与跨重启已完链）',
+      '攒齐叫起 wake 回合（触发语列新链）',
     );
     const wakeCfg = rigs.pmRigs
       .flatMap((r) => sentTaskConfigs(r.sent))
@@ -1571,11 +1570,11 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       body?: string;
     };
     expect(String(wakeCfg?.body)).toContain(`- ${chainC}（已完成）：`);
-    expect(String(wakeCfg?.body)).toContain('- T-rec-a：待验收');
+    expect(String(wakeCfg?.body)).not.toContain('- T-rec-a：');
 
-    // 叫起回合验收（A + C）→ 终文 → 空闲边沿：无未决 → natural 闭合
+    // 叫起回合收工 → 空闲边沿：无未决 → natural 闭合
     await settleUntil(() => anchorPayload()?.status === 'closed', 'natural 闭合');
-    await settleUntil(() => pmChatCalls.length >= 4, '叫起回合验收完成（验收轮 + 终文轮）');
+    await settleUntil(() => pmChatCalls.length >= 3, '叫起回合收工（无验收聚合段——交回即完成）');
 
     // 已完链聚合闭合：锚点 closed + A/C completed（B 保持可续派 in_progress）
     expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'closed' });

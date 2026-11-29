@@ -113,7 +113,7 @@ import {
   type ChatMsg,
   type RoundScript,
 } from './roundtrip-helpers';
-import { parseReceiptMeta, parseHandoffMeta } from '../../src/main/agent/receipt-meta';
+import { parseReceiptMeta } from '../../src/main/agent/receipt-meta';
 import { handleStreamChunk, __resetEventBufferForTest } from '../../src/main/agent/stream-relay';
 import type { StreamChunk } from '../../src/main/agent/stream-chunk';
 import { getTask } from '../../src/main/storage/tasks/repo';
@@ -402,14 +402,6 @@ function receiptRows(sessionId: string): MessageRow[] {
   );
 }
 
-/** 交接行（context_json 带 handoff 结构化标记——§7.5 断言源） */
-function handoffRows(sessionId: string): Array<{ row: MessageRow; state: string }> {
-  return listMessagesBySession(sessionId)
-    .map((m) => ({ row: m, meta: parseHandoffMeta(m.contextJson) }))
-    .filter((x): x is { row: MessageRow; meta: NonNullable<ReturnType<typeof parseHandoffMeta>> } => x.meta !== null)
-    .map(({ row, meta }) => ({ row, state: meta.state }));
-}
-
 /** 汇总卡行 body 载荷（无 → null） */
 function summaryPayload(sessionId: string): {
   cycleNo: number;
@@ -671,7 +663,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     delete process.env.AP_USER_DATA_DIR;
   });
 
-  it('① 攒齐再叫 + 收尾提醒一次 + 交接行闭合：3 链派出 → 收工 → 归零叫起 → 不验收 → 提醒 → 交接行 + natural 闭合', async () => {
+  it('① 攒齐再叫 + 交回即完成 natural 闭合：3 链派出 → 收工 → 归零叫起 → 叫起回合收工（无验收面）→ natural 闭合（无提醒、无交接行）', async () => {
     installLlm([
       [
         {
@@ -698,7 +690,8 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
         { type: 'text', content: '（本回合没有要对用户说的话）' },
         { type: 'done', finishReason: 'stop' },
       ],
-      // 第 4 轮（收尾提醒回合）走「脚本耗尽兜底」——仍不处理
+      // 交回即完成后无第 4 轮：三链已交付完成（无未决）→ 叫起回合收工即 natural
+      // 闭合——收尾提醒/交接行/升级人工的载体只剩裁决等待链（见 cycle-idle-edge）
     ]);
     // 子 agent 回合恒挂闸门——回执由测试经 task_reply 手工驱动，保证
     // 「收工在前、回执在后」的生产时序可确定性重放
@@ -766,43 +759,22 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     for (const id of chainIds) {
       expect(String(wakeCfg?.body)).toContain(`- ${id}（已完成）：`);
     }
-    // 叫起回合收工（不验收）→ 空闲边沿：已提交待验收 ×3 → 收尾提醒一次（D22）
+    // 叫起回合收工（交回即完成——无验收面）→ 空闲边沿：无未决 → natural 闭合。
+    // 收尾提醒/交接行/升级人工的载体只剩裁决等待链（needs_input），既有锁见
+    // cycle-idle-edge（裁决等待提醒一次 → 闭合落交接行）
     await settleUntil(
-      () =>
-        rigs.pmRigs
-          .flatMap((r) => sentTaskConfigs(r.sent))
-          .some((m) => String((m as { body?: string }).body ?? '').startsWith('【以下事项还在等你处理】')),
-      '收尾提醒叫起一次',
+      () => anchorPayload()?.status === 'closed',
+      'natural 闭合（无未决——交回即完成后无提醒段）',
     );
-    const reminderCfg = rigs.pmRigs
-      .flatMap((r) => sentTaskConfigs(r.sent))
-      .find((m) => String((m as { body?: string }).body ?? '').startsWith('【以下事项还在等你处理】')) as {
-      body?: string;
-    };
-    for (const id of chainIds) {
-      expect(String(reminderCfg?.body)).toContain(`- ${id}：待验收`);
-    }
-    // 提醒回合仍不处理（兜底终文）→ 空闲边沿：已提醒过 → 落交接行 + natural 闭合
-    await settleUntil(() => handoffRows(sessId).length >= 3, '交接行落库');
-    expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'closed' });
 
-    // 交接行形状（§7.5 / AL-R23）：【待验收】前缀 + handoff 结构化标记 state=submitted
-    const handoffs = handoffRows(sessId);
-    expect(handoffs.map((h) => h.state)).toEqual(['submitted', 'submitted', 'submitted']);
-    for (const h of handoffs) {
-      expect(h.row.body.startsWith('【待验收】')).toBe(true);
-      expect(h.row.taskId).not.toBeNull();
-    }
-
-    // 汇总卡：natural 闭合 normal 变体；未验收链按 D15 落「未获验收结论，升级人工」
-    // （verdicts escalated ×3 + 兜底登记 + questionBundleRef 指锚点）
+    // 汇总卡：natural 闭合 normal 变体；三链交付完成 → verdict accepted ×3
+    // （note 为当前生产文案「验收通过」——文案改「已返回」是 Task 5 的事）
     const summary = summaryPayload(sessId);
     expect(summary).toMatchObject({ cycleNo: 1, variant: 'normal' });
-    expect(summary!.verdicts.map((v) => v.outcome)).toEqual(['escalated', 'escalated', 'escalated']);
-    expect(summary!.verdicts.every((v) => v.note.includes('升级人工'))).toBe(true);
-    expect(summary!.questionBundleRef).toBeDefined();
-    // 链账本保持两段式第一段（submitted——交接给用户，验收动作仍可随时发生）
-    for (const id of chainIds) expect(getTask(id)!.status).toBe('submitted');
+    expect(summary!.verdicts.map((v) => v.outcome)).toEqual(['accepted', 'accepted', 'accepted']);
+    expect(summary!.questionBundleRef).toBeUndefined();
+    // 链账本：交回即完成——三链 completed
+    for (const id of chainIds) expect(getTask(id)!.status).toBe('completed');
     // 回执行恰 3 条（每链一条，D11）
     expect(receiptRows(sessId)).toHaveLength(3);
 
@@ -974,7 +946,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     expect(routeUserChatKickoffCount()).toBe(0);
   });
 
-  it('③ 停止（P2 语义改写 + D14）：endCycle(user) → 在途链收口 + 零 steer + interrupted 汇总卡 + 锚点 closed + 语境清 + 停止链零回执行', async () => {
+  it('③ 停止（P2 语义改写 + D14）：endCycle(user) → 在途链收口 + 零 steer + 混合汇总卡（交付 accepted + 中断 interrupted）+ 锚点 closed + 语境清 + 停止链零回执行', async () => {
     installLlm([
       [
         {
@@ -1028,7 +1000,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
       reply_to: 'inst-pm',
     });
     await settleUntil(() => receiptRows(sessId).length >= 1, 'A 回执行落库');
-    expect(getTask(chainA)!.status).toBe('submitted');
+    expect(getTask(chainA)!.status).toBe('completed'); // 交回即完成
     expect(dispatchRegistry.get(chainB)?.status).toBe('in_flight');
 
     // 用户停止周期（P2 §8）：族三件套收口在途链 + 零 steer + 投递队列清空（D14）
@@ -1036,7 +1008,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     expect(out).toEqual({ status: 'closed', cycleNo: 1, abortedChains: [chainB] });
     expect(dispatchRegistry.get(chainB)?.status).toBe('cancelled');
     expect(getTask(chainB)!.status).toBe('cancelled');
-    expect(getTask(chainA)!.status).toBe('submitted'); // 已完链不被误伤
+    expect(getTask(chainA)!.status).toBe('completed'); // 已完链不被误伤
     // D14：用户点「停止」之后不投递、不补行——B 零回执行；A 的行保持在库
     expect(receiptRows(sessId)).toHaveLength(1);
     expect(receiptRows(sessId)[0]!.taskId).toBe(chainA);
@@ -1047,16 +1019,16 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     // 断言：runner.steer 落 child.send type='steer'，rigs.sent 即观测面）
     expect(rigs.pmRigs.flatMap((r) => r.sent).some((m) => m?.type === 'steer')).toBe(false);
 
-    // 汇总卡：user_ended 变体 + 未收口链（submitted 快链 / cancelled 慢链）一律
-    // interrupted + conclusion「由用户停止」+ 零升级登记（问题包零新增——无
-    // questionBundleRef）
+    // 汇总卡：user_ended 变体 + 已交付完成的链记 accepted（真实终局不随停止
+    // 改写）/ 中断链 interrupted + conclusion「由用户停止」+ 零升级登记（问题包
+    // 零新增——无 questionBundleRef）
     const summary = summaryPayload(sessId);
     expect(summary).toMatchObject({ cycleNo: 1, variant: 'user_ended' });
     const byTask = new Map(summary!.verdicts.map((v) => [v.taskId, v.outcome] as const));
-    expect(byTask.get(chainA)).toBe('interrupted'); // submitted 未验收 = 未收口
+    expect(byTask.get(chainA)).toBe('accepted'); // 交回即完成 = 真实终局
     expect(byTask.get(chainB)).toBe('interrupted'); // abort 收口 cancelled = 未收口
     expect(summary!.conclusion).toContain('由用户停止');
-    expect(summary!.conclusion).toContain('2 已中断');
+    expect(summary!.conclusion).toContain('1 已中断');
     expect(summary!.questionBundleRef).toBeUndefined();
 
     // 慢链子回合被 abort 广播收口（chatStream 的 abort race 即放行——中断回执
@@ -1126,7 +1098,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'open' });
     expect(anchorPayload()!.taskIds).toEqual(['T-rec-a', 'T-rec-b']);
 
-    // 链 A 完成（真实 task_reply 路由 → settle + 两段式 submitted）；B 在途
+    // 链 A 完成（真实 task_reply 路由 → settle 直达 completed——交回即完成）；B 在途
     sendTaskReplyEvent(sessId, 'agent-inst-sub1', {
       task_id: 'T-rec-a',
       status: 'completed',
@@ -1134,7 +1106,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
       tool_calls_used: 1,
       reply_to: 'inst-pm',
     });
-    await settleUntil(() => getTask('T-rec-a')?.status === 'submitted', '链 A submitted');
+    await settleUntil(() => getTask('T-rec-a')?.status === 'completed', '链 A completed');
 
     // 挂起期崩溃：SIGKILL 语义（无 end/task-end、无收尾）→ 关库
     crashPm.child.kill!();
@@ -1146,7 +1118,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
     __clearLaneForTest();
     expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'open' }); // 周期不丢
     expect(anchorPayload()!.taskIds).toEqual(['T-rec-a', 'T-rec-b']);
-    expect(getTask('T-rec-a')!.status).toBe('submitted');
+    expect(getTask('T-rec-a')!.status).toBe('completed');
 
     // 启动对账（P1 机器）：未完链 B 收口 + 【任务链中断】里程碑；已完链 A 原样
     reconcileDispatchTasksAtBoot();
@@ -1166,7 +1138,7 @@ describe('周期同步端到端回归锁（周期模型 C1，spec §4/§5 + §11
         (m) => m.taskId === 'T-rec-a' && m.body.includes('【dispatch 回执自动送达】') && m.body.includes('链A结果'),
       ),
     ).toBe(true);
-    expect(getTask('T-rec-a')!.status).toBe('submitted');
+    expect(getTask('T-rec-a')!.status).toBe('completed');
 
     // 唤醒：重启后用户消息 → 周期 open 注入合批 → 探活失败（车道已随进程
     // 消亡）→ 立即派发新回合（不是「注入失败后回落」——探活先于注入）

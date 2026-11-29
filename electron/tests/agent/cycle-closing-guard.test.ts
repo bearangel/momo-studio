@@ -50,7 +50,6 @@ import {
 } from '../../src/main/agent/cycle-guard';
 import { insertHumanRequest, tryAnswer } from '../../src/main/storage/tasks/human-requests-repo';
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
-import { acceptTask } from '../../src/main/task/lifecycle-runs';
 import { hasOpenCycle } from '../../src/main/agent/cycle-state';
 import { __resetCycleStateForTest } from '../../src/main/agent/dispatch-wait';
 import { __resetCycleTimersForTest } from '../../src/main/agent/cycle-lifecycle';
@@ -300,12 +299,12 @@ describe('listUndecidedCycleChains：队长代问的问题包与各类不命中�
     expect(listCycleEscalations(sessChatId, 1)).toHaveLength(0);
   });
 
-  it('已验收（accepted → completed）：判为已表态——闭合判定不再等它（L14 直接锁）', async () => {
-    // 判定序第 3 步「completed=accepted = 已表态」此前没有直接锁：既有用例
-    // 只覆盖 submitted（未决）与 needs_input（裁决等待）两格。本条走真实全链
-    // ——settle（submitRun → 任务 submitted）→ 真实 acceptTask（两段式第二段
-    // → 任务 completed）——把「已表态」格钉进锁面：判定序把 completed 误判
-    // 未决的变异下，本条与 idle-edge 的「链全部验收后 natural 闭合」同红。
+  it('已交付完成（completed = 交回即完成）：判为已表态——闭合判定不再等它（L14 直接锁）', async () => {
+    // 判定序「completed=accepted = 已表态」的直接锁：既有用例
+    // 只覆盖在途（未决）与 needs_input（裁决等待）两格。本条走真实全链
+    // ——settle → 落定直达 completed（交回即完成，2026-11-29 设计 §5.2）——
+    // 把「已表态」格钉进锁面：判定序把 completed 误判
+    // 未决的变异下，本条与 idle-edge 的「链全部交付后 natural 闭合」同红。
     const pm = mkPmRunner();
     mkSvc(pm);
     seedChain('T-accepted', 'ss-accepted');
@@ -327,14 +326,13 @@ describe('listUndecidedCycleChains：队长代问的问题包与各类不命中�
       () =>
         (getDb().prepare('SELECT status FROM tasks WHERE id = ?').get('T-accepted') as
           | { status: string }
-          | undefined)?.status === 'submitted',
-      '链两段式第一段（submitted）',
+          | undefined)?.status === 'completed',
+      '链交回即完成（completed）',
     );
-    await acceptTask('T-accepted');
     expect(
       (getDb().prepare('SELECT status FROM tasks WHERE id = ?').get('T-accepted') as { status: string }).status,
     ).toBe('completed');
-    // 已验收 = 已表态：未决判定为空、无问题包登记
+    // 已完成 = 已表态：未决判定为空、无问题包登记
     expect(listUndecidedCycleChains(sessChatId, 1)).toEqual([]);
     expect(listCycleEscalations(sessChatId, 1)).toHaveLength(0);
   });
