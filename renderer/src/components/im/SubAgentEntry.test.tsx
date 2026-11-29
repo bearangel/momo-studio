@@ -250,7 +250,7 @@ describe('SubAgentEntry — 8 主态渲染（§9.2 表一：icon + toneCls 逐�
     { name: '等待答复（waiting_human）', task: { id: TASK_ID, status: 'waiting_human' }, icon: 'lucide-hourglass', toneCls: 'bg-status-warning-tint text-status-warning' },
     { name: '等待裁决（submitted→waiting_leader）', task: { id: TASK_ID, status: 'submitted' }, icon: 'lucide-circle-check', toneCls: 'bg-status-warning-tint text-status-warning' },
     { name: '暂停（paused→standby）', task: { id: TASK_ID, status: 'paused' }, icon: 'lucide-circle-pause', toneCls: 'bg-status-violet-tint text-status-violet' },
-    { name: '已验收（completed 终态）', task: { id: TASK_ID, status: 'completed' }, icon: 'lucide-circle-check', toneCls: 'bg-status-success-tint text-status-success' },
+    { name: '已返回（completed 终态）', task: { id: TASK_ID, status: 'completed' }, icon: 'lucide-circle-check', toneCls: 'bg-status-success-tint text-status-success' },
     { name: '已中断（cancelled 终态）', task: { id: TASK_ID, status: 'cancelled' }, icon: 'lucide-circle-slash', toneCls: 'bg-surface-3 text-secondary' },
     { name: '失败（failed 终态）', task: { id: TASK_ID, status: 'failed' }, icon: 'lucide-circle-x', toneCls: 'bg-status-error-tint text-status-error' },
   ];
@@ -590,7 +590,7 @@ describe('SubAgentEntry — 条目随链推进更新（live 实时态，Task 11 
     );
   }
 
-  /** 链推进后的链路：已验收（terminal/completed）+ 工具 9 次（区间物理可能） */
+  /** 链推进后的链路：已返回（terminal/completed）+ 工具 9 次（区间物理可能） */
   function seedCompletedChain(): void {
     seedChain(
       makeTask({
@@ -603,7 +603,7 @@ describe('SubAgentEntry — 条目随链推进更新（live 实时态，Task 11 
     );
   }
 
-  it('live 条目随链推进更新（accent 执行中 → success 已验收）', () => {
+  it('live 条目随链推进更新（accent 执行中 → success 已返回）', () => {
     seedActiveChain();
     const { container, rerender } = render(
       <SubAgentEntry segment={makeDispatch()} taskId={TASK_ID} cycleNo={null} />,
