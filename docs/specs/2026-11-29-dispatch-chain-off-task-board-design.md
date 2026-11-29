@@ -1,6 +1,7 @@
 # 2026-11-29 派发链摘出任务看板与协作机制按角色注入设计
 
-> 状态：**已批准**（用户 2026-11-29 审批，原话「没有问题」），待实施。实施计划分三份：P1 生命周期收口 → P2 协作机制按角色注入 → P3 看板摘除，各期独立合入。
+> 状态：**已批准**（用户 2026-11-29 审批，原话「没有问题」）。实施计划分三份：P1 生命周期收口 → P2 协作机制按角色注入 → P3 看板摘除，各期独立合入。
+> **P1 已实施**（2026-11-29，分支 `feat/dispatch-chain-off-task-board`，提交 `496e74d9..45d86a63`，计划 `docs/plans/2026-11-29-dispatch-chain-off-task-board-p1.md`）：覆盖 §5.2 全部（含失败回执修复）、§6 第一行的迁移 089 与 §7 的回归锁 1、2、9、10、12、14；实施期修订见附录 D，实施后带着的已知限制见 §10。**P2、P3 待实施**——§5.3–§5.5 与其余回归锁仍是设计、未落地；在 P3 合入之前，看板上仍会显示派发链的其它状态（执行中 / 已返回 / 失败，见 §9 末段），只是不再有「待验收」。
 > 前置与被修订的设计：`2026-11-13-task-human-loop-lifecycle-design.md`（§6.9 恢复为现行，措辞随本设计更新）、`2026-11-22-dispatch-scheduling-linearization-design.md`（§5.4 与决议⑥ 甲被本设计取代）、`2026-11-26-autonomous-leader-continuous-reply-design.md`（D15、D22 的「待验收」分支、交接行的「待验收」行被本设计取代）。其余部分不变。
 > 触发事件：会话「验收测试1-5」（2026-11-28 19:48 – 11-29 09:04）与「子agent派发上限测试1-1」（2026-11-29 11:23 – 13:26）的实测问题。
 > 文中「用户裁定」= 用户在对话里明确决定的（汇总见附录 A）；「设计者裁定」= 设计者替用户做的决定，用户可否决，实施期不得再改。
@@ -240,6 +241,18 @@ agent 编辑器把这 15 个全摆在「任务」类里让人勾。于是：队�
 
 各期独立可验收、可独立合入。P1 与 P3 之间看板会短暂显示派发链的其它状态（执行中 / 已返回），可接受。
 
+## 10. 已知限制（P1 实施后，2026-11-29）
+
+P1 合入后带着的已知限制。都不破坏 §3 的反目标——没有任何路径让派发链停在 `submitted`、没有任何观察者看得到它处于 `submitted`（迁移 089 已清掉存量）。
+
+- **子 agent 终文为空且未调工具的回合按失败落定**（既有规则，未改）：回执状态的判定序是「调过 `request_adjudication` → `needs_input`；调过 `fail_task` 或提前中止 → `failed`；终文非空 → `completed`；其余 → `failed`」（`electron/src/main/agent/dispatch-reply-status.ts`）。子 agent 把结果只留在工具调用里、没有最后一条回复时，主 agent 收到的是失败而不是完成。
+- **P1 过渡期，子 agent 仍看得到 `submit_task` / `complete_task`**：对派发链调用时直接完成（`submitRun` 的派发入口分支，D13），但工具返回值仍回报 `status: 'submitted'`。`accept_task` / `reject_task` 两个工具也仍存在——生产上已不可达（没有派发链会停在 `submitted`；用户任务的验收走验收卡与 hub `task.accept` / `task.reject`，不经 agent 工具）。两者都由 P2（协作机制按角色注入）处理：机制工具按角色过滤可见面、删除两个验收工具。
+- **泳道相位的 `submitted` 分支对派发链已不可达，但代码还在**：主进程 `deriveLanePhase` 的 `case 'submitted'` 与界面镜像 `STATUS_TO_LANE_PHASE.submitted` 留给 P3（附录 D 的 Ruling P3）。它们仍服务用户任务的验收单，不能当作死代码删除。
+- **迁移运行器不包事务**（既有行为，非本设计引入）：迁移 089 的两条 UPDATE 之间若中断（先 `task_runs` 后 `tasks`），会留下 run 已 `accepted`、任务行仍 `submitted`、版本未登记的中间态；下次启动重跑后终态一致——两段 UPDATE 的 WHERE 都钉住 `submitted`，重放只补剩下的那一半。
+- **绑在旧 run 上的未决问题卡会拦住 followup 新 run 的落定**：落定前的未决请求闸按任务计数、不区分请求绑的是哪个 run（附录 D 的 Ruling T1-R2 / T2-R3）。追问轮里若上一轮 run 上还挂着一张未答复的问题卡，新 run 交回时不落 `completed`，而是转 `waiting_human`——可恢复（答复后经既有续跑链继续）、可见（会话里有等待态）。完成而悬空一张未决卡更糟，故接受。
+
+**已知数据形态（不在本计划范围）**：真实库里既有的 25 条已完成派发行中有 21 条缺 `completed_at` / `accepted_at`——生命周期 v2 之前的历史数据，迁移 081 未回填。迁移 089 只收口停在 `submitted` 的行，不碰它们。
+
 ## 附录 A：决策记录
 
 | # | 决定 | 谁定的 |
@@ -314,3 +327,55 @@ agent 编辑器把这 15 个全摆在「任务」类里让人勾。于是：队�
 - `ToolCatalogEntry` 层字段的命名；`tools:getCatalog` 是在主进程过滤还是在界面过滤（二选一，不得两处都做）。
 - 迁移编号与 SQL 细节；`accepted_at` 对迁移行是否留空。
 - 存量测试逐个文件的处置。
+
+## 附录 D：P1 实施期修订（2026-11-29）
+
+实施 P1（计划 `docs/plans/2026-11-29-dispatch-chain-off-task-board-p1.md`，提交 `496e74d9..45d86a63`）的过程中，预检与各任务评审发现了设计或计划没有覆盖、与设计字面不一致、或任务书写错的地方，由控制方逐条裁定。本附录只收**改变了要做什么**的裁定，每条写清决定了什么、为什么、错了的代价；编号沿用实施台账的编号（预检 P1–P5，任务 T1-R1 … T5-R4）。派单、评审会话、修复轮次之类的过程记录留在台账（`.superpowers/sdd/2026-11-29-dispatch-chain-off-task-board-p1/progress.md`，gitignored），不在此重复。正文保持设计评审时的原貌、未删改，本附录是对它的补充与细化；各裁定里的标识符与文案以 `45d86a63` 的源码为准核过。
+
+### 预检裁定（Ruling P1–P5）
+
+| 编号 | 决定 | 理由 | 错了的代价 |
+|---|---|---|---|
+| P1 | **`completeDispatchChain` 的前置校验顺序**：任务存在 → `origin === 'dispatch'` → 未暂停 → 活动 run 存在 → run 为 `running` → 任务行 `in_progress` → 无未决非验收请求 | 计划的契约表把「任务行 `in_progress`」排在「run 为 `running`」之前；而「run 已 `submitted`」那条拒绝用例同时把任务行置成 `submitted`，会先命中任务行校验、报不出「派发链不应停在待验收（不变量违例）」这句。先校验 run，这句才出得来；任务行与 run 不一致的形态也有明确出口 | 一条前置拒绝用例的文案断言要调 |
+| P2 | **历史兼容锁（§7 锁 12）放 `renderer/src/lib/locate-message.test.ts`**，夹具正文以「【待验收】」开头、`sender='system'`；不放计划写的 `SubAgentEntry.test.tsx` | 做判定的是 `isLaneMilestoneRow`（归 `lib/locate-message.ts`），它按正文前缀判定、不依赖 `context_json` 标记——锁要落在做判定的模块上，删掉前缀必红 | 测试放错文件，可移动 |
+| P3 | **`submitted` 的泳道相位分支 P1 不动**：主进程 `deriveLanePhase` 的 `case 'submitted'` 与界面镜像 `STATUS_TO_LANE_PHASE.submitted` 留给 P3 | P1 之后对派发链不可达——写入路径只剩落定函数、迁移与 fail / cancel / followup 复位，没有一条让派发链落 `submitted`；这两个分支仍服务用户任务的验收单 | 一条不可达分支多留一期 |
+| P4 | **测试命令在计划写法之外加 `hg.sh` 护栏**（HOME / TMPDIR 指向一次性目录） | dev app 正用真实库，多一层隔离；行为等价 | 无 |
+| P5 | **起点基线现跑一遍再派 Task 1；有红停下报告** | 上一特性合并时的数字是昨天的，环境可能变 | 白等几分钟 |
+
+### 任务裁定（Ruling T1-R1 … T5-R4）
+
+| 编号 | 决定 | 理由 | 错了的代价 |
+|---|---|---|---|
+| T1-R1 | **中间态不发插件事件**。`transitionTaskStatus` 增一个可选项 `{ emitPluginEvents: false }`（默认行为不变，既有调用点零改动），`completeDispatchChain` 的中间步（任务行 → `submitted`）用它静默；最终步（→ `completed`）照常发 `taskStatusChanged` / `taskCompleted` | §5.2 只写了 `task:runChanged` 通道「只发最终事件」，漏了插件事件总线——它也是 §3 反目标所说的「观察者」。`transitionTaskStatus` 为每条边无条件发 `taskStatusChanged`，经 HookBus 微任务延后分发：不静默的话，行已是 `completed` 之后订阅方仍收到一条 `submitted` | storage 层多一个可选参数（默认不变） |
+| T1-R2 | **未决请求闸按任务计数**（`countPendingNonAcceptanceByTask(taskId)`），不按 run；并带入 Task 2——`ledgerSettleDispatch` 落定前的同一道预检同口径，命中则 `enterWaitingHuman` | 拒绝文案本就是任务口径；插件 `humanGate.create` 落的 `tool_gate` 行只绑 task、不带 runId、不进等待态，按 run 计数恒为 0，会把带未决请求的链误落定成完成；落定是不可逆终态，闸从严。`submitRun` 的 run 口径是既有先例，不沿用于本函数 | 一条只绑 task 的陈旧未决请求（含绑在旧 run 上的问题卡，见 T2-R3）会挡住落定——进等待态而不是完成，可见、可恢复（§10） |
+| T1-R3 | **run 处于 `waiting_human` 时的拒绝文案**改为 `任务 <taskId> 的 run 正在等待人工答复，不能落定`；只有 run 已 `submitted` 等其余非 `running` 态才报「不变量违例」 | 等人不是违例——正常挂起，答复后回 `running` 再落定；混用会把正常形态报成违例 | 一条文案 |
+| T1-R4（并入 T1-R1） | **任务行两步都走会抛错的 `transitionTaskStatus`**，不用静默跳过非法边的 `projectTaskStatus` | 本函数是严格契约：非法边应回滚整个事务，不应静默跳过后继续往下写 | 无 |
+| T2-R1 | **接受实现者按意图处理任务书笔误**：「已提交链代问被拒」用例实际在 `tests/agent/cycle-summary.test.ts` ④b（任务书写成 `task-tools-v2`） | 任务书文件归属写错，属计划缺口 | 用例加错文件（可移动） |
+| T2-R2 | **首跑暴露的「链交付后停在 `submitted`」旧锁全部归 Task 2 改断言**（不删、不 skip、不放宽），每个任务结束全量必须绿 | 那些用例锁的正是 Task 2 去掉的形态；归属不清会留红给后续任务——Task 3（失败回执）与 Task 5（未决态与文案）都不拥有它们 | 无；若某条确实属于后续任务的文案，断言对着当时的生产文案写即可 |
+| T2-R3 | **接受 T1-R2 的一个后果，不收紧为「只看本 run」**：绑在旧 run 上的未决问题卡会按任务口径拦住 followup 新 run 的落定并转 `waiting_human` | 完成而悬空一张未决卡更糟；答复后经既有续跑链续跑，可恢复、可见 | 见 §10 末条 |
+| T3-R1 | **`RuntimeContext` 加同形信号字段 + `toolCtx` 传播点透传**（任务书之外新增的生产接线），让回合内的 `fail_task` 信号能到 `runtime-entry` 收尾处的回执判定 | 不加则生产链上回调到不了 `fail_task`、修复是死代码；与 `signalAdjudication` 的双处声明同构 | 一处多余的可选字段 |
+| T3-R2 | **失败信号暂不收紧为「仅当被 fail 的任务 === 本链任务时才置位」**，延后到整分支评审与 P2 再裁 | 收紧依赖 `ctx.taskId` 在派发回合里恒为本链任务 id（未核实）；触发条件是子 agent 对**另一个**活动任务用有效 id 调 `fail_task`，罕见 | 一条链被误报失败（可 `dispatch_followup` 续派） |
+| T3-R3 | **回合级行为用例复用 `tests/agent/adjudication-tool.test.ts` 的既有 harness**（同一条信号链的行为级先例），不整份复制夹具 | 只锁判定表（纯函数）证明不了生产链：接线点没有有效回归锁，缺陷行为本身没有行为级用例；修前须在真实路径上先红 | 复制一份夹具，日后两份漂移 |
+| T5-R1 | **`cycle-idle-edge` 的 8 条用例不删**（Task 2 已重建为 `needs_input` 载体），任务书里「构造已提交链的用例删除」一句对它们不适用；只改三条过期的用例头注 | Task 2 评审核实这 8 条仍有鉴别力 | 误删 8 条有鉴别力的用例 |
+| T5-R2 | **按主题分提交**：周期未决判定与收尾路径 / 汇总卡文案 / 会话注意态 IPC 与界面 / 指针清理 | 便于评审与修复定位 | 无 |
+| T5-R3 | **注意态聚合里对派发链保留显式空分支**（dispatch 来源的 `submitted` 行不计入任何标记）并补用例；**不**在 SQL 里整体排除 dispatch | 违例形态（dispatch + `submitted`）在删掉 `dispatchSubmitted` 之后会落到 `submitted=true`，界面显示「待验收」——违反 §5.2；SQL 整体排除 dispatch 会把失败的派发链一并排除，`failed` 徽标跟着消失 | 违例形态在会话列表里不可见（不变量另有锁，且会 warn） |
+| T5-R4 | **接受 T5-R3 的一个副作用**：违例形态在注意态里留下一个全 false 的占位条目（`ensure()` 在分流之前调用）；更干净的形态是「跳过挪到 `ensure` 之前」，列入整分支评审的修复波清单 | 消费面无感（`RoomList` 只按徽标派生消费） | 违例形态多一个空条目（无人消费） |
+
+### 计划勘误与计划缺口（未编号）
+
+| 位置 | 内容 | 错了的代价 |
+|---|---|---|
+| Task 2 评审 | 任务书两处文件归属写错：除 T2-R1 那一处外，`dispatch-task-ledger-terminal-skip.test.ts` 里并没有「旧幂等闸用例」，warn 锁落在 `dispatch-task-ledger.test.ts` | 用例加错文件（可移动） |
+| Task 5 | **`dispatchSubmitted` 的三处镜像要一起删**：主进程类型（`human.ipc.handlers.ts`）、`renderer/src/ipc/types.d.ts`、`electron/src/preload/index.ts`——计划只列了前两处。预加载层是手写返回类型，不对着生产者校验，typecheck 拦不住残留（控制方 grep 发现后补删，`ef7f592f`） | 漏删一处镜像，IPC 契约漂移而类型检查不报 |
+
+### 附录 C 留给实现者的决定：P1 已定的部分
+
+附录 C 余下的开放项（子 agent 派发简报的措辞与位置、派发链查询的 `limit`、角色信息在 `ToolContext` 里的承载形式、`ToolCatalogEntry` 层字段的命名、`tools:getCatalog` 在哪一层过滤、P2 / P3 的存量测试处置）归 P2 / P3。
+
+| 附录 C 的开放项 | P1 的定案 | 落点 |
+|---|---|---|
+| `task_runs.outcome` 是否沿用 `agent_submitted` | 沿用（语义读作「agent 已交回」） | `lifecycle-runs.ts` `completeDispatchChain` |
+| 落定函数内部如何复用 `submitRun` / `completeAcceptance` 的既有步骤 | 不抽公共函数：落定函数自带四步事务体（提交与验收两条既有函数的用户任务行为逐字不变） | 同上 |
+| `complete_task` 别名是否保留 | P1 未动——过渡期子 agent 仍看得到 `submit_task` / `complete_task`；去留随 P2 定 | — |
+| 完成回执尾部的追问提示措辞 | `该子 agent 已交回结果。如需追问或返工，使用 dispatch_followup(<taskId>)；本通知已持久化到会话历史。`（`needs_input` 无尾部；其余失败与停止的尾部不变） | `router-service.ts` `buildChainReceiptBody`（`d944a7fd`） |
+| 迁移编号与 SQL 细节；`accepted_at` 对迁移行是否留空 | 迁移 089；**不留空**——任务行 `completed_at` / `accepted_at` 取 `COALESCE(既有值, COALESCE(submitted_at, 当前时间))`，run 的 `ended_at` 取 `COALESCE(既有值, 当前时间)`；顺序先 `task_runs` 后 `tasks`（run 侧的子查询依赖任务行仍是 `submitted`） | `electron/src/main/storage/migrations/089_dispatch_chain_settle_submitted.ts`（`fb0626d2`） |

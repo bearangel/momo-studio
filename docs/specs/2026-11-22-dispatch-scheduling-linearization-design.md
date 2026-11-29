@@ -138,6 +138,8 @@ standby 期间收到 followup / 答复注入 → 原进程直接续跑（上下�
 
 ### 5.4 验收归属调整
 
+> **[被取代 2026-11-29]** 本节自 `docs/specs/2026-11-29-dispatch-chain-off-task-board-design.md` 起被取代：派发链交回即完成，不再停在 `submitted` 等队长验收，也不再投【待验收】唤醒；`accept_task` / `reject_task` 不再是主 agent 的验收通道（对派发链的返工只走 `dispatch_followup`，两个工具由该设计的 P2 删除）。正文保留为历史记录。
+
 `lifecycle-runs.ts:551` acceptance 创建处按 origin 分流：`origin === 'dispatch'` → 不建用户卡，改投队长【待验收】唤醒（复用 5.3 通道）；配套新增 agent 侧工具 `accept_task` / `reject_task(taskId, reason)`（reject → 既有 rework run 模型）。用户验收卡仅保留给 origin=user 任务。hub 远端验收路径（`human.ipc.handlers.ts:241` 一带）不动。
 
 ### 5.5 Failsafe
@@ -171,6 +173,8 @@ waiting_leader 链超 30min 无队长动作 → 系统向用户投顶层里程�
 ## 7. 账本与看板（决议⑥ 甲+乙）
 
 ### 7.1 甲：看板过滤
+
+> **[被取代 2026-11-29]** 决议⑥ 甲（本节）自 `docs/specs/2026-11-29-dispatch-chain-off-task-board-design.md` 起被其 §5.5 取代：看板不是「默认排除 + 开关显示」，而是任何状态下都不出现派发链——看板查询恒带来源过滤 `origin ∈ {'user','peer_draft'}`、来源筛选只剩「用户任务」「平行草稿」，会话内的链卡改走独立的派发链查询。由该设计的 P3 落地；P3 合入之前看板仍按现状显示派发链。决议⑥ 乙（§7.2，chain 复用）不受影响。
 
 看板默认排除 `origin='dispatch'` 行；增「编排活动」开关（打开后显示，保留现有「编排」徽标与右键只读语义）。task.store load 的 origin 过滤参数反转缺省；IPC `task:list` 支持排除语义（避免 500 行窗口被簿记行占用）。
 
