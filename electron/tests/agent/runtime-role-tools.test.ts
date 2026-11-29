@@ -17,7 +17,7 @@
 //
 // 角色判定前置直接断言 Task 1 接口（hasActiveBoardTask / getSessionDispatchScope），
 // 每条用例先锁前置状态再跑回合。
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -26,15 +26,18 @@ import type { LLMMessage } from '../../src/main/agent/llm-provider';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { insertTask, transitionTaskStatus } from '../../src/main/storage/tasks/repo';
+import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import { startRun, enterWaitingHuman, submitRun } from '../../src/main/task/lifecycle-runs';
 import { hasActiveBoardTask, MECHANISM_TOOL_NAMES } from '../../src/main/agent/runtime-roles';
 import { getSessionDispatchScope } from '../../src/main/agent/dispatch-wait';
+import { TaskTools } from '../../src/main/agent/tools/task-tools';
 import {
   buildRuntimeContext,
   runChatLoop,
+  runTaskChatLoop,
   type RuntimeContext,
 } from '../../src/main/agent/runtime-entry';
-import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
+import type { RuntimeConfig, TaskConfig } from '../../src/main/agent/runtime-config';
 import {
   __setMemoryProviderForTest,
   __resetMemoryProviderForTest,
@@ -407,5 +410,127 @@ describe('协作机制工具每轮可见面（P2 §5.3 / D2）', () => {
     }
     // 对照：非机制工具照常可见
     expect(names).toContain('read_file');
+  });
+
+  // ═══ 对接面回归锁（评审 Important 2）═══
+  // dispatchContext → chainTaskId 的织入（runTaskChatLoop）与 toolCtx.mechanismRoles
+  // 的透传（doExecuteTool）必须经真实 runTaskChatLoop 锁定——本文件其余用例把
+  // buildRuntimeContext 产物直接传 runChatLoop、chainTaskId 是手设的，锁不住这两处
+  // 织入；若有人日后在 runChatLoop 里改成先 {...ctx} 再传工具，现有用例照绿而
+  // Task 3 的服务端闸读不到角色。断言对象 = spyOn 包住真实实现后读取的
+  // doExecuteTool 组装产物（ToolContext），不替换实现。
+  describe('角色透传与派发上下文织入的对接面锁（经真实 runTaskChatLoop）', () => {
+    let exitSpy: MockInstance<typeof process.exit>;
+    let executeSpy: MockInstance<TaskTools['execute']>;
+
+    beforeEach(() => {
+      // runTaskChatLoop 错误路径会走 process.exit（正常回合不触——防御性同 adjudication 形态）
+      exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
+      // spyOn 默认保留真实实现——只记录调用参数，机制工具照常真实执行
+      executeSpy = vi.spyOn(TaskTools.prototype, 'execute');
+    });
+
+    afterEach(() => {
+      exitSpy.mockRestore();
+      executeSpy.mockRestore();
+    });
+
+    it('带 dispatchContext 的回合：机制工具实际收到的 ctx.mechanismRoles = 子 agent', async () => {
+      // 前置：会话无在跑看板任务（sub_agent 角色只来自派发上下文，不掺执行者）
+      expect(hasActiveBoardTask({ sessionId: soloSess, agentInstanceId: 'inst-solo' })).toBe(false);
+
+      let llmRound = 0;
+      vi.mocked(createLLMProvider).mockReturnValue({
+        chat: vi.fn(),
+        chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+          llmRound += 1;
+          if (llmRound === 1) {
+            yield {
+              type: 'tool_use',
+              toolCall: {
+                id: 'call-adjud-wire',
+                name: 'request_adjudication',
+                arguments: { title: '接口选型裁决', prompt: '方案 A 快但有债，方案 B 稳但慢' },
+              },
+            };
+            yield { type: 'done', finishReason: 'tool_use' };
+          } else {
+            yield { type: 'text', content: '已呈报队长' };
+            yield { type: 'done', finishReason: 'stop' };
+          }
+        }),
+      });
+
+      const config = makeConfig();
+      await runTaskChatLoop(
+        {
+          type: 'task-config',
+          taskId: 'T-chain-wire-1',
+          executionSessionId: soloSess,
+          body: '子任务正文',
+          streamSessionId: 'sub-wire-1',
+          dispatchContext: { fromAssignmentId: 'inst-solo', task_id: 'T-chain-wire-1' },
+        },
+        config,
+        await makeContext(config),
+      );
+
+      const call = executeSpy.mock.calls.find((c) => c[0] === 'request_adjudication');
+      expect(call, '机制工具应经真实链路被调用').toBeDefined();
+      // doExecuteTool 组装的 toolCtx——Task 3 服务端闸消费的那个对象
+      expect([...(call![2].mechanismRoles ?? [])]).toEqual(['sub_agent']);
+    });
+
+    it('看板任务开场形态的回合（taskId=null + hostTaskId）：机制工具实际收到的 ctx.mechanismRoles = 执行者', async () => {
+      // 夹具按执行者级新语义：任务指派给本 runtime 的实例（身份 = config.agentAssignmentId）
+      const taskId = seedRunningBoardTask(soloSess);
+      expect(hasActiveBoardTask({ sessionId: soloSess, agentInstanceId: 'inst-solo' })).toBe(true);
+
+      let llmRound = 0;
+      vi.mocked(createLLMProvider).mockReturnValue({
+        chat: vi.fn(),
+        chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+          llmRound += 1;
+          if (llmRound === 1) {
+            yield {
+              type: 'tool_use',
+              toolCall: {
+                id: 'call-submit-wire',
+                name: 'submit_task',
+                arguments: { taskId, summary: '交付物已就绪' },
+              },
+            };
+            yield { type: 'done', finishReason: 'tool_use' };
+          } else {
+            yield { type: 'text', content: '已交付' };
+            yield { type: 'done', finishReason: 'stop' };
+          }
+        }),
+      });
+
+      const config = makeConfig();
+      await runTaskChatLoop(
+        {
+          // TaskConfig 形态照生产 kickoff（router-service.ts:805-821）：taskId=null
+          //（非 null 会触发 agent-runner 的 task-driven 生命周期语义），来源任务
+          // 经 hostTaskId 织入
+          type: 'task-config',
+          taskId: null,
+          hostTaskId: taskId,
+          executionSessionId: soloSess,
+          body: '开工',
+          streamSessionId: 'kick-wire-1',
+        },
+        config,
+        await makeContext(config),
+      );
+
+      const call = executeSpy.mock.calls.find((c) => c[0] === 'submit_task');
+      expect(call, '机制工具应经真实链路被调用').toBeDefined();
+      expect([...(call![2].mechanismRoles ?? [])]).toEqual(['executor']);
+      // 工具真实执行过：执行者身份真实（指派人对上才拿得到 executor 角色），
+      // 提交经真实 lifecycle 落账（run → submitted）
+      expect(getActiveRun(taskId)!.status).toBe('submitted');
+    });
   });
 });
