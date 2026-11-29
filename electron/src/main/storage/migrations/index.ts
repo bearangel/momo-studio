@@ -61,6 +61,7 @@ import { migration085 } from './085_momo_git_tools_removal';
 import * as migration086 from './086_task_runs_outcome';
 import { migration087 } from './087_momo_acceptance_tools';
 import { migration088 } from './088_model_providers_max_concurrency';
+import { migration089 } from './089_dispatch_chain_settle_submitted';
 import * as migration082 from './082_task_lifecycle_backfill';
 import { migration083 } from './083_momo_lifecycle_v2_tools';
 
@@ -1300,6 +1301,14 @@ ALTER TABLE agent_definitions ADD COLUMN thinking_json TEXT;
     // SQL 住在独立模块 088_model_providers_max_concurrency.ts（约定同 032-087）。
     version: migration088.version,
     sql: migration088.sql,
+  },
+  {
+    // 存量派发链收口（派发链摘出任务看板 P1 设计稿 §6）：origin='dispatch' 且
+    // status='submitted' 的遗留任务行一次性收口为 completed，其 run → accepted。
+    // 写路径红线的唯一例外（一次性数据迁移，先例 082）。SQL 住在独立模块
+    // 089_dispatch_chain_settle_submitted.ts（约定同 032-088）。
+    version: migration089.version,
+    sql: migration089.sql,
   },
 ];
 
