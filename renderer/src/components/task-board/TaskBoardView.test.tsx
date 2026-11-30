@@ -72,6 +72,19 @@ const mockApi = {
   },
 };
 
+/** 两查分流（P3：task.store.load = 看板查询 + 派发链查询）：派发链查询（origin 含 'dispatch'）默认回 []，
+ *  看板查询回夹具——否则两查都回同一夹具，store 里会出现重复行 */
+function listByOrigin(board: TaskRow[]) {
+  return async (opts?: { origin?: string[] }): Promise<TaskRow[]> =>
+    opts?.origin?.includes('dispatch') ? [] : board;
+}
+/** 只看「看板查询」的调用（滤掉派发链查询） */
+function boardCalls(): Array<Record<string, unknown>> {
+  return mockApi.task.list.mock.calls
+    .map((c) => c[0] as Record<string, unknown>)
+    .filter((o) => !((o.origin as string[] | undefined) ?? []).includes('dispatch'));
+}
+
 function mkTask(partial: Partial<TaskRow> & Pick<TaskRow, 'id' | 'title' | 'status' | 'priority'>): TaskRow {
   return {
     workspaceId: 'ws-1',
@@ -144,7 +157,7 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
 
   it('未选中任务时渲染工具栏 + 七列画板，任务卡进对应列', () => {
     const fixture = [mkTask({ id: 't1', title: '任务1', status: 'pending', priority: 5 })];
-    mockApi.task.list.mockResolvedValue(fixture);
+    mockApi.task.list.mockImplementation(listByOrigin(fixture));
     useTaskStore.setState({ tasks: fixture });
     render(<TaskBoardView workspaceId="ws-1" />);
     expect(screen.getByText('任务看板')).toBeInTheDocument();
@@ -169,7 +182,7 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
       mkTask({ id: 't1', title: '_alpha 任务', status: 'pending', priority: 5 }),
       mkTask({ id: 't2', title: 'beta 任务', status: 'draft', priority: 5 }),
     ];
-    mockApi.task.list.mockResolvedValue(fixture);
+    mockApi.task.list.mockImplementation(listByOrigin(fixture));
     useTaskStore.setState({ tasks: fixture });
     render(<TaskBoardView workspaceId="ws-1" />);
     fireEvent.change(screen.getByRole('textbox', { name: '搜索任务' }), {
@@ -211,7 +224,7 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
       { id: 'G-2', workspaceId: 'ws-1', name: '泳道组二', color: null, position: 2048, archivedAt: null, createdAt: 2, updatedAt: 2 },
     ];
     mockApi.taskGroup.list.mockResolvedValue(groupRows);
-    mockApi.task.list.mockResolvedValue(fixture);
+    mockApi.task.list.mockImplementation(listByOrigin(fixture));
     // 预置当前 ws：防 group.store load 的切换分支在首次 paint 前清空 fixture
     useTaskStore.setState({ tasks: fixture, currentWorkspaceId: 'ws-1' });
     useGroupStore.setState({ groups: groupRows, currentWorkspaceId: 'ws-1', selectedGroupId: 'G-1' });
@@ -232,7 +245,7 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
       { id: 'G-1', workspaceId: 'ws-1', name: '泳道组一', color: null, position: 1024, archivedAt: null, createdAt: 1, updatedAt: 1 },
     ];
     mockApi.taskGroup.list.mockResolvedValue(groupRows);
-    mockApi.task.list.mockResolvedValue(fixture);
+    mockApi.task.list.mockImplementation(listByOrigin(fixture));
     useTaskStore.setState({ tasks: fixture, currentWorkspaceId: 'ws-1' });
     // G-gone 不在活跃组集合（如已被归档）：过滤悬空不吞任务
     useGroupStore.setState({ groups: groupRows, currentWorkspaceId: 'ws-1', selectedGroupId: 'G-gone' });
@@ -250,7 +263,7 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
       { id: 'G-1', workspaceId: 'ws-1', name: '泳道组', color: null, position: 1024, archivedAt: null, createdAt: 1, updatedAt: 1 },
     ]);
     // 5s 轮询/首载返回同一 fixture——防 load 用空列表覆盖本地态
-    mockApi.task.list.mockResolvedValue(fixture);
+    mockApi.task.list.mockImplementation(listByOrigin(fixture));
     useTaskStore.setState({ tasks: fixture });
     render(<TaskBoardView workspaceId="ws-1" />);
     // 有组默认 lanes
@@ -273,7 +286,7 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
       mkTask({ id: 't1', title: '起点任务', status: 'pending', priority: 5 }),
       mkTask({ id: 't2', title: '后继任务', status: 'draft', priority: 5, blockedBy: ['t1'] }),
     ];
-    mockApi.task.list.mockResolvedValue(fixture);
+    mockApi.task.list.mockImplementation(listByOrigin(fixture));
     useTaskStore.setState({ tasks: fixture });
     render(<TaskBoardView workspaceId="ws-1" />);
     const dagToggle = screen.getByRole('button', { name: /^依赖图$/ });
@@ -296,7 +309,7 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
   it('dag 持久化偏好 → 重开即进 dag 视图（LANE_MODE_STORAGE_KEY 沿用）', async () => {
     window.localStorage.setItem('kanban-lane-mode', 'dag');
     const fixture = [mkTask({ id: 't1', title: '孤点任务', status: 'pending', priority: 5 })];
-    mockApi.task.list.mockResolvedValue(fixture);
+    mockApi.task.list.mockImplementation(listByOrigin(fixture));
     useTaskStore.setState({ tasks: fixture });
     render(<TaskBoardView workspaceId="ws-1" />);
     expect(await screen.findByTestId('dag-board')).toBeInTheDocument();
@@ -309,7 +322,7 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
       { id: 'G-1', workspaceId: 'ws-1', name: '泳道组', color: null, position: 1024, archivedAt: null, createdAt: 1, updatedAt: 1 },
     ]);
     const fixture = [mkTask({ id: 't1', title: '组内任务', status: 'pending', priority: 5, groupId: 'G-1' })];
-    mockApi.task.list.mockResolvedValue(fixture);
+    mockApi.task.list.mockImplementation(listByOrigin(fixture));
     useTaskStore.setState({ tasks: fixture, currentWorkspaceId: 'ws-1' });
     render(<TaskBoardView workspaceId="ws-1" />);
     expect(await screen.findByTestId('dag-board')).toBeInTheDocument();
@@ -320,29 +333,29 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
   });
 
   it('settings.getGlobal 缺 maxConcurrentTasks 字段 → 状态栏显示 fallback 3', async () => {
-    mockApi.task.list.mockResolvedValue([
+    mockApi.task.list.mockImplementation(listByOrigin([
       mkTask({ id: 'i1', title: '执行中', status: 'in_progress', priority: 5 }),
       mkTask({ id: 'a1', title: '已分配', status: 'assigned', priority: 5 }),
-    ]);
+    ]));
     render(<TaskBoardView workspaceId="ws-1" />);
     expect(await screen.findByText(/并发: 1\/3/)).toBeInTheDocument();
   });
 
   it('settings.getGlobal 返回 maxConcurrentTasks=5 → 状态栏显示 5（U2 接全局生效）', async () => {
     getGlobalMock.mockResolvedValue({ maxConcurrentTasks: 5, maxToolCalls: 10, auditQuotaMb: 100 });
-    mockApi.task.list.mockResolvedValue([
+    mockApi.task.list.mockImplementation(listByOrigin([
       mkTask({ id: 'i1', title: '执行中', status: 'in_progress', priority: 5 }),
       mkTask({ id: 'i2', title: '执行中', status: 'in_progress', priority: 5 }),
-    ]);
+    ]));
     render(<TaskBoardView workspaceId="ws-1" />);
     expect(await screen.findByText(/并发: 2\/5/)).toBeInTheDocument();
   });
 
   it('settings.getGlobal 抛错 → 状态栏仍显示 fallback 3，UI 不崩溃', async () => {
     getGlobalMock.mockRejectedValue(new Error('IPC 异常'));
-    mockApi.task.list.mockResolvedValue([
+    mockApi.task.list.mockImplementation(listByOrigin([
       mkTask({ id: 'i1', title: '执行中', status: 'in_progress', priority: 5 }),
-    ]);
+    ]));
     render(<TaskBoardView workspaceId="ws-1" />);
     expect(await screen.findByText(/并发: 1\/3/)).toBeInTheDocument();
   });
@@ -355,7 +368,7 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
       mkTask({ id: 'i1', title: '执行中任务', status: 'in_progress', priority: 5 }),
       mkTask({ id: 'a1', title: '排队任务', status: 'assigned', priority: 5 }),
     ];
-    mockApi.task.list.mockResolvedValue(fixture);
+    mockApi.task.list.mockImplementation(listByOrigin(fixture));
     useTaskStore.setState({ tasks: fixture });
     render(<TaskBoardView workspaceId="ws-1" />);
     expect(await screen.findByText(/并发.*1.*\/.*3.*排队.*1/)).toBeInTheDocument();
@@ -370,7 +383,7 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
       mkTask({ id: 'a1', title: '用户排队', status: 'assigned', priority: 5 }),
       mkTask({ id: 'd2', title: '编排排队', status: 'assigned', priority: 5, origin: 'dispatch' }),
     ];
-    mockApi.task.list.mockResolvedValue(fixture);
+    mockApi.task.list.mockImplementation(listByOrigin(fixture));
     useTaskStore.setState({ tasks: fixture });
     render(<TaskBoardView workspaceId="ws-1" />);
     // active=1 / queued=1——dispatch 两行（in_progress + assigned）被排除
@@ -384,7 +397,7 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
   it('关闭按钮关闭详情面板 → 真实 store 的 selectedTaskId 置空', async () => {
     const task = mkTask({ id: 't1', title: '可点击任务', status: 'pending', priority: 5 });
     mockApi.task.get.mockResolvedValue(task);
-    mockApi.task.list.mockResolvedValue([task]);
+    mockApi.task.list.mockImplementation(listByOrigin([task]));
     useTaskStore.setState({ tasks: [task], selectedTaskId: 't1' });
     render(<TaskBoardView workspaceId="ws-1" />);
     expect(await screen.findByText('#t1')).toBeInTheDocument();
@@ -438,8 +451,8 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
     );
     // task.list 两态：archived:'only' → 归档任务；活跃拉取（5s 轮询/mount）→ 活跃任务
     mockApi.task.list.mockImplementation(
-      async (opts?: { archived?: string }) =>
-        opts?.archived === 'only' ? archivedTasks : [activeTask],
+      async (opts?: { archived?: string; origin?: string[] }) =>
+        opts?.origin?.includes('dispatch') ? [] : opts?.archived === 'only' ? archivedTasks : [activeTask],
     );
     useTaskStore.setState({ tasks: [activeTask], currentWorkspaceId: 'ws-1' });
     useGroupStore.setState({ currentWorkspaceId: 'ws-1', selectedArchivedGroupId: 'g-z1' });
@@ -500,7 +513,7 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
 
   it('归档任务拉取失败 → 静默空态提示（不炸、不回退活跃画板）', async () => {
     setupArchivedView();
-    mockApi.task.list.mockImplementation(async (opts?: { archived?: string }) => {
+    mockApi.task.list.mockImplementation(async (opts?: { archived?: string; origin?: string[] }) => {
       if (opts?.archived === 'only') throw new Error('IPC 异常');
       return [];
     });
@@ -551,18 +564,25 @@ describe('TaskBoardView 来源多选过滤（查询级）', () => {
     getGlobalMock.mockReset().mockResolvedValue({ maxToolCalls: 10, auditQuotaMb: 100 });
   });
 
-  it('默认全选 → task.list 不带 origin 键（参数形状与现状零漂移）', async () => {
+  it('默认全选 → 看板查询带非派发全集 origin、派发链查询单列（两查合并）', async () => {
     render(<TaskBoardView workspaceId="ws-1" />);
     await waitFor(() => {
       expect(mockApi.task.list).toHaveBeenCalledWith({
         workspaceId: 'ws-1',
         orderBy: 'created_at_desc',
         limit: 500,
+        origin: ['user', 'peer_draft'],
       });
     });
-    // 所有调用都不带 origin（含 5s 轮询窗口内的多次）
-    for (const call of mockApi.task.list.mock.calls) {
-      expect(call[0]).not.toHaveProperty('origin');
+    expect(mockApi.task.list).toHaveBeenCalledWith({
+      workspaceId: 'ws-1',
+      orderBy: 'created_at_desc',
+      limit: 500,
+      origin: ['dispatch'],
+    });
+    // 看板查询在任何时候都不带 dispatch（含 5s 轮询窗口内的多次）
+    for (const call of boardCalls()) {
+      expect(call.origin).toEqual(['user', 'peer_draft']);
     }
   });
 
@@ -572,7 +592,7 @@ describe('TaskBoardView 来源多选过滤（查询级）', () => {
     fireEvent.click(screen.getByRole('button', { name: /按任务来源筛选/ }));
     fireEvent.click(screen.getByRole('option', { name: /编排任务/ }));
     await waitFor(() => {
-      expect(mockApi.task.list).toHaveBeenLastCalledWith({
+      expect(boardCalls().at(-1)).toEqual({
         workspaceId: 'ws-1',
         orderBy: 'created_at_desc',
         limit: 500,
@@ -599,28 +619,28 @@ describe('TaskBoardView 来源多选过滤（查询级）', () => {
     expect(screen.getByRole('button', { name: /当前：用户任务/ })).toBeInTheDocument();
   });
 
-  it('非法存储回退全选：垃圾 JSON / 空数组 → 不带 origin（空看板永不因脏存储出现）', async () => {
+  it('非法存储回退全选：垃圾 JSON / 空数组 → 看板查询带非派发全集（空看板永不因脏存储出现）', async () => {
     window.localStorage.setItem('kanban-origin-filter', '{oops');
     render(<TaskBoardView workspaceId="ws-1" />);
     await waitFor(() => expect(mockApi.task.list).toHaveBeenCalled());
-    expect(mockApi.task.list.mock.calls[0]![0]).not.toHaveProperty('origin');
+    expect(boardCalls()[0]).toMatchObject({ origin: ['user', 'peer_draft'] });
   });
 
   // ── originFilter 防抖（2026-11-13 代码审查跟进）：连续勾选不打爆 IPC ──────────
   it('勾选变更 250ms 内不重拉；窗口过后带新 origin 重拉一次（localStorage 即时持久化）', async () => {
     render(<TaskBoardView workspaceId="ws-1" />);
     await waitFor(() => expect(mockApi.task.list).toHaveBeenCalled());
-    const baseline = mockApi.task.list.mock.calls.length;
+    const baseline = boardCalls().length;
     fireEvent.click(screen.getByRole('button', { name: /按任务来源筛选/ }));
     fireEvent.click(screen.getByRole('option', { name: /编排任务/ }));
-    // 勾选即时：偏好已持久化（不防抖），但防抖窗口内无新 IPC
-    expect(mockApi.task.list.mock.calls.length).toBe(baseline);
+    // 勾选即时：偏好已持久化（不防抖），但防抖窗口内无新 IPC（计数只看看板查询——每次 load 两查）
+    expect(boardCalls().length).toBe(baseline);
     expect(window.localStorage.getItem('kanban-origin-filter')).toBe(
       JSON.stringify(['user', 'peer_draft']),
     );
     await waitFor(
       () =>
-        expect(mockApi.task.list).toHaveBeenLastCalledWith({
+        expect(boardCalls().at(-1)).toEqual({
           workspaceId: 'ws-1',
           orderBy: 'created_at_desc',
           limit: 500,
@@ -633,23 +653,23 @@ describe('TaskBoardView 来源多选过滤（查询级）', () => {
   it('250ms 内连续两次勾选 → 只重拉一次且带末态 origin（中间态不打 IPC）', async () => {
     render(<TaskBoardView workspaceId="ws-1" />);
     await waitFor(() => expect(mockApi.task.list).toHaveBeenCalled());
-    const baseline = mockApi.task.list.mock.calls.length;
+    const baseline = boardCalls().length;
     fireEvent.click(screen.getByRole('button', { name: /按任务来源筛选/ }));
     fireEvent.click(screen.getByRole('option', { name: /编排任务/ })); // → [user, peer_draft]
     fireEvent.click(screen.getByRole('option', { name: /平行草稿/ })); // → [user]
     await waitFor(
-      () => expect(mockApi.task.list.mock.calls.length).toBe(baseline + 1),
+      () => expect(boardCalls().length).toBe(baseline + 1),
       { timeout: 2000 },
     );
-    expect(mockApi.task.list).toHaveBeenLastCalledWith({
+    expect(boardCalls().at(-1)).toEqual({
       workspaceId: 'ws-1',
       orderBy: 'created_at_desc',
       limit: 500,
       origin: ['user'],
     });
     // 中间态 ['user','peer_draft'] 从未发起过 IPC
-    for (const call of mockApi.task.list.mock.calls.slice(baseline)) {
-      expect(call[0]).not.toMatchObject({ origin: ['user', 'peer_draft'] });
+    for (const call of boardCalls().slice(baseline)) {
+      expect(call).not.toMatchObject({ origin: ['user', 'peer_draft'] });
     }
   });
 
@@ -658,7 +678,7 @@ describe('TaskBoardView 来源多选过滤（查询级）', () => {
   it('过滤变更 250ms 内切 workspace → 仅一次按新 ws+新过滤的即时拉取（无双拉）', async () => {
     const view = render(<TaskBoardView workspaceId="ws-1" />);
     await waitFor(() => expect(mockApi.task.list).toHaveBeenCalled());
-    const baseline = mockApi.task.list.mock.calls.length;
+    const baseline = boardCalls().length;
 
     fireEvent.click(screen.getByRole('button', { name: /按任务来源筛选/ }));
     fireEvent.click(screen.getByRole('option', { name: /编排任务/ })); // → [user, peer_draft]
@@ -667,7 +687,7 @@ describe('TaskBoardView 来源多选过滤（查询级）', () => {
 
     await waitFor(
       () =>
-        expect(mockApi.task.list).toHaveBeenLastCalledWith({
+        expect(boardCalls().at(-1)).toEqual({
           workspaceId: 'ws-2',
           orderBy: 'created_at_desc',
           limit: 500,
@@ -677,6 +697,6 @@ describe('TaskBoardView 来源多选过滤（查询级）', () => {
     );
     // 等 600ms（防抖窗口 250ms 的两倍以上）确认无第二次补拉
     await new Promise((r) => setTimeout(r, 600));
-    expect(mockApi.task.list.mock.calls.length).toBe(baseline + 1);
+    expect(boardCalls().length).toBe(baseline + 1);
   });
 });

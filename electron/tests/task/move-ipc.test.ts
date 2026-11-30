@@ -170,6 +170,30 @@ describe('task:list archived 三态透传', () => {
   });
 });
 
+describe('task:list origin 来源过滤（派发链摘出任务看板 P3——看板查询与派发链查询各带一个 origin 数组）', () => {
+  it('真库种 user / dispatch / peer_draft 各一行：按 origin 数组过滤；不带 origin 全回；空数组不过滤', async () => {
+    const user = seed('draft', { origin: 'user' });
+    const chain = seed('assigned', { origin: 'dispatch' });
+    const peer = seed('pending', { origin: 'peer_draft' });
+    const listHandler = handlers.get('task:list')!;
+    const ids = async (opts: Record<string, unknown>): Promise<string[]> =>
+      ((await listHandler(null, opts)) as TaskRow[]).map((r) => r.id).sort();
+
+    // 看板查询的形状（renderer task.store.load）：非派发全集——派发链不回
+    expect(
+      await ids({ workspaceId: WS, orderBy: 'created_at_desc', limit: 500, origin: ['user', 'peer_draft'] }),
+    ).toEqual([peer.id, user.id].sort());
+    // 派发链查询：只回派发链
+    expect(await ids({ workspaceId: WS, orderBy: 'created_at_desc', limit: 500, origin: ['dispatch'] })).toEqual([
+      chain.id,
+    ]);
+    // 不带 origin 全回——renderer 的看板查询不能漏带（漏带 = 把派发链查回来）
+    expect(await ids({ workspaceId: WS })).toEqual([chain.id, peer.id, user.id].sort());
+    // 空数组 = 不过滤（仓储语义；renderer 的 resolveBoardOrigin 对空入参回落全集，不依赖这里）
+    expect(await ids({ workspaceId: WS, origin: [] })).toEqual([chain.id, peer.id, user.id].sort());
+  });
+});
+
 describe('task:update 受保护字段剥离（看板重构 Task 8 契约洞加固）', () => {
   // Task 7 review：通用 update 通道可绕过 task:move / task:archive 的不变式
   // （pinnedAt 顶置、archivedAt 归档域、groupId 落组）——patch 携带三字段

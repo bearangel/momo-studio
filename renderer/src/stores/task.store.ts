@@ -5,6 +5,9 @@
 //   - load：全生命周期拉取（v2.3 P0 修复，spec §8.1）——不按状态过滤，
 //     orderBy created_at_desc + limit 500 截断终态历史（保留最新 500 条：
 //     ASC + limit 会保留最旧 500 条、隐藏第 501 条之后的新任务）；
+//     两查合并（派发链摘出任务看板 P3）：看板查询〔非派发来源〕+ 派发链查询单列，
+//     合并进同一个 tasks——看板组件经 selectBoardTasks 只读非派发任务，
+//     会话界面（链卡 / 回复组 / 泳道）照常读到派发链；
 //     看板 'all' 筛选（TaskSidebarPanel ACTIVE_STATUSES）与 # 菜单
 //     （MentionInput 本地 MENU_STATUSES）各自过滤，职责分层
 //   - create / update / transition：包装 ipc.task.*，成功后同步更新本地 tasks
@@ -17,7 +20,7 @@ import { create } from 'zustand';
 import { ipc } from '../ipc/client';
 import type { BoardColumnKey } from '../ipc/board-columns';
 import type { TaskCreateBatchResult, TaskCreateInput, TaskOrigin, TaskRow, TaskStatus } from '../ipc/types';
-import { TASK_ORIGINS } from '../lib/board';
+import { boardOrigins } from '../lib/board';
 
 /**
  * 乐观状态映射（看板重构 Task 10）：目标列 → 列代表状态。
@@ -34,7 +37,33 @@ const OPTIMISTIC_STATUS: Partial<Record<BoardColumnKey, TaskStatus>> = {
 /** ensureTaskById 在途去重（同 taskId 补行进行中不重复发；模块级——不进响应式 state） */
 const ensureInFlight = new Set<string>();
 
-interface TaskState {
+/**
+ * 看板查询的来源（派发链摘出任务看板 P3）：入参先剔 'dispatch'、去重；与 boardOrigins() 集合
+ * 相等（含为空）→ 取 boardOrigins()；否则保留调用方给的顺序。看板查询的 origin 键**恒带**——
+ * 不带键 = 不过滤 = 把派发链查回来。
+ */
+function resolveBoardOrigin(origin?: readonly TaskOrigin[]): TaskOrigin[] {
+  const all = boardOrigins();
+  const given: TaskOrigin[] = origin === undefined ? [] : [...new Set(origin.filter((o) => o !== 'dispatch'))];
+  const isFullSet = given.length === 0 || (given.length === all.length && all.every((o) => given.includes(o)));
+  return isFullSet ? all : given;
+}
+
+/**
+ * 看板读的派生选择器（派发链摘出任务看板 P3 §5.5）：store 的 tasks 是两查合并的全集（会话
+ * 界面要读派发链），看板组件一律经本选择器取「非派发任务」。按 tasks 的**引用**做模块级缓存——
+ * zustand 的 create 不传 equalityFn，不缓存则每次 store 变更（loading / selectedTaskId / dragging）
+ * 所有看板组件都重渲。同一引用必然同一内容，缓存不会串状态。
+ */
+let boardCache: { source: TaskRow[]; result: TaskRow[] } = { source: [], result: [] };
+export function selectBoardTasks(state: TaskState): TaskRow[] {
+  if (state.tasks !== boardCache.source) {
+    boardCache = { source: state.tasks, result: state.tasks.filter((t) => t.origin !== 'dispatch') };
+  }
+  return boardCache.result;
+}
+
+export interface TaskState {
   tasks: TaskRow[];
   loading: boolean;
   error: string | null;
@@ -53,8 +82,10 @@ interface TaskState {
    * 全生命周期拉取（v2.3 P0 修复，spec §8.1）——不按状态过滤，
    * orderBy created_at_desc + limit 500 截断终态历史（保留最新 500 条：
    * ASC + limit 会保留最旧 500 条、隐藏第 501 条之后的新任务）。
-   * origin（2026-11-12 看板治理）：来源多选的查询级过滤——全选/缺省不传参
-   * （兼容现状参数形状），部分选择才收窄 500 行窗口的分配。
+   * 两查合并（派发链摘出任务看板 P3 §5.5）：① 看板查询——来源恒为非派发全集（或用户筛选
+   * 的子集）；② 派发链查询——origin = ['dispatch'] 单列。两个窗口各 500、互不挤占（今天派发行
+   * 已多于用户行，共用窗口会把用户较早的任务挤出看板）。合并后进同一个 tasks 数组（会话
+   * 消费方零改动），按 createdAt 降序、同刻按 id 降序。
    */
   load: (workspaceId: string, opts?: { origin?: TaskOrigin[] }) => Promise<void>;
   create: (input: Parameters<typeof ipc.task.create>[0]) => Promise<TaskRow>;
@@ -128,12 +159,19 @@ export const useTaskStore = create<TaskState>((set, get) => ({
     try {
       // v2.3：全生命周期拉取（spec §8.1）——单用户桌面端任务量级下
       // 全量 + 本地过滤足够；终态历史靠 limit 500 截断（保留最新 500 条）。
-      // 来源过滤：全选/缺省不带 origin 键（参数形状与既有调用方零漂移）
-      const origin =
-        opts?.origin !== undefined && opts.origin.length < TASK_ORIGINS.length
-          ? { origin: opts.origin }
-          : {};
-      const tasks = await ipc.task.list({ workspaceId, orderBy: 'created_at_desc', limit: 500, ...origin });
+      // 两查并行（派发链摘出任务看板 P3）：看板查询恒带非派发来源，派发链查询单列
+      const [boardRows, dispatchRows] = await Promise.all([
+        ipc.task.list({
+          workspaceId,
+          orderBy: 'created_at_desc',
+          limit: 500,
+          origin: resolveBoardOrigin(opts?.origin),
+        }),
+        ipc.task.list({ workspaceId, orderBy: 'created_at_desc', limit: 500, origin: ['dispatch'] }),
+      ]);
+      const tasks = [...boardRows, ...dispatchRows].sort(
+        (a, b) => b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
+      );
       set({ tasks, loading: false });
     } catch (err) {
       set({ loading: false, error: (err as Error).message });

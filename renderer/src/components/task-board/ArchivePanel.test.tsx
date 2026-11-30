@@ -206,9 +206,10 @@ describe('ArchivePanel', () => {
     // task.list 按参数分派：archived:'only' → 面板归档行；无 archived → task.store.load 全量
     let archivedRows: TaskRow[] = [T_IN_G1_A, T_IN_G1_B, T_NO_GROUP];
     let activeRows: TaskRow[] = [];
+    // 派发链查询单列（task.store.load 两查）——回 []，否则恢复后的看板任务会在 store 里重复
     mockApi.task.list.mockReset().mockImplementation(
-      async (opts?: { archived?: 'exclude' | 'only' | 'all' }) =>
-        opts?.archived === 'only' ? archivedRows : activeRows,
+      async (opts?: { archived?: 'exclude' | 'only' | 'all'; origin?: string[] }) =>
+        opts?.origin?.includes('dispatch') ? [] : opts?.archived === 'only' ? archivedRows : activeRows,
     );
     // 服务端语义仿真：unarchive 落库后，两类 list 查询自然返回恢复后的数据
     mockApi.taskGroup.unarchive.mockReset().mockImplementation(async (gid: string) => {
@@ -233,9 +234,10 @@ describe('ArchivePanel', () => {
       expect(screen.queryByText(/归档任务乙/)).not.toBeInTheDocument();
     });
     expect(screen.getByText(/归档任务丙/)).toBeInTheDocument();
-    // 看板任务即时刷新（task.store.load 走无 archived 参数的分派）
+    // 看板任务即时刷新（task.store.load 走无 archived 参数的分派）。合并序由 load 定
+    // （createdAt 降序、同刻按 id 降序）——本用例锁的是恢复后的任务集合，不比顺序
     await waitFor(() => {
-      expect(useTaskStore.getState().tasks.map((t) => t.id)).toEqual(['T-0001aa', 'T-0002bb']);
+      expect(useTaskStore.getState().tasks.map((t) => t.id).sort()).toEqual(['T-0001aa', 'T-0002bb']);
     });
   });
 

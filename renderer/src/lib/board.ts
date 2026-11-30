@@ -20,6 +20,15 @@ export function isTerminalStatus(status: TaskStatus): boolean {
  */
 export const TASK_ORIGINS: readonly TaskOrigin[] = ['user', 'dispatch', 'peer_draft'];
 
+/**
+ * 看板查询的来源 = TASK_ORIGINS 去掉 'dispatch'（派发链摘出任务看板 P3：派发链不出现在看板，
+ * 但仍进 store 供会话界面消费——task.store.load 两查合并）。task.store 的看板查询与四处不经 store
+ * 的归档查询都读它；不各写一份名单。
+ */
+export function boardOrigins(): TaskOrigin[] {
+  return TASK_ORIGINS.filter((o) => o !== 'dispatch');
+}
+
 /** 来源下拉展示名（全名——按钮摘要「来源：用户任务 + 平行草稿」同词表） */
 export const TASK_ORIGIN_LABELS: Record<TaskOrigin, string> = {
   user: '用户任务',
