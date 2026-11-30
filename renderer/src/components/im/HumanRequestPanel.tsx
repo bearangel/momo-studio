@@ -177,6 +177,18 @@ function parseOptions(row: HumanRequestRow): QuestionOption[] | null {
   return out.length > 0 ? out : null;
 }
 
+/**
+ * 多选标记（2026-11-30 问题卡单选/多选）：payloadJson.question.multiSelect === true。
+ * 存量卡没有这个键 = 单选；畸形载荷一律按单选（永不抛）。
+ */
+function isMultiSelectQuestion(row: HumanRequestRow): boolean {
+  const parsed = parseJson(row.payloadJson);
+  if (typeof parsed !== 'object' || parsed === null) return false;
+  const question = (parsed as { question?: unknown }).question;
+  if (typeof question !== 'object' || question === null) return false;
+  return (question as { multiSelect?: unknown }).multiSelect === true;
+}
+
 function parseSteps(row: HumanRequestRow): Array<{ id: string; label: string }> | null {
   const parsed = parseJson(row.payloadJson);
   if (typeof parsed !== 'object' || parsed === null) return null;
@@ -536,17 +548,30 @@ function QuestionBody({ row, onError }: {
   onError: (msg: string) => void;
 }) {
   const answer = useHumanStore((s) => s.answer);
-  // 单选（radio）：当前后端 options 形状（Array<{id,label,description?}>）无
-  // multiSelect 标记——P2 选项多选扩展点，届时按载荷标记切 checkbox 组
   const options = parseOptions(row);
-  const [selected, setSelected] = useState<string | null>(options?.[0]?.id ?? null);
+  const multi = isMultiSelectQuestion(row);
+  // 2026-11-30：默认一个都不选——旧版用 options[0] 预选，用户写自己的想法时答复
+  // 仍带「已选：首项」，模型照着选项执行（验收实录）。清空出口见下方提示行。
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [text, setText] = useState('');
-  const canSubmit = options === null || selected !== null;
+  const trimmed = text.trim();
+  const canSubmit = options === null ? trimmed !== '' : selected.size > 0 || trimmed !== '';
+
+  const toggle = (id: string): void => {
+    setSelected((prev) => {
+      if (!multi) return prev.has(id) ? new Set() : new Set([id]);
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
 
   const submit = (): void => {
+    const picked = options !== null ? [...selected] : [];
     void answer(row.id, {
-      selected: options !== null && selected !== null ? [selected] : undefined,
-      text: text.trim() !== '' ? text.trim() : undefined,
+      ...(picked.length > 0 ? { selected: picked } : {}),
+      ...(trimmed !== '' ? { text: trimmed } : {}),
     }).catch((err: unknown) => {
       onError(err instanceof Error ? err.message : String(err));
     });
@@ -557,10 +582,10 @@ function QuestionBody({ row, onError }: {
       actions={
       <div className="flex items-center gap-2">
         <input
-          aria-label="补充说明（可选）"
+          aria-label="回答"
           value={text}
           onChange={(e) => setText(e.target.value)}
-          placeholder="补充说明（可选，进入 agent 上下文）…"
+          placeholder={options === null ? '回答（必填）…' : '回答（可选）…'}
           className="h-[30px] flex-1 rounded-md border border-subtle bg-surface-2 px-[9px] text-xs text-primary placeholder:text-tertiary focus:border-focus focus:outline-none"
         />
         <Button variant="primary" size="sm" className={BTN_SM} disabled={!canSubmit} onClick={submit}>
@@ -572,35 +597,62 @@ function QuestionBody({ row, onError }: {
       {isRemoteRow(row) && <RemoteAnswerHint row={row} />}
       <RelatedTaskBlock row={row} />
       <div className="text-xs leading-[1.7] text-primary">{row.prompt}</div>
-      {options?.map((opt) => (
-        <button
-          key={opt.id}
-          type="button"
-          onClick={() => setSelected(opt.id)}
-          className={cn(
-            'flex items-start gap-2 rounded-[7px] border px-[9px] py-[7px] text-left text-[11.5px]',
-            selected === opt.id
-              ? 'border-focus bg-surface-active'
-              : 'border-subtle hover:border-strong',
-          )}
-        >
-          <span
-            aria-hidden
+      {options?.map((opt) => {
+        const on = selected.has(opt.id);
+        return (
+          <button
+            key={opt.id}
+            type="button"
+            aria-pressed={on}
+            onClick={() => toggle(opt.id)}
             className={cn(
-              'mt-px h-3.5 w-3.5 shrink-0 rounded-full border',
-              selected === opt.id ? 'border-4 border-accent-500' : 'border-strong',
+              'flex items-start gap-2 rounded-[7px] border px-[9px] py-[7px] text-left text-[11.5px]',
+              on ? 'border-focus bg-surface-active' : 'border-subtle hover:border-strong',
             )}
-          />
-          <span>
-            <span className="text-[11.5px] font-semibold text-primary">{opt.label}</span>
-            {opt.description !== undefined && (
-              <span className="mt-px block text-[11px] leading-4 text-tertiary">
-                {opt.description}
-              </span>
-            )}
-          </span>
-        </button>
-      ))}
+          >
+            <span
+              aria-hidden
+              className={cn(
+                'mt-px flex h-3.5 w-3.5 shrink-0 items-center justify-center border',
+                multi ? 'rounded-[3.5px]' : 'rounded-full',
+                on
+                  ? multi
+                    ? 'border-accent-500 bg-accent-500'
+                    : 'border-[4px] border-accent-500'
+                  : 'border-strong',
+              )}
+            >
+              {multi && on && <Check size={10} strokeWidth={3} className="text-inverse" />}
+            </span>
+            <span>
+              <span className="text-[11.5px] font-semibold text-primary">{opt.label}</span>
+              {opt.description !== undefined && (
+                <span className="mt-px block text-[11px] leading-4 text-tertiary">
+                  {opt.description}
+                </span>
+              )}
+            </span>
+          </button>
+        );
+      })}
+      {options !== null && (
+        <div className="text-[11px] leading-[1.6] text-tertiary">
+          {selected.size > 0 ? (
+            <>
+              已选 {selected.size} 项 ·{' '}
+              <button
+                type="button"
+                onClick={() => setSelected(new Set())}
+                className="text-accent-600 hover:underline dark:text-accent-300"
+              >
+                {multi ? '清除全部' : '取消选择'}
+              </button>
+            </>
+          ) : (
+            '不选也可以——直接在下面写下你的答复'
+          )}
+        </div>
+      )}
     </CardBody>
   );
 }

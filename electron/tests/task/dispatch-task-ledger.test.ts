@@ -368,7 +368,7 @@ describe('D4 settle completed 直达 completed（交回即完成）', () => {
         disposition: 'answered',
       });
       expect(delivered).toEqual([
-        { sessionId: 'sess-d4', body: expect.stringContaining('附言：素材已补') },
+        { sessionId: 'sess-d4', body: expect.stringContaining('回答：素材已补') },
       ]);
     } finally {
       setHumanAnswerDelivery(null);

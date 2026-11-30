@@ -215,6 +215,12 @@ type HumanPayload = {
 };
 ```
 
+> 实现说明（2026-11-30）：`question.multiSelect` 已落地——`request_human` 的
+> `multiSelect` 参数写入 `human_requests.payload_json.question.multiSelect`（存量行
+> 无此键 = 单选）。问题卡默认不预选任何候选项，可随时清空；未选任何候选项时答复
+> 正文为 `回答：…`，请求带过选项的追加「（未采用候选项）」——`已选：…` 只表示
+> 用户真的选了候选项。设计见 `2026-11-30-question-card-choice-modes-design.md`。
+
 ### 5.4 会话关联与显示类型
 
 不新增 `session_type` 枚举值。显示类型由结构 + 链接派生：

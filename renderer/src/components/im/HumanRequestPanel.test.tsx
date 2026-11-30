@@ -208,7 +208,9 @@ describe('HumanRequestPanel — tool_gate 卡', () => {
 });
 
 describe('HumanRequestPanel — question 卡', () => {
-  it('选项单选默认首项；换选 + 补充说明 → answer {selected, text}', async () => {
+  const submitBtn = (): HTMLElement => screen.getByRole('button', { name: '提交' });
+
+  it('有选项默认一个都不选（不再替用户选首项）、提交禁用', async () => {
     listMock.mockResolvedValue([
       makeRow({ id: 'req-q', kind: 'question', optionsJson: QUESTION_OPTS_JSON }),
     ]);
@@ -217,29 +219,100 @@ describe('HumanRequestPanel — question 卡', () => {
     expect(screen.getByText('旧版 token 是否继续兼容？')).toBeInTheDocument();
     expect(screen.getByText('继续兼容旧 token')).toBeInTheDocument();
     expect(screen.getByText('保留 30 天过渡期')).toBeInTheDocument();
+    // 默认无选中（aria-pressed 全 false）+ 提示行
+    const keep = screen.getByRole('button', { name: /继续兼容旧 token/ });
+    const sw = screen.getByRole('button', { name: /不兼容，直接切换/ });
+    expect(keep).toHaveAttribute('aria-pressed', 'false');
+    expect(sw).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByText('不选也可以——直接在下面写下你的答复')).toBeInTheDocument();
+    expect(submitBtn()).toBeDisabled();
+  });
+
+  it('点选一项 → 提交带 selected；再点同一项 → 取消、回到禁用', async () => {
+    listMock.mockResolvedValue([
+      makeRow({ id: 'req-q', kind: 'question', optionsJson: QUESTION_OPTS_JSON }),
+    ]);
+    await mountPanel();
 
     fireEvent.click(screen.getByText('不兼容，直接切换'));
-    fireEvent.change(screen.getByLabelText('补充说明（可选）'), {
-      target: { value: '注意灰度节奏' },
+    expect(submitBtn()).toBeEnabled();
+    await act(async () => {
+      fireEvent.click(submitBtn());
+    });
+    expect(answerMock).toHaveBeenCalledWith('req-q', { selected: ['switch'] }, undefined);
+
+    answerMock.mockClear();
+    fireEvent.click(screen.getByText('不兼容，直接切换'));
+    expect(submitBtn()).toBeDisabled();
+    expect(answerMock).not.toHaveBeenCalled();
+  });
+
+  it('已选后点「取消选择」→ 清空全部选择并回到禁用', async () => {
+    listMock.mockResolvedValue([
+      makeRow({ id: 'req-q', kind: 'question', optionsJson: QUESTION_OPTS_JSON }),
+    ]);
+    await mountPanel();
+
+    fireEvent.click(screen.getByText('继续兼容旧 token'));
+    expect(screen.getByText(/已选 1 项/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '取消选择' }));
+
+    expect(screen.getByText('不选也可以——直接在下面写下你的答复')).toBeInTheDocument();
+    expect(submitBtn()).toBeDisabled();
+  });
+
+  it('有选项但只写文本 → 只带 text（用户自己的想法，不套选项）', async () => {
+    listMock.mockResolvedValue([
+      makeRow({ id: 'req-q', kind: 'question', optionsJson: QUESTION_OPTS_JSON }),
+    ]);
+    await mountPanel();
+
+    fireEvent.change(screen.getByLabelText('回答'), {
+      target: { value: '三个服务都是我们自己的，直接切' },
     });
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: '提交' }));
+      fireEvent.click(submitBtn());
     });
     expect(answerMock).toHaveBeenCalledWith(
       'req-q',
-      { selected: ['switch'], text: '注意灰度节奏' },
+      { text: '三个服务都是我们自己的，直接切' },
       undefined,
     );
   });
 
-  it('无选项（optionsJson 空）→ 自由文本作答，selected 不携带', async () => {
+  it('多选（payloadJson.question.multiSelect）→ 勾两项 → selected 两项；清除全部回到禁用', async () => {
+    listMock.mockResolvedValue([
+      makeRow({
+        id: 'req-multi',
+        kind: 'question',
+        optionsJson: QUESTION_OPTS_JSON,
+        payloadJson: JSON.stringify({ question: { multiSelect: true } }),
+      }),
+    ]);
+    await mountPanel();
+
+    fireEvent.click(screen.getByText('继续兼容旧 token'));
+    fireEvent.click(screen.getByText('不兼容，直接切换'));
+    expect(screen.getByText(/已选 2 项/)).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.click(submitBtn());
+    });
+    expect(answerMock).toHaveBeenCalledWith('req-multi', { selected: ['keep', 'switch'] }, undefined);
+
+    fireEvent.click(screen.getByRole('button', { name: '清除全部' }));
+    expect(submitBtn()).toBeDisabled();
+  });
+
+  it('无选项 → 文本必填；填写后只带 text', async () => {
     listMock.mockResolvedValue([makeRow({ id: 'req-free', kind: 'question' })]);
     await mountPanel();
-    fireEvent.change(screen.getByLabelText('补充说明（可选）'), {
+
+    expect(submitBtn()).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('回答'), {
       target: { value: '直接切换，不用等产品' },
     });
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: '提交' }));
+      fireEvent.click(submitBtn());
     });
     expect(answerMock).toHaveBeenCalledWith('req-free', { text: '直接切换，不用等产品' }, undefined);
   });
@@ -625,7 +698,7 @@ describe('HumanRequestPanel — 多卡堆叠态', () => {
 
     // A 展开（首卡）：选 A 的第二项 + 草稿
     fireEvent.click(screen.getByText('A 选项二'));
-    fireEvent.change(screen.getByLabelText('补充说明（可选）'), {
+    fireEvent.change(screen.getByLabelText('回答'), {
       target: { value: 'A 的草稿' },
     });
 
@@ -634,12 +707,14 @@ describe('HumanRequestPanel — 多卡堆叠态', () => {
       fireEvent.click(screen.getByTestId('human-collapsed-req-qb'));
     });
 
-    // B 全新实例：草稿为空、A 的选项不在场（选中态回 B 自己的首项）
-    expect(screen.getByLabelText('补充说明（可选）')).toHaveValue('');
+    // B 全新实例：草稿为空、一个都没选、A 的选项不在场
+    expect(screen.getByLabelText('回答')).toHaveValue('');
+    expect(screen.getByRole('button', { name: /B 选项一/ })).toHaveAttribute('aria-pressed', 'false');
     expect(screen.queryByText('A 选项二')).not.toBeInTheDocument();
 
-    // 直接提交 → 载荷只含 B 自己的选项 id（缺 key 时会串成 opt-a2）
-    fireEvent.change(screen.getByLabelText('补充说明（可选）'), {
+    // 显式选 B 的选项后提交 → 载荷只含 B 自己的选项 id（缺 key 时会串成 opt-a2）
+    fireEvent.click(screen.getByText('B 选项一'));
+    fireEvent.change(screen.getByLabelText('回答'), {
       target: { value: 'B 的说明' },
     });
     await act(async () => {
@@ -704,6 +779,7 @@ describe('HumanRequestPanel — S6 镜像行（远端来源 / 代答提示 / pee
     expect(screen.getByText('来自 研发工作站')).toBeInTheDocument();
     expect(screen.getByText('代答后 研发工作站 原地继续')).toBeInTheDocument();
     // 代答仍走 human.answer 通道（主进程路由 hub task.answer）
+    fireEvent.click(screen.getByText('继续兼容旧 token'));
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: '提交' }));
     });
@@ -797,6 +873,7 @@ describe('HumanRequestPanel — S6 镜像行（远端来源 / 代答提示 / pee
     answerMock.mockRejectedValue(new Error('代答发送失败：hub 未连接，请先在设置中接入 momo-hub'));
     await mountPanel();
 
+    fireEvent.click(screen.getByText('继续兼容旧 token'));
     await act(async () => {
       fireEvent.click(screen.getByRole('button', { name: '提交' }));
     });

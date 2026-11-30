@@ -285,7 +285,7 @@ describe('request_human 队长代问扩展（relatedTaskId / contextNote）', ()
 
       // 用户可见症状先行：答复送达主 agent（修复前 delivered 为空——答复被吞）
       expect(delivered).toEqual([
-        { sessionId: leaderSess, body: expect.stringContaining('附言：继续兼容，下季度再迁') },
+        { sessionId: leaderSess, body: expect.stringContaining('回答：继续兼容，下季度再迁') },
       ]);
       expect(res).toEqual({ disposition: 'answered' });
       expect(getHumanRequest(row.id)!.status).toBe('answered');
