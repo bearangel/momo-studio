@@ -12,11 +12,12 @@
 //   - process.env.AP_USER_DATA_DIR 指向临时目录
 //   - runMigrations() 经 getDb() 单例建表（真实跑全量迁移，含 091）
 //   - afterEach 复位删除钩子（防跨用例残留）+ closeDb() 复位单例 + 删临时目录
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { runMigrations, closeDb } from '../../src/main/storage/db';
+import { logger } from '../../src/main/logger';
 import {
   registerMcpDefinition,
   getMcpConfig,
@@ -71,5 +72,26 @@ describe('mcp_definitions.oauth_client_json 列（Task 2）', () => {
     const src = fs.readFileSync(path.join(__dirname, '../../src/main/plugin/mcp-sync.ts'), 'utf-8');
     expect(src).not.toContain('DELETE FROM mcp_definitions');
     expect(src).toContain('deleteMcpDefinitionRow(');
+  });
+
+  it('钩子抛错：删除照常完成，只告警', () => {
+    registerMcpDefinition({ id: 'i-3', name: 'dape', version: '1.0.0', transport: 'streamable_http', command: '', args: [], url: 'https://example.com/mcp', source: 'custom' });
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    try {
+      setMcpDefinitionDeleteHook(() => {
+        throw new Error('boom');
+      });
+      // 删除照常完成：钩子异常不让删除失败（研发红线：错误路径吞不掉主流程状态）
+      expect(() => deleteMcpDefinitionRow('dape')).not.toThrow();
+      expect(getMcpConfig('dape')).toBeNull();
+      // 只告警：warn 恰一次，参数形状同 host-manager 实现——消息串 + { name, error }
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('删除钩子'),
+        expect.objectContaining({ name: 'dape', error: 'boom' }),
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 });
