@@ -141,7 +141,8 @@ export class TaskExecutor {
       failQuietly(task.id, invalid);
       return false;
     }
-    // 配额续跑让位（并发上限 spec §5.12）：带配额标记的派发行到点放行前，先看目标 agent
+    // 存量配额续跑行让位（并发上限 spec §5.12；调度入口已退役，仅兼容升级前排下的标记行）：
+    // 带配额标记的派发行到点放行前，先看目标 agent
     // 所在供应商的有效在跑数是否已满。满了就跳过这一轮——行保持 assigned，由下一轮评估
     // 重试（任务结束时的 notifyExecutor、闸门归还名额时的监听，或 30 秒兜底扫描）。
     // 只对带配额标记的派发行生效：看板行不受影响；闸门排队行（dispatchQueue 标记）在
@@ -237,7 +238,7 @@ function countInProgress(): number {
  *   行零拾起——验收打回等排队形态的续派上下文（打回理由/轮次）归 PM
  *   followup（registry 复位链），通用会话 kickoff 只会给子 agent 一个无上下文
  *   的空任务头、还与链驱动竞速双跑。**唯一例外**：配额续跑标记行（routing_json
- *   带 quotaRetryCount——handleQuotaFailureSettle 排队的自动续跑机器，
+ *   带 quotaRetryCount——旧配额自动续跑机器（2026-11-30 退役，仅存量行），
  *   runtime-init kickoff 分流走 resumeTask task-driven 收尾，2026-11-04 事故
  *   路径，回归锁 runtime-init-quota.test.ts）照常放行。
  *   供应商并发排队（spec 2026-11-28-dispatch-provider-concurrency §5.6，I5）：
