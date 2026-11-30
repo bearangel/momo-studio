@@ -8,6 +8,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { exchangeCode, refreshTokens, revokeToken } from '../../src/main/oauth/protocol/token';
+import type { ExchangeCodeRequest, RefreshRequest } from '../../src/main/oauth/protocol/token';
 import { resolveFetch, type FetchInit } from '../../src/main/oauth/protocol/http';
 
 let server: http.Server;
@@ -71,6 +72,13 @@ const exchangeReq = {
   extraParams: {},
   allowInsecureTls: false,
 };
+
+/** 发一次授权码交换并返回令牌端点收到的请求体（resource 参数用例共用样板） */
+async function captureExchangeBody(overrides: Partial<ExchangeCodeRequest>): Promise<string> {
+  respond = { status: 200, body: { access_token: 'at' } };
+  await exchangeCode({ ...exchangeReq, tokenEndpoint: `${base}/token`, ...overrides });
+  return lastBody;
+}
 
 describe('exchangeCode', () => {
   it('发 form-urlencoded 并解析响应（含 expires_in → 本地 ISO）', async () => {
@@ -137,6 +145,12 @@ describe('exchangeCode', () => {
     });
     expect(lastBody).toContain('audience=https%3A%2F%2Fapi.example.com');
     expect(lastBody).toContain('resource=r1');
+  });
+
+  it('授权码交换带 resource；为空不带；extraParams 可覆盖', async () => {
+    expect(await captureExchangeBody({ resource: 'https://rs/mcp' })).toMatch(/(^|&)resource=https%3A%2F%2Frs%2Fmcp(&|$)/);
+    expect(await captureExchangeBody({ resource: null })).not.toContain('resource=');
+    expect(await captureExchangeBody({ resource: 'https://rs/mcp', extraParams: { resource: 'https://rs/other' } })).toContain('resource=https%3A%2F%2Frs%2Fother');
   });
 
   it('缺 access_token 抛 token_exchange_failed', async () => {
@@ -238,6 +252,18 @@ describe('refreshTokens', () => {
     expect(lastBody).toContain('refresh_token=rt-old');
     expect(set.accessToken).toBe('at2');
     expect(set.refreshToken).toBeNull();
+  });
+
+  /** 发一次令牌刷新并返回令牌端点收到的请求体（resource 参数用例共用样板） */
+  async function captureRefreshBody(overrides: Partial<RefreshRequest>): Promise<string> {
+    respond = { status: 200, body: { access_token: 'at' } };
+    await refreshTokens({ ...refreshReq, tokenEndpoint: `${base}/token`, ...overrides });
+    return lastBody;
+  }
+
+  it('刷新请求带 resource；为空不带', async () => {
+    expect(await captureRefreshBody({ resource: 'https://rs/mcp' })).toContain('resource=https%3A%2F%2Frs%2Fmcp');
+    expect(await captureRefreshBody({ resource: null })).not.toContain('resource=');
   });
 
   it('invalid_grant 抛 needs_reauth', async () => {

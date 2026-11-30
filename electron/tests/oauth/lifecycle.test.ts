@@ -33,6 +33,8 @@ let server: http.Server;
 let base = '';
 let tokenCalls = 0;
 let tokenResponse: { status: number; body: unknown } = { status: 200, body: {} };
+/** 令牌端点收到的最近一次请求体（resource 写入用例断言用） */
+let lastRefreshBody = new URLSearchParams();
 /** 令牌端点响应延迟（ms）：>0 时延迟响应，用于制造「刷新进行中」窗口 */
 let tokenDelayMs = 0;
 /** 一次性响应队列：非空时优先于 tokenResponse（模拟「先失败后成功」） */
@@ -55,15 +57,21 @@ beforeEach(async () => {
     deleteSecret: async (k) => { vault.delete(k); },
   });
   setOAuthChangeListener((id, kind) => { changes.push({ id, kind }); });
+  lastRefreshBody = new URLSearchParams();
   server = http.createServer((req, res) => {
     tokenCalls += 1;
-    const payload = queuedResponses.shift() ?? tokenResponse;
-    const send = (): void => {
-      res.writeHead(payload.status, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(payload.body));
-    };
-    if (tokenDelayMs > 0) setTimeout(send, tokenDelayMs);
-    else send();
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      lastRefreshBody = new URLSearchParams(Buffer.concat(chunks).toString('utf8'));
+      const payload = queuedResponses.shift() ?? tokenResponse;
+      const send = (): void => {
+        res.writeHead(payload.status, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(payload.body));
+      };
+      if (tokenDelayMs > 0) setTimeout(send, tokenDelayMs);
+      else send();
+    });
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -82,7 +90,7 @@ afterEach(async () => {
   delete process.env.AP_USER_DATA_DIR;
 });
 
-function seed(expiresInMs: number | null): string {
+function seed(expiresInMs: number | null, resource?: string): string {
   const conn = insertConnection({
     providerKey: 'pk',
     displayName: 'T',
@@ -90,6 +98,7 @@ function seed(expiresInMs: number | null): string {
     tokenEndpoint: `${base}/token`,
     clientId: 'cid',
     scopes: '',
+    resource: resource ?? null,
     expiresAt: expiresInMs === null ? null : new Date(Date.now() + expiresInMs).toISOString(),
   });
   vault.set(accessTokenKey(conn.id), 'old-at');
@@ -119,6 +128,17 @@ describe('ensureFreshAccessToken', () => {
     expect(vault.get(refreshTokenKey(id))).toBe('new-rt');
     expect(getConnection(id)?.expiresAt).not.toBeNull();
     expect(changes).toContainEqual({ id, kind: 'refreshed' });
+  });
+
+  it('doRefresh 把连接行上的 resource 写进刷新请求体', async () => {
+    // 插一条 connected 连接：resource 'https://rs/mcp'，带 refresh_token；临近过期触发刷新
+    const id = seed(60_000, 'https://rs/mcp'); // 1 分钟后过期 < 5 分钟阈值
+    tokenResponse = {
+      status: 200,
+      body: { access_token: 'new-at', refresh_token: 'new-rt', expires_in: 3600 },
+    };
+    await ensureFreshAccessToken(id);
+    expect(lastRefreshBody.get('resource')).toBe('https://rs/mcp');
   });
 
   it('未临近过期不刷新', async () => {

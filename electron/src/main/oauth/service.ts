@@ -378,6 +378,7 @@ async function finishAuthorization(pendingId: string, code: string): Promise<Con
     code,
     codeVerifier: item.verifier,
     redirectUri: item.redirectUri,
+    resource: req.resource,
     extraParams: req.extraTokenParams,
     allowInsecureTls: req.allowInsecureTls,
   });

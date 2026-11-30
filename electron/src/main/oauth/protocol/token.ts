@@ -30,10 +30,14 @@ export interface ExchangeCodeRequest extends TokenRequestBase {
   code: string;
   codeVerifier: string;
   redirectUri: string;
+  /** RFC 8707 资源指示；null/缺省 = 请求体不带该参数 */
+  resource?: string | null;
 }
 
 export interface RefreshRequest extends TokenRequestBase {
   refreshToken: string;
+  /** RFC 8707 资源指示；null/缺省 = 请求体不带该参数 */
+  resource?: string | null;
 }
 
 export interface RevokeRequest {
@@ -193,6 +197,8 @@ export async function exchangeCode(req: ExchangeCodeRequest): Promise<OAuthToken
   });
   const headers: Record<string, string> = {};
   applyClientAuth(req.clientAuthMethod, body, headers, req.clientId, req.clientSecret);
+  // RFC 8707：资源指示置于 extraParams 之前，显式配置的 extraParams.resource 仍可覆盖
+  if (req.resource) body.set('resource', req.resource);
   for (const [k, v] of Object.entries(req.extraParams)) body.set(k, v);
   const { status, json } = await postFormOrFail(
     req.tokenEndpoint,
@@ -212,6 +218,8 @@ export async function refreshTokens(req: RefreshRequest): Promise<OAuthTokenSet>
   });
   const headers: Record<string, string> = {};
   applyClientAuth(req.clientAuthMethod, body, headers, req.clientId, req.clientSecret);
+  // RFC 8707：资源指示置于 extraParams 之前，显式配置的 extraParams.resource 仍可覆盖
+  if (req.resource) body.set('resource', req.resource);
   for (const [k, v] of Object.entries(req.extraParams)) body.set(k, v);
   const { status, json } = await postFormOrFail(
     req.tokenEndpoint,

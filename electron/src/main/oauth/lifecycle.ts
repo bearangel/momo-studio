@@ -100,6 +100,7 @@ async function doRefresh(connectionId: string): Promise<string> {
         clientAuthMethod: conn.clientAuthMethod,
         clientSecret,
         refreshToken: tokenSet.refreshToken,
+        resource: conn.resource,
         extraParams: conn.extraTokenParams,
         allowInsecureTls: conn.allowInsecureTls,
       });
