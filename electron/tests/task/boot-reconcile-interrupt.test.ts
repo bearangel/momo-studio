@@ -208,7 +208,7 @@ describe('boot 对账：闸门排队行（dispatchQueue 标记）', () => {
   //           通知永不兑现；
   //   后果 B：复活行被打回 → assigned + 陈旧标记 → 下次启动被对账误标 failed
   //           （「应用重启时任务仍在排队」——它从没进过闸门队列）。
-  it('出口清除（后果 A）：对账清标记后复活→撞配额→续跑行只带 quotaRetryCount，executor 可拾起', async () => {
+  it('出口清除（后果 A 更新·2026-11-30 裁定 A）：对账清标记后复活→撞配额→直接失败，不再排续跑', async () => {
     ledgerEnqueueDispatch({ ...CHAIN, queueProviderId: 'prov-1' });
     reconcileDispatchTasksAtBoot();
     expect(getTask(CHAIN.taskId)!.status).toBe('failed');
@@ -230,24 +230,22 @@ describe('boot 对账：闸门排队行（dispatchQueue 标记）', () => {
     );
 
     const row = getTask(CHAIN.taskId)!;
-    expect(row.status, '配额续跑排队：assigned + scheduled_at').toBe('assigned');
+    expect(row.status, '2026-11-30 裁定 A：配额失败 = 终态 failed').toBe('failed');
     const env = JSON.parse(row.routingJson!) as Record<string, unknown>;
-    expect(env.quotaRetryCount, '配额计数标记在').toBe(1);
     expect(
       env.dispatchQueue,
-      '旧排队标记已清——残留会让 executor 谓词排除本行，续跑通知永不兑现（后果 A）',
+      '旧排队标记已清——复活行不得被后续对账误判为排队中',
     ).toBeUndefined();
-    expect(row.scheduledAt).not.toBeNull();
+    expect(env.quotaRetryCount, '失败结局清计数').toBeUndefined();
+    expect(row.scheduledAt, '不再排续跑').toBeNull();
 
-    // 到点（scheduled_at 推回过去）→ executor 拾起走配额续跑放行链
-    getDb().prepare('UPDATE tasks SET scheduled_at = ? WHERE id = ?').run(Date.now() - 1, CHAIN.taskId);
+    // executor 无行可拾：状态保持 failed，不触发 kickoff
     const kickoff = vi.fn().mockResolvedValue(undefined);
     taskExecutor.init({ sendKickoff: kickoff, getGlobalMax: () => 3 });
     await taskExecutor.admitOnce();
 
-    expect(getTask(CHAIN.taskId)!.status, '配额续跑行被 executor 拾起').toBe('in_progress');
-    expect(kickoff).toHaveBeenCalledTimes(1);
-    expect(kickoff.mock.calls[0]![0].taskId).toBe(CHAIN.taskId);
+    expect(getTask(CHAIN.taskId)!.status).toBe('failed');
+    expect(kickoff).not.toHaveBeenCalled();
   });
 
   it('出口清除（后果 B）：对账清标记后复活→打回形态行→ assigned 无标记，再次对账不误标 failed', async () => {

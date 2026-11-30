@@ -14,6 +14,7 @@ import { getDb } from '../storage/db';
 import { getTask, insertTask, updateTask, type TaskRow } from '../storage/tasks/repo';
 import { isTerminal } from '../storage/tasks/state-machine';
 import { insertMessage } from '../storage/messages/repo';
+import { chainFailureReason } from './chain-failure-text';
 import { parseAdjudicationBody } from './dispatch';
 import {
   enterWaitingHuman,
@@ -28,8 +29,6 @@ import {
   interruptRunForRestart,
 } from '../task/lifecycle-runs';
 import {
-  handleQuotaFailureSettle,
-  isQuotaLimitError,
   resetQuotaRetryCount,
 } from '../task/quota-resume';
 import { hasDispatchQueueMarker, withDispatchQueueMarker, withoutDispatchQueueMarker } from '../task/dispatch-queue-marker';
@@ -315,9 +314,9 @@ export function ledgerStartDispatch(taskId: string, sessionId: string): void {
  *   - needs_input → 裁决分流（P2）：body 含 adjudication 载荷 → enterWaitingHuman
  *     （裁决路由，PM 投递在 router-service 侧）；否则 requestHuman（question
  *     用户卡，body 作 prompt；任务投影 waiting_human——等人语义归 HITL 链）
- * 配额受限失败（429 + 配额措辞，2026-11-04 事故）例外：不落终态 failed——
- * handleQuotaFailureSettle 排 assigned + scheduled_at 自动续跑（既有 executor
- * 放行链），连续 3 次预算耗尽后回落终态（人工介入）。
+ * 配额受限失败（429 + 配额措辞）不再例外（2026-11-30 产品裁定 A，验收测试 1-6）：
+ * 派发链一律 failRun（失败并停止，队长收失败回执）——旧 2026-11-04 事故的
+ * assigned + scheduled_at 自动续跑退役。
  *
  * R3 真实 token 遥测（2026-11-05）：usage（子 agent 本轮运行累计的 provider
  * 上报值）在两处读-改-写累积进 actual_tokens——服务调用前独立累积与配额排队
@@ -343,28 +342,14 @@ export function ledgerSettleDispatch(
       return;
     }
     if (outcome === 'failed' && (row.status === 'assigned' || row.status === 'session_queued')) {
-      // 另一 settle 入口（task-end）已排配额自动续跑，或行是供应商并发闸门的
-      // 排队行——迟到失败钩子不覆盖排队行
-      logger.info('dispatch 账本 settle：行在排队中（配额续跑或供应商并发队列），忽略失败投影', {
+      // 行是供应商并发闸门的排队行（还没真正开跑）——迟到失败钩子不覆盖排队行
+      logger.info('dispatch 账本 settle：行在供应商并发队列中，忽略失败投影', {
         taskId,
         status: row.status,
       });
       return;
     }
-    if (outcome === 'failed' && body !== undefined && isQuotaLimitError(body)) {
-      const quotaOutcome = handleQuotaFailureSettle(taskId, row, body);
-      if (quotaOutcome !== 'fallthrough') {
-        // 配额排队（非终态）：本轮 usage 仍真实发生——独立 updateTask 累积
-        // （只触碰 actualTokens，routing_json 原样保留，配额计数不受影响）
-        if (usage) {
-          updateTask(taskId, {
-            actualTokens: (row.actualTokens ?? 0) + usage.promptTokens + usage.completionTokens,
-          });
-        }
-        return; // scheduled / pending：不落终态
-      }
-    }
-    // 非配额结局（成功 / needs_input / 非配额失败 / 配额预算耗尽）——连续计数清零
+    // 配额失败不再是例外（2026-11-30 裁定 A）：与普通失败同路，落终态并停止
     resetQuotaRetryCount(taskId);
     if (isTerminal(row.status)) {
       // 幂等 + 迟到钩子不覆盖先落的权威终态（2026-11-11 会话停止竞速实录：
@@ -423,8 +408,9 @@ export function ledgerSettleDispatch(
       return;
     }
     if (outcome === 'failed') {
-      // 子 agent task_end 失败回执——agent 声明类结局（spec §8）
-      failRun(taskId, body?.slice(0, 200) ?? '编排链失败', 'agent_reported_failure');
+      // 子 agent task_end 失败回执——agent 声明类结局（spec §8）。原因剥掉主 agent
+      // 专用的「发送继续」补救指引（2026-11-30 裁定 A：派发链失败即停止）
+      failRun(taskId, chainFailureReason(body?.slice(0, 200) ?? '编排链失败'), 'agent_reported_failure');
       return;
     }
     // needs_input 分流（P2 裁决路由，spec 2026-11-22-dispatch-scheduling-p2 §5.3；

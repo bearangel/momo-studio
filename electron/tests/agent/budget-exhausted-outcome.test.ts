@@ -4,8 +4,9 @@
 // end chunk finishReason='budget_exhausted' 原走 submitRun 当正常收尾（成功掩盖）
 // ——修复后独立落 failRun(outcome='budget_exhausted')，任务 failed + 理由含
 // 「预算」，可 followup 减轻重派。
-// 配额 429 回归锁：429 错误走 isQuotaLimitError 早退分支（终态 try 块之前），
-// 不进新分支——排 assigned 自动续跑不变。
+// 配额 429 回归锁（2026-11-30 裁定 A 更新）：配额错误不再早退排队——与普通失败
+// 同落 failRun（任务 failed、原因保留、无「继续」指引），也不得误入 budget_exhausted
+// 独立结局（那是 finishReason 分支，不是错误文本分支）。
 // 构造照 agent-runner-quota.test.ts（真实 runner + mock child + 真实 SQLite，
 // end/task-end 消息序列注入）。
 
@@ -200,19 +201,21 @@ describe('budget_exhausted 独立结局（spec §4.3）', () => {
     expect(row.errorMessage).toContain('预算');
   });
 
-  it('429 配额错误仍走排队续跑（不落终态）——回归锁', async () => {
+  it('429 配额错误 → 失败并停止（不再是排队续跑）——回归锁', async () => {
     const taskId = seedDispatchTask();
     const child = await executeOnRunner(taskId, dispatchSessionId);
     const handler = getMessageHandler(child);
 
-    // end{finishReason:'error'} + task-end{error}：failed 判定为真，但配额文本
-    // 走 isQuotaLimitError 早退分支（终态 try 块之前），不得进入 budget_exhausted 分支
     handler({ type: 'end', streamSessionId: RUNNER_STREAM_SESSION, finishReason: 'error', error: quotaErrorText() });
     handler({ type: 'task-end', streamSessionId: RUNNER_STREAM_SESSION, error: quotaErrorText() });
 
-    // 断言 1：不落终态——handleQuotaFailureSettle 排 assigned 自动续跑
-    expect(getTask(taskId)!.status).toBe('assigned');
-    // 断言 2：outcome 未落终态值（resetForQuotaRetry 只置 rejectReason，不碰 outcome）
+    // 断言 1：终态 failed（2026-11-30 裁定 A：派发链失败即停止）
+    const row = getTask(taskId)!;
+    expect(row.status).toBe('failed');
+    expect(row.scheduledAt).toBeNull();
+    expect(row.errorMessage).toContain('使用上限');
+    expect(row.errorMessage).not.toContain('发送「继续」');
+    // 断言 2：不得误入 budget_exhausted 独立结局（那是 finishReason 分支）
     expect(lastRun(taskId).outcome).toBeNull();
   });
 });

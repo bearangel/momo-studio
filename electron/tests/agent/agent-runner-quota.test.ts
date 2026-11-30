@@ -1,10 +1,9 @@
 // electron/tests/agent/agent-runner-quota.test.ts
 //
-// 配额受限自动续跑（2026-11-04 生产事故）：AgentRunner C1 终态映射的配额分支。
+// 派发链 LLM 失败 / 配额上限 → 失败并停止（2026-11-30 产品裁定 A，验收测试 1-6）。
 // 链路：子 agent runChatLoop 抛 429 配额错误 → task-end(error=错误文本) →
-// transitionTaskTerminal。dispatch 簿记行的配额失败不落终态 failed——改排
-// assigned + scheduled_at 自动续跑；与 dispatch-task-ledger 的 task_reply 入口
-// 共用调度单点（幂等：先到者调度，后到者按行状态 no-op）。
+// transitionTaskTerminal → failRun。原 2026-11-04 事故的 assigned + scheduled_at
+// 自动续跑退役（主 agent 自己的回合不受影响，仍保留「继续」补救）。
 // ChildProcess 用 mock（与 agent-runner.test.ts 同模式，避免真实 fork）。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
@@ -149,7 +148,7 @@ function quotaNotices(): Array<{ body: string }> {
     .all(sessionId, TASK_ID) as Array<{ body: string }>;
 }
 
-describe('AgentRunner task-end 配额自动续跑（C1 配额分支）', () => {
+describe('AgentRunner task-end：派发链 LLM 失败 / 配额上限 → 失败并停止（2026-11-30 裁定 A）', () => {
   beforeEach(() => {
     setupDb();
   });
@@ -159,22 +158,27 @@ describe('AgentRunner task-end 配额自动续跑（C1 配额分支）', () => {
     delete process.env.AP_USER_DATA_DIR;
   });
 
-  it('task-end 携带 429 配额错误 → 不落 failed，排 assigned + scheduled_at≈now+5min + 计数 1 + 一条通知', async () => {
+  it('task-end 携带 429 配额错误 → 任务 failed、原因保留配额信息且不含「继续」指引、不排续跑', async () => {
     seedDispatchTask();
     const child = await executeOnRunner();
-    const before = Date.now();
 
     getMessageHandler(child)({ type: 'task-end', streamSessionId: 'ss-quota', taskId: TASK_ID, error: quotaErrorText() });
 
     const row = getTask(TASK_ID)!;
-    expect(row.status, '配额失败 ≠ 终态——等待自动续跑').toBe('assigned');
-    expect(Math.abs(row.scheduledAt! - (before + 5 * 60_000))).toBeLessThan(15_000);
+    expect(row.status, '配额失败 = 终态 failed（不再排队续跑）').toBe('failed');
+    expect(row.scheduledAt).toBeNull();
     expect(row.errorMessage).toContain('使用上限');
-    expect(child.kill).toHaveBeenCalled(); // 收尾链照常（仅终态转换被替换）
-    expect(quotaNotices()).toHaveLength(1);
+    expect(row.errorMessage).not.toContain('发送「继续」');
+    expect(child.kill).toHaveBeenCalled();
+    expect(quotaNotices()).toHaveLength(0);
+    // 活动 run 一并落 failed（单活动 run 槽释放）
+    const run = getDb()
+      .prepare('SELECT status FROM task_runs WHERE task_id = ? ORDER BY run_no DESC LIMIT 1')
+      .get(TASK_ID) as { status: string };
+    expect(run.status).toBe('failed');
   });
 
-  it('非配额错误（连接中断）→ 行为不变：failed + errorMessage + 无通知', async () => {
+  it('非配额错误（连接中断）→ 行为不变：failed + errorMessage + 清计数 + 无通知', async () => {
     seedDispatchTask();
     getDb()
       .prepare(`UPDATE tasks SET routing_json = ? WHERE id = ?`)
@@ -193,23 +197,22 @@ describe('AgentRunner task-end 配额自动续跑（C1 配额分支）', () => {
     expect(routingJson === null || !Object.prototype.hasOwnProperty.call(JSON.parse(routingJson), 'quotaRetryCount'), '非配额失败清计数').toBe(true);
   });
 
-  it('行已排队（task_reply 链路先到）→ 迟到 task-end 不覆盖排队行、不重复通知', async () => {
+  it('两个 settle 入口（ledger 先到 / task-end 迟到）→ 只落一次 failed，状态不被改写、无通知', async () => {
     seedDispatchTask();
     const child = await executeOnRunner();
-    // 先经 ledger 入口调度（task_reply 先到的时序）——dispatch-task-ledger 引真实实现
     const { ledgerSettleDispatch } = await import('../../src/main/agent/dispatch-task-ledger');
     ledgerSettleDispatch(TASK_ID, 'failed', quotaErrorText());
-    const scheduled = getTask(TASK_ID)!.scheduledAt;
+    expect(getTask(TASK_ID)!.status).toBe('failed');
 
     getMessageHandler(child)({ type: 'task-end', streamSessionId: 'ss-quota', taskId: TASK_ID, error: quotaErrorText() });
 
     const row = getTask(TASK_ID)!;
-    expect(row.status).toBe('assigned');
-    expect(row.scheduledAt).toBe(scheduled);
-    expect(quotaNotices(), '两个 settle 入口只产一条通知').toHaveLength(1);
+    expect(row.status).toBe('failed');
+    expect(row.scheduledAt).toBeNull();
+    expect(quotaNotices()).toHaveLength(0);
   });
 
-  it('计数已 3（预算耗尽）→ task-end 配额错误回落终态 failed', async () => {
+  it('计数已 3（旧预算耗尽）→ 仍是 failed（不再有回落分支）', async () => {
     seedDispatchTask();
     getDb()
       .prepare(`UPDATE tasks SET routing_json = ? WHERE id = ?`)
@@ -218,18 +221,16 @@ describe('AgentRunner task-end 配额自动续跑（C1 配额分支）', () => {
 
     getMessageHandler(child)({ type: 'task-end', streamSessionId: 'ss-quota', taskId: TASK_ID, error: quotaErrorText() });
 
-    expect(getTask(TASK_ID)!.status, '第 4 次配额失败——人工介入').toBe('failed');
+    expect(getTask(TASK_ID)!.status).toBe('failed');
     expect(quotaNotices()).toHaveLength(0);
   });
 
-  it('续跑轮经工具侧完成（submit_task 先行转终态）→ 迟到 task-end 清计数不改状态', async () => {
+  it('终态先行（submit_task 完成）→ 迟到 task-end 清计数不改状态', async () => {
     seedDispatchTask();
     getDb()
       .prepare(`UPDATE tasks SET routing_json = ? WHERE id = ?`)
       .run(JSON.stringify({ quotaRetryCount: 1 }), TASK_ID);
     const child = await executeOnRunner();
-    // 续跑轮 agent 交回（submitRun 入口直转落定函数，2026-11-29 设计 D13——
-    // 交回即完成，不再有 acceptTask 第二段）先行落终态
     await submitRun(TASK_ID, { summary: '续跑轮交付' });
     expect(getTask(TASK_ID)!.status).toBe('completed');
 

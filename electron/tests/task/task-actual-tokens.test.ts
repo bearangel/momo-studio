@@ -3,10 +3,10 @@
 // R3 真实 token 遥测——tasks.actual_tokens 落库契约锁（2026-11-05）：
 //   1. ledgerSettleDispatch（task_reply 入口）：终态 + usage → actual_tokens =
 //      (existing ?? 0) + prompt + completion；无 usage → 保持 NULL
-//   2. 配额续跑分支（QUOTA_LIMITED → assigned 非终态）：本轮 usage 同样累积
+//   2. 配额失败（2026-11-30 裁定 A：终态 failed）：本轮 usage 同样累积
 //      （run 的消耗是真实数据，与是否终态无关）
 //   3. followup 复用（insert 复位 in_progress）后第二轮 settle → 跨轮累积
-//   4. routing_json 保留：usage 写入不剥除 quotaRetryCount 等附加键（W3 契约）
+//   4. 失败清计数：routing_json 不再保留 quotaRetryCount（续跑机器退役）
 //   5. AgentRunner task-end 入口：user 任务终态转换携带 usageTotal → 累积写；
 //      缺席 → NULL；已终态（reply 先行）→ 不重复计数
 //
@@ -23,7 +23,7 @@ vi.mock('../../src/main/memory/extraction', () => ({
 }));
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
-import { getTask, insertTask, updateTask } from '../../src/main/storage/tasks/repo';
+import { getTask, insertTask } from '../../src/main/storage/tasks/repo';
 import { insertSession } from '../../src/main/storage/sessions/repo';
 import { startRun } from '../../src/main/task/lifecycle-runs';
 import {
@@ -152,34 +152,25 @@ describe('ledgerSettleDispatch usage 累积（task_reply 入口）', () => {
     expect(getTask('tk-u4')!.actualTokens, '读-改-写累积（150+100）').toBe(250);
   });
 
-  it('配额续跑分支（assigned 非终态）→ 本轮 usage 仍累积', () => {
+  it('配额失败（终态 failed）→ 本轮 usage 仍累积（消耗已真实发生）', () => {
     seedDispatchTask('tk-u5');
     ledgerSettleDispatch('tk-u5', 'failed', quotaErrorText(), { promptTokens: 10, completionTokens: 5 });
 
     const row = getTask('tk-u5')!;
-    expect(row.status, '配额失败不落终态').toBe('assigned');
-    expect(row.actualTokens, '非终态但消耗已发生——照常累积').toBe(15);
-    // 复位后续跑轮再次 settle：两轮消耗叠加
-    ledgerInsertDispatch({
-      taskId: 'tk-u5',
-      body: '子任务',
-      pmAssignmentId: 'inst-pm',
-      subAssignmentId: 'inst-sub',
-      sessionId,
-    });
-    ledgerSettleDispatch('tk-u5', 'completed', undefined, { promptTokens: 1, completionTokens: 2 });
-    expect(getTask('tk-u5')!.actualTokens).toBe(18);
+    expect(row.status, '配额失败 = 终态 failed').toBe('failed');
+    expect(row.actualTokens, '消耗已发生——照常累积').toBe(15);
   });
 
-  it('配额排队分支的 usage 写入保留 routing_json 附加键（quotaRetryCount 不被剥除）', () => {
+  it('配额失败清计数：usage 写入后 routing_json 不再保留 quotaRetryCount', () => {
     seedDispatchTask('tk-u6');
-    // 配额失败 → 排队分支写入 quotaRetryCount=1 到 routing_json；随后（本函数内）
-    // usage 独立 updateTask 累积——只触碰 actualTokens，信封原样保留
+    getDb()
+      .prepare(`UPDATE tasks SET routing_json = ? WHERE id = ?`)
+      .run(JSON.stringify({ quotaRetryCount: 2 }), 'tk-u6');
     ledgerSettleDispatch('tk-u6', 'failed', quotaErrorText(), { promptTokens: 5, completionTokens: 5 });
 
     expect(getTask('tk-u6')!.actualTokens).toBe(10);
     const parsed = JSON.parse(rawRoutingJson('tk-u6') ?? '{}') as { quotaRetryCount?: unknown };
-    expect(parsed.quotaRetryCount, 'usage 写入不剥除配额计数信封（W3 契约）').toBe(1);
+    expect(parsed.quotaRetryCount, '失败结局清计数').toBeUndefined();
   });
 
   it('幂等跳过（行已终态）→ 不重复计数', () => {

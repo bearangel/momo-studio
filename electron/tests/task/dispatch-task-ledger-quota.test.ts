@@ -1,10 +1,8 @@
 // electron/tests/task/dispatch-task-ledger-quota.test.ts
 //
-// 配额受限自动续跑（2026-11-04 生产事故）：dispatch 账本 settle 面的调度行为。
-// 事故链路：子 agent task_reply(failed, 429 配额错误文本) → applyRegistryReply →
-// ledgerSettleDispatch。配额失败不落终态 failed——改排 assigned + scheduled_at
-// 自动续跑（走既有 executor 放行链），error_message 保留配额错误文案，会话收到
-// 恰一条系统通知；连续 3 次后第 4 次回落既有终态 failed（人工介入）。
+// 派发链配额失败 = 失败并停止（2026-11-30 产品裁定 A，验收测试 1-6）：dispatch
+// 账本 settle 面不再排 assigned + scheduled_at 自动续跑；一律 failRun，原因保留
+// 配额信息、剥掉主 agent 专用的「发送继续」指引，不产生系统通知。
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -100,13 +98,6 @@ function quotaNotices(taskId: string): Array<{ body: string }> {
     .all(sessionId, taskId) as Array<{ body: string }>;
 }
 
-/** HH:mm（通知文案里的续跑时刻） */
-function fmtHM(ts: number): string {
-  const p = (n: number): string => String(n).padStart(2, '0');
-  const d = new Date(ts);
-  return `${p(d.getHours())}:${p(d.getMinutes())}`;
-}
-
 beforeEach(() => {
   fs.mkdirSync(tmpRoot, { recursive: true });
   process.env.AP_USER_DATA_DIR = tmpRoot;
@@ -120,89 +111,45 @@ afterEach(() => {
   delete process.env.AP_USER_DATA_DIR;
 });
 
-describe('ledgerSettleDispatch 配额自动续跑调度（QUOTA_LIMITED ≠ 终态 failed）', () => {
-  it('解析成功：配额失败 → assigned + scheduled_at=重置+30s + 计数 1 + 恰一条通知（文案精确）', () => {
+describe('ledgerSettleDispatch：配额失败一律终态 failed（2026-11-30 裁定 A）', () => {
+  it('配额 429（带重置时间）→ failed + 无 scheduled_at + 原因含配额信息且无「继续」指引 + 无通知 + 清计数', () => {
     ledgerInsertDispatch({ ...CHAIN, sessionId });
     const reset = new Date(Date.now() + 2 * 3600_000);
     ledgerSettleDispatch(CHAIN.taskId, 'failed', quotaErrorText(reset));
 
     const row = getTask(CHAIN.taskId)!;
-    expect(row.status, '等待自动续跑——不得终态 failed').toBe('assigned');
-    // 错误体只有秒精度：解析产物对齐到秒（毫秒位归零）再 +30s
-    const expectedDue = Math.floor(reset.getTime() / 1000) * 1000 + 30_000;
-    expect(row.scheduledAt, '重置时刻 + 30s').toBe(expectedDue);
-    expect(row.errorMessage, '等待期 error_message 仍带配额错误文案（UI 显示暂停原因）').toContain('使用上限');
-    expect(row.errorMessage).toContain('已自动重试 5 次');
-    expect(quotaCount(CHAIN.taskId)).toBe(1);
-
-    const notices = quotaNotices(CHAIN.taskId);
-    expect(notices, '每次调度恰一条系统通知').toHaveLength(1);
-    expect(notices[0]!.body).toBe(
-      `【配额受限自动续跑】任务 #${CHAIN.taskId} · ${CHAIN.body} 因模型配额上限暂停，将于 ${fmtHM(expectedDue)} 自动续跑（第 1/3 次）。`,
-    );
-  });
-
-  it('解析失败：退避模式第 1 次 → now+5 分钟', () => {
-    ledgerInsertDispatch({ ...CHAIN, sessionId });
-    const before = Date.now();
-    ledgerSettleDispatch(CHAIN.taskId, 'failed', quotaErrorText(null));
-    const row = getTask(CHAIN.taskId)!;
-    expect(row.status).toBe('assigned');
-    expect(Math.abs(row.scheduledAt! - (before + 5 * 60_000))).toBeLessThan(15_000);
-    expect(quotaCount(CHAIN.taskId)).toBe(1);
-    expect(quotaNotices(CHAIN.taskId)).toHaveLength(1);
-  });
-
-  it('第 2 次连续配额失败 → 退避 15 分钟（第 2/3 次）；第 3 次 → 30 分钟（第 3/3 次）', () => {
-    // 第 1 次：调度（退避 5 分钟）
-    ledgerInsertDispatch({ ...CHAIN, sessionId });
-    ledgerSettleDispatch(CHAIN.taskId, 'failed', quotaErrorText(null));
-    expect(quotaCount(CHAIN.taskId)).toBe(1);
-
-    // followup 链复用复位回 in_progress（计数标记随 routing_json 保留）
-    ledgerInsertDispatch({ ...CHAIN, sessionId });
-    let row = getTask(CHAIN.taskId)!;
-    expect(row.status).toBe('in_progress');
-    expect(quotaCount(CHAIN.taskId), '复位不清计数（连续性跨轮保持）').toBe(1);
-
-    // 第 2 次：15 分钟
-    const before2 = Date.now();
-    ledgerSettleDispatch(CHAIN.taskId, 'failed', quotaErrorText(null));
-    row = getTask(CHAIN.taskId)!;
-    expect(row.status).toBe('assigned');
-    expect(Math.abs(row.scheduledAt! - (before2 + 15 * 60_000))).toBeLessThan(15_000);
-    expect(quotaCount(CHAIN.taskId)).toBe(2);
-    expect(quotaNotices(CHAIN.taskId).at(-1)!.body).toContain('第 2/3 次');
-
-    // 第 3 次：30 分钟
-    ledgerInsertDispatch({ ...CHAIN, sessionId });
-    const before3 = Date.now();
-    ledgerSettleDispatch(CHAIN.taskId, 'failed', quotaErrorText(null));
-    row = getTask(CHAIN.taskId)!;
-    expect(row.status).toBe('assigned');
-    expect(Math.abs(row.scheduledAt! - (before3 + 30 * 60_000))).toBeLessThan(15_000);
-    expect(quotaCount(CHAIN.taskId)).toBe(3);
-    expect(quotaNotices(CHAIN.taskId).at(-1)!.body).toContain('第 3/3 次');
-  });
-
-  it('第 4 次配额失败（预算耗尽）→ 回落终态 failed + 人工介入文案 + 计数清零 + 无新通知', () => {
-    ledgerInsertDispatch({ ...CHAIN, sessionId });
-    for (let i = 0; i < 3; i++) {
-      ledgerSettleDispatch(CHAIN.taskId, 'failed', quotaErrorText(null));
-      ledgerInsertDispatch({ ...CHAIN, sessionId }); // 复位
-    }
-    expect(quotaCount(CHAIN.taskId)).toBe(3);
-
-    ledgerSettleDispatch(CHAIN.taskId, 'failed', quotaErrorText(null));
-    const row = getTask(CHAIN.taskId)!;
-    expect(row.status, '3 次自动续跑用尽——终态 failed（人工介入）').toBe('failed');
+    expect(row.status).toBe('failed');
+    expect(row.scheduledAt).toBeNull();
     expect(row.errorMessage).toContain('使用上限');
+    expect(row.errorMessage).toContain('已自动重试 5 次');
+    expect(row.errorMessage).not.toContain('发送「继续」');
     expect(row.completedAt).not.toBeNull();
-    expect(quotaCount(CHAIN.taskId), '终态清计数').toBe(0);
-    expect(quotaNotices(CHAIN.taskId)).toHaveLength(3);
+    expect(quotaCount(CHAIN.taskId)).toBe(0);
+    expect(quotaNotices(CHAIN.taskId)).toHaveLength(0);
   });
 
-  it('瞬时限流 429（无配额措辞）→ 行为不变：终态 failed + 无通知 + 计数清零', () => {
+  it('配额 429（无重置句/退避形态）→ 同样 failed，不排续跑', () => {
+    ledgerInsertDispatch({ ...CHAIN, sessionId });
+    ledgerSettleDispatch(CHAIN.taskId, 'failed', quotaErrorText(null));
+    const row = getTask(CHAIN.taskId)!;
+    expect(row.status).toBe('failed');
+    expect(row.scheduledAt).toBeNull();
+    expect(quotaCount(CHAIN.taskId)).toBe(0);
+    expect(quotaNotices(CHAIN.taskId)).toHaveLength(0);
+  });
+
+  it('重复 settle（同一钩子两入口）→ 保持 failed，不重复写原因、无通知', () => {
+    ledgerInsertDispatch({ ...CHAIN, sessionId });
+    ledgerSettleDispatch(CHAIN.taskId, 'failed', quotaErrorText(null));
+    const first = getTask(CHAIN.taskId)!.errorMessage;
+    ledgerSettleDispatch(CHAIN.taskId, 'failed', quotaErrorText(null));
+    const row = getTask(CHAIN.taskId)!;
+    expect(row.status).toBe('failed');
+    expect(row.errorMessage).toBe(first);
+    expect(quotaNotices(CHAIN.taskId)).toHaveLength(0);
+  });
+
+  it('瞬时限流 429（无配额措辞）→ failed + 清计数 + 无通知', () => {
     ledgerInsertDispatch({ ...CHAIN, sessionId });
     getDb()
       .prepare(`UPDATE tasks SET routing_json = ? WHERE id = ?`)
@@ -213,15 +160,16 @@ describe('ledgerSettleDispatch 配额自动续跑调度（QUOTA_LIMITED ≠ 终�
     const row = getTask(CHAIN.taskId)!;
     expect(row.status).toBe('failed');
     expect(row.errorMessage).toContain('服务繁忙');
+    expect(row.errorMessage).not.toContain('发送「继续」');
     expect(quotaNotices(CHAIN.taskId)).toHaveLength(0);
     expect(quotaCount(CHAIN.taskId)).toBe(0);
   });
 
-  it('非 429 失败（连接中断）→ 行为不变：终态 failed + 计数清零', () => {
+  it('非 429 失败（连接中断）→ failed + 清计数', () => {
     ledgerInsertDispatch({ ...CHAIN, sessionId });
     getDb()
       .prepare(`UPDATE tasks SET routing_json = ? WHERE id = ?`)
-      .run(JSON.stringify({ quotaRetryCount: 1 }), CHAIN.taskId);
+      .run(JSON.stringify({ quotaRetryCount: 2 }), CHAIN.taskId);
 
     ledgerSettleDispatch(CHAIN.taskId, 'failed', '连接中断：terminated');
 
@@ -231,36 +179,44 @@ describe('ledgerSettleDispatch 配额自动续跑调度（QUOTA_LIMITED ≠ 终�
 
   it('成功（completed）→ 计数清零（连续性断）', () => {
     ledgerInsertDispatch({ ...CHAIN, sessionId });
-    ledgerSettleDispatch(CHAIN.taskId, 'failed', quotaErrorText(null)); // 计数 1，assigned
-    ledgerInsertDispatch({ ...CHAIN, sessionId }); // 复位 in_progress + 新 run
-    // 交回即完成（2026-11-29 §5.2）：settle completed 直达 completed——非配额结局照常清零
-    ledgerSettleDispatch(CHAIN.taskId, 'completed');
-
-    expect(getTask(CHAIN.taskId)!.status).toBe('completed');
+    getDb()
+      .prepare(`UPDATE tasks SET routing_json = ? WHERE id = ?`)
+      .run(JSON.stringify({ quotaRetryCount: 1 }), CHAIN.taskId);
+    ledgerSettleDispatch(CHAIN.taskId, 'completed', 'done');
     expect(quotaCount(CHAIN.taskId)).toBe(0);
   });
 
   it('needs_input → waiting_human + question 请求（v2 映射）+ 计数清零', () => {
     ledgerInsertDispatch({ ...CHAIN, sessionId });
-    ledgerSettleDispatch(CHAIN.taskId, 'failed', quotaErrorText(null));
-    ledgerInsertDispatch({ ...CHAIN, sessionId });
-    ledgerSettleDispatch(CHAIN.taskId, 'needs_input', '需要素材');
-
+    getDb()
+      .prepare(`UPDATE tasks SET routing_json = ? WHERE id = ?`)
+      .run(JSON.stringify({ quotaRetryCount: 1 }), CHAIN.taskId);
+    ledgerSettleDispatch(CHAIN.taskId, 'needs_input', '需要人工确认');
     expect(getTask(CHAIN.taskId)!.status).toBe('waiting_human');
     expect(quotaCount(CHAIN.taskId)).toBe(0);
   });
+});
 
-  it('迟到失败钩子（行已排队 assigned）→ 不覆盖排队行、不重复通知', () => {
+describe('ledgerSettleDispatch usage 累积（配额失败也真实发生）', () => {
+  it('配额失败 → 任务 failed，但 actualTokens 照常累积（本轮消耗不丢）', () => {
     ledgerInsertDispatch({ ...CHAIN, sessionId });
-    ledgerSettleDispatch(CHAIN.taskId, 'failed', quotaErrorText(null)); // 调度 → assigned
-    const scheduled = getTask(CHAIN.taskId)!.scheduledAt;
-
-    // 迟到的第二个失败钩子（含非配额文本）——不得把 assigned 打回 failed
-    ledgerSettleDispatch(CHAIN.taskId, 'failed', '连接中断：terminated');
-
+    ledgerSettleDispatch(CHAIN.taskId, 'failed', quotaErrorText(null), { promptTokens: 10, completionTokens: 5 });
     const row = getTask(CHAIN.taskId)!;
-    expect(row.status).toBe('assigned');
-    expect(row.scheduledAt).toBe(scheduled);
-    expect(quotaNotices(CHAIN.taskId)).toHaveLength(1);
+    expect(row.status).toBe('failed');
+    expect(row.actualTokens).toBe(15);
+  });
+
+  it('失败清计数 → routing_json 不再保留 quotaRetryCount（不再有排队信封）', () => {
+    ledgerInsertDispatch({ ...CHAIN, sessionId });
+    getDb()
+      .prepare(`UPDATE tasks SET routing_json = ? WHERE id = ?`)
+      .run(JSON.stringify({ quotaRetryCount: 2 }), CHAIN.taskId);
+    ledgerSettleDispatch(CHAIN.taskId, 'failed', quotaErrorText(null), { promptTokens: 5, completionTokens: 5 });
+    const raw = getDb()
+      .prepare('SELECT routing_json FROM tasks WHERE id = ?')
+      .get(CHAIN.taskId) as { routing_json: string | null };
+    const parsed = JSON.parse(raw.routing_json ?? '{}') as { quotaRetryCount?: unknown };
+    expect(parsed.quotaRetryCount).toBeUndefined();
+    expect(getTask(CHAIN.taskId)!.actualTokens).toBe(10);
   });
 });

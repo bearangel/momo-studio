@@ -35,11 +35,10 @@ import { scheduleExtraction } from '../memory/extraction';
 import { resolveMaxToolCalls } from '../settings/crud';
 import { notifyExecutor } from '../task/executor';
 import {
-  handleQuotaFailureSettle,
-  isQuotaLimitError,
   resetQuotaRetryCount,
 } from '../task/quota-resume';
 import { clearLaneIfMatch } from './session-lane';
+import { chainFailureReason } from './chain-failure-text';
 // browser 工具 IPC 桥（主机验收 P0 修复）：子进程 browser-op 请求在此路由到
 // 主进程真实编排面（BrowserManager 只能活在主进程），见 browser/op-router.ts
 import { routeBrowserOp } from '../browser/op-router';
@@ -868,26 +867,11 @@ export class AgentRunner {
     // 不覆盖为 cancelled，paused 语义保留给「恢复」入口
     if (row.status === 'paused') return;
     const failed = taskEndInfo?.error !== undefined || active.lastFinish?.finishReason === 'error';
-    // 配额受限自动续跑（2026-11-04 事故）：dispatch 簿记行的 429 配额失败不落
-    // 终态 failed——handleQuotaFailureSettle 排 assigned + scheduled_at 走既有
-    // executor 放行链。与 dispatch-task-ledger 的 task_reply 入口共用调度单点
-    // （幂等：先到者调度；后到者见 assigned/session_queued no-op，防覆盖/防重复通知）。
-    if (row.origin === 'dispatch') {
-      const quotaErrText = failed ? (taskEndInfo?.error ?? active.lastFinish?.error ?? '') : null;
-      if (quotaErrText !== null && isQuotaLimitError(quotaErrText)) {
-        const quotaOutcome = handleQuotaFailureSettle(taskId, row, quotaErrText);
-        if (quotaOutcome !== 'fallthrough') return; // scheduled / pending：不落终态
-      } else if (failed && (row.status === 'assigned' || row.status === 'session_queued')) {
-        // 配额续跑已排队（task_reply 链路先到）——迟到 task-end 不覆盖排队行
-        logger.warn('task-end：配额续跑排队中的 dispatch 行收到错误，忽略（防覆盖）', {
-          taskId,
-        });
-        return;
-      } else {
-        // 成功 / 取消 / 非配额失败 / 配额预算耗尽——连续配额计数清零（幂等）
-        resetQuotaRetryCount(taskId);
-      }
-    }
+    // 2026-11-30 产品裁定（验收测试 1-6，范围 A）：派发链的 LLM 连接失败 / 配额上限
+    // 一律「失败并停止」——不再排配额自动续跑（2026-11-04 事故的续跑机器退役）；
+    // 失败原因经下方 failRun 落任务行，链终态后队长收到失败回执。主 agent 自己的
+    // 回合不在本分支内（仍保留「继续」补救）。
+    if (row.origin === 'dispatch') resetQuotaRetryCount(taskId);
     // v2 写路径收敛（§9.3 行1，Task 15）：in_progress → completed 直达边已删——
     //   - 正常收尾（stop）→ submitRun（两段式第一段：任务 submitted；dispatch
     //     链在 submitRun 入口直转落定函数，交回即完成直达 completed——
@@ -911,7 +895,8 @@ export class AgentRunner {
     }
     try {
       if (failed) {
-        failRun(taskId, taskEndInfo?.error ?? active.lastFinish?.error ?? 'agent 执行出错');
+        const reason = taskEndInfo?.error ?? active.lastFinish?.error ?? 'agent 执行出错';
+        failRun(taskId, row.origin === 'dispatch' ? chainFailureReason(reason) : reason);
       } else if (active.lastFinish?.finishReason === 'budget_exhausted') {
         // spec §4.3：预算耗尽独立结局——不是成功也不是 infra 异常；可 followup 减轻重派
         failRun(taskId, '工具预算耗尽（budget_exhausted）', 'budget_exhausted');
