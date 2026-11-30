@@ -106,4 +106,34 @@ describe('mcp-settings：设置块编排读写', () => {
       });
     }
   });
+  it('密钥环读取失败（保留现值）：库未动', async () => {
+    await saveMcpOAuthClientConfig('dape', { ...EMPTY_MCP_OAUTH_CLIENT_CONFIG, clientId: 'c1' });
+    const before = getMcpOAuthClientConfigJson('dape');
+    setKeychainImpl({
+      setSecret: async (k, v) => {
+        vault.set(k, v);
+      },
+      getSecret: async () => {
+        throw new Error('kdown');
+      },
+      deleteSecret: async (k) => {
+        vault.delete(k);
+      },
+    });
+    try {
+      await expect(saveMcpOAuthClientConfig('dape', { ...EMPTY_MCP_OAUTH_CLIENT_CONFIG, clientId: 'c2' })).rejects.toMatchObject({ code: 'keychain_unavailable' });
+      expect(getMcpOAuthClientConfigJson('dape')).toBe(before);
+    } finally {
+      // 换回正常 vault 实现，不污染后面的用例
+      setKeychainImpl({
+        setSecret: async (k, v) => {
+          vault.set(k, v);
+        },
+        getSecret: async (k) => vault.get(k) ?? null,
+        deleteSecret: async (k) => {
+          vault.delete(k);
+        },
+      });
+    }
+  });
 });
