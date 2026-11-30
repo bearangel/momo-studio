@@ -151,7 +151,7 @@ Expected: FAIL —— 默认选中首项、无提示行。
 
 - [ ] **Step 3: 实现**
 
-`QuestionBody` 用 `Set<string>`；提示行二态；`canSubmit` 按有无选项分支；`aria-label="回答"`；多选方形标记（14px / 圆角 3.5px / accent 填充 + 白色对勾），单选圆点（14px / 选中 4px accent 描边）。
+`QuestionBody` 用 `Set<string>`；提示行二态且放**动作区顶部**（卡体滚动，放选项下方会被滚出视口）；`canSubmit` 按有无选项分支；`aria-label="回答"`；多选方形标记（14px / 圆角 3.5px / accent 填充 + 白色对勾），单选圆点（14px / 选中 4px accent 描边）。
 
 - [ ] **Step 4: 跑测试看通过**
 Run: `cd renderer && npx pnpm@9.0.0 vitest run src/components/im/HumanRequestPanel.test.tsx`
