@@ -207,7 +207,8 @@ export async function resolveMcpAuthorization(
 /**
  * 直连模式（spec §8.1 步骤 0）：填了授权服务器元数据地址——不探测 MCP 端点、
  * 不取资源元数据；resource 用规范化端点地址；scope 只看设置与授权服务器元数据。
- * 读取失败（含元数据缺字段与端点准入拒绝）按 brief 包成带轨迹的 discovery_failed。
+ * 失败口径：端点准入拒绝保留 insecure_endpoint 原码并在 headline 附原消息；
+ * 取不到文档 / 缺必需字段才包成 discovery_failed——两者都经 failWithTrace 带上轨迹。
  */
 async function resolveViaDirectMetadata(
   target: McpAuthorizationTarget,
@@ -254,8 +255,7 @@ async function resolveViaDiscovery(
   const wwwAuthenticate = probe === null ? null : probe.wwwAuthenticate;
   const hintUrl = wwwAuthenticate === null ? null : parseResourceMetadataUrl(wwwAuthenticate);
   const challengeScope = wwwAuthenticate === null ? null : parseChallengeScope(wwwAuthenticate);
-  // 步骤 2：按候选取资源元数据（首个 authorization_servers 是数组的文档胜出）；
-  // 候选准入被拒（insecure_endpoint）不静默丢 trace——保留原码并带上已记的轨迹再抛
+  // 步骤 2：按候选取资源元数据（首个 authorization_servers 是数组的文档胜出）
   let hit: { url: string; doc: ResourceMetadataDocument } | null;
   try {
     hit = await fetchResourceMetadata(
@@ -264,7 +264,14 @@ async function resolveViaDiscovery(
       (url, result) => trace.push({ step: '资源元数据候选', url, result }),
     );
   } catch (err) {
-    if (err instanceof OAuthFailure && err.code === 'insecure_endpoint') {
+    // 任何 OAuthFailure 都带轨迹重抛并保留原码（准入拒绝 insecure_endpoint / 重定向超跳
+    // discovery_failed 同理）。准入在 onAttempt 之前抛，被拒 / 出错的候选只存在于
+    // err.detail 里——不补记进轨迹的话，重抛会用 trace 单行覆盖 detail，用户看不出
+    // 是哪个候选被拒。
+    if (err instanceof OAuthFailure) {
+      if (typeof err.detail === 'string') {
+        trace.push({ step: '资源元数据候选', url: err.detail, result: err.message });
+      }
       throw failWithTrace(err.code, err.message, trace);
     }
     throw err;

@@ -248,9 +248,26 @@ describe('resolveMcpAuthorization / resourceMetadataCandidates / probeMcpChallen
     expect(err).toBeInstanceOf(OAuthFailure);
     const failure = err as OAuthFailure;
     expect(failure.code).toBe('discovery_failed');
-    // detail 是单行轨迹：探测步骤与其错误类别都在列
-    expect(failure.detail).toContain('探测 MCP 端点');
-    expect(failure.detail).toContain('网络错误');
+    // detail 是单行轨迹：探测步骤与错误类别绑定在同一条上（「step：url → result」形态，
+    // 探测误报「超时」而候选仍是「网络错误」时这条会红）
+    expect(failure.detail).toContain(`「探测 MCP 端点：${closedUrl} → 网络错误」`);
+  });
+
+  it('发现模式的候选准入被拒：保留 insecure_endpoint，且 message 里有被拒的候选地址', async () => {
+    // 401 头把发现引向一个非回环 http 的元数据地址：准入在 onAttempt 之前抛，
+    // 被拒地址只存在于原错误的 detail 里——补记进轨迹后不得被 trace 单行覆盖
+    mcpChallenge = {
+      status: 401,
+      headers: {
+        'www-authenticate': 'Bearer resource_metadata="http://example.com/.well-known/oauth-protected-resource"',
+      },
+    };
+    const err = await resolveMcpAuthorization({ url: `${base}/dape/mcp/mcp` }, { scope: '', authServerMetadataUrl: '' }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(OAuthFailure);
+    const failure = err as OAuthFailure;
+    expect(failure.code).toBe('insecure_endpoint');
+    expect(failure.message).toContain('http://example.com/.well-known/oauth-protected-resource');
+    expect(failure.message).toContain('资源元数据候选');
   });
 
   it('候选解析失败退化为追加式一条', () => {
