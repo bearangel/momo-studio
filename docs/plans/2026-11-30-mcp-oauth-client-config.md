@@ -205,8 +205,8 @@ export interface McpOAuthClientConfigView extends McpOAuthClientConfig { hasClie
 /** clientSecret 三态：undefined = 保留现值；null 或空串 = 清除；非空字符串 = 写入 */
 export interface McpOAuthClientConfigInput extends McpOAuthClientConfig { clientSecret?: string | null; }
 export const EMPTY_MCP_OAUTH_CLIENT_CONFIG: Readonly<McpOAuthClientConfig>;
-export function isMcpOAuthClientConfigInput(value: unknown): value is McpOAuthClientConfigInput;
-/** trim 并校验；不合法抛 OAuthFailure('invalid_oauth_config', <指明字段>) */
+export function isMcpOAuthClientConfigInput(value: unknown): value is McpOAuthClientConfigInput;   // 四个字符串字段必须都在且都是字符串
+/** trim 并校验（scope 按空白切分后以单个空格拼回）；不合法抛 OAuthFailure('invalid_oauth_config', <指明字段>) */
 export function validateMcpOAuthClientConfig(raw: McpOAuthClientConfig): McpOAuthClientConfig;
 /** 只接受 http://127.0.0.1:端口/路径 或 http://localhost:端口/路径（无查询、无片段、无用户名密码）；否则 null */
 export function parseLoopbackRedirectUri(redirectUri: string): { host: '127.0.0.1' | 'localhost'; port: number; path: string } | null;
@@ -934,7 +934,8 @@ it('删除 MCP 定义时清掉它的 client_secret', async () => {
 it('IPC 层注册了授权失败监听，且失败载荷带 detail', () => {
   const src = read('electron/src/main/oauth/ipc.handlers.ts');
   expect(src).toContain('setAuthorizationFailureListener(');
-  expect(src.match(/detail:/g)?.length ?? 0).toBeGreaterThanOrEqual(2);
+  expect((src.match(/toFailurePayload\(/g) ?? []).length).toBeGreaterThanOrEqual(3);   // 定义 + 失败监听 + 绑定失败两处使用
+  expect(src).toContain('detail: failure.detail');
 });
 ```
 
