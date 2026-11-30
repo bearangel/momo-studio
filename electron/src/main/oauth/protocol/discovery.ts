@@ -108,7 +108,7 @@ async function drain(response: Response): Promise<void> {
 /** 单次 GET 的结果：拿到响应，或两次尝试均网络级失败（带最后一次的错误消息） */
 type FetchOnceResult = Response | { networkError: string };
 
-/** 一次发现读取的最终口径：最终非 3xx 响应的状态，或网络级失败的错误消息 */
+/** 一次发现读取的最终口径：拿到响应的状态（多跳重定向时为最后一跳），或网络级失败的错误消息 */
 type FetchOutcome = { status: number } | { networkError: string };
 
 /** 网络级瞬断（连接重置/超时拒绝）立即原样重试一次；HTTP 状态码不是异常，
@@ -151,6 +151,11 @@ async function getJsonFollowingValidatedRedirects(
       return null;
     }
     const response: Response = attempt;
+    // 拿到响应先回报状态，再判断是不是重定向 / Location 合不合法：「3xx 无
+    // Location」「非法 Location」两条落空路径由此如实按服务端返回的状态上报
+    // （而非被当成网络错误）。同一次请求只回调这一处；多跳时每跳都回调、最终
+    // 口径即最后一跳。重定向被拒与超跳数是上抛不是落空——异常直接传出。
+    onOutcome?.({ status: response.status });
 
     if (REDIRECT_STATUSES.has(response.status)) {
       await drain(response);
@@ -179,9 +184,6 @@ async function getJsonFollowingValidatedRedirects(
       continue;
     }
 
-    // 拿到最终非 3xx 响应：不论 2xx 与否都回报状态。JSON 解析失败不额外回调
-    // （状态已在上方回报），调用方按「有响应但不是 JSON」处理。
-    onOutcome?.({ status: response.status });
     if (!response.ok) {
       await drain(response);
       return null;
@@ -316,10 +318,11 @@ export async function fetchAuthorizationServerMetadata(
 
 /**
  * 逐个候选读取资源元数据（RFC 9728），命中即停：authorization_servers 是数组
- * 才算命中。每个候选都经 onAttempt 上报一次结果——'HTTP <status>'（拿到最终
- * 响应，不论是否可用；200 但非 JSON 也按状态口径）、'网络错误'（重试后仍失败，
- * 含重定向链不可用等拿不到最终响应的情形）、'缺少 authorization_servers'、
- * 命中时 'HTTP 200'。准入不合规的候选直接抛（与 discoverForResource 原状一致）。
+ * 才算命中。每个候选都经 onAttempt 上报一次结果——'HTTP <status>'（拿到响应
+ * 就按真实状态报，不论是否可用：非 2xx、200 但非 JSON、3xx 无 Location /
+ * 非法 Location 等落空都按状态口径）、'网络错误'（重试后仍网络级失败）、
+ * '缺少 authorization_servers'、'授权服务器均不可用'（accept 拒绝）、命中报
+ * 真实状态码。准入不合规的候选直接抛（与 discoverForResource 原状一致）。
  * 全部落空返回 null。
  *
  * accept 把「这份文档能不能用」交回调用方：传了 accept 时，数组命中后还要
@@ -342,11 +345,11 @@ export async function fetchResourceMetadata(
       outcomeRef.value = value;
     });
     if (raw === null) {
-      // 网络错误与 HTTP 状态按最终一次尝试的口径上报；无最终响应（3xx 无
-      // Location / 非法 Location）时 outcome 为空，与网络错误同类按不可用上报
+      // 按最终一次尝试的口径上报：拿到响应就报真实状态（含落空的畸形重定向
+      // 3xx），只有网络级失败报「网络错误」；outcome 缺失时防御式归入网络错误
       const observed = outcomeRef.value;
       const result =
-        observed === null || 'networkError' in observed ? '网络错误' : `HTTP ${observed.status}`;
+        observed !== null && 'status' in observed ? `HTTP ${observed.status}` : '网络错误';
       onAttempt?.(candidate, result);
       continue;
     }
@@ -361,7 +364,12 @@ export async function fetchResourceMetadata(
       onAttempt?.(candidate, '授权服务器均不可用');
       continue;
     }
-    onAttempt?.(candidate, 'HTTP 200');
+    // 命中上报真实状态码（2xx 非 200 也如实；outcome 缺失时防御式退回 200）
+    const observed = outcomeRef.value;
+    onAttempt?.(
+      candidate,
+      observed !== null && 'status' in observed ? `HTTP ${observed.status}` : 'HTTP 200',
+    );
     return { url: candidate, doc };
   }
   return null;

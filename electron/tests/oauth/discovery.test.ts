@@ -630,4 +630,57 @@ describe('parseChallengeScope / fetchResourceMetadata / fetchAuthorizationServer
     await expect(fetchAuthorizationServerMetadata(`${base}/meta/bad`)).rejects.toMatchObject({ code: 'discovery_failed' });
     await expect(fetchAuthorizationServerMetadata(`${base}/meta/html`)).rejects.toMatchObject({ code: 'discovery_failed' });
   });
+  it('fetchAuthorizationServerMetadata：非回环 http 直连被拒且零请求（准入在发请求之前）', async () => {
+    let calls = 0;
+    const countingFetch = (async () => {
+      calls += 1;
+      return new Response('{}', { status: 200 });
+    }) as unknown as FetchLike;
+    await expect(fetchAuthorizationServerMetadata('http://example.com/meta', countingFetch)).rejects.toMatchObject({ code: 'insecure_endpoint' });
+    expect(calls).toBe(0);
+  });
+  it('fetchResourceMetadata：候选网络级失败上报「网络错误」', async () => {
+    const abs = (p: string) => `${base}${p}`;
+    const seen: Array<[string, string]> = [];
+    const failingFetch = (async () => {
+      throw new TypeError('fetch failed');
+    }) as unknown as FetchLike;
+    const hit = await fetchResourceMetadata([abs('/x')], failingFetch, (u, r) => seen.push([u, r]));
+    expect(hit).toBeNull();
+    expect(seen).toEqual([[abs('/x'), '网络错误']]);
+  });
+  it('fetchResourceMetadata：候选准入不合规直接抛且零请求', async () => {
+    let calls = 0;
+    const countingFetch = (async () => {
+      calls += 1;
+      return new Response('{}', { status: 200 });
+    }) as unknown as FetchLike;
+    await expect(
+      fetchResourceMetadata(['http://example.com/.well-known/oauth-protected-resource'], countingFetch),
+    ).rejects.toMatchObject({ code: 'insecure_endpoint' });
+    expect(calls).toBe(0);
+  });
+  it('fetchResourceMetadata：畸形重定向（无 Location / 非法 Location）如实报 HTTP 状态', async () => {
+    routes['/r-no-loc'] = { status: 302, headers: {} };
+    // '://' 经核实会被 WHATWG 解析成相对路径（http://…/://）而非非法值，
+    // 这里用本套件既有用例验证过的真非法 Location（解析即抛）
+    routes['/r-bad-loc'] = { status: 302, headers: { location: 'http://[bad' } };
+    const abs = (p: string) => `${base}${p}`;
+    const seenNoLoc: Array<[string, string]> = [];
+    const hitNoLoc = await fetchResourceMetadata([abs('/r-no-loc')], fetch as unknown as FetchLike, (u, r) => seenNoLoc.push([u, r]));
+    expect(hitNoLoc).toBeNull();
+    expect(seenNoLoc).toEqual([[abs('/r-no-loc'), 'HTTP 302']]);
+    const seenBadLoc: Array<[string, string]> = [];
+    const hitBadLoc = await fetchResourceMetadata([abs('/r-bad-loc')], fetch as unknown as FetchLike, (u, r) => seenBadLoc.push([u, r]));
+    expect(hitBadLoc).toBeNull();
+    expect(seenBadLoc).toEqual([[abs('/r-bad-loc'), 'HTTP 302']]);
+  });
+  it('fetchResourceMetadata：命中上报真实状态码（2xx 非 200 也如实）', async () => {
+    routes['/ok201'] = { status: 201, body: { authorization_servers: [] } };
+    const abs = (p: string) => `${base}${p}`;
+    const seen: Array<[string, string]> = [];
+    const hit = await fetchResourceMetadata([abs('/ok201')], fetch as unknown as FetchLike, (u, r) => seen.push([u, r]));
+    expect(hit).not.toBeNull();
+    expect(seen).toEqual([[abs('/ok201'), 'HTTP 201']]);
+  });
 });
