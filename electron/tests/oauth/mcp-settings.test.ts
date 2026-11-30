@@ -67,11 +67,43 @@ describe('mcp-settings：设置块编排读写', () => {
     expect(readMcpOAuthClientConfig('dape').clientId).toBe('c2');
     await saveMcpOAuthClientConfig('dape', { ...EMPTY_MCP_OAUTH_CLIENT_CONFIG, clientId: 'c3', scope: 's1', redirectUri: 'http://127.0.0.1:8484/callback', authServerMetadataUrl: '' });
     expect(readMcpOAuthClientConfig('dape')).toEqual({ clientId: 'c3', scope: 's1', redirectUri: 'http://127.0.0.1:8484/callback', authServerMetadataUrl: '' });
+    // 全空（除 clientId）保存 = 把其余字段替换回空串——区分「整体替换」与「按字段合并」
+    await saveMcpOAuthClientConfig('dape', { ...EMPTY_MCP_OAUTH_CLIENT_CONFIG, clientId: 'c4' });
+    expect(readMcpOAuthClientConfig('dape')).toEqual({ clientId: 'c4', scope: '', redirectUri: '', authServerMetadataUrl: '' });
   });
-  it('校验失败不落库；未注册的 MCP 抛错；清除 secret 幂等', async () => {
-    await expect(saveMcpOAuthClientConfig('dape', { ...EMPTY_MCP_OAUTH_CLIENT_CONFIG, redirectUri: 'http://evil.com/x' })).rejects.toMatchObject({ code: 'invalid_oauth_config' });
+  it('校验失败不落库、不碰密钥环；未注册的 MCP 抛错；清除 secret 幂等', async () => {
+    await expect(saveMcpOAuthClientConfig('dape', { ...EMPTY_MCP_OAUTH_CLIENT_CONFIG, redirectUri: 'http://evil.com/x', clientSecret: 'x' })).rejects.toMatchObject({ code: 'invalid_oauth_config' });
     expect(getMcpOAuthClientConfigJson('dape')).toBeNull();
+    expect(vault.size).toBe(0);
     await expect(loadMcpOAuthClientConfigView('ghost')).rejects.toThrow(/MCP ghost 未注册/);
     await clearMcpOAuthClientSecret('ghost');
+  });
+  it('密钥环写入失败：设置回滚到保存前的值', async () => {
+    await saveMcpOAuthClientConfig('dape', { ...EMPTY_MCP_OAUTH_CLIENT_CONFIG, clientId: 'c1' });
+    setKeychainImpl({
+      setSecret: async () => {
+        throw new Error('kdown');
+      },
+      getSecret: async (k) => vault.get(k) ?? null,
+      deleteSecret: async (k) => {
+        vault.delete(k);
+      },
+    });
+    try {
+      await expect(saveMcpOAuthClientConfig('dape', { ...EMPTY_MCP_OAUTH_CLIENT_CONFIG, clientId: 'c2', clientSecret: 's' })).rejects.toMatchObject({ code: 'keychain_unavailable' });
+      expect(readMcpOAuthClientConfig('dape').clientId).toBe('c1');
+      expect(vault.get('oauth.mcp.dape.client_secret')).toBeUndefined();
+    } finally {
+      // 换回正常 vault 实现，不污染后面的用例
+      setKeychainImpl({
+        setSecret: async (k, v) => {
+          vault.set(k, v);
+        },
+        getSecret: async (k) => vault.get(k) ?? null,
+        deleteSecret: async (k) => {
+          vault.delete(k);
+        },
+      });
+    }
   });
 });

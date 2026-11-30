@@ -2,7 +2,8 @@
 //
 // MCP OAuth 设置块纯函数回归锁：trim 校验 / 回环回调地址解析 / 容错 JSON 读取 / 入参形状守卫。
 // 纯函数层，不需要 DB 与密钥环。
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { logger } from '../../src/main/logger';
 import {
   EMPTY_MCP_OAUTH_CLIENT_CONFIG,
   isMcpOAuthClientConfigInput,
@@ -15,6 +16,8 @@ describe('mcp-client-config：设置块纯函数', () => {
   it('校验：trim、空串即未设置', () => {
     expect(validateMcpOAuthClientConfig({ clientId: '  momo-studio ', scope: ' a  b ', redirectUri: '', authServerMetadataUrl: '' }))
       .toEqual({ clientId: 'momo-studio', scope: 'a b', redirectUri: '', authServerMetadataUrl: '' });
+    expect(() => validateMcpOAuthClientConfig({ ...EMPTY_MCP_OAUTH_CLIENT_CONFIG, clientId: 'c'.repeat(513) })).toThrow(/clientId/);
+    expect(validateMcpOAuthClientConfig({ ...EMPTY_MCP_OAUTH_CLIENT_CONFIG, clientId: 'c'.repeat(512) }).clientId).toHaveLength(512);
   });
   it('校验：回调地址覆盖只接受回环地址', () => {
     for (const bad of ['https://127.0.0.1:8484/callback', 'http://evil.com:8484/callback', 'http://127.0.0.1/callback', 'http://127.0.0.1:8484/callback?x=1', 'http://127.0.0.1:8484/callback#f', 'http://u:p@127.0.0.1:8484/callback', '127.0.0.1:8484/callback']) {
@@ -29,11 +32,22 @@ describe('mcp-client-config：设置块纯函数', () => {
     expect(() => validateMcpOAuthClientConfig({ ...EMPTY_MCP_OAUTH_CLIENT_CONFIG, scope: 'x'.repeat(1025) })).toThrow(/Scope/);
     expect(validateMcpOAuthClientConfig({ ...EMPTY_MCP_OAUTH_CLIENT_CONFIG, authServerMetadataUrl: 'http://127.0.0.1:9/meta' }).authServerMetadataUrl).toBe('http://127.0.0.1:9/meta');
   });
-  it('容错读取：NULL / 坏 JSON / 非对象 → 全空；缺键按空串', () => {
-    expect(parseMcpOAuthClientConfigJson(null)).toEqual(EMPTY_MCP_OAUTH_CLIENT_CONFIG);
-    expect(parseMcpOAuthClientConfigJson('{oops')).toEqual(EMPTY_MCP_OAUTH_CLIENT_CONFIG);
-    expect(parseMcpOAuthClientConfigJson('[1]')).toEqual(EMPTY_MCP_OAUTH_CLIENT_CONFIG);
-    expect(parseMcpOAuthClientConfigJson('{"clientId":"c"}')).toEqual({ clientId: 'c', scope: '', redirectUri: '', authServerMetadataUrl: '' });
+  it('容错读取：NULL / 坏 JSON / 非对象 → 全空；缺键按空串；坏值各 warn 一条', () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    try {
+      expect(parseMcpOAuthClientConfigJson(null)).toEqual(EMPTY_MCP_OAUTH_CLIENT_CONFIG);
+      expect(warnSpy).not.toHaveBeenCalled(); // NULL 是「未设置」，不是坏值，不 warn
+      expect(parseMcpOAuthClientConfigJson('{oops')).toEqual(EMPTY_MCP_OAUTH_CLIENT_CONFIG);
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(typeof warnSpy.mock.calls[0]?.[0]).toBe('string');
+      expect(parseMcpOAuthClientConfigJson('[1]')).toEqual(EMPTY_MCP_OAUTH_CLIENT_CONFIG);
+      expect(warnSpy).toHaveBeenCalledTimes(2);
+      expect(typeof warnSpy.mock.calls[1]?.[0]).toBe('string');
+      expect(parseMcpOAuthClientConfigJson('{"clientId":"c"}')).toEqual({ clientId: 'c', scope: '', redirectUri: '', authServerMetadataUrl: '' });
+      expect(warnSpy).toHaveBeenCalledTimes(2); // 合法 JSON 不触发告警
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
   it('入参守卫：非对象、字段类型错、clientSecret 类型错都拒绝', () => {
     expect(isMcpOAuthClientConfigInput(null)).toBe(false);
