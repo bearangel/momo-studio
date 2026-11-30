@@ -1,14 +1,17 @@
 // renderer/src/lib/board.test.ts
 // 看板列组装纯函数测试（看板重构 Task 9）：排序 NULLS-LAST / 泳道切分 / 过滤 / 组色映射。
 import { describe, expect, it } from 'vitest';
-import type { GroupRow, TaskRow } from '../ipc/types';
+import type { GroupRow, TaskOrigin, TaskRow } from '../ipc/types';
 import {
+  boardOrigins,
   filterBoardTasks,
   groupChipColor,
   groupColorHex,
   groupColorStyle,
+  isBoardOrigin,
   sortColumn,
   splitLanes,
+  TASK_ORIGINS,
 } from './board';
 import { isEditableStatus } from './board';
 
@@ -266,5 +269,32 @@ describe('isEditableStatus（编辑资格单源：进入执行管线即锁定，
 
   it.each(['completed', 'failed', 'cancelled'] as const)('终态 %s 不可编辑（走归档）', (status) => {
     expect(isEditableStatus(status)).toBe(false);
+  });
+});
+
+// ── P3 评审 M6 / M7：看板来源白名单的唯一口径与类型级覆盖 ─────────────────────
+
+describe('isBoardOrigin（看板来源白名单——P3-M7 收口黑白两套口径）', () => {
+  it.each(['user', 'peer_draft'] as const)('%s 是看板来源', (origin) => {
+    expect(isBoardOrigin(origin)).toBe(true);
+  });
+
+  it('dispatch 不是看板来源（派发链仍在 store 里供会话界面消费）', () => {
+    expect(isBoardOrigin('dispatch')).toBe(false);
+  });
+
+  it('boardOrigins() 与 TASK_ORIGINS 逐项一致（不各写一份名单）', () => {
+    expect(boardOrigins()).toEqual([...TASK_ORIGINS]);
+  });
+
+  // 类型级断言（P3-M6）：看板来源 = 全部 TaskOrigin 减去派发链。给 TaskOrigin 加新来源
+  // 而忘了决定它是不是看板来源（登记进 TASK_ORIGINS）时，下面的赋值不成立 → typecheck
+  // 失败。没有它，新来源会被看板查询静默滤掉。
+  it('TASK_ORIGINS 覆盖「全部 TaskOrigin − dispatch」（加新来源忘登记 → typecheck 失败）', () => {
+    const uncovered: never = null as unknown as Exclude<
+      TaskOrigin,
+      (typeof TASK_ORIGINS)[number] | 'dispatch'
+    >;
+    expect(uncovered).toBeNull(); // 运行时恒 null；类型不成立时上一行就编译失败
   });
 });

@@ -87,10 +87,33 @@ function mkGroup(partial: Partial<GroupRow> & Pick<GroupRow, 'id' | 'name'>): Gr
   };
 }
 
-// 归档任务 fixture：G1(已归档组) 两条 + 无组一条
+// 归档任务 fixture：G1(已归档组) 两条 + 无组一条 + 一条派发链（P3-M4：不进归档面）
 const T_IN_G1_A = mkTask({ id: 'T-0001aa', title: '归档任务甲', status: 'completed', groupId: 'g-1' });
 const T_IN_G1_B = mkTask({ id: 'T-0002bb', title: '归档任务乙', status: 'cancelled', groupId: 'g-1' });
 const T_NO_GROUP = mkTask({ id: 'T-0003cc', title: '归档任务丙', status: 'failed', archivedAt: T0 + 1000 });
+const T_DISPATCH = mkTask({
+  id: 'T-0004dd',
+  title: '归档派发链',
+  status: 'completed',
+  archivedAt: T0 + 2000,
+  origin: 'dispatch',
+});
+
+/**
+ * 服务端语义仿真（P3-M4）：archived:'only' 回归档行、否则回活跃行；带 origin 时只回该来源的行。
+ * 不带 origin 时**连派发行一并回**——于是「有没有来源过滤」在结果上区分得开（此前 mock 不看
+ * origin，过滤前后同结果，参数级断言锁不住行为）。
+ */
+function listByOrigin(getArchived: () => TaskRow[], getActive: () => TaskRow[] = () => []) {
+  return async (opts?: {
+    archived?: 'exclude' | 'only' | 'all';
+    origin?: string[];
+  }): Promise<TaskRow[]> => {
+    const rows = opts?.archived === 'only' ? getArchived() : getActive();
+    const want = opts?.origin;
+    return want === undefined ? rows : rows.filter((t) => want.includes(t.origin));
+  };
+}
 
 const GROUPS_ALL: GroupRow[] = [
   mkGroup({ id: 'g-1', name: '已归档组', position: 2048, archivedAt: T0 }),
@@ -118,7 +141,9 @@ function rowOf(title: string): HTMLElement {
 describe('ArchivePanel', () => {
   beforeEach(() => {
     (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
-    mockApi.task.list.mockReset().mockResolvedValue([T_IN_G1_A, T_IN_G1_B, T_NO_GROUP]);
+    mockApi.task.list.mockReset().mockImplementation(
+      listByOrigin(() => [T_IN_G1_A, T_IN_G1_B, T_NO_GROUP, T_DISPATCH]),
+    );
     mockApi.taskGroup.list.mockReset().mockResolvedValue(GROUPS_ALL);
     mockApi.task.listRecurrenceGroups.mockReset().mockResolvedValue([]);
     mockApi.taskGroup.unarchive
@@ -145,6 +170,8 @@ describe('ArchivePanel', () => {
     });
     expect(mockApi.taskGroup.list).toHaveBeenCalledWith('ws-1', { archived: 'all' });
 
+    // 派发链不在归档面（P3-M4：查询带来源过滤；mock 在来源缺省时会回派发行）
+    expect(screen.queryByText(/归档派发链/)).toBeNull();
     expect(screen.getByText(/归档任务甲/)).toBeInTheDocument();
     expect(screen.getByText('#T-0001 · 归档任务甲')).toBeInTheDocument();
     // 组名列：g-1 → 已归档组；无组行 → 未分组（过滤下拉 option 与行内单元格同名，按多数断言）
@@ -205,17 +232,14 @@ describe('ArchivePanel', () => {
 
   it('恢复整组 select：选已归档组 → 一次 taskGroup.unarchive（组+任务一体），面板重拉且看板任务刷新', async () => {
     // task.list 按参数分派：archived:'only' → 面板归档行；无 archived → task.store.load 全量
-    let archivedRows: TaskRow[] = [T_IN_G1_A, T_IN_G1_B, T_NO_GROUP];
+    let archivedRows: TaskRow[] = [T_IN_G1_A, T_IN_G1_B, T_NO_GROUP, T_DISPATCH];
     let activeRows: TaskRow[] = [];
-    // 派发链查询单列（task.store.load 两查）——回 []，否则恢复后的看板任务会在 store 里重复
-    mockApi.task.list.mockReset().mockImplementation(
-      async (opts?: { archived?: 'exclude' | 'only' | 'all'; origin?: string[] }) =>
-        opts?.origin?.includes('dispatch') ? [] : opts?.archived === 'only' ? archivedRows : activeRows,
-    );
+    // 服务端语义仿真（P3-M4）：带来源过滤只回非派发行、不带则连派发行一并回
+    mockApi.task.list.mockReset().mockImplementation(listByOrigin(() => archivedRows, () => activeRows));
     // 服务端语义仿真：unarchive 落库后，两类 list 查询自然返回恢复后的数据
     mockApi.taskGroup.unarchive.mockReset().mockImplementation(async (gid: string) => {
       if (gid !== 'g-1') throw new Error('未知组');
-      archivedRows = [T_NO_GROUP];
+      archivedRows = [T_NO_GROUP, T_DISPATCH];
       activeRows = [{ ...T_IN_G1_A, archivedAt: null }, { ...T_IN_G1_B, archivedAt: null }];
       return mkGroup({ ...GROUPS_ALL[0]!, archivedAt: null });
     });
@@ -235,7 +259,8 @@ describe('ArchivePanel', () => {
       expect(screen.queryByText(/归档任务乙/)).not.toBeInTheDocument();
     });
     expect(screen.getByText(/归档任务丙/)).toBeInTheDocument();
-    // 恢复后的归档重拉同样带来源过滤（归档的派发链不进归档面板）
+    // 恢复后的归档重拉同样带来源过滤（P3-M4：派发行留在归档里但界面不显示）
+    expect(screen.queryByText(/归档派发链/)).toBeNull();
     expect(mockApi.task.list).toHaveBeenCalledWith({
       workspaceId: 'ws-1',
       archived: 'only',

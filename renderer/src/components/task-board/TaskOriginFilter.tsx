@@ -1,11 +1,10 @@
 // renderer/src/components/task-board/TaskOriginFilter.tsx
 //
 // 来源多选下拉（2026-11-12 看板治理，预览 v2 批准定值）：
-//   - 按钮摘要：全选 →「来源：全部」（中性 pill 样式）；部分选择 →
-//     「来源：用户任务 + 平行草稿」（border-focus + bg-surface-active 高亮）
+//   - 按钮摘要：两项全选 →「来源：全部」（中性 pill 样式）；部分选择 → 全名按固定序用
+//     ' + ' 连接（如「来源：用户任务」，border-focus + bg-surface-active 高亮）
 //   - popover：两项复选（TASK_ORIGINS 固定序——派发链摘出任务看板 P3 删去「编排任务」）
-//     + 至少保留一项守卫（仅剩一项
-//     时该项禁点——防空看板）+ 底部说明行
+//     + 至少保留一项守卫（仅剩一项时该项禁点——防空看板）+ 底部说明行
 //   - 勾选集合经 onChange 上抛（TaskBoardView 持久化 + task.store 查询级过滤）
 //   - 关闭通道：全屏遮罩点击 / Escape / 勾选后保持开（多选语义——连续勾选）
 import { useEffect, useState } from 'react';

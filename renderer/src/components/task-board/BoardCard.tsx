@@ -263,22 +263,22 @@ export function BoardCard({ task, selected, onClick, groupChip }: BoardCardProps
           >
             {/* 顶置开关（迁移 050）：全状态可用；重复 pin 刷新时间戳=重新压顶 */}
             <li>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setMenu(null);
-                    void handlePin(task.pinnedAt === null);
-                  }}
-                  className="flex w-full items-center gap-1.5 px-3 py-1 text-left hover:bg-surface-3"
-                >
-                  {task.pinnedAt === null ? (
-                    <Pin size={12} strokeWidth={1.75} aria-hidden />
-                  ) : (
-                    <PinOff size={12} strokeWidth={1.75} aria-hidden />
-                  )}
-                  {task.pinnedAt === null ? '顶置' : '取消顶置'}
-                </button>
-              </li>
+              <button
+                type="button"
+                onClick={() => {
+                  setMenu(null);
+                  void handlePin(task.pinnedAt === null);
+                }}
+                className="flex w-full items-center gap-1.5 px-3 py-1 text-left hover:bg-surface-3"
+              >
+                {task.pinnedAt === null ? (
+                  <Pin size={12} strokeWidth={1.75} aria-hidden />
+                ) : (
+                  <PinOff size={12} strokeWidth={1.75} aria-hidden />
+                )}
+                {task.pinnedAt === null ? '顶置' : '取消顶置'}
+              </button>
+            </li>
             {canReject && (
               <li>
                 <button

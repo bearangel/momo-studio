@@ -328,6 +328,7 @@ describe('GroupManageList', () => {
         mkTask({ id: 't-1', status: 'in_progress', groupId: 'g-a' }),
         mkTask({ id: 't-2', status: 'assigned', groupId: 'g-a' }),
         mkTask({ id: 't-3', status: 'completed', groupId: 'g-a' }), // 终态不计
+        mkTask({ id: 't-d1', status: 'in_progress', groupId: 'g-a', origin: 'dispatch' }), // 派发链不上看板：不计入 N（P3-M1 回归锁）
         mkTask({ id: 't-4', status: 'draft', groupId: 'g-b' }), // 他组不计
       ],
       selectedTaskId: null,

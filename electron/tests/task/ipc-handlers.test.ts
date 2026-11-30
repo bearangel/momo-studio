@@ -528,8 +528,8 @@ describe('task:create 带 groupId（看板分组落组）', () => {
   });
 });
 
-describe('D4 只读守卫：origin=dispatch 簿记行拒看板写通道', () => {
-  it('update/move/setPinned/transition/cancel/resume 对 dispatch 行 reject（人话报错），用户行不受影响', async () => {
+describe('D4 只读守卫：origin=dispatch 簿记行拒任务写通道', () => {
+  it('update/move/setPinned/transition/cancel/resume 对 dispatch 行 reject（人话报错，P3 后守卫是纵深防御），用户行不受影响', async () => {
     const d = insertTask({
       workspaceId: 'ws1',
       title: '编排子任务',
@@ -538,7 +538,7 @@ describe('D4 只读守卫：origin=dispatch 簿记行拒看板写通道', () => 
       status: 'in_progress',
     });
     const u = insertTask({ workspaceId: 'ws1', title: '用户任务', creatorUserId: '@owner:home' });
-    const guardMsg = /编排子任务由会话链管理，看板只读/;
+    const guardMsg = /派发链由会话链管理，不可从任务接口编辑/;
     await expect(handlers.get('task:update')!(undefined, d.id, { title: 'x' })).rejects.toThrow(guardMsg);
     await expect(
       handlers.get('task:move')!(undefined, d.id, { kind: 'group', groupId: null }),

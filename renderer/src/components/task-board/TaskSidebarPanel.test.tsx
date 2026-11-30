@@ -82,7 +82,15 @@ const WS: Workspace = {
 const ARCHIVED_TASKS = [
   mkTask({ id: 'T-a1', title: '归档一', status: 'completed', archivedAt: 1 }),
   mkTask({ id: 'T-a2', title: '归档二', status: 'failed', archivedAt: 2 }),
+  // P3-M4：派发链不在归档面——侧栏计数与归档面板都不该看到它
+  mkTask({ id: 'T-d1', title: '归档派发链', status: 'completed', archivedAt: 3, origin: 'dispatch' }),
 ];
+
+/** 服务端语义仿真（P3-M4）：带来源过滤只回该来源的行；不带则全量（含派发行） */
+function listByOrigin(all: TaskRow[]) {
+  return async (opts?: { origin?: string[] }): Promise<TaskRow[]> =>
+    opts?.origin === undefined ? all : all.filter((t) => opts.origin!.includes(t.origin));
+}
 
 const mockApi = {
   task: {
@@ -114,7 +122,7 @@ describe('TaskSidebarPanel（Task 14 重构：分组管理 + 归档入口）', (
   beforeEach(() => {
     (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
     setupStores();
-    mockApi.task.list.mockReset().mockResolvedValue(ARCHIVED_TASKS);
+    mockApi.task.list.mockReset().mockImplementation(listByOrigin(ARCHIVED_TASKS));
     // taskGroup.list 两态：默认活跃组；archived:'only' 无归档组（折叠区不渲染）
     mockApi.taskGroup.list.mockReset().mockImplementation(
       async (_ws: string, opts?: { archived?: 'exclude' | 'only' | 'all' }) =>
@@ -143,7 +151,7 @@ describe('TaskSidebarPanel（Task 14 重构：分组管理 + 归档入口）', (
         origin: ['user', 'peer_draft'],
       });
     });
-    // 计数 = 归档任务数（2）
+    // 计数 = 归档任务数（2）——fixture 里的派发行 T-d1 被来源过滤掉，否则会是 3（P3-M4）
     expect(await screen.findByRole('button', { name: '归档 2' })).toBeInTheDocument();
   });
 

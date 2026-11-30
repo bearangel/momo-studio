@@ -53,6 +53,7 @@ import { useTaskStore } from '../../stores/task.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { ipc } from '../../ipc/client';
 import { hasOpenCycle } from '../../lib/cycle-rows';
+import { isBoardOrigin } from '../../lib/board';
 import { IconButton } from '../ui/IconButton';
 import { RichComposer, type RichComposerHandle } from './RichComposer';
 import {
@@ -493,7 +494,7 @@ export function MentionInput() {
       ? tasks
           .filter(
             (t) =>
-              t.origin !== 'dispatch' &&
+              isBoardOrigin(t.origin) &&
               MENU_STATUSES.includes(t.status) &&
               (!effQuery ||
                 t.id.toLowerCase().includes(effQuery.toLowerCase()) ||

@@ -106,6 +106,7 @@ describe('GroupMenu 删除分组', () => {
       tasks: [
         mkTask({ id: 't-1', status: 'in_progress', groupId: 'g-a' }),
         mkTask({ id: 't-2', status: 'completed', groupId: 'g-a' }), // 删除时终态也转移，N 全状态计
+        mkTask({ id: 't-d1', status: 'in_progress', groupId: 'g-a', origin: 'dispatch' }), // 派发链不上看板：转移数不计（P3-M1 回归锁）
         mkTask({ id: 't-3', status: 'draft', groupId: 'g-b' }), // 他组不计
       ],
       selectedTaskId: null,

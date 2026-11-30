@@ -72,11 +72,16 @@ const mockApi = {
   },
 };
 
-/** 两查分流（P3：task.store.load = 看板查询 + 派发链查询）：派发链查询（origin 含 'dispatch'）默认回 []，
- *  看板查询回夹具——否则两查都回同一夹具，store 里会出现重复行 */
-function listByOrigin(board: TaskRow[]) {
-  return async (opts?: { origin?: string[] }): Promise<TaskRow[]> =>
-    opts?.origin?.includes('dispatch') ? [] : board;
+/** 两查分流（P3：task.store.load = 看板查询 + 派发链查询）：按传入来源过滤（服务端语义）——
+ *  看板查询只回非派发行、派发链查询只回派发行，两查都从同一批夹具里取，store 合并后是全集。
+ *  此前是「派发链查询恒回 []、看板查询回整批（含派发行）」：派发行实际经看板查询进 store，
+ *  与生产路径不符（P3-M2）。 */
+function listByOrigin(all: TaskRow[]) {
+  return async (opts?: { origin?: string[] }): Promise<TaskRow[]> => {
+    const want = opts?.origin;
+    if (want === undefined) return all;
+    return all.filter((t) => want.includes(t.origin));
+  };
 }
 /** 只看「看板查询」的调用（滤掉派发链查询） */
 function boardCalls(): Array<Record<string, unknown>> {
@@ -376,21 +381,25 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
   });
 
   // 派发链摘出任务看板 P3：派发行仍在 store 里（会话界面要读），看板只读 selectBoardTasks
-  it('store 里有派发行：不渲染为卡片，并发计数只算用户行', async () => {
+  it('store 里有派发行：不渲染为卡片，并发/排队计数只算用户行', async () => {
     const fixture = [
       mkTask({ id: 'i1', title: '用户执行中', status: 'in_progress', priority: 5 }),
       mkTask({ id: 'd1', title: '编排执行中', status: 'in_progress', priority: 5, origin: 'dispatch' }),
       mkTask({ id: 'a1', title: '用户排队', status: 'assigned', priority: 5 }),
+      mkTask({ id: 'd2', title: '编排排队', status: 'assigned', priority: 5, origin: 'dispatch' }),
     ];
     mockApi.task.list.mockImplementation(listByOrigin(fixture));
     useTaskStore.setState({ tasks: fixture, currentWorkspaceId: 'ws-1' });
     render(<TaskBoardView workspaceId="ws-1" />);
-    // active=1 / queued=1（只剩用户行）
+    // active=1 / queued=1（只剩用户行——在跑与排队的派发行都不计）
     expect(await screen.findByText(/并发.*1.*\/.*3.*排队.*1/)).toBeInTheDocument();
-    // 派发行仍在 store（回归锁 4），但不上板、没有「编排」chip
+    // 派发行仍在 store（两查合并的回归锁在 task.store.test.ts「合并后 tasks 仍含派发链」），
+    // 但不上板、没有「编排」chip
     expect(useTaskStore.getState().tasks.map((t) => t.id)).toContain('d1');
+    expect(useTaskStore.getState().tasks.map((t) => t.id)).toContain('d2');
     expect(screen.getByText(/用户执行中/)).toBeInTheDocument();
     expect(screen.queryByText(/编排执行中/)).toBeNull();
+    expect(screen.queryByText(/编排排队/)).toBeNull();
     expect(screen.queryByText('编排', { exact: true })).toBeNull();
   });
 
@@ -629,18 +638,33 @@ describe('TaskBoardView 来源多选过滤（查询级）', () => {
     expect(screen.getByRole('button', { name: /当前：用户任务/ })).toBeInTheDocument();
   });
 
-  it('非法存储回退全选：垃圾 JSON / 空数组 → 看板查询带非派发全集（空看板永不因脏存储出现）', async () => {
-    window.localStorage.setItem('kanban-origin-filter', '{oops');
-    render(<TaskBoardView workspaceId="ws-1" />);
-    await waitFor(() => expect(mockApi.task.list).toHaveBeenCalled());
-    expect(boardCalls()[0]).toMatchObject({ origin: ['user', 'peer_draft'] });
-  });
+  it.each(['{oops', '[]'])(
+    '非法存储回退全选：%s → 看板查询带非派发全集（空看板永不因脏存储出现）',
+    async (raw) => {
+      const task = mkTask({ id: 't1', title: '回退后仍可见', status: 'pending', priority: 5 });
+      mockApi.task.list.mockImplementation(listByOrigin([task]));
+      window.localStorage.setItem('kanban-origin-filter', raw);
+      render(<TaskBoardView workspaceId="ws-1" />);
+      // 行为断言（P3-M3）：不是空看板、摘要回显「全部」（此前只断言了查询参数）
+      expect(await screen.findByText(/回退后仍可见/)).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: '按任务来源筛选（当前：全部）' }),
+      ).toBeInTheDocument();
+      expect(boardCalls()[0]).toMatchObject({ origin: ['user', 'peer_draft'] });
+    },
+  );
 
   // 旧偏好里可能存着已删除的「编排任务」选项（派发链摘出任务看板 P3）：读时剔除
-  it('旧偏好 ["dispatch"] → 剔除后为空、回落全部：看板查询带非派发全集', async () => {
+  it('旧偏好 ["dispatch"] → 剔除后为空、回落全部：卡片照常渲染、摘要「全部」', async () => {
+    const task = mkTask({ id: 't1', title: '回退后仍可见', status: 'pending', priority: 5 });
+    mockApi.task.list.mockImplementation(listByOrigin([task]));
     window.localStorage.setItem('kanban-origin-filter', JSON.stringify(['dispatch']));
     render(<TaskBoardView workspaceId="ws-1" />);
-    await waitFor(() => expect(boardCalls().length).toBeGreaterThan(0));
+    // 行为断言（P3-M3）：不是空看板、摘要不是空串
+    expect(await screen.findByText(/回退后仍可见/)).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: '按任务来源筛选（当前：全部）' }),
+    ).toBeInTheDocument();
     expect(boardCalls()[0]).toMatchObject({ origin: ['user', 'peer_draft'] });
   });
 

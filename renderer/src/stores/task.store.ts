@@ -20,7 +20,7 @@ import { create } from 'zustand';
 import { ipc } from '../ipc/client';
 import type { BoardColumnKey } from '../ipc/board-columns';
 import type { TaskCreateBatchResult, TaskCreateInput, TaskOrigin, TaskRow, TaskStatus } from '../ipc/types';
-import { boardOrigins } from '../lib/board';
+import { boardOrigins, isBoardOrigin } from '../lib/board';
 
 /**
  * 乐观状态映射（看板重构 Task 10）：目标列 → 列代表状态。
@@ -44,7 +44,7 @@ const ensureInFlight = new Set<string>();
  */
 function resolveBoardOrigin(origin?: readonly TaskOrigin[]): TaskOrigin[] {
   const all = boardOrigins();
-  const given: TaskOrigin[] = origin === undefined ? [] : [...new Set(origin.filter((o) => o !== 'dispatch'))];
+  const given: TaskOrigin[] = origin === undefined ? [] : [...new Set(origin.filter(isBoardOrigin))];
   const isFullSet = given.length === 0 || (given.length === all.length && all.every((o) => given.includes(o)));
   return isFullSet ? all : given;
 }
@@ -58,7 +58,7 @@ function resolveBoardOrigin(origin?: readonly TaskOrigin[]): TaskOrigin[] {
 let boardCache: { source: TaskRow[]; result: TaskRow[] } = { source: [], result: [] };
 export function selectBoardTasks(state: TaskState): TaskRow[] {
   if (state.tasks !== boardCache.source) {
-    boardCache = { source: state.tasks, result: state.tasks.filter((t) => t.origin !== 'dispatch') };
+    boardCache = { source: state.tasks, result: state.tasks.filter((t) => isBoardOrigin(t.origin)) };
   }
   return boardCache.result;
 }
