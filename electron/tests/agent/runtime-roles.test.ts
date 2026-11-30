@@ -38,6 +38,7 @@ import {
   MECHANISM_TOOLS_BY_ROLE,
   mechanismToolsFor,
   MECHANISM_TOOL_NAMES,
+  subAgentRoundHint,
 } from '../../src/main/agent/runtime-roles';
 
 const tmpRoot = path.join(
@@ -354,5 +355,20 @@ describe('角色工具表与目录分层名单的关系（派发链摘出任务�
         expect(MECHANISM_TOOL_NAMES.has(tool), `${role} 表内的 ${tool} 不在名单里`).toBe(true);
       }
     }
+  });
+});
+
+describe('子 agent 回合提示（派发链摘出任务看板 P2 Task 7）', () => {
+  it('普通派发轮：做完即结束回合；裁决与失败两条通道', () => {
+    expect(subAgentRoundHint(false)).toBe(
+      '你正作为子 agent 执行主 agent 派发的一项任务。做完即结束回合——你的最后一条回复就是交回给主 agent 的结果，不需要调用任何提交工具。拿不定主意时用 request_adjudication 把问题呈报主 agent；确实无法完成时用 fail_task 说明原因。',
+    );
+  });
+
+  it('裁决通道已关闭（配额续跑轮）：不提 request_adjudication，只留失败通道', () => {
+    expect(subAgentRoundHint(true)).toBe(
+      '你正作为子 agent 执行主 agent 派发的一项任务。做完即结束回合——你的最后一条回复就是交回给主 agent 的结果，不需要调用任何提交工具；确实无法完成时用 fail_task 说明原因。',
+    );
+    expect(subAgentRoundHint(true)).not.toContain('request_adjudication');
   });
 });

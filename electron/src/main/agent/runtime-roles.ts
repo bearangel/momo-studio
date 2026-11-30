@@ -150,6 +150,20 @@ export function hasActiveBoardTask(input: { sessionId: string; agentInstanceId?:
   }
 }
 
+/**
+ * 子 agent 回合的系统提示尾部（派发链摘出任务看板 P2 §5.3；runChatLoop 在本回合带派发
+ * 上下文时追加）。交回即完成——子 agent 的交付就是最后一条回复，不调任何提交工具；
+ * 拿不定主意回头问主 agent，无法完成报失败。
+ * adjudicationClosed = true（配额续跑轮：裁决通道已关闭，见 resume.ts）时不提裁决通道。
+ */
+export function subAgentRoundHint(adjudicationClosed: boolean): string {
+  const head =
+    '你正作为子 agent 执行主 agent 派发的一项任务。做完即结束回合——你的最后一条回复就是交回给主 agent 的结果，不需要调用任何提交工具';
+  return adjudicationClosed
+    ? `${head}；确实无法完成时用 fail_task 说明原因。`
+    : `${head}。拿不定主意时用 request_adjudication 把问题呈报主 agent；确实无法完成时用 fail_task 说明原因。`;
+}
+
 /** 本 agent 是否为会话 leader（读 session_members，经既有 listSessionMembers——不自行写 SQL） */
 function isSessionLeader(sessionId: string, instanceId: string): boolean {
   return listSessionMembers(sessionId).some((m) => m.instanceId === instanceId && m.isLeader);

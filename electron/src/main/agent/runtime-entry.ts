@@ -64,6 +64,7 @@ import {
   MECHANISM_TOOL_NAMES,
   hasActiveBoardTask,
   mechanismToolsFor,
+  subAgentRoundHint,
   resolveRuntimeRoles,
   type RuntimeRoles,
 } from './runtime-roles';
@@ -1155,6 +1156,10 @@ export async function runChatLoop(
     ]);
 
   const taskHint = taskCtx ? formatTaskHint(taskCtx) : '';
+  // 子 agent 回合提示（派发链摘出任务看板 P2 §5.3 / Task 7）：带派发上下文的回合在系统
+  // 提示尾部明示「做完即结束回合、最后一条回复就是交回的结果」——取代「调提交工具交付」
+  const subAgentHint =
+    config.chainTaskId !== undefined ? subAgentRoundHint(config.adjudicationClosed === true) : '';
   // v2.2：三层记忆常驻注入（spec §6.3）——每轮现拉，UI 修改下一条消息即生效；
   // 子 agent（parentStreamSessionId 非空）不带会话记忆（fresh-session 语义对齐）
   const pinnedMem = await memory.getPinnedContext({
@@ -1172,7 +1177,14 @@ export async function runChatLoop(
   // mandate 尾段每轮基于 mandate 状态对象重写——
   // 「中途补充」与「未完成项」保持实时跨压缩存活
   const staticSystem =
-    ctx.systemPrompt + formatClockHint(new Date()) + formatWorkspaceHygieneHint() + budgetHint + dispatchHint + taskHint + pinnedMem.hint;
+    ctx.systemPrompt +
+    formatClockHint(new Date()) +
+    formatWorkspaceHygieneHint() +
+    budgetHint +
+    dispatchHint +
+    taskHint +
+    pinnedMem.hint +
+    subAgentHint;
   // v2.6.0 断点续跑：mandate.userBody 取重建段首条 user 消息正文（原回合指令）；
   // 首条非 user（dispatch 子流重建段可能 assistant 开头，T1 兜底语义）或重建段
   // 为空时回退 currentBody（恢复载荷的 body 兜底）

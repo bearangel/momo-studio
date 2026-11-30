@@ -27,7 +27,7 @@ import { insertSession, addSessionMember } from '../../src/main/storage/sessions
 import { insertTask, transitionTaskStatus } from '../../src/main/storage/tasks/repo';
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import { startRun, enterWaitingHuman, submitRun } from '../../src/main/task/lifecycle-runs';
-import { hasActiveBoardTask, MECHANISM_TOOL_NAMES } from '../../src/main/agent/runtime-roles';
+import { hasActiveBoardTask, MECHANISM_TOOL_NAMES, subAgentRoundHint } from '../../src/main/agent/runtime-roles';
 import { getSessionDispatchScope } from '../../src/main/agent/dispatch-wait';
 import { TaskTools } from '../../src/main/agent/tools/task-tools';
 import {
@@ -165,6 +165,16 @@ function seedRunningBoardTask(
   transitionTaskStatus(task.id, 'in_progress', { executionSessionId: sessionId });
   startRun(task.id, { trigger: 'initial', executionSessionId: sessionId });
   return task.id;
+}
+
+/** 读取 chatStream 各次调用收到的系统提示（messages[0].content） */
+function chatStreamSystemPrompts(): string[] {
+  const provider = vi.mocked(createLLMProvider).mock.results[0]!.value as {
+    chatStream: ReturnType<typeof vi.fn>;
+  };
+  return provider.chatStream.mock.calls.map((c) =>
+    String((c[0] as Array<{ role: string; content: string }>)[0]?.content),
+  );
 }
 
 /** 读取 chatStream 各轮调用收到的 tools 参数（按名字投影） */
@@ -591,6 +601,30 @@ describe('协作机制工具每轮可见面（P2 §5.3 / D2）', () => {
       expect(names).not.toContain('request_human');
       // 废弃别名对任何角色都不可见
       expect(names).not.toContain('complete_task');
+    });
+
+    it('派发回合的系统提示带子 agent 尾部；普通回合不带', async () => {
+      // 普通回合（单成员会话）
+      const config = makeConfig();
+      await runChatLoop(soloSess, '普通聊天', config, await makeContext(config));
+      // 派发回合
+      await runTaskChatLoop(
+        {
+          type: 'task-config',
+          taskId: 'T-chain-prompt-1',
+          executionSessionId: soloSess,
+          body: '子任务正文',
+          streamSessionId: 'sub-prompt-1',
+          dispatchContext: { fromAssignmentId: 'inst-solo', task_id: 'T-chain-prompt-1' },
+        },
+        config,
+        await makeContext(config),
+      );
+
+      const prompts = chatStreamSystemPrompts();
+      expect(prompts).toHaveLength(2);
+      expect(prompts[0]).not.toContain('你正作为子 agent');
+      expect(prompts[1]).toContain(subAgentRoundHint(false));
     });
   });
 });

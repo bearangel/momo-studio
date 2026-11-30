@@ -159,7 +159,7 @@ export function getBuiltinLoopToolDefs(): LLMToolDef[] {
   return [
     {
       name: 'reply_segment',
-      description: '长回复分段：把当前累积文本作为一段消息持久化，然后继续输出下一段。当回复超过约 3KB 或需要分阶段呈现时调用，避免长回复触发 PDU 截断丢失 thinking/tool_calls。最多 5 段。（注意：这不是任务完成工具——任务交付请用 submit_task）',
+      description: '长回复分段：把当前累积文本作为一段消息持久化，然后继续输出下一段。当回复超过约 3KB 或需要分阶段呈现时调用，避免长回复触发 PDU 截断丢失 thinking/tool_calls。最多 5 段。',
       inputSchema: {
         type: 'object',
         properties: {
