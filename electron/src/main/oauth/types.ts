@@ -141,3 +141,12 @@ export interface ConnectionView {
   expiresAt: string | null;
   source: OAuthConnectionSource;
 }
+
+/** 诊断轨迹单条（spec 2026-11-30 §8.7）：step 为面向用户的中文步骤名（如「探测 MCP 端点」） */
+export interface OAuthTraceEntry {
+  step: string;
+  url?: string;
+  result: string;
+}
+
+export type OAuthTrace = OAuthTraceEntry[];
