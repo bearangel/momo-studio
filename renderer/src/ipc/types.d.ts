@@ -2660,7 +2660,25 @@ export interface OAuthProviderPreset {
   input: OAuthProviderPresetInput;
 }
 
-/** OAuth 连接管理通道面（oauth/ipc.handlers.ts）——invoke 十一通道 + 推送两通道 */
+/** MCP OAuth 预注册客户端设置块——与 electron 端 McpOAuthClientConfig 对齐（跨进程独立定义，仅结构对齐） */
+export interface McpOAuthClientConfig {
+  clientId: string;
+  scope: string;
+  redirectUri: string;
+  authServerMetadataUrl: string;
+}
+
+/** oauth:getMcpClientConfig 返回形状：设置四项 + 是否存有 client secret（永不含 secret 原文） */
+export interface McpOAuthClientConfigView extends McpOAuthClientConfig {
+  hasClientSecret: boolean;
+}
+
+/** oauth:setMcpClientConfig 入参。clientSecret 三态：undefined = 保留现值；null 或空串 = 清除；非空字符串 = 写入 */
+export interface McpOAuthClientConfigInput extends McpOAuthClientConfig {
+  clientSecret?: string | null;
+}
+
+/** OAuth 连接管理通道面（oauth/ipc.handlers.ts）——invoke 十三通道 + 推送两通道 */
 export interface OAuthApiSurface {
   listConnections(): Promise<OAuthConnectionView[]>;
   getConnection(id: string): Promise<OAuthConnectionView | null>;
@@ -2675,6 +2693,10 @@ export interface OAuthApiSurface {
   /** Task 16：解除单服务器绑定（保留授权本体；授权本体走 disconnect 吊销） */
   unbindMcp(mcpName: string): Promise<void>;
   removeConnection(id: string): Promise<{ affectedMcpNames: string[] }>;
+  /** MCP 预注册客户端设置读取（未注册的 MCP 报错；未设置返回全空视图） */
+  getMcpClientConfig(mcpName: string): Promise<McpOAuthClientConfigView>;
+  /** MCP 预注册客户端设置整体替换（校验失败抛 invalid_oauth_config） */
+  setMcpClientConfig(mcpName: string, input: McpOAuthClientConfigInput): Promise<McpOAuthClientConfigView>;
   onAuthorizationChanged(callback: (payload: AuthorizationChangedPayload) => void): () => void;
   onConnectionsChanged(callback: (payload: { at: number }) => void): () => void;
 }

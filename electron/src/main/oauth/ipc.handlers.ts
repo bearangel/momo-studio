@@ -14,6 +14,8 @@ import {
 } from './service';
 import { beginAuthorizationForMcp, bindConnectionToMcp, unbindConnectionFromMcp } from './mcp-trigger';
 import { listPresets } from './presets';
+import { isMcpOAuthClientConfigInput } from './mcp-client-config';
+import { loadMcpOAuthClientConfigView, saveMcpOAuthClientConfig } from './mcp-settings';
 import { OAuthFailure } from './types';
 
 const AUTHORIZATION_CHANGED = 'oauth:authorizationChanged';
@@ -144,6 +146,17 @@ export function registerOAuthHandlers(): void {
   ipcMain.handle('oauth:removeConnection', (_evt, id: unknown) =>
     removeConnection(requireId(id, '连接 ID')),
   );
+
+  // MCP 预注册客户端设置读写——读视图只带 hasClientSecret 布尔，永不含 secret 原文；
+  // 写入先过形状守卫（畸形入参不得击穿到校验层），再交 saveMcpOAuthClientConfig
+  // 按三态语义（undefined 保留 / null 清除 / 非空写入）落库与密钥环
+  ipcMain.handle('oauth:getMcpClientConfig', (_evt, mcpName: unknown) =>
+    loadMcpOAuthClientConfigView(requireId(mcpName, 'MCP 名称')));
+  ipcMain.handle('oauth:setMcpClientConfig', (_evt, mcpName: unknown, input: unknown) => {
+    const name = requireId(mcpName, 'MCP 名称');
+    if (!isMcpOAuthClientConfigInput(input)) throw new OAuthFailure('invalid_oauth_config', 'OAuth 设置参数无效');
+    return saveMcpOAuthClientConfig(name, input);
+  });
 
   logger.info('OAuth IPC handlers 已注册');
 }

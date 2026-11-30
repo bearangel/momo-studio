@@ -28,4 +28,14 @@ describe('oauth 通道契约', () => {
     expect(types).toContain('OAuthApiSurface');
     expect(types).toContain('oauth: OAuthApiSurface');
   });
+
+  it('设置读写的两个通道两侧都有，且 renderer 类型面声明了对应方法', () => {
+    const main = extractChannels(read('electron/src/main/oauth/ipc.handlers.ts'));
+    expect(main).toContain('oauth:getMcpClientConfig');
+    expect(main).toContain('oauth:setMcpClientConfig');
+    const types = read('renderer/src/ipc/types.d.ts');
+    expect(types).toContain('getMcpClientConfig(mcpName: string): Promise<McpOAuthClientConfigView>');
+    expect(types).toContain('setMcpClientConfig(mcpName: string, input: McpOAuthClientConfigInput): Promise<McpOAuthClientConfigView>');
+    expect(types).toContain('interface McpOAuthClientConfigView extends McpOAuthClientConfig');
+  });
 });

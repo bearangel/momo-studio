@@ -365,7 +365,7 @@ const api: ApiSurface = {
       invoke('mcp:callTool', workspaceId, mcpName, toolName, args),
     stop: (workspaceId, mcpName) => invoke('mcp:stop', workspaceId, mcpName),
   },
-  // OAuth 模块（spec 2026-11-10）：连接管理十一通道 + 授权/列表两推送。
+  // OAuth 模块（spec 2026-11-10）：连接管理十三通道 + 授权/列表两推送。
   // 推送载荷最小化（authorizationChanged 带 pendingId/status，connectionsChanged
   // 仅 { at } 时间戳）——列表数据 renderer 收到后重拉，连接视图永不含令牌。
   oauth: {
@@ -382,6 +382,9 @@ const api: ApiSurface = {
     listBoundMcps: (id) => invoke('oauth:listBoundMcps', id),
     unbindMcp: (mcpName) => invoke('oauth:unbindMcp', mcpName),
     removeConnection: (id) => invoke('oauth:removeConnection', id),
+    // MCP 预注册客户端设置读写（视图只带 hasClientSecret 布尔，永不含 secret 原文）
+    getMcpClientConfig: (mcpName) => invoke('oauth:getMcpClientConfig', mcpName),
+    setMcpClientConfig: (mcpName, input) => invoke('oauth:setMcpClientConfig', mcpName, input),
     onAuthorizationChanged: (callback) => {
       const handler = (_e: IpcRendererEvent, payload: AuthorizationChangedPayload): void =>
         callback(payload);
