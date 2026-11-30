@@ -65,6 +65,7 @@ import { resolveCreateStatus } from '../../task/create-status';
 import { listMembers, listAgentDefinitions } from '../agent-queries';
 import { listTeams } from '../team';
 import { listSessionsByWorkspace, listSessionMembers } from '../../storage/sessions/repo';
+import { findOwnBoardTask } from '../runtime-roles';
 import type { LLMToolDef } from '../llm-provider';
 import type { RuntimeRole } from '../runtime-roles';
 import type { HumanOptionItem, ToolContext, ToolModule } from './types';
@@ -464,10 +465,11 @@ export function requestHumanFromAgent(input: {
   relatedTaskId?: string;
   contextNote?: string;
   /**
-   * 调用者是执行者（看板任务的执行 agent 提问：绑自己的任务并使之转等待）= true；
-   * 主 agent（队长代问 / 普通聊天）= false——只有被问的链已停下等决定才绑卡（见函数头注释）
+   * 调用者的 agent 实例 id（`ctx.agentInstanceId`）。用来算「调用者自己的看板任务」（执行者判据
+   * 与可见面同源：`findOwnBoardTask`）——绑卡按**被问的任务**判，不按调用者带什么角色判：
+   * 只有被问的是自己的看板任务、或已停下等决定的任务，才绑卡（见函数头注释）。
    */
-  callerIsExecutor: boolean;
+  callerInstanceId?: string;
 }): HumanRequestRow {
   const activeTask = listTasksRepo({ executionSessionId: input.sessionId })
     .filter((t) => !isTerminal(t.status))
@@ -481,28 +483,26 @@ export function requestHumanFromAgent(input: {
   if (input.relatedTaskId !== undefined && related === null) {
     throw new Error(`参数 "relatedTaskId" 指向的任务 ${input.relatedTaskId} 不存在`);
   }
-  const autoTask = activeTask;
-  // 终态链不绑卡（F-R1，见函数头注释）：显式 relatedTaskId 指向已终态的任务
-  // 时落会话级——不绑任务、不绑 run，也不回落到会话活动任务的自动绑定
-  //（那是另一条链，被问的不是它）
+  // 调用者自己的看板任务（执行者判据与可见面同源）。整分支评审 I-1：旧版按「调用者带执行者
+  // 角色」判绑卡——而团队目标看板任务里的队长必然同时是执行者（未指派 + 队长接待），规则在
+  // 这种设计内形态下失效；执行者的自动绑定还会落到会话里更新的在跑链上。
+  const ownBoardTask = findOwnBoardTask(input.sessionId, input.callerInstanceId);
+  // 被问的任务：显式 relatedTaskId 优先；否则调用者自己的看板任务；否则会话最新活动任务
+  const askedTask = related ?? ownBoardTask ?? activeTask;
+  // 绑卡规则（见函数头注释）：被问的任务非终态，且是「自己的看板任务」或「已停下等决定的
+  // 任务」才绑；终态（F-R1）、别人的在跑任务、在跑的派发链一律落会话级——不绑任务、不绑 run，
+  // 也不回落到别的任务的自动绑定（被问的不是它）
   const relatedTerminal = related !== null && isTerminal(related.status);
-  // 主 agent 代问：被问的链（显式 relatedTaskId，否则会话最新活动任务）已停下等决定才绑卡
-  const askedTask = related ?? autoTask;
-  const stoppedForDecision =
-    askedTask !== null && !isTerminal(askedTask.status) && STOPPED_FOR_DECISION.has(askedTask.status);
-  const unbound = relatedTerminal || !(input.callerIsExecutor || stoppedForDecision);
-  const boundTaskId = unbound ? null : (input.relatedTaskId ?? autoTask?.id ?? null);
-  const activeRun = autoTask ? getActiveRun(autoTask.id) : null;
-  // runId 绑定按 AL-R36 口径（见函数头注释）：被问链 = 该会话最新活动任务时
-  // 绑其活动运行（仍要求 run 属本会话）；被问链是其它链时不绑（显式 null）。
-  // 自动绑定路径维持原判定
-  const boundRunId = unbound
-    ? null
-    : input.relatedTaskId !== undefined && input.relatedTaskId !== autoTask?.id
-      ? null
-      : activeRun?.executionSessionId === input.sessionId
-        ? activeRun.id
-        : null;
+  const bindable =
+    askedTask !== null &&
+    !relatedTerminal &&
+    !isTerminal(askedTask.status) &&
+    (askedTask.id === ownBoardTask?.id || STOPPED_FOR_DECISION.has(askedTask.status));
+  const boundTaskId = bindable ? askedTask.id : null;
+  // runId 绑定按 AL-R36 口径（见函数头注释）：被问任务的活动运行属本会话时绑它
+  // （链的运行收尾时问题卡一并了结）；不属本会话（如别的执行会话里的链）不绑
+  const activeRun = boundTaskId !== null ? getActiveRun(boundTaskId) : null;
+  const boundRunId = activeRun?.executionSessionId === input.sessionId ? activeRun.id : null;
   // contextNote 与 manualAction.steps 并列并入 payloadJson（renderer 各自按键解析）
   const payload: Record<string, unknown> = {};
   if (input.steps) payload['manualAction'] = { steps: input.steps };
@@ -1345,8 +1345,8 @@ export class TaskTools implements ToolModule {
           typeof args.deadlineMinutes === 'number' ? args.deadlineMinutes : undefined;
         // P2 队长代问（spec §5.3）：relatedTaskId 绑链 + contextNote 队长加注——
         // 均为可选透传字段（普通提问缺席，走会话活动任务自动绑定）。
-        // 调用者身份：执行者绑自己的任务；主 agent 只对已停下等决定的链绑卡
-        //（子 agent 角色到不了这里——服务端角色闸已拒绝）
+        // 绑卡按被问的任务判：自己的看板任务 / 已停下等决定的任务才绑（子 agent 角色到不了
+        // 这里——服务端角色闸已拒绝）
         const relatedTaskId = parseStringArgOptional(args.relatedTaskId, 'relatedTaskId');
         const contextNote = parseStringArgOptional(args.contextNote, 'contextNote');
         const row = requestHumanFromAgent({
@@ -1359,7 +1359,7 @@ export class TaskTools implements ToolModule {
           ...(deadlineMinutes !== undefined ? { deadlineMinutes } : {}),
           ...(relatedTaskId !== undefined ? { relatedTaskId } : {}),
           ...(contextNote !== undefined ? { contextNote } : {}),
-          callerIsExecutor: ctx.mechanismRoles?.has('executor') === true,
+          callerInstanceId: ctx.agentInstanceId,
         });
         // {requestId, status:'waiting'} 即可——回合自然收尾，人答复后经
         // 【人工答复】系统消息唤醒继续（工具描述已向 LLM 声明该纪律）

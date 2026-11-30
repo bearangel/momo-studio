@@ -15,7 +15,7 @@
 //   - mechanismToolsFor 并集顺序稳定：先按角色序 leader → sub_agent → executor，
 //     再按各表内顺序，去重——同一角色组合在任何一轮都得到同一个数组
 import { getDb } from '../storage/db';
-import { listTasks } from '../storage/tasks/repo';
+import { listTasks, type TaskRow } from '../storage/tasks/repo';
 import { getActiveRun } from '../storage/tasks/runs-repo';
 import { isTerminal } from '../storage/tasks/state-machine';
 import { listSessionMembers } from '../storage/sessions/repo';
@@ -107,14 +107,22 @@ export function mechanismToolsFor(roles: RuntimeRoles): string[] {
  * 会话成员表（每调用至多一次）——零候选（库空）直接 false。
  */
 export function hasActiveBoardTask(input: { sessionId: string; agentInstanceId?: string }): boolean {
-  const { sessionId, agentInstanceId } = input;
+  return findOwnBoardTask(input.sessionId, input.agentInstanceId) !== null;
+}
+
+/**
+ * 本 agent 在该会话里「自己的看板任务」——执行者判据的唯一落点（可见面与代问绑卡共用，一义一名）：
+ * 该会话在跑的非派发任务中，指派给本实例、或未指派且本实例是该会话 `is_leader` 成员（团队目标 /
+ * 目标会话 / 无指派的任务由队长接待执行；跨节点承接行不写指派人，靠后半句），且活动 run 处于
+ * `running` 或 `waiting_human`。多条时取最新创建的一条。空会话 / 身份未知 → null；读库失败 → null
+ * （库未初始化静默，其余留痕——理由见下方 catch）。
+ */
+export function findOwnBoardTask(sessionId: string, agentInstanceId: string | undefined): TaskRow | null {
   // 空守卫先于任何读库：sessionId 空串等于不过滤（跨会话泄漏——与同类探针
   // getSessionDispatchScope 的空 id 守卫同一先例）；agentInstanceId 缺省 / 空串
-  // 拿不到「本 runtime 的身份」，指派比对无从做起——两者都保守 false
-  if (!sessionId) return false;
-  if (!agentInstanceId) return false;
-  // 库不可用 / 表缺失——保守视为无在跑任务，不阻塞 chat loop（读库失败留痕见
-  // 下方 catch：排障需要知道「探针为什么判了 false」）
+  // 拿不到「本 runtime 的身份」，指派比对无从做起——两者都保守 null
+  if (!sessionId) return null;
+  if (!agentInstanceId) return null;
   try {
     const candidates = listTasks({
       executionSessionId: sessionId,
@@ -124,25 +132,27 @@ export function hasActiveBoardTask(input: { sessionId: string; agentInstanceId?:
     // 会话队长只查一次（多条未指派任务不重复读成员表）
     let leaderChecked = false;
     let isLeader = false;
+    let own: TaskRow | null = null;
     for (const task of candidates) {
       if (isTerminal(task.status)) continue;
       const run = getActiveRun(task.id);
       if (!run || (run.status !== 'running' && run.status !== 'waiting_human')) continue;
       // 执行者级判据：先比指派人（纯内存比对），未指派才查会话队长
-      if (task.assigneeAgentId === agentInstanceId) return true;
-      if (task.assigneeAgentId == null) {
+      const isOwn = task.assigneeAgentId === agentInstanceId;
+      if (!isOwn && task.assigneeAgentId == null) {
         if (!leaderChecked) {
           isLeader = isSessionLeader(sessionId, agentInstanceId);
           leaderChecked = true;
         }
-        if (isLeader) return true;
       }
+      const ownTask = isOwn || (task.assigneeAgentId == null && isLeader);
+      if (ownTask && (own === null || task.createdAt > own.createdAt)) own = task;
     }
-    return false;
+    return own;
   } catch (err) {
-    // 库未初始化（tasks 表不存在）只出现在没跑迁移的测试环境——静默返回 false，
+    // 库未初始化（tasks 表不存在）只出现在没跑迁移的测试环境——静默返回 null，
     // 不刷 stderr；生产里迁移先于任何 agent 回合执行，读库失败一律走下面的留痕
-    if (!tasksTablePresent()) return false;
+    if (!tasksTablePresent()) return null;
     // 读库失败留痕（P2-R9：不再静默吞错）——保守视为无在跑任务、不阻塞 chat
     // loop，但排障需要知道「探针为什么判了 false」。stderr 单行：sessionId /
     // agentInstanceId / 错误消息（先例：runtime-entry 子进程侧变更账本降级留痕）。
@@ -150,7 +160,7 @@ export function hasActiveBoardTask(input: { sessionId: string; agentInstanceId?:
     process.stderr.write(
       `执行者探针读库失败（保守视为无在跑任务）: sessionId=${sessionId} agentInstanceId=${agentInstanceId} ${message}\n`,
     );
-    return false;
+    return null;
   }
 }
 

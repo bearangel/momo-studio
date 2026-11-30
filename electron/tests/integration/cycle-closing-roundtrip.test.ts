@@ -1605,7 +1605,6 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       kind: 'question',
       title: '验收口径',
       prompt: '按原口径验收吗？',
-      callerIsExecutor: false, // 队长代问（主 agent）
     });
     // 卡身份三键读库（修复环 1）：创建时快照不做数——库里的行才是权威。
     // F51（Task 13）：改走 repo 单点 getHumanRequest（camelCase 行），先断言

@@ -397,7 +397,6 @@ describe('④ 问题包卡带锚点引用', () => {
       prompt: 'A 还是 B？',
       contextNote: '链 X 的实现取舍',
       // 队长代问（主 agent）——非执行者
-      callerIsExecutor: false,
     });
 
     expect(row.taskId).toBeNull();
@@ -422,7 +421,6 @@ describe('④ 问题包卡带锚点引用', () => {
       title: '需要拍板',
       prompt: 'p',
       // 队长代问（主 agent）——非执行者
-      callerIsExecutor: false,
     });
     const barePayload = JSON.parse(bare.payloadJson ?? '{}') as {
       cycleRef?: { cycleNo: number; anchorRowId: number };
@@ -439,7 +437,6 @@ describe('④ 问题包卡带锚点引用', () => {
       prompt: 'p',
       relatedTaskId: 'T-q-chain',
       // 队长代问（主 agent）——非执行者
-      callerIsExecutor: false,
     });
     // 队长对在跑的链代问不绑卡（派发链摘出任务看板 P2 Task 6）——锚点引用与任务绑定正交：
     // 卡落会话级，cycleRef 照样在场
@@ -458,7 +455,6 @@ describe('④ 问题包卡带锚点引用', () => {
       prompt: 'p',
       contextNote: '备注',
       // 队长代问（主 agent）——非执行者
-      callerIsExecutor: false,
     });
     expect(row.taskId).toBeNull();
     const payload = JSON.parse(row.payloadJson ?? '{}') as Record<string, unknown>;

@@ -67,6 +67,8 @@ function seedCtx(sessionId: string, roles: RuntimeRole[] = ['executor']): ToolCo
     permissionConfig: { allowedTools: [], deniedTools: [] },
     creatorUserId: '@owner:home',
     mechanismRoles: new Set<RuntimeRole>(roles),
+    // 执行者身份（绑卡按「被问的任务是否自己的看板任务」判——seedRunningTask 的任务指派给它）
+    agentInstanceId: 'inst-exec',
   };
 }
 
@@ -76,6 +78,7 @@ function seedRunningTask(sessionId: string, bindRunToSession = true): { task: Ta
     workspaceId: 'ws1',
     title: '落地功能',
     creatorUserId: '@owner:home',
+    assigneeAgentId: 'inst-exec', // 指派给执行者（ctx.agentInstanceId = 'inst-exec'）
   });
   transitionTaskStatus(task.id, 'assigned');
   transitionTaskStatus(task.id, 'in_progress', { executionSessionId: sessionId });

@@ -24,7 +24,7 @@ import os from 'node:os';
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertTask, updateTask, getTask } from '../../src/main/storage/tasks/repo';
-import { insertSession } from '../../src/main/storage/sessions/repo';
+import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import { listByTask } from '../../src/main/storage/tasks/human-requests-repo';
 import { answerHuman, submitRun } from '../../src/main/task/lifecycle-runs';
@@ -60,6 +60,24 @@ const tmpRoot = path.join(
 /** 委派执行会话（真实行——human_requests.session_id 落点） */
 let execSessionId = '';
 
+/** 种一个 agent 实例（`session_members` 的成员 id 有外键——加会话成员前必须先有实例行） */
+function seedAgentInstance(inst: string): void {
+  getDb()
+    .prepare(
+      `INSERT INTO agent_definitions
+         (id, name, slug, version, runtime, system_prompt, default_tools, default_mcps,
+          default_skills, source, description, icon_emoji, model_provider_id, model_name, task_driven)
+       VALUES (?, ?, ?, '1.0.0', 'declarative', 'p', '[]', '[]', '[]', 'custom', '', '🤖', NULL, 'm', 1)`,
+    )
+    .run(inst, inst, inst);
+  getDb()
+    .prepare(
+      `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
+       VALUES (?, 'ws1', ?, ?)`,
+    )
+    .run(inst, inst, `agent-${inst}`);
+}
+
 beforeEach(() => {
   fs.mkdirSync(tmpRoot, { recursive: true });
   process.env.AP_USER_DATA_DIR = tmpRoot;
@@ -68,6 +86,10 @@ beforeEach(() => {
     .prepare(`INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, ?, ?, ?)`)
     .run('ws1', 'Test', '/tmp', '@owner:home');
   execSessionId = insertSession({ workspaceId: 'ws1', title: '委派执行', kind: 'task_execution' }).id;
+  // 生产形态：承接行不写指派人，执行 agent 经 createCollabSession 被标为会话队长——执行者
+  // 判据（runtime-roles findOwnBoardTask）与代问绑卡都靠它
+  seedAgentInstance('inst-worker');
+  addSessionMember(execSessionId, 'inst-worker', true);
 });
 
 afterEach(() => {
@@ -214,7 +236,7 @@ function askQuestion(): string {
     kind: 'question',
     title: '选数据库？',
     prompt: 'SQLite 还是 DuckDB？',
-    callerIsExecutor: true, // 承接任务的执行 agent 提问——绑自己的任务
+    callerInstanceId: 'inst-worker', // 承接任务的执行 agent 提问——绑自己的任务
   });
   return row.id;
 }

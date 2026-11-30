@@ -31,9 +31,10 @@ import {
   insertTask,
   getTask,
   transitionTaskStatus,
+  updateTask,
   type TaskRow,
 } from '../../src/main/storage/tasks/repo';
-import { insertSession } from '../../src/main/storage/sessions/repo';
+import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { getHumanRequest } from '../../src/main/storage/tasks/human-requests-repo';
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import {
@@ -105,6 +106,38 @@ function seedRunningTask(sessionId: string, origin: 'dispatch' | 'user'): TaskRo
   return task;
 }
 
+/** 种一个 agent 实例（`session_members` 的成员 id 有外键——加会话成员前必须先有实例行） */
+function seedAgentInstance(inst: string): void {
+  getDb()
+    .prepare(
+      `INSERT INTO agent_definitions
+         (id, name, slug, version, runtime, system_prompt, default_tools, default_mcps,
+          default_skills, source, description, icon_emoji, model_provider_id, model_name, task_driven)
+       VALUES (?, ?, ?, '1.0.0', 'declarative', 'p', '[]', '[]', '[]', 'custom', '', '🤖', NULL, 'm', 1)`,
+    )
+    .run(inst, inst, inst);
+  getDb()
+    .prepare(
+      `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
+       VALUES (?, 'ws1', ?, ?)`,
+    )
+    .run(inst, inst, `agent-${inst}`);
+}
+
+/** 看板任务（用户任务）跑起来；assignee = null 表示团队 / 会话目标——由会话队长接待执行 */
+function seedBoardTask(sessionId: string, assignee: string | null): TaskRow {
+  const task = insertTask({
+    workspaceId: 'ws1',
+    title: '看板任务',
+    creatorUserId: '@owner:home',
+    assigneeAgentId: assignee,
+  });
+  transitionTaskStatus(task.id, 'assigned');
+  transitionTaskStatus(task.id, 'in_progress', { executionSessionId: sessionId });
+  startRun(task.id, { trigger: 'initial', executionSessionId: sessionId });
+  return task;
+}
+
 beforeEach(() => {
   fs.mkdirSync(tmpRoot, { recursive: true });
   process.env.AP_USER_DATA_DIR = tmpRoot;
@@ -142,12 +175,13 @@ describe('request_human 的服务端角色闸（派发链摘出任务看板 P2�
   it('3) origin=user 任务执行者调用 → 正常创建 human_requests 行（不受 gating 影响）', async () => {
     const sess = insertSession({ workspaceId: 'ws1', title: '执行间', kind: 'task_execution' }).id;
     const task = seedRunningTask(sess, 'user');
+    updateTask(task.id, { assigneeAgentId: 'inst-exec' }); // 执行者判据：任务指派给本实例
 
     const out = JSON.parse(
       await tools.execute(
         'request_human',
         { kind: 'question', title: '确认方案', prompt: 'A 还是 B？' },
-        seedCtx(sess, task.id),
+        { ...seedCtx(sess, task.id), agentInstanceId: 'inst-exec' },
       ),
     );
 
@@ -273,6 +307,7 @@ describe('request_human 队长代问扩展（relatedTaskId / contextNote）', ()
   it('4c) 两字段缺席 → 与旧版行为一致（会话活动任务自动绑定 + payloadJson 保持旧形状）', async () => {
     const sess = insertSession({ workspaceId: 'ws1', title: '执行间', kind: 'task_execution' }).id;
     const task = seedRunningTask(sess, 'user');
+    updateTask(task.id, { assigneeAgentId: 'inst-exec' }); // 执行者判据：任务指派给本实例
 
     const out = JSON.parse(
       await tools.execute(
@@ -283,7 +318,7 @@ describe('request_human 队长代问扩展（relatedTaskId / contextNote）', ()
           prompt: '请去生产环境重启服务',
           steps: [{ id: 's1', label: '确认镜像' }],
         },
-        seedCtx(sess, task.id, ['executor']), // 执行者对自己任务提问（ctx 带本任务 id）——自动绑定走执行者路径
+        { ...seedCtx(sess, task.id, ['executor']), agentInstanceId: 'inst-exec' }, // 执行者对自己任务提问
       ),
     );
 
@@ -380,6 +415,78 @@ describe('request_human 队长代问扩展（relatedTaskId / contextNote）', ()
     const row = getHumanRequest(out.requestId)!;
     expect(row.taskId).toBe(chain.id);
     expect(row.runId).toBe(getActiveRun(chain.id)!.id);
+  });
+
+  // ── 整分支评审 I-1：「队长 + 执行者」叠加（团队目标看板任务的预期形态——未指派 + 队长接待）
+  // 与「执行者自动绑定」两种情形下，上一版规则失效：按「调用者带执行者角色」判绑卡，会让
+  // 队长对在跑的链代问时把链挂起（僵尸链）；执行者的自动绑定会落到会话里更新的在跑链上。
+  // 规则改为按**被问的任务**判：只有「调用者自己的看板任务」或「已停下等决定的任务」才绑卡。
+  it('4i) 队长同时是执行者、不带 relatedTaskId 代问 → 绑自己的看板任务，不碰在跑的链；链随后交回照常完成', async () => {
+    const sess = insertSession({ workspaceId: 'ws1', title: '团队执行会话', kind: 'task_execution' }).id;
+    seedAgentInstance('inst-leader');
+    addSessionMember(sess, 'inst-leader', true);
+    const board = seedBoardTask(sess, null); // 团队目标：无指派人，队长接待执行
+    const chain = seedRunningTask(sess, 'dispatch'); // 更晚创建的在跑链
+    expect(getTask(board.id)!.status).toBe('in_progress');
+    expect(getTask(chain.id)!.status).toBe('in_progress');
+
+    const out = JSON.parse(
+      await tools.execute(
+        'request_human',
+        { kind: 'question', title: '代问', prompt: '？' },
+        { ...seedCtx(sess, undefined, ['leader', 'executor']), agentInstanceId: 'inst-leader' },
+      ),
+    );
+
+    const row = getHumanRequest(out.requestId)!;
+    expect(row.taskId).toBe(board.id);
+    // 链没被挂起；生产路径交回即完成（修复前：卡绑到链、链转 waiting_human、完成回执被吞）
+    expect(getTask(chain.id)!.status).toBe('in_progress');
+    await completeDispatchChain(chain.id, { summary: '已交回' });
+    expect(getTask(chain.id)!.status).toBe('completed');
+  });
+
+  it('4j) 队长同时是执行者、relatedTaskId 指向在跑的链 → 落会话级；链不被挂起、随后交回照常完成', async () => {
+    const sess = insertSession({ workspaceId: 'ws1', title: '团队执行会话', kind: 'task_execution' }).id;
+    seedAgentInstance('inst-leader');
+    addSessionMember(sess, 'inst-leader', true);
+    seedBoardTask(sess, null);
+    const chain = seedRunningTask(sess, 'dispatch');
+
+    const out = JSON.parse(
+      await tools.execute(
+        'request_human',
+        { kind: 'question', title: '代问', prompt: '？', relatedTaskId: chain.id },
+        { ...seedCtx(sess, undefined, ['leader', 'executor']), agentInstanceId: 'inst-leader' },
+      ),
+    );
+
+    const row = getHumanRequest(out.requestId)!;
+    expect(row.taskId).toBeNull();
+    expect(row.runId).toBeNull();
+    expect(row.sessionId).toBe(sess);
+    expect(getTask(chain.id)!.status).toBe('in_progress');
+    await completeDispatchChain(chain.id, { summary: '已交回' });
+    expect(getTask(chain.id)!.status).toBe('completed');
+  });
+
+  it('4k) 纯执行者（任务指派给本实例）、会话里有更新的在跑链、不带 relatedTaskId → 绑自己的看板任务，不绑链', async () => {
+    const sess = insertSession({ workspaceId: 'ws1', title: '执行间', kind: 'task_execution' }).id;
+    const board = seedBoardTask(sess, 'inst-exec');
+    const chain = seedRunningTask(sess, 'dispatch');
+
+    const out = JSON.parse(
+      await tools.execute(
+        'request_human',
+        { kind: 'question', title: '确认方案', prompt: 'A 还是 B？' },
+        { ...seedCtx(sess, board.id, ['executor']), agentInstanceId: 'inst-exec' },
+      ),
+    );
+
+    const row = getHumanRequest(out.requestId)!;
+    expect(row.taskId).toBe(board.id);
+    expect(row.runId).toBe(getActiveRun(board.id)!.id);
+    expect(getTask(chain.id)!.status).toBe('in_progress');
   });
 });
 

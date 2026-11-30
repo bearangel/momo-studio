@@ -718,7 +718,6 @@ describe('receipt-delivery-flow 忙时注入与占道循环（AL-R9 / D20）', (
       title: '验收口径',
       prompt: '按原口径验收吗？',
       relatedTaskId: 't-2',
-      callerIsExecutor: false, // 队长代问（主 agent）
     });
     await expectWakeCount(1); // 前提自证：例外已叫起（下称 wake #1）
     // wake #1 派发完全落地（executeTask resolve 后 registerLane 注册车道、收口
