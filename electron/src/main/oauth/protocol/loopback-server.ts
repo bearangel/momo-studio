@@ -2,7 +2,8 @@
 //
 // 一次性回环回调服务器（RFC 8252 §7.3）。约束（spec §7.1/§10）：
 //   - 只 bind 127.0.0.1 / localhost，绝不 bind 0.0.0.0
-//   - 路径固定 /callback；state 不匹配 400 并继续等待（防误杀用户二次尝试）
+//   - 回调路径可配（缺省 /callback；预注册客户端的 redirect_uri 可能带 context 路径）；
+//     state 不匹配 400 并继续等待（防误杀用户二次尝试）
 //   - 命中后立即关连接；超时抛 authorization_timeout
 //   - 响应统一 `Connection: close`，避免 keep-alive 连接拖慢一次性服务器的 close()
 //   - 固定端口 EADDRINUSE 抛 redirect_port_in_use，不静默回落随机
@@ -12,6 +13,12 @@ import { OAuthFailure } from '../types';
 
 const DEFAULT_TIMEOUT_MS = 10 * 60 * 1000;
 const CALLBACK_PATH = '/callback';
+/**
+ * MCP OAuth 默认回调端口（spec 2026-11-30 §8.4）。取值依据：IANA 未登记
+ * （2026-11-30 核对 service-names-port-numbers）、不在系统临时端口段
+ * （49152–65535）、不与 opencode 的 19876 相同。当前仅定义，尚未接线。
+ */
+export const DEFAULT_MCP_CALLBACK_PORT = 48484;
 const HTML_HEADERS = {
   'content-type': 'text/html; charset=utf-8',
   connection: 'close',
@@ -20,12 +27,15 @@ const HTML_HEADERS = {
 export interface LoopbackServerOptions {
   host: string;
   port?: number | null;
+  /** 自定义回调路径（如 /oauth/callback）；缺省 /callback，须以 / 开头且不含查询串或片段 */
+  callbackPath?: string;
   expectedState: string;
   timeoutMs?: number;
 }
 
 export interface LoopbackServer {
   readonly redirectUri: string;
+  readonly port: number;
   waitForCallback(): Promise<{ code: string }>;
   close(): Promise<void>;
 }
@@ -47,7 +57,23 @@ const FAIL_HTML = (reason: string): string =>
   '<!doctype html><html><body style="font-family:system-ui;padding:32px">' +
   `<h2>授权未完成</h2><p>${escapeHtml(reason)}</p></body></html>`;
 
+/** 校验自定义回调路径：以 / 开头、不含查询串或片段、长度 1–128；不合法在创建服务器前即拒绝 */
+const assertValidCallbackPath = (callbackPath: string): void => {
+  if (
+    callbackPath.length < 1 ||
+    callbackPath.length > 128 ||
+    !callbackPath.startsWith('/') ||
+    callbackPath.includes('?') ||
+    callbackPath.includes('#')
+  ) {
+    throw new OAuthFailure('invalid_oauth_config', '回调路径必须以 / 开头且不含查询串或片段');
+  }
+};
+
 export async function startLoopbackServer(opts: LoopbackServerOptions): Promise<LoopbackServer> {
+  // 回调路径可配：预注册客户端登记的 redirect_uri 可能带 context 路径；先校验再监听
+  const callbackPath = opts.callbackPath ?? CALLBACK_PATH;
+  assertValidCallbackPath(callbackPath);
   // 只允许回环地址：任何非 localhost 的 host 一律收敛到 127.0.0.1，杜绝 0.0.0.0
   const host = opts.host === 'localhost' ? 'localhost' : '127.0.0.1';
 
@@ -65,7 +91,7 @@ export async function startLoopbackServer(opts: LoopbackServerOptions): Promise<
 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
-    if (url.pathname !== CALLBACK_PATH) {
+    if (url.pathname !== callbackPath) {
       res.writeHead(404, HTML_HEADERS);
       res.end(FAIL_HTML('未知回调路径'));
       return;
@@ -86,8 +112,8 @@ export async function startLoopbackServer(opts: LoopbackServerOptions): Promise<
       return;
     }
     if (error) {
-      // 授权方明确拒绝：这是终止路径，按取消处理并关闭监听
-      const failure = new OAuthFailure('authorization_cancelled', `授权被拒绝：${error}`);
+      // 授权方明确拒绝：这是终止路径，按取消处理并关闭监听；错误码原文进 detail 供界面展示
+      const failure = new OAuthFailure('authorization_cancelled', `授权被拒绝：${error}`, undefined, error);
       finished = true;
       pendingError = failure;
       res.writeHead(400, HTML_HEADERS);
@@ -126,7 +152,7 @@ export async function startLoopbackServer(opts: LoopbackServerOptions): Promise<
   });
 
   const address = server.address() as AddressInfo;
-  const redirectUri = `http://${host}:${address.port}${CALLBACK_PATH}`;
+  const redirectUri = `http://${host}:${address.port}${callbackPath}`;
 
   // close() 幂等：重复调用复用同一个 Promise；未监听时直接完成。
   // 若流程尚未终结，显式关闭同时取消挂起的等待者（否则调用方会永远悬挂）。
@@ -182,7 +208,7 @@ export async function startLoopbackServer(opts: LoopbackServerOptions): Promise<
     });
   };
 
-  return { redirectUri, waitForCallback, close };
+  return { redirectUri, port: address.port, waitForCallback, close };
 }
 
 /** 手动回调（spec §10）：接受完整回调 URL 或裸 code；state 必须匹配 */
@@ -207,7 +233,7 @@ export function parseManualCallback(input: string, expectedState: string): strin
   }
   const error = parsed.searchParams.get('error');
   if (error) {
-    throw new OAuthFailure('authorization_cancelled', `授权被拒绝：${error}`);
+    throw new OAuthFailure('authorization_cancelled', `授权被拒绝：${error}`, undefined, error);
   }
   const code = parsed.searchParams.get('code');
   if (!code) {

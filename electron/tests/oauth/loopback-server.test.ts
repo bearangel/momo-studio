@@ -178,6 +178,29 @@ describe('startLoopbackServer', () => {
     );
     await server.close();
   });
+
+  it('自定义回调路径：只认该路径，redirectUri 与 port 一致', async () => {
+    const server = await startLoopbackServer({ host: '127.0.0.1', port: null, callbackPath: '/oauth/callback', expectedState: 'st-p', timeoutMs: 5000 });
+    expect(server.redirectUri).toBe(`http://127.0.0.1:${server.port}/oauth/callback`);
+    expect((await fetch(`${server.redirectUri.replace('/oauth/callback', '/callback')}?code=x&state=st-p`)).status).toBe(404);
+    const waiting = server.waitForCallback();
+    await fetch(`${server.redirectUri}?code=ok&state=st-p`);
+    await expect(waiting).resolves.toEqual({ code: 'ok' });
+    await server.close();
+  });
+  it('回调路径不合法在监听前拒绝', async () => {
+    await expect(startLoopbackServer({ host: '127.0.0.1', port: null, callbackPath: 'callback', expectedState: 's' }))
+      .rejects.toMatchObject({ code: 'invalid_oauth_config' });
+  });
+  it('?error= 回跳：拒绝并带错误码 detail', async () => {
+    const server = await startLoopbackServer({ host: '127.0.0.1', port: null, expectedState: 'st-e', timeoutMs: 5000 });
+    const waiting = server.waitForCallback();
+    // 先挂上拒绝处理器，避免授权方拒绝早于断言导致 unhandled rejection（同上方既有用例的写法）
+    const rejection = expect(waiting).rejects.toMatchObject({ code: 'authorization_cancelled', detail: 'invalid_scope' });
+    await fetch(`${server.redirectUri}?error=invalid_scope&state=st-e`);
+    await rejection;
+    await server.close();
+  });
 });
 
 describe('parseManualCallback', () => {
@@ -199,5 +222,8 @@ describe('parseManualCallback', () => {
     expect(() => parseManualCallback('http://127.0.0.1:51789/callback?state=st', 'st')).toThrow(
       OAuthFailure
     );
+  });
+  it('?error= 回跳：拒绝并带错误码 detail', async () => {
+    await expect(Promise.resolve().then(() => parseManualCallback('http://127.0.0.1:1/callback?error=invalid_scope&state=st-m', 'st-m'))).rejects.toMatchObject({ code: 'authorization_cancelled', detail: 'invalid_scope' });
   });
 });
