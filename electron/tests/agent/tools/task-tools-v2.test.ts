@@ -577,3 +577,99 @@ describe('12) 可见面与角色闸同源（评审 Minor M-5：可见即可调�
     expect(isMechanismToolCallable('request_adjudication', new Set(['sub_agent', 'executor']))).toBe(true);
   });
 });
+
+// ── 问题卡单选 / 多选 / 自由作答（2026-11-30）────────────────────────────────
+//
+// 多选标记随 payloadJson.question.multiSelect 落库（零迁移；hub payload 自由形状
+// 自然透传远端镜像卡）。三处交叉校验保证畸形调用零副作用：必须 question、必须有
+// options、必须是布尔值。
+describe('request_human：multiSelect（问题卡多选）', () => {
+  const tools = new TaskTools();
+
+  it('multiSelect=true → payloadJson.question.multiSelect，options 原样', async () => {
+    const sess = insertSession({ workspaceId: 'ws1', title: '快速会话', kind: 'chat' }).id;
+    const options = [
+      { id: 'lint', label: '静态检查' },
+      { id: 'e2e', label: '端到端' },
+    ];
+    const out = JSON.parse(
+      await tools.execute(
+        'request_human',
+        { kind: 'question', title: '跑哪些检查', prompt: '可多选', options, multiSelect: true },
+        seedCtx(sess, ['leader']),
+      ),
+    );
+
+    const row = getHumanRequest(out.requestId)!;
+    expect(JSON.parse(row.payloadJson!)).toEqual({ question: { multiSelect: true } });
+    expect(JSON.parse(row.optionsJson!)).toEqual(options);
+  });
+
+  it('未声明 multiSelect → payloadJson 无 question 键（存量单选语义）', async () => {
+    const sess = insertSession({ workspaceId: 'ws1', title: '快速会话', kind: 'chat' }).id;
+    const out = JSON.parse(
+      await tools.execute(
+        'request_human',
+        {
+          kind: 'question',
+          title: '选一个',
+          prompt: '单选',
+          options: [{ id: 'a', label: 'A' }],
+        },
+        seedCtx(sess, ['leader']),
+      ),
+    );
+    expect(getHumanRequest(out.requestId)!.payloadJson).toBeNull();
+  });
+
+  it('multiSelect 但没有 options → 人话报错、零写入', async () => {
+    const sess = insertSession({ workspaceId: 'ws1', title: '快速会话', kind: 'chat' }).id;
+    const before = humanRequestCount();
+    await expect(
+      tools.execute(
+        'request_human',
+        { kind: 'question', title: 't', prompt: 'p', multiSelect: true },
+        seedCtx(sess, ['leader']),
+      ),
+    ).rejects.toThrow(/multiSelect/);
+    expect(humanRequestCount()).toBe(before);
+  });
+
+  it('multiSelect 用于 manual_action → 报错、零写入', async () => {
+    const sess = insertSession({ workspaceId: 'ws1', title: '快速会话', kind: 'chat' }).id;
+    const before = humanRequestCount();
+    await expect(
+      tools.execute(
+        'request_human',
+        {
+          kind: 'manual_action',
+          title: 't',
+          prompt: 'p',
+          steps: [{ id: 's1', label: '做点什么' }],
+          multiSelect: true,
+        },
+        seedCtx(sess, ['leader']),
+      ),
+    ).rejects.toThrow(/multiSelect/);
+    expect(humanRequestCount()).toBe(before);
+  });
+
+  it('multiSelect 非布尔 → 报错、零写入', async () => {
+    const sess = insertSession({ workspaceId: 'ws1', title: '快速会话', kind: 'chat' }).id;
+    const before = humanRequestCount();
+    await expect(
+      tools.execute(
+        'request_human',
+        {
+          kind: 'question',
+          title: 't',
+          prompt: 'p',
+          options: [{ id: 'a', label: 'A' }],
+          multiSelect: 'yes',
+        },
+        seedCtx(sess, ['leader']),
+      ),
+    ).rejects.toThrow(/multiSelect/);
+    expect(humanRequestCount()).toBe(before);
+  });
+});

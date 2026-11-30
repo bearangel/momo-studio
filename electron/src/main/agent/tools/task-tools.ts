@@ -461,6 +461,8 @@ export function requestHumanFromAgent(input: {
   // 候选方案项形状单源 HumanOptionItem（D9 收敛——与 request_adjudication 载荷同形）
   options?: HumanOptionItem[];
   steps?: Array<{ id: string; label: string }>;
+  /** 多选（仅 question + options）：落 payloadJson.question.multiSelect，缺省单选 */
+  multiSelect?: boolean;
   deadlineMinutes?: number;
   relatedTaskId?: string;
   contextNote?: string;
@@ -506,6 +508,9 @@ export function requestHumanFromAgent(input: {
   // contextNote 与 manualAction.steps 并列并入 payloadJson（renderer 各自按键解析）
   const payload: Record<string, unknown> = {};
   if (input.steps) payload['manualAction'] = { steps: input.steps };
+  // 多选标记（2026-11-30）：与 2026-11-13 设计 §5.3.1 的 HumanPayload.question 同形；
+  // 存量卡无此键 = 单选。hub 侧 payload 为自由形状，远端镜像卡自然读到同一键
+  if (input.multiSelect === true) payload['question'] = { multiSelect: true };
   // 周期语境（C2 Task 4 问题包锚点引用）：会话存在未闭合周期时，问题卡自动
   // 带周期引用——多问聚合语义由「同锚点引用的多张卡」承载（卡片聚合渲染归
   // C3）。锚点引用落 payloadJson.cycleRef 而非 task_id：human_requests.task_id
@@ -678,6 +683,15 @@ function parseStringArgOptional(value: unknown, name: string): string | undefine
   if (value === undefined) return undefined;
   if (typeof value !== 'string') {
     throw new Error(`参数 "${name}" 不是字符串`);
+  }
+  return value;
+}
+
+/** 可选布尔参数（request_human 的 multiSelect）：非布尔人话抛错 */
+function parseBooleanArgOptional(value: unknown, name: string): boolean | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== 'boolean') {
+    throw new Error(`参数 "${name}" 不是布尔值`);
   }
   return value;
 }
@@ -987,7 +1001,7 @@ export class TaskTools implements ToolModule {
       {
         name: 'request_human',
         description:
-          '当你无法继续、需要人提供信息/决策/系统外操作时调用。调用后立即结束本回合，不要继续等待或轮询；人答复后你会收到【人工答复】消息并继续。kind: question=提问(可带选项)，manual_action=请人做系统外的事(steps)。无需传任务 ID——执行看板任务时请求绑定到自己正在执行的任务；队长代问时只有被问的链已停下等决定才绑到它上面，否则落会话级（仅该会话显示徽标）。dispatch 子任务（由队长派发）中不可用——请改用 request_adjudication 把问题呈报队长裁决。',
+          '当你无法继续、需要人提供信息/决策/系统外操作时调用。调用后立即结束本回合，不要继续等待或轮询；人答复后你会收到【人工答复】消息并继续。kind: question=提问(可带选项)，manual_action=请人做系统外的事(steps)。无需传任务 ID——执行看板任务时请求绑定到自己正在执行的任务；队长代问时只有被问的链已停下等决定才绑到它上面，否则落会话级（仅该会话显示徽标）。dispatch 子任务（由队长派发）中不可用——请改用 request_adjudication 把问题呈报队长裁决。人可能一个候选项都不选、直接给出自己的答复——此时答复正文是「回答：…（未采用候选项）」，请按人的说法执行，不要套用候选项。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1004,7 +1018,7 @@ export class TaskTools implements ToolModule {
             options: {
               type: 'array',
               description:
-                '（仅 kind=question）候选项；人点选后你会收到【人工答复】携带已选项 id',
+                '（仅 kind=question）候选项；人点选后你会收到【人工答复】携带已选项 id（多选时顿号连接）。人可能一个都不选，此时只有「回答」——按人的说法执行',
               items: {
                 type: 'object',
                 properties: {
@@ -1014,6 +1028,11 @@ export class TaskTools implements ToolModule {
                 },
                 required: ['id', 'label'],
               },
+            },
+            multiSelect: {
+              type: 'boolean',
+              description:
+                '（仅 kind=question 且带 options）true = 允许人选多项；缺省单选。人也可以一个都不选、直接写答复',
             },
             steps: {
               type: 'array',
@@ -1327,12 +1346,22 @@ export class TaskTools implements ToolModule {
         }
         const options = parseOptionItemsArg(args.options);
         const steps = parseStepItemsArg(args.steps);
+        // 多选标记（2026-11-30 问题卡自由作答）：三处交叉校验保证畸形调用零副作用
+        const multiSelect = parseBooleanArgOptional(args.multiSelect, 'multiSelect');
         // 字段与 kind 交叉校验：防 LLM 混用（提问带 steps / 手工操作带选项）落出畸形容
         if (kind === 'question' && steps !== undefined) {
           throw new Error('steps 仅 kind=manual_action 可用——提问候选项请用 options');
         }
         if (kind === 'manual_action' && options !== undefined) {
           throw new Error('options 仅 kind=question 可用——请人执行的步骤请用 steps');
+        }
+        if (multiSelect !== undefined && kind !== 'question') {
+          throw new Error('multiSelect 仅 kind=question 可用——请人执行的步骤请用 steps');
+        }
+        if (multiSelect === true && options === undefined) {
+          throw new Error(
+            'multiSelect 需要同时提供 options——没有候选项时人直接写答复，不需要多选标记',
+          );
         }
         const deadlineMinutes =
           typeof args.deadlineMinutes === 'number' ? args.deadlineMinutes : undefined;
@@ -1349,6 +1378,7 @@ export class TaskTools implements ToolModule {
           prompt: parseStringArg(args.prompt, 'prompt'),
           ...(options !== undefined ? { options } : {}),
           ...(steps !== undefined ? { steps } : {}),
+          ...(multiSelect !== undefined ? { multiSelect } : {}),
           ...(deadlineMinutes !== undefined ? { deadlineMinutes } : {}),
           ...(relatedTaskId !== undefined ? { relatedTaskId } : {}),
           ...(contextNote !== undefined ? { contextNote } : {}),
