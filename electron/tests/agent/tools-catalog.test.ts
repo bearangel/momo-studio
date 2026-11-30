@@ -25,6 +25,12 @@ describe('tools/catalog 派生常量', () => {
     expect(new Set(ALL_BUILTIN_TOOLS).size).toBe(ALL_BUILTIN_TOOLS.length);
   });
 
+  it('ALL_BUILTIN_TOOLS 不含 accept_task / reject_task（验收只属于用户任务，由验收卡承接——派发链摘出任务看板 P2）', () => {
+    expect(ALL_BUILTIN_TOOLS).not.toContain('accept_task');
+    expect(ALL_BUILTIN_TOOLS).not.toContain('reject_task');
+    expect(ALL_BUILTIN_TOOLS).toHaveLength(63);
+  });
+
   it('SAFE_MINIMUM_TOOLS = Tier 1 共 18 个（只读 14 + 文件写 4，不含 rm/bash）', () => {
     expect(SAFE_MINIMUM_TOOLS).toHaveLength(18);
     for (const banned of ['rm', 'bash', 'apply_patch', 'git_commit', 'webfetch', 'office_read']) {

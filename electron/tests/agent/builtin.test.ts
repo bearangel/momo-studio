@@ -249,14 +249,17 @@ spec:
   });
 });
 
-describe('general-assistant v2.3.0 资源创建 + 能力管理 + 任务生命周期挂载', () => {
-  it('版本 2.3.0 且十四工具在目录全集内', () => {
+describe('general-assistant v2.4.0 资源创建 + 能力管理 + 任务生命周期挂载', () => {
+  it('版本 2.4.0 且十四工具在目录全集内（v2.4.0：派发链摘出任务看板 P2——accept_task / reject_task 删除）', () => {
     const { def } = parseAgentManifestWithSuggestion(readGeneralAssistantYaml());
-    expect(def.version).toBe('2.3.0');
+    expect(def.version).toBe('2.4.0');
     const refs = def.defaultTools.map((t) => t.ref);
     for (const t of ['resource_list', 'create_agent', 'add_agent_member', 'create_skill', 'create_mcp', 'create_team', 'list_models', 'describe_agent', 'update_agent_capabilities', 'update_agent_profile', 'update_skill', 'update_mcp', 'request_human', 'submit_task']) {
       expect(refs, `缺工具 ${t}`).toContain(t);
     }
+    // 验收只属于用户任务（由验收卡承接）：两个 agent 侧验收工具不再出现在内置预置里
+    expect(refs).not.toContain('accept_task');
+    expect(refs).not.toContain('reject_task');
   });
 
   it('五个 defaultSkills 引用在 skills 目录存在（引用一致性锁，防契约漂移）', () => {

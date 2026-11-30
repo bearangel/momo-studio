@@ -234,7 +234,7 @@ function countInProgress(): number {
  *     delegation_id IS NULL 闸门曾误杀承接行致 peer 全链死锁（其「承接行无
  *     三目标列」前提与承接必指派目标的现实矛盾）。
  * dispatch 让位（P2 Task 5⑤，T3/T4 自报竞态）：origin='dispatch' 的 assigned
- *   行零拾起——reject_task 打回等排队形态的续派上下文（打回理由/轮次）归 PM
+ *   行零拾起——验收打回等排队形态的续派上下文（打回理由/轮次）归 PM
  *   followup（registry 复位链），通用会话 kickoff 只会给子 agent 一个无上下文
  *   的空任务头、还与链驱动竞速双跑。**唯一例外**：配额续跑标记行（routing_json
  *   带 quotaRetryCount——handleQuotaFailureSettle 排队的自动续跑机器，

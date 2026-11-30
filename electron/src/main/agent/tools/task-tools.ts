@@ -42,9 +42,7 @@ import { getActiveRun, listRuns } from '../../storage/tasks/runs-repo';
 import type { HumanRequestRow } from '../../storage/tasks/human-requests-repo';
 import { hasOpenCycle } from '../cycle-state';
 import {
-  acceptTask,
   failRun,
-  rejectTask,
   requestHuman,
   submitRun,
 } from '../../task/lifecycle-runs';
@@ -663,36 +661,6 @@ function parseStringArgOptional(value: unknown, name: string): string | undefine
   return value;
 }
 
-/**
- * 验收工具机械闸（P2 Task 5④，评审 Important）：accept_task / reject_task 的
- * execute 首行前置——服务层状态校验之前的权限判定，防执行 agent 自验收与
- * agent 代答用户任务：
- *   ① ctx.taskId（runtime-entry 组装的「本 agent 正在执行的任务」）与目标同
- *      任务 → 执行 agent 不得验收自己的交付
- *   ② 目标 origin='user' → 验收权在用户的验收卡（两段式第二段归发起方——
- *      用户任务发起方是用户本人）
- *   ③ 目标 origin='dispatch' → 验收权归派发队长（发起方）：派发时
- *      creatorUserId 落 'agent:'+pmAssignmentId（ledgerInsertDispatch），
- *      非创建者成员（ctx.agentInstanceId 不匹配）一律拒绝（终审 I-1——
- *      ctx.agentInstanceId 由 runtime-entry 恒注入，缺省即不匹配，fail-closed）
- */
-function assertAcceptanceAuthority(ctx: ToolContext, taskId: string): void {
-  if (ctx.taskId !== undefined && ctx.taskId === taskId) {
-    throw new Error(
-      `执行 agent 不得验收自己正在执行的任务（#${taskId}）——验收权归队长/任务发起方，请等待队长裁决`,
-    );
-  }
-  const task = getTask(taskId);
-  if (task?.origin === 'user') {
-    throw new Error(`任务 #${taskId} 由用户发起——验收权在用户的验收卡，agent 不得代答`);
-  }
-  if (task?.origin === 'dispatch' && task.creatorUserId !== `agent:${ctx.agentInstanceId ?? ''}`) {
-    throw new Error(
-      `任务 #${taskId} 由派发队长（发起方）创建——验收权归队长本人，非创建者成员不得代验收`,
-    );
-  }
-}
-
 type MechanismToolName =
   | 'submit_task'
   | 'complete_task'
@@ -854,10 +822,11 @@ const NO_ASSIGNMENT_WARNING =
 
 /**
  * 任务工具模块（v2 B10 + 任务生命周期 v2 Task 14 + P2 裁决协议 Task 1/4）：注册
- * 14 个工具 read_task / read_task_history / read_task_progress /
+ * 12 个工具 read_task / read_task_history / read_task_progress /
  *   list_delegation_targets / create_task / request_human / request_adjudication /
- *   submit_task / complete_task（submit 别名）/ fail_task / accept_task /
- *   reject_task / list_tasks / list_task_groups。
+ *   submit_task / complete_task（submit 别名）/ fail_task / list_tasks /
+ *   list_task_groups / list_workgroups。accept_task / reject_task 已随派发链摘出
+ *   任务看板 P2 删除（验收只属于用户任务，由验收卡与 hub task.accept / reject 承接）。
  *
  * 结果通过 JSON.stringify 回给 LLM（message 数据天然是结构化的，JSON 表达最清晰）。
  */
@@ -878,8 +847,6 @@ const TASK_CATALOG_META: Record<string, ToolMeta> = {
   submit_task: { displayName: '提交验收', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
   complete_task: { displayName: '完成任务', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
   fail_task: { displayName: '标记失败', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
-  accept_task: { displayName: '验收通过', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
-  reject_task: { displayName: '验收打回', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
 };
 
 export class TaskTools implements ToolModule {
@@ -1176,34 +1143,6 @@ export class TaskTools implements ToolModule {
         },
       },
       {
-        name: 'accept_task',
-        description:
-          '验收通过（队长/任务发起方专用）：对已提交待验收（submitted）的任务执行验收，run 与任务落终态 completed。回执提示该链已提交待验收时由队长调用，凭回执里的任务 ID 即可调用——执行 agent 自己没有完成权限（submit_task 只提交不完成），也不得验收自己正在执行的任务；origin=user 的用户任务验收权在用户的验收卡；dispatch 链任务只有创建该链的队长（发起方）本人可验收——三者都会被机械拒绝。任务未提交或已在终态会被人话拒绝。',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            taskId: { type: 'string', description: '任务 ID（回执里的任务链 ID）' },
-          },
-          required: ['taskId'],
-        },
-      },
-      {
-        name: 'reject_task',
-        description:
-          '验收打回（队长/任务发起方专用）：对已提交待验收（submitted）的任务带理由打回——run 落 rejected，任务回 assigned 等待返工（dispatch 链任务可用 dispatch_followup 携打回理由续派）。理由必填且会转达给执行方。与 accept_task 同为验收裁决动作，执行 agent 不可用（不得打回自己正在执行的任务）；origin=user 的用户任务验收权在用户的验收卡，agent 不得代答；dispatch 链任务只有创建该链的队长（发起方）本人可打回——三者都会被机械拒绝。',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            taskId: { type: 'string', description: '任务 ID（回执里的任务链 ID）' },
-            reason: {
-              type: 'string',
-              description: '打回理由（必填——写清哪里不合格、期望的修正方向）',
-            },
-          },
-          required: ['taskId', 'reason'],
-        },
-      },
-      {
         name: 'list_tasks',
         description:
           '按过滤条件列任务（默认收窄到当前工作空间——workspaceId 由上下文自动注入；args 中的 workspaceId 会被忽略以防跨 ws 信息泄漏）。可选过滤：status / assigneeAgentId / orderBy / limit。',
@@ -1273,8 +1212,6 @@ export class TaskTools implements ToolModule {
       name === 'submit_task' ||
       name === 'complete_task' ||
       name === 'fail_task' ||
-      name === 'accept_task' ||
-      name === 'reject_task' ||
       name === 'list_tasks' ||
       name === 'list_task_groups' ||
       name === 'list_workgroups'
@@ -1475,22 +1412,6 @@ export class TaskTools implements ToolModule {
           status: 'failed',
           errorMessage: reason,
         });
-      }
-      case 'accept_task': {
-        // P2 验收归属（spec §5.4）：验收裁决动作走 lifecycle 既有验收服务
-        // （与 human.ipc acceptance answer 路径同一函数）——写路径收敛单点
-        const taskId = parseStringArg(args.taskId, 'taskId');
-        assertAcceptanceAuthority(ctx, taskId); // 机械闸先行：自验收 / 用户任务代答 / 非创建者代验收
-        await acceptTask(taskId);
-        return JSON.stringify({ ok: true, taskId, status: 'completed' });
-      }
-      case 'reject_task': {
-        const taskId = parseStringArg(args.taskId, 'taskId');
-        const reason = parseStringArg(args.reason, 'reason');
-        assertAcceptanceAuthority(ctx, taskId); // 机械闸先行：自验收 / 用户任务代答 / 非创建者代验收
-        // 打回走既有 rework 模型：run rejected + 任务回 assigned 排队返工
-        await rejectTask(taskId, reason);
-        return JSON.stringify({ ok: true, taskId, status: 'assigned', rejectReason: reason });
       }
       case 'list_tasks': {
         const opts: ListTasksOptions = {

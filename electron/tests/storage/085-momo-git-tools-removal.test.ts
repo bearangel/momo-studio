@@ -16,7 +16,7 @@ import {
   migration085,
   MOMO_V25_ALL_BUILTIN_TOOL_REFS,
 } from '../../src/main/storage/migrations/085_momo_git_tools_removal';
-import { MOMO_P2_ALL_BUILTIN_TOOL_REFS } from '../../src/main/storage/migrations/087_momo_acceptance_tools';
+import { MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS } from '../../src/main/storage/migrations/090_momo_remove_acceptance_tools';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-mig085-test-${Date.now()}-${process.pid}`);
 
@@ -99,12 +99,12 @@ describe('migration 085 Momo git 工具域下线回填（72 → 62）', () => {
   });
 
   it('用例 D：冻结名单与 ALL_BUILTIN_TOOLS 全集一致（排序后严格相等，且顺序一致）', () => {
-    // 2026-11-22 P2 裁决/验收三工具追加迁移 087（62 → 65）后，末位哨兵改指
-    // 087 冻结名单（本文件 62 项名单与 SQL 保持冻结——用例 A-C 仍锁 085 自身行为）
-    expect([...MOMO_P2_ALL_BUILTIN_TOOL_REFS].sort()).toEqual([...ALL_BUILTIN_TOOLS].sort());
+    // 末位哨兵随最新迁移移交：087（62 → 65）→ 090（Momo 验收工具删除，65 → 63）；
+    // 本文件 62 项名单与 SQL 保持冻结——用例 A-C 仍锁 085 自身行为
+    expect([...MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS].sort()).toEqual([...ALL_BUILTIN_TOOLS].sort());
     // 冻结名单文档声称「顺序即落库顺序」——与 catalog 注册顺序（模块注册序）锁死
-    expect([...MOMO_P2_ALL_BUILTIN_TOOL_REFS]).toEqual([...ALL_BUILTIN_TOOLS]);
-    expect(MOMO_P2_ALL_BUILTIN_TOOL_REFS).toHaveLength(65);
-    expect(new Set(MOMO_P2_ALL_BUILTIN_TOOL_REFS).size).toBe(MOMO_P2_ALL_BUILTIN_TOOL_REFS.length);
+    expect([...MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS]).toEqual([...ALL_BUILTIN_TOOLS]);
+    expect(MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS).toHaveLength(63);
+    expect(new Set(MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS).size).toBe(MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS.length);
   });
 });

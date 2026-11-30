@@ -6,8 +6,9 @@
 //      → 任务行 completed + run accepted，全程无 acceptance 行、零【待验收】
 //      系统行；task_reply 入口统一回执行落库
 //   ② origin=user submitRun → 用户 acceptance 卡照建（既有行为零变化）
-//   ③④⑤⑥ accept_task / reject_task 工具与机械闸：两段式对派发链不再可达
-//      （交回即完成），工具面只剩人话拒绝与权限闸（工具删除归后续计划）
+//   ③④⑤⑥（已删除）accept_task / reject_task 工具与机械闸的用例：两工具随派发链
+//      摘出任务看板 P2（Task 4，迁移 090）整体删除——验收只存在于用户任务上，
+//      由验收卡与 hub task.accept / task.reject 承接
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite（tmp + AP_USER_DATA_DIR +
 // runMigrations）+ 真实 RouterService / dispatchRegistry / lifecycle-runs 全链；
@@ -41,8 +42,6 @@ import { updateCycleAnchorStatus } from '../../src/main/agent/cycle-state';
 import { DISPATCH_EVENT_TYPE } from '../../src/main/agent/dispatch';
 import { RouterService, type InternalEvent } from '../../src/main/agent/router-service';
 import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
-import { TaskTools } from '../../src/main/agent/tools/task-tools';
-import type { ToolContext } from '../../src/main/agent/tools/types';
 // === DB / 进程边界夹具（adjudication-routing.test.ts 同款） ===
 
 const tmpRoot = path.join(
@@ -138,23 +137,6 @@ function seedUserTask(): string {
   transitionTaskStatus(task.id, 'in_progress');
   startRun(task.id, { trigger: 'initial', executionSessionId: sessChatId });
   return task.id;
-}
-
-/** 队长侧工具执行上下文（accept_task / reject_task 为队长工具——无任务上下文；
- * agentInstanceId 仿真 runtime-entry 注入形状——dispatch_from=inst-pm 即创建者） */
-function leaderCtx(): ToolContext {
-  return {
-    wsFs: {} as ToolContext['wsFs'],
-    workspaceId: 'ws',
-    workspaceDir: '/tmp/ws',
-    skillRegistry: {} as ToolContext['skillRegistry'],
-    streamSessionId: 'ss-leader',
-    roomId: sessChatId,
-    sendStreamChunk: () => undefined,
-    permissionConfig: { allowedTools: [], deniedTools: [] },
-    creatorUserId: '@o',
-    agentInstanceId: 'inst-pm',
-  };
 }
 
 beforeEach(() => {
@@ -266,119 +248,3 @@ describe('② user 提交不变（用户验收卡保留）', () => {
     expect(pm.executeTask).not.toHaveBeenCalled(); // PM 无投递语义
   });
 });
-
-describe('③④ 验收工具状态边界（两段式对派发链不再可达——交回即完成）', () => {
-  const tools = new TaskTools();
-
-  it('验收边界人话拒绝：未提交的任务 / 空打回理由', async () => {
-    const CHAIN = 'T-acc-edge';
-    const { svc } = mkRouter();
-    await seedFirstDispatch(svc, CHAIN); // run running，未提交
-
-    await expect(
-      tools.execute('accept_task', { taskId: CHAIN }, leaderCtx()),
-    ).rejects.toThrow(/只有已提交待验收/);
-    await expect(
-      tools.execute('reject_task', { taskId: CHAIN, reason: '  ' }, leaderCtx()),
-    ).rejects.toThrow(/打回必须填写理由|只有已提交待验收/);
-  });
-});
-
-describe('⑤⑥ 验收工具机械闸（P2 Task 5④，评审 Important）', () => {
-  const tools = new TaskTools();
-
-  it('闸① 执行 agent 不得自验收：ctx.taskId === args.taskId → 人话拒绝（accept/reject 同款）', async () => {
-    const CHAIN = 'T-gate-self';
-    const { svc } = mkRouter();
-    await seedFirstDispatch(svc, CHAIN);
-    await submitRun(CHAIN, { summary: '子 agent 交付' });
-    expect(getTask(CHAIN)!.status).toBe('completed'); // 交回即完成
-
-    // 执行 agent 上下文：runtime-entry 组装 ctx 时携带正在执行的任务 id
-    const subCtx: ToolContext = { ...leaderCtx(), taskId: CHAIN };
-    await expect(tools.execute('accept_task', { taskId: CHAIN }, subCtx)).rejects.toThrow(
-      /不得验收自己/,
-    );
-    await expect(
-      tools.execute('reject_task', { taskId: CHAIN, reason: '不合格' }, subCtx),
-    ).rejects.toThrow(/不得验收自己/);
-    // 拒绝发生在服务调用前——状态不被触碰
-    expect(getTask(CHAIN)!.status).toBe('completed');
-  });
-
-  it('闸① 不同任务不误伤：队长验收他人执行的链（ctx.taskId ≠ args.taskId）照常放行到服务层', async () => {
-    const CHAIN = 'T-gate-other';
-    const { svc } = await seedTwoChains(CHAIN, 'T-gate-other-exec');
-    await submitRun(CHAIN, { summary: '另一条链交付' });
-    // 队长正在执行 T-gate-other-exec（ctx.taskId），验收的是另一条链 T-gate-other
-    // ——闸①放行（不抛「不得验收自己」）；链已交回即完成（run accepted 终态），
-    // 服务层以状态人话拒绝——拒绝来自服务层即证明闸未误伤
-    const ctx: ToolContext = { ...leaderCtx(), taskId: 'T-gate-other-exec' };
-    await expect(tools.execute('accept_task', { taskId: CHAIN }, ctx)).rejects.toThrow(
-      /无活动 run/,
-    );
-    void svc;
-  });
-
-  it('闸③ origin=dispatch 任务：非创建者成员（agentInstanceId≠队长）代验收被拒（accept/reject 同款）', async () => {
-    const CHAIN = 'T-gate-noncreator';
-    await seedTwoChains(CHAIN, 'T-gate-noncreator-exec');
-    await submitRun(CHAIN, { summary: '非队长代验收目标' });
-    expect(getTask(CHAIN)!.status).toBe('completed'); // 交回即完成
-
-    // 非队长成员（inst-sub 视角）：正在执行另一任务（ctx.taskId≠目标，闸①放行），
-    // 但 agentInstanceId ≠ 创建者（creatorUserId='agent:inst-pm'）→ 闸③拦截
-    const bystanderCtx: ToolContext = {
-      ...leaderCtx(),
-      taskId: 'T-gate-noncreator-exec',
-      agentInstanceId: 'inst-sub',
-    };
-    await expect(tools.execute('accept_task', { taskId: CHAIN }, bystanderCtx)).rejects.toThrow(
-      /验收权归队长/,
-    );
-    await expect(
-      tools.execute('reject_task', { taskId: CHAIN, reason: '成员越权打回' }, bystanderCtx),
-    ).rejects.toThrow(/验收权归队长/);
-    // 拒绝发生在服务调用前——状态不被触碰
-    expect(getTask(CHAIN)!.status).toBe('completed');
-  });
-
-  it('闸③ 队长本人（agentInstanceId=创建者）验收自己派发的链照常放行到服务层', async () => {
-    const CHAIN = 'T-gate-creator';
-    const { svc } = await seedTwoChains(CHAIN, 'T-gate-creator-exec');
-    await submitRun(CHAIN, { summary: '队长本人验收' });
-    // 闸③放行（不抛「验收权归队长」）；链已交回即完成（run accepted 终态），
-    // 服务层以状态人话拒绝——拒绝来自服务层即证明闸未误伤
-    await expect(
-      tools.execute('accept_task', { taskId: CHAIN }, leaderCtx()),
-    ).rejects.toThrow(/无活动 run/);
-  });
-
-  it('闸② origin=user 任务：验收权在用户的验收卡，agent 不得代答（accept/reject 同款）', async () => {
-    const taskId = seedUserTask();
-    await submitRun(taskId, { summary: '看板任务交付' }); // → submitted + 用户 acceptance 卡
-    expect(getTask(taskId)!.status).toBe('submitted');
-
-    await expect(tools.execute('accept_task', { taskId }, leaderCtx())).rejects.toThrow(
-      /验收权在用户/,
-    );
-    await expect(
-      tools.execute('reject_task', { taskId, reason: '代答打回' }, leaderCtx()),
-    ).rejects.toThrow(/验收权在用户/);
-    // 用户验收卡仍在等待用户本人
-    const pending = listByTask(taskId).filter((r) => r.status === 'pending');
-    expect(pending).toHaveLength(1);
-    expect(getTask(taskId)!.status).toBe('submitted');
-  });
-});
-
-/** 两条独立链（闸①「不同任务不误伤」用例的种子） */
-async function seedTwoChains(
-  taskIdA: string,
-  taskIdB: string,
-): Promise<{ svc: RouterService }> {
-  const { svc } = mkRouter();
-  await seedFirstDispatch(svc, taskIdA);
-  await seedFirstDispatch(svc, taskIdB);
-  return { svc };
-}

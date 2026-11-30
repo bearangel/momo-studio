@@ -81,13 +81,17 @@ describe('syncBuiltinPresetVersions', () => {
     syncBuiltinPresetVersions();
 
     const def = getAgentDefinition('builtin-general-assistant')!;
-    expect(def.version).toBe('2.3.0');
+    // 版本跟随 YAML（2026-11-29 v2.4.0：派发链摘出任务看板 P2——accept_task / reject_task 删除）
+    expect(def.version).toBe('2.4.0');
     // 用户配置不被 YAML 覆盖（YAML 解析出的 provider/model 均为缺省值）
     expect(def.modelProviderId).toBe('user-provider');
     expect(def.modelName).toBe('user-model');
     expect(def.thinkingJson).toEqual({ mode: 'off', effort: null });
     // 工具面：六资源创建工具到达
     expect(def.defaultTools.map((t) => t.ref)).toContain('create_agent');
+    // 工具面：已删除的两个验收工具不随再同步回来（存量库经迁移 090 + 版本再同步两路收口）
+    expect(def.defaultTools.map((t) => t.ref)).not.toContain('accept_task');
+    expect(def.defaultTools.map((t) => t.ref)).not.toContain('reject_task');
     // 携带路由项：技能面与提示词必须同批到达（077 单独只回填 tools）
     expect(def.defaultSkills.map((s) => s.ref)).toContain('build-team');
     expect(def.systemPrompt).toContain('资源创建');
