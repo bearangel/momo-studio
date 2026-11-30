@@ -80,7 +80,7 @@ function expectSettled(db: DB): void {
 describe('migration 089 —— 存量派发链收口', () => {
   it('089 注册为末位迁移，链升序且无重复', () => {
     const versions = loadMigrations().map((m) => m.version);
-    expect(versions.at(-1)).toBe(90); // 末位哨兵随迁移 090（Momo 验收工具删除）落地移交
+    expect(versions.at(-1)).toBe(91); // 末位哨兵随迁移 091（MCP OAuth 客户端设置）落地移交
     expect(versions).toContain(88);
     // 版本唯一性（重复注册会让 runner 静默跳过第二条，属契约破坏）
     expect(new Set(versions).size).toBe(versions.length);

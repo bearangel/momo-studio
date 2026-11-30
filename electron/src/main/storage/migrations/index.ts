@@ -63,6 +63,7 @@ import { migration087 } from './087_momo_acceptance_tools';
 import { migration088 } from './088_model_providers_max_concurrency';
 import { migration089 } from './089_dispatch_chain_settle_submitted';
 import { migration090 } from './090_momo_remove_acceptance_tools';
+import { migration091 } from './091_mcp_oauth_client_config';
 import * as migration082 from './082_task_lifecycle_backfill';
 import { migration083 } from './083_momo_lifecycle_v2_tools';
 
@@ -1318,6 +1319,13 @@ ALTER TABLE agent_definitions ADD COLUMN thinking_json TEXT;
     // 090_momo_remove_acceptance_tools.ts（约定同 032-089）。
     version: migration090.version,
     sql: migration090.sql,
+  },
+  {
+    // MCP OAuth 预注册客户端（spec 2026-11-30）两表各加一列：mcp_definitions.oauth_client_json
+    // （设置块 JSON）+ oauth_connections.registered_redirect_uri（服务端登记的回调地址）。
+    // SQL 住在独立模块 091_mcp_oauth_client_config.ts（约定同 032-090）。
+    version: migration091.version,
+    sql: migration091.sql,
   },
 ];
 

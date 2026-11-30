@@ -59,6 +59,8 @@ export interface OAuthConnection {
   expiresAt: string | null;
   lastRefreshedAt: string | null;
   source: OAuthConnectionSource;
+  /** 服务端登记的回调地址（预注册/复用客户端时实际用过的 redirect_uri；null = 未登记） */
+  registeredRedirectUri: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -85,6 +87,7 @@ export interface OAuthConnectionInsert {
   status?: OAuthConnectionStatus;
   expiresAt?: string | null;
   source?: OAuthConnectionSource;
+  registeredRedirectUri?: string | null;
 }
 
 export interface OAuthTokenSet {

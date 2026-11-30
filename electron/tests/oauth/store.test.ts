@@ -17,6 +17,7 @@ import {
   getConnection,
   listConnections,
   findReusable,
+  findRegisteredClient,
   updateConnection,
   deleteConnection,
 } from '../../src/main/oauth/store';
@@ -218,7 +219,7 @@ describe('oauth store', () => {
     expect(clientSecretKey('abc')).toBe('oauth.abc.client_secret');
   });
 
-  it('全列往返：25 列均写的插入经 DB 读回逐字段一致', () => {
+  it('全列往返：26 列均写的插入经 DB 读回逐字段一致', () => {
     const c = insertConnection({
       providerKey: 'https://issuer.example.com|signup|cid-full||repo read write',
       displayName: '全列连接',
@@ -261,5 +262,27 @@ describe('oauth store', () => {
     const refreshed = new Date().toISOString();
     updateConnection(c.id, { lastRefreshedAt: refreshed });
     expect(getConnection(c.id)?.lastRefreshedAt).toBe(refreshed);
+  });
+
+  it('registered_redirect_uri 往返；updateConnection 可置 NULL', async () => {
+    const c = insertConnection({ providerKey: 'k1', displayName: 'd', authorizationEndpoint: 'https://as/a', tokenEndpoint: 'https://as/t', clientId: 'c', issuer: 'https://as', source: 'mcp', registeredRedirectUri: 'http://127.0.0.1:40001/callback' });
+    expect(getConnection(c.id)?.registeredRedirectUri).toBe('http://127.0.0.1:40001/callback');
+    updateConnection(c.id, { registeredRedirectUri: null });
+    expect(getConnection(c.id)?.registeredRedirectUri).toBeNull();
+  });
+
+  it('findRegisteredClient：同 issuer + resource、mcp 来源、已登记、非 revoked 的最近一条', () => {
+    const base = { providerKey: '', displayName: 'd', authorizationEndpoint: 'https://as/a', tokenEndpoint: 'https://as/t', issuer: 'https://as', resource: 'https://rs/mcp', source: 'mcp' as const };
+    insertConnection({ ...base, providerKey: 'a', clientId: 'revoked', status: 'revoked', registeredRedirectUri: 'http://127.0.0.1:40001/callback' });
+    insertConnection({ ...base, providerKey: 'b', clientId: 'none', status: 'needs_reauth' });            // registered_redirect_uri 为 NULL
+    insertConnection({ ...base, providerKey: 'c', clientId: 'other', resource: 'https://rs/other', registeredRedirectUri: 'http://127.0.0.1:40002/callback' });
+    expect(findRegisteredClient('https://as', 'https://rs/mcp')).toBeNull();
+    const ok = insertConnection({ ...base, providerKey: 'd', clientId: 'ok', status: 'needs_reauth', registeredRedirectUri: 'http://127.0.0.1:40003/callback' });
+    expect(findRegisteredClient('https://as', 'https://rs/mcp')?.id).toBe(ok.id);
+  });
+
+  it('存量行读出 registeredRedirectUri 为 NULL（迁移只加列）', () => {
+    const c = insertConnection({ providerKey: 'k2', displayName: 'd', authorizationEndpoint: 'https://as/a', tokenEndpoint: 'https://as/t', clientId: 'c', source: 'manual' });
+    expect(getConnection(c.id)?.registeredRedirectUri).toBeNull();
   });
 });

@@ -14,7 +14,7 @@ import type {
   OAuthConnectionSource,
 } from './types';
 
-/** 行形状与迁移 079 的列一一对应（snake_case） */
+/** 行形状与迁移 079/091 的列一一对应（snake_case） */
 interface Row {
   id: string;
   provider_key: string;
@@ -41,13 +41,15 @@ interface Row {
   source: string;
   created_at: string;
   updated_at: string;
+  registered_redirect_uri: string | null;
 }
 
 const COLUMNS =
   'id, provider_key, display_name, account_label, issuer, authorization_endpoint, token_endpoint, ' +
   'registration_endpoint, revocation_endpoint, userinfo_endpoint, client_id, client_auth_method, ' +
   'scopes, resource, extra_authorize_params, extra_token_params, redirect_host, redirect_port, ' +
-  'allow_insecure_tls, status, expires_at, last_refreshed_at, source, created_at, updated_at';
+  'allow_insecure_tls, status, expires_at, last_refreshed_at, source, created_at, updated_at, ' +
+  'registered_redirect_uri';
 
 const PLACEHOLDERS = COLUMNS.split(',').map(() => '?').join(', ');
 
@@ -89,6 +91,7 @@ function rowToConnection(row: Row): OAuthConnection {
     source: row.source as OAuthConnectionSource,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    registeredRedirectUri: row.registered_redirect_uri,
   };
 }
 
@@ -120,6 +123,7 @@ export function insertConnection(input: OAuthConnectionInsert): OAuthConnection 
     source: input.source ?? 'manual',
     created_at: now,
     updated_at: now,
+    registered_redirect_uri: input.registeredRedirectUri ?? null,
   };
   getDb()
     .prepare(`INSERT INTO oauth_connections (${COLUMNS}) VALUES (${PLACEHOLDERS})`)
@@ -148,7 +152,8 @@ export function insertConnection(input: OAuthConnectionInsert): OAuthConnection 
       row.last_refreshed_at,
       row.source,
       row.created_at,
-      row.updated_at
+      row.updated_at,
+      row.registered_redirect_uri
     );
   return rowToConnection(row);
 }
@@ -183,6 +188,22 @@ export function findReusable(providerKey: string): OAuthConnection | null {
   return rowToConnection(row);
 }
 
+/**
+ * 预注册客户端复用：同 issuer + resource、mcp 来源、已登记回调地址、非 revoked 的
+ * 最近一条（identity = 连接行的 issuer）。找不到返回 null。
+ */
+export function findRegisteredClient(identity: string, resource: string): OAuthConnection | null {
+  const row = getDb()
+    .prepare(
+      `SELECT ${COLUMNS} FROM oauth_connections
+       WHERE source = 'mcp' AND client_id != '' AND registered_redirect_uri IS NOT NULL
+         AND status != 'revoked' AND issuer = ? AND resource = ?
+       ORDER BY created_at DESC, rowid DESC LIMIT 1`
+    )
+    .get(identity, resource) as Row | undefined;
+  return row ? rowToConnection(row) : null;
+}
+
 /** 可更新列白名单（属性名 → 列名）；未知键一律忽略 */
 const PATCHABLE = {
   status: 'status',
@@ -194,6 +215,7 @@ const PATCHABLE = {
   revocationEndpoint: 'revocation_endpoint',
   userinfoEndpoint: 'userinfo_endpoint',
   clientAuthMethod: 'client_auth_method',
+  registeredRedirectUri: 'registered_redirect_uri',
 } as const;
 
 type Patch = Partial<
@@ -208,6 +230,7 @@ type Patch = Partial<
     | 'revocationEndpoint'
     | 'userinfoEndpoint'
     | 'clientAuthMethod'
+    | 'registeredRedirectUri'
   >
 >;
 
