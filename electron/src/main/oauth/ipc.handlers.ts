@@ -83,10 +83,12 @@ export function registerOAuthHandlers(): void {
   });
 
   // 浏览器回调链失败（带 error= 回跳 / 等待超时 / 换令牌被拒）：推送失败态——
-  // 等待框显示 error.message 且不关窗；用户取消走 cancel 通道的 cancelled 推送
-  setAuthorizationFailureListener((pendingId, failure) =>
-    broadcast(AUTHORIZATION_CHANGED, { pendingId, status: 'failed', error: toFailurePayload(failure) }),
-  );
+  // 等待框显示 error.message 且不关窗；用户取消走 cancel 通道的 cancelled 推送。
+  // intent 与完成 / 取消两路一样清掉（失败后不会再有完成回调来消费它）
+  setAuthorizationFailureListener((pendingId, failure) => {
+    pendingMcpIntent.delete(pendingId);
+    broadcast(AUTHORIZATION_CHANGED, { pendingId, status: 'failed', error: toFailurePayload(failure) });
+  });
 
   ipcMain.handle('oauth:listConnections', () => listConnectionViews());
 

@@ -14,6 +14,7 @@ import {
   loadMcpOAuthClientConfigView,
   readMcpOAuthClientConfig,
   clearMcpOAuthClientSecret,
+  getMcpOAuthClientSecret,
 } from '../../src/main/oauth/mcp-settings';
 import { EMPTY_MCP_OAUTH_CLIENT_CONFIG } from '../../src/main/oauth/mcp-client-config';
 
@@ -135,5 +136,29 @@ describe('mcp-settings：设置块编排读写', () => {
         },
       });
     }
+  });
+  it('clientSecret 先 trim 再处理：尾随空白剥掉写入；纯空白视为清除', async () => {
+    // 从网页复制带尾随换行的 secret：trim 后的值进密钥环
+    const v1 = await saveMcpOAuthClientConfig('dape', { ...EMPTY_MCP_OAUTH_CLIENT_CONFIG, clientId: 'c1', clientSecret: '  sec\n' });
+    expect(v1.hasClientSecret).toBe(true);
+    expect(vault.get('oauth.mcp.dape.client_secret')).toBe('sec');
+    // 纯空白 = 清除（删除密钥环里的键）
+    const v2 = await saveMcpOAuthClientConfig('dape', { ...EMPTY_MCP_OAUTH_CLIENT_CONFIG, clientId: 'c1', clientSecret: '   ' });
+    expect(v2.hasClientSecret).toBe(false);
+    expect(vault.has('oauth.mcp.dape.client_secret')).toBe(false);
+  });
+  it('getMcpOAuthClientSecret 密钥环读取失败 → keychain_unavailable（注册策略层不再拿到裸 Error）', async () => {
+    setKeychainImpl({
+      setSecret: async (k, v) => {
+        vault.set(k, v);
+      },
+      getSecret: async () => {
+        throw new Error('kdown');
+      },
+      deleteSecret: async (k) => {
+        vault.delete(k);
+      },
+    });
+    await expect(getMcpOAuthClientSecret('dape')).rejects.toMatchObject({ code: 'keychain_unavailable' });
   });
 });

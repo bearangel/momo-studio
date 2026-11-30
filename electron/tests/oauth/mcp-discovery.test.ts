@@ -286,4 +286,16 @@ describe('resolveMcpAuthorization / resourceMetadataCandidates / probeMcpChallen
     expect(canonicalResourceUri('HTTPS://Example.com:443/mcp/#f')).toBe('https://example.com/mcp');
     expect(canonicalResourceUri('not a url')).toBe('not a url');
   });
+
+  it('探测行的轨迹 url 不带查询串：端点地址带 ?token=… 时剥离后再进轨迹', async () => {
+    // MCP 端点地址可能带查询串令牌（?token=…）：约定日志不打带令牌的 url
+    const info = await resolveMcpAuthorization({ url: `${base}/dape/mcp/mcp?token=abc` }, { scope: '', authServerMetadataUrl: '' });
+    expect(info.trace.length).toBeGreaterThan(0);
+    for (const entry of info.trace) {
+      expect(entry.url ?? '').not.toContain('token=abc');
+    }
+    // 探测行照常存在（剥的是查询串，不是整条轨迹）
+    const probe = info.trace.find((e) => e.step === '探测 MCP 端点');
+    expect(probe?.url).toBe(`${base}/dape/mcp/mcp`);
+  });
 });

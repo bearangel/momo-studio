@@ -379,7 +379,7 @@ export function isAllowedRemoteUrl(url: string): boolean {
  *     远程连接，command 写空串占位（DB 列 NOT NULL，migration 038 不重建表），
  *     url/headers_json 仅 remote 形态落值。
  * name 唯一冲突时整体替换。source 缺省按 'marketplace' 写入（与 DB 列默认值一致），
- * installed_at 由 DB 默认值填充。
+ * installed_at 由 DB 默认值填充。覆盖同名行时保留 oauth_client_json（用户级 OAuth 设置）。
  */
 export function registerMcpDefinition(config: McpServerConfig): void {
   const transport = config.transport ?? 'stdio';

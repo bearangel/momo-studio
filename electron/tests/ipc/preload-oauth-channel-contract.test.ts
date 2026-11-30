@@ -45,4 +45,10 @@ describe('oauth 通道契约', () => {
     expect((src.match(/toFailurePayload\(/g) ?? []).length).toBeGreaterThanOrEqual(3);   // 定义 + 失败监听 + 绑定失败两处使用
     expect(src).toContain('detail: failure.detail');
   });
+
+  it('pendingMcpIntent 的清理覆盖完成、取消与失败三路', () => {
+    const src = read('electron/src/main/oauth/ipc.handlers.ts');
+    // 完成监听与 cancel 通道各一处；失败监听漏清会让 intent 条目随失败授权累积
+    expect((src.match(/pendingMcpIntent\.delete\(/g) ?? []).length).toBeGreaterThanOrEqual(3);
+  });
 });

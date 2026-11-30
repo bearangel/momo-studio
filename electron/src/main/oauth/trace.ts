@@ -37,3 +37,18 @@ export function failWithTrace(
     singleLine === '' ? undefined : singleLine,
   );
 }
+
+/**
+ * 端点地址可能带查询串令牌（如 `?token=…`）：进轨迹前剥掉 `search` 与 `hash`，
+ * 本仓约定日志不打带令牌的 url。解析失败原样返回（轨迹不因脱敏丢条目）。
+ */
+export function stripQuery(url: string): string {
+  try {
+    const parsed = new URL(url);
+    parsed.search = '';
+    parsed.hash = '';
+    return parsed.toString();
+  } catch {
+    return url;
+  }
+}

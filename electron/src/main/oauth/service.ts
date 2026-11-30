@@ -27,7 +27,7 @@ import {
   type OAuthConnection, type OAuthTokenSet, type OAuthTrace,
 } from './types';
 import { resolveMcpAuthorization } from './mcp-discovery';
-import { failWithTrace } from './trace';
+import { failWithTrace, formatTrace } from './trace';
 import { parseMcpOAuthClientConfigJson } from './mcp-client-config';
 import type { McpOAuthClientConfig } from './mcp-client-config';
 import {
@@ -306,10 +306,12 @@ async function startCallbackServer(
       return { server, plan: effective };
     }
     if (err instanceof OAuthFailure && err.code === 'redirect_port_in_use' && effective.callback.port !== null) {
-      // 固定端口（预注册 / 手动）被占：换成指明占用来源与出口的提示
-      throw new OAuthFailure(
+      // 固定端口（预注册 / 手动）被占：换成指明占用来源与出口的提示；经 failWithTrace
+      // 带上已收集的轨迹（如「注册策略」一级的结论），不丢诊断上下文
+      throw failWithTrace(
         'redirect_port_in_use',
         portInUseMessage(effective.callback.port, pending.size > 0, effective.mode),
+        trace,
       );
     }
     throw err;
@@ -357,8 +359,14 @@ async function attachClient(
       allowInsecureTls: req.allowInsecureTls,
     });
   } catch (err) {
-    // 注册失败带上发现轨迹（注册端点从哪来、scope 怎么定的），用户能看懂整条链路
-    if (err instanceof OAuthFailure) throw failWithTrace(err.code, err.message, trace);
+    // 注册失败带上诊断轨迹（注册端点从哪来、scope 怎么定的），用户能看懂整条链路；
+    // 网络层失败的原因在 detail 里——先补记进轨迹，否则会被轨迹单行覆盖、用户和日志都看不到
+    if (err instanceof OAuthFailure) {
+      if (typeof err.detail === 'string') {
+        trace.push({ step: '动态注册', result: err.detail });
+      }
+      throw failWithTrace(err.code, err.message, trace);
+    }
     throw err;
   }
   return {
@@ -461,7 +469,7 @@ export async function beginAuthorization(input: BeginInput): Promise<BeginResult
         .waitForCallback()
         .then(async ({ code }) => {
           const item = pending.get(pendingId);
-          if (!item) return;                                   // 手动回调 / 取消已接管
+          if (!item) return;                       // pending 已不在：手动回调已完成；取消与清扫走的是下面的 catch
           try {
             await finishAuthorization(pendingId, code);
           } catch (err) {
@@ -472,7 +480,8 @@ export async function beginAuthorization(input: BeginInput): Promise<BeginResult
           const item = pending.get(pendingId);
           if (!item) return;                                   // 取消 / 清扫先删 pending 再关服务器：预期路径
           pending.delete(pendingId);
-          void notifyBrowserPathFailure(item, err);            // 超时 / 带 error= 回跳
+          // belt-and-braces：notifyBrowserPathFailure 自身保证不抛，这里仍接住拒绝
+          void notifyBrowserPathFailure(item, err).catch(() => undefined);            // 超时 / 带 error= 回跳
         });
 
       return { pendingId, authorizationUrl, redirectUri: server.redirectUri, existingConnectionId: null };
@@ -482,11 +491,12 @@ export async function beginAuthorization(input: BeginInput): Promise<BeginResult
       throw err;
     }
   } catch (err) {
-    // 发起失败留痕（代码与消息给诊断用；手动分支 mcpName 为 null）
+    // 发起失败留痕（代码与消息给诊断用；手动分支 mcpName 为 null）；轨迹带单行格式化串
     logger.warn('OAuth 授权发起失败', {
       mcpName,
       code: err instanceof OAuthFailure ? err.code : 'unknown',
       message: err instanceof Error ? err.message : String(err),
+      trace: formatTrace(trace, ' | '),
     });
     throw err;
   }
@@ -497,6 +507,8 @@ export async function beginAuthorization(input: BeginInput): Promise<BeginResult
  * 汇集两条失败路径——finishAuthorization 的拒绝（换令牌被拒等，pending 已由它删除）
  * 与回环服务器的拒绝（带 error= 回跳 / 超时，调用方已删 pending）。两路的服务器都已
  * 关闭，此处无需再关；用户取消与 TTL 清扫不经过这里（pending 已先删，属预期路径）。
+ * 本函数保证不向外抛：作废写入与监听调用各自有 try/catch——.catch 路径是 void 调用，
+ * 未处理的 rejection 会崩溃主进程；.then 路径抛出会被外层 catch 静默吞掉。
  */
 async function notifyBrowserPathFailure(item: PendingAuthorization, err: unknown): Promise<void> {
   let failure = err instanceof OAuthFailure
@@ -507,26 +519,35 @@ async function notifyBrowserPathFailure(item: PendingAuthorization, err: unknown
       undefined,
       err instanceof Error ? err.message : String(err),
     );
-  if (failure.code === 'authorization_cancelled' && failure.detail !== undefined) {
-    const hint = challengeFailureMessage(failure.detail);
+  // 复用失效的判定先算好：文案替换（进日志与推送）与作废写入共用同一个条件——
+  // 只对授权服务器带 error= 回跳的 authorization_cancelled 生效；换令牌阶段的
+  // invalid_client 不作废复用登记（那不是「登记的回调地址失效」的证据）
+  const reusedConnectionId = item.reusedConnectionId;
+  const shouldInvalidate =
+    failure.code === 'authorization_cancelled'
+    && reusedConnectionId !== null
+    && (failure.detail === 'invalid_client' || failure.detail === 'unauthorized_client');
+  if (shouldInvalidate) {
+    failure = new OAuthFailure(
+      failure.code,
+      '授权服务器不认识之前自动注册的客户端，已改为重新注册，请再点一次授权',
+      failure.connectionId,
+      failure.detail,
+    );
+  } else {
+    // 可执行提示覆盖两类失败：授权服务器带 error= 回跳（authorization_cancelled）
+    // 与换令牌被拒（token_exchange_failed，如预注册 Secret 抄错时的 invalid_client——
+    // 此时授权码能正常下发，失败发生在换令牌一步，用户只看到服务端原文会无从下手）
+    const hint = challengeFailureMessage(failure.detail ?? '');
     if (
-      item.reusedConnectionId !== null
-      && (failure.detail === 'invalid_client' || failure.detail === 'unauthorized_client')
+      (failure.code === 'authorization_cancelled' || failure.code === 'token_exchange_failed')
+      && hint !== null
     ) {
-      // 复用的已注册客户端被授权服务器拒认：作废旧行的已登记地址，下次改走动态注册
-      updateConnection(item.reusedConnectionId, { registeredRedirectUri: null });
-      failure = new OAuthFailure(
-        failure.code,
-        '授权服务器不认识之前自动注册的客户端，已改为重新注册，请再点一次授权',
-        failure.connectionId,
-        failure.detail,
-      );
-    } else if (hint !== null) {
       failure = new OAuthFailure(failure.code, `${hint}（${failure.message}）`, failure.connectionId, failure.detail);
+    } else if (failure.code === 'authorization_timeout') {
+      failure = new OAuthFailure(failure.code, `${failure.message}，请重新点授权`, failure.connectionId, failure.detail);
     }
     // 无提示的码保留原 message
-  } else if (failure.code === 'authorization_timeout') {
-    failure = new OAuthFailure(failure.code, `${failure.message}，请重新点授权`, failure.connectionId, failure.detail);
   }
   logger.warn('OAuth 授权未完成', {
     pendingId: item.id,
@@ -534,6 +555,17 @@ async function notifyBrowserPathFailure(item: PendingAuthorization, err: unknown
     message: failure.message,
     detail: failure.detail,
   });
+  if (shouldInvalidate) {
+    // 作废写入失败（如 DB 异常）只告警：文案与推送照旧——本函数不许向外抛
+    try {
+      updateConnection(reusedConnectionId, { registeredRedirectUri: null });
+    } catch (dbErr) {
+      logger.warn('作废失效的复用客户端登记失败', {
+        connectionId: reusedConnectionId,
+        error: dbErr instanceof Error ? dbErr.message : String(dbErr),
+      });
+    }
+  }
   try {
     authorizationFailureListener?.(item.id, failure);
   } catch (listenErr) {

@@ -17,7 +17,7 @@ import {
 import type { AuthServerMetadata, ResourceMetadataDocument } from './protocol/discovery';
 import { resolveFetch } from './protocol/http';
 import type { FetchLike } from './protocol/http';
-import { failWithTrace } from './trace';
+import { failWithTrace, stripQuery } from './trace';
 import { OAuthFailure } from './types';
 import type { OAuthErrorCode, OAuthTrace } from './types';
 import type { McpOAuthClientConfig } from './mcp-client-config';
@@ -248,9 +248,10 @@ async function resolveViaDiscovery(
   fetchFn: FetchLike,
   trace: OAuthTrace,
 ): Promise<McpAuthorizationInfo> {
-  // 步骤 1：主动探测 401 质询（失败不抛，只记轨迹，按「无质询」继续候选猜测）
+  // 步骤 1：主动探测 401 质询（失败不抛，只记轨迹，按「无质询」继续候选猜测）。
+  // 轨迹 url 先剥查询串：MCP 端点地址可能带查询串令牌（?token=…），日志不打带令牌的 url
   const probe = await probeMcpChallenge(target, fetchFn, (result) => {
-    trace.push({ step: '探测 MCP 端点', url: target.url, result });
+    trace.push({ step: '探测 MCP 端点', url: stripQuery(target.url), result });
   });
   const wwwAuthenticate = probe === null ? null : probe.wwwAuthenticate;
   const hintUrl = wwwAuthenticate === null ? null : parseResourceMetadataUrl(wwwAuthenticate);
