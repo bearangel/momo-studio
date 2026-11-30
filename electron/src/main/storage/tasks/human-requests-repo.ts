@@ -11,6 +11,9 @@
 //     not_pending（读只发生在未命中之后，不构成 read-then-write 竞态窗口）
 //   - supersedePendingByRun 只翻非验收（kind != 'acceptance'）pending；两个批量
 //     翻转函数均返回受影响条数（changes），供调用方做幂等判定
+//   - detachPendingNonAcceptanceByTask 只改绑定列（task_id / run_id 置 NULL）、
+//     不改 status——派发链落定时把未决请求改绑会话级；唯一调用方
+//     lifecycle-runs.completeDispatchChain（与落定同一事务）
 //   - markExpired / markReminded 带 WHERE status='pending' 原子守卫——sweep 窗口
 //     内被人工答复的行不被误翻 expired / 误写提醒（幂等 no-op）
 //   - listDue 只扫 pending（已答/已过期行不该再进超期处理）
@@ -284,6 +287,29 @@ export function countPendingNonAcceptanceByTask(taskId: string): number {
     )
     .get(taskId) as { n: number };
   return row.n;
+}
+
+/**
+ * 把任务上的未决非验收请求改绑为会话级（设计 2026-11-29-dispatch-chain-off-
+ * task-board 附录 D F-R2）：`task_id = ?`、`status = 'pending'`、
+ * `kind <> 'acceptance'` 的行 task_id / run_id 置 NULL——status 不动（仍
+ * pending，面板照常可答），只改绑定列。
+ * 用途：派发链「交回即完成」时终态任务不再持有问题卡 / 授权卡。答复因 task_id
+ * 为空而恒 live（answerHuman 的上下文存活性判定），照常送达主 agent，由主 agent
+ * 决定是否 followup；旧形态「转等待」会让答复把 run 翻回 running 而无子 agent
+ * 在跑（僵尸在跑、被并发闸门的库口径数成在跑、被孤儿扫描误标「可续派」）。
+ * 唯一调用方：lifecycle-runs.completeDispatchChain（rebindPendingRequests 分支，
+ * 与落定同一事务；写路径红线——人工请求的写入只经 lifecycle-runs，本函数不得从
+ * 别处调用，回归锁见 tests/task/write-path-consolidation.test.ts）。
+ * 返回改动行数（幂等：无未决行 → 0）。
+ */
+export function detachPendingNonAcceptanceByTask(taskId: string): number {
+  return getDb()
+    .prepare(
+      `UPDATE human_requests SET task_id = NULL, run_id = NULL, updated_at = ?
+       WHERE task_id = ? AND status = 'pending' AND kind != 'acceptance'`,
+    )
+    .run(Date.now(), taskId).changes;
 }
 
 export function tryAnswer(

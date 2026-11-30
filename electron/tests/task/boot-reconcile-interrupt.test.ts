@@ -14,13 +14,14 @@ import os from 'node:os';
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { getTask, transitionTaskStatus } from '../../src/main/storage/tasks/repo';
+import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import {
   ledgerInsertDispatch,
   ledgerSettleDispatch,
   reconcileDispatchTasksAtBoot,
   ledgerEnqueueDispatch,
 } from '../../src/main/agent/dispatch-task-ledger';
-import { rejectTask, markSessionQueued } from '../../src/main/task/lifecycle-runs';
+import { cancelActiveRun, authoritativeReset, markSessionQueued } from '../../src/main/task/lifecycle-runs';
 import { taskExecutor } from '../../src/main/task/executor';
 
 const tmpRoot = path.join(
@@ -146,16 +147,19 @@ describe('boot 对账新语义（spec §4.4 三分法）', () => {
 // ── 供应商并发闸门排队行的启动对账（spec 2026-11-28-dispatch-provider-concurrency
 // §5.6）：链表纯内存，重启必空——仍带 dispatchQueue 标记的行说明它在排队、从未执行
 // 过，标 failed + 里程碑提示队长 followup 续派（与「重启中断可续派」同口径，不自动续排）。
-// 识别必须按标记：rejectTask 打回后的派发行也是「assigned 且无 quotaRetryCount」的
-// 形态，不能用形态识别（spec §5.6 用途 2）——对照行锁这一条。
+// 识别必须按标记：assigned 且无 quotaRetryCount 的派发行（迁移 089 后旧版
+// rejectTask 打回形态的残留等）也是合法在册形态，不能用形态识别（spec §5.6
+// 用途 2）——对照行锁这一条。
 describe('boot 对账：闸门排队行（dispatchQueue 标记）', () => {
-  it('启动对账：带标记的排队行标 failed 并落里程碑；rejectTask 产生的无标记 assigned 行不动', async () => {
+  it('启动对账：带标记的排队行标 failed 并落里程碑；无标记的 assigned 派发行不动', async () => {
     // 排队形态：闸门入队投影（assigned + dispatchQueue 标记、无 run）
     ledgerEnqueueDispatch({ ...CHAIN, queueProviderId: 'prov-1' });
-    // 对照形态：提交后被打回的派发行（assigned、routing_json 为 NULL、无标记）
+    // 对照形态：无标记的 assigned 派发行（P1 起打回形态不再产生——交回即完成后
+    // run 直达 accepted 终态；迁移 089 后旧版仍可能残留该形态行）。经生产单点
+    // 构造同形行：settle 落定（run 终态）+ 权威复位 assigned
     ledgerInsertDispatch({ ...CHAIN, taskId: 'boot-reject-001' });
     ledgerSettleDispatch('boot-reject-001', 'completed');
-    await rejectTask('boot-reject-001', '打回返工');
+    authoritativeReset('boot-reject-001', { status: 'assigned' });
     expect(getTask('boot-reject-001')!.status).toBe('assigned');
     expect(getTask('boot-reject-001')!.routingJson).toBeNull();
 
@@ -246,15 +250,18 @@ describe('boot 对账：闸门排队行（dispatchQueue 标记）', () => {
     expect(kickoff.mock.calls[0]![0].taskId).toBe(CHAIN.taskId);
   });
 
-  it('出口清除（后果 B）：对账清标记后复活→打回→ assigned 无标记，再次对账不误标 failed', async () => {
+  it('出口清除（后果 B）：对账清标记后复活→打回形态行→ assigned 无标记，再次对账不误标 failed', async () => {
     ledgerEnqueueDispatch({ ...CHAIN, queueProviderId: 'prov-1' });
     reconcileDispatchTasksAtBoot();
     ledgerInsertDispatch(CHAIN); // followup 复活（直接启动）
-    ledgerSettleDispatch(CHAIN.taskId, 'completed'); // → submitted（停队长验收）
-    await rejectTask(CHAIN.taskId, '打回返工'); // → assigned（reject_task 打回形态）
+    // 打回形态 P1 起不再产生（交回即完成，run 直达 accepted 终态）；夹具经生产
+    // 单点构造同形行（run 终结 + 权威复位 assigned——旧版打回行的落态形状）
+    cancelActiveRun(CHAIN.taskId, '构造打回形态：先终结活动 run');
+    authoritativeReset(CHAIN.taskId, { status: 'assigned' });
 
     const row = getTask(CHAIN.taskId)!;
     expect(row.status).toBe('assigned');
+    expect(getActiveRun(CHAIN.taskId), '打回形态行无活动 run').toBeNull();
     expect(
       JSON.parse(row.routingJson ?? '{}') as Record<string, unknown>,
       '打回行无陈旧排队标记',

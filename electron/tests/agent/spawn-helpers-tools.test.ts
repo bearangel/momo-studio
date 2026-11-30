@@ -24,13 +24,14 @@
 // 不用 new Database(':memory:') + spyOn(dbModule, 'getDb')：那会绕过 getDb 单例，
 // 与生产代码路径不一致（AGENTS.md 明确要求按 T2 模式）。
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { buildSpawnOpts } from '../../src/main/agent/spawn-helpers';
 import type { AgentDefinition } from '../../src/main/agent/types';
+import { logger } from '../../src/main/logger';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-spawn-tools-test-${Date.now()}-${process.pid}`);
 
@@ -127,7 +128,7 @@ describe('spawn-helpers bug 修复：merged.tools → allowedTools', () => {
     });
 
     // 回归断言：v1.5 此处为 undefined（bug），修复后必须等于 def 默认工具列表
-    expect(opts.allowedTools).toEqual(['read_file', 'bash', 'submit_task', 'fail_task', 'request_human', 'complete_task']); // 2026-11-19 D3-A：闭合工具恒注入
+    expect(opts.allowedTools).toEqual(['read_file', 'bash', 'submit_task', 'fail_task', 'request_human', 'complete_task', 'request_adjudication']); // 2026-11-19 D3-A：闭合工具恒注入；2026-11-29 P2：机制工具五件套（request_adjudication 入列）
 
     // v2（Task 10）：opts 携带本地身份 + 团队会话 ID，不再有 Matrix 凭据字段
     expect(opts.agentAssignmentId).toBe('inst1');
@@ -139,6 +140,34 @@ describe('spawn-helpers bug 修复：merged.tools → allowedTools', () => {
     expect(opts).not.toHaveProperty('homeserverUrl');
     expect(opts).not.toHaveProperty('ownerUserId');
     expect(opts).not.toHaveProperty('teamRoomId');
+  });
+
+  // P2 Review Focus 4 的 spawn 级锁（整分支评审 Minor M-6：此前只有合并层的用例，没有经
+  // buildSpawnOpts 的锁）：存量定义的工具清单里残留协作机制工具名——读侧剔除后由恒注入
+  // 补回，不得触发「引用了已下线工具」告警
+  it('def 清单残留 complete_task / fail_task / request_human / request_adjudication / submit_task → allowedTools 含五件套且零「已下线」告警', async () => {
+    const db = getDb();
+    const residual = ['read_file', 'complete_task', 'fail_task', 'request_human', 'request_adjudication', 'submit_task'];
+    seedWorkspaceAndDef(db, 'ws1', 'def1', JSON.stringify(residual.map((ref) => ({ kind: 'builtin', ref }))));
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      const opts = await buildSpawnOpts({
+        instanceId: 'inst1',
+        agentUserId: 'agent-t-ab12cd',
+        workspaceId: 'ws1',
+        workspaceDir: '/tmp',
+        def: makeDef('def1', residual),
+        role: 'standalone',
+        llmApiKey: 'k',
+      });
+      expect([...opts.allowedTools!].sort()).toEqual(
+        ['read_file', 'submit_task', 'fail_task', 'request_human', 'complete_task', 'request_adjudication'].sort(),
+      );
+      const offline = warnSpy.mock.calls.filter((c) => String(c[0]).includes('已下线'));
+      expect(offline).toEqual([]);
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   it('def 默认 + workspace allocation 合并后注入 allowedTools', async () => {
@@ -165,7 +194,7 @@ describe('spawn-helpers bug 修复：merged.tools → allowedTools', () => {
     });
 
     // 回归断言：Layer 1 ∪ Layer 2 后的工具全集（顺序：def 先，alloc 后）
-    expect(opts.allowedTools).toEqual(['read_file', 'bash', 'submit_task', 'fail_task', 'request_human', 'complete_task']); // 2026-11-19 D3-A：闭合工具恒注入
+    expect(opts.allowedTools).toEqual(['read_file', 'bash', 'submit_task', 'fail_task', 'request_human', 'complete_task', 'request_adjudication']); // 2026-11-19 D3-A：闭合工具恒注入；2026-11-29 P2：机制工具五件套（request_adjudication 入列）
   });
 
   it('Layer 3 deltas 生效：removed bash 不在 allowedTools 中', async () => {
@@ -202,7 +231,7 @@ describe('spawn-helpers bug 修复：merged.tools → allowedTools', () => {
     });
 
     // 回归断言：bash 被 Layer 3 delta remove，最终 allowedTools 只剩 read_file
-    expect(opts.allowedTools).toEqual(['read_file', 'submit_task', 'fail_task', 'request_human', 'complete_task']);
+    expect(opts.allowedTools).toEqual(['read_file', 'submit_task', 'fail_task', 'request_human', 'complete_task', 'request_adjudication']); // 2026-11-29 P2：机制工具五件套
   });
 });
 

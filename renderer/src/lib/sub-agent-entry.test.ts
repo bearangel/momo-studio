@@ -139,10 +139,10 @@ describe('entryVisualFor：§9.2 主路径表（8 格逐值——链实时状态
     expect(entryVisualFor(state)).toEqual({ icon: 'pause-circle', label: '暂停', tone: 'violet' });
   });
 
-  it('已验收格：terminal+completed → circle-check/已验收/success', () => {
+  it('已返回格：terminal+completed → circle-check/已返回/success', () => {
     const state = deriveEntryState(makeTask({ id: 't1', status: 'completed' }), undefined, 'completed');
     expect(state).toEqual({ kind: 'chain', phase: 'terminal', taskStatus: 'completed' });
-    expect(entryVisualFor(state)).toEqual({ icon: 'circle-check', label: '已验收', tone: 'success' });
+    expect(entryVisualFor(state)).toEqual({ icon: 'circle-check', label: '已返回', tone: 'success' });
   });
 
   it('已中断格：terminal+cancelled → circle-slash/已中断/neutral', () => {

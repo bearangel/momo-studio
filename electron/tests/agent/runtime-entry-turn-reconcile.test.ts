@@ -26,6 +26,8 @@ import type { LLMMessage, StreamDelta } from '../../src/main/agent/llm-provider'
 import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
 import type { TodoItem } from '../../src/main/agent/tools/todo-types';
 import type { TaskRow } from '../../src/main/storage/tasks/repo';
+import { listTasks } from '../../src/main/storage/tasks/repo';
+import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 
 vi.mock('../../src/main/agent/llm-provider', () => ({
   createLLMProvider: vi.fn(),
@@ -40,6 +42,9 @@ vi.mock('../../src/main/storage/tasks/repo', async (importOriginal) => {
     // complete_task 执行链的终态钩子（真实实现触调度器/executor，测试环境无运行时）
     spawnNextInstanceIfRecurring: vi.fn(),
     notifyExecutor: vi.fn(),
+    // 执行者探针的 DB 边界打桩（P2-R9）：runChatLoop 每回合开跑调 hasActiveBoardTask
+    // → listTasks——本文件无 DB，给空清单而不是依赖生产代码的容错 catch 兜「no such table」
+    listTasks: vi.fn(() => []),
   };
 });
 
@@ -116,6 +121,18 @@ const capturedCalls: LLMMessage[][] = [];
 
 /** 任务行状态仿真存储：transitionTaskStatus 写入 → getTask 读出（单一真相） */
 const taskStatuses = new Map<string, TaskRow['status']>();
+
+/**
+ * 让执行者探针把本 runtime 判成 taskId 的执行者（派发链摘出任务看板 P2 的判据：任务须
+ * 指派给本实例、活动 run 在跑）。只作用于下一次 runChatLoop 开跑时的那一次探测
+ * （listTasks / getActiveRun 各消费一次），与生产里「指派给本实例的在跑任务」同一形状。
+ */
+function armExecutorProbe(taskId: string): void {
+  vi.mocked(listTasks).mockReturnValueOnce([
+    { ...mkTaskRow(taskId, 'in_progress'), assigneeAgentId: 'inst-bot' },
+  ]);
+  vi.mocked(getActiveRun).mockReturnValueOnce({ id: 'run-1', status: 'running' } as never);
+}
 
 function mkTaskRow(id: string, status: TaskRow['status']): TaskRow {
   return {
@@ -446,6 +463,7 @@ describe('任务回合对账门禁（F1 扩展，spec §3.1）', () => {
 
   it('调用过 complete_task（指向宿主任务，v2 提交语义）且待办全清 → 不注入，任务行落 submitted', async () => {
     taskStatuses.set('T-060', 'in_progress');
+    armExecutorProbe('T-060'); // 本回合是宿主任务的执行者（complete_task 的服务端角色闸要求）
     __setTodosForTest(SSI, [
       { id: 't1', subject: '调研方案', status: 'completed', source: 'user' },
     ]);
@@ -466,6 +484,7 @@ describe('任务回合对账门禁（F1 扩展，spec §3.1）', () => {
   it('complete_task 指向他任务 → 闭合不算（宿主任务仍 open，继续注入）', async () => {
     taskStatuses.set('T-060', 'in_progress');
     taskStatuses.set('T-OTHER', 'in_progress');
+    armExecutorProbe('T-060'); // 本回合是宿主任务的执行者（complete_task 的服务端角色闸要求）
     __setTodosForTest(SSI, [
       { id: 't2', subject: '落地实现', status: 'pending', source: 'user' },
     ]);

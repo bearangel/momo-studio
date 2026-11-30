@@ -209,6 +209,12 @@ export interface RuntimeConfig {
    */
   chainTaskId?: string;
   /**
+   * 裁决通道已关闭（runtime 内部字段，runTaskChatLoop 从 TaskConfig.dispatchContext
+   * .adjudicationClosed 织入；不经 IPC 单独下发）：true 时 runChatLoop 不向模型展示
+   * request_adjudication。派发链配额续跑轮专用。
+   */
+  adjudicationClosed?: boolean;
+  /**
    * 任务宿主回合标记（turn reconciliation spec 2026-09-28 §6 前置小改）：
    * kickoff 委派注入触发的回合所宿主的任务板任务 ID（runTaskChatLoop 织入）。
    * 与 currentTaskId 分属两个语义（boundary-rules 一义一名）——currentTaskId =
@@ -395,6 +401,12 @@ export interface TaskConfig {
     tool_budget?: number;
     /** PM 的 streamSessionId（用于 renderer 把子 agent 流嵌套渲染到 PM 气泡内对应 dispatch chip 下方） */
     tool_stream_session_id?: string;
+    /**
+     * 裁决通道已关闭（派发链配额续跑轮，主进程 resumeTask 写入）：runtime 不展示
+     * request_adjudication、不注入 signalAdjudication；幻觉调用得到人话说明。
+     * 缺省 = 通道开放。与 agent-runner.ts 的 AgentTaskConfig.dispatchContext 同型。
+     */
+    adjudicationClosed?: boolean;
   };
   /**
    * v2.2 修复（会话工具预算接线）：主进程按 executionSessionId 现解析的有效

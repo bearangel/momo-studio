@@ -10,8 +10,10 @@
 //   4) reject 带理由：任务 assigned + run rejected + 理由落库 + acceptance 答复；
 //      空白理由拒（与 move 校验双保险）
 //   5) reject 后再 startRun：run#2 trigger='rework'
-//   6) auto_accept=1（origin='dispatch' 回填行）：submit 即 completed，
-//      answer answeredByNodeId='system:auto'，无 pending acceptance 残留
+//   6) auto_accept=1（origin=user）：submit 即 completed，
+//      answer answeredByNodeId='system:auto'，无 pending acceptance 残留；
+//      origin=dispatch → submitRun 即完成（交回即完成，2026-11-29 设计 D13）：
+//      任务 completed、run accepted、无 acceptance 行
 //   7) 返工上限：reject 到第 10 个 run 后再 reject → 人话拒（建议取消）
 //   8) 无 run 任务 submit/accept/reject → 人话拒；任务已取消（验收请求仍
 //      pending）时 accept/reject → 人话边界锁（transition 不许终态转出）
@@ -304,7 +306,7 @@ describe('5) 打回后重跑', () => {
   });
 });
 
-describe('6) auto_accept 自动验收 × dispatch 验收归属', () => {
+describe('6) auto_accept 自动验收 × 派发链交回即完成', () => {
   it('origin=user + auto_accept（循环任务口径）→ submit 即 completed，system:auto 答复，无 pending 残留', async () => {
     const taskId = seedAssignedTask();
     // origin 缺省 'user'；auto_accept 由 D8 策略（acceptancePolicy=auto）落库
@@ -323,17 +325,16 @@ describe('6) auto_accept 自动验收 × dispatch 验收归属', () => {
     expect(pendingAcceptance(taskId)).toBeUndefined(); // 无 pending 残留
   });
 
-  it('origin=dispatch（P2 §5.4）→ auto_accept 旗标让位：不建用户卡 + 不自动验收', async () => {
+  it('origin=dispatch → submitRun 即完成：任务 completed、run accepted、无 acceptance 行', async () => {
+    // 状态推到 in_progress + startRun 沿同组既有夹具（落定函数要求执行中 + 活动 run）
     const taskId = seedAssignedTask({ origin: 'dispatch' });
-    updateTask(taskId, { autoAccept: true });
+    startRun(taskId, { trigger: 'initial', executionSessionId: execSessionId });
 
-    await seedSubmitted(taskId, '编排产物回填');
+    await submitRun(taskId, { summary: '交回' });
 
-    // 提交停在 submitted——验收权归队长（accept_task / reject_task）
-    expect(getTask(taskId)!.status).toBe('submitted');
-    expect(listRuns(taskId)[0]!.status).toBe('submitted');
-    // 队长不是 human：无 acceptance 用户卡
-    expect(listByTask(taskId)).toHaveLength(0);
+    expect(getTask(taskId)!.status).toBe('completed');
+    expect(listRuns(taskId).at(-1)!.status).toBe('accepted');
+    expect(listByTask(taskId)).toEqual([]);
   });
 });
 

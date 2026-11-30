@@ -35,7 +35,7 @@
 // 扩为「本会话当前周期的链集」（cycleGuardScope 快照）——集外 / 已返回过 /
 // 裁决等待中的链一律立即返回，绝不注册等待（挂住的等待只能靠硬超时解）；
 // 本文件不再有 bg 分支（P4 清场已删执行体族）；
-// completed 条目在返回值 notes 追加一行验收指引。
+// completed 条目在返回值 notes 追加一行交回附注（追问/返工走 dispatch_followup）。
 //
 // P1 runtime（2026-11-24 单回合响应 §6.6）：executeFollowup 曾阻塞化——追问
 // 先注册 waitForTaskReply 等待、后发送派发事件，挂起到回复返回。
@@ -207,11 +207,12 @@ export function __localInFlightForTest(): string[] {
 }
 
 /**
- * 派出确认文案（设计 2026-11-26 §6.2 原文——派发不等待后工具结果的固定形状）。
- * subName 优先 agent_definitions.name（chip 显示名同源），缺省回退 slug。
+ * 派出确认文案（派发不等待 §6.2 固定形状；Task 4 起去掉验收结尾——子 agent
+ * 交回即完成，无验收环节）。subName 优先 agent_definitions.name（chip 显示名
+ * 同源），缺省回退 slug。
  */
 export function dispatchAckText(taskId: string, subName: string): string {
-  return `已派出：${taskId}（${subName}）。结果回来后系统会自动通知你，你不必在这里等。该子 agent 提交后需要你验收（accept_task / reject_task）。`;
+  return `已派出：${taskId}（${subName}）。结果回来后系统会自动通知你，你不必在这里等。`;
 }
 
 /** 追问确认文案（设计 2026-11-26 §6.2 原文） */
@@ -304,10 +305,10 @@ export function clearCachedReceipt(taskId: string): void {
  * 已读回执入缓存（autonomous-leader Task 5 C9，runtime-entry drain 消费回执
  * 注入后调用）：ack 身份留空串——已读确认（sendReceiptReadEvent）在 drain 时
  * 已发出，再次 ack 会让主进程重复标记（幂等但无意义），且此处没有可证明的
- * 注册身份来源（与 cacheReplayReceipts 同语义）。写入动机：链未验收前仍在
- * 周期链集内，同回合再次 wait_chains 的准入若只查缓存 / 周期链集 / 在册，会
- * 在册命中并注册一个没有任何生产者的等待（主进程不会重投已确认的回执）——
- * 写缓存后命中即返。同 taskId 重写即覆盖（以最新回执为准）。
+ * 注册身份来源（与 cacheReplayReceipts 同语义）。写入动机：链落定后到周期
+ * 闭合前仍在周期链集内，同回合再次 wait_chains 的准入若只查缓存 / 周期链集 /
+ * 在册，会在册命中并注册一个没有任何生产者的等待（主进程不会重投已确认的
+ * 回执）——写缓存后命中即返。同 taskId 重写即覆盖（以最新回执为准）。
  */
 export function cacheReadReceipt(
   taskId: string,
@@ -1233,23 +1234,21 @@ export function handleTaskReply(content: Record<string, unknown>): void {
 }
 
 /**
- * completed 结果末尾追加的系统附注（设计 2026-11-24 §6.2 原文）。dispatch 链的回执
- * 一律把任务落到 submitted（两段式验收），附注把验收指引放进结果——队长通常
- * 会在写终文之前完成 accept_task / reject_task（回执随后即达，无守卫拦截回合）。
+ * completed 结果末尾追加的系统附注（Task 4 文案：交回即结束——不再教验收，
+ * 派发链摘出任务看板 P1 后链交回即完成、无验收环节，追问/返工只指
+ * dispatch_followup）。
  *
- * 四个 taskId 位置全部内插真实链 ID（reply.taskId）：accept_task / reject_task /
- * dispatch_followup 的可执行参数 + 附注头部的 taskId= 说明。若不内插，队长看到的
- * 是字面 `accept_task(taskId)`，无法执行。
+ * taskId 位置全部内插真实链 ID（reply.taskId）：dispatch_followup 的可执行
+ * 参数 + 附注头部的 taskId= 说明。若不内插，队长看到的是字面
+ * `dispatch_followup(taskId)`，无法执行。
  *
- * 派发不等待（2026-11-26 §6.2）后不再进 dispatch 工具结果，唯二消费方：
- * wait_chains 的 completed 条目 notes（本文件下方）与测试夹具
+ * 唯二消费方：wait_chains 的 completed 条目 notes（本文件下方）与测试夹具
  * tests/agent/completed-tool-result.ts（文案单源）。
  */
 export function completedSystemNote(taskId: string): string {
   return (
-    `---【系统附注】taskId=${taskId}。该子 agent 已提交交付，等待你验收：` +
-    `通过用 accept_task(${taskId})；打回用 reject_task(${taskId}, reason)，` +
-    `打回后用 dispatch_followup(${taskId}, …) 下达返工要求，回复到达后系统会自动通知你。`
+    `---【系统附注】taskId=${taskId}。该子 agent 已交回结果；` +
+    `需要追问或返工，使用 dispatch_followup(${taskId})。`
   );
 }
 
@@ -1299,7 +1298,7 @@ export interface WaitChainEntry {
   toolCallsUsed?: number;
 }
 
-/** executeWaitChains 返回形状：done 已收割回执 / notes 不可等待链说明 + completed 验收指引行 */
+/** executeWaitChains 返回形状：done 已收割回执 / notes 不可等待链说明 + completed 交回附注行 */
 export interface WaitChainsResult {
   done: WaitChainEntry[];
   notes: string[];
@@ -1328,8 +1327,8 @@ export interface WaitChainsResult {
  * 条目带真实状态（终态回执一律 resolve——设计 §6.2）：failed / needs_input /
  * cancelled 不再被记成 completed，正文为回执原文；等待再次被注入打断 / 周期
  * 结束时同样如实带出 injected / cycle_ended。completed 条目在 notes 追加一行
- * 验收指引（§6.5——与 §6.2 系统附注同文：队长通常在写终文前完成验收）。超时的
- * reject 转为 done 条目（status=failed，正文为
+ * 交回附注（与 §6.2 系统附注同文：交回即结束，追问/返工走 dispatch_followup）。
+ * 超时的 reject 转为 done 条目（status=failed，正文为
  * 超时文案）——并行段 allSettled 兼容，失败可见不被吞；PM abort 原样 reject
  * （回合中断不是收割结果——与 executeDispatch 的 abort 纪律一致）。
  */
@@ -1423,9 +1422,9 @@ export async function executeWaitChains(
     );
   }
   if (waits.length > 0) await Promise.all(waits);
-  // completed 条目追加验收指引（§6.5）：一行/链、按入参顺序，与 §6.2 系统附注
-  // 同文（含 accept_task / reject_task / dispatch_followup 的可执行参数）。失败
-  // 态与控制标记不附——无验收动作可指引
+  // completed 条目追加交回附注：一行/链、按入参顺序，与 §6.2 系统附注同文
+  //（含 dispatch_followup 的可执行参数）。失败态与控制标记不附——无后续
+  // 动作可指引
   for (const id of uniqueIds) {
     if (entryById.get(id)?.status === 'completed') notes.push(completedSystemNote(id));
   }

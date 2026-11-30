@@ -3,7 +3,7 @@
 // 迁移 088 专项（供应商并发上限，spec docs/specs/2026-11-28-dispatch-provider-concurrency-design.md）：
 // model_providers + max_concurrency 列（nullable INTEGER）。
 // 锁什么：
-//   - 088 已注册进 MIGRATIONS：末位 version=88、链升序完整
+//   - 088 已注册进 MIGRATIONS：version=88（末位哨兵已随 089 移交）、链升序完整
 //   - 087 终态库上的存量 provider 行升级后 max_concurrency NULL（旧行零回填兼容）
 //   - 新列 SQL 面为 ALTER ... INTEGER NULL；可写可读（含边界 0 / 64）
 import { describe, it, expect } from 'vitest';
@@ -69,7 +69,7 @@ describe('migration 088 —— 注册与升级兼容', () => {
         .get('p-087') as { max_concurrency: number | null };
       expect(rowBefore088.max_concurrency).toBeNull();
       const versions = loadMigrations().map((m) => m.version);
-      expect(versions.at(-1)).toBe(88);
+      expect(versions.at(-1)).toBe(90); // 末位哨兵随迁移 090（Momo 验收工具删除）落地移交
       expect(versions).toEqual([...versions].sort((a, b) => a - b));
     } finally {
       cleanup();

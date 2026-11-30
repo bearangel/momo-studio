@@ -60,6 +60,12 @@ describe('文案中性化回归锁（spec §5.6 任务 2 + 压缩改造 §6.3）
     expect(JSON.stringify(tc.inputSchema)).not.toContain('继续工作');
   });
 
+  it('reply_segment 描述不再提 submit_task（子 agent 的交付就是最后一条回复——派发链摘出任务看板 P2）', () => {
+    const tc = getBuiltinLoopToolDefs().find((t) => t.name === 'reply_segment')!;
+    expect(tc.description).not.toContain('submit_task');
+    expect(tc.description).not.toContain('任务完成工具');
+  });
+
   it('memory_save 描述含证据核实约束', () => {
     const save = new MemoryTools().getDefs().find((t) => t.name === 'memory_save')!;
     expect(save.description).toContain('核实原始证据');

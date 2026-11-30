@@ -339,6 +339,22 @@ describe('isTopLevelMessage 泳道口径', () => {
     // 裁决超时催办带「·超时提醒」后缀，非里程碑前缀精确匹配（保持顶层的过程行外类）
     expect(isLaneMilestoneRow(makeMsg({ sender: 'system', body: '【需裁决·超时提醒】x' }))).toBe(false);
   });
+
+  it('历史兼容：存量交接行（【待验收】前缀）仍按里程碑行识别——带或不带 handoff 标记都命中', () => {
+    // 【待验收】前缀仅存量历史行可达（acceptance 直投通道已退役——locate-message.ts
+    // LANE_MILESTONE_PREFIXES 注释）；其归属判定只靠 body 前缀，不依赖 context_json
+    // 的 handoff 标记——旧库里两种形态（带 AL-R23 标记 / 无标记）都必须保持里程碑行。
+    const body = '【待验收】任务链 t-1 已交回结果，等待验收。';
+    const withMeta = makeMsg({
+      sender: 'system',
+      taskId: 't-1',
+      body,
+      contextJson: '{"kind":"handoff","taskId":"t-1","state":"submitted"}',
+    });
+    expect(isLaneMilestoneRow(withMeta)).toBe(true);
+    const withoutMeta = makeMsg({ sender: 'system', taskId: 't-1', body, contextJson: null });
+    expect(isLaneMilestoneRow(withoutMeta)).toBe(true);
+  });
 });
 
 // ────────────────────────────────────────────────────────────────────────────

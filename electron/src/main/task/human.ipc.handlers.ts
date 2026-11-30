@@ -66,12 +66,6 @@ export interface SessionAttention {
   submitted: boolean;
   executorSubmitted: boolean;
   failed: boolean;
-  /**
-   * 有 origin='dispatch' 的已提交任务（本机为验收方）——周期模型 C3 徽标
-   * 修正（spec 2026-11-22 §9）：dispatch 链 submitted 是队长职责的周期内态，
-   * 非用户待办，徽标走中性「验收中」而非 accent「待验收」。
-   */
-  dispatchSubmitted: boolean;
   /** 会话存在未闭合周期（open cycle_anchor 行）——徽标「运行中」优先信号 */
   cycleOpen: boolean;
 }
@@ -86,9 +80,8 @@ export interface SessionAttention {
  *      delegation_role IS NULL（本机任务）或 'out'（外派他人——本机是验收方）
  *      → submitted=true；delegation_role='in'（承接外派——本机是执行方）
  *      → executorSubmitted=true；failed → failed=true。
- *      submitted 再按 origin 分流（C3 徽标修正）：origin='dispatch'（编排
- *      子任务簿记行）→ dispatchSubmitted=true（中性验收中），其余 origin
- *      （user / peer_draft）→ submitted=true（用户待办待验收，P2 语义不变）
+ *      origin='dispatch' 的 submitted 行不设任何标记（T5-R3：派发链不进入
+ *      待验收，出现即违反不变量——显式跳过；failed 的派发链照常带出 failed）
  *   3) 周期面：workspace 会话的 cycle_anchor 行（JOIN sessions 限定 workspace）
  *      body JSON 解析出 status='open' → cycleOpen=true（锚点行数=周期数，
  *      个位到十位数，内存解析无压力；坏载荷行跳过——宁降级不造假）
@@ -104,7 +97,6 @@ export function aggregateAttention(workspaceId: string): Record<string, SessionA
       submitted: false,
       executorSubmitted: false,
       failed: false,
-      dispatchSubmitted: false,
       cycleOpen: false,
     };
     out[sessionId] = fresh;
@@ -141,8 +133,13 @@ export function aggregateAttention(workspaceId: string): Record<string, SessionA
       continue;
     }
     if (row.role === 'in') entry.executorSubmitted = true;
-    else if (row.origin === 'dispatch') entry.dispatchSubmitted = true;
-    else entry.submitted = true; // 本机任务（NULL）或外派他人（'out'）——本机是验收方
+    else if (row.origin === 'dispatch') {
+      // 派发链不进入待验收（设计 2026-11-29-dispatch-chain-off-task-board §5.2，
+      // T5-R3）：链交回即完成、不停在 submitted；迁移 089 已清掉存量，出现该
+      // 形态即违反不变量——显式跳过，不计入任何注意态标记（失败的派发链已在
+      // 上方 failed 分支带出，不受本分支影响）。不能在 SQL 里整体排除
+      // origin='dispatch'——那会把 failed 链一并排除。
+    } else entry.submitted = true; // 本机任务（NULL）或外派他人（'out'）——本机是验收方
   }
 
   // 周期面：open 锚点行 → cycleOpen（锚点 body 与 cycle-state.ts 写入端同契约；

@@ -11,7 +11,7 @@
 //      三态模型的默认判定序；interrupted 为 P2 停止切片（2026-11-25）第四值：
 //      endCycle('user') 停止时未收口链的裁决，判定序独立见
 //      buildUserStopCycleVerdicts 头注释）。默认真相源优先序：
-//      任务行 completed（lifecycle accept 记录）＞ escalationRegistry（本周期
+//      任务行 completed（交回即完成）＞ escalationRegistry（本周期
 //      登记，按 cycleNo 过滤）＞ 任务行 failed/cancelled（负面终态归 rejected）
 //      ＞ 任务行 assigned（链已 done = 打回返工）＞ 过渡态兜底 escalated
 //   2. insertCycleSummary：闭合即产卡（endCycle 各 reason 分支在锚点 closed
@@ -88,7 +88,8 @@ function assignedRejectVerdict(taskId: string): CycleVerdict {
 
 /**
  * userStop 判定序（P2-R2 裁定，先命中先判；与默认模式的差异仅在后四桶）：
- *   1. 任务行 completed → accepted（已验收保留——验收是真实终局，不随停止改写）
+ *   1. 任务行 completed → accepted（已返回保留——交回即完成是真实终局，不随
+ *      停止改写）
  *   2. 任务行 failed → rejected（真实失败终局早于停止发生——误记「已中断」会
  *      抹掉真实历史，故保留 rejected 而非并入 interrupted 桶）
  *   3. 任务行 assigned → rejected 打回返工（已打回保留原结论——同上理由）
@@ -101,7 +102,7 @@ function buildUserStopCycleVerdicts(sessionId: string, cycleNo: number): CycleVe
   for (const taskId of cycleTaskIds(sessionId, cycleNo)) {
     const task = getTask(taskId);
     if (task?.status === 'completed') {
-      verdicts.push({ taskId, outcome: 'accepted', note: '验收通过' });
+      verdicts.push({ taskId, outcome: 'accepted', note: '已返回' });
       continue;
     }
     if (task?.status === 'failed') {
@@ -120,8 +121,8 @@ function buildUserStopCycleVerdicts(sessionId: string, cycleNo: number): CycleVe
 /**
  * 逐链裁决周期终态（verdicts 数据源）。默认判定序（先命中先判——不传 opts
  * 时逐位与 P2 前一致，回归方向锁）：
- *   1. 任务行 completed → accepted（lifecycle accept 记录——验收是最终真相，
- *      早于升级登记：队长升级后又完成验收的链按实际验收记）
+ *   1. 任务行 completed → accepted（交回即完成的真实终局，早于升级登记：
+ *      队长升级后又交付完成的链按实际交付记）
  *   2. escalationRegistry（本周期登记，cycleNo 过滤）→ escalated
  *   3. 任务行 failed → rejected（errorMessage 入 note）
  *   4. 任务行 cancelled → rejected（链已取消，周期三态无 cancelled 桶）
@@ -129,7 +130,7 @@ function buildUserStopCycleVerdicts(sessionId: string, cycleNo: number): CycleVe
  *      （打回返工——返工理由取末次 rejected run 的 reject_reason，缺记录时
  *      如实标注）
  *   6. 其余过渡态（submitted / waiting_human / in_progress 等未收口残态）
- *      → escalated 兜底（周期闭合时未获验收结论——宁升人工不静默吞）
+ *      → escalated 兜底（周期闭合时仍未落定——宁升人工不静默吞）
  *
  * userStop 模式（P2 停止切片，endCycle('user') 专用）判定序独立，见
  * buildUserStopCycleVerdicts 头注释。
@@ -150,7 +151,7 @@ export function buildCycleVerdicts(
     const task = getTask(taskId);
     const escalated = escalations.get(taskId);
     if (task?.status === 'completed') {
-      verdicts.push({ taskId, outcome: 'accepted', note: '验收通过' });
+      verdicts.push({ taskId, outcome: 'accepted', note: '已返回' });
       continue;
     }
     if (escalated !== undefined) {
@@ -169,7 +170,7 @@ export function buildCycleVerdicts(
       verdicts.push(assignedRejectVerdict(taskId));
       continue;
     }
-    verdicts.push({ taskId, outcome: 'escalated', note: '周期闭合时未获验收结论，升级人工' });
+    verdicts.push({ taskId, outcome: 'escalated', note: '周期闭合时仍未落定，升级人工' });
   }
   return verdicts;
 }
@@ -183,7 +184,7 @@ export function buildCycleVerdicts(
 function buildConclusion(variant: CycleSummaryVariant, cycleNo: number, verdicts: CycleVerdict[]): string {
   const count = (outcome: CycleVerdict['outcome']): number =>
     verdicts.filter((v) => v.outcome === outcome).length;
-  const stat = `${verdicts.length} 条链：${count('accepted')} 验收 / ${count('rejected')} 驳回 / ${count('escalated')} 升级人工 / ${count('interrupted')} 已中断`;
+  const stat = `${verdicts.length} 条链：${count('accepted')} 已返回 / ${count('rejected')} 未完成 / ${count('escalated')} 升级人工 / ${count('interrupted')} 已中断`;
   switch (variant) {
     case 'normal':
       return `周期 #${cycleNo} 正常收尾——${stat}。`;

@@ -22,13 +22,14 @@
 //      run#1 cancelled('followup 重派复位') + run#2 产生 + 链回 in_flight（round=2，
 //      outcome 清零）+ 子 agent 原 runtime 常驻复用（releaseResident → acquire 不
 //      再 spawn——P1 §4.1 常驻在裁决等待期生效的端到端证据）
-//   ⑤ 子 agent run#2 交付（task_reply completed → ledgerSettleDispatch → submitRun）
-//      → run#2 submitted + **全程零用户验收卡**（human_requests 仍零行）+ 回执
+//   ⑤ 子 agent run#2 交付（task_reply completed → ledgerSettleDispatch →
+//      落定函数直达 completed——交回即完成，2026-11-29 设计 D1/D13）→ run#2
+//      accepted（终态）+ **全程零用户验收卡**（human_requests 仍零行）+ 回执
 //      即时落行（D11 / AL-R16：与第 1 轮 needs_input 各一行——旧 A9「同链只落
 //      一行」查重口径已退役）；周期已闭合 → 投递判定按迟到丢弃（§6.4 出队第 1 步，
-//      零叫起）；run#2 迟到 task-end 是同 run 重复钩子（submitted 幂等闸）
-//   ⑥ 队长 accept_task（真实 TaskTools.execute，ctx 无 taskId——验收权限闸放行）
-//      → run#2 accepted + 任务 completed（两段式验收闭环）
+//      零叫起）；run#2 迟到 task-end 走终态分支（行已 completed）不改写
+//   ⑥ 链终态对账：任务 completed + run accepted + registry done；子 runtime
+//      按收尾语义销毁（队长 accept_task 段随两段式对派发链退役——不可达）
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite（tmp + AP_USER_DATA_DIR +
 // runMigrations）+ 真实 RouterService / internal-event-bridge / dispatchRegistry /
@@ -80,8 +81,6 @@ import {
 } from '../../src/main/agent/internal-event';
 import { TASK_REPLY_EVENT_TYPE } from '../../src/main/agent/dispatch';
 import { updateCycleAnchorStatus } from '../../src/main/agent/cycle-state';
-import { TaskTools } from '../../src/main/agent/tools/task-tools';
-import type { ToolContext } from '../../src/main/agent/tools/types';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import {
   insertSession,
@@ -293,23 +292,6 @@ function findSystemRow(taskId: string, keyword: string) {
   );
 }
 
-/** 队长侧工具执行上下文（accept_task 为队长工具——无任务上下文，闸①放行；
- * agentInstanceId 仿真 runtime-entry 注入形状——dispatch_from=inst-pm 即创建者） */
-function leaderCtx(): ToolContext {
-  return {
-    wsFs: {} as ToolContext['wsFs'],
-    workspaceId: 'ws',
-    workspaceDir: '/tmp/ws',
-    skillRegistry: {} as ToolContext['skillRegistry'],
-    streamSessionId: 'ss-leader',
-    roomId: sessId,
-    sendStreamChunk: () => undefined,
-    permissionConfig: { allowedTools: [], deniedTools: [] },
-    creatorUserId: '@o',
-    agentInstanceId: 'inst-pm',
-  };
-}
-
 // === 裁决载荷（子 agent 呈报 / 队长注入送达 / 全链断言共用） ===
 
 const ADJUDICATION = {
@@ -445,7 +427,7 @@ describe('裁决协议端到端回归锁（spec 2026-11-22-dispatch-scheduling P
     delete process.env.AP_USER_DATA_DIR;
   });
 
-  it('request_adjudication → 队长拍板 followup → 常驻续跑交付 → accept_task，全程零用户卡', async () => {
+  it('request_adjudication → 队长拍板 followup → 常驻续跑交付（交回即完成），全程零用户卡', async () => {
     const CHAIN = 'T-adj-roundtrip';
     const CHAIN_B = 'T-adj-inflight';
     const subConfig = makeConfig();
@@ -617,7 +599,8 @@ describe('裁决协议端到端回归锁（spec 2026-11-22-dispatch-scheduling P
     expect(cfg2.taskId).toBe(CHAIN);
     expect(String(cfg2.body)).toContain('方案B');
 
-    // ── ⑤ 子 agent run#2 交付（task_reply completed → submitRun → PM 待验收） ──
+    // ── ⑤ 子 agent run#2 交付（task_reply completed → ledgerSettleDispatch →
+    // 落定函数直达 completed——交回即完成） ──
     // C4 退役门语境修正：周期内提交经聚合轮（deliverAcceptanceToPm 跳过——退役
     // 锁在 cycle-delivery-retirement）。本锁验证「周期收口后的迟到提交」语境：
     // 闭合锚点后再放行 run#2 交付（followup 回执投递不受周期影响，照常送达）。
@@ -631,11 +614,13 @@ describe('裁决协议端到端回归锁（spec 2026-11-22-dispatch-scheduling P
     expect(doneReply).toBeDefined();
     expect(doneReply!.content.task_id).toBe(CHAIN);
     expect(String(doneReply!.content.body)).toContain('方案B');
-    // run#2 submitted（两段式第一段）+ 任务投影 submitted
-    expect(getActiveRun(CHAIN)!.runNo).toBe(2);
-    expect(getActiveRun(CHAIN)!.status).toBe('submitted');
-    expect(getTask(CHAIN)!.status).toBe('submitted');
-    // 全程零用户卡：验收权归队长，不建 acceptance 用户卡（§5.4）
+    // run#2 交回即完成（2026-11-29 设计 §5.2）：run#2 accepted（终态）+ 任务行 completed
+    const runsAfterSettle = listRuns(CHAIN);
+    expect(runsAfterSettle).toHaveLength(2);
+    expect(runsAfterSettle[runsAfterSettle.length - 1]!.status).toBe('accepted');
+    expect(getActiveRun(CHAIN)).toBeNull();
+    expect(getTask(CHAIN)!.status).toBe('completed');
+    // 全程零用户卡：队长不是 human，不建 acceptance 用户卡（§5.4 既有裁定）
     expect(listByTask(CHAIN)).toHaveLength(0);
     // 【待验收】行零落（deliverAcceptanceToPm 通道退役，零唤醒——completed 回执
     // 在本场景被按迟到丢弃，见下）
@@ -653,22 +638,16 @@ describe('裁决协议端到端回归锁（spec 2026-11-22-dispatch-scheduling P
     // 不经 steer 呈现——恰一次呈现的反面锁，I-4.1）
     expect(sentTaskConfigs(pmRig.sent)).toHaveLength(1);
     expect(pmRig.sent.filter((m) => m?.type === 'steer')).toHaveLength(0);
-    // run#2 迟到 task-end 是同 run 重复钩子（submitted 幂等闸——不重试 submitRun）
+    // run#2 迟到 task-end 走 agent-runner 终态分支（行已 completed）——不改写、
+    // 不重建 run（交回即完成后无 submitted 幂等闸可撞）
     expect(listRuns(CHAIN)).toHaveLength(2);
-    expect(getActiveRun(CHAIN)!.status).toBe('submitted');
+    expect(getActiveRun(CHAIN)).toBeNull();
 
-    // ── ⑥ 队长 accept_task（真实 TaskTools.execute，ctx 无 taskId） ──
-    const tools = new TaskTools();
-    const out = JSON.parse(await tools.execute('accept_task', { taskId: CHAIN }, leaderCtx()));
-    expect(out).toEqual({ ok: true, taskId: CHAIN, status: 'completed' });
-    expect(getTask(CHAIN)!.status).toBe('completed');
+    // ── ⑥ 链终态对账（交回即完成后无队长验收段——accept_task 已不可达） ──
     expect(getTask(CHAIN)!.completedAt).not.toBeNull();
-    const runsFinal = listRuns(CHAIN);
-    expect(runsFinal).toHaveLength(2);
-    expect(runsFinal[runsFinal.length - 1]!.status).toBe('accepted');
     // 链终态落定；子 runtime 全程存活（常驻语义——未被 kill）
     expect(dispatchRegistry.get(CHAIN)!.status).toBe('done');
-    // 收尾语义（P1 §4.1）：交付提交后无等待工作 → run#2 的 runtime 按约销毁
+    // 收尾语义（P1 §4.1）：交付落定后无等待工作 → run#2 的 runtime 按约销毁
     // （kill ×1，发生在 run#2 task-end 收尾）。被销毁的恰是 0 号壳——run#2 经
     // 常驻复用跑在 A 首回合的 runtime 上（④ 段 residentCount=1 的续用壳）；
     // B 的壳挂闸门（子回合活着）、预热备机未派活——两者全程未被 kill

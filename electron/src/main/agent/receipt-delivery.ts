@@ -40,9 +40,9 @@ export interface ReceiptItem {
    */
   body: string;
   /**
-   * 回执落库行全文（含标题行与验收指引）——忙时注入的正文用它（§6.8「正文
-   * 用回执全文，回合内看不到回执行，必须自包含」：busy 场景模型读不到回执行，
-   * 注入行缺 taskId 与 accept_task 指引即无法验收）。缺省回落 body。
+   * 回执落库行全文（含标题行）——忙时注入的正文用它（§6.8「正文用回执全文，
+   * 回合内看不到回执行，必须自包含」：busy 场景模型读不到回执行，注入行缺
+   * taskId 即无法对上链）。缺省回落 body。
    */
   fullBody?: string;
   /**
@@ -65,12 +65,13 @@ export interface ReceiptItem {
   toolCallsUsed: number;
 }
 
-/** 叫起时「等它处理的链」条目（§6.7：submitted 待验收 / waiting_leader 待你裁决；
+/** 叫起时「等它处理的链」条目（§6.7：waiting_leader 待你裁决；
  * waiting_user（等用户答复，未登记问题包）不进叫起清单——awaitingLeaderChains
- * 已把它过滤掉，等的是用户不是主 agent，I-6） */
+ * 已把它过滤掉，等的是用户不是主 agent，I-6；提醒清单（buildReminderBody）
+ * 用同一形状，waiting_user 在提醒里有真实词条） */
 export interface AwaitingItem {
   taskId: string;
-  state: 'submitted' | 'waiting_leader' | 'waiting_user';
+  state: 'waiting_leader' | 'waiting_user';
 }
 
 /** decideDelivery 的判定输出（类按 kind 执行） */
@@ -127,13 +128,12 @@ const STATUS_WORD: Record<ReceiptStatus, string> = {
   cancelled: '已中断',
 };
 
-/** 等它处理的链状态 → 行内标签（§6.7：待验收 / 待你裁决）。waiting_user 一格
- * 是类型完备性要求的不可达映射：数据源 awaitingLeaderChains 只产 submitted /
- * waiting_leader（waiting_user 被过滤——等用户答复不进清单），本格运行时永不
- * 消费；字面量仅为满足 Record 完整性而保留，删格需改 AwaitingItem 类型面（非
- * 注释清扫范围）。提醒清单另用 REMINDER_WORD，对 waiting_user 有真实词条。 */
+/** 等它处理的链状态 → 行内标签（§6.7：待你裁决）。waiting_user 一格是类型
+ * 完备性要求的不可达映射：数据源 awaitingLeaderChains 只产 waiting_leader
+ * （waiting_user 被过滤——等用户答复不进清单），本格运行时永不消费；字面量
+ * 仅为满足 Record 完整性而保留（提醒清单另用 REMINDER_WORD，对 waiting_user
+ * 有真实词条）。「待验收」随交回即完成退役（2026-11-29 设计 §5.2）。 */
 const AWAITING_WORD: Record<AwaitingItem['state'], string> = {
-  submitted: '待验收',
   waiting_leader: '待你裁决',
   waiting_user: '待你裁决',
 };
@@ -262,7 +262,6 @@ export function buildExceptionWakeBody(
 /** 收尾提醒清单行状态词（§6.6 提醒变体——与叫起清单的 AWAITING_WORD 不同：
  * waiting_user 在提醒里点名「等用户答复，未登记问题包」） */
 const REMINDER_WORD: Record<AwaitingItem['state'], string> = {
-  submitted: '待验收',
   waiting_leader: '待你裁决',
   waiting_user: '等用户答复，未登记问题包',
 };

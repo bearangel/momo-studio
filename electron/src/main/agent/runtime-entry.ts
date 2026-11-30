@@ -58,6 +58,16 @@ import {
   getBuiltinLoopToolDefs,
 } from './builtin-tools';
 import { buildToolRegistry, executeTool as executeToolModule, getAllToolDefs } from './tools';
+// 协作机制按角色注入（设计 2026-11-29-dispatch-chain-off-task-board §5.3 / D2）：
+// 角色判定（Task 1）+ 每轮可见面的机制工具名单
+import {
+  MECHANISM_TOOL_NAMES,
+  hasActiveBoardTask,
+  subAgentRoundHint,
+  visibleMechanismTools,
+  resolveRuntimeRoles,
+  type RuntimeRoles,
+} from './runtime-roles';
 import { assembleToolModules, toolSourceFor } from './tools/plugin-tools';
 import type { ToolModule, ToolContext, AdjudicationSignalPayload } from './tools/types';
 import { ReadTracker } from './tools/shared/read-tracker';
@@ -85,6 +95,10 @@ import { sendTaskReplyEvent, sendReceiptReadEvent, hasChildIpcChannel } from './
 // receipt 字面量联合与 isReceiptStatus 判定都收敛到写侧单源，将来加第五个
 // 状态时此处自动跟进，不会把合法回执静默判非法、拒收 + 反复补投）
 import { isReceiptStatus, receiptInjectLabel, type ReceiptStatus } from './receipt-meta';
+// 派发回执状态判定（设计稿 D12）：回合末回执状态的单点纯函数——判定序
+// adjudication → needs_input、failed/aborted → failed、finalText 兜底，
+// 判定表整体单测锁定（tests/agent/dispatch-reply-status.test.ts）
+import { resolveDispatchReplyStatus } from './dispatch-reply-status';
 // 任务生命周期 v2（P1 修复 2026-11-14）：agent 工具（submit_task / request_human
 // / fail_task）在本子进程内 emit 的 run/human 推送事件，经消息泵转发主进程——
 // boot 时把 lifecycle-runs 的两 sink 接到 process.send
@@ -185,6 +199,23 @@ export interface RuntimeContext {
    * 非 dispatch 场景缺省——request_adjudication 据此报错引导 request_human。
    */
   signalAdjudication?: (payload: AdjudicationSignalPayload) => void;
+  /**
+   * 失败回执信号（设计稿 D12，2026-11-29）：回合级信号——dispatch 子 agent 调
+   * fail_task 时置位。runTaskChatLoop 注入（仅 dispatchContext 场景），回合收尾
+   * 据此把 task_reply 状态判为 failed（子 agent 已自报失败，回执不再错报
+   * completed）。非 dispatch 场景缺省——fail_task 落账行为不受影响。
+   */
+  signalTaskFailure?: () => void;
+  /**
+   * 协作机制按角色注入（设计 2026-11-29-dispatch-chain-off-task-board §5.3 / D2）：
+   * 本回合的运行时角色集合（队长 / 子 agent / 执行者，可叠加）。runChatLoop 开头
+   * 每回合算一次并写在本 ctx 上（runTaskChatLoop 传入的 per-run 变体——与
+   * ctx.abortSignal 同一做法）；消费方：chatTools 组装层（每轮可见面按角色追加
+   * 机制工具定义）与 doExecuteTool（随 toolCtx 透传，Task 3 服务端闸读它）。
+   * 缺省（测试直调旧形态 / 未进 runChatLoop 的路径）= 无角色信息，机制工具
+   * 可见面照旧缺失（启动面已剔除）。
+   */
+  mechanismRoles?: RuntimeRoles;
 }
 
 let traceEnabled = false;
@@ -776,11 +807,16 @@ ${skillIndex}`
   // 否则 loadSkill / mcp:* / dispatch:* / task_complete 会被先滤掉而进不了白名单。
   // 执行期 assertToolAllowed（doExecuteTool 每次现读 config.allowedTools）仍是
   // 独立兜底——两道闸互不依赖。
+  // 协作机制按角色注入（设计 2026-11-29-dispatch-chain-off-task-board §5.3 / D2）：
+  // 启动可见面整体剔除五个机制工具（含 complete_task 废弃别名）——白名单恒含
+  //（spawn-helpers 恒注入，执行期授权放行），但模型看到的机制工具由 runChatLoop
+  // 每回合按当时角色追加（chatTools 组装层）。权限面与可见面分离：启动时点
+  // 无从判定「这一轮」的角色（执行者探针依赖回合时的 roomId 与任务状态）。
   const visibleTools: LLMToolDef[] = filterVisibleToolDefs(
     tools,
     config.allowedTools,
     config.deniedTools,
-  );
+  ).filter((t) => !MECHANISM_TOOL_NAMES.has(t.name));
 
   return {
     wsFs,
@@ -1044,6 +1080,49 @@ export async function runChatLoop(
   // dispatch:<slug> 同门（sessionSubs 非空才注入，非 leader 会话工具与教学
   // prompt 均不出现，LLM 不知道自己有这能力）。
   const orchestrationDefs = hasSessionSubs ? getOrchestrationToolDefs(sessionSubs) : [];
+  // 协作机制按角色注入（设计 2026-11-29-dispatch-chain-off-task-board §5.3 / D2）：
+  // 本回合角色每回合算一次（进循环前），写在本 ctx 上——runChatLoop 对 ctx 的
+  // 赋值落在 runTaskChatLoop 传入的 per-run 变体上（与 ctx.abortSignal 同一做法），
+  // doExecuteTool 组装 toolCtx 时随 ctx 透传（Task 3 服务端闸消费）。
+  //   - dispatchContext：本轮带派发上下文（chainTaskId 由 runTaskChatLoop 织入）
+  //   - hasSessionSubs：会话成员 >1 且本 agent 是 leader（上方 getSessionDispatchScope）
+  //   - executorTaskActive：本 agent 是在跑看板任务的执行者（读库探针，P2-R6 执行者级
+  //     判据——指派给本实例，或未指派时本实例是会话队长）。身份读 config.agentAssignmentId
+  //     （与 doExecuteTool 的 agentInstanceId 同源；runChatLoop 的入参 config 是
+  //     runTaskChatLoop 以启动配置展开的 per-turn RuntimeConfig，身份字段原样保留）。
+  //     看板任务只有开场回合带 hostTaskId，人工答复 / 追问 / 叫起回合都不带——执行者
+  //     角色只能靠探针判定，而执行会话常是多成员的（团队快照 / assignee 入会），按
+  //     会话判会把被派出的子 agent、非指派成员也误判成执行者
+  const mechanismRoles = resolveRuntimeRoles({
+    dispatchContext: config.chainTaskId !== undefined,
+    hasSessionSubs,
+    //   - executorTaskActive：执行者探针（任务指派给本实例 / 未指派且本实例是会话队长）；
+    //     看板任务的开场回合带可信的 hostTaskId（路由层由 sourceTaskId 织入）——它是正信号，
+    //     探针读库降级时开场回合也必须是执行者（否则提交不了任务、行一直 in_progress，评审 Minor M-4）
+    executorTaskActive:
+      config.hostTaskId !== undefined ||
+      hasActiveBoardTask({ sessionId: roomId, agentInstanceId: config.agentAssignmentId }),
+  });
+  ctx.mechanismRoles = mechanismRoles;
+  // 本角色可见的机制工具定义：从注册中心各模块 getDefs() 按名字过滤（启动面
+  // 已整体剔除，这里按角色补回）——def 取自真实模块，不手抄 schema。
+  // deniedTools 照旧生效（评审 Minor 2 / P2-R10）：mechanismDefs 不走启动面的
+  // filterVisibleToolDefs，进了 deniedTools 的机制工具会变成「可见但调用即拒」
+  // （执行期 assertToolAllowed 仍认 deniedTools）——改动之前它们是被隐藏的。
+  // 这里补一道可见面过滤：allowedTools 传本角色的机制工具名单——白名单不再
+  // 适用（注入即授权，凡角色表内的名字都视同授权），禁用面照旧。
+  // 可见面与角色闸同源（runtime-roles visibleMechanismTools / isMechanismToolCallable）：
+  // 角色表并集里「可调」的，减去子 agent 不直连用户的 request_human（评审 Minor M-3）、
+  // 减去已关闭的裁决通道（配额续跑轮）——可见即可能用，不可见的闸一律拒
+  const mechanismNames = visibleMechanismTools(mechanismRoles, {
+    adjudicationClosed: config.adjudicationClosed === true,
+  });
+  const mechanismNameSet = new Set(mechanismNames);
+  const mechanismDefs: LLMToolDef[] = filterVisibleToolDefs(
+    ctx.toolModules.flatMap((m) => m.getDefs()).filter((d) => mechanismNameSet.has(d.name)),
+    mechanismNames,
+    config.deniedTools,
+  );
   // 白名单同步：编排工具仅在下方 chatTools 组装层注入（逐轮），不经
   // buildRuntimeContext 的动态工具名扩充（那里只覆盖启动时静态快照）——带
   // allowedTools 白名单的 leader 若不同步，调用编排工具会被 assertToolAllowed
@@ -1082,6 +1161,10 @@ export async function runChatLoop(
     ]);
 
   const taskHint = taskCtx ? formatTaskHint(taskCtx) : '';
+  // 子 agent 回合提示（派发链摘出任务看板 P2 §5.3 / Task 7）：带派发上下文的回合在系统
+  // 提示尾部明示「做完即结束回合、最后一条回复就是交回的结果」——取代「调提交工具交付」
+  const subAgentHint =
+    config.chainTaskId !== undefined ? subAgentRoundHint(config.adjudicationClosed === true) : '';
   // v2.2：三层记忆常驻注入（spec §6.3）——每轮现拉，UI 修改下一条消息即生效；
   // 子 agent（parentStreamSessionId 非空）不带会话记忆（fresh-session 语义对齐）
   const pinnedMem = await memory.getPinnedContext({
@@ -1099,7 +1182,14 @@ export async function runChatLoop(
   // mandate 尾段每轮基于 mandate 状态对象重写——
   // 「中途补充」与「未完成项」保持实时跨压缩存活
   const staticSystem =
-    ctx.systemPrompt + formatClockHint(new Date()) + formatWorkspaceHygieneHint() + budgetHint + dispatchHint + taskHint + pinnedMem.hint;
+    ctx.systemPrompt +
+    formatClockHint(new Date()) +
+    formatWorkspaceHygieneHint() +
+    budgetHint +
+    dispatchHint +
+    taskHint +
+    pinnedMem.hint +
+    subAgentHint;
   // v2.6.0 断点续跑：mandate.userBody 取重建段首条 user 消息正文（原回合指令）；
   // 首条非 user（dispatch 子流重建段可能 assistant 开头，T1 兜底语义）或重建段
   // 为空时回退 currentBody（恢复载荷的 body 兜底）
@@ -1701,9 +1791,10 @@ export async function runChatLoop(
       if (item.receipt !== undefined) {
         clearLocalInFlight(item.receipt.taskId);
         // C9（Task 5）：已读回执写进子进程缓存（ack 身份留空——已读确认已在
-        // 上方发出）。链未验收前仍在周期链集内，同回合再次 wait_chains 的准入
-        // 只查缓存 / 周期链集 / 在册——无缓存会在册命中并注册一个没有任何
-        // 生产者的等待（主进程不会重投已确认的回执）；写缓存后命中即返
+        // 上方发出）。链落定后到周期闭合前仍在周期链集内，同回合再次
+        // wait_chains 的准入只查缓存 / 周期链集 / 在册——无缓存会在册命中并
+        // 注册一个没有任何生产者的等待（主进程不会重投已确认的回执）；
+        // 写缓存后命中即返
         cacheReadReceipt(item.receipt.taskId, {
           status: item.receipt.status,
           body: item.orig,
@@ -1755,8 +1846,16 @@ export async function runChatLoop(
           // v2.8.0：编排工具同门注入（现役 dispatch_followup / wait_chains——
           // bg 族四工具已退役，见 builtin-tools getOrchestrationToolDefs）
           ...orchestrationDefs,
+          // 协作机制按角色注入（设计 2026-11-29 §5.3 / D2）：本角色可见的机制
+          // 工具追加在编排工具之后（每轮同面——角色回合内不变，mechanismDefs
+          // 在循环外按本回合角色算好）
+          ...mechanismDefs,
         ]
-      : ctx.tools.filter((t) => !t.name.startsWith('dispatch:'));
+      : [
+          ...ctx.tools.filter((t) => !t.name.startsWith('dispatch:')),
+          // 非 leader 会话同样按角色追加（子 agent / 执行者回合在此）
+          ...mechanismDefs,
+        ];
 
     // ─── auto 阈值自动压缩（spec §6.2，置于每轮 refreshSystem 后） ─────────────
     //
@@ -2679,6 +2778,7 @@ export async function runTaskChatLoop(
     ...(taskId ? { currentTaskId: taskId } : {}),
     ...(hostTaskId ? { hostTaskId } : {}),
     ...(dispatchContext ? { chainTaskId: dispatchContext.task_id } : {}),
+    ...(dispatchContext?.adjudicationClosed === true ? { adjudicationClosed: true } : {}),
     ...(cfg.maxToolCalls !== undefined ? { maxToolCalls: cfg.maxToolCalls } : {}),
     // 多模态能力每消息覆盖（2026-09-26 P0）：主进程现解析值压过 AGENT_CONFIG
     // 快照——用户改「视觉输入」开关/模型目录后下一条消息即生效（v2.2 教义）
@@ -2699,15 +2799,30 @@ export async function runTaskChatLoop(
   //    request_adjudication 经它置位回合局部 state（roundAdjudication），回合
   //    收尾据此把 task_reply 翻成 needs_input。非 dispatch 场景不注入（工具
   //    侧据此人话报错引导 request_human，见 task-tools gating）。
+  //    失败回执信号（设计稿 D12）：同形态注入 signalTaskFailure——工具 fail_task
+  //    经它置位 roundTaskFailed，回合收尾据此把 task_reply 判为 failed（此前
+  //    该路径回执错报 completed）。非 dispatch 场景不注入（fail_task 落账
+  //    不受影响）。
   let roundAdjudication: AdjudicationSignalPayload | null = null;
+  let roundTaskFailed = false;
   const runCtx: RuntimeContext = {
     ...ctx,
     streamSessionId,
     roomId,
     ...(dispatchContext
       ? {
-          signalAdjudication: (payload: AdjudicationSignalPayload): void => {
-            roundAdjudication = payload;
+          // 裁决通道已关闭的回合（配额续跑轮）不注入 signalAdjudication：注入了，
+          // request_adjudication 就会把链落成 needs_input / waiting_human，而队长侧的
+          // 链早已落定、不会被叫起——链静默挂起（执行体对幻觉调用给人话说明）
+          ...(dispatchContext.adjudicationClosed === true
+            ? {}
+            : {
+                signalAdjudication: (payload: AdjudicationSignalPayload): void => {
+                  roundAdjudication = payload;
+                },
+              }),
+          signalTaskFailure: (): void => {
+            roundTaskFailed = true;
           },
         }
       : {}),
@@ -2765,15 +2880,20 @@ export async function runTaskChatLoop(
     if (dispatchContext) {
       // P2 裁决协议（spec §5.2）：回合内 request_adjudication 置位 → 回合以
       // needs_input 收尾，body 换装 adjudication 载荷（主进程侧队长路由分流
-      // 在后续任务接线）；未置位时维持既有 minor-6 语义（abort → failed /
-      // finalText 兜底）不变。
-      const replyStatus: 'completed' | 'failed' | 'needs_input' = roundAdjudication
-        ? 'needs_input'
-        : stats.aborted
-          ? 'failed'
-          : finalText
-            ? 'completed'
-            : 'failed';
+      // 在后续任务接线）。
+      // 失败回执（设计稿 D12）：回合内调过 fail_task → 回执按 failed 投递——
+      // fail_task 是子 agent 的失败通道（任务行与 run 已落 failed），此前终文
+      // 非空时回执错报 completed。判定序收敛到 dispatch-reply-status 单点
+      // 纯函数（判定表整体单测锁定）：adjudication 之后依次 failed/aborted →
+      // failed（含 minor-6 的 abort → failed 语义）、finalText → completed、
+      // 空终文兜底 failed。stats.aborted 为可选 boolean，`=== true` 归一
+      //（undefined → 未 abort，语义同旧三元的 falsy 分支）。
+      const replyStatus = resolveDispatchReplyStatus({
+        adjudication: roundAdjudication !== null,
+        failed: roundTaskFailed,
+        aborted: stats.aborted === true,
+        hasFinalText: finalText.length > 0,
+      });
       const replyBody = roundAdjudication
         ? JSON.stringify({ adjudication: roundAdjudication })
         : spillDispatchBodyIfNeeded(finalText, dispatchContext.task_id, config.workspaceDir);
@@ -2990,6 +3110,13 @@ export async function doExecuteTool(
       // P2 裁决协议：回合级信号透传（runTaskChatLoop 仅 dispatch 场景注入）——
       // request_adjudication 消费；缺省时该工具报错引导 request_human
       ...(ctx.signalAdjudication ? { signalAdjudication: ctx.signalAdjudication } : {}),
+      // 失败回执信号（设计稿 D12）：同上透传（仅 dispatch 场景注入）——
+      // fail_task 消费置位回合局部 roundTaskFailed；缺省不影响落账
+      ...(ctx.signalTaskFailure ? { signalTaskFailure: ctx.signalTaskFailure } : {}),
+      // 协作机制按角色注入（设计 2026-11-29 §5.3 / D2）：本回合角色随工具上下文
+      // 透传（runChatLoop 开头每回合算一次写在本 ctx 变体上）——Task 3 服务端闸
+      // 读它核对调用者角色；缺省（测试直调旧形态）= 无角色信息
+      ...(ctx.mechanismRoles ? { mechanismRoles: ctx.mechanismRoles } : {}),
       // 归属制：AGENT_CONFIG 已强校验携带 agentAssignmentId（runtime-config parse）
       agentInstanceId: config.agentAssignmentId,
       // 子进程落盘基准（apply_patch 备份）：主进程经 AGENT_CONFIG 定型注入；

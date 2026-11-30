@@ -328,6 +328,7 @@ describe('GroupManageList', () => {
         mkTask({ id: 't-1', status: 'in_progress', groupId: 'g-a' }),
         mkTask({ id: 't-2', status: 'assigned', groupId: 'g-a' }),
         mkTask({ id: 't-3', status: 'completed', groupId: 'g-a' }), // 终态不计
+        mkTask({ id: 't-d1', status: 'in_progress', groupId: 'g-a', origin: 'dispatch' }), // 派发链不上看板：不计入 N（P3-M1 回归锁）
         mkTask({ id: 't-4', status: 'draft', groupId: 'g-b' }), // 他组不计
       ],
       selectedTaskId: null,
@@ -469,6 +470,22 @@ describe('GroupManageList', () => {
 
       expect(screen.getByLabelText('筛选全部分组')).toHaveAttribute('aria-pressed', 'true');
       expect(screen.getByLabelText('筛选全部分组')).toHaveTextContent('2');
+    });
+
+    it('「全部」计数不含派发行（派发链摘出任务看板 P3；派发行不落任何组）', async () => {
+      useTaskStore.setState({
+        tasks: [
+          mkTask({ id: 't-1', status: 'draft', groupId: 'g-a', origin: 'user' }),
+          mkTask({ id: 'd-1', status: 'in_progress', groupId: null, origin: 'dispatch' }),
+        ],
+        selectedTaskId: null,
+        loading: false,
+        error: null,
+      });
+      render(<GroupManageList />);
+      await screen.findByLabelText('分组 组A');
+
+      expect(screen.getByLabelText('筛选全部分组')).toHaveTextContent('1');
     });
 
     it('点击组行 → selectedGroupId 置位；再点同组 → 取消回 null', async () => {

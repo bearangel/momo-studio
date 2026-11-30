@@ -9,7 +9,7 @@
 //     注释）/ dispatchContents（三份）/ systemRows（CC=CS 两份）/ anchorPayload
 //     （CC=CS 两份）
 // 形似而神不同、未收敛（留在原文件）：
-//   - cycle-closing 的 acceptFromWakeRound（已完成 + 待验收两类都验收、兜底轮
+//   - cycle-closing 的 summaryFromWakeRound（交回即完成——叫起回合直接终文汇总
 //     内联数组——与本文件的「只验收已完成」变体不同）
 //   - autonomous-leader 的 taskIdToSub（无 chainIds 参数、按 dispatchContents
 //     反查、硬编码 sub1/sub2 两槽——与本文件 subInstOf 的签名与语义都不同）
@@ -70,22 +70,9 @@ export function subInstOf(taskId: string, chainIds: string[]): string {
   return `inst-sub${idx + 1}`;
 }
 
-/** 函数轮：按叫起触发语逐链 accept_task（两段式第二段——验收归队长） */
-export function acceptFromWakeRound(): RoundScript {
-  return (msgs) => {
-    const ids = wakeCompletedIds(msgs);
-    if (ids.length === 0) {
-      return textRound('（叫起触发语未见已完成链——兜底终文）');
-    }
-    return [
-      ...ids.map(
-        (taskId, i) =>
-          ({
-            type: 'tool_use',
-            toolCall: { id: `c-acc-${i}`, name: 'accept_task', arguments: { taskId } },
-          }) as StreamDelta,
-      ),
-      { type: 'done', finishReason: 'tool_use' } as StreamDelta,
-    ];
-  };
+/** 叫起回合：终文汇总。链交回即完成（派发链摘出任务看板 P1）——不再有「队长逐链验收」的
+ *  工具轮（accept_task 已随 P2 删除；此前这里仍对已删工具发 tool_use，靠「未知工具」的
+ *  工具结果兜住才绿） */
+export function summaryFromWakeRound(finalText: string): RoundScript {
+  return () => textRound(finalText);
 }

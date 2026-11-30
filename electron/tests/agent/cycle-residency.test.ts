@@ -212,11 +212,11 @@ describe('队长常驻周期化（周期模型 spec §5.2，C1 Task 4）', () =>
     });
     finishRound(child, 'ss-td');
 
-    // 常驻（kill 不调用）；回合宿主任务照常提交待验收（收尾链路零回归）
+    // 常驻（kill 不调用）；回合宿主任务交回即完成（收尾链路零回归）
     expect(child.kill).not.toHaveBeenCalled();
     expect(pool.residentCount()).toBe(1);
     expect(runner.activeTaskCount()).toBe(0);
-    expect(getTask(taskId)!.status).toBe('submitted');
+    expect(getTask(taskId)!.status).toBe('completed');
   });
 
   it('② 先 open 后闭合（updateCycleAnchorStatus closed）且无等待工作 → release（kill）', async () => {
@@ -237,8 +237,8 @@ describe('队长常驻周期化（周期模型 spec §5.2，C1 Task 4）', () =>
     });
     finishRound(child, 'ss-closed');
 
-    // 周期已闭合且无等待工作 → 按现状销毁
-    expect(getTask(taskId)!.status).toBe('submitted');
+    // 周期已闭合且无等待工作 → 按现状销毁（宿主任务交回即完成）
+    expect(getTask(taskId)!.status).toBe('completed');
     expect(child.kill).toHaveBeenCalled();
     expect(pool.residentCount()).toBe(0);
     expect(runner.activeTaskCount()).toBe(0);

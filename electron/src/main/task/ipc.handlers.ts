@@ -73,8 +73,10 @@ import {
 import { listRuns } from '../storage/tasks/runs-repo';
 import { listByTask } from '../storage/tasks/human-requests-repo';
 /**
- * D4 只读守卫（spec §3.5）：origin='dispatch' 簿记行由会话链管理，看板写通道
+ * D4 只读守卫（spec §3.5）：origin='dispatch' 簿记行由会话链管理，任务写通道
  * 一律拒绝（registry 是真相源；从看板取消子任务留后续交互）。
+ * 派发链摘出任务看板 P3 后，派发行到不了看板、界面无写入口——本守卫保留作纵深防御
+ * （IPC 是全进程共用的，插件 / 脚本仍可直接调用）。
  * 豁免（2026-11-12 看板治理）：归档域（task:archive / task:unarchive）不在本
  * 守卫范围——终态簿记行允许手动归档清理（archive handler 自有 isTerminal
  * 兜底）；followup 复用已归档行的复活纪律在 dispatch-task-ledger 侧。
@@ -82,7 +84,7 @@ import { listByTask } from '../storage/tasks/human-requests-repo';
 function assertNotDispatchRow(id: string): void {
   const t = getTask(id);
   if (t?.origin === 'dispatch') {
-    throw new Error('编排子任务由会话链管理，看板只读（不可编辑/移动/顶置）');
+    throw new Error('派发链由会话链管理，不可从任务接口编辑/移动/置顶');
   }
 }
 

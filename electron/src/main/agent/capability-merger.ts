@@ -20,6 +20,8 @@
 import type { AgentDefinition, ToolRef, McpRef, SkillRef } from './types';
 import { getAllocation, type WorkspaceAllocation } from '../workspace/allocation';
 import { getAssignmentDeltas, type AssignmentDeltas } from './assignment-capabilities';
+// 零依赖叶子模块（不得 import tools/index.ts 或 catalog.ts——会拉进模块环）
+import { MECHANISM_TOOL_NAMES } from './tools/catalog-entry';
 
 // 重新导出类型——能力读取消费方（spawn-helpers 等）只需从 capability-merger
 // 单一入口导入，避免在多个 CRUD 模块间跳读类型。
@@ -87,6 +89,12 @@ export function mergeCapabilities(
     const addedPlugin = (deltas.addedPluginTools ?? []).filter((a) => !removedPlugin.includes(a));
     deniedTools = subtract(union(deniedTools, removedPlugin), addedPlugin);
   }
+
+  // 协作机制工具不进能力面（派发链摘出任务看板 P2 §5.3）：它们由平台按运行时角色注入
+  // （buildSpawnOpts 恒进白名单），用户不勾选、取消不掉。存量定义的工具清单 / 工作区
+  // 分配 / 成员 delta 里残留的机制工具名在读侧一律剔除——编辑器保存往返不丢其它工具，
+  // 也不会因「引用了已下线工具」被过滤告警（它们仍在注册表全集里）。
+  tools = tools.filter((t) => !MECHANISM_TOOL_NAMES.has(t));
 
   return { tools, mcps, skills, deniedTools };
 }

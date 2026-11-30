@@ -424,6 +424,36 @@ export async function resumeTask(taskId: string): Promise<{ streamSessionId: str
     });
   }
 
+  // 派发链配额续跑回合补派发上下文（设计 2026-11-29 派发链摘出任务看板 P2 跟进）：
+  // runtime 侧子 agent 的角色与可见面（chainTaskId 织入）、signalTaskFailure 注入、
+  // 派发心跳、回合收尾按真实状态落账，全都以 dispatchContext 为条件——不补则续跑轮
+  // 退化成普通回合：看不到 fail_task，回合结束只靠 task-end 兜底以通用摘要落定。
+  // fromAssignmentId 重建依据：派发行由 dispatch-task-ledger 创建，行上
+  // creatorUserId = `agent:<PM 实例 id>`（语义 = 派发者 PM agent），取前缀之后的部分。
+  // adjudicationClosed（Ruling P2-R17）：配额失败当轮的 failed 回执已把链在队长侧
+  // （dispatch-registry）落定为 done，续跑轮的终态回执在 registry.settle 处被幂等跳过、
+  // 不会投递给队长——裁决请求若照常受理，链会落 needs_input / waiting_human 而队长
+  // 永远不会被叫起。故续跑轮关闭裁决通道（runtime 不展示 request_adjudication、不注入
+  // signalAdjudication），子 agent 只剩「做完」或「fail_task 报失败」两条路。
+  // tool_stream_session_id 无持久化（routing_json 有「存量行逐字不变」的锁），续跑轮
+  // 省略——已知限制：续跑轮不会嵌套渲染在原派发气泡下，且按 PM 会话的顶层回合跑、
+  // 会拉 PM 会话的历史。hostTaskId 是看板任务开场回合的标记，派发链不用。
+  if (task.origin === 'dispatch') {
+    const fromAssignmentId = task.creatorUserId.startsWith('agent:')
+      ? task.creatorUserId.slice('agent:'.length)
+      : '';
+    if (fromAssignmentId.length > 0) {
+      cfg.dispatchContext = { fromAssignmentId, task_id: task.id, adjudicationClosed: true };
+    } else {
+      // 不应发生（账本落库恒为 agent:<非空 id>）——脏数据兜底：保持今日行为（退化普通
+      // 回合）并留痕，不静默丢上下文
+      logger.warn(
+        'resumeTask：派发行 creatorUserId 缺 agent: 前缀，续跑不带派发上下文（退化普通回合）',
+        { taskId, creatorUserId: task.creatorUserId },
+      );
+    }
+  }
+
   // 车道并发保护：若同会话已有别的活跃流（手输快速消息等），拒绝派发避免串行性破坏
   const lane = getLane(task.executionSessionId);
   if (lane && lane.streamSessionId !== cfg.streamSessionId) {

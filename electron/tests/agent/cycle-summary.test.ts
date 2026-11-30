@@ -61,7 +61,6 @@ import { insertSession, addSessionMember } from '../../src/main/storage/sessions
 import { insertMessage, type MessageRow } from '../../src/main/storage/messages/repo';
 import { getTask, insertTask, type TaskStatus } from '../../src/main/storage/tasks/repo';
 import { insertRun, updateRun } from '../../src/main/storage/tasks/runs-repo';
-import { acceptTask } from '../../src/main/task/lifecycle-runs';
 import {
   RouterService,
   __resetCycleInjectForTest,
@@ -91,7 +90,6 @@ import {
 } from '../../src/main/agent/dispatch-wait';
 import { __resetCycleTimersForTest } from '../../src/main/agent/cycle-lifecycle';
 import { requestHumanFromAgent } from '../../src/main/agent/tools/task-tools';
-import { listByTask } from '../../src/main/storage/tasks/human-requests-repo';
 import { __clearLaneForTest } from '../../src/main/agent/session-lane';
 
 // === 夹具 ===
@@ -273,13 +271,12 @@ describe('①②③⑤ 汇总卡（数据层）', () => {
     seedChain('T-n-a', 'ss-n-a');
     seedChain('T-n-b', 'ss-n-b');
     await settleUntil(() => dispatchRegistry.get('T-n-a')?.status === 'in_flight', '链注册');
-    // 两链都 settle completed → 账本两段式第一段 submitted；队长逐链 accept
+    // 两链都 settle completed → 交回即完成直达 completed（run accepted 终态，
+    // 2026-11-29 设计 §5.2——无队长 accept 段）
     replyChain('T-n-a', 'completed', '回执:A');
     replyChain('T-n-b', 'completed', '回执:B');
-    await settleUntil(() => getTask('T-n-a')?.status === 'submitted', 'A submitted');
-    await settleUntil(() => getTask('T-n-b')?.status === 'submitted', 'B submitted');
-    await acceptTask('T-n-a');
-    await acceptTask('T-n-b');
+    await settleUntil(() => getTask('T-n-a')?.status === 'completed', 'A completed');
+    await settleUntil(() => getTask('T-n-b')?.status === 'completed', 'B completed');
     expect(getTask('T-n-a')?.status).toBe('completed');
     expect(getTask('T-n-b')?.status).toBe('completed');
 
@@ -310,7 +307,7 @@ describe('①②③⑤ 汇总卡（数据层）', () => {
     seedChain('T-u-sub', 'ss-u-sub');
     await settleUntil(() => dispatchRegistry.get('T-u-fly')?.status === 'in_flight', '链注册');
     replyChain('T-u-sub', 'completed', '回执:sub');
-    await settleUntil(() => getTask('T-u-sub')?.status === 'submitted', 'submitted');
+    await settleUntil(() => getTask('T-u-sub')?.status === 'completed', 'T-u-sub completed');
 
     const out = svc.endCycle(sessChatId, 'user');
     expect(out.status).toBe('closed');
@@ -325,15 +322,17 @@ describe('①②③⑤ 汇总卡（数据层）', () => {
     expect(summary).not.toBeNull();
     expect(summary!.variant).toBe('user_ended');
     const byTask = new Map(summary!.verdicts.map((v) => [v.taskId, v.outcome]));
-    // 在途链（abort 收口 cancelled）与已提交未验收链（submitted）都是「未收口」→ interrupted
+    // 在途链（abort 收口 cancelled）是「未收口」→ interrupted；已交付完成的链
+    // 记 accepted（交回即完成——completed 是真实终局，不随用户停止改写）
     expect(byTask.get('T-u-fly')).toBe('interrupted');
-    expect(byTask.get('T-u-sub')).toBe('interrupted');
+    expect(byTask.get('T-u-sub')).toBe('accepted');
     // 零升级 → 不带问题包引用（questionBundleRef 行为保持现状：有升级才置位）
     expect(summary!.questionBundleRef).toBeUndefined();
     expect(hasOpenCycle(sessChatId).open).toBe(false);
-    // 文案钉死值：「由用户停止」+ stat 四段计数（含已中断）——删旧「未决链已升级人工」尾注
+    // 文案钉死值（当前生产文案）：「由用户停止」+ stat 四段计数（含已中断）——
+    // 1 条交付完成记已返回、1 条在途记已中断
     expect(summary!.conclusion).toBe(
-      '周期 #1 由用户停止——2 条链：0 验收 / 0 驳回 / 0 升级人工 / 2 已中断。',
+      '周期 #1 由用户停止——2 条链：1 已返回 / 0 未完成 / 0 升级人工 / 1 已中断。',
     );
   });
 
@@ -397,6 +396,7 @@ describe('④ 问题包卡带锚点引用', () => {
       title: '两个方案选哪个',
       prompt: 'A 还是 B？',
       contextNote: '链 X 的实现取舍',
+      // 队长代问（主 agent）——非执行者
     });
 
     expect(row.taskId).toBeNull();
@@ -420,6 +420,7 @@ describe('④ 问题包卡带锚点引用', () => {
       kind: 'question',
       title: '需要拍板',
       prompt: 'p',
+      // 队长代问（主 agent）——非执行者
     });
     const barePayload = JSON.parse(bare.payloadJson ?? '{}') as {
       cycleRef?: { cycleNo: number; anchorRowId: number };
@@ -435,8 +436,11 @@ describe('④ 问题包卡带锚点引用', () => {
       title: '代问链取舍',
       prompt: 'p',
       relatedTaskId: 'T-q-chain',
+      // 队长代问（主 agent）——非执行者
     });
-    expect(chained.taskId).toBe('T-q-chain');
+    // 队长对在跑的链代问不绑卡（派发链摘出任务看板 P2 Task 6）——锚点引用与任务绑定正交：
+    // 卡落会话级，cycleRef 照样在场
+    expect(chained.taskId).toBeNull();
     const chainedPayload = JSON.parse(chained.payloadJson ?? '{}') as {
       cycleRef?: { cycleNo: number; anchorRowId: number };
     };
@@ -450,6 +454,7 @@ describe('④ 问题包卡带锚点引用', () => {
       title: '普通提问',
       prompt: 'p',
       contextNote: '备注',
+      // 队长代问（主 agent）——非执行者
     });
     expect(row.taskId).toBeNull();
     const payload = JSON.parse(row.payloadJson ?? '{}') as Record<string, unknown>;
@@ -459,52 +464,11 @@ describe('④ 问题包卡带锚点引用', () => {
 });
 
 // ══════════════════════════════════════════════════════════════════════════
-// ④b 已提交待验收的链在落卡前拒绝代问（AL-R34，终审修复波）
-// ══════════════════════════════════════════════════════════════════════════
-
-describe('④b 已提交待验收的链在落卡前拒绝代问（AL-R34）', () => {
-  it('显式 relatedTaskId 指向 submitted 的 dispatch 链 → 人话拒绝、零新增待答复卡', async () => {
-    mkSvc(mkPmRunner());
-    seedChain('T-r34-sub', 'ss-r34-sub');
-    await settleUntil(() => dispatchRegistry.get('T-r34-sub')?.status === 'in_flight', '链注册');
-    replyChain('T-r34-sub', 'completed', '做完了');
-    await settleUntil(() => getTask('T-r34-sub')?.status === 'submitted', '链提交待验收');
-    const before = listByTask('T-r34-sub').length;
-
-    // 既有缺陷：request_human 先落问题卡、再进等待态（状态机拒绝 submitted →
-    // waiting_human）报错且不回滚——每次重试多一张孤儿卡。修后：落卡之前拒绝
-    expect(() =>
-      requestHumanFromAgent({
-        sessionId: sessChatId,
-        kind: 'question',
-        title: '要不要直接上线？',
-        prompt: '请确认',
-        relatedTaskId: 'T-r34-sub',
-      }),
-    ).toThrow(
-      '任务 T-r34-sub 已提交待验收——验收权在你：通过用 accept_task，打回用 reject_task；确实需要用户先决定，向用户说明后结束，系统会把这些事项转给用户',
-    );
-    expect(listByTask('T-r34-sub')).toHaveLength(before);
-  });
-
-  it('自动绑定解析到 submitted 的 dispatch 链 → 落会话级请求（taskId null），链状态不被推进', async () => {
-    mkSvc(mkPmRunner());
-    seedChain('T-r34-auto', 'ss-r34-auto');
-    await settleUntil(() => dispatchRegistry.get('T-r34-auto')?.status === 'in_flight', '链注册');
-    replyChain('T-r34-auto', 'completed', '做完了');
-    await settleUntil(() => getTask('T-r34-auto')?.status === 'submitted', '链提交待验收');
-
-    // 会话最新活动任务 = submitted 的 dispatch 链——自动绑定视同无活动任务
-    const row = requestHumanFromAgent({
-      sessionId: sessChatId,
-      kind: 'question',
-      title: '普通提问',
-      prompt: 'p',
-    });
-    expect(row.taskId).toBeNull();
-    expect(getTask('T-r34-auto')?.status).toBe('submitted');
-  });
-});
+// （2026-11-29 P1 Task 2）原 ④b「已提交待验收的链在落卡前拒绝代问（AL-R34）」
+// 整组删除：requestHumanFromAgent 的已提交闸与 autoTask submitted 特判已随
+// 「交回即完成」拆除（任务书改法 4）——派发链不再出现 submitted 形态，该组
+// 前置（settle completed 停 submitted）已不可构造。在途链代问（④ 组带
+// relatedTaskId 的用例）保留，行为不变。
 
 // ══════════════════════════════════════════════════════════════════════════
 // ⑦ T5 minor 三清理（错误路径专项——momo-test-rules 铁律 3）
@@ -540,7 +504,7 @@ describe('⑦ T5 minor 三清理', () => {
 
     // 对照：三枚举合法载荷完整解析（字段原样）
     put(4, [
-      { taskId: 'T-a', outcome: 'accepted', note: '验收通过' },
+      { taskId: 'T-a', outcome: 'accepted', note: '已返回' },
       { taskId: 'T-r', outcome: 'rejected', note: '任务已取消' },
       { taskId: 'T-e', outcome: 'escalated', note: '升级人工' },
     ]);
@@ -591,7 +555,7 @@ describe('⑧ 汇总卡实时推送（验收 P0 回归锁）', () => {
 
   it('⑧a insertCycleSummary 产卡即推送全行：sender/event_type 正确，body JSON 含 verdicts', () => {
     const verdicts: CycleVerdict[] = [
-      { taskId: 'T-p-a', outcome: 'accepted', note: '验收通过' },
+      { taskId: 'T-p-a', outcome: 'accepted', note: '已返回' },
       { taskId: 'T-p-e', outcome: 'escalated', note: '升级人工' },
     ];
     const out = insertCycleSummary(sessChatId, 1, verdicts, 'normal');
@@ -676,7 +640,7 @@ describe('⑨ userStop 判定序（P2 停止切片）', () => {
     updateRun(run.id, { rejectReason: '测试未覆盖空输入' });
 
     expect(buildCycleVerdicts(sessChatId, 1, { userStop: true })).toEqual([
-      { taskId: 'T-s-done', outcome: 'accepted', note: '验收通过' },
+      { taskId: 'T-s-done', outcome: 'accepted', note: '已返回' },
       { taskId: 'T-s-fail', outcome: 'rejected', note: '任务失败：提供方限流' },
       { taskId: 'T-s-asg', outcome: 'rejected', note: '打回返工：测试未覆盖空输入' },
     ]);
@@ -773,7 +737,7 @@ describe('⑨ userStop 判定序（P2 停止切片）', () => {
 
   it('⑨i conclusion 文案钉死值：stat 四段计数（含 N 已中断）+ 各变体收束句——user_ended 不再带「未决链已升级人工」尾注', () => {
     const verdicts: CycleVerdict[] = [
-      { taskId: 'T-c-a', outcome: 'accepted', note: '验收通过' },
+      { taskId: 'T-c-a', outcome: 'accepted', note: '已返回' },
       { taskId: 'T-c-r', outcome: 'rejected', note: '任务失败：x' },
       { taskId: 'T-c-e', outcome: 'escalated', note: '升级人工' },
       { taskId: 'T-c-i', outcome: 'interrupted', note: '已中断（用户停止）' },
@@ -781,11 +745,21 @@ describe('⑨ userStop 判定序（P2 停止切片）', () => {
     insertCycleSummary(sessChatId, 1, verdicts, 'user_ended');
     insertCycleSummary(sessChatId, 2, verdicts, 'normal');
     expect(getCycleSummary(sessChatId, 1)!.conclusion).toBe(
-      '周期 #1 由用户停止——4 条链：1 验收 / 1 驳回 / 1 升级人工 / 1 已中断。',
+      '周期 #1 由用户停止——4 条链：1 已返回 / 1 未完成 / 1 升级人工 / 1 已中断。',
     );
     // 其余变体同样吃四段计数（默认模式 0 已中断也如实计数）
     expect(getCycleSummary(sessChatId, 2)!.conclusion).toBe(
-      '周期 #2 正常收尾——4 条链：1 验收 / 1 驳回 / 1 升级人工 / 1 已中断。',
+      '周期 #2 正常收尾——4 条链：1 已返回 / 1 未完成 / 1 升级人工 / 1 已中断。',
     );
+  });
+
+  it('⑩ 兜底 verdict 文案钉死值：未收口残态 → escalated「周期闭合时仍未落定，升级人工」（交回即完成后不再有「验收」措辞）', () => {
+    // 判定序第 6 步的兜底桶 note 逐字锁（文案收口——「未获验收结论」随两段式
+    // 验收退役，改「仍未落定」；cycle-sync-roundtrip ① 头注同源）
+    insertCycleAnchor(sessChatId, ['T-fb-run']);
+    seedVerdictTask('T-fb-run', 'in_progress');
+    expect(buildCycleVerdicts(sessChatId, 1)).toEqual([
+      { taskId: 'T-fb-run', outcome: 'escalated', note: '周期闭合时仍未落定，升级人工' },
+    ]);
   });
 });

@@ -137,7 +137,7 @@ const CHAIN_VISUAL: Record<Exclude<LanePhase, 'terminal'>, EntryVisual> = {
 
 /** §9.2 主路径表终态三格：相位 terminal 后再按任务行细分 */
 const TERMINAL_VISUAL: Partial<Record<TaskStatus, EntryVisual>> = {
-  completed: { icon: 'circle-check', label: '已验收', tone: 'success' },
+  completed: { icon: 'circle-check', label: '已返回', tone: 'success' },
   cancelled: { icon: 'circle-slash', label: '已中断', tone: 'neutral' },
   failed: { icon: 'circle-x', label: '失败', tone: 'error' },
 };

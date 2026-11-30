@@ -24,6 +24,11 @@
 # 中对队长的裁决通道，spec 2026-11-22-dispatch-scheduling §5.2）；Task 4 验收
 # 归属再 +accept_task / reject_task（队长侧验收裁决，§5.4）——defaultTools 65。
 #
+# 2026-11-29 v2.4.0：派发链摘出任务看板 P2（spec 2026-11-29-dispatch-chain-
+# off-task-board）——accept_task / reject_task 删除：验收只存在于用户任务上，由用户
+# 的验收卡与 hub task.accept / task.reject 承接；子 agent 交回即完成——defaultTools
+# 65 → 63（迁移 090 整列替换；版本号递增使启动时按版本再同步内置预置）。
+#
 # 2026-11-02 内置资源极简化：本文件成为唯一内置预置。defaultSkills 已移除
 # （doc-coauthoring / humanize-writing / verification-before-done 随 20 个内置 skill
 # 一并下架），原技能承载的写作纪律已内联进 systemPrompt；后续按用户反馈逐步恢复。
@@ -32,7 +37,7 @@ kind: AgentDefinition
 metadata:
   name: Momo
   slug: general-assistant
-  version: 2.3.0
+  version: 2.4.0
   description: 系统默认的万能综合 agent：问答、写作、编码、终端、Git、网页与文件处理，一个入口全搞定。
   iconEmoji: "🐾"
 spec:
@@ -121,10 +126,6 @@ spec:
       ref: complete_task
     - kind: builtin
       ref: fail_task
-    - kind: builtin
-      ref: accept_task
-    - kind: builtin
-      ref: reject_task
     - kind: builtin
       ref: list_tasks
     - kind: builtin

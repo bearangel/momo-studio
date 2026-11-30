@@ -86,7 +86,7 @@ import { hasOpenCycle } from '../../src/main/agent/cycle-state';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { getTask } from '../../src/main/storage/tasks/repo';
 import {
-  acceptFromWakeRound,
+  summaryFromWakeRound,
   dispatchedAckIds,
   injectedReceiptIds,
   textRound,
@@ -653,9 +653,9 @@ describe('自主主 agent 整链往返回归锁（spec 2026-11-26 §6.3–§6.8�
     );
   }
 
-  it('① 派两个子 agent、收工、结果齐了叫起一次、验收后周期闭合', async () => {
+  it('① 派两个子 agent、收工、结果齐了叫起一次、汇总后周期闭合', async () => {
     // 脚本：r1 派两链（立即返回确认文案）→ r2 收工（INV-5：不被拦截）；
-    // 叫起回合：r3 按触发语逐链 accept_task → r4 终文 → 空闲边沿 natural 闭合
+    // 叫起回合：r3 终文汇总（交回即完成，无验收段）→ 空闲边沿 natural 闭合
     installLlm([
       [
         { type: 'tool_use', toolCall: { id: 'c-ui', name: 'dispatch:ui', arguments: { task: '实现UI模块' } } },
@@ -663,8 +663,7 @@ describe('自主主 agent 整链往返回归锁（spec 2026-11-26 §6.3–§6.8�
         { type: 'done', finishReason: 'tool_use' },
       ],
       textRound('两个子 agent 还在跑，结果回来我接着汇总'),
-      acceptFromWakeRound(),
-      textRound('两条结果都已验收汇总'),
+      summaryFromWakeRound('两条结果都已验收汇总'),
     ]);
     // 子 agent 回合恒挂闸门——回执由 reply() 手工驱动，保证「收工在前、回执在后」
     gatePromise = new Promise<void>(() => {});
@@ -748,12 +747,9 @@ describe('自主主 agent 整链往返回归锁（spec 2026-11-26 §6.3–§6.8�
       (msgs) => {
         const ids = injectedReceiptIds(msgs);
         if (ids.length === 0) return textRound('（未见注入回执——兜底终文）');
-        return [
-          { type: 'tool_use', toolCall: { id: 'c-acc', name: 'accept_task', arguments: { taskId: ids[0] } } } as StreamDelta,
-          { type: 'done', finishReason: 'tool_use' } as StreamDelta,
-        ];
+        // 交回即完成：回执注入后直接终文汇总（原 accept_task 工具轮随 P2 删除）
+        return textRound('结果已收到，汇总完成');
       },
-      textRound('结果已收到并验收，汇总完成'),
     ]);
     gatePromise = new Promise<void>(() => {});
     gateMatch = () => true;
@@ -785,7 +781,7 @@ describe('自主主 agent 整链往返回归锁（spec 2026-11-26 §6.3–§6.8�
         ),
       '回执注入 steer（receipt + forceRoll）',
     );
-    // 注入解除 wait_chains 在册等待（AL-R15），回合继续 → accept → 终文 → 闭合
+    // 注入解除 wait_chains 在册等待（AL-R15），回合继续 → 终文 → 闭合
     await settleUntil(() => dispatchWaitMod.__pendingWaitCountForTest() === 0, '等待被注入解除');
     await leaderTurnDone(rigs, 1);
     await settleUntil(() => hasOpenCycle(sessId).open === false, '周期 natural 闭合');
@@ -816,8 +812,7 @@ describe('自主主 agent 整链往返回归锁（spec 2026-11-26 §6.3–§6.8�
       ],
       textRound('已派出，先等结果'),
       textRound('收到补充，一并纳入'),
-      acceptFromWakeRound(),
-      textRound('结果已验收，汇总完成'),
+      summaryFromWakeRound('结果已验收，汇总完成'),
     ]);
     gatePromise = new Promise<void>(() => {});
     gateMatch = () => true;
@@ -870,8 +865,7 @@ describe('自主主 agent 整链往返回归锁（spec 2026-11-26 §6.3–§6.8�
         { type: 'done', finishReason: 'tool_use' },
       ],
       textRound('两个子 agent 还在跑，结果回来我接着汇总'),
-      acceptFromWakeRound(),
-      textRound('两条结果都已验收汇总'),
+      summaryFromWakeRound('两条结果都已验收汇总'),
     ]);
     gatePromise = new Promise<void>(() => {});
     gateMatch = () => true;

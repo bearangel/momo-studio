@@ -43,7 +43,7 @@ import {
 } from './dispatch-task-ledger';
 import { countToolCallsForTask } from '../audit/query';
 import { insertMessage, hasReceiptRow } from '../storage/messages/repo';
-import { buildReceiptMeta, buildHandoffMeta, receiptKey, type ReceiptStatus, type HandoffState } from './receipt-meta';
+import { buildReceiptMeta, buildHandoffMeta, receiptKey, type ReceiptStatus } from './receipt-meta';
 import { getTask } from '../storage/tasks/repo';
 import { getDb } from '../storage/db';
 import { writeStreamStartFailure, pushSessionMessage, pushLaneStatus } from './stream-relay';
@@ -888,8 +888,8 @@ export class RouterService {
     const sessionId = first.sessionId;
     const assignmentId = first.pmAssignmentId;
     // 叫起正文的清单面：仍在执行的链 + 等它处理的链（§6.7）。等它处理的清单
-    // **排除本批**——本批链 settle 后任务行即 submitted，不排除会在正文里每条
-    // 出现两次（I-6）
+    // **排除本批**——本批链 settle 后已交回完成（终态、不在未决清单），排除是
+    // 对判定时序的防御（清单行每条只出现一次，I-6）
     const probe = hasOpenCycle(sessionId);
     const batchTaskIds = new Set(items.map((i) => i.taskId));
     const awaiting =
@@ -2446,11 +2446,12 @@ export class RouterService {
     // 按缺席，不阻塞 settle）
     const usage = parseUsageTotal(content.usage_total);
     const handle = dispatchRegistry.settle(taskId, status, body, toolCallsUsed);
-    // D4：settle → tasks（completed→submitRun / failed→failRun / needs_input→
-    // 裁决分流：adjudication 载荷 → enterWaitingHuman，否则 requestHuman 用户卡）
+    // D4：settle → tasks（completed→completeDispatchChain 交回即完成 / failed→
+    // failRun / needs_input→裁决分流：adjudication 载荷 → enterWaitingHuman，否则
+    // requestHuman 用户卡）
     ledgerSettleDispatch(taskId, status, body, usage);
     // lane-status：settle 翻转即时推送（phase 翻转不受节流窗约束）——投影已
-    // 同步落定（submitRun 前缀同步写 submitted），此处读到的是权威任务态
+    // 同步落定（completeDispatchChain 同步写 completed），此处读到的是权威任务态
     this.maybePushLaneStatus(taskId);
     // Step 5（spec §6.3/§6.4）：三种落定状态（completed / failed / needs_input）
     // 统一走 deliverReceipt——落回执行 → classifyReceipt → 投递队列（忙则注入、
@@ -2702,14 +2703,15 @@ export class RouterService {
       inner = h.body ?? '';
       listLine = firstNonEmptyLine(inner);
     }
-    // 尾部指引按状态细分（§6.3 / AL-R19）：完成 = 两段式验收指引（打回带
-    // dispatch_followup 返工入口）；需裁决的模板自含下达方式；止损判停
+    // 尾部指引按状态细分（§6.3 / AL-R19）：完成 = 交回即结束——附
+    // dispatch_followup 追问/返工入口（不再教验收，派发链摘出任务看板 P1
+    // Task 4）；需裁决的模板自含下达方式；止损判停
     //（userStopped——AL-R21 起含系统触发的重启）= 固定「不得重派」尾注——
     // 这是该指示唯一落库载体（自退役的 toPmReceipt 转发通道迁入，2026-11-27
     // AL-R19，各止损入口都带上）；其余失败沿用既有文案
     const tail =
       status === 'completed'
-        ? `该子 agent 已提交交付，等待你验收：通过用 accept_task(${chainIdText})；打回用 reject_task(${chainIdText}, reason)，打回后用 dispatch_followup(${chainIdText}, …) 下达返工要求。`
+        ? `该子 agent 已交回结果。如需追问或返工，使用 dispatch_followup(${chainIdText})；本通知已持久化到会话历史。`
         : status === 'needs_input'
           ? ''
           : h.userStopped === true
@@ -2824,7 +2826,7 @@ export class RouterService {
       // I-6：队列条目带**内层正文**（结果本身，needs_input 即裁决模板）——
       // 叫起清单行的「正文首行」是结果首行（§6.7 不重复落库包装标题）；
       // fullBody 带落库行全文——忙时注入用它（§6.8 自包含：busy 场景模型读
-      // 不到回执行，注入行缺 taskId 与验收指引即无法验收）
+      // 不到回执行，注入行缺 taskId 与追问/返工入口即无法继续）
       body: receipt.inner,
       fullBody: receipt.body,
       // B6：清单行的正文段由生成侧给定（裁决标题 / 第一个非空行）——投递
@@ -2928,8 +2930,8 @@ export class RouterService {
       }
       const reminderKey = `${sessionId}#${cycleNo}`;
       if (!cycleReminderMarks.has(reminderKey)) {
-        // c. 提醒一次（D22）——清单含 submitted / waiting_leader / waiting_user
-        //    三类（in_flight 态已被 a 步挡住，此处 flatMap 仅满足类型收窄的
+        // c. 提醒一次（D22）——清单含 waiting_leader / waiting_user 两类
+        //    （in_flight 态已被 a 步挡住，此处 flatMap 仅满足类型收窄的
         //    防御性表达）
         cycleReminderMarks.add(reminderKey);
         const pending: AwaitingItem[] = undecided.flatMap((c) =>
@@ -2946,8 +2948,8 @@ export class RouterService {
         });
         return;
       }
-      // d. 已提醒过 → 落交接行（§7.5）再闭合（等裁决的链随闭合被中止——
-      //    endCycle 既有收口；已提交待验收的链不受影响、仍可随时验收）
+      // d. 已提醒过 → 落交接行（§7.5）再闭合（等裁决 / 等用户答复的链随闭合
+      //    被中止——endCycle 既有收口）
       this.writeHandoffRows(sessionId, cycleNo, undecided);
       this.endCycle(sessionId, 'natural');
     } catch (err) {
@@ -2979,17 +2981,18 @@ export class RouterService {
     for (const c of undecided) {
       // in_flight 态不可达兜底（D4 统一）：a 步已挡住（count 在途 = 0 才到
       // 这里——在途计数排除 needs_input，故 needs_input 链以 waiting_leader
-      // 到场），handoffState 的映射仅满足类型完备。文案与结构化标记统一按
-      // handoffState 取材：原二、三分支判 c.state，若 in_flight 真到达会与
-      // 首分支的兜底口径分叉（标记写 waiting_leader、文案却落「等用户答复」
-      // 行）——统一后兜底映射同源
-      const handoffState: HandoffState = c.state === 'in_flight' ? 'waiting_leader' : c.state;
+      // 到场），handoffState 的映射只满足类型完备。文案与结构化标记统一按
+      // handoffState 取材：in_flight 真到达时兜底映射为 waiting_leader——行文
+      //（等一个裁决）与标记同源；若行文改判 c.state，就会同标记 waiting_leader
+      // 分叉、落「等用户答复」行——统一后两者不会分叉。
+      // 「【待验收】」行已随交回即完成退役（2026-11-29 设计 §5.2）——未决判定
+      // 收窄后 c.state 只有 waiting_leader / waiting_user 两种到场形态
+      const handoffState: 'waiting_leader' | 'waiting_user' =
+        c.state === 'in_flight' ? 'waiting_leader' : c.state;
       const line =
-        handoffState === 'submitted'
-          ? '【待验收】子 agent 已提交交付，主 agent 结束时未验收。你可以让主 agent 验收（accept_task），或在运行面板查看。'
-          : handoffState === 'waiting_leader'
-            ? '【需裁决】子 agent 在等一个裁决，主 agent 结束时未处理，该链已随周期结束中止。你可以告诉主 agent 如何决定，或重新派发。'
-            : '【需裁决】子 agent 在等用户答复，主 agent 结束时没有登记问题包，该链已随周期结束中止。你可以告诉主 agent 如何处理，或重新派发。';
+        handoffState === 'waiting_leader'
+          ? '【需裁决】子 agent 在等一个裁决，主 agent 结束时未处理，该链已随周期结束中止。你可以告诉主 agent 如何决定，或重新派发。'
+          : '【需裁决】子 agent 在等用户答复，主 agent 结束时没有登记问题包，该链已随周期结束中止。你可以告诉主 agent 如何处理，或重新派发。';
       try {
         const row = insertMessage({
           sessionId,

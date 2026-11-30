@@ -378,6 +378,6 @@ describe('D3 段 1-4：cancelChain 入口（DispatchChip 停止按钮的真实 I
       'agent-inst-smith',
       null,
     );
-    expect(getTask(chainId)?.status, 'settle 投影 → submitted（P2 §5.4：验收归队长）').toBe('submitted');
+    expect(getTask(chainId)?.status, 'settle 投影直达 completed（交回即完成，2026-11-29 设计 §5.2）').toBe('completed');
   });
 });

@@ -24,7 +24,7 @@ import {
   authoritativeReset,
   startRun,
   startRunFromQueue,
-  submitRun,
+  completeDispatchChain,
   interruptRunForRestart,
 } from '../task/lifecycle-runs';
 import {
@@ -34,7 +34,7 @@ import {
 } from '../task/quota-resume';
 import { hasDispatchQueueMarker, withDispatchQueueMarker, withoutDispatchQueueMarker } from '../task/dispatch-queue-marker';
 import { getActiveRun, updateRun } from '../storage/tasks/runs-repo';
-import { countPendingNonAcceptance } from '../storage/tasks/human-requests-repo';
+import { countPendingNonAcceptanceByTask } from '../storage/tasks/human-requests-repo';
 import { pushSessionMessage } from './stream-relay';
 import { logger } from '../logger';
 
@@ -210,7 +210,8 @@ export function ledgerInsertDispatch(input: DispatchLedgerInput): void {
       startedAt: Date.now(),
       autoAccept: true,
     });
-    // run #1 记账（§9.3 行1 前置：settle completed → submitRun 需要活动 run）
+    // run #1 记账（§9.3 行1 前置：settle completed → completeDispatchChain
+    // 需要活动 run）
     startRun(input.taskId, { trigger: 'initial', executionSessionId: input.sessionId });
   } catch (err) {
     logger.warn('dispatch 账本投影失败（不影响运行链）', {
@@ -305,8 +306,11 @@ export function ledgerStartDispatch(taskId: string, sessionId: string): void {
 
 /**
  * settle 投影（v2 写路径收敛，§9.3 行3 + 消费面 ①-5）：
- *   - completed → submitRun（P2 验收归属 spec §5.4：origin='dispatch' 提交后
- *     停在 submitted，验收权归队长——原投 PM【待验收】通道已随 P4 清场退役）
+ *   - completed → completeDispatchChain（「交回即完成」——提交与自动验收同事务
+ *     落定、只发最终事件，不停 submitted；设计 2026-11-29-dispatch-chain-off-
+ *     task-board §5.2/D1。行若已处 submitted 属不变量违例，warn 跳过零写入。
+ *     任务上有未决的非验收请求时在同一事务里改绑会话级后照常落定，不转等待
+ *     ——附录 D F-R2）
  *   - failed → failRun（errorMessage=body）
  *   - needs_input → 裁决分流（P2）：body 含 adjudication 载荷 → enterWaitingHuman
  *     （裁决路由，PM 投递在 router-service 侧）；否则 requestHuman（question
@@ -373,16 +377,22 @@ export function ledgerSettleDispatch(
       });
       return;
     }
-    // P2 验收归属前置幂等闸（spec 2026-11-22-dispatch-scheduling §5.4）：行已
-    // 提交待验收（submit_task 工具侧或上一条 task_reply 先行）——同 run 重复
-    // 钩子到此为止，usage 不双计（模块头「已提交 → 不写」契约的原位落实；
-    // 旧「提交即验收直达 completed」下该场景由上方终态分支吸收）
-    if (outcome === 'completed' && row.status === 'submitted') return;
-    // 终审 M-1：等待态幂等闸前置到 usage 写之前——run 已 waiting_human（闸拦转
-    // 等待 / 裁决等待 / 提问等待）= 同 run 的重复回执，提前返回不再累积 usage
-    //（旧序先写 usage 再判等待，重复回执双计；模块头「已等人 → 不写」契约的
-    // 原位落实。首次转等待的回执不受影响——此时 run 尚非等待态，照常写 usage
-    // 后由下方分支转等待）
+    // 「待验收」不可见（设计 2026-11-29-dispatch-chain-off-task-board §5.2）：
+    // 行处于 submitted 即不变量违例——P1 起任何路径都不会让派发链停在 submitted
+    // （交回即完成 + 迁移 089 清存量），同 run 的重复钩子也不该再见到它。对
+    // 任何 outcome 一律 warn 跳过、零写入（闸在 usage 写之前，与旧幂等闸同位）
+    if (row.status === 'submitted') {
+      logger.warn('dispatch 账本 settle：派发链处于 submitted（不变量违例，设计 2026-11-29 §5.2），跳过', {
+        taskId,
+        outcome,
+      });
+      return;
+    }
+    // 终审 M-1：等待态幂等闸前置到 usage 写之前——run 已 waiting_human（裁决
+    // 等待 / 提问等待）= 同 run 的重复回执，提前返回不再累积 usage（旧序先写
+    // usage 再判等待，重复回执双计；模块头「已等人 → 不写」契约的原位落实。
+    // 首次把 run 转入等待的是 needs_input 回执——此时 run 尚非等待态，照常写
+    // usage 后由下方分支转等待；completed 分支自 F-R2 起不再转等待）
     if (getActiveRun(taskId)?.status === 'waiting_human') {
       logger.info('dispatch 账本 settle：run 已等待中，重复回执幂等跳过（usage 不再累积）', {
         taskId,
@@ -398,26 +408,18 @@ export function ledgerSettleDispatch(
       });
     }
     if (outcome === 'completed') {
-      // P2 Task 5③ submitRun 闸拦修复（诊断实录 L555-563 的 warn-drop）：子 agent
-      // 回合内尚有未决人工请求（manual_action/question 挂 run）时提交闸必拦——
-      // 旧实现仅 warn 丢回执，run 悬在 running 无人驱动。改为转等待：run →
-      // waiting_human（lifecycle-runs 单写者，任务投影由其落定）——答复后经既有
-      // resume 链续跑，交付语义由下一轮 settle/submit 承接
-      const active = getActiveRun(taskId);
-      if (active && countPendingNonAcceptance(active.id) > 0) {
-        // 上方前置闸已保证此处 run 非等待态——直达转等待
-        enterWaitingHuman(taskId);
-        logger.info('dispatch 账本 settle 回执转等待：未决请求在先', { taskId });
-        return;
-      }
-      void submitRun(taskId, { summary: body?.slice(0, 200) ?? '编排链完成交付' }).catch(
-        (err: unknown) => {
-          logger.warn('dispatch 账本 settle 提交验收失败（不影响运行链）', {
-            taskId,
-            error: err instanceof Error ? err.message : String(err),
-          });
-        },
-      );
+      // 交回即完成（2026-11-29 设计 §5.2/D1）：同步落定（提交与自动验收同事务，
+      // 只发最终事件）；投影失败由外层既有 catch 记 warn——簿记断不断运行链。
+      // 未决人工请求在先（整分支评审 F-R2，取代 T2-R3 的「转等待」）：不再转
+      // 等待——落定的同一事务里把这些请求改绑为会话级（task_id / run_id 置空、
+      // 仍 pending），链照常完成；答复因 task_id 为空而恒 live，照常送达主
+      // agent，由主 agent 决定是否 followup。按任务计数判定，覆盖只绑 task 不
+      // 绑 run 的落行形态（插件 humanGate 的 tool_gate 行）与绑在旧 run 上的
+      // 问题卡。run 已在等待的形态到不了这里——上方「run 已等待中」幂等闸先返回
+      completeDispatchChain(taskId, {
+        summary: body?.slice(0, 200) ?? '编排链完成交付',
+        rebindPendingRequests: countPendingNonAcceptanceByTask(taskId) > 0,
+      });
       return;
     }
     if (outcome === 'failed') {

@@ -62,7 +62,7 @@ import {
   type AssignmentDeltas,
 } from './assignment-capabilities';
 import { getEffectiveCapabilities } from './effective-capabilities';
-import { buildToolCatalog } from './tools/catalog';
+import { selectableToolCatalog } from './tools/catalog';
 import type { WorkspaceAgentMember } from './types';
 import type { ThinkingConfig } from '../llm/provider-presets';
 
@@ -343,7 +343,9 @@ export function registerAgentHandlers(): void {
 
   // v2.x 工具目录下发（单一真相源，spec §4.3）：renderer 创建/编辑界面据此渲染
   ipcMain.handle('tools:getCatalog', () => {
-    return buildToolCatalog();
+    // 只下发能力工具（派发链摘出任务看板 P2 §5.3）：协作机制工具由平台按运行时角色
+    // 注入，不进编辑器勾选列表
+    return selectableToolCatalog();
   });
 
   // 读取某成员的能力 delta（Layer 3）。无 delta 时返回全空对象。

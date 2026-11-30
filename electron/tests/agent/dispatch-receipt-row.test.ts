@@ -8,7 +8,8 @@
 //   3. 按「会话 + taskId + 轮次 + 状态」三元组去重（AL-R16 落库侧）：追问轮
 //      每轮各一行（每轮回执都要进对话流与历史）；同轮状态各异各一行
 //      （先「需裁决」后「已被取消」不互吞），同键同状态重复落定才跳过
-//   4. 完成类正文带两段式验收指引（accept_task / reject_task / dispatch_followup）
+//   4. 完成类正文尾句 = 交回即结束附 dispatch_followup 入口（不再教验收——
+//      派发链摘出任务看板 P1 Task 4；负向锁 accept_task / reject_task / 等待你验收）
 //   5. 需裁决也落统一回执行（正文沿用裁决通知模板），不再产生独立【需裁决】
 //      里程碑行（该前缀只留给历史行）
 //   6. 旧回执行（无 context_json 标记）按第 1 轮参与去重；按状态查重不命中
@@ -289,20 +290,20 @@ describe('回执行即时落库统一（D11/D13/D18）', () => {
     expect(countReceiptRows('sess-1', 't-1')).toBe(2);
   });
 
-  it('完成类正文含验收指引（尾句整句逐字锁）', () => {
+  it('完成类正文尾句：交回即结束 + dispatch_followup 入口（尾句整句逐字锁）', () => {
     registerChain({ taskId: 't-1', pmAssignmentId: 'pm-1', sessionId: 'sess-1' });
     settleViaReply('t-1', 'completed', '做完了');
-    // L26（Task 13）：原为两段子串锁（accept_task(t-1) / reject_task(t-1, reason)），
-    // 指引句子中间与结尾的措辞（dispatch_followup 返工入口、句号）无锁。改为
-    // 整句逐字锁（与 buildChainReceiptBody 的 completed tail 模板逐字对齐，
+    // 派发链摘出任务看板 P1 Task 4：原为两段式验收指引逐字锁（accept_task /
+    // reject_task），交回即完成后尾句改锁「已交回结果 + dispatch_followup 入口
+    // + 持久化说明」（与 buildChainReceiptBody 的 completed tail 模板逐字对齐，
     // chainIdText 经 safeTaskIdText 净化后即 t-1），并以 endsWith 钉住「尾句
-    // 在正文末尾」——模板任何一字漂移即红。子串断言被整句涵盖（更紧，非弱化）。
-    expect(
-      latestReceiptRow('sess-1', 't-1').body.endsWith(
-        '该子 agent 已提交交付，等待你验收：通过用 accept_task(t-1)；' +
-          '打回用 reject_task(t-1, reason)，打回后用 dispatch_followup(t-1, …) 下达返工要求。',
-      ),
-    ).toBe(true);
+    // 在正文末尾」——模板任何一字漂移即红。
+    const body = latestReceiptRow('sess-1', 't-1').body;
+    expect(body.endsWith('该子 agent 已交回结果。如需追问或返工，使用 dispatch_followup(t-1)；本通知已持久化到会话历史。')).toBe(true);
+    // 负向锁：完成回执不再教验收。内层正文是子 agent 自己的终文（不在锁的
+    // 范围内——子 agent 可能自己提到「验收」），只锁系统文案的工具名与
+    // 「等待你验收」句式。
+    expect(body).not.toMatch(/accept_task|reject_task|等待你验收/);
   });
 
   it('需裁决落回执行，不再产生【需裁决】里程碑行', () => {

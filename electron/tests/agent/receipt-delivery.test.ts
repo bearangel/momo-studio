@@ -20,12 +20,14 @@ import {
   decideDelivery,
   buildBatchWakeBody,
   buildExceptionWakeBody,
+  buildReminderBody,
   ReceiptDelivery,
   receiptIdentity,
   type ReceiptItem,
   type ReceiptDeliveryPorts,
   type AwaitingItem,
 } from '../../src/main/agent/receipt-delivery';
+import { parseHandoffMeta } from '../../src/main/agent/receipt-meta';
 
 /** 任务书 mk 助手：kind 为 exception 时状态取 failed（逐字语义） */
 function mk(taskId: string, kind: 'normal' | 'exception', body = '做完了', round = 1): ReceiptItem {
@@ -78,7 +80,7 @@ it('例外叫起正文：暂存条目一并列出，待处理链各列一行，�
   const exceptionItem = mk('t-2', 'exception', '失败了\n原因：编译不过');
   const heldNormal = mk('t-1', 'normal');
   const awaiting: AwaitingItem[] = [
-    { taskId: 't-7', state: 'submitted' },
+    { taskId: 't-7', state: 'waiting_leader' },
     { taskId: 't-8', state: 'waiting_leader' },
   ];
   const body = buildExceptionWakeBody(exceptionItem, [heldNormal], awaiting, ['t-9']);
@@ -91,11 +93,38 @@ it('例外叫起正文：暂存条目一并列出，待处理链各列一行，�
   expect(body).toContain('- t-1（已完成）：做完了');
   expect(body).toContain('- t-2（失败）：失败了');
   expect(body).not.toContain('原因：编译不过');   // 只列首行
-  // 等它处理的链各列一行（§6.7：<taskId>：待验收 / <taskId>：待你裁决）
-  expect(body).toContain('- t-7：待验收');
+  // 等它处理的链各列一行（§6.7：<taskId>：待你裁决——收尾文案收口后叫起
+  // 清单只剩 waiting_leader 一种载体，awaitingLeaderChains 单点锁见
+  // cycle-closing-guard）
+  expect(body).toContain('- t-7：待你裁决');
   expect(body).toContain('- t-8：待你裁决');
   expect(body).toContain('仍在执行，结果到了会再通知你：t-9');
   expect(body).toContain('完整回执见上方回执行与运行面板。请继续处理。');
+});
+
+it('收尾提醒与叫起清单只有「待你裁决」「等用户答复」两种行（文案收口——待验收行已退役）', () => {
+  // 提醒清单（buildReminderBody）两态逐字：waiting_leader 待你裁决 /
+  // waiting_user 等用户答复，未登记问题包；「待验收」不再出现
+  expect(
+    buildReminderBody([
+      { taskId: 'T-a', state: 'waiting_leader' },
+      { taskId: 'T-b', state: 'waiting_user' },
+    ]),
+  ).toBe(
+    '【以下事项还在等你处理】\n- T-a：待你裁决\n- T-b：等用户答复，未登记问题包\n' +
+      '请处理后再结束；确实需要用户先决定的，说明后结束，系统会把这些事项转给用户。',
+  );
+  expect(buildReminderBody([{ taskId: 'T-a', state: 'waiting_leader' }])).not.toContain('待验收');
+});
+
+it('历史兼容：parseHandoffMeta 仍接受 state=submitted（旧会话交接行读侧）', () => {
+  // 写侧 buildHandoffMeta 已收窄为两态（receipt-meta 单点），读侧解析对历史
+  // 落库行的 submitted 保持接受——「历史数据只读不改」
+  expect(parseHandoffMeta('{"kind":"handoff","taskId":"T-1","state":"submitted"}')).toEqual({
+    kind: 'handoff',
+    taskId: 'T-1',
+    state: 'submitted',
+  });
 });
 
 it('receiptIdentity：三元组身份——同链同轮不同状态是不同回执', () => {

@@ -13,6 +13,16 @@ vi.mock('../../src/main/agent/llm-provider', () => ({
   createLLMProvider: vi.fn(),
 }));
 
+// 执行者探针的 DB 边界打桩（P2-R9 跟进）：runChatLoop 每回合开跑调 hasActiveBoardTask
+// → listTasks——本文件无 DB，在 DB 边界给空清单（七文件共用工厂，先例
+// runtime-entry-todo-wrapup.test.ts），不依赖生产代码的容错 catch 兜「no such table」
+// 注意：vi.mock 会被 hoist 到 import 之前——工厂体内经动态 import 取工厂函数
+//（工厂执行时机在模块图解析期，不依赖本文件静态 import 的初始化顺序）
+vi.mock('../../src/main/storage/tasks/repo', async (importOriginal) => {
+  const { stubExecutorProbeTasksRepo } = await import('./stub-executor-probe');
+  return stubExecutorProbeTasksRepo(importOriginal);
+});
+
 import { createLLMProvider } from '../../src/main/agent/llm-provider';
 import { runChatLoop, type RuntimeContext } from '../../src/main/agent/runtime-entry';
 import type { RuntimeConfig } from '../../src/main/agent/runtime-config';

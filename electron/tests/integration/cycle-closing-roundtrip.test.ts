@@ -1,43 +1,45 @@
 // electron/tests/integration/cycle-closing-roundtrip.test.ts
 //
 // 周期收尾端到端回归锁（2026-11-26 自主主 agent 改写：回合结束守卫退役——
-// 闭合改挂主 agent 空闲边沿，spec 2026-11-26 §6.6；断言换载到投递队列模型）。
+// 闭合改挂主 agent 空闲边沿，spec 2026-11-26 §6.6；断言换载到投递队列模型。
+// 2026-11-29 派发链摘出任务看板 P1：交回即完成——链 settle 直达 completed，
+// wake 回合无验收面，两段式第二段拆除）。
 // 四场景在真实全链（RouterService + internal-event-bridge + AgentRunner/WarmPool +
-// runTaskChatLoop + dispatchRegistry + 回执投递队列 + lifecycle 两段式验收 + 真实
-// SQLite）上走完「闭合」：
+// runTaskChatLoop + dispatchRegistry + 回执投递队列 + 真实 SQLite）上走完「闭合」：
 //
 //   ① 主链自然闭合（§6.6 b 步）——3 链派出 → 队长收工（不被拦截）→ 攒齐叫起 →
-//      wake 回合 accept_task ×3 → 终文 → 空闲边沿 natural 闭合 → normal 汇总卡
-//      （verdicts 三 accepted）+ 锚点 closed + 子进程周期语境清 + 零独立唤醒
-//      （叫起恰一次）+ 回执行即时落行（D11）；守卫退役锁：全程零 cycle-guard
-//      线协议消息、零【回合结束守卫】注入轮
+//      wake 回合收工（交回即完成，无验收面）→ 空闲边沿无未决 → natural 闭合 →
+//      normal 汇总卡（verdicts 三 accepted，note「已返回」）+ 锚点 closed +
+//      子进程周期语境清 + 零独立唤醒（叫起恰一次）+ 回执行即时落行（D11）；
+//      守卫退役锁：全程零 cycle-guard 线协议消息、零【回合结束守卫】注入轮
 //   ② wait_chains 组合（D7 + AL-R15 注入解除等待）——wait_chains 挂住回合等
 //      两链 → A 回执注入解除本流全部在册等待（injected）→ 决策轮恢复等待：
 //      已出结果的链（缓存）立即返回、在途链重新注册 → B 回执注入解除 →
-//      accept×2 → natural 闭合——全程同一回合
+//      回合收工（交回即完成）→ natural 闭合——全程同一回合
 //   ④ 恢复聚合闭合（§5.2）——挂起期 kill 队长 → 重启对账（P1 机器收口在途链）
 //      → 用户消息唤醒回落派发 → 队长重派新链（锚点追加 + 周期语境经
-//      cycle-context 重建）→ 回执攒齐叫起 → wake 回合 accept（跨重启已完链 +
-//      新链）→ natural 闭合 + 汇总卡（中断链如实标 escalated）
+//      cycle-context 重建）→ 回执攒齐叫起 → wake 回合收工（交回即完成——无
+//      验收聚合段）→ natural 闭合 + 汇总卡（中断链如实标 escalated）
 //   ⑤ 队长代问全链（P1 Task 9 保留面 + AL-R34/AL-R35）——链呈报裁决
 //      （needs_input 例外叫起）→ wake 回合 request_human(relatedTaskId) 绑链
 //      代问用户（周期 open → 卡带 cycleRef 锚点引用；任务行 waiting_human）→
 //      收工 → 空闲边沿：该链已表态（登记 source='leader'）→ natural 闭合
 //      **不中止代问链**（AL-R35：链继续等用户，卡保持 pending）→ 用户答复
 //      （disposition=answered）→ 答复注入开新回合 → dispatch_followup 下达
-//      （新锚点 #2）→ 子 agent 交付 → 回执叫起 → 验收 → 周期 #2 闭合
+//      （新锚点 #2）→ 子 agent 交付 → 回执叫起 → wake 回合收工 → 周期 #2 闭合
 //      （verdict accepted）
 //
 // 原 ③「升级闭合：3 次拦截 → guard 变体卡」随回合结束守卫整体退役（设计 §6.6：
 // 守卫查询路由、拦截计数、升级闭合随之退役）；其仍有效的碎片——问题包 cycleRef
-// 登记面由 ⑤ 锁定、escalated verdict 渲染由 ①（D15 兜底）/ ④（close 兜底）锁定、
-// 硬超时收口登记由单测 cycle-idle-edge「硬超时收尾」组锁定。
+// 登记面由 ⑤ 锁定、escalated verdict 渲染由 ④（close 兜底）与单测 cycle-idle-edge
+// 锁定、硬超时收口登记由单测 cycle-idle-edge「硬超时收尾」组锁定。
 //
 // 夹具保真度（momo-test-rules）：与 cycle-sync-roundtrip.test.ts 同款——真实
 // RouterService / 桥 / runner / runTaskChatLoop 全链，「子进程」是收 task-config
 // 即在本进程跑真实回合的壳；mock 只落在 LLM provider（脚本轮 + 函数轮——叫起
-// 触发语/派发确认解析出的真实 taskId 驱动 accept_task / wait_chains，跨模块 ID
-// 契约与生产队长同源）、子进程壳与 process.send 桩。周期簿记断言直查 messages 表。
+// 触发语/派发确认解析出的真实 taskId 驱动 wait_chains / request_human /
+// dispatch_followup，跨模块 ID 契约与生产队长同源）、子进程壳与 process.send 桩。
+// 周期簿记断言直查 messages 表。
 // 空闲边沿按生产接线（onIdle = notifyRunnerIdle + setRunnerIdleHandler）。
 import { describe, it, expect, vi, beforeEach, afterEach, type MockInstance } from 'vitest';
 import fs from 'node:fs';
@@ -122,9 +124,7 @@ import { insertSession, addSessionMember } from '../../src/main/storage/sessions
 import { listMessagesBySession } from '../../src/main/storage/messages/repo';
 import {
   dispatchedAckIds,
-  injectedReceiptIds,
   textRound,
-  wakeCompletedIds,
 } from './roundtrip-helpers';
 import { parseReceiptMeta } from '../../src/main/agent/receipt-meta';
 import { getTask } from '../../src/main/storage/tasks/repo';
@@ -134,7 +134,7 @@ import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
 import { emitChildIpcMessage } from '../agent/child-ipc-sim';
 
 const { runTaskChatLoop } = runtimeEntryMod;
-import { answerHuman, setHumanAnswerDelivery } from '../../src/main/task/lifecycle-runs';
+import { answerHuman, setHumanAnswerDelivery, enterWaitingHuman } from '../../src/main/task/lifecycle-runs';
 import { deliverHumanAnswer } from '../../src/main/task/human-answer-inject';
 
 // === 常量（与生产对齐） ===
@@ -478,56 +478,22 @@ type ChatMsg = {
 /** 单轮脚本：静态 delta 序列，或按本轮 messages 动态产出（真实 taskId 驱动） */
 type RoundScript = StreamDelta[] | ((msgs: ChatMsg[]) => StreamDelta[]);
 
-// dispatchedAckIds / wakeCompletedIds / injectedReceiptIds / textRound 与共享
-// ./roundtrip-helpers 逐字相同（D8 收敛——三个 roundtrip 夹具曾各持一份副本）。
+// dispatchedAckIds / textRound 与共享 ./roundtrip-helpers 逐字相同（D8 收敛——
+// 三个 roundtrip 夹具曾各持一份副本）。
 // 本文件特有、未收敛：ChatMsg / RoundScript（函数轮要从 assistant 消息读
-// toolCalls——比共享的公共三字段形状多一个可选字段）、wakeAwaitingIds /
-// wakeAdjudicationIds（仅本文件使用）、acceptFromWakeRound 变体（下方——
-// 已完成 + 待验收两类都验收、兜底轮内联数组，与共享的「只验收已完成」不同）
-
-/** 从叫起触发语解析「等它处理的链」taskId（§6.7 清单行 `- <taskId>：待验收/待你裁决`） */
-function wakeAwaitingIds(msgs: ChatMsg[]): string[] {
-  const wakeMsg = [...msgs]
-    .reverse()
-    .find((m) => m.role === 'user' && m.content.includes('【子 agent 结果已返回】'));
-  if (!wakeMsg) return [];
-  return [
-    ...wakeMsg.content.matchAll(/^- (\S+)：(?:待验收|待你裁决)$/gm),
-  ].map((m) => m[1]!);
-}
+// toolCalls——比共享的公共三字段形状多一个可选字段）、wakeAdjudicationIds
+// （仅本文件使用）。
+// （原本地 acceptFromWakeRound / wakeAwaitingIds 已随「交回即完成」删除——
+// wake 回合无验收面，两段式第二段拆除，「【待验收】」清单行不再生产。）
 
 /** 从叫起触发语解析需裁决链 taskId（§6.7 清单行 `- <taskId>（待你裁决）：<首行>`——
- *  needs_input 回执的清单行，与「等它处理的链」的冒号格式不同） */
+ *  needs_input 回执的清单行） */
 function wakeAdjudicationIds(msgs: ChatMsg[]): string[] {
   const wakeMsg = [...msgs]
     .reverse()
     .find((m) => m.role === 'user' && m.content.includes('【子 agent 结果已返回】'));
   if (!wakeMsg) return [];
   return [...wakeMsg.content.matchAll(/^- (\S+)（待你裁决）：/gm)].map((m) => m[1]!);
-}
-
-/** 函数轮：按叫起触发语逐链 accept_task（已完成 + 待验收两类都验收——两段式
- *  第二段，验收归队长） */
-function acceptFromWakeRound(): RoundScript {
-  return (msgs) => {
-    const ids = [...new Set([...wakeCompletedIds(msgs), ...wakeAwaitingIds(msgs)])];
-    if (ids.length === 0) {
-      return [
-        { type: 'text', content: '（叫起触发语未见可验收链——兜底终文）' } as StreamDelta,
-        { type: 'done', finishReason: 'stop' } as StreamDelta,
-      ];
-    }
-    return [
-      ...ids.map(
-        (taskId, i) =>
-          ({
-            type: 'tool_use',
-            toolCall: { id: `c-acc-${i}`, name: 'accept_task', arguments: { taskId } },
-          }) as StreamDelta,
-      ),
-      { type: 'done', finishReason: 'tool_use' } as StreamDelta,
-    ];
-  };
 }
 
 /** 函数轮：对回执注入解除的链 wait_chains 恢复等待（T1 原语——不重派） */
@@ -794,7 +760,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     delete process.env.AP_USER_DATA_DIR;
   });
 
-  it('① 主链：3 链 settle → 攒齐叫起 → wake 回合 accept×3 → natural 闭合 → normal 汇总卡；守卫退役锁', async () => {
+  it('① 主链：3 链交回即完成 → 攒齐叫起 → wake 回合收工 → natural 闭合 → normal 汇总卡；守卫退役锁', async () => {
     installLlm([
       [
         {
@@ -812,11 +778,9 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
         { type: 'done', finishReason: 'tool_use' },
       ],
       // 收工（INV-5：主 agent 想收工不被拦截——守卫退役后收工即收工）
-      textRound('三链已派出，我先收工，结果回来统一验收'),
-      // 叫起回合：按触发语逐链 accept_task（两段式第二段——验收归队长）
-      acceptFromWakeRound(),
-      // 终文 → 空闲边沿 natural 闭合
-      textRound('全部验收完成，周期收尾'),
+      textRound('三链已派出，我先收工，结果回来统一汇总'),
+      // 叫起回合：收工终文（交回即完成——三链已交付，无验收面）→ 空闲边沿闭合
+      textRound('三链交付完成，周期收尾'),
     ]);
     // 三链全挂闸门（恒不放行）——回执由测试经 task_reply 手工驱动（收工在前、
     // 回执在后的确定性时序；子回合永不自行完成，无悬挂副作用）
@@ -830,7 +794,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     await svc.routeUserChat({
       sessionId: sessId,
       assignmentId: 'inst-pm',
-      body: '并行实现三个模块并验收',
+      body: '并行实现三个模块',
       streamSessionId: 'ss-pm-close1',
     });
 
@@ -879,12 +843,12 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       expect(String(wakeCfg?.body)).toContain(`- ${id}（已完成）：`);
     }
 
-    // wake 回合执行 accept_task → 终文 → 空闲边沿：无在途无未决 → natural 闭合
+    // wake 回合收工（交回即完成——无在途无未决）→ 空闲边沿 natural 闭合
     await settleUntil(() => anchorPayload()?.status === 'closed', 'natural 闭合');
-    await settleUntil(() => pmChatCalls.length >= 4, 'wake 回合完整跑完（验收轮 + 终文轮）');
+    await settleUntil(() => pmChatCalls.length >= 3, 'wake 回合完整跑完（收工终文轮）');
 
     // 守卫退役锁（§6.6 / §8）：全程零守卫线协议消息、零【回合结束守卫】注入轮——
-    // 队长收工与验收全靠叫起回合，不存在任何拦截/放行往返
+    // 队长收工全靠叫起回合，不存在任何拦截/放行往返
     expect(
       rigs.pmRigs.flatMap((r) => r.sent).filter((m) => String(m?.type ?? '').startsWith('cycle-guard')),
     ).toHaveLength(0);
@@ -892,8 +856,8 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       pmChatCalls.some((round) => round.some((m) => m.role === 'user' && m.content.includes('【回合结束守卫】'))),
     ).toBe(false);
 
-    // 【T4 增量】normal 汇总卡落库：verdicts 三 accepted（与 lifecycle accept
-    // 记录逐链一致——两处真相源对账）+ 总结论 + 无问题包引用（全 accepted）
+    // 【T4 增量】normal 汇总卡落库：verdicts 三 accepted（与交回即完成的任务行
+    // completed 逐链一致——两处真相源对账）+ 总结论 + 无问题包引用（全 accepted）
     const sys = systemRows();
     const summaryRow = sys.find((r) => r.eventType === 'cycle_summary');
     expect(summaryRow).toBeDefined();
@@ -912,7 +876,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     expect(summary.conclusion).toContain('正常收尾');
     expect(summary.questionBundleRef).toBeUndefined();
 
-    // 锚点 closed + 链集完整；任务行两段式第二段完成（completed）
+    // 锚点 closed + 链集完整；链交回即完成（completed——无验收段）
     expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'closed' });
     expect([...(anchorPayload()!.taskIds ?? [])].sort()).toEqual([...chainIds].sort());
     for (const id of chainIds) expect(getTask(id)!.status).toBe('completed');
@@ -931,7 +895,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     expect(receiptRows().map((r) => r.taskId).sort()).toEqual([...chainIds].sort());
   });
 
-  it('② wait_chains 组合：回执注入解除全部在册等待 → 恢复等待（缓存链立即返回）→ accept×2 → natural 闭合（全程同一回合）', async () => {
+  it('② wait_chains 组合：回执注入解除全部在册等待 → 恢复等待（缓存链立即返回）→ 回合收工交回即完成 → natural 闭合（全程同一回合）', async () => {
     installLlm([
       [
         {
@@ -948,22 +912,8 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       waitChainsRound(),
       // 决策轮：等待被注入解除（injected）→ 恢复等待（不重派——T1 原语）
       waitChainsRound(),
-      // 恢复等待的回注收割完成 → 按注入回执逐链验收
-      (msgs) => {
-        const ids = [...new Set(injectedReceiptIds(msgs))];
-        if (ids.length === 0) return textRound('（未见注入回执——兜底终文）');
-        return [
-          ...ids.map(
-            (taskId, i) =>
-              ({
-                type: 'tool_use',
-                toolCall: { id: `c-acc-${i}`, name: 'accept_task', arguments: { taskId } },
-              }) as StreamDelta,
-          ),
-          { type: 'done', finishReason: 'tool_use' } as StreamDelta,
-        ];
-      },
-      textRound('两链验收完成，周期收尾'),
+      // 回合收工（交回即完成——两链已交付，无验收面）→ 空闲边沿闭合
+      textRound('两链交付完成，周期收尾'),
     ]);
     // 双链同批闸门：放行后两回执先后落定（均在队长回合内）——回执注入先解除
     // 本流全部在册等待再入队（AL-R15）
@@ -1004,9 +954,9 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     expect(firstWait.done.map((d) => d.taskId).sort()).toEqual([chainA, chainB].sort());
     expect(firstWait.done.every((d) => d.status === 'injected')).toBe(true);
 
-    // 验收轮（第 4 轮）的上下文里有恢复等待轮（第 3 轮）的工具结果：已出结果的
+    // 收工轮（第 4 轮）的上下文里有恢复等待轮（第 3 轮）的工具结果：已出结果的
     // 链走子进程缓存立即返回（drain 时 cacheReadReceipt 已写缓存——不空等、不重派）
-    await settleUntil(() => pmChatCalls.length >= 4, '队长进入验收轮');
+    await settleUntil(() => pmChatCalls.length >= 4, '队长进入收工轮');
     const rewaitTool = pmChatCalls[3]!.filter((m) => m.role === 'tool').at(-1)!;
     const rewait = JSON.parse(rewaitTool.content) as {
       done: Array<{ taskId: string; status: string; body?: string }>;
@@ -1017,7 +967,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     const cachedA = rewait.done.find((d) => d.taskId === chainA);
     expect(String(cachedA?.body)).toContain('回执:实现UI模块');
 
-    // 空闲边沿 natural 闭合（验收后无在途无未决）
+    // 空闲边沿 natural 闭合（交回即完成——无在途无未决）
     await settleUntil(() => anchorPayload()?.status === 'closed', 'natural 闭合');
 
     // 汇总卡：normal 变体 + 两链 accepted
@@ -1042,11 +992,11 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
   // ③（升级闭合：3 次拦截 → guard 变体卡）已随回合结束守卫整体退役（设计 §6.6：
   // 守卫查询路由、拦截计数、升级闭合随之退役）。其仍有效碎片的现役载体：
   //   - 问题包 cycleRef 登记面 → ⑤（request_human 绑链代问）
-  //   - escalated verdict 渲染 → ①（D15 未获验收结论升级人工）/ ④（close 兜底）
+  //   - escalated verdict 渲染 → ④（close 兜底）与单测 cycle-idle-edge
   //   - 硬超时收口登记 → 单测 cycle-idle-edge「硬超时收尾（设计 D17）」组
 
 
-  it('⑤ 队长代问全链（AL-R34 前提 + AL-R35 放行）：needs_input 例外叫起 → wake 回合代问（任务行 waiting_human）→ natural 闭合不中止代问链（卡保持 pending）→ 用户答复 answered → 答复回合 dispatch_followup（新锚点 #2）→ 交付回执叫起 → 验收 → 周期 #2 闭合', async () => {
+  it('⑤ 队长代问全链（AL-R34 前提 + AL-R35 放行）：needs_input 例外叫起 → wake 回合代问（任务行 waiting_human）→ natural 闭合不中止代问链（卡保持 pending）→ 用户答复 answered → 答复回合 dispatch_followup（新锚点 #2）→ 交付回执叫起 → wake 回合收工 → 周期 #2 闭合', async () => {
     // W1：答复回合 dispatch_followup 的工具结果原文（工具结果轮脚本记录进此处，
     // 用例体断言确认文案——mock 内的 expect 会被回合错误处理吞掉）
     let followupToolResult = '';
@@ -1064,8 +1014,9 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       escalationCount: number;
       summaryCount: number;
     } | null = null;
-    // AL-R34（设计 §6.10 修订注）：代问只对「请求裁决」的链成立——已提交待验收
-    // 的链不走代问（验收权在主 agent）。AL-R35（设计 §6.6）：已代问的链不随
+    // AL-R34（设计 §6.10 修订注，2026-11-29 P1 修订）：代问只对「请求裁决」的
+    // 链成立——「已提交待验收」形态已随交回即完成退役（链 settle 直达
+    // completed，无验收权归属问题）。AL-R35（设计 §6.6）：已代问的链不随
     // 周期闭合中止——链继续等用户、问题包保持 pending；用户答复经注入分流回到
     // 主 agent、由它 dispatch_followup 下达（跨周期追问开新周期或追加）。
     installLlm(
@@ -1192,29 +1143,9 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
             msgs.find((m) => m.role === 'tool' && m.toolCallId === 'c-fu')?.content ?? '';
           return textRound('已把用户的决定下达给子 agent，等它返回');
         },
-        // 验收回合（交付回执的攒齐叫起 / 收尾提醒变体）：从触发语解析可验收链
-        // （第 2 轮 completed——两段式第二段，验收归队长）
-        (msgs) => {
-          const last = [...msgs].reverse().find((m) => m.role === 'user')?.content ?? '';
-          const ids = [
-            ...new Set([
-              ...[...last.matchAll(/^- (\S+)（已完成）：/gm)].map((x) => x[1]!),
-              ...[...last.matchAll(/^- (\S+)：待验收$/gm)].map((x) => x[1]!),
-            ]),
-          ];
-          if (ids.length === 0) return textRound('（无可验收链——兜底终文）');
-          return [
-            ...ids.map(
-              (taskId, i) =>
-                ({
-                  type: 'tool_use',
-                  toolCall: { id: `c-acc-g4-${i}`, name: 'accept_task', arguments: { taskId } },
-                }) as StreamDelta,
-            ),
-            { type: 'done', finishReason: 'tool_use' } as StreamDelta,
-          ];
-        },
-        textRound('续作已验收，周期收尾'),
+        // 交付回执叫起的 wake 回合：收工终文（交回即完成——子 agent 已交付，
+        // 无验收面）→ 空闲边沿：周期 #2 无未决 → natural 闭合
+        textRound('子 agent 已交付，周期收尾'),
       ],
       {
         // 子 agent 剧本（按剧本下标顺序消费）：下标 0 的回合内真实执行
@@ -1414,7 +1345,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     );
     const cfg4 = rigs.pmRigs.flatMap((r) => sentTaskConfigs(r.sent))[3] as { body?: string };
     expect(String(cfg4?.body).startsWith('【子 agent 结果已返回】')).toBe(true);
-    // 验收回合 accept → 周期 #2 natural 闭合 → 汇总卡 #2 verdict accepted
+    // wake 回合收工（交回即完成——子 agent 已交付）→ 周期 #2 natural 闭合 → 汇总卡 #2 verdict accepted
     await settleUntil(() => anchorPayloadOf(sessId, 2)?.status === 'closed', '周期 #2 natural 闭合');
     expect(getTask(chainId)!.status).toBe('completed');
     const summary2 = JSON.parse(
@@ -1424,7 +1355,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     expect(summary2.verdicts).toEqual([expect.objectContaining({ taskId: chainId, outcome: 'accepted' })]);
   });
 
-  it('④ 恢复：挂起期 kill 队长 → 重启对账 → 唤醒重派 → 攒齐叫起列出跨重启已完链 → accept 聚合 → natural 闭合', async () => {
+  it('④ 恢复：挂起期 kill 队长 → 重启对账 → 唤醒重派 → 攒齐叫起列出跨重启已完链 → natural 闭合（交回即完成——无验收聚合段）', async () => {
     installLlm([
       [
         {
@@ -1434,9 +1365,8 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
         { type: 'done', finishReason: 'tool_use' },
       ],
       textRound('重做链已派出，我先收工'),
-      // 攒齐叫起回合：按触发语逐链验收（已完成的新链 + 待验收的跨重启已完链）
-      acceptFromWakeRound(),
-      textRound('跨重启链已验收，周期收尾'),
+      // 攒齐叫起回合：跨重启已完链（A/新链 C）交回即完成、无验收面——直接收工
+      textRound('跨重启链已交付完成，无需验收，周期收尾'),
     ]);
 
     // 崩溃段宿主 = 纯记录壳（真实 runner + mock child——C1 ④ 范式）
@@ -1486,7 +1416,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     await settleUntil(() => dispatchRegistry.get('T-rec-b')?.status === 'in_flight', '链 B 注册');
     expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'open' });
 
-    // 链 A 完成（真实 task_reply → settle + 两段式 submitted）；B 在途
+    // 链 A 完成（真实 task_reply → settle 直达 completed——交回即完成）；B 在途
     sendTaskReplyEvent(sessId, 'agent-inst-sub1', {
       task_id: 'T-rec-a',
       status: 'completed',
@@ -1494,7 +1424,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       tool_calls_used: 1,
       reply_to: 'inst-pm',
     });
-    await settleUntil(() => getTask('T-rec-a')?.status === 'submitted', '链 A submitted');
+    await settleUntil(() => getTask('T-rec-a')?.status === 'completed', '链 A completed');
 
     // 挂起期崩溃：SIGKILL 语义（无 end/task-end、无收尾）→ 关库
     crashPm.child.kill!();
@@ -1516,7 +1446,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     __resetCycleTimersForTest();
     expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'open' }); // 周期不丢
     expect(anchorPayload()!.taskIds).toEqual(['T-rec-a', 'T-rec-b']);
-    expect(getTask('T-rec-a')!.status).toBe('submitted');
+    expect(getTask('T-rec-a')!.status).toBe('completed');
 
     // 启动对账（P1 机器）：在途链 B 收口 interrupted + 可续派
     reconcileDispatchTasksAtBoot();
@@ -1556,14 +1486,14 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     await settleUntil(() => receiptRows().some((r) => r.taskId === chainC), 'C 回执行落库');
 
     // 空闲边沿前的叫起：C 回执到达时队长已收工且在途归零 → 攒齐一次叫起（§6.7）。
-    // 触发语除列 C（已完成）外，同时列出「等它处理的链」——跨重启的已完链
-    // T-rec-a（submitted 待验收）各列一行，队长在叫起回合内一并验收
+    // 触发语只列新链 C（已完成）——跨重启的已完链 T-rec-a 交回即完成、已表态，
+    // 不再进「等它处理的链」清单（无验收聚合段）
     await settleUntil(
       () =>
         rigs.pmRigs
           .flatMap((r) => sentTaskConfigs(r.sent))
           .some((m) => String((m as { body?: string }).body ?? '').startsWith('【子 agent 结果已返回】')),
-      '攒齐叫起 wake 回合（触发语列新链与跨重启已完链）',
+      '攒齐叫起 wake 回合（触发语列新链）',
     );
     const wakeCfg = rigs.pmRigs
       .flatMap((r) => sentTaskConfigs(r.sent))
@@ -1571,11 +1501,11 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       body?: string;
     };
     expect(String(wakeCfg?.body)).toContain(`- ${chainC}（已完成）：`);
-    expect(String(wakeCfg?.body)).toContain('- T-rec-a：待验收');
+    expect(String(wakeCfg?.body)).not.toContain('- T-rec-a：');
 
-    // 叫起回合验收（A + C）→ 终文 → 空闲边沿：无未决 → natural 闭合
+    // 叫起回合收工 → 空闲边沿：无未决 → natural 闭合
     await settleUntil(() => anchorPayload()?.status === 'closed', 'natural 闭合');
-    await settleUntil(() => pmChatCalls.length >= 4, '叫起回合验收完成（验收轮 + 终文轮）');
+    await settleUntil(() => pmChatCalls.length >= 3, '叫起回合收工（无验收聚合段——交回即完成）');
 
     // 已完链聚合闭合：锚点 closed + A/C completed（B 保持可续派 in_progress）
     expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'closed' });
@@ -1583,7 +1513,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     expect(getTask(chainC)!.status).toBe('completed');
     expect(getTask('T-rec-b')!.status).toBe('in_progress');
 
-    //【T4 增量 + 终审 I-2】natural 卡：A/C accepted；中断链 B 未获验收结论 →
+    //【T4 增量 + 终审 I-2】natural 卡：A/C accepted；中断链 B 仍未落定 →
     // escalated 兜底如实标注，且兜底桶已同步登记 escalationRegistry（source=
     // 'close'）→ questionBundleRef 指锚点（verdicts 与登记面单点对齐）。系统行 =
     // 锚点 1 + 对账里程碑 1（【任务链中断】——重启对账的合法簿记，C1 ④ 已锁）
@@ -1617,7 +1547,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     const escalatedB = listCycleEscalations(sessId, 1).find((e) => e.taskId === 'T-rec-b');
     expect(escalatedB).toBeDefined();
     expect(escalatedB!.cycleNo).toBe(1);
-    // 守卫退役锁：重启后的聚合也走「攒齐叫起 → 验收 → 空闲边沿闭合」，零守卫往返
+    // 守卫退役锁：重启后的聚合也走「攒齐叫起 → wake 回合收工 → 空闲边沿闭合」，零守卫往返
     expect(
       rigs.pmRigs.flatMap((r) => r.sent).filter((m) => String(m?.type ?? '').startsWith('cycle-guard')),
     ).toHaveLength(0);
@@ -1658,6 +1588,12 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     });
     await settleUntil(() => getActiveRun('T-l23') !== undefined, '链派发（活动 run 已记账）');
     expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'open', taskIds: ['T-l23'] });
+    // 主 agent 代问的绑卡规则（派发链摘出任务看板 P2 Task 6）：队长只对**已停下等
+    // 决定**的链绑卡——在跑的链不绑（绑了会把没停的链「假装挂起」，其后的完成
+    // 回执被「run 等待中」闸吞掉）。生产的代词语境是子 agent 呈报裁决（needs_input）
+    // → 链 waiting_human → 队长拿不准才代问：这里先把链置入等待（needs_input 的
+    // 账面形态），再代问——自动绑定与 cycleRef 注入这半边照旧走真实入口
+    enterWaitingHuman('T-l23');
     // 会话级 request_human（不带 relatedTaskId）：自动绑定 = 该会话最新活动
     // 任务（execution_session_id = 队长会话的链任务）；周期 open → 卡自动带
     // cycleRef（C2 Task 4 的自动注入面）。同步落卡——必须抢在链 settle 与

@@ -13,24 +13,41 @@ export function isTerminalStatus(status: TaskStatus): boolean {
   return TERMINAL_STATUSES.includes(status);
 }
 
-/**
- * 任务来源全集（2026-11-12 看板治理：来源多选下拉）——固定展示序，
- * 与 TaskOrigin 联合类型同步（ipc types.d.ts 单源）。TaskOriginFilter 下拉、
- * task.store load 收窄、TaskBoardView 持久化校验三方共用。
- */
-export const TASK_ORIGINS: readonly TaskOrigin[] = ['user', 'dispatch', 'peer_draft'];
+/** 看板可选的来源（2026-11-12 看板治理：来源多选下拉；派发链摘出任务看板 P3 删去「编排任务」）——
+ * 固定展示序。TaskOrigin 联合类型仍含 'dispatch'（主进程内部查询与派发链查询在用），
+ * 但它不再是可选来源：看板查询经 boardOrigins() 恒带非派发来源。TaskOriginFilter 下拉、
+ * task.store load 收窄、TaskBoardView 持久化校验三方共用。 */
+export const TASK_ORIGINS = ['user', 'peer_draft'] as const;
 
-/** 来源下拉展示名（全名——按钮摘要「来源：用户任务 + 平行草稿」同词表） */
-export const TASK_ORIGIN_LABELS: Record<TaskOrigin, string> = {
+/**
+ * 看板查询的来源 = 全部可选来源（派发链摘出任务看板 P3：派发链不出现在看板，但仍进 store
+ * 供会话界面消费——task.store.load 两查合并）。task.store 的看板查询与不经 store 的归档 /
+ * 关联任务查询都读它；不各写一份名单。
+ */
+export function boardOrigins(): TaskOrigin[] {
+  return [...TASK_ORIGINS];
+}
+
+/**
+ * 是否为看板来源（P3-M7：看板的「非派发」只有一套口径——此前三处手写
+ * `origin !== 'dispatch'` 黑名单，与 boardOrigins() 白名单并存）。看板查询的来源剔除、
+ * 看板组件的任务选择器、`#` 提及菜单的候选过滤都走本谓词。
+ * 注意：它是**白名单**——TaskOrigin 新增来源而忘进 TASK_ORIGINS 时，相关行会被静默滤掉；
+ * board.test.ts 的类型级断言会在 typecheck 阶段拦（P3-M6）。
+ */
+export function isBoardOrigin(origin: TaskOrigin): boolean {
+  return (TASK_ORIGINS as readonly TaskOrigin[]).includes(origin);
+}
+
+/** 来源下拉展示名（全名——部分选择时按钮摘要按本词表拼接；两项全集恒为「全部」） */
+export const TASK_ORIGIN_LABELS: Record<(typeof TASK_ORIGINS)[number], string> = {
   user: '用户任务',
-  dispatch: '编排任务',
   peer_draft: '平行草稿',
 };
 
 /** 来源下拉辅助描述（预览 v2 定值） */
-export const TASK_ORIGIN_DESCS: Record<TaskOrigin, string> = {
+export const TASK_ORIGIN_DESCS: Record<(typeof TASK_ORIGINS)[number], string> = {
   user: '手动创建',
-  dispatch: 'agent 派发簿记',
   peer_draft: '工作组接收',
 };
 

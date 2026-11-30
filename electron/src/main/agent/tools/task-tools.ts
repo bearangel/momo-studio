@@ -42,9 +42,7 @@ import { getActiveRun, listRuns } from '../../storage/tasks/runs-repo';
 import type { HumanRequestRow } from '../../storage/tasks/human-requests-repo';
 import { hasOpenCycle } from '../cycle-state';
 import {
-  acceptTask,
   failRun,
-  rejectTask,
   requestHuman,
   submitRun,
 } from '../../task/lifecycle-runs';
@@ -67,9 +65,11 @@ import { resolveCreateStatus } from '../../task/create-status';
 import { listMembers, listAgentDefinitions } from '../agent-queries';
 import { listTeams } from '../team';
 import { listSessionsByWorkspace, listSessionMembers } from '../../storage/sessions/repo';
+import { findOwnBoardTask, isMechanismToolCallable } from '../runtime-roles';
 import type { LLMToolDef } from '../llm-provider';
+import type { RuntimeRole, RuntimeRoles } from '../runtime-roles';
 import type { HumanOptionItem, ToolContext, ToolModule } from './types';
-import { buildCatalog, type ToolCatalogEntry, type ToolMeta } from './catalog-entry';
+import { buildCatalog, type MechanismToolName, type ToolCatalogEntry, type ToolMeta } from './catalog-entry';
 import { parseStringArg } from './shared/arg-parse';
 import { hasPendingUserTodos } from './todo-tools';
 import { SIDEEFFECT_UNLINKED_WARNING } from './shared/mandate-warning';
@@ -432,7 +432,27 @@ function selfNodeIdOrNull(): string | null {
  * C2 Task 4 周期语境（spec §6 问题包）：会话存在未闭合周期时，问题卡自动
  * 带 payloadJson.cycleRef={cycleNo, anchorRowId}（锚点行 rowid——多问聚合
  * 的关联键）+ contextNote 加「周期 #N 收尾」前缀；非周期会话零变化。
+ *
+ * 终态链不绑卡（整分支评审 F-R1）：显式 relatedTaskId 指向**已终态**的任务
+ * （任何来源）时不绑卡——落会话级（taskId / runId 均 null），cycleRef /
+ * contextNote 照旧。理由：派发链交回即完成（2026-11-29 设计 §5.2），链交回后
+ * 队长仍可能对它代问；终态任务不再持有问题卡——绑上去的话 answerHuman 的
+ * 上下文存活性判定为假（任务终态且无活动 run），用户的答复只落「已答复」、
+ * 不注入不投递，队长永远收不到。会话级卡的答复恒 live，照常送达主 agent。
+ * 被问链非终态时绑定行为不变；answerHuman 的 live 判定不动（它锁着「终态
+ * 任务的迟到答复不惊动会话」）。
+ *
+ * 主 agent 代问的绑卡规则（派发链摘出任务看板 P2 Task 6；取代上一段「被问链非终态时
+ * 绑定行为不变」）：主 agent（队长 / 普通聊天，callerIsExecutor=false）只有被问的链
+ * **已停下等决定**（waiting_human / paused，见 STOPPED_FOR_DECISION）时才绑卡。绑在跑
+ * 的链会把它「假装挂起」——requestHuman 对带 taskId 的请求调 enterWaitingHuman，行转
+ * waiting_human 而子 agent 并没停；其后的完成回执被「run 正在等待人工答复」闸吞掉，
+ * 用户答复后 run 翻回 running 却没有子 agent 在跑（僵尸链）。在跑或已终态 → 落会话级
+ * （答复恒 live，照常送达主 agent）。显式 relatedTaskId 与自动绑定（会话最新活动任务）
+ * 走同一条规则。执行者提问（callerIsExecutor=true）绑自己的任务并使之转等待——不变。
  */
+const STOPPED_FOR_DECISION: ReadonlySet<TaskRow['status']> = new Set(['waiting_human', 'paused']);
+
 export function requestHumanFromAgent(input: {
   sessionId: string;
   kind: 'question' | 'manual_action';
@@ -444,6 +464,12 @@ export function requestHumanFromAgent(input: {
   deadlineMinutes?: number;
   relatedTaskId?: string;
   contextNote?: string;
+  /**
+   * 调用者的 agent 实例 id（`ctx.agentInstanceId`）。用来算「调用者自己的看板任务」（执行者判据
+   * 与可见面同源：`findOwnBoardTask`）——绑卡按**被问的任务**判，不按调用者带什么角色判：
+   * 只有被问的是自己的看板任务、或已停下等决定的任务，才绑卡（见函数头注释）。
+   */
+  callerInstanceId?: string;
 }): HumanRequestRow {
   const activeTask = listTasksRepo({ executionSessionId: input.sessionId })
     .filter((t) => !isTerminal(t.status))
@@ -457,33 +483,26 @@ export function requestHumanFromAgent(input: {
   if (input.relatedTaskId !== undefined && related === null) {
     throw new Error(`参数 "relatedTaskId" 指向的任务 ${input.relatedTaskId} 不存在`);
   }
-  // 已提交待验收的链在落卡之前拒绝代问（AL-R34，终审修复波）：验收权在主
-  // agent（accept_task / reject_task），状态机不允许「已提交」进入「等用户」
-  // ——旧实现先落问题卡、再进等待态报错且不回滚，每次重试多一张孤儿卡。
-  // 只挡已提交的链，不扩大到在途链：「在途链代问 → 进等待人工 → 周期可收口」
-  // 是有锁的既有语义（cycle-closing-roundtrip / cycle-summary / B20）。
-  if (related !== null && related.origin === 'dispatch' && related.status === 'submitted') {
-    throw new Error(
-      `任务 ${related.id} 已提交待验收——验收权在你：通过用 accept_task，打回用 reject_task；确实需要用户先决定，向用户说明后结束，系统会把这些事项转给用户`,
-    );
-  }
-  // 自动绑定解析到 submitted 的 dispatch 链时视同无活动任务——落会话级请求
-  //（taskId null），不把已提交的链绑进人工请求（同 AL-R34：该链等验收，不等人）
-  const autoTask =
-    activeTask !== null && activeTask.origin === 'dispatch' && activeTask.status === 'submitted'
-      ? null
-      : activeTask;
-  const boundTaskId = input.relatedTaskId ?? autoTask?.id ?? null;
-  const activeRun = autoTask ? getActiveRun(autoTask.id) : null;
-  // runId 绑定按 AL-R36 口径（见函数头注释）：被问链 = 该会话最新活动任务时
-  // 绑其活动运行（仍要求 run 属本会话）；被问链是其它链时不绑（显式 null）。
-  // 自动绑定路径维持原判定
-  const boundRunId =
-    input.relatedTaskId !== undefined && input.relatedTaskId !== autoTask?.id
-      ? null
-      : activeRun?.executionSessionId === input.sessionId
-        ? activeRun.id
-        : null;
+  // 调用者自己的看板任务（执行者判据与可见面同源）。整分支评审 I-1：旧版按「调用者带执行者
+  // 角色」判绑卡——而团队目标看板任务里的队长必然同时是执行者（未指派 + 队长接待），规则在
+  // 这种设计内形态下失效；执行者的自动绑定还会落到会话里更新的在跑链上。
+  const ownBoardTask = findOwnBoardTask(input.sessionId, input.callerInstanceId);
+  // 被问的任务：显式 relatedTaskId 优先；否则调用者自己的看板任务；否则会话最新活动任务
+  const askedTask = related ?? ownBoardTask ?? activeTask;
+  // 绑卡规则（见函数头注释）：被问的任务非终态，且是「自己的看板任务」或「已停下等决定的
+  // 任务」才绑；终态（F-R1）、别人的在跑任务、在跑的派发链一律落会话级——不绑任务、不绑 run，
+  // 也不回落到别的任务的自动绑定（被问的不是它）
+  const relatedTerminal = related !== null && isTerminal(related.status);
+  const bindable =
+    askedTask !== null &&
+    !relatedTerminal &&
+    !isTerminal(askedTask.status) &&
+    (askedTask.id === ownBoardTask?.id || STOPPED_FOR_DECISION.has(askedTask.status));
+  const boundTaskId = bindable ? askedTask.id : null;
+  // runId 绑定按 AL-R36 口径（见函数头注释）：被问任务的活动运行属本会话时绑它
+  // （链的运行收尾时问题卡一并了结）；不属本会话（如别的执行会话里的链）不绑
+  const activeRun = boundTaskId !== null ? getActiveRun(boundTaskId) : null;
+  const boundRunId = activeRun?.executionSessionId === input.sessionId ? activeRun.id : null;
   // contextNote 与 manualAction.steps 并列并入 payloadJson（renderer 各自按键解析）
   const payload: Record<string, unknown> = {};
   if (input.steps) payload['manualAction'] = { steps: input.steps };
@@ -663,33 +682,49 @@ function parseStringArgOptional(value: unknown, name: string): string | undefine
   return value;
 }
 
+
 /**
- * 验收工具机械闸（P2 Task 5④，评审 Important）：accept_task / reject_task 的
- * execute 首行前置——服务层状态校验之前的权限判定，防执行 agent 自验收与
- * agent 代答用户任务：
- *   ① ctx.taskId（runtime-entry 组装的「本 agent 正在执行的任务」）与目标同
- *      任务 → 执行 agent 不得验收自己的交付
- *   ② 目标 origin='user' → 验收权在用户的验收卡（两段式第二段归发起方——
- *      用户任务发起方是用户本人）
- *   ③ 目标 origin='dispatch' → 验收权归派发队长（发起方）：派发时
- *      creatorUserId 落 'agent:'+pmAssignmentId（ledgerInsertDispatch），
- *      非创建者成员（ctx.agentInstanceId 不匹配）一律拒绝（终审 I-1——
- *      ctx.agentInstanceId 由 runtime-entry 恒注入，缺省即不匹配，fail-closed）
+ * 协作机制工具的服务端角色闸（设计 2026-11-29 派发链摘出任务看板 §5.3）。
+ * 机制工具恒进启动白名单（注入即授权），可见面由 runtime 逐轮按角色决定（模型看不到
+ * 不等于调不到——幻觉调用仍会到达这里）；本闸是第二层：执行体按 ToolContext.mechanismRoles
+ * 校验调用者当时的角色，越权一律抛人话、零副作用。必须排在各分支首行——任何读库 /
+ * 落账之前。
+ *
+ * 放行判定不在这里手写角色表——与可见面同源：runtime-roles 的 isMechanismToolCallable
+ * （由 MECHANISM_TOOLS_BY_ROLE 反转得出，外加「request_human 对子 agent 一律不放行」）。
+ * 可见即可调、不可见即拒；本函数只负责每种工具的拒绝文案。
  */
-function assertAcceptanceAuthority(ctx: ToolContext, taskId: string): void {
-  if (ctx.taskId !== undefined && ctx.taskId === taskId) {
-    throw new Error(
-      `执行 agent 不得验收自己正在执行的任务（#${taskId}）——验收权归队长/任务发起方，请等待队长裁决`,
-    );
-  }
-  const task = getTask(taskId);
-  if (task?.origin === 'user') {
-    throw new Error(`任务 #${taskId} 由用户发起——验收权在用户的验收卡，agent 不得代答`);
-  }
-  if (task?.origin === 'dispatch' && task.creatorUserId !== `agent:${ctx.agentInstanceId ?? ''}`) {
-    throw new Error(
-      `任务 #${taskId} 由派发队长（发起方）创建——验收权归队长本人，非创建者成员不得代验收`,
-    );
+function assertMechanismToolAllowed(ctx: ToolContext, name: MechanismToolName): void {
+  const roles: RuntimeRoles = ctx.mechanismRoles ?? new Set<RuntimeRole>();
+  if (isMechanismToolCallable(name, roles)) return;
+  switch (name) {
+    case 'submit_task':
+    case 'complete_task':
+      throw new Error(
+        'submit_task 仅在执行看板任务时可用——当前回合不需要提交：做完即结束回合，你的最后一条回复就是交回的结果',
+      );
+    case 'request_adjudication':
+      if (roles.has('sub_agent')) {
+        // 子 agent 回合却没有回调 = 裁决通道已关闭（配额续跑轮，resumeTask 带 adjudicationClosed）。
+        // 工具此时不可见，这里是幻觉调用的兜底说明
+        throw new Error(
+          '裁决通道已关闭：本链已向队长回报过失败（配额续跑轮不受理裁决）——请直接完成任务，或用 fail_task 说明无法完成的原因',
+        );
+      }
+      throw new Error(
+        'request_adjudication 仅在 dispatch 子任务中可用（当前无队长裁决通道）。需要直接询问用户请改用 request_human',
+      );
+    case 'request_human':
+      if (roles.has('sub_agent')) {
+        // 子 agent 不直连用户（P2-R12）——即便同时带执行者角色
+        throw new Error(
+          'dispatch 子任务不可直连用户提问——请改用 request_adjudication 把问题呈报队长裁决',
+        );
+      }
+      // 普通对话：两个工具都不存在，指引直接在回复里问（评审 Minor M-1——此前沿用子 agent 那句会误导）
+      throw new Error('request_human 仅在执行看板任务、或作为队长代问时可用——当前是普通对话，请直接在回复里向用户提问');
+    case 'fail_task':
+      throw new Error('fail_task 仅在执行任务时可用（看板任务或被派发的子任务）');
   }
 }
 
@@ -801,10 +836,11 @@ const NO_ASSIGNMENT_WARNING =
 
 /**
  * 任务工具模块（v2 B10 + 任务生命周期 v2 Task 14 + P2 裁决协议 Task 1/4）：注册
- * 14 个工具 read_task / read_task_history / read_task_progress /
+ * 12 个工具 read_task / read_task_history / read_task_progress /
  *   list_delegation_targets / create_task / request_human / request_adjudication /
- *   submit_task / complete_task（submit 别名）/ fail_task / accept_task /
- *   reject_task / list_tasks / list_task_groups。
+ *   submit_task / complete_task（submit 别名）/ fail_task / list_tasks /
+ *   list_task_groups / list_workgroups。accept_task / reject_task 已随派发链摘出
+ *   任务看板 P2 删除（验收只属于用户任务，由验收卡与 hub task.accept / reject 承接）。
  *
  * 结果通过 JSON.stringify 回给 LLM（message 数据天然是结构化的，JSON 表达最清晰）。
  */
@@ -819,14 +855,12 @@ const TASK_CATALOG_META: Record<string, ToolMeta> = {
   // brief/spec Tier 表未及的既有工具（getDefs 一一对应契约强制补齐；只读、不入 Tier 1）：
   list_task_groups: { displayName: '任务分组', category: '任务', categoryEmoji: '🗃️', defaultOn: false },
   list_workgroups: { displayName: '工作组清单', category: '任务', categoryEmoji: '🗃️', defaultOn: true },
-  create_task: { displayName: '创建任务', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
-  request_human: { displayName: '人工请求', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
-  request_adjudication: { displayName: '裁决请求', category: '任务', categoryEmoji: '🗃️', defaultOn: false },
-  submit_task: { displayName: '提交验收', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
-  complete_task: { displayName: '完成任务', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
-  fail_task: { displayName: '标记失败', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
-  accept_task: { displayName: '验收通过', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
-  reject_task: { displayName: '验收打回', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
+  create_task: { displayName: '在看板上建任务', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
+  request_human: { displayName: '人工请求', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更', tier: 'mechanism' },
+  request_adjudication: { displayName: '裁决请求', category: '任务', categoryEmoji: '🗃️', defaultOn: false, tier: 'mechanism' },
+  submit_task: { displayName: '提交验收', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更', tier: 'mechanism' },
+  complete_task: { displayName: '完成任务', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更', tier: 'mechanism' },
+  fail_task: { displayName: '标记失败', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更', tier: 'mechanism' },
 };
 
 export class TaskTools implements ToolModule {
@@ -953,7 +987,7 @@ export class TaskTools implements ToolModule {
       {
         name: 'request_human',
         description:
-          '当你无法继续、需要人提供信息/决策/系统外操作时调用。调用后立即结束本回合，不要继续等待或轮询；人答复后你会收到【人工答复】消息并继续。kind: question=提问(可带选项)，manual_action=请人做系统外的事(steps)。无需传任务 ID——请求自动绑定当前会话的活动任务（无活动任务时会话级请求，仅该会话显示徽标）。dispatch 子任务（由队长派发）中不可用——请改用 request_adjudication 把问题呈报队长裁决。',
+          '当你无法继续、需要人提供信息/决策/系统外操作时调用。调用后立即结束本回合，不要继续等待或轮询；人答复后你会收到【人工答复】消息并继续。kind: question=提问(可带选项)，manual_action=请人做系统外的事(steps)。无需传任务 ID——执行看板任务时请求绑定到自己正在执行的任务；队长代问时只有被问的链已停下等决定才绑到它上面，否则落会话级（仅该会话显示徽标）。dispatch 子任务（由队长派发）中不可用——请改用 request_adjudication 把问题呈报队长裁决。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1000,7 +1034,7 @@ export class TaskTools implements ToolModule {
             relatedTaskId: {
               type: 'string',
               description:
-                '（队长代问时携带）关联的 dispatch 链任务 ID——用户卡片会显示该任务入口；普通提问勿传（自动绑定当前会话的活动任务）',
+                '（队长代问时携带）关联的 dispatch 链任务 ID——仅当该链已停下等决定（等裁决 / 已暂停）时卡片才挂到它上面；链还在跑或已交回则落会话级。普通提问勿传（执行者提问自动绑定自己正在执行的任务）',
             },
             contextNote: {
               type: 'string',
@@ -1112,40 +1146,12 @@ export class TaskTools implements ToolModule {
       {
         name: 'fail_task',
         description:
-          '把任务标记为失败并写入错误原因（当前 run 一并落 failed）。仅用于技术性失败。需要人帮助改用 request_human；放弃任务请告知用户取消。',
+          '把任务标记为失败并写入错误原因（当前 run 一并落 failed）。仅用于技术性失败。执行看板任务时需要人帮助改用 request_human；作为子 agent 拿不定主意用 request_adjudication 呈报主 agent。',
         inputSchema: {
           type: 'object',
           properties: {
             taskId: { type: 'string', description: '任务 ID' },
             reason: { type: 'string', description: '失败原因（中英文皆可）' },
-          },
-          required: ['taskId', 'reason'],
-        },
-      },
-      {
-        name: 'accept_task',
-        description:
-          '验收通过（队长/任务发起方专用）：对已提交待验收（submitted）的任务执行验收，run 与任务落终态 completed。回执提示该链已提交待验收时由队长调用，凭回执里的任务 ID 即可调用——执行 agent 自己没有完成权限（submit_task 只提交不完成），也不得验收自己正在执行的任务；origin=user 的用户任务验收权在用户的验收卡；dispatch 链任务只有创建该链的队长（发起方）本人可验收——三者都会被机械拒绝。任务未提交或已在终态会被人话拒绝。',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            taskId: { type: 'string', description: '任务 ID（回执里的任务链 ID）' },
-          },
-          required: ['taskId'],
-        },
-      },
-      {
-        name: 'reject_task',
-        description:
-          '验收打回（队长/任务发起方专用）：对已提交待验收（submitted）的任务带理由打回——run 落 rejected，任务回 assigned 等待返工（dispatch 链任务可用 dispatch_followup 携打回理由续派）。理由必填且会转达给执行方。与 accept_task 同为验收裁决动作，执行 agent 不可用（不得打回自己正在执行的任务）；origin=user 的用户任务验收权在用户的验收卡，agent 不得代答；dispatch 链任务只有创建该链的队长（发起方）本人可打回——三者都会被机械拒绝。',
-        inputSchema: {
-          type: 'object',
-          properties: {
-            taskId: { type: 'string', description: '任务 ID（回执里的任务链 ID）' },
-            reason: {
-              type: 'string',
-              description: '打回理由（必填——写清哪里不合格、期望的修正方向）',
-            },
           },
           required: ['taskId', 'reason'],
         },
@@ -1220,8 +1226,6 @@ export class TaskTools implements ToolModule {
       name === 'submit_task' ||
       name === 'complete_task' ||
       name === 'fail_task' ||
-      name === 'accept_task' ||
-      name === 'reject_task' ||
       name === 'list_tasks' ||
       name === 'list_task_groups' ||
       name === 'list_workgroups'
@@ -1315,15 +1319,8 @@ export class TaskTools implements ToolModule {
         return JSON.stringify(result);
       }
       case 'request_human': {
-        // P2 裁决协议 gating（spec §5.1）：dispatch 子任务不可直连用户提问——
-        // 问题须呈报队长裁决（request_adjudication）。判定依据 origin 而非
-        // 「是否子 agent」：看板指派任务（origin=user）的执行 agent 仍可直接
-        // 问发起用户；@ 成员直答（无任务上下文，taskId undefined）不受影响。
-        if (ctx.taskId !== undefined && getTask(ctx.taskId)?.origin === 'dispatch') {
-          throw new Error(
-            'dispatch 子任务不可直连用户提问——请改用 request_adjudication 把问题呈报队长裁决',
-          );
-        }
+        // 服务端角色闸（队长或执行者可调；子 agent 一律拒绝——问题须呈报队长裁决）
+        assertMechanismToolAllowed(ctx, 'request_human');
         const kind = args.kind;
         if (kind !== 'question' && kind !== 'manual_action') {
           throw new Error('参数 "kind" 须为 "question"（提问）或 "manual_action"（请人操作系统外的事）');
@@ -1340,7 +1337,9 @@ export class TaskTools implements ToolModule {
         const deadlineMinutes =
           typeof args.deadlineMinutes === 'number' ? args.deadlineMinutes : undefined;
         // P2 队长代问（spec §5.3）：relatedTaskId 绑链 + contextNote 队长加注——
-        // 均为可选透传字段（普通提问缺席，走会话活动任务自动绑定）
+        // 均为可选透传字段（普通提问缺席，走会话活动任务自动绑定）。
+        // 绑卡按被问的任务判：自己的看板任务 / 已停下等决定的任务才绑（子 agent 角色到不了
+        // 这里——服务端角色闸已拒绝）
         const relatedTaskId = parseStringArgOptional(args.relatedTaskId, 'relatedTaskId');
         const contextNote = parseStringArgOptional(args.contextNote, 'contextNote');
         const row = requestHumanFromAgent({
@@ -1353,12 +1352,14 @@ export class TaskTools implements ToolModule {
           ...(deadlineMinutes !== undefined ? { deadlineMinutes } : {}),
           ...(relatedTaskId !== undefined ? { relatedTaskId } : {}),
           ...(contextNote !== undefined ? { contextNote } : {}),
+          callerInstanceId: ctx.agentInstanceId,
         });
         // {requestId, status:'waiting'} 即可——回合自然收尾，人答复后经
         // 【人工答复】系统消息唤醒继续（工具描述已向 LLM 声明该纪律）
         return JSON.stringify({ requestId: row.id, status: 'waiting' });
       }
       case 'request_adjudication': {
+        assertMechanismToolAllowed(ctx, 'request_adjudication');
         const title = parseStringArg(args.title, 'title');
         // ≤40 字约束（spec §5.2）：title 用作【需裁决】行/泳道里程碑标题
         //（裁决经注入送达队长，不产生唤醒消息），超长拒绝
@@ -1370,6 +1371,13 @@ export class TaskTools implements ToolModule {
         // 非 dispatch 场景误用（runTaskChatLoop 未注入回调——origin=user 任务 /
         // 快速会话 / @ 直答）：人话报错引导 request_human
         if (!ctx.signalAdjudication) {
+          if (ctx.mechanismRoles?.has('sub_agent') === true) {
+            // 子 agent 回合却没有回调 = 裁决通道已关闭（配额续跑轮，resumeTask 带
+            // adjudicationClosed）。工具此时不可见，这里是幻觉调用的兜底说明
+            throw new Error(
+              '裁决通道已关闭：本链已向队长回报过失败（配额续跑轮不受理裁决）——请直接完成任务，或用 fail_task 说明无法完成的原因',
+            );
+          }
           throw new Error(
             'request_adjudication 仅在 dispatch 子任务中可用（当前无队长裁决通道）。需要直接询问用户请改用 request_human',
           );
@@ -1381,6 +1389,7 @@ export class TaskTools implements ToolModule {
         });
       }
       case 'submit_task': {
+        assertMechanismToolAllowed(ctx, 'submit_task');
         const taskId = parseStringArg(args.taskId, 'taskId');
         const result = await submitTask(taskId, {
           summary: parseStringArg(args.summary, 'summary'),
@@ -1390,6 +1399,7 @@ export class TaskTools implements ToolModule {
         return JSON.stringify(result);
       }
       case 'complete_task': {
+        assertMechanismToolAllowed(ctx, 'complete_task');
         // v2 别名：等价 submit_task（summary 缺省 ''）；schema 保留旧形状兼容存量提示词
         const taskId = parseStringArg(args.taskId, 'taskId');
         const summary = parseStringArgOptional(args.summary, 'summary');
@@ -1401,31 +1411,24 @@ export class TaskTools implements ToolModule {
         return JSON.stringify(result);
       }
       case 'fail_task': {
+        assertMechanismToolAllowed(ctx, 'fail_task');
         const taskId = parseStringArg(args.taskId, 'taskId');
         const reason = parseStringArg(args.reason, 'reason');
         await failTask(taskId, reason);
+        // 失败回执信号（设计稿 D12）：仅 dispatch 回合由 runTaskChatLoop 注入——
+        // 置位后回合收尾把 task_reply 判为 failed（此前该路径错报 completed）。
+        // 只在「被 fail 的任务就是本回合的任务」时置位（设计附录 D 的 T3-R2）：
+        // taskId 是模型给的实参，子 agent 对另一条活动任务调 fail_task 时，本链的
+        // 回执不得被误报为失败。派发回合的 ctx.taskId 恒为本链任务 id（routeDispatch
+        // 构造 TaskConfig 时 taskId 与 dispatchContext.task_id 是同一变量）。
+        // 缺省（非 dispatch 场景 / ctx 未带 taskId / 测试直调）不置位，不影响上方落账
+        if (taskId === ctx.taskId) ctx.signalTaskFailure?.();
         return JSON.stringify({
           ok: true,
           taskId,
           status: 'failed',
           errorMessage: reason,
         });
-      }
-      case 'accept_task': {
-        // P2 验收归属（spec §5.4）：验收裁决动作走 lifecycle 既有验收服务
-        // （与 human.ipc acceptance answer 路径同一函数）——写路径收敛单点
-        const taskId = parseStringArg(args.taskId, 'taskId');
-        assertAcceptanceAuthority(ctx, taskId); // 机械闸先行：自验收 / 用户任务代答 / 非创建者代验收
-        await acceptTask(taskId);
-        return JSON.stringify({ ok: true, taskId, status: 'completed' });
-      }
-      case 'reject_task': {
-        const taskId = parseStringArg(args.taskId, 'taskId');
-        const reason = parseStringArg(args.reason, 'reason');
-        assertAcceptanceAuthority(ctx, taskId); // 机械闸先行：自验收 / 用户任务代答 / 非创建者代验收
-        // 打回走既有 rework 模型：run rejected + 任务回 assigned 排队返工
-        await rejectTask(taskId, reason);
-        return JSON.stringify({ ok: true, taskId, status: 'assigned', rejectReason: reason });
       }
       case 'list_tasks': {
         const opts: ListTasksOptions = {

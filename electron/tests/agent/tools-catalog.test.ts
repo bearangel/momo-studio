@@ -10,6 +10,8 @@ import {
   SAFE_MINIMUM_TOOLS,
   TOOL_CATEGORIES,
   buildToolCatalog,
+  MECHANISM_TOOL_NAMES,
+  selectableToolCatalog,
 } from '../../src/main/agent/tools/catalog';
 import { unconditionalModules } from '../../src/main/agent/tools/index';
 
@@ -23,6 +25,12 @@ describe('tools/catalog 派生常量', () => {
       expect(ALL_BUILTIN_TOOLS).toContain(name);
     }
     expect(new Set(ALL_BUILTIN_TOOLS).size).toBe(ALL_BUILTIN_TOOLS.length);
+  });
+
+  it('ALL_BUILTIN_TOOLS 不含 accept_task / reject_task（验收只属于用户任务，由验收卡承接——派发链摘出任务看板 P2）', () => {
+    expect(ALL_BUILTIN_TOOLS).not.toContain('accept_task');
+    expect(ALL_BUILTIN_TOOLS).not.toContain('reject_task');
+    expect(ALL_BUILTIN_TOOLS).toHaveLength(63);
   });
 
   it('SAFE_MINIMUM_TOOLS = Tier 1 共 18 个（只读 14 + 文件写 4，不含 rm/bash）', () => {
@@ -49,5 +57,34 @@ describe('tools/catalog 派生常量', () => {
       expect(e.category.length).toBeGreaterThan(0);
       expect(typeof e.defaultOn).toBe('boolean');
     }
+  });
+
+  // ── 目录分层（派发链摘出任务看板 P2 §5.3）：协作机制工具不进编辑器勾选列表 ──
+  it('五个机制工具标 mechanism，其余全部 capability；MECHANISM_TOOL_NAMES 恰为这五个', () => {
+    const catalog = buildToolCatalog();
+    const mechanism = catalog.filter((e) => e.tier === 'mechanism').map((e) => e.name).sort();
+    expect(mechanism).toEqual([
+      'complete_task',
+      'fail_task',
+      'request_adjudication',
+      'request_human',
+      'submit_task',
+    ]);
+    // 名单（叶子模块声明）与目录层字段双向锁死
+    expect([...MECHANISM_TOOL_NAMES].sort()).toEqual(mechanism);
+    expect(catalog.every((e) => e.tier === 'capability' || e.tier === 'mechanism')).toBe(true);
+  });
+
+  it('selectableToolCatalog() 不含机制工具；ALL_BUILTIN_TOOLS 仍含它们（注册表全集不变）', () => {
+    const selectable = selectableToolCatalog().map((e) => e.name);
+    expect(selectable).toHaveLength(ALL_BUILTIN_TOOLS.length - MECHANISM_TOOL_NAMES.size);
+    for (const name of MECHANISM_TOOL_NAMES) {
+      expect(selectable).not.toContain(name);
+      expect(ALL_BUILTIN_TOOLS).toContain(name);
+    }
+  });
+
+  it('create_task 的显示名为「在看板上建任务」（勾选列表里与「可派发成员」合并为一项）', () => {
+    expect(buildToolCatalog().find((e) => e.name === 'create_task')?.displayName).toBe('在看板上建任务');
   });
 });

@@ -302,8 +302,9 @@ export interface TaskRow {
   delegationId: string | null;
   /**
    * 任务来源（D4 账本包，迁移 071）：'user'=用户/系统创建；'dispatch'=编排子任务
-   * 簿记行（dispatchRegistry 单向投影）。渲染层三处消费：看板「编排」徽标、
-   * 右键菜单只读（入口隐藏防挫败，主进程 IPC 守卫是执法层）、并发计数排除。
+   * 簿记行（dispatchRegistry 单向投影）。派发链摘出任务看板 P3 后看板不再显示派发链：
+   * 看板组件经 task.store 的 selectBoardTasks 只读非派发行，不经 store 的查询带来源过滤；
+   * 写守卫在主进程（ipc.handlers assertNotDispatchRow）。
    */
   origin: TaskOrigin;
   /**
@@ -724,12 +725,6 @@ export interface SessionAttention {
   executorSubmitted: boolean;
   /** 有失败任务 */
   failed: boolean;
-  /**
-   * 有 origin='dispatch' 的已提交任务（本机为验收方）——周期模型 C3 徽标修正
-   * （spec 2026-11-22 §9）：dispatch 链 submitted 是队长职责的周期内态，徽标
-   * 走中性「验收中」，不占用户待办语义。
-   */
-  dispatchSubmitted: boolean;
   /** 会话存在未闭合周期（open cycle_anchor 行）——徽标「运行中」优先信号 */
   cycleOpen: boolean;
 }
@@ -822,6 +817,12 @@ export interface ToolCatalogEntry {
   defaultOn: boolean;
   riskNote?: string;
   conditional?: string;
+  /**
+   * 工具层（派发链摘出任务看板 P2）：capability = 可勾选的能力工具；mechanism = 协作机制
+   * 工具（平台按运行时角色注入，不提供勾选）。tools:getCatalog 只下发 capability 条目，
+   * 故这里恒为 'capability' 或缺席（electron 侧 catalog-entry.ts 的镜像契约）。
+   */
+  tier?: 'capability' | 'mechanism';
 }
 
 

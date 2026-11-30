@@ -181,26 +181,27 @@ describe('rebuildSessionContext（spec 2026-09-14 §4.5 回归矩阵）', () => 
     setStreamEventTs('s-handoff', T0 + 220); // 族末事件时刻
     // 收尾交接行（writeHandoffRows 的落库形态）：sender='system'、无流 id、
     // context_json 带 handoff 标记——落库时刻**与族末事件同一毫秒**（收尾调用
-    // 链同步写库的真实边界）。无豁免时窗内判定会把它误当 steer 行跳过
+    // 链同步写库的真实边界）。无豁免时窗内判定会把它误当 steer 行跳过。
+    // 形态取现役的 waiting_leader 交接行（「【待验收】」行已随交回即完成退役）
     const ho = insertMessage({
       sessionId: SESSION_ID,
       sender: 'system',
       eventType: 'm.room.message',
-      body: '【待验收】子 agent 已提交交付，主 agent 结束时未验收。你可以让主 agent 验收（accept_task），或在运行面板查看。',
+      body: '【需裁决】子 agent 在等一个裁决，主 agent 结束时未处理，该链已随周期结束中止。你可以告诉主 agent 如何决定，或重新派发。',
       taskId: 'T-ho',
-      contextJson: buildHandoffMeta({ kind: 'handoff', taskId: 'T-ho', state: 'submitted' }),
+      contextJson: buildHandoffMeta({ kind: 'handoff', taskId: 'T-ho', state: 'waiting_leader' }),
     });
     getDb().prepare('UPDATE messages SET created_at = ? WHERE id = ?').run(T0 + 220, ho.id);
 
     const ctx = rebuildSessionContext(SESSION_ID);
     const bodies = ctx.messages.map((m) => m.content);
     const handoffRows = bodies.filter(
-      (b) => typeof b === 'string' && b.includes('【待验收】子 agent 已提交交付'),
+      (b) => typeof b === 'string' && b.includes('【需裁决】子 agent 在等一个裁决'),
     );
     expect(handoffRows).toHaveLength(1); // 恰一次（变异：去掉豁免 → 0，红）
     // 它是用户轮形态（主 agent 后续回合的上下文来源）
     const handoffMsg = ctx.messages.find(
-      (m) => m.role === 'user' && typeof m.content === 'string' && m.content.includes('【待验收】'),
+      (m) => m.role === 'user' && typeof m.content === 'string' && m.content.includes('【需裁决】子 agent 在等一个裁决'),
     );
     expect(handoffMsg).toBeDefined();
   });
@@ -721,16 +722,17 @@ describe('applyRecentImageReplay（近 2 轮图片重发窗口）', () => {
     getDb().prepare('UPDATE messages SET created_at = ? WHERE id = ?').run(ts, row.id);
   }
 
-  /** 交接行形状夹具（照抄 writeHandoffRows 落库形态：system + 无流 id + handoff 标记） */
-  function handoffRow(taskId: string, state: 'submitted' | 'waiting_leader' | 'waiting_user', ts: number): void {
+  /** 交接行形状夹具（照抄 writeHandoffRows 落库形态：system + 无流 id + handoff
+   *  标记；写侧只产 waiting_leader / waiting_user 两态——「待验收」行已退役） */
+  function handoffRow(taskId: string, state: 'waiting_leader' | 'waiting_user', ts: number): void {
     const row = insertMessage({
       sessionId: SESSION_ID,
       sender: 'system',
       eventType: 'm.room.message',
       body:
-        state === 'submitted'
-          ? `【待验收】子 agent 已提交交付，主 agent 结束时未验收。你可以让主 agent 验收（accept_task），或在运行面板查看。`
-          : `【需裁决】子 agent 在等一个裁决，主 agent 结束时未处理，该链已随周期结束中止。你可以告诉主 agent 如何决定，或重新派发。`,
+        state === 'waiting_leader'
+          ? `【需裁决】子 agent 在等一个裁决，主 agent 结束时未处理，该链已随周期结束中止。你可以告诉主 agent 如何决定，或重新派发。`
+          : `【需裁决】子 agent 在等用户答复，主 agent 结束时没有登记问题包，该链已随周期结束中止。你可以告诉主 agent 如何处理，或重新派发。`,
       taskId,
       contextJson: buildHandoffMeta({ kind: 'handoff', taskId, state }),
     });
@@ -747,8 +749,9 @@ describe('applyRecentImageReplay（近 2 轮图片重发窗口）', () => {
     bumpStreamEventTs('s-ho', T0 + 160);
     endStream('s-ho', 'stop');
     setStreamEventTs('s-ho', T0 + 170);
-    // 周期闭合：交接行落库（用户轮形态但不带 MessageContext）
-    handoffRow('T-ho-1', 'submitted', T0 + 200);
+    // 周期闭合：交接行落库（用户轮形态但不带 MessageContext；现役 waiting_leader
+    // 形态——「待验收」行已退役）
+    handoffRow('T-ho-1', 'waiting_leader', T0 + 200);
     // 闭合后用户发一条不带图的新消息——若无排除，交接行会挤占窗口位，
     // 「第一轮带图」被挤出「近 2 轮」不再重发
     ownerRow('闭合后追问', T0 + 300);
@@ -766,7 +769,7 @@ describe('applyRecentImageReplay（近 2 轮图片重发窗口）', () => {
     expect(ctx.messages[0]!.images![0]).toMatchObject({ path: 'u1.png' });
     // 交接行在上下文里（作为用户轮），但不带图
     const handoffMsg = ctx.messages.find(
-      (m) => typeof m.content === 'string' && m.content.includes('【待验收】子 agent 已提交交付'),
+      (m) => typeof m.content === 'string' && m.content.includes('【需裁决】子 agent 在等一个裁决'),
     );
     expect(handoffMsg).toBeDefined();
     expect(handoffMsg!.images).toBeUndefined();

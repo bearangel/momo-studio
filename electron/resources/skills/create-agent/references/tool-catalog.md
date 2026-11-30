@@ -58,8 +58,7 @@ bash 工具执行，受 bash 既有防线约束（OS 沙箱 / 环境变量白名
 - read_task：读任务详情与执行历史摘要
 - read_task_history：读任务执行室 IM 消息历史
 - read_task_progress：读任务执行进度流（message_events 全量）
-- complete_task：完成任务
-- fail_task：标记任务失败
+- （协作机制工具 `submit_task` / `complete_task` / `fail_task` / `request_human` / `request_adjudication` 不在可授予清单里——由平台按运行时角色自动提供，无需配置）
 - list_tasks：列出任务
 - list_task_groups：列看板泳道分组（与工作组不同域）
 - list_workgroups：列 hub 工作组（跨节点协作域）

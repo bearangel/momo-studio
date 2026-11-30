@@ -407,6 +407,8 @@ sweeper 每 60s 扫描 `deadline_at`：
 
 ### 6.9 编排簿记行
 
+> **[恢复为现行 2026-11-29]** 本节第一条「`auto_accept` 强制 1：提交即验收通过」自 `docs/specs/2026-11-29-dispatch-chain-off-task-board-design.md` 起恢复为现行，措辞以该设计为准（§5.2、D1）：派发链交回即完成——提交与自动验收在**同一个事务**内走完（任务行 `in_progress → submitted → completed`、run `running → submitted → accepted`，全部是状态机既有合法边），只发最终事件、不建 `human_requests` 行、不发中间态的插件事件；`submitted` 只存在于事务内部，对任何观察者不可见。本节在 11-22 至 11-29 之间曾被 `2026-11-22-dispatch-scheduling-linearization-design.md` §5.4 取代（交付后停在 `submitted` 等队长验收，真实库里积压 27 条），该段已被上述设计撤销、存量由迁移 089 收口。第二、三条里与验收相关的内容同此；「子 agent 提问」的现行口径仍是 11-22 设计 §5（子 agent 不直连用户，经队长裁决或队长代问），本节的「仍允许 `request_human`」以它为准。
+
 `origin='dispatch'` 的任务：
 
 - `auto_accept` 强制 1：提交即验收通过，避免 dispatch 子任务淹没验收面板。

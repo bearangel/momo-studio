@@ -98,7 +98,6 @@ import {
   isChainEscalated,
   __resetCycleGuardForTest,
 } from '../../src/main/agent/cycle-guard';
-import { acceptTask } from '../../src/main/task/lifecycle-runs';
 import { RouterService, type InternalEvent } from '../../src/main/agent/router-service';
 import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
 import {
@@ -580,19 +579,19 @@ describe('⑤ endCycle(user) 停止语义（P2 Task 2）', () => {
       { taskId: 'T-p2-b', outcome: 'interrupted', note: '已中断（用户停止）' },
     ]);
     expect(summary!.conclusion).toBe(
-      '周期 #1 由用户停止——2 条链：0 验收 / 0 驳回 / 0 升级人工 / 2 已中断。',
+      '周期 #1 由用户停止——2 条链：0 已返回 / 0 未完成 / 0 升级人工 / 2 已中断。',
     );
     // cycle-closed 广播照旧（d 步）+ 锚点闭合
     expect(pm.notifyCycleClosed).toHaveBeenCalledWith(sessChatId, 1);
     expect(hasOpenCycle(sessChatId).open).toBe(false);
   });
 
-  it('⑤b 已验收链保留原结论：回执 → submitted，验收后 completed 的链 verdict=accepted（已验收是真实终局，不随停止改写）', async () => {
+  it('⑤b 已完成链保留原结论：交回即完成（completed）的链 verdict=accepted（完成是真实终局，不随停止改写）', async () => {
     const { svc, pm } = await setupStopCycle();
     // 链 A 回执到达时队长回合已收尾（hasActiveForSession=false）——回执走
     // 攒齐暂存而非忙时注入，endCycle 的「零 steer」断言不被回执注入污染
     pm.hasActiveForSession.mockReturnValue(false);
-    // 链 A 回执 submitted → 验收 completed（真实 lifecycle accept 路径）
+    // 链 A 回执 → 落定直达 completed（交回即完成，2026-11-29 设计 §5.2）
     await svc.routeEvent(
       mkEvent(
         TASK_REPLY_EVENT_TYPE,
@@ -604,8 +603,6 @@ describe('⑤ endCycle(user) 停止语义（P2 Task 2）', () => {
       'inst-sub1',
     );
     await vi.advanceTimersByTimeAsync(20);
-    expect(getTask('T-p2-a')?.status).toBe('submitted');
-    await acceptTask('T-p2-a');
     expect(getTask('T-p2-a')?.status).toBe('completed');
 
     const out = svc.endCycle(sessChatId, 'user');

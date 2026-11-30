@@ -233,10 +233,10 @@ describe('ledgerSettleDispatch 配额自动续跑调度（QUOTA_LIMITED ≠ 终�
     ledgerInsertDispatch({ ...CHAIN, sessionId });
     ledgerSettleDispatch(CHAIN.taskId, 'failed', quotaErrorText(null)); // 计数 1，assigned
     ledgerInsertDispatch({ ...CHAIN, sessionId }); // 复位 in_progress + 新 run
-    // P2 §5.4：settle completed = 提交停 submitted（验收归队长）——非配额结局照常清零
+    // 交回即完成（2026-11-29 §5.2）：settle completed 直达 completed——非配额结局照常清零
     ledgerSettleDispatch(CHAIN.taskId, 'completed');
 
-    expect(getTask(CHAIN.taskId)!.status).toBe('submitted');
+    expect(getTask(CHAIN.taskId)!.status).toBe('completed');
     expect(quotaCount(CHAIN.taskId)).toBe(0);
   });
 

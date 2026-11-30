@@ -92,6 +92,14 @@ export interface TaskConfig {
     tool_budget?: number;
     /** PM 的 streamSessionId（renderer 据此把子 agent 流嵌套渲染到 PM 气泡内对应 chip） */
     tool_stream_session_id?: string;
+    /**
+     * 裁决通道已关闭（派发链配额续跑轮专用，resumeTask 写入；Ruling P2-R17）：配额失败
+     * 当轮的 failed 回执已把链在队长侧（dispatch-registry）落定，续跑轮的裁决请求无人
+     * 受理。runtime 据此不向模型展示 request_adjudication、不注入 signalAdjudication；
+     * 幻觉调用得到「通道已关闭」的人话说明。缺省 = 通道开放（普通派发轮 / 追问轮）。
+     * 与 runtime-config.ts 的 TaskConfig.dispatchContext 同型（契约对，两端同改）。
+     */
+    adjudicationClosed?: boolean;
   };
   /**
    * v2.6.0 断点续跑（spec §5.2）：断点回合重建段载荷。由 resumeTask 编排层
@@ -856,14 +864,6 @@ export class AgentRunner {
       if (row.origin === 'dispatch') resetQuotaRetryCount(taskId);
       return;
     }
-    // P2 验收归属（spec 2026-11-22-dispatch-scheduling §5.4）：dispatch 行已
-    // 提交待验收（task_reply 链路或 submit_task 工具侧先行落 submitted）——
-    // 迟到 task-end 是同 run 重复钩子：只清配额计数，不双计 usage、不重试
-    // submitRun（旧「提交即验收直达 completed」下此场景由上方终态分支吸收）
-    if (row.origin === 'dispatch' && row.status === 'submitted') {
-      resetQuotaRetryCount(taskId);
-      return;
-    }
     // K7-2：用户已主动暂停（先转 paused 再 abort 流）——中断信号到达时
     // 不覆盖为 cancelled，paused 语义保留给「恢复」入口
     if (row.status === 'paused') return;
@@ -890,8 +890,8 @@ export class AgentRunner {
     }
     // v2 写路径收敛（§9.3 行1，Task 15）：in_progress → completed 直达边已删——
     //   - 正常收尾（stop）→ submitRun（两段式第一段：任务 submitted；dispatch
-    //     簿记行 auto_accept 提交即验收直达 completed；循环续期随 completeAcceptance
-    //     单点触发）
+    //     链在 submitRun 入口直转落定函数，交回即完成直达 completed——
+    //     2026-11-29 设计 D13；循环续期随 completeAcceptance 单点触发）
     //   - 失败（error）→ failRun；预算耗尽（budget_exhausted）→ failRun 独立结局
     //     （spec 2026-11-22 §4.3：不按成功掩盖，可 followup 减轻重派）；
     //     中断（interrupted）→ cancelActiveRun
@@ -919,7 +919,8 @@ export class AgentRunner {
         cancelActiveRun(taskId, '用户中断');
       } else {
         // submitRun 是 async 契约（无 await 点，同步落库）；rejected promise
-        // 承接人话边界（无活动 run / 任务已暂停 / 已提交待验收等迟到场景）
+        // 承接人话边界（无活动 run / 任务已暂停 / 派发链 run 非 running、
+        // 用户任务已提交待验收等迟到场景）
         void submitRun(taskId, {
           summary: `回合正常结束（finishReason=${active.lastFinish?.finishReason ?? 'stop'}）`,
         }).catch((err: unknown) => {

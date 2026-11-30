@@ -100,4 +100,20 @@ describe('agent/capability-merger', () => {
     const merged = mergeCapabilities(makeDef(), makeAllocation());
     expect(merged).toEqual({ tools: [], mcps: [], skills: [], deniedTools: [] });
   });
+
+  it('def / allocation 含协作机制工具名 → merged.tools 不含它们（机制工具由平台按角色注入，不进能力面）', () => {
+    // 存量定义的工具清单里可能残留机制工具名（研发队长的 complete_task / fail_task、Momo 的全集）
+    const def = makeDef({
+      defaultTools: [
+        { kind: 'builtin', ref: 'read_file' },
+        { kind: 'builtin', ref: 'submit_task' },
+        { kind: 'builtin', ref: 'fail_task' },
+        { kind: 'builtin', ref: 'complete_task' },
+        { kind: 'builtin', ref: 'request_human' },
+        { kind: 'builtin', ref: 'request_adjudication' },
+      ],
+    });
+    const merged = mergeCapabilities(def, makeAllocation({ tools: ['grep', 'request_human'] }));
+    expect(merged.tools).toEqual(['read_file', 'grep']);
+  });
 });

@@ -22,7 +22,7 @@ import { Dialog } from '../ui/Dialog';
 import { Select } from '../ui/Select';
 import { showToast } from '../ui/Toast';
 import { useGroupStore } from '../../stores/group.store';
-import { useTaskStore } from '../../stores/task.store';
+import { selectBoardTasks, useTaskStore } from '../../stores/task.store';
 import type { GroupRow, TaskStatus } from '../../ipc/types';
 
 /** 色板固定 5 语义色（与 lib/board.ts GROUP_COLOR_VARS 键集同源，Task 14 契约） */
@@ -51,7 +51,8 @@ export interface GroupActions {
 }
 
 export function useGroupActions(workspaceId: string): GroupActions {
-  const tasks = useTaskStore((s) => s.tasks);
+  // 看板侧只读非派发任务（派发链摘出任务看板 P3）
+  const tasks = useTaskStore(selectBoardTasks);
   const rename = useGroupStore((s) => s.rename);
   const setColor = useGroupStore((s) => s.setColor);
   const archiveGroup = useGroupStore((s) => s.archive);

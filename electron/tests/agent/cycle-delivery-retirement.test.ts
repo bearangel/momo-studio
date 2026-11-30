@@ -211,8 +211,8 @@ describe('① persistChainReceipt 周期链兜底（Task 3 留痕回归锁）', 
     await new Promise((r) => setTimeout(r, 20));
     expect(systemReceiptRows()).toHaveLength(1);
     expect(pm.executeTask).toHaveBeenCalledTimes(1);
-    // 周期链任务照常两段式第一段（落行面退役不动生命周期状态机）
-    expect(getTask(CYCLE_CHAIN)?.status).toBe('submitted');
+    // 周期链任务交回即完成（落行面退役不动生命周期状态机）
+    expect(getTask(CYCLE_CHAIN)?.status).toBe('completed');
   });
 });
 
@@ -256,15 +256,15 @@ describe('② followup 轮恒落行（裁决闭环的结果回传通道）', () 
 });
 
 describe('③ acceptance 通道整体退役（P4：sink 装配与方法已删）', () => {
-  it('open 周期内 origin=dispatch 提交 → 零【待验收】系统行零唤醒；验收状态经任务行呈现', async () => {
+  it('open 周期内 origin=dispatch 交回 → 零【待验收】系统行零唤醒（通道退役 + 交回即完成）', async () => {
     const CHAIN = 'T-rt-acceptance';
     const { svc, pm } = mkRouter();
 
     await seedDispatch(svc, CHAIN);
     await submitRun(CHAIN, { summary: '周期内交付' });
 
-    // 状态机照常（submitted——验收权归队长，泳道 waiting_leader 呈现）
-    expect(getTask(CHAIN)?.status).toBe('submitted');
+    // 交回即完成（2026-11-29 设计 D13：submitRun 入口直转落定函数）
+    expect(getTask(CHAIN)?.status).toBe('completed');
     // 通道退役：主进程无 sink 装配（生产形状）——恒零系统行零唤醒
     await new Promise((r) => setTimeout(r, 120));
     expect(systemReceiptRows()).toHaveLength(0);

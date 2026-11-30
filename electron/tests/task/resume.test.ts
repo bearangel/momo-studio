@@ -68,6 +68,7 @@ import {
 import { type RebuiltTurn } from '../../src/main/agent/turn-reconstructor';
 import { saveAgentDefinition } from '../../src/main/agent/crud';
 import type { LLMMessage } from '../../src/main/agent/llm-provider';
+import { logger } from '../../src/main/logger';
 
 // === 测试 DB 临时目录 ===
 
@@ -498,6 +499,182 @@ describe('resumeTask（v2.6.0 断点续跑派发）', () => {
     // 消息行翻回 streaming
     const msg = getMessageByStreamSessionId('ss-base-r')!;
     expect(msg.status).toBe('streaming');
+  });
+
+  // === 派发链配额续跑回合带派发上下文（设计 2026-11-29 派发链摘出任务看板 §P2 跟进）===
+  //
+  // 缺口：配额续跑链 executor → sendKickoff → isQuotaResumePending → resumeTask
+  // 组的 cfg 原先不带 dispatchContext——runtime 侧子 agent 角色与可见面（chainTaskId
+  // 织入）、signalAdjudication / signalTaskFailure 注入、派发心跳、回合收尾按真实
+  // 状态发回执，全都以 dispatchContext 为条件；缺了它续跑轮退化成普通回合（工具面
+  // 缺失、终文通用摘要、状态恒 completed），子 agent 真正的结果与失败都丢了。
+  // fromAssignmentId 重建依据：派发行由 dispatch-task-ledger 创建，行上
+  // creatorUserId = `agent:<PM 实例 id>`（语义 = 派发者 PM agent）。
+  // tool_stream_session_id 无持久化——续跑轮省略（已知限制）。
+
+  /** 派发链续跑用例共用的 fake runner（既有用例同款：真实 AgentRunner + fake child 捕获 child.send，只 mock 进程边界） */
+  async function seedFakeRunner(instanceId: string): Promise<ReturnType<typeof vi.fn>> {
+    const child = new EventEmitter() as ChildProcess;
+    const sendSpy = vi.fn();
+    (child as unknown as { send: typeof sendSpy }).send = sendSpy;
+    (child as unknown as { kill: () => void }).kill = vi.fn();
+    (child as unknown as { connected: boolean }).connected = true;
+    (child as unknown as { exitCode: number | null }).exitCode = null;
+    const warmPool = new WarmPool({ spawn: vi.fn().mockResolvedValue(child) });
+    await warmPool.warm(instanceId);
+    const runner = new AgentRunner({
+      agentAssignmentId: instanceId,
+      agentUserId: 'agent-bot-1',
+      workspaceId: 'ws1',
+      config: {} as never,
+      warmPool,
+    });
+    const { agentRunners } = await import('../../src/main/agent/runtime-registry');
+    agentRunners.set(instanceId, runner);
+    return sendSpy;
+  }
+
+  it('派发行配额续跑（有断点流）：cfg 带 dispatchContext（fromAssignmentId 剥 agent: 前缀 + task_id + 裁决通道关闭），无 tool_stream_session_id 键', async () => {
+    // 派发行形态照 dispatch-task-ledger 真实落库：origin=dispatch、
+    // creatorUserId=`agent:<PM 实例>`、assignee=sub 实例、执行会话 = PM 会话
+    insertTask({
+      id: 'T-DSP-1',
+      workspaceId: 'ws1',
+      title: '派发链子任务',
+      description: '派发链子任务描述',
+      origin: 'dispatch',
+      status: 'in_progress',
+      creatorUserId: 'agent:pm-inst',
+      assigneeAgentId: 'inst1',
+      executionSessionId: 'sess-task1',
+    });
+    seedAgentStream({
+      streamSessionId: 'ss-dsp',
+      sessionId: 'sess-task1',
+      senderAgentId: 'agent-bot-1',
+      text: ['做到一半'],
+    });
+    // 前置：派发行确为 dispatch 来源、in_progress、断点流行确为 failed（sweep 收尾形态）
+    expect(getTask('T-DSP-1')!.origin).toBe('dispatch');
+    expect(getTask('T-DSP-1')!.status).toBe('in_progress');
+    expect(getMessageByStreamSessionId('ss-dsp')!.status).toBe('failed');
+
+    const sendSpy = await seedFakeRunner('inst1');
+    const result = await resumeTask('T-DSP-1');
+    expect(result.streamSessionId).toBe('ss-dsp');
+
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    const sent = sendSpy.mock.calls[0]![0] as Record<string, unknown>;
+    expect(sent.type).toBe('task-config');
+    // adjudicationClosed：配额失败当轮的 failed 回执已把链在队长侧（registry）落定，
+    // 续跑轮的裁决请求无人受理——必须关掉通道，否则链会静默挂在 waiting_human
+    expect(sent.dispatchContext).toEqual({
+      fromAssignmentId: 'pm-inst',
+      task_id: 'T-DSP-1',
+      adjudicationClosed: true,
+    });
+    // tool_stream_session_id 无持久化（routing_json 存量行逐字不变的锁）——续跑轮省略
+    expect(sent.dispatchContext).not.toHaveProperty('tool_stream_session_id');
+    // 派发链不进看板语义：不带看板任务开场回合的 hostTaskId 标记
+    expect(sent.hostTaskId).toBeUndefined();
+  });
+
+  it('派发行配额续跑（无断点流分支）：同样带 dispatchContext（含裁决通道关闭）', async () => {
+    insertTask({
+      id: 'T-DSP-2',
+      workspaceId: 'ws1',
+      title: '派发链子任务B',
+      description: '派发链子任务B描述',
+      origin: 'dispatch',
+      status: 'in_progress',
+      creatorUserId: 'agent:pm-inst',
+      assigneeAgentId: 'inst1',
+      executionSessionId: 'sess-task1',
+    });
+    // 前置：派发行 in_progress；会话内没有任何**顶层**流行（断点定位只看
+    // parent_stream_session_id IS NULL 的行）→ resolveBreakpointStreamId 为 null
+    expect(getTask('T-DSP-2')!.origin).toBe('dispatch');
+    expect(getTask('T-DSP-2')!.status).toBe('in_progress');
+    const topLevels = getDb()
+      .prepare(
+        `SELECT COUNT(*) AS n FROM messages WHERE session_id = ? AND parent_stream_session_id IS NULL`,
+      )
+      .get('sess-task1') as { n: number };
+    expect(topLevels.n).toBe(0);
+
+    const sendSpy = await seedFakeRunner('inst1');
+    const result = await resumeTask('T-DSP-2');
+    expect(result.streamSessionId).not.toBe(''); // 无断点流分支新分配流
+
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    const sent = sendSpy.mock.calls[0]![0] as Record<string, unknown>;
+    expect(sent.dispatchContext).toEqual({
+      fromAssignmentId: 'pm-inst',
+      task_id: 'T-DSP-2',
+      adjudicationClosed: true,
+    });
+    // 无断点流分支 = 全新回合，无 resume 载荷
+    expect(sent.resume).toBeUndefined();
+  });
+
+  it('看板任务（origin=user）续跑：cfg 不含 dispatchContext（既有行为不变）', async () => {
+    seedTask({ id: 'T-BOARD', status: 'in_progress', workspaceId: 'ws1', executionSessionId: 'sess-task1', assigneeAgentId: 'inst1' });
+    seedAgentStream({
+      streamSessionId: 'ss-board',
+      sessionId: 'sess-task1',
+      senderAgentId: 'agent-bot-1',
+      text: ['一半'],
+    });
+    // 前置：看板任务行 origin=user（insertTask 缺省）、in_progress、断点流行就位
+    expect(getTask('T-BOARD')!.origin).toBe('user');
+    expect(getTask('T-BOARD')!.status).toBe('in_progress');
+    expect(getMessageByStreamSessionId('ss-board')!.status).toBe('failed');
+
+    const sendSpy = await seedFakeRunner('inst1');
+    await resumeTask('T-BOARD');
+
+    expect(sendSpy).toHaveBeenCalledTimes(1);
+    const sent = sendSpy.mock.calls[0]![0] as Record<string, unknown>;
+    expect(sent.dispatchContext).toBeUndefined();
+    expect(sent.resume).toBeDefined(); // 既有断点续跑载荷不变
+  });
+
+  it('派发行 creatorUserId 缺 agent: 前缀（不应发生）：不带 dispatchContext 且记 warn（错误路径）', async () => {
+    insertTask({
+      id: 'T-DSP-BAD',
+      workspaceId: 'ws1',
+      title: '派发链子任务C',
+      description: '描述',
+      origin: 'dispatch',
+      status: 'in_progress',
+      creatorUserId: 'owner', // 异常形态：账本落库恒为 agent:<id>，此处仿真脏数据
+      assigneeAgentId: 'inst1',
+      executionSessionId: 'sess-task1',
+    });
+    seedAgentStream({
+      streamSessionId: 'ss-dsp-bad',
+      sessionId: 'sess-task1',
+      senderAgentId: 'agent-bot-1',
+      text: ['一半'],
+    });
+    expect(getTask('T-DSP-BAD')!.origin).toBe('dispatch');
+    expect(getTask('T-DSP-BAD')!.status).toBe('in_progress');
+    expect(getTask('T-DSP-BAD')!.creatorUserId).toBe('owner');
+
+    const sendSpy = await seedFakeRunner('inst1');
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      await resumeTask('T-DSP-BAD');
+
+      const sent = sendSpy.mock.calls[0]![0] as Record<string, unknown>;
+      // 保持今日行为：不带派发上下文（退化普通回合），且留痕（按消息子串过滤——
+      // 路径上别的 warn 不算）
+      expect(sent.dispatchContext).toBeUndefined();
+      const missingPrefix = warnSpy.mock.calls.filter((c) => String(c[0]).includes('缺 agent: 前缀'));
+      expect(missingPrefix).toHaveLength(1);
+    } finally {
+      warnSpy.mockRestore();
+    }
   });
 
   it('双恢复守卫（Finding 4）：同流连续两次 resumeTask → 第二次拒绝，child 不收双 task-config', async () => {

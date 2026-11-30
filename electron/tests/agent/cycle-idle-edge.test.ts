@@ -39,7 +39,8 @@ import { insertCycleAnchor, hasOpenCycle } from '../../src/main/agent/cycle-stat
 import { listMessagesBySession, insertMessage } from '../../src/main/storage/messages/repo';
 import { insertEvent } from '../../src/main/storage/messages/events-repo';
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
-import { insertHumanRequest } from '../../src/main/storage/tasks/human-requests-repo';
+import { getTask } from '../../src/main/storage/tasks/repo';
+import { requestHuman } from '../../src/main/task/lifecycle-runs';
 import { rebuildSessionContext } from '../../src/main/agent/turn-reconstructor';
 import { buildHandoffMeta } from '../../src/main/agent/receipt-meta';
 import {
@@ -52,7 +53,6 @@ import {
 } from '../../src/main/agent/dispatch';
 import { RouterService, __resetCycleInjectForTest, __resetIdleEdgeStateForTest, __idleEdgeStateForTest, type InternalEvent } from '../../src/main/agent/router-service';
 import { logger } from '../../src/main/logger';
-import { acceptTask } from '../../src/main/task/lifecycle-runs';
 import { registerLane, clearLaneIfMatch, getLaneOf, __clearLaneForTest } from '../../src/main/agent/session-lane';
 import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
 import { __resetCycleStateForTest } from '../../src/main/agent/dispatch-wait';
@@ -197,9 +197,10 @@ async function receiptRead(taskId: string, round: number): Promise<void> {
 }
 
 /**
- * submitChain：让该链的任务行落 submitted、周期里没有在途链。
+ * submitChain：让该链交回即完成（任务行落 completed）、周期里没有在途链。
  * 回执经真实的忙时注入 + 已读确认路径被队长「读过」（task_reply_ACK 同义）——
- * 不产生叫起，也不留待确认项（提交待验收态进入空闲边沿判定的干净前提）。
+ * 不产生叫起，也不留待确认项（已完成态进入空闲边沿判定的干净前提）。
+ * （2026-11-29 设计 §5.2：settle 直达 completed——旧「落 submitted」形态退役）
  */
 async function submitChain(sessionId: string, taskId: string): Promise<void> {
   await dispatchIn(sessionId, taskId);
@@ -207,11 +208,6 @@ async function submitChain(sessionId: string, taskId: string): Promise<void> {
   await settleIn(sessionId, taskId);
   await receiptRead(taskId, 1);
   leaderRoundEnded(`ssi-${taskId}`, sessionId);
-}
-
-/** 提交一条链进**新周期**（第一周期已闭合后的再派发走真实锚点翻新） */
-async function submitChainInNewCycle(sessionId: string, taskId: string): Promise<void> {
-  await submitChain(sessionId, taskId);
 }
 
 /** 例外回执落定（needs_input → 例外立即叫起一次） */
@@ -361,23 +357,22 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
     expect(hasOpenCycle(sess1).open).toBe(false);
   });
 
-  it('链全部验收后空闲边沿 natural 闭合（§6.6 b 步的实链前提——不提醒、零叫起）', async () => {
+  it('链全部交付完成后空闲边沿 natural 闭合（§6.6 b 步的实链前提——不提醒、零叫起）', async () => {
     // L14（Task 13）：退役前「链全部验收后空闲边沿 natural 闭合」的用例没随
-    // 迁移带过来——上一条用空链集锚点（没有链）。「已提交未验收」的链会先
-    // 提醒再闭合，唯一能让 b 步（无未决 → natural 闭合）在**有链**时命中的
-    // 前提就是链已全部验收：submitChain（两段式第一段）→ 真实 acceptTask
-    // （任务 completed = 判定序已表态）→ 空闲边沿直接闭合，一次提醒都不走。
-    // 判定序把 completed 误判未决的变异下，本条与 guard 文件的 accepted
+    // 迁移带过来——上一条用空链集锚点（没有链）。旧「已提交未验收」的链会先
+    // 提醒再闭合；交回即完成（2026-11-29 设计 §5.2）后唯一能让 b 步（无未决 →
+    // natural 闭合）在**有链**时命中的前提就是链已全部交付完成：settle 直达
+    // completed（= 判定序已表态）→ 空闲边沿直接闭合，一次提醒都不走。
+    // 判定序把 completed 误判未决的变异下，本条与 guard 文件的 completed
     // 直接锁同红。
     await submitChain(sess1, 't-1');
     expect(hasOpenCycle(sess1).open).toBe(true);
-    await acceptTask('t-1');
     expect(getDb().prepare('SELECT status FROM tasks WHERE id = ?').get('t-1')).toMatchObject({
       status: 'completed',
     });
     idle(sess1, { finishReason: 'stop' });
     await flushWake();
-    // 已验收 = 无未决：不走提醒（c 步）、不落交接行，直接 b 步闭合
+    // 已交付完成 = 无未决：不走提醒（c 步）、不落交接行，直接 b 步闭合
     expect(wakeCount()).toBe(0);
     expect(hasOpenCycle(sess1).open).toBe(false);
   });
@@ -390,38 +385,42 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
     expect(wakeCount()).toBe(0);
   });
 
-  it('已提交未验收：第一次收工提醒一次，第二次闭合并落交接行', async () => {
-    await submitChain(sess1, 't-1');
-    idle(sess1, { finishReason: 'stop' });
+  it('裁决等待链（needs_input）：第一次收工提醒一次，第二次闭合并落交接行', async () => {
+    // 交回即完成后「已提交待验收」形态退役——提醒/交接行机器的未决载体改为
+    // 幸存的裁决等待形态（needs_input → waiting_leader，§5.3 裁决路由）
+    await settleNeedsInput(sess1, 't-1'); // 例外回执立即叫起一次（D10）
     await flushWake();
-    expect(wakeCount()).toBe(1);
+    idle(sess1, { finishReason: 'stop' }); // 提醒
+    await flushWake();
+    expect(wakeCount()).toBe(2); // 例外叫起 1 + 收工提醒 1
     expect(lastWake().body).toContain('【以下事项还在等你处理】');
-    expect(lastWake().body).toContain('- t-1：待验收');
+    expect(lastWake().body).toContain('- t-1：待你裁决');
     expect(lastWake().body).toContain(
       '请处理后再结束；确实需要用户先决定的，说明后结束，系统会把这些事项转给用户。',
     );
     expect(hasOpenCycle(sess1).open).toBe(true);
     idle(sess1, { finishReason: 'stop' });
     await flushWake();
-    expect(wakeCount()).toBe(1);
+    expect(wakeCount()).toBe(2); // 第二次不重复提醒，改走闭合并落交接行
     expect(hasOpenCycle(sess1).open).toBe(false);
     expect(latestSystemRowsFor(sess1, 't-1').map((r) => r.body)).toContainEqual(
-      expect.stringContaining('【待验收】子 agent 已提交交付，主 agent 结束时未验收。'),
+      expect.stringContaining('【需裁决】子 agent 在等一个裁决，主 agent 结束时未处理，该链已随周期结束中止。'),
     );
     // N-2 写侧标记锁：经真实闭合落库的交接行带 handoff 结构化标记（逐键等于
     // buildHandoffMeta 输出）——读侧「窗内去重豁免」的依据；删写侧 contextJson
     // 此断言红（I-3 无声复发）
     const handoffRow = listMessagesBySession(sess1).find(
-      (r) => r.sender === 'system' && r.taskId === 't-1' && r.body.startsWith('【待验收】'),
+      (r) => r.sender === 'system' && r.taskId === 't-1' && r.body.startsWith('【需裁决】'),
     );
     expect(handoffRow).toBeDefined();
     expect(handoffRow!.contextJson).toBe(
-      buildHandoffMeta({ kind: 'handoff', taskId: 't-1', state: 'submitted' }),
+      buildHandoffMeta({ kind: 'handoff', taskId: 't-1', state: 'waiting_leader' }),
     );
   });
 
   it('N-2：闭合落库的交接行经 rebuildSessionContext 恰一次进入上下文（真实闭合路径 + 族窗内场景）', async () => {
-    await submitChain(sess1, 't-1');
+    await settleNeedsInput(sess1, 't-1'); // 例外回执立即叫起一次（D10）
+    await flushWake();
     idle(sess1, { finishReason: 'stop' }); // 提醒
     await flushWake();
     idle(sess1, { finishReason: 'stop' }); // 闭合并落交接行（真实写路径）
@@ -438,7 +437,7 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
     });
     insertEvent({ messageId: familyRow.id, seq: 1, eventType: 'text_delta', payload: { delta: '阶段性回应' } });
     const handoff = listMessagesBySession(sess1).find(
-      (r) => r.sender === 'system' && r.taskId === 't-1' && r.body.startsWith('【待验收】'),
+      (r) => r.sender === 'system' && r.taskId === 't-1' && r.body.startsWith('【需裁决】'),
     );
     expect(handoff).toBeDefined(); // 前提自证：真实闭合确实落了交接行
     getDb()
@@ -446,22 +445,24 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
       .run(handoff!.createdAt, familyRow.id, handoff!.id);
     const ctx = rebuildSessionContext(sess1);
     const handoffRows = ctx.messages.filter(
-      (m) => m.role === 'user' && typeof m.content === 'string' && m.content.includes('【待验收】子 agent 已提交交付'),
+      (m) => m.role === 'user' && typeof m.content === 'string' && m.content.includes('【需裁决】子 agent 在等一个裁决'),
     );
     expect(handoffRows).toHaveLength(1); // 恰一次
   });
 
   it('提醒标记按周期计：新周期重新提醒', async () => {
-    await submitChain(sess1, 't-1');
-    idle(sess1, { finishReason: 'stop' });
+    await settleNeedsInput(sess1, 't-1'); // 例外叫起一次（非提醒边沿——标记不在场）
     await flushWake();
-    idle(sess1, { finishReason: 'stop' });
+    idle(sess1, { finishReason: 'stop' }); // 提醒
     await flushWake();
-    expect(wakeCount()).toBe(1); // 第一周期：提醒一次后闭合
-    await submitChainInNewCycle(sess1, 't-2');
-    idle(sess1, { finishReason: 'stop' });
+    idle(sess1, { finishReason: 'stop' }); // 闭合
     await flushWake();
-    expect(wakeCount()).toBe(2); // 第二周期重新提醒
+    expect(wakeCount()).toBe(2); // 第一周期：例外 1 + 提醒 1，提醒一次后闭合
+    await settleNeedsInput(sess1, 't-2'); // 新周期（锚点翻新）+ 例外叫起
+    await flushWake();
+    idle(sess1, { finishReason: 'stop' }); // 新周期重新提醒
+    await flushWake();
+    expect(wakeCount()).toBe(4); // 第二周期重新提醒（例外 1 + 提醒 1）
   });
 
   it('L16：提醒标记在周期闭合时被清除（存储面直锁——闭合路径的 cycleReminderMarks.delete）', async () => {
@@ -469,7 +470,9 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
     // cycleNo 会话内递增永不复用，旧周期的残留标记与新周期键永不碰撞（变异
     // 「去掉闭合路径的 delete」下该用例照绿）。本条经 __idleEdgeStateForTest
     // 直读容器，把「闭合 → 标记被删」本身锁住
-    await submitChain(sess1, 't-l16');
+    await settleNeedsInput(sess1, 't-l16'); // 例外叫起（非提醒边沿——标记不在场）
+    await flushWake();
+    expect(__idleEdgeStateForTest().reminders).toEqual([]); // 前提自证：例外叫起不记提醒标记
     idle(sess1, { finishReason: 'stop' }); // c 分支：记标记 + 叫起提醒
     await flushWake();
     expect(__idleEdgeStateForTest().reminders).toEqual([`${sess1}#1`]); // 前置自证：标记=本周期键
@@ -491,17 +494,19 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
     // 一起消失——不归零则同进程内重建 RouterService 的场景会继承旧态）
     svc.stopAll(sess1); // 会话急停：打停止标记（INV-9 语义本身）
     expect(__idleEdgeStateForTest().stopped).toContain(sess1); // 前置自证：急停打了标
-    await submitChain(sess1, 't-b5'); // 新周期（maintainCycleAnchor 的既有清除点会清 sess1 标记）
+    // 新周期（needs_input 锚点翻新的既有清除点会清 sess1 标记）+ 例外叫起
+    await settleNeedsInput(sess1, 't-b5');
+    await flushWake();
     idle(sess1, { finishReason: 'stop' }); // 提醒边沿：记提醒标记
     await flushWake();
     expect(__idleEdgeStateForTest().reminders).toHaveLength(1); // 前置自证
-    // 修复环 1（Important）：submitChain 开新周期已把 sess1 的停止标记清掉，
+    // 修复环 1（Important）：needs_input 落新周期已把 sess1 的停止标记清掉，
     // stop() 时刻容器若为空，「摘掉 stoppedSessions.clear()」的变异照样全绿
     //（半边空转）——stop() 之前让一个标记**确实在场**：急停 sess2 再自证
     svc.stopAll(sess2);
     // 前置自证：标记在场。本自证兼锁 maintainCycleAnchor 新周期开启的运行期
     // 清除点（router-service.ts「新周期开启：该会话的停止标记清除」）——上方
-    // submitChain 开新周期已走过它（sess1 标记被清才使容器恰为 [sess2]），
+    // needs_input 落新周期已走过它（sess1 标记被清才使容器恰为 [sess2]），
     // 摘掉该清除点此处变 [sess1, sess2] 红（L38 的「新周期清除点」变异证据）
     expect(__idleEdgeStateForTest().stopped).toEqual([sess2]);
     svc.stop(); // 服务级停止：实例生命周期结束
@@ -523,7 +528,7 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
     // stopAll 会闭合周期（⑤ 步 user 闭合），routeUserChat 走主路径；
     // settleNeedsInput 为 t-b 落新锚点（maintainCycleAnchor 的 :1552 清除点
     // 幂等再清一次——锁①已在它之前红过变异）。
-    await submitChain(sess1, 't-a'); // 周期 open、t-a submitted、车道已收尾
+    await submitChain(sess1, 't-a'); // 周期 open、t-a 已交回（completed）、车道已收尾
     svc.stopAll(sess1); // 会话急停：打停止标记（INV-9）+ 闭合周期 + 取消链
     expect(__idleEdgeStateForTest().stopped).toContain(sess1); // 前置自证：标记在场
     await svc.routeUserChat({ sessionId: sess1, assignmentId: 'inst-pm', body: '继续' });
@@ -552,12 +557,16 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
 
   it('等用户答复且未登记问题包的链：提醒后闭合并落「等用户答复」交接行', async () => {
     await dispatchOne(sess1, 't-wu');
-    // 真实载体（waiting_user 未决形态）：子 agent 提交时该链挂未决人工请求 →
-    // 账本投影 completed 走 enterWaitingHuman（任务行 waiting_human），registry
-    // 链已 settle（done）——周期视角「等用户答复，未登记问题包」（队长代问
-    // 的 payloadJson.cycleRef 不在场）
+    // 真实载体（waiting_user 未决形态；整分支评审 F-R2 之后仍在生产的路径）：
+    // 链先因未决人工请求挂起——manual_action 类代问经服务入口 requestHuman →
+    // enterWaitingHuman（任务行 waiting_human），随后子 agent 回合结束的 completed
+    // 回执到达：账本层「run 已等待中」幂等闸跳过（不落定、不改绑），registry 链
+    // 已 settle（done）。请求是 manual_action（非 question），不构成队长代问登记
+    //（hasOpenLeaderQuestion 只认 question）——周期视角「等用户答复，未登记问题包」。
+    // （旧载体「run 仍 running 时 completed 回执撞未决请求 → 转等待」已随 F-R2
+    // 退役：那种回执现在改绑会话级后落定 completed，见 dispatch-task-ledger.test.ts）
     const run = getActiveRun('t-wu')!;
-    insertHumanRequest({
+    requestHuman({
       sessionId: sess1,
       kind: 'manual_action',
       title: '需要人工操作',
@@ -565,7 +574,9 @@ describe('空闲边沿闭合（设计 §6.6 / D22）', () => {
       taskId: 't-wu',
       runId: run.id,
     });
+    expect(getActiveRun('t-wu')!.status, '链先挂起（run waiting_human）').toBe('waiting_human');
     await settle('t-wu');
+    expect(getTask('t-wu')!.status, '回执不改绑不落定：任务行仍等待').toBe('waiting_human');
     await flushWake();
     // 回执叫起回合真实收尾（mock runner 无自动收尾——不清车道会让提醒叫起
     // 被占道循环 a 步注入到残留流而不派发，D20 语义；flow 文件同款做法）
@@ -620,9 +631,16 @@ describe('B8 回执正文单一来源与投递日志去重', () => {
 
 describe('强制收尾不闭合（设计 D16）', () => {
   it('AL-R22 门（N-1）(a)：非 leader 的正常空闲边沿零动作——子 agent 不被叫起、周期仍开、无交接行；队长的边沿才提醒并闭合', async () => {
-    await submitChain(sess1, 't-1'); // 周期开 + 一条已提交待验收链
+    // 一条裁决等待链（交回即完成后「已提交待验收」形态退役——未决载体改为
+    // needs_input → waiting_leader；队长忙时例外回执走注入，零叫起）
+    await dispatchOne(sess1, 't-1');
+    leaderBusyWithStream('ssi-t1');
+    await settleIn(sess1, 't-1', 'needs_input');
+    await flushWake();
+    await receiptRead('t-1', 1); // 已读确认——未确认项会在空闲边沿重投叫起
+    await flushWake();
+    expect(wakeCount()).toBe(0); // 前提自证：忙时注入（steer），不叫起
     expect(hasOpenCycle(sess1).open).toBe(true);
-    expect(wakeCount()).toBe(0);
     // 子 agent 的 dispatch 流在子 agent 的 runner 上执行、executionSessionId 是
     // 队长的会话——其收尾边沿以 (会话, 'inst-sub') 到达。非 leader 边沿必须
     // no-op（N-1：无门时提醒被派给子 agent、再一拍落交接行并误闭合）
@@ -644,7 +662,7 @@ describe('强制收尾不闭合（设计 D16）', () => {
     // 交接行 0 条（latestSystemRowsFor 含回执行——按交接行正文过滤）
     expect(
       latestSystemRowsFor(sess1, 't-1').filter((r) =>
-        r.body.includes('【待验收】子 agent 已提交交付'),
+        r.body.includes('【需裁决】子 agent 在等一个裁决'),
       ),
     ).toHaveLength(0);
     expect(wakeCount()).toBe(0); // 队长也零叫起（提醒未被非 leader 边沿消耗）
@@ -652,12 +670,12 @@ describe('强制收尾不闭合（设计 D16）', () => {
     idle(sess1, { finishReason: 'stop' });
     await flushWake();
     expect(wakeCount()).toBe(1);
-    expect(lastWake().body).toContain('- t-1：待验收');
+    expect(lastWake().body).toContain('- t-1：待你裁决');
     idle(sess1, { finishReason: 'stop' });
     await flushWake();
     expect(hasOpenCycle(sess1).open).toBe(false);
     expect(latestSystemRowsFor(sess1, 't-1').map((r) => r.body)).toContainEqual(
-      expect.stringContaining('【待验收】子 agent 已提交交付，主 agent 结束时未验收。'),
+      expect.stringContaining('【需裁决】子 agent 在等一个裁决，主 agent 结束时未处理，该链已随周期结束中止。'),
     );
   });
 
@@ -699,8 +717,15 @@ describe('强制收尾不闭合（设计 D16）', () => {
     expect(wakeCount()).toBe(1);
   });
 
-  it('强制收尾一律不做闭合判定：唯一链已提交待验收、无在途，forcedExit 仍保持周期开着；正常收尾才提醒', async () => {
-    await submitChain(sess1, 't-1');
+  it('强制收尾一律不做闭合判定：唯一链裁决等待、无在途，forcedExit 仍保持周期开着；正常收尾才提醒', async () => {
+    // 一条裁决等待链（needs_input → waiting_leader 未决形态；忙时例外回执走
+    // 注入零叫起——与「在途而不闭合」的分辨同构：此刻无在途链）
+    await dispatchOne(sess1, 't-1');
+    leaderBusyWithStream('ssi-t1');
+    await settleIn(sess1, 't-1', 'needs_input');
+    await flushWake();
+    await receiptRead('t-1', 1); // 已读确认——未确认项会在空闲边沿重投叫起
+    await flushWake();
     idle(sess1, { forcedExit: true, finishReason: 'error' });
     await flushWake();
     // 与「在途而不闭合」的分辨：此刻无在途链，不闭合只因强制收尾
@@ -709,11 +734,12 @@ describe('强制收尾不闭合（设计 D16）', () => {
     idle(sess1, { finishReason: 'stop' }); // 随后的正常收尾
     await flushWake();
     expect(wakeCount()).toBe(1); // 才走提醒
-    expect(lastWake().body).toContain('- t-1：待验收');
+    expect(lastWake().body).toContain('- t-1：待你裁决');
   });
 
   it('AL-R22 双会话 (a)：A 预算耗尽收尾只挂起 A，B 的回执照常叫起（挂起不波及同主 agent 其它会话）', async () => {
-    // 会话 A：提交待验收链（周期开、有等它处理的链）；会话 B：一条在途链
+    // 会话 A：一条链（交回即完成——挂起按会话生效，链形态无关判定）；会话 B：
+    // 一条在途链
     await submitChain(sess1, 't-a1');
     await dispatchIn(sess2, 't-b1');
     idle(sess1, { forcedExit: true, finishReason: 'budget_exhausted' }); // A 挂起
@@ -730,7 +756,7 @@ describe('强制收尾不闭合（设计 D16）', () => {
   });
 
   it('AL-R22 双会话 (b)：B 的正常收尾不对挂起中的 A 走闭合判定（A 仍开着、待发还在）', async () => {
-    // A：提交待验收链 + 挂起 + 挂起中落的待发回执；B：在途链归零后正常收工
+    // A：一条链（交回即完成）+ 挂起 + 挂起中落的待发回执；B：在途链归零后正常收工
     await submitChain(sess1, 't-a1');
     await dispatchIn(sess2, 't-b1');
     idle(sess1, { forcedExit: true, finishReason: 'budget_exhausted' }); // A 挂起
@@ -744,7 +770,7 @@ describe('强制收尾不闭合（设计 D16）', () => {
     idle(sess2, { finishReason: 'stop' });
     await flushWake();
     // B 的收尾不得波及 A：A 周期仍开着（旧实现遍历主 agent 名下会话会对 A
-    // 走闭合判定——A 有待验收链被叫起一个绕过续期卡的提醒回合）、零 A 叫起
+    // 走闭合判定——A 有未决链时会被叫起一个绕过续期卡的提醒回合）、零 A 叫起
     expect(hasOpenCycle(sess1).open).toBe(true);
     expect(wakeCallsFor(sess1)).toHaveLength(0);
     // A 的待发集合仍在（续期后从历史读到）

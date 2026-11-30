@@ -10,9 +10,10 @@
 //   1. 未决判定 listUndecidedCycleChains：按锚点链集逐链裁决周期视角三态——
 //      已登记问题包（escalated）= 合法终态；队长已就该链向用户提问（P1
 //      Task 9 接通，hasOpenLeaderQuestion）= 已表态并就地登记问题包；registry
-//      in_flight（含 needs_input 裁决等待）= 未决；链已 settle 而任务停在
-//      submitted = 未决（两段式第二段未验收）；accepted / rejected /
-//      cancelled / failed = 已表态
+//      in_flight（含 needs_input 裁决等待）= 未决；waiting_human 未登记
+//      问题包 = 未决（等用户答复）；accepted / rejected / cancelled / failed =
+//      已表态。链 settle 而任务行停在 submitted 是不变量违例（交回即完成后
+//      生产不再产生——2026-11-29 设计 §5.2），warn 后按已表态处理
 //   2. 问题包登记表（内存态，keyed by taskId）：队长主动升级（5.3 决议 A：
 //      值得问用户的攒到周期末）与硬超时收口登记共用——登记即「周期视角合法
 //      终态」（waiting_user）
@@ -27,8 +28,10 @@ import { dispatchRegistry } from './dispatch-registry';
 import { cycleTaskIds } from './cycle-state';
 import type { AwaitingItem } from './receipt-delivery';
 
-/** 未决链的周期视角状态（spec §6.4 禁止状态的补集——三态之外的过渡态） */
-export type UndecidedChainState = 'in_flight' | 'waiting_leader' | 'waiting_user' | 'submitted';
+/** 未决链的周期视角状态（「在途 / 等队长裁决 / 等用户答复」三态——任务行
+ *  submitted 不再是未决载体：交回即完成后生产不产生，历史残留按不变量违例
+ *  warn 后按已表态处理，见 listUndecidedCycleChains） */
+export type UndecidedChainState = 'in_flight' | 'waiting_leader' | 'waiting_user';
 
 /** 未决链条目（闭合判定与硬超时收口消费——拦截指令已随回合结束守卫退役） */
 export interface UndecidedChain {
@@ -100,10 +103,11 @@ function settleLeaderQuestionChain(taskId: string, sessionId: string, cycleNo: n
  *      ——收口函数 settleLeaderQuestionChain，判定与登记同点发生）
  *   2. registry in_flight → 未决（needs_input outcome = 等待队长裁决；
  *      其余 = 执行中未终局）
- *   3. registry done/cancelled → 看任务行：submitted = 未决（两段式第二段
- *      未验收）；waiting_human = 未决（等待人工但未登记问题包——含 5.3 的
- *      waiting_leader 语义）；其余（completed=accepted / assigned=rejected
- *      返工 / failed / cancelled）= 已表态
+ *   3. registry done/cancelled → 看任务行：waiting_human = 未决（等待人工
+ *      但未登记问题包——含 5.3 的 waiting_leader 语义）；submitted = 不变量
+ *      违例（交回即完成后生产不产生），warn 后按已表态跳过；其余
+ *      （completed=accepted / assigned=rejected 返工 / failed / cancelled）=
+ *      已表态
  *   4. 链行缺失（账本投影缺口）→ 已表态 + warn（簿记缺口不楔死周期，
  *      兜底 sweeper 仍在）——与 hasOpenCycle「宁少周期不可断会话」同纪律
  */
@@ -132,7 +136,15 @@ export function listUndecidedCycleChains(sessionId: string, cycleNo: number): Un
       continue;
     }
     if (task.status === 'submitted') {
-      undecided.push({ taskId, state: 'submitted' });
+      // 交回即完成后链 settle 时任务行直达 completed——任务行停在 submitted
+      // 只剩不变量违例（历史残留 / 写路径缺陷）。不进未决（按已表态处理），
+      // warn 留痕不楔死周期；deriveLanePhase 的 submitted 相位仍保留（P3 清理）
+      logger.warn('未决判定：派发链处于 submitted（不变量违例），按已表态处理', {
+        sessionId,
+        cycleNo,
+        taskId,
+      });
+      continue;
     } else if (task.status === 'waiting_human') {
       // 未登记问题包的等待人工——spec §6.2 的 waiting_leader / waiting_user
       // 未登记两类共用此任务态，对闭合判定同为未决（登记面在第 1 步已分流）
@@ -146,17 +158,15 @@ export function listUndecidedCycleChains(sessionId: string, cycleNo: number): Un
 
 /**
  * 周期内等待主 agent 处理（非在途）的链——listUndecidedCycleChains 中
- * `state ∈ { submitted, waiting_leader }` 两类（in_flight 由
- * countInFlightCycleChains 单独计；waiting_user 等的是**用户**答复，不是「等
- * 它处理的链」——§6.7 清单只有 `待验收` / `待你裁决` 两种，不列，I-6）。
+ * `state = waiting_leader` 一类（in_flight 由 countInFlightCycleChains 单独
+ * 计；waiting_user 等的是**用户**答复，不是「等它处理的链」——§6.7 清单只有
+ * `待你裁决` 一种，不列，I-6）。
  * 消费方：叫起正文的清单行（ReceiptDelivery → buildBatchWakeBody /
  * buildExceptionWakeBody）。
  */
 export function awaitingLeaderChains(sessionId: string, cycleNo: number): AwaitingItem[] {
   return listUndecidedCycleChains(sessionId, cycleNo)
-    .filter((c): c is UndecidedChain & { state: 'submitted' | 'waiting_leader' } =>
-      c.state === 'submitted' || c.state === 'waiting_leader',
-    )
+    .filter((c): c is UndecidedChain & { state: 'waiting_leader' } => c.state === 'waiting_leader')
     .map((c) => ({ taskId: c.taskId, state: c.state }));
 }
 

@@ -44,13 +44,16 @@ import {
 import { INTERNAL_EVENT_MSG, type InternalEventMsg } from '../../src/main/agent/internal-event';
 import { setBridgeRouter, handleChildMessage } from '../../src/main/agent/internal-event-bridge';
 import {
+  awaitingLeaderChains,
   listCycleEscalations,
   listUndecidedCycleChains,
   __resetCycleGuardForTest,
 } from '../../src/main/agent/cycle-guard';
-import { insertHumanRequest, tryAnswer } from '../../src/main/storage/tasks/human-requests-repo';
+import { logger } from '../../src/main/logger';
+import { insertHumanRequest, tryAnswer, getHumanRequest } from '../../src/main/storage/tasks/human-requests-repo';
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
-import { acceptTask } from '../../src/main/task/lifecycle-runs';
+import { getTask } from '../../src/main/storage/tasks/repo';
+import { requestHuman } from '../../src/main/task/lifecycle-runs';
 import { hasOpenCycle } from '../../src/main/agent/cycle-state';
 import { __resetCycleStateForTest } from '../../src/main/agent/dispatch-wait';
 import { __resetCycleTimersForTest } from '../../src/main/agent/cycle-lifecycle';
@@ -300,12 +303,12 @@ describe('listUndecidedCycleChains：队长代问的问题包与各类不命中�
     expect(listCycleEscalations(sessChatId, 1)).toHaveLength(0);
   });
 
-  it('已验收（accepted → completed）：判为已表态——闭合判定不再等它（L14 直接锁）', async () => {
-    // 判定序第 3 步「completed=accepted = 已表态」此前没有直接锁：既有用例
-    // 只覆盖 submitted（未决）与 needs_input（裁决等待）两格。本条走真实全链
-    // ——settle（submitRun → 任务 submitted）→ 真实 acceptTask（两段式第二段
-    // → 任务 completed）——把「已表态」格钉进锁面：判定序把 completed 误判
-    // 未决的变异下，本条与 idle-edge 的「链全部验收后 natural 闭合」同红。
+  it('已交付完成（completed = 交回即完成）：判为已表态——闭合判定不再等它（L14 直接锁）', async () => {
+    // 判定序「completed=accepted = 已表态」的直接锁：既有用例
+    // 只覆盖在途（未决）与 needs_input（裁决等待）两格。本条走真实全链
+    // ——settle → 落定直达 completed（交回即完成，2026-11-29 设计 §5.2）——
+    // 把「已表态」格钉进锁面：判定序把 completed 误判
+    // 未决的变异下，本条与 idle-edge 的「链全部交付后 natural 闭合」同红。
     const pm = mkPmRunner();
     mkSvc(pm);
     seedChain('T-accepted', 'ss-accepted');
@@ -327,16 +330,131 @@ describe('listUndecidedCycleChains：队长代问的问题包与各类不命中�
       () =>
         (getDb().prepare('SELECT status FROM tasks WHERE id = ?').get('T-accepted') as
           | { status: string }
-          | undefined)?.status === 'submitted',
-      '链两段式第一段（submitted）',
+          | undefined)?.status === 'completed',
+      '链交回即完成（completed）',
     );
-    await acceptTask('T-accepted');
     expect(
       (getDb().prepare('SELECT status FROM tasks WHERE id = ?').get('T-accepted') as { status: string }).status,
     ).toBe('completed');
-    // 已验收 = 已表态：未决判定为空、无问题包登记
+    // 已完成 = 已表态：未决判定为空、无问题包登记
     expect(listUndecidedCycleChains(sessChatId, 1)).toEqual([]);
     expect(listCycleEscalations(sessChatId, 1)).toHaveLength(0);
+  });
+
+  it('任务行 submitted 的派发链不再算未决：warn 后按已表态（不变量违例路径）', async () => {
+    // 交回即完成（2026-11-29 设计 §5.2）后生产不再产生「链 settle 而任务行停
+    // 在 submitted」的形态——该形态只剩不变量违例（历史残留 / 写路径缺陷）。
+    // 判定对它 warn 后按已表态跳过（不楔死周期），未决清单不再有 submitted 类。
+    // 夹具经真实全链 settle 直达 completed 后，测试直写 DB 把任务行翻回
+    // submitted 构造违例形态（lifecycle-runs-dispatch-complete 同款先例）。
+    const pm = mkPmRunner();
+    mkSvc(pm);
+    seedChain('T-stuck', 'ss-stuck');
+    await settleUntil(() => dispatchRegistry.get('T-stuck')?.status === 'in_flight', '链注册');
+    handleChildMessage({
+      type: INTERNAL_EVENT_MSG,
+      eventType: 'io.momo-studio.task_reply',
+      sessionId: sessChatId,
+      sender: 'agent-inst-sub1',
+      content: {
+        task_id: 'T-stuck',
+        status: 'completed',
+        body: '交付完成',
+        tool_calls_used: 1,
+        reply_to: 'inst-pm',
+      },
+    });
+    await settleUntil(
+      () =>
+        (getDb().prepare('SELECT status FROM tasks WHERE id = ?').get('T-stuck') as
+          | { status: string }
+          | undefined)?.status === 'completed',
+      '链交回即完成（completed）',
+    );
+    // 不变量违例构造：链已 done、任务行被翻回 submitted（生产写路径不可达）
+    getDb().prepare(`UPDATE tasks SET status = 'submitted' WHERE id = ?`).run('T-stuck');
+    expect(dispatchRegistry.get('T-stuck')?.status).toBe('done');
+    const warnSpy = vi.spyOn(logger, 'warn');
+
+    expect(listUndecidedCycleChains(sessChatId, 1)).toEqual([]);
+    expect(warnSpy).toHaveBeenCalledWith(
+      '未决判定：派发链处于 submitted（不变量违例），按已表态处理',
+      expect.objectContaining({ sessionId: sessChatId, cycleNo: 1, taskId: 'T-stuck' }),
+    );
+    warnSpy.mockRestore();
+  });
+
+  it('awaitingLeaderChains 只返回 waiting_leader（waiting_user 等用户答复，不进清单）', async () => {
+    // 一条 needs_input 在途链（registry in_flight + needs_input → waiting_leader）
+    // + 一条等用户答复链（registry done + 任务行 waiting_human → waiting_user）
+    // ——收窄后叫起清单只剩 waiting_leader 一种载体
+    const pm = mkPmRunner();
+    mkSvc(pm);
+    // waiting_leader：needs_input 带裁决结构（保持 in_flight 等队长拍板）
+    seedChain('T-adj', 'ss-adj');
+    await settleUntil(() => dispatchRegistry.get('T-adj')?.status === 'in_flight', '链注册');
+    handleChildMessage({
+      type: INTERNAL_EVENT_MSG,
+      eventType: 'io.momo-studio.task_reply',
+      sessionId: sessChatId,
+      sender: 'agent-inst-sub1',
+      content: {
+        task_id: 'T-adj',
+        status: 'needs_input',
+        body: JSON.stringify({
+          adjudication: { title: '二选一', prompt: '请拍板', options: [] },
+        }),
+        reply_to: 'inst-pm',
+      },
+    });
+    await settleUntil(() => dispatchRegistry.get('T-adj')?.outcome === 'needs_input', '链进入裁决等待');
+    // waiting_user：链在途时先挂一条未决人工请求——manual_action 类代问经服务入口
+    // requestHuman → enterWaitingHuman（任务行 waiting_human；kind 非 question，
+    // 判定序 1.5 不命中），随后交回：账本层「run 已等待中」幂等闸跳过（不落定、
+    // 不改绑）而 registry 已 settle（done）——周期视角「等用户答复，未登记问题包」
+    // （cycle-idle-edge 同款真实载体。整分支评审 F-R2 之后的口径：run 仍 running
+    // 时 completed 回执撞未决请求不再转等待，而是改绑会话级后落定——那种形态
+    // 见 dispatch-task-ledger.test.ts）
+    seedChain('T-wait-user', 'ss-wait-user');
+    await settleUntil(() => dispatchRegistry.get('T-wait-user')?.status === 'in_flight', '链注册');
+    const waitUserReq = requestHuman({
+      sessionId: sessChatId,
+      kind: 'manual_action',
+      title: '需要人工操作',
+      prompt: '在运行面板确认',
+      taskId: 'T-wait-user',
+      runId: getActiveRun('T-wait-user')!.id,
+    });
+    handleChildMessage({
+      type: INTERNAL_EVENT_MSG,
+      eventType: 'io.momo-studio.task_reply',
+      sessionId: sessChatId,
+      sender: 'agent-inst-sub1',
+      content: {
+        task_id: 'T-wait-user',
+        status: 'completed',
+        body: '做完了',
+        tool_calls_used: 0,
+        reply_to: 'inst-pm',
+      },
+    });
+    await settleUntil(
+      () => dispatchRegistry.get('T-wait-user')?.status === 'done',
+      '链交回（registry settle）',
+    );
+    // 回执到达后链仍在等待：任务行 waiting_human、请求仍绑在任务上（未被改绑、
+    // 链未被落定——run 已等待中的回执由幂等闸承接）
+    expect(getTask('T-wait-user')!.status).toBe('waiting_human');
+    expect(getHumanRequest(waitUserReq.id)!.taskId).toBe('T-wait-user');
+    expect(dispatchRegistry.get('T-wait-user')?.status).toBe('done');
+
+    expect(listUndecidedCycleChains(sessChatId, 1)).toEqual([
+      { taskId: 'T-adj', state: 'waiting_leader' },
+      { taskId: 'T-wait-user', state: 'waiting_user' },
+    ]);
+    expect(awaitingLeaderChains(sessChatId, 1)).toEqual([
+      { taskId: 'T-adj', state: 'waiting_leader' },
+    ]);
   });
 
   it('守卫线协议已退役：内部事件桥不再接受 cycle-guard-query 路由（回归锁）', async () => {

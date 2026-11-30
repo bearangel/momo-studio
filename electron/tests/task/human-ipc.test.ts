@@ -12,9 +12,8 @@
 //   2) human:answer question → answered + human:changed 推送（sessionId/requestId）+
 //      message 附言并入 answer.text；重答 stale
 //   3) human:attention 聚合：waiting（pending 非验收计数）/ submitted（本机验收方）/
-//      executorSubmitted（delegation_role='in'）/ failed（失败任务）；C3 T3 徽标修正：
-//      dispatchSubmitted（origin='dispatch' 中性验收中）/ cycleOpen（open 锚点行）；
-//      零信号会话不占位
+//      executorSubmitted（delegation_role='in'）/ failed（失败任务）；cycleOpen
+//      （open 锚点行）；零信号会话不占位
 //   4) task:reject 空白理由人话拒 + 有理由打回回 assigned；task:listRuns run_no ASC；
 //      task:submit / task:accept 全链
 //   5) registerHumanIpc 幂等（模块级 flag——重复注册零新增通道）
@@ -59,6 +58,19 @@ import {
 } from '../../src/main/storage/tasks/human-requests-repo';
 import { startRun, submitRun } from '../../src/main/task/lifecycle-runs';
 import { insertRun } from '../../src/main/storage/tasks/runs-repo';
+import type { SessionAttention as SessionAttentionMain } from '../../src/main/task/human.ipc.handlers';
+import type { SessionAttention as SessionAttentionRenderer } from '../../../renderer/src/ipc/types';
+
+/**
+ * human:attention 载荷形状的编译期锁（派发链摘出任务看板 P2 Task 8）：主进程的聚合值类型与
+ * renderer 的镜像契约必须在类型系统里完全相等。此前预加载层手写了一份内联返回类型，字段
+ * 增删要三处同步——漏一处就是「主进程删了字段、预加载层没跟」的契约漂移（P1 的教训）。
+ * 任一侧增删字段而另一侧没跟，typecheck 即红。
+ */
+type Equal<A, B> = (<T>() => T extends A ? B : never) extends (<T>() => T extends B ? A : never)
+  ? true
+  : false;
+const _attentionShapeLock: Equal<SessionAttentionMain, SessionAttentionRenderer> = true;
 
 beforeAll(() => {
   // webContents 推送边界：假主窗口 + send spy（sink → pushToMainWindow 可观测）
@@ -228,7 +240,6 @@ describe('3) human:attention 聚合（waiting / submitted / executorSubmitted / 
         submitted: boolean;
         executorSubmitted: boolean;
         failed: boolean;
-        dispatchSubmitted: boolean;
         cycleOpen: boolean;
       }
     >;
@@ -238,7 +249,6 @@ describe('3) human:attention 聚合（waiting / submitted / executorSubmitted / 
       submitted: true,
       executorSubmitted: false,
       failed: false,
-      dispatchSubmitted: false,
       cycleOpen: false,
     });
     expect(map[sIdle]).toBeUndefined(); // 零信号会话不占位
@@ -247,7 +257,6 @@ describe('3) human:attention 聚合（waiting / submitted / executorSubmitted / 
       submitted: false,
       executorSubmitted: true,
       failed: false,
-      dispatchSubmitted: false,
       cycleOpen: false,
     });
     expect(map[sRemote]).toEqual({
@@ -255,7 +264,6 @@ describe('3) human:attention 聚合（waiting / submitted / executorSubmitted / 
       submitted: true,
       executorSubmitted: false,
       failed: false,
-      dispatchSubmitted: false,
       cycleOpen: false,
     });
     expect(map[sFailed]).toEqual({
@@ -263,28 +271,17 @@ describe('3) human:attention 聚合（waiting / submitted / executorSubmitted / 
       submitted: false,
       executorSubmitted: false,
       failed: true,
-      dispatchSubmitted: false,
       cycleOpen: false,
     });
     expect(Object.keys(map).sort()).toEqual([sBusy, sExecutor, sFailed, sRemote].sort());
   });
 
-  // ═══ C3 T3 徽标修正（spec 2026-11-22 §9 / §11 回归锁 8）═══
-  it('dispatch submitted → dispatchSubmitted（中性验收中）；open 锚点 → cycleOpen；user submitted 不变', async () => {
-    const sDispatch = seedSession('dispatch-chain');
+  // ═══ open 周期锚点 → cycleOpen（派发链 dispatchSubmitted 徽标已随交回即完成退役）═══
+  it('open 锚点 → cycleOpen；user submitted 不变；闭合 + 坏载荷锚点不误标', async () => {
     const sUser = seedSession('user-task');
     const sCycle = seedSession('cycle-open');
     const sCycleClosed = seedSession('cycle-closed');
 
-    // dispatch 链簿记行（origin='dispatch'，delegation_role NULL——本机验收方）
-    insertTask({
-      workspaceId: 'ws1',
-      title: 'chain-submitted',
-      creatorUserId: 'u',
-      status: 'submitted',
-      executionSessionId: sDispatch,
-      origin: 'dispatch',
-    });
     // user 任务 submitted——P2 语义不变（待验收）
     insertTask({
       workspaceId: 'ws1',
@@ -317,23 +314,14 @@ describe('3) human:attention 聚合（waiting / submitted / executorSubmitted / 
     const attention = handlers.get('human:attention')!;
     const map = (await attention(null, 'ws1')) as Record<
       string,
-      { submitted: boolean; dispatchSubmitted: boolean; cycleOpen: boolean }
+      { submitted: boolean; cycleOpen: boolean }
     >;
 
-    expect(map[sDispatch]).toEqual({
-      waiting: 0,
-      submitted: false,
-      executorSubmitted: false,
-      failed: false,
-      dispatchSubmitted: true,
-      cycleOpen: false,
-    });
     expect(map[sUser]).toEqual({
       waiting: 0,
       submitted: true,
       executorSubmitted: false,
       failed: false,
-      dispatchSubmitted: false,
       cycleOpen: false,
     });
     expect(map[sCycle]).toEqual({
@@ -341,11 +329,58 @@ describe('3) human:attention 聚合（waiting / submitted / executorSubmitted / 
       submitted: false,
       executorSubmitted: false,
       failed: false,
-      dispatchSubmitted: false,
       cycleOpen: true,
     });
     // 闭合 + 坏载荷锚点行：零任务信号 → 会话不占位（cycleOpen 不误标）
     expect(map[sCycleClosed]).toBeUndefined();
+  });
+
+  // ═══ T5-R3（2026-11-29 派发链摘出任务看板 P1 Task 5 收尾裁定）═══
+  it('origin=dispatch 且 status=submitted 的行（不变量违例形态）不计入任何注意态标记', async () => {
+    // 派发链交回即完成后不停在 submitted；迁移 089 已清存量，出现即违反不变量
+    // ——显式跳过（不落 submitted 的「待验收」徽标）。仅测试直写构造该形态
+    //（生产写路径不可达）。对照：failed 的派发链照常带出 failed 标记
+    const sViolation = seedSession('dispatch-violation');
+    const sFailedDispatch = seedSession('dispatch-failed');
+    insertTask({
+      workspaceId: 'ws1',
+      title: 'chain-stuck-submitted',
+      creatorUserId: 'u',
+      status: 'submitted',
+      executionSessionId: sViolation,
+      origin: 'dispatch',
+    });
+    insertTask({
+      workspaceId: 'ws1',
+      title: 'chain-failed',
+      creatorUserId: 'u',
+      status: 'failed',
+      executionSessionId: sFailedDispatch,
+      origin: 'dispatch',
+    });
+
+    const attention = handlers.get('human:attention')!;
+    const map = (await attention(null, 'ws1')) as Record<
+      string,
+      { waiting: number; submitted: boolean; executorSubmitted: boolean; failed: boolean; cycleOpen: boolean }
+    >;
+
+    // 违例行：四项信号全零——但会话占位（ensure 建档；零信号呈现为全零值）
+    expect(map[sViolation]).toEqual({
+      waiting: 0,
+      submitted: false,
+      executorSubmitted: false,
+      failed: false,
+      cycleOpen: false,
+    });
+    // 对照：failed 的派发链不被跳过分支误伤——failed 标记照常带出
+    expect(map[sFailedDispatch]).toEqual({
+      waiting: 0,
+      submitted: false,
+      executorSubmitted: false,
+      failed: true,
+      cycleOpen: false,
+    });
   });
 });
 

@@ -71,7 +71,7 @@ describe('formatDispatchHint 派发提示退役回归锁（§6.9/§6.10 / prompt
       '- 被叫起时如果还有别的子 agent 在跑、而你此刻没有要对用户说的话，可以直接结束，不写任何内容；下一次会再叫你。\n' +
       '- 被提醒后如果仍不处理（例如需要用户先决定），如实说明后结束；系统会把这些事项转给用户。\n' +
       '- 子 agent 请求裁决而这件事该由用户决定时：用 request_human(kind="question", title, prompt, relatedTaskId=该链) 代问用户并登记问题包——登记后该链转为等用户，周期可以正常收口；用户的答复到达后，用 dispatch_followup(taskId, 答复) 把决定下达给该链。\n' +
-      '- 子 agent 提交的结果需要你验收：通过用 accept_task(taskId)，打回用 reject_task(taskId, reason)，打回后用 dispatch_followup(taskId, …) 下达返工要求。\n' +
+      '- 子 agent 交回的结果由你判断是否可用：需要返工或追问，用 dispatch_followup(taskId, …)；回复到达后自动通知你。\n' +
       '- 回执状态为 cancelled 表示这条链已被停止（用户主动停止、取消或暂停，或运行时被系统重启）：按回执正文如实告知用户，不要重新派发。\n' +
       '- 用户在你工作时发来的补充会直接进入你当前的工作：按补充调整，不要对在途的工作重新派发。\n' +
       '- 子 agent 每分钟上报心跳；静默超过 3 分钟会被判无响应并以失败返回。如实向用户说明，确需该结果可重新 dispatch。\n' +
@@ -87,6 +87,11 @@ describe('formatDispatchHint 派发提示退役回归锁（§6.9/§6.10 / prompt
     }
     expect(hint).toContain('工作方式');
     expect(hint).toContain('wait_chains(taskIds)');
+  });
+
+  it('派发提示不再教验收——交回即结束，返工/追问只指 dispatch_followup（派发链摘出任务看板 P1 Task 4）', () => {
+    const hint = formatDispatchHint(leaderConfig());
+    expect(hint).not.toMatch(/accept_task|reject_task|验收/);
   });
 
   it('§6.10 只整段替换编排与纪律教学：拆分原则与长任务自身管理两节原样保留（逐行内容锁，P4 测试补强⑪）', () => {

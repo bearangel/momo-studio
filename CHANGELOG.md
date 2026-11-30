@@ -6,6 +6,87 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 派发链摘出任务看板 P3：看板摘除
+
+依据 spec `docs/specs/2026-11-29-dispatch-chain-off-task-board-design.md` §5.5（同一设计的第三期、收官）：看板不显示派发链，会话界面照常读得到。叠在 P2 分支之上，可独立合入（合并顺序 P1 → P2 → P3）。实施期修订见设计附录 F。
+
+### 数据源：两查合并（设计 §5.5「数据源」）
+- **`task.store.load` 并行两查后合并**（a321870f）：看板查询恒带非派发来源（`origin: boardOrigins()`——不带键 = 不过滤 = 把派发链查回来）、派发链查询单列（`origin: ['dispatch']`），两个窗口各 500 互不挤占（今天派发行已多于用户行，共用窗口会把用户较早的任务挤出看板）；合并进同一个 `tasks` 数组，会话消费方零改动。`resolveBoardOrigin`：入参先剔 `'dispatch'`、去重，为空或等于全集 → 取全集顺序（`TaskOriginFilter.toggle` 是追加，调用方给的顺序不固定）。主进程 `task:list` 的 IPC 契约不变。
+- **看板派生选择器 `selectBoardTasks`**：按 `tasks` 的引用做模块级缓存（zustand 的 `create` 不传 equalityFn，不缓存则每次 store 变更所有看板组件都重渲）。
+
+### 看板读取面与不经 store 的查询（设计 §5.5「看板读取面」「看板自己的查询」）
+- **看板组件只读非派发任务**（88056f85）：`TaskBoardView` / `GroupManageList` / `useGroupActions` 由 `s.tasks` 改读 `selectBoardTasks`；并发计数不再需要排除派发行。
+- **五处不经 store 的查询补来源过滤**：归档分组视图、归档面板（打开与恢复整组后的重拉）、侧栏归档计数、`MiddlePanel`「指定会话」的关联任务（后两处设计 §5.5 未列——侧栏归档计数是独立查询；关联任务查询按执行会话取最旧一行，而派发链的执行会话就是队长的会话）。
+
+### 来源筛选、`#` 菜单、卡片与详情（设计 §5.5「来源筛选」「卡片与详情」）
+- **来源筛选去掉「编排任务」**（180588e7）：`TASK_ORIGINS = ['user', 'peer_draft'] as const`；旧持久化偏好里的 `'dispatch'` 读时剔除（只剩 `'dispatch'` 的回落全部）。
+- **`#` 提及菜单排除派发链**：并发闸门排队的链是 `assigned` 态，不滤会进「选择要引用的任务」，选成 pill 后还会被冲突检测当候选（附录 F 的 P3-R1）。
+- **`BoardCard` 与 `TaskDetailPanel` 的派发分支删除**（「编排」徽标、右键只读、顶置项按来源隐藏、详情只读态）：派发行不上板、归档视图与关联任务查询也都滤掉它，到不了详情面板；主进程写守卫 `assertNotDispatchRow` 保留作纵深防御。
+
+### 已知限制（三期实施后，详见设计 §10）
+hub 远程视图仍列派发链（跨节点面）；会话列表「执行中」按会话里有无在跑任务计；看板 `refreshTasks` 不带来源筛选；agent 工具 `list_tasks` 仍列出派发链；手输 `#T` id 不受菜单过滤限制。
+
+## [未发布] — 派发链摘出任务看板 P2：协作机制按角色注入
+
+依据 spec `docs/specs/2026-11-29-dispatch-chain-off-task-board-design.md` §5.3 / §5.4（P1 的后续一期）：派发、追问、交回结果、提问、报告失败这五件事是**协作机制**，不是用户勾选的「能力」——由平台在每一轮按 agent 当时的角色决定能不能用；`accept_task` / `reject_task` 删除（验收只存在于用户任务上，由验收卡承接）。叠在 P1 分支之上，可独立合入（合并顺序 P1 → P2）。实施期修订见设计附录 E。
+
+### 协作机制工具按运行时角色注入（设计 §5.3）
+- **角色判定与各角色的工具集**（2dd522ff + a889f96f + 46071586）：`electron/src/main/agent/runtime-roles.ts`——纯函数 `resolveRuntimeRoles`（队长 / 子 agent / 执行者，可叠加）+ 读库探针 `hasActiveBoardTask`。执行者的判据是**执行者级**的：本会话在跑的看板任务指派给本实例，或未指派且本实例是会话队长（设计写的是「这个 runtime 为执行一条看板任务而启动」，实现按任务行与成员表还原同一语义——附录 E 的 P2-R6；初版按会话判，会把同会话的子 agent 与非指派成员也判成执行者）。
+- **启动白名单恒含、可见面逐轮按角色**（e241cbf2 + 修复轮 b61538ab / 787f5741 / fc617dda）：机制工具照旧恒进启动白名单（注入即授权）；启动可见面整体剔除，`runChatLoop` 每一轮按角色把本角色的机制工具加进工具列表（与编排工具同一注入点）；角色随工具上下文透传。`deniedTools` 对机制工具的禁用面照旧生效。
+- **服务端角色闸**（22da7786）：`task-tools.ts` 的 `assertMechanismToolAllowed` 排在各执行分支首行——模型看不到的工具仍可能被幻觉调用，越权一律人话拒绝、零副作用；`request_human` 对带子 agent 角色的回合一律拒绝（子 agent 不直连用户）；`fail_task` 的失败回执信号只在被 fail 的任务就是本回合任务时置位（附录 D 的 T3-R2 在此落地）。
+- **子 agent 回合提示**（0e3c27ee）：系统提示尾部明示「做完即结束回合——最后一条回复就是交回给主 agent 的结果，不需要调用任何提交工具」；`reply_segment` 描述去掉「任务交付请用 submit_task」。
+
+### 工具目录分层、能力面剔除、删除验收工具
+- **目录分层**（e497f004）：`ToolCatalogEntry.tier`（capability / mechanism）；`MECHANISM_TOOL_NAMES` 迁到零依赖的叶子模块 `tools/catalog-entry.ts`（唯一真相源，与目录层字段由测试双向锁死）；`tools:getCatalog` 只下发能力工具，编辑器里不出现协作机制工具；`mergeCapabilities` 在读侧剔除机制工具名（存量定义清单里残留的不丢别的工具，也不触发「引用了已下线工具」告警）；勾选列表里「可派发成员」并入「在看板上建任务」一行，底部一行说明。
+- **删除 `accept_task` / `reject_task`，迁移 090**（44bfd0bb）：两工具从注册中心整体删除；迁移 090 把内置 Momo 的 `default_tools` 整列替换为 63 项，YAML 版本 2.4.0（启动时按版本再同步内置预置）；074 系七份冻结名单测试的末位哨兵移交 090。
+
+### 配额续跑轮与代问规则
+- **派发链配额续跑轮带派发上下文**（de805c06 + b3d547eb + 856f4cf8）：`resumeTask` 为派发行补 `dispatchContext`（队长身份从任务行的 `creatorUserId` 重建）——续跑轮恢复子 agent 的角色与 `fail_task` 通道，账本按真实状态落定；并**关闭裁决通道**（`dispatchContext.adjudicationClosed`）：配额失败当轮的回执已把链在队长侧落定，续跑轮的裁决请求无人受理，受理了会让链静默挂在「等人」。
+- **代问的绑卡规则**（570a0540 + 整分支评审修复）：绑卡按**被问的任务**判——只有调用者自己的看板任务、或已停下等决定（`waiting_human` / `paused`）的任务才把问题卡绑上去；别人的在跑任务与在跑的派发链落会话级，答复照常送达主 agent。绑在跑的链会把它「假装挂起」——行转等待而子 agent 并没停，其后的完成回执被「run 等待中」闸吞掉。整分支评审发现初版按「调用者带执行者角色」判，而团队目标看板任务里的队长必然同时是执行者，规则在设计内形态下失效——改为按被问的任务判，执行者的自动绑定也不再落到会话里更新的在跑链上。
+- **预加载层 `human:attention` 类型共享**（e73f03b5）：返回类型改为引用 renderer 的 `SessionAttention`，加字段集合的编译期锁（P1 漏删的根因：手写的内联类型要三处同步）。
+
+### 已知限制（P2 实施后，详见设计 §10）
+配额续跑的派发链**结果回不到队长**（链已在队长侧落定为失败，续跑轮的终态回执被登记表幂等跳过——只落账、不投递）；续跑轮的断点定位可能命中队长自己的顶层流（读码推断、未实证）；续跑轮不带 `tool_stream_session_id`（未持久化），不会嵌套渲染在原派发气泡下。三者都是 alpha.78 配额续跑链的既有缺口，需另定设计方向。
+
+## [未发布] — 派发链摘出任务看板 P1：生命周期收口（子 agent 交回即完成）
+
+依据 spec `docs/specs/2026-11-29-dispatch-chain-off-task-board-design.md`（主 agent 在会话里派发子 agent **不是看板任务**：看板上看不到它、它没有「待验收」这种状态，子 agent 交回结果这条链就结束；同时把「协作机制工具」从「能力工具」里分出去，由平台按运行时角色注入。分三期独立合入：P1 生命周期收口 → P2 协作机制按角色注入 → P3 看板摘除；实施期与设计不一致之处见其附录 D，实施后带着的已知限制见其 §10），实施计划 `docs/plans/2026-11-29-dispatch-chain-off-task-board-p1.md`（八任务：Task 1–7 实现，Task 8 全量回归与文档）。**本条目只记 P1**（分支 `feat/dispatch-chain-off-task-board`，代码与用例的首末提交 `496e74d9` … `14fc7078`）。**用户裁定**：看板上的任务只有三个来源、都是用户的任务；主 agent 派发子 agent 不走任务看板；「验收」只存在于用户的任务上；子 agent 拿不定主意回头问主 agent；协作机制工具由平台按角色注入、不进工具列表；删除 `accept_task` / `reject_task`，`dispatch_followup` 是唯一返工通道。**与既有文档的关系**：取代 11-22 调度线性化设计的 §5.4 与决议⑥ 甲（交付后停在 `submitted` 等队长验收）、11-26 自主主 agent 设计的 D15 / D22 待验收分支与交接行「待验收」行；11-13 任务生命周期设计 §6.9 的「提交即验收通过」恢复为现行（措辞随新设计）——三份旧设计已加取代标注，正文未改。**P2、P3 待实施**：P1 与 P3 之间看板仍会显示派发链的其它状态（执行中 / 已返回），只是不再有「待验收」。
+
+**整分支评审与修复波**（2026-11-29）：整分支评审（`b9f8cbda..35c6a489`，结论「修复后可合并」——Critical 0 / Important 2 / Minor 若干）之后一轮修复波（`9d60c493` / `14fc7078`）。两处行为变更（队长对已交回链的代问不再被吞；完成回执撞未决请求时同事务改绑会话级后落定）在下文「修复的缺陷」与已知限制里标注，设计修订见其附录 D 的 F-R1、F-R2（F-R2 取代 T2-R3），过渡期限制与未修的开放项见其 §10；其余为文档、注释订正与迁移 089 的边界用例。
+
+### 派发链交回即完成（设计 §5.2）
+- **落定服务函数 `completeDispatchChain`**（496e74d9 + 79834213 评审修复）：`electron/src/main/task/lifecycle-runs.ts`——任务 / run 状态唯一写者的新成员。前置校验：任务存在、`origin='dispatch'`、未暂停、活动 run 为 `running`（`waiting_human` 是正常等人态，单独给人话文案）、任务行 `in_progress`、无未决非验收请求（**按任务计数**，覆盖只绑 task 不绑 run 的插件 `tool_gate` 行——按 run 计数对它恒为 0，会把带未决请求的链误落定成完成）；然后在**同一个事务**里走完两步：run `running → submitted → accepted`、任务行 `in_progress → submitted → completed`（全部是状态机既有合法边，状态机与它的回归锁不改），写 `deliverable_json`（摘要 = 回执正文前 200 字）与 `submitted_at` / `accepted_at` / `completed_at`；不建任何 `human_requests` 行。**「待验收」对任何观察者不可见**：`task:runChanged` 通道只发最终事件 `accepted`；中间态的任务行迁移经 `transitionTaskStatus` 的新可选项 `{ emitPluginEvents: false }` 静默（默认行为不变，既有调用点零改动），最终步照常发 `taskStatusChanged` / `taskCompleted`——不静默的话，行已是 `completed` 之后插件订阅方仍会收到一条 `submitted`。非法边抛错回滚整个事务，不沿用投影守卫的静默跳过
+- **账本投影与工具侧改接**（94396c13 + 5b5876be）：`ledgerSettleDispatch` 的 `outcome === 'completed'` 从 `submitRun` 改调落定函数，落定前先按任务口径预检未决请求，命中则转 `waiting_human`（答复后经既有续跑链续跑——该形态已由修复波 F-R2 改为同事务改绑会话级后落定，见下）；账本行已是 `submitted` 的幂等闸改为不变量违例——记 warn 后零写入。`submitRun` 对派发来源在入口直接转落定函数（D13；P1 过渡期子 agent 仍看得到 `submit_task`）。删除三处只为「待验收」存在的分支：task-end 的「dispatch 行已提交——迟到 task-end 是重复钩子」、`request_human` 代问闸的「已提交待验收的链在落卡前拒绝」（11-26 的 AL-R34）与 `autoTask` 的 `submitted` 特判。用户任务的提交 / 验收 / 打回路径逐字不变
+- **周期判定、收尾提醒、交接行与汇总卡收口**（f8169a9c + 99e05f9a + 41d89955 + 90e99987 + 7d731fb7 + ef7f592f）：`cycle-guard` 的未决态去掉 `submitted`——「未表态」只剩在途、等主 agent 裁决、等用户答复三类，派发链停在 `submitted` 按不变量违例处理（warn 留痕、按已表态处理，不楔死周期）；周期闭合不再有「未获验收结论，升级人工」这一判定（11-26 的 D15）；收尾提醒与交接行不再有「已提交待验收」这一支（D22），「【待验收】」交接行停止生产（交接行标记的写入类型收窄为 `waiting_leader` / `waiting_user`，读取路径保留——历史行照常渲染）；汇总卡的完成链由「验收通过」改记「已返回」，随周期闭合仍未落定的兜底由「周期闭合时未获验收结论，升级人工」改为「周期闭合时仍未落定，升级人工」，stat 行由「N 验收 / N 驳回」改为「N 已返回 / N 未完成」。会话列表注意态删掉 `dispatchSubmitted` 与「验收中」徽标——主进程类型、`renderer/src/ipc/types.d.ts`、`electron/src/preload/index.ts` 三处镜像一并删（预加载层是手写返回类型，漏删时 typecheck 不报）；存量 / 违例形态的 dispatch `submitted` 行在注意态里显式跳过、不计入任何标记，但不在 SQL 里整体排除 dispatch（失败的派发链仍带出 `failed`）
+- **回执尾部与队长侧文案**（d944a7fd；行为零改动）：完成回执的尾部由「该子 agent 已提交交付，等待你验收：通过用 accept_task…打回用 reject_task…」改为「该子 agent 已交回结果。如需追问或返工，使用 dispatch_followup(<taskId>)；本通知已持久化到会话历史。」；派出确认文案去掉结尾的「该子 agent 提交后需要你验收（accept_task / reject_task）。」；`wait_chains` 的完成附注改为「该子 agent 已交回结果；需要追问或返工，使用 dispatch_followup(<taskId>)。」；队长提示（`prompt-hints.ts`）改为「子 agent 交回的结果由你判断是否可用：需要返工或追问，用 dispatch_followup(taskId, …)」。需裁决 / 失败 / 已被停止的回执尾部不变
+- **子 agent 条目终态文案**（45d86a63）：`completed` 的显示由「已验收」改为「已返回」（D14——从 P3 提前到 P1：链直接完成后仍显示「已验收」会误导）；迁移后的存量链同样显示「已返回」
+
+### 修复的缺陷：失败回执（设计 §5.2「顺带修一个既有缺陷」、D12）
+- **子 agent 调了 `fail_task`，回执却报「已完成」**（e27a668e + 785c0a5e 评审修复）：回合内调用了 `fail_task`（任务行与 run 已落 `failed`）但终文非空时，回合末的回执仍按 `completed` 投递——判定只看终文。`fail_task` 是子 agent 的失败通道，回执报完成则该通道形同虚设，主 agent 会收到「已完成」。改为：判定抽到单点纯函数 `electron/src/main/agent/dispatch-reply-status.ts`，判定序「调过 `request_adjudication` → `needs_input`；调过 `fail_task` 或提前中止 → `failed`；终文非空 → `completed`；其余 → `failed`」。配套接线：`RuntimeContext` 加同形信号字段、`toolCtx` 传播点透传（不加则生产链上信号到不了收尾处，修复是死代码）。回归锁：判定表 7 行 + 接线锁（源码正则）+ 回合级行为锁（真实 `runTaskChatLoop`，拆掉接线即红）
+
+### 修复的缺陷：整分支评审的两条 Important（设计附录 D 的 F-R1、F-R2）
+- **队长对已交回的链代问用户，答复被静默吞掉**（9d60c493，F-R1）：`requestHumanFromAgent` 对显式 `relatedTaskId` 不看终态，问题卡落在已 `completed` 的链上；用户答复时 `answerHuman` 的上下文存活性判定为假（任务终态且无活动 run），只落「已答复」、不注入不投递——卡片显示已答复，队长永远收不到。改为：显式 `relatedTaskId` 指向**已终态**的任务（任何来源）时落会话级卡（`task_id` / `run_id` 均 NULL），`cycleRef` / `contextNote` 照旧；被问链非终态时绑定行为不变，`answerHuman` 的 `live` 判定不动（它锁着「终态任务的迟到答复不惊动会话」）。回归锁：`adjudication-tool.test.ts` 4d（真库 + 投递桩，先红后绿——修前答复投递为空）
+- **「完成回执 + 未决卡」的结局很糟**（9d60c493，F-R2，取代 T2-R3）：完成回执到达时任务上仍有未决的非验收人工请求（只绑 task 的插件 `tool_gate` 行，或绑在本 run / 旧 run 上的提问、授权卡），旧实现把链转去 `waiting_human`——主 agent 收到的是「已完成」回执而链卡显示「等待答复」；用户答复后 `resumeFromWaiting` 把 run 翻回 `running` 却没有子 agent 在跑（被并发闸门的库口径数成在跑、占该供应商一个名额，约 15 分钟后被孤儿扫描标成 `interrupted` 并落「可续派」里程碑）；一直不答复则永久等待、子 agent runtime 常驻、会话不可删除。改为：不再转等待——`completeDispatchChain` 增可选项 `rebindPendingRequests`，为 true 时在落定的**同一事务**里把这些请求改绑为会话级（repo 层 `detachPendingNonAcceptanceByTask`：`task_id` / `run_id` 置空、仍 `pending`；唯一调用方是落定函数，`write-path-consolidation.test.ts` 加了 grep 锁），链照常完成；用户的答复因 `task_id` 为空而恒 live，照常送达主 agent，由主 agent 决定是否 `dispatch_followup`。缺省 false 时落定函数行为不变（`submitRun` 派发入口照旧人话拒绝带未决请求的链）。不新增 `human:changed` 事件种类（那是 IPC 契约）。回归锁：`lifecycle-runs-dispatch-complete.test.ts`（改绑 + 同事务回滚 + 空输入）、`dispatch-task-ledger.test.ts`（只绑 task 的 `tool_gate`、绑旧 run 的 `question`、usage 不双计，先红后绿）
+
+### 存量数据：迁移 089（设计 §6）
+- **迁移 089**（fb0626d2）：`origin='dispatch' AND status='submitted'` 的任务行 → `completed`（`completed_at` / `accepted_at` 取既有值，缺则 `submitted_at`，再缺则当前时间）；这些任务里 `status='submitted'` 的 run → `accepted` 并补 `ended_at`。裸 SQL、不经状态机（写路径红线的唯一例外：一次性数据迁移，先例 082）；按集合写、幂等——两段 UPDATE 的 WHERE 都钉住 `submitted`，重复执行触碰 0 行。先改 `task_runs` 再改 `tasks`（run 侧的子查询依赖任务行仍是 `submitted`）。用户任务（`origin ∈ {user, peer_draft}`）不碰
+- **升级提示**：合并后**首次启动会执行迁移 089**，建议先备份真实库（如把 `~/.momo-studio/state.db` 另存为 `state.db.pre-<特性>-<时间戳>.bak` 之类的副本）。迁移会把库里**所有停在「待验收」的派发链一次性改为已完成**——其中可能有主 agent 并不满意的；它们的回执仍在会话里，随时可以 `dispatch_followup` 续派（终态行可复活）。迁移已在真实库的一致性副本上预演（`sqlite3 .backup` 取快照后执行，原库只读）：27 条停在待验收的派发行全部收口为已完成，对应的 27 个 run 变 `accepted` 并补上结束时间；第二次执行触碰 0 行；用户任务 0 条被动；外键与完整性检查通过；挂在派发任务上的待答复验收单为 0（不会留下孤儿验收卡）。另：真实库里既有的 25 条已完成派发行中有 21 条缺 `completed_at` / `accepted_at`（生命周期 v2 之前的历史数据，迁移 081 未回填）——本次不处理
+
+### 测试
+- 新增与改写的回归锁（对应设计 §7 的锁 1、2、9、10、12、14）：`electron/tests/task/lifecycle-runs-dispatch-complete.test.ts`（落定函数 16 用例：事务原子性、只发最终事件、中间态不发插件事件、前置拒绝、两条禁止项——不调 `emitRemoteIntervene` / `spawnNextInstanceIfRecurring`）；`lifecycle-runs-submit.test.ts` ⑥、`dispatch-task-ledger.test.ts`（+3，含只绑 task 的未决请求）、`acceptance-routing.test.ts` ①（账本投影与工具侧改接）；`electron/tests/agent/dispatch-reply-status.test.ts`、`adjudication-tool.test.ts` 的回合级修复锁、`tools/task-tools.test.ts`（失败回执，先红后绿）；`cycle-closing-guard.test.ts`（+2）、`receipt-delivery.test.ts`（+2，含历史兼容）、`cycle-summary.test.ts`、`human-ipc.test.ts`、`RoomList.test.tsx`（周期与注意态收口）；`electron/tests/storage/migration-089-dispatch-chain-settle.test.ts`（迁移幂等；088 测试的末位哨兵随之移交）；`renderer/src/lib/locate-message.test.ts`（历史兼容锁：「【待验收】」前缀的交接行仍按原样识别，删前缀必红）、`sub-agent-entry.test.ts` / `SubAgentEntry.test.tsx`（「已返回」）。既有测试里锁着「链交付后停在 `submitted`」「wake 回合驱动 `accept_task`」的旧断言按新语义改写（不删、不 skip、不放宽）
+- **全量验证**（HEAD `45d86a63`）：根 typecheck 双 workspace 通过；electron 全量 **683 文件 passed | 2 skipped（685）/ 7117 用例 passed | 10 skipped（7127）**、renderer **277 文件 / 3999 用例全绿**（electron 经 `hg.sh` 护栏 + `electron/scripts/test.mjs` 跑在 Electron 二进制 node 模式，HOME / TMPDIR 指向一次性目录）；两套日志零处真实用户数据路径；vitest 孤儿进程 0。renderer 全量 lint 2 error / 9 warning、electron 0，与既有基线一致（两处 error 仍是 `RightDock.tsx` 未用导入 `PanelBottomOpen`、`ResumeNotice.tsx` 未用函数 `dismissIfTerminal`）
+- **整分支评审修复波新增的回归锁**（9d60c493 / 14fc7078）：`adjudication-tool.test.ts` 4d；`lifecycle-runs-dispatch-complete.test.ts` +3（改绑、同事务回滚、空输入）；`dispatch-task-ledger.test.ts` +1（两条「转等待」旧锁按新语义改写，新增绑旧 run 的 `question` 形态）；`write-path-consolidation.test.ts` +1（改绑函数只从 lifecycle-runs 调用）；`migration-089-dispatch-chain-settle.test.ts` +4（run 缺失 / `submitted_at` 为空 / 已归档 / run 侧幂等鉴别力；空输入用例补无关行 `updated_at` 不变）。`cycle-idle-edge.test.ts` 与 `cycle-closing-guard.test.ts` 各一条「等用户答复、未登记问题包」用例换载到仍在生产的载体（链先因 `manual_action` 代问挂起，其后的 completed 回执由「run 已等待中」幂等闸承接）——原载体「run 仍 running 时 completed 回执转等待」随 F-R2 退役
+- **修复波后的全量**（HEAD `14fc7078`）：根 typecheck 双 workspace 通过；electron 全量 **683 文件 passed | 2 skipped（685）/ 7127 用例 passed | 10 skipped（7137）**、renderer **277 文件 / 3999 用例全绿**（命令同上）；两套日志零处真实用户数据路径；vitest 孤儿进程 0；lint 与基线一致（electron 0、renderer 2 error / 9 warning）
+
+### 已知限制
+- 子 agent 终文为空且未调工具的回合按既有规则记失败（未改）：结果只留在工具调用里、没有最后一条回复时，主 agent 收到的是失败而不是完成
+- P1 过渡期：子 agent 仍看得到 `submit_task` / `complete_task`，对派发链调用时直接完成，但工具返回值仍回报 `status: 'submitted'`；`accept_task` / `reject_task` 两个工具仍存在（对派发链已不可达——机械闸只拦 `origin=user`，对 `peer_draft` 任务仍可成功，是既有缺口，P2 删工具即消；其工具描述仍按「队长验收 dispatch 链」措辞）——两者都由 P2（协作机制按角色注入）处理
+- P1 过渡期：子 agent 调 `submit_task` 后终文为空时，回执按 `failed` 投递而链已 `completed`（账本行已完成、主 agent 收到的是「失败」）——主 agent 可能对已完成的链重派一次；只存在于 P1→P2 窗口，P2 起子 agent 看不到 `submit_task`，路径随之消失（修复波只记文档，未改代码）
+- 泳道相位 `deriveLanePhase` 的 `submitted` 分支与界面 `STATUS_TO_LANE_PHASE.submitted` 映射对派发链已不可达，留给 P3
+- 迁移运行器不包事务（既有行为）：迁移 089 的两条 UPDATE 之间若中断，下次启动重跑后终态一致
+- 链完成时任务上仍有未决的提问 / 授权卡（只绑 task 的插件 `tool_gate` 行，或绑在本 run / 旧 run 上的提问、授权卡）→ 改绑会话级、链照常完成（整分支评审 F-R2，取代 T2-R3）：落定的同一事务里把这些请求的 `task_id` / `run_id` 置空、仍 `pending`；答复照常送达主 agent，由主 agent 决定是否 `dispatch_followup`。已知瑕疵：卡片上的链 chip 会 stale 到面板下次刷新（不发 `human:changed`——请求仍在同一会话、仍 `pending`）
+- 子 agent 若对**另一条**活动任务调用 `fail_task`（`fail_task` 的 `taskId` 是模型给的实参），本链的回执会被误报为失败——失败信号不绑定本链任务；触发条件罕见，被误报的链可以 `dispatch_followup` 续派；收紧方案延后到整分支评审与 P2 再裁（控制方裁定 T3-R2）
+
 ## [未发布] — 派发按供应商并发上限（派发准入闸门 + 重试抖动）
 
 依据 spec `docs/specs/2026-11-28-dispatch-provider-concurrency-design.md`（每个模型供应商一个并发上限：主进程在启动子任务之前按供应商数正在执行的派发，超出的**排队**、有空位自动开始，`dispatch` 照旧立即返回；实施期与设计不一致之处见其附录 D，DPC-R1–DPC-R18），实施计划 `docs/plans/2026-11-28-dispatch-provider-concurrency.md`（十三任务：Task 1 界面预览为用户确认点，Task 2–11 实现，Task 12 文档，Task 13 全量验证；计划在实施期有两次派单前修订——562876d9 闸门接口补 `isRunning` / `queuedTaskIds` / 队列变化监听，ac0f17d7 界面任务按用户确认的预览定值重写）。**用户裁定三条**：上限按供应商各一个数、不做全局共享；走方案 1（派发准入闸门），不做模型请求信号量；配额续跑的派发也受上限约束，走轻量兜底（按数据库口径计数，不并入闸门队列）。**与既有文档的关系**：不改变 11-26 自主主 agent 设计的任何语义（其附录 C 的 AL-R43 为指向本设计的修订记录）。**整分支评审与修复波**（2026-11-29）：整分支评审（`7c781a2d..72c5ca72`，结论「修复后可合入」——Critical 0 / Important 5 / Minor 12）之后一轮修复波（`608dd6c8` / `7132c654` / `8bcf53f2` / `a8638a88`）及其补充修复（`4344a865`——修复波复审在修复后的代码上复现的三个窄窗口残留），行为变更与新增用例在下文各条标注，设计修订见附录 D 的 DPC-R15–R18（补充修复就地修订 R15 / R16 / R17），未修的开放项见其文末「已知遗留」。

@@ -15,7 +15,7 @@ import { WarmPool } from '../../src/main/agent/warm-pool';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { getTask, insertTask } from '../../src/main/storage/tasks/repo';
 import { insertSession } from '../../src/main/storage/sessions/repo';
-import { startRun, submitRun, acceptTask } from '../../src/main/task/lifecycle-runs';
+import { startRun, submitRun } from '../../src/main/task/lifecycle-runs';
 import type { ChildProcess } from 'node:child_process';
 
 // 与 agent-runner.test.ts 同法：extraction 最小 mock，防真实提取链跨模块写测试库
@@ -228,9 +228,9 @@ describe('AgentRunner task-end 配额自动续跑（C1 配额分支）', () => {
       .prepare(`UPDATE tasks SET routing_json = ? WHERE id = ?`)
       .run(JSON.stringify({ quotaRetryCount: 1 }), TASK_ID);
     const child = await executeOnRunner();
-    // 续跑轮 agent 调 submit_task + 验收通过（v2 两段式完成链）先行落终态
+    // 续跑轮 agent 交回（submitRun 入口直转落定函数，2026-11-29 设计 D13——
+    // 交回即完成，不再有 acceptTask 第二段）先行落终态
     await submitRun(TASK_ID, { summary: '续跑轮交付' });
-    await acceptTask(TASK_ID);
     expect(getTask(TASK_ID)!.status).toBe('completed');
 
     getMessageHandler(child)({ type: 'task-end', streamSessionId: 'ss-quota', taskId: TASK_ID, toolCallsUsed: 2 });

@@ -601,6 +601,19 @@ describe('MentionInput #T 菜单（可激活任务）', () => {
     expect(screen.queryByText(/已暂停任务/)).not.toBeInTheDocument();
   });
 
+  // 派发链摘出任务看板 P3（Ruling P3-R1）：并发闸门排队的链是 assigned 态——不进「选择要引用的任务」
+  it('# 菜单不含 assigned 态的派发行', () => {
+    taskState.tasks = [
+      makeTask({ id: 'T-010', title: '用户排队任务', status: 'assigned', origin: 'user' }),
+      makeTask({ id: 'T-011', title: '排队中的派发链', status: 'assigned', origin: 'dispatch' }),
+    ];
+    render(<MentionInput />);
+    typeInEditor(editor(), '#T');
+    expect(screen.getByText('选择要引用的任务')).toBeInTheDocument();
+    expect(screen.getByText('#T-010 · 用户排队任务')).toBeInTheDocument();
+    expect(screen.queryByText('#T-011 · 排队中的派发链')).toBeNull();
+  });
+
   it('点击任务菜单项 → 编辑器内 task pill（data-id=任务 id）', () => {
     taskState.tasks = [makeTask({ id: 'T-001', title: '修复登录' })];
     render(<MentionInput />);

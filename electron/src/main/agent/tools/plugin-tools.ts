@@ -148,6 +148,8 @@ function catalogFor(
     categoryEmoji: '',
     defaultOn: false,
     source: 'plugin' as const,
+    // 插件工具是能力工具（用户授权后可勾选）；协作机制工具只存在于内置注册表
+    tier: 'capability' as const,
   }));
 }
 

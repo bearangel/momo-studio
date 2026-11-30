@@ -9,8 +9,9 @@
 //   - move/archive/unarchive（看板重构 Task 10）：乐观更新 + 行级回滚 +
 //     pendingMoveCount/dragging 轮询守卫（Review Focus ④）
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { useTaskStore, subscribeTaskRunChangedRefresh } from './task.store';
-import type { TaskRow } from '../ipc/types';
+import { useTaskStore, subscribeTaskRunChangedRefresh, selectBoardTasks } from './task.store';
+import { boardOrigins } from '../lib/board';
+import type { TaskOrigin, TaskRow } from '../ipc/types';
 
 const mockApi = {
   task: {
@@ -100,7 +101,13 @@ describe('task.store selectedTaskId（P2 Task 3）', () => {
   });
 });
 
-describe('task.store load（v2.3 全生命周期拉取）', () => {
+/** 两查分流（P3：load = 看板查询 + 派发链查询）：origin 含 'dispatch' 的查询回派发夹具，其余回看板夹具 */
+function listByOrigin(board: TaskRow[], dispatch: TaskRow[] = []) {
+  return async (opts?: { origin?: string[] }): Promise<TaskRow[]> =>
+    opts?.origin?.includes('dispatch') ? dispatch : board;
+}
+
+describe('task.store load（两查合并——派发链摘出任务看板 P3）', () => {
   beforeEach(() => {
     (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
     useTaskStore.setState({
@@ -110,57 +117,151 @@ describe('task.store load（v2.3 全生命周期拉取）', () => {
       error: null,
       currentWorkspaceId: null,
     });
-    mockApi.task.list.mockClear().mockResolvedValue([]);
+    mockApi.task.list.mockReset();
+    mockApi.task.list.mockImplementation(listByOrigin([]));
   });
 
-  it('load 拉全生命周期任务（不按状态过滤，created_at_desc + limit 500 保留最新 500 条）', async () => {
+  it('看板查询恒带非派发全集、派发链查询单列（两查并行，各 limit 500）', async () => {
     await useTaskStore.getState().load('ws1');
-    expect(mockApi.task.list).toHaveBeenCalledWith({ workspaceId: 'ws1', orderBy: 'created_at_desc', limit: 500 });
-  });
-
-  // 2026-11-12 看板治理：来源多选的查询级透传——全选不带 origin 键（与既有
-  // 调用方参数形状零漂移），部分选择才收窄
-  it('load 部分来源 → task.list 带 origin 键；全选/缺省 → 不带（契约）', async () => {
-    await useTaskStore.getState().load('ws1', { origin: ['user', 'peer_draft'] });
-    expect(mockApi.task.list).toHaveBeenLastCalledWith({
+    expect(mockApi.task.list).toHaveBeenCalledTimes(2);
+    expect(mockApi.task.list).toHaveBeenCalledWith({
       workspaceId: 'ws1',
       orderBy: 'created_at_desc',
       limit: 500,
-      origin: ['user', 'peer_draft'],
+      origin: [...boardOrigins()],
     });
-    await useTaskStore.getState().load('ws1', { origin: ['user', 'dispatch', 'peer_draft'] });
-    expect(mockApi.task.list).toHaveBeenLastCalledWith({
+    expect(mockApi.task.list).toHaveBeenCalledWith({
       workspaceId: 'ws1',
       orderBy: 'created_at_desc',
       limit: 500,
-    });
-    await useTaskStore.getState().load('ws1');
-    expect(mockApi.task.list).toHaveBeenLastCalledWith({
-      workspaceId: 'ws1',
-      orderBy: 'created_at_desc',
-      limit: 500,
+      origin: ['dispatch'],
     });
   });
 
-  it('load 成功后任务写入 store 且 loading 复位（含 in_progress/paused/终态）', async () => {
-    const rows = [
-      mkTask({ id: 'T-1', title: '执行中', status: 'in_progress' }),
-      mkTask({ id: 'T-2', title: '已暂停', status: 'paused' }),
-      mkTask({ id: 'T-3', title: '已完成', status: 'completed' }),
-    ];
-    mockApi.task.list.mockResolvedValue(rows);
+  it('合并后 tasks 仍含派发链（回归锁 4），按 createdAt 降序、同刻按 id 降序', async () => {
+    mockApi.task.list.mockImplementation(
+      listByOrigin(
+        [
+          mkTask({ id: 't-b1', title: 'b1', status: 'in_progress', createdAt: 300 }),
+          mkTask({ id: 't-b2', title: 'b2', status: 'draft', createdAt: 100 }),
+        ],
+        [
+          mkTask({ id: 't-d1', title: 'd1', status: 'in_progress', createdAt: 200, origin: 'dispatch' }),
+          mkTask({ id: 't-d2', title: 'd2', status: 'in_progress', createdAt: 300, origin: 'dispatch' }),
+        ],
+      ),
+    );
     await useTaskStore.getState().load('ws1');
-    expect(useTaskStore.getState().tasks).toEqual(rows);
+    // t-d2 与 t-b1 同刻：'t-d2' > 't-b1'
+    expect(useTaskStore.getState().tasks.map((t) => t.id)).toEqual(['t-d2', 't-b1', 't-d1', 't-b2']);
     expect(useTaskStore.getState().loading).toBe(false);
     expect(useTaskStore.getState().error).toBeNull();
   });
 
-  it('load 失败 → error 记录且 loading 复位（错误路径专项）', async () => {
+  it('只看平行草稿：看板查询 origin: [peer_draft]，派发链查询不变，合并后仍含派发链（Review Focus 1）', async () => {
+    mockApi.task.list.mockImplementation(
+      listByOrigin(
+        [mkTask({ id: 't-p', title: 'p', status: 'draft', origin: 'peer_draft' })],
+        [mkTask({ id: 't-d', title: 'd', status: 'in_progress', origin: 'dispatch' })],
+      ),
+    );
+    await useTaskStore.getState().load('ws1', { origin: ['peer_draft'] });
+    expect(mockApi.task.list).toHaveBeenCalledWith({
+      workspaceId: 'ws1',
+      orderBy: 'created_at_desc',
+      limit: 500,
+      origin: ['peer_draft'],
+    });
+    expect(mockApi.task.list).toHaveBeenCalledWith({
+      workspaceId: 'ws1',
+      orderBy: 'created_at_desc',
+      limit: 500,
+      origin: ['dispatch'],
+    });
+    expect(useTaskStore.getState().tasks.map((t) => t.id).sort()).toEqual(['t-d', 't-p']);
+  });
+
+  it('传入全集的另一种顺序（TaskOriginFilter.toggle 是追加）→ 归一为 boardOrigins() 的顺序', async () => {
+    await useTaskStore.getState().load('ws1', { origin: ['peer_draft', 'user'] });
+    const boardCalls = mockApi.task.list.mock.calls.map((c) => c[0]).filter((o) => !o.origin?.includes('dispatch'));
+    expect(boardCalls).toEqual([
+      { workspaceId: 'ws1', orderBy: 'created_at_desc', limit: 500, origin: [...boardOrigins()] },
+    ]);
+  });
+
+  it('看板查询的 origin 在任何入参下都不含 dispatch 且非空（含旧偏好里的 dispatch）', async () => {
+    const inputs: Array<TaskOrigin[]> = [
+      [],
+      ['user'],
+      ['peer_draft'],
+      ['dispatch'],
+      ['user', 'dispatch'],
+      ['dispatch', 'peer_draft', 'user'],
+      ['dispatch', 'dispatch'],
+    ];
+    for (const origin of inputs) {
+      mockApi.task.list.mockClear();
+      await useTaskStore.getState().load('ws1', { origin });
+      const boardCalls = mockApi.task.list.mock.calls.map((c) => c[0]).filter((o) => !o.origin?.includes('dispatch'));
+      expect(boardCalls, JSON.stringify(origin)).toHaveLength(1);
+      expect(boardCalls[0]!.origin, JSON.stringify(origin)).not.toContain('dispatch');
+      expect(boardCalls[0]!.origin!.length, JSON.stringify(origin)).toBeGreaterThan(0);
+    }
+    mockApi.task.list.mockClear();
+    await useTaskStore.getState().load('ws1');
+    expect(
+      mockApi.task.list.mock.calls.map((c) => c[0]).filter((o) => !o.origin?.includes('dispatch'))[0]!.origin,
+    ).toEqual([...boardOrigins()]);
+  });
+
+  it('任一查询失败：error 置位、tasks 不变（错误路径专项）', async () => {
+    // store 已在 ws1（否则 load 的工作区切换重置会清掉保留行——那不是本用例要测的路径）
+    useTaskStore.setState({
+      currentWorkspaceId: 'ws1',
+      tasks: [mkTask({ id: 'T-keep', title: '保留', status: 'draft' })],
+    });
+    mockApi.task.list.mockImplementation(async (opts?: { origin?: string[] }) => {
+      if (opts?.origin?.includes('dispatch')) throw new Error('派发链查询 IPC 异常');
+      return [];
+    });
+    await useTaskStore.getState().load('ws1');
+    expect(useTaskStore.getState().error).toBe('派发链查询 IPC 异常');
+    expect(useTaskStore.getState().loading).toBe(false);
+    expect(useTaskStore.getState().tasks.map((t) => t.id)).toEqual(['T-keep']);
+  });
+
+  it('load 失败 → error 记录且 loading 复位（两查都失败）', async () => {
     mockApi.task.list.mockRejectedValue(new Error('IPC 异常'));
     await useTaskStore.getState().load('ws1');
     expect(useTaskStore.getState().error).toBe('IPC 异常');
     expect(useTaskStore.getState().loading).toBe(false);
     expect(useTaskStore.getState().tasks).toEqual([]);
+  });
+});
+
+describe('selectBoardTasks（看板派生选择器——派发链摘出任务看板 P3）', () => {
+  it('任意数据下不含 origin = dispatch', () => {
+    const user = mkTask({ id: 'u', title: 'u', status: 'draft' });
+    const peer = mkTask({ id: 'p', title: 'p', status: 'draft', origin: 'peer_draft' });
+    const chain = mkTask({ id: 'd', title: 'd', status: 'in_progress', origin: 'dispatch' });
+    const stateWith = (tasks: TaskRow[]): Parameters<typeof selectBoardTasks>[0] => ({
+      ...useTaskStore.getState(),
+      tasks,
+    });
+    expect(selectBoardTasks(stateWith([user, chain, peer, chain])).map((t) => t.id)).toEqual(['u', 'p']);
+    expect(selectBoardTasks(stateWith([]))).toEqual([]);
+  });
+
+  it('tasks 引用不变 → 同一结果引用；引用变了 → 新引用', () => {
+    const tasks = [mkTask({ id: 'u', title: 'u', status: 'draft' })];
+    const stateWith = (rows: TaskRow[]): Parameters<typeof selectBoardTasks>[0] => ({
+      ...useTaskStore.getState(),
+      tasks: rows,
+    });
+    const state = stateWith(tasks);
+    expect(selectBoardTasks(state)).toBe(selectBoardTasks(state));
+    const next = stateWith([...tasks]);
+    expect(selectBoardTasks(next)).not.toBe(selectBoardTasks(state));
   });
 });
 
@@ -184,12 +285,12 @@ describe('task.store — workspace 切换重置（看板隔离回归锁）', () 
 
   it('load 不同 workspace 时清空旧任务并重置 selectedTaskId', async () => {
     const ws1Rows = [mkTask({ id: 'T-1', title: 'ws1 任务', status: 'in_progress' })];
-    mockApi.task.list.mockResolvedValue(ws1Rows);
+    mockApi.task.list.mockImplementation(listByOrigin(ws1Rows));
     await useTaskStore.getState().load('ws1');
     useTaskStore.getState().setSelectedTaskId('T-1');
 
     const ws2Rows = [mkTask({ id: 'T-9', title: 'ws2 任务', status: 'pending', workspaceId: 'ws2' })];
-    mockApi.task.list.mockResolvedValue(ws2Rows);
+    mockApi.task.list.mockImplementation(listByOrigin(ws2Rows));
     await useTaskStore.getState().load('ws2');
 
     expect(useTaskStore.getState().selectedTaskId).toBeNull();
@@ -197,7 +298,7 @@ describe('task.store — workspace 切换重置（看板隔离回归锁）', () 
   });
 
   it('load 同一 workspace 重复调用保留 selectedTaskId（刷新不清选中）', async () => {
-    mockApi.task.list.mockResolvedValue([mkTask({ id: 'T-1', title: '任务', status: 'draft' })]);
+    mockApi.task.list.mockImplementation(listByOrigin([mkTask({ id: 'T-1', title: '任务', status: 'draft' })]));
     await useTaskStore.getState().load('ws1');
     useTaskStore.getState().setSelectedTaskId('T-1');
 

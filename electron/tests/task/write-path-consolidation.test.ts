@@ -6,9 +6,13 @@
 // 1) grep 级断言（读源码字符串）：electron/src/main 除白名单外，
 //    - 无 transitionTaskStatus( 直调
 //    - 无 updateTask( 且实参段含 status patch
+//    - 无 detachPendingNonAcceptanceByTask( 直调（人工请求改绑只经 lifecycle-runs；
+//      定义所在的 repo 与 lifecycle-runs 本身除外）
 //    白名单（逐条裁定依据）：
 //    - storage/tasks/repo.ts —— transitionTaskStatus / updateTask 的实现本身
-//    - task/lifecycle-runs.ts —— 生命周期服务单点（projectTaskStatus 内部唯一通道）
+//    - task/lifecycle-runs.ts —— 生命周期服务单点（服务内的两条通道：投影守卫
+//      projectTaskStatus 与严格契约的 transitionTaskStatus 直调——后者用于
+//      completeDispatchChain / pauseForTask / markTaskCancelled 等非法边应抛错的路径）
 //    - task/lifecycle.ts —— 既有通道（resumePausedTask 的 K7-5 恢复转换；
 //      cancelTask / kickoff 失败已收敛至服务函数，仅 resume 保留直调）
 //    - task/starter.ts —— 启动服务原语本体（Task 9 裁定：startTask 事务内的
@@ -18,7 +22,7 @@
 //    - task/dispatcher.ts —— 2.1 未接线预留（消费面矩阵 R12/R25 裁定：
 //      接线时随服务原语对齐，不提前改造）
 // 2) 行为级：ipc task:transition(id,'completed') → 人话拒（指路 task:submit/accept/reject）
-// 3) 行为级：dispatch ledger settle completed → submitRun + auto_accept 直达 completed
+// 3) 行为级：dispatch ledger settle completed → 落定函数直达 completed（交回即完成，无验收卡）
 // 4) 行为级：stopAgentRuntime → 任务 paused + 活动 run 状态不动（§6.6 暂停不停 run）
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
@@ -137,6 +141,27 @@ describe('写路径收敛锁（§9.3 grep 级）', () => {
     }
     expect(offenders, `以下调用点绕过生命周期服务直写任务状态：\n${offenders.join('\n')}`).toEqual([]);
   });
+
+  it('detachPendingNonAcceptanceByTask(（人工请求改绑）只从 lifecycle-runs 调用——写路径红线：人工请求的写入只经 lifecycle-runs', () => {
+    // 整分支评审 F-R2 引入的 repo 层改绑函数：只改绑定列（task_id / run_id）、
+    // 不改 status，但同属人工请求的写路径——唯一调用方是
+    // lifecycle-runs.completeDispatchChain（与落定同事务）
+    const allowed = ['storage/tasks/human-requests-repo.ts', 'task/lifecycle-runs.ts'];
+    const offenders: string[] = [];
+    for (const rel of files) {
+      if (allowed.includes(rel)) continue;
+      const code = stripLineComments(fs.readFileSync(path.join(SRC_ROOT, rel), 'utf8'));
+      if (/detachPendingNonAcceptanceByTask\(/.test(code)) offenders.push(rel);
+    }
+    expect(offenders, `以下文件绕过生命周期服务直调人工请求改绑：${offenders.join(', ')}`).toEqual([]);
+    // 锁不空转：定义在 repo、调用在 lifecycle-runs（函数改名后这两条先红）
+    const repoSrc = stripLineComments(
+      fs.readFileSync(path.join(SRC_ROOT, 'storage/tasks/human-requests-repo.ts'), 'utf8'),
+    );
+    const svcSrc = stripLineComments(fs.readFileSync(path.join(SRC_ROOT, 'task/lifecycle-runs.ts'), 'utf8'));
+    expect(repoSrc).toContain('export function detachPendingNonAcceptanceByTask(');
+    expect(svcSrc).toContain('detachPendingNonAcceptanceByTask(');
+  });
 });
 
 // ── 2-4) 行为级断言 ────────────────────────────────────────────────────────
@@ -204,8 +229,8 @@ describe('task:transition 白名单收窄（§9.3 行9）', () => {
   });
 });
 
-describe('dispatch ledger settle completed → 提交验收单点', () => {
-  it('origin=dispatch（P2 §5.4）：settle completed → submitted（验收归队长），不建用户验收卡', () => {
+describe('dispatch ledger settle completed → 生命周期落定单点', () => {
+  it('origin=dispatch：settle completed → 任务 completed + run accepted（交回即完成），不建用户验收卡', () => {
     ledgerInsertDispatch({
       taskId: 'wp-chain-1',
       body: '写收敛锁用例',
@@ -213,14 +238,14 @@ describe('dispatch ledger settle completed → 提交验收单点', () => {
       subAssignmentId: 'inst-sub',
       sessionId,
     });
-    expect(getTask('wp-chain-1')!.autoAccept, 'dispatch 簿记行生而 auto_accept（spec §6.9；P2 §5.4 后该旗标让位 origin 判定）').toBe(true);
+    expect(getTask('wp-chain-1')!.autoAccept, 'dispatch 簿记行生而 auto_accept（spec §6.9；交回即完成后该旗标不再参与派发链落定）').toBe(true);
 
     ledgerSettleDispatch('wp-chain-1', 'completed', '交付完成');
 
-    // 提交仍走 submitRun 单点——dispatch 分流：停 submitted 等队长 accept_task
-    expect(getTask('wp-chain-1')!.status).toBe('submitted');
-    expect(getActiveRun('wp-chain-1')!.status).toBe('submitted');
-    // 队长不是 human——无 acceptance 用户卡（PM 投递由 sink 承接，见 acceptance-routing.test）
+    // 落定走 completeDispatchChain 单点（提交与自动验收同事务）——事件流/行快照
+    // 看不到 submitted，无验收卡（2026-11-29 设计 §5.2/D1）
+    expect(getTask('wp-chain-1')!.status).toBe('completed');
+    expect(getActiveRun('wp-chain-1')).toBeNull();
     expect(listByTask('wp-chain-1')).toHaveLength(0);
   });
 });
