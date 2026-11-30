@@ -815,7 +815,7 @@ ${skillIndex}`
     tools,
     config.allowedTools,
     config.deniedTools,
-  ).filter((t) => !MECHANISM_TOOL_NAMES.includes(t.name));
+  ).filter((t) => !MECHANISM_TOOL_NAMES.has(t.name));
 
   return {
     wsFs,

@@ -45,6 +45,24 @@ interface PluginGroup {
 }
 type Group = BuiltinGroup | PluginGroup;
 
+/**
+ * 勾选列表的「合并行」：键工具在列表里代表自己 + 伴随工具，伴随工具不单列一行
+ * （派发链摘出任务看板 P2）：「在看板上建任务」必带「可派发成员」——建任务时要能列出
+ * 可指派的对象，两者在用户眼里是一件事。组内计数按可见行数计。
+ */
+const ROW_COMPANIONS: ReadonlyMap<string, readonly string[]> = new Map([
+  ['create_task', ['list_delegation_targets']],
+]);
+const COMPANION_ONLY: ReadonlySet<string> = new Set([...ROW_COMPANIONS.values()].flat());
+/** 一行代表的全部工具名（键工具 + 伴随工具） */
+function rowToolNames(tool: string): string[] {
+  return [tool, ...(ROW_COMPANIONS.get(tool) ?? [])];
+}
+/** 内置组的可见行 = 组内工具去掉只作伴随的工具 */
+function groupRows(group: BuiltinGroup): string[] {
+  return group.tools.filter((t) => !COMPANION_ONLY.has(t));
+}
+
 /** 搜索命中（不区分大小写；空串全放行） */
 function matchesQuery(query: string, fields: string[]): boolean {
   const needle = query.trim().toLowerCase();
@@ -111,10 +129,16 @@ export function ToolPickerPanel({
   /** 组内可见条目：搜索时空组隐藏、组名命中全显、否则只显命中工具 */
   function visibleTools(group: Group): string[] | PluginToolInfo[] {
     if (group.kind === 'builtin') {
-      if (!searching) return group.tools;
-      if (matchesQuery(query, [group.label])) return group.tools;
-      return group.tools.filter(
-        (t) => matchesQuery(query, [catalog?.displayName(t) ?? t, t]),
+      const rows = groupRows(group);
+      if (!searching) return rows;
+      if (matchesQuery(query, [group.label])) return rows;
+      // 伴随工具的中英文名并入该行的搜索字段（搜「可派发成员」命中「在看板上建任务」行）
+      return rows.filter((t) =>
+        matchesQuery(query, [
+          catalog?.displayName(t) ?? t,
+          t,
+          ...rowToolNames(t).slice(1).map((n) => catalog?.displayName(n) ?? n),
+        ]),
       );
     }
     if (!searching) return group.tools;
@@ -173,8 +197,12 @@ export function ToolPickerPanel({
               ? new Set(value)
               : new Set(pluginChecked ?? []);
           const groupKeys: string[] =
-            group.kind === 'builtin' ? group.tools : group.tools.map((t) => t.fullName);
-          const checkedCount = groupKeys.filter((k) => checkedSet.has(k)).length;
+            group.kind === 'builtin' ? groupRows(group) : group.tools.map((t) => t.fullName);
+          const checkedCount = groupKeys.filter((k) =>
+            group.kind === 'builtin'
+              ? rowToolNames(k).every((t) => checkedSet.has(t))
+              : checkedSet.has(k),
+          ).length;
           const all = groupKeys.length > 0 && checkedCount === groupKeys.length;
           const some = checkedCount > 0 && !all;
           const groupAria =
@@ -249,13 +277,13 @@ export function ToolPickerPanel({
                           <input
                             type="checkbox"
                             aria-label={`${display}（${tool}）`}
-                            checked={value.includes(tool)}
+                            checked={rowToolNames(tool).every((t) => value.includes(t))}
                             disabled={disabled}
                             onChange={(e) =>
                               onChange(
                                 e.target.checked
-                                  ? [...value, tool]
-                                  : value.filter((t) => t !== tool),
+                                  ? [...value, ...rowToolNames(tool).filter((t) => !value.includes(t))]
+                                  : value.filter((t) => !rowToolNames(tool).includes(t)),
                               )
                             }
                           />
@@ -293,6 +321,10 @@ export function ToolPickerPanel({
         )}
       </div>
 
+      {/* 协作机制工具不进勾选列表——由平台按运行时角色注入（派发链摘出任务看板 P2 §5.3） */}
+      <div className="px-1 text-xs text-tertiary">
+        派发、追问、交回结果、提问、报告失败由平台按角色自动提供，无需配置。
+      </div>
       {quickActions && (
         <div className="mt-1 flex gap-1">
           <button

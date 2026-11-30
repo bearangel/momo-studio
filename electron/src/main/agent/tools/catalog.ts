@@ -13,6 +13,18 @@ export function buildToolCatalog(): ToolCatalogEntry[] {
   return unconditionalModules().flatMap((m) => m.getCatalog());
 }
 
+// 协作机制工具名单与层类型从叶子模块再导出（唯一真相源在 catalog-entry.ts——
+// 不能 import 本模块的消费方直接读叶子）
+export { MECHANISM_TOOL_NAMES, type ToolTier } from './catalog-entry';
+
+/**
+ * 可勾选目录 = 只含能力工具（派发链摘出任务看板 P2 §5.3）：tools:getCatalog 由此下发，
+ * 编辑器里不出现协作机制工具——它们由平台按运行时角色注入，不提供勾选。
+ */
+export function selectableToolCatalog(): ToolCatalogEntry[] {
+  return buildToolCatalog().filter((e) => e.tier !== 'mechanism');
+}
+
 /** 全部内置工具名全集（派生自 buildToolCatalog，模块注册顺序） */
 export const ALL_BUILTIN_TOOLS: string[] = buildToolCatalog().map((e) => e.name);
 

@@ -37,6 +37,7 @@ import {
   hasActiveBoardTask,
   MECHANISM_TOOLS_BY_ROLE,
   mechanismToolsFor,
+  MECHANISM_TOOL_NAMES,
 } from '../../src/main/agent/runtime-roles';
 
 const tmpRoot = path.join(
@@ -343,5 +344,15 @@ describe('hasActiveBoardTask ↔ startTask 契约（真实任务启动入口写�
 
     expect(hasActiveBoardTask({ sessionId: result.executionSessionId, agentInstanceId: 'leader1' })).toBe(true);
     expect(hasActiveBoardTask({ sessionId: result.executionSessionId, agentInstanceId: 'member1' })).toBe(false);
+  });
+});
+
+describe('角色工具表与目录分层名单的关系（派发链摘出任务看板 P2 Task 5）', () => {
+  it('各角色表内的名字都在 MECHANISM_TOOL_NAMES 里（目录层标 mechanism 的恰是角色表会用到的）', () => {
+    for (const role of ['leader', 'sub_agent', 'executor'] as const) {
+      for (const tool of MECHANISM_TOOLS_BY_ROLE[role]) {
+        expect(MECHANISM_TOOL_NAMES.has(tool), `${role} 表内的 ${tool} 不在名单里`).toBe(true);
+      }
+    }
   });
 });

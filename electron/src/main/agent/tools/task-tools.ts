@@ -841,12 +841,12 @@ const TASK_CATALOG_META: Record<string, ToolMeta> = {
   // brief/spec Tier 表未及的既有工具（getDefs 一一对应契约强制补齐；只读、不入 Tier 1）：
   list_task_groups: { displayName: '任务分组', category: '任务', categoryEmoji: '🗃️', defaultOn: false },
   list_workgroups: { displayName: '工作组清单', category: '任务', categoryEmoji: '🗃️', defaultOn: true },
-  create_task: { displayName: '创建任务', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
-  request_human: { displayName: '人工请求', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
-  request_adjudication: { displayName: '裁决请求', category: '任务', categoryEmoji: '🗃️', defaultOn: false },
-  submit_task: { displayName: '提交验收', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
-  complete_task: { displayName: '完成任务', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
-  fail_task: { displayName: '标记失败', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
+  create_task: { displayName: '在看板上建任务', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
+  request_human: { displayName: '人工请求', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更', tier: 'mechanism' },
+  request_adjudication: { displayName: '裁决请求', category: '任务', categoryEmoji: '🗃️', defaultOn: false, tier: 'mechanism' },
+  submit_task: { displayName: '提交验收', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更', tier: 'mechanism' },
+  complete_task: { displayName: '完成任务', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更', tier: 'mechanism' },
+  fail_task: { displayName: '标记失败', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更', tier: 'mechanism' },
 };
 
 export class TaskTools implements ToolModule {

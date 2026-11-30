@@ -221,3 +221,51 @@ describe('ToolPickerPanel — 快捷按钮与状态', () => {
     expect(await screen.findByText('工具目录加载失败：IPC 不可用')).toBeInTheDocument();
   });
 });
+
+// ── 协作机制工具不进勾选列表（派发链摘出任务看板 P2 §5.3）──
+describe('ToolPickerPanel — 目录只含能力工具；「在看板上建任务」合并一项；底部说明行', () => {
+  const TASK_CATALOG: ToolCatalogEntry[] = [
+    { name: 'read_file', displayName: '读取文件', description: '读文件', category: '文件', categoryEmoji: '📁', defaultOn: true },
+    { name: 'create_task', displayName: '在看板上建任务', description: '在任务看板上建任务', category: '任务', categoryEmoji: '🗃️', defaultOn: false },
+    { name: 'list_delegation_targets', displayName: '可派发成员', description: '列出可指派的对象', category: '任务', categoryEmoji: '🗃️', defaultOn: false },
+    { name: 'read_task', displayName: '读取任务', description: '读任务', category: '任务', categoryEmoji: '🗃️', defaultOn: true },
+  ];
+
+  it('目录载荷不含机制工具时面板照常渲染；任务组计数按可见行数计（可派发成员不单列一行）', async () => {
+    getCatalog.mockResolvedValue(TASK_CATALOG);
+    await renderPanel({ value: ['create_task', 'list_delegation_targets'], onChange: vi.fn() });
+    await screen.findByRole('button', { name: '任务 分组' });
+    expect(screen.getByText('1/2')).toBeInTheDocument();
+    expandGroup('任务');
+    expect(screen.queryByRole('checkbox', { name: /list_delegation_targets/ })).toBeNull();
+    expect(screen.getByRole('checkbox', { name: '在看板上建任务（create_task）' })).toBeInTheDocument();
+  });
+
+  it('勾选「在看板上建任务」→ 同时带上 list_delegation_targets', async () => {
+    const onChange = vi.fn();
+    getCatalog.mockResolvedValue(TASK_CATALOG);
+    await renderPanel({ value: [], onChange });
+    await screen.findByRole('button', { name: '任务 分组' });
+    expandGroup('任务');
+    fireEvent.click(screen.getByRole('checkbox', { name: '在看板上建任务（create_task）' }));
+    expect(onChange).toHaveBeenCalledWith(['create_task', 'list_delegation_targets']);
+  });
+
+  it('取消「在看板上建任务」→ create_task 与 list_delegation_targets 一并移除', async () => {
+    const onChange = vi.fn();
+    getCatalog.mockResolvedValue(TASK_CATALOG);
+    await renderPanel({ value: ['create_task', 'list_delegation_targets', 'read_task'], onChange });
+    await screen.findByRole('button', { name: '任务 分组' });
+    expandGroup('任务');
+    fireEvent.click(screen.getByRole('checkbox', { name: '在看板上建任务（create_task）' }));
+    expect(onChange).toHaveBeenCalledWith(['read_task']);
+  });
+
+  it('底部说明行逐字为「派发、追问、交回结果、提问、报告失败由平台按角色自动提供，无需配置。」', async () => {
+    await renderPanel({ value: [], onChange: vi.fn() });
+    await awaitCatalog();
+    expect(
+      screen.getByText('派发、追问、交回结果、提问、报告失败由平台按角色自动提供，无需配置。'),
+    ).toBeInTheDocument();
+  });
+});

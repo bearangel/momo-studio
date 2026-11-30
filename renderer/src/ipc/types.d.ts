@@ -816,6 +816,12 @@ export interface ToolCatalogEntry {
   defaultOn: boolean;
   riskNote?: string;
   conditional?: string;
+  /**
+   * 工具层（派发链摘出任务看板 P2）：capability = 可勾选的能力工具；mechanism = 协作机制
+   * 工具（平台按运行时角色注入，不提供勾选）。tools:getCatalog 只下发 capability 条目，
+   * 故这里恒为 'capability' 或缺席（electron 侧 catalog-entry.ts 的镜像契约）。
+   */
+  tier?: 'capability' | 'mechanism';
 }
 
 

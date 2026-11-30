@@ -25,9 +25,9 @@ import {
 } from './capability-merger';
 import { collectModuleToolNames } from '../plugin/tool-catalog';
 import { ALL_BUILTIN_TOOLS } from './tools/catalog';
-// 协作机制工具全名清单（恒注入名单单点：spawn-helpers 恒注入与 runtime-entry
-// 启动剔除共用一份，见 MECHANISM_TOOL_NAMES 注释）
-import { MECHANISM_TOOL_NAMES } from './runtime-roles';
+// 协作机制工具名单（恒注入名单单点：spawn-helpers 恒注入、runtime-entry 启动剔除、
+// 能力合并层剔除共用一份——唯一真相源在工具目录的叶子模块）
+import { MECHANISM_TOOL_NAMES } from './tools/catalog-entry';
 import { resolveSkillsDir } from '../paths';
 import { resolveBuiltinSkillsDir } from '../skill/zip-uploader';
 import {
@@ -431,7 +431,7 @@ export async function buildSpawnOpts(input: BuildSpawnOptsInput): Promise<AgentR
   //（submit_task / fail_task / request_human / complete_task / request_adjudication）
   // 是任务生命周期的平台语义——agent 定义 / 镜像快照缺这几个工具时（实测 T-034：
   // 镜像 Momo 工具集缺失），执行中的任务无法提交 / 求助 → 委派链上报断头。
-  // 名单单点读 MECHANISM_TOOL_NAMES（runtime-roles.ts；Task 5 迁至工具目录叶子模块）。
+  // 名单单点读 MECHANISM_TOOL_NAMES（工具目录叶子模块 tools/catalog-entry.ts）。
   // 注入进 allowedTools 域（ALL_BUILTIN_TOOLS 已含；无任务时调用由工具侧人话拒绝）。
   // 与 2026-11-29 起生效的可见面规则的关系：恒注入只保证「执行期授权」放行，
   // 模型每一轮看到的机制工具由 runtime-entry runChatLoop 按当时角色决定（启动

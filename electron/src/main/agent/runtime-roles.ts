@@ -9,7 +9,7 @@
 //   - resolveRuntimeRoles 是纯函数：不做任何 I/O，判定全靠入参；本模块唯一的读库
 //     函数是执行者探针 hasActiveBoardTask，由调用方（Task 2 的 runChatLoop）先做再传入
 //   - MECHANISM_TOOLS_BY_ROLE 逐字照计划 Global Constraints 的「角色 → 工具」表写死；
-//     Task 5 落目录分层后会加一条「表内名字 ⊆ MECHANISM_TOOL_NAMES」的回归锁
+//     「表内名字 ⊆ MECHANISM_TOOL_NAMES」的回归锁在 runtime-roles.test.ts
 //   - complete_task（submit_task 的废弃别名）不在任何角色的表里——对任何角色都不可见，
 //     执行体保留为别名一个版本周期
 //   - mechanismToolsFor 并集顺序稳定：先按角色序 leader → sub_agent → executor，
@@ -24,19 +24,12 @@ export type RuntimeRole = 'leader' | 'sub_agent' | 'executor';
 export type RuntimeRoles = ReadonlySet<RuntimeRole>;
 
 /**
- * 协作机制工具全名清单（P2 Task 2 局部常量；Task 5 迁至工具目录叶子模块并加锁）。
- * 五个工具恒进启动白名单（注入即授权——与 dispatch:* / 编排工具同一先例），
- * spawn-helpers 的恒注入与 buildRuntimeContext 的启动可见面剔除都读本名单，
- * 不各写一份。complete_task（submit_task 的废弃别名）恒注入执行体保留一个
- * 版本周期，但不在任何角色的可见面表里——对任何角色都不可见。
+ * 协作机制工具名单——唯一真相源在工具目录的叶子模块 `tools/catalog-entry.ts`
+ * （`MECHANISM_TOOL_NAMES`，ReadonlySet；Task 5 自本文件的局部常量迁出）。这里再导出
+ * 是为了让既有消费方（启动白名单 / 启动可见面剔除）的 import 路径不变。
+ * 与目录层字段（ToolCatalogEntry.tier === 'mechanism'）的关系由 tools-catalog 测试双向锁死。
  */
-export const MECHANISM_TOOL_NAMES: readonly string[] = [
-  'submit_task',
-  'fail_task',
-  'request_human',
-  'complete_task',
-  'request_adjudication',
-];
+export { MECHANISM_TOOL_NAMES } from './tools/catalog-entry';
 
 /** 角色规范序：resolveRuntimeRoles 的集合展开序与 mechanismToolsFor 的并集序都按它 */
 const ROLE_ORDER: readonly RuntimeRole[] = ['leader', 'sub_agent', 'executor'];
