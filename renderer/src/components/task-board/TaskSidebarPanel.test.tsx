@@ -140,6 +140,7 @@ describe('TaskSidebarPanel（Task 14 重构：分组管理 + 归档入口）', (
         workspaceId: 'ws-1',
         archived: 'only',
         limit: 500,
+        origin: ['user', 'peer_draft'],
       });
     });
     // 计数 = 归档任务数（2）

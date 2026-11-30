@@ -22,6 +22,7 @@ import { Archive, ChevronDown, ChevronRight, Repeat } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import type { GroupRow, RecurrenceArchiveGroup, TaskRow, TaskStatus } from '../../ipc/types';
 import { taskStatusStyle } from '../../lib/task-status';
+import { boardOrigins } from '../../lib/board';
 import { useTaskStore } from '../../stores/task.store';
 import { Dialog } from '../ui/Dialog';
 import { Button } from '../ui/Button';
@@ -74,7 +75,7 @@ export function ArchivePanel({ open, onClose, workspaceId }: ArchivePanelProps) 
     setSelected(new Set());
     setExpandedChains(new Set());
     Promise.all([
-      ipc.task.list({ workspaceId, archived: 'only', orderBy: 'created_at_desc', limit: 500 }),
+      ipc.task.list({ workspaceId, archived: 'only', orderBy: 'created_at_desc', limit: 500, origin: boardOrigins() }),
       ipc.taskGroup.list(workspaceId, { archived: 'all' }),
       ipc.task.listRecurrenceGroups(workspaceId),
     ])
@@ -263,7 +264,7 @@ export function ArchivePanel({ open, onClose, workspaceId }: ArchivePanelProps) 
     try {
       await ipc.taskGroup.unarchive(groupId);
       const [tasks, groupRows] = await Promise.all([
-        ipc.task.list({ workspaceId, archived: 'only', orderBy: 'created_at_desc', limit: 500 }),
+        ipc.task.list({ workspaceId, archived: 'only', orderBy: 'created_at_desc', limit: 500, origin: boardOrigins() }),
         ipc.taskGroup.list(workspaceId, { archived: 'all' }),
       ]);
       setRows(tasks);

@@ -375,23 +375,34 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
     expect(screen.getByText('任务看板')).toBeInTheDocument();
   });
 
-  // D4：dispatch 簿记行可见但不占并发槽（active/queued 都只算用户行）
-  it('dispatch 簿记行不占并发计数，卡片仍可见（D4）', async () => {
+  // 派发链摘出任务看板 P3：派发行仍在 store 里（会话界面要读），看板只读 selectBoardTasks
+  it('store 里有派发行：不渲染为卡片，并发计数只算用户行', async () => {
     const fixture = [
       mkTask({ id: 'i1', title: '用户执行中', status: 'in_progress', priority: 5 }),
       mkTask({ id: 'd1', title: '编排执行中', status: 'in_progress', priority: 5, origin: 'dispatch' }),
       mkTask({ id: 'a1', title: '用户排队', status: 'assigned', priority: 5 }),
-      mkTask({ id: 'd2', title: '编排排队', status: 'assigned', priority: 5, origin: 'dispatch' }),
     ];
     mockApi.task.list.mockImplementation(listByOrigin(fixture));
-    useTaskStore.setState({ tasks: fixture });
+    useTaskStore.setState({ tasks: fixture, currentWorkspaceId: 'ws-1' });
     render(<TaskBoardView workspaceId="ws-1" />);
-    // active=1 / queued=1——dispatch 两行（in_progress + assigned）被排除
+    // active=1 / queued=1（只剩用户行）
     expect(await screen.findByText(/并发.*1.*\/.*3.*排队.*1/)).toBeInTheDocument();
-    // 卡片照常上板 + 「编排」chip 可辨来源
-    expect(screen.getByText(/编排执行中/)).toBeInTheDocument();
-    expect(screen.getByText(/编排排队/)).toBeInTheDocument();
-    expect(screen.getAllByText('编排', { exact: true })).toHaveLength(2);
+    // 派发行仍在 store（回归锁 4），但不上板、没有「编排」chip
+    expect(useTaskStore.getState().tasks.map((t) => t.id)).toContain('d1');
+    expect(screen.getByText(/用户执行中/)).toBeInTheDocument();
+    expect(screen.queryByText(/编排执行中/)).toBeNull();
+    expect(screen.queryByText('编排', { exact: true })).toBeNull();
+  });
+
+  it('store 里只有派发行：看板渲染空列、不报错', async () => {
+    mockApi.task.list.mockImplementation(
+      listByOrigin([mkTask({ id: 'd1', title: '编排执行中', status: 'in_progress', priority: 5, origin: 'dispatch' })]),
+    );
+    render(<TaskBoardView workspaceId="ws-1" />);
+    await waitFor(() => expect(useTaskStore.getState().tasks).toHaveLength(1));
+    expect(screen.getByText('任务看板')).toBeInTheDocument();
+    expect(screen.queryByText(/编排执行中/)).toBeNull();
+    expect(screen.getByText(/并发.*0.*\/.*3/)).toBeInTheDocument();
   });
 
   it('关闭按钮关闭详情面板 → 真实 store 的 selectedTaskId 置空', async () => {
@@ -465,12 +476,13 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
     // 归档泳道出现：组名 heading + 「已归档 · 只读」标识
     expect(await screen.findByRole('heading', { name: /归档组一/ })).toBeInTheDocument();
     expect(screen.getByText('已归档 · 只读')).toBeInTheDocument();
-    // 两个拉取按 ArchivePanel 同款精确参数发起
+    // 两个拉取按 ArchivePanel 同款精确参数发起（归档行带来源过滤——归档的派发链不进归档视图）
     expect(mockApi.task.list).toHaveBeenCalledWith({
       workspaceId: 'ws-1',
       archived: 'only',
       orderBy: 'created_at_desc',
       limit: 500,
+      origin: ['user', 'peer_draft'],
     });
     expect(mockApi.taskGroup.list).toHaveBeenCalledWith('ws-1', { archived: 'only' });
     // BoardCanvas 不渲染：活跃任务（task.store.tasks）不出现在归档视图

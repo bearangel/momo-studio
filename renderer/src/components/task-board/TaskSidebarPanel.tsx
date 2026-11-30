@@ -16,6 +16,7 @@ import { useWorkspaceStore } from '../../stores/workspace.store';
 import { ipc } from '../../ipc/client';
 import { ArchivePanel } from './ArchivePanel';
 import { GroupManageList } from './GroupManageList';
+import { boardOrigins } from '../../lib/board';
 
 export function TaskSidebarPanel() {
   const workspace = useWorkspaceStore((s) => s.getActive());
@@ -27,7 +28,8 @@ export function TaskSidebarPanel() {
     if (!workspace) return;
     let cancelled = false;
     ipc.task
-      .list({ workspaceId: workspace.id, archived: 'only', limit: 500 })
+      // 归档计数带来源过滤：归档的派发链不计入（派发链摘出任务看板 P3）
+      .list({ workspaceId: workspace.id, archived: 'only', limit: 500, origin: boardOrigins() })
       .then((rows) => {
         if (!cancelled) setArchivedCount(rows.length);
       })

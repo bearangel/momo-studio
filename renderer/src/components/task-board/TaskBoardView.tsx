@@ -29,8 +29,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ipc } from '../../ipc/client';
 import type { GlobalSettings, GroupRow, TaskOrigin, TaskRow } from '../../ipc/types';
-import { filterBoardTasks, TASK_ORIGINS } from '../../lib/board';
-import { useTaskStore } from '../../stores/task.store';
+import { boardOrigins, filterBoardTasks, TASK_ORIGINS } from '../../lib/board';
+import { selectBoardTasks, useTaskStore } from '../../stores/task.store';
 import { useGroupStore } from '../../stores/group.store';
 import { useAgentStore } from '../../stores/agent.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
@@ -102,7 +102,8 @@ interface TaskBoardViewProps {
 }
 
 export function TaskBoardView({ workspaceId }: TaskBoardViewProps) {
-  const tasks = useTaskStore((s) => s.tasks);
+  // 看板只读非派发任务（派发链摘出任务看板 P3 §5.5）：派发行仍在 store 里供会话界面消费
+  const tasks = useTaskStore(selectBoardTasks);
   const load = useTaskStore((s) => s.load);
   const selectedTaskId = useTaskStore((s) => s.selectedTaskId);
   const setSelectedTaskId = useTaskStore((s) => s.setSelectedTaskId);
@@ -204,7 +205,14 @@ export function TaskBoardView({ workspaceId }: TaskBoardViewProps) {
     void (async () => {
       try {
         const [rows, archivedGroups] = await Promise.all([
-          ipc.task.list({ workspaceId, archived: 'only', orderBy: 'created_at_desc', limit: 500 }),
+          // 归档行带来源过滤：归档的派发链不进归档分组视图
+          ipc.task.list({
+            workspaceId,
+            archived: 'only',
+            orderBy: 'created_at_desc',
+            limit: 500,
+            origin: boardOrigins(),
+          }),
           ipc.taskGroup.list(workspaceId, { archived: 'only' }),
         ]);
         if (cancelled) return;
@@ -242,12 +250,13 @@ export function TaskBoardView({ workspaceId }: TaskBoardViewProps) {
     };
   }, []);
 
-  // 并发状态从本地 tasks 派生（active=in_progress / queued=assigned）；
-  // D4：dispatch 簿记行不占任务板并发槽（卡片可见，executor 并发语义只算用户行）
+  // 并发状态从本地 tasks 派生（active=in_progress / queued=assigned）。tasks 已是
+  // selectBoardTasks 的非派发行（D4：dispatch 簿记行不占任务板并发槽——派发链摘出任务看板 P3
+  // 后派发行根本不上板，不再需要在这里排除）
   const concurrency = useMemo<BoardConcurrency>(
     () => ({
-      active: tasks.filter((t) => t.status === 'in_progress' && t.origin !== 'dispatch').length,
-      queued: tasks.filter((t) => t.status === 'assigned' && t.origin !== 'dispatch').length,
+      active: tasks.filter((t) => t.status === 'in_progress').length,
+      queued: tasks.filter((t) => t.status === 'assigned').length,
       max: maxConcurrency,
     }),
     [tasks, maxConcurrency],

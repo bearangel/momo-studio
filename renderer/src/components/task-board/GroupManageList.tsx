@@ -40,7 +40,7 @@ import type { GroupRow } from '../../ipc/types';
 import { cn } from '../../lib/cn';
 import { groupColorStyle } from '../../lib/board';
 import { useGroupStore } from '../../stores/group.store';
-import { useTaskStore } from '../../stores/task.store';
+import { selectBoardTasks, useTaskStore } from '../../stores/task.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { showToast } from '../ui/Toast';
 import { ArchivedGroupSection } from './ArchivedGroupSection';
@@ -198,7 +198,8 @@ export function GroupManageList() {
   const loadGroups = useGroupStore((s) => s.load);
   const createGroup = useGroupStore((s) => s.create);
   const reorderGroups = useGroupStore((s) => s.reorder);
-  const tasks = useTaskStore((s) => s.tasks);
+  // 看板侧只读非派发任务（派发链摘出任务看板 P3）
+  const tasks = useTaskStore(selectBoardTasks);
 
   /** 「任务分组」风琴分区态（默认展开；与已归档分区互不影响） */
   const [tasksOpen, setTasksOpen] = useState(true);

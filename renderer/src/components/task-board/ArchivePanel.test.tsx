@@ -140,6 +140,7 @@ describe('ArchivePanel', () => {
         archived: 'only',
         orderBy: 'created_at_desc',
         limit: 500,
+        origin: ['user', 'peer_draft'],
       });
     });
     expect(mockApi.taskGroup.list).toHaveBeenCalledWith('ws-1', { archived: 'all' });
@@ -234,6 +235,14 @@ describe('ArchivePanel', () => {
       expect(screen.queryByText(/归档任务乙/)).not.toBeInTheDocument();
     });
     expect(screen.getByText(/归档任务丙/)).toBeInTheDocument();
+    // 恢复后的归档重拉同样带来源过滤（归档的派发链不进归档面板）
+    expect(mockApi.task.list).toHaveBeenCalledWith({
+      workspaceId: 'ws-1',
+      archived: 'only',
+      orderBy: 'created_at_desc',
+      limit: 500,
+      origin: ['user', 'peer_draft'],
+    });
     // 看板任务即时刷新（task.store.load 走无 archived 参数的分派）。合并序由 load 定
     // （createdAt 降序、同刻按 id 降序）——本用例锁的是恢复后的任务集合，不比顺序
     await waitFor(() => {
