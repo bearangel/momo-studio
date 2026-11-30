@@ -16,7 +16,7 @@ const CALLBACK_PATH = '/callback';
 /**
  * MCP OAuth 默认回调端口（spec 2026-11-30 §8.4）。取值依据：IANA 未登记
  * （2026-11-30 核对 service-names-port-numbers）、不在系统临时端口段
- * （49152–65535）、不与 opencode 的 19876 相同。当前仅定义，尚未接线。
+ * （49152–65535）、不与 opencode 的 19876 相同。
  */
 export const DEFAULT_MCP_CALLBACK_PORT = 48484;
 const HTML_HEADERS = {

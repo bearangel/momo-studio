@@ -16,15 +16,24 @@ import {
   disconnect, removeConnection, setOAuthChangeListener, cancelAuthorization,
   __resetOAuthServiceForTest,
 } from '../../src/main/oauth/service';
-import { getConnection } from '../../src/main/oauth/store';
+import { getConnection, insertConnection } from '../../src/main/oauth/store';
 import { listPresets, loadPreset } from '../../src/main/oauth/presets';
+import { registerMcpDefinition, setMcpOAuthClientConfigJson } from '../../src/main/mcp/host-manager';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-oauth-service-${Date.now()}-${process.pid}`);
 const vault = new Map<string, string>();
 
 let server: http.Server;
 let base = '';
+/** 第二台本地服务器：专供「不支持动态注册」的静态授权服务器（issuer 带路径 /static）。
+ *  单服务器做不到——发现层对 `${base}/static` 的根形式候选会撞上主服务器 issuer=base 的
+ *  根文档并直接抛「issuer 与来源不一致」（控制器裁定，方案 A）。 */
+let server2: http.Server;
+let base2 = '';
 let lastTokenRequest: { method: string; contentType: string; body: URLSearchParams } | null = null;
+let registerHits = 0;
+/** blockPort 占住的端口：afterEach 统一释放，避免遗留监听器拖住 worker */
+const portBlockerCloses: Array<() => Promise<void>> = [];
 
 beforeEach(async () => {
   fs.mkdirSync(tmpRoot, { recursive: true });
@@ -32,6 +41,7 @@ beforeEach(async () => {
   runMigrations();
   vault.clear();
   lastTokenRequest = null;
+  registerHits = 0;
   setKeychainImpl({
     setSecret: async (k, v) => { vault.set(k, v); },
     getSecret: async (k) => vault.get(k) ?? null,
@@ -62,6 +72,24 @@ beforeEach(async () => {
       res.end(JSON.stringify({ login: 'bearangel' }));
       return;
     }
+    // ── Task 9 夹具（dape / dape2）：401 质询头优先 + 无注册端点的静态授权服务器 ──
+    if (url.pathname === '/dape/mcp/mcp' && req.method === 'POST') {
+      const chunks: Buffer[] = [];
+      req.on('data', (chunk: Buffer) => chunks.push(chunk));
+      req.on('end', () => {
+        res.writeHead(401, {
+          'content-type': 'application/json',
+          'www-authenticate': `Bearer resource_metadata="${base}/dape/mcp/.well-known/oauth-protected-resource", scope="mcp:access"`,
+        });
+        res.end('{}');
+      });
+      return;
+    }
+    if (url.pathname === '/dape/mcp/.well-known/oauth-protected-resource') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ resource: `${base}/dape/mcp`, authorization_servers: [`${base2}/static`] }));
+      return;
+    }
     // MCP 发现夹具：资源元数据挂在资源 URL 下（discovery 的候选路径规则）
     if (url.pathname.endsWith('/.well-known/oauth-protected-resource')) {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -80,6 +108,7 @@ beforeEach(async () => {
       return;
     }
     if (url.pathname === '/register' && req.method === 'POST') {
+      registerHits += 1;
       res.writeHead(201, { 'content-type': 'application/json' });
       res.end(JSON.stringify({ client_id: 'dcr-1' }));
       return;
@@ -89,17 +118,60 @@ beforeEach(async () => {
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+
+  // 第二台服务器：静态授权服务器（issuer 带路径 /static，无注册端点）。
+  // token_endpoint 指回主服务器的 /token，既有的 lastTokenRequest 捕获照常工作。
+  server2 = http.createServer((req, res) => {
+    const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
+    if (url.pathname === '/.well-known/oauth-authorization-server/static') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        issuer: `${base2}/static`,
+        authorization_endpoint: `${base2}/static/a`,
+        token_endpoint: `${base}/token`,
+      }));
+      return;
+    }
+    res.writeHead(404, { 'content-type': 'application/json' });
+    res.end('{}');
+  });
+  await new Promise<void>((resolve) => server2.listen(0, '127.0.0.1', resolve));
+  base2 = `http://127.0.0.1:${(server2.address() as AddressInfo).port}`;
+
+  // 三条远程 MCP：dape 与 dape2 走静态授权服务器夹具，mcp 走带注册端点的默认夹具
+  registerMcpDefinition({ id: 'i-dape', name: 'dape', version: '1.0.0', transport: 'streamable_http', command: '', args: [], url: `${base}/dape/mcp/mcp`, source: 'custom' });
+  registerMcpDefinition({ id: 'i-dape2', name: 'dape2', version: '1.0.0', transport: 'streamable_http', command: '', args: [], url: `${base}/dape/mcp/mcp`, source: 'custom' });
+  registerMcpDefinition({ id: 'i-mcp', name: 'mcp', version: '1.0.0', transport: 'streamable_http', command: '', args: [], url: `${base}/mcp`, source: 'custom' });
 });
 
 afterEach(async () => {
   // 先清内存 pending（含未完成的回环监听）与变更监听，防跨用例泄漏
   __resetOAuthServiceForTest();
   await new Promise<void>((resolve) => server.close(() => resolve()));
+  server2.closeAllConnections();
+  await new Promise<void>((resolve) => server2.close(() => resolve()));
+  for (const close of portBlockerCloses.splice(0)) await close();
   __resetKeychainImplForTest();
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   delete process.env.AP_USER_DATA_DIR;
 });
+
+/** 起一个 listen(0) 的服务器读端口后关掉——取一个当前空闲的端口 */
+async function freePort(): Promise<number> {
+  const probe = http.createServer();
+  await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', resolve));
+  const port = (probe.address() as AddressInfo).port;
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+  return port;
+}
+
+/** 起一个监听 p 的服务器把端口占住；关闭函数登记进 portBlockerCloses，由 afterEach 释放 */
+async function blockPort(p: number): Promise<void> {
+  const blocker = http.createServer();
+  await new Promise<void>((resolve) => blocker.listen(p, '127.0.0.1', resolve));
+  portBlockerCloses.push(() => new Promise<void>((resolve) => blocker.close(() => resolve())));
+}
 
 const manual = {
   displayName: 'Local AS',
@@ -294,6 +366,75 @@ describe('MCP 发现 + 动态注册 + 空 client_id 复用（spec §6.5）', () 
     expect(second.pendingId).toBeNull();
     expect(second.authorizationUrl).toBeNull();
     expect(second.existingConnectionId).toBe(view.id);
+  });
+});
+
+describe('MCP 注册策略三级（预注册 / 复用 / 动态）', () => {
+  it('预注册 + 无动态注册端点：固定回调地址走通全流程，不发注册请求', async () => {
+    registerMcpDefinition({ id: 'i-dape', name: 'dape', version: '1.0.0', transport: 'streamable_http', command: '', args: [], url: `${base}/dape/mcp/mcp`, source: 'custom' });
+    const port = await freePort();
+    setMcpOAuthClientConfigJson('dape', JSON.stringify({ clientId: 'momo-studio', scope: '', redirectUri: `http://127.0.0.1:${port}/callback`, authServerMetadataUrl: '' }));
+    registerHits = 0;
+    const begin = await beginAuthorization({ mcpName: 'dape' });
+    expect(begin.redirectUri).toBe(`http://127.0.0.1:${port}/callback`);
+    const authUrl = new URL(begin.authorizationUrl!);
+    expect(authUrl.searchParams.get('client_id')).toBe('momo-studio');
+    expect(authUrl.searchParams.get('redirect_uri')).toBe(`http://127.0.0.1:${port}/callback`);
+    expect(authUrl.searchParams.get('resource')).toBe(`${base}/dape/mcp`);
+    expect(authUrl.searchParams.get('scope')).toBe('mcp:access');
+    expect(registerHits).toBe(0);
+    const view = await completeWithManualCallback({ pendingId: begin.pendingId!, input: `${begin.redirectUri}?code=a&state=${authUrl.searchParams.get('state')}` });
+    const conn = getConnection(view.id)!;
+    expect(conn.clientId).toBe('momo-studio');
+    expect(conn.registeredRedirectUri).toBe(`http://127.0.0.1:${port}/callback`);
+    expect(lastTokenRequest!.body.get('resource')).toBe(`${base}/dape/mcp`);
+  });
+  it('预注册端口被占：不换端口，报 redirect_port_in_use 并指出出口', async () => {
+    const blocker = http.createServer(); await new Promise<void>((r) => blocker.listen(0, '127.0.0.1', r));
+    const port = (blocker.address() as AddressInfo).port;
+    setMcpOAuthClientConfigJson('dape', JSON.stringify({ clientId: 'momo-studio', scope: '', redirectUri: `http://127.0.0.1:${port}/callback`, authServerMetadataUrl: '' }));
+    await expect(beginAuthorization({ mcpName: 'dape' })).rejects.toMatchObject({ code: 'redirect_port_in_use', message: expect.stringContaining('回调地址覆盖') });
+    await new Promise<void>((r) => blocker.close(() => r()));
+  });
+  it('预注册且带 secret：令牌请求体里有 client_secret（client_secret_post）', async () => {
+    vault.set('oauth.mcp.dape.client_secret', 'sec');
+    setMcpOAuthClientConfigJson('dape', JSON.stringify({ clientId: 'momo-studio', scope: '', redirectUri: `http://127.0.0.1:${await freePort()}/callback`, authServerMetadataUrl: '' }));
+    const begin = await beginAuthorization({ mcpName: 'dape' });
+    const state = new URL(begin.authorizationUrl!).searchParams.get('state');
+    await completeWithManualCallback({ pendingId: begin.pendingId!, input: `${begin.redirectUri}?code=a&state=${state}` });
+    expect(lastTokenRequest!.body.get('client_secret')).toBe('sec');
+  });
+  it('两个预注册授权同时进行：第二个报「本应用另一个授权正在进行」', async () => {
+    const cfg = JSON.stringify({ clientId: 'c', scope: '', redirectUri: `http://127.0.0.1:${await freePort()}/callback`, authServerMetadataUrl: '' });
+    setMcpOAuthClientConfigJson('dape', cfg);
+    setMcpOAuthClientConfigJson('dape2', cfg);
+    const first = await beginAuthorization({ mcpName: 'dape' });
+    await expect(beginAuthorization({ mcpName: 'dape2' })).rejects.toMatchObject({ code: 'redirect_port_in_use', message: expect.stringContaining('本应用另一个授权正在进行') });
+    await cancelAuthorization(first.pendingId!);
+  });
+  it('复用已注册客户端：不发注册请求，监听上次登记的端口；端口被占则改走动态注册', async () => {
+    // 走带 registration_endpoint 的默认授权服务器路由；先插一条 needs_reauth 的旧连接
+    const p1 = await freePort();
+    const old = insertConnection({ providerKey: 'k-old', displayName: 'dape', authorizationEndpoint: `${base}/authorize`, tokenEndpoint: `${base}/token`, issuer: base, resource: `${base}/mcp`, clientId: 'dcr-old', status: 'needs_reauth', source: 'mcp', registeredRedirectUri: `http://127.0.0.1:${p1}/callback` });
+    registerHits = 0;
+    const begin = await beginAuthorization({ mcpName: 'mcp' });
+    expect(registerHits).toBe(0);
+    expect(begin.redirectUri).toBe(`http://127.0.0.1:${p1}/callback`);
+    expect(new URL(begin.authorizationUrl!).searchParams.get('client_id')).toBe('dcr-old');
+    await cancelAuthorization(begin.pendingId!);
+    await blockPort(p1);                                            // 占住 p1
+    const again = await beginAuthorization({ mcpName: 'mcp' });
+    expect(registerHits).toBe(1);
+    expect(again.redirectUri).not.toBe(`http://127.0.0.1:${p1}/callback`);
+    await cancelAuthorization(again.pendingId!);
+    expect(getConnection(old.id)?.registeredRedirectUri).toBe(`http://127.0.0.1:${p1}/callback`);   // 端口被占不作废旧行
+  });
+  it('无注册端点、未填 Client ID：报错说明该填什么并给出回调地址', async () => {
+    setMcpOAuthClientConfigJson('dape', null);
+    await expect(beginAuthorization({ mcpName: 'dape' })).rejects.toMatchObject({
+      code: 'registration_failed',
+      message: expect.stringContaining('请向管理员申请预注册的 Client ID'),
+    });
   });
 });
 

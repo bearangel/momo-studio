@@ -16,17 +16,24 @@ import {
 import { clientSecretKey, clearTokenSet, loadTokenSet, saveTokenSet } from './keys';
 import { createPkcePair, createState } from './protocol/pkce';
 import { exchangeCode, revokeToken } from './protocol/token';
-import { discoverForResource } from './protocol/discovery';
-import { registerClient } from './protocol/registration';
+import { registerClient, type RegisterClientResult } from './protocol/registration';
 import { buildAuthorizationUrl } from './protocol/authorize';
 import { startLoopbackServer, parseManualCallback, type LoopbackServer } from './protocol/loopback-server';
 import { resolveFetch } from './protocol/http';
 import { assertEndpointAllowed } from './protocol/endpoint-guard';
-import { getMcpConfig } from '../mcp/host-manager';
+import { getMcpConfig, getMcpOAuthClientConfigJson } from '../mcp/host-manager';
 import {
   OAuthFailure, type AuthRequirement, type ClientAuthMethod, type ConnectionView,
-  type OAuthConnection, type OAuthTokenSet,
+  type OAuthConnection, type OAuthTokenSet, type OAuthTrace,
 } from './types';
+import { resolveMcpAuthorization } from './mcp-discovery';
+import { failWithTrace } from './trace';
+import { parseMcpOAuthClientConfigJson } from './mcp-client-config';
+import type { McpOAuthClientConfig } from './mcp-client-config';
+import {
+  planMcpClientRegistration, portInUseMessage, providerIdentity, toDynamicPlan,
+  type RegistrationPlan,
+} from './mcp-registration';
 
 export type OnConnectionChanged = (
   connectionId: string,
@@ -100,6 +107,8 @@ interface PendingAuthorization {
   redirectUri: string;
   server: LoopbackServer;
   createdAt: number;
+  /** 复用模式记录被复用的连接行 id（失败推送据此作废旧行的已登记地址；其余模式为 null） */
+  reusedConnectionId: string | null;
 }
 
 const pending = new Map<string, PendingAuthorization>();
@@ -147,19 +156,15 @@ export function getConnectionView(id: string): ConnectionView | null {
 /** provider_key 归一：identity|client_id|resource|scopes；identity = issuer ?? authorization origin */
 export function computeProviderKey(req: Pick<AuthRequirement,
   'issuer' | 'authorizationEndpoint' | 'clientId' | 'resource' | 'scopes'>): string {
-  let identity = req.issuer;
-  if (!identity) {
-    try {
-      identity = new URL(req.authorizationEndpoint).origin;
-    } catch {
-      identity = req.authorizationEndpoint;
-    }
-  }
-  return [identity, req.clientId ?? '', req.resource ?? '', req.scopes].join('|');
+  return [providerIdentity(req), req.clientId ?? '', req.resource ?? '', req.scopes].join('|');
 }
 
-/** manual / mcp 两态 → AuthRequirement（mcp 分支做发现；预设已降级为 renderer 预填） */
-async function buildRequirement(input: BeginInput): Promise<AuthRequirement> {
+/** manual / mcp 两态 → AuthRequirement（mcp 分支做发现；预设已降级为 renderer 预填）。
+ *  MCP 分支同时带出 mcpName 与设置块，供注册策略与发起失败日志使用。 */
+async function buildRequirement(
+  input: BeginInput,
+  trace: OAuthTrace,
+): Promise<{ requirement: AuthRequirement; mcpName?: string; settings?: McpOAuthClientConfig }> {
   if ('manual' in input) {
     const m = input.manual;
     const req: AuthRequirement = {
@@ -184,7 +189,7 @@ async function buildRequirement(input: BeginInput): Promise<AuthRequirement> {
       source: 'manual',
     };
     req.providerKey = computeProviderKey(req);
-    return req;
+    return { requirement: req };
   }
 
   const config = getMcpConfig(input.mcpName);
@@ -192,20 +197,30 @@ async function buildRequirement(input: BeginInput): Promise<AuthRequirement> {
   if ((config.transport ?? 'stdio') !== 'streamable_http' || !config.url) {
     throw new OAuthFailure('no_connection', `MCP ${input.mcpName} 不是远程条目，无法使用 OAuth`);
   }
-  const meta = await discoverForResource(config.url, null);
+  // 每个 MCP 的 OAuth 设置块（容错读取：库里坏值按全空处理，不让授权发起崩掉）
+  const settings = parseMcpOAuthClientConfigJson(getMcpOAuthClientConfigJson(config.name));
+  const info = await resolveMcpAuthorization(
+    { url: config.url, headers: config.headers },
+    settings,
+    undefined,
+    trace,
+  );
+  // 预注册客户端：clientId 在此定型 → provider_key 的 client_id 段就是填的值
+  // （重授权时稳定，同一预注册客户端的有效连接可被复用）；动态 / 复用模式为 null（空串段）。
+  const preregisteredClientId = settings.clientId.trim();
   const req: AuthRequirement = {
     providerKey: '',
     displayName: config.name,
-    authorizationEndpoint: meta.authorizationEndpoint,
-    tokenEndpoint: meta.tokenEndpoint,
-    issuer: meta.issuer,
-    registrationEndpoint: meta.registrationEndpoint,
-    revocationEndpoint: meta.revocationEndpoint,
-    userinfoEndpoint: meta.userinfoEndpoint,
-    clientId: null,
+    authorizationEndpoint: info.authServer.authorizationEndpoint,
+    tokenEndpoint: info.authServer.tokenEndpoint,
+    issuer: info.authServer.issuer,
+    registrationEndpoint: info.authServer.registrationEndpoint,
+    revocationEndpoint: info.authServer.revocationEndpoint,
+    userinfoEndpoint: info.authServer.userinfoEndpoint,
+    clientId: preregisteredClientId !== '' ? preregisteredClientId : null,
     clientAuthMethod: 'none',
-    scopes: meta.scopesSupported.join(' '),
-    resource: config.url,
+    scopes: info.scopes,
+    resource: info.resource,
     extraAuthorizeParams: {},
     extraTokenParams: {},
     redirectHost: '127.0.0.1',
@@ -214,27 +229,83 @@ async function buildRequirement(input: BeginInput): Promise<AuthRequirement> {
     source: 'mcp',
   };
   req.providerKey = computeProviderKey(req);
-  return req;
+  return { requirement: req, mcpName: config.name, settings };
 }
 
-async function ensureClientRegistration(
+/** 按计划起回环服务器；复用计划的端口被占时退到动态注册（系统分配端口），其余报可执行提示 */
+async function startCallbackServer(
+  plan: RegistrationPlan,
+  expectedState: string,
+): Promise<{ server: LoopbackServer; plan: RegistrationPlan }> {
+  const listen = (p: RegistrationPlan): Promise<LoopbackServer> => startLoopbackServer({
+    host: p.callback.host,
+    port: p.callback.port,
+    callbackPath: p.callback.path,
+    expectedState,
+  });
+  let effective = plan;
+  try {
+    const server = await listen(effective);
+    return { server, plan: effective };
+  } catch (err) {
+    if (err instanceof OAuthFailure && err.code === 'redirect_port_in_use' && effective.mode === 'reused') {
+      // 复用端口被占：不作废旧行（作废由失败推送按回跳错误负责），退到动态注册换系统分配端口
+      effective = toDynamicPlan(effective);
+      const server = await listen(effective);
+      return { server, plan: effective };
+    }
+    if (err instanceof OAuthFailure && err.code === 'redirect_port_in_use' && effective.callback.port !== null) {
+      // 固定端口（预注册 / 复写 / 手动）被占：换成指明占用来源与出口的提示
+      throw new OAuthFailure(
+        'redirect_port_in_use',
+        portInUseMessage(effective.callback.port, pending.size > 0, effective.mode),
+      );
+    }
+    throw err;
+  }
+}
+
+/**
+ * 客户端装配：非 dynamic 直接填计划携带的客户端（预注册 / 复用 / 手动）；dynamic 走
+ * RFC 7591 注册（redirect_uri 用回环服务器实际地址），注册失败包上诊断轨迹再抛。
+ */
+async function attachClient(
   req: AuthRequirement,
-  redirectUri: string,
+  plan: RegistrationPlan,
+  server: LoopbackServer,
+  trace: OAuthTrace,
 ): Promise<AuthRequirement> {
-  if (req.clientId) return req;
+  if (plan.mode !== 'dynamic') {
+    return {
+      ...req,
+      clientId: plan.clientId,
+      clientSecret: plan.clientSecret,
+      clientAuthMethod: plan.clientAuthMethod,
+      redirectHost: plan.callback.host,
+      redirectPort: plan.callback.port,
+    };
+  }
   if (!req.registrationEndpoint) {
-    throw new OAuthFailure(
+    throw failWithTrace(
       'registration_failed',
-      '该授权服务器不支持动态注册（若刚出现网络波动，请重试）',
+      '该授权服务器不支持自动注册。请向管理员申请预注册的 Client ID，填到「高级：OAuth 设置」；登记时回调地址用 ' + server.redirectUri,
+      trace,
     );
   }
-  const result = await registerClient({
-    registrationEndpoint: req.registrationEndpoint,
-    redirectUris: [redirectUri],
-    clientName: 'Momo Studio',
-    scopes: req.scopes,
-    allowInsecureTls: req.allowInsecureTls,
-  });
+  let result: RegisterClientResult;
+  try {
+    result = await registerClient({
+      registrationEndpoint: req.registrationEndpoint,
+      redirectUris: [server.redirectUri],
+      clientName: 'Momo Studio',
+      scopes: req.scopes,
+      allowInsecureTls: req.allowInsecureTls,
+    });
+  } catch (err) {
+    // 注册失败带上发现轨迹（注册端点从哪来、scope 怎么定的），用户能看懂整条链路
+    if (err instanceof OAuthFailure) throw failWithTrace(err.code, err.message, trace);
+    throw err;
+  }
   return {
     ...req,
     clientId: result.clientId,
@@ -245,73 +316,106 @@ async function ensureClientRegistration(
 
 export async function beginAuthorization(input: BeginInput): Promise<BeginResult> {
   sweepPending();
-  let requirement = await buildRequirement(input);
-
-  // 复用检查（provider_key 相同且有效 → 不新建、不弹浏览器）
-  // 注意：MCP 分支此时 clientId 必为 null（DCR 尚未发生），provider_key 里的
-  // client_id 段为空串——同一 MCP 第二次授权时重算仍为空串，因此能正确复用。
-  // 若在此处加 `if (requirement.clientId)` 守卫，MCP 分支将永远跳过复用（已修）。
-  {
-    const reusable = findReusable(computeProviderKey(requirement));
-    if (reusable) {
-      return {
-        pendingId: null,
-        authorizationUrl: null,
-        redirectUri: null,
-        existingConnectionId: reusable.id,
-      };
-    }
-  }
-
-  const { verifier, challenge } = createPkcePair();
-  const state = createState();
-  // 需要 DCR 时必须先起服务器拿实际端口——注册要带 redirect_uri
-  const server = await startLoopbackServer({
-    host: requirement.redirectHost,
-    port: requirement.redirectPort,
-    expectedState: state,
-  });
-
+  const trace: OAuthTrace = [];
+  let mcpName: string | null = null;
   try {
-    requirement = await ensureClientRegistration(requirement, server.redirectUri);
+    const built = await buildRequirement(input, trace);
+    let requirement = built.requirement;
+    mcpName = built.mcpName ?? null;
 
-    const authorizationUrl = buildAuthorizationUrl({
-      authorizationEndpoint: requirement.authorizationEndpoint,
-      clientId: requirement.clientId ?? '',
-      redirectUri: server.redirectUri,
-      scopes: requirement.scopes,
-      state,
-      codeChallenge: challenge,
-      resource: requirement.resource,
-      extraParams: requirement.extraAuthorizeParams,
-    });
+    // 复用检查（provider_key 相同且有效 → 不新建、不弹浏览器）。
+    // provider_key 的 client_id 段：预注册客户端为填写的值（重授权稳定、有效连接可复用），
+    // 动态 / 复用模式为空串（DCR 尚未发生，重算仍为空串）——两种口径下复用检查都成立。
+    {
+      const reusable = findReusable(requirement.providerKey);
+      if (reusable) {
+        return {
+          pendingId: null,
+          authorizationUrl: null,
+          redirectUri: null,
+          existingConnectionId: reusable.id,
+        };
+      }
+    }
 
-    const pendingId = randomUUID();
-    pending.set(pendingId, {
-      id: pendingId,
-      requirement,
-      verifier,
-      state,
-      redirectUri: server.redirectUri,
-      server,
-      createdAt: Date.now(),
-    });
+    const { verifier, challenge } = createPkcePair();
+    const state = createState();
 
-    // 浏览器回调路径：成功后走同一条完成链（异步，不阻塞 begin 返回）
-    void server
-      .waitForCallback()
-      .then(({ code }) => finishAuthorization(pendingId, code))
-      .catch((err: unknown) => {
-        // pending 已被手动回调 / 取消接管：关闭服务器触发的「授权已取消」属预期路径，不告警
-        if (!pending.has(pendingId)) return;
-        logger.warn('OAuth 回环授权未完成', { pendingId, error: (err as Error).message });
-        pending.delete(pendingId);
+    // 注册策略：MCP 走三级（预注册 → 复用 → 动态），manual 按表单直接定型
+    const plan: RegistrationPlan = built.settings
+      ? await planMcpClientRegistration({
+          mcpName: built.mcpName ?? '',
+          settings: built.settings,
+          issuerIdentity: providerIdentity(requirement),
+          resource: requirement.resource ?? '',
+          trace,
+        })
+      : {
+          mode: 'manual',
+          callback: {
+            host: requirement.redirectHost === 'localhost' ? 'localhost' : '127.0.0.1',
+            port: requirement.redirectPort,
+            path: '/callback',
+          },
+          clientId: requirement.clientId,
+          clientSecret: requirement.clientSecret ?? null,
+          clientAuthMethod: requirement.clientAuthMethod,
+          reusedConnectionId: null,
+        };
+
+    // 需要 DCR 时必须先起服务器拿实际端口——注册要带 redirect_uri
+    const { server, plan: effectivePlan } = await startCallbackServer(plan, state);
+
+    try {
+      requirement = await attachClient(requirement, effectivePlan, server, trace);
+
+      const authorizationUrl = buildAuthorizationUrl({
+        authorizationEndpoint: requirement.authorizationEndpoint,
+        clientId: requirement.clientId ?? '',
+        redirectUri: server.redirectUri,
+        scopes: requirement.scopes,
+        state,
+        codeChallenge: challenge,
+        resource: requirement.resource,
+        extraParams: requirement.extraAuthorizeParams,
       });
 
-    return { pendingId, authorizationUrl, redirectUri: server.redirectUri, existingConnectionId: null };
+      const pendingId = randomUUID();
+      pending.set(pendingId, {
+        id: pendingId,
+        requirement,
+        verifier,
+        state,
+        redirectUri: server.redirectUri,
+        server,
+        createdAt: Date.now(),
+        reusedConnectionId: effectivePlan.mode === 'reused' ? effectivePlan.reusedConnectionId : null,
+      });
+
+      // 浏览器回调路径：成功后走同一条完成链（异步，不阻塞 begin 返回）
+      void server
+        .waitForCallback()
+        .then(({ code }) => finishAuthorization(pendingId, code))
+        .catch((err: unknown) => {
+          // pending 已被手动回调 / 取消接管：关闭服务器触发的「授权已取消」属预期路径，不告警
+          if (!pending.has(pendingId)) return;
+          logger.warn('OAuth 回环授权未完成', { pendingId, error: (err as Error).message });
+          pending.delete(pendingId);
+        });
+
+      return { pendingId, authorizationUrl, redirectUri: server.redirectUri, existingConnectionId: null };
+    } catch (err) {
+      // 注册/URL 构造失败：回环服务器已监听但从未挂等待者，必须显式关闭避免端口泄漏
+      await server.close();
+      throw err;
+    }
   } catch (err) {
-    // 注册/URL 构造失败：回环服务器已监听但从未挂等待者，必须显式关闭避免端口泄漏
-    await server.close();
+    // 发起失败留痕（代码与消息给诊断用；手动分支 mcpName 为 null）
+    logger.warn('OAuth 授权发起失败', {
+      mcpName,
+      code: err instanceof OAuthFailure ? err.code : 'unknown',
+      message: err instanceof Error ? err.message : String(err),
+    });
     throw err;
   }
 }
@@ -407,6 +511,8 @@ async function finishAuthorization(pendingId: string, code: string): Promise<Con
     status: 'connected',
     expiresAt: tokens.expiresAt,
     source: req.source,
+    // 服务端登记的回调地址（预注册 / 复用 / 动态注册都按这个 redirect_uri 登记；manual 为 null）
+    registeredRedirectUri: req.source === 'mcp' ? item.redirectUri : null,
   });
 
   try {
