@@ -8,6 +8,10 @@
 //   4. issuer 字段必须与来源一致（RFC 8414 §3.3，尾斜杠容差）
 // 所有端点（含发现结果）过 assertEndpointAllowed。
 //
+// 另提供三类可复用导出（MCP 授权发现用）：parseChallengeScope（401 头里的 scope）、
+// fetchResourceMetadata（逐候选读资源元数据，命中即停）、
+// fetchAuthorizationServerMetadata（直连一个元数据地址读 AS 元数据）。
+//
 // 重定向（R2 裁定）：发现 GET 不盲跟——`redirect: 'manual'` 手动处理
 // 301/302/303/307/308，Location 先按当前 URL 解析再逐跳 assertEndpointAllowed，
 // 最多 5 跳；超限抛 discovery_failed。这样远程 MCP 无法用 302 把发现请求引向
@@ -35,8 +39,14 @@ export interface AuthServerMetadata {
   scopesSupported: string[];
 }
 
-interface ResourceMetadataShape {
+/**
+ * 资源元数据文档（RFC 9728）中本模块消费的字段——刻意宽松（unknown），命中
+ * 判定只看 authorization_servers 是否为数组。
+ */
+export interface ResourceMetadataDocument {
+  resource?: unknown;
   authorization_servers?: unknown;
+  scopes_supported?: unknown;
 }
 
 interface AsMetadataShape {
@@ -64,6 +74,18 @@ export function parseResourceMetadataUrl(wwwAuthenticate: string): string | null
   return match?.[1] ?? null;
 }
 
+/**
+ * WWW-Authenticate 里取 scope="…"（容忍无引号），供 MCP 授权发现直接从质询头
+ * 拿到资源侧要求的 scope。与 parseResourceMetadataUrl 同式（同样的左边界），
+ * 但带引号的取值放宽到可含空格——scope 值是空格分隔的列表（RFC 6750 §3，
+ * Keycloak 形态 scope="openid profile email"），元数据 URL 的 `[^"\s,]+`
+ * 会在第一个空格截断。空引号（scope=""）与缺失同样返回 null。
+ */
+export function parseChallengeScope(wwwAuthenticate: string): string | null {
+  const match = /(?:^|[\s,])scope\s*=\s*(?:"([^"]+)"|([^"\s,]+))/i.exec(wwwAuthenticate);
+  return match?.[1] ?? match?.[2] ?? null;
+}
+
 /** 丢弃未消费的 3xx 响应体，避免 keep-alive 连接被悬挂响应占住 */
 async function drain(response: Response): Promise<void> {
   if (!response.body) return;
@@ -81,10 +103,19 @@ async function drain(response: Response): Promise<void> {
  * 调用方继续试下一个候选）；但**准入失败与跳数超限是硬错误**，必须上抛：
  * 被拒绝的目标不能靠「再试下一个」静默降级为 discovery_failed。
  */
+/** 单次 GET 的结果：拿到响应，或两次尝试均网络级失败（带最后一次的错误消息） */
+type FetchOnceResult = Response | { networkError: string };
+
+/** 一次发现读取的最终口径：最终非 3xx 响应的状态，或网络级失败的错误消息 */
+type FetchOutcome = { status: number } | { networkError: string };
+
 /** 网络级瞬断（连接重置/超时拒绝）立即原样重试一次；HTTP 状态码不是异常，
  *  走正常分支不进 catch。防一次抖动被误判为「端点不存在」（tinyfish/Clerk 实测：
- *  8414 文档瞬断滑落 OIDC 变体会误报「不支持动态注册」）。 */
-async function fetchOnceWithRetry(url: string, fetchImpl: FetchLike): Promise<Response | null> {
+ *  8414 文档瞬断滑落 OIDC 变体会误报「不支持动态注册」）。两次都失败时不再
+ *  静默返回 null，而是把最后一次的错误消息以 { networkError } 带出去，供调用方
+ *  区分「网络错误」与「拿到响应但不可用」并上报诊断。 */
+async function fetchOnceWithRetry(url: string, fetchImpl: FetchLike): Promise<FetchOnceResult> {
+  let lastMessage = '未知';
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
       return await fetchImpl(url, {
@@ -94,23 +125,30 @@ async function fetchOnceWithRetry(url: string, fetchImpl: FetchLike): Promise<Re
         // 手动处理重定向：目标必须先过 assertEndpointAllowed 才能继续
         redirect: 'manual',
       });
-    } catch {
-      // 首次网络级失败 → 重试一次
+    } catch (error) {
+      // 首次网络级失败 → 重试一次；两次都失败保留最后一次的错误消息
+      lastMessage = error instanceof Error && error.message !== '' ? error.message : '未知';
     }
   }
-  return null;
+  return { networkError: lastMessage };
 }
 
 async function getJsonFollowingValidatedRedirects(
   url: string,
   fetchImpl: FetchLike,
+  onOutcome?: (outcome: FetchOutcome) => void,
 ): Promise<unknown | null> {
   let current = url;
   let redirects = 0;
   // 无限循环：所有分支都 return/throw，第 MAX_REDIRECTS+1 跳由上方分支抛错退出
   for (;;) {
-    const response = await fetchOnceWithRetry(current, fetchImpl);
-    if (response === null) return null;
+    const attempt = await fetchOnceWithRetry(current, fetchImpl);
+    if ('networkError' in attempt) {
+      // 两次重试后仍网络级失败：带上最后一次的错误消息供调用方上报
+      onOutcome?.({ networkError: attempt.networkError });
+      return null;
+    }
+    const response: Response = attempt;
 
     if (REDIRECT_STATUSES.has(response.status)) {
       await drain(response);
@@ -139,6 +177,9 @@ async function getJsonFollowingValidatedRedirects(
       continue;
     }
 
+    // 拿到最终非 3xx 响应：不论 2xx 与否都回报状态。JSON 解析失败不额外回调
+    // （状态已在上方回报），调用方按「有响应但不是 JSON」处理。
+    onOutcome?.({ status: response.status });
     if (!response.ok) {
       await drain(response);
       return null;
@@ -174,6 +215,39 @@ function wellKnownCandidates(base: string, wellKnownPath: string): string[] {
   ].filter((value, index, all) => all.indexOf(value) === index);
 }
 
+/**
+ * 校验一份 AS 元数据文档并组装为 AuthServerMetadata：必需字段（issuer /
+ * authorization_endpoint / token_endpoint）齐全 + 端点逐个过准入（防被恶意
+ * 资源元数据引向明文 AS）；缺必需字段返回 null。
+ * issuer 与发现来源的一致性比对**不在这里**——由 discoverAuthorizationServer
+ * 按「必需字段齐全 → 比对 → 准入」的原有顺序把关。
+ */
+function parseAuthorizationServerDocument(data: AsMetadataShape): AuthServerMetadata | null {
+  const declaredIssuer = asString(data.issuer);
+  const authorizationEndpoint = asString(data.authorization_endpoint);
+  const tokenEndpoint = asString(data.token_endpoint);
+  if (!declaredIssuer || !authorizationEndpoint || !tokenEndpoint) return null;
+  assertEndpointAllowed(authorizationEndpoint);
+  assertEndpointAllowed(tokenEndpoint);
+  const registrationEndpoint = asString(data.registration_endpoint);
+  const revocationEndpoint = asString(data.revocation_endpoint);
+  const userinfoEndpoint = asString(data.userinfo_endpoint);
+  if (registrationEndpoint) assertEndpointAllowed(registrationEndpoint);
+  if (revocationEndpoint) assertEndpointAllowed(revocationEndpoint);
+  if (userinfoEndpoint) assertEndpointAllowed(userinfoEndpoint);
+  return {
+    issuer: declaredIssuer,
+    authorizationEndpoint,
+    tokenEndpoint,
+    registrationEndpoint,
+    revocationEndpoint,
+    userinfoEndpoint,
+    scopesSupported: Array.isArray(data.scopes_supported)
+      ? data.scopes_supported.filter((s): s is string => typeof s === 'string')
+      : [],
+  };
+}
+
 export async function discoverAuthorizationServer(
   issuerUrl: string,
   fetchImpl?: FetchLike,
@@ -194,40 +268,89 @@ export async function discoverAuthorizationServer(
     const raw = await getJsonFollowingValidatedRedirects(candidate, fetchFn);
     if (raw === null) continue;
     const data = raw as AsMetadataShape;
+    // 必需字段预检与 issuer 一致性比对保留在本函数（不进 parseAuthorizationServerDocument），
+    // 且必须先于端点准入——保持抽出前的判定顺序：缺字段的文档静默跳过，
+    // issuer 不一致在准入之前报 discovery_failed。
     const declaredIssuer = asString(data.issuer);
-    const authorizationEndpoint = asString(data.authorization_endpoint);
-    const tokenEndpoint = asString(data.token_endpoint);
-    if (!declaredIssuer || !authorizationEndpoint || !tokenEndpoint) continue;
+    if (!declaredIssuer || !asString(data.authorization_endpoint) || !asString(data.token_endpoint)) {
+      continue;
+    }
     if (trimTrailingSlash(declaredIssuer) !== issuer) {
       throw new OAuthFailure(
         'discovery_failed', '授权服务器元数据 issuer 与来源不一致', undefined, declaredIssuer,
       );
     }
-    // 发现结果同样过准入——防被恶意资源元数据引向明文 AS
-    assertEndpointAllowed(authorizationEndpoint);
-    assertEndpointAllowed(tokenEndpoint);
-    const registrationEndpoint = asString(data.registration_endpoint);
-    const revocationEndpoint = asString(data.revocation_endpoint);
-    const userinfoEndpoint = asString(data.userinfo_endpoint);
-    if (registrationEndpoint) assertEndpointAllowed(registrationEndpoint);
-    if (revocationEndpoint) assertEndpointAllowed(revocationEndpoint);
-    if (userinfoEndpoint) assertEndpointAllowed(userinfoEndpoint);
-    const meta: AuthServerMetadata = {
-      issuer: declaredIssuer,
-      authorizationEndpoint,
-      tokenEndpoint,
-      registrationEndpoint,
-      revocationEndpoint,
-      userinfoEndpoint,
-      scopesSupported: Array.isArray(data.scopes_supported)
-        ? data.scopes_supported.filter((s): s is string => typeof s === 'string')
-        : [],
-    };
+    const meta = parseAuthorizationServerDocument(data);
+    if (meta === null) continue; // 上方已预检必需字段，防御式收窄（不可达）
     if (meta.registrationEndpoint) return meta;
     if (fallbackMeta === null) fallbackMeta = meta;
   }
   if (fallbackMeta !== null) return fallbackMeta;
   throw new OAuthFailure('discovery_failed', `无法发现授权服务器：${issuer}`);
+}
+
+/**
+ * 直连读取一个授权服务器元数据地址（MCP 授权发现用）：地址本身过准入，GET
+ * 跟随经校验的重定向；取不到文档报「无法读取授权服务器元数据」，必需字段
+ * 不全报「授权服务器元数据缺少必需字段」——两者都是 discovery_failed。
+ * 不做 issuer 与来源的一致性比对（调用方拿到的就是它指定要读的地址）。
+ */
+export async function fetchAuthorizationServerMetadata(
+  url: string,
+  fetchImpl?: FetchLike,
+): Promise<AuthServerMetadata> {
+  assertEndpointAllowed(url);
+  const fetchFn = fetchImpl ?? resolveFetch(url.startsWith('http://'));
+  const raw = await getJsonFollowingValidatedRedirects(url, fetchFn);
+  if (raw === null) {
+    throw new OAuthFailure('discovery_failed', '无法读取授权服务器元数据', undefined, url);
+  }
+  const meta = parseAuthorizationServerDocument(raw as AsMetadataShape);
+  if (meta === null) {
+    throw new OAuthFailure('discovery_failed', '授权服务器元数据缺少必需字段', undefined, url);
+  }
+  return meta;
+}
+
+/**
+ * 逐个候选读取资源元数据（RFC 9728），命中即停：authorization_servers 是数组
+ * 才算命中。每个候选都经 onAttempt 上报一次结果——'HTTP <status>'（拿到最终
+ * 响应，不论是否可用；200 但非 JSON 也按状态口径）、'网络错误'（重试后仍失败，
+ * 含重定向链不可用等拿不到最终响应的情形）、'缺少 authorization_servers'、
+ * 命中时 'HTTP 200'。准入不合规的候选直接抛（与 discoverForResource 原状一致）。
+ * 全部落空返回 null。
+ */
+export async function fetchResourceMetadata(
+  candidates: string[],
+  fetchImpl: FetchLike,
+  onAttempt?: (url: string, result: string) => void,
+): Promise<{ url: string; doc: ResourceMetadataDocument } | null> {
+  for (const candidate of candidates) {
+    assertEndpointAllowed(candidate);
+    // outcome 由回调在 await 期间赋值；用持有者对象承载，绕开 TS 对
+    // 「闭包赋值的 let 局部变量仍按初始化值收窄」的控制流限制
+    const outcomeRef: { value: FetchOutcome | null } = { value: null };
+    const raw = await getJsonFollowingValidatedRedirects(candidate, fetchImpl, (value) => {
+      outcomeRef.value = value;
+    });
+    if (raw === null) {
+      // 网络错误与 HTTP 状态按最终一次尝试的口径上报；无最终响应（3xx 无
+      // Location / 非法 Location）时 outcome 为空，与网络错误同类按不可用上报
+      const observed = outcomeRef.value;
+      const result =
+        observed === null || 'networkError' in observed ? '网络错误' : `HTTP ${observed.status}`;
+      onAttempt?.(candidate, result);
+      continue;
+    }
+    const doc = raw as ResourceMetadataDocument;
+    if (!Array.isArray(doc.authorization_servers)) {
+      onAttempt?.(candidate, '缺少 authorization_servers');
+      continue;
+    }
+    onAttempt?.(candidate, 'HTTP 200');
+    return { url: candidate, doc };
+  }
+  return null;
 }
 
 export async function discoverForResource(
@@ -240,20 +363,22 @@ export async function discoverForResource(
   const candidates = metadataUrl
     ? [metadataUrl]
     : wellKnownCandidates(resourceUrl, 'oauth-protected-resource');
-  for (const candidate of candidates) {
-    assertEndpointAllowed(candidate);
-    const raw = await getJsonFollowingValidatedRedirects(candidate, fetchFn);
-    if (raw === null) continue;
-    const servers = (raw as ResourceMetadataShape).authorization_servers;
-    if (!Array.isArray(servers)) continue;
-    for (const server of servers) {
-      if (typeof server !== 'string' || server === '') continue;
-      assertEndpointAllowed(server);
-      try {
-        return await discoverAuthorizationServer(server, fetchFn);
-      } catch {
-        // 该 issuer 不可用，继续下一个
-      }
+  const hit = await fetchResourceMetadata(candidates, fetchFn);
+  if (hit === null) {
+    throw new OAuthFailure('discovery_failed', '无法从资源元数据发现授权服务器');
+  }
+  const servers = hit.doc.authorization_servers;
+  if (!Array.isArray(servers)) {
+    // fetchResourceMetadata 命中即已保证是数组；防御式兜底
+    throw new OAuthFailure('discovery_failed', '无法从资源元数据发现授权服务器');
+  }
+  for (const server of servers) {
+    if (typeof server !== 'string' || server === '') continue;
+    assertEndpointAllowed(server);
+    try {
+      return await discoverAuthorizationServer(server, fetchFn);
+    } catch {
+      // 该 issuer 不可用，继续下一个
     }
   }
   throw new OAuthFailure('discovery_failed', '无法从资源元数据发现授权服务器');

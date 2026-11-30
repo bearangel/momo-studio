@@ -10,6 +10,9 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import {
   parseResourceMetadataUrl,
+  parseChallengeScope,
+  fetchResourceMetadata,
+  fetchAuthorizationServerMetadata,
   discoverAuthorizationServer,
   discoverForResource,
 } from '../../src/main/oauth/protocol/discovery';
@@ -550,5 +553,32 @@ describe('discoverForResource', () => {
     await expect(
       discoverForResource(`${base}/mcp`, `Bearer resource_metadata="${base}/missing"`),
     ).rejects.toMatchObject({ code: 'discovery_failed' });
+  });
+});
+
+describe('parseChallengeScope / fetchResourceMetadata / fetchAuthorizationServerMetadata（Task 6 新导出）', () => {
+  it('parseChallengeScope：带引号 / 不带引号 / 缺失 / 夹在其它参数中间', () => {
+    expect(parseChallengeScope('Bearer resource_metadata="https://x/.well-known/oauth-protected-resource", scope="mcp:access files:read"')).toBe('mcp:access files:read');
+    expect(parseChallengeScope('Bearer scope=abc, resource_metadata="https://x"')).toBe('abc');
+    expect(parseChallengeScope('Bearer resource_metadata="https://x"')).toBeNull();
+    expect(parseChallengeScope('')).toBeNull();
+  });
+  it('fetchResourceMetadata：逐个候选，逐个回报结果，命中即停', async () => {
+    routes['/dape/mcp/.well-known/oauth-protected-resource'] = { status: 200, body: { resource: `${base}/dape/mcp`, authorization_servers: [base] } };
+    routes['/nope'] = { status: 404, body: {} };
+    routes['/noservers'] = { status: 200, body: { resource: `${base}/x` } };
+    const abs = (p: string) => `${base}${p}`;
+    const seen: Array<[string, string]> = [];
+    const hit = await fetchResourceMetadata([abs('/nope'), abs('/noservers'), abs('/dape/mcp/.well-known/oauth-protected-resource'), abs('/never')], fetch as unknown as FetchLike, (u, r) => seen.push([u.replace(base, ''), r]));
+    expect(hit?.url).toBe(abs('/dape/mcp/.well-known/oauth-protected-resource'));
+    expect(seen).toEqual([['/nope', 'HTTP 404'], ['/noservers', '缺少 authorization_servers'], ['/dape/mcp/.well-known/oauth-protected-resource', 'HTTP 200']]);
+  });
+  it('fetchAuthorizationServerMetadata：直连读取；缺字段 / 非 JSON 报 discovery_failed', async () => {
+    routes['/meta/ok'] = { status: 200, body: { issuer: base, authorization_endpoint: `${base}/a`, token_endpoint: `${base}/t`, registration_endpoint: `${base}/r` } };
+    routes['/meta/bad'] = { status: 200, body: { issuer: base } };
+    routes['/meta/html'] = { status: 200, raw: '<html>' };
+    expect((await fetchAuthorizationServerMetadata(`${base}/meta/ok`)).registrationEndpoint).toBe(`${base}/r`);
+    await expect(fetchAuthorizationServerMetadata(`${base}/meta/bad`)).rejects.toMatchObject({ code: 'discovery_failed' });
+    await expect(fetchAuthorizationServerMetadata(`${base}/meta/html`)).rejects.toMatchObject({ code: 'discovery_failed' });
   });
 });
