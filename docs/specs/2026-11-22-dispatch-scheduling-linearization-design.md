@@ -134,7 +134,7 @@ standby 期间收到 followup / 答复注入 → 原进程直接续跑（上下�
 `routeTaskReply` 收到 needs_adjudication → PM 唤醒，注入【需裁决】消息（title + prompt + options + 链 chip）。队长二选一：
 
 - **直接拍板**：dispatch followup（同 taskId）携带裁决指令——子 agent 原进程续跑（4.1）。
-- **代问用户**：队长调用自己的 `request_human`（队长无 task 上下文，可用）。schema 增可选字段 `relatedTaskId`（绑链）与 `contextNote`（队长加注）。用户卡片渲染强制携带：**任务泳道入口（relatedTaskId）+ 子 agent 证据摘要（prompt）+ 队长加注（contextNote）**。用户答复经 human-answer-inject 注入队长回合 → 队长 followup 回注原链。
+- **代问用户**：队长调用自己的 `request_human`（队长无 task 上下文，可用）。schema 增可选字段 `relatedTaskId`（绑链）与 `contextNote`（队长加注）。**实施期修订（2026-11-30，`2026-11-29-dispatch-chain-off-task-board-design.md` P2 Task 6 取代）**：代问只在该链**已停下等决定**（`waiting_human` / `paused`）时绑卡；链还在跑或已交回则落会话级（答复照常送达主 agent）——绑在跑的链会把它「假装挂起」，其后的完成回执被「run 等待中」闸吞掉。用户卡片渲染强制携带：**任务泳道入口（relatedTaskId）+ 子 agent 证据摘要（prompt）+ 队长加注（contextNote）**。用户答复经 human-answer-inject 注入队长回合 → 队长 followup 回注原链。
 
 ### 5.4 验收归属调整
 
