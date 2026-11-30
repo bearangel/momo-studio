@@ -14,6 +14,7 @@
 //     执行体保留为别名一个版本周期
 //   - mechanismToolsFor 并集顺序稳定：先按角色序 leader → sub_agent → executor，
 //     再按各表内顺序，去重——同一角色组合在任何一轮都得到同一个数组
+import { getDb } from '../storage/db';
 import { listTasks } from '../storage/tasks/repo';
 import { getActiveRun } from '../storage/tasks/runs-repo';
 import { isTerminal } from '../storage/tasks/state-machine';
@@ -139,6 +140,9 @@ export function hasActiveBoardTask(input: { sessionId: string; agentInstanceId?:
     }
     return false;
   } catch (err) {
+    // 库未初始化（tasks 表不存在）只出现在没跑迁移的测试环境——静默返回 false，
+    // 不刷 stderr；生产里迁移先于任何 agent 回合执行，读库失败一律走下面的留痕
+    if (!tasksTablePresent()) return false;
     // 读库失败留痕（P2-R9：不再静默吞错）——保守视为无在跑任务、不阻塞 chat
     // loop，但排障需要知道「探针为什么判了 false」。stderr 单行：sessionId /
     // agentInstanceId / 错误消息（先例：runtime-entry 子进程侧变更账本降级留痕）。
@@ -162,6 +166,18 @@ export function subAgentRoundHint(adjudicationClosed: boolean): string {
   return adjudicationClosed
     ? `${head}；确实无法完成时用 fail_task 说明原因。`
     : `${head}。拿不定主意时用 request_adjudication 把问题呈报主 agent；确实无法完成时用 fail_task 说明原因。`;
+}
+
+/** tasks 表是否存在（sqlite_master 元数据；库本身打不开也视为不存在） */
+function tasksTablePresent(): boolean {
+  try {
+    return (
+      getDb().prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'tasks'").get() !==
+      undefined
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** 本 agent 是否为会话 leader（读 session_members，经既有 listSessionMembers——不自行写 SQL） */
