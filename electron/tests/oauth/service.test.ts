@@ -3,7 +3,7 @@
 // OAuth 编排层回归锁：begin / 手动回调完成 / 复用 / 取消 / 断开 / 删除 / 预设表。
 // 令牌端点与 userinfo 用真实本地 http server（不打 vi.mock('fetch')，保真测试）。
 // DB 重度用例，按仓库规范用 --pool=forks 单目录跑。
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import fs from 'node:fs';
@@ -14,11 +14,18 @@ import { setKeychainImpl, __resetKeychainImplForTest } from '../../src/main/stor
 import {
   beginAuthorization, completeWithManualCallback, listConnectionViews,
   disconnect, removeConnection, setOAuthChangeListener, cancelAuthorization,
+  setAuthorizationFailureListener, setOAuthServiceTestHooks,
   __resetOAuthServiceForTest,
 } from '../../src/main/oauth/service';
 import { getConnection, insertConnection } from '../../src/main/oauth/store';
 import { listPresets, loadPreset } from '../../src/main/oauth/presets';
-import { registerMcpDefinition, setMcpOAuthClientConfigJson } from '../../src/main/mcp/host-manager';
+import { saveMcpOAuthClientConfig } from '../../src/main/oauth/mcp-settings';
+import { EMPTY_MCP_OAUTH_CLIENT_CONFIG } from '../../src/main/oauth/mcp-client-config';
+import { wireMcpOAuth } from '../../src/main/oauth/adapters/mcp';
+import { OAuthFailure } from '../../src/main/oauth/types';
+import {
+  registerMcpDefinition, setMcpOAuthClientConfigJson, deleteMcpDefinitionRow,
+} from '../../src/main/mcp/host-manager';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-oauth-service-${Date.now()}-${process.pid}`);
 const vault = new Map<string, string>();
@@ -32,6 +39,9 @@ let server2: http.Server;
 let base2 = '';
 let lastTokenRequest: { method: string; contentType: string; body: URLSearchParams } | null = null;
 let registerHits = 0;
+/** /token 路由的可配响应：tokenStatus 缺省 200；tokenError 非 null 时按 tokenStatus 返回错误体 */
+let tokenStatus = 200;
+let tokenError: { error: string; error_description?: string } | null = null;
 /** blockPort 占住的端口：afterEach 统一释放，避免遗留监听器拖住 worker */
 const portBlockerCloses: Array<() => Promise<void>> = [];
 
@@ -42,6 +52,8 @@ beforeEach(async () => {
   vault.clear();
   lastTokenRequest = null;
   registerHits = 0;
+  tokenStatus = 200;
+  tokenError = null;
   setKeychainImpl({
     setSecret: async (k, v) => { vault.set(k, v); },
     getSecret: async (k) => vault.get(k) ?? null,
@@ -60,7 +72,11 @@ beforeEach(async () => {
           contentType: String(req.headers['content-type'] ?? ''),
           body: new URLSearchParams(Buffer.concat(chunks).toString('utf8')),
         };
-        res.writeHead(200, { 'content-type': 'application/json' });
+        res.writeHead(tokenStatus, { 'content-type': 'application/json' });
+        if (tokenError !== null) {
+          res.end(JSON.stringify({ error: tokenError.error, error_description: tokenError.error_description }));
+          return;
+        }
         res.end(JSON.stringify({
           access_token: 'at-1', refresh_token: 'rt-1', expires_in: 3600, token_type: 'Bearer',
         }));
@@ -147,6 +163,9 @@ beforeEach(async () => {
 afterEach(async () => {
   // 先清内存 pending（含未完成的回环监听）与变更监听，防跨用例泄漏
   __resetOAuthServiceForTest();
+  setOAuthServiceTestHooks({});
+  tokenStatus = 200;
+  tokenError = null;
   await new Promise<void>((resolve) => server.close(() => resolve()));
   server2.closeAllConnections();
   await new Promise<void>((resolve) => server2.close(() => resolve()));
@@ -535,5 +554,68 @@ describe('disconnect / removeConnection', () => {
     expect(listConnectionViews()).toHaveLength(0);
     expect(vault.get(`oauth.${id}.access_token`)).toBeUndefined();
     expect(events).toContain(`${id}:revoked`);
+  });
+});
+
+describe('浏览器回调路径的失败推送与诊断收口', () => {
+  it('回跳 error=invalid_scope：失败监听收到可执行的提示', async () => {
+    const seen: OAuthFailure[] = [];
+    setAuthorizationFailureListener((_id, f) => seen.push(f));
+    const begin = await beginAuthorization({ mcpName: 'mcp' });
+    const state = new URL(begin.authorizationUrl!).searchParams.get('state');
+    await fetch(`${begin.redirectUri}?error=invalid_scope&state=${state}`);
+    await vi.waitFor(() => expect(seen).toHaveLength(1), { timeout: 3000 });
+    expect(seen[0]).toMatchObject({ code: 'authorization_cancelled', detail: 'invalid_scope' });
+    expect(seen[0]!.message).toContain('Scope');
+  });
+  it('等待超时：authorization_timeout', async () => {
+    setOAuthServiceTestHooks({ loopbackTimeoutMs: 30 });
+    const seen: OAuthFailure[] = [];
+    setAuthorizationFailureListener((_id, f) => seen.push(f));
+    await beginAuthorization({ mcpName: 'mcp' });   // 起 30ms 超时的回环服务器（begin 返回值本用例用不到）
+    await vi.waitFor(() => expect(seen).toHaveLength(1), { timeout: 3000 });
+    expect(seen[0]).toMatchObject({ code: 'authorization_timeout' });
+    expect(seen[0]!.message).toContain('请重新点授权');
+  });
+  it('换令牌被拒：token_exchange_failed，带服务端的错误描述', async () => {
+    tokenStatus = 400; tokenError = { error: 'invalid_client', error_description: 'client unknown' };
+    const seen: OAuthFailure[] = [];
+    setAuthorizationFailureListener((_id, f) => seen.push(f));
+    const begin = await beginAuthorization({ mcpName: 'mcp' });
+    const state = new URL(begin.authorizationUrl!).searchParams.get('state');
+    await fetch(`${begin.redirectUri}?code=a&state=${state}`);
+    await vi.waitFor(() => expect(seen).toHaveLength(1), { timeout: 3000 });
+    expect(seen[0]).toMatchObject({ code: 'token_exchange_failed', message: 'client unknown', detail: 'invalid_client' });
+  });
+  it('用户取消、手动粘贴失败都不触发失败监听', async () => {
+    const seen: OAuthFailure[] = [];
+    setAuthorizationFailureListener((_id, f) => seen.push(f));
+    const a = await beginAuthorization({ mcpName: 'mcp' });
+    await cancelAuthorization(a.pendingId!);
+    const b = await beginAuthorization({ mcpName: 'mcp' });
+    tokenStatus = 400; tokenError = { error: 'invalid_grant' };
+    const state = new URL(b.authorizationUrl!).searchParams.get('state');
+    await expect(completeWithManualCallback({ pendingId: b.pendingId!, input: `${b.redirectUri}?code=a&state=${state}` })).rejects.toBeInstanceOf(OAuthFailure);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(seen).toEqual([]);
+  });
+  it('复用的客户端失效：作废旧行的已登记地址，下次改走动态注册', async () => {
+    // 同 Task 9 的复用夹具（旧连接 + p1）
+    const p1 = await freePort();
+    const old = insertConnection({ providerKey: 'k-old', displayName: 'dape', authorizationEndpoint: `${base}/authorize`, tokenEndpoint: `${base}/token`, issuer: base, resource: `${base}/mcp`, clientId: 'dcr-old', status: 'needs_reauth', source: 'mcp', registeredRedirectUri: `http://127.0.0.1:${p1}/callback` });
+    const seen: OAuthFailure[] = [];
+    setAuthorizationFailureListener((_id, f) => seen.push(f));
+    const begin = await beginAuthorization({ mcpName: 'mcp' });
+    const state = new URL(begin.authorizationUrl!).searchParams.get('state');
+    await fetch(`${begin.redirectUri}?error=invalid_client&state=${state}`);
+    await vi.waitFor(() => expect(seen).toHaveLength(1), { timeout: 3000 });
+    expect(seen[0]!.message).toContain('已改为重新注册');
+    expect(getConnection(old.id)?.registeredRedirectUri).toBeNull();
+  });
+  it('删除 MCP 定义时清掉它的 client_secret', async () => {
+    await saveMcpOAuthClientConfig('dape', { ...EMPTY_MCP_OAUTH_CLIENT_CONFIG, clientId: 'c', clientSecret: 'sec' });
+    wireMcpOAuth();
+    deleteMcpDefinitionRow('dape');
+    await vi.waitFor(() => expect(vault.has('oauth.mcp.dape.client_secret')).toBe(false), { timeout: 3000 });
   });
 });

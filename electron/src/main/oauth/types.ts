@@ -150,3 +150,11 @@ export interface OAuthTraceEntry {
 }
 
 export type OAuthTrace = OAuthTraceEntry[];
+
+/** oauth:authorizationChanged 推送的失败载荷（与 OAuthFailure 形状对齐；connectionId / detail 有值才带） */
+export interface OAuthFailurePayload {
+  code: string;
+  message: string;
+  connectionId?: string;
+  detail?: string;
+}

@@ -10,13 +10,13 @@ import {
   beginAuthorization, completeWithManualCallback, cancelAuthorization,
   listConnectionViews, getConnectionView, disconnect, removeConnection,
   listMcpNamesByConnection,
-  setOAuthChangeListener, setAuthorizationCompleteListener,
+  setOAuthChangeListener, setAuthorizationCompleteListener, setAuthorizationFailureListener,
 } from './service';
 import { beginAuthorizationForMcp, bindConnectionToMcp, unbindConnectionFromMcp } from './mcp-trigger';
 import { listPresets } from './presets';
 import { isMcpOAuthClientConfigInput } from './mcp-client-config';
 import { loadMcpOAuthClientConfigView, saveMcpOAuthClientConfig } from './mcp-settings';
-import { OAuthFailure } from './types';
+import { OAuthFailure, type OAuthFailurePayload } from './types';
 
 const AUTHORIZATION_CHANGED = 'oauth:authorizationChanged';
 const CONNECTIONS_CHANGED = 'oauth:connectionsChanged';
@@ -36,6 +36,16 @@ function requireId(value: unknown, label: string): string {
     throw new OAuthFailure('no_connection', `${label} 不能为空`);
   }
   return value;
+}
+
+/** OAuthFailure → 推送载荷：connectionId / detail 有值才带，省略 undefined 键 */
+function toFailurePayload(failure: OAuthFailure): OAuthFailurePayload {
+  return {
+    code: failure.code,
+    message: failure.message,
+    ...(failure.connectionId !== undefined ? { connectionId: failure.connectionId } : {}),
+    ...(failure.detail !== undefined ? { detail: failure.detail } : {}),
+  };
 }
 
 export function registerOAuthHandlers(): void {
@@ -65,13 +75,18 @@ export function registerOAuthHandlers(): void {
       broadcast(AUTHORIZATION_CHANGED, {
         pendingId,
         status: 'failed',
-        error: {
-          code: err instanceof OAuthFailure ? err.code : 'no_connection',
-          message: (err as Error).message,
-        },
+        error: toFailurePayload(err instanceof OAuthFailure
+          ? err
+          : new OAuthFailure('no_connection', (err as Error).message)),
       });
     });
   });
+
+  // 浏览器回调链失败（带 error= 回跳 / 等待超时 / 换令牌被拒）：推送失败态——
+  // 等待框显示 error.message 且不关窗；用户取消走 cancel 通道的 cancelled 推送
+  setAuthorizationFailureListener((pendingId, failure) =>
+    broadcast(AUTHORIZATION_CHANGED, { pendingId, status: 'failed', error: toFailurePayload(failure) }),
+  );
 
   ipcMain.handle('oauth:listConnections', () => listConnectionViews());
 

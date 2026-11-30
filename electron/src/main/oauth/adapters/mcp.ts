@@ -9,7 +9,8 @@
 import { logger } from '../../logger';
 import { getConnection } from '../store';
 import { ensureFreshAccessToken } from '../lifecycle';
-import { setMcpAuthResolver } from '../../mcp/host-manager';
+import { setMcpAuthResolver, setMcpDefinitionDeleteHook } from '../../mcp/host-manager';
+import { clearMcpOAuthClientSecret } from '../mcp-settings';
 import { OAuthFailure, type AuthMaterial } from '../types';
 import type { McpServerConfig } from '../../mcp/types';
 
@@ -80,6 +81,15 @@ export function wireMcpOAuth(): void {
       envVar: config.oauthEnvVar ?? null,
     });
     return applyMcpMaterial(config, material);
+  });
+  // MCP 定义删除钩子：删除定义时清掉它在密钥环里的 client_secret（失败只留痕，不阻断删除）
+  setMcpDefinitionDeleteHook((name) => {
+    void clearMcpOAuthClientSecret(name).catch((err: unknown) => {
+      logger.warn('清理 MCP OAuth 客户端 Secret 失败', {
+        name,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
   });
   logger.info('MCP OAuth 认证解析器已接线');
 }

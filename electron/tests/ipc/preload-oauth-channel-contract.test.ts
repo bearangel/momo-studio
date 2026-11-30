@@ -38,4 +38,11 @@ describe('oauth 通道契约', () => {
     expect(types).toContain('setMcpClientConfig(mcpName: string, input: McpOAuthClientConfigInput): Promise<McpOAuthClientConfigView>');
     expect(types).toContain('interface McpOAuthClientConfigView extends McpOAuthClientConfig');
   });
+
+  it('IPC 层注册了授权失败监听，且失败载荷带 detail', () => {
+    const src = read('electron/src/main/oauth/ipc.handlers.ts');
+    expect(src).toContain('setAuthorizationFailureListener(');
+    expect((src.match(/toFailurePayload\(/g) ?? []).length).toBeGreaterThanOrEqual(3);   // 定义 + 失败监听 + 绑定失败两处使用
+    expect(src).toContain('detail: failure.detail');
+  });
 });

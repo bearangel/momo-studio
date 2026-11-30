@@ -69,6 +69,37 @@ export function setAuthorizationCompleteListener(
   authorizationCompleteListener = listener;
 }
 
+export type OnAuthorizationFailure = (pendingId: string, failure: OAuthFailure) => void;
+
+let authorizationFailureListener: OnAuthorizationFailure | null = null;
+
+/**
+ * 浏览器回调链失败（带 error= 回跳 / 等待超时 / 换令牌被拒）时通知 IPC 层——
+ * 用户取消、TTL 清扫与手动回调失败不经此监听（前两者属预期路径，后者直接向调用方拒绝）。
+ */
+export function setAuthorizationFailureListener(
+  listener: OnAuthorizationFailure | null,
+): void {
+  authorizationFailureListener = listener;
+}
+
+/** 授权回跳错误码 → 可执行的提示文案（spec 2026-11-30 §8.7 的表）；无提示的码返回 null */
+export function challengeFailureMessage(errorCode: string): string | null {
+  switch (errorCode) {
+    case 'access_denied':
+      return '你在授权页取消了授权';
+    case 'invalid_client':
+    case 'unauthorized_client':
+      return '授权服务器不认可这个客户端，请核对 Client ID 与 Client Secret';
+    case 'invalid_scope':
+      return '授权服务器不接受请求的范围，请在 Scope 里填写管理员登记的范围';
+    case 'invalid_request':
+      return '授权请求被拒，常见原因是回调地址与服务端登记的不一致，请核对「回调地址覆盖」';
+    default:
+      return null;
+  }
+}
+
 export interface ManualAuthInput {
   displayName: string;
   authorizationEndpoint: string;
@@ -125,12 +156,26 @@ function sweepPending(): void {
   }
 }
 
-/** 测试专用：清空内存中的待授权项并复位变更监听，避免用例间状态泄漏 */
+/** 测试缝：覆盖回环等待超时（生产默认 10 分钟，测试给毫秒级）；undefined = 生产默认 */
+interface OAuthServiceTestHooks {
+  loopbackTimeoutMs?: number;
+}
+
+let loopbackTimeoutMs: number | undefined;
+
+/** 测试缝：注入回环等待超时覆盖（生产不调用） */
+export function setOAuthServiceTestHooks(hooks: OAuthServiceTestHooks): void {
+  loopbackTimeoutMs = hooks.loopbackTimeoutMs;
+}
+
+/** 测试专用：清空内存中的待授权项并复位监听与测试缝，避免用例间状态泄漏 */
 export function __resetOAuthServiceForTest(): void {
   for (const item of pending.values()) void item.server.close();
   pending.clear();
   changeListener = null;
   authorizationCompleteListener = null;
+  authorizationFailureListener = null;
+  loopbackTimeoutMs = undefined;
 }
 
 export function toConnectionView(conn: OAuthConnection): ConnectionView {
@@ -244,6 +289,8 @@ async function startCallbackServer(
     port: p.callback.port,
     callbackPath: p.callback.path,
     expectedState,
+    // 测试缝：超时可覆盖（undefined 时不带该键，走生产默认 10 分钟）
+    ...(loopbackTimeoutMs !== undefined ? { timeoutMs: loopbackTimeoutMs } : {}),
   });
   let effective = plan;
   try {
@@ -408,15 +455,24 @@ export async function beginAuthorization(input: BeginInput): Promise<BeginResult
         reusedConnectionId: effectivePlan.mode === 'reused' ? effectivePlan.reusedConnectionId : null,
       });
 
-      // 浏览器回调路径：成功后走同一条完成链（异步，不阻塞 begin 返回）
+      // 浏览器回调路径：成功后走同一条完成链（异步，不阻塞 begin 返回）；失败经
+      // notifyBrowserPathFailure 收口（换文案 / 作废失效复用客户端 / 推送失败态）
       void server
         .waitForCallback()
-        .then(({ code }) => finishAuthorization(pendingId, code))
+        .then(async ({ code }) => {
+          const item = pending.get(pendingId);
+          if (!item) return;                                   // 手动回调 / 取消已接管
+          try {
+            await finishAuthorization(pendingId, code);
+          } catch (err) {
+            await notifyBrowserPathFailure(item, err);         // finishAuthorization 已删 pending，item 从这里带出
+          }
+        })
         .catch((err: unknown) => {
-          // pending 已被手动回调 / 取消接管：关闭服务器触发的「授权已取消」属预期路径，不告警
-          if (!pending.has(pendingId)) return;
-          logger.warn('OAuth 回环授权未完成', { pendingId, error: (err as Error).message });
+          const item = pending.get(pendingId);
+          if (!item) return;                                   // 取消 / 清扫先删 pending 再关服务器：预期路径
           pending.delete(pendingId);
+          void notifyBrowserPathFailure(item, err);            // 超时 / 带 error= 回跳
         });
 
       return { pendingId, authorizationUrl, redirectUri: server.redirectUri, existingConnectionId: null };
@@ -433,6 +489,58 @@ export async function beginAuthorization(input: BeginInput): Promise<BeginResult
       message: err instanceof Error ? err.message : String(err),
     });
     throw err;
+  }
+}
+
+/**
+ * 浏览器回调链失败收口：换上可执行的文案、作废失效的复用客户端、留痕并通知失败监听。
+ * 汇集两条失败路径——finishAuthorization 的拒绝（换令牌被拒等，pending 已由它删除）
+ * 与回环服务器的拒绝（带 error= 回跳 / 超时，调用方已删 pending）。两路的服务器都已
+ * 关闭，此处无需再关；用户取消与 TTL 清扫不经过这里（pending 已先删，属预期路径）。
+ */
+async function notifyBrowserPathFailure(item: PendingAuthorization, err: unknown): Promise<void> {
+  let failure = err instanceof OAuthFailure
+    ? err
+    : new OAuthFailure(
+      'token_exchange_failed',
+      '授权完成处理失败',
+      undefined,
+      err instanceof Error ? err.message : String(err),
+    );
+  if (failure.code === 'authorization_cancelled' && failure.detail !== undefined) {
+    const hint = challengeFailureMessage(failure.detail);
+    if (
+      item.reusedConnectionId !== null
+      && (failure.detail === 'invalid_client' || failure.detail === 'unauthorized_client')
+    ) {
+      // 复用的已注册客户端被授权服务器拒认：作废旧行的已登记地址，下次改走动态注册
+      updateConnection(item.reusedConnectionId, { registeredRedirectUri: null });
+      failure = new OAuthFailure(
+        failure.code,
+        '授权服务器不认识之前自动注册的客户端，已改为重新注册，请再点一次授权',
+        failure.connectionId,
+        failure.detail,
+      );
+    } else if (hint !== null) {
+      failure = new OAuthFailure(failure.code, `${hint}（${failure.message}）`, failure.connectionId, failure.detail);
+    }
+    // 无提示的码保留原 message
+  } else if (failure.code === 'authorization_timeout') {
+    failure = new OAuthFailure(failure.code, `${failure.message}，请重新点授权`, failure.connectionId, failure.detail);
+  }
+  logger.warn('OAuth 授权未完成', {
+    pendingId: item.id,
+    code: failure.code,
+    message: failure.message,
+    detail: failure.detail,
+  });
+  try {
+    authorizationFailureListener?.(item.id, failure);
+  } catch (listenErr) {
+    // 监听方异常不得影响失败收口（与 emitOAuthChange 同语义）
+    logger.warn('OAuth 授权失败监听异常', {
+      error: listenErr instanceof Error ? listenErr.message : String(listenErr),
+    });
   }
 }
 
