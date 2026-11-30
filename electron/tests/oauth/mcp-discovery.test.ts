@@ -14,6 +14,8 @@ import {
   resourceMetadataCandidates,
 } from '../../src/main/oauth/mcp-discovery';
 import type { FetchLike } from '../../src/main/oauth/protocol/http';
+import { failWithTrace, formatTrace } from '../../src/main/oauth/trace';
+import { OAuthFailure } from '../../src/main/oauth/types';
 
 interface RouteReply {
   status?: number;
@@ -112,6 +114,16 @@ afterEach(async () => {
 });
 
 describe('resolveMcpAuthorization / resourceMetadataCandidates / probeMcpChallenge / canonicalResourceUri', () => {
+  /** 起一个服务器读端口后关掉，得到一个必然连接失败的回环地址（探测 / 候选全落空用） */
+  async function closedLoopbackUrl(): Promise<string> {
+    const dead = http.createServer();
+    const port = await new Promise<number>((resolve) => {
+      dead.listen(0, '127.0.0.1', () => resolve((dead.address() as AddressInfo).port));
+    });
+    await new Promise<void>((resolve) => dead.close(() => resolve()));
+    return `http://127.0.0.1:${port}/mcp`;
+  }
+
   it('401 头优先：只请求头里给的元数据地址；resource 取元数据声明；scope 取头里的', async () => {
     const info = await resolveMcpAuthorization({ url: `${base}/dape/mcp/mcp` }, { scope: '', authServerMetadataUrl: '' });
     expect(hits).toContain('/dape/mcp/.well-known/oauth-protected-resource');
@@ -164,16 +176,93 @@ describe('resolveMcpAuthorization / resourceMetadataCandidates / probeMcpChallen
     expect(info.scopeSource).toBe('none');
   });
 
+  it('直连失败 → discovery_failed，message 带首行文案', async () => {
+    await expect(resolveMcpAuthorization({ url: `${base}/dape/mcp/mcp` }, { scope: '', authServerMetadataUrl: `${base}/meta/missing` }))
+      .rejects.toMatchObject({ code: 'discovery_failed', message: expect.stringContaining('无法读取填写的授权服务器元数据地址') });
+  });
+
+  it('直连地址非回环 http → 保留 insecure_endpoint 原错误码（不改码成发现失败）', async () => {
+    await expect(resolveMcpAuthorization({ url: `${base}/dape/mcp/mcp` }, { scope: '', authServerMetadataUrl: 'http://example.com/meta' }))
+      .rejects.toMatchObject({ code: 'insecure_endpoint', message: expect.stringContaining('无法读取填写的授权服务器元数据地址') });
+    expect(hits).toEqual([]); // 准入在发请求之前拦截，零请求
+  });
+
   it('全部候选失败 → discovery_failed，message 逐条列出试过的地址与结果', async () => {
-    await expect(resolveMcpAuthorization({ url: `${base}/nothing/here` }, { scope: '', authServerMetadataUrl: '' }))
-      .rejects.toMatchObject({ code: 'discovery_failed', message: expect.stringContaining('/.well-known/oauth-protected-resource/nothing/here') });
+    const err = await resolveMcpAuthorization({ url: `${base}/nothing/here` }, { scope: '', authServerMetadataUrl: '' }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(OAuthFailure);
+    const failure = err as OAuthFailure;
+    expect(failure.code).toBe('discovery_failed');
+    // 首行是给用户的指引文案
+    const lines = failure.message.split('\n');
+    expect(lines[0]).toContain('无法找到这个服务器的 OAuth 配置信息');
+    expect(lines[0]).toContain('高级：OAuth 设置');
+    // 三条候选逐条在列，且各自带结果（HTTP 404）
+    expect(lines.filter((line) => line.includes('资源元数据候选')).map((line) => line.replace(base, ''))).toEqual([
+      '「资源元数据候选：/.well-known/oauth-protected-resource/nothing/here → HTTP 404」',
+      '「资源元数据候选：/.well-known/oauth-protected-resource → HTTP 404」',
+      '「资源元数据候选：/nothing/here/.well-known/oauth-protected-resource → HTTP 404」',
+    ]);
+  });
+
+  it('资源元数据命中但 issuer 不合规 → 透传 insecure_endpoint（不改码）', async () => {
+    routes['/dape/mcp/.well-known/oauth-protected-resource'] = { status: 200, body: { resource: `${base}/dape/mcp`, authorization_servers: ['http://example.com/as'] } };
+    await expect(resolveMcpAuthorization({ url: `${base}/dape/mcp/mcp` }, { scope: '', authServerMetadataUrl: '' }))
+      .rejects.toMatchObject({ code: 'insecure_endpoint' });
+  });
+
+  it('资源元数据命中但 issuer 全都连不上 → 透传最后的 discovery_failed', async () => {
+    routes['/dape/mcp/.well-known/oauth-protected-resource'] = { status: 200, body: { authorization_servers: ['http://127.0.0.1:1/dead'] } };
+    await expect(resolveMcpAuthorization({ url: `${base}/dape/mcp/mcp` }, { scope: '', authServerMetadataUrl: '' }))
+      .rejects.toMatchObject({ code: 'discovery_failed', message: expect.stringContaining('无法发现授权服务器') });
+  });
+
+  it('资源元数据的授权服务器列表为空 / 全非字符串 → 专用 discovery_failed 文案', async () => {
+    routes['/dape/mcp/.well-known/oauth-protected-resource'] = { status: 200, body: { resource: `${base}/dape/mcp`, authorization_servers: [] } };
+    await expect(resolveMcpAuthorization({ url: `${base}/dape/mcp/mcp` }, { scope: '', authServerMetadataUrl: '' }))
+      .rejects.toMatchObject({ code: 'discovery_failed', message: expect.stringContaining('没有给出可用的授权服务器') });
+    routes['/dape/mcp/.well-known/oauth-protected-resource'] = { status: 200, body: { resource: `${base}/dape/mcp`, authorization_servers: [5, ''] } };
+    await expect(resolveMcpAuthorization({ url: `${base}/dape/mcp/mcp` }, { scope: '', authServerMetadataUrl: '' }))
+      .rejects.toMatchObject({ code: 'discovery_failed', message: expect.stringContaining('没有给出可用的授权服务器') });
   });
 
   it('探测请求不带 Authorization，形状同 HttpMcpClient 的 initialize', async () => {
     await probeMcpChallenge({ url: `${base}/dape/mcp/mcp`, headers: { Authorization: 'Bearer stale', 'X-A': '1' } }, fetch as unknown as FetchLike); // 直接用全局 fetch
     expect(lastProbeHeaders.authorization).toBeUndefined();
     expect(lastProbeHeaders['x-a']).toBe('1');
-    expect(JSON.parse(lastProbeBody).method).toBe('initialize');
+    expect(lastProbeHeaders['content-type']).toBe('application/json');
+    expect(lastProbeHeaders.accept).toBe('application/json, text/event-stream');
+    const body = JSON.parse(lastProbeBody) as { method: string; params: { protocolVersion: string; clientInfo: { name: string; version: string } } };
+    expect(body.method).toBe('initialize');
+    expect(body.params.protocolVersion).toBe('2025-03-26');
+    expect(body.params.clientInfo).toEqual({ name: 'momo-studio', version: '2.1.0' });
+  });
+
+  it('探测网络错误 → 回报「网络错误」并返回 null，不抛', async () => {
+    const closedUrl = await closedLoopbackUrl();
+    await expect(probeMcpChallenge({ url: closedUrl }, fetch as unknown as FetchLike)).resolves.toBeNull();
+  });
+
+  it('探测失败的端点 → discovery_failed，detail 记录探测的网络错误', async () => {
+    const closedUrl = await closedLoopbackUrl();
+    const err = await resolveMcpAuthorization({ url: closedUrl }, { scope: '', authServerMetadataUrl: '' }).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(OAuthFailure);
+    const failure = err as OAuthFailure;
+    expect(failure.code).toBe('discovery_failed');
+    // detail 是单行轨迹：探测步骤与其错误类别都在列
+    expect(failure.detail).toContain('探测 MCP 端点');
+    expect(failure.detail).toContain('网络错误');
+  });
+
+  it('候选解析失败退化为追加式一条', () => {
+    expect(resourceMetadataCandidates('not a url', null)).toEqual(['not a url/.well-known/oauth-protected-resource']);
+  });
+
+  it('formatTrace / failWithTrace：无 url 条目省略中段；空 trace 时只有首行', () => {
+    expect(formatTrace([{ step: 's', result: 'r' }])).toBe('「s → r」');
+    expect(formatTrace([{ step: 's', url: 'u', result: 'r' }], ' | ')).toBe('「s：u → r」');
+    const failure = failWithTrace('discovery_failed', 'h', []);
+    expect(failure.message).toBe('h');
+    expect(failure.detail).toBeUndefined();
   });
 
   it('canonicalResourceUri：去片段与尾斜杠，大写归一；解析失败原样', () => {

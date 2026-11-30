@@ -169,6 +169,8 @@ export async function probeMcpChallenge(
       // redirect 用 fetch 默认（跟随）——探测只关心最终落点的应答
     });
     const wwwAuthenticate = response.headers.get('www-authenticate');
+    // 探测只关心 headers：即时释放响应体，避免 keep-alive 连接被悬挂响应占住（同 http-client 的 drain）
+    void response.body?.cancel().catch(() => undefined);
     onAttempt?.(
       wwwAuthenticate === null
         ? `HTTP ${response.status}（无 WWW-Authenticate）`
@@ -218,8 +220,16 @@ async function resolveViaDirectMetadata(
   try {
     authServer = await fetchAuthorizationServerMetadata(metadataUrl, fetchFn);
   } catch (err) {
-    // 原错误消息记进轨迹（准入拒绝的 insecure_endpoint 亦然），按 brief 定的口径上报
+    // 原错误消息记进轨迹，带上诊断；准入拒绝保留 insecure_endpoint 原码（fail-closed 不改码），
+    // 其余（取不到 / 缺字段）按 brief 包成 discovery_failed
     trace.push({ step: '授权服务器发现', url: metadataUrl, result: errorMessage(err) });
+    if (err instanceof OAuthFailure && err.code === 'insecure_endpoint') {
+      throw failWithTrace(
+        err.code,
+        `无法读取填写的授权服务器元数据地址：${metadataUrl}（${err.message}）`,
+        trace,
+      );
+    }
     throw failWithTrace(
       'discovery_failed',
       `无法读取填写的授权服务器元数据地址：${metadataUrl}`,
@@ -244,12 +254,21 @@ async function resolveViaDiscovery(
   const wwwAuthenticate = probe === null ? null : probe.wwwAuthenticate;
   const hintUrl = wwwAuthenticate === null ? null : parseResourceMetadataUrl(wwwAuthenticate);
   const challengeScope = wwwAuthenticate === null ? null : parseChallengeScope(wwwAuthenticate);
-  // 步骤 2：按候选取资源元数据（首个 authorization_servers 是数组的文档胜出）
-  const hit = await fetchResourceMetadata(
-    resourceMetadataCandidates(target.url, hintUrl),
-    fetchFn,
-    (url, result) => trace.push({ step: '资源元数据候选', url, result }),
-  );
+  // 步骤 2：按候选取资源元数据（首个 authorization_servers 是数组的文档胜出）；
+  // 候选准入被拒（insecure_endpoint）不静默丢 trace——保留原码并带上已记的轨迹再抛
+  let hit: { url: string; doc: ResourceMetadataDocument } | null;
+  try {
+    hit = await fetchResourceMetadata(
+      resourceMetadataCandidates(target.url, hintUrl),
+      fetchFn,
+      (url, result) => trace.push({ step: '资源元数据候选', url, result }),
+    );
+  } catch (err) {
+    if (err instanceof OAuthFailure && err.code === 'insecure_endpoint') {
+      throw failWithTrace(err.code, err.message, trace);
+    }
+    throw err;
+  }
   if (hit === null) {
     throw failWithTrace(
       'discovery_failed',
