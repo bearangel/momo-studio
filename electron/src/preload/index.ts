@@ -35,6 +35,7 @@ import type {
   ResourceItem,
   ResourceType,
   ScannedSkill,
+  SessionAttention,
   SessionGroupRow,
   SkillCreateInput,
   HubInstallResult,
@@ -718,19 +719,9 @@ const api: ApiSurface = {
     list: (input) => invoke<HumanRequestRow[]>('human:list', input),
     answer: (requestId, answer, message?) =>
       invoke<{ disposition: 'answered' | 'stale' }>('human:answer', requestId, answer, message),
-    attention: (workspaceId) =>
-      invoke<
-        Record<
-          string,
-          {
-            waiting: number;
-            submitted: boolean;
-            executorSubmitted: boolean;
-            failed: boolean;
-            cycleOpen: boolean;
-          }
-        >
-      >('human:attention', workspaceId),
+    // 返回形状引用 renderer 的镜像契约（与主进程 human.ipc.handlers 的 SessionAttention
+    // 由 tests/task/human-ipc.test.ts 的编译期锁钉成完全相等）——不再手写内联类型
+    attention: (workspaceId) => invoke<Record<string, SessionAttention>>('human:attention', workspaceId),
     onChanged: (callback: (e: { sessionId: string; requestId?: string; kind: string }) => void) => {
       type HumanChangedPayload = Parameters<typeof callback>[0];
       const handler = (_e: IpcRendererEvent, payload: HumanChangedPayload): void => callback(payload);

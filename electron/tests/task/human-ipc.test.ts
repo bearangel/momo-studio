@@ -58,6 +58,19 @@ import {
 } from '../../src/main/storage/tasks/human-requests-repo';
 import { startRun, submitRun } from '../../src/main/task/lifecycle-runs';
 import { insertRun } from '../../src/main/storage/tasks/runs-repo';
+import type { SessionAttention as SessionAttentionMain } from '../../src/main/task/human.ipc.handlers';
+import type { SessionAttention as SessionAttentionRenderer } from '../../../renderer/src/ipc/types';
+
+/**
+ * human:attention 载荷形状的编译期锁（派发链摘出任务看板 P2 Task 8）：主进程的聚合值类型与
+ * renderer 的镜像契约必须在类型系统里完全相等。此前预加载层手写了一份内联返回类型，字段
+ * 增删要三处同步——漏一处就是「主进程删了字段、预加载层没跟」的契约漂移（P1 的教训）。
+ * 任一侧增删字段而另一侧没跟，typecheck 即红。
+ */
+type Equal<A, B> = (<T>() => T extends A ? B : never) extends (<T>() => T extends B ? A : never)
+  ? true
+  : false;
+const _attentionShapeLock: Equal<SessionAttentionMain, SessionAttentionRenderer> = true;
 
 beforeAll(() => {
   // webContents 推送边界：假主窗口 + send spy（sink → pushToMainWindow 可观测）
