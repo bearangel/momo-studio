@@ -47,6 +47,21 @@ describe('detectWriteBlocked（通用化，spec §5.2）', () => {
       detectWriteBlocked('seatbelt/net-off', 'rustup toolchain install stable', 'error: Permission denied (os error 13)', ''),
     ).toBe(true);
   });
+
+  // 2026-11-30 验收实录：设置已是「整台电脑」（tag 带 /fdw），子 agent 跑 `ls -la ~`
+  // 撞到受保护的 .ssh / .docker 读遮蔽，输出 EPERM → 被误判成写拦截，弹了两张
+  // 「写授权」卡并挂起命令 66 秒。全盘写域下剩余拒绝只可能是不可授予的受保护路径，
+  // 授权卡没有可授予对象——不得触发。
+  it('full-disk 写域（tag 带 /fdw）：受保护路径的 EPERM 不触发写拦截', () => {
+    const stderr = 'ls: .ssh: Operation not permitted\nls: .docker: Operation not permitted';
+    expect(detectWriteBlocked('seatbelt/net-on/fdw', 'ls -la ~', stderr, '')).toBe(false);
+    expect(detectWriteBlocked('seatbelt/net-off/fdw', 'ls -la ~', '', stderr)).toBe(false);
+  });
+
+  it('confined 写域同输出仍触发（既有行为不回归）', () => {
+    const stderr = 'ls: .ssh: Operation not permitted\nls: .docker: Operation not permitted';
+    expect(detectWriteBlocked('seatbelt/net-on', 'ls -la ~', stderr, '')).toBe(true);
+  });
 });
 
 describe('extractBlockedPaths（spec §5.2 路径提取器）', () => {

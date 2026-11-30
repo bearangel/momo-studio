@@ -17,6 +17,12 @@ const WRITE_DENY_SIGNATURES: readonly RegExp[] = [
 /** 沙箱化 tag 前缀（seatbelt/bwrap；win/plain/unsandboxed 不检） */
 const SANDBOXED_TAG = /^(?:seatbelt|bwrap)\//;
 
+/** full-disk 写域 tag 段（sandbox/index.ts 的 /fdw 后缀）：全盘写已放开，剩余拒绝只可能是
+ *  **不可授予**的受保护路径（OS 核心目录 / 密钥遮蔽）——授权卡没有可授予对象。不排除的话，
+ *  `ls ~` 这类只读命令撞到 .ssh/.docker 读遮蔽就会被误判成「写拦截」并挂起等授权
+ *  （2026-11-30 验收实录：full-disk 下弹两张 bash 写授权、命令挂起 66 秒）。 */
+const FULL_DISK_TAG = /\/fdw(?:\/|$)/;
+
 /** 路径 token：绝对路径（负向后顾防 ~/x、URL、变量拼接形态误吞） */
 const PATH_TOKEN = /(?<![\w~])(\/[^\s'"`:,;|<>()[\]]+)/g;
 
@@ -35,6 +41,8 @@ const ERROR_LINE = /(error|caused by|failed|cannot|denied|not permitted|permissi
 
 export function detectWriteBlocked(tag: string, command: string, stderr: string, stdout = ''): boolean {
   if (!SANDBOXED_TAG.test(tag)) return false;
+  // full-disk 写域：写已全盘放开，剩余拒绝是不可授予的受保护路径（见 FULL_DISK_TAG 注释）
+  if (FULL_DISK_TAG.test(tag)) return false;
   const combined = `${stderr}\n${stdout}`;
   return WRITE_DENY_SIGNATURES.some((re) => re.test(combined));
 }
