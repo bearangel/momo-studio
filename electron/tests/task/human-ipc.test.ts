@@ -335,13 +335,15 @@ describe('3) human:attention 聚合（waiting / submitted / executorSubmitted / 
     expect(map[sCycleClosed]).toBeUndefined();
   });
 
-  // ═══ T5-R3（2026-11-29 派发链摘出任务看板 P1 Task 5 收尾裁定）═══
-  it('origin=dispatch 且 status=submitted 的行（不变量违例形态）不计入任何注意态标记', async () => {
-    // 派发链交回即完成后不停在 submitted；迁移 089 已清存量，出现即违反不变量
-    // ——显式跳过（不落 submitted 的「待验收」徽标）。仅测试直写构造该形态
-    //（生产写路径不可达）。对照：failed 的派发链照常带出 failed 标记
+  // ═══ 派发链不计入会话徽标（2026-11-30 裁定 B，验收测试 1-6）═══
+  it('origin=dispatch 的 failed / submitted 行都不占注意态条目；同会话另有 pending 时只带 waiting', async () => {
+    // 实录：子 agent（派发链）429 失败 → 队长重派成新任务并成功，旧链永久 failed
+    // → 会话列表永久挂「失败」红点。裁定 B：链失败是链的结局，由队长汇总卡 /
+    // 失败回执 / 运行面板呈现；会话徽标只留给看板任务与等人 / 待验收。
+    // 顺带把 T5-R4 的推迟项做掉：跳过挪到 ensure 之前——违例行不再留全 false 占位。
     const sViolation = seedSession('dispatch-violation');
     const sFailedDispatch = seedSession('dispatch-failed');
+    const sFailedWithWaiting = seedSession('dispatch-failed-waiting');
     insertTask({
       workspaceId: 'ws1',
       title: 'chain-stuck-submitted',
@@ -358,6 +360,16 @@ describe('3) human:attention 聚合（waiting / submitted / executorSubmitted / 
       executionSessionId: sFailedDispatch,
       origin: 'dispatch',
     });
+    insertTask({
+      workspaceId: 'ws1',
+      title: 'chain-failed-with-question',
+      creatorUserId: 'u',
+      status: 'failed',
+      executionSessionId: sFailedWithWaiting,
+      origin: 'dispatch',
+    });
+    // 同会话还有一张等用户的卡：条目存在，但失败信号不来自派发链
+    insertHumanRequest({ sessionId: sFailedWithWaiting, kind: 'question', title: '链外的提问' });
 
     const attention = handlers.get('human:attention')!;
     const map = (await attention(null, 'ws1')) as Record<
@@ -365,20 +377,15 @@ describe('3) human:attention 聚合（waiting / submitted / executorSubmitted / 
       { waiting: number; submitted: boolean; executorSubmitted: boolean; failed: boolean; cycleOpen: boolean }
     >;
 
-    // 违例行：四项信号全零——但会话占位（ensure 建档；零信号呈现为全零值）
-    expect(map[sViolation]).toEqual({
-      waiting: 0,
+    // 只有派发链信号的会话：零信号，不占位
+    expect(map[sViolation]).toBeUndefined();
+    expect(map[sFailedDispatch]).toBeUndefined();
+    // 有真实等待信号的会话照常占位，failed 不被派发链点亮
+    expect(map[sFailedWithWaiting]).toEqual({
+      waiting: 1,
       submitted: false,
       executorSubmitted: false,
       failed: false,
-      cycleOpen: false,
-    });
-    // 对照：failed 的派发链不被跳过分支误伤——failed 标记照常带出
-    expect(map[sFailedDispatch]).toEqual({
-      waiting: 0,
-      submitted: false,
-      executorSubmitted: false,
-      failed: true,
       cycleOpen: false,
     });
   });

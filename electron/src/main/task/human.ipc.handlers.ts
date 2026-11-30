@@ -79,9 +79,11 @@ export interface SessionAttention {
  *      submitted / failed 的任务行（归档排除）。submitted 的验收方判定：
  *      delegation_role IS NULL（本机任务）或 'out'（外派他人——本机是验收方）
  *      → submitted=true；delegation_role='in'（承接外派——本机是执行方）
- *      → executorSubmitted=true；failed → failed=true。
- *      origin='dispatch' 的 submitted 行不设任何标记（T5-R3：派发链不进入
- *      待验收，出现即违反不变量——显式跳过；failed 的派发链照常带出 failed）
+ *      → executorSubmitted=true；failed（非派发链）→ failed=true。
+ *      origin='dispatch' 的行一律不设标记：submitted 是违反不变量（T5-R3），
+ *      failed 是链自己的结局（2026-11-30 裁定 B）——链失败由队长汇总卡 / 失败
+ *      回执 / 运行面板呈现，会话徽标只留给看板任务与等人 / 待验收。否则子 agent
+ *      抖动一次、队长重派成功后旧链会永久挂红（验收测试 1-6 实录）
  *   3) 周期面：workspace 会话的 cycle_anchor 行（JOIN sessions 限定 workspace）
  *      body JSON 解析出 status='open' → cycleOpen=true（锚点行数=周期数，
  *      个位到十位数，内存解析无压力；坏载荷行跳过——宁降级不造假）
@@ -127,19 +129,15 @@ export function aggregateAttention(workspaceId: string): Record<string, SessionA
     origin: string;
   }>;
   for (const row of taskRows) {
-    const entry = ensure(row.sessionId);
+    // 派发链的行一律零标记，且跳过挪到 ensure 之前（T5-R4 推迟项一并做掉）：
+    // 只有派发链信号的会话不该占一条零信号条目
+    if (row.origin === 'dispatch') continue;
     if (row.status === 'failed') {
-      entry.failed = true;
+      ensure(row.sessionId).failed = true;
       continue;
     }
-    if (row.role === 'in') entry.executorSubmitted = true;
-    else if (row.origin === 'dispatch') {
-      // 派发链不进入待验收（设计 2026-11-29-dispatch-chain-off-task-board §5.2，
-      // T5-R3）：链交回即完成、不停在 submitted；迁移 089 已清掉存量，出现该
-      // 形态即违反不变量——显式跳过，不计入任何注意态标记（失败的派发链已在
-      // 上方 failed 分支带出，不受本分支影响）。不能在 SQL 里整体排除
-      // origin='dispatch'——那会把 failed 链一并排除。
-    } else entry.submitted = true; // 本机任务（NULL）或外派他人（'out'）——本机是验收方
+    if (row.role === 'in') ensure(row.sessionId).executorSubmitted = true;
+    else ensure(row.sessionId).submitted = true; // 本机任务（NULL）或外派他人（'out'）——本机是验收方
   }
 
   // 周期面：open 锚点行 → cycleOpen（锚点 body 与 cycle-state.ts 写入端同契约；
@@ -164,6 +162,18 @@ export function aggregateAttention(workspaceId: string): Record<string, SessionA
       (body as Record<string, unknown>)['status'] === 'open'
     ) {
       ensure(row.sessionId).cycleOpen = true;
+    }
+  }
+  // 零信号条目一律不占位（模块头契约；派发链跳过 ensure 后仍兜底防回归）
+  for (const [sessionId, att] of Object.entries(out)) {
+    if (
+      att.waiting === 0 &&
+      !att.submitted &&
+      !att.executorSubmitted &&
+      !att.failed &&
+      !att.cycleOpen
+    ) {
+      delete out[sessionId];
     }
   }
   return out;
