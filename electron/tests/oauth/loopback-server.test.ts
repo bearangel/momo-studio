@@ -1,3 +1,5 @@
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { describe, it, expect } from 'vitest';
 import { startLoopbackServer, parseManualCallback } from '../../src/main/oauth/protocol/loopback-server';
 import { OAuthFailure } from '../../src/main/oauth/types';
@@ -189,8 +191,38 @@ describe('startLoopbackServer', () => {
     await server.close();
   });
   it('回调路径不合法在监听前拒绝', async () => {
-    await expect(startLoopbackServer({ host: '127.0.0.1', port: null, callbackPath: 'callback', expectedState: 's' }))
-      .rejects.toMatchObject({ code: 'invalid_oauth_config' });
+    // 校验器五条分支逐一回归锁；空串那条同时锁住「用 ?? 不用 ||」——
+    // 换成 || 时空串按 falsy 静默回落缺省 /callback，而不是按裁定报 invalid_oauth_config
+    const invalidPaths = [
+      'callback', // 缺前导 /
+      '', // 空输入
+      '/' + 'a'.repeat(128), // 长度 129（上限 128）
+      '/cb?x=1', // 含查询串
+      '/cb#f', // 含片段
+    ];
+    for (const callbackPath of invalidPaths) {
+      await expect(startLoopbackServer({ host: '127.0.0.1', port: null, callbackPath, expectedState: 's' }))
+        .rejects.toMatchObject({ code: 'invalid_oauth_config' });
+    }
+    // 边界：长度 128 恰好在合法侧，不因校验被拒
+    const boundaryPath = '/' + 'a'.repeat(127);
+    const boundary = await startLoopbackServer({ host: '127.0.0.1', port: null, callbackPath: boundaryPath, expectedState: 's' });
+    expect(boundary.redirectUri.endsWith(boundaryPath)).toBe(true);
+    await boundary.close();
+  });
+  it('固定端口验证「监听前」拒绝：非法路径被拒后同一端口仍可监听', async () => {
+    // 取一个空闲端口：起一个 listen(0) 的服务器读端口后关掉
+    const probe = http.createServer();
+    await new Promise<void>((resolve) => probe.listen(0, '127.0.0.1', () => resolve()));
+    const p = (probe.address() as AddressInfo).port;
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    await expect(
+      startLoopbackServer({ host: '127.0.0.1', port: p, callbackPath: 'callback', expectedState: 's' })
+    ).rejects.toMatchObject({ code: 'invalid_oauth_config' });
+    // 被拒的是路径校验而非端口占用：同一端口随后仍能被合法参数监听成功
+    const ok = await startLoopbackServer({ host: '127.0.0.1', port: p, expectedState: 's' });
+    expect(ok.port).toBe(p);
+    await ok.close();
   });
   it('?error= 回跳：拒绝并带错误码 detail', async () => {
     const server = await startLoopbackServer({ host: '127.0.0.1', port: null, expectedState: 'st-e', timeoutMs: 5000 });
