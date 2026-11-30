@@ -554,6 +554,37 @@ describe('discoverForResource', () => {
       discoverForResource(`${base}/mcp`, `Bearer resource_metadata="${base}/missing"`),
     ).rejects.toMatchObject({ code: 'discovery_failed' });
   });
+
+  it('首个命中候选的授权服务器都不可用时回退下一候选', async () => {
+    routes['/.well-known/oauth-protected-resource/mcp'] = {
+      body: { authorization_servers: ['http://127.0.0.1:1/dead'] },
+    };
+    routes['/.well-known/oauth-protected-resource'] = { body: { authorization_servers: [base] } };
+    routes['/.well-known/oauth-authorization-server'] = {
+      body: {
+        issuer: base,
+        authorization_endpoint: `${base}/authorize`,
+        token_endpoint: `${base}/token`,
+      },
+    };
+    await expect(discoverForResource(`${base}/mcp`, null)).resolves.toMatchObject({ issuer: base });
+    // 命中的是第二个候选（第一个里的 issuer 全不可用后回退）
+    expect(hits).toContain('/.well-known/oauth-protected-resource');
+  });
+
+  it('authorization_servers 为空数组时继续下一候选', async () => {
+    routes['/.well-known/oauth-protected-resource/mcp'] = { body: { authorization_servers: [] } };
+    routes['/.well-known/oauth-protected-resource'] = { body: { authorization_servers: [base] } };
+    routes['/.well-known/oauth-authorization-server'] = {
+      body: {
+        issuer: base,
+        authorization_endpoint: `${base}/authorize`,
+        token_endpoint: `${base}/token`,
+      },
+    };
+    await expect(discoverForResource(`${base}/mcp`, null)).resolves.toMatchObject({ issuer: base });
+    expect(hits).toContain('/.well-known/oauth-protected-resource');
+  });
 });
 
 describe('parseChallengeScope / fetchResourceMetadata / fetchAuthorizationServerMetadata（Task 6 新导出）', () => {
@@ -572,6 +603,24 @@ describe('parseChallengeScope / fetchResourceMetadata / fetchAuthorizationServer
     const hit = await fetchResourceMetadata([abs('/nope'), abs('/noservers'), abs('/dape/mcp/.well-known/oauth-protected-resource'), abs('/never')], fetch as unknown as FetchLike, (u, r) => seen.push([u.replace(base, ''), r]));
     expect(hit?.url).toBe(abs('/dape/mcp/.well-known/oauth-protected-resource'));
     expect(seen).toEqual([['/nope', 'HTTP 404'], ['/noservers', '缺少 authorization_servers'], ['/dape/mcp/.well-known/oauth-protected-resource', 'HTTP 200']]);
+  });
+  it('fetchResourceMetadata：accept 拒绝时继续下一候选并回报「授权服务器均不可用」', async () => {
+    routes['/a'] = { status: 200, body: { authorization_servers: [base] } };
+    routes['/b'] = { status: 200, body: { authorization_servers: [base] } };
+    const abs = (p: string) => `${base}${p}`;
+    const seen: Array<[string, string]> = [];
+    let acceptCalls = 0;
+    const hit = await fetchResourceMetadata(
+      [abs('/a'), abs('/b')],
+      fetch as unknown as FetchLike,
+      (u, r) => seen.push([u.replace(base, ''), r]),
+      async () => {
+        acceptCalls += 1;
+        return acceptCalls > 1;
+      },
+    );
+    expect(hit?.url).toBe(abs('/b'));
+    expect(seen).toEqual([['/a', '授权服务器均不可用'], ['/b', 'HTTP 200']]);
   });
   it('fetchAuthorizationServerMetadata：直连读取；缺字段 / 非 JSON 报 discovery_failed', async () => {
     routes['/meta/ok'] = { status: 200, body: { issuer: base, authorization_endpoint: `${base}/a`, token_endpoint: `${base}/t`, registration_endpoint: `${base}/r` } };

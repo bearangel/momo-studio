@@ -77,9 +77,11 @@ export function parseResourceMetadataUrl(wwwAuthenticate: string): string | null
 /**
  * WWW-Authenticate 里取 scope="…"（容忍无引号），供 MCP 授权发现直接从质询头
  * 拿到资源侧要求的 scope。与 parseResourceMetadataUrl 同式（同样的左边界），
- * 但带引号的取值放宽到可含空格——scope 值是空格分隔的列表（RFC 6750 §3，
- * Keycloak 形态 scope="openid profile email"），元数据 URL 的 `[^"\s,]+`
- * 会在第一个空格截断。空引号（scope=""）与缺失同样返回 null。
+ * 但带引号的取值必须整段取（`[^"]+`）——scope 按 RFC 6750 §3 是空格分隔的
+ * 列表（Keycloak 形态 scope="openid profile email"）；不能照抄
+ * parseResourceMetadataUrl 的正则：那边取的是 URL、不含空格，`"?([^"\s,]+)"?`
+ * 用在这里会在第一个空格截断、丢掉其余 scope 词。空引号（scope=""）与缺失
+ * 同样返回 null。
  */
 export function parseChallengeScope(wwwAuthenticate: string): string | null {
   const match = /(?:^|[\s,])scope\s*=\s*(?:"([^"]+)"|([^"\s,]+))/i.exec(wwwAuthenticate);
@@ -319,11 +321,17 @@ export async function fetchAuthorizationServerMetadata(
  * 含重定向链不可用等拿不到最终响应的情形）、'缺少 authorization_servers'、
  * 命中时 'HTTP 200'。准入不合规的候选直接抛（与 discoverForResource 原状一致）。
  * 全部落空返回 null。
+ *
+ * accept 把「这份文档能不能用」交回调用方：传了 accept 时，数组命中后还要
+ * `await accept(doc)` 为 true 才算命中——返回 false 则上报
+ * '授权服务器均不可用' 并继续下一候选（discoverForResource 用它保留
+ * 「授权服务器全都发现失败时回退下一候选」的原行为）；不传时数组即命中。
  */
 export async function fetchResourceMetadata(
   candidates: string[],
   fetchImpl: FetchLike,
   onAttempt?: (url: string, result: string) => void,
+  accept?: (doc: ResourceMetadataDocument) => Promise<boolean>,
 ): Promise<{ url: string; doc: ResourceMetadataDocument } | null> {
   for (const candidate of candidates) {
     assertEndpointAllowed(candidate);
@@ -347,6 +355,12 @@ export async function fetchResourceMetadata(
       onAttempt?.(candidate, '缺少 authorization_servers');
       continue;
     }
+    // 数组命中后交 accept 终审；false 视为「这份文档里没有可用的授权服务器」，
+    // 回退下一候选（保持抽出前 discoverForResource 原循环的回退行为）
+    if (accept && !(await accept(doc))) {
+      onAttempt?.(candidate, '授权服务器均不可用');
+      continue;
+    }
     onAttempt?.(candidate, 'HTTP 200');
     return { url: candidate, doc };
   }
@@ -363,23 +377,27 @@ export async function discoverForResource(
   const candidates = metadataUrl
     ? [metadataUrl]
     : wellKnownCandidates(resourceUrl, 'oauth-protected-resource');
-  const hit = await fetchResourceMetadata(candidates, fetchFn);
-  if (hit === null) {
-    throw new OAuthFailure('discovery_failed', '无法从资源元数据发现授权服务器');
-  }
-  const servers = hit.doc.authorization_servers;
-  if (!Array.isArray(servers)) {
-    // fetchResourceMetadata 命中即已保证是数组；防御式兜底
-    throw new OAuthFailure('discovery_failed', '无法从资源元数据发现授权服务器');
-  }
-  for (const server of servers) {
-    if (typeof server !== 'string' || server === '') continue;
-    assertEndpointAllowed(server);
-    try {
-      return await discoverAuthorizationServer(server, fetchFn);
-    } catch {
-      // 该 issuer 不可用，继续下一个
+  // accept 里逐个 issuer 试发现：全不可用（数组为空或都发现失败）返回 false，
+  // 让 fetchResourceMetadata 回退下一候选——与抽出前的原循环逐步等价。
+  // 对不合规 issuer 的 assertEndpointAllowed 仍直接抛，不吞。
+  // found 由 accept 在 await 期间赋值；用持有者对象承载，绕开 TS 对闭包赋值
+  // 局部变量的初始化收窄（同 outcomeRef）。
+  const foundRef: { value: AuthServerMetadata | null } = { value: null };
+  const hit = await fetchResourceMetadata(candidates, fetchFn, undefined, async (doc) => {
+    const servers = doc.authorization_servers;
+    if (!Array.isArray(servers)) return false;
+    for (const server of servers) {
+      if (typeof server !== 'string' || server === '') continue;
+      assertEndpointAllowed(server);
+      try {
+        foundRef.value = await discoverAuthorizationServer(server, fetchFn);
+        return true;
+      } catch {
+        // 该 issuer 不可用，继续下一个
+      }
     }
-  }
+    return false;
+  });
+  if (hit !== null && foundRef.value !== null) return foundRef.value;
   throw new OAuthFailure('discovery_failed', '无法从资源元数据发现授权服务器');
 }
