@@ -348,11 +348,16 @@ describe('终态撞拒与忽略（T-049 实测回归）', () => {
   it('恢复撞终态拒（任务已被重驱完成）→ 行保留 + 错误提示可见；点「忽略」后卡关闭', async () => {
     listInterruptedMock.mockResolvedValue([ITEM]);
     resumeMock.mockRejectedValue(new Error('task T-049 不可恢复：status=completed'));
+    // 任务行已是终态（T-049 场景：任务被重新驱动并完成）。桩用完整 TaskRow——若生产
+    // 代码在出错后「重拉确认终态再消散」，这里会让它真的触发，而不是因为拿到 null 漏网
+    getTaskMock.mockResolvedValue(
+      makeTaskRow({ id: ITEM.taskId, title: ITEM.title, status: 'completed' }),
+    );
     render(<ResumeNotice />);
     await waitFor(() => {
       expect(screen.getByText('执行ls')).toBeInTheDocument();
     });
-    fireEvent.click(screen.getByRole('button', { name: /恢复/ }));
+    fireEvent.click(screen.getByRole('button', { name: '恢复' }));
 
     // 错误行在场 = reject 确实走到了 catch（空转时行会直接消失、没有这一行）
     await waitFor(() => {
@@ -360,6 +365,8 @@ describe('终态撞拒与忽略（T-049 实测回归）', () => {
         screen.getByText('恢复失败：task T-049 不可恢复：status=completed'),
       ).toBeInTheDocument();
     });
+    // 落定：放空后续异步——防「先出错误行、再重拉确认终态后消散」发生在快照之后
+    await act(async () => {});
     // 不自动消散：行与卡片都还在
     expect(screen.getByText('执行ls')).toBeInTheDocument();
     expect(screen.getByTestId('resume-notice')).toBeInTheDocument();
