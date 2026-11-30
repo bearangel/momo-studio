@@ -580,17 +580,39 @@ function QuestionBody({ row, onError }: {
   return (
     <CardBody
       actions={
-      <div className="flex items-center gap-2">
-        <input
-          aria-label="回答"
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          placeholder={options === null ? '回答（必填）…' : '回答（可选）…'}
-          className="h-[30px] flex-1 rounded-md border border-subtle bg-surface-2 px-[9px] text-xs text-primary placeholder:text-tertiary focus:border-focus focus:outline-none"
-        />
-        <Button variant="primary" size="sm" className={BTN_SM} disabled={!canSubmit} onClick={submit}>
-          提交
-        </Button>
+      <div className="flex flex-col gap-1.5">
+        {/* 提示行放动作区顶部（2026-11-30 实现修正）：卡体内容内部滚动，
+            放选项下方会被滚出视口——「取消选择」必须恒可见 */}
+        {options !== null && (
+          <div className="text-[11px] leading-[1.6] text-tertiary">
+            {selected.size > 0 ? (
+              <>
+                已选 {selected.size} 项 ·{' '}
+                <button
+                  type="button"
+                  onClick={() => setSelected(new Set())}
+                  className="text-accent-600 hover:underline dark:text-accent-300"
+                >
+                  {multi ? '清除全部' : '取消选择'}
+                </button>
+              </>
+            ) : (
+              '不选也可以——直接在下面写下你的答复'
+            )}
+          </div>
+        )}
+        <div className="flex items-center gap-2">
+          <input
+            aria-label="回答"
+            value={text}
+            onChange={(e) => setText(e.target.value)}
+            placeholder={options === null ? '回答（必填）…' : '回答（可选）…'}
+            className="h-[30px] flex-1 rounded-md border border-subtle bg-surface-2 px-[9px] text-xs text-primary placeholder:text-tertiary focus:border-focus focus:outline-none"
+          />
+          <Button variant="primary" size="sm" className={BTN_SM} disabled={!canSubmit} onClick={submit}>
+            提交
+          </Button>
+        </div>
       </div>
       }
     >
@@ -635,24 +657,6 @@ function QuestionBody({ row, onError }: {
           </button>
         );
       })}
-      {options !== null && (
-        <div className="text-[11px] leading-[1.6] text-tertiary">
-          {selected.size > 0 ? (
-            <>
-              已选 {selected.size} 项 ·{' '}
-              <button
-                type="button"
-                onClick={() => setSelected(new Set())}
-                className="text-accent-600 hover:underline dark:text-accent-300"
-              >
-                {multi ? '清除全部' : '取消选择'}
-              </button>
-            </>
-          ) : (
-            '不选也可以——直接在下面写下你的答复'
-          )}
-        </div>
-      )}
     </CardBody>
   );
 }
