@@ -15,6 +15,10 @@ export function refreshTokenKey(connectionId: string): string {
 export function clientSecretKey(connectionId: string): string {
   return `oauth.${connectionId}.client_secret`;
 }
+/** MCP 预注册客户端 secret 的键（mcpName = mcp_definitions.name） */
+export function mcpClientSecretKey(mcpName: string): string {
+  return `oauth.mcp.${mcpName}.client_secret`;
+}
 
 export async function saveTokenSet(connectionId: string, set: OAuthTokenSet): Promise<void> {
   await setSecret(accessTokenKey(connectionId), set.accessToken);

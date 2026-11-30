@@ -17,7 +17,8 @@ export type OAuthErrorCode =
   | 'insecure_endpoint'
   | 'redirect_port_in_use'
   | 'keychain_unavailable'
-  | 'oauth_env_var_required';
+  | 'oauth_env_var_required'
+  | 'invalid_oauth_config';
 
 export class OAuthFailure extends Error {
   constructor(
