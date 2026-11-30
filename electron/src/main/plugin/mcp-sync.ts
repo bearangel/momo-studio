@@ -6,7 +6,7 @@
 // （removeMcpRefsFromAgents 同构语义）。
 import fs from 'node:fs';
 import path from 'node:path';
-import { registerMcpDefinition, invalidateMcpByName } from '../mcp/host-manager';
+import { registerMcpDefinition, invalidateMcpByName, deleteMcpDefinitionRow } from '../mcp/host-manager';
 import { isValidNpmPackageName } from '../marketplace/types';
 import { removeMcpRefsFromAgents } from '../agent/crud';
 import { getDb } from '../storage/db';
@@ -147,7 +147,8 @@ function pruneStaleMcpDefs(pluginId: string, liveNames: string[]): void {
   for (const { name } of rows) {
     if (liveNames.includes(name)) continue;
     removeMcpRefsFromAgents(name);
-    db.prepare(`DELETE FROM mcp_definitions WHERE name = ?`).run(name);
+    // 删除统一走 host-manager（删除钩子的唯一触发点，写路径收敛）
+    deleteMcpDefinitionRow(name);
   }
 }
 
@@ -172,6 +173,7 @@ export function removePluginMcps(pluginId: string): void {
     .all(pluginId) as Array<{ name: string }>;
   for (const { name } of rows) {
     removeMcpRefsFromAgents(name);
-    db.prepare(`DELETE FROM mcp_definitions WHERE name = ?`).run(name);
+    // 删除统一走 host-manager（删除钩子的唯一触发点，写路径收敛）
+    deleteMcpDefinitionRow(name);
   }
 }

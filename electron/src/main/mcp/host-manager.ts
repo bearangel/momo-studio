@@ -387,10 +387,15 @@ export function registerMcpDefinition(config: McpServerConfig): void {
     throw new Error(`远程 MCP ${config.name} 注册失败：url 必须以 http:// 或 https:// 开头`);
   }
   const db = getDb();
+  // INSERT OR REPLACE 是整行替换：先把同名行的 oauth_client_json 读出来原值写回
+  // （没有旧行写 NULL），重注册 / 插件重同步不冲掉已存的 OAuth 设置块。
+  const prev = db
+    .prepare('SELECT oauth_client_json FROM mcp_definitions WHERE name = ?')
+    .get(config.name) as { oauth_client_json: string | null } | undefined;
   db.prepare(
     `INSERT OR REPLACE INTO mcp_definitions
-       (id, name, version, transport, command, args, env, source, url, headers_json, cwd, config_schema, plugin_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (id, name, version, transport, command, args, env, source, url, headers_json, cwd, config_schema, plugin_id, oauth_client_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     config.id,
     config.name,
@@ -405,6 +410,7 @@ export function registerMcpDefinition(config: McpServerConfig): void {
     config.cwd ?? null,
     JSON.stringify(config.configSchema ?? {}),
     config.pluginId ?? null,
+    prev?.oauth_client_json ?? null,
   );
   logger.info('MCP 定义已注册', {
     name: config.name,
@@ -553,7 +559,8 @@ export function deleteRegistered(name: string): void {
       `MCP ${name} 是 marketplace 安装的，请用卸载按钮移除（卸载会同步清理缓存目录）`,
     );
   }
-  db.prepare('DELETE FROM mcp_definitions WHERE name = ?').run(name);
+  // 删除统一走 deleteMcpDefinitionRow（marketplace 守卫留在本函数；删除钩子由它触发）
+  deleteMcpDefinitionRow(name);
   logger.info('MCP 定义已删除', { name });
 }
 
@@ -568,6 +575,56 @@ let authResolver: McpAuthResolver | null = null;
 
 export function setMcpAuthResolver(resolver: McpAuthResolver | null): void {
   authResolver = resolver;
+}
+
+/**
+ * MCP 定义删除钩子（setter 反接，依赖方向同 setMcpAuthResolver）。
+ * host-manager 不 import oauth 业务模块——由 oauth/adapters/mcp.wireMcpOAuth()
+ * 在 boot 时注入（删除 mcp_definitions 行时清理该 MCP 的 OAuth 派生数据，
+ * 如密钥环里的 client_secret），避免 mcp ↔ oauth 循环依赖。
+ */
+type McpDefinitionDeleteHook = (mcpName: string) => void;
+
+let mcpDefinitionDeleteHook: McpDefinitionDeleteHook | null = null;
+
+export function setMcpDefinitionDeleteHook(hook: ((mcpName: string) => void) | null): void {
+  mcpDefinitionDeleteHook = hook;
+}
+
+/** 读 MCP 的 OAuth 设置块原文（oauth_client_json 列；NULL = 未设置）。名称不存在同样返回 null。 */
+export function getMcpOAuthClientConfigJson(name: string): string | null {
+  const row = getDb()
+    .prepare('SELECT oauth_client_json FROM mcp_definitions WHERE name = ?')
+    .get(name) as { oauth_client_json: string | null } | undefined;
+  return row?.oauth_client_json ?? null;
+}
+
+/** 写 MCP 的 OAuth 设置块原文（整块替换；json=null 即清除）。未注册抛中文错（调用方直接透传给 renderer）。 */
+export function setMcpOAuthClientConfigJson(name: string, json: string | null): void {
+  const info = getDb()
+    .prepare('UPDATE mcp_definitions SET oauth_client_json = ? WHERE name = ?')
+    .run(json, name);
+  if (info.changes === 0) throw new Error(`MCP ${name} 未注册`);
+  logger.info('MCP OAuth 设置已更新', { name, set: json !== null }); // 不打 json（内容不落日志）
+}
+
+/**
+ * 删 mcp_definitions 行（marketplace 守卫不在本函数——插件行 source='plugin'
+ * 也要能删，守卫由 deleteRegistered 负责）。删除统一走这里：行存在（changes > 0）
+ * 时同步调用删除钩子，钩子异常只 warn 不让删除失败；名称不存在静默跳过（幂等）。
+ */
+export function deleteMcpDefinitionRow(name: string): void {
+  const info = getDb().prepare('DELETE FROM mcp_definitions WHERE name = ?').run(name);
+  if (info.changes === 0) return;
+  if (!mcpDefinitionDeleteHook) return;
+  try {
+    mcpDefinitionDeleteHook(name);
+  } catch (err) {
+    logger.warn('MCP 定义删除钩子执行失败（已忽略）', {
+      name,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
 }
 
 /** 写 OAuth 绑定（仅 UPDATE 两列；连接状态校验由 OAuth 服务层负责） */
