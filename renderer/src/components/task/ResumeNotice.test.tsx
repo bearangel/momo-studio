@@ -334,26 +334,40 @@ describe('ResumeNotice（v2.6.0 Task 6）', () => {
 });
 
 
-// ── 2026-11-19 T-049 死锁修复：终态撞拒行消散 + 忽略逃生口 ──
+// ── 2026-11-19 T-049 死锁修复：终态撞拒 → 行保留 + 错误提示；「忽略」是逃生口 ──
+// 2026-11-30 裁定 A：不做「撞终态拒自动消散」。原用例用 mockApi.task.resume = … 替换
+// 属性来造 reject，但 ipc 命名空间在首次访问时整体拷贝并缓存（ipc/client.ts 的
+// wrapNamespace），替换对组件不可见——实际走成功路径，用例空转通过。造 reject 必须
+// 作用在缓存持有的原 vi.fn 上（resumeMock.mockRejectedValue）。
 describe('终态撞拒与忽略（T-049 实测回归）', () => {
   const ITEM = {
     taskId: 'T-049', title: '执行ls', status: 'in_progress' as const,
     agentName: 'Momo', journalCount: 0, streamSessionId: '',
   };
 
-  it('恢复撞终态拒（任务已被重驱完成）→ 重拉确认终态后行自动消散（卡可关闭）', async () => {
+  it('恢复撞终态拒（任务已被重驱完成）→ 行保留 + 错误提示可见；点「忽略」后卡关闭', async () => {
     listInterruptedMock.mockResolvedValue([ITEM]);
-    (mockApi.task.get as ReturnType<typeof vi.fn>).mockResolvedValue({
-      ...ITEM, status: 'completed',
-    });
-    mockApi.task.resume = vi.fn().mockRejectedValue(new Error('task T-049 不可恢复：status=completed'));
+    resumeMock.mockRejectedValue(new Error('task T-049 不可恢复：status=completed'));
     render(<ResumeNotice />);
     await waitFor(() => {
       expect(screen.getByText('执行ls')).toBeInTheDocument();
     });
     fireEvent.click(screen.getByRole('button', { name: /恢复/ }));
+
+    // 错误行在场 = reject 确实走到了 catch（空转时行会直接消失、没有这一行）
     await waitFor(() => {
-      expect(screen.queryByText('执行ls')).not.toBeInTheDocument();
+      expect(
+        screen.getByText('恢复失败：task T-049 不可恢复：status=completed'),
+      ).toBeInTheDocument();
+    });
+    // 不自动消散：行与卡片都还在
+    expect(screen.getByText('执行ls')).toBeInTheDocument();
+    expect(screen.getByTestId('resume-notice')).toBeInTheDocument();
+
+    // 逃生口：忽略后行移除；只有这一行 → 卡片关闭
+    fireEvent.click(screen.getByRole('button', { name: '忽略 执行ls' }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('resume-notice')).toBeNull();
     });
   });
 
