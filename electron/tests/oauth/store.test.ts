@@ -6,7 +6,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { runMigrations, closeDb } from '../../src/main/storage/db';
+import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import {
   setKeychainImpl,
   setSecret,
@@ -271,17 +271,20 @@ describe('oauth store', () => {
     expect(getConnection(c.id)?.registeredRedirectUri).toBeNull();
   });
 
-  it('findRegisteredClient：同 issuer + resource、mcp 来源、已登记、非 revoked 的最近一条', () => {
+  it('findRegisteredClient：同 issuer + resource、mcp 来源、已登记、非 revoked 的最近一条，取最新一条、排除非 mcp 来源', () => {
     const base = { providerKey: '', displayName: 'd', authorizationEndpoint: 'https://as/a', tokenEndpoint: 'https://as/t', issuer: 'https://as', resource: 'https://rs/mcp', source: 'mcp' as const };
     insertConnection({ ...base, providerKey: 'a', clientId: 'revoked', status: 'revoked', registeredRedirectUri: 'http://127.0.0.1:40001/callback' });
     insertConnection({ ...base, providerKey: 'b', clientId: 'none', status: 'needs_reauth' });            // registered_redirect_uri 为 NULL
     insertConnection({ ...base, providerKey: 'c', clientId: 'other', resource: 'https://rs/other', registeredRedirectUri: 'http://127.0.0.1:40002/callback' });
     expect(findRegisteredClient('https://as', 'https://rs/mcp')).toBeNull();
     const ok = insertConnection({ ...base, providerKey: 'd', clientId: 'ok', status: 'needs_reauth', registeredRedirectUri: 'http://127.0.0.1:40003/callback' });
+    const older = insertConnection({ ...base, providerKey: 'e', clientId: 'older', status: 'needs_reauth', registeredRedirectUri: 'http://127.0.0.1:40004/callback' });   // 更早登记的 mcp 行：created_at 回填到 2000 年
+    getDb().prepare('UPDATE oauth_connections SET created_at = ? WHERE id = ?').run('2000-01-01T00:00:00.000Z', older.id);
+    insertConnection({ ...base, providerKey: 'f', clientId: 'manual', source: 'manual', registeredRedirectUri: 'http://127.0.0.1:40005/callback' });   // 非 mcp 来源：不得入选
     expect(findRegisteredClient('https://as', 'https://rs/mcp')?.id).toBe(ok.id);
   });
 
-  it('存量行读出 registeredRedirectUri 为 NULL（迁移只加列）', () => {
+  it('插入未传 registeredRedirectUri 时落 NULL', () => {
     const c = insertConnection({ providerKey: 'k2', displayName: 'd', authorizationEndpoint: 'https://as/a', tokenEndpoint: 'https://as/t', clientId: 'c', source: 'manual' });
     expect(getConnection(c.id)?.registeredRedirectUri).toBeNull();
   });
