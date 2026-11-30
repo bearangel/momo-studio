@@ -11,7 +11,7 @@
 // 否则浏览器）；用户手动切 tab → 会话级 touched 记忆；focusChain 联动经
 // run-panel.store reveal('run')；agent 导航 expandHint 经 onReveal → browser。
 import { useEffect, useMemo, useRef } from 'react';
-import { Activity, Globe, PanelBottomClose, PanelBottomOpen, PanelRightClose, PanelRightOpen } from 'lucide-react';
+import { Activity, Globe, PanelBottomClose, PanelRightClose, PanelRightOpen } from 'lucide-react';
 import { useSessionStore } from '../../stores/session.store';
 import { useTaskStore } from '../../stores/task.store';
 import { useRightDockStore, type RightDockTab } from '../../stores/right-dock.store';
