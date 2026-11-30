@@ -25,9 +25,14 @@ import type { StreamDelta } from '../../src/main/agent/llm-provider';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { insertTask, transitionTaskStatus } from '../../src/main/storage/tasks/repo';
+import * as tasksRepo from '../../src/main/storage/tasks/repo';
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import { startRun, enterWaitingHuman, submitRun } from '../../src/main/task/lifecycle-runs';
-import { hasActiveBoardTask, MECHANISM_TOOL_NAMES, subAgentRoundHint } from '../../src/main/agent/runtime-roles';
+import {
+  hasActiveBoardTask,
+  MECHANISM_TOOL_NAMES,
+  subAgentRoundHint,
+} from '../../src/main/agent/runtime-roles';
 import { getSessionDispatchScope } from '../../src/main/agent/dispatch-wait';
 import { TaskTools } from '../../src/main/agent/tools/task-tools';
 import {
@@ -625,6 +630,65 @@ describe('协作机制工具每轮可见面（P2 §5.3 / D2）', () => {
       expect(prompts).toHaveLength(2);
       expect(prompts[0]).not.toContain('你正作为子 agent');
       expect(prompts[1]).toContain(subAgentRoundHint(false));
+    });
+
+    // 评审 Minor M-4：看板任务的开场回合带可信的 hostTaskId（路由层由 sourceTaskId 织入）——
+    // 即使执行者探针读库失败，开场回合也必须是执行者：否则 agent 提交不了任务、行一直 in_progress
+    it('开场回合带 hostTaskId：探针读库失败也仍是执行者（提交 / 失败 / 提问工具照常可见）', async () => {
+      const probeSpy = vi.spyOn(tasksRepo, 'listTasks').mockImplementation(() => {
+        throw new Error('读库炸了（DB 边界打桩）');
+      });
+      try {
+        const config = makeConfig();
+        await runTaskChatLoop(
+          {
+            type: 'task-config',
+            taskId: null, // 看板任务开场回合是 ephemeral 回合（router-service 的 kickoff 形状）
+            hostTaskId: 'T-board-kickoff-1',
+            executionSessionId: soloSess,
+            body: '任务书',
+            streamSessionId: 'kickoff-1',
+          },
+          config,
+          await makeContext(config),
+        );
+        const names = chatStreamToolNames()[0]!;
+        expect(names).toContain('submit_task');
+        expect(names).toContain('fail_task');
+        expect(names).toContain('request_human');
+      } finally {
+        probeSpy.mockRestore();
+      }
+    });
+
+    // 评审 Minor M-3：子 agent 不直连用户（P2-R12），闸对它一律拒——那就别摆出来（可见即能用）
+    it('子 agent + 执行者叠加：request_human 不可见（其余两套工具照常）', async () => {
+      // 前置：研究员的派发回合落在队长会话（它不是队长），而该会话里恰有一条指派给它的在跑看板任务
+      seedRunningBoardTask(leaderSess, { assigneeAgentId: 'inst-researcher' });
+      expect(hasActiveBoardTask({ sessionId: leaderSess, agentInstanceId: 'inst-researcher' })).toBe(true);
+      expect(getSessionDispatchScope(leaderSess, makeConfig({ agentAssignmentId: 'inst-researcher' }))).toBeNull();
+
+      const config = makeConfig({ agentAssignmentId: 'inst-researcher' });
+      await runTaskChatLoop(
+        {
+          type: 'task-config',
+          taskId: 'T-chain-dual-1',
+          executionSessionId: leaderSess,
+          body: '子任务正文',
+          streamSessionId: 'sub-dual-1',
+          dispatchContext: { fromAssignmentId: 'inst-solo', task_id: 'T-chain-dual-1' },
+        },
+        config,
+        await makeContext(config),
+      );
+
+      const names = chatStreamToolNames()[0]!;
+      // 子 agent 一套
+      expect(names).toContain('request_adjudication');
+      expect(names).toContain('fail_task');
+      // 执行者一套里除 request_human 外照常（它确实在执行自己的看板任务）
+      expect(names).toContain('submit_task');
+      expect(names).not.toContain('request_human');
     });
   });
 });

@@ -65,11 +65,11 @@ import { resolveCreateStatus } from '../../task/create-status';
 import { listMembers, listAgentDefinitions } from '../agent-queries';
 import { listTeams } from '../team';
 import { listSessionsByWorkspace, listSessionMembers } from '../../storage/sessions/repo';
-import { findOwnBoardTask } from '../runtime-roles';
+import { findOwnBoardTask, isMechanismToolCallable } from '../runtime-roles';
 import type { LLMToolDef } from '../llm-provider';
-import type { RuntimeRole } from '../runtime-roles';
+import type { RuntimeRole, RuntimeRoles } from '../runtime-roles';
 import type { HumanOptionItem, ToolContext, ToolModule } from './types';
-import { buildCatalog, type ToolCatalogEntry, type ToolMeta } from './catalog-entry';
+import { buildCatalog, type MechanismToolName, type ToolCatalogEntry, type ToolMeta } from './catalog-entry';
 import { parseStringArg } from './shared/arg-parse';
 import { hasPendingUserTodos } from './todo-tools';
 import { SIDEEFFECT_UNLINKED_WARNING } from './shared/mandate-warning';
@@ -682,12 +682,6 @@ function parseStringArgOptional(value: unknown, name: string): string | undefine
   return value;
 }
 
-type MechanismToolName =
-  | 'submit_task'
-  | 'complete_task'
-  | 'request_adjudication'
-  | 'request_human'
-  | 'fail_task';
 
 /**
  * 协作机制工具的服务端角色闸（设计 2026-11-29 派发链摘出任务看板 §5.3）。
@@ -696,42 +690,41 @@ type MechanismToolName =
  * 校验调用者当时的角色，越权一律抛人话、零副作用。必须排在各分支首行——任何读库 /
  * 落账之前。
  *
- * 角色表：submit_task / complete_task → 执行者；request_adjudication → 子 agent；
- * request_human → 队长或执行者；fail_task → 执行者或子 agent。
- * request_human 对「子 agent」一律拒绝，不论是否同时带有执行者角色——子 agent 拿不定
- * 主意回头问队长，不直连用户（看板任务恰好指派给该成员时两个角色会叠加，罕见但可达）。
- * 取代了此前按 task.origin 判定的门：角色为子 agent 的回合必然是派发回合。
+ * 放行判定不在这里手写角色表——与可见面同源：runtime-roles 的 isMechanismToolCallable
+ * （由 MECHANISM_TOOLS_BY_ROLE 反转得出，外加「request_human 对子 agent 一律不放行」）。
+ * 可见即可调、不可见即拒；本函数只负责每种工具的拒绝文案。
  */
 function assertMechanismToolAllowed(ctx: ToolContext, name: MechanismToolName): void {
-  const roles = ctx.mechanismRoles;
-  const has = (role: RuntimeRole): boolean => roles?.has(role) === true;
+  const roles: RuntimeRoles = ctx.mechanismRoles ?? new Set<RuntimeRole>();
+  if (isMechanismToolCallable(name, roles)) return;
   switch (name) {
     case 'submit_task':
     case 'complete_task':
-      if (!has('executor')) {
-        throw new Error(
-          'submit_task 仅在执行看板任务时可用——当前回合不需要提交：做完即结束回合，你的最后一条回复就是交回的结果',
-        );
-      }
-      return;
+      throw new Error(
+        'submit_task 仅在执行看板任务时可用——当前回合不需要提交：做完即结束回合，你的最后一条回复就是交回的结果',
+      );
     case 'request_adjudication':
-      if (!has('sub_agent')) {
+      if (roles.has('sub_agent')) {
+        // 子 agent 回合却没有回调 = 裁决通道已关闭（配额续跑轮，resumeTask 带 adjudicationClosed）。
+        // 工具此时不可见，这里是幻觉调用的兜底说明
         throw new Error(
-          'request_adjudication 仅在 dispatch 子任务中可用（当前无队长裁决通道）。需要直接询问用户请改用 request_human',
+          '裁决通道已关闭：本链已向队长回报过失败（配额续跑轮不受理裁决）——请直接完成任务，或用 fail_task 说明无法完成的原因',
         );
       }
-      return;
+      throw new Error(
+        'request_adjudication 仅在 dispatch 子任务中可用（当前无队长裁决通道）。需要直接询问用户请改用 request_human',
+      );
     case 'request_human':
-      if (has('sub_agent') || !(has('leader') || has('executor'))) {
+      if (roles.has('sub_agent')) {
+        // 子 agent 不直连用户（P2-R12）——即便同时带执行者角色
         throw new Error(
           'dispatch 子任务不可直连用户提问——请改用 request_adjudication 把问题呈报队长裁决',
         );
       }
-      return;
+      // 普通对话：两个工具都不存在，指引直接在回复里问（评审 Minor M-1——此前沿用子 agent 那句会误导）
+      throw new Error('request_human 仅在执行看板任务、或作为队长代问时可用——当前是普通对话，请直接在回复里向用户提问');
     case 'fail_task':
-      if (!(has('executor') || has('sub_agent'))) {
-        throw new Error('fail_task 仅在执行任务时可用（看板任务或被派发的子任务）');
-      }
+      throw new Error('fail_task 仅在执行任务时可用（看板任务或被派发的子任务）');
   }
 }
 
@@ -994,7 +987,7 @@ export class TaskTools implements ToolModule {
       {
         name: 'request_human',
         description:
-          '当你无法继续、需要人提供信息/决策/系统外操作时调用。调用后立即结束本回合，不要继续等待或轮询；人答复后你会收到【人工答复】消息并继续。kind: question=提问(可带选项)，manual_action=请人做系统外的事(steps)。无需传任务 ID——请求自动绑定当前会话的活动任务（无活动任务时会话级请求，仅该会话显示徽标）。dispatch 子任务（由队长派发）中不可用——请改用 request_adjudication 把问题呈报队长裁决。',
+          '当你无法继续、需要人提供信息/决策/系统外操作时调用。调用后立即结束本回合，不要继续等待或轮询；人答复后你会收到【人工答复】消息并继续。kind: question=提问(可带选项)，manual_action=请人做系统外的事(steps)。无需传任务 ID——执行看板任务时请求绑定到自己正在执行的任务；队长代问时只有被问的链已停下等决定才绑到它上面，否则落会话级（仅该会话显示徽标）。dispatch 子任务（由队长派发）中不可用——请改用 request_adjudication 把问题呈报队长裁决。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1153,7 +1146,7 @@ export class TaskTools implements ToolModule {
       {
         name: 'fail_task',
         description:
-          '把任务标记为失败并写入错误原因（当前 run 一并落 failed）。仅用于技术性失败。需要人帮助改用 request_human；放弃任务请告知用户取消。',
+          '把任务标记为失败并写入错误原因（当前 run 一并落 failed）。仅用于技术性失败。执行看板任务时需要人帮助改用 request_human；作为子 agent 拿不定主意用 request_adjudication 呈报主 agent。',
         inputSchema: {
           type: 'object',
           properties: {

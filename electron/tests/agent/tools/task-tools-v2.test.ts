@@ -42,7 +42,12 @@ import {
 import { startRun } from '../../../src/main/task/lifecycle-runs';
 import { TaskTools } from '../../../src/main/agent/tools/task-tools';
 import type { ToolContext } from '../../../src/main/agent/tools/types';
-import type { RuntimeRole } from '../../../src/main/agent/runtime-roles';
+import {
+  MECHANISM_TOOL_NAMES,
+  isMechanismToolCallable,
+  visibleMechanismTools,
+  type RuntimeRole,
+} from '../../../src/main/agent/runtime-roles';
 
 const tmpRoot = path.join(
   os.tmpdir(),
@@ -303,8 +308,12 @@ describe('7) 描述关键句锁（防文案回退）', () => {
     expect(desc('submit_task')).toContain('你没有完成权限，只有提交权限');
     // complete_task 别名声明
     expect(desc('complete_task')).toContain('已废弃别名——等价 submit_task');
-    // fail_task 去向引导
-    expect(desc('fail_task')).toContain('需要人帮助改用 request_human');
+    // fail_task 去向引导（角色化，评审 Minor M-2：对子 agent「改用 request_human / 告知用户取消」都不成立）
+    expect(desc('fail_task')).toContain('执行看板任务时需要人帮助改用 request_human');
+    expect(desc('fail_task')).toContain('子 agent 拿不定主意用 request_adjudication 呈报主 agent');
+    // request_human 的绑定说明不再笼统说「自动绑定会话活动任务」（队长代问只对已停下等决定的链绑卡）
+    expect(desc('request_human')).not.toContain('请求自动绑定当前会话的活动任务');
+    expect(desc('request_human')).toContain('队长代问时只有被问的链已停下等决定才绑到它上面');
     // 回合收尾核对三选一已覆盖 request_human（与 turn-reconcile 文案联动）
     expect(desc('request_human')).toContain('kind: question=提问');
   });
@@ -377,11 +386,13 @@ describe('9) 服务端角色闸：越权调用人话拒绝、零副作用', () =
     expect(getTask(task.id)!.status).toBe('in_progress');
   });
 
-  it('无角色（普通聊天）调 request_human：拒绝，不产生人工请求', async () => {
+  it('无角色（普通聊天）调 request_human：拒绝并指引「直接在回复里问用户」（评审 Minor M-1），不产生人工请求', async () => {
     const sess = insertSession({ workspaceId: 'ws1', title: '单聊', kind: 'chat' }).id;
     await expect(
       tools.execute('request_human', { ...QUESTION }, gateCtx(sess, [])),
-    ).rejects.toThrow(HUMAN_DENIED);
+    ).rejects.toThrow(
+      'request_human 仅在执行看板任务、或作为队长代问时可用——当前是普通对话，请直接在回复里向用户提问',
+    );
     expect(humanRequestCount()).toBe(0);
   });
 
@@ -534,5 +545,35 @@ describe('11) fail_task 的失败回执信号只对本回合的任务置位（�
     await tools.execute('fail_task', { taskId: task.id, reason: 'r' }, gateCtx(sess, ['sub_agent'], { signalTaskFailure }));
     expect(getTask(task.id)!.status).toBe('failed');
     expect(signalTaskFailure).not.toHaveBeenCalled();
+  });
+});
+
+describe('12) 可见面与角色闸同源（评审 Minor M-5：可见即可调、不可见即拒）', () => {
+  const subsets: RuntimeRole[][] = [
+    [],
+    ['leader'],
+    ['sub_agent'],
+    ['executor'],
+    ['leader', 'sub_agent'],
+    ['leader', 'executor'],
+    ['sub_agent', 'executor'],
+    ['leader', 'sub_agent', 'executor'],
+  ];
+
+  it.each(subsets.map((r) => [r] as const))('角色 %j：闸的放行判定 = 可见机制工具（complete_task 为废弃别名，执行者可调但不可见）', (roles) => {
+    const set = new Set(roles);
+    const visible = visibleMechanismTools(set, { adjudicationClosed: false });
+    for (const name of MECHANISM_TOOL_NAMES) {
+      const callable = isMechanismToolCallable(name, set);
+      if (name === 'complete_task') {
+        expect(callable).toBe(set.has('executor'));
+        continue;
+      }
+      expect(visible.includes(name), `${name} 可见`).toBe(callable);
+    }
+    // 抽样核对真实闸：角色为空时任何机制工具都拒；子 agent + 执行者时 request_human 拒
+    expect(isMechanismToolCallable('submit_task', new Set())).toBe(false);
+    expect(isMechanismToolCallable('request_human', new Set(['sub_agent', 'executor']))).toBe(false);
+    expect(isMechanismToolCallable('request_adjudication', new Set(['sub_agent', 'executor']))).toBe(true);
   });
 });

@@ -63,8 +63,8 @@ import { buildToolRegistry, executeTool as executeToolModule, getAllToolDefs } f
 import {
   MECHANISM_TOOL_NAMES,
   hasActiveBoardTask,
-  mechanismToolsFor,
   subAgentRoundHint,
+  visibleMechanismTools,
   resolveRuntimeRoles,
   type RuntimeRoles,
 } from './runtime-roles';
@@ -1096,7 +1096,12 @@ export async function runChatLoop(
   const mechanismRoles = resolveRuntimeRoles({
     dispatchContext: config.chainTaskId !== undefined,
     hasSessionSubs,
-    executorTaskActive: hasActiveBoardTask({ sessionId: roomId, agentInstanceId: config.agentAssignmentId }),
+    //   - executorTaskActive：执行者探针（任务指派给本实例 / 未指派且本实例是会话队长）；
+    //     看板任务的开场回合带可信的 hostTaskId（路由层由 sourceTaskId 织入）——它是正信号，
+    //     探针读库降级时开场回合也必须是执行者（否则提交不了任务、行一直 in_progress，评审 Minor M-4）
+    executorTaskActive:
+      config.hostTaskId !== undefined ||
+      hasActiveBoardTask({ sessionId: roomId, agentInstanceId: config.agentAssignmentId }),
   });
   ctx.mechanismRoles = mechanismRoles;
   // 本角色可见的机制工具定义：从注册中心各模块 getDefs() 按名字过滤（启动面
@@ -1106,12 +1111,12 @@ export async function runChatLoop(
   // （执行期 assertToolAllowed 仍认 deniedTools）——改动之前它们是被隐藏的。
   // 这里补一道可见面过滤：allowedTools 传本角色的机制工具名单——白名单不再
   // 适用（注入即授权，凡角色表内的名字都视同授权），禁用面照旧。
-  // 裁决通道已关闭的回合（派发链配额续跑轮，dispatchContext.adjudicationClosed）
-  // 不向模型展示 request_adjudication——可见即能用：通道已关还摆出来，模型问了也
-  // 只能得到「已关闭」的拒绝
-  const mechanismNames = mechanismToolsFor(mechanismRoles).filter(
-    (name) => !(config.adjudicationClosed === true && name === 'request_adjudication'),
-  );
+  // 可见面与角色闸同源（runtime-roles visibleMechanismTools / isMechanismToolCallable）：
+  // 角色表并集里「可调」的，减去子 agent 不直连用户的 request_human（评审 Minor M-3）、
+  // 减去已关闭的裁决通道（配额续跑轮）——可见即可能用，不可见的闸一律拒
+  const mechanismNames = visibleMechanismTools(mechanismRoles, {
+    adjudicationClosed: config.adjudicationClosed === true,
+  });
   const mechanismNameSet = new Set(mechanismNames);
   const mechanismDefs: LLMToolDef[] = filterVisibleToolDefs(
     ctx.toolModules.flatMap((m) => m.getDefs()).filter((d) => mechanismNameSet.has(d.name)),

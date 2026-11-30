@@ -26,6 +26,7 @@ import { insertTask, updateTask, getTask, transitionTaskStatus } from '../../src
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import { insertSession, addSessionMember, listSessionMembers } from '../../src/main/storage/sessions/repo';
 import { startTask } from '../../src/main/task/starter';
+import { createCollabSession } from '../../src/main/im/session-ops';
 import {
   startRun,
   submitRun,
@@ -39,6 +40,9 @@ import {
   mechanismToolsFor,
   MECHANISM_TOOL_NAMES,
   subAgentRoundHint,
+  visibleMechanismTools,
+  isMechanismToolCallable,
+  type RuntimeRole,
 } from '../../src/main/agent/runtime-roles';
 
 const tmpRoot = path.join(
@@ -370,5 +374,69 @@ describe('子 agent 回合提示（派发链摘出任务看板 P2 Task 7）', ()
       '你正作为子 agent 执行主 agent 派发的一项任务。做完即结束回合——你的最后一条回复就是交回给主 agent 的结果，不需要调用任何提交工具；确实无法完成时用 fail_task 说明原因。',
     );
     expect(subAgentRoundHint(true)).not.toContain('request_adjudication');
+  });
+});
+
+describe('可见面与可调性同源于角色表（评审 Minor M-5 的派生锁）', () => {
+  const subsets: RuntimeRole[][] = [
+    [],
+    ['leader'],
+    ['sub_agent'],
+    ['executor'],
+    ['leader', 'sub_agent'],
+    ['leader', 'executor'],
+    ['sub_agent', 'executor'],
+    ['leader', 'sub_agent', 'executor'],
+  ];
+  const table: Record<RuntimeRole, readonly string[]> = {
+    leader: ['request_human'],
+    sub_agent: ['request_adjudication', 'fail_task'],
+    executor: ['submit_task', 'fail_task', 'request_human'],
+  };
+
+  it.each(subsets.map((r) => [r] as const))('角色 %j：可见 = 角色表并集，减去「子 agent 不直连用户」与「裁决通道已关闭」两项', (roles) => {
+    const set = new Set(roles);
+    const union = new Set(roles.flatMap((r) => table[r]));
+    const expectedOpen = [...union].filter((t) => !(t === 'request_human' && set.has('sub_agent')));
+    expect(visibleMechanismTools(set, { adjudicationClosed: false }).sort()).toEqual(expectedOpen.sort());
+    const expectedClosed = expectedOpen.filter((t) => t !== 'request_adjudication');
+    expect(visibleMechanismTools(set, { adjudicationClosed: true }).sort()).toEqual(expectedClosed.sort());
+    // 可调性与可见面逐项一致（complete_task 是 submit_task 的废弃别名：执行者可调、对任何角色不可见）
+    for (const name of MECHANISM_TOOL_NAMES) {
+      if (name === 'complete_task') {
+        expect(isMechanismToolCallable(name, set)).toBe(set.has('executor'));
+        continue;
+      }
+      expect(isMechanismToolCallable(name, set), `${name}`).toBe(expectedOpen.includes(name));
+    }
+  });
+});
+
+describe('跨节点承接行的生产形状（P2-R14 的契约锁——hub 建行不写指派人）', () => {
+  it('createCollabSession(type agent) 标队长 + 承接行无指派人、origin 缺省 user → 该 agent 是执行者，别的实例不是', () => {
+    seedInstance('worker1');
+    seedInstance('bystander1');
+    // 生产形态（hub/delegation-ports.ts）：执行会话由 createCollabSession 建，单 agent 目标恒标 is_leader
+    const session = createCollabSession('ws1', '委派执行', { type: 'agent', instanceId: 'worker1' }, { kind: 'task_execution' });
+    // 生产形态（hub/index.ts insertWorkerTaskRow）：不写 assigneeAgentId / origin / executionSessionId
+    const taskId = insertTask({
+      workspaceId: 'ws1',
+      title: '委派任务',
+      creatorUserId: 'owner',
+      status: 'in_progress',
+      delegationId: 'deleg-1',
+      startedAt: Date.now(),
+    }).id;
+    // 生产形态（hub/delegation-runner.ts wireLifecycleV2）：先回写 execution_session_id，再记 lifecycle run
+    updateTask(taskId, { executionSessionId: session.id });
+    startRun(taskId, { trigger: 'initial', executionSessionId: session.id });
+    // 前置：行上确实没有指派人、来源缺省 user（否则本用例锁的不是生产形状）
+    const row = getTask(taskId)!;
+    expect(row.assigneeAgentId).toBeNull();
+    expect(row.origin).toBe('user');
+    expect(row.delegationId).toBe('deleg-1');
+
+    expect(hasActiveBoardTask({ sessionId: session.id, agentInstanceId: 'worker1' })).toBe(true);
+    expect(hasActiveBoardTask({ sessionId: session.id, agentInstanceId: 'bystander1' })).toBe(false);
   });
 });

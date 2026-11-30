@@ -110,6 +110,42 @@ export function hasActiveBoardTask(input: { sessionId: string; agentInstanceId?:
   return findOwnBoardTask(input.sessionId, input.agentInstanceId) !== null;
 }
 
+/** 某个机制工具允许调用的角色——由 MECHANISM_TOOLS_BY_ROLE 反转得出（complete_task 是 submit_task 的废弃别名，同角色） */
+export function mechanismToolAllowedRoles(tool: string): ReadonlySet<RuntimeRole> {
+  const base = tool === 'complete_task' ? 'submit_task' : tool;
+  const out = new Set<RuntimeRole>();
+  for (const role of ROLE_ORDER) {
+    if (MECHANISM_TOOLS_BY_ROLE[role].includes(base)) out.add(role);
+  }
+  return out;
+}
+
+/**
+ * 某回合能否调用某机制工具——**可见面与执行体闸共用的唯一判定**（评审 Minor M-5：此前闸的
+ * 角色表是第二份手写，只有用例矩阵钉着今日的表）。规则来自角色表，外加一条覆盖：
+ * 子 agent 不直连用户——request_human 对带 sub_agent 角色的回合一律不放行，即便同时带执行者角色（P2-R12）。
+ */
+export function isMechanismToolCallable(tool: string, roles: RuntimeRoles): boolean {
+  if (tool === 'request_human' && roles.has('sub_agent')) return false;
+  for (const role of mechanismToolAllowedRoles(tool)) {
+    if (roles.has(role)) return true;
+  }
+  return false;
+}
+
+/**
+ * 本回合向模型展示的机制工具：角色表并集里「可调」的，再减去已关闭的裁决通道
+ * （配额续跑轮）。可见即可调、不可见即拒——与 isMechanismToolCallable 同源。
+ */
+export function visibleMechanismTools(
+  roles: RuntimeRoles,
+  opts: { adjudicationClosed: boolean },
+): string[] {
+  return mechanismToolsFor(roles).filter(
+    (name) => isMechanismToolCallable(name, roles) && !(opts.adjudicationClosed && name === 'request_adjudication'),
+  );
+}
+
 /**
  * 本 agent 在该会话里「自己的看板任务」——执行者判据的唯一落点（可见面与代问绑卡共用，一义一名）：
  * 该会话在跑的非派发任务中，指派给本实例、或未指派且本实例是该会话 `is_leader` 成员（团队目标 /
@@ -178,7 +214,8 @@ export function subAgentRoundHint(adjudicationClosed: boolean): string {
     : `${head}。拿不定主意时用 request_adjudication 把问题呈报主 agent；确实无法完成时用 fail_task 说明原因。`;
 }
 
-/** tasks 表是否存在（sqlite_master 元数据；库本身打不开也视为不存在） */
+/** tasks 表是否存在（sqlite_master 元数据）。库本身打不开（getDb 抛错）时无从判断——返回 true：
+ * 「库未初始化的静默」只认 sqlite_master 明确说没有表；库打不开在生产里只会是真实故障，要留痕 */
 function tasksTablePresent(): boolean {
   try {
     return (
@@ -186,7 +223,7 @@ function tasksTablePresent(): boolean {
       undefined
     );
   } catch {
-    return false;
+    return true;
   }
 }
 

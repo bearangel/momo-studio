@@ -18,13 +18,18 @@ export type ToolTier = 'capability' | 'mechanism';
  * 字段的关系由 tools-catalog 测试双向锁死（tier === 'mechanism' 的条目名集合 === 本名单）。
  * complete_task（submit_task 的废弃别名）也在名单里：恒进白名单、对任何角色不可见。
  */
-export const MECHANISM_TOOL_NAMES: ReadonlySet<string> = new Set([
+export const MECHANISM_TOOL_NAME_TUPLE = [
   'submit_task',
   'fail_task',
   'request_human',
   'complete_task',
   'request_adjudication',
-]);
+] as const;
+
+/** 机制工具名（由名单元组派生——闸的入参类型不再手抄一份） */
+export type MechanismToolName = (typeof MECHANISM_TOOL_NAME_TUPLE)[number];
+
+export const MECHANISM_TOOL_NAMES: ReadonlySet<string> = new Set(MECHANISM_TOOL_NAME_TUPLE);
 
 /** 目录条目：IPC tools:getCatalog 的载荷单元，renderer 据此渲染分组勾选 */
 export interface ToolCatalogEntry {

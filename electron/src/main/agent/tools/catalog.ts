@@ -15,7 +15,7 @@ export function buildToolCatalog(): ToolCatalogEntry[] {
 
 // 协作机制工具名单与层类型从叶子模块再导出（唯一真相源在 catalog-entry.ts——
 // 不能 import 本模块的消费方直接读叶子）
-export { MECHANISM_TOOL_NAMES, type ToolTier } from './catalog-entry';
+export { MECHANISM_TOOL_NAMES, type MechanismToolName, type ToolTier } from './catalog-entry';
 
 /**
  * 可勾选目录 = 只含能力工具（派发链摘出任务看板 P2 §5.3）：tools:getCatalog 由此下发，
