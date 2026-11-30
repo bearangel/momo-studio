@@ -12,8 +12,10 @@ import { lanePhaseStyle } from '../../lib/task-status';
 import { RunChainCard } from './RunChainCard';
 
 vi.mock('./MessageBubble', () => ({
-  MessageBubble: ({ message }: { message: ImMessage }) => (
-    <div data-testid="bubble" data-msg-id={message.id}>{message.body}</div>
+  MessageBubble: ({ message, compact }: { message: ImMessage; compact?: boolean }) => (
+    <div data-testid="bubble" data-msg-id={message.id} data-compact={compact === true ? '1' : '0'}>
+      {message.body}
+    </div>
   ),
 }));
 
@@ -321,5 +323,46 @@ describe('RunChainCard 排队位次（并发上限 spec §5.9）', () => {
     expect(screen.getByTestId('lane-phase').textContent).toBe('排队');
     expect(screen.getByTestId('lane-phase').querySelector('svg')).toBeNull();
     expect(screen.queryByTestId('lane-counts')).toBeNull();
+  });
+});
+
+// === 2026-11-30 验收反馈：终态徽标按任务结果细分 + 展开体紧凑 ===
+describe('RunChainCard 终态徽标与紧凑展开体（2026-11-30 验收）', () => {
+  it.each([
+    ['completed', '已完成'],
+    ['failed', '失败'],
+    ['cancelled', '已取消'],
+  ] as const)('任务行 %s（无 live）→ 徽标「%s」，不再统一叫「终态」', (status, label) => {
+    renderCard({ status: undefined, task: makeTask({ status }) });
+    expect(screen.getByTestId('lane-phase').textContent).toBe(label);
+  });
+
+  it('live 已终态但簿记行缺席 → 泛化「已结束」（不猜完成/失败）', () => {
+    const terminalStatus: LaneStatus = {
+      sessionId: 'ses-collab',
+      taskId: TASK_ID,
+      toolCalls: 3,
+      fileChanges: 1,
+      phase: 'terminal',
+      updatedAt: Date.now(),
+    };
+    render(
+      <RunChainCard
+        taskId={TASK_ID}
+        task={undefined}
+        messages={[]}
+        status={terminalStatus}
+        agentName={null}
+        botNameByUserId={new Map()}
+        expanded={false}
+        onToggle={() => {}}
+      />,
+    );
+    expect(screen.getByTestId('lane-phase').textContent).toBe('已结束');
+  });
+
+  it('展开体消息以 compact 形态渲染（链卡头已给身份，不再重复头像/名字/时间）', () => {
+    renderCard({ expanded: true, messages: [makeMsg({ id: 'sub-1', body: '中间产出' })] });
+    expect(screen.getByTestId('bubble')).toHaveAttribute('data-compact', '1');
   });
 });

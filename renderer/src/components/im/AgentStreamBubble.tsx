@@ -70,6 +70,8 @@ interface Props {
   message: ImMessage;
   /** bot 配置名（优先于 shortName 显示） */
   senderName?: string;
+  /** 紧凑形态（运行面板链卡展开体）：转交 MessageFrame——无头像/身份行、12px */
+  compact?: boolean;
 }
 
 /**
@@ -451,7 +453,7 @@ export function StreamStatusRow({ stream, message, labelOverride }: {
   );
 }
 
-export function AgentStreamBubble({ stream, message, senderName }: Props) {
+export function AgentStreamBubble({ stream, message, senderName, compact }: Props) {
   const isStreaming = stream.status === 'streaming';
 
   // Task 11 退役（spec 2026-11-26-autonomous-leader-continuous-reply §7.6）：
@@ -468,6 +470,7 @@ export function AgentStreamBubble({ stream, message, senderName }: Props) {
       maxWidthPct={90}
       fillWidth
       timestamp={message.createdAt}
+      compact={compact}
     >
       {/* Task 11：内联 todo 区 + 五类段落（思考/工具/派发条目/上下文组/正文）
           提出为 AgentStreamSegments（两处共用） */}

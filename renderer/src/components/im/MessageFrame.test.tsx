@@ -87,3 +87,31 @@ describe('MessageFrame — 时间戳（v2.1）', () => {
     expect(screen.queryByText(/\d{2}:\d{2}/)).not.toBeInTheDocument();
   });
 });
+
+// === 紧凑形态（2026-11-30：运行面板链卡展开体）===
+describe('MessageFrame compact（链卡展开体）', () => {
+  it('无头像、无名字/时间行、无气泡底色——正文 12px', () => {
+    render(
+      <MessageFrame sender="@agent:x" isSelf={false} senderName="代码评审员" timestamp={Date.now()} compact>
+        <p>中间产出</p>
+      </MessageFrame>,
+    );
+    expect(screen.getByText('中间产出')).toBeInTheDocument();
+    // 身份行与时间不渲染（链卡头已给）
+    expect(screen.queryByText('代码评审员')).not.toBeInTheDocument();
+    // 头像容器（32px 圆）不存在
+    const root = screen.getByText('中间产出').closest('div.min-w-0');
+    expect(root).not.toBeNull();
+    expect(root!.querySelector('.w-8')).toBeNull();
+    expect(root!.className).toContain('text-xs');
+  });
+
+  it('非 compact 仍渲染身份行（既有行为不回归）', () => {
+    render(
+      <MessageFrame sender="@agent:x" isSelf={false} senderName="代码评审员">
+        <p>正文</p>
+      </MessageFrame>,
+    );
+    expect(screen.getByText('代码评审员')).toBeInTheDocument();
+  });
+});

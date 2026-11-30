@@ -38,6 +38,12 @@ interface Props {
    * 内层气泡撑满，视觉一致。
    */
   fillWidth?: boolean;
+  /**
+   * 紧凑形态（运行面板链卡展开体，2026-11-30）：链卡头已显示 agent 名与任务标题，
+   * 展开体里的每条过程再画头像 + 名字 + 时间就是重复；改为无头像、无身份行、
+   * 12px 正文、无气泡底色（纯文本行，行间由容器分隔线区分）。
+   */
+  compact?: boolean;
   children: ReactNode;
 }
 
@@ -57,8 +63,17 @@ export function MessageFrame({
   bubbleClassName,
   maxWidthPct = 70,
   fillWidth = false,
+  compact = false,
   children,
 }: Props) {
+  if (compact) {
+    // 紧凑形态：无头像、无名字/时间行、无气泡底色与内边距（容器负责分隔与留白）
+    return (
+      <div id={id} data-testid={testId} className="min-w-0 px-1 py-0.5 text-xs text-primary">
+        {children}
+      </div>
+    );
+  }
   return (
     <div
       id={id}

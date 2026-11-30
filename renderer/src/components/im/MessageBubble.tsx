@@ -135,6 +135,8 @@ interface Props {
   senderName?: string;
   /** open 周期内发出的用户消息（C3 T3）——气泡内带「已送达队长 · 周期进行中」小标记 */
   cycleDelivered?: boolean;
+  /** 紧凑形态（运行面板链卡展开体）：无头像/身份行、12px、无气泡底色——见 MessageFrame */
+  compact?: boolean;
 }
 
 // v2.1 dispatch 回执（spec §5.3，2026-10-13 P0-A）：
@@ -142,18 +144,24 @@ interface Props {
 //   - 分支置于 stream 查询之前——系统行不进流式路径；因早于 useStreamStore/
 //     useState 返回，路由体拆入 MessageBubbleBody（react-hooks/rules-of-hooks
 //     禁止 early return 后调 hook；拆分后 system 行连 stream store 订阅都不发生）
-export function MessageBubble({ message, isSelf, senderName, cycleDelivered }: Props) {
+export function MessageBubble({ message, isSelf, senderName, cycleDelivered, compact }: Props) {
   if (isSystemSender(message.sender)) {
     // P3 S3：steered 里程碑先于通用系统卡（蓝调专属形态，CONTRACT #17）
     if (parseSteeredSummary(message) !== null) return <SteeredMilestoneCard message={message} />;
     return <SystemEventCard message={message} />; // spec §5.3
   }
   return (
-    <MessageBubbleBody message={message} isSelf={isSelf} senderName={senderName} cycleDelivered={cycleDelivered} />
+    <MessageBubbleBody
+      message={message}
+      isSelf={isSelf}
+      senderName={senderName}
+      cycleDelivered={cycleDelivered}
+      compact={compact}
+    />
   );
 }
 
-function MessageBubbleBody({ message, isSelf, senderName, cycleDelivered }: Props) {
+function MessageBubbleBody({ message, isSelf, senderName, cycleDelivered, compact }: Props) {
   // A 子系统：按 message.id 查 stream。streaming 或已完成带富信息时用 AgentStreamBubble
   // 渲染（thinking/工具调用/dispatches 从 message_events 聚合），否则渲染静态消息。
   const stream = useStreamStore((s) => s.streams.get(message.id));
@@ -214,7 +222,7 @@ function MessageBubbleBody({ message, isSelf, senderName, cycleDelivered }: Prop
       stream.toolCalls.length > 0 ||
       stream.dispatches.length > 0)
   ) {
-    return <AgentStreamBubble stream={stream} message={message} senderName={senderName} />;
+    return <AgentStreamBubble stream={stream} message={message} senderName={senderName} compact={compact} />;
   }
 
   // 静态气泡（普通文本消息，或已完成但无富信息的 agent 回复）
@@ -228,6 +236,7 @@ function MessageBubbleBody({ message, isSelf, senderName, cycleDelivered }: Prop
         isSelf ? 'bg-accent-500 text-inverse' : 'bg-surface-2 text-primary',
       )}
       timestamp={message.createdAt}
+      compact={compact}
     >
       {ctxImages.length > 0 && (
         <div className="mb-1.5 flex flex-wrap gap-1.5" data-testid="message-context-images">

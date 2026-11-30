@@ -15,7 +15,12 @@ import { ChevronDown, ChevronRight, Clock, FileDiff, Wrench } from 'lucide-react
 import type { ImMessage, LaneStatus, TaskRow } from '../../ipc/types';
 import { cn } from '../../lib/cn';
 import { formatAgoLabel } from '../../lib/relative-time';
-import { deriveLanePhase, formatQueuePosition, lanePhaseStyle } from '../../lib/task-status';
+import {
+  deriveLanePhase,
+  formatQueuePosition,
+  lanePhaseStyle,
+  taskStatusStyle,
+} from '../../lib/task-status';
 import { MessageBubble } from './MessageBubble';
 
 interface RunChainCardProps {
@@ -69,7 +74,15 @@ export function RunChainCard({
   onToggle,
 }: RunChainCardProps) {
   const phase = deriveLanePhase(task, status);
-  const phaseStyle = lanePhaseStyle(phase);
+  // 终态徽标按任务真实结果细分（2026-11-30 验收：统一叫「终态」看不出完成还是失败）。
+  // 任务行缺失或与 live 瞬态错配（task 非终态但相位已 terminal）→ 「已结束」泛化，不猜结果。
+  const phaseStyle =
+    phase !== 'terminal'
+      ? lanePhaseStyle(phase)
+      : task !== undefined &&
+          (task.status === 'completed' || task.status === 'failed' || task.status === 'cancelled')
+        ? taskStatusStyle(task.status)
+        : { ...lanePhaseStyle('terminal'), label: '已结束' };
   // 并发上限 spec §5.9：queuePosition 只在闸门排队时出现。位次只认数字——防御性判定：
   // lane-status 载荷没有位次时不带该键（补位启动已出队、冷启动拉起子 agent 的那几秒；
   // 在途视图同口径，DPC-R18），`typeof === 'number'` 对「键不存在」与「键在、值不是数字」
@@ -144,11 +157,21 @@ export function RunChainCard({
         </div>
       )}
       {expanded && (
-        <div className="space-y-1 border-t border-subtle px-2.5 py-2" data-testid="run-chain-body">
-          {messages.length === 0 && <div className="text-xs text-tertiary">暂无过程记录</div>}
+        <div
+          className="divide-y divide-dashed divide-subtle border-t border-subtle px-2.5 py-1.5"
+          data-testid="run-chain-body"
+        >
+          {messages.length === 0 && <div className="px-1 text-xs text-tertiary">暂无过程记录</div>}
           {messages.map((m) => (
-            <div key={m.id} id={`msg-${m.id}`}>
-              <MessageBubble message={m} isSelf={false} senderName={botNameByUserId.get(m.sender)} />
+            <div key={m.id} id={`msg-${m.id}`} className="py-0.5">
+              {/* compact：链卡头已有 agent 名/任务标题，展开体不再重复头像 + 名字 + 时间，
+                  正文 12px（2026-11-30 验收反馈：原 14px 聊天布局在 340px 面板里过高过大） */}
+              <MessageBubble
+                message={m}
+                isSelf={false}
+                senderName={botNameByUserId.get(m.sender)}
+                compact
+              />
             </div>
           ))}
         </div>
