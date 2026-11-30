@@ -707,17 +707,20 @@ describe('receipt-delivery-flow 忙时注入与占道循环（AL-R9 / D20）', (
     // 过滤），上一周期 AL-R35 放过的 t-2 不在其中。逐步事件来源见报告。
     // ── 周期 1：队长就 t-2 代问 → natural 闭合按 AL-R35 放过 t-2 ──
     await dispatchIn(sess1, 't-2');
-    // 队长代问走生产入口 requestHumanFromAgent（cycleRef / runId 绑定自动落，
+    // 主 agent 代问的绑卡规则（派发链摘出任务看板 P2 Task 6）：队长只对已停下等
+    // 决定的链绑卡——先让 t-2 呈报裁决（needs_input → 链等待），队长再就它代问。
+    // 代问走生产入口 requestHumanFromAgent（cycleRef / runId 绑定自动落，
     // 与 IPC dispatch:cancelChain 同为真实服务入口——不手写 payload）
+    await settleIn(sess1, 't-2', 'needs_input');
     requestHumanFromAgent({
       sessionId: sess1,
       kind: 'question',
       title: '验收口径',
       prompt: '按原口径验收吗？',
       relatedTaskId: 't-2',
+      callerIsExecutor: false, // 队长代问（主 agent）
     });
-    await settleIn(sess1, 't-2', 'needs_input');
-    await expectWakeCount(1); // 前提自证：代问例外已叫起（下称 wake #1）
+    await expectWakeCount(1); // 前提自证：例外已叫起（下称 wake #1）
     // wake #1 派发完全落地（executeTask resolve 后 registerLane 注册车道、收口
     // 占道标记）——不等稳，后面的用户插话派发会撞上尚未收口的占道标记
     await vi.waitFor(() => { if (getLaneOf(sess1, 'inst-pm') === null) throw new Error('wake #1 车道未注册'); });

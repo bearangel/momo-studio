@@ -35,11 +35,14 @@ import {
 } from '../../src/main/storage/tasks/repo';
 import { insertSession } from '../../src/main/storage/sessions/repo';
 import { getHumanRequest } from '../../src/main/storage/tasks/human-requests-repo';
+import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import {
   startRun,
   completeDispatchChain,
   answerHuman,
   setHumanAnswerDelivery,
+  enterWaitingHuman,
+  submitRun,
 } from '../../src/main/task/lifecycle-runs';
 import { TaskTools } from '../../src/main/agent/tools/task-tools';
 import type { ToolContext } from '../../src/main/agent/tools/types';
@@ -164,11 +167,15 @@ describe('request_human 的服务端角色闸（派发链摘出任务看板 P2�
 describe('request_human 队长代问扩展（relatedTaskId / contextNote）', () => {
   const tools = new TaskTools();
 
-  it('4a) relatedTaskId+contextNote → task_id 列绑链 + payloadJson.contextNote 落库 + runId 不绑', async () => {
+  it('4a) relatedTaskId 指向已停下等决定（waiting_human）的链 → task_id 列绑链 + payloadJson.contextNote 落库 + runId 不绑', async () => {
     // 队长会话（无活动任务）+ 子 agent 的 dispatch 链任务（在别的会话跑着）
     const leaderSess = insertSession({ workspaceId: 'ws1', title: '队长会话' }).id;
     const subSess = insertSession({ workspaceId: 'ws1', title: '执行间', kind: 'task_execution' }).id;
     const chain = seedRunningTask(subSess, 'dispatch');
+    // 链已停下等决定（裁决请求让链进入 waiting_human）——队长只对这种链绑卡；
+    // 在跑的链不绑（见 4e），否则链会被「假装挂起」而子 agent 并没停
+    enterWaitingHuman(chain.id);
+    expect(getTask(chain.id)!.status).toBe('waiting_human');
 
     const out = JSON.parse(
       await tools.execute(
@@ -186,7 +193,7 @@ describe('request_human 队长代问扩展（relatedTaskId / contextNote）', ()
 
     const row = getHumanRequest(out.requestId)!;
     expect(row).not.toBeNull();
-    // 显式 relatedTaskId 落 task_id 列（用户卡片任务 chip 的数据源）
+    // 显式 relatedTaskId 指向已停下等决定的链 → 落 task_id 列（用户卡片任务 chip 的数据源）
     expect(row.taskId).toBe(chain.id);
     // runId 恒不绑——链任务的活动 run 属子 agent 执行会话，绑上会被其 run 收尾顶替
     expect(row.runId).toBeNull();
@@ -276,7 +283,7 @@ describe('request_human 队长代问扩展（relatedTaskId / contextNote）', ()
           prompt: '请去生产环境重启服务',
           steps: [{ id: 's1', label: '确认镜像' }],
         },
-        seedCtx(sess, task.id, ['leader']),
+        seedCtx(sess, task.id, ['executor']), // 执行者对自己任务提问（ctx 带本任务 id）——自动绑定走执行者路径
       ),
     );
 
@@ -287,6 +294,92 @@ describe('request_human 队长代问扩展（relatedTaskId / contextNote）', ()
     expect(JSON.parse(row.payloadJson!)).toEqual({
       manualAction: { steps: [{ id: 's1', label: '确认镜像' }] },
     });
+  });
+
+  // ── 主 agent 代问的绑卡规则（派发链摘出任务看板 P2 Task 6 / Ruling P2-R6 的收尾）──
+  // 只有被问的链**已停下等决定**（waiting_human / paused）才绑卡；在跑或已终态的链落
+  // 会话级。绑在跑的链会把它「假装挂起」：行转 waiting_human 而子 agent 并没停，其后
+  // 的完成回执被「run 等待中」闸吞掉，用户答复后 run 翻回 running 却没有子 agent 在跑。
+  it('4e) relatedTaskId 指向在跑的链 → 落会话级卡；链不被挂起，随后交回照常完成', async () => {
+    const leaderSess = insertSession({ workspaceId: 'ws1', title: '队长会话' }).id;
+    const chain = seedRunningTask(leaderSess, 'dispatch'); // 派发链的执行会话就是队长的会话
+    expect(getTask(chain.id)!.status).toBe('in_progress');
+
+    const out = JSON.parse(
+      await tools.execute(
+        'request_human',
+        { kind: 'question', title: '代问：接口口径', prompt: '子 agent 问：旧版 token 是否继续兼容？', relatedTaskId: chain.id },
+        seedCtx(leaderSess, undefined, ['leader']),
+      ),
+    );
+
+    const row = getHumanRequest(out.requestId)!;
+    expect(row.taskId).toBeNull();
+    expect(row.runId).toBeNull();
+    expect(row.sessionId).toBe(leaderSess);
+    // 链没被挂起
+    expect(getTask(chain.id)!.status).toBe('in_progress');
+    expect(getActiveRun(chain.id)!.status).toBe('running');
+    // 随后链交回：照常落定（修复前这里会被「run 正在等待人工答复，不能落定」拒掉）
+    await submitRun(chain.id, { summary: '已交回' });
+    expect(getTask(chain.id)!.status).toBe('completed');
+  });
+
+  it('4f) relatedTaskId 指向已停下等决定（waiting_human）的链（同会话）→ 绑定该链与它的活动运行', async () => {
+    const leaderSess = insertSession({ workspaceId: 'ws1', title: '队长会话' }).id;
+    const chain = seedRunningTask(leaderSess, 'dispatch');
+    enterWaitingHuman(chain.id);
+    const run = getActiveRun(chain.id)!;
+    expect(run.status).toBe('waiting_human');
+
+    const out = JSON.parse(
+      await tools.execute(
+        'request_human',
+        { kind: 'question', title: '代问：接口口径', prompt: '？', relatedTaskId: chain.id },
+        seedCtx(leaderSess, undefined, ['leader']),
+      ),
+    );
+
+    const row = getHumanRequest(out.requestId)!;
+    // 任务 chip 保留；被问链 = 会话最新活动任务 → 绑其活动运行（AL-R36）
+    expect(row.taskId).toBe(chain.id);
+    expect(row.runId).toBe(run.id);
+  });
+
+  it('4g) 不带 relatedTaskId、会话里只有在跑的派发链 → 落会话级卡（不自动绑在跑的链）', async () => {
+    const leaderSess = insertSession({ workspaceId: 'ws1', title: '队长会话' }).id;
+    const chain = seedRunningTask(leaderSess, 'dispatch');
+
+    const out = JSON.parse(
+      await tools.execute(
+        'request_human',
+        { kind: 'question', title: '代问', prompt: '？' },
+        seedCtx(leaderSess, undefined, ['leader']),
+      ),
+    );
+
+    const row = getHumanRequest(out.requestId)!;
+    expect(row.taskId).toBeNull();
+    expect(row.runId).toBeNull();
+    expect(getTask(chain.id)!.status).toBe('in_progress');
+  });
+
+  it('4h) 不带 relatedTaskId、会话里的链已停下等决定 → 自动绑定它', async () => {
+    const leaderSess = insertSession({ workspaceId: 'ws1', title: '队长会话' }).id;
+    const chain = seedRunningTask(leaderSess, 'dispatch');
+    enterWaitingHuman(chain.id);
+
+    const out = JSON.parse(
+      await tools.execute(
+        'request_human',
+        { kind: 'question', title: '代问', prompt: '？' },
+        seedCtx(leaderSess, undefined, ['leader']),
+      ),
+    );
+
+    const row = getHumanRequest(out.requestId)!;
+    expect(row.taskId).toBe(chain.id);
+    expect(row.runId).toBe(getActiveRun(chain.id)!.id);
   });
 });
 

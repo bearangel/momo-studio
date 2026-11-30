@@ -214,6 +214,7 @@ function askQuestion(): string {
     kind: 'question',
     title: '选数据库？',
     prompt: 'SQLite 还是 DuckDB？',
+    callerIsExecutor: true, // 承接任务的执行 agent 提问——绑自己的任务
   });
   return row.id;
 }

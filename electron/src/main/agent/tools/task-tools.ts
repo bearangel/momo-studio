@@ -440,7 +440,18 @@ function selfNodeIdOrNull(): string | null {
  * 不注入不投递，队长永远收不到。会话级卡的答复恒 live，照常送达主 agent。
  * 被问链非终态时绑定行为不变；answerHuman 的 live 判定不动（它锁着「终态
  * 任务的迟到答复不惊动会话」）。
+ *
+ * 主 agent 代问的绑卡规则（派发链摘出任务看板 P2 Task 6；取代上一段「被问链非终态时
+ * 绑定行为不变」）：主 agent（队长 / 普通聊天，callerIsExecutor=false）只有被问的链
+ * **已停下等决定**（waiting_human / paused，见 STOPPED_FOR_DECISION）时才绑卡。绑在跑
+ * 的链会把它「假装挂起」——requestHuman 对带 taskId 的请求调 enterWaitingHuman，行转
+ * waiting_human 而子 agent 并没停；其后的完成回执被「run 正在等待人工答复」闸吞掉，
+ * 用户答复后 run 翻回 running 却没有子 agent 在跑（僵尸链）。在跑或已终态 → 落会话级
+ * （答复恒 live，照常送达主 agent）。显式 relatedTaskId 与自动绑定（会话最新活动任务）
+ * 走同一条规则。执行者提问（callerIsExecutor=true）绑自己的任务并使之转等待——不变。
  */
+const STOPPED_FOR_DECISION: ReadonlySet<TaskRow['status']> = new Set(['waiting_human', 'paused']);
+
 export function requestHumanFromAgent(input: {
   sessionId: string;
   kind: 'question' | 'manual_action';
@@ -452,6 +463,11 @@ export function requestHumanFromAgent(input: {
   deadlineMinutes?: number;
   relatedTaskId?: string;
   contextNote?: string;
+  /**
+   * 调用者是执行者（看板任务的执行 agent 提问：绑自己的任务并使之转等待）= true；
+   * 主 agent（队长代问 / 普通聊天）= false——只有被问的链已停下等决定才绑卡（见函数头注释）
+   */
+  callerIsExecutor: boolean;
 }): HumanRequestRow {
   const activeTask = listTasksRepo({ executionSessionId: input.sessionId })
     .filter((t) => !isTerminal(t.status))
@@ -470,12 +486,17 @@ export function requestHumanFromAgent(input: {
   // 时落会话级——不绑任务、不绑 run，也不回落到会话活动任务的自动绑定
   //（那是另一条链，被问的不是它）
   const relatedTerminal = related !== null && isTerminal(related.status);
-  const boundTaskId = relatedTerminal ? null : (input.relatedTaskId ?? autoTask?.id ?? null);
+  // 主 agent 代问：被问的链（显式 relatedTaskId，否则会话最新活动任务）已停下等决定才绑卡
+  const askedTask = related ?? autoTask;
+  const stoppedForDecision =
+    askedTask !== null && !isTerminal(askedTask.status) && STOPPED_FOR_DECISION.has(askedTask.status);
+  const unbound = relatedTerminal || !(input.callerIsExecutor || stoppedForDecision);
+  const boundTaskId = unbound ? null : (input.relatedTaskId ?? autoTask?.id ?? null);
   const activeRun = autoTask ? getActiveRun(autoTask.id) : null;
   // runId 绑定按 AL-R36 口径（见函数头注释）：被问链 = 该会话最新活动任务时
   // 绑其活动运行（仍要求 run 属本会话）；被问链是其它链时不绑（显式 null）。
   // 自动绑定路径维持原判定
-  const boundRunId = relatedTerminal
+  const boundRunId = unbound
     ? null
     : input.relatedTaskId !== undefined && input.relatedTaskId !== autoTask?.id
       ? null
@@ -1020,7 +1041,7 @@ export class TaskTools implements ToolModule {
             relatedTaskId: {
               type: 'string',
               description:
-                '（队长代问时携带）关联的 dispatch 链任务 ID——用户卡片会显示该任务入口；普通提问勿传（自动绑定当前会话的活动任务）',
+                '（队长代问时携带）关联的 dispatch 链任务 ID——仅当该链已停下等决定（等裁决 / 已暂停）时卡片才挂到它上面；链还在跑或已交回则落会话级。普通提问勿传（执行者提问自动绑定自己正在执行的任务）',
             },
             contextNote: {
               type: 'string',
@@ -1323,7 +1344,9 @@ export class TaskTools implements ToolModule {
         const deadlineMinutes =
           typeof args.deadlineMinutes === 'number' ? args.deadlineMinutes : undefined;
         // P2 队长代问（spec §5.3）：relatedTaskId 绑链 + contextNote 队长加注——
-        // 均为可选透传字段（普通提问缺席，走会话活动任务自动绑定）
+        // 均为可选透传字段（普通提问缺席，走会话活动任务自动绑定）。
+        // 调用者身份：执行者绑自己的任务；主 agent 只对已停下等决定的链绑卡
+        //（子 agent 角色到不了这里——服务端角色闸已拒绝）
         const relatedTaskId = parseStringArgOptional(args.relatedTaskId, 'relatedTaskId');
         const contextNote = parseStringArgOptional(args.contextNote, 'contextNote');
         const row = requestHumanFromAgent({
@@ -1336,6 +1359,7 @@ export class TaskTools implements ToolModule {
           ...(deadlineMinutes !== undefined ? { deadlineMinutes } : {}),
           ...(relatedTaskId !== undefined ? { relatedTaskId } : {}),
           ...(contextNote !== undefined ? { contextNote } : {}),
+          callerIsExecutor: ctx.mechanismRoles?.has('executor') === true,
         });
         // {requestId, status:'waiting'} 即可——回合自然收尾，人答复后经
         // 【人工答复】系统消息唤醒继续（工具描述已向 LLM 声明该纪律）

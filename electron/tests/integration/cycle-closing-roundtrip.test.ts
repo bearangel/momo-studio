@@ -134,7 +134,7 @@ import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
 import { emitChildIpcMessage } from '../agent/child-ipc-sim';
 
 const { runTaskChatLoop } = runtimeEntryMod;
-import { answerHuman, setHumanAnswerDelivery } from '../../src/main/task/lifecycle-runs';
+import { answerHuman, setHumanAnswerDelivery, enterWaitingHuman } from '../../src/main/task/lifecycle-runs';
 import { deliverHumanAnswer } from '../../src/main/task/human-answer-inject';
 
 // === 常量（与生产对齐） ===
@@ -1588,6 +1588,12 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
     });
     await settleUntil(() => getActiveRun('T-l23') !== undefined, '链派发（活动 run 已记账）');
     expect(anchorPayload()).toMatchObject({ cycleNo: 1, status: 'open', taskIds: ['T-l23'] });
+    // 主 agent 代问的绑卡规则（派发链摘出任务看板 P2 Task 6）：队长只对**已停下等
+    // 决定**的链绑卡——在跑的链不绑（绑了会把没停的链「假装挂起」，其后的完成
+    // 回执被「run 等待中」闸吞掉）。生产的代词语境是子 agent 呈报裁决（needs_input）
+    // → 链 waiting_human → 队长拿不准才代问：这里先把链置入等待（needs_input 的
+    // 账面形态），再代问——自动绑定与 cycleRef 注入这半边照旧走真实入口
+    enterWaitingHuman('T-l23');
     // 会话级 request_human（不带 relatedTaskId）：自动绑定 = 该会话最新活动
     // 任务（execution_session_id = 队长会话的链任务）；周期 open → 卡自动带
     // cycleRef（C2 Task 4 的自动注入面）。同步落卡——必须抢在链 settle 与
@@ -1599,6 +1605,7 @@ describe('周期收尾端到端回归锁（周期模型 C2，spec §6/§7）', (
       kind: 'question',
       title: '验收口径',
       prompt: '按原口径验收吗？',
+      callerIsExecutor: false, // 队长代问（主 agent）
     });
     // 卡身份三键读库（修复环 1）：创建时快照不做数——库里的行才是权威。
     // F51（Task 13）：改走 repo 单点 getHumanRequest（camelCase 行），先断言
