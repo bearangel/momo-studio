@@ -464,50 +464,22 @@ describe('BoardCard 阻塞角标（M3.3 §2.2）', () => {
   });
 });
 
-// ── D4 编排徽标 + dispatch 只读（账本包：预览定值清单逐项锁）──────────────────
-describe('BoardCard 编排徽标与 dispatch 只读（D4）', () => {
-  it("origin='dispatch' → 右簇渲染「编排」chip（violet 系定值类名 + Bot 图标）", () => {
-    render(
-      <BoardCard task={{ ...base, origin: 'dispatch', status: 'in_progress' }} selected={false} onClick={() => {}} />,
-    );
-    const chip = screen.getByText('编排', { exact: true });
-    // 预览定值：violet 语义 token + 11px + 不折行不收缩
-    expect(chip.className).toContain('inline-flex');
-    expect(chip.className).toContain('gap-0.5');
-    expect(chip.className).toContain('text-[11px]');
-    expect(chip.className).toContain('text-status-violet');
-    expect(chip.className).toContain('bg-status-violet-tint');
-    expect(chip.className).toContain('whitespace-nowrap');
-    expect(chip.className).toContain('shrink-0');
-    // Bot 图标 11px / stroke 1.75（chip 内唯一 svg）
-    const icon = chip.querySelector('svg');
-    expect(icon).toBeInTheDocument();
-    expect(icon).toHaveAttribute('width', '11');
-    expect(icon).toHaveAttribute('stroke-width', '1.75');
+// ── 派发链摘出任务看板 P3：看板卡片不再有派发分支（「编排」徽标、在途只读菜单、
+// 顶置项按来源隐藏一并删除——派发行不上板，这些分支成了不可达代码）──────────
+describe('BoardCard 不再有派发分支（派发链摘出任务看板 P3）', () => {
+
+  // 非终态卡片右键一律弹出任务菜单（不再按来源区分——派发行不上板）
+  it.each(['draft', 'in_progress'] as const)('%s 行右键 → 弹出任务菜单（含顶置项）', (status) => {
+    render(<BoardCard task={{ ...base, status }} selected={false} onClick={() => {}} />);
+    fireEvent.contextMenu(screen.getByRole('button', { name: /任务A/ }));
+    expect(screen.getByLabelText(`任务菜单 ${base.title}`)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^顶置$/ })).toBeInTheDocument();
   });
 
-  it('chip 位置：右簇内 Pinned 图钉之后、状态徽标之前', () => {
+  it('卡片短 ID 沿用 UUID 前 6 位（不特判来源）', () => {
     render(
       <BoardCard
-        task={{ ...base, origin: 'dispatch', status: 'in_progress', pinnedAt: 999 }}
-        selected={false}
-        onClick={() => {}}
-      />,
-    );
-    const chip = screen.getByText('编排', { exact: true });
-    expect(chip.previousElementSibling?.getAttribute('aria-label')).toBe('已顶置');
-    expect(chip.nextElementSibling).toHaveTextContent('进行中');
-  });
-
-  it("origin='user' → 不渲染「编排」（用户卡 before=after）", () => {
-    render(<BoardCard task={base} selected={false} onClick={() => {}} />);
-    expect(screen.queryByText('编排', { exact: true })).not.toBeInTheDocument();
-  });
-
-  it('dispatch 行短 ID 沿用 UUID 前 6 位（不特判）', () => {
-    render(
-      <BoardCard
-        task={{ ...base, id: 'a3f2c1d9-0000-0000-0000-000000000000', origin: 'dispatch' }}
+        task={{ ...base, id: 'a3f2c1d9-0000-0000-0000-000000000000', origin: 'peer_draft' }}
         selected={false}
         onClick={() => {}}
       />,
@@ -515,49 +487,6 @@ describe('BoardCard 编排徽标与 dispatch 只读（D4）', () => {
     expect(screen.getByText(/#a3f2c1 · 任务A/)).toBeInTheDocument();
   });
 
-  // 只读入口隐藏：draft / in_progress 两代表态无菜单（在途链看板只读）——
-  // 主进程 IPC 守卫是执法层，渲染层防挫败。终态行例外见下方归档清理用例
-  it.each(['draft', 'in_progress'] as const)('dispatch 行 %s 右键 → 不弹菜单（在途只读）', (status) => {
-    render(<BoardCard task={{ ...base, origin: 'dispatch', status }} selected={false} onClick={() => {}} />);
-    fireEvent.contextMenu(screen.getByRole('button', { name: /任务A/ }));
-    expect(screen.queryByLabelText(`任务菜单 ${base.title}`)).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /^顶置$/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /^编辑$/ })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /^归档$/ })).not.toBeInTheDocument();
-  });
-
-  // 2026-11-12 看板治理：终态簿记行右键放行归档清理菜单（预览 v2 批准形态——
-  // 菜单仅含归档，顶置不出：主进程 task:setPinned 对 dispatch 行仍拒，两端一致）
-  it.each(['completed', 'failed', 'cancelled'] as const)(
-    'dispatch 行 %s 右键 → 弹菜单且仅含「归档」（无顶置/编辑/拒收）',
-    (status) => {
-      render(<BoardCard task={{ ...base, origin: 'dispatch', status }} selected={false} onClick={() => {}} />);
-      fireEvent.contextMenu(screen.getByRole('button', { name: /任务A/ }));
-      expect(screen.getByLabelText(`任务菜单 ${base.title}`)).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: /^归档$/ })).toBeInTheDocument();
-      expect(screen.queryByRole('button', { name: /^顶置$/ })).not.toBeInTheDocument();
-      expect(screen.queryByRole('button', { name: /^取消顶置$/ })).not.toBeInTheDocument();
-      expect(screen.queryByRole('button', { name: /^编辑$/ })).not.toBeInTheDocument();
-      expect(screen.queryByRole('button', { name: '拒收' })).not.toBeInTheDocument();
-    },
-  );
-
-  it('dispatch 终态行点「归档」→ store.archive 生效（行本地剔除）', async () => {
-    useTaskStore.setState({ tasks: [{ ...base, origin: 'dispatch', status: 'completed' }], selectedTaskId: null, loading: false, error: null });
-    render(<BoardCard task={{ ...base, origin: 'dispatch', status: 'completed' }} selected={false} onClick={() => {}} />);
-    fireEvent.contextMenu(screen.getByRole('button', { name: /任务A/ }));
-    fireEvent.click(screen.getByRole('button', { name: /^归档$/ }));
-    await waitFor(() => {
-      expect(mockApi.task.archive).toHaveBeenCalledWith(base.id);
-      expect(useTaskStore.getState().tasks).toHaveLength(0);
-    });
-  });
-
-  it('用户行右键菜单不受影响（对照：in_progress 出顶置项）', () => {
-    render(<BoardCard task={{ ...base, status: 'in_progress' }} selected={false} onClick={() => {}} />);
-    fireEvent.contextMenu(screen.getByRole('button', { name: /任务A/ }));
-    expect(screen.getByRole('button', { name: /^顶置$/ })).toBeInTheDocument();
-  });
 });
 
 // ── 1.10.0 平行草稿接收方行：来源徽标 + 拒收（BoardCanvas 分发到本卡）──────────

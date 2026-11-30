@@ -13,7 +13,8 @@
 //     序列化进 sendMessage 第 2 参 mentionedInstanceIds）；选择文件 → file pill
 //     （data-id=路径，序列化进 body `@路径` + context.files）
 //   - #T 任务菜单：数据源 task.store.tasks，本地 MENU_STATUSES 过滤
-//     （draft/pending/assigned）是唯一过滤点，选择 → task pill（序列化进
+//     （draft/pending/assigned）+ 排除派发链（派发链摘出任务看板 P3：链不是用户的
+//     任务，进「选择要引用的任务」是误导入口），选择 → task pill（序列化进
 //     body `#id`——后端 conflict-detector 从正文解析，不进 sendMessage 载荷）
 //   - / 命令+技能菜单（spec §7.1；v3.1 句中触发）：空白前缀锚定
 //     (?:^|\s)\/([^\s/]*)$（与 @/# 对称——句中空格后与 pill 折叠空格后均可
@@ -492,6 +493,7 @@ export function MentionInput() {
       ? tasks
           .filter(
             (t) =>
+              t.origin !== 'dispatch' &&
               MENU_STATUSES.includes(t.status) &&
               (!effQuery ||
                 t.id.toLowerCase().includes(effQuery.toLowerCase()) ||

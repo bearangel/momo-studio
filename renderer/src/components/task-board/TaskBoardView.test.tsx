@@ -598,22 +598,20 @@ describe('TaskBoardView 来源多选过滤（查询级）', () => {
     }
   });
 
-  it('取消勾选「编排任务」→ 重拉带 origin:[user,peer_draft] + localStorage 持久化', async () => {
+  it('取消勾选「平行草稿」→ 重拉带 origin:[user] + localStorage 持久化', async () => {
     render(<TaskBoardView workspaceId="ws-1" />);
     await waitFor(() => expect(mockApi.task.list).toHaveBeenCalled());
     fireEvent.click(screen.getByRole('button', { name: /按任务来源筛选/ }));
-    fireEvent.click(screen.getByRole('option', { name: /编排任务/ }));
+    fireEvent.click(screen.getByRole('option', { name: /平行草稿/ }));
     await waitFor(() => {
       expect(boardCalls().at(-1)).toEqual({
         workspaceId: 'ws-1',
         orderBy: 'created_at_desc',
         limit: 500,
-        origin: ['user', 'peer_draft'],
+        origin: ['user'],
       });
     });
-    expect(window.localStorage.getItem('kanban-origin-filter')).toBe(
-      JSON.stringify(['user', 'peer_draft']),
-    );
+    expect(window.localStorage.getItem('kanban-origin-filter')).toBe(JSON.stringify(['user']));
   });
 
   it('持久化偏好恢复：localStorage 预置 ["user"] → 首拉即带 origin:["user"]', async () => {
@@ -638,37 +636,51 @@ describe('TaskBoardView 来源多选过滤（查询级）', () => {
     expect(boardCalls()[0]).toMatchObject({ origin: ['user', 'peer_draft'] });
   });
 
+  // 旧偏好里可能存着已删除的「编排任务」选项（派发链摘出任务看板 P3）：读时剔除
+  it('旧偏好 ["dispatch"] → 剔除后为空、回落全部：看板查询带非派发全集', async () => {
+    window.localStorage.setItem('kanban-origin-filter', JSON.stringify(['dispatch']));
+    render(<TaskBoardView workspaceId="ws-1" />);
+    await waitFor(() => expect(boardCalls().length).toBeGreaterThan(0));
+    expect(boardCalls()[0]).toMatchObject({ origin: ['user', 'peer_draft'] });
+  });
+
+  it('旧偏好 ["user","dispatch"] → 只剩 ["user"]：看板查询带 origin:["user"]', async () => {
+    window.localStorage.setItem('kanban-origin-filter', JSON.stringify(['user', 'dispatch']));
+    render(<TaskBoardView workspaceId="ws-1" />);
+    await waitFor(() => expect(boardCalls().length).toBeGreaterThan(0));
+    expect(boardCalls()[0]).toMatchObject({ origin: ['user'] });
+  });
+
   // ── originFilter 防抖（2026-11-13 代码审查跟进）：连续勾选不打爆 IPC ──────────
   it('勾选变更 250ms 内不重拉；窗口过后带新 origin 重拉一次（localStorage 即时持久化）', async () => {
     render(<TaskBoardView workspaceId="ws-1" />);
     await waitFor(() => expect(mockApi.task.list).toHaveBeenCalled());
     const baseline = boardCalls().length;
     fireEvent.click(screen.getByRole('button', { name: /按任务来源筛选/ }));
-    fireEvent.click(screen.getByRole('option', { name: /编排任务/ }));
+    fireEvent.click(screen.getByRole('option', { name: /平行草稿/ }));
     // 勾选即时：偏好已持久化（不防抖），但防抖窗口内无新 IPC（计数只看看板查询——每次 load 两查）
     expect(boardCalls().length).toBe(baseline);
-    expect(window.localStorage.getItem('kanban-origin-filter')).toBe(
-      JSON.stringify(['user', 'peer_draft']),
-    );
+    expect(window.localStorage.getItem('kanban-origin-filter')).toBe(JSON.stringify(['user']));
     await waitFor(
       () =>
         expect(boardCalls().at(-1)).toEqual({
           workspaceId: 'ws-1',
           orderBy: 'created_at_desc',
           limit: 500,
-          origin: ['user', 'peer_draft'],
+          origin: ['user'],
         }),
       { timeout: 2000 },
     );
   });
 
+  // 两选项下「连续两次勾选」= 取消再勾回（「至少保留一项」守卫下不能连续取消两次）
   it('250ms 内连续两次勾选 → 只重拉一次且带末态 origin（中间态不打 IPC）', async () => {
     render(<TaskBoardView workspaceId="ws-1" />);
     await waitFor(() => expect(mockApi.task.list).toHaveBeenCalled());
     const baseline = boardCalls().length;
     fireEvent.click(screen.getByRole('button', { name: /按任务来源筛选/ }));
-    fireEvent.click(screen.getByRole('option', { name: /编排任务/ })); // → [user, peer_draft]
     fireEvent.click(screen.getByRole('option', { name: /平行草稿/ })); // → [user]
+    fireEvent.click(screen.getByRole('option', { name: /平行草稿/ })); // → [user, peer_draft]（全集）
     await waitFor(
       () => expect(boardCalls().length).toBe(baseline + 1),
       { timeout: 2000 },
@@ -677,11 +689,11 @@ describe('TaskBoardView 来源多选过滤（查询级）', () => {
       workspaceId: 'ws-1',
       orderBy: 'created_at_desc',
       limit: 500,
-      origin: ['user'],
+      origin: ['user', 'peer_draft'],
     });
-    // 中间态 ['user','peer_draft'] 从未发起过 IPC
+    // 中间态 ['user'] 从未发起过 IPC
     for (const call of boardCalls().slice(baseline)) {
-      expect(call).not.toMatchObject({ origin: ['user', 'peer_draft'] });
+      expect(call).not.toMatchObject({ origin: ['user'] });
     }
   });
 
@@ -693,7 +705,7 @@ describe('TaskBoardView 来源多选过滤（查询级）', () => {
     const baseline = boardCalls().length;
 
     fireEvent.click(screen.getByRole('button', { name: /按任务来源筛选/ }));
-    fireEvent.click(screen.getByRole('option', { name: /编排任务/ })); // → [user, peer_draft]
+    fireEvent.click(screen.getByRole('option', { name: /平行草稿/ })); // → [user]
     // 防抖在途时切 ws（rerender 换 prop）
     view.rerender(<TaskBoardView workspaceId="ws-2" />);
 
@@ -703,7 +715,7 @@ describe('TaskBoardView 来源多选过滤（查询级）', () => {
           workspaceId: 'ws-2',
           orderBy: 'created_at_desc',
           limit: 500,
-          origin: ['user', 'peer_draft'],
+          origin: ['user'],
         }),
       { timeout: 2000 },
     );

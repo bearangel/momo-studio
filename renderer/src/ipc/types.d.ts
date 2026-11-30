@@ -302,8 +302,9 @@ export interface TaskRow {
   delegationId: string | null;
   /**
    * 任务来源（D4 账本包，迁移 071）：'user'=用户/系统创建；'dispatch'=编排子任务
-   * 簿记行（dispatchRegistry 单向投影）。渲染层三处消费：看板「编排」徽标、
-   * 右键菜单只读（入口隐藏防挫败，主进程 IPC 守卫是执法层）、并发计数排除。
+   * 簿记行（dispatchRegistry 单向投影）。派发链摘出任务看板 P3 后看板不再显示派发链：
+   * 看板组件经 task.store 的 selectBoardTasks 只读非派发行，不经 store 的查询带来源过滤；
+   * 写守卫在主进程（ipc.handlers assertNotDispatchRow）。
    */
   origin: TaskOrigin;
   /**

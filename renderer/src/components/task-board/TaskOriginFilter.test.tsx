@@ -2,7 +2,7 @@
 //
 // 来源多选下拉单测（2026-11-12 看板治理，预览 v2 批准定值）：
 //   - 摘要文案：全选「全部」/ 部分选择全名 ' + ' 连接（originFilterSummary 纯函数）
-//   - 开合交互：按钮开 → 三选项在场；遮罩点击 / Escape 关闭
+//   - 开合交互：按钮开 → 两选项在场（派发链摘出任务看板 P3：「编排任务」选项删除）；遮罩点击 / Escape 关闭
 //   - 勾选切换：取消勾选上抛去掉该项的新集合；再勾回恢复
 //   - 至少保留一项：仅剩一项时该项 disabled 且点击不上抛空集合
 // 组件零 IPC 依赖——onChange 是唯一出口（受控组件），无需 mock。
@@ -23,8 +23,7 @@ describe('originFilterSummary（纯函数）', () => {
   });
 
   it('部分选择 → 全名按固定序 " + " 连接', () => {
-    expect(originFilterSummary(['user', 'peer_draft'])).toBe('用户任务 + 平行草稿');
-    expect(originFilterSummary(['dispatch'])).toBe('编排任务');
+    expect(originFilterSummary(['peer_draft'])).toBe('平行草稿');
   });
 });
 
@@ -35,7 +34,7 @@ describe('TaskOriginFilter（受控多选下拉）', () => {
     onChange = vi.fn();
   });
 
-  it('默认按钮摘要「来源：全部」+ 中性样式；点击开 → 三选项在场（固定序 + 描述行）', () => {
+  it('默认按钮摘要「来源：全部」+ 中性样式；点击开 → 只有两选项（无「编排任务」；固定序 + 描述行）', () => {
     render(<TaskOriginFilter value={ALL} onChange={onChange} />);
     const btn = screen.getByRole('button', { name: /按任务来源筛选（当前：全部）/ });
     expect(btn).toHaveTextContent('来源：全部');
@@ -45,29 +44,30 @@ describe('TaskOriginFilter（受控多选下拉）', () => {
     const options = screen.getAllByRole('option');
     expect(options.map((o) => o.textContent)).toEqual([
       '用户任务手动创建',
-      '编排任务agent 派发簿记',
       '平行草稿工作组接收',
     ]);
+    expect(screen.queryByRole('option', { name: /编排任务/ })).toBeNull();
     expect(screen.getByText('至少保留一项 · 偏好本地记忆')).toBeInTheDocument();
   });
 
   it('部分选择 → 按钮高亮样式（border-focus + bg-surface-active）+ 摘要列全名', () => {
-    render(<TaskOriginFilter value={['user', 'peer_draft']} onChange={onChange} />);
+    // 两项来源下 [user] 是部分选择（[user, peer_draft] 已是全集）
+    render(<TaskOriginFilter value={['user']} onChange={onChange} />);
     const btn = screen.getByRole('button', { name: /按任务来源筛选/ });
-    expect(btn).toHaveTextContent('来源：用户任务 + 平行草稿');
+    expect(btn).toHaveTextContent('来源：用户任务');
     expect(btn.className).toContain('border-focus');
     expect(btn.className).toContain('bg-surface-active');
   });
 
-  it('取消勾选「编排任务」→ onChange 上抛 [user, peer_draft]；父层回灌后再勾回 → 上抛全集', () => {
+  it('取消勾选「平行草稿」→ onChange 上抛 [user]；父层回灌后再勾回 → 上抛全集', () => {
     const view = render(<TaskOriginFilter value={ALL} onChange={onChange} />);
     openMenu();
-    fireEvent.click(screen.getByRole('option', { name: /编排任务/ }));
-    expect(onChange).toHaveBeenLastCalledWith(['user', 'peer_draft']);
+    fireEvent.click(screen.getByRole('option', { name: /平行草稿/ }));
+    expect(onChange).toHaveBeenLastCalledWith(['user']);
     // 受控语义：父层回灌新值（追加点在尾——序由 TASK_ORIGINS 消费方归一）
-    view.rerender(<TaskOriginFilter value={['user', 'peer_draft']} onChange={onChange} />);
-    fireEvent.click(screen.getByRole('option', { name: /编排任务/ }));
-    expect(onChange).toHaveBeenLastCalledWith(['user', 'peer_draft', 'dispatch']);
+    view.rerender(<TaskOriginFilter value={['user']} onChange={onChange} />);
+    fireEvent.click(screen.getByRole('option', { name: /平行草稿/ }));
+    expect(onChange).toHaveBeenLastCalledWith(['user', 'peer_draft']);
   });
 
   it('至少保留一项：仅剩一项时该项 disabled，点击不上抛空集合', () => {

@@ -21,6 +21,7 @@ import { InFlightPanel } from '../im/InFlightPanel';
 import { RightDock } from './RightDock';
 import { RemoteSessionPanel } from '../hub/RemoteSessionPanel';
 import { RemoteSessionStatusInline } from '../hub/RemoteSessionStatusInline';
+import { boardOrigins } from '../../lib/board';
 import { isLocalExecution } from '../../lib/is-local-execution';
 import { useHubStore } from '../../stores/hub.store';
 import { useHumanStore } from '../../stores/human.store';
@@ -102,8 +103,10 @@ export function MiddlePanel() {
       return;
     }
     let cancelled = false;
+    // 关联任务只认非派发任务（派发链摘出任务看板 P3）：派发链的执行会话就是本会话，而本查询
+    // 取最旧一行——不过滤会把派发链当关联任务，「前往看板裁决」就把派发 id 送进详情抽屉
     void ipc.task
-      .list({ executionSessionId: activeSessionId, archived: 'all' })
+      .list({ executionSessionId: activeSessionId, archived: 'all', origin: boardOrigins() })
       .then((rows) => {
         if (!cancelled) setExecutionTask(rows[0] ?? null);
       })

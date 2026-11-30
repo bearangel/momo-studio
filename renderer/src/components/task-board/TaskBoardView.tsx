@@ -88,8 +88,9 @@ function readStoredOriginFilter(): TaskOrigin[] {
     if (raw === null) return [...TASK_ORIGINS];
     const parsed = JSON.parse(raw) as unknown;
     if (!Array.isArray(parsed)) return [...TASK_ORIGINS];
+    // 已删除的选项（如旧偏好里的 'dispatch'）不在 TASK_ORIGINS 里 → 读时剔除（派发链摘出任务看板 P3）
     const valid = [...new Set(parsed)].filter((v): v is TaskOrigin =>
-      TASK_ORIGINS.includes(v as TaskOrigin),
+      TASK_ORIGINS.includes(v as (typeof TASK_ORIGINS)[number]),
     );
     return valid.length > 0 ? valid : [...TASK_ORIGINS];
   } catch {

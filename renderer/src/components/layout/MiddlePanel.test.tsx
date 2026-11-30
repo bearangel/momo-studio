@@ -284,7 +284,7 @@ describe('MiddlePanel 任务会话形态分流（2026-11-19）', () => {
     // 分流判定需要本节点 id → hub status 兜底拉取被触发；任务行按会话精确直查（含归档）
     expect(mockApi.hub.getStatus).toHaveBeenCalled();
     expect(mockApi.task.list).toHaveBeenCalledWith(
-      expect.objectContaining({ executionSessionId: 'sess-local-1', archived: 'all' }),
+      expect.objectContaining({ executionSessionId: 'sess-local-1', archived: 'all', origin: ['user', 'peer_draft'] }),
     );
   });
 
@@ -340,6 +340,39 @@ describe('MiddlePanel 任务会话形态分流（2026-11-19）', () => {
     fireEvent.click(within(notice).getByRole('button', { name: /前往看板裁决/ }));
     expect(useUiStore.getState().activeView).toBe('tasks');
     expect(useTaskStore.getState().selectedTaskId).toBe('T-905');
+  });
+
+  // 派发链摘出任务看板 P3（Ruling P3-R2）：关联任务查询按执行会话取最旧一行、不看来源——
+  // 派发链的执行会话就是本会话，会把派发 id 送进详情抽屉（删只读分支的前提被证伪）
+  it('指定会话里早于看板任务的派发链不会被当作关联任务', async () => {
+    const task = mkExecTask('T-907', 'sess-acc-2', { mode: 'local' });
+    const chain = {
+      ...mkExecTask('T-900', 'sess-acc-2', { mode: 'local' }),
+      origin: 'dispatch' as const,
+      status: 'in_progress' as const,
+    };
+    useWorkspaceStore.setState({ workspaces: [mkWs('ws-1')], activeWorkspaceId: 'ws-1', closedIds: [] });
+    useSessionStore.setState({
+      sessions: [{ ...mkSession('sess-acc-2') } as unknown as SessionSummary],
+      activeSessionId: 'sess-acc-2',
+    });
+    // 服务端语义仿真：带来源过滤只回非派发行；不带则最旧的一行（派发链）在前——区分得了过滤前 / 后
+    mockApi.task.list.mockReset().mockImplementation(async (opts?: { origin?: string[] }) =>
+      opts?.origin?.includes('user') ? [task] : [chain, task],
+    );
+    useHubStore.setState({ status: null });
+    useHumanStore.setState({
+      pendingBySession: new Map([
+        ['sess-acc-2', [{ id: 'r2', kind: 'acceptance', status: 'pending' } as never]],
+      ]),
+    });
+    render(ui());
+    const notice = await screen.findByTestId('local-acceptance-notice');
+    expect(mockApi.task.list).toHaveBeenCalledWith(
+      expect.objectContaining({ executionSessionId: 'sess-acc-2', archived: 'all', origin: ['user', 'peer_draft'] }),
+    );
+    fireEvent.click(within(notice).getByRole('button', { name: /前往看板裁决/ }));
+    expect(useTaskStore.getState().selectedTaskId).toBe('T-907');
   });
 
   it('调度落本机（group targetNodeId == 本节点）→ 形态①原样', async () => {

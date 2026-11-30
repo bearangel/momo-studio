@@ -101,8 +101,8 @@ export interface TaskRow {
   delegationId: string | null;
   /**
    * 任务来源（D4 账本包，迁移 071）：'user'=用户/系统创建；'dispatch'=编排子任务
-   * 簿记行（dispatchRegistry 单向投影——executor 并发槽排除、看板编排徽标、
-   * 只读守卫、启动对账四处消费）。
+   * 簿记行（dispatchRegistry 单向投影——executor 并发槽排除、只读守卫、启动对账消费；
+   * 看板侧自派发链摘出任务看板 P3 起按来源过滤，不再渲染派发链）。
    */
   origin: TaskOrigin;
   /**

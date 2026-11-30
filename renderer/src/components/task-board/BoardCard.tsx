@@ -116,12 +116,10 @@ export function BoardCard({ task, selected, onClick, groupChip }: BoardCardProps
         aria-pressed={selected}
         onClick={onClick}
         onContextMenu={(e) => {
-          // 全状态拦截原生菜单（UX 波 2 #1）；dispatch 簿记行在途只读不弹（D4），
-          // 终态放行归档清理菜单（2026-11-12 看板治理——菜单仅含归档一项）
+          // 全状态拦截原生菜单（UX 波 2 #1）。派发链摘出任务看板 P3 后派发行不上板，
+          // 原「在途派发行只读不弹」分支随之删除
           e.preventDefault();
-          if (task.origin !== 'dispatch' || isTerminalStatus(task.status)) {
-            setMenu({ x: e.clientX, y: e.clientY });
-          }
+          setMenu({ x: e.clientX, y: e.clientY });
         }}
         className={`w-full cursor-pointer rounded-md border bg-canvas px-2.5 py-2 text-left transition-colors hover:border-strong hover:bg-surface-1 ${
           selected ? 'border-focus' : 'border-subtle'
@@ -142,13 +140,6 @@ export function BoardCard({ task, selected, onClick, groupChip }: BoardCardProps
               aria-label="已顶置"
               className="shrink-0 text-accent-500"
             />
-          )}
-          {task.origin === 'dispatch' && (
-            /* D4 编排徽标：dispatch 簿记行可辨来源（预览定值清单逐项对齐，勿改值） */
-            <span className="inline-flex items-center gap-0.5 text-[11px] leading-none px-1 py-[3px] rounded text-status-violet bg-status-violet-tint whitespace-nowrap shrink-0">
-              <Bot size={11} strokeWidth={1.75} aria-hidden />
-              编排
-            </span>
           )}
           {task.origin === 'peer_draft' && (
             /* 1.10.0 平行草稿来源徽标（violet tint——对齐 hub 外来任务徽标样式） */
@@ -270,11 +261,8 @@ export function BoardCard({ task, selected, onClick, groupChip }: BoardCardProps
             className="fixed z-50 min-w-[120px] rounded border border-subtle bg-surface-1 py-1 text-sm text-secondary shadow-lg"
             style={{ left: menuLeft, top: menuTop }}
           >
-            {/* 顶置开关（迁移 050）：全状态可用；重复 pin 刷新时间戳=重新压顶。
-                dispatch 簿记行不出本项（主进程 task:setPinned 守卫拒——两端一致，
-                终态簿记行菜单仅含归档） */}
-            {task.origin !== 'dispatch' && (
-              <li>
+            {/* 顶置开关（迁移 050）：全状态可用；重复 pin 刷新时间戳=重新压顶 */}
+            <li>
                 <button
                   type="button"
                   onClick={() => {
@@ -291,7 +279,6 @@ export function BoardCard({ task, selected, onClick, groupChip }: BoardCardProps
                   {task.pinnedAt === null ? '顶置' : '取消顶置'}
                 </button>
               </li>
-            )}
             {canReject && (
               <li>
                 <button
