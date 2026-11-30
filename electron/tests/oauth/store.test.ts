@@ -277,9 +277,9 @@ describe('oauth store', () => {
     insertConnection({ ...base, providerKey: 'b', clientId: 'none', status: 'needs_reauth' });            // registered_redirect_uri 为 NULL
     insertConnection({ ...base, providerKey: 'c', clientId: 'other', resource: 'https://rs/other', registeredRedirectUri: 'http://127.0.0.1:40002/callback' });
     expect(findRegisteredClient('https://as', 'https://rs/mcp')).toBeNull();
-    const ok = insertConnection({ ...base, providerKey: 'd', clientId: 'ok', status: 'needs_reauth', registeredRedirectUri: 'http://127.0.0.1:40003/callback' });
-    const older = insertConnection({ ...base, providerKey: 'e', clientId: 'older', status: 'needs_reauth', registeredRedirectUri: 'http://127.0.0.1:40004/callback' });   // 更早登记的 mcp 行：created_at 回填到 2000 年
+    const older = insertConnection({ ...base, providerKey: 'e', clientId: 'older', status: 'needs_reauth', registeredRedirectUri: 'http://127.0.0.1:40004/callback' });   // 更早登记的 mcp 行：created_at 回填到 2000 年，且先插使 rowid 序与 created_at 序一致
     getDb().prepare('UPDATE oauth_connections SET created_at = ? WHERE id = ?').run('2000-01-01T00:00:00.000Z', older.id);
+    const ok = insertConnection({ ...base, providerKey: 'd', clientId: 'ok', status: 'needs_reauth', registeredRedirectUri: 'http://127.0.0.1:40003/callback' });
     insertConnection({ ...base, providerKey: 'f', clientId: 'manual', source: 'manual', registeredRedirectUri: 'http://127.0.0.1:40005/callback' });   // 非 mcp 来源：不得入选
     expect(findRegisteredClient('https://as', 'https://rs/mcp')?.id).toBe(ok.id);
   });
