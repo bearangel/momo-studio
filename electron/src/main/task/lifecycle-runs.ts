@@ -52,6 +52,7 @@ import {
 } from '../storage/tasks/human-requests-repo';
 import {
   humanAnswerBody,
+  hasQuestionOptions,
   type HumanAnswerInput,
 } from './human-answer-shared';
 import { withoutDispatchQueueMarker } from './dispatch-queue-marker';
@@ -997,7 +998,10 @@ export function answerHuman(
     const consumed = toolGateHandler ? toolGateHandler(req.id, answer) === true : false;
     if (!consumed) {
       if (humanAnswerDelivery) {
-        humanAnswerDelivery(req.sessionId, humanAnswerBody(req.title, answer));
+        humanAnswerDelivery(
+          req.sessionId,
+          humanAnswerBody(req.title, answer, { hasOptions: hasQuestionOptions(req.optionsJson) }),
+        );
       } else {
         logger.warn('tool_gate 答复未消费且投递未装配（setHumanAnswerDelivery 未注册）——答复已落库', { requestId });
       }
@@ -1018,7 +1022,10 @@ export function answerHuman(
     resumeFromWaiting(req.taskId);
   }
   if (humanAnswerDelivery) {
-    humanAnswerDelivery(req.sessionId, humanAnswerBody(req.title, answer));
+    humanAnswerDelivery(
+      req.sessionId,
+      humanAnswerBody(req.title, answer, { hasOptions: hasQuestionOptions(req.optionsJson) }),
+    );
   } else {
     logger.warn('【人工答复】注入未装配（setHumanAnswerDelivery 未注册）——答复已落库', {
       requestId,

@@ -26,12 +26,49 @@ const DECISION_TEXT: Record<NonNullable<HumanAnswerInput['decision']>, string> =
   reject: '驳回',
 };
 
-/** 构造【人工答复】正文：结构化摘要（决定/已选/附言/操作结果/理由），中文，≤500 字截尾 */
-export function humanAnswerBody(title: string, answer: HumanAnswerInput): string {
+/**
+ * 请求是否带过候选项（2026-11-30 问题卡自由作答）：决定「回答：…」要不要追加
+ * 「（未采用候选项）」后缀——无选项的问题本来就没有候选项可「未采用」。
+ * 畸形 JSON / 非数组 / 空数组一律按无选项处理（永不抛）。
+ */
+export function hasQuestionOptions(optionsJson: string | null): boolean {
+  if (optionsJson === null || optionsJson === '') return false;
+  try {
+    const parsed: unknown = JSON.parse(optionsJson);
+    return Array.isArray(parsed) && parsed.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 构造【人工答复】正文：结构化摘要（决定/已选/回答/附言/操作结果/理由），中文，
+ * ≤500 字截尾。
+ *
+ * 2026-11-30（问题卡单选/多选与自由作答）：未选任何候选项、且不是 tool_gate 的
+ * 决定 / manual_action 的操作确认时，用户写的就是**回答本身**——输出「回答：…」
+ * 而不是「附言：…」，带过选项的再标「（未采用候选项）」。旧行为把用户自己的
+ * 想法与预选选项并列，模型会照着选项执行（验收实录）。
+ */
+export function humanAnswerBody(
+  title: string,
+  answer: HumanAnswerInput,
+  opts?: { hasOptions?: boolean },
+): string {
   const parts: string[] = [`【人工答复】「${title}」`];
   if (answer.decision !== undefined) parts.push(`决定：${DECISION_TEXT[answer.decision]}`);
   if (answer.selected?.length) parts.push(`已选：${answer.selected.join('、')}`);
-  if (answer.text) parts.push(`附言：${answer.text}`);
+  const freeAnswer =
+    answer.selected === undefined || answer.selected.length === 0
+      ? (answer.text ?? '')
+      : '';
+  const isFreeAnswer =
+    freeAnswer !== '' && answer.decision === undefined && answer.completed === undefined;
+  if (isFreeAnswer) {
+    parts.push(`回答：${freeAnswer}${opts?.hasOptions === true ? '（未采用候选项）' : ''}`);
+  } else if (answer.text) {
+    parts.push(`附言：${answer.text}`);
+  }
   if (answer.completed !== undefined) parts.push(`操作结果：${answer.completed ? '已完成' : '未完成'}`);
   if (answer.reason) parts.push(`理由：${answer.reason}`);
   const body = parts.join('\n');
