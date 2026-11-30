@@ -12,10 +12,12 @@ import { setKeychainImpl, __resetKeychainImplForTest } from '../../src/main/stor
 import { insertConnection } from '../../src/main/oauth/store';
 import {
   defaultMcpCallbackAddress,
+  effectiveCallbackUri,
   portInUseMessage,
   planMcpClientRegistration,
 } from '../../src/main/oauth/mcp-registration';
 import { EMPTY_MCP_OAUTH_CLIENT_CONFIG } from '../../src/main/oauth/mcp-client-config';
+import type { OAuthTrace } from '../../src/main/oauth/types';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-oauth-mcp-registration-${Date.now()}-${process.pid}`);
 const vault = new Map<string, string>();
@@ -47,23 +49,55 @@ describe('注册策略三级', () => {
     expect(portInUseMessage(48484, false, 'preregistered')).toContain('回调地址覆盖');
     expect(portInUseMessage(8484, false, 'manual')).not.toContain('回调地址覆盖');
   });
+  it('effectiveCallbackUri：覆盖归一优先，缺省 / 拆不出 → 默认地址', () => {
+    expect(effectiveCallbackUri({ redirectUri: '' })).toBe('http://127.0.0.1:48484/callback');
+    expect(effectiveCallbackUri({ redirectUri: 'http://LOCALHOST:8484/OAuth/Call Back' })).toBe('http://localhost:8484/OAuth/Call%20Back');
+    expect(effectiveCallbackUri({ redirectUri: 'https://example.com/cb' })).toBe('http://127.0.0.1:48484/callback');
+  });
   it('预注册：clientId 非空即用；有 secret 走 client_secret_post；覆盖地址被拆成 host/port/path', async () => {
     vault.set('oauth.mcp.dape.client_secret', 'sec');
-    const plan = await planMcpClientRegistration({ mcpName: 'dape', settings: { clientId: 'momo-studio', scope: '', redirectUri: 'http://localhost:8484/oauth/callback', authServerMetadataUrl: '' }, issuerIdentity: 'https://as', resource: 'https://rs/mcp', trace: [] });
+    const plan = await planMcpClientRegistration({ mcpName: 'dape', settings: { clientId: 'momo-studio', scope: '', redirectUri: 'http://localhost:8484/oauth/callback', authServerMetadataUrl: '' }, issuer: 'https://as', resource: 'https://rs/mcp', trace: [] });
     expect(plan).toMatchObject({ mode: 'preregistered', clientId: 'momo-studio', clientSecret: 'sec', clientAuthMethod: 'client_secret_post', callback: { host: 'localhost', port: 8484, path: '/oauth/callback' } });
+  });
+  it('预注册：覆盖地址为空 → 默认回调地址（48484）', async () => {
+    const plan = await planMcpClientRegistration({ mcpName: 'dape', settings: { clientId: 'momo-studio', scope: '', redirectUri: '', authServerMetadataUrl: '' }, issuer: 'https://as', resource: 'https://rs/mcp', trace: [] });
+    expect(plan.mode).toBe('preregistered');
+    expect(plan.callback).toEqual({ host: '127.0.0.1', port: 48484, path: '/callback' });
+  });
+  it('预注册：覆盖地址拆不出（库里坏值绕过校验）→ 退默认并在轨迹里说明', async () => {
+    const trace: OAuthTrace = [];
+    const plan = await planMcpClientRegistration({ mcpName: 'dape', settings: { clientId: 'momo-studio', scope: '', redirectUri: 'https://example.com/cb', authServerMetadataUrl: '' }, issuer: 'https://as', resource: 'https://rs/mcp', trace });
+    expect(plan.mode).toBe('preregistered');
+    expect(plan.callback).toEqual({ host: '127.0.0.1', port: 48484, path: '/callback' });
+    expect(trace.some((e) => e.step === '注册策略' && e.result.includes('不是合法的回环地址'))).toBe(true);
   });
   it('复用：取旧连接的客户端与已登记回调地址，secret 从旧连接的键取；端口被占不在这一层处理', async () => {
     const old = insertConnection({ providerKey: 'k', displayName: 'd', authorizationEndpoint: 'https://as/a', tokenEndpoint: 'https://as/t', issuer: 'https://as', resource: 'https://rs/mcp', clientId: 'dcr-9', clientAuthMethod: 'client_secret_basic', status: 'needs_reauth', source: 'mcp', registeredRedirectUri: 'http://127.0.0.1:40009/callback' });
     vault.set(`oauth.${old.id}.client_secret`, 'dcr-secret');
-    const plan = await planMcpClientRegistration({ mcpName: 'dape', settings: EMPTY_MCP_OAUTH_CLIENT_CONFIG, issuerIdentity: 'https://as', resource: 'https://rs/mcp', trace: [] });
+    const plan = await planMcpClientRegistration({ mcpName: 'dape', settings: EMPTY_MCP_OAUTH_CLIENT_CONFIG, issuer: 'https://as', resource: 'https://rs/mcp', trace: [] });
     expect(plan).toMatchObject({ mode: 'reused', clientId: 'dcr-9', clientSecret: 'dcr-secret', clientAuthMethod: 'client_secret_basic', reusedConnectionId: old.id, callback: { port: 40009 } });
   });
-  it('无可复用、或已登记地址解析不出 → 动态注册（系统分配端口）', async () => {
-    expect((await planMcpClientRegistration({ mcpName: 'x', settings: EMPTY_MCP_OAUTH_CLIENT_CONFIG, issuerIdentity: 'https://as', resource: 'https://rs/none', trace: [] })).mode).toBe('dynamic');
+  it('已登记地址解析不出（非回环）→ 动态注册', async () => {
+    insertConnection({ providerKey: 'k2', displayName: 'd', authorizationEndpoint: 'https://as/a', tokenEndpoint: 'https://as/t', issuer: 'https://as', resource: 'https://rs/mcp', clientId: 'dcr-x', status: 'needs_reauth', source: 'mcp', registeredRedirectUri: 'http://example.com/cb' });
+    const trace: OAuthTrace = [];
+    const plan = await planMcpClientRegistration({ mcpName: 'x', settings: EMPTY_MCP_OAUTH_CLIENT_CONFIG, issuer: 'https://as', resource: 'https://rs/mcp', trace });
+    expect(plan.mode).toBe('dynamic');
+    expect(plan.callback).toEqual({ host: '127.0.0.1', port: null, path: '/callback' });
+    expect(trace.some((e) => e.step === '注册策略' && e.result.includes('解析不出'))).toBe(true);
+  });
+  it('issuer 为 null：跳过复用直接动态，轨迹里有说明', async () => {
+    insertConnection({ providerKey: 'k-null', displayName: 'd', authorizationEndpoint: 'https://as/a', tokenEndpoint: 'https://as/t', issuer: 'https://as', resource: 'https://rs/mcp', clientId: 'dcr-8', status: 'needs_reauth', source: 'mcp', registeredRedirectUri: 'http://127.0.0.1:40010/callback' });
+    const trace: OAuthTrace = [];
+    const plan = await planMcpClientRegistration({ mcpName: 'x', settings: EMPTY_MCP_OAUTH_CLIENT_CONFIG, issuer: null, resource: 'https://rs/mcp', trace });
+    expect(plan.mode).toBe('dynamic');
+    expect(trace.some((e) => e.step === '注册策略' && e.result === '元数据无 issuer，不复用已注册客户端')).toBe(true);
+  });
+  it('无可复用 → 动态注册（系统分配端口）', async () => {
+    expect((await planMcpClientRegistration({ mcpName: 'x', settings: EMPTY_MCP_OAUTH_CLIENT_CONFIG, issuer: 'https://as', resource: 'https://rs/none', trace: [] })).mode).toBe('dynamic');
   });
   it('契约：回调地址覆盖里的主机与路径经 WHATWG 规范化后才是回环服务器的比对路径', async () => {
     // 大小写与空格：回环服务器逐字比对 pathname，这里锁住「传下去的是规范化形态」
-    const plan = await planMcpClientRegistration({ mcpName: 'dape', settings: { clientId: 'momo-studio', scope: '', redirectUri: 'http://LOCALHOST:8484/OAuth/Call Back', authServerMetadataUrl: '' }, issuerIdentity: 'https://as', resource: 'https://rs/mcp', trace: [] });
+    const plan = await planMcpClientRegistration({ mcpName: 'dape', settings: { clientId: 'momo-studio', scope: '', redirectUri: 'http://LOCALHOST:8484/OAuth/Call Back', authServerMetadataUrl: '' }, issuer: 'https://as', resource: 'https://rs/mcp', trace: [] });
     expect(plan.callback).toEqual({ host: 'localhost', port: 8484, path: '/OAuth/Call%20Back' });
   });
 });

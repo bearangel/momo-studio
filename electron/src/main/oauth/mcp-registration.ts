@@ -41,6 +41,17 @@ export function defaultMcpCallbackAddress(): McpCallbackAddress {
   return { host: '127.0.0.1', port: DEFAULT_MCP_CALLBACK_PORT, path: '/callback' };
 }
 
+/**
+ * 预注册将生效的回调地址（指引文案用）：覆盖值可解析则用归一后的覆盖值，
+ * 否则用默认地址。这是用户拿到 Client ID 之后授权将真正使用的地址——
+ * 不是当前动态注册 attempt 的随机监听地址。
+ */
+export function effectiveCallbackUri(settings: Pick<McpOAuthClientConfig, 'redirectUri'>): string {
+  const parsed = parseLoopbackRedirectUri(settings.redirectUri);
+  const callback = parsed ?? defaultMcpCallbackAddress();
+  return `http://${callback.host}:${callback.port}${callback.path}`;
+}
+
 /** 复用计划退到动态注册：端口置 null（系统分配）、客户端清空、复用关系解除 */
 export function toDynamicPlan(plan: RegistrationPlan): RegistrationPlan {
   return {
@@ -101,7 +112,7 @@ function callbackFromSettings(settings: McpOAuthClientConfig, trace: OAuthTrace)
 export async function planMcpClientRegistration(input: {
   mcpName: string;
   settings: McpOAuthClientConfig;
-  issuerIdentity: string;
+  issuer: string | null;
   resource: string;
   trace: OAuthTrace;
 }): Promise<RegistrationPlan> {
@@ -124,31 +135,38 @@ export async function planMcpClientRegistration(input: {
       reusedConnectionId: null,
     };
   }
-  // 第二级：复用——同 issuer + resource 有已登记回调地址的历史连接
-  const found = findRegisteredClient(input.issuerIdentity, input.resource);
-  if (found && found.registeredRedirectUri) {
-    const parsed = parseLoopbackRedirectUri(found.registeredRedirectUri);
-    if (parsed) {
-      // secret 从旧连接自己的密钥环键取（与 client_secret_post / basic 的用法一致）
-      const clientSecret = await getSecret(clientSecretKey(found.id));
+  // 第二级：复用——同 issuer + resource 有已登记回调地址的历史连接。
+  // 必须按 issuer 本身查（findRegisteredClient 做的是 issuer 列相等比较）：元数据缺
+  // issuer 时连接行的 issuer 为 NULL，拿「issuer ?? origin」去查永远不命中——此时
+  // 跳过复用并记轨迹，落到动态注册。
+  if (input.issuer === null) {
+    input.trace.push({ step: '注册策略', result: '元数据无 issuer，不复用已注册客户端' });
+  } else {
+    const found = findRegisteredClient(input.issuer, input.resource);
+    if (found && found.registeredRedirectUri) {
+      const parsed = parseLoopbackRedirectUri(found.registeredRedirectUri);
+      if (parsed) {
+        // secret 从旧连接自己的密钥环键取（与 client_secret_post / basic 的用法一致）
+        const clientSecret = await getSecret(clientSecretKey(found.id));
+        input.trace.push({
+          step: '注册策略',
+          result: `复用已注册客户端 ${found.clientId}（连接 ${found.id}）：回调地址 ${found.registeredRedirectUri}`,
+        });
+        return {
+          mode: 'reused',
+          callback: parsed,
+          clientId: found.clientId,
+          clientSecret,
+          clientAuthMethod: found.clientAuthMethod,
+          reusedConnectionId: found.id,
+        };
+      }
+      // 解析不出（理论上不该发生：登记时就该是回环地址）→ 落到动态
       input.trace.push({
         step: '注册策略',
-        result: `复用已注册客户端 ${found.clientId}（连接 ${found.id}）：回调地址 ${found.registeredRedirectUri}`,
+        result: `旧连接登记的回调地址「${found.registeredRedirectUri}」解析不出，改走动态注册`,
       });
-      return {
-        mode: 'reused',
-        callback: parsed,
-        clientId: found.clientId,
-        clientSecret,
-        clientAuthMethod: found.clientAuthMethod,
-        reusedConnectionId: found.id,
-      };
     }
-    // 解析不出（理论上不该发生：登记时就该是回环地址）→ 落到动态
-    input.trace.push({
-      step: '注册策略',
-      result: `旧连接登记的回调地址「${found.registeredRedirectUri}」解析不出，改走动态注册`,
-    });
   }
   // 第三级：动态注册——端口由系统分配，客户端字段由 attachClient 注册成功后回填
   input.trace.push({

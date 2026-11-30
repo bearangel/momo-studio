@@ -335,6 +335,16 @@ describe('manual 授权全链', () => {
     // 回滚：不得留下无凭据的孤儿连接行
     expect(listConnectionViews()).toHaveLength(0);
   });
+
+  it('manual 空 Client ID 快速失败（不起回环、不弹浏览器）', async () => {
+    await expect(beginAuthorization({
+      manual: { ...manual, clientId: '', authorizationEndpoint: `${base}/authorize`, tokenEndpoint: `${base}/token` },
+    })).rejects.toMatchObject({
+      code: 'registration_failed',
+      message: expect.stringContaining('必须填写 Client ID'),
+    });
+    expect(listConnectionViews()).toHaveLength(0);
+  });
 });
 
 describe('MCP 发现 + 动态注册 + 空 client_id 复用（spec §6.5）', () => {
@@ -431,9 +441,23 @@ describe('MCP 注册策略三级（预注册 / 复用 / 动态）', () => {
   });
   it('无注册端点、未填 Client ID：报错说明该填什么并给出回调地址', async () => {
     setMcpOAuthClientConfigJson('dape', null);
-    await expect(beginAuthorization({ mcpName: 'dape' })).rejects.toMatchObject({
+    const failing = beginAuthorization({ mcpName: 'dape' });
+    await expect(failing).rejects.toMatchObject({
       code: 'registration_failed',
       message: expect.stringContaining('请向管理员申请预注册的 Client ID'),
+    });
+    // 指引文案必须带生效的回调地址（设置已清空 → 默认 48484）
+    await expect(failing).rejects.toMatchObject({
+      message: expect.stringContaining('http://127.0.0.1:48484/callback'),
+    });
+  });
+  it('填了回调地址覆盖、无注册端点且未填 Client ID：指引给覆盖地址', async () => {
+    const port = await freePort();
+    setMcpOAuthClientConfigJson('dape', JSON.stringify({ clientId: '', scope: '', redirectUri: `http://127.0.0.1:${port}/callback`, authServerMetadataUrl: '' }));
+    const failing = beginAuthorization({ mcpName: 'dape' });
+    await expect(failing).rejects.toMatchObject({ code: 'registration_failed' });
+    await expect(failing).rejects.toMatchObject({
+      message: expect.stringContaining(`http://127.0.0.1:${port}/callback`),
     });
   });
 });

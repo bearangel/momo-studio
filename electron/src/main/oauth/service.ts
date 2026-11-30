@@ -32,7 +32,7 @@ import { parseMcpOAuthClientConfigJson } from './mcp-client-config';
 import type { McpOAuthClientConfig } from './mcp-client-config';
 import {
   planMcpClientRegistration, portInUseMessage, providerIdentity, toDynamicPlan,
-  type RegistrationPlan,
+  effectiveCallbackUri, type RegistrationPlan,
 } from './mcp-registration';
 
 export type OnConnectionChanged = (
@@ -89,7 +89,8 @@ export interface ManualAuthInput {
 }
 
 // 预设仅用于 renderer 预填手动表单（listPresets/loadPreset）——内置预设 clientId 为空且
-// 无注册端点，独立授权入口必然 registration_failed，故不入 BeginInput（裁决 R5）。
+// 无注册端点，故不入 BeginInput（裁决 R5）。手工授权必须填写 Client ID：主进程在发起
+// 授权时即拒绝空值（beginAuthorization 的 manual 分支，registration_failed）。
 export type BeginInput = { manual: ManualAuthInput } | { mcpName: string };
 
 export interface BeginResult {
@@ -236,6 +237,7 @@ async function buildRequirement(
 async function startCallbackServer(
   plan: RegistrationPlan,
   expectedState: string,
+  trace: OAuthTrace,
 ): Promise<{ server: LoopbackServer; plan: RegistrationPlan }> {
   const listen = (p: RegistrationPlan): Promise<LoopbackServer> => startLoopbackServer({
     host: p.callback.host,
@@ -251,11 +253,13 @@ async function startCallbackServer(
     if (err instanceof OAuthFailure && err.code === 'redirect_port_in_use' && effective.mode === 'reused') {
       // 复用端口被占：不作废旧行（作废由失败推送按回跳错误负责），退到动态注册换系统分配端口
       effective = toDynamicPlan(effective);
+      // 降级记进轨迹：否则诊断文案停在「复用已注册客户端」，与实际在跑的 DCR 不符
+      trace.push({ step: '注册策略', result: '复用登记的回调端口被占，改走动态注册' });
       const server = await listen(effective);
       return { server, plan: effective };
     }
     if (err instanceof OAuthFailure && err.code === 'redirect_port_in_use' && effective.callback.port !== null) {
-      // 固定端口（预注册 / 复写 / 手动）被占：换成指明占用来源与出口的提示
+      // 固定端口（预注册 / 手动）被占：换成指明占用来源与出口的提示
       throw new OAuthFailure(
         'redirect_port_in_use',
         portInUseMessage(effective.callback.port, pending.size > 0, effective.mode),
@@ -274,6 +278,7 @@ async function attachClient(
   plan: RegistrationPlan,
   server: LoopbackServer,
   trace: OAuthTrace,
+  settings: Pick<McpOAuthClientConfig, 'redirectUri'> | null,
 ): Promise<AuthRequirement> {
   if (plan.mode !== 'dynamic') {
     return {
@@ -286,9 +291,12 @@ async function attachClient(
     };
   }
   if (!req.registrationEndpoint) {
+    // 「登记时回调地址」给用户拿到 Client ID 之后授权将真正使用的地址
+    //（覆盖归一值，缺省默认 48484）——不是本次动态 attempt 的随机监听地址
     throw failWithTrace(
       'registration_failed',
-      '该授权服务器不支持自动注册。请向管理员申请预注册的 Client ID，填到「高级：OAuth 设置」；登记时回调地址用 ' + server.redirectUri,
+      '该授权服务器不支持自动注册。请向管理员申请预注册的 Client ID，填到「高级：OAuth 设置」；登记时回调地址用 ' +
+        effectiveCallbackUri(settings ?? { redirectUri: '' }),
       trace,
     );
   }
@@ -342,32 +350,40 @@ export async function beginAuthorization(input: BeginInput): Promise<BeginResult
     const state = createState();
 
     // 注册策略：MCP 走三级（预注册 → 复用 → 动态），manual 按表单直接定型
-    const plan: RegistrationPlan = built.settings
-      ? await planMcpClientRegistration({
-          mcpName: built.mcpName ?? '',
-          settings: built.settings,
-          issuerIdentity: providerIdentity(requirement),
-          resource: requirement.resource ?? '',
-          trace,
-        })
-      : {
-          mode: 'manual',
-          callback: {
-            host: requirement.redirectHost === 'localhost' ? 'localhost' : '127.0.0.1',
-            port: requirement.redirectPort,
-            path: '/callback',
-          },
-          clientId: requirement.clientId,
-          clientSecret: requirement.clientSecret ?? null,
-          clientAuthMethod: requirement.clientAuthMethod,
-          reusedConnectionId: null,
-        };
+    let plan: RegistrationPlan;
+    if (built.settings) {
+      plan = await planMcpClientRegistration({
+        mcpName: built.mcpName ?? '',
+        settings: built.settings,
+        issuer: requirement.issuer,
+        resource: requirement.resource ?? '',
+        trace,
+      });
+    } else {
+      // 手工授权必须填写 Client ID（手工端点不走自动注册）——空值在发起时即拒绝，
+      // 不起回环、不弹浏览器（旧 ensureClientRegistration 的快速失败语义）
+      if (!requirement.clientId || requirement.clientId.trim() === '') {
+        throw new OAuthFailure('registration_failed', '手工授权必须填写 Client ID（手工端点不走自动注册）');
+      }
+      plan = {
+        mode: 'manual',
+        callback: {
+          host: requirement.redirectHost === 'localhost' ? 'localhost' : '127.0.0.1',
+          port: requirement.redirectPort,
+          path: '/callback',
+        },
+        clientId: requirement.clientId,
+        clientSecret: requirement.clientSecret ?? null,
+        clientAuthMethod: requirement.clientAuthMethod,
+        reusedConnectionId: null,
+      };
+    }
 
     // 需要 DCR 时必须先起服务器拿实际端口——注册要带 redirect_uri
-    const { server, plan: effectivePlan } = await startCallbackServer(plan, state);
+    const { server, plan: effectivePlan } = await startCallbackServer(plan, state, trace);
 
     try {
-      requirement = await attachClient(requirement, effectivePlan, server, trace);
+      requirement = await attachClient(requirement, effectivePlan, server, trace, built.settings ?? null);
 
       const authorizationUrl = buildAuthorizationUrl({
         authorizationEndpoint: requirement.authorizationEndpoint,
