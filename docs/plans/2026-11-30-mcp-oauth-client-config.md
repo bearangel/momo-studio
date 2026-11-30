@@ -40,6 +40,7 @@
 - Modify: `electron/src/main/oauth/types.ts:38-88`（`OAuthConnection` / `OAuthConnectionInsert`）
 - Modify: `electron/src/main/oauth/store.ts:46-50, 65-154, 186-212`（`COLUMNS` / `Row` / `rowToConnection` / `insertConnection` / `PATCHABLE`）
 - Test: `electron/tests/oauth/store.test.ts`
+- Test:（执行期修订）末位哨兵测试文件——迁移数组「末位登记」约定靠既有哨兵锁定：`electron/tests/storage/migration-088-model-providers-max-concurrency.test.ts`、`electron/tests/storage/migration-089-dispatch-chain-settle.test.ts`、`electron/tests/storage/migration-090-momo-remove-acceptance-tools.test.ts`；新建 `electron/tests/storage/migration-091-mcp-oauth-client-config.test.ts`
 
 **Interfaces:**
 - Produces: `OAuthConnection.registeredRedirectUri: string | null`；`OAuthConnectionInsert.registeredRedirectUri?: string | null`；`updateConnection` 的 patch 支持 `registeredRedirectUri: string | null`；
@@ -243,7 +244,10 @@ it('校验：回调地址覆盖只接受回环地址', () => {
 });
 it('校验：元数据地址须 https 或回环 http；scope 不含空 token', () => {
   expect(() => validateMcpOAuthClientConfig({ ...EMPTY_MCP_OAUTH_CLIENT_CONFIG, authServerMetadataUrl: 'http://example.com/meta' })).toThrow(/元数据地址/);
-  expect(() => validateMcpOAuthClientConfig({ ...EMPTY_MCP_OAUTH_CLIENT_CONFIG, scope: 'a   ' })).toThrow(/Scope/);
+  // （执行期修订）scope 先归一（trim + 折叠空白）再校验：`'a   '` 归一为 `'a'`，不抛；
+  // 超长才抛——`'x'.repeat(1025)` 抛 /Scope/
+  expect(validateMcpOAuthClientConfig({ ...EMPTY_MCP_OAUTH_CLIENT_CONFIG, scope: 'a   ' }).scope).toBe('a');
+  expect(() => validateMcpOAuthClientConfig({ ...EMPTY_MCP_OAUTH_CLIENT_CONFIG, scope: 'x'.repeat(1025) })).toThrow(/Scope/);
   expect(validateMcpOAuthClientConfig({ ...EMPTY_MCP_OAUTH_CLIENT_CONFIG, authServerMetadataUrl: 'http://127.0.0.1:9/meta' }).authServerMetadataUrl).toBe('http://127.0.0.1:9/meta');
 });
 it('容错读取：NULL / 坏 JSON / 非对象 → 全空；缺键按空串', () => {
@@ -381,6 +385,7 @@ git commit -m "feat(oauth): OAuth 设置读写的两个 IPC 通道"
   `LoopbackServerOptions.callbackPath?: string`（缺省 `/callback`；不合法在监听前抛 `OAuthFailure('invalid_oauth_config', '回调路径必须以 / 开头且不含查询串或片段')`）；
   `LoopbackServer.port: number`（实际监听端口）；
   回调带 `error=` 时拒绝的 `OAuthFailure` 第 4 参 `detail` = 错误码原文（如 `'invalid_scope'`）。
+  （执行期修订）带 `error=` 的拒绝有两处——浏览器回环回调（`waitForCallback` 以该失败拒绝）与 `parseManualCallback`（手动粘贴的回调 URL 带 `error=`），两处的第 4 参都带错误码原文。
 
 - [ ] **Step 1: 写失败的测试**
 
@@ -441,9 +446,9 @@ git commit -m "feat(oauth): 回环服务器支持自定义回调路径并返回�
 
 **Interfaces:**
 - Produces:
-  - `parseChallengeScope(wwwAuthenticate: string): string | null`（正则与 `parseResourceMetadataUrl` 同式）
+  - `parseChallengeScope(wwwAuthenticate: string): string | null`（正则与 `parseResourceMetadataUrl` 同式；执行期修订：带引号的取值整段取（`[^"]+`）——scope 按 RFC 6750 §3 是空格分隔列表，照抄 resource_metadata 的 `[^"\s,]+` 会在第一个空格截断、丢掉其余 scope 词）
   - `interface ResourceMetadataDocument { resource?: unknown; authorization_servers?: unknown; scopes_supported?: unknown }`
-  - `fetchResourceMetadata(candidates: string[], fetchImpl: FetchLike, onAttempt?: (url: string, result: string) => void): Promise<{ url: string; doc: ResourceMetadataDocument } | null>`（逐个：`assertEndpointAllowed` → GET → `authorization_servers` 是数组才算命中；每个候选都回调 `onAttempt(url, 'HTTP 404' | '网络错误' | '缺少 authorization_servers' | 'HTTP 200')`）
+  - `fetchResourceMetadata(candidates: string[], fetchImpl: FetchLike, onAttempt?: (url: string, result: string) => void, accept?: (doc: ResourceMetadataDocument) => Promise<boolean>): Promise<{ url: string; doc: ResourceMetadataDocument } | null>`（逐个：`assertEndpointAllowed` → GET → `authorization_servers` 是数组才算命中；每个候选都回调 `onAttempt(url, 'HTTP 404' | '网络错误' | '缺少 authorization_servers' | 'HTTP 200')`；执行期修订：第 4 个可选参数 `accept` 对命中文档终审——返回 false 视为「这份文档里没有可用的授权服务器」，回调 `onAttempt(url, '授权服务器均不可用')` 并回退下一候选；`discoverForResource` 用它做逐 issuer 试发现）
   - `fetchAuthorizationServerMetadata(url: string, fetchImpl?: FetchLike): Promise<AuthServerMetadata>`（直连一个元数据地址；缺必需字段抛 `discovery_failed('授权服务器元数据缺少必需字段')`，取不到抛 `discovery_failed('无法读取授权服务器元数据')`；端点逐个过准入）
 - `discoverForResource` 的行为不变，改为调用 `fetchResourceMetadata`。
 
@@ -523,7 +528,7 @@ export interface McpAuthorizationInfo {
 }
 export function canonicalResourceUri(url: string): string;                       // 清 fragment、路径去尾斜杠；解析失败原样返回
 export function resourceMetadataCandidates(resourceUrl: string, hintUrl: string | null): string[];
-export async function probeMcpChallenge(target: McpAuthorizationTarget, fetchImpl: FetchLike): Promise<{ status: number; wwwAuthenticate: string | null } | null>;
+export async function probeMcpChallenge(target: McpAuthorizationTarget, fetchImpl: FetchLike, onAttempt?: (result: string) => void): Promise<{ status: number; wwwAuthenticate: string | null } | null>;   // （执行期修订）第 3 个可选参数 onAttempt 回报每次尝试的结果（「HTTP <状态>」/「HTTP <状态>（无 WWW-Authenticate）」/「超时」/「网络错误」），调用方记进轨迹
 export async function resolveMcpAuthorization(
   target: McpAuthorizationTarget,
   settings: Pick<McpOAuthClientConfig, 'scope' | 'authServerMetadataUrl'>,
@@ -713,8 +718,9 @@ export function defaultMcpCallbackAddress(): McpCallbackAddress;                
 export function toDynamicPlan(plan: RegistrationPlan): RegistrationPlan;         // 端口置 null、客户端清空、mode 'dynamic'
 export function portInUseMessage(port: number, anotherAuthorizationPending: boolean, mode: ClientRegistrationMode): string;
 export function providerIdentity(req: Pick<AuthRequirement, 'issuer' | 'authorizationEndpoint'>): string;   // issuer ?? origin(authorizationEndpoint)，与 computeProviderKey 同口径
+export function effectiveCallbackUri(settings: Pick<McpOAuthClientConfig, 'redirectUri'>): string;           // （执行期修订）预注册将生效的回调地址：覆盖值可解析用归一值，否则默认地址——指引文案用
 export async function planMcpClientRegistration(input: {
-  mcpName: string; settings: McpOAuthClientConfig; issuerIdentity: string; resource: string; trace: OAuthTrace;
+  mcpName: string; settings: McpOAuthClientConfig; issuer: string | null; resource: string; trace: OAuthTrace;   // （执行期修订）issuerIdentity: string → issuer: string | null——元数据缺 issuer 时为 null → 跳过复用并记轨迹，落动态注册
 }): Promise<RegistrationPlan>;
 ```
 
@@ -733,17 +739,17 @@ it('默认回调地址与端口占用文案', () => {
 });
 it('预注册：clientId 非空即用；有 secret 走 client_secret_post；覆盖地址被拆成 host/port/path', async () => {
   vault.set('oauth.mcp.dape.client_secret', 'sec');
-  const plan = await planMcpClientRegistration({ mcpName: 'dape', settings: { clientId: 'momo-studio', scope: '', redirectUri: 'http://localhost:8484/oauth/callback', authServerMetadataUrl: '' }, issuerIdentity: 'https://as', resource: 'https://rs/mcp', trace: [] });
+  const plan = await planMcpClientRegistration({ mcpName: 'dape', settings: { clientId: 'momo-studio', scope: '', redirectUri: 'http://localhost:8484/oauth/callback', authServerMetadataUrl: '' }, issuer: 'https://as', resource: 'https://rs/mcp', trace: [] });
   expect(plan).toMatchObject({ mode: 'preregistered', clientId: 'momo-studio', clientSecret: 'sec', clientAuthMethod: 'client_secret_post', callback: { host: 'localhost', port: 8484, path: '/oauth/callback' } });
 });
 it('复用：取旧连接的客户端与已登记回调地址，secret 从旧连接的键取；端口被占不在这一层处理', async () => {
   const old = insertConnection({ providerKey: 'k', displayName: 'd', authorizationEndpoint: 'https://as/a', tokenEndpoint: 'https://as/t', issuer: 'https://as', resource: 'https://rs/mcp', clientId: 'dcr-9', clientAuthMethod: 'client_secret_basic', status: 'needs_reauth', source: 'mcp', registeredRedirectUri: 'http://127.0.0.1:40009/callback' });
   vault.set(`oauth.${old.id}.client_secret`, 'dcr-secret');
-  const plan = await planMcpClientRegistration({ mcpName: 'dape', settings: EMPTY_MCP_OAUTH_CLIENT_CONFIG, issuerIdentity: 'https://as', resource: 'https://rs/mcp', trace: [] });
+  const plan = await planMcpClientRegistration({ mcpName: 'dape', settings: EMPTY_MCP_OAUTH_CLIENT_CONFIG, issuer: 'https://as', resource: 'https://rs/mcp', trace: [] });
   expect(plan).toMatchObject({ mode: 'reused', clientId: 'dcr-9', clientSecret: 'dcr-secret', clientAuthMethod: 'client_secret_basic', reusedConnectionId: old.id, callback: { port: 40009 } });
 });
 it('无可复用、或已登记地址解析不出 → 动态注册（系统分配端口）', async () => {
-  expect((await planMcpClientRegistration({ mcpName: 'x', settings: EMPTY_MCP_OAUTH_CLIENT_CONFIG, issuerIdentity: 'https://as', resource: 'https://rs/none', trace: [] })).mode).toBe('dynamic');
+  expect((await planMcpClientRegistration({ mcpName: 'x', settings: EMPTY_MCP_OAUTH_CLIENT_CONFIG, issuer: 'https://as', resource: 'https://rs/none', trace: [] })).mode).toBe('dynamic');
 });
 ```
 
@@ -865,7 +871,7 @@ git commit -m "feat(oauth): 注册策略三级——预注册、复用已注册�
   - `setOAuthServiceTestHooks(hooks: { loopbackTimeoutMs?: number }): void`（测试缝，先例 `setOAuthLifecycleTestHooks`；`__resetOAuthServiceForTest` 复位）
 - Consumes: Task 1 的 `updateConnection` patch（作废被复用的连接：`updateConnection(id, { registeredRedirectUri: null })`）；Task 2 的 `setMcpDefinitionDeleteHook`；Task 3 的 `clearMcpOAuthClientSecret`；Task 5 的 `detail`；Task 9 的 `reusedConnectionId`。
 
-- [ ] **Step 1: 写失败的测试**（`service.test.ts` 追加；夹具的 `/token` 路由改为可配——`tokenStatus` 缺省 200、`tokenError` 缺省 null，非 null 时按 `tokenStatus` 返回 `{ error, error_description }`；`afterEach` 复位并调 `setOAuthServiceTestHooks({})`）
+- [ ] **Step 1: 写失败的测试**（`service.test.ts` 追加；夹具的 `/token` 路由改为可配——`tokenStatus` 缺省 200、`tokenError` 缺省 null，非 null 时按 `tokenStatus` 返回 `{ error, error_description }`；`afterEach` 复位并调 `setOAuthServiceTestHooks({})`。执行期修订：片段里读 `seen[0].message` 在仓库 TS 配置（noUncheckedIndexedAccess）下不过 typecheck，实现时写成 `seen[0]!.message`——前面 `vi.waitFor` 已保证条目存在，断言条件不变）
 
 ```ts
 it('回跳 error=invalid_scope：失败监听收到可执行的提示', async () => {
@@ -876,7 +882,7 @@ it('回跳 error=invalid_scope：失败监听收到可执行的提示', async ()
   await fetch(`${begin.redirectUri}?error=invalid_scope&state=${state}`);
   await vi.waitFor(() => expect(seen).toHaveLength(1));
   expect(seen[0]).toMatchObject({ code: 'authorization_cancelled', detail: 'invalid_scope' });
-  expect(seen[0].message).toContain('Scope');
+  expect(seen[0]!.message).toContain('Scope');
 });
 it('等待超时：authorization_timeout', async () => {
   setOAuthServiceTestHooks({ loopbackTimeoutMs: 30 });
@@ -885,7 +891,7 @@ it('等待超时：authorization_timeout', async () => {
   const begin = await beginAuthorization({ mcpName: 'mcp' });
   await vi.waitFor(() => expect(seen).toHaveLength(1));
   expect(seen[0]).toMatchObject({ code: 'authorization_timeout' });
-  expect(seen[0].message).toContain('请重新点授权');
+  expect(seen[0]!.message).toContain('请重新点授权');
 });
 it('换令牌被拒：token_exchange_failed，带服务端的错误描述', async () => {
   tokenStatus = 400; tokenError = { error: 'invalid_client', error_description: 'client unknown' };
@@ -917,7 +923,7 @@ it('复用的客户端失效：作废旧行的已登记地址，下次改走动�
   const state = new URL(begin.authorizationUrl!).searchParams.get('state');
   await fetch(`${begin.redirectUri}?error=invalid_client&state=${state}`);
   await vi.waitFor(() => expect(seen).toHaveLength(1));
-  expect(seen[0].message).toContain('已改为重新注册');
+  expect(seen[0]!.message).toContain('已改为重新注册');
   expect(getConnection(old.id)?.registeredRedirectUri).toBeNull();
 });
 it('删除 MCP 定义时清掉它的 client_secret', async () => {
