@@ -284,7 +284,7 @@ token 账（对比 dev-team）：
 
 - **启动自动预置**：应用启动序列（DB / 迁移就绪后，`syncBuiltinPresetVersions` 旁）跑幂等预置步骤：对每个工作空间——
   1. 一次性 flag（kv_store，键 `shanhaiPreset:<wsId>`）已置 → 跳过
-  2. 模型绑定来源回退链：工作空间默认 agent 的绑定 → 全局默认聊天模型（`resolveModelBinding` 链）→ 都没有则本次跳过、**不置 flag**（下次启动重试）
+  2. 模型绑定来源回退链：工作空间默认 agent 的绑定 → 全局默认聊天模型（`getGlobalSettings().defaultChatModel`，含「provider 须存在」守卫）→ 都没有则本次跳过、**不置 flag**（下次启动重试）
   3. 调 `assemblePresetTeam(ws, SHANHAI_ROSTER, bindings)`；团队已存在（同名命中）或创建成功 → **flag 置位**；DB 错误 → 不置位重试
 - **一次性语义**：flag 置位后永不再跑——用户删团队 / 改名是他对工作空间的处置，系统不复活、不纠缠
 - **成员按平台标准在线语义加入（修订 2026-12-01 裁定）**：`addMember` 的 `last_running` 默认（在线）不特殊覆盖——预置成员与用户自建团队成员同待遇：启动预热、常驻上限 4、空闲 10 分钟回收全部走平台既有机制；直接 @-mention 与派发自动拉起两条使用路径都不设额外门槛。（弃用早前「不预启动 runtime」的设想——实现期发现平台本就对在线成员做启动预热，且离线语义会把预置成员挡在 @ 提及菜单外、界面显示离线，与「开箱即用」的预置目标相悖）
