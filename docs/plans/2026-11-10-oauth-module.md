@@ -10,6 +10,8 @@
 
 **Spec:** `docs/specs/2026-11-10-oauth-module-design.md`
 
+> **[加注 2026-12-01]** `discoverForResource` 已删除（`4adcda45`——生产无调用方，候选循环抽成 `fetchResourceMetadata` 后由 `resolveMcpAuthorization` 取代），下文涉及它的段落仅作历史参考；MCP 分支的注册与发现现行实现见 `docs/specs/2026-11-30-mcp-oauth-static-client-discovery-design.md`。
+
 ## Global Constraints
 
 - Node 24 LTS（`nvm use 24`）；容器内 pnpm 未全局安装，一律 `npx pnpm@9.0.0 …`。
