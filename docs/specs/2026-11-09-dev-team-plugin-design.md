@@ -1,7 +1,7 @@
 # dev-team 研发团队插件设计
 
 - 日期：2026-11-09
-- 状态：待评审
+- 状态：superseded（被 2026-11-30 山海小队设计取代）
 - 落地仓库：`momo-plugin`（sibling 仓）`plugins/dev-team/`
 - 设计依据：momo-studio 插件系统（`docs/specs/2026-10-15-plugin-system-design.md` 及后续 scoped-activation / workspace-dimension spec）、momo-plugin 仓设计（`docs/specs/2026-11-03-momo-plugin-repo-design.md`）、email / office-pro 两个既有插件的既成模式
 - 参考对象：[code-yeongyu/oh-my-openagent](https://github.com/code-yeongyu/oh-my-openagent)（OmO，前名 oh-my-opencode）
