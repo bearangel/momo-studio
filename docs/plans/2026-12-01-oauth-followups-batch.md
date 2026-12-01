@@ -37,6 +37,8 @@
 - Modify: `electron/src/main/storage/messages/event-buffer.ts:63-120`（`flush()`）
 - Modify: `electron/tests/storage/event-buffer-failure.test.ts`（追加 4 条）
 - Modify: `electron/tests/agent/mcp-discovery-notice.test.ts:112-125`（钩子）+ 追加 2 条用例
+- Modify: `electron/src/main/agent/stream-relay.ts`（终审修复波追加——「flush 之后读事件表 / 标 done」的调用点按返回值判定）
+- Modify: `electron/tests/agent/stream-relay.test.ts`（终审修复波追加——flush 失败不标 done 的回归锁）
 
 **Interfaces:**
 - Produces: `MessageEventBuffer.flush()` 保证不向外抛（算 seq 失败 → 记 error、保留 pending、不触发 `onFlush`；`onFlush` 抛错 → 记 error、事件已落盘）；返回 `boolean`——false 表示有 pending 保留待重试，同步路径上「先刷盘再读库 / 标 done」的调用方按返回值判定（终审修订，消除与 Review Focus 1 的矛盾）。`pendingCount()` 可用于断言。

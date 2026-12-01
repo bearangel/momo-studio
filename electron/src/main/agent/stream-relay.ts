@@ -648,8 +648,9 @@ export function routeChunkToBuffer(chunk: StreamChunk): void {
           },
         });
         // 快照与 final 判定（终审 I-1）：flush 失败跳过快照（惰性回填自愈），
-        // 但 notifyFinalListener 必须照发——下游（回执投递链）等这个完成信号，
-        // final 事件留在 pending 自会重试，不能让投递链悬挂。
+        // 但 notifyFinalListener 必须照发——监听器是 LLM 会话命名（onLeaderFinal，
+        // router-bootstrap 经 setFinalListener 唯一注册，只读 messages 行、自身
+        // 兜错不抛），不依赖 final 事件落盘；照发是安全侧，跳过只会无故漏命名。
         if (buf.flush()) snapshotAtFinalize(messageId);
         // T9：final 事件落库点 → 命名服务等下游监听（非 owner 流即 agent 回复完成）
         notifyFinalListener(messageId);

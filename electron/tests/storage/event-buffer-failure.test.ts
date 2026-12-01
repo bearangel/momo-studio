@@ -31,13 +31,14 @@ describe('MessageEventBuffer 落库失败保留 pending（minor-2）', () => {
     vi.clearAllMocks();
   });
 
-  it('insertEventBatch 抛错 → pending 保留 + logger.error + onFlush 不触发', () => {
+  it('insertEventBatch 抛错 → pending 保留 + 返回 false + logger.error + onFlush 不触发', () => {
     bufState.failInsert = true;
     const onFlush = vi.fn();
     const buf = new MessageEventBuffer({ flushMs: 1000, onFlush });
 
     buf.append({ messageId: 'm1', eventType: 'text_delta', payload: { delta: 'a' } });
-    buf.flush();
+    // 修复波复审：insert 失败分支的返回值也要锁（false = 有 pending 保留待重试）
+    expect(buf.flush()).toBe(false);
 
     expect(buf.pendingCount()).toBe(1); // 关键断言：失败不清空
     expect(logger.error).toHaveBeenCalledWith(
@@ -54,7 +55,8 @@ describe('MessageEventBuffer 落库失败保留 pending（minor-2）', () => {
 
     buf.append({ messageId: 'm1', eventType: 'text_delta', payload: { delta: 'a' } });
     bufState.failInsert = true;
-    buf.flush();
+    // 修复波复审：失败那次返回 false（insert 失败分支的返回值锁）
+    expect(buf.flush()).toBe(false);
     expect(buf.pendingCount()).toBe(1);
 
     // 故障恢复后再次 flush——保留的 pending 应完整落库
