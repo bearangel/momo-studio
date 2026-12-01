@@ -5,7 +5,20 @@
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { vi, describe, it, expect, beforeEach } from 'vitest';
 import type { WizardCtx } from '../../routes/OnboardingWizard';
-import type { ProviderModel } from '../../ipc/types';
+import type { ModelKind, ProviderModel } from '../../ipc/types';
+
+/** probeModels 契约条目（spec 2026-12-01 §6.1）：远端 id + 用途标注 */
+type ProbedRow = { id: string; kind: ModelKind | null };
+
+/** probeModels 返回形态（与主进程 probeModels 一致） */
+function probe(models: ProbedRow[], truncated = false): { models: ProbedRow[]; truncated: boolean } {
+  return { models, truncated };
+}
+
+/** 全标 chat 的便捷构造（未涉及 kind 语义的既有用例用） */
+function chatProbe(ids: string[], truncated = false): { models: ProbedRow[]; truncated: boolean } {
+  return probe(ids.map((id) => ({ id, kind: 'chat' })), truncated);
+}
 
 const mockCreate = vi.fn();
 const mockUpdateGlobal = vi.fn();
@@ -290,7 +303,7 @@ describe('custom 形态模型拉取（spec 2026-11-13 T1）', () => {
   });
 
   it('拉取成功 → Input 变 Select（含「手动输入…」）；选手动输入回退 Input', async () => {
-    mockProbeModels.mockResolvedValue({ models: ['glm-5.3', 'glm-5.3-air'], truncated: false });
+    mockProbeModels.mockResolvedValue(chatProbe(['glm-5.3', 'glm-5.3-air']));
     render(<ProviderStep ctx={mkCtx()} />);
     await enterCustomFilled();
     fireEvent.click(screen.getByRole('button', { name: /获取模型列表/ }));
@@ -315,13 +328,13 @@ describe('custom 形态模型拉取（spec 2026-11-13 T1）', () => {
     ).toBeInTheDocument();
     expect(await screen.findByText(/获取失败：API Key 无效或无权限/)).toBeInTheDocument();
     // 第二轮：成功但 truncated
-    mockProbeModels.mockResolvedValue({ models: ['m-1', 'm-2'], truncated: true });
+    mockProbeModels.mockResolvedValue(chatProbe(['m-1', 'm-2'], true));
     fireEvent.click(screen.getByRole('button', { name: /获取模型列表/ }));
     expect(await screen.findByText(/仅显示前 200 个/)).toBeInTheDocument();
   });
 
   it('拉取成功时保留已在列表中的原手输值', async () => {
-    mockProbeModels.mockResolvedValue({ models: ['glm-5.3', 'my-model'], truncated: false });
+    mockProbeModels.mockResolvedValue(chatProbe(['glm-5.3', 'my-model']));
     render(<ProviderStep ctx={mkCtx()} />);
     await enterCustomFilled();
     fireEvent.change(screen.getByPlaceholderText('手输模型名，验证连通后即可继续'), {
@@ -337,7 +350,7 @@ describe('custom 形态模型拉取（spec 2026-11-13 T1）', () => {
 
 describe('preset/existing 模型列表动态获取（spec 2026-11-13 T1）', () => {
   it('preset 拉取成功 → 远端在前 + 预置去重合并', async () => {
-    mockProbeModels.mockResolvedValue({ models: ['glm-5.3-air'], truncated: false });
+    mockProbeModels.mockResolvedValue(chatProbe(['glm-5.3-air']));
     render(<ProviderStep ctx={mkCtx()} />);
     fireEvent.click(await screen.findByText('智谱 GLM'));
     fireEvent.change(screen.getByLabelText('API Key'), { target: { value: 'sk-1' } });
@@ -355,7 +368,7 @@ describe('preset/existing 模型列表动态获取（spec 2026-11-13 T1）', () 
   });
 
   it('preset 拉取成功后改 apiKey → 陈旧远端列表即清，本地预置仍可选', async () => {
-    mockProbeModels.mockResolvedValue({ models: ['glm-5.3-air'], truncated: false });
+    mockProbeModels.mockResolvedValue(chatProbe(['glm-5.3-air']));
     render(<ProviderStep ctx={mkCtx()} />);
     fireEvent.click(await screen.findByText('智谱 GLM'));
     fireEvent.change(screen.getByLabelText('API Key'), { target: { value: 'sk-1' } });
@@ -379,14 +392,15 @@ describe('preset/existing 模型列表动态获取（spec 2026-11-13 T1）', () 
     expect(screen.getByRole('option', { name: /glm-5\.3/ })).toBeInTheDocument();
   });
 
-  it('existing 点刷新 → fetchModels 拉取 ids → addModel 幂等入库 → 下拉见新模型（mock 保真：模拟表）', async () => {
+  it('existing 点刷新 → fetchModels 拉取 ids → addModel 幂等入库；hint 落值且 embedding 不进候选', async () => {
     // Oracle 终审修正：主进程 fetchRemoteModels 纯拉取零落库——生产者模式是
     // 「调用方逐个 addModel 入库」（ProviderModelList/Picker 同款）。mock 用可变
-    // 表建模：listModels 读表、addModel 写表、fetchModels 只返回远端 ids。
+    // 表建模：listModels 读表、addModel 写表、fetchModels 只返回远端标注。
     const table = new Map(MODELS_P1.map((m) => [m.modelId, { ...m }]));
     mockList.mockResolvedValue([EXISTING]);
     mockListModels.mockImplementation(async () => [...table.values()]);
-    // addModel 第三参 hint（远端能力标注）：与主进程一致——新行按 hint 落 kind / vision
+    // addModel 第三参 hint（远端能力标注）：与主进程 resolve 一致——有 hint.kind 时
+    // 生效值 kind 同步为 hint.kind（覆盖值压过预设 / 名字正则），而非停在旧值
     mockAddModel.mockImplementation(
       async (
         _id: string,
@@ -397,6 +411,7 @@ describe('preset/existing 模型列表动态获取（spec 2026-11-13 T1）', () 
         table.set(modelId, {
           ...base,
           modelId,
+          kind: hint?.kind ?? base.kind,
           kindOverride: hint?.kind ?? null,
           effectiveVision: hint?.vision ?? false,
         });
@@ -412,14 +427,145 @@ describe('preset/existing 模型列表动态获取（spec 2026-11-13 T1）', () 
     await screen.findByRole('option', { name: /glm-5\.3/ });
     expect(screen.queryByRole('option', { name: 'glm-new' })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /刷新模型/ }));
-    expect(await screen.findByRole('option', { name: 'glm-new' })).toBeInTheDocument();
-    expect(mockFetchModels).toHaveBeenCalledWith('p1');
+    await waitFor(() => expect(mockFetchModels).toHaveBeenCalledWith('p1'));
+    // 入库成功（落表），但 embedding 行不得成为候选、也不得被 auto-pick 选中
+    await waitFor(() => expect(table.get('glm-new')?.kind).toBe('embedding'));
+    expect(screen.queryByRole('option', { name: 'glm-new' })).not.toBeInTheDocument();
+    expect(screen.getByDisplayValue('glm-5.3')).toBeInTheDocument();
     // hint 必须随 addModel 透传（远端能力标注落库的通道）
     expect(mockAddModel).toHaveBeenCalledWith('p1', 'glm-new', {
       id: 'glm-new',
       kind: 'embedding',
       vision: null,
     });
+  });
+});
+
+// ── auto-pick 防线（spec 2026-12-01 §7.2 硬裁定）：三处自动选中都必须跳过非 chat，
+//    漏一处 onboarding 就会把 embedding 绑成 defaultChatModel（持久影响）───────────
+describe('auto-pick 只绑 chat 模型（kind 能力位 spec §7.2）', () => {
+  /** 构造全量字段模型行（MODELS_P1 为 chat 基准，这里按需改 modelId / kind / enabled） */
+  function row(modelId: string, kind: ModelKind, enabled = true): ProviderModel {
+    return { ...MODELS_P1[0]!, modelId, kind, enabled };
+  }
+
+  it('① custom 拉取：auto-pick 跳过排在前面的 embedding，绑定首个 chat', async () => {
+    mockProbeModels.mockResolvedValue(
+      probe([
+        { id: 'embedding-3', kind: 'embedding' },
+        { id: 'glm-5.3', kind: 'chat' },
+      ]),
+    );
+    render(<ProviderStep ctx={mkCtx()} />);
+    fireEvent.click(await screen.findByText('+ 自定义供应商'));
+    fireEvent.change(screen.getByPlaceholderText('https://llm-gateway.example.com/v1'), {
+      target: { value: 'http://127.0.0.1:9911/v1' },
+    });
+    fireEvent.change(screen.getByLabelText('API Key'), { target: { value: 'sk-demo' } });
+    fireEvent.click(screen.getByRole('button', { name: /获取模型列表/ }));
+    expect((await screen.findByDisplayValue('glm-5.3')).tagName).toBe('SELECT');
+    // embedding 不进候选（选项纯净）
+    expect(screen.queryByRole('option', { name: 'embedding-3' })).not.toBeInTheDocument();
+  });
+
+  it('① custom 拉取：kind 为 null（远端无标注）仍按 chat 处理，可被 auto-pick 选中', async () => {
+    mockProbeModels.mockResolvedValue(
+      probe([
+        { id: 'unlabeled-1', kind: null },
+        { id: 'glm-5.3', kind: 'chat' },
+      ]),
+    );
+    render(<ProviderStep ctx={mkCtx()} />);
+    fireEvent.click(await screen.findByText('+ 自定义供应商'));
+    fireEvent.change(screen.getByPlaceholderText('https://llm-gateway.example.com/v1'), {
+      target: { value: 'http://127.0.0.1:9911/v1' },
+    });
+    fireEvent.change(screen.getByLabelText('API Key'), { target: { value: 'sk-demo' } });
+    fireEvent.click(screen.getByRole('button', { name: /获取模型列表/ }));
+    expect((await screen.findByDisplayValue('unlabeled-1')).tagName).toBe('SELECT');
+  });
+
+  it('② preset 获取最新：merged 跳过 embedding，auto-pick 落 chat 并用于验证提交', async () => {
+    // 预置只有 embedding（choosePreset 后选中值为空）→ 合并列表的首项由远端决定：
+    // 远端里排在前面的 embedding 必须被跳过，auto-pick 落到 chat
+    mockListPresets.mockResolvedValue([
+      {
+        ...PRESETS[0]!,
+        models: [
+          { id: 'embedding-3', contextWindow: 3072, outputTokens: 3072, reasoning: { kind: 'none' as const }, kind: 'embedding' as const },
+        ],
+      },
+    ]);
+    mockProbeModels.mockResolvedValue(
+      probe([
+        { id: 'text-embedding-3-small', kind: 'embedding' },
+        { id: 'glm-6-air', kind: 'chat' },
+      ]),
+    );
+    mockTestConnection.mockResolvedValue({ ok: true });
+    render(<ProviderStep ctx={mkCtx()} />);
+    fireEvent.click(await screen.findByText('智谱 GLM'));
+    fireEvent.change(screen.getByLabelText('API Key'), { target: { value: 'sk-1' } });
+    fireEvent.click(screen.getByRole('button', { name: /获取最新模型/ }));
+    expect(await screen.findByDisplayValue('glm-6-air')).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'text-embedding-3-small' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'embedding-3' })).not.toBeInTheDocument();
+    // auto-pick 的结果必须一路落到验证/创建（绑定值 kind 是 chat）
+    fireEvent.click(screen.getByRole('button', { name: /验证并继续/ }));
+    await waitFor(() =>
+      expect(mockTestConnection).toHaveBeenCalledWith(expect.objectContaining({ model: 'glm-6-air' })),
+    );
+  });
+
+  it('② preset 选择：预置首项是 embedding 时绑定首个 chat 预置项', async () => {
+    mockListPresets.mockResolvedValue([
+      {
+        ...PRESETS[0]!,
+        models: [
+          { id: 'embedding-3', contextWindow: 3072, outputTokens: 3072, reasoning: { kind: 'none' as const }, kind: 'embedding' as const },
+          { id: 'glm-5.3', contextWindow: 128000, outputTokens: 8192, reasoning: { kind: 'none' as const } },
+        ],
+      },
+    ]);
+    render(<ProviderStep ctx={mkCtx()} />);
+    fireEvent.click(await screen.findByText('智谱 GLM'));
+    expect(screen.getByDisplayValue('glm-5.3')).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'embedding-3' })).not.toBeInTheDocument();
+  });
+
+  it('③ 已有供应商：enabled 首项是 embedding → auto-pick 跳过，提交写 chat 到 defaultChatModel', async () => {
+    const models = [row('embedding-3', 'embedding'), row('glm-5.3', 'chat')];
+    mockList.mockResolvedValue([EXISTING]);
+    mockListModels.mockResolvedValue(models);
+    const ctx = mkCtx();
+    render(<ProviderStep ctx={ctx} />);
+    fireEvent.click(await screen.findByText('使用已有供应商'));
+    fireEvent.click(await screen.findByText('智谱 GLM'));
+    expect(await screen.findByDisplayValue('glm-5.3')).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'embedding-3' })).not.toBeInTheDocument();
+    // 选中的模型行 kind 必须是 chat（不只是「有值」）
+    const chosen = models.find((m) => m.modelId === 'glm-5.3')!;
+    expect(chosen.kind).toBe('chat');
+    fireEvent.click(screen.getByRole('button', { name: '继续' }));
+    await waitFor(() =>
+      expect(mockUpdateGlobal).toHaveBeenCalledWith({
+        defaultChatModel: { providerId: 'p1', modelId: 'glm-5.3' },
+      }),
+    );
+    expect(ctx.setProvider).toHaveBeenCalledWith('p1', 'glm-5.3');
+  });
+
+  it('③ 已有供应商：全部启用模型都是 embedding → 无候选可绑，embedding 不进下拉且不能继续', async () => {
+    mockList.mockResolvedValue([EXISTING]);
+    mockListModels.mockResolvedValue([row('embedding-3', 'embedding')]);
+    const ctx = mkCtx();
+    render(<ProviderStep ctx={ctx} />);
+    fireEvent.click(await screen.findByText('使用已有供应商'));
+    fireEvent.click(await screen.findByText('智谱 GLM'));
+    await screen.findByText(/该供应商暂无模型/);
+    expect(screen.queryByRole('option', { name: 'embedding-3' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '继续' })).toBeDisabled();
+    expect(ctx.setProvider).not.toHaveBeenCalled();
   });
 });
 
@@ -484,7 +630,7 @@ describe('T5 细节（spec 2026-11-13 §7.3）', () => {
 
 describe('T-fix#2 preset truncated 提示（Oracle Minor #2）', () => {
   it('preset 拉取 truncated → preset 段显示仅显示前 200 个提示', async () => {
-    mockProbeModels.mockResolvedValue({ models: ['m-1'], truncated: true });
+    mockProbeModels.mockResolvedValue(chatProbe(['m-1'], true));
     render(<ProviderStep ctx={mkCtx()} />);
     fireEvent.click(await screen.findByText('智谱 GLM'));
     fireEvent.change(screen.getByLabelText('API Key'), { target: { value: 'sk-1' } });
@@ -515,7 +661,7 @@ describe('异步护栏（请求令牌守卫）', () => {
   }
 
   it('custom 拉取在途时改 baseUrl → 慢回包丢弃：仍手输 Input、无陈旧列表、无报错', async () => {
-    const slow = deferred<{ models: string[]; truncated: boolean }>();
+    const slow = deferred<{ models: ProbedRow[]; truncated: boolean }>();
     mockProbeModels.mockReturnValueOnce(slow.promise);
     render(<ProviderStep ctx={mkCtx()} />);
     await enterCustomFilled();
@@ -526,7 +672,7 @@ describe('异步护栏（请求令牌守卫）', () => {
     });
     expect(screen.getByPlaceholderText('手输模型名，验证连通后即可继续')).toBeInTheDocument();
     await act(async () => {
-      slow.resolve({ models: ['stale-model'], truncated: false });
+      slow.resolve(chatProbe(['stale-model']));
     });
     // 慢回包落地被令牌守卫整包丢弃
     expect(screen.queryByDisplayValue('stale-model')).not.toBeInTheDocument();
@@ -536,7 +682,7 @@ describe('异步护栏（请求令牌守卫）', () => {
   });
 
   it('custom 已拉取后改 API Key → 模型下拉重置回手输 Input（陈旧列表不残留）', async () => {
-    mockProbeModels.mockResolvedValue({ models: ['m-1', 'm-2'], truncated: false });
+    mockProbeModels.mockResolvedValue(chatProbe(['m-1', 'm-2']));
     render(<ProviderStep ctx={mkCtx()} />);
     await enterCustomFilled();
     fireEvent.click(screen.getByRole('button', { name: /获取模型列表/ }));
@@ -547,7 +693,7 @@ describe('异步护栏（请求令牌守卫）', () => {
   });
 
   it('custom 已拉取后切换平台 → 同样重置（连接参数三个维度全覆盖）', async () => {
-    mockProbeModels.mockResolvedValue({ models: ['m-1'], truncated: false });
+    mockProbeModels.mockResolvedValue(chatProbe(['m-1']));
     render(<ProviderStep ctx={mkCtx()} />);
     await enterCustomFilled();
     fireEvent.click(screen.getByRole('button', { name: /获取模型列表/ }));
@@ -557,14 +703,14 @@ describe('异步护栏（请求令牌守卫）', () => {
   });
 
   it('custom 拉取在途 → 获取按钮 disabled（防重复发起）；回包后恢复', async () => {
-    const slow = deferred<{ models: string[]; truncated: boolean }>();
+    const slow = deferred<{ models: ProbedRow[]; truncated: boolean }>();
     mockProbeModels.mockReturnValueOnce(slow.promise);
     render(<ProviderStep ctx={mkCtx()} />);
     await enterCustomFilled();
     fireEvent.click(screen.getByRole('button', { name: /获取模型列表/ }));
     expect(screen.getByRole('button', { name: /获取模型列表/ })).toBeDisabled();
     await act(async () => {
-      slow.resolve({ models: ['m-1'], truncated: false });
+      slow.resolve(chatProbe(['m-1']));
     });
     // fetched 态换为下拉——手输分支（含获取按钮）退场，回包已消化
     await waitFor(() => expect(screen.getByDisplayValue('m-1').tagName).toBe('SELECT'));
@@ -585,7 +731,7 @@ describe('异步护栏（请求令牌守卫）', () => {
       },
     ];
     mockListPresets.mockResolvedValue(PRESETS2);
-    const slow = deferred<{ models: string[]; truncated: boolean }>();
+    const slow = deferred<{ models: ProbedRow[]; truncated: boolean }>();
     mockProbeModels.mockReturnValueOnce(slow.promise);
     render(<ProviderStep ctx={mkCtx()} />);
     fireEvent.click(await screen.findByText('智谱 GLM'));
@@ -596,7 +742,7 @@ describe('异步护栏（请求令牌守卫）', () => {
     fireEvent.click(screen.getByRole('button', { name: '重新选择' }));
     fireEvent.click(await screen.findByText('另一家'));
     await act(async () => {
-      slow.resolve({ models: ['stale-remote'], truncated: false });
+      slow.resolve(chatProbe(['stale-remote']));
     });
     // 新预设的下拉只见其预置项（慢回包的远端列表被丢弃），选中值保持预置首项
     expect(screen.queryByRole('option', { name: 'stale-remote' })).not.toBeInTheDocument();

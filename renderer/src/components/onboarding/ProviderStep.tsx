@@ -9,7 +9,15 @@
 import { useEffect, useRef, useState } from 'react';
 import { Link2, Loader2, RefreshCw } from 'lucide-react';
 import { ipc } from '../../ipc/client';
-import type { ModelProvider, ProviderPreset, ProviderPlatform, ProviderModel } from '../../ipc/types';
+import type {
+  ModelKind,
+  ModelProvider,
+  ProbedModel,
+  ProviderPreset,
+  ProviderPlatform,
+  ProviderModel,
+} from '../../ipc/types';
+import { filterChatModels, isChatKind } from '../../lib/model-kind';
 import { Button } from '../ui/Button';
 import { Input } from '../ui/Input';
 import { Select } from '../ui/Select';
@@ -21,9 +29,23 @@ interface Props {
   onSkip?: () => void;
 }
 
-/** preset 形态合并列表（spec 2026-11-13 §3.3）：远端在前 + 预置去重——供应商上新即刻可见、预置永不为空 */
-function mergePresetModels(remote: string[], preset: ProviderPreset): string[] {
-  return [...remote, ...preset.models.map((m) => m.id)].filter(
+/** 候选行的公共形状（probe 条目 / 预置条目）：kind 缺省（null / undefined）按 chat 处理 */
+type KindedId = { id: string; kind?: ModelKind | null };
+
+/** 用途过滤（kind 能力位 spec 2026-12-01 §7.2）：只留可对话行，明确非 chat 的一律剔除 */
+function chatIds(rows: KindedId[]): string[] {
+  return rows.filter((m) => isChatKind(m.kind)).map((m) => m.id);
+}
+
+/** 预置候选（未拉远端时）：预置表也带 embedding / rerank 条目，同样只列 chat */
+function presetChatIds(preset: ProviderPreset): string[] {
+  return chatIds(preset.models);
+}
+
+/** preset 形态合并列表（spec 2026-11-13 §3.3）：远端在前 + 预置去重——供应商上新即刻可见、预置永不为空。
+ *  用途过滤（spec 2026-12-01 §7.2）：远端标注 / 预置 kind 明确非 chat 的行都不进候选 */
+function mergePresetModels(remote: ProbedModel[], preset: ProviderPreset): string[] {
+  return [...chatIds(remote), ...presetChatIds(preset)].filter(
     (v, i, a) => a.indexOf(v) === i,
   );
 }
@@ -58,7 +80,7 @@ export function ProviderStep({ ctx, onSkip }: Props) {
   }>({ status: 'idle', models: [], truncated: false });
   const [modelError, setModelError] = useState<string | null>(null);
   // T1 preset「获取最新」：远端列表（null=未拉取，用静态预置）；远端在前与预置去重合并；truncated 供提示
-  const [presetRemote, setPresetRemote] = useState<{ models: string[]; truncated: boolean } | null>(null);
+  const [presetRemote, setPresetRemote] = useState<{ models: ProbedModel[]; truncated: boolean } | null>(null);
   const [busyFetch, setBusyFetch] = useState(false);
   const [existingRefreshing, setExistingRefreshing] = useState(false);
   // 异步护栏：请求令牌守卫（RequirementStep abandonedRef 同款语义）。每次远端请求
@@ -96,7 +118,8 @@ export function ProviderStep({ ctx, onSkip }: Props) {
       });
       if (seq !== fetchSeq.current) return; // 慢响应过期——用户已换预设/表单，整包丢弃
       setPresetRemote({ models: r.models, truncated: r.truncated });
-      // 选中项：预置当前值仍在新列表则保留，否则取远端首项（最新优先）
+      // 选中项：预置当前值仍在新列表则保留，否则取首个 chat 候选（最新优先）
+      // —— merged 已按用途过滤，auto-pick 不会把 embedding / rerank 绑成默认会话模型
       const merged = mergePresetModels(r.models, preset);
       if (merged.length > 0 && !merged.includes(modelId)) setModelId(merged[0]!);
     } catch (e) {
@@ -122,10 +145,12 @@ export function ProviderStep({ ctx, onSkip }: Props) {
         platform,
       });
       if (seq !== fetchSeq.current) return; // 慢响应过期——用户已改输入/切表单，整包丢弃
-      setModelFetch({ status: 'fetched', models: r.models, truncated: r.truncated });
-      // 选中项：原手输值仍在列表则优先保留，否则取首项
-      if (r.models.length > 0) {
-        setModelId(r.models.includes(modelId) ? modelId : r.models[0]!);
+      // 用途过滤（spec §7.2）：明确非 chat 的行不进候选，也不参与 auto-pick
+      const ids = chatIds(r.models);
+      setModelFetch({ status: 'fetched', models: ids, truncated: r.truncated });
+      // 选中项：原手输值仍在列表则优先保留，否则取首个 chat 候选
+      if (ids.length > 0) {
+        setModelId(ids.includes(modelId) ? modelId : ids[0]!);
       }
     } catch (e) {
       if (seq !== fetchSeq.current) return;
@@ -141,7 +166,8 @@ export function ProviderStep({ ctx, onSkip }: Props) {
     setName(p.name);
     setBaseUrl(p.baseUrl);
     setPlatform(p.platform);
-    setModelId(p.models[0]?.id ?? '');
+    // 预置首项可能是 embedding / rerank（T1 预设表条目）——auto-pick 取首个 chat
+    setModelId(presetChatIds(p)[0] ?? '');
     setMode('preset');
     setError(null);
     resetModelFetch();
@@ -169,9 +195,11 @@ export function ProviderStep({ ctx, onSkip }: Props) {
     try {
       const models = await ipc.provider.listModels(p.id);
       if (seq !== fetchSeq.current) return; // 用户已换供应商——慢回包整包丢弃
-      const enabled = models.filter((m) => m.enabled !== false);
-      setExistingModels(enabled.length > 0 ? enabled : models);
-      setModelId(enabled[0]?.modelId ?? models[0]?.modelId ?? '');
+      // 用途过滤（spec §7.2）：候选只列 chat；auto-pick 同样跳过非 chat
+      const chat = filterChatModels(models);
+      const enabled = chat.filter((m) => m.enabled !== false);
+      setExistingModels(enabled.length > 0 ? enabled : chat);
+      setModelId(enabled[0]?.modelId ?? chat[0]?.modelId ?? '');
     } catch {
       if (seq !== fetchSeq.current) return;
       setExistingModels([]);
@@ -409,7 +437,7 @@ export function ProviderStep({ ctx, onSkip }: Props) {
                       setModelId(e.target.value);
                     }}
                   >
-                    {(presetRemote ? mergePresetModels(presetRemote.models, preset) : preset.models.map((m) => m.id)).map(
+                    {(presetRemote ? mergePresetModels(presetRemote.models, preset) : presetChatIds(preset)).map(
                       (id) => (
                         <option key={id} value={id}>
                           {id}

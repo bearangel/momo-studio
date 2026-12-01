@@ -16,18 +16,23 @@ import { ProviderModelPicker } from './ProviderModelPicker';
 import { useProviderStore } from '../../stores/provider.store';
 import { useSettingsStore } from '../../stores/settings.store';
 import { useUiStore } from '../../stores/ui.store';
-import type { ProviderModel } from '../../ipc/types';
+import type { ModelKind, ProviderModel } from '../../ipc/types';
 
 const listModels = vi.fn();
 const fetchModels = vi.fn();
 const addModel = vi.fn();
 
 /** 构造全量字段 ProviderModel（契约对齐，不写占位符）；新字段取「未配置」真实值 */
-function pm(providerId: string, modelId: string, enabled: boolean): ProviderModel {
+function pm(
+  providerId: string,
+  modelId: string,
+  enabled: boolean,
+  kind: ModelKind = 'chat',
+): ProviderModel {
   return {
     providerId, modelId, enabled, addedAt: 0, contextWindow: null,
     thinkingJson: null, reasoning: { kind: 'none' }, effectiveWindow: null, vision: false,
-    kind: 'chat', kindOverride: null, effectiveVision: false,
+    kind, kindOverride: null, effectiveVision: false,
   };
 }
 
@@ -365,5 +370,56 @@ describe('ProviderModelPicker — onModelInfo（v31 契约：驱动 ThinkingOver
     render(<Harness />);
     await screen.findByText('该供应商暂无模型');
     expect(onModelInfo).toHaveBeenLastCalledWith(null);
+  });
+});
+
+describe('ProviderModelPicker — 用途过滤（kind 能力位，spec 2026-12-01 §7.2）', () => {
+  it('下拉只列 chat：embedding / rerank 不作为候选', async () => {
+    listModels.mockResolvedValue([
+      pm('p1', 'glm-5.3', true),
+      pm('p1', 'embedding-3', true, 'embedding'),
+      pm('p1', 'gte-rerank-v2', true, 'rerank'),
+    ]);
+    renderPicker({ providerId: 'p1' });
+    const select = (await screen.findByLabelText('模型名')) as HTMLSelectElement;
+    await waitFor(() => {
+      expect(Array.from(select.options).map((o) => o.value)).toEqual(['', 'glm-5.3']);
+    });
+  });
+
+  it('存量绑定非 chat（脏配置）→ 不作为 option、下拉显示空 + 警示；不代发清空', async () => {
+    listModels.mockResolvedValue([
+      pm('p1', 'embedding-3', true, 'embedding'),
+      pm('p1', 'glm-5.3', true),
+    ]);
+    const { onModelChange } = renderPicker({ providerId: 'p1', modelId: 'embedding-3' });
+    const select = (await screen.findByLabelText('模型名')) as HTMLSelectElement;
+    await screen.findByRole('option', { name: 'glm-5.3' });
+    // 选项纯净：脏配置值不作为 option 出现（防误选回脏值）
+    expect(Array.from(select.options).map((o) => o.value)).toEqual(['', 'glm-5.3']);
+    // 下拉显示为空（占位「请选择模型...」）
+    expect(select.value).toBe('');
+    expect(screen.getByText('当前绑定的模型不适用于对话，请重新选择')).toBeInTheDocument();
+    // 不静默清空绑定值：父组件持有 modelId，选择器自身不得代发清空
+    expect(onModelChange).not.toHaveBeenCalled();
+  });
+
+  it('绑定的是 chat 模型 → 正常选中、无警示（回归）', async () => {
+    listModels.mockResolvedValue([pm('p1', 'glm-5.3', true)]);
+    renderPicker({ providerId: 'p1', modelId: 'glm-5.3' });
+    const select = (await screen.findByLabelText('模型名')) as HTMLSelectElement;
+    await waitFor(() => expect(select.value).toBe('glm-5.3'));
+    expect(screen.queryByText('当前绑定的模型不适用于对话，请重新选择')).not.toBeInTheDocument();
+  });
+
+  it('供应商只有非 chat 模型 → 占位提示「暂无对话模型」，不误报脏配置警示', async () => {
+    listModels.mockResolvedValue([pm('p1', 'embedding-3', true, 'embedding')]);
+    renderPicker({ providerId: 'p1' });
+    await waitFor(() => {
+      expect(screen.getByText('该供应商暂无对话模型')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('当前绑定的模型不适用于对话，请重新选择')).not.toBeInTheDocument();
+    // 无对话模型仍给拉取出路（供应商可能只启用了 embedding / rerank）
+    expect(screen.getByRole('button', { name: /拉取模型列表/ })).toBeInTheDocument();
   });
 });

@@ -13,14 +13,19 @@
 //     （fetchModels → addModel 逐个幂等入库 → listModels 刷新），模式与
 //     settings/ProviderModelList.handleFetchAll 一致
 //   - 模型列表按 providerId 缓存在 ref（弹窗内来回切供应商不重复拉取）
+//   - 用途过滤（kind 能力位 spec 2026-12-01 §7.2）：候选只列 kind === 'chat'
+//     （embedding / rerank 不外露；vision 不参与排除）。存量绑定为非 chat（脏配置）
+//     时不作为 option、下拉显示为空 + 警示「当前绑定的模型不适用于对话，请重新选择」，
+//     且不代发 onModelChange('')——绑定值归父组件所有，不静默清空。
 //   - D5（预览 S3 after）：providers 为空 → 双下拉禁用（供应商显示「暂无供应商」）
 //     + warning 提示块 + 底部「去设置创建供应商」链接（openProviderSettings 切
 //     视图即卸载宿主弹窗——EnablePresetDialog / AgentCreateWizard 均在视图分支内）
 import { useEffect, useRef, useState } from 'react';
-import { Info, RefreshCw } from 'lucide-react';
+import { CircleAlert, Info, RefreshCw } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import { useProviderStore } from '../../stores/provider.store';
 import { openProviderSettings } from '../../lib/open-provider-settings';
+import { filterChatModels, isChatKind } from '../../lib/model-kind';
 import { Select } from '../ui/Select';
 import type { ProviderModel } from '../../ipc/types';
 
@@ -89,6 +94,14 @@ export function ProviderModelPicker({
   }, [providerId]);
 
   const enabledModels = models.filter((m) => m.enabled);
+  // 用途过滤（spec §7.2）：候选只列 chat；vision 只影响可用性，不排除
+  const chatModels = filterChatModels(enabledModels);
+  // 存量绑定为非 chat（脏配置）：不作为 option、下拉显示为空 + 警示。
+  // 只有「该行确实存在且明确非 chat」才警示——加载中 / 拉取失败 / 行已删除都不误报。
+  const boundModel = models.find((m) => m.modelId === modelId);
+  const invalidBinding = !!modelId && boundModel !== undefined && !isChatKind(boundModel.kind);
+  // 选中值必须落在候选内：绑定值不可用时下拉显示空（不静默清空父组件状态）
+  const selectedModelId = chatModels.some((m) => m.modelId === modelId) ? modelId : '';
 
   // 选中模型信息回调：列表或选择变化时回传（含 reasoning 能力）
   useEffect(() => {
@@ -183,11 +196,13 @@ export function ProviderModelPicker({
 
   const emptyOptionText = !providerId
     ? '请先选择供应商'
-    : enabledModels.length > 0
+    : chatModels.length > 0
       ? '请选择模型...'
       : loadingModels
         ? '加载中…'
-        : '该供应商暂无模型';
+        : enabledModels.length > 0
+          ? '该供应商暂无对话模型'
+          : '该供应商暂无模型';
 
   return (
     <div className="flex flex-col gap-3">
@@ -208,18 +223,25 @@ export function ProviderModelPicker({
       <div className="flex flex-col gap-1">
         <Select
           label="模型名"
-          value={modelId}
+          value={selectedModelId}
           onChange={(e) => onModelChange(e.target.value)}
           disabled={disabled || !providerId}
         >
           <option value="">{emptyOptionText}</option>
-          {enabledModels.map((m) => (
+          {chatModels.map((m) => (
             <option key={m.modelId} value={m.modelId}>
               {m.modelId}
             </option>
           ))}
         </Select>
-        {providerId && enabledModels.length === 0 && !loadingModels && (
+        {providerId && invalidBinding && (
+          <p className="flex items-start gap-1 text-xs text-status-warning" role="alert">
+            <CircleAlert size={12} strokeWidth={1.75} aria-hidden className="mt-0.5 shrink-0" />
+            <span>当前绑定的模型不适用于对话，请重新选择</span>
+          </p>
+        )}
+        {/* 无可用对话模型时同样给拉取出路——供应商可能只启用了 embedding / rerank */}
+        {providerId && chatModels.length === 0 && !loadingModels && (
           <button
             type="button"
             onClick={() => void handleFetch()}

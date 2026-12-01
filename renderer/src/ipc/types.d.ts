@@ -1110,6 +1110,17 @@ export interface RemoteModelHint {
   vision: boolean | null;
 }
 
+/**
+ * probeModels（未落库先拉）的条目形态：与 electron 端 probeModels 返回值结构对齐
+ * （kind 能力位 spec 2026-12-01 §6.1）。只带 id + kind——引导页只用 kind 标注候选行，
+ * vision 不下发。
+ */
+export interface ProbedModel {
+  id: string;
+  /** 用途类别：远端 architecture / 名字正则；解析不出 = null（缺省按 chat 处理） */
+  kind: ModelKind | null;
+}
+
 /** 全局模型供应商（注册表项，不含 apiKey） */
 export interface ModelProvider {
   id: string;
@@ -2988,12 +2999,13 @@ export interface ApiSurface {
     getApiKey(id: string): Promise<string | null>;
     /** Task 6：GET {baseUrl}/models 拉取远端模型列表 + 能力标注（失败抛 IPC error） */
     fetchModels(id: string): Promise<RemoteModelHint[]>;
-    /** T1 probe：未落库先拉远端模型 id（引导表单帮填；零副作用，key 不落 keychain） */
+    /** T1 probe：未落库先拉远端模型 id + 用途标注（引导表单帮填；零副作用，key 不落 keychain）。
+     *  条目不按用途过滤（过滤是渲染侧职责）；truncated = 超出 200 上限被截断 */
     probeModels(input: {
       baseUrl: string;
       apiKey: string;
       platform: ProviderPlatform;
-    }): Promise<{ models: string[]; truncated: boolean }>;
+    }): Promise<{ models: ProbedModel[]; truncated: boolean }>;
     /** Task 6：某供应商的模型列表（按加入时间升序） */
     listModels(id: string): Promise<ProviderModel[]>;
     /** Task 6：手动添加模型（幂等，ghost provider 时抛 FOREIGN KEY 错误）。
