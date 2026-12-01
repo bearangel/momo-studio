@@ -140,6 +140,7 @@ const sessionRow: SessionRow = {
   pinnedAt: null,
   groupId: null,
   sessionType: null,
+  teamId: null,
 };
 
 /** 复用的 MessageRow fixture（agent 消息，sender 为 bot userId） */

@@ -64,7 +64,7 @@ import { resolveCreateStatus } from '../../task/create-status';
 // tools/index → 本模块 → crud 的循环依赖（Task 3 目录派生改造断环）
 import { listMembers, listAgentDefinitions } from '../agent-queries';
 import { listTeams } from '../team';
-import { listSessionsByWorkspace, listSessionMembers } from '../../storage/sessions/repo';
+import { listSessionsByWorkspace, listSessionMembers, getSession } from '../../storage/sessions/repo';
 import { findOwnBoardTask, isMechanismToolCallable } from '../runtime-roles';
 import type { LLMToolDef } from '../llm-provider';
 import type { RuntimeRole, RuntimeRoles } from '../runtime-roles';
@@ -181,6 +181,11 @@ export interface CreateTaskInput {
   /** v29：循环规则 */
   recurrenceRule?: string | null;
   /**
+   * 创建时所在会话（2026-12-01 团队作用域设计 D11）。由工具层从 `ctx.roomId` 注入，
+   * 不接受 LLM 传值；只有该会话挂了团队时才落到任务行（继承团队作用域）。
+   */
+  sourceSessionId?: string | null;
+  /**
    * 验收策略（2026-11-19 D8）：'auto' = 自动验收（完成即结束，巡检/循环适用，
    * 失败才提醒）；'manual' = 人工验收（两段式）。缺省按推断单源：带循环规则 →
    * auto，否则 manual（与 UI 表单同一推断——acceptance-policy.ts）
@@ -264,6 +269,11 @@ export async function createTask(
   // create-status.ts（表单路径=一律 draft，见 task/ipc.handlers.ts）。
   // 谓词统一走 starter.hasDelegationTarget——四处同义判定收敛单点（终审 N1/M6）
   const hasTarget = hasDelegationTarget(input);
+  // 团队会话里建的看板任务继承团队（2026-12-01 团队作用域设计 D11）：落 source_session_id，
+  // startTask 走「复用来源会话」分支时自然沿用会话的 team_id。只对挂团会话生效——
+  // 普通会话保持既有「新建执行会话」行为（不因本设计改动任务执行会话的选择）。
+  const sourceSession = input.sourceSessionId ? getSession(input.sourceSessionId) : null;
+  const inheritedSourceSessionId = sourceSession?.teamId ? input.sourceSessionId ?? null : null;
   // M3.3：dependsOn 走 relations 写路径单点（存在性 + 环检测 + 插行插边同事务，
   // 与表单 createTaskFromForm 同源校验）；无依赖时等价原 insertTask
   const row = insertTaskWithRelations(
@@ -280,6 +290,7 @@ export async function createTask(
       assigneeAgentId: input.assigneeAgentId,
       targetTeamId: input.targetTeamId,
       targetSessionId: input.targetSessionId,
+      sourceSessionId: inheritedSourceSessionId,
       recurrenceRule: input.recurrenceRule,
       // D8：工具面验收策略（字符串枚举对 LLM 友好）→ auto_accept 布尔
       autoAccept: parseAcceptancePolicy(input.acceptancePolicy, input.recurrenceRule),
@@ -1289,6 +1300,8 @@ export class TaskTools implements ToolModule {
         const input: CreateTaskInput = {
           // 上下文字段强制走 ctx——忽略 args 同名键，拒 LLM 幻觉填值
           workspaceId: ctx.workspaceId,
+          // 所在会话（团队会话建的看板任务据此继承团队作用域，2026-12-01 设计 D11）
+          sourceSessionId: ctx.roomId || null,
           title: parseStringArg(args.title, 'title'),
           creatorUserId: ctx.creatorUserId,
           description: parseStringArgOptional(args.description, 'description'),

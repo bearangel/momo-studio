@@ -19,6 +19,8 @@ import type {
   AgentDefinition,
   AssignmentDeltas,
   BuiltinSuggestionMap,
+  TeamCapabilities,
+  TeamCapabilityType,
   Team,
   WorkspaceAgentMember,
 } from '../ipc/types';
@@ -69,6 +71,18 @@ interface AgentState {
   setLeader: (teamId: string, leaderInstanceId: string) => Promise<void>;
   addTeamMember: (teamId: string, instanceId: string) => Promise<void>;
   removeTeamMember: (teamId: string, instanceId: string) => Promise<void>;
+  /** 团队附加能力（只在从该团队建立的会话里生效）：读取不缓存，随用随取 */
+  listTeamCapabilities: (teamId: string) => Promise<TeamCapabilities>;
+  addTeamCapability: (
+    teamId: string,
+    type: TeamCapabilityType,
+    ref: string,
+  ) => Promise<void>;
+  removeTeamCapability: (
+    teamId: string,
+    type: TeamCapabilityType,
+    ref: string,
+  ) => Promise<void>;
 
   /**
    * 资源创建六工具 Task 8：订阅 resource:changed 推送——资源域写操作可能改变
@@ -296,6 +310,32 @@ export const useAgentStore = create<AgentState>((set, get) => ({
     set({ error: null });
     try {
       await ipc.team.removeMember(teamId, instanceId);
+      await refreshTeams(get);
+    } catch (err) {
+      set({ error: (err as Error).message });
+      throw err;
+    }
+  },
+
+  listTeamCapabilities: async (teamId) => {
+    return ipc.team.listCapabilities(teamId);
+  },
+
+  addTeamCapability: async (teamId, type, ref) => {
+    set({ error: null });
+    try {
+      await ipc.team.addCapability(teamId, type, ref);
+      await refreshTeams(get);
+    } catch (err) {
+      set({ error: (err as Error).message });
+      throw err;
+    }
+  },
+
+  removeTeamCapability: async (teamId, type, ref) => {
+    set({ error: null });
+    try {
+      await ipc.team.removeCapability(teamId, type, ref);
       await refreshTeams(get);
     } catch (err) {
       set({ error: (err as Error).message });

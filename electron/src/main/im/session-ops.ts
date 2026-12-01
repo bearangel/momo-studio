@@ -133,6 +133,8 @@ function insertSessionWithMembers(args: {
   members: MemberWrite[];
   /** 会话类型定型（spec 2026-10-22 §3.1）；缺省 → NULL（泛化创建路径） */
   sessionType?: 'quick' | 'collab';
+  /** 团队归属（2026-12-01 团队作用域设计 §6.2）：缺省 NULL = 基础作用域 */
+  teamId?: string | null;
 }): SessionRow {
   const db = getDb();
   const tx = db.transaction((a: {
@@ -142,6 +144,7 @@ function insertSessionWithMembers(args: {
     kind: SessionRow['kind'];
     members: MemberWrite[];
     sessionType?: 'quick' | 'collab';
+    teamId?: string | null;
   }): SessionRow => {
     const row = insertSession({
       workspaceId: a.workspaceId,
@@ -149,6 +152,7 @@ function insertSessionWithMembers(args: {
       kind: a.kind,
       titleAuto: a.titleAuto,
       sessionType: a.sessionType,
+      teamId: a.teamId,
     });
     for (const m of a.members) {
       addSessionMember(row.id, m.instanceId, m.isLeader);
@@ -223,6 +227,8 @@ export function createCollabSession(
   const userTitle = title?.trim() || null;
 
   let members: MemberWrite[];
+  // 团队归属（2026-12-01 团队作用域设计）：只有从团队建的会话挂团队，其余为 NULL。
+  let teamId: string | null = null;
   if (target.type === 'agent') {
     members = [{ instanceId: target.instanceId, isLeader: true }];
   } else if (target.type === 'members') {
@@ -247,6 +253,7 @@ export function createCollabSession(
       instanceId: m.instanceId,
       isLeader: m.instanceId === team.leaderInstanceId,
     }));
+    teamId = team.id;
   }
 
   return insertSessionWithMembers({
@@ -256,6 +263,7 @@ export function createCollabSession(
     kind: opts?.kind ?? 'chat',
     members,
     sessionType: 'collab',
+    teamId,
   });
 }
 

@@ -46,6 +46,12 @@ import {
   deleteTeam,
   listTeams,
 } from './team';
+import {
+  addTeamCapability,
+  listTeamCapabilities,
+  removeTeamCapability,
+  type TeamCapabilityType,
+} from './team-capabilities';
 import { getWorkspace } from '../workspace/crud';
 import { getGlobalSettings } from '../settings/crud';
 import { getProvider } from './provider-crud';
@@ -479,6 +485,31 @@ export function registerAgentHandlers(): void {
     removeTeamMember(teamId, instanceId);
     return { ok: true } as const;
   });
+
+  // ─── 团队附加能力（2026-12-01 团队作用域设计 §8）─────────────────────────
+  // 只做 DB 写入；生效靠运行时作用域（从该团队建立的会话在 spawn 时并集进来）。
+  // TODO(P2-Task11)：写成功后调用 requestRespawnForTeamScopes(teamId)，
+  // 让该团队的活作用域在回合归零边沿换芯。
+
+  ipcMain.handle('team:listCapabilities', async (_evt, teamId: string) => {
+    return listTeamCapabilities(teamId);
+  });
+
+  ipcMain.handle(
+    'team:addCapability',
+    async (_evt, teamId: string, type: TeamCapabilityType, ref: string) => {
+      addTeamCapability(teamId, type, ref);
+      return { ok: true } as const;
+    },
+  );
+
+  ipcMain.handle(
+    'team:removeCapability',
+    async (_evt, teamId: string, type: TeamCapabilityType, ref: string) => {
+      removeTeamCapability(teamId, type, ref);
+      return { ok: true } as const;
+    },
+  );
 
   logger.info('Agent/Team IPC handlers 已注册');
 }

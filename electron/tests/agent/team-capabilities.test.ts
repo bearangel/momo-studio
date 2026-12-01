@@ -1,0 +1,115 @@
+// electron/tests/agent/team-capabilities.test.ts
+//
+// 团队附加能力服务（2026-12-01 团队作用域设计 §6.1）：
+//   - listTeamCapabilities：按类型分桶、升序稳定、无能力返回空数组
+//   - addTeamCapability：团队不存在 / 技能未安装 / MCP 未注册 → 人话拒绝；重复添加幂等
+//   - removeTeamCapability：存在即删；不存在幂等 no-op
+//   - deleteTeam：能力随 FK 级联清空（服务层不插手）
+//
+// 夹具：真实迁移链 + 真实团队/成员（addMember）+ 技能行（skill_definitions，listInstalled
+// 的 marketplace 源）+ MCP 行（mcp_definitions，listRegistered 的同步读源）。
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { addMember } from '../../src/main/agent/crud';
+import { createTeam, deleteTeam, listTeams } from '../../src/main/agent/team';
+import {
+  addTeamCapability,
+  listTeamCapabilities,
+  removeTeamCapability,
+} from '../../src/main/agent/team-capabilities';
+
+const tmpRoot = path.join(os.tmpdir(), `ap-team-caps-${Date.now()}`);
+
+let leaderId = '';
+let memberId = '';
+let teamId = '';
+
+beforeEach(async () => {
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  process.env.AP_USER_DATA_DIR = tmpRoot;
+  runMigrations();
+
+  const db = getDb();
+  db.prepare(
+    `INSERT INTO workspaces (id, name, description, directory_path, git_initialized, owner_id, icon_emoji)
+     VALUES ('ws1', 'WS一', '', '/tmp', 0, '@owner:s', '📁')`,
+  ).run();
+  for (const [defId, slug] of [['def1', 'a'], ['def2', 'b']] as const) {
+    db.prepare(
+      `INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name)
+       VALUES (?, ?, ?, '1', 'p', 'm')`,
+    ).run(defId, defId.toUpperCase(), slug);
+  }
+  leaderId = (await addMember('ws1', 'def1', 'agent-leader-x')).instanceId;
+  memberId = (await addMember('ws1', 'def2', 'agent-member-x')).instanceId;
+  teamId = createTeam('ws1', '山海小队', '⛰️', [leaderId, memberId], leaderId).id;
+
+  // 技能 marketplace 源：listInstalled 读 skill_definitions
+  db.prepare(
+    `INSERT INTO skill_definitions (id, name, slug, version, description, cache_path)
+     VALUES ('sk1', 'Code Review', 'code-review', '1.0.0', '代码审查', '/tmp/skills/code-review')`,
+  ).run();
+  // MCP 已注册源：listRegistered 读 mcp_definitions
+  db.prepare(
+    `INSERT INTO mcp_definitions (id, name, version, transport, command)
+     VALUES ('mcp1', 'github', '1.0.0', 'stdio', 'npx')`,
+  ).run();
+});
+
+afterEach(() => {
+  closeDb();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  delete process.env.AP_USER_DATA_DIR;
+});
+
+describe('团队附加能力', () => {
+  it('新增技能与 MCP 后按类型分桶读回', () => {
+    addTeamCapability(teamId, 'skill', 'code-review');
+    addTeamCapability(teamId, 'mcp', 'github');
+    expect(listTeamCapabilities(teamId)).toEqual({
+      skills: ['code-review'],
+      mcps: ['github'],
+    });
+  });
+
+  it('无能力的团队返回空数组（不是 null）', () => {
+    expect(listTeamCapabilities(teamId)).toEqual({ skills: [], mcps: [] });
+  });
+
+  it('团队不存在：拒绝并给出人话', () => {
+    expect(() => addTeamCapability('team-nope', 'skill', 'code-review')).toThrow(/团队不存在/);
+  });
+
+  it('技能未安装：拒绝并指路资源库', () => {
+    expect(() => addTeamCapability(teamId, 'skill', 'nope-skill')).toThrow(/技能未安装/);
+    expect(listTeamCapabilities(teamId).skills).toEqual([]);
+  });
+
+  it('MCP 未注册：拒绝并指路资源库', () => {
+    expect(() => addTeamCapability(teamId, 'mcp', 'nope-mcp')).toThrow(/MCP 未注册/);
+  });
+
+  it('重复添加幂等（不重复插行、不报错）', () => {
+    addTeamCapability(teamId, 'skill', 'code-review');
+    addTeamCapability(teamId, 'skill', 'code-review');
+    expect(listTeamCapabilities(teamId).skills).toEqual(['code-review']);
+  });
+
+  it('移除后不再出现；移除不存在的能力是 no-op', () => {
+    addTeamCapability(teamId, 'mcp', 'github');
+    removeTeamCapability(teamId, 'mcp', 'github');
+    expect(listTeamCapabilities(teamId).mcps).toEqual([]);
+    expect(() => removeTeamCapability(teamId, 'mcp', 'github')).not.toThrow();
+  });
+
+  it('删团队：能力随级联一起清空', () => {
+    addTeamCapability(teamId, 'skill', 'code-review');
+    deleteTeam(teamId);
+    expect(listTeams('ws1')).toEqual([]);
+    const n = getDb().prepare('SELECT COUNT(*) AS n FROM team_capabilities').get() as { n: number };
+    expect(n.n).toBe(0);
+  });
+});

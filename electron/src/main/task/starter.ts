@@ -213,13 +213,15 @@ function createNewTaskRoom(task: TaskRow): string {
   return row.id;
 }
 
-/** 建团队执行会话：成员=团队快照展开，leader 加 is_leader=1（接待路由依据） */
+/** 建团队执行会话：成员=团队快照展开，leader 加 is_leader=1（接待路由依据）；
+ *  会话挂团队（team_id）——执行期按团队作用域装配能力（2026-12-01 团队作用域设计 §6.2） */
 function createTeamTaskRoom(task: TaskRow): string {
   const titlePrefix = task.title.slice(0, 20);
   const row = insertSession({
     workspaceId: task.workspaceId,
     title: `任务 #${task.id}: ${titlePrefix}`,
     kind: 'task_execution',
+    teamId: task.targetTeamId,
   });
   const leaderId = getTeamLeaderInstanceId(task.targetTeamId!);
   for (const m of expandTeamMembers(task.targetTeamId!)) {

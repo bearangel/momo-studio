@@ -233,6 +233,9 @@ const api: ApiSurface = {
     setLeader: (teamId, leaderInstanceId) => invoke('team:setLeader', teamId, leaderInstanceId),
     addMember: (teamId, instanceId) => invoke('team:addMember', teamId, instanceId),
     removeMember: (teamId, instanceId) => invoke('team:removeMember', teamId, instanceId),
+    listCapabilities: (teamId) => invoke('team:listCapabilities', teamId),
+    addCapability: (teamId, type, ref) => invoke('team:addCapability', teamId, type, ref),
+    removeCapability: (teamId, type, ref) => invoke('team:removeCapability', teamId, type, ref),
   },
   // v2.x：工具目录（注册中心自描述，单一真相源）——renderer 创建/编辑 agent 据此渲染
   tools: {

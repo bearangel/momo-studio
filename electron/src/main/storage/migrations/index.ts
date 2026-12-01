@@ -66,6 +66,7 @@ import { migration090 } from './090_momo_remove_acceptance_tools';
 import { migration091 } from './091_mcp_oauth_client_config';
 import { migration092 } from './092_provider_models_kind';
 import { migration093 } from './093_oauth_client_origin';
+import { migration094 } from './094_team_capabilities';
 import * as migration082 from './082_task_lifecycle_backfill';
 import { migration083 } from './083_momo_lifecycle_v2_tools';
 
@@ -1344,6 +1345,13 @@ ALTER TABLE agent_definitions ADD COLUMN thinking_json TEXT;
     // SQL 住在独立模块 093_oauth_client_origin.ts（约定同 032-092）。
     version: migration093.version,
     sql: migration093.sql,
+  },
+  {
+    // 团队附加能力（2026-12-01 团队作用域设计 §6）：team_capabilities 新表
+    // （团队挂的技能 / MCP）+ sessions.team_id（会话团队归属，NULL = 基础作用域）。
+    // SQL 住在独立模块 094_team_capabilities.ts（约定同 032-093）。
+    version: migration094.version,
+    sql: migration094.sql,
   },
 ];
 

@@ -121,6 +121,15 @@ export interface Team {
   createdAt: string;
 }
 
+/** 团队附加能力（2026-12-01 团队作用域设计；技能按 slug、MCP 按注册名） */
+export interface TeamCapabilities {
+  skills: string[];
+  mcps: string[];
+}
+
+/** 团队能力类型（team:addCapability / removeCapability 的 type 入参） */
+export type TeamCapabilityType = 'skill' | 'mcp';
+
 /** Builtin YAML 的 platform 建议（不进 DB，仅 UI 默认值；v25 起无角色建议） */
 export interface BuiltinSuggestion {
   suggestedParentDefId?: string;
@@ -2962,6 +2971,21 @@ export interface ApiSurface {
     addMember(teamId: string, instanceId: string): Promise<{ ok: true }>;
     /** 移除成员（leader 走守卫 reject；不存在的成员/团队幂等 no-op） */
     removeMember(teamId: string, instanceId: string): Promise<{ ok: true }>;
+    /**
+     * 团队附加能力（2026-12-01 团队作用域设计 §8）：只在从该团队建立的会话里生效。
+     * 读取按类型分桶；增删均校验 ref 在本机可解析（技能已安装 / MCP 已注册）。
+     */
+    listCapabilities(teamId: string): Promise<TeamCapabilities>;
+    addCapability(
+      teamId: string,
+      type: TeamCapabilityType,
+      ref: string,
+    ): Promise<{ ok: true }>;
+    removeCapability(
+      teamId: string,
+      type: TeamCapabilityType,
+      ref: string,
+    ): Promise<{ ok: true }>;
   };
   /** v2.x：工具目录（注册中心自描述，单一真相源）——agent 创建/编辑界面据此渲染 */
   tools: {
