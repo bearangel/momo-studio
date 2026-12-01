@@ -185,8 +185,10 @@ function registerTaskDrivenRuntime(opts: AgentRuntimeOpts, scope: RuntimeScope):
     onIdle: (assignmentId, forcedExit, roundStartedAt, executionSessionId, finishReason) => {
       notifyRunnerIdle(assignmentId, forcedExit, roundStartedAt, executionSessionId, finishReason);
       // respawn-on-idle：先走既有空闲通知，再驱动待定的 stop+拉起（fire-and-forget，
-      // 失败只记日志——不拖垮 idle 收尾链路）
-      void drainRespawnQueue(assignmentId);
+      // 失败只记日志——不拖垮 idle 收尾链路）。第二参把本 runner 的作用域传下
+      //（T7 评审 Important 1）：作用域级换芯只挂在「正在归零的作用域」自己的边沿，
+      // 防成员其他作用域的归零把回合在跑的本作用域 mid-turn 杀掉
+      void drainRespawnQueue(assignmentId, parseRuntimeKey(key) ?? baseScope(instanceId));
     },
   });
   agentRunners.set(key, runner);
@@ -325,7 +327,9 @@ export function liveScopesOfTeam(teamId: string): RuntimeScope[] {
 //
 // 两态队列（2026-12-01 团队作用域设计 §4.6）：成员级（自改类 op，OpContext 拿不到
 // 会话）与作用域级（团队能力增删，§6.3）各一个集合——前者换芯面是「该成员全部活
-// 作用域 + 基础」，后者只换芯单个团队作用域。键形状均按运行键 / instanceId 单点产出。
+// 作用域 + 基础」，任一作用域归零即触发；后者只换芯单个团队作用域，且只挂在该
+// 作用域**自己的**归零边沿（空闲作用域在登记时立即换芯，T7 评审裁定 2）。
+// 键形状均按运行键 / instanceId 单点产出。
 
 const pendingRespawn = new Set<string>();
 /** 作用域级换芯待办（值 = 运行键；D8：只登记注册表活作用域） */
@@ -338,21 +342,35 @@ export function requestRespawnAfterIdle(instanceId: string): void {
 }
 
 /**
- * 团队能力增删后，让该团队的每个活作用域在回合归零边沿换芯（2026-12-01 设计
- * §4.6 / §6.3）。只认注册表活作用域（D8——不按 team_members 推导）：尚未建立的
- * 作用域首次 spawn 自然读到新能力，不必也不应登记。
+ * 团队能力增删后让该团队活作用域换芯（2026-12-01 设计 §4.6 / §6.3；T7 评审裁定 2）：
+ * 只认注册表活作用域（D8——不按 team_members 推导）。逐个顺序处理：
+ *  - 作用域空闲（无活跃回合）→ **立即换芯**（stop + 按作用域拉起）——否则该作用域
+ *    要等下一次回合结束才换芯，「加了能力立刻问」那一回合还跑旧工具面；
+ *  - 作用域有活跃回合（runner.busy）→ 登记进 pendingScopeRespawn，等**它自己**的
+ *    回合归零边沿换芯（绝不 mid-turn 杀正在跑的回合）。
+ * 任一作用域失败只 warn、继续其余（下次派发自然拉起新配置兜底）。
  */
-export function requestRespawnForTeamScopes(teamId: string): void {
-  const keys = new Set<string>([...agentRunners.keys(), ...agentWarmPools.keys()]);
-  let registered = 0;
-  for (const key of keys) {
-    const parsed = parseRuntimeKey(key);
-    if (parsed && parsed.teamId === teamId) {
+export async function requestRespawnForTeamScopes(teamId: string): Promise<void> {
+  for (const scope of liveScopesOfTeam(teamId)) {
+    const key = runtimeKey(scope);
+    const runner = agentRunners.get(key);
+    if (runner?.busy) {
+      // 有回合在跑：登记，等该作用域自己的归零边沿（评审 Important 2）
       pendingScopeRespawn.add(key);
-      registered += 1;
+      logger.info('团队作用域回合在跑，登记归零后换芯', { teamId, key });
+      continue;
+    }
+    try {
+      await respawnScopeNow(scope);
+      logger.info('团队作用域空闲，已立即换芯', { teamId, key });
+    } catch (err) {
+      logger.warn('团队作用域立即换芯失败（其余作用域继续）', {
+        teamId,
+        key,
+        error: String(err),
+      });
     }
   }
-  logger.info('登记团队作用域回合后换芯', { teamId, registered });
 }
 
 /** 清掉 pendingScopeRespawn 里属于该成员的全部条目（成员级停止 / 成员级换芯已覆盖作用域） */
@@ -362,11 +380,25 @@ function dropPendingScopeRespawnOfMember(instanceId: string): void {
   }
 }
 
+/** 单作用域换芯内核：stop 该作用域 + 按作用域拉起（登记排干与立即换芯共用一条路径；
+ *  动态 import 打破 start-chain ↔ runtime-registry 回环，resource-ops-bridge 同款纪律） */
+async function respawnScopeNow(scope: RuntimeScope): Promise<void> {
+  // 系统动作：团队能力变更（AL-R21 触发源；作用域级停止不动成员在线态）
+  await stopAgentRuntime({ kind: 'scope', scope }, { by: 'system', cause: '团队能力变更' });
+  const { ensureMemberRuntime } = await import('./start-chain');
+  await ensureMemberRuntime(scope.instanceId, scope);
+}
+
 /** idle 边沿处理（runner onIdle 末尾调用；测试后门 __drainRespawnQueueForTest 同体）。
- *  两态次序（设计 §4.6）：先看成员级条目（命中即成员级换芯，顺带清掉该成员全部
- *  作用域级条目——成员级已覆盖）；否则取出属于该成员的作用域级条目逐个换芯，
- *  任一失败只 warn、保留其余条目继续。 */
-export async function drainRespawnQueue(instanceId: string): Promise<void> {
+ *  两态次序（设计 §4.6）：先看成员级条目（命中即成员级换芯——自改类 op 的既有语义
+ *  就是「该成员任一作用域归零」触发全量换芯，停的是全部作用域）；否则只排干
+ *  **正在归零的这个作用域**（scope 参由 onIdle 闭包按本 runner 的运行键反解传入，
+ *  T7 评审 Important 1：成员其他作用域的待办留给它们自己的归零边沿，防别的边沿
+ *  mid-turn 杀掉回合在跑的作用域）。任一失败只 warn、不拖垮 idle 收尾链路。 */
+export async function drainRespawnQueue(
+  instanceId: string,
+  scope: RuntimeScope = baseScope(instanceId),
+): Promise<void> {
   // 1. 成员级（自改类 op 的既有语义）：全停 + 按最新配置拉起基础作用域
   if (pendingRespawn.has(instanceId)) {
     pendingRespawn.delete(instanceId);
@@ -383,44 +415,35 @@ export async function drainRespawnQueue(instanceId: string): Promise<void> {
     }
     return;
   }
-  // 2. 作用域级（团队能力增删）：逐个 stop 该作用域 + 按作用域拉起
-  const scopeKeys = [...pendingScopeRespawn].filter(
-    (key) => parseRuntimeKey(key)?.instanceId === instanceId,
-  );
-  for (const key of scopeKeys) {
-    const scope = parseRuntimeKey(key);
-    if (!scope) {
-      pendingScopeRespawn.delete(key);
-      continue;
-    }
-    pendingScopeRespawn.delete(key);
-    try {
-      // 系统动作：团队能力变更（AL-R21 触发源；作用域级停止不动成员在线态）
-      await stopAgentRuntime({ kind: 'scope', scope }, { by: 'system', cause: '团队能力变更' });
-      const { ensureMemberRuntime } = await import('./start-chain');
-      await ensureMemberRuntime(scope.instanceId, scope);
-      logger.info('respawn 完成（idle 边沿，团队作用域）', { instanceId, teamId: scope.teamId });
-    } catch (err) {
-      logger.warn('团队作用域 respawn 失败（其余条目继续）', {
-        instanceId,
-        key,
-        error: String(err),
-      });
-    }
+  // 2. 作用域级：只处理正在归零的这个作用域的条目
+  const key = runtimeKey(scope);
+  if (!pendingScopeRespawn.has(key)) return;
+  pendingScopeRespawn.delete(key);
+  try {
+    await respawnScopeNow(scope);
+    logger.info('respawn 完成（idle 边沿，团队作用域）', { instanceId, teamId: scope.teamId });
+  } catch (err) {
+    logger.warn('团队作用域 respawn 失败（留在停止态，下次派发自然拉起）', {
+      instanceId,
+      key,
+      error: String(err),
+    });
   }
 }
 
-/** 测试后门：不经真实 runner 直接驱动 idle 处理（不传参 = 成员级 + 作用域级两个集合都排干） */
-export async function __drainRespawnQueueForTest(instanceId?: string): Promise<void> {
-  if (instanceId) return drainRespawnQueue(instanceId);
+/** 测试后门：不经真实 runner 直接驱动 idle 处理。不传参 = 两个集合全排干（成员级
+ *  逐个排干；作用域级条目各按其**自己的作用域**作为归零边沿排干）；传 instanceId =
+ *  按「正在归零的作用域」处理，scope 缺省按基础作用域（既有用例都是基础作用域场景） */
+export async function __drainRespawnQueueForTest(
+  instanceId?: string,
+  scope?: RuntimeScope,
+): Promise<void> {
+  if (instanceId) return drainRespawnQueue(instanceId, scope ?? baseScope(instanceId));
   for (const id of [...pendingRespawn]) await drainRespawnQueue(id);
-  // 作用域级条目按其所属成员逐个排干（运行键反解出 instanceId）
-  const memberIds = new Set<string>();
   for (const key of [...pendingScopeRespawn]) {
     const parsed = parseRuntimeKey(key);
-    if (parsed) memberIds.add(parsed.instanceId);
+    if (parsed) await drainRespawnQueue(parsed.instanceId, parsed);
   }
-  for (const id of memberIds) await drainRespawnQueue(id);
 }
 
 /** 测试后门：作用域级换芯队列的只读探针（返回运行键快照） */

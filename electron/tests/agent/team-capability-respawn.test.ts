@@ -1,12 +1,14 @@
 // electron/tests/agent/team-capability-respawn.test.ts
 //
-// 团队能力生效路径回归锁（2026-12-01 团队作用域设计 §6.3 / §4.6；T7）：
-//   1. requestRespawnForTeamScopes 只登记该团队的活作用域——别队作用域与基础
-//      作用域不登记，排干后对象不变（D8：只认注册表活作用域）
-//   2. team:delete 先停该队活作用域再删行（D3）——作用域消失、sessions.team_id
-//      置 NULL（FK SET NULL）、team_capabilities 行清空（FK CASCADE）、基础作用域不受影响
-//   3. team:addCapability / removeCapability 写成功后登记换芯（§6.3）；能力不合法
-//      （未安装技能）被拒时不登记
+// 团队能力生效路径回归锁（2026-12-01 团队作用域设计 §6.3 / §4.6；T7 + 评审修复轮）：
+//   1. requestRespawnForTeamScopes 两态（裁定 2）：空闲活作用域立即换芯（零登记）；
+//      有活跃回合的登记进队列、旧 runner 不变，且只挂该作用域**自己的**归零边沿
+//     （裁定 1——别的边沿不排干）；别队与基础作用域零波及（D8：只认注册表活作用域）
+//   2. team:delete 先停该队活作用域再删行（D3）——作用域消失、挂团会话任务转
+//      paused、在途链落定、sessions.team_id 置 NULL（FK SET NULL）、team_capabilities
+//      行清空（FK CASCADE）、基础作用域不受影响
+//   3. team:addCapability / removeCapability 写成功即换芯（handler await 到完成）；
+//      能力不合法（未安装技能）被拒时零动作
 //
 // IPC 测试方式（ipc-stop-start 同款约定）：mock electron.ipcMain.handle 捕获真实
 // 注册的 handler，测试直接调用捕获的回调——测的是生产 handler 而非逻辑副本。
@@ -130,6 +132,8 @@ vi.mock('../../src/main/agent/router-bootstrap', async (importOriginal) => {
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { setKeychainImpl, type KeychainImpl } from '../../src/main/storage/keychain';
 import { insertSession } from '../../src/main/storage/sessions/repo';
+import { insertTaskWithRelations } from '../../src/main/task/relations';
+import { updateTask, getTask } from '../../src/main/storage/tasks/repo';
 import { createTeam } from '../../src/main/agent/team';
 import { addTeamCapability } from '../../src/main/agent/team-capabilities';
 import {
@@ -142,6 +146,12 @@ import {
   agentWarmPools,
 } from '../../src/main/agent/runtime-registry';
 import { baseScope, runtimeKey } from '../../src/main/agent/runtime-scope';
+import { RouterService, setAgentStopHandler } from '../../src/main/agent/router-service';
+import {
+  dispatchRegistry,
+  __resetDispatchRegistryForTest,
+} from '../../src/main/agent/dispatch-registry';
+import { ledgerInsertDispatch } from '../../src/main/agent/dispatch-task-ledger';
 import type { AgentRuntimeOpts } from '../../src/main/agent/runtime-config';
 
 // 注册一次即可；测试用例从 ipcHandlers Map 取回调
@@ -239,10 +249,12 @@ beforeEach(() => {
   seedDb();
   ipcHandlers.clear();
   __clearRuntimeRegistryForTest();
+  __resetDispatchRegistryForTest();
   registerAgentHandlers();
 });
 
 afterEach(() => {
+  setAgentStopHandler(null); // 用例内绑定必须在收尾解绑（模块级单例跨用例共享）
   __clearRuntimeRegistryForTest();
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
@@ -250,38 +262,102 @@ afterEach(() => {
   delete process.env.AP_USER_DATA_DIR;
 });
 
-describe('团队能力生效路径（T7）', () => {
-  it('requestRespawnForTeamScopes 只登记该团队的活作用域；排干后别队与基础作用域对象不变', async () => {
+describe('团队能力生效路径（T7 评审修复轮）', () => {
+  it('(a) 空闲活作用域：requestRespawnForTeamScopes 立即换芯（旧 runner !== 新 runner）、零登记；别队与基础不动', async () => {
     const { baseKey, teamAKey, teamBKey } = seedThreeScopes();
     const baseRunnerBefore = agentRunners.get(baseKey);
     const teamBRunnerBefore = agentRunners.get(teamBKey);
     const teamARunnerBefore = agentRunners.get(teamAKey);
 
-    requestRespawnForTeamScopes(TEAM_A);
+    await requestRespawnForTeamScopes(TEAM_A);
+
+    const teamARunnerAfter = agentRunners.get(teamAKey);
+    expect(teamARunnerAfter).toBeDefined();
+    expect(teamARunnerAfter).not.toBe(teamARunnerBefore); // 空闲作用域立即重建（裁定 2）
+    expect(agentRunners.get(teamBKey)).toBe(teamBRunnerBefore); // 别队作用域不动
+    expect(agentRunners.get(baseKey)).toBe(baseRunnerBefore); // 基础作用域不动
+    expect(__pendingScopeRespawnForTest()).toEqual([]); // 空闲换芯零登记
+  });
+
+  it('(b) 有活跃回合的作用域：登记进队列、旧 runner 不变；别的边沿不排干，自己的归零边沿才换芯', async () => {
+    const { baseKey, teamAKey, teamBKey } = seedThreeScopes();
+    const baseRunnerBefore = agentRunners.get(baseKey);
+    const teamBRunnerBefore = agentRunners.get(teamBKey);
+    const teamARunnerBefore = agentRunners.get(teamAKey);
+    // 占住甲队作用域的活跃表（真实 executeTask + 假 child——回合在跑，busy=true）
+    await agentRunners.get(teamAKey)!.executeTask({
+      taskId: null,
+      executionSessionId: 'sess-busy',
+      body: '占位回合',
+      streamSessionId: 'ss-busy-cap',
+    });
+    expect(agentRunners.get(teamAKey)!.busy).toBe(true);
+
+    await requestRespawnForTeamScopes(TEAM_A);
+
+    // 绝不 mid-turn 杀回合：旧 runner 对象不变，条目进队列；别队 / 基础零波及
+    expect(agentRunners.get(teamAKey)).toBe(teamARunnerBefore);
     expect(__pendingScopeRespawnForTest()).toContain(teamAKey);
     expect(__pendingScopeRespawnForTest()).not.toContain(teamBKey);
     expect(__pendingScopeRespawnForTest()).not.toContain(baseKey);
+    expect(agentRunners.get(teamBKey)).toBe(teamBRunnerBefore);
+    expect(agentRunners.get(baseKey)).toBe(baseRunnerBefore);
 
-    await __drainRespawnQueueForTest(INST);
-
-    expect(agentRunners.get(teamAKey)).toBeDefined();
-    expect(agentRunners.get(teamAKey)).not.toBe(teamARunnerBefore); // 甲队作用域换芯重建
-    expect(agentRunners.get(teamBKey)).toBe(teamBRunnerBefore); // 乙队作用域不动
-    expect(agentRunners.get(baseKey)).toBe(baseRunnerBefore); // 基础作用域不动
+    // 基础边沿不排干团队作用域条目（评审 Important 1）；自己的边沿才重建
+    await __drainRespawnQueueForTest(INST); // scope 缺省 = 基础作用域
+    expect(agentRunners.get(teamAKey)).toBe(teamARunnerBefore);
+    expect(__pendingScopeRespawnForTest()).toContain(teamAKey);
+    await __drainRespawnQueueForTest(INST, { instanceId: INST, teamId: TEAM_A });
+    expect(agentRunners.get(teamAKey)).not.toBe(teamARunnerBefore);
     expect(__pendingScopeRespawnForTest()).toEqual([]);
   });
 
-  it('team:delete：先停该队活作用域再删行——作用域消失、sessions.team_id 置 NULL、能力行清空、基础作用域不受影响', async () => {
+  it('team:delete：先停后删——挂团会话任务转 paused、在途链落定、作用域消失、team_id 置 NULL、能力行清空、基础作用域不受影响', async () => {
     const { baseKey, teamAKey } = seedThreeScopes();
     const sess = insertSession({ workspaceId: WS, title: '甲队会话', sessionType: 'collab', teamId: TEAM_A });
     addTeamCapability(TEAM_A, 'skill', 'skill-a');
     expect(teamCapabilityCount(TEAM_A)).toBe(1);
+
+    // 「先停后删」次序回归锁（评审 Important 3）：挂团会话的 in_progress 任务 +
+    // 该会话的在途链。若 handler 改成先删后停，FK 已把 team_id 置 NULL——任务
+    // 暂停（teamFilter=teamId）零命中、链止损（teamIdForSession ≠ teamId）零命中，
+    // 任务永远卡 in_progress、链 233 秒后被 sweepDead 误判心跳超时。本用例红 = 次序回归。
+    const task = insertTaskWithRelations(
+      { workspaceId: WS, title: 'T-del-order', creatorUserId: '@o', assigneeAgentId: INST },
+      {},
+    );
+    updateTask(task.id, { status: 'in_progress', executionSessionId: sess.id });
+    const chainId = 'T-del-chain';
+    ledgerInsertDispatch({
+      taskId: chainId,
+      body: '解散前在途链',
+      pmAssignmentId: INST_PEER,
+      subAssignmentId: INST,
+      sessionId: sess.id,
+    });
+    dispatchRegistry.register({
+      taskId: chainId,
+      pmAssignmentId: INST_PEER,
+      subAssignmentId: INST,
+      sessionId: sess.id,
+      isFollowupRound: true,
+    });
+
+    // 链落定经 notifyAgentStopped → agentStopHandler：生产由 bootstrap 绑定
+    // settleChainsOnAgentStop；本文件替身了 ensureRouterService，按生产形状绑定真实方法
+    const svc = new RouterService({ runners: new Map() });
+    setAgentStopHandler((instanceId, trigger, teamFilter) =>
+      svc.settleChainsOnAgentStop(instanceId, trigger, teamFilter),
+    );
 
     const handler = ipcHandlers.get('team:delete');
     expect(handler).toBeDefined();
     const res = await handler!(null, TEAM_A);
     expect(res).toEqual({ ok: true });
 
+    // 先停（作用域级）的后半程全部发生：任务按 teamFilter 转 paused、链落定
+    expect(getTask(task.id)!.status).toBe('paused');
+    expect(dispatchRegistry.get(chainId)?.status).toBe('done');
     // 该队活作用域消失（先停后删——D3）
     expect(agentRunners.has(teamAKey)).toBe(false);
     expect(agentWarmPools.has(teamAKey)).toBe(false);
@@ -299,23 +375,29 @@ describe('团队能力生效路径（T7）', () => {
     expect(getDb().prepare('SELECT 1 FROM teams WHERE id = ?').get(TEAM_A)).toBeUndefined();
   });
 
-  it('team:addCapability / removeCapability 写成功登记换芯；能力不合法被拒时不登记', async () => {
+  it('team:addCapability / removeCapability：写成功即换芯（await 到空闲作用域立即重建）；不合法被拒时零动作', async () => {
     const { teamAKey } = seedThreeScopes();
+    const teamARunnerBefore = agentRunners.get(teamAKey);
     const addHandler = ipcHandlers.get('team:addCapability');
     const removeHandler = ipcHandlers.get('team:removeCapability');
     expect(addHandler).toBeDefined();
     expect(removeHandler).toBeDefined();
 
-    // 不合法（未安装技能）→ 拒绝且零登记
+    // 不合法（未安装技能）→ 拒绝且零副作用（runner 不动、零登记）
     await expect(addHandler!(null, TEAM_A, 'skill', 'skill-nope')).rejects.toThrow(/技能未安装/);
+    expect(agentRunners.get(teamAKey)).toBe(teamARunnerBefore);
     expect(__pendingScopeRespawnForTest()).toEqual([]);
 
-    // 写成功 → 该团队活作用域的运行键进换芯队列
+    // 写成功（handler await 到换芯完成）：空闲作用域立即重建，零登记残留
     await addHandler!(null, TEAM_A, 'skill', 'skill-a');
-    expect(__pendingScopeRespawnForTest()).toContain(teamAKey);
+    expect(agentRunners.get(teamAKey)).toBeDefined();
+    expect(agentRunners.get(teamAKey)).not.toBe(teamARunnerBefore);
+    expect(__pendingScopeRespawnForTest()).toEqual([]);
 
-    // 删能力同样登记换芯（§6.3 生效与失效同通道）
+    // 删能力同样立即换芯（生效与失效同通道）
+    const runnerAfterAdd = agentRunners.get(teamAKey);
     await removeHandler!(null, TEAM_A, 'skill', 'skill-a');
-    expect(__pendingScopeRespawnForTest()).toContain(teamAKey);
+    expect(agentRunners.get(teamAKey)).not.toBe(runnerAfterAdd);
+    expect(__pendingScopeRespawnForTest()).toEqual([]);
   });
 });

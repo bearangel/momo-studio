@@ -508,9 +508,9 @@ export function registerAgentHandlers(): void {
   });
 
   // ─── 团队附加能力（2026-12-01 团队作用域设计 §8）─────────────────────────
-  // DB 写入 + 生效登记两步：写成功后让该团队的活作用域在回合归零边沿换芯
-  //（requestRespawnForTeamScopes——设计 §6.3；尚未建立的作用域首次 spawn
-  // 自然读到新能力，不登记）。
+  // DB 写入 + 生效两步：写成功后让该团队的活作用域换芯（requestRespawnForTeamScopes
+  // ——空闲作用域立即换芯，回合在跑的登记等它自己的归零边沿；尚未建立的作用域
+  // 首次 spawn 自然读到新能力，不处理）。
 
   ipcMain.handle('team:listCapabilities', async (_evt, teamId: string) => {
     return listTeamCapabilities(teamId);
@@ -520,8 +520,9 @@ export function registerAgentHandlers(): void {
     'team:addCapability',
     async (_evt, teamId: string, type: TeamCapabilityType, ref: string) => {
       addTeamCapability(teamId, type, ref);
-      // 写成功才登记（校验抛错零副作用、零登记）
-      requestRespawnForTeamScopes(teamId);
+      // 写成功才换芯（校验抛错零副作用、零登记）；await 到换芯完成——空闲作用域
+      // 立即生效，回合在跑的登记等归零（handler 本就是 async）
+      await requestRespawnForTeamScopes(teamId);
       return { ok: true } as const;
     },
   );
@@ -530,7 +531,7 @@ export function registerAgentHandlers(): void {
     'team:removeCapability',
     async (_evt, teamId: string, type: TeamCapabilityType, ref: string) => {
       removeTeamCapability(teamId, type, ref);
-      requestRespawnForTeamScopes(teamId);
+      await requestRespawnForTeamScopes(teamId);
       return { ok: true } as const;
     },
   );

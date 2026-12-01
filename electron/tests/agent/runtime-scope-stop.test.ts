@@ -330,7 +330,7 @@ describe('任务暂停按作用域过滤（pauseRunningTasksForAgent teamFilter�
 });
 
 describe('在途链止损按作用域过滤（settleChainsOnAgentStop teamFilter，D9）', () => {
-  it('B 团队过滤器只落定挂团会话的链；缺省（成员级）不过滤', () => {
+  it('B 作用域级停止经真实入口两跳透传：只落定挂团会话的链；成员级（缺省）不过滤', async () => {
     seedBothScopes();
     const sTeam = createCollabSession(WS, null, { type: 'team', teamId: TEAM });
     const sBase = createCollabSession(WS, null, { type: 'agent', instanceId: INST });
@@ -341,20 +341,29 @@ describe('在途链止损按作用域过滤（settleChainsOnAgentStop teamFilter
 
     const runner = mkRunner();
     const svc = new RouterService({ runners: new Map([[INST_PM, runner]]) });
+    // 生产接线形状（评审 Important 4）：bootstrap 把 RouterService 方法按三参原样
+    // 绑到模块级停止处理器——本用例经真实 stopAgentRuntime 入口驱动，两跳
+    //（notifyAgentStopped 第三参 → 处理器第三参）任一漏传即退化成全量止损，本条红
+    setAgentStopHandler((instanceId, trigger, teamFilter) =>
+      svc.settleChainsOnAgentStop(instanceId, trigger, teamFilter),
+    );
 
     // 停团队作用域：只有挂团会话的链落定，基础会话在途的链不动
-    svc.settleChainsOnAgentStop(INST, { by: 'system', cause: '团队解散' }, TEAM);
+    await stopAgentRuntime(
+      { kind: 'scope', scope: { instanceId: INST, teamId: TEAM } },
+      { by: 'system', cause: '团队解散' },
+    );
     expect(dispatchRegistry.get(chainTeam)?.status).toBe('done');
     expect(dispatchRegistry.get(chainBase)?.status).toBe('in_flight');
 
     // 成员级停止（teamFilter 缺省 = undefined）：不过滤，余链照常落定
-    svc.settleChainsOnAgentStop(INST, { by: 'system', cause: '团队解散' });
+    await stopAgentRuntime({ kind: 'member', instanceId: INST }, { by: 'system', cause: '团队解散' });
     expect(dispatchRegistry.get(chainBase)?.status).toBe('done');
   });
 });
 
-describe('换芯队列两态（pendingScopeRespawn，§4.6）', () => {
-  it('A-3 团队能力变更换芯：只登记团队作用域；排干后该作用域重建（新 runner 对象），基础作用域对象不变', async () => {
+describe('换芯队列两态（pendingScopeRespawn，§4.6 + T7 评审裁定 1/2）', () => {
+  it('A-3 busy 作用域登记等自己的归零边沿：别的边沿不排干（Important 1 锁），自己的边沿重建（旧 runner !== 新 runner）', async () => {
     const { baseKey, teamKey } = seedBothScopes();
     const baseRunnerBefore = agentRunners.get(baseKey);
     const basePoolBefore = agentWarmPools.get(baseKey);
@@ -362,20 +371,36 @@ describe('换芯队列两态（pendingScopeRespawn，§4.6）', () => {
     expect(baseRunnerBefore).toBeDefined();
     expect(teamRunnerBefore).toBeDefined();
 
-    // 登记换芯：只登记该团队的活作用域（含键判定），基础作用域不登记
-    requestRespawnForTeamScopes(TEAM);
+    // 占住团队作用域的活跃表（真实 executeTask + 假 child——回合在跑，busy=true）
+    await agentRunners.get(teamKey)!.executeTask({
+      taskId: null,
+      executionSessionId: 'sess-busy',
+      body: '占位回合',
+      streamSessionId: 'ss-busy-scope-stop',
+    });
+    expect(agentRunners.get(teamKey)!.busy).toBe(true);
+
+    // 登记换芯：busy 作用域走登记（裁定 2——绝不 mid-turn 杀回合）
+    await requestRespawnForTeamScopes(TEAM);
     expect(__pendingScopeRespawnForTest()).toContain(teamKey);
     expect(__pendingScopeRespawnForTest()).not.toContain(baseKey);
+    expect(agentRunners.get(teamKey)).toBe(teamRunnerBefore);
+    expect(agentRunners.get(baseKey)).toBe(baseRunnerBefore);
 
-    // idle 边沿排干：作用域级 stop+拉起经真实 ensureMemberRuntime（spawn 边界已替身）
-    await __drainRespawnQueueForTest(INST);
+    // 基础作用域的归零边沿（评审 Important 1 回归锁）：不排干团队作用域的条目——
+    // 否则别的边沿会把回合在跑的团队作用域 mid-turn 杀掉
+    await __drainRespawnQueueForTest(INST); // scope 缺省 = 基础作用域
+    expect(__pendingScopeRespawnForTest()).toContain(teamKey);
+    expect(agentRunners.get(teamKey)).toBe(teamRunnerBefore);
 
+    // 团队作用域自己的归零边沿：重建（旧 runner 已销毁、新 runner 重建），
+    // 基础作用域对象未变，队列清空
+    await __drainRespawnQueueForTest(INST, { instanceId: INST, teamId: TEAM });
     const teamRunnerAfter = agentRunners.get(teamKey);
     expect(teamRunnerAfter).toBeDefined();
-    expect(teamRunnerAfter).not.toBe(teamRunnerBefore); // 旧 runner 已销毁、新 runner 重建
-    expect(agentRunners.get(baseKey)).toBe(baseRunnerBefore); // 基础作用域对象未变
+    expect(teamRunnerAfter).not.toBe(teamRunnerBefore);
+    expect(agentRunners.get(baseKey)).toBe(baseRunnerBefore);
     expect(agentWarmPools.get(baseKey)).toBe(basePoolBefore);
-    // 队列已清空
     expect(__pendingScopeRespawnForTest()).toEqual([]);
     // 重建走真实注册路径：成员在线态被 startAgentRuntime 写回 1
     expect(lastRunningOf(INST)).toBe(1);
