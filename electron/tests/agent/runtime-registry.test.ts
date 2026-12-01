@@ -43,8 +43,12 @@ import {
   destroyAllTaskDrivenRuntimes,
   destroyTaskDrivenRuntime,
   stopAgentRuntime,
+  liveScopesOfMember,
+  liveScopesOfTeam,
   __clearRuntimeRegistryForTest,
 } from '../../src/main/agent/runtime-registry';
+import { baseScope } from '../../src/main/agent/runtime-scope';
+import { ensureMemberRuntime } from '../../src/main/agent/start-chain';
 import type { AgentRuntimeOpts } from '../../src/main/agent/runtime-config';
 import type { AgentDefinition } from '../../src/main/agent/types';
 import type { AgentRunner } from '../../src/main/agent/agent-runner';
@@ -365,6 +369,81 @@ describe('runtime-registry', () => {
         .prepare('SELECT last_running FROM workspace_agent_members WHERE instance_id = ?')
         .get(instId) as { last_running: number };
       expect(row.last_running).toBe(0);
+    });
+  });
+
+  // ─── 团队作用域（2026-12-01 团队作用域设计 §4.2，T5 评审补）───────────────
+  // 注册表键契约变更的回归锁：基础作用域键 = instanceId（既有 14 例已锁），
+  // 团队作用域键 = `${instanceId}@${teamId}`（本组新锁）——「团队作用域纯增量」
+  // 与「销毁成员 = 销毁其全部作用域」「枚举只认注册表活键（D8）」三件事。
+
+  describe('团队作用域注册表（runtimeKey 契约）', () => {
+    it('startAgentRuntime(团队作用域)：inst@t1 同时入两 Map，基础键不被占，spawn 身份仍是 instanceId', async () => {
+      const instId = 'inst-team-1';
+      const opts = mkMinimalOpts(instId, '@bot-team-1:home');
+      await startAgentRuntime(opts, { instanceId: instId, teamId: 't1' });
+
+      expect(agentRunners.has(`${instId}@t1`)).toBe(true);
+      expect(agentWarmPools.has(`${instId}@t1`)).toBe(true);
+      // 团队作用域纯增量：基础作用域键不被占（该成员基础运行时未注册）
+      expect(agentRunners.has(instId)).toBe(false);
+      expect(agentWarmPools.has(instId)).toBe(false);
+      // 子进程身份不变：spawn 仍按 instanceId（裁定红线），变的只是注册表键
+      expect(vi.mocked(spawnForAgent).mock.calls[0]![0].assignmentId).toBe(instId);
+    });
+
+    it('destroyTaskDrivenRuntime(成员)：基础 + 团队两作用域都销毁，其他成员不受影响', async () => {
+      const opts = mkMinimalOpts('inst-dual', '@bot-dual:home');
+      await startAgentRuntime(opts); // 基础作用域
+      await startAgentRuntime(opts, { instanceId: 'inst-dual', teamId: 't1' }); // 团队作用域
+      await startAgentRuntime(mkMinimalOpts('inst-other', '@bot-other:home'), {
+        instanceId: 'inst-other',
+        teamId: 't2',
+      });
+
+      const runnerDual = agentRunners.get('inst-dual@t1')!;
+      const poolDual = agentWarmPools.get('inst-dual@t1')!;
+      const destroySpy = vi.spyOn(runnerDual, 'destroy');
+      const destroyAllSpy = vi.spyOn(poolDual, 'destroyAll');
+
+      destroyTaskDrivenRuntime('inst-dual');
+
+      // 销毁语义 =「该成员的全部运行时」：基础键与团队键都出 Map，destroy/destroyAll 各一次
+      expect(destroySpy).toHaveBeenCalledOnce();
+      expect(destroyAllSpy).toHaveBeenCalledOnce();
+      expect(agentRunners.has('inst-dual@t1')).toBe(false);
+      expect(agentWarmPools.has('inst-dual@t1')).toBe(false);
+      expect(agentRunners.has('inst-dual')).toBe(false);
+      expect(agentWarmPools.has('inst-dual')).toBe(false);
+      // 其他成员的作用域不误伤
+      expect(agentRunners.has('inst-other@t2')).toBe(true);
+      expect(agentWarmPools.has('inst-other@t2')).toBe(true);
+    });
+
+    it('liveScopesOfMember / liveScopesOfTeam：只认注册表活键（D8），空团队返回空数组', async () => {
+      await startAgentRuntime(mkMinimalOpts('inst-ls', '@bot-ls:home'));
+      await startAgentRuntime(mkMinimalOpts('inst-ls', '@bot-ls:home'), {
+        instanceId: 'inst-ls',
+        teamId: 't1',
+      });
+      await startAgentRuntime(mkMinimalOpts('inst-ls2', '@bot-ls2:home'), {
+        instanceId: 'inst-ls2',
+        teamId: 't1',
+      });
+
+      const scopes = liveScopesOfMember('inst-ls');
+      expect(scopes).toHaveLength(2);
+      expect(scopes.some((s) => s.teamId === null)).toBe(true); // 基础作用域在内
+      expect(scopes.some((s) => s.teamId === 't1')).toBe(true);
+
+      expect(liveScopesOfTeam('t1').map((s) => s.instanceId).sort()).toEqual(['inst-ls', 'inst-ls2']);
+      // 活键全部解析出 teamId = 't1'（不混入基础作用域）
+      expect(liveScopesOfTeam('t1').every((s) => s.teamId === 't1')).toBe(true);
+      expect(liveScopesOfTeam('team-nope')).toEqual([]);
+    });
+
+    it('ensureMemberRuntime 作用域与成员不一致 → 首行抛错（守卫，不触 DB）', async () => {
+      await expect(ensureMemberRuntime('x', baseScope('y'))).rejects.toThrow('作用域与成员不一致');
     });
   });
 });
