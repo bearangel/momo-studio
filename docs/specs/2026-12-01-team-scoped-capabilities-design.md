@@ -1,6 +1,6 @@
 # 2026-12-01 团队附加能力（按会话作用域的运行时）设计
 
-> 状态：**待审批**（2026-12-01 起草）
+> 状态：**已批准并实施**（用户 2026-12-01 审批，原话「整体没有问题」；同日深夜至 12-02 在分支 `feat/team-scoped-capabilities` 实施，P1 数据层 → T5 作用域基础 → T6 路由 → T7 启停与生效 → T8 界面 → T9 回归锁）。实施期修订见附录 C（D14–D19），其中 D15 修订了 §4.6 的换芯时机。
 > 触发：用户提出「团队能否附加 skill 与 MCP——让团队具备扩张能力，而不用逐个改 agent」。
 > 相关设计：`2026-08-31-agent-team-session-redesign.md`（v25 团队/成员/双会话）、`2026-08-23-v2.0.0-platform-refactor-design.md`（task-driven runtime 与 WarmPool）。
 > 文中「用户裁定」＝用户在对话里明确决定的；「设计者裁定」＝设计者替用户做的决定，用户可否决，实施期不得再改。汇总见附录 A。
@@ -77,8 +77,8 @@ interface RuntimeScope {
   instanceId: string;      // 成员实例（不变，仍作为子进程身份与 DB 归属）
   teamId: string | null;   // null = 基础作用域
 }
-// 运行键：单点派生，全仓唯一
-runtimeKey(scope) = `${scope.instanceId}@${scope.teamId ?? 'base'}`
+// 运行键：单点派生，全仓唯一（实施期修订 D16：基础作用域的键就是 instanceId 本身）
+runtimeKey(scope) = scope.teamId === null ? scope.instanceId : `${scope.instanceId}@${scope.teamId}`
 ```
 
 - **子进程身份不变**：`AGENT_CONFIG.agentAssignmentId` 仍是 `instanceId`，DB 里的 `assignee_agent_id` / `session_members.instance_id` 一律仍是 `instanceId`。变的只是**主进程内存侧的注册表键与回调载荷里的运行键**。
@@ -134,11 +134,13 @@ resolveScopeForSession(sessionId, instanceId): RuntimeScope   // 主进程单点
 | 条目 | 何时登记 | 作用面 |
 |---|---|---|
 | `member` | **自改类 op**（`OpContext` 只有 `callerInstanceId`、拿不到会话，`resource-ops.ts:57`）——与既有「绝不 mid-call 杀自己」的回合归零语义一致 | 该成员的全部活作用域 + 基础作用域 |
-| `scope` | 团队能力增删（§6.3） | 单个团队作用域 |
+| `scope` | 团队能力增删（§6.3）时，该团队**有活跃回合**的活作用域 | 单个团队作用域 |
 
 - 两类都在**回合归零边沿**执行（`drainRespawnQueue`）。
 - 成员能力/模型变更、插件重载、workspace 配置变更**不走本队列**——它们是外部动作，保持今天的「立即生效」（§4.7）。
 - 自改类操作不需要给 `OpContext` 补 sessionId：按 `member` 全量换芯即可，代价只是多换几个空闲进程。
+- **实施期修订 D14**：作用域级条目只在**该作用域自己**的归零边沿排干（`onIdle` 带上本 runner 的作用域）——同成员其他作用域归零不得提前触发，否则会 mid-turn 杀掉正在跑的团队作用域。成员级条目不变（本就是「该成员任一作用域归零」触发，停的是全部）。
+- **实施期修订 D15（修订本节与 §6.3）**：团队能力增删时，**已空闲的活作用域立即换芯**（`requestRespawnForTeamScopes` 为 async，IPC handler `await`），只有有活跃回合的才登记到归零边沿。不补这一条，用户加完能力后的第一条消息会落在旧工具面上。
 
 ### 4.7 非团队配置变更的传播
 
@@ -213,7 +215,7 @@ CREATE INDEX idx_sessions_team ON sessions(team_id);
 
 | 动作 | 数据写入 | 对模型生效 |
 |---|---|---|
-| 团队加技能/MCP | `team_capabilities` 插行 | 该团队的**活作用域**逐个登记换芯（`scope` 条目，回合归零边沿 stop+拉起，`runtime-registry.ts:277`）；未建立的作用域首次 spawn 自然读到新能力 |
+| 团队加技能/MCP | `team_capabilities` 插行 | 该团队的**活作用域**：空闲的**立即换芯**（D15），有活跃回合的登记到它自己的归零边沿换芯（`scope` 条目，D14）；未建立的作用域首次 spawn 自然读到新能力 |
 | 团队删能力 | 删行 | 同上 |
 | 团队成员变化 | `team_members` | 已建会话不变（快照）；新建会话按新成员 |
 | 团队解散 | 删 `teams` 行 | 先停该队全部活作用域（`{kind:'scope'}`，system 触发「团队解散」）→ `session.team_id` 置 NULL → 下次派发按基础作用域拉起 |
@@ -349,3 +351,19 @@ CREATE INDEX idx_sessions_team ON sessions(team_id);
 | 4 | 自改类 op 拿不到会话，作用域无法解析 | §4.6 两态队列 + D10 |
 | 5 | 队长 `create_task` 派出的任务落在哪个作用域 | §6.2 第三个写入点 + D11 + 锁 13 |
 | 6 | 懒拉起会不会把已停止成员拉回来并点亮在线 | §4.3 自动拉起段 + D13 |
+
+## 附录 C 实施期修订（2026-12-01/02，分支 `feat/team-scoped-capabilities`）
+
+以下为实施期由设计者做的裁定（均经任务评审核实），用户可否决：
+
+- **D16 基础作用域的运行键 = `instanceId` 本身**（修订 §4.1 的键形状）。只有团队作用域才带 `@<teamId>`。理由：路由里既有的按实例查找在无团队会话下零改动即正确，团队作用域是纯增量。已就地修订 §4.1。
+- **D17 `create_task` 只在「所在会话挂了团队」时才落 `source_session_id`**（§6.2 第三写入点的收窄）。普通会话维持「新建执行会话」的既有行为——本设计不顺带改变所有 agent 建任务的执行会话选择。锁：`tests/im/session-team-link.test.ts`。
+- **D18 RouterService 对「会话不存在」不回落**（§4.2 原文的落实细节）：`runnerFor` 得 undefined + warn，不静默回落基础作用域；`sessions` 表不存在（只在没跑迁移的测试里出现）视为基础作用域、静默；其他读库故障 stderr 留痕后按「会话不存在」处理（先例 `runtime-roles.ts` 的 `tasksTablePresent`）。附带收紧：`routeDispatch` 的 runner 查找前移到校验之前后，未校验事件不再能触发进程拉起。既有「幽灵会话不阻塞派发」的测试夹具随新语义改为真实会话行。
+- **D14 作用域级换芯只在本作用域自己的归零边沿排干**（修订 §4.6）。任务评审发现：按成员取条目会让同成员其他作用域的归零边沿 mid-turn 杀掉正在跑的团队作用域。
+- **D15 已空闲的活作用域立即换芯**（修订 §4.6 / §6.3）。任务评审发现：只登记到归零边沿的话，空闲的团队作用域要等下一次回合结束才换芯，用户加完能力后的第一条消息会落在旧工具面上。
+- **D19 `task/resume.ts` 续跑在执行会话行缺失时回落基础作用域**（`scopeForSession(...) ?? baseScope(...)`，与 §4.2 的「不回落」不对称）。只为保留「无执行会话的任务保持原行为」；只在会话行被删的竞态下可达。整分支评审再议。
+
+实施后带着的已知限制（任务评审登记、留待整分支评审分诊）：
+- 立即换芯循环对并发停止无复核：`liveScopesOfTeam` 快照只取一次，循环逐个 `await`（生产秒级窗口）；窗口内若成员级停止或团队解散，可能把刚停的作用域重新拉起、对已解散团队留下孤儿 runner。改法：每次换芯前复核该作用域仍在注册表。
+- 任何停止路径与 `routeUserChat` 取到旧 runner 后跨过一次停止，旧池的 `acquire` 会冷启动一个不在注册表里的子进程（靠常驻空闲计时器兜底回收）——既有暴露面，非本设计引入。
+- 立即换芯经 `stopAgentRuntime({kind:'scope'})` 会把并发闸门里排队未开跑的链一并落定（回执「可续派」，续派即带新能力）。
