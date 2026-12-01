@@ -31,7 +31,7 @@ const api = {
 beforeEach(() => {
   vi.clearAllMocks();
   mirrorResultCb = undefined;
-  (globalThis as unknown as { window: { api: typeof api } }).window = { api };
+  (globalThis as unknown as { window: { api: typeof api } }).window.api = api;
   api.hub.snapshotBuildUpload.mockResolvedValue(UPLOAD_RESULT);
   api.hub.mirrorWorkspace.mockResolvedValue({ accepted: true, mirrorId: 'mir-1' });
   useHubMirrorStore.getState().openWizard('g1', '分布式研发组');

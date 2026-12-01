@@ -77,7 +77,11 @@ function wrapNamespace(raw: object): object {
   return copy;
 }
 
-// Proxy so tests can swap window.api at runtime (via Object.assign(globalThis, { window: { api: mock } }))
+// Proxy 每次读 globalThis.window.api——测试换桩的安装方式一律用 `window.api = mock`
+// （test-setup.ts 把 window.api 装成存取器：赋值即冻结命名空间对象，防「安装后替换
+// 成员」静默空转）。不要整体替换 globalThis.window（如 globalThis.window = { api }）
+// ——那是裸对象上的数据属性，绕过存取器，冻结保护失效（2026-12-01 曾有 11 个
+// 测试文件这么写，已全部迁移）。
 export const ipc: ApiSurface = new Proxy({} as ApiSurface, {
   get(_target, prop: string) {
     const value = (globalThis as { window: { api: ApiSurface } }).window.api[

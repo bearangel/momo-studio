@@ -6,6 +6,18 @@
 // window.api 之后再替换 mockApi.<命名空间>.<成员>」发生在拷贝之后，对组件不可见，
 // 用例静默空转：2026-11-30 ResumeNotice 一个用例因此空转 11 天才被发现。
 // 冻结后「安装后再替换成员」立刻抛 TypeError，这类写法在赋值那一刻就暴露。
+//
+// 保证范围：只覆盖经 `window.api = …` 安装的桩。不要整体替换 `globalThis.window`
+// （`globalThis.window = { api }` / `Object.assign(globalThis, { window: … })`）——
+// 那是裸对象上的数据属性，绕过本存取器，冻结保护失效（曾有 11 个测试文件这么写，
+// 2026-12-01 已全部迁移）。
+//
+// 安装后想改桩怎么办：① 在 `window.api = {…}` 赋值之前改成员——但只对本次新建的
+// 对象成立：模块级 mockApi 若在 beforeEach 里反复改成员再重装，第二次起
+// mockApi.<ns> 已被上次安装冻结，须每测新建桩对象、或改用 ② vi.fn 的 mock*
+// 方法（mockResolvedValue 等改 mock 内部状态，不受冻结影响）。
+// 附带效应：冻结使原始成员描述符变不可写，wrapNamespace 拷贝出的 ipc.<ns> 成员
+// （保留原 writable）也随之不可写——「安装后经 ipc.<ns> 赋值替换」同样抛 TypeError。
 // 只冻结顶层命名空间对象、不递归；vi.fn() 成员不受影响（mockResolvedValue 等
 // 配置方法改的是 mock 内部状态，不是属性）。
 import '@testing-library/jest-dom/vitest';

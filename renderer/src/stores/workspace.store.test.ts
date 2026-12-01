@@ -44,7 +44,7 @@ const mockApi = {
 };
 
 beforeEach(() => {
-  Object.assign(globalThis, { window: { api: mockApi } });
+  (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
   // 持久化用例先例（theme.store）：每个用例前清空 localStorage，隔离持久键
   localStorage.clear();
   // 重置 store 状态，保证测试间隔离（closedIds 会话级状态一并复位）

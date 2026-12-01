@@ -36,7 +36,7 @@ const mockApi = {
 beforeEach(() => {
   vi.clearAllMocks();
   groupChangedCb = undefined;
-  (globalThis as unknown as { window: { api: typeof mockApi } }).window = { api: mockApi };
+  (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
   mockApi.hub.groupList.mockResolvedValue({ groups: [GROUP] });
   useHubGroupStore.setState({ groups: [], loading: false, error: null, inviteCodes: {} });
 });

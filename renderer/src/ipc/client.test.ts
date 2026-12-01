@@ -114,7 +114,7 @@ describe('wrapNamespace contextBridge descriptor 保真（真机白屏回归锁�
     Object.defineProperty(ns, 'getInfo', {
       value: () => 42, writable: false, configurable: false, enumerable: true,
     });
-    (globalThis as { window: { api: unknown } }).window = { api: { system: ns } };
+    (globalThis as { window: { api: unknown } }).window.api = { system: ns };
     // Proxy 方案在此处直接 TypeError；拷贝方案应正常返回包装
     expect(() => ipc.system.getInfo()).not.toThrow();
     expect(ipc.system.getInfo()).toBe(42);
