@@ -3,8 +3,10 @@
 // migration v31 三列 + 预设种子 + thinking_json 读写 + listModels 富化（spec §3/§6/§7.2）。
 // DB 隔离沿用仓库既定模式：AP_USER_DATA_DIR 临时目录 + getDb() 单例 + closeDb() 复位。
 // keychain mock：createProvider 走 setSecret，测试环境无 keytar。
-// 2026-12-01 增补（kind 能力位 spec §5.2/§5.5）：resolveModelKind 四层链 +
-// listProviderModels 的 kind / kindOverride / effectiveVision 富化。
+// 2026-12-01 增补（kind 能力位 spec §5.2/§5.5）：resolveModelKind 四层链（DB 路径，
+// 真实预设表）+ resolveKindFromContext 内核纯函数的层序 / 脏值形态 + listProviderModels
+// 的 kind / kindOverride / effectiveVision 富化。预设表层不 mock——与正则结论相反的
+// 条目只在纯函数层用手搓 PresetModel 造（评审 fix loop 1：撤文件级 vi.mock）。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -16,52 +18,14 @@ vi.mock('../../src/main/storage/keychain', () => ({
   deleteSecret: vi.fn(async () => undefined),
 }));
 
-// ─── 「预设压正则」层序锁的假预设（kind 能力位 spec §5.2）────────────────────
-// 真实预设表里带 kind 的条目（embedding-3 / text-embedding-3-* / gte-rerank-v2）
-// 名字与正则结论全部一致，锁不住「预设层先于正则」的层序——只有一条结论相反的
-// 条目才能分辨对错。只对这一个假 key 注入，其余 key 原样委托真实预设表：换掉的
-// 是静态目录数据，createProvider → seedPresetModels → listProviderModels /
-// resolveModelKind 全链路都是真实实现。
-const { KIND_FLIP_KEY, kindFlipPreset } = vi.hoisted(
-  (): { KIND_FLIP_KEY: string; kindFlipPreset: ProviderPreset } => {
-    const key = 'kind-flip-test';
-    const entry = (id: string, kind?: ModelKind): PresetModel => ({
-      id, contextWindow: 1_000, outputTokens: 1_000, reasoning: { kind: 'none' }, ...(kind ? { kind } : {}),
-    });
-    return {
-      KIND_FLIP_KEY: key,
-      kindFlipPreset: {
-        key, name: 'Kind 层序测试', baseUrl: 'https://kind-flip.test/v1',
-        platform: 'openai', thinkingWire: 'effort',
-        models: [
-          // 名字正则判 embedding，预设显式 chat → 预设层结论生效
-          entry('embed-named-chat', 'chat'),
-          // 名字正则判不出，预设显式 rerank → 预设层结论生效
-          entry('plain-named-rerank', 'rerank'),
-          // 预设条目未标注 kind → 预设层无结论，落到正则层
-          entry('embed-named-unkind'),
-        ],
-      },
-    };
-  },
-);
-vi.mock('../../src/main/llm/provider-presets', async (importOriginal) => {
-  const actual =
-    await importOriginal<typeof import('../../src/main/llm/provider-presets')>();
-  return {
-    ...actual,
-    getProviderPreset: (key: string) =>
-      key === KIND_FLIP_KEY ? kindFlipPreset : actual.getProviderPreset(key),
-  };
-});
-
-import type { ModelKind, PresetModel, ProviderPreset } from '../../src/main/llm/provider-presets';
+import type { ModelKind, PresetModel } from '../../src/main/llm/provider-presets';
 import { getProviderPreset } from '../../src/main/llm/provider-presets';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import {
   createProvider,
   listProviders,
   listProviderModels,
+  resolveKindFromContext,
   resolveModelKind,
   setProviderModelThinking,
   seedPresetModels,
@@ -180,9 +144,59 @@ describe('listProviderModels 富化：reasoning + effectiveWindow（服务端单
 });
 
 // ─── kind 能力位（spec 2026-12-01-model-kind-capability-design §5.2 / §5.5）────
-// resolveModelKind 四层链：provider_models.kind 列 → 预设表 PresetModel.kind →
-// 名字正则 lookupKindByName → 缺省 'chat'。每层各一条能分辨层序的用例。
-describe('resolveModelKind：四层 resolve 链（spec §5.2）', () => {
+// resolve 四层链：provider_models.kind 列 → 预设表 PresetModel.kind → 名字正则
+// lookupKindByName → 缺省 'chat'。层序与脏值形态在内核纯函数上直接断言（零 mock，
+// 手搓 PresetModel 造「预设与正则结论相反」的条目——真实预设表里没有这种条目，
+// DB 路径造不出来）；DB 入口 resolveModelKind / listProviderModels 用真实预设表
+// 各断言自己那层接线。预设条目查找两入口共用一对私有函数（presetForProvider /
+// findPresetModel），接线只写一处——列表路径的 effectiveVision 种子行用例
+// （列 NULL + 预设 vision:true → true）是它在真实数据上的证明。
+describe('resolveKindFromContext：resolve 内核纯函数的层序（spec §5.2）', () => {
+  const presetEntry = (kind?: ModelKind): PresetModel => ({
+    id: 'preset-entry', contextWindow: 1_000, outputTokens: 1_000, reasoning: { kind: 'none' },
+    ...(kind ? { kind } : {}),
+  });
+  // 无特征名：正则判不出
+  const plain = 'vendor-plain-model';
+  // 强特征名：正则判 embedding
+  const embedNamed = 'text-embedding-3-small';
+
+  it('层序：列值压预设 → 预设压正则 → 预设未标注落正则 → 三层无结论缺省 chat', () => {
+    // 列值压预设（双向：显式 rerank 压过预设 chat，显式 chat 压过预设 rerank）
+    expect(resolveKindFromContext('rerank', presetEntry('chat'), plain)).toBe('rerank');
+    expect(resolveKindFromContext('chat', presetEntry('rerank'), plain)).toBe('chat');
+    // 预设压正则：名字正则判 embedding，预设说 chat → chat；正则判不出，预设说 rerank → rerank
+    expect(resolveKindFromContext(null, presetEntry('chat'), embedNamed)).toBe('chat');
+    expect(resolveKindFromContext(null, presetEntry('rerank'), plain)).toBe('rerank');
+    // 预设条目未标注 = 本层无结论（不是「命中即 chat」）→ 落正则层
+    expect(resolveKindFromContext(null, presetEntry(), embedNamed)).toBe('embedding');
+    expect(resolveKindFromContext(null, presetEntry(), plain)).toBe('chat');
+    // 无预设条目 → 直接正则层
+    expect(resolveKindFromContext(null, null, embedNamed)).toBe('embedding');
+    expect(resolveKindFromContext(null, null, 'jina-reranker-v2')).toBe('rerank');
+    // 三层无结论 → 缺省 chat
+    expect(resolveKindFromContext(null, null, plain)).toBe('chat');
+  });
+
+  it('脏值形态（DB 路径造不出）：列缺失 undefined / 非字符串列值 / 预设显式 kind: undefined 键——一律视同 NULL 走链', () => {
+    // 列缺失（未跑 092 的库，SELECT 无 kind 列读出 undefined）：视同 NULL
+    expect(resolveKindFromContext(undefined, presetEntry('rerank'), plain)).toBe('rerank');
+    expect(resolveKindFromContext(undefined, null, embedNamed)).toBe('embedding');
+    expect(resolveKindFromContext(undefined, null, plain)).toBe('chat');
+    // 非字符串列值：数字 / 布尔 / 对象 / 数组——不得靠 typeof 碰巧相等或 toString 混进值域
+    for (const dirty of [0, 1, true, { kind: 'chat' }, ['chat']]) {
+      expect(resolveKindFromContext(dirty, presetEntry('rerank'), plain)).toBe('rerank');
+      expect(resolveKindFromContext(dirty, null, plain)).toBe('chat');
+    }
+    // 预设条目带显式 kind: undefined 键：与未标注同义，不是「有键就有结论」
+    const explicitUndefined: PresetModel = { ...presetEntry(), kind: undefined };
+    expect('kind' in explicitUndefined).toBe(true);
+    expect(resolveKindFromContext(null, explicitUndefined, embedNamed)).toBe('embedding');
+    expect(resolveKindFromContext(null, explicitUndefined, plain)).toBe('chat');
+  });
+});
+
+describe('resolveModelKind：DB 入口的四层 resolve 链（spec §5.2，真实预设表）', () => {
   const zhipu = {
     name: '智谱 GLM', baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
     apiKey: 'k', platform: 'openai' as const, presetKey: 'zhipu',
@@ -201,19 +215,6 @@ describe('resolveModelKind：四层 resolve 链（spec §5.2）', () => {
       `UPDATE provider_models SET kind = 'rerank' WHERE provider_id = ? AND model_id = 'glm-5.3'`,
     ).run(p.id);
     expect(resolveModelKind(p.id, 'glm-5.3')).toBe('rerank');
-  });
-
-  it('预设压正则：预设条目的 kind 先于名字正则；预设条目未标注 → 落到正则层', async () => {
-    const p = await createProvider({
-      name: 'Kind 层序', baseUrl: 'https://kind-flip.test/v1',
-      apiKey: 'k', platform: 'openai', presetKey: KIND_FLIP_KEY,
-    });
-    // 正则会判 embedding，预设说 chat → 预设层结论生效（正则在预设之后才轮得到）
-    expect(resolveModelKind(p.id, 'embed-named-chat')).toBe('chat');
-    // 正则判不出，预设说 rerank → 预设层结论生效
-    expect(resolveModelKind(p.id, 'plain-named-rerank')).toBe('rerank');
-    // 预设条目存在但未标注 kind：预设层无结论，不是「预设命中即 chat」——落正则层
-    expect(resolveModelKind(p.id, 'embed-named-unkind')).toBe('embedding');
   });
 
   it('正则命中：无预设的供应商，embed 名 → embedding、rerank 名 → rerank', async () => {

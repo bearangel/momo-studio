@@ -16,6 +16,7 @@ import {
   MODEL_KINDS,
   type ModelKind,
   type PresetModel,
+  type ProviderPreset,
   type ReasoningCapability,
   type ThinkingConfig,
 } from '../llm/provider-presets';
@@ -143,18 +144,36 @@ function normalizeKindColumn(raw: unknown): ModelKind | null {
 }
 
 /**
- * kind resolve 链（纯函数，两个入口共用——listProviderModels 已持有行与预设上下文，
- * 不逐行回查库；导出的 resolveModelKind 查库取上下文后同样调它）：
- *   provider_models.kind（先归一：值域外脏值视同 NULL）
- *   → 预设表 PresetModel.kind（条目未标注 = 本层无结论，不是「命中即 chat」）
+ * kind resolve 链内核（纯函数，零 IO；导出供层序 / 脏值形态的纯测试直接调用——
+ * 「预设与正则结论相反」的条目在真实预设表里不存在，DB 路径造不出来）。
+ * 两个读入口共用：listProviderModels 已持有行与预设上下文直接调；resolveModelKind
+ * 查库取上下文后同样调它：
+ *   provider_models.kind（先归一：值域外脏值 / 列缺失 undefined 视同 NULL）
+ *   → 预设表 PresetModel.kind（条目未标注或显式 undefined = 本层无结论，不是「命中即 chat」）
  *   → 名字正则 lookupKindByName（只判 embedding / rerank，不返回 chat）
  *   → 缺省 'chat'
  */
-function resolveKindFromContext(rowKind: unknown, presetModel: PresetModel | null, modelName: string): ModelKind {
+export function resolveKindFromContext(rowKind: unknown, presetModel: PresetModel | null, modelName: string): ModelKind {
   const override = normalizeKindColumn(rowKind);
   if (override !== null) return override;
   if (presetModel?.kind !== undefined) return presetModel.kind;
   return lookupKindByName(modelName) ?? 'chat';
+}
+
+/**
+ * 供应商 → 来源预设（presetKey 命中的 ProviderPreset；自定义供应商 / 未知 key → null）。
+ * 与 findPresetModel 成对：两个读入口（listProviderModels / resolveModelKind）的预设
+ * 接线只写这一处——预设条目查找在真实数据上只有列表路径能证明（带 kind 的预设条目
+ * 名字与正则结论全一致，resolveModelKind 自己的预设层在 DB 路径上分辨不出），
+ * 共用后列表路径的证明即覆盖两个入口。
+ */
+function presetForProvider(provider: ModelProvider | null): ProviderPreset | null {
+  return provider?.presetKey ? getProviderPreset(provider.presetKey) : null;
+}
+
+/** 预设内按模型 id 取条目（无预设 / 条目不存在 → null） */
+function findPresetModel(preset: ProviderPreset | null, modelId: string): PresetModel | null {
+  return preset?.models.find((m) => m.id === modelId) ?? null;
 }
 
 /**
@@ -361,9 +380,9 @@ export function listProviderModels(providerId: string): ProviderModel[] {
     .all(providerId) as ProviderModelRow[];
   const provider = getProvider(providerId);
   const platform = provider?.platform ?? 'openai';
-  const preset = provider?.presetKey ? getProviderPreset(provider.presetKey) : null;
+  const preset = presetForProvider(provider);
   const mapped = rows.map((row) => {
-    const presetModel = preset?.models.find((m) => m.id === row.model_id) ?? null;
+    const presetModel = findPresetModel(preset, row.model_id);
     const catalog = lookupModelLimits(platform, row.model_id);
     return {
       ...rowToProviderModel(row),
@@ -396,6 +415,7 @@ export function listProviderModels(providerId: string): ProviderModel[] {
  * 模型用途类别 resolve 单点（kind 能力位 spec §5.2）：四层链见 resolveKindFromContext。
  * 放本模块（读侧消费方 listProviderModels / opListModels 所在）而非 spawn-helpers——
  * 那边已 import 本模块，放过去即成环（spec §5.2 位置裁定）。
+ * 预设接线与 listProviderModels 共用 presetForProvider / findPresetModel，不另写一份。
  * 行不存在 = 无覆盖，照常走链不抛错：预设供应商尚未落行的条目给预设结论，
  * ghost provider 一路走到链尾（名字正则 → 缺省 chat）。
  */
@@ -404,9 +424,7 @@ export function resolveModelKind(providerId: string, modelId: string): ModelKind
   const row = db
     .prepare('SELECT kind FROM provider_models WHERE provider_id = ? AND model_id = ?')
     .get(providerId, modelId) as { kind: unknown } | undefined;
-  const provider = getProvider(providerId);
-  const preset = provider?.presetKey ? getProviderPreset(provider.presetKey) : null;
-  const presetModel = preset?.models.find((m) => m.id === modelId) ?? null;
+  const presetModel = findPresetModel(presetForProvider(getProvider(providerId)), modelId);
   return resolveKindFromContext(row?.kind, presetModel, modelId);
 }
 
