@@ -53,14 +53,41 @@ export function sameScope(a: RuntimeScope, b: RuntimeScope): boolean {
   return a.instanceId === b.instanceId && a.teamId === b.teamId;
 }
 
-/** 会话团队归属的单一读点：sessions.team_id；空串 / 行不存在 → undefined（区分「会话不存在」） */
+/** sessions 表是否存在（sqlite_master 元数据）。库本身打不开时无从判断——返回 true：
+ *  「库未初始化的静默」只认 sqlite_master 明确说没有表（先例 runtime-roles.ts 的 tasksTablePresent） */
+function sessionsTablePresent(): boolean {
+  try {
+    return (
+      getDb()
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'sessions'")
+        .get() !== undefined
+    );
+  } catch {
+    return true;
+  }
+}
+
+/** 会话团队归属的单一读点：sessions.team_id；空串 / 行不存在 → undefined（区分「会话不存在」）。
+ *  sessions 表不存在（没跑迁移的测试库）→ null（视为基础作用域，静默）；真实读库故障 →
+ *  stderr 单行留痕后按「会话不存在」处理（undefined，调用方放弃，不回落 base） */
 function sessionTeamId(sessionId: string): string | null | undefined {
   if (!sessionId) return undefined;
-  const row = getDb()
-    .prepare('SELECT team_id FROM sessions WHERE id = ?')
-    .get(sessionId) as { team_id: string | null } | undefined;
-  if (!row) return undefined;
-  return row.team_id;
+  try {
+    const row = getDb()
+      .prepare('SELECT team_id FROM sessions WHERE id = ?')
+      .get(sessionId) as { team_id: string | null } | undefined;
+    if (!row) return undefined;
+    return row.team_id;
+  } catch (err) {
+    // 库未初始化（sessions 表不存在）只出现在没跑迁移的测试环境——静默视为基础
+    // 作用域，不刷 stderr；生产里迁移先于任何 agent 回合执行，读库失败一律留痕
+    if (!sessionsTablePresent()) return null;
+    const message = err instanceof Error ? err.message : String(err);
+    process.stderr.write(
+      `会话作用域读库失败（按会话不存在处理）: sessionId=${sessionId} ${message}\n`,
+    );
+    return undefined;
+  }
 }
 
 /**

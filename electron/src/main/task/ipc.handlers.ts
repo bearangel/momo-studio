@@ -49,6 +49,8 @@ import { isTerminal } from '../storage/tasks/state-machine';
 import { isLocalExecution } from './is-local-execution';
 import { agentRunners } from '../agent/runtime-registry';
 import { getLane } from '../agent/session-lane';
+// 运行时作用域（2026-12-01 团队作用域设计 §7.2）：车道 runner 查找按执行会话解析作用域
+import { runtimeKey, scopeForSession } from '../agent/runtime-scope';
 import { createHubConfigStore } from '../hub/config-store';
 import { getDb } from '../storage/db';
 import { getGroup } from '../storage/task-groups/repo';
@@ -357,7 +359,13 @@ export async function steerTaskRouted(taskId: string, rawMessage: string): Promi
       task.executionSessionId !== null && task.executionSessionId !== ''
         ? getLane(task.executionSessionId)
         : null;
-    const runner = lane !== null ? agentRunners.get(lane.assignmentId) : undefined;
+    // 车道 runner 按执行会话解析作用域（2026-12-01 团队作用域设计 §7.2）：执行会话
+    // 挂团 → 团队作用域键；会话不存在（解析不出）→ undefined（原语义：取不到 runner）
+    const laneScope =
+      lane !== null && task.executionSessionId
+        ? scopeForSession(task.executionSessionId, lane.assignmentId)
+        : null;
+    const runner = laneScope !== null ? agentRunners.get(runtimeKey(laneScope)) : undefined;
     const steered =
       lane !== null && runner !== undefined && runner.steer(lane.streamSessionId, message) === true;
     if (!steered) {

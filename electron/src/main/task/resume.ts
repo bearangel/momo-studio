@@ -35,6 +35,8 @@ import { listTasks, getTask, type TaskRow } from '../storage/tasks/repo';
 import { rebuildTurn } from '../agent/turn-reconstructor';
 import { agentRunners } from '../agent/runtime-registry';
 import { ensureMemberRuntime } from '../agent/start-chain';
+// 运行时作用域（2026-12-01 团队作用域设计 §7.3）：续跑按任务执行会话解析作用域
+import { baseScope, runtimeKey, scopeForSession } from '../agent/runtime-scope';
 import { registerLane, getLane, clearLaneIfMatch } from '../agent/session-lane';
 import { getTeamLeaderInstanceId } from '../agent/team';
 import { getJournalStore } from '../journal/recorder';
@@ -332,8 +334,8 @@ function resolveAgentName(task: TaskRow): string {
  * in_progress 路径返回值含 streamSessionId（base id，给 UI 做后续 SSE 关联）；
  * assigned/session_queued 返回空串（无可复用流；新 stream 在 executor 放行后才分配）。
  *
- * 派发链路：resolveAssignmentId → ensureMemberRuntime（runner 不在 Map 时拉起）
- * → agentRunners.get → 组成 AgentTaskConfig{resume,...} → 车道检查（异流占用 /
+ * 派发链路：resolveAssignmentId → ensureMemberRuntime（runner 不在 Map 时按运行键拉起）
+ * → agentRunners 按运行键取 → 组成 AgentTaskConfig{resume,...} → 车道检查（异流占用 /
  * 同流双恢复双拒绝）→ 消息行翻回 streaming → registerLane（占道 + 防 steer
  * 误派）→ runner.executeTask。
  *
@@ -371,9 +373,13 @@ export async function resumeTask(taskId: string): Promise<{ streamSessionId: str
   // 决议执行 agent（assignee > team leader > 断点流 agent 兜底）
   const assignmentId = resolveAssignmentId(task, breakpointSsId);
 
-  // 确保 runner 就位（ensureMemberRuntime 内部幂等；runner 缺失时按 start 链拉起）
-  await ensureMemberRuntime(assignmentId);
-  const runner = agentRunners.get(assignmentId);
+  // 确保 runner 就位（ensureMemberRuntime 内部幂等；runner 缺失时按 start 链拉起）。
+  // 续跑按任务执行会话解析作用域（2026-12-01 团队作用域设计 §7.3）：团队任务的执行
+  // 会话挂团 → 续跑轮落团队作用域的 runner（能力不重算，沿用 spawn 时定型的那份）；
+  // executionSessionId 为空 / 会话已删 → 基础作用域（原行为）
+  const scope = scopeForSession(task.executionSessionId, assignmentId) ?? baseScope(assignmentId);
+  await ensureMemberRuntime(assignmentId, scope);
+  const runner = agentRunners.get(runtimeKey(scope));
   if (!runner) {
     throw new Error(`resumeTask：runner 拉起失败（instance=${assignmentId}）`);
   }

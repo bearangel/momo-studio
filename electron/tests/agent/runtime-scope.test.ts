@@ -117,3 +117,21 @@ describe('scopeForSession（作用域唯一来源是会话）', () => {
     expect(teamIdForSession('')).toBeNull();
   });
 });
+
+describe('sessions 表缺失守卫（库未初始化的静默，先例 runtime-roles.ts）', () => {
+  it('sessions 表不存在 → scopeForSession 视为基础作用域（静默，不炸 no such table）', () => {
+    // 另开一个没跑迁移的库（只有 getDb()，无 sessions 表）——一批 router / 工具
+    // 测试不跑迁移，首次解析作用域不得炸「no such table: sessions」
+    closeDb();
+    const bareRoot = path.join(os.tmpdir(), `ap-runtime-scope-bare-${Date.now()}-${process.pid}`);
+    fs.mkdirSync(bareRoot, { recursive: true });
+    process.env.AP_USER_DATA_DIR = bareRoot;
+    try {
+      expect(scopeForSession('any', 'm1')).toEqual({ instanceId: 'm1', teamId: null });
+      expect(teamIdForSession('any')).toBeNull();
+    } finally {
+      closeDb();
+      fs.rmSync(bareRoot, { recursive: true, force: true });
+    }
+  });
+});
