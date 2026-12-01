@@ -208,45 +208,64 @@ export function registerAgentHandlers(): void {
   // preset-team.ts（可测）；此处 = 名单守卫 + 参数透传 + 对本次新加入 ws 的成员逐个
   // 启动 runtime（与 agent:addMember 同款调用：resolveApiKey → buildSpawnOpts →
   // startAgentRuntime；子进程 spawn 属外部边界）。已在 ws 的成员不动其运行态。
+  //
+  // 契约：已落库 ⇒ 必 resolve、未启动者进 warnings。enablePresetTeam 返回后团队已在库里，
+  // 此时任何单个成员启动不了都不能拒绝整个 IPC——拒绝会让用户拿到「报错但团队已建成」，
+  // 且重试时编排层幂等返回 joinedInstanceIds=[]，未启动的成员永远不会被启动、也无提示。
+  // 所以 workspace 校验放在写入之前，落库后的循环里只剩「跳过 + warning」一条出路。
   ipcMain.handle(
     'agent:enablePresetTeam',
     async (_evt, workspaceId: string, bindings: PresetTeamBinding[]) => {
-      // 名单守卫先于任何写入（见 assertPresetTeamBindings）
+      // 两道校验都先于任何写入
       assertPresetTeamBindings(bindings);
+      const workspace = getWorkspace(workspaceId);
+      if (!workspace) throw new Error(`未找到 workspace: ${workspaceId}`);
 
       const result = await enablePresetTeam(workspaceId, bindings);
       const runtimeWarnings: string[] = [];
+      /** 跳过一名成员的 runtime 启动：warn 日志 + 进返回值 warnings（两条跳过路径同形） */
+      const skipRuntime = (instanceId: string, displayName: string, reason: string, hint: string): void => {
+        runtimeWarnings.push(`成员「${displayName}」未启动（${reason}），${hint}`);
+        logger.warn('enablePresetTeam：跳过成员 runtime 启动', { workspaceId, instanceId, reason });
+      };
 
       if (result.joinedInstanceIds.length > 0) {
-        const workspace = getWorkspace(workspaceId);
-        if (!workspace) throw new Error(`未找到 workspace: ${workspaceId}`);
         const memberById = new Map(listMembers(workspaceId).map((m) => [m.instanceId, m]));
         for (const instanceId of result.joinedInstanceIds) {
           const member = memberById.get(instanceId);
           const def = member ? getAgentDefinition(member.agentDefinitionId) : null;
           // 硬守卫（Task 3 边界笔记 ②）：走到这里的成员 def 必然已启用且带模型绑定
           // （未启用者由 enablePresetWithJoin 写入入参绑定；已启用者绑定保持既有），
-          // provider 为空 / 行缺失属理论态——此时团队已落库，整 IPC 拒绝会让用户拿到
-          // 「报错但团队已建成」的矛盾结果；改为跳过该成员的 runtime 启动并以 warning 披露
+          // provider 为空 / 行缺失属理论态。这是「判定后跳过」而非错误，刻意留在下方
+          // try 之外——若改成 throw 会直接穿透、不被 catch 伪装成启动失败
           if (!member || !def || !def.modelProviderId) {
             let reason = '未配置 modelProviderId';
             if (!member) reason = '成员行不存在';
             else if (!def) reason = 'agent 定义不存在';
-            runtimeWarnings.push(`成员「${member?.agentName ?? instanceId}」未启动（${reason}），请到 Agent 库配置后手动启动`);
-            logger.warn('enablePresetTeam：跳过成员 runtime 启动', { workspaceId, instanceId, reason });
+            skipRuntime(instanceId, member?.agentName ?? instanceId, reason, '请到 Agent 库配置后手动启动');
             continue;
           }
-          const apiKey = await resolveApiKey(instanceId, def.modelProviderId);
-          await startAgentRuntime(
-            await buildSpawnOpts({
+          try {
+            const apiKey = await resolveApiKey(instanceId, def.modelProviderId);
+            await startAgentRuntime(
+              await buildSpawnOpts({
+                instanceId,
+                agentUserId: member.agentUserId,
+                workspaceId,
+                workspaceDir: workspace.directoryPath,
+                def,
+                llmApiKey: apiKey,
+              }),
+            );
+          } catch (err) {
+            // keychain / spawn opts / runtime 启动链的任何失败只影响本成员，其余成员照常
+            skipRuntime(
               instanceId,
-              agentUserId: member.agentUserId,
-              workspaceId,
-              workspaceDir: workspace.directoryPath,
-              def,
-              llmApiKey: apiKey,
-            }),
-          );
+              member.agentName,
+              `启动失败：${err instanceof Error ? err.message : String(err)}`,
+              '请稍后在成员列表手动启动',
+            );
+          }
         }
       }
 

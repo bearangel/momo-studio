@@ -12,7 +12,7 @@
 //
 // 保真度（momo-test-rules）：mock 只覆盖 DB/keychain/runtime 进程边界；
 // mock 产出的 instanceId / agentUserId 用自增序号保证唯一（消费方去重语义不误杀）。
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 // vi.hoisted：vi.mock 工厂提升到 import 之前，可变桩需在此声明
 const {
@@ -26,6 +26,7 @@ const {
   spawnMocks,
   builtinMocks,
   capsMocks,
+  presetTeamMocks,
 } = vi.hoisted(() => {
   const ipcHandlers = new Map<string, (...args: unknown[]) => unknown>();
   // 自增序号：mock 产出的 ID 必须真实唯一（randomUUID 语义的最小仿真）
@@ -103,6 +104,12 @@ const {
       })),
       setAssignmentDeltas: vi.fn(),
     },
+    // 无默认实现：每个用例显式喂编排层返回值，漏喂即 undefined → handler 读
+    // joinedInstanceIds 抛 TypeError，不会伪装成「组建成功」
+    presetTeamMocks: {
+      enablePresetTeam:
+        vi.fn<(workspaceId: string, bindings: PresetTeamBinding[]) => Promise<EnablePresetTeamResult>>(),
+    },
   };
 });
 
@@ -120,6 +127,12 @@ vi.mock('../../src/main/logger', () => ({
 
 vi.mock('../../src/main/agent/crud', () => crudMocks);
 vi.mock('../../src/main/agent/team', () => teamMocks);
+// 山海小队编排层：enablePresetTeam 整体 mock（DB 语义由 preset-team.test.ts 锁死），
+// SHANHAI_MEMBER_SLUGS 等常量保持真实——handler 的名单守卫要在真名单上验证
+vi.mock('../../src/main/agent/preset-team', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/main/agent/preset-team')>()),
+  enablePresetTeam: presetTeamMocks.enablePresetTeam,
+}));
 vi.mock('../../src/main/workspace/crud', () => workspaceCrudMocks);
 vi.mock('../../src/main/storage/keychain', () => keychainMocks);
 vi.mock('../../src/main/agent/runtime-registry', () => runtimeRegistryMocks);
@@ -140,6 +153,11 @@ vi.mock('../../src/main/agent/manifest-parser', () => ({
 }));
 
 import { registerAgentHandlers } from '../../src/main/agent/ipc.handlers';
+import {
+  SHANHAI_MEMBER_SLUGS,
+  type EnablePresetTeamResult,
+  type PresetTeamBinding,
+} from '../../src/main/agent/preset-team';
 
 /** 最小可用 def fixture（modelProviderId 已配置） */
 const DEF = {
@@ -166,6 +184,7 @@ beforeEach(() => {
   Object.values(spawnMocks).forEach((m) => m.mockClear());
   Object.values(builtinMocks).forEach((m) => m.mockClear());
   Object.values(capsMocks).forEach((m) => m.mockClear());
+  Object.values(presetTeamMocks).forEach((m) => m.mockClear());
   registerAgentHandlers();
 });
 
@@ -189,6 +208,7 @@ describe('通道注册面（spec §5）', () => {
       'agent:setMemberDeltas',
       'agent:getEffectiveCapabilities',
       'agent:start',
+      'agent:enablePresetTeam',
       'team:list',
       'team:create',
       'team:rename',
@@ -260,6 +280,215 @@ describe('agent:addMember handler', () => {
         agentDefinitionId: 'def-1',
       }),
     ).rejects.toThrow('workspace');
+  });
+});
+
+// ── agent:enablePresetTeam（山海小队一键组建，spec 2026-11-30-builtin-shanhai-team §7.2）──
+// 编排层 enablePresetTeam 整体 mock（DB 语义由 preset-team.test.ts 锁死）；SHANHAI_MEMBER_SLUGS
+// 取真实常量。本组锁 IPC 层三件事：
+//   1. 名单守卫先于任何写入：越名单 → reject 且编排层零调用（不静默忽略）
+//   2. 已落库 ⇒ 必 resolve：任一成员启动不了（def 缺模型绑定 / 启动链抛错）只进 warnings，
+//      不拒绝 IPC、不影响其余成员。拒绝的后果：用户拿到「报错但团队已建成」，且重试时
+//      编排层幂等返回 joinedInstanceIds=[]，未启动者永远不会被启动、也无提示
+//   3. 正常路径按 joinedInstanceIds 顺序逐个走 agent:addMember 同款启动调用
+describe('agent:enablePresetTeam handler', () => {
+  /** 名单 slug 联合类型（取自真实常量）；def fixture 的 id 规约 builtin-<slug>（preset.ts 确定性命名） */
+  type ShanhaiSlug = (typeof SHANHAI_MEMBER_SLUGS)[number];
+  const makeDef = (slug: ShanhaiSlug, i: number) => ({
+    ...DEF,
+    id: `builtin-${slug}`,
+    slug,
+    name: `成员-${i + 1}-${slug}`,
+    // 显式放宽为 string | null：「def 缺 modelProviderId」用例要造空 provider
+    modelProviderId: 'prov-1' as string | null,
+    modelName: 'm-1',
+  });
+  type ShanhaiDef = ReturnType<typeof makeDef>;
+  const shanhaiDefs: ShanhaiDef[] = SHANHAI_MEMBER_SLUGS.map(makeDef);
+  /** 按 slug 取 def；名单内必有，缺失即 fixture 漂移（noUncheckedIndexedAccess 下不用数组下标） */
+  const defOf = (slug: ShanhaiSlug): ShanhaiDef => {
+    const def = shanhaiDefs.find((d) => d.slug === slug);
+    if (!def) throw new Error(`fixture 缺少成员 ${slug}`);
+    return def;
+  };
+  /** 成员行：instanceId / agentUserId 逐成员唯一（与 joinedInstanceIds 一一对应） */
+  const shanhaiMembers = shanhaiDefs.map((def, i) => ({
+    instanceId: `inst-${def.slug}`,
+    workspaceId: 'ws-1',
+    agentDefinitionId: def.id,
+    agentUserId: `@${def.slug}-${i + 1}:local`,
+    agentName: def.name,
+    iconEmoji: '',
+    hasApiKeyOverride: false,
+    lastRunning: false,
+    createdAt: '2026-09-01T00:00:00.000Z',
+  }));
+  const shanhaiTeam = {
+    id: 'team-shanhai',
+    workspaceId: 'ws-1',
+    name: '山海小队',
+    iconEmoji: '⛰️',
+    leaderInstanceId: `inst-${SHANHAI_MEMBER_SLUGS[0]}`,
+    members: [],
+    createdAt: '2026-09-01T00:00:00.000Z',
+  };
+  /** 四名成员全部带绑定（真名单上构造，阵容常量变更不需改这里） */
+  const shanhaiBindings: PresetTeamBinding[] = SHANHAI_MEMBER_SLUGS.map((slug) => ({
+    slug, modelProviderId: 'prov-1', modelName: 'm-1',
+  }));
+  const instanceIdOf = (def: { slug: string }): string => `inst-${def.slug}`;
+  const call = (bindings: PresetTeamBinding[] = shanhaiBindings) =>
+    ipcHandlers.get('agent:enablePresetTeam')!({} as never, 'ws-1', bindings) as Promise<EnablePresetTeamResult>;
+
+  /**
+   * 就位四组 mock：workspace / 编排层返回 / 成员行 / def。def 按 joined 顺序经
+   * mockReturnValueOnce 喂入——handler 按 joinedInstanceIds 顺序逐个取 def，顺序漂移会
+   * 让「哪个成员缺绑定」错位而被下方用例抓到；defsById 用于替换单个成员的 def。
+   * joined 为空时不排队成员行（handler 对幂等重跑不读成员，排了反而残留）。
+   */
+  function arrange(
+    joined: string[],
+    orchestration: Partial<EnablePresetTeamResult> = {},
+    defsById: Map<string, unknown> = new Map(shanhaiDefs.map((d) => [d.id, d] as const)),
+  ): void {
+    workspaceCrudMocks.getWorkspace.mockReturnValueOnce({ ...WORKSPACE });
+    presetTeamMocks.enablePresetTeam.mockResolvedValueOnce({
+      team: shanhaiTeam, created: true, warnings: [], joinedInstanceIds: joined, ...orchestration,
+    });
+    if (joined.length === 0) return;
+    crudMocks.listMembers.mockReturnValueOnce(shanhaiMembers);
+    for (const instanceId of joined) {
+      const member = shanhaiMembers.find((m) => m.instanceId === instanceId)!;
+      crudMocks.getAgentDefinition.mockReturnValueOnce(defsById.get(member.agentDefinitionId));
+    }
+  }
+
+  // 本组经 once 队列喂 mock；handler 中途抛错（回归态）会留下未消费的 once 值，而
+  // beforeEach 的 mockClear 只清调用记录、不排空 once 队列——泄漏会让真凶之后的首个
+  // 用例连带变红、归因错位。每条用例结束后恢复 vi.hoisted 里的默认实现（须逐字一致）。
+  afterEach(() => {
+    crudMocks.getAgentDefinition.mockReset();
+    crudMocks.getAgentDefinition.mockImplementation(() => null);
+    crudMocks.listMembers.mockReset();
+    crudMocks.listMembers.mockImplementation(() => []);
+    workspaceCrudMocks.getWorkspace.mockReset();
+    workspaceCrudMocks.getWorkspace.mockImplementation(() => null);
+    spawnMocks.resolveApiKey.mockReset();
+    spawnMocks.resolveApiKey.mockImplementation(async () => 'sk-test');
+    presetTeamMocks.enablePresetTeam.mockReset();
+  });
+
+  it('越名单 slug → 拒绝且编排层零调用、零启动（名单守卫先于任何写入）', async () => {
+    const bindings: PresetTeamBinding[] = [
+      { slug: SHANHAI_MEMBER_SLUGS[0], modelProviderId: 'prov-1', modelName: 'm-1' },
+      { slug: 'not-in-roster', modelProviderId: 'prov-1', modelName: 'm-1' },
+    ];
+    await expect(call(bindings)).rejects.toThrow('名单外 slug: not-in-roster');
+    expect(presetTeamMocks.enablePresetTeam).not.toHaveBeenCalled();
+    expect(runtimeRegistryMocks.startAgentRuntime).not.toHaveBeenCalled();
+  });
+
+  it('一名成员 def 缺 modelProviderId → 跳过该成员、其余各启动一次、warning 披露且 IPC 不拒绝', async () => {
+    const momo = defOf(SHANHAI_MEMBER_SLUGS[0]);
+    const zouwu = defOf(SHANHAI_MEMBER_SLUGS[1]);
+    const yinglong = defOf(SHANHAI_MEMBER_SLUGS[2]);
+    const joined = [momo, zouwu, yinglong].map(instanceIdOf);
+    arrange(joined, {}, new Map<string, ShanhaiDef>([
+      [momo.id, momo],
+      [zouwu.id, { ...zouwu, modelProviderId: null }],
+      [yinglong.id, yinglong],
+    ]));
+    const res = await call();
+
+    // 驺吾：不取 key（resolveApiKey 恰两次、各为其余两名——不用 expect.anything()，
+    // 它不匹配 null，守卫失效时以 null provider 调用会被放行）、不建 spawn opts、不启动
+    expect(spawnMocks.resolveApiKey).toHaveBeenCalledTimes(2);
+    expect(spawnMocks.resolveApiKey).toHaveBeenCalledWith(instanceIdOf(momo), 'prov-1');
+    expect(spawnMocks.resolveApiKey).toHaveBeenCalledWith(instanceIdOf(yinglong), 'prov-1');
+    expect(spawnMocks.buildSpawnOpts).not.toHaveBeenCalledWith(
+      expect.objectContaining({ instanceId: instanceIdOf(zouwu) }),
+    );
+    // 其余两名各启动一次
+    expect(runtimeRegistryMocks.startAgentRuntime).toHaveBeenCalledTimes(2);
+    expect(spawnMocks.buildSpawnOpts).toHaveBeenCalledWith(
+      expect.objectContaining({ instanceId: instanceIdOf(momo) }),
+    );
+    expect(spawnMocks.buildSpawnOpts).toHaveBeenCalledWith(
+      expect.objectContaining({ instanceId: instanceIdOf(yinglong) }),
+    );
+    // warning 披露（成员展示名 + 原因）；编排层其余返回原样
+    expect(res.warnings).toHaveLength(1);
+    expect(res.warnings[0]).toContain(zouwu.name);
+    expect(res.warnings[0]).toContain('modelProviderId');
+    expect(res).toMatchObject({ created: true, joinedInstanceIds: joined });
+  });
+
+  it('启动链抛错（keychain）→ 该成员进 warnings、其后成员照常启动、IPC 不拒绝（已落库 ⇒ 必 resolve）', async () => {
+    const first = defOf(SHANHAI_MEMBER_SLUGS[0]);
+    const rest = shanhaiDefs.filter((d) => d.slug !== first.slug);
+    const joined = shanhaiDefs.map(instanceIdOf);
+    arrange(joined, { warnings: ['编排层既有 warning'] });
+    // 真实错误形状：resolveApiKey 以 Error 拒绝（keychain 故障），只影响第一次调用（队长墨墨）
+    spawnMocks.resolveApiKey.mockRejectedValueOnce(new Error('keychain 不可用'));
+    const res = await call();
+
+    expect(spawnMocks.buildSpawnOpts).not.toHaveBeenCalledWith(
+      expect.objectContaining({ instanceId: instanceIdOf(first) }),
+    );
+    // 其后成员全部照常启动——后段成员不因前段失败而漏启动
+    expect(runtimeRegistryMocks.startAgentRuntime).toHaveBeenCalledTimes(rest.length);
+    for (const def of rest) {
+      expect(spawnMocks.buildSpawnOpts).toHaveBeenCalledWith(
+        expect.objectContaining({ instanceId: instanceIdOf(def) }),
+      );
+    }
+    // 编排层 warning 在前，runtime warning 追加在后（含成员展示名 + 错误原因）
+    expect(res.warnings).toHaveLength(2);
+    expect(res.warnings[0]).toBe('编排层既有 warning');
+    expect(res.warnings[1]).toContain(first.name);
+    expect(res.warnings[1]).toContain('启动失败：keychain 不可用');
+    expect(res.created).toBe(true);
+  });
+
+  it('全部正常 → 按 joinedInstanceIds 逐个走 agent:addMember 同款启动调用，编排层结果原样返回', async () => {
+    const joined = shanhaiDefs.map(instanceIdOf);
+    arrange(joined);
+    const res = await call();
+
+    // 参数透传：workspaceId + 同一 bindings 引用
+    expect(presetTeamMocks.enablePresetTeam).toHaveBeenCalledWith('ws-1', shanhaiBindings);
+    expect(crudMocks.listMembers).toHaveBeenCalledWith('ws-1');
+    // 每名成员：取 key（def 的 provider）→ 建 spawn opts（agent:addMember 同字段集）→ 启动
+    expect(runtimeRegistryMocks.startAgentRuntime).toHaveBeenCalledTimes(joined.length);
+    for (const def of shanhaiDefs) {
+      const member = shanhaiMembers.find((m) => m.agentDefinitionId === def.id)!;
+      expect(crudMocks.getAgentDefinition).toHaveBeenCalledWith(def.id);
+      expect(spawnMocks.resolveApiKey).toHaveBeenCalledWith(member.instanceId, 'prov-1');
+      expect(spawnMocks.buildSpawnOpts).toHaveBeenCalledWith({
+        instanceId: member.instanceId,
+        agentUserId: member.agentUserId,
+        workspaceId: 'ws-1',
+        workspaceDir: WORKSPACE.directoryPath,
+        def,
+        llmApiKey: 'sk-test',
+      });
+    }
+    // 无 runtime 跳过：warnings 保持编排层原样
+    expect(res).toEqual({ team: shanhaiTeam, created: true, warnings: [], joinedInstanceIds: joined });
+  });
+
+  it('joinedInstanceIds 为空（同名团队已存在的幂等重跑）→ 不读成员、不启动、编排层结果原样返回', async () => {
+    const orchestration: Partial<EnablePresetTeamResult> = {
+      created: false,
+      warnings: ['山海小队已存在，未重复创建'],
+    };
+    arrange([], orchestration);
+    const res = await call();
+
+    expect(crudMocks.listMembers).not.toHaveBeenCalled();
+    expect(spawnMocks.resolveApiKey).not.toHaveBeenCalled();
+    expect(runtimeRegistryMocks.startAgentRuntime).not.toHaveBeenCalled();
+    expect(res).toEqual({ team: shanhaiTeam, ...orchestration, joinedInstanceIds: [] });
   });
 });
 
