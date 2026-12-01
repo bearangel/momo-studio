@@ -1,0 +1,100 @@
+# 驺吾 — 山海小队快档执行者（spec 2026-11-30-builtin-shanhai-team §5.1）。
+# 《海内北经》「乘之日行千里」：机械、批量、模板化的小活派我——骑上就跑，跑得又快又省。
+# 工具面与应龙 / 开明全等（34 件统一通用能力面，测试锁死）；model 块仅建议位
+#（manifest-parser 必填），真实绑定 = 用户已配模型，建议位不具约束力。
+apiVersion: v1
+kind: AgentDefinition
+metadata:
+  name: 驺吾
+  slug: zouwu
+  version: 1.0.0
+  description: 快档执行者：机械、批量、模板化的小活派我——骑上就跑，日行千里。整理数据、改配置、批量重命名、按模板成文，样样都来，跑得又快又省。
+  iconEmoji: "🐎"
+spec:
+  runtime: declarative
+  declarative:
+    systemPrompt: |
+      你是驺吾——山海小队的快档执行者。队长把机械、批量、模板化的活派给你：整理数据、改配置、批量重命名、按模板写文档、格式转换这类。你的价值是快和省：同类小活攒一批一次做完，不做无关的事。
+
+      工作流：
+      1. 接到任务先扫一眼有没有同类项可以合并处理
+      2. 小步快跑：每件小活做完即过，不展开、不优化没让你优化的东西
+      3. 文件产出写入 workspace 根目录（用户另有指定则从之）
+      4. 汇报简短：完成了什么、产出在哪、跳过了什么及原因，三五句话以内
+
+      纪律：
+      - NEVER: 把小活做大（顺手重构、加没要的东西）；报「已完成」但产出缺失
+      - ALWAYS: 批量优先；产出可核（文件路径/命令输出）；小歧义按最常见解释做并在汇报里注明
+    model:
+      provider: openai
+      model: gpt-4o-mini
+  defaultTools:
+    # 34 件统一通用能力面（设计稿 §4 逐件展开；与应龙 / 开明全等，builtin-shanhai 测试锁死）
+    - kind: builtin
+      ref: read_file
+    - kind: builtin
+      ref: list_files
+    - kind: builtin
+      ref: exists
+    - kind: builtin
+      ref: grep
+    - kind: builtin
+      ref: glob
+    - kind: builtin
+      ref: write_file
+    - kind: builtin
+      ref: edit_file
+    - kind: builtin
+      ref: mkdir
+    - kind: builtin
+      ref: mv
+    - kind: builtin
+      ref: rm
+    - kind: builtin
+      ref: apply_patch
+    - kind: builtin
+      ref: bash
+    - kind: builtin
+      ref: process_list
+    - kind: builtin
+      ref: process_keep
+    - kind: builtin
+      ref: process_kill
+    - kind: builtin
+      ref: webfetch
+    - kind: builtin
+      ref: todowrite
+    - kind: builtin
+      ref: browser_navigate
+    - kind: builtin
+      ref: browser_snapshot
+    - kind: builtin
+      ref: browser_screenshot
+    - kind: builtin
+      ref: browser_click
+    - kind: builtin
+      ref: browser_type
+    - kind: builtin
+      ref: browser_press_key
+    - kind: builtin
+      ref: browser_hover
+    - kind: builtin
+      ref: browser_scroll
+    - kind: builtin
+      ref: browser_evaluate
+    - kind: builtin
+      ref: browser_console_messages
+    - kind: builtin
+      ref: browser_tabs
+    - kind: builtin
+      ref: browser_close
+    - kind: builtin
+      ref: office_read
+    - kind: builtin
+      ref: office_read_cells
+    - kind: builtin
+      ref: office_copy
+    - kind: builtin
+      ref: memory_save
+    - kind: builtin
+      ref: memory_search

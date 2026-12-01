@@ -848,6 +848,8 @@ describe('registerResourceHandlers', () => {
   // 真 YAML，锁「真产物」契约（slug/name/emoji 均为生产消费字段）；openExternal
   // 用 shell spy 锁校验门（放行才触达 shell，拒绝路径 shell 必须零调用）。
   // 2026-11-02 内置资源极简化：预置目录仅剩 general-assistant（Momo）一个真 YAML。
+  // 2026-11-30 山海小队：增 zouwu / yinglong / kaiming 三名成员预置
+  //（spec 2026-11-30-builtin-shanhai-team；清单按 slug 字典序返回）。
   describe('P2.3 Task 2 预置清单 + 外链打开', () => {
     it('注册 resource:listBuiltinPresets / misc:openExternal 通道', () => {
       const channels = (ipcMain.handle as ReturnType<typeof vi.fn>).mock.calls.map(
@@ -858,7 +860,7 @@ describe('registerResourceHandlers', () => {
       );
     });
 
-    it("resource:listBuiltinPresets('agent') 返回 1 个真 YAML 预置（极简化后仅 Momo）", async () => {
+    it("resource:listBuiltinPresets('agent') 返回 4 个真 YAML 预置（Momo + 山海小队三名成员）", async () => {
       const calls = (ipcMain.handle as ReturnType<typeof vi.fn>).mock.calls;
       const presetCall = calls.find((c: unknown[]) => c[0] === 'resource:listBuiltinPresets');
       const handler = presetCall![1] as (evt: unknown, type: string) => Promise<unknown>;
@@ -868,7 +870,12 @@ describe('registerResourceHandlers', () => {
         description: string;
         iconEmoji: string;
       }>;
-      expect(presets.map((p) => p.slug)).toEqual(['general-assistant']);
+      expect(presets.map((p) => p.slug)).toEqual([
+        'general-assistant',
+        'kaiming',
+        'yinglong',
+        'zouwu',
+      ]);
       // 每条都是生产消费字段：四字段全为非空字符串（清单卡片直接渲染）
       for (const p of presets) {
         expect(typeof p.slug).toBe('string');
