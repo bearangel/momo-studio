@@ -321,20 +321,13 @@ export async function fetchAuthorizationServerMetadata(
  * 才算命中。每个候选都经 onAttempt 上报一次结果——'HTTP <status>'（拿到响应
  * 就按真实状态报，不论是否可用：非 2xx、200 但非 JSON、3xx 无 Location /
  * 非法 Location 等落空都按状态口径）、'网络错误'（重试后仍网络级失败）、
- * '缺少 authorization_servers'、'授权服务器均不可用'（accept 拒绝）、命中报
- * 真实状态码。准入不合规的候选直接抛（与 discoverForResource 原状一致）。
+ * '缺少 authorization_servers'、命中报真实状态码。准入不合规的候选直接抛。
  * 全部落空返回 null。
- *
- * accept 把「这份文档能不能用」交回调用方：传了 accept 时，数组命中后还要
- * `await accept(doc)` 为 true 才算命中——返回 false 则上报
- * '授权服务器均不可用' 并继续下一候选（discoverForResource 用它保留
- * 「授权服务器全都发现失败时回退下一候选」的原行为）；不传时数组即命中。
  */
 export async function fetchResourceMetadata(
   candidates: string[],
   fetchImpl: FetchLike,
   onAttempt?: (url: string, result: string) => void,
-  accept?: (doc: ResourceMetadataDocument) => Promise<boolean>,
 ): Promise<{ url: string; doc: ResourceMetadataDocument } | null> {
   for (const candidate of candidates) {
     assertEndpointAllowed(candidate);
@@ -358,12 +351,6 @@ export async function fetchResourceMetadata(
       onAttempt?.(candidate, '缺少 authorization_servers');
       continue;
     }
-    // 数组命中后交 accept 终审；false 视为「这份文档里没有可用的授权服务器」，
-    // 回退下一候选（保持抽出前 discoverForResource 原循环的回退行为）
-    if (accept && !(await accept(doc))) {
-      onAttempt?.(candidate, '授权服务器均不可用');
-      continue;
-    }
     // 命中上报真实状态码（2xx 非 200 也如实；outcome 缺失时防御式退回 200）
     const observed = outcomeRef.value;
     onAttempt?.(
@@ -373,39 +360,4 @@ export async function fetchResourceMetadata(
     return { url: candidate, doc };
   }
   return null;
-}
-
-export async function discoverForResource(
-  resourceUrl: string,
-  wwwAuthenticate: string | null,
-  fetchImpl?: FetchLike,
-): Promise<AuthServerMetadata> {
-  const fetchFn = fetchImpl ?? resolveFetch(resourceUrl.startsWith('http://'));
-  const metadataUrl = wwwAuthenticate ? parseResourceMetadataUrl(wwwAuthenticate) : null;
-  const candidates = metadataUrl
-    ? [metadataUrl]
-    : wellKnownCandidates(resourceUrl, 'oauth-protected-resource');
-  // accept 里逐个 issuer 试发现：全不可用（数组为空或都发现失败）返回 false，
-  // 让 fetchResourceMetadata 回退下一候选——与抽出前的原循环逐步等价。
-  // 对不合规 issuer 的 assertEndpointAllowed 仍直接抛，不吞。
-  // found 由 accept 在 await 期间赋值；用持有者对象承载，绕开 TS 对闭包赋值
-  // 局部变量的初始化收窄（同 outcomeRef）。
-  const foundRef: { value: AuthServerMetadata | null } = { value: null };
-  const hit = await fetchResourceMetadata(candidates, fetchFn, undefined, async (doc) => {
-    const servers = doc.authorization_servers;
-    if (!Array.isArray(servers)) return false;
-    for (const server of servers) {
-      if (typeof server !== 'string' || server === '') continue;
-      assertEndpointAllowed(server);
-      try {
-        foundRef.value = await discoverAuthorizationServer(server, fetchFn);
-        return true;
-      } catch {
-        // 该 issuer 不可用，继续下一个
-      }
-    }
-    return false;
-  });
-  if (hit !== null && foundRef.value !== null) return foundRef.value;
-  throw new OAuthFailure('discovery_failed', '无法从资源元数据发现授权服务器');
 }

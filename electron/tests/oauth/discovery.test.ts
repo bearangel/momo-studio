@@ -14,7 +14,6 @@ import {
   fetchResourceMetadata,
   fetchAuthorizationServerMetadata,
   discoverAuthorizationServer,
-  discoverForResource,
 } from '../../src/main/oauth/protocol/discovery';
 import type { FetchLike } from '../../src/main/oauth/protocol/http';
 
@@ -425,168 +424,6 @@ describe('discoverAuthorizationServer 重定向处理（R2）', () => {
   });
 });
 
-describe('discoverForResource', () => {
-  it('经 WWW-Authenticate 资源元数据找到 AS', async () => {
-    routes['/.well-known/oauth-protected-resource'] = { body: { authorization_servers: [base] } };
-    routes['/.well-known/oauth-authorization-server'] = {
-      body: {
-        issuer: base,
-        authorization_endpoint: `${base}/authorize`,
-        token_endpoint: `${base}/token`,
-      },
-    };
-    const meta = await discoverForResource(
-      `${base}/mcp`,
-      `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"`,
-    );
-    expect(meta.authorizationEndpoint).toBe(`${base}/authorize`);
-  });
-
-  it('无 WWW-Authenticate 时回退资源根下的 protected-resource', async () => {
-    routes['/mcp/.well-known/oauth-protected-resource'] = {
-      body: { authorization_servers: [base] },
-    };
-    routes['/.well-known/oauth-authorization-server'] = {
-      body: {
-        issuer: base,
-        authorization_endpoint: `${base}/authorize`,
-        token_endpoint: `${base}/token`,
-      },
-    };
-    const meta = await discoverForResource(`${base}/mcp`, null);
-    expect(meta.tokenEndpoint).toBe(`${base}/token`);
-  });
-
-  it('无头回退优先 RFC 9728 路径插入式（Notion 形态：追加式 401 不得判死）', async () => {
-    // 真实形态复刻：追加式打到受保护端点返回 401（非 404），插入式才是 200
-    routes['/mcp/.well-known/oauth-protected-resource'] = { status: 401 };
-    routes['/.well-known/oauth-protected-resource/mcp'] = {
-      body: { authorization_servers: [base] },
-    };
-    routes['/.well-known/oauth-authorization-server'] = {
-      body: {
-        issuer: base,
-        authorization_endpoint: `${base}/authorize`,
-        token_endpoint: `${base}/token`,
-      },
-    };
-    const meta = await discoverForResource(`${base}/mcp`, null);
-    expect(meta.authorizationEndpoint).toBe(`${base}/authorize`);
-  });
-
-  it('插入式/追加式均不可用时回退根形式 well-known', async () => {
-    routes['/mcp/.well-known/oauth-protected-resource'] = { status: 401 };
-    // /.well-known/oauth-protected-resource/mcp 未注册 → fixture 默认 404
-    routes['/.well-known/oauth-protected-resource'] = {
-      body: { authorization_servers: [base] },
-    };
-    routes['/.well-known/oauth-authorization-server'] = {
-      body: {
-        issuer: base,
-        authorization_endpoint: `${base}/authorize`,
-        token_endpoint: `${base}/token`,
-      },
-    };
-    const meta = await discoverForResource(`${base}/mcp`, null);
-    expect(meta.tokenEndpoint).toBe(`${base}/token`);
-  });
-
-  it('资源元数据 URL 的重定向同样逐跳过准入', async () => {
-    routes['/meta-start'] = {
-      status: 302,
-      headers: { location: '/meta-final' },
-    };
-    routes['/meta-final'] = { body: { authorization_servers: [base] } };
-    routes['/.well-known/oauth-authorization-server'] = {
-      body: {
-        issuer: base,
-        authorization_endpoint: `${base}/authorize`,
-        token_endpoint: `${base}/token`,
-      },
-    };
-    const meta = await discoverForResource(
-      `${base}/mcp`,
-      `Bearer resource_metadata="${base}/meta-start"`,
-    );
-    expect(meta.authorizationEndpoint).toBe(`${base}/authorize`);
-  });
-
-  it('资源元数据 URL 重定向到非回环 http 端点被拒', async () => {
-    routes['/meta-start'] = {
-      status: 302,
-      headers: { location: 'http://example.com/meta' },
-    };
-    await expect(
-      discoverForResource(`${base}/mcp`, `Bearer resource_metadata="${base}/meta-start"`),
-    ).rejects.toMatchObject({ code: 'insecure_endpoint' });
-  });
-
-  it('authorization_servers 为空/类型错误抛 discovery_failed', async () => {
-    routes['/.well-known/oauth-protected-resource'] = { body: { authorization_servers: 'nope' } };
-    await expect(
-      discoverForResource(
-        `${base}/mcp`,
-        `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"`,
-      ),
-    ).rejects.toMatchObject({ code: 'discovery_failed' });
-  });
-
-  it('首个 AS 不可用时尝试下一个', async () => {
-    routes['/.well-known/oauth-protected-resource'] = {
-      body: { authorization_servers: ['http://127.0.0.1:1', base] },
-    };
-    routes['/.well-known/oauth-authorization-server'] = {
-      body: {
-        issuer: base,
-        authorization_endpoint: `${base}/authorize`,
-        token_endpoint: `${base}/token`,
-      },
-    };
-    const meta = await discoverForResource(
-      `${base}/mcp`,
-      `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"`,
-    );
-    expect(meta.authorizationEndpoint).toBe(`${base}/authorize`);
-  });
-
-  it('资源元数据本身不可达抛 discovery_failed', async () => {
-    await expect(
-      discoverForResource(`${base}/mcp`, `Bearer resource_metadata="${base}/missing"`),
-    ).rejects.toMatchObject({ code: 'discovery_failed' });
-  });
-
-  it('首个命中候选的授权服务器都不可用时回退下一候选', async () => {
-    routes['/.well-known/oauth-protected-resource/mcp'] = {
-      body: { authorization_servers: ['http://127.0.0.1:1/dead'] },
-    };
-    routes['/.well-known/oauth-protected-resource'] = { body: { authorization_servers: [base] } };
-    routes['/.well-known/oauth-authorization-server'] = {
-      body: {
-        issuer: base,
-        authorization_endpoint: `${base}/authorize`,
-        token_endpoint: `${base}/token`,
-      },
-    };
-    await expect(discoverForResource(`${base}/mcp`, null)).resolves.toMatchObject({ issuer: base });
-    // 命中的是第二个候选（第一个里的 issuer 全不可用后回退）
-    expect(hits).toContain('/.well-known/oauth-protected-resource');
-  });
-
-  it('authorization_servers 为空数组时继续下一候选', async () => {
-    routes['/.well-known/oauth-protected-resource/mcp'] = { body: { authorization_servers: [] } };
-    routes['/.well-known/oauth-protected-resource'] = { body: { authorization_servers: [base] } };
-    routes['/.well-known/oauth-authorization-server'] = {
-      body: {
-        issuer: base,
-        authorization_endpoint: `${base}/authorize`,
-        token_endpoint: `${base}/token`,
-      },
-    };
-    await expect(discoverForResource(`${base}/mcp`, null)).resolves.toMatchObject({ issuer: base });
-    expect(hits).toContain('/.well-known/oauth-protected-resource');
-  });
-});
-
 describe('parseChallengeScope / fetchResourceMetadata / fetchAuthorizationServerMetadata（Task 6 新导出）', () => {
   it('parseChallengeScope：带引号 / 不带引号 / 缺失 / 夹在其它参数中间', () => {
     expect(parseChallengeScope('Bearer resource_metadata="https://x/.well-known/oauth-protected-resource", scope="mcp:access files:read"')).toBe('mcp:access files:read');
@@ -603,24 +440,6 @@ describe('parseChallengeScope / fetchResourceMetadata / fetchAuthorizationServer
     const hit = await fetchResourceMetadata([abs('/nope'), abs('/noservers'), abs('/dape/mcp/.well-known/oauth-protected-resource'), abs('/never')], fetch as unknown as FetchLike, (u, r) => seen.push([u.replace(base, ''), r]));
     expect(hit?.url).toBe(abs('/dape/mcp/.well-known/oauth-protected-resource'));
     expect(seen).toEqual([['/nope', 'HTTP 404'], ['/noservers', '缺少 authorization_servers'], ['/dape/mcp/.well-known/oauth-protected-resource', 'HTTP 200']]);
-  });
-  it('fetchResourceMetadata：accept 拒绝时继续下一候选并回报「授权服务器均不可用」', async () => {
-    routes['/a'] = { status: 200, body: { authorization_servers: [base] } };
-    routes['/b'] = { status: 200, body: { authorization_servers: [base] } };
-    const abs = (p: string) => `${base}${p}`;
-    const seen: Array<[string, string]> = [];
-    let acceptCalls = 0;
-    const hit = await fetchResourceMetadata(
-      [abs('/a'), abs('/b')],
-      fetch as unknown as FetchLike,
-      (u, r) => seen.push([u.replace(base, ''), r]),
-      async () => {
-        acceptCalls += 1;
-        return acceptCalls > 1;
-      },
-    );
-    expect(hit?.url).toBe(abs('/b'));
-    expect(seen).toEqual([['/a', '授权服务器均不可用'], ['/b', 'HTTP 200']]);
   });
   it('fetchAuthorizationServerMetadata：直连读取；缺字段 / 非 JSON 报 discovery_failed', async () => {
     routes['/meta/ok'] = { status: 200, body: { issuer: base, authorization_endpoint: `${base}/a`, token_endpoint: `${base}/t`, registration_endpoint: `${base}/r` } };
