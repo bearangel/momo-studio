@@ -18,6 +18,10 @@ import { Select } from '../ui/Select';
 import { Checkbox } from '../ui/Checkbox';
 import type { PluginConfigPropertyDecl, PluginConfigView, ResourceItem } from '../../ipc/types';
 
+// 非 resolved 态（loading/none/error）共用的空 schema 模块级常量：引用恒定，
+// 两个 useMemo 的输入不随渲染新建对象而变化（exhaustive-deps 稳定输入）
+const EMPTY_SCHEMA: PluginConfigView['schema'] = { properties: {}, required: [] };
+
 export function PluginSettings() {
   const [plugins, setPlugins] = useState<ResourceItem[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -91,8 +95,11 @@ function PluginConfigSection({ pluginId, pluginName }: PluginConfigSectionProps)
   const [view, setView] = useState<PluginConfigView | 'loading' | 'none' | 'error'>('loading');
   const viewResolved: PluginConfigView =
     view === 'loading' || view === 'none' || view === 'error'
-      ? { schema: { properties: {}, required: [] }, values: {}, sensitiveConfigured: {}, scopes: {} }
+      ? { schema: EMPTY_SCHEMA, values: {}, sensitiveConfigured: {}, scopes: {} }
       : view;
+  // memo 输入引用稳定：非 resolved 态取模块级 EMPTY_SCHEMA（引用恒定），
+  // resolved 态取 state 里 IPC 返回视图的 schema（同一 state 引用不变）
+  const schema = viewResolved.schema;
   const [form, setForm] = useState<Record<string, string | number | boolean>>({});
   const [sensitiveInput, setSensitiveInput] = useState<Record<string, string>>({});
   const [clearedKeys, setClearedKeys] = useState<Set<string>>(new Set());
@@ -117,9 +124,9 @@ function PluginConfigSection({ pluginId, pluginName }: PluginConfigSectionProps)
     };
   }, [pluginId, activeWorkspaceId]);
 
-  const entries = useMemo(() => Object.entries(viewResolved.schema.properties), [viewResolved]);
+  const entries = useMemo(() => Object.entries(schema.properties), [schema]);
 
-  const requiredSet = useMemo(() => new Set(viewResolved.schema.required), [viewResolved]);
+  const requiredSet = useMemo(() => new Set(schema.required), [schema]);
 
   const save = useCallback(async () => {
     setError(null);

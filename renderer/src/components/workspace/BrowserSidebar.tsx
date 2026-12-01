@@ -86,6 +86,14 @@ export function BrowserSidebar({ workspaceId, onReveal }: Props) {
     };
   }, [workspaceId]);
 
+  // onReveal 经 ref 间接持有（UX rev2 ④）：父组件渲染可能换新回调，直接进
+  // 依赖会让本订阅 effect 随之重订阅——ref 只在 onReveal 变化时同步，订阅
+  // effect 依赖保持 [workspaceId]（触发次数不变）
+  const onRevealRef = useRef(onReveal);
+  useEffect(() => {
+    onRevealRef.current = onReveal;
+  }, [onReveal]);
+
   // 统一状态推送订阅（卸载清理订阅）。非本 workspace 的推送忽略——
   // manager 只保证单活跃 ws，防御异 ws 快照覆盖当前显示。
   useEffect(() => {
@@ -99,7 +107,7 @@ export function BrowserSidebar({ workspaceId, onReveal }: Props) {
       if (next.expandHint && sid !== null) {
         useBrowserVisibilityStore.getState().setVisible(sid, true);
         // UX rev2 ④：expandHint 联动 Dock——切到浏览器 tab（回调由 RightDock 注入）
-        onReveal?.();
+        onRevealRef.current?.();
       }
     });
     return unsubscribe;

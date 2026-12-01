@@ -301,7 +301,6 @@ export function TaskDetailPanel({ taskId, onClose }: TaskDetailPanelProps) {
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [taskId, task?.delegationRole, task?.delegationId, routeTargetKey, routeGroupIdKey]);
 
   const names = useTaskEntityNames(task?.workspaceId ?? null);

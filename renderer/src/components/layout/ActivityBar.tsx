@@ -41,15 +41,18 @@ export function ActivityBar() {
   const deactivatePanel = usePluginPanelsStore((s) => s.deactivate);
   const refreshPanels = usePluginPanelsStore((s) => s.refresh);
   const workspace = useWorkspaceStore((s) => s.getActive());
+  // workspaceId 提为渲染作用域：依赖数组引用它（与原 workspace?.id 等值，
+  // 触发次数不变），effect 闭包不再读整个 workspace 对象
+  const workspaceId = workspace?.id;
 
   // 面板清单驱动：初始拉取 + plugin:panelsChanged 推送刷新（安装/卸载/重载/启停）
   useEffect(() => {
-    if (!workspace) return;
-    void refreshPanels(workspace.id);
+    if (!workspaceId) return;
+    void refreshPanels(workspaceId);
     return ipc.plugin.onPanelsChanged(() => {
-      void refreshPanels(workspace.id);
+      void refreshPanels(workspaceId);
     });
-  }, [workspace?.id, refreshPanels]);
+  }, [workspaceId, refreshPanels]);
 
   // 收起状态下点击「当前侧边栏视图」图标 → 恢复该视图侧边栏（v2.2 恢复入口之三；
   // 收起状态按视图独立，v2.2 优化）；其余情况正常切换视图

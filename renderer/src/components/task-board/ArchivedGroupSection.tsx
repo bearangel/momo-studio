@@ -25,6 +25,9 @@ import { useGroupActions } from './useGroupActions';
 
 export function ArchivedGroupSection() {
   const workspace = useWorkspaceStore((s) => s.getActive());
+  // workspaceId 提为渲染作用域：依赖数组引用它（与原 workspace?.id 等值，
+  // 触发次数不变），effect 闭包不再读整个 workspace 对象
+  const workspaceId = workspace?.id;
   // 无 workspace 时下方渲染 null；hook 必须无条件调用 → 以 '' 占位（内部动作不可达）
   const { runUnarchive } = useGroupActions(workspace?.id ?? '');
   const groups = useGroupStore((s) => s.groups);
@@ -44,9 +47,9 @@ export function ArchivedGroupSection() {
     }
   }, []);
   useEffect(() => {
-    if (!workspace) return;
-    void refreshArchived(workspace.id);
-  }, [workspace?.id, groups, refreshArchived]);
+    if (!workspaceId) return;
+    void refreshArchived(workspaceId);
+  }, [workspaceId, groups, refreshArchived]);
 
   /** 组行 toggle：镜像活跃组 toggleSelect 的 `selected ? null : id` 语义 */
   const toggleSelect = useCallback(

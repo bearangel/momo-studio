@@ -186,6 +186,9 @@ function SortableGroupRow({
 
 export function GroupManageList() {
   const workspace = useWorkspaceStore((s) => s.getActive());
+  // workspaceId 提为渲染作用域：依赖数组引用它（与原 workspace?.id 等值，
+  // 触发次数不变），effect 闭包不再读整个 workspace 对象
+  const workspaceId = workspace?.id;
   // 无 workspace 时下方渲染 null；hook 必须无条件调用 → 以 '' 占位（内部动作不可达）
   const { runRename } = useGroupActions(workspace?.id ?? '');
   const groups = useGroupStore((s) => s.groups);
@@ -217,11 +220,11 @@ export function GroupManageList() {
 
   // mount / workspace 切换拉活跃组（与 TaskBoardView 并行各拉一次，幂等）
   useEffect(() => {
-    if (!workspace) return;
-    void loadGroups(workspace.id).catch(() => {
+    if (!workspaceId) return;
+    void loadGroups(workspaceId).catch(() => {
       // 组拉取失败不阻塞侧边栏——空列表 + 画板侧同样静默
     });
-  }, [workspace?.id, loadGroups]);
+  }, [workspaceId, loadGroups]);
 
   // 任务数：task.store.tasks（活跃任务）按 groupId 计
   const countByGroup = useMemo(() => {

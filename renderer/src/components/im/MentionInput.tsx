@@ -364,7 +364,9 @@ export function MentionInput() {
       activeSessionId !== null ? loadChatDraft(activeSessionId) : undefined;
     composerRef.current?.setSegments(draftToSegments(next));
     prevSessionRef.current = activeSessionId;
-  }, [activeSessionId]);
+    // closeMentionScope 是 zustand store 初始化器里一次性创建的 action（引用
+    // 恒定），列入依赖不改变本 effect 的触发次数
+  }, [activeSessionId, closeMentionScope]);
 
   // 卸载存稿：视图切换（im → files 等）卸载 composer 前把当前会话内容落
   // 模块仓——cleanup 捕获卸载时刻的 activeSessionId；与上方切换 effect 在

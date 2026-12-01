@@ -20,16 +20,19 @@ import { boardOrigins } from '../../lib/board';
 
 export function TaskSidebarPanel() {
   const workspace = useWorkspaceStore((s) => s.getActive());
+  // workspaceId 提为渲染作用域：依赖数组引用它（与原 workspace?.id 等值，
+  // 触发次数不变），effect 闭包不再读整个 workspace 对象
+  const workspaceId = workspace?.id;
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [archivedCount, setArchivedCount] = useState(0);
 
   // mount 拉一次归档计数（面板内恢复会自行刷新展示，此处不轮询）
   useEffect(() => {
-    if (!workspace) return;
+    if (!workspaceId) return;
     let cancelled = false;
     ipc.task
       // 归档计数带来源过滤：归档的派发链不计入（派发链摘出任务看板 P3）
-      .list({ workspaceId: workspace.id, archived: 'only', limit: 500, origin: boardOrigins() })
+      .list({ workspaceId, archived: 'only', limit: 500, origin: boardOrigins() })
       .then((rows) => {
         if (!cancelled) setArchivedCount(rows.length);
       })
@@ -39,7 +42,7 @@ export function TaskSidebarPanel() {
     return () => {
       cancelled = true;
     };
-  }, [workspace?.id]);
+  }, [workspaceId]);
 
   return (
     <div className="flex flex-col h-full min-h-0">
