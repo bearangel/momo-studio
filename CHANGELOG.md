@@ -8,16 +8,16 @@
 
 ## [未发布] — MCP OAuth 预注册客户端与发现修正（主进程）
 
-依据 spec `docs/specs/2026-11-30-mcp-oauth-static-client-discovery-design.md`（取舍一句话：**「预注册 → 复用 → 动态，发现以 401 头为准」**——对齐 opencode 的注册策略，让不做动态注册的内网授权服务器〔如 DAP-E，带 context 路径 + 元数据位置非标准〕只填一个管理员给的 Client ID 就能走完授权码 + PKCE；发现优先读 401 `WWW-Authenticate` 的 `resource_metadata`，不再按完整端点地址瞎猜）与 `docs/specs/2026-11-10-oauth-module-design.md`（公共 OAuth 模块设计——本批落实其 §7.2 规定但实现漏接的「401 头优先」，并把其 §18 风险表「手工 client_id 一等路径」接到 MCP 主流程）。主进程能力已合入 main（实现提交 `785064b0` … `16eb7b51`）；插件重同步首修 `fdc6706e` / `f7ae2b49` 一并记账；后续小修复批次分支 `fix/oauth-followups-batch`（实现提交 `89c4d6ca` … `abc3446d`）的账也记在本条目。
+依据 spec `docs/specs/2026-11-30-mcp-oauth-static-client-discovery-design.md`（取舍一句话：**「预注册 → 复用 → 动态，发现以 401 头为准」**——对齐 opencode 的注册策略，让不做动态注册的内网授权服务器〔如 DAP-E，带 context 路径 + 元数据位置非标准〕只填一个管理员给的 Client ID 就能走完授权码 + PKCE；发现优先读 401 `WWW-Authenticate` 的 `resource_metadata`，不再按完整端点地址瞎猜）与 `docs/specs/2026-11-10-oauth-module-design.md`（公共 OAuth 模块设计——本批落实其 §7.2 规定但实现漏接的「401 头优先」，并把其 §18 风险表「手工 client_id 一等路径」接到 MCP 主流程）。主进程能力已合入 main（实现提交 `785064b0` … `5fb18586`，计划回写 `16eb7b51`）；插件重同步首修 `fdc6706e` / `f7ae2b49` 一并记账；后续小修复批次分支 `fix/oauth-followups-batch`（实现提交 `89c4d6ca` … `abc3446d`）的账也记在本条目。
 
 ### 能力
 - **每个 MCP 一块 OAuth 设置**：`mcp_definitions.oauth_client_json`（迁移 091；Client ID / Scope / 回调地址覆盖 / 授权服务器元数据地址，非密四项整体替换、NULL 按全空处理）+ Client Secret 只进密钥环（`oauth.mcp.<mcpName>.client_secret`）；两个 IPC 通道 `oauth:getMcpClientConfig` / `oauth:setMcpClientConfig`（secret 三态：缺省保留 / null 清除 / 字符串写入，读通道只给 `hasClientSecret`、secret 永不出主进程）。
-- **注册策略三级**：填了 Client ID → 预注册（有 Secret 走 `client_secret_post`）；否则复用同 issuer + resource、服务端已登记回调地址的历史客户端；都没有才 RFC 7591 动态注册。默认回调地址 `http://127.0.0.1:48484/callback`（`DEFAULT_MCP_CALLBACK_PORT`，避开 opencode 的 19876）；预注册端口被占不换端口、报可执行指引（区分「本应用另一个授权正在进行」与「被其他程序占用」），复用端口被占静默落动态注册；指引文案经 `effectiveCallbackUri`（覆盖可解析用归一覆盖值，否则默认地址）。
+- **注册策略三级**：填了 Client ID → 预注册（有 Secret 走 `client_secret_post`）；否则复用同 issuer + resource、服务端已登记回调地址的历史客户端；都没有才 RFC 7591 动态注册。默认回调地址 `http://127.0.0.1:48484/callback`（`DEFAULT_MCP_CALLBACK_PORT`，避开 opencode 的 19876）；预注册端口被占不换端口、报可执行指引（区分「本应用另一个授权正在进行」与「被其他程序占用」），复用端口被占静默落动态注册。另一条指引——元数据无注册端点且未填 Client ID 的「不支持自动注册」文案——经 `effectiveCallbackUri` 给出授权将真正使用的回调地址（覆盖可解析用归一覆盖值，否则默认地址）。
 - **失败推送与提示表**：浏览器回调链失败（带 `error=` 回跳 / 等待超时 / 换令牌被拒）经 `setAuthorizationFailureListener` 推送等待框（`oauth:authorizationChanged { status: 'failed' }`，事件形状不变、多带 `detail`），不再静默「等待授权」；回跳错误码按表给可执行提示（`access_denied` / `invalid_client` / `unauthorized_client` / `invalid_scope` / `invalid_request` 五码全表）；复用的客户端失效（回跳 `invalid_client` / `unauthorized_client`）自动作废旧连接的已登记地址、提示再点一次授权，作废写入失败不阻断文案与推送。
-- **删除 MCP 清 Secret**：删 `mcp_definitions` 行统一走 `deleteMcpDefinitionRow`，行删除后经删除钩子（`setMcpDefinitionDeleteHook`，oauth 侧注入避免反向依赖）连带清理该 MCP 的 OAuth 派生密钥（含 `client_secret`），不留孤儿密文。
+- **删除 MCP 清 Secret**：删 `mcp_definitions` 行统一走 `deleteMcpDefinitionRow`，行删除后经删除钩子（`setMcpDefinitionDeleteHook`，oauth 侧注入避免反向依赖）清理密钥环里的 `client_secret`，不留孤儿密文。
 
 ### 修正
-- **401 头优先与基路径候选**：`resolveMcpAuthorization`（`oauth/mcp-discovery.ts`）先向 MCP 端点发一次不带令牌的 `initialize` 探测读 401 头；候选顺序 = 401 头给的地址 → 完整路径插入式 → 根 → 基路径插入式 → 基路径追加式 → 完整路径追加式（后两者为 DAP-E 形态新增）；用户填了授权服务器元数据地址则直连跳过探测。`720de5ac` 等。
+- **401 头优先与基路径候选**：`resolveMcpAuthorization`（`oauth/mcp-discovery.ts`）先向 MCP 端点发一次不带令牌的 `initialize` 探测读 401 头；候选顺序 = 401 头给的地址 → 完整路径插入式 → 根 → 基路径插入式 → 基路径追加式 → 完整路径追加式（基路径两种形态为 DAP-E 形态新增；完整路径追加式为既有候选保留）；用户填了授权服务器元数据地址则直连跳过探测。`720de5ac` 等。
 - **scope 四级**：设置 → 401 头 `scope` → 资源元数据 `scopes_supported` → 授权服务器元数据 `scopes_supported`，四级都取不到才省略 `scope` 参数（第四级是相对规范「省略」的刻意保留——维持今天能连上的服务器的行为）。
 - **`resource` 进令牌请求**：授权码交换与刷新请求带 `resource`（取资源元数据声明，否则规范化端点地址）；存量手工连接的刷新从此也带上——对手工分支的唯一行为变化（`0ecba36d`）。
 - **`discoverForResource` 等价重构后删除**：发现层候选循环先抽成 `fetchResourceMetadata`（`c5e5e386`），MCP 分支改走 `resolveMcpAuthorization` 后 `discoverForResource` 生产零调用方，连同 `fetchResourceMetadata` 的 `accept` 参数一并删除（`4adcda45`）。
