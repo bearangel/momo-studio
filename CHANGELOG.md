@@ -26,7 +26,7 @@
 - **资源地址去查询串**：发现轨迹里的资源地址、直连模式元数据地址在轨迹与失败标题里剥掉查询串——用户地址可能带 `?token=…`，令牌不进失败消息与 `main.log`；实际请求仍用原地址，DAP-E 两种部署形态各有回归锁（`e5c9793f` / `eb1587f4`）。
 - **插件重同步保留用户状态〔同一个插件〕**：`registerMcpDefinition` 的 `INSERT OR REPLACE` 整行覆盖对 `oauth_client_json` 恒写回原值；绑定两列（`oauth_connection_id` / `oauth_env_var`）与启停（`enabled`）仅在「同一个插件」（本次与旧行 `source` 同为 plugin 且 `plugin_id` 相同，`keepUserState` 三合取）时写回原值——保存插件配置 / 重载 / 更新插件后的重新同步不再冲掉（`fdc6706e` 首修，`721e417a` 收窄为同一个插件）。
 - **清空 Client ID 不复用预注册客户端**：`oauth_connections.client_origin`（迁移 093）记录客户端来源——`'preregistered'` / `'dynamic'` / `NULL`（manual/preset 来源与升级前存量行，均视为自动获得）；复用级排除 `'preregistered'`，清空 Client ID = 回到动态注册，不再被之前预注册得到的客户端捞回（`5eff6648`）。
-- **事件缓冲区不向外抛**：`MessageEventBuffer.flush()` 的两处外部边界（算 seq 的 DB 读取、落盘后的 `onFlush` 回调）各自兜底留痕——`flush()` 跑在 setTimeout 计时器回调里，此前任何抛出都是主进程未捕获异常；落库失败保留 pending 待重试；测试关库前先 `destroy()` 缓冲区（`89c4d6ca`）。
+- **事件缓冲区不向外抛**：`MessageEventBuffer.flush()` 的两处外部边界（算 seq 的 DB 读取、落盘后的 `onFlush` 回调）各自兜底留痕——`flush()` 跑在 setTimeout 计时器回调里，此前任何抛出都是主进程未捕获异常；落库失败保留 pending 待重试；同步调用方按 `flush()` 返回值判定是否落盘，失败时消息留在 streaming 由 sweep 收口（终审修订）；测试关库前先 `destroy()` 缓冲区（`89c4d6ca`）。
 - **工程清理（零行为变化）**：renderer 9 个既有 `react-hooks` lint warning 清零（依赖数组与 memo 输入修正，`af6df09b`——上一条目记录的 9 warning 由此归零）；renderer 测试桩 `window.api` 的命名空间成员改为不可写、11 处经 `globalThis.window` 整体替换的安装方式迁到 `window.api = …`（`8e8bbd4d` / `abc3446d`，ResumeNotice 空转教训的堵漏）。
 
 ### 已知限制

@@ -39,7 +39,7 @@
 - Modify: `electron/tests/agent/mcp-discovery-notice.test.ts:112-125`（钩子）+ 追加 2 条用例
 
 **Interfaces:**
-- Produces: `MessageEventBuffer.flush()` 保证不向外抛（算 seq 失败 → 记 error、保留 pending、不触发 `onFlush`；`onFlush` 抛错 → 记 error、事件已落盘）。`pendingCount()` 可用于断言。
+- Produces: `MessageEventBuffer.flush()` 保证不向外抛（算 seq 失败 → 记 error、保留 pending、不触发 `onFlush`；`onFlush` 抛错 → 记 error、事件已落盘）；返回 `boolean`——false 表示有 pending 保留待重试，同步路径上「先刷盘再读库 / 标 done」的调用方按返回值判定（终审修订，消除与 Review Focus 1 的矛盾）。`pendingCount()` 可用于断言。
 - Consumes: `__resetEventBufferForTest()`（`electron/src/main/agent/stream-relay.ts:118`）、`getEventBuffer()`（`:91`）、`__flushEventBufferForTest()`（`:168`）。
 
 **根因（已核实）:** `flush()` 里「算 seq」（`:94-98` 调 `nextSeqForMessage` → `getDb().prepare(...)`）与 `onFlush(inserted)`（`:117-119`）都不在 try/catch 里，而 `flush()` 跑在 `setTimeout` 回调（`:59`）中——这两步一抛就是主进程未捕获异常（本仓无 `uncaughtException` 处理器）。测试侧 `mcp-discovery-notice.test.ts` 的用例 C、F 往缓冲区 append 后不销毁，50ms 计时器在 `afterEach` 删掉 `AP_USER_DATA_DIR` 之后触发，`getDb()` 惰性重开一个没跑过迁移的空库，`prepare` 报 `no such table: message_events`。
