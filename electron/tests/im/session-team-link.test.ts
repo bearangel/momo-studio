@@ -105,6 +105,25 @@ describe('会话团队归属', () => {
     expect(getSession(started.executionSessionId)!.teamId).toBe(teamId);
   });
 
+  it('挂团会话里建的任务 + createNewRoom 启动 → fork 的新执行会话继承团队（M-6）', async () => {
+    // createNewRoom 分支（冲突 fork）此前不带 teamId——fork 出的执行会话丢团队
+    // 作用域，能力面与来源会话不一致。锁：来源会话挂团 → 新执行会话挂同一团队。
+    const teamSession = createCollabSession('ws1', '项目A', { type: 'team', teamId });
+    const task = await createTask({
+      workspaceId: 'ws1',
+      title: 'Fork 的活',
+      creatorUserId: 'owner',
+      sourceSessionId: teamSession.id,
+      assigneeAgentId: leaderId,
+    });
+    expect(task.status).toBe('assigned');
+
+    const started = await startTask(task.id, { createNewRoom: true });
+    expect(started.createdNewRoom).toBe(true);
+    expect(started.executionSessionId).not.toBe(teamSession.id);
+    expect(getSession(started.executionSessionId)!.teamId).toBe(teamId);
+  });
+
   it('挂团会话里建的任务继承 source_session_id；普通会话不继承', async () => {
     const teamSession = createCollabSession('ws1', '项目A', { type: 'team', teamId });
     const fromTeam = await createTask({

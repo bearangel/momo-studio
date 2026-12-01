@@ -3,7 +3,6 @@
 // 运行时作用域（2026-12-01 团队作用域设计 §4.1 / §5.2）：
 //   - runtimeKey / parseRuntimeKey：键形状单点派生与反解（基础作用域键 = instanceId 本身，
 //     团队作用域键 = `${instanceId}@${teamId}`）
-//   - isTeamRuntimeKey / sameScope：键形状判定与作用域相等
 //   - scopeForSession / teamIdForSession：作用域唯一来源是会话（sessions.team_id）；
 //     会话不存在 / 空串 → null（调用方 warn 放弃，不得回落 base）
 //
@@ -16,10 +15,8 @@ import path from 'node:path';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import {
   baseScope,
-  isTeamRuntimeKey,
   parseRuntimeKey,
   runtimeKey,
-  sameScope,
   scopeForSession,
   teamIdForSession,
 } from '../../src/main/agent/runtime-scope';
@@ -85,17 +82,6 @@ describe('runtimeKey / parseRuntimeKey（键形状单点派生）', () => {
       instanceId: 'm9',
       teamId: 't9',
     });
-  });
-
-  it('isTeamRuntimeKey：含 @ 即团队作用域键', () => {
-    expect(isTeamRuntimeKey('m1@t1')).toBe(true);
-    expect(isTeamRuntimeKey('m1')).toBe(false);
-  });
-
-  it('sameScope：instanceId 与 teamId 都相等才相等', () => {
-    expect(sameScope(baseScope('m1'), { instanceId: 'm1', teamId: null })).toBe(true);
-    expect(sameScope(baseScope('m1'), { instanceId: 'm1', teamId: 't1' })).toBe(false);
-    expect(sameScope({ instanceId: 'm1', teamId: 't1' }, { instanceId: 'm2', teamId: 't1' })).toBe(false);
   });
 });
 

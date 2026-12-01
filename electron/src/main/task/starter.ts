@@ -26,6 +26,7 @@
 import { getDb } from '../storage/db';
 import { getTask, transitionTaskStatus, type TaskRow } from '../storage/tasks/repo';
 import { insertSession, addSessionMember, getSession } from '../storage/sessions/repo';
+import { teamIdForSession } from '../agent/runtime-scope';
 import { teamExists, expandTeamMembers, getTeamLeaderInstanceId } from '../agent/team';
 import { captureTaskScanBaseline } from '../journal/baseline';
 import { startRun } from './lifecycle-runs';
@@ -195,7 +196,9 @@ export function hasDelegationTarget(target: {
   return target.assigneeAgentId != null || target.targetTeamId != null || target.targetSessionId != null;
 }
 
-/** 创建任务专属 execution 会话（本地 sessions 表行）。命名约定：任务 #T-XXX: 标题前 20 字。 */
+/** 创建任务专属 execution 会话（本地 sessions 表行）。命名约定：任务 #T-XXX: 标题前 20 字。
+ *  会话挂团（M-6 / 评审）：来源会话挂团则复制其 team_id——createNewRoom 分支（冲突
+ *  fork）不再丢团队作用域，fork 出的执行会话照常解析到团队作用域（能力面一致）。 */
 function createNewTaskRoom(task: TaskRow): string {
   const titlePrefix = task.title.slice(0, 20);
   const roomName = `任务 #${task.id}: ${titlePrefix}`;
@@ -203,6 +206,7 @@ function createNewTaskRoom(task: TaskRow): string {
     workspaceId: task.workspaceId,
     title: roomName,
     kind: 'task_execution',
+    teamId: teamIdForSession(task.sourceSessionId ?? ''),
   });
   // assignee 是新建执行会话的唯一成员 → 标 leader（接待路由目标）：非 @ 消息
   // 只由 is_leader 成员接待，漏标会让用户在执行会话发言无人回应（静默落库）。

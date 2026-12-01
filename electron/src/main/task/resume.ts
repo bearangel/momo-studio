@@ -376,8 +376,16 @@ export async function resumeTask(taskId: string): Promise<{ streamSessionId: str
   // 确保 runner 就位（ensureMemberRuntime 内部幂等；runner 缺失时按 start 链拉起）。
   // 续跑按任务执行会话解析作用域（2026-12-01 团队作用域设计 §7.3）：团队任务的执行
   // 会话挂团 → 续跑轮落团队作用域的 runner（能力不重算，沿用 spawn 时定型的那份）；
-  // executionSessionId 为空 / 会话已删 → 基础作用域（原行为）
-  const scope = scopeForSession(task.executionSessionId, assignmentId) ?? baseScope(assignmentId);
+  // executionSessionId 为空 / 会话已删 → 基础作用域（原行为）。回落必须留痕（M-5）：
+  // 静默回落会掩盖「执行会话被删 / 悬空」的异常，排查时无从下手。
+  const resolvedScope = scopeForSession(task.executionSessionId, assignmentId);
+  if (!resolvedScope) {
+    logger.warn('续跑：执行会话不存在，按基础作用域拉起', {
+      taskId,
+      executionSessionId: task.executionSessionId,
+    });
+  }
+  const scope = resolvedScope ?? baseScope(assignmentId);
   await ensureMemberRuntime(assignmentId, scope);
   const runner = agentRunners.get(runtimeKey(scope));
   if (!runner) {

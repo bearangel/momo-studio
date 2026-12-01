@@ -8,13 +8,13 @@
 //
 // | §12 | 锁 | 归属（文件 + 用例名） |
 // |---|---|---|
-// | 1 | 快速/无团会话的工具面不含团队附加项 | tests/agent/spawn-helpers-team-scope.test.ts「不传 teamId：基础作用域零变化（无团队 MCP / 技能，teamId=null）」；数据层由 tests/im/session-team-link.test.ts 四个建会话路径 team_id 全 NULL 兜住 |
+// | 1 | 快速/无团会话的工具面不含团队附加项 | tests/agent/spawn-helpers-team-scope.test.ts「不传 teamId：基础作用域零变化（无团队 MCP / 技能，teamId=null）」；数据层由 tests/im/session-team-link.test.ts 兜住——四个建会话路径中三条 team_id 为 NULL、一条为团队 |
 // | 2 | 同一成员属两队、两会话交替派发：工具面互不混入 + 两个独立运行键 | 缺口 A（本文件「缺口 A」用例） |
 // | 3 | 团队加/删能力 → 空闲换芯后工具面相应出现/消失 | 换芯行为：tests/agent/team-capability-respawn.test.ts (a)(b) +「team:addCapability / removeCapability：写成功即换芯…」；归零边沿重建：tests/agent/runtime-scope-stop.test.ts A-3；「重建后的 opts 真的带上/摘掉新能力」→ 缺口 B（本文件） |
 // | 4 | 停止成员 → 全部作用域销毁 + last_running=0；止损回执触发源正确 | tests/agent/runtime-scope-stop.test.ts A-1b（全停 + 电平）；tests/agent/dispatch-user-stop-receipt.test.ts（止损回执真相）；tests/agent/resource-ops-restart.test.ts AL-R21 归因锁（触发源字面量） |
 // | 5 | 停止单个作用域只暂停本作用域任务 | tests/agent/runtime-scope-stop.test.ts A-2 |
 // | 6 | 团队解散后存量会话 team_id 为 NULL → 回落基础作用域 | DB 层：tests/storage/team-capabilities-migration.test.ts「删团队：能力级联清空、会话 team_id 置 NULL」+ tests/agent/team-capability-respawn.test.ts「team:delete：先停后删…」；路由回落基础作用域 → 缺口 C（本文件） |
-// | 7 | 派发子 agent 落在同一团队作用域，不串基础/别队 | 缺口 D（矩阵登记）：tests/agent/router-scope.test.ts「routeDispatch 按会话作用域取 runner（§7.1）」用例 6——子任务与 PM 周期语境通知都落团队作用域 runner，基础作用域 runner 零触碰 |
+// | 7 | 派发子 agent 落在同一团队作用域，不串基础作用域 | 缺口 D（矩阵登记）：tests/agent/router-scope.test.ts「routeDispatch 按会话作用域取 runner（§7.1）」用例 6——子任务与 PM 周期语境通知都落团队作用域 runner，基础作用域 runner 零触碰（用例 6 只断言基础 vs team-1 对照，不涉别队） |
 // | 8 | buildDispatchSnapshot 按作用域过滤 | tests/agent/spawn-helpers-team-scope.test.ts「buildDispatchSnapshot 按作用域过滤（§5.2）」两用例 |
 // | 9 | 任务恢复沿用原作用域 | runner 命中面：tests/task/task-scope.test.ts「resumeTask 按执行会话作用域取 runner（§7.3）」两用例；run 记账形态 + ensureMemberRuntime 调用形状（(m1, {m1, T1})）→ 缺口 E（本文件） |
 // | 10 | 迁移 094 后旧库行为不变 | tests/storage/team-capabilities-migration.test.ts 全部（094 注册且末位、表结构、FK/CHECK、CASCADE/SET NULL） |
@@ -525,11 +525,14 @@ describe('团队作用域回归锁缺口补齐（§12）', () => {
     expect(agentRunners.has(teamKeyOf(T1))).toBe(false);
     expect(lastRunningOf(m1)).toBe(0);
 
-    // 变更成员配置：delta 新加 MCP（未注册名按悬空引用语义保留在工具面）
+    // 变更成员配置：delta 新加 MCP（github 是已注册名——不用悬空引用语义，锁
+    // 的是「懒拉起重读成员 delta」而不是悬空保留行为）。团队层的 github 先摘掉，
+    // 让「重建后的工具面含 github」只能来自成员 delta（有区分度）
+    removeTeamCapability(T1, 'mcp', 'github');
     setAssignmentDeltas(m1, {
       addedTools: [],
       removedTools: [],
-      addedMcps: ['delta-mcp'],
+      addedMcps: ['github'],
       removedMcps: [],
       addedSkills: [],
       removedSkills: [],
@@ -545,8 +548,9 @@ describe('团队作用域回归锁缺口补齐（§12）', () => {
     expect(lastRunningOf(m1)).toBe(1);
     // spawn 只发生一次（被请求的团队作用域；基础作用域不被顺带拉起——U4 懒拉起语义）
     expect(spawnedRuntimeConfigs).toHaveLength(1);
-    // 新配置生效：重建的 spawn opts 带成员新加的 MCP，且仍是团队作用域身份
-    expect(spawnedRuntimeConfigs[0]!.mcpNames).toContain('delta-mcp');
+    // 新配置生效：重建的 spawn opts 带成员 delta 新加的 MCP（团队层已摘，只能来自
+    // delta），且仍是团队作用域身份
+    expect(spawnedRuntimeConfigs[0]!.mcpNames).toContain('github');
     expect(spawnedRuntimeConfigs[0]!.teamId).toBe(T1);
   });
 

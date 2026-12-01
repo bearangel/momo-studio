@@ -94,7 +94,9 @@ afterEach(() => {
 });
 
 /** 被测成员 = 队长实例；teamId 传 undefined = 不带该字段（基础作用域调用形态） */
-function buildOpts(input?: { teamId?: string | null; withRemovedMcpDelta?: boolean }) {
+function buildOpts(
+  input?: { teamId?: string | null; withRemovedMcpDelta?: boolean; withRemovedSkillDelta?: boolean },
+) {
   if (input?.withRemovedMcpDelta) {
     // 成员 delta：removedMcps 含 github（Layer 3 全量替换写入）
     setAssignmentDeltas(leaderId, {
@@ -104,6 +106,19 @@ function buildOpts(input?: { teamId?: string | null; withRemovedMcpDelta?: boole
       removedMcps: ['github'],
       addedSkills: [],
       removedSkills: [],
+      addedPluginTools: [],
+      removedPluginTools: [],
+    });
+  }
+  if (input?.withRemovedSkillDelta) {
+    // 成员 delta：removedSkills 含 code-review（Layer 3 全量替换写入）
+    setAssignmentDeltas(leaderId, {
+      addedTools: [],
+      removedTools: [],
+      addedMcps: [],
+      removedMcps: [],
+      addedSkills: [],
+      removedSkills: ['code-review'],
       addedPluginTools: [],
       removedPluginTools: [],
     });
@@ -142,6 +157,15 @@ describe('buildSpawnOpts × 团队能力层（§5.1 / D1）', () => {
 
     const withoutTeam = await buildOpts({ withRemovedMcpDelta: true });
     expect(withoutTeam.mcpNames).not.toContain('github');
+  });
+
+  it('D1 正向锁（skills 同款）：成员 removedSkills 不否决团队层——带 teamId 仍含 code-review，不带则剔除', async () => {
+    const withTeam = await buildOpts({ teamId, withRemovedSkillDelta: true });
+    expect(withTeam.skills?.map((s) => s.slug)).toContain('code-review');
+    expect(withTeam.mcpNames).toContain('github');
+
+    const withoutTeam = await buildOpts({ withRemovedSkillDelta: true });
+    expect(withoutTeam.skills?.map((s) => s.slug)).not.toContain('code-review');
   });
 });
 

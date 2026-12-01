@@ -43,16 +43,6 @@ export function parseRuntimeKey(key: string): RuntimeScope | null {
   return { instanceId: key.slice(0, at), teamId: key.slice(at + 1) };
 }
 
-/** 键形状判定：含 '@' 即团队作用域键 */
-export function isTeamRuntimeKey(key: string): boolean {
-  return key.includes('@');
-}
-
-/** 作用域相等：instanceId 与 teamId 都相同 */
-export function sameScope(a: RuntimeScope, b: RuntimeScope): boolean {
-  return a.instanceId === b.instanceId && a.teamId === b.teamId;
-}
-
 /** sessions 表是否存在（sqlite_master 元数据）。库本身打不开时无从判断——返回 true：
  *  「库未初始化的静默」只认 sqlite_master 明确说没有表（先例 runtime-roles.ts 的 tasksTablePresent） */
 function sessionsTablePresent(): boolean {
