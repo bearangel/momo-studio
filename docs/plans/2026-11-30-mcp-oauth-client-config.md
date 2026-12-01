@@ -901,7 +901,8 @@ it('换令牌被拒：token_exchange_failed，带服务端的错误描述', asyn
   const state = new URL(begin.authorizationUrl!).searchParams.get('state');
   await fetch(`${begin.redirectUri}?code=a&state=${state}`);
   await vi.waitFor(() => expect(seen).toHaveLength(1));
-  expect(seen[0]).toMatchObject({ code: 'token_exchange_failed', message: 'client unknown', detail: 'invalid_client' });
+  // 执行期修订：换令牌失败也套提示
+  expect(seen[0]).toMatchObject({ code: 'token_exchange_failed', message: expect.stringContaining('client unknown'), detail: 'invalid_client' });
 });
 it('用户取消、手动粘贴失败都不触发失败监听', async () => {
   const seen: OAuthFailure[] = [];

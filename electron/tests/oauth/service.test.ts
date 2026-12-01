@@ -30,10 +30,24 @@ import {
 
 // updateConnection 包成透传 vi.fn（行为不变），供「作废写入抛错」用例单次注入失败；
 // 其余用例不受影响（透传）。注意：本文件内所有模块对 store 的调用都走这个 mock。
+// actual 实现暂存进 hoisted 容器：afterEach 的 resetUpdateConnectionMock 在 mockReset
+// （清调用记录与 once 队列）后用它显式恢复透传实现——不依赖 mockReset 是否恢复
+// 原始实现（该行为随 vitest 版本变化）。容器须用 vi.hoisted 创建，vi.mock 工厂才能引用。
+const updateConnectionActual = vi.hoisted(() => ({
+  impl: null as null | typeof import('../../src/main/oauth/store').updateConnection,
+}));
+
 vi.mock('../../src/main/oauth/store', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/main/oauth/store')>();
+  updateConnectionActual.impl = actual.updateConnection;
   return { ...actual, updateConnection: vi.fn(actual.updateConnection) };
 });
+
+/** 每条用例结束后调用：清空 updateConnection mock 的调用记录与 once 队列，并恢复透传实现 */
+function resetUpdateConnectionMock(): void {
+  vi.mocked(updateConnection).mockReset();
+  vi.mocked(updateConnection).mockImplementation(updateConnectionActual.impl!);
+}
 
 const tmpRoot = path.join(os.tmpdir(), `ap-oauth-service-${Date.now()}-${process.pid}`);
 const vault = new Map<string, string>();
@@ -185,6 +199,7 @@ afterEach(async () => {
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   delete process.env.AP_USER_DATA_DIR;
+  resetUpdateConnectionMock();
 });
 
 /** 起一个 listen(0) 的服务器读端口后关掉——取一个当前空闲的端口 */
@@ -608,6 +623,27 @@ describe('浏览器回调路径的失败推送与诊断收口', () => {
     expect(seen[0]).toMatchObject({ code: 'token_exchange_failed', detail: 'invalid_client' });
     expect(seen[0]!.message).toContain('client unknown');
   });
+  it('换令牌阶段回 access_denied：不套「授权页取消」的提示，保留服务端原文', async () => {
+    tokenStatus = 400; tokenError = { error: 'access_denied', error_description: 'denied by policy' };
+    const seen: OAuthFailure[] = [];
+    setAuthorizationFailureListener((_id, f) => seen.push(f));
+    const begin = await beginAuthorization({ mcpName: 'mcp' });
+    const state = new URL(begin.authorizationUrl!).searchParams.get('state');
+    await fetch(`${begin.redirectUri}?code=a&state=${state}`);
+    await vi.waitFor(() => expect(seen).toHaveLength(1), { timeout: 3000 });
+    expect(seen[0]!.code).toBe('token_exchange_failed');
+    expect(seen[0]!.message).toBe('denied by policy');
+  });
+  it('换令牌阶段回 invalid_scope：套 Scope 提示', async () => {
+    tokenStatus = 400; tokenError = { error: 'invalid_scope', error_description: 'scope not granted' };
+    const seen: OAuthFailure[] = [];
+    setAuthorizationFailureListener((_id, f) => seen.push(f));
+    const begin = await beginAuthorization({ mcpName: 'mcp' });
+    const state = new URL(begin.authorizationUrl!).searchParams.get('state');
+    await fetch(`${begin.redirectUri}?code=a&state=${state}`);
+    await vi.waitFor(() => expect(seen).toHaveLength(1), { timeout: 3000 });
+    expect(seen[0]!.message).toContain('请在 Scope 里填写');
+  });
   it('用户取消、手动粘贴失败都不触发失败监听', async () => {
     const seen: OAuthFailure[] = [];
     setAuthorizationFailureListener((_id, f) => seen.push(f));
@@ -639,22 +675,20 @@ describe('浏览器回调路径的失败推送与诊断收口', () => {
     deleteMcpDefinitionRow('dape');
     await vi.waitFor(() => expect(vault.has('oauth.mcp.dape.client_secret')).toBe(false), { timeout: 3000 });
   });
-  it('令牌端点回 invalid_client：提示核对 Client ID 与 Client Secret', async () => {
-    // 预注册 Secret 抄错：授权码能正常下发，失败发生在换令牌一步（token_exchange_failed）
+  it('复用模式 + 换令牌回 invalid_client：给提示，但旧连接行的已登记地址不被作废', async () => {
+    // 沿用文件里「复用已注册客户端」的夹具：先插一条 needs_reauth、registeredRedirectUri 指向 freePort() 的旧连接
     const p1 = await freePort();
-    const old = insertConnection({ providerKey: 'k-decoy', displayName: 'dape', authorizationEndpoint: `${base}/authorize`, tokenEndpoint: `${base}/token`, issuer: `${base2}/static`, resource: `${base}/dape/mcp`, clientId: 'dcr-decoy', status: 'needs_reauth', source: 'mcp', registeredRedirectUri: `http://127.0.0.1:${p1}/callback` });
-    setMcpOAuthClientConfigJson('dape', JSON.stringify({ clientId: 'momo-studio', scope: '', redirectUri: `http://127.0.0.1:${await freePort()}/callback`, authServerMetadataUrl: '' }));
+    const old = insertConnection({ providerKey: 'k-tok-reuse', displayName: 'mcp', authorizationEndpoint: `${base}/authorize`, tokenEndpoint: `${base}/token`, issuer: base, resource: `${base}/mcp`, clientId: 'dcr-old', status: 'needs_reauth', source: 'mcp', registeredRedirectUri: `http://127.0.0.1:${p1}/callback` });
     tokenStatus = 400; tokenError = { error: 'invalid_client', error_description: 'Invalid client' };
     const seen: OAuthFailure[] = [];
     setAuthorizationFailureListener((_id, f) => seen.push(f));
-    const begin = await beginAuthorization({ mcpName: 'dape' });
+    const begin = await beginAuthorization({ mcpName: 'mcp' });
+    expect(begin.redirectUri).toBe(`http://127.0.0.1:${p1}/callback`); // 确认走的是复用
     const state = new URL(begin.authorizationUrl!).searchParams.get('state');
     await fetch(`${begin.redirectUri}?code=a&state=${state}`);
     await vi.waitFor(() => expect(seen).toHaveLength(1), { timeout: 3000 });
-    expect(seen[0]).toMatchObject({ code: 'token_exchange_failed', detail: 'invalid_client' });
     expect(seen[0]!.message).toContain('请核对 Client ID 与 Client Secret');
-    // 换令牌阶段的 invalid_client 不作废旧连接行（作废只对回跳的 authorization_cancelled 生效）
-    expect(getConnection(old.id)?.registeredRedirectUri).toBe(`http://127.0.0.1:${p1}/callback`);
+    expect(getConnection(old.id)?.registeredRedirectUri).toBe(`http://127.0.0.1:${p1}/callback`); // 未作废
   });
   it('作废失效复用客户端时数据库写入抛错：仍然推送、仍然告警', async () => {
     // 沿用复用夹具；updateConnection 单次注入抛错——修复前这里会成为未处理 rejection
@@ -664,13 +698,17 @@ describe('浏览器回调路径的失败推送与诊断收口', () => {
     const warnSpy = vi.spyOn(logger, 'warn');
     const seen: OAuthFailure[] = [];
     setAuthorizationFailureListener((_id, f) => seen.push(f));
-    const begin = await beginAuthorization({ mcpName: 'mcp' });
-    const state = new URL(begin.authorizationUrl!).searchParams.get('state');
-    await fetch(`${begin.redirectUri}?error=invalid_client&state=${state}`);
-    await vi.waitFor(() => expect(seen).toHaveLength(1), { timeout: 3000 });
-    expect(seen[0]!.message).toContain('已改为重新注册');
-    expect(warnSpy.mock.calls.some(([msg]) => String(msg).includes('作废失效'))).toBe(true);
-    warnSpy.mockRestore();
+    try {
+      const begin = await beginAuthorization({ mcpName: 'mcp' });
+      const state = new URL(begin.authorizationUrl!).searchParams.get('state');
+      await fetch(`${begin.redirectUri}?error=invalid_client&state=${state}`);
+      await vi.waitFor(() => expect(seen).toHaveLength(1), { timeout: 3000 });
+      expect(seen[0]!.message).toContain('已改为重新注册');
+      expect(warnSpy.mock.calls.some(([msg]) => String(msg).includes('作废失效'))).toBe(true);
+    } finally {
+      // 断言失败也要还原 spy，避免泄漏到后续用例
+      warnSpy.mockRestore();
+    }
     expect(getConnection(old.id)?.registeredRedirectUri).toBe(`http://127.0.0.1:${p1}/callback`); // 写入失败，行未动
   });
   it('动态注册网络失败：原因进轨迹', async () => {

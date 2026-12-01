@@ -100,6 +100,21 @@ export function challengeFailureMessage(errorCode: string): string | null {
   }
 }
 
+/** 换令牌阶段（token_exchange_failed）的错误码 → 可执行提示。只认 invalid_client /
+ *  unauthorized_client / invalid_scope（文案与 challengeFailureMessage 同码同文，复用其返回值）；
+ *  换令牌阶段的 access_denied / invalid_request 与授权页无关，不套回跳阶段的提示——
+ *  授权码已正常下发、失败发生在换令牌一步，套「你在授权页取消了授权」文不对题；其余返回 null */
+function tokenStageHint(errorCode: string): string | null {
+  switch (errorCode) {
+    case 'invalid_client':
+    case 'unauthorized_client':
+    case 'invalid_scope':
+      return challengeFailureMessage(errorCode);
+    default:
+      return null;
+  }
+}
+
 export interface ManualAuthInput {
   displayName: string;
   authorizationEndpoint: string;
@@ -537,8 +552,14 @@ async function notifyBrowserPathFailure(item: PendingAuthorization, err: unknown
   } else {
     // 可执行提示覆盖两类失败：授权服务器带 error= 回跳（authorization_cancelled）
     // 与换令牌被拒（token_exchange_failed，如预注册 Secret 抄错时的 invalid_client——
-    // 此时授权码能正常下发，失败发生在换令牌一步，用户只看到服务端原文会无从下手）
-    const hint = challengeFailureMessage(failure.detail ?? '');
+    // 此时授权码能正常下发，失败发生在换令牌一步，用户只看到服务端原文会无从下手）。
+    // 提示按阶段取表：换令牌阶段只认 tokenStageHint 的三类，不套回跳阶段的五码全表
+    const hint =
+      failure.code === 'authorization_cancelled'
+        ? challengeFailureMessage(failure.detail ?? '')
+        : failure.code === 'token_exchange_failed'
+          ? tokenStageHint(failure.detail ?? '')
+          : null;
     if (
       (failure.code === 'authorization_cancelled' || failure.code === 'token_exchange_failed')
       && hint !== null
