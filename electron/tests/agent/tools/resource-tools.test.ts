@@ -48,6 +48,9 @@ describe('ResourceTools', () => {
     const def = new ResourceTools(fakeOp(null)).getDefs().find((d) => d.name === 'list_models')!;
     expect(def.description).toContain('kind');
     expect(def.description).toContain('kind=chat');
+    // contextWindow / vision 已是 effective 口径（终审 Minor #9）：描述须同步，否则
+    // agent 会以为 NULL 列 = 无窗口 / 无视觉
+    expect(def.description).toContain('生效值');
   });
 
   it('无 IPC 通道时干净失败（默认 callOp 无 process.send → 中文 reject）', async () => {

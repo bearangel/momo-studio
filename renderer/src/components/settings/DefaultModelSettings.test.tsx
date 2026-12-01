@@ -149,7 +149,8 @@ describe('DefaultModelSettings', () => {
     listMock.mockResolvedValue([P1]);
     listModelsMock.mockReset().mockResolvedValue([pm('p1', 'm1-disabled', { enabled: false })]);
     render(<DefaultModelSettings />);
-    await waitInit('');
+    // init 完成的正信号：模型下拉落到按用途空态（未初始化时首项是「先选择供应商」，恒真门禁）
+    await waitFor(() => expect(modelAt(0).options[0]?.textContent).toBe('暂无可用会话模型'));
     const models = modelSelects();
     for (const sel of models) {
       expect(sel.disabled).toBe(true);
@@ -249,6 +250,20 @@ describe('DefaultModelSettings', () => {
         expect.objectContaining({ defaultMultimodalModel: { providerId: 'p1', modelId: 'glm-4.7' } }),
       ),
     );
+  });
+
+  it('已保存的模型被停用 → 警示文案指向「停用」而非「不适用」（终审 Minor #2）', async () => {
+    getGlobalMock.mockResolvedValue({
+      ...baseGlobal,
+      defaultChatModel: { providerId: 'p1', modelId: 'glm-4.7-disabled' },
+    });
+    render(<DefaultModelSettings />);
+    expect(
+      await screen.findByText('已保存的模型 glm-4.7-disabled 已停用，请到模型服务启用或重新选择'),
+    ).toBeInTheDocument();
+    // 用途过滤口径下的旧文案不得出现（停用是另一种原因，不能混报）
+    expect(screen.queryByText(/不适用于此用途/)).not.toBeInTheDocument();
+    expect(modelAt(0).value).toBe('');
   });
 
   it('已保存的模型行已不存在 → 同样落警示态', async () => {

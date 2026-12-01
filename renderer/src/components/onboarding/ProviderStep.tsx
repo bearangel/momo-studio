@@ -79,6 +79,8 @@ export function ProviderStep({ ctx, onSkip }: Props) {
     truncated: boolean;
   }>({ status: 'idle', models: [], truncated: false });
   const [modelError, setModelError] = useState<string | null>(null);
+  // custom 拉取回来的都是非对话模型时的说明（不当作错误——回手输态，提示为什么没候选）
+  const [modelNotice, setModelNotice] = useState<string | null>(null);
   // T1 preset「获取最新」：远端列表（null=未拉取，用静态预置）；远端在前与预置去重合并；truncated 供提示
   const [presetRemote, setPresetRemote] = useState<{ models: ProbedModel[]; truncated: boolean } | null>(null);
   const [busyFetch, setBusyFetch] = useState(false);
@@ -99,6 +101,7 @@ export function ProviderStep({ ctx, onSkip }: Props) {
     fetchSeq.current += 1;
     setModelFetch({ status: 'idle', models: [], truncated: false });
     setModelError(null);
+    setModelNotice(null);
     setPresetRemote(null);
     // 表单已切走：在途请求的 finally 不得解锁新表单的 busy 锁，此处就地复位
     setBusyFetch(false);
@@ -138,6 +141,7 @@ export function ProviderStep({ ctx, onSkip }: Props) {
     const seq = ++fetchSeq.current;
     setModelFetch({ status: 'fetching', models: [], truncated: false });
     setModelError(null);
+    setModelNotice(null);
     try {
       const r = await ipc.provider.probeModels({
         baseUrl: baseUrl.trim(),
@@ -147,11 +151,16 @@ export function ProviderStep({ ctx, onSkip }: Props) {
       if (seq !== fetchSeq.current) return; // 慢响应过期——用户已改输入/切表单，整包丢弃
       // 用途过滤（spec §7.2）：明确非 chat 的行不进候选，也不参与 auto-pick
       const ids = chatIds(r.models);
+      if (ids.length === 0) {
+        // 拉到了但全是非对话模型：回手输态 + 说明（空候选下拉只剩「手动输入…」会让人
+        // 以为拉取失败；终审 Minor #10）
+        setModelFetch({ status: 'idle', models: [], truncated: false });
+        setModelNotice('该供应商暂无对话模型——可手动输入模型名继续');
+        return;
+      }
       setModelFetch({ status: 'fetched', models: ids, truncated: r.truncated });
       // 选中项：原手输值仍在列表则优先保留，否则取首个 chat 候选
-      if (ids.length > 0) {
-        setModelId(ids.includes(modelId) ? modelId : ids[0]!);
-      }
+      setModelId(ids.includes(modelId) ? modelId : ids[0]!);
     } catch (e) {
       if (seq !== fetchSeq.current) return;
       setModelFetch({ status: 'idle', models: [], truncated: false });
@@ -574,6 +583,9 @@ export function ProviderStep({ ctx, onSkip }: Props) {
                 <p className="text-[11px] text-status-warning">
                   该供应商模型较多，仅显示前 200 个
                 </p>
+              )}
+              {modelNotice && (
+                <p className="text-[11px] text-tertiary">{modelNotice}</p>
               )}
               {modelError && <div className="text-xs text-status-error">{modelError}</div>}
             </>

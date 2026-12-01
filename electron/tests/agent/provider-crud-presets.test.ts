@@ -30,6 +30,7 @@ import {
   setProviderModelThinking,
   seedPresetModels,
 } from '../../src/main/agent/provider-crud';
+import { resolveVisionCapability } from '../../src/main/agent/spawn-helpers';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-provider-presets-${Date.now()}-${process.pid}`);
 
@@ -279,6 +280,30 @@ describe('listProviderModels 富化：kind / kindOverride / effectiveVision（sp
     const on = models.find((m) => m.modelId === 'glm-5.2')!;
     expect(on.vision).toBe(true);
     expect(on.effectiveVision).toBe(true);
+  });
+
+  it('effectiveVision 与 spawn 侧 resolveVisionCapability 三态结果一致（防两份实现逐字拷贝漂移，终审 Minor #11）', async () => {
+    const p = await createProvider(zhipu);
+    const setVision = (modelId: string, v: 0 | 1 | null): void => {
+      getDb()
+        .prepare(`UPDATE provider_models SET vision = ? WHERE provider_id = ? AND model_id = ?`)
+        .run(v, p.id, modelId);
+    };
+    const effective = (modelId: string): boolean =>
+      listProviderModels(p.id).find((m) => m.modelId === modelId)!.effectiveVision;
+
+    // 预设 vision:true 的行（glm-5.3）：NULL → 预设真 / 0 → 显式关 / 1 → 显式开
+    for (const [v, expected] of [[null, true], [0, false], [1, true]] as const) {
+      setVision('glm-5.3', v);
+      expect(effective('glm-5.3')).toBe(expected);
+      expect(resolveVisionCapability(p.id, 'glm-5.3')).toBe(expected);
+    }
+    // 预设无 vision 的行（glm-5.2）：NULL / 0 → 假 / 1 → 显式开
+    for (const [v, expected] of [[null, false], [0, false], [1, true]] as const) {
+      setVision('glm-5.2', v);
+      expect(effective('glm-5.2')).toBe(expected);
+      expect(resolveVisionCapability(p.id, 'glm-5.2')).toBe(expected);
+    }
   });
 
   it('kind / kindOverride：预设条目 kind=embedding、kindOverride=null；列显式值时两者相等', async () => {

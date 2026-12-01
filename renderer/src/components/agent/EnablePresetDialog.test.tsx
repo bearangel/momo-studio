@@ -20,7 +20,7 @@ import { useWorkspaceStore } from '../../stores/workspace.store';
 import { useProviderStore } from '../../stores/provider.store';
 import { useAgentStore } from '../../stores/agent.store';
 import { useResourceStore } from '../../stores/resource.store';
-import type { AgentDefinition } from '../../ipc/types';
+import type { AgentDefinition, ProviderModel } from '../../ipc/types';
 
 const getGlobal = vi.fn();
 const providerList = vi.fn();
@@ -57,9 +57,15 @@ beforeEach(() => {
     { id: 'p1', name: '供应商1', baseUrl: 'https://a', defaultModel: null, isDefault: false, createdAt: '', platform: 'openai', presetKey: null, maxConcurrency: null },
     { id: 'p2', name: '供应商2', baseUrl: 'https://b', defaultModel: null, isDefault: false, createdAt: '', platform: 'anthropic', presetKey: null, maxConcurrency: null },
   ]);
-  listModels.mockResolvedValue([
-    { providerId: 'p1', modelId: 'm-1', enabled: true, addedAt: 1, contextWindow: null, thinkingJson: null, reasoning: { kind: 'none' }, effectiveWindow: null },
-  ]);
+  // 夹具显式类型化为 ProviderModel[]：kind / kindOverride / effectiveVision 契约漂移即报错
+  const models: ProviderModel[] = [
+    {
+      providerId: 'p1', modelId: 'm-1', enabled: true, addedAt: 1, contextWindow: null,
+      thinkingJson: null, reasoning: { kind: 'none' }, effectiveWindow: null,
+      vision: false, kind: 'chat', kindOverride: null, effectiveVision: false,
+    },
+  ];
+  listModels.mockResolvedValue(models);
   agentList.mockResolvedValue([]);
   listMembers.mockResolvedValue([]);
   getBuiltinSuggestions.mockResolvedValue({});

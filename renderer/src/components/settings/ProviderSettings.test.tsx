@@ -11,22 +11,25 @@ import { render, screen, fireEvent, waitFor, within, act } from '@testing-librar
 import { ProviderSettings } from './ProviderSettings';
 import { useProviderStore } from '../../stores/provider.store';
 import { MAX_CONCURRENCY_ERROR_TEXT } from '../../lib/provider-concurrency';
-import type { ModelProvider } from '../../ipc/types';
+import type { ModelProvider, ProviderModel } from '../../ipc/types';
 
 const PROVIDERS: ModelProvider[] = [
   { id: 'p1', name: 'P1', baseUrl: 'https://a.example.com/v1', defaultModel: null, isDefault: true, createdAt: '', platform: 'openai', presetKey: null, maxConcurrency: null },
   { id: 'p2', name: 'P2', baseUrl: 'https://b.example.com', defaultModel: null, isDefault: false, createdAt: '', platform: 'anthropic', presetKey: null, lastVerifiedAt: '2026-10-01T00:00:00Z', maxConcurrency: null },
   { id: 'p3', name: 'P3', baseUrl: 'https://c.example.com', defaultModel: null, isDefault: false, createdAt: '', platform: 'openai', presetKey: null, lastVerifiedAt: null, maxConcurrency: null },
 ];
-const P1_MODELS = [
-  // thinking 三字段为 v31 数据形状升级（Task 9）；断言语义不变
+const P1_MODELS: ProviderModel[] = [
+  // thinking 三字段为 v31 数据形状升级（Task 9）；kind / kindOverride / effectiveVision
+  // 为 kind 能力位契约（T7）必填——显式类型化，漂移即类型报错
   {
     providerId: 'p1', modelId: 'glm-5.3', enabled: true, addedAt: 1,
     contextWindow: null, reasoning: { kind: 'none' }, thinkingJson: null, effectiveWindow: null,
+    vision: false, kind: 'chat', kindOverride: null, effectiveVision: false,
   },
   {
     providerId: 'p1', modelId: 'glm-5.2', enabled: true, addedAt: 2,
     contextWindow: null, reasoning: { kind: 'none' }, thinkingJson: null, effectiveWindow: null,
+    vision: false, kind: 'chat', kindOverride: null, effectiveVision: false,
   },
 ];
 
@@ -226,6 +229,8 @@ describe('D6 检查连接回写（验收报告 2026-10-31）', () => {
     render(<ProviderSettings />);
     await screen.findByText('P1');
     loadProvidersSpy.mockClear();
+    // 检查连接候选（chat 模型）异步到货——按钮就绪前禁用
+    await waitFor(() => expect(screen.getByRole('button', { name: '检查连接' })).toBeEnabled());
     fireEvent.click(screen.getAllByRole('button', { name: '检查连接' })[0]!);
     await waitFor(() => expect(testConnection).toHaveBeenCalled());
     expect(testConnection.mock.calls[0]![0]).toMatchObject({ providerId: 'p1' });
@@ -233,6 +238,39 @@ describe('D6 检查连接回写（验收报告 2026-10-31）', () => {
     // last_verified_at 的唯一触发件——provider-ipc 机制自有测试）。成功后的
     // loadProviders 刷新为一行邻接代码，真机验收覆盖（隔离渲染的 store 替换
     // 与瞬态重挂载使该断言不稳定，不值得为它堆 mock 债）
+  });
+
+  it('首个启用模型是 embedding 时，检查连接使用首个启用 chat 模型（终审 #1）', async () => {
+    // testConnection 打 POST /chat/completions——取「首个启用模型」会让向量模型必 400
+    const embeddingFirst: ProviderModel[] = [
+      { ...P1_MODELS[0]!, modelId: 'embedding-3', kind: 'embedding', kindOverride: null, effectiveVision: false },
+      P1_MODELS[1]!,
+    ];
+    listModels.mockImplementation(async (id: string) => (id === 'p1' ? embeddingFirst : []));
+    render(<ProviderSettings />);
+    await screen.findByText('P1');
+    // 候选列表异步到货：按钮在候选就绪前禁用
+    await waitFor(() => expect(screen.getByRole('button', { name: '检查连接' })).toBeEnabled());
+    fireEvent.click(screen.getByRole('button', { name: '检查连接' }));
+    await waitFor(() => expect(testConnection).toHaveBeenCalled());
+    expect(testConnection.mock.calls[0]![0]).toMatchObject({ providerId: 'p1', model: 'glm-5.2' });
+  });
+
+  it('该供应商无启用 chat 模型 → 检查连接禁用 + 文案说明（终审 #1）', async () => {
+    const onlyEmbedding: ProviderModel[] = [
+      { ...P1_MODELS[0]!, modelId: 'embedding-3', kind: 'embedding', kindOverride: null, effectiveVision: false },
+      { ...P1_MODELS[1]!, modelId: 'glm-5.2-embed', kind: 'embedding', kindOverride: null, effectiveVision: false },
+    ];
+    listModels.mockImplementation(async (id: string) => (id === 'p1' ? onlyEmbedding : []));
+    render(<ProviderSettings />);
+    await screen.findByText('P1');
+    expect(
+      await screen.findByText('该供应商暂无启用的对话模型——请先在下方模型列表添加或启用会话模型'),
+    ).toBeInTheDocument();
+    const btn = screen.getByRole('button', { name: '检查连接' });
+    expect(btn).toBeDisabled();
+    expect(btn).toHaveAttribute('title', '该供应商暂无启用的对话模型——检查连接需要会话模型');
+    expect(testConnection).not.toHaveBeenCalled();
   });
 });
 

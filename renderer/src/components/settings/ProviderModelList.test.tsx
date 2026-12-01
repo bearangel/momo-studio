@@ -325,15 +325,40 @@ describe('ProviderModelList', () => {
     render(<ProviderModelList providerId="p1" />);
     await screen.findByText('embed-auto');
 
+    // 非会话行：禁用；视觉覆盖列为真时说明「设置不生效」（终审 Minor #12）
     const embedSwitch = screen.getByRole('checkbox', { name: '视觉输入 embed-auto' });
     expect(embedSwitch).toBeDisabled();
-    expect(embedSwitch.closest('[title]')).toHaveAttribute('title', '仅会话模型支持视觉');
+    expect(embedSwitch.closest('[title]')).toHaveAttribute('title', '该模型为向量，视觉设置不生效');
 
+    // 视觉覆盖列为假 → 保持通用说明
     const rerankSwitch = screen.getByRole('checkbox', { name: '视觉输入 rerank-explicit' });
     expect(rerankSwitch).toBeDisabled();
+    expect(rerankSwitch.closest('[title]')).toHaveAttribute('title', '仅会话模型支持视觉');
 
     const chatSwitch = screen.getByRole('checkbox', { name: '视觉输入 chat-vision' });
     expect(chatSwitch).not.toBeDisabled();
     expect(chatSwitch.closest('[title]')).not.toHaveAttribute('title', '仅会话模型支持视觉');
+  });
+
+  it('长模型名截断：flex-none 之外须带 max-w 才让 truncate 生效（终审 Minor #3）', async () => {
+    const longName = 'vendor/a-very-long-model-name-that-would-overflow-the-row-layout';
+    listModels.mockResolvedValue([{ ...MODELS[0]!, modelId: longName }]);
+    render(<ProviderModelList providerId="p1" />);
+    const code = await screen.findByText(longName);
+    expect(code.className).toContain('truncate');
+    expect(code.className).toContain('max-w-[42%]');
+  });
+
+  it('用途提交成功但刷新失败 → 内联错误（徽标不会静默停在旧值，终审 Minor #4）', async () => {
+    listModels
+      .mockResolvedValueOnce(KIND_MODELS) // 挂载
+      .mockRejectedValueOnce(new Error('刷新失败')); // onCommitted 重拉
+    render(<ProviderModelList providerId="p1" />);
+    const select = await screen.findByLabelText('用途 chat-vision');
+
+    fireEvent.change(select, { target: { value: 'embedding' } });
+
+    await waitFor(() => expect(setModelKind).toHaveBeenCalledWith('p1', 'chat-vision', 'embedding'));
+    expect(await screen.findByText(/刷新失败/)).toBeInTheDocument();
   });
 });

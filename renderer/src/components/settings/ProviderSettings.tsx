@@ -9,6 +9,7 @@ import { ipc } from '../../ipc/client';
 import { cn } from '../../lib/cn';
 import { useProviderStore } from '../../stores/provider.store';
 import { MAX_CONCURRENCY_ERROR_TEXT, MAX_CONCURRENCY_PLACEHOLDER, isMaxConcurrencyError, toMaxConcurrencyInput } from '../../lib/provider-concurrency';
+import { isChatKind } from '../../lib/model-kind';
 import { Badge } from '../ui/Badge';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { ProviderDialog } from './ProviderDialog';
@@ -21,6 +22,8 @@ export function ProviderSettings() {
   const [dialogOpen, setDialogOpen] = useState(false);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [modelCounts, setModelCounts] = useState<Record<string, number>>({});
+  // 模型行增删后自增：配置卡的「检查连接」用它重读 chat 候选（无 chat 模型时禁用按钮）
+  const [modelsRevision, setModelsRevision] = useState(0);
 
   const refreshCounts = useCallback(async (): Promise<void> => {
     const list = useProviderStore.getState().providers;
@@ -114,11 +117,18 @@ export function ProviderSettings() {
             <ProviderConfigCard
               key={selected.id}
               provider={selected}
+              modelsRevision={modelsRevision}
               onSaved={() => void loadProviders()}
               onDeleted={() => void handleDeleted(selected)}
               onSetDefault={() => void handleSetDefault(selected)}
             />
-            <ProviderModelList providerId={selected.id} onChanged={() => void refreshCounts()} />
+            <ProviderModelList
+              providerId={selected.id}
+              onChanged={() => {
+                void refreshCounts();
+                setModelsRevision((v) => v + 1);
+              }}
+            />
           </>
         ) : (
           <div className="border border-dashed border-subtle rounded-lg p-8 text-sm text-tertiary flex items-center justify-center">
@@ -137,8 +147,10 @@ export function ProviderSettings() {
 }
 
 /** 右列配置卡：编辑选中供应商的名称/平台/BaseURL/APIKey（留空不改） */
-function ProviderConfigCard({ provider, onSaved, onDeleted, onSetDefault }: {
+function ProviderConfigCard({ provider, modelsRevision, onSaved, onDeleted, onSetDefault }: {
   provider: ModelProvider;
+  /** 模型行变更修订号：变化即重读 chat 候选（检查连接只看会话模型，见 handleTest） */
+  modelsRevision: number;
   onSaved: () => void;
   onDeleted: () => void;
   onSetDefault: () => void;
@@ -152,20 +164,50 @@ function ProviderConfigCard({ provider, onSaved, onDeleted, onSetDefault }: {
   const [testResult, setTestResult] = useState<{ ok: boolean; text: string; warning?: string } | null>(null);
   const [saving, setSaving] = useState(false);
   const [confirmingDelete, setConfirmingDelete] = useState(false);
+  // 检查连接的候选模型：testConnection 打 POST /chat/completions（纯 chat 用途点），
+  // 候选必须是首个启用的 chat 模型——embedding / rerank 打过去必然 400，
+  // 供应商会永远停在「未验证」且错误文案不指向模型选错（终审 #1）。
+  const [chatModel, setChatModel] = useState<
+    { status: 'loading' } | { status: 'ready'; modelId: string | null }
+  >({ status: 'loading' });
   // 并发上限：独立于表单，失焦即存（见下方 saveMaxConcurrency）
   const [maxConcurrencyRaw, setMaxConcurrencyRaw] = useState(provider.maxConcurrency == null ? '' : String(provider.maxConcurrency));
   const [maxConcurrencyError, setMaxConcurrencyError] = useState<string | null>(null);
   const maxConcurrencySaving = useRef(false);
 
+  // 读模型列表定「检查连接」候选：首个 enabled ∧ kind=chat（kind 缺省按 chat 处理）
+  useEffect(() => {
+    let alive = true;
+    setChatModel({ status: 'loading' });
+    void ipc.provider
+      .listModels(provider.id)
+      .then((list) => {
+        if (!alive) return;
+        const first = list.find((m) => m.enabled && isChatKind(m.kind));
+        setChatModel({ status: 'ready', modelId: first?.modelId ?? null });
+      })
+      .catch(() => {
+        // 读列表失败不阻断检查连接：候选留空 → 按钮禁用 + 说明（不猜默认模型）
+        if (alive) setChatModel({ status: 'ready', modelId: null });
+      });
+    return () => {
+      alive = false;
+    };
+  }, [provider.id, modelsRevision]);
+
   const handleTest = async (): Promise<void> => {
+    if (chatModel.status !== 'ready' || !chatModel.modelId) return;
     setTesting(true);
     setTestResult(null);
     try {
       // apiKey 留空 = 不修改：测试连接回退到 keychain 已存密钥
       const key = apiKey || (await ipc.provider.getApiKey(provider.id)) || '';
-      const models = await ipc.provider.listModels(provider.id);
-      const model = models.find((m) => m.enabled)?.modelId ?? '';
-      const r = await ipc.provider.testConnection({ baseUrl, apiKey: key, model, providerId: provider.id });
+      const r = await ipc.provider.testConnection({
+        baseUrl,
+        apiKey: key,
+        model: chatModel.modelId,
+        providerId: provider.id,
+      });
       setTestResult(r.ok ? { ok: true, text: '连接成功', warning: r.warning } : { ok: false, text: r.error ?? '连接失败', warning: r.warning });
       if (r.ok) {
         // D6：验证成功回写 last_verified_at 后刷新列表——「未验证」徽标即时消除
@@ -252,10 +294,24 @@ function ProviderConfigCard({ provider, onSaved, onDeleted, onSetDefault }: {
             className="mt-1 w-full rounded border border-subtle bg-surface-2 px-2 py-1 text-sm text-primary" />
         </label>
         <div className="flex items-center gap-3">
-          <button type="button" onClick={handleTest} disabled={testing}
-            className="text-xs px-2 py-1 rounded border border-subtle text-secondary hover:bg-surface-3 disabled:opacity-50">
+          <button
+            type="button"
+            onClick={() => void handleTest()}
+            disabled={testing || chatModel.status !== 'ready' || !chatModel.modelId}
+            title={
+              chatModel.status === 'ready' && !chatModel.modelId
+                ? '该供应商暂无启用的对话模型——检查连接需要会话模型'
+                : undefined
+            }
+            className="text-xs px-2 py-1 rounded border border-subtle text-secondary hover:bg-surface-3 disabled:opacity-50"
+          >
             {testing ? '检查中…' : '检查连接'}
           </button>
+          {chatModel.status === 'ready' && !chatModel.modelId && (
+            <span className="text-xs text-tertiary">
+              该供应商暂无启用的对话模型——请先在下方模型列表添加或启用会话模型
+            </span>
+          )}
           {testResult && (
             <span className="flex flex-col">
               <span className={cn('text-xs', testResult.ok ? 'text-status-success' : 'text-status-error')}>

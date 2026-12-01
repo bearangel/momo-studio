@@ -249,6 +249,12 @@ export function DefaultModelSettings() {
           // 已保存 / 当前值不在过滤后候选中（含模型行已删除）→ 警示态；选项保持纯净不含该值
           const invalidPick = !!pick && pick.modelId !== ''
             && !candidates.some((m) => m.modelId === pick.modelId);
+          // 已保存值停用 ≠ 不适用：该行仍在库（含全量行，不止启用候选）里但 enabled=false——
+          // 警示文案必须指向「停用」，否则用户会以为模型用途错了（终审 Minor #2）
+          const savedRow = pick
+            ? (modelsByProvider[pick.providerId] ?? []).find((m) => m.modelId === pick.modelId)
+            : undefined;
+          const savedDisabled = invalidPick && !!savedRow && !savedRow.enabled;
           const showEmpty = noCandidates && !invalidPick;
           const Icon = card.icon;
           return (
@@ -308,7 +314,11 @@ export function DefaultModelSettings() {
               {invalidPick && (
                 <p className="text-[11px] text-status-warning mt-2 flex items-start gap-1">
                   <CircleAlert size={12} strokeWidth={1.75} aria-hidden className="mt-0.5 shrink-0" />
-                  <span>已保存的模型 {pick.modelId} 不适用于此用途，请重新选择</span>
+                  <span>
+                    {savedDisabled
+                      ? `已保存的模型 ${pick.modelId} 已停用，请到模型服务启用或重新选择`
+                      : `已保存的模型 ${pick.modelId} 不适用于此用途，请重新选择`}
+                  </span>
                 </p>
               )}
 

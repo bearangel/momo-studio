@@ -378,8 +378,9 @@ export function ProviderModelList({ providerId, onChanged }: Props) {
               onChange={() => void handleToggle(m)}
               aria-label={`启用 ${m.modelId}`}
             />
-            {/* 模型名只占自身宽度（不吃满行宽），剩余空间由徽标组之后的 spacer 吸收 */}
-            <code className={cn('flex-none min-w-0 truncate text-xs font-mono', m.enabled ? 'text-primary' : 'text-disabled line-through')}>
+            {/* 模型名只占自身宽度（不吃满行宽），剩余空间由徽标组之后的 spacer 吸收；
+                长名截断（flex-none 会让 truncate 惰性——必须给 max-w 才生效，终审 Minor #3） */}
+            <code className={cn('flex-none max-w-[42%] truncate text-xs font-mono', m.enabled ? 'text-primary' : 'text-disabled line-through')}>
               {m.modelId}
             </code>
             {/* 用途徽标紧跟模型名：生效 kind 三选一恒显；视觉徽标只属于会话模型，
@@ -409,7 +410,10 @@ export function ProviderModelList({ providerId, onChanged }: Props) {
               modelId={m.modelId}
               kindOverride={m.kindOverride}
               onError={setError}
-              onCommitted={() => void reload()}
+              onCommitted={() => {
+                // 刷新失败必须可见：否则徽标停在旧生效值、用户以为覆盖没生效（终审 Minor #4）
+                void reload().catch((err) => setError(err instanceof Error ? err.message : String(err)));
+              }}
             />
             {/* 视觉只属于会话模型：非会话行灰化禁用 */}
             <span
@@ -420,7 +424,10 @@ export function ProviderModelList({ providerId, onChanged }: Props) {
               title={
                 m.kind === 'chat'
                   ? '视觉输入——开启后该模型可接收图片（用户覆盖，优先于预设表）'
-                  : '仅会话模型支持视觉'
+                  : m.vision
+                    // 停用但勾着（用户覆盖列为真）时说明为什么不生效（终审 Minor #12）
+                    ? `该模型为${KIND_LABELS[m.kind]}，视觉设置不生效`
+                    : '仅会话模型支持视觉'
               }
             >
               <Checkbox

@@ -15,7 +15,7 @@ import { DefinitionEditor } from './DefinitionEditor';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { useProviderStore } from '../../stores/provider.store';
 import { useAgentStore } from '../../stores/agent.store';
-import type { AgentDefinition, ToolCatalogEntry } from '../../ipc/types';
+import type { AgentDefinition, ProviderModel, ToolCatalogEntry } from '../../ipc/types';
 
 const createCustom = vi.fn();
 const updateDefinition = vi.fn();
@@ -53,9 +53,15 @@ beforeEach(() => {
   resourceList.mockResolvedValue([]);
   getCatalog.mockReset().mockResolvedValue(MOCK_CATALOG);
   listAssembledTools.mockReset().mockResolvedValue([]);
-  listModels.mockReset().mockResolvedValue([
-    { providerId: 'prov-1', modelId: 'gpt-4o', enabled: true, addedAt: 0 },
-  ]);
+  // 夹具显式类型化为 ProviderModel[]：kind / kindOverride / effectiveVision 契约漂移即报错
+  const providerModels: ProviderModel[] = [
+    {
+      providerId: 'prov-1', modelId: 'gpt-4o', enabled: true, addedAt: 0,
+      contextWindow: null, thinkingJson: null, reasoning: { kind: 'none' }, effectiveWindow: null,
+      vision: false, kind: 'chat', kindOverride: null, effectiveVision: false,
+    },
+  ];
+  listModels.mockReset().mockResolvedValue(providerModels);
   (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
 
   useWorkspaceStore.setState({
@@ -322,7 +328,7 @@ describe('DefinitionEditor — brief 数据丢失回归锁：def.thinkingJson �
     // listModels 异步返回——首次 effect 期间 models=[] 触发 onModelInfo(null)，
     // 列表解析后 onModelInfo(model) 二次触发；brief 原写法把 setThinkingJson(null)
     // 挂在 onModelInfo 内联箭头里，即此路径抹回 null
-    listModels.mockReset().mockResolvedValue([
+    const thinkingModels: ProviderModel[] = [
       {
         providerId: 'prov-1',
         modelId: 'glm-5.3',
@@ -332,8 +338,13 @@ describe('DefinitionEditor — brief 数据丢失回归锁：def.thinkingJson �
         thinkingJson: null,
         reasoning: { kind: 'effort', values: ['low', 'high', 'max'], default: 'max' },
         effectiveWindow: 1000000,
+        vision: false,
+        kind: 'chat',
+        kindOverride: null,
+        effectiveVision: false,
       },
-    ]);
+    ];
+    listModels.mockReset().mockResolvedValue(thinkingModels);
     const def = buildDef({
       modelProviderId: 'prov-1',
       modelName: 'glm-5.3',

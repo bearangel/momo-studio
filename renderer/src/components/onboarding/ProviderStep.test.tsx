@@ -333,6 +333,22 @@ describe('custom 形态模型拉取（spec 2026-11-13 T1）', () => {
     expect(await screen.findByText(/仅显示前 200 个/)).toBeInTheDocument();
   });
 
+  it('拉到的全是非对话模型 → 回手输态 + 一行说明（终审 Minor #10）', async () => {
+    mockProbeModels.mockResolvedValue(
+      probe([
+        { id: 'embedding-3', kind: 'embedding' },
+        { id: 'gte-rerank-v2', kind: 'rerank' },
+      ]),
+    );
+    render(<ProviderStep ctx={mkCtx()} />);
+    await enterCustomFilled();
+    fireEvent.click(screen.getByRole('button', { name: /获取模型列表/ }));
+    expect(await screen.findByText('该供应商暂无对话模型——可手动输入模型名继续')).toBeInTheDocument();
+    // 不出现空候选下拉：仍为手输 Input，可继续用
+    expect(screen.getByPlaceholderText('手输模型名，验证连通后即可继续')).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: 'embedding-3' })).not.toBeInTheDocument();
+  });
+
   it('拉取成功时保留已在列表中的原手输值', async () => {
     mockProbeModels.mockResolvedValue(chatProbe(['glm-5.3', 'my-model']));
     render(<ProviderStep ctx={mkCtx()} />);
