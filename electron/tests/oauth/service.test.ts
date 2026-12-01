@@ -489,6 +489,19 @@ describe('MCP 注册策略三级（预注册 / 复用 / 动态）', () => {
     await cancelAuthorization(again.pendingId!);
     expect(getConnection(old.id)?.registeredRedirectUri).toBe(`http://127.0.0.1:${p1}/callback`);   // 端口被占不作废旧行
   });
+  it('预注册授权完成后的连接带 client_origin=preregistered；清空 Client ID 再发起 → 走动态注册', async () => {
+    // dape 的授权服务器无注册端点——换用带注册端点的 mcp，并在设置里填 clientId
+    setMcpOAuthClientConfigJson('mcp', JSON.stringify({ clientId: 'pre-mcp', scope: '', redirectUri: `http://127.0.0.1:${await freePort()}/callback`, authServerMetadataUrl: '' }));
+    const begin = await beginAuthorization({ mcpName: 'mcp' });
+    const state = new URL(begin.authorizationUrl!).searchParams.get('state');
+    const view = await completeWithManualCallback({ pendingId: begin.pendingId!, input: `${begin.redirectUri}?code=a&state=${state}` });
+    expect(getConnection(view.id)?.clientOrigin).toBe('preregistered');
+    setMcpOAuthClientConfigJson('mcp', null);
+    registerHits = 0;
+    const again = await beginAuthorization({ mcpName: 'mcp' });
+    expect(registerHits).toBe(1); // 没有复用 pre-mcp，重新动态注册
+    await cancelAuthorization(again.pendingId!);
+  });
   it('无注册端点、未填 Client ID：报错说明该填什么并给出回调地址', async () => {
     setMcpOAuthClientConfigJson('dape', null);
     const failing = beginAuthorization({ mcpName: 'dape' });

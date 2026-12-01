@@ -92,6 +92,14 @@ describe('注册策略三级', () => {
     expect(plan.mode).toBe('dynamic');
     expect(trace.some((e) => e.step === '注册策略' && e.result === '元数据无 issuer，不复用已注册客户端')).toBe(true);
   });
+  it('只有预注册连接可复用时：Client ID 已清空 → 不复用，落到动态注册并记轨迹', async () => {
+    const old = insertConnection({ providerKey: 'k', displayName: 'd', authorizationEndpoint: 'https://as/a', tokenEndpoint: 'https://as/t', issuer: 'https://as', resource: 'https://rs/mcp', clientId: 'pre-1', status: 'needs_reauth', source: 'mcp', registeredRedirectUri: 'http://127.0.0.1:40012/callback', clientOrigin: 'preregistered' });
+    const trace: OAuthTrace = [];
+    const plan = await planMcpClientRegistration({ mcpName: 'x', settings: EMPTY_MCP_OAUTH_CLIENT_CONFIG, issuer: 'https://as', resource: 'https://rs/mcp', trace });
+    expect(plan.mode).toBe('dynamic');
+    expect(trace.some((e) => e.step === '注册策略' && e.result.includes('预注册来源的连接不参与复用'))).toBe(true);
+    expect(old.id).toBeTruthy();
+  });
   it('无可复用 → 动态注册（系统分配端口）', async () => {
     expect((await planMcpClientRegistration({ mcpName: 'x', settings: EMPTY_MCP_OAUTH_CLIENT_CONFIG, issuer: 'https://as', resource: 'https://rs/none', trace: [] })).mode).toBe('dynamic');
   });

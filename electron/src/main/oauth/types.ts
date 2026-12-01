@@ -35,6 +35,8 @@ export class OAuthFailure extends Error {
 export type OAuthConnectionStatus = 'connected' | 'needs_reauth' | 'revoked';
 export type OAuthConnectionSource = 'manual' | 'mcp' | 'preset';
 export type ClientAuthMethod = 'none' | 'client_secret_post' | 'client_secret_basic';
+/** 连接行的客户端来源（仅 mcp 来源落值）：'preregistered' = 预注册（用户填写的 Client ID）；'dynamic' = 自动获得（动态注册，或复用自动获得的客户端） */
+export type OAuthClientOrigin = 'preregistered' | 'dynamic';
 
 export interface OAuthConnection {
   id: string;
@@ -60,6 +62,12 @@ export interface OAuthConnection {
   expiresAt: string | null;
   lastRefreshedAt: string | null;
   source: OAuthConnectionSource;
+  /**
+   * 客户端来源（仅 mcp 来源有值；null = 非 mcp 来源或升级前的存量行）。
+   * 「清空 Client ID」= 用户想回到自动注册：复用级只复用自动获得的客户端，
+   * 预注册来源的连接不参与复用；NULL 视为自动获得（升级前的连接都来自动态注册）。
+   */
+  clientOrigin: OAuthClientOrigin | null;
   /** 服务端登记的回调地址（预注册/复用客户端时实际用过的 redirect_uri；null = 未登记） */
   registeredRedirectUri: string | null;
   createdAt: string;
@@ -88,6 +96,7 @@ export interface OAuthConnectionInsert {
   status?: OAuthConnectionStatus;
   expiresAt?: string | null;
   source?: OAuthConnectionSource;
+  clientOrigin?: OAuthClientOrigin | null;
   registeredRedirectUri?: string | null;
 }
 

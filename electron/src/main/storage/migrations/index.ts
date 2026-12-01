@@ -65,6 +65,7 @@ import { migration089 } from './089_dispatch_chain_settle_submitted';
 import { migration090 } from './090_momo_remove_acceptance_tools';
 import { migration091 } from './091_mcp_oauth_client_config';
 import { migration092 } from './092_provider_models_kind';
+import { migration093 } from './093_oauth_client_origin';
 import * as migration082 from './082_task_lifecycle_backfill';
 import { migration083 } from './083_momo_lifecycle_v2_tools';
 
@@ -1335,6 +1336,14 @@ ALTER TABLE agent_definitions ADD COLUMN thinking_json TEXT;
     // 092_provider_models_kind.ts（约定同 032-091，up/down 可逆、数组只接 .up）。
     version: migration092.version,
     sql: migration092.up,
+  },
+  {
+    // oauth_connections 加 client_origin 列（清空 Client ID 后不再复用预注册客户端，
+    // 2026-12-01）：连接行记录客户端来源（'preregistered' / 'dynamic'），NULL =
+    // 非 mcp 来源或升级前存量行（存量连接都来自动态注册，视为自动获得，不回填）。
+    // SQL 住在独立模块 093_oauth_client_origin.ts（约定同 032-092）。
+    version: migration093.version,
+    sql: migration093.sql,
   },
 ];
 

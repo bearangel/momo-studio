@@ -139,7 +139,7 @@ describe('migration092 provider_models.kind 三态列', () => {
 
   it('092 注册为末位迁移，链升序且无重复（末位哨兵自 091 移交）', () => {
     const versions = loadMigrations().map((m) => m.version);
-    expect(versions.at(-1)).toBe(92);
+    expect(versions.at(-1)).toBe(93);
     expect(versions).toContain(91);
     // 版本唯一性（重复注册会让 runner 静默跳过第二条，属契约破坏）
     expect(new Set(versions).size).toBe(versions.length);

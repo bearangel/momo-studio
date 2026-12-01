@@ -3,8 +3,8 @@
 // MCP OAuth 客户端注册策略三级（spec 2026-11-30 §8.2）：
 //   1. 预注册——「高级：OAuth 设置」填了 Client ID：直接用；回调地址取覆盖值或默认值；
 //      有 Client Secret 则走 client_secret_post。
-//   2. 复用——同 issuer + resource 有已登记回调地址的历史连接：沿用它的客户端与回调地址，
-//      secret 从旧连接的密钥环键取。
+//   2. 复用——同 issuer + resource 有已登记回调地址的历史连接（预注册来源的连接不
+//      参与复用）：沿用它的客户端与回调地址，secret 从旧连接的密钥环键取。
 //   3. 动态——RFC 7591 动态注册，回调端口由系统分配，客户端字段由 service 的 attachClient
 //      注册成功后回填。
 // 纯决策层：只产出 RegistrationPlan；起服务器、注册请求、授权 URL 的编排都在 service.ts。
@@ -108,6 +108,8 @@ function callbackFromSettings(settings: McpOAuthClientConfig, trace: OAuthTrace)
 /**
  * 注册策略三级（spec §8.2）：预注册 → 复用已注册 → 动态注册。每一级把结论追加进
  * trace（step「注册策略」），失败时经 failWithTrace 进入用户可见的诊断文案。
+ * 复用级只复用自动获得的客户端——预注册来源的连接不参与复用：「清空 Client ID」
+ * = 用户想回到自动注册，之前预注册得到的客户端不再被复用级捞回来。
  */
 export async function planMcpClientRegistration(input: {
   mcpName: string;
@@ -138,7 +140,8 @@ export async function planMcpClientRegistration(input: {
   // 第二级：复用——同 issuer + resource 有已登记回调地址的历史连接。
   // 必须按 issuer 本身查（findRegisteredClient 做的是 issuer 列相等比较）：元数据缺
   // issuer 时连接行的 issuer 为 NULL，拿「issuer ?? origin」去查永远不命中——此时
-  // 跳过复用并记轨迹，落到动态注册。
+  // 跳过复用并记轨迹，落到动态注册。预注册来源的连接在 findRegisteredClient 里
+  // 已被排除（client_origin = 'preregistered' 的行不参与复用）。
   if (input.issuer === null) {
     input.trace.push({ step: '注册策略', result: '元数据无 issuer，不复用已注册客户端' });
   } else {
@@ -171,7 +174,7 @@ export async function planMcpClientRegistration(input: {
   // 第三级：动态注册——端口由系统分配，客户端字段由 attachClient 注册成功后回填
   input.trace.push({
     step: '注册策略',
-    result: '无预注册客户端，也无已登记回调地址的旧连接：走动态注册（系统分配回调端口）',
+    result: '无预注册客户端，也无可复用的旧连接（预注册来源的连接不参与复用）：走动态注册（系统分配回调端口）',
   });
   return {
     mode: 'dynamic',

@@ -288,4 +288,14 @@ describe('oauth store', () => {
     const c = insertConnection({ providerKey: 'k2', displayName: 'd', authorizationEndpoint: 'https://as/a', tokenEndpoint: 'https://as/t', clientId: 'c', source: 'manual' });
     expect(getConnection(c.id)?.registeredRedirectUri).toBeNull();
   });
+
+  it('findRegisteredClient 排除预注册来源的连接；NULL（存量）与 dynamic 仍可复用', () => {
+    const base = { providerKey: '', displayName: 'd', authorizationEndpoint: 'https://as/a', tokenEndpoint: 'https://as/t', issuer: 'https://as', resource: 'https://rs/mcp', source: 'mcp' as const, status: 'needs_reauth' as const, registeredRedirectUri: 'http://127.0.0.1:40011/callback' };
+    insertConnection({ ...base, providerKey: 'pre', clientId: 'pre-1', clientOrigin: 'preregistered' });
+    expect(findRegisteredClient('https://as', 'https://rs/mcp')).toBeNull();
+    const legacy = insertConnection({ ...base, providerKey: 'legacy', clientId: 'leg-1' });
+    expect(findRegisteredClient('https://as', 'https://rs/mcp')?.id).toBe(legacy.id);
+    const dyn = insertConnection({ ...base, providerKey: 'dyn', clientId: 'dyn-1', clientOrigin: 'dynamic' });
+    expect(findRegisteredClient('https://as', 'https://rs/mcp')?.id).toBe(dyn.id);
+  });
 });

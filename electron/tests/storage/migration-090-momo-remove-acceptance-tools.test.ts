@@ -111,7 +111,7 @@ describe('migration 090 Momo 验收工具删除回填（65 → 63）', () => {
 
   it('用例 E：090 注册为末位迁移（末位哨兵自 089 移交）', () => {
     const versions = loadMigrations().map((m) => m.version);
-    expect(versions.at(-1)).toBe(92);
+    expect(versions.at(-1)).toBe(93);
     // 版本唯一性（重复注册会让 runner 静默跳过第二条，属契约破坏）
     expect(new Set(versions).size).toBe(versions.length);
   });

@@ -69,7 +69,7 @@ describe('migration 088 —— 注册与升级兼容', () => {
         .get('p-087') as { max_concurrency: number | null };
       expect(rowBefore088.max_concurrency).toBeNull();
       const versions = loadMigrations().map((m) => m.version);
-      expect(versions.at(-1)).toBe(92); // 末位哨兵随迁移 092（provider_models.kind 列）落地移交
+      expect(versions.at(-1)).toBe(93); // 末位哨兵随迁移 093（oauth_connections.client_origin 列）落地移交
       expect(versions).toEqual([...versions].sort((a, b) => a - b));
     } finally {
       cleanup();

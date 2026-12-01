@@ -12,9 +12,10 @@ import type {
   OAuthConnectionStatus,
   ClientAuthMethod,
   OAuthConnectionSource,
+  OAuthClientOrigin,
 } from './types';
 
-/** 行形状与迁移 079/091 的列一一对应（snake_case） */
+/** 行形状与迁移 079/091/093 的列一一对应（snake_case） */
 interface Row {
   id: string;
   provider_key: string;
@@ -42,6 +43,7 @@ interface Row {
   created_at: string;
   updated_at: string;
   registered_redirect_uri: string | null;
+  client_origin: string | null;
 }
 
 const COLUMNS =
@@ -49,7 +51,7 @@ const COLUMNS =
   'registration_endpoint, revocation_endpoint, userinfo_endpoint, client_id, client_auth_method, ' +
   'scopes, resource, extra_authorize_params, extra_token_params, redirect_host, redirect_port, ' +
   'allow_insecure_tls, status, expires_at, last_refreshed_at, source, created_at, updated_at, ' +
-  'registered_redirect_uri';
+  'registered_redirect_uri, client_origin';
 
 const PLACEHOLDERS = COLUMNS.split(',').map(() => '?').join(', ');
 
@@ -92,6 +94,7 @@ function rowToConnection(row: Row): OAuthConnection {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     registeredRedirectUri: row.registered_redirect_uri,
+    clientOrigin: row.client_origin as OAuthClientOrigin | null,
   };
 }
 
@@ -124,6 +127,8 @@ export function insertConnection(input: OAuthConnectionInsert): OAuthConnection 
     created_at: now,
     updated_at: now,
     registered_redirect_uri: input.registeredRedirectUri ?? null,
+    // 客户端来源（仅 mcp 来源传值；不传 / 非 mcp 落 NULL）
+    client_origin: input.clientOrigin ?? null,
   };
   getDb()
     .prepare(`INSERT INTO oauth_connections (${COLUMNS}) VALUES (${PLACEHOLDERS})`)
@@ -153,7 +158,8 @@ export function insertConnection(input: OAuthConnectionInsert): OAuthConnection 
       row.source,
       row.created_at,
       row.updated_at,
-      row.registered_redirect_uri
+      row.registered_redirect_uri,
+      row.client_origin
     );
   return rowToConnection(row);
 }
@@ -189,8 +195,11 @@ export function findReusable(providerKey: string): OAuthConnection | null {
 }
 
 /**
- * 预注册客户端复用：同 issuer + resource、mcp 来源、已登记回调地址、非 revoked 的
- * 最近一条（identity = 连接行的 issuer）。找不到返回 null。
+ * 已注册客户端复用：同 issuer + resource、mcp 来源、已登记回调地址、非 revoked 的
+ * 最近一条（identity = 连接行的 issuer）。预注册来源的连接不参与复用——「清空
+ * Client ID」= 用户想回到自动注册，复用级只复用自动获得的客户端（client_origin
+ * 非 'preregistered'；NULL = 升级前的存量行，都来自动态注册，视为自动获得）。
+ * 找不到返回 null。
  */
 export function findRegisteredClient(identity: string, resource: string): OAuthConnection | null {
   const row = getDb()
@@ -198,6 +207,7 @@ export function findRegisteredClient(identity: string, resource: string): OAuthC
       `SELECT ${COLUMNS} FROM oauth_connections
        WHERE source = 'mcp' AND client_id != '' AND registered_redirect_uri IS NOT NULL
          AND status != 'revoked' AND issuer = ? AND resource = ?
+         AND (client_origin IS NULL OR client_origin <> 'preregistered')
        ORDER BY created_at DESC, rowid DESC LIMIT 1`
     )
     .get(identity, resource) as Row | undefined;

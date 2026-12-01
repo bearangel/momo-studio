@@ -32,7 +32,7 @@ import { parseMcpOAuthClientConfigJson } from './mcp-client-config';
 import type { McpOAuthClientConfig } from './mcp-client-config';
 import {
   planMcpClientRegistration, portInUseMessage, providerIdentity, toDynamicPlan,
-  effectiveCallbackUri, type RegistrationPlan,
+  effectiveCallbackUri, type RegistrationPlan, type ClientRegistrationMode,
 } from './mcp-registration';
 
 export type OnConnectionChanged = (
@@ -156,6 +156,8 @@ interface PendingAuthorization {
   createdAt: number;
   /** 复用模式记录被复用的连接行 id（失败推送据此作废旧行的已登记地址；其余模式为 null） */
   reusedConnectionId: string | null;
+  /** 本轮注册模式：落库时定 client_origin（'preregistered' 记预注册；动态 / 复用记自动获得） */
+  clientMode: ClientRegistrationMode;
 }
 
 const pending = new Map<string, PendingAuthorization>();
@@ -476,6 +478,7 @@ export async function beginAuthorization(input: BeginInput): Promise<BeginResult
         server,
         createdAt: Date.now(),
         reusedConnectionId: effectivePlan.mode === 'reused' ? effectivePlan.reusedConnectionId : null,
+        clientMode: effectivePlan.mode,
       });
 
       // 浏览器回调路径：成功后走同一条完成链（异步，不阻塞 begin 返回）；失败经
@@ -688,6 +691,10 @@ async function finishAuthorization(pendingId: string, code: string): Promise<Con
     status: 'connected',
     expiresAt: tokens.expiresAt,
     source: req.source,
+    // 客户端来源（仅 mcp 落值）：预注册记 'preregistered'；动态 / 复用记 'dynamic'
+    // （复用级只复用自动获得的客户端）；「清空 Client ID」= 用户想回到自动注册，
+    // 预注册来源的连接不参与复用
+    clientOrigin: req.source === 'mcp' ? (item.clientMode === 'preregistered' ? 'preregistered' : 'dynamic') : null,
     // 服务端登记的回调地址（预注册 / 复用 / 动态注册都按这个 redirect_uri 登记；manual 为 null）
     registeredRedirectUri: req.source === 'mcp' ? item.redirectUri : null,
   });
