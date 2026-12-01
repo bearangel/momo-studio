@@ -22,7 +22,7 @@
 
 成功标准：
 
-1. 新装用户在引导期可选「推荐阵容（山海小队）」一步成型；存量用户 / 后建工作空间在应用启动时自动预置就位（零用户动作）；
+1. 存量用户 / 后建工作空间在应用启动时自动预置就位（零用户动作）；新装引导模板入口已推迟（2026-12-01，随入口引导重构），新装就位面由启动预置覆盖（触发时机见 §7.2）；
 2. 协作会话里向队长提一个中等复杂需求，能看到 拆解 → 并行派发 → 交回复核（重要交付时）→ 聚合收口 的完整链路；
 3. dev-team 插件从发布面消失，宿主零迁移；
 4. 简单问答的 token 消耗与单 agent 会话无差异（零派发闸门生效）。
@@ -256,6 +256,8 @@ token 账（对比 dev-team）：
 
 ### 7.1 新装引导（OnboardingWizard）
 
+> **推迟 2026-12-01（用户裁定）**：引导模板入口与方案预览团队行**撤出本期**——用户后续有独立的入口引导重构任务，届时一并实现。`OnboardingPlan` 的 `teamName` / `teamIcon` 双字段（§7.1 下文）**已落地作为能力保留**，重构时可直接使用。**移交情报**：`PlanPreviewStep.tsx:69` 的 apply 会把 plan 重建为 `{ agents, defaultAgentIndex }` 再发 IPC——`teamName` / `teamIcon` 在 renderer 侧被丢弃（Task 6 实现者发现，与本节模板未实现无关）；重构时须修或绕开，且 `applyOnboardingPlan` 的幂等复用按**成员集**而非按名判——字段丢失的 apply 一旦成功过一次，队名永久定格缺省值，事后无法补救。
+
 - preset 白名单自动纳入：`plan-generator.ts` / `plan-applier.ts` 的 `presetSlugs` 来自 `listBuiltinPresetAgents()`（本地直读 YAML 目录）——**零代码改动**，三个新 slug 自动进入生成与过滤上下文
 - 确定性模板路径（防 LLM 生成不选山海阵容）：OnboardingWizard 增加「用推荐阵容（山海小队）」入口，直接产出一个固定 plan：
 
@@ -338,7 +340,7 @@ function assemblePresetTeam(workspaceId: string, roster: TeamRoster, bindings: P
 
 ## 10. 真机验收（momo-acceptance）
 
-1. **新装路径**：引导期选「推荐阵容（山海小队）」→ 四成员 + 团队一步成型，团队名「山海小队」、leader 墨墨；
+1. **新装路径**（引导模板已推迟）：完成引导并配置模型后，山海小队经启动预置就位（首会话内或次次启动，按控制器对触发面的裁定）；团队名「山海小队」、leader 墨墨；
 2. **存量路径**：既有工作空间启动后自动出现山海小队；重复启动不产生第二支队伍（flag 幂等）；删除团队后重启不复活；
 3. **协作链路**：协作会话向墨墨提一个中等需求（如「调研 X 并写成文档，附一个处理脚本」）→ 观察拆解 / 并行派发 / 回执行套回复组外框（复用 11-26 界面）→ 重要交付交开明复核 → 聚合收口；
 4. **token 闸门**：简单问答在协作会话中零派发（墨墨直答）；
@@ -358,7 +360,7 @@ function assemblePresetTeam(workspaceId: string, roster: TeamRoster, bindings: P
 
 - **P1 资源与再同步**：3 份 YAML + catalog 3 项 + general-assistant.yaml 2.5.0 增补 + builtin-shanhai 测试——纯加文件 + 一处既有文件改版，全消费面即刻生效（可先手动组队尝鲜）
 - **P2 预置就位**（修订 2026-12-01）：preset-team.ts 阵容泛化（TeamRoster）+ 启动自动预置模块 + agent:enablePresetTeam IPC 三侧移除 + 测试——存量用户与后建工作空间的就位通道（renderer 零改动）
-- **P3 引导模板**：OnboardingPlan.teamName 双侧 + OnboardingWizard 模板路径 + PlanPreviewStep 展示 + 测试
+- ~~**P3 引导模板**：OnboardingPlan.teamName 双侧 + OnboardingWizard 模板路径 + PlanPreviewStep 展示 + 测试~~——**推迟 2026-12-01**（随入口引导重构；字段能力已随 Task 6 落地）
 - **P4 dev-team 废弃**：momo-plugin 删目录 + 本仓 spec 标 superseded（与 P1 同 PR 或紧随）
 
 P1 → P2 → P3 → P4 顺序无硬依赖，P2/P3 可并行；每期合入按版本纪律 alpha 号 +1（`2.1.0-alpha.N`）。

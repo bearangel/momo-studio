@@ -328,6 +328,8 @@ git commit -m "feat: 引导方案支持预置团队名与图标（向后兼容�
 
 ### Task 7: OnboardingWizard 推荐模板路径 + PlanPreviewStep 团队行
 
+> **撤销 2026-12-01（用户裁定）**：本任务撤出本分支——用户后续有独立的入口引导重构任务，模板入口与团队行届时一并实现。`OnboardingPlan` 双字段（Task 6）保留作为能力。移交情报见设计稿 §7.1 推迟横幅（PlanPreviewStep apply 丢字段 + 幂等按成员集）。以下原文留档。
+
 **Files:**
 - Create: `renderer/src/components/onboarding/shanhai-plan.ts`（模板常量）
 - Modify: `renderer/src/routes/OnboardingWizard.tsx`（模板入口）
