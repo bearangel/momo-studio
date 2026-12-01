@@ -20,9 +20,11 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { RouterService } from '../../src/main/agent/router-service';
 import { __resetDispatchRegistryForTest } from '../../src/main/agent/dispatch-registry';
-import { __clearLaneForTest } from '../../src/main/agent/session-lane';
+import { __clearLaneForTest, registerLane } from '../../src/main/agent/session-lane';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { createCollabSession } from '../../src/main/im/session-ops';
+import { insertCycleAnchor } from '../../src/main/agent/cycle-state';
+import { endCycle as runEndCycle } from '../../src/main/agent/cycle-lifecycle';
 import { runtimeKey, type RuntimeScope } from '../../src/main/agent/runtime-scope';
 import type { AgentRunner } from '../../src/main/agent/agent-runner';
 
@@ -226,5 +228,51 @@ describe('routeDispatch 按会话作用域取 runner（§7.1）', () => {
     expect(notified[2]).toContain('task-scope-dispatch');
     expect(baseRunner.notifyCycleContext).not.toHaveBeenCalled();
     expect(baseRunner.executeTask).not.toHaveBeenCalled();
+  });
+});
+
+// ═══ endCycle 聚合注入按作用域取 runner（评审 I-1 行为锁）═══
+// 硬超时闭合的「回合内聚合注入」按队长自己的在跑流（车道）解析目标 runner——
+// 解析必须走 runnerFor（会话 → 作用域键）。修复前 cycle-lifecycle 用裸键
+// runners.get(leaderAssignmentId)：挂团会话队长的 runner 挂在 m1@team-1 键上，
+// 裸键取不到 → steer 零调用 → aggregateInjected 恒 false，聚合注入静默失效。
+
+describe('endCycle 聚合注入按作用域取 runner（评审 I-1）', () => {
+  it('用例 7：挂团会话 + 车道在场 + inst@team 假 runner——timeout 闭合注入团队 runner，aggregateInjected=true', () => {
+    insertCycleAnchor(teamSessionId, []);
+    // 队长（m1）自己的在跑流在挂团会话的车道表里（AL-R9 按 (会话, agent) 的在跑表）
+    registerLane(teamSessionId, { taskId: null, streamSessionId: 'ss-leader-timeout', assignmentId: 'm1' });
+    const svc = new RouterService({ runners });
+
+    const out = svc.endCycle(teamSessionId, 'timeout', 'm1');
+
+    expect(out.status).toBe('closed');
+    expect(out.aggregateInjected).toBe(true);
+    // 注入落在团队作用域 runner（会话挂团 → 键 m1@team-1）；基础 runner 零触碰
+    expect(teamRunner.steer).toHaveBeenCalledTimes(1);
+    const steerCall = teamRunner.steer.mock.calls[0] as unknown[];
+    expect(steerCall[0]).toBe('ss-leader-timeout');
+    expect(steerCall[4]).toBe('timeout');
+    expect(baseRunner.steer).not.toHaveBeenCalled();
+  });
+
+  it('用例 8：旧 deps 形态（不注入 runnerFor）+ 团队专属 runner Map——裸键取不到，保持既有行为 aggregateInjected=false', () => {
+    // 只有团队键的 runner（生产里挂团会话队长的真实形态）：
+    // 修复前裸键 runners.get('m1') 永远落空 → 注入静默失效（本用例锁该旧形态
+    // 的回退分支仍在、行为不变——不因注入改造误改未注入路径的语义）
+    insertCycleAnchor(teamSessionId, []);
+    registerLane(teamSessionId, { taskId: null, streamSessionId: 'ss-leader-timeout', assignmentId: 'm1' });
+    const teamOnly = new Map<string, AgentRunner>([
+      [runtimeKey(M1_TEAM_SCOPE), teamRunner as unknown as AgentRunner],
+    ]);
+
+    const out = runEndCycle(teamSessionId, 'timeout', {
+      runners: teamOnly,
+      leaderAssignmentId: 'm1',
+    });
+
+    expect(out.status).toBe('closed');
+    expect(out.aggregateInjected).toBe(false);
+    expect(teamRunner.steer).not.toHaveBeenCalled();
   });
 });

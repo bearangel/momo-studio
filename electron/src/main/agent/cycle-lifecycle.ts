@@ -56,6 +56,13 @@ export interface CycleLifecycleDeps {
    * aggregateInjected=false，调用方走超时叫起兜底。
    */
   leaderAssignmentId?: string;
+  /**
+   * runner 单点解析器（评审 I-1，设计 §7.1 单一解析器）：按（会话, 实例 id）
+   * 解析作用域后取 runner。缺省回退 deps.runners 裸键查找——裸键在挂团会话下
+   * 永远取不到团队作用域的 runner（键是 `inst@teamId`），硬超时的回合内聚合
+   * 注入会静默失效，所以 RouterService 装配时必须注入本钩子。
+   */
+  runnerFor?: (sessionId: string, instanceId: string) => AgentRunner | undefined;
 }
 
 /** endCycle 返回：closed=本次执行闭合；no_open_cycle=幂等 no-op（无未闭合周期） */
@@ -312,11 +319,15 @@ export function endCycle(
   let aggregateInjected = false;
   if (reason === 'timeout') {
     const note = CYCLE_END_NOTE.timeout;
+    // runner 解析单点（评审 I-1）：注入了 runnerFor 就按（会话, 实例 id）解析
+    // 作用域取 runner；未注入保留旧裸键查找（既有测试构造 deps 的形态不破）
+    const resolveLaneRunner = (assignmentId: string): AgentRunner | undefined =>
+      deps.runnerFor ? deps.runnerFor(sessionId, assignmentId) : deps.runners.get(assignmentId);
     const lane = deps.leaderAssignmentId !== undefined
       ? getLaneOf(sessionId, deps.leaderAssignmentId)
       : null;
     const laneRunner = lane && deps.leaderAssignmentId !== undefined
-      ? deps.runners.get(deps.leaderAssignmentId)
+      ? resolveLaneRunner(deps.leaderAssignmentId)
       : undefined;
     if (lane && laneRunner && typeof laneRunner.steer === 'function') {
       aggregateInjected = laneRunner.steer(

@@ -488,7 +488,10 @@ export interface RouterServiceOpts {
 export interface RouteUserChatInput {
   /** 目标会话 id（session_id 或未来的 CLI session id） */
   sessionId: string;
-  /** 目标 runner 的 assignmentId（runners Map 的 key） */
+  /**
+   * 目标成员的实例 id（instanceId）。**不是** runners Map 的键——挂团会话下键是
+   * `runtimeKey({ instanceId, teamId })`，取 runner 一律经 `runnerFor(sessionId, assignmentId)`
+   */
   assignmentId: string;
   /** 用户输入正文 */
   body: string;
@@ -2229,6 +2232,9 @@ export class RouterService {
       pushLaneStatus: (taskId) => this.maybePushLaneStatus(taskId),
       // I-2：timeout 聚合指令的注入目标 = 队长自己的在跑流（仅 timeout 消费）
       leaderAssignmentId,
+      // I-1（单一解析器）：runner 按会话解析作用域后取——挂团会话队长的 runner
+      // 挂在 inst@teamId 键上，裸键查找永远落空，聚合注入会静默失效
+      runnerFor: (s, i) => this.runnerFor(s, i),
     });
     if (out.status === 'closed') {
       // 闭合之后的清理（Task 7 必带项 5）：投递队列整份清除（未确认的注入
