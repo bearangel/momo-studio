@@ -369,6 +369,25 @@ git add renderer/src/components/onboarding/shanhai-plan.ts renderer/src/routes/O
 git commit -m "feat: 新装引导山海小队推荐模板"
 ```
 
+### Task 10: 新装首会话就位（applyPlan 后置 ensure）
+
+> 新增 2026-12-01（用户裁定选 B）：Task 7 撤出后暴露首启时机缺口——首启时引导未完成、bootstrap 无绑定来源跳过，团队要到第二次启动才就位。本任务在 `onboarding:applyPlan` 落库成功后对**该工作空间**补跑一次幂等预置。
+
+**Files:**
+- Modify: `electron/src/main/agent/preset-team-bootstrap.ts`（导出单工作空间入口，如 `ensureShanhaiTeamForWorkspace(workspaceId): Promise<void>`——内部沿用既有三层容错；启动路径改为循环调它）
+- Modify: `electron/src/main/onboarding/ipc.handlers.ts`（applyPlan 处理器返回前 fire-and-forget 调用之；**绝不让预置失败影响 applyPlan 应答**）
+- Test: `electron/tests/agent/preset-team-bootstrap.test.ts`（扩展）或 onboarding 侧 handler 测试（按既有 harness 模式）
+
+**Interfaces:**
+- Consumes: Task 5 的 bootstrap 内部（flag / 绑定回退 / 幂等全部复用）
+- Produces: `ensureShanhaiTeamForWorkspace(workspaceId)`（Task 10 自身消费；未来入口引导重构可继续用或随手拆除）
+
+- [ ] **Step 1: 写失败测试**：applyPlan 落库成功后 ensure 被调（该 ws）、applyPlan 失败时**不**调、ensure 内部抛错不影响 applyPlan 应答（mock 注入）；启动循环改调单 ws 入口后既有用例仍绿
+- [ ] **Step 2: 跑红**：Run `cd electron && node scripts/test.mjs tests/agent/preset-team-bootstrap.test.ts`（或所在测试文件）
+- [ ] **Step 3: 实现**：单 ws 入口抽取 + handler 尾部接线（fire-and-forget + catch 记 warn）
+- [ ] **Step 4: 跑绿 + 回归**：bootstrap 全套件 + onboarding 既有套件 + typecheck
+- [ ] **Step 5: Commit**：`feat: 引导落库后补跑预置（新装首会话就位）`
+
 ### Task 8: dev-team 插件废弃（momo-plugin 仓 + spec 标注）
 
 **Files:**

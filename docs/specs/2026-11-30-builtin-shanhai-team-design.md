@@ -284,7 +284,7 @@ token 账（对比 dev-team）：
 
 > 修订 2026-12-01（用户裁定）：原「TeamsPanel 一键按钮 + PresetTeamDialog」方案废弃——**不加任何创建入口，团队以预置方式自动就位**。原 Task 4 的 `agent:enablePresetTeam` IPC 三侧随之删除（无调用方的表面是死路）；Task 3 编排层保留并按下文泛化。
 
-- **启动自动预置**：应用启动序列（DB / 迁移就绪后，`syncBuiltinPresetVersions` 旁）跑幂等预置步骤：对每个工作空间——
+- **启动自动预置**：触发面两处（2026-12-01 用户裁定选 B 后定型）——①应用启动序列（DB / 迁移就绪后，`syncBuiltinPresetVersions` 旁）对每个工作空间；②`onboarding:applyPlan` 落库成功后对**该工作空间**补跑一次（新装用户首会话内即就位，补首启引导未完成、无绑定来源的缺口；fire-and-forget、内部容错、绝不影响 applyPlan 应答）。步骤本体：对目标工作空间——
   1. 一次性 flag（kv_store，键 `shanhaiPreset:<wsId>`）已置 → 跳过
   2. 模型绑定来源回退链：工作空间默认 agent 的绑定 → 全局默认聊天模型（`getGlobalSettings().defaultChatModel`，含「provider 须存在」守卫）→ 都没有则本次跳过、**不置 flag**（下次启动重试）
   3. 调 `assemblePresetTeam(ws, SHANHAI_ROSTER, bindings)`；团队已存在（同名命中）或创建成功 → **flag 置位**；DB 错误 → 不置位重试
@@ -340,7 +340,7 @@ function assemblePresetTeam(workspaceId: string, roster: TeamRoster, bindings: P
 
 ## 10. 真机验收（momo-acceptance）
 
-1. **新装路径**（引导模板已推迟）：完成引导并配置模型后，山海小队经启动预置就位（首会话内或次次启动，按控制器对触发面的裁定）；团队名「山海小队」、leader 墨墨；
+1. **新装路径**（引导模板已推迟）：完成引导（applyPlan 落库）后**首会话内**山海小队即就位（触发面②）；团队名「山海小队」、leader 墨墨；
 2. **存量路径**：既有工作空间启动后自动出现山海小队；重复启动不产生第二支队伍（flag 幂等）；删除团队后重启不复活；
 3. **协作链路**：协作会话向墨墨提一个中等需求（如「调研 X 并写成文档，附一个处理脚本」）→ 观察拆解 / 并行派发 / 回执行套回复组外框（复用 11-26 界面）→ 重要交付交开明复核 → 聚合收口；
 4. **token 闸门**：简单问答在协作会话中零派发（墨墨直答）；
