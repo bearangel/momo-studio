@@ -384,7 +384,7 @@ git commit -m "feat: 新装引导山海小队推荐模板"
 
 - [ ] **Step 1: 写失败测试**：applyPlan 落库成功后 ensure 被调（该 ws）、applyPlan 失败时**不**调、ensure 内部抛错不影响 applyPlan 应答（mock 注入）；启动循环改调单 ws 入口后既有用例仍绿
 - [ ] **Step 2: 跑红**：Run `cd electron && node scripts/test.mjs tests/agent/preset-team-bootstrap.test.ts`（或所在测试文件）
-- [ ] **Step 3: 实现**：单 ws 入口抽取 + handler 尾部接线（fire-and-forget + catch 记 warn）
+- [ ] **Step 3: 实现**：单 ws 入口抽取 + handler 应答前 await 接线（修订 2026-12-01 裁定：消灭 listTeams 竞态；内部容错永不上抛）
 - [ ] **Step 4: 跑绿 + 回归**：bootstrap 全套件 + onboarding 既有套件 + typecheck
 - [ ] **Step 5: Commit**：`feat: 引导落库后补跑预置（新装首会话就位）`
 
