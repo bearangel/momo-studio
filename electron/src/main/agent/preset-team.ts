@@ -22,9 +22,11 @@
 // 整批拒绝、零写入。执行期仍可能失败的理论路径只剩 YAML 缺失与 DB 错误；已落库的成员行
 // 在重跑时按状态表自然复用，不产生重复成员 / 重复团队。
 //
-// 分工：本层纯 DB、不启动 runtime——启动预置保持成员懒加载（首次派发时 RouterService
-// 自动拉起离线成员）。返回值 joinedInstanceIds 如实回报本次新落 ws 的成员，供调用方按需
-// 消费。失败上抛：调用方（bootstrap）自己记 warn、不置一次性 flag。
+// 分工：本层纯 DB、不启动 runtime——成员按 addMember 的平台标准在线语义加入（与用户自建
+// 团队的成员同待遇），运行时不在本层拉起：启动序列稍后的 initTaskDrivenRuntime 按在线恢复，
+// 引导后补跑的新成员则于首条消息派发时由 RouterService 按需拉起（全文见
+// preset-team-bootstrap.ts 头注「不预启动 runtime」段）。返回值 joinedInstanceIds 如实回报本次
+// 新落 ws 的成员，供调用方按需消费。失败上抛：调用方（bootstrap）自己记 warn、不置一次性 flag。
 import { logger } from '../logger';
 import { getWorkspace, setDefaultAgent } from '../workspace/crud';
 import { getAgentDefinition, listMembers } from './agent-queries';

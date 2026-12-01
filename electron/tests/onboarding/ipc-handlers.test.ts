@@ -44,7 +44,7 @@ vi.mock('electron', () => ({
 /** hoisted 槽：vi.mock 工厂把预置入口的真身存进来，供 spy 的默认透传实现使用（类型引实现） */
 const actuals = vi.hoisted(() => ({
   ensureShanhaiTeamForWorkspace:
-    null as null | ((workspaceId: string, trigger?: 'startup' | 'onboarding') => Promise<unknown>),
+    null as null | ((workspaceId: string, trigger: 'startup' | 'onboarding') => Promise<unknown>),
 }));
 
 type EnsureImpl = typeof import('../../src/main/agent/preset-team-bootstrap').ensureShanhaiTeamForWorkspace;

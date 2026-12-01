@@ -533,8 +533,8 @@ describe('ensureShanhaiTeamForWorkspace — 引导落库后补跑', () => {
     assembleSpy.mockClear();
     await seedDefaultAgent(WS_ID, 'def-user-pick', 'user-pick', { providerId: 'prov-a', modelName: 'user-model' });
 
-    // 返回处置结果供调用方分类（启动循环按它汇总；fire-and-forget 的 handler 忽略即可）
-    await expect(ensureShanhaiTeamForWorkspace(WS_ID)).resolves.toBe('created');
+    // 返回处置结果供调用方分类（启动循环按它汇总；应答前 await 的 handler 忽略返回值即可）
+    await expect(ensureShanhaiTeamForWorkspace(WS_ID, 'onboarding')).resolves.toBe('created');
 
     expect(assembleSpy).toHaveBeenCalledTimes(1);
     expect(assembleSpy).toHaveBeenCalledWith(WS_ID, SHANHAI_ROSTER, expectedBindings('prov-a', 'user-model'));
@@ -554,21 +554,21 @@ describe('ensureShanhaiTeamForWorkspace — 引导落库后补跑', () => {
 
   it('14. 一次性语义同启动路径：flag 已置 → alreadyDone 零调用；无绑定来源 → noBinding 不置位', async () => {
     // 无绑定来源（ws 无默认 agent、无全局默认）：跳过、不置位、不上抛
-    await expect(ensureShanhaiTeamForWorkspace(WS_ID)).resolves.toBe('noBinding');
+    await expect(ensureShanhaiTeamForWorkspace(WS_ID, 'onboarding')).resolves.toBe('noBinding');
     expect(assembleSpy).not.toHaveBeenCalled();
     expect(readFlagRaw(WS_ID)).toBeNull();
 
     // flag 已置：即便来源齐全也不再跑
     await seedDefaultAgent(WS_ID, 'def-user-pick', 'user-pick', { providerId: 'prov-a', modelName: 'user-model' });
     seedFlag(WS_ID);
-    await expect(ensureShanhaiTeamForWorkspace(WS_ID)).resolves.toBe('alreadyDone');
+    await expect(ensureShanhaiTeamForWorkspace(WS_ID, 'onboarding')).resolves.toBe('alreadyDone');
     expect(assembleSpy).not.toHaveBeenCalled();
     expect(listTeams(WS_ID)).toEqual([]);
     expect(warnSpy).not.toHaveBeenCalled();
   });
 
   it('15. 工作空间不存在 → 不上抛、零调用、返回 null（引导落库后 ws 被删的竞态）', async () => {
-    await expect(ensureShanhaiTeamForWorkspace('ws-ghost')).resolves.toBeNull();
+    await expect(ensureShanhaiTeamForWorkspace('ws-ghost', 'onboarding')).resolves.toBeNull();
     expect(assembleSpy).not.toHaveBeenCalled();
     expect(warnSpy).not.toHaveBeenCalled();
   });
@@ -577,7 +577,7 @@ describe('ensureShanhaiTeamForWorkspace — 引导落库后补跑', () => {
     await seedDefaultAgent(WS_ID, 'def-user-pick', 'user-pick', { providerId: 'prov-a', modelName: 'user-model' });
     setBuiltinAgentsDir(path.join(tmpRoot, 'agents-missing'));
 
-    await expect(ensureShanhaiTeamForWorkspace(WS_ID)).resolves.toBe('failed');
+    await expect(ensureShanhaiTeamForWorkspace(WS_ID, 'onboarding')).resolves.toBe('failed');
 
     expect(assembleSpy).toHaveBeenCalledTimes(1);
     expect(readFlagRaw(WS_ID)).toBeNull();
@@ -596,7 +596,7 @@ describe('ensureShanhaiTeamForWorkspace — 引导落库后补跑', () => {
       throw new Error('database is locked');
     });
 
-    await expect(ensureShanhaiTeamForWorkspace(WS_ID)).resolves.toBe('failed');
+    await expect(ensureShanhaiTeamForWorkspace(WS_ID, 'onboarding')).resolves.toBe('failed');
 
     getWsSpy.mockRestore();
     expect(assembleSpy).not.toHaveBeenCalled();

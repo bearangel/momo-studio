@@ -158,8 +158,9 @@ describe('assemblePresetTeam — 全新建队', () => {
     expect(leader, '团队里应有墨墨成员').toBeDefined();
     expect(result.team.leaderInstanceId).toBe(leader!.instanceId);
 
-    // joinedInstanceIds：本次新加入者 = 全部四名（启动预置不预启动 runtime——成员懒加载；
-    // 字段如实回报本次新落 ws 的成员，供调用方按需消费）
+    // joinedInstanceIds：本次新加入者 = 全部四名（编排层不启动 runtime，但成员按 addMember
+    // 在线语义落库——在线只是可见性标记，不改变「本次新落 ws」的回报口径；字段如实回报，供
+    // 调用方按需消费）
     expect(result.joinedInstanceIds).toHaveLength(4);
     expect(sortedIds(result.joinedInstanceIds)).toEqual(sortedMemberIds(result.team.members));
 

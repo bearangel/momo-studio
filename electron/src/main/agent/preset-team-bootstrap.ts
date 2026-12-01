@@ -199,6 +199,7 @@ async function bootstrapWorkspace(
  *   ① 启动序列：ensureShanhaiTeamsBootstrapped 对每个工作空间调它（trigger 'startup'）
  *   ② 引导后置：onboarding:applyPlan 落库成功后对该工作空间调一次（trigger 'onboarding'），
  *      应答前 await 完成——renderer 收到应答时团队已可查
+ *   trigger 必填、无默认值：调用方必须自报触发面——漏传即编译红，不让日志语境静默落错面
  *
  * 为什么要有 ②：新装用户首启时引导未完成、无模型绑定来源，启动预置跳过——团队原本要到第二次
  * 启动才就位；引导落库把选中的 agent 设为该工作空间默认（绑定来源①就位）后立即补跑一次，
@@ -211,7 +212,7 @@ async function bootstrapWorkspace(
  */
 export async function ensureShanhaiTeamForWorkspace(
   workspaceId: string,
-  trigger: ShanhaiEnsureTrigger = 'onboarding',
+  trigger: ShanhaiEnsureTrigger,
 ): Promise<ShanhaiEnsureOutcome> {
   try {
     const workspace = getWorkspace(workspaceId);

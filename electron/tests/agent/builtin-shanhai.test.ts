@@ -13,7 +13,9 @@
 //      与带队协作段在场、存量行再同步保用户配置、被派发时段原样保留
 //
 // 目录 setUp 镜像 builtin.test.ts：setBuiltinAgentsDir 指向仓库 electron/resources/agents
-//（引用一致性锁对仓库真 YAML 生效，不进 tmp 沙盒）。纯读链路，不落库。
+//（引用一致性锁对仓库真 YAML 生效，不进 tmp 沙盒）。既有六条（上列 1–6）与第 7 条的 manifest
+// 两条全是纯读、不落库；只有 Momo「再同步保配置」组落 AP_USER_DATA_DIR 隔离的 tmp 库
+//（runMigrations，镜像 builtin-resync.test.ts）。
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';

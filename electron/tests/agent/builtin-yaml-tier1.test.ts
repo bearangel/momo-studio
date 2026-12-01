@@ -22,7 +22,10 @@ describe('builtin agent YAML ⊇ Tier 1', () => {
   const files = fs.readdirSync(yamlDir).filter((f) => f.endsWith('.yaml'));
 
   it('resources/agents 下有 4 个 YAML（Momo + 山海小队三名成员）', () => {
-    expect(files).toEqual(['general-assistant.yaml', 'kaiming.yaml', 'yinglong.yaml', 'zouwu.yaml']);
+    // readdirSync 返回序无跨平台保证：两侧排序后比较——清单是集合契约，顺序不是
+    expect([...files].sort()).toEqual(
+      ['general-assistant.yaml', 'kaiming.yaml', 'yinglong.yaml', 'zouwu.yaml'].sort(),
+    );
   });
 
   // Tier 1 覆盖锁锚定 general-assistant（见文件头 2026-11-30 注）
