@@ -29,6 +29,9 @@ import { getDb } from '../storage/db';
 import { pauseForTask } from '../task/lifecycle-runs';
 import { notifyExecutor } from '../task/executor';
 import type { AgentRuntimeOpts } from './runtime-config';
+// 运行时作用域（2026-12-01 团队作用域设计 §4.1）：注册表键 = runtimeKey(scope)，
+// 基础作用域键 = instanceId 本身——无团队会话下既有查找点零改动即正确
+import { baseScope, parseRuntimeKey, runtimeKey, type RuntimeScope } from './runtime-scope';
 // Task 6：chunk 中继（handleStreamChunk）由 stream-relay 承载
 import { handleStreamChunk, setAbortResolver } from './stream-relay';
 import { WarmPool } from './warm-pool';
@@ -43,10 +46,10 @@ import { ProviderTokenBucket } from './llm/token-bucket';
 
 // ─── 全局注册表 ───────────────────────────────────────────────────────────
 
-/** assignmentId（instance_id）→ AgentRunner */
+/** 运行键（runtimeKey）→ AgentRunner */
 export const agentRunners = new Map<string, AgentRunner>();
 
-/** assignmentId → WarmPool */
+/** 运行键（runtimeKey）→ WarmPool */
 export const agentWarmPools = new Map<string, WarmPool>();
 
 /** modelProviderId → ProviderTokenBucket（LLM 限流共享桶） */
@@ -72,9 +75,14 @@ setAbortResolver((streamSessionId) => {
  * opts 已由调用方通过 buildSpawnOpts 构造完毕。
  *
  * @param opts 已构建的 AgentRuntimeOpts（含 instanceId / agentUserId / workspaceId 等）
+ * @param scope 运行时作用域（缺省 = 基础作用域；团队作用域键 = `${instanceId}@${teamId}`，
+ *   子进程身份不变——agentAssignmentId 仍是 instanceId）
  */
-export async function startAgentRuntime(opts: AgentRuntimeOpts): Promise<void> {
-  await ensureTaskDrivenRuntime(opts);
+export async function startAgentRuntime(
+  opts: AgentRuntimeOpts,
+  scope: RuntimeScope = baseScope(opts.instanceId),
+): Promise<void> {
+  await ensureTaskDrivenRuntime(opts, scope);
 }
 
 /**
@@ -85,11 +93,12 @@ export async function startAgentRuntime(opts: AgentRuntimeOpts): Promise<void> {
  *
  * 幂等：已存在的 pool/runner 不会重建，仅触发 warm 补充。
  */
-async function ensureTaskDrivenRuntime(opts: AgentRuntimeOpts): Promise<void> {
-  const { instanceId } = opts;
+async function ensureTaskDrivenRuntime(opts: AgentRuntimeOpts, scope: RuntimeScope): Promise<void> {
+  const instanceId = scope.instanceId;
+  const key = runtimeKey(scope);
 
-  if (!agentWarmPools.has(instanceId)) {
-    registerTaskDrivenRuntime(opts);
+  if (!agentWarmPools.has(key)) {
+    registerTaskDrivenRuntime(opts, scope);
     logger.info('task-driven runtime 已创建', { instanceId, agentUserId: opts.agentUserId });
 
     // v2 修复：第一次 runner 注册时 lazy 启动 RouterService
@@ -106,7 +115,7 @@ async function ensureTaskDrivenRuntime(opts: AgentRuntimeOpts): Promise<void> {
     }
   }
 
-  const pool = agentWarmPools.get(instanceId)!;
+  const pool = agentWarmPools.get(key)!;
   // Windows（2026-11-09）：boot 探测仍在途时先等它——一次性 ~5-10s，换来每个
   // runtime 子进程免于自行 spawn pwsh（单个 ~11s）。不在途/无缓存则不等（宁可
   // 子进程自探，也不让启动路径被 PowerShell 卡住）。
@@ -124,8 +133,12 @@ async function ensureTaskDrivenRuntime(opts: AgentRuntimeOpts): Promise<void> {
  * createTaskDrivenRuntime（同步幂等入口，init-runtime 启动遍历用）共用本路径，
  * 消除两份近乎重复的构造代码各自漂移的风险。
  */
-function registerTaskDrivenRuntime(opts: AgentRuntimeOpts): WarmPool {
-  const { instanceId, agentUserId, workspaceId } = opts;
+function registerTaskDrivenRuntime(opts: AgentRuntimeOpts, scope: RuntimeScope): WarmPool {
+  // 子进程身份不变：spawn / runner / DB 全部仍用 instanceId；变的只有主进程
+  // 内存注册表的键（runtimeKey(scope)，基础作用域键 = instanceId）
+  const instanceId = scope.instanceId;
+  const { agentUserId, workspaceId } = opts;
+  const key = runtimeKey(scope);
 
   const pool = new WarmPool({
     spawn: async (agentId) => {
@@ -146,9 +159,9 @@ function registerTaskDrivenRuntime(opts: AgentRuntimeOpts): WarmPool {
           // 确认通道 child 退出出口（spec §7.2）：该 child 在途确认按拒绝收敛。
           // 键与 runtime-spawner 请求侧同源（childKeyFor 单点派生）
           resolvePendingByChildExit(childKeyFor(agentId, spawned.child));
-          const poolNow = agentWarmPools.get(instanceId);
+          const poolNow = agentWarmPools.get(key);
           if (poolNow) poolNow.evict(agentId, spawned.child);
-          const runnerNow = agentRunners.get(instanceId);
+          const runnerNow = agentRunners.get(key);
           if (runnerNow) runnerNow.handleChildExit(spawned.child, code);
         },
       });
@@ -156,7 +169,7 @@ function registerTaskDrivenRuntime(opts: AgentRuntimeOpts): WarmPool {
       return runtime.child;
     },
   });
-  agentWarmPools.set(instanceId, pool);
+  agentWarmPools.set(key, pool);
 
   const runner = new AgentRunner({
     agentAssignmentId: instanceId,
@@ -175,7 +188,7 @@ function registerTaskDrivenRuntime(opts: AgentRuntimeOpts): WarmPool {
       void drainRespawnQueue(assignmentId);
     },
   });
-  agentRunners.set(instanceId, runner);
+  agentRunners.set(key, runner);
 
   // 与 stopAgentRuntime 对称——写 last_running=1。否则 stop（写 0）→ start
   // 循环后 DB 仍为 0，renderer reload 看到 lastRunning=false，UI 显示离线
@@ -198,10 +211,13 @@ function registerTaskDrivenRuntime(opts: AgentRuntimeOpts): WarmPool {
  *
  * @returns 创建的（或已有的）WarmPool
  */
-export function createTaskDrivenRuntime(opts: AgentRuntimeOpts): WarmPool {
-  const existing = agentWarmPools.get(opts.instanceId);
+export function createTaskDrivenRuntime(
+  opts: AgentRuntimeOpts,
+  scope: RuntimeScope = baseScope(opts.instanceId),
+): WarmPool {
+  const existing = agentWarmPools.get(runtimeKey(scope));
   if (existing) return existing;
-  return registerTaskDrivenRuntime(opts);
+  return registerTaskDrivenRuntime(opts, scope);
 }
 
 /**
@@ -243,24 +259,63 @@ export function destroyAllTaskDrivenRuntimes(): void {
 }
 
 /**
- * 销毁单个 task-driven runtime（runner + WarmPool），从全局 Map 移除。
+ * 销毁单个成员的全部 task-driven runtime（runner + WarmPool），从全局 Map 移除。
+ * 语义 =「销毁该成员的全部运行时」（2026-12-01 团队作用域设计）：遍历注册表键，
+ * 凡 parseRuntimeKey(key)?.instanceId === instanceId 的作用域（基础 + 各团队）都
+ * 销毁并删除——基础作用域的键就是 instanceId 本身，所以旧用例行为不变。
+ *
  * - runner.destroy() 反注册 handler + release 活跃 runtime
  * - pool.destroyAll() kill 池中所有 warm 子进程
  * - 从 agentRunners + agentWarmPools Map 移除
  *
- * 不存在 instanceId 时 no-op。
+ * 不存在 instanceId 的任何作用域时 no-op。
  */
 export function destroyTaskDrivenRuntime(instanceId: string): void {
-  const runner = agentRunners.get(instanceId);
-  if (runner) {
-    runner.destroy();
-    agentRunners.delete(instanceId);
+  const hitKeys = new Set<string>();
+  for (const key of [...agentRunners.keys(), ...agentWarmPools.keys()]) {
+    if (parseRuntimeKey(key)?.instanceId === instanceId) hitKeys.add(key);
   }
-  const pool = agentWarmPools.get(instanceId);
-  if (pool) {
-    pool.destroyAll();
-    agentWarmPools.delete(instanceId);
+  for (const key of hitKeys) {
+    const runner = agentRunners.get(key);
+    if (runner) {
+      runner.destroy();
+      agentRunners.delete(key);
+    }
+    const pool = agentWarmPools.get(key);
+    if (pool) {
+      pool.destroyAll();
+      agentWarmPools.delete(key);
+    }
   }
+}
+
+/**
+ * 该成员当前在注册表里的全部活作用域（含基础作用域）。
+ * 只认注册表里的活键（设计 D8），不按 team_members 推导。
+ */
+export function liveScopesOfMember(instanceId: string): RuntimeScope[] {
+  const scopes: RuntimeScope[] = [];
+  const seen = new Set<string>();
+  for (const key of [...agentRunners.keys(), ...agentWarmPools.keys()]) {
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const parsed = parseRuntimeKey(key);
+    if (parsed && parsed.instanceId === instanceId) scopes.push(parsed);
+  }
+  return scopes;
+}
+
+/** 该团队当前在注册表里的全部活作用域（设计 D8：只认注册表活键） */
+export function liveScopesOfTeam(teamId: string): RuntimeScope[] {
+  const scopes: RuntimeScope[] = [];
+  const seen = new Set<string>();
+  for (const key of [...agentRunners.keys(), ...agentWarmPools.keys()]) {
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const parsed = parseRuntimeKey(key);
+    if (parsed && parsed.teamId === teamId) scopes.push(parsed);
+  }
+  return scopes;
 }
 
 // ── respawn-on-idle（spec §8）：自改场景的回合后换芯 ──────────────────────

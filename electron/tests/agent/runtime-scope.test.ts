@@ -1,0 +1,119 @@
+// electron/tests/agent/runtime-scope.test.ts
+//
+// 运行时作用域（2026-12-01 团队作用域设计 §4.1 / §5.2）：
+//   - runtimeKey / parseRuntimeKey：键形状单点派生与反解（基础作用域键 = instanceId 本身，
+//     团队作用域键 = `${instanceId}@${teamId}`）
+//   - isTeamRuntimeKey / sameScope：键形状判定与作用域相等
+//   - scopeForSession / teamIdForSession：作用域唯一来源是会话（sessions.team_id）；
+//     会话不存在 / 空串 → null（调用方 warn 放弃，不得回落 base）
+//
+// DB 夹具沿用仓库模式（参考 tests/storage/team-capabilities-migration.test.ts）：
+// 真实迁移链 + 裸 SQL 插 workspace / 定义 / 成员 / 团队 / 会话（挂团 + 无团各一）。
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import {
+  baseScope,
+  isTeamRuntimeKey,
+  parseRuntimeKey,
+  runtimeKey,
+  sameScope,
+  scopeForSession,
+  teamIdForSession,
+} from '../../src/main/agent/runtime-scope';
+
+const tmpRoot = path.join(os.tmpdir(), `ap-runtime-scope-${Date.now()}-${process.pid}`);
+
+beforeEach(() => {
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  process.env.AP_USER_DATA_DIR = tmpRoot;
+  runMigrations();
+
+  const db = getDb();
+  db.prepare(
+    `INSERT INTO workspaces (id, name, description, directory_path, git_initialized, owner_id, icon_emoji)
+     VALUES ('ws1', 'WS一', '', '/tmp', 0, '@owner:s', '📁')`,
+  ).run();
+  db.prepare(
+    `INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name)
+     VALUES ('def1', 'A', 'a', '1', 'p', 'm')`,
+  ).run();
+  db.prepare(
+    `INSERT INTO workspace_agent_members
+       (instance_id, workspace_id, agent_definition_id, agent_user_id, last_running)
+     VALUES ('m1', 'ws1', 'def1', 'agent-m1', 0)`,
+  ).run();
+  db.prepare(
+    `INSERT INTO teams (id, workspace_id, name, icon_emoji, leader_instance_id)
+     VALUES ('team-1', 'ws1', '山海小队', '⛰️', 'm1')`,
+  ).run();
+  db.prepare(
+    `INSERT INTO team_members (team_id, instance_id, added_at) VALUES ('team-1', 'm1', 1)`,
+  ).run();
+  db.prepare(
+    `INSERT INTO sessions (id, workspace_id, title, title_auto, kind, settings_json, created_at, updated_at, session_type, team_id)
+     VALUES ('s-team', 'ws1', '挂团会话', 0, 'chat', NULL, 1, 1, 'collab', 'team-1')`,
+  ).run();
+  db.prepare(
+    `INSERT INTO sessions (id, workspace_id, title, title_auto, kind, settings_json, created_at, updated_at, session_type, team_id)
+     VALUES ('s-base', 'ws1', '无团会话', 0, 'chat', NULL, 1, 1, 'collab', NULL)`,
+  ).run();
+});
+
+afterEach(() => {
+  closeDb();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  delete process.env.AP_USER_DATA_DIR;
+});
+
+describe('runtimeKey / parseRuntimeKey（键形状单点派生）', () => {
+  it('基础作用域键 = instanceId 本身；团队作用域键 = instanceId@teamId', () => {
+    expect(runtimeKey(baseScope('m1'))).toBe('m1');
+    expect(runtimeKey({ instanceId: 'm1', teamId: 't1' })).toBe('m1@t1');
+  });
+
+  it('parseRuntimeKey 正反解；空串 / @ 开头 / @ 结尾 → null', () => {
+    expect(parseRuntimeKey('m1')).toEqual({ instanceId: 'm1', teamId: null });
+    expect(parseRuntimeKey('m1@t1')).toEqual({ instanceId: 'm1', teamId: 't1' });
+    expect(parseRuntimeKey('')).toBeNull();
+    expect(parseRuntimeKey('@t1')).toBeNull();
+    expect(parseRuntimeKey('m1@')).toBeNull();
+    // 反解 → 键 → 反解 往返稳定
+    expect(parseRuntimeKey(runtimeKey({ instanceId: 'm9', teamId: 't9' }))).toEqual({
+      instanceId: 'm9',
+      teamId: 't9',
+    });
+  });
+
+  it('isTeamRuntimeKey：含 @ 即团队作用域键', () => {
+    expect(isTeamRuntimeKey('m1@t1')).toBe(true);
+    expect(isTeamRuntimeKey('m1')).toBe(false);
+  });
+
+  it('sameScope：instanceId 与 teamId 都相等才相等', () => {
+    expect(sameScope(baseScope('m1'), { instanceId: 'm1', teamId: null })).toBe(true);
+    expect(sameScope(baseScope('m1'), { instanceId: 'm1', teamId: 't1' })).toBe(false);
+    expect(sameScope({ instanceId: 'm1', teamId: 't1' }, { instanceId: 'm2', teamId: 't1' })).toBe(false);
+  });
+});
+
+describe('scopeForSession（作用域唯一来源是会话）', () => {
+  it('挂团会话 → 团队作用域；无团会话 → 基础作用域', () => {
+    expect(scopeForSession('s-team', 'm1')).toEqual({ instanceId: 'm1', teamId: 'team-1' });
+    expect(scopeForSession('s-base', 'm1')).toEqual({ instanceId: 'm1', teamId: null });
+  });
+
+  it('会话不存在 / 空串 → null（不得回落 base）', () => {
+    expect(scopeForSession('s-nope', 'm1')).toBeNull();
+    expect(scopeForSession('', 'm1')).toBeNull();
+  });
+
+  it('teamIdForSession：挂团 → 团队 id；无团 / 不存在 / 空串 → null', () => {
+    expect(teamIdForSession('s-team')).toBe('team-1');
+    expect(teamIdForSession('s-base')).toBeNull();
+    expect(teamIdForSession('s-nope')).toBeNull();
+    expect(teamIdForSession('')).toBeNull();
+  });
+});

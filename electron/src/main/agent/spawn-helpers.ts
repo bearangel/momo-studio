@@ -22,7 +22,10 @@ import {
   mergeCapabilities,
   readAllocationLayer,
   readAssignmentDeltas,
+  union,
 } from './capability-merger';
+// 团队附加能力层（2026-12-01 团队作用域设计 §5.1）：buildSpawnOpts 按 teamId 并入
+import { listTeamCapabilities } from './team-capabilities';
 import { collectModuleToolNames } from '../plugin/tool-catalog';
 import { ALL_BUILTIN_TOOLS } from './tools/catalog';
 // 协作机制工具名单（恒注入名单单点：spawn-helpers 恒注入、runtime-entry 启动剔除、
@@ -93,6 +96,9 @@ interface SnapshotRow {
  *      workspace 的成员（FK 级联通常已清行，防御历史残留）不计入成员数，
  *      也不进 subAgents
  *   4. 按 sessions.workspace_id 限定本 workspace，跨 ws 会话不串位
+ *   5. 按 sessions.team_id 限定作用域（2026-12-01 团队作用域设计 §5.2）：
+ *      teamId=null 只看无团会话；否则只看挂该团的会话——派发注入条件与
+ *      subAgents 随运行时作用域收窄，跨作用域不串位
  *
  * 快照时点：spawn 时一次性计算并随 AGENT_CONFIG 定型；之后成员变化不影响
  * 已 spawn 的配置（下一次 spawn 才重算）。不按 last_running 过滤——spec §4.6
@@ -100,14 +106,16 @@ interface SnapshotRow {
  *
  * @param workspaceId 目标 workspace（会话归属过滤）
  * @param instanceId 被判定的成员实例
+ * @param teamId 运行时作用域的团队归属（null = 基础作用域，只看无团会话）
  */
 export function buildDispatchSnapshot(
   workspaceId: string,
   instanceId: string,
+  teamId: string | null = null,
 ): DispatchSnapshot {
-  const rows = getDb()
-    .prepare(
-      `SELECT m.session_id, m.instance_id, d.slug, d.name, d.description
+  // 团队过滤拼进 SQL：teamId=null → IS NULL（命中无团会话），否则等值过滤。
+  // 参数顺序固定在 WHERE 末尾（workspaceId → instanceId → [teamId]）
+  const sql = `SELECT m.session_id, m.instance_id, d.slug, d.name, d.description
        FROM session_members m
        JOIN sessions s ON s.id = m.session_id
        JOIN workspace_agent_members a ON a.instance_id = m.instance_id
@@ -116,9 +124,13 @@ export function buildDispatchSnapshot(
          AND m.session_id IN (
            SELECT session_id FROM session_members WHERE instance_id = ? AND is_leader = 1
          )
-       ORDER BY m.added_at ASC`,
-    )
-    .all(workspaceId, instanceId) as SnapshotRow[];
+         ${teamId === null ? 'AND s.team_id IS NULL' : 'AND s.team_id = ?'}
+       ORDER BY m.added_at ASC`;
+  const rows = (
+    teamId === null
+      ? getDb().prepare(sql).all(workspaceId, instanceId)
+      : getDb().prepare(sql).all(workspaceId, instanceId, teamId)
+  ) as SnapshotRow[];
 
   // 按会话分组：有效成员数 > 1 的 leader 会话才命中
   const bySession = new Map<string, SnapshotRow[]>();
@@ -210,6 +222,12 @@ export interface BuildSpawnOptsInput {
   role?: AgentRuntimeOpts['role'];
   /** spawn 前主进程已解析的 LLM API key（override ?? provider key） */
   llmApiKey: string;
+  /**
+   * 运行时作用域的团队归属（2026-12-01 团队作用域设计 §5.1）：传入时叠加团队
+   * 附加能力层（最后的并集，成员 removed 不否决）并把 dispatch 快照收窄到挂团
+   * 会话。缺省 / null = 基础作用域。
+   */
+  teamId?: string | null;
 }
 
 /**
@@ -417,8 +435,10 @@ export async function buildSpawnOpts(input: BuildSpawnOptsInput): Promise<AgentR
   // 单一真相源（防换模型竞态，§8）
   const vision = resolveVisionCapability(provider.id, def.modelName);
 
-  // 会话快照：dispatch 注入条件 + subAgents（spec §4.7；spawn 时点定型）
-  const { isLeader, subAgents } = buildDispatchSnapshot(workspaceId, instanceId);
+  // 会话快照：dispatch 注入条件 + subAgents（spec §4.7；spawn 时点定型）。
+  // 团队作用域（2026-12-01 设计 §5.2）：快照按会话团队归属过滤——缺省 null
+  // 只看无团会话，基础作用域行为与既有完全一致
+  const { isLeader, subAgents } = buildDispatchSnapshot(workspaceId, instanceId, input.teamId ?? null);
 
   // 合并三层能力（Layer 1 def 默认 ∪ Layer 2 workspace allocation ∪/- Layer 3 per-assignment delta）
   // v1.6 修复：merged.tools 必须注入 opts.allowedTools。v1.5 此处丢弃 merged.tools，
@@ -427,6 +447,17 @@ export async function buildSpawnOpts(input: BuildSpawnOptsInput): Promise<AgentR
   const allocation = readAllocationLayer(workspaceId);
   const deltas = readAssignmentDeltas(instanceId);
   let merged = mergeCapabilities(def, allocation, deltas);
+  // 团队附加能力层（2026-12-01 团队作用域设计 §5.1 / D1）：团队层是最后的并集，
+  // 成员 removed 不否决团队层——团队挂的技能 / MCP 对从该团队建立的会话恒生效。
+  // 团队挂的引用已下线时由既有失效过滤路径自然丢弃。
+  if (input.teamId) {
+    const teamCaps = listTeamCapabilities(input.teamId);
+    merged = {
+      ...merged,
+      mcps: union(merged.mcps, teamCaps.mcps),
+      skills: union(merged.skills, teamCaps.skills),
+    };
+  }
   // 协作机制工具恒注入（注入即授权，2026-11-29 设计 §5.3 / D2）：五个机制工具
   //（submit_task / fail_task / request_human / complete_task / request_adjudication）
   // 是任务生命周期的平台语义——agent 定义 / 镜像快照缺这几个工具时（实测 T-034：
@@ -512,6 +543,9 @@ export async function buildSpawnOpts(input: BuildSpawnOptsInput): Promise<AgentR
     // 插件 hooks 存在标志（P3 spec §5.2）：无 hook 的 workspace 子进程零往返短路
     pluginHooks: hasPluginHooks(workspaceId),
     isLeader,
+    // 运行时作用域的团队归属（2026-12-01 团队作用域设计）：undefined → null 定型
+    // （AGENT_CONFIG 恒携带该字段，缺省语义 = 基础作用域）
+    teamId: input.teamId ?? null,
     // v1.4 嵌套：传 bot 展示信息，子 agent start chunk 据此填充 chip 头部
     botName: def.name,
     botAvatar: def.iconEmoji,

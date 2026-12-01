@@ -14,6 +14,7 @@ import { getWorkspace } from '../workspace/crud';
 import { getAgentDefinition } from './crud';
 import { resolveApiKey, buildSpawnOpts } from './spawn-helpers';
 import { startAgentRuntime, agentRunners } from './runtime-registry';
+import { baseScope, runtimeKey, type RuntimeScope } from './runtime-scope';
 import { logger } from '../logger';
 
 interface MemberRow {
@@ -24,13 +25,19 @@ interface MemberRow {
 
 /**
  * 确保指定成员的 runtime 就绪（幂等：runner 已在 Map 时 no-op）。
+ * 幂等守卫按运行键判定（runtimeKey(scope)：基础作用域键 = instanceId 本身，
+ * 团队作用域键 = `${instanceId}@${teamId}`——团队作用域不误判基础作用域已就绪）。
  * 校验链与 agent:start handler 一致：成员行 → def → modelProviderId →
  * workspace → resolveApiKey → buildSpawnOpts → startAgentRuntime。
  * startAgentRuntime 内部会写 last_running=1（registerTaskDrivenRuntime），
  * 与用户手动 start 的运行态语义完全一致。
  */
-export async function ensureMemberRuntime(instanceId: string): Promise<void> {
-  if (agentRunners.has(instanceId)) return;
+export async function ensureMemberRuntime(
+  instanceId: string,
+  scope: RuntimeScope = baseScope(instanceId),
+): Promise<void> {
+  if (scope.instanceId !== instanceId) throw new Error('作用域与成员不一致');
+  if (agentRunners.has(runtimeKey(scope))) return;
 
   const row = getDb()
     .prepare(
@@ -57,7 +64,9 @@ export async function ensureMemberRuntime(instanceId: string): Promise<void> {
       workspaceDir: workspace.directoryPath,
       def,
       llmApiKey,
+      teamId: scope.teamId,
     }),
+    scope,
   );
   logger.info('接待路由自动拉起 agent runtime 完成', { instanceId });
 }
