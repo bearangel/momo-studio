@@ -1,16 +1,22 @@
 // electron/tests/onboarding/ipc-handlers.test.ts
 //
 // onboarding:applyPlan 处理器的后置预置接线（spec 2026-11-30-builtin-shanhai-team §7.2 触发面②，
-// Task 10，2026-12-01）：applyPlan 落库成功后对该工作空间 fire-and-forget 补跑一次
-// ensureShanhaiTeamForWorkspace——新装用户首会话内山海小队即就位（首启 bootstrap 因引导未完成、
-// 无绑定来源跳过，团队原本要到第二次启动才就位）。
+// Task 10，2026-12-01）：applyPlan 落库成功后对该工作空间补跑一次 ensureShanhaiTeamForWorkspace
+// ——新装用户首会话内山海小队即就位（首启 bootstrap 因引导未完成、无绑定来源跳过，团队原本要
+// 到第二次启动才就位）。
+//
+// 应答前 await（评审 Important #1 升格裁定，spec 修订 commit ac486525）：不用 fire-and-forget
+// ——assemblePresetTeam 逐成员 await 让出事件循环、createTeam 在其后，renderer 收到应答后立刻
+// listTeams 会看不到团队（恰是本任务要消灭的症状）。纯本地 SQLite 几十毫秒、与 applyPlan 同一
+// DB，边际延迟≈零；确定性消灭竞态且零 renderer 改动。
 //
 // 铁律：applyPlan 的应答（OnboardingApplyResult）与失败语义一个字不变——ensure 对它是纯附加：
 //   1. 落库成功 → ensure 被调一次、入参 = 该 workspaceId；应答形状与未接线时逐字段相同
 //   2. applyPlan 失败（抛错）→ ensure 零调用；错误原样透出给 IPC 调用方
 //   3. ensure 内部抛错 → 不影响应答：应答照常、unhandled rejection 零个、记 warn
-//   4. ensure 返回的 promise 挂起（慢）→ 应答不等它（fire-and-forget：应答先于 ensure 完成）
-//   5. 失败语义不变：既有的「未找到 workspace」「供应商不存在」错误文案原样上抛（接线零改动）
+//   4. ensure 挂起（慢）→ 应答等它：ensure resolve 后应答才到（应答前 await 的直接推论）
+//   5. 竞态回归锁：applyPlan 应答 resolve 的那一刻 listTeams 已能查到山海小队（应答 = 团队已就位）
+//   6. 失败语义不变：既有的「未找到 workspace」「供应商不存在」错误文案原样上抛（接线零改动）
 //
 // mock 边界（momo-test-rules）：只 mock electron 边界（ipcMain.handle 注册，hoisted Map 捕获，
 // 照 groups-ipc.test.ts 先例）+ 预置入口（vi.mock(importOriginal) 透传 vi.fn，行为不变——只用于
@@ -53,6 +59,7 @@ vi.mock('../../src/main/agent/preset-team-bootstrap', async (importOriginal) => 
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { setBuiltinAgentsDir, clearBuiltinSuggestionsForTest } from '../../src/main/agent/builtin';
+import { listTeams } from '../../src/main/agent/team';
 import { registerOnboardingHandlers } from '../../src/main/onboarding/ipc.handlers';
 import type { OnboardingApplyResult } from '../../src/main/onboarding/plan-applier';
 import { ensureShanhaiTeamForWorkspace } from '../../src/main/agent/preset-team-bootstrap';
@@ -95,7 +102,7 @@ let wsId = '';
 let warnSpy: ReturnType<typeof vi.spyOn> | null = null;
 let infoSpy: ReturnType<typeof vi.spyOn> | null = null;
 
-/** 捕获进程级 unhandled rejection——「fire-and-forget 不漏未处理拒绝」的断言面 */
+/** 捕获进程级 unhandled rejection——「ensure 失败不漏未处理拒绝」的断言面 */
 const unhandled: unknown[] = [];
 const onUnhandled = (reason: unknown): void => {
   unhandled.push(reason);
@@ -153,7 +160,7 @@ function applyPlanHandler(): (evt: unknown, input: unknown) => Promise<Onboardin
   return handler as (evt: unknown, input: unknown) => Promise<OnboardingApplyResult>;
 }
 
-/** 等微任务队列排空——fire-and-forget 的 ensure 在应答之后才落定 */
+/** 等微任务队列排空——让可能残留的异步落定（unhandled rejection 断言前统一排空） */
 async function flushMicrotasks(rounds = 5): Promise<void> {
   for (let i = 0; i < rounds; i++) await Promise.resolve();
 }
@@ -175,11 +182,10 @@ describe('onboarding:applyPlan × 后置预置（spec §7.2 触发面②）', ()
     });
     expect(Object.keys(result).sort()).toEqual(['applied', 'defaultAgentName', 'warnings']);
 
-    // 应答到达时 ensure 已被发起（同步发起、不 await 进应答路径）
+    // 应答到达时 ensure 已跑完（应答前 await）：恰调一次、入参 = (该 ws, 'onboarding')
     expect(ensureSpy).toHaveBeenCalledTimes(1);
-    expect(ensureSpy).toHaveBeenCalledWith(wsId);
+    expect(ensureSpy).toHaveBeenCalledWith(wsId, 'onboarding');
 
-    await flushMicrotasks();
     expect(unhandled).toEqual([]);
   });
 
@@ -202,8 +208,8 @@ describe('onboarding:applyPlan × 后置预置（spec §7.2 触发面②）', ()
     });
     expect(result.applied).toHaveLength(1);
 
-    // fire-and-forget：等 ensure 真跑完（透传 spy 的 promise 可取）
-    await ensureSpy.mock.results[0]!.value;
+    // 应答前 await：handler 已 resolve 即 ensure 已跑完，不必再等（mock.results 那行已删——
+    // 留着会掩盖「应答先于 ensure 完成」的回归，竞态锁由用例 5 单独把守）
     await flushMicrotasks();
 
     const teams = getDb().prepare('SELECT name, icon_emoji FROM teams WHERE workspace_id = ?').all(wsId) as Array<{
@@ -320,7 +326,7 @@ describe('onboarding:applyPlan × 后置预置（spec §7.2 触发面②）', ()
     );
   });
 
-  it('4. ensure 挂起（慢）→ 应答不等它：应答先于 ensure 完成（fire-and-forget）', async () => {
+  it('4. ensure 挂起（慢）→ 应答等它：ensure resolve 后应答才到（应答前 await，裁定 2026-12-01）', async () => {
     let release!: () => void;
     let ensureFinished = false;
     ensureSpy.mockImplementationOnce(
@@ -333,21 +339,57 @@ describe('onboarding:applyPlan × 后置预置（spec §7.2 触发面②）', ()
         }),
     );
 
-    const result = await applyPlanHandler()(null, {
+    let responded = false;
+    const pending = applyPlanHandler()(null, {
       plan: { agents: [PRESET_AGENT], defaultAgentIndex: 0 },
+      workspaceId: wsId,
+      providerId: 'prov-1',
+      modelId: 'glm-test',
+    }).then((r) => {
+      responded = true;
+      return r;
+    });
+
+    // ensure 挂起 → 应答尚未到（应答前 await；fire-and-forget 版本此处会立即 resolve）
+    await flushMicrotasks(20);
+    expect(ensureSpy).toHaveBeenCalledTimes(1);
+    expect(ensureFinished).toBe(false);
+    expect(responded).toBe(false);
+
+    release();
+    const result = await pending;
+    expect(ensureFinished).toBe(true);
+    expect(result.defaultAgentName).toBe('需求讨论师');
+    expect(unhandled).toEqual([]);
+  });
+
+  it('5. 竞态回归锁：applyPlan 应答 resolve 的那一刻 listTeams 已能查到山海小队（应答 = 团队已就位）', async () => {
+    // 评审 Important #1（升格裁定）：fire-and-forget 下 assemblePresetTeam 逐成员 await 让出
+    // 事件循环、createTeam 在其后——renderer 收到应答后立刻 listTeams 看不到团队，恰是本任务
+    // 要消灭的「首会话没就位」症状。本用例不经 spy 等 ensure：handler 一 resolve 立刻查库。
+    // 生产里引导方案的 preset 与山海阵容读同一内置 YAML 目录；setUp 只放了夹具
+    // requirement-analyst.yaml（非内置清单成员），端到端用例须切回仓库真身。引导方案用真实
+    // 内置 preset「墨墨」（恰是山海队长）——顺带锁住「引导选中的 agent 本身就是山海成员」：
+    // applyPlan 启用它并设默认 → ensure 只补另三名、墨墨成员复用、绑定保持引导所选
+    setBuiltinAgentsDir(path.resolve(__dirname, '../../resources/agents'));
+
+    const result = await applyPlanHandler()(null, {
+      plan: {
+        agents: [{ ...PRESET_AGENT, slug: 'general-assistant' }],
+        defaultAgentIndex: 0,
+      },
       workspaceId: wsId,
       providerId: 'prov-1',
       modelId: 'glm-test',
     });
 
-    // 应答已到、ensure 仍挂起
-    expect(result.defaultAgentName).toBe('需求讨论师');
-    expect(ensureSpy).toHaveBeenCalledTimes(1);
-    expect(ensureFinished).toBe(false);
-
-    release();
-    await flushMicrotasks();
-    expect(ensureFinished).toBe(true);
+    // ↓ 这一行就是竞态锁：应答已到，团队必须已在库（没有任何「等一等」）
+    const teams = listTeams(wsId);
+    expect(teams.map((t) => ({ name: t.name, icon: t.iconEmoji }))).toEqual([
+      { name: '山海小队', icon: '⛰️' },
+    ]);
+    // 应答形状不受影响（单 agent 方案无 team——plan-applier 既有语义）
+    expect(Object.keys(result).sort()).toEqual(['applied', 'defaultAgentName', 'warnings']);
     expect(unhandled).toEqual([]);
   });
 });

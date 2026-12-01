@@ -23,6 +23,7 @@
 //  14. 一次性语义同启动路径：flag 已置 → 零调用；无绑定来源 → 跳过不置位
 //  15. 工作空间不存在 → 不上抛、零调用、返回 null（引导落库后 ws 被删的竞态）
 //  16. 组装失败 → 不上抛、返回 failed、flag 未置、warn 带错误（应答路径不受影响的前提）
+//  16b. 工作空间读取本身抛 DB 错 → 同样不上抛（评审 Minor #1：「永不上抛」对读取失败也成立）
 //  17. 结构锁：启动循环改调单工作空间入口（两触发面共用同一套 flag / 回退链 / 容错）
 //
 // 保真度（momo-test-rules）：真 DB + 真 YAML + 真编排层——assemblePresetTeam 经
@@ -584,6 +585,25 @@ describe('ensureShanhaiTeamForWorkspace — 引导落库后补跑', () => {
     expect(warnSpy).toHaveBeenCalledWith(
       expect.stringContaining('预置团队'),
       expect.objectContaining({ workspaceId: WS_ID, error: expect.stringContaining('预设 agent 文件不存在') }),
+    );
+  });
+
+  it('16b. 工作空间读取本身抛 DB 错 → 同样不上抛、返回 failed、warn 带错误（「永不上抛」对读取失败也成立）', async () => {
+    // 评审 Minor #1（随 await 版顺带修）：getWorkspace 若在 try 之外，DB 级错误（如库已关闭 /
+    // busy）会穿透入口——应答前 await 版本里这会把引导应答一起拖崩。本用例在修复前为红
+    const wsCrud = await import('../../src/main/workspace/crud');
+    const getWsSpy = vi.spyOn(wsCrud, 'getWorkspace').mockImplementationOnce(() => {
+      throw new Error('database is locked');
+    });
+
+    await expect(ensureShanhaiTeamForWorkspace(WS_ID)).resolves.toBe('failed');
+
+    getWsSpy.mockRestore();
+    expect(assembleSpy).not.toHaveBeenCalled();
+    expect(readFlagRaw(WS_ID)).toBeNull();
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('预置团队'),
+      expect.objectContaining({ workspaceId: WS_ID, error: expect.stringContaining('database is locked') }),
     );
   });
 });

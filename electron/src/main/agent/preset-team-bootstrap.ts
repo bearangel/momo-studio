@@ -7,8 +7,10 @@
 // 单工作空间入口 ensureShanhaiTeamForWorkspace：
 //   ① 启动序列在 DB / 迁移就绪后（syncBuiltinPresetVersions 旁）调 ensureShanhaiTeamsBootstrapped()，
 //      对每个工作空间跑一遍；
-//   ② onboarding:applyPlan 落库成功后对**该工作空间**补跑一次（Task 10，新装首会话就位：
-//      首启时引导未完成、无绑定来源，①跳过；引导落库把选中的 agent 设为默认后由 ②立即补上）。
+//   ② onboarding:applyPlan 落库成功后对**该工作空间**补跑一次、应答前 await 完成（Task 10，
+//      新装首会话就位：首启时引导未完成、无绑定来源，①跳过；引导落库把选中的 agent 设为默认
+//      后由 ②立即补上；await 而非 fire-and-forget——编排层逐成员 await 会让出事件循环，
+//      renderer 应答后立刻 listTeams 不得扑空）。
 // 对目标工作空间：
 //   1. 一次性 flag（kv_store，键 shanhaiPreset:<wsId>）已置 → 跳过
 //   2. 模型绑定来源回退链：工作空间默认 agent 成员 def 的 modelProviderId/modelName →
@@ -28,9 +30,9 @@
 // 运行时承诺。
 // 模型绑定：全员取来源绑定（成员 def 已启用者按编排层状态表保持既有绑定）。
 //
-// 容错（启动不容死、应答不容错）：单工作空间入口与启动入口都永不上抛——工作空间列表读失败 /
-// 单个工作空间组装失败都只记 warn、不拖累其余工作空间；index.ts 调用点另有外层 try/catch
-// 双保险（syncBuiltinPresetVersions 同风格），applyPlan 处理器同样。
+// 容错（启动不容死、应答不容错）：单工作空间入口与启动入口都永不上抛——工作空间读取 / 列表
+// 读失败 / 单个工作空间组装失败都只记 warn、不拖累其余工作空间；index.ts 调用点另有外层
+// try/catch 双保险（syncBuiltinPresetVersions 同风格），applyPlan 处理器同样。
 // flag 读写先例：onboarding/status.ts——容错读（畸形值按未置处理；重跑经编排层同名幂等
 // 收敛后被合法值覆盖）+ 幂等写（upsert）；值形状同为 JSON 字符串。
 import { logger } from '../logger';
@@ -195,24 +197,26 @@ async function bootstrapWorkspace(
 /**
  * 单工作空间预置入口——两个触发面共用的唯一步骤入口（spec §7.2）：
  *   ① 启动序列：ensureShanhaiTeamsBootstrapped 对每个工作空间调它（trigger 'startup'）
- *   ② 引导后置：onboarding:applyPlan 落库成功后对该工作空间调一次（trigger 'onboarding'）
+ *   ② 引导后置：onboarding:applyPlan 落库成功后对该工作空间调一次（trigger 'onboarding'），
+ *      应答前 await 完成——renderer 收到应答时团队已可查
  *
  * 为什么要有 ②：新装用户首启时引导未完成、无模型绑定来源，启动预置跳过——团队原本要到第二次
  * 启动才就位；引导落库把选中的 agent 设为该工作空间默认（绑定来源①就位）后立即补跑一次，
  * 首会话内即就位。
  *
- * 永不上抛（调用方 ② 在 applyPlan 的应答路径上 fire-and-forget）：组装 / 置位失败只记 warn、
- * 不置 flag（下次启动重试）并返回 'failed'；工作空间已不存在返回 null。一次性语义与启动路径
- * 同一个 flag——启动时再跑只会命中 alreadyDone，不会重复建队。
- * 返回值供启动循环分类汇总；fire-and-forget 的调用方忽略即可。
+ * 永不上抛（调用方 ② 在 applyPlan 的应答路径上应答前 await 它）：工作空间读取 / 组装 / 置位
+ * 任一失败只记 warn、不置 flag（下次启动重试）并返回 'failed'；工作空间已不存在返回 null。
+ * 一次性语义与启动路径同一个 flag——启动时再跑只会命中 alreadyDone，不会重复建队。
+ * 返回值供启动循环分类汇总；调用方 ② 忽略即可。
  */
 export async function ensureShanhaiTeamForWorkspace(
   workspaceId: string,
   trigger: ShanhaiEnsureTrigger = 'onboarding',
 ): Promise<ShanhaiEnsureOutcome> {
-  const workspace = getWorkspace(workspaceId);
-  if (!workspace) return null;
   try {
+    const workspace = getWorkspace(workspaceId);
+    // 工作空间已不存在（引导落库后、补跑前被删的竞态）：无事可做、不置位、不算失败
+    if (!workspace) return null;
     const outcome = await bootstrapWorkspace(workspace, trigger);
     if (outcome === 'created' || outcome === 'existing') {
       logger.info(`预置团队${TRIGGER_LABEL[trigger]}就位`, {
