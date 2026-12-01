@@ -1,5 +1,7 @@
 # builtin 山海小队实施计划
 
+> **修订 2026-12-01（执行中，用户裁定）**：预置机制从「TeamsPanel 一键按钮 + PresetTeamDialog」改为「**启动自动预置**」——不加任何创建入口，团队以预置方式自动就位；编排层按 `TeamRoster` 阵容数据化泛化（为插件递送团队铺路）。影响：Task 4 已按原文执行完毕（IPC 三侧 + 8 用例），其 IPC 表面由重写后的 Task 5 **删除**（编排层资产保留）；Task 5 由 renderer 一键组建**重写**为启动预置；Task 7 预览①②作废、③（引导模板入口）待用户裁决。设计稿 §7.2 已同步修订。
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** 系统预置 4 人通用协作团队「山海小队」（墨墨 + 驺吾/应龙/开明）：3 个 builtin agent 预置、一键组建 IPC、引导模板、Momo 2.5.0 带队纪律，并废弃 dev-team 插件。
@@ -231,45 +233,55 @@ git add electron/src/main/agent/ipc.handlers.ts electron/src/preload/index.ts re
 git commit -m "feat: agent:enablePresetTeam IPC 三侧接线"
 ```
 
-### Task 5: renderer 一键组建（预览门禁 + store + TeamsPanel + PresetTeamDialog）
+### Task 5: 预置团队自动就位（启动自动预置 + 阵容泛化 + IPC 移除）
+
+> 修订 2026-12-01：本任务由「renderer 一键组建」重写——预览①②（对话框 + 按钮）作废，renderer 团队面零改动；原 Task 4 的 `agent:enablePresetTeam` IPC 三侧在本任务删除。
 
 **Files:**
-- Create: `renderer/src/components/agent/PresetTeamDialog.tsx`
-- Modify: `renderer/src/stores/agent.store.ts`（action）
-- Modify: `renderer/src/components/agent/TeamsPanel.tsx`（入口按钮 + EmptyState 文案）
-- Test: `renderer/src/components/agent/TeamsPanel.test.tsx`（扩展）、`renderer/src/components/agent/PresetTeamDialog.test.tsx`（新建）
+- Modify: `electron/src/main/agent/preset-team.ts`（阵容数据化：`TeamRoster` 接口 + `assemblePresetTeam(workspaceId, roster, bindings)` + `SHANHAI_ROSTER` 常量；状态表 / 幂等 / 绑定保护语义零变化）
+- Create: `electron/src/main/agent/preset-team-bootstrap.ts`（启动预置步骤）
+- Modify: `electron/src/main/index.ts`（启动序列接线，`syncBuiltinPresetVersions` 调用旁）
+- Modify: `electron/src/main/agent/ipc.handlers.ts` / `electron/src/preload/index.ts` / `renderer/src/ipc/types.d.ts`（**删除** `agent:enablePresetTeam` 三侧与 `PresetTeamBinding` / `EnablePresetTeamResult` renderer 侧定义）
+- Modify: `electron/tests/agent/ipc-handlers.test.ts`（删除 8 条 enablePresetTeam 用例与 must-include 通道条目）
+- Modify: `electron/tests/agent/preset-team.test.ts`（接口泛化后的签名更新，用例语义保持全绿）
+- Test: `electron/tests/agent/preset-team-bootstrap.test.ts`（新建）
 
 **Interfaces:**
-- Consumes: Task 4 的 `ipc.agent.enablePresetTeam`；`ipc.resource.listBuiltinPresets('agent')`（成员卡片数据：name/description/iconEmoji）；工作空间默认 agent 的 provider/model（作模型缺省值）；`EnablePresetDialog` / `ProviderModelPicker` 既有组件模式
-- Produces: store action `enablePresetTeam(workspaceId: string, bindings: PresetTeamBinding[]): Promise<EnablePresetTeamResult>`（调 IPC 后刷新 teams / members）
+- Consumes: Task 3 编排语义（本体保留）；kv_store（flag，`onboarding.status` 同款 API）
+- Produces: `TeamRoster` / `SHANHAI_ROSTER` / `assemblePresetTeam` / `ensureShanhaiTeamsBootstrapped()`（index.ts 启动调用入口）
 
-- [ ] **Step 1: 静态预览门禁（momo-ui-preview-rules P1）**
+- [ ] **Step 1: 写失败测试**
 
-按该技能生成 PresetTeamDialog + TeamsPanel 入口的静态 HTML 预览（语义 token、lucide 图标、四成员卡片、模型选择缺省、「驺牛建议绑便宜快模型」提示行），**交用户确认后方可实现**。用户改了什么就实现什么。
+`preset-team-bootstrap.test.ts`（DB / provider / workspace seed 镜像 `preset-team.test.ts` 的隔离 setUp）：
+1. **flag 已置跳过**：预置 `shanhaiPreset:<wsId>` flag → 跑 bootstrap → `assemblePresetTeam` 零调用
+2. **无绑定来源跳过且不置 flag**：工作空间无默认 agent、无全局默认 → 跑 → 零调用、flag 未置（下次可重试）
+3. **默认 agent 绑定组建 + 置 flag**：ws 默认 agent 有 provider/model → 跑 → 团队就位、flag 置位；再跑 → 零调用
+4. **同名命中只置 flag**：预建同名团队 → 跑 → 不建第二支、成员集不动、flag 置位
+5. **DB 失败不置位**：模拟组装抛错（如 YAML 缺失的 slug）→ 跑 → flag 未置、错误记 warn 不上抛
+6. `preset-team.test.ts` 泛化改造后：`assemblePresetTeam(ws, SHANHAI_ROSTER, bindings)` 承接原六用例语义全绿
 
-- [ ] **Step 2: 写失败测试**
+- [ ] **Step 2: 跑测试确认失败**
 
-`PresetTeamDialog.test.tsx`：四成员卡片渲染（icon + 名字 + description）；模型缺省 = 工作空间默认 agent 的 provider/model；提交载荷为四个绑定（未启用 def 才需要绑定，已启用成员可不传或传当前值——以预览确认后的交互为准，断言与实现一致）；`created===false` 时 warning 展示「山海小队已存在」。`TeamsPanel.test.tsx` 扩展：header 有「组建山海小队」按钮；空团队 EmptyState 文案含该入口引导。
+Run: `cd electron && node scripts/test.mjs tests/agent/preset-team-bootstrap.test.ts tests/agent/preset-team.test.ts`
+Expected: bootstrap 用例 FAIL（模块不存在）；preset-team 用例 FAIL（签名变更）
 
-- [ ] **Step 3: 跑测试确认失败**
+- [ ] **Step 3: 实现**
 
-Run: `cd renderer && npx pnpm@9.0.0 vitest run src/components/agent/PresetTeamDialog.test.tsx src/components/agent/TeamsPanel.test.tsx`
-Expected: FAIL（组件不存在）
+1. `preset-team.ts` 泛化：`TeamRoster` 接口与 `SHANHAI_ROSTER` 常量替换原 SHANHAI_* 常量组；`enablePresetTeam` 重命名为 `assemblePresetTeam(workspaceId, roster, bindings)`（内部逐处以 roster 字段替代常量引用；状态表 / 幂等 / warning 文案不变）
+2. `preset-team-bootstrap.ts`：遍历工作空间 → flag 检查 → 绑定来源回退链（**ws 默认 agent 成员 def 的 modelProviderId/modelName > 全局默认聊天模型——探索 `llm/` / provider 配置的既有 API；若不存在全局默认的既定通道，则 ws 默认一档 + 跳过，并在报告披露**）→ `assemblePresetTeam` → 团队已存在或创建成功即置 flag；全程 try/catch 记 warn 不上抛（启动不容死）
+3. `index.ts` 接线：跟随该位置的既有启动模式（不阻塞启动失败路径）
+4. IPC 三侧删除：handler / preload / types.d.ts / ipc-handlers.test.ts 的 enablePresetTeam 相关全部移除（`Team` 等 Task 4 未独享的类型保留）
 
-- [ ] **Step 4: 实现 store action + 两组件**
+- [ ] **Step 4: 跑测试确认通过 + IPC 移除回归**
 
-Dialog 用 `Dialog` / `Button` / `Input` 原子组件；成员卡片列 `listBuiltinPresets('agent')` 里四个 slug 的条目；模型选择镜像 `EnablePresetDialog` 的 Provider/Model 取值模式；提交调 store action，成功后关闭并刷新（幂等 warning 用行内提示展示，不弹第二层）。TeamsPanel 在「+ 新建团队」旁加「组建山海小队」次级按钮。
+Run: `cd electron && node scripts/test.mjs tests/agent/preset-team-bootstrap.test.ts tests/agent/preset-team.test.ts tests/agent/ipc-handlers.test.ts tests/agent/builtin-shanhai.test.ts`，然后 `npx pnpm@9.0.0 typecheck`
+Expected: 全 PASS（ipc-handlers 回到无 enablePresetTeam 状态）；typecheck 零错误
 
-- [ ] **Step 5: 跑测试确认通过**
-
-Run: `cd renderer && npx pnpm@9.0.0 vitest run src/components/agent/PresetTeamDialog.test.tsx src/components/agent/TeamsPanel.test.tsx`
-Expected: PASS
-
-- [ ] **Step 6: Commit**
+- [ ] **Step 5: Commit**
 
 ```bash
-git add renderer/src/stores/agent.store.ts renderer/src/components/agent/PresetTeamDialog.tsx renderer/src/components/agent/PresetTeamDialog.test.tsx renderer/src/components/agent/TeamsPanel.tsx renderer/src/components/agent/TeamsPanel.test.tsx
-git commit -m "feat: 团队页签山海小队一键组建入口"
+git add electron/src/main/agent/preset-team.ts electron/src/main/agent/preset-team-bootstrap.ts electron/src/main/index.ts electron/src/main/agent/ipc.handlers.ts electron/src/preload/index.ts renderer/src/ipc/types.d.ts electron/tests/agent/preset-team-bootstrap.test.ts electron/tests/agent/preset-team.test.ts electron/tests/agent/ipc-handlers.test.ts
+git commit -m "feat: 山海小队启动自动预置（阵容数据化，IPC 三侧移除）"
 ```
 
 ### Task 6: OnboardingPlan 增 teamName / teamIcon（双侧 + sanitize 透传 + applier）

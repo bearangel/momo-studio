@@ -22,7 +22,7 @@
 
 成功标准：
 
-1. 新装用户在引导期可选「推荐阵容（山海小队）」一步成型；存量用户 / 后建工作空间在团队页签一键组建；
+1. 新装用户在引导期可选「推荐阵容（山海小队）」一步成型；存量用户 / 后建工作空间在应用启动时自动预置就位（零用户动作）；
 2. 协作会话里向队长提一个中等复杂需求，能看到 拆解 → 并行派发 → 交回复核（重要交付时）→ 聚合收口 的完整链路；
 3. dev-team 插件从发布面消失，宿主零迁移；
 4. 简单问答的 token 消耗与单 agent 会话无差异（零派发闸门生效）。
@@ -252,7 +252,7 @@ token 账（对比 dev-team）：
 
 ## 7. 预设落法
 
-本期走 **onboarding 模板 + 存量一键入口**（方案 A，与用户确认方向）；团队一等资源类型（方案 B）留作产品化路线。全部复用既有链路。
+本期走 **onboarding 模板 + 启动自动预置**（修订 2026-12-01：用户裁定去掉一键入口，团队以预置方式自动就位）；团队一等资源 / 插件递送团队留作后续独立 spec（编排层已按阵容数据化泛化，见 §7.2）。全部复用既有链路。
 
 ### 7.1 新装引导（OnboardingWizard）
 
@@ -274,32 +274,32 @@ token 账（对比 dev-team）：
 ```
 
 - `OnboardingPlan` 增可选字段 `teamName?: string` 与 `teamIcon?: string`（renderer types.d.ts 与 electron plan-types.ts 双侧同形 + `isOnboardingPlan` 守卫放行；评审补 2026-11-30：`sanitizePlan` 会重建 plan 对象，**必须显式透传这两个字段**，否则静默丢弃——由测试锁死）；`applyOnboardingPlan` 建团取 `plan.teamName ?? \`${workspace.name}团队\`` 与 `plan.teamIcon ?? '🚀'`（既有缺省值不动）——无这两个字段的旧 plan / LLM plan 走既有缺省语义，**向后兼容**
-- 模板 plan 带 `teamName: '山海小队'` + `teamIcon: '⛰️'`——引导路径建的团队与一键入口同名同标，团队名字符串幂等匹配跨路径成立（评审裁定 2026-11-30：否则 onboarding 用户永远拿 `🚀` 团队）
+- 模板 plan 带 `teamName: '山海小队'` + `teamIcon: '⛰️'`——引导路径建的团队与启动预置同名同标，团队名字符串幂等匹配跨路径成立（评审裁定 2026-11-30：否则 onboarding 用户永远拿 `🚀` 团队）；引导建队后 bootstrap 幂等命中同名 → 只置 flag 零动作
 - PlanPreviewStep 展示团队名一行
 - plan 4 个 agent 在 `MAX_PLAN_AGENTS=5` 之内
 
-### 7.2 存量用户 / 后建工作空间一键组建
+### 7.2 预置团队自动就位（启动自动预置）
 
-- 入口：**TeamsPanel** header（「+ 新建团队」旁）加「组建山海小队」按钮；`teams.length===0` 时 EmptyState 描述同步引导。UI 变更属 P1——实现期走 `momo-ui-preview-rules` 静态预览门禁
-- 对话框 `PresetTeamDialog`（新组件）：四名成员卡片（icon + 名字 + description）、每名可配模型（缺省 = 工作空间默认 agent 的 provider/model；驺吾卡片提示「建议绑便宜快模型」）、确认提交
-- IPC：`agent:enablePresetTeam`（agent 命名空间，agent/ipc.handlers.ts 注册；preload + types.d.ts 双侧补面）。输入输出：
+> 修订 2026-12-01（用户裁定）：原「TeamsPanel 一键按钮 + PresetTeamDialog」方案废弃——**不加任何创建入口，团队以预置方式自动就位**。原 Task 4 的 `agent:enablePresetTeam` IPC 三侧随之删除（无调用方的表面是死路）；Task 3 编排层保留并按下文泛化。
+
+- **启动自动预置**：应用启动序列（DB / 迁移就绪后，`syncBuiltinPresetVersions` 旁）跑幂等预置步骤：对每个工作空间——
+  1. 一次性 flag（kv_store，键 `shanhaiPreset:<wsId>`）已置 → 跳过
+  2. 模型绑定来源回退链：工作空间默认 agent 的绑定 → 全局默认聊天模型（`resolveModelBinding` 链）→ 都没有则本次跳过、**不置 flag**（下次启动重试）
+  3. 调 `assemblePresetTeam(ws, SHANHAI_ROSTER, bindings)`；团队已存在（同名命中）或创建成功 → **flag 置位**；DB 错误 → 不置位重试
+- **一次性语义**：flag 置位后永不再跑——用户删团队 / 改名是他对工作空间的处置，系统不复活、不纠缠
+- **不预启动 runtime**：成员运行时保持懒加载——首次派发时 RouterService 自动拉起离线成员（v25 Task 9 既有机制），启动步骤纯 DB 操作
+- **renderer 零改动**：TeamsPanel 不加按钮、无新组件；团队卡片经 `listTeams` 原生出现
+- 模型绑定：全员取来源绑定（成员 def 已启用者按编排层状态表保持既有绑定）；驺吾的「便宜快模型」建议留在 description，换绑走既有流程
+- **编排层泛化（阵容数据化）**——为「插件递送预置团队」的未来铺路（用户 2026-12-01 裁定走此路线，插件团队留作后续独立 spec）：
 
 ```ts
-interface EnablePresetTeamInput {
-  workspaceId: string;
-  /** 新启用成员的模型绑定；已启用的 def 保持既有绑定（幂等不覆盖，见下） */
-  bindings: Array<{ slug: string; modelProviderId: string; modelName: string }>;
-}
-interface EnablePresetTeamResult {
-  team: Team;
-  /** false = 同名团队已存在，原样返回未重建 */
-  created: boolean;
-  warnings: string[];
-}
+interface TeamRoster { name: string; iconEmoji: string; memberSlugs: string[]; leaderSlug: string; }
+const SHANHAI_ROSTER: TeamRoster = { name: '山海小队', iconEmoji: '⛰️', memberSlugs: ['general-assistant', 'zouwu', 'yinglong', 'kaiming'], leaderSlug: 'general-assistant' };
+function assemblePresetTeam(workspaceId: string, roster: TeamRoster, bindings: PresetTeamBinding[]): Promise<EnablePresetTeamResult>;
 ```
 
-- 主进程编排落 `electron/src/main/agent/preset-team.ts`（新模块）：阵容常量（name「山海小队」/ icon `⛰️` / leaderSlug / memberSlugs——团队名与图标是**常量**，不经 IPC 传参，保预置身份与幂等匹配稳定）→ 逐成员按下表处置 → `createTeam`。**新建成员 runtime 启动留在 IPC handler**（与 `agent:addMember` / preset 启用同模式）
-- **「幂等不覆盖」由编排层负责，`preset.ts` / `agent:enablePreset` 冻结不动**（评审裁定 2026-11-30）：`enablePresetDef` 的 UPDATE 路径**总是用入参覆盖既有模型绑定**——这是既有「重新启用 = 换绑」语义，资源库预启用换绑流程依赖它，不能改。因此 `preset-team.ts` 按成员状态分派：
+  状态表与幂等语义不变（见下）；未来插件团队 = manifest 解析 + 启停生命周期 + 调同一原语，纯增量。
+- **「幂等不覆盖」由编排层负责，`preset.ts` / `agent:enablePreset` 冻结不动**（评审裁定 2026-11-30）：`enablePresetDef` 的 UPDATE 路径**总是用入参覆盖既有模型绑定**——这是既有「重新启用 = 换绑」语义，资源库预启用换绑流程依赖它，不能改。因此编排层按成员状态分派：
 
 | 成员状态 | 处置 |
 |---|---|
@@ -322,7 +322,7 @@ interface EnablePresetTeamResult {
 矩阵全文见 `.omo/feature-matrices/2026-11-30-builtin-shanhai-team.md`。要点：
 
 - 新资源经 builtin 通道原生流入全部消费面（资源库预置区 / 启用预览 / 加成员候选 / @ 提及 / 快会话选择器 / 协作会话建队 / 派发装配）——**零代码改动，只加文件**
-- 本次代码改动面收敛在四处：**TeamsPanel 入口 + PresetTeamDialog**（renderer）、**OnboardingWizard 模板路径 + OnboardingPlan.teamName**（renderer + electron 双侧）、**agent:enablePresetTeam IPC + preset-team.ts 编排**（electron + preload + types）、**general-assistant.yaml 增补与版本递增**
+- 修订 2026-12-01 后本次代码改动面收敛在四处：**启动自动预置 + preset-team.ts 阵容泛化 + agent:enablePresetTeam IPC 移除**（electron）、**OnboardingWizard 模板路径 + OnboardingPlan.teamName**（renderer + electron 双侧）、**general-assistant.yaml 增补与版本递增**、（renderer 团队面零改动）
 - 无状态翻转（锚③ N/A）；存量对象兼容路径 = Momo 再同步保留用户配置；验收锚点含存量（既有团队 / 自定义 agent）与 builtin 只读（general-assistant）场景
 
 ## 9. 仓内测试策略
@@ -333,13 +333,13 @@ interface EnablePresetTeamResult {
 | `electron/tests/agent/preset-team.test.ts` | 编排幂等按 §7.2 状态表全覆盖：全新建队 / def 已启用 + 成员不在（仅加入、绑定保持）/ 成员已在（零动作）/ 同名团队已存在（created=false + warning，成员集不动）；墨墨 def 已启用时只补成员不覆盖绑定；leader 落墨墨；**`preset.ts` 既有换绑语义零改动**（依赖既有 preset 测试原样通过作回归锁） |
 | `electron/tests/onboarding/plan-team-name.test.ts`（或并入既有 plan-applier 测试） | teamName / teamIcon 透传建团（含 `sanitizePlan` 透传——重建对象不丢字段）；无这两个字段回退 `${ws名}团队` / `🚀`；`isOnboardingPlan` 对新旧形状都放行 |
 | `renderer/src/components/agent/TeamsPanel.test.tsx`（扩展） | 入口按钮渲染 / EmptyState 引导文案 |
-| `renderer/src/components/agent/PresetTeamDialog.test.tsx`（新建） | 成员卡片数据、模型绑定缺省、提交载荷、幂等 warning 展示 |
+| `electron/tests/agent/preset-team-bootstrap.test.ts`（新建） | 启动预置步骤：flag 已置跳过 / 无模型来源跳过且不置 flag / 默认 agent 绑定 → 组建 + 置 flag / 同名命中只置 flag / DB 失败不置位重试 |
 | 既有 builtin / capabilities / onboarding 套件 | 回归：general-assistant 行为不受 2.5.0 增补破坏（再同步保留模型配置） |
 
 ## 10. 真机验收（momo-acceptance）
 
 1. **新装路径**：引导期选「推荐阵容（山海小队）」→ 四成员 + 团队一步成型，团队名「山海小队」、leader 墨墨；
-2. **存量路径**：既有工作空间团队页签一键组建 → 幂等重复点击不产生第二支队伍；
+2. **存量路径**：既有工作空间启动后自动出现山海小队；重复启动不产生第二支队伍（flag 幂等）；删除团队后重启不复活；
 3. **协作链路**：协作会话向墨墨提一个中等需求（如「调研 X 并写成文档，附一个处理脚本」）→ 观察拆解 / 并行派发 / 回执行套回复组外框（复用 11-26 界面）→ 重要交付交开明复核 → 聚合收口；
 4. **token 闸门**：简单问答在协作会话中零派发（墨墨直答）；
 5. **builtin 锚**：general-assistant 2.5.0 再同步后模型配置保留、快会话行为不变；
@@ -352,12 +352,12 @@ interface EnablePresetTeamResult {
 - 单供应商用户：三成员同模型，差异退化为提示词姿态（可接受降级）
 - 生成式视频不在预置能力面内：媒体产出现成能力 = 素材抓取（浏览器 / webfetch）+ ffmpeg 剪辑合成（经 bash，依赖用户系统装有 ffmpeg，提示词如实降级）；生成式视频引导用户挂视频类 MCP（正交）
 - 派发路由质量依赖 description 与墨墨带队纪律的提示词质量——验收第 3 条实测，不达预期先改 prompt 不改机制
-- 团队名「山海小队」在建团幂等判定里是**字符串匹配**：用户改名后一键入口会再建一支（返回 created=true）——可接受（用户改名即视为放弃预置语义）；不做「预置团队标记」列
+- 团队名「山海小队」在建团幂等判定里是**字符串匹配**，且预置 flag 一次性：用户删团队 / 改名后 bootstrap 不复活、不再建（改名视为放弃预置语义）；不做「预置团队标记」列
 
 ## 12. 实施拆分建议
 
 - **P1 资源与再同步**：3 份 YAML + catalog 3 项 + general-assistant.yaml 2.5.0 增补 + builtin-shanhai 测试——纯加文件 + 一处既有文件改版，全消费面即刻生效（可先手动组队尝鲜）
-- **P2 一键组建**：preset-team.ts + agent:enablePresetTeam IPC（electron/preload/types 三侧）+ TeamsPanel 入口 + PresetTeamDialog + 测试——存量用户与后建工作空间的入口
+- **P2 预置就位**（修订 2026-12-01）：preset-team.ts 阵容泛化（TeamRoster）+ 启动自动预置模块 + agent:enablePresetTeam IPC 三侧移除 + 测试——存量用户与后建工作空间的就位通道（renderer 零改动）
 - **P3 引导模板**：OnboardingPlan.teamName 双侧 + OnboardingWizard 模板路径 + PlanPreviewStep 展示 + 测试
 - **P4 dev-team 废弃**：momo-plugin 删目录 + 本仓 spec 标 superseded（与 P1 同 PR 或紧随）
 
