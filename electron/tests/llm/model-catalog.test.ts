@@ -3,7 +3,11 @@
 // 正则兜底层能力查询 + 旗舰缺位补齐（spec §4）：
 // 预设表未命中的模型（自定义供应商 / 拉取的未知模型）经此层拿到能力与窗口。
 import { describe, it, expect } from 'vitest';
-import { lookupModelLimits, lookupReasoningCapability } from '../../src/main/llm/model-catalog';
+import {
+  lookupKindByName,
+  lookupModelLimits,
+  lookupReasoningCapability,
+} from '../../src/main/llm/model-catalog';
 
 describe('旗舰补位：窗口目录新条目', () => {
   it('glm-5.x：1M 上下文（须先于 glm-4 通配命中）', () => {
@@ -72,5 +76,27 @@ describe('守护恢复：副本语义 / 平台隔离 / 顺序敏感（Task 2 审
   it('kimi-k2.6 先于 kimi-k2 通配命中（重排会静默降窗）', () => {
     expect(lookupModelLimits('openai', 'kimi-k2.6')).toEqual({ contextWindow: 262144, outputTokens: 8192 });
     expect(lookupModelLimits('openai', 'kimi-k2')).toEqual({ contextWindow: 128000, outputTokens: 8192 });
+  });
+});
+
+describe('lookupKindByName：名字正则兜底 kind 判定（kind 能力位）', () => {
+  it('embedding 名：embed 词缀与 ^bge- 前缀命中', () => {
+    expect(lookupKindByName('text-embedding-3-small')).toBe('embedding');
+    expect(lookupKindByName('embedding-3')).toBe('embedding');
+    expect(lookupKindByName('bge-m3')).toBe('embedding');
+    expect(lookupKindByName('bge-large-zh-v1.5')).toBe('embedding');
+  });
+
+  it('rerank 名：rerank 词缀命中，且先于 ^bge- 判——bge-reranker 不得被前缀抢成 embedding', () => {
+    expect(lookupKindByName('rerank')).toBe('rerank');
+    expect(lookupKindByName('bge-reranker-v2-m3')).toBe('rerank');
+    expect(lookupKindByName('jina-reranker-v2')).toBe('rerank');
+  });
+
+  it('普通 chat 名不命中返回 null（防误伤；chat 是 resolve 缺省不是正则结论）', () => {
+    expect(lookupKindByName('glm-5.3')).toBeNull();
+    expect(lookupKindByName('gpt-5.2')).toBeNull();
+    expect(lookupKindByName('deepseek-chat')).toBeNull();
+    expect(lookupKindByName('qwen3-max')).toBeNull();
   });
 });

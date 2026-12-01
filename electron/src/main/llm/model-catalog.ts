@@ -2,7 +2,8 @@
 //
 // 内置模型窗口目录（压缩重构 spec 2026-09-09 §2.2）。
 // 按「LLM 协议平台 + 名称正则」首序匹配静态表，产出上下文窗口与输出上限
-// + 思维模式能力（v31 起，spec §4）。
+// + 思维模式能力（v31 起，spec §4）
+// + 模型用途类别 kind 正则兜底（2026-12-01，kind 能力位 spec §5.2）。
 //
 // 优先级：provider_models.context_window（用户手动覆盖，migration v30 起）
 //   → 本目录 → null（未知）。resolve 链见 spawn-helpers.ts resolveModelLimits。
@@ -12,7 +13,7 @@
 // 条目顺序敏感——专项条目（如 1M 变体、glm-5/deepseek-v4 等旗舰）必须排在
 // 通配条目之前；lookupReasoningCapability 与 lookupModelLimits 走同一表。
 
-import type { ReasoningCapability } from './provider-presets';
+import type { ModelKind, ReasoningCapability } from './provider-presets';
 
 /** 模型容量上限（token） */
 export interface ModelLimits {
@@ -294,4 +295,22 @@ export function lookupReasoningCapability(
     }
   }
   return { kind: 'none' };
+}
+
+/**
+ * 按模型名正则兜底判定用途类别（kind 能力位，spec 2026-12-01 §5.2）；
+ * resolve 链第三层：provider_models.kind 列 → 预设表 → 本函数 → 缺省 chat。
+ *
+ * 命中返回 embedding / rerank，否则 null——**不返回 'chat'**：
+ * chat 是 resolve 链的缺省值，不是正则结论。
+ *
+ * 防误伤优先（保守正则，只匹配强特征词）：顺序敏感——先判 rerank 再判
+ * embedding，`bge-reranker-*` 才不会被 `^bge-` 前缀抢成 embedding；
+ * 拿不准的名字（e5 / gte 等无强特征词系列）刻意不判，宁可 null 走缺省 chat
+ * 也不误标。误判兜底：用户可在 UI 覆盖 kind（spec §7.3）。
+ */
+export function lookupKindByName(modelName: string): ModelKind | null {
+  if (/rerank/i.test(modelName)) return 'rerank';
+  if (/embed/i.test(modelName) || /^bge-/i.test(modelName)) return 'embedding';
+  return null;
 }

@@ -12,6 +12,7 @@ import {
   MODEL_KINDS,
 } from '../../src/main/llm/provider-presets';
 import type { ModelKind } from '../../src/main/llm/provider-presets';
+import { lookupKindByName } from '../../src/main/llm/model-catalog';
 
 const WIRES = ['toggle', 'toggle-effort', 'effort', 'anthropic-budget'];
 
@@ -96,13 +97,24 @@ describe('ModelKind 用途类别词汇（kind 能力位）', () => {
     expect(MODEL_KINDS).toEqual(Object.keys(domain));
   });
 
-  // T3 回补：一致性守卫——每个 embedding/rerank 预设条目显式带 kind，且 id 匹配
-  // lookupKindByName 正则（依赖 T3 的名字正则函数，届时反向锁预设条目不漂移）
+  // T1 留注（T3 已回补）：一致性守卫——每个 embedding/rerank 预设条目显式带 kind
+  // （上一用例），且 id 经 lookupKindByName 正则判定与标注 kind 一致（下一用例，
+  // 反向锁预设条目不漂移——改 id 或换 kind 但正则跟不上时在此报错）。
 
   it('kind 显式标注只用于 embedding/rerank（chat 靠 resolve 缺省，不带 kind）', () => {
     for (const p of PROVIDER_PRESETS) {
       for (const m of p.models) {
         if (m.kind !== undefined) expect(['embedding', 'rerank']).toContain(m.kind);
+      }
+    }
+  });
+
+  it('一致性守卫：预设条目 kind 与 lookupKindByName 正则判定一致（反向锁条目不漂移）', () => {
+    for (const p of PROVIDER_PRESETS) {
+      for (const m of p.models) {
+        if (m.kind !== undefined) {
+          expect(lookupKindByName(m.id), `${p.key}/${m.id} 正则判定应与标注 kind 一致`).toBe(m.kind);
+        }
       }
     }
   });
