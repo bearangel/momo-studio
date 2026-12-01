@@ -372,12 +372,14 @@ function finishMcpAuthorization(
   const declaredResource =
     doc !== null && typeof doc.resource === 'string' && doc.resource !== '' ? doc.resource : null;
   const resource = declaredResource ?? canonicalResourceUri(target.url);
+  // 轨迹会进 message 与 main.log：端点地址可能带查询串令牌（?token=…），进轨迹前剥掉查询串；
+  // resource 本身原样保留（RFC 8707 允许带查询串，须原样发给授权服务器）
   trace.push({
     step: 'resource 取值',
     result:
       declaredResource !== null
-        ? `${resource}（资源元数据声明）`
-        : `${resource}（按端点地址规范化）`,
+        ? `${stripQuery(resource)}（资源元数据声明）`
+        : `${stripQuery(resource)}（按端点地址规范化）`,
   });
   return { authServer, resource, scopes, scopeSource, trace };
 }

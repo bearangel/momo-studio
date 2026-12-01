@@ -298,4 +298,51 @@ describe('resolveMcpAuthorization / resourceMetadataCandidates / probeMcpChallen
     const probe = info.trace.find((e) => e.step === '探测 MCP 端点');
     expect(probe?.url).toBe(`${base}/dape/mcp/mcp`);
   });
+
+  it('端点地址带查询串令牌且资源元数据未声明 resource：轨迹不泄露令牌，resource 原样保留', async () => {
+    routes['/dape/mcp/.well-known/oauth-protected-resource'] = { status: 200, body: { authorization_servers: [`${base}/dape/oauth`] } }; // 无 resource
+    routes['/dape/oauth/.well-known/oauth-authorization-server'] = { status: 200, body: { issuer: `${base}/dape/oauth`, authorization_endpoint: `${base}/a`, token_endpoint: `${base}/t` } };
+    routes['/.well-known/oauth-authorization-server'] = { status: 404, body: {} }; // 压掉默认夹具的根式授权服务器文档（issuer 为无路径 base，不一致会截胡本次发现）
+    const info = await resolveMcpAuthorization({ url: `${base}/dape/mcp/mcp?token=abc` }, { scope: '', authServerMetadataUrl: '' });
+    // RFC 8707：resource 本身原样保留（带查询串发给授权服务器），只剥轨迹
+    expect(info.resource).toBe(`${base}/dape/mcp/mcp?token=abc`);
+    const traceText = formatTrace(info.trace);
+    // 「resource 取值」条目无 url，formatTrace 渲染为「resource 取值 → …」
+    expect(traceText).toContain('「resource 取值');
+    expect(traceText).not.toContain('token=abc');
+    expect(traceText).not.toContain('abc');
+  });
+
+  it('DAP-E 形态（nginx 根路径转发开着）：根路径候选回 400 HTML，元数据只在 context 根 → 经 401 头成功', async () => {
+    const html400 = { status: 400, raw: '<html><body>400 The plain HTTP request was sent to HTTPS port</body></html>' };
+    routes['/.well-known/oauth-protected-resource/dape/mcp/mcp'] = html400;
+    routes['/.well-known/oauth-protected-resource'] = html400;
+    routes['/.well-known/oauth-authorization-server/dape/oauth'] = html400;
+    routes['/.well-known/oauth-authorization-server'] = html400;
+    routes['/dape/mcp/.well-known/oauth-protected-resource'] = { status: 200, body: { resource: `${base}/dape/mcp`, authorization_servers: [`${base}/dape/oauth`], scopes_supported: ['mcp:access'] } };
+    routes['/dape/oauth/.well-known/oauth-authorization-server'] = { status: 200, body: { issuer: `${base}/dape/oauth`, authorization_endpoint: `${base}/dape/oauth/oauth2/authorize`, token_endpoint: `${base}/dape/oauth/oauth2/token`, code_challenge_methods_supported: ['S256'] } };
+    mcpChallenge = { status: 401, headers: { 'www-authenticate': `Bearer resource_metadata="${base}/dape/mcp/.well-known/oauth-protected-resource", scope="mcp:access"` } };
+    const info = await resolveMcpAuthorization({ url: `${base}/dape/mcp/mcp` }, { scope: '', authServerMetadataUrl: '' });
+    expect(info.authServer.registrationEndpoint).toBeNull();
+    expect(info.resource).toBe(`${base}/dape/mcp`);
+    expect(info.scopes).toBe('mcp:access');
+    // 解析以 401 头为准：不探根路径候选（fetchResourceMetadata 按候选顺序首个命中即停）
+    expect(hits).not.toContain('/.well-known/oauth-protected-resource/dape/mcp/mcp');
+  });
+
+  it('DAP-E 形态（nginx 根路径转发已撤）：无 401 头，根路径候选 400 → 基路径候选命中', async () => {
+    // 路由设置与上一条相同；差异只在探测端点：无 401 头（回 404）
+    const html400 = { status: 400, raw: '<html><body>400 The plain HTTP request was sent to HTTPS port</body></html>' };
+    routes['/.well-known/oauth-protected-resource/dape/mcp/mcp'] = html400;
+    routes['/.well-known/oauth-protected-resource'] = html400;
+    routes['/.well-known/oauth-authorization-server/dape/oauth'] = html400;
+    routes['/.well-known/oauth-authorization-server'] = html400;
+    routes['/dape/mcp/.well-known/oauth-protected-resource'] = { status: 200, body: { resource: `${base}/dape/mcp`, authorization_servers: [`${base}/dape/oauth`], scopes_supported: ['mcp:access'] } };
+    routes['/dape/oauth/.well-known/oauth-authorization-server'] = { status: 200, body: { issuer: `${base}/dape/oauth`, authorization_endpoint: `${base}/dape/oauth/oauth2/authorize`, token_endpoint: `${base}/dape/oauth/oauth2/token`, code_challenge_methods_supported: ['S256'] } };
+    routes['/dape/mcp/mcp'] = { status: 404, body: {} }; // 无 401 头：经 routes 覆盖（mcpChallenge 夹具无 body 字段），同既有「无 401 头」用例
+    const info = await resolveMcpAuthorization({ url: `${base}/dape/mcp/mcp` }, { scope: '', authServerMetadataUrl: '' });
+    expect(info.authServer.issuer).toBe(`${base}/dape/oauth`);
+    expect(info.scopes).toBe('mcp:access');
+    expect(hits).toContain('/dape/mcp/.well-known/oauth-protected-resource');
+  });
 });
