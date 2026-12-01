@@ -284,7 +284,7 @@ token 账（对比 dev-team）：
 
 > 修订 2026-12-01（用户裁定）：原「TeamsPanel 一键按钮 + PresetTeamDialog」方案废弃——**不加任何创建入口，团队以预置方式自动就位**。原 Task 4 的 `agent:enablePresetTeam` IPC 三侧随之删除（无调用方的表面是死路）；Task 3 编排层保留并按下文泛化。
 
-- **启动自动预置**：触发面两处（2026-12-01 用户裁定选 B 后定型）——①应用启动序列（DB / 迁移就绪后，`syncBuiltinPresetVersions` 旁）对每个工作空间；②`onboarding:applyPlan` 落库成功后对**该工作空间**补跑一次（新装用户首会话内即就位，补首启引导未完成、无绑定来源的缺口；fire-and-forget、内部容错、绝不影响 applyPlan 应答）。步骤本体：对目标工作空间——
+- **启动自动预置**：触发面两处（2026-12-01 用户裁定选 B 后定型）——①应用启动序列（DB / 迁移就绪后，`syncBuiltinPresetVersions` 旁）对每个工作空间；②`onboarding:applyPlan` 落库成功后对**该工作空间**补跑一次，**应答前 await 完成**（新装用户首会话内即就位，补首启引导未完成、无绑定来源的缺口；本地 SQLite 操作约几十毫秒，applyPlan 本身就跑在同一 DB 上——边际延迟与挂起风险≈零。裁定 2026-12-01：内部容错保证入口**永不上抛**，应答形状与失败语义零变化；不用 fire-and-forget——它与 renderer 应答后立即 listTeams 存在竞态〔团队行在 await 让出后才建〕，确定性消灭竞态优先，且不需要 renderer 侧任何改动）。步骤本体：对目标工作空间——
   1. 一次性 flag（kv_store，键 `shanhaiPreset:<wsId>`）已置 → 跳过
   2. 模型绑定来源回退链：工作空间默认 agent 的绑定 → 全局默认聊天模型（`getGlobalSettings().defaultChatModel`，含「provider 须存在」守卫）→ 都没有则本次跳过、**不置 flag**（下次启动重试）
   3. 调 `assemblePresetTeam(ws, SHANHAI_ROSTER, bindings)`；团队已存在（同名命中）或创建成功 → **flag 置位**；DB 错误 → 不置位重试

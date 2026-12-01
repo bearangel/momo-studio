@@ -375,7 +375,7 @@ git commit -m "feat: 新装引导山海小队推荐模板"
 
 **Files:**
 - Modify: `electron/src/main/agent/preset-team-bootstrap.ts`（导出单工作空间入口，如 `ensureShanhaiTeamForWorkspace(workspaceId): Promise<void>`——内部沿用既有三层容错；启动路径改为循环调它）
-- Modify: `electron/src/main/onboarding/ipc.handlers.ts`（applyPlan 处理器返回前 fire-and-forget 调用之；**绝不让预置失败影响 applyPlan 应答**）
+- Modify: `electron/src/main/onboarding/ipc.handlers.ts`（applyPlan 处理器返回前 **await** 调用之〔修订 2026-12-01 裁定：消灭与 renderer listTeams 的竞态〕；**绝不让预置失败影响 applyPlan 应答**——入口永不上抛）
 - Test: `electron/tests/agent/preset-team-bootstrap.test.ts`（扩展）或 onboarding 侧 handler 测试（按既有 harness 模式）
 
 **Interfaces:**
