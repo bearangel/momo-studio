@@ -3,8 +3,13 @@
 // 预置团队启动自动预置（spec 2026-11-30-builtin-shanhai-team §7.2，修订 2026-12-01）。
 //
 // 取舍一句话：不加任何创建入口，团队以预置方式自动就位——renderer 团队面零改动，
-// 团队卡片经 listTeams 原生出现。启动序列在 DB / 迁移就绪后（syncBuiltinPresetVersions 旁）
-// 调 ensureShanhaiTeamsBootstrapped()，对每个工作空间：
+// 团队卡片经 listTeams 原生出现。触发面两处（2026-12-01 用户裁定选 B 后定型），共用同一个
+// 单工作空间入口 ensureShanhaiTeamForWorkspace：
+//   ① 启动序列在 DB / 迁移就绪后（syncBuiltinPresetVersions 旁）调 ensureShanhaiTeamsBootstrapped()，
+//      对每个工作空间跑一遍；
+//   ② onboarding:applyPlan 落库成功后对**该工作空间**补跑一次（Task 10，新装首会话就位：
+//      首启时引导未完成、无绑定来源，①跳过；引导落库把选中的 agent 设为默认后由 ②立即补上）。
+// 对目标工作空间：
 //   1. 一次性 flag（kv_store，键 shanhaiPreset:<wsId>）已置 → 跳过
 //   2. 模型绑定来源回退链：工作空间默认 agent 成员 def 的 modelProviderId/modelName →
 //      全局默认聊天模型（getGlobalSettings().defaultChatModel，「设置 → 默认模型」；与
@@ -15,20 +20,23 @@
 // 一次性语义：flag 置位后永不再跑——用户删团队 / 改名是他对工作空间的处置，系统不复活、
 // 不纠缠。后建工作空间在下次启动经同一步骤就位。
 // 不预启动 runtime：本步骤纯 DB 操作、不碰任何 runtime——新成员与用户自建团队的成员同待遇，
-// 保持 addMember 的平台标准在线语义（last_running 列默认 1；控制器裁定 2026-12-01）：同一次
-// 启动里稍后的 initTaskDrivenRuntime 按「在线」恢复它们，受常驻上限 / 空闲回收约束，不引入
-// 特殊成本；在线标记是可见性语义（@ 提及菜单 / 在线徽标），不是本步骤的运行时承诺。
+// 保持 addMember 的平台标准在线语义（last_running 列默认 1；控制器裁定 2026-12-01）：触发面 ①
+// 里同一次启动稍后的 initTaskDrivenRuntime 按「在线」恢复它们，受常驻上限 / 空闲回收约束，不
+// 引入特殊成本；触发面 ② 落在启动之后、不经恢复集，新成员与用户中途手建团队的成员同待遇
+// ——首条消息派发时由 RouterService.routeUserChat 的自动拉起（runner 缺失 → ensureRunner →
+// ensureMemberRuntime）按需拉起。在线标记是可见性语义（@ 提及菜单 / 在线徽标），不是本步骤的
+// 运行时承诺。
 // 模型绑定：全员取来源绑定（成员 def 已启用者按编排层状态表保持既有绑定）。
 //
-// 容错（启动不容死）：本函数永不上抛——工作空间列表读失败 / 单个工作空间组装失败都只
-// 记 warn、不拖累其余工作空间；index.ts 调用点另有外层 try/catch 双保险
-// （syncBuiltinPresetVersions 同风格）。
+// 容错（启动不容死、应答不容错）：单工作空间入口与启动入口都永不上抛——工作空间列表读失败 /
+// 单个工作空间组装失败都只记 warn、不拖累其余工作空间；index.ts 调用点另有外层 try/catch
+// 双保险（syncBuiltinPresetVersions 同风格），applyPlan 处理器同样。
 // flag 读写先例：onboarding/status.ts——容错读（畸形值按未置处理；重跑经编排层同名幂等
 // 收敛后被合法值覆盖）+ 幂等写（upsert）；值形状同为 JSON 字符串。
 import { logger } from '../logger';
 import { getDb } from '../storage/db';
 import { getGlobalSettings } from '../settings/crud';
-import { listWorkspaces } from '../workspace/crud';
+import { getWorkspace, listWorkspaces } from '../workspace/crud';
 import type { Workspace } from '../workspace/types';
 import { getAgentDefinition, getMemberByInstanceId } from './agent-queries';
 import { getProvider } from './provider-crud';
@@ -112,8 +120,26 @@ function resolvePresetBindingSource(workspace: Workspace): BindingSource | null 
   return fromWorkspaceDefault(workspace) ?? fromGlobalDefault();
 }
 
-/** 单工作空间的处置结果（汇总的分类键；failed 由调用方的 catch 记） */
+/**
+ * 单工作空间的处置结果（汇总的分类键）
+ */
 type WorkspaceOutcome = 'created' | 'existing' | 'alreadyDone' | 'noBinding';
+
+/** 触发来源（只进日志语境，不影响步骤本体） */
+export type ShanhaiEnsureTrigger = 'startup' | 'onboarding';
+
+/**
+ * 单工作空间入口的处置结果（启动循环按它分类汇总）：
+ * - failed：组装 / 置位失败（入口已记 warn、未置 flag，下次启动重试）
+ * - null：工作空间已不存在（引导落库后、补跑前被删的竞态）——无事可做、不置位
+ */
+export type ShanhaiEnsureOutcome = WorkspaceOutcome | 'failed' | null;
+
+/** 触发来源的日志标签（只进日志，便于区分「首启跳过后引导补跑就位」与「启动就位」） */
+const TRIGGER_LABEL: Record<ShanhaiEnsureTrigger, string> = {
+  startup: '启动预置',
+  onboarding: '引导后补跑',
+};
 
 /** 一次启动预置的汇总（值为工作空间 id；返回给调用方，便于日志与单测断言） */
 export interface ShanhaiBootstrapSummary {
@@ -138,16 +164,20 @@ function errorMessage(err: unknown): string {
 }
 
 /**
- * 单工作空间的预置步骤（flag 检查 → 绑定来源 → 组装 → 置位）。
- * 抛错原样上抛，由调用方按工作空间隔离记 warn。
+ * 单工作空间的预置步骤本体（flag 检查 → 绑定来源 → 组装 → 置位）。
+ * 抛错原样上抛——只被 ensureShanhaiTeamForWorkspace 调用，由它按工作空间隔离记 warn。
+ * trigger 只进日志语境（「启动预置」/「引导后补跑」），不影响步骤本体。
  */
-async function bootstrapWorkspace(workspace: Workspace): Promise<WorkspaceOutcome> {
+async function bootstrapWorkspace(
+  workspace: Workspace,
+  trigger: ShanhaiEnsureTrigger,
+): Promise<WorkspaceOutcome> {
   const workspaceId = workspace.id;
   if (isShanhaiPresetDone(workspaceId)) return 'alreadyDone';
 
   const source = resolvePresetBindingSource(workspace);
   if (!source) {
-    logger.info('预置团队启动预置：无模型绑定来源，本次跳过（下次启动重试）', {
+    logger.info(`预置团队${TRIGGER_LABEL[trigger]}：无模型绑定来源，本次跳过（下次启动重试）`, {
       name: SHANHAI_ROSTER.name,
       workspaceId,
     });
@@ -163,8 +193,49 @@ async function bootstrapWorkspace(workspace: Workspace): Promise<WorkspaceOutcom
 }
 
 /**
- * 启动自动预置入口（index.ts 启动序列调用）。永不上抛：任何失败只记 warn、不置 flag，
- * 下次启动重试；单个工作空间失败不拖累其余工作空间。
+ * 单工作空间预置入口——两个触发面共用的唯一步骤入口（spec §7.2）：
+ *   ① 启动序列：ensureShanhaiTeamsBootstrapped 对每个工作空间调它（trigger 'startup'）
+ *   ② 引导后置：onboarding:applyPlan 落库成功后对该工作空间调一次（trigger 'onboarding'）
+ *
+ * 为什么要有 ②：新装用户首启时引导未完成、无模型绑定来源，启动预置跳过——团队原本要到第二次
+ * 启动才就位；引导落库把选中的 agent 设为该工作空间默认（绑定来源①就位）后立即补跑一次，
+ * 首会话内即就位。
+ *
+ * 永不上抛（调用方 ② 在 applyPlan 的应答路径上 fire-and-forget）：组装 / 置位失败只记 warn、
+ * 不置 flag（下次启动重试）并返回 'failed'；工作空间已不存在返回 null。一次性语义与启动路径
+ * 同一个 flag——启动时再跑只会命中 alreadyDone，不会重复建队。
+ * 返回值供启动循环分类汇总；fire-and-forget 的调用方忽略即可。
+ */
+export async function ensureShanhaiTeamForWorkspace(
+  workspaceId: string,
+  trigger: ShanhaiEnsureTrigger = 'onboarding',
+): Promise<ShanhaiEnsureOutcome> {
+  const workspace = getWorkspace(workspaceId);
+  if (!workspace) return null;
+  try {
+    const outcome = await bootstrapWorkspace(workspace, trigger);
+    if (outcome === 'created' || outcome === 'existing') {
+      logger.info(`预置团队${TRIGGER_LABEL[trigger]}就位`, {
+        name: SHANHAI_ROSTER.name,
+        workspaceId,
+        outcome,
+      });
+    }
+    return outcome;
+  } catch (err) {
+    // 组装 / 置位任一失败：不置位重试。置位本身失败时团队已在库——重跑经同名命中收敛后补置
+    logger.warn(`预置团队${TRIGGER_LABEL[trigger]}失败（下次启动重试）`, {
+      name: SHANHAI_ROSTER.name,
+      workspaceId,
+      error: errorMessage(err),
+    });
+    return 'failed';
+  }
+}
+
+/**
+ * 启动自动预置入口（index.ts 启动序列调用，触发面 ①）。永不上抛：任何失败只记 warn、
+ * 不置 flag，下次启动重试；单个工作空间失败不拖累其余工作空间。
  */
 export async function ensureShanhaiTeamsBootstrapped(): Promise<ShanhaiBootstrapSummary> {
   const summary = emptySummary();
@@ -179,18 +250,22 @@ export async function ensureShanhaiTeamsBootstrapped(): Promise<ShanhaiBootstrap
   }
 
   for (const workspace of workspaces) {
+    // 单工作空间入口永不上抛（失败已记 warn 并返回 'failed'）；此处 catch 是双保险——
+    // 入口若被改坏上抛，仍不得拖累其余工作空间
+    let outcome: ShanhaiEnsureOutcome;
     try {
-      const outcome = await bootstrapWorkspace(workspace);
-      summary[outcome].push(workspace.id);
+      outcome = await ensureShanhaiTeamForWorkspace(workspace.id, 'startup');
     } catch (err) {
-      // 组装 / 置位任一失败：不置位重试。置位本身失败时团队已在库——重跑经同名命中收敛后补置
-      summary.failed.push(workspace.id);
+      outcome = 'failed';
       logger.warn('预置团队启动预置失败（下次启动重试）', {
         name: SHANHAI_ROSTER.name,
         workspaceId: workspace.id,
         error: errorMessage(err),
       });
     }
+    // null（工作空间在列表读取后被删）不计入任何一类
+    if (outcome === 'failed') summary.failed.push(workspace.id);
+    else if (outcome !== null) summary[outcome].push(workspace.id);
   }
 
   if (summary.created.length + summary.existing.length + summary.failed.length > 0) {

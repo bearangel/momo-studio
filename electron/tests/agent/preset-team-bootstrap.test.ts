@@ -18,10 +18,19 @@
 //      2026-12-01：与用户自建团队同待遇；在线标记是可见性语义，不是本步骤的运行时承诺），
 //      既有成员在线 / 离线原样
 //
+// 单工作空间入口 ensureShanhaiTeamForWorkspace（Task 10，spec §7.2 触发面②，2026-12-01）：
+//  13. 新装首会话就位：该 ws 就位 + 置 flag；只动该 ws（别的 ws 零调用）
+//  14. 一次性语义同启动路径：flag 已置 → 零调用；无绑定来源 → 跳过不置位
+//  15. 工作空间不存在 → 不上抛、零调用、返回 null（引导落库后 ws 被删的竞态）
+//  16. 组装失败 → 不上抛、返回 failed、flag 未置、warn 带错误（应答路径不受影响的前提）
+//  17. 结构锁：启动循环改调单工作空间入口（两触发面共用同一套 flag / 回退链 / 容错）
+//
 // 保真度（momo-test-rules）：真 DB + 真 YAML + 真编排层——assemblePresetTeam 经
 // vi.mock(importOriginal) 包成透传 vi.fn（行为不变），只用于调用计数与失败注入；
 // flag 读写走真 kv_store（置位断言以裸 SQL 读回的存储形状为准）。
 // setUp 镜像 preset-team.test.ts（AP_USER_DATA_DIR → tmp + runMigrations + closeDb 先于 rmSync）。
+// applyPlan 处理器侧的接线（ensure 被调 / 失败不调 / 抛错不影响应答）见
+// tests/onboarding/ipc-handlers.test.ts。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -47,6 +56,7 @@ vi.mock('../../src/main/agent/preset-team', async (importOriginal) => {
 
 import { assemblePresetTeam, SHANHAI_ROSTER } from '../../src/main/agent/preset-team';
 import {
+  ensureShanhaiTeamForWorkspace,
   ensureShanhaiTeamsBootstrapped,
   isShanhaiPresetDone,
   SHANHAI_PRESET_FLAG_PREFIX,
@@ -509,6 +519,75 @@ describe('ensureShanhaiTeamsBootstrapped — 成员运行意图不被 bootstrap 
   });
 });
 
+// ── 单工作空间入口（Task 10，spec §7.2 触发面②：applyPlan 落库后补跑，新装首会话就位）──
+describe('ensureShanhaiTeamForWorkspace — 引导落库后补跑', () => {
+  it('13. 新装首会话就位：该 ws 团队就位 + 置 flag；只动该 ws（别的 ws 零调用）', async () => {
+    // 新装首启的真实形状：首启 bootstrap 因无绑定来源跳过（flag 未置），随后用户完成引导——
+    // applyPlan 把选中的 agent 设为该 ws 默认（绑定来源①就位）
+    const WS_OTHER = 'ws-boot-other';
+    seedWorkspace(WS_OTHER, '别的空间');
+    await expect(ensureShanhaiTeamsBootstrapped()).resolves.toMatchObject({
+      noBinding: expect.arrayContaining([WS_ID, WS_OTHER]),
+    });
+    assembleSpy.mockClear();
+    await seedDefaultAgent(WS_ID, 'def-user-pick', 'user-pick', { providerId: 'prov-a', modelName: 'user-model' });
+
+    // 返回处置结果供调用方分类（启动循环按它汇总；fire-and-forget 的 handler 忽略即可）
+    await expect(ensureShanhaiTeamForWorkspace(WS_ID)).resolves.toBe('created');
+
+    expect(assembleSpy).toHaveBeenCalledTimes(1);
+    expect(assembleSpy).toHaveBeenCalledWith(WS_ID, SHANHAI_ROSTER, expectedBindings('prov-a', 'user-model'));
+    expect(listTeams(WS_ID)).toHaveLength(1);
+    expect(listTeams(WS_ID)[0]!.name).toBe('山海小队');
+    expect(isShanhaiPresetDone(WS_ID)).toBe(true);
+    // 只动该 ws：引导没碰的别的空间仍无团队、flag 未置（下次启动照常判定）
+    expect(listTeams(WS_OTHER)).toEqual([]);
+    expect(isShanhaiPresetDone(WS_OTHER)).toBe(false);
+
+    // 启动路径再跑：该 ws 已置位跳过（两触发面共用同一 flag，不重复建队）
+    assembleSpy.mockClear();
+    await ensureShanhaiTeamsBootstrapped();
+    expect(assembleSpy).not.toHaveBeenCalledWith(WS_ID, expect.anything(), expect.anything());
+    expect(listTeams(WS_ID)).toHaveLength(1);
+  });
+
+  it('14. 一次性语义同启动路径：flag 已置 → alreadyDone 零调用；无绑定来源 → noBinding 不置位', async () => {
+    // 无绑定来源（ws 无默认 agent、无全局默认）：跳过、不置位、不上抛
+    await expect(ensureShanhaiTeamForWorkspace(WS_ID)).resolves.toBe('noBinding');
+    expect(assembleSpy).not.toHaveBeenCalled();
+    expect(readFlagRaw(WS_ID)).toBeNull();
+
+    // flag 已置：即便来源齐全也不再跑
+    await seedDefaultAgent(WS_ID, 'def-user-pick', 'user-pick', { providerId: 'prov-a', modelName: 'user-model' });
+    seedFlag(WS_ID);
+    await expect(ensureShanhaiTeamForWorkspace(WS_ID)).resolves.toBe('alreadyDone');
+    expect(assembleSpy).not.toHaveBeenCalled();
+    expect(listTeams(WS_ID)).toEqual([]);
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('15. 工作空间不存在 → 不上抛、零调用、返回 null（引导落库后 ws 被删的竞态）', async () => {
+    await expect(ensureShanhaiTeamForWorkspace('ws-ghost')).resolves.toBeNull();
+    expect(assembleSpy).not.toHaveBeenCalled();
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('16. 组装失败 → 不上抛、返回 failed、flag 未置、warn 带错误（应答路径不受影响的前提）', async () => {
+    await seedDefaultAgent(WS_ID, 'def-user-pick', 'user-pick', { providerId: 'prov-a', modelName: 'user-model' });
+    setBuiltinAgentsDir(path.join(tmpRoot, 'agents-missing'));
+
+    await expect(ensureShanhaiTeamForWorkspace(WS_ID)).resolves.toBe('failed');
+
+    expect(assembleSpy).toHaveBeenCalledTimes(1);
+    expect(readFlagRaw(WS_ID)).toBeNull();
+    expect(listTeams(WS_ID)).toEqual([]);
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('预置团队'),
+      expect.objectContaining({ workspaceId: WS_ID, error: expect.stringContaining('预设 agent 文件不存在') }),
+    );
+  });
+});
+
 // ── 结构锁（index.ts 依赖 electron app 不可单测；bootstrap「不预启动 runtime」是设计红线）──
 describe('结构锁', () => {
   const SRC_MAIN = path.resolve(__dirname, '../../src/main');
@@ -535,5 +614,23 @@ describe('结构锁', () => {
     const after = src.slice(bootAt, bootAt + 400);
     expect(before).toMatch(/try \{\s*$/);
     expect(after).toMatch(/catch \(err\) \{[\s\S]*?logger\.warn\(/);
+  });
+
+  it('17. 启动循环改调单工作空间入口：ensureShanhaiTeamsBootstrapped 内 await ensureShanhaiTeamForWorkspace(workspace.id)', () => {
+    const src = fs.readFileSync(path.join(SRC_MAIN, 'agent/preset-team-bootstrap.ts'), 'utf8');
+    // 两个触发面（启动循环 / applyPlan 后置）共用同一套 flag / 绑定回退链 / 容错——启动循环
+    // 不得另留一份步骤副本（bootstrapWorkspace 只被单 ws 入口调用一次）
+    const ensureAt = src.indexOf('export async function ensureShanhaiTeamForWorkspace(');
+    const bootAt = src.indexOf('export async function ensureShanhaiTeamsBootstrapped(');
+    expect(ensureAt).toBeGreaterThan(-1);
+    expect(bootAt).toBeGreaterThan(ensureAt);
+    const bootBody = src.slice(bootAt);
+    expect(bootBody).toMatch(/for \(const workspace of workspaces\) \{[\s\S]*?await ensureShanhaiTeamForWorkspace\(workspace\.id, 'startup'\)/);
+    expect(bootBody).not.toContain('bootstrapWorkspace(');
+    // bootstrapWorkspace 只被单 ws 入口调用（定义之外恰一次调用）
+    const calls = src.match(/await bootstrapWorkspace\(/g) ?? [];
+    expect(calls).toHaveLength(1);
+    const single = src.slice(ensureAt, bootAt);
+    expect(single).toContain('await bootstrapWorkspace(');
   });
 });
