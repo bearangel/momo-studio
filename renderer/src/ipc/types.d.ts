@@ -1851,6 +1851,11 @@ export interface SessionRow {
   groupId: string | null;
   /** 会话类型（spec 2026-10-22 §3.1）；null=泛化创建路径 */
   sessionType: 'quick' | 'collab' | null;
+  /**
+   * 团队归属（2026-12-01 团队作用域设计 §6.2）：null=基础作用域；
+   * 团队解散 FK SET NULL 后回落 null。与 electron 端 storage/sessions/repo.ts 对齐。
+   */
+  teamId: string | null;
 }
 
 /**
@@ -1893,6 +1898,13 @@ export interface SessionSummary {
   groupName: string | null;
   /** 会话类型（spec 2026-10-22 §3.1）；null=泛化创建路径 */
   sessionType: 'quick' | 'collab' | null;
+  /**
+   * 2026-12-01 团队作用域设计 §8——协作会话头部显示所属团队；
+   * 团队解散后两者为 null（team_id FK SET NULL）。
+   */
+  teamId: string | null;
+  /** 所属团队名（会话头部徽标用）；团队不存在 → null */
+  teamName: string | null;
   /**
    * 生命周期 v2 三字段（spec 2026-11-13-task-human-loop-lifecycle §5.4）：
    * 会话关联的最新非终态任务（tasks.execution_session_id 反查）的委派方向

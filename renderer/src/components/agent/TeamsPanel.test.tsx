@@ -15,6 +15,15 @@ const { TeamsPanel } = await import('./TeamsPanel');
 const { useAgentStore } = await import('../../stores/agent.store');
 const { useWorkspaceStore } = await import('../../stores/workspace.store');
 
+// vi.hoisted + vi.mock：团队卡「编辑」会打开 TeamDialog（编辑模式内嵌
+// TeamCapabilityPicker，其候选拉取走 ipc.resource.list）——在 ipc client 层替身，
+// 防止打穿到未初始化的 window.api；store 动作仍走 setState 注入桩。
+const { mockResourceList } = vi.hoisted(() => ({ mockResourceList: vi.fn() }));
+
+vi.mock('../../ipc/client', () => ({
+  ipc: { resource: { list: mockResourceList } },
+}));
+
 const WS: Workspace = {
   id: 'ws-1',
   name: '测试工作空间',
@@ -86,12 +95,16 @@ const TEAM: Team = {
 
 const loadTeamsMock = vi.fn();
 const deleteTeamMock = vi.fn();
+const listTeamCapabilitiesMock = vi.fn();
 
 let confirmSpy: MockInstance<typeof window.confirm>;
 
 beforeEach(() => {
   loadTeamsMock.mockReset().mockResolvedValue(undefined);
   deleteTeamMock.mockReset().mockResolvedValue(undefined);
+  // 团队附加能力徽标（2026-12-01 团队作用域设计 §8）：默认空清单，各用例覆盖
+  listTeamCapabilitiesMock.mockReset().mockResolvedValue({ skills: [], mcps: [] });
+  mockResourceList.mockReset().mockResolvedValue([]);
 
   useWorkspaceStore.setState({
     workspaces: [WS],
@@ -125,6 +138,7 @@ beforeEach(() => {
     setLeader: vi.fn(),
     addTeamMember: vi.fn(),
     removeTeamMember: vi.fn(),
+    listTeamCapabilities: listTeamCapabilitiesMock,
     reset: vi.fn(),
   });
 
@@ -213,5 +227,41 @@ describe('TeamsPanel — 团队删除', () => {
     });
     fireEvent.click(screen.getByText('删除'));
     expect(deleteTeamMock).not.toHaveBeenCalled();
+  });
+});
+
+describe('TeamsPanel — 团队附加能力徽标（2026-12-01 团队作用域设计 §8）', () => {
+  it('有附加能力的团队显示「+1 技能 · +2 MCP」', async () => {
+    listTeamCapabilitiesMock.mockResolvedValue({ skills: ['skill-one'], mcps: ['mcp-a', 'mcp-b'] });
+    render(<TeamsPanel />);
+    await waitFor(() => expect(listTeamCapabilitiesMock).toHaveBeenCalledWith('team-1'));
+    expect(await screen.findByText('+1 技能 · +2 MCP')).toBeInTheDocument();
+  });
+
+  it('只有一类能力时省略为零的那段（仅 MCP → 只显示 +2 MCP）', async () => {
+    listTeamCapabilitiesMock.mockResolvedValue({ skills: [], mcps: ['mcp-a', 'mcp-b'] });
+    render(<TeamsPanel />);
+    expect(await screen.findByText('+2 MCP')).toBeInTheDocument();
+    expect(screen.queryByText(/技能/)).not.toBeInTheDocument();
+  });
+
+  it('无附加能力的团队不渲染该行', async () => {
+    render(<TeamsPanel />);
+    await waitFor(() => expect(listTeamCapabilitiesMock).toHaveBeenCalledWith('team-1'));
+    // 空清单读回后仍无徽标行
+    await waitFor(() => {
+      expect(screen.queryByText(/\+\d+ 技能/)).not.toBeInTheDocument();
+    });
+    expect(screen.queryByText(/\+\d+ MCP/)).not.toBeInTheDocument();
+  });
+
+  it('listTeamCapabilities reject → 按无能力处理（不渲染行、不弹错）', async () => {
+    listTeamCapabilitiesMock.mockRejectedValue(new Error('IPC 失败'));
+    render(<TeamsPanel />);
+    await waitFor(() => expect(listTeamCapabilitiesMock).toHaveBeenCalledWith('team-1'));
+    // 卡片照常渲染，无徽标行
+    expect(screen.getByText('攻坚组')).toBeInTheDocument();
+    expect(screen.queryByText(/\+\d+ 技能/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/\+\d+ MCP/)).not.toBeInTheDocument();
   });
 });

@@ -103,6 +103,8 @@ const MOCK_QUICK_SESSION: SessionSummary = {
   delegationRole: null,
   readOnly: false,
   taskId: null,
+  teamId: null,
+  teamName: null,
   members: [QUICK_SESSION_MEMBER],
 };
 

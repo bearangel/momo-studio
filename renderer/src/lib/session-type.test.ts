@@ -64,6 +64,8 @@ describe('deriveSessionType（spec §3.1 判定顺序）', () => {
       delegationRole: null,
       readOnly: false,
       taskId: null,
+      teamId: null,
+      teamName: null,
       members: [],
     };
     expect(deriveSessionType(s)).toBe('collab');

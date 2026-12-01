@@ -20,6 +20,14 @@ const { TeamDialog } = await import('./TeamDialog');
 const { useAgentStore } = await import('../../stores/agent.store');
 const { useWorkspaceStore } = await import('../../stores/workspace.store');
 
+// vi.hoisted + vi.mock：TeamCapabilityPicker（编辑模式内嵌）拉候选走 ipc.resource.list，
+// 在 ipc client 层替身（CapabilityTabs.test.tsx 先例）；store 动作仍走 setState 注入桩。
+const { mockResourceList } = vi.hoisted(() => ({ mockResourceList: vi.fn() }));
+
+vi.mock('../../ipc/client', () => ({
+  ipc: { resource: { list: mockResourceList } },
+}));
+
 const WS: Workspace = {
   id: 'ws-1',
   name: '测试工作空间',
@@ -108,6 +116,7 @@ const renameTeam = vi.fn();
 const setLeader = vi.fn();
 const addTeamMember = vi.fn();
 const removeTeamMember = vi.fn();
+const listTeamCapabilities = vi.fn();
 
 beforeEach(() => {
   loadMembers.mockReset().mockResolvedValue(undefined);
@@ -116,6 +125,8 @@ beforeEach(() => {
   setLeader.mockReset().mockResolvedValue(undefined);
   addTeamMember.mockReset().mockResolvedValue(undefined);
   removeTeamMember.mockReset().mockResolvedValue(undefined);
+  listTeamCapabilities.mockReset().mockResolvedValue({ skills: [], mcps: [] });
+  mockResourceList.mockReset().mockResolvedValue([]);
 
   useWorkspaceStore.setState({
     workspaces: [WS],
@@ -149,6 +160,7 @@ beforeEach(() => {
     setLeader,
     addTeamMember,
     removeTeamMember,
+    listTeamCapabilities,
     reset: vi.fn(),
   });
 });
@@ -403,5 +415,44 @@ describe('TeamDialog — v2.1 视觉收敛语义锁', () => {
     fireEvent.click(leaderRadio('评审员'));
     expect(screen.getAllByText('队长')).toHaveLength(1);
     expect(leaderRadio('评审员').checked).toBe(true);
+  });
+});
+
+describe('TeamDialog — 团队附加能力（2026-12-01 团队作用域设计 §8）', () => {
+  it('编辑模式渲染「附加能力」fieldset 并内嵌 picker（按 editing.id 读回清单）', async () => {
+    listTeamCapabilities.mockResolvedValue({ skills: ['skill-one'], mcps: ['mcp-alpha'] });
+    // 候选池仅 1 个 MCP（读回值 1 已选 → MCP 页签计数 1/1）
+    mockResourceList.mockImplementation(async (filter?: { type?: string }) =>
+      filter?.type === 'mcp'
+        ? [{ id: 'custom-mcp-alpha', type: 'mcp', source: 'custom', slug: 'mcp-alpha', name: 'MCP 甲', description: '', installed: true, installable: false, removable: true }]
+        : [],
+    );
+    render(<TeamDialog editing={EXISTING_TEAM} onClose={() => {}} />);
+    const capGroup = await screen.findByRole('group', { name: '附加能力（仅本团队的会话生效）' });
+    // 清单按 editing.id 读回（打开弹窗时）
+    await waitFor(() => expect(listTeamCapabilities).toHaveBeenCalledWith('team-1'));
+    // picker 在场：顶部说明文案 + 页签（MCP 默认激活，计数读回值 1/1）
+    expect(
+      within(capGroup).getByText('团队附加能力只在从本团队发起的会话里生效；成员自身的配置不变。改动在该团队的空闲回合后生效。'),
+    ).toBeInTheDocument();
+    expect(within(capGroup).getByRole('button', { name: /^MCP/ })).toBeInTheDocument();
+    expect(await within(capGroup).findByText('1/1')).toBeInTheDocument();
+  });
+
+  it('创建模式显示「创建后配置」提示，不渲染 picker 也不读清单（团队还没有 id）', () => {
+    render(<TeamDialog onClose={() => {}} />);
+    expect(screen.getByText('附加能力（技能 / MCP）在团队创建后编辑时配置。')).toBeInTheDocument();
+    expect(screen.queryByRole('group', { name: '附加能力（仅本团队的会话生效）' })).not.toBeInTheDocument();
+    expect(listTeamCapabilities).not.toHaveBeenCalled();
+  });
+
+  it('读清单失败按空清单处理，不阻塞编辑表单', async () => {
+    listTeamCapabilities.mockRejectedValue(new Error('IPC 失败'));
+    render(<TeamDialog editing={EXISTING_TEAM} onClose={() => {}} />);
+    // fieldset 照常渲染（读失败不吞表单）；空清单 → MCP 页签显示空态
+    const capGroup = await screen.findByRole('group', { name: '附加能力（仅本团队的会话生效）' });
+    expect(await within(capGroup).findByText('尚未注册任何 MCP')).toBeInTheDocument();
+    // 名称回填等编辑表单行为不受影响
+    expect((screen.getByLabelText('名称') as HTMLInputElement).value).toBe('攻坚组');
   });
 });

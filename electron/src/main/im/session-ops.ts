@@ -111,6 +111,13 @@ export interface SessionSummary {
    * 同会话多任务时取 created_at 最大的非终态行（renderer 任务详情跳转消费）。
    */
   taskId: string | null;
+  /**
+   * 团队归属（2026-12-01 团队作用域设计 §6.2）：null=基础作用域；
+   * 团队解散 FK SET NULL 后与 teamName 一同回落 null。
+   */
+  teamId: string | null;
+  /** 所属团队名（2026-12-01 团队作用域设计 §8——会话头部徽标）；团队不存在 → null */
+  teamName: string | null;
   members: SessionMemberInfo[];
 }
 
@@ -284,6 +291,18 @@ export function deleteSessionOp(id: string): void {
 }
 
 /**
+ * 团队名点查（2026-12-01 团队作用域设计 §8）：一个工作空间的挂团会话很少，
+ * 逐会话点查即可，不要求批量；团队不存在（解散后等）→ null。
+ */
+export function lookupTeamName(teamId: string | null): string | null {
+  if (!teamId) return null;
+  const row = getDb()
+    .prepare('SELECT name FROM teams WHERE id = ?')
+    .get(teamId) as { name: string } | undefined;
+  return row?.name ?? null;
+}
+
+/**
  * 列出某 workspace 下的全部会话（含成员信息 + 生命周期三字段）。
  * workspaceId 缺省 → 返回全部 workspace 的会话（仅迁移/调试用，
  * IM 入口应总是带 workspaceId 过滤）。
@@ -342,6 +361,8 @@ export function getSessionsForWorkspace(workspaceId?: string): SessionSummary[] 
       delegationRole: task?.delegationRole ?? null,
       readOnly: task?.delegationRole === 'out',
       taskId: task?.id ?? null,
+      teamId: s.teamId,
+      teamName: lookupTeamName(s.teamId),
       members: getSessionMembersInfo(s.id),
     };
   });

@@ -17,6 +17,7 @@ import { createTeam } from '../../src/main/agent/team';
 import {
   createCollabSession,
   createQuickSession,
+  getSessionsForWorkspace,
 } from '../../src/main/im/session-ops';
 import { getSession } from '../../src/main/storage/sessions/repo';
 import { insertTaskWithRelations } from '../../src/main/task/relations';
@@ -122,5 +123,18 @@ describe('会话团队归属', () => {
       sourceSessionId: soloSession.id,
     });
     expect(fromSolo.sourceSessionId).toBeNull();
+  });
+
+  it('摘要透传：挂团会话 teamId / teamName 正确；无团会话两者为 null', () => {
+    // 2026-12-01 团队作用域设计 §8：协作会话头部显示所属团队——摘要带团队字段
+    const teamSession = createCollabSession('ws1', '项目A', { type: 'team', teamId });
+    const soloSession = createCollabSession('ws1', '单人', { type: 'agent', instanceId: leaderId });
+    const summaries = getSessionsForWorkspace('ws1');
+    const teamRow = summaries.find((s) => s.id === teamSession.id)!;
+    expect(teamRow.teamId).toBe(teamId);
+    expect(teamRow.teamName).toBe('山海小队');
+    const soloRow = summaries.find((s) => s.id === soloSession.id)!;
+    expect(soloRow.teamId).toBeNull();
+    expect(soloRow.teamName).toBeNull();
   });
 });

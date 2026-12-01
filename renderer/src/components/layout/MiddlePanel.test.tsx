@@ -237,6 +237,42 @@ describe('MiddlePanel 跟踪会话直连（spec §12.1）', () => {
 });
 
 
+// ── 会话头团队徽标（2026-12-01 团队作用域设计 §8）────────────────────────────
+// 协作会话头部显示所属团队胶囊；团队解散后 teamName 为 null 不渲染。
+
+describe('MiddlePanel 会话头团队徽标（2026-12-01 团队作用域设计 §8）', () => {
+  function seedTeamSession(teamId: string | null, teamName: string | null): void {
+    seedImWorkspace();
+    useSessionStore.setState({
+      sessions: [{
+        id: 'sess-team', workspaceId: 'w1', title: '项目A', kind: 'chat',
+        createdAt: 0, updatedAt: 0, lastMessageAt: null, delegationRole: null, taskId: null,
+        sessionType: 'collab', members: [], teamId, teamName,
+      } as unknown as SessionSummary],
+      activeSessionId: 'sess-team',
+    });
+  }
+
+  it('teamName 非空 → 标题旁渲染团队胶囊（title 说明团队附加能力语义）', () => {
+    seedTeamSession('team-1', '山海小队');
+    render(ui());
+    const badge = screen.getByTitle('所属团队：山海小队（本会话内的 agent 可使用团队附加能力）');
+    expect(badge).toHaveTextContent('山海小队');
+    // lucide Users 图标在场（svg），会话标题照常渲染
+    expect(badge.querySelector('svg')).toBeInTheDocument();
+    expect(screen.getByText('项目A')).toBeInTheDocument();
+  });
+
+  it('teamName 为 null → 不渲染徽标', () => {
+    seedTeamSession(null, null);
+    render(ui());
+    expect(screen.queryByTitle(/所属团队/)).not.toBeInTheDocument();
+    expect(screen.queryByText('山海小队')).not.toBeInTheDocument();
+    expect(screen.getByText('项目A')).toBeInTheDocument();
+  });
+});
+
+
 // ── 任务会话形态分流（2026-11-19）：执行节点==本节点 → 本地形态 ──────────────
 describe('MiddlePanel 任务会话形态分流（2026-11-19）', () => {
   function mkSession(id: string): SessionSummary {

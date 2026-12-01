@@ -22,6 +22,7 @@ import {
   renameSession,
   deleteSessionOp,
   getSessionMembersInfo,
+  lookupTeamName,
   type SessionSummary,
   type CollabTarget,
 } from './session-ops';
@@ -152,6 +153,9 @@ function toSummary(row: SessionRow): SessionSummary {
     delegationRole: null,
     readOnly: false,
     taskId: null,
+    // 团队归属：建会路径已定型（挂团会话 row.teamId 非空；lookupTeamName 点查名）
+    teamId: row.teamId,
+    teamName: lookupTeamName(row.teamId),
     members: getSessionMembersInfo(row.id),
   };
 }
