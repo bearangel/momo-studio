@@ -51,6 +51,8 @@ const MODELS: ProviderModel[] = [
  * 用途徽标 / 三态覆盖的夹具：覆盖四种关键组合。
  * - chat-vision：会话 + vision 真（应显「会话」+「视觉」徽标）
  * - chat-plain：会话 + vision 假（只显「会话」，无视觉徽标）
+ * - chat-preset-vision：会话 + 用户覆盖列为空、预设层有视觉（effectiveVision 真）——
+ *   徽标按能力真相（effectiveVision）显示「视觉」，开关仍按用户覆盖列显示未开
  * - embed-auto：生效向量、覆盖为空（下拉显示「自动」，徽标仍显向量）；数据 vision 为真也不显视觉徽标
  * - rerank-explicit：显式覆盖重排（下拉显示「重排」）
  */
@@ -66,12 +68,17 @@ const KIND_MODELS: ProviderModel[] = [
     kind: 'chat', kindOverride: null, effectiveVision: false,
   },
   {
-    providerId: 'p1', modelId: 'embed-auto', enabled: true, addedAt: 3, contextWindow: null,
+    providerId: 'p1', modelId: 'chat-preset-vision', enabled: true, addedAt: 3, contextWindow: null,
+    reasoning: { kind: 'none' }, thinkingJson: null, effectiveWindow: null, vision: false,
+    kind: 'chat', kindOverride: null, effectiveVision: true,
+  },
+  {
+    providerId: 'p1', modelId: 'embed-auto', enabled: true, addedAt: 4, contextWindow: null,
     reasoning: { kind: 'none' }, thinkingJson: null, effectiveWindow: null, vision: true,
     kind: 'embedding', kindOverride: null, effectiveVision: true,
   },
   {
-    providerId: 'p1', modelId: 'rerank-explicit', enabled: true, addedAt: 4, contextWindow: null,
+    providerId: 'p1', modelId: 'rerank-explicit', enabled: true, addedAt: 5, contextWindow: null,
     reasoning: { kind: 'none' }, thinkingJson: null, effectiveWindow: null, vision: false,
     kind: 'rerank', kindOverride: 'rerank', effectiveVision: false,
   },
@@ -244,6 +251,17 @@ describe('ProviderModelList', () => {
     // 重排行：重排徽标
     expect(within(badgesOf('rerank-explicit')).getByText('重排')).toBeInTheDocument();
     expect(within(badgesOf('rerank-explicit')).queryByText('会话')).not.toBeInTheDocument();
+  });
+
+  it('视觉徽标按能力真相（effectiveVision）：用户覆盖列空、预设层有视觉时仍显示', async () => {
+    listModels.mockResolvedValue(KIND_MODELS);
+    render(<ProviderModelList providerId="p1" />);
+    await screen.findByText('chat-preset-vision');
+
+    // 种子行形态：vision（用户覆盖列）= false，effectiveVision（resolve 生效值）= true
+    expect(within(screen.getByTestId('model-badges-chat-preset-vision')).getByText('视觉')).toBeInTheDocument();
+    // 生效值也为假 → 不显示
+    expect(within(screen.getByTestId('model-badges-chat-plain')).queryByText('视觉')).not.toBeInTheDocument();
   });
 
   it('用途下拉初值取 kindOverride（null → 自动），徽标仍显示生效 kind', async () => {

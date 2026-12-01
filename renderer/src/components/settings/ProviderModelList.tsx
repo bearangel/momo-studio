@@ -382,10 +382,11 @@ export function ProviderModelList({ providerId, onChanged }: Props) {
             <code className={cn('flex-none min-w-0 truncate text-xs font-mono', m.enabled ? 'text-primary' : 'text-disabled line-through')}>
               {m.modelId}
             </code>
-            {/* 用途徽标紧跟模型名：生效 kind 三选一恒显；视觉徽标只属于会话模型 */}
+            {/* 用途徽标紧跟模型名：生效 kind 三选一恒显；视觉徽标只属于会话模型，
+                且取能力真相 effectiveVision（列→预设→false），非用户覆盖列 vision */}
             <span className="flex items-center gap-1.5" data-testid={`model-badges-${m.modelId}`}>
               <Badge tone={KIND_TONES[m.kind]}>{KIND_LABELS[m.kind]}</Badge>
-              {m.kind === 'chat' && m.vision && <Badge tone="success">视觉</Badge>}
+              {m.kind === 'chat' && m.effectiveVision && <Badge tone="success">视觉</Badge>}
             </span>
             <span className="flex-1" />
             <ModelWindowInput
