@@ -9,7 +9,7 @@
 //
 // DB 夹具沿用仓库模式（参考 tests/storage/team-capabilities-migration.test.ts）：
 // 真实迁移链 + 裸 SQL 插 workspace / 定义 / 成员 / 团队 / 会话（挂团 + 无团各一）。
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -132,6 +132,34 @@ describe('sessions 表缺失守卫（库未初始化的静默，先例 runtime-r
     } finally {
       closeDb();
       fs.rmSync(bareRoot, { recursive: true, force: true });
+      // 恢复环境（评审 Minor 5）：AP_USER_DATA_DIR 还指着已删的裸库目录，
+      // 不清掉的话后续追加的用例会在裸库上静默跑
+      delete process.env.AP_USER_DATA_DIR;
+    }
+  });
+
+  it('表在但无 team_id 列（真实读库故障）→ scopeForSession 为 null 且 stderr 恰留痕一次（含 sessionId）', () => {
+    // 守卫的两条分支必须分开锁：表不存在 = 没跑迁移的测试库 → 静默基础作用域；
+    // 表在但 schema 不符（SELECT 报 no such column）= 真实读库故障 → stderr 单行
+    // 留痕（含 sessionId 与错误消息）后按「会话不存在」处理（null，调用方放弃、
+    // 不静默回落 base）——先例 tests/agent/runtime-roles-db-fault.test.ts
+    closeDb();
+    const faultRoot = path.join(os.tmpdir(), `ap-runtime-scope-fault-${Date.now()}-${process.pid}`);
+    fs.mkdirSync(faultRoot, { recursive: true });
+    process.env.AP_USER_DATA_DIR = faultRoot;
+    const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      getDb().prepare('CREATE TABLE sessions (id TEXT PRIMARY KEY)').run();
+      expect(scopeForSession('any', 'm1')).toBeNull();
+      expect(stderrSpy).toHaveBeenCalledTimes(1);
+      const line = String(stderrSpy.mock.calls[0]![0]);
+      expect(line).toContain('any'); // sessionId 在留痕行里
+      expect(line).toContain('no such column');
+    } finally {
+      stderrSpy.mockRestore();
+      closeDb();
+      fs.rmSync(faultRoot, { recursive: true, force: true });
+      delete process.env.AP_USER_DATA_DIR;
     }
   });
 });
