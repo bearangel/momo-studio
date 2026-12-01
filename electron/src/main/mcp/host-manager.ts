@@ -379,7 +379,10 @@ export function isAllowedRemoteUrl(url: string): boolean {
  *     远程连接，command 写空串占位（DB 列 NOT NULL，migration 038 不重建表），
  *     url/headers_json 仅 remote 形态落值。
  * name 唯一冲突时整体替换。source 缺省按 'marketplace' 写入（与 DB 列默认值一致），
- * installed_at 由 DB 默认值填充。覆盖同名行时保留 oauth_client_json（用户级 OAuth 设置）。
+ * installed_at 由 DB 默认值填充。覆盖同名行时保留 oauth_client_json（用户级 OAuth 设置）；
+ * 同为插件来源的覆盖（保存配置 / 重载 / 更新插件后的重新同步）额外保留 OAuth 绑定两列
+ * （oauth_connection_id / oauth_env_var）与启停开关（enabled）；其它覆盖安装维持
+ * 「重装即新装」（migration 053：绑定回 NULL、enabled 回默认 1）。
  */
 export function registerMcpDefinition(config: McpServerConfig): void {
   const transport = config.transport ?? 'stdio';
@@ -387,15 +390,28 @@ export function registerMcpDefinition(config: McpServerConfig): void {
     throw new Error(`远程 MCP ${config.name} 注册失败：url 必须以 http:// 或 https:// 开头`);
   }
   const db = getDb();
-  // INSERT OR REPLACE 是整行替换：先把同名行的 oauth_client_json 读出来原值写回
-  // （没有旧行写 NULL），重注册 / 插件重同步不冲掉已存的 OAuth 设置块。
+  // INSERT OR REPLACE 是整行替换：oauth_client_json 无条件读出旧行原值写回（没有旧行写
+  // NULL）；三列用户级状态（oauth_connection_id / oauth_env_var / enabled）仅在旧行与
+  // 新配置同为插件来源时原值写回——保存插件配置 / 重载 / 更新插件后的重新同步不冲掉
+  // 用户状态；其它覆盖安装维持「重装即新装」（migration 053）。
   const prev = db
-    .prepare('SELECT oauth_client_json FROM mcp_definitions WHERE name = ?')
-    .get(config.name) as { oauth_client_json: string | null } | undefined;
+    .prepare(
+      'SELECT oauth_client_json, oauth_connection_id, oauth_env_var, enabled, source FROM mcp_definitions WHERE name = ?',
+    )
+    .get(config.name) as
+    | {
+        oauth_client_json: string | null;
+        oauth_connection_id: string | null;
+        oauth_env_var: string | null;
+        enabled: number;
+        source: string;
+      }
+    | undefined;
+  const keepUserState = config.source === 'plugin' && prev?.source === 'plugin';
   db.prepare(
     `INSERT OR REPLACE INTO mcp_definitions
-       (id, name, version, transport, command, args, env, source, url, headers_json, cwd, config_schema, plugin_id, oauth_client_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (id, name, version, transport, command, args, env, source, url, headers_json, cwd, config_schema, plugin_id, oauth_client_json, oauth_connection_id, oauth_env_var, enabled)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     config.id,
     config.name,
@@ -411,6 +427,9 @@ export function registerMcpDefinition(config: McpServerConfig): void {
     JSON.stringify(config.configSchema ?? {}),
     config.pluginId ?? null,
     prev?.oauth_client_json ?? null,
+    keepUserState ? (prev?.oauth_connection_id ?? null) : null,
+    keepUserState ? (prev?.oauth_env_var ?? null) : null,
+    keepUserState ? (prev?.enabled ?? 1) : 1,
   );
   logger.info('MCP 定义已注册', {
     name: config.name,

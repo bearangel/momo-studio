@@ -7,6 +7,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { beforeEach, afterEach, describe, expect, it } from 'vitest';
 import { closeDb, getDb, runMigrations } from '../../src/main/storage/db';
+import {
+  getMcpConfig,
+  registerMcpDefinition,
+  setMcpEnabledDefinition,
+  setMcpOAuthBinding,
+} from '../../src/main/mcp/host-manager';
 import { syncPluginMcps, removePluginMcps } from '../../src/main/plugin/mcp-sync';
 import { upsertPlugin } from '../../src/main/plugin/registry';
 import type { PluginRecord } from '../../src/main/plugin/types';
@@ -132,5 +138,64 @@ describe('removePluginMcps', () => {
     expect(mcpRow('a-srv')).toBeUndefined();
     expect(mcpRow('b-srv')).toBeTruthy();
     expect(mcpRow('b-srv')!.plugin_id).toBe('b');
+  });
+});
+
+describe('重新同步保留用户级状态', () => {
+  it('远程插件 MCP：OAuth 绑定 + 禁用 → 重新同步后保留', () => {
+    const rec = mkPlugin(
+      'p-keep-remote',
+      JSON.stringify({
+        servers: { 'keep-remote': { transport: 'streamable_http', url: 'http://127.0.0.1:9/mcp' } },
+      }),
+    );
+    syncPluginMcps(rec);
+    setMcpOAuthBinding('keep-remote', 'conn-remote', null);
+    setMcpEnabledDefinition('keep-remote', false);
+
+    syncPluginMcps(rec); // 等价于：保存插件配置 / 重载插件 / 更新插件后的重新同步
+
+    const row = getMcpConfig('keep-remote');
+    expect(row?.oauthConnectionId).toBe('conn-remote');
+    expect(row?.enabled).toBe(false);
+  });
+
+  it('本地插件 MCP：OAuth 绑定 + 注入的环境变量名 → 重新同步后保留', () => {
+    const rec = mkPlugin(
+      'p-keep-local',
+      JSON.stringify({
+        servers: { 'keep-local': { command: 'npx', args: ['-y', '@scope/some-mcp'] } },
+      }),
+    );
+    syncPluginMcps(rec);
+    setMcpOAuthBinding('keep-local', 'conn-local', 'MY_TOKEN');
+
+    syncPluginMcps(rec);
+
+    const row = getMcpConfig('keep-local');
+    expect(row?.oauthConnectionId).toBe('conn-local');
+    expect(row?.oauthEnvVar).toBe('MY_TOKEN');
+  });
+
+  it('非插件来源的覆盖安装仍按「重装即新装」：绑定与启停不保留', () => {
+    const cfg = {
+      id: 'id-custom-keep',
+      name: 'custom-keep',
+      version: '1.0.0',
+      command: '',
+      args: [],
+      transport: 'streamable_http' as const,
+      url: 'http://127.0.0.1:9/mcp',
+      source: 'custom' as const,
+    };
+    registerMcpDefinition(cfg);
+    setMcpOAuthBinding('custom-keep', 'conn-x', null);
+    setMcpEnabledDefinition('custom-keep', false);
+
+    registerMcpDefinition(cfg); // 覆盖安装
+
+    const row = getMcpConfig('custom-keep');
+    expect(row?.oauthConnectionId).toBeUndefined();
+    expect(row?.enabled).toBe(true);
   });
 });
