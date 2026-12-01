@@ -28,6 +28,13 @@ export type PlanAgent = PlanPresetAgent | PlanCustomAgent;
 export interface OnboardingPlan {
   agents: PlanAgent[];
   defaultAgentIndex: number;
+  /**
+   * ≥2 成员自动建团时的团队名（可选，spec 2026-11-30 §7.1 引导模板路径携带）。
+   * 缺省 `${workspace.name}团队`——无此字段的旧 plan / LLM plan 走既有缺省语义。
+   */
+  teamName?: string;
+  /** 自动建团的团队图标 emoji（可选）；缺省 '🚀' */
+  teamIcon?: string;
 }
 
 /** 方案 agent 数上限（spec §6.1 硬性规则） */
@@ -42,6 +49,15 @@ export interface PlanSanitizeContext {
 
 function isStringArray(v: unknown): v is string[] {
   return Array.isArray(v) && v.every((e) => typeof e === 'string');
+}
+
+/**
+ * 可选字符串字段：undefined（未提供）放行，存在则必须是 string。
+ * null 等非串一律拒绝——保证 isOnboardingPlan 的类型谓词 `teamName?: string` 可靠
+ * （消费方按 string 调方法不会在运行时炸）。
+ */
+function isOptionalString(v: unknown): boolean {
+  return v === undefined || typeof v === 'string';
 }
 
 function isPresetAgent(v: Record<string, unknown>): boolean {
@@ -71,6 +87,7 @@ export function isOnboardingPlan(v: unknown): v is OnboardingPlan {
   const o = v as Record<string, unknown>;
   if (!Array.isArray(o.agents) || o.agents.length === 0) return false;
   if (typeof o.defaultAgentIndex !== 'number') return false;
+  if (!isOptionalString(o.teamName) || !isOptionalString(o.teamIcon)) return false;
   return o.agents.every((a) => {
     if (typeof a !== 'object' || a === null) return false;
     const agent = a as Record<string, unknown>;
@@ -131,5 +148,24 @@ export function sanitizePlan(
     warnings.push(`defaultAgentIndex=${defaultAgentIndex} 越界，已钳制到 0`);
     defaultAgentIndex = 0;
   }
-  return { plan: { agents, defaultAgentIndex }, warnings };
+  // 团队名 / 图标透传（spec 2026-11-30 §7.1）：本函数**重建** plan 对象，不显式带上
+  // 两字段就会静默丢弃（评审点名）。「存在且非空才带」：空白串视为未提供并出 warning——
+  // 空白团队名若透传到 createTeam，会在 agents 已全部落库之后才抛「团队名称不能为空」，
+  // 整包重试永远卡死；剔除后 applier 按既有缺省语义命名（剔除一律出 warning 不静默）。
+  const teamFields: Pick<OnboardingPlan, 'teamName' | 'teamIcon'> = {};
+  if (raw.teamName !== undefined) {
+    if (raw.teamName.trim() === '') {
+      warnings.push('团队名称为空，已回退缺省命名');
+    } else {
+      teamFields.teamName = raw.teamName;
+    }
+  }
+  if (raw.teamIcon !== undefined) {
+    if (raw.teamIcon.trim() === '') {
+      warnings.push('团队图标为空，已回退缺省图标');
+    } else {
+      teamFields.teamIcon = raw.teamIcon;
+    }
+  }
+  return { plan: { agents, defaultAgentIndex, ...teamFields }, warnings };
 }

@@ -3334,6 +3334,13 @@ export interface OnboardingPlan {
   agents: OnboardingPlanAgent[];
   /** 默认会话 agent 指向 agents[i]；应用时越界钳制到 0 */
   defaultAgentIndex: number;
+  /**
+   * ≥2 成员自动建团时的团队名（可选；与 electron `plan-types.ts` 同形，仅结构对齐不 import）。
+   * 缺省 `${workspace名}团队`——无此字段的旧 plan / LLM plan 走既有缺省语义。
+   */
+  teamName?: string;
+  /** 自动建团的团队图标 emoji（可选；与 electron `plan-types.ts` 同形）；缺省 '🚀' */
+  teamIcon?: string;
 }
 
 /** onboarding:applyPlan 入参 */

@@ -135,7 +135,8 @@ export async function applyOnboardingPlan(input: {
 
   // 验收补修（2026-11-02）：≥2 成员自动组队——v25 协作/dispatch 全挂在团队上，
   // 只建 agent 不建队则协作能力是死路。leader = 默认会话 agent（方案主 agent）。
-  // 命名确定性派生自工作空间名（两路线通用，不引二次 LLM 调用）。
+  // 命名（spec 2026-11-30 §7.1）：plan 带 teamName / teamIcon（引导模板路径）则用之，
+  // 否则派生自工作空间名（两路线通用，不引二次 LLM 调用）——向后兼容。
   let team: OnboardingApplyResult['team'];
   if (members.length >= 2) {
     const memberIds = members.map((m) => m.instanceId);
@@ -148,8 +149,8 @@ export async function applyOnboardingPlan(input: {
       existing ??
       createTeam(
         input.workspaceId,
-        `${workspace.name}团队`,
-        '🚀',
+        plan.teamName ?? `${workspace.name}团队`,
+        plan.teamIcon ?? '🚀',
         memberIds,
         members[defaultIdx]!.instanceId,
       );
