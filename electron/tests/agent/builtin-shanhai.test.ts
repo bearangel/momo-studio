@@ -9,15 +9,26 @@
 //   5. defaultSkills / defaultMcps 为空数组（内置资源极简化路线，纪律内联进 systemPrompt）
 //   6. catalog 内联项 ↔ YAML 目录 slug 对应锁（既有测试只锁了 skills，agent 项无锁
 //      ——评审补 2026-11-30）：type 'agent'、downloadUrl ''（builtin 内联）、official
+//   7. general-assistant 2.5.0 带队纪律增补（spec §5.4，2026-12-01）：manifest 版本
+//      与带队协作段在场、存量行再同步保用户配置、被派发时段原样保留
 //
 // 目录 setUp 镜像 builtin.test.ts：setBuiltinAgentsDir 指向仓库 electron/resources/agents
 //（引用一致性锁对仓库真 YAML 生效，不进 tmp 沙盒）。纯读链路，不落库。
 
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
 import path from 'node:path';
-import { readBuiltinManifestBySlug, setBuiltinAgentsDir } from '../../src/main/agent/builtin';
+import os from 'node:os';
+import { runMigrations, closeDb } from '../../src/main/storage/db';
+import { getAgentDefinition, saveAgentDefinition } from '../../src/main/agent/crud';
+import {
+  readBuiltinManifestBySlug,
+  setBuiltinAgentsDir,
+  syncBuiltinPresetVersions,
+} from '../../src/main/agent/builtin';
 import { MECHANISM_TOOL_NAMES } from '../../src/main/agent/tools/catalog-entry';
 import { fetchCatalog } from '../../src/main/marketplace/client';
+import type { AgentDefinition } from '../../src/main/agent/types';
 
 // 真身仓库资源目录（与 builtin.test.ts 同一数据源）
 const AGENTS_DIR = path.resolve(__dirname, '../../resources/agents');
@@ -102,5 +113,80 @@ describe('catalog 内联项 ↔ YAML 目录 slug 对应锁（评审补 2026-11-3
       expect(item!.downloadUrl, `agent-${slug} 应为 builtin 内联（downloadUrl 空）`).toBe('');
       expect(item!.verificationStatus, `agent-${slug} 应为 official`).toBe('official');
     }
+  });
+});
+
+describe('general-assistant 2.5.0 带队纪律增补（spec §5.4）', () => {
+  it('manifest：version 2.5.0，systemPrompt 含「带队协作」段与四条路由关键词', () => {
+    const { def } = readBuiltinManifestBySlug('general-assistant');
+    expect(def.version, 'general-assistant 版本应为 2.5.0').toBe('2.5.0');
+    expect(def.systemPrompt, 'systemPrompt 缺「带队协作」段头').toContain(
+      '带队协作（协作会话中你是队长时）：',
+    );
+    // 四条路由规则在场：驺吾批量 / 应龙攻坚 / 开明复核 / 直答闸门
+    for (const kw of ['驺吾', '应龙', '开明', '不派发']) {
+      expect(def.systemPrompt, `带队协作段缺路由关键词 ${kw}`).toContain(kw);
+    }
+  });
+
+  it('既有「被派发时（团队成员）」段原样保留（增补不替换）', () => {
+    const { def } = readBuiltinManifestBySlug('general-assistant');
+    expect(def.systemPrompt, '「被派发时（团队成员）」段头缺失').toContain('被派发时（团队成员）：');
+    expect(def.systemPrompt, 'task_reply 回传纪律行缺失').toContain(
+      '- 结果通过 task_reply 回传：结论 + 关键出处 + 文件路径',
+    );
+  });
+
+  describe('再同步保配置（存量行升级到 2.5.0，镜像 builtin-resync.test.ts）', () => {
+    const resyncRoot = path.join(os.tmpdir(), `ap-shanhai-resync-${Date.now()}`);
+
+    /** 种子：模拟 2.4.0 存量行——用户已配模型 + thinkingJson + deniedTools（升级不得清空）。 */
+    function seedLegacyRow(): void {
+      const { def: parsed } = readBuiltinManifestBySlug('general-assistant');
+      const legacy: AgentDefinition = {
+        ...parsed,
+        id: 'builtin-general-assistant',
+        version: '2.4.0',
+        modelProviderId: 'A',
+        modelName: 'X',
+        thinkingJson: { mode: 'off', effort: null },
+        deniedTools: ['plugin:foo/*'],
+        systemPrompt: '旧版 Momo 提示词（无带队协作段）',
+        source: 'builtin',
+      };
+      saveAgentDefinition(legacy);
+    }
+
+    beforeEach(() => {
+      // 用户数据隔离：测试库落 tmp（docs/dev/testing.md），不碰真实库
+      fs.mkdirSync(resyncRoot, { recursive: true });
+      process.env.AP_USER_DATA_DIR = resyncRoot;
+      runMigrations();
+    });
+
+    afterEach(() => {
+      closeDb();
+      fs.rmSync(resyncRoot, { recursive: true, force: true });
+      delete process.env.AP_USER_DATA_DIR;
+    });
+
+    it('2.4.0 存量行升级到 2.5.0：带队协作段到达，用户配置原值保留', () => {
+      seedLegacyRow();
+
+      syncBuiltinPresetVersions();
+
+      const def = getAgentDefinition('builtin-general-assistant')!;
+      // 版本跟随 YAML（2026-11-30 v2.5.0：带队协作段增补）
+      expect(def.version).toBe('2.5.0');
+      expect(def.systemPrompt, '再同步后 prompt 缺带队协作段').toContain(
+        '带队协作（协作会话中你是队长时）：',
+      );
+      // 用户模型配置不被 YAML 覆盖
+      expect(def.modelProviderId).toBe('A');
+      expect(def.modelName).toBe('X');
+      expect(def.thinkingJson).toEqual({ mode: 'off', effort: null });
+      // deniedTools 原样保留（YAML 无此字段，同步取 DB 行现值）
+      expect(def.deniedTools).toEqual(['plugin:foo/*']);
+    });
   });
 });

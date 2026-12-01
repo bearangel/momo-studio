@@ -116,13 +116,13 @@ describe('migration 090 Momo 验收工具删除回填（65 → 63）', () => {
     expect(new Set(versions).size).toBe(versions.length);
   });
 
-  it('用例 F：YAML 的 defaultTools 与冻结名单一致；版本 2.4.0（启动时按版本再同步内置预置）', () => {
+  it('用例 F：YAML 的 defaultTools 与冻结名单一致；版本 2.5.0（启动时按版本再同步内置预置）', () => {
     const file = path.resolve(__dirname, '../../resources/agents/general-assistant.yaml');
     const yaml = load(fs.readFileSync(file, 'utf8')) as {
       metadata: { version: string };
       spec: { defaultTools: Array<{ kind: string; ref: string }> };
     };
-    expect(yaml.metadata.version).toBe('2.4.0');
+    expect(yaml.metadata.version).toBe('2.5.0');
     expect(yaml.spec.defaultTools.map((t) => t.ref)).toEqual([...MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS]);
   });
 });
