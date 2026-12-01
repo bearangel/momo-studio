@@ -92,10 +92,16 @@ export async function ensureRouterService(
   );
   // 停止 agent runtime → 该子 agent 名下在途链以真实原因落终态 + 投递回执
   //（2026-11-04 事故 A 面——防 sweepDead 把停止误判成心跳超时死亡；
-  // AL-R21：触发源沿线透传，系统触发的重启如实归因）
-  setAgentStopHandler((instanceId, trigger) =>
-    currentRouterService?.settleChainsOnAgentStop(instanceId, trigger),
-  );
+  // AL-R21：触发源沿线透传，系统触发的重启如实归因；
+  // D9：作用域过滤参数（null=基础 / teamId=该团队）原样透传；undefined（成员级）
+  // 不转发第三参——成员级调用形状与改动前逐字节一致）
+  setAgentStopHandler((instanceId, trigger, teamFilter) => {
+    if (teamFilter === undefined) {
+      currentRouterService?.settleChainsOnAgentStop(instanceId, trigger);
+    } else {
+      currentRouterService?.settleChainsOnAgentStop(instanceId, trigger, teamFilter);
+    }
+  });
   // 任务级用户取消/暂停 → 该任务名下在途链以真实原因落终态 + 投递回执
   //（W4 残留缺口——同构防 sweepDead 把任务级中断误判成心跳超时死亡）
   setTaskUserActionHandler((taskId, action) =>

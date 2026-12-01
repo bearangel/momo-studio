@@ -1,0 +1,321 @@
+// electron/tests/agent/team-capability-respawn.test.ts
+//
+// 团队能力生效路径回归锁（2026-12-01 团队作用域设计 §6.3 / §4.6；T7）：
+//   1. requestRespawnForTeamScopes 只登记该团队的活作用域——别队作用域与基础
+//      作用域不登记，排干后对象不变（D8：只认注册表活作用域）
+//   2. team:delete 先停该队活作用域再删行（D3）——作用域消失、sessions.team_id
+//      置 NULL（FK SET NULL）、team_capabilities 行清空（FK CASCADE）、基础作用域不受影响
+//   3. team:addCapability / removeCapability 写成功后登记换芯（§6.3）；能力不合法
+//      （未安装技能）被拒时不登记
+//
+// IPC 测试方式（ipc-stop-start 同款约定）：mock electron.ipcMain.handle 捕获真实
+// 注册的 handler，测试直接调用捕获的回调——测的是生产 handler 而非逻辑副本。
+// 替身边界只有 spawn 层（spawnForAgent → 假 child）与 RouterService lazy 启动
+//（ensureRouterService → no-op）——注册表 / drain / 校验逻辑全真；已安装技能
+// 清单（listInstalled）替身到最小集合，让能力合法性校验可判真假两路。
+import { describe, it, expect, vi, beforeAll, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const { ipcHandlers, mockSend } = vi.hoisted(() => ({
+  ipcHandlers: new Map<string, (...args: unknown[]) => unknown>(),
+  mockSend: vi.fn<(channel: string, payload?: unknown) => void>(),
+}));
+
+// mock electron：捕获 ipcMain.handle 注册的 handler 供测试直接调用
+vi.mock('electron', () => ({
+  ipcMain: {
+    handle: (channel: string, fn: (...args: unknown[]) => unknown) => {
+      ipcHandlers.set(channel, fn);
+    },
+  },
+  BrowserWindow: {
+    getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: mockSend } }],
+  },
+}));
+
+// mock logger（避免 side effects）
+vi.mock('../../src/main/logger', () => ({
+  logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
+}));
+
+// mock runtime-status（isAgentRunning 走 vi.fn，避免真实 DB 读）
+vi.mock('../../src/main/agent/runtime-status', () => ({
+  isAgentRunning: vi.fn(() => false),
+}));
+
+// 已安装技能替身：只装了 skill-a（未安装名走拒绝分支）
+vi.mock('../../src/main/skill/zip-uploader', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return {
+    ...actual,
+    listInstalled: vi.fn(() => [
+      { slug: 'skill-a', name: 'A', description: '', source: 'custom', installedAt: null },
+    ]),
+  };
+});
+
+// spawn 边界替身（case 1 的排干会经真实 ensureMemberRuntime 重建作用域——防真 spawn）
+vi.mock('../../src/main/agent/runtime-spawner', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  const makeFakeChild = (): {
+    pid: number;
+    connected: boolean;
+    sent: unknown[];
+    killCalls: number;
+    on: (event: string, cb: (arg?: unknown) => void) => unknown;
+    off: (event: string, cb: (arg?: unknown) => void) => unknown;
+    once: (event: string, cb: (arg?: unknown) => void) => unknown;
+    send: (msg: unknown) => boolean;
+    kill: () => boolean;
+    emit: (event: string, arg?: unknown) => void;
+    listeners: (event: string) => Array<(arg?: unknown) => void>;
+  } => {
+    const listeners = new Map<string, Array<(arg?: unknown) => void>>();
+    const child = {
+      pid: 4321,
+      connected: true,
+      sent: [] as unknown[],
+      killCalls: 0,
+      on(event: string, cb: (arg?: unknown) => void) {
+        const arr = listeners.get(event) ?? [];
+        arr.push(cb);
+        listeners.set(event, arr);
+        return child;
+      },
+      off(event: string, cb: (arg?: unknown) => void) {
+        listeners.set(
+          event,
+          (listeners.get(event) ?? []).filter((f) => f !== cb),
+        );
+        return child;
+      },
+      once(event: string, cb: (arg?: unknown) => void) {
+        return child.on(event, cb);
+      },
+      send(msg: unknown) {
+        child.sent.push(msg);
+        return true;
+      },
+      kill() {
+        child.killCalls += 1;
+        return true;
+      },
+      emit(event: string, arg?: unknown) {
+        for (const cb of [...(listeners.get(event) ?? [])]) cb(arg);
+      },
+      listeners(event: string) {
+        return [...(listeners.get(event) ?? [])];
+      },
+    };
+    return child;
+  };
+  return {
+    ...actual,
+    spawnForAgent: vi.fn(async (opts: { assignmentId: string }) => ({
+      child: makeFakeChild(),
+      assignmentId: opts.assignmentId,
+      spawnedAt: Date.now(),
+    })),
+  };
+});
+
+// RouterService lazy 启动替身（避免重建路径挂真 RouterService 计时器）
+vi.mock('../../src/main/agent/router-bootstrap', async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return { ...actual, ensureRouterService: vi.fn(async () => undefined) };
+});
+
+import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { setKeychainImpl, type KeychainImpl } from '../../src/main/storage/keychain';
+import { insertSession } from '../../src/main/storage/sessions/repo';
+import { createTeam } from '../../src/main/agent/team';
+import { addTeamCapability } from '../../src/main/agent/team-capabilities';
+import {
+  createTaskDrivenRuntime,
+  requestRespawnForTeamScopes,
+  __pendingScopeRespawnForTest,
+  __drainRespawnQueueForTest,
+  __clearRuntimeRegistryForTest,
+  agentRunners,
+  agentWarmPools,
+} from '../../src/main/agent/runtime-registry';
+import { baseScope, runtimeKey } from '../../src/main/agent/runtime-scope';
+import type { AgentRuntimeOpts } from '../../src/main/agent/runtime-config';
+
+// 注册一次即可；测试用例从 ipcHandlers Map 取回调
+let registerAgentHandlers: () => void;
+
+const tmpRoot = path.join(os.tmpdir(), `ap-team-cap-respawn-${Date.now()}-${process.pid}`);
+const memStore = new Map<string, string>();
+const memKeychain: KeychainImpl = {
+  async setSecret(k, v) {
+    memStore.set(k, v);
+  },
+  async getSecret(k) {
+    return memStore.get(k) ?? null;
+  },
+  async deleteSecret(k) {
+    memStore.delete(k);
+  },
+};
+
+const WS = 'ws-tc';
+const PROVIDER = 'prov-tc';
+const INST = 'inst-tc';
+const INST_PEER = 'inst-peer-tc';
+let TEAM_A = '';
+let TEAM_B = '';
+
+function seedDb(): void {
+  const db = getDb();
+  db.prepare(
+    `INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES (?, 'WS', '/tmp/ws-tc', '@o')`,
+  ).run(WS);
+  db.prepare(
+    `INSERT INTO model_providers (id, name, base_url, api_key_ref, default_model, is_default)
+     VALUES (?, 'P', 'https://api.test', 'provider.prov-tc.api_key', 'm', 0)`,
+  ).run(PROVIDER);
+  for (const inst of [INST, INST_PEER]) {
+    db.prepare(
+      `INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name, model_provider_id)
+       VALUES (?, ?, ?, '1', 'p', 'm', ?)`,
+    ).run(inst, inst, inst, PROVIDER);
+    db.prepare(
+      `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
+       VALUES (?, ?, ?, ?)`,
+    ).run(inst, WS, inst, `agent-${inst}`);
+  }
+  TEAM_A = createTeam(WS, '甲队', '⛰️', [INST, INST_PEER], INST).id;
+  TEAM_B = createTeam(WS, '乙队', '🌊', [INST, INST_PEER], INST).id;
+  // case 1 的排干走真实 ensureMemberRuntime → resolveApiKey：供应商 key 供值
+  void memStore.set(`provider.${PROVIDER}.api_key`, 'k');
+}
+
+function optsFor(): AgentRuntimeOpts {
+  return {
+    instanceId: INST,
+    workspaceId: WS,
+    workspaceDir: '/tmp/ws-tc',
+    agentAssignmentId: INST,
+    agentUserId: 'agent-inst-tc',
+    systemPrompt: '',
+    modelName: 'm',
+    llmApiKey: 'k',
+  };
+}
+
+/** 为 INST 建三个作用域：基础 + 甲队 + 乙队 */
+function seedThreeScopes(): { baseKey: string; teamAKey: string; teamBKey: string } {
+  createTaskDrivenRuntime(optsFor(), baseScope(INST));
+  createTaskDrivenRuntime(optsFor(), { instanceId: INST, teamId: TEAM_A });
+  createTaskDrivenRuntime(optsFor(), { instanceId: INST, teamId: TEAM_B });
+  return {
+    baseKey: baseScope(INST).instanceId,
+    teamAKey: runtimeKey({ instanceId: INST, teamId: TEAM_A }),
+    teamBKey: runtimeKey({ instanceId: INST, teamId: TEAM_B }),
+  };
+}
+
+function teamCapabilityCount(teamId: string): number {
+  const row = getDb()
+    .prepare('SELECT COUNT(*) AS n FROM team_capabilities WHERE team_id = ?')
+    .get(teamId) as { n: number };
+  return Number(row.n);
+}
+
+beforeAll(async () => {
+  // 动态 import：vi.mock 提升在静态 import 之前生效
+  const mod = await import('../../src/main/agent/ipc.handlers');
+  registerAgentHandlers = mod.registerAgentHandlers;
+});
+
+beforeEach(() => {
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  process.env.AP_USER_DATA_DIR = tmpRoot;
+  setKeychainImpl(memKeychain);
+  runMigrations();
+  seedDb();
+  ipcHandlers.clear();
+  __clearRuntimeRegistryForTest();
+  registerAgentHandlers();
+});
+
+afterEach(() => {
+  __clearRuntimeRegistryForTest();
+  closeDb();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  memStore.clear();
+  delete process.env.AP_USER_DATA_DIR;
+});
+
+describe('团队能力生效路径（T7）', () => {
+  it('requestRespawnForTeamScopes 只登记该团队的活作用域；排干后别队与基础作用域对象不变', async () => {
+    const { baseKey, teamAKey, teamBKey } = seedThreeScopes();
+    const baseRunnerBefore = agentRunners.get(baseKey);
+    const teamBRunnerBefore = agentRunners.get(teamBKey);
+    const teamARunnerBefore = agentRunners.get(teamAKey);
+
+    requestRespawnForTeamScopes(TEAM_A);
+    expect(__pendingScopeRespawnForTest()).toContain(teamAKey);
+    expect(__pendingScopeRespawnForTest()).not.toContain(teamBKey);
+    expect(__pendingScopeRespawnForTest()).not.toContain(baseKey);
+
+    await __drainRespawnQueueForTest(INST);
+
+    expect(agentRunners.get(teamAKey)).toBeDefined();
+    expect(agentRunners.get(teamAKey)).not.toBe(teamARunnerBefore); // 甲队作用域换芯重建
+    expect(agentRunners.get(teamBKey)).toBe(teamBRunnerBefore); // 乙队作用域不动
+    expect(agentRunners.get(baseKey)).toBe(baseRunnerBefore); // 基础作用域不动
+    expect(__pendingScopeRespawnForTest()).toEqual([]);
+  });
+
+  it('team:delete：先停该队活作用域再删行——作用域消失、sessions.team_id 置 NULL、能力行清空、基础作用域不受影响', async () => {
+    const { baseKey, teamAKey } = seedThreeScopes();
+    const sess = insertSession({ workspaceId: WS, title: '甲队会话', sessionType: 'collab', teamId: TEAM_A });
+    addTeamCapability(TEAM_A, 'skill', 'skill-a');
+    expect(teamCapabilityCount(TEAM_A)).toBe(1);
+
+    const handler = ipcHandlers.get('team:delete');
+    expect(handler).toBeDefined();
+    const res = await handler!(null, TEAM_A);
+    expect(res).toEqual({ ok: true });
+
+    // 该队活作用域消失（先停后删——D3）
+    expect(agentRunners.has(teamAKey)).toBe(false);
+    expect(agentWarmPools.has(teamAKey)).toBe(false);
+    // 基础作用域不受影响
+    expect(agentRunners.has(baseKey)).toBe(true);
+    expect(agentWarmPools.has(baseKey)).toBe(true);
+    // 会话保留、回落基础作用域（FK ON DELETE SET NULL）
+    const row = getDb().prepare('SELECT team_id FROM sessions WHERE id = ?').get(sess.id) as {
+      team_id: string | null;
+    };
+    expect(row.team_id).toBeNull();
+    // 能力清单随团队级联清空（FK ON DELETE CASCADE）
+    expect(teamCapabilityCount(TEAM_A)).toBe(0);
+    // 团队行已删
+    expect(getDb().prepare('SELECT 1 FROM teams WHERE id = ?').get(TEAM_A)).toBeUndefined();
+  });
+
+  it('team:addCapability / removeCapability 写成功登记换芯；能力不合法被拒时不登记', async () => {
+    const { teamAKey } = seedThreeScopes();
+    const addHandler = ipcHandlers.get('team:addCapability');
+    const removeHandler = ipcHandlers.get('team:removeCapability');
+    expect(addHandler).toBeDefined();
+    expect(removeHandler).toBeDefined();
+
+    // 不合法（未安装技能）→ 拒绝且零登记
+    await expect(addHandler!(null, TEAM_A, 'skill', 'skill-nope')).rejects.toThrow(/技能未安装/);
+    expect(__pendingScopeRespawnForTest()).toEqual([]);
+
+    // 写成功 → 该团队活作用域的运行键进换芯队列
+    await addHandler!(null, TEAM_A, 'skill', 'skill-a');
+    expect(__pendingScopeRespawnForTest()).toContain(teamAKey);
+
+    // 删能力同样登记换芯（§6.3 生效与失效同通道）
+    await removeHandler!(null, TEAM_A, 'skill', 'skill-a');
+    expect(__pendingScopeRespawnForTest()).toContain(teamAKey);
+  });
+});

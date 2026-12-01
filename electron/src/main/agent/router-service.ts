@@ -46,8 +46,9 @@ import { insertMessage, hasReceiptRow } from '../storage/messages/repo';
 import { buildReceiptMeta, buildHandoffMeta, receiptKey, type ReceiptStatus } from './receipt-meta';
 import { getTask } from '../storage/tasks/repo';
 import { getDb } from '../storage/db';
-// 运行时作用域（2026-12-01 团队作用域设计 §4.2）：runner 查找一律先按会话解析作用域
-import { runtimeKey, scopeForSession, type RuntimeScope } from './runtime-scope';
+// 运行时作用域（2026-12-01 团队作用域设计 §4.2）：runner 查找一律先按会话解析作用域；
+// teamIdForSession 供链止损按「链 → 会话 → team_id」过滤（§4.5 / D9）
+import { runtimeKey, scopeForSession, teamIdForSession, type RuntimeScope } from './runtime-scope';
 import { writeStreamStartFailure, pushSessionMessage, pushLaneStatus } from './stream-relay';
 import type { AdjudicationSignalPayload } from './tools/types';
 import type { AgentStopTrigger } from './runtime-registry';
@@ -154,19 +155,33 @@ export function notifyRunnerIdle(
 // notifyAgentStopped → bootstrap 绑定的 settleChainsOnAgentStop。经模块函数而非
 // 直连 router-bootstrap 实例，避免 runtime-registry → router-bootstrap 构造期环。
 
-/** 模块级停止处理器（ensureRouterService 注入 / destroyRouterService 置空） */
-let agentStopHandler: ((instanceId: string, trigger: AgentStopTrigger) => void) | null = null;
+/** 模块级停止处理器（ensureRouterService 注入 / destroyRouterService 置空）。
+ *  第三参 teamFilter（2026-12-01 团队作用域设计 §4.5）：undefined = 全部链（成员级
+ *  停止）；null = 基础作用域会话的链；'t1' = 该团队会话的链（作用域级停止） */
+let agentStopHandler:
+  | ((instanceId: string, trigger: AgentStopTrigger, teamFilter?: string | null) => void)
+  | null = null;
 
 export function setAgentStopHandler(
-  handler: ((instanceId: string, trigger: AgentStopTrigger) => void) | null,
+  handler: ((instanceId: string, trigger: AgentStopTrigger, teamFilter?: string | null) => void) | null,
 ): void {
   agentStopHandler = handler;
 }
 
-/** stopAgentRuntime 联动入口（handler 未绑定 / 抛错都只记日志——停止主链路不受影响）；触发源沿线透传（AL-R21） */
-export function notifyAgentStopped(instanceId: string, trigger: AgentStopTrigger): void {
+/** stopAgentRuntime 联动入口（handler 未绑定 / 抛错都只记日志——停止主链路不受影响）；
+ *  触发源沿线透传（AL-R21），作用域过滤参数随停止目标透传（D9）。teamFilter 为
+ *  undefined（成员级停止）时不传第三参——成员级调用形状与改动前逐字节一致 */
+export function notifyAgentStopped(
+  instanceId: string,
+  trigger: AgentStopTrigger,
+  teamFilter?: string | null,
+): void {
   try {
-    agentStopHandler?.(instanceId, trigger);
+    if (teamFilter === undefined) {
+      agentStopHandler?.(instanceId, trigger);
+    } else {
+      agentStopHandler?.(instanceId, trigger, teamFilter);
+    }
   } catch (err) {
     logger.warn('agent 停止通知处理失败', { instanceId, error: String(err) });
   }
@@ -3073,6 +3088,11 @@ export class RouterService {
    * AL-R21（2026-11-27）：触发源透传——用户动作沿用 W4 正文一字不改（既有
    * 逐字断言保持绿）；系统触发的重启（插件重载 / 配置变更 / 换芯等）如实写
    * 「已被系统重启（原因）」，不再错误归因为「用户已主动停止」。
+   * 作用域过滤（2026-12-01 团队作用域设计 §4.5 / D9）：teamFilter 三态——
+   * undefined = 不过滤（成员级停止，全部在途链落定）；null = 只落定链所在会话
+   * team_id IS NULL（基础作用域）的链；'t1' = 只落定该团队会话的链。链 → 会话 →
+   * sessions.team_id 经链句柄 sessionId 解析（dispatch-registry 保持零 DB 依赖，
+   * 解析在本层做）。解散 / 换芯一支队伍不得波及基础作用域与其他队伍在途的链。
    * - 回执计数读真：审计 tool_calls + 账本 journal_entries（W2 助手，故障降级 0）
    * - 账本投影不重复落：stopAgentRuntime 的 pauseRunningTasksForAgent 已把任务行
    *   转 paused（K7-1 保留恢复价值），此处不覆盖
@@ -3084,8 +3104,16 @@ export class RouterService {
    *   旧 notifyTaskReply 直推退役——又转发又注入会让同一条回执双份呈现，
    *   在册 wait_chains 等待由回执注入解除，Task 4）
    */
-  settleChainsOnAgentStop(instanceId: string, trigger: AgentStopTrigger): void {
+  settleChainsOnAgentStop(instanceId: string, trigger: AgentStopTrigger, teamFilter?: string | null): void {
     for (const taskId of dispatchRegistry.inFlightTaskIdsBySubAgent(instanceId)) {
+      // D9 作用域过滤：链所在会话的团队归属与 teamFilter 比对（undefined = 不过滤）。
+      // 链句柄不在册（防御，理论上 inFlight 清单与 get 同源）→ 按「不过滤」之外的最紧
+      // 口径处理：视作基础作用域链（teamId null）参与比对，避免误落定别队链
+      if (teamFilter !== undefined) {
+        const handle = dispatchRegistry.get(taskId);
+        const chainTeamId = handle ? teamIdForSession(handle.sessionId) : null;
+        if (chainTeamId !== teamFilter) continue;
+      }
       try {
         // 排队中的链（并发上限 spec §5.7 收口表）：尚在闸门队列里、从未开始执行
         // ——正文不带「已产出文件变更 N 处」（从未执行过），改写为「尚未开始执行」

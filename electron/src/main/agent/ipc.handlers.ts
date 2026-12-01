@@ -57,7 +57,12 @@ import { getGlobalSettings } from '../settings/crud';
 import { getProvider } from './provider-crud';
 import { deleteSecret } from '../storage/keychain';
 import { isAgentRunning } from './runtime-status';
-import { startAgentRuntime, stopAgentRuntime } from './runtime-registry';
+import {
+  startAgentRuntime,
+  stopAgentRuntime,
+  liveScopesOfTeam,
+  requestRespawnForTeamScopes,
+} from './runtime-registry';
 import { buildSpawnOpts, resolveApiKey } from './spawn-helpers';
 import { getBuiltinSuggestionsMap } from './builtin';
 import { enablePresetWithJoin, type EnablePresetWithJoinInput } from './preset';
@@ -92,8 +97,8 @@ export async function removeAgentMember(instanceId: string): Promise<RemoveMembe
   if (!result.ok) {
     return result;
   }
-  // 用户动作：成员移除（AL-R21 触发源）
-  await stopAgentRuntime(instanceId, { by: 'user', cause: '成员移除' });
+  // 用户动作：成员移除（AL-R21 触发源）——成员级停止（全部作用域）
+  await stopAgentRuntime({ kind: 'member', instanceId }, { by: 'user', cause: '成员移除' });
   await deleteSecret(`agent.${instanceId}.api_key_override`).catch(() => {});
   logger.info('Agent 成员已移除', { instanceId });
   return result;
@@ -320,8 +325,8 @@ export function registerAgentHandlers(): void {
   });
 
   ipcMain.handle('agent:stop', async (_evt, instanceId: string) => {
-    // 用户动作：停止按钮（AL-R21 触发源）
-    await stopAgentRuntime(instanceId, { by: 'user', cause: '用户停止' });
+    // 用户动作：停止按钮（AL-R21 触发源）——成员级停止（全部作用域）
+    await stopAgentRuntime({ kind: 'member', instanceId }, { by: 'user', cause: '用户停止' });
     return { ok: true };
   });
 
@@ -464,6 +469,22 @@ export function registerAgentHandlers(): void {
   );
 
   ipcMain.handle('team:delete', async (_evt, teamId: string) => {
+    // 团队解散（2026-12-01 设计 §6.3 / D3）：先停该队全部活作用域（逐个隔离——
+    // 单个停止失败只 warn 继续删行，解散不该被一个进程卡住；FK 会把
+    // sessions.team_id 置 NULL、team_capabilities 级联清空），再删团队行。
+    // 系统动作：团队解散（AL-R21 触发源；作用域级停止不动成员在线态）
+    for (const scope of liveScopesOfTeam(teamId)) {
+      try {
+        await stopAgentRuntime({ kind: 'scope', scope }, { by: 'system', cause: '团队解散' });
+      } catch (err) {
+        logger.warn('团队解散停止作用域失败（继续删行）', {
+          teamId,
+          instanceId: scope.instanceId,
+          scopeTeamId: scope.teamId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     deleteTeam(teamId);
     return { ok: true } as const;
   });
@@ -487,9 +508,9 @@ export function registerAgentHandlers(): void {
   });
 
   // ─── 团队附加能力（2026-12-01 团队作用域设计 §8）─────────────────────────
-  // 只做 DB 写入；生效靠运行时作用域（从该团队建立的会话在 spawn 时并集进来）。
-  // TODO(P2-Task11)：写成功后调用 requestRespawnForTeamScopes(teamId)，
-  // 让该团队的活作用域在回合归零边沿换芯。
+  // DB 写入 + 生效登记两步：写成功后让该团队的活作用域在回合归零边沿换芯
+  //（requestRespawnForTeamScopes——设计 §6.3；尚未建立的作用域首次 spawn
+  // 自然读到新能力，不登记）。
 
   ipcMain.handle('team:listCapabilities', async (_evt, teamId: string) => {
     return listTeamCapabilities(teamId);
@@ -499,6 +520,8 @@ export function registerAgentHandlers(): void {
     'team:addCapability',
     async (_evt, teamId: string, type: TeamCapabilityType, ref: string) => {
       addTeamCapability(teamId, type, ref);
+      // 写成功才登记（校验抛错零副作用、零登记）
+      requestRespawnForTeamScopes(teamId);
       return { ok: true } as const;
     },
   );
@@ -507,6 +530,7 @@ export function registerAgentHandlers(): void {
     'team:removeCapability',
     async (_evt, teamId: string, type: TeamCapabilityType, ref: string) => {
       removeTeamCapability(teamId, type, ref);
+      requestRespawnForTeamScopes(teamId);
       return { ok: true } as const;
     },
   );

@@ -173,7 +173,8 @@ async function restartDefaultAgentInstance(
   const apiKey = await resolveApiKey(instanceId, def.modelProviderId);
 
   // 系统动作：workspace 设置（default agent）变更后的重启刷新配置（AL-R21 触发源）
-  await stopAgentRuntime(instanceId, { by: 'system', cause: '配置变更' });
+  //——成员级全停（D12：非团队配置变更保持立即生效语义，团队作用域按需懒拉起）
+  await stopAgentRuntime({ kind: 'member', instanceId }, { by: 'system', cause: '配置变更' });
 
   await startAgentRuntime(
     await buildSpawnOpts({

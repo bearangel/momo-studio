@@ -425,8 +425,8 @@ async function cascadeRemoveDefinition(defId: string): Promise<{ stoppedInstance
   const stopped: string[] = [];
   for (const row of rows) {
     if (isAgentRunning(row.instance_id)) {
-      // 用户动作：删除 custom 定义 / 停用 builtin 的级联停止（AL-R21 触发源）
-      await stopAgentRuntime(row.instance_id, { by: 'user', cause: '定义删除' });
+      // 用户动作：删除 custom 定义 / 停用 builtin 的级联停止（AL-R21 触发源）——成员级全停
+      await stopAgentRuntime({ kind: 'member', instanceId: row.instance_id }, { by: 'user', cause: '定义删除' });
       stopped.push(row.instance_id);
     }
   }
@@ -621,8 +621,8 @@ export async function stopRunningInstancesByDefinition(
   for (const instanceId of listRunningInstanceIdsByDefinition(definitionId)) {
     if (opts?.excludeInstanceId !== undefined && instanceId === opts.excludeInstanceId) continue;
     if (isAgentRunning(instanceId)) {
-      // 系统动作：定义编辑后的配置更新停止（AL-R21 触发源——非用户点击停止）
-      await stopAgentRuntime(instanceId, { by: 'system', cause: '配置变更' });
+      // 系统动作：定义编辑后的配置更新停止（AL-R21 触发源——非用户点击停止）；成员级全停（D12）
+      await stopAgentRuntime({ kind: 'member', instanceId }, { by: 'system', cause: '配置变更' });
       stopped.push(instanceId);
     }
   }

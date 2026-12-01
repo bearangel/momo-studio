@@ -13,7 +13,8 @@
 //     （Task 13 起 v1 spawnAgent 双轨已删除，本模块是唯一的 runtime 执行入口）
 //   - createTaskDrivenRuntime(opts)：为单个 assignment 创建 WarmPool + AgentRunner + 注册
 //     （与 ensureTaskDrivenRuntime 共享内层 registerTaskDrivenRuntime——minor-13 收敛）
-//   - stopAgentRuntime(instanceId, trigger)：统一停止入口（销毁 runner/pool + DB last_running=0；trigger 透传触发源——AL-R21）
+//   - stopAgentRuntime(target, trigger)：统一停止入口（target = {kind:'member'} 成员全停 / {kind:'scope'} 单作用域；
+//     销毁 runner/pool，成员级另写 DB last_running=0；trigger 透传触发源——AL-R21）
 //   - destroyAllTaskDrivenRuntimes()：进程退出时清理（before-quit 调用）
 //
 // v2（Task 10）：dispatch_to/reply_to 值已是 assignmentId，RouterService 直接以 runners
@@ -321,8 +322,14 @@ export function liveScopesOfTeam(teamId: string): RuntimeScope[] {
 // ── respawn-on-idle（spec §8）：自改场景的回合后换芯 ──────────────────────
 // 能力管理 op 改动成员定义后登记；该成员回合归零（idle 边沿）时自动 stop+拉起。
 // 无超时：长任务合法延迟 respawn，标记不设 TTL。
+//
+// 两态队列（2026-12-01 团队作用域设计 §4.6）：成员级（自改类 op，OpContext 拿不到
+// 会话）与作用域级（团队能力增删，§6.3）各一个集合——前者换芯面是「该成员全部活
+// 作用域 + 基础」，后者只换芯单个团队作用域。键形状均按运行键 / instanceId 单点产出。
 
 const pendingRespawn = new Set<string>();
+/** 作用域级换芯待办（值 = 运行键；D8：只登记注册表活作用域） */
+const pendingScopeRespawn = new Set<string>();
 
 /** 标记成员回合归零后自动 stop+拉起（spec §8 自改场景）。幂等。 */
 export function requestRespawnAfterIdle(instanceId: string): void {
@@ -330,26 +337,95 @@ export function requestRespawnAfterIdle(instanceId: string): void {
   logger.info('登记回合后 respawn', { instanceId });
 }
 
-/** idle 边沿处理（runner onIdle 末尾调用；测试后门 __drainRespawnQueueForTest 同体） */
-export async function drainRespawnQueue(instanceId: string): Promise<void> {
-  if (!pendingRespawn.has(instanceId)) return;
-  pendingRespawn.delete(instanceId);
-  try {
-    // 系统动作：空闲换芯（回合归零后 stop + 按最新配置拉起，spec §8 自改场景——AL-R21 触发源）
-    await stopAgentRuntime(instanceId, { by: 'system', cause: '空闲换芯' });
-    // 动态 import 打破 start-chain ↔ runtime-registry 回环（resource-ops-bridge 同款纪律）
-    const { ensureMemberRuntime } = await import('./start-chain');
-    await ensureMemberRuntime(instanceId);
-    logger.info('respawn 完成（idle 边沿）', { instanceId });
-  } catch (err) {
-    logger.warn('respawn 失败（保留停止态，下次派发自然拉起）', { instanceId, error: String(err) });
+/**
+ * 团队能力增删后，让该团队的每个活作用域在回合归零边沿换芯（2026-12-01 设计
+ * §4.6 / §6.3）。只认注册表活作用域（D8——不按 team_members 推导）：尚未建立的
+ * 作用域首次 spawn 自然读到新能力，不必也不应登记。
+ */
+export function requestRespawnForTeamScopes(teamId: string): void {
+  const keys = new Set<string>([...agentRunners.keys(), ...agentWarmPools.keys()]);
+  let registered = 0;
+  for (const key of keys) {
+    const parsed = parseRuntimeKey(key);
+    if (parsed && parsed.teamId === teamId) {
+      pendingScopeRespawn.add(key);
+      registered += 1;
+    }
+  }
+  logger.info('登记团队作用域回合后换芯', { teamId, registered });
+}
+
+/** 清掉 pendingScopeRespawn 里属于该成员的全部条目（成员级停止 / 成员级换芯已覆盖作用域） */
+function dropPendingScopeRespawnOfMember(instanceId: string): void {
+  for (const key of [...pendingScopeRespawn]) {
+    if (parseRuntimeKey(key)?.instanceId === instanceId) pendingScopeRespawn.delete(key);
   }
 }
 
-/** 测试后门：不经真实 runner 直接驱动 idle 处理 */
+/** idle 边沿处理（runner onIdle 末尾调用；测试后门 __drainRespawnQueueForTest 同体）。
+ *  两态次序（设计 §4.6）：先看成员级条目（命中即成员级换芯，顺带清掉该成员全部
+ *  作用域级条目——成员级已覆盖）；否则取出属于该成员的作用域级条目逐个换芯，
+ *  任一失败只 warn、保留其余条目继续。 */
+export async function drainRespawnQueue(instanceId: string): Promise<void> {
+  // 1. 成员级（自改类 op 的既有语义）：全停 + 按最新配置拉起基础作用域
+  if (pendingRespawn.has(instanceId)) {
+    pendingRespawn.delete(instanceId);
+    dropPendingScopeRespawnOfMember(instanceId);
+    try {
+      // 系统动作：空闲换芯（回合归零后 stop + 按最新配置拉起，spec §8 自改场景——AL-R21 触发源）
+      await stopAgentRuntime({ kind: 'member', instanceId }, { by: 'system', cause: '空闲换芯' });
+      // 动态 import 打破 start-chain ↔ runtime-registry 回环（resource-ops-bridge 同款纪律）
+      const { ensureMemberRuntime } = await import('./start-chain');
+      await ensureMemberRuntime(instanceId);
+      logger.info('respawn 完成（idle 边沿，成员级）', { instanceId });
+    } catch (err) {
+      logger.warn('respawn 失败（保留停止态，下次派发自然拉起）', { instanceId, error: String(err) });
+    }
+    return;
+  }
+  // 2. 作用域级（团队能力增删）：逐个 stop 该作用域 + 按作用域拉起
+  const scopeKeys = [...pendingScopeRespawn].filter(
+    (key) => parseRuntimeKey(key)?.instanceId === instanceId,
+  );
+  for (const key of scopeKeys) {
+    const scope = parseRuntimeKey(key);
+    if (!scope) {
+      pendingScopeRespawn.delete(key);
+      continue;
+    }
+    pendingScopeRespawn.delete(key);
+    try {
+      // 系统动作：团队能力变更（AL-R21 触发源；作用域级停止不动成员在线态）
+      await stopAgentRuntime({ kind: 'scope', scope }, { by: 'system', cause: '团队能力变更' });
+      const { ensureMemberRuntime } = await import('./start-chain');
+      await ensureMemberRuntime(scope.instanceId, scope);
+      logger.info('respawn 完成（idle 边沿，团队作用域）', { instanceId, teamId: scope.teamId });
+    } catch (err) {
+      logger.warn('团队作用域 respawn 失败（其余条目继续）', {
+        instanceId,
+        key,
+        error: String(err),
+      });
+    }
+  }
+}
+
+/** 测试后门：不经真实 runner 直接驱动 idle 处理（不传参 = 成员级 + 作用域级两个集合都排干） */
 export async function __drainRespawnQueueForTest(instanceId?: string): Promise<void> {
   if (instanceId) return drainRespawnQueue(instanceId);
   for (const id of [...pendingRespawn]) await drainRespawnQueue(id);
+  // 作用域级条目按其所属成员逐个排干（运行键反解出 instanceId）
+  const memberIds = new Set<string>();
+  for (const key of [...pendingScopeRespawn]) {
+    const parsed = parseRuntimeKey(key);
+    if (parsed) memberIds.add(parsed.instanceId);
+  }
+  for (const id of memberIds) await drainRespawnQueue(id);
+}
+
+/** 测试后门：作用域级换芯队列的只读探针（返回运行键快照） */
+export function __pendingScopeRespawnForTest(): string[] {
+  return [...pendingScopeRespawn];
 }
 
 /**
@@ -366,10 +442,23 @@ export interface AgentStopTrigger {
 }
 
 /**
- * 统一的 agent 停止入口。
- * 销毁 task-driven runtime（runner + WarmPool）+ 写 DB last_running=0。
+ * 停止目标（2026-12-01 团队作用域设计 §4.5）：成员 = 全部作用域全停；scope = 单个
+ * 作用域（团队解散 / 团队能力换芯）。与 AL-R21 的 trigger 必填同款——判别联合
+ * 用类型逼出全部调用点逐个声明语义，防「停一个作用域误停全部 / 停成员留半个」。
+ */
+export type AgentStopTarget =
+  | { kind: 'member'; instanceId: string }
+  | { kind: 'scope'; scope: RuntimeScope };
+
+/**
+ * 统一的 agent 停止入口（目标判别联合）。
  *
- * K7-1：销毁前先把该 agent 名下 in_progress 的任务转 paused——destroy()
+ * kind 'member'：销毁该成员**全部** task-driven runtime（基础 + 各团队作用域）+
+ * 写 DB last_running=0（成员在线态是成员级启停的结果，设计 §4.3）。
+ * kind 'scope'：只销毁该运行键的 runner + pool，不动 last_running、不写 DB——
+ * 停一个团队作用域（团队解散 / 团队能力换芯）不波及其他作用域（设计 §4.5）。
+ *
+ * K7-1：销毁前先把作用域面内 in_progress 的任务转 paused——destroy()
  * 清空活跃表 + runner 出 Map 后，exit 事件的 failTaskOnCrash 双重不可达，
  * 不主动转状态任务将永远卡 in_progress。转 paused（非 failed/cancelled）
  * 保留任务价值，用户可经「恢复」重启执行链。
@@ -377,38 +466,101 @@ export interface AgentStopTrigger {
  * AL-R21：trigger 必填——类型检查逼出全部调用点逐个声明触发源，禁止
  * 「默认当作用户动作」的错误归因回潮。
  *
- * @param instanceId agent_assignment 主键
+ * @param target 停止目标（成员 / 单作用域）
  * @param trigger 停止触发源（user / system + 中文原因）
  */
-export async function stopAgentRuntime(instanceId: string, trigger: AgentStopTrigger): Promise<void> {
+export async function stopAgentRuntime(target: AgentStopTarget, trigger: AgentStopTrigger): Promise<void> {
+  if (target.kind === 'scope') {
+    const { scope } = target;
+    const key = runtimeKey(scope);
+    // 作用域级停止撤销该作用域待定的自动换芯（防 stop→idle→重复 respawn）
+    pendingScopeRespawn.delete(key);
+    // 只暂停本作用域名下在跑的任务（执行会话 team_id 过滤——设计 §4.5 崩溃归因）
+    pauseRunningTasksForAgent(scope.instanceId, trigger, scope.teamId);
+    destroyScopeRuntime(scope);
+    // 停止联动（2026-11-04 事故 A 面）按作用域收口（D9）：只落定该团队会话的在途链；
+    // 触发源沿线透传（AL-R21）。不动 last_running——成员在线态是成员级启停的结果
+    notifyAgentStopped(scope.instanceId, trigger, scope.teamId);
+    logger.info('stopAgentRuntime 完成（作用域级：销毁单作用域 runtime，成员在线态不动）', {
+      instanceId: scope.instanceId,
+      teamId: scope.teamId,
+      by: trigger.by,
+      cause: trigger.cause,
+    });
+    return;
+  }
+  const { instanceId } = target;
   // 首行清 respawn 标记（spec §8）：防 stop→idle→重复 respawn——用户手动停止
-  // 即撤销待定的自动换芯，成员保持停止态
+  // 即撤销待定的自动换芯，成员保持停止态；成员全停同时覆盖作用域级待办
   pendingRespawn.delete(instanceId);
-  pauseRunningTasksForAgent(instanceId, trigger);
+  dropPendingScopeRespawnOfMember(instanceId);
+  pauseRunningTasksForAgent(instanceId, trigger, undefined);
   destroyTaskDrivenRuntime(instanceId);
   getDb()
     .prepare('UPDATE workspace_agent_members SET last_running = 0 WHERE instance_id = ?')
     .run(instanceId);
   // 停止联动（2026-11-04 事故 A 面）：该 agent 名下在途 dispatch 链立即落终态并
-  // 投递真实产出回执——不留给 sweepDead 误判成心跳超时；触发源沿线透传（AL-R21），
-  // 系统触发的止损回执如实写明原因
+  // 投递真实产出回执——不留给 sweepDead 误判成心跳超时；成员级不按团队过滤
+  //（全部作用域的链一起落定）；触发源沿线透传（AL-R21），系统触发的止损回执如实写明原因
   notifyAgentStopped(instanceId, trigger);
-  logger.info('stopAgentRuntime 完成（销毁 runtime + DB 同步）', { instanceId, by: trigger.by, cause: trigger.cause });
+  logger.info('stopAgentRuntime 完成（成员级：销毁全部作用域 runtime + DB 同步）', {
+    instanceId,
+    by: trigger.by,
+    cause: trigger.cause,
+  });
+}
+
+/**
+ * 销毁单个作用域的 task-driven runtime（runner + WarmPool），从全局 Map 移除
+ * （2026-12-01 团队作用域设计 §4.5）。不存在该运行键时 no-op。与
+ * destroyTaskDrivenRuntime（成员级全作用域）互补——本函数只碰 runtimeKey(scope) 一把键。
+ */
+export function destroyScopeRuntime(scope: RuntimeScope): void {
+  const key = runtimeKey(scope);
+  const runner = agentRunners.get(key);
+  if (runner) {
+    runner.destroy();
+    agentRunners.delete(key);
+  }
+  const pool = agentWarmPools.get(key);
+  if (pool) {
+    pool.destroyAll();
+    agentWarmPools.delete(key);
+  }
 }
 
 /** K7-1：该 agent 的 in_progress 任务逐个转 paused（pauseForTask 服务单点，
  *  §9.3 行6——run 状态不动；非法转换吞错记日志——行可能被并发改态）。
  *  AL-R25/I-2：暂停原因按触发源如实写明——该字段在任务详情面板对任意状态
- *  渲染、read_task 原样返回，与对话里的止损回执必须同源一致 */
-function pauseRunningTasksForAgent(instanceId: string, trigger: AgentStopTrigger): void {
+ *  渲染、read_task 原样返回，与对话里的止损回执必须同源一致。
+ *  作用域过滤（2026-12-01 团队作用域设计 §4.5 崩溃归因）：teamFilter 三态——
+ *  undefined = 成员级停止，全部 in_progress 任务；null = 基础作用域，只暂停
+ *  执行会话为空、或执行会话 team_id IS NULL 的任务；'t1' = 团队作用域，只暂停
+ *  执行会话挂该团队的任务。LEFT JOIN sessions 按执行会话团队归属判定。 */
+function pauseRunningTasksForAgent(
+  instanceId: string,
+  trigger: AgentStopTrigger,
+  teamFilter: string | null | undefined,
+): void {
   // user 文案逐字保留（stop-task-pause 回归锁）；system 写明重启原因
   const pauseReason =
     trigger.by === 'system'
       ? `agent 运行时已被系统重启（${trigger.cause}）`
       : 'agent 运行已被用户停止';
+  // 团队过滤条件三选一（undefined 不拼条件 = 成员级全停，既有行为逐字不变）
+  const scopeCondition =
+    teamFilter === undefined
+      ? ''
+      : teamFilter === null
+        ? ' AND (t.execution_session_id IS NULL OR s.team_id IS NULL)'
+        : ' AND s.team_id = ?';
+  const params = teamFilter !== undefined && teamFilter !== null ? [instanceId, teamFilter] : [instanceId];
   const rows = getDb()
-    .prepare(`SELECT id FROM tasks WHERE assignee_agent_id = ? AND status = 'in_progress'`)
-    .all(instanceId) as Array<{ id: string }>;
+    .prepare(
+      `SELECT t.id FROM tasks t LEFT JOIN sessions s ON s.id = t.execution_session_id
+       WHERE t.assignee_agent_id = ? AND t.status = 'in_progress'${scopeCondition}`,
+    )
+    .all(...params) as Array<{ id: string }>;
   for (const r of rows) {
     try {
       pauseForTask(r.id, pauseReason);
@@ -484,11 +636,14 @@ export function isSessionRunning(sessionId: string): boolean {
 
 // ─── 测试辅助 ─────────────────────────────────────────────────────────────
 
-/** 测试用：清空全部全局 Map（避免跨用例污染） */
+/** 测试用：清空全部全局 Map（避免跨用例污染）。两态换芯队列一并清空——
+ *  登记 / 排干不配对的用例不得把待办带进下一用例。 */
 export function __clearRuntimeRegistryForTest(): void {
   agentRunners.clear();
   agentWarmPools.clear();
   providerBuckets.clear();
+  pendingRespawn.clear();
+  pendingScopeRespawn.clear();
   // v2.6.0 关机保态：清 Map 时同时复位 shutdown 标志——否则 destroyAll 之后
   // 标志位跨用例残留会污染 C2 崩溃收尾语义回归锁（shutdown-preserve.test.ts）
   __resetShuttingDownForTest();

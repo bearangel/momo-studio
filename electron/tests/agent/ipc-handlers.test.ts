@@ -85,6 +85,8 @@ const {
     runtimeRegistryMocks: {
       startAgentRuntime: vi.fn(async () => undefined),
       stopAgentRuntime: vi.fn(async () => undefined),
+      liveScopesOfTeam: vi.fn(() => []),
+      requestRespawnForTeamScopes: vi.fn(),
     },
     runtimeStatusMocks: {
       isAgentRunning: vi.fn(() => false),
@@ -271,7 +273,10 @@ describe('agent:removeMember handler', () => {
     crudMocks.removeMember.mockReturnValueOnce({ ok: true });
     const res = await ipcHandlers.get('agent:removeMember')!({} as never, 'inst-9');
     expect(res).toEqual({ ok: true });
-    expect(runtimeRegistryMocks.stopAgentRuntime).toHaveBeenCalledWith('inst-9', { by: 'user', cause: '成员移除' });
+    expect(runtimeRegistryMocks.stopAgentRuntime).toHaveBeenCalledWith(
+      { kind: 'member', instanceId: 'inst-9' },
+      { by: 'user', cause: '成员移除' },
+    );
     expect(keychainMocks.deleteSecret).toHaveBeenCalledWith('agent.inst-9.api_key_override');
   });
 
@@ -293,10 +298,13 @@ describe('agent:stop handler', () => {
     // → 本条红。
     const res = await ipcHandlers.get('agent:stop')!({} as never, 'inst-stop-1');
     expect(res).toEqual({ ok: true });
-    expect(runtimeRegistryMocks.stopAgentRuntime).toHaveBeenCalledWith('inst-stop-1', {
-      by: 'user',
-      cause: '用户停止',
-    });
+    expect(runtimeRegistryMocks.stopAgentRuntime).toHaveBeenCalledWith(
+      { kind: 'member', instanceId: 'inst-stop-1' },
+      {
+        by: 'user',
+        cause: '用户停止',
+      },
+    );
   });
 });
 

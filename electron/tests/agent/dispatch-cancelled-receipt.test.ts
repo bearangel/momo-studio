@@ -392,7 +392,7 @@ describe('stopAgentRuntime 真实入口联动', () => {
     await dispatchOne();
     setAgentStopHandler((instanceId, trigger) => svc.settleChainsOnAgentStop(instanceId, trigger));
 
-    await stopAgentRuntime('inst-sub', { by: 'user', cause: '用户停止' });
+    await stopAgentRuntime({ kind: 'member', instanceId: 'inst-sub' }, { by: 'user', cause: '用户停止' });
 
     const row = latestReceiptRow(sess1, 't-1');
     expect(JSON.parse(row.contextJson!).status).toBe('cancelled');
@@ -439,7 +439,7 @@ describe('系统触发的止损回执（AL-R21 触发源透传）', () => {
     await dispatchOne();
     setAgentStopHandler((instanceId, trigger) => svc.settleChainsOnAgentStop(instanceId, trigger));
 
-    await stopAgentRuntime('inst-sub', { by: 'system', cause: '成员能力变更' });
+    await stopAgentRuntime({ kind: 'member', instanceId: 'inst-sub' }, { by: 'system', cause: '成员能力变更' });
 
     const row = latestReceiptRow(sess1, 't-1');
     // 钩子确实把 trigger 透传到位（正文出现括注的 cause）

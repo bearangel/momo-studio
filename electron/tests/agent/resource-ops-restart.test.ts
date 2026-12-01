@@ -93,7 +93,7 @@ describe('respawn-on-idle（runtime-registry）', () => {
     const reg = await import('../../src/main/agent/runtime-registry');
 
     reg.requestRespawnAfterIdle(m1);
-    await reg.stopAgentRuntime(m1, { by: 'user', cause: '用户停止' }); // 手动停止：函数体首行清 pending 标记
+    await reg.stopAgentRuntime({ kind: 'member', instanceId: m1 }, { by: 'user', cause: '用户停止' }); // 手动停止：函数体首行清 pending 标记
     await reg.__drainRespawnQueueForTest();
 
     // 标记已被 stop 清掉：idle 电平不再触发拉起（成员保持停止态，下次派发自然拉起）

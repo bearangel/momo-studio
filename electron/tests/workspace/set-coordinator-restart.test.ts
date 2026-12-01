@@ -136,7 +136,10 @@ describe('setDefaultAgent 自动重启（v25）', () => {
     await handler({}, wsId, instanceId);
 
     expect(stopAgentMock).toHaveBeenCalledTimes(1);
-    expect(stopAgentMock).toHaveBeenCalledWith(instanceId, { by: 'system', cause: '配置变更' });
+    expect(stopAgentMock).toHaveBeenCalledWith(
+      { kind: 'member', instanceId },
+      { by: 'system', cause: '配置变更' },
+    );
     expect(spawnAgentMock).toHaveBeenCalledTimes(1);
     const opts = spawnAgentMock.mock.calls[0]![0] as Record<string, unknown>;
     expect(opts.instanceId).toBe(instanceId);

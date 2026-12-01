@@ -241,7 +241,7 @@ describe('runtime-registry', () => {
       const stale = spawnCalls[0]!;
 
       // stop → 重建（新 pool 替换旧 pool），旧 spawn 闭包的 onExit 此时触发
-      await stopAgentRuntime('inst-exit-2', { by: 'user', cause: '用户停止' });
+      await stopAgentRuntime({ kind: 'member', instanceId: 'inst-exit-2' }, { by: 'user', cause: '用户停止' });
       await startAgentRuntime(opts);
       const newPool = agentWarmPools.get('inst-exit-2')!;
       const sizeBefore = newPool.size('inst-exit-2');
@@ -358,7 +358,7 @@ describe('runtime-registry', () => {
       agentRunners.set(instId, fakeRunner);
       agentWarmPools.set(instId, fakePool);
 
-      await stopAgentRuntime(instId, { by: 'user', cause: '用户停止' });
+      await stopAgentRuntime({ kind: 'member', instanceId: instId }, { by: 'user', cause: '用户停止' });
 
       expect(fakeRunner.destroy).toHaveBeenCalledOnce();
       expect(fakePool.destroyAll).toHaveBeenCalledOnce();

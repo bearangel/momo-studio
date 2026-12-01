@@ -116,7 +116,10 @@ describe('removeAgentMember（v25 编排契约）', () => {
     expect(
       getDb().prepare('SELECT * FROM workspace_agent_members WHERE instance_id = ?').get('member-2'),
     ).toBeUndefined();
-    expect(mocks.stopAgentMock).toHaveBeenCalledWith('member-2', { by: 'user', cause: '成员移除' });
+    expect(mocks.stopAgentMock).toHaveBeenCalledWith(
+      { kind: 'member', instanceId: 'member-2' },
+      { by: 'user', cause: '成员移除' },
+    );
     expect(fakeKeychain.has('agent.member-2.api_key_override')).toBe(false);
   });
 

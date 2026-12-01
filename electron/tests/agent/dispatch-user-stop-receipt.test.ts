@@ -172,7 +172,7 @@ describe('用户停止回执（stop-truthful receipts）', () => {
     // 生产接线形态：bootstrap 把 RouterService 方法绑到模块级停止处理器
     setAgentStopHandler((instanceId, trigger) => svc.settleChainsOnAgentStop(instanceId, trigger));
 
-    await stopAgentRuntime('inst-sub', { by: 'user', cause: '用户停止' });
+    await stopAgentRuntime({ kind: 'member', instanceId: 'inst-sub' }, { by: 'user', cause: '用户停止' });
 
     // 落行发生：回执行入链历史（直连注册无周期锚点 → 周期未开只落行不投递，
     // 设计 §6.4 出队第 1 步）
@@ -233,7 +233,7 @@ describe('用户停止回执（stop-truthful receipts）', () => {
     const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
     setAgentStopHandler((instanceId, trigger) => svc.settleChainsOnAgentStop(instanceId, trigger));
 
-    await stopAgentRuntime('inst-sub', { by: 'user', cause: '用户停止' });
+    await stopAgentRuntime({ kind: 'member', instanceId: 'inst-sub' }, { by: 'user', cause: '用户停止' });
 
     // 落行（D14 必达：不随轮次分流）；直连注册无周期锚点——无投递，
     // 行是队长知晓止损的唯一载体
@@ -271,7 +271,7 @@ describe('用户停止回执（stop-truthful receipts）', () => {
       svc.start(); // 启动心跳死亡清扫计时器（60s 周期）
 
       // t=0 用户停止；随后心跳静默 5 分钟（远超 3×60s 死亡阈值）
-      await stopAgentRuntime('inst-sub', { by: 'user', cause: '用户停止' });
+      await stopAgentRuntime({ kind: 'member', instanceId: 'inst-sub' }, { by: 'user', cause: '用户停止' });
       await vi.advanceTimersByTimeAsync(5 * 60_000);
 
       // 仍然只有 1 条回执行，且全文无「心跳超时」

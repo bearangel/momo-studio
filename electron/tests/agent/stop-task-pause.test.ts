@@ -80,7 +80,7 @@ describe('K7-1: stopAgentRuntime → in_progress 任务转 paused', () => {
     seedAgentMember('inst-a');
     const taskId = seedInProgressTask('T-k7a', 'inst-a');
 
-    await stopAgentRuntime('inst-a', { by: 'user', cause: '用户停止' });
+    await stopAgentRuntime({ kind: 'member', instanceId: 'inst-a' }, { by: 'user', cause: '用户停止' });
 
     const row = getTask(taskId)!;
     expect(row.status).toBe('paused');
@@ -93,7 +93,7 @@ describe('K7-1: stopAgentRuntime → in_progress 任务转 paused', () => {
 
     // 同一停止路径（stopAgentRuntime），仅触发源不同——任务卡上的原因必须与
     // 对话里的止损回执同源如实（「已被系统重启（插件重载）」），不得错误归因
-    await stopAgentRuntime('inst-s', { by: 'system', cause: '插件重载' });
+    await stopAgentRuntime({ kind: 'member', instanceId: 'inst-s' }, { by: 'system', cause: '插件重载' });
 
     const row = getTask(taskId)!;
     expect(row.status).toBe('paused');
@@ -106,7 +106,7 @@ describe('K7-1: stopAgentRuntime → in_progress 任务转 paused', () => {
     seedAgentMember('inst-b');
     const otherTask = seedInProgressTask('T-k7b', 'inst-b');
 
-    await stopAgentRuntime('inst-a', { by: 'user', cause: '用户停止' });
+    await stopAgentRuntime({ kind: 'member', instanceId: 'inst-a' }, { by: 'user', cause: '用户停止' });
 
     expect(getTask(otherTask)!.status).toBe('in_progress');
   });
@@ -121,13 +121,15 @@ describe('K7-1: stopAgentRuntime → in_progress 任务转 paused', () => {
       status: 'assigned',
     });
 
-    await stopAgentRuntime('inst-a', { by: 'user', cause: '用户停止' });
+    await stopAgentRuntime({ kind: 'member', instanceId: 'inst-a' }, { by: 'user', cause: '用户停止' });
 
     expect(getTask(t.id)!.status).toBe('assigned');
   });
 
   it('无 runner / 无任务的 agent 停止是安全 no-op', async () => {
     seedAgentMember('inst-empty');
-    await expect(stopAgentRuntime('inst-empty', { by: 'user', cause: '用户停止' })).resolves.toBeUndefined();
+    await expect(
+      stopAgentRuntime({ kind: 'member', instanceId: 'inst-empty' }, { by: 'user', cause: '用户停止' }),
+    ).resolves.toBeUndefined();
   });
 });

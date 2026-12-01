@@ -708,8 +708,9 @@ async function opUpdateCapabilities(
     // 他人在跑：stop + 立即拉起（新配置下次回合生效）。动态 import 打破
     // runtime-registry → runtime-spawner → resource-ops-bridge → 本模块 回环
     const { stopAgentRuntime } = await import('./runtime-registry');
-    // 系统动作：成员能力/配置变更后的换芯重启（AL-R21 触发源）
-    await stopAgentRuntime(member.instanceId, { by: 'system', cause: '成员配置变更' });
+    // 系统动作：成员能力/配置变更后的换芯重启（AL-R21 触发源）；成员级全停（D12——
+    // 拉起只重启基础作用域，团队作用域经懒拉起读到新配置）
+    await stopAgentRuntime({ kind: 'member', instanceId: member.instanceId }, { by: 'system', cause: '成员配置变更' });
     const { ensureMemberRuntime } = await import('./start-chain');
     await ensureMemberRuntime(member.instanceId);
     restarted = true;
