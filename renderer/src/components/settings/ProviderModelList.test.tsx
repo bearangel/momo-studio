@@ -85,15 +85,19 @@ describe('ProviderModelList', () => {
 
   it('「↻ 获取模型列表」→ fetchModels 后逐个 addModel 并刷新', async () => {
     const onChanged = vi.fn();
-    fetchModels.mockResolvedValue(['new-a', 'new-b']);
+    fetchModels.mockResolvedValue([
+      { id: 'new-a', kind: 'chat', vision: false },
+      { id: 'new-b', kind: 'embedding', vision: null },
+    ]);
     render(<ProviderModelList providerId="p1" onChanged={onChanged} />);
     await screen.findByText('glm-5.3');
 
     fireEvent.click(screen.getByRole('button', { name: /获取模型列表/ }));
     await waitFor(() => {
       expect(fetchModels).toHaveBeenCalledWith('p1');
-      expect(addModel).toHaveBeenCalledWith('p1', 'new-a');
-      expect(addModel).toHaveBeenCalledWith('p1', 'new-b');
+      // hint 必须随 addModel 透传（远端能力标注落库的通道）
+      expect(addModel).toHaveBeenCalledWith('p1', 'new-a', { id: 'new-a', kind: 'chat', vision: false });
+      expect(addModel).toHaveBeenCalledWith('p1', 'new-b', { id: 'new-b', kind: 'embedding', vision: null });
     });
     // addModel 后重新拉取列表 + 通知父组件刷新计数
     await waitFor(() => expect(onChanged).toHaveBeenCalled());

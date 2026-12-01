@@ -161,9 +161,10 @@ export function ProviderModelPicker({
     setFetching(true);
     setError(null);
     try {
-      const ids = await ipc.provider.fetchModels(fetchProviderId);
-      for (const id of ids) {
-        await ipc.provider.addModel(fetchProviderId, id);
+      // 远端拉取带能力标注（kind / vision 尽力解析）→ 逐个 addModel 透传 hint 落值
+      const hints = await ipc.provider.fetchModels(fetchProviderId);
+      for (const h of hints) {
+        await ipc.provider.addModel(fetchProviderId, h.id, h);
       }
       const list = await ipc.provider.listModels(fetchProviderId);
       cacheRef.current.set(fetchProviderId, list);

@@ -13,18 +13,21 @@ const models: ProviderModel[] = [
     contextWindow: null, thinkingJson: null,
     reasoning: { kind: 'effort', values: ['low', 'high', 'max'], default: 'max' },
     effectiveWindow: 1000000, vision: true,
+    kind: 'chat', kindOverride: null, effectiveVision: true,
   },
   {
     providerId: 'p1', modelId: 'glm-4.6', enabled: true, addedAt: 2,
     contextWindow: null, thinkingJson: null,
     reasoning: { kind: 'toggle' },
     effectiveWindow: 200000, vision: false,
+    kind: 'chat', kindOverride: null, effectiveVision: false,
   },
   {
     providerId: 'p1', modelId: 'glm-4.5-air', enabled: true, addedAt: 3,
     contextWindow: null, thinkingJson: null,
     reasoning: { kind: 'none' },
     effectiveWindow: null, vision: false,
+    kind: 'chat', kindOverride: null, effectiveVision: false,
   },
 ];
 
@@ -93,6 +96,7 @@ describe('默认清除（fix 哨兵冲突）', () => {
       contextWindow: 1000000, thinkingJson: { mode: 'on', effort: 'low' },
       reasoning: { kind: 'effort', values: ['low', 'high', 'max'], default: 'max' },
       effectiveWindow: 1000000, vision: true,
+      kind: 'chat', kindOverride: null, effectiveVision: true,
     },
   ];
   let setModelThinking: ReturnType<typeof vi.fn<() => Promise<undefined>>>;

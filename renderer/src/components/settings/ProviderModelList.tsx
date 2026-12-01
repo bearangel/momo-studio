@@ -217,9 +217,10 @@ export function ProviderModelList({ providerId, onChanged }: Props) {
     setFetching(true);
     setError(null);
     try {
-      const ids = await ipc.provider.fetchModels(providerId);
-      for (const id of ids) {
-        await ipc.provider.addModel(providerId, id);
+      // 远端拉取带能力标注（kind / vision 尽力解析）→ 逐个 addModel 透传 hint 落值
+      const hints = await ipc.provider.fetchModels(providerId);
+      for (const h of hints) {
+        await ipc.provider.addModel(providerId, h.id, h);
       }
       await reload();
       onChanged?.();

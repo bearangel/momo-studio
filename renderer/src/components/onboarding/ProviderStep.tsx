@@ -190,11 +190,12 @@ export function ProviderStep({ ctx, onSkip }: Props) {
     const seq = ++fetchSeq.current;
     setExistingRefreshing(true);
     try {
-      const ids = await ipc.provider.fetchModels(existingId);
-      // 用户已换供应商：旧供应商的 ids 不再入库（addModel 幂等但无谓），整链终止
+      // 远端拉取带能力标注（kind / vision 尽力解析）→ 逐个 addModel 透传 hint 落值
+      const hints = await ipc.provider.fetchModels(existingId);
+      // 用户已换供应商：旧供应商的 hints 不再入库（addModel 幂等但无谓），整链终止
       if (seq !== fetchSeq.current) return;
-      for (const id of ids) {
-        await ipc.provider.addModel(existingId, id);
+      for (const h of hints) {
+        await ipc.provider.addModel(existingId, h.id, h);
       }
       await refreshExistingModels(p);
     } catch (e) {

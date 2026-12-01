@@ -1088,6 +1088,26 @@ export interface ProviderModel {
   effectiveWindow: number | null;
   /** 视觉输入能力位（用户覆盖列，migration 045 起；与 electron 端 ProviderModel 对齐） */
   vision: boolean;
+  /** 用途类别（resolve 生效值：列→预设→正则→'chat'；只读，kind 能力位 spec §5.5） */
+  kind: ModelKind;
+  /** 用户 / 远端落库的显式值；null=未决定（走 resolve；UI 覆盖控件「恢复自动」用） */
+  kindOverride: ModelKind | null;
+  /** 视觉输入 resolve 生效值（列→预设→false；只读——多模态卡过滤的正确口径） */
+  effectiveVision: boolean;
+}
+
+/**
+ * 远端拉取的模型能力标注（与 electron 端 provider-crud.ts 的 RemoteModelHint 结构对齐，
+ * kind 能力位 spec §6.1）。两端独立定义、仅结构对齐。kind / vision 都是「尽力而为」层：
+ * 远端给得出真值就带上，识别不了一律 null（不猜）——落库后仍由后端 resolve 链兜底。
+ */
+export interface RemoteModelHint {
+  /** 远端模型 id */
+  id: string;
+  /** 用途类别：architecture.output_modalities / 名字正则；解析不出 = null */
+  kind: ModelKind | null;
+  /** 视觉输入：仅 architecture.input_modalities 明确含 'image' 时为 true，其余 null */
+  vision: boolean | null;
 }
 
 /** 全局模型供应商（注册表项，不含 apiKey） */
@@ -2966,8 +2986,8 @@ export interface ApiSurface {
       providerId?: string;
     }): Promise<{ ok: boolean; error?: string; warning?: string }>;
     getApiKey(id: string): Promise<string | null>;
-    /** Task 6：GET {baseUrl}/models 拉取远端模型 id 列表（失败抛 IPC error） */
-    fetchModels(id: string): Promise<string[]>;
+    /** Task 6：GET {baseUrl}/models 拉取远端模型列表 + 能力标注（失败抛 IPC error） */
+    fetchModels(id: string): Promise<RemoteModelHint[]>;
     /** T1 probe：未落库先拉远端模型 id（引导表单帮填；零副作用，key 不落 keychain） */
     probeModels(input: {
       baseUrl: string;
@@ -2976,8 +2996,9 @@ export interface ApiSurface {
     }): Promise<{ models: string[]; truncated: boolean }>;
     /** Task 6：某供应商的模型列表（按加入时间升序） */
     listModels(id: string): Promise<ProviderModel[]>;
-    /** Task 6：手动添加模型（幂等，ghost provider 时抛 FOREIGN KEY 错误） */
-    addModel(id: string, modelId: string): Promise<void>;
+    /** Task 6：手动添加模型（幂等，ghost provider 时抛 FOREIGN KEY 错误）。
+     *  hint 为远端拉取的能力标注（kind 能力位 spec §6.2）：带则新行落值、既有行零写 */
+    addModel(id: string, modelId: string, hint?: RemoteModelHint): Promise<void>;
     /** Task 6：切换模型启用状态 */
     setModelEnabled(id: string, modelId: string, enabled: boolean): Promise<void>;
     /** 上下文窗口手动覆盖（token；null=清除回退内置目录；非正整数 reject） */
@@ -2992,6 +3013,8 @@ export interface ApiSurface {
     ) => Promise<void>;
     /** 视觉输入能力位（用户覆盖，双向压过预设表；2026-09-26 多模态 spec §3.3） */
     setModelVision: (providerId: string, modelId: string, vision: boolean) => Promise<void>;
+    /** 用途类别三态覆盖（kind 能力位 spec §5.3）：合法值=显式覆盖；null=清除回 resolve 链 */
+    setModelKind: (providerId: string, modelId: string, kind: ModelKind | null) => Promise<void>;
   };
   /**
    * v2.0 P1 Task 12：im 命名空间收缩——全部 im:* invoke 通道已随 Matrix 全家删除，

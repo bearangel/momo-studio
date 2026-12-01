@@ -27,6 +27,7 @@ function pm(providerId: string, modelId: string, enabled: boolean): ProviderMode
   return {
     providerId, modelId, enabled, addedAt: 0, contextWindow: null,
     thinkingJson: null, reasoning: { kind: 'none' }, effectiveWindow: null, vision: false,
+    kind: 'chat', kindOverride: null, effectiveVision: false,
   };
 }
 
@@ -155,7 +156,10 @@ describe('ProviderModelPicker — 空态拉取', () => {
       listCallCount += 1;
       return listCallCount <= 1 ? [] : [pm('p1', 'glm-5.3', true), pm('p1', 'glm-4.7', true)];
     });
-    fetchModels.mockResolvedValue(['glm-5.3', 'glm-4.7']);
+    fetchModels.mockResolvedValue([
+      { id: 'glm-5.3', kind: 'chat', vision: false },
+      { id: 'glm-4.7', kind: 'chat', vision: false },
+    ]);
     addModel.mockResolvedValue(undefined);
 
     renderPicker({ providerId: 'p1' });
@@ -165,8 +169,9 @@ describe('ProviderModelPicker — 空态拉取', () => {
     await waitFor(() => {
       expect(fetchModels).toHaveBeenCalledWith('p1');
     });
-    expect(addModel).toHaveBeenCalledWith('p1', 'glm-5.3');
-    expect(addModel).toHaveBeenCalledWith('p1', 'glm-4.7');
+    // hint 必须随 addModel 透传（远端能力标注落库的通道）
+    expect(addModel).toHaveBeenCalledWith('p1', 'glm-5.3', { id: 'glm-5.3', kind: 'chat', vision: false });
+    expect(addModel).toHaveBeenCalledWith('p1', 'glm-4.7', { id: 'glm-4.7', kind: 'chat', vision: false });
     const select = screen.getByLabelText('模型名') as HTMLSelectElement;
     await waitFor(() => {
       expect(Array.from(select.options).map((o) => o.value)).toEqual(['', 'glm-5.3', 'glm-4.7']);
@@ -203,7 +208,7 @@ describe('ProviderModelPicker — 空态拉取', () => {
     });
     fetchModels.mockImplementation(async () => {
       await fetchGate;
-      return ['p1-new'];
+      return [{ id: 'p1-new', kind: 'chat', vision: false }];
     });
     addModel.mockResolvedValue(undefined);
 
@@ -227,7 +232,11 @@ describe('ProviderModelPicker — 空态拉取', () => {
     // 放行 p1 的 fetch：结果必须被丢弃——p1-new 不得出现在 p2 的下拉
     releaseFetch();
     await waitFor(() => {
-      expect(addModel).toHaveBeenCalledWith('p1', 'p1-new');
+      expect(addModel).toHaveBeenCalledWith('p1', 'p1-new', {
+        id: 'p1-new',
+        kind: 'chat',
+        vision: false,
+      });
     });
     expect(screen.queryByRole('option', { name: 'p1-new' })).not.toBeInTheDocument();
   });

@@ -5,6 +5,7 @@
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { vi, describe, it, expect, beforeEach } from 'vitest';
 import type { WizardCtx } from '../../routes/OnboardingWizard';
+import type { ProviderModel } from '../../ipc/types';
 
 const mockCreate = vi.fn();
 const mockUpdateGlobal = vi.fn();
@@ -61,15 +62,21 @@ const PRESETS = [
   },
 ];
 
-const MODELS_P1 = [
+// 全量字段对齐真实契约（ProviderModel）：mock 保真，避免残缺夹具掩盖字段缺失
+const MODELS_P1: ProviderModel[] = [
   {
     providerId: 'p1',
     modelId: 'glm-5.3',
+    enabled: true,
+    addedAt: 1,
     contextWindow: null,
     thinkingJson: null,
     reasoning: { kind: 'none' as const },
     effectiveWindow: null,
     vision: false,
+    kind: 'chat',
+    kindOverride: null,
+    effectiveVision: false,
   },
 ];
 
@@ -379,10 +386,26 @@ describe('preset/existing 模型列表动态获取（spec 2026-11-13 T1）', () 
     const table = new Map(MODELS_P1.map((m) => [m.modelId, { ...m }]));
     mockList.mockResolvedValue([EXISTING]);
     mockListModels.mockImplementation(async () => [...table.values()]);
-    mockAddModel.mockImplementation(async (_id: string, modelId: string) => {
-      table.set(modelId, { ...MODELS_P1[0]!, modelId });
-    });
-    mockFetchModels.mockResolvedValue(['glm-5.3', 'glm-new']);
+    // addModel 第三参 hint（远端能力标注）：与主进程一致——新行按 hint 落 kind / vision
+    mockAddModel.mockImplementation(
+      async (
+        _id: string,
+        modelId: string,
+        hint?: { kind: 'chat' | 'embedding' | 'rerank' | null; vision: boolean | null },
+      ) => {
+        const base = MODELS_P1[0]!;
+        table.set(modelId, {
+          ...base,
+          modelId,
+          kindOverride: hint?.kind ?? null,
+          effectiveVision: hint?.vision ?? false,
+        });
+      },
+    );
+    mockFetchModels.mockResolvedValue([
+      { id: 'glm-5.3', kind: 'chat', vision: false },
+      { id: 'glm-new', kind: 'embedding', vision: null },
+    ]);
     render(<ProviderStep ctx={mkCtx()} />);
     fireEvent.click(await screen.findByText('使用已有供应商'));
     fireEvent.click(await screen.findByText('智谱 GLM'));
@@ -391,7 +414,12 @@ describe('preset/existing 模型列表动态获取（spec 2026-11-13 T1）', () 
     fireEvent.click(screen.getByRole('button', { name: /刷新模型/ }));
     expect(await screen.findByRole('option', { name: 'glm-new' })).toBeInTheDocument();
     expect(mockFetchModels).toHaveBeenCalledWith('p1');
-    expect(mockAddModel).toHaveBeenCalledWith('p1', 'glm-new');
+    // hint 必须随 addModel 透传（远端能力标注落库的通道）
+    expect(mockAddModel).toHaveBeenCalledWith('p1', 'glm-new', {
+      id: 'glm-new',
+      kind: 'embedding',
+      vision: null,
+    });
   });
 });
 

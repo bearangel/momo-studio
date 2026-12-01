@@ -252,13 +252,19 @@ const api: ApiSurface = {
     // T1 probe：未落库先拉模型列表（引导帮填，零副作用）
     probeModels: (input) => invoke('provider:probeModels', input),
     listModels: (id) => invoke('provider:listModels', id),
-    addModel: (id, modelId) => invoke('provider:addModel', id, modelId),
+    // 远端能力标注 hint 可选：缺省时保持既有两参调用形态（不靠 undefined 穿过 IPC 占位）
+    addModel: (id, modelId, hint) =>
+      hint === undefined
+        ? invoke('provider:addModel', id, modelId)
+        : invoke('provider:addModel', id, modelId, hint),
     setModelEnabled: (id, modelId, enabled) => invoke('provider:setModelEnabled', id, modelId, enabled),
     setModelWindow: (id, modelId, contextWindow) => invoke('provider:setModelWindow', id, modelId, contextWindow),
     removeModel: (id, modelId) => invoke('provider:removeModel', id, modelId),
     listPresets: () => invoke('provider:listPresets'),
     setModelThinking: (id, modelId, config) => invoke('provider:setModelThinking', id, modelId, config),
     setModelVision: (id, modelId, vision) => invoke('provider:setModelVision', id, modelId, vision),
+    // 用途类别三态覆盖（kind 能力位 spec §5.3）：null = 清除回 resolve 链
+    setModelKind: (id, modelId, kind) => invoke('provider:setModelKind', id, modelId, kind),
   },
   // v2.4：OS 沙箱通道（sandbox/ipc.handlers.ts）——状态/重探测/装 bwrap/关提示卡
   //（2026-10-03：grantToolchain 退役；grantWrite/revokeWrite + writeBlocked 推送上线）
