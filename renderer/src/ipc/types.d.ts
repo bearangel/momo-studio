@@ -805,6 +805,32 @@ export interface EnablePresetResult {
   member: WorkspaceAgentMember | null;
 }
 
+/**
+ * agent:enablePresetTeam 入参绑定（spec 2026-11-30-builtin-shanhai-team §7.2）。
+ * 与 electron 端 agent/preset-team.ts 的 PresetTeamBinding 同形（repo 跨进程惯例：不 import，仅结构对齐）。
+ */
+export interface PresetTeamBinding {
+  /** 山海小队成员 slug（electron 端 SHANHAI_MEMBER_SLUGS 之一；名单外整批拒绝） */
+  slug: string;
+  /** 仅 def 未启用时消费 */
+  modelProviderId: string;
+  modelName: string;
+}
+
+/**
+ * agent:enablePresetTeam 返回。
+ * 与 electron 端 agent/preset-team.ts 的 EnablePresetTeamResult 同形（repo 跨进程惯例：不 import，仅结构对齐）。
+ */
+export interface EnablePresetTeamResult {
+  team: Team;
+  /** false = 同名团队已存在（未重复创建） */
+  created: boolean;
+  /** 编排层 warning + IPC 层因 def 缺模型绑定而跳过 runtime 启动的成员提示 */
+  warnings: string[];
+  /** 本次新加入 ws 的成员 instanceId */
+  joinedInstanceIds: string[];
+}
+
 /** v2.x 工具目录条目（tools:getCatalog 返回项；electron 侧 catalog-entry.ts 的镜像契约） */
 export interface ToolCatalogEntry {
   name: string;
@@ -2866,6 +2892,8 @@ export interface ApiSurface {
     }): Promise<{ definition: AgentDefinition; stoppedInstanceIds: string[] }>;
     /** 预设 agent 按需启用（spec 2026-09-22）：def 入库 + 模型 + 可选加入/设默认 */
     enablePreset(input: EnablePresetInput): Promise<EnablePresetResult>;
+    /** 山海小队一键组建（spec 2026-11-30-builtin-shanhai-team §7.2）：编排层建团 + 新成员启动 runtime */
+    enablePresetTeam(workspaceId: string, bindings: PresetTeamBinding[]): Promise<EnablePresetTeamResult>;
     /** v25：原 updateAssignmentApiKey 平移更名（apiKey=null 清除 override） */
     setMemberApiKeyOverride(instanceId: string, apiKey: string | null): Promise<{ ok: boolean }>;
     /** v1.3 新增：删除自定义 def（builtin 不可删；级联清理成员） */

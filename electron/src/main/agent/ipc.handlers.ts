@@ -10,6 +10,7 @@
 //   - agent:getMemberDeltas / setMemberDeltas —— Layer 3 能力 delta
 //   - agent:getEffectiveCapabilities —— 成员生效能力批量查询（与 spawn 同源合并，spec 2026-10-22 §6.1）
 //   - agent:start / stop / isRunning / getBuiltinSuggestions
+//   - agent:enablePresetTeam —— 山海小队一键组建（编排层 preset-team.ts；spec 2026-11-30 §7.2）
 //   - team:list/create/rename/delete/setLeader/addMember/removeMember —— 团队（spec §4.2）
 //
 // v25（spec 2026-08-31）：去编排——角色指派/改角色通道随 role/parent 概念
@@ -55,6 +56,7 @@ import { startAgentRuntime, stopAgentRuntime } from './runtime-registry';
 import { buildSpawnOpts, resolveApiKey } from './spawn-helpers';
 import { getBuiltinSuggestionsMap } from './builtin';
 import { enablePresetWithJoin, type EnablePresetWithJoinInput } from './preset';
+import { enablePresetTeam, SHANHAI_MEMBER_SLUGS, type PresetTeamBinding } from './preset-team';
 import { broadcastSessionListChanged } from '../im/session-service';
 import {
   getAssignmentDeltas,
@@ -91,6 +93,23 @@ export async function removeAgentMember(instanceId: string): Promise<RemoveMembe
   await deleteSecret(`agent.${instanceId}.api_key_override`).catch(() => {});
   logger.info('Agent 成员已移除', { instanceId });
   return result;
+}
+
+/**
+ * agent:enablePresetTeam 入参名单守卫（spec 2026-11-30-builtin-shanhai-team §7.2）。
+ * 编排层只按 SHANHAI_MEMBER_SLUGS 消费绑定——名单外的项会被无声丢弃，调用方漂移
+ * （slug 拼错 / 阵容改版后沿用旧名）因此不可见；这里直接拒绝而非静默忽略。
+ * 必须先于任何写入调用（enablePresetTeam 一旦落库再报错，用户会拿到「报错但团队已建成」）。
+ */
+function assertPresetTeamBindings(bindings: PresetTeamBinding[]): void {
+  const allowed = new Set<string>(SHANHAI_MEMBER_SLUGS);
+  for (const binding of bindings) {
+    if (!allowed.has(binding.slug)) {
+      throw new Error(
+        `山海小队成员名单外 slug: ${binding.slug}（允许：${SHANHAI_MEMBER_SLUGS.join(', ')}）`,
+      );
+    }
+  }
 }
 
 /** 注册全部 agent: / team: 命名空间的 IPC handler。在 app ready 后由 registerIpcHandlers 统一调用。 */
@@ -184,6 +203,65 @@ export function registerAgentHandlers(): void {
     });
     return { def: outcome.def, member: outcome.member };
   });
+
+  // 山海小队一键组建（spec 2026-11-30-builtin-shanhai-team §7.2）：DB 编排在
+  // preset-team.ts（可测）；此处 = 名单守卫 + 参数透传 + 对本次新加入 ws 的成员逐个
+  // 启动 runtime（与 agent:addMember 同款调用：resolveApiKey → buildSpawnOpts →
+  // startAgentRuntime；子进程 spawn 属外部边界）。已在 ws 的成员不动其运行态。
+  ipcMain.handle(
+    'agent:enablePresetTeam',
+    async (_evt, workspaceId: string, bindings: PresetTeamBinding[]) => {
+      // 名单守卫先于任何写入（见 assertPresetTeamBindings）
+      assertPresetTeamBindings(bindings);
+
+      const result = await enablePresetTeam(workspaceId, bindings);
+      const runtimeWarnings: string[] = [];
+
+      if (result.joinedInstanceIds.length > 0) {
+        const workspace = getWorkspace(workspaceId);
+        if (!workspace) throw new Error(`未找到 workspace: ${workspaceId}`);
+        const memberById = new Map(listMembers(workspaceId).map((m) => [m.instanceId, m]));
+        for (const instanceId of result.joinedInstanceIds) {
+          const member = memberById.get(instanceId);
+          const def = member ? getAgentDefinition(member.agentDefinitionId) : null;
+          // 硬守卫（Task 3 边界笔记 ②）：走到这里的成员 def 必然已启用且带模型绑定
+          // （未启用者由 enablePresetWithJoin 写入入参绑定；已启用者绑定保持既有），
+          // provider 为空 / 行缺失属理论态——此时团队已落库，整 IPC 拒绝会让用户拿到
+          // 「报错但团队已建成」的矛盾结果；改为跳过该成员的 runtime 启动并以 warning 披露
+          if (!member || !def || !def.modelProviderId) {
+            let reason = '未配置 modelProviderId';
+            if (!member) reason = '成员行不存在';
+            else if (!def) reason = 'agent 定义不存在';
+            runtimeWarnings.push(`成员「${member?.agentName ?? instanceId}」未启动（${reason}），请到 Agent 库配置后手动启动`);
+            logger.warn('enablePresetTeam：跳过成员 runtime 启动', { workspaceId, instanceId, reason });
+            continue;
+          }
+          const apiKey = await resolveApiKey(instanceId, def.modelProviderId);
+          await startAgentRuntime(
+            await buildSpawnOpts({
+              instanceId,
+              agentUserId: member.agentUserId,
+              workspaceId,
+              workspaceDir: workspace.directoryPath,
+              def,
+              llmApiKey: apiKey,
+            }),
+          );
+        }
+      }
+
+      logger.info('山海小队 IPC：组建流程已处理', {
+        workspaceId,
+        teamId: result.team.id,
+        created: result.created,
+        joinedCount: result.joinedInstanceIds.length,
+        skippedCount: runtimeWarnings.length,
+      });
+      return runtimeWarnings.length > 0
+        ? { ...result, warnings: [...result.warnings, ...runtimeWarnings] }
+        : result;
+    },
+  );
 
   // 从 YAML 创建 agent 定义。v1.3：不再做 parentAgentId slug→UUID 解析
   //（角色/父子关系已移到 assignment 级，def 不再存这些字段）

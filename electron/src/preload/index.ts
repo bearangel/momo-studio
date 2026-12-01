@@ -189,6 +189,8 @@ const api: ApiSurface = {
     isRunning: (instanceId) => invoke('agent:isRunning', instanceId),
     updateDefinition: (input) => invoke('agent:updateDefinition', input),
     enablePreset: (input) => invoke('agent:enablePreset', input),
+    // 山海小队一键组建（spec 2026-11-30-builtin-shanhai-team §7.2）
+    enablePresetTeam: (workspaceId, bindings) => invoke('agent:enablePresetTeam', workspaceId, bindings),
     setMemberApiKeyOverride: (instanceId: string, apiKey: string | null) =>
       invoke('agent:setMemberApiKeyOverride', instanceId, apiKey),
     deleteDefinition: (defId: string) => invoke('agent:deleteDefinition', defId),
