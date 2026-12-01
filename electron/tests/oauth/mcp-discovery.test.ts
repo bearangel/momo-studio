@@ -343,6 +343,42 @@ describe('resolveMcpAuthorization / resourceMetadataCandidates / probeMcpChallen
     const info = await resolveMcpAuthorization({ url: `${base}/dape/mcp/mcp` }, { scope: '', authServerMetadataUrl: '' });
     expect(info.authServer.issuer).toBe(`${base}/dape/oauth`);
     expect(info.scopes).toBe('mcp:access');
-    expect(hits).toContain('/dape/mcp/.well-known/oauth-protected-resource');
+    // 标题前半句也锁住：完整路径插入式 / 根式候选确实被请求过（400/404 被容忍，逐个跳过），
+    // 随后基路径追加式命中即停（候选序照既有「无 401 头」用例的过滤断言写法）
+    expect(hits.filter((h) => h.includes('oauth-protected-resource'))).toEqual([
+      '/.well-known/oauth-protected-resource/dape/mcp/mcp',
+      '/.well-known/oauth-protected-resource',
+      '/.well-known/oauth-protected-resource/dape/mcp',
+      '/dape/mcp/.well-known/oauth-protected-resource',
+    ]);
+  });
+
+  it('直连地址带查询串令牌且读取失败：失败消息与轨迹不泄露令牌，地址本体仍在', async () => {
+    const err = await resolveMcpAuthorization(
+      { url: `${base}/dape/mcp/mcp` },
+      { scope: '', authServerMetadataUrl: `${base}/dape/oauth/.well-known/oauth-authorization-server?token=xyz` },
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(OAuthFailure);
+    const failure = err as OAuthFailure;
+    expect(failure.code).toBe('discovery_failed');
+    // 失败消息（首行 + 内嵌多行轨迹）与单行轨迹 detail 都不带令牌
+    expect(failure.message).not.toContain('token=xyz');
+    expect(failure.message).not.toContain('xyz');
+    expect(failure.detail).not.toContain('token=xyz');
+    expect(failure.detail).not.toContain('xyz');
+    // 剥的是查询串，不是把地址删掉：首行与轨迹行仍带去掉查询串的地址
+    expect(failure.message).toContain(`${base}/dape/oauth/.well-known/oauth-authorization-server`);
+    expect(failure.detail).toContain(`${base}/dape/oauth/.well-known/oauth-authorization-server`);
+  });
+
+  it('直连地址带查询串令牌且读取成功：轨迹不泄露令牌', async () => {
+    // 路由键带查询串：成功本身就证明实际请求仍打到带查询串的原地址（剥查询串只影响日志面）
+    routes['/dape/oauth/.well-known/oauth-authorization-server?token=xyz'] = { status: 200, body: { issuer: `${base}/dape/oauth`, authorization_endpoint: `${base}/a`, token_endpoint: `${base}/t` } };
+    const info = await resolveMcpAuthorization(
+      { url: `${base}/dape/mcp/mcp` },
+      { scope: '', authServerMetadataUrl: `${base}/dape/oauth/.well-known/oauth-authorization-server?token=xyz` },
+    );
+    expect(info.authServer.issuer).toBe(`${base}/dape/oauth`);
+    expect(formatTrace(info.trace)).not.toContain('xyz');
   });
 });

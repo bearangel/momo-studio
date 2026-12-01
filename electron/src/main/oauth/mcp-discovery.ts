@@ -209,6 +209,8 @@ export async function resolveMcpAuthorization(
  * 不取资源元数据；resource 用规范化端点地址；scope 只看设置与授权服务器元数据。
  * 失败口径：端点准入拒绝保留 insecure_endpoint 原码并在 headline 附原消息；
  * 取不到文档 / 缺必需字段才包成 discovery_failed——两者都经 failWithTrace 带上轨迹。
+ * 轨迹与失败标题会进失败消息与 main.log：用户填写的地址可能带查询串令牌（?token=…），
+ * 进轨迹 / 标题前剥掉查询串（与「resource 取值」轨迹同样处理）；实际请求仍用原地址。
  */
 async function resolveViaDirectMetadata(
   target: McpAuthorizationTarget,
@@ -223,21 +225,21 @@ async function resolveViaDirectMetadata(
   } catch (err) {
     // 原错误消息记进轨迹，带上诊断；准入拒绝保留 insecure_endpoint 原码（fail-closed 不改码），
     // 其余（取不到 / 缺字段）按 brief 包成 discovery_failed
-    trace.push({ step: '授权服务器发现', url: metadataUrl, result: errorMessage(err) });
+    trace.push({ step: '授权服务器发现', url: stripQuery(metadataUrl), result: errorMessage(err) });
     if (err instanceof OAuthFailure && err.code === 'insecure_endpoint') {
       throw failWithTrace(
         err.code,
-        `无法读取填写的授权服务器元数据地址：${metadataUrl}（${err.message}）`,
+        `无法读取填写的授权服务器元数据地址：${stripQuery(metadataUrl)}（${err.message}）`,
         trace,
       );
     }
     throw failWithTrace(
       'discovery_failed',
-      `无法读取填写的授权服务器元数据地址：${metadataUrl}`,
+      `无法读取填写的授权服务器元数据地址：${stripQuery(metadataUrl)}`,
       trace,
     );
   }
-  trace.push({ step: '授权服务器发现', url: metadataUrl, result: '读取成功' });
+  trace.push({ step: '授权服务器发现', url: stripQuery(metadataUrl), result: '读取成功' });
   return finishMcpAuthorization(target, settings, authServer, null, null, trace);
 }
 
