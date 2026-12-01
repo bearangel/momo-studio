@@ -381,8 +381,8 @@ export function isAllowedRemoteUrl(url: string): boolean {
  * name 唯一冲突时整体替换。source 缺省按 'marketplace' 写入（与 DB 列默认值一致），
  * installed_at 由 DB 默认值填充。覆盖同名行时保留 oauth_client_json（用户级 OAuth 设置）；
  * 同为插件来源的覆盖（保存配置 / 重载 / 更新插件后的重新同步）额外保留 OAuth 绑定两列
- * （oauth_connection_id / oauth_env_var）与启停开关（enabled）；其它覆盖安装维持
- * 「重装即新装」（migration 053：绑定回 NULL、enabled 回默认 1）。
+ * （oauth_connection_id / oauth_env_var）与启停开关（enabled）；其它覆盖安装维持现状
+ * （migration 053：enabled 回默认 1；绑定两列沿用既有行为回 NULL）。
  */
 export function registerMcpDefinition(config: McpServerConfig): void {
   const transport = config.transport ?? 'stdio';
@@ -393,7 +393,8 @@ export function registerMcpDefinition(config: McpServerConfig): void {
   // INSERT OR REPLACE 是整行替换：oauth_client_json 无条件读出旧行原值写回（没有旧行写
   // NULL）；三列用户级状态（oauth_connection_id / oauth_env_var / enabled）仅在旧行与
   // 新配置同为插件来源时原值写回——保存插件配置 / 重载 / 更新插件后的重新同步不冲掉
-  // 用户状态；其它覆盖安装维持「重装即新装」（migration 053）。
+  // 用户状态；其它覆盖安装维持现状（migration 053：enabled 回默认 1；绑定两列沿用
+  // 既有行为回 NULL）。
   const prev = db
     .prepare(
       'SELECT oauth_client_json, oauth_connection_id, oauth_env_var, enabled, source FROM mcp_definitions WHERE name = ?',

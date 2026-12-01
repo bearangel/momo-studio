@@ -2,6 +2,8 @@
 //
 // 插件 MCP 激活锁（spec §10 P2）：合法 npx 条目注册 source='plugin' + plugin_id
 // 归属 / 非法 command 跳过 / 幂等 / removePluginMcps 只删本插件条目并清 agent 引用。
+// 重新同步保留用户级状态（绑定 / 环境变量名 / 启停）；非插件来源与混合来源的
+// 覆盖仍按现状。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -189,13 +191,70 @@ describe('重新同步保留用户级状态', () => {
       source: 'custom' as const,
     };
     registerMcpDefinition(cfg);
-    setMcpOAuthBinding('custom-keep', 'conn-x', null);
+    setMcpOAuthBinding('custom-keep', 'conn-x', 'MY_X');
     setMcpEnabledDefinition('custom-keep', false);
 
     registerMcpDefinition(cfg); // 覆盖安装
 
     const row = getMcpConfig('custom-keep');
     expect(row?.oauthConnectionId).toBeUndefined();
+    expect(row?.oauthEnvVar).toBeUndefined();
+    expect(row?.enabled).toBe(true);
+  });
+
+  it('自定义行被插件同名覆盖 → 用户级状态不保留', () => {
+    const rec = mkPlugin(
+      'p-mix-a',
+      JSON.stringify({
+        servers: { 'mix-a': { command: 'npx', args: ['-y', '@scope/some-mcp'] } },
+      }),
+    );
+    registerMcpDefinition({
+      id: 'id-mix-a-custom',
+      name: 'mix-a',
+      version: '1.0.0',
+      command: '',
+      args: [],
+      transport: 'streamable_http' as const,
+      url: 'http://127.0.0.1:9/mcp',
+      source: 'custom',
+    });
+    setMcpOAuthBinding('mix-a', 'conn-a', 'MY_A');
+    setMcpEnabledDefinition('mix-a', false);
+
+    syncPluginMcps(rec); // 插件同名覆盖：旧行 custom → 新行 plugin，判定第二合取项不成立
+
+    const row = getMcpConfig('mix-a');
+    expect(row?.oauthConnectionId).toBeUndefined();
+    expect(row?.oauthEnvVar).toBeUndefined();
+    expect(row?.enabled).toBe(true);
+  });
+
+  it('插件行被自定义同名覆盖 → 用户级状态不保留', () => {
+    const rec = mkPlugin(
+      'p-mix-b',
+      JSON.stringify({
+        servers: { 'mix-b': { command: 'npx', args: ['-y', '@scope/some-mcp'] } },
+      }),
+    );
+    syncPluginMcps(rec);
+    setMcpOAuthBinding('mix-b', 'conn-b', 'MY_B');
+    setMcpEnabledDefinition('mix-b', false);
+
+    registerMcpDefinition({
+      id: 'id-mix-b-custom',
+      name: 'mix-b',
+      version: '1.0.0',
+      command: '',
+      args: [],
+      transport: 'streamable_http' as const,
+      url: 'http://127.0.0.1:9/mcp',
+      source: 'custom',
+    }); // 自定义同名覆盖：旧行 plugin → 新行 custom，判定第一合取项不成立
+
+    const row = getMcpConfig('mix-b');
+    expect(row?.oauthConnectionId).toBeUndefined();
+    expect(row?.oauthEnvVar).toBeUndefined();
     expect(row?.enabled).toBe(true);
   });
 });
