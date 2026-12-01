@@ -64,6 +64,7 @@ import { migration088 } from './088_model_providers_max_concurrency';
 import { migration089 } from './089_dispatch_chain_settle_submitted';
 import { migration090 } from './090_momo_remove_acceptance_tools';
 import { migration091 } from './091_mcp_oauth_client_config';
+import { migration092 } from './092_provider_models_kind';
 import * as migration082 from './082_task_lifecycle_backfill';
 import { migration083 } from './083_momo_lifecycle_v2_tools';
 
@@ -1326,6 +1327,14 @@ ALTER TABLE agent_definitions ADD COLUMN thinking_json TEXT;
     // SQL 住在独立模块 091_mcp_oauth_client_config.ts（约定同 032-090）。
     version: migration091.version,
     sql: migration091.sql,
+  },
+  {
+    // provider_models 加 kind 列（模型用途类别 kind 能力位，2026-12-01）：
+    // NULL=未决定走 resolve 链，值域 chat/embedding/rerank 由触发器闸门守
+    // （SQLite ALTER 不能带 CHECK，先例 v29）。SQL 住在独立模块
+    // 092_provider_models_kind.ts（约定同 032-091，up/down 可逆、数组只接 .up）。
+    version: migration092.version,
+    sql: migration092.up,
   },
 ];
 
