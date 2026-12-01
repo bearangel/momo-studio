@@ -8,7 +8,7 @@ import { setKeychainImpl, type KeychainImpl } from '../../src/main/storage/keych
 import {
   listProviders, createProvider, updateProvider, deleteProvider,
   setDefaultProvider, getProvider, markProviderVerified,
-  listProviderModels, upsertProviderModel, parseMaxConcurrency,
+  listProviderModels, upsertProviderModel, parseMaxConcurrency, resolveModelKind,
 } from '../../src/main/agent/provider-crud';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-provider-test-${Date.now()}`);
@@ -145,11 +145,13 @@ describe('provider-crud 走查修复（D3/D7/D12）', () => {
     runMigrations();
     const p = await createProvider({ name: 'Z', baseUrl: 'u', apiKey: 'k', presetKey: 'zhipu' });
     const ids = listProviderModels(p.id).map((m) => m.modelId);
-    // zhipu 预设序：5.3 系在前、4.x 在后、4.6v 视觉线收尾
+    // zhipu 预设序：5.3 系在前、4.x 在后、4.6v 视觉线、embedding-3 收尾
+    // （kind 能力位补录的 embedding 条目排在预设数组末位——列表层不按 kind 剔除，过滤是 UI 职责）
     expect(ids[0]).toBe('glm-5.3');
     expect(ids.indexOf('glm-5.2')).toBeLessThan(ids.indexOf('glm-4.7'));
     expect(ids.indexOf('glm-4.6')).toBeLessThan(ids.indexOf('glm-4.5'));
-    expect(ids[ids.length - 1]).toBe('glm-4.6v-flash');
+    expect(ids.indexOf('glm-4.6v')).toBeLessThan(ids.indexOf('glm-4.6v-flash'));
+    expect(ids[ids.length - 1]).toBe('embedding-3');
     // 用户自添模型（不在 preset 内）排预设模型之后
     upsertProviderModel(p.id, 'glm-custom-9');
     const withCustom = listProviderModels(p.id).map((m) => m.modelId);
@@ -232,5 +234,28 @@ describe('provider-crud 并发上限（migration 088）', () => {
       updateProvider({ id: p.id, maxConcurrency: 2.5 }),
     ).rejects.toThrow('并发上限必须是 0–64 的整数（0 = 不限制）');
     expect(getProvider(p.id)?.maxConcurrency).toBe(5); // 原值未被坏值破坏
+  });
+});
+
+// ─── kind 列读侧归一（kind 能力位 spec 2026-12-01 §5.2 Review Focus 2）────────
+// migration 092 的 CHECK 由触发器模拟，写通道拒绝值域外的值；但外部工具直连
+// SQLite 可以绕过触发器落脏值——读侧（rowToProviderModel / resolveModelKind）
+// 对不在 MODEL_KINDS 内的列值一律按 NULL 处理走链（fail-safe），不透传给 UI。
+describe('provider-crud kind 列读侧归一（migration 092）', () => {
+  it('未知列值（摘触发器模拟外部工具直写）→ 归一 NULL 走 resolve 链：kindOverride=null、kind=预设结论', async () => {
+    runMigrations();
+    const p = await createProvider({ name: 'Z', baseUrl: 'u', apiKey: 'k', presetKey: 'zhipu' });
+    const writeAudio = () =>
+      getDb().prepare(`UPDATE provider_models SET kind = 'audio' WHERE provider_id = ? AND model_id = 'embedding-3'`).run(p.id);
+    // 触发器在位时写侧拒绝坏值（证明下方必须摘触发器才能模拟绕过）
+    expect(writeAudio).toThrow(/provider_models\.kind/);
+    // 模拟外部工具直写：摘掉 UPDATE 触发器后落值域外的 'audio'
+    // （本测试库逐用例销毁——afterEach closeDb + rmSync——触发器不复原）
+    getDb().prepare('DROP TRIGGER trg_provider_models_kind_update').run();
+    expect(writeAudio).not.toThrow();
+    const m = listProviderModels(p.id).find((x) => x.modelId === 'embedding-3')!;
+    expect(m.kindOverride).toBeNull();
+    expect(m.kind).toBe('embedding'); // 归一 NULL → 预设层结论，不是把 'audio' 透传出去
+    expect(resolveModelKind(p.id, 'embedding-3')).toBe('embedding');
   });
 });

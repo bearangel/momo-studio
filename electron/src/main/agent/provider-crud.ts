@@ -13,10 +13,13 @@ import { setSecret, getSecret, deleteSecret } from '../storage/keychain';
 import {
   getProviderPreset,
   parseThinkingConfig,
+  MODEL_KINDS,
+  type ModelKind,
+  type PresetModel,
   type ReasoningCapability,
   type ThinkingConfig,
 } from '../llm/provider-presets';
-import { lookupModelLimits, lookupReasoningCapability } from '../llm/model-catalog';
+import { lookupKindByName, lookupModelLimits, lookupReasoningCapability } from '../llm/model-catalog';
 // 本机回环域名（允许 http，如本地 Ollama）。与 provider-ipc.ts testConnection 的校验互为镜像
 import { isLoopbackHost } from '../util/url-guard';
 // 并发上限变更通知（migration 088 / 并发上限 spec §5.2）：闸门直接查库读 max_concurrency，
@@ -65,7 +68,10 @@ export interface ProviderModelRow {
   added_at: number;
   context_window: number | null;
   thinking_json: string | null;
-  vision: number;
+  /** 三态（migration 046）：1=显式开 / 0=显式关 / NULL=未决定（回退预设表）；better-sqlite3 把 NULL 读成 null */
+  vision: number | null;
+  /** 模型用途类别显式值（migration 092）；NULL=未决定（走 resolve 链）。值域闸门是触发器不是 CHECK，读侧对值域外脏值归一 NULL */
+  kind: string | null;
 }
 
 /** 供应商的模型列表条目（provider_models 表，v24 起） */
@@ -84,6 +90,12 @@ export interface ProviderModel {
   effectiveWindow: number | null;
   /** 视觉输入能力位（用户覆盖列，migration 045 起；种子行初值随预设表） */
   vision: boolean;
+  /** 用途类别（resolve 生效值：列→预设→正则→'chat'；只读，kind 能力位 spec §5.5） */
+  kind: ModelKind;
+  /** 用户/远端落库的显式值；null=未决定（走 resolve，UI 覆盖控件用）；值域外脏值读侧归一 null */
+  kindOverride: ModelKind | null;
+  /** 视觉输入 resolve 生效值（列→预设→false；只读——多模态卡过滤的正确口径） */
+  effectiveVision: boolean;
 }
 
 /** keychain 引用 key：provider.<id>.api_key */
@@ -116,11 +128,56 @@ function safeParseJson(raw: string | null): unknown {
   }
 }
 
+/** ModelKind 值域判定——名单只认 MODEL_KINDS（provider-presets 唯一真相源），勿散落字面量 */
+function isModelKind(value: unknown): value is ModelKind {
+  return typeof value === 'string' && (MODEL_KINDS as readonly string[]).includes(value);
+}
+
 /**
- * row → 行级 DTO。reasoning / effectiveWindow 是 resolve 字段（需 platform 与
- * 预设上下文），仅在 listProviderModels 单点计算（spec §6），故此处返回类型不含它们。
+ * kind 列值归一（读侧 fail-safe，kind 能力位 spec §5.2）：migration 092 的值域闸门
+ * 是触发器不是 CHECK，外部工具直连 SQLite 可绕过落脏值——不在 MODEL_KINDS 内的
+ * 列值一律按 NULL 处理走链，不透传给 UI / 消费方。
  */
-function rowToProviderModel(row: ProviderModelRow): Omit<ProviderModel, 'reasoning' | 'effectiveWindow'> {
+function normalizeKindColumn(raw: unknown): ModelKind | null {
+  return isModelKind(raw) ? raw : null;
+}
+
+/**
+ * kind resolve 链（纯函数，两个入口共用——listProviderModels 已持有行与预设上下文，
+ * 不逐行回查库；导出的 resolveModelKind 查库取上下文后同样调它）：
+ *   provider_models.kind（先归一：值域外脏值视同 NULL）
+ *   → 预设表 PresetModel.kind（条目未标注 = 本层无结论，不是「命中即 chat」）
+ *   → 名字正则 lookupKindByName（只判 embedding / rerank，不返回 chat）
+ *   → 缺省 'chat'
+ */
+function resolveKindFromContext(rowKind: unknown, presetModel: PresetModel | null, modelName: string): ModelKind {
+  const override = normalizeKindColumn(rowKind);
+  if (override !== null) return override;
+  if (presetModel?.kind !== undefined) return presetModel.kind;
+  return lookupKindByName(modelName) ?? 'chat';
+}
+
+/**
+ * 视觉输入 resolve 生效值（列表富化用，kind 能力位 spec §5.5）：列三态 1=显式开 /
+ * 0=显式关（双向压过预设）→ NULL = 预设 PresetModel.vision === true → false。
+ * 与 spawn 期 spawn-helpers.resolveVisionCapability 同语义但独立实现：一为列表富化、
+ * 一为 spawn 期 resolve，职责不同不共享抽象（spec §5.2 裁定；那边已 import 本模块，共享即成环）。
+ */
+function effectiveVisionFrom(rowVision: number | null, presetModel: PresetModel | null): boolean {
+  if (rowVision === 1) return true;
+  if (rowVision === 0) return false;
+  return presetModel?.vision === true;
+}
+
+/**
+ * row → 行级 DTO。reasoning / effectiveWindow / kind / effectiveVision 是 resolve 字段
+ * （需 platform 与预设上下文），仅在 listProviderModels 单点计算（spec §6；kind 能力位
+ * spec §5.5），故此处返回类型不含它们；kindOverride 是纯列读（与 vision 同为用户覆盖列
+ * raw），在此归一。
+ */
+function rowToProviderModel(
+  row: ProviderModelRow,
+): Omit<ProviderModel, 'reasoning' | 'effectiveWindow' | 'kind' | 'effectiveVision'> {
   return {
     providerId: row.provider_id,
     modelId: row.model_id,
@@ -129,6 +186,7 @@ function rowToProviderModel(row: ProviderModelRow): Omit<ProviderModel, 'reasoni
     contextWindow: row.context_window,
     thinkingJson: parseThinkingConfig(safeParseJson(row.thinking_json)),
     vision: row.vision === 1,
+    kindOverride: normalizeKindColumn(row.kind),
   };
 }
 
@@ -292,6 +350,9 @@ export function markProviderVerified(id: string): void {
  * 列出某供应商的模型列表（按加入时间升序）。
  * v31 富化：reasoning 能力与 effectiveWindow 在服务端单点 resolve
  * （用户列→预设表→正则目录），客户端不重复实现 resolve 链（spec §6）。
+ * kind 能力位（2026-12-01）同样在此单点富化：kind（列→预设→正则→'chat'）与
+ * effectiveVision（列→预设→false）。列表层**不按 kind 过滤**——embedding / rerank
+ * 条目照常返回，过滤是 UI 职责（spec §5.5 / §7）。
  */
 export function listProviderModels(providerId: string): ProviderModel[] {
   const db = getDb();
@@ -309,6 +370,9 @@ export function listProviderModels(providerId: string): ProviderModel[] {
       reasoning: presetModel?.reasoning ?? lookupReasoningCapability(platform, row.model_id),
       effectiveWindow:
         row.context_window ?? presetModel?.contextWindow ?? catalog?.contextWindow ?? null,
+      // 行与预设上下文已在手，直接走纯函数（不逐行调 resolveModelKind 回查库）
+      kind: resolveKindFromContext(row.kind, presetModel, row.model_id),
+      effectiveVision: effectiveVisionFrom(row.vision, presetModel),
     };
   });
   // D12（走查 2026-10-12）：预设来源供应商按 preset 数组序（人工策展，新模型在
@@ -326,6 +390,24 @@ export function listProviderModels(providerId: string): ProviderModel[] {
     });
   }
   return mapped;
+}
+
+/**
+ * 模型用途类别 resolve 单点（kind 能力位 spec §5.2）：四层链见 resolveKindFromContext。
+ * 放本模块（读侧消费方 listProviderModels / opListModels 所在）而非 spawn-helpers——
+ * 那边已 import 本模块，放过去即成环（spec §5.2 位置裁定）。
+ * 行不存在 = 无覆盖，照常走链不抛错：预设供应商尚未落行的条目给预设结论，
+ * ghost provider 一路走到链尾（名字正则 → 缺省 chat）。
+ */
+export function resolveModelKind(providerId: string, modelId: string): ModelKind {
+  const db = getDb();
+  const row = db
+    .prepare('SELECT kind FROM provider_models WHERE provider_id = ? AND model_id = ?')
+    .get(providerId, modelId) as { kind: unknown } | undefined;
+  const provider = getProvider(providerId);
+  const preset = provider?.presetKey ? getProviderPreset(provider.presetKey) : null;
+  const presetModel = preset?.models.find((m) => m.id === modelId) ?? null;
+  return resolveKindFromContext(row?.kind, presetModel, modelId);
 }
 
 /**
