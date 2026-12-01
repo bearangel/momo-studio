@@ -81,7 +81,7 @@ describe('migration 093 —— 注册与升级兼容', () => {
         .get('conn-092') as { client_origin: string | null };
       expect(conn.client_origin).toBeNull();
       const versions = loadMigrations().map((m) => m.version);
-      expect(versions.at(-1)).toBe(93); // 末位哨兵自 092 移交
+      expect(versions.at(-1)).toBe(94); // 末位哨兵随迁移 094（team_capabilities + sessions.team_id）落地移交
       expect(versions).toEqual([...versions].sort((a, b) => a - b));
     } finally {
       cleanup();

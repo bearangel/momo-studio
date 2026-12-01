@@ -9,7 +9,11 @@
 // 改种子为 [completed user, pending agent] 断言 false。
 // 该测试同时把 T1 导出的谓词锁定为生产行为。
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { runMigrations, closeDb } from '../../../src/main/storage/db';
 import { TaskTools } from '../../../src/main/agent/tools/task-tools';
 import {
   hasPendingUserTodos,
@@ -50,6 +54,28 @@ const mkCtx = (streamSessionId: string): ToolContext => ({
   sendStreamChunk: () => {},
   permissionConfig: { allowedTools: [], deniedTools: [] },
   creatorUserId: 'owner',
+});
+
+// ─── 真实库夹具（迁移 094 回归修复）────────────────────────────────────────
+// createTask 落库前会按来源会话读 sessions.team_id（团队会话建的任务继承团队，
+// 2026-12-01 团队作用域设计 D11：task-tools.ts createTask → getSession(sourceSessionId)，
+// 而 execute 分发把 ToolContext.roomId 恒注入为 sourceSessionId）——本文件此前
+// 不初始化数据库，读表即炸「no such table: sessions」。补真实迁移链（一次性
+// beforeAll/afterAll，写法同 team-capabilities.test.ts）；tasks repo / executor /
+// memory 的 vi.mock 只替换各自那几个函数，不影响 getDb()——insertTaskWithRelations
+// 零关系时降级到的 insertTask 仍走 mock，落库行为不变。
+const tmpRoot = path.join(os.tmpdir(), `ap-scope-gate-${Date.now()}-${process.pid}`);
+
+beforeAll(() => {
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  process.env.AP_USER_DATA_DIR = tmpRoot;
+  runMigrations();
+});
+
+afterAll(() => {
+  closeDb();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  delete process.env.AP_USER_DATA_DIR;
 });
 
 describe('副作用软门禁', () => {
