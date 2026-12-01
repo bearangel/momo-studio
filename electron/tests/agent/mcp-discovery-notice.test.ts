@@ -92,7 +92,7 @@ vi.mock('node:child_process', async (importOriginal) => {
 });
 
 import { spawnForAgent } from '../../src/main/agent/runtime-spawner';
-import { handleStreamChunk } from '../../src/main/agent/stream-relay';
+import { __resetEventBufferForTest, getEventBuffer, handleStreamChunk } from '../../src/main/agent/stream-relay';
 
 // ─── 装置 ──────────────────────────────────────────────────────────────────
 
@@ -118,11 +118,14 @@ beforeEach(() => {
   runMigrations();
 });
 
-afterEach(() => {
+function teardownDb(): void {
+  __resetEventBufferForTest(); // 先销毁缓冲区（清 50ms 刷盘计时器），再关库
   closeDb();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   delete process.env.AP_USER_DATA_DIR;
-});
+}
+
+afterEach(teardownDb);
 
 /** spawnForAgent 触发握手 + 返回捕获的 message handler（让 fake child 发 ready） */
 async function setupHandler(
@@ -355,4 +358,28 @@ describe('MCP 发现失败可观测性（缺陷 #2 回归锁）', () => {
       childObj.send = origChildSend;
     }
   }, 30_000);
+});
+
+describe('缓冲区计时器不跨用例存活', () => {
+  it('G. start chunk 后按 afterEach 的步骤收尾 → 缓冲区无悬挂事件与计时器', async () => {
+    const handler = await setupHandler((c: StreamChunk) => handleStreamChunk(c));
+    await handler({ type: 'start', streamSessionId: 'ssi-timer', sessionId: '!sess-mcp', senderAgentId: '@bot:mcp' } as StreamChunk);
+    expect(getEventBuffer().pendingCount()).toBe(1); // 计时器已起、事件未刷
+    teardownDb();
+    expect(getEventBuffer().pendingCount()).toBe(0); // 旧缓冲区已销毁；新缓冲区为空
+  });
+
+  it('H. 复现原故障序列（不销毁就关库删目录）→ 计时器到点只记 error、不再向外抛', async () => {
+    const handler = await setupHandler((c: StreamChunk) => handleStreamChunk(c));
+    await handler({ type: 'start', streamSessionId: 'ssi-db-outage-2', sessionId: '!sess-mcp', senderAgentId: '@bot:mcp' } as StreamChunk);
+    const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
+    // 故意复刻有缺陷的旧收尾顺序：不 __resetEventBufferForTest
+    closeDb();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    delete process.env.AP_USER_DATA_DIR;
+    // 计时器回调调用的就是 flush()——同步调用它，等价于「计时器在关库之后触发」，且不依赖真实时间
+    expect(() => getEventBuffer().flush()).not.toThrow();
+    expect(errorSpy).toHaveBeenCalledWith('MessageEventBuffer 计算 seq 失败（pending 保留待重试）', expect.objectContaining({ batchSize: 1 }));
+    errorSpy.mockRestore();
+  });
 });

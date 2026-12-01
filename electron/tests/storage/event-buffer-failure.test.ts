@@ -22,7 +22,7 @@ vi.mock('../../src/main/logger', () => ({
 }));
 
 import { MessageEventBuffer } from '../../src/main/storage/messages/event-buffer';
-import { insertEventBatch } from '../../src/main/storage/messages/events-repo';
+import { insertEventBatch, nextSeqForMessage } from '../../src/main/storage/messages/events-repo';
 import { logger } from '../../src/main/logger';
 
 describe('MessageEventBuffer 落库失败保留 pending（minor-2）', () => {
@@ -67,6 +67,58 @@ describe('MessageEventBuffer 落库失败保留 pending（minor-2）', () => {
     const flushed = onFlush.mock.calls[0]![0] as Array<{ eventType: string }>;
     expect(flushed).toHaveLength(2); // 失败批次 + 新增的一条都在
     expect(insertEventBatch).toHaveBeenCalledTimes(2);
+    buf.destroy();
+  });
+
+  it('nextSeqForMessage 抛错（同步 flush）→ 不向外抛、pending 保留、logger.error、onFlush 不触发', () => {
+    const onFlush = vi.fn();
+    const buf = new MessageEventBuffer({ flushMs: 1000, onFlush });
+    buf.append({ messageId: 'm1', eventType: 'text_delta', payload: { delta: 'a' } });
+    vi.mocked(nextSeqForMessage).mockImplementationOnce(() => { throw new Error('no such table: message_events'); });
+    expect(() => buf.flush()).not.toThrow();
+    expect(buf.pendingCount()).toBe(1);
+    expect(logger.error).toHaveBeenCalledWith('MessageEventBuffer 计算 seq 失败（pending 保留待重试）', expect.objectContaining({ batchSize: 1, error: 'no such table: message_events' }));
+    expect(onFlush).not.toHaveBeenCalled();
+    buf.destroy();
+  });
+
+  it('onFlush 抛错 → 不向外抛、logger.error、pending 已清空（事件已落盘）', () => {
+    const onFlush = vi.fn(() => { throw new Error('win destroyed'); });
+    const buf = new MessageEventBuffer({ flushMs: 1000, onFlush });
+    buf.append({ messageId: 'm1', eventType: 'text_delta', payload: { delta: 'a' } });
+    expect(() => buf.flush()).not.toThrow();
+    expect(buf.pendingCount()).toBe(0);
+    expect(logger.error).toHaveBeenCalledWith('MessageEventBuffer 刷盘后通知失败（事件已落盘）', expect.objectContaining({ error: 'win destroyed' }));
+    buf.destroy();
+  });
+
+  it('计时器路径：append 后到点自动 flush，nextSeqForMessage 抛错 → 无未捕获异常、pending 保留', () => {
+    vi.useFakeTimers();
+    try {
+      const onFlush = vi.fn();
+      const buf = new MessageEventBuffer({ flushMs: 50, onFlush });
+      buf.append({ messageId: 'm1', eventType: 'text_delta', payload: { delta: 'a' } });
+      vi.mocked(nextSeqForMessage).mockImplementationOnce(() => { throw new Error('no such table: message_events'); });
+      expect(() => vi.advanceTimersByTime(60)).not.toThrow();
+      expect(buf.pendingCount()).toBe(1);
+      expect(onFlush).not.toHaveBeenCalled();
+      buf.destroy();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('算 seq 失败后 pending 保留，恢复后同一批事件重试成功', () => {
+    const onFlush = vi.fn();
+    const buf = new MessageEventBuffer({ flushMs: 1000, onFlush });
+    buf.append({ messageId: 'm1', eventType: 'text_delta', payload: { delta: 'a' } });
+    vi.mocked(nextSeqForMessage).mockImplementationOnce(() => { throw new Error('db closed'); });
+    buf.flush();
+    expect(buf.pendingCount()).toBe(1);
+    vi.mocked(nextSeqForMessage).mockImplementation(() => 0); // 恢复
+    buf.flush();
+    expect(buf.pendingCount()).toBe(0);
+    expect(onFlush).toHaveBeenCalledTimes(1);
     buf.destroy();
   });
 });

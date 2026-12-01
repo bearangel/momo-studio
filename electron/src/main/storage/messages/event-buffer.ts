@@ -60,6 +60,9 @@ export class MessageEventBuffer {
     }
   }
 
+  // flush() 可能跑在 setTimeout 回调（append 起的 50ms 刷盘计时器）里——计时器
+  // 路径上任何向外抛都是主进程未捕获异常（本仓无 uncaughtException 处理器），
+  // 故下方两处外部边界（算 seq 的 DB 读取、落盘后的 onFlush 回调）各自兜底并留痕。
   flush(): void {
     if (this.destroyed) return;
     if (this.timer) {
@@ -90,12 +93,23 @@ export class MessageEventBuffer {
     }
 
     // 为每条 pending 算 seq（按 message 维度）
-    const seqCache = new Map<string, number>();
-    const rows: Array<Omit<MessageEventRow, 'id' | 'createdAt'>> = coalesced.map((item) => {
-      const seq = seqCache.get(item.messageId) ?? nextSeqForMessage(item.messageId);
-      seqCache.set(item.messageId, seq + 1);
-      return { messageId: item.messageId, seq, eventType: item.eventType, payload: item.payload };
-    });
+    let rows: Array<Omit<MessageEventRow, 'id' | 'createdAt'>>;
+    try {
+      const seqCache = new Map<string, number>();
+      rows = coalesced.map((item) => {
+        const seq = seqCache.get(item.messageId) ?? nextSeqForMessage(item.messageId);
+        seqCache.set(item.messageId, seq + 1);
+        return { messageId: item.messageId, seq, eventType: item.eventType, payload: item.payload };
+      });
+    } catch (err) {
+      // 算 seq 失败（DB 关闭 / 表缺失 / 锁定）不向外抛——pending 保留待下个
+      // 窗口 / 下次 append 重试（与下方 insert 失败分支同语义），不重设计时器。
+      logger.error('MessageEventBuffer 计算 seq 失败（pending 保留待重试）', {
+        batchSize: coalesced.length,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
     // onFlush 必须收到带真实唯一 id 的行（与 DB 落盘行同源）——此前传 id:'buffered'
     // 占位符，renderer 按 id 去重会把第一批之后的全部实时事件误杀（P0-5：
     // 实时只剩"流式中"状态条，内容全部丢失，重启拉 DB 才完整）。
@@ -115,7 +129,14 @@ export class MessageEventBuffer {
     }
     this.pending = [];
     if (this.onFlush) {
-      this.onFlush(inserted);
+      try {
+        this.onFlush(inserted);
+      } catch (err) {
+        // 事件已落盘（pending 已清），通知失败只留痕不回滚、不向外抛。
+        logger.error('MessageEventBuffer 刷盘后通知失败（事件已落盘）', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
   }
 
