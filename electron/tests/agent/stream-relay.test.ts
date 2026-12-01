@@ -11,6 +11,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 
+// I-1 回归锁的 mock 边界：只替换 events-repo 的 nextSeqForMessage（DB 边界），
+// 默认透传真实实现（vi.fn 包原函数）——end/message_roll 分支「先刷盘再读库」的
+// 失败信号锁需要让 flush 的算 seq 一步可控失败，聚合与落库路径保持真实。
+vi.mock('../../src/main/storage/messages/events-repo', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/storage/messages/events-repo')>();
+  return { ...actual, nextSeqForMessage: vi.fn(actual.nextSeqForMessage) };
+});
+
 // electron API 假件：BrowserWindow.getAllWindows 返回可控假窗口。
 // 回归锁（2.0.0 主机验收 P0-2）：start/segment_boundary INSERT 消息行后必须推
 // session:message 给 renderer——否则 agent 流式气泡实时永远不出现，重启才可见。
@@ -39,13 +47,17 @@ import {
   setAbortResolver,
   abortStreamBySessionId,
   finalizeStreamOnCrash,
+  getEventBuffer,
 } from '../../src/main/agent/stream-relay';
 import { runMigrations, closeDb } from '../../src/main/storage/db';
 import {
   getMessageByStreamSessionId,
   listMessagesBySession,
 } from '../../src/main/storage/messages/repo';
-import { listEventsByMessage } from '../../src/main/storage/messages/events-repo';
+import {
+  listEventsByMessage,
+  nextSeqForMessage,
+} from '../../src/main/storage/messages/events-repo';
 import { insertSession } from '../../src/main/storage/sessions/repo';
 import { createWorkspace } from '../../src/main/workspace/crud';
 
@@ -548,6 +560,27 @@ describe('end 终态回写 body + 推送更新行', () => {
     const row = getMessageByStreamSessionId('ss-body-5')!;
     expect(row.status).toBe('failed');
     expect(row.body).toBe('崩溃前文本');
+  });
+
+  it('flush 失败（算 seq 抛错）→ end 不标 done：消息留 streaming、pending 保留（回归锁：同步调用方按 flush() 返回值判定）', () => {
+    // 根因（终审 I-1）：flush() 不再向外抛后，「先刷盘再读库 / 标 done」的同步路径
+    // 若不看返回值，会在缺了 pending text_delta 的事件表上聚合出截断正文，把
+    // messages.body 以 done 态落错——用户看不出异常。正确行为：flush 返回 false
+    // 时 end 直接返回，消息留在 streaming，由 sweepStaleStreaming 标「进程中断」。
+    __routeChunkToBufferForTest({
+      type: 'start', streamSessionId: 'ss-body-6', sessionId: 'r-body', senderAgentId: '@bot.x:home',
+    });
+    __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-body-6', delta: '没落盘的正文' });
+    // mock 边界：只让算 seq 的 DB 读取失败一次（真实语义：表缺失 / 库锁定）
+    vi.mocked(nextSeqForMessage).mockImplementationOnce(() => { throw new Error('no such table: message_events'); });
+    __routeChunkToBufferForTest({ type: 'end', streamSessionId: 'ss-body-6', finishReason: 'stop' });
+
+    const row = getMessageByStreamSessionId('ss-body-6')!;
+    // 关键断言：done 态的截断正文不得落库——消息留在 streaming，由 sweep 收口
+    expect(row.status).toBe('streaming');
+    expect(row.body).toBe('');
+    // pending 保留待重试（start 的 status_change + text_delta 都没落盘）
+    expect(getEventBuffer().pendingCount()).toBeGreaterThan(0);
   });
 });
 

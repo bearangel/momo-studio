@@ -288,8 +288,8 @@ export function finalizeStreamOnCrash(
       eventType: 'final',
       payload: { status: 'failed', error: errorText },
     });
-    buf.flush();
-    snapshotAtFinalize(msg.id);
+    // 快照判定与 end 分支同源（终审 I-1）：flush 失败跳过快照（读路径惰性回填自愈）。
+    if (buf.flush()) snapshotAtFinalize(msg.id);
   } catch (err) {
     // 收尾自身失败不得向上传播（调用方在 child exit 事件回调里）——记 error 后放行
     logger.error('崩溃流收尾失败（消息可能滞留 streaming 状态）', {
@@ -337,8 +337,8 @@ export function writeStreamStartFailure(input: {
       eventType: 'final',
       payload: { status: 'failed', error: input.errorText },
     });
-    buf.flush();
-    snapshotAtFinalize(msg.id);
+    // 快照判定与 end 分支同源（终审 I-1）：flush 失败跳过快照（读路径惰性回填自愈）。
+    if (buf.flush()) snapshotAtFinalize(msg.id);
   } catch (err) {
     // 气泡写入自身失败不得向上传播（调用方在派发链里）——记 error 后放行
     logger.error('启动失败错误气泡写入失败', {
@@ -554,7 +554,10 @@ export function routeChunkToBuffer(chunk: StreamChunk): void {
           eventType: 'final',
           payload: { body: chunk.segmentBody },
         });
-        segBuf.flush();
+        // 先刷盘再快照（终审 I-1）：snapshotAtFinalize 读事件表——flush 失败
+        // （返回 false，pending 保留待重试）时跳过快照（读路径惰性回填自愈），
+        // 不在缺行的表上落一份缺内容的快照。
+        if (!segBuf.flush()) return;
         snapshotAtFinalize(segMsg.id);
         return;
       }
@@ -564,15 +567,19 @@ export function routeChunkToBuffer(chunk: StreamChunk): void {
         const oldId = resolveMessageId(chunk.streamSessionId);
         if (!oldId) return; // 无行则静默跳过（与 start 前置同防御）
         const buf = getEventBuffer();
-        // ① 旧行终态化：先冲刷 pending 让全部 text_delta 落盘，再聚合回写
-        buf.flush();
+        // ① 旧行终态化：先冲刷 pending 让全部 text_delta 落盘，再聚合回写。
+        // flush 返回 false（算 seq / insert 失败，pending 保留待重试）时直接返回
+        // （终审 I-1）——否则会在缺了 pending 增量的事件表上聚合出截断正文，
+        // 把 messages.body 以 done 态落错；旧行留在 streaming，由 sweep 收口。
+        if (!buf.flush()) return;
         const oldBody = aggregateTextDeltas(oldId);
         updateMessageStatus(oldId, 'done', oldBody);
         const oldUpdated = getMessage(oldId);
         if (oldUpdated) pushSessionMessage(oldUpdated);
         buf.append({ messageId: oldId, eventType: 'final', payload: { body: oldBody } });
-        buf.flush();
-        snapshotAtFinalize(oldId);
+        // 快照前照 end 分支判定（终审 I-1）：flush 失败时跳过快照（读路径惰性回填
+        // 自愈），但 roll 链照常走完——新行承接后续输出不因快照缺失中断。
+        if (buf.flush()) snapshotAtFinalize(oldId);
         // ② 新行：继承旧行会话身份，streamSessionId 加 roll 后缀（避免双行同值歧义）
         const oldMsg = getMessage(oldId)!;
         const n = (rollCounts.get(chunk.streamSessionId) ?? 0) + 1;
@@ -616,8 +623,12 @@ export function routeChunkToBuffer(chunk: StreamChunk): void {
           (chunk.finishReason === 'budget_exhausted' ? '工具调用预算已耗尽' : undefined);
         const buf = getEventBuffer();
         // 终态回写 body（2026-09-06 复制/导出契约修复）：先冲刷 pending 让全部
-        // text_delta 落盘，再聚合回写——messages.body 成为 agent 正文单一真相源
-        buf.flush();
+        // text_delta 落盘，再聚合回写——messages.body 成为 agent 正文单一真相源。
+        // flush 返回 false（算 seq / insert 失败，pending 保留待重试）时直接返回
+        // （终审 I-1）：不看返回值会在缺了 pending 增量的事件表上聚合出截断正文，
+        // 把 messages.body 以 done 态落错且用户看不出异常；消息留在 streaming，
+        // 由 sweepStaleStreaming 标「进程中断」收口（恢复本批次之前的行为）。
+        if (!buf.flush()) return;
         updateMessageStatus(messageId, status, aggregateTextDeltas(messageId));
         // 推送更新行：renderer receiveMessage 按 id 原位替换——否则复制按钮
         // 读到的仍是 start 时落库的空 body（终态后需重启才能拿到正文）
@@ -636,8 +647,10 @@ export function routeChunkToBuffer(chunk: StreamChunk): void {
               : {}),
           },
         });
-        buf.flush();
-        snapshotAtFinalize(messageId);
+        // 快照与 final 判定（终审 I-1）：flush 失败跳过快照（惰性回填自愈），
+        // 但 notifyFinalListener 必须照发——下游（回执投递链）等这个完成信号，
+        // final 事件留在 pending 自会重试，不能让投递链悬挂。
+        if (buf.flush()) snapshotAtFinalize(messageId);
         // T9：final 事件落库点 → 命名服务等下游监听（非 owner 流即 agent 回复完成）
         notifyFinalListener(messageId);
         return;
