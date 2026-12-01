@@ -6,6 +6,35 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 模型用途类别（kind）能力位与远端拉取自动标注
+
+依据 spec `docs/specs/2026-12-01-model-kind-capability-design.md`（取舍一句话：**「远端标注尽力而为，静态目录兜底，用户覆盖终审」**——三层来源拼出模型用途真值，消费面按用途过滤，杜绝把 chat 模型挂上向量/重排位），实施计划 `docs/plans/2026-12-01-model-kind.md`（12 任务全部实施；实现提交 `ed97ea6f` … `9a6d8d94`，本条目随后补终审 fix 波与研发账本）。**问题起点**（2026-12-01）：设置 → 默认模型的向量 / 重排卡默认挂着 glm5.3-flash（一个 chat 模型），因客户端默认填充只取「首供应商首启用模型」、完全不看能力；系统此前也没有「用途类别」概念（只有 vision / reasoning 两个能力位）。
+
+### 数据层：migration 092 + 三层 resolve 链（设计 §5）
+- **`provider_models.kind` 列**（migration 092，三态照抄 vision 045/046）：`'chat' | 'embedding' | 'rerank'` = 显式值（用户覆盖与远端标注不区分来源），`NULL` = 未决定走 resolve；存量行保持 NULL（N4：不回填固化，预设表随发版管理）。`resolveModelKind` 单点放 `provider-crud.ts`（读侧消费方所在，避免与 spawn-helpers 成环）：**列 → 预设表 `PresetModel.kind` → 名字正则 `lookupKindByName`（embed / `^bge-` / e5；rerank）→ 缺省 `chat`**；纯内核 `resolveKindFromContext` 导出供层序测试。
+- **DTO 富化**（两端 `ProviderModel` 同步）：新增 `kind`（resolve 生效值）/ `kindOverride`（用户列 raw，覆盖控件初值）/ `effectiveVision`（视觉 resolve 生效值——顺带修「预设 `vision: true` 种子行读 raw 列误判 false」的语义坑）；`vision` 字段保留用户列语义。renderer `PresetModel` 补 `vision?: boolean`（既有两端漂移收口）。预设表补可查证的 embedding / rerank 条目（智谱 `embedding-3`、OpenAI `text-embedding-3-*`、通义 `text-embedding-v3/v4`、`gte-rerank` 等，零猜测行）。
+
+### 拉取层与 IPC 契约（设计 §6）
+- **`fetchModelIdsFromEndpoint` → `RemoteModelHint[]`**（`{ id, kind, vision }`）：OpenRouter `architecture.output_modalities / input_modalities` 尽力解析；无 modality 字段的直连商靠名字正则兜底（与 resolve 链共用）；识别不了给 `null`（不猜），坏形状条目只取 id。`fetchRemoteModels` / `probeModels` 同步升级（probe 只下发 `{ id, kind }`）。
+- **IPC 增量契约**（主进程 + preload + renderer 类型同 commit）：`provider.fetchModels` 返回 hints；`addModel(pid, id, hint?)` 可选第三参（漏改能编译通过但静默丢标注——三处 fetch→addModel 循环各一条 hint 断言作回归锁）；新增 `provider.setModelKind(pid, id, kind | null)`（与 `setModelVision` 同构，null 清除覆盖）；`listModels` 增三字段（旧消费方不读不受影响）。落库仍由 renderer 驱动、`INSERT OR IGNORE` 幂等——**已存在行永不被拉取覆盖**（A3 红线）。
+
+### 消费面（设计 §7）
+- **默认模型四卡**：候选按用途硬过滤（会话 = chat；多模态 = chat ∧ effectiveVision；向量 = embedding；重排 = rerank），下拉下方「已按用途隐藏 N 个不适用模型」；未配置字段**跨全部供应商**按 kind 派生默认、无候选留空（不再回落 chat）；已保存值不合时 → 选项纯净（该值不作为 option 出现）+ 卡内警示行 + 保存禁用，原值保留至用户主动保存/清除（MK-R5）；删除「2.1 知识库启用」futureBadge，向量/重排卡补「当前版本暂无功能消费，配置先行」说明。
+- **agent 表单选择器 / 引导页**：`ProviderModelPicker` 与 `ProviderStep` 下拉排除 embedding / rerank（`lib/model-kind.ts` 共用判定，null 按 chat）；ProviderStep 三个 auto-pick 站点（merged[0] / r.models[0] / enabled[0]）同步跳过非 chat，全非 chat → 无候选 + 不可继续；custom 拉取回来的全是非对话模型时回手输态 + 一行说明（终审 Minor #10）。
+- **模型服务列表**：行内用途徽标**三选一恒显（chat 也显「会话」，MK-R9）** + 视觉徽标仅 chat ∧ effectiveVision；三态覆盖下拉（自动/向量/重排/会话，乐观更新 + 失败回滚）；非会话行视觉开关禁用（MK-R6，视觉覆盖列为真时 title 说明「设置不生效」）。
+- **「检查连接」只用会话模型**（终审 #1）：`testConnection` 打 `POST /chat/completions`，候选从「首个启用模型」改为「首个启用 `kind=chat`」；该供应商无启用 chat 模型 → 按钮禁用 + 说明行（原逻辑在自建端点向量模型排前时必 400、供应商永远「未验证」）。
+- **会话内建号 `list_models`**：透传 `kind`、不做服务端硬过滤（工具同时服务「建号选模型」与「问有哪些模型」），工具描述引导「为 agent 选对话模型时只应选 kind=chat 的行」，`contextWindow / vision` 描述同步 effective 口径。
+
+### 测试与验证
+- 新增回归锁覆盖：migration 092、resolve 四层链（列压预设 / 预设压正则 / 正则 / 缺省）、fetch 标注（modalities / 名字兜底 / 坏形状容忍）、A3 幂等不覆盖、`setModelKind` 三态、`listProviderModels` 富化、三处 fetch→addModel hint 透传、四卡过滤与跨供应商默认填充 / 警示态、ProviderModelPicker 与 ProviderStep 排除与 auto-pick、ProviderModelList 徽标与覆盖控件、`effectiveVision` ↔ spawn 侧 `resolveVisionCapability` 三态 parity（防逐份实现漂移，终审 Minor #11）。
+- **全量验证**：根 typecheck 双 workspace 通过；`npx pnpm@9.0.0 test` 全绿——electron **698 文件 passed | 4 skipped（702）/ 7439 用例 passed | 12 skipped（7451）**、renderer **278 文件 / 4057 用例**；lint electron 0 error，renderer 0 error / 9 warning（均为既有 `react-hooks/exhaustive-deps` 类告警，本特性零新增）；全量前后真实库 `~/.momo-studio/state.db-wal` mtime 未变、无孤儿 vitest worker。
+
+### 已知限制（详见设计附录 A MK-R8）
+- 名字正则误判：带 embed 字样的 chat 模型会被判 embedding（用户可一键覆盖）；`^bge-` 锚不识别 org 前缀名（`BAAI/bge-m3` 落 chat）。
+- 存量供应商不自动获得新预设条目（照 vision 先例）：靠手动添加模型或远端拉取；直连商无 `/models` 端点时拉取失败是现状。
+- 会话内建号选错非 chat 为尽力防范（kind 透传 + 提示词引导，执行体不校验——kind 不进运行时，N2/N3）。
+- rerank 的 `contextWindow` 载模型总窗（每文档上限只在预设条目注释），知识库立项时再核对。
+
 ## [未发布] — 内置山海小队预置协作团队
 
 依据 spec `docs/specs/2026-11-30-builtin-shanhai-team-design.md`（放弃 dev-team 插件的「窄职能流水线」——一个功能拆成 6–7 条派发链、每条链是独立完整 LLM 会话再加 2 册技能纪律，**链数 × 链长双放大**导致 token 失控——改为系统预置一支 4 人通用协作团队「山海小队」：墨墨带队，驺吾（快档）/ 应龙（强档）/ 开明（复核）三名 builtin 成员；**不新增任何工具、不改派发 / 回执 / 周期机制**，全部复用现行机制；只借 [oh-my-openagent](https://github.com/code-yeongyu/oh-my-openagent) 的结构思想——主 agent 唯一编排者、差异轴是任务难度不是工种、可拆的活并行扇出 / 粘在一起的硬活整体委派、复核者默认放行——不搬阵容），实施计划 `docs/plans/2026-12-01-builtin-shanhai-team.md`（Task 1–6、8–10 实施；Task 7 新装引导模板入口按用户裁定撤出本分支）。**本条目记分支 `feat/builtin-shanhai-team` 的全部产出**（自 `16eb7b51` 起；代码与用例的首末提交 `e1fb1228` … `3a95bd2b`）。**用户裁定**（2026-12-01，实施期）：① 预置就位机制由「TeamsPanel 一键按钮 + PresetTeamDialog」改为「**启动自动预置**」——不加任何创建入口，团队以预置方式自动就位，renderer 团队面零改动；编排层按 `TeamRoster` 阵容数据化泛化（为「插件递送预置团队」铺路，留后续独立 spec）；② 预置成员按**平台标准在线语义**加入（与用户自建团队成员同待遇），弃用「不预启动 runtime」设想；③ 新装首会话时机缺口选 B——`onboarding:applyPlan` 落库后对**该工作空间**补跑一次幂等预置，且**应答前 await**（消灭 renderer 应答后立即 `listTeams` 的竞态）；④ Task 7 引导模板入口撤出本分支（入口引导后续有重构任务，模板入口与团队行随重构实现），`OnboardingPlan.teamName / teamIcon` 双字段能力保留。**与既有文档的关系**：`docs/specs/2026-11-09-dev-team-plugin-design.md` 标 superseded（本设计取代）；不改变 11-26 自主主 agent 设计与 11-29 派发链设计的任何语义。
