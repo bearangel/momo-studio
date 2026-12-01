@@ -357,6 +357,14 @@ function assemblePresetTeam(workspaceId: string, roster: TeamRoster, bindings: P
 - **新装双团队并存（2026-12-01 收尾发现，接受为已知限制）**：引导方案 ≥2 成员时 applyPlan 仍按 v25 既有行为自动建 `${ws名}团队`，触发面② 再预置「山海小队」——新装用户首会话可能同时看到两支团队。裁定接受：多团队是设计能力非错误态；压制方案自动建队会删既有 v25 行为；叠加语义与「预设全员可得」自洽；组合问题属入口引导重构域（随 §7.1 移交情报一并处理）
 - 团队名「山海小队」在建团幂等判定里是**字符串匹配**，且预置 flag 一次性：用户删团队 / 改名后 bootstrap 不复活、不再建（改名视为放弃预置语义）；不做「预置团队标记」列
 
+### 11.1 遗留与移交（终审 + 真机验收收口，2026-12-01）
+
+- **M-1 幂等匹配不 trim**（`preset-team.ts` 同名查找用原文比对，`createTeam` 落库前 trim）：`SHANHAI_ROSTER` 不可达；`TeamRoster` 泛化到插件递送后必达——**移交插件团队 spec**，修法为匹配两侧 `.trim()` 或 `assertRosterShape` 拒绝首尾空白
+- **M-2 `teams(workspace_id, name)` 无 UNIQUE**：当前双触发面时序上不可能重叠（①在 IPC 注册前跑完、②是单次调用）；多触发源（插件）后重新暴露——**移交插件团队 spec**（部分唯一索引需先处理存量同名行）
+- **catalog 版本元数据漂移（P3，验收发现）**：`catalog.json` 的 general-assistant 条目 version 停在 2.1.0，与 YAML/DB 2.5.0 不一致（既有漂移，非本分支引入）——资源库详情「状态」列显示 catalog 版本；随 catalog 维护节奏统一
+- catalog↔YAML name/description/icon 漂移锁（终审判「留」的好增量）、逐字锁升级为整块 toContain——均为测试增强项，无行为面
+- 真机验收报告：`.omo/qa-reports/2026-12-01-shanhai-team/`（gitignored，随 worktree 存活；核心结论已录台账与本文）
+
 ## 12. 实施拆分建议
 
 - **P1 资源与再同步**：3 份 YAML + catalog 3 项 + general-assistant.yaml 2.5.0 增补 + builtin-shanhai 测试——纯加文件 + 一处既有文件改版，全消费面即刻生效（可先手动组队尝鲜）
