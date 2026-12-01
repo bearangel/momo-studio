@@ -9,7 +9,9 @@ import {
   getPresetModel,
   parseThinkingConfig,
   isThinkingRequest,
+  MODEL_KINDS,
 } from '../../src/main/llm/provider-presets';
+import type { ModelKind } from '../../src/main/llm/provider-presets';
 
 const WIRES = ['toggle', 'toggle-effort', 'effort', 'anthropic-budget'];
 
@@ -84,5 +86,42 @@ describe('查找与解析', () => {
     expect(isThinkingRequest({ wire: 'effort', kind: 'effort', mode: 'on', effort: 'low' })).toBe(true);
     expect(isThinkingRequest({ wire: 'bad', kind: 'effort', mode: 'on', effort: 'low' })).toBe(false);
     expect(isThinkingRequest(undefined)).toBe(false);
+  });
+});
+
+describe('ModelKind 用途类别词汇（kind 能力位）', () => {
+  it('ModelKind 值域恰为三值', () => {
+    // 编译期值域锁：ModelKind 增删任一值，此映射缺属性/多属性在 typecheck 层报错
+    const domain: Record<ModelKind, true> = { chat: true, embedding: true, rerank: true };
+    expect(MODEL_KINDS).toEqual(Object.keys(domain));
+  });
+
+  // T3 回补：一致性守卫——每个 embedding/rerank 预设条目显式带 kind，且 id 匹配
+  // lookupKindByName 正则（依赖 T3 的名字正则函数，届时反向锁预设条目不漂移）
+
+  it('kind 显式标注只用于 embedding/rerank（chat 靠 resolve 缺省，不带 kind）', () => {
+    for (const p of PROVIDER_PRESETS) {
+      for (const m of p.models) {
+        if (m.kind !== undefined) expect(['embedding', 'rerank']).toContain(m.kind);
+      }
+    }
+  });
+
+  it('直连商 embedding/rerank 条目存在且窗口/输出为正数', () => {
+    const wanted: ReadonlyArray<readonly [string, string, ModelKind]> = [
+      ['zhipu', 'embedding-3', 'embedding'],
+      ['openai', 'text-embedding-3-small', 'embedding'],
+      ['openai', 'text-embedding-3-large', 'embedding'],
+      ['dashscope', 'text-embedding-v3', 'embedding'],
+      ['dashscope', 'text-embedding-v4', 'embedding'],
+      ['dashscope', 'gte-rerank-v2', 'rerank'],
+    ];
+    for (const [key, id, kind] of wanted) {
+      const m = getPresetModel(key, id);
+      expect(m, `${key}/${id} 应在预设表`).not.toBeNull();
+      expect(m?.kind, `${key}/${id} 应显式标注 kind`).toBe(kind);
+      expect(m?.contextWindow, `${key}/${id} 窗口应为正数`).toBeGreaterThan(0);
+      expect(m?.outputTokens, `${key}/${id} 输出应为正数`).toBeGreaterThan(0);
+    }
   });
 });

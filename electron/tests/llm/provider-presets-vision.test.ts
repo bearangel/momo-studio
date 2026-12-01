@@ -20,6 +20,8 @@ const EXPECTED_VISION: Record<string, Record<string, boolean | undefined>> = {
     'glm-4.5': undefined,
     'glm-4.6v': true,
     'glm-4.6v-flash': true,
+    // 2026-12-01 kind 能力位补录：embedding 条目不打 vision 标（无图片输入）
+    'embedding-3': undefined,
   },
   deepseek: {
     'deepseek-v4-pro': undefined,
@@ -35,6 +37,10 @@ const EXPECTED_VISION: Record<string, Record<string, boolean | undefined>> = {
   dashscope: {
     'qwen3-max': true,
     'qwen-plus': true,
+    // 2026-12-01 kind 能力位补录：embedding/rerank 条目不打 vision 标（无图片输入）
+    'text-embedding-v3': undefined,
+    'text-embedding-v4': undefined,
+    'gte-rerank-v2': undefined,
   },
   'volcano-ark': {
     'doubao-seed-1-6-250615': true,
@@ -46,6 +52,9 @@ const EXPECTED_VISION: Record<string, Record<string, boolean | undefined>> = {
     'gpt-5-mini': true,
     'gpt-4.1': true,
     'gpt-4o': true,
+    // 2026-12-01 kind 能力位补录：embedding 条目不打 vision 标（无图片输入）
+    'text-embedding-3-small': undefined,
+    'text-embedding-3-large': undefined,
   },
   anthropic: {
     'claude-opus-4-5': true,

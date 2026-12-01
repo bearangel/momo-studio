@@ -1046,12 +1046,19 @@ export interface ThinkingConfig {
   effort: string | null;
 }
 
+/** 模型用途类别（与 electron 端 llm/provider-presets 的 ModelKind 结构对齐） */
+export type ModelKind = 'chat' | 'embedding' | 'rerank';
+
 export interface PresetModel {
   id: string;
   contextWindow: number;
   outputTokens: number;
   reasoning: ReasoningCapability;
   thinkingWire?: ThinkingWire;
+  /** 支持图片输入（缺省 false）——补齐与 electron 端 PresetModel 的既有漂移 */
+  vision?: boolean;
+  /** 用途类别（缺省 'chat'；显式标注仅 embedding/rerank 需要） */
+  kind?: ModelKind;
 }
 
 export interface ProviderPreset {

@@ -7,9 +7,17 @@
 // 数字查证：全部 15 家已于 2026-09-09 按官方文档复核（zhipu/deepseek/moonshot/
 // openai/anthropic 见 spec 附录 A；xai/gemini/dashscope/volcano-ark/mistral/groq
 // 六家来源与分歧见各条目行内注释）。
+// 2026-12-01 增补（kind 能力位）：ModelKind 词汇 + 直连商 embedding/rerank 条目，
+// 各条目来源 URL 见行内注释（查证才录，数字以官方页为准）。
 
 /** 思维模式 wire 方言：决定请求体注入格式（spec §5.2 映射表） */
 export type ThinkingWire = 'toggle' | 'toggle-effort' | 'effort' | 'anthropic-budget';
+
+/** 模型用途类别词汇表（kind 能力位）：chat=对话补全、embedding=向量检索、rerank=相关性重排 */
+export type ModelKind = 'chat' | 'embedding' | 'rerank';
+
+/** ModelKind 的运行时镜像（值域恰为三值）——值域测试 / 校验名单共用，勿散落第三份 */
+export const MODEL_KINDS: readonly ModelKind[] = ['chat', 'embedding', 'rerank'];
 
 /** 模型思维模式能力词汇表（Cherry Studio ReasoningControl 精髓子集） */
 export type ReasoningCapability =
@@ -43,6 +51,8 @@ export interface PresetModel {
   thinkingWire?: ThinkingWire;
   /** 支持图片输入（缺省 false）——spec 2026-09-26-image-input-multimodal §3 能力表 */
   vision?: boolean;
+  /** 用途类别（缺省 'chat'——resolve 链的预设层结论；显式标注仅 embedding/rerank 需要） */
+  kind?: ModelKind;
 }
 
 /** 供应商预设条目 */
@@ -84,6 +94,10 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
       // GLM-V 视觉主线（spec §3.2）：输出上限官方未公布，保守档，用户可覆盖
       { id: 'glm-4.6v', contextWindow: 131_072, outputTokens: 32_768, reasoning: NONE, vision: true },
       { id: 'glm-4.6v-flash', contextWindow: 131_072, outputTokens: 16_384, reasoning: NONE, vision: true },
+      // 2026-12-01 补录（kind 能力位）：embedding-3 官方 API 参考单条输入上限 3072 tokens
+      // （docs.bigmodel.cn/api-reference/模型-api/文本嵌入.md）；输出为向量无 token 上限，
+      // outputTokens 镜像窗口（OpenAI embedding 条目同规）
+      { id: 'embedding-3', contextWindow: 3_072, outputTokens: 3_072, reasoning: NONE, kind: 'embedding' },
     ],
   },
   {
@@ -117,6 +131,16 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
       // 32_768，目录按通用档 65_536 记录（用户覆盖列可下修）
       { id: 'qwen3-max', contextWindow: 262_144, outputTokens: 65_536, reasoning: NONE, vision: true },
       { id: 'qwen-plus', contextWindow: 1_000_000, outputTokens: 32_768, reasoning: NONE, vision: true },
+      // 2026-12-01 补录（kind 能力位）：v3/v4 官方同步接口单条输入上限 8,192 tokens
+      // （help.aliyun.com/zh/model-studio/text-embedding-synchronous-api）；输出为向量，
+      // outputTokens 镜像窗口（OpenAI embedding 条目同规）
+      { id: 'text-embedding-v3', contextWindow: 8_192, outputTokens: 8_192, reasoning: NONE, kind: 'embedding' },
+      { id: 'text-embedding-v4', contextWindow: 8_192, outputTokens: 8_192, reasoning: NONE, kind: 'embedding' },
+      // gte-rerank-v2 模型信息页上下文长度 30,000（单条 query/document 限 4,000，
+      // help.aliyun.com/zh/model-studio/gte-rerank-v2）；输出为相关性分数，outputTokens 镜像窗口。
+      // 同页另列 qwen3-rerank / qwen3.7-text-rerank：未录——各自独立模型页的上下文口径本次未查证，
+      // 表格仅给单条/请求级上限，不留猜测行
+      { id: 'gte-rerank-v2', contextWindow: 30_000, outputTokens: 30_000, reasoning: NONE, kind: 'rerank' },
     ],
   },
   {
@@ -141,6 +165,11 @@ export const PROVIDER_PRESETS: readonly ProviderPreset[] = [
       { id: 'gpt-5-mini', contextWindow: 400_000, outputTokens: 128_000, reasoning: { kind: 'effort', values: ['none', 'low', 'medium', 'high'], default: 'medium' }, vision: true },
       { id: 'gpt-4.1', contextWindow: 1_048_576, outputTokens: 32_768, reasoning: NONE, vision: true },
       { id: 'gpt-4o', contextWindow: 128_000, outputTokens: 16_384, reasoning: NONE, vision: true },
+      // 2026-12-01 补录（kind 能力位）：官方 embedding 主线，上下文 8192
+      // （platform.openai.com/docs/models/text-embedding-3-small、…-large）；输出为向量，
+      // outputTokens 镜像窗口
+      { id: 'text-embedding-3-small', contextWindow: 8_192, outputTokens: 8_192, reasoning: NONE, kind: 'embedding' },
+      { id: 'text-embedding-3-large', contextWindow: 8_192, outputTokens: 8_192, reasoning: NONE, kind: 'embedding' },
     ],
   },
   {
