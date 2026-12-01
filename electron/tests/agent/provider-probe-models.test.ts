@@ -38,9 +38,15 @@ afterEach(() => {
 describe('probeModels', () => {
   const base = { baseUrl: 'https://api.example.com/v1', apiKey: 'sk-x' } as const;
 
-  it('openai 平台：Bearer 头 + {base}/models + 升序返回', async () => {
+  it('openai 平台：Bearer 头 + {base}/models + 升序返回（带 kind 标注）', async () => {
     const r = await probeModels({ ...base, platform: 'openai' });
-    expect(r).toEqual({ models: ['m-a', 'm-b'], truncated: false });
+    expect(r).toEqual({
+      models: [
+        { id: 'm-a', kind: null },
+        { id: 'm-b', kind: null },
+      ],
+      truncated: false,
+    });
     expect(fetched[0]!.url).toBe('https://api.example.com/v1/models');
     const h = fetched[0]!.init!.headers as Record<string, string>;
     expect(h['Authorization']).toBe('Bearer sk-x');
@@ -100,5 +106,51 @@ describe('probeModels', () => {
     await expect(
       probeModels({ baseUrl: '  ', apiKey: 'sk-x', platform: 'openai' }),
     ).rejects.toThrow(/不能为空/);
+  });
+
+  // kind 能力位 spec §6.1：引导页只用 kind 标注候选行，vision 不下发——
+  // 契约形状必须恰为 { id, kind }（多带字段会与 renderer 侧 T7 镜像漂移）。
+  it('返回 kind 标注（名字正则兜底）且不含 vision 字段', async () => {
+    vi.stubGlobal(
+      'fetch',
+      async () =>
+        new Response(
+          JSON.stringify({
+            data: [
+              { id: 'text-embedding-3-small', architecture: { input_modalities: ['image'] } },
+              { id: 'm-a' },
+              { id: 'acme/rank-v2', architecture: { output_modalities: ['rerank'] } },
+            ],
+          }),
+          { status: 200 },
+        ),
+    );
+    const r = await probeModels({ ...base, platform: 'openai' });
+    expect(r.models).toEqual([
+      { id: 'acme/rank-v2', kind: 'rerank' },
+      { id: 'm-a', kind: null },
+      { id: 'text-embedding-3-small', kind: 'embedding' },
+    ]);
+    // 每条恰为两个键（vision 被裁掉，不是恰好为 null）
+    for (const m of r.models) expect(Object.keys(m)).toEqual(['id', 'kind']);
+  });
+
+  it('截断后条目形态不变（升序截前 200，truncated:true）', async () => {
+    vi.stubGlobal(
+      'fetch',
+      async () =>
+        new Response(
+          JSON.stringify({
+            data: Array.from({ length: 300 }, (_, i) => ({ id: `m-${i}` })),
+          }),
+          { status: 200 },
+        ),
+    );
+    const r = await probeModels({ ...base, platform: 'openai' });
+    expect(r.truncated).toBe(true);
+    expect(r.models).toHaveLength(200);
+    expect(r.models[0]).toEqual({ id: 'm-0', kind: null });
+    // 截断后条目形态不变（每条仍是 { id, kind }）
+    for (const m of r.models) expect(Object.keys(m)).toEqual(['id', 'kind']);
   });
 });

@@ -123,15 +123,20 @@ export function registerProviderHandlers(): void {
 
   ipcMain.handle('provider:listModels', (_e, id: string) => listProviderModels(id));
 
-  ipcMain.handle('provider:addModel', (_e, id: string, modelId: string, hint?: { kind?: ModelKind | null }) => {
-    // 拉取标注 hint（kind 能力位 spec §5.3）：无 hint 保持既有两参调用形态；
-    // 带 hint 时透传到 upsert 第五参——新行落值、既有行零写的判定在 crud 层
-    if (hint === undefined) {
-      upsertProviderModel(id, modelId);
-      return;
-    }
-    upsertProviderModel(id, modelId, undefined, undefined, hint);
-  });
+  // 拉取标注 hint（kind 能力位 spec §5.3 / §6.2）：无 hint 保持既有两参调用形态；
+  // 带 hint 时 kind 透传第五参、vision 透传第四参（三态）——新行落值、既有行零写的
+  // 判定在 crud 层。vision=null / 缺省视同「未决定」（undefined → INSERT 落 NULL 走预设）。
+  ipcMain.handle(
+    'provider:addModel',
+    (_e, id: string, modelId: string, hint?: { kind?: ModelKind | null; vision?: boolean | null }) => {
+      if (hint === undefined) {
+        upsertProviderModel(id, modelId);
+        return;
+      }
+      const vision = hint.vision === true ? true : hint.vision === false ? false : undefined;
+      upsertProviderModel(id, modelId, undefined, vision, hint);
+    },
+  );
 
   ipcMain.handle('provider:setModelEnabled', (_e, id: string, modelId: string, enabled: boolean) => {
     setProviderModelEnabled(id, modelId, enabled);

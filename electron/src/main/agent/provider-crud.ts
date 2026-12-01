@@ -574,6 +574,19 @@ export function removeProviderModel(providerId: string, modelId: string): void {
 
 // ─── 远端模型列表拉取（Task 6 + 2026-11-13 T1 共享底层）─────────────────────
 
+/**
+ * 远端拉取的模型能力标注（kind 能力位 spec §6.1）。远端标注是「尽力而为」层：
+ * 识别得了的字段取真值，识别不了的一律 null（不猜）——由后端 resolve 链
+ * （列 → 预设表 → 名字正则 → 缺省 chat）兜底。
+ */
+export interface RemoteModelHint {
+  id: string;
+  /** 用途类别：architecture.output_modalities 优先，未给结论才走名字正则；解析不出 = null */
+  kind: ModelKind | null;
+  /** 视觉输入：仅 architecture.input_modalities 明确含 'image' 时为 true，其余 null */
+  vision: boolean | null;
+}
+
 /** 平台请求头分派（spec 2026-11-13 §3.2）：openai=Bearer；anthropic=x-api-key+version */
 function modelEndpointHeaders(apiKey: string, platform: string): Record<string, string> {
   if (platform === 'anthropic') {
@@ -583,16 +596,55 @@ function modelEndpointHeaders(apiKey: string, platform: string): Record<string, 
 }
 
 /**
- * 共享底层：GET {base}/models 拉取模型 id 列表（OpenAI 兼容 data[].id 形状）。
+ * 判定 architecture 的某个 modality 列表是否含指定 token。
+ * 坏形状一律视为「不含」（架构缺失 / 非对象 / 字段非数组 / 元素非字符串）——
+ * 各家兼容层质量参差，识别不了的形态忽略，不能让整次拉取炸掉（spec §6.1）。
+ */
+function hasModality(architecture: unknown, field: string, token: string): boolean {
+  if (typeof architecture !== 'object' || architecture === null) return false;
+  const list = (architecture as Record<string, unknown>)[field];
+  return Array.isArray(list) && list.includes(token);
+}
+
+/**
+ * 单条目能力解析（spec §6.1，尽力而为）：
+ *   output_modalities 含 'embeddings' → embedding；含 'rerank' → rerank；
+ *   否则含 'text' → chat（同一列表可能并存，用途族取更具体的那个）；
+ *   三态都不含（含 architecture 缺失）= 架构无结论 → 名字正则兜底
+ *   （lookupKindByName 与 resolve 链共用同一函数，只判 embedding / rerank）。
+ *   input_modalities 含 'image' → vision=true；其余（含给出但不含 image）→ null（不猜）。
+ * 其余字段（context_length / pricing 等）全忽略——本任务 scope 只做 kind / vision 标注。
+ */
+function parseRemoteHint(item: Record<string, unknown>, id: string): RemoteModelHint {
+  const architecture = item.architecture;
+  let kind: ModelKind | null = null;
+  if (hasModality(architecture, 'output_modalities', 'embeddings')) {
+    kind = 'embedding';
+  } else if (hasModality(architecture, 'output_modalities', 'rerank')) {
+    kind = 'rerank';
+  } else if (hasModality(architecture, 'output_modalities', 'text')) {
+    kind = 'chat';
+  }
+  if (kind === null) kind = lookupKindByName(id);
+  const vision = hasModality(architecture, 'input_modalities', 'image') ? true : null;
+  return { id, kind, vision };
+}
+
+/**
+ * 共享底层：GET {base}/models 拉取模型列表（OpenAI 兼容 data[].id 形状）+ 能力标注。
  * URL 校验 + 协议白名单（http/https）+ 非本机 http 放行 warn + 平台头分派 + 解析。
  * timeoutMs 缺省不超时（fetchRemoteModels 现行行为）；probeModels 传 10s（真中断）。
+ *
+ * 条目容忍线（Review Focus 1）：null / 非对象条目跳过——能力字段无从解析，且各家
+ * 兼容层质量参差，一条坏数据不该让整次拉取失败；但**对象条目缺字符串 id 维持现状
+ * 抛错**（形状不符是端点契约错误，不是单条脏数据）。
  */
 export async function fetchModelIdsFromEndpoint(
   baseUrl: string,
   apiKey: string,
   platform: string,
   timeoutMs?: number,
-): Promise<string[]> {
+): Promise<RemoteModelHint[]> {
   let parsed: URL;
   try {
     parsed = new URL(baseUrl);
@@ -633,15 +685,17 @@ export async function fetchModelIdsFromEndpoint(
     if (!Array.isArray(data)) {
       throw new Error('响应格式不符合 /models 约定（缺少 data 数组）');
     }
-    const ids: string[] = [];
+    const models: RemoteModelHint[] = [];
     for (const item of data) {
+      // null / 非对象条目：跳过（不解析能力字段，也不炸整次拉取）
+      if (typeof item !== 'object' || item === null) continue;
       const id = (item as { id?: unknown }).id;
       if (typeof id !== 'string' || id.length === 0) {
         throw new Error('响应格式不符合 /models 约定（data 条目缺少字符串 id）');
       }
-      ids.push(id);
+      models.push(parseRemoteHint(item as Record<string, unknown>, id));
     }
-    return ids;
+    return models;
   } catch (err) {
     if (ctrl?.signal.aborted) {
       throw new Error('获取模型列表超时（10 秒），请重试或手输模型名');
@@ -658,7 +712,7 @@ export async function fetchModelIdsFromEndpoint(
  * 失败（网络 / 非 2xx / 非 JSON / 形状不符 / ghost provider）一律抛错，
  * 由 IPC 层转成 renderer 可见的 error。
  */
-export async function fetchRemoteModels(providerId: string): Promise<string[]> {
+export async function fetchRemoteModels(providerId: string): Promise<RemoteModelHint[]> {
   const provider = getProvider(providerId);
   if (!provider) throw new Error(`供应商不存在: ${providerId}`);
   const apiKey = await getProviderApiKey(providerId);
@@ -673,24 +727,26 @@ const PROBE_MODELS_TIMEOUT_MS = 10_000;
  * 未落库先拉模型列表（引导表单帮填，spec 2026-11-13 §3.2）：零副作用——
  * 不写 DB / keychain，key 即用即弃；与 fetchRemoteModels 共享同一底层，
  * 端点拼接与请求头永远一致。返回升序去重前的稳定排序 + 截断标志。
+ * 条目形态只带 { id, kind }：引导页只用 kind 标注候选行，vision 不下发
+ * （kind 能力位 spec §6.1 的 probe 契约）。
  */
 export async function probeModels(input: {
   baseUrl: string;
   apiKey: string;
   platform: 'openai' | 'anthropic';
-}): Promise<{ models: string[]; truncated: boolean }> {
+}): Promise<{ models: Array<{ id: string; kind: ModelKind | null }>; truncated: boolean }> {
   if (!input.baseUrl.trim() || !input.apiKey.trim()) {
     throw new Error('baseUrl 与 API Key 不能为空');
   }
-  const ids = await fetchModelIdsFromEndpoint(
+  const hints = await fetchModelIdsFromEndpoint(
     input.baseUrl.trim(),
     input.apiKey,
     input.platform,
     PROBE_MODELS_TIMEOUT_MS,
   );
-  const sorted = [...ids].sort((a, b) => a.localeCompare(b));
+  const sorted = [...hints].sort((a, b) => a.id.localeCompare(b.id));
   return {
-    models: sorted.slice(0, PROBE_MODELS_LIMIT),
+    models: sorted.slice(0, PROBE_MODELS_LIMIT).map(({ id, kind }) => ({ id, kind })),
     truncated: sorted.length > PROBE_MODELS_LIMIT,
   };
 }

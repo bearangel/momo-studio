@@ -18,9 +18,9 @@ const { ipcHandlers, crudMocks, fetchMock } = vi.hoisted(() => {
       deleteProvider: vi.fn(async () => undefined),
       setDefaultProvider: vi.fn(() => undefined),
       getProviderApiKey: vi.fn(async () => 'sk-secret'),
-      fetchRemoteModels: vi.fn(async () => ['m1', 'm2']),
+      fetchRemoteModels: vi.fn(async () => [{ id: 'm1', kind: null, vision: null }]),
       listProviderModels: vi.fn(() => []),
-      upsertProviderModel: vi.fn(() => undefined),
+      upsertProviderModel: vi.fn((..._args: unknown[]) => undefined),
       setProviderModelEnabled: vi.fn(() => undefined),
       setProviderModelKind: vi.fn(() => undefined),
       removeProviderModel: vi.fn(() => undefined),
@@ -115,10 +115,13 @@ describe('provider-ipc CRUD 委托', () => {
 });
 
 describe('provider-ipc 模型列表通道（Task 6）', () => {
-  it('provider:fetchModels → fetchRemoteModels(id) 返回 string[]', async () => {
+  it('provider:fetchModels → fetchRemoteModels(id) 返回能力标注数组', async () => {
+    crudMocks.fetchRemoteModels.mockResolvedValueOnce([
+      { id: 'm1', kind: 'chat', vision: true },
+    ] as never);
     const res = await ipcHandlers.get('provider:fetchModels')!({} as never, 'p1');
     expect(crudMocks.fetchRemoteModels).toHaveBeenCalledWith('p1');
-    expect(res).toEqual(['m1', 'm2']);
+    expect(res).toEqual([{ id: 'm1', kind: 'chat', vision: true }]);
   });
 
   it('provider:listModels → listProviderModels(id)', () => {
@@ -143,6 +146,40 @@ describe('provider-ipc 模型列表通道（Task 6）', () => {
     expect(crudMocks.upsertProviderModel).toHaveBeenCalledWith(
       'p1', 'text-embedding-3-large', undefined, undefined, { kind: 'embedding' },
     );
+  });
+
+  // hint.vision 透传（T5 遗留，T6 接线）：三态——true/false 落第 4 参显式值，
+  // 缺省 / null 视同未决定（undefined → INSERT 落 NULL 走预设表）。
+  it('provider:addModel hint.vision=true/false → 第 4 参 vision 显式 true/false', async () => {
+    await ipcHandlers.get('provider:addModel')!({} as never, 'p1', 'm-v', {
+      kind: 'chat', vision: true,
+    });
+    let args = crudMocks.upsertProviderModel.mock.calls.at(-1)!;
+    expect(args[3]).toBe(true);
+
+    await ipcHandlers.get('provider:addModel')!({} as never, 'p1', 'm-v2', {
+      kind: 'chat', vision: false,
+    });
+    args = crudMocks.upsertProviderModel.mock.calls.at(-1)!;
+    expect(args[3]).toBe(false);
+  });
+
+  it('provider:addModel hint 缺 vision / vision=null → 第 4 参 undefined（落 NULL 走预设）', async () => {
+    await ipcHandlers.get('provider:addModel')!({} as never, 'p1', 'm-n', { kind: 'embedding' });
+    let args = crudMocks.upsertProviderModel.mock.calls.at(-1)!;
+    expect(args[3]).toBeUndefined();
+    expect(args[4]).toEqual({ kind: 'embedding' });
+
+    await ipcHandlers.get('provider:addModel')!({} as never, 'p1', 'm-n2', {
+      kind: 'chat', vision: null,
+    });
+    args = crudMocks.upsertProviderModel.mock.calls.at(-1)!;
+    expect(args[3]).toBeUndefined();
+  });
+
+  it('provider:addModel 完全无 hint → 保持既有两参调用形态', async () => {
+    await ipcHandlers.get('provider:addModel')!({} as never, 'p1', 'm-plain');
+    expect(crudMocks.upsertProviderModel.mock.calls.at(-1)).toEqual(['p1', 'm-plain']);
   });
 
   it('provider:setModelKind → setProviderModelKind(id, modelId, kind)，null（清除）原样透传', async () => {
