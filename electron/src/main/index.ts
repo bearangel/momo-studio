@@ -123,8 +123,9 @@ if (!app.requestSingleInstanceLock()) {
 
       // 山海小队启动自动预置（spec 2026-11-30-builtin-shanhai-team §7.2，修订 2026-12-01）：
       // 对每个工作空间幂等预置（一次性 flag；无模型绑定来源则跳过、下次启动重试）。
-      // 纯 DB 操作、不预启动 runtime（成员懒加载）；须在窗口创建前跑完，renderer 首次
-      // listTeams 即见团队——故 await（毫秒级 DB 写）。失败只 warn 不阻塞启动：
+      // 纯 DB 操作、不碰 runtime——成员按平台标准在线语义加入（addMember 默认），由下方
+      // initTaskDrivenRuntime 与用户自建团队的成员同待遇恢复；须在窗口创建前跑完，renderer
+      // 首次 listTeams 即见团队——故 await（毫秒级 DB 写）。失败只 warn 不阻塞启动：
       // 函数内按工作空间 try/catch，此处外层兜底是双保险（与上方再同步同风格）
       try {
         await ensureShanhaiTeamsBootstrapped();

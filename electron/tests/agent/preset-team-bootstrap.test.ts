@@ -13,7 +13,10 @@
 //   8. ws 默认 agent 的绑定悬空（provider 已删 / modelName 空）→ 回退全局默认
 //   9. 多工作空间：一个组装失败不拖累其余（失败者 flag 未置、其余照常就位）
 //  10. flag 畸形值按未置处理（容错读，重跑经同名幂等收敛）
-//  11. 结构锁：bootstrap 不预启动 runtime；index.ts 在 syncBuiltinPresetVersions 之后接线
+//  11. 结构锁：bootstrap 不预启动 runtime、不改写 last_running；index.ts 在 syncBuiltinPresetVersions 之后接线
+//  12. 成员运行意图不被 bootstrap 改写：新成员保持 addMember 平台默认在线意图（控制器裁定
+//      2026-12-01：与用户自建团队同待遇；在线标记是可见性语义，不是本步骤的运行时承诺），
+//      既有成员在线 / 离线原样
 //
 // 保真度（momo-test-rules）：真 DB + 真 YAML + 真编排层——assemblePresetTeam 经
 // vi.mock(importOriginal) 包成透传 vi.fn（行为不变），只用于调用计数与失败注入；
@@ -261,16 +264,16 @@ describe('ensureShanhaiTeamsBootstrapped — 绑定来源回退链', () => {
     // 既有默认 agent 不被墨墨覆盖
     expect(getWorkspace(WS_ID)?.defaultAgentInstanceId).toBe(picked);
 
-    // 不预启动 runtime 落到数据上：本次新加入的四名成员初始为「离线」（last_running=0）——
-    // 否则列默认 1 会让同一次启动里稍后的 initTaskDrivenRuntime 按在线逐个预热 WarmPool。
-    // 既有默认 agent（非本次新加入）的运行意图不碰（addMember 列默认 = 在线）
+    // 平台标准在线语义（控制器裁定 2026-12-01）：本次新加入的四名成员保持 addMember 的列默认
+    //（last_running=1），与用户自建团队的成员同待遇——bootstrap 不写 last_running；既有默认
+    // agent 的运行意图同样不碰
     const membersAfter = listMembers(WS_ID);
     const presetMembers = membersAfter.filter((m) =>
       SHANHAI_ROSTER.memberSlugs.some((slug) => memberDefId(slug) === m.agentDefinitionId),
     );
     expect(presetMembers).toHaveLength(4);
     for (const m of presetMembers) {
-      expect(m.lastRunning, `${m.agentDefinitionId} 应为离线`).toBe(false);
+      expect(m.lastRunning, `${m.agentDefinitionId} 应为平台默认在线意图`).toBe(true);
     }
     expect(membersAfter.find((m) => m.instanceId === picked)?.lastRunning).toBe(true);
 
@@ -440,10 +443,10 @@ describe('ensureShanhaiTeamsBootstrapped — 同名命中与失败', () => {
   });
 });
 
-// ── 不预启动 runtime 落到数据上：本次新加入的成员初始「离线」（design §7.2「自动拉起离线成员」）──
-describe('ensureShanhaiTeamsBootstrapped — 成员初始离线（懒加载）', () => {
-  it('只把本次新加入的成员置离线：既有在线成员（状态表第三行，墨墨已在 ws）的运行意图不碰', async () => {
-    // 真实用户路径：墨墨已启用并加入工作空间（addMember 列默认 last_running=1 = 在线）、设为默认
+// ── 平台标准在线语义（控制器裁定 2026-12-01）：bootstrap 完全不写 last_running，新成员保持 addMember 列默认 ──
+describe('ensureShanhaiTeamsBootstrapped — 成员运行意图不被 bootstrap 改写', () => {
+  it('本次新加入的成员保持 addMember 默认在线意图；既有成员（状态表第三行，墨墨已在 ws）原样', async () => {
+    // 真实用户路径：墨墨已启用并加入工作空间（列默认 last_running=1）、设为默认
     const seeded = await enablePresetWithJoin({
       slug: SHANHAI_ROSTER.leaderSlug,
       modelProviderId: 'prov-a',
@@ -460,17 +463,37 @@ describe('ensureShanhaiTeamsBootstrapped — 成员初始离线（懒加载）',
     expect(members).toHaveLength(4);
     const momo = members.find((m) => m.agentDefinitionId === memberDefId(SHANHAI_ROSTER.leaderSlug));
     expect(momo?.instanceId).toBe(seeded.member!.instanceId);
-    expect(momo?.lastRunning, '既有墨墨成员的运行意图不碰').toBe(true);
+    expect(momo?.lastRunning).toBe(true);
     const joinedNow = members.filter((m) => m.agentDefinitionId !== memberDefId(SHANHAI_ROSTER.leaderSlug));
     expect(joinedNow).toHaveLength(3);
+    // 与用户自建团队同待遇：addMember 默认即在线意图，bootstrap 不另置离线（在线标记是可见性
+    // 语义——@ 提及菜单 / 在线徽标只列在线成员；恢复预热归 initTaskDrivenRuntime 的既有机制）
     for (const m of joinedNow) {
-      expect(m.lastRunning, `${m.agentDefinitionId} 本次新加入应为离线`).toBe(false);
+      expect(m.lastRunning, `${m.agentDefinitionId} 本次新加入应为平台默认在线意图`).toBe(true);
     }
     // 墨墨绑定保持既有（momo-model），不被来源绑定覆盖
     expect(getAgentDefinition(memberDefId(SHANHAI_ROSTER.leaderSlug))?.modelName).toBe('momo-model');
   });
 
-  it('失败重试路径同样落离线：首次 YAML 缺失失败 → 恢复后就位的四名成员均为离线', async () => {
+  it('既有成员被用户停成离线 → bootstrap 不把它改回在线（运行意图是用户的处置）', async () => {
+    const seeded = await enablePresetWithJoin({
+      slug: SHANHAI_ROSTER.leaderSlug,
+      modelProviderId: 'prov-a',
+      modelName: 'momo-model',
+      joinWorkspaceId: WS_ID,
+      setAsDefault: true,
+    });
+    // 用户曾手动停止墨墨（stopAgentRuntime 的同款语句）
+    getDb().prepare('UPDATE workspace_agent_members SET last_running = 0 WHERE instance_id = ?').run(seeded.member!.instanceId);
+
+    const summary = await ensureShanhaiTeamsBootstrapped();
+
+    expect(summary.created).toEqual([WS_ID]);
+    const momo = listMembers(WS_ID).find((m) => m.instanceId === seeded.member!.instanceId);
+    expect(momo?.lastRunning, '既有离线成员的运行意图不碰').toBe(false);
+  });
+
+  it('失败重试路径同样不碰运行意图：首次 YAML 缺失失败 → 恢复后就位的四名成员均为平台默认', async () => {
     await seedDefaultAgent(WS_ID, 'def-user-pick', 'user-pick', { providerId: 'prov-a', modelName: 'user-model' });
     setBuiltinAgentsDir(path.join(tmpRoot, 'agents-missing'));
     await expect(ensureShanhaiTeamsBootstrapped()).resolves.toMatchObject({ failed: [WS_ID] });
@@ -482,7 +505,7 @@ describe('ensureShanhaiTeamsBootstrapped — 成员初始离线（懒加载）',
       SHANHAI_ROSTER.memberSlugs.some((slug) => memberDefId(slug) === m.agentDefinitionId),
     );
     expect(presetMembers).toHaveLength(4);
-    expect(presetMembers.every((m) => !m.lastRunning)).toBe(true);
+    expect(presetMembers.every((m) => m.lastRunning)).toBe(true);
   });
 });
 
@@ -490,15 +513,15 @@ describe('ensureShanhaiTeamsBootstrapped — 成员初始离线（懒加载）',
 describe('结构锁', () => {
   const SRC_MAIN = path.resolve(__dirname, '../../src/main');
 
-  it('11a. bootstrap 不预启动 runtime：源码（去注释后）零 runtime 启动链引用（纯 DB 操作，成员懒加载）', () => {
+  it('11a. bootstrap 不预启动 runtime、不改写运行意图：源码（去注释后）零 runtime 启动链引用、零 last_running 写（纯 DB 组装）', () => {
     const raw = fs.readFileSync(path.join(SRC_MAIN, 'agent/preset-team-bootstrap.ts'), 'utf8');
-    // 只查代码不查注释：头注要解释「为什么不启动」（会点名启动链符号），锁的是真引用
+    // 只查代码不查注释：头注要解释「为什么不启动 / 不写 last_running」（会点名符号），锁的是真引用
     const src = raw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-    for (const token of ['runtime-registry', 'startAgentRuntime', 'buildSpawnOpts', 'resolveApiKey', 'ensureMemberRuntime']) {
+    for (const token of ['runtime-registry', 'startAgentRuntime', 'buildSpawnOpts', 'resolveApiKey', 'ensureMemberRuntime', 'last_running']) {
       expect(src, `bootstrap 代码不得引用 ${token}`).not.toContain(token);
     }
     // 对照：去注释确有生效（原始文本含头注点名的符号），防 strip 正则失效把锁变成空锁
-    expect(raw).toContain('startAgentRuntime');
+    expect(raw).toContain('last_running');
   });
 
   it('11b. index.ts 在 syncBuiltinPresetVersions 之后接线启动预置，且调用点带 try/catch', () => {

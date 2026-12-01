@@ -14,10 +14,10 @@
 //      → flag 置位；抛错 → 不置位（下次启动重试）
 // 一次性语义：flag 置位后永不再跑——用户删团队 / 改名是他对工作空间的处置，系统不复活、
 // 不纠缠。后建工作空间在下次启动经同一步骤就位。
-// 不预启动 runtime：成员运行时保持懒加载——首次接待 / 派发时 RouterService 经 ensureRunner
-// 自动拉起离线成员（v25 Task 9 既有机制），本步骤纯 DB 操作。落到数据上：本次新加入的
-// 成员初始运行意图置「离线」（last_running=0；addMember 不写该列、列默认 1 = 在线，不置 0
-// 则同一次启动里稍后的 initTaskDrivenRuntime 会按在线逐个预热，等于变相预启动）。
+// 不预启动 runtime：本步骤纯 DB 操作、不碰任何 runtime——新成员与用户自建团队的成员同待遇，
+// 保持 addMember 的平台标准在线语义（last_running 列默认 1；控制器裁定 2026-12-01）：同一次
+// 启动里稍后的 initTaskDrivenRuntime 按「在线」恢复它们，受常驻上限 / 空闲回收约束，不引入
+// 特殊成本；在线标记是可见性语义（@ 提及菜单 / 在线徽标），不是本步骤的运行时承诺。
 // 模型绑定：全员取来源绑定（成员 def 已启用者按编排层状态表保持既有绑定）。
 //
 // 容错（启动不容死）：本函数永不上抛——工作空间列表读失败 / 单个工作空间组装失败都只
@@ -65,25 +65,6 @@ function markShanhaiPresetDone(workspaceId: string): void {
        ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
     )
     .run(shanhaiPresetFlagKey(workspaceId), FLAG_DONE_VALUE);
-}
-
-/**
- * 把本次新加入 ws 的成员的初始运行意图置为「离线」（last_running=0）。
- *
- * 为什么需要：addMember 不写 last_running（列默认 1 = 在线意图），而「agent 在线」的唯一
- * 权威源就是这个字段——不置 0，同一次启动里稍后的 initTaskDrivenRuntime 会按「在线」
- * 逐个建 WarmPool 预热，等于变相预启动 runtime，与 spec §7.2「不预启动 runtime、成员
- * 保持懒加载」相悖。离线成员由 RouterService 在首次接待 / 派发时经 ensureRunner 自动拉起
- * （v25 Task 9；startAgentRuntime 写回 1），之后与用户手动启动的 agent 同生命周期。
- *
- * 边界：只动本次新加入者（joinedInstanceIds）——既有成员的运行意图是用户 / 既有流程的
- * 处置，不碰。这是「刚建的行」的初始态写入，不是运行态转换：运行中的 agent 停止仍只走
- * runtime-registry 的 stopAgentRuntime（同一语句，那边带暂停任务 / 止损回执等联动）。
- */
-function markJoinedMembersOffline(instanceIds: readonly string[]): void {
-  if (instanceIds.length === 0) return;
-  const stmt = getDb().prepare('UPDATE workspace_agent_members SET last_running = 0 WHERE instance_id = ?');
-  for (const instanceId of instanceIds) stmt.run(instanceId);
 }
 
 /** 绑定来源：provider + model 两元组（编排层 bindings 的载荷部分） */
@@ -176,9 +157,7 @@ async function bootstrapWorkspace(workspace: Workspace): Promise<WorkspaceOutcom
   // 全员取同一来源绑定：已启用的 def 由编排层状态表保持既有绑定，不消费这里的值
   const bindings: PresetTeamBinding[] = SHANHAI_ROSTER.memberSlugs.map((slug) => ({ slug, ...source }));
   const result = await assemblePresetTeam(workspaceId, SHANHAI_ROSTER, bindings);
-  // 先落离线、再置 flag：置位严格在「团队就位 + 成员初始态落定」之后——任一步抛错走 catch、
-  // 不置位（下次启动经同名命中收敛后补置；补置轮 joinedInstanceIds 为空，不再碰运行意图）
-  markJoinedMembersOffline(result.joinedInstanceIds);
+  // 团队已就位（本次创建 / 同名命中）→ 置 flag。置位严格在组装成功之后：组装抛错走 catch、不置位
   markShanhaiPresetDone(workspaceId);
   return result.created ? 'created' : 'existing';
 }
