@@ -11,6 +11,7 @@ import { beforeEach, afterEach, describe, expect, it } from 'vitest';
 import { closeDb, getDb, runMigrations } from '../../src/main/storage/db';
 import {
   getMcpConfig,
+  getMcpOAuthClientConfigJson,
   registerMcpDefinition,
   setMcpEnabledDefinition,
   setMcpOAuthBinding,
@@ -256,5 +257,39 @@ describe('重新同步保留用户级状态', () => {
     expect(row?.oauthConnectionId).toBeUndefined();
     expect(row?.oauthEnvVar).toBeUndefined();
     expect(row?.enabled).toBe(true);
+  });
+
+  it('不同插件带同名 MCP：后者覆盖前者 → 不继承前者的绑定与启停', () => {
+    const mcpJson = JSON.stringify({ servers: { shared: { transport: 'streamable_http', url: 'http://127.0.0.1:9/mcp' } } });
+    const recA = mkPlugin('p-shared-a', mcpJson);
+    const recB = mkPlugin('p-shared-b', mcpJson);
+    syncPluginMcps(recA);
+    setMcpOAuthBinding('shared', 'conn-a', null);
+    setMcpEnabledDefinition('shared', false);
+
+    syncPluginMcps(recB); // 插件 B 的同名 MCP 覆盖了 A 的行
+
+    const row = getMcpConfig('shared');
+    expect(row?.oauthConnectionId).toBeUndefined();
+    expect(row?.enabled).toBe(true);
+    expect(getMcpOAuthClientConfigJson('shared')).toBeNull(); // 顺带确认设置块按既有规则（无条件保留）——此处原本就为空
+  });
+
+  it('同一插件换版本重新同步（plugin_id 不变）→ 用户状态保留', () => {
+    const rec = mkPlugin('p-shared-v', JSON.stringify({ servers: { vsvc: { transport: 'streamable_http', url: 'http://127.0.0.1:9/mcp' } } }));
+    syncPluginMcps(rec);
+    setMcpOAuthBinding('vsvc', 'conn-v', null);
+    setMcpEnabledDefinition('vsvc', false);
+    // 模拟版本更新：同一 id、目录换成 0.2.0（mkPlugin 写死 0.1.0，这里手工建目录）
+    const root = path.join(tmpRoot, 'plugins', 'installed', 'p-shared-v', '0.2.0');
+    fs.mkdirSync(root, { recursive: true });
+    fs.writeFileSync(path.join(root, 'mcp.json'), JSON.stringify({ servers: { vsvc: { transport: 'streamable_http', url: 'http://127.0.0.1:9/mcp-v2' } } }));
+    fs.writeFileSync(path.join(root, 'momo-plugin.json'), JSON.stringify({ id: 'p-shared-v', name: 'p-shared-v', version: '0.2.0', description: '', components: { mcp: './mcp.json' } }));
+    syncPluginMcps({ ...rec, version: '0.2.0', manifestJson: fs.readFileSync(path.join(root, 'momo-plugin.json'), 'utf-8') });
+
+    const row = getMcpConfig('vsvc');
+    expect(row?.url).toBe('http://127.0.0.1:9/mcp-v2');
+    expect(row?.oauthConnectionId).toBe('conn-v');
+    expect(row?.enabled).toBe(false);
   });
 });
