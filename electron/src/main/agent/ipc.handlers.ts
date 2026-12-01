@@ -56,7 +56,12 @@ import { startAgentRuntime, stopAgentRuntime } from './runtime-registry';
 import { buildSpawnOpts, resolveApiKey } from './spawn-helpers';
 import { getBuiltinSuggestionsMap } from './builtin';
 import { enablePresetWithJoin, type EnablePresetWithJoinInput } from './preset';
-import { enablePresetTeam, SHANHAI_MEMBER_SLUGS, type PresetTeamBinding } from './preset-team';
+import {
+  enablePresetTeam,
+  SHANHAI_MEMBER_SLUGS,
+  type EnablePresetTeamResult,
+  type PresetTeamBinding,
+} from './preset-team';
 import { broadcastSessionListChanged } from '../im/session-service';
 import {
   getAssignmentDeltas,
@@ -65,7 +70,7 @@ import {
 } from './assignment-capabilities';
 import { getEffectiveCapabilities } from './effective-capabilities';
 import { selectableToolCatalog } from './tools/catalog';
-import type { WorkspaceAgentMember } from './types';
+import type { AgentDefinition, WorkspaceAgentMember } from './types';
 import type { ThinkingConfig } from '../llm/provider-presets';
 
 /** agent:addMember 入参（v25 spec §5：AddMemberInput；无 role/parent；同 ws 同 def 重复加入由 UNIQUE 约束报错） */
@@ -110,6 +115,11 @@ function assertPresetTeamBindings(bindings: PresetTeamBinding[]): void {
       );
     }
   }
+}
+
+/** unknown 异常 → 可读 message（agent:enablePresetTeam 各 catch 的日志 / warning 文案共用） */
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
 }
 
 /** 注册全部 agent: / team: 命名空间的 IPC handler。在 app ready 后由 registerIpcHandlers 统一调用。 */
@@ -210,9 +220,16 @@ export function registerAgentHandlers(): void {
   // startAgentRuntime；子进程 spawn 属外部边界）。已在 ws 的成员不动其运行态。
   //
   // 契约：已落库 ⇒ 必 resolve、未启动者进 warnings。enablePresetTeam 返回后团队已在库里，
-  // 此时任何单个成员启动不了都不能拒绝整个 IPC——拒绝会让用户拿到「报错但团队已建成」，
-  // 且重试时编排层幂等返回 joinedInstanceIds=[]，未启动的成员永远不会被启动、也无提示。
-  // 所以 workspace 校验放在写入之前，落库后的循环里只剩「跳过 + warning」一条出路。
+  // 此时任何失败都不能拒绝整个 IPC——拒绝会让用户拿到「报错但团队已建成」，且重试时
+  // 编排层幂等返回 joinedInstanceIds=[]，未启动的成员永远不会被启动、也无提示。
+  // 所以两道校验（名单 / workspace）都在写入之前；写入之后只有「跳过 + warning」一条出路：
+  //   - listMembers 读失败            → 无一可启动，全部新成员各进一条 warning 后收尾
+  //   - getAgentDefinition 抛错       → 该成员跳过。不只是 DB 读：rowToDef 对
+  //                                     default_tools / default_mcps / default_skills 做
+  //                                     无容错 JSON.parse，单行坏数据即成员级故障
+  //   - def 缺失 / 缺模型绑定          → 该成员跳过（判定后跳过，刻意不进 try——见下）
+  //   - 启动链（keychain / spawn /
+  //     runtime）抛错                  → 该成员跳过
   ipcMain.handle(
     'agent:enablePresetTeam',
     async (_evt, workspaceId: string, bindings: PresetTeamBinding[]) => {
@@ -223,26 +240,64 @@ export function registerAgentHandlers(): void {
 
       const result = await enablePresetTeam(workspaceId, bindings);
       const runtimeWarnings: string[] = [];
-      /** 跳过一名成员的 runtime 启动：warn 日志 + 进返回值 warnings（两条跳过路径同形） */
+      /** 跳过一名成员的 runtime 启动：warn 日志 + 进返回值 warnings（全部跳过路径同形） */
       const skipRuntime = (instanceId: string, displayName: string, reason: string, hint: string): void => {
         runtimeWarnings.push(`成员「${displayName}」未启动（${reason}），${hint}`);
         logger.warn('enablePresetTeam：跳过成员 runtime 启动', { workspaceId, instanceId, reason });
       };
+      /** 收尾：日志 + 把 runtime 跳过追加进 warnings（编排层 warning 在前） */
+      const finish = (): EnablePresetTeamResult => {
+        logger.info('山海小队 IPC：组建流程已处理', {
+          workspaceId,
+          teamId: result.team.id,
+          created: result.created,
+          joinedCount: result.joinedInstanceIds.length,
+          skippedCount: runtimeWarnings.length,
+        });
+        return runtimeWarnings.length > 0
+          ? { ...result, warnings: [...result.warnings, ...runtimeWarnings] }
+          : result;
+      };
 
       if (result.joinedInstanceIds.length > 0) {
-        const memberById = new Map(listMembers(workspaceId).map((m) => [m.instanceId, m]));
+        let memberById: Map<string, WorkspaceAgentMember>;
+        try {
+          memberById = new Map(listMembers(workspaceId).map((m) => [m.instanceId, m]));
+        } catch (err) {
+          // 成员行读不出来 ⇒ 无一可启动。团队已落库，IPC 仍 resolve：每名新成员各进一条
+          // warning（拿不到展示名，退化为 instanceId）后收尾，不再进循环
+          const reason = `读取成员行失败：${errorMessage(err)}`;
+          for (const instanceId of result.joinedInstanceIds) {
+            skipRuntime(instanceId, instanceId, reason, '请稍后在成员列表手动启动');
+          }
+          return finish();
+        }
         for (const instanceId of result.joinedInstanceIds) {
           const member = memberById.get(instanceId);
-          const def = member ? getAgentDefinition(member.agentDefinitionId) : null;
+          if (!member) {
+            // 成员行缺失由 FK 保证不可达（理论态）
+            skipRuntime(instanceId, instanceId, '成员行不存在', '请稍后在成员列表手动启动');
+            continue;
+          }
+          let def: AgentDefinition | null;
+          try {
+            def = getAgentDefinition(member.agentDefinitionId);
+          } catch (err) {
+            skipRuntime(
+              instanceId,
+              member.agentName,
+              `读取 agent 定义失败：${errorMessage(err)}`,
+              '请稍后在成员列表手动启动',
+            );
+            continue;
+          }
           // 硬守卫（Task 3 边界笔记 ②）：走到这里的成员 def 必然已启用且带模型绑定
           // （未启用者由 enablePresetWithJoin 写入入参绑定；已启用者绑定保持既有），
-          // provider 为空 / 行缺失属理论态。这是「判定后跳过」而非错误，刻意留在下方
-          // try 之外——若改成 throw 会直接穿透、不被 catch 伪装成启动失败
-          if (!member || !def || !def.modelProviderId) {
-            let reason = '未配置 modelProviderId';
-            if (!member) reason = '成员行不存在';
-            else if (!def) reason = 'agent 定义不存在';
-            skipRuntime(instanceId, member?.agentName ?? instanceId, reason, '请到 Agent 库配置后手动启动');
+          // def 为 null（不存在）/ provider 为空属理论态。这是「判定后跳过」而非错误，
+          // 刻意留在下方启动链 try 之外——若改成 throw 会直接穿透、不被 catch 伪装成启动失败
+          if (!def || !def.modelProviderId) {
+            const reason = def ? '未配置 modelProviderId' : 'agent 定义不存在';
+            skipRuntime(instanceId, member.agentName, reason, '请到 Agent 库配置后手动启动');
             continue;
           }
           try {
@@ -262,23 +317,14 @@ export function registerAgentHandlers(): void {
             skipRuntime(
               instanceId,
               member.agentName,
-              `启动失败：${err instanceof Error ? err.message : String(err)}`,
+              `启动失败：${errorMessage(err)}`,
               '请稍后在成员列表手动启动',
             );
           }
         }
       }
 
-      logger.info('山海小队 IPC：组建流程已处理', {
-        workspaceId,
-        teamId: result.team.id,
-        created: result.created,
-        joinedCount: result.joinedInstanceIds.length,
-        skippedCount: runtimeWarnings.length,
-      });
-      return runtimeWarnings.length > 0
-        ? { ...result, warnings: [...result.warnings, ...runtimeWarnings] }
-        : result;
+      return finish();
     },
   );
 

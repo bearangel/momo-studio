@@ -286,10 +286,11 @@ describe('agent:addMember handler', () => {
 // ── agent:enablePresetTeam（山海小队一键组建，spec 2026-11-30-builtin-shanhai-team §7.2）──
 // 编排层 enablePresetTeam 整体 mock（DB 语义由 preset-team.test.ts 锁死）；SHANHAI_MEMBER_SLUGS
 // 取真实常量。本组锁 IPC 层三件事：
-//   1. 名单守卫先于任何写入：越名单 → reject 且编排层零调用（不静默忽略）
-//   2. 已落库 ⇒ 必 resolve：任一成员启动不了（def 缺模型绑定 / 启动链抛错）只进 warnings，
-//      不拒绝 IPC、不影响其余成员。拒绝的后果：用户拿到「报错但团队已建成」，且重试时
-//      编排层幂等返回 joinedInstanceIds=[]，未启动者永远不会被启动、也无提示
+//   1. 两道校验先于任何写入：越名单 / workspace 不存在 → reject 且编排层零调用
+//   2. 已落库 ⇒ 必 resolve：落库之后的任何失败——成员行读失败（无一可启动）、单名成员的
+//      def 读失败（rowToDef 坏 JSON 等成员级故障）、def 缺模型绑定、启动链抛错——只进
+//      warnings，不拒绝 IPC、不影响其余成员。拒绝的后果：用户拿到「报错但团队已建成」，
+//      且重试时编排层幂等返回 joinedInstanceIds=[]，未启动者永远不会被启动、也无提示
 //   3. 正常路径按 joinedInstanceIds 顺序逐个走 agent:addMember 同款启动调用
 describe('agent:enablePresetTeam handler', () => {
   /** 名单 slug 联合类型（取自真实常量）；def fixture 的 id 规约 builtin-<slug>（preset.ts 确定性命名） */
@@ -343,23 +344,41 @@ describe('agent:enablePresetTeam handler', () => {
   /**
    * 就位四组 mock：workspace / 编排层返回 / 成员行 / def。def 按 joined 顺序经
    * mockReturnValueOnce 喂入——handler 按 joinedInstanceIds 顺序逐个取 def，顺序漂移会
-   * 让「哪个成员缺绑定」错位而被下方用例抓到；defsById 用于替换单个成员的 def。
+   * 让「哪个成员缺绑定」错位而被下方用例抓到。options 可注入读侧故障。
    * joined 为空时不排队成员行（handler 对幂等重跑不读成员，排了反而残留）。
    */
+  interface ArrangeOptions {
+    /** 替换单个成员的 def（缺省 = 名单内全部正常） */
+    defsById?: Map<string, unknown>;
+    /** def id → getAgentDefinition 读取时抛出的错误（模拟 rowToDef 坏 JSON 等成员级读失败） */
+    defReadErrors?: Map<string, Error>;
+    /** listMembers 整体抛出的错误（模拟 DB 读失败，无一可启动） */
+    membersReadError?: Error;
+  }
   function arrange(
     joined: string[],
     orchestration: Partial<EnablePresetTeamResult> = {},
-    defsById: Map<string, unknown> = new Map(shanhaiDefs.map((d) => [d.id, d] as const)),
+    {
+      defsById = new Map(shanhaiDefs.map((d) => [d.id, d] as const)),
+      defReadErrors = new Map<string, Error>(),
+      membersReadError,
+    }: ArrangeOptions = {},
   ): void {
     workspaceCrudMocks.getWorkspace.mockReturnValueOnce({ ...WORKSPACE });
     presetTeamMocks.enablePresetTeam.mockResolvedValueOnce({
       team: shanhaiTeam, created: true, warnings: [], joinedInstanceIds: joined, ...orchestration,
     });
     if (joined.length === 0) return;
-    crudMocks.listMembers.mockReturnValueOnce(shanhaiMembers);
+    if (membersReadError) {
+      crudMocks.listMembers.mockImplementationOnce(() => { throw membersReadError; });
+    } else {
+      crudMocks.listMembers.mockReturnValueOnce(shanhaiMembers);
+    }
     for (const instanceId of joined) {
       const member = shanhaiMembers.find((m) => m.instanceId === instanceId)!;
-      crudMocks.getAgentDefinition.mockReturnValueOnce(defsById.get(member.agentDefinitionId));
+      const readError = defReadErrors.get(member.agentDefinitionId);
+      if (readError) crudMocks.getAgentDefinition.mockImplementationOnce(() => { throw readError; });
+      else crudMocks.getAgentDefinition.mockReturnValueOnce(defsById.get(member.agentDefinitionId));
     }
   }
 
@@ -393,11 +412,11 @@ describe('agent:enablePresetTeam handler', () => {
     const zouwu = defOf(SHANHAI_MEMBER_SLUGS[1]);
     const yinglong = defOf(SHANHAI_MEMBER_SLUGS[2]);
     const joined = [momo, zouwu, yinglong].map(instanceIdOf);
-    arrange(joined, {}, new Map<string, ShanhaiDef>([
+    arrange(joined, {}, { defsById: new Map<string, ShanhaiDef>([
       [momo.id, momo],
       [zouwu.id, { ...zouwu, modelProviderId: null }],
       [yinglong.id, yinglong],
-    ]));
+    ]) });
     const res = await call();
 
     // 驺吾：不取 key（resolveApiKey 恰两次、各为其余两名——不用 expect.anything()，
@@ -448,6 +467,56 @@ describe('agent:enablePresetTeam handler', () => {
     expect(res.warnings[1]).toContain(first.name);
     expect(res.warnings[1]).toContain('启动失败：keychain 不可用');
     expect(res.created).toBe(true);
+  });
+
+  it('读取一名成员的 def 抛错（rowToDef 坏 JSON 等成员级读失败）→ 该成员进 warnings、其余照常启动、IPC 不拒绝', async () => {
+    const broken = defOf(SHANHAI_MEMBER_SLUGS[1]);
+    const others = shanhaiDefs.filter((d) => d.slug !== broken.slug);
+    const joined = shanhaiDefs.map(instanceIdOf);
+    // 真实错误形状：Error（rowToDef 的 JSON.parse 抛 SyntaxError 的同形）
+    arrange(joined, {}, { defReadErrors: new Map([[broken.id, new Error('default_tools 非法 JSON')]]) });
+    const res = await call();
+
+    expect(spawnMocks.buildSpawnOpts).not.toHaveBeenCalledWith(
+      expect.objectContaining({ instanceId: instanceIdOf(broken) }),
+    );
+    // 失败点之前与之后的成员都照常启动（前一名 + 后两名）
+    expect(runtimeRegistryMocks.startAgentRuntime).toHaveBeenCalledTimes(others.length);
+    for (const def of others) {
+      expect(spawnMocks.buildSpawnOpts).toHaveBeenCalledWith(
+        expect.objectContaining({ instanceId: instanceIdOf(def) }),
+      );
+    }
+    expect(res.warnings).toHaveLength(1);
+    expect(res.warnings[0]).toContain(broken.name);
+    expect(res.warnings[0]).toContain('读取 agent 定义失败：default_tools 非法 JSON');
+    expect(res.created).toBe(true);
+  });
+
+  it('读取成员行整体抛错 → 无一可启动：全部新成员各进一条 warning、IPC 不拒绝', async () => {
+    const joined = shanhaiDefs.map(instanceIdOf);
+    arrange(joined, { warnings: ['编排层既有 warning'] }, { membersReadError: new Error('database is locked') });
+    const res = await call();
+
+    // 成员行都没读到：不再读 def、不取 key、不启动
+    expect(crudMocks.getAgentDefinition).not.toHaveBeenCalled();
+    expect(spawnMocks.resolveApiKey).not.toHaveBeenCalled();
+    expect(runtimeRegistryMocks.startAgentRuntime).not.toHaveBeenCalled();
+    // 每名新成员各一条；拿不到展示名，退化为 instanceId；编排层 warning 在前
+    expect(res.warnings).toEqual([
+      '编排层既有 warning',
+      ...joined.map((id) => expect.stringContaining(
+        `成员「${id}」未启动（读取成员行失败：database is locked）`,
+      )),
+    ]);
+    expect(res.created).toBe(true);
+  });
+
+  it('workspace 不存在 → 拒绝且编排层零调用、零启动（workspace 校验先于写入）', async () => {
+    workspaceCrudMocks.getWorkspace.mockReturnValueOnce(null);
+    await expect(call()).rejects.toThrow('未找到 workspace: ws-1');
+    expect(presetTeamMocks.enablePresetTeam).not.toHaveBeenCalled();
+    expect(runtimeRegistryMocks.startAgentRuntime).not.toHaveBeenCalled();
   });
 
   it('全部正常 → 按 joinedInstanceIds 逐个走 agent:addMember 同款启动调用，编排层结果原样返回', async () => {
