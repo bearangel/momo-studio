@@ -7,7 +7,7 @@
 // - fetchModels 失败 → 内联错误展示，不触发 addModel
 // - 「＋ 手动添加」→ 内联输入提交 addModel
 // - providerId 切换时重新加载
-// - 用途徽标（kind 能力位 spec §5.5）：会话/向量/重排恒显，视觉徽标仅会话且 vision 为真
+// - 用途徽标（kind 能力位 spec §5.5）：会话/向量/重排恒显，视觉徽标仅会话且 effectiveVision 为真
 // - 用途下拉三态覆盖：初值 kindOverride、提交 kind / null、乐观更新与失败回滚
 // - 非会话模型视觉开关禁用（视觉只属于会话模型）
 import { describe, it, expect, beforeEach, vi } from 'vitest';
@@ -231,7 +231,7 @@ describe('ProviderModelList', () => {
 
   // ─── 用途徽标与三态覆盖控件（T10） ───
 
-  it('用途徽标：会话/向量/重排恒显；视觉徽标仅会话且 vision 为真', async () => {
+  it('用途徽标：会话/向量/重排恒显；视觉徽标仅会话且 effectiveVision 为真', async () => {
     listModels.mockResolvedValue(KIND_MODELS);
     render(<ProviderModelList providerId="p1" />);
     await screen.findByText('chat-vision');

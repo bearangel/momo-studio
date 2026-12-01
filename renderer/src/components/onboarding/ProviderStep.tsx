@@ -321,7 +321,7 @@ export function ProviderStep({ ctx, onSkip }: Props) {
           ))}
           {existingId && existingModels.length === 0 && (
             <p className="text-xs text-status-warning">
-              该供应商暂无模型——请先在设置 → 模型服务拉取模型列表，或新建供应商
+              该供应商暂无对话模型——请先在设置 → 模型服务拉取模型列表，或新建供应商
             </p>
           )}
           {existingId && existingModels.length > 0 && (

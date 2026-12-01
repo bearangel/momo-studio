@@ -562,7 +562,7 @@ describe('auto-pick 只绑 chat 模型（kind 能力位 spec §7.2）', () => {
     render(<ProviderStep ctx={ctx} />);
     fireEvent.click(await screen.findByText('使用已有供应商'));
     fireEvent.click(await screen.findByText('智谱 GLM'));
-    await screen.findByText(/该供应商暂无模型/);
+    await screen.findByText(/该供应商暂无对话模型/);
     expect(screen.queryByRole('option', { name: 'embedding-3' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '继续' })).toBeDisabled();
     expect(ctx.setProvider).not.toHaveBeenCalled();

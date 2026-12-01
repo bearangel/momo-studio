@@ -20,7 +20,7 @@ export interface GlobalSettings {
   maxToolCalls: number;
   /** 审计日志全局容量上限（MB）；workspace 级可覆盖。默认 100。 */
   auditQuotaMb: number;
-  /** 四类默认模型（P2 只存不消费；向量/重排 2.1 知识库启用，会话 fallback P3 接线） */
+  /** 四类默认模型（P2 只存不消费；向量/重排暂无功能消费（知识库未立项），配置先行；会话 fallback P3 接线） */
   defaultChatModel?: DefaultModelRef;
   defaultMultimodalModel?: DefaultModelRef;
   defaultEmbeddingModel?: DefaultModelRef;
