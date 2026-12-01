@@ -15,6 +15,7 @@ import { toolRefMatches } from '../plugin/assembly';
 import { listAssembledToolDefs } from '../plugin/tool-catalog';
 import type { AgentDefinition, WorkspaceAgentMember, McpRef, SkillRef } from './types';
 import { getProvider, listProviders, listProviderModels } from './provider-crud';
+import type { ModelKind } from '../llm/provider-presets';
 import { getGlobalSettings } from '../settings/crud';
 import { parseAgentManifest } from './manifest-parser';
 import { createTeam, listTeams } from './team';
@@ -315,7 +316,12 @@ export interface ListModelsResult {
   providers: Array<{
     providerId: string; name: string; platform: string; isDefault: boolean;
     verified: boolean; defaultModel: string | null;
-    models: Array<{ modelId: string; enabled: boolean; contextWindow: number | null; vision: boolean }>;
+    /** contextWindow / vision 是 resolve 生效值（列→预设→目录），非用户原始列；
+     *  kind 为 resolve 生效类别（列→预设→正则→'chat'）——不按 kind 过滤，
+     *  由工具描述引导「为 agent 选对话模型时只应选 kind=chat 的行」（spec §7.4） */
+    models: Array<{
+      modelId: string; enabled: boolean; contextWindow: number | null; vision: boolean; kind: ModelKind;
+    }>;
   }>;
   globalDefault: { providerId: string; modelId: string } | null;
 }
@@ -1303,7 +1309,12 @@ function opCreateTeam(a: Record<string, unknown>, workspaceId: string): CreateTe
 }
 
 // ── listModels（只读：agent 建号选模型的真清单——与 UI 供应商页同链。输出白名单
-//    字段——baseUrl/apiKey/api_key_ref 在此层显式丢弃，不进会话上下文）──
+//    字段——baseUrl/apiKey/api_key_ref 在此层显式丢弃，不进会话上下文。
+//    口径：contextWindow / vision 取 resolve 生效值（T4 ProviderModel.effectiveWindow /
+//    effectiveVision），不读用户原始列——种子行两列为 NULL，读 raw 会把预设的
+//    vision:true 误报成 false、把预设窗口误报成 null。字段名保持不变（改值不改名），
+//    减小对既有提示词的冲击。kind 为增量透传字段；不做服务端硬过滤——本工具同时
+//    服务「建号选模型」与「用户问有哪些模型」，过滤会让后者答案失真）──
 function opListModels(): ListModelsResult {
   const providers = listProviders().map((p) => ({
     providerId: p.id,
@@ -1315,8 +1326,9 @@ function opListModels(): ListModelsResult {
     models: listProviderModels(p.id).map((m) => ({
       modelId: m.modelId,
       enabled: m.enabled,
-      contextWindow: m.contextWindow,
-      vision: m.vision,
+      contextWindow: m.effectiveWindow,
+      vision: m.effectiveVision,
+      kind: m.kind,
     })),
   }));
   return { providers, globalDefault: getGlobalSettings().defaultChatModel ?? null };

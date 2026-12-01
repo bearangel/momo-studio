@@ -44,6 +44,12 @@ describe('ResourceTools', () => {
     expect(defs.find((d) => d.name === 'list_models')?.description).toContain('modelProviderId');
   });
 
+  it('list_models description 引导按 kind 选对话模型（kind 能力位 spec §7.4：服务端不硬过滤，筛选责任在提示词）', () => {
+    const def = new ResourceTools(fakeOp(null)).getDefs().find((d) => d.name === 'list_models')!;
+    expect(def.description).toContain('kind');
+    expect(def.description).toContain('kind=chat');
+  });
+
   it('无 IPC 通道时干净失败（默认 callOp 无 process.send → 中文 reject）', async () => {
     const t = new ResourceTools(); // 不注入——生产默认 requestResourceOp
     await expect(t.execute('resource_list', {}, ctx)).rejects.toThrow('未建立 IPC 通道');

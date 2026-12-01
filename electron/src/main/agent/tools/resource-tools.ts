@@ -163,7 +163,7 @@ export class ResourceTools implements ToolModule {
       {
         name: 'list_models',
         description:
-          '查询系统已配置的模型供应商与可用模型清单（含全局默认聊天模型 globalDefault）。创建 agent 需要选模型、用户问有哪些模型可用、或需要向用户复述模型选项时使用。返回不含 API 密钥。用户未指定时优先建议 globalDefault。providers[].providerId 供 create_agent 的 modelProviderId 入参使用；platform 供 manifest model 块的 provider 建议值使用。',
+          '查询系统已配置的模型供应商与可用模型清单（含全局默认聊天模型 globalDefault）。创建 agent 需要选模型、用户问有哪些模型可用、或需要向用户复述模型选项时使用。返回不含 API 密钥。用户未指定时优先建议 globalDefault。providers[].providerId 供 create_agent 的 modelProviderId 入参使用；platform 供 manifest model 块的 provider 建议值使用。models[].kind 是用途类别（chat=对话 / embedding=向量检索 / rerank=相关性重排），为 agent 选择对话模型时只应选 kind=chat 的行。',
         inputSchema: {
           type: 'object',
           properties: {},

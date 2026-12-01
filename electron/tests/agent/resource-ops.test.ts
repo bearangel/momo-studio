@@ -381,6 +381,8 @@ describe('listModels', () => {
     setProviderModelWindow(provId, 'glm-5.3', 131072);
     upsertProviderModel(provId, 'glm-4.5-air', true, false);
     setProviderModelEnabled(provId, 'glm-4.5-air', false);
+    // 未知模型：目录/预设都无窗口 → 生效值仍为 null（null 表示真未知，不是误读）
+    upsertProviderModel(provId, 'custom-unknown-x', true, false);
     updateGlobalSettings({ defaultChatModel: { providerId: provId, modelId: 'glm-5.3' } });
 
     const r = (await executeResourceOp('listModels', {}, wsId)) as ListModelsResult;
@@ -394,13 +396,49 @@ describe('listModels', () => {
     expect(p.verified).toBe(true);
     expect(p.defaultModel).toBeNull();
     const byModel = new Map(p.models.map((m) => [m.modelId, m]));
-    expect(byModel.get('glm-5.3')).toEqual({ modelId: 'glm-5.3', enabled: true, contextWindow: 131072, vision: true });
-    expect(byModel.get('glm-4.5-air')).toEqual({ modelId: 'glm-4.5-air', enabled: false, contextWindow: null, vision: false });
+    expect(byModel.get('glm-5.3')).toEqual({ modelId: 'glm-5.3', enabled: true, contextWindow: 131072, vision: true, kind: 'chat' });
+    // glm-4.5-air 行窗口列 NULL，但目录层（openai glm-4.x 条目）给出 128K——effective 口径
+    // 取目录值（raw 列口径下这里是 null，2026-12-01 kind 能力位本任务对齐）
+    expect(byModel.get('glm-4.5-air')).toEqual({ modelId: 'glm-4.5-air', enabled: false, contextWindow: 128000, vision: false, kind: 'chat' });
+    expect(byModel.get('custom-unknown-x')).toEqual({ modelId: 'custom-unknown-x', enabled: true, contextWindow: null, vision: false, kind: 'chat' });
     expect(r.globalDefault).toEqual({ providerId: provId, modelId: 'glm-5.3' });
     // 安全锁：序列化结果不得泄漏凭证或端点字段
     const json = JSON.stringify(r);
     expect(json).not.toContain('apiKey');
     expect(json).not.toContain('baseUrl');
+  });
+
+  it('kind 透传且不做服务端过滤：embedding 行照常返回（spec §7.4——由工具描述引导选择）', async () => {
+    // 预设供应商种子行：kind 列 NULL，预设层 embedding-3 → resolve 出 embedding
+    const presetProv = (await createProvider({
+      name: '智谱 GLM', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', apiKey: 'k', presetKey: 'zhipu',
+    })).id;
+
+    const r = (await executeResourceOp('listModels', {}, wsId)) as ListModelsResult;
+    const p = r.providers.find((x) => x.providerId === presetProv)!;
+    const byModel = new Map(p.models.map((m) => [m.modelId, m]));
+    // 非对话类别不被过滤掉
+    expect(byModel.get('embedding-3')?.kind).toBe('embedding');
+    expect(byModel.get('glm-5.3')?.kind).toBe('chat');
+  });
+
+  it('vision / contextWindow 走 effective 口径：种子行（列 NULL）不再误读 false / null', async () => {
+    // 种子行由 seedPresetModels 写入：context_window / vision 列均为 NULL，能力真相在预设表
+    const presetProv = (await createProvider({
+      name: '智谱 GLM', baseUrl: 'https://open.bigmodel.cn/api/paas/v4', apiKey: 'k', presetKey: 'zhipu',
+    })).id;
+
+    const r = (await executeResourceOp('listModels', {}, wsId)) as ListModelsResult;
+    const p = r.providers.find((x) => x.providerId === presetProv)!;
+    const byModel = new Map(p.models.map((m) => [m.modelId, m]));
+
+    // glm-4.6v：行 vision=NULL / context_window=NULL；预设 vision:true / 窗口 131072
+    expect(byModel.get('glm-4.6v')).toEqual({
+      modelId: 'glm-4.6v', enabled: true, contextWindow: 131072, vision: true, kind: 'chat',
+    });
+    // glm-5.2：预设无 vision → 生效 false（非 NULL 误读，也不是 undefined）
+    expect(byModel.get('glm-5.2')?.vision).toBe(false);
+    expect(byModel.get('glm-5.2')?.contextWindow).toBe(1_000_000);
   });
 
   it('globalDefault 清设置后返回 null', async () => {
