@@ -1,0 +1,516 @@
+// electron/tests/agent/preset-team-bootstrap.test.ts
+//
+// 预置团队启动自动预置（spec 2026-11-30-builtin-shanhai-team §7.2 修订版，2026-12-01）：
+//   1. flag 已置跳过：预置 shanhaiPreset:<wsId> flag → 跑 bootstrap → assemblePresetTeam 零调用
+//   2. 无绑定来源跳过且不置 flag：工作空间无默认 agent、无全局默认 → 零调用、flag 未置（下次可重试）
+//   3. 默认 agent 绑定组建 + 置 flag：ws 默认 agent 有 provider/model → 团队就位、flag 置位；再跑 → 零调用
+//   4. 同名命中只置 flag：预建同名团队 → 不建第二支、成员集不动、flag 置位
+//   5. DB 失败不置位：组装抛错（YAML 缺失）→ flag 未置、错误记 warn 不上抛
+//
+// 补充（绑定来源回退链的另一半 + 容错边界，任务书五用例之外）：
+//   6. ws 无默认 agent、全局默认聊天模型可用 → 取全局绑定组建 + 置 flag
+//   7. 全局默认指向已删供应商 → 视为无来源：零调用、flag 未置
+//   8. ws 默认 agent 的绑定悬空（provider 已删 / modelName 空）→ 回退全局默认
+//   9. 多工作空间：一个组装失败不拖累其余（失败者 flag 未置、其余照常就位）
+//  10. flag 畸形值按未置处理（容错读，重跑经同名幂等收敛）
+//  11. 结构锁：bootstrap 不预启动 runtime；index.ts 在 syncBuiltinPresetVersions 之后接线
+//
+// 保真度（momo-test-rules）：真 DB + 真 YAML + 真编排层——assemblePresetTeam 经
+// vi.mock(importOriginal) 包成透传 vi.fn（行为不变），只用于调用计数与失败注入；
+// flag 读写走真 kv_store（置位断言以裸 SQL 读回的存储形状为准）。
+// setUp 镜像 preset-team.test.ts（AP_USER_DATA_DIR → tmp + runMigrations + closeDb 先于 rmSync）。
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { addMember, getAgentDefinition, listMembers } from '../../src/main/agent/crud';
+import {
+  setBuiltinAgentsDir,
+  clearBuiltinSuggestionsForTest,
+} from '../../src/main/agent/builtin';
+import { createTeam, listTeams } from '../../src/main/agent/team';
+import { enablePresetWithJoin } from '../../src/main/agent/preset';
+import { getWorkspace, setDefaultAgent } from '../../src/main/workspace/crud';
+import { updateGlobalSettings } from '../../src/main/settings/crud';
+import { logger } from '../../src/main/logger';
+import type { PresetTeamBinding } from '../../src/main/agent/preset-team';
+
+// 编排层透传 spy：行为不变（真 DB / 真 YAML），供调用计数与失败注入（oauth/service.test.ts 同款）
+vi.mock('../../src/main/agent/preset-team', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/agent/preset-team')>();
+  return { ...actual, assemblePresetTeam: vi.fn(actual.assemblePresetTeam) };
+});
+
+import { assemblePresetTeam, SHANHAI_ROSTER } from '../../src/main/agent/preset-team';
+import {
+  ensureShanhaiTeamsBootstrapped,
+  isShanhaiPresetDone,
+  SHANHAI_PRESET_FLAG_PREFIX,
+} from '../../src/main/agent/preset-team-bootstrap';
+
+// 真身仓库资源目录（preset-team.test.ts 同源）——启用链解析真 YAML
+const AGENTS_DIR = path.resolve(__dirname, '../../resources/agents');
+const WS_ID = 'ws-boot';
+const tmpRoot = path.join(os.tmpdir(), `ap-preset-team-bootstrap-${Date.now()}`);
+
+const assembleSpy = vi.mocked(assemblePresetTeam);
+
+/** 四名成员的确定性 def id（preset.ts 规约 builtin-<slug>） */
+function memberDefId(slug: string): string {
+  return `builtin-${slug}`;
+}
+
+/** 四名成员全员取同一来源绑定——bootstrap 传给编排层的形状 */
+function expectedBindings(modelProviderId: string, modelName: string): PresetTeamBinding[] {
+  return SHANHAI_ROSTER.memberSlugs.map((slug) => ({ slug, modelProviderId, modelName }));
+}
+
+function flagKey(wsId: string): string {
+  return `${SHANHAI_PRESET_FLAG_PREFIX}${wsId}`;
+}
+
+/** 裸 SQL 读回 flag 原始存储值（锁存储形状；无行 = null） */
+function readFlagRaw(wsId: string): string | null {
+  const row = getDb()
+    .prepare('SELECT value FROM kv_store WHERE key = ?')
+    .get(flagKey(wsId)) as { value: string } | undefined;
+  return row?.value ?? null;
+}
+
+/** 以 onboarding.status 同款 upsert 形状预置 flag（缺省值 = 生产写入形状 JSON.stringify('done')） */
+function seedFlag(wsId: string, value: string = JSON.stringify('done')): void {
+  getDb()
+    .prepare(
+      `INSERT INTO kv_store (key, value, updated_at) VALUES (?, ?, datetime('now'))
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`,
+    )
+    .run(flagKey(wsId), value);
+}
+
+/** 插入测试供应商行（model_providers）——preset-team.test.ts 同款夹具 */
+function seedProvider(id: string): void {
+  getDb().prepare(
+    `INSERT INTO model_providers (id, name, base_url, api_key_ref, default_model, is_default, created_at, platform, preset_key)
+     VALUES (?, '测试供应商', 'https://api.test/v1', ?, NULL, 0, datetime('now'), 'openai', NULL)`,
+  ).run(id, `provider.${id}.api_key`);
+}
+
+function seedWorkspace(wsId: string, name: string): void {
+  // 外键依赖链：workspaces → agent_definitions → workspace_agent_members（team-crud 夹具）
+  getDb().prepare(
+    `INSERT INTO workspaces
+       (id, name, description, directory_path, git_initialized, owner_id, icon_emoji)
+     VALUES (?, ?, '', '/tmp', 0, '@owner:s', '📁')`,
+  ).run(wsId, name);
+}
+
+/** 裸 SQL 插入一条 custom def；model 缺省无 provider（「别的成员」用） */
+function seedCustomDef(
+  defId: string,
+  slug: string,
+  model: { providerId: string | null; modelName: string } = { providerId: null, modelName: 'm' },
+): void {
+  getDb().prepare(
+    `INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name, model_provider_id)
+     VALUES (?, ?, ?, '1', 'p', ?, ?)`,
+  ).run(defId, defId.toUpperCase(), slug, model.modelName, model.providerId);
+}
+
+/** 造一名「工作空间默认 agent」：custom def 加入 ws 并设默认；返回 instanceId */
+async function seedDefaultAgent(
+  wsId: string,
+  defId: string,
+  slug: string,
+  model?: { providerId: string | null; modelName: string },
+): Promise<string> {
+  seedCustomDef(defId, slug, model);
+  const member = await addMember(wsId, defId, `agent-${slug}-x`);
+  setDefaultAgent(wsId, member.instanceId);
+  return member.instanceId;
+}
+
+function sortedIds(ids: readonly string[]): string[] {
+  return [...ids].sort();
+}
+
+function sortedMemberIds(members: ReadonlyArray<{ instanceId: string }>): string[] {
+  return members.map((m) => m.instanceId).sort();
+}
+
+/** 全空汇总形状（各用例按差集断言，这里锁字段全集防摘要漂移） */
+function emptySummary() {
+  return { created: [], existing: [], alreadyDone: [], noBinding: [], failed: [] };
+}
+
+let warnSpy: ReturnType<typeof vi.spyOn> | null = null;
+let infoSpy: ReturnType<typeof vi.spyOn> | null = null;
+
+beforeEach(() => {
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  process.env.AP_USER_DATA_DIR = tmpRoot;
+  // 真模块的 info / warn 走真 logger；两者都静音（不把日志刷进测试输出——runMigrations 自身
+  // 就打「SQLite opened」，须在它之前挂）。warn 的调用记录仍可断言（失败路径用例读调用
+  // 记录），info 不在任何断言面内
+  infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+  warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+  runMigrations();
+  clearBuiltinSuggestionsForTest();
+  setBuiltinAgentsDir(AGENTS_DIR);
+  seedProvider('prov-a');
+  seedWorkspace(WS_ID, '预置测试空间');
+  assembleSpy.mockClear();
+});
+
+afterEach(() => {
+  warnSpy?.mockRestore();
+  warnSpy = null;
+  infoSpy?.mockRestore();
+  infoSpy = null;
+  closeDb();
+  setBuiltinAgentsDir(null);
+  clearBuiltinSuggestionsForTest();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  delete process.env.AP_USER_DATA_DIR;
+});
+
+describe('ensureShanhaiTeamsBootstrapped — 一次性 flag', () => {
+  it('1. flag 已置跳过：assemblePresetTeam 零调用，ws 团队 / 成员零变化', async () => {
+    // 即便绑定来源齐全（有默认 agent）也不得再跑——一次性语义
+    await seedDefaultAgent(WS_ID, 'def-user-pick', 'user-pick', { providerId: 'prov-a', modelName: 'user-model' });
+    seedFlag(WS_ID);
+
+    const summary = await ensureShanhaiTeamsBootstrapped();
+
+    expect(assembleSpy).not.toHaveBeenCalled();
+    expect(summary).toEqual({ ...emptySummary(), alreadyDone: [WS_ID] });
+    // 「用户删团队 / 改名是他对工作空间的处置，系统不复活」——此处 ws 本无团队，不得凭空建
+    expect(listTeams(WS_ID)).toEqual([]);
+    expect(listMembers(WS_ID)).toHaveLength(1);
+  });
+
+  it('10. flag 畸形值按未置处理：照常预置，并以合法值覆盖收敛', async () => {
+    seedFlag(WS_ID, 'not-json{');
+    expect(isShanhaiPresetDone(WS_ID)).toBe(false);
+
+    // 无绑定来源 → 跳过但不碰坏值（下次再判）
+    const skipped = await ensureShanhaiTeamsBootstrapped();
+    expect(skipped.noBinding).toEqual([WS_ID]);
+    expect(readFlagRaw(WS_ID)).toBe('not-json{');
+
+    // 补上来源后重跑：就位 + flag 被合法值覆盖
+    await seedDefaultAgent(WS_ID, 'def-user-pick', 'user-pick', { providerId: 'prov-a', modelName: 'user-model' });
+    const summary = await ensureShanhaiTeamsBootstrapped();
+    expect(summary.created).toEqual([WS_ID]);
+    expect(readFlagRaw(WS_ID)).toBe(JSON.stringify('done'));
+  });
+});
+
+describe('ensureShanhaiTeamsBootstrapped — 绑定来源回退链', () => {
+  it('2. 无绑定来源跳过且不置 flag：零调用、flag 未置；补上来源后重跑即就位（下次可重试）', async () => {
+    // ws 无默认 agent、全局无 defaultChatModel（新库缺省）
+    const summary = await ensureShanhaiTeamsBootstrapped();
+
+    expect(assembleSpy).not.toHaveBeenCalled();
+    expect(summary).toEqual({ ...emptySummary(), noBinding: [WS_ID] });
+    expect(readFlagRaw(WS_ID)).toBeNull();
+    expect(isShanhaiPresetDone(WS_ID)).toBe(false);
+    expect(listTeams(WS_ID)).toEqual([]);
+    for (const slug of SHANHAI_ROSTER.memberSlugs) {
+      expect(getAgentDefinition(memberDefId(slug)), `${slug} 不应被启用`).toBeNull();
+    }
+
+    // 「不置 flag = 下次启动重试」：用户配好默认 agent 后再跑 → 就位
+    await seedDefaultAgent(WS_ID, 'def-user-pick', 'user-pick', { providerId: 'prov-a', modelName: 'user-model' });
+    const retry = await ensureShanhaiTeamsBootstrapped();
+    expect(retry.created).toEqual([WS_ID]);
+    expect(isShanhaiPresetDone(WS_ID)).toBe(true);
+  });
+
+  it('3. 默认 agent 绑定组建 + 置 flag：全员取默认 agent 的 provider/model；再跑零调用', async () => {
+    const picked = await seedDefaultAgent(WS_ID, 'def-user-pick', 'user-pick', {
+      providerId: 'prov-a', modelName: 'user-model',
+    });
+
+    const summary = await ensureShanhaiTeamsBootstrapped();
+
+    // 透传形状：ws + 山海阵容 + 全员同绑（来源 = 默认 agent 的 def 绑定）
+    expect(assembleSpy).toHaveBeenCalledTimes(1);
+    expect(assembleSpy).toHaveBeenCalledWith(WS_ID, SHANHAI_ROSTER, expectedBindings('prov-a', 'user-model'));
+    expect(summary).toEqual({ ...emptySummary(), created: [WS_ID] });
+
+    // 团队就位以 DB 为准：名「山海小队」icon ⛰️、四名预置成员、leader 墨墨
+    const teams = listTeams(WS_ID);
+    expect(teams).toHaveLength(1);
+    expect(teams[0]!.name).toBe('山海小队');
+    expect(teams[0]!.iconEmoji).toBe('⛰️');
+    expect(teams[0]!.members).toHaveLength(4);
+    const momo = teams[0]!.members.find((m) => m.agentDefinitionId === memberDefId(SHANHAI_ROSTER.leaderSlug));
+    expect(momo, '团队里应有墨墨成员').toBeDefined();
+    expect(teams[0]!.leaderInstanceId).toBe(momo!.instanceId);
+    expect(listMembers(WS_ID)).toHaveLength(5); // 既有默认 agent + 四名预置成员
+
+    // 四名未启用 def 取来源绑定（状态表第一行）
+    for (const slug of SHANHAI_ROSTER.memberSlugs) {
+      const def = getAgentDefinition(memberDefId(slug));
+      expect(def, `${slug} 应已落库`).not.toBeNull();
+      expect(def!.modelProviderId).toBe('prov-a');
+      expect(def!.modelName).toBe('user-model');
+    }
+
+    // 既有默认 agent 不被墨墨覆盖
+    expect(getWorkspace(WS_ID)?.defaultAgentInstanceId).toBe(picked);
+
+    // 不预启动 runtime 落到数据上：本次新加入的四名成员初始为「离线」（last_running=0）——
+    // 否则列默认 1 会让同一次启动里稍后的 initTaskDrivenRuntime 按在线逐个预热 WarmPool。
+    // 既有默认 agent（非本次新加入）的运行意图不碰（addMember 列默认 = 在线）
+    const membersAfter = listMembers(WS_ID);
+    const presetMembers = membersAfter.filter((m) =>
+      SHANHAI_ROSTER.memberSlugs.some((slug) => memberDefId(slug) === m.agentDefinitionId),
+    );
+    expect(presetMembers).toHaveLength(4);
+    for (const m of presetMembers) {
+      expect(m.lastRunning, `${m.agentDefinitionId} 应为离线`).toBe(false);
+    }
+    expect(membersAfter.find((m) => m.instanceId === picked)?.lastRunning).toBe(true);
+
+    // flag 置位——存储形状与 onboarding.status 同款（JSON 字符串）
+    expect(readFlagRaw(WS_ID)).toBe(JSON.stringify('done'));
+    expect(isShanhaiPresetDone(WS_ID)).toBe(true);
+
+    // 再跑 → 零调用（一次性）
+    assembleSpy.mockClear();
+    const second = await ensureShanhaiTeamsBootstrapped();
+    expect(assembleSpy).not.toHaveBeenCalled();
+    expect(second).toEqual({ ...emptySummary(), alreadyDone: [WS_ID] });
+    expect(listTeams(WS_ID)).toHaveLength(1);
+  });
+
+  it('6. ws 无默认 agent、全局默认聊天模型可用 → 取全局绑定组建 + 置 flag', async () => {
+    updateGlobalSettings({ defaultChatModel: { providerId: 'prov-a', modelId: 'global-model' } });
+
+    const summary = await ensureShanhaiTeamsBootstrapped();
+
+    expect(assembleSpy).toHaveBeenCalledWith(WS_ID, SHANHAI_ROSTER, expectedBindings('prov-a', 'global-model'));
+    expect(summary).toEqual({ ...emptySummary(), created: [WS_ID] });
+    expect(listTeams(WS_ID)).toHaveLength(1);
+    for (const slug of SHANHAI_ROSTER.memberSlugs) {
+      const def = getAgentDefinition(memberDefId(slug));
+      expect(def!.modelProviderId).toBe('prov-a');
+      expect(def!.modelName).toBe('global-model');
+    }
+    expect(isShanhaiPresetDone(WS_ID)).toBe(true);
+  });
+
+  it('7. 全局默认指向已删供应商 → 视为无来源：零调用、flag 未置（不落悬空引用）', async () => {
+    // provider 行不存在（ghost）——若照绑，编排层预检会以「供应商不存在」抛错、每次启动告警
+    updateGlobalSettings({ defaultChatModel: { providerId: 'prov-ghost', modelId: 'm' } });
+
+    const summary = await ensureShanhaiTeamsBootstrapped();
+
+    expect(assembleSpy).not.toHaveBeenCalled();
+    expect(summary).toEqual({ ...emptySummary(), noBinding: [WS_ID] });
+    expect(readFlagRaw(WS_ID)).toBeNull();
+    expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('8a. ws 默认 agent 的 provider 已删 → 该档不可用，回退全局默认', async () => {
+    await seedDefaultAgent(WS_ID, 'def-ghost', 'ghost', { providerId: 'prov-ghost', modelName: 'm' });
+    updateGlobalSettings({ defaultChatModel: { providerId: 'prov-a', modelId: 'global-model' } });
+
+    const summary = await ensureShanhaiTeamsBootstrapped();
+
+    expect(assembleSpy).toHaveBeenCalledWith(WS_ID, SHANHAI_ROSTER, expectedBindings('prov-a', 'global-model'));
+    expect(summary.created).toEqual([WS_ID]);
+    expect(isShanhaiPresetDone(WS_ID)).toBe(true);
+  });
+
+  it('8b. ws 默认 agent 的 def modelName 为空 → 该档不可用，回退全局默认', async () => {
+    await seedDefaultAgent(WS_ID, 'def-empty-model', 'empty-model', { providerId: 'prov-a', modelName: '' });
+    updateGlobalSettings({ defaultChatModel: { providerId: 'prov-a', modelId: 'global-model' } });
+
+    const summary = await ensureShanhaiTeamsBootstrapped();
+
+    expect(assembleSpy).toHaveBeenCalledWith(WS_ID, SHANHAI_ROSTER, expectedBindings('prov-a', 'global-model'));
+    expect(summary.created).toEqual([WS_ID]);
+  });
+
+  it('8c. ws 默认 agent 与全局默认都不可用 → 无来源：零调用、flag 未置', async () => {
+    await seedDefaultAgent(WS_ID, 'def-ghost', 'ghost', { providerId: 'prov-ghost', modelName: 'm' });
+    updateGlobalSettings({ defaultChatModel: { providerId: 'prov-ghost-2', modelId: 'm' } });
+
+    const summary = await ensureShanhaiTeamsBootstrapped();
+
+    expect(assembleSpy).not.toHaveBeenCalled();
+    expect(summary.noBinding).toEqual([WS_ID]);
+    expect(readFlagRaw(WS_ID)).toBeNull();
+  });
+});
+
+describe('ensureShanhaiTeamsBootstrapped — 同名命中与失败', () => {
+  it('4. 同名命中只置 flag：不建第二支、成员集不动、预置 def 零启用', async () => {
+    await seedDefaultAgent(WS_ID, 'def-user-pick', 'user-pick', { providerId: 'prov-a', modelName: 'user-model' });
+    // 预建同名团队（两名「别的成员」+ 🚀——引导模板路径 / 用户手工建的形状）
+    seedCustomDef('def-other-1', 'other-1');
+    seedCustomDef('def-other-2', 'other-2');
+    const other1 = (await addMember(WS_ID, 'def-other-1', 'agent-other-1-x')).instanceId;
+    const other2 = (await addMember(WS_ID, 'def-other-2', 'agent-other-2-x')).instanceId;
+    const foreign = createTeam(WS_ID, '山海小队', '🚀', [other1, other2], other1);
+
+    const summary = await ensureShanhaiTeamsBootstrapped();
+
+    expect(assembleSpy).toHaveBeenCalledTimes(1);
+    expect(summary).toEqual({ ...emptySummary(), existing: [WS_ID] });
+
+    const teams = listTeams(WS_ID);
+    expect(teams).toHaveLength(1);
+    expect(teams[0]!.id).toBe(foreign.id);
+    expect(teams[0]!.iconEmoji).toBe('🚀');
+    expect(sortedMemberIds(teams[0]!.members)).toEqual(sortedIds([other1, other2]));
+    // 成员集不动：ws 里仍是那两名别的成员，预置 def 一个都没被启用
+    expect(listMembers(WS_ID)).toHaveLength(3); // 默认 agent + 两名别的成员
+    for (const slug of SHANHAI_ROSTER.memberSlugs) {
+      expect(getAgentDefinition(memberDefId(slug)), `${slug} 不应被启用`).toBeNull();
+    }
+    // 无新加入者 → 不碰任何成员的运行意图（既有成员仍是 addMember 列默认的在线）
+    expect(listMembers(WS_ID).every((m) => m.lastRunning)).toBe(true);
+    expect(isShanhaiPresetDone(WS_ID)).toBe(true);
+  });
+
+  it('5. DB 失败不置位：组装抛错（YAML 缺失）→ flag 未置、warn 带错误、不上抛；恢复后重跑就位', async () => {
+    await seedDefaultAgent(WS_ID, 'def-user-pick', 'user-pick', { providerId: 'prov-a', modelName: 'user-model' });
+    // 真实失败路径：启用链 readBuiltinManifestBySlug 对缺失 YAML 抛「预设 agent 文件不存在」
+    //（发生在任何写入之前——编排层「校验先于写库」）
+    setBuiltinAgentsDir(path.join(tmpRoot, 'agents-missing'));
+
+    await expect(ensureShanhaiTeamsBootstrapped()).resolves.toMatchObject({ failed: [WS_ID] });
+
+    // 失败发生在编排层内部（bootstrap 确实调到了它）
+    expect(assembleSpy).toHaveBeenCalledTimes(1);
+    expect(readFlagRaw(WS_ID)).toBeNull();
+    expect(isShanhaiPresetDone(WS_ID)).toBe(false);
+    expect(listTeams(WS_ID)).toEqual([]);
+    expect(listMembers(WS_ID)).toHaveLength(1);
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('预置团队'),
+      expect.objectContaining({
+        workspaceId: WS_ID,
+        error: expect.stringContaining('预设 agent 文件不存在'),
+      }),
+    );
+
+    // 下次启动重试：YAML 恢复 → 就位 + 置位
+    setBuiltinAgentsDir(AGENTS_DIR);
+    const retry = await ensureShanhaiTeamsBootstrapped();
+    expect(retry.created).toEqual([WS_ID]);
+    expect(listTeams(WS_ID)).toHaveLength(1);
+    expect(isShanhaiPresetDone(WS_ID)).toBe(true);
+  });
+
+  it('9. 多工作空间：一个组装失败不拖累其余——失败者 flag 未置零写入，其余照常就位', async () => {
+    await seedDefaultAgent(WS_ID, 'def-user-pick', 'user-pick', { providerId: 'prov-a', modelName: 'user-model' });
+    const WS_B = 'ws-boot-b';
+    seedWorkspace(WS_B, '预置测试空间 B');
+    await seedDefaultAgent(WS_B, 'def-user-pick-b', 'user-pick-b', { providerId: 'prov-a', modelName: 'user-model' });
+
+    // 首个被处理的工作空间在编排层入口即抛（模拟 DB 错误）；第二个调用回落透传
+    assembleSpy.mockImplementationOnce(async () => {
+      throw new Error('database is locked');
+    });
+
+    const summary = await ensureShanhaiTeamsBootstrapped();
+
+    expect(assembleSpy).toHaveBeenCalledTimes(2);
+    expect(summary.failed).toHaveLength(1);
+    expect(summary.created).toHaveLength(1);
+    const [failedId] = summary.failed;
+    const [createdId] = summary.created;
+    expect(failedId).not.toBe(createdId);
+    expect(sortedIds([failedId!, createdId!])).toEqual(sortedIds([WS_ID, WS_B]));
+    // 失败者：零写入、flag 未置；成功者：就位、flag 置位
+    expect(listTeams(failedId!)).toEqual([]);
+    expect(listMembers(failedId!)).toHaveLength(1);
+    expect(isShanhaiPresetDone(failedId!)).toBe(false);
+    expect(listTeams(createdId!)).toHaveLength(1);
+    expect(isShanhaiPresetDone(createdId!)).toBe(true);
+    expect(warnSpy).toHaveBeenCalledWith(
+      expect.stringContaining('预置团队'),
+      expect.objectContaining({ workspaceId: failedId, error: expect.stringContaining('database is locked') }),
+    );
+  });
+});
+
+// ── 不预启动 runtime 落到数据上：本次新加入的成员初始「离线」（design §7.2「自动拉起离线成员」）──
+describe('ensureShanhaiTeamsBootstrapped — 成员初始离线（懒加载）', () => {
+  it('只把本次新加入的成员置离线：既有在线成员（状态表第三行，墨墨已在 ws）的运行意图不碰', async () => {
+    // 真实用户路径：墨墨已启用并加入工作空间（addMember 列默认 last_running=1 = 在线）、设为默认
+    const seeded = await enablePresetWithJoin({
+      slug: SHANHAI_ROSTER.leaderSlug,
+      modelProviderId: 'prov-a',
+      modelName: 'momo-model',
+      joinWorkspaceId: WS_ID,
+      setAsDefault: true,
+    });
+    expect(seeded.member!.lastRunning).toBe(true);
+
+    const summary = await ensureShanhaiTeamsBootstrapped();
+
+    expect(summary.created).toEqual([WS_ID]);
+    const members = listMembers(WS_ID);
+    expect(members).toHaveLength(4);
+    const momo = members.find((m) => m.agentDefinitionId === memberDefId(SHANHAI_ROSTER.leaderSlug));
+    expect(momo?.instanceId).toBe(seeded.member!.instanceId);
+    expect(momo?.lastRunning, '既有墨墨成员的运行意图不碰').toBe(true);
+    const joinedNow = members.filter((m) => m.agentDefinitionId !== memberDefId(SHANHAI_ROSTER.leaderSlug));
+    expect(joinedNow).toHaveLength(3);
+    for (const m of joinedNow) {
+      expect(m.lastRunning, `${m.agentDefinitionId} 本次新加入应为离线`).toBe(false);
+    }
+    // 墨墨绑定保持既有（momo-model），不被来源绑定覆盖
+    expect(getAgentDefinition(memberDefId(SHANHAI_ROSTER.leaderSlug))?.modelName).toBe('momo-model');
+  });
+
+  it('失败重试路径同样落离线：首次 YAML 缺失失败 → 恢复后就位的四名成员均为离线', async () => {
+    await seedDefaultAgent(WS_ID, 'def-user-pick', 'user-pick', { providerId: 'prov-a', modelName: 'user-model' });
+    setBuiltinAgentsDir(path.join(tmpRoot, 'agents-missing'));
+    await expect(ensureShanhaiTeamsBootstrapped()).resolves.toMatchObject({ failed: [WS_ID] });
+
+    setBuiltinAgentsDir(AGENTS_DIR);
+    await ensureShanhaiTeamsBootstrapped();
+
+    const presetMembers = listMembers(WS_ID).filter((m) =>
+      SHANHAI_ROSTER.memberSlugs.some((slug) => memberDefId(slug) === m.agentDefinitionId),
+    );
+    expect(presetMembers).toHaveLength(4);
+    expect(presetMembers.every((m) => !m.lastRunning)).toBe(true);
+  });
+});
+
+// ── 结构锁（index.ts 依赖 electron app 不可单测；bootstrap「不预启动 runtime」是设计红线）──
+describe('结构锁', () => {
+  const SRC_MAIN = path.resolve(__dirname, '../../src/main');
+
+  it('11a. bootstrap 不预启动 runtime：源码（去注释后）零 runtime 启动链引用（纯 DB 操作，成员懒加载）', () => {
+    const raw = fs.readFileSync(path.join(SRC_MAIN, 'agent/preset-team-bootstrap.ts'), 'utf8');
+    // 只查代码不查注释：头注要解释「为什么不启动」（会点名启动链符号），锁的是真引用
+    const src = raw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+    for (const token of ['runtime-registry', 'startAgentRuntime', 'buildSpawnOpts', 'resolveApiKey', 'ensureMemberRuntime']) {
+      expect(src, `bootstrap 代码不得引用 ${token}`).not.toContain(token);
+    }
+    // 对照：去注释确有生效（原始文本含头注点名的符号），防 strip 正则失效把锁变成空锁
+    expect(raw).toContain('startAgentRuntime');
+  });
+
+  it('11b. index.ts 在 syncBuiltinPresetVersions 之后接线启动预置，且调用点带 try/catch', () => {
+    const src = fs.readFileSync(path.join(SRC_MAIN, 'index.ts'), 'utf8');
+    const syncAt = src.indexOf('syncBuiltinPresetVersions();');
+    const bootAt = src.indexOf('await ensureShanhaiTeamsBootstrapped();');
+    expect(syncAt).toBeGreaterThan(-1);
+    expect(bootAt).toBeGreaterThan(syncAt);
+    // 不阻塞启动失败路径：调用点前有 try {、后有 catch 记 warn
+    const before = src.slice(Math.max(0, bootAt - 80), bootAt);
+    const after = src.slice(bootAt, bootAt + 400);
+    expect(before).toMatch(/try \{\s*$/);
+    expect(after).toMatch(/catch \(err\) \{[\s\S]*?logger\.warn\(/);
+  });
+});

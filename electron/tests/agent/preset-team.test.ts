@@ -1,6 +1,7 @@
 // electron/tests/agent/preset-team.test.ts
 //
-// 山海小队一键组建编排层（spec 2026-11-30-builtin-shanhai-team §7.2 状态表）：
+// 预置团队组建编排层（spec 2026-11-30-builtin-shanhai-team §7.2 状态表；2026-12-01 阵容
+// 数据化泛化——assemblePresetTeam(ws, roster, bindings)，山海小队只是 SHANHAI_ROSTER 一份阵容）：
 //   1. 全新建队：四成员 def 未启用 → enablePresetWithJoin；团队名 / icon / leader /
 //      默认 agent 落库一致，joinedInstanceIds = 四名新加入者
 //   2. 绑定不被覆盖：def 已启用、成员不在 ws → 仅加入，既有 provider / model 原样保留
@@ -15,6 +16,11 @@
 //   8. 工作空间已有默认 agent → 不被墨墨覆盖；既有别的成员不被拉进团队
 //   9. 绑定指向不存在的供应商 → 预检源头拒绝、零写入（排在末位的成员也一样）
 //   10. workspace 不存在 → throw
+//
+// 泛化（阵容数据化）：
+//  11. 自定义阵容：团队名 / icon / 成员集 / leader / 同名 warning 全部取自 roster 入参
+//  12. 阵容形状校验先于写库：队长不在名单 / 名单为空 / 名单不足两人 / 名字为空 →
+//      throw 且零写入（否则成员逐个启用加入后才在建团前失败，留下半启用态）
 //
 // `preset.ts` 既有换绑语义零改动：依赖 preset.test.ts 原样通过作回归锁（本文件不 mock
 // 任何依赖——真 DB + 真 YAML，momo-test-rules：业务逻辑用真实实现）。
@@ -36,18 +42,22 @@ import { enablePresetDef, enablePresetWithJoin } from '../../src/main/agent/pres
 import { createTeam, listTeams } from '../../src/main/agent/team';
 import { getWorkspace, setDefaultAgent } from '../../src/main/workspace/crud';
 import {
-  enablePresetTeam,
-  SHANHAI_LEADER_SLUG,
-  SHANHAI_MEMBER_SLUGS,
-  SHANHAI_TEAM_ICON,
-  SHANHAI_TEAM_NAME,
+  assemblePresetTeam,
+  SHANHAI_ROSTER,
   type PresetTeamBinding,
+  type TeamRoster,
 } from '../../src/main/agent/preset-team';
 
 // 真身仓库资源目录（builtin-shanhai.test.ts 同源）——启用链解析真 YAML
 const AGENTS_DIR = path.resolve(__dirname, '../../resources/agents');
 const WS_ID = 'ws-shanhai';
 const tmpRoot = path.join(os.tmpdir(), `ap-preset-team-${Date.now()}`);
+
+// 名单 / 队长 / 团队名 / icon 的期望值以字面量再钉一遍——阵容常量漂移时本文件先红
+const SHANHAI_TEAM_NAME = '山海小队';
+const SHANHAI_TEAM_ICON = '⛰️';
+const SHANHAI_MEMBER_SLUGS: readonly string[] = ['general-assistant', 'zouwu', 'yinglong', 'kaiming'];
+const SHANHAI_LEADER_SLUG = 'general-assistant';
 
 /** 四名成员的确定性 def id（preset.ts 规约 builtin-<slug>） */
 const MEMBER_DEF_IDS: readonly string[] = SHANHAI_MEMBER_SLUGS.map((slug) => `builtin-${slug}`);
@@ -86,6 +96,15 @@ function sortedMemberIds(members: ReadonlyArray<{ instanceId: string }>): string
   return members.map((m) => m.instanceId).sort();
 }
 
+/** 零写入断言：名单内预置 def 未启用、ws 无成员、无团队 */
+function expectZeroWrites(memberDefIds: readonly string[] = MEMBER_DEF_IDS): void {
+  for (const defId of memberDefIds) {
+    expect(getAgentDefinition(defId), `${defId} 不应被启用`).toBeNull();
+  }
+  expect(listMembers(WS_ID)).toHaveLength(0);
+  expect(listTeams(WS_ID)).toEqual([]);
+}
+
 beforeEach(() => {
   fs.mkdirSync(tmpRoot, { recursive: true });
   process.env.AP_USER_DATA_DIR = tmpRoot;
@@ -110,19 +129,25 @@ afterEach(() => {
   delete process.env.AP_USER_DATA_DIR;
 });
 
-describe('enablePresetTeam — 全新建队', () => {
+describe('assemblePresetTeam — 全新建队', () => {
   it('四成员 def 未启用：created=true、warnings 空、名「山海小队」icon ⛰️、成员恰 4、leader 墨墨、joinedInstanceIds 4', async () => {
-    const result = await enablePresetTeam(WS_ID, allBindings());
+    const result = await assemblePresetTeam(WS_ID, SHANHAI_ROSTER, allBindings());
 
     expect(result.created).toBe(true);
     expect(result.warnings).toEqual([]);
 
-    // 团队身份是常量（不经入参）
+    // 团队身份取自阵容入参（SHANHAI_ROSTER）；期望值以字面量钉死——阵容常量漂移时本条先红
     expect(result.team.name).toBe(SHANHAI_TEAM_NAME);
     expect(result.team.name).toBe('山海小队');
     expect(result.team.iconEmoji).toBe(SHANHAI_TEAM_ICON);
     expect(result.team.iconEmoji).toBe('⛰️');
     expect(result.team.workspaceId).toBe(WS_ID);
+    expect(SHANHAI_ROSTER).toEqual({
+      name: SHANHAI_TEAM_NAME,
+      iconEmoji: SHANHAI_TEAM_ICON,
+      memberSlugs: [...SHANHAI_MEMBER_SLUGS],
+      leaderSlug: SHANHAI_LEADER_SLUG,
+    });
 
     // 成员恰 4：四名预置 def 各一
     expect(result.team.members).toHaveLength(4);
@@ -133,7 +158,8 @@ describe('enablePresetTeam — 全新建队', () => {
     expect(leader, '团队里应有墨墨成员').toBeDefined();
     expect(result.team.leaderInstanceId).toBe(leader!.instanceId);
 
-    // joinedInstanceIds：本次新加入者 = 全部四名（IPC 层据此启动 runtime）
+    // joinedInstanceIds：本次新加入者 = 全部四名（启动预置不预启动 runtime——成员懒加载；
+    // 字段如实回报本次新落 ws 的成员，供调用方按需消费）
     expect(result.joinedInstanceIds).toHaveLength(4);
     expect(sortedIds(result.joinedInstanceIds)).toEqual(sortedMemberIds(result.team.members));
 
@@ -155,7 +181,7 @@ describe('enablePresetTeam — 全新建队', () => {
   });
 });
 
-describe('enablePresetTeam — 绑定不被覆盖（状态表第二行）', () => {
+describe('assemblePresetTeam — 绑定不被覆盖（状态表第二行）', () => {
   it('def 已启用、成员不在 ws：仅加入，既有 provider / model 原样保留', async () => {
     // 资源库预启用驺吾（不经加入），绑定 A/X
     enablePresetDef({ slug: 'zouwu', modelProviderId: 'prov-a', modelName: 'model-x' });
@@ -163,8 +189,9 @@ describe('enablePresetTeam — 绑定不被覆盖（状态表第二行）', () =
     // 入参给驺吾一个「换了绑」的绑定——B 是不存在的供应商：编排层若拿它去走
     // enablePresetDef，既有 def 要么被 UPDATE 覆盖成 B/Y（换绑语义），要么因供应商
     // 不存在而报错；两者都不该发生（绑定对已启用的 def 不消费、不校验）
-    const result = await enablePresetTeam(
+    const result = await assemblePresetTeam(
       WS_ID,
+      SHANHAI_ROSTER,
       allBindings().map((b) =>
         b.slug === 'zouwu' ? { slug: 'zouwu', modelProviderId: 'prov-b-ghost', modelName: 'model-y' } : b,
       ),
@@ -189,12 +216,12 @@ describe('enablePresetTeam — 绑定不被覆盖（状态表第二行）', () =
   });
 });
 
-describe('enablePresetTeam — 同名团队幂等', () => {
+describe('assemblePresetTeam — 同名团队幂等', () => {
   it('重复点击：第二次 created=false、teamId 与成员集不变、warnings 含「已存在」、joinedInstanceIds 空', async () => {
-    const first = await enablePresetTeam(WS_ID, allBindings());
+    const first = await assemblePresetTeam(WS_ID, SHANHAI_ROSTER, allBindings());
     const memberIdsBefore = sortedMemberIds(first.team.members);
 
-    const second = await enablePresetTeam(WS_ID, allBindings());
+    const second = await assemblePresetTeam(WS_ID, SHANHAI_ROSTER, allBindings());
 
     expect(second.created).toBe(false);
     expect(second.team.id).toBe(first.team.id);
@@ -216,7 +243,7 @@ describe('enablePresetTeam — 同名团队幂等', () => {
     const other2 = (await addMember(WS_ID, 'def-other-2', 'agent-other-2-x')).instanceId;
     const foreign = createTeam(WS_ID, SHANHAI_TEAM_NAME, '🚀', [other1, other2], other1);
 
-    const result = await enablePresetTeam(WS_ID, allBindings());
+    const result = await assemblePresetTeam(WS_ID, SHANHAI_ROSTER, allBindings());
 
     // 返回的就是那支团队，原样未重建（icon / leader / 成员集全是用户手工值）
     expect(result.created).toBe(false);
@@ -237,7 +264,7 @@ describe('enablePresetTeam — 同名团队幂等', () => {
   });
 });
 
-describe('enablePresetTeam — 墨墨适用同一规则', () => {
+describe('assemblePresetTeam — 墨墨适用同一规则', () => {
   it('def 已启用 + 成员已在 ws：复用（状态表第三行），绑定仍 A/X，joinedInstanceIds 不含墨墨', async () => {
     // 真实用户路径：资源库启用墨墨并加入工作空间（顺带设为默认）
     const seeded = await enablePresetWithJoin({
@@ -250,7 +277,7 @@ describe('enablePresetTeam — 墨墨适用同一规则', () => {
     const momoInstanceId = seeded.member!.instanceId;
 
     // 入参给墨墨另一个模型名——不得覆盖
-    const result = await enablePresetTeam(WS_ID, allBindings('prov-a', 'model-y'));
+    const result = await assemblePresetTeam(WS_ID, SHANHAI_ROSTER, allBindings('prov-a', 'model-y'));
 
     // 墨墨成员复用（instanceId 不变、ws 里墨墨只有一行）且仍是 leader
     const momo = result.team.members.find((m) => m.agentDefinitionId === LEADER_DEF_ID);
@@ -275,7 +302,7 @@ describe('enablePresetTeam — 墨墨适用同一规则', () => {
   it('def 已启用、成员不在 ws：只补成员（绑定保持），新补的墨墨成为默认 agent', async () => {
     enablePresetDef({ slug: SHANHAI_LEADER_SLUG, modelProviderId: 'prov-a', modelName: 'model-x' });
 
-    const result = await enablePresetTeam(WS_ID, allBindings('prov-a', 'model-y'));
+    const result = await assemblePresetTeam(WS_ID, SHANHAI_ROSTER, allBindings('prov-a', 'model-y'));
 
     const momo = result.team.members.find((m) => m.agentDefinitionId === LEADER_DEF_ID);
     expect(momo, '团队里应有墨墨成员').toBeDefined();
@@ -293,13 +320,13 @@ describe('enablePresetTeam — 墨墨适用同一规则', () => {
   });
 });
 
-describe('enablePresetTeam — 默认 agent 不覆盖', () => {
+describe('assemblePresetTeam — 默认 agent 不覆盖', () => {
   it('工作空间已有默认 agent：不被墨墨覆盖；既有别的成员不被拉进团队', async () => {
     seedCustomDef('def-user-pick', 'user-pick');
     const picked = (await addMember(WS_ID, 'def-user-pick', 'agent-user-pick-x')).instanceId;
     setDefaultAgent(WS_ID, picked);
 
-    const result = await enablePresetTeam(WS_ID, allBindings());
+    const result = await assemblePresetTeam(WS_ID, SHANHAI_ROSTER, allBindings());
 
     expect(getWorkspace(WS_ID)?.defaultAgentInstanceId).toBe(picked);
     // 团队只含四名预置成员；ws 多出的那名既有成员仍在 ws、不在团队
@@ -311,12 +338,12 @@ describe('enablePresetTeam — 默认 agent 不覆盖', () => {
   });
 });
 
-describe('enablePresetTeam — 源头拒绝（校验先于写库，不留半启用态）', () => {
+describe('assemblePresetTeam — 源头拒绝（校验先于写库，不留半启用态）', () => {
   it('缺绑定：未启用的 yinglong 没有绑定 → throw（文案含 yinglong），零写入', async () => {
     const partial = allBindings().filter((b) => b.slug !== 'yinglong');
     expect(partial).toHaveLength(3);
 
-    await expect(enablePresetTeam(WS_ID, partial)).rejects.toThrow(/yinglong/);
+    await expect(assemblePresetTeam(WS_ID, SHANHAI_ROSTER, partial)).rejects.toThrow(/yinglong/);
 
     // yinglong 排第三位——逐个边写边校验会先启用墨墨与驺吾；预检必须先于任何写入
     for (const defId of MEMBER_DEF_IDS) {
@@ -331,7 +358,7 @@ describe('enablePresetTeam — 源头拒绝（校验先于写库，不留半启�
       b.slug === 'kaiming' ? { slug: 'kaiming', modelProviderId: 'prov-ghost', modelName: 'm' } : b,
     );
 
-    await expect(enablePresetTeam(WS_ID, ghost)).rejects.toThrow(/供应商不存在/);
+    await expect(assemblePresetTeam(WS_ID, SHANHAI_ROSTER, ghost)).rejects.toThrow(/供应商不存在/);
 
     for (const defId of MEMBER_DEF_IDS) {
       expect(getAgentDefinition(defId), `${defId} 不应被启用`).toBeNull();
@@ -341,6 +368,83 @@ describe('enablePresetTeam — 源头拒绝（校验先于写库，不留半启�
   });
 
   it('workspace 不存在：throw', async () => {
-    await expect(enablePresetTeam('no-such-ws', allBindings())).rejects.toThrow(/未找到 workspace/);
+    await expect(assemblePresetTeam('no-such-ws', SHANHAI_ROSTER, allBindings())).rejects.toThrow(/未找到 workspace/);
+  });
+});
+
+// ── 阵容数据化（2026-12-01 泛化）：山海之外的 roster 走同一原语，团队身份全取自入参 ──
+describe('assemblePresetTeam — 阵容数据化', () => {
+  /** 两名有真 YAML 的预置组成的自定义阵容（队长刻意不是名单首位） */
+  const SCOUT_ROSTER: TeamRoster = {
+    name: '侦查组',
+    iconEmoji: '🔍',
+    memberSlugs: ['zouwu', 'kaiming'],
+    leaderSlug: 'kaiming',
+  };
+  const scoutBindings: PresetTeamBinding[] = SCOUT_ROSTER.memberSlugs.map((slug) => ({
+    slug, modelProviderId: 'prov-a', modelName: 'test-model',
+  }));
+
+  it('11a. 自定义阵容：团队名 / icon / 成员集 / leader 全取自 roster；名单外成员零启用', async () => {
+    const result = await assemblePresetTeam(WS_ID, SCOUT_ROSTER, scoutBindings);
+
+    expect(result.created).toBe(true);
+    expect(result.team.name).toBe('侦查组');
+    expect(result.team.iconEmoji).toBe('🔍');
+    expect(sortedMemberDefIds(result.team.members)).toEqual(sortedIds(['builtin-kaiming', 'builtin-zouwu']));
+    const kaiming = result.team.members.find((m) => m.agentDefinitionId === 'builtin-kaiming');
+    expect(kaiming, '团队里应有开明成员').toBeDefined();
+    expect(result.team.leaderInstanceId).toBe(kaiming!.instanceId);
+    expect(sortedIds(result.joinedInstanceIds)).toEqual(sortedMemberIds(result.team.members));
+
+    // 名单外的墨墨 / 应龙不被启用、不被拉进团队；默认 agent 落队长（开明）
+    expect(getAgentDefinition('builtin-general-assistant')).toBeNull();
+    expect(getAgentDefinition('builtin-yinglong')).toBeNull();
+    expect(listMembers(WS_ID)).toHaveLength(2);
+    expect(getWorkspace(WS_ID)?.defaultAgentInstanceId).toBe(kaiming!.instanceId);
+  });
+
+  it('11b. 自定义阵容的同名 warning 取 roster.name，团队成员集不动', async () => {
+    const first = await assemblePresetTeam(WS_ID, SCOUT_ROSTER, scoutBindings);
+
+    const second = await assemblePresetTeam(WS_ID, SCOUT_ROSTER, scoutBindings);
+
+    expect(second.created).toBe(false);
+    expect(second.team.id).toBe(first.team.id);
+    expect(second.warnings).toEqual(['侦查组已存在，未重复创建']);
+    expect(second.joinedInstanceIds).toEqual([]);
+    expect(listTeams(WS_ID)).toHaveLength(1);
+  });
+
+  it('12a. 队长不在名单内 → 写库前 throw，零写入（不留半启用态）', async () => {
+    const badLeader: TeamRoster = { ...SCOUT_ROSTER, leaderSlug: 'yinglong' };
+
+    await expect(assemblePresetTeam(WS_ID, badLeader, scoutBindings)).rejects.toThrow(/队长.*yinglong/);
+
+    expectZeroWrites();
+  });
+
+  it('12b. 名单为空 → 写库前 throw，零写入', async () => {
+    const empty: TeamRoster = { ...SCOUT_ROSTER, memberSlugs: [], leaderSlug: 'kaiming' };
+
+    await expect(assemblePresetTeam(WS_ID, empty, [])).rejects.toThrow(/阵容|名单/);
+
+    expectZeroWrites();
+  });
+
+  it('12c. 名单不足两人（建团下限）→ 写库前 throw，零写入', async () => {
+    const solo: TeamRoster = { ...SCOUT_ROSTER, memberSlugs: ['kaiming'] };
+
+    await expect(assemblePresetTeam(WS_ID, solo, scoutBindings)).rejects.toThrow(/至少 2|不足/);
+
+    expectZeroWrites();
+  });
+
+  it('12d. 团队名为空白 → 写库前 throw，零写入', async () => {
+    const unnamed: TeamRoster = { ...SCOUT_ROSTER, name: '   ' };
+
+    await expect(assemblePresetTeam(WS_ID, unnamed, scoutBindings)).rejects.toThrow(/名称/);
+
+    expectZeroWrites();
   });
 });
