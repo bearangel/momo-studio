@@ -65,10 +65,15 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
       if (checked) await addTeamCapability(teamId, type, slug);
       else await removeTeamCapability(teamId, type, slug);
     } catch (err) {
-      setError((err as Error).message);
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setBusy(false);
-      await onChanged();
+      // busy 闸门覆盖 onChanged 重读窗口（评审 I-3 顺手项）：重读完成前保持
+      // 禁用——重读落定前连点会读到旧清单，勾选态乱序
+      try {
+        await onChanged();
+      } finally {
+        setBusy(false);
+      }
     }
   }
 

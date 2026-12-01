@@ -207,7 +207,7 @@ describe('TeamsPanel — 团队卡片渲染', () => {
 });
 
 describe('TeamsPanel — 团队删除', () => {
-  it('确认后调用 deleteTeam(teamId)', async () => {
+  it('确认后调用 deleteTeam(teamId)；确认文案如实呈现解散后果（评审 I-4）', async () => {
     render(<TeamsPanel />);
     await waitFor(() => {
       expect(loadTeamsMock).toHaveBeenCalledWith('ws-1');
@@ -216,7 +216,9 @@ describe('TeamsPanel — 团队删除', () => {
     await waitFor(() => {
       expect(deleteTeamMock).toHaveBeenCalledWith('team-1');
     });
-    expect(confirmSpy).toHaveBeenCalled();
+    expect(confirmSpy).toHaveBeenCalledWith(
+      '确定删除团队「攻坚组」？从该团队建立的会话将失去团队附加能力，进行中的回合会被中止（任务转为暂停，可恢复）。',
+    );
   });
 
   it('confirm 取消 → 不调用 deleteTeam', async () => {

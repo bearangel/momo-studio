@@ -171,4 +171,38 @@ describe('TeamCapabilityPicker — 写穿勾选', () => {
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
     expect(addTeamCapability).toHaveBeenCalledWith('team-1', 'mcp', 'mcp-alpha');
   });
+
+  it('busy 闸门覆盖 onChanged 重读窗口（评审 I-3）：resolve 前禁用、重读落定前仍禁用、二次点击不触发第二次 store 调用', async () => {
+    mockCandidates();
+    // 手控 deferred promise：分别挂起 store 调用与重读两个阶段
+    let resolveAdd!: () => void;
+    let resolveOnChanged!: () => void;
+    addTeamCapability.mockImplementation(
+      () => new Promise<void>((resolve) => { resolveAdd = resolve; }),
+    );
+    const onChanged = vi.fn().mockImplementation(
+      () => new Promise<void>((resolve) => { resolveOnChanged = resolve; }),
+    );
+    renderPicker({ skills: [], mcps: [] }, onChanged);
+    const box = (await screen.findByLabelText('mcp-alpha')) as HTMLInputElement;
+
+    fireEvent.click(box);
+    expect(addTeamCapability).toHaveBeenCalledTimes(1);
+    // store 调用挂起 → 全部 checkbox 禁用
+    expect(screen.getByLabelText('mcp-alpha')).toBeDisabled();
+
+    // store 调用 resolve、重读在途：busy 仍覆盖重读窗口（修复前此处已恢复可用）
+    resolveAdd();
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    expect(screen.getByLabelText('mcp-alpha')).toBeDisabled();
+
+    // 挂起窗口内的第二次点击不触发第二次 store 调用
+    fireEvent.click(screen.getByLabelText('mcp-alpha'));
+    expect(addTeamCapability).toHaveBeenCalledTimes(1);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+
+    // 重读完成 → 闸门放开
+    resolveOnChanged();
+    await waitFor(() => expect(screen.getByLabelText('mcp-alpha')).toBeEnabled());
+  });
 });

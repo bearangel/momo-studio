@@ -50,7 +50,16 @@ export function TeamsPanel() {
   const memberLabel = (member: WorkspaceAgentMember): string => member.agentName;
 
   const handleDelete = async (team: Team): Promise<void> => {
-    if (!confirm(`确定删除团队「${team.name}」？已建会话不受影响。`)) return;
+    // 解散后果如实呈现（评审 I-4，2026-12-01 设计 §6.3）：从该团队建立的会话
+    // 失去团队附加能力（sessions.team_id 置 NULL、回落基础作用域）；该队作用域
+    // 的运行时被停 → 进行中的回合被中止，名下任务转 paused（可恢复）
+    if (
+      !confirm(
+        `确定删除团队「${team.name}」？从该团队建立的会话将失去团队附加能力，进行中的回合会被中止（任务转为暂停，可恢复）。`,
+      )
+    ) {
+      return;
+    }
     await deleteTeam(team.id);
   };
 
