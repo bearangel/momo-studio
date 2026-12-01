@@ -114,6 +114,13 @@ async function ensureTaskDrivenRuntime(opts: AgentRuntimeOpts, scope: RuntimeSco
         error: err instanceof Error ? err.message : String(err),
       });
     }
+  } else {
+    // 幂等命中已有池（评审 I-2）：清掉该作用域的待触发空闲回收计时器——新的
+    // 拉起意图到达，旧计时器作废；随后按当前忙闲重新武装，保证「ensure 只是
+    // 预热、没有新回合」的空闲团队作用域不从此失去回收计时器
+    clearTeamScopeIdleTimer(key);
+    const existingRunner = agentRunners.get(key);
+    if (existingRunner && !existingRunner.busy) armTeamScopeIdleTimer(scope);
   }
 
   const pool = agentWarmPools.get(key)!;
@@ -135,6 +142,12 @@ async function ensureTaskDrivenRuntime(opts: AgentRuntimeOpts, scope: RuntimeSco
  * 消除两份近乎重复的构造代码各自漂移的风险。
  */
 function registerTaskDrivenRuntime(opts: AgentRuntimeOpts, scope: RuntimeScope): WarmPool {
+  // T5 minor 守卫：作用域与 runtime 配置必须是同一成员——buildSpawnOpts 按
+  // opts.instanceId 装配子进程身份，作用域漂移会造出「键挂着 inst@team、子进程
+  // 却是别人」的错位运行时，这里在注册入口直接拒绝
+  if (scope.instanceId !== opts.instanceId) {
+    throw new Error('作用域与 runtime 配置的成员不一致');
+  }
   // 子进程身份不变：spawn / runner / DB 全部仍用 instanceId；变的只有主进程
   // 内存注册表的键（runtimeKey(scope)，基础作用域键 = instanceId）
   const instanceId = scope.instanceId;
@@ -189,6 +202,10 @@ function registerTaskDrivenRuntime(opts: AgentRuntimeOpts, scope: RuntimeScope):
       //（T7 评审 Important 1）：作用域级换芯只挂在「正在归零的作用域」自己的边沿，
       // 防成员其他作用域的归零把回合在跑的本作用域 mid-turn 杀掉
       void drainRespawnQueue(assignmentId, parseRuntimeKey(key) ?? baseScope(instanceId));
+      // 空闲回收（评审 I-2）：归零边沿武装团队作用域的空闲回收计时器（基础作用域
+      // 不武装——成员级启停已覆盖）。到点回调对 busy / 换芯待办逐项复核，
+      // 「忙」的误武装自然失效
+      armTeamScopeIdleTimer(scope);
     },
   });
   agentRunners.set(key, runner);
@@ -255,6 +272,9 @@ export function destroyAllTaskDrivenRuntimes(): void {
   // exit 收尾链据此跳过 failTaskOnCrash（in_progress 任务保留待启动恢复）；
   // 消息行仍走 finalizeStreamOnCrash 标 failed（UI 诚实呈现中断）。
   markShuttingDown();
+  // 空闲回收计时器一并撤干净（评审 I-2）：关机后迟到的到点回调不得触碰任何 Map
+  for (const timer of teamScopeIdleTimers.values()) clearTimeout(timer);
+  teamScopeIdleTimers.clear();
   for (const runner of agentRunners.values()) runner.destroy();
   for (const pool of agentWarmPools.values()) pool.destroyAll();
   agentRunners.clear();
@@ -279,6 +299,8 @@ export function destroyTaskDrivenRuntime(instanceId: string): void {
     if (parseRuntimeKey(key)?.instanceId === instanceId) hitKeys.add(key);
   }
   for (const key of hitKeys) {
+    // 空闲回收计时器随作用域一起撤销（评审 I-2）
+    clearTeamScopeIdleTimer(key);
     const runner = agentRunners.get(key);
     if (runner) {
       runner.destroy();
@@ -331,6 +353,11 @@ export function liveScopesOfTeam(teamId: string): RuntimeScope[] {
 // 作用域**自己的**归零边沿（空闲作用域在登记时立即换芯，T7 评审裁定 2）。
 // 键形状均按运行键 / instanceId 单点产出。
 
+/** 停止代际（评审 I-4 / M-1）：stopAgentRuntime 每次执行自增。respawnScopeNow
+ *  在 stop 与重新拉起之间复核代际——期间发生了（并发）停止即放弃拉起，防
+ *  「用户刚停、换芯又把作用域拉起来」的幽灵进程。 */
+let stopEpoch = 0;
+
 const pendingRespawn = new Set<string>();
 /** 作用域级换芯待办（值 = 运行键；D8：只登记注册表活作用域） */
 const pendingScopeRespawn = new Set<string>();
@@ -360,6 +387,9 @@ export async function requestRespawnForTeamScopes(teamId: string): Promise<void>
       logger.info('团队作用域回合在跑，登记归零后换芯', { teamId, key });
       continue;
     }
+    // 并发停止窗口复核（评审 I-4 / M-1）：快照可能在处理前半程失效——该作用域
+    // 已被别的路径停掉（不在册）时跳过，不凭空拉起
+    if (!agentRunners.has(key) && !agentWarmPools.has(key)) continue;
     try {
       await respawnScopeNow(scope);
       logger.info('团队作用域空闲，已立即换芯', { teamId, key });
@@ -385,8 +415,31 @@ function dropPendingScopeRespawnOfMember(instanceId: string): void {
 async function respawnScopeNow(scope: RuntimeScope): Promise<void> {
   // 系统动作：团队能力变更（AL-R21 触发源；作用域级停止不动成员在线态）
   await stopAgentRuntime({ kind: 'scope', scope }, { by: 'system', cause: '团队能力变更' });
+  // 并发停止窗口（评审 I-4 / M-1）：代际快照取在**自家 stop 之后**——自家 stop
+  // 的自增不构成「期间停止」；此后任何新增量都是别的 stopAgentRuntime 落了进来。
+  // 两道复核：拉起前（动态 import 的 await 点）放弃拉起；拉起期间落进来的
+  //（ensure 的 await 点）销毁刚建出的「幽灵」作用域。
+  const epoch = stopEpoch;
   const { ensureMemberRuntime } = await import('./start-chain');
+  if (stopEpoch !== epoch) {
+    logger.warn('换芯期间发生停止，放弃重新拉起', {
+      instanceId: scope.instanceId,
+      teamId: scope.teamId,
+    });
+    return;
+  }
   await ensureMemberRuntime(scope.instanceId, scope);
+  if (stopEpoch !== epoch) {
+    logger.warn('换芯重新拉起期间发生停止，销毁刚拉起的作用域', {
+      instanceId: scope.instanceId,
+      teamId: scope.teamId,
+    });
+    destroyScopeRuntime(scope);
+    return;
+  }
+  // 空闲回收（评审 I-2）：换芯重建完成即按当前空闲态武装回收计时器——重建的
+  // 作用域同样要被回收面覆盖（ensure 失败抛错时不武装，走调用方的 warn 留痕）
+  armTeamScopeIdleTimer(scope);
 }
 
 /** idle 边沿处理（runner onIdle 末尾调用；测试后门 __drainRespawnQueueForTest 同体）。
@@ -451,6 +504,80 @@ export function __pendingScopeRespawnForTest(): string[] {
   return [...pendingScopeRespawn];
 }
 
+/** 测试后门：直接登记作用域级换芯待办（驱动空闲回收回调的 pending 守卫分支用——
+ *  生产里该集合只在 runner.busy 时登记，计时器到点窗口与 busy 窗口互斥，无法经
+ *  公开入口构造「计时器已武装 + 待办在场 + 回合已归零」的状态） */
+export function __addPendingScopeRespawnForTest(key: string): void {
+  pendingScopeRespawn.add(key);
+}
+
+// ── 空闲团队作用域回收（评审 I-2；设计 §4.4 用户裁定 U4「无活动的队伍不占进程」）──
+// 团队作用域的 runner / pool 在空闲（无活跃回合）满 10 分钟后销毁——下次使用经
+// ensureMemberRuntime / pullUpRunner 懒拉起，waiting_human / paused 的任务恢复
+// 不需要进程。基础作用域不参与（成员级启停已覆盖，行为不变）。
+//
+// 武装时机（保持不变式「注册表里的空闲团队作用域恒有计时器」）：
+//   - runner 归零边沿（registerTaskDrivenRuntime 的 onIdle 闭包）
+//   - 换芯重建完成（respawnScopeNow 的 ensureMemberRuntime 之后——重建的空闲
+//     作用域同样要被回收面覆盖）
+//   - ensureTaskDrivenRuntime 幂等命中已有池（清旧计时器 + 按当前忙闲重武装）
+// 失效时机：destroy 路径（作用域级 / 成员级 / 全量）clearTimeout；到点回调对
+// 「回合在跑 / 换芯待办在场 / 键已不在册」逐项复核后放弃。
+
+/** 团队作用域空闲回收阈值：10 分钟（与 WarmPool 常驻空闲回收同量级） */
+const TEAM_SCOPE_IDLE_MS = 10 * 60_000;
+
+/** 运行键 → 待触发的空闲回收计时器（destroy / ensure 时 clearTimeout） */
+const teamScopeIdleTimers = new Map<string, NodeJS.Timeout>();
+
+/** 计时器缝（测试注入）：缺省 setTimeout + unref（不阻塞进程退出）。传 null 还原缺省。 */
+let scheduleTeamScopeIdleTimer: ((cb: () => void, ms: number) => NodeJS.Timeout) | null = null;
+
+/** 测试注入 / 还原空闲回收计时器实现（全部用例不真等 10 分钟） */
+export function __setTeamScopeIdleTimerForTest(
+  fn: ((cb: () => void, ms: number) => NodeJS.Timeout) | null,
+): void {
+  scheduleTeamScopeIdleTimer = fn;
+}
+
+function clearTeamScopeIdleTimer(key: string): void {
+  const timer = teamScopeIdleTimers.get(key);
+  if (!timer) return;
+  clearTimeout(timer);
+  teamScopeIdleTimers.delete(key);
+}
+
+/** 武装（或重置）团队作用域的空闲回收计时器。基础作用域直接返回（行为不变）。 */
+function armTeamScopeIdleTimer(scope: RuntimeScope): void {
+  if (scope.teamId === null) return;
+  const key = runtimeKey(scope);
+  clearTeamScopeIdleTimer(key);
+  const fire = (): void => {
+    teamScopeIdleTimers.delete(key);
+    const runnerNow = agentRunners.get(key);
+    // 键已不在册（被停止 / 换芯 / 关机清理）→ 无物可回收
+    if (!runnerNow) return;
+    // 回合在跑 → 什么都不做（下一次归零边沿会重新武装）
+    if (runnerNow.busy) return;
+    // 换芯待办在场 → 什么都不做（该作用域自己的归零边沿马上换芯，不在这里抢）
+    if (pendingScopeRespawn.has(key)) return;
+    logger.info('团队作用域空闲回收（无活动回合满 10 分钟，销毁 runtime；下次使用懒拉起）', {
+      instanceId: scope.instanceId,
+      teamId: scope.teamId,
+    });
+    destroyScopeRuntime(scope);
+  };
+  const schedule =
+    scheduleTeamScopeIdleTimer ??
+    ((cb: () => void, ms: number): NodeJS.Timeout => {
+      const timer = setTimeout(cb, ms);
+      timer.unref?.();
+      return timer;
+    });
+  teamScopeIdleTimers.set(key, schedule(fire, TEAM_SCOPE_IDLE_MS));
+}
+
+
 /**
  * agent 停止触发源（AL-R21）：stopAgentRuntime 的必填参。
  * 停止 runtime 不只由用户「停止」触发——插件重载 / 成员能力变更 / 空闲换芯 /
@@ -493,6 +620,9 @@ export type AgentStopTarget =
  * @param trigger 停止触发源（user / system + 中文原因）
  */
 export async function stopAgentRuntime(target: AgentStopTarget, trigger: AgentStopTrigger): Promise<void> {
+  // 停止代际前进（评审 I-4 / M-1）：进行中的换芯在「重新拉起」半程复核代际，
+  // 期间发生过任何停止即放弃拉起
+  stopEpoch += 1;
   if (target.kind === 'scope') {
     const { scope } = target;
     const key = runtimeKey(scope);
@@ -540,6 +670,9 @@ export async function stopAgentRuntime(target: AgentStopTarget, trigger: AgentSt
  */
 export function destroyScopeRuntime(scope: RuntimeScope): void {
   const key = runtimeKey(scope);
+  // 空闲回收计时器随作用域一起撤销（评审 I-2）——成员级停止 / 作用域级停止 /
+  // 换芯 stop 都经本函数（或 destroyTaskDrivenRuntime）收口，两条停止路径全覆盖
+  clearTeamScopeIdleTimer(key);
   const runner = agentRunners.get(key);
   if (runner) {
     runner.destroy();
@@ -660,13 +793,18 @@ export function isSessionRunning(sessionId: string): boolean {
 // ─── 测试辅助 ─────────────────────────────────────────────────────────────
 
 /** 测试用：清空全部全局 Map（避免跨用例污染）。两态换芯队列一并清空——
- *  登记 / 排干不配对的用例不得把待办带进下一用例。 */
+ *  登记 / 排干不配对的用例不得把待办带进下一用例。空闲回收计时器与计时器缝
+ *  同步还原（评审 I-2）——待触发计时器与注入的假实现都不得跨用例残留。 */
 export function __clearRuntimeRegistryForTest(): void {
   agentRunners.clear();
   agentWarmPools.clear();
   providerBuckets.clear();
   pendingRespawn.clear();
   pendingScopeRespawn.clear();
+  for (const timer of teamScopeIdleTimers.values()) clearTimeout(timer);
+  teamScopeIdleTimers.clear();
+  __setTeamScopeIdleTimerForTest(null);
+  stopEpoch = 0;
   // v2.6.0 关机保态：清 Map 时同时复位 shutdown 标志——否则 destroyAll 之后
   // 标志位跨用例残留会污染 C2 崩溃收尾语义回归锁（shutdown-preserve.test.ts）
   __resetShuttingDownForTest();

@@ -486,6 +486,22 @@ export function registerAgentHandlers(): void {
       }
     }
     deleteTeam(teamId);
+    // 停-删窗口清扫（评审 I-4 / M-1，至多两轮：前置停止一轮 + 本清扫一轮）：
+    // 停循环与删行之间可能有 pull-up 竞态懒拉起的新作用域，删行后再扫一遍收尾；
+    // 删行后 FK 已把 sessions.team_id 置 NULL，新的拉起只会落基础作用域——
+    // 团队键不会再增长，一轮清扫即收敛
+    for (const scope of liveScopesOfTeam(teamId)) {
+      try {
+        await stopAgentRuntime({ kind: 'scope', scope }, { by: 'system', cause: '团队解散' });
+      } catch (err) {
+        logger.warn('团队解散清扫残余作用域失败（忽略）', {
+          teamId,
+          instanceId: scope.instanceId,
+          scopeTeamId: scope.teamId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     return { ok: true } as const;
   });
 
@@ -508,9 +524,11 @@ export function registerAgentHandlers(): void {
   });
 
   // ─── 团队附加能力（2026-12-01 团队作用域设计 §8）─────────────────────────
-  // DB 写入 + 生效两步：写成功后让该团队的活作用域换芯（requestRespawnForTeamScopes
-  // ——空闲作用域立即换芯，回合在跑的登记等它自己的归零边沿；尚未建立的作用域
-  // 首次 spawn 自然读到新能力，不处理）。
+  // DB 写入 + 生效两步（评审 I-3 调整）：写成功即返回 { ok: true }，换芯经
+  // requestRespawnForTeamScopes 在后台进行（IPC 不阻塞在真实重启上——空闲作用域
+  // 立即换芯、回合在跑的登记等它自己的归零边沿；尚未建立的作用域首次 spawn 自然
+  // 读到新能力，不处理）。换芯失败只 warn 留痕（能力已写入；下次派发自然拉起新
+  // 配置兜底），不回滚、不让 IPC 报错。
 
   ipcMain.handle('team:listCapabilities', async (_evt, teamId: string) => {
     return listTeamCapabilities(teamId);
@@ -520,9 +538,14 @@ export function registerAgentHandlers(): void {
     'team:addCapability',
     async (_evt, teamId: string, type: TeamCapabilityType, ref: string) => {
       addTeamCapability(teamId, type, ref);
-      // 写成功才换芯（校验抛错零副作用、零登记）；await 到换芯完成——空闲作用域
-      // 立即生效，回合在跑的登记等归零（handler 本就是 async）
-      await requestRespawnForTeamScopes(teamId);
+      // 写成功才换芯（校验抛错零副作用、零登记）；换芯后台进行不阻塞 IPC
+      //（评审 I-3 + 台账 T8-(b)：真实重启可能秒级，IPC 卡住会让 UI 假死）
+      void requestRespawnForTeamScopes(teamId).catch((err) =>
+        logger.warn('团队能力变更后的换芯失败（能力已写入）', {
+          teamId,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
       return { ok: true } as const;
     },
   );
@@ -531,7 +554,13 @@ export function registerAgentHandlers(): void {
     'team:removeCapability',
     async (_evt, teamId: string, type: TeamCapabilityType, ref: string) => {
       removeTeamCapability(teamId, type, ref);
-      await requestRespawnForTeamScopes(teamId);
+      // 同 addCapability：换芯后台进行（生效与失效同通道），失败只 warn 留痕
+      void requestRespawnForTeamScopes(teamId).catch((err) =>
+        logger.warn('团队能力变更后的换芯失败（能力已写入）', {
+          teamId,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
       return { ok: true } as const;
     },
   );

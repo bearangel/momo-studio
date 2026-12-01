@@ -129,6 +129,27 @@ vi.mock('../../src/main/agent/router-bootstrap', async (importOriginal) => {
   return { ...actual, ensureRouterService: vi.fn(async () => undefined) };
 });
 
+// start-chain 替身：缺省全透传真实现（换芯重建走真实链）；并发停止窗口用例
+//（评审 I-4 / M-1）经 startChainOverrides.ensureMemberRuntime 把重建挂起在手控
+// promise 上，构造「换芯循环进行中」的窗口
+const { startChainOverrides } = vi.hoisted(() => ({
+  startChainOverrides: {
+    ensureMemberRuntime: null as null | ((instanceId: string, scope?: unknown) => Promise<void>),
+  },
+}));
+vi.mock('../../src/main/agent/start-chain', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/agent/start-chain')>();
+  return {
+    ...actual,
+    ensureMemberRuntime: async (instanceId: string, scope?: unknown) => {
+      if (startChainOverrides.ensureMemberRuntime) {
+        return startChainOverrides.ensureMemberRuntime(instanceId, scope);
+      }
+      return actual.ensureMemberRuntime(instanceId, scope as never);
+    },
+  };
+});
+
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { setKeychainImpl, type KeychainImpl } from '../../src/main/storage/keychain';
 import { insertSession } from '../../src/main/storage/sessions/repo';
@@ -139,6 +160,7 @@ import { addTeamCapability } from '../../src/main/agent/team-capabilities';
 import {
   createTaskDrivenRuntime,
   requestRespawnForTeamScopes,
+  stopAgentRuntime,
   __pendingScopeRespawnForTest,
   __drainRespawnQueueForTest,
   __clearRuntimeRegistryForTest,
@@ -147,6 +169,7 @@ import {
 } from '../../src/main/agent/runtime-registry';
 import { baseScope, runtimeKey } from '../../src/main/agent/runtime-scope';
 import { RouterService, setAgentStopHandler } from '../../src/main/agent/router-service';
+import { logger } from '../../src/main/logger';
 import {
   dispatchRegistry,
   __resetDispatchRegistryForTest,
@@ -235,6 +258,14 @@ function teamCapabilityCount(teamId: string): number {
   return Number(row.n);
 }
 
+/** 读成员 last_running 电平（并发停止窗口用例的可观测面——成员级停止翻 0） */
+function lastRunningOf(instanceId: string): number {
+  const row = getDb()
+    .prepare('SELECT last_running FROM workspace_agent_members WHERE instance_id = ?')
+    .get(instanceId) as { last_running: number } | undefined;
+  return Number(row?.last_running ?? -1);
+}
+
 beforeAll(async () => {
   // 动态 import：vi.mock 提升在静态 import 之前生效
   const mod = await import('../../src/main/agent/ipc.handlers');
@@ -248,12 +279,14 @@ beforeEach(() => {
   runMigrations();
   seedDb();
   ipcHandlers.clear();
+  startChainOverrides.ensureMemberRuntime = null;
   __clearRuntimeRegistryForTest();
   __resetDispatchRegistryForTest();
   registerAgentHandlers();
 });
 
 afterEach(() => {
+  startChainOverrides.ensureMemberRuntime = null;
   setAgentStopHandler(null); // 用例内绑定必须在收尾解绑（模块级单例跨用例共享）
   __clearRuntimeRegistryForTest();
   closeDb();
@@ -375,7 +408,7 @@ describe('团队能力生效路径（T7 评审修复轮）', () => {
     expect(getDb().prepare('SELECT 1 FROM teams WHERE id = ?').get(TEAM_A)).toBeUndefined();
   });
 
-  it('team:addCapability / removeCapability：写成功即换芯（await 到空闲作用域立即重建）；不合法被拒时零动作', async () => {
+  it('team:addCapability / removeCapability：DB 写成功即返回、换芯后台完成（I-3）；不合法被拒时零动作', async () => {
     const { teamAKey } = seedThreeScopes();
     const teamARunnerBefore = agentRunners.get(teamAKey);
     const addHandler = ipcHandlers.get('team:addCapability');
@@ -383,21 +416,96 @@ describe('团队能力生效路径（T7 评审修复轮）', () => {
     expect(addHandler).toBeDefined();
     expect(removeHandler).toBeDefined();
 
-    // 不合法（未安装技能）→ 拒绝且零副作用（runner 不动、零登记）
+    // 不合法（未安装技能）→ 拒绝且零副作用（runner 不动、零登记——换芯未启动）
     await expect(addHandler!(null, TEAM_A, 'skill', 'skill-nope')).rejects.toThrow(/技能未安装/);
     expect(agentRunners.get(teamAKey)).toBe(teamARunnerBefore);
     expect(__pendingScopeRespawnForTest()).toEqual([]);
 
-    // 写成功（handler await 到换芯完成）：空闲作用域立即重建，零登记残留
-    await addHandler!(null, TEAM_A, 'skill', 'skill-a');
-    expect(agentRunners.get(teamAKey)).toBeDefined();
-    expect(agentRunners.get(teamAKey)).not.toBe(teamARunnerBefore);
+    // 写成功：handler 立即返回（不阻塞在真实重启上——I-3 / 台账 T8-(b)），
+    // 换芯在后台完成：vi.waitFor 轮询等待重建
+    const addRes = await addHandler!(null, TEAM_A, 'skill', 'skill-a');
+    expect(addRes).toEqual({ ok: true });
+    await vi.waitFor(
+      () => {
+        expect(agentRunners.get(teamAKey)).toBeDefined();
+        expect(agentRunners.get(teamAKey)).not.toBe(teamARunnerBefore);
+      },
+      { timeout: 5000 },
+    );
     expect(__pendingScopeRespawnForTest()).toEqual([]);
+  });
 
-    // 删能力同样立即换芯（生效与失效同通道）
-    const runnerAfterAdd = agentRunners.get(teamAKey);
-    await removeHandler!(null, TEAM_A, 'skill', 'skill-a');
+  it('removeCapability 换芯有区分度（T7 minor）：add 残留排干后，忙作用域的 remove 登记进队列等自己的归零边沿', async () => {
+    const { teamAKey } = seedThreeScopes();
+    const addHandler = ipcHandlers.get('team:addCapability');
+    const removeHandler = ipcHandlers.get('team:removeCapability');
+
+    // add：后台换芯重建（等待完成——add 与 remove 之间先排干）
+    await addHandler!(null, TEAM_A, 'skill', 'skill-a');
+    await vi.waitFor(() => expect(agentRunners.get(teamAKey)).toBeDefined(), { timeout: 5000 });
+    const runnerAfterAdd = agentRunners.get(teamAKey)!;
+    expect(__pendingScopeRespawnForTest()).toEqual([]); // add 换芯已完成、零残留
+
+    // remove 前：占住作用域活跃表（真实 executeTask + 假 child——回合在跑）
+    await runnerAfterAdd.executeTask({
+      taskId: null,
+      executionSessionId: 'sess-busy-remove',
+      body: '占位回合',
+      streamSessionId: 'ss-busy-remove',
+    });
+    expect(runnerAfterAdd.busy).toBe(true);
+
+    // remove：DB 写成功即返回；忙作用域的换芯登记进队列（不立即重建）
+    const removeRes = await removeHandler!(null, TEAM_A, 'skill', 'skill-a');
+    expect(removeRes).toEqual({ ok: true });
+    await vi.waitFor(() => expect(__pendingScopeRespawnForTest()).toContain(teamAKey), {
+      timeout: 5000,
+    });
+    // 绝不 mid-turn 杀回合
+    expect(agentRunners.get(teamAKey)).toBe(runnerAfterAdd);
+
+    // 自己的归零边沿排干 → 重建（生效与失效同通道的完整闭环）
+    await __drainRespawnQueueForTest(INST, { instanceId: INST, teamId: TEAM_A });
     expect(agentRunners.get(teamAKey)).not.toBe(runnerAfterAdd);
     expect(__pendingScopeRespawnForTest()).toEqual([]);
+  });
+
+  it('并发停止窗口（评审 I-4 / M-1）：换芯重建挂起期间成员被停 → 恢复后不重新拉起、last_running 为 0', async () => {
+    const { teamAKey } = seedThreeScopes();
+    let releaseRespawn!: () => void;
+    const respawnGate = new Promise<void>((resolve) => {
+      releaseRespawn = resolve;
+    });
+    let ensureCalls = 0;
+    startChainOverrides.ensureMemberRuntime = async () => {
+      ensureCalls += 1;
+      await respawnGate;
+    };
+
+    // addCapability：DB 写成功即返回，后台换芯停在重建半程（挂起在手控 promise 上）
+    await ipcHandlers.get('team:addCapability')!(null, TEAM_A, 'skill', 'skill-a');
+    await vi.waitFor(() => expect(ensureCalls).toBe(1), { timeout: 5000 });
+
+    // 挂起窗口内用户停止成员：停止代际前进
+    await stopAgentRuntime({ kind: 'member', instanceId: INST }, { by: 'user', cause: '用户停止' });
+    expect(lastRunningOf(INST)).toBe(0);
+
+    // 释放挂起：换芯恢复 → 拉起后代际复核命中（停止落在重建 await 期间）→
+    // 销毁刚拉起的作用域（warn 留痕）
+    releaseRespawn();
+    await vi.waitFor(
+      () => {
+        expect(logger.warn).toHaveBeenCalledWith(
+          '换芯重新拉起期间发生停止，销毁刚拉起的作用域',
+          expect.objectContaining({ instanceId: INST }),
+        );
+      },
+      { timeout: 5000 },
+    );
+
+    // 幽灵拉起防线：作用域不被重新拉起，成员在线态保持停止
+    expect(agentRunners.has(teamAKey)).toBe(false);
+    expect(agentWarmPools.has(teamAKey)).toBe(false);
+    expect(lastRunningOf(INST)).toBe(0);
   });
 });
