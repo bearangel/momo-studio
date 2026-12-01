@@ -1,7 +1,7 @@
 # 模型用途类别（kind）能力位 + 远端拉取自动标注 设计
 
 - 日期：2026-12-01
-- 状态：待评审
+- 状态：已实施（2026-12-01，分支 `worktree/model-kind`；设计与计划文档 `257274a6`，实现提交 `ed97ea6f` … `9a6d8d94`；计划 `docs/plans/2026-12-01-model-kind.md`）。实施期修订与已知限制见附录 A，消费面矩阵见 `.omo/feature-matrices/2026-12-01-model-kind.md`（gitignored）。
 - 主题域：模型服务（provider 域）· 设置 → 默认模型
 - 取舍一句话：**「远端标注尽力而为，静态目录兜底，用户覆盖终审」——三层来源拼出模型用途真值，消费面按用途过滤，杜绝把 chat 模型挂上向量/重排位**
 
@@ -255,3 +255,27 @@ renderer 消费方改造点（三处 `fetchModels → addModel` 循环，builder
 - renderer：`types.d.ts`（PresetModel 漂移修复 + ProviderModel 扩展 + IPC 形态）、`DefaultModelSettings.tsx`、`ProviderModelPicker.tsx`、`ProviderModelList.tsx`、`ProviderStep.tsx`（含三 auto-pick 站点）
 - 测试：§9 全表
 - UI 变更走 momo-ui-preview-rules 门禁：四卡过滤交互与模型行 kind 控件属 P1/边界情况，实现前出静态预览确认（徽标/控件形态与 vision 开关同位，有既定形态先例）
+
+## 附录 A：实施期修订（2026-12-01）
+
+实施（计划 `docs/plans/2026-12-01-model-kind.md`，实现提交 `ed97ea6f` … `9a6d8d94`）期间，各任务评审与用户确认发现了**计划写错、设计未覆盖、或需用户拍板**的地方，由控制方逐条裁定。本附录只收改变「要做什么」的裁定与实施后带着的已知限制，每条写清决定了什么、为什么、错了的代价；派单、评审会话、修复轮次等过程记录留在台账（`.superpowers/sdd/2026-12-01-model-kind/progress.md`，gitignored）。正文保持设计评审时的原貌、未删改，本附录是对它的补充与细化。编号 MK-R1 … MK-R8 为便于引用而设，与计划任务号无对应关系。
+
+| 编号 | 决定 | 理由 | 错了的代价 |
+|---|---|---|---|
+| MK-R1 | **`upsertProviderModel` 的第 4 参是 `vision`，`hint` 是第 5 参**（计划 Interfaces 块把第 4 参写成 `contextWindow`） | 计划笔误。该函数既有签名为 `(providerId, modelId, contextWindow, vision)`——vision 自 migration 045/046 起就在第 4 位；hint 是本特性新增的末位可选参，插在中间会打乱既有调用方 | 无（实现侧按实际签名适配正确；若按计划字面实现，既有调用方全部错位） |
+| MK-R2 | **实施文件清单补 `electron/src/preload/index.ts`**：新增 `setModelKind` 通道透传 + `addModel(id, modelId, hint?)` 可选参（计划 Task 7 只列了 `types.d.ts` 与三处消费循环） | 预加载桥是手写返回类型，**主进程新增通道不会让 typecheck 报错**（与 2026-11-29 spec 附录 D「三处镜像要一起删」同一类坑）；漏改则 renderer 调 `window.api.provider.setModelKind` 得到 `undefined` | 运行时 `undefined is not a function`，而双 typecheck 全绿——最容易被放过去的那类缺口 |
+| MK-R3 | **`probeModels` 的返回形态：主进程（T6）先落 `Array<{ id, kind }>`，renderer 契约（`types.d.ts`）与消费方在 T7/T9 收口** | 设计 §6.1 要求 probe 也带 kind 标注；计划把类型变更与主进程实现拆在两个任务里，中间存在**两端各自声明**的漂移窗口——renderer 仍声明 `string[]` 时 typecheck 抓不到，运行期把 `[object Object]` 当模型名 | 漂移窗口若未收口，引导页拉取会把对象字符串写进「手输模型名」。已随 T9 修掉（probe 消费改新形态 + 三 auto-pick 过滤 + 非 chat 警示同一 commit） |
+| MK-R4 | **「视觉」徽标口径 = `effectiveVision`（能力真相）；行内视觉开关仍绑 `m.vision`（用户覆盖语义）** | 种子行 vision 列为 NULL、预设表 `vision: true`（glm-4.6v / glm-4.6v-flash / qwen3.8-27b 等），徽标若读 raw 列会把有视觉能力的模型标成无视觉，与 §7.1 多模态卡过滤（chat ∧ effectiveVision）自相矛盾。开关是用户覆盖入口，显示 raw 值才能表达「用户显式关掉」 | 同一行两种说法（「没有视觉徽标，但开关是开的」），用户无从判断哪个是真的 |
+| MK-R5 | **用户定稿（2026-12-01）：不符合用途过滤的已保存值不得出现在选项里**——选项列表 = 纯过滤后候选 + 卡内一行警示「已保存的模型 X 不适用于此用途，请重新选择」；`global_settings` 原值保留至用户主动保存或清除 | 用户推翻 builder check 阶段的初版（追加「（不适用）」占位选项），原话「不符合要求的模型不得出现在选项中，防止误选」——占位项只要存在就一定会有人选回来 | 误选回错值，正是 G3 要防的 bug 类。代价：脏值用户必须重新选一次才能保存（警示行已说清） |
+| MK-R6 | **用户定稿（2026-12-01）：非会话模型的「视觉」开关禁用**（disabled 灰化 + title「仅会话模型支持视觉」）；「视觉」徽标仅在 chat ∧ `effectiveVision` 时显示 | 用户实测渲染后追加：「视觉」语义只属于会话模型，给非 chat 行一个可点的视觉开关是假选项（vision 不进 embedding/rerank 的运行时路径，N3） | 向量/重排行多一个点了也不生效的控件 |
+| MK-R7 | **徽标复用原子组件 `Badge` 默认规格（h-5 / text-xs）**，不按预览稿的 11px / gap 6px 定制 | 用户裁定优先复用 `components/ui/` 原子组件；实测 1px 级微差可接受（预览稿的 11px 是辅助/警示行排版，徽标本身是组件层） | 与预览稿有 1px 级视觉偏差（不改变可读性与布局要件） |
+| MK-R8 | **三条已知限制记录在案、不修**：① `lookupKindByName` 的 `^bge-` 锚不识别 org 前缀名（`BAAI/bge-m3` 判不出 → null 走 chat）；② rerank 的 `contextWindow` 载**模型总窗**（`gte-rerank-v2` = 30000），每文档上限 4000 只在 `provider-presets.ts` 条目注释里，未来消费方按需取；③ 存量供应商（早于本预设条目的自定义供应商）不获得新预设条目，靠手动添加模型或拉取标注 | ① YAGNI：正则失败方向保守（落 chat 不误报 embedding），全仓无 bge 消费点；② `resolveModelLimits` 不分 kind，重排窗口当前零消费后果；③ 照抄 vision 先例（N4：不回填存量行，预设表随发版管理） | ① 少数 org 前缀向量模型需用户手动标用途；② 知识库立项时须重新核对「总窗 vs 每文档上限」，条目注释已留线索；③ 存量供应商用户看到向量卡空态，按 §7.1 空态文案去模型服务添加即可 |
+
+### 文档与文案订正（不改变行为，收口时一并做）
+
+| 位置 | 订正 | 原因 |
+|---|---|---|
+| `renderer/src/components/onboarding/ProviderStep.tsx` 空态 | 「该供应商暂无模型」→「该供应商暂无**对话**模型」 | 过滤后全 embedding 的供应商落入此空态，原文案让人以为「一个模型都没有」，与 `ProviderModelPicker` 的同场景文案对齐 |
+| `electron/src/main/agent/tools/resource-tools.ts` `list_models` 描述 | `models[].kind` → `providers[].models[].kind` | 工具返回是 `{ providers: [{ models }] }`，原路径少一层 |
+| `renderer/src/ipc/types.d.ts` `GlobalSettings` 注释（及 electron 端镜像 `electron/src/main/settings/crud.ts` 的同一条） | 「向量/重排 2.1 知识库启用」→「向量/重排暂无功能消费（知识库未立项），配置先行」 | 与 §7.1 已改的卡内 desc 同一口径；两端 DTO 注释原本逐字镜像，只改一端会留一处过时说法 |
+| `renderer/src/components/settings/ProviderModelList.test.tsx` 头注释与用例名 | 「vision 为真」→「`effectiveVision` 为真」 | MK-R4 的徽标口径落地后，测试名要跟着说能力真相（否则读者以为断言的是 raw 列） |
