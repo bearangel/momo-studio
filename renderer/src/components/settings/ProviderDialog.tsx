@@ -63,7 +63,32 @@ export function ProviderDialog({ open, onClose, onSaved }: Props) {
     setTesting(true);
     setTestResult(null);
     try {
-      const r = await ipc.provider.testConnection({ baseUrl, apiKey, model: '' });
+      // 测试连接打的是 chat completions 端点，必须带真实模型名——对话框没有模型
+      // 输入框，按路径自动选（2026-12-01 修复：此前传空 model，主进程空 model 守卫
+      // 直接返回「请先填写模型名」，导致添加供应商时的测试连接必然失败）。
+      let model = '';
+      if (view === 'form' && preset) {
+        // 预设路径：预设表首个非向量/非重排模型（chat）。聚合商预设 models 为空 → 落到提示。
+        model = preset.models.find((m) => m.kind !== 'embedding' && m.kind !== 'rerank')?.id ?? '';
+      }
+      if (!model && view === 'custom') {
+        // 自定义路径：零副作用拉取模型列表（probeModels）取首个非向量/非重排模型；
+        // 端点无 /models 等拉取失败 → 落到提示，不向远端发空 model 请求。
+        try {
+          const probed = await ipc.provider.probeModels({ baseUrl, apiKey, platform });
+          model = probed.models.find((m) => m.kind !== 'embedding' && m.kind !== 'rerank')?.id ?? '';
+        } catch {
+          // 统一由下方提示兜底
+        }
+      }
+      if (!model) {
+        setTestResult({
+          ok: false,
+          message: '无法自动确定用于测试的模型：该供应商未返回可用的对话模型列表，请先保存后在「模型服务」页发起检查连接',
+        });
+        return;
+      }
+      const r = await ipc.provider.testConnection({ baseUrl, apiKey, model });
       setTestResult(r.ok ? { ok: true, message: '连接成功', warning: r.warning } : { ok: false, message: r.error ?? '连接失败', warning: r.warning });
     } catch (e) {
       setTestResult({ ok: false, message: e instanceof Error ? e.message : String(e) });

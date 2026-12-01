@@ -10,12 +10,20 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { ProviderDialog } from './ProviderDialog';
 import { MAX_CONCURRENCY_ERROR_TEXT } from '../../lib/provider-concurrency';
+import type { ProviderPreset } from '../../ipc/types';
 
 const create = vi.fn();
 const testConnection = vi.fn();
+const probeModels = vi.fn();
 
 const mockApi = {
-  provider: { create, testConnection, list: vi.fn(async () => []), listPresets: vi.fn(async () => []) },
+  provider: {
+    create,
+    testConnection,
+    probeModels,
+    list: vi.fn(async () => []),
+    listPresets: vi.fn(async (): Promise<ProviderPreset[]> => []),
+  },
 };
 (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
 
@@ -34,6 +42,63 @@ describe('ProviderDialog', () => {
   beforeEach(() => {
     create.mockReset().mockResolvedValue({ id: 'new-p', platform: 'openai' });
     testConnection.mockReset();
+    probeModels.mockReset();
+  });
+
+  /** 回归锁（2026-12-01）：测试连接不得传空 model——主进程空 model 守卫会直接失败，
+   *  添加供应商对话框没有模型输入框，必须自动取一个 chat 模型。
+   *  预设路径：用预设表首个非向量/非重排模型。 */
+  it('预设路径测试连接：自动带首个 chat 模型（不是空串）', async () => {
+    testConnection.mockResolvedValue({ ok: true });
+    mockApi.provider.listPresets.mockResolvedValueOnce([
+      {
+        key: 'zhipu', name: '智谱 GLM', baseUrl: 'https://open.bigmodel.cn/api/paas/v4',
+        platform: 'openai', thinkingWire: 'toggle-effort', models: [
+          { id: 'glm-5.3', contextWindow: 1_000_000, outputTokens: 128_000, reasoning: { kind: 'none' }, vision: true },
+          { id: 'embedding-3', contextWindow: 8_192, outputTokens: 8_192, reasoning: { kind: 'none' }, kind: 'embedding' },
+        ],
+      },
+    ]);
+    renderDialog();
+    // 进「智谱 GLM」预设表单
+    fireEvent.click(await screen.findByText('智谱 GLM'));
+    fireEvent.change(screen.getByLabelText(/API Key/), { target: { value: 'sk-z' } });
+    fireEvent.click(screen.getByRole('button', { name: /测试连接/ }));
+
+    await waitFor(() => expect(testConnection).toHaveBeenCalled());
+    expect(testConnection).toHaveBeenCalledWith(expect.objectContaining({ model: 'glm-5.3' }));
+    expect(await screen.findByText(/连接成功/)).toBeInTheDocument();
+  });
+
+  /** 自定义路径：无预设模型 → 先零副作用拉取模型列表，取首个非向量/非重排模型 */
+  it('自定义路径测试连接：probeModels 拉取后取首个 chat 模型', async () => {
+    testConnection.mockResolvedValue({ ok: true });
+    probeModels.mockResolvedValue({
+      models: [{ id: 'embedding-3', kind: 'embedding' }, { id: 'glm-5.3-flash', kind: 'chat' }],
+      truncated: false,
+    });
+    renderDialog();
+    enterCustomPath();
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://x/v1' } });
+    fireEvent.change(screen.getByLabelText(/API Key/), { target: { value: 'sk-z' } });
+    fireEvent.click(screen.getByRole('button', { name: /测试连接/ }));
+
+    await waitFor(() => expect(probeModels).toHaveBeenCalledWith(expect.objectContaining({ baseUrl: 'https://x/v1', apiKey: 'sk-z' })));
+    await waitFor(() => expect(testConnection).toHaveBeenCalled());
+    expect(testConnection).toHaveBeenCalledWith(expect.objectContaining({ model: 'glm-5.3-flash' }));
+  });
+
+  /** 自定义路径拉取失败（无 /models 端点）：明确提示先保存后再检查，不向远端发空 model 请求 */
+  it('自定义路径拉取失败：提示先保存后检查连接，且不调用 testConnection', async () => {
+    probeModels.mockRejectedValue(new Error('HTTP 404'));
+    renderDialog();
+    enterCustomPath();
+    fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://x/v1' } });
+    fireEvent.change(screen.getByLabelText(/API Key/), { target: { value: 'sk-z' } });
+    fireEvent.click(screen.getByRole('button', { name: /测试连接/ }));
+
+    expect(await screen.findByText(/无法自动确定用于测试的模型/)).toBeInTheDocument();
+    expect(testConnection).not.toHaveBeenCalled();
   });
 
   it('platform 下拉默认 openai，且无「默认模型」字段', () => {
@@ -73,6 +138,8 @@ describe('ProviderDialog', () => {
 
   it('测试连接 → ipc.provider.testConnection 携带 baseUrl/apiKey', async () => {
     testConnection.mockResolvedValue({ ok: true });
+    // 自定义路径先 probeModels 自动选模型（2026-12-01 修复后新增的调用）
+    probeModels.mockResolvedValue({ models: [{ id: 'test-model', kind: 'chat' }], truncated: false });
     renderDialog();
     enterCustomPath();
     fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://x/v1' } });
@@ -88,6 +155,7 @@ describe('ProviderDialog', () => {
 
   it('测试连接失败：显示后端错误文案与状态色', async () => {
     testConnection.mockResolvedValue({ ok: false, error: '连接超时' });
+    probeModels.mockResolvedValue({ models: [{ id: 'test-model', kind: 'chat' }], truncated: false });
     renderDialog();
     enterCustomPath();
     fireEvent.change(screen.getByLabelText('Base URL'), { target: { value: 'https://x' } });
