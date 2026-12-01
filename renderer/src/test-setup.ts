@@ -11,6 +11,9 @@
 // （`globalThis.window = { api }` / `Object.assign(globalThis, { window: … })`）——
 // 那是裸对象上的数据属性，绕过本存取器，冻结保护失效（曾有 11 个测试文件这么写，
 // 2026-12-01 已全部迁移）。
+// 边界：freezeNamespaces 只在 `window.api =` 赋值时跑一次——安装之后经
+// `window.api.<ns> = {…}` 整体替换进去的新命名空间对象不会被冻结（存取器只拦
+// `api` 本身的赋值，拦不到其成员的二次赋值）。
 //
 // 安装后想改桩怎么办：① 在 `window.api = {…}` 赋值之前改成员——但只对本次新建的
 // 对象成立：模块级 mockApi 若在 beforeEach 里反复改成员再重装，第二次起

@@ -3,7 +3,7 @@
 // 插件 MCP 激活锁（spec §10 P2）：合法 npx 条目注册 source='plugin' + plugin_id
 // 归属 / 非法 command 跳过 / 幂等 / removePluginMcps 只删本插件条目并清 agent 引用。
 // 重新同步保留用户级状态（绑定 / 环境变量名 / 启停）；非插件来源与混合来源的
-// 覆盖仍按现状。
+// 覆盖仍按现状；不同插件的同名覆盖不继承绑定与启停。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -11,7 +11,6 @@ import { beforeEach, afterEach, describe, expect, it } from 'vitest';
 import { closeDb, getDb, runMigrations } from '../../src/main/storage/db';
 import {
   getMcpConfig,
-  getMcpOAuthClientConfigJson,
   registerMcpDefinition,
   setMcpEnabledDefinition,
   setMcpOAuthBinding,
@@ -272,7 +271,8 @@ describe('重新同步保留用户级状态', () => {
     const row = getMcpConfig('shared');
     expect(row?.oauthConnectionId).toBeUndefined();
     expect(row?.enabled).toBe(true);
-    expect(getMcpOAuthClientConfigJson('shared')).toBeNull(); // 顺带确认设置块按既有规则（无条件保留）——此处原本就为空
+    // 覆盖后归属新插件（T6-79 终审：原「设置块为空」断言改前改后都成立，空转）
+    expect(mcpRow('shared')?.plugin_id).toBe('p-shared-b');
   });
 
   it('同一插件换版本重新同步（plugin_id 不变）→ 用户状态保留', () => {
