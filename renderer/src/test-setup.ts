@@ -1,4 +1,13 @@
 // renderer/src/test-setup.ts
+//
+// window.api 测试桩：存取器属性，赋值时把每个顶层命名空间对象 Object.freeze。
+// 缘由：ipc（renderer/src/ipc/client.ts）是 Proxy，命名空间对象在组件首次访问时
+// 经 wrapNamespace 按原始对象一次拷贝并缓存（namespaceCache）——测试里「安装
+// window.api 之后再替换 mockApi.<命名空间>.<成员>」发生在拷贝之后，对组件不可见，
+// 用例静默空转：2026-11-30 ResumeNotice 一个用例因此空转 11 天才被发现。
+// 冻结后「安装后再替换成员」立刻抛 TypeError，这类写法在赋值那一刻就暴露。
+// 只冻结顶层命名空间对象、不递归；vi.fn() 成员不受影响（mockResolvedValue 等
+// 配置方法改的是 mock 内部状态，不是属性）。
 import '@testing-library/jest-dom/vitest';
 import { afterEach } from 'vitest';
 import { cleanup } from '@testing-library/react';
@@ -38,4 +47,24 @@ if (typeof globalThis.ResizeObserver === 'undefined') {
   }
   (globalThis as unknown as { ResizeObserver: typeof ResizeObserverPolyfill }).ResizeObserver =
     ResizeObserverPolyfill;
+}
+
+// window.api 测试桩：命名空间成员不可写（缘由见本文件头注释）。
+type ApiLike = Record<string, unknown>;
+let installedApi: unknown = undefined;
+function freezeNamespaces(api: unknown): void {
+  if (api === null || typeof api !== 'object') return;
+  for (const value of Object.values(api as ApiLike)) {
+    if (value !== null && typeof value === 'object') Object.freeze(value);
+  }
+}
+// 守卫：vitest 恒跑在 jsdom 环境（vitest.config.ts environment: 'jsdom'），window
+// 必存在；此判断仅为防御未来环境配置变化——非 DOM 环境跳过安装，不抛错。
+if (typeof window !== 'undefined') {
+  Object.defineProperty(window, 'api', {
+    configurable: true,
+    enumerable: true,
+    get: () => installedApi,
+    set: (next: unknown) => { freezeNamespaces(next); installedApi = next; },
+  });
 }
