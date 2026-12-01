@@ -22,6 +22,7 @@ const { ipcHandlers, crudMocks, fetchMock } = vi.hoisted(() => {
       listProviderModels: vi.fn(() => []),
       upsertProviderModel: vi.fn(() => undefined),
       setProviderModelEnabled: vi.fn(() => undefined),
+      setProviderModelKind: vi.fn(() => undefined),
       removeProviderModel: vi.fn(() => undefined),
     },
     fetchMock: vi.fn(),
@@ -53,12 +54,13 @@ beforeEach(() => {
 });
 
 describe('provider-ipc handler 注册', () => {
-  it('注册全部 13 个 provider: 通道', () => {
+  it('注册全部 provider: 通道（含 kind 写通道）', () => {
     for (const ch of [
       'provider:list', 'provider:get', 'provider:create', 'provider:update',
       'provider:delete', 'provider:setDefault', 'provider:testConnection',
       'provider:getApiKey', 'provider:fetchModels', 'provider:listModels',
       'provider:addModel', 'provider:setModelEnabled', 'provider:removeModel',
+      'provider:setModelKind',
     ]) {
       expect(ipcHandlers.has(ch)).toBe(true);
     }
@@ -130,6 +132,24 @@ describe('provider-ipc 模型列表通道（Task 6）', () => {
     const res = await ipcHandlers.get('provider:addModel')!({} as never, 'p1', 'm1');
     expect(crudMocks.upsertProviderModel).toHaveBeenCalledWith('p1', 'm1');
     expect(res).toBeUndefined();
+  });
+
+  // 拉取标注 hint（kind 能力位 spec §5.3）：无 hint 保持既有两参调用形态，
+  // 带 hint 时透传到 upsert 的第五参（新行落值 / 既有行零写的判定在 crud 层）
+  it('provider:addModel 带 hint → hint 透传到 upsertProviderModel', async () => {
+    await ipcHandlers.get('provider:addModel')!({} as never, 'p1', 'text-embedding-3-large', {
+      kind: 'embedding',
+    });
+    expect(crudMocks.upsertProviderModel).toHaveBeenCalledWith(
+      'p1', 'text-embedding-3-large', undefined, undefined, { kind: 'embedding' },
+    );
+  });
+
+  it('provider:setModelKind → setProviderModelKind(id, modelId, kind)，null（清除）原样透传', async () => {
+    await ipcHandlers.get('provider:setModelKind')!({} as never, 'p1', 'm1', 'rerank');
+    expect(crudMocks.setProviderModelKind).toHaveBeenCalledWith('p1', 'm1', 'rerank');
+    await ipcHandlers.get('provider:setModelKind')!({} as never, 'p1', 'm1', null);
+    expect(crudMocks.setProviderModelKind).toHaveBeenLastCalledWith('p1', 'm1', null);
   });
 
   it('provider:setModelEnabled → setProviderModelEnabled(id, modelId, enabled)', async () => {

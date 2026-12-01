@@ -144,6 +144,18 @@ function normalizeKindColumn(raw: unknown): ModelKind | null {
 }
 
 /**
+ * kind 写通道值域校验单点（kind 能力位 spec §5.3）：写侧与读侧共用同一份名单判定
+ * （isModelKind → MODEL_KINDS），坏值在落库前抛中文错误。值域闸门在库层是触发器，
+ * 只在写侧补校验才能真正堵住绕过路径。
+ */
+function assertModelKind(value: unknown): ModelKind {
+  if (!isModelKind(value)) {
+    throw new Error(`模型用途类别必须是 chat / embedding / rerank 或 null：${String(value)}`);
+  }
+  return value;
+}
+
+/**
  * kind resolve 链内核（纯函数，零 IO；导出供层序 / 脏值形态的纯测试直接调用——
  * 「预设与正则结论相反」的条目在真实预设表里不存在，DB 路径造不出来）。
  * 两个读入口共用：listProviderModels 已持有行与预设上下文直接调；resolveModelKind
@@ -433,18 +445,29 @@ export function resolveModelKind(providerId: string, modelId: string): ModelKind
  * （enabled/vision 等字段保持原值），enabled 与 vision 仅对新插入生效。
  * vision 三态（2026-09-26 P0 修复）：null=未决定（落 NULL，能力解析回退预设表，
  * 预设表未来翻转可自然传导）；true/false=显式决定（用户开关写入，双向覆盖预设）。
+ *
+ * hint（kind 能力位 spec §5.3，红线 A3 拉取幂等）：远端拉取带来的用途类别标注
+ * **只对新行生效**——行已存在即零写，用户改过的 kind 永不被后续拉取覆盖。
+ * hint 缺省 / hint.kind 未定（undefined / null）= 新行 kind 落 NULL 走 resolve 链。
+ * hint.kind 值域外仍在写库前拒绝（同 setProviderModelKind 的校验单点）。
  */
 export function upsertProviderModel(
   providerId: string,
   modelId: string,
   enabled?: boolean,
   vision?: boolean | null,
+  hint?: { kind?: ModelKind | null },
 ): void {
+  // 坏值先于任何 SQL 抛错：既有行也照抛（不因幂等短路而放行坏输入）
+  const kind = hint?.kind == null ? null : assertModelKind(hint.kind);
   const db = getDb();
   db.prepare(
-    `INSERT OR IGNORE INTO provider_models (provider_id, model_id, enabled, added_at, vision)
-     VALUES (?, ?, ?, ?, ?)`,
-  ).run(providerId, modelId, enabled === false ? 0 : 1, Date.now(), vision == null ? null : vision ? 1 : 0);
+    `INSERT OR IGNORE INTO provider_models (provider_id, model_id, enabled, added_at, vision, kind)
+     VALUES (?, ?, ?, ?, ?, ?)`,
+  ).run(
+    providerId, modelId, enabled === false ? 0 : 1, Date.now(),
+    vision == null ? null : vision ? 1 : 0, kind,
+  );
 }
 
 export function setProviderModelEnabled(providerId: string, modelId: string, enabled: boolean): void {
@@ -520,6 +543,26 @@ export function setProviderModelVision(providerId: string, modelId: string, visi
   db.prepare(
     'UPDATE provider_models SET vision = ? WHERE provider_id = ? AND model_id = ?',
   ).run(vision ? 1 : 0, providerId, modelId);
+}
+
+/**
+ * 设置模型的用途类别（用户覆盖，kind 能力位 spec §5.3）。三态：
+ *   合法值 = 显式覆盖（压过预设表与名字正则）；
+ *   null = 清除回 resolve 链（落 NULL，不是空串）；
+ *   值域外 = 写通道源头拒绝（与 setProviderModelWindow 的非法值形态一致）。
+ * 行不存在时 no-op（与 setProviderModelVision / setProviderModelWindow 行为一致）。
+ */
+export function setProviderModelKind(
+  providerId: string,
+  modelId: string,
+  kind: ModelKind | null,
+): void {
+  // null 是合法的「清除」态；其余一律过值域校验单点
+  const value = kind === null ? null : assertModelKind(kind);
+  const db = getDb();
+  db.prepare(
+    'UPDATE provider_models SET kind = ? WHERE provider_id = ? AND model_id = ?',
+  ).run(value, providerId, modelId);
 }
 
 export function removeProviderModel(providerId: string, modelId: string): void {

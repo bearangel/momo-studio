@@ -10,10 +10,11 @@ import {
   deleteProvider, setDefaultProvider, getProviderApiKey,
   fetchRemoteModels, listProviderModels, upsertProviderModel,
   setProviderModelEnabled, removeProviderModel, setProviderModelWindow,
-  setProviderModelThinking, setProviderModelVision, markProviderVerified,
+  setProviderModelThinking, setProviderModelVision, setProviderModelKind,
+  markProviderVerified,
   probeModels,
 } from './provider-crud';
-import { listProviderPresets } from '../llm/provider-presets';
+import { listProviderPresets, type ModelKind } from '../llm/provider-presets';
 // 本机回环域名（允许 http，如本地 Ollama）；非本机必须 https 防 MITM/凭据外泄
 import { isLoopbackHost } from '../util/url-guard';
 
@@ -122,8 +123,14 @@ export function registerProviderHandlers(): void {
 
   ipcMain.handle('provider:listModels', (_e, id: string) => listProviderModels(id));
 
-  ipcMain.handle('provider:addModel', (_e, id: string, modelId: string) => {
-    upsertProviderModel(id, modelId);
+  ipcMain.handle('provider:addModel', (_e, id: string, modelId: string, hint?: { kind?: ModelKind | null }) => {
+    // 拉取标注 hint（kind 能力位 spec §5.3）：无 hint 保持既有两参调用形态；
+    // 带 hint 时透传到 upsert 第五参——新行落值、既有行零写的判定在 crud 层
+    if (hint === undefined) {
+      upsertProviderModel(id, modelId);
+      return;
+    }
+    upsertProviderModel(id, modelId, undefined, undefined, hint);
   });
 
   ipcMain.handle('provider:setModelEnabled', (_e, id: string, modelId: string, enabled: boolean) => {
@@ -157,6 +164,14 @@ export function registerProviderHandlers(): void {
     'provider:setModelVision',
     (_e, id: string, modelId: string, vision: boolean) => {
       setProviderModelVision(id, modelId, vision);
+    },
+  );
+
+  // 用途类别三态覆盖（kind 能力位 spec §5.3）：坏值由 setProviderModelKind 源头拒绝 → IPC error
+  ipcMain.handle(
+    'provider:setModelKind',
+    (_e, id: string, modelId: string, kind: Parameters<typeof setProviderModelKind>[2]) => {
+      setProviderModelKind(id, modelId, kind);
     },
   );
 

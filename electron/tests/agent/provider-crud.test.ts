@@ -9,6 +9,7 @@ import {
   listProviders, createProvider, updateProvider, deleteProvider,
   setDefaultProvider, getProvider, markProviderVerified,
   listProviderModels, upsertProviderModel, parseMaxConcurrency, resolveModelKind,
+  setProviderModelKind,
 } from '../../src/main/agent/provider-crud';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-provider-test-${Date.now()}`);
@@ -257,5 +258,95 @@ describe('provider-crud kind 列读侧归一（migration 092）', () => {
     expect(m.kindOverride).toBeNull();
     expect(m.kind).toBe('embedding'); // 归一 NULL → 预设层结论，不是把 'audio' 透传出去
     expect(resolveModelKind(p.id, 'embedding-3')).toBe('embedding');
+  });
+});
+
+// ─── kind 写通道（kind 能力位 spec 2026-12-01 §5.3）──────────────────────────
+// setProviderModelKind 三态（值覆盖 / null 清除回 resolve / 坏值源头拒绝）+
+// upsertProviderModel 的 hint 落值。红线 A3：拉取幂等——行已存在时 hint 零写，
+// 用户改过的 kind 永不被拉取覆盖。断言一律读库列值（resolve 层会把脏值归一，
+// 只看 resolve 结论会漏掉「列被写脏」与「清除落空串」两种回归）。
+describe('provider-crud kind 写通道（migration 092）', () => {
+  /** 直读 kind 列（不经读侧归一，行不存在返回 undefined） */
+  function kindColumn(providerId: string, modelId: string): unknown {
+    const row = getDb()
+      .prepare('SELECT kind FROM provider_models WHERE provider_id = ? AND model_id = ?')
+      .get(providerId, modelId) as { kind: unknown } | undefined;
+    return row?.kind;
+  }
+
+  it('setProviderModelKind 三态：值覆盖 / null 清除落 NULL 回 resolve / 坏值源头拒绝且原值不变', async () => {
+    runMigrations();
+    const p = await createProvider({ name: 'K', baseUrl: 'u', apiKey: 'k', defaultModel: 'm-kind' });
+    // 初值 NULL → 缺省 chat
+    expect(kindColumn(p.id, 'm-kind')).toBeNull();
+    expect(resolveModelKind(p.id, 'm-kind')).toBe('chat');
+    // 值 = 显式覆盖（库列 + 读侧 kindOverride + resolve 生效值三处一致）
+    setProviderModelKind(p.id, 'm-kind', 'embedding');
+    expect(kindColumn(p.id, 'm-kind')).toBe('embedding');
+    expect(listProviderModels(p.id).find((m) => m.modelId === 'm-kind')!.kindOverride).toBe('embedding');
+    expect(resolveModelKind(p.id, 'm-kind')).toBe('embedding');
+    // null = 清除回 resolve（落 NULL，不是空串 / 保留旧值）
+    setProviderModelKind(p.id, 'm-kind', null);
+    expect(kindColumn(p.id, 'm-kind')).toBeNull();
+    expect(listProviderModels(p.id).find((m) => m.modelId === 'm-kind')!.kindOverride).toBeNull();
+    expect(resolveModelKind(p.id, 'm-kind')).toBe('chat');
+    // 坏值在写通道源头拒绝：抛中文错误且库列保持原值
+    setProviderModelKind(p.id, 'm-kind', 'rerank');
+    expect(() => setProviderModelKind(p.id, 'm-kind', 'audio' as never)).toThrow(
+      '模型用途类别必须是 chat / embedding / rerank 或 null：audio',
+    );
+    expect(kindColumn(p.id, 'm-kind')).toBe('rerank');
+  });
+
+  it('setProviderModelKind 行不存在时 no-op（与 setProviderModelVision 行为一致）', async () => {
+    runMigrations();
+    const p = await createProvider({ name: 'K2', baseUrl: 'u', apiKey: 'k' });
+    expect(() => setProviderModelKind(p.id, 'ghost-model', 'rerank')).not.toThrow();
+    expect(kindColumn(p.id, 'ghost-model')).toBeUndefined();
+  });
+
+  it('upsertProviderModel 幂等红线（A3）：既有行 hint 零写——用户 kind / enabled 均不被拉取覆盖', async () => {
+    runMigrations();
+    const p = await createProvider({ name: '拉取幂等', baseUrl: 'u', apiKey: 'k' });
+    // 先落行（kind NULL、enabled=false，模拟用户关过的模型）
+    upsertProviderModel(p.id, 'm-pull', false, null);
+    expect(kindColumn(p.id, 'm-pull')).toBeNull();
+    // 再次「拉取」带 hint → 既有行零写，kind 仍 NULL
+    upsertProviderModel(p.id, 'm-pull', true, null, { kind: 'embedding' });
+    expect(kindColumn(p.id, 'm-pull')).toBeNull();
+    // 用户显式改过 kind 的既有行更不许被拉取覆盖
+    setProviderModelKind(p.id, 'm-pull', 'rerank');
+    upsertProviderModel(p.id, 'm-pull', true, null, { kind: 'embedding' });
+    expect(kindColumn(p.id, 'm-pull')).toBe('rerank');
+    // enabled 亦保持插入时原值（既有 INSERT OR IGNORE 语义随 hint 扩展不变）
+    const row = getDb()
+      .prepare('SELECT enabled, kind FROM provider_models WHERE provider_id = ? AND model_id = ?')
+      .get(p.id, 'm-pull') as { enabled: number; kind: string | null };
+    expect(row).toEqual({ enabled: 0, kind: 'rerank' });
+  });
+
+  it('upsertProviderModel 新行：带 hint.kind → 落值；缺省 hint / hint.kind=null → 落 NULL 走 resolve', async () => {
+    runMigrations();
+    const p = await createProvider({ name: 'hint 落值', baseUrl: 'u', apiKey: 'k' });
+    upsertProviderModel(p.id, 'text-embedding-x', true, null, { kind: 'embedding' });
+    expect(kindColumn(p.id, 'text-embedding-x')).toBe('embedding');
+    expect(resolveModelKind(p.id, 'text-embedding-x')).toBe('embedding');
+    // hint 缺省 = 不写 kind（新行 NULL 走 resolve）
+    upsertProviderModel(p.id, 'm-nohint');
+    expect(kindColumn(p.id, 'm-nohint')).toBeNull();
+    // hint 存在但 kind 未定（远端判不出）→ 同样 NULL
+    upsertProviderModel(p.id, 'm-nullhint', true, null, { kind: null });
+    expect(kindColumn(p.id, 'm-nullhint')).toBeNull();
+    expect(resolveModelKind(p.id, 'm-nullhint')).toBe('chat');
+  });
+
+  it('upsertProviderModel hint.kind 坏值 → 写库前拒绝（不落行，堵住绕过值域闸门的路径）', async () => {
+    runMigrations();
+    const p = await createProvider({ name: '坏 hint', baseUrl: 'u', apiKey: 'k' });
+    expect(() =>
+      upsertProviderModel(p.id, 'm-bad-hint', true, null, { kind: 'audio' as never }),
+    ).toThrow(/模型用途类别/);
+    expect(kindColumn(p.id, 'm-bad-hint')).toBeUndefined();
   });
 });
