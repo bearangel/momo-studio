@@ -7,9 +7,13 @@
 // - fetchModels 失败 → 内联错误展示，不触发 addModel
 // - 「＋ 手动添加」→ 内联输入提交 addModel
 // - providerId 切换时重新加载
+// - 用途徽标（kind 能力位 spec §5.5）：会话/向量/重排恒显，视觉徽标仅会话且 vision 为真
+// - 用途下拉三态覆盖：初值 kindOverride、提交 kind / null、乐观更新与失败回滚
+// - 非会话模型视觉开关禁用（视觉只属于会话模型）
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { ProviderModelList } from './ProviderModelList';
+import type { ProviderModel } from '../../ipc/types';
 
 const listModels = vi.fn();
 const fetchModels = vi.fn();
@@ -18,21 +22,58 @@ const setModelEnabled = vi.fn();
 const removeModel = vi.fn();
 const setModelWindow = vi.fn();
 const setModelVision = vi.fn();
+const setModelKind = vi.fn();
 
 const mockApi = {
-  provider: { listModels, fetchModels, addModel, setModelEnabled, removeModel, setModelWindow, setModelVision },
+  provider: {
+    listModels, fetchModels, addModel, setModelEnabled, removeModel,
+    setModelWindow, setModelVision, setModelKind,
+  },
 };
 (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
 
-const MODELS = [
+// 夹具显式类型化为 ProviderModel：T7 契约（kind / kindOverride / effectiveVision 必填）漂移会在此报错
+const MODELS: ProviderModel[] = [
   // thinking 三字段为 v31 数据形状升级（Task 9）；vision 为多模态 Task 2 新列；断言语义不变
   {
     providerId: 'p1', modelId: 'glm-5.3', enabled: true, addedAt: 1, contextWindow: 131072,
     reasoning: { kind: 'none' }, thinkingJson: null, effectiveWindow: null, vision: true,
+    kind: 'chat', kindOverride: null, effectiveVision: true,
   },
   {
     providerId: 'p1', modelId: 'glm-5.2', enabled: false, addedAt: 2, contextWindow: null,
     reasoning: { kind: 'none' }, thinkingJson: null, effectiveWindow: null, vision: false,
+    kind: 'chat', kindOverride: null, effectiveVision: false,
+  },
+];
+
+/**
+ * 用途徽标 / 三态覆盖的夹具：覆盖四种关键组合。
+ * - chat-vision：会话 + vision 真（应显「会话」+「视觉」徽标）
+ * - chat-plain：会话 + vision 假（只显「会话」，无视觉徽标）
+ * - embed-auto：生效向量、覆盖为空（下拉显示「自动」，徽标仍显向量）；数据 vision 为真也不显视觉徽标
+ * - rerank-explicit：显式覆盖重排（下拉显示「重排」）
+ */
+const KIND_MODELS: ProviderModel[] = [
+  {
+    providerId: 'p1', modelId: 'chat-vision', enabled: true, addedAt: 1, contextWindow: null,
+    reasoning: { kind: 'none' }, thinkingJson: null, effectiveWindow: null, vision: true,
+    kind: 'chat', kindOverride: null, effectiveVision: true,
+  },
+  {
+    providerId: 'p1', modelId: 'chat-plain', enabled: true, addedAt: 2, contextWindow: null,
+    reasoning: { kind: 'none' }, thinkingJson: null, effectiveWindow: null, vision: false,
+    kind: 'chat', kindOverride: null, effectiveVision: false,
+  },
+  {
+    providerId: 'p1', modelId: 'embed-auto', enabled: true, addedAt: 3, contextWindow: null,
+    reasoning: { kind: 'none' }, thinkingJson: null, effectiveWindow: null, vision: true,
+    kind: 'embedding', kindOverride: null, effectiveVision: true,
+  },
+  {
+    providerId: 'p1', modelId: 'rerank-explicit', enabled: true, addedAt: 4, contextWindow: null,
+    reasoning: { kind: 'none' }, thinkingJson: null, effectiveWindow: null, vision: false,
+    kind: 'rerank', kindOverride: 'rerank', effectiveVision: false,
   },
 ];
 
@@ -45,6 +86,7 @@ describe('ProviderModelList', () => {
     removeModel.mockReset().mockResolvedValue(undefined);
     setModelWindow.mockReset().mockResolvedValue(undefined);
     setModelVision.mockReset().mockResolvedValue(undefined);
+    setModelKind.mockReset().mockResolvedValue(undefined);
   });
 
   it('挂载时渲染模型行（model_id + 启用状态）', async () => {
@@ -178,5 +220,102 @@ describe('ProviderModelList', () => {
     fireEvent.blur(input);
 
     expect(await screen.findByText(/DB locked/)).toBeInTheDocument();
+  });
+
+  // ─── 用途徽标与三态覆盖控件（T10） ───
+
+  it('用途徽标：会话/向量/重排恒显；视觉徽标仅会话且 vision 为真', async () => {
+    listModels.mockResolvedValue(KIND_MODELS);
+    render(<ProviderModelList providerId="p1" />);
+    await screen.findByText('chat-vision');
+
+    const badgesOf = (modelId: string): HTMLElement =>
+      screen.getByTestId(`model-badges-${modelId}`);
+
+    // 会话行：会话徽标 + （vision 真）视觉徽标
+    expect(within(badgesOf('chat-vision')).getByText('会话')).toBeInTheDocument();
+    expect(within(badgesOf('chat-vision')).getByText('视觉')).toBeInTheDocument();
+    // 会话行 vision 假：只有会话徽标
+    expect(within(badgesOf('chat-plain')).getByText('会话')).toBeInTheDocument();
+    expect(within(badgesOf('chat-plain')).queryByText('视觉')).not.toBeInTheDocument();
+    // 向量行：向量徽标；非会话行即使数据 vision 为真也不显视觉徽标
+    expect(within(badgesOf('embed-auto')).getByText('向量')).toBeInTheDocument();
+    expect(within(badgesOf('embed-auto')).queryByText('视觉')).not.toBeInTheDocument();
+    // 重排行：重排徽标
+    expect(within(badgesOf('rerank-explicit')).getByText('重排')).toBeInTheDocument();
+    expect(within(badgesOf('rerank-explicit')).queryByText('会话')).not.toBeInTheDocument();
+  });
+
+  it('用途下拉初值取 kindOverride（null → 自动），徽标仍显示生效 kind', async () => {
+    listModels.mockResolvedValue(KIND_MODELS);
+    render(<ProviderModelList providerId="p1" />);
+    await screen.findByText('embed-auto');
+
+    // null 覆盖 = 「自动」；生效值（徽标）仍是向量——两者互不影响
+    expect(screen.getByLabelText('用途 embed-auto')).toHaveValue('auto');
+    expect(within(screen.getByTestId('model-badges-embed-auto')).getByText('向量')).toBeInTheDocument();
+    // 显式覆盖值直接成为初值
+    expect(screen.getByLabelText('用途 rerank-explicit')).toHaveValue('rerank');
+    expect(screen.getByLabelText('用途 chat-vision')).toHaveValue('auto');
+  });
+
+  it('用途下拉选择「向量」→ setModelKind(providerId, modelId, "embedding")', async () => {
+    listModels.mockResolvedValue(KIND_MODELS);
+    render(<ProviderModelList providerId="p1" />);
+    const select = await screen.findByLabelText('用途 chat-vision');
+
+    fireEvent.change(select, { target: { value: 'embedding' } });
+
+    await waitFor(() => expect(setModelKind).toHaveBeenCalledWith('p1', 'chat-vision', 'embedding'));
+  });
+
+  it('用途下拉选择「自动」→ setModelKind(providerId, modelId, null)（清除覆盖回 resolve）', async () => {
+    listModels.mockResolvedValue(KIND_MODELS);
+    render(<ProviderModelList providerId="p1" />);
+    const select = await screen.findByLabelText('用途 rerank-explicit');
+
+    fireEvent.change(select, { target: { value: 'auto' } });
+
+    await waitFor(() => expect(setModelKind).toHaveBeenCalledWith('p1', 'rerank-explicit', null));
+  });
+
+  it('用途下拉提交即乐观切换（IPC 未返回前显示新值）', async () => {
+    listModels.mockResolvedValue(KIND_MODELS);
+    setModelKind.mockReturnValue(new Promise<void>(() => {}));
+    render(<ProviderModelList providerId="p1" />);
+    const select = await screen.findByLabelText('用途 chat-vision');
+
+    fireEvent.change(select, { target: { value: 'rerank' } });
+
+    expect(select).toHaveValue('rerank');
+  });
+
+  it('用途提交失败 → 回滚到服务端值 + 内联错误展示', async () => {
+    listModels.mockResolvedValue(KIND_MODELS);
+    setModelKind.mockRejectedValueOnce(new Error('DB locked'));
+    render(<ProviderModelList providerId="p1" />);
+    const select = await screen.findByLabelText('用途 chat-vision');
+
+    fireEvent.change(select, { target: { value: 'embedding' } });
+
+    expect(await screen.findByText(/DB locked/)).toBeInTheDocument();
+    expect(select).toHaveValue('auto');
+  });
+
+  it('非会话模型视觉开关禁用并提示，会话模型可用', async () => {
+    listModels.mockResolvedValue(KIND_MODELS);
+    render(<ProviderModelList providerId="p1" />);
+    await screen.findByText('embed-auto');
+
+    const embedSwitch = screen.getByRole('checkbox', { name: '视觉输入 embed-auto' });
+    expect(embedSwitch).toBeDisabled();
+    expect(embedSwitch.closest('[title]')).toHaveAttribute('title', '仅会话模型支持视觉');
+
+    const rerankSwitch = screen.getByRole('checkbox', { name: '视觉输入 rerank-explicit' });
+    expect(rerankSwitch).toBeDisabled();
+
+    const chatSwitch = screen.getByRole('checkbox', { name: '视觉输入 chat-vision' });
+    expect(chatSwitch).not.toBeDisabled();
+    expect(chatSwitch.closest('[title]')).not.toHaveAttribute('title', '仅会话模型支持视觉');
   });
 });

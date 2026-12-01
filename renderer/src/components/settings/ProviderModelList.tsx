@@ -1,16 +1,40 @@
 // renderer/src/components/settings/ProviderModelList.tsx
 //
 // 供应商模型列表管理（P2 Task 6）：
-// - 每行：model_id（等宽字体）+ 启用开关 + 上下文窗口（可选，压缩重构 Task 1）+ 思维模式三态控件（Task 9）+ 视觉输入开关（多模态 Task 2）+ 删除
+// - 每行：model_id（等宽字体）+ 用途徽标（kind 能力位 T10，紧跟模型名）+ 启用开关 + 上下文窗口（可选，压缩重构 Task 1）+ 思维模式三态控件（Task 9）+ 用途三态覆盖控件（T10）+ 视觉输入开关（多模态 Task 2）+ 删除
 // - 「获取模型列表」：fetchModels 拉取远端列表 → 逐个 addModel 幂等入库 → 刷新
 // - 「手动添加」：内联输入 model_id → addModel
 // - 增删后通过 onChanged 通知父组件刷新左列模型数徽标
 import { useCallback, useEffect, useState, type FormEvent } from 'react';
 import { RefreshCw, Plus } from 'lucide-react';
 import { ipc } from '../../ipc/client';
-import type { ProviderModel, ReasoningCapability, ThinkingConfig } from '../../ipc/types';
+import type { ModelKind, ProviderModel, ReasoningCapability, ThinkingConfig } from '../../ipc/types';
+import { cn } from '../../lib/cn';
+import { Badge, type BadgeTone } from '../ui/Badge';
 import { Checkbox } from '../ui/Checkbox';
 import { Button } from '../ui/Button';
+
+/** 用途类别 → 徽标文案（三选一恒显，紧跟模型名） */
+const KIND_LABELS: Record<ModelKind, string> = {
+  chat: '会话',
+  embedding: '向量',
+  rerank: '重排',
+};
+
+/** 用途类别 → 徽标配色（预览获批定值：会话 neutral / 向量 violet / 重排 accent） */
+const KIND_TONES: Record<ModelKind, BadgeTone> = {
+  chat: 'neutral',
+  embedding: 'violet',
+  rerank: 'accent',
+};
+
+/** 用途覆盖下拉的选项（auto 哨兵 = 提交 null 清除覆盖回 resolve 链） */
+const KIND_OPTIONS: Array<{ value: 'auto' | ModelKind; label: string }> = [
+  { value: 'auto', label: '自动' },
+  { value: 'chat', label: '会话' },
+  { value: 'embedding', label: '向量' },
+  { value: 'rerank', label: '重排' },
+];
 
 interface Props {
   providerId: string;
@@ -165,6 +189,69 @@ function ModelThinkingControl({
   );
 }
 
+/**
+ * 行内用途三态覆盖控件（kind 能力位 spec §5.3 / T10）：
+ * - 显示口径用 `kindOverride`（null → 「自动」），生效值由同行徽标展示（两者可不同）
+ * - 提交 'auto' → setModelKind(..., null) 清除覆盖回 resolve 链
+ * - 乐观本地态：提交即切换 UI，失败回滚并让父级重拉服务端真相
+ * - 三态哨兵同 ModelThinkingControl：undefined=无本地覆盖（显示 kindOverride）；
+ *   null=已提交「自动」；ModelKind=已提交具体值——把「无覆盖」与「已提交 null」分开
+ */
+function ModelKindControl({
+  providerId,
+  modelId,
+  kindOverride,
+  onError,
+  onCommitted,
+}: {
+  providerId: string;
+  modelId: string;
+  kindOverride: ModelKind | null;
+  onError: (msg: string) => void;
+  /** 提交结束（成功或失败）后让父级重拉——徽标显示的是服务端 resolve 生效值 */
+  onCommitted: () => void;
+}): JSX.Element {
+  const [override, setOverride] = useState<ModelKind | null | undefined>(undefined);
+  const [prevOverride, setPrevOverride] = useState(kindOverride);
+  if (kindOverride !== prevOverride) {
+    setPrevOverride(kindOverride);
+    setOverride(undefined);
+  }
+  const current = override === undefined ? kindOverride : override;
+
+  const commit = async (next: ModelKind | null): Promise<void> => {
+    setOverride(next);
+    try {
+      await ipc.provider.setModelKind(providerId, modelId, next);
+    } catch (err) {
+      // 回滚到「无覆盖」态——UI 跟随服务端 kindOverride 而非冻结在乐观值
+      setOverride(undefined);
+      onError(err instanceof Error ? err.message : String(err));
+    } finally {
+      onCommitted();
+    }
+  };
+
+  return (
+    <select
+      aria-label={`用途 ${modelId}`}
+      title="用途类别——「自动」按预设/名称正则 resolve；显式覆盖优先"
+      value={current ?? 'auto'}
+      onChange={(e) => {
+        const v = e.target.value;
+        // 只有四个选项值；'auto' = 清除覆盖回 resolve，其余为显式覆盖
+        if (v === 'auto') void commit(null);
+        else if (v === 'chat' || v === 'embedding' || v === 'rerank') void commit(v);
+      }}
+      className="rounded border border-subtle bg-surface-2 px-1 py-0.5 text-xs text-secondary"
+    >
+      {KIND_OPTIONS.map((o) => (
+        <option key={o.value} value={o.value}>{o.label}</option>
+      ))}
+    </select>
+  );
+}
+
 export function ProviderModelList({ providerId, onChanged }: Props) {
   const [models, setModels] = useState<ProviderModel[]>([]);
   const [loading, setLoading] = useState(true);
@@ -285,15 +372,22 @@ export function ProviderModelList({ providerId, onChanged }: Props) {
       <div className="flex flex-col">
         {models.map((m) => (
           <div key={m.modelId}
-            className="flex items-center gap-2 py-1.5 border-b border-subtle last:border-b-0">
+            className="flex items-center gap-1.5 py-1.5 border-b border-subtle last:border-b-0">
             <Checkbox
               checked={m.enabled}
               onChange={() => void handleToggle(m)}
               aria-label={`启用 ${m.modelId}`}
             />
-            <code className={`flex-1 text-xs font-mono truncate ${m.enabled ? 'text-primary' : 'text-disabled line-through'}`}>
+            {/* 模型名只占自身宽度（不吃满行宽），剩余空间由徽标组之后的 spacer 吸收 */}
+            <code className={cn('flex-none min-w-0 truncate text-xs font-mono', m.enabled ? 'text-primary' : 'text-disabled line-through')}>
               {m.modelId}
             </code>
+            {/* 用途徽标紧跟模型名：生效 kind 三选一恒显；视觉徽标只属于会话模型 */}
+            <span className="flex items-center gap-1.5" data-testid={`model-badges-${m.modelId}`}>
+              <Badge tone={KIND_TONES[m.kind]}>{KIND_LABELS[m.kind]}</Badge>
+              {m.kind === 'chat' && m.vision && <Badge tone="success">视觉</Badge>}
+            </span>
+            <span className="flex-1" />
             <ModelWindowInput
               key={`${m.modelId}::${m.contextWindow ?? ''}`}
               providerId={providerId}
@@ -309,13 +403,30 @@ export function ProviderModelList({ providerId, onChanged }: Props) {
               config={m.thinkingJson}
               onError={setError}
             />
+            <ModelKindControl
+              providerId={providerId}
+              modelId={m.modelId}
+              kindOverride={m.kindOverride}
+              onError={setError}
+              onCommitted={() => void reload()}
+            />
+            {/* 视觉只属于会话模型：非会话行灰化禁用 */}
             <span
-              className="flex items-center gap-1"
-              title="视觉输入——开启后该模型可接收图片（用户覆盖，优先于预设表）"
+              className={cn(
+                'flex items-center gap-1',
+                m.kind !== 'chat' && 'cursor-not-allowed opacity-[0.45]',
+              )}
+              title={
+                m.kind === 'chat'
+                  ? '视觉输入——开启后该模型可接收图片（用户覆盖，优先于预设表）'
+                  : '仅会话模型支持视觉'
+              }
             >
               <Checkbox
                 checked={m.vision}
                 onChange={() => void handleToggleVision(m)}
+                disabled={m.kind !== 'chat'}
+                className={m.kind !== 'chat' ? 'cursor-not-allowed' : undefined}
                 aria-label={`视觉输入 ${m.modelId}`}
               />
               <span className="text-xs text-secondary select-none">视觉</span>
