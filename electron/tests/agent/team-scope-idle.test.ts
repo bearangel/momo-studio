@@ -9,6 +9,9 @@
 //   (d) 基础作用域归零 → 不武装、推进计时器不受任何影响（基础行为不变）
 //   (e) 到点前 ensureTaskDrivenRuntime 幂等命中 → 旧计时器被清（清除 + 重武装：
 //       旧 deadline 过点不触发，新 deadline 过点才回收）
+//   (f) 换芯重建完成 → 重新武装（重建的空闲作用域同样被回收面覆盖）
+//   (g) ensureTaskDrivenRuntime 建新分支也武装（评审残留 ③）：直接 startAgentRuntime
+//       拉起从未跑过回合的团队作用域 → 满 10 分钟销毁；基础作用域对照不受影响
 //
 // 计时全部用假计时器（vi.useFakeTimers；经 __setTeamScopeIdleTimerForTest 的
 // 注入缝在 (c) 用手控回调直驱一次，缝本身也被覆盖），没有任何用例真等 10 分钟。
@@ -354,5 +357,28 @@ describe('空闲团队作用域回收（评审 I-2，设计 §4.4 / U4）', () =
     await vi.advanceTimersByTimeAsync(TEAM_SCOPE_IDLE_MS);
     expect(agentRunners.has(teamKey)).toBe(false);
     expect(agentWarmPools.has(teamKey)).toBe(false);
+  });
+
+  it('(g) ensureTaskDrivenRuntime 建新分支也武装（评审残留 ③）：直接拉起从未跑过回合的团队作用域，满 10 分钟销毁；基础作用域对照不受影响', async () => {
+    // 建新分支：startAgentRuntime 首建该团队作用域（此前从未建池、从未跑回合、
+    // 无归零边沿）——拉起后未进任何回合就留在空闲态，正是 I-2 抱怨的
+    // 「有预热 child、无计时器」形态，本用例红 = 建新分支漏武装
+    const teamScope: RuntimeScope = { instanceId: INST, teamId: TEAM };
+    const teamKey = runtimeKey(teamScope);
+    await startAgentRuntime(optsFor(), teamScope);
+    expect(agentRunners.has(teamKey)).toBe(true);
+
+    // 对照：基础作用域同场景（首建 + 预热、无回合）——不武装，推进计时器不受影响
+    const baseKey = baseScope(INST).instanceId;
+    await startAgentRuntime(optsFor());
+
+    await vi.advanceTimersByTimeAsync(TEAM_SCOPE_IDLE_MS);
+    // 团队键回收（建新分支武装的计时器到点）；基础键仍在；成员在线态不动
+    //（作用域级回收是成员级启停之外的面）
+    expect(agentRunners.has(teamKey)).toBe(false);
+    expect(agentWarmPools.has(teamKey)).toBe(false);
+    expect(agentRunners.has(baseKey)).toBe(true);
+    expect(agentWarmPools.has(baseKey)).toBe(true);
+    expect(lastRunningOf(INST)).toBe(1);
   });
 });

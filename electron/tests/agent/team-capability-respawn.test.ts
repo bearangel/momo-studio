@@ -131,14 +131,22 @@ vi.mock('../../src/main/agent/router-bootstrap', async (importOriginal) => {
 
 // start-chain 替身：缺省全透传真实现（换芯重建走真实链）；并发停止窗口用例
 //（评审 I-4 / M-1）经 startChainOverrides.ensureMemberRuntime 把重建挂起在手控
-// promise 上，构造「换芯循环进行中」的窗口
+// promise 上，构造「换芯循环进行中」的窗口。realEnsureMemberRuntime 由工厂注入
+// 真实现引用——该用例闸门放开后透传真链（resolveApiKey 真 → buildSpawnOpts 真 →
+// startAgentRuntime 真 → registerTaskDrivenRuntime 真登记），幽灵真的被建出来，
+// 销毁分支的 last_running 回写才有区分度。本文件不 mock runtime-registry（单一
+// 共享真实例），无 team-scope-regression 踩坑记录①的绑定漂移问题。
 const { startChainOverrides } = vi.hoisted(() => ({
   startChainOverrides: {
     ensureMemberRuntime: null as null | ((instanceId: string, scope?: unknown) => Promise<void>),
+    realEnsureMemberRuntime: null as null | (
+      (instanceId: string, scope?: RuntimeScope) => Promise<void>
+    ),
   },
 }));
 vi.mock('../../src/main/agent/start-chain', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/main/agent/start-chain')>();
+  startChainOverrides.realEnsureMemberRuntime = actual.ensureMemberRuntime;
   return {
     ...actual,
     ensureMemberRuntime: async (instanceId: string, scope?: unknown) => {
@@ -167,7 +175,8 @@ import {
   agentRunners,
   agentWarmPools,
 } from '../../src/main/agent/runtime-registry';
-import { baseScope, runtimeKey } from '../../src/main/agent/runtime-scope';
+import { baseScope, runtimeKey, type RuntimeScope } from '../../src/main/agent/runtime-scope';
+import { spawnForAgent } from '../../src/main/agent/runtime-spawner';
 import { RouterService, setAgentStopHandler } from '../../src/main/agent/router-service';
 import { logger } from '../../src/main/logger';
 import {
@@ -470,28 +479,40 @@ describe('团队能力生效路径（T7 评审修复轮）', () => {
     expect(__pendingScopeRespawnForTest()).toEqual([]);
   });
 
-  it('并发停止窗口（评审 I-4 / M-1）：换芯重建挂起期间成员被停 → 恢复后不重新拉起、last_running 为 0', async () => {
+  it('并发停止窗口（评审 I-4 / M-1）：换芯重建挂起期间成员被停 → 恢复后幽灵建出即销毁、last_running 回写 0', async () => {
     const { teamAKey } = seedThreeScopes();
     let releaseRespawn!: () => void;
     const respawnGate = new Promise<void>((resolve) => {
       releaseRespawn = resolve;
     });
     let ensureCalls = 0;
-    startChainOverrides.ensureMemberRuntime = async () => {
+    // 闸门挂在真链入口：挂起期间成员被停（成员级停止写 0 + 留停止记录）；放开后
+    // 透传真链——resolveApiKey 真 → buildSpawnOpts 真 → startAgentRuntime 真 →
+    // registerTaskDrivenRuntime 真登记（last_running 写 1）。幽灵真的被建出来，
+    // 「销毁 + 回写」两个分支才有区分度（替身只到闸门为止的旧写法删掉生产代码
+    // 的销毁/回写也绿——评审残留 ②）
+    startChainOverrides.ensureMemberRuntime = async (instanceId, scope) => {
       ensureCalls += 1;
       await respawnGate;
+      await startChainOverrides.realEnsureMemberRuntime!(
+        instanceId,
+        scope as RuntimeScope | undefined,
+      );
     };
 
     // addCapability：DB 写成功即返回，后台换芯停在重建半程（挂起在手控 promise 上）
     await ipcHandlers.get('team:addCapability')!(null, TEAM_A, 'skill', 'skill-a');
     await vi.waitFor(() => expect(ensureCalls).toBe(1), { timeout: 5000 });
 
-    // 挂起窗口内用户停止成员：停止代际前进
+    // 挂起窗口内用户停止成员：停止代际前进 + last_running 写 0
     await stopAgentRuntime({ kind: 'member', instanceId: INST }, { by: 'user', cause: '用户停止' });
     expect(lastRunningOf(INST)).toBe(0);
 
-    // 释放挂起：换芯恢复 → 拉起后代际复核命中（停止落在重建 await 期间）→
-    // 销毁刚拉起的作用域（warn 留痕）
+    // 幽灵探针预备：清空 spawn 记录——放开后真链必经 warm → spawnForAgent（假 child）
+    vi.mocked(spawnForAgent).mockClear();
+
+    // 释放挂起：换芯恢复 → 真链重建幽灵（register 写 1）→ 返回后代际复核命中 →
+    // 销毁刚拉起的作用域（warn 留痕）+ 换芯窗口内成员级停止的回写判定
     releaseRespawn();
     await vi.waitFor(
       () => {
@@ -503,9 +524,14 @@ describe('团队能力生效路径（T7 评审修复轮）', () => {
       { timeout: 5000 },
     );
 
-    // 幽灵拉起防线：作用域不被重新拉起，成员在线态保持停止
+    // (a) 幽灵拉起防线：作用域不被重新拉起；换芯窗口内的成员级停止 → 回写后
+    // 成员在线态保持停止（幽灵登记写的 1 被回写翻 0——回写缺失则字段停在 1）
     expect(agentRunners.has(teamAKey)).toBe(false);
     expect(agentWarmPools.has(teamAKey)).toBe(false);
     expect(lastRunningOf(INST)).toBe(0);
+
+    // (b) 幽灵确实被建出来过：真链走到了 spawn 边界（registerTaskDrivenRuntime
+    // 之后的 warm）——一次都没调说明没透传真链、用例空转
+    expect(vi.mocked(spawnForAgent).mock.calls.length).toBeGreaterThanOrEqual(1);
   });
 });
