@@ -11,8 +11,8 @@
 // | §7 | 锁 | 已有覆盖（逐条核过实际用例名） |
 // |---|---|---|
 // | 1 | `reconfigure` 杀空闲旧代际（预热 + 未借出常驻）、代际同步 +1、后台补新代际 | tests/agent/warm-pool-generation.test.ts「锁 1：reconfigure 杀空闲旧代际（预热 + 未借出常驻），代际同步 +1，后台补新代际」 |
-// | 2 | `acquire` 只发当前代际；旧代际在用只跳过不销毁 | 同上「锁 2：acquire 只发当前代际——旧代际预热条目被销毁而非发出（补预热未完成时现孵新代际）」+「锁 2b：旧代际且在用（inUse）的常驻条目被跳过——不销毁、不外发，归还时才按代际销毁」；注册表级在跑窗口的同一语义 → 缺口 B（本文件） |
-// | 3 | `releaseResident` 旧代际销毁、新代际入表 | 同上「锁 3：releaseResident 按代际——旧代际归还即销毁不入表；新代际入表且 inUse 为假」 |
+// | 2 | `acquire` 只发当前代际；旧代际在用只跳过不销毁 | 同上「锁 2：acquire 只发当前代际——旧代际预热条目被销毁而非发出（补预热未完成时现孵新代际）」+「锁 2b：旧代际且仍在借（borrowCount > 0）的常驻条目被跳过——不销毁、不外发，归还时才按代际销毁」+「锁 2d：两个回合共用一个常驻——A 归还不杀不重武装，B（最后借者）归还才按旧代际销毁」（借用计数，附录 A D16）；注册表级在跑窗口的同一语义 → 缺口 B（本文件） |
+// | 3 | `releaseResident` 旧代际销毁、新代际入表 | 同上「锁 3：releaseResident 按代际——旧代际归还即销毁不入表；新代际入表且借用计数为 0」 |
 // | 4 | 在途 warm 晚孵的旧代际被清 | 同上「锁 4：在途 warm 晚于代际自增孵出的 child 标旧代际——reconfigure 等在途 warming 后清掉」 |
 // | 5 | `destroyAll` 终态 | 同上「锁 5：destroyAll 终态——在途 warm 晚到的 child 被 kill 不入池；acquire 抛「已销毁」」「锁 5b：冷启动 acquire 挂起时 destroyAll——…」「锁 5c：destroyAll 后 releaseResident 直接销毁、不入常驻表」 |
 // | 6 | `reconfigureMemberRuntime` 各活作用域按自己的 teamId 重算、runner 不变 | tests/agent/runtime-reconfigure.test.ts「锁 6：成员三个活作用域各按自己的 teamId 重算——runner 对象不变，补预热的新配置各归各队」 |
@@ -222,7 +222,7 @@ import {
 import { baseScope, runtimeKey } from '../../src/main/agent/runtime-scope';
 import { buildSpawnOpts } from '../../src/main/agent/spawn-helpers';
 import type { AgentRuntimeOpts } from '../../src/main/agent/runtime-config';
-import type { UpdateCapabilitiesResult } from '../../src/main/agent/resource-ops';
+import type { UpdateCapabilitiesResult, UpdateProfileResult } from '../../src/main/agent/resource-ops';
 import type { AgentDefinition } from '../../src/main/agent/types';
 
 // 注册一次即可；用例从 ipcHandlers Map 取回调（缺口 A 只需 workspace 的 allocation 通道）
@@ -517,7 +517,7 @@ describe('缺口 B（旧代际泄漏专项）：借出的旧代际子进程全�
     c0.emit('message', { type: 'end', streamSessionId: ssA });
     await vi.waitFor(() => expect(pool.residentCount()).toBe(1), { timeout: 5000 });
 
-    // 回合 1：acquire 借出常驻的 C0（inUse = true，设计 §3.1 规则 4）
+    // 回合 1：acquire 借出常驻的 C0（borrowCount = 1，设计 §3.1 规则 4 / D16）
     const ss1 = `ss-cg-${roundSeq++}`;
     await runnerBefore.executeTask({
       taskId: null,
@@ -834,6 +834,53 @@ describe('缺口 G（D19）：重算失败时 LLM 可见结果如实附 notice',
     // 失败确实走了 warn 留痕（notice 不是凭空贴的）
     expect(reconfigWarnCount()).toBe(1);
     // 零停机语义不受失败影响：runner 对象不变、成员仍在跑
+    expect(lastRunningOf(m1)).toBe(1);
+  });
+});
+
+describe('缺口 H（D19 定义级自改）：callerReconfigureNow 失败时同样附 notice', () => {
+  it('updateCapabilities definition 分支自改：buildMemberRuntimeOpts 失败 → notice + next-turn + warn 一次', async () => {
+    createTaskDrivenRuntime(await buildOpts(), baseScope(m1));
+    await agentWarmPools.get(baseScope(m1).instanceId)!.warm(m1);
+    // 定义分支先按 excludeInstanceId 豁免发起者（别的实例不失败），再走
+    // callerReconfigureNow → 基础作用域重算失败
+    startChainGate.failFor = { teamId: null, message: '供应商行已被删除（测试注入）' };
+
+    const { executeResourceOp } = await import('../../src/main/agent/resource-ops');
+    const r = (await executeResourceOp(
+      'updateCapabilities',
+      { agent: m1, scope: 'definition', add: { mcps: ['github'] } },
+      WS,
+      undefined,
+      { background: false, callerInstanceId: m1 },
+    )) as UpdateCapabilitiesResult;
+
+    expect(r.appliedTo).toBe('definition');
+    // 字段契约不变（D10）：'next-turn' 仍真；失败如实经 notice 透出（D19）
+    expect(r.effectiveFrom).toBe('next-turn');
+    expect(r.notice).toBe('部分作用域重配置失败（见主进程日志），下一回合可能仍是旧配置');
+    expect(reconfigWarnCount()).toBe(1);
+    expect(lastRunningOf(m1)).toBe(1);
+  });
+
+  it('updateProfile 自改：同样附 notice，stoppedInstances 为已尝试数（失败时同样是 0）', async () => {
+    createTaskDrivenRuntime(await buildOpts(), baseScope(m1));
+    await agentWarmPools.get(baseScope(m1).instanceId)!.warm(m1);
+    startChainGate.failFor = { teamId: null, message: '供应商行已被删除（测试注入）' };
+
+    const { executeResourceOp } = await import('../../src/main/agent/resource-ops');
+    const r = (await executeResourceOp(
+      'updateProfile',
+      { agent: m1, name: '改名' },
+      WS,
+      undefined,
+      { background: false, callerInstanceId: m1 },
+    )) as UpdateProfileResult;
+
+    expect(r.effectiveFrom).toBe('next-turn');
+    expect(r.notice).toBe('部分作用域重配置失败（见主进程日志），下一回合可能仍是旧配置');
+    expect(r.stoppedInstances).toBe(0); // 发起者被豁免批量重配置
+    expect(reconfigWarnCount()).toBe(1);
     expect(lastRunningOf(m1)).toBe(1);
   });
 });

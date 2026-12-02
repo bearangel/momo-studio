@@ -498,6 +498,7 @@ export interface UpdateCapabilitiesResult {
    * 定型（spec §4.7），重配置在换能力面的同时按新配置重算派发面。
    */
   dispatchNotice?: string;
+  /** 已尝试重配置的实例数（候选口径——部分作用域失败时计数同样偏大，D10 字段名不变） */
   stoppedInstances?: number;
   otherWorkspaceMembers: number;
 }
@@ -541,19 +542,27 @@ function pluginGrantedFrom(merged: MergedCapabilities, addedPluginTools: string[
 const RECONFIG_PARTIAL_FAILURE_NOTICE =
   '部分作用域重配置失败（见主进程日志），下一回合可能仍是旧配置';
 
+/** `callerReconfigureNow` 的返回：即时重配置已发起（`'next-turn'` 语义立即成立）+
+ *  失败的作用域键清单（D19：非空 = 调用方须给结果附 notice，不谎报「已重配置」） */
+interface CallerReconfigureResult {
+  effectiveFrom: 'next-turn';
+  failed: string[];
+}
+
 /** 发起者豁免时的即时重配置（2026-12-02 池内换芯设计 §3.3——原 respawn-on-idle
  *  归零边沿已退役）：caller 是该定义的运行成员 → 动态 import 池内重配置并返回
- *  'next-turn'（在跑回合不受影响，下一轮生效——'next-turn' 语义立即成立）；否则
- *  返回 undefined。member 分支自改同款模式（动态 import 打破
+ *  `{ effectiveFrom: 'next-turn', failed }`（在跑回合不受影响，下一轮生效——'next-turn'
+ *  语义立即成立；failed 非空表示部分作用域重算失败，调用方据此附 notice，D19）；
+ *  否则返回 undefined。member 分支自改同款模式（动态 import 打破
  *  runtime-registry → runtime-spawner → resource-ops-bridge → 本模块 回环） */
-async function callerReconfigureNow(defId: string, ctx: OpContext | undefined): Promise<'next-turn' | undefined> {
+async function callerReconfigureNow(defId: string, ctx: OpContext | undefined): Promise<CallerReconfigureResult | undefined> {
   const caller = ctx?.callerInstanceId;
   if (caller === undefined) return undefined;
   if (getMemberByInstanceId(caller)?.agentDefinitionId !== defId) return undefined;
   if (!isAgentRunning(caller)) return undefined;
   const { reconfigureMemberRuntime } = await import('./runtime-registry');
-  await reconfigureMemberRuntime(caller);
-  return 'next-turn';
+  const failed = await reconfigureMemberRuntime(caller);
+  return { effectiveFrom: 'next-turn', failed };
 }
 
 /** 能力引用校验（单一真相源，F3 前置）：聚合 add/remove 全部非法引用一次抛出
@@ -650,7 +659,13 @@ async function opUpdateCapabilities(
     // 实例池内重配置、不再停机；发起者自身若是该定义的运行成员则豁免批量
     // 重配置（caller 正等 op 回包），由 callerReconfigureNow 即时重配置
     const reconfigured = await reconfigureRunningInstancesByDefinition(def.id, { excludeInstanceId: ctx?.callerInstanceId });
-    const effectiveFrom = await callerReconfigureNow(def.id, ctx);
+    const callerReconfig = await callerReconfigureNow(def.id, ctx);
+    const effectiveFrom = callerReconfig?.effectiveFrom;
+    // D19：发起者自身的即时重配置若部分失败，如实附 notice（与 member 分支同一常量）
+    const callerFailedNotice =
+      callerReconfig !== undefined && callerReconfig.failed.length > 0
+        ? RECONFIG_PARTIAL_FAILURE_NOTICE
+        : undefined;
     // 审计（F3 T5③）：对齐 member 分支审计面，definition 分支补记 op/defId/重配置实例数
     logger.info('会话内更新定义能力', {
       op: 'updateCapabilities', defId: def.id, reconfiguredInstances: reconfigured.length,
@@ -672,8 +687,14 @@ async function opUpdateCapabilities(
       ...(effectiveFrom !== undefined && { effectiveFrom }),
     };
     if (a['restart'] !== undefined) {
-      result.notice = 'definition 分支只重配置不停机：restart 参数已忽略（其它运行实例池内重配置，下一轮生效）'
+      const restartNotice = 'definition 分支只重配置不停机：restart 参数已忽略（其它运行实例池内重配置，下一轮生效）'
         + (effectiveFrom !== undefined ? '；发起者自身已即时重配置，在跑回合不受影响' : '');
+      // 两个来源都要保留：restart 参数被忽略的说明 + 失败如实提示（不互相覆盖）
+      result.notice = callerFailedNotice !== undefined
+        ? `${restartNotice}；${callerFailedNotice}`
+        : restartNotice;
+    } else if (callerFailedNotice !== undefined) {
+      result.notice = callerFailedNotice;
     }
     return result;
   }
@@ -769,13 +790,15 @@ async function opUpdateCapabilities(
 // ── updateProfile（写面，spec §5.3——定义档案/模型绑定/禁用串整列覆盖；
 //    builtin 只读保护；写后运行实例池内重配置、不再停机，无 restart 接线故不需要 ctx）──
 
-/** update_profile 返回（definition=写后读回行；stoppedInstances=已重配置实例数，
- *  字段名保持原名——2026-12-02 设计 D10） */
+/** update_profile 返回（definition=写后读回行；stoppedInstances=已尝试重配置的实例数
+ *  ——候选口径，部分失败时计数同样偏大，字段名保持原名——2026-12-02 设计 D10） */
 export interface UpdateProfileResult {
   definition: AgentDefinition;
   stoppedInstances: number;
   /** 发起者自身是该定义的运行成员时出现：已即时池内重配置，在跑回合不受影响 */
   effectiveFrom?: 'next-turn';
+  /** 部分作用域重配置失败时的如实提示（D19；D10 允许加字段） */
+  notice?: string;
 }
 
 async function opUpdateProfile(a: Record<string, unknown>, workspaceId: string, ctx?: OpContext): Promise<UpdateProfileResult> {
@@ -820,12 +843,23 @@ async function opUpdateProfile(a: Record<string, unknown>, workspaceId: string, 
   // 发起者自身若是该定义的运行成员：豁免批量重配置（caller 正等回包），由
   // callerReconfigureNow 即时池内重配置（2026-12-02 设计 §3.3——原 respawn-on-idle 退役）
   const reconfigured = await reconfigureRunningInstancesByDefinition(def.id, { excludeInstanceId: ctx?.callerInstanceId });
-  const effectiveFrom = await callerReconfigureNow(def.id, ctx);
+  const callerReconfig = await callerReconfigureNow(def.id, ctx);
+  const effectiveFrom = callerReconfig?.effectiveFrom;
+  // D19：发起者自身即时重配置部分失败 → 如实附 notice（与 member 分支同一常量）
+  const callerFailedNotice =
+    callerReconfig !== undefined && callerReconfig.failed.length > 0
+      ? RECONFIG_PARTIAL_FAILURE_NOTICE
+      : undefined;
   logger.info('会话内更新 agent 档案', {
     op: 'updateProfile', defId: def.id, reconfiguredInstances: reconfigured.length,
     ...(effectiveFrom !== undefined && { effectiveFrom }),
   });
-  return { definition: updated, stoppedInstances: reconfigured.length, ...(effectiveFrom !== undefined && { effectiveFrom }) };
+  return {
+    definition: updated,
+    stoppedInstances: reconfigured.length,
+    ...(effectiveFrom !== undefined && { effectiveFrom }),
+    ...(callerFailedNotice !== undefined && { notice: callerFailedNotice }),
+  };
 }
 
 // ── createAgent（与 UI 导入链 agent.createFromYaml 同语义：parse → 冲突拒绝 →
