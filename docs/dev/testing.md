@@ -38,23 +38,28 @@
 
 ## 测试写进真实钥匙串（2026-12-02 发现）
 
-本文的隔离层只管 `~/.momo-studio` 下的**文件**，管不到 **macOS 登录钥匙串**。钥匙串模块（`src/main/storage/keychain.ts`）有测试缝 `setKeytarBackendForTest(fake)`（进程内 Map 后端，复位传 `null`）；测试若 import 了门面（`setSecret` / `getSecret` / `deleteSecret`）却从不安装假后端，这些调用走生产路径 `require('keytar')`，测试值写进用户真实钥匙串（service `Momo Studio`）。
+本文的隔离层只管 `~/.momo-studio` 下的**文件**，管不到 **macOS 登录钥匙串**。钥匙串模块（`src/main/storage/keychain.ts`）有**两条**测试缝：`setKeychainImpl(fake)`——整体替换门面实现，`setSecret` / `getSecret` / `deleteSecret` 都走注入的 `impl`、到不了 keytar，这是仓库主流惯例（`tests/storage/keychain-scope.test.ts` 头注「全仓既有 40+ 文件的 setKeychainImpl 注入惯例」）；`setKeytarBackendForTest(fake)`——只换 keytar 后端、门面实现仍走真实代码，需要走真实门面链（如 `resolveApiKey` 接线锁）、或路径会触发 `findSecretKeysByPrefix` 时必须用它——该函数直调 `loadKeytar()`，`setKeychainImpl` 挡不住。两条缝都没装、也没有把 keychain 模块整体 `vi.mock` 的测试，其门面调用走生产路径 `require('keytar')`，测试值写进用户真实钥匙串（service `Momo Studio`）。
 
-发现经过：`tests/agent/start-chain-scope.test.ts`（提交 `c943c1c6`）定义了 `fakeKeytar` 却从未安装，`beforeAll` 里 `await setSecret('provider.prov-sc.api_key', 'k')` 实际打进了真实钥匙串。在作者机器上首写静默成功、测试全绿（代价是钥匙串里多了一条测试条目）；在护栏环境（包装脚本 `HOME` 重定向 + 另一个 Electron 二进制实例）下，**改写**别的实例写入的既有条目触发钥匙串授权等待，约 6 秒后报「An unknown error occurred.」，`beforeAll` 失败、用例被跳过。护栏挡不住首次静默写入，只能让后续跨实例改写显形。已核实用户真实钥匙串里有一批这类测试条目（如 `bot.@…test…:localhost.matrix_token`，Matrix 时代遗留）；既有条目是否清除由用户决定，测试与文档都不得擅自删改。
+发现经过：`tests/agent/start-chain-scope.test.ts`（提交 `c943c1c6`）定义了 `fakeKeytar` 却从未安装，`beforeAll` 里 `await setSecret('provider.prov-sc.api_key', 'k')` 实际打进了真实钥匙串。在作者机器上首写静默成功、测试全绿（代价是钥匙串里多了一条测试条目）；在护栏环境（包装脚本 `HOME` 重定向 + 另一个 Electron 二进制实例）下，**改写**别的实例写入的既有条目触发钥匙串授权等待，报「An unknown error occurred.」（等待时长随环境、数秒——推断），`beforeAll` 失败、用例被跳过。护栏挡不住首次静默写入，只能让后续跨实例改写显形。已核实用户真实钥匙串里有一批历史测试条目（如 `bot.@…test…:localhost.matrix_token`，Matrix 时代遗留）；既有条目是否清除由用户决定，测试与文档都不得擅自删改。
 
-清单获取（只读 grep，2026-12-02 复核为 **32 个**文件，含上述文件；`tests/agent/ipc-stop-start.test.ts` 把 keychain 模块整体 `vi.mock`，属合理写法不计入）：
+裸调核查（只读 grep，**启发式、时点数**；2026-12-02 复核：修复前 **1 个**——仅 `start-chain-scope.test.ts`，修复后 HEAD **0 个**；其余调用门面的测试均经 `setKeychainImpl` 隔离，无裸调）。命令同时识别两条缝与整模块 mock、只豁免 `null` 复位、按 import 语句识别门面调用方（假实现类的方法定义不 import 门面，不会被误当调用）：
 
 ```bash
 cd electron && perl -0ne '
   my $mocked = /vi\.mock\(\s*["\x27][^"\x27]*storage\/keychain["\x27]/;
-  my $calls  = /\b(setSecret|getSecret|deleteSecret)\s*\(/;
-  my $installed = 0;
-  while (/setKeytarBackendForTest\s*\(\s*([^),\s])/g) { $installed = 1 unless $1 eq "n"; }  # "n" 覆盖 null 与 new Fake…()
-  print "$ARGV\n" if /["\x27][^"\x27]*storage\/keychain["\x27]/ && $calls && !$mocked && !$installed;
+  my $impl_installed = /\bsetKeychainImpl\s*\(/;
+  my $backend_installed = 0;
+  while (/\bsetKeytarBackendForTest\s*\(\s*([^),\s][^),]*?)\s*[,)]/g) { $backend_installed = 1 unless $1 eq "null"; }
+  my $imports_facade = 0;
+  while (/import\s*\{([^}]*)\}\s*from\s*["\x27][^"\x27]*storage\/keychain["\x27]/g) {
+    $imports_facade = 1 if $1 =~ /\b(?:setSecret|getSecret|deleteSecret|findSecretKeysByPrefix)\b/;
+  }
+  my $calls_facade = /(?<!async )(?<!function )\b(?:setSecret|getSecret|deleteSecret|findSecretKeysByPrefix)\s*\(/;
+  print "$ARGV\n" if $imports_facade && $calls_facade && !$mocked && !$impl_installed && !$backend_installed;
 ' $(grep -rl 'storage/keychain' tests --include='*.ts') | sort
 ```
 
-根治方向：给 electron 的 setup 文件统一安装假后端（或包一层强制断言），让裸调门面的测试默认不触生产 keytar。**尚未做**：setup 文件与测试跑在同一进程图里，全局导入 `storage/keychain` 会踩本文「新写测试要遵守的规则」一节记过的坑——对某模块有 `vi.mock` 的测试会被先导入的实例污染（`storage/db` 已有先例）——注入方式与回归锁需单开任务设计，本次只修了暴露问题的 `start-chain-scope.test.ts`（参照 `tests/agent/team-scope-regression.test.ts`：`setKeytarBackendForTest(fakeKeytar)` 在 `setSecret` 之前安装 + 断言值落进假后端）。
+无需全仓根治（裸调数 1 → 0）。可选加固（**待议**）：给 `loadKeytar()` 加测试期断言（测试进程里未装后端即抛），把「裸调」从靠 grep 巡检变成运行期即败；若走全局 setup 统一注入，须避开本文「新写测试要遵守的规则」一节记过的坑——对某模块有 `vi.mock` 的测试会被先导入的实例污染（`storage/db` 已有先例）。`start-chain-scope.test.ts` 的修法：参照 `tests/agent/team-scope-regression.test.ts` 的安装顺序（`setKeytarBackendForTest(fakeKeytar)` 在 `setSecret` 之前安装，`afterAll` 传 `null` 复位）；「值落进假后端」的断言为 `start-chain-scope.test.ts` 新增。
 
 ## 新写测试要遵守的规则
 
