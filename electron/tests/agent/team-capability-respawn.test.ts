@@ -115,11 +115,14 @@ vi.mock('../../src/main/agent/runtime-spawner', async (importOriginal) => {
   };
   return {
     ...actual,
-    spawnForAgent: vi.fn(async (opts: { assignmentId: string }) => ({
-      child: makeFakeChild(),
-      assignmentId: opts.assignmentId,
-      spawnedAt: Date.now(),
-    })),
+    spawnForAgent: vi.fn(async (opts: { assignmentId: string }) => {
+      if (spawnOverrides.hang) await spawnOverrides.hang;
+      return {
+        child: makeFakeChild(),
+        assignmentId: opts.assignmentId,
+        spawnedAt: Date.now(),
+      };
+    }),
   };
 });
 
@@ -136,12 +139,17 @@ vi.mock('../../src/main/agent/router-bootstrap', async (importOriginal) => {
 // startAgentRuntime 真 → registerTaskDrivenRuntime 真登记），幽灵真的被建出来，
 // 销毁分支的 last_running 回写才有区分度。本文件不 mock runtime-registry（单一
 // 共享真实例），无 team-scope-regression 踩坑记录①的绑定漂移问题。
-const { startChainOverrides } = vi.hoisted(() => ({
+const { startChainOverrides, spawnOverrides } = vi.hoisted(() => ({
   startChainOverrides: {
     ensureMemberRuntime: null as null | ((instanceId: string, scope?: unknown) => Promise<void>),
     realEnsureMemberRuntime: null as null | (
       (instanceId: string, scope?: RuntimeScope) => Promise<void>
     ),
+  },
+  // spawn 挂起缝：置位时 spawnForAgent 挂起直到该 promise resolve——同键换芯重叠
+  // 用例（修复轮 Important ①）把 R1 挂死在 warm（register 之后），R2 才看得见键
+  spawnOverrides: {
+    hang: null as null | Promise<void>,
   },
 }));
 vi.mock('../../src/main/agent/start-chain', async (importOriginal) => {
@@ -296,6 +304,7 @@ beforeEach(() => {
 
 afterEach(() => {
   startChainOverrides.ensureMemberRuntime = null;
+  spawnOverrides.hang = null;
   setAgentStopHandler(null); // 用例内绑定必须在收尾解绑（模块级单例跨用例共享）
   __clearRuntimeRegistryForTest();
   closeDb();
@@ -532,6 +541,88 @@ describe('团队能力生效路径（T7 评审修复轮）', () => {
 
     // (b) 幽灵确实被建出来过：真链走到了 spawn 边界（registerTaskDrivenRuntime
     // 之后的 warm）——一次都没调说明没透传真链、用例空转
+    expect(vi.mocked(spawnForAgent).mock.calls.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('同键换芯重叠（修复轮 Important ①）：R1 挂在 warm、R2 进入重叠窗口，期间成员被停 → R1 出窗不得关闭 R2 的窗口，仍回写 last_running = 0', async () => {
+    const { teamAKey } = seedThreeScopes();
+    let releaseWarm!: () => void;
+    const warmGate = new Promise<void>((resolve) => {
+      releaseWarm = resolve;
+    });
+    let releaseEnsure!: () => void;
+    const ensureGate = new Promise<void>((resolve) => {
+      releaseEnsure = resolve;
+    });
+    let ensureCalls = 0;
+    // 两次换芯共用 ensure 替身槽位，按调用次序分流：
+    //   R1（第 1 次）→ 透传真链，挂死在 warm → spawnForAgent（register 已完成——
+    //     键在册，R2 才看得见同键）；
+    //   R2（第 2 次）→ 挂在 register 之前的 ensure 入口。
+    startChainOverrides.ensureMemberRuntime = async (instanceId, scope) => {
+      ensureCalls += 1;
+      if (ensureCalls === 1) {
+        await startChainOverrides.realEnsureMemberRuntime!(
+          instanceId,
+          scope as RuntimeScope | undefined,
+        );
+        return;
+      }
+      await ensureGate;
+      await startChainOverrides.realEnsureMemberRuntime!(
+        instanceId,
+        scope as RuntimeScope | undefined,
+      );
+    };
+    spawnOverrides.hang = warmGate;
+    // 调用历史跨用例残留——本用例的 R1 到点判定先清零
+    vi.mocked(spawnForAgent).mockClear();
+
+    // R1 启动：等到真链走进 warm（spawnForAgent 已被调、键已登记）
+    const p1 = requestRespawnForTeamScopes(TEAM_A);
+    await vi.waitFor(() => expect(vi.mocked(spawnForAgent).mock.calls.length).toBeGreaterThanOrEqual(1), {
+      timeout: 5000,
+    });
+    expect(agentRunners.has(teamAKey)).toBe(true); // R1 已登记（register 在 warm 之前）
+
+    // R2 进入：看见已登记的键 → 立即换芯（自己的 scope stop 销毁 R1 刚登记的键；
+    // 窗口重入 +1）
+    const p2 = requestRespawnForTeamScopes(TEAM_A);
+    await vi.waitFor(() => expect(ensureCalls).toBe(2), { timeout: 5000 });
+    expect(agentRunners.has(teamAKey)).toBe(false); // R2 的 stop 已销毁、R2 尚未重建
+
+    // R1 从 warm 醒来 → 代际复核命中（R2 的 stop 落在 R1 ensure await 期间）→
+    // 幽灵路径 return → finally 出窗。布尔窗在这里被摘掉（变异即红），引用计数
+    // 只减到 1——R2 仍在窗口内
+    spawnOverrides.hang = null;
+    releaseWarm();
+    await vi.waitFor(
+      () => {
+        expect(logger.warn).toHaveBeenCalledWith(
+          '换芯重新拉起期间发生停止，销毁刚拉起的作用域',
+          expect.objectContaining({ instanceId: INST, teamId: TEAM_A }),
+        );
+      },
+      { timeout: 5000 },
+    );
+    await p1;
+
+    // R2 挂起窗口内成员被停：写 0 + 留记录（epoch = 本次停止的代际）
+    await stopAgentRuntime({ kind: 'member', instanceId: INST }, { by: 'user', cause: '用户停止' });
+    expect(lastRunningOf(INST)).toBe(0);
+
+    // 释放 R2：真链重建幽灵（register 写 1——窗口仍在册，停止记录不被作废）→
+    // 返回后代际复核命中 → 销毁 + 按记录回写 0
+    vi.mocked(spawnForAgent).mockClear();
+    releaseEnsure();
+    await p2;
+
+    // 幽灵防线：R2 的幽灵被销毁、成员在线态回写为停止（布尔窗下 R2 的幽灵登记
+    // 会误作废记录 → 无依据回写 → 字段停在 1，本断言红）
+    expect(agentRunners.has(teamAKey)).toBe(false);
+    expect(agentWarmPools.has(teamAKey)).toBe(false);
+    expect(lastRunningOf(INST)).toBe(0);
+    // R2 的幽灵确实被建出来过（真链走到 spawn 边界）
     expect(vi.mocked(spawnForAgent).mock.calls.length).toBeGreaterThanOrEqual(1);
   });
 });

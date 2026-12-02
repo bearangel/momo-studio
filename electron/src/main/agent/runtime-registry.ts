@@ -139,7 +139,9 @@ async function ensureTaskDrivenRuntime(opts: AgentRuntimeOpts, scope: RuntimeSco
   // routeUserChat 拉起后 expandMessageContext 抛错）会留下「有预热 child、无计时器」
   // 的团队作用域。幂等：与幂等命中处同一函数，重复武装覆盖旧计时器；busy 的
   // 误武装到点复核自然失效；基础作用域 armTeamScopeIdleTimer 直接返回，行为不变。
-  if (scope.teamId !== null && !agentRunners.get(key)?.busy) armTeamScopeIdleTimer(scope);
+  // 修复轮小项：has(key) 守卫——warm 期间键被并发停止销毁（同键换芯重叠）时不给
+  // 已销毁的键挂计时器（原来到点守卫 + unref 兜底，纯收紧）。
+  if (agentRunners.has(key) && !agentRunners.get(key)?.busy) armTeamScopeIdleTimer(scope);
 }
 
 /**
@@ -160,12 +162,11 @@ function registerTaskDrivenRuntime(opts: AgentRuntimeOpts, scope: RuntimeScope):
   const instanceId = scope.instanceId;
   const { agentUserId, workspaceId } = opts;
   const key = runtimeKey(scope);
-
   // 停止记录作废（评审残留 ①）：同成员的新登记 = 用户重新启动，早前的成员级
-  // 停止记录就此作废。换芯窗口（respawnWindows）内的登记是换芯自己的幽灵登记，
-  // 不算重启——不作废，否则幽灵销毁分支失去 last_running 回写依据。
-  if (lastMemberStop?.instanceId === instanceId && !respawnWindows.has(key)) {
-    lastMemberStop = null;
+  // 停止记录就此作废。换芯窗口（respawnWindows，引用计数）内的登记是换芯自己的
+  // 幽灵登记，不算重启——不作废，否则幽灵销毁分支失去 last_running 回写依据。
+  if (lastMemberStops.has(instanceId) && !respawnWindows.has(key)) {
+    lastMemberStops.delete(instanceId);
   }
 
   const pool = new WarmPool({
@@ -372,20 +373,23 @@ export function liveScopesOfTeam(teamId: string): RuntimeScope[] {
  *  「用户刚停、换芯又把作用域拉起来」的幽灵进程。 */
 let stopEpoch = 0;
 
-/** 最近一次成员级停止记录（评审残留 ①）：stopAgentRuntime 的 member 分支在代际
- *  自增后留痕（scope 分支不记——作用域级停止不动成员在线态）。幽灵销毁分支据此
- *  判定「换芯窗口内发生过成员级停止」并回写 last_running=0。作废时机：同成员的
- *  新登记（用户重新启动，见 registerTaskDrivenRuntime）。陈旧记录由代际单调性
- *  天然失效——回写条件要求 record.epoch 严格大于当前换芯窗口的快照，旧窗口的
- *  记录不可能大于新窗口的快照。 */
-let lastMemberStop: { instanceId: string; epoch: number } | null = null;
+/** 成员 → 最近一次成员级停止的代际（评审残留 ①；修复轮小项：全局单槽会被紧接着
+ *  的其他成员停止覆盖——批量系统停止如改定义触发的多成员停止，叠加某成员的团队
+ *  能力换芯在途时可达，只漏写不误写，改 Map 按成员隔离）。stopAgentRuntime 的
+ *  member 分支在代际自增后留痕（scope 分支不记——作用域级停止不动成员在线态）。
+ *  幽灵销毁分支据此判定「换芯窗口内发生过成员级停止」并回写 last_running=0，
+ *  回写后即删（记录一次性消费）。作废时机：同成员的新登记（用户重新启动，见
+ *  registerTaskDrivenRuntime）。陈旧记录由代际单调性天然失效——回写条件要求
+ *  record.epoch 严格大于当前换芯窗口的快照，旧窗口的记录不可能大于新窗口的快照。 */
+const lastMemberStops = new Map<string, number>();
 
-/** 换芯窗口在途的运行键（respawnScopeNow 自停后 → 幽灵复核前，评审残留 ①）：
- *  窗口内的 registerTaskDrivenRuntime 登记是换芯自己的「幽灵登记」，不是用户
- *  重新启动——不作废 lastMemberStop。否则幽灵登记会把回写依据提前擦掉：
- *  成员级停止写的 0 落库后、幽灵登记的 1 紧随其后，幽灵销毁分支见到空记录
- *  就无人回写，字段停在 1（正是本修复要消灭的状态）。 */
-const respawnWindows = new Set<string>();
+/** 换芯窗口在途的运行键 → 重入计数（respawnScopeNow 自停后 → 幽灵复核前，评审
+ *  残留 ①；修复轮 Important ① 改引用计数）：同键换芯可重叠——addCapability /
+ *  removeCapability 均 fire-and-forget，R1 在 pool.warm 期间 R2 进入同键换芯，
+ *  R1 以幽灵路径 return 时 R2 仍在窗口内，布尔窗会被先退出的一方提前关闭，
+ *  R2 的幽灵登记看到「无窗口」而误作废停止记录 → 幽灵分支无依据回写，
+ *  last_running 停在 1。引用计数：进入 +1，finally -1、归零删键。 */
+const respawnWindows = new Map<string, number>();
 
 const pendingRespawn = new Set<string>();
 /** 作用域级换芯待办（值 = 运行键；D8：只登记注册表活作用域） */
@@ -450,10 +454,12 @@ async function respawnScopeNow(scope: RuntimeScope): Promise<void> {
   //（ensure 的 await 点）销毁刚建出的「幽灵」作用域。
   const epoch = stopEpoch;
   const key = runtimeKey(scope);
-  // 换芯窗口标记（评审残留 ①）：窗口内的登记是换芯自己的幽灵登记而非用户重启
-  //——registerTaskDrivenRuntime 据此跳过 lastMemberStop 作废。finally 保证
-  // 放弃拉起 / 幽灵销毁 / 正常完成三条出口都摘标记
-  respawnWindows.add(key);
+  // 换芯窗口标记（评审残留 ①；修复轮 Important ① 改引用计数）：窗口内的登记是
+  // 换芯自己的幽灵登记而非用户重启——registerTaskDrivenRuntime 据此跳过
+  // lastMemberStops 作废。同键换芯可重叠（R1 幽灵路径 return 时 R2 仍在窗口内），
+  // 先退出的一方只减计数、归零才摘键。finally 保证放弃拉起 / 幽灵销毁 / 正常
+  // 完成三条出口都出窗。
+  respawnWindows.set(key, (respawnWindows.get(key) ?? 0) + 1);
   try {
     const { ensureMemberRuntime } = await import('./start-chain');
     if (stopEpoch !== epoch) {
@@ -474,15 +480,17 @@ async function respawnScopeNow(scope: RuntimeScope): Promise<void> {
       // 已把 last_running 写回 1（成员级停止写的 0 在它之前落库）。该成员已无
       // 任何活作用域（防「停止后用户又点了启动」被误写 0）时回写 0——否则
       // init-runtime 按 lastRunning 开机恢复会把刚停掉的成员拉回在线。
+      const memberStopEpoch = lastMemberStops.get(scope.instanceId);
       if (
-        lastMemberStop !== null &&
-        lastMemberStop.instanceId === scope.instanceId &&
-        lastMemberStop.epoch > epoch &&
+        memberStopEpoch !== undefined &&
+        memberStopEpoch > epoch &&
         liveScopesOfMember(scope.instanceId).length === 0
       ) {
         getDb()
           .prepare('UPDATE workspace_agent_members SET last_running = 0 WHERE instance_id = ?')
           .run(scope.instanceId);
+        // 回写后清记录（修复轮小项：一次性消费，不留陈旧条目）
+        lastMemberStops.delete(scope.instanceId);
         logger.info('换芯期间成员已被停止：幽灵作用域已销毁，last_running 回写 0', {
           instanceId: scope.instanceId,
           teamId: scope.teamId,
@@ -494,7 +502,11 @@ async function respawnScopeNow(scope: RuntimeScope): Promise<void> {
     // 作用域同样要被回收面覆盖（ensure 失败抛错时不武装，走调用方的 warn 留痕）
     armTeamScopeIdleTimer(scope);
   } finally {
-    respawnWindows.delete(key);
+    // 出窗只减计数，归零才摘键（修复轮 Important ①）——先退出的一方不得关闭
+    // 仍在窗口内的重叠换芯
+    const remaining = (respawnWindows.get(key) ?? 1) - 1;
+    if (remaining <= 0) respawnWindows.delete(key);
+    else respawnWindows.set(key, remaining);
   }
 }
 
@@ -701,10 +713,11 @@ export async function stopAgentRuntime(target: AgentStopTarget, trigger: AgentSt
     return;
   }
   const { instanceId } = target;
-  // 停止记录（评审残留 ①）：member 分支留痕供幽灵销毁分支回写判定；代际已在本
-  // 函数首行自增，记录的 epoch 即本次停止的代际。scope 分支不记（上方已 return）
-  //——作用域级停止不动成员在线态，自然也没有回写可言。
-  lastMemberStop = { instanceId, epoch: stopEpoch };
+  // 停止记录（评审残留 ①；修复轮小项：Map 按成员隔离，批量多成员停止互不覆盖）：
+  // member 分支留痕供幽灵销毁分支回写判定；代际已在本函数首行自增，记录的 epoch
+  // 即本次停止的代际。scope 分支不记（上方已 return）——作用域级停止不动成员
+  // 在线态，自然也没有回写可言。
+  lastMemberStops.set(instanceId, stopEpoch);
   // 首行清 respawn 标记（spec §8）：防 stop→idle→重复 respawn——用户手动停止
   // 即撤销待定的自动换芯，成员保持停止态；成员全停同时覆盖作用域级待办
   pendingRespawn.delete(instanceId);
@@ -867,8 +880,9 @@ export function __clearRuntimeRegistryForTest(): void {
   teamScopeIdleTimers.clear();
   __setTeamScopeIdleTimerForTest(null);
   stopEpoch = 0;
-  // 停止记录与换芯窗口标记一并清空（评审残留 ①）——不得跨用例残留
-  lastMemberStop = null;
+  // 停止记录与换芯窗口计数一并清空（评审残留 ①；修复轮改 Map/引用计数）——
+  // 不得跨用例残留
+  lastMemberStops.clear();
   respawnWindows.clear();
   // v2.6.0 关机保态：清 Map 时同时复位 shutdown 标志——否则 destroyAll 之后
   // 标志位跨用例残留会污染 C2 崩溃收尾语义回归锁（shutdown-preserve.test.ts）
