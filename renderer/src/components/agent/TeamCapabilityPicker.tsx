@@ -6,8 +6,13 @@
 // 不走「保存」按钮；受控 value 由调用方从 store.listTeamCapabilities 读回。
 // 候选池照 CapabilityTabs.tsx 的做法拉 ipc.resource.list，只列
 // installed && !pluginDisabled 项（slug 即 ref）。页签头样式沿用其写法。
-// 已失效引用（技能被卸载 / MCP 被注销后残留的存量行，T5）不在候选池里——
-// value.unresolved* 单列「已失效」组：可见、可移除；页签计数只数可解析已选。
+// 不可用组（T5 / 评审 Important 1）：value 里列不出来又移除不掉的死引用合并
+// 单列、可移除——两类来源在形态 A（插件 MCP、插件在本 workspace 停用）下
+// 分叉：① unresolved*（主进程判定：技能未安装 / MCP 未注册 / 插件停用）
+// 标「已失效」；② 候选拉取成功后既不在候选 slug 集、也不在 unresolved* 的
+// ref（候选口径差 / 拉取口径差）标「不可用」。候选拉取成功落定（loaded）前
+// 不判 ②（加载窗口里把已选项闪成不可用是假阳性）；拉取失败不判 ② 且行内
+// 报错。页签计数 X = selected ∩ 候选 slug（X ≤ Y 由构造保证，杜绝「2/1」）。
 // 失败（如 ref 已下线被人话拒绝）→ 行内错误文案，并调 onChanged() 重读
 // 清单让勾选态回到真实值；请求进行中全部 checkbox / 移除按钮禁用（防连点乱序）。
 import { useEffect, useState } from 'react';
@@ -16,6 +21,7 @@ import { ipc } from '../../ipc/client';
 import { cn } from '../../lib/cn';
 import { useAgentStore } from '../../stores/agent.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
+import { Badge } from '../ui/Badge';
 import { IconButton } from '../ui/IconButton';
 import type { ResourceItem, TeamCapabilities, TeamCapabilityType } from '../../ipc/types';
 
@@ -45,19 +51,40 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
   const [tab, setTab] = useState<Tab>('mcp');
   const [mcps, setMcps] = useState<ResourceItem[]>([]);
   const [skills, setSkills] = useState<ResourceItem[]>([]);
+  /**
+   * 候选拉取是否成功落定（评审 Important 1）。落定前不把任何 ref 判「不可用」
+   * ——加载窗口里把已选项闪成不可用是假阳性；拉取失败时保持 false（已选项
+   * 不被判死），错误落行内文案。
+   */
+  const [candidatesLoaded, setCandidatesLoaded] = useState(false);
   /** 请求进行中（写穿的单飞闸：全部 checkbox 禁用，防连点造成乱序） */
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // 候选池：已注册 MCP + 已安装技能（仅展示用，不影响勾选态；plugin 源停用项不列）
+  // 候选池：已注册 MCP + 已安装技能（仅展示用，不影响勾选态；plugin 源停用项不列）。
+  // 两类一起拉：candidatesLoaded 语义 = 「候选域齐了」，避免一先一后的窗口里误判
+  // 不可用。拉取失败 → 行内错误（与写穿错误同一处），candidatesLoaded 保持 false。
   useEffect(() => {
     const wsId = workspace?.id;
-    void ipc.resource
-      .list({ type: 'mcp', workspaceId: wsId })
-      .then((items) => setMcps(items.filter((i) => i.installed && !i.pluginDisabled)));
-    void ipc.resource
-      .list({ type: 'skill', workspaceId: wsId })
-      .then((items) => setSkills(items.filter((i) => i.installed && !i.pluginDisabled)));
+    let cancelled = false;
+    setCandidatesLoaded(false);
+    Promise.all([
+      ipc.resource.list({ type: 'mcp', workspaceId: wsId }),
+      ipc.resource.list({ type: 'skill', workspaceId: wsId }),
+    ])
+      .then(([mcpItems, skillItems]) => {
+        if (cancelled) return;
+        setMcps(mcpItems.filter((i) => i.installed && !i.pluginDisabled));
+        setSkills(skillItems.filter((i) => i.installed && !i.pluginDisabled));
+        setCandidatesLoaded(true);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setError(err instanceof Error ? err.message : String(err));
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [workspace?.id]);
 
   /** 勾选 = 加；取消 = 删（写穿）。失败 → 行内错误 + onChanged 重读回落勾选态 */
@@ -83,13 +110,21 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
 
   const items = tab === 'mcp' ? mcps : skills;
   const selected = tab === 'mcp' ? value.mcps : value.skills;
-  // 已失效引用（技能被卸载 / MCP 被注销后残留）：DB 真相仍在 selected 里，
-  // 但候选池列不出来 → 单独分组展示；页签计数的「已选」把它们排除（T5）
-  const unresolved = tab === 'mcp'
+  const candidateSlugs = items.map((i) => i.slug);
+  // ① 主进程判定的已失效（技能未安装 / MCP 未注册 / 插件停用 MCP——DB 口径）
+  const unresolvedRefs = tab === 'mcp'
     ? (value.unresolvedMcps ?? [])
     : (value.unresolvedSkills ?? []);
+  // ② 形态 A 兜底（评审 Important 1，picker 侧结构性消除）：已选但既不在候选
+  // slug 集、也不在 unresolved* 的 ref——候选池与主进程口径分叉时（插件停用的
+  // 插件 MCP 等）不靠主进程口径也能可见可移除。candidatesLoaded 前不判。
+  const unusableRefs = candidatesLoaded
+    ? selected.filter((ref) => !candidateSlugs.includes(ref) && !unresolvedRefs.includes(ref))
+    : [];
+  // 组 = 两类合并；①标「已失效」、②标「不可用」，组头统一「不可用（N）」
+  const deadRefs = [...unresolvedRefs, ...unusableRefs];
 
-  /** 移除已失效引用（写穿）：失败 → 同一处行内错误 + onChanged 重读回落 */
+  /** 移除不可用组的引用（写穿）：失败 → 同一处行内错误 + onChanged 重读回落 */
   async function removeUnresolved(type: TeamCapabilityType, slug: string): Promise<void> {
     if (busy) return;
     setBusy(true);
@@ -115,15 +150,15 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
         团队附加能力只在从本团队发起的会话里生效；成员自身的配置不变。改动在该团队的空闲回合后生效。
       </div>
 
-      {/* Tab 头（样式沿用 CapabilityTabs.tsx）；计数 = 可解析已选 / 候选（已失效排除在外，单独计组） */}
+      {/* Tab 头（样式沿用 CapabilityTabs.tsx）；X = selected ∩ 候选 slug（评审
+          Important 1）：X ≤ Y 由构造保证，杜绝「已选 > 候选」 */}
       <div className="flex gap-1 border-b border-subtle">
         {(['mcp', 'skill'] as const).map((t) => {
-          const tabUnresolved = t === 'mcp'
-            ? (value.unresolvedMcps ?? [])
-            : (value.unresolvedSkills ?? []);
-          const tabResolved = (t === 'mcp' ? value.mcps : value.skills)
-            .filter((ref) => !tabUnresolved.includes(ref));
-          const total = (t === 'mcp' ? mcps : skills).length;
+          const tabCandidates = t === 'mcp' ? mcps : skills;
+          const tabSelected = t === 'mcp' ? value.mcps : value.skills;
+          const selectedCount = tabSelected.filter((ref) =>
+            tabCandidates.some((c) => c.slug === ref),
+          ).length;
           return (
             <button
               key={t}
@@ -137,11 +172,8 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
               onClick={() => setTab(t)}
             >
               {TAB_LABELS[t]}
-              <span
-                className="ml-1 text-tertiary"
-                title={`已选 ${tabResolved.length} / 候选 ${total}${tabUnresolved.length > 0 ? `；另有 ${tabUnresolved.length} 个已失效` : ''}`}
-              >
-                {tabResolved.length}/{total}
+              <span className="ml-1 text-tertiary" title={`已选 ${selectedCount} / 候选 ${tabCandidates.length}`}>
+                {selectedCount}/{tabCandidates.length}
               </span>
             </button>
           );
@@ -152,8 +184,8 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
       <div className="flex flex-col gap-1">
         {items.length === 0 ? (
           <div className="text-xs text-tertiary">
-            {unresolved.length > 0
-              ? `${EMPTY_STATE[tab]}；另有 ${unresolved.length} 个已失效引用`
+            {unresolvedRefs.length > 0
+              ? `${EMPTY_STATE[tab]}；另有 ${unresolvedRefs.length} 个已失效引用`
               : EMPTY_STATE[tab]}
           </div>
         ) : (
@@ -175,14 +207,19 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
           })
         )}
 
-        {/* 已失效组：候选池列不出来的残留引用——可见 + 可移除（T5） */}
-        {unresolved.length > 0 && (
+        {/* 不可用组（T5 / 评审 Important 1）：两类死引用合并展示——① unresolved*
+            （主进程判定）标「已失效」；② 不在候选 slug 集的 ref（形态 A：候选池
+            与主进程口径分叉，如插件停用的插件 MCP；含候选拉取口径差）标「不可用」。
+            都可见 + 可移除，不再有「不生效、不可见、不可移」的隐形引用。 */}
+        {deadRefs.length > 0 && (
           <div className="flex flex-col gap-1">
-            <div className="text-xs text-status-warning">已失效（{unresolved.length}）</div>
-            {unresolved.map((slug) => (
+            <div className="text-xs text-status-warning">不可用（{deadRefs.length}）</div>
+            {deadRefs.map((slug) => (
               <div key={slug} className="flex items-center gap-1.5 text-xs text-secondary">
                 <span>{slug}</span>
-                <span className="text-status-warning">已失效</span>
+                <Badge tone="warning">
+                  {unresolvedRefs.includes(slug) ? '已失效' : '不可用'}
+                </Badge>
                 <IconButton
                   aria-label={`移除已失效引用：${slug}`}
                   size="sm"
@@ -197,7 +234,7 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
           </div>
         )}
 
-        {/* 行内错误（写穿失败时展示；onChanged 已重读清单，勾选态回落真实值） */}
+        {/* 行内错误（写穿 / 候选拉取失败时展示；onChanged 已重读清单，勾选态回落真实值） */}
         {error && <div className="text-xs text-status-error">{error}</div>}
       </div>
     </div>

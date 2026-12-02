@@ -20,7 +20,7 @@ import {
   getSessionsForWorkspace,
 } from '../../src/main/im/session-ops';
 import { deleteTeam } from '../../src/main/agent/team';
-import { getSession } from '../../src/main/storage/sessions/repo';
+import { getSession, listSessionsWithGroup } from '../../src/main/storage/sessions/repo';
 import { insertTaskWithRelations } from '../../src/main/task/relations';
 import { startTask } from '../../src/main/task/starter';
 import { createTask } from '../../src/main/agent/tools/task-tools';
@@ -158,13 +158,28 @@ describe('会话团队归属', () => {
     expect(soloRow.teamName).toBeNull();
   });
 
-  it('列表摘要 teamName 来自 JOIN（T5 / M-11）：挂团 = 团队名；团队解散后 = null', () => {
+  it('列表摘要 teamName 来自 JOIN（T5 / M-11）：挂团 = 团队名；团队解散后 = null', async () => {
     // 锁数据面：teamName 一次 JOIN 随行返回，不再逐会话点查 teams。
-    // 行为锁（改前点查、改后 JOIN 结果一致，本用例两态皆绿）
     const teamSession = createCollabSession('ws1', '项目A', { type: 'team', teamId });
+
+    // repo 层断言（评审 Minor 3，给 JOIN 改动以区分度）：teamName 由
+    // listSessionsWithGroup 产出——改前该属性不存在，此断言红
+    expect(
+      listSessionsWithGroup('ws1').find((s) => s.id === teamSession.id)!.teamName,
+    ).toBe('山海小队');
     expect(
       getSessionsForWorkspace('ws1').find((s) => s.id === teamSession.id)!.teamName,
     ).toBe('山海小队');
+
+    // 列表路径不再逐会话点查 teams：spy db.prepare，整条列表查询里不得出现点查 SQL
+    const { getDb } = await import('../../src/main/storage/db');
+    const prepareSpy = vi.spyOn(getDb(), 'prepare');
+    getSessionsForWorkspace('ws1');
+    const pointLookups = prepareSpy.mock.calls.filter(
+      ([sql]) => typeof sql === 'string' && sql.includes('FROM teams WHERE id = ?'),
+    );
+    expect(pointLookups).toHaveLength(0);
+    prepareSpy.mockRestore();
 
     // 团队解散：sessions.team_id FK SET NULL → 摘要里 teamId / teamName 一同回落 null
     deleteTeam(teamId);

@@ -16,6 +16,7 @@ import { getDb } from '../storage/db';
 import { logger } from '../logger';
 import { listInstalled } from '../skill/zip-uploader';
 import { listRegistered } from '../mcp/host-manager';
+import { isPluginEnabled } from '../plugin/registry';
 
 /** 团队能力类型（本期只有技能与 MCP；表上有 CHECK 兜底） */
 export type TeamCapabilityType = 'skill' | 'mcp';
@@ -25,8 +26,9 @@ export interface TeamCapabilities {
   skills: string[];
   mcps: string[];
   /**
-   * 已下线的引用（技能未安装 / MCP 未注册）——仍计入上面两数组（DB 真相），
-   * 界面据此单独分组展示「已失效」并允许移除（T5：引用不可见则永远清不掉）。
+   * 已下线的引用（技能未安装 / MCP 未注册 / 插件在本 workspace 停用的插件 MCP）——
+   * 仍计入上面两数组（DB 真相），界面据此单独分组展示「已失效 / 不可用」并允许移除
+   * （T5：引用不可见则永远清不掉）。
    */
   unresolvedSkills: string[];
   unresolvedMcps: string[];
@@ -56,27 +58,48 @@ function isCapabilityResolvable(type: TeamCapabilityType, ref: string): boolean 
 
 /**
  * 读取某团队的附加能力（技能按 slug、MCP 按注册名，均升序稳定）。
- * 已下线的引用（技能被卸载 / MCP 被注销后残留的存量行）仍计入 skills / mcps
- * （DB 真相），同时单列 unresolved* 供界面分组——判定与写入校验同源
- * （listInstalled / listRegistered，T5）。
+ * 已失效引用单列 unresolved*（DB 真相仍计入 skills / mcps），判定三来源：
+ *   - 技能未安装（不在 listInstalled）
+ *   - MCP 未注册（不在 listRegistered）
+ *   - MCP 已注册但插件在本 workspace 停用（形态 A，评审 Important 1）：
+ *     listRegistered 是全表读不看插件启停，而运行时 getOrStartMcp 拒拉、
+ *     候选池滤掉 pluginDisabled——按 RegisteredMcp.pluginId +
+ *     isPluginEnabled(pluginId, team.workspace_id) 归入 unresolvedMcps，
+ *     让 TeamsPanel 徽标与 picker 的「不可用」口径一致
+ * 可解析性判定与 addTeamCapability 写入校验同源（isCapabilityResolvable；
+ * 写入侧不校验插件启停——停用可再启，不是永久死引用）。解析域在此一次性
+ * 拉齐成 Set/Map、不逐行重扫：本函数是热路径（spawn-helpers.ts buildSpawnOpts
+ * 每次派发都来读），逐行全量扫是无谓放大。
  */
 export function listTeamCapabilities(teamId: string): TeamCapabilities {
-  const rows = getDb()
+  const db = getDb();
+  const rows = db
     .prepare(
       `SELECT capability_type, capability_ref FROM team_capabilities
        WHERE team_id = ? ORDER BY capability_type ASC, capability_ref ASC`,
     )
     .all(teamId) as CapabilityRow[];
   const result: TeamCapabilities = { skills: [], mcps: [], unresolvedSkills: [], unresolvedMcps: [] };
+  if (rows.length === 0) return result;
+  const installedSlugs = new Set(listInstalled().map((s) => s.slug));
+  const registeredByName = new Map(listRegistered().map((m) => [m.name, m]));
+  const workspaceId = (
+    db.prepare('SELECT workspace_id FROM teams WHERE id = ?').get(teamId) as
+      { workspace_id: string } | undefined
+  )?.workspace_id ?? null;
   for (const row of rows) {
+    const ref = row.capability_ref.trim();
     if (row.capability_type === 'skill') {
       result.skills.push(row.capability_ref);
-      if (!isCapabilityResolvable('skill', row.capability_ref)) {
-        result.unresolvedSkills.push(row.capability_ref);
-      }
+      if (!installedSlugs.has(ref)) result.unresolvedSkills.push(row.capability_ref);
     } else if (row.capability_type === 'mcp') {
       result.mcps.push(row.capability_ref);
-      if (!isCapabilityResolvable('mcp', row.capability_ref)) {
+      const registered = registeredByName.get(ref);
+      const pluginDisabled =
+        registered?.pluginId != null &&
+        workspaceId != null &&
+        !isPluginEnabled(registered.pluginId, workspaceId);
+      if (registered == null || pluginDisabled) {
         result.unresolvedMcps.push(row.capability_ref);
       }
     }

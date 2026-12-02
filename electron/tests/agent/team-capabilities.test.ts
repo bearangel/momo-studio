@@ -15,6 +15,7 @@ import path from 'node:path';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { addMember } from '../../src/main/agent/crud';
 import { createTeam, deleteTeam, listTeams } from '../../src/main/agent/team';
+import { setPluginEnabled, upsertPlugin } from '../../src/main/plugin/registry';
 import {
   addTeamCapability,
   listTeamCapabilities,
@@ -104,6 +105,29 @@ describe('团队附加能力', () => {
       unresolvedSkills: ['dead-skill'],
       unresolvedMcps: ['dead-mcp'],
     });
+  });
+
+  it('插件 MCP 在本 workspace 停用 → 归入 unresolvedMcps（形态 A）；启用后恢复', () => {
+    // 评审 Important 1：插件停用后 listRegistered 仍读得到该 MCP（全表读不看
+    // 插件启停），但运行时拒拉、候选池滤掉——按 pluginId + isPluginEnabled
+    // 归入 unresolved，让 TeamsPanel 徽标与 picker 口径一致
+    const db = getDb();
+    db.prepare(
+      `INSERT INTO mcp_definitions (id, name, version, transport, command, source, plugin_id)
+       VALUES ('mcp-plug', 'plug-mcp', '1.0.0', 'stdio', 'npx', 'plugin', 'plug-1')`,
+    ).run();
+    // 写入侧不校验插件启停（停用可再启，不是永久死引用；口径不变）——挂载成功
+    addTeamCapability(teamId, 'mcp', 'plug-mcp');
+    // plugin_enablements 无行 = 停用（scoped 语义，registry.ts isPluginEnabled）
+    expect(listTeamCapabilities(teamId).mcps).toEqual(['plug-mcp']); // DB 真相不变
+    expect(listTeamCapabilities(teamId).unresolvedMcps).toEqual(['plug-mcp']);
+    // 启用插件（真表真函数）→ 恢复可解析
+    upsertPlugin({
+      id: 'plug-1', version: '1.0.0', manifestJson: '{}', state: 'active',
+      source: 'zip', sourcePath: null, installedAt: new Date().toISOString(),
+    });
+    setPluginEnabled('plug-1', 'ws1', true);
+    expect(listTeamCapabilities(teamId).unresolvedMcps).toEqual([]);
   });
 
   it('团队不存在：拒绝并给出人话', () => {

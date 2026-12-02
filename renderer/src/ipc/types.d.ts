@@ -126,8 +126,9 @@ export interface TeamCapabilities {
   skills: string[];
   mcps: string[];
   /**
-   * 已下线的引用（技能未安装 / MCP 未注册）——仍计入上面两数组（DB 真相），
-   * 界面据此单独分组展示「已失效」并允许移除；老调用方可忽略（可选字段）。
+   * 已下线的引用（技能未安装 / MCP 未注册 / 插件在本 workspace 停用的插件 MCP）——
+   * 仍计入上面两数组（DB 真相），界面据此单独分组展示「已失效 / 不可用」并允许移除；
+   * 老调用方可忽略（可选字段）。
    */
   unresolvedSkills?: string[];
   unresolvedMcps?: string[];
