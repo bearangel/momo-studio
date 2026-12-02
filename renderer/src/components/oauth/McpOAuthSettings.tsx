@@ -6,7 +6,7 @@
 // 字段下、不发 IPC；主进程拒绝时整块错误经 OAuthErrorBlock 显示；保存成功用返回
 // 视图回填草稿（hasClientSecret 刷新、清除标记与本次 Secret 输入复位）。
 // 保存行照 PluginConfigSection 的既有模式（主按钮 + 「已保存」绿字）。
-import { useEffect, useId, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { ipc } from '../../ipc/client';
 import { ipcErrorMessage } from '../../lib/ipc-error';
 import {
@@ -38,12 +38,20 @@ export function McpOAuthSettings({ mcpName, onSaved }: McpOAuthSettingsProps): J
   const [saveError, setSaveError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
   const [saving, setSaving] = useState(false);
+  // 代际计数：mcpName 原地切换时 ++，在途保存的 await 之后按代际判断是否作废
+  const generationRef = useRef(0);
 
-  // 挂载读取（mcpName 变化时重读）：读取失败只显示错误块，不渲染字段
+  // 挂载读取（mcpName 变化时重读）：读取失败只显示错误块，不渲染字段。
+  // 全部界面状态一并复位——上一块面板的「已保存」/ 错误块 / 字段红字不挂到下一块上
   useEffect(() => {
     let alive = true;
+    generationRef.current += 1; // 代际 ++：在途保存的 await 之后按代际判断是否作废
     setLoadError(null);
     setDraft(null);
+    setFieldErrors({});
+    setSaveError(null);
+    setSaved(false);
+    setSaving(false);
     Promise.all([ipc.oauth.getMcpClientConfig(mcpName), ipc.oauth.getMcpOAuthDefaults()])
       .then(([view, defaults]) => {
         if (!alive) return;
@@ -79,6 +87,8 @@ export function McpOAuthSettings({ mcpName, onSaved }: McpOAuthSettingsProps): J
 
   const save = async (): Promise<void> => {
     if (draft === null || saving) return;
+    // 代际捕获：await 期间 mcpName 切换（effect 会 ++）则结果作废——不回填、不通知、不置错误
+    const generation = generationRef.current;
     // 保存尝试开始即复位上一次结果标记（照 PluginConfigSection.save）：错误与「已保存」
     // 互斥——不改草稿连续保存时，前一次的「已保存」/ 错误块都不代表本次结果
     setSaved(false);
@@ -91,16 +101,20 @@ export function McpOAuthSettings({ mcpName, onSaved }: McpOAuthSettingsProps): J
     }
     setFieldErrors({});
     setSaving(true);
+    let savedView: McpOAuthClientConfigView | null = null;
     try {
-      const view = await ipc.oauth.setMcpClientConfig(mcpName, draftToInput(draft));
-      setDraft(draftFromView(view));
+      savedView = await ipc.oauth.setMcpClientConfig(mcpName, draftToInput(draft));
+      if (generationRef.current !== generation) return;
+      setDraft(draftFromView(savedView));
       setSaved(true);
-      onSaved?.(view);
     } catch (err) {
+      if (generationRef.current !== generation) return;
       setSaveError(ipcErrorMessage(err));
     } finally {
       setSaving(false);
     }
+    // 宿主回调在 try/catch 之后：回调抛错不该被当成保存失败
+    if (savedView !== null) onSaved?.(savedView);
   };
 
   if (loadError !== null) {
