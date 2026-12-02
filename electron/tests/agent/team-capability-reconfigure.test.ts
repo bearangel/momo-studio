@@ -192,6 +192,7 @@ import {
   reconfigureTeamRuntime,
   destroyScopeRuntime,
   __clearRuntimeRegistryForTest,
+  __scopeReconfigureChainTailForTest,
   agentRunners,
   agentWarmPools,
 } from '../../src/main/agent/runtime-registry';
@@ -566,14 +567,12 @@ describe('团队能力生效路径（2026-12-02 池内换芯）', () => {
     // R1 悬而未决期间改库 + 并发发起 R2（串行链下 R2 排队，尚未重算）
     addTeamCapability(TEAM_A, 'skill', 'skill-b');
     const r2 = reconfigureTeamRuntime(TEAM_A);
-    // 并发实现（变异）下 R2 不排队、立刻重算并写 scopeConfigs + 补预热——在变异
-    // 世界里这一步先于 R1 的落定完成；串行实现下 R2 排在 R1 之后、下面的探测
-    // 等不到（超时放行，不影响正确性断言，只是本用例多花 ~1.5s）。变异检测只留
-    // spawned 探测：补预热 spawn 完成已蕴含 R2 进入并落定，entered 探测冗余
-    //（T3 测试卫生裁定）
-    await vi.waitFor(() => expect(spawned.length).toBe(mark + 1), { timeout: 1500 }).catch(
-      () => undefined,
-    );
+    // 同步观测点（T6 测试卫生，替代原 1.5s 超时探测——串行实现下该探测必超时
+    // 空转白耗 1.5s）：R2 发起后同键串行链在册（链尾 = R2 的 run）；R2 未重算
+    //（entered 仍 1）——后发起者确实在排队而非并行重算。并发变异（去掉串行链）
+    // 下链键不进册或已被同步出清，本断言红。
+    expect(__scopeReconfigureChainTailForTest(teamAKey)).toBeDefined();
+    expect(startChainGate.entered.n).toBe(1);
 
     // 放行 R1：串行实现下 R1 先落定（写 O1、抬第一代、补预热 O1），R2 随后重算
     // （读改库后的新快照、写 O2、抬第二代）——终态 spawn 为 O2；并发实现（变异）

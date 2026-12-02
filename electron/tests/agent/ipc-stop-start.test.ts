@@ -61,7 +61,8 @@ vi.mock('../../src/main/agent/crud', async (importOriginal) => {
     deleteDefinition: vi.fn(),
     updateAgentDefinition: vi.fn(),
     createCustomDef: vi.fn(),
-    reconfigureRunningInstancesByDefinition: vi.fn(() => []),
+    // T2 返回形状（ReconfigureInstancesResult）：attempted + failedScopes
+    reconfigureRunningInstancesByDefinition: vi.fn(async () => ({ attempted: [], failedScopes: [] })),
   };
 });
 vi.mock('../../src/main/workspace/crud', async (importOriginal) => {
@@ -91,12 +92,10 @@ vi.mock('../../src/main/agent/assignment-capabilities', () => ({
 }));
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
-import { isAgentRunning } from '../../src/main/agent/runtime-status';
 import {
   agentRunners,
   agentWarmPools,
   __clearRuntimeRegistryForTest,
-  startAgentRuntime,
 } from '../../src/main/agent/runtime-registry';
 import { createWorkspace } from '../../src/main/workspace/crud';
 import {
@@ -104,7 +103,6 @@ import {
   addMember,
 } from '../../src/main/agent/crud';
 import { setKeychainImpl, type KeychainImpl } from '../../src/main/storage/keychain';
-import { resolveApiKey } from '../../src/main/agent/spawn-helpers';
 import type { AgentRunner } from '../../src/main/agent/agent-runner';
 import type { WarmPool } from '../../src/main/agent/warm-pool';
 import type { AgentDefinition } from '../../src/main/agent/types';

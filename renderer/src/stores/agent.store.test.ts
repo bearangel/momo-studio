@@ -94,6 +94,10 @@ const mockApi = {
     setLeader: vi.fn().mockResolvedValue({ ok: true as const }),
     addMember: vi.fn().mockResolvedValue({ ok: true as const }),
     removeMember: vi.fn().mockResolvedValue({ ok: true as const }),
+    // 团队附加能力（T5 补面）：listCapabilities 返回能力清单，增删返回 ok
+    listCapabilities: vi.fn().mockResolvedValue({ skills: [], mcps: [] }),
+    addCapability: vi.fn().mockResolvedValue({ ok: true as const }),
+    removeCapability: vi.fn().mockResolvedValue({ ok: true as const }),
   },
 };
 
@@ -127,6 +131,12 @@ beforeEach(() => {
   mockApi.team.addMember.mockResolvedValue({ ok: true as const });
   mockApi.team.removeMember.mockClear();
   mockApi.team.removeMember.mockResolvedValue({ ok: true as const });
+  mockApi.team.listCapabilities.mockClear();
+  mockApi.team.listCapabilities.mockResolvedValue({ skills: [], mcps: [] });
+  mockApi.team.addCapability.mockClear();
+  mockApi.team.addCapability.mockResolvedValue({ ok: true as const });
+  mockApi.team.removeCapability.mockClear();
+  mockApi.team.removeCapability.mockResolvedValue({ ok: true as const });
 });
 
 describe('agent.store — v25 members（spec §5）', () => {
@@ -366,5 +376,49 @@ describe('agent.store — 团队 action（spec §4.2/§5）', () => {
     expect(useAgentStore.getState().teams).toHaveLength(0);
     expect(useAgentStore.getState().definitions).toHaveLength(0);
     expect(useAgentStore.getState().members).toHaveLength(0);
+  });
+});
+
+describe('agent.store — 团队附加能力 action（T6 补面：写穿转发与错误上抛）', () => {
+  it('listTeamCapabilities 透传 teamId 并原样返回清单（不经 error 面）', async () => {
+    const caps = { skills: ['code-review'], mcps: ['github'], unresolvedSkills: [], unresolvedMcps: [] };
+    mockApi.team.listCapabilities.mockResolvedValue(caps);
+
+    const result = await useAgentStore.getState().listTeamCapabilities('team-1');
+    expect(mockApi.team.listCapabilities).toHaveBeenCalledWith('team-1');
+    expect(result).toEqual(caps);
+    // 只读 action 不写 error（调用方按返回值消费）
+    expect(useAgentStore.getState().error).toBeNull();
+  });
+
+  it('addTeamCapability 透传 (teamId, type, ref) 并刷新 teams；失败写入 error 且上抛', async () => {
+    await useAgentStore.getState().loadTeams('ws-1');
+    mockApi.team.list.mockClear();
+
+    await useAgentStore.getState().addTeamCapability('team-1', 'skill', 'code-review');
+    expect(mockApi.team.addCapability).toHaveBeenCalledWith('team-1', 'skill', 'code-review');
+    // 写穿后刷新 teams（单一真相源 = DB；能力摘要行随之更新）
+    expect(mockApi.team.list).toHaveBeenCalledTimes(1);
+
+    mockApi.team.addCapability.mockRejectedValue(new Error('技能未安装: nope'));
+    await expect(
+      useAgentStore.getState().addTeamCapability('team-1', 'skill', 'nope'),
+    ).rejects.toThrow('技能未安装');
+    expect(useAgentStore.getState().error).toBe('技能未安装: nope');
+  });
+
+  it('removeTeamCapability 透传并刷新 teams；失败写入 error 且上抛', async () => {
+    await useAgentStore.getState().loadTeams('ws-1');
+    mockApi.team.list.mockClear();
+
+    await useAgentStore.getState().removeTeamCapability('team-1', 'mcp', 'dead-mcp');
+    expect(mockApi.team.removeCapability).toHaveBeenCalledWith('team-1', 'mcp', 'dead-mcp');
+    expect(mockApi.team.list).toHaveBeenCalledTimes(1);
+
+    mockApi.team.removeCapability.mockRejectedValue(new Error('移除失败'));
+    await expect(
+      useAgentStore.getState().removeTeamCapability('team-1', 'mcp', 'dead-mcp'),
+    ).rejects.toThrow('移除失败');
+    expect(useAgentStore.getState().error).toBe('移除失败');
   });
 });

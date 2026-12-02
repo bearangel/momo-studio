@@ -900,6 +900,10 @@ const PARTIAL_FAILURE_NOTICE = '部分作用域重配置失败（见主进程日
 
 describe('失败清单如实（T2）：聚合入口回传失败作用域键', () => {
   it('reconfigureTeamRuntime：两个活作用域、注入其一失败 → 返回恰一个失败键 + warn 留痕', async () => {
+    // 行序依赖（T6 注明）：liveScopesOfTeam 按注册表 Map 的插入序枚举活作用域——
+    // 本用例先创建 m1@T1 再创建 m2@T1，失败注入（failFor 按 teamId 命中首个
+    // teamId=T1 的重算）落在 m1@T1 上，故 failed = [t1KeyM1]。若调整创建次序，
+    // 断言要跟着对调。
     createTaskDrivenRuntime(await buildOpts({ teamId: T1 }), { instanceId: m1, teamId: T1 });
     createTaskDrivenRuntime(
       await buildOpts({ instanceId: m2, teamId: T1 }),
@@ -919,6 +923,10 @@ describe('失败清单如实（T2）：聚合入口回传失败作用域键', ()
   });
 
   it('reconfigureWorkspaceRuntime：两个在线成员、注入其一失败 → 返回失败键', async () => {
+    // 行序依赖（T6 注明）：在线成员清单是单条 SQL（无 ORDER BY，自然行序 =
+    // seedMembersAndTeams 的插入序 m1 → m2），reconfigureWorkspaceRuntime 按行序
+    // 逐成员处理——failFor（按 teamId 命中首个 teamId=null 的重算）落在 m1 的
+    // 基础作用域上，故 failed = [m1]。若改插入序或给查询加 ORDER BY，断言跟调。
     createTaskDrivenRuntime(await buildOpts(), baseScope(m1));
     createTaskDrivenRuntime(await buildOpts({ instanceId: m2 }), baseScope(m2));
     // 在线成员按成员顺序处理：m1 的基础作用域重算失败、m2 照常成功
@@ -932,6 +940,8 @@ describe('失败清单如实（T2）：聚合入口回传失败作用域键', ()
   });
 
   it('reconfigureInstanceRuntimes：两个实例、一个失败 → attempted 两个、failedScopes 恰失败那条', async () => {
+    // 插入序依赖（T6 注明）：attempted 按入参清单序（本例 [m1, m2] 显式给出，
+    // 与 DB 行序无关）；failFor 按处理次序命中 m1 的首个 teamId=null 重算。
     createTaskDrivenRuntime(await buildOpts(), baseScope(m1));
     createTaskDrivenRuntime(await buildOpts({ instanceId: m2 }), baseScope(m2));
     startChainGate.failFor = { teamId: null, message: '供应商行已被删除（测试注入）' };
@@ -1005,5 +1015,74 @@ describe('失败清单如实（T2）：聚合入口回传失败作用域键', ()
     expect(r.notice!.split(PARTIAL_FAILURE_NOTICE).length - 1).toBe(1);
     expect(r.notice).toContain('restart 参数已忽略');
     expect(reconfigWarnCount()).toBe(2);
+  });
+});
+
+// ─── T6 测试卫生补例 ────────────────────────────────────────────────────────
+
+describe('失败清单如实（T6 补例）：updateProfile definition 分支批量失败附 notice', () => {
+  it('updateProfile definition 分支：其它实例失败（caller 成功）→ notice 含部分失败文案', async () => {
+    // 与上方 updateCapabilities definition 分支同构：批量重配置里「其它实例」失败、
+    // 发起者豁免批量后自身成功——updateProfile 的 LLM 可见结果同样要如实附 notice
+    getDb()
+      .prepare(
+        `INSERT INTO workspaces (id, name, directory_path, owner_id)
+         VALUES ('ws-cg-3', 'WS3', '/tmp/ws-cg-3', '@o')`,
+      )
+      .run();
+    const other = (await addMember('ws-cg-3', def1, 'agent-other-3')).instanceId;
+    createTaskDrivenRuntime(await buildOpts({ instanceId: other }), baseScope(other));
+    createTaskDrivenRuntime(await buildOpts(), baseScope(m1));
+    // 其它实例的基础作用域失败（一次性）；随后 caller 自身重配置成功
+    startChainGate.failFor = { teamId: null, message: '供应商行已被删除（测试注入）' };
+
+    const { executeResourceOp } = await import('../../src/main/agent/resource-ops');
+    const r = (await executeResourceOp(
+      'updateProfile',
+      { agent: m1, name: '改名' },
+      WS,
+      undefined,
+      { background: false, callerInstanceId: m1 },
+    )) as UpdateProfileResult;
+
+    expect(r.effectiveFrom).toBe('next-turn');
+    // 其它实例的失败不再被吞：LLM 可见结果如实附 notice（与 updateCapabilities 同文案）
+    expect(r.notice).toBe(PARTIAL_FAILURE_NOTICE);
+    expect(r.stoppedInstances).toBe(1); // 已尝试的其它实例（发起者被豁免批量）
+    expect(reconfigWarnCount()).toBe(1);
+  });
+});
+
+describe('fire-and-forget 汇总 warn 带失败清单计数（T6 补例）', () => {
+  it('allocation:add 后台重配置单作用域失败 → 汇总 warn 带 failedScopeCount=1', async () => {
+    // m1 在线（唯一在线成员）；重算定向抛错 → reconfigureWorkspaceRuntime 回传
+    // [t1 不存在 → 恰 m1 基础作用域键]——handler 的 .then 分支以 failedScopeCount 汇总
+    createTaskDrivenRuntime(await buildOpts(), baseScope(m1));
+    await agentWarmPools.get(baseScope(m1).instanceId)!.warm(m1);
+    startChainGate.failFor = { teamId: null, message: '供应商行已被删除（测试注入）' };
+
+    const addHandler = ipcHandlers.get('allocation:add');
+    expect(addHandler).toBeDefined();
+    await addHandler!(null, WS, 'mcp', 'github'); // 写成功即返回，重配置后台进行
+
+    // 后台链落定：汇总 warn 留痕，且带失败清单计数与键（截断展示前 3 条）
+    await vi.waitFor(
+      () =>
+        expect(
+          warnSpy.mock.calls.filter((c) =>
+            String(c[0]).includes('工作空间能力分配变更后的重配置部分失败'),
+          ).length,
+        ).toBeGreaterThanOrEqual(1),
+      { timeout: 5000 },
+    );
+    const hit = warnSpy.mock.calls.find((c) =>
+      String(c[0]).includes('工作空间能力分配变更后的重配置部分失败'),
+    );
+    const ctx = hit?.[1] as { failedScopeCount?: number; failedScopes?: string[]; workspaceId?: string };
+    expect(ctx.failedScopeCount).toBe(1);
+    expect(ctx.failedScopes).toEqual([m1]);
+    expect(ctx.workspaceId).toBe(WS);
+    // 重算失败零补预热（失败环不孵）
+    expect(spawned.length).toBe(1);
   });
 });

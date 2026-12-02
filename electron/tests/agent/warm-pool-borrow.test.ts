@@ -33,10 +33,11 @@ function fakeChild(): ChildProcess {
 describe('WarmPool 覆盖归还与借用计数', () => {
   afterEach(() => vi.useRealTimers());
 
-  // 已知限制第一条的四轮时序：A、B 共借旧代际常驻 R1（计数 2）→ reconfigure 跳过 R1
-  // → C 拿到新代际 R2 并归还——此时 R1 仍被借，覆盖归还不得顶掉它；R1 由最后一个
-  // 借者（B）归还时才按代际销毁。
-  it('有借者的常驻条目不被覆盖归还顶掉——R2 销毁、R1 保留且计数不丢', async () => {
+  // 已知限制第一条的覆盖归还契约：A、B 共借旧代际常驻 R1（计数 2）→ reconfigure 跳过
+  // R1 → C 拿到新代际 R2 并归还——此时 R1 仍被借，覆盖归还不得顶掉它（R2 销毁、
+  // R1 保留且计数不丢）。（T6 测试卫生：原四轮时序单 it 拆成两个——本用例锁
+  // 覆盖归还契约本身，后续借者时序在下一用例单列。）
+  it('覆盖归还契约：有借者的常驻条目不被顶掉——R2 销毁、R1 保留且计数不丢', async () => {
     const pool = new WarmPool({ spawn: async () => fakeChild() });
     const r1 = await pool.acquire('agent-a'); // 冷启动 R1（gen 0）
     pool.releaseResident('agent-a', r1); // R1 入常驻表（计数 0）
@@ -60,6 +61,19 @@ describe('WarmPool 覆盖归还与借用计数', () => {
     expect(pool.residentCount()).toBe(1); // 常驻表里仍是 R1（若被 R2 顶掉，计数会归零）
     expect(pool.residentBorrowCount('agent-a')).toBe(2); // 借用计数不许丢失
 
+    pool.destroyAll();
+  });
+
+  // 覆盖归还的后半段时序单列：A 归还（计数 2→1，不杀不重武装）、B（最后一个借者）
+  // 归还才按旧代际销毁——借者进程不被误杀。
+  it('借者进程不被误杀：A 归还只减计数，最后一个借者归还才按代际销毁', async () => {
+    const pool = new WarmPool({ spawn: async () => fakeChild() });
+    const r1 = await pool.acquire('agent-a');
+    pool.releaseResident('agent-a', r1);
+    const a = await pool.acquire('agent-a'); // 计数 1
+    const b = await pool.acquire('agent-a'); // 计数 2
+    await pool.reconfigure(); // gen→1：R1 在借，跳过不杀
+
     // A 归还（计数 2 → 1）：不杀、不重武装
     pool.releaseResident('agent-a', r1);
     expect(r1.child.kill).not.toHaveBeenCalled();
@@ -71,6 +85,35 @@ describe('WarmPool 覆盖归还与借用计数', () => {
     expect(r1.child.kill).toHaveBeenCalledTimes(1);
     expect(pool.residentCount()).toBe(0);
     expect(pool.residentBorrowCount('agent-a')).toBe(0);
+    expect(a.child).toBe(r1.child); // A/B 共用的正是 R1——两个借者进程都不曾被误杀
+    expect(b.child).toBe(r1.child);
+
+    pool.destroyAll();
+  });
+
+  // 显式锁「覆盖归还分支只对**不同** runtime 生效」（existing.runtime !== runtime）：
+  // 同一 runtime 的末次归还（计数 1 → 0）必须照常入表 + 重武装空闲计时器、不销毁
+  //——多借分支（borrowCount > 1）不触发、覆盖分支也不该触发。
+  it('同一 runtime、borrowCount === 1 的归还 → 入表 + 重武装、不销毁（T6）', async () => {
+    vi.useFakeTimers();
+    const pool = new WarmPool({ spawn: async () => fakeChild() });
+    pool.setResidentIdleMs(1_000);
+    const r1 = await pool.acquire('agent-a'); // 冷启动 R1
+    pool.releaseResident('agent-a', r1); // 入表（计数 0，计时器武装）
+    const borrowed = await pool.acquire('agent-a'); // 借出（计数 1，计时器解除）
+    expect(borrowed.child).toBe(r1.child);
+    expect(pool.residentBorrowCount('agent-a')).toBe(1);
+
+    // 末次归还：计数减到 0 → 走「同一 runtime 的入表 + 武装」路径（非覆盖归还）
+    pool.releaseResident('agent-a', r1);
+    expect(r1.child.kill).not.toHaveBeenCalled(); // 不销毁
+    expect(pool.residentCount()).toBe(1); // 仍在常驻表
+    expect(pool.residentBorrowCount('agent-a')).toBe(0);
+
+    // 重武装证明：快进一个空闲周期 → 空闲回收照常到点（入表时计时器确实重新武装）
+    vi.advanceTimersByTime(1_000);
+    expect(r1.child.kill).toHaveBeenCalledTimes(1);
+    expect(pool.residentCount()).toBe(0);
 
     pool.destroyAll();
   });

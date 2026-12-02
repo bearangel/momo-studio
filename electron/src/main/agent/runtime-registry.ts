@@ -776,6 +776,13 @@ export function __pushRunnerForTest(runner: AgentRunner): void {
   agentRunners.set(runner.assignmentId, runner);
 }
 
+/** 测试后门（生产零引用）：读同键串行链的当前链尾 Promise——同键重配置用例
+ *  用它同步断言「后发起者已排队到链上」（替代原 1.5s 超时探测，T6 测试卫生）。
+ *  链尾出清后返回 undefined。 */
+export function __scopeReconfigureChainTailForTest(key: string): Promise<unknown> | undefined {
+  return scopeReconfigureChains.get(key);
+}
+
 /** 任一 runner 在该会话上有活跃回合（chat / task 执行统一判定） */
 export function isSessionRunning(sessionId: string): boolean {
   for (const runner of agentRunners.values()) {
