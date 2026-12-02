@@ -112,10 +112,12 @@ export function registerPluginHandlers(): void {
           .get(id) as { n: number };
         if (stillEnabled.n === 0) void stopPluginService(id).catch(() => undefined);
       }
-      // 启停即时生效（spec 2026-10-21 §7）：双向重建该 ws 在线成员（停用=能力立即
-      // 摘除；启用=授权面立即生效）。停用方向在重建的两阶段间隙（全部 stop 之后、
-      // start 之前）失效该插件 MCP 池——旧 runtime 已停机，失效不会被按需复活
-      // （§3.3 冻结语义收窄至配置变更；终审 I-2 修复）
+      // 启停即时生效（spec 2026-10-21 §7；T4 起改池内重配置，不再停机重建）：
+      // 双向对该 ws 在线成员重算 AGENT_CONFIG（停用=能力立即摘除；启用=授权面
+      // 立即生效），在跑回合不受影响、下一轮生效。停用方向在重配置之前失效该
+      // 插件 MCP 池——先断掉旧代际手里的活连接；此后旧代际按需拉起由
+      // getOrStartMcp 的插件守卫拒绝（终审 I-2 的「防按需复活」自 T4 起由桥侧
+      // 守卫兜底，§3.3 冻结语义收窄至配置变更）
       const invalidateNames = enabled
         ? undefined
         : (

@@ -256,10 +256,12 @@ export function getMcpEditView(name: string): McpEditView {
 
 /** 全字段编辑：校验 → UPDATE（保 id/source/installed_at/config_schema）→ 连接字段
  *  变化时驱逐池连接 → 广播目录。无改动保存不付 DNS+TLS+握手重连（性能锁：
- *  updateMcpEntryDefinition 返回连接字段是否变化）。 */
-export async function updateMcpEntry(name: string, input: McpEntryUpdateInput): Promise<void> {
+ *  updateMcpEntryDefinition 返回连接字段是否变化）。
+ *  @returns 连接相关字段是否变化（false = 无改动保存，无池驱逐也无重配置必要） */
+export async function updateMcpEntry(name: string, input: McpEntryUpdateInput): Promise<boolean> {
   const connectionChanged = updateMcpEntryDefinition(name, input);
   if (connectionChanged) await evictMcpByName(name);
+  return connectionChanged;
 }
 
 /**

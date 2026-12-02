@@ -17,6 +17,9 @@ import { getDb } from '../storage/db';
 import { expandMcpTemplate, mcpConfigHasPlaceholder } from './template-expand';
 import { logger } from '../logger';
 import { OAuthFailure } from '../oauth/types';
+// T4 桥侧守卫：插件启停解析（叶子方向——registry 只依赖 fs/db/types，不回指 mcp/*，
+// 无模块环；启用行缺失 = 停用的 scoped 语义与 spawn 侧 filterDisabledPluginMcps 同源）
+import { isPluginEnabled } from '../plugin/registry';
 import type {
   McpServerConfig,
   McpToolInfo,
@@ -155,6 +158,20 @@ export async function getOrStartMcp(
   // miss 重启全部路径——它们都以 DB 行 config 进入本函数）
   if (config.enabled === false) {
     throw new Error(`MCP ${config.name} 已禁用，请到资源库启用`);
+  }
+  // T4 插件守卫（池内换芯设计附录 A「停用插件的桥侧守卫未做」收口）：插件来源的
+  // MCP 在该工作空间已停用（含启用行缺失的 scoped 语义）→ 拒绝拉起。本函数是仓库
+  // 里 MCP 按需启动的唯一入口，三条路径全覆盖：① mcp:start IPC；② spawner 桥
+  // （runtime-spawner 的 mcp:listTools / mcp:callTool 预启动）；③ callMcpTool 池
+  // miss 重启——全部以 DB 行 config 进入这里。守卫之后，停用/重载改池内重配置
+  // （不再停机重建）也依然封死「旧代际在跑回合带着停用插件的 mcpNames 快照经子
+  // 进程按需拉起复活已停用 MCP」的路。非插件来源与启用插件的 MCP 行为不变。
+  if (
+    config.source === 'plugin' &&
+    config.pluginId &&
+    !isPluginEnabled(config.pluginId, workspaceId)
+  ) {
+    throw new Error(`MCP ${config.name} 所属插件在本工作空间已停用，请到插件页启用`);
   }
   const key = poolKey(workspaceId, config.name);
   const existing = pool.get(key);

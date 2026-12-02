@@ -1,10 +1,11 @@
 // electron/tests/plugin/setenabled-rebuild.test.ts
 //
-// 启停即时生效（spec 2026-10-21 §7）：
-//   ① 停用 → 该 ws lastRunning 成员 stop→start 重建（新装配）+ 该插件 MCP 池失效
-//   ② 启用 → 同款重建（无池失效）
-//   ③ 重建后新 opts.mcpNames 不含停用插件的 server 名（组合断言）
-// mock 形态镜像 reload.test.ts（runtime-registry / spawn-hilters 隔离，锁调用形状）。
+// 启停即时生效（spec 2026-10-21 §7；T4 起改池内重配置，不再 stop→start）：
+//   ① 停用 → 该 ws lastRunning 成员池内重配置（新 AGENT_CONFIG）+ 该插件 MCP 池失效
+//     （失效先于重配置——防复活由 getOrStartMcp 插件守卫兜底）
+//   ② 启用 → 同款重配置（无池失效）
+//   ③ 不再停机：stopAgentRuntime / startAgentRuntime 均不被调
+// mock 形态镜像 reload.test.ts（runtime-registry / host-manager 隔离，锁调用形状）。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -14,6 +15,7 @@ import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 const registryFns = vi.hoisted(() => ({
   startAgentRuntime: vi.fn(async () => undefined),
   stopAgentRuntime: vi.fn(async () => undefined),
+  reconfigureMemberRuntime: vi.fn(async () => [] as string[]),
   // M2.2 T3：write-blocked-emit 经 runtime-registry 广播即时拒——import 链要求该导出在 mock 在场
   broadcastWriteGrantDenied: vi.fn(),
 }));
@@ -102,6 +104,7 @@ beforeEach(() => {
   seedAll();
   registryFns.stopAgentRuntime.mockClear();
   registryFns.startAgentRuntime.mockClear();
+  registryFns.reconfigureMemberRuntime.mockClear();
   hostFns.invalidateMcpByName.mockClear();
   registerPluginHandlers();
 });
@@ -111,38 +114,37 @@ afterEach(() => {
   delete process.env.AP_USER_DATA_DIR;
 });
 
-describe('plugin:setEnabled 即时生效（spec §7）', () => {
-  it('停用 → 重建该 ws 成员 + 该插件 MCP 池失效', async () => {
+describe('plugin:setEnabled 即时生效（spec §7；T4 池内重配置）', () => {
+  it('停用 → 该 ws 在线成员池内重配置 + 该插件 MCP 池失效（不再停机）', async () => {
     const h = ipcHandlers.get('plugin:setEnabled')!;
     await h({}, 'cg', 'ws1', false);
     await new Promise((r) => setTimeout(r, 20)); // rebuild fire-and-forget：flush 微任务
-    expect(registryFns.stopAgentRuntime).toHaveBeenCalledWith(
-      { kind: 'member', instanceId: 'inst1' },
-      { by: 'system', cause: '插件重载' },
-    );
-    expect(registryFns.startAgentRuntime).toHaveBeenCalledTimes(1);
+    expect(registryFns.reconfigureMemberRuntime).toHaveBeenCalledWith('inst1');
+    // 不再 stop→start 重建（池内换芯：runner / 进程不动）
+    expect(registryFns.stopAgentRuntime).not.toHaveBeenCalled();
+    expect(registryFns.startAgentRuntime).not.toHaveBeenCalled();
     expect(hostFns.invalidateMcpByName).toHaveBeenCalledWith('cgx');
   });
 
-  it('启用 → 重建但无池失效', async () => {
+  it('启用 → 重配置但无池失效', async () => {
     setPluginEnabled('cg', 'ws1', false);
     const h = ipcHandlers.get('plugin:setEnabled')!;
     await h({}, 'cg', 'ws1', true);
     await new Promise((r) => setTimeout(r, 20));
-    expect(registryFns.startAgentRuntime).toHaveBeenCalledTimes(1);
+    expect(registryFns.reconfigureMemberRuntime).toHaveBeenCalledTimes(1);
+    expect(registryFns.stopAgentRuntime).not.toHaveBeenCalled();
     expect(hostFns.invalidateMcpByName).not.toHaveBeenCalled();
   });
 
-  it('停用清池次序锁（终审 I-2 修复锁，spec §7.2）：stop 全部成员 → invalidate → start', async () => {
+  it('失效先于重配置（顺序锁，T4 改写终审 I-2 两阶段）：invalidate → reconfigure', async () => {
     const h = ipcHandlers.get('plugin:setEnabled')!;
     await h({}, 'cg', 'ws1', false);
     await new Promise((r) => setTimeout(r, 20));
-    const stopOrder = registryFns.stopAgentRuntime.mock.invocationCallOrder[0]!;
     const invOrder = hostFns.invalidateMcpByName.mock.invocationCallOrder[0]!;
-    const startOrder = registryFns.startAgentRuntime.mock.invocationCallOrder[0]!;
-    // 旧 runtime 停机后无人能以其快照发起调用，此时失效池才不会按需复活（防残留进程）
-    expect(stopOrder).toBeLessThan(invOrder);
-    expect(invOrder).toBeLessThan(startOrder);
+    const reconfOrder = registryFns.reconfigureMemberRuntime.mock.invocationCallOrder[0]!;
+    // 旧代际手里的池内活连接先断；此后旧代际按需拉起由 getOrStartMcp 插件守卫拒绝
+    //（防复活不再依赖「stop 之后才失效」的窗口——stop 本身已不存在）
+    expect(invOrder).toBeLessThan(reconfOrder);
     // 启用方向不失效
     await h({}, 'cg', 'ws1', true);
     await new Promise((r) => setTimeout(r, 20));

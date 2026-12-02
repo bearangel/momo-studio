@@ -161,6 +161,7 @@ import { executeResourceOp } from '../../src/main/agent/resource-ops';
 import type { UpdateSkillResult } from '../../src/main/agent/resource-ops';
 import { registerProviderHandlers } from '../../src/main/agent/provider-ipc';
 import { registerAgentHandlers } from '../../src/main/agent/ipc.handlers';
+import { registerResourceHandlers } from '../../src/main/resource/ipc.handlers';
 import {
   createTaskDrivenRuntime,
   __clearRuntimeRegistryForTest,
@@ -329,6 +330,7 @@ beforeEach(async () => {
   ipcHandlers.clear();
   registerProviderHandlers();
   registerAgentHandlers();
+  registerResourceHandlers();
 });
 
 afterEach(() => {
@@ -497,6 +499,37 @@ describe('触发源 4：成员 API key override（agent:setMemberApiKeyOverride 
     await vi.waitFor(() => expect(spawned.length).toBe(mark + 1), { timeout: 5000 });
     expect(cfgOf(spawned[mark]!).llmApiKey).toBe('override-key');
     expect(cfgOf(spawned[mark]!).instanceId).toBe(m1);
+  });
+});
+
+// ─── 触发源 5：设置界面编辑 MCP（resource:updateMcpEntry，T4 §二点五）───────
+// 写路径：resource:updateMcpEntry IPC → mcp-config.updateMcpEntry → host-manager
+// updateMcpEntryDefinition（专用 UPDATE）→ 连接字段变化时池驱逐 + 全部在线成员
+// 池内重配置。与触发源 2（agent 会话内 update_mcp 资源操作，自带重配置出口）
+// 互补——设置界面编辑此前只靠冷启动生效。
+
+describe('触发源 5：设置界面编辑 MCP（resource:updateMcpEntry → 全部在线成员池内重配置）', () => {
+  it('编辑写库成功 → 在线成员新 runtimeConfig.mcpNames 含该 MCP；runner 不变', async () => {
+    seedMcpRow(MCP, 'npx');
+    const baseKey = await registerOnlineBaseScope();
+    const runnerBefore = agentRunners.get(baseKey);
+    setAssignmentDeltas(m1, { ...EMPTY_DELTAS, addedMcps: [MCP] });
+
+    const mark = spawned.length;
+    const handler = ipcHandlers.get('resource:updateMcpEntry');
+    expect(handler).toBeDefined();
+    await handler!(null, MCP, { transport: 'stdio', command: '/new/tool', args: ['serve'], env: {} });
+
+    // 编辑照常落库（设置界面返回 void，库行 command 换新）
+    const row = getDb().prepare('SELECT command FROM mcp_definitions WHERE name = ?').get(MCP) as {
+      command: string;
+    };
+    expect(row.command).toBe('/new/tool');
+
+    // 编辑已接重配置：新 spawn 记录的 mcpNames 含该 MCP（旧代际照旧、下一轮生效）
+    await vi.waitFor(() => expect(spawned.length).toBe(mark + 1), { timeout: 5000 });
+    expect(cfgOf(spawned[mark]!).mcpNames).toContain(MCP);
+    expect(agentRunners.get(baseKey)).toBe(runnerBefore);
   });
 });
 

@@ -9,6 +9,7 @@ import path from 'node:path';
 import { beforeEach, afterEach, describe, expect, it } from 'vitest';
 import { closeDb, runMigrations, getDb } from '../../src/main/storage/db';
 import { syncPluginMcps } from '../../src/main/plugin/mcp-sync';
+import { setPluginEnabled } from '../../src/main/plugin/registry';
 import { getOrStartMcp, invalidateMcpByName, stopAllMcpForWorkspace } from '../../src/main/mcp/host-manager';
 import { getMcpConfig } from '../../src/main/mcp/host-manager';
 import { writePluginConfig, normalizeConfigSchema } from '../../src/main/plugin/config-store';
@@ -87,6 +88,11 @@ function seedDevPlugin(): PluginRecord {
        VALUES (?, ?, ?, 'active', 'dev', ?, 'x')`,
     )
     .run(rec.id, rec.version, rec.manifestJson, root);
+  // T4 桥侧守卫：getOrStartMcp 对「启用行缺失 = 停用」的插件来源 MCP 拒绝拉起
+  //（scoped 语义，与 spawn 侧 filterDisabledPluginMcps 同源）。本夹具仿真「已装且
+  // 在用的插件」，与真实安装链一致写启用行。
+  setPluginEnabled(PID, 'ws-a', true);
+  setPluginEnabled(PID, 'ws-b', true);
   return rec;
 }
 

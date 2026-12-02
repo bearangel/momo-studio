@@ -374,8 +374,9 @@ export function liveScopesOfTeam(teamId: string): RuntimeScope[] {
 // 条目 → 后台补预热）。runner / 注册表键不动、在跑回合不受影响、零停机。
 // 调用点分类规则（设计 §3.3 / D1）：只有 AGENT_CONFIG 变了的路径走这里；
 // AgentRunner 构造参数（agentUserId / workspaceId / workspaceDir）变了的路径
-// 仍走 stopAgentRuntime（这三者今天没有可变的写路径）；撤销类变更（停用插件）
-// 仍停（D9）。
+// 仍走 stopAgentRuntime（这三者今天没有可变的写路径）；撤销类变更自 T4
+// （2026-12-02 插件停用桥侧守卫，见 mcp/host-manager getOrStartMcp）起也走
+// 池内重配置——停用插件已由桥侧拒绝拉起，不再停机（设计附录 A 的 D9 被取代）。
 
 /**
  * 重算某作用域的 AGENT_CONFIG 并喂给它的池（runner / 注册表键不动）。
@@ -577,11 +578,12 @@ function armTeamScopeIdleTimer(scope: RuntimeScope): void {
 
 /**
  * agent 停止触发源（AL-R21）：stopAgentRuntime 的必填参。
- * 停止 runtime 不只由用户「停止」触发——插件停用 / 插件重载 / 团队解散等系统动作
- * 同样走这里，而在途链的止损回执必须如实归因（系统触发写「已被系统重启（原因）」，
- * 用户触发沿用「用户已主动停止」W4 正文）。定义删除 / 成员移除走的是用户动作
+ * 停止 runtime 不只由用户「停止」触发——团队解散等系统动作同样走这里，而在途链
+ * 的止损回执必须如实归因（系统触发写「已被系统重启（原因）」，用户触发沿用
+ * 「用户已主动停止」W4 正文）。定义删除 / 成员移除走的是用户动作
  * （`by: 'user'`），不是系统触发。
- * 配置类变更自 2026-12-02 池内换芯起不再停止运行时（改接 reconfigure* 入口）。
+ * 配置类变更自 2026-12-02 池内换芯起不再停止运行时（改接 reconfigure* 入口）；
+ * 插件停用 / 重载自 T4（桥侧守卫落地）起同样改池内重配置，不再经此入口。
  */
 export interface AgentStopTrigger {
   /** 触发方：user = 用户动作（停止按钮 / 移除成员 / 删除定义）；system = 系统动作 */
@@ -595,8 +597,9 @@ export interface AgentStopTrigger {
  * 作用域（团队解散等真停止）。与 AL-R21 的 trigger 必填同款——判别联合
  * 用类型逼出全部调用点逐个声明语义，防「停一个作用域误停全部 / 停成员留半个」。
  * 配置类变更不走这里（2026-12-02 池内换芯设计 §3.3——改接 reconfigure* 入口），
- * 本入口只留给真正的停止：用户停止 / 成员移除 / 定义删除（用户动作）、插件停用 /
- * 插件重载 / 团队解散（系统动作）。
+ * 本入口只留给真正的停止：用户停止 / 成员移除 / 定义删除（用户动作）、团队解散
+ * （系统动作）。插件停用 / 重载自 T4（桥侧守卫落地，D9 被取代）起改池内重配置，
+ * 不再是本入口的调用方。
  */
 export type AgentStopTarget =
   | { kind: 'member'; instanceId: string }

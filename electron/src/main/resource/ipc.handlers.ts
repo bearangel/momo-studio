@@ -398,7 +398,33 @@ export function registerResourceHandlers(): void {
     'resource:updateMcpEntry',
     async (_evt, name: string, input: McpEntryUpdateInput) => {
       assertMcpName(name);
-      await updateMcpEntry(name, input);
+      const connectionChanged = await updateMcpEntry(name, input);
+      // T4 §二点五：设置界面编辑 MCP 接池内重配置（触发源补全——此前只靠冷启动
+      // 生效）。写成功且连接字段确有变化才触发：无改动保存不付整池重预热（与
+      // 上方「无改动保存不驱逐池连接」同性能口径）。不放 host-manager 单点的原因：
+      // updateMcpEntryDefinition 也是 agent 会话内 update_mcp 资源操作的落库点，
+      // 那条路径已由 resource-ops 的 reconfigureAfterResourceWrite 触发——两处都
+      // 挂会对同一编辑双重重配置（同键串行链保证正确，但多付一轮整池重预热）。
+      // 动态 import：本模块的求值期模块图不牵 agent 运行时全链（与 provider-ipc
+      // 同款纪律——resource:* 各单测不 mock electron 也能安全 import 本模块）。
+      if (connectionChanged) {
+        void import('../agent/runtime-registry')
+          .then(({ reconfigureAllRunningMembers }) => reconfigureAllRunningMembers())
+          .then((failed) => {
+            if (failed.length === 0) return;
+            logger.warn('MCP 编辑后的重配置部分失败（已写入，下一轮可能仍是旧配置）', {
+              name,
+              failedScopeCount: failed.length,
+              failedScopes: failed.slice(0, 3),
+            });
+          })
+          .catch((err) =>
+            logger.warn('MCP 编辑后的重配置失败（已写入）', {
+              name,
+              error: err instanceof Error ? err.message : String(err),
+            }),
+          );
+      }
     },
   );
 
