@@ -20,7 +20,11 @@
 // 被拒 → OAuthErrorBlock、不启动）→ mcp.start。切换传输复位 OAuth 态（切回本地
 // 清 authMode/草稿/错误，按钮与保存判定再各加一道传输门做纵深防御）。已绑定编辑态
 // 认证方式只读（绑定即 OAuth），字段组由认证区块的「高级：OAuth 设置」接管。
-// 401 横幅路径不变（Task 9 叠加）。
+// Task 9（预览 v2 §2「点『注册并授权』之后」/「401 兜底」）：启动 401 后三路——
+// OAuth 态自动 beginAuthorizationForMcp（等待框弹出；发起失败 → 错误留表单 OAuth 组、
+// 不留横幅）；「无」兜底自动切到 OAuth（横幅带「已为你切到 OAuth」提示，不自动授权）；
+// stdio 维持既有横幅（去授权走 envVar 重试）。横幅「去授权」在 OAuth 态改走底部按钮
+// 同一条提交路径（先存设置再授权）；等待框失败推送经 onFailure 落表单错误块。
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ipc } from '../../ipc/client';
 import { isSupportedRemoteUrl } from '../../lib/mcp-json';
@@ -123,7 +127,9 @@ export function RegisterMcpDialog({
   // 默认回调地址（oauth:getMcpOAuthDefaults）；空串 = 读取中（字段组回调行显示「读取中…」）
   const [oauthDefaults, setOauthDefaults] = useState('');
   const [oauthErrors, setOauthErrors] = useState<McpOAuthDraftErrors>({});
-
+  // Task 9：401 兜底自动切到 OAuth 的提示态——横幅追加「，已为你切到 OAuth」；
+  // 用户随后手动切认证方式即复位（横幅回基础文案）
+  const [authSwitched, setAuthSwitched] = useState(false);
   // edit 模式 mount 预填：getMcpEditView 全字段回显（cancelled 防卸载后 setState）
   useEffect(() => {
     if (!edit) return;
@@ -230,10 +236,12 @@ export function RegisterMcpDialog({
     }
   };
 
-  /** Task 8：切「无」→ 字段组隐藏、草稿保留在 state（不落库）；切 OAuth → 字段组出现 */
+  /** Task 8：切「无」→ 字段组隐藏、草稿保留在 state（不落库）；切 OAuth → 字段组出现。
+   *  Task 9：手动切过认证方式即复位兜底提示（横幅回基础文案） */
   const switchAuthMode = (next: McpOAuthAuthMode): void => {
     if (next === authMode) return;
     setAuthMode(next);
+    setAuthSwitched(false);
   };
 
   /** Task 8：字段组草稿变动——改哪个字段就清哪个字段的校验错误
@@ -252,8 +260,43 @@ export function RegisterMcpDialog({
     });
   };
 
-  const handleSubmit = async (e: FormEvent): Promise<void> => {
-    e.preventDefault();
+  // 401 自动授权与横幅「去授权」共用同一把防重入锁（Task 9）：同 tick 双触发只发一次
+  // beginAuthorizationForMcp（横幅按钮无禁用态，handler 侧自守）
+  const authorizeRetryBusyRef = useRef(false);
+
+  /** Task 9（预览 v2 §2）：选了 OAuth 的远程注册启动报「需要授权」后自动发起授权——
+   *  等待框弹出（复用连接则直接重试启动）；发起失败不留横幅（横幅的「去授权」此刻
+   *  无处可去），错误留在表单 OAuth 组引导手填预注册设置 */
+  const autoAuthorize = async (targetName: string): Promise<void> => {
+    if (authorizeRetryBusyRef.current) return;
+    authorizeRetryBusyRef.current = true;
+    try {
+      const result = await ipc.oauth.beginAuthorizationForMcp(targetName, null);
+      if (result.existingConnectionId) {
+        // 复用连接（重授权场景）：主进程已回写绑定，直接重试启动
+        if (!activeWorkspaceId) return;
+        await ipc.mcp.start(activeWorkspaceId, targetName);
+        setNeedsAuth(false);
+        onSuccess();
+        return;
+      }
+      if (result.pendingId && result.authorizationUrl && result.redirectUri) {
+        setAuthorizing({
+          pendingId: result.pendingId,
+          authorizationUrl: result.authorizationUrl,
+          redirectUri: result.redirectUri,
+        });
+      }
+    } catch (err) {
+      setNeedsAuth(false);
+      setError({ kind: 'oauth', message: (err as Error).message });
+    } finally {
+      authorizeRetryBusyRef.current = false;
+    }
+  };
+
+  /** 提交全流程（Task 9：兜底横幅「去授权」在 OAuth 态也走这条——先存设置再授权） */
+  const submitFlow = async (): Promise<void> => {
     if (!valid) return;
     const trimmedName = name.trim();
     const targetName = edit ? edit.name : trimmedName;
@@ -325,11 +368,23 @@ export function RegisterMcpDialog({
       onClose();
     } catch (err) {
       const message = (err as Error).message;
-      // 401 → needs_reauth：横幅已完整表达「需要授权 + 去授权」，原始报错
-      // （「MCP … 需要授权（HTTP 401）」）与横幅同屏即重复（R9）——banner 替代红字。
+      // 401 → needs_reauth：原始报错（「MCP … 需要授权（HTTP 401）」）不再走红字（R9）。
       // 非 401 失败仍走红字。判定口径沿用主进程文案「需要授权」/错误码 needs_reauth。
+      // Task 9 三分支（预览 v2 §2）：选了 OAuth 的远程注册自动发起授权；「无」兜底切到
+      // OAuth（横幅带提示、不自动授权）；stdio 无认证方式选择器，维持既有横幅
+      // （「去授权」走 envVar 重试——预注册设置与 stdio 无关，认证方式切了也不可见）
       if (message.includes('需要授权') || message.includes('needs_reauth')) {
-        setNeedsAuth(true);
+        if (transport === 'http' && authMode === 'oauth') {
+          await autoAuthorize(targetName);
+        } else if (transport === 'http') {
+          // 兜底：没选 OAuth、服务器却要授权——自动切到 OAuth（草稿保持为空不预填）、
+          // 横幅说明原因；用户填好设置再提交，或直接点横幅「去授权」走自动注册
+          setAuthMode('oauth');
+          setNeedsAuth(true);
+          setAuthSwitched(true);
+        } else {
+          setNeedsAuth(true);
+        }
       } else {
         setError({ kind: 'general', message });
       }
@@ -338,9 +393,12 @@ export function RegisterMcpDialog({
     }
   };
 
-  /** 401 横幅「去授权」：就地发起授权（复用连接直接重试启动，否则开授权等待框）。
-   *  ref 挡同 tick 双击重入（横幅按钮无禁用态，handler 侧自守） */
-  const authorizeRetryBusyRef = useRef(false);
+  const handleSubmit = (e: FormEvent): void => {
+    e.preventDefault();
+    void submitFlow();
+  };
+
+  /** 401 横幅「去授权」（非 OAuth 态）：就地发起授权（复用连接直接重试启动，否则开授权等待框） */
   const authorizeAndRetry = async (): Promise<void> => {
     if (authorizeRetryBusyRef.current) return;
     authorizeRetryBusyRef.current = true;
@@ -374,7 +432,7 @@ export function RegisterMcpDialog({
       ? '确认覆盖'
       : submitting
         ? '注册中…'
-        // Task 8：新建态选了 OAuth → 按钮预告「注册并授权」（授权发起在 Task 9 叠加）；
+        // Task 8：新建态选了 OAuth → 按钮预告「注册并授权」（授权发起 = 401 后自动，见 Task 9）；
         // 传输门防「切回本地后 authMode 残留」——switchTransport 已复位，这里再挡一道
         : transport === 'http' && authMode === 'oauth'
           ? '注册并授权'
@@ -503,7 +561,17 @@ export function RegisterMcpDialog({
         {overwriteWarning !== null && (
           <div className="text-status-warning text-sm">将覆盖同名服务器：{overwriteWarning}</div>
         )}
-        {needsAuth && <McpNeedsAuthNotice onAuthorize={() => void authorizeAndRetry()} />}
+        {needsAuth && (
+          <McpNeedsAuthNotice
+            hint={authSwitched ? '，已为你切到 OAuth' : undefined}
+            onAuthorize={() => {
+              // Task 9：OAuth 态「去授权」= 底部按钮同一条提交路径（先存设置再授权——
+              // 兜底态填好 Client ID 后从横幅直接重提）；否则走既有就地授权重试
+              if (transport === 'http' && authMode === 'oauth') void submitFlow();
+              else void authorizeAndRetry();
+            }}
+          />
+        )}
         {/* Task 8：错误分两路——OAuth 设置保存被拒走多行错误块；其余保持既有单行红字 */}
         {error?.kind === 'oauth' && <OAuthErrorBlock message={error.message} />}
         {error?.kind === 'general' && <div className="text-status-error text-sm">{error.message}</div>}
@@ -532,6 +600,9 @@ export function RegisterMcpDialog({
                 }
               })();
             }}
+            // Task 9：等待框里失败（换令牌被拒等）→ 经 onFailure 上抛，错误留在表单
+            // OAuth 组（OAuthErrorBlock）；弹窗自身保持打开（§17-10）
+            onFailure={(error) => setError({ kind: 'oauth', message: error.message })}
             onClose={() => setAuthorizing(null)}
           />
         )}
