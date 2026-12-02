@@ -36,6 +36,26 @@
 
 2026-11-27 09:28:23，一个失败用例的 `afterEach` 关库并删掉 `AP_USER_DATA_DIR` 之后，该用例的残留异步（promise 续体）在相邻钩子之间的微任务缝隙里重新 `getDb()`——当时回落是 `~/.momo-studio`，库落到了用户真实目录；`getDb()` 缓存连接，下一条用例在 `setupDb()` 之后拿到的就是这个回落的库，夹具数据写进了真实的 `~/.momo-studio/state.db`。这是既有漏洞（「`??=` + `beforeEach` 钉变量」防不住时序缝隙），由 `21566fab`（注入口 + setup 接线 + 回归锁）与 `c1b89734`（注入值改存进程级槽位，覆盖 `vi.resetModules()` 之后的新模块图）封堵。
 
+## 测试写进真实钥匙串（2026-12-02 发现）
+
+本文的隔离层只管 `~/.momo-studio` 下的**文件**，管不到 **macOS 登录钥匙串**。钥匙串模块（`src/main/storage/keychain.ts`）有测试缝 `setKeytarBackendForTest(fake)`（进程内 Map 后端，复位传 `null`）；测试若 import 了门面（`setSecret` / `getSecret` / `deleteSecret`）却从不安装假后端，这些调用走生产路径 `require('keytar')`，测试值写进用户真实钥匙串（service `Momo Studio`）。
+
+发现经过：`tests/agent/start-chain-scope.test.ts`（提交 `c943c1c6`）定义了 `fakeKeytar` 却从未安装，`beforeAll` 里 `await setSecret('provider.prov-sc.api_key', 'k')` 实际打进了真实钥匙串。在作者机器上首写静默成功、测试全绿（代价是钥匙串里多了一条测试条目）；在护栏环境（包装脚本 `HOME` 重定向 + 另一个 Electron 二进制实例）下，**改写**别的实例写入的既有条目触发钥匙串授权等待，约 6 秒后报「An unknown error occurred.」，`beforeAll` 失败、用例被跳过。护栏挡不住首次静默写入，只能让后续跨实例改写显形。已核实用户真实钥匙串里有一批这类测试条目（如 `bot.@…test…:localhost.matrix_token`，Matrix 时代遗留）；既有条目是否清除由用户决定，测试与文档都不得擅自删改。
+
+清单获取（只读 grep，2026-12-02 复核为 **32 个**文件，含上述文件；`tests/agent/ipc-stop-start.test.ts` 把 keychain 模块整体 `vi.mock`，属合理写法不计入）：
+
+```bash
+cd electron && perl -0ne '
+  my $mocked = /vi\.mock\(\s*["\x27][^"\x27]*storage\/keychain["\x27]/;
+  my $calls  = /\b(setSecret|getSecret|deleteSecret)\s*\(/;
+  my $installed = 0;
+  while (/setKeytarBackendForTest\s*\(\s*([^),\s])/g) { $installed = 1 unless $1 eq "n"; }  # "n" 覆盖 null 与 new Fake…()
+  print "$ARGV\n" if /["\x27][^"\x27]*storage\/keychain["\x27]/ && $calls && !$mocked && !$installed;
+' $(grep -rl 'storage/keychain' tests --include='*.ts') | sort
+```
+
+根治方向：给 electron 的 setup 文件统一安装假后端（或包一层强制断言），让裸调门面的测试默认不触生产 keytar。**尚未做**：setup 文件与测试跑在同一进程图里，全局导入 `storage/keychain` 会踩本文「新写测试要遵守的规则」一节记过的坑——对某模块有 `vi.mock` 的测试会被先导入的实例污染（`storage/db` 已有先例）——注入方式与回归锁需单开任务设计，本次只修了暴露问题的 `start-chain-scope.test.ts`（参照 `tests/agent/team-scope-regression.test.ts`：`setKeytarBackendForTest(fakeKeytar)` 在 `setSecret` 之前安装 + 断言值落进假后端）。
+
 ## 新写测试要遵守的规则
 
 - 用户数据目录一律经 `paths.ts` 的解析函数取（`resolveUserDataDir()` / `resolveDbPath()` / …），**不要自己拼 `~/.momo-studio` 或 `os.homedir()`**——拼出来的路径绕开隔离。
