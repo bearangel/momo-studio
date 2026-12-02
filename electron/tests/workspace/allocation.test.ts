@@ -70,6 +70,16 @@ describe('workspace/allocation', () => {
     expect(alloc.tools).toEqual(['read_file']);
   });
 
+  // D17：写入行数是「要不要触发重配置」的判据——幂等重复必须回 0（否则 IPC 会
+  // 抬代际、杀光在线成员的预热进程）
+  it('addAllocation / removeAllocation 返回实际写入行数（0 = 无变更）', () => {
+    seedWorkspace('ws-1');
+    expect(addAllocation('ws-1', 'tool', 'read_file')).toBe(1);
+    expect(addAllocation('ws-1', 'tool', 'read_file')).toBe(0); // 幂等重复
+    expect(removeAllocation('ws-1', 'tool', 'read_file')).toBe(1);
+    expect(removeAllocation('ws-1', 'tool', 'read_file')).toBe(0); // 本就不存在
+  });
+
   it('removeAllocation 移除单条且不影响其他', () => {
     seedWorkspace('ws-1');
     addAllocation('ws-1', 'tool', 'read_file');

@@ -56,7 +56,9 @@ const {
       deleteDefinition: vi.fn(async () => ({ stoppedInstanceIds: [] })),
       updateAgentDefinition: vi.fn<() => unknown>(() => ({})),
       createCustomDef: vi.fn<() => unknown>(() => ({})),
-      reconfigureRunningInstancesByDefinition: vi.fn(async () => []),
+      // fire-and-forget 拆分（D18）：先取候选清单、再后台重配置
+      listReconfigurableInstanceIdsByDefinition: vi.fn<() => string[]>(() => []),
+      reconfigureInstanceRuntimes: vi.fn(async () => []),
     },
     teamMocks: {
       listTeams: vi.fn<() => unknown[]>(() => []),

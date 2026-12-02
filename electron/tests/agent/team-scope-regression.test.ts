@@ -169,8 +169,8 @@ import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 // 这两个 import 必须保持在最前（紧跟 storage/db）——start-chain 的注册表绑定依赖模块
 // 物化次序，见上方 mock 处的踩坑记录 ①；动 import 顺序前先读那段注释。
 // 其中 ensureMemberRuntime 在本文件没有值引用——import 刻意保留以固化上面的物化
-// 次序，勿按「未使用」告警删除（T3 测试卫生裁定：加注释说明而非删除）。
-import { ensureMemberRuntime } from '../../src/main/agent/start-chain';
+// 次序，勿删除（`_` 前缀别名 = 规则允许的「故意不消费」，物化次序不变）。
+import { ensureMemberRuntime as _ensureMemberRuntime } from '../../src/main/agent/start-chain';
 import {
   createTaskDrivenRuntime,
   reconfigureMemberRuntime,

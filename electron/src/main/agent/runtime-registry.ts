@@ -64,9 +64,10 @@ const scopeConfigs = new Map<string, AgentRuntimeOpts>();
 /** 每运行键的在途重配置串行链（后发起者赢，2026-12-02 评审 Important 1）：同键
  *  重配置重叠时后发起者排在前一次落定之后——重算读到的 DB 快照不早于前一次的
  *  写入，scopeConfigs 写入次序与发起次序一致（否则先发起者的慢 resolveApiKey 会
- *  把旧配置后写，池里常驻比 DB 旧的配置直到下一次变更才自愈）。run 不 reject
- * （失败在 doReconfigureScope 内按 D3 只 warn），链不断。 */
-const scopeReconfigureChains = new Map<string, Promise<void>>();
+ *  把旧配置后写，池里常驻比 DB 旧的配置直到下一次变更才自愈）。链环带结构性防御
+ *  （D20：`prev.then(runIt, runIt)`）——前一环无论落定还是拒绝，后一环照跑，
+ *  不断链不依赖被调方的 catch-all；单个作用域的重算失败仍只 warn（D3）。 */
+const scopeReconfigureChains = new Map<string, Promise<unknown>>();
 
 /** modelProviderId → ProviderTokenBucket（LLM 限流共享桶） */
 export const providerBuckets = new Map<string, ProviderTokenBucket>();
@@ -374,7 +375,7 @@ export function liveScopesOfTeam(teamId: string): RuntimeScope[] {
 // 调用点分类规则（设计 §3.3 / D1）：只有 AGENT_CONFIG 变了的路径走这里；
 // AgentRunner 构造参数（agentUserId / workspaceId / workspaceDir）变了的路径
 // 仍走 stopAgentRuntime（这三者今天没有可变的写路径）；撤销类变更（停用插件）
-// 仍停（D5）。
+// 仍停（D9）。
 
 /**
  * 重算某作用域的 AGENT_CONFIG 并喂给它的池（runner / 注册表键不动）。
@@ -386,29 +387,35 @@ export function liveScopesOfTeam(teamId: string): RuntimeScope[] {
  * 「新配置、旧代际」的子进程（只是归还时被多销毁一次，无害）；反过来会出现
  * 「旧配置、新代际」的子进程常驻池中，那是真 bug。
  * 未建立的作用域不处理（首次拉起自然读到新配置）；重算失败只 warn（旧代际继续
- * 服务，下次拉起 / 下次换配置自愈，run 不 reject 链不断）；每个 await 之后复核
- * 池仍在册——期间作用域已被停止 / 解散即放弃后续步骤（配合 WarmPool 终态，
+ * 服务，下次拉起 / 下次换配置自愈，链不断），并**如实返回失败**（D19：返回 false
+ * ——调用方据此给 LLM 可见结果附 notice，不谎报「已重配置」）；每个 await 之后
+ * 复核池仍在册——期间作用域已被停止 / 解散即放弃后续步骤（配合 WarmPool 终态，
  * 不会留下幽灵进程）。
+ *
+ * @returns true = 该作用域已按新配置重配（或本来就没有活运行时，无需重配）；
+ *   false = 重算 / 换芯失败，旧代际继续服务
  */
-export async function reconfigureScopeRuntime(scope: RuntimeScope): Promise<void> {
+export async function reconfigureScopeRuntime(scope: RuntimeScope): Promise<boolean> {
   const key = runtimeKey(scope);
-  const run = (scopeReconfigureChains.get(key) ?? Promise.resolve()).then(() =>
-    doReconfigureScope(scope),
-  );
+  // 链环结构性防御（D20）：前一环无论落定还是拒绝，后一环照跑——不断链不再
+  // 依赖被调方的 catch-all
+  const prev = scopeReconfigureChains.get(key) ?? Promise.resolve();
+  const runIt = (): Promise<boolean> => doReconfigureScope(scope);
+  const run = prev.then(runIt, runIt);
   scopeReconfigureChains.set(key, run);
   try {
-    await run;
+    return await run;
   } finally {
     // 链尾出清：仅当自己仍是链尾时摘键（期间又有新发起则保留新链尾）
     if (scopeReconfigureChains.get(key) === run) scopeReconfigureChains.delete(key);
   }
 }
 
-/** 同键串行链的执行体（reconfigureScopeRuntime 的排队段）。 */
-async function doReconfigureScope(scope: RuntimeScope): Promise<void> {
+/** 同键串行链的执行体（reconfigureScopeRuntime 的排队段）。返回是否成功（D19）。 */
+async function doReconfigureScope(scope: RuntimeScope): Promise<boolean> {
   const key = runtimeKey(scope);
   const pool = agentWarmPools.get(key);
-  if (!pool) return; // 未建立的作用域首次拉起自然读到新配置
+  if (!pool) return true; // 未建立的作用域首次拉起自然读到新配置——无需重配即成功
   try {
     // 动态 import 打破 start-chain ↔ runtime-registry 回环（resource-ops-bridge 同款
     // 纪律）。必须是「调用期」动态 import：start-chain 静态 import 本模块，若本模块
@@ -417,7 +424,7 @@ async function doReconfigureScope(scope: RuntimeScope): Promise<void> {
     const { buildMemberRuntimeOpts } = await import('./start-chain');
     const newOpts = await buildMemberRuntimeOpts(scope.instanceId, scope.teamId);
     // await 之后复核：期间该作用域已被停止 / 解散（不在册）→ 放弃，不凭空喂配置
-    if (agentWarmPools.get(key) !== pool) return;
+    if (agentWarmPools.get(key) !== pool) return true;
     scopeConfigs.set(key, newOpts); // 先写配置（D4——顺序不可反）
     await pool.reconfigure(); // 再抬代际
     // 之后同样复核池仍在册（不在也无妨：reconfigure 自身不再依赖注册表——
@@ -425,20 +432,26 @@ async function doReconfigureScope(scope: RuntimeScope): Promise<void> {
     if (agentWarmPools.get(key) !== pool) {
       logger.info('重配置完成时作用域已不在册（期间被停止，终态池兜底）', { key });
     }
+    return true;
   } catch (err) {
     logger.warn('运行时重配置失败（旧代际继续服务）', {
       key,
       error: err instanceof Error ? err.message : String(err),
     });
+    return false;
   }
 }
 
 /** 该成员的全部活作用域逐个重配置（每个作用域按自己的 teamId 重算——团队作用域
- *  保留团队能力；顺序处理，单个作用域失败只 warn、继续其余） */
-export async function reconfigureMemberRuntime(instanceId: string): Promise<void> {
+ *  保留团队能力；顺序处理，单个作用域失败只 warn、继续其余）。
+ *  @returns 失败的作用域键清单（D19：空数组 = 全部成功；调用方据此附 notice） */
+export async function reconfigureMemberRuntime(instanceId: string): Promise<string[]> {
+  const failed: string[] = [];
   for (const scope of liveScopesOfMember(instanceId)) {
-    await reconfigureScopeRuntime(scope);
+    const ok = await reconfigureScopeRuntime(scope);
+    if (!ok) failed.push(runtimeKey(scope));
   }
+  return failed;
 }
 
 /** 某团队的全部活作用域逐个重配置（D8：只认注册表活作用域，不按 team_members 推导） */
@@ -532,15 +545,16 @@ function armTeamScopeIdleTimer(scope: RuntimeScope): void {
 
 /**
  * agent 停止触发源（AL-R21）：stopAgentRuntime 的必填参。
- * 停止 runtime 不只由用户「停止」触发——插件停用重载 / 定义删除 / 团队解散等
- * 系统动作同样走这里，而在途链的止损回执必须如实归因（系统触发
- * 写「已被系统重启（原因）」，用户触发沿用「用户已主动停止」W4 正文）。
+ * 停止 runtime 不只由用户「停止」触发——插件停用 / 插件重载 / 团队解散等系统动作
+ * 同样走这里，而在途链的止损回执必须如实归因（系统触发写「已被系统重启（原因）」，
+ * 用户触发沿用「用户已主动停止」W4 正文）。定义删除 / 成员移除走的是用户动作
+ * （`by: 'user'`），不是系统触发。
  * 配置类变更自 2026-12-02 池内换芯起不再停止运行时（改接 reconfigure* 入口）。
  */
 export interface AgentStopTrigger {
   /** 触发方：user = 用户动作（停止按钮 / 移除成员 / 删除定义）；system = 系统动作 */
   by: 'user' | 'system';
-  /** 简短中文原因（系统触发时进止损回执与任务暂停原因，如「插件重载」「定义删除」「团队解散」；用户动作的原因不进文案——W4 正文按触发方区分） */
+  /** 简短中文原因（系统触发时进止损回执与任务暂停原因，如「插件停用」「插件重载」「团队解散」；用户动作的原因不进文案——W4 正文按触发方区分） */
   cause: string;
 }
 
@@ -549,7 +563,8 @@ export interface AgentStopTrigger {
  * 作用域（团队解散等真停止）。与 AL-R21 的 trigger 必填同款——判别联合
  * 用类型逼出全部调用点逐个声明语义，防「停一个作用域误停全部 / 停成员留半个」。
  * 配置类变更不走这里（2026-12-02 池内换芯设计 §3.3——改接 reconfigure* 入口），
- * 本入口只留给真正的停止：用户停止 / 成员移除 / 定义删除 / 团队解散 / 插件停用重载。
+ * 本入口只留给真正的停止：用户停止 / 成员移除 / 定义删除（用户动作）、插件停用 /
+ * 插件重载 / 团队解散（系统动作）。
  */
 export type AgentStopTarget =
   | { kind: 'member'; instanceId: string }

@@ -605,25 +605,43 @@ export async function updateAgentApiKey(instanceId: string, newKey: string): Pro
   await setSecret(llmApiKeyRef(instanceId), newKey);
 }
 
+/** 取某定义当前的「在跑」候选实例清单（在线成员，按 opts 豁免发起者）——只读、
+ *  不重配置。`agent:updateDefinition` 用它先取候选清单，再后台发起重配置
+ *  （fire-and-forget，D18：IPC 不等握手；返回给 renderer 的候选清单即本函数结果）。 */
+export function listReconfigurableInstanceIdsByDefinition(
+  definitionId: string,
+  opts?: { excludeInstanceId?: string },
+): string[] {
+  const candidates: string[] = [];
+  for (const instanceId of listRunningInstanceIdsByDefinition(definitionId)) {
+    if (opts?.excludeInstanceId !== undefined && instanceId === opts.excludeInstanceId) continue;
+    if (isAgentRunning(instanceId)) candidates.push(instanceId);
+  }
+  return candidates;
+}
+
+/** 对给定实例清单逐个池内重配置（顺序处理；单个失败只 warn、继续其余——失败由
+ *  runtime-registry 按作用域留痕并回传，这里不中断清单）。返回已发起重配置的清单。 */
+export async function reconfigureInstanceRuntimes(instanceIds: readonly string[]): Promise<string[]> {
+  const reconfigured: string[] = [];
+  for (const instanceId of instanceIds) {
+    // 配置变更只进 AGENT_CONFIG——池内重配置（2026-12-02 设计 §3.3），
+    // 真正的停止只留给成员移除 / 定义删除（cascadeRemoveDefinition）等路径
+    await reconfigureMemberRuntime(instanceId);
+    reconfigured.push(instanceId);
+  }
+  return reconfigured;
+}
+
 /** 配置变更某定义后，重配置该定义的全部运行中实例（2026-12-02 池内换芯设计
  *  §3.3——定义编辑后的停机语义已退役，改为池内重配置）：
- *  对每个 isAgentRunning 的实例执行 reconfigureMemberRuntime（池内换芯——在跑
- *  回合不受影响、下一轮生效；不再停机、last_running 不动），返回处理过的实例 id。
+ *  取候选清单（在线成员）后逐个 `reconfigureMemberRuntime`（池内换芯——在跑
+ *  回合不受影响、下一轮生效；不再停机、last_running 不动），返回已尝试的实例 id。
  *  opts.excludeInstanceId：豁免该实例——会话内自改场景发起者正等 op 回包，
  *  由调用方的 callerReconfigureNow 即时重配置并发 'next-turn'。 */
 export async function reconfigureRunningInstancesByDefinition(
   definitionId: string,
   opts?: { excludeInstanceId?: string },
 ): Promise<string[]> {
-  const reconfigured: string[] = [];
-  for (const instanceId of listRunningInstanceIdsByDefinition(definitionId)) {
-    if (opts?.excludeInstanceId !== undefined && instanceId === opts.excludeInstanceId) continue;
-    if (isAgentRunning(instanceId)) {
-      // 配置变更只进 AGENT_CONFIG——池内重配置（2026-12-02 设计 §3.3），
-      // 真正的停止只留给成员移除 / 定义删除（cascadeRemoveDefinition）等路径
-      await reconfigureMemberRuntime(instanceId);
-      reconfigured.push(instanceId);
-    }
-  }
-  return reconfigured;
+  return reconfigureInstanceRuntimes(listReconfigurableInstanceIdsByDefinition(definitionId, opts));
 }

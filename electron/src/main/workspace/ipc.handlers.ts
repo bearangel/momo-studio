@@ -154,7 +154,10 @@ export function registerAllocationHandlers(): void {
   ipcMain.handle(
     'allocation:add',
     async (_evt, workspaceId: string, type: CapabilityType, ref: string) => {
-      addAllocation(workspaceId, type, ref);
+      const changes = addAllocation(workspaceId, type, ref);
+      // D17：幂等重复（写 0 行）时跳过重配置——否则无效变更也会抬代际、杀光
+      // 在线成员的预热进程
+      if (changes === 0) return;
       // 写成功后重配置在线成员（后台进行不阻塞 IPC）；失败只 warn 留痕（分配已写入，
       // 下次派发自然拉起新配置兜底）
       void reconfigureWorkspaceRuntime(workspaceId).catch((err) =>
@@ -171,8 +174,10 @@ export function registerAllocationHandlers(): void {
   ipcMain.handle(
     'allocation:remove',
     async (_evt, workspaceId: string, type: CapabilityType, ref: string) => {
-      removeAllocation(workspaceId, type, ref);
-      // 同 addAllocation：生效与失效同通道
+      const changes = removeAllocation(workspaceId, type, ref);
+      // 同 addAllocation：D17 删 0 行（本就不存在）时跳过重配置
+      if (changes === 0) return;
+      // 生效与失效同通道
       void reconfigureWorkspaceRuntime(workspaceId).catch((err) =>
         logger.warn('工作空间能力分配变更后的重配置失败（分配已写入）', {
           workspaceId,

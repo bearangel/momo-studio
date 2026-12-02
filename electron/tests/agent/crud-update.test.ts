@@ -22,7 +22,8 @@ vi.mock('../../src/main/agent/runtime-status', () => ({
 }));
 vi.mock('../../src/main/agent/runtime-registry', () => ({
   stopAgentRuntime: vi.fn(),
-  reconfigureMemberRuntime: vi.fn(),
+  // 返回形状对齐生产（D19：失败的作用域键清单，空 = 全部成功）
+  reconfigureMemberRuntime: vi.fn(async (): Promise<string[]> => []),
 }));
 
 const tmpRoot = path.join(os.tmpdir(), `ap-crud-update-${Date.now()}`);

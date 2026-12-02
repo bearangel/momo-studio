@@ -16,7 +16,7 @@
 // | 4 | 在途 warm 晚孵的旧代际被清 | 同上「锁 4：在途 warm 晚于代际自增孵出的 child 标旧代际——reconfigure 等在途 warming 后清掉」 |
 // | 5 | `destroyAll` 终态 | 同上「锁 5：destroyAll 终态——在途 warm 晚到的 child 被 kill 不入池；acquire 抛「已销毁」」「锁 5b：冷启动 acquire 挂起时 destroyAll——…」「锁 5c：destroyAll 后 releaseResident 直接销毁、不入常驻表」 |
 // | 6 | `reconfigureMemberRuntime` 各活作用域按自己的 teamId 重算、runner 不变 | tests/agent/runtime-reconfigure.test.ts「锁 6：成员三个活作用域各按自己的 teamId 重算——runner 对象不变，补预热的新配置各归各队」 |
-// | 7 | 回合在跑时重配置：不杀、归还销毁、下回合新配置 | 同上「锁 7：回合在跑时重配置——子进程未被 kill；归还即销毁（旧代际）；下一回合新配置」+ tests/agent/team-capability-reconfigure.test.ts「(b) 回合在跑：重配置绝不 mid-turn 杀在跑回合；归还即销毁（旧代际）；下一回合新配置」；旧代际泄漏专项（含并发 acquire 拿新代际）→ 缺口 B（本文件） |
+// | 7 | 回合在跑时重配置：不杀、归还销毁、下回合新配置 | 同上「锁 7：回合在跑时重配置——子进程未被 kill；归还即销毁（旧代际）；下一回合新配置」+ tests/agent/team-capability-reconfigure.test.ts「(b) 回合在跑：重配置绝不 mid-turn 杀在跑回合；归还即销毁（旧代际）；下一回合新配置」；旧代际泄漏专项（含并发 acquire 拿新代际）→ 缺口 B（本文件）。注：锁 7 的「归还即销毁」走的是 `release` 路径（回合子进程非常驻条目），代际归因在缺口 B（常驻借出的归还路径）单列 |
 // | 8 | 自改类 op 立即重配置、不再等归零边沿；'next-turn' 返回值不变 | tests/agent/runtime-reconfigure.test.ts「锁 8：updateCapabilities 自改路径——立即重配置、不再停机（effectiveFrom next-turn）」（resource-ops 成员分支自改处）；定义级分支：tests/agent/resource-ops-restart.test.ts「updateProfile 自改（caller 是该 def 的运行成员）：即时重配置 + next-turn（不再等归零边沿）」「updateCapabilities definition 分支自改：豁免批量重配置 + 即时重配置（effectiveFrom next-turn）」 |
 // | 9 | 成员能力 / 模型变更、改定义三条路径不再 stopAgentRuntime | tests/agent/runtime-reconfigure.test.ts「锁 9a：updateCapabilities 他人在跑——重配置不停机（restarted: true、last_running 不变）」「锁 9b：agent:updateDefinition（crud 改定义路径）——不再停机，返回 stoppedInstanceIds: [] + reconfiguredInstanceIds」 |
 // | 10 | 插件停用 / 重载仍停；默认 agent 切换不重启 | 插件停用：tests/plugin/setenabled-rebuild.test.ts「停用 → 重建该 ws 成员 + 该插件 MCP 池失效」「停用清池次序锁（终审 I-2 修复锁，spec §7.2）：stop 全部成员 → invalidate → start」；重载：tests/plugin/reload.test.ts「启用 workspace 存在 → 对该 workspace 的运行实例 stop→start（Review Focus #4）」；默认 agent：tests/agent/runtime-reconfigure.test.ts「锁 10b：切换默认 agent 的 IPC 不再重启任何运行时（D8）」 |
@@ -222,6 +222,7 @@ import {
 import { baseScope, runtimeKey } from '../../src/main/agent/runtime-scope';
 import { buildSpawnOpts } from '../../src/main/agent/spawn-helpers';
 import type { AgentRuntimeOpts } from '../../src/main/agent/runtime-config';
+import type { UpdateCapabilitiesResult } from '../../src/main/agent/resource-ops';
 import type { AgentDefinition } from '../../src/main/agent/types';
 
 // 注册一次即可；用例从 ipcHandlers Map 取回调（缺口 A 只需 workspace 的 allocation 通道）
@@ -759,8 +760,8 @@ describe('缺口 F：重算失败只 warn、不断链', () => {
     // 抛一次后自动清空，排在后面的同键重算读到恢复后的状态）
     startChainGate.failFor = { teamId: T1, message: '供应商行已被删除（测试注入）' };
     const mark = spawned.length;
-    // 不上抛：成员级重配置把单作用域失败吞在 warn 里（D3）
-    await expect(reconfigureMemberRuntime(m1)).resolves.toBeUndefined();
+    // 不上抛：成员级重配置把单作用域失败吞在 warn 里（D3），并如实回传失败的作用域键（D19）
+    await expect(reconfigureMemberRuntime(m1)).resolves.toEqual([t1Key]);
 
     // warn 留痕恰好一次，且落在甲队键上
     expect(reconfigWarnCount()).toBe(1);
@@ -807,5 +808,32 @@ describe('缺口 F：重算失败只 warn、不断链', () => {
     //（成员级一次 + 本段 r1 一次）
     expect(reconfigWarnCount()).toBe(warnBeforePair + 1);
     expect(reconfigWarnCount()).toBe(2);
+  });
+});
+
+describe('缺口 G（D19）：重算失败时 LLM 可见结果如实附 notice', () => {
+  it('updateCapabilities 自改路径：buildMemberRuntimeOpts 抛错 → notice 出现、不谎报「已重配置」', async () => {
+    createTaskDrivenRuntime(await buildOpts(), baseScope(m1));
+    await agentWarmPools.get(baseScope(m1).instanceId)!.warm(m1);
+    // 甲队以外的基础作用域重算定向抛错（一次性）
+    startChainGate.failFor = { teamId: null, message: '供应商行已被删除（测试注入）' };
+
+    // 动态 import：与文件其余用例同一纪律——不在求值期牵动模块图
+    const { executeResourceOp } = await import('../../src/main/agent/resource-ops');
+    const r = (await executeResourceOp(
+      'updateCapabilities',
+      { agent: m1, add: { mcps: ['github'] } },
+      WS,
+      undefined,
+      { background: false, callerInstanceId: m1 },
+    )) as UpdateCapabilitiesResult;
+
+    // 字段契约不变（D10）：'next-turn' 仍真；失败如实经 notice 透出（D19）
+    expect(r.effectiveFrom).toBe('next-turn');
+    expect(r.notice).toBe('部分作用域重配置失败（见主进程日志），下一回合可能仍是旧配置');
+    // 失败确实走了 warn 留痕（notice 不是凭空贴的）
+    expect(reconfigWarnCount()).toBe(1);
+    // 零停机语义不受失败影响：runner 对象不变、成员仍在跑
+    expect(lastRunningOf(m1)).toBe(1);
   });
 });

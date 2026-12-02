@@ -35,7 +35,8 @@ import {
   getDefinitionImpact,
   updateAgentDefinition,
   createCustomDef,
-  reconfigureRunningInstancesByDefinition,
+  listReconfigurableInstanceIdsByDefinition,
+  reconfigureInstanceRuntimes,
 } from './crud';
 import {
   createTeam,
@@ -275,15 +276,26 @@ export function registerAgentHandlers(): void {
         thinkingJson: input.thinkingJson,
         deniedTools: input.deniedTools,
       });
-      // 定义级配置变更（2026-12-02 池内换芯设计 §3.3 / D10）：运行实例池内
+      // 定义级配置变更（2026-12-02 池内换芯设计 §3.3 / D10 / D18）：运行实例池内
       // 重配置、不再停机——stoppedInstanceIds 恒空数组（字段名保留，renderer
-      // 契约不变），实际处理过的实例经 reconfiguredInstanceIds 返回
-      const reconfigured = await reconfigureRunningInstancesByDefinition(input.id);
-      if (reconfigured.length > 0) {
-        logger.info('Agent 定义更新，已重配置运行中实例', { id: input.id, reconfigured: reconfigured.length });
+      // 契约不变）；reconfiguredInstanceIds 返回**候选**清单（在线成员），重配置
+      // 已发起、不等待握手（与 team:addCapability 同款 fire-and-forget——IPC 不
+      // 被 keytar / 子进程 spawn 拖住；失败按作用域 warn 留痕，下一次变更自愈）
+      const candidates = listReconfigurableInstanceIdsByDefinition(input.id);
+      void reconfigureInstanceRuntimes(candidates).catch((err) => {
+        logger.warn('Agent 定义更新后的重配置失败（定义已写入）', {
+          id: input.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+      if (candidates.length > 0) {
+        logger.info('Agent 定义更新，已发起运行中实例重配置（不等待握手）', {
+          id: input.id,
+          candidates: candidates.length,
+        });
       }
       // P4 Task 4：定义更新成功 → 广播资源目录（全量重扫；非 custom def 更新无害）
-      return { definition: updated, stoppedInstanceIds: [], reconfiguredInstanceIds: reconfigured };
+      return { definition: updated, stoppedInstanceIds: [], reconfiguredInstanceIds: candidates };
     },
   );
 

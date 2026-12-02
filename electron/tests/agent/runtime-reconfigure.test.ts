@@ -456,7 +456,7 @@ describe('配置变更触发源改接（2026-12-02 设计 §3.3）', () => {
       { background: false, callerInstanceId: m1 },
     )) as UpdateCapabilitiesResult;
 
-    // 返回契约（D9）：'next-turn' 仍真；restarted 不出现
+    // 返回契约（D10）：'next-turn' 仍真；restarted 不出现
     expect(r.effectiveFrom).toBe('next-turn');
     expect(r.restarted).toBeUndefined();
     // 不再停机：runner 对象不变、last_running 保持 1（旧语义 stopAgentRuntime 会销毁 + 翻 0）
@@ -509,7 +509,7 @@ describe('配置变更触发源改接（2026-12-02 设计 §3.3）', () => {
       reconfiguredInstanceIds?: string[];
     };
 
-    // D10：字段名不变、值恒空数组；实际处理过的实例走 reconfiguredInstanceIds
+    // D10 / D18：字段名不变、值恒空数组；reconfiguredInstanceIds 是已发起重配置的候选清单
     expect(res.stoppedInstanceIds).toEqual([]);
     expect(res.reconfiguredInstanceIds).toEqual([m1]);
     // 不再停机：runner 对象不变、last_running 保持 1
@@ -538,12 +538,31 @@ describe('配置变更触发源改接（2026-12-02 设计 §3.3）', () => {
     const cfgAfterAdd = spawned.at(-1)!.runtimeConfig as unknown as AgentRuntimeOpts;
     expect(cfgAfterAdd.mcpNames).toContain('github');
 
+    // D17（add 侧）：幂等重复（INSERT OR IGNORE 写 0 行）不重配置——不抬代际、
+    // 不孵新进程（否则无效变更也会抬代际、杀光在线成员的预热进程）
+    const pool = agentWarmPools.get(baseKey)!;
+    const genBeforeDupAdd = pool.currentGeneration;
+    const markDupAdd = spawned.length;
+    await addHandler!(null, WS, 'mcp', 'github'); // 重复添加
+    // 给后台重配置（若被误触发）留出落定窗口：真实现会在几十毫秒内抬代际 / 补预热
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(pool.currentGeneration).toBe(genBeforeDupAdd);
+    expect(spawned.length).toBe(markDupAdd);
+
     // remove：同通道——新配置不再带该能力
     const mark2 = spawned.length;
     await removeHandler!(null, WS, 'mcp', 'github');
     await vi.waitFor(() => expect(spawned.length).toBeGreaterThan(mark2), { timeout: 5000 });
     const cfgAfterRemove = spawned.at(-1)!.runtimeConfig as unknown as AgentRuntimeOpts;
     expect(cfgAfterRemove.mcpNames).not.toContain('github');
+
+    // D17（remove 侧）：删 0 行（本就不存在）同样跳过重配置
+    const genBeforeDupRemove = pool.currentGeneration;
+    const markDupRemove = spawned.length;
+    await removeHandler!(null, WS, 'mcp', 'github');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(pool.currentGeneration).toBe(genBeforeDupRemove);
+    expect(spawned.length).toBe(markDupRemove);
   });
 
   it('锁 10b：切换默认 agent 的 IPC 不再重启任何运行时（D8）', async () => {

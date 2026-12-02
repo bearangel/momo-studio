@@ -2926,7 +2926,8 @@ export interface ApiSurface {
       definition: AgentDefinition;
       /** 2026-12-02 池内换芯起恒空数组（配置变更不再停机，字段名保留兼容） */
       stoppedInstanceIds: string[];
-      /** 实际被池内重配置的运行实例 id（2026-12-02 池内换芯设计 §3.3 / D10） */
+      /** 候选重配置清单 = 该定义的在线成员（2026-12-02 池内换芯设计 §3.3 / D18：
+       *  已发起池内重配置、不等待握手；失败按作用域留痕，下一次变更自愈） */
       reconfiguredInstanceIds?: string[];
     }>;
     /** 预设 agent 按需启用（spec 2026-09-22）：def 入库 + 模型 + 可选加入/设默认 */

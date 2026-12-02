@@ -11,7 +11,9 @@
 //   - evict(agentId, child)：子进程退出时从池中剔除僵尸条目（C2 清理链入口）
 //   - release()：v1 销毁该 runtime（不复用）；v2 可改为重置 + 归还
 //   - releaseResident(agentId, rt)：归还为常驻（不 kill，acquire 优先复用，
-//     上限 RESIDENT_CAP / 10min 空闲回收，spec §4.1/§4.2）
+//     上限 RESIDENT_CAP / 10min 空闲回收，spec §4.1/§4.2）；并发回合可共用同一
+//     常驻条目（借用计数，2026-12-02 设计 D16）——最后一个借者归还才武装空闲
+//     计时器、才按代际销毁
 //   - destroyAll()：进程退出或测试结束时清理所有 runtime（终态——之后不再孵化/外发）
 //   - reconfigure()：配置代际换芯（2026-12-02 设计 §3.1）——同步抬代际，清空闲
 //     旧代际条目，后台补预热；在跑回合借走的旧代际子进程归还时按代际销毁
@@ -78,12 +80,13 @@ export class WarmPool {
   /** agentId → 进行中的 warm 填充 Promise（C4：并发 warm 去重） */
   private readonly warming = new Map<string, Promise<void>>();
   /** agentId → 常驻 runtime 条目（spec §4.1：releaseResident 入表，acquire 优先复用）。
-   *  inUse = 该条目正被某个在跑回合借出（2026-12-02 设计 §3.1 规则 4）——借出条目
-   *  保留在表里（既有锁语义不变），reconfigure 据此跳过、不杀在跑回合的子进程；
-   *  release / evict 移除条目时标记随之清除 */
+   *  borrowCount = 该条目当前被几个在跑回合借出（2026-12-02 设计 D5 / D16：借出计数
+   *  而非布尔——并发回合可共用同一常驻子进程，最后一个借者归还时才重武装空闲计时器
+   *  / 才允许按代际销毁）。借出条目保留在表里（既有锁语义不变），reconfigure 据此
+   *  跳过、不杀在跑回合的子进程；release / evict / 空闲超时整体移除条目时计数随之消失 */
   private readonly residents = new Map<
     string,
-    { runtime: WarmRuntime; timer: NodeJS.Timeout; inUse: boolean }
+    { runtime: WarmRuntime; timer: NodeJS.Timeout; borrowCount: number }
   >();
   /** 常驻空闲超时（测试注入用 setResidentIdleMs 缩短） */
   private residentIdleMs = RESIDENT_IDLE_MS;
@@ -194,11 +197,11 @@ export class WarmPool {
           pid: resident.runtime.child.pid,
         });
       } else if (resident.runtime.generation !== this.generation) {
-        // 规则 2：旧代际且在跑回合正在用（inUse 为真）——只跳过、不销毁、不外发
-        //（在跑回合正在用这个子进程）；条目保留在表，归还时 releaseResident 按
-        // 代际销毁（设计 §6「reconfigure 误杀在跑回合」防线）
-        if (!resident.inUse) {
-          // 规则 2：旧代际且空闲——销毁并跳过（配置已过时，绝不外发）
+        // 规则 2：旧代际且仍在借（borrowCount > 0）——只跳过、不销毁、不外发
+        //（在跑回合正在用这个子进程）；条目保留在表，最后一个借者归还时
+        // releaseResident 按代际销毁（设计 §6「reconfigure 误杀在跑回合」防线）
+        if (resident.borrowCount === 0) {
+          // 规则 2：旧代际且无人借——销毁并跳过（配置已过时，绝不外发）
           clearTimeout(resident.timer);
           this.residents.delete(agentId);
           this.release(resident.runtime);
@@ -208,14 +211,16 @@ export class WarmPool {
           });
         }
       } else {
-        // 常驻复用（终审 C1）：只解除空闲计时，**不重新武装**——计时器的唯一
-        // 武装点是 releaseResident。回合借出期间无刷新点，重武装会让活跃回合
-        // >10min 时被父侧 SIGTERM 误杀（runtime-entry 无 SIGTERM handler →
-        // handleChildExit(null) → infra_crash 判死），重新制造本 spec 要消灭的
-        // 假失败。「借出后永不归还」的泄漏由 destroyAll/evict 兜底（已在案）。
-        // 不 replenish：常驻本身已消除本 agent 的 spawn 延迟
+        // 常驻复用（终审 C1 / 设计 D16）：借出只 +1 并解除空闲计时，**不重新武装**
+        // ——计时器的唯一武装点是 releaseResident 里「最后一个借者归还」那一刻。
+        // 回合借出期间无刷新点，重武装会让活跃回合 >10min 时被父侧 SIGTERM 误杀
+        //（runtime-entry 无 SIGTERM handler → handleChildExit(null) → infra_crash
+        // 判死），重新制造本 spec 要消灭的假失败。并发回合共用同一常驻子进程是
+        // 既有行为：谁最后归还谁负责重武装 / 按代际销毁。「借出后永不归还」的泄漏
+        // 由 destroyAll/evict 兜底（已在案）。不 replenish：常驻本身已消除本 agent
+        // 的 spawn 延迟
         clearTimeout(resident.timer);
-        resident.inUse = true; // 规则 3：借出标记——reconfigure 据此跳过在跑回合
+        resident.borrowCount += 1; // 规则 3 / D16：借出计数——reconfigure 据此跳过
         return resident.runtime;
       }
     }
@@ -285,6 +290,12 @@ export class WarmPool {
    * 归还为常驻（spec §4.1）：不 kill，入 residents 表并武装空闲超时计时器；
    * 下次同 agent 的 acquire 直接复用。表已满 RESIDENT_CAP 时降级为
    * release 销毁（实施裁定 1：保内存上限，续跑靠冷启动 + history_prefix）。
+   *
+   * 多借语义（2026-12-02 设计 D16）：并发回合可共用同一个常驻条目，acquire 每借出
+   * 一次计数 +1。归还时若归还的正是当前常驻条目且还有别的借者（计数 > 1）→ 只 −1
+   * 后返回：**不**重武装空闲计时器（还有回合在用它）、**不**销毁；最后一个借者归还
+   * （减到 0）时才走下面的代际判定 / 入表武装。计数不单独复位——条目被整体移除
+   * （release / evict / destroyAll / 空闲超时）时它随条目一起消失。
    */
   releaseResident(agentId: string, runtime: WarmRuntime): void {
     // 终态池不再接收归还（规则 5）：在跑回合越过 destroyAll 归还的子进程直接
@@ -293,9 +304,16 @@ export class WarmPool {
       this.release(runtime);
       return;
     }
+    // 规则 4 / D16：同一常驻条目的多借归还——计数仍 > 0 时只 −1，不武装、不杀
+    const current = this.residents.get(agentId);
+    if (current && current.runtime === runtime && current.borrowCount > 1) {
+      current.borrowCount -= 1;
+      return;
+    }
     // 规则 4（设计 §3.1）：旧代际 runtime 归还即销毁——不放回常驻表。旧代际
     // 子进程的配置已过时，复用会让下一回合跑在旧配置上（设计 §6「旧代际泄漏」
-    // 防线：换配置后在跑回合借走的子进程从这里收口）
+    // 防线：换配置后在跑回合借走的子进程从这里收口）。走到这里的旧代际条目
+    // 已无其他借者（多借分支在上面提前返回）
     if (runtime.generation !== this.generation) {
       logger.info('旧代际 runtime 归还即销毁', {
         agentId,
@@ -324,12 +342,18 @@ export class WarmPool {
       this.release(runtime);
     }, this.residentIdleMs);
     timer.unref?.();
-    this.residents.set(agentId, { runtime, timer, inUse: false }); // 规则 3：入表即复位借出标记
+    // 规则 3 / D16：入表即无借者（计数 0），空闲计时器从这里武装
+    this.residents.set(agentId, { runtime, timer, borrowCount: 0 });
   }
 
   /** 当前常驻 runtime 数。测试 + 监控用。 */
   residentCount(): number {
     return this.residents.size;
+  }
+
+  /** 指定 agent 常驻条目的当前借用计数（无条目 = 0）。测试 + 监控用。 */
+  residentBorrowCount(agentId: string): number {
+    return this.residents.get(agentId)?.borrowCount ?? 0;
   }
 
   /** 调整常驻空闲超时（测试注入用）。 */
@@ -399,8 +423,9 @@ export class WarmPool {
    *      产出或外发旧代际子进程（代际在 spawn 开始时捕获，规则 1）
    *   2. 等在途的 warming（所有 agentId）——fill 落定后其条目才可达、可清；
    *      不等会出现「清完又被旧代际 fill 写回」的漏清（设计 §6 风险防线）
-   *   3. 清掉**所有 agentId** 下旧代际且未被借出的预热条目与常驻条目（kill）；
-   *      在跑回合借走的常驻条目（inUse）不动——归还时 releaseResident 按代际销毁
+   *   3. 清掉**所有 agentId** 下旧代际且无人借的预热条目与常驻条目（kill）；
+   *      在跑回合借走的常驻条目（borrowCount > 0）不动——最后一个借者归还时
+   *      releaseResident 按代际销毁
    *   4. 对所有 agentId 后台补预热（不等待，D7）——调用方拿到「代际已换」即可，
    *      下一个回合若撞上空池就现孵
    * 幂等：连续两次 reconfigure 只是代际再 +1。
@@ -434,9 +459,10 @@ export class WarmPool {
       if (next.length !== pool.length) this.pools.set(agentId, next);
     }
     for (const resident of this.residents.values()) {
-      if (resident.runtime.generation !== this.generation && !resident.inUse) {
-        // release 自带「清计时器 + 移出常驻表 + kill」；在借条目（inUse）跳过
-        // 不杀，归还时 releaseResident 按代际销毁（设计 §6「误杀在跑回合」防线）
+      // 规则 2 / D16：只杀无人借的旧代际条目（borrowCount === 0）；在借条目
+      // （计数 > 0）跳过不杀——最后一个借者归还时 releaseResident 按代际销毁
+      //（release 自带「清计时器 + 移出常驻表 + kill」，此处条件即「可以杀」）
+      if (resident.runtime.generation !== this.generation && resident.borrowCount === 0) {
         this.release(resident.runtime);
       }
     }

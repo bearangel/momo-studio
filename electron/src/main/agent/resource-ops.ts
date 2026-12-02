@@ -486,10 +486,11 @@ export interface UpdateCapabilitiesResult {
   appliedTo: 'member' | 'definition';
   changed: { adds: string[]; removes: string[] };
   effective: { tools: string[]; mcps: string[]; skills: string[]; deniedTools: string[]; grantedPlugin: string[] };
-  /** true = 运行时已池内重配置（2026-12-02 设计 D9：字段名与值不变，不再停机） */
+  /** true = 运行时已池内重配置（2026-12-02 设计 D10：字段名与值不变，不再停机） */
   restarted?: boolean;
   needsRestart?: boolean;
   effectiveFrom?: 'next-turn';
+  /** 部分作用域重配置失败时的如实提示（D19）——字段可加，D10 允许 */
   notice?: string;
   /**
    * OBS-1：目标是「有效成员 >1 会话」的 leader 且本次重配置（或 deferred
@@ -534,6 +535,11 @@ function pluginGrantedFrom(merged: MergedCapabilities, addedPluginTools: string[
   const candidates = [...new Set([...merged.tools.filter((r) => r.startsWith('plugin:')), ...addedPluginTools])];
   return candidates.filter((p) => !toolRefMatches(p, merged.deniedTools));
 }
+
+/** 重配置部分失败时的 LLM 可见提示（D19：如实告知，不谎报「已重配置」）。
+ *  失败详情在主进程日志（按作用域 key warn 留痕），这里只给结论与后果。 */
+const RECONFIG_PARTIAL_FAILURE_NOTICE =
+  '部分作用域重配置失败（见主进程日志），下一回合可能仍是旧配置';
 
 /** 发起者豁免时的即时重配置（2026-12-02 池内换芯设计 §3.3——原 respawn-on-idle
  *  归零边沿已退役）：caller 是该定义的运行成员 → 动态 import 池内重配置并返回
@@ -694,24 +700,29 @@ async function opUpdateCapabilities(
   const mergedAfter = mergeCapabilities(def, alloc, newDeltas);
   const grantedAfter = pluginGrantedFrom(mergedAfter, newDeltas.addedPluginTools);
 
-  // restart 三行接线（2026-12-02 池内换芯设计 §3.3 / D9，仅 member 分支）：
+  // restart 三行接线（2026-12-02 池内换芯设计 §3.3 / D10，仅 member 分支）：
   // 配置变更不再停机——自改与他人一律池内重配置；restarted 含义 = 运行时已重配置
   let restarted: boolean | undefined;
   let needsRestart: boolean | undefined;
   let effectiveFrom: 'next-turn' | undefined;
+  // D19：重算失败时如实附 notice（此前 restarted / 'next-turn' 会在 keytar 失败
+  // 或 def 无 provider 时对 agent 说谎）
+  let reconfigNotice: string | undefined;
   if (restart === 'deferred') {
     needsRestart = true;
   } else if (ctx?.callerInstanceId === member.instanceId) {
     // 自改：绝不 mid-call 杀自己——池内重配置（在跑回合跑完旧配置，下一轮生效）
     const { reconfigureMemberRuntime } = await import('./runtime-registry');
-    await reconfigureMemberRuntime(member.instanceId);
+    const failed = await reconfigureMemberRuntime(member.instanceId);
+    if (failed.length > 0) reconfigNotice = RECONFIG_PARTIAL_FAILURE_NOTICE;
     effectiveFrom = 'next-turn';
   } else if (isAgentRunning(member.instanceId)) {
     // 他人在跑：池内重配置（新配置下一轮生效；在跑回合不中断）。
     // 动态 import 打破 runtime-registry → runtime-spawner → resource-ops-bridge →
     // 本模块 回环
     const { reconfigureMemberRuntime } = await import('./runtime-registry');
-    await reconfigureMemberRuntime(member.instanceId);
+    const failed = await reconfigureMemberRuntime(member.instanceId);
+    if (failed.length > 0) reconfigNotice = RECONFIG_PARTIAL_FAILURE_NOTICE;
     restarted = true;
   } else {
     needsRestart = false;
@@ -749,6 +760,7 @@ async function opUpdateCapabilities(
     ...(restarted !== undefined && { restarted }),
     ...(needsRestart !== undefined && { needsRestart }),
     ...(effectiveFrom !== undefined && { effectiveFrom }),
+    ...(reconfigNotice !== undefined && { notice: reconfigNotice }),
     ...(dispatchNotice !== undefined && { dispatchNotice }),
     otherWorkspaceMembers: otherWs.n,
   };
@@ -758,7 +770,7 @@ async function opUpdateCapabilities(
 //    builtin 只读保护；写后运行实例池内重配置、不再停机，无 restart 接线故不需要 ctx）──
 
 /** update_profile 返回（definition=写后读回行；stoppedInstances=已重配置实例数，
- *  字段名保持原名——2026-12-02 设计 D9） */
+ *  字段名保持原名——2026-12-02 设计 D10） */
 export interface UpdateProfileResult {
   definition: AgentDefinition;
   stoppedInstances: number;

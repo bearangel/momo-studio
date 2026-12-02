@@ -53,22 +53,25 @@ export function getAllocation(workspaceId: string): WorkspaceAllocation {
 /**
  * 为某 workspace 增加一条能力分配。
  * 使用 INSERT OR IGNORE：重复添加同一能力是幂等的（主键冲突时静默跳过）。
+ * @returns 实际写入行数（0 = 幂等重复，调用方据此跳过重配置——D17）
  */
-export function addAllocation(workspaceId: string, type: CapabilityType, ref: string): void {
+export function addAllocation(workspaceId: string, type: CapabilityType, ref: string): number {
   const db = getDb();
-  db.prepare(
+  const res = db.prepare(
     'INSERT OR IGNORE INTO workspace_allocations (workspace_id, capability_type, capability_ref) VALUES (?, ?, ?)',
   ).run(workspaceId, type, ref);
-  logger.info('能力分配已添加', { workspaceId, type, ref });
+  if (res.changes > 0) logger.info('能力分配已添加', { workspaceId, type, ref });
+  return res.changes;
 }
 
 /**
  * 移除某 workspace 的一条能力分配。
  * 不存在时 DELETE 不会报错，故无需额外守卫。
+ * @returns 实际删除行数（0 = 本就不存在，调用方据此跳过重配置——D17）
  */
-export function removeAllocation(workspaceId: string, type: CapabilityType, ref: string): void {
+export function removeAllocation(workspaceId: string, type: CapabilityType, ref: string): number {
   const db = getDb();
-  db.prepare(
+  return db.prepare(
     'DELETE FROM workspace_allocations WHERE workspace_id = ? AND capability_type = ? AND capability_ref = ?',
-  ).run(workspaceId, type, ref);
+  ).run(workspaceId, type, ref).changes;
 }

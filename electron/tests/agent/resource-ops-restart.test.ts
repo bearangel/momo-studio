@@ -79,7 +79,7 @@ function lastRunningOf(instanceId: string): number {
 describe('定义级配置变更 → 池内重配置、不再停机（2026-12-02 设计 §3.3）', () => {
   it('updateProfile 正值路径（目标在跑、caller 缺席）：不再停机——last_running 保持 1，计数仍返回', async () => {
     const r = (await executeResourceOp('updateProfile', { agent: 'mem-1', name: '新名' }, 'ws-x')) as UpdateProfileResult;
-    // D9：计数字段保持原名，值 = 已重配置的运行实例数
+    // D10：计数字段保持原名，值 = 已重配置的运行实例数
     expect(r.stoppedInstances).toBe(1);
     // 不再停机：last_running 保持 1（旧语义这里会翻 0——停机回潮即本条红）
     expect(lastRunningOf('mem-1')).toBe(1);
