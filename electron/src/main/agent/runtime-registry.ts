@@ -133,6 +133,13 @@ async function ensureTaskDrivenRuntime(opts: AgentRuntimeOpts, scope: RuntimeSco
   await pool.warm(instanceId).catch((err) => {
     logger.warn('WarmPool 预热失败', { instanceId, error: String(err) });
   });
+  // 建新分支同样武装空闲回收（评审残留 ③）：首建路径此前只在归零边沿 / 幂等
+  // 命中 / 换芯重建三处武装——拉起后在 activeTasks.set 之前 return 的路径
+  //（routeDispatch 拉起后 B2/B3 校验拒绝、wakeLeader 拉起后 stoppedSessions 命中、
+  // routeUserChat 拉起后 expandMessageContext 抛错）会留下「有预热 child、无计时器」
+  // 的团队作用域。幂等：与幂等命中处同一函数，重复武装覆盖旧计时器；busy 的
+  // 误武装到点复核自然失效；基础作用域 armTeamScopeIdleTimer 直接返回，行为不变。
+  if (scope.teamId !== null && !agentRunners.get(key)?.busy) armTeamScopeIdleTimer(scope);
 }
 
 /**
@@ -153,6 +160,13 @@ function registerTaskDrivenRuntime(opts: AgentRuntimeOpts, scope: RuntimeScope):
   const instanceId = scope.instanceId;
   const { agentUserId, workspaceId } = opts;
   const key = runtimeKey(scope);
+
+  // 停止记录作废（评审残留 ①）：同成员的新登记 = 用户重新启动，早前的成员级
+  // 停止记录就此作废。换芯窗口（respawnWindows）内的登记是换芯自己的幽灵登记，
+  // 不算重启——不作废，否则幽灵销毁分支失去 last_running 回写依据。
+  if (lastMemberStop?.instanceId === instanceId && !respawnWindows.has(key)) {
+    lastMemberStop = null;
+  }
 
   const pool = new WarmPool({
     spawn: async (agentId) => {
@@ -358,6 +372,21 @@ export function liveScopesOfTeam(teamId: string): RuntimeScope[] {
  *  「用户刚停、换芯又把作用域拉起来」的幽灵进程。 */
 let stopEpoch = 0;
 
+/** 最近一次成员级停止记录（评审残留 ①）：stopAgentRuntime 的 member 分支在代际
+ *  自增后留痕（scope 分支不记——作用域级停止不动成员在线态）。幽灵销毁分支据此
+ *  判定「换芯窗口内发生过成员级停止」并回写 last_running=0。作废时机：同成员的
+ *  新登记（用户重新启动，见 registerTaskDrivenRuntime）。陈旧记录由代际单调性
+ *  天然失效——回写条件要求 record.epoch 严格大于当前换芯窗口的快照，旧窗口的
+ *  记录不可能大于新窗口的快照。 */
+let lastMemberStop: { instanceId: string; epoch: number } | null = null;
+
+/** 换芯窗口在途的运行键（respawnScopeNow 自停后 → 幽灵复核前，评审残留 ①）：
+ *  窗口内的 registerTaskDrivenRuntime 登记是换芯自己的「幽灵登记」，不是用户
+ *  重新启动——不作废 lastMemberStop。否则幽灵登记会把回写依据提前擦掉：
+ *  成员级停止写的 0 落库后、幽灵登记的 1 紧随其后，幽灵销毁分支见到空记录
+ *  就无人回写，字段停在 1（正是本修复要消灭的状态）。 */
+const respawnWindows = new Set<string>();
+
 const pendingRespawn = new Set<string>();
 /** 作用域级换芯待办（值 = 运行键；D8：只登记注册表活作用域） */
 const pendingScopeRespawn = new Set<string>();
@@ -420,26 +449,53 @@ async function respawnScopeNow(scope: RuntimeScope): Promise<void> {
   // 两道复核：拉起前（动态 import 的 await 点）放弃拉起；拉起期间落进来的
   //（ensure 的 await 点）销毁刚建出的「幽灵」作用域。
   const epoch = stopEpoch;
-  const { ensureMemberRuntime } = await import('./start-chain');
-  if (stopEpoch !== epoch) {
-    logger.warn('换芯期间发生停止，放弃重新拉起', {
-      instanceId: scope.instanceId,
-      teamId: scope.teamId,
-    });
-    return;
+  const key = runtimeKey(scope);
+  // 换芯窗口标记（评审残留 ①）：窗口内的登记是换芯自己的幽灵登记而非用户重启
+  //——registerTaskDrivenRuntime 据此跳过 lastMemberStop 作废。finally 保证
+  // 放弃拉起 / 幽灵销毁 / 正常完成三条出口都摘标记
+  respawnWindows.add(key);
+  try {
+    const { ensureMemberRuntime } = await import('./start-chain');
+    if (stopEpoch !== epoch) {
+      logger.warn('换芯期间发生停止，放弃重新拉起', {
+        instanceId: scope.instanceId,
+        teamId: scope.teamId,
+      });
+      return;
+    }
+    await ensureMemberRuntime(scope.instanceId, scope);
+    if (stopEpoch !== epoch) {
+      logger.warn('换芯重新拉起期间发生停止，销毁刚拉起的作用域', {
+        instanceId: scope.instanceId,
+        teamId: scope.teamId,
+      });
+      destroyScopeRuntime(scope);
+      // 幽灵回写（评审残留 ①）：换芯重新拉起期间发生过成员级停止时，幽灵登记
+      // 已把 last_running 写回 1（成员级停止写的 0 在它之前落库）。该成员已无
+      // 任何活作用域（防「停止后用户又点了启动」被误写 0）时回写 0——否则
+      // init-runtime 按 lastRunning 开机恢复会把刚停掉的成员拉回在线。
+      if (
+        lastMemberStop !== null &&
+        lastMemberStop.instanceId === scope.instanceId &&
+        lastMemberStop.epoch > epoch &&
+        liveScopesOfMember(scope.instanceId).length === 0
+      ) {
+        getDb()
+          .prepare('UPDATE workspace_agent_members SET last_running = 0 WHERE instance_id = ?')
+          .run(scope.instanceId);
+        logger.info('换芯期间成员已被停止：幽灵作用域已销毁，last_running 回写 0', {
+          instanceId: scope.instanceId,
+          teamId: scope.teamId,
+        });
+      }
+      return;
+    }
+    // 空闲回收（评审 I-2）：换芯重建完成即按当前空闲态武装回收计时器——重建的
+    // 作用域同样要被回收面覆盖（ensure 失败抛错时不武装，走调用方的 warn 留痕）
+    armTeamScopeIdleTimer(scope);
+  } finally {
+    respawnWindows.delete(key);
   }
-  await ensureMemberRuntime(scope.instanceId, scope);
-  if (stopEpoch !== epoch) {
-    logger.warn('换芯重新拉起期间发生停止，销毁刚拉起的作用域', {
-      instanceId: scope.instanceId,
-      teamId: scope.teamId,
-    });
-    destroyScopeRuntime(scope);
-    return;
-  }
-  // 空闲回收（评审 I-2）：换芯重建完成即按当前空闲态武装回收计时器——重建的
-  // 作用域同样要被回收面覆盖（ensure 失败抛错时不武装，走调用方的 warn 留痕）
-  armTeamScopeIdleTimer(scope);
 }
 
 /** idle 边沿处理（runner onIdle 末尾调用；测试后门 __drainRespawnQueueForTest 同体）。
@@ -521,6 +577,8 @@ export function __addPendingScopeRespawnForTest(key: string): void {
 //   - 换芯重建完成（respawnScopeNow 的 ensureMemberRuntime 之后——重建的空闲
 //     作用域同样要被回收面覆盖）
 //   - ensureTaskDrivenRuntime 幂等命中已有池（清旧计时器 + 按当前忙闲重武装）
+//   - ensureTaskDrivenRuntime 建新分支（首建 + 预热完成后按忙闲武装——评审残留 ③：
+//     拉起后未进回合就 return 的路径不再漏武装）
 // 失效时机：destroy 路径（作用域级 / 成员级 / 全量）clearTimeout；到点回调对
 // 「回合在跑 / 换芯待办在场 / 键已不在册」逐项复核后放弃。
 
@@ -643,6 +701,10 @@ export async function stopAgentRuntime(target: AgentStopTarget, trigger: AgentSt
     return;
   }
   const { instanceId } = target;
+  // 停止记录（评审残留 ①）：member 分支留痕供幽灵销毁分支回写判定；代际已在本
+  // 函数首行自增，记录的 epoch 即本次停止的代际。scope 分支不记（上方已 return）
+  //——作用域级停止不动成员在线态，自然也没有回写可言。
+  lastMemberStop = { instanceId, epoch: stopEpoch };
   // 首行清 respawn 标记（spec §8）：防 stop→idle→重复 respawn——用户手动停止
   // 即撤销待定的自动换芯，成员保持停止态；成员全停同时覆盖作用域级待办
   pendingRespawn.delete(instanceId);
@@ -805,6 +867,9 @@ export function __clearRuntimeRegistryForTest(): void {
   teamScopeIdleTimers.clear();
   __setTeamScopeIdleTimerForTest(null);
   stopEpoch = 0;
+  // 停止记录与换芯窗口标记一并清空（评审残留 ①）——不得跨用例残留
+  lastMemberStop = null;
+  respawnWindows.clear();
   // v2.6.0 关机保态：清 Map 时同时复位 shutdown 标志——否则 destroyAll 之后
   // 标志位跨用例残留会污染 C2 崩溃收尾语义回归锁（shutdown-preserve.test.ts）
   __resetShuttingDownForTest();
