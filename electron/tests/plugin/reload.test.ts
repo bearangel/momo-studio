@@ -22,7 +22,6 @@ vi.mock('../../src/main/agent/runtime-registry', () => registryFns);
 const agentCrudFns = vi.hoisted(() => ({
   listAgentDefinitions: vi.fn(),
   listMembers: vi.fn(),
-  getAgentDefinition: vi.fn(),
 }));
 vi.mock('../../src/main/agent/crud', () => ({
   ...agentCrudFns,
@@ -80,7 +79,6 @@ beforeEach(() => {
   hostFns.deleteMcpDefinitionRow.mockReset();
   agentCrudFns.listAgentDefinitions.mockReset().mockReturnValue([]);
   agentCrudFns.listMembers.mockReset().mockReturnValue([]);
-  agentCrudFns.getAgentDefinition.mockReset().mockReturnValue(null);
 });
 afterEach(() => {
   closeDb();

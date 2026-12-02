@@ -588,7 +588,7 @@ function armTeamScopeIdleTimer(scope: RuntimeScope): void {
 export interface AgentStopTrigger {
   /** 触发方：user = 用户动作（停止按钮 / 移除成员 / 删除定义）；system = 系统动作 */
   by: 'user' | 'system';
-  /** 简短中文原因（系统触发时进止损回执与任务暂停原因，如「插件停用」「插件重载」「团队解散」；用户动作的原因不进文案——W4 正文按触发方区分） */
+  /** 简短中文原因（系统触发时进止损回执与任务暂停原因，如「团队解散」；用户动作的原因不进文案——W4 正文按触发方区分） */
   cause: string;
 }
 

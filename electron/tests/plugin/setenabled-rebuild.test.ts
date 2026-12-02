@@ -21,12 +21,6 @@ const registryFns = vi.hoisted(() => ({
 }));
 vi.mock('../../src/main/agent/runtime-registry', () => registryFns);
 
-const spawnFns = vi.hoisted(() => ({
-  buildSpawnOpts: vi.fn(() => ({ instanceId: 'x', mcpNames: [] })),
-  resolveApiKey: vi.fn(async () => 'k'),
-}));
-vi.mock('../../src/main/agent/spawn-helpers', () => spawnFns);
-
 const hostFns = vi.hoisted(() => ({
   registerMcpDefinition: vi.fn(),
   invalidateMcpByName: vi.fn(),

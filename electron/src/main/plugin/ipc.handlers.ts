@@ -126,7 +126,7 @@ export function registerPluginHandlers(): void {
               .all(id) as Array<{ name: string }>
           ).map((r) => r.name);
       void rebuildWorkspaceRuntimes(id, workspaceId, { invalidateMcpNames: invalidateNames }).catch((err) =>
-        logger.warn('启停运行时重建失败（下一 spawn 新装配兜底）', {
+        logger.warn('启停后的重配置失败（旧代际继续服务，下一轮自愈）', {
           pluginId: id,
           error: String(err),
         }),

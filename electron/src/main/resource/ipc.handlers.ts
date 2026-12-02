@@ -121,6 +121,38 @@ function assertMcpName(name: string): void {
   }
 }
 
+/**
+ * MCP 设置界面编辑成功后的全部在线成员池内重配置（T4 §二点五及其评审补充）。
+ * 覆盖 resource:updateMcpEntry（全字段编辑）与 resource:updateMcpConfig（远程
+ * url/headers 编辑）两条设置界面写路径——此前只靠冷启动生效。调用方自行把关
+ * 「连接字段确有变化」才调用：无改动保存不付整池重预热（与「原值重提交不驱逐
+ * 池连接」同性能口径）。不放 host-manager 单点的原因：updateMcpEntryDefinition /
+ * updateRemoteMcpDefinition 也是 agent 会话内 update_mcp 资源操作的落库点，那条
+ * 路径已由 resource-ops 的 reconfigureAfterResourceWrite 触发——两处都挂会对同一
+ * 编辑双重重配置（同键串行链保证正确，但多付一轮整池重预热）。故触发源约定收口
+ * 在入口层（resource-ops 出口 + 本 handler），不再下沉到 host-manager。
+ * 动态 import：本模块的求值期模块图不牵 agent 运行时全链（与 provider-ipc 同款
+ * 纪律——resource:* 各单测不 mock electron 也能安全 import 本模块）。
+ */
+function reconfigureAfterMcpEdit(subject: string, name: string): void {
+  void import('../agent/runtime-registry')
+    .then(({ reconfigureAllRunningMembers }) => reconfigureAllRunningMembers())
+    .then((failed) => {
+      if (failed.length === 0) return;
+      logger.warn(`${subject}后的重配置部分失败（已写入，下一轮可能仍是旧配置）`, {
+        name,
+        failedScopeCount: failed.length,
+        failedScopes: failed.slice(0, 3),
+      });
+    })
+    .catch((err) =>
+      logger.warn(`${subject}后的重配置失败（已写入）`, {
+        name,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+}
+
 /** hub 安装上下文（plugin 链消费：minAppVersion 闸 + enablement 作用域——
  *  与 plugin:installZip 的取值口径一致：renderer 显式传 ws 缺省取活动工作区） */
 function hubInstallContext(): { appVersion: string; workspaceId?: string } {
@@ -374,11 +406,15 @@ export function registerResourceHandlers(): void {
   // resource:updateMcpConfig — 编辑已装远程 MCP 配置（P2.2 Task 6，spec §4.2）。
   // 校验（存在 / streamable_http / https）与 x-from 重组在 updateRemoteMcpConfig 内；
   // headers 仅裸模式整包覆盖、schema 可选透传落库——IPC 层不判模式，形状随 input。
+  // T4 评审补充：这是设置界面编辑 MCP 的第三条写路径（资源库远程配置编辑，前端
+  // ResourceLibraryView / McpConfigDialog）——连接字段变化时同样接池内重配置
+  //（updateRemoteMcpConfig 返回连接字段是否变化，原值重提交不触发）。
   ipcMain.handle(
     'resource:updateMcpConfig',
     async (_evt, name: string, input: McpConfigUpdateInput) => {
       assertMcpName(name);
-      await updateRemoteMcpConfig(name, input);
+      const connectionChanged = await updateRemoteMcpConfig(name, input);
+      if (connectionChanged) reconfigureAfterMcpEdit('远程 MCP 配置编辑', name);
     },
   );
 
@@ -399,32 +435,8 @@ export function registerResourceHandlers(): void {
     async (_evt, name: string, input: McpEntryUpdateInput) => {
       assertMcpName(name);
       const connectionChanged = await updateMcpEntry(name, input);
-      // T4 §二点五：设置界面编辑 MCP 接池内重配置（触发源补全——此前只靠冷启动
-      // 生效）。写成功且连接字段确有变化才触发：无改动保存不付整池重预热（与
-      // 上方「无改动保存不驱逐池连接」同性能口径）。不放 host-manager 单点的原因：
-      // updateMcpEntryDefinition 也是 agent 会话内 update_mcp 资源操作的落库点，
-      // 那条路径已由 resource-ops 的 reconfigureAfterResourceWrite 触发——两处都
-      // 挂会对同一编辑双重重配置（同键串行链保证正确，但多付一轮整池重预热）。
-      // 动态 import：本模块的求值期模块图不牵 agent 运行时全链（与 provider-ipc
-      // 同款纪律——resource:* 各单测不 mock electron 也能安全 import 本模块）。
-      if (connectionChanged) {
-        void import('../agent/runtime-registry')
-          .then(({ reconfigureAllRunningMembers }) => reconfigureAllRunningMembers())
-          .then((failed) => {
-            if (failed.length === 0) return;
-            logger.warn('MCP 编辑后的重配置部分失败（已写入，下一轮可能仍是旧配置）', {
-              name,
-              failedScopeCount: failed.length,
-              failedScopes: failed.slice(0, 3),
-            });
-          })
-          .catch((err) =>
-            logger.warn('MCP 编辑后的重配置失败（已写入）', {
-              name,
-              error: err instanceof Error ? err.message : String(err),
-            }),
-          );
-      }
+      // T4 §二点五：设置界面全字段编辑接池内重配置（此前只靠冷启动生效）
+      if (connectionChanged) reconfigureAfterMcpEdit('MCP 编辑', name);
     },
   );
 

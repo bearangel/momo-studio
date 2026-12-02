@@ -19,6 +19,7 @@ import path from 'node:path';
 import os from 'node:os';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { registerMcpDefinition, getMcpConfig, getOrStartMcp, callMcpTool } from '../../src/main/mcp/host-manager';
+import { rebuildWorkspaceRuntimes } from '../../src/main/plugin/reload';
 import { upsertPlugin, setPluginEnabled } from '../../src/main/plugin/registry';
 import type { McpServerConfig } from '../../src/main/mcp/types';
 
@@ -82,6 +83,8 @@ beforeEach(() => {
   process.env.AP_USER_DATA_DIR = dataDir;
   runMigrations();
   seedPluginRow();
+  // 用例顺序无关：替身构造记录不跨用例残留
+  constructed.length = 0;
 });
 
 afterEach(() => {
@@ -167,5 +170,48 @@ describe('getOrStartMcp 插件守卫（T4 桥侧防线）', () => {
     await expect(getOrStartMcp('ws-off', config!)).rejects.toThrow('所属插件在本工作空间已停用');
     const client = await getOrStartMcp('ws-on', config!);
     expect(client.isConnected).toBe(true);
+  });
+});
+
+describe('停用逐出真实闭环（T4 评审补充：真 host-manager 池生命周期，不走 mock 顺序）', () => {
+  it('池有条目 → 停用 → rebuildWorkspaceRuntimes 逐出 → callMcpTool 被守卫拒绝（池 miss 不复活）', async () => {
+    registerMcpDefinition(mkPluginConfig('pge', 'pg'));
+    setPluginEnabled('pg', 'ws-1', true);
+    const config = getMcpConfig('pge');
+    expect(config).not.toBeNull();
+    // 建立池条目（替身客户端 connect 即成功）
+    const client = await getOrStartMcp('ws-1', config!);
+    expect(client.isConnected).toBe(true);
+    // 逐出前：池 hit 正常调用
+    await expect(callMcpTool('ws-1', 'pge', 'any_tool', {})).resolves.toStrictEqual({
+      text: '',
+      isError: false,
+    });
+
+    setPluginEnabled('pg', 'ws-1', false);
+    // 与 setEnabled 生产路径同一生效函数（真 invalidateMcpByName，非 mock 顺序断言）
+    await rebuildWorkspaceRuntimes('pg', 'ws-1', { invalidateMcpNames: ['pge'] });
+
+    // 逐出后：callMcpTool 走池 miss → 惰性重启 → 插件守卫拒绝——旧代际在跑的
+    // agent 手里的 mcpNames 快照拉不活已停用插件的 MCP
+    await expect(callMcpTool('ws-1', 'pge', 'any_tool', {})).rejects.toThrow(
+      'MCP pge 所属插件在本工作空间已停用',
+    );
+  });
+
+  it('阴性对照：停用但不逐出 → 池内活连接照常可调（逐出正是切断调用面的必要动作）', async () => {
+    registerMcpDefinition(mkPluginConfig('pgn', 'pg'));
+    setPluginEnabled('pg', 'ws-1', true);
+    const config = getMcpConfig('pgn');
+    expect(config).not.toBeNull();
+    await getOrStartMcp('ws-1', config!);
+
+    setPluginEnabled('pg', 'ws-1', false);
+    // 不经 rebuildWorkspaceRuntimes（不逐出）：守卫只拦「按需拉起」，拦不住
+    // 池内已建立的活连接——这正是停用方向必须携带 invalidateMcpNames 的原因
+    await expect(callMcpTool('ws-1', 'pgn', 'any_tool', {})).resolves.toStrictEqual({
+      text: '',
+      isError: false,
+    });
   });
 });

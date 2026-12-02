@@ -138,11 +138,13 @@ export async function getMcpConfigView(name: string): Promise<McpConfigView> {
   };
 }
 
-/** 编辑已装远程 MCP 配置：校验 → 重组/直写 → 专用 UPDATE → 驱逐池连接 */
+/** 编辑已装远程 MCP 配置：校验 → 重组/直写 → 专用 UPDATE → 驱逐池连接。
+ *  @returns 连接参数（url + headers）是否变化——调用方（IPC handler）据此决定是否
+ *  触发池内重配置（原值重提交不驱逐也不付整池重预热，与 updateMcpEntry 同口径） */
 export async function updateRemoteMcpConfig(
   name: string,
   input: McpConfigUpdateInput,
-): Promise<void> {
+): Promise<boolean> {
   // url scheme 校验先行（isAllowedRemoteUrl：http/https 放行）——非法输入不触发任何 DB/网络副作用
   if (!isAllowedRemoteUrl(input.url)) {
     throw new Error(`远程 MCP ${name} 配置更新失败：url 必须以 http:// 或 https:// 开头`);
@@ -176,6 +178,7 @@ export async function updateRemoteMcpConfig(
   const connectionUnchanged =
     def.url === finalUrl && JSON.stringify(def.headers ?? {}) === JSON.stringify(headers);
   if (!connectionUnchanged) await evictMcpByName(name);
+  return !connectionUnchanged;
 }
 
 /** 悬空 MCP 引用条目（spec §4.3，renderer types.d.ts 镜像源） */

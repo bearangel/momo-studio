@@ -147,6 +147,7 @@ vi.mock('../../src/main/agent/start-chain', async (importOriginal) => {
 });
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { registerMcpDefinition } from '../../src/main/mcp/host-manager';
 import {
   setKeytarBackendForTest,
   setSecret,
@@ -530,6 +531,67 @@ describe('触发源 5：设置界面编辑 MCP（resource:updateMcpEntry → 全
     await vi.waitFor(() => expect(spawned.length).toBe(mark + 1), { timeout: 5000 });
     expect(cfgOf(spawned[mark]!).mcpNames).toContain(MCP);
     expect(agentRunners.get(baseKey)).toBe(runnerBefore);
+  });
+});
+
+describe('触发源 6：资源库编辑远程 MCP（resource:updateMcpConfig → 全部在线成员池内重配置）', () => {
+  /** 预插一条远程（streamable_http）MCP 条目——updateRemoteMcpConfig 的前提行 */
+  function seedRemoteMcpRow(name: string, url: string): void {
+    registerMcpDefinition({
+      id: `mcp-ct-${name}`,
+      name,
+      version: '1.0.0',
+      transport: 'streamable_http',
+      command: '',
+      args: [],
+      url,
+      headers: {},
+      source: 'custom',
+    });
+  }
+
+  it('改 url：写库成功 + 在线成员被池内重配置（新 spawn 记录产生、runner 不动）', async () => {
+    seedRemoteMcpRow(MCP, 'https://old.example/mcp');
+    const baseKey = await registerOnlineBaseScope();
+    const runnerBefore = agentRunners.get(baseKey);
+    setAssignmentDeltas(m1, { ...EMPTY_DELTAS, addedMcps: [MCP] });
+
+    const mark = spawned.length;
+    const handler = ipcHandlers.get('resource:updateMcpConfig');
+    expect(handler).toBeDefined();
+    await handler!(null, MCP, {
+      url: 'https://new.example/mcp',
+      config: {},
+      headers: { Authorization: 'Bearer tk2' },
+    });
+
+    // 编辑照常落库（设置界面返回 void，库行 url 换新）
+    const row = getDb().prepare('SELECT url FROM mcp_definitions WHERE name = ?').get(MCP) as {
+      url: string;
+    };
+    expect(row.url).toBe('https://new.example/mcp');
+
+    // 远程编辑（T4 评审补充的第三条设置界面写路径）接重配置：新 spawn 记录产生
+    // （池内换芯补预热——runtimeConfig 只带 MCP 名单，url 由子进程连接期按库行取，
+    // 故断言面是「重配置确曾发生」而非字段值变化）；runner 不动
+    await vi.waitFor(() => expect(spawned.length).toBe(mark + 1), { timeout: 5000 });
+    expect(cfgOf(spawned[mark]!).mcpNames).toContain(MCP);
+    expect(agentRunners.get(baseKey)).toBe(runnerBefore);
+  });
+
+  it('无改动保存（url/headers 原值重提交）→ 不触发重配置（零新 spawn）', async () => {
+    seedRemoteMcpRow(MCP, 'https://old.example/mcp');
+    await registerOnlineBaseScope();
+    setAssignmentDeltas(m1, { ...EMPTY_DELTAS, addedMcps: [MCP] });
+
+    const mark = spawned.length;
+    const handler = ipcHandlers.get('resource:updateMcpConfig');
+    await handler!(null, MCP, { url: 'https://old.example/mcp', config: {}, headers: {} });
+
+    // flush 后台微任务后仍零新 spawn——与「原值重提交不驱逐池连接」同性能口径，
+    // 无改动保存不付整池重预热
+    await new Promise((r) => setTimeout(r, 50));
+    expect(spawned.length).toBe(mark);
   });
 });
 
