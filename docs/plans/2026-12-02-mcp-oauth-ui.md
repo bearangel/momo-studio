@@ -175,31 +175,6 @@ it('清除 Secret 后保存：clientSecret 为 null；保存后视图的 hasClie
 
 ---
 
-### Task 7: `McpAuthSection` 接入折叠区与错误块
-
-**Files:**
-- Modify: `renderer/src/components/oauth/McpAuthSection.tsx:84-100`（`authorize` catch）、`:197`（错误区）、`:199-211`（`AuthorizeDialog` 挂载）
-- Test: `renderer/src/components/oauth/McpAuthSection.test.tsx`（桩补 `getMcpClientConfig` / `getMcpOAuthDefaults` / `setMcpClientConfig`——加在模块级 `mockApi` 字面量里）
-
-**Interfaces:**
-- Consumes: `McpOAuthSettings`（Task 5）、`OAuthErrorBlock`（Task 2）、`AuthorizeDialog` 的 `onFailure`（Task 6）。
-- Produces: 认证区块底部（仅 `transport === 'streamable_http'`）受控折叠区「高级：OAuth 设置」：`<details open={settingsOpen}>` + `<summary className="… [&::-webkit-details-marker]:hidden">`（`ChevronRight` 14px 折叠 / `ChevronDown` 14px 展开，分隔线 `border-t border-subtle mt-1 pt-2`，标题 `text-xs text-secondary`），内容 `pl-[22px] pt-2` 包 `McpOAuthSettings`；`authorize()` 的 catch 与等待框 `onFailure` 都 `setSettingsOpen(true)`，后者同时把失败的 `message` 写进错误区。
-
-- [ ] **Step 1: 写失败的测试**
-
-```ts
-it('远程：默认收起（details.open === false、标题「高级：OAuth 设置」在）；展开后渲染设置面板（出现 Client ID 字段）', () => { /* 三个断言 */ });
-it('授权发起失败：折叠区自动展开 + OAuthErrorBlock 显示首行', () => { /* 两个断言 */ });
-it('等待框推送 failed：折叠区展开 + 错误区显示该消息；stdio 不渲染折叠区', () => { /* 三个断言 */ });
-```
-
-- [ ] **Step 2: 跑测试确认失败**。
-- [ ] **Step 3: 实现**（受控 `<details>` 写法同 Task 4；`setSettingsOpen(true)` 仅在远程传输下生效）。
-- [ ] **Step 4: 跑测试确认通过** + `src/components/oauth/` 目录测试 + typecheck + lint。
-- [ ] **Step 5: 提交**——`git commit -m "feat(renderer): 认证区块加「高级：OAuth 设置」折叠区——授权失败自动展开，错误区改多行块"`
-
----
-
 ### Task 6: `AuthorizeDialog` 的 `onFailure` 与错误块
 
 **Files:**
@@ -222,6 +197,31 @@ it('不传 onFailure 收到 failed 也不报错', () => { /* 一个断言 */ });
 - [ ] **Step 3: 实现**——回调用 latest-ref（`useRef` + 只依赖 `[onFailure]` 的同步 effect，与 `BrowserSidebar.tsx:92-95` 同款）；错误区 `<OAuthErrorBlock message={error} />`。
 - [ ] **Step 4: 跑测试确认通过** + typecheck + lint。
 - [ ] **Step 5: 提交**——`git commit -m "feat(renderer): 等待授权弹窗加 onFailure；错误区改多行块"`
+
+---
+
+### Task 7: `McpAuthSection` 接入折叠区与错误块
+
+**Files:**
+- Modify: `renderer/src/components/oauth/McpAuthSection.tsx:84-100`（`authorize` catch）、`:197`（错误区）、`:199-211`（`AuthorizeDialog` 挂载）
+- Test: `renderer/src/components/oauth/McpAuthSection.test.tsx`（桩补 `getMcpClientConfig` / `getMcpOAuthDefaults` / `setMcpClientConfig`——加在模块级 `mockApi` 字面量里）
+
+**Interfaces:**
+- Consumes: `McpOAuthSettings`（Task 5）、`OAuthErrorBlock`（Task 2）、`AuthorizeDialog` 的 `onFailure`（Task 6）。
+- Produces: 认证区块底部（仅 `transport === 'streamable_http'`）受控折叠区「高级：OAuth 设置」：`<details open={settingsOpen}>` + `<summary className="… [&::-webkit-details-marker]:hidden">`（`ChevronRight` 14px 折叠 / `ChevronDown` 14px 展开，分隔线 `border-t border-subtle mt-1 pt-2`，标题 `text-xs text-secondary`），内容 `pl-[22px] pt-2` 包 `McpOAuthSettings`；`authorize()` 的 catch 与等待框 `onFailure` 都 `setSettingsOpen(true)`，后者同时把失败的 `message` 写进错误区。
+
+- [ ] **Step 1: 写失败的测试**
+
+```ts
+it('远程：默认收起（details.open === false、标题「高级：OAuth 设置」在）；展开后渲染设置面板（出现 Client ID 字段）', () => { /* 三个断言 */ });
+it('授权发起失败：折叠区自动展开 + OAuthErrorBlock 显示首行', () => { /* 两个断言 */ });
+it('等待框推送 failed：折叠区展开 + 错误区显示该消息；stdio 不渲染折叠区', () => { /* 三个断言 */ });
+```
+
+- [ ] **Step 2: 跑测试确认失败**。
+- [ ] **Step 3: 实现**（受控 `<details>` 写法同 Task 4；`setSettingsOpen(true)` 仅在远程传输下生效）。
+- [ ] **Step 4: 跑测试确认通过** + `src/components/oauth/` 目录测试 + typecheck + lint。
+- [ ] **Step 5: 提交**——`git commit -m "feat(renderer): 认证区块加「高级：OAuth 设置」折叠区——授权失败自动展开，错误区改多行块"`
 
 ---
 
