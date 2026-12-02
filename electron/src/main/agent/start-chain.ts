@@ -9,64 +9,15 @@
 // 校验失败（成员/def/provider/workspace 缺失）照常 throw，由调用方
 // （RouterService.routeUserChat）catch 后 warn 放弃派发——消息发送链不中断。
 //
-// 2026-12-02 池内换芯设计 §3.2：AGENT_CONFIG 重算链抽出为 buildMemberRuntimeOpts，
-// ensureMemberRuntime（首次拉起）与 runtime-registry.reconfigureScopeRuntime
-// （配置变更池内重配置）共用同一条链，不复制。
+// 2026-12-02 池内换芯设计 §3.2：AGENT_CONFIG 重算链已迁出为叶子模块
+// member-runtime-opts.ts（T6）——ensureMemberRuntime（首次拉起）与
+// runtime-registry.doReconfigureScope（配置变更池内重配置）静态 import 同一条
+// 链，不复制；本模块不再承载重算函数，registry 也不再经由本模块取它。
 
-import { getDb } from '../storage/db';
-import { getWorkspace } from '../workspace/crud';
-import { getAgentDefinition } from './crud';
-import { resolveApiKey, buildSpawnOpts } from './spawn-helpers';
-import { startAgentRuntime, agentRunners } from './runtime-registry';
+import { agentRunners, startAgentRuntime } from './runtime-registry';
 import { baseScope, runtimeKey, type RuntimeScope } from './runtime-scope';
+import { buildMemberRuntimeOpts } from './member-runtime-opts';
 import { logger } from '../logger';
-import type { AgentRuntimeOpts } from './runtime-config';
-
-interface MemberRow {
-  workspace_id: string;
-  agent_definition_id: string;
-  agent_user_id: string;
-}
-
-/** 成员行 → def（须配 provider）→ workspace → resolveApiKey → buildSpawnOpts 的
- *  校验链（零 DB 写）。def / provider / workspace 缺失照常 throw，由调用方
- *  （ensureMemberRuntime → RouterService / reconfigureScopeRuntime → warn）各自处置。
- *  注意：本函数须留在 start-chain，registry 侧只能「调用期动态 import」它——
- *  start-chain 静态 import 本模块；若它（静态或经第三方静态）进入 registry 的
- *  求值期模块图，start-chain 会在 importOriginal 期间被连带物化、绑到未 mock 的
- *  注册表命名空间上（实测破坏 tests/agent/team-scope-regression.test.ts 的
- *  startAgentRuntime 替身绑定）。 */
-export async function buildMemberRuntimeOpts(
-  instanceId: string,
-  teamId: string | null,
-): Promise<AgentRuntimeOpts> {
-  const row = getDb()
-    .prepare(
-      'SELECT workspace_id, agent_definition_id, agent_user_id FROM workspace_agent_members WHERE instance_id = ?',
-    )
-    .get(instanceId) as MemberRow | undefined;
-  if (!row) throw new Error(`未找到 agent 成员: ${instanceId}`);
-
-  const def = getAgentDefinition(row.agent_definition_id);
-  if (!def) throw new Error(`未找到 agent 定义: ${row.agent_definition_id}`);
-  if (!def.modelProviderId) {
-    throw new Error(`agent 定义「${def.name}」未配置 modelProviderId，请到 Agent 库配置`);
-  }
-
-  const workspace = getWorkspace(row.workspace_id);
-  if (!workspace) throw new Error(`未找到 workspace: ${row.workspace_id}`);
-
-  const llmApiKey = await resolveApiKey(instanceId, def.modelProviderId);
-  return buildSpawnOpts({
-    instanceId,
-    agentUserId: row.agent_user_id,
-    workspaceId: row.workspace_id,
-    workspaceDir: workspace.directoryPath,
-    def,
-    llmApiKey,
-    teamId,
-  });
-}
 
 /**
  * 确保指定成员的 runtime 就绪（幂等：runner 已在 Map 时 no-op）。

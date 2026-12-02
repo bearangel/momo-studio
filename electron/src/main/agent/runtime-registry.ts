@@ -48,6 +48,10 @@ import { childKeyFor } from './resource-ops-bridge';
 import { resolvePendingByChildExit } from './agent-op-confirm';
 import { ensureSandboxProbe, sandboxProbeInFlight } from '../sandbox/probe';
 import { ProviderTokenBucket } from './llm/token-bucket';
+// AGENT_CONFIG 重算链（T6 迁出）：叶子模块，静态依赖只有四个纯读 / 装配模块，
+// 不触及 start-chain / router-*——静态 import 不引入新模块环（迁出前的
+// 「调用期动态 import start-chain + 物化次序纪律」随动态边一并删除）
+import { buildMemberRuntimeOpts } from './member-runtime-opts';
 
 // ─── 全局注册表 ───────────────────────────────────────────────────────────
 
@@ -230,6 +234,9 @@ function registerTaskDrivenRuntime(opts: AgentRuntimeOpts, scope: RuntimeScope):
       // 「忙」的误武装自然失效
       armTeamScopeIdleTimer(scope);
     },
+    // 常驻判定作用域化（T6）：等待工作按本作用域的团队归属过滤——团队作用域
+    // runner 不替基础作用域 / 别队认领等待链（undefined 语义保留给旧构造 / 测试）
+    teamId: scope.teamId,
   });
   agentRunners.set(key, runner);
 
@@ -418,11 +425,8 @@ async function doReconfigureScope(scope: RuntimeScope): Promise<boolean> {
   const pool = agentWarmPools.get(key);
   if (!pool) return true; // 未建立的作用域首次拉起自然读到新配置——无需重配即成功
   try {
-    // 动态 import 打破 start-chain ↔ runtime-registry 回环（resource-ops-bridge 同款
-    // 纪律）。必须是「调用期」动态 import：start-chain 静态 import 本模块，若本模块
-    // 在求值期静态（或经第三方静态）牵到它，start-chain 会在 importOriginal 期间被
-    // 连带物化、绑到未 mock 的注册表命名空间上（实测破坏测试替身绑定）。
-    const { buildMemberRuntimeOpts } = await import('./start-chain');
+    // 重算链走叶子模块 member-runtime-opts（T6 迁出）：静态 import 不成环（见
+    // 顶部 import 处注释）；start-chain 不再承载重算函数，registry 不经由它取。
     const newOpts = await buildMemberRuntimeOpts(scope.instanceId, scope.teamId);
     // await 之后复核：期间该作用域已被停止 / 解散（不在册）→ 放弃，不凭空喂配置
     if (agentWarmPools.get(key) !== pool) return true;
@@ -472,9 +476,8 @@ export async function reconfigureTeamRuntime(teamId: string): Promise<string[]> 
  *  @returns 失败的作用域键清单（空数组 = 全部成功；T2：跨成员聚合并如实回传） */
 export async function reconfigureWorkspaceRuntime(workspaceId: string): Promise<string[]> {
   // 在线成员清单直查 DB（last_running = 1；与 isAgentRunning 同一口径）。
-  // 不经 agent-queries：注册表的求值期静态模块图保持与既有完全一致（一个新静态
-  // 边都会移动 start-chain 等模块在 importOriginal 期间的物化次序，实测会让
-  // 测试文件的 startAgentRuntime 替身绑定间歇旁路——见 start-chain 头注）。
+  // 旧注释的「不经 agent-queries 保物化次序」理由已随 start-chain 迁出（T6）删除；
+  // 保留直查是行为等价的最小改动——在线口径就地一条 SQL，不需要清单函数。
   const rows = getDb()
     .prepare(
       'SELECT instance_id FROM workspace_agent_members WHERE workspace_id = ? AND last_running = 1',

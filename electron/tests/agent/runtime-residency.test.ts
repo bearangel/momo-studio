@@ -275,6 +275,108 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
     expect(warmPool.residentCount()).toBe(1);
   });
 
+  // === 作用域化常驻判定（T6：hasWaitingDispatchWork 按 runner 的 teamId 过滤） ===
+  //
+  // 2026-12-01 团队作用域设计——每个作用域一份 runner，等待工作也按作用域归属判定：
+  // 等待链挂在团队会话上时，基础作用域 runner（teamId=null）不认领、团队作用域
+  // runner（teamId='team-1'）认领；teamId 缺省（旧构造 / 既有测试）保持全量保守
+  // 语义（宁可多常驻、不可断链）。构造照上面 §4.1 用例：真实 runner + 假 child +
+  // waiting_human 链行，任务侧判定（周期侧同 SQL 同过滤，不单列）。
+  describe('作用域化常驻判定（T6）', () => {
+    /** 团队会话 + 挂在该会话上的 waiting_human 派发链（判定两侧共用同一个数据面） */
+    function seedWaitingChainInTeamSession(): string {
+      // sessions.team_id FK → teams 行先行（leader 指向既有成员行 inst-sub）
+      getDb()
+        .prepare(
+          `INSERT OR IGNORE INTO teams (id, workspace_id, name, icon_emoji, leader_instance_id)
+           VALUES ('team-1', 'ws', '甲队', '⛰️', 'inst-sub')`,
+        )
+        .run();
+      const teamSess = insertSession({
+        workspaceId: 'ws',
+        title: '甲队会话',
+        sessionType: 'collab',
+        teamId: 'team-1',
+      }).id;
+      const t = insertTask({
+        origin: 'dispatch',
+        workspaceId: 'ws',
+        title: 'T-scoped-wait',
+        status: 'in_progress',
+        creatorUserId: 'agent:inst-pm',
+        assigneeAgentId: 'inst-sub',
+        executionSessionId: teamSess,
+        sourceSessionId: teamSess,
+        startedAt: Date.now(),
+      });
+      // 直写等待态（仅造数据——生产写路径红线不变；release 决策读的就是它）
+      getDb()
+        .prepare('UPDATE tasks SET status = ? WHERE id = ?')
+        .run('waiting_human', t.id);
+      return t.id;
+    }
+
+    function mkScopedRunner(warmPool: WarmPool, teamId?: string | null): AgentRunner {
+      return new AgentRunner({
+        agentAssignmentId: 'inst-sub',
+        agentUserId: 'agent-sub',
+        workspaceId: 'ws',
+        warmPool,
+        taskEndGraceMs: 10_000,
+        ...(teamId === undefined ? {} : { teamId }),
+      });
+    }
+
+    it('团队会话有等待链 → 基础作用域 runner（teamId=null）不收为常驻', async () => {
+      seedWaitingChainInTeamSession();
+      const child = mkMockChild();
+      const warmPool = new WarmPool({ spawn: vi.fn().mockResolvedValue(child) });
+      await warmPool.warm('inst-sub');
+      const runner = mkScopedRunner(warmPool, null);
+
+      const taskId = seedWaitingChainInTeamSession();
+      await executeRound(runner, taskId, 'ss-base');
+      finishRound(child, 'ss-base');
+
+      // 等待链挂在团队会话上 → 基础作用域不认领：按无等待工作处置（kill、不入常驻表）
+      expect(child.kill).toHaveBeenCalled();
+      expect(warmPool.residentCount()).toBe(0);
+    });
+
+    it('同团队会话有等待链 → 团队作用域 runner（teamId=team-1）收为常驻', async () => {
+      seedWaitingChainInTeamSession();
+      const child = mkMockChild();
+      const warmPool = new WarmPool({ spawn: vi.fn().mockResolvedValue(child) });
+      await warmPool.warm('inst-sub');
+      const runner = mkScopedRunner(warmPool, 'team-1');
+
+      const taskId = seedWaitingChainInTeamSession();
+      await executeRound(runner, taskId, 'ss-team');
+      finishRound(child, 'ss-team');
+
+      // 作用域归属一致 → 常驻（不 kill、入表）；活跃表清理照旧
+      expect(child.kill).not.toHaveBeenCalled();
+      expect(warmPool.residentCount()).toBe(1);
+      expect(runner.activeTaskCount()).toBe(0);
+    });
+
+    it('teamId 缺省（旧构造 / 既有测试）→ 全量语义不变：团队会话等待链照常常驻', async () => {
+      seedWaitingChainInTeamSession();
+      const child = mkMockChild();
+      const warmPool = new WarmPool({ spawn: vi.fn().mockResolvedValue(child) });
+      await warmPool.warm('inst-sub');
+      // 不传 teamId——回归锁：作用域化不得改变缺省构造的既有行为
+      const runner = mkScopedRunner(warmPool);
+
+      const taskId = seedWaitingChainInTeamSession();
+      await executeRound(runner, taskId, 'ss-legacy');
+      finishRound(child, 'ss-legacy');
+
+      expect(child.kill).not.toHaveBeenCalled();
+      expect(warmPool.residentCount()).toBe(1);
+    });
+  });
+
   // === standby 自杀兜底按回合解装（评审 Important 修复的回归锁） ===
   //
   // 修复前缺陷：watchdog 只按入站 IPC 判活跃——长回合（长 bash / 长 LLM，无

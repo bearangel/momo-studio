@@ -173,10 +173,12 @@ vi.mock('../../src/main/agent/router-bootstrap', async (importOriginal) => {
   return { ...actual, ensureRouterService: vi.fn(async () => undefined) };
 });
 
-// start-chain 替身（importOriginal 透传真实现）：只在 buildMemberRuntimeOpts 上加
-// 「算完即挂」闸门与「定向抛错」缝。缺省逐字透传，其余用例零影响。
-vi.mock('../../src/main/agent/start-chain', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/main/agent/start-chain')>();
+// member-runtime-opts 替身（importOriginal 透传真实现）：只在 buildMemberRuntimeOpts
+// 上加「算完即挂」闸门与「定向抛错」缝。缺省逐字透传，其余用例零影响。
+// （T6：重算链迁出 start-chain 后，缝随链迁到叶子模块 member-runtime-opts——
+// 注册表的 doReconfigureScope 静态 import 它，替身照旧拦得到。）
+vi.mock('../../src/main/agent/member-runtime-opts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/agent/member-runtime-opts')>();
   return {
     ...actual,
     buildMemberRuntimeOpts: async (instanceId: string, teamId: string | null) => {
@@ -490,8 +492,9 @@ describe('缺口 B（旧代际泄漏专项）：借出的旧代际子进程全�
     // 「回合收尾 → 常驻」的判定前提（agent-runner §4.1 任务期常驻）：该 agent 名下
     // 有等待中的 dispatch 工作（waiting_human）。夹具落一条 dispatch 簿记行并直写
     // waiting_human（仅造数据——生产写路径红线不变），否则 ephemeral 回合收尾走
-    // release（销毁）分支，常驻借出场景根本不会发生。
-    const waitSess = insertSession({ workspaceId: WS, title: '缺口B等待会话', sessionType: 'collab' }).id;
+    // release（销毁）分支，常驻借出场景根本不会发生。会话挂甲队（T6 作用域化）：
+    // 等待链按 runner 作用域过滤——团队作用域 runner 只认领挂本队会话的链。
+    const waitSess = insertSession({ workspaceId: WS, title: '缺口B等待会话', sessionType: 'collab', teamId: T1 }).id;
     ledgerInsertDispatch({
       taskId: 'T-cg-wait',
       body: '停在等待人类的链',

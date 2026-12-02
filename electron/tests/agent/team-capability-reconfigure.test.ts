@@ -136,11 +136,13 @@ vi.mock('../../src/main/skill/zip-uploader', async (importOriginal) => {
   };
 });
 
-// start-chain 替身（importOriginal 透传真实现）：只在 buildMemberRuntimeOpts 上加
-// 「算完即挂」闸门——同键重配置用例用它构造「R1 读到 O1 后不落定」的重叠窗口
+// member-runtime-opts 替身（importOriginal 透传真实现）：只在 buildMemberRuntimeOpts
+// 上加「算完即挂」闸门——同键重配置用例用它构造「R1 读到 O1 后不落定」的重叠窗口
 //（评审 Important 1）。缺省（闸门队列空）逐字透传，其余用例零影响。
-vi.mock('../../src/main/agent/start-chain', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/main/agent/start-chain')>();
+// （T6：重算链迁出 start-chain 后，闸门随链迁到叶子模块 member-runtime-opts——
+// 注册表的 doReconfigureScope 静态 import 它，闸门照旧拦得到。）
+vi.mock('../../src/main/agent/member-runtime-opts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/agent/member-runtime-opts')>();
   return {
     ...actual,
     buildMemberRuntimeOpts: async (instanceId: string, teamId: string | null) => {

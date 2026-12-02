@@ -336,9 +336,11 @@ export class WarmPool {
     // （borrowCount > 0）时**不顶掉**——借用计数挂在条目上，顶掉即丢失：其借者
     // 归还时已不是当前条目，代际判定退化为「旧代际 → 销毁」，杀掉仍在跑的回合
     //（设计附录 A 已知限制第一条）。有借者的条目由最后一个借者归还时再处置；
-    // 本次归还的进程不进入常驻，直接销毁。
+    // 本次归还的进程不进入常驻，直接销毁（T6：销毁留痕——借者视角只看到进程
+    // 没了，这里把原因写进日志便于对账）。
     const existing = this.residents.get(agentId);
     if (existing && existing.runtime !== runtime && existing.borrowCount > 0) {
+      logger.info('覆盖归还销毁：常驻条目仍有借者', { agentId, pid: runtime.child.pid });
       this.release(runtime);
       return;
     }

@@ -126,10 +126,11 @@ vi.mock('../../src/main/agent/router-bootstrap', async (importOriginal) => {
   return { ...actual, ensureRouterService: vi.fn(async () => undefined) };
 });
 
-// start-chain 替身（importOriginal 透传真实现）：只在 buildMemberRuntimeOpts 上加
-// 「定向抛错」缝。缺省逐字透传，其余用例零影响。
-vi.mock('../../src/main/agent/start-chain', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('../../src/main/agent/start-chain')>();
+// member-runtime-opts 替身（importOriginal 透传真实现）：只在 buildMemberRuntimeOpts
+// 上加「定向抛错」缝。缺省逐字透传，其余用例零影响。
+// （T6：重算链迁出 start-chain 后，缝随链迁到叶子模块 member-runtime-opts。）
+vi.mock('../../src/main/agent/member-runtime-opts', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/agent/member-runtime-opts')>();
   return {
     ...actual,
     buildMemberRuntimeOpts: async (instanceId: string, teamId: string | null) => {

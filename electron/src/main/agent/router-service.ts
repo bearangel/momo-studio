@@ -3112,18 +3112,20 @@ export class RouterService {
    */
   settleChainsOnAgentStop(instanceId: string, trigger: AgentStopTrigger, teamFilter?: string | null): void {
     for (const taskId of dispatchRegistry.inFlightTaskIdsBySubAgent(instanceId)) {
+      // 每链单次 get（T6）：作用域过滤与 wasQueued 判定共用同一次查册——此前
+      // 过滤分支与排队判定各 get 一次，同链两次。
+      const chainHandle = dispatchRegistry.get(taskId);
       // D9 作用域过滤：链所在会话的团队归属与 teamFilter 比对（undefined = 不过滤）。
       // 链句柄不在册（防御，理论上 inFlight 清单与 get 同源）→ 按「不过滤」之外的最紧
       // 口径处理：视作基础作用域链（teamId null）参与比对，避免误落定别队链
       if (teamFilter !== undefined) {
-        const handle = dispatchRegistry.get(taskId);
-        const chainTeamId = handle ? teamIdForSession(handle.sessionId) : null;
+        const chainTeamId = chainHandle ? teamIdForSession(chainHandle.sessionId) : null;
         if (chainTeamId !== teamFilter) continue;
       }
       try {
         // 排队中的链（并发上限 spec §5.7 收口表）：尚在闸门队列里、从未开始执行
         // ——正文不带「已产出文件变更 N 处」（从未执行过），改写为「尚未开始执行」
-        const wasQueued = dispatchRegistry.get(taskId)?.queued === true;
+        const wasQueued = chainHandle?.queued === true;
         // W2 回执计数读真——两条审计聚合查询只在跑的链才消费（排队链从未执行，
         // 正文不带产出统计；此前先查后丢是白打的两次聚合查询——Task 6 修复轮）
         const toolCalls = wasQueued ? 0 : countToolCallsForTask(taskId);

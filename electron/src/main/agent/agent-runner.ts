@@ -202,6 +202,14 @@ export interface AgentRunnerOpts {
   workspaceDir?: string;
   /** runtime 配置（task-driven 模式下由 warmPool spawn 注入，runner 自身不直接使用） */
   config?: AgentRuntimeOpts;
+  /**
+   * 作用域团队归属（2026-12-01 团队作用域设计；T6 常驻判定作用域化）——
+   * 常驻判定（hasWaitingDispatchWork）按它过滤等待工作：undefined = 旧构造 /
+   * 测试缺省 → 不过滤（保持全量保守语义：宁可多常驻、不可断链）；null =
+   * 基础作用域 → 只认执行会话无团队归属的等待工作；字符串 = 团队作用域 →
+   * 只认挂该团队会话的等待工作。注册表构造时传 scope.teamId。
+   */
+  teamId?: string | null;
   /** 共享 warm pool（多个 AgentRunner 可共用同一 pool） */
   warmPool: WarmPool;
   /**
@@ -936,29 +944,47 @@ export class AgentRunner {
    *      周期未闭合。生产不变量「同会话至多一个 open 锚点」（routeDispatch 仅在
    *      无 open 锚点时 insert）下 EXISTS 任意 open 行与「最新锚点 open」等价；
    *      单条 SQL 一带出，session_id 过滤吃 idx_messages_room_created 既有索引）
+   * 作用域过滤（T6，2026-12-01 团队作用域设计）：两向都 JOIN sessions 按本
+   * runner 的 teamId 过滤——null = 基础作用域只认无团队会话的等待工作、字符串
+   * = 团队作用域只认挂该团队会话的；undefined（旧构造 / 测试缺省）不加过滤，
+   * 保持全量保守语义：**宁可多常驻、不可断链**。
    * 查询失败不阻塞收尾——宁可少常驻（下回合冷启动）不可断链。
    */
   private hasWaitingDispatchWork(): boolean {
+    // 过滤条件三选一（undefined 不拼条件 = 全量，既有行为逐字不变；与注册表
+    // pauseRunningTasksForAgent 的 teamFilter 三态同款口径）
+    const teamId = this.opts.teamId;
+    const scopeCondition =
+      teamId === undefined ? '' : teamId === null ? ' AND s.team_id IS NULL' : ' AND s.team_id = ?';
+    const scopeParams = teamId !== undefined && teamId !== null ? [teamId] : [];
     try {
       const row = getDb()
         .prepare(
           `SELECT 1 AS hit WHERE EXISTS (
-             SELECT 1 FROM tasks
-              WHERE origin='dispatch' AND status='waiting_human' AND assignee_agent_id=?
+             SELECT 1 FROM tasks t
+              JOIN sessions s ON s.id = t.execution_session_id
+              WHERE t.origin='dispatch' AND t.status='waiting_human'
+                AND t.assignee_agent_id=?${scopeCondition}
            ) OR EXISTS (
              SELECT 1
                FROM session_members sm
-              WHERE sm.instance_id=? AND sm.is_leader=1
+               JOIN sessions s ON s.id = sm.session_id
+              WHERE sm.instance_id=? AND sm.is_leader=1${scopeCondition}
                 AND EXISTS (
                   SELECT 1 FROM messages m
                    WHERE m.session_id=sm.session_id
                      AND m.sender='system' AND m.event_type='cycle_anchor'
                      AND json_extract(m.body,'$.status')='open'
-                )
+                 )
            )
            LIMIT 1`,
         )
-        .get(this.opts.agentAssignmentId, this.opts.agentAssignmentId);
+        .get(
+          this.opts.agentAssignmentId,
+          ...scopeParams,
+          this.opts.agentAssignmentId,
+          ...scopeParams,
+        );
       return row !== undefined;
     } catch {
       return false;
