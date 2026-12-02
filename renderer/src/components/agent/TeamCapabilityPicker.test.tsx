@@ -351,7 +351,7 @@ describe('TeamCapabilityPicker — 候选拉取失败的「无法核对」组（
 
     // 行内错误照旧；空态不声称「尚未注册任何 MCP」（候选域不完整 ≠ 没有候选）
     expect(await screen.findByText('资源库拉取失败')).toBeInTheDocument();
-    expect(screen.getByText('候选清单拉取失败，已选项暂无法核对（可重试或移除）')).toBeInTheDocument();
+    expect(screen.getByText('候选清单拉取失败，已选项暂无法核对（可移除）')).toBeInTheDocument();
     // 「无法核对」组只列已选但无主进程口径可对照的 ref；gone-mcp 有主进程口径
     //（unresolved*）→ 走「不可用」组照常可见，不重复进「无法核对」
     expect(screen.getByText('无法核对（1）')).toBeInTheDocument();
@@ -362,6 +362,22 @@ describe('TeamCapabilityPicker — 候选拉取失败的「无法核对」组（
     fireEvent.click(screen.getByRole('button', { name: '移除无法核对引用：mcp-alpha' }));
     await waitFor(() => expect(removeTeamCapability).toHaveBeenCalledWith('team-1', 'mcp', 'mcp-alpha'));
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+  });
+
+  it('写穿成功后的 setError(null) 不清掉「无法核对」组与拉取失败空态（修复波 M7：组派生自独立 candidatesFailed）', async () => {
+    mockResourceList.mockRejectedValue(new Error('资源库拉取失败'));
+    const onChanged = vi.fn().mockResolvedValue(undefined);
+    renderPicker({ skills: [], mcps: ['mcp-alpha'] }, onChanged);
+    fireEvent.click(await screen.findByRole('button', { name: '移除无法核对引用：mcp-alpha' }));
+    await waitFor(() => expect(removeTeamCapability).toHaveBeenCalledWith('team-1', 'mcp', 'mcp-alpha'));
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+
+    // 改前：组从共用的 error 派生——移除入口开局 setError(null) 后组消失、空态
+    // 又声称「尚未注册」（候选明明是拉取失败而非没有）。改后：组与空态派生自
+    // 独立的拉取失败态，写穿错误清不掉它
+    expect(await screen.findByText('无法核对（1）')).toBeInTheDocument();
+    expect(screen.getByText('候选清单拉取失败，已选项暂无法核对（可移除）')).toBeInTheDocument();
+    expect(screen.queryByText('尚未注册任何 MCP')).not.toBeInTheDocument();
   });
 
   it('拉取成功落定后「无法核对」组消失（ref 归入「不可用」判定面）', async () => {

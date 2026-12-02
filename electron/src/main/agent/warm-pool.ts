@@ -299,7 +299,9 @@ export class WarmPool {
    *
    * 覆盖归还（同 agentId 已有别的 runtime 的条目）：条目仍有借者时**不顶掉**——本次
    * 归还的进程直接销毁、不入常驻，有借者的条目留给最后一个借者归还时处置（设计
-   * 附录 A 已知限制第一条）；无借者时维持原语义（旧条目摘表不杀、新 runtime 入表）。
+   * 附录 A 已知限制第一条）；无借者时旧条目整条销毁（修复波 M10——改前「摘表不
+   * 杀」会把旧子进程留成孤儿：条目已摘、空闲计时器随之消失，空闲窗内再无回收路
+   * 径）、新 runtime 入表。
    */
   releaseResident(agentId: string, runtime: WarmRuntime): void {
     // 终态池不再接收归还（规则 5）：在跑回合越过 destroyAll 归还的子进程直接
@@ -344,10 +346,16 @@ export class WarmPool {
       this.release(runtime);
       return;
     }
-    // 无借者的覆盖归还（或同一 runtime 的末次归还）：先清旧计时器再入表，
-    // 防旧计时器悬挂到点后误杀新条目（终审 T5a）——Map.set 只覆盖条目引用，
-    // 不清理旧 timer
-    if (existing) {
+    // 无借者的**异 runtime** 覆盖归还：旧条目整条销毁（修复波 M10，release 自带
+    // 「清计时器 + 摘表 + kill」幂等三连）——改前「摘表不 kill」的动机只是换上
+    // 新条目，但条目摘除后空闲计时器随之消失，旧子进程在 15 分钟空闲窗内再没有
+    // 任何回收路径——孤儿进程。走到这里的异 runtime 旧条目必无借者（有借者的
+    // 分支在上面提前返回），销毁是安全的；后续 acquire 复用新入表的 runtime，
+    // 行为面不变。同一 runtime 的末次归还（计数 1→0）不是覆盖：只清旧计时器
+    //（防悬挂到点误杀新条目，终审 T5a），条目在下方原样重武装，绝不销毁。
+    if (existing && existing.runtime !== runtime) {
+      this.release(existing.runtime);
+    } else if (existing) {
       clearTimeout(existing.timer);
       this.residents.delete(agentId);
     }

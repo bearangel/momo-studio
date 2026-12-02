@@ -29,11 +29,12 @@ vi.mock('../../src/main/agent/crud', () => ({
   removeMcpRefsFromAgents: vi.fn(),
 }));
 
-// host-manager mock：reload 生效链只在「停用方向」经 invalidateMcpByName 触池，
-// 顺序断言（失效先于重配置）据此观测；mcp-sync 的 register/delete 同 mock 保
-// 图谱完整（syncPluginMcps 重载期会调 registerMcpDefinition）。
+// host-manager mock：reload 生效链只在「停用方向」经 stopMcp 触池（修复波 M5：
+// 按 workspace 逐出，替代跨 ws 全量的 invalidateMcpByName），顺序断言（失效先于
+// 重配置）据此观测；mcp-sync 的 register/delete 同 mock 保图谱完整（syncPluginMcps
+// 重载期会调 registerMcpDefinition）。
 const hostFns = vi.hoisted(() => ({
-  invalidateMcpByName: vi.fn(),
+  stopMcp: vi.fn(async (_workspaceId: string, _mcpName: string) => undefined),
   registerMcpDefinition: vi.fn(),
   deleteMcpDefinitionRow: vi.fn(),
 }));
@@ -74,7 +75,7 @@ beforeEach(() => {
   registryFns.stopAgentRuntime.mockReset();
   registryFns.startAgentRuntime.mockReset();
   registryFns.reconfigureMemberRuntime.mockReset().mockResolvedValue([]);
-  hostFns.invalidateMcpByName.mockReset();
+  hostFns.stopMcp.mockReset().mockResolvedValue(undefined);
   hostFns.registerMcpDefinition.mockReset();
   hostFns.deleteMcpDefinitionRow.mockReset();
   agentCrudFns.listAgentDefinitions.mockReset().mockReturnValue([]);
@@ -142,15 +143,16 @@ describe('reloadPlugin', () => {
       { instanceId: 'inst-2', agentDefinitionId: 'def-1', agentUserId: '@a:2', lastRunning: false },
     ]);
     await rebuildWorkspaceRuntimes('cg', 'ws1', { invalidateMcpNames: ['cgx', 'cgy'] });
-    // 池失效逐名调用
-    expect(hostFns.invalidateMcpByName).toHaveBeenCalledWith('cgx');
-    expect(hostFns.invalidateMcpByName).toHaveBeenCalledWith('cgy');
+    // 池失效逐名调用——按 workspace 逐出（M5：不再跨 ws 误伤别的 workspace 的
+    // 活连接）
+    expect(hostFns.stopMcp).toHaveBeenCalledWith('ws1', 'cgx');
+    expect(hostFns.stopMcp).toHaveBeenCalledWith('ws1', 'cgy');
     // 只重配置在线成员（lastRunning 过滤）
     expect(registryFns.reconfigureMemberRuntime).toHaveBeenCalledTimes(1);
     expect(registryFns.reconfigureMemberRuntime).toHaveBeenCalledWith('inst-1');
     // 顺序：失效池在重配置之前——旧代际手里的活连接先断，此后按需拉起由
     // getOrStartMcp 插件守卫拒绝（不再依赖「stop 之后才失效」的两阶段窗口）
-    expect(hostFns.invalidateMcpByName.mock.invocationCallOrder[0]!).toBeLessThan(
+    expect(hostFns.stopMcp.mock.invocationCallOrder[0]!).toBeLessThan(
       registryFns.reconfigureMemberRuntime.mock.invocationCallOrder[0]!,
     );
     // 不停机

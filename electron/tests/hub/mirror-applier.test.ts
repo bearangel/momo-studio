@@ -53,6 +53,13 @@ vi.mock('../../src/main/hub/client', () => ({
   createHubClient: vi.fn(() => ({ start: vi.fn(), stop: vi.fn(), state: (): string => 'disconnected', hubProtoVer: (): string | null => null })),
   enrollOverHttp: vi.fn(async () => ({ nodeId: 'node-1', deviceToken: 'tok-1' })),
 }));
+// 修复波 M6：镜像插件启停改走 rebuildWorkspaceRuntimes（与 plugin:setEnabled 同
+// 生效链）。本文件替身之——真实生效链由 tests/plugin/* 与 tests/mcp/* 覆盖，
+// 这里只记录调用事实供「两个方向都触发、参数正确」断言。
+const reloadFns = vi.hoisted(() => ({
+  rebuildWorkspaceRuntimes: vi.fn(async (_pluginId: string, _workspaceId: string, _opts?: { invalidateMcpNames?: string[] }) => undefined),
+}));
+vi.mock('../../src/main/plugin/reload', () => reloadFns);
 vi.mock('../../src/main/logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
@@ -81,6 +88,7 @@ beforeEach(() => {
   process.env.AP_USER_DATA_DIR = tmpRoot;
   setKeychainImpl(memKeychain);
   runMigrations();
+  reloadFns.rebuildWorkspaceRuntimes.mockClear();
 });
 afterEach(() => {
   closeDb();
@@ -468,6 +476,72 @@ describe('computeDiffSummary 七子段计数（经 conflict 路径断言）', ()
     // skill：builtin-skill-ghost added 1；插件：dropped-plugin removed 1
     // provider：anthropic 缺席 added 1；prefs：maxConcurrentTasks 3→9 changed 1
     expect(outcome.diffSummary).toEqual({ added: 4, removed: 5, changed: 2 });
+  });
+});
+
+// ── 修复波 M6：镜像插件启停走 rebuildWorkspaceRuntimes ────────────────────
+// 改前镜像直接 setPluginEnabled（启停不触达在线成员的运行时——启用方向在线成员
+// 拿不到新插件工具 / MCP，停用方向能力摘除要等下一轮 spawn）。改后与插件页
+// plugin:setEnabled 同一生效链；fire-and-forget，镜像主流程不因重配置失败而失败。
+
+describe('镜像插件启停接 rebuildWorkspaceRuntimes（修复波 M6）', () => {
+  it('启用方向：镜像打开的插件 → rebuild(pluginId, ws)（不失效池——无旧连接可断）', async () => {
+    const wsId = await mkWorkspace('prod-dev');
+    seedPluginRow('fresh-plugin');
+    const manifest = baseManifest({
+      config: { pluginsEnabled: [{ pluginId: 'fresh-plugin', slug: 'fresh-plugin' }] },
+    });
+    const outcome = await applyMirrorSnapshot(
+      applyPayload({ confirm: true }),
+      makeDeps(await makeArchive(manifest)),
+    );
+    expect(outcome.ok).toBe(true);
+    // fire-and-forget：等异步链落定再断言
+    await vi.waitFor(() =>
+      expect(reloadFns.rebuildWorkspaceRuntimes).toHaveBeenCalledWith(
+        'fresh-plugin', wsId, { invalidateMcpNames: undefined },
+      ),
+    );
+  });
+
+  it('停用方向：镜像关掉的插件 → rebuild 带 invalidateMcpNames（该插件 MCP 名单）', async () => {
+    const wsId = await mkWorkspace('prod-dev');
+    seedPluginRow('gone-plugin');
+    // 该插件名下一条 MCP——停用方向应携带它的名字失效池（先断旧代际的活连接）
+    registerMcpDefinition({
+      id: randomUUID(), name: 'gone-mcp', version: '1.0.0',
+      command: 'npx', args: [], source: 'plugin', pluginId: 'gone-plugin',
+    });
+    setPluginEnabled('gone-plugin', wsId, true);
+    const manifest = baseManifest({ config: { pluginsEnabled: [] } });
+    const outcome = await applyMirrorSnapshot(
+      applyPayload({ confirm: true }),
+      makeDeps(await makeArchive(manifest)),
+    );
+    expect(outcome.ok).toBe(true);
+    await vi.waitFor(() =>
+      expect(reloadFns.rebuildWorkspaceRuntimes).toHaveBeenCalledWith(
+        'gone-plugin', wsId, { invalidateMcpNames: ['gone-mcp'] },
+      ),
+    );
+    // 镜像面本身照旧：启停对齐已落库
+    expect(isPluginEnabled('gone-plugin', wsId)).toBe(false);
+  });
+
+  it('无启停变化（快照与本地同向）→ 不触发 rebuild（无变化零扰动）', async () => {
+    const wsId = await mkWorkspace('prod-dev');
+    seedPluginRow('kept-plugin');
+    setPluginEnabled('kept-plugin', wsId, true);
+    const manifest = baseManifest({
+      config: { pluginsEnabled: [{ pluginId: 'kept-plugin', slug: 'kept-plugin' }] },
+    });
+    const outcome = await applyMirrorSnapshot(
+      applyPayload({ confirm: true }),
+      makeDeps(await makeArchive(manifest)),
+    );
+    expect(outcome.ok).toBe(true);
+    await new Promise((r) => setTimeout(r, 30));
+    expect(reloadFns.rebuildWorkspaceRuntimes).not.toHaveBeenCalled();
   });
 });
 

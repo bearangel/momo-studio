@@ -20,7 +20,7 @@ import { resolvePluginRoot } from './assembly';
 import { parseManifest, validateManifest } from './manifest';
 import { validatePanelsAtRoot, notifyPanelsChanged } from './panel-sync';
 import { getDb } from '../storage/db';
-import { invalidateMcpByName } from '../mcp/host-manager';
+import { stopMcp } from '../mcp/host-manager';
 import type { PluginRecord } from './types';
 
 /** 重载插件：manifest 刷新 + 组件重激活 + 受影响 workspace 的池内重配置 */
@@ -96,9 +96,12 @@ export async function rebuildWorkspaceRuntimes(
     .prepare(`SELECT id FROM workspaces WHERE id = ?`)
     .get(workspaceId) as { id: string } | undefined;
   if (!ws) return;
-  // 阶段一：先失效池（保留既有「先失效」语义）——逐名断掉全部 workspace 的旧连接
+  // 阶段一：先失效池（保留既有「先失效」语义）——逐名断掉本 workspace 的旧连接
+  //（修复波 M5：由跨 ws 全量 invalidateMcpByName 改为按 workspace 的 stopMcp——
+  //  启停/重载是「该 workspace 的 enablement 变更」，别的 workspace（仍启用该
+  //  插件）的活连接不该被误伤断连）
   if (opts.invalidateMcpNames) {
-    for (const name of opts.invalidateMcpNames) invalidateMcpByName(name);
+    for (const name of opts.invalidateMcpNames) await stopMcp(workspaceId, name);
   }
   // 阶段二：在线成员逐个池内重配置（重算 AGENT_CONFIG 喂池；未在线成员下次拉起
   // 自然读到新配置，无需处理）。单个成员失败如实留痕（带 pluginId / instanceId）

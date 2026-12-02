@@ -99,20 +99,24 @@ describe('WarmPool 常驻表', () => {
     expect(pool.residentCount()).toBe(0); // 条目已清（计时器连带解除）
   });
 
-  // T5a：同 agentId 换 runtime 覆盖归还——旧计时器必须清理，不得悬挂到点
-  // 误杀新条目（修复前 Map.set 只覆盖引用，旧 timer 仍armed）
-  it('releaseResident 覆盖同 agentId 旧条目——旧计时器清理，不误杀', async () => {
+  // T5a：同 agentId 换 runtime 覆盖归还——旧条目的空闲计时器不得悬挂到点误杀
+  // 新条目（修复前 Map.set 只覆盖引用，旧 timer 仍 armed）。修复波 M10 起旧条目
+  // 在覆盖归还时整条销毁（release 清计时器 + kill）——「不误杀」不变量由两条
+  // 更强的断言共同承载：旧子进程立即回收（不再留孤儿）、到点后只有新条目按自身
+  // 计时回收一次。
+  it('releaseResident 覆盖同 agentId 旧条目——旧条目销毁（计时器连带清理），不悬挂误杀', async () => {
     vi.useFakeTimers();
     const pool = new WarmPool({ spawn: async () => fakeChild() });
     pool.setResidentIdleMs(10 * 60_000);
     const oldRt = await pool.acquire('agent-a');
     pool.releaseResident('agent-a', oldRt); // 旧条目 + 计时器 #1
     const newRt: WarmRuntime = { child: fakeChild(), spawnedAt: Date.now(), agentId: 'agent-a', generation: 0 };
-    pool.releaseResident('agent-a', newRt); // 覆盖归还（计时器 #2）
+    pool.releaseResident('agent-a', newRt); // 覆盖归还（M10：旧条目销毁，计时器 #2）
+    expect(oldRt.child.kill).toHaveBeenCalledTimes(1); // 旧条目立即回收（M10 前是「摘表不杀」留孤儿）
     expect(pool.residentCount()).toBe(1);
     vi.advanceTimersByTime(10 * 60_001);
-    expect(newRt.child.kill).toHaveBeenCalled(); // 新条目按自身计时回收
-    expect(oldRt.child.kill).not.toHaveBeenCalled(); // 旧计时器已清理——悬挂会在此刻误杀
+    expect(newRt.child.kill).toHaveBeenCalledTimes(1); // 新条目按自身计时回收恰一次
+    expect(oldRt.child.kill).toHaveBeenCalledTimes(1); // 旧计时器已随销毁清理——悬挂会在此刻出现第二次 kill
     expect(pool.residentCount()).toBe(0);
   });
 });

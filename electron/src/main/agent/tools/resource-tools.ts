@@ -239,7 +239,7 @@ export class ResourceTools implements ToolModule {
       {
         name: 'update_skill',
         description:
-          '更新已安装技能（SKILL.md 全量替换——清目录重写 SKILL.md + references + 校验和，不做差量 patch；references 缺省保留不动）。仅 custom 源可改：builtin / marketplace 源会被拒绝，指引用户走应用内资源库界面；slug 不存在报错并指路 create_skill。恒确认：技能内容即 agent 行为注入，会弹用户确认卡，被拒后不得重试。返回挂此技能的成员数与 needsRestart（技能在 spawn 时注入，更新已自动重配置在线成员、下一轮生效，无需重启）。',
+          '更新已安装技能（SKILL.md 全量替换——清目录重写 SKILL.md + references + 校验和，不做差量 patch；references 缺省保留不动）。仅 custom 源可改：builtin / marketplace 源会被拒绝，指引用户走应用内资源库界面；slug 不存在报错并指路 create_skill。恒确认：技能内容即 agent 行为注入，会弹用户确认卡，被拒后不得重试。返回挂此技能的成员数与 needsRestart（兼容字段，恒为无需重启；技能在 spawn 时注入，更新时已向在线成员发起池内重配置——fire-and-forget 后台进行，不承诺已完成，下一轮起读新配置）。',
         inputSchema: {
           type: 'object',
           properties: {

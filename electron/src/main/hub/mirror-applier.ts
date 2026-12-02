@@ -42,6 +42,7 @@ import { listRegistered, setMcpEnabledDefinition } from '../mcp/host-manager';
 import { readBuiltinManifestBySlug } from '../agent/builtin';
 import { listInstalled, getSkillsDir } from '../skill/zip-uploader';
 import { listPlugins, getPlugin, isPluginEnabled, setPluginEnabled } from '../plugin/registry';
+import { rebuildWorkspaceRuntimes } from '../plugin/reload';
 import { updateGlobalSettings, getGlobalSettings } from '../settings/crud';
 import { assertSafeTarMembers } from '../plugin/installer';
 import { resolveTmpDir } from '../paths';
@@ -530,6 +531,29 @@ async function installResources(
   return { applied, skipped };
 }
 
+/** 镜像插件启停后的池内重配置（修复波 M6，与 plugin/ipc.handlers.ts setEnabled
+ *  同款生效链）：停用方向先失效该插件 MCP 池（invalidateMcpNames 取该插件的
+ *  mcp_definitions 名单——先断旧代际手里的活连接，此后按需拉起由 getOrStartMcp
+ *  插件守卫拒绝）；启用方向不失效（无旧连接可断），重配置让在线成员拿到新插件
+ *  工具 / MCP。fire-and-forget + 兜底 warn——镜像主流程不因重配置失败而失败。 */
+function rebuildAfterPluginEnablement(pluginId: string, workspaceId: string, enabled: boolean): void {
+  const invalidateMcpNames = enabled
+    ? undefined
+    : (
+        getDb()
+          .prepare(`SELECT name FROM mcp_definitions WHERE plugin_id = ?`)
+          .all(pluginId) as Array<{ name: string }>
+      ).map((r) => r.name);
+  void rebuildWorkspaceRuntimes(pluginId, workspaceId, { invalidateMcpNames }).catch((err) =>
+    logger.warn('镜像插件启停后的重配置失败（旧代际继续服务，下一轮自愈）', {
+      pluginId,
+      workspaceId,
+      enabled,
+      error: err instanceof Error ? err.message : String(err),
+    }),
+  );
+}
+
 /** 配置整体替换（后于资源补装）。软失败引用收集入 unresolvedRefs。
  *  defaultAgent（D2 可选段）：按名对齐重建成员后回写目标默认位——委派
  *  resolveAgentInstance 无 agentSlug 兜底链的数据前提；段缺省不动目标默认位
@@ -712,17 +736,27 @@ async function applyConfig(
   }
 
   // ── pluginsEnabled：本工作空间启用面整体替换 ──
+  // 修复波 M6：启停不再只是写 enablement 行——与插件页 plugin:setEnabled 同一
+  // 生效链（rebuildWorkspaceRuntimes：停用方向先失效该插件 MCP 池再对该 ws 在线
+  // 成员重算 AGENT_CONFIG；启用方向在线成员立即拿到新插件工具 / MCP）。改前镜像
+  // 直接 setPluginEnabled，在线成员的运行时面不触达（能力摘除/生效都要等下一轮
+  // spawn 或冷启动）。fire-and-forget + 兜底 warn：镜像主流程不因重配置失败而
+  // 失败（软失败语义与本函数其余各段一致）。
   const wantedPlugins = new Set(cfg.pluginsEnabled.map((p) => p.pluginId));
   for (const p of cfg.pluginsEnabled) {
     if (!getPlugin(p.pluginId)) {
       unresolved.push(`plugin:${p.pluginId}`); // 注册行缺席（补装失败/未发布）——软失败
       continue;
     }
-    if (!isPluginEnabled(p.pluginId, workspaceId)) setPluginEnabled(p.pluginId, workspaceId, true);
+    if (!isPluginEnabled(p.pluginId, workspaceId)) {
+      setPluginEnabled(p.pluginId, workspaceId, true);
+      rebuildAfterPluginEnablement(p.pluginId, workspaceId, true);
+    }
   }
   for (const p of listPlugins()) {
     if (!wantedPlugins.has(p.id) && isPluginEnabled(p.id, workspaceId)) {
       setPluginEnabled(p.id, workspaceId, false);
+      rebuildAfterPluginEnablement(p.id, workspaceId, false);
     }
   }
 

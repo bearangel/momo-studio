@@ -23,7 +23,7 @@ vi.mock('../../src/main/agent/runtime-registry', () => registryFns);
 
 const hostFns = vi.hoisted(() => ({
   registerMcpDefinition: vi.fn(),
-  invalidateMcpByName: vi.fn(),
+  stopMcp: vi.fn(async (_workspaceId: string, _mcpName: string) => undefined),
 }));
 vi.mock('../../src/main/mcp/host-manager', () => hostFns);
 
@@ -99,7 +99,7 @@ beforeEach(() => {
   registryFns.stopAgentRuntime.mockClear();
   registryFns.startAgentRuntime.mockClear();
   registryFns.reconfigureMemberRuntime.mockClear();
-  hostFns.invalidateMcpByName.mockClear();
+  hostFns.stopMcp.mockClear();
   registerPluginHandlers();
 });
 afterEach(() => {
@@ -117,7 +117,8 @@ describe('plugin:setEnabled 即时生效（spec §7；T4 池内重配置）', ()
     // 不再 stop→start 重建（池内换芯：runner / 进程不动）
     expect(registryFns.stopAgentRuntime).not.toHaveBeenCalled();
     expect(registryFns.startAgentRuntime).not.toHaveBeenCalled();
-    expect(hostFns.invalidateMcpByName).toHaveBeenCalledWith('cgx');
+    // M5：按 workspace 逐出（替代跨 ws 全量的 invalidateMcpByName）
+    expect(hostFns.stopMcp).toHaveBeenCalledWith('ws1', 'cgx');
   });
 
   it('启用 → 重配置但无池失效', async () => {
@@ -127,14 +128,14 @@ describe('plugin:setEnabled 即时生效（spec §7；T4 池内重配置）', ()
     await new Promise((r) => setTimeout(r, 20));
     expect(registryFns.reconfigureMemberRuntime).toHaveBeenCalledTimes(1);
     expect(registryFns.stopAgentRuntime).not.toHaveBeenCalled();
-    expect(hostFns.invalidateMcpByName).not.toHaveBeenCalled();
+    expect(hostFns.stopMcp).not.toHaveBeenCalled();
   });
 
-  it('失效先于重配置（顺序锁，T4 改写终审 I-2 两阶段）：invalidate → reconfigure', async () => {
+  it('失效先于重配置（顺序锁，T4 改写终审 I-2 两阶段）：stopMcp → reconfigure', async () => {
     const h = ipcHandlers.get('plugin:setEnabled')!;
     await h({}, 'cg', 'ws1', false);
     await new Promise((r) => setTimeout(r, 20));
-    const invOrder = hostFns.invalidateMcpByName.mock.invocationCallOrder[0]!;
+    const invOrder = hostFns.stopMcp.mock.invocationCallOrder[0]!;
     const reconfOrder = registryFns.reconfigureMemberRuntime.mock.invocationCallOrder[0]!;
     // 旧代际手里的池内活连接先断；此后旧代际按需拉起由 getOrStartMcp 插件守卫拒绝
     //（防复活不再依赖「stop 之后才失效」的窗口——stop 本身已不存在）
@@ -142,6 +143,6 @@ describe('plugin:setEnabled 即时生效（spec §7；T4 池内重配置）', ()
     // 启用方向不失效
     await h({}, 'cg', 'ws1', true);
     await new Promise((r) => setTimeout(r, 20));
-    expect(hostFns.invalidateMcpByName).toHaveBeenCalledTimes(1);
+    expect(hostFns.stopMcp).toHaveBeenCalledTimes(1);
   });
 });

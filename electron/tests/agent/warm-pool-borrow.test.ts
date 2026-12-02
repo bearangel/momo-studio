@@ -118,8 +118,10 @@ describe('WarmPool 覆盖归还与借用计数', () => {
     pool.destroyAll();
   });
 
-  // 对照组：无借者的覆盖归还照旧——旧条目摘表不 kill、新归还的 runtime 入表
-  it('无借者的覆盖归还照旧——旧条目摘表不杀，新归还的 runtime 入表', async () => {
+  // 修复波 M10：无借者的覆盖归还——旧条目整条销毁（release：清计时器 + 摘表 +
+  // kill）。改前「摘表不 kill」把旧子进程留成孤儿：条目已摘、空闲计时器随之消失，
+  // 15 分钟空闲窗内再没有任何路径会回收它；新归还的 runtime 照常入表。
+  it('无借者的覆盖归还——旧条目销毁（不再摘表留孤儿），新归还的 runtime 入表', async () => {
     const pool = new WarmPool({ spawn: async () => fakeChild() });
     const oldRt = await pool.acquire('agent-a'); // 冷启动（gen 0）
     pool.releaseResident('agent-a', oldRt); // 入表（计数 0，无人借）
@@ -133,11 +135,11 @@ describe('WarmPool 覆盖归还与借用计数', () => {
     };
     pool.releaseResident('agent-a', newRt); // 覆盖归还
 
-    expect(oldRt.child.kill).not.toHaveBeenCalled(); // 旧条目摘表不杀
+    expect(oldRt.child.kill).toHaveBeenCalledTimes(1); // 旧条目销毁（M10 前是「摘表不杀」留孤儿）
     expect(pool.residentCount()).toBe(1);
     expect(pool.residentBorrowCount('agent-a')).toBe(0);
 
-    // 后续 acquire 复用新条目（旧条目已不在表）
+    // 后续 acquire 复用新条目（旧条目已销毁出表）
     const next = await pool.acquire('agent-a');
     expect(next.child).toBe(newRt.child);
 

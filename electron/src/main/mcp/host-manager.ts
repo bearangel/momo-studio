@@ -141,19 +141,13 @@ function poolKey(workspaceId: string, mcpName: string): string {
 }
 
 /**
- * 启动或复用某 workspace 内指定 MCP server 的客户端实例。
- * 同一 workspace + 同一 mcpName 只持有一个客户端（进程/连接复用）。
- * 按 config.transport 分流：stdio（缺省）→ McpClient 子进程；
- * streamable_http → HttpMcpClient 远程连接。
- *
- * 并发防护：pool 存的是 in-flight Promise。多个调用同时到达时，第一个写入 Promise
- * 后其余调用 await 同一 Promise，只 spawn 一次。若已存在但已断开（子进程退出）或上次
- * 启动失败，则重新建立连接。
+ * MCP 按需启动守卫（修复波 M5 抽取，原 getOrStartMcp 内联两段）：① 组⑤启停
+ * 防线——禁用的 MCP 拒绝；② T4 插件守卫——停用插件（含启用行缺失的 scoped
+ * 语义）来源的 MCP 拒绝。getOrStartMcp（仓库里 MCP 按需启动的唯一入口）与
+ * callMcpTool / listMcpTools 的池 hit 分支共用：清池/驱逐是尽力回收，守卫兜底
+ * 「启停后、清池前」的竞态窗口，池内残活连接不再绕过启停态。
  */
-export async function getOrStartMcp(
-  workspaceId: string,
-  config: McpServerConfig,
-): Promise<PooledMcpClient> {
+function assertMcpStartAllowed(workspaceId: string, config: McpServerConfig): void {
   // 组⑤启停防线：禁用的 MCP 拒绝拉起（覆盖 mcp:start / spawner 桥 / callTool 池
   // miss 重启全部路径——它们都以 DB 行 config 进入本函数）
   if (config.enabled === false) {
@@ -173,6 +167,23 @@ export async function getOrStartMcp(
   ) {
     throw new Error(`MCP ${config.name} 所属插件在本工作空间已停用，请到插件页启用`);
   }
+}
+
+/**
+ * 启动或复用某 workspace 内指定 MCP server 的客户端实例。
+ * 同一 workspace + 同一 mcpName 只持有一个客户端（进程/连接复用）。
+ * 按 config.transport 分流：stdio（缺省）→ McpClient 子进程；
+ * streamable_http → HttpMcpClient 远程连接。
+ *
+ * 并发防护：pool 存的是 in-flight Promise。多个调用同时到达时，第一个写入 Promise
+ * 后其余调用 await 同一 Promise，只 spawn 一次。若已存在但已断开（子进程退出）或上次
+ * 启动失败，则重新建立连接。
+ */
+export async function getOrStartMcp(
+  workspaceId: string,
+  config: McpServerConfig,
+): Promise<PooledMcpClient> {
+  assertMcpStartAllowed(workspaceId, config);
   const key = poolKey(workspaceId, config.name);
   const existing = pool.get(key);
   if (existing) {
@@ -238,6 +249,11 @@ export async function listMcpTools(workspaceId: string, mcpName: string): Promis
   const key = poolKey(workspaceId, mcpName);
   const promise = pool.get(key);
   if (!promise) throw new Error(`MCP ${mcpName} 未启动`);
+  // 修复波 M5：池 hit 同样过启动守卫——停用/停插件后的池内残活连接不再绕过
+  // 启停态（清池是尽力回收，守卫兜底竞态窗口）。DB 行已删则无从判起，照旧放行
+  //（删除路径自有池驱逐；守卫不新增「删行未清池」的失败面）。
+  const config = getMcpConfig(mcpName);
+  if (config) assertMcpStartAllowed(workspaceId, config);
   const client = await promise;
   if (!client.isConnected) throw new Error(`MCP ${mcpName} 未启动`);
   return client.listTools();
@@ -268,6 +284,11 @@ export async function callMcpTool(
     if (!config) throw new Error(`MCP ${mcpName} 未注册`);
     promise = getOrStartMcp(workspaceId, config);
     pool.set(key, promise);
+  } else {
+    // 修复波 M5：池 hit 同样过启动守卫（listMcpTools 同款——残活连接不绕过
+    // 启停态；行已删则照旧放行，见 listMcpTools 注释）
+    const config = getMcpConfig(mcpName);
+    if (config) assertMcpStartAllowed(workspaceId, config);
   }
   const client = await promise;
   if (!client.isConnected) throw new Error(`MCP ${mcpName} 未启动`);

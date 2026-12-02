@@ -947,14 +947,15 @@ export class AgentRunner {
    * 作用域过滤（T6，2026-12-01 团队作用域设计）：两向都 JOIN sessions 按本
    * runner 的 teamId 过滤——null = 基础作用域只认无团队会话的等待工作、字符串
    * = 团队作用域只认挂该团队会话的；undefined（旧构造 / 测试缺省）不拼团队
-   * 条件（INNER JOIN 仍排除执行会话为空 / 已删的行，生产不可达）——宁可
-   * 多常驻、不可断链。
+   * 条件（INNER JOIN 天然排除执行会话为空 / 已删的行——这些行不认领，方向是
+   * 少常驻）——宁可多常驻、不可断链。
    * 查询失败不阻塞收尾——宁可少常驻（下回合冷启动）不可断链。
    */
   private hasWaitingDispatchWork(): boolean {
     // 团队过滤条件三选一：undefined 不拼团队条件（缺省构造的既有语义）；null /
-    // 字符串按作用域过滤。注意 INNER JOIN 本身仍排除执行会话为空 / 已删的行
-    //（生产不可达——dispatch 行的 execution_session_id 恒有值，见 ledgerInsertDispatch）
+    // 字符串按作用域过滤。注意 INNER JOIN 本身会排除执行会话为空 / 已删的行
+    //——这类行不认领（方向是少常驻；dispatch 行的 execution_session_id 正常
+    // 恒有值，见 ledgerInsertDispatch，此处是兜底排除）
     const teamId = this.opts.teamId;
     const scopeCondition =
       teamId === undefined ? '' : teamId === null ? ' AND s.team_id IS NULL' : ' AND s.team_id = ?';

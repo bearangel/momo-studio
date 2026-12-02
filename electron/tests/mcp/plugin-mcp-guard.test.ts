@@ -8,6 +8,10 @@
 //   - 启用插件来源 → 放行（McpClient 替身，connect 即成功）
 //   - 非插件来源（custom）→ 守卫不介入，照常放行
 //   - callMcpTool 池 miss 路径同样被守卫切断（正在跑的旧代际 agent 也拉不活）
+// 修复波 M5：守卫抽成 assertMcpStartAllowed，callMcpTool / listMcpTools 的池
+// hit 分支也过一遍——停用/禁用后的池内残活连接不再绕过启停态（清池是尽力回收，
+// 守卫兜底竞态窗口）；rebuildWorkspaceRuntimes 的失效改按 workspace 走 stopMcp，
+// 消掉 invalidateMcpByName 时代的跨 ws 误伤。
 //
 // DB 隔离沿用 mcp-enabled.test.ts 既定模式（AP_USER_DATA_DIR 临时目录 + 真实
 // runMigrations + closeDb 复位单例）；isPluginEnabled 走真实 DB（setPluginEnabled
@@ -18,7 +22,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
-import { registerMcpDefinition, getMcpConfig, getOrStartMcp, callMcpTool } from '../../src/main/mcp/host-manager';
+import {
+  registerMcpDefinition,
+  getMcpConfig,
+  getOrStartMcp,
+  callMcpTool,
+  listMcpTools,
+  setMcpEnabledDefinition,
+} from '../../src/main/mcp/host-manager';
 import { rebuildWorkspaceRuntimes } from '../../src/main/plugin/reload';
 import { upsertPlugin, setPluginEnabled } from '../../src/main/plugin/registry';
 import type { McpServerConfig } from '../../src/main/mcp/types';
@@ -173,6 +184,58 @@ describe('getOrStartMcp 插件守卫（T4 桥侧防线）', () => {
   });
 });
 
+describe('M5 池 hit 守卫（修复波：callMcpTool / listMcpTools 池命中也过启动守卫）', () => {
+  it('callMcpTool 池 hit：停用插件后池内残活连接也调不动（守卫兜底清池竞态窗口）', async () => {
+    registerMcpDefinition(mkPluginConfig('pgh', 'pg'));
+    setPluginEnabled('pg', 'ws-1', true);
+    const config = getMcpConfig('pgh')!;
+    // 建立池条目（替身客户端 connect 即成功），池 hit 照常可调
+    await getOrStartMcp('ws-1', config);
+    await expect(callMcpTool('ws-1', 'pgh', 'any_tool', {})).resolves.toStrictEqual({
+      text: '',
+      isError: false,
+    });
+
+    // 停用但不逐出：改前池内活连接照常可调（这正是停用必须携带 invalidateMcpNames
+    // 的原因）；M5 起池 hit 也过守卫——清池是尽力回收，守卫兜底「停用后、清池前」
+    // 的竞态窗口，残活连接同样调不动
+    setPluginEnabled('pg', 'ws-1', false);
+    await expect(callMcpTool('ws-1', 'pgh', 'any_tool', {})).rejects.toThrow(
+      'MCP pgh 所属插件在本工作空间已停用',
+    );
+  });
+
+  it('listMcpTools 池 hit：停用插件后残活连接的工具面同样拒绝', async () => {
+    registerMcpDefinition(mkPluginConfig('pgl', 'pg'));
+    setPluginEnabled('pg', 'ws-1', true);
+    const config = getMcpConfig('pgl')!;
+    await getOrStartMcp('ws-1', config);
+    setPluginEnabled('pg', 'ws-1', false);
+    await expect(listMcpTools('ws-1', 'pgl')).rejects.toThrow('所属插件在本工作空间已停用');
+  });
+
+  it('组⑤启停的池 hit 面：条目禁用后残活连接同样拒绝（与 getOrStartMcp 同口径）', async () => {
+    registerMcpDefinition({ id: 'id-dis', name: 'dis-mcp', version: '1.0.0', command: '/nonexistent/noop', args: [], source: 'custom' });
+    const config = getMcpConfig('dis-mcp')!;
+    await getOrStartMcp('ws-1', config);
+    setMcpEnabledDefinition('dis-mcp', false);
+    await expect(callMcpTool('ws-1', 'dis-mcp', 'any_tool', {})).rejects.toThrow('MCP dis-mcp 已禁用');
+    await expect(listMcpTools('ws-1', 'dis-mcp')).rejects.toThrow('MCP dis-mcp 已禁用');
+  });
+
+  it('池行已删（无从判起）→ 池 hit 不误伤照常可调（守卫只兜启停竞态，删除路径自有池驱逐）', async () => {
+    registerMcpDefinition({ id: 'id-del', name: 'del-mcp', version: '1.0.0', command: '/nonexistent/noop', args: [], source: 'custom' });
+    const config = getMcpConfig('del-mcp')!;
+    await getOrStartMcp('ws-1', config);
+    // 直接删行（不经删除链的池驱逐——仿真「删后未清池」的窗口）
+    getDb().prepare('DELETE FROM mcp_definitions WHERE name = ?').run('del-mcp');
+    await expect(callMcpTool('ws-1', 'del-mcp', 'any_tool', {})).resolves.toStrictEqual({
+      text: '',
+      isError: false,
+    });
+  });
+});
+
 describe('停用逐出真实闭环（T4 评审补充：真 host-manager 池生命周期，不走 mock 顺序）', () => {
   it('池有条目 → 停用 → rebuildWorkspaceRuntimes 逐出 → callMcpTool 被守卫拒绝（池 miss 不复活）', async () => {
     registerMcpDefinition(mkPluginConfig('pge', 'pg'));
@@ -189,7 +252,8 @@ describe('停用逐出真实闭环（T4 评审补充：真 host-manager 池生�
     });
 
     setPluginEnabled('pg', 'ws-1', false);
-    // 与 setEnabled 生产路径同一生效函数（真 invalidateMcpByName，非 mock 顺序断言）
+    // 与 setEnabled 生产路径同一生效函数（真逐出——M5 起按 workspace 走 stopMcp，
+    // 非 mock 顺序断言）
     await rebuildWorkspaceRuntimes('pg', 'ws-1', { invalidateMcpNames: ['pge'] });
 
     // 逐出后：callMcpTool 走池 miss → 惰性重启 → 插件守卫拒绝——旧代际在跑的
@@ -199,17 +263,23 @@ describe('停用逐出真实闭环（T4 评审补充：真 host-manager 池生�
     );
   });
 
-  it('阴性对照：停用但不逐出 → 池内活连接照常可调（逐出正是切断调用面的必要动作）', async () => {
-    registerMcpDefinition(mkPluginConfig('pgn', 'pg'));
+  it('M5 跨 ws 不误伤：停用 ws-1 只逐出 ws-1 的池条目，ws-2（仍启用）的活连接照常可调', async () => {
+    registerMcpDefinition(mkPluginConfig('pgx2', 'pg'));
     setPluginEnabled('pg', 'ws-1', true);
-    const config = getMcpConfig('pgn');
-    expect(config).not.toBeNull();
-    await getOrStartMcp('ws-1', config!);
+    setPluginEnabled('pg', 'ws-2', true);
+    const config = getMcpConfig('pgx2')!;
+    await getOrStartMcp('ws-1', config);
+    await getOrStartMcp('ws-2', config);
 
     setPluginEnabled('pg', 'ws-1', false);
-    // 不经 rebuildWorkspaceRuntimes（不逐出）：守卫只拦「按需拉起」，拦不住
-    // 池内已建立的活连接——这正是停用方向必须携带 invalidateMcpNames 的原因
-    await expect(callMcpTool('ws-1', 'pgn', 'any_tool', {})).resolves.toStrictEqual({
+    await rebuildWorkspaceRuntimes('pg', 'ws-1', { invalidateMcpNames: ['pgx2'] });
+
+    // ws-1：池已逐出 → 池 miss → 守卫拒绝
+    await expect(callMcpTool('ws-1', 'pgx2', 'any_tool', {})).rejects.toThrow(
+      'MCP pgx2 所属插件在本工作空间已停用',
+    );
+    // ws-2：仍启用，池条目未被动过（跨 ws 误伤是 invalidateMcpByName 时代的问题）
+    await expect(callMcpTool('ws-2', 'pgx2', 'any_tool', {})).resolves.toStrictEqual({
       text: '',
       isError: false,
     });
