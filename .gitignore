@@ -22,10 +22,10 @@ opencode.json.backup.*
 
 # AOCI / archify 本地产物（机器绑定或可重新生成，不入库）
 # 若日后要共享 AOCI 认知层：改为提交 aoci*.txt 与 .aoci/ 白名单治理资产（见 .aoci/.gitignore）
+# 例外：.gitattributes 入库——AOCI init 写的 eol=lf 策略是基线字节稳定的前提，克隆机也必须有（2026-12-02）
 .aoci/
 .archify/
 aoci.txt
 aoci.meta.txt
 aoci.code.txt
 AGENTS.md.backup.*
-.gitattributes
