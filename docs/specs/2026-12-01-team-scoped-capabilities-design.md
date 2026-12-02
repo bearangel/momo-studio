@@ -1,6 +1,6 @@
 # 2026-12-01 团队附加能力（按会话作用域的运行时）设计
 
-> 状态：**已批准并实施**（用户 2026-12-01 审批，原话「整体没有问题」；同日深夜至 12-02 在分支 `feat/team-scoped-capabilities` 实施，P1 数据层 → T5 作用域基础 → T6 路由 → T7 启停与生效 → T8 界面 → T9 回归锁）。实施期修订见附录 C（D14–D19），其中 D15 修订了 §4.6 的换芯时机。
+> 状态：**已批准并实施**（用户 2026-12-01 审批，原话「整体没有问题」；同日深夜至 12-02 在分支 `feat/team-scoped-capabilities` 实施，P1 数据层 → T5 作用域基础 → T6 路由 → T7 启停与生效 → T8 界面 → T9 回归锁）。实施期修订见附录 C（D14–D19）。**2026-12-02 修订**：§4.6 换芯队列与 §4.7 非团队配置变更的「立即全停」已被 `2026-12-02-warm-pool-config-generation-design.md`（池内配置代际）取代，附录 C 的 D14 / D15 / D23 / D26 随之作废；其余章节（作用域、运行键、单一解析器、作用域级停止、空闲回收、界面）仍为现行。
 > 触发：用户提出「团队能否附加 skill 与 MCP——让团队具备扩张能力，而不用逐个改 agent」。
 > 相关设计：`2026-08-31-agent-team-session-redesign.md`（v25 团队/成员/双会话）、`2026-08-23-v2.0.0-platform-refactor-design.md`（task-driven runtime 与 WarmPool）。
 > 文中「用户裁定」＝用户在对话里明确决定的；「设计者裁定」＝设计者替用户做的决定，用户可否决，实施期不得再改。汇总见附录 A。
@@ -130,6 +130,8 @@ resolveScopeForSession(sessionId, instanceId): RuntimeScope   // 主进程单点
 
 ### 4.6 换芯队列的两态
 
+> **已被取代（2026-12-02）**：本节的归零边沿换芯队列（含实施期修订 D14 / D15）已被 `2026-12-02-warm-pool-config-generation-design.md` 的「池内配置代际」整体取代——改配置不再停进程池，`WarmPool.reconfigure()` 同步抬代际、新回合只用新代际、在跑回合跑完自然退出。`pendingRespawn` / `pendingScopeRespawn` / `respawnWindows` 等机制已从代码中删除。本节仅作历史参考。
+
 `pendingRespawn`（`runtime-registry.ts:271`）由纯 `instanceId` 改为两种条目：
 
 | 条目 | 何时登记 | 作用面 |
@@ -144,6 +146,8 @@ resolveScopeForSession(sessionId, instanceId): RuntimeScope   // 主进程单点
 - **实施期修订 D15（修订本节与 §6.3）**：团队能力增删时，**已空闲的活作用域立即换芯**（`requestRespawnForTeamScopes` 为 async，IPC handler `await`），只有有活跃回合的才登记到归零边沿。不补这一条，用户加完能力后的第一条消息会落在旧工具面上。
 
 ### 4.7 非团队配置变更的传播
+
+> **已被取代（2026-12-02）**：本节的「立即全停 + 只重启基础作用域」（D12）已被 `2026-12-02-warm-pool-config-generation-design.md` 取代——成员能力 / 模型变更、改定义、工作空间分配增删一律改为池内重配置（在跑回合不中断、下一轮起新配置）；只有撤销类（插件停用 / 重载）与真正的停止（成员移除 / 定义删除 / 团队解散 / 用户停止）仍停机。本节仅作历史参考。
 
 现有三条路径都只按 `instanceId` 操作：成员能力写入（`resource-ops.ts:698-718`）、workspace 侧重启（`workspace/ipc.handlers.ts:176-179`）、插件重载（`plugin/reload.ts:103-119`）。改造规则：
 

@@ -1,6 +1,6 @@
 # 2026-12-02 WarmPool 配置代际（池内换芯）设计
 
-> 状态：**待审批**（2026-12-02 起草；用户已在对话里选定方案「丙 · 池内代际」）
+> 状态：**已批准并实施**（用户 2026-12-02 批准，含 D11「按推荐做」；同日在分支 `feat/warm-pool-config-generation` 实施：T1 池子代际 → T2 注册表重配置入口与删旧机制 → T3 回归锁）。实施期修订见附录 A 末尾的「实施期补充」。
 > 取代：`2026-12-01-team-scoped-capabilities-design.md` §4.6 / §4.7 的「换芯队列两态」与「非团队配置变更立即全停」——本设计落地后，那两节的机制整体删除，附录 C 的 D14 / D15 / D23 / D26 随之作废。
 > 文中「用户裁定」= 用户明确决定；「设计者裁定」= 设计者替用户决定，用户可否决。
 
@@ -145,4 +145,11 @@ export async function reconfigureTeamRuntime(teamId: string): Promise<void>;
 - D8 删除「切换默认 agent 时重启运行时」——该标志自 v25 起不进 `AGENT_CONFIG`，重启无效果。
 - D9 插件停用 / 重载保留停机路径（撤销语义要立刻成立；旧代际在跑回合可能复活已停用插件的 MCP）。桥侧「禁用插件的 MCP 拒绝拉起」留作后续项。
 - D10 LLM 可见的工具结果字段保持原名原值（`restarted` / `'next-turn'` / `effectiveFrom`），`stoppedInstanceIds` 改为空数组；既有锁形状的用例按新语义改断言。
-- D11（可选，待用户定）workspace 级能力分配增删（`allocation:add/remove`）今天不触发任何刷新、要等冷启动才生效；可顺手接 `reconfigureWorkspaceRuntime(workspaceId)`，让 Layer 2 也是下一轮生效。
+- D11（可选，待用户定）workspace 级能力分配增删（`allocation:add/remove`）今天不触发任何刷新、要等冷启动才生效；可顺手接 `reconfigureWorkspaceRuntime(workspaceId)`，让 Layer 2 也是下一轮生效。（用户 2026-12-02 裁定：按推荐做。）
+
+**实施期补充（2026-12-02，任务评审核实）**
+- D12 `releaseResident` 对已 dispose 的池不接收归还（直接销毁）——规则 6 的精神落到归还路径；`acquire` 冷启动 `await` 后的 `disposed` 复核有专项回归锁。
+- D13 **同键重配置按运行键串行**（`scopeReconfigureChains`，后发起者赢）：并发两次重配置各自读到不同 DB 快照时，「后完成者赢」会让旧配置后写并再抬一次代际——keytar 原生调用的完成序不可控。串行后每次重算都在前一次落定后读 DB。
+- D14 `dispatchNotice` 三行 LLM 可见文案改为如实措辞（已无「重启」/「respawn」），`restarted` / `effectiveFrom` 字段名与值不变。
+- D15 `reconfigureWorkspaceRuntime` 用内联 SQL 取 `last_running = 1` 的成员（与 `listMembers` 等价，少一次 JOIN）。
+- 已知限制（留后续）：同键串行的链环靠被调方的 catch-all 不断链，没有 `.then(runIt, runIt)` 式的结构性防御；旧代际在跑回合归还前若池被 `destroyAll`，子进程由 `releaseResident` 的终态守卫销毁；停用插件的桥侧「禁用插件的 MCP 拒绝拉起」未做（停用仍停机）。
