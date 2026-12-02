@@ -24,6 +24,12 @@ export type TeamCapabilityType = 'skill' | 'mcp';
 export interface TeamCapabilities {
   skills: string[];
   mcps: string[];
+  /**
+   * 已下线的引用（技能未安装 / MCP 未注册）——仍计入上面两数组（DB 真相），
+   * 界面据此单独分组展示「已失效」并允许移除（T5：引用不可见则永远清不掉）。
+   */
+  unresolvedSkills: string[];
+  unresolvedMcps: string[];
 }
 
 interface CapabilityRow {
@@ -38,7 +44,22 @@ function teamExists(teamId: string): boolean {
   );
 }
 
-/** 读取某团队的附加能力（技能按 slug、MCP 按注册名，均升序稳定） */
+/** ref 是否在本机可解析（技能已安装 / MCP 已注册）——与 addTeamCapability 的写入校验同源 */
+function isCapabilityResolvable(type: TeamCapabilityType, ref: string): boolean {
+  const trimmed = ref.trim();
+  if (!trimmed) return false;
+  if (type === 'skill') {
+    return listInstalled().some((s) => s.slug === trimmed);
+  }
+  return listRegistered().some((m) => m.name === trimmed);
+}
+
+/**
+ * 读取某团队的附加能力（技能按 slug、MCP 按注册名，均升序稳定）。
+ * 已下线的引用（技能被卸载 / MCP 被注销后残留的存量行）仍计入 skills / mcps
+ * （DB 真相），同时单列 unresolved* 供界面分组——判定与写入校验同源
+ * （listInstalled / listRegistered，T5）。
+ */
 export function listTeamCapabilities(teamId: string): TeamCapabilities {
   const rows = getDb()
     .prepare(
@@ -46,10 +67,19 @@ export function listTeamCapabilities(teamId: string): TeamCapabilities {
        WHERE team_id = ? ORDER BY capability_type ASC, capability_ref ASC`,
     )
     .all(teamId) as CapabilityRow[];
-  const result: TeamCapabilities = { skills: [], mcps: [] };
+  const result: TeamCapabilities = { skills: [], mcps: [], unresolvedSkills: [], unresolvedMcps: [] };
   for (const row of rows) {
-    if (row.capability_type === 'skill') result.skills.push(row.capability_ref);
-    else if (row.capability_type === 'mcp') result.mcps.push(row.capability_ref);
+    if (row.capability_type === 'skill') {
+      result.skills.push(row.capability_ref);
+      if (!isCapabilityResolvable('skill', row.capability_ref)) {
+        result.unresolvedSkills.push(row.capability_ref);
+      }
+    } else if (row.capability_type === 'mcp') {
+      result.mcps.push(row.capability_ref);
+      if (!isCapabilityResolvable('mcp', row.capability_ref)) {
+        result.unresolvedMcps.push(row.capability_ref);
+      }
+    }
   }
   return result;
 }
@@ -58,17 +88,12 @@ export function listTeamCapabilities(teamId: string): TeamCapabilities {
 function assertCapabilityResolvable(type: TeamCapabilityType, ref: string): void {
   const trimmed = ref.trim();
   if (!trimmed) throw new Error(type === 'skill' ? '技能名不能为空' : 'MCP 名不能为空');
-  if (type === 'skill') {
-    const installed = listInstalled().some((s) => s.slug === trimmed);
-    if (!installed) {
-      throw new Error(`技能未安装: ${trimmed}（请先在资源库安装该技能）`);
-    }
-    return;
-  }
-  const registered = listRegistered().some((m) => m.name === trimmed);
-  if (!registered) {
-    throw new Error(`MCP 未注册: ${trimmed}（请先在资源库注册该 MCP）`);
-  }
+  if (isCapabilityResolvable(type, trimmed)) return;
+  throw new Error(
+    type === 'skill'
+      ? `技能未安装: ${trimmed}（请先在资源库安装该技能）`
+      : `MCP 未注册: ${trimmed}（请先在资源库注册该 MCP）`,
+  );
 }
 
 /**

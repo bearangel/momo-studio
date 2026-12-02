@@ -291,8 +291,10 @@ export function deleteSessionOp(id: string): void {
 }
 
 /**
- * 团队名点查（2026-12-01 团队作用域设计 §8）：一个工作空间的挂团会话很少，
- * 逐会话点查即可，不要求批量；团队不存在（解散后等）→ null。
+ * 团队名点查：单个 teamId 查 teams.name；团队不存在（解散后等）→ null。
+ * T5 起会话列表（getSessionsForWorkspace）改走 listSessionsWithGroup 的
+ * LEFT JOIN teams 一次带出，本函数保留给单会话摘要
+ * （session.ipc.handlers.ts 的 toSummary——建会时刻从裸 SessionRow 点查名）。
  */
 export function lookupTeamName(teamId: string | null): string | null {
   if (!teamId) return null;
@@ -308,8 +310,10 @@ export function lookupTeamName(teamId: string | null): string | null {
  * IM 入口应总是带 workspaceId 过滤）。
  *
  * 数据源走 listSessionsWithGroup（spec 2026-10-22 §4.1 排序契约单源），
- * 顺带把 pinned/group/sessionType 带进 summary；listAllSessions 路径不 JOIN
- * 分组名，归一为 null 以免消费方（Task 4 IPC / Task 5、7 渲染层）区分两条数据源。
+ * 顺带把 pinned/group/sessionType 带进 summary；团队名由同一查询的
+ * LEFT JOIN teams 带出（T5 / M-11：不再逐会话点查 teams）。listAllSessions
+ * 路径不 JOIN 分组与团队名，归一为 null 以免消费方（Task 4 IPC / Task 5、7
+ * 渲染层）区分两条数据源。
  *
  * 生命周期三字段（spec 2026-11-13-task-human-loop-lifecycle §5.4）批量派生：
  * 会话全集建好后一次反查 tasks（execution_session_id IN (...) AND 非终态），
@@ -318,7 +322,7 @@ export function lookupTeamName(teamId: string | null): string | null {
 export function getSessionsForWorkspace(workspaceId?: string): SessionSummary[] {
   const sessions: SessionWithGroupRow[] = workspaceId
     ? listSessionsWithGroup(workspaceId)
-    : listAllSessions().map((s) => ({ ...s, groupName: null }));
+    : listAllSessions().map((s) => ({ ...s, groupName: null, teamName: null }));
 
   // 最新非终态任务反查（spec §5.4）：created_at ASC 遍历后写覆盖 → 桶内最后写即最新；
   // 终态集合与状态机三终态对齐（completed/failed/cancelled，state-machine.ts）
@@ -362,7 +366,7 @@ export function getSessionsForWorkspace(workspaceId?: string): SessionSummary[] 
       readOnly: task?.delegationRole === 'out',
       taskId: task?.id ?? null,
       teamId: s.teamId,
-      teamName: lookupTeamName(s.teamId),
+      teamName: s.teamName,
       members: getSessionMembersInfo(s.id),
     };
   });

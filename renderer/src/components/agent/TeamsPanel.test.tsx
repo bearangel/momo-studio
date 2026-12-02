@@ -266,4 +266,32 @@ describe('TeamsPanel — 团队附加能力徽标（2026-12-01 团队作用域�
     expect(screen.queryByText(/\+\d+ 技能/)).not.toBeInTheDocument();
     expect(screen.queryByText(/\+\d+ MCP/)).not.toBeInTheDocument();
   });
+
+  it('徽标计数排除未解析引用（T5）：2 技能里 1 个已失效 → +1 技能 · +1 MCP', async () => {
+    listTeamCapabilitiesMock.mockResolvedValue({
+      skills: ['skill-one', 'dead-skill'],
+      mcps: ['mcp-a'],
+      unresolvedSkills: ['dead-skill'],
+      unresolvedMcps: [],
+    });
+    render(<TeamsPanel />);
+    expect(await screen.findByText('+1 技能 · +1 MCP')).toBeInTheDocument();
+    // 已失效引用不能混进计数（否则「已选 2」里有一条根本不生效）
+    expect(screen.queryByText('+2 技能')).not.toBeInTheDocument();
+  });
+
+  it('全部引用已失效 → 不渲染徽标行（T5）', async () => {
+    listTeamCapabilitiesMock.mockResolvedValue({
+      skills: ['dead-skill'],
+      mcps: ['dead-mcp'],
+      unresolvedSkills: ['dead-skill'],
+      unresolvedMcps: ['dead-mcp'],
+    });
+    render(<TeamsPanel />);
+    await waitFor(() => expect(listTeamCapabilitiesMock).toHaveBeenCalledWith('team-1'));
+    await waitFor(() => {
+      expect(screen.queryByText(/\+\d+ 技能/)).not.toBeInTheDocument();
+    });
+    expect(screen.queryByText(/\+\d+ MCP/)).not.toBeInTheDocument();
+  });
 });

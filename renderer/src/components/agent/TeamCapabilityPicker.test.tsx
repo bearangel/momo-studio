@@ -5,6 +5,8 @@
 //   - 写穿勾选：勾 → addTeamCapability(teamId, type, slug)，随后 onChanged
 //   - 失败回落：addTeamCapability reject → 行内错误 + onChanged 仍被调
 //   - 取消勾选 → removeTeamCapability(teamId, type, slug)
+//   - 已失效引用（T5）：unresolved* 单列「已失效（N）」组、可移除；
+//     页签计数排除已失效（不出现「已选 > 候选」）；空态文案带失效计数
 //
 // Mock 策略（momo-test-rules）：store 用真实 zustand 实例（setState 注入
 // action 桩）；ipc.resource.list 在 ipc client 层替身（vi.hoisted +
@@ -89,6 +91,76 @@ beforeEach(() => {
     listTeamCapabilities: vi.fn().mockResolvedValue({ skills: [], mcps: [] }),
     addTeamCapability,
     removeTeamCapability,
+  });
+});
+
+describe('TeamCapabilityPicker — 已失效引用（unresolved，T5）', () => {
+  /** 1 个可解析 + 1 个已失效，两类各一组 */
+  const MIXED: TeamCapabilities = {
+    skills: ['skill-one', 'dead-skill'],
+    mcps: ['mcp-alpha', 'dead-mcp'],
+    unresolvedSkills: ['dead-skill'],
+    unresolvedMcps: ['dead-mcp'],
+  };
+
+  it('未解析 ref 单列「已失效（N）」组：slug + 小标 + 移除按钮（aria-label 带 slug）', async () => {
+    mockCandidates();
+    renderPicker(MIXED);
+    // MCP 页签默认激活：dead-mcp 不在候选池（已注销），单列在已失效组
+    expect(await screen.findByText('已失效（1）')).toBeInTheDocument();
+    expect(screen.getByText('dead-mcp')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '移除已失效引用：dead-mcp' })).toBeInTheDocument();
+  });
+
+  it('点移除 → removeTeamCapability(teamId, type, slug)，随后 onChanged 重读', async () => {
+    mockCandidates();
+    const onChanged = vi.fn().mockResolvedValue(undefined);
+    renderPicker(MIXED, onChanged);
+    fireEvent.click(await screen.findByRole('button', { name: '移除已失效引用：dead-mcp' }));
+    await waitFor(() => expect(removeTeamCapability).toHaveBeenCalledWith('team-1', 'mcp', 'dead-mcp'));
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+  });
+
+  it('技能页签的已失效组同理（type 传 skill）', async () => {
+    mockCandidates();
+    renderPicker(MIXED);
+    fireEvent.click(screen.getByRole('button', { name: /^技能/ }));
+    expect(await screen.findByText('dead-skill')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '移除已失效引用：dead-skill' }));
+    await waitFor(() => expect(removeTeamCapability).toHaveBeenCalledWith('team-1', 'skill', 'dead-skill'));
+  });
+
+  it('页签计数排除已失效：可解析已选 1 / 候选 1，不出现「已选 > 候选」', async () => {
+    // 只挂 1 个候选；value 带 1 个可解析 + 1 个已失效 → 计数 1/1
+    //（把已失效算进已选会得到 2/1，正是要避免的形态）
+    mockResourceList.mockImplementation(async (filter?: { type?: string }) =>
+      filter?.type === 'mcp' ? [MCP_A] : [],
+    );
+    renderPicker({ skills: [], mcps: ['mcp-alpha', 'dead-mcp'], unresolvedMcps: ['dead-mcp'] });
+    expect(await screen.findByText('1/1')).toBeInTheDocument();
+    expect(screen.queryByText('2/1')).not.toBeInTheDocument();
+  });
+
+  it('候选为空但存在已失效 → 空态文案带「另有 N 个已失效引用」', async () => {
+    renderPicker({
+      skills: ['dead-skill', 'dead-skill-2'],
+      mcps: ['dead-mcp'],
+      unresolvedSkills: ['dead-skill', 'dead-skill-2'],
+      unresolvedMcps: ['dead-mcp'],
+    });
+    expect(await screen.findByText('尚未注册任何 MCP；另有 1 个已失效引用')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^技能/ }));
+    expect(await screen.findByText('尚未安装任何技能；另有 2 个已失效引用')).toBeInTheDocument();
+  });
+
+  it('移除失败 → 行内错误文案（与写穿错误同一处）+ onChanged 仍被调', async () => {
+    mockCandidates();
+    removeTeamCapability.mockRejectedValue(new Error('该引用已不存在'));
+    const onChanged = vi.fn().mockResolvedValue(undefined);
+    renderPicker(MIXED, onChanged);
+    fireEvent.click(await screen.findByRole('button', { name: '移除已失效引用：dead-mcp' }));
+    expect(await screen.findByText('该引用已不存在')).toBeInTheDocument();
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
   });
 });
 

@@ -19,6 +19,7 @@ import {
   createQuickSession,
   getSessionsForWorkspace,
 } from '../../src/main/im/session-ops';
+import { deleteTeam } from '../../src/main/agent/team';
 import { getSession } from '../../src/main/storage/sessions/repo';
 import { insertTaskWithRelations } from '../../src/main/task/relations';
 import { startTask } from '../../src/main/task/starter';
@@ -155,5 +156,20 @@ describe('会话团队归属', () => {
     const soloRow = summaries.find((s) => s.id === soloSession.id)!;
     expect(soloRow.teamId).toBeNull();
     expect(soloRow.teamName).toBeNull();
+  });
+
+  it('列表摘要 teamName 来自 JOIN（T5 / M-11）：挂团 = 团队名；团队解散后 = null', () => {
+    // 锁数据面：teamName 一次 JOIN 随行返回，不再逐会话点查 teams。
+    // 行为锁（改前点查、改后 JOIN 结果一致，本用例两态皆绿）
+    const teamSession = createCollabSession('ws1', '项目A', { type: 'team', teamId });
+    expect(
+      getSessionsForWorkspace('ws1').find((s) => s.id === teamSession.id)!.teamName,
+    ).toBe('山海小队');
+
+    // 团队解散：sessions.team_id FK SET NULL → 摘要里 teamId / teamName 一同回落 null
+    deleteTeam(teamId);
+    const row = getSessionsForWorkspace('ws1').find((s) => s.id === teamSession.id)!;
+    expect(row.teamId).toBeNull();
+    expect(row.teamName).toBeNull();
   });
 });

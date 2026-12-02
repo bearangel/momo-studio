@@ -6,13 +6,17 @@
 // 不走「保存」按钮；受控 value 由调用方从 store.listTeamCapabilities 读回。
 // 候选池照 CapabilityTabs.tsx 的做法拉 ipc.resource.list，只列
 // installed && !pluginDisabled 项（slug 即 ref）。页签头样式沿用其写法。
+// 已失效引用（技能被卸载 / MCP 被注销后残留的存量行，T5）不在候选池里——
+// value.unresolved* 单列「已失效」组：可见、可移除；页签计数只数可解析已选。
 // 失败（如 ref 已下线被人话拒绝）→ 行内错误文案，并调 onChanged() 重读
-// 清单让勾选态回到真实值；请求进行中全部 checkbox 禁用（防连点乱序）。
+// 清单让勾选态回到真实值；请求进行中全部 checkbox / 移除按钮禁用（防连点乱序）。
 import { useEffect, useState } from 'react';
+import { X } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import { cn } from '../../lib/cn';
 import { useAgentStore } from '../../stores/agent.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
+import { IconButton } from '../ui/IconButton';
 import type { ResourceItem, TeamCapabilities, TeamCapabilityType } from '../../ipc/types';
 
 type Tab = Extract<TeamCapabilityType, 'mcp' | 'skill'>;
@@ -79,6 +83,30 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
 
   const items = tab === 'mcp' ? mcps : skills;
   const selected = tab === 'mcp' ? value.mcps : value.skills;
+  // 已失效引用（技能被卸载 / MCP 被注销后残留）：DB 真相仍在 selected 里，
+  // 但候选池列不出来 → 单独分组展示；页签计数的「已选」把它们排除（T5）
+  const unresolved = tab === 'mcp'
+    ? (value.unresolvedMcps ?? [])
+    : (value.unresolvedSkills ?? []);
+
+  /** 移除已失效引用（写穿）：失败 → 同一处行内错误 + onChanged 重读回落 */
+  async function removeUnresolved(type: TeamCapabilityType, slug: string): Promise<void> {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await removeTeamCapability(teamId, type, slug);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      // 与 toggle 同款闸门：重读完成前保持禁用（防读到旧清单乱序）
+      try {
+        await onChanged();
+      } finally {
+        setBusy(false);
+      }
+    }
+  }
 
   return (
     <div className="flex flex-col gap-2">
@@ -87,10 +115,14 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
         团队附加能力只在从本团队发起的会话里生效；成员自身的配置不变。改动在该团队的空闲回合后生效。
       </div>
 
-      {/* Tab 头（样式沿用 CapabilityTabs.tsx） */}
+      {/* Tab 头（样式沿用 CapabilityTabs.tsx）；计数 = 可解析已选 / 候选（已失效排除在外，单独计组） */}
       <div className="flex gap-1 border-b border-subtle">
         {(['mcp', 'skill'] as const).map((t) => {
-          const bucket = t === 'mcp' ? value.mcps : value.skills;
+          const tabUnresolved = t === 'mcp'
+            ? (value.unresolvedMcps ?? [])
+            : (value.unresolvedSkills ?? []);
+          const tabResolved = (t === 'mcp' ? value.mcps : value.skills)
+            .filter((ref) => !tabUnresolved.includes(ref));
           const total = (t === 'mcp' ? mcps : skills).length;
           return (
             <button
@@ -105,7 +137,12 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
               onClick={() => setTab(t)}
             >
               {TAB_LABELS[t]}
-              <span className="ml-1 text-tertiary">{bucket.length}/{total}</span>
+              <span
+                className="ml-1 text-tertiary"
+                title={`已选 ${tabResolved.length} / 候选 ${total}${tabUnresolved.length > 0 ? `；另有 ${tabUnresolved.length} 个已失效` : ''}`}
+              >
+                {tabResolved.length}/{total}
+              </span>
             </button>
           );
         })}
@@ -114,7 +151,11 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
       {/* 候选列表（名称 + slug；slug 即 ref，勾选态按 value 判定） */}
       <div className="flex flex-col gap-1">
         {items.length === 0 ? (
-          <div className="text-xs text-tertiary">{EMPTY_STATE[tab]}</div>
+          <div className="text-xs text-tertiary">
+            {unresolved.length > 0
+              ? `${EMPTY_STATE[tab]}；另有 ${unresolved.length} 个已失效引用`
+              : EMPTY_STATE[tab]}
+          </div>
         ) : (
           items.map((item) => {
             const checked = selected.includes(item.slug);
@@ -133,6 +174,29 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
             );
           })
         )}
+
+        {/* 已失效组：候选池列不出来的残留引用——可见 + 可移除（T5） */}
+        {unresolved.length > 0 && (
+          <div className="flex flex-col gap-1">
+            <div className="text-xs text-status-warning">已失效（{unresolved.length}）</div>
+            {unresolved.map((slug) => (
+              <div key={slug} className="flex items-center gap-1.5 text-xs text-secondary">
+                <span>{slug}</span>
+                <span className="text-status-warning">已失效</span>
+                <IconButton
+                  aria-label={`移除已失效引用：${slug}`}
+                  size="sm"
+                  disabled={busy}
+                  className="ml-auto text-tertiary hover:text-status-error"
+                  onClick={() => void removeUnresolved(tab, slug)}
+                >
+                  <X size={16} strokeWidth={1.75} aria-hidden />
+                </IconButton>
+              </div>
+            ))}
+          </div>
+        )}
+
         {/* 行内错误（写穿失败时展示；onChanged 已重读清单，勾选态回落真实值） */}
         {error && <div className="text-xs text-status-error">{error}</div>}
       </div>

@@ -125,6 +125,12 @@ export interface Team {
 export interface TeamCapabilities {
   skills: string[];
   mcps: string[];
+  /**
+   * 已下线的引用（技能未安装 / MCP 未注册）——仍计入上面两数组（DB 真相），
+   * 界面据此单独分组展示「已失效」并允许移除；老调用方可忽略（可选字段）。
+   */
+  unresolvedSkills?: string[];
+  unresolvedMcps?: string[];
 }
 
 /** 团队能力类型（team:addCapability / removeCapability 的 type 入参） */

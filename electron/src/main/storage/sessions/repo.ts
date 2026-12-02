@@ -109,21 +109,24 @@ const SESSION_ORDER_BY = `ORDER BY
   COALESCE(s.last_message_at, s.created_at) DESC,
   s.created_at DESC`;
 
-/** 会话行 + 分组名（LEFT JOIN 产物；group_name 未分组时为 NULL） */
+/** 会话行 + 分组名 + 团队名（LEFT JOIN 产物；未分组 / 团队不存在时对应字段为 NULL） */
 export interface SessionWithGroupRow extends SessionRow {
   groupName: string | null;
+  /** 团队名（LEFT JOIN teams；team_id 为 NULL 或团队已解散时为 NULL）——T5：列表一次带出，免逐会话点查 */
+  teamName: string | null;
 }
 
 /** 会话列表（排序契约单源，Task 4 IPC `session:list` 数据源） */
 export function listSessionsWithGroup(workspaceId: string): SessionWithGroupRow[] {
   const rows = getDb()
     .prepare(
-      `SELECT s.*, g.name AS group_name FROM sessions s
+      `SELECT s.*, g.name AS group_name, t.name AS team_name FROM sessions s
        LEFT JOIN session_groups g ON g.id = s.group_id
+       LEFT JOIN teams t ON t.id = s.team_id
        WHERE s.workspace_id = ? ${SESSION_ORDER_BY}`,
     )
-    .all(workspaceId) as Array<SqlRow & { group_name: string | null }>;
-  return rows.map((r) => ({ ...rowToCamel(r), groupName: r.group_name }));
+    .all(workspaceId) as Array<SqlRow & { group_name: string | null; team_name: string | null }>;
+  return rows.map((r) => ({ ...rowToCamel(r), groupName: r.group_name, teamName: r.team_name }));
 }
 
 /** 不限 workspace 的全量会话列表（仅迁移/调试用）；排序契约与 listSessionsWithGroup 同源 */

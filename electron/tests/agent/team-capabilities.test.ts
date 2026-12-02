@@ -72,11 +72,38 @@ describe('团队附加能力', () => {
     expect(listTeamCapabilities(teamId)).toEqual({
       skills: ['code-review'],
       mcps: ['github'],
+      unresolvedSkills: [],
+      unresolvedMcps: [],
     });
   });
 
   it('无能力的团队返回空数组（不是 null）', () => {
-    expect(listTeamCapabilities(teamId)).toEqual({ skills: [], mcps: [] });
+    expect(listTeamCapabilities(teamId)).toEqual({
+      skills: [],
+      mcps: [],
+      unresolvedSkills: [],
+      unresolvedMcps: [],
+    });
+  });
+
+  it('listTeamCapabilities 标注已下线引用：unresolved* 与可解析引用正确区分', () => {
+    // 已下线的引用只能直插（addTeamCapability 的可解析性校验会当场拒绝）——
+    // 模拟「技能后来被卸载 / MCP 后来被注销」残留的存量行
+    addTeamCapability(teamId, 'skill', 'code-review');
+    addTeamCapability(teamId, 'mcp', 'github');
+    const db = getDb();
+    db.prepare(
+      `INSERT INTO team_capabilities (team_id, capability_type, capability_ref, added_at)
+       VALUES (?, 'skill', 'dead-skill', ?), (?, 'mcp', 'dead-mcp', ?)`,
+    ).run(teamId, Date.now(), teamId, Date.now());
+
+    // DB 真相不变：全部引用仍计入 skills / mcps（升序稳定）；下线的单列 unresolved*
+    expect(listTeamCapabilities(teamId)).toEqual({
+      skills: ['code-review', 'dead-skill'],
+      mcps: ['dead-mcp', 'github'],
+      unresolvedSkills: ['dead-skill'],
+      unresolvedMcps: ['dead-mcp'],
+    });
   });
 
   it('团队不存在：拒绝并给出人话', () => {

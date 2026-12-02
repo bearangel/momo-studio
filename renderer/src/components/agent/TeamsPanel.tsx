@@ -79,11 +79,18 @@ export function TeamsPanel() {
 
       <div className="flex-1 overflow-auto p-4 space-y-3">
         {teams.map((team) => {
-          // 能力摘要行（§8）：两类都为 0 不渲染；任一类为 0 省略那一段
+          // 能力摘要行（§8）：两类都为 0 不渲染；任一类为 0 省略那一段。
+          // T5：未解析引用（技能被卸载 / MCP 被注销后残留）不计入徽标——
+          // 它们不生效，只在 TeamCapabilityPicker 的「已失效」组里可见可移除；
+          // 全部失效时整行不渲染（避免「+2 技能」里有一条根本不生效）。
           const teamCaps = caps[team.id];
           const capParts: string[] = [];
-          if (teamCaps && teamCaps.skills.length > 0) capParts.push(`+${teamCaps.skills.length} 技能`);
-          if (teamCaps && teamCaps.mcps.length > 0) capParts.push(`+${teamCaps.mcps.length} MCP`);
+          if (teamCaps) {
+            const resolvedSkills = teamCaps.skills.length - (teamCaps.unresolvedSkills?.length ?? 0);
+            const resolvedMcps = teamCaps.mcps.length - (teamCaps.unresolvedMcps?.length ?? 0);
+            if (resolvedSkills > 0) capParts.push(`+${resolvedSkills} 技能`);
+            if (resolvedMcps > 0) capParts.push(`+${resolvedMcps} MCP`);
+          }
           return (
             <div
               key={team.id}
