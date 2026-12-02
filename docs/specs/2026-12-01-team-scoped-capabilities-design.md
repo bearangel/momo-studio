@@ -369,7 +369,7 @@ CREATE INDEX idx_sessions_team ON sessions(team_id);
 - **D19 `task/resume.ts` 续跑在执行会话行缺失时回落基础作用域**（`scopeForSession(...) ?? baseScope(...)`，与 §4.2 的「不回落」不对称）。只为保留「无执行会话的任务保持原行为」；只在会话行被删的竞态下可达；整分支评审后补了 `logger.warn` 留痕。
 - **D20 D6「运行键类型化」不实现品牌类型，以源码读取型回归锁替代**（整分支评审实录：`cycle-lifecycle.ts` 一处裸键查找漏网，团队会话硬超时的聚合注入静默失效——T6 的 grep 门禁只扫了一个文件）。替代防线：`tests/agent/runner-lookup-lock.test.ts` 递归扫 `electron/src/main/**/*.ts`，`runners.get(` / `agentRunners.get(` / `agentRunners.has(` 的出现位置必须恰好等于允许清单（`router-service` 的 `runnerFor` 内 1 处、`cycle-lifecycle` 的未注入回退 1 处、`task/resume` / `task/ipc.handlers` / `start-chain` / `init-runtime` 各 1 处）。同时 `CycleLifecycleDeps` 加可选 `runnerFor`，`RouterService.endCycle` 注入 `(s, i) => this.runnerFor(s, i)`。
 - **D21 空闲团队作用域回收**（修订 §4.4）：团队作用域归零后 10 分钟、不 busy 且无待换芯 → 销毁该作用域的 runner / pool（不发停止通知、不暂停任务）。
-- **D22 团队挂的已下线能力不过滤不告警**（更正 §5.1 原文）：MCP 未注册名作悬空引用保留、技能未安装走悬空路径；界面侧不可见不可移除——已知限制。
+- **D22 团队挂的已下线能力不过滤不告警**（更正 §5.1 原文）：MCP 未注册名作悬空引用保留、技能未安装走悬空路径；~~界面侧不可见不可移除~~ **界面侧已可见可移除（2026-12-02 修订，分支 `fix/post-merge-minors` T5）**：`listTeamCapabilities` 回传 `unresolvedSkills` / `unresolvedMcps`（含插件在本工作空间停用的 MCP），`TeamCapabilityPicker` 把「已失效」与「不在候选池」的引用单列「不可用（N）」组、可移除，已选数取与候选的交集（不再出现「已选 > 候选」）；`TeamsPanel` 徽标排除未解析——原已知限制。
 - **〔已作废 2026-12-02，见 12-02 设计〕D23 能力增删 IPC 不等待换芯**（修订 §6.3 / D15）：`team:add/removeCapability` 只 `await` DB 写，`requestRespawnForTeamScopes` 改为 fire-and-forget（失败 `logger.warn`，能力已写入、下次拉起仍读到新能力）。原因：立即换芯含子进程握手（Windows 实测单次数秒到十余秒），`await` 会让勾选框冻结。
 - **D24 冲突 fork 的新建执行会话复制来源会话的 `team_id`**（§6.2 预留的注意事项落实：`createNewTaskRoom` 经 `teamIdForSession(task.sourceSessionId)`）。
 - **D25 解散团队的确认文案如实披露后果**（§8 补充）：「从该团队建立的会话将失去团队附加能力，进行中的回合会被中止（任务转为暂停，可恢复）」。
@@ -378,7 +378,7 @@ CREATE INDEX idx_sessions_team ON sessions(team_id);
 实施后带着的已知限制（整分支评审登记、留待后续）：
 - 成员级换芯（自改类 op）在「任一作用域归零」时全停：agent 在快速会话里自改能力，会 mid-turn 打断它在本团队会话里的在途任务（任务转 paused 可恢复）。与 §4.7 接受的代价同性质；后续可改为「全部活作用域都空闲」再排干。
 - `AgentRunner.hasWaitingDispatchWork` 按实例全库查：基础作用域的子进程会因同实例在团队会话里有等待中的链 / 未闭合周期而保持常驻——只多占资源，不影响正确性。
-- 孤儿能力引用不可见不可移除（D22）：页签计数可能出现「已选 > 总数」，`TeamsPanel` 徽标把它算进「+N」。后续补「已失效」分组。
+- ~~孤儿能力引用不可见不可移除（D22）~~ 已随 `fix/post-merge-minors` T5 解决（见 D22）。残留（既有、留后续）：成员 / 定义级的 `CapabilityTabs` 同款候选池滤法，插件停用的 MCP 大概率有同款隐形引用；候选拉取失败时已选项不可见（重开弹窗即恢复）。
 - `lookupTeamName` 在会话列表里逐挂团会话点查（挂团会话少、无团会话不查库）；`agent.store` 的三个新 action 无直接单测（转发与错误上抛只靠同模式兄弟函数的既有覆盖）；`settleChainsOnAgentStop` 每条链 `dispatchRegistry.get` 两次。
 - 任何停止路径与 `routeUserChat` 取到旧 runner 后跨过一次停止，旧池的 `acquire` 会冷启动一个不在注册表里的子进程（靠常驻空闲计时器兜底回收）——既有暴露面，非本设计引入。
 - 立即换芯经 `stopAgentRuntime({kind:'scope'})` 会把并发闸门里排队未开跑的链一并落定（回执「可续派」，续派即带新能力）。
