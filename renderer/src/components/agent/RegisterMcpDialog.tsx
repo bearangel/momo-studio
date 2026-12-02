@@ -28,6 +28,9 @@
 // 同一条提交路径（先存设置再授权）；等待框失败推送经 onFailure 落表单错误块。
 // 评审轮 1：提交入口与横幅共用同步防重入守卫（submitting 置位晚于预检 await）；
 // 远程 OAuth 态的错误块排在认证方式行之后（预览顺序）；兜底提示随传输切换复位。
+// 复审残余窗口（2026-12-02）：提交入口快照「就绪位 / 草稿 / 认证方式 / 绑定态」——本流程的
+// await 是真实 IPC 往返，期间撤销授权的重读可落定，读实时值会让这次提交拿空草稿覆盖设置；
+// 撤销后到重读落定之间 OAuth 字段组禁用（手输必被重读结果覆写或清掉）。
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { X } from 'lucide-react';
 import { ipc } from '../../ipc/client';
@@ -146,6 +149,10 @@ export function RegisterMcpDialog({
   // 或撤销授权后的重读在途），提交时不得落库——空草稿不等于「用户清空」。
   // 新建态没有要读的库里初值，恒就绪；编辑态由预填链 / 撤销后重读落定时置真。
   const oauthDraftReadyRef = useRef(edit === undefined);
+  // 就绪位的渲染镜像（复审残余窗口修复 2026-12-02）：撤销授权 → 重读落定之间字段组要禁用
+  // （否则用户此刻的输入会被重读结果覆写或清掉）。ref 仍是同步真相源——submitFlow 入口
+  // 快照读它，state 只负责把同一刻的值带进渲染；每次改就绪位两处必须成对写
+  const [oauthDraftReady, setOauthDraftReady] = useState(edit === undefined);
   // 草稿代际：撤销授权后重读设置时 ++，在途读取落定后按代际判断是否作废
   // （写法同 Task 8 的 cancelled：由最新一代接管就绪位与草稿）
   const oauthDraftGenerationRef = useRef(0);
@@ -221,7 +228,10 @@ export function RegisterMcpDialog({
         setLoadingEdit(false);
         // 预填链落定（读到设置 / 确认未注册 / 已绑定或 stdio 早退）→ 草稿可信。
         // 代际已变说明撤销后重读接管了，就绪位归最新一代管，这里不抢
-        if (oauthDraftGenerationRef.current === generation) oauthDraftReadyRef.current = true;
+        if (oauthDraftGenerationRef.current === generation) {
+          oauthDraftReadyRef.current = true;
+          setOauthDraftReady(true);
+        }
       });
     return () => {
       cancelled = true;
@@ -316,6 +326,7 @@ export function RegisterMcpDialog({
     if (!edit || transport !== 'http' || !hadBinding || next.connectionId !== '') return;
     const generation = (oauthDraftGenerationRef.current += 1);
     oauthDraftReadyRef.current = false;
+    setOauthDraftReady(false);
     void ipc.oauth
       .getMcpClientConfig(edit.name)
       .then((config) => {
@@ -331,7 +342,10 @@ export function RegisterMcpDialog({
         setAuthMode('none');
       })
       .finally(() => {
-        if (oauthDraftGenerationRef.current === generation) oauthDraftReadyRef.current = true;
+        if (oauthDraftGenerationRef.current === generation) {
+          oauthDraftReadyRef.current = true;
+          setOauthDraftReady(true);
+        }
       });
   };
 
@@ -393,6 +407,14 @@ export function RegisterMcpDialog({
     // 底部按钮与横幅「去授权」共用这一道
     if (submitBusyRef.current) return;
     submitBusyRef.current = true;
+    // 入口快照（复审残余窗口修复 2026-12-02）：就绪位 / 草稿 / 认证方式 / 绑定态一律取
+    // 点击这一刻的值，下面的判定与落库都读快照。本流程里的 await 是真实 IPC 往返，期间
+    // 「撤销授权 → 重读设置」可以落定并改写这几项——读实时值会让这次提交拿撤销后的空草稿
+    // 去整体覆盖 oauth_client_json（数据丢失）。语义：用户看到哪份草稿，就提交哪份
+    const draftReadyAtSubmit = oauthDraftReadyRef.current;
+    const draftAtSubmit = oauthDraft;
+    const authModeAtSubmit = authMode;
+    const boundAtSubmit = oauthConnectionId !== undefined;
     try {
       if (!valid) return;
       const trimmedName = name.trim();
@@ -457,15 +479,17 @@ export function RegisterMcpDialog({
         //   - 新建态沿用「草稿全空不保存」（选了 OAuth 但什么都没填不写库）
         //   - 草稿未就绪（编辑预填 / 撤销授权后的重读在途）一律不保存——此刻的
         //     空草稿不是「用户清空」，落库会抹掉已存设置（终审修复 2026-12-02）
+        // 四项判定全读入口快照（复审残余窗口修复 2026-12-02）：重读在这次提交的 IPC
+        // 往返里落定也不改变裁定——那次提交拿的是撤销后的空草稿，不落库
         const shouldSaveOauth =
           transport === 'http' &&
-          authMode === 'oauth' &&
-          oauthDraftReadyRef.current &&
-          !(edit && oauthConnectionId) &&
-          (edit !== undefined || !draftIsBlank(oauthDraft));
+          authModeAtSubmit === 'oauth' &&
+          draftReadyAtSubmit &&
+          !(edit && boundAtSubmit) &&
+          (edit !== undefined || !draftIsBlank(draftAtSubmit));
         if (shouldSaveOauth) {
           try {
-            await ipc.oauth.setMcpClientConfig(targetName, draftToInput(oauthDraft));
+            await ipc.oauth.setMcpClientConfig(targetName, draftToInput(draftAtSubmit));
           } catch (err) {
             setError({ kind: 'oauth', message: (err as Error).message });
             return;
@@ -664,6 +688,9 @@ export function RegisterMcpDialog({
                     defaultCallbackUri={oauthDefaults}
                     errors={oauthErrors}
                     idPrefix="register-mcp-oauth"
+                    // 撤销授权后重读在途：草稿马上会被重读结果整体替换，此刻的手输
+                    // 要么被覆写（成功）、要么被清掉（拒绝）——禁用到期让用户白填
+                    disabled={!oauthDraftReady}
                     footerHint="注册后自动打开浏览器完成授权；回调地址默认用上面这条，服务端登记了别的地址就在「更多设置」里覆盖。"
                   />
                 )}

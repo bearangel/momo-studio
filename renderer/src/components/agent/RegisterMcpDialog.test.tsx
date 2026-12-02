@@ -994,6 +994,47 @@ describe('RegisterMcpDialog — 认证方式与 OAuth 设置（Task 8）', () =>
     });
   });
 
+  it('已绑定 → 撤销授权 → 点保存后在途重读才落定：仍不调 setMcpClientConfig（判定读入口快照，不读实时就绪位）', async () => {
+    // 重读设置卡住；提交里的 updateMcpEntry 也卡住——制造「提交已发出、重读在往返中落定」的窗口
+    let resolveConfig!: (value: McpOAuthClientConfigView) => void;
+    oauthGetMcpClientConfig.mockImplementation(
+      () => new Promise<McpOAuthClientConfigView>((resolve) => { resolveConfig = resolve; }),
+    );
+    let resolveUpdate!: () => void;
+    resourceUpdateMcpEntry.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { resolveUpdate = resolve; }),
+    );
+    const onClose = vi.fn();
+    await renderAndRevoke(onClose);
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(resourceUpdateMcpEntry).toHaveBeenCalledTimes(1));
+    // 提交已在 IPC 往返中：此刻重读落定（就绪位移到真、草稿回填库里的真值）
+    await act(async () => {
+      resolveConfig({ clientId: 'library-client', scope: 'read', redirectUri: '', authServerMetadataUrl: '', hasClientSecret: false });
+    });
+    expect(screen.getByLabelText('Client ID')).toHaveValue('library-client');
+    await act(async () => { resolveUpdate(); });
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    // 这次提交在点击那一刻拿到的是撤销后的空草稿 / 未就绪位——不落库（落库即四项空串整体覆盖）
+    expect(oauthSetMcpClientConfig).not.toHaveBeenCalled();
+  });
+
+  it('已绑定 → 撤销授权 → 重读落定前：OAuth 字段组禁用（手输必被重读结果覆写或清掉）', async () => {
+    let resolveConfig!: (value: McpOAuthClientConfigView) => void;
+    oauthGetMcpClientConfig.mockImplementation(
+      () => new Promise<McpOAuthClientConfigView>((resolve) => { resolveConfig = resolve; }),
+    );
+    await renderAndRevoke(() => {});
+    // 重读在途：草稿不可信——字段组已渲染但禁用
+    expect(screen.getByLabelText('Client ID')).toBeDisabled();
+    await act(async () => {
+      resolveConfig({ clientId: 'library-client', scope: '', redirectUri: '', authServerMetadataUrl: '', hasClientSecret: false });
+    });
+    // 落定：回填库里的真值并恢复可编辑
+    await waitFor(() => expect(screen.getByLabelText('Client ID')).toHaveValue('library-client'));
+    expect(screen.getByLabelText('Client ID')).toBeEnabled();
+  });
+
   it('编辑态未绑定：getMcpClientConfig 因「密钥环不可用」被拒 → 认证方式「无」+ 可关闭的黄字提示', async () => {
     resourceGetMcpEditView.mockResolvedValue({
       name: 'keyless',
