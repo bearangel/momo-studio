@@ -406,6 +406,8 @@ describe('MentionInput 委派跟踪只读态（T23）', () => {
       delegationRole: null,
       readOnly: false,
       taskId: null,
+      teamId: null,
+      teamName: null,
       members: [],
       ...overrides,
     };
@@ -2625,6 +2627,8 @@ describe('MentionInput 停止按钮（会话级急停唯一入口）', () => {
         delegationRole: 'out',
         readOnly: true,
         taskId: null,
+        teamId: null,
+        teamName: null,
         members: [],
         id: 'sess-1',
       },

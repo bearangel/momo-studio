@@ -46,6 +46,9 @@ import { insertMessage, hasReceiptRow } from '../storage/messages/repo';
 import { buildReceiptMeta, buildHandoffMeta, receiptKey, type ReceiptStatus } from './receipt-meta';
 import { getTask } from '../storage/tasks/repo';
 import { getDb } from '../storage/db';
+// 运行时作用域（2026-12-01 团队作用域设计 §4.2）：runner 查找一律先按会话解析作用域；
+// teamIdForSession 供链止损按「链 → 会话 → team_id」过滤（§4.5 / D9）
+import { runtimeKey, scopeForSession, teamIdForSession, type RuntimeScope } from './runtime-scope';
 import { writeStreamStartFailure, pushSessionMessage, pushLaneStatus } from './stream-relay';
 import type { AdjudicationSignalPayload } from './tools/types';
 import type { AgentStopTrigger } from './runtime-registry';
@@ -152,19 +155,33 @@ export function notifyRunnerIdle(
 // notifyAgentStopped → bootstrap 绑定的 settleChainsOnAgentStop。经模块函数而非
 // 直连 router-bootstrap 实例，避免 runtime-registry → router-bootstrap 构造期环。
 
-/** 模块级停止处理器（ensureRouterService 注入 / destroyRouterService 置空） */
-let agentStopHandler: ((instanceId: string, trigger: AgentStopTrigger) => void) | null = null;
+/** 模块级停止处理器（ensureRouterService 注入 / destroyRouterService 置空）。
+ *  第三参 teamFilter（2026-12-01 团队作用域设计 §4.5）：undefined = 全部链（成员级
+ *  停止）；null = 基础作用域会话的链；'t1' = 该团队会话的链（作用域级停止） */
+let agentStopHandler:
+  | ((instanceId: string, trigger: AgentStopTrigger, teamFilter?: string | null) => void)
+  | null = null;
 
 export function setAgentStopHandler(
-  handler: ((instanceId: string, trigger: AgentStopTrigger) => void) | null,
+  handler: ((instanceId: string, trigger: AgentStopTrigger, teamFilter?: string | null) => void) | null,
 ): void {
   agentStopHandler = handler;
 }
 
-/** stopAgentRuntime 联动入口（handler 未绑定 / 抛错都只记日志——停止主链路不受影响）；触发源沿线透传（AL-R21） */
-export function notifyAgentStopped(instanceId: string, trigger: AgentStopTrigger): void {
+/** stopAgentRuntime 联动入口（handler 未绑定 / 抛错都只记日志——停止主链路不受影响）；
+ *  触发源沿线透传（AL-R21），作用域过滤参数随停止目标透传（D9）。teamFilter 为
+ *  undefined（成员级停止）时不传第三参——成员级调用形状与改动前逐字节一致 */
+export function notifyAgentStopped(
+  instanceId: string,
+  trigger: AgentStopTrigger,
+  teamFilter?: string | null,
+): void {
   try {
-    agentStopHandler?.(instanceId, trigger);
+    if (teamFilter === undefined) {
+      agentStopHandler?.(instanceId, trigger);
+    } else {
+      agentStopHandler?.(instanceId, trigger, teamFilter);
+    }
   } catch (err) {
     logger.warn('agent 停止通知处理失败', { instanceId, error: String(err) });
   }
@@ -448,7 +465,7 @@ function mergedInjectBody(entries: PendingCycleInject[]): string {
 
 /** RouterService 构造选项 */
 export interface RouterServiceOpts {
-  /** assignmentId（instance_id）→ runner */
+  /** 运行键（runtimeKey(scope)）→ runner：基础作用域键 = instanceId，团队作用域键 = instanceId@teamId */
   runners: Map<string, AgentRunner>;
   /**
    * 任务调度器——v2.0.1（spec §9）pickup 链路砍除后不再接线，字段仅作
@@ -460,16 +477,21 @@ export interface RouterServiceOpts {
    * 自动拉起（v25 Task 9，spec §4.6「目标成员离线时自动拉起」）：runner 缺失时
    * 先经此回调走 agent start 链（构建 spawn opts + 注册 runner），完成后再派发。
    * 未注入（测试/旧构造）时保持旧语义：runner 缺失 → warn 跳过。
-   * 生产接线：router-bootstrap 注入 start-chain 的 ensureMemberRuntime。
+   * scope 由 RouterService 按会话解析后传入（团队会话拉起团队作用域，2026-12-01
+   * 团队作用域设计 §4.2）；生产接线 router-bootstrap → start-chain 的
+   * ensureMemberRuntime(instanceId, scope?)。
    */
-  ensureRunner?: (assignmentId: string) => Promise<void>;
+  ensureRunner?: (assignmentId: string, scope?: RuntimeScope) => Promise<void>;
 }
 
 /** routeUserChat 的 plain 入参——任意输入源（event shape 适配、IPC、CLI）共用 */
 export interface RouteUserChatInput {
   /** 目标会话 id（session_id 或未来的 CLI session id） */
   sessionId: string;
-  /** 目标 runner 的 assignmentId（runners Map 的 key） */
+  /**
+   * 目标成员的实例 id（instanceId）。**不是** runners Map 的键——挂团会话下键是
+   * `runtimeKey({ instanceId, teamId })`，取 runner 一律经 `runnerFor(sessionId, assignmentId)`
+   */
   assignmentId: string;
   /** 用户输入正文 */
   body: string;
@@ -511,7 +533,7 @@ export class RouterService {
     isLeaderBusy: (sessionId, pmAssignmentId) => {
       // runner.hasActiveForSession（既有公开只读面）——typeof guard：测试的
       // 结构子集 mock 无此方法时保守视为不忙（走叫起路径）
-      const runner = this.opts.runners.get(pmAssignmentId);
+      const runner = this.runnerFor(sessionId, pmAssignmentId);
       if (!runner || typeof runner.hasActiveForSession !== 'function') return false;
       return runner.hasActiveForSession(sessionId);
     },
@@ -550,6 +572,44 @@ export class RouterService {
   }
 
   /**
+   * 按会话解析作用域后取 runner（2026-12-01 团队作用域设计 §4.2 / §7.1）。
+   * 会话挂团 → 团队作用域键；否则 → 基础作用域键（= instanceId）。
+   * 会话不存在（或读库故障）→ undefined + warn：不静默回落基础作用域。
+   */
+  private runnerFor(sessionId: string, instanceId: string): AgentRunner | undefined {
+    const scope = scopeForSession(sessionId, instanceId);
+    if (!scope) {
+      logger.warn('会话作用域解析失败，放弃取 runner', { sessionId, assignmentId: instanceId });
+      return undefined;
+    }
+    const { runners } = this.opts;
+    return runners.get(runtimeKey(scope));
+  }
+
+  /**
+   * runner 缺失时的自动拉起（同 runnerFor 的作用域解析）。作用域解析不出 → 不拉起、返回 false；
+   * ensureRunner 未注入 → false；拉起抛错 → 原样上抛给调用方（调用方已有各自的 warn / 回执路径）。
+   * 返回 true 仅表示 ensureRunner 已调用。
+   */
+  private async pullUpRunner(sessionId: string, instanceId: string): Promise<boolean> {
+    const scope = scopeForSession(sessionId, instanceId);
+    if (!scope) {
+      logger.warn('会话作用域解析失败，放弃自动拉起', { sessionId, assignmentId: instanceId });
+      return false;
+    }
+    const { ensureRunner } = this.opts;
+    if (!ensureRunner) return false;
+    if (scope.teamId === null) {
+      // 基础作用域单参调用——形状与改动前逐字节一致（既有测试的
+      // toHaveBeenCalledWith(assignmentId) 断言与 ensureMemberRuntime 的缺省参数都不受影响）
+      await ensureRunner(instanceId);
+    } else {
+      await ensureRunner(instanceId, scope);
+    }
+    return true;
+  }
+
+  /**
    * Plain 参数入口——不依赖 event shape。
    * 把 plain 入参构造为 ephemeral chat TaskConfig 派发给目标 runner。
    *
@@ -559,12 +619,12 @@ export class RouterService {
    *          runner 不存在时静默跳过并 warn 日志，不抛错。
    */
   async routeUserChat(input: RouteUserChatInput): Promise<void> {
-    let runner = this.opts.runners.get(input.assignmentId);
-    if (!runner && this.opts.ensureRunner) {
+    let runner = this.runnerFor(input.sessionId, input.assignmentId);
+    if (!runner) {
       // Task 9 自动拉起：接待者 lastRunning=false（无 runner）→ start 后派发。
       // 拉起失败不向调用方抛错——消息已落库，发送链路不因 agent 启动失败而失败。
       try {
-        await this.opts.ensureRunner(input.assignmentId);
+        await this.pullUpRunner(input.sessionId, input.assignmentId);
       } catch (err) {
         logger.warn('routeUserChat 自动拉起失败，放弃派发', {
           assignmentId: input.assignmentId,
@@ -573,7 +633,7 @@ export class RouterService {
         this.writeSpawnFailureBubble(input, err instanceof Error ? err.message : String(err));
         return;
       }
-      runner = this.opts.runners.get(input.assignmentId);
+      runner = this.runnerFor(input.sessionId, input.assignmentId);
     }
     if (!runner) {
       logger.warn('routeUserChat 未找到 runner', { assignmentId: input.assignmentId });
@@ -850,7 +910,7 @@ export class RouterService {
    */
   private injectReceipt(item: ReceiptItem): boolean {
     const mine = getLaneOf(item.sessionId, item.pmAssignmentId);
-    const runner = this.opts.runners.get(item.pmAssignmentId);
+    const runner = this.runnerFor(item.sessionId, item.pmAssignmentId);
     if (!mine || !runner || typeof runner.steer !== 'function') return false;
     const ok = runner.steer(
       mine.streamSessionId,
@@ -943,11 +1003,11 @@ export class RouterService {
     trace: { taskIds?: string[]; reason?: string },
     receipts?: ReceiptItem[],
   ): Promise<void> {
-    let runner = this.opts.runners.get(assignmentId);
-    if (!runner && this.opts.ensureRunner) {
+    let runner = this.runnerFor(sessionId, assignmentId);
+    if (!runner) {
       try {
-        await this.opts.ensureRunner(assignmentId);
-        runner = this.opts.runners.get(assignmentId);
+        await this.pullUpRunner(sessionId, assignmentId);
+        runner = this.runnerFor(sessionId, assignmentId);
       } catch (err) {
         // AL-R17：error 留痕（拉不起来 = 暂时无法送达；不自动重试，用户
         // 下次发消息时回合从历史读到落库行）
@@ -1015,7 +1075,7 @@ export class RouterService {
     // 队长回合仍可寻址；I-5 与 dispatchClaimingLane a 步同口径）
     const lane = getLaneOf(sessionId, assignmentId);
     if (!lane) return false;
-    const laneRunner = this.opts.runners.get(lane.assignmentId);
+    const laneRunner = this.runnerFor(sessionId, lane.assignmentId);
     if (!laneRunner || typeof laneRunner.steer !== 'function') return false;
     if (typeof laneRunner.hasActiveForSession !== 'function') return true;
     return laneRunner.hasActiveForSession(sessionId);
@@ -1067,7 +1127,7 @@ export class RouterService {
             body: mergedInjectBody(entries),
             sourceTaskId: null,
           };
-    const runner = this.opts.runners.get(fallbackInput.assignmentId);
+    const runner = this.runnerFor(sessionId, fallbackInput.assignmentId);
     if (!runner) {
       logger.warn('周期注入回落派发未找到 runner', {
         sessionId,
@@ -1118,7 +1178,7 @@ export class RouterService {
     // 派发 fallbackInput 的目标选择同口径）
     const targetAssignmentId = entries[entries.length - 1]!.input.assignmentId;
     const lane = getLaneOf(sessionId, targetAssignmentId);
-    const laneRunner = lane ? this.opts.runners.get(lane.assignmentId) : undefined;
+    const laneRunner = lane ? this.runnerFor(sessionId, lane.assignmentId) : undefined;
     if (
       lane &&
       laneRunner &&
@@ -1358,21 +1418,27 @@ export class RouterService {
       return;
     }
 
+    // roomId 上移到首次查找之前（2026-12-01 团队作用域设计 §4.2）：派发目标、
+    // PM steer 与周期语境的 runner 查找都按会话（事件 room id）解析作用域
+    const roomId = event.getRoomId() ?? '';
+
     // D1 修复（2026-10-15 验收 P0）：有效成员无 runner 时经 ensureRunner 自动拉起
     // （同 routeUserChat 语义，spec v25 §4.6）；失败回执延后到 B2 校验之后统一
     // 上报（未校验事件不得触发 PM 通知）；ensureRunner 未注入保持旧 warn 语义。
-    let runner = this.opts.runners.get(assignmentId);
+    let runner = this.runnerFor(roomId, assignmentId);
     let pullUpError: string | undefined;
-    if (!runner && this.opts.ensureRunner) {
+    let pullAttempted = false;
+    if (!runner) {
       try {
-        await this.opts.ensureRunner(assignmentId);
-        runner = this.opts.runners.get(assignmentId);
+        pullAttempted = await this.pullUpRunner(roomId, assignmentId);
+        if (pullAttempted) runner = this.runnerFor(roomId, assignmentId);
       } catch (err) {
+        pullAttempted = true;
         pullUpError = err instanceof Error ? err.message : String(err);
         logger.warn('routeDispatch 自动拉起失败', { assignmentId, taskId, error: pullUpError });
       }
     }
-    if (!runner && !this.opts.ensureRunner) {
+    if (!runner && !pullAttempted) {
       logger.warn('routeDispatch 未找到 runner', { assignmentId, dispatchTo: content.dispatch_to });
       return;
     }
@@ -1384,7 +1450,6 @@ export class RouterService {
     // B3：taskId 形状门（拒绝路径穿越字符/超长——注册表键与落盘文件名的上游）。
     // 同链在途重复轮（并行批次重复 followup 的竞态兜底）→ 拒绝且绝不静默：
     // PM 回合内经 steer 注入拒绝提示；流已关则仅记日志（下一轮追问由链态兜底拒绝）。
-    const roomId = event.getRoomId() ?? '';
     if (!SAFE_TASK_ID_RE.test(taskId)) {
       logger.warn('routeDispatch taskId 形状非法，丢弃', { taskId });
       return;
@@ -1431,7 +1496,7 @@ export class RouterService {
           taskId,
           assignmentId,
         });
-        const pmRunner = this.opts.runners.get(dispatchFrom);
+        const pmRunner = this.runnerFor(roomId, dispatchFrom);
         const pmStream = typeof content.tool_stream_session_id === 'string' ? content.tool_stream_session_id : undefined;
         if (pmStream && pmRunner && typeof pmRunner.steer === 'function') {
           pmRunner.steer(
@@ -1482,7 +1547,7 @@ export class RouterService {
       // 拒绝必须让 PM 感知（绝不静默丢）：PM 回合内 → steer 注入提示到 PM 的
       // 当前流（注意目标是 PM 的 runner，不是本 dispatch 的目标子 agent）；
       // PM 空闲/流已关 → 仅记日志（下一轮追问由主进程链态兜底拒绝）
-      const pmRunner = this.opts.runners.get(dispatchFrom);
+      const pmRunner = this.runnerFor(roomId, dispatchFrom);
       if (pmStreamSessionId && pmRunner && typeof pmRunner.steer === 'function') {
         pmRunner.steer(
           pmStreamSessionId,
@@ -1622,7 +1687,7 @@ export class RouterService {
       ledgerEnqueueDispatch(enqueueInput);
       dispatchRegistry.markQueued(taskId);
       this.maybePushLaneStatus(taskId);
-      this.notifyPmQueued(content, taskId, dispatchFrom, providerId, decision);
+      this.notifyPmQueued(content, roomId, taskId, dispatchFrom, providerId, decision);
       return;
     }
     // 未排队分支：三步相对顺序与现状一致（D4 账本投影 → lane-status → 派发）。
@@ -1806,12 +1871,12 @@ export class RouterService {
     // failed 落定（settle 触发出口监听归还名额，不在此手动 release）→
     // ledgerFailDispatch（排队行带 dispatchQueue 标记，顺带清掉；不用
     // markTaskFailed 直写）→ lane-status → 统一投递。
-    let runner = this.opts.runners.get(input.assignmentId);
+    let runner = this.runnerFor(input.sessionId, input.assignmentId);
     let pullUpError: string | undefined;
-    if (!runner && this.opts.ensureRunner) {
+    if (!runner) {
       try {
-        await this.opts.ensureRunner(input.assignmentId);
-        runner = this.opts.runners.get(input.assignmentId);
+        await this.pullUpRunner(input.sessionId, input.assignmentId);
+        runner = this.runnerFor(input.sessionId, input.assignmentId);
       } catch (err) {
         pullUpError = err instanceof Error ? err.message : String(err);
         logger.warn('补位启动自动拉起失败', {
@@ -1924,13 +1989,15 @@ export class RouterService {
    */
   private notifyPmQueued(
     content: Record<string, unknown>,
+    // 会话 id（2026-12-01 团队作用域设计 §7.1）：PM runner 按会话解析作用域后取
+    sessionId: string,
     taskId: string,
     dispatchFrom: string,
     providerId: string | null,
     decision: { position?: number; running?: number; cap?: number },
   ): void {
     const pmStream = typeof content.tool_stream_session_id === 'string' ? content.tool_stream_session_id : undefined;
-    const pmRunner = this.opts.runners.get(dispatchFrom);
+    const pmRunner = this.runnerFor(sessionId, dispatchFrom);
     if (!pmStream || !pmRunner || typeof pmRunner.steer !== 'function') return;
     const title = typeof content.title === 'string' ? content.title.trim() : '';
     const label =
@@ -2053,7 +2120,7 @@ export class RouterService {
           this.onCycleHardTimeout(roomId, cycleNo, dispatchFrom),
         );
       }
-      const pmRunner = this.opts.runners.get(dispatchFrom);
+      const pmRunner = this.runnerFor(roomId, dispatchFrom);
       // typeof guard：测试/旧构造的结构子集 runner 无此方法（steer 同法）
       if (pmRunner && typeof pmRunner.notifyCycleContext === 'function') {
         pmRunner.notifyCycleContext(roomId, cycleNo, cycleTaskSnapshot);
@@ -2165,6 +2232,9 @@ export class RouterService {
       pushLaneStatus: (taskId) => this.maybePushLaneStatus(taskId),
       // I-2：timeout 聚合指令的注入目标 = 队长自己的在跑流（仅 timeout 消费）
       leaderAssignmentId,
+      // I-1（单一解析器）：runner 按会话解析作用域后取——挂团会话队长的 runner
+      // 挂在 inst@teamId 键上，裸键查找永远落空，聚合注入会静默失效
+      runnerFor: (s, i) => this.runnerFor(s, i),
     });
     if (out.status === 'closed') {
       // 闭合之后的清理（Task 7 必带项 5）：投递队列整份清除（未确认的注入
@@ -3024,6 +3094,11 @@ export class RouterService {
    * AL-R21（2026-11-27）：触发源透传——用户动作沿用 W4 正文一字不改（既有
    * 逐字断言保持绿）；系统触发的重启（插件重载 / 配置变更 / 换芯等）如实写
    * 「已被系统重启（原因）」，不再错误归因为「用户已主动停止」。
+   * 作用域过滤（2026-12-01 团队作用域设计 §4.5 / D9）：teamFilter 三态——
+   * undefined = 不过滤（成员级停止，全部在途链落定）；null = 只落定链所在会话
+   * team_id IS NULL（基础作用域）的链；'t1' = 只落定该团队会话的链。链 → 会话 →
+   * sessions.team_id 经链句柄 sessionId 解析（dispatch-registry 保持零 DB 依赖，
+   * 解析在本层做）。解散 / 换芯一支队伍不得波及基础作用域与其他队伍在途的链。
    * - 回执计数读真：审计 tool_calls + 账本 journal_entries（W2 助手，故障降级 0）
    * - 账本投影不重复落：stopAgentRuntime 的 pauseRunningTasksForAgent 已把任务行
    *   转 paused（K7-1 保留恢复价值），此处不覆盖
@@ -3035,8 +3110,16 @@ export class RouterService {
    *   旧 notifyTaskReply 直推退役——又转发又注入会让同一条回执双份呈现，
    *   在册 wait_chains 等待由回执注入解除，Task 4）
    */
-  settleChainsOnAgentStop(instanceId: string, trigger: AgentStopTrigger): void {
+  settleChainsOnAgentStop(instanceId: string, trigger: AgentStopTrigger, teamFilter?: string | null): void {
     for (const taskId of dispatchRegistry.inFlightTaskIdsBySubAgent(instanceId)) {
+      // D9 作用域过滤：链所在会话的团队归属与 teamFilter 比对（undefined = 不过滤）。
+      // 链句柄不在册（防御，理论上 inFlight 清单与 get 同源）→ 按「不过滤」之外的最紧
+      // 口径处理：视作基础作用域链（teamId null）参与比对，避免误落定别队链
+      if (teamFilter !== undefined) {
+        const handle = dispatchRegistry.get(taskId);
+        const chainTeamId = handle ? teamIdForSession(handle.sessionId) : null;
+        if (chainTeamId !== teamFilter) continue;
+      }
       try {
         // 排队中的链（并发上限 spec §5.7 收口表）：尚在闸门队列里、从未开始执行
         // ——正文不带「已产出文件变更 N 处」（从未执行过），改写为「尚未开始执行」

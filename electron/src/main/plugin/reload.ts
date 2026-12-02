@@ -99,8 +99,8 @@ export async function rebuildWorkspaceRuntimes(
     if (!def || !def.modelProviderId) continue;
     try {
       const apiKey = await resolveApiKey(member.instanceId, def.modelProviderId);
-      // 系统动作：插件重载后的 runtime 重建（AL-R21 触发源）
-      await stopAgentRuntime(member.instanceId, { by: 'system', cause: '插件重载' });
+      // 系统动作：插件重载后的 runtime 重建（AL-R21 触发源）——成员级全停（D12）
+      await stopAgentRuntime({ kind: 'member', instanceId: member.instanceId }, { by: 'system', cause: '插件重载' });
       startArgs.push({ instanceId: member.instanceId, agentUserId: member.agentUserId, def, apiKey });
     } catch (err) {
       logger.warn('runtime 重建失败（下一 spawn 用新装配兜底）', {

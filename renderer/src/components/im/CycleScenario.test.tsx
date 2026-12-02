@@ -215,6 +215,8 @@ beforeEach(() => {
       delegationRole: null,
       readOnly: false,
       taskId: null,
+      teamId: null,
+      teamName: null,
       members: [],
     },
   ];

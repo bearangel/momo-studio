@@ -111,6 +111,13 @@ export interface SessionSummary {
    * 同会话多任务时取 created_at 最大的非终态行（renderer 任务详情跳转消费）。
    */
   taskId: string | null;
+  /**
+   * 团队归属（2026-12-01 团队作用域设计 §6.2）：null=基础作用域；
+   * 团队解散 FK SET NULL 后与 teamName 一同回落 null。
+   */
+  teamId: string | null;
+  /** 所属团队名（2026-12-01 团队作用域设计 §8——会话头部徽标）；团队不存在 → null */
+  teamName: string | null;
   members: SessionMemberInfo[];
 }
 
@@ -133,6 +140,8 @@ function insertSessionWithMembers(args: {
   members: MemberWrite[];
   /** 会话类型定型（spec 2026-10-22 §3.1）；缺省 → NULL（泛化创建路径） */
   sessionType?: 'quick' | 'collab';
+  /** 团队归属（2026-12-01 团队作用域设计 §6.2）：缺省 NULL = 基础作用域 */
+  teamId?: string | null;
 }): SessionRow {
   const db = getDb();
   const tx = db.transaction((a: {
@@ -142,6 +151,7 @@ function insertSessionWithMembers(args: {
     kind: SessionRow['kind'];
     members: MemberWrite[];
     sessionType?: 'quick' | 'collab';
+    teamId?: string | null;
   }): SessionRow => {
     const row = insertSession({
       workspaceId: a.workspaceId,
@@ -149,6 +159,7 @@ function insertSessionWithMembers(args: {
       kind: a.kind,
       titleAuto: a.titleAuto,
       sessionType: a.sessionType,
+      teamId: a.teamId,
     });
     for (const m of a.members) {
       addSessionMember(row.id, m.instanceId, m.isLeader);
@@ -223,6 +234,8 @@ export function createCollabSession(
   const userTitle = title?.trim() || null;
 
   let members: MemberWrite[];
+  // 团队归属（2026-12-01 团队作用域设计）：只有从团队建的会话挂团队，其余为 NULL。
+  let teamId: string | null = null;
   if (target.type === 'agent') {
     members = [{ instanceId: target.instanceId, isLeader: true }];
   } else if (target.type === 'members') {
@@ -247,6 +260,7 @@ export function createCollabSession(
       instanceId: m.instanceId,
       isLeader: m.instanceId === team.leaderInstanceId,
     }));
+    teamId = team.id;
   }
 
   return insertSessionWithMembers({
@@ -256,6 +270,7 @@ export function createCollabSession(
     kind: opts?.kind ?? 'chat',
     members,
     sessionType: 'collab',
+    teamId,
   });
 }
 
@@ -273,6 +288,18 @@ export function renameSession(id: string, title: string): void {
 export function deleteSessionOp(id: string): void {
   clearPendingCycleInject(id);
   deleteSession(id);
+}
+
+/**
+ * 团队名点查（2026-12-01 团队作用域设计 §8）：一个工作空间的挂团会话很少，
+ * 逐会话点查即可，不要求批量；团队不存在（解散后等）→ null。
+ */
+export function lookupTeamName(teamId: string | null): string | null {
+  if (!teamId) return null;
+  const row = getDb()
+    .prepare('SELECT name FROM teams WHERE id = ?')
+    .get(teamId) as { name: string } | undefined;
+  return row?.name ?? null;
 }
 
 /**
@@ -334,6 +361,8 @@ export function getSessionsForWorkspace(workspaceId?: string): SessionSummary[] 
       delegationRole: task?.delegationRole ?? null,
       readOnly: task?.delegationRole === 'out',
       taskId: task?.id ?? null,
+      teamId: s.teamId,
+      teamName: lookupTeamName(s.teamId),
       members: getSessionMembersInfo(s.id),
     };
   });

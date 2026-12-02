@@ -45,6 +45,8 @@ const {
       renameSession: vi.fn<() => void>(() => undefined),
       deleteSessionOp: vi.fn<() => void>(() => undefined),
       getSessionMembersInfo: vi.fn<() => unknown[]>(() => []),
+      // 2026-12-01 团队作用域：toSummary 的团队名点查（挂团会话才非 null）
+      lookupTeamName: vi.fn<(teamId: string | null) => string | null>(() => null),
     },
     sessionServiceMocks: {
       sendUserMessage: vi.fn(),
@@ -140,6 +142,7 @@ const sessionRow: SessionRow = {
   pinnedAt: null,
   groupId: null,
   sessionType: null,
+  teamId: null,
 };
 
 /** 复用的 MessageRow fixture（agent 消息，sender 为 bot userId） */
@@ -266,6 +269,10 @@ describe('session:createQuick handler', () => {
       delegationRole: null,
       readOnly: false,
       taskId: null,
+      // 团队归属（2026-12-01 团队作用域设计 §6.2）：建会时刻按 row.teamId 透传，
+      // 团队名点查——mock 的 lookupTeamName 恒 null（快速会话 teamId 本就为 null）
+      teamId: null,
+      teamName: null,
       members: [
         { instanceId: 'inst-default', agentName: '默认Agent', iconEmoji: '🤖', isLeader: true, lastRunning: true, vision: false },
       ],

@@ -1,0 +1,208 @@
+// renderer/src/components/agent/TeamCapabilityPicker.test.tsx
+//
+// 团队附加能力选择器测试（2026-12-01 团队作用域设计 §8）：
+//   - 两页签「MCP / 技能」与候选渲染（installed=false 不出现）
+//   - 写穿勾选：勾 → addTeamCapability(teamId, type, slug)，随后 onChanged
+//   - 失败回落：addTeamCapability reject → 行内错误 + onChanged 仍被调
+//   - 取消勾选 → removeTeamCapability(teamId, type, slug)
+//
+// Mock 策略（momo-test-rules）：store 用真实 zustand 实例（setState 注入
+// action 桩）；ipc.resource.list 在 ipc client 层替身（vi.hoisted +
+// vi.mock，CapabilityTabs.test.tsx 先例）。不 mock 整个 store 模块。
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import type { ResourceItem, TeamCapabilities, Workspace } from '../../ipc/types';
+
+const { TeamCapabilityPicker } = await import('./TeamCapabilityPicker');
+const { useAgentStore } = await import('../../stores/agent.store');
+const { useWorkspaceStore } = await import('../../stores/workspace.store');
+
+// vi.hoisted 保证 mock fn 在 vi.mock 工厂（提升到文件顶部）执行时已存在
+const { mockResourceList } = vi.hoisted(() => ({ mockResourceList: vi.fn() }));
+
+vi.mock('../../ipc/client', () => ({
+  ipc: { resource: { list: mockResourceList } },
+}));
+
+const WS: Workspace = {
+  id: 'ws-1',
+  name: '测试工作空间',
+  description: '',
+  directoryPath: '/tmp/ws',
+  gitInitialized: true,
+  createdAt: '',
+  ownerId: 'u',
+  iconEmoji: '📁',
+  defaultAgentInstanceId: null,
+};
+
+const MCP_A: ResourceItem = {
+  id: 'custom-mcp-a', type: 'mcp', source: 'custom', slug: 'mcp-alpha', name: 'MCP 甲',
+  description: '', installed: true, installable: false, removable: true,
+};
+const MCP_B: ResourceItem = {
+  id: 'custom-mcp-b', type: 'mcp', source: 'custom', slug: 'mcp-beta', name: 'MCP 乙',
+  description: '', installed: true, installable: false, removable: true,
+};
+const SKILL_OK: ResourceItem = {
+  id: 'builtin-skill-one', type: 'skill', source: 'builtin', slug: 'skill-one', name: '技能一',
+  description: '', installed: true, installable: false, removable: false,
+};
+const SKILL_NOT_INSTALLED: ResourceItem = {
+  id: 'market-skill-two', type: 'skill', source: 'marketplace', slug: 'skill-two', name: '技能二',
+  description: '', installed: false, installable: true, removable: false,
+};
+
+const addTeamCapability = vi.fn();
+const removeTeamCapability = vi.fn();
+
+/** 默认候选池：2 个 MCP + 1 个已装技能 + 1 个未装技能（不应出现） */
+function mockCandidates(): void {
+  mockResourceList.mockImplementation(async (filter?: { type?: string }) => {
+    if (filter?.type === 'mcp') return [MCP_A, MCP_B];
+    if (filter?.type === 'skill') return [SKILL_OK, SKILL_NOT_INSTALLED];
+    return [];
+  });
+}
+
+function renderPicker(value: TeamCapabilities = { skills: [], mcps: [] }, onChanged = vi.fn().mockResolvedValue(undefined)): ReturnType<typeof render> {
+  return render(<TeamCapabilityPicker teamId="team-1" value={value} onChanged={onChanged} />);
+}
+
+beforeEach(() => {
+  mockResourceList.mockReset().mockResolvedValue([]);
+  addTeamCapability.mockReset().mockResolvedValue(undefined);
+  removeTeamCapability.mockReset().mockResolvedValue(undefined);
+
+  useWorkspaceStore.setState({
+    workspaces: [WS],
+    activeWorkspaceId: 'ws-1',
+    loading: false,
+    error: null,
+  });
+
+  useAgentStore.setState({
+    teams: [],
+    loading: false,
+    error: null,
+    loadTeams: vi.fn(),
+    listTeamCapabilities: vi.fn().mockResolvedValue({ skills: [], mcps: [] }),
+    addTeamCapability,
+    removeTeamCapability,
+  });
+});
+
+describe('TeamCapabilityPicker — 页签与候选渲染', () => {
+  it('渲染两页签「MCP / 技能」（无工具页签）与说明文案', async () => {
+    mockCandidates();
+    renderPicker();
+    // 页签按钮 accessible name 含计数（如「MCP 0/0」），按前缀匹配
+    expect(screen.getByRole('button', { name: /^MCP/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^技能/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^工具/ })).not.toBeInTheDocument();
+    expect(
+      await screen.findByText('团队附加能力只在从本团队发起的会话里生效；成员自身的配置不变。改动在该团队的空闲回合后生效。'),
+    ).toBeInTheDocument();
+  });
+
+  it('候选只列 installed && !pluginDisabled 项；候选带 workspaceId 拉取', async () => {
+    mockCandidates();
+    renderPicker({ skills: [], mcps: [] });
+    // MCP 页签默认激活：2 个 MCP 候选按名称渲染
+    expect(await screen.findByText('MCP 甲')).toBeInTheDocument();
+    expect(screen.getByText('MCP 乙')).toBeInTheDocument();
+    // 切到技能页签：未安装技能不出现
+    fireEvent.click(screen.getByRole('button', { name: /^技能/ }));
+    expect(await screen.findByText('技能一')).toBeInTheDocument();
+    expect(screen.queryByText('技能二')).not.toBeInTheDocument();
+    // 候选拉取照 CapabilityTabs 先例：type 分流 + workspaceId 上下文
+    expect(mockResourceList).toHaveBeenCalledWith({ type: 'mcp', workspaceId: 'ws-1' });
+    expect(mockResourceList).toHaveBeenCalledWith({ type: 'skill', workspaceId: 'ws-1' });
+  });
+
+  it('页签右侧计数「已选/总数」按当前 value 与候选总数', async () => {
+    mockCandidates();
+    renderPicker({ skills: ['skill-one'], mcps: ['mcp-alpha'] });
+    expect(await screen.findByText('1/2')).toBeInTheDocument(); // MCP：1 已选 / 2 候选
+    fireEvent.click(screen.getByRole('button', { name: /^技能/ }));
+    expect(await screen.findByText('1/1')).toBeInTheDocument(); // 技能：1 已选 / 1 已装候选
+  });
+
+  it('空态：无候选显示「尚未注册任何 MCP」/「尚未安装任何技能」', async () => {
+    renderPicker();
+    expect(await screen.findByText('尚未注册任何 MCP')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /^技能/ }));
+    expect(await screen.findByText('尚未安装任何技能')).toBeInTheDocument();
+  });
+});
+
+describe('TeamCapabilityPicker — 写穿勾选', () => {
+  it('勾选 MCP → addTeamCapability(teamId, "mcp", slug)，随后 onChanged', async () => {
+    mockCandidates();
+    const onChanged = vi.fn().mockResolvedValue(undefined);
+    renderPicker({ skills: [], mcps: [] }, onChanged);
+    const box = await screen.findByLabelText('mcp-alpha') as HTMLInputElement;
+    expect(box.checked).toBe(false);
+    fireEvent.click(box);
+    await waitFor(() => expect(addTeamCapability).toHaveBeenCalledWith('team-1', 'mcp', 'mcp-alpha'));
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    // 请求进行中 checkbox 禁用（防连点乱序）；结束后恢复
+    await waitFor(() => expect(screen.getByLabelText('mcp-alpha')).toBeEnabled());
+  });
+
+  it('取消勾选技能 → removeTeamCapability(teamId, "skill", slug)', async () => {
+    mockCandidates();
+    renderPicker({ skills: ['skill-one'], mcps: [] });
+    fireEvent.click(screen.getByRole('button', { name: /^技能/ }));
+    const box = (await screen.findByLabelText('skill-one')) as HTMLInputElement;
+    expect(box.checked).toBe(true);
+    fireEvent.click(box);
+    await waitFor(() => expect(removeTeamCapability).toHaveBeenCalledWith('team-1', 'skill', 'skill-one'));
+    expect(addTeamCapability).not.toHaveBeenCalled();
+  });
+
+  it('addTeamCapability reject → 行内错误文案 + onChanged 仍被调（勾选态回落）', async () => {
+    mockCandidates();
+    addTeamCapability.mockRejectedValue(new Error('该 MCP 已下线，无法添加'));
+    const onChanged = vi.fn().mockResolvedValue(undefined);
+    renderPicker({ skills: [], mcps: [] }, onChanged);
+    fireEvent.click(await screen.findByLabelText('mcp-alpha'));
+    expect(await screen.findByText('该 MCP 已下线，无法添加')).toBeInTheDocument();
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    expect(addTeamCapability).toHaveBeenCalledWith('team-1', 'mcp', 'mcp-alpha');
+  });
+
+  it('busy 闸门覆盖 onChanged 重读窗口（评审 I-3）：resolve 前禁用、重读落定前仍禁用、二次点击不触发第二次 store 调用', async () => {
+    mockCandidates();
+    // 手控 deferred promise：分别挂起 store 调用与重读两个阶段
+    let resolveAdd!: () => void;
+    let resolveOnChanged!: () => void;
+    addTeamCapability.mockImplementation(
+      () => new Promise<void>((resolve) => { resolveAdd = resolve; }),
+    );
+    const onChanged = vi.fn().mockImplementation(
+      () => new Promise<void>((resolve) => { resolveOnChanged = resolve; }),
+    );
+    renderPicker({ skills: [], mcps: [] }, onChanged);
+    const box = (await screen.findByLabelText('mcp-alpha')) as HTMLInputElement;
+
+    fireEvent.click(box);
+    expect(addTeamCapability).toHaveBeenCalledTimes(1);
+    // store 调用挂起 → 全部 checkbox 禁用
+    expect(screen.getByLabelText('mcp-alpha')).toBeDisabled();
+
+    // store 调用 resolve、重读在途：busy 仍覆盖重读窗口（修复前此处已恢复可用）
+    resolveAdd();
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    expect(screen.getByLabelText('mcp-alpha')).toBeDisabled();
+
+    // 挂起窗口内的第二次点击不触发第二次 store 调用
+    fireEvent.click(screen.getByLabelText('mcp-alpha'));
+    expect(addTeamCapability).toHaveBeenCalledTimes(1);
+    expect(onChanged).toHaveBeenCalledTimes(1);
+
+    // 重读完成 → 闸门放开
+    resolveOnChanged();
+    await waitFor(() => expect(screen.getByLabelText('mcp-alpha')).toBeEnabled());
+  });
+});

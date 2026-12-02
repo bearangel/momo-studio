@@ -267,12 +267,16 @@ describe('成功里程碑（跟踪会话本地写）', () => {
 // 不经 hub、不需 delegationRole out。
 describe('steerTaskRouted 本机分支', () => {
   const steerCalls: Array<{ streamSessionId: string; body: string }> = [];
+  // 执行会话必须是真实会话行（2026-12-01 团队作用域设计 §7.2：车道 runner 查找
+  // 先按会话解析作用域——会话不存在 → 取不到 runner，人话拒；生产车道恒落在
+  // 真实会话上，phantom id 夹具随 T6 失效）
+  let execSessionId = '';
 
   function seedLocalTask(opts: { status: string; routing?: Record<string, unknown> }): string {
     const t = insertTask({
       workspaceId: 'ws1', title: '本机任务', creatorUserId: 'owner',
       status: opts.status as never,
-      executionSessionId: 'sess-exec-local',
+      executionSessionId: execSessionId,
       ...(opts.routing ? { routing: opts.routing as never } : {}),
     });
     return t.id;
@@ -287,10 +291,11 @@ describe('steerTaskRouted 本机分支', () => {
       },
     } as unknown as AgentRunner;
     agentRunners.set('inst-exec', runner);
-    registerLane('sess-exec-local', { taskId: null, streamSessionId, assignmentId: 'inst-exec' });
+    registerLane(execSessionId, { taskId: null, streamSessionId, assignmentId: 'inst-exec' });
   }
 
   beforeEach(() => {
+    execSessionId = insertSession({ workspaceId: 'ws1', title: '本机执行会话', kind: 'task_execution' }).id;
     __clearLaneForTest();
     agentRunners.delete('inst-exec');
   });

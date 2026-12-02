@@ -121,6 +121,15 @@ export interface Team {
   createdAt: string;
 }
 
+/** 团队附加能力（2026-12-01 团队作用域设计；技能按 slug、MCP 按注册名） */
+export interface TeamCapabilities {
+  skills: string[];
+  mcps: string[];
+}
+
+/** 团队能力类型（team:addCapability / removeCapability 的 type 入参） */
+export type TeamCapabilityType = 'skill' | 'mcp';
+
 /** Builtin YAML 的 platform 建议（不进 DB，仅 UI 默认值；v25 起无角色建议） */
 export interface BuiltinSuggestion {
   suggestedParentDefId?: string;
@@ -1842,6 +1851,11 @@ export interface SessionRow {
   groupId: string | null;
   /** 会话类型（spec 2026-10-22 §3.1）；null=泛化创建路径 */
   sessionType: 'quick' | 'collab' | null;
+  /**
+   * 团队归属（2026-12-01 团队作用域设计 §6.2）：null=基础作用域；
+   * 团队解散 FK SET NULL 后回落 null。与 electron 端 storage/sessions/repo.ts 对齐。
+   */
+  teamId: string | null;
 }
 
 /**
@@ -1884,6 +1898,13 @@ export interface SessionSummary {
   groupName: string | null;
   /** 会话类型（spec 2026-10-22 §3.1）；null=泛化创建路径 */
   sessionType: 'quick' | 'collab' | null;
+  /**
+   * 2026-12-01 团队作用域设计 §8——协作会话头部显示所属团队；
+   * 团队解散后两者为 null（team_id FK SET NULL）。
+   */
+  teamId: string | null;
+  /** 所属团队名（会话头部徽标用）；团队不存在 → null */
+  teamName: string | null;
   /**
    * 生命周期 v2 三字段（spec 2026-11-13-task-human-loop-lifecycle §5.4）：
    * 会话关联的最新非终态任务（tasks.execution_session_id 反查）的委派方向
@@ -2962,6 +2983,21 @@ export interface ApiSurface {
     addMember(teamId: string, instanceId: string): Promise<{ ok: true }>;
     /** 移除成员（leader 走守卫 reject；不存在的成员/团队幂等 no-op） */
     removeMember(teamId: string, instanceId: string): Promise<{ ok: true }>;
+    /**
+     * 团队附加能力（2026-12-01 团队作用域设计 §8）：只在从该团队建立的会话里生效。
+     * 读取按类型分桶；增删均校验 ref 在本机可解析（技能已安装 / MCP 已注册）。
+     */
+    listCapabilities(teamId: string): Promise<TeamCapabilities>;
+    addCapability(
+      teamId: string,
+      type: TeamCapabilityType,
+      ref: string,
+    ): Promise<{ ok: true }>;
+    removeCapability(
+      teamId: string,
+      type: TeamCapabilityType,
+      ref: string,
+    ): Promise<{ ok: true }>;
   };
   /** v2.x：工具目录（注册中心自描述，单一真相源）——agent 创建/编辑界面据此渲染 */
   tools: {

@@ -140,7 +140,10 @@ describe('reloadPlugin', () => {
     ]);
     agentCrudFns.getAgentDefinition.mockReturnValue({ modelProviderId: 'p1' });
     await reloadPlugin('cg');
-    expect(registryFns.stopAgentRuntime).toHaveBeenCalledWith('inst-1', { by: 'system', cause: '插件重载' });
+    expect(registryFns.stopAgentRuntime).toHaveBeenCalledWith(
+      { kind: 'member', instanceId: 'inst-1' },
+      { by: 'system', cause: '插件重载' },
+    );
     expect(registryFns.startAgentRuntime).toHaveBeenCalledTimes(1);
   });
 

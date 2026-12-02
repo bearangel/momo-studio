@@ -24,7 +24,8 @@ import { Dialog } from '../ui/Dialog';
 import { EmojiPicker } from '../ui/EmojiPicker';
 import { Input } from '../ui/Input';
 import { cn } from '../../lib/cn';
-import type { Team, WorkspaceAgentMember } from '../../ipc/types';
+import { TeamCapabilityPicker } from './TeamCapabilityPicker';
+import type { Team, TeamCapabilities, WorkspaceAgentMember } from '../../ipc/types';
 
 interface Props {
   /** 编辑模式传入现有团队；缺省 = 创建模式 */
@@ -39,6 +40,7 @@ export function TeamDialog({ onCreated,  editing, onClose }: Props) {
   const {
     members, definitions, loadMembers, loadDefinitions,
     createTeam, renameTeam, setLeader, addTeamMember, removeTeamMember,
+    listTeamCapabilities,
   } = useAgentStore();
 
   const [name, setName] = useState(editing?.name ?? '');
@@ -49,6 +51,9 @@ export function TeamDialog({ onCreated,  editing, onClose }: Props) {
   const [leaderId, setLeaderId] = useState(editing?.leaderInstanceId ?? '');
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  // 团队附加能力清单（2026-12-01 团队作用域设计 §8）：编辑模式专属本地 state，
+  // 打开弹窗与每次 onChanged 时经 listTeamCapabilities 读回（能力写穿，不走「保存」）
+  const [capabilities, setCapabilities] = useState<TeamCapabilities>({ skills: [], mcps: [] });
 
   useEffect(() => {
     if (workspace) {
@@ -56,6 +61,32 @@ export function TeamDialog({ onCreated,  editing, onClose }: Props) {
       void loadDefinitions();
     }
   }, [workspace, loadMembers, loadDefinitions]);
+
+  // 编辑模式：打开弹窗读回团队附加能力清单；读失败按空清单（picker 内另有行内错误面）
+  useEffect(() => {
+    if (!editing) return;
+    let cancelled = false;
+    listTeamCapabilities(editing.id)
+      .then((caps) => {
+        if (!cancelled) setCapabilities(caps);
+      })
+      .catch(() => {
+        if (!cancelled) setCapabilities({ skills: [], mcps: [] });
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [editing, listTeamCapabilities]);
+
+  /** picker 写穿后的重读回调：清单回到本地 state（勾选态回落真实值） */
+  const reloadCapabilities = async (): Promise<void> => {
+    if (!editing) return;
+    try {
+      setCapabilities(await listTeamCapabilities(editing.id));
+    } catch {
+      // 重读失败保持现状（写失败时 store 已落真实值，下次交互再试）
+    }
+  };
 
   // v2.2：agentName 由后端 JOIN definitions 产出（members 数据面），不依赖 defMap
   const memberLabel = (m: WorkspaceAgentMember): string => m.agentName;
@@ -234,6 +265,17 @@ export function TeamDialog({ onCreated,  editing, onClose }: Props) {
             );
           })}
         </fieldset>
+
+        {/* 团队附加能力（2026-12-01 团队作用域设计 §8）：编辑模式内嵌写穿选择器
+            （勾选即生效，不走「保存」）；创建模式团队还没有 id，提示创建后再配置 */}
+        {editing ? (
+          <fieldset className="flex min-w-0 flex-col gap-1.5 border-t border-subtle pt-3">
+            <legend className="text-sm text-secondary">附加能力（仅本团队的会话生效）</legend>
+            <TeamCapabilityPicker teamId={editing.id} value={capabilities} onChanged={reloadCapabilities} />
+          </fieldset>
+        ) : (
+          <div className="text-xs text-tertiary">附加能力（技能 / MCP）在团队创建后编辑时配置。</div>
+        )}
 
         {error && <div className="text-status-error text-sm">{error}</div>}
         <div className="flex gap-2 justify-end mt-2">

@@ -1,0 +1,107 @@
+// electron/src/main/agent/team-capabilities.ts
+//
+// 团队附加能力服务（2026-12-01 团队作用域设计 §6.1）。
+//
+// 团队挂的技能 / MCP 存 team_capabilities（迁移 094）。这张表只解决「团队有什么」；
+// 「什么时候生效」由运行时作用域决定（runtime-scope.ts）：能力只在从该团队建立的
+// 会话里进入 AGENT_CONFIG。
+//
+// 校验口径：写入前必须能在本机解析到该能力——技能要已安装（zip-uploader 物化目录）、
+// MCP 要已注册（mcp_definitions）。与 resource-ops 的 createSkill / createMcp 前置
+// 校验同源，避免团队里挂上永远解析不到的死引用。
+//
+// 依赖方向：本模块不 import runtime-registry / team.ts 的服务面（防成环与职责混淆）；
+// 「能力变更后让活作用域换芯」由 IPC 层在写成功后调用 runtime 侧登记。
+import { getDb } from '../storage/db';
+import { logger } from '../logger';
+import { listInstalled } from '../skill/zip-uploader';
+import { listRegistered } from '../mcp/host-manager';
+
+/** 团队能力类型（本期只有技能与 MCP；表上有 CHECK 兜底） */
+export type TeamCapabilityType = 'skill' | 'mcp';
+
+/** 某团队的能力清单（按类型分桶；无能力时返回空数组而非 null） */
+export interface TeamCapabilities {
+  skills: string[];
+  mcps: string[];
+}
+
+interface CapabilityRow {
+  capability_type: string;
+  capability_ref: string;
+}
+
+/** 团队是否存在（与本文件同层的最小校验，避免为了一个 EXISTS 反向依赖 team.ts 的导出面） */
+function teamExists(teamId: string): boolean {
+  return (
+    getDb().prepare('SELECT 1 FROM teams WHERE id = ?').get(teamId) !== undefined
+  );
+}
+
+/** 读取某团队的附加能力（技能按 slug、MCP 按注册名，均升序稳定） */
+export function listTeamCapabilities(teamId: string): TeamCapabilities {
+  const rows = getDb()
+    .prepare(
+      `SELECT capability_type, capability_ref FROM team_capabilities
+       WHERE team_id = ? ORDER BY capability_type ASC, capability_ref ASC`,
+    )
+    .all(teamId) as CapabilityRow[];
+  const result: TeamCapabilities = { skills: [], mcps: [] };
+  for (const row of rows) {
+    if (row.capability_type === 'skill') result.skills.push(row.capability_ref);
+    else if (row.capability_type === 'mcp') result.mcps.push(row.capability_ref);
+  }
+  return result;
+}
+
+/** 团队能力落库的合法性校验：ref 必须在本机可解析（技能已安装 / MCP 已注册） */
+function assertCapabilityResolvable(type: TeamCapabilityType, ref: string): void {
+  const trimmed = ref.trim();
+  if (!trimmed) throw new Error(type === 'skill' ? '技能名不能为空' : 'MCP 名不能为空');
+  if (type === 'skill') {
+    const installed = listInstalled().some((s) => s.slug === trimmed);
+    if (!installed) {
+      throw new Error(`技能未安装: ${trimmed}（请先在资源库安装该技能）`);
+    }
+    return;
+  }
+  const registered = listRegistered().some((m) => m.name === trimmed);
+  if (!registered) {
+    throw new Error(`MCP 未注册: ${trimmed}（请先在资源库注册该 MCP）`);
+  }
+}
+
+/**
+ * 给团队加一条能力。重复添加幂等（PK 冲突静默跳过）。
+ * 校验顺序：团队存在 → ref 可解析 → 插行。
+ */
+export function addTeamCapability(
+  teamId: string,
+  type: TeamCapabilityType,
+  ref: string,
+): void {
+  if (!teamExists(teamId)) throw new Error(`团队不存在: ${teamId}`);
+  const trimmed = ref.trim();
+  assertCapabilityResolvable(type, trimmed);
+  getDb()
+    .prepare(
+      `INSERT OR IGNORE INTO team_capabilities (team_id, capability_type, capability_ref, added_at)
+       VALUES (?, ?, ?, ?)`,
+    )
+    .run(teamId, type, trimmed, Date.now());
+  logger.info('团队能力已添加', { teamId, type, ref: trimmed });
+}
+
+/** 移除团队的一条能力。团队 / 能力不存在时幂等 no-op（对齐 removeTeamMember 先例）。 */
+export function removeTeamCapability(
+  teamId: string,
+  type: TeamCapabilityType,
+  ref: string,
+): void {
+  getDb()
+    .prepare(
+      'DELETE FROM team_capabilities WHERE team_id = ? AND capability_type = ? AND capability_ref = ?',
+    )
+    .run(teamId, type, ref.trim());
+  logger.info('团队能力已移除', { teamId, type, ref: ref.trim() });
+}

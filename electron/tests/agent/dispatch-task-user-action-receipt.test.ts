@@ -397,7 +397,7 @@ describe('任务级取消/暂停回执（task-level user-action receipts）', ()
     );
 
     // 先停止 agent（W4 语义：链 done + 「用户已主动停止」回执落行；任务行转 paused）
-    await stopAgentRuntime('inst-sub', { by: 'user', cause: '用户停止' });
+    await stopAgentRuntime({ kind: 'member', instanceId: 'inst-sub' }, { by: 'user', cause: '用户停止' });
     // 后取消任务（paused→cancelled 合法转换；链已终态 → settle 幂等 no-op）
     await cancelTask('T-tuc-3');
     await new Promise((r) => setTimeout(r, 20));

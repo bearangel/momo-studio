@@ -26,6 +26,11 @@ export interface SessionRow {
   groupId: string | null;
   /** 会话类型（spec §3.1）；NULL=泛化创建路径（图标按 kind 判定） */
   sessionType: 'quick' | 'collab' | null;
+  /**
+   * 团队归属（2026-12-01 团队作用域设计 §6.2）：NULL = 基础作用域。
+   * 从团队建的协作会话 / 团队任务执行会话写入；团队解散时 FK SET NULL 回落基础作用域。
+   */
+  teamId: string | null;
 }
 
 export interface SessionSettings {
@@ -38,6 +43,7 @@ type SqlRow = {
   id: string; workspace_id: string; title: string; title_auto: number; kind: string;
   settings_json: string | null; created_at: number; updated_at: number; last_message_at: number | null;
   pinned_at: number | null; group_id: string | null; session_type: string | null;
+  team_id: string | null;
 };
 
 function rowToCamel(r: SqlRow): SessionRow {
@@ -48,6 +54,7 @@ function rowToCamel(r: SqlRow): SessionRow {
     createdAt: r.created_at, updatedAt: r.updated_at, lastMessageAt: r.last_message_at,
     pinnedAt: r.pinned_at, groupId: r.group_id,
     sessionType: r.session_type === 'quick' || r.session_type === 'collab' ? r.session_type : null,
+    teamId: r.team_id ?? null,
   };
 }
 
@@ -61,15 +68,17 @@ export function insertSession(input: {
   kind?: SessionRow['kind'];
   titleAuto?: boolean;
   sessionType?: 'quick' | 'collab';
+  /** 团队归属（2026-12-01 团队作用域设计）：缺省 NULL = 基础作用域 */
+  teamId?: string | null;
 }): SessionRow {
   const db = getDb();
   const id = randomUUID();
   const now = Date.now();
   db.prepare(
-    `INSERT INTO sessions (id, workspace_id, title, title_auto, kind, settings_json, created_at, updated_at, session_type)
-     VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+    `INSERT INTO sessions (id, workspace_id, title, title_auto, kind, settings_json, created_at, updated_at, session_type, team_id)
+     VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?)`,
   ).run(id, input.workspaceId, input.title, input.titleAuto ? 1 : 0, input.kind ?? 'chat', now, now,
-        input.sessionType ?? null);
+        input.sessionType ?? null, input.teamId ?? null);
   emitPluginEvent('sessionStarted', { id, workspaceId: input.workspaceId, title: input.title });
   return getSession(id)!;
 }

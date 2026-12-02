@@ -14,23 +14,52 @@ import { Button } from '../ui/Button';
 import { EmptyState } from '../ui/EmptyState';
 import { cn } from '../../lib/cn';
 import { TeamDialog } from './TeamDialog';
-import type { Team, WorkspaceAgentMember } from '../../ipc/types';
+import type { Team, TeamCapabilities, WorkspaceAgentMember } from '../../ipc/types';
 
 export function TeamsPanel() {
   const workspace = useWorkspaceStore((s) => s.getActive());
-  const { teams, loadTeams, deleteTeam } = useAgentStore();
+  const { teams, loadTeams, deleteTeam, listTeamCapabilities } = useAgentStore();
   const [createOpen, setCreateOpen] = useState(false);
   const [editingTeam, setEditingTeam] = useState<Team | null>(null);
+  // 团队附加能力徽标（2026-12-01 团队作用域设计 §8）：按团队读回清单，
+  // 失败按空处理（徽标是辅助信息，不弹错）
+  const [caps, setCaps] = useState<Record<string, TeamCapabilities>>({});
 
   useEffect(() => {
     if (workspace) void loadTeams(workspace.id);
   }, [workspace, loadTeams]);
 
+  // 挂载与 teams 变化时逐队读回能力清单（写入 caps 表；teams 刷新后重读）
+  useEffect(() => {
+    let cancelled = false;
+    for (const team of teams) {
+      void listTeamCapabilities(team.id)
+        .then((c) => {
+          if (!cancelled) setCaps((cur) => ({ ...cur, [team.id]: c }));
+        })
+        .catch(() => {
+          // 读失败按无能力处理（不渲染徽标行）
+        });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [teams, listTeamCapabilities]);
+
   // v2.2：agentName 由后端 JOIN definitions 产出（loadMembersByTeam 数据面），不依赖 defMap
   const memberLabel = (member: WorkspaceAgentMember): string => member.agentName;
 
   const handleDelete = async (team: Team): Promise<void> => {
-    if (!confirm(`确定删除团队「${team.name}」？已建会话不受影响。`)) return;
+    // 解散后果如实呈现（评审 I-4，2026-12-01 设计 §6.3）：从该团队建立的会话
+    // 失去团队附加能力（sessions.team_id 置 NULL、回落基础作用域）；该队作用域
+    // 的运行时被停 → 进行中的回合被中止，名下任务转 paused（可恢复）
+    if (
+      !confirm(
+        `确定删除团队「${team.name}」？从该团队建立的会话将失去团队附加能力，进行中的回合会被中止（任务转为暂停，可恢复）。`,
+      )
+    ) {
+      return;
+    }
     await deleteTeam(team.id);
   };
 
@@ -49,56 +78,67 @@ export function TeamsPanel() {
       </div>
 
       <div className="flex-1 overflow-auto p-4 space-y-3">
-        {teams.map((team) => (
-          <div
-            key={team.id}
-            className="rounded-lg border border-subtle bg-surface-1 p-3"
-            data-team-id={team.id}
-          >
-            <div className="flex items-center gap-2">
-              <span className="text-lg">{team.iconEmoji}</span>
-              <span className="font-medium truncate">{team.name}</span>
-              <div className="ml-auto flex gap-1">
-                <button
-                  type="button"
-                  onClick={() => setEditingTeam(team)}
-                  className="text-xs text-secondary hover:text-primary"
-                >
-                  编辑
-                </button>
-                <button
-                  type="button"
-                  onClick={() => void handleDelete(team)}
-                  className="text-xs text-secondary hover:text-status-error"
-                >
-                  删除
-                </button>
+        {teams.map((team) => {
+          // 能力摘要行（§8）：两类都为 0 不渲染；任一类为 0 省略那一段
+          const teamCaps = caps[team.id];
+          const capParts: string[] = [];
+          if (teamCaps && teamCaps.skills.length > 0) capParts.push(`+${teamCaps.skills.length} 技能`);
+          if (teamCaps && teamCaps.mcps.length > 0) capParts.push(`+${teamCaps.mcps.length} MCP`);
+          return (
+            <div
+              key={team.id}
+              className="rounded-lg border border-subtle bg-surface-1 p-3"
+              data-team-id={team.id}
+            >
+              <div className="flex items-center gap-2">
+                <span className="text-lg">{team.iconEmoji}</span>
+                <span className="font-medium truncate">{team.name}</span>
+                <div className="ml-auto flex gap-1">
+                  <button
+                    type="button"
+                    onClick={() => setEditingTeam(team)}
+                    className="text-xs text-secondary hover:text-primary"
+                  >
+                    编辑
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDelete(team)}
+                    className="text-xs text-secondary hover:text-status-error"
+                  >
+                    删除
+                  </button>
+                </div>
               </div>
-            </div>
-            <div className="flex flex-wrap gap-1.5 mt-2">
-              {team.members.map((m) => (
-                <span
-                  key={m.instanceId}
-                  title={m.instanceId === team.leaderInstanceId ? '团队 leader' : undefined}
-                  className={cn(
-                    'inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded border',
-                    m.instanceId === team.leaderInstanceId
-                      ? 'border-accent-500/40 bg-surface-active text-accent-600 dark:text-accent-300'
-                      : 'border-subtle bg-surface-2 text-secondary',
-                  )}
-                >
-                  {m.instanceId === team.leaderInstanceId && (
-                    <Crown size={11} strokeWidth={1.75} aria-hidden className="text-accent-500" />
-                  )}
-                  {memberLabel(m)}
-                </span>
-              ))}
-              {team.members.length === 0 && (
-                <span className="text-xs text-disabled">（无成员）</span>
+              <div className="flex flex-wrap gap-1.5 mt-2">
+                {team.members.map((m) => (
+                  <span
+                    key={m.instanceId}
+                    title={m.instanceId === team.leaderInstanceId ? '团队 leader' : undefined}
+                    className={cn(
+                      'inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded border',
+                      m.instanceId === team.leaderInstanceId
+                        ? 'border-accent-500/40 bg-surface-active text-accent-600 dark:text-accent-300'
+                        : 'border-subtle bg-surface-2 text-secondary',
+                    )}
+                  >
+                    {m.instanceId === team.leaderInstanceId && (
+                      <Crown size={11} strokeWidth={1.75} aria-hidden className="text-accent-500" />
+                    )}
+                    {memberLabel(m)}
+                  </span>
+                ))}
+                {team.members.length === 0 && (
+                  <span className="text-xs text-disabled">（无成员）</span>
+                )}
+              </div>
+              {/* 能力摘要（成员行下方）：「+N 技能 · +M MCP」，辅助信息 */}
+              {capParts.length > 0 && (
+                <div className="mt-2 text-xs text-tertiary">{capParts.join(' · ')}</div>
               )}
             </div>
-          </div>
-        ))}
+          );
+        })}
 
         {teams.length === 0 && (
           <EmptyState

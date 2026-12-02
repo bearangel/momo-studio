@@ -46,12 +46,23 @@ import {
   deleteTeam,
   listTeams,
 } from './team';
+import {
+  addTeamCapability,
+  listTeamCapabilities,
+  removeTeamCapability,
+  type TeamCapabilityType,
+} from './team-capabilities';
 import { getWorkspace } from '../workspace/crud';
 import { getGlobalSettings } from '../settings/crud';
 import { getProvider } from './provider-crud';
 import { deleteSecret } from '../storage/keychain';
 import { isAgentRunning } from './runtime-status';
-import { startAgentRuntime, stopAgentRuntime } from './runtime-registry';
+import {
+  startAgentRuntime,
+  stopAgentRuntime,
+  liveScopesOfTeam,
+  requestRespawnForTeamScopes,
+} from './runtime-registry';
 import { buildSpawnOpts, resolveApiKey } from './spawn-helpers';
 import { getBuiltinSuggestionsMap } from './builtin';
 import { enablePresetWithJoin, type EnablePresetWithJoinInput } from './preset';
@@ -86,8 +97,8 @@ export async function removeAgentMember(instanceId: string): Promise<RemoveMembe
   if (!result.ok) {
     return result;
   }
-  // 用户动作：成员移除（AL-R21 触发源）
-  await stopAgentRuntime(instanceId, { by: 'user', cause: '成员移除' });
+  // 用户动作：成员移除（AL-R21 触发源）——成员级停止（全部作用域）
+  await stopAgentRuntime({ kind: 'member', instanceId }, { by: 'user', cause: '成员移除' });
   await deleteSecret(`agent.${instanceId}.api_key_override`).catch(() => {});
   logger.info('Agent 成员已移除', { instanceId });
   return result;
@@ -314,8 +325,8 @@ export function registerAgentHandlers(): void {
   });
 
   ipcMain.handle('agent:stop', async (_evt, instanceId: string) => {
-    // 用户动作：停止按钮（AL-R21 触发源）
-    await stopAgentRuntime(instanceId, { by: 'user', cause: '用户停止' });
+    // 用户动作：停止按钮（AL-R21 触发源）——成员级停止（全部作用域）
+    await stopAgentRuntime({ kind: 'member', instanceId }, { by: 'user', cause: '用户停止' });
     return { ok: true };
   });
 
@@ -458,7 +469,39 @@ export function registerAgentHandlers(): void {
   );
 
   ipcMain.handle('team:delete', async (_evt, teamId: string) => {
+    // 团队解散（2026-12-01 设计 §6.3 / D3）：先停该队全部活作用域（逐个隔离——
+    // 单个停止失败只 warn 继续删行，解散不该被一个进程卡住；FK 会把
+    // sessions.team_id 置 NULL、team_capabilities 级联清空），再删团队行。
+    // 系统动作：团队解散（AL-R21 触发源；作用域级停止不动成员在线态）
+    for (const scope of liveScopesOfTeam(teamId)) {
+      try {
+        await stopAgentRuntime({ kind: 'scope', scope }, { by: 'system', cause: '团队解散' });
+      } catch (err) {
+        logger.warn('团队解散停止作用域失败（继续删行）', {
+          teamId,
+          instanceId: scope.instanceId,
+          scopeTeamId: scope.teamId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     deleteTeam(teamId);
+    // 停-删窗口清扫（评审 I-4 / M-1，至多两轮：前置停止一轮 + 本清扫一轮）：
+    // 停循环与删行之间可能有 pull-up 竞态懒拉起的新作用域，删行后再扫一遍收尾；
+    // 删行后 FK 已把 sessions.team_id 置 NULL，新的拉起只会落基础作用域——
+    // 团队键不会再增长，一轮清扫即收敛
+    for (const scope of liveScopesOfTeam(teamId)) {
+      try {
+        await stopAgentRuntime({ kind: 'scope', scope }, { by: 'system', cause: '团队解散' });
+      } catch (err) {
+        logger.warn('团队解散清扫残余作用域失败（忽略）', {
+          teamId,
+          instanceId: scope.instanceId,
+          scopeTeamId: scope.teamId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    }
     return { ok: true } as const;
   });
 
@@ -479,6 +522,48 @@ export function registerAgentHandlers(): void {
     removeTeamMember(teamId, instanceId);
     return { ok: true } as const;
   });
+
+  // ─── 团队附加能力（2026-12-01 团队作用域设计 §8）─────────────────────────
+  // DB 写入 + 生效两步（评审 I-3 调整）：写成功即返回 { ok: true }，换芯经
+  // requestRespawnForTeamScopes 在后台进行（IPC 不阻塞在真实重启上——空闲作用域
+  // 立即换芯、回合在跑的登记等它自己的归零边沿；尚未建立的作用域首次 spawn 自然
+  // 读到新能力，不处理）。换芯失败只 warn 留痕（能力已写入；下次派发自然拉起新
+  // 配置兜底），不回滚、不让 IPC 报错。
+
+  ipcMain.handle('team:listCapabilities', async (_evt, teamId: string) => {
+    return listTeamCapabilities(teamId);
+  });
+
+  ipcMain.handle(
+    'team:addCapability',
+    async (_evt, teamId: string, type: TeamCapabilityType, ref: string) => {
+      addTeamCapability(teamId, type, ref);
+      // 写成功才换芯（校验抛错零副作用、零登记）；换芯后台进行不阻塞 IPC
+      //（评审 I-3 + 台账 T8-(b)：真实重启可能秒级，IPC 卡住会让 UI 假死）
+      void requestRespawnForTeamScopes(teamId).catch((err) =>
+        logger.warn('团队能力变更后的换芯失败（能力已写入）', {
+          teamId,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+      return { ok: true } as const;
+    },
+  );
+
+  ipcMain.handle(
+    'team:removeCapability',
+    async (_evt, teamId: string, type: TeamCapabilityType, ref: string) => {
+      removeTeamCapability(teamId, type, ref);
+      // 同 addCapability：换芯后台进行（生效与失效同通道），失败只 warn 留痕
+      void requestRespawnForTeamScopes(teamId).catch((err) =>
+        logger.warn('团队能力变更后的换芯失败（能力已写入）', {
+          teamId,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+      return { ok: true } as const;
+    },
+  );
 
   logger.info('Agent/Team IPC handlers 已注册');
 }

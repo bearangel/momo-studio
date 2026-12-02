@@ -265,7 +265,7 @@ describe('stopAgentRuntime 用户停止 → pauseForTask（§6.6 暂停不停 ru
     startRun(t.id, { trigger: 'initial', executionSessionId: sessionId });
 
     const { stopAgentRuntime } = await import('../../src/main/agent/runtime-registry');
-    await stopAgentRuntime('inst-sub', { by: 'user', cause: '用户停止' });
+    await stopAgentRuntime({ kind: 'member', instanceId: 'inst-sub' }, { by: 'user', cause: '用户停止' });
 
     expect(getTask(t.id)!.status).toBe('paused');
     expect(getActiveRun(t.id)!.status, 'pauseForTask 只落任务态，run 由中止链另行收尾').toBe('running');

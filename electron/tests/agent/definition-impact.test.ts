@@ -246,10 +246,13 @@ describe('deleteDefinition / disablePreset — 事务化级联', () => {
       seedMember('inst-1', 'ws-a', 'def-x');
 
       await deleteDefinition('def-x');
-      expect(vi.mocked(stopAgentRuntime)).toHaveBeenCalledWith('inst-1', {
-        by: 'user',
-        cause: '定义删除',
-      });
+      expect(vi.mocked(stopAgentRuntime)).toHaveBeenCalledWith(
+        { kind: 'member', instanceId: 'inst-1' },
+        {
+          by: 'user',
+          cause: '定义删除',
+        },
+      );
     } finally {
       vi.mocked(isAgentRunning).mockReturnValue(false);
     }

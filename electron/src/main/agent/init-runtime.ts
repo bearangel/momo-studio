@@ -11,6 +11,7 @@
 //   agent 创建 WarmPool + AgentRunner → 预热 → 经 router-bootstrap 统一入口
 //   ensureRouterService 启动 RouterService。
 //   last_running=0：跳过（用户主动下线意图，不自动恢复）。
+//   团队作用域不预热——首次有消息 / 任务时由 RouterService 懒拉起（设计 §4.4 / U4）。
 //
 // 启动 RouterService 由 router-bootstrap 内部完成（setRouterService 调用同步发生）；
 // 本函数返回 void，调用方无需拿到 RouterService 实例。

@@ -214,7 +214,7 @@ describe('routeUserChat visionHint 构造（多模态团队路由）', () => {
     expect(resolveVisionCapabilityMock).not.toHaveBeenCalled();
   });
 
-  it('会话不存在（含 DB 查询空结果）→ 降级不附 hint，不阻塞派发', async () => {
+  it('会话不存在 → 作用域解析不出，派发放弃（T6 团队作用域：不静默回落基础作用域）', async () => {
     const runner = mkRunner();
     const svc = new RouterService({ runners: new Map([['inst-pm', runner as never]]) } as never);
     await svc.routeUserChat({
@@ -223,8 +223,11 @@ describe('routeUserChat visionHint 构造（多模态团队路由）', () => {
       body: '看图',
       context: ctxWithImage,
     });
-    expect(runner.executeTask).toHaveBeenCalledTimes(1);
-    const task = runner.executeTask.mock.calls[0]![0];
-    expect(task.visionHint).toBeUndefined();
+    // 2026-12-01 团队作用域设计 §4.2：runner 查找先按会话解析作用域——会话不存在
+    // 时 runnerFor 返回 undefined + warn，不静默回落基础作用域，派发就此放弃。
+    // 原断言「降级不附 hint、不阻塞派发」随作用域解析前移失效：会话不在场时
+    // 不再走到 visionHint 构造（expander 的 null-workspace 降级本身保留在代码里，
+    // 由本文件其余用例的真实会话矩阵覆盖门控）
+    expect(runner.executeTask).not.toHaveBeenCalled();
   });
 });

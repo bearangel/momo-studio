@@ -116,7 +116,10 @@ describe('plugin:setEnabled 即时生效（spec §7）', () => {
     const h = ipcHandlers.get('plugin:setEnabled')!;
     await h({}, 'cg', 'ws1', false);
     await new Promise((r) => setTimeout(r, 20)); // rebuild fire-and-forget：flush 微任务
-    expect(registryFns.stopAgentRuntime).toHaveBeenCalledWith('inst1', { by: 'system', cause: '插件重载' });
+    expect(registryFns.stopAgentRuntime).toHaveBeenCalledWith(
+      { kind: 'member', instanceId: 'inst1' },
+      { by: 'system', cause: '插件重载' },
+    );
     expect(registryFns.startAgentRuntime).toHaveBeenCalledTimes(1);
     expect(hostFns.invalidateMcpByName).toHaveBeenCalledWith('cgx');
   });

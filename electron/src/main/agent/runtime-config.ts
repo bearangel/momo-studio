@@ -93,6 +93,8 @@ export interface AgentRuntimeOpts {
    * 已随 v25 接待路由切会话 leader 而退役。
    */
   isLeader?: boolean;
+  /** 运行时作用域的团队归属（2026-12-01 团队作用域设计）；undefined / null = 基础作用域 */
+  teamId?: string | null;
   /** dev 模式标志（由 spawn 侧根据 !app.isPackaged 自动注入） */
   devMode?: boolean;
   // === v1.4 嵌套流式 ===

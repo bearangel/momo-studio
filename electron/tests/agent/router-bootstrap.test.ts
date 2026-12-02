@@ -163,4 +163,31 @@ describe('router-bootstrap (Task 1)', () => {
     // 收尾解绑（模块级 handler 跨用例共享——与 dispatch-cancelled-receipt 同纪律）
     destroyRouterService();
   });
+
+  it('D9：生产停止钩子把作用域过滤参数（teamFilter）三参透传给 settleChainsOnAgentStop', async () => {
+    // 作用域级停止（2026-12-01 团队作用域设计 §4.5 / D9；T7 评审 Important 4）：
+    // bootstrap 绑定的 lambda 必须把第三参 teamFilter 原样带到
+    // settleChainsOnAgentStop——漏传即作用域级停止退化成全量止损（别作用域的
+    // 在途链被误落定），全部下游用例仍绿，只有本条能抓住这一跳
+    const runners = new Map<string, AgentRunner>();
+    await ensureRouterService(runners);
+
+    notifyAgentStopped('inst-sub', { by: 'system', cause: '团队解散' }, 'team-1');
+
+    expect(fakeRouterInstances).toHaveLength(1);
+    expect(fakeRouterInstances[0]!.settleChainsOnAgentStop).toHaveBeenCalledWith(
+      'inst-sub',
+      { by: 'system', cause: '团队解散' },
+      'team-1',
+    );
+    // null（基础作用域）同样透传
+    notifyAgentStopped('inst-sub', { by: 'system', cause: '团队解散' }, null);
+    expect(fakeRouterInstances[0]!.settleChainsOnAgentStop).toHaveBeenLastCalledWith(
+      'inst-sub',
+      { by: 'system', cause: '团队解散' },
+      null,
+    );
+
+    destroyRouterService();
+  });
 });

@@ -44,8 +44,15 @@ export interface AgentMemberInfo {
 }
 
 export interface DispatcherOpts {
-  /** instanceId → runner */
+  /** instanceId → runner（2.1 恢复接线时的旧形态保留——见 runnerFor 注释） */
   runners: Map<string, AgentRunner>;
+  /**
+   * runner 单点解析器（评审 I-1 同款注入缝）：按实例 id 取 runner 的注入式入口。
+   * 本模块当前生产未接线（2.1 预留）；恢复接线时必须注入 runnerFor——task-driven
+   * 注册表的键是 runtimeKey(scope)（挂团作用域 = `inst@teamId`），裸 Map 键查找
+   * 对团队作用域永远落空。未注入时回退 runners 裸键查找（既有直测不破）。
+   */
+  runnerFor?: (instanceId: string) => AgentRunner | undefined;
   /** providerId → token bucket */
   buckets: Map<string, ProviderTokenBucket>;
   /** 查询某 agent 实例的并发配置（含 modelProviderId 用于查 bucket） */
@@ -70,7 +77,11 @@ export class TaskDispatcher {
    * @returns true = 成功启动一个 task；false = 未启动（并发满 / 限流 / 无可 pickup 任务）
    */
   async tryPickup(assigneeAssignmentId: string): Promise<boolean> {
-    const runner = this.opts.runners.get(assigneeAssignmentId);
+    // runner 解析（评审 I-1）：注入 runnerFor 优先（作用域键单点解析）；
+    // 未注入保留旧裸键查找——本模块生产未接线，仅 tests/task/dispatcher 直测
+    const resolveRunner = (id: string): AgentRunner | undefined =>
+      this.opts.runnerFor ? this.opts.runnerFor(id) : this.opts.runners.get(id);
+    const runner = resolveRunner(assigneeAssignmentId);
     if (!runner) return false;
 
     const member = this.opts.getAgentMember(assigneeAssignmentId);
