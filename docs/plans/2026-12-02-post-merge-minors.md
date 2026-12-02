@@ -70,6 +70,8 @@
 **Files:** Modify `router-service.ts`（`settleChainsOnAgentStop` 每条链单次 `dispatchRegistry.get`）、`start-chain.ts` + 新叶子 `member-runtime-opts.ts`（`buildMemberRuntimeOpts` 迁出；若依赖方向无法保持再报）、`agent-runner.ts` + `runtime-registry.ts`（`AgentRunner` 增 `teamId`，`hasWaitingDispatchWork` 按作用域过滤）、`renderer/src/stores/agent.store.test.ts`（+ 三个 action 直测）、`tests/agent/team-capability-reconfigure.test.ts`（同键用例零等待写法）
 
 - [ ] 三处一行/小改；`hasWaitingDispatchWork`：任务侧重「任务执行会话的团队归属 = 本作用域」，周期侧同样；**不改变**「无作用域信息时的保守常驻」语义（缺 teamId 的旧构造按全量）。
+- [ ] T1 评审遗留（并入本任务）：`warm-pool.ts` 覆盖归还销毁路径补一行 `logger.info`（含 agentId / pid）；`warm-pool-borrow.test.ts` 补一条「同一 runtime、`borrowCount === 1` 的归还 → 入表 + 武装、不销毁」用例（显式锁 `existing.runtime !== runtime` 身份判定）；把四轮时序拆成两个 `it`（覆盖归还契约 / 借者进程不被误杀），让变异证据能直接落到危害断言。
+- [ ] T2 评审遗留（并入本任务）：`tests/agent/ipc-stop-start.test.ts` 的 `reconfigureRunningInstancesByDefinition` 替身对齐新形状 `{ attempted: [], failedScopes: [] }`；`updateProfile` 批量失败 notice 补一例；fire-and-forget 汇总 warn 的 `failedScopeCount` 补断言；两条聚合用例注明依赖顺序。
 - [ ] 测试：作用域化常驻判定（团队会话有等待链 → 基础作用域不收为常驻）；store 三个 action 转发与错误上抛；同键用例去掉 1.5s 探测（用测试缝或同步断言）。
 - [ ] 全量 0 failed。
 
