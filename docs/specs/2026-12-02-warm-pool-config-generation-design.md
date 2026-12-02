@@ -36,9 +36,9 @@ export class WarmPool {
 
 规则（每条都有用例锁）：
 1. **代际在 spawn 开始时捕获**（`const gen = this.generation` 放在 `await this.spawn()` 之前）：换配置时已在途的预热子进程，即便晚于代际自增才孵出来，也标为旧代际。
-2. **`acquire` 只发当前代际**：预热条目是旧代际 → 销毁并跳过；常驻条目是旧代际且**未被借出** → 销毁并跳过；常驻条目是旧代际但**正在被某个回合使用**（`inUse`）→ 跳过、不销毁（它跑完归还时再销毁）；都没有 → 现孵（新代际，冷启动由这一回合承担）。
+2. **`acquire` 只发当前代际**：预热条目是旧代际 → 销毁并跳过；常驻条目是旧代际且**未被借出** → 销毁并跳过；常驻条目是旧代际但**借用计数 > 0**（有回合正在用）→ 跳过、不销毁（最后一个借者归还时再按代际销毁）；都没有 → 现孵（新代际，冷启动由这一回合承担）。
 3. **`releaseResident` 旧代际 → 直接销毁**（不放回常驻表）；新代际照旧。
-4. **借出标记**（设计者裁定 D5）：常驻条目加 `inUse`，`acquire` 借出时置真、`releaseResident` / `release` / `evict` 清除。既有「借出后条目仍在表里」的锁不动——`reconfigure` 据此跳过在跑回合正在用的常驻条目，不杀它。
+4. **借出标记**（设计者裁定 D5，实施期修订 D16 改为借用计数）：常驻条目记 `borrowCount`，`acquire` 借出 +1、`releaseResident` 对当前常驻条目 −1，`release` / `evict` / 空闲回调整条删除；计数 > 0 时不重武装、不杀。既有「借出后条目仍在表里」的锁不动——`reconfigure` 据此跳过在跑回合正在用的常驻条目，不杀它。
 5. **`reconfigure()`**：**同步**部分先做 `generation += 1`（之后任何 `acquire` 都不会再拿到旧代际）；再异步：若有在途的 `warm()` 先等它结束 → 清掉全部旧代际且未被借出的预热条目与常驻条目（kill；在跑回合借走的子进程不动）→ **返回**；补预热 `warm()` 在后台进行（设计者裁定 D7：调用方拿到「代际已换」即可，不为预热等握手；下一个回合若撞上空池就现孵）。幂等：连续两次 `reconfigure` 只是代际再 +1。
 6. **`destroyAll()` 是终态**（设计者裁定 D6）：置 `disposed`；之后任何在途 `warm` / `replenish` / `acquire` 晚到的子进程立即 kill、不入池；`acquire` 对已 dispose 的池抛错（调用方的 ensure 路径会建新池）。今天 `destroyScopeRuntime` / `destroyTaskDrivenRuntime` / 关机路径都是销毁即丢弃，不会复用，语义不变。
 7. `evict` / `release` / 常驻空闲计时器不变。
@@ -101,19 +101,19 @@ export async function reconfigureTeamRuntime(teamId: string): Promise<void>;
 
 | 风险 | 防线 |
 |---|---|
-| 旧代际子进程泄漏（换配置后既不在表里也没被杀） | 在跑回合借走的常驻条目带 `inUse`，归还时 `releaseResident` 按代际销毁；`destroyAll` / `evict` 兜底；用例锁「换配置后旧代际归还必销毁」 |
-| `reconfigure` 误杀在跑回合正在用的常驻条目 | `inUse` 标记 + `acquire` 对「旧代际且在用」只跳过不销毁；用例锁 |
+| 旧代际子进程泄漏（换配置后既不在表里也没被杀） | 在跑回合借走的常驻条目带借用计数，最后一个借者归还时 `releaseResident` 按代际销毁；`destroyAll` / `evict` 兜底；用例锁「换配置后旧代际归还必销毁」 |
+| `reconfigure` 误杀在跑回合正在用的常驻条目 | 借用计数 + `acquire` 对「旧代际且计数 > 0」只跳过不销毁；用例锁 |
 | `reconfigure` 与在途 `warm()` 竞态 → 旧代际条目漏清 | 代际在 spawn 开始时捕获 + `reconfigure` 先等在途 `warm` 再清；用例锁 |
 | 并发停止撞上在途 `reconfigure` / `warm` → 幽灵进程 | `destroyAll()` 终态化（`disposed`），晚到子进程立即 kill；注册表每个 `await` 后复核池仍在册；用例锁 |
-| 停用插件后被旧代际在跑回合复活 MCP | 停用与重载仍走停机（D5）；桥侧拒绝拉起留作后续 |
+| 停用插件后被旧代际在跑回合复活 MCP | 停用与重载仍走停机（D9）；桥侧拒绝拉起留作后续 |
 | 误把真正的停止改成重配置（成员移除 / 删除定义 / 停用插件） | 调用点按 §3.3 规则逐个分类；既有停止用例不动 |
 | 第一个新回合冷启动（Windows 数秒） | 可接受（比等长任务好）；`reconfigure` 返回后后台补预热 |
 
 ## 7. 回归锁
 
 1. `reconfigure` 杀空闲旧代际（预热 + 未借出常驻）、代际同步 +1、后台补新代际。
-2. `acquire` 只发当前代际；旧代际预热条目被销毁而非发出；旧代际且 `inUse` 的常驻条目被跳过而非销毁（新回合现孵新代际）。
-3. `releaseResident` 旧代际 → 销毁；新代际 → 入常驻表并清 `inUse`。
+2. `acquire` 只发当前代际；旧代际预热条目被销毁而非发出；旧代际且借用计数 > 0 的常驻条目被跳过而非销毁（新回合现孵新代际）。
+3. `releaseResident` 旧代际 → 销毁；新代际 → 入常驻表且借用计数为 0。
 4. 在途 `warm()` 晚于代际自增孵出的子进程标为旧代际并被清掉。
 5. `destroyAll` 后在途 `warm` / `replenish` 晚到的子进程被 kill、不入池；`acquire` 对已 dispose 的池抛错。
 6. `reconfigureMemberRuntime` 对基础 + 两个团队作用域各按自己的 `teamId` 重算（团队作用域的 `mcpNames` 含团队能力、基础不含），runner 对象不变。
@@ -139,7 +139,7 @@ export async function reconfigureTeamRuntime(teamId: string): Promise<void>;
 - D2 删除归零边沿换芯的全部机制，不保留开关。
 - D3 重算失败只 warn、旧代际继续服务。
 - D4 `reconfigureScopeRuntime` 的两步顺序：先写新配置、再抬代际（见 §3.2）。
-- D5 常驻条目加 `inUse` 借出标记；`reconfigure` / `acquire` 对「旧代际且在用」只跳过不销毁。
+- D5 常驻条目加借出标记（实施期修订 D16：布尔 `inUse` → 借用计数 `borrowCount`）；`reconfigure` / `acquire` 对「旧代际且有借者」只跳过不销毁。
 - D6 `WarmPool.destroyAll()` 是终态（`disposed`）：晚到子进程立即 kill、不入池。
 - D7 `reconfigure()` 在代际已换、空闲旧代际已清后即返回；补预热在后台。
 - D8 删除「切换默认 agent 时重启运行时」——该标志自 v25 起不进 `AGENT_CONFIG`，重启无效果。
@@ -157,4 +157,4 @@ export async function reconfigureTeamRuntime(teamId: string): Promise<void>;
 - D18 `agent:updateDefinition` 的重配置改为 fire-and-forget（与 `team:addCapability` 同款），返回候选清单；自改工具调用仍 `await`（保证 `'next-turn'` 为真）。
 - D19 重算失败时结果形状如实：`reconfigureScopeRuntime` 返回成败、`reconfigureMemberRuntime` 返回失败的作用域键；`resource-ops` 在失败非空时附 `notice`（D10 允许加字段）——此前 `restarted: true` / `'next-turn'` 在 keytar 失败或 def 无 provider 时会对 agent 说谎。
 - D20 串行链环加结构性防御（`.then(runIt, runIt)`），不再依赖被调方的 catch-all 才不断链。
-- 已知限制（留后续）：`agent:updateDefinition` 只改 name / description / icon 时仍会重配置（未按字段 diff）；`updateSkill` / `updateMcpEntry` / 供应商 key 与 baseUrl 编辑 / `setMemberApiKeyOverride` 仍靠冷启动生效（不在 §3.3 触发源清单）；停用插件的桥侧「禁用插件的 MCP 拒绝拉起」未做（停用仍停机）；`buildMemberRuntimeOpts` 的调用期动态 import 是为稳住测试物化次序的纪律，结构性解法是迁出 `start-chain`。
+- 已知限制（留后续）：**「覆盖归还」不顶掉有借者的条目未实现**（整分支复审记录）：A、B 共借旧代际常驻 R1（计数 2）→ reconfigure 跳过 R1 → C `acquire` 只得冷启动 R2（新代际）→ C 归还 R2 时「覆盖归还」把 R1 条目连计数一起删掉、R2 入表 → A 归还 R1 时已不是当前条目、代际判定重新变成「销毁 R1」→ 杀掉仍在跑的 B。布尔版本同样成立（且更糟），非本设计引入；后续可改为「覆盖归还不顶掉 `borrowCount > 0` 的条目」或按 runtime 身份单独记借用表。其余已知限制：`agent:updateDefinition` 只改 name / description / icon 时仍会重配置（未按字段 diff）；`updateSkill` / `updateMcpEntry` / 供应商 key 与 baseUrl 编辑 / `setMemberApiKeyOverride` 仍靠冷启动生效（不在 §3.3 触发源清单）；停用插件的桥侧「禁用插件的 MCP 拒绝拉起」未做（停用仍停机）；`buildMemberRuntimeOpts` 的调用期动态 import 是为稳住测试物化次序的纪律，结构性解法是迁出 `start-chain`。
