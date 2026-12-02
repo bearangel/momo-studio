@@ -565,6 +565,35 @@ async function callerReconfigureNow(defId: string, ctx: OpContext | undefined): 
   return { effectiveFrom: 'next-turn', failed };
 }
 
+/** 技能 / MCP 更新后的全局池内重配置（触发源补全，2026-12-02 设计附录 A 已知限制
+ *  收口——此前只靠冷启动生效）：写操作已成功返回给调用方，重配置 fire-and-forget
+ *  后台进行——在线成员经 reconfigureAllRunningMembers 池内换芯，尚未建立的
+ *  作用域首次拉起自然读到新配置。失败不回滚、不让 op 报错：逐作用域失败已在
+ *  runtime-registry 留痕，这里补一条失败清单汇总 warn（T2 口径）；意外拒绝走
+ *  catch 兜底 warn。动态 import 打破 runtime-registry → runtime-spawner →
+ *  resource-ops-bridge → 本模块 回环 */
+function reconfigureAfterResourceWrite(
+  subject: '技能更新' | 'MCP 更新',
+  target: { slug?: string; name?: string },
+): void {
+  void import('./runtime-registry')
+    .then(({ reconfigureAllRunningMembers }) => reconfigureAllRunningMembers())
+    .then((failed) => {
+      if (failed.length === 0) return;
+      logger.warn(`${subject}后的重配置部分失败（已写入，下一轮可能仍是旧配置）`, {
+        ...target,
+        failedScopeCount: failed.length,
+        failedScopes: failed.slice(0, 3),
+      });
+    })
+    .catch((err) =>
+      logger.warn(`${subject}后的重配置失败（已写入）`, {
+        ...target,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+}
+
 /** 能力引用校验（单一真相源，F3 前置）：聚合 add/remove 全部非法引用一次抛出
  *  （零写库）。两个消费点共用——桥侧确认门前置（幽灵 ref 直接回错不弹卡，
  *  用户不为注定失败的变更做裁决）与本 op 内部（纵深防御：executor 直调路径
@@ -1009,7 +1038,8 @@ function opCreateSkill(a: Record<string, unknown>): CreateSkillResult {
 
 /** update_skill 返回（agentsUsingIt=引用该 skill 的成员数，任意 workspace；
  *  refCount=references 提供时为其长度、省略时为实际保留的附属文件数；
- *  needsRestart 据 agentsUsingIt 推导） */
+ *  needsRestart=引用该技能的成员数 > 0 时为 true——更新已自动触发在线成员
+ *  池内重配置、下一轮生效，不再需要重启进程（2026-12-02 池内换芯 + 触发源补全）） */
 export interface UpdateSkillResult {
   slug: string;
   name: string;
@@ -1114,6 +1144,8 @@ function opUpdateSkill(a: Record<string, unknown>): UpdateSkillResult {
     }
     const agentsUsingIt = countSkillMembers(slug);
     logger.info('会话内更新 skill（保留附属文件）', { slug, agentsUsingIt });
+    // 写盘成功 → 全部在线成员池内重配置（触发源补全：技能内容下一轮生效）
+    reconfigureAfterResourceWrite('技能更新', { slug });
     return {
       slug, name: def.name, refCount: countAttachmentFiles(dir),
       agentsUsingIt, needsRestart: agentsUsingIt > 0,
@@ -1139,6 +1171,8 @@ function opUpdateSkill(a: Record<string, unknown>): UpdateSkillResult {
 
   const agentsUsingIt = countSkillMembers(slug);
   logger.info('会话内更新 skill', { slug, agentsUsingIt });
+  // 写盘成功 → 全部在线成员池内重配置（触发源补全：技能内容下一轮生效）
+  reconfigureAfterResourceWrite('技能更新', { slug });
   return { slug, name: def.name, refCount: refs.length, agentsUsingIt, needsRestart: agentsUsingIt > 0 };
 }
 
@@ -1328,6 +1362,8 @@ async function opUpdateMcp(a: Record<string, unknown>, deps?: ResourceOpDeps): P
     if (err instanceof McpHttpError && (err.status === 401 || err.status === 403)) {
       await updateMcpEntry(name, input);
       logger.info('会话内更新 MCP（已更新配置但未连接，待 OAuth 授权）', { name });
+      // 已写入（第二个成功出口）→ 全部在线成员池内重配置（触发源补全）
+      reconfigureAfterResourceWrite('MCP 更新', { name });
       return {
         name,
         toolCount: 0,
@@ -1345,6 +1381,8 @@ async function opUpdateMcp(a: Record<string, unknown>, deps?: ResourceOpDeps): P
   }
   await updateMcpEntry(name, input);
   logger.info('会话内更新 MCP', { name, toolCount: toolNames.length });
+  // 写库成功（第一个成功出口）→ 全部在线成员池内重配置（触发源补全）
+  reconfigureAfterResourceWrite('MCP 更新', { name });
   return { name, toolCount: toolNames.length, toolNames: toolNames.slice(0, 20) };
 }
 

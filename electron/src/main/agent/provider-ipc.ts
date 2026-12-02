@@ -87,9 +87,30 @@ export function registerProviderHandlers(): void {
     createProvider(input),
   );
 
-  ipcMain.handle('provider:update', (_e, input: Parameters<typeof updateProvider>[0]) =>
-    updateProvider(input),
-  );
+  ipcMain.handle('provider:update', async (_e, input: Parameters<typeof updateProvider>[0]) => {
+    const updated = await updateProvider(input);
+    // 写成功才重配置（供应商已写入）；全部在线成员池内重配置后台进行，不阻塞 IPC
+    //（触发源补全，2026-12-02 设计附录 A——供应商 key / baseUrl 编辑此前只靠冷启动
+    // 生效）。动态 import：本模块的求值期模块图不牵 agent 运行时全链
+    //（testConnection 单测不 mock electron 也能安全 import 本模块）
+    void import('./runtime-registry')
+      .then(({ reconfigureAllRunningMembers }) => reconfigureAllRunningMembers())
+      .then((failed) => {
+        if (failed.length === 0) return;
+        logger.warn('供应商更新后的重配置部分失败（供应商已写入，下一轮可能仍是旧配置）', {
+          id: input.id,
+          failedScopeCount: failed.length,
+          failedScopes: failed.slice(0, 3),
+        });
+      })
+      .catch((err) =>
+        logger.warn('供应商更新后的重配置失败（供应商已写入）', {
+          id: input.id,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
+    return updated;
+  });
 
   ipcMain.handle('provider:delete', async (_e, id: string) => {
     await deleteProvider(id);

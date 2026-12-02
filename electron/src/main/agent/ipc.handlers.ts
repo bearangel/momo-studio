@@ -63,6 +63,7 @@ import {
   stopAgentRuntime,
   liveScopesOfTeam,
   reconfigureTeamRuntime,
+  reconfigureMemberRuntime,
 } from './runtime-registry';
 import { buildSpawnOpts, resolveApiKey } from './spawn-helpers';
 import { getBuiltinSuggestionsMap } from './builtin';
@@ -369,6 +370,25 @@ export function registerAgentHandlers(): void {
     'agent:setMemberApiKeyOverride',
     async (_evt, instanceId: string, apiKey: string | null) => {
       await crudUpdateAssignmentApiKey(instanceId, apiKey);
+      // 写成功才重配置（key 已落 keychain + DB 标志）；该成员池内重配置后台进行，
+      // 不阻塞 IPC（team:addCapability 同款 fire-and-forget；触发源补全——override
+      // key 此前只靠冷启动生效）。逐作用域失败已在 runtime-registry 留痕，这里补
+      // 一条失败清单汇总 warn（T2 口径），不回滚、不让 IPC 报错、不改返回形状
+      void reconfigureMemberRuntime(instanceId)
+        .then((failed) => {
+          if (failed.length === 0) return;
+          logger.warn('成员 API key 更新后的重配置部分失败（key 已写入，下一轮可能仍是旧配置）', {
+            instanceId,
+            failedScopeCount: failed.length,
+            failedScopes: failed.slice(0, 3),
+          });
+        })
+        .catch((err) =>
+          logger.warn('成员 API key 更新后的重配置失败（key 已写入）', {
+            instanceId,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
       return { ok: true };
     },
   );

@@ -43,6 +43,12 @@ vi.mock('../../src/main/logger', () => ({
 
 vi.mock('../../src/main/agent/provider-crud', () => crudMocks);
 
+// T3 触发源补全：provider:update 写成功后的全局重配置边界替身——不 mock 的话
+// handler 的后台动态 import 会物化真实注册表模块图并在用例外重开 DB
+vi.mock('../../src/main/agent/runtime-registry', () => ({
+  reconfigureAllRunningMembers: vi.fn(async (): Promise<string[]> => []),
+}));
+
 import { registerProviderHandlers, testProviderConnection } from '../../src/main/agent/provider-ipc';
 
 beforeEach(() => {

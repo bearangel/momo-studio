@@ -91,6 +91,9 @@ const {
       liveScopesOfTeam: vi.fn(() => []),
       // 返回形状对齐生产（T2：失败的作用域键清单）
       reconfigureTeamRuntime: vi.fn(async () => [] as string[]),
+      // T3 触发源补全：setMemberApiKeyOverride 写成功后的单成员重配置边界替身
+      //（本文件不测生效面；返回形状对齐生产——失败的作用域键清单）
+      reconfigureMemberRuntime: vi.fn(async () => [] as string[]),
     },
     runtimeStatusMocks: {
       isAgentRunning: vi.fn(() => false),

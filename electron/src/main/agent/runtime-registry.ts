@@ -14,9 +14,9 @@
 //   - createTaskDrivenRuntime(opts)：为单个 assignment 创建 WarmPool + AgentRunner + 注册
 //     （与 ensureTaskDrivenRuntime 共享内层 registerTaskDrivenRuntime——minor-13 收敛）
 //   - reconfigureScopeRuntime / reconfigureMemberRuntime / reconfigureTeamRuntime /
-//     reconfigureWorkspaceRuntime：配置变更入口（2026-12-02 池内换芯设计 §3.2）——
-//     重算 AGENT_CONFIG 喂给池子（scopeConfigs），pool.reconfigure() 池内换芯；
-//     runner / 注册表键不动、零停机
+//     reconfigureWorkspaceRuntime / reconfigureAllRunningMembers：配置变更入口
+//     （2026-12-02 池内换芯设计 §3.2）——重算 AGENT_CONFIG 喂给池子（scopeConfigs），
+//     pool.reconfigure() 池内换芯；runner / 注册表键不动、零停机
 //   - stopAgentRuntime(target, trigger)：统一停止入口（target = {kind:'member'} 成员全停 / {kind:'scope'} 单作用域；
 //     销毁 runner/pool，成员级另写 DB last_running=0；trigger 透传触发源——AL-R21）
 //   - destroyAllTaskDrivenRuntimes()：进程退出时清理（before-quit 调用）
@@ -482,6 +482,30 @@ export async function reconfigureWorkspaceRuntime(workspaceId: string): Promise<
   const failed: string[] = [];
   for (const row of rows) {
     failed.push(...(await reconfigureMemberRuntime(row.instance_id)));
+  }
+  return failed;
+}
+
+/** 全部 workspace 的在线成员逐个池内重配置（资源 / 供应商级变更的生效通道——
+ *  技能 / MCP / 供应商 key 更新触达的成员面不限于单 workspace 单团队，这里
+ *  全量扫一遍。顺序处理，单个作用域失败只 warn、继续其余。
+ *  @returns 失败的作用域键清单（D19/T2 口径：空数组 = 全部成功；调用方据此留痕） */
+export async function reconfigureAllRunningMembers(): Promise<string[]> {
+  // workspace 清单经调用期动态 import：注册表的求值期静态模块图保持与既有完全
+  // 一致（workspace/crud 不在注册表既有静态图上，不新增静态边——理由同下）
+  const { listWorkspaces } = await import('../workspace/crud');
+  const failed: string[] = [];
+  for (const ws of listWorkspaces()) {
+    // 在线成员清单直查 DB（last_running = 1）——沿用 reconfigureWorkspaceRuntime
+    // 的直查口径与注释理由（不经 agent-queries，注册表求值期静态图零新增边）
+    const rows = getDb()
+      .prepare(
+        'SELECT instance_id FROM workspace_agent_members WHERE workspace_id = ? AND last_running = 1',
+      )
+      .all(ws.id) as Array<{ instance_id: string }>;
+    for (const row of rows) {
+      failed.push(...(await reconfigureMemberRuntime(row.instance_id)));
+    }
   }
   return failed;
 }

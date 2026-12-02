@@ -38,6 +38,9 @@ vi.mock('../../src/main/agent/runtime-registry', () => ({
   stopAgentRuntime: vi.fn(),
   // 返回形状对齐生产（D19：失败的作用域键清单，空 = 全部成功）
   reconfigureMemberRuntime: vi.fn(async (): Promise<string[]> => []),
+  // T3 触发源补全：updateSkill / updateMcp 写成功后的全局重配置边界替身
+  //（本文件不测生效面，桩掉即可——写路径照常成功、无后台动态 import）
+  reconfigureAllRunningMembers: vi.fn(async (): Promise<string[]> => []),
   // Task 8 起 resource-ops 引入 resource/mcp-config（updateMcpEntry），其模块图
   // 经 hub-install → delegation-runner 在顶层调用 broadcastWriteGrantDenied——
   // 本文件不测委派，桩掉即可
