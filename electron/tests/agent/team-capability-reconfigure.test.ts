@@ -91,7 +91,8 @@ const { ipcHandlers, mockSend, spawned, spawnEntered, spawnOverrides, makeFakeCh
     makeFakeChild,
     // buildMemberRuntimeOpts 闸门（同键重配置「后发起者赢」用例，评审 Important 1）：
     // gates 队列非空时，每次重算按序消费一个闸门、算完 opts 后挂起不落定——构造
-    // 「R1 读到 O1、R2 读到 O2、谁后落定谁后写 scopeConfigs」的确定性重叠窗口；
+    // 「R1 读到 O1 后挂起不落定、R2 经同键串行排队到 R1 落定之后才重算并读到 O2」
+    // 的确定性重叠窗口（scopeConfigs 写入次序 = 发起次序，后发起者后写）；
     // entered / computed 记录每次重算的进入与快照。缺省（队列空）逐字透传。
     startChainGate: {
       gates: [] as Promise<void>[],
@@ -193,7 +194,6 @@ import {
   agentWarmPools,
 } from '../../src/main/agent/runtime-registry';
 import { baseScope, runtimeKey, type RuntimeScope } from '../../src/main/agent/runtime-scope';
-import { spawnForAgent } from '../../src/main/agent/runtime-spawner';
 import { RouterService, setAgentStopHandler } from '../../src/main/agent/router-service';
 import {
   dispatchRegistry,
@@ -564,12 +564,11 @@ describe('团队能力生效路径（2026-12-02 池内换芯）', () => {
     // R1 悬而未决期间改库 + 并发发起 R2（串行链下 R2 排队，尚未重算）
     addTeamCapability(TEAM_A, 'skill', 'skill-b');
     const r2 = reconfigureTeamRuntime(TEAM_A);
-    // 并发实现（变异）下 R2 不排队、立刻重算并写 scopeConfigs + 补预热——这两步
-    // 在变异世界里先于 R1 的落定完成；串行实现下 R2 排在 R1 之后、两个等待都
-    // 等不到（超时放行，不影响正确性断言，只是本用例多花 ~3s）
-    await vi.waitFor(() => expect(startChainGate.entered.n).toBe(2), { timeout: 1500 }).catch(
-      () => undefined,
-    );
+    // 并发实现（变异）下 R2 不排队、立刻重算并写 scopeConfigs + 补预热——在变异
+    // 世界里这一步先于 R1 的落定完成；串行实现下 R2 排在 R1 之后、下面的探测
+    // 等不到（超时放行，不影响正确性断言，只是本用例多花 ~1.5s）。变异检测只留
+    // spawned 探测：补预热 spawn 完成已蕴含 R2 进入并落定，entered 探测冗余
+    //（T3 测试卫生裁定）
     await vi.waitFor(() => expect(spawned.length).toBe(mark + 1), { timeout: 1500 }).catch(
       () => undefined,
     );
