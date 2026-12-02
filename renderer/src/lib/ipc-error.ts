@@ -9,10 +9,23 @@
 /** 通道名允许字母数字与 : - _ .（惰性匹配，不吞正文） */
 const IPC_WRAPPER_RE = /^Error invoking remote method '[\w:.-]+': (?:Error: )?/;
 
+/**
+ * 自定义错误类的类名前缀（2026-12-02 验收 D1）：主进程抛 `OAuthFailure` 这类
+ * 自定义 Error 子类时，Electron 的包装层只认 `Error:`，文案会残留
+ * `OAuthFailure: <正文>`。这里连同裸 `Error: ` 一并剥掉——只认以 Error /
+ * Failure 结尾的标识符，`Timeout: 5000ms` 这类非类名前缀不剥。
+ */
+const CLASS_PREFIX_RE = /^(?:[A-Za-z_$][\w$]*(?:Error|Failure)|Error): /;
+
+/** 双层剥离：先 IPC 包装，再类名前缀（顺序固定——包装里的类名前缀在剥完包装后露头） */
+function stripErrorPrefixes(raw: string): string {
+  return raw.replace(IPC_WRAPPER_RE, '').replace(CLASS_PREFIX_RE, '');
+}
+
 /** unknown rejection → 干净 message：剥 Electron IPC 包装，非 Error 走 String() */
 export function ipcErrorMessage(e: unknown): string {
   const raw = e instanceof Error ? e.message : String(e);
-  return raw.replace(IPC_WRAPPER_RE, '');
+  return stripErrorPrefixes(raw);
 }
 
 /**
@@ -22,7 +35,7 @@ export function ipcErrorMessage(e: unknown): string {
  */
 export function normalizeIpcError(e: unknown): unknown {
   if (e instanceof Error) {
-    const cleaned = e.message.replace(IPC_WRAPPER_RE, '');
+    const cleaned = stripErrorPrefixes(e.message);
     if (cleaned !== e.message) e.message = cleaned;
   }
   return e;

@@ -16,6 +16,13 @@ describe('McpNeedsAuthNotice — 可选 hint 追加（Task 9）', () => {
     expect(onAuthorize).toHaveBeenCalledTimes(1);
   });
 
+  it('「去授权」按钮不收缩、不折行（长文案挤压时保持单行）', () => {
+    render(<McpNeedsAuthNotice onAuthorize={() => {}} hint="，已为你切到 OAuth" />);
+    const button = screen.getByRole('button', { name: '去授权' });
+    expect(button.className).toContain('shrink-0');
+    expect(button.className).toContain('whitespace-nowrap');
+  });
+
   it('带 hint：文案为基础 + hint 拼接（兜底态提示已切到 OAuth）', () => {
     render(<McpNeedsAuthNotice onAuthorize={() => {}} hint="，已为你切到 OAuth" />);
     expect(screen.getByText('该服务器需要 OAuth 授权，已为你切到 OAuth')).toBeInTheDocument();
