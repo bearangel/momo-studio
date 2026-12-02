@@ -1,0 +1,116 @@
+// renderer/src/components/oauth/McpOAuthFieldSet.test.tsx
+//
+// McpOAuthFieldSet 单测：受控回传 / 回调地址行 / Secret 三态 / 「更多设置」折叠与
+// 错误自动展开 / 字段错误落点。组件不调 IPC——window.api 无需桩；
+// CopyButton 的 clipboard 桩照 ui/CopyButton.test.tsx 的 Object.assign 写法。
+import { describe, it, expect, vi } from 'vitest';
+import { render, screen, fireEvent } from '@testing-library/react';
+import { EMPTY_MCP_OAUTH_DRAFT, type McpOAuthDraft, type McpOAuthDraftErrors } from '../../lib/mcp-oauth-draft';
+import { McpOAuthFieldSet } from './McpOAuthFieldSet';
+
+const writeText = vi.fn().mockResolvedValue(undefined);
+Object.assign(navigator, { clipboard: { writeText } });
+
+const DEFAULT_CB = 'http://127.0.0.1:48484/callback';
+
+function renderSet(overrides?: {
+  draft?: McpOAuthDraft;
+  errors?: McpOAuthDraftErrors;
+  defaultCallbackUri?: string;
+}): { onChange: ReturnType<typeof vi.fn>; view: ReturnType<typeof render> } {
+  const onChange = vi.fn();
+  const view = render(
+    <McpOAuthFieldSet
+      draft={overrides?.draft ?? EMPTY_MCP_OAUTH_DRAFT}
+      onChange={onChange}
+      defaultCallbackUri={overrides?.defaultCallbackUri ?? DEFAULT_CB}
+      errors={overrides?.errors}
+      idPrefix="fs"
+    />,
+  );
+  return { onChange, view };
+}
+
+describe('McpOAuthFieldSet', () => {
+  it('回调地址行：无覆盖显示默认值，有覆盖显示覆盖值；复制按钮的 text 与之一致', () => {
+    const { view } = renderSet();
+    // 无覆盖 → 显示默认地址，复制内容与之一致
+    expect(screen.getByText(DEFAULT_CB)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '复制' }));
+    expect(writeText).toHaveBeenLastCalledWith(DEFAULT_CB);
+    // 一次重渲染：带覆盖（含前后空白与大写主机）→ 显示归一后的覆盖值，复制内容跟随之
+    view.rerender(
+      <McpOAuthFieldSet
+        draft={{ ...EMPTY_MCP_OAUTH_DRAFT, redirectUri: '  http://LOCALHOST:9000/mcp ' }}
+        onChange={vi.fn()}
+        defaultCallbackUri={DEFAULT_CB}
+        idPrefix="fs"
+      />,
+    );
+    expect(screen.getByText('http://localhost:9000/mcp')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '复制' }));
+    expect(writeText).toHaveBeenLastCalledWith('http://localhost:9000/mcp');
+  });
+
+  it('defaultCallbackUri 为空串：显示「读取中…」且不渲染复制按钮', () => {
+    renderSet({ defaultCallbackUri: '' });
+    expect(screen.getByText('读取中…')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '复制' })).not.toBeInTheDocument();
+  });
+
+  it('Client ID 输入经 onChange 回传；Secret：未设置时无按钮，hasClientSecret 时「清除」→ clearSecret=true，再点「撤销清除」→ false；输入框在 clearSecret 时 disabled', () => {
+    const { onChange, view } = renderSet();
+    // ① Client ID 输入回传草稿
+    fireEvent.change(screen.getByLabelText('Client ID'), { target: { value: 'my-client' } });
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ clientId: 'my-client' }));
+    // ② 未设置过 Secret：无「清除」按钮
+    expect(screen.queryByRole('button', { name: '清除' })).not.toBeInTheDocument();
+
+    // ③ hasClientSecret：点「清除」→ clearSecret=true 且本次输入清空
+    onChange.mockClear();
+    view.rerender(
+      <McpOAuthFieldSet
+        draft={{ ...EMPTY_MCP_OAUTH_DRAFT, hasClientSecret: true, secretInput: 's3cret' }}
+        onChange={onChange}
+        defaultCallbackUri={DEFAULT_CB}
+        idPrefix="fs"
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '清除' }));
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ clearSecret: true, secretInput: '' }));
+    // ④⑤ clearSecret 态：输入框 disabled；点「撤销清除」→ clearSecret=false
+    view.rerender(
+      <McpOAuthFieldSet
+        draft={{ ...EMPTY_MCP_OAUTH_DRAFT, hasClientSecret: true, clearSecret: true }}
+        onChange={onChange}
+        defaultCallbackUri={DEFAULT_CB}
+        idPrefix="fs"
+      />,
+    );
+    expect(screen.getByLabelText('Client Secret')).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: '撤销清除' }));
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ clearSecret: false }));
+  });
+
+  it('「更多设置」默认收起；点击标题展开露出 Scope / 回调地址覆盖 / 元数据地址；errors 含这三者之一时自动展开', () => {
+    const { view } = renderSet();
+    // 默认收起：高级字段不在文档
+    expect(screen.queryByLabelText('Scope')).not.toBeInTheDocument();
+    // 点击标题展开：三个字段露出
+    fireEvent.click(screen.getByText('更多设置（Scope / 回调地址覆盖 / 授权服务器元数据地址）'));
+    expect(screen.getByLabelText('Scope')).toBeInTheDocument();
+    expect(screen.getByLabelText('回调地址覆盖')).toBeInTheDocument();
+    expect(screen.getByLabelText('授权服务器元数据地址')).toBeInTheDocument();
+
+    // errors 含高级字段之一：新挂载（收起态初始值）自动展开，无需点击
+    view.unmount();
+    renderSet({ errors: { redirectUri: '回调地址覆盖必须是 http://127.0.0.1:端口/路径 或 http://localhost:端口/路径' } });
+    expect(screen.getByLabelText('回调地址覆盖')).toBeInTheDocument();
+  });
+
+  it('字段错误以 role=alert 落在对应字段下方，输入框带 border-status-error', () => {
+    renderSet({ errors: { clientId: 'Client ID 不能超过 512 个字符' } });
+    expect(screen.getByRole('alert')).toHaveTextContent('Client ID 不能超过 512 个字符');
+    expect(screen.getByLabelText('Client ID')).toHaveClass('border-status-error');
+  });
+});

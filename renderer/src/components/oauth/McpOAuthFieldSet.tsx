@@ -1,0 +1,187 @@
+// renderer/src/components/oauth/McpOAuthFieldSet.tsx
+//
+// MCP OAuth 受控字段组（预览 mcp-oauth-settings.html §1 暗黑「认证方式 = OAuth」的
+// OAuth 组与「更多设置展开」格）：编辑面自保存面板与新建表单共用的同一块字段 UI。
+// 纯受控组件——只经 onChange 回传草稿，没有保存按钮、不调 IPC。
+// Secret 三态照 PluginSettings 的敏感字段模式（configured / willClear / 输入），
+// 「更多设置」受控折叠照 ManualAgentStep 的 <details> 写法（preventDefault + 翻 state）。
+// 标签自绘 13px（Input 的 label prop 是 14px，不用）——生效回调地址显示
+// effectiveCallbackUri 的返回值（覆盖值归一、非法退默认），不自己解析。
+import { useEffect, useState, type ReactNode } from 'react';
+import { ChevronDown, ChevronRight } from 'lucide-react';
+import { effectiveCallbackUri, type McpOAuthDraft, type McpOAuthDraftErrors } from '../../lib/mcp-oauth-draft';
+import { cn } from '../../lib/cn';
+import { Button } from '../ui/Button';
+import { CopyButton } from '../ui/CopyButton';
+import { Input } from '../ui/Input';
+
+export interface McpOAuthFieldSetProps {
+  draft: McpOAuthDraft;
+  onChange: (next: McpOAuthDraft) => void;
+  /** 默认回调地址（oauth:getMcpOAuthDefaults）；空串 = 读取中（显示「读取中…」、不渲染复制按钮） */
+  defaultCallbackUri: string;
+  /** 逐字段错误（Task 1 镜像校验或主进程拆分），落在对应字段下方 */
+  errors?: McpOAuthDraftErrors;
+  /** 字段 id 前缀——编辑面与新建表单同屏时避免 label htmlFor 冲突 */
+  idPrefix: string;
+  disabled?: boolean;
+  /** 底部提示行（新建表单用）；编辑面不传 */
+  footerHint?: ReactNode;
+}
+
+/** 字段外壳：13px 标签 + 控件 + 字段错误行（预览 .field：纵向 gap 4px） */
+function FieldShell({ id, label, error, children }: {
+  id: string;
+  label: string;
+  error?: string;
+  children: ReactNode;
+}): JSX.Element {
+  return (
+    <div className="flex flex-col gap-1">
+      <label htmlFor={id} className="text-[13px] text-secondary">
+        {label}
+      </label>
+      {children}
+      {error && (
+        <p role="alert" className="text-xs text-status-error">
+          {error}
+        </p>
+      )}
+    </div>
+  );
+}
+
+export function McpOAuthFieldSet(props: McpOAuthFieldSetProps): JSX.Element {
+  const { draft, onChange, defaultCallbackUri, errors, idPrefix, disabled = false, footerHint } = props;
+  // 「更多设置」展开态是组件内部 state；errors 命中高级字段时自动展开
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+
+  useEffect(() => {
+    if (
+      errors?.scope !== undefined ||
+      errors?.redirectUri !== undefined ||
+      errors?.authServerMetadataUrl !== undefined
+    ) {
+      setAdvancedOpen(true);
+    }
+  }, [errors]);
+
+  const patch = (part: Partial<McpOAuthDraft>): void => {
+    onChange({ ...draft, ...part });
+  };
+
+  const loading = defaultCallbackUri === '';
+  const callbackUri = effectiveCallbackUri(draft, defaultCallbackUri);
+  const errorInputClass = 'border-status-error';
+  const secretPlaceholder = draft.clearSecret
+    ? '将清除（已设置的值）'
+    : draft.hasClientSecret
+      ? '已设置 · 输入以更换'
+      : '公共客户端留空';
+
+  return (
+    <div className="flex flex-col gap-2 rounded-md border border-subtle bg-surface-1 px-3 py-2">
+      {/* 回调地址行（预览 .cb-row / .cb-line / .code）：显示生效地址，不做输入 */}
+      <div className="flex flex-col gap-1">
+        <div className="text-xs text-tertiary">预注册客户端时，请让管理员登记这个回调地址：</div>
+        <div className="flex items-center gap-1.5">
+          <code className="min-w-0 flex-1 truncate rounded border border-subtle bg-surface-2 px-2 py-1 font-mono text-xs text-secondary">
+            {loading ? '读取中…' : callbackUri}
+          </code>
+          {!loading && <CopyButton text={callbackUri} />}
+        </div>
+      </div>
+
+      <FieldShell id={`${idPrefix}-clientId`} label="Client ID" error={errors?.clientId}>
+        <Input
+          id={`${idPrefix}-clientId`}
+          value={draft.clientId}
+          placeholder="留空 = 自动注册"
+          disabled={disabled}
+          className={errors?.clientId ? errorInputClass : undefined}
+          onChange={(e) => patch({ clientId: e.target.value })}
+        />
+      </FieldShell>
+
+      {/* Client Secret 三态（照 PluginSettings 敏感字段）：未设置 / 已设置（可清除）/ 将清除（输入框锁定） */}
+      <FieldShell id={`${idPrefix}-secret`} label="Client Secret" error={errors?.clientSecret}>
+        <div className="flex items-center gap-1.5">
+          <Input
+            id={`${idPrefix}-secret`}
+            type="password"
+            autoComplete="off"
+            value={draft.clearSecret ? '' : draft.secretInput}
+            disabled={disabled || draft.clearSecret}
+            placeholder={secretPlaceholder}
+            onChange={(e) => patch({ secretInput: e.target.value })}
+            className={cn('min-w-0 flex-1 font-mono', errors?.clientSecret && errorInputClass)}
+          />
+          {draft.hasClientSecret && (
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={disabled}
+              onClick={() => patch(draft.clearSecret ? { clearSecret: false } : { clearSecret: true, secretInput: '' })}
+            >
+              {draft.clearSecret ? '撤销清除' : '清除'}
+            </Button>
+          )}
+        </div>
+      </FieldShell>
+
+      {/* 「更多设置」（预览 .adv：分隔线 + chevron + 12px 小标题；展开体左缩进 22px） */}
+      <details className="mt-1 border-t border-subtle pt-2" open={advancedOpen}>
+        <summary
+          className="flex cursor-default select-none items-center gap-1.5 text-xs text-secondary [&::-webkit-details-marker]:hidden"
+          onClick={(e) => {
+            e.preventDefault();
+            setAdvancedOpen((v) => !v);
+          }}
+        >
+          {advancedOpen ? (
+            <ChevronDown size={14} strokeWidth={1.75} aria-hidden className="shrink-0 text-tertiary" />
+          ) : (
+            <ChevronRight size={14} strokeWidth={1.75} aria-hidden className="shrink-0 text-tertiary" />
+          )}
+          <span>更多设置（Scope / 回调地址覆盖 / 授权服务器元数据地址）</span>
+        </summary>
+        {advancedOpen && (
+          <div className="flex flex-col gap-2 pl-[22px] pt-2">
+            <FieldShell id={`${idPrefix}-scope`} label="Scope" error={errors?.scope}>
+              <Input
+                id={`${idPrefix}-scope`}
+                value={draft.scope}
+                placeholder="留空 = 用服务端声明的范围"
+                disabled={disabled}
+                className={errors?.scope ? errorInputClass : undefined}
+                onChange={(e) => patch({ scope: e.target.value })}
+              />
+            </FieldShell>
+            <FieldShell id={`${idPrefix}-redirectUri`} label="回调地址覆盖" error={errors?.redirectUri}>
+              <Input
+                id={`${idPrefix}-redirectUri`}
+                value={draft.redirectUri}
+                placeholder={`留空 = 用默认地址 ${defaultCallbackUri}`}
+                disabled={disabled}
+                className={errors?.redirectUri ? errorInputClass : undefined}
+                onChange={(e) => patch({ redirectUri: e.target.value })}
+              />
+            </FieldShell>
+            <FieldShell id={`${idPrefix}-metadataUrl`} label="授权服务器元数据地址" error={errors?.authServerMetadataUrl}>
+              <Input
+                id={`${idPrefix}-metadataUrl`}
+                value={draft.authServerMetadataUrl}
+                placeholder="留空 = 自动发现"
+                disabled={disabled}
+                className={errors?.authServerMetadataUrl ? errorInputClass : undefined}
+                onChange={(e) => patch({ authServerMetadataUrl: e.target.value })}
+              />
+            </FieldShell>
+          </div>
+        )}
+      </details>
+
+      {footerHint && <div className="text-xs text-tertiary">{footerHint}</div>}
+    </div>
+  );
+}
