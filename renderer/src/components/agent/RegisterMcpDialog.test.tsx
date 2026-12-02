@@ -928,6 +928,31 @@ describe('RegisterMcpDialog — 401 自动授权与兜底（Task 9）', () => {
     );
   });
 
+  it('本弹窗会话刚注册过的名字免同名预检：兜底改完再点一次即可（不弹确认覆盖）', async () => {
+    // 主进程语义：首次预检 list 还没有它（未注册）→ 注册成功；再点时 list 已含它。
+    // Once 优先——第一次预检返回空、第二次起返回已注册
+    resourceList.mockResolvedValue([{ slug: 'note' }]);
+    resourceList.mockResolvedValueOnce([]);
+    // 常驻 401：再提交启动仍报需要授权 → 走到自动授权
+    mcpStart.mockRejectedValue(new Error('MCP note 需要授权（HTTP 401）'));
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.change(await screen.findByLabelText('名称'), { target: { value: 'note' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.notion.com/mcp' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并启动' }));
+    await screen.findByText(/已为你切到 OAuth/);
+    fireEvent.change(screen.getByLabelText('Client ID'), { target: { value: 'client-9' } });
+    fireEvent.click(screen.getByRole('button', { name: '去授权' }));
+    // 免预检：直接走完整提交，不弹「将覆盖同名服务器」/按钮不变「确认覆盖」
+    expect(await screen.findByText('等待授权')).toBeInTheDocument();
+    expect(screen.queryByText(/将覆盖同名服务器/)).toBeNull();
+    expect(screen.queryByRole('button', { name: '确认覆盖' })).toBeNull();
+    // 对自己刚建的条目做覆盖更新（既有覆盖更新路径 = registerMcp 覆盖语义）→ 存设置 → 发起授权
+    expect(resourceRegisterMcp).toHaveBeenCalledTimes(2);
+    expect(oauthSetMcpClientConfig).toHaveBeenCalledTimes(1);
+    expect(oauthBeginAuthorizationForMcp).toHaveBeenCalledWith('note', null);
+  });
+
   it('等待框 onFailure：错误留在表单的 OAuthErrorBlock', async () => {
     mcpStart.mockRejectedValueOnce(new Error('MCP gh 需要授权（HTTP 401）'));
     render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);

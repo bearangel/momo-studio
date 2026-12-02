@@ -295,6 +295,11 @@ export function RegisterMcpDialog({
     }
   };
 
+  // 本弹窗会话里自己刚注册成功的名字：兜底/授权失败后改完再点「注册并授权」时
+  // 免同名预检——对自己刚建的条目做覆盖更新（registerMcp 覆盖语义），不再要求确认。
+  // ref 随弹窗卸载丢弃；编辑态预检行为不变
+  const registeredInSessionRef = useRef<string | null>(null);
+
   /** 提交全流程（Task 9：兜底横幅「去授权」在 OAuth 态也走这条——先存设置再授权） */
   const submitFlow = async (): Promise<void> => {
     if (!valid) return;
@@ -313,8 +318,10 @@ export function RegisterMcpDialog({
     }
     if (!activeWorkspaceId) { setError({ kind: 'general', message: '未激活的工作空间，无法启动 MCP' }); return; }
     // 一段态先做同名预检（与 JSON 导入流同手法）；list 失败不阻塞（主进程覆盖语义兜底）。
-    // 编辑模式跳过——UPDATE 语义即覆盖自身条目，不存在「覆盖他人」歧义
-    if (!edit && overwriteWarning === null) {
+    // 编辑模式跳过——UPDATE 语义即覆盖自身条目，不存在「覆盖他人」歧义。
+    // 本会话刚注册成功的名字也跳过（兜底/授权失败改完再点一次即可，预览口径）；
+    // 用户改名后重新按「是否有同名」预检
+    if (!edit && overwriteWarning === null && trimmedName !== registeredInSessionRef.current) {
       try {
         const installed = await ipc.resource.list({ type: 'mcp' });
         const names = new Set(installed.map((i) => i.slug));
@@ -345,6 +352,8 @@ export function RegisterMcpDialog({
         await ipc.resource.updateMcpEntry(edit.name, payload);
       } else {
         await ipc.resource.registerMcp({ name: trimmedName, ...payload });
+        // 注册成功即记住：本会话内对该名的再提交免同名预检（见上）
+        registeredInSessionRef.current = trimmedName;
       }
       // Task 8：OAuth 预注册设置随表单一次保存（注册/覆盖成功之后、启动之前）。
       // 传输门是纵深防御：switchTransport 切回本地已复位 OAuth 态，这里再挡一道。
