@@ -30,10 +30,17 @@ function stripErrorPrefixes(raw: string): string {
   return raw.replace(IPC_WRAPPER_RE, '').replace(CLASS_PREFIX_RE, '');
 }
 
+/** 剥完为空时回退原文：只由前缀组成的消息（如 `Error: `）剥净后是空串，
+ *  显示成空白比留着前缀更糟——宁可让用户看到原始形态 */
+function stripOrKeepRaw(raw: string): string {
+  const stripped = stripErrorPrefixes(raw);
+  return stripped === '' ? raw : stripped;
+}
+
 /** unknown rejection → 干净 message：剥 Electron IPC 包装，非 Error 走 String() */
 export function ipcErrorMessage(e: unknown): string {
   const raw = e instanceof Error ? e.message : String(e);
-  return stripErrorPrefixes(raw);
+  return stripOrKeepRaw(raw);
 }
 
 /**
@@ -43,7 +50,7 @@ export function ipcErrorMessage(e: unknown): string {
  */
 export function normalizeIpcError(e: unknown): unknown {
   if (e instanceof Error) {
-    const cleaned = stripErrorPrefixes(e.message);
+    const cleaned = stripOrKeepRaw(e.message);
     if (cleaned !== e.message) e.message = cleaned;
   }
   return e;

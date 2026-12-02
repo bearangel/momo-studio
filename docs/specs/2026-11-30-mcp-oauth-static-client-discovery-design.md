@@ -297,14 +297,14 @@ export interface McpOAuthClientConfigInput extends McpOAuthClientConfig {
 |---|---|---|
 | `McpOAuthFieldSet` | `renderer/src/components/oauth/McpOAuthFieldSet.tsx` | 受控字段组（无保存按钮）：生效回调地址一行 + `CopyButton`；Client ID；Client Secret（三态：未设置 / 已设置·输入以更换 +「清除」/ 将清除 +「撤销清除」——照搬 `PluginConfigSection` 敏感字段）；「更多设置」折叠（Scope / 回调地址覆盖 / 授权服务器元数据地址，含逐字段提示与错误） |
 | `McpOAuthSettings` | `renderer/src/components/oauth/McpOAuthSettings.tsx` | 编辑面的自包含面板：挂载时 `oauth:getMcpClientConfig` 取现值 → `McpOAuthFieldSet` → 「保存设置」调 `oauth:setMcpClientConfig`；成功「已保存」、失败把主进程文案显示在面板内（§17-8：独立保存，不随宿主表单） |
-| `OAuthErrorBlock` | `renderer/src/components/oauth/OAuthErrorBlock.tsx` | 多行错误（候选 B）：首行结论（`role="alert"`、error 边框 + `bg-status-error-tint`、13px、警示图标）+ 轨迹块（`bg-surface-2`、12px 等宽、默认露 4 行 ≈ 84px、超出时「展开全部（N 步）」/「收起」）。`message` 首个换行之前为首行，其余为轨迹；无换行则只有首行 |
+| `OAuthErrorBlock` | `renderer/src/components/oauth/OAuthErrorBlock.tsx` | 多行错误（候选 B）：首行结论（`role="alert"`、error 边框 + `bg-status-error-tint`、13px、警示图标）+ 轨迹块（`bg-surface-2`、12px 等宽、默认露 4 行 ≈ 89px（= 4 × 19.2 + 12）、超出时「展开全部（N 步）」/「收起」）。`message` 首个换行之前为首行，其余为轨迹；无换行则只有首行 |
 | 草稿与校验 | `renderer/src/lib/mcp-oauth-draft.ts` | `McpOAuthDraft` ↔ `McpOAuthClientConfigView` / `McpOAuthClientConfigInput` 转换、§7 规则的渲染端镜像校验（字段级错误落点；主进程仍是权威）、`effectiveCallbackUri`、`splitOAuthMessage` |
 
 #### 8.10.2 新建表单（`RegisterMcpDialog`，`transport === 'http'`）
 
 - URL 下方加「认证方式」`Segmented`：`无`（默认）/ `OAuth`，与「传输方式」同款。**不落库**：编辑态的初值 = 已绑定连接、或设置块任一字段非空 → `OAuth`，否则 `无`。
 - 选 `OAuth` → 出现 OAuth 组（`McpOAuthFieldSet`，外框 `rounded-md border border-subtle bg-surface-1 px-3 py-2`），字段是表单草稿，随表单**一次保存**；底部按钮文案：`OAuth` → 「注册并授权」（已注册过的覆盖更新同文案），否则「注册并启动」。
-- 提交流程：注册 / 覆盖更新 → **认证方式 = OAuth 且草稿非空或 Secret 有变更**时 `oauth:setMcpClientConfig(targetName, draftToInput(draft))` → `ipc.mcp.start` → 报「需要授权」→ **认证方式 = OAuth 时自动** `beginAuthorizationForMcp(targetName, null)`（成功 → 等待框；失败 → 错误留在表单的 `OAuthErrorBlock`、OAuth 组保持展开、可改后再点）。
+- 提交流程：注册 / 覆盖更新 → **认证方式 = OAuth 且草稿非空或 Secret 有变更**时 `oauth:setMcpClientConfig(targetName, draftToInput(draft))` → `ipc.mcp.start` → 报「需要授权」→ **认证方式 = OAuth 时自动** `beginAuthorizationForMcp(targetName, null)`（成功 → 等待框；失败 → 错误留在表单的 `OAuthErrorBlock`、OAuth 组保持展开、可改后再点）。**[修订 2026-12-02 终审修复]** 「草稿非空」门只管**新建态**（选 OAuth 但什么都没填不写库）：**编辑未绑定态一律保存**——清空四项即清空，这是用户「撤销预注册、回到动态注册」的唯一入口（未绑定远程条目只有这个表单能编设置）；**已绑定态跳过保存**——认证方式只读、字段组由认证区块的「高级：OAuth 设置」接管，拿空草稿覆盖会抹掉库里已存的 Client ID。
 - 字段校验：渲染端镜像校验先行（回调地址覆盖必须是回环 http 且带端口、元数据地址须 https 或回环 http、长度上限），错误落在字段下方（`role="alert"`），不发请求；主进程拒绝（`invalid_oauth_config`）时文案显示在表单错误区。
 - **401 兜底**（认证方式 = 无）：横幅「该服务器需要 OAuth 授权，已为你切到 OAuth」+ 认证方式自动切到 `OAuth` + OAuth 组出现（字段空）；**不自动授权**——用户填好设置再点「注册并授权」，或点横幅上的「去授权」走自动注册。
 - 切回 `无`：OAuth 组隐藏，草稿保留在本次弹窗会话内（不落库）。
@@ -327,7 +327,7 @@ export interface McpOAuthClientConfigInput extends McpOAuthClientConfig {
 
 #### 8.10.6 预览定值清单（已获批，落码后逐项核对）
 
-「认证方式」用原子件 `Segmented`（label 14px secondary）；OAuth 组外框 `rounded-md border border-subtle bg-surface-1 px-3 py-2`、内距 8px；回调地址 code 条 12px 等宽 + `CopyButton`（11px）；Client ID / Secret 标签 13px secondary、输入与 `Input` 原子件一致（实际 37.5px；原子件优先，避免与同弹窗其它输入错位）/ 6px 圆角 / `bg-surface-2`；「更多设置」折叠 = 分隔线 + chevron 14px + 12px secondary，展开后内容左缩进 22px；提示行 12px tertiary；底部按钮 OAuth 时「注册并授权」；401 横幅文案追加「，已为你切到 OAuth」；Secret 三态按钮 secondary sm「清除 / 撤销清除」；编辑面保存行 primary「保存设置」+「已保存」12px success；字段级错误 12px error `role="alert"`；`OAuthErrorBlock` 6px 圆角、error 边框 + error-tint 底、首行 13px error、轨迹块 `bg-surface-2` 12px 等宽、默认露 4 行（约 84px）+「展开全部（N 步）」。
+「认证方式」用原子件 `Segmented`（label 14px secondary）；OAuth 组外框 `rounded-md border border-subtle bg-surface-1 px-3 py-2`、内距 8px；回调地址 code 条 12px 等宽 + `CopyButton`（11px）；Client ID / Secret 标签 13px secondary、输入与 `Input` 原子件一致（实际 37.5px；原子件优先，避免与同弹窗其它输入错位）/ 6px 圆角 / `bg-surface-2`；「更多设置」折叠 = 分隔线 + chevron 14px + 12px secondary，展开后内容左缩进 22px；提示行 12px tertiary；底部按钮 OAuth 时「注册并授权」；401 横幅文案追加「，已为你切到 OAuth」；Secret 三态按钮 secondary sm「清除 / 撤销清除」；编辑面保存行 primary「保存设置」+「已保存」12px success；字段级错误 12px error `role="alert"`；`OAuthErrorBlock` 6px 圆角、error 边框 + error-tint 底、首行 13px error、轨迹块 `bg-surface-2` 12px 等宽、默认露 4 行（约 89px，= 4 × 19.2 + 12）+「展开全部（N 步）」。
 
 ### 8.11 整行覆盖与删除路径
 

@@ -82,7 +82,7 @@ it('effectiveCallbackUri：有覆盖用覆盖、否则默认；splitOAuthMessage
 - Test: `renderer/src/components/oauth/OAuthErrorBlock.test.tsx`
 
 **Interfaces:**
-- Produces: `export function OAuthErrorBlock(props: { message: string; className?: string }): JSX.Element`——`role="alert"`；结构照预览候选 B：外框 `flex flex-col gap-1.5 rounded-md border border-status-error bg-status-error-tint px-2.5 py-2`；首行 `flex items-start gap-1.5 text-[13px] text-status-error` + `<AlertTriangle size={14} strokeWidth={1.75} aria-hidden className="mt-0.5 shrink-0" />`；轨迹块 `max-h-[84px] overflow-hidden whitespace-pre-wrap break-all rounded bg-surface-2 px-2 py-1.5 font-mono text-xs text-secondary`，折叠时只渲染前 `TRACE_COLLAPSED_LINES` 行、`max-h-[84px]`，展开时去掉 `max-h`；`trace.length > TRACE_COLLAPSED_LINES` 时渲染按钮「展开全部（N 步）」/「收起」（`self-start text-[11px] text-accent-600 dark:text-accent-300`，`type="button"`）；无轨迹时不渲染轨迹块与按钮。
+- Produces: `export function OAuthErrorBlock(props: { message: string; className?: string }): JSX.Element`——`role="alert"`；结构照预览候选 B：外框 `flex flex-col gap-1.5 rounded-md border border-status-error bg-status-error-tint px-2.5 py-2`；首行 `flex items-start gap-1.5 text-[13px] text-status-error` + `<AlertTriangle size={14} strokeWidth={1.75} aria-hidden className="mt-0.5 shrink-0" />`；轨迹块 `max-h-[89px] overflow-hidden whitespace-pre-wrap break-all rounded bg-surface-2 px-2 py-1.5 font-mono text-xs text-secondary`，折叠时只渲染前 `TRACE_COLLAPSED_LINES` 行、`max-h-[89px]`，展开时去掉 `max-h`；`trace.length > TRACE_COLLAPSED_LINES` 时渲染按钮「展开全部（N 步）」/「收起」（`self-start text-[11px] text-accent-600 dark:text-accent-300`，`type="button"`）；无轨迹时不渲染轨迹块与按钮。
 - Consumes: `splitOAuthMessage`、`TRACE_COLLAPSED_LINES`（Task 1）。
 
 - [ ] **Step 1: 写失败的测试**

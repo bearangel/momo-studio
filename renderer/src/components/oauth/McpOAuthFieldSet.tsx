@@ -18,7 +18,8 @@ import { Input } from '../ui/Input';
 export interface McpOAuthFieldSetProps {
   draft: McpOAuthDraft;
   onChange: (next: McpOAuthDraft) => void;
-  /** 默认回调地址（oauth:getMcpOAuthDefaults）；空串 = 读取中（显示「读取中…」、不渲染复制按钮） */
+  /** 默认回调地址（oauth:getMcpOAuthDefaults）；空串 = 读取中——仅当草稿也没有合法覆盖值时
+   *  回显「读取中…」（生效地址已由覆盖值确定时照常显示并给复制按钮） */
   defaultCallbackUri: string;
   /** 逐字段错误（Task 1 镜像校验或主进程拆分），落在对应字段下方 */
   errors?: McpOAuthDraftErrors;
@@ -73,8 +74,10 @@ export function McpOAuthFieldSet(props: McpOAuthFieldSetProps): JSX.Element {
     onChange({ ...draft, ...part });
   };
 
-  const loading = defaultCallbackUri === '';
+  // 生效回调地址；「读取中」只看生效值是否为空——用户填了合法覆盖值时生效地址完全
+  // 确定（默认值读失败也不影响），此时照常显示并给复制按钮（终审修复 2026-12-02）
   const callbackUri = effectiveCallbackUri(draft, defaultCallbackUri);
+  const loading = callbackUri === '';
   const errorInputClass = 'border-status-error';
   // 回调地址覆盖的「留空 = 用默认地址 …」：读取中（默认值空串）省略后半句——占位与提示行共用同一句
   const redirectUriDefaultHint =

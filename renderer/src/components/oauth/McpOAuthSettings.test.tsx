@@ -98,6 +98,19 @@ describe('McpOAuthSettings（编辑面自保存面板）', () => {
     expect(screen.getByText('Client ID 不能超过 512 个字符')).toBeInTheDocument();
   });
 
+  it('保存期间字段组锁定：请求在途时 Client ID 禁编辑，落定后恢复', async () => {
+    let resolveSave: (v: unknown) => void = () => undefined;
+    setMcpClientConfig.mockImplementationOnce(
+      () => new Promise((resolve) => { resolveSave = resolve; }),
+    );
+    render(<McpOAuthSettings mcpName="gh" />);
+    const clientId = await screen.findByLabelText('Client ID');
+    fireEvent.click(screen.getByRole('button', { name: '保存设置' }));
+    await waitFor(() => expect(clientId).toBeDisabled());
+    await act(async () => { resolveSave(viewOf()); });
+    expect(screen.getByLabelText('Client ID')).toBeEnabled();
+  });
+
   it('主进程拒绝（invalid_oauth_config）：OAuthErrorBlock 显示文案，无「已保存」', async () => {
     getMcpClientConfig.mockResolvedValue(viewOf({ clientId: 'cid-1' }));
     setMcpClientConfig.mockRejectedValue(new Error('invalid_oauth_config: clientId 与登记值不一致'));
@@ -140,6 +153,17 @@ describe('McpOAuthSettings（编辑面自保存面板）', () => {
     expect(await screen.findByTestId('oauth-error-headline')).toBeInTheDocument();
     fireEvent.change(input, { target: { value: 'cid-3' } });
     expect(screen.queryByTestId('oauth-error-headline')).toBeNull();
+  });
+
+  it('成功保存后直接切走（未经过被拒）：无「已保存」、字段为 B 的值', async () => {
+    const { rerender } = render(<McpOAuthSettings mcpName="gh" />);
+    await screen.findByLabelText('Client ID');
+    fireEvent.click(screen.getByRole('button', { name: '保存设置' }));
+    expect(await screen.findByText('已保存')).toBeInTheDocument();
+    getMcpClientConfig.mockResolvedValue(viewOf({ clientId: 'cid-b' }));
+    rerender(<McpOAuthSettings mcpName="gh2" />);
+    expect(await screen.findByLabelText('Client ID')).toHaveValue('cid-b');
+    expect(screen.queryByText('已保存')).toBeNull();
   });
 
   it('原地切换 mcpName：界面状态复位——无「已保存」、无错误块，字段为 B 的值', async () => {

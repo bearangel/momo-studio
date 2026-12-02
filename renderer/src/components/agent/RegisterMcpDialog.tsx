@@ -16,7 +16,8 @@
 // Task 8（MCP OAuth 界面 P3，预览 v2 §1）：远程态 URL 下方加「认证方式」选择器
 // （无/OAuth，Segmented 同款）——选 OAuth 出预注册字段组（McpOAuthFieldSet）、
 // 按钮变「注册并授权」；设置随表单一次提交：镜像校验先行（有错清旧表单级错误、
-// 落字段下方、不发任何请求）→ 注册/覆盖更新 → setMcpClientConfig（草稿全空不保存；
+// 落字段下方、不发任何请求）→ 注册/覆盖更新 → setMcpClientConfig（新建态草稿全空不保存；
+// 编辑未绑定态一律保存——清空即清空，是撤销预注册的唯一入口；已绑定态跳过；
 // 被拒 → OAuthErrorBlock、不启动）→ mcp.start。切换传输复位 OAuth 态（切回本地
 // 清 authMode/草稿/错误，按钮与保存判定再各加一道传输门做纵深防御）。已绑定编辑态
 // 认证方式只读（绑定即 OAuth），字段组由认证区块的「高级：OAuth 设置」接管。
@@ -28,7 +29,9 @@
 // 评审轮 1：提交入口与横幅共用同步防重入守卫（submitting 置位晚于预检 await）；
 // 远程 OAuth 态的错误块排在认证方式行之后（预览顺序）；兜底提示随传输切换复位。
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { X } from 'lucide-react';
 import { ipc } from '../../ipc/client';
+import { ipcErrorMessage } from '../../lib/ipc-error';
 import { isSupportedRemoteUrl } from '../../lib/mcp-json';
 import {
   draftFromView,
@@ -129,15 +132,22 @@ export function RegisterMcpDialog({
   // 默认回调地址（oauth:getMcpOAuthDefaults）；空串 = 读取中（字段组回调行显示「读取中…」）
   const [oauthDefaults, setOauthDefaults] = useState('');
   const [oauthErrors, setOauthErrors] = useState<McpOAuthDraftErrors>({});
+  // 读取预注册设置失败（非「未注册」原因，如密钥环不可用）的可关闭黄色提示：
+  // 认证方式仍保持「无」（读不到 ≠ 用户没配过），但不该静默吞掉这个原因
+  const [oauthConfigWarning, setOauthConfigWarning] = useState<string | null>(null);
   // Task 9：401 兜底自动切到 OAuth 的提示态——横幅追加「，已为你切到 OAuth」；
   // 用户随后手动切认证方式即复位（横幅回基础文案）
   const [authSwitched, setAuthSwitched] = useState(false);
+  // 编辑对象的引用键（name 是 agent 引用键，编辑期不变）。effect 依赖收窄到它：
+  // 父层内联 `{}` 每次渲染都是新对象，依赖整个 edit 会在父层每次重渲染时重跑预填、
+  // 冲掉用户刚填的 OAuth 草稿（评审 2026-12-02）
+  const editName = edit?.name;
   // edit 模式 mount 预填：getMcpEditView 全字段回显（cancelled 防卸载后 setState）
   useEffect(() => {
-    if (!edit) return;
+    if (editName === undefined) return;
     let cancelled = false;
     ipc.resource
-      .getMcpEditView(edit.name)
+      .getMcpEditView(editName)
       .then((view) => {
         if (cancelled) return;
         setTransport(view.transport === 'streamable_http' ? 'http' : 'stdio');
@@ -167,7 +177,7 @@ export function RegisterMcpDialog({
           return;
         }
         return ipc.oauth
-          .getMcpClientConfig(edit.name)
+          .getMcpClientConfig(editName)
           .then((config) => {
             if (cancelled) return;
             setOauthDraft(draftFromView(config));
@@ -179,8 +189,13 @@ export function RegisterMcpDialog({
               config.hasClientSecret;
             if (configured) setAuthMode('oauth');
           })
-          .catch(() => {
-            // 未注册：认证方式保持「无」（吞掉使外层 promise 走 resolve，不触发读取失败红字）
+          .catch((err: unknown) => {
+            if (cancelled) return;
+            // 「未注册」是正常空态：认证方式保持「无」（吞掉使外层 promise 走 resolve）。
+            // 其它原因（密钥环不可用等）不能当成「没有设置」静默——认证方式仍保持「无」，
+            // 但落一条可关闭的黄色提示（不是 general 红字：表单其余字段照常可编辑提交）
+            const message = ipcErrorMessage(err);
+            if (!message.includes('未注册')) setOauthConfigWarning(message);
           })
       })
       .catch((err) => {
@@ -192,7 +207,7 @@ export function RegisterMcpDialog({
     return () => {
       cancelled = true;
     };
-  }, [edit]);
+  }, [editName]);
 
   // Task 8：远程态挂载读取界面默认值（默认回调地址——字段组展示「登记时回调地址」用）。
   // 失败保留现值：拿到过正确地址就不被后一次失败覆写成永久「读取中…」；
@@ -384,8 +399,18 @@ export function RegisterMcpDialog({
         }
         // Task 8：OAuth 预注册设置随表单一次保存（注册/覆盖成功之后、启动之前）。
         // 传输门是纵深防御：switchTransport 切回本地已复位 OAuth 态，这里再挡一道。
-        // 草稿全空（选了 OAuth 但什么都没填）不保存；保存被拒 → OAuth 错误块、不启动
-        if (transport === 'http' && authMode === 'oauth' && !draftIsBlank(oauthDraft)) {
+        // 保存判定（终审修复 2026-12-02）：
+        //   - 已绑定编辑态跳过——认证方式只读、字段组由认证区块的「高级：OAuth 设置」接管，
+        //     这里的空草稿不是「用户清空」，落库会抹掉已存 Client ID；
+        //   - 编辑未绑定态**一律保存**——清空四项即清空（用户「撤销预注册、回到动态注册」
+        //     的唯一入口；本表单是该条目编辑设置的全部界面）；
+        //   - 新建态沿用「草稿全空不保存」（选了 OAuth 但什么都没填不写库）
+        const shouldSaveOauth =
+          transport === 'http' &&
+          authMode === 'oauth' &&
+          !(edit && oauthConnectionId) &&
+          (edit !== undefined || !draftIsBlank(oauthDraft));
+        if (shouldSaveOauth) {
           try {
             await ipc.oauth.setMcpClientConfig(targetName, draftToInput(oauthDraft));
           } catch (err) {
@@ -563,6 +588,23 @@ export function RegisterMcpDialog({
                     aria-label="认证方式"
                   />
                 </div>
+                {/* 预注册设置读取失败（非「未注册」原因，如密钥环不可用）：认证方式仍按
+                    「无」处理，但把原因留在表单里——黄色小字 + 可关闭，不占红字位 */}
+                {oauthConfigWarning !== null && (
+                  <div className="flex items-start gap-1.5 text-xs text-status-warning">
+                    <span className="min-w-0 flex-1">
+                      读取 OAuth 预注册设置失败：{oauthConfigWarning}（暂按「无」处理，可照常注册）
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="关闭提示"
+                      className="shrink-0 leading-none text-tertiary hover:text-primary"
+                      onClick={() => setOauthConfigWarning(null)}
+                    >
+                      <X size={12} strokeWidth={1.75} aria-hidden />
+                    </button>
+                  </div>
+                )}
                 {/* 裁定 R22：错误块紧跟认证方式行、在字段组之前（预览 v2 §2） */}
                 {inlineOAuthError && error?.kind === 'oauth' && <OAuthErrorBlock message={error.message} />}
                 {authMode === 'oauth' && (

@@ -133,6 +133,8 @@ export function McpOAuthSettings({ mcpName, onSaved }: McpOAuthSettingsProps): J
         defaultCallbackUri={defaultCallbackUri}
         errors={fieldErrors}
         idPrefix={idPrefix}
+        // 保存期间锁字段（请求在途，改动既不参与本次入参也会在回填时被冲掉）
+        disabled={saving}
       />
       {saveError !== null && <OAuthErrorBlock message={saveError} />}
       <div className="flex items-center gap-3">

@@ -58,6 +58,17 @@ describe('McpOAuthFieldSet', () => {
     expect(screen.queryByRole('button', { name: '复制' })).not.toBeInTheDocument();
   });
 
+  it('defaultCallbackUri 为空串但有合法覆盖值：显示覆盖值并给复制按钮（生效地址已知，不算读取中）', () => {
+    renderSet({
+      defaultCallbackUri: '',
+      draft: { ...EMPTY_MCP_OAUTH_DRAFT, redirectUri: 'http://127.0.0.1:9000/mcp' },
+    });
+    expect(screen.queryByText('读取中…')).not.toBeInTheDocument();
+    expect(screen.getByText('http://127.0.0.1:9000/mcp')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '复制' }));
+    expect(writeText).toHaveBeenLastCalledWith('http://127.0.0.1:9000/mcp');
+  });
+
   it('Client ID 输入经 onChange 回传；Secret：未设置时无按钮，hasClientSecret 时「清除」→ clearSecret=true，再点「撤销清除」→ false；输入框在 clearSecret 时 disabled', () => {
     const { onChange, view } = renderSet();
     // ① Client ID 输入回传草稿

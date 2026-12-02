@@ -576,7 +576,8 @@ describe('RegisterMcpDialog — 编辑模式（P2.5 Task 3）', () => {
 // ── Task 8：认证方式选择器 + OAuth 预注册设置随表单一次保存（预览 v2 §1）──
 // 远程态：URL 下方「认证方式」（无/OAuth，Segmented 同款）；选 OAuth 出字段组、
 // 按钮变「注册并授权」。提交顺序：镜像校验（有错不发任何请求）→ 注册/覆盖更新 →
-// setMcpClientConfig（草稿非空才保存；被拒 → OAuthErrorBlock、不启动）→ mcp.start。
+// setMcpClientConfig（新建态草稿全空不保存；编辑未绑定态一律保存、清空即清空；
+// 已绑定态跳过；被拒 → OAuthErrorBlock、不启动）→ mcp.start。
 describe('RegisterMcpDialog — 认证方式与 OAuth 设置（Task 8）', () => {
   it('远程新建：认证方式默认「无」，无 Client ID 字段，按钮「注册并启动」；切到 OAuth 出现字段组，按钮变「注册并授权」', async () => {
     render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
@@ -750,7 +751,7 @@ describe('RegisterMcpDialog — 认证方式与 OAuth 设置（Task 8）', () =>
     render(<RegisterMcpDialog edit={{ name: 'context7' }} onClose={() => {}} onSuccess={() => {}} />);
     expect(await screen.findByLabelText('Client ID')).toHaveValue('momo-studio');
     expect(screen.getByRole('radio', { name: 'OAuth' })).toBeChecked();
-    // 只清除 Secret 再保存：清除必须穿过弹窗的 draftIsBlank 门，落 clientSecret: null
+    // 只清除 Secret 再保存：编辑未绑定态一律保存（不受草稿全空门限制），落 clientSecret: null
     fireEvent.click(screen.getByRole('button', { name: '清除' }));
     fireEvent.click(screen.getByRole('button', { name: '保存' }));
     await waitFor(() => expect(oauthSetMcpClientConfig).toHaveBeenCalledTimes(1));
@@ -810,7 +811,7 @@ describe('RegisterMcpDialog — 认证方式与 OAuth 设置（Task 8）', () =>
     expect(screen.queryByLabelText('Client ID')).toBeNull();
   });
 
-  it('仅存 Secret 的条目：只清除再保存仍落 clientSecret: null（draftIsBlank 门不被全空四项吞掉清除）', async () => {
+  it('仅存 Secret 的条目：只清除再保存仍落 clientSecret: null（编辑未绑定态一律保存）', async () => {
     resourceGetMcpEditView.mockResolvedValue({
       name: 'secretly',
       transport: 'streamable_http',
@@ -843,6 +844,122 @@ describe('RegisterMcpDialog — 认证方式与 OAuth 设置（Task 8）', () =>
       authServerMetadataUrl: '',
       clientSecret: null,
     });
+  });
+
+  it('编辑态未绑定：四项全清后保存仍调 setMcpClientConfig（撤销预注册、回到动态注册的入口）', async () => {
+    resourceGetMcpEditView.mockResolvedValue({
+      name: 'context7',
+      transport: 'streamable_http',
+      version: '1.0.0',
+      command: '',
+      args: [],
+      env: {},
+      url: 'https://mcp.context7.com/mcp',
+      headers: {},
+      enabled: true,
+    });
+    oauthGetMcpClientConfig.mockResolvedValue({
+      clientId: 'momo-studio',
+      scope: '',
+      redirectUri: '',
+      authServerMetadataUrl: '',
+      hasClientSecret: false,
+    });
+    render(<RegisterMcpDialog edit={{ name: 'context7' }} onClose={() => {}} onSuccess={() => {}} />);
+    const clientId = await screen.findByLabelText('Client ID');
+    expect(screen.getByRole('radio', { name: 'OAuth' })).toBeChecked();
+    // 用户清空唯一填过的 Client ID：草稿全空，但编辑态必须落库（否则库里旧值仍在、无入口撤销）
+    fireEvent.change(clientId, { target: { value: '' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(oauthSetMcpClientConfig).toHaveBeenCalledTimes(1));
+    expect(oauthSetMcpClientConfig).toHaveBeenCalledWith('context7', {
+      clientId: '',
+      scope: '',
+      redirectUri: '',
+      authServerMetadataUrl: '',
+      clientSecret: undefined,
+    });
+  });
+
+  it('编辑态已绑定：提交不调 setMcpClientConfig（空草稿不得覆盖库里已存设置）', async () => {
+    const onClose = vi.fn();
+    resourceGetMcpEditView.mockResolvedValue({
+      name: 'notion',
+      transport: 'streamable_http',
+      version: '1.0.0',
+      command: '',
+      args: [],
+      env: {},
+      url: 'https://mcp.notion.com/mcp',
+      headers: {},
+      enabled: true,
+      oauthConnectionId: 'conn-1',
+    });
+    render(<RegisterMcpDialog edit={{ name: 'notion' }} onClose={onClose} onSuccess={() => {}} />);
+    await screen.findByLabelText('URL');
+    // 已绑定 = 认证方式只读、字段组由认证区块接管；弹窗表单里的空草稿不是用户清空
+    expect(screen.queryByRole('radio', { name: 'OAuth' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(oauthSetMcpClientConfig).not.toHaveBeenCalled();
+  });
+
+  it('编辑态未绑定：getMcpClientConfig 因「密钥环不可用」被拒 → 认证方式「无」+ 可关闭的黄字提示', async () => {
+    resourceGetMcpEditView.mockResolvedValue({
+      name: 'keyless',
+      transport: 'streamable_http',
+      version: '1.0.0',
+      command: '',
+      args: [],
+      env: {},
+      url: 'https://mcp.example.com/mcp',
+      headers: {},
+      enabled: true,
+    });
+    oauthGetMcpClientConfig.mockRejectedValueOnce(new Error('密钥环不可用'));
+    render(<RegisterMcpDialog edit={{ name: 'keyless' }} onClose={() => {}} onSuccess={() => {}} />);
+    await screen.findByLabelText('URL');
+    // 非「未注册」原因不再静默：认证方式仍按「无」，但把原因留成黄字（不是 general 红字）
+    expect(screen.getByRole('radio', { name: '无' })).toBeChecked();
+    const warning = screen.getByText(/密钥环不可用/);
+    expect(warning).toBeInTheDocument();
+    expect(screen.queryByText(/读取 MCP 配置失败/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '关闭提示' }));
+    expect(screen.queryByText(/密钥环不可用/)).toBeNull();
+  });
+
+  it('父层重渲染（内联 edit 对象换新身份）不重跑预填：用户刚填的 OAuth 草稿不被冲掉', async () => {
+    resourceGetMcpEditView.mockResolvedValue({
+      name: 'context7',
+      transport: 'streamable_http',
+      version: '1.0.0',
+      command: '',
+      args: [],
+      env: {},
+      url: 'https://mcp.context7.com/mcp',
+      headers: {},
+      enabled: true,
+    });
+    oauthGetMcpClientConfig.mockResolvedValue({
+      clientId: 'momo-studio',
+      scope: '',
+      redirectUri: '',
+      authServerMetadataUrl: '',
+      hasClientSecret: false,
+    });
+    const { rerender } = render(
+      <RegisterMcpDialog edit={{ name: 'context7' }} onClose={() => {}} onSuccess={() => {}} />,
+    );
+    const clientId = await screen.findByLabelText('Client ID');
+    expect(clientId).toHaveValue('momo-studio');
+    fireEvent.change(clientId, { target: { value: 'typed-by-user' } });
+    // 父层每次渲染都传内联字面量：依赖整个 edit 会让 effect 重跑、重读视图把草稿冲回去
+    rerender(<RegisterMcpDialog edit={{ name: 'context7' }} onClose={() => {}} onSuccess={() => {}} />);
+    // 收紧微任务队列（若 effect 重跑，其读取链会在此期间落定并覆写）
+    await act(async () => {
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    });
+    expect(screen.getByLabelText('Client ID')).toHaveValue('typed-by-user');
   });
 });
 

@@ -63,6 +63,18 @@ describe('类名前缀归一（2026-12-02 验收 D1：OAuthFailure）', () => {
     expect(ipcErrorMessage(new Error('回调失败: timeout'))).toBe('回调失败: timeout');
   });
 
+  it('剥完为空时回退原文（只由前缀组成的消息不被显示成空白）', () => {
+    // 理论窗口：消息就是前缀本身，剥净后成空串——显示成空白比留前缀更糟
+    expect(ipcErrorMessage(new Error('Error: '))).toBe('Error: ');
+    expect(ipcErrorMessage(new Error("Error invoking remote method 'mcp:start': Error: "))).toBe(
+      "Error invoking remote method 'mcp:start': Error: ",
+    );
+    // normalizeIpcError 同口径：剥空不改 message（保留原样）
+    const e = new Error('Error: ');
+    expect(normalizeIpcError(e)).toBe(e);
+    expect(e.message).toBe('Error: ');
+  });
+
   it('normalizeIpcError 同样剥自定义错误类前缀，且返回同一实例', () => {
     const e = new Error("Error invoking remote method 'mcp:authorize': OAuthFailure: 元数据发现失败");
     expect(normalizeIpcError(e)).toBe(e);
