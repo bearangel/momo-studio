@@ -61,7 +61,7 @@ vi.mock('../../src/main/agent/crud', async (importOriginal) => {
     deleteDefinition: vi.fn(),
     updateAgentDefinition: vi.fn(),
     createCustomDef: vi.fn(),
-    stopRunningInstancesByDefinition: vi.fn(() => []),
+    reconfigureRunningInstancesByDefinition: vi.fn(() => []),
   };
 });
 vi.mock('../../src/main/workspace/crud', async (importOriginal) => {

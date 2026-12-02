@@ -11,7 +11,7 @@ import { getDb } from '../storage/db';
 import { setSecret, deleteSecret } from '../storage/keychain';
 import { logger } from '../logger';
 import { isAgentRunning } from './runtime-status';
-import { stopAgentRuntime } from './runtime-registry';
+import { reconfigureMemberRuntime, stopAgentRuntime } from './runtime-registry';
 import { SAFE_MINIMUM_TOOLS } from './tools/catalog';
 import { getGlobalSettings } from '../settings/crud';
 import { getProvider } from './provider-crud';
@@ -605,26 +605,25 @@ export async function updateAgentApiKey(instanceId: string, newKey: string): Pro
   await setSecret(llmApiKeyRef(instanceId), newKey);
 }
 
-/** 停止某定义的全部运行中实例（编辑 def 后调用，让用户手动重启应用新配置）。
- *  opts.excludeInstanceId：豁免该实例不停——会话内自改场景发起者正等 op 回包，
- *  mid-call 杀自己会让工具调用永无回包（spec §8 不变量；由调用方登记
- *  respawn-on-idle 在回合结束后换芯）。
- *  N3 注记：本路径 stop-only——只停不启，新配置在下次派发自然拉起。被停实例
- *  在途链的止损回执沿 AL-R21 统一正文写「已被系统重启（配置变更）」，对本案
- *  （没有重启动作）略有失真；标题「已被系统中止」足以澄清，正文不改（逐字
- *  断言保持，清单 Task 13 N3 只记注释）。 */
-export async function stopRunningInstancesByDefinition(
+/** 配置变更某定义后，重配置该定义的全部运行中实例（2026-12-02 池内换芯设计
+ *  §3.3——定义编辑后的停机语义已退役，改为池内重配置）：
+ *  对每个 isAgentRunning 的实例执行 reconfigureMemberRuntime（池内换芯——在跑
+ *  回合不受影响、下一轮生效；不再停机、last_running 不动），返回处理过的实例 id。
+ *  opts.excludeInstanceId：豁免该实例——会话内自改场景发起者正等 op 回包，
+ *  由调用方的 callerReconfigureNow 即时重配置并发 'next-turn'。 */
+export async function reconfigureRunningInstancesByDefinition(
   definitionId: string,
   opts?: { excludeInstanceId?: string },
 ): Promise<string[]> {
-  const stopped: string[] = [];
+  const reconfigured: string[] = [];
   for (const instanceId of listRunningInstanceIdsByDefinition(definitionId)) {
     if (opts?.excludeInstanceId !== undefined && instanceId === opts.excludeInstanceId) continue;
     if (isAgentRunning(instanceId)) {
-      // 系统动作：定义编辑后的配置更新停止（AL-R21 触发源——非用户点击停止）；成员级全停（D12）
-      await stopAgentRuntime({ kind: 'member', instanceId }, { by: 'system', cause: '配置变更' });
-      stopped.push(instanceId);
+      // 配置变更只进 AGENT_CONFIG——池内重配置（2026-12-02 设计 §3.3），
+      // 真正的停止只留给成员移除 / 定义删除（cascadeRemoveDefinition）等路径
+      await reconfigureMemberRuntime(instanceId);
+      reconfigured.push(instanceId);
     }
   }
-  return stopped;
+  return reconfigured;
 }

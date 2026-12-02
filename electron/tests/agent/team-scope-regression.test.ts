@@ -3,6 +3,8 @@
 // 团队作用域回归锁收口（2026-12-01 团队作用域设计 §12 十四条锁对照矩阵 + 缺口补齐；T9）。
 // 纯测试任务：不改生产代码。矩阵逐条核过既有测试（T5–T8 / P1 已落用例），缺口
 // A / B / C / E / F / G 落在本文件；缺口 D（§12-7）已有专项覆盖，仅矩阵登记。
+// （2026-12-02 池内换芯设计：配置变更不再「全停 + 懒拉起重建」——§12-3 / §12-12 /
+// §12-14 的生效通道改走 runtime-registry 的 reconfigure* 入口，runner 对象不变。）
 //
 // ═══ §12 对照矩阵（14 条 → 文件 / 用例）═══
 //
@@ -10,26 +12,26 @@
 // |---|---|---|
 // | 1 | 快速/无团会话的工具面不含团队附加项 | tests/agent/spawn-helpers-team-scope.test.ts「不传 teamId：基础作用域零变化（无团队 MCP / 技能，teamId=null）」；数据层由 tests/im/session-team-link.test.ts 兜住——四个建会话路径中三条 team_id 为 NULL、一条为团队 |
 // | 2 | 同一成员属两队、两会话交替派发：工具面互不混入 + 两个独立运行键 | 缺口 A（本文件「缺口 A」用例） |
-// | 3 | 团队加/删能力 → 空闲换芯后工具面相应出现/消失 | 换芯行为：tests/agent/team-capability-respawn.test.ts (a)(b) +「team:addCapability / removeCapability：写成功即换芯…」；归零边沿重建：tests/agent/runtime-scope-stop.test.ts A-3；「重建后的 opts 真的带上/摘掉新能力」→ 缺口 B（本文件） |
-// | 4 | 停止成员 → 全部作用域销毁 + last_running=0；止损回执触发源正确 | tests/agent/runtime-scope-stop.test.ts A-1b（全停 + 电平）；tests/agent/dispatch-user-stop-receipt.test.ts（止损回执真相）；tests/agent/resource-ops-restart.test.ts AL-R21 归因锁（触发源字面量） |
+// | 3 | 团队加/删能力 → 池内重配置后工具面相应出现/消失（runner 对象不变） | 重配置行为：tests/agent/team-capability-reconfigure.test.ts (a)(b) +「team:addCapability / removeCapability：写成功即返回、重配置后台完成…」；「重算后的新配置真的带上/摘掉新能力」→ 缺口 B（本文件） |
+// | 4 | 停止成员 → 全部作用域销毁 + last_running=0；止损回执触发源正确 | tests/agent/runtime-scope-stop.test.ts A-1b（全停 + 电平）；tests/agent/dispatch-user-stop-receipt.test.ts（止损回执真相 + AL-R21 归因锁） |
 // | 5 | 停止单个作用域只暂停本作用域任务 | tests/agent/runtime-scope-stop.test.ts A-2 |
-// | 6 | 团队解散后存量会话 team_id 为 NULL → 回落基础作用域 | DB 层：tests/storage/team-capabilities-migration.test.ts「删团队：能力级联清空、会话 team_id 置 NULL」+ tests/agent/team-capability-respawn.test.ts「team:delete：先停后删…」；路由回落基础作用域 → 缺口 C（本文件） |
+// | 6 | 团队解散后存量会话 team_id 为 NULL → 回落基础作用域 | DB 层：tests/storage/team-capabilities-migration.test.ts「删团队：能力级联清空、会话 team_id 置 NULL」+ tests/agent/team-capability-reconfigure.test.ts「team:delete：先停后删…」；路由回落基础作用域 → 缺口 C（本文件） |
 // | 7 | 派发子 agent 落在同一团队作用域，不串基础作用域 | 缺口 D（矩阵登记）：tests/agent/router-scope.test.ts「routeDispatch 按会话作用域取 runner（§7.1）」用例 6——子任务与 PM 周期语境通知都落团队作用域 runner，基础作用域 runner 零触碰（用例 6 只断言基础 vs team-1 对照，不涉别队） |
 // | 8 | buildDispatchSnapshot 按作用域过滤 | tests/agent/spawn-helpers-team-scope.test.ts「buildDispatchSnapshot 按作用域过滤（§5.2）」两用例 |
 // | 9 | 任务恢复沿用原作用域 | runner 命中面：tests/task/task-scope.test.ts「resumeTask 按执行会话作用域取 runner（§7.3）」两用例；run 记账形态 + ensureMemberRuntime 调用形状（(m1, {m1, T1})）→ 缺口 E（本文件） |
 // | 10 | 迁移 094 后旧库行为不变 | tests/storage/team-capabilities-migration.test.ts 全部（094 注册且末位、表结构、FK/CHECK、CASCADE/SET NULL） |
 // | 11 | 停止单个作用域不落定别的作用域在途链 | tests/agent/runtime-scope-stop.test.ts 用例 B（真实入口两跳透传 + teamFilter） |
-// | 12 | 成员配置变更/插件重载后，团队作用域重建读到新配置 | 缺口 F（本文件） |
+// | 12 | 成员配置变更（池内重配置）后，团队作用域下一轮读到新配置 | 缺口 F（本文件） |
 // | 13 | 团队会话里建的看板任务，执行会话继承团队 | 缺口 G（本文件）；create_task 落 source_session_id 写入点由 tests/im/session-team-link.test.ts「挂团会话里建的任务继承 source_session_id；普通会话不继承」锁 |
-// | 14 | 能力变更只登记活作用域；未建立的首次拉起即生效 | tests/agent/team-capability-respawn.test.ts (a)(b)（D8 只认注册表活作用域、别队/基础零波及、零登记残留）；首次拉起即生效：tests/agent/spawn-helpers-team-scope.test.ts「带 teamId：团队 MCP 与技能进入工具面，opts.teamId 定型」 |
+// | 14 | 能力变更只重配置注册表里的活作用域（D8）；未建立的首次拉起即生效 | tests/agent/team-capability-reconfigure.test.ts (a)（D8 只认注册表活作用域、别队/基础零波及）；首次拉起即生效：tests/agent/spawn-helpers-team-scope.test.ts「带 teamId：团队 MCP 与技能进入工具面，opts.teamId 定型」 |
 //
 // ═══ 缺口夹具纪律（任务书 §二 / momo-test-rules）═══
 // 真实迁移链 + AP_USER_DATA_DIR 临时目录 + 真实团队/会话/任务行；buildSpawnOpts 恒真。
 // 替身只打在两处：spawn 边界（runtime-spawner.spawnForAgent → 假 child，顺带记录
-// runtimeConfig 供缺口 F 断言）与 start-chain 之下的拉起通道（runtime-registry.
+// runtimeConfig 供缺口 B / F 断言）与 start-chain 之下的拉起通道（runtime-registry.
 // startAgentRuntime——经 vi.hoisted overrides 缝隙按用例切换，缺省全透传真实现）。
 // start-chain 本身不替身（见下方 mock 处注释）。任何用例都不真的 spawn 子进程。
-import { describe, it, expect, vi, beforeEach, afterEach, type Mock } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -39,19 +41,19 @@ import type { AgentRunner } from '../../src/main/agent/agent-runner';
 import type { AgentDefinition } from '../../src/main/agent/types';
 
 // ─── hoisted 替身状态（vi.mock 工厂与用例体共享） ───────────────────────────
-const { mockSend, overrides, respawned, respawnPlaceholders, spawnedRuntimeConfigs } =
+const { mockSend, overrides, respawned, spawnedRuntimeConfigs } =
   vi.hoisted(() => ({
   // stream-relay 的 BrowserWindow 推送在测试环境静默降级（runtime-scope-stop 同款）
   mockSend: vi.fn<(channel: string, payload?: unknown) => void>(),
-  // 拉起通道缝隙：置 null = 全真。缺口 B / E 置 startAgentRuntime（记 (opts, scope) +
-  // 放 runner 占位）；缺口 F 恒 null（真实注册链 + spawn 边界替身）。
+  // 拉起通道缝隙：置 null = 全真。缺口 E 置 startAgentRuntime（记 (opts, scope) +
+  // 放 runner 占位）；缺口 B / F 恒 null（真实注册链 + spawn 边界替身）。
   overrides: {
     startAgentRuntime: null as null | ((opts: AgentRuntimeOpts, scope?: RuntimeScope) => Promise<void>),
   },
-  // 缺口 B / E：startAgentRuntime 替身收到的 (opts, scope) 与其放进去的占位 runner 记录
+  // 缺口 E：startAgentRuntime 替身收到的 (opts, scope) 记录
   respawned: [] as Array<{ opts: AgentRuntimeOpts; scope: RuntimeScope | null }>,
-  respawnPlaceholders: [] as AgentRunner[],
-  // 缺口 F：spawn 边界收到的 runtimeConfig（= buildSpawnOpts 产物）记录
+  // 缺口 B / F：spawn 边界收到的 runtimeConfig（= spawn 闭包从 scopeConfigs 读到的
+  // 实况，经 buildSpawnOpts / buildMemberRuntimeOpts 真产物）记录
   spawnedRuntimeConfigs: [] as AgentRuntimeOpts[],
 }));
 
@@ -78,8 +80,11 @@ const fake = vi.hoisted(() => {
         listeners.set(event, arr);
         return child;
       },
-      off(event: string, cb: Cb) {
-        listeners.set(event, (listeners.get(event) ?? []).filter((f) => f !== cb));
+      off(event: string, cb: (arg?: unknown) => void) {
+        listeners.set(
+          event,
+          (listeners.get(event) ?? []).filter((f) => f !== cb),
+        );
         return child;
       },
       once(event: string, cb: Cb) {
@@ -105,11 +110,12 @@ const fake = vi.hoisted(() => {
   return { make };
 });
 
-// spawn 边界替身：spawnForAgent 记录 runtimeConfig（buildSpawnOpts 的真产物）并返回假
-// child——缺口 F 的「懒拉起读到新配置」断言面；其余用例只是防真 spawn 的保险。
-// 注意：这里**不** importOriginal——裸工厂避免 actual 子图实例化与 runtime-registry 的
-// mock 物化互相踩（实测 importOriginal 会让 start-chain 绑定到未 mock 的注册表实例）。
-// runtime-registry 只消费本模块的 spawnForAgent 与 SpawnedRuntime（类型），裸工厂足够。
+// spawn 边界替身：spawnForAgent 记录 runtimeConfig（spawn 闭包从 scopeConfigs 读到的
+// 实况）并返回假 child——缺口 B / F 的「重配置后新配置生效」断言面；其余用例只是
+// 防真 spawn 的保险。注意：这里**不** importOriginal——裸工厂避免 actual 子图实例化
+// 与 runtime-registry 的 mock 物化互相踩（实测 importOriginal 会让 start-chain 绑定
+// 到未 mock 的注册表实例）。runtime-registry 只消费本模块的 spawnForAgent 与
+// SpawnedRuntime（类型），裸工厂足够。
 vi.mock('../../src/main/agent/runtime-spawner', () => ({
   spawnForAgent: vi.fn(async (req: { assignmentId: string; runtimeConfig: AgentRuntimeOpts }) => {
     spawnedRuntimeConfigs.push(req.runtimeConfig);
@@ -122,11 +128,14 @@ vi.mock('../../src/main/agent/runtime-spawner', () => ({
 }));
 
 // RouterService lazy 启动替身：真实 startAgentRuntime 的首次注册会触发
-// ensureRouterService——替身掉避免真 RouterService 的清扫计时器挂在测试进程上
-vi.mock('../../src/main/agent/router-bootstrap', async (importOriginal) => {
-  const actual = await importOriginal<Record<string, unknown>>();
-  return { ...actual, ensureRouterService: vi.fn(async () => undefined) };
-});
+// ensureRouterService——替身掉避免真 RouterService 的清扫计时器挂在测试进程上。
+// 必须用**裸工厂**（不 importOriginal）：本文件不消费 router-bootstrap 的任何其他
+// 导出；若 importOriginal 展开真实模块，registry 的 importOriginal 子图会在求值期
+// 经 hub → router-bootstrap 连带物化 start-chain，使其绑到未 mock 的注册表命名空间
+// 上——下方 startAgentRuntime 替身随即间歇旁路（缺口 E 时红时绿，实测）。
+vi.mock('../../src/main/agent/router-bootstrap', () => ({
+  ensureRouterService: vi.fn(async () => undefined),
+}));
 
 // 拉起通道缝隙（缺省全真——overrides.startAgentRuntime 为 null 时原样透传真实现）。
 // 两条实测纪律（踩坑记录，动 mock 布局前先读）：
@@ -135,6 +144,9 @@ vi.mock('../../src/main/agent/router-bootstrap', async (importOriginal) => {
 //     先于其他会触达注册表的 import（见下方 import 顺序）时，绑定才落在本 mock 的
 //     命名空间上，ensureMemberRuntime → startAgentRuntime 链才能被观测（曾实测：
 //     import 顺序不对时替身零调用、真注册链静默旁路，缺口 B/E 全空转）。
+//     2026-12-02 起额外纪律：runtime-registry 对 start-chain 只能「调用期动态
+//     import」（见 start-chain 头注）——若注册表在求值期静态牵到 start-chain，
+//     本文件的 startAgentRuntime 替身会间歇旁路（缺口 E 红且 -t 单跑时绿时红）。
 //   ② runtime-spawner 用裸工厂（不 importOriginal）：actual 子图实例化与
 //     runtime-registry 的 mock 物化互相踩时同样会绑定漂移；注册表只消费本模块的
 //     spawnForAgent 与 SpawnedRuntime（类型），裸工厂足够。
@@ -155,10 +167,11 @@ import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { ensureMemberRuntime } from '../../src/main/agent/start-chain';
 import {
   createTaskDrivenRuntime,
-  stopAgentRuntime,
-  requestRespawnForTeamScopes,
+  reconfigureMemberRuntime,
+  reconfigureTeamRuntime,
   __clearRuntimeRegistryForTest,
   agentRunners,
+  agentWarmPools,
 } from '../../src/main/agent/runtime-registry';
 import {
   setKeytarBackendForTest,
@@ -223,7 +236,7 @@ function makeDef(defId: string, slug: string): AgentDefinition {
   };
 }
 
-/** fake keytar 后端（进程内 Map；缺口 B 的真实 ensureMemberRuntime 链 resolveApiKey 用） */
+/** fake keytar 后端（进程内 Map；缺口 F 的真实重配置链 buildMemberRuntimeOpts → resolveApiKey 用） */
 const secretStore = new Map<string, string>();
 const fakeKeytar: KeytarLike = {
   setPassword: async (_service, account, value) => {
@@ -248,19 +261,6 @@ function fakeRunner() {
   };
 }
 
-/** runner 占位（缺口 B/E 的拉起替身放进 agentRunners 的对象）：换芯的下一轮 stop 会调
- *  destroy()、requestRespawnForTeamScopes 会探 busy——两处都要有真实形状。 */
-function placeholderRunner(): AgentRunner {
-  return {
-    executeTask: vi.fn(async () => ({ streamSessionId: 'ss-placeholder' })),
-    steer: vi.fn((): boolean => false),
-    destroy: vi.fn(),
-    get busy(): boolean {
-      return false;
-    },
-  } as unknown as AgentRunner;
-}
-
 /** 真实 buildSpawnOpts 装配（不传 teamId = 基础作用域调用形态） */
 async function buildOpts(input?: { teamId?: string }): Promise<AgentRuntimeOpts> {
   return buildSpawnOpts({
@@ -278,7 +278,7 @@ function teamKeyOf(teamId: string): string {
   return runtimeKey({ instanceId: m1, teamId });
 }
 
-/** 读成员 last_running 电平（成员级停止翻 0、重建写回 1 的可观测面） */
+/** 读成员 last_running 电平（成员级停止翻 0、重配置不动的可观测面） */
 function lastRunningOf(instanceId: string): number {
   const row = getDb()
     .prepare('SELECT last_running FROM workspace_agent_members WHERE instance_id = ?')
@@ -331,7 +331,6 @@ beforeEach(async () => {
 afterEach(() => {
   overrides.startAgentRuntime = null;
   respawned.length = 0;
-  respawnPlaceholders.length = 0;
   spawnedRuntimeConfigs.length = 0;
   setKeytarBackendForTest(null);
   __setElectronApisForTest(null);
@@ -400,48 +399,36 @@ describe('团队作用域回归锁缺口补齐（§12）', () => {
     expect(firstT2.executionSessionId).toBe(s2);
   });
 
-  it('缺口 B（§12-3）：换芯后工具面真的变了——重建 runner 携带新能力，删能力后消失', async () => {
-    // startAgentRuntime 替身：记下 (opts, scope) 并同步放 runner 占位——否则 drain 的
-    // 后续步骤（下一轮 stop / busy 探测）无处落。buildSpawnOpts 与 ensureMemberRuntime 全真。
-    overrides.startAgentRuntime = async (opts, scope) => {
-      const placeholder = placeholderRunner();
-      respawned.push({ opts, scope: scope ?? null });
-      respawnPlaceholders.push(placeholder);
-      agentRunners.set(runtimeKey(scope ?? baseScope(opts.instanceId)), placeholder);
-    };
-
-    // 换芯前装配：T1 作用域在册，opts 不含 github
+  it('缺口 B（§12-3）：重配置后工具面真的变了——runner 对象不变，新代际子进程携带新能力，删能力后消失', async () => {
+    // 换配置前装配：T1 作用域在册，opts 不含 github；旧配置预热一条（重配置的
+    // 「清旧孵新」才有观察面）。buildSpawnOpts 与注册链全真，spawn 边界替身记录
+    // scopeConfigs 的实况。
     const before = await buildOpts({ teamId: T1 });
     expect(before.mcpNames).not.toContain('github');
     createTaskDrivenRuntime(before, { instanceId: m1, teamId: T1 });
     const t1Key = teamKeyOf(T1);
     const r0 = agentRunners.get(t1Key);
     expect(r0).toBeDefined();
+    await agentWarmPools.get(t1Key)!.warm(m1);
+    const mark = spawnedRuntimeConfigs.length;
 
-    // 加能力 → 空闲活作用域立即换芯：runner 是新对象，新作用域的 opts 真的带上 github
+    // 加能力 → 池内重配置：runner 对象不变；后台补预热的新子进程真的带上 github
     addTeamCapability(T1, 'mcp', 'github');
-    await requestRespawnForTeamScopes(T1);
+    await reconfigureTeamRuntime(T1);
 
-    const r1 = agentRunners.get(t1Key);
-    expect(r1).toBeDefined();
-    expect(r1).not.toBe(r0);
-    expect(respawned).toHaveLength(1);
-    expect(respawned[0]!.scope).toEqual({ instanceId: m1, teamId: T1 });
-    expect(respawned[0]!.opts.mcpNames).toContain('github');
-    expect(respawned[0]!.opts.teamId).toBe(T1);
+    expect(agentRunners.get(t1Key)).toBe(r0);
+    expect(lastRunningOf(m1)).toBe(1); // 不再停机（成员在线态不动）
+    await vi.waitFor(() => expect(spawnedRuntimeConfigs.length).toBe(mark + 1), { timeout: 5000 });
+    expect(spawnedRuntimeConfigs.at(-1)!.mcpNames).toContain('github');
+    expect(spawnedRuntimeConfigs.at(-1)!.teamId).toBe(T1);
 
-    // 删能力 → 再换芯 → 新 opts 不含 github（出现与消失同一条重建链）
+    // 删能力 → 再重配置 → 新配置不含 github（出现与消失同一条重配置链）
     removeTeamCapability(T1, 'mcp', 'github');
-    const r1Before = agentRunners.get(t1Key);
-    await requestRespawnForTeamScopes(T1);
-
-    const r2 = agentRunners.get(t1Key);
-    expect(r2).toBeDefined();
-    expect(r2).not.toBe(r1Before);
-    expect(respawned).toHaveLength(2);
-    expect(respawned[1]!.opts.mcpNames).not.toContain('github');
-    // 第一轮换芯放进来的占位 runner 确实被第二轮换芯的 stop 步骤销毁过
-    expect((respawnPlaceholders[0] as unknown as { destroy: Mock }).destroy).toHaveBeenCalledTimes(1);
+    const mark2 = spawnedRuntimeConfigs.length;
+    await reconfigureTeamRuntime(T1);
+    expect(agentRunners.get(t1Key)).toBe(r0);
+    await vi.waitFor(() => expect(spawnedRuntimeConfigs.length).toBe(mark2 + 1), { timeout: 5000 });
+    expect(spawnedRuntimeConfigs.at(-1)!.mcpNames).not.toContain('github');
   });
 
   it('缺口 C（§12-6）：团队解散后存量会话 team_id 置 NULL，路由回落基础作用域', async () => {
@@ -514,19 +501,19 @@ describe('团队作用域回归锁缺口补齐（§12）', () => {
     expect(baseRunner.executeTask).not.toHaveBeenCalled();
   });
 
-  it('缺口 F（§12-12）：成员配置变更全停后，团队作用域懒拉起读到新配置', async () => {
-    // 基础 + T1 作用域都在册
+  it('缺口 F（§12-12）：成员配置变更池内重配置——两作用域 runner 不变，重算后的配置带成员 delta 新增的 MCP', async () => {
+    // 基础 + T1 作用域都在册，各预热一条旧配置
     createTaskDrivenRuntime(await buildOpts(), baseScope(m1));
     createTaskDrivenRuntime(await buildOpts({ teamId: T1 }), { instanceId: m1, teamId: T1 });
-
-    // 成员级停止（照 resource-ops-restart 的真实入口 + DB 效应观察）
-    await stopAgentRuntime({ kind: 'member', instanceId: m1 }, { by: 'system', cause: '插件重载' });
-    expect(agentRunners.has(runtimeKey(baseScope(m1)))).toBe(false);
-    expect(agentRunners.has(teamKeyOf(T1))).toBe(false);
-    expect(lastRunningOf(m1)).toBe(0);
+    const baseKey = runtimeKey(baseScope(m1));
+    const t1Key = teamKeyOf(T1);
+    const baseRunnerBefore = agentRunners.get(baseKey);
+    const t1RunnerBefore = agentRunners.get(t1Key);
+    await agentWarmPools.get(baseKey)!.warm(m1);
+    await agentWarmPools.get(t1Key)!.warm(m1);
 
     // 变更成员配置：delta 新加 MCP（github 是已注册名——不用悬空引用语义，锁
-    // 的是「懒拉起重读成员 delta」而不是悬空保留行为）。团队层的 github 先摘掉，
+    // 的是「重算配置时重读成员 delta」而不是悬空保留行为）。团队层的 github 先摘掉，
     // 让「重建后的工具面含 github」只能来自成员 delta（有区分度）
     removeTeamCapability(T1, 'mcp', 'github');
     setAssignmentDeltas(m1, {
@@ -540,18 +527,25 @@ describe('团队作用域回归锁缺口补齐（§12）', () => {
       removedPluginTools: [],
     });
 
-    // 以团队作用域懒拉起：buildSpawnOpts 真、spawn 边界替身（spawnForAgent 记 runtimeConfig）
-    await ensureMemberRuntime(m1, { instanceId: m1, teamId: T1 });
+    const mark = spawnedRuntimeConfigs.length;
+    // 成员配置变更 → 池内重配置（2026-12-02 设计 §3.3：不再全停，runner 对象不变）
+    await reconfigureMemberRuntime(m1);
 
-    // 重建走真实注册路径：团队键回到注册表、成员在线态写回 1
-    expect(agentRunners.has(teamKeyOf(T1))).toBe(true);
-    expect(lastRunningOf(m1)).toBe(1);
-    // spawn 只发生一次（被请求的团队作用域；基础作用域不被顺带拉起——U4 懒拉起语义）
-    expect(spawnedRuntimeConfigs).toHaveLength(1);
-    // 新配置生效：重建的 spawn opts 带成员 delta 新加的 MCP（团队层已摘，只能来自
-    // delta），且仍是团队作用域身份
-    expect(spawnedRuntimeConfigs[0]!.mcpNames).toContain('github');
-    expect(spawnedRuntimeConfigs[0]!.teamId).toBe(T1);
+    expect(agentRunners.get(baseKey)).toBe(baseRunnerBefore);
+    expect(agentRunners.get(t1Key)).toBe(t1RunnerBefore);
+    expect(lastRunningOf(m1)).toBe(1); // 不再全停（旧语义成员级停止会翻 0）
+
+    // 两个作用域各按自己的 teamId 重算：基础（teamId null）与团队（teamId T1）
+    // 的新配置都带 delta 新加的 MCP——团队作用域的重算同样重读了成员 delta
+    await vi.waitFor(() => expect(spawnedRuntimeConfigs.length).toBe(mark + 2), { timeout: 5000 });
+    const fresh = spawnedRuntimeConfigs.slice(mark);
+    const baseCfg = fresh.find((c) => c.teamId === null)!;
+    const teamCfg = fresh.find((c) => c.teamId === T1)!;
+    expect(baseCfg).toBeDefined();
+    expect(teamCfg).toBeDefined();
+    expect(baseCfg.mcpNames).toContain('github');
+    expect(teamCfg.mcpNames).toContain('github');
+    expect(teamCfg.teamId).toBe(T1);
   });
 
   it('缺口 G（§12-13）：团队会话里建的看板任务，执行会话继承团队', async () => {

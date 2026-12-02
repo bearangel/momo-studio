@@ -22,6 +22,7 @@ vi.mock('../../src/main/agent/runtime-status', () => ({
 }));
 vi.mock('../../src/main/agent/runtime-registry', () => ({
   stopAgentRuntime: vi.fn(),
+  reconfigureMemberRuntime: vi.fn(),
 }));
 
 const tmpRoot = path.join(os.tmpdir(), `ap-crud-update-${Date.now()}`);
@@ -139,31 +140,35 @@ describe('updateAgentApiKey (legacy)', () => {
   });
 });
 
-describe('stopRunningInstancesByDefinition', () => {
-  it('isAgentRunning=true 时停止并加入返回列表', async () => {
+describe('reconfigureRunningInstancesByDefinition', () => {
+  it('isAgentRunning=true 时池内重配置并加入返回列表（不再 stopAgentRuntime）', async () => {
     const { isAgentRunning } = await import('../../src/main/agent/runtime-status');
-    const { stopAgentRuntime } = await import('../../src/main/agent/runtime-registry');
+    const { stopAgentRuntime, reconfigureMemberRuntime } = await import('../../src/main/agent/runtime-registry');
     vi.mocked(isAgentRunning).mockImplementation(() => true);
     vi.mocked(stopAgentRuntime).mockClear();
+    vi.mocked(reconfigureMemberRuntime).mockClear();
 
     const def = sampleDef();
     const ws = await createWorkspace(
       { name: 'w', description: '', directoryPath: path.join(tmpRoot, 'ws'), iconEmoji: '📁' },
       '@o:localhost',
     );
-    await addMember(ws.id, def.id, '@bot:localhost');
+    const member = await addMember(ws.id, def.id, '@bot:localhost');
 
-    const { stopRunningInstancesByDefinition } = await import('../../src/main/agent/crud');
-    const stopped = await stopRunningInstancesByDefinition(def.id);
-    expect(stopped).toHaveLength(1);
-    expect(stopAgentRuntime).toHaveBeenCalledTimes(1);
+    const { reconfigureRunningInstancesByDefinition } = await import('../../src/main/agent/crud');
+    const reconfigured = await reconfigureRunningInstancesByDefinition(def.id);
+    expect(reconfigured).toEqual([member.instanceId]);
+    expect(vi.mocked(reconfigureMemberRuntime)).toHaveBeenCalledWith(member.instanceId);
+    // 配置变更不再停机（2026-12-02 池内换芯设计 §3.3）
+    expect(vi.mocked(stopAgentRuntime)).not.toHaveBeenCalled();
   });
 
-  it('isAgentRunning=false 时不停止', async () => {
+  it('isAgentRunning=false 时不处理', async () => {
     const { isAgentRunning } = await import('../../src/main/agent/runtime-status');
-    const { stopAgentRuntime } = await import('../../src/main/agent/runtime-registry');
+    const { stopAgentRuntime, reconfigureMemberRuntime } = await import('../../src/main/agent/runtime-registry');
     vi.mocked(isAgentRunning).mockImplementation(() => false);
     vi.mocked(stopAgentRuntime).mockClear();
+    vi.mocked(reconfigureMemberRuntime).mockClear();
 
     const def = sampleDef();
     const ws = await createWorkspace(
@@ -172,9 +177,10 @@ describe('stopRunningInstancesByDefinition', () => {
     );
     await addMember(ws.id, def.id, '@bot:localhost');
 
-    const { stopRunningInstancesByDefinition } = await import('../../src/main/agent/crud');
-    const stopped = await stopRunningInstancesByDefinition(def.id);
-    expect(stopped).toHaveLength(0);
-    expect(stopAgentRuntime).not.toHaveBeenCalled();
+    const { reconfigureRunningInstancesByDefinition } = await import('../../src/main/agent/crud');
+    const reconfigured = await reconfigureRunningInstancesByDefinition(def.id);
+    expect(reconfigured).toEqual([]);
+    expect(vi.mocked(reconfigureMemberRuntime)).not.toHaveBeenCalled();
+    expect(vi.mocked(stopAgentRuntime)).not.toHaveBeenCalled();
   });
 });

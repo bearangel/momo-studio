@@ -22,10 +22,7 @@ import {
   removeAllocation,
   type CapabilityType,
 } from './allocation';
-import { isAgentRunning } from '../agent/runtime-status';
-import { startAgentRuntime, stopAgentRuntime } from '../agent/runtime-registry';
-import { getAgentDefinition, listMembers } from '../agent/crud';
-import { buildSpawnOpts, resolveApiKey } from '../agent/spawn-helpers';
+import { reconfigureWorkspaceRuntime } from '../agent/runtime-registry';
 import {
   onWorkspaceSwitched as stopStalePluginServices,
   stopAllWorkspaceInstances,
@@ -121,18 +118,14 @@ export function registerWorkspaceHandlers(opts: WorkspaceIpcOpts = {}): void {
     return { ok: true };
   });
 
-  // 设置/清空默认会话 agent；若目标实例正在运行，自动停止并重启以应用新标志。
+  // 设置/清空默认会话 agent。默认 agent 标志自 v25 起不进 AGENT_CONFIG（快会话
+  // 接待由主进程建会路径消费），切换不再重启任何运行时（2026-12-02 池内换芯
+  // 设计 §3.3 / D8——原「切换后重启刷新快照」无任何效果，该重启路径已删除）。
   // v25 Task 6（spec §5）：默认 agent 设置通道由协调 agent 通道更名而来。
   ipcMain.handle(
     'workspace:setDefaultAgent',
     async (_evt, workspaceId: string, instanceId: string | null) => {
       setDefaultAgent(workspaceId, instanceId);
-
-      // 设定后自动重启运行中的实例；清空（null）或未运行则跳过
-      if (instanceId !== null) {
-        await restartDefaultAgentInstance(workspaceId, instanceId);
-      }
-
       return { ok: true };
     },
   );
@@ -144,54 +137,12 @@ export function registerWorkspaceHandlers(opts: WorkspaceIpcOpts = {}): void {
 }
 
 /**
- * 设定默认会话 agent 后，若目标实例正在运行，自动停止并重启。
- * v1 语义（让 isCoordinator=true 标志立即对子进程生效）已随 v25 退役——
- * 默认 agent 标志不再进 AGENT_CONFIG（快会话接待由主进程建会路径消费）。
- * 保留重启以刷新 runtime 配置（dispatch 会话快照在 spawn 时重算，spec §4.7）。
- *
- * 实例未运行 / 成员不存在 / 定义已删除 / keychain 缺 apiKey 时，
- * 静默跳过重启（仅 defaultAgentInstanceId 已写入 DB，下次启动时自然刷新配置）。
- *
- * I1 修复：先检查 keychain 是否有 apiKey，确认后才 stopAgent，
- * 避免「先停后查、查不到就 return」导致 agent 被停死无法恢复。
- */
-async function restartDefaultAgentInstance(
-  workspaceId: string,
-  instanceId: string,
-): Promise<void> {
-  const ws = getWorkspace(workspaceId);
-  if (!ws || !isAgentRunning(instanceId)) return;
-
-  const member = listMembers(workspaceId).find((a) => a.instanceId === instanceId);
-  if (!member) return;
-
-  const def = getAgentDefinition(member.agentDefinitionId);
-  if (!def) return;
-
-  // v1.3：apiKey 走 resolveApiKey（override ?? provider key）；def.modelProviderId 必须已配置
-  if (!def.modelProviderId) return;
-  const apiKey = await resolveApiKey(instanceId, def.modelProviderId);
-
-  // 系统动作：workspace 设置（default agent）变更后的重启刷新配置（AL-R21 触发源）
-  //——成员级全停（D12：非团队配置变更保持立即生效语义，团队作用域按需懒拉起）
-  await stopAgentRuntime({ kind: 'member', instanceId }, { by: 'system', cause: '配置变更' });
-
-  await startAgentRuntime(
-    await buildSpawnOpts({
-      instanceId: member.instanceId,
-      agentUserId: member.agentUserId,
-      workspaceId,
-      workspaceDir: ws.directoryPath,
-      def,
-      llmApiKey: apiKey,
-    }),
-  );
-  logger.info('默认会话 agent 已自动重启', { instanceId });
-}
-
-/**
  * 注册 allocation:* IPC handlers —— workspace 级能力分配 CRUD。
  * 与 workspace:* 分开注册（通道命名空间不同），但仍归属 workspace 域。
+ *
+ * 生效通道（2026-12-02 池内换芯设计 §3.3 / D11）：写成功后触发
+ * reconfigureWorkspaceRuntime——该 workspace 全部在线成员池内重配置，
+ * 工作空间共享能力（Layer 2）也是下一轮生效（此前要等下次冷启动）。
  */
 export function registerAllocationHandlers(): void {
   // 读取某 workspace 的全部能力分配（按 tool/mcp/skill 分桶）
@@ -204,6 +155,14 @@ export function registerAllocationHandlers(): void {
     'allocation:add',
     async (_evt, workspaceId: string, type: CapabilityType, ref: string) => {
       addAllocation(workspaceId, type, ref);
+      // 写成功后重配置在线成员（后台进行不阻塞 IPC）；失败只 warn 留痕（分配已写入，
+      // 下次派发自然拉起新配置兜底）
+      void reconfigureWorkspaceRuntime(workspaceId).catch((err) =>
+        logger.warn('工作空间能力分配变更后的重配置失败（分配已写入）', {
+          workspaceId,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
       return;
     },
   );
@@ -213,6 +172,13 @@ export function registerAllocationHandlers(): void {
     'allocation:remove',
     async (_evt, workspaceId: string, type: CapabilityType, ref: string) => {
       removeAllocation(workspaceId, type, ref);
+      // 同 addAllocation：生效与失效同通道
+      void reconfigureWorkspaceRuntime(workspaceId).catch((err) =>
+        logger.warn('工作空间能力分配变更后的重配置失败（分配已写入）', {
+          workspaceId,
+          error: err instanceof Error ? err.message : String(err),
+        }),
+      );
       return;
     },
   );

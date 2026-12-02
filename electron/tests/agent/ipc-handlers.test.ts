@@ -56,7 +56,7 @@ const {
       deleteDefinition: vi.fn(async () => ({ stoppedInstanceIds: [] })),
       updateAgentDefinition: vi.fn<() => unknown>(() => ({})),
       createCustomDef: vi.fn<() => unknown>(() => ({})),
-      stopRunningInstancesByDefinition: vi.fn(async () => []),
+      reconfigureRunningInstancesByDefinition: vi.fn(async () => []),
     },
     teamMocks: {
       listTeams: vi.fn<() => unknown[]>(() => []),
@@ -86,7 +86,7 @@ const {
       startAgentRuntime: vi.fn(async () => undefined),
       stopAgentRuntime: vi.fn(async () => undefined),
       liveScopesOfTeam: vi.fn(() => []),
-      requestRespawnForTeamScopes: vi.fn(),
+      reconfigureTeamRuntime: vi.fn(),
     },
     runtimeStatusMocks: {
       isAgentRunning: vi.fn(() => false),

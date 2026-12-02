@@ -5,18 +5,19 @@
 //   (a) 团队作用域归零边沿武装计时器，到点 → 团队键 runner/pool 消失、基础键
 //       仍在、last_running 仍为 1（作用域级回收不动成员在线态）
 //   (b) 回合在跑（真实 executeTask 占活跃表）时到点 → 不销毁（busy 复核）
-//   (c) pendingScopeRespawn 有该键时到点 → 不销毁（换芯待办守卫）
+//   (c) 到点且不 busy → 即回收（换芯待办守卫随 2026-12-02 池内换芯机制删除——
+//       回收不再看任何待办）
 //   (d) 基础作用域归零 → 不武装、推进计时器不受任何影响（基础行为不变）
 //   (e) 到点前 ensureTaskDrivenRuntime 幂等命中 → 旧计时器被清（清除 + 重武装：
 //       旧 deadline 过点不触发，新 deadline 过点才回收）
-//   (f) 换芯重建完成 → 重新武装（重建的空闲作用域同样被回收面覆盖）
+//   (f) 池内重配置不打断回收面——已武装的计时器在 reconfigure 后仍到点回收
 //   (g) ensureTaskDrivenRuntime 建新分支也武装（评审残留 ③）：直接 startAgentRuntime
 //       拉起从未跑过回合的团队作用域 → 满 10 分钟销毁；基础作用域对照不受影响
 //
 // 计时全部用假计时器（vi.useFakeTimers；经 __setTeamScopeIdleTimerForTest 的
 // 注入缝在 (c) 用手控回调直驱一次，缝本身也被覆盖），没有任何用例真等 10 分钟。
 // 替身边界（momo-test-rules）：spawnForAgent → 假 child（防真 spawn）；注册表 /
-// 回收 / 换芯逻辑全真。DB 用真实迁移链。
+// 回收 / 重配置逻辑全真。DB 用真实迁移链。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -105,7 +106,7 @@ import { createTeam } from '../../src/main/agent/team';
 import {
   createTaskDrivenRuntime,
   startAgentRuntime,
-  __addPendingScopeRespawnForTest,
+  reconfigureTeamRuntime,
   __setTeamScopeIdleTimerForTest,
   __clearRuntimeRegistryForTest,
   agentRunners,
@@ -291,7 +292,7 @@ describe('空闲团队作用域回收（评审 I-2，设计 §4.4 / U4）', () =
     expect(agentWarmPools.has(teamKey)).toBe(false);
   });
 
-  it('(c) pendingScopeRespawn 有该键时到点 → 不销毁（换芯待办守卫；注入缝 + 手控回调）', async () => {
+  it('(c) 到点且不 busy → 即回收（换芯待办守卫随池内换芯机制删除；注入缝 + 手控回调）', async () => {
     const { teamKey } = seedBothScopes();
     // 注入缝：手控回调（不经真实 setTimeout）——缝本身被覆盖
     const manualCallbacks: Array<() => void> = [];
@@ -305,12 +306,11 @@ describe('空闲团队作用域回收（评审 I-2，设计 §4.4 / U4）', () =
 
     await occupyAndRelease(teamKey, `ss-idle-${roundSeq++}`);
     expect(manualCallbacks.length).toBe(1); // 计时器经注入缝武装
-    __addPendingScopeRespawnForTest(teamKey);
 
-    // 手控到点：pending 守卫 → 不销毁
+    // 手控到点：runner 不 busy → 即回收（不再有任何待办守卫）
     manualCallbacks[0]!();
-    expect(agentRunners.has(teamKey)).toBe(true);
-    expect(agentWarmPools.has(teamKey)).toBe(true);
+    expect(agentRunners.has(teamKey)).toBe(false);
+    expect(agentWarmPools.has(teamKey)).toBe(false);
   });
 
   it('(d) 基础作用域归零：不武装回收计时器，推进计时器不受任何影响', async () => {
@@ -346,14 +346,14 @@ describe('空闲团队作用域回收（评审 I-2，设计 §4.4 / U4）', () =
     expect(agentWarmPools.has(teamKey)).toBe(false);
   });
 
-  it('(f) 换芯重建完成即重新武装：重建的空闲作用域同样被回收面覆盖', async () => {
+  it('(f) 池内重配置不打断回收面：已武装的计时器在 reconfigure 后仍到点回收', async () => {
     const { teamKey } = seedBothScopes();
-    // 空闲换芯（立即换芯路径）：stop + 按作用域拉起 + 重新武装
-    const { requestRespawnForTeamScopes } = await import('../../src/main/agent/runtime-registry');
-    await requestRespawnForTeamScopes(TEAM);
+    // 归零边沿武装计时器 → 池内重配置（runner / 池对象不动、计时器不撤）
+    await occupyAndRelease(teamKey, `ss-idle-${roundSeq++}`);
+    await reconfigureTeamRuntime(TEAM);
     expect(agentRunners.has(teamKey)).toBe(true);
 
-    // 重建时无回合在跑 → 计时器已武装 → 一个周期后回收
+    // 重配置后无回合在跑 → 计时器仍有效 → 一个周期后回收
     await vi.advanceTimersByTimeAsync(TEAM_SCOPE_IDLE_MS);
     expect(agentRunners.has(teamKey)).toBe(false);
     expect(agentWarmPools.has(teamKey)).toBe(false);

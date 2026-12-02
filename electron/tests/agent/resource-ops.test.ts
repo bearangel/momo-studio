@@ -28,14 +28,15 @@ import type { ListModelsResult, DescribeAgentResult, UpdateCapabilitiesResult, U
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 
 // 与 crud-custom-def.test.ts 同款 mock：crud.ts 引入的 runtime 依赖在测试环境不可用。
-// updateCapabilities 的 restart 接线（spec §8）也经这两个边界——mock 面随 Task 5 扩：
-// runtime-registry 加 requestRespawnAfterIdle；start-chain（拉起通道）整体 mock。
+// updateCapabilities 的 restart 接线（2026-12-02 池内换芯设计 §3.3）也经这两个边界
+// ——mock 面随配置变更改接扩：runtime-registry 加 reconfigureMemberRuntime（池内
+// 重配置入口）；start-chain（拉起通道）整体 mock。
 vi.mock('../../src/main/agent/runtime-status', () => ({
   isAgentRunning: vi.fn(() => false),
 }));
 vi.mock('../../src/main/agent/runtime-registry', () => ({
   stopAgentRuntime: vi.fn(),
-  requestRespawnAfterIdle: vi.fn(),
+  reconfigureMemberRuntime: vi.fn(),
   // Task 8 起 resource-ops 引入 resource/mcp-config（updateMcpEntry），其模块图
   // 经 hub-install → delegation-runner 在顶层调用 broadcastWriteGrantDenied——
   // 本文件不测委派，桩掉即可
@@ -714,47 +715,47 @@ describe('updateCapabilities', () => {
     expect(JSON.parse(def.default_skills)).toEqual([{ kind: 'skill', ref: 'weather' }]);
   });
 
-  it('definition 分支自改（caller 是该 def 的运行成员）：豁免停机 + respawn-on-idle（绝不 mid-call 杀自己）', async () => {
+  it('definition 分支自改（caller 是该 def 的运行成员）：即时池内重配置 + next-turn（绝不 mid-call 杀自己）', async () => {
     seedSkill('weather');
     getDb().prepare(`INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name, source)
                      VALUES ('def-self-cap', '自改', 'agent-self-cap', '1', 'p', 'm', 'custom')`).run();
     const cm = (await addMember(wsId, 'def-self-cap', '@cap:1')).instanceId;
     const { isAgentRunning } = await import('../../src/main/agent/runtime-status');
-    const { stopAgentRuntime, requestRespawnAfterIdle } = await import('../../src/main/agent/runtime-registry');
+    const { stopAgentRuntime, reconfigureMemberRuntime } = await import('../../src/main/agent/runtime-registry');
     vi.mocked(isAgentRunning).mockReturnValue(true);
     vi.mocked(stopAgentRuntime).mockClear();
-    vi.mocked(requestRespawnAfterIdle).mockClear();
+    vi.mocked(reconfigureMemberRuntime).mockClear();
     const r = (await executeResourceOp('updateCapabilities',
       { agent: cm, scope: 'definition', add: { skills: ['weather'] } }, wsId, undefined,
       { background: false, callerInstanceId: cm })) as UpdateCapabilitiesResult;
     expect(r.appliedTo).toBe('definition');
     expect(r.stoppedInstances).toBe(0);
     expect(r.effectiveFrom).toBe('next-turn');
-    expect(vi.mocked(requestRespawnAfterIdle)).toHaveBeenCalledWith(cm);
+    expect(vi.mocked(reconfigureMemberRuntime)).toHaveBeenCalledWith(cm);
     expect(vi.mocked(stopAgentRuntime)).not.toHaveBeenCalled();
     vi.mocked(isAgentRunning).mockReturnValue(false);
   });
 
-  it('definition 分支正值停机：目标成员运行中且非发起者 → stoppedInstances ≥ 1（T6①）', async () => {
+  it('definition 分支正值路径：目标成员运行中且非发起者 → 重配置不停机（计数返回）', async () => {
     seedSkill('weather');
     getDb().prepare(`INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name, source)
                      VALUES ('def-stop-cap', '停机', 'agent-stop-cap', '1', 'p', 'm', 'custom')`).run();
     const sm = (await addMember(wsId, 'def-stop-cap', '@stopcap:1')).instanceId;
     const { isAgentRunning } = await import('../../src/main/agent/runtime-status');
-    const { stopAgentRuntime } = await import('../../src/main/agent/runtime-registry');
+    const { stopAgentRuntime, reconfigureMemberRuntime } = await import('../../src/main/agent/runtime-registry');
     vi.mocked(isAgentRunning).mockReturnValue(true);
     vi.mocked(stopAgentRuntime).mockClear();
+    vi.mocked(reconfigureMemberRuntime).mockClear();
     try {
       const r = (await executeResourceOp('updateCapabilities',
         { agent: sm, scope: 'definition', add: { skills: ['weather'] } }, wsId, undefined,
         { background: false, callerInstanceId: 'unrelated-caller' })) as UpdateCapabilitiesResult;
       expect(r.appliedTo).toBe('definition');
       expect(r.stoppedInstances).toBeGreaterThanOrEqual(1);
-      // definition 分支停机走 stopRunningInstancesByDefinition（定义级配置变更）
-      expect(vi.mocked(stopAgentRuntime)).toHaveBeenCalledWith(
-        { kind: 'member', instanceId: sm },
-        { by: 'system', cause: '配置变更' },
-      );
+      // definition 分支走 reconfigureRunningInstancesByDefinition（定义级配置变更
+      // ——池内重配置、不再停机；旧断言 stopAgentRuntime 以「配置变更」被调已退役）
+      expect(vi.mocked(reconfigureMemberRuntime)).toHaveBeenCalledWith(sm);
+      expect(vi.mocked(stopAgentRuntime)).not.toHaveBeenCalled();
     } finally {
       vi.mocked(isAgentRunning).mockReturnValue(false);
     }
@@ -770,32 +771,32 @@ describe('updateCapabilities', () => {
     expect(r.otherWorkspaceMembers).toBe(1);
   });
 
-  it('restart=auto 且目标≠自身且在跑 → stop + 拉起（restarted: true）', async () => {
+  it('restart=auto 且目标≠自身且在跑 → 池内重配置（restarted: true，不再 stop + 拉起）', async () => {
     seedSkill('weather');
     const { isAgentRunning } = await import('../../src/main/agent/runtime-status');
-    const { stopAgentRuntime } = await import('../../src/main/agent/runtime-registry');
+    const { stopAgentRuntime, reconfigureMemberRuntime } = await import('../../src/main/agent/runtime-registry');
     const { ensureMemberRuntime } = await import('../../src/main/agent/start-chain');
     vi.mocked(isAgentRunning).mockReturnValue(true);
     const r = (await executeResourceOp('updateCapabilities',
       { agent: m1, add: { skills: ['weather'] } }, wsId, undefined, { background: false, callerInstanceId: 'someone-else' })) as UpdateCapabilitiesResult;
+    // D9：restarted 含义 = 运行时已池内重配置（字段名与值不变）
     expect(r.restarted).toBe(true);
-    expect(vi.mocked(stopAgentRuntime)).toHaveBeenCalledWith(
-      { kind: 'member', instanceId: m1 },
-      { by: 'system', cause: '成员配置变更' },
-    );
-    expect(vi.mocked(ensureMemberRuntime)).toHaveBeenCalledWith(m1);
+    // 不再 stop + 拉起（2026-12-02 设计 §3.3）：只重配置
+    expect(vi.mocked(reconfigureMemberRuntime)).toHaveBeenCalledWith(m1);
+    expect(vi.mocked(stopAgentRuntime)).not.toHaveBeenCalled();
+    expect(vi.mocked(ensureMemberRuntime)).not.toHaveBeenCalled();
     vi.mocked(isAgentRunning).mockReturnValue(false);
   });
 
-  it('restart=auto 且目标==自身 → 挂 respawn-on-idle（effectiveFrom: next-turn，绝不 mid-call 杀自己）', async () => {
+  it('restart=auto 且目标==自身 → 立即池内重配置（effectiveFrom: next-turn，绝不 mid-call 杀自己）', async () => {
     seedSkill('weather');
-    const { requestRespawnAfterIdle, stopAgentRuntime } = await import('../../src/main/agent/runtime-registry');
+    const { reconfigureMemberRuntime, stopAgentRuntime } = await import('../../src/main/agent/runtime-registry');
     vi.mocked(stopAgentRuntime).mockClear();
     const r = (await executeResourceOp('updateCapabilities',
       { agent: m1, add: { skills: ['weather'] } }, wsId, undefined, { background: false, callerInstanceId: m1 })) as UpdateCapabilitiesResult;
     expect(r.effectiveFrom).toBe('next-turn');
     expect(r.restarted).toBeUndefined();
-    expect(vi.mocked(requestRespawnAfterIdle)).toHaveBeenCalledWith(m1);
+    expect(vi.mocked(reconfigureMemberRuntime)).toHaveBeenCalledWith(m1);
     expect(vi.mocked(stopAgentRuntime)).not.toHaveBeenCalled();
   });
 
@@ -953,65 +954,62 @@ describe('updateProfile', () => {
     expect(after).toMatchObject({ name: 'r', denied_tools: JSON.stringify(['bash']) });
   });
 
-  it('自改（caller 是该 def 的运行成员）：豁免停机 + respawn-on-idle（绝不 mid-call 杀自己）', async () => {
+  it('自改（caller 是该 def 的运行成员）：即时池内重配置 + next-turn（绝不 mid-call 杀自己）', async () => {
     getDb().prepare(`INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name, source)
                      VALUES ('def-self', '自改', 'agent-self', '1', 'p', 'm', 'custom')`).run();
     const sm = (await addMember(wsId, 'def-self', '@self:1')).instanceId;
     const { isAgentRunning } = await import('../../src/main/agent/runtime-status');
-    const { stopAgentRuntime, requestRespawnAfterIdle } = await import('../../src/main/agent/runtime-registry');
+    const { stopAgentRuntime, reconfigureMemberRuntime } = await import('../../src/main/agent/runtime-registry');
     vi.mocked(isAgentRunning).mockReturnValue(true);
     vi.mocked(stopAgentRuntime).mockClear();
-    vi.mocked(requestRespawnAfterIdle).mockClear();
+    vi.mocked(reconfigureMemberRuntime).mockClear();
     const r = (await executeResourceOp('updateProfile',
       { agent: sm, name: '换名' }, wsId, undefined, { background: false, callerInstanceId: sm })) as UpdateProfileResult;
     expect(r.stoppedInstances).toBe(0);
     expect(r.effectiveFrom).toBe('next-turn');
-    expect(vi.mocked(requestRespawnAfterIdle)).toHaveBeenCalledWith(sm);
+    expect(vi.mocked(reconfigureMemberRuntime)).toHaveBeenCalledWith(sm);
     expect(vi.mocked(stopAgentRuntime)).not.toHaveBeenCalled();
     vi.mocked(isAgentRunning).mockReturnValue(false);
   });
 
-  it('成功路径正值停机：目标定义有运行成员且 caller 缺席 → stoppedInstances ≥ 1（T6①）', async () => {
+  it('成功路径正值路径：目标定义有运行成员且 caller 缺席 → 重配置不停机、计数返回', async () => {
     getDb().prepare(`INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name, source)
                      VALUES ('def-stop-p', '停机', 'agent-stop-p', '1', 'p', 'm', 'custom')`).run();
     const sm = (await addMember(wsId, 'def-stop-p', '@stopp:1')).instanceId;
     const { isAgentRunning } = await import('../../src/main/agent/runtime-status');
-    const { stopAgentRuntime } = await import('../../src/main/agent/runtime-registry');
+    const { stopAgentRuntime, reconfigureMemberRuntime } = await import('../../src/main/agent/runtime-registry');
     vi.mocked(isAgentRunning).mockReturnValue(true);
     vi.mocked(stopAgentRuntime).mockClear();
+    vi.mocked(reconfigureMemberRuntime).mockClear();
     try {
       const r = (await executeResourceOp('updateProfile',
         { agent: sm, name: '新名' }, wsId, undefined, { background: false })) as UpdateProfileResult;
       expect(r.stoppedInstances).toBeGreaterThanOrEqual(1);
-      // definition 分支停机走 stopRunningInstancesByDefinition（定义级配置变更）
-      expect(vi.mocked(stopAgentRuntime)).toHaveBeenCalledWith(
-        { kind: 'member', instanceId: sm },
-        { by: 'system', cause: '配置变更' },
-      );
+      // definition 分支走 reconfigureRunningInstancesByDefinition（定义级配置变更
+      // ——池内重配置、不再停机）
+      expect(vi.mocked(reconfigureMemberRuntime)).toHaveBeenCalledWith(sm);
+      expect(vi.mocked(stopAgentRuntime)).not.toHaveBeenCalled();
     } finally {
       vi.mocked(isAgentRunning).mockReturnValue(false);
     }
   });
 
-  it('改他人 def（caller 非该 def 成员）：停机语义不变——其它运行成员照常停止', async () => {
+  it('改他人 def（caller 非该 def 成员）：重配置语义不变——其它运行成员照常池内重配置', async () => {
     getDb().prepare(`INSERT INTO agent_definitions (id, name, slug, version, system_prompt, model_name, source)
                      VALUES ('def-other', '他人', 'agent-other', '1', 'p', 'm', 'custom')`).run();
     const om = (await addMember(wsId, 'def-other', '@other:1')).instanceId;
     const { isAgentRunning } = await import('../../src/main/agent/runtime-status');
-    const { stopAgentRuntime, requestRespawnAfterIdle } = await import('../../src/main/agent/runtime-registry');
+    const { stopAgentRuntime, reconfigureMemberRuntime } = await import('../../src/main/agent/runtime-registry');
     vi.mocked(isAgentRunning).mockReturnValue(true);
     vi.mocked(stopAgentRuntime).mockClear();
-    vi.mocked(requestRespawnAfterIdle).mockClear();
+    vi.mocked(reconfigureMemberRuntime).mockClear();
     // caller = m1（def-a 成员，与 def-other 无关）→ om 不豁免
     const r = (await executeResourceOp('updateProfile',
       { agent: om, name: 'x' }, wsId, undefined, { background: false, callerInstanceId: m1 })) as UpdateProfileResult;
     expect(r.stoppedInstances).toBe(1);
     expect(r.effectiveFrom).toBeUndefined();
-    expect(vi.mocked(stopAgentRuntime)).toHaveBeenCalledWith(
-      { kind: 'member', instanceId: om },
-      { by: 'system', cause: '配置变更' },
-    );
-    expect(vi.mocked(requestRespawnAfterIdle)).not.toHaveBeenCalled();
+    expect(vi.mocked(reconfigureMemberRuntime)).toHaveBeenCalledWith(om);
+    expect(vi.mocked(stopAgentRuntime)).not.toHaveBeenCalled();
     vi.mocked(isAgentRunning).mockReturnValue(false);
   });
 });

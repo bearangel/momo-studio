@@ -1,8 +1,8 @@
 // electron/src/main/agent/spawn-helpers.ts
 //
 // Agent spawn 共享逻辑：buildDispatchSnapshot + resolveApiKey + buildSpawnOpts。
-// 把多个 spawn 站点（agent:addMember / agent:start / restartDefaultAgentInstance /
-// start-chain / initTaskDrivenRuntime）共用的 dispatch 快照 + apiKey 解析 +
+// 把多个 spawn 站点（agent:addMember / agent:start / start-chain /
+// initTaskDrivenRuntime）共用的 dispatch 快照 + apiKey 解析 +
 // opts 构建逻辑集中到一处，保证各路径产出一致的 AGENT_CONFIG（C1 精神延续）。
 //
 // v1.3 改造要点：

@@ -2922,7 +2922,13 @@ export interface ApiSurface {
       thinkingJson?: ThinkingConfig | null;
       /** 工作空间维度 v1.1：工具禁用模式串；undefined=不改（含则整体覆盖） */
       deniedTools?: string[];
-    }): Promise<{ definition: AgentDefinition; stoppedInstanceIds: string[] }>;
+    }): Promise<{
+      definition: AgentDefinition;
+      /** 2026-12-02 池内换芯起恒空数组（配置变更不再停机，字段名保留兼容） */
+      stoppedInstanceIds: string[];
+      /** 实际被池内重配置的运行实例 id（2026-12-02 池内换芯设计 §3.3 / D10） */
+      reconfiguredInstanceIds?: string[];
+    }>;
     /** 预设 agent 按需启用（spec 2026-09-22）：def 入库 + 模型 + 可选加入/设默认 */
     enablePreset(input: EnablePresetInput): Promise<EnablePresetResult>;
     /** v25：原 updateAssignmentApiKey 平移更名（apiKey=null 清除 override） */

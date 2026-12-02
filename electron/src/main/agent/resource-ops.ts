@@ -4,7 +4,7 @@
 // 会话内资源创建的白名单 op。全部复用主进程既有服务（与 UI 创建同链——单一
 // 真相源）。workspaceId 由桥的主进程侧从 spawn 上下文注入，本层入参不含
 // workspaceId——子进程不可伪造归属。
-import { createCustomDef, addMember, generateAgentUserId, updateAgentDefinition, stopRunningInstancesByDefinition } from './crud';
+import { createCustomDef, addMember, generateAgentUserId, updateAgentDefinition, reconfigureRunningInstancesByDefinition } from './crud';
 import { listAgentDefinitions, getAgentDefinition, listMembers, getMemberByInstanceId } from './agent-queries';
 import { mergeCapabilities, readAllocationLayer, readAssignmentDeltas, union, subtract, type MergedCapabilities } from './capability-merger';
 import { setAssignmentDeltas } from './assignment-capabilities';
@@ -478,21 +478,23 @@ function opDescribeAgent(a: Record<string, unknown>, workspaceId: string): Descr
 // ── updateCapabilities（写面，spec 2026-11-12 §5.2/§6/§8——member delta 落
 //    Layer 3 / definition 落 def.default*，restart 三行接线）──
 
-/** update_capabilities 返回。restart 相关键互斥出现（spec §8 三行表）：
+/** update_capabilities 返回。restart 相关键互斥出现（2026-12-02 池内换芯设计 §3.3）：
  *  deferred → needsRestart:true；auto+自身 → effectiveFrom:'next-turn'；
- *  auto+他人在跑 → restarted:true；auto+未在跑 → needsRestart:false */
+ *  auto+他人在跑 → restarted:true（含义 = 运行时已重配置，不再停机）；
+ *  auto+未在跑 → needsRestart:false */
 export interface UpdateCapabilitiesResult {
   appliedTo: 'member' | 'definition';
   changed: { adds: string[]; removes: string[] };
   effective: { tools: string[]; mcps: string[]; skills: string[]; deniedTools: string[]; grantedPlugin: string[] };
+  /** true = 运行时已池内重配置（2026-12-02 设计 D9：字段名与值不变，不再停机） */
   restarted?: boolean;
   needsRestart?: boolean;
   effectiveFrom?: 'next-turn';
   notice?: string;
   /**
-   * OBS-1：目标是「有效成员 >1 会话」的 leader 且本次重启/respawn（或 deferred
-   * 且仍在跑）时，给出「派发工具面随重启生效」提示。dispatch 快照随 spawn
-   * 定型（spec §4.7），重启在换能力面的同时重建派发面。
+   * OBS-1：目标是「有效成员 >1 会话」的 leader 且本次重配置（或 deferred
+   * 且仍在跑）时，给出「派发工具面随重配置生效」提示。dispatch 快照随 spawn
+   * 定型（spec §4.7），重配置在换能力面的同时重算派发面。
    */
   dispatchNotice?: string;
   stoppedInstances?: number;
@@ -533,17 +535,18 @@ function pluginGrantedFrom(merged: MergedCapabilities, addedPluginTools: string[
   return candidates.filter((p) => !toolRefMatches(p, merged.deniedTools));
 }
 
-/** 发起者豁免停机时的换芯登记（spec §8「绝不 mid-call 杀自己」definition 面）：
- *  caller 是该定义的运行成员 → 动态 import 登记 respawn-on-idle 并返回
- *  'next-turn'；否则返回 undefined。member 分支自改同款模式（动态 import 打破
+/** 发起者豁免时的即时重配置（2026-12-02 池内换芯设计 §3.3——原 respawn-on-idle
+ *  归零边沿已退役）：caller 是该定义的运行成员 → 动态 import 池内重配置并返回
+ *  'next-turn'（在跑回合不受影响，下一轮生效——'next-turn' 语义立即成立）；否则
+ *  返回 undefined。member 分支自改同款模式（动态 import 打破
  *  runtime-registry → runtime-spawner → resource-ops-bridge → 本模块 回环） */
-async function callerRespawnOnIdle(defId: string, ctx: OpContext | undefined): Promise<'next-turn' | undefined> {
+async function callerReconfigureNow(defId: string, ctx: OpContext | undefined): Promise<'next-turn' | undefined> {
   const caller = ctx?.callerInstanceId;
   if (caller === undefined) return undefined;
   if (getMemberByInstanceId(caller)?.agentDefinitionId !== defId) return undefined;
   if (!isAgentRunning(caller)) return undefined;
-  const { requestRespawnAfterIdle } = await import('./runtime-registry');
-  requestRespawnAfterIdle(caller);
+  const { reconfigureMemberRuntime } = await import('./runtime-registry');
+  await reconfigureMemberRuntime(caller);
   return 'next-turn';
 }
 
@@ -637,16 +640,14 @@ async function opUpdateCapabilities(
       defaultMcps: nextMcps.map((r) => mcpByRef.get(r) ?? { kind: 'mcp', ref: r }),
       defaultSkills: nextSkills.map((r) => skillByRef.get(r) ?? { kind: 'skill', ref: r }),
     });
-    // 发起者自身若是该定义的运行成员：豁免停机（spec §8 绝不 mid-call 杀自己），
-    // 回合结束后 respawn-on-idle 换芯；其它运行实例停机语义不变
-    const stopped = await stopRunningInstancesByDefinition(def.id, { excludeInstanceId: ctx?.callerInstanceId });
-    // N3 注记：本分支 stop-only（只停不启，下次派发自然拉起新配置）——被停
-    // 实例在途链的止损回执正文「已被系统重启」略有失真，标题「已被系统中止」
-    // 足以澄清，不改正文（见 crud.ts stopRunningInstancesByDefinition）
-    const effectiveFrom = await callerRespawnOnIdle(def.id, ctx);
-    // 审计（F3 T5③）：对齐 member 分支审计面，definition 分支补记 op/defId/stoppedInstances
+    // 定义级配置变更只进 AGENT_CONFIG（2026-12-02 池内换芯设计 §3.3）——运行
+    // 实例池内重配置、不再停机；发起者自身若是该定义的运行成员则豁免批量
+    // 重配置（caller 正等 op 回包），由 callerReconfigureNow 即时重配置
+    const reconfigured = await reconfigureRunningInstancesByDefinition(def.id, { excludeInstanceId: ctx?.callerInstanceId });
+    const effectiveFrom = await callerReconfigureNow(def.id, ctx);
+    // 审计（F3 T5③）：对齐 member 分支审计面，definition 分支补记 op/defId/重配置实例数
     logger.info('会话内更新定义能力', {
-      op: 'updateCapabilities', defId: def.id, stoppedInstances: stopped.length,
+      op: 'updateCapabilities', defId: def.id, reconfiguredInstances: reconfigured.length,
       ...(effectiveFrom !== undefined && { effectiveFrom }),
     });
     const defDenied = def.deniedTools ?? [];
@@ -660,13 +661,13 @@ async function opUpdateCapabilities(
         deniedTools: defDenied,
         grantedPlugin: nextTools.filter((r) => r.startsWith('plugin:') && !toolRefMatches(r, defDenied)),
       },
-      stoppedInstances: stopped.length,
+      stoppedInstances: reconfigured.length,
       otherWorkspaceMembers: otherWs.n,
       ...(effectiveFrom !== undefined && { effectiveFrom }),
     };
     if (a['restart'] !== undefined) {
-      result.notice = 'definition 分支 stop-only：restart 参数已忽略（其它运行实例保持停止态，下次派发自然拉起新配置）'
-        + (effectiveFrom !== undefined ? '；发起者自身豁免停机，回合结束后自动换芯' : '');
+      result.notice = 'definition 分支只重配置不停机：restart 参数已忽略（其它运行实例池内重配置，下一轮生效）'
+        + (effectiveFrom !== undefined ? '；发起者自身已即时重配置，在跑回合不受影响' : '');
     }
     return result;
   }
@@ -693,26 +694,24 @@ async function opUpdateCapabilities(
   const mergedAfter = mergeCapabilities(def, alloc, newDeltas);
   const grantedAfter = pluginGrantedFrom(mergedAfter, newDeltas.addedPluginTools);
 
-  // restart 三行接线（spec §8，仅 member 分支）
+  // restart 三行接线（2026-12-02 池内换芯设计 §3.3 / D9，仅 member 分支）：
+  // 配置变更不再停机——自改与他人一律池内重配置；restarted 含义 = 运行时已重配置
   let restarted: boolean | undefined;
   let needsRestart: boolean | undefined;
   let effectiveFrom: 'next-turn' | undefined;
   if (restart === 'deferred') {
     needsRestart = true;
   } else if (ctx?.callerInstanceId === member.instanceId) {
-    // 自改：绝不 mid-call 杀自己——登记回合后 respawn-on-idle
-    const { requestRespawnAfterIdle } = await import('./runtime-registry');
-    requestRespawnAfterIdle(member.instanceId);
+    // 自改：绝不 mid-call 杀自己——池内重配置（在跑回合跑完旧配置，下一轮生效）
+    const { reconfigureMemberRuntime } = await import('./runtime-registry');
+    await reconfigureMemberRuntime(member.instanceId);
     effectiveFrom = 'next-turn';
   } else if (isAgentRunning(member.instanceId)) {
-    // 他人在跑：stop + 立即拉起（新配置下次回合生效）。动态 import 打破
-    // runtime-registry → runtime-spawner → resource-ops-bridge → 本模块 回环
-    const { stopAgentRuntime } = await import('./runtime-registry');
-    // 系统动作：成员能力/配置变更后的换芯重启（AL-R21 触发源）；成员级全停（D12——
-    // 拉起只重启基础作用域，团队作用域经懒拉起读到新配置）
-    await stopAgentRuntime({ kind: 'member', instanceId: member.instanceId }, { by: 'system', cause: '成员配置变更' });
-    const { ensureMemberRuntime } = await import('./start-chain');
-    await ensureMemberRuntime(member.instanceId);
+    // 他人在跑：池内重配置（新配置下一轮生效；在跑回合不中断）。
+    // 动态 import 打破 runtime-registry → runtime-spawner → resource-ops-bridge →
+    // 本模块 回环
+    const { reconfigureMemberRuntime } = await import('./runtime-registry');
+    await reconfigureMemberRuntime(member.instanceId);
     restarted = true;
   } else {
     needsRestart = false;
@@ -756,13 +755,14 @@ async function opUpdateCapabilities(
 }
 
 // ── updateProfile（写面，spec §5.3——定义档案/模型绑定/禁用串整列覆盖；
-//    builtin 只读保护；写后恒 stop-only，无 restart 接线故不需要 ctx）──
+//    builtin 只读保护；写后运行实例池内重配置、不再停机，无 restart 接线故不需要 ctx）──
 
-/** update_profile 返回（definition=写后读回行；stoppedInstances=停机实例数） */
+/** update_profile 返回（definition=写后读回行；stoppedInstances=已重配置实例数，
+ *  字段名保持原名——2026-12-02 设计 D9） */
 export interface UpdateProfileResult {
   definition: AgentDefinition;
   stoppedInstances: number;
-  /** 发起者自身是该定义的运行成员时出现：豁免停机，回合结束后 respawn-on-idle 换芯 */
+  /** 发起者自身是该定义的运行成员时出现：已即时池内重配置，在跑回合不受影响 */
   effectiveFrom?: 'next-turn';
 }
 
@@ -805,14 +805,15 @@ async function opUpdateProfile(a: Record<string, unknown>, workspaceId: string, 
     ...(modelName !== undefined && { modelName }),
     ...(deniedTools !== undefined && { deniedTools }),
   });
-  // 发起者自身若是该定义的运行成员：豁免停机（spec §8），回合后 respawn-on-idle 换芯
-  const stopped = await stopRunningInstancesByDefinition(def.id, { excludeInstanceId: ctx?.callerInstanceId });
-  const effectiveFrom = await callerRespawnOnIdle(def.id, ctx);
+  // 发起者自身若是该定义的运行成员：豁免批量重配置（caller 正等回包），由
+  // callerReconfigureNow 即时池内重配置（2026-12-02 设计 §3.3——原 respawn-on-idle 退役）
+  const reconfigured = await reconfigureRunningInstancesByDefinition(def.id, { excludeInstanceId: ctx?.callerInstanceId });
+  const effectiveFrom = await callerReconfigureNow(def.id, ctx);
   logger.info('会话内更新 agent 档案', {
-    op: 'updateProfile', defId: def.id, stoppedInstances: stopped.length,
+    op: 'updateProfile', defId: def.id, reconfiguredInstances: reconfigured.length,
     ...(effectiveFrom !== undefined && { effectiveFrom }),
   });
-  return { definition: updated, stoppedInstances: stopped.length, ...(effectiveFrom !== undefined && { effectiveFrom }) };
+  return { definition: updated, stoppedInstances: reconfigured.length, ...(effectiveFrom !== undefined && { effectiveFrom }) };
 }
 
 // ── createAgent（与 UI 导入链 agent.createFromYaml 同语义：parse → 冲突拒绝 →
