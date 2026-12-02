@@ -29,11 +29,13 @@ export interface McpOAuthFieldSetProps {
   footerHint?: ReactNode;
 }
 
-/** 字段外壳：13px 标签 + 控件 + 字段错误行（预览 .field：纵向 gap 4px） */
-function FieldShell({ id, label, error, children }: {
+/** 字段外壳：13px 标签 + 控件 + 提示行 / 字段错误行（预览 .field：纵向 gap 4px） */
+function FieldShell({ id, label, error, hint, children }: {
   id: string;
   label: string;
   error?: string;
+  /** 字段非空时的提示行（预览「更多设置展开」格的 .hint；为空时占位承载同一信息，不渲染） */
+  hint?: string;
   children: ReactNode;
 }): JSX.Element {
   return (
@@ -42,6 +44,7 @@ function FieldShell({ id, label, error, children }: {
         {label}
       </label>
       {children}
+      {hint && <p className="text-xs text-tertiary">{hint}</p>}
       {error && (
         <p role="alert" className="text-xs text-status-error">
           {error}
@@ -73,6 +76,15 @@ export function McpOAuthFieldSet(props: McpOAuthFieldSetProps): JSX.Element {
   const loading = defaultCallbackUri === '';
   const callbackUri = effectiveCallbackUri(draft, defaultCallbackUri);
   const errorInputClass = 'border-status-error';
+  // 回调地址覆盖的「留空 = 用默认地址 …」：读取中（默认值空串）省略后半句——占位与提示行共用同一句
+  const redirectUriDefaultHint =
+    defaultCallbackUri === '' ? '留空 = 用默认地址' : `留空 = 用默认地址 ${defaultCallbackUri}`;
+  // 提示行只在字段非空时渲染（为空时占位已承载同一信息，预览「更多设置展开」格同构）
+  const redirectUriHint = draft.redirectUri !== '' ? redirectUriDefaultHint : undefined;
+  const metadataUrlHint =
+    draft.authServerMetadataUrl !== ''
+      ? '留空 = 自动发现；服务端不发布资源元数据、或发布位置猜不到时手填'
+      : undefined;
   const secretPlaceholder = draft.clearSecret
     ? '将清除（已设置的值）'
     : draft.hasClientSecret
@@ -143,7 +155,7 @@ export function McpOAuthFieldSet(props: McpOAuthFieldSetProps): JSX.Element {
           ) : (
             <ChevronRight size={14} strokeWidth={1.75} aria-hidden className="shrink-0 text-tertiary" />
           )}
-          <span>更多设置（Scope / 回调地址覆盖 / 授权服务器元数据地址）</span>
+          <span>{advancedOpen ? '更多设置' : '更多设置（Scope / 回调地址覆盖 / 授权服务器元数据地址）'}</span>
         </summary>
         {advancedOpen && (
           <div className="flex flex-col gap-2 pl-[22px] pt-2">
@@ -157,17 +169,17 @@ export function McpOAuthFieldSet(props: McpOAuthFieldSetProps): JSX.Element {
                 onChange={(e) => patch({ scope: e.target.value })}
               />
             </FieldShell>
-            <FieldShell id={`${idPrefix}-redirectUri`} label="回调地址覆盖" error={errors?.redirectUri}>
+            <FieldShell id={`${idPrefix}-redirectUri`} label="回调地址覆盖" error={errors?.redirectUri} hint={redirectUriHint}>
               <Input
                 id={`${idPrefix}-redirectUri`}
                 value={draft.redirectUri}
-                placeholder={`留空 = 用默认地址 ${defaultCallbackUri}`}
+                placeholder={redirectUriDefaultHint}
                 disabled={disabled}
                 className={errors?.redirectUri ? errorInputClass : undefined}
                 onChange={(e) => patch({ redirectUri: e.target.value })}
               />
             </FieldShell>
-            <FieldShell id={`${idPrefix}-metadataUrl`} label="授权服务器元数据地址" error={errors?.authServerMetadataUrl}>
+            <FieldShell id={`${idPrefix}-metadataUrl`} label="授权服务器元数据地址" error={errors?.authServerMetadataUrl} hint={metadataUrlHint}>
               <Input
                 id={`${idPrefix}-metadataUrl`}
                 value={draft.authServerMetadataUrl}

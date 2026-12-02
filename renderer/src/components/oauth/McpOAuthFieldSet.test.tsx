@@ -94,10 +94,12 @@ describe('McpOAuthFieldSet', () => {
 
   it('「更多设置」默认收起；点击标题展开露出 Scope / 回调地址覆盖 / 元数据地址；errors 含这三者之一时自动展开', () => {
     const { view } = renderSet();
-    // 默认收起：高级字段不在文档
+    // 默认收起：高级字段不在文档，标题为长文案
     expect(screen.queryByLabelText('Scope')).not.toBeInTheDocument();
-    // 点击标题展开：三个字段露出
+    expect(screen.getByText('更多设置（Scope / 回调地址覆盖 / 授权服务器元数据地址）')).toBeInTheDocument();
+    // 点击标题展开：标题切短文案，三个字段露出
     fireEvent.click(screen.getByText('更多设置（Scope / 回调地址覆盖 / 授权服务器元数据地址）'));
+    expect(screen.getByText('更多设置')).toBeInTheDocument();
     expect(screen.getByLabelText('Scope')).toBeInTheDocument();
     expect(screen.getByLabelText('回调地址覆盖')).toBeInTheDocument();
     expect(screen.getByLabelText('授权服务器元数据地址')).toBeInTheDocument();
@@ -112,5 +114,36 @@ describe('McpOAuthFieldSet', () => {
     renderSet({ errors: { clientId: 'Client ID 不能超过 512 个字符' } });
     expect(screen.getByRole('alert')).toHaveTextContent('Client ID 不能超过 512 个字符');
     expect(screen.getByLabelText('Client ID')).toHaveClass('border-status-error');
+  });
+
+  it('字段非空时下方渲染提示行、为空时不渲染；defaultCallbackUri 空串时提示与占位都省略后半句', () => {
+    const { view } = renderSet({
+      draft: {
+        ...EMPTY_MCP_OAUTH_DRAFT,
+        redirectUri: 'http://localhost:9000/mcp',
+        authServerMetadataUrl: 'https://ids.example.com/.well-known/oauth-authorization-server',
+      },
+    });
+    fireEvent.click(screen.getByText('更多设置（Scope / 回调地址覆盖 / 授权服务器元数据地址）'));
+    // 有值：两个提示行都在（文案照预览「更多设置展开」格）
+    expect(screen.getByText(`留空 = 用默认地址 ${DEFAULT_CB}`)).toBeInTheDocument();
+    expect(screen.getByText('留空 = 自动发现；服务端不发布资源元数据、或发布位置猜不到时手填')).toBeInTheDocument();
+    // 清空字段：提示行消失（占位承载同一信息）
+    view.rerender(
+      <McpOAuthFieldSet draft={EMPTY_MCP_OAUTH_DRAFT} onChange={vi.fn()} defaultCallbackUri={DEFAULT_CB} idPrefix="fs" />,
+    );
+    expect(screen.queryByText(`留空 = 用默认地址 ${DEFAULT_CB}`)).not.toBeInTheDocument();
+    expect(screen.queryByText('留空 = 自动发现；服务端不发布资源元数据、或发布位置猜不到时手填')).not.toBeInTheDocument();
+    // defaultCallbackUri 空串（读取中）：提示与占位都省略后半句、无尾随空格
+    view.rerender(
+      <McpOAuthFieldSet
+        draft={{ ...EMPTY_MCP_OAUTH_DRAFT, redirectUri: 'http://localhost:9000/mcp' }}
+        onChange={vi.fn()}
+        defaultCallbackUri=""
+        idPrefix="fs"
+      />,
+    );
+    expect(screen.getByText('留空 = 用默认地址')).toBeInTheDocument();
+    expect(screen.getByLabelText('回调地址覆盖')).toHaveProperty('placeholder', '留空 = 用默认地址');
   });
 });
