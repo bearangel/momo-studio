@@ -143,7 +143,7 @@ export async function reconfigureTeamRuntime(teamId: string): Promise<void>;
 - D6 `WarmPool.destroyAll()` 是终态（`disposed`）：晚到子进程立即 kill、不入池。
 - D7 `reconfigure()` 在代际已换、空闲旧代际已清后即返回；补预热在后台。
 - D8 删除「切换默认 agent 时重启运行时」——该标志自 v25 起不进 `AGENT_CONFIG`，重启无效果。
-- D9 插件停用 / 重载保留停机路径（撤销语义要立刻成立；旧代际在跑回合可能复活已停用插件的 MCP）。桥侧「禁用插件的 MCP 拒绝拉起」留作后续项。
+- D9 ~~插件停用 / 重载保留停机路径~~ **已被取代（2026-12-02，分支 `fix/post-merge-minors` T4）**：`getOrStartMcp`（MCP 按需启动的唯一入口：mcp:start / spawner 桥 / callTool 池 miss 全经它）增加插件守卫——`config.source === 'plugin'` 且所属插件在该 workspace 停用 → 拒绝拉起。守卫到位后，插件停用 / 重载从「停机重建」改为「先失效 MCP 池、再逐成员池内重配置」；撤销语义仍立刻成立（旧代际在跑回合的 MCP 调用被守卫拒绝、现有连接已被失效）。
 - D10 LLM 可见的工具结果字段保持原名原值（`restarted` / `'next-turn'` / `effectiveFrom`），`stoppedInstanceIds` 改为空数组；既有锁形状的用例按新语义改断言。
 - D11（可选，待用户定）workspace 级能力分配增删（`allocation:add/remove`）今天不触发任何刷新、要等冷启动才生效；可顺手接 `reconfigureWorkspaceRuntime(workspaceId)`，让 Layer 2 也是下一轮生效。（用户 2026-12-02 裁定：按推荐做。）
 
@@ -157,4 +157,5 @@ export async function reconfigureTeamRuntime(teamId: string): Promise<void>;
 - D18 `agent:updateDefinition` 的重配置改为 fire-and-forget（与 `team:addCapability` 同款），返回候选清单；自改工具调用仍 `await`（保证 `'next-turn'` 为真）。
 - D19 重算失败时结果形状如实：`reconfigureScopeRuntime` 返回成败、`reconfigureMemberRuntime` 返回失败的作用域键；`resource-ops` 在失败非空时附 `notice`（D10 允许加字段）——此前 `restarted: true` / `'next-turn'` 在 keytar 失败或 def 无 provider 时会对 agent 说谎。
 - D20 串行链环加结构性防御（`.then(runIt, runIt)`），不再依赖被调方的 catch-all 才不断链。
+- D21 **触发源扩展**（2026-12-02，T3）：技能更新（`opUpdateSkill`）、MCP 更新（`opUpdateMcp` 含 OAuth 401 已写入出口）、供应商更新（`provider:update`）、成员 API key override（`agent:setMemberApiKeyOverride`）、设置界面编辑 MCP（`resource:updateMcpEntry`）写成功后均接 `reconfigureAllRunningMembers()` / `reconfigureMemberRuntime()`（fire-and-forget + 部分失败汇总 warn）；`update_skill` 工具描述同步为「已自动重配置、下一轮生效、无需重启」。第二批（技能上传安装 / git 导入 / 市场安装器）见 D22。
 - 已知限制（留后续）：**「覆盖归还」不顶掉有借者的条目未实现**（整分支复审记录）：A、B 共借旧代际常驻 R1（计数 2）→ reconfigure 跳过 R1 → C `acquire` 只得冷启动 R2（新代际）→ C 归还 R2 时「覆盖归还」把 R1 条目连计数一起删掉、R2 入表 → A 归还 R1 时已不是当前条目、代际判定重新变成「销毁 R1」→ 杀掉仍在跑的 B。布尔版本同样成立（且更糟），非本设计引入；后续可改为「覆盖归还不顶掉 `borrowCount > 0` 的条目」或按 runtime 身份单独记借用表。其余已知限制：`agent:updateDefinition` 只改 name / description / icon 时仍会重配置（未按字段 diff）；`updateSkill` / `updateMcpEntry` / 供应商 key 与 baseUrl 编辑 / `setMemberApiKeyOverride` 仍靠冷启动生效（不在 §3.3 触发源清单）；停用插件的桥侧「禁用插件的 MCP 拒绝拉起」未做（停用仍停机）；`buildMemberRuntimeOpts` 的调用期动态 import 是为稳住测试物化次序的纪律，结构性解法是迁出 `start-chain`；`reconfigureInstanceRuntimes`（`crud.ts`）与 `reconfigureTeamRuntime` / `reconfigureWorkspaceRuntime` 丢弃失败清单——「其它运行实例」的部分失败只体现在计数上、结果里看不到（不谎报成功，但离 D19 的「如实」差半步）。
