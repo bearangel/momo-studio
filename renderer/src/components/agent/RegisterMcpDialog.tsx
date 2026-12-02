@@ -13,9 +13,25 @@
 // Task 16（spec §13，预览 v2 区块 G）：内联认证——远程态与 stdio 高级区渲染
 // McpAuthSection；启动 401（needs_reauth）→ McpNeedsAuthNotice 横幅 → 去授权
 // 就地完成 beginAuthorizationForMcp + AuthorizeDialog，成功后重试 mcp.start。
+// Task 8（MCP OAuth 界面 P3，预览 v2 §1）：远程态 URL 下方加「认证方式」选择器
+// （无/OAuth，Segmented 同款）——选 OAuth 出预注册字段组（McpOAuthFieldSet）、
+// 按钮变「注册并授权」；设置随表单一次提交：镜像校验先行（有错落字段下方、
+// 不发任何请求）→ 注册/覆盖更新 → setMcpClientConfig（草稿全空不保存；被拒 →
+// OAuthErrorBlock、不启动）→ mcp.start。已绑定编辑态认证方式只读（绑定即 OAuth），
+// 字段组由认证区块的「高级：OAuth 设置」接管。401 横幅路径不变（Task 9 叠加）。
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ipc } from '../../ipc/client';
 import { isSupportedRemoteUrl } from '../../lib/mcp-json';
+import {
+  draftFromView,
+  draftIsBlank,
+  draftToInput,
+  EMPTY_MCP_OAUTH_DRAFT,
+  validateMcpOAuthDraft,
+  type McpOAuthAuthMode,
+  type McpOAuthDraft,
+  type McpOAuthDraftErrors,
+} from '../../lib/mcp-oauth-draft';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { Button } from '../ui/Button';
 import { Dialog } from '../ui/Dialog';
@@ -24,13 +40,28 @@ import { Segmented } from '../ui/Segmented';
 import { KeyValueRows, type KVRow } from '../ui/KeyValueRows';
 import { AuthorizeDialog } from '../oauth/AuthorizeDialog';
 import { McpAuthSection } from '../oauth/McpAuthSection';
+import { McpOAuthFieldSet } from '../oauth/McpOAuthFieldSet';
 import { McpNeedsAuthNotice } from '../oauth/McpNeedsAuthNotice';
+import { OAuthErrorBlock } from '../oauth/OAuthErrorBlock';
 
 type Transport = 'stdio' | 'http';
+
+/** 表单级错误（Task 8）：general = 单行红字（注册/启动/读取失败等既有路径）；
+ *  oauth = 主进程拒绝保存 OAuth 预注册设置的多行消息（首行结论 + 轨迹） */
+interface FormError {
+  kind: 'general' | 'oauth';
+  message: string;
+}
 
 const TRANSPORT_OPTIONS = [
   { value: 'stdio' as const, label: '本地（stdio）' },
   { value: 'http' as const, label: '远程（HTTP）' },
+];
+
+/** Task 8：「认证方式」二态（与传输同款 Segmented 原子件；预览 v2 §1） */
+const AUTH_MODE_OPTIONS = [
+  { value: 'none' as const, label: '无' },
+  { value: 'oauth' as const, label: 'OAuth' },
 ];
 
 /** 行数组 → Record：key/value 任一为空的行静默剔除（spec §4.2） */
@@ -73,7 +104,7 @@ export function RegisterMcpDialog({
   const [headerRows, setHeaderRows] = useState<KVRow[]>([{ key: '', value: '' }]);
   // 同名二段确认态：null=一段；命中后存同名（警示条展示 + 按钮变「确认覆盖」）
   const [overwriteWarning, setOverwriteWarning] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<FormError | null>(null);
   const [submitting, setSubmitting] = useState(false);
   // 编辑视图加载中（mount 起，视图就位或失败止——期间表单体渲染占位）
   const [loadingEdit, setLoadingEdit] = useState<boolean>(Boolean(edit));
@@ -84,6 +115,12 @@ export function RegisterMcpDialog({
   const [oauthEnvVar, setOauthEnvVar] = useState<string | undefined>(undefined);
   const [authorizing, setAuthorizing] = useState<{ pendingId: string; authorizationUrl: string; redirectUri: string } | null>(null);
   const [needsAuth, setNeedsAuth] = useState(false);
+  // Task 8：认证方式（新建默认无；编辑态在视图就位后判定）+ 预注册设置草稿与逐字段校验错误
+  const [authMode, setAuthMode] = useState<McpOAuthAuthMode>('none');
+  const [oauthDraft, setOauthDraft] = useState<McpOAuthDraft>(EMPTY_MCP_OAUTH_DRAFT);
+  // 默认回调地址（oauth:getMcpOAuthDefaults）；空串 = 读取中（字段组回调行显示「读取中…」）
+  const [oauthDefaults, setOauthDefaults] = useState('');
+  const [oauthErrors, setOauthErrors] = useState<McpOAuthDraftErrors>({});
 
   // edit 模式 mount 预填：getMcpEditView 全字段回显（cancelled 防卸载后 setState）
   useEffect(() => {
@@ -106,9 +143,32 @@ export function RegisterMcpDialog({
         setEditEnabled(view.enabled);
         setOauthConnectionId(view.oauthConnectionId);
         setOauthEnvVar(view.oauthEnvVar);
+        // Task 8：认证方式判定——已绑定 → OAuth（只读行，字段组由认证区块接管）；
+        // 未绑定读预注册设置，任一字段非空或已存 Secret → OAuth 且草稿预填；
+        // 读取失败（未注册）→ 保持「无」
+        if (view.oauthConnectionId) {
+          setAuthMode('oauth');
+        } else {
+          ipc.oauth
+            .getMcpClientConfig(edit.name)
+            .then((config) => {
+              if (cancelled) return;
+              setOauthDraft(draftFromView(config));
+              const configured =
+                config.clientId.trim() !== '' ||
+                config.scope.trim() !== '' ||
+                config.redirectUri.trim() !== '' ||
+                config.authServerMetadataUrl.trim() !== '' ||
+                config.hasClientSecret;
+              if (configured) setAuthMode('oauth');
+            })
+            .catch(() => {
+              // 未注册：认证方式保持「无」
+            });
+        }
       })
       .catch((err) => {
-        if (!cancelled) setError(`读取 MCP 配置失败：${(err as Error).message}`);
+        if (!cancelled) setError({ kind: 'general', message: `读取 MCP 配置失败：${(err as Error).message}` });
       })
       .finally(() => {
         if (!cancelled) setLoadingEdit(false);
@@ -117,6 +177,24 @@ export function RegisterMcpDialog({
       cancelled = true;
     };
   }, [edit]);
+
+  // Task 8：远程态挂载读取界面默认值（默认回调地址——字段组展示「登记时回调地址」用）；
+  // 失败置空串——字段组回调行显示「读取中…」，不阻塞注册
+  useEffect(() => {
+    if (transport !== 'http') return;
+    let cancelled = false;
+    ipc.oauth
+      .getMcpOAuthDefaults()
+      .then((defaults) => {
+        if (!cancelled) setOauthDefaults(defaults.defaultCallbackUri);
+      })
+      .catch(() => {
+        if (!cancelled) setOauthDefaults('');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [transport]);
 
   // scheme 双态：非 http(s) 才阻断；http（自建/本地测试）放行但给明文告警
   const urlInvalid = transport === 'http' && url.trim() !== '' && !isSupportedRemoteUrl(url.trim());
@@ -138,11 +216,43 @@ export function RegisterMcpDialog({
     }
   };
 
+  /** Task 8：切「无」→ 字段组隐藏、草稿保留在 state（不落库）；切 OAuth → 字段组出现 */
+  const switchAuthMode = (next: McpOAuthAuthMode): void => {
+    if (next === authMode) return;
+    setAuthMode(next);
+  };
+
+  /** Task 8：字段组草稿变动——改哪个字段就清哪个字段的校验错误
+   *  （secretInput 的变化对应 clientSecret 键；口径与 OAuth 设置面板一致） */
+  const patchOauthDraft = (next: McpOAuthDraft): void => {
+    setOauthDraft(next);
+    setOauthErrors((prev) => {
+      if (Object.keys(prev).length === 0) return prev;
+      const nextErrors: McpOAuthDraftErrors = { ...prev };
+      if (next.clientId !== oauthDraft.clientId) delete nextErrors.clientId;
+      if (next.scope !== oauthDraft.scope) delete nextErrors.scope;
+      if (next.redirectUri !== oauthDraft.redirectUri) delete nextErrors.redirectUri;
+      if (next.authServerMetadataUrl !== oauthDraft.authServerMetadataUrl) delete nextErrors.authServerMetadataUrl;
+      if (next.secretInput !== oauthDraft.secretInput) delete nextErrors.clientSecret;
+      return nextErrors;
+    });
+  };
+
   const handleSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
     if (!valid) return;
     const trimmedName = name.trim();
-    if (!activeWorkspaceId) { setError('未激活的工作空间，无法启动 MCP'); return; }
+    const targetName = edit ? edit.name : trimmedName;
+    // Task 8：镜像校验先行——OAuth 模式且有错 → 落字段下方并返回（不发任何请求，含同名预检）
+    if (authMode === 'oauth') {
+      const fieldErrors = validateMcpOAuthDraft(oauthDraft);
+      if (Object.keys(fieldErrors).length > 0) {
+        setOauthErrors(fieldErrors);
+        return;
+      }
+      setOauthErrors({});
+    }
+    if (!activeWorkspaceId) { setError({ kind: 'general', message: '未激活的工作空间，无法启动 MCP' }); return; }
     // 一段态先做同名预检（与 JSON 导入流同手法）；list 失败不阻塞（主进程覆盖语义兜底）。
     // 编辑模式跳过——UPDATE 语义即覆盖自身条目，不存在「覆盖他人」歧义
     if (!edit && overwriteWarning === null) {
@@ -177,13 +287,23 @@ export function RegisterMcpDialog({
       } else {
         await ipc.resource.registerMcp({ name: trimmedName, ...payload });
       }
+      // Task 8：OAuth 预注册设置随表单一次保存（注册/覆盖成功之后、启动之前）。
+      // 草稿全空（选了 OAuth 但什么都没填）不保存；保存被拒 → OAuth 错误块、不启动
+      if (authMode === 'oauth' && !draftIsBlank(oauthDraft)) {
+        try {
+          await ipc.oauth.setMcpClientConfig(targetName, draftToInput(oauthDraft));
+        } catch (err) {
+          setError({ kind: 'oauth', message: (err as Error).message });
+          return;
+        }
+      }
       // 组⑤：禁用态编辑保存后跳过预热（mcp.start 对禁用条目会抛「已禁用」）
       if (edit && !editEnabled) {
         onSuccess();
         onClose();
         return;
       }
-      await ipc.mcp.start(activeWorkspaceId, edit ? edit.name : trimmedName);
+      await ipc.mcp.start(activeWorkspaceId, targetName);
       onSuccess();
       onClose();
     } catch (err) {
@@ -194,7 +314,7 @@ export function RegisterMcpDialog({
       if (message.includes('需要授权') || message.includes('needs_reauth')) {
         setNeedsAuth(true);
       } else {
-        setError(message);
+        setError({ kind: 'general', message });
       }
     } finally {
       setSubmitting(false);
@@ -208,7 +328,7 @@ export function RegisterMcpDialog({
     if (authorizeRetryBusyRef.current) return;
     authorizeRetryBusyRef.current = true;
     const targetName = edit ? edit.name : name.trim();
-    if (!activeWorkspaceId) { setError('未激活的工作空间，无法启动 MCP'); return; }
+    if (!activeWorkspaceId) { setError({ kind: 'general', message: '未激活的工作空间，无法启动 MCP' }); return; }
     try {
       const result = await ipc.oauth.beginAuthorizationForMcp(targetName, oauthEnvVar?.trim() || null);
       if (result.existingConnectionId) {
@@ -225,7 +345,7 @@ export function RegisterMcpDialog({
         });
       }
     } catch (err) {
-      setError((err as Error).message);
+      setError({ kind: 'general', message: (err as Error).message });
     } finally {
       authorizeRetryBusyRef.current = false;
     }
@@ -233,7 +353,14 @@ export function RegisterMcpDialog({
 
   const submitLabel = edit
     ? (submitting ? '保存中…' : '保存')
-    : overwriteWarning !== null ? '确认覆盖' : submitting ? '注册中…' : '注册并启动';
+    : overwriteWarning !== null
+      ? '确认覆盖'
+      : submitting
+        ? '注册中…'
+        // Task 8：新建态选了 OAuth → 按钮预告「注册并授权」（授权发起在 Task 9 叠加）
+        : authMode === 'oauth'
+          ? '注册并授权'
+          : '注册并启动';
 
   return (
     <Dialog open onClose={onClose} title={edit ? '编辑 MCP' : '快速创建 MCP'} width={448}>
@@ -301,6 +428,36 @@ export function RegisterMcpDialog({
                 当前为非加密 http 连接，请求头（含 API Key）将明文传输，建议仅用于本地或可信内网的自建服务
               </div>
             )}
+            {/* Task 8（预览 v2 §1）：认证方式行——已绑定编辑态只读（绑定即 OAuth，
+                字段组由认证区块的「高级：OAuth 设置」接管）；未绑定给二态选择器，
+                选 OAuth 出预注册字段组，切回「无」组隐藏、草稿保留在 state（不落库） */}
+            {edit && oauthConnectionId ? (
+              <div className="text-sm text-secondary">
+                认证方式：<span className="text-primary">OAuth</span>
+              </div>
+            ) : (
+              <>
+                <div className="flex flex-col gap-1">
+                  <span className="text-sm text-secondary">认证方式</span>
+                  <Segmented
+                    options={AUTH_MODE_OPTIONS}
+                    value={authMode}
+                    onChange={switchAuthMode}
+                    aria-label="认证方式"
+                  />
+                </div>
+                {authMode === 'oauth' && (
+                  <McpOAuthFieldSet
+                    draft={oauthDraft}
+                    onChange={patchOauthDraft}
+                    defaultCallbackUri={oauthDefaults}
+                    errors={oauthErrors}
+                    idPrefix="register-mcp-oauth"
+                    footerHint="注册后自动打开浏览器完成授权；回调地址默认用上面这条，服务端登记了别的地址就在「更多设置」里覆盖。"
+                  />
+                )}
+              </>
+            )}
             <details className="border border-subtle rounded-md px-3 py-2">
               <summary className="text-sm text-secondary cursor-pointer select-none">高级：请求头</summary>
               <div className="pt-2">
@@ -329,7 +486,9 @@ export function RegisterMcpDialog({
           <div className="text-status-warning text-sm">将覆盖同名服务器：{overwriteWarning}</div>
         )}
         {needsAuth && <McpNeedsAuthNotice onAuthorize={() => void authorizeAndRetry()} />}
-        {error && <div className="text-status-error text-sm">{error}</div>}
+        {/* Task 8：错误分两路——OAuth 设置保存被拒走多行错误块；其余保持既有单行红字 */}
+        {error?.kind === 'oauth' && <OAuthErrorBlock message={error.message} />}
+        {error?.kind === 'general' && <div className="text-status-error text-sm">{error.message}</div>}
         <div className="flex gap-2 justify-end mt-2">
           <Button variant="ghost" type="button" onClick={onClose}>取消</Button>
           <Button type="submit" disabled={submitting || !valid}>{submitLabel}</Button>
@@ -351,7 +510,7 @@ export function RegisterMcpDialog({
                   setNeedsAuth(false);
                   onSuccess();
                 } catch (err) {
-                  setError((err as Error).message);
+                  setError({ kind: 'general', message: (err as Error).message });
                 }
               })();
             }}
