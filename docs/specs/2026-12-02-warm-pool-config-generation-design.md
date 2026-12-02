@@ -66,12 +66,12 @@ export async function reconfigureTeamRuntime(teamId: string): Promise<void>;
 | agent 自改能力（`resource-ops.ts` `callerRespawnOnIdle` 两处） | 登记到归零边沿，边沿上全停 | `await reconfigureMemberRuntime(instanceId)`（至少等到代际已换；在跑回合不受影响，`'next-turn'` 语义成立） |
 | 团队能力增删（`team:add/removeCapability`） | 空闲立即换芯 / busy 登记 | `void reconfigureTeamRuntime(teamId).catch(warn)` |
 | 成员能力 / 模型变更（`crud.ts:625` 改定义、`resource-ops.ts:712` 改成员 delta） | `stopAgentRuntime({kind:'member'})` 全停 + 重启基础 | `reconfigureMemberRuntime(instanceId)` |
-| **插件停用与插件重载**（`plugin/reload.ts`） | 全停 | **不变——仍停**（设计者裁定 D9：停用的撤销语义要立刻成立；旧代际在跑回合的 `mcpNames` 仍带该插件的 MCP，经子进程按需拉起会把已停用的 MCP 复活——`host-manager` 只查组⑤ `enabled`、不查插件启停。桥侧补「禁用插件的 MCP 拒绝拉起」留作后续项，补上后这两条也可改重配置） |
+| **插件停用与插件重载**（`plugin/reload.ts`） | 全停 | **改为「先失效 MCP 池、再逐成员池内重配置」**（2026-12-02 修订 D9：`getOrStartMcp` 的插件守卫封住「旧代际在跑回合复活已停用 MCP」后，停用 / 重载不再停机；撤销语义的边界见 D9） |
 | 默认 agent 切换（`workspace/ipc.handlers.ts` `restartDefaultAgentInstance`，即原「workspace 配置变更」路径） | 全停 + 重启 | **删除这次重启**（设计者裁定 D8）：默认 agent 标志自 v25 起不进 `AGENT_CONFIG`，这次重启只为「刷新快照」、无任何效果；留着只会让最常用实例每次切换都冷启动一代 |
 | workspace 级能力分配增删（`allocation:add / remove`，Layer 2） | **今天不触发任何刷新**——改了要等下次冷启动才生效 | 可选（设计者裁定 D11，待用户定）：`reconfigureWorkspaceRuntime(workspaceId)`——对该 workspace 全部在线成员逐个重配置，让「工作空间共享能力」也是下一轮生效 |
 | 成员移除、定义删除、团队解散、用户点停止 | 停 | **不变**（仍停——这些是真正的停止） |
 
-分类规则（设计者裁定 D1）：**只有 `AGENT_CONFIG` 变了的路径走重配置；`AgentRunner` 构造参数（`agentUserId` / `workspaceId` / `workspaceDir`）变了的路径仍停**（实现时核实：这三者今天没有可变的写路径——`workspace.directoryPath` 无 UPDATE 语句；若将来加了，走停）。**撤销类变更（停用插件）仍停**（D5）。实现时逐个调用点按这条规则判定并在注释里写明。
+分类规则（设计者裁定 D1）：**只有 `AGENT_CONFIG` 变了的路径走重配置；`AgentRunner` 构造参数（`agentUserId` / `workspaceId` / `workspaceDir`）变了的路径仍停**（实现时核实：这三者今天没有可变的写路径——`workspace.directoryPath` 无 UPDATE 语句；若将来加了，走停）。~~撤销类变更（停用插件）仍停~~ 2026-12-02 修订：停用插件改走重配置（D9，桥侧守卫到位后）。实现时逐个调用点按这条规则判定并在注释里写明。
 
 **返回契约**（设计者裁定 D10）：`resource-ops` 的 `restarted` / `effectiveFrom: 'next-turn'` / `'next-turn'` 等 LLM 可见的工具结果字段**保持原名原值**——`'next-turn'` 仍为真（下一轮生效），`restarted: true` 的含义改为「运行时已重配置」（注释写明）；`agent:updateDefinition` 的 `stoppedInstanceIds` 改为空数组（不再停）。锁这些形状的既有用例按新语义改断言（从「stopAgentRuntime 被调」改为「reconfigureMemberRuntime 被调、stopAgentRuntime 未被调」）。
 
@@ -105,8 +105,8 @@ export async function reconfigureTeamRuntime(teamId: string): Promise<void>;
 | `reconfigure` 误杀在跑回合正在用的常驻条目 | 借用计数 + `acquire` 对「旧代际且计数 > 0」只跳过不销毁；用例锁 |
 | `reconfigure` 与在途 `warm()` 竞态 → 旧代际条目漏清 | 代际在 spawn 开始时捕获 + `reconfigure` 先等在途 `warm` 再清；用例锁 |
 | 并发停止撞上在途 `reconfigure` / `warm` → 幽灵进程 | `destroyAll()` 终态化（`disposed`），晚到子进程立即 kill；注册表每个 `await` 后复核池仍在册；用例锁 |
-| 停用插件后被旧代际在跑回合复活 MCP | 停用与重载仍走停机（D9）；桥侧拒绝拉起留作后续 |
-| 误把真正的停止改成重配置（成员移除 / 删除定义 / 停用插件） | 调用点按 §3.3 规则逐个分类；既有停止用例不动 |
+| 停用插件后被旧代际在跑回合复活 MCP | `getOrStartMcp` 的插件守卫（MCP 按需启动唯一入口）+ 停用时同步逐出该插件全部 MCP 的池条目（D9 修订）；插件工具 / 技能在旧代际回合内仍可用到回合结束——见 D9 的撤销边界 |
+| 误把真正的停止改成重配置（成员移除 / 删除定义） | 调用点按 §3.3 规则逐个分类；既有停止用例不动 |
 | 第一个新回合冷启动（Windows 数秒） | 可接受（比等长任务好）；`reconfigure` 返回后后台补预热 |
 
 ## 7. 回归锁
@@ -120,7 +120,7 @@ export async function reconfigureTeamRuntime(teamId: string): Promise<void>;
 7. 回合在跑时重配置：该回合的子进程未被 kill，跑完归还后销毁；下一回合拿到新代际且 `runtimeConfig` 为新配置。
 8. 自改类 op 立即重配置、不再有归零边沿等待（`resource-ops` 两处）；`'next-turn'` 返回值不变。
 9. 成员能力 / 模型变更、workspace 配置变更三条路径不再 `stopAgentRuntime`：在跑回合不中断、`last_running` 不变。
-10. 插件停用 / 重载仍停（既有用例保持绿）；默认 agent 切换不再重启任何运行时。
+10. 插件停用 / 重载改为失效池 + 重配置（`stopAgentRuntime` 未被调；`invalidateMcpByName` / `stopMcp` 先于重配置；桥侧守卫拒绝拉起已停用插件的 MCP——`tests/plugin/plugin-mcp-guard.test.ts` 含真池闭环锁与阴性对照）；默认 agent 切换不再重启任何运行时。
 11. 成员移除 / 定义删除 / 团队解散 / 用户停止仍停（既有用例保持绿）。
 12. `runner-lookup-lock` 与空闲回收用例保持绿；删除的机制无残留引用（grep 锁）。
 
@@ -143,7 +143,7 @@ export async function reconfigureTeamRuntime(teamId: string): Promise<void>;
 - D6 `WarmPool.destroyAll()` 是终态（`disposed`）：晚到子进程立即 kill、不入池。
 - D7 `reconfigure()` 在代际已换、空闲旧代际已清后即返回；补预热在后台。
 - D8 删除「切换默认 agent 时重启运行时」——该标志自 v25 起不进 `AGENT_CONFIG`，重启无效果。
-- D9 ~~插件停用 / 重载保留停机路径~~ **已被取代（2026-12-02，分支 `fix/post-merge-minors` T4）**：`getOrStartMcp`（MCP 按需启动的唯一入口：mcp:start / spawner 桥 / callTool 池 miss 全经它）增加插件守卫——`config.source === 'plugin'` 且所属插件在该 workspace 停用 → 拒绝拉起。守卫到位后，插件停用 / 重载从「停机重建」改为「先失效 MCP 池、再逐成员池内重配置」；撤销语义仍立刻成立（旧代际在跑回合的 MCP 调用被守卫拒绝、现有连接已被失效）。
+- D9 ~~插件停用 / 重载保留停机路径~~ **已被取代（2026-12-02，分支 `fix/post-merge-minors` T4）**：`getOrStartMcp`（MCP 按需启动的唯一入口：mcp:start / spawner 桥 / callTool 池 miss 全经它）增加插件守卫——`config.source === 'plugin'` 且所属插件在该 workspace 停用 → 拒绝拉起。守卫到位后，插件停用 / 重载从「停机重建」改为「先失效 MCP 池、再逐成员池内重配置」。**撤销语义的边界（整分支评审核实，用户须知）**：MCP（守卫 + 逐出）、hooks（`removePluginHooks`）、service（`stopPluginService`）在停用瞬间撤销；**插件工具与插件技能在旧代际在跑回合内仍可执行到该回合结束**（`pluginTools` / 插件 skills 在 spawn 时定型，回合开始时子进程内 `require`，无逐次启停复核）——改前的停机重建会立刻打断该回合。这是「改配置不停机」的有意取舍；若用户要求停用时立刻撤销工具，`rebuildWorkspaceRuntimes` 加 `mode: 'stop' | 'reconfigure'`、停用方向保留 `stopAgentRuntime({kind:'member'})`（代价是重新引入杀在跑回合）。
 - D10 LLM 可见的工具结果字段保持原名原值（`restarted` / `'next-turn'` / `effectiveFrom`），`stoppedInstanceIds` 改为空数组；既有锁形状的用例按新语义改断言。
 - D11（可选，待用户定）workspace 级能力分配增删（`allocation:add/remove`）今天不触发任何刷新、要等冷启动才生效；可顺手接 `reconfigureWorkspaceRuntime(workspaceId)`，让 Layer 2 也是下一轮生效。（用户 2026-12-02 裁定：按推荐做。）
 
@@ -157,5 +157,5 @@ export async function reconfigureTeamRuntime(teamId: string): Promise<void>;
 - D18 `agent:updateDefinition` 的重配置改为 fire-and-forget（与 `team:addCapability` 同款），返回候选清单；自改工具调用仍 `await`（保证 `'next-turn'` 为真）。
 - D19 重算失败时结果形状如实：`reconfigureScopeRuntime` 返回成败、`reconfigureMemberRuntime` 返回失败的作用域键；`resource-ops` 在失败非空时附 `notice`（D10 允许加字段）——此前 `restarted: true` / `'next-turn'` 在 keytar 失败或 def 无 provider 时会对 agent 说谎。
 - D20 串行链环加结构性防御（`.then(runIt, runIt)`），不再依赖被调方的 catch-all 才不断链。
-- D21 **触发源扩展**（2026-12-02，T3）：技能更新（`opUpdateSkill`）、MCP 更新（`opUpdateMcp` 含 OAuth 401 已写入出口）、供应商更新（`provider:update`）、成员 API key override（`agent:setMemberApiKeyOverride`）、设置界面编辑 MCP（`resource:updateMcpEntry`）写成功后均接 `reconfigureAllRunningMembers()` / `reconfigureMemberRuntime()`（fire-and-forget + 部分失败汇总 warn）；`update_skill` 工具描述同步为「已自动重配置、下一轮生效、无需重启」。第二批（技能上传安装 / git 导入 / 市场安装器）见 D22。
-- 已知限制（留后续）：**「覆盖归还」不顶掉有借者的条目未实现**（整分支复审记录）：A、B 共借旧代际常驻 R1（计数 2）→ reconfigure 跳过 R1 → C `acquire` 只得冷启动 R2（新代际）→ C 归还 R2 时「覆盖归还」把 R1 条目连计数一起删掉、R2 入表 → A 归还 R1 时已不是当前条目、代际判定重新变成「销毁 R1」→ 杀掉仍在跑的 B。布尔版本同样成立（且更糟），非本设计引入；后续可改为「覆盖归还不顶掉 `borrowCount > 0` 的条目」或按 runtime 身份单独记借用表。其余已知限制：`agent:updateDefinition` 只改 name / description / icon 时仍会重配置（未按字段 diff）；`updateSkill` / `updateMcpEntry` / 供应商 key 与 baseUrl 编辑 / `setMemberApiKeyOverride` 仍靠冷启动生效（不在 §3.3 触发源清单）；停用插件的桥侧「禁用插件的 MCP 拒绝拉起」未做（停用仍停机）；`buildMemberRuntimeOpts` 的调用期动态 import 是为稳住测试物化次序的纪律，结构性解法是迁出 `start-chain`；`reconfigureInstanceRuntimes`（`crud.ts`）与 `reconfigureTeamRuntime` / `reconfigureWorkspaceRuntime` 丢弃失败清单——「其它运行实例」的部分失败只体现在计数上、结果里看不到（不谎报成功，但离 D19 的「如实」差半步）。
+- D21 **触发源扩展**（2026-12-02，T3）：技能更新（`opUpdateSkill`）、MCP 更新（`opUpdateMcp` 含 OAuth 401 已写入出口）、供应商更新（`provider:update`）、成员 API key override（`agent:setMemberApiKeyOverride`）、技能上传安装（`skill/zip-uploader.ts`，含部分落盘也触发）、git 导入（`skill/git-import.ts`）、市场安装器（`marketplace/installer.ts`）写成功后均接 `reconfigureAllRunningMembers()` / `reconfigureMemberRuntime()`（fire-and-forget + 部分失败汇总 warn）；`update_skill` 工具描述同步为「`needsRestart` 为兼容字段、恒无需重启、已发起重配置」。**MCP 连接字段编辑（设置界面两条写路径与 `opUpdateMcp`）不接重配置**（整分支评审修订）：AGENT_CONFIG 里与 MCP 相关的只有 `mcpNames`，编辑 transport / url / headers 不改变它，真正生效的是池驱逐（`evictMcpByName` / `updateMcpEntry` 内）——接重配置只会抬一次无效代际、杀掉全部空闲预热进程。
+- 已知限制（2026-12-02 `fix/post-merge-minors` 分支收尾口径）：已解决——「覆盖归还」不顶掉有借者的条目（T1，连带无借者的旧条目改销毁不再留孤儿）；四条「仍靠冷启动生效」的写路径与第二批（技能上传 / git 导入 / 市场安装器）全部接入重配置（T3 / T6，D21）；停用插件的桥侧守卫（T4，D9）；`buildMemberRuntimeOpts` 迁出为叶子模块 `member-runtime-opts.ts`（T6，调用期动态 import 纪律随之删除）；聚合入口丢弃失败清单（T2）；会话列表团队名改 JOIN、链止损单次 get、常驻判定按作用域、store 三 action 单测（T5 / T6）。**仍留后续**：`agent:updateDefinition` 只改 name / description / icon 时仍会重配置（未按字段 diff）；全量重配置在循环调用方（市场安装器逐包、镜像落装逐 slug）无尾沿合并；`hub/mirror-applier` 的启用方向（修复波并入）；停用后旧代际回合内插件工具 / 技能仍可用到回合结束（D9 的边界，待用户裁定）；成员 / 定义级 `CapabilityTabs` 同款候选池滤法可能有隐形引用；`update_mcp` 未限制 custom 源、`setMcpEnabled` 不触发重配置。

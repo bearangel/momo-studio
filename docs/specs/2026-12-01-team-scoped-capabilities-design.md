@@ -377,8 +377,8 @@ CREATE INDEX idx_sessions_team ON sessions(team_id);
 
 实施后带着的已知限制（整分支评审登记、留待后续）：
 - 成员级换芯（自改类 op）在「任一作用域归零」时全停：agent 在快速会话里自改能力，会 mid-turn 打断它在本团队会话里的在途任务（任务转 paused 可恢复）。与 §4.7 接受的代价同性质；后续可改为「全部活作用域都空闲」再排干。
-- `AgentRunner.hasWaitingDispatchWork` 按实例全库查：基础作用域的子进程会因同实例在团队会话里有等待中的链 / 未闭合周期而保持常驻——只多占资源，不影响正确性。
+- ~~`AgentRunner.hasWaitingDispatchWork` 按实例全库查~~ 已随 `fix/post-merge-minors` T6 解决：按 `AgentRunner.teamId` 作用域过滤（基础 `IS NULL`、团队 `= ?`、`undefined` 保持全量供旧构造），基础与团队作用域各有正反向常驻锁。
 - ~~孤儿能力引用不可见不可移除（D22）~~ 已随 `fix/post-merge-minors` T5 解决（见 D22）。残留（既有、留后续）：成员 / 定义级的 `CapabilityTabs` 同款候选池滤法，插件停用的 MCP 大概率有同款隐形引用；候选拉取失败时已选项不可见（重开弹窗即恢复）。
-- `lookupTeamName` 在会话列表里逐挂团会话点查（挂团会话少、无团会话不查库）；`agent.store` 的三个新 action 无直接单测（转发与错误上抛只靠同模式兄弟函数的既有覆盖）；`settleChainsOnAgentStop` 每条链 `dispatchRegistry.get` 两次。
+- ~~`lookupTeamName` 逐会话点查；`agent.store` 三个 action 无单测；`settleChainsOnAgentStop` 每链两次 `get`~~ 均已随 `fix/post-merge-minors` T5 / T6 解决（会话列表改 `LEFT JOIN teams`；store 三 action 有转发 / 刷新 / 错误上抛断言；每链单次 `get`）。
 - 任何停止路径与 `routeUserChat` 取到旧 runner 后跨过一次停止，旧池的 `acquire` 会冷启动一个不在注册表里的子进程（靠常驻空闲计时器兜底回收）——既有暴露面，非本设计引入。
 - 立即换芯经 `stopAgentRuntime({kind:'scope'})` 会把并发闸门里排队未开跑的链一并落定（回执「可续派」，续派即带新能力）。
