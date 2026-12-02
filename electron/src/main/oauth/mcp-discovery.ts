@@ -283,7 +283,7 @@ async function resolveViaDiscovery(
   if (hit === null) {
     throw failWithTrace(
       'discovery_failed',
-      '无法找到这个服务器的 OAuth 配置信息。若管理员给过授权服务器元数据地址，填到「高级：OAuth 设置」里；也可以把下面的结果发给管理员',
+      '无法找到这个服务器的 OAuth 配置信息。若管理员给过授权服务器元数据地址，填到 OAuth 设置的「授权服务器元数据地址」；也可以把下面的结果发给管理员',
       trace,
     );
   }

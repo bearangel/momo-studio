@@ -531,6 +531,13 @@ describe('MCP 注册策略三级（预注册 / 复用 / 动态）', () => {
     await expect(failing).rejects.toMatchObject({
       message: expect.stringContaining('http://127.0.0.1:48484/callback'),
     });
+    // 文案去界面名（2026-12-02 P3）：新建面没有「高级：OAuth 设置」，指向改成「OAuth 设置的 Client ID」
+    await expect(failing).rejects.toMatchObject({
+      message: expect.stringContaining('填到 OAuth 设置的 Client ID'),
+    });
+    await expect(failing).rejects.toMatchObject({
+      message: expect.not.stringContaining('高级：OAuth 设置'),
+    });
   });
   it('填了回调地址覆盖、无注册端点且未填 Client ID：指引给覆盖地址', async () => {
     const port = await freePort();

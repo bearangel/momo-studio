@@ -361,7 +361,7 @@ async function attachClient(
     //（覆盖归一值，缺省默认 48484）——不是本次动态 attempt 的随机监听地址
     throw failWithTrace(
       'registration_failed',
-      '该授权服务器不支持自动注册。请向管理员申请预注册的 Client ID，填到「高级：OAuth 设置」；登记时回调地址用 ' +
+      '该授权服务器不支持自动注册。请向管理员申请预注册的 Client ID，填到 OAuth 设置的 Client ID；登记时回调地址用 ' +
         effectiveCallbackUri(settings ?? { redirectUri: '' }),
       trace,
     );

@@ -212,7 +212,7 @@ describe('resolveMcpAuthorization / resourceMetadataCandidates / probeMcpChallen
     // 首行是给用户的指引文案
     const lines = failure.message.split('\n');
     expect(lines[0]).toContain('无法找到这个服务器的 OAuth 配置信息');
-    expect(lines[0]).toContain('高级：OAuth 设置');
+    expect(lines[0]).toContain('OAuth 设置的「授权服务器元数据地址」');
     // 三条候选逐条在列，且各自带结果（HTTP 404）
     expect(lines.filter((line) => line.includes('资源元数据候选')).map((line) => line.replace(base, ''))).toEqual([
       '「资源元数据候选：/.well-known/oauth-protected-resource/nothing/here → HTTP 404」',

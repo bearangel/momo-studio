@@ -1,7 +1,7 @@
 // electron/src/main/oauth/mcp-registration.ts
 //
 // MCP OAuth 客户端注册策略三级（spec 2026-11-30 §8.2）：
-//   1. 预注册——「高级：OAuth 设置」填了 Client ID：直接用；回调地址取覆盖值或默认值；
+//   1. 预注册——「OAuth 设置」填了 Client ID：直接用；回调地址取覆盖值或默认值；
 //      有 Client Secret 则走 client_secret_post。
 //   2. 复用——同 issuer + resource 有已登记回调地址的历史连接（预注册来源的连接不
 //      参与复用）：沿用它的客户端与回调地址，secret 从旧连接的密钥环键取。
@@ -39,6 +39,15 @@ export interface RegistrationPlan {
 /** MCP 默认回调地址（DEFAULT_MCP_CALLBACK_PORT，spec §8.4） */
 export function defaultMcpCallbackAddress(): McpCallbackAddress {
   return { host: '127.0.0.1', port: DEFAULT_MCP_CALLBACK_PORT, path: '/callback' };
+}
+
+/**
+ * 默认回调地址的完整 URI（界面默认值唯一来源，经 oauth:getMcpOAuthDefaults 下发）。
+ * 经 effectiveCallbackUri({ redirectUri: '' }) 取值——无覆盖时正是默认地址，与
+ * registration_failed 指引文案里的回调地址同一条推导，不另抄一份字面量。
+ */
+export function defaultMcpCallbackUri(): string {
+  return effectiveCallbackUri({ redirectUri: '' });
 }
 
 /**

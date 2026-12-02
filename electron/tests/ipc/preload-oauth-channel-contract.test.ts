@@ -39,6 +39,16 @@ describe('oauth 通道契约', () => {
     expect(types).toContain('interface McpOAuthClientConfigView extends McpOAuthClientConfig');
   });
 
+  it('默认回调地址只读通道两侧都有，且 renderer 类型面声明了对应方法', () => {
+    const main = extractChannels(read('electron/src/main/oauth/ipc.handlers.ts'));
+    expect(main).toContain('oauth:getMcpOAuthDefaults');
+    const preload = read('electron/src/preload/index.ts');
+    expect(preload).toContain('oauth:getMcpOAuthDefaults');
+    const types = read('renderer/src/ipc/types.d.ts');
+    expect(types).toContain('getMcpOAuthDefaults(): Promise<McpOAuthDefaults>');
+    expect(types).toContain('interface McpOAuthDefaults');
+  });
+
   it('IPC 层注册了授权失败监听，且失败载荷带 detail', () => {
     const src = read('electron/src/main/oauth/ipc.handlers.ts');
     expect(src).toContain('setAuthorizationFailureListener(');
