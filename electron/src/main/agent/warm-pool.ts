@@ -287,6 +287,12 @@ export class WarmPool {
    * release 销毁（实施裁定 1：保内存上限，续跑靠冷启动 + history_prefix）。
    */
   releaseResident(agentId: string, runtime: WarmRuntime): void {
+    // 终态池不再接收归还（规则 5）：在跑回合越过 destroyAll 归还的子进程直接
+    // 销毁、不入表，防孤儿（两表已清空，任何路径都不会再读它）
+    if (this.disposed) {
+      this.release(runtime);
+      return;
+    }
     // 规则 4（设计 §3.1）：旧代际 runtime 归还即销毁——不放回常驻表。旧代际
     // 子进程的配置已过时，复用会让下一回合跑在旧配置上（设计 §6「旧代际泄漏」
     // 防线：换配置后在跑回合借走的子进程从这里收口）
@@ -406,7 +412,10 @@ export class WarmPool {
     // 已由 warm() 的调用方各自拿到）
     await Promise.allSettled([...this.warming.values()]);
     if (this.disposed) return; // 等待期间被 destroyAll——终态池止步，不再清理 / 补预热
-    // 换芯时有活动条目的全部 agentId（含只有常驻 / 只有在途 warming 的）——第 4 步补预热用
+    // 换芯时有活动条目的全部 agentId（含只有常驻 / 只有在途 warming 的）——
+    // 第 4 步逐 agent 补回该 agent 的预热位（原常驻已在第 3 步销毁，进程数净
+    // 持平）。键集不要收窄成只遍历 pools.keys()：本仓每池一个 agentId，
+    // 「只有常驻」的 agentId 同样需要补回预热位
     const scopeIds = new Set<string>([
       ...this.pools.keys(),
       ...this.residents.keys(),

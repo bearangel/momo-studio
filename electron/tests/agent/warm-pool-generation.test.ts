@@ -67,6 +67,7 @@ describe('WarmPool 配置代际', () => {
     expect(g.calls[0]!.child.kill).toHaveBeenCalledTimes(1);
     expect(g.calls[1]!.child.kill).toHaveBeenCalledTimes(1);
     expect(residentRt.child.kill).toHaveBeenCalledTimes(1);
+    expect(pool.residentCount()).toBe(0); // 未借出常驻一并清出常驻表
     // 后台补预热完成 → 池里有新代际条目，acquire 拿到 gen 1
     g.calls[2]!.open();
     g.calls[3]!.open();
@@ -205,5 +206,34 @@ describe('WarmPool 配置代际', () => {
     expect(g.calls[0]!.child.kill).toHaveBeenCalledTimes(1);
     expect(pool.size('agent-a')).toBe(0); // pools 为空
     await expect(pool.acquire('agent-a')).rejects.toThrow(/已销毁/);
+  });
+
+  // 锁 5b：冷启动 acquire 的 await 后 disposed 复核（评审 Important 1）——用户在
+  // 首回合冷启动途中点停止（executeTask 挂在 acquire 上）时，晚到的 child 必须
+  // 立即销毁、绝不外发，acquire 本身以「已销毁」拒绝
+  it('锁 5b：冷启动 acquire 挂起时 destroyAll——晚到的 child 被 kill 不入池，acquire 抛「已销毁」', async () => {
+    const g = gatedSpawn();
+    const pool = new WarmPool({ spawn: g.spawn });
+    const p = pool.acquire('agent-a'); // 冷启动挂在 gated spawn 上
+    await vi.waitFor(() => expect(g.calls.length).toBe(1));
+    pool.destroyAll(); // 终态化（acquire 仍在途）
+    g.calls[0]!.open(); // 放开 → 晚到 child
+    await expect(p).rejects.toThrow(/已销毁/); // acquire 本身拒绝，绝不外发
+    expect(g.calls[0]!.child.kill).toHaveBeenCalledTimes(1); // 晚到 child 立即销毁
+    expect(pool.size('agent-a')).toBe(0); // 不入池
+  });
+
+  // 锁 5c：终态池不接收归还（评审 Important 2）——在跑回合越过 destroyAll
+  // 归还的子进程直接销毁，防孤儿
+  it('锁 5c：destroyAll 后 releaseResident 直接销毁、不入常驻表', async () => {
+    const g = gatedSpawn();
+    const pool = new WarmPool({ spawn: g.spawn });
+    const first = pool.acquire('agent-a'); // 冷启动 k0（在跑回合持有中）
+    g.calls[0]!.open();
+    const rt = await first;
+    pool.destroyAll(); // 终态化（rt 仍在回合手上）
+    pool.releaseResident('agent-a', rt); // 越过 destroyAll 归还
+    expect(rt.child.kill).toHaveBeenCalledTimes(1); // 直接销毁，防孤儿
+    expect(pool.residentCount()).toBe(0); // 不入表
   });
 });
