@@ -91,27 +91,28 @@ function normalizeScope(scope: string): string {
   return trimmed.split(/\s+/).join(' ');
 }
 
-/** 回调地址覆盖准入——镜像主进程 parseLoopbackRedirectUri 的判定，只返回是否通过：
+/** 回调地址覆盖解析——逐行照抄主进程 parseLoopbackRedirectUri（mcp-client-config.ts）：
  *  仅接受 http://127.0.0.1:端口/路径 或 http://localhost:端口/路径
- *  （主机只认这两个字面量，含 IPv6 回环 [::1] 也不行；端口必填且为 1–65535 的整数；
- *  无查询、无片段、无用户名密码）。解析失败即非法。 */
-function isLoopbackRedirectUri(redirectUri: string): boolean {
+ *  （主机只认这两个字面量、转小写，含 IPv6 回环 [::1] 也不行；端口必填且为 1–65535 的整数；
+ *  无查询、无片段、无用户名密码；路径为空补 `/`）。解析失败（含非法串）返回 null。 */
+function parseLoopbackRedirectUri(redirectUri: string): { host: '127.0.0.1' | 'localhost'; port: number; path: string } | null {
   let parsed: URL;
   try {
     parsed = new URL(redirectUri);
   } catch {
-    return false;
+    return null;
   }
-  if (parsed.protocol !== 'http:') return false;
+  if (parsed.protocol !== 'http:') return null;
   const host = parsed.hostname.toLowerCase(); // WHATWG URL 已把主机转小写，这里再兜一道
-  if (host !== '127.0.0.1' && host !== 'localhost') return false;
-  if (parsed.port === '') return false; // 缺端口（如 http://127.0.0.1/callback）不接受
+  if (host !== '127.0.0.1' && host !== 'localhost') return null;
+  if (parsed.port === '') return null; // 缺端口（如 http://127.0.0.1/callback）不接受
   const port = Number(parsed.port);
-  if (!Number.isInteger(port) || port < 1 || port > 65535) return false;
-  if (parsed.search !== '' || parsed.hash !== '') return false;
-  if (parsed.username !== '' || parsed.password !== '') return false;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  if (parsed.search !== '' || parsed.hash !== '') return null;
+  if (parsed.username !== '' || parsed.password !== '') return null;
   const path = parsed.pathname === '' ? '/' : parsed.pathname;
-  return path.startsWith('/');
+  if (!path.startsWith('/')) return null;
+  return { host, port, path };
 }
 
 /** 逐字段镜像校验。空串即「未设置」不报错；长度与形态规则照抄主进程
@@ -125,10 +126,10 @@ export function validateMcpOAuthDraft(draft: McpOAuthDraft): McpOAuthDraftErrors
   // 主进程折叠连续空白后只查长度、从不因空白形态报错——镜像同一口径：
   // 连续空格 / 首尾空白不算错，只有归一后超长才报错
   if (normalizeScope(draft.scope).length > 1024) {
-    errors.scope = 'Scope 不能超过 1024 个字符，且用空格分隔、不能有空项';
+    errors.scope = 'Scope 不能超过 1024 个字符';
   }
   const redirectUri = draft.redirectUri.trim();
-  if (redirectUri !== '' && !isLoopbackRedirectUri(redirectUri)) {
+  if (redirectUri !== '' && parseLoopbackRedirectUri(redirectUri) === null) {
     errors.redirectUri = '回调地址覆盖必须是 http://127.0.0.1:端口/路径 或 http://localhost:端口/路径';
   }
   const metadataUrl = draft.authServerMetadataUrl.trim();
@@ -138,17 +139,22 @@ export function validateMcpOAuthDraft(draft: McpOAuthDraft): McpOAuthDraftErrors
   return errors;
 }
 
-/** 生效回调地址：覆盖值 trim 后非空用覆盖值，否则默认值（默认值单一来源是主进程
- *  oauth:getMcpOAuthDefaults 的 defaultCallbackUri） */
+/** 生效回调地址——镜像主进程 effectiveCallbackUri（mcp-registration.ts）的口径：
+ *  覆盖值可解析（回环 http 且带端口）则用归一形式 `http://主机:端口/路径`
+ *  （主机小写、前导零端口归一、无路径补 `/`），解析不了（含非法串）退回默认值。
+ *  默认值的单一来源是主进程 oauth:getMcpOAuthDefaults 的 defaultCallbackUri。 */
 export function effectiveCallbackUri(draft: McpOAuthDraft, defaultCallbackUri: string): string {
-  const override = draft.redirectUri.trim();
-  return override !== '' ? override : defaultCallbackUri;
+  const parsed = parseLoopbackRedirectUri(draft.redirectUri.trim());
+  if (parsed === null) return defaultCallbackUri;
+  return `http://${parsed.host}:${parsed.port}${parsed.path}`;
 }
 
-/** 多行错误消息拆分：首个换行之前为首行结论，其余行去掉空行后作为轨迹 */
+/** 多行错误消息拆分：按 `\r?\n` 切行、跳过空行与纯空白行——首个非空行为首行结论，
+ *  其余非空行为轨迹（CRLF 与首行前的空行都兼容；全是空行时首行为空串）。 */
 export function splitOAuthMessage(message: string): { headline: string; trace: string[] } {
-  const [headline = '', ...rest] = message.split('\n');
-  return { headline, trace: rest.filter((line) => line !== '') };
+  const nonBlankLines = message.split(/\r?\n/).filter((line) => line.trim() !== '');
+  const [headline = '', ...trace] = nonBlankLines;
+  return { headline, trace };
 }
 
 /** OAuthErrorBlock 轨迹块默认露出的行数（超出时给「展开全部」按钮） */
