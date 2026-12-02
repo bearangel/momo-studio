@@ -16,7 +16,8 @@ describe('OAuthErrorBlock（预览候选 B：多行错误块）', () => {
   });
 
   it('有换行：首行与轨迹都渲染；轨迹 ≤ 4 行无折叠按钮', () => {
-    render(<OAuthErrorBlock message="结论\n步骤一\n步骤二" />);
+    // JSX 字符串属性不处理反斜杠转义——多行消息必须走 JS 表达式传真实换行
+    render(<OAuthErrorBlock message={'结论\n步骤一\n步骤二'} />);
     const alert = screen.getByRole('alert');
     expect(alert).toHaveTextContent('结论');
     expect(alert).toHaveTextContent('步骤一');
@@ -37,6 +38,16 @@ describe('OAuthErrorBlock（预览候选 B：多行错误块）', () => {
     expect(alert).toHaveTextContent('轨迹五');
     expect(alert).toHaveTextContent('轨迹六');
     expect(screen.getByRole('button', { name: '收起' })).toBeTruthy();
+  });
+
+  it('空消息 / 全空白消息 → 不渲染 alert（空输入专项）', () => {
+    const { rerender } = render(<OAuthErrorBlock message="" />);
+    expect(screen.queryByRole('alert')).toBeNull();
+    rerender(<OAuthErrorBlock message={'   \n   '} />);
+    expect(screen.queryByRole('alert')).toBeNull();
+    // 空与非空在同一实例上往返（消息清空 ↔ 新失败到达），Hook 数量须稳定不炸
+    rerender(<OAuthErrorBlock message="回到有内容" />);
+    expect(screen.getByRole('alert')).toHaveTextContent('回到有内容');
   });
 
   it('换了一条消息又折叠回去：展开态在 message 变化后复位为折叠', () => {

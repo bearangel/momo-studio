@@ -16,14 +16,19 @@ interface Props {
   className?: string;
 }
 
-export function OAuthErrorBlock({ message, className }: Props): JSX.Element {
-  const { headline, trace } = splitOAuthMessage(message);
+export function OAuthErrorBlock({ message, className }: Props): JSX.Element | null {
   const [expanded, setExpanded] = useState(false);
 
   // 换了一条消息（新一轮失败的轨迹覆盖旧轨迹）后折叠回去，旧展开态不带给新消息
   useEffect(() => {
     setExpanded(false);
   }, [message]);
+
+  // 空消息（含全空白）不渲染空壳红框。守卫放在全部 Hook 之后：
+  // 同一实例上 message 在空 ↔ 非空间切换时 Hook 数量保持稳定（Hooks 规则）
+  if (message.trim() === '') return null;
+
+  const { headline, trace } = splitOAuthMessage(message);
 
   const collapsible = trace.length > TRACE_COLLAPSED_LINES;
   const visibleTrace = expanded ? trace : trace.slice(0, TRACE_COLLAPSED_LINES);
@@ -42,9 +47,11 @@ export function OAuthErrorBlock({ message, className }: Props): JSX.Element {
       </div>
       {trace.length > 0 && (
         <div
+          // 行高 1.6 是预览 .trace 定值（12px / 1.6 ≈ 19.2px/行）；折叠上限 89px
+          // 恰容 4 行 + 上下 padding 12px（4 × 19.2 + 12 = 88.8）——长行换行超出仍由它裁
           className={cn(
-            'whitespace-pre-wrap break-all rounded bg-surface-2 px-2 py-1.5 font-mono text-xs text-secondary',
-            !expanded && 'max-h-[84px] overflow-hidden',
+            'whitespace-pre-wrap break-all rounded bg-surface-2 px-2 py-1.5 font-mono text-xs leading-[1.6] text-secondary',
+            !expanded && 'max-h-[89px] overflow-hidden',
           )}
         >
           {visibleTrace.join('\n')}
