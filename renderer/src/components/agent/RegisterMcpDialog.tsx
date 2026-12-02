@@ -15,10 +15,12 @@
 // 就地完成 beginAuthorizationForMcp + AuthorizeDialog，成功后重试 mcp.start。
 // Task 8（MCP OAuth 界面 P3，预览 v2 §1）：远程态 URL 下方加「认证方式」选择器
 // （无/OAuth，Segmented 同款）——选 OAuth 出预注册字段组（McpOAuthFieldSet）、
-// 按钮变「注册并授权」；设置随表单一次提交：镜像校验先行（有错落字段下方、
-// 不发任何请求）→ 注册/覆盖更新 → setMcpClientConfig（草稿全空不保存；被拒 →
-// OAuthErrorBlock、不启动）→ mcp.start。已绑定编辑态认证方式只读（绑定即 OAuth），
-// 字段组由认证区块的「高级：OAuth 设置」接管。401 横幅路径不变（Task 9 叠加）。
+// 按钮变「注册并授权」；设置随表单一次提交：镜像校验先行（有错清旧表单级错误、
+// 落字段下方、不发任何请求）→ 注册/覆盖更新 → setMcpClientConfig（草稿全空不保存；
+// 被拒 → OAuthErrorBlock、不启动）→ mcp.start。切换传输复位 OAuth 态（切回本地
+// 清 authMode/草稿/错误，按钮与保存判定再各加一道传输门做纵深防御）。已绑定编辑态
+// 认证方式只读（绑定即 OAuth），字段组由认证区块的「高级：OAuth 设置」接管。
+// 401 横幅路径不变（Task 9 叠加）。
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ipc } from '../../ipc/client';
 import { isSupportedRemoteUrl } from '../../lib/mcp-json';
@@ -213,6 +215,11 @@ export function RegisterMcpDialog({
       setCommand(''); setArgsText(''); setCwd(''); setEnvRows([{ key: '', value: '' }]);
     } else {
       setUrl(''); setHeaderRows([{ key: '', value: '' }]);
+      // OAuth 态属远程态（控制器裁定 2026-12-02）：切回本地一并复位——切回远程
+      // 从「无」开始，与 URL 等字段被清空同款（防脏草稿残留在不可见处误提交）
+      setAuthMode('none');
+      setOauthDraft(EMPTY_MCP_OAUTH_DRAFT);
+      setOauthErrors({});
     }
   };
 
@@ -243,11 +250,13 @@ export function RegisterMcpDialog({
     if (!valid) return;
     const trimmedName = name.trim();
     const targetName = edit ? edit.name : trimmedName;
-    // Task 8：镜像校验先行——OAuth 模式且有错 → 落字段下方并返回（不发任何请求，含同名预检）
+    // Task 8：镜像校验先行——OAuth 模式且有错 → 落字段下方并返回（不发任何请求，含同名预检）。
+    // 返回前清掉旧的表单级错误：字段级红字才是可操作的，两路错误不同现
     if (authMode === 'oauth') {
       const fieldErrors = validateMcpOAuthDraft(oauthDraft);
       if (Object.keys(fieldErrors).length > 0) {
         setOauthErrors(fieldErrors);
+        setError(null);
         return;
       }
       setOauthErrors({});
@@ -288,8 +297,9 @@ export function RegisterMcpDialog({
         await ipc.resource.registerMcp({ name: trimmedName, ...payload });
       }
       // Task 8：OAuth 预注册设置随表单一次保存（注册/覆盖成功之后、启动之前）。
+      // 传输门是纵深防御：switchTransport 切回本地已复位 OAuth 态，这里再挡一道。
       // 草稿全空（选了 OAuth 但什么都没填）不保存；保存被拒 → OAuth 错误块、不启动
-      if (authMode === 'oauth' && !draftIsBlank(oauthDraft)) {
+      if (transport === 'http' && authMode === 'oauth' && !draftIsBlank(oauthDraft)) {
         try {
           await ipc.oauth.setMcpClientConfig(targetName, draftToInput(oauthDraft));
         } catch (err) {
@@ -357,8 +367,9 @@ export function RegisterMcpDialog({
       ? '确认覆盖'
       : submitting
         ? '注册中…'
-        // Task 8：新建态选了 OAuth → 按钮预告「注册并授权」（授权发起在 Task 9 叠加）
-        : authMode === 'oauth'
+        // Task 8：新建态选了 OAuth → 按钮预告「注册并授权」（授权发起在 Task 9 叠加）；
+        // 传输门防「切回本地后 authMode 残留」——switchTransport 已复位，这里再挡一道
+        : transport === 'http' && authMode === 'oauth'
           ? '注册并授权'
           : '注册并启动';
 

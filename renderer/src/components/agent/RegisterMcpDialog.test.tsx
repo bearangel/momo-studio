@@ -563,19 +563,47 @@ describe('RegisterMcpDialog — 认证方式与 OAuth 设置（Task 8）', () =>
     expect(screen.getByRole('button', { name: '注册并授权' })).toBeInTheDocument();
   });
 
-  it('镜像校验不过：不调 registerMcp，错误以 role=alert 落在回调地址覆盖下方', async () => {
+  it('镜像校验不过：不再发请求，字段红字 role=alert 在回调地址覆盖下方、旧 general 红字被清', async () => {
+    // 先制造一条 general 错误（启动失败、非 401）——校验不过时它必须被清掉：
+    // 字段级红字才是可操作的，两路错误不同现
+    mcpStart.mockRejectedValueOnce(new Error('MCP m 连接超时'));
     render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
     fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
     fireEvent.click(screen.getByRole('radio', { name: 'OAuth' }));
     fireEvent.change(await screen.findByLabelText('名称'), { target: { value: 'm' } });
     fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.example.com/mcp' } });
-    // 展开「更多设置」，把回调地址覆盖填成非回环地址（镜像校验必拒）
+    fireEvent.change(screen.getByLabelText('Client ID'), { target: { value: 'client-1' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并授权' }));
+    expect(await screen.findByText('MCP m 连接超时')).toBeInTheDocument();
+    // 再展开「更多设置」，把回调地址覆盖填成非回环地址（镜像校验必拒）→ 再提交
     fireEvent.click(screen.getByText('更多设置（Scope / 回调地址覆盖 / 授权服务器元数据地址）'));
     fireEvent.change(screen.getByLabelText('回调地址覆盖'), { target: { value: 'https://example.com/cb' } });
     fireEvent.click(screen.getByRole('button', { name: '注册并授权' }));
     const alerts = await screen.findAllByRole('alert');
     expect(alerts.map((el) => el.textContent).join('\n')).toContain('回调地址覆盖必须是');
-    expect(resourceRegisterMcp).not.toHaveBeenCalled();
+    expect(screen.queryByText('MCP m 连接超时')).toBeNull();
+    // 校验失败提前返回：第二次提交不发任何请求（两调各停在第一次的次数）
+    expect(resourceRegisterMcp).toHaveBeenCalledTimes(1);
+    expect(mcpStart).toHaveBeenCalledTimes(1);
+  });
+
+  it('远程切 OAuth 后切回本地：OAuth 态复位——按钮回「注册并启动」，提交不调 setMcpClientConfig', async () => {
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'OAuth' }));
+    // 草稿填成非空——复位必须连草稿一起清，否则提交仍带保存副作用
+    fireEvent.change(await screen.findByLabelText('Client ID'), { target: { value: 'client-1' } });
+    fireEvent.click(screen.getByRole('radio', { name: '本地（stdio）' }));
+    expect(screen.getByRole('button', { name: '注册并启动' })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('名称'), { target: { value: 'm' } });
+    fireEvent.change(screen.getByLabelText('命令'), { target: { value: 'cmd' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并启动' }));
+    await waitFor(() => expect(mcpStart).toHaveBeenCalledTimes(1));
+    expect(oauthSetMcpClientConfig).not.toHaveBeenCalled();
+    // 切回远程：从「无」重新开始（与 URL 等字段被清空一致），字段组不出现
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    expect(screen.getByRole('radio', { name: '无' })).toBeChecked();
+    expect(screen.queryByLabelText('Client ID')).toBeNull();
   });
 
   it('提交顺序：registerMcp → setMcpClientConfig(名, 草稿) → mcp.start（按 invocationCallOrder）', async () => {
