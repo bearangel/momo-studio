@@ -66,14 +66,14 @@ export async function reconfigureTeamRuntime(teamId: string): Promise<void>;
 | agent 自改能力（`resource-ops.ts` `callerRespawnOnIdle` 两处） | 登记到归零边沿，边沿上全停 | `await reconfigureMemberRuntime(instanceId)`（至少等到代际已换；在跑回合不受影响，`'next-turn'` 语义成立） |
 | 团队能力增删（`team:add/removeCapability`） | 空闲立即换芯 / busy 登记 | `void reconfigureTeamRuntime(teamId).catch(warn)` |
 | 成员能力 / 模型变更（`crud.ts:625` 改定义、`resource-ops.ts:712` 改成员 delta） | `stopAgentRuntime({kind:'member'})` 全停 + 重启基础 | `reconfigureMemberRuntime(instanceId)` |
-| **插件停用与插件重载**（`plugin/reload.ts`） | 全停 | **不变——仍停**（设计者裁定 D5：停用的撤销语义要立刻成立；旧代际在跑回合的 `mcpNames` 仍带该插件的 MCP，经子进程按需拉起会把已停用的 MCP 复活——`host-manager` 只查组⑤ `enabled`、不查插件启停。桥侧补「禁用插件的 MCP 拒绝拉起」留作后续项，补上后这两条也可改重配置） |
+| **插件停用与插件重载**（`plugin/reload.ts`） | 全停 | **不变——仍停**（设计者裁定 D9：停用的撤销语义要立刻成立；旧代际在跑回合的 `mcpNames` 仍带该插件的 MCP，经子进程按需拉起会把已停用的 MCP 复活——`host-manager` 只查组⑤ `enabled`、不查插件启停。桥侧补「禁用插件的 MCP 拒绝拉起」留作后续项，补上后这两条也可改重配置） |
 | 默认 agent 切换（`workspace/ipc.handlers.ts` `restartDefaultAgentInstance`，即原「workspace 配置变更」路径） | 全停 + 重启 | **删除这次重启**（设计者裁定 D8）：默认 agent 标志自 v25 起不进 `AGENT_CONFIG`，这次重启只为「刷新快照」、无任何效果；留着只会让最常用实例每次切换都冷启动一代 |
 | workspace 级能力分配增删（`allocation:add / remove`，Layer 2） | **今天不触发任何刷新**——改了要等下次冷启动才生效 | 可选（设计者裁定 D11，待用户定）：`reconfigureWorkspaceRuntime(workspaceId)`——对该 workspace 全部在线成员逐个重配置，让「工作空间共享能力」也是下一轮生效 |
 | 成员移除、定义删除、团队解散、用户点停止 | 停 | **不变**（仍停——这些是真正的停止） |
 
 分类规则（设计者裁定 D1）：**只有 `AGENT_CONFIG` 变了的路径走重配置；`AgentRunner` 构造参数（`agentUserId` / `workspaceId` / `workspaceDir`）变了的路径仍停**（实现时核实：这三者今天没有可变的写路径——`workspace.directoryPath` 无 UPDATE 语句；若将来加了，走停）。**撤销类变更（停用插件）仍停**（D5）。实现时逐个调用点按这条规则判定并在注释里写明。
 
-**返回契约**（设计者裁定 D9）：`resource-ops` 的 `restarted` / `effectiveFrom: 'next-turn'` / `'next-turn'` 等 LLM 可见的工具结果字段**保持原名原值**——`'next-turn'` 仍为真（下一轮生效），`restarted: true` 的含义改为「运行时已重配置」（注释写明）；`agent:updateDefinition` 的 `stoppedInstanceIds` 改为空数组（不再停）。锁这些形状的既有用例按新语义改断言（从「stopAgentRuntime 被调」改为「reconfigureMemberRuntime 被调、stopAgentRuntime 未被调」）。
+**返回契约**（设计者裁定 D10）：`resource-ops` 的 `restarted` / `effectiveFrom: 'next-turn'` / `'next-turn'` 等 LLM 可见的工具结果字段**保持原名原值**——`'next-turn'` 仍为真（下一轮生效），`restarted: true` 的含义改为「运行时已重配置」（注释写明）；`agent:updateDefinition` 的 `stoppedInstanceIds` 改为空数组（不再停）。锁这些形状的既有用例按新语义改断言（从「stopAgentRuntime 被调」改为「reconfigureMemberRuntime 被调、stopAgentRuntime 未被调」）。
 
 ### 3.4 删除的机制
 
@@ -152,4 +152,9 @@ export async function reconfigureTeamRuntime(teamId: string): Promise<void>;
 - D13 **同键重配置按运行键串行**（`scopeReconfigureChains`，后发起者赢）：并发两次重配置各自读到不同 DB 快照时，「后完成者赢」会让旧配置后写并再抬一次代际——keytar 原生调用的完成序不可控。串行后每次重算都在前一次落定后读 DB。
 - D14 `dispatchNotice` 三行 LLM 可见文案改为如实措辞（已无「重启」/「respawn」），`restarted` / `effectiveFrom` 字段名与值不变。
 - D15 `reconfigureWorkspaceRuntime` 用内联 SQL 取 `last_running = 1` 的成员（与 `listMembers` 等价，少一次 JOIN）。
-- 已知限制（留后续）：同键串行的链环靠被调方的 catch-all 不断链，没有 `.then(runIt, runIt)` 式的结构性防御；旧代际在跑回合归还前若池被 `destroyAll`，子进程由 `releaseResident` 的终态守卫销毁；停用插件的桥侧「禁用插件的 MCP 拒绝拉起」未做（停用仍停机）。
+- D16 **常驻条目的借出标记从布尔 `inUse` 改为借用计数 `borrowCount`**（整分支评审 Important 1）：并发回合可共用一个常驻子进程（既有行为保留），`acquire` 借出 +1、`releaseResident` 对当前常驻条目 −1——计数仍 > 0 时不重武装空闲计时器、不杀；最后一个借者归还时旧代际销毁、新代际重武装；`reconfigure()` 第 3 步只杀计数为 0 的条目。布尔版本在「A 借出 → B 共用 → A 先归还」的时序下会把 B 的进程暴露给空闲计时器或被 reconfigure 杀掉。
+- D17 `allocation:add/remove` 幂等重复（`changes === 0`）时跳过重配置（否则无效变更也会抬代际、杀光在线成员的预热进程）。
+- D18 `agent:updateDefinition` 的重配置改为 fire-and-forget（与 `team:addCapability` 同款），返回候选清单；自改工具调用仍 `await`（保证 `'next-turn'` 为真）。
+- D19 重算失败时结果形状如实：`reconfigureScopeRuntime` 返回成败、`reconfigureMemberRuntime` 返回失败的作用域键；`resource-ops` 在失败非空时附 `notice`（D10 允许加字段）——此前 `restarted: true` / `'next-turn'` 在 keytar 失败或 def 无 provider 时会对 agent 说谎。
+- D20 串行链环加结构性防御（`.then(runIt, runIt)`），不再依赖被调方的 catch-all 才不断链。
+- 已知限制（留后续）：`agent:updateDefinition` 只改 name / description / icon 时仍会重配置（未按字段 diff）；`updateSkill` / `updateMcpEntry` / 供应商 key 与 baseUrl 编辑 / `setMemberApiKeyOverride` 仍靠冷启动生效（不在 §3.3 触发源清单）；停用插件的桥侧「禁用插件的 MCP 拒绝拉起」未做（停用仍停机）；`buildMemberRuntimeOpts` 的调用期动态 import 是为稳住测试物化次序的纪律，结构性解法是迁出 `start-chain`。

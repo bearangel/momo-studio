@@ -220,7 +220,7 @@ CREATE INDEX idx_sessions_team ON sessions(team_id);
 
 | 动作 | 数据写入 | 对模型生效 |
 |---|---|---|
-| 团队加技能/MCP | `team_capabilities` 插行 | 该团队的**活作用域**：空闲的**立即换芯**（D15），有活跃回合的登记到它自己的归零边沿换芯（`scope` 条目，D14）；未建立的作用域首次 spawn 自然读到新能力 |
+| 团队加技能/MCP | `team_capabilities` 插行 | **〔已作废 2026-12-02：改为池内重配置，见 12-02 设计〕** 该团队的**活作用域**：空闲的**立即换芯**（D15），有活跃回合的登记到它自己的归零边沿换芯（`scope` 条目，D14）；未建立的作用域首次 spawn 自然读到新能力 |
 | 团队删能力 | 删行 | 同上 |
 | 团队成员变化 | `team_members` | 已建会话不变（快照）；新建会话按新成员 |
 | 团队解散 | 删 `teams` 行 | 先停该队全部活作用域（`{kind:'scope'}`，system 触发「团队解散」）→ `deleteTeam`（`session.team_id` 置 NULL、能力级联清空）→ 再清扫一轮停-删窗口里新懒拉起的作用域（D26）→ 下次派发按基础作用域拉起；确认文案如实披露后果（D25） |
@@ -364,16 +364,16 @@ CREATE INDEX idx_sessions_team ON sessions(team_id);
 - **D16 基础作用域的运行键 = `instanceId` 本身**（修订 §4.1 的键形状）。只有团队作用域才带 `@<teamId>`。理由：路由里既有的按实例查找在无团队会话下零改动即正确，团队作用域是纯增量。已就地修订 §4.1。
 - **D17 `create_task` 只在「所在会话挂了团队」时才落 `source_session_id`**（§6.2 第三写入点的收窄）。普通会话维持「新建执行会话」的既有行为——本设计不顺带改变所有 agent 建任务的执行会话选择。锁：`tests/im/session-team-link.test.ts`。
 - **D18 RouterService 对「会话不存在」不回落**（§4.2 原文的落实细节）：`runnerFor` 得 undefined + warn，不静默回落基础作用域；`sessions` 表不存在（只在没跑迁移的测试里出现）视为基础作用域、静默；其他读库故障 stderr 留痕后按「会话不存在」处理（先例 `runtime-roles.ts` 的 `tasksTablePresent`）。附带收紧：`routeDispatch` 的 runner 查找前移到校验之前后，未校验事件不再能触发进程拉起。既有「幽灵会话不阻塞派发」的测试夹具随新语义改为真实会话行。
-- **D14 作用域级换芯只在本作用域自己的归零边沿排干**（修订 §4.6）。任务评审发现：按成员取条目会让同成员其他作用域的归零边沿 mid-turn 杀掉正在跑的团队作用域。
-- **D15 已空闲的活作用域立即换芯**（修订 §4.6 / §6.3）。任务评审发现：只登记到归零边沿的话，空闲的团队作用域要等下一次回合结束才换芯，用户加完能力后的第一条消息会落在旧工具面上。
+- **〔已作废 2026-12-02，见 12-02 设计〕D14 作用域级换芯只在本作用域自己的归零边沿排干**（修订 §4.6）。任务评审发现：按成员取条目会让同成员其他作用域的归零边沿 mid-turn 杀掉正在跑的团队作用域。
+- **〔已作废 2026-12-02，见 12-02 设计〕D15 已空闲的活作用域立即换芯**（修订 §4.6 / §6.3）。任务评审发现：只登记到归零边沿的话，空闲的团队作用域要等下一次回合结束才换芯，用户加完能力后的第一条消息会落在旧工具面上。
 - **D19 `task/resume.ts` 续跑在执行会话行缺失时回落基础作用域**（`scopeForSession(...) ?? baseScope(...)`，与 §4.2 的「不回落」不对称）。只为保留「无执行会话的任务保持原行为」；只在会话行被删的竞态下可达；整分支评审后补了 `logger.warn` 留痕。
 - **D20 D6「运行键类型化」不实现品牌类型，以源码读取型回归锁替代**（整分支评审实录：`cycle-lifecycle.ts` 一处裸键查找漏网，团队会话硬超时的聚合注入静默失效——T6 的 grep 门禁只扫了一个文件）。替代防线：`tests/agent/runner-lookup-lock.test.ts` 递归扫 `electron/src/main/**/*.ts`，`runners.get(` / `agentRunners.get(` / `agentRunners.has(` 的出现位置必须恰好等于允许清单（`router-service` 的 `runnerFor` 内 1 处、`cycle-lifecycle` 的未注入回退 1 处、`task/resume` / `task/ipc.handlers` / `start-chain` / `init-runtime` 各 1 处）。同时 `CycleLifecycleDeps` 加可选 `runnerFor`，`RouterService.endCycle` 注入 `(s, i) => this.runnerFor(s, i)`。
 - **D21 空闲团队作用域回收**（修订 §4.4）：团队作用域归零后 10 分钟、不 busy 且无待换芯 → 销毁该作用域的 runner / pool（不发停止通知、不暂停任务）。
 - **D22 团队挂的已下线能力不过滤不告警**（更正 §5.1 原文）：MCP 未注册名作悬空引用保留、技能未安装走悬空路径；界面侧不可见不可移除——已知限制。
-- **D23 能力增删 IPC 不等待换芯**（修订 §6.3 / D15）：`team:add/removeCapability` 只 `await` DB 写，`requestRespawnForTeamScopes` 改为 fire-and-forget（失败 `logger.warn`，能力已写入、下次拉起仍读到新能力）。原因：立即换芯含子进程握手（Windows 实测单次数秒到十余秒），`await` 会让勾选框冻结。
+- **〔已作废 2026-12-02，见 12-02 设计〕D23 能力增删 IPC 不等待换芯**（修订 §6.3 / D15）：`team:add/removeCapability` 只 `await` DB 写，`requestRespawnForTeamScopes` 改为 fire-and-forget（失败 `logger.warn`，能力已写入、下次拉起仍读到新能力）。原因：立即换芯含子进程握手（Windows 实测单次数秒到十余秒），`await` 会让勾选框冻结。
 - **D24 冲突 fork 的新建执行会话复制来源会话的 `team_id`**（§6.2 预留的注意事项落实：`createNewTaskRoom` 经 `teamIdForSession(task.sourceSessionId)`）。
 - **D25 解散团队的确认文案如实披露后果**（§8 补充）：「从该团队建立的会话将失去团队附加能力，进行中的回合会被中止（任务转为暂停，可恢复）」。
-- **D26 换芯的并发停止窗口用代际计数复核**：模块级 `stopEpoch` 在每次 `stopAgentRuntime` 自增，`respawnScopeNow` 拉起前复核代际（快照取在自家 stop 之后——自家 stop 也会让代际自增）；`team:delete` 在删行后再清扫一轮 `liveScopesOfTeam`。
+- **〔已作废 2026-12-02，见 12-02 设计〕D26 换芯的并发停止窗口用代际计数复核**：模块级 `stopEpoch` 在每次 `stopAgentRuntime` 自增，`respawnScopeNow` 拉起前复核代际（快照取在自家 stop 之后——自家 stop 也会让代际自增）；`team:delete` 在删行后再清扫一轮 `liveScopesOfTeam`。
 
 实施后带着的已知限制（整分支评审登记、留待后续）：
 - 成员级换芯（自改类 op）在「任一作用域归零」时全停：agent 在快速会话里自改能力，会 mid-turn 打断它在本团队会话里的在途任务（任务转 paused 可恢复）。与 §4.7 接受的代价同性质；后续可改为「全部活作用域都空闲」再排干。
