@@ -112,48 +112,13 @@ export interface RegisterMcpInput {
 }
 
 /**
- * MCP 配置编辑两通道的入参防御：name 须非空字符串（IPC 序列化缺参/空串兜底，
+ * MCP 设置界面编辑两通道的入参防御：name 须非空字符串（IPC 序列化缺参/空串兜底，
  * 防止空名落进 service 层查库后抛出不可读的「未注册」误报）。
  */
 function assertMcpName(name: string): void {
   if (typeof name !== 'string' || name.trim() === '') {
     throw new Error('MCP 名不能为空');
   }
-}
-
-/**
- * MCP 设置界面编辑成功后的全部在线成员池内重配置（T4 §二点五及其评审补充）。
- * 覆盖 resource:updateMcpEntry（全字段编辑）与 resource:updateMcpConfig（远程
- * url/headers 编辑）两条设置界面写路径——此前只靠冷启动生效。调用方自行把关
- * 「连接字段确有变化」才调用：无改动保存不付整池重预热（与「原值重提交不驱逐
- * 池连接」同性能口径）。不放 host-manager 单点的原因：updateMcpEntryDefinition
- * 也是 agent 会话内 update_mcp 资源操作的落库点，那条路径已由 resource-ops 的
- * reconfigureAfterResourceWrite 触发（T6 起同样按 connectionChanged 门控，口径
- * 对称）——两处都挂会对同一编辑双重重配置（同键串行链保证正确，但多付一轮整池
- * 重预热）；updateRemoteMcpDefinition 则仅设置界面（resource:updateMcpConfig）
- * 可达，其重配置就在本 handler 层发起。故触发源约定收口在入口层
- * （resource-ops 出口 + 本 handler），不再下沉到 host-manager。
- * 动态 import：调用期才牵注册表——不在本模块（及其依赖方 resource:* 各单测）
- * 的求值期新增静态边（本模块经 agent/crud 本就静态可达注册表，那条既有边不
- * 因这里而扩大）。
- */
-function reconfigureAfterMcpEdit(subject: string, name: string): void {
-  void import('../agent/runtime-registry')
-    .then(({ reconfigureAllRunningMembers }) => reconfigureAllRunningMembers())
-    .then((failed) => {
-      if (failed.length === 0) return;
-      logger.warn(`${subject}后的重配置部分失败（已写入，下一轮可能仍是旧配置）`, {
-        name,
-        failedScopeCount: failed.length,
-        failedScopes: failed.slice(0, 3),
-      });
-    })
-    .catch((err) =>
-      logger.warn(`${subject}后的重配置失败（已写入）`, {
-        name,
-        error: err instanceof Error ? err.message : String(err),
-      }),
-    );
 }
 
 /** hub 安装上下文（plugin 链消费：minAppVersion 闸 + enablement 作用域——
@@ -409,15 +374,15 @@ export function registerResourceHandlers(): void {
   // resource:updateMcpConfig — 编辑已装远程 MCP 配置（P2.2 Task 6，spec §4.2）。
   // 校验（存在 / streamable_http / https）与 x-from 重组在 updateRemoteMcpConfig 内；
   // headers 仅裸模式整包覆盖、schema 可选透传落库——IPC 层不判模式，形状随 input。
-  // T4 评审补充：这是设置界面编辑 MCP 的第三条写路径（资源库远程配置编辑，前端
-  // ResourceLibraryView / McpConfigDialog）——连接字段变化时同样接池内重配置
-  //（updateRemoteMcpConfig 返回连接字段是否变化，原值重提交不触发）。
+  // 生效通道是 updateRemoteMcpConfig 内的池驱逐（连接字段变化时 evictMcpByName，
+  // 原值重提交不驱逐）。不接全量重配置（修复波 Important 1 拆除）：AGENT_CONFIG
+  // 与 MCP 相关的只有 mcpNames（只取决于 enabled 与插件启停），编辑 url/headers
+  // 重算出的配置逐字节相同——抬代际只付「全员冷启动」，是无效代际。
   ipcMain.handle(
     'resource:updateMcpConfig',
     async (_evt, name: string, input: McpConfigUpdateInput) => {
       assertMcpName(name);
-      const connectionChanged = await updateRemoteMcpConfig(name, input);
-      if (connectionChanged) reconfigureAfterMcpEdit('远程 MCP 配置编辑', name);
+      await updateRemoteMcpConfig(name, input);
     },
   );
 
@@ -437,9 +402,10 @@ export function registerResourceHandlers(): void {
     'resource:updateMcpEntry',
     async (_evt, name: string, input: McpEntryUpdateInput) => {
       assertMcpName(name);
-      const connectionChanged = await updateMcpEntry(name, input);
-      // T4 §二点五：设置界面全字段编辑接池内重配置（此前只靠冷启动生效）
-      if (connectionChanged) reconfigureAfterMcpEdit('MCP 编辑', name);
+      // 生效通道是 updateMcpEntry 内的池驱逐（连接字段变化时 evictMcpByName）。
+      // 不接全量重配置（修复波 Important 1 拆除，理由同 updateMcpConfig）：
+      // AGENT_CONFIG 只带 mcpNames，编辑连接字段重算出的配置逐字节相同。
+      await updateMcpEntry(name, input);
     },
   );
 

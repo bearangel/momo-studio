@@ -1,20 +1,29 @@
 // electron/tests/agent/config-trigger-sources.test.ts
 //
-// 触发源补全（T3，2026-12-02 池内换芯设计附录 A「已知限制」收口）：四条「改了
+// 触发源补全（T3，2026-12-02 池内换芯设计附录 A「已知限制」收口）：三条「改了
 // 配置但此前不触发重配置」的写路径接上池内重配置——
 //   1. 技能更新（resource op update_skill → reconfigureAllRunningMembers）
-//   2. MCP 更新（resource op update_mcp：正常出口 + OAuth 401 已写入出口）
-//   3. 供应商更新（provider:update IPC——apiKey / baseUrl 编辑）
-//   4. 成员 API key override（agent:setMemberApiKeyOverride IPC → 单成员重配置）
+//   2. 供应商更新（provider:update IPC——apiKey / baseUrl 编辑）
+//   3. 成员 API key override（agent:setMemberApiKeyOverride IPC → 单成员重配置）
 // 共同语义：写操作照常成功返回（返回体形状不变），重配置 fire-and-forget 后台
 // 进行；在线成员经池内换芯拿到新 AGENT_CONFIG——spawnForAgent 替身收到的
 // runtimeConfig 即新配置（旧→新的真增量：技能 / MCP 引用经成员 delta add 在
 // 注册后才挂上，初始配置确实不含）；重配置失败只 warn 留痕、写操作不回滚。
 //
+// 反向锁（修复波 Important 1，2026-12-02 整分支评审）：**MCP 连接字段编辑不接
+// 重配置**——AGENT_CONFIG 里与 MCP 相关的只有 mcpNames（只取决于 enabled 与
+// 插件启停），编辑 transport / url / headers 重算出的配置逐字节相同，真正生效
+// 通道是 updateMcpEntry / updateRemoteMcpConfig 内的池驱逐（evictMcpByName）；
+// T3/T4 曾把三条 MCP 编辑写路径接成全量重配置（reconfigureAllRunningMembers），
+// 代价是每编辑一次抬代际杀全部空闲预热进程、全员冷启动——无效代际，已拆除。
+// 触发源 2 / 5 / 6 三个 describe 据此改为「池驱逐被调 + 零新 spawn + 重配置
+// 入口未被调」的正反向锁。
+//
 // 替身边界（momo-test-rules：只替身进程边界）：spawnForAgent → 假 child（记录
 // 每次调用的 runtimeConfig）；ensureRouterService → no-op；buildMemberRuntimeOpts
-// 走真实链（只加「定向抛错」缝测失败留痕）；keychain 假后端；IPC 用
-// ipcMain.handle 捕获（测生产 handler）。任何用例都不真 spawn 子进程。
+// 走真实链（只加「定向抛错」缝测失败留痕）；evictMcpByName 包 vi.fn(真实实现)
+// （驱逐行为全真、仅记录调用事实）；keychain 假后端；IPC 用 ipcMain.handle
+// 捕获（测生产 handler）。任何用例都不真 spawn 子进程。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -143,6 +152,14 @@ vi.mock('../../src/main/agent/runtime-spawner', async (importOriginal) => {
   };
 });
 
+// host-manager 局部替身（修复波 Important 1）：evictMcpByName 包 vi.fn(真实实现)
+// ——驱逐行为全真，仅记录调用事实（「MCP 编辑 → 池已驱逐」的断言面；mcp-edit
+// 契约测试同款手法）。其余导出逐字透传，registerMcpDefinition 等真实链不受影响。
+vi.mock('../../src/main/mcp/host-manager', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/mcp/host-manager')>();
+  return { ...actual, evictMcpByName: vi.fn(actual.evictMcpByName) };
+});
+
 // RouterService lazy 启动替身（避免真 RouterService 计时器挂在测试进程上）
 vi.mock('../../src/main/agent/router-bootstrap', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
@@ -171,7 +188,7 @@ vi.mock('../../src/main/agent/member-runtime-opts', async (importOriginal) => {
 });
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
-import { registerMcpDefinition } from '../../src/main/mcp/host-manager';
+import { registerMcpDefinition, evictMcpByName } from '../../src/main/mcp/host-manager';
 import {
   setKeytarBackendForTest,
   setSecret,
@@ -352,6 +369,7 @@ beforeEach(async () => {
   startChainGate.failFor = null;
   rejectRegistry.on = false;
   warnSpy.mockClear();
+  vi.mocked(evictMcpByName).mockClear();
   __clearRuntimeRegistryForTest();
   ipcHandlers.clear();
   registerProviderHandlers();
@@ -411,13 +429,15 @@ describe('触发源 1：技能更新（update_skill → 全部在线成员池内
   });
 });
 
-// ─── 触发源 2：MCP 更新（两个成功出口） ─────────────────────────────────────
+// ─── 触发源 2：MCP 更新（两个成功出口 → 池驱逐，不接重配置）────────────────
+// 修复波 Important 1（2026-12-02 整分支评审）：update_mcp 的生效通道是
+// updateMcpEntry 内的池驱逐（evictMcpByName），不再发起全量重配置——AGENT_CONFIG
+// 只带 mcpNames，编辑连接字段重算出的配置逐字节相同，抬代际只付全员冷启动。
 
-describe('触发源 2：MCP 更新（update_mcp 两个成功出口 → 池内重配置）', () => {
-  it('正常出口：连通通过 + 落库 → 在线成员新 runtimeConfig.mcpNames 含该 MCP；runner 不变', async () => {
+describe('触发源 2：MCP 更新（update_mcp 两个成功出口 → 池驱逐，不接重配置）', () => {
+  it('正常出口：连通通过 + 落库 → 池连接被驱逐（evictMcpByName 被调）；零新 spawn', async () => {
     seedMcpRow(MCP, 'npx');
-    const baseKey = await registerOnlineBaseScope();
-    const runnerBefore = agentRunners.get(baseKey);
+    await registerOnlineBaseScope();
     setAssignmentDeltas(m1, { ...EMPTY_DELTAS, addedMcps: [MCP] });
 
     const mark = spawned.length;
@@ -436,14 +456,14 @@ describe('触发源 2：MCP 更新（update_mcp 两个成功出口 → 池内重
     };
     expect(row.command).toBe('/new/tool');
 
-    // 重配置已发起：新 spawn 记录的 mcpNames 含该 MCP（初始配置不含——真增量）
-    await vi.waitFor(() => expect(spawned.length).toBe(mark + 1), { timeout: 5000 });
-    expect(cfgOf(spawned[mark]!).mcpNames).toContain(MCP);
-    expect(cfgOf(spawned[0]!).mcpNames ?? []).toHaveLength(0);
-    expect(agentRunners.get(baseKey)).toBe(runnerBefore);
+    // 生效通道是池驱逐：evictMcpByName 被调（op 返回前已 await 落定，无需等待）
+    expect(vi.mocked(evictMcpByName)).toHaveBeenCalledWith(MCP);
+    // 不接全量重配置：flush 后台微任务后仍零新 spawn——不抬代际、不杀预热进程
+    await new Promise((res) => setTimeout(res, 50));
+    expect(spawned.length).toBe(mark);
   });
 
-  it('OAuth 401 出口：连接被挑战仍写库 → 同样接重配置（needsAuthorization 引导不变）', async () => {
+  it('OAuth 401 出口：连接被挑战仍写库 → 池连接同样被驱逐（needsAuthorization 引导不变）；零新 spawn', async () => {
     seedMcpRow(MCP, 'npx');
     await registerOnlineBaseScope();
     setAssignmentDeltas(m1, { ...EMPTY_DELTAS, addedMcps: [MCP] });
@@ -471,12 +491,13 @@ describe('触发源 2：MCP 更新（update_mcp 两个成功出口 → 池内重
     };
     expect(row.command).toBe('/new/tool');
 
-    // OAuth 出口同样接重配置：新 spawn 记录的 mcpNames 含该 MCP
-    await vi.waitFor(() => expect(spawned.length).toBe(mark + 1), { timeout: 5000 });
-    expect(cfgOf(spawned[mark]!).mcpNames).toContain(MCP);
+    // OAuth 出口同走池驱逐生效通道；不接全量重配置（零新 spawn）
+    expect(vi.mocked(evictMcpByName)).toHaveBeenCalledWith(MCP);
+    await new Promise((res) => setTimeout(res, 50));
+    expect(spawned.length).toBe(mark);
   });
 
-  it('无改动保存（连接字段同值重提交）→ 不触发重配置（T4 评审：与 IPC 侧 connectionChanged 门控对称）', async () => {
+  it('无改动保存（连接字段同值重提交）→ 不驱逐池连接、零新 spawn（原值重提交零扰动）', async () => {
     seedMcpRow(MCP, 'npx');
     await registerOnlineBaseScope();
     setAssignmentDeltas(m1, { ...EMPTY_DELTAS, addedMcps: [MCP] });
@@ -490,8 +511,9 @@ describe('触发源 2：MCP 更新（update_mcp 两个成功出口 → 池内重
       { makeClient: () => okClient },
     )) as { name: string; toolCount: number };
 
-    // 写操作照常成功（落库幂等），但零新 spawn——无效变更不抬代际、不付整池重预热
+    // 写操作照常成功（落库幂等），但零驱逐、零新 spawn——无效变更零扰动
     expect(r.toolCount).toBe(1);
+    expect(vi.mocked(evictMcpByName)).not.toHaveBeenCalled();
     await new Promise((res) => setTimeout(res, 50));
     expect(spawned.length).toBe(mark);
   });
@@ -586,38 +608,47 @@ describe('触发源 4：成员 API key override（agent:setMemberApiKeyOverride 
   });
 });
 
-// ─── 触发源 5：设置界面编辑 MCP（resource:updateMcpEntry，T4 §二点五）───────
+// ─── 触发源 5：设置界面编辑 MCP（resource:updateMcpEntry → 池驱逐，不接重配置）
 // 写路径：resource:updateMcpEntry IPC → mcp-config.updateMcpEntry → host-manager
-// updateMcpEntryDefinition（专用 UPDATE）→ 连接字段变化时池驱逐 + 全部在线成员
-// 池内重配置。与触发源 2（agent 会话内 update_mcp 资源操作，自带重配置出口）
-// 互补——设置界面编辑此前只靠冷启动生效。
+// updateMcpEntryDefinition（专用 UPDATE）→ 连接字段变化时池驱逐（evictMcpByName）。
+// 修复波 Important 1：不再发起全量重配置——AGENT_CONFIG 只带 mcpNames，编辑连接
+// 字段重算出的配置逐字节相同；本组是防回潮锁（T3/T4 曾把这条写路径接成
+// reconfigureAllRunningMembers，每编辑一次全员冷启动）。
 
-describe('触发源 5：设置界面编辑 MCP（resource:updateMcpEntry → 全部在线成员池内重配置）', () => {
-  it('编辑写库成功 → 在线成员新 runtimeConfig.mcpNames 含该 MCP；runner 不变', async () => {
+describe('触发源 5：设置界面编辑 MCP（resource:updateMcpEntry → 池驱逐，不接重配置）', () => {
+  it('编辑写库成功 → 池连接被驱逐；零新 spawn、重配置入口未被调（防回潮锁）', async () => {
     seedMcpRow(MCP, 'npx');
-    const baseKey = await registerOnlineBaseScope();
-    const runnerBefore = agentRunners.get(baseKey);
+    await registerOnlineBaseScope();
     setAssignmentDeltas(m1, { ...EMPTY_DELTAS, addedMcps: [MCP] });
+    // 缝打在 actual 命名空间的出口函数上（resource-ops 同款调用期动态 import 落点
+    // ——.catch 兜底组同手法）；spyOn 缺省透传原实现，观测不影响行为
+    const actualRegistry = await vi.importActual<typeof import('../../src/main/agent/runtime-registry')>(
+      '../../src/main/agent/runtime-registry',
+    );
+    const entrySpy = vi.spyOn(actualRegistry, 'reconfigureAllRunningMembers');
 
     const mark = spawned.length;
     const handler = ipcHandlers.get('resource:updateMcpEntry');
     expect(handler).toBeDefined();
     await handler!(null, MCP, { transport: 'stdio', command: '/new/tool', args: ['serve'], env: {} });
 
-    // 编辑照常落库（设置界面返回 void，库行 command 换新）
+    // 编辑照常落库（设置界面返回 void，库行 command 换新）；生效通道是池驱逐
     const row = getDb().prepare('SELECT command FROM mcp_definitions WHERE name = ?').get(MCP) as {
       command: string;
     };
     expect(row.command).toBe('/new/tool');
+    expect(vi.mocked(evictMcpByName)).toHaveBeenCalledWith(MCP);
 
-    // 编辑已接重配置：新 spawn 记录的 mcpNames 含该 MCP（旧代际照旧、下一轮生效）
-    await vi.waitFor(() => expect(spawned.length).toBe(mark + 1), { timeout: 5000 });
-    expect(cfgOf(spawned[mark]!).mcpNames).toContain(MCP);
-    expect(agentRunners.get(baseKey)).toBe(runnerBefore);
+    // 防回潮锁：编辑 MCP 连接字段 → reconfigureAllRunningMembers 未被调 +
+    // spawnForAgent 零新增（在线成员的池仍在册——若误接重配置必产生补预热 spawn）
+    await new Promise((r) => setTimeout(r, 50));
+    expect(spawned.length).toBe(mark);
+    expect(entrySpy).not.toHaveBeenCalled();
+    entrySpy.mockRestore();
   });
 });
 
-describe('触发源 6：资源库编辑远程 MCP（resource:updateMcpConfig → 全部在线成员池内重配置）', () => {
+describe('触发源 6：资源库编辑远程 MCP（resource:updateMcpConfig → 池驱逐，不接重配置）', () => {
   /** 预插一条远程（streamable_http）MCP 条目——updateRemoteMcpConfig 的前提行 */
   function seedRemoteMcpRow(name: string, url: string): void {
     registerMcpDefinition({
@@ -633,11 +664,14 @@ describe('触发源 6：资源库编辑远程 MCP（resource:updateMcpConfig →
     });
   }
 
-  it('改 url：写库成功 + 在线成员被池内重配置（新 spawn 记录产生、runner 不动）', async () => {
+  it('改 url：写库成功 + 池连接被驱逐；零新 spawn、重配置入口未被调（防回潮锁）', async () => {
     seedRemoteMcpRow(MCP, 'https://old.example/mcp');
-    const baseKey = await registerOnlineBaseScope();
-    const runnerBefore = agentRunners.get(baseKey);
+    await registerOnlineBaseScope();
     setAssignmentDeltas(m1, { ...EMPTY_DELTAS, addedMcps: [MCP] });
+    const actualRegistry = await vi.importActual<typeof import('../../src/main/agent/runtime-registry')>(
+      '../../src/main/agent/runtime-registry',
+    );
+    const entrySpy = vi.spyOn(actualRegistry, 'reconfigureAllRunningMembers');
 
     const mark = spawned.length;
     const handler = ipcHandlers.get('resource:updateMcpConfig');
@@ -648,21 +682,23 @@ describe('触发源 6：资源库编辑远程 MCP（resource:updateMcpConfig →
       headers: { Authorization: 'Bearer tk2' },
     });
 
-    // 编辑照常落库（设置界面返回 void，库行 url 换新）
+    // 编辑照常落库（设置界面返回 void，库行 url 换新）；生效通道是池驱逐
+    //（runtimeConfig 只带 MCP 名单，url 由子进程连接期按库行取——重配置对远程
+    // 编辑本来就是无效代际）
     const row = getDb().prepare('SELECT url FROM mcp_definitions WHERE name = ?').get(MCP) as {
       url: string;
     };
     expect(row.url).toBe('https://new.example/mcp');
+    expect(vi.mocked(evictMcpByName)).toHaveBeenCalledWith(MCP);
 
-    // 远程编辑（T4 评审补充的第三条设置界面写路径）接重配置：新 spawn 记录产生
-    // （池内换芯补预热——runtimeConfig 只带 MCP 名单，url 由子进程连接期按库行取，
-    // 故断言面是「重配置确曾发生」而非字段值变化）；runner 不动
-    await vi.waitFor(() => expect(spawned.length).toBe(mark + 1), { timeout: 5000 });
-    expect(cfgOf(spawned[mark]!).mcpNames).toContain(MCP);
-    expect(agentRunners.get(baseKey)).toBe(runnerBefore);
+    // 防回潮锁：零新 spawn + 重配置入口未被调
+    await new Promise((r) => setTimeout(r, 50));
+    expect(spawned.length).toBe(mark);
+    expect(entrySpy).not.toHaveBeenCalled();
+    entrySpy.mockRestore();
   });
 
-  it('无改动保存（url/headers 原值重提交）→ 不触发重配置（零新 spawn）', async () => {
+  it('无改动保存（url/headers 原值重提交）→ 不驱逐池连接、零新 spawn', async () => {
     seedRemoteMcpRow(MCP, 'https://old.example/mcp');
     await registerOnlineBaseScope();
     setAssignmentDeltas(m1, { ...EMPTY_DELTAS, addedMcps: [MCP] });
@@ -671,9 +707,9 @@ describe('触发源 6：资源库编辑远程 MCP（resource:updateMcpConfig →
     const handler = ipcHandlers.get('resource:updateMcpConfig');
     await handler!(null, MCP, { url: 'https://old.example/mcp', config: {}, headers: {} });
 
-    // flush 后台微任务后仍零新 spawn——与「原值重提交不驱逐池连接」同性能口径，
-    // 无改动保存不付整池重预热
+    // flush 后台微任务后仍零驱逐、零新 spawn——与「原值重提交不付重连」同性能口径
     await new Promise((r) => setTimeout(r, 50));
+    expect(vi.mocked(evictMcpByName)).not.toHaveBeenCalled();
     expect(spawned.length).toBe(mark);
   });
 });
@@ -705,29 +741,8 @@ describe('触发源失败面：重配置失败只 warn、写操作照常成功',
     expect(spawned.length).toBe(1);
   });
 
-  it('updateMcp：重算抛错 → op 照常返回成功结果、配置已落库、部分失败 warn 留痕（带 name）', async () => {
-    seedMcpRow(MCP, 'npx');
-    await registerOnlineBaseScope();
-    setAssignmentDeltas(m1, { ...EMPTY_DELTAS, addedMcps: [MCP] });
-    startChainGate.failFor = { teamId: null, message: '重算失败（测试注入）' };
-
-    const r = (await executeResourceOp(
-      'updateMcp',
-      { name: MCP, transport: newTransport },
-      WS,
-      { makeClient: () => okClient },
-    )) as { name: string; toolCount: number };
-
-    expect(r.toolCount).toBe(1);
-    const row = getDb().prepare('SELECT command FROM mcp_definitions WHERE name = ?').get(MCP) as {
-      command: string;
-    };
-    expect(row.command).toBe('/new/tool');
-    await waitForWarn('MCP 更新后的重配置部分失败');
-    const hit = warnSpy.mock.calls.find((c) => String(c[0]).includes('MCP 更新后的重配置部分失败'));
-    expect((hit?.[1] as { name?: string }).name).toBe(MCP);
-    expect(spawned.length).toBe(1);
-  });
+  // （updateMcp 的「重算抛错」用例已随 Important 1 拆除——MCP 编辑不再接重配置，
+  // 无失败面可言；池驱逐在 op 内 await，驱逐失败语义见 evictMcpByName 尽力回收。）
 
   it('provider:update：重算抛错 → handler 照常返回更新结果、供应商已写入、部分失败 warn 留痕', async () => {
     await registerOnlineBaseScope();
@@ -812,36 +827,8 @@ describe('触发源 .catch 兜底：重配置入口本身 reject（T6）', () =>
     expect(spawned.length).toBe(1);
   });
 
-  it('updateMcp：入口 reject → op 照常成功、配置已落库、兜底 warn 留痕（带 name）', async () => {
-    seedMcpRow(MCP, 'npx');
-    await registerOnlineBaseScope();
-    setAssignmentDeltas(m1, { ...EMPTY_DELTAS, addedMcps: [MCP] });
-    const actualRegistry = await vi.importActual<typeof import('../../src/main/agent/runtime-registry')>(
-      '../../src/main/agent/runtime-registry',
-    );
-    const entrySpy = vi
-      .spyOn(actualRegistry, 'reconfigureAllRunningMembers')
-      .mockRejectedValue(new Error('重配置入口整链拒绝（测试注入）'));
-
-    const r = (await executeResourceOp(
-      'updateMcp',
-      { name: MCP, transport: newTransport },
-      WS,
-      { makeClient: () => okClient },
-    )) as { name: string; toolCount: number };
-
-    expect(r.toolCount).toBe(1);
-    const row = getDb().prepare('SELECT command FROM mcp_definitions WHERE name = ?').get(MCP) as {
-      command: string;
-    };
-    expect(row.command).toBe('/new/tool');
-    await waitForWarn('MCP 更新后的重配置失败（已写入）');
-    const hit = warnSpy.mock.calls.find((c) => String(c[0]).includes('MCP 更新后的重配置失败'));
-    expect((hit?.[1] as { name?: string }).name).toBe(MCP);
-    expect(entrySpy).toHaveBeenCalledTimes(1);
-    entrySpy.mockRestore();
-    expect(spawned.length).toBe(1);
-  });
+  // （updateMcp 的「入口 reject」用例已随 Important 1 拆除——MCP 编辑不再接
+  // 重配置，无 fire-and-forget 链也就无 .catch 兜底面。）
 
   it('provider:update：入口 reject → handler 照常返回、供应商已写入、兜底 warn 留痕', async () => {
     await registerOnlineBaseScope();
