@@ -457,6 +457,8 @@ describe('RegisterMcpDialog — 编辑模式（P2.5 Task 3）', () => {
     render(<RegisterMcpDialog edit={{ name: 'my-mcp' }} onClose={() => {}} onSuccess={() => {}} />);
     expect(await screen.findByLabelText('命令')).toBeInTheDocument();
     expect(resourceGetMcpEditView).toHaveBeenCalledWith('my-mcp');
+    // stdio 编辑不发起 OAuth 预注册设置读取（认证方式选择器只在远程态渲染，多等一次 IPC 纯浪费）
+    expect(oauthGetMcpClientConfig).not.toHaveBeenCalled();
     expect((screen.getByLabelText('命令') as HTMLInputElement).value).toBe('npx');
     expect((screen.getByLabelText('参数') as HTMLTextAreaElement).value).toBe(
       '-y\n@modelcontextprotocol/server-github',
@@ -760,6 +762,28 @@ describe('RegisterMcpDialog — 认证方式与 OAuth 设置（Task 8）', () =>
     resolveConfig({ clientId: 'momo-studio', scope: '', redirectUri: '', authServerMetadataUrl: '', hasClientSecret: true });
     expect(await screen.findByRole('radio', { name: 'OAuth' })).toBeChecked();
     expect(screen.getByLabelText('Client ID')).toHaveValue('momo-studio');
+  });
+
+  it('编辑态未绑定的读取被拒（未注册过 OAuth 的最常见远程编辑路径）：认证方式保持「无」、无读取失败红字', async () => {
+    resourceGetMcpEditView.mockResolvedValue({
+      name: 'fresh',
+      transport: 'streamable_http',
+      version: '1.0.0',
+      command: '',
+      args: [],
+      env: {},
+      url: 'https://mcp.example.com/mcp',
+      headers: {},
+      enabled: true,
+    });
+    // 内层 .catch 是承重件：reject =「未注册」裁定为认证方式「无」。若删掉它，
+    // reject 直达外层 .catch——每一条从未配过 OAuth 的远程条目打开编辑弹窗都显示红字
+    oauthGetMcpClientConfig.mockRejectedValueOnce(new Error('MCP fresh 未注册'));
+    render(<RegisterMcpDialog edit={{ name: 'fresh' }} onClose={() => {}} onSuccess={() => {}} />);
+    await screen.findByLabelText('URL');
+    expect(screen.getByRole('radio', { name: '无' })).toBeChecked();
+    expect(screen.queryByText(/读取 MCP 配置失败/)).toBeNull();
+    expect(screen.queryByLabelText('Client ID')).toBeNull();
   });
 
   it('仅存 Secret 的条目：只清除再保存仍落 clientSecret: null（draftIsBlank 门不被全空四项吞掉清除）', async () => {

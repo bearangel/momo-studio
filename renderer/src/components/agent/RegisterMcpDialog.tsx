@@ -153,6 +153,11 @@ export function RegisterMcpDialog({
           setAuthMode('oauth');
           return;
         }
+        // OAuth 预注册设置只属于远程态（认证方式选择器只在远程态渲染）——stdio 编辑
+        // 不发起这次读取，也不为它多等一次 IPC（review 2026-12-02 Minor）
+        if (view.transport !== 'streamable_http') {
+          return;
+        }
         return ipc.oauth
           .getMcpClientConfig(edit.name)
           .then((config) => {
