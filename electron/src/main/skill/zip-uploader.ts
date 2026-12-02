@@ -104,194 +104,199 @@ export function parseFrontmatter(md: string): SkillFrontmatter {
   const yamlText = m[1];
   if (yamlText === undefined) return {};
   try {
-    return yamlLoad(yamlText) as SkillFrontmatter;
-  } catch {
-    return {};
-  }
-}
-
-/**
- * v1.6.2：判断某 entry 是否为 OS 元数据（解压时跳过）。
- * macOS Finder 压缩会注入 __MACOSX/ + ._* AppleDouble；Windows 资源管理器注入 Thumbs.db。
- * 用户上传场景必须忽略这些，否则会把垃圾文件写进 skill 目录。P2.6 git-import 复用。
- */
-export function isIgnoredEntry(entryName: string): boolean {
-  const norm = entryName.replace(/\\/g, '/');
-  if (norm.startsWith('__MACOSX/')) return true;
-  // 逐段检查：.DS_Store / Thumbs.db / ._ 开头（AppleDouble 资源叉）/ .bak 后缀
-  for (const seg of norm.split('/')) {
-    if (seg === '.DS_Store' || seg === 'Thumbs.db') return true;
-    if (seg.startsWith('._')) return true;
-    if (seg.endsWith('.bak')) return true;
-  }
-  return false;
-}
-
-/**
- * v1.6.2：frontmatter.name → slug（kebab-case）。扁平结构（SKILL.md 在根目录）时使用。
- * 例："My Cool Skill" → "my-cool-skill"。空串则由调用方 fallback 到 zip filename。
- * v2.11 起导出：form-create.ts 表单创建路径（spec §5.1 唯一新 IPC）复用同一 slug 算法。
- */
-export function nameToSlug(name: string): string {
-  return name
-    .toLowerCase()
-    .replace(/[^a-z0-9-]/g, '-')
-    .replace(/-+/g, '-')
-    .replace(/^-|-$/g, '');
-}
-
-/**
- * 解析内置 skill 目录（dev: <repo>/electron/resources/skills/，packaged: resourcesPath/skills）。
- * 与 agent/builtin.ts 的 resolveBuiltinAgentsDir 同款模式。目录不存在时 listInstalled 返回空。
- * v2.11 起导出：context-expander 复用同一 builtin 根解析（单一真相源，防两处路径漂移）。
- */
-export function resolveBuiltinSkillsDir(): string {
-  if (isBundledRuntime()) {
-    return path.join(process.resourcesPath!, 'skills');
-  }
-  return path.join(__dirname, '..', '..', '..', 'resources', 'skills');
-}
-
-/**
- * 上传 zip → 解压到 <skillsDir>/<slug>/ + 写 .sha256 标记。
- *
- * v1.6.2 支持三种结构（详见文件头注释）。返回 UploadedSkill[]——即使只装一个 skill
- * 也返回长度为 1 的数组（IPC 返回类型 breaking change，调用方需协调）。
- *
- * 每个 skill 独立做 SHA256 幂等判断：同 hash 跳过，不同 hash 覆盖。
- * 因此批量场景（模式 C）下部分 skill 可能跳过、部分覆盖，结果数组记录全部处理结果。
- */
-export function uploadSkillZip(buffer: Buffer, filename: string): UploadedSkill[] {
-  const zip = new AdmZip(buffer);
-  const allEntries = zip.getEntries();
-
-  // 找全部 SKILL.md entry（过滤掉 OS 元数据后）
-  const skillEntries = allEntries.filter(
-    (e) =>
-      !e.isDirectory &&
-      !isIgnoredEntry(e.entryName) &&
-      (e.entryName === 'SKILL.md' || e.entryName.endsWith('/SKILL.md')),
-  );
-  if (skillEntries.length === 0) {
-    throw new Error('zip 内未找到 SKILL.md（要求 SKILL.md 在根目录或 <slug>/SKILL.md 结构）');
+      return yamlLoad(yamlText) as SkillFrontmatter;
+    } catch {
+      return {};
+    }
   }
 
-  // 整个 zip 的 SHA256——批量场景下所有 skill 共享同一 hash（因为是同一个 zip）
-  const hash = crypto.createHash('sha256').update(buffer).digest('hex');
-  const skillsDir = getSkillsDir();
-  const results: UploadedSkill[] = [];
-  // 实际落盘的 slug（幂等跳过的不计）——零写盘时不发起重配置（D17 口径）
-  const writtenSlugs: string[] = [];
+  /**
+   * v1.6.2：判断某 entry 是否为 OS 元数据（解压时跳过）。
+   * macOS Finder 压缩会注入 __MACOSX/ + ._* AppleDouble；Windows 资源管理器注入 Thumbs.db。
+   * 用户上传场景必须忽略这些，否则会把垃圾文件写进 skill 目录。P2.6 git-import 复用。
+   */
+  export function isIgnoredEntry(entryName: string): boolean {
+    const norm = entryName.replace(/\\/g, '/');
+    if (norm.startsWith('__MACOSX/')) return true;
+    // 逐段检查：.DS_Store / Thumbs.db / ._ 开头（AppleDouble 资源叉）/ .bak 后缀
+    for (const seg of norm.split('/')) {
+      if (seg === '.DS_Store' || seg === 'Thumbs.db') return true;
+      if (seg.startsWith('._')) return true;
+      if (seg.endsWith('.bak')) return true;
+    }
+    return false;
+  }
 
-  for (const skillEntry of skillEntries) {
-    // 校验 SKILL.md 路径深度：≤ 2 段（SKILL.md 或 <slug>/SKILL.md）
-    const parts = skillEntry.entryName.split('/');
-    if (parts.length > 2) {
-      throw new Error(
-        `SKILL.md 路径过深：${skillEntry.entryName}（要求 SKILL.md 或 <slug>/SKILL.md）`,
-      );
+  /**
+   * v1.6.2：frontmatter.name → slug（kebab-case）。扁平结构（SKILL.md 在根目录）时使用。
+   * 例："My Cool Skill" → "my-cool-skill"。空串则由调用方 fallback 到 zip filename。
+   * v2.11 起导出：form-create.ts 表单创建路径（spec §5.1 唯一新 IPC）复用同一 slug 算法。
+   */
+  export function nameToSlug(name: string): string {
+    return name
+      .toLowerCase()
+      .replace(/[^a-z0-9-]/g, '-')
+      .replace(/-+/g, '-')
+      .replace(/^-|-$/g, '');
+  }
+
+  /**
+   * 解析内置 skill 目录（dev: <repo>/electron/resources/skills/，packaged: resourcesPath/skills）。
+   * 与 agent/builtin.ts 的 resolveBuiltinAgentsDir 同款模式。目录不存在时 listInstalled 返回空。
+   * v2.11 起导出：context-expander 复用同一 builtin 根解析（单一真相源，防两处路径漂移）。
+   */
+  export function resolveBuiltinSkillsDir(): string {
+    if (isBundledRuntime()) {
+      return path.join(process.resourcesPath!, 'skills');
+    }
+    return path.join(__dirname, '..', '..', '..', 'resources', 'skills');
+  }
+
+  /**
+   * 上传 zip → 解压到 <skillsDir>/<slug>/ + 写 .sha256 标记。
+   *
+   * v1.6.2 支持三种结构（详见文件头注释）。返回 UploadedSkill[]——即使只装一个 skill
+   * 也返回长度为 1 的数组（IPC 返回类型 breaking change，调用方需协调）。
+   *
+   * 每个 skill 独立做 SHA256 幂等判断：同 hash 跳过，不同 hash 覆盖。
+   * 因此批量场景（模式 C）下部分 skill 可能跳过、部分覆盖，结果数组记录全部处理结果。
+   */
+  export function uploadSkillZip(buffer: Buffer, filename: string): UploadedSkill[] {
+    const zip = new AdmZip(buffer);
+    const allEntries = zip.getEntries();
+
+    // 找全部 SKILL.md entry（过滤掉 OS 元数据后）
+    const skillEntries = allEntries.filter(
+      (e) =>
+        !e.isDirectory &&
+        !isIgnoredEntry(e.entryName) &&
+        (e.entryName === 'SKILL.md' || e.entryName.endsWith('/SKILL.md')),
+    );
+    if (skillEntries.length === 0) {
+      throw new Error('zip 内未找到 SKILL.md（要求 SKILL.md 在根目录或 <slug>/SKILL.md 结构）');
     }
 
-    // 解析 frontmatter 取 name + description
-    const md = skillEntry.getData().toString('utf-8');
-    const front = parseFrontmatter(md);
-    const name = front.name ?? '';
-    const description = front.description ?? '';
+    // 整个 zip 的 SHA256——批量场景下所有 skill 共享同一 hash（因为是同一个 zip）
+    const hash = crypto.createHash('sha256').update(buffer).digest('hex');
+    const skillsDir = getSkillsDir();
+    const results: UploadedSkill[] = [];
+    // 实际落盘的 slug（幂等跳过的不计）——零写盘时不发起重配置（D17 口径）
+    const writtenSlugs: string[] = [];
 
-    // 推断 slug：
-    //   - <subdir>/SKILL.md → slug = 子目录名（frontmatter.name 不覆盖，模式 B/C）
-    //   - SKILL.md（根目录）→ slug = frontmatter.name 转 kebab → 否则 filename 去 .zip（模式 A）
-    let slug: string;
-    if (parts.length === 2 && parts[0]) {
-      slug = parts[0];
-    } else {
-      const fromName = nameToSlug(name);
-      slug = fromName || filename.replace(/\.zip$/i, '');
-    }
+    // try/finally（T6 评审 Minor 9）：zip 内第 N 个 skill 抛错（如路径过深校验）
+    // 时，前 N−1 个已落盘的仍要触发重配置——它们已进 AGENT_CONFIG 的解析域。
+    // 异常本身照常上抛，调用方照旧收到失败。
+    try {
+      for (const skillEntry of skillEntries) {
+        // 校验 SKILL.md 路径深度：≤ 2 段（SKILL.md 或 <slug>/SKILL.md）
+        const parts = skillEntry.entryName.split('/');
+        if (parts.length > 2) {
+          throw new Error(
+            `SKILL.md 路径过深：${skillEntry.entryName}（要求 SKILL.md 或 <slug>/SKILL.md）`,
+          );
+        }
 
-    // slug 合法性：空串 / 含 `..` / 含路径分隔符 → 抛错（路径防御前置）
-    if (!slug || slug.includes('..') || slug.includes('/') || slug.includes('\\')) {
-      throw new Error(`非法 slug：${slug || '(空)'}`);
-    }
+        // 解析 frontmatter 取 name + description
+        const md = skillEntry.getData().toString('utf-8');
+        const front = parseFrontmatter(md);
+        const name = front.name ?? '';
+        const description = front.description ?? '';
 
-    // M5.1 §1.3 导入拦截：插件已提供同名 slug → 拒绝导入副本（与 hub 安装
-    // 拦截同口径——插件行优先，本地副本经库页提示条一键清理消化）
-    const pluginOwner = listAllPluginSkills().find((s) => s.slug === slug);
-    if (pluginOwner) {
-      throw new Error(`插件 ${pluginOwner.pluginId} 已提供技能 ${slug}，无需导入副本`);
-    }
-
-    const targetDir = path.join(skillsDir, slug);
-    const hashFile = path.join(targetDir, '.sha256');
-
-    // SHA256 幂等检查：同 hash 跳过（每个 skill 独立判断）
-    let skipped = false;
-    if (fs.existsSync(hashFile)) {
-      const existingHash = fs.readFileSync(hashFile, 'utf-8').trim();
-      if (existingHash === hash) {
-        logger.info('Skill zip 同 hash 幂等跳过', { slug, hash });
-        skipped = true;
-      }
-    }
-
-    if (!skipped) {
-      // 覆盖：备份旧目录并立即清理（同 slug 不同 hash）
-      if (fs.existsSync(targetDir)) {
-        const bak = `${targetDir}.bak.${Date.now()}`;
-        fs.renameSync(targetDir, bak);
-        fs.rmSync(bak, { recursive: true, force: true });
-      }
-
-      // 解压到目标目录——对每个 entry 做三层路径防御
-      fs.mkdirSync(targetDir, { recursive: true });
-      const resolvedTarget = path.resolve(targetDir);
-      // 扁平结构（SKILL.md 在根目录）→ 收集全部非元数据 entry；
-      // 包裹结构 → 仅收集 <slug>/ 前缀下的 entry
-      const isFlat = parts.length === 1;
-
-      for (const entry of allEntries) {
-        if (entry.isDirectory) continue;
-        // OS 元数据忽略（__MACOSX / .DS_Store / Thumbs.db / ._ / *.bak）
-        if (isIgnoredEntry(entry.entryName)) continue;
-        // 路径防御 1：原始 entryName 含 `..` 一律跳过
-        if (entry.entryName.includes('..')) continue;
-
-        let rel: string;
-        if (isFlat) {
-          rel = entry.entryName;
+        // 推断 slug：
+        //   - <subdir>/SKILL.md → slug = 子目录名（frontmatter.name 不覆盖，模式 B/C）
+        //   - SKILL.md（根目录）→ slug = frontmatter.name 转 kebab → 否则 filename 去 .zip（模式 A）
+        let slug: string;
+        if (parts.length === 2 && parts[0]) {
+          slug = parts[0];
         } else {
-          if (!entry.entryName.startsWith(`${slug}/`)) continue;
-          rel = entry.entryName.slice(slug.length + 1);
-        }
-        // 路径防御 2：相对路径为空或含 `..` 一律跳过
-        if (!rel || rel.includes('..')) continue;
-
-        const dest = path.join(targetDir, rel);
-        // 路径防御 3：解析后必须在 targetDir 内（防符号链接 / 绝对路径穿越）
-        const resolvedDest = path.resolve(dest);
-        if (
-          resolvedDest !== resolvedTarget &&
-          !resolvedDest.startsWith(resolvedTarget + path.sep)
-        ) {
-          continue;
+          const fromName = nameToSlug(name);
+          slug = fromName || filename.replace(/\.zip$/i, '');
         }
 
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.writeFileSync(dest, entry.getData());
-      }
+        // slug 合法性：空串 / 含 `..` / 含路径分隔符 → 抛错（路径防御前置）
+        if (!slug || slug.includes('..') || slug.includes('/') || slug.includes('\\')) {
+          throw new Error(`非法 slug：${slug || '(空)'}`);
+        }
 
-      // 写 hash 标记文件——区分 custom（有此文件）vs marketplace（无此文件）的关键
-      fs.writeFileSync(hashFile, hash);
-      logger.info('Skill zip 上传成功', { slug, hash });
-      writtenSlugs.push(slug);
+        // M5.1 §1.3 导入拦截：插件已提供同名 slug → 拒绝导入副本（与 hub 安装
+        // 拦截同口径——插件行优先，本地副本经库页提示条一键清理消化）
+        const pluginOwner = listAllPluginSkills().find((s) => s.slug === slug);
+        if (pluginOwner) {
+          throw new Error(`插件 ${pluginOwner.pluginId} 已提供技能 ${slug}，无需导入副本`);
+        }
+
+        const targetDir = path.join(skillsDir, slug);
+        const hashFile = path.join(targetDir, '.sha256');
+
+        // SHA256 幂等检查：同 hash 跳过（每个 skill 独立判断）
+        let skipped = false;
+        if (fs.existsSync(hashFile)) {
+          const existingHash = fs.readFileSync(hashFile, 'utf-8').trim();
+          if (existingHash === hash) {
+            logger.info('Skill zip 同 hash 幂等跳过', { slug, hash });
+            skipped = true;
+          }
+        }
+
+        if (!skipped) {
+          // 覆盖：备份旧目录并立即清理（同 slug 不同 hash）
+          if (fs.existsSync(targetDir)) {
+            const bak = `${targetDir}.bak.${Date.now()}`;
+            fs.renameSync(targetDir, bak);
+            fs.rmSync(bak, { recursive: true, force: true });
+          }
+
+          // 解压到目标目录——对每个 entry 做三层路径防御
+          fs.mkdirSync(targetDir, { recursive: true });
+          const resolvedTarget = path.resolve(targetDir);
+          // 扁平结构（SKILL.md 在根目录）→ 收集全部非元数据 entry；
+          // 包裹结构 → 仅收集 <slug>/ 前缀下的 entry
+          const isFlat = parts.length === 1;
+
+          for (const entry of allEntries) {
+            if (entry.isDirectory) continue;
+            // OS 元数据忽略（__MACOSX / .DS_Store / Thumbs.db / ._ / *.bak）
+            if (isIgnoredEntry(entry.entryName)) continue;
+            // 路径防御 1：原始 entryName 含 `..` 一律跳过
+            if (entry.entryName.includes('..')) continue;
+
+            let rel: string;
+            if (isFlat) {
+              rel = entry.entryName;
+            } else {
+              if (!entry.entryName.startsWith(`${slug}/`)) continue;
+              rel = entry.entryName.slice(slug.length + 1);
+            }
+            // 路径防御 2：相对路径为空或含 `..` 一律跳过
+            if (!rel || rel.includes('..')) continue;
+
+            const dest = path.join(targetDir, rel);
+            // 路径防御 3：解析后必须在 targetDir 内（防符号链接 / 绝对路径穿越）
+            const resolvedDest = path.resolve(dest);
+            if (
+              resolvedDest !== resolvedTarget &&
+              !resolvedDest.startsWith(resolvedTarget + path.sep)
+            ) {
+              continue;
+            }
+
+            fs.mkdirSync(path.dirname(dest), { recursive: true });
+            fs.writeFileSync(dest, entry.getData());
+          }
+
+          // 写 hash 标记文件——区分 custom（有此文件）vs marketplace（无此文件）的关键
+          fs.writeFileSync(hashFile, hash);
+          logger.info('Skill zip 上传成功', { slug, hash });
+          writtenSlugs.push(slug);
+        }
+
+        results.push({ slug, name: name || slug, description });
     }
-
-    results.push({ slug, name: name || slug, description });
-  }
-
-  // 写成功 → 全部在线成员池内重配置（T6 触发源第二批；至少一个 skill 实际落盘才发）
-  if (writtenSlugs.length > 0) {
-    reconfigureAfterZipWrite(writtenSlugs);
+  } finally {
+    // 写成功（含部分落盘）→ 全部在线成员池内重配置；至少一个 skill 实际落盘才发
+    if (writtenSlugs.length > 0) {
+      reconfigureAfterZipWrite(writtenSlugs);
+    }
   }
 
   return results;

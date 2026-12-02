@@ -279,24 +279,33 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
   //
   // 2026-12-01 团队作用域设计——每个作用域一份 runner，等待工作也按作用域归属判定：
   // 等待链挂在团队会话上时，基础作用域 runner（teamId=null）不认领、团队作用域
-  // runner（teamId='team-1'）认领；teamId 缺省（旧构造 / 既有测试）保持全量保守
-  // 语义（宁可多常驻、不可断链）。构造照上面 §4.1 用例：真实 runner + 假 child +
+  // runner（teamId='team-1'）认领；**正向两例同样在场**（T6 评审 Important 1）：
+  // 无团队会话的等待链 → 基础作用域 runner 认领（锁 `IS NULL` 分支不得退化恒假
+  // ——生产唯一构造点 registerTaskDrivenRuntime 只产出 null/字符串，缺省 undefined
+  // 不可依赖）、别队会话的等待链 → team-1 runner 不认领（锁字符串分支不放宽成全量）。
+  // teamId 缺省（旧构造 / 既有测试）不拼团队条件——INNER JOIN 本身仍排除执行会话
+  // 为空 / 已删的行（生产不可达）。构造照上面 §4.1 用例：真实 runner + 假 child +
   // waiting_human 链行，任务侧判定（周期侧同 SQL 同过滤，不单列）。
   describe('作用域化常驻判定（T6）', () => {
-    /** 团队会话 + 挂在该会话上的 waiting_human 派发链（判定两侧共用同一个数据面） */
-    function seedWaitingChainInTeamSession(): string {
-      // sessions.team_id FK → teams 行先行（leader 指向既有成员行 inst-sub）
+    /** teams 行先行（sessions.team_id FK → teams；leader 指向既有成员行 inst-sub） */
+    function seedTeam(id: string, name: string): void {
       getDb()
         .prepare(
           `INSERT OR IGNORE INTO teams (id, workspace_id, name, icon_emoji, leader_instance_id)
-           VALUES ('team-1', 'ws', '甲队', '⛰️', 'inst-sub')`,
+           VALUES (?, 'ws', ?, '⛰️', 'inst-sub')`,
         )
-        .run();
+        .run(id, name);
+    }
+
+    /** 会话（teamId 缺省 = NULL，即基础作用域的会话形态）+ 挂在该会话上的
+     *  waiting_human 派发链（判定两侧共用同一个数据面） */
+    function seedWaitingChainInSession(teamId?: string): string {
+      if (teamId !== undefined) seedTeam(teamId, teamId === 'team-1' ? '甲队' : '乙队');
       const teamSess = insertSession({
         workspaceId: 'ws',
-        title: '甲队会话',
+        title: teamId ? `${teamId} 会话` : '无团队会话',
         sessionType: 'collab',
-        teamId: 'team-1',
+        ...(teamId !== undefined ? { teamId } : {}),
       }).id;
       const t = insertTask({
         origin: 'dispatch',
@@ -328,13 +337,13 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
     }
 
     it('团队会话有等待链 → 基础作用域 runner（teamId=null）不收为常驻', async () => {
-      seedWaitingChainInTeamSession();
+      seedWaitingChainInSession('team-1');
       const child = mkMockChild();
       const warmPool = new WarmPool({ spawn: vi.fn().mockResolvedValue(child) });
       await warmPool.warm('inst-sub');
       const runner = mkScopedRunner(warmPool, null);
 
-      const taskId = seedWaitingChainInTeamSession();
+      const taskId = seedWaitingChainInSession('team-1');
       await executeRound(runner, taskId, 'ss-base');
       finishRound(child, 'ss-base');
 
@@ -344,13 +353,13 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
     });
 
     it('同团队会话有等待链 → 团队作用域 runner（teamId=team-1）收为常驻', async () => {
-      seedWaitingChainInTeamSession();
+      seedWaitingChainInSession('team-1');
       const child = mkMockChild();
       const warmPool = new WarmPool({ spawn: vi.fn().mockResolvedValue(child) });
       await warmPool.warm('inst-sub');
       const runner = mkScopedRunner(warmPool, 'team-1');
 
-      const taskId = seedWaitingChainInTeamSession();
+      const taskId = seedWaitingChainInSession('team-1');
       await executeRound(runner, taskId, 'ss-team');
       finishRound(child, 'ss-team');
 
@@ -361,19 +370,54 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
     });
 
     it('teamId 缺省（旧构造 / 既有测试）→ 全量语义不变：团队会话等待链照常常驻', async () => {
-      seedWaitingChainInTeamSession();
+      seedWaitingChainInSession('team-1');
       const child = mkMockChild();
       const warmPool = new WarmPool({ spawn: vi.fn().mockResolvedValue(child) });
       await warmPool.warm('inst-sub');
       // 不传 teamId——回归锁：作用域化不得改变缺省构造的既有行为
       const runner = mkScopedRunner(warmPool);
 
-      const taskId = seedWaitingChainInTeamSession();
+      const taskId = seedWaitingChainInSession('team-1');
       await executeRound(runner, taskId, 'ss-legacy');
       finishRound(child, 'ss-legacy');
 
       expect(child.kill).not.toHaveBeenCalled();
       expect(warmPool.residentCount()).toBe(1);
+    });
+
+    it('无团队会话有等待链 → 基础作用域 runner（teamId=null）收为常驻（T6 评审 Important 1：IS NULL 分支正向锁）', async () => {
+      // 生产唯一构造点 registerTaskDrivenRuntime 只产出 null / 字符串——基础作用域
+      // agent（非团队成员）的任务期常驻全靠这一分支。若 `IS NULL` 退化恒假，
+      // 本用例红（基础作用域 agent 静默失去任务期常驻）；上方反向用例不设防。
+      const taskId = seedWaitingChainInSession(); // 不带 teamId → sessions.team_id IS NULL
+      const child = mkMockChild();
+      const warmPool = new WarmPool({ spawn: vi.fn().mockResolvedValue(child) });
+      await warmPool.warm('inst-sub');
+      const runner = mkScopedRunner(warmPool, null);
+
+      await executeRound(runner, taskId, 'ss-null');
+      finishRound(child, 'ss-null');
+
+      expect(child.kill).not.toHaveBeenCalled();
+      expect(warmPool.residentCount()).toBe(1);
+      expect(runner.activeTaskCount()).toBe(0);
+    });
+
+    it('别队（team-2）会话有等待链 → team-1 作用域 runner 不认领（字符串分支不放宽成全量）', async () => {
+      // 只种别队的链：team-1 runner 若把 `s.team_id = ?` 放宽成全量（变异），本用例红
+      const taskId = seedWaitingChainInSession('team-2'); // 等待链挂在别队会话上
+      const child = mkMockChild();
+      const warmPool = new WarmPool({ spawn: vi.fn().mockResolvedValue(child) });
+      await warmPool.warm('inst-sub');
+      const runner = mkScopedRunner(warmPool, 'team-1');
+
+      await executeRound(runner, taskId, 'ss-cross');
+      finishRound(child, 'ss-cross');
+
+      // 别队的链不归 team-1 认领：按无等待工作处置（kill、不入常驻表）
+      expect(child.kill).toHaveBeenCalled();
+      expect(warmPool.residentCount()).toBe(0);
+      expect(runner.activeTaskCount()).toBe(0);
     });
   });
 

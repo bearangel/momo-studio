@@ -559,6 +559,9 @@ describe('团队能力生效路径（2026-12-02 池内换芯）', () => {
     const mark = spawned.length;
     const r1 = reconfigureTeamRuntime(TEAM_A);
     await vi.waitFor(() => expect(startChainGate.entered.n).toBe(1), { timeout: 5000 });
+    // R1 的链位已在册（串行链机制的直接观测）
+    const r1Tail = __scopeReconfigureChainTailForTest(teamAKey);
+    expect(r1Tail).toBeDefined();
     // R1 读到的确实是变更前的 O1（不含尚未加的 skill-b）——挂闸门挂对了位置
     const o1 = startChainGate.computed[0] as unknown as AgentRuntimeOpts;
     expect(o1.skills?.map((s) => s.slug)).toContain('skill-a');
@@ -568,10 +571,14 @@ describe('团队能力生效路径（2026-12-02 池内换芯）', () => {
     addTeamCapability(TEAM_A, 'skill', 'skill-b');
     const r2 = reconfigureTeamRuntime(TEAM_A);
     // 同步观测点（T6 测试卫生，替代原 1.5s 超时探测——串行实现下该探测必超时
-    // 空转白耗 1.5s）：R2 发起后同键串行链在册（链尾 = R2 的 run）；R2 未重算
-    //（entered 仍 1）——后发起者确实在排队而非并行重算。并发变异（去掉串行链）
-    // 下链键不进册或已被同步出清，本断言红。
-    expect(__scopeReconfigureChainTailForTest(teamAKey)).toBeDefined();
+    // 空转白耗 1.5s）：R2 发起后同键串行链的链尾换成 R2 的 run（≠ R1 的链位）
+    //——「R2 真正挂到了 R1 的链位之后」。变异敏感：去掉链机制 → 两处探针
+    // undefined 红；不换链尾 → not.toBe 红；即便同步探针被绕过，后面 cfgR1/cfgR2
+    // 的次序断言也会红（并发实现下 O2 先写，次序颠倒）
+    const r2Tail = __scopeReconfigureChainTailForTest(teamAKey);
+    expect(r2Tail).toBeDefined();
+    expect(r2Tail).not.toBe(r1Tail);
+    // R2 尚未重算——后发起者确实在排队而非并行重算
     expect(startChainGate.entered.n).toBe(1);
 
     // 放行 R1：串行实现下 R1 先落定（写 O1、抬第一代、补预热 O1），R2 随后重算

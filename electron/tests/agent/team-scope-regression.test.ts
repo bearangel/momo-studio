@@ -148,9 +148,9 @@ vi.mock('../../src/main/agent/router-bootstrap', () => ({
 //     先于其他会触达注册表的 import（见下方 import 顺序）时，绑定才落在本 mock 的
 //     命名空间上，ensureMemberRuntime → startAgentRuntime 链才能被观测（曾实测：
 //     import 顺序不对时替身零调用、真注册链静默旁路，缺口 B/E 全空转）。
-//     2026-12-02 起额外纪律：runtime-registry 对 start-chain 只能「调用期动态
-//     import」（见 start-chain 头注）——若注册表在求值期静态牵到 start-chain，
-//     本文件的 startAgentRuntime 替身会间歇旁路（缺口 E 红且 -t 单跑时绿时红）。
+//     剩余风险（T6 迁出后仍在）：start-chain → registry 的静态边本身 + registry
+//     经 hub → router-bootstrap 回指 start-chain 的第三方静态路径都还在——故
+//     裸工厂 / import 次序 / 别名 import 仍不可动，动前先跑本文件与缺口 E。
 //   ② runtime-spawner 用裸工厂（不 importOriginal）：actual 子图实例化与
 //     runtime-registry 的 mock 物化互相踩时同样会绑定漂移；注册表只消费本模块的
 //     spawnForAgent 与 SpawnedRuntime（类型），裸工厂足够。

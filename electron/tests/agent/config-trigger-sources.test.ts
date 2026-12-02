@@ -362,6 +362,9 @@ beforeEach(async () => {
 afterEach(() => {
   startChainGate.failFor = null;
   rejectRegistry.on = false;
+  // spy 兜底（T6 评审 Minor 5）：用例内 entrySpy.mockRestore 之外再全量还原一次，
+  // 防 spy 跨用例存活级联（vi.fn 桩不受影响——restore 只作用于 vi.spyOn 产物）
+  vi.restoreAllMocks();
   setKeytarBackendForTest(null);
   __clearRuntimeRegistryForTest();
   closeDb();

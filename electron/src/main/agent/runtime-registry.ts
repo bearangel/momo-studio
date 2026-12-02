@@ -771,6 +771,16 @@ export function broadcastWriteGrantDenied(dirs: string[]): boolean {
   return hit;
 }
 
+/** 任一 runner 在该会话上有活跃回合（chat / task 执行统一判定） */
+export function isSessionRunning(sessionId: string): boolean {
+  for (const runner of agentRunners.values()) {
+    if (runner.hasActiveForSession(sessionId)) return true;
+  }
+  return false;
+}
+
+// ─── 测试辅助 ─────────────────────────────────────────────────────────────
+
 /** 测试用：直接注入 stub runner（广播链单测——绕过 startTask 重组件 fixture） */
 export function __pushRunnerForTest(runner: AgentRunner): void {
   agentRunners.set(runner.assignmentId, runner);
@@ -783,15 +793,6 @@ export function __scopeReconfigureChainTailForTest(key: string): Promise<unknown
   return scopeReconfigureChains.get(key);
 }
 
-/** 任一 runner 在该会话上有活跃回合（chat / task 执行统一判定） */
-export function isSessionRunning(sessionId: string): boolean {
-  for (const runner of agentRunners.values()) {
-    if (runner.hasActiveForSession(sessionId)) return true;
-  }
-  return false;
-}
-
-// ─── 测试辅助 ─────────────────────────────────────────────────────────────
 
 /** 测试用：清空全部全局 Map（避免跨用例污染）。每键配置缓存一并清空——注册 /
  *  重配置不配对的用例不得把旧配置带进下一用例。空闲回收计时器与计时器缝

@@ -15,9 +15,10 @@ import { getSkillsDir, isIgnoredEntry, nameToSlug, parseFrontmatter, type Upload
 /** git 导入落盘成功后的全局池内重配置（T6 触发源第二批）：技能内容经 spawn 注入
  *  AGENT_CONFIG，在线成员经 reconfigureAllRunningMembers 池内换芯下一轮生效。
  *  幂等跳过（零写盘）不触发——无效变更不抬代际（zip 上传同款 D17 口径）。
- *  **必须调用期动态 import**：本模块被 resource/ipc.handlers 静态引用，而该层
- *  刻意保持求值期模块图不牵 agent 运行时全链（其 reconfigureAfterMcpEdit 注释
- *  同款纪律）；静态边会把 runtime-registry 全链拖进 resource:* 的求值期。
+ *  **调用期动态 import**：让 git-import 自身的静态闭包不含 runtime-registry
+ *  （与兄弟模块 zip-uploader 的 reconfigureAfterZipWrite 同款口径）；至于
+ *  resource/ipc.handlers 的求值期图——它经 agent/crud 本就静态可达注册表，
+ *  那条既有边不由本模块决定，也不是这里要动的东西。
  *  失败不回滚、不上抛（导入已成功返回）：逐作用域失败已在 runtime-registry 留痕，
  *  这里补一条汇总 warn；意外拒绝走 catch 兜底 warn。 */
 function reconfigureAfterGitImportWrite(slugs: string[]): void {

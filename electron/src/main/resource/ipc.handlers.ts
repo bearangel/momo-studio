@@ -133,8 +133,9 @@ function assertMcpName(name: string): void {
  * 重预热）；updateRemoteMcpDefinition 则仅设置界面（resource:updateMcpConfig）
  * 可达，其重配置就在本 handler 层发起。故触发源约定收口在入口层
  * （resource-ops 出口 + 本 handler），不再下沉到 host-manager。
- * 动态 import：本模块的求值期模块图不牵 agent 运行时全链（与 provider-ipc 同款
- * 纪律——resource:* 各单测不 mock electron 也能安全 import 本模块）。
+ * 动态 import：调用期才牵注册表——不在本模块（及其依赖方 resource:* 各单测）
+ * 的求值期新增静态边（本模块经 agent/crud 本就静态可达注册表，那条既有边不
+ * 因这里而扩大）。
  */
 function reconfigureAfterMcpEdit(subject: string, name: string): void {
   void import('../agent/runtime-registry')

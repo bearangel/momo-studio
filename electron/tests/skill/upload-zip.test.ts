@@ -377,3 +377,24 @@ describe('skill zip 上传 — 写成功接全局池内重配置（T6）', () =>
     expect(mockReconfigureAll).not.toHaveBeenCalled();
   });
 });
+
+describe('skill zip 上传 — 部分落盘也触发重配置（T6 评审 Minor 9）', () => {
+  it('第 N 个 skill 抛错（路径过深）→ 异常上抛，且前 N−1 个已落盘的仍发起重配置', async () => {
+    mockReconfigureAll.mockClear();
+    // 模式 C zip：第一个合法、第二个 SKILL.md 路径过深（x/y/SKILL.md）——
+    // 深度校验在循环内抛出，此时第一个已完整落盘
+    const zip = new AdmZip();
+    zip.addFile(
+      'partial-a/SKILL.md',
+      Buffer.from('---\nname: A\ndescription: 部分落盘面\n---\n\n# A\n'),
+    );
+    zip.addFile('x/y/SKILL.md', Buffer.from('---\nname: X\ndescription: x\n---\n'));
+
+    expect(() => uploadSkillZip(zip.toBuffer(), 'partial.zip')).toThrow('路径过深');
+    // 已落盘的 partial-a 仍要发起重配置（fire 在 finally，不因抛错丢失）
+    await vi.waitFor(() => expect(mockReconfigureAll).toHaveBeenCalledTimes(1));
+    // 落盘事实核对：第一个在、第二个未写
+    expect(fs.existsSync(path.join(skillsDir, 'partial-a', 'SKILL.md'))).toBe(true);
+    expect(fs.existsSync(path.join(skillsDir, 'x'))).toBe(false);
+  });
+});
