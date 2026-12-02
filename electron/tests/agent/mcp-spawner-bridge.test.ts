@@ -257,6 +257,32 @@ describe('runtime-spawner mcp 桥（mcp:listTools / mcp:callTool）', () => {
     });
     expect(onChunk).not.toHaveBeenCalled();
   });
+
+  // 修复波 Important 4：mcp 桥分支的 workspaceId 取 spawn 闭包 runtimeConfig——
+  // 与 resource-op / file-io 分支「消息内 workspaceId 一律忽略，子进程不可伪造
+  // 归属」的纪律对齐。诚实流程下二者恒等（零行为变化）；伪造消息面：插件守卫
+  // （getOrStartMcp 按 workspaceId 判插件启停）必须按真实工作空间裁决。
+  it('子进程消息带伪造 workspaceId → 一律按 spawn 闭包 runtimeConfig.workspaceId 判定', async () => {
+    const handler = await spawnAndGetHandler();
+    vi.mocked(listMcpTools).mockResolvedValue(SAMPLE_TOOLS);
+    vi.mocked(callMcpTool).mockResolvedValue({ text: 'ok', isError: false });
+
+    await handler({ type: 'mcp:listTools', id: 'forge-1', workspaceId: 'ws-evil', mcpName: 'github' });
+    await handler({
+      type: 'mcp:callTool',
+      id: 'forge-2',
+      workspaceId: 'ws-evil',
+      mcpName: 'github',
+      toolName: 'ping',
+      args: {},
+    });
+
+    // 惰性启动与工具调用都落在闭包 workspaceId（'ws-mcp'），伪造值不进任何调用
+    expect(getOrStartMcp).toHaveBeenCalledWith('ws-mcp', MCP_CONFIG);
+    expect(getOrStartMcp).not.toHaveBeenCalledWith('ws-evil', expect.anything());
+    expect(listMcpTools).toHaveBeenCalledWith('ws-mcp', 'github');
+    expect(callMcpTool).toHaveBeenCalledWith('ws-mcp', 'github', 'ping', {});
+  });
 });
 
 describe('runtime-spawner mcp 桥 fix round 1（死通道防御 / 池惰性填充 / 非错误收敛）', () => {

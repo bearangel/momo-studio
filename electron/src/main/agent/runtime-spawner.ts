@@ -475,11 +475,14 @@ export async function spawnForAgent(opts: SpawnOpts): Promise<SpawnedRuntime> {
     // MCP 桥（P2 Task 9）：子进程 mcp-bridge.ts 的工具发现/调用请求，复用
     // 主进程 host-manager 进程池，按 id 回写配对响应（字段经 String() 收敛，
     // 与 audit 分支同样容忍 IPC 类型漂移）。id 非字符串时无法配对，落入下方忽略。
+    // workspaceId 取 spawn 闭包 runtimeConfig（修复波 Important 4，与下方
+    // resource-op 分支同纪律：消息内携带的 workspaceId 一律忽略——子进程不可
+    // 伪造归属，插件启停守卫按真实工作空间裁决；诚实流程下二者恒等）。
     if (m.type === 'mcp:listTools' && typeof m.id === 'string') {
       try {
         // 惰性填充进程池（task-driven 路径无预启动；已启动时为廉价 no-op）
-        await ensureMcpStarted(String(m.workspaceId), String(m.mcpName));
-        const tools = await listMcpTools(String(m.workspaceId), String(m.mcpName));
+        await ensureMcpStarted(runtimeConfig.workspaceId, String(m.mcpName));
+        const tools = await listMcpTools(runtimeConfig.workspaceId, String(m.mcpName));
         sendMcpResponse({ id: m.id, tools });
       } catch (err) {
         sendMcpResponse({ id: m.id, error: throwableText(err) });
@@ -489,12 +492,12 @@ export async function spawnForAgent(opts: SpawnOpts): Promise<SpawnedRuntime> {
     if (m.type === 'mcp:callTool' && typeof m.id === 'string') {
       try {
         // 同上：防御 discovery 被跳过时池为空的调用路径
-        await ensureMcpStarted(String(m.workspaceId), String(m.mcpName));
+        await ensureMcpStarted(runtimeConfig.workspaceId, String(m.mcpName));
         // P2 修复：callMcpTool 返回 {text, isError}——同步透传到子进程 mcp-bridge
         // requestMcpCall（doExecuteTool 据 isError 置 tool_call_result success=
         // false，模型仍收到 text 内容）
         const outcome = await callMcpTool(
-          String(m.workspaceId),
+          runtimeConfig.workspaceId,
           String(m.mcpName),
           String(m.toolName),
           (m.args as Record<string, unknown>) ?? {},
