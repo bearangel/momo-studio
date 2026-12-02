@@ -76,6 +76,27 @@ describe('McpOAuthSettings（编辑面自保存面板）', () => {
     expect(setMcpClientConfig).not.toHaveBeenCalled();
   });
 
+  it('保存出现字段错误后，修正哪个字段就清哪个字段的红字；其余字段的错误保留', async () => {
+    render(<McpOAuthSettings mcpName="gh" />);
+    await screen.findByLabelText('Client ID');
+    // 制造两个镜像错误：Client ID 超长 + 回调地址覆盖非法（后者在「更多设置」里，先展开）
+    fireEvent.change(screen.getByLabelText('Client ID'), { target: { value: 'x'.repeat(513) } });
+    fireEvent.click(screen.getByText('更多设置（Scope / 回调地址覆盖 / 授权服务器元数据地址）'));
+    fireEvent.change(screen.getByLabelText('回调地址覆盖'), { target: { value: 'https://example.com/cb' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存设置' }));
+    // 两个错误都落在字段下
+    expect(await screen.findByText('Client ID 不能超过 512 个字符')).toBeInTheDocument();
+    expect(
+      screen.getByText('回调地址覆盖必须是 http://127.0.0.1:端口/路径 或 http://localhost:端口/路径'),
+    ).toBeInTheDocument();
+    // 修正回调地址覆盖 → 只清它的红字；Client ID 的错误仍在（等下次保存重算）
+    fireEvent.change(screen.getByLabelText('回调地址覆盖'), { target: { value: 'http://127.0.0.1:9000/mcp' } });
+    expect(
+      screen.queryByText('回调地址覆盖必须是 http://127.0.0.1:端口/路径 或 http://localhost:端口/路径'),
+    ).toBeNull();
+    expect(screen.getByText('Client ID 不能超过 512 个字符')).toBeInTheDocument();
+  });
+
   it('主进程拒绝（invalid_oauth_config）：OAuthErrorBlock 显示文案，无「已保存」', async () => {
     getMcpClientConfig.mockResolvedValue(viewOf({ clientId: 'cid-1' }));
     setMcpClientConfig.mockRejectedValue(new Error('invalid_oauth_config: clientId 与登记值不一致'));
