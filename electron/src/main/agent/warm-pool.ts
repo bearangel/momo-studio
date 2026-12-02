@@ -296,6 +296,10 @@ export class WarmPool {
    * 后返回：**不**重武装空闲计时器（还有回合在用它）、**不**销毁；最后一个借者归还
    * （减到 0）时才走下面的代际判定 / 入表武装。计数不单独复位——条目被整体移除
    * （release / evict / destroyAll / 空闲超时）时它随条目一起消失。
+   *
+   * 覆盖归还（同 agentId 已有别的 runtime 的条目）：条目仍有借者时**不顶掉**——本次
+   * 归还的进程直接销毁、不入常驻，有借者的条目留给最后一个借者归还时处置（设计
+   * 附录 A 已知限制第一条）；无借者时维持原语义（旧条目摘表不杀、新 runtime 入表）。
    */
   releaseResident(agentId: string, runtime: WarmRuntime): void {
     // 终态池不再接收归还（规则 5）：在跑回合越过 destroyAll 归还的子进程直接
@@ -328,10 +332,19 @@ export class WarmPool {
       logger.info('常驻上限已满，runtime 降级销毁', { agentId, cap: RESIDENT_CAP });
       return;
     }
-    // 同 agentId 已有条目（换 runtime 覆盖归还场景）：先清旧计时器再入表，
+    // 同 agentId 已有条目（换 runtime 覆盖归还场景）：条目仍被别的回合借用
+    // （borrowCount > 0）时**不顶掉**——借用计数挂在条目上，顶掉即丢失：其借者
+    // 归还时已不是当前条目，代际判定退化为「旧代际 → 销毁」，杀掉仍在跑的回合
+    //（设计附录 A 已知限制第一条）。有借者的条目由最后一个借者归还时再处置；
+    // 本次归还的进程不进入常驻，直接销毁。
+    const existing = this.residents.get(agentId);
+    if (existing && existing.runtime !== runtime && existing.borrowCount > 0) {
+      this.release(runtime);
+      return;
+    }
+    // 无借者的覆盖归还（或同一 runtime 的末次归还）：先清旧计时器再入表，
     // 防旧计时器悬挂到点后误杀新条目（终审 T5a）——Map.set 只覆盖条目引用，
     // 不清理旧 timer
-    const existing = this.residents.get(agentId);
     if (existing) {
       clearTimeout(existing.timer);
       this.residents.delete(agentId);
