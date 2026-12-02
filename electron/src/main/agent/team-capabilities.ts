@@ -81,8 +81,13 @@ export function listTeamCapabilities(teamId: string): TeamCapabilities {
     .all(teamId) as CapabilityRow[];
   const result: TeamCapabilities = { skills: [], mcps: [], unresolvedSkills: [], unresolvedMcps: [] };
   if (rows.length === 0) return result;
-  const installedSlugs = new Set(listInstalled().map((s) => s.slug));
-  const registeredByName = new Map(listRegistered().map((m) => [m.name, m]));
+  // 懒初始化（T6 测试卫生轮，T5 评审遗留）：解析域按行内实际类型拉齐——MCP-only
+  // 团队不触发 listInstalled 的技能目录 fs 扫描、skill-only 团队不做 listRegistered
+  // 的全表读。判定面不变：没有对应类型的行，就没有需要判定的 ref。
+  const hasSkillRows = rows.some((r) => r.capability_type === 'skill');
+  const hasMcpRows = rows.some((r) => r.capability_type === 'mcp');
+  const installedSlugs = hasSkillRows ? new Set(listInstalled().map((s) => s.slug)) : null;
+  const registeredByName = hasMcpRows ? new Map(listRegistered().map((m) => [m.name, m])) : null;
   const workspaceId = (
     db.prepare('SELECT workspace_id FROM teams WHERE id = ?').get(teamId) as
       { workspace_id: string } | undefined
@@ -91,10 +96,10 @@ export function listTeamCapabilities(teamId: string): TeamCapabilities {
     const ref = row.capability_ref.trim();
     if (row.capability_type === 'skill') {
       result.skills.push(row.capability_ref);
-      if (!installedSlugs.has(ref)) result.unresolvedSkills.push(row.capability_ref);
+      if (installedSlugs && !installedSlugs.has(ref)) result.unresolvedSkills.push(row.capability_ref);
     } else if (row.capability_type === 'mcp') {
       result.mcps.push(row.capability_ref);
-      const registered = registeredByName.get(ref);
+      const registered = registeredByName?.get(ref);
       const pluginDisabled =
         registered?.pluginId != null &&
         workspaceId != null &&

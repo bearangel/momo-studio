@@ -171,7 +171,9 @@ describe('会话团队归属', () => {
       getSessionsForWorkspace('ws1').find((s) => s.id === teamSession.id)!.teamName,
     ).toBe('山海小队');
 
-    // 列表路径不再逐会话点查 teams：spy db.prepare，整条列表查询里不得出现点查 SQL
+    // 列表路径不再逐会话点查 teams：spy db.prepare——负向（零点查 SQL）+ 正向
+    //（T6 评审补充：确实看到了 JOIN teams 的那条 SQL，防「查询被改成不取团队名
+    // 而负向断言照样绿」的空洞）
     const { getDb } = await import('../../src/main/storage/db');
     const prepareSpy = vi.spyOn(getDb(), 'prepare');
     getSessionsForWorkspace('ws1');
@@ -179,6 +181,10 @@ describe('会话团队归属', () => {
       ([sql]) => typeof sql === 'string' && sql.includes('FROM teams WHERE id = ?'),
     );
     expect(pointLookups).toHaveLength(0);
+    const joinLookups = prepareSpy.mock.calls.filter(
+      ([sql]) => typeof sql === 'string' && sql.includes('JOIN teams'),
+    );
+    expect(joinLookups.length).toBeGreaterThanOrEqual(1);
     prepareSpy.mockRestore();
 
     // 团队解散：sessions.team_id FK SET NULL → 摘要里 teamId / teamName 一同回落 null

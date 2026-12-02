@@ -5,8 +5,10 @@
 //   - 写穿勾选：勾 → addTeamCapability(teamId, type, slug)，随后 onChanged
 //   - 失败回落：addTeamCapability reject → 行内错误 + onChanged 仍被调
 //   - 取消勾选 → removeTeamCapability(teamId, type, slug)
-//   - 已失效引用（T5）：unresolved* 单列「已失效（N）」组、可移除；
-//     页签计数排除已失效（不出现「已选 > 候选」）；空态文案带失效计数
+//   - 不可用引用（T5 / 措辞统一 T6）：unresolved* 与不在候选的 ref 合并单列
+//     「不可用（N）」组、可移除（行内小标区分「已失效 / 不可用」，组头与移除
+//     aria-label 统一「不可用」口径）；页签计数排除不可用（不出现「已选 > 候选」）；
+//     空态文案带不可用计数（deadRefs 口径）；候选拉取失败时已选项单列「无法核对」。
 //
 // Mock 策略（momo-test-rules）：store 用真实 zustand 实例（setState 注入
 // action 桩）；ipc.resource.list 在 ipc client 层替身（vi.hoisted +
@@ -111,14 +113,14 @@ describe('TeamCapabilityPicker — 已失效引用（unresolved，T5）', () => 
     expect(await screen.findByText('不可用（1）')).toBeInTheDocument();
     expect(screen.getByText('dead-mcp')).toBeInTheDocument();
     expect(screen.getByText('已失效')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: '移除已失效引用：dead-mcp' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '移除不可用引用：dead-mcp' })).toBeInTheDocument();
   });
 
   it('点移除 → removeTeamCapability(teamId, type, slug)，随后 onChanged 重读', async () => {
     mockCandidates();
     const onChanged = vi.fn().mockResolvedValue(undefined);
     renderPicker(MIXED, onChanged);
-    fireEvent.click(await screen.findByRole('button', { name: '移除已失效引用：dead-mcp' }));
+    fireEvent.click(await screen.findByRole('button', { name: '移除不可用引用：dead-mcp' }));
     await waitFor(() => expect(removeTeamCapability).toHaveBeenCalledWith('team-1', 'mcp', 'dead-mcp'));
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
   });
@@ -128,7 +130,7 @@ describe('TeamCapabilityPicker — 已失效引用（unresolved，T5）', () => 
     renderPicker(MIXED);
     fireEvent.click(screen.getByRole('button', { name: /^技能/ }));
     expect(await screen.findByText('dead-skill')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: '移除已失效引用：dead-skill' }));
+    fireEvent.click(screen.getByRole('button', { name: '移除不可用引用：dead-skill' }));
     await waitFor(() => expect(removeTeamCapability).toHaveBeenCalledWith('team-1', 'skill', 'dead-skill'));
   });
 
@@ -143,16 +145,27 @@ describe('TeamCapabilityPicker — 已失效引用（unresolved，T5）', () => 
     expect(screen.queryByText('2/1')).not.toBeInTheDocument();
   });
 
-  it('候选为空但存在已失效 → 空态文案带「另有 N 个已失效引用」', async () => {
+  it('候选为空但存在不可用引用 → 空态文案带计数（T6：deadRefs 口径，两类合并）', async () => {
     renderPicker({
       skills: ['dead-skill', 'dead-skill-2'],
       mcps: ['dead-mcp'],
       unresolvedSkills: ['dead-skill', 'dead-skill-2'],
       unresolvedMcps: ['dead-mcp'],
     });
-    expect(await screen.findByText('尚未注册任何 MCP；另有 1 个已失效引用')).toBeInTheDocument();
+    expect(await screen.findByText('尚未注册任何 MCP；另有 1 个不可用引用')).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /^技能/ }));
-    expect(await screen.findByText('尚未安装任何技能；另有 2 个已失效引用')).toBeInTheDocument();
+    expect(await screen.findByText('尚未安装任何技能；另有 2 个不可用引用')).toBeInTheDocument();
+  });
+
+  it('空态计数用 deadRefs 口径：形态 A 的不在候选引用也计入（T6）', async () => {
+    // 技能候选拉空 + selected 里有 2 个不在候选也不在 unresolved* 的 ref（形态 A
+    // 拉取成功后判 ②）→ 空态文案计 2（改前只数 unresolved* 会漏掉这类）
+    mockResourceList.mockImplementation(async (filter?: { type?: string }) =>
+      filter?.type === 'mcp' ? [MCP_A] : [],
+    );
+    renderPicker({ skills: ['ghost-a', 'ghost-b'], mcps: [] });
+    fireEvent.click(screen.getByRole('button', { name: /^技能/ }));
+    expect(await screen.findByText('尚未安装任何技能；另有 2 个不可用引用')).toBeInTheDocument();
   });
 
   it('移除失败 → 行内错误文案（与写穿错误同一处）+ onChanged 仍被调', async () => {
@@ -160,7 +173,7 @@ describe('TeamCapabilityPicker — 已失效引用（unresolved，T5）', () => 
     removeTeamCapability.mockRejectedValue(new Error('该引用已不存在'));
     const onChanged = vi.fn().mockResolvedValue(undefined);
     renderPicker(MIXED, onChanged);
-    fireEvent.click(await screen.findByRole('button', { name: '移除已失效引用：dead-mcp' }));
+    fireEvent.click(await screen.findByRole('button', { name: '移除不可用引用：dead-mcp' }));
     expect(await screen.findByText('该引用已不存在')).toBeInTheDocument();
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
   });
@@ -183,7 +196,7 @@ describe('TeamCapabilityPicker — 形态 A：不在候选的引用并入「不�
     expect(screen.getByText('1/1')).toBeInTheDocument();
     expect(screen.queryByText('2/1')).not.toBeInTheDocument();
     // 可移除（写穿同款）
-    fireEvent.click(screen.getByRole('button', { name: '移除已失效引用：plugin-mcp' }));
+    fireEvent.click(screen.getByRole('button', { name: '移除不可用引用：plugin-mcp' }));
     await waitFor(() => expect(removeTeamCapability).toHaveBeenCalledWith('team-1', 'mcp', 'plugin-mcp'));
     await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
   });
@@ -204,8 +217,11 @@ describe('TeamCapabilityPicker — 形态 A：不在候选的引用并入「不�
       () => new Promise<ResourceItem[]>((resolve) => { resolvers.push(resolve); }),
     );
     renderPicker({ skills: [], mcps: ['mcp-alpha', 'plugin-mcp'] });
-    // 在途窗口：已选项不闪成「不可用」
-    expect(screen.queryByText('不可用（1）')).not.toBeInTheDocument();
+    // 在途窗口：已选项不闪成「不可用」——断言 plugin-mcp 本身不在文档、且
+    // 不出现任何「不可用（N）」组头（T6 加固：原只查「不可用（1）」字面，对
+    // 「摘掉 loaded 闸」的变异空洞——候选为空时组头计数会变 2，字面断言照样过）
+    expect(screen.queryByText('plugin-mcp')).not.toBeInTheDocument();
+    expect(screen.queryByText(/不可用（\d+）/)).not.toBeInTheDocument();
     for (const resolve of resolvers) resolve([MCP_A]);
     expect(await screen.findByText('不可用（1）')).toBeInTheDocument();
     expect(screen.getByText('plugin-mcp')).toBeInTheDocument();
@@ -324,5 +340,37 @@ describe('TeamCapabilityPicker — 写穿勾选', () => {
     // 重读完成 → 闸门放开
     resolveOnChanged();
     await waitFor(() => expect(screen.getByLabelText('mcp-alpha')).toBeEnabled());
+  });
+});
+
+describe('TeamCapabilityPicker — 候选拉取失败的「无法核对」组（T6 可选项落地）', () => {
+  it('拉取失败：已选但不在 unresolved* 的 ref 单列「无法核对」组、保留移除按钮；空态不声称「尚未注册」', async () => {
+    mockResourceList.mockRejectedValue(new Error('资源库拉取失败'));
+    const onChanged = vi.fn().mockResolvedValue(undefined);
+    renderPicker({ skills: [], mcps: ['mcp-alpha', 'gone-mcp'], unresolvedMcps: ['gone-mcp'] }, onChanged);
+
+    // 行内错误照旧；空态不声称「尚未注册任何 MCP」（候选域不完整 ≠ 没有候选）
+    expect(await screen.findByText('资源库拉取失败')).toBeInTheDocument();
+    expect(screen.getByText('候选清单拉取失败，已选项暂无法核对（可重试或移除）')).toBeInTheDocument();
+    // 「无法核对」组只列已选但无主进程口径可对照的 ref；gone-mcp 有主进程口径
+    //（unresolved*）→ 走「不可用」组照常可见，不重复进「无法核对」
+    expect(screen.getByText('无法核对（1）')).toBeInTheDocument();
+    expect(screen.getByText('mcp-alpha')).toBeInTheDocument();
+    expect(screen.getByText('不可用（1）')).toBeInTheDocument();
+    expect(screen.getByText('gone-mcp')).toBeInTheDocument();
+    // 保留移除按钮（引用不可见则永远清不掉）
+    fireEvent.click(screen.getByRole('button', { name: '移除无法核对引用：mcp-alpha' }));
+    await waitFor(() => expect(removeTeamCapability).toHaveBeenCalledWith('team-1', 'mcp', 'mcp-alpha'));
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+  });
+
+  it('拉取成功落定后「无法核对」组消失（ref 归入「不可用」判定面）', async () => {
+    mockResourceList.mockImplementation(async (filter?: { type?: string }) =>
+      filter?.type === 'mcp' ? [MCP_A] : [],
+    );
+    renderPicker({ skills: [], mcps: ['mcp-alpha', 'plugin-mcp'] });
+    // 拉取落定：plugin-mcp 进「不可用」组；无「无法核对」组
+    expect(await screen.findByText('不可用（1）')).toBeInTheDocument();
+    expect(screen.queryByText(/无法核对/)).not.toBeInTheDocument();
   });
 });

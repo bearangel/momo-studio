@@ -12,7 +12,10 @@
 // 标「已失效」；② 候选拉取成功后既不在候选 slug 集、也不在 unresolved* 的
 // ref（候选口径差 / 拉取口径差）标「不可用」。候选拉取成功落定（loaded）前
 // 不判 ②（加载窗口里把已选项闪成不可用是假阳性）；拉取失败不判 ② 且行内
-// 报错。页签计数 X = selected ∩ 候选 slug（X ≤ Y 由构造保证，杜绝「2/1」）。
+// 报错。组头与移除按钮 aria-label 统一「不可用」口径（T6 措辞统一）。
+// 候选拉取失败时（T6 可选项）：已选但无法对照候选域的 ref 单列「无法核对」
+// 组——不判死、保留移除按钮；空态不声称「尚未注册」。页签计数 X =
+// selected ∩ 候选 slug（X ≤ Y 由构造保证，杜绝「2/1」）。
 // 失败（如 ref 已下线被人话拒绝）→ 行内错误文案，并调 onChanged() 重读
 // 清单让勾选态回到真实值；请求进行中全部 checkbox / 移除按钮禁用（防连点乱序）。
 import { useEffect, useState } from 'react';
@@ -124,6 +127,13 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
   // 组 = 两类合并；①标「已失效」、②标「不可用」，组头统一「不可用（N）」
   const deadRefs = [...unresolvedRefs, ...unusableRefs];
 
+  /** 候选拉取失败时的「无法核对」组（T6 可选项落地）：已选但既不在 unresolved*、
+   *  又无候选域可对照的 ref——既不能证明可用也不能证明不可用，单列并保留移除
+   *  按钮（引用不可见则永远清不掉）。 */
+  const unverifiableRefs = error && !candidatesLoaded
+    ? selected.filter((ref) => !unresolvedRefs.includes(ref))
+    : [];
+
   /** 移除不可用组的引用（写穿）：失败 → 同一处行内错误 + onChanged 重读回落 */
   async function removeUnresolved(type: TeamCapabilityType, slug: string): Promise<void> {
     if (busy) return;
@@ -184,9 +194,13 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
       <div className="flex flex-col gap-1">
         {items.length === 0 ? (
           <div className="text-xs text-tertiary">
-            {unresolvedRefs.length > 0
-              ? `${EMPTY_STATE[tab]}；另有 ${unresolvedRefs.length} 个已失效引用`
-              : EMPTY_STATE[tab]}
+            {error && !candidatesLoaded
+              ? // 候选拉取失败：候选域不完整，不声称「尚未注册」（避免把拉取失败
+                // 误读成「没有候选」）；已选项的去留在下方「无法核对」组呈现
+                '候选清单拉取失败，已选项暂无法核对（可重试或移除）'
+              : deadRefs.length > 0
+                ? `${EMPTY_STATE[tab]}；另有 ${deadRefs.length} 个不可用引用`
+                : EMPTY_STATE[tab]}
           </div>
         ) : (
           items.map((item) => {
@@ -221,7 +235,31 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
                   {unresolvedRefs.includes(slug) ? '已失效' : '不可用'}
                 </Badge>
                 <IconButton
-                  aria-label={`移除已失效引用：${slug}`}
+                  aria-label={`移除不可用引用：${slug}`}
+                  size="sm"
+                  disabled={busy}
+                  className="ml-auto text-tertiary hover:text-status-error"
+                  onClick={() => void removeUnresolved(tab, slug)}
+                >
+                  <X size={16} strokeWidth={1.75} aria-hidden />
+                </IconButton>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {/* 候选拉取失败时的「无法核对」组（T6 可选项）：已选但无候选域可对照的
+            ref——不判死（加载失败窗口把已选项闪成不可用是假阳性），只如实标注
+            「无法核对」并保留移除按钮（引用不可见则永远清不掉）。 */}
+        {unverifiableRefs.length > 0 && (
+          <div className="flex flex-col gap-1">
+            <div className="text-xs text-status-warning">无法核对（{unverifiableRefs.length}）</div>
+            {unverifiableRefs.map((slug) => (
+              <div key={slug} className="flex items-center gap-1.5 text-xs text-secondary">
+                <span>{slug}</span>
+                <Badge tone="warning">无法核对</Badge>
+                <IconButton
+                  aria-label={`移除无法核对引用：${slug}`}
                   size="sm"
                   disabled={busy}
                   className="ml-auto text-tertiary hover:text-status-error"

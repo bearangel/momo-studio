@@ -8,7 +8,23 @@
 //
 // 夹具：真实迁移链 + 真实团队/成员（addMember）+ 技能行（skill_definitions，listInstalled
 // 的 marketplace 源）+ MCP 行（mcp_definitions，listRegistered 的同步读源）。
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+
+// listInstalled 计数替身（T6 懒初始化断言面）：缺省逐字透传真实现，新用例只看
+// 「MCP-only 团队是否触发技能目录扫描」的调用次数。
+const { listInstalledSpy } = vi.hoisted(() => ({
+  listInstalledSpy: vi.fn(),
+}));
+vi.mock('../../src/main/skill/zip-uploader', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/skill/zip-uploader')>();
+  listInstalledSpy.mockImplementation(
+    () => actual.listInstalled() as ReturnType<typeof actual.listInstalled>,
+  );
+  return {
+    ...actual,
+    listInstalled: listInstalledSpy as unknown as typeof actual.listInstalled,
+  };
+});
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -29,6 +45,7 @@ let memberId = '';
 let teamId = '';
 
 beforeEach(async () => {
+  listInstalledSpy.mockClear();
   fs.mkdirSync(tmpRoot, { recursive: true });
   process.env.AP_USER_DATA_DIR = tmpRoot;
   runMigrations();
@@ -162,5 +179,29 @@ describe('团队附加能力', () => {
     expect(listTeams('ws1')).toEqual([]);
     const n = getDb().prepare('SELECT COUNT(*) AS n FROM team_capabilities').get() as { n: number };
     expect(n.n).toBe(0);
+  });
+});
+
+// ─── 懒初始化（T6）：解析域按行内实际类型拉齐 ──────────────────────────────
+describe('listTeamCapabilities 懒初始化（T6）', () => {
+  it('MCP-only 团队不触发 listInstalled 的技能目录扫描', () => {
+    addTeamCapability(teamId, 'mcp', 'github');
+    listInstalledSpy.mockClear();
+
+    const caps = listTeamCapabilities(teamId);
+    expect(caps.mcps).toEqual(['github']);
+    expect(caps.unresolvedMcps).toEqual([]);
+    expect(listInstalledSpy).not.toHaveBeenCalled();
+  });
+
+  it('挂技能行的团队照常扫描（判定面不变）', () => {
+    addTeamCapability(teamId, 'skill', 'code-review');
+    addTeamCapability(teamId, 'mcp', 'github');
+    listInstalledSpy.mockClear();
+
+    const caps = listTeamCapabilities(teamId);
+    expect(caps.skills).toEqual(['code-review']);
+    expect(caps.unresolvedSkills).toEqual([]);
+    expect(listInstalledSpy).toHaveBeenCalled();
   });
 });
