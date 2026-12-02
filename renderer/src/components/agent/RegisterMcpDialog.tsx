@@ -147,27 +147,28 @@ export function RegisterMcpDialog({
         setOauthEnvVar(view.oauthEnvVar);
         // Task 8：认证方式判定——已绑定 → OAuth（只读行，字段组由认证区块接管）；
         // 未绑定读预注册设置，任一字段非空或已存 Secret → OAuth 且草稿预填；
-        // 读取失败（未注册）→ 保持「无」
+        // 读取失败（未注册）→ 保持「无」。配置读取链入外层 promise（return）：
+        // 表单等初值落定再渲染，避免「先画无后翻 OAuth」窗口内手输被 setOauthDraft 覆写
         if (view.oauthConnectionId) {
           setAuthMode('oauth');
-        } else {
-          ipc.oauth
-            .getMcpClientConfig(edit.name)
-            .then((config) => {
-              if (cancelled) return;
-              setOauthDraft(draftFromView(config));
-              const configured =
-                config.clientId.trim() !== '' ||
-                config.scope.trim() !== '' ||
-                config.redirectUri.trim() !== '' ||
-                config.authServerMetadataUrl.trim() !== '' ||
-                config.hasClientSecret;
-              if (configured) setAuthMode('oauth');
-            })
-            .catch(() => {
-              // 未注册：认证方式保持「无」
-            });
+          return;
         }
+        return ipc.oauth
+          .getMcpClientConfig(edit.name)
+          .then((config) => {
+            if (cancelled) return;
+            setOauthDraft(draftFromView(config));
+            const configured =
+              config.clientId.trim() !== '' ||
+              config.scope.trim() !== '' ||
+              config.redirectUri.trim() !== '' ||
+              config.authServerMetadataUrl.trim() !== '' ||
+              config.hasClientSecret;
+            if (configured) setAuthMode('oauth');
+          })
+          .catch(() => {
+            // 未注册：认证方式保持「无」（吞掉使外层 promise 走 resolve，不触发读取失败红字）
+          })
       })
       .catch((err) => {
         if (!cancelled) setError({ kind: 'general', message: `读取 MCP 配置失败：${(err as Error).message}` });
@@ -180,8 +181,9 @@ export function RegisterMcpDialog({
     };
   }, [edit]);
 
-  // Task 8：远程态挂载读取界面默认值（默认回调地址——字段组展示「登记时回调地址」用）；
-  // 失败置空串——字段组回调行显示「读取中…」，不阻塞注册
+  // Task 8：远程态挂载读取界面默认值（默认回调地址——字段组展示「登记时回调地址」用）。
+  // 失败保留现值：拿到过正确地址就不被后一次失败覆写成永久「读取中…」；
+  // 从未拿到过（初值 ''）则字段组回调行显示「读取中…」，注册照常可提交
   useEffect(() => {
     if (transport !== 'http') return;
     let cancelled = false;
@@ -191,7 +193,7 @@ export function RegisterMcpDialog({
         if (!cancelled) setOauthDefaults(defaults.defaultCallbackUri);
       })
       .catch(() => {
-        if (!cancelled) setOauthDefaults('');
+        // 失败保留现值（含空串）——空串时无需置回 ''
       });
     return () => {
       cancelled = true;
@@ -230,7 +232,7 @@ export function RegisterMcpDialog({
   };
 
   /** Task 8：字段组草稿变动——改哪个字段就清哪个字段的校验错误
-   *  （secretInput 的变化对应 clientSecret 键；口径与 OAuth 设置面板一致） */
+   *  （secretInput / clearSecret 的变化都对应 clientSecret 键；口径与 OAuth 设置面板一致） */
   const patchOauthDraft = (next: McpOAuthDraft): void => {
     setOauthDraft(next);
     setOauthErrors((prev) => {
@@ -240,7 +242,7 @@ export function RegisterMcpDialog({
       if (next.scope !== oauthDraft.scope) delete nextErrors.scope;
       if (next.redirectUri !== oauthDraft.redirectUri) delete nextErrors.redirectUri;
       if (next.authServerMetadataUrl !== oauthDraft.authServerMetadataUrl) delete nextErrors.authServerMetadataUrl;
-      if (next.secretInput !== oauthDraft.secretInput) delete nextErrors.clientSecret;
+      if (next.secretInput !== oauthDraft.secretInput || next.clearSecret !== oauthDraft.clearSecret) delete nextErrors.clientSecret;
       return nextErrors;
     });
   };

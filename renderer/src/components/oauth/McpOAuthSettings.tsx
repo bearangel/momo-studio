@@ -67,7 +67,7 @@ export function McpOAuthSettings({ mcpName, onSaved }: McpOAuthSettingsProps): J
   }, [mcpName]);
 
   // 草稿变动：saved 与 saveError 复位；改哪个字段就清哪个字段的校验错误
-  // （secretInput 的变化对应 clientSecret 键；其余键保留到下次保存时重算）
+  // （secretInput / clearSecret 的变化都对应 clientSecret 键；其余键保留到下次保存时重算）
   const patchDraft = (next: McpOAuthDraft): void => {
     if (draft === null) return; // 仅字段组渲染后可达（draft 就位才挂 onChange），卫语句兼作类型窄化
     setDraft(next);
@@ -80,7 +80,7 @@ export function McpOAuthSettings({ mcpName, onSaved }: McpOAuthSettingsProps): J
       if (next.scope !== draft.scope) delete nextErrors.scope;
       if (next.redirectUri !== draft.redirectUri) delete nextErrors.redirectUri;
       if (next.authServerMetadataUrl !== draft.authServerMetadataUrl) delete nextErrors.authServerMetadataUrl;
-      if (next.secretInput !== draft.secretInput) delete nextErrors.clientSecret;
+      if (next.secretInput !== draft.secretInput || next.clearSecret !== draft.clearSecret) delete nextErrors.clientSecret;
       return nextErrors;
     });
   };

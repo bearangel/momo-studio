@@ -17,7 +17,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { RegisterMcpDialog } from './RegisterMcpDialog';
 import { useWorkspaceStore } from '../../stores/workspace.store';
-import type { McpEditView, ResourceItem, Workspace } from '../../ipc/types';
+import type { McpEditView, McpOAuthClientConfigView, ResourceItem, Workspace } from '../../ipc/types';
 
 const resourceRegisterMcp = vi.fn();
 const resourceList = vi.fn();
@@ -561,6 +561,8 @@ describe('RegisterMcpDialog — 认证方式与 OAuth 设置（Task 8）', () =>
     fireEvent.click(screen.getByRole('radio', { name: 'OAuth' }));
     expect(await screen.findByLabelText('Client ID')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: '注册并授权' })).toBeInTheDocument();
+    // 默认回调地址来自 oauth:getMcpOAuthDefaults（锁成功路径——defaults effect 被删则此断言红）
+    expect(await screen.findByText('http://127.0.0.1:48484/callback', { selector: 'code' })).toBeInTheDocument();
   });
 
   it('镜像校验不过：不再发请求，字段红字 role=alert 在回调地址覆盖下方、旧 general 红字被清', async () => {
@@ -658,13 +660,20 @@ describe('RegisterMcpDialog — 认证方式与 OAuth 设置（Task 8）', () =>
     expect(mcpStart).not.toHaveBeenCalled();
   });
 
-  it('getMcpOAuthDefaults 失败：字段组仍渲染、回调地址行显示「读取中…」', async () => {
+  it('getMcpOAuthDefaults 失败：字段组仍渲染、回调地址行显示「读取中…」，注册与启动照常', async () => {
     oauthGetMcpOAuthDefaults.mockRejectedValue(new Error('defaults down'));
     render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
     fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
     fireEvent.click(screen.getByRole('radio', { name: 'OAuth' }));
     expect(await screen.findByLabelText('Client ID')).toBeInTheDocument();
     expect(screen.getByText('读取中…')).toBeInTheDocument();
+    // Review Focus ③：defaults 拉取失败不阻塞注册（草稿为空不保存设置，直接注册启动）
+    fireEvent.change(screen.getByLabelText('名称'), { target: { value: 'm' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.example.com/mcp' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并授权' }));
+    await waitFor(() => expect(mcpStart).toHaveBeenCalledTimes(1));
+    expect(resourceRegisterMcp).toHaveBeenCalledTimes(1);
+    expect(oauthSetMcpClientConfig).not.toHaveBeenCalled();
   });
 
   it('编辑态已绑定：只读行「认证方式：OAuth」，页面只有折叠里的那一个 Client ID 字段', async () => {
@@ -685,6 +694,8 @@ describe('RegisterMcpDialog — 认证方式与 OAuth 设置（Task 8）', () =>
     expect(
       await screen.findByText((_, el) => el?.tagName === 'DIV' && el.textContent === '认证方式：OAuth'),
     ).toBeInTheDocument();
+    // 绑定即只读：不渲染认证方式选择器
+    expect(screen.queryByRole('radio', { name: '无' })).toBeNull();
     // 新表单不渲染 OAuth 字段组——展开认证区块的「高级：OAuth 设置」后，
     // 页面上的 Client ID 只有折叠区里那一个
     fireEvent.click(screen.getByText('高级：OAuth 设置'));
@@ -713,5 +724,76 @@ describe('RegisterMcpDialog — 认证方式与 OAuth 设置（Task 8）', () =>
     render(<RegisterMcpDialog edit={{ name: 'context7' }} onClose={() => {}} onSuccess={() => {}} />);
     expect(await screen.findByLabelText('Client ID')).toHaveValue('momo-studio');
     expect(screen.getByRole('radio', { name: 'OAuth' })).toBeChecked();
+    // 只清除 Secret 再保存：清除必须穿过弹窗的 draftIsBlank 门，落 clientSecret: null
+    fireEvent.click(screen.getByRole('button', { name: '清除' }));
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(oauthSetMcpClientConfig).toHaveBeenCalledTimes(1));
+    expect(oauthSetMcpClientConfig).toHaveBeenCalledWith('context7', expect.objectContaining({ clientSecret: null }));
+  });
+
+  it('编辑态未绑定但设置非空：表单等 OAuth 初值落定才渲染——首帧即 OAuth 选中，无「先画无后翻」覆盖窗口', async () => {
+    resourceGetMcpEditView.mockResolvedValue({
+      name: 'context7',
+      transport: 'streamable_http',
+      version: '1.0.0',
+      command: '',
+      args: [],
+      env: {},
+      url: 'https://mcp.context7.com/mcp',
+      headers: {},
+      enabled: true,
+    });
+    // 手动 deferred 卡住 getMcpClientConfig，观察「视图就位、初值未落定」的窗口
+    let resolveConfig!: (value: McpOAuthClientConfigView) => void;
+    oauthGetMcpClientConfig.mockImplementation(
+      () => new Promise<McpOAuthClientConfigView>((resolve) => {
+        resolveConfig = resolve;
+      }),
+    );
+    render(<RegisterMcpDialog edit={{ name: 'context7' }} onClose={() => {}} onSuccess={() => {}} />);
+    // 视图 promise 已落定（配置读取已在 .then 里发起）但初值未落定：表单仍是加载占位
+    await waitFor(() => expect(oauthGetMcpClientConfig).toHaveBeenCalledWith('context7'));
+    expect(screen.getByText('加载中…')).toBeInTheDocument();
+    expect(screen.queryByLabelText('名称')).toBeNull();
+    expect(screen.queryByRole('radio', { name: 'OAuth' })).toBeNull();
+    // 初值落定：首帧即 OAuth 选中、草稿预填——不存在先画「无」再翻 OAuth 的覆盖窗口
+    resolveConfig({ clientId: 'momo-studio', scope: '', redirectUri: '', authServerMetadataUrl: '', hasClientSecret: true });
+    expect(await screen.findByRole('radio', { name: 'OAuth' })).toBeChecked();
+    expect(screen.getByLabelText('Client ID')).toHaveValue('momo-studio');
+  });
+
+  it('仅存 Secret 的条目：只清除再保存仍落 clientSecret: null（draftIsBlank 门不被全空四项吞掉清除）', async () => {
+    resourceGetMcpEditView.mockResolvedValue({
+      name: 'secretly',
+      transport: 'streamable_http',
+      version: '1.0.0',
+      command: '',
+      args: [],
+      env: {},
+      url: 'https://mcp.example.com/mcp',
+      headers: {},
+      enabled: true,
+    });
+    // 四项全空 + 已存 Secret：hasClientSecret 是认证方式判定与 draftIsBlank 的唯一信号
+    oauthGetMcpClientConfig.mockResolvedValue({
+      clientId: '',
+      scope: '',
+      redirectUri: '',
+      authServerMetadataUrl: '',
+      hasClientSecret: true,
+    });
+    render(<RegisterMcpDialog edit={{ name: 'secretly' }} onClose={() => {}} onSuccess={() => {}} />);
+    expect(await screen.findByLabelText('Client ID')).toHaveValue('');
+    expect(screen.getByRole('radio', { name: 'OAuth' })).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: '清除' }));
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(oauthSetMcpClientConfig).toHaveBeenCalledTimes(1));
+    expect(oauthSetMcpClientConfig).toHaveBeenCalledWith('secretly', {
+      clientId: '',
+      scope: '',
+      redirectUri: '',
+      authServerMetadataUrl: '',
+      clientSecret: null,
+    });
   });
 });
