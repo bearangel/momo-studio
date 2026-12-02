@@ -111,7 +111,7 @@ momo-studio 作为 MCP 客户端连接内网 DAP-E（`https://10.51.104.84:39530
 
 - 全部字段 trim；空串即「未设置」。
 - `clientId`：非空时长度 ≤ 512。
-- `scope`：长度 ≤ 1024，按空白切分后无空 token。
+- `scope`：长度 ≤ 1024，按空白切分后无空 token。**[实施注记 2026-12-02]** 主进程实装与字面不同：`normalizeScope` 先把连续空白折叠为单个空格（`trim` + `split(/\s+/)` 重拼），只查归一后的 1024 长度，**从不因空白形态拒绝**；渲染端镜像（`mcp-oauth-draft.ts` 的 `normalizeScope` / `validateMcpOAuthDraft`）与主进程同口径。
 - `redirectUri`：为空或必须同时满足——`http:` 协议；主机是 `127.0.0.1` 或 `localhost`；端口是 1–65535 的整数且必填；路径以 `/` 开头；无查询串、无片段、无用户名密码。这是安全边界：覆盖项不得把回调引到非回环地址。
 - `authServerMetadataUrl`：为空或通过 `isHttpsOrLoopbackHttp`。
 
@@ -287,6 +287,8 @@ export interface McpOAuthClientConfigInput extends McpOAuthClientConfig {
 
 ### 8.10 界面
 
+**[实施注记 2026-12-02]** 本节已落地（`3875f545`…`4153c42a`），验收见 `.omo/qa-reports/2026-12-02-mcp-oauth-ui/report.md`（gitignored）。
+
 **[修订 2026-12-02——用户在 P1 静态预览后裁定，取代本节初稿的「401 主路径」方案]** 新建表单改为**选择器驱动**：用户在表单里一次声明「这个用 OAuth」并填好设置，点一次保存就走到授权，不必先注册失败一次再回头补设置。预览（已获批，gitignored）：`.omo/previews/mcp-oauth-settings.html`；定值清单见 §8.10.6。
 
 #### 8.10.1 组件
@@ -325,7 +327,7 @@ export interface McpOAuthClientConfigInput extends McpOAuthClientConfig {
 
 #### 8.10.6 预览定值清单（已获批，落码后逐项核对）
 
-「认证方式」用原子件 `Segmented`（label 14px secondary）；OAuth 组外框 `rounded-md border border-subtle bg-surface-1 px-3 py-2`、内距 8px；回调地址 code 条 12px 等宽 + `CopyButton`（11px）；Client ID / Secret 标签 13px secondary、输入 34px 高 / 6px 圆角 / `bg-surface-2`；「更多设置」折叠 = 分隔线 + chevron 14px + 12px secondary，展开后内容左缩进 22px；提示行 12px tertiary；底部按钮 OAuth 时「注册并授权」；401 横幅文案追加「，已为你切到 OAuth」；Secret 三态按钮 secondary sm「清除 / 撤销清除」；编辑面保存行 primary「保存设置」+「已保存」12px success；字段级错误 12px error `role="alert"`；`OAuthErrorBlock` 6px 圆角、error 边框 + error-tint 底、首行 13px error、轨迹块 `bg-surface-2` 12px 等宽、默认露 4 行（约 84px）+「展开全部（N 步）」。
+「认证方式」用原子件 `Segmented`（label 14px secondary）；OAuth 组外框 `rounded-md border border-subtle bg-surface-1 px-3 py-2`、内距 8px；回调地址 code 条 12px 等宽 + `CopyButton`（11px）；Client ID / Secret 标签 13px secondary、输入与 `Input` 原子件一致（实际 37.5px；原子件优先，避免与同弹窗其它输入错位）/ 6px 圆角 / `bg-surface-2`；「更多设置」折叠 = 分隔线 + chevron 14px + 12px secondary，展开后内容左缩进 22px；提示行 12px tertiary；底部按钮 OAuth 时「注册并授权」；401 横幅文案追加「，已为你切到 OAuth」；Secret 三态按钮 secondary sm「清除 / 撤销清除」；编辑面保存行 primary「保存设置」+「已保存」12px success；字段级错误 12px error `role="alert"`；`OAuthErrorBlock` 6px 圆角、error 边框 + error-tint 底、首行 13px error、轨迹块 `bg-surface-2` 12px 等宽、默认露 4 行（约 84px）+「展开全部（N 步）」。
 
 ### 8.11 整行覆盖与删除路径
 
