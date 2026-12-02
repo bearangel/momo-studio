@@ -31,6 +31,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { X } from 'lucide-react';
 import { ipc } from '../../ipc/client';
+import type { McpOAuthClientConfigView } from '../../ipc/types';
 import { ipcErrorMessage } from '../../lib/ipc-error';
 import { isSupportedRemoteUrl } from '../../lib/mcp-json';
 import {
@@ -92,6 +93,18 @@ function recordToRows(rec: Record<string, string>): KVRow[] {
   return entries.map(([key, value]) => ({ key, value }));
 }
 
+/** 预注册设置是否已配置（四项任一非空，或密钥环里已存 Secret）——
+ *  挂载预填与「撤销授权后重读」共用同一口径（决定认证方式是否回到 OAuth） */
+function oauthConfigConfigured(config: McpOAuthClientConfigView): boolean {
+  return (
+    config.clientId.trim() !== '' ||
+    config.scope.trim() !== '' ||
+    config.redirectUri.trim() !== '' ||
+    config.authServerMetadataUrl.trim() !== '' ||
+    config.hasClientSecret
+  );
+}
+
 export function RegisterMcpDialog({
   onClose,
   onSuccess,
@@ -129,6 +142,13 @@ export function RegisterMcpDialog({
   // Task 8：认证方式（新建默认无；编辑态在视图就位后判定）+ 预注册设置草稿与逐字段校验错误
   const [authMode, setAuthMode] = useState<McpOAuthAuthMode>('none');
   const [oauthDraft, setOauthDraft] = useState<McpOAuthDraft>(EMPTY_MCP_OAUTH_DRAFT);
+  // 草稿就绪锁存（终审修复 2026-12-02）：false = 当前 oauthDraft 不可信（编辑预填在途，
+  // 或撤销授权后的重读在途），提交时不得落库——空草稿不等于「用户清空」。
+  // 新建态没有要读的库里初值，恒就绪；编辑态由预填链 / 撤销后重读落定时置真。
+  const oauthDraftReadyRef = useRef(edit === undefined);
+  // 草稿代际：撤销授权后重读设置时 ++，在途读取落定后按代际判断是否作废
+  // （写法同 Task 8 的 cancelled：由最新一代接管就绪位与草稿）
+  const oauthDraftGenerationRef = useRef(0);
   // 默认回调地址（oauth:getMcpOAuthDefaults）；空串 = 读取中（字段组回调行显示「读取中…」）
   const [oauthDefaults, setOauthDefaults] = useState('');
   const [oauthErrors, setOauthErrors] = useState<McpOAuthDraftErrors>({});
@@ -146,6 +166,7 @@ export function RegisterMcpDialog({
   useEffect(() => {
     if (editName === undefined) return;
     let cancelled = false;
+    const generation = oauthDraftGenerationRef.current;
     ipc.resource
       .getMcpEditView(editName)
       .then((view) => {
@@ -181,13 +202,7 @@ export function RegisterMcpDialog({
           .then((config) => {
             if (cancelled) return;
             setOauthDraft(draftFromView(config));
-            const configured =
-              config.clientId.trim() !== '' ||
-              config.scope.trim() !== '' ||
-              config.redirectUri.trim() !== '' ||
-              config.authServerMetadataUrl.trim() !== '' ||
-              config.hasClientSecret;
-            if (configured) setAuthMode('oauth');
+            if (oauthConfigConfigured(config)) setAuthMode('oauth');
           })
           .catch((err: unknown) => {
             if (cancelled) return;
@@ -202,7 +217,11 @@ export function RegisterMcpDialog({
         if (!cancelled) setError({ kind: 'general', message: `读取 MCP 配置失败：${(err as Error).message}` });
       })
       .finally(() => {
-        if (!cancelled) setLoadingEdit(false);
+        if (cancelled) return;
+        setLoadingEdit(false);
+        // 预填链落定（读到设置 / 确认未注册 / 已绑定或 stdio 早退）→ 草稿可信。
+        // 代际已变说明撤销后重读接管了，就绪位归最新一代管，这里不抢
+        if (oauthDraftGenerationRef.current === generation) oauthDraftReadyRef.current = true;
       });
     return () => {
       cancelled = true;
@@ -283,6 +302,37 @@ export function RegisterMcpDialog({
       if (next.secretInput !== oauthDraft.secretInput || next.clearSecret !== oauthDraft.clearSecret) delete nextErrors.clientSecret;
       return nextErrors;
     });
+  };
+
+  /** 认证区块（McpAuthSection）绑定态变更：撤销授权（编辑已绑定 → 绑定列被清）时，
+   *  草稿在绑定期从未预填（预填链对已绑定条目早退）——若直接提交空草稿，
+   *  主进程会整体覆盖库里的 oauth_client_json（撤销只清绑定列、不清设置），
+   *  即「撤销授权」把用户的预注册设置一起抹掉。处置：先锁住就绪位、重读设置，
+   *  落定后再放行保存（终审修复 2026-12-02）。envVar 变化与授权完成不触发重读 */
+  const handleAuthSectionChange = (next: { connectionId: string; envVar: string }): void => {
+    const hadBinding = oauthConnectionId !== undefined;
+    setOauthConnectionId(next.connectionId || undefined);
+    setOauthEnvVar(next.envVar || undefined);
+    if (!edit || transport !== 'http' || !hadBinding || next.connectionId !== '') return;
+    const generation = (oauthDraftGenerationRef.current += 1);
+    oauthDraftReadyRef.current = false;
+    void ipc.oauth
+      .getMcpClientConfig(edit.name)
+      .then((config) => {
+        if (oauthDraftGenerationRef.current !== generation) return;
+        setOauthDraft(draftFromView(config));
+        setAuthMode(oauthConfigConfigured(config) ? 'oauth' : 'none');
+      })
+      .catch(() => {
+        if (oauthDraftGenerationRef.current !== generation) return;
+        // 读不到（未注册 / 密钥环不可用等）按「未设置」处理：草稿清空、认证方式回「无」；
+        // 就绪位在 finally 置真——此时库里的真相就是「没有可保留的设置」
+        setOauthDraft(EMPTY_MCP_OAUTH_DRAFT);
+        setAuthMode('none');
+      })
+      .finally(() => {
+        if (oauthDraftGenerationRef.current === generation) oauthDraftReadyRef.current = true;
+      });
   };
 
   // 401 自动授权与横幅「去授权」共用同一把防重入锁（Task 9）：同 tick 双触发只发一次
@@ -405,9 +455,12 @@ export function RegisterMcpDialog({
         //   - 编辑未绑定态**一律保存**——清空四项即清空（用户「撤销预注册、回到动态注册」
         //     的唯一入口；本表单是该条目编辑设置的全部界面）；
         //   - 新建态沿用「草稿全空不保存」（选了 OAuth 但什么都没填不写库）
+        //   - 草稿未就绪（编辑预填 / 撤销授权后的重读在途）一律不保存——此刻的
+        //     空草稿不是「用户清空」，落库会抹掉已存设置（终审修复 2026-12-02）
         const shouldSaveOauth =
           transport === 'http' &&
           authMode === 'oauth' &&
+          oauthDraftReadyRef.current &&
           !(edit && oauthConnectionId) &&
           (edit !== undefined || !draftIsBlank(oauthDraft));
         if (shouldSaveOauth) {
@@ -552,10 +605,7 @@ export function RegisterMcpDialog({
                     transport="stdio"
                     connectionId={oauthConnectionId}
                     envVar={oauthEnvVar}
-                    onChange={(next) => {
-                      setOauthConnectionId(next.connectionId || undefined);
-                      setOauthEnvVar(next.envVar || undefined);
-                    }}
+                    onChange={handleAuthSectionChange}
                   />
                 )}
               </div>
@@ -634,10 +684,7 @@ export function RegisterMcpDialog({
                 transport="streamable_http"
                 connectionId={oauthConnectionId}
                 envVar={oauthEnvVar}
-                onChange={(next) => {
-                  setOauthConnectionId(next.connectionId || undefined);
-                  setOauthEnvVar(next.envVar || undefined);
-                }}
+                onChange={handleAuthSectionChange}
               />
             )}
           </>

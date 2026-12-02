@@ -36,6 +36,9 @@ const mcpStart = vi.fn();
 // 订阅桩 impl 常驻——mockReset 会清掉返回退订函数的实现）
 const oauthListConnections = vi.fn();
 const oauthListBoundMcps = vi.fn();
+// 撤销授权（McpAuthSection 两步确认的确认步）：disconnect 吊销令牌 + unbindMcp 清绑定
+const oauthDisconnect = vi.fn();
+const oauthUnbindMcp = vi.fn();
 // 参数显式标注（Task 9）：测试要从 mock.calls 里取回订阅 handler，向等待框推 failed 载荷
 const oauthOnAuthorizationChanged = vi.fn((_cb: (payload: AuthorizationChangedPayload) => void) => () => undefined);
 // Task 8：OAuth 预注册设置读写与界面默认值（安装前进字面量——命名空间冻结后只能 mock*）
@@ -67,6 +70,8 @@ const mockApi = {
   oauth: {
     listConnections: oauthListConnections,
     listBoundMcps: oauthListBoundMcps,
+    disconnect: oauthDisconnect,
+    unbindMcp: oauthUnbindMcp,
     onAuthorizationChanged: oauthOnAuthorizationChanged,
     getMcpClientConfig: oauthGetMcpClientConfig,
     getMcpOAuthDefaults: oauthGetMcpOAuthDefaults,
@@ -113,6 +118,10 @@ beforeEach(() => {
   oauthListConnections.mockResolvedValue([]);
   oauthListBoundMcps.mockReset();
   oauthListBoundMcps.mockResolvedValue([]);
+  oauthDisconnect.mockReset();
+  oauthDisconnect.mockResolvedValue({ affectedMcpNames: [] });
+  oauthUnbindMcp.mockReset();
+  oauthUnbindMcp.mockResolvedValue(undefined);
   oauthGetMcpClientConfig.mockReset();
   oauthGetMcpClientConfig.mockResolvedValue({ ...EMPTY_OAUTH_CONFIG_VIEW });
   oauthGetMcpOAuthDefaults.mockReset();
@@ -902,6 +911,87 @@ describe('RegisterMcpDialog — 认证方式与 OAuth 设置（Task 8）', () =>
     fireEvent.click(screen.getByRole('button', { name: '保存' }));
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     expect(oauthSetMcpClientConfig).not.toHaveBeenCalled();
+  });
+
+  // ── 终审修复 2026-12-02：撤销授权不得连带抹掉预注册设置 ──────────────
+  // 撤销只清绑定列（主进程 unbindConnectionFromMcp），不动 oauth_client_json；
+  // 但绑定期草稿从未预填（预填链对已绑定条目早退）——旧实现里撤销后提交会用
+  // 四项空串整体覆盖设置（数据丢失）。现在撤销后先锁就绪位、重读设置再放行。
+  const BOUND_HTTP_VIEW: McpEditView = {
+    name: 'notion',
+    transport: 'streamable_http',
+    version: '1.0.0',
+    command: '',
+    args: [],
+    env: {},
+    url: 'https://mcp.notion.com/mcp',
+    headers: {},
+    enabled: true,
+    oauthConnectionId: 'conn-1',
+  };
+  const CONNECTION_VIEW = {
+    id: 'conn-1',
+    displayName: 'Notion',
+    accountLabel: '',
+    status: 'connected' as const,
+    scopes: '',
+    expiresAt: null,
+    source: 'mcp' as const,
+  };
+
+  /** 渲染已绑定编辑态并走完「撤销授权…」两步确认 */
+  const renderAndRevoke = async (onClose: () => void): Promise<void> => {
+    resourceGetMcpEditView.mockResolvedValue(BOUND_HTTP_VIEW);
+    oauthListConnections.mockResolvedValue([CONNECTION_VIEW]);
+    oauthListBoundMcps.mockResolvedValue(['notion']);
+    oauthDisconnect.mockResolvedValue({ affectedMcpNames: ['notion'] });
+    oauthUnbindMcp.mockResolvedValue(undefined);
+    render(<RegisterMcpDialog edit={{ name: 'notion' }} onClose={onClose} onSuccess={() => {}} />);
+    await screen.findByLabelText('URL');
+    fireEvent.click(await screen.findByText('撤销授权…'));
+    fireEvent.click(await screen.findByRole('button', { name: '确认撤销' }));
+    // 撤销落定：只读行消失、绑定态认证区块卸载（认证方式选择器出现）
+    expect(await screen.findByRole('radio', { name: '无' })).toBeInTheDocument();
+  };
+
+  it('已绑定 → 撤销授权 → 重读在途时保存：setMcpClientConfig 未被调用（空草稿不得抹掉库里设置）', async () => {
+    // 重读设置卡住：停在「绑定已清、草稿尚未回填」的窗口
+    let resolveConfig!: (value: McpOAuthClientConfigView) => void;
+    oauthGetMcpClientConfig.mockImplementation(
+      () => new Promise<McpOAuthClientConfigView>((resolve) => { resolveConfig = resolve; }),
+    );
+    const onClose = vi.fn();
+    await renderAndRevoke(onClose);
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(oauthSetMcpClientConfig).not.toHaveBeenCalled();
+    // 释放在途重读（避免卸载后悬着的 promise；就绪位此后才置真）
+    await act(async () => {
+      resolveConfig({ clientId: 'library-client', scope: '', redirectUri: '', authServerMetadataUrl: '', hasClientSecret: false });
+    });
+  });
+
+  it('已绑定 → 撤销授权 → 重读回填库里的设置；此后再保存把该值写回（撤销不丢设置）', async () => {
+    oauthGetMcpClientConfig.mockResolvedValue({
+      clientId: 'library-client',
+      scope: 'read',
+      redirectUri: '',
+      authServerMetadataUrl: '',
+      hasClientSecret: false,
+    });
+    await renderAndRevoke(() => {});
+    // 重读落定：认证方式回到 OAuth、Client ID 显示库里的真值
+    await waitFor(() => expect(screen.getByLabelText('Client ID')).toHaveValue('library-client'));
+    expect(screen.getByRole('radio', { name: 'OAuth' })).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(oauthSetMcpClientConfig).toHaveBeenCalledTimes(1));
+    expect(oauthSetMcpClientConfig).toHaveBeenCalledWith('notion', {
+      clientId: 'library-client',
+      scope: 'read',
+      redirectUri: '',
+      authServerMetadataUrl: '',
+      clientSecret: undefined,
+    });
   });
 
   it('编辑态未绑定：getMcpClientConfig 因「密钥环不可用」被拒 → 认证方式「无」+ 可关闭的黄字提示', async () => {
