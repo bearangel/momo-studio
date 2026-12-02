@@ -31,6 +31,33 @@ import { isBundledRuntime } from '../util/bundled-runtime';
 import { getDb } from '../storage/db';
 import { listAllPluginSkills } from '../plugin/assembly';
 
+/** 技能 zip 落盘成功后的全局池内重配置（T6 触发源第二批）：技能内容经 spawn 注入
+ *  AGENT_CONFIG，在线成员经 reconfigureAllRunningMembers 池内换芯下一轮生效——
+ *  此前只靠冷启动。幂等跳过（零写盘）不触发：无效变更不抬代际、不杀在线成员的
+ *  预热进程（workspace allocation D17 同款口径）。**必须调用期动态 import**：本
+ *  模块在 spawn-helpers 的静态闭包上（resolveBuiltinSkillsDir 被其静态引用），而
+ *  runtime-registry 的静态闭包经 resource-ops 反向牵回本模块——静态边即成环。
+ *  失败不回滚、不上抛（写已成功返回）：逐作用域失败已在 runtime-registry 留痕，
+ *  这里补一条汇总 warn；意外拒绝走 catch 兜底 warn。 */
+function reconfigureAfterZipWrite(slugs: string[]): void {
+  void import('../agent/runtime-registry')
+    .then(({ reconfigureAllRunningMembers }) => reconfigureAllRunningMembers())
+    .then((failed) => {
+      if (failed.length === 0) return;
+      logger.warn('技能上传后的重配置部分失败（已写入，下一轮可能仍是旧配置）', {
+        slugs,
+        failedScopeCount: failed.length,
+        failedScopes: failed.slice(0, 3),
+      });
+    })
+    .catch((err) =>
+      logger.warn('技能上传后的重配置失败（已写入）', {
+        slugs,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+}
+
 /** 已安装 skill 的对外展示结构（listInstalled 返回） */
 export interface InstalledSkill {
   slug: string;
@@ -153,6 +180,8 @@ export function uploadSkillZip(buffer: Buffer, filename: string): UploadedSkill[
   const hash = crypto.createHash('sha256').update(buffer).digest('hex');
   const skillsDir = getSkillsDir();
   const results: UploadedSkill[] = [];
+  // 实际落盘的 slug（幂等跳过的不计）——零写盘时不发起重配置（D17 口径）
+  const writtenSlugs: string[] = [];
 
   for (const skillEntry of skillEntries) {
     // 校验 SKILL.md 路径深度：≤ 2 段（SKILL.md 或 <slug>/SKILL.md）
@@ -254,9 +283,15 @@ export function uploadSkillZip(buffer: Buffer, filename: string): UploadedSkill[
       // 写 hash 标记文件——区分 custom（有此文件）vs marketplace（无此文件）的关键
       fs.writeFileSync(hashFile, hash);
       logger.info('Skill zip 上传成功', { slug, hash });
+      writtenSlugs.push(slug);
     }
 
     results.push({ slug, name: name || slug, description });
+  }
+
+  // 写成功 → 全部在线成员池内重配置（T6 触发源第二批；至少一个 skill 实际落盘才发）
+  if (writtenSlugs.length > 0) {
+    reconfigureAfterZipWrite(writtenSlugs);
   }
 
   return results;

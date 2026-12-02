@@ -490,26 +490,20 @@ export async function reconfigureWorkspaceRuntime(workspaceId: string): Promise<
   return failed;
 }
 
-/** 全部 workspace 的在线成员逐个池内重配置（资源 / 供应商级变更的生效通道——
- *  技能 / MCP / 供应商 key 更新触达的成员面不限于单 workspace 单团队，这里
- *  全量扫一遍。顺序处理，单个作用域失败只 warn、继续其余。
+/** 全部在线成员逐个池内重配置（资源 / 供应商级变更的生效通道——技能 / MCP /
+ *  供应商 key 更新触达的成员面不限于单 workspace 单团队，这里全量扫一遍。
+ *  顺序处理，单个作用域失败只 warn、继续其余。
  *  @returns 失败的作用域键清单（D19/T2 口径：空数组 = 全部成功；调用方据此留痕） */
 export async function reconfigureAllRunningMembers(): Promise<string[]> {
-  // workspace 清单经调用期动态 import：注册表的求值期静态模块图保持与既有完全
-  // 一致（workspace/crud 不在注册表既有静态图上，不新增静态边——理由同下）
-  const { listWorkspaces } = await import('../workspace/crud');
+  // 在线成员清单单条 SQL 直查（T6 改准：先前经调用期动态 import listWorkspaces
+  // 再逐 workspace 查成员，是 N+1 且注释失实——真实理由只是清单来源；last_running
+  // 全表口径与 isAgentRunning 同源，不需要 workspace 清单做桥）。
+  const rows = getDb()
+    .prepare('SELECT instance_id FROM workspace_agent_members WHERE last_running = 1')
+    .all() as Array<{ instance_id: string }>;
   const failed: string[] = [];
-  for (const ws of listWorkspaces()) {
-    // 在线成员清单直查 DB（last_running = 1）——沿用 reconfigureWorkspaceRuntime
-    // 的直查口径与注释理由（不经 agent-queries，注册表求值期静态图零新增边）
-    const rows = getDb()
-      .prepare(
-        'SELECT instance_id FROM workspace_agent_members WHERE workspace_id = ? AND last_running = 1',
-      )
-      .all(ws.id) as Array<{ instance_id: string }>;
-    for (const row of rows) {
-      failed.push(...(await reconfigureMemberRuntime(row.instance_id)));
-    }
+  for (const row of rows) {
+    failed.push(...(await reconfigureMemberRuntime(row.instance_id)));
   }
   return failed;
 }

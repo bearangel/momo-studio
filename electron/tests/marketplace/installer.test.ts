@@ -295,3 +295,41 @@ describe('marketplace/installer 008 迁移建表', () => {
     expect(tables).toHaveLength(1);
   });
 });
+
+// ─── skill / mcp 安装成功 → 全局池内重配置（T6 触发源第二批）────────────────
+// 技能 / MCP 注册进定义表即进 AGENT_CONFIG：安装成功后发起
+// reconfigureAllRunningMembers（fire-and-forget，installer 对注册表是调用期
+// 动态 import——hub 静态闭包纪律）；agent 包不触发（新定义不改既有成员配置）；
+// 幂等跳过（.installed 已在）在更早出口 return，同样不触发。
+// 整模块替身（upload-zip.test.ts 同款）：本文件只关心「装完被发起」，生效面在
+// config-trigger-sources.test.ts 覆盖；agent/crud 等静态引用方落到替身的桩上
+//（本文件不触达它们的运行时行为）。vi.mock 置于文件尾部同样被提升到顶部。
+const { mockReconfigureAll } = vi.hoisted(() => ({
+  mockReconfigureAll: vi.fn(async (): Promise<string[]> => []),
+}));
+vi.mock('../../src/main/agent/runtime-registry', () => ({
+  reconfigureAllRunningMembers: mockReconfigureAll,
+  reconfigureMemberRuntime: vi.fn(async (): Promise<string[]> => []),
+  stopAgentRuntime: vi.fn(async (): Promise<void> => undefined),
+  broadcastWriteGrantDenied: vi.fn(),
+}));
+
+describe('installPackage — 安装成功接全局池内重配置（T6）', () => {
+  it('skill 包安装成功 → reconfigureAllRunningMembers 被发起一次', async () => {
+    mockReconfigureAll.mockClear();
+    await installPackage(makeItem({ id: 'test-skill', type: 'skill', slug: 'test-skill', name: '测试技能' }));
+    // fire 是 fire-and-forget（调用期动态 import 落在微任务里）——异步等它
+    await vi.waitFor(() => expect(mockReconfigureAll).toHaveBeenCalledTimes(1));
+  });
+
+  it('mcp 包安装成功 → 同样发起；agent 包安装 → 不发起', async () => {
+    mockReconfigureAll.mockClear();
+    await installPackage(makeItem({ id: 'test-mcp', type: 'mcp', slug: 'test-mcp', name: '测试 MCP' }));
+    await vi.waitFor(() => expect(mockReconfigureAll).toHaveBeenCalledTimes(1));
+
+    mockReconfigureAll.mockClear();
+    await installPackage(makeItem({ id: 'test-agent-2', type: 'agent', slug: 'test-agent-2', name: '第二个 agent' }));
+    await new Promise((r) => setTimeout(r, 20)); // flush 后台微任务
+    expect(mockReconfigureAll).not.toHaveBeenCalled();
+  });
+});

@@ -1360,10 +1360,13 @@ async function opUpdateMcp(a: Record<string, unknown>, deps?: ResourceOpDeps): P
     // 一致——401/403 的 McpHttpError 即「服务器要求授权」）。与 create 场景的
     // 差异：新配置本就是要写入库的值，照常落库（已更新但未连接），返回引导而非报错
     if (err instanceof McpHttpError && (err.status === 401 || err.status === 403)) {
-      await updateMcpEntry(name, input);
+      // connectionChanged 门控（T4 评审，与 IPC 侧 resource:updateMcpEntry 对称）：
+      // 连接字段没变的写入（同值重提交）不发起整池重配置——无效变更不抬代际、
+      // 不杀在线成员的预热进程
+      const connectionChanged = await updateMcpEntry(name, input);
       logger.info('会话内更新 MCP（已更新配置但未连接，待 OAuth 授权）', { name });
-      // 已写入（第二个成功出口）→ 全部在线成员池内重配置（触发源补全）
-      reconfigureAfterResourceWrite('MCP 更新', { name });
+      // 已写入且连接字段有变（第二个成功出口）→ 全部在线成员池内重配置（触发源补全）
+      if (connectionChanged) reconfigureAfterResourceWrite('MCP 更新', { name });
       return {
         name,
         toolCount: 0,
@@ -1379,10 +1382,11 @@ async function opUpdateMcp(a: Record<string, unknown>, deps?: ResourceOpDeps): P
   } finally {
     await client.disconnect().catch(() => undefined);
   }
-  await updateMcpEntry(name, input);
+  // connectionChanged 门控（T4 评审，与 OAuth 出口及 IPC 侧对称）：写库成功且
+  // 连接字段有变（第一个成功出口）→ 全部在线成员池内重配置（触发源补全）
+  const connectionChanged = await updateMcpEntry(name, input);
   logger.info('会话内更新 MCP', { name, toolCount: toolNames.length });
-  // 写库成功（第一个成功出口）→ 全部在线成员池内重配置（触发源补全）
-  reconfigureAfterResourceWrite('MCP 更新', { name });
+  if (connectionChanged) reconfigureAfterResourceWrite('MCP 更新', { name });
   return { name, toolCount: toolNames.length, toolNames: toolNames.slice(0, 20) };
 }
 

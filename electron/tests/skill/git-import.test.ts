@@ -20,7 +20,21 @@
 //   - fetchZip 注入 fixture zip（AdmZip 现场打包），零真实网络
 //   - tmpDir / skillsDir 注入临时目录，不依赖 AP_USER_DATA_DIR
 //   - 解析 / 剥顶层 / 扫描 / 落盘全部走真实实现
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+
+// 重配置出口整模块替身（T6 触发源断言面）：本文件只关心「写成功后被发起」。
+// git-import 对注册表是调用期动态 import（resource/ipc.handlers 求值期模块图纪律），
+// 替身照常拦得到。
+const { mockReconfigureAll } = vi.hoisted(() => ({
+  mockReconfigureAll: vi.fn(async (): Promise<string[]> => []),
+}));
+vi.mock('../../src/main/agent/runtime-registry', () => ({
+  // zip-uploader（本模块静态依赖）同图加载——常用出口一并给桩
+  reconfigureAllRunningMembers: mockReconfigureAll,
+  reconfigureMemberRuntime: vi.fn(async (): Promise<string[]> => []),
+  stopAgentRuntime: vi.fn(async (): Promise<void> => undefined),
+  broadcastWriteGrantDenied: vi.fn(),
+}));
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -283,5 +297,48 @@ describe('importGitRepoSkills — 落盘 + 幂等/覆盖 + 一次性会话', () 
     expect(fs.existsSync(path.join(nestedSkillsDir, 'evil', 'SKILL.md'))).toBe(true);
     // tmpRoot/nested/skills/evil/../../../etc/passwd → resolve = tmpRoot/etc/passwd（未写入）
     expect(fs.existsSync(path.join(tmpRoot, 'etc', 'passwd'))).toBe(false);
+  });
+});
+
+// ─── 写成功 → 全局池内重配置（T6 触发源第二批）──────────────────────────────
+// git 导入落盘成功后发起 reconfigureAllRunningMembers（fire-and-forget）；幂等
+// 重导入（同 hash 零写盘）不发起（D17 口径）。断言面 = 出口函数被调用。
+describe('git 导入 — 写成功接全局池内重配置（T6）', () => {
+  it('导入落盘成功 → reconfigureAllRunningMembers 被发起一次', async () => {
+    mockReconfigureAll.mockClear();
+    const scan = await scanGitRepoSkills('https://github.com/obra/superpowers', {
+      fetchZip: async () =>
+        makeArchive({
+          'superpowers-main/skills/alpha/SKILL.md': SKILL_MD('Alpha', '重配置面'),
+        }),
+      tmpDir: tmpRoot,
+    });
+    const imp = await importGitRepoSkills(scan.importId, { skillsDir });
+    expect(imp.imported.map((s) => s.slug)).toEqual(['alpha']);
+    // fire 是 fire-and-forget（调用期动态 import 落在微任务里）——异步等它
+    await vi.waitFor(() => expect(mockReconfigureAll).toHaveBeenCalledTimes(1));
+  });
+
+  it('同内容幂等重导入（零写盘）→ 不发起重配置', async () => {
+    const archive = makeArchive({
+      'superpowers-main/skills/beta/SKILL.md': SKILL_MD('Beta', '幂等面'),
+    });
+    const scan1 = await scanGitRepoSkills('https://github.com/obra/superpowers', {
+      fetchZip: async () => archive,
+      tmpDir: tmpRoot,
+    });
+    mockReconfigureAll.mockClear();
+    await importGitRepoSkills(scan1.importId, { skillsDir }); // 首导落盘
+    await vi.waitFor(() => expect(mockReconfigureAll).toHaveBeenCalledTimes(1));
+
+    mockReconfigureAll.mockClear();
+    const scan2 = await scanGitRepoSkills('https://github.com/obra/superpowers', {
+      fetchZip: async () => archive,
+      tmpDir: tmpRoot,
+    });
+    const imp2 = await importGitRepoSkills(scan2.importId, { skillsDir }); // 同 hash 幂等
+    expect(imp2.imported.map((s) => s.slug)).toEqual(['beta']); // imported 含幂等命中项
+    await new Promise((r) => setTimeout(r, 20)); // flush 后台微任务
+    expect(mockReconfigureAll).not.toHaveBeenCalled();
   });
 });

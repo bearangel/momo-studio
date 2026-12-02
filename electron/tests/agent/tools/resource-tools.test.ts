@@ -75,10 +75,13 @@ describe('资源管理工具面（spec 2026-11-12 §5）', () => {
     expect(def.description).toContain('definition');
   });
 
-  it('update_agent_profile 停机生效表述条件化（F3：不得回退成无条件「发起者自身回合结束后自动生效」）', () => {
+  it('update_agent_profile 生效表述与实现一致（F3 条件化 + T6：池内重配置不停机）', () => {
     const def = new ResourceTools(vi.fn(async () => ({}))).getDefs().find((d) => d.name === 'update_agent_profile')!;
     expect(def.description).toContain('若目标是发起者自身（或其定义）则回合结束后自动生效');
-    expect(def.description).toContain('其它运行实例立即停止');
+    expect(def.description).toContain('其它运行实例池内重配置，下一轮生效');
+    // 旧「立即停止（需重启拉起新配置）」表述不得回潮——实现已是池内重配置零停机
+    expect(def.description).not.toContain('立即停止');
+    expect(def.description).not.toContain('需重启拉起新配置');
   });
 
   it('catalog：分类「资源管理」、defaultOn 全 false、riskNote 就位（buildCatalog fail-fast 兜底）', () => {

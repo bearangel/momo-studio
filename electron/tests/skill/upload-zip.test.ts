@@ -18,7 +18,21 @@
 //   - process.env.AP_USER_DATA_DIR 指向临时目录 → resolveSkillsDir() 返回 <tmpRoot>/skills
 //   - runMigrations() 建 skill_definitions 表（listInstalled 读 marketplace 用）
 //   - closeDb() 在 afterEach 复位单例
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+
+// 重配置出口整模块替身（T6 触发源断言面）：本文件只关心「写成功后被发起」，
+// 生效面在 config-trigger-sources.test.ts 覆盖。zip-uploader 对注册表是调用期
+// 动态 import（spawn-helpers 静态闭包纪律），替身照常拦得到。
+const { mockReconfigureAll } = vi.hoisted(() => ({
+  mockReconfigureAll: vi.fn(async (): Promise<string[]> => []),
+}));
+vi.mock('../../src/main/agent/runtime-registry', () => ({
+  // agent/crud 等静态引用方在本文件图上也会落到本替身——常用出口一并给桩
+  reconfigureAllRunningMembers: mockReconfigureAll,
+  reconfigureMemberRuntime: vi.fn(async (): Promise<string[]> => []),
+  stopAgentRuntime: vi.fn(async (): Promise<void> => undefined),
+  broadcastWriteGrantDenied: vi.fn(),
+}));
 import AdmZip from 'adm-zip';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -335,5 +349,31 @@ describe('skill zip 上传 — listInstalled / deleteCustomSkill', () => {
     const list = listInstalled();
     expect(list.find((s) => s.slug === 'batch-a')?.source).toBe('custom');
     expect(list.find((s) => s.slug === 'batch-b')?.source).toBe('custom');
+  });
+});
+
+// ─── 写成功 → 全局池内重配置（T6 触发源第二批）──────────────────────────────
+// 技能内容经 spawn 注入 AGENT_CONFIG：zip 落盘成功后发起 reconfigureAllRunningMembers
+// （fire-and-forget）；幂等跳过（同 hash 零写盘）不发起——无效变更不抬代际（D17 口径）。
+// 断言面 = 出口函数被调用（生效面在 config-trigger-sources.test.ts 已覆盖）。
+describe('skill zip 上传 — 写成功接全局池内重配置（T6）', () => {
+  it('新技能落盘成功 → reconfigureAllRunningMembers 被发起一次', async () => {
+    mockReconfigureAll.mockClear();
+    const results = uploadSkillZip(makeSkillZip('reconf-a', '重配置面'), 'reconf-a.zip');
+    expect(results.map((r) => r.slug)).toEqual(['reconf-a']);
+    // fire 是 fire-and-forget（调用期动态 import 落在微任务里）——异步等它
+    await vi.waitFor(() => expect(mockReconfigureAll).toHaveBeenCalledTimes(1));
+  });
+
+  it('同 hash 幂等重传（零写盘）→ 不发起重配置', async () => {
+    const zip = makeSkillZip('reconf-b', '幂等面');
+    mockReconfigureAll.mockClear();
+    uploadSkillZip(zip, 'reconf-b.zip'); // 首传落盘
+    await vi.waitFor(() => expect(mockReconfigureAll).toHaveBeenCalledTimes(1));
+
+    mockReconfigureAll.mockClear();
+    uploadSkillZip(zip, 'reconf-b.zip'); // 同内容重传 → 幂等跳过
+    await new Promise((r) => setTimeout(r, 20)); // flush 后台微任务
+    expect(mockReconfigureAll).not.toHaveBeenCalled();
   });
 });

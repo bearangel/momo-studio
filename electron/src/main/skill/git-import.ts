@@ -12,6 +12,33 @@ import { logger } from '../logger';
 import { resolveTmpDir } from '../paths';
 import { getSkillsDir, isIgnoredEntry, nameToSlug, parseFrontmatter, type UploadedSkill } from './zip-uploader';
 
+/** git 导入落盘成功后的全局池内重配置（T6 触发源第二批）：技能内容经 spawn 注入
+ *  AGENT_CONFIG，在线成员经 reconfigureAllRunningMembers 池内换芯下一轮生效。
+ *  幂等跳过（零写盘）不触发——无效变更不抬代际（zip 上传同款 D17 口径）。
+ *  **必须调用期动态 import**：本模块被 resource/ipc.handlers 静态引用，而该层
+ *  刻意保持求值期模块图不牵 agent 运行时全链（其 reconfigureAfterMcpEdit 注释
+ *  同款纪律）；静态边会把 runtime-registry 全链拖进 resource:* 的求值期。
+ *  失败不回滚、不上抛（导入已成功返回）：逐作用域失败已在 runtime-registry 留痕，
+ *  这里补一条汇总 warn；意外拒绝走 catch 兜底 warn。 */
+function reconfigureAfterGitImportWrite(slugs: string[]): void {
+  void import('../agent/runtime-registry')
+    .then(({ reconfigureAllRunningMembers }) => reconfigureAllRunningMembers())
+    .then((failed) => {
+      if (failed.length === 0) return;
+      logger.warn('技能导入后的重配置部分失败（已写入，下一轮可能仍是旧配置）', {
+        slugs,
+        failedScopeCount: failed.length,
+        failedScopes: failed.slice(0, 3),
+      });
+    })
+    .catch((err) =>
+      logger.warn('技能导入后的重配置失败（已写入）', {
+        slugs,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+}
+
 /** 下载超时（ms）与大小上限（字节） */
 const FETCH_TIMEOUT_MS = 60_000;
 const MAX_ARCHIVE_BYTES = 100 * 1024 * 1024;
@@ -182,6 +209,8 @@ export async function importGitRepoSkills(
   const skillsDir = deps.skillsDir ?? getSkillsDir();
   const imported: UploadedSkill[] = [];
   const failures: Array<{ slug: string; reason: string }> = [];
+  // 实际落盘的 slug（幂等跳过的不计）——零写盘时不发起重配置（D17 口径）
+  const writtenSlugs: string[] = [];
   try {
     const files = collectFiles(new AdmZip(fs.readFileSync(tmpPath)));
     // 根级无 name 条目用会话携带的仓库名兜底——与 scan 阶段同源（Minor ①）
@@ -222,9 +251,14 @@ export async function importGitRepoSkills(
         const front = parseFrontmatter(fs.readFileSync(path.join(targetDir, 'SKILL.md'), 'utf-8'));
         imported.push({ slug: root.slug, name: front.name || root.slug, description: front.description ?? '' });
         logger.info('Git 仓库 skill 导入成功', { slug: root.slug });
+        writtenSlugs.push(root.slug);
       } catch (err) {
         failures.push({ slug: root.slug, reason: err instanceof Error ? err.message : String(err) });
       }
+    }
+    // 写成功 → 全部在线成员池内重配置（T6 触发源第二批；至少一个 skill 实际落盘才发）
+    if (writtenSlugs.length > 0) {
+      reconfigureAfterGitImportWrite(writtenSlugs);
     }
     return { imported, failures };
   } finally {

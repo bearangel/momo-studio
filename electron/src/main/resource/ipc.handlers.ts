@@ -126,11 +126,13 @@ function assertMcpName(name: string): void {
  * 覆盖 resource:updateMcpEntry（全字段编辑）与 resource:updateMcpConfig（远程
  * url/headers 编辑）两条设置界面写路径——此前只靠冷启动生效。调用方自行把关
  * 「连接字段确有变化」才调用：无改动保存不付整池重预热（与「原值重提交不驱逐
- * 池连接」同性能口径）。不放 host-manager 单点的原因：updateMcpEntryDefinition /
- * updateRemoteMcpDefinition 也是 agent 会话内 update_mcp 资源操作的落库点，那条
- * 路径已由 resource-ops 的 reconfigureAfterResourceWrite 触发——两处都挂会对同一
- * 编辑双重重配置（同键串行链保证正确，但多付一轮整池重预热）。故触发源约定收口
- * 在入口层（resource-ops 出口 + 本 handler），不再下沉到 host-manager。
+ * 池连接」同性能口径）。不放 host-manager 单点的原因：updateMcpEntryDefinition
+ * 也是 agent 会话内 update_mcp 资源操作的落库点，那条路径已由 resource-ops 的
+ * reconfigureAfterResourceWrite 触发（T6 起同样按 connectionChanged 门控，口径
+ * 对称）——两处都挂会对同一编辑双重重配置（同键串行链保证正确，但多付一轮整池
+ * 重预热）；updateRemoteMcpDefinition 则仅设置界面（resource:updateMcpConfig）
+ * 可达，其重配置就在本 handler 层发起。故触发源约定收口在入口层
+ * （resource-ops 出口 + 本 handler），不再下沉到 host-manager。
  * 动态 import：本模块的求值期模块图不牵 agent 运行时全链（与 provider-ipc 同款
  * 纪律——resource:* 各单测不 mock electron 也能安全 import 本模块）。
  */

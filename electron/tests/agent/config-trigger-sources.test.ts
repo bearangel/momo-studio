@@ -21,7 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 // ─── hoisted 替身状态（vi.mock 工厂与用例体共享） ───────────────────────────
-const { fake, spawned, startChainGate, ipcHandlers, warnSpy } = vi.hoisted(() => {
+const { fake, spawned, startChainGate, ipcHandlers, warnSpy, rejectRegistry } = vi.hoisted(() => {
   type Cb = (arg?: unknown) => void;
   interface FakeChild {
     pid: number;
@@ -83,6 +83,11 @@ const { fake, spawned, startChainGate, ipcHandlers, warnSpy } = vi.hoisted(() =>
     startChainGate: {
       failFor: null as null | { teamId: string | null; message: string; times?: number },
     },
+    // 重配置入口整链拒绝缝（T6 .catch 兜底面）：置位时注册表的两个重配置入口
+    // 直接 reject（模拟「reconfigureAllRunningMembers / reconfigureMemberRuntime
+    // 本身失败」——区别于 startChainGate 的「单作用域重算失败进 failed 清单」）。
+    // 缺省关闭：透传真实实现，其余用例零影响。
+    rejectRegistry: { on: false, message: '重配置入口整链拒绝（测试注入）' },
     // electron.ipcMain.handle 捕获（provider:update / agent:setMemberApiKeyOverride 测生产 handler）
     ipcHandlers: new Map<string, (...args: unknown[]) => unknown>(),
     // logger.warn 替身（失败留痕断言面）
@@ -106,6 +111,24 @@ vi.mock('electron', () => ({
 vi.mock('../../src/main/logger', () => ({
   logger: { info: vi.fn(), warn: warnSpy, error: vi.fn(), debug: vi.fn() },
 }));
+
+// 注册表替身（importOriginal 透传真实现）：只在两个重配置入口上挂「整链拒绝」缝
+//（rejectRegistry.on 置位时 reject，供 fire-and-forget 的 .catch 兜底 warn 用例）。
+// 缺省关闭逐字透传，其余用例零影响。
+vi.mock('../../src/main/agent/runtime-registry', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/agent/runtime-registry')>();
+  const gated =
+    <A extends unknown[]>(real: (...args: A) => Promise<string[]>) =>
+    (...args: A): Promise<string[]> =>
+      rejectRegistry.on
+        ? Promise.reject(new Error(rejectRegistry.message))
+        : real(...args);
+  return {
+    ...actual,
+    reconfigureAllRunningMembers: gated(actual.reconfigureAllRunningMembers),
+    reconfigureMemberRuntime: gated(actual.reconfigureMemberRuntime),
+  };
+});
 
 // spawn 边界替身：记录 runtimeConfig + 假 child（防真 spawn）
 vi.mock('../../src/main/agent/runtime-spawner', async (importOriginal) => {
@@ -327,6 +350,7 @@ beforeEach(async () => {
     .run(m2);
   spawned.length = 0;
   startChainGate.failFor = null;
+  rejectRegistry.on = false;
   warnSpy.mockClear();
   __clearRuntimeRegistryForTest();
   ipcHandlers.clear();
@@ -337,6 +361,7 @@ beforeEach(async () => {
 
 afterEach(() => {
   startChainGate.failFor = null;
+  rejectRegistry.on = false;
   setKeytarBackendForTest(null);
   __clearRuntimeRegistryForTest();
   closeDb();
@@ -447,6 +472,26 @@ describe('触发源 2：MCP 更新（update_mcp 两个成功出口 → 池内重
     await vi.waitFor(() => expect(spawned.length).toBe(mark + 1), { timeout: 5000 });
     expect(cfgOf(spawned[mark]!).mcpNames).toContain(MCP);
   });
+
+  it('无改动保存（连接字段同值重提交）→ 不触发重配置（T4 评审：与 IPC 侧 connectionChanged 门控对称）', async () => {
+    seedMcpRow(MCP, 'npx');
+    await registerOnlineBaseScope();
+    setAssignmentDeltas(m1, { ...EMPTY_DELTAS, addedMcps: [MCP] });
+
+    const mark = spawned.length;
+    const r = (await executeResourceOp(
+      'updateMcp',
+      // 与既有行同值（command 仍是 npx）→ updateMcpEntry 返回 connectionChanged=false
+      { name: MCP, transport: { kind: 'stdio' as const, command: 'npx', args: [] } },
+      WS,
+      { makeClient: () => okClient },
+    )) as { name: string; toolCount: number };
+
+    // 写操作照常成功（落库幂等），但零新 spawn——无效变更不抬代际、不付整池重预热
+    expect(r.toolCount).toBe(1);
+    await new Promise((res) => setTimeout(res, 50));
+    expect(spawned.length).toBe(mark);
+  });
 });
 
 // ─── 触发源 3：供应商更新 ────────────────────────────────────────────────────
@@ -477,6 +522,8 @@ describe('触发源 3：供应商更新（provider:update → 全部在线成员
     // 重配置 fire-and-forget：新 runtimeConfig.llmApiKey = 新 key（resolveApiKey 读 keychain）
     await vi.waitFor(() => expect(spawned.length).toBe(mark + 1), { timeout: 5000 });
     expect(cfgOf(spawned[mark]!).llmApiKey).toBe('new-key');
+    // baseUrl 同走 AGENT_CONFIG（T6 补准）：新 runtimeConfig.modelBaseUrl = 新地址
+    expect(cfgOf(spawned[mark]!).modelBaseUrl).toBe('https://new.example/v1');
     expect(agentRunners.get(baseKey)).toBe(runnerBefore);
   });
 });
@@ -501,6 +548,38 @@ describe('触发源 4：成员 API key override（agent:setMemberApiKeyOverride 
     await vi.waitFor(() => expect(spawned.length).toBe(mark + 1), { timeout: 5000 });
     expect(cfgOf(spawned[mark]!).llmApiKey).toBe('override-key');
     expect(cfgOf(spawned[mark]!).instanceId).toBe(m1);
+  });
+
+  it('单成员口径（而非全部）：m2 也在线且有活池 → 只有 m1 被重配置，m2 零 spawn、配置不动（T6）', async () => {
+    await registerOnlineBaseScope();
+    // m2 置在线（注册即写 last_running=1）并预热一条——「错误实现 = 全量重配置」
+    // 才会在 m2 上产生可观测 spawn；不预热时全量实现对 m2 也是零动作，断言无区分度
+    createTaskDrivenRuntime(
+      await buildSpawnOpts({
+        instanceId: m2,
+        agentUserId: `agent-${m2}`,
+        workspaceId: WS,
+        workspaceDir: '/tmp/ws-ct',
+        def: makeDef(def2, 'b'),
+        llmApiKey: 'old-key',
+      }),
+      baseScope(m2),
+    );
+    await agentWarmPools.get(baseScope(m2).instanceId)!.warm(m2);
+
+    const mark = spawned.length;
+    const handler = ipcHandlers.get('agent:setMemberApiKeyOverride');
+    expect(await handler!(null, m1, 'override-key-2')).toEqual({ ok: true });
+
+    // 恰一条新 spawn、落在 m1；m2 的池保持旧配置
+    await vi.waitFor(() => expect(spawned.length).toBe(mark + 1), { timeout: 5000 });
+    expect(cfgOf(spawned[mark]!).instanceId).toBe(m1);
+    expect(spawned.slice(mark).some((rec) => cfgOf(rec).instanceId === m2)).toBe(false);
+    // flush 后台微任务后仍无 m2 的补预热（单成员重配置不碰它）
+    await new Promise((r) => setTimeout(r, 50));
+    expect(spawned.length).toBe(mark + 1);
+    const m2Recs = spawned.filter((rec) => cfgOf(rec).instanceId === m2);
+    expect(m2Recs.every((rec) => cfgOf(rec).llmApiKey === 'old-key')).toBe(true);
   });
 });
 
@@ -684,6 +763,116 @@ describe('触发源失败面：重配置失败只 warn、写操作照常成功',
     await waitForWarn('成员 API key 更新后的重配置部分失败');
     const hit = warnSpy.mock.calls.find((c) =>
       String(c[0]).includes('成员 API key 更新后的重配置部分失败'),
+    );
+    expect((hit?.[1] as { instanceId?: string }).instanceId).toBe(m1);
+    expect(spawned.length).toBe(1);
+  });
+});
+
+// ─── .catch 兜底（T6）：重配置入口本身 reject → 写操作照常成功 + 兜底 warn 留痕 ──
+// 与上一组的差别：上一组注入的是「单作用域重算失败」（进 failed 清单、走 .then
+// 的部分失败 warn）；这里让 reconfigureAllRunningMembers / reconfigureMemberRuntime
+// 本身 reject（rejectRegistry 缝）——走 fire-and-forget 的 .catch 兜底 warn，写
+// 一样不回滚、不让 IPC / op 报错、零补预热。
+describe('触发源 .catch 兜底：重配置入口本身 reject（T6）', () => {
+  it('updateSkill：入口 reject → op 照常成功、技能已写盘、兜底 warn 留痕', async () => {
+    seedCustomSkill(SKILL, '旧正文');
+    await registerOnlineBaseScope();
+    setAssignmentDeltas(m1, { ...EMPTY_DELTAS, addedSkills: [SKILL] });
+    // resource-ops 的调用期动态 import 落在真实命名空间上（注册表 mock 工厂的
+    // importOriginal 在 raw 图上物化了它）——缝打在 actual 命名空间的出口函数上
+    const actualRegistry = await vi.importActual<typeof import('../../src/main/agent/runtime-registry')>(
+      '../../src/main/agent/runtime-registry',
+    );
+    const entrySpy = vi
+      .spyOn(actualRegistry, 'reconfigureAllRunningMembers')
+      .mockRejectedValue(new Error('重配置入口整链拒绝（测试注入）'));
+
+    const r = (await executeResourceOp(
+      'updateSkill',
+      { slug: SKILL, skillMd: '---\nname: 新名\ndescription: 新\n---\n新正文' },
+      WS,
+    )) as UpdateSkillResult;
+
+    // 写操作已成功（不回滚、不报错）
+    expect(r.slug).toBe(SKILL);
+    expect(r.needsRestart).toBe(true);
+    expect(fs.readFileSync(path.join(getSkillsDir(), SKILL, 'SKILL.md'), 'utf-8')).toContain('新正文');
+    // 兜底 warn（非「部分失败」口径——整链 reject 没有失败清单可带）
+    await waitForWarn('技能更新后的重配置失败（已写入）');
+    const hit = warnSpy.mock.calls.find((c) => String(c[0]).includes('技能更新后的重配置失败'));
+    expect((hit?.[1] as { slug?: string }).slug).toBe(SKILL);
+    expect(String(hit?.[1] && (hit![1] as { error?: string }).error)).toContain('整链拒绝');
+    expect(entrySpy).toHaveBeenCalledTimes(1);
+    entrySpy.mockRestore();
+    // 零补预热
+    expect(spawned.length).toBe(1);
+  });
+
+  it('updateMcp：入口 reject → op 照常成功、配置已落库、兜底 warn 留痕（带 name）', async () => {
+    seedMcpRow(MCP, 'npx');
+    await registerOnlineBaseScope();
+    setAssignmentDeltas(m1, { ...EMPTY_DELTAS, addedMcps: [MCP] });
+    const actualRegistry = await vi.importActual<typeof import('../../src/main/agent/runtime-registry')>(
+      '../../src/main/agent/runtime-registry',
+    );
+    const entrySpy = vi
+      .spyOn(actualRegistry, 'reconfigureAllRunningMembers')
+      .mockRejectedValue(new Error('重配置入口整链拒绝（测试注入）'));
+
+    const r = (await executeResourceOp(
+      'updateMcp',
+      { name: MCP, transport: newTransport },
+      WS,
+      { makeClient: () => okClient },
+    )) as { name: string; toolCount: number };
+
+    expect(r.toolCount).toBe(1);
+    const row = getDb().prepare('SELECT command FROM mcp_definitions WHERE name = ?').get(MCP) as {
+      command: string;
+    };
+    expect(row.command).toBe('/new/tool');
+    await waitForWarn('MCP 更新后的重配置失败（已写入）');
+    const hit = warnSpy.mock.calls.find((c) => String(c[0]).includes('MCP 更新后的重配置失败'));
+    expect((hit?.[1] as { name?: string }).name).toBe(MCP);
+    expect(entrySpy).toHaveBeenCalledTimes(1);
+    entrySpy.mockRestore();
+    expect(spawned.length).toBe(1);
+  });
+
+  it('provider:update：入口 reject → handler 照常返回、供应商已写入、兜底 warn 留痕', async () => {
+    await registerOnlineBaseScope();
+    rejectRegistry.on = true;
+
+    const handler = ipcHandlers.get('provider:update');
+    const updated = (await handler!(null, {
+      id: PROVIDER,
+      apiKey: 'new-key',
+      baseUrl: 'https://new.example/v1',
+    })) as { baseUrl: string };
+
+    expect(updated.baseUrl).toBe('https://new.example/v1');
+    const row = getDb().prepare('SELECT base_url FROM model_providers WHERE id = ?').get(PROVIDER) as {
+      base_url: string;
+    };
+    expect(row.base_url).toBe('https://new.example/v1');
+    await waitForWarn('供应商更新后的重配置失败（供应商已写入）');
+    const hit = warnSpy.mock.calls.find((c) => String(c[0]).includes('供应商更新后的重配置失败'));
+    expect((hit?.[1] as { id?: string }).id).toBe(PROVIDER);
+    expect(spawned.length).toBe(1);
+  });
+
+  it('agent:setMemberApiKeyOverride：入口 reject → handler 照常 { ok: true }、key 已写入、兜底 warn 留痕', async () => {
+    await registerOnlineBaseScope();
+    rejectRegistry.on = true;
+
+    const handler = ipcHandlers.get('agent:setMemberApiKeyOverride');
+    expect(await handler!(null, m1, 'override-key')).toEqual({ ok: true });
+
+    expect(secretStore.get(`agent.${m1}.api_key_override`)).toBe('override-key');
+    await waitForWarn('成员 API key 更新后的重配置失败（key 已写入）');
+    const hit = warnSpy.mock.calls.find((c) =>
+      String(c[0]).includes('成员 API key 更新后的重配置失败'),
     );
     expect((hit?.[1] as { instanceId?: string }).instanceId).toBe(m1);
     expect(spawned.length).toBe(1);

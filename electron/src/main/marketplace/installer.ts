@@ -38,6 +38,36 @@ import {
 
 const execFileAsync = promisify(execFile);
 
+/** marketplace 包安装成功后的全局池内重配置（T6 触源第二批，仅 skill / mcp）：
+ *  技能经 skill_definitions、MCP 经 mcp_definitions 进 AGENT_CONFIG，在线成员经
+ *  reconfigureAllRunningMembers 池内换芯下一轮生效——此前只靠冷启动。agent 包
+ *  不触发（新定义不改变既有成员的 AGENT_CONFIG）。幂等跳过（.installed 已在）
+ *  在更早的出口直接 return，不会走到这里。**必须调用期动态 import**：本模块被
+ *  hub/index 等静态引用，而 runtime-registry 的静态闭包经 resource-ops 链反向
+ *  牵回本模块——静态边即闭环。失败不回滚、不上抛（安装已成功）：逐作用域失败
+ *  已在 runtime-registry 留痕，这里补一条汇总 warn；意外拒绝走 catch 兜底 warn。 */
+function reconfigureAfterPackageInstall(item: MarketplaceItem): void {
+  if (item.type !== 'skill' && item.type !== 'mcp') return;
+  void import('../agent/runtime-registry')
+    .then(({ reconfigureAllRunningMembers }) => reconfigureAllRunningMembers())
+    .then((failed) => {
+      if (failed.length === 0) return;
+      logger.warn('包安装后的重配置部分失败（已写入，下一轮可能仍是旧配置）', {
+        slug: item.slug,
+        type: item.type,
+        failedScopeCount: failed.length,
+        failedScopes: failed.slice(0, 3),
+      });
+    })
+    .catch((err) =>
+      logger.warn('包安装后的重配置失败（已写入）', {
+        slug: item.slug,
+        type: item.type,
+        error: err instanceof Error ? err.message : String(err),
+      }),
+    );
+}
+
 /** 单个包下载大小上限（200MB）：流式累计，超限中断，防超大归档撑爆磁盘/内存 */
 export const MAX_DOWNLOAD_BYTES = 200 * 1024 * 1024;
 
@@ -251,6 +281,9 @@ export async function installPackage(
       error: (err as Error).message,
     });
   }
+
+  // skill / mcp 安装成功 → 全部在线成员池内重配置（T6 触发源第二批；fire-and-forget）
+  reconfigureAfterPackageInstall(item);
 
   return { cachePath };
 }
