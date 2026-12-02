@@ -61,6 +61,13 @@ export const agentWarmPools = new Map<string, WarmPool>();
  *  opts，2026-12-02 池内换芯设计 §3.2）。注册时写入，reconfigure 换新，销毁时摘除 */
 const scopeConfigs = new Map<string, AgentRuntimeOpts>();
 
+/** 每运行键的在途重配置串行链（后发起者赢，2026-12-02 评审 Important 1）：同键
+ *  重配置重叠时后发起者排在前一次落定之后——重算读到的 DB 快照不早于前一次的
+ *  写入，scopeConfigs 写入次序与发起次序一致（否则先发起者的慢 resolveApiKey 会
+ *  把旧配置后写，池里常驻比 DB 旧的配置直到下一次变更才自愈）。run 不 reject
+ * （失败在 doReconfigureScope 内按 D3 只 warn），链不断。 */
+const scopeReconfigureChains = new Map<string, Promise<void>>();
+
 /** modelProviderId → ProviderTokenBucket（LLM 限流共享桶） */
 export const providerBuckets = new Map<string, ProviderTokenBucket>();
 
@@ -371,14 +378,34 @@ export function liveScopesOfTeam(teamId: string): RuntimeScope[] {
 
 /**
  * 重算某作用域的 AGENT_CONFIG 并喂给它的池（runner / 注册表键不动）。
+ * **后发起者赢**：同键两次重配置重叠时，后者在本函数入口排队到前者**落定之后**
+ * 才开始重算（scopeReconfigureChains 串行链）——重算读到的 DB 快照不早于前一次
+ * 的写入，scopeConfigs 的写入次序与发起次序一致（否则先发起者的慢 resolveApiKey
+ * 会把旧配置后写，池里常驻比 DB 旧的配置直到下一次变更才自愈）。
  * 顺序不可反（设计 D4）：先写配置、再抬代际——两步之间来取进程的回合会拿到
  * 「新配置、旧代际」的子进程（只是归还时被多销毁一次，无害）；反过来会出现
  * 「旧配置、新代际」的子进程常驻池中，那是真 bug。
  * 未建立的作用域不处理（首次拉起自然读到新配置）；重算失败只 warn（旧代际继续
- * 服务，下次拉起 / 下次换配置自愈）；每个 await 之后复核池仍在册——期间作用域
- * 已被停止 / 解散即放弃后续步骤（配合 WarmPool 终态，不会留下幽灵进程）。
+ * 服务，下次拉起 / 下次换配置自愈，run 不 reject 链不断）；每个 await 之后复核
+ * 池仍在册——期间作用域已被停止 / 解散即放弃后续步骤（配合 WarmPool 终态，
+ * 不会留下幽灵进程）。
  */
 export async function reconfigureScopeRuntime(scope: RuntimeScope): Promise<void> {
+  const key = runtimeKey(scope);
+  const run = (scopeReconfigureChains.get(key) ?? Promise.resolve()).then(() =>
+    doReconfigureScope(scope),
+  );
+  scopeReconfigureChains.set(key, run);
+  try {
+    await run;
+  } finally {
+    // 链尾出清：仅当自己仍是链尾时摘键（期间又有新发起则保留新链尾）
+    if (scopeReconfigureChains.get(key) === run) scopeReconfigureChains.delete(key);
+  }
+}
+
+/** 同键串行链的执行体（reconfigureScopeRuntime 的排队段）。 */
+async function doReconfigureScope(scope: RuntimeScope): Promise<void> {
   const key = runtimeKey(scope);
   const pool = agentWarmPools.get(key);
   if (!pool) return; // 未建立的作用域首次拉起自然读到新配置
@@ -513,7 +540,7 @@ function armTeamScopeIdleTimer(scope: RuntimeScope): void {
 export interface AgentStopTrigger {
   /** 触发方：user = 用户动作（停止按钮 / 移除成员 / 删除定义）；system = 系统动作 */
   by: 'user' | 'system';
-  /** 简短中文原因（系统触发时进止损回执与任务暂停原因，如「插件重载」「配置变更」「空闲换芯」；用户动作的原因不进文案——W4 正文按触发方区分） */
+  /** 简短中文原因（系统触发时进止损回执与任务暂停原因，如「插件重载」「定义删除」「团队解散」；用户动作的原因不进文案——W4 正文按触发方区分） */
   cause: string;
 }
 
@@ -720,6 +747,7 @@ export function __clearRuntimeRegistryForTest(): void {
   agentWarmPools.clear();
   providerBuckets.clear();
   scopeConfigs.clear();
+  scopeReconfigureChains.clear();
   for (const timer of teamScopeIdleTimers.values()) clearTimeout(timer);
   teamScopeIdleTimers.clear();
   __setTeamScopeIdleTimerForTest(null);

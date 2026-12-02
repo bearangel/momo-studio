@@ -494,7 +494,7 @@ export interface UpdateCapabilitiesResult {
   /**
    * OBS-1：目标是「有效成员 >1 会话」的 leader 且本次重配置（或 deferred
    * 且仍在跑）时，给出「派发工具面随重配置生效」提示。dispatch 快照随 spawn
-   * 定型（spec §4.7），重配置在换能力面的同时重算派发面。
+   * 定型（spec §4.7），重配置在换能力面的同时按新配置重算派发面。
    */
   dispatchNotice?: string;
   stoppedInstances?: number;
@@ -717,8 +717,8 @@ async function opUpdateCapabilities(
     needsRestart = false;
   }
 
-  // OBS-1 提示层：目标是多成员会话 leader 且本次重启/respawn（或 deferred 且
-  // 仍在跑）时，告知派发工具面随新 spawn 重建——不触发任何重启机制变更
+  // OBS-1 提示层：目标是多成员会话 leader 且本次重配置（或 deferred 且
+  // 仍在跑）时，告知派发工具面随重配置生效——不触发任何停机机制
   let dispatchNotice: string | undefined;
   if (
     restarted === true ||
@@ -728,10 +728,10 @@ async function opUpdateCapabilities(
     if (buildDispatchSnapshot(member.workspaceId, member.instanceId).isLeader) {
       dispatchNotice =
         restarted === true
-          ? '该成员是团队 leader：dispatch 快照随 spawn 定型，本次重启已同时重建其派发（dispatch）工具面'
+          ? '该成员是团队 leader：运行时已按新配置重配置——dispatch 快照随新配置进程重算，下一回合起生效'
           : effectiveFrom !== undefined
-            ? '该成员是团队 leader：回合结束后 respawn 将重建 dispatch 快照，派发（dispatch）工具面随之生效'
-            : '该成员是团队 leader：dispatch 快照随 spawn 定型，派发（dispatch）工具面待重启后生效';
+            ? '该成员是团队 leader：本回合结束后下一回合即按新配置运行（运行时已重配置，dispatch 快照随新配置进程重算）'
+            : '该成员是团队 leader：本次为延后生效（restart=deferred，未重配置）——派发（dispatch）工具面待下次重配置后生效';
     }
   }
 

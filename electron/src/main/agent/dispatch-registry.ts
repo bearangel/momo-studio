@@ -45,8 +45,9 @@ export type ChainOutcome = 'completed' | 'failed' | 'needs_input';
  * - runtime-stopped：用户停止 agent runtime（W4，2026-11-04 事故 A 面）
  * - task-cancelled / task-paused：用户任务级取消/暂停（W4 残留缺口——链被单独
  *   中断流但不清链，曾 233 秒后被 sweepDead 误判成心跳超时）
- * - runtime-restarted：系统重启 agent runtime（AL-R21——插件重载 / 配置变更 /
- *   空闲换芯等系统动作触发的 stopAgentRuntime，非用户动作，标题写「被系统中止」）
+ * - runtime-restarted：系统重启 agent runtime（AL-R21——插件重载 / 定义删除 /
+ *   团队解散等系统动作触发的 stopAgentRuntime，非用户动作，标题写「被系统中止」；
+ *   配置类变更自 2026-12-02 池内换芯起走池内重配置、不再停止运行时）
  */
 export type UserStopKind = 'runtime-stopped' | 'task-cancelled' | 'task-paused' | 'runtime-restarted';
 

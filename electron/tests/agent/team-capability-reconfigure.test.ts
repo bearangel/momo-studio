@@ -26,7 +26,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
-const { ipcHandlers, mockSend, spawned, spawnEntered, spawnOverrides, makeFakeChild } = vi.hoisted(() => {
+const { ipcHandlers, mockSend, spawned, spawnEntered, spawnOverrides, makeFakeChild, startChainGate } =
+  vi.hoisted(() => {
   type Cb = (arg?: unknown) => void;
   interface FakeChild {
     pid: number;
@@ -88,6 +89,15 @@ const { ipcHandlers, mockSend, spawned, spawnEntered, spawnOverrides, makeFakeCh
     // spawn 挂起缝：置位时 spawnForAgent 挂起直到该 promise resolve（重配置半程销毁用例）
     spawnOverrides: { hang: null as null | Promise<void> },
     makeFakeChild,
+    // buildMemberRuntimeOpts 闸门（同键重配置「后发起者赢」用例，评审 Important 1）：
+    // gates 队列非空时，每次重算按序消费一个闸门、算完 opts 后挂起不落定——构造
+    // 「R1 读到 O1、R2 读到 O2、谁后落定谁后写 scopeConfigs」的确定性重叠窗口；
+    // entered / computed 记录每次重算的进入与快照。缺省（队列空）逐字透传。
+    startChainGate: {
+      gates: [] as Promise<void>[],
+      entered: { n: 0 },
+      computed: [] as Array<Record<string, unknown>>,
+    },
   };
 });
 
@@ -113,14 +123,35 @@ vi.mock('../../src/main/agent/runtime-status', () => ({
   isAgentRunning: vi.fn(() => false),
 }));
 
-// 已安装技能替身：只装了 skill-a（未安装名走拒绝分支）
+// 已安装技能替身：只装了 skill-a / skill-b（未安装名走拒绝分支）
 vi.mock('../../src/main/skill/zip-uploader', async (importOriginal) => {
   const actual = await importOriginal<Record<string, unknown>>();
   return {
     ...actual,
     listInstalled: vi.fn(() => [
       { slug: 'skill-a', name: 'A', description: '', source: 'custom', installedAt: null },
+      { slug: 'skill-b', name: 'B', description: '', source: 'custom', installedAt: null },
     ]),
+  };
+});
+
+// start-chain 替身（importOriginal 透传真实现）：只在 buildMemberRuntimeOpts 上加
+// 「算完即挂」闸门——同键重配置用例用它构造「R1 读到 O1 后不落定」的重叠窗口
+//（评审 Important 1）。缺省（闸门队列空）逐字透传，其余用例零影响。
+vi.mock('../../src/main/agent/start-chain', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/agent/start-chain')>();
+  return {
+    ...actual,
+    buildMemberRuntimeOpts: async (instanceId: string, teamId: string | null) => {
+      const opts = await actual.buildMemberRuntimeOpts(instanceId, teamId);
+      startChainGate.entered.n += 1;
+      startChainGate.computed.push(opts as unknown as Record<string, unknown>);
+      if (startChainGate.gates.length > 0) {
+        const h = startChainGate.gates.shift()!;
+        await h;
+      }
+      return opts;
+    },
   };
 });
 
@@ -286,6 +317,9 @@ beforeEach(() => {
   spawnOverrides.hang = null;
   spawned.length = 0;
   spawnEntered.n = 0;
+  startChainGate.gates.length = 0;
+  startChainGate.entered.n = 0;
+  startChainGate.computed.length = 0;
   __clearRuntimeRegistryForTest();
   __resetDispatchRegistryForTest();
   registerAgentHandlers();
@@ -293,6 +327,7 @@ beforeEach(() => {
 
 afterEach(() => {
   spawnOverrides.hang = null;
+  startChainGate.gates.length = 0;
   setAgentStopHandler(null); // 用例内绑定必须在收尾解绑（模块级单例跨用例共享）
   __clearRuntimeRegistryForTest();
   closeDb();
@@ -506,27 +541,61 @@ describe('团队能力生效路径（2026-12-02 池内换芯）', () => {
     expect(agentWarmPools.has(teamAKey)).toBe(false);
   });
 
-  it('同键重配置可重叠：两次 reconfigure 顺序完成、runner 对象不变、无残留待办', async () => {
+  it('同键重配置重叠：后发起者赢——R1 读到 O1 挂闸门不落定，期间改库并发发起 R2，终态落 O2（评审 Important 1）', async () => {
     const { teamAKey } = seedThreeScopes();
     await agentWarmPools.get(teamAKey)!.warm(INST);
     const runnerBefore = agentRunners.get(teamAKey);
-    addTeamCapability(TEAM_A, 'skill', 'skill-a');
+    addTeamCapability(TEAM_A, 'skill', 'skill-a'); // O1 的能力面（R1 将读到它）
 
-    // 两次并发发起（add 与 remove 均 fire-and-forget 的现实形状）
+    // R1 先发起：算完 O1（读到的 DB 快照还没有 skill-b）后挂在闸门上、不落定
+    let releaseR1!: () => void;
+    const g1 = new Promise<void>((resolve) => {
+      releaseR1 = resolve;
+    });
+    startChainGate.gates.push(g1);
     const mark = spawned.length;
-    const [r1, r2] = await Promise.all([reconfigureTeamRuntime(TEAM_A), reconfigureTeamRuntime(TEAM_A)]);
-    expect(r1).toBeUndefined();
-    expect(r2).toBeUndefined();
-    // runner 对象不变（池内换芯不重建运行时）
+    const r1 = reconfigureTeamRuntime(TEAM_A);
+    await vi.waitFor(() => expect(startChainGate.entered.n).toBe(1), { timeout: 5000 });
+    // R1 读到的确实是变更前的 O1（不含尚未加的 skill-b）——挂闸门挂对了位置
+    const o1 = startChainGate.computed[0] as unknown as AgentRuntimeOpts;
+    expect(o1.skills?.map((s) => s.slug)).toContain('skill-a');
+    expect(o1.skills?.map((s) => s.slug)).not.toContain('skill-b');
+
+    // R1 悬而未决期间改库 + 并发发起 R2（串行链下 R2 排队，尚未重算）
+    addTeamCapability(TEAM_A, 'skill', 'skill-b');
+    const r2 = reconfigureTeamRuntime(TEAM_A);
+    // 并发实现（变异）下 R2 不排队、立刻重算并写 scopeConfigs + 补预热——这两步
+    // 在变异世界里先于 R1 的落定完成；串行实现下 R2 排在 R1 之后、两个等待都
+    // 等不到（超时放行，不影响正确性断言，只是本用例多花 ~3s）
+    await vi.waitFor(() => expect(startChainGate.entered.n).toBe(2), { timeout: 1500 }).catch(
+      () => undefined,
+    );
+    await vi.waitFor(() => expect(spawned.length).toBe(mark + 1), { timeout: 1500 }).catch(
+      () => undefined,
+    );
+
+    // 放行 R1：串行实现下 R1 先落定（写 O1、抬第一代、补预热 O1），R2 随后重算
+    // （读改库后的新快照、写 O2、抬第二代）——终态 spawn 为 O2；并发实现（变异）
+    // 下 R2 已先写 O2，R1 把变更前的 O1 后写——终态 spawn 是旧配置，本用例红
+    releaseR1();
+    await Promise.all([r1, r2]);
+
+    // runner 对象不变（池内换芯不重建运行时）、成员在线态不动（不再停机）
     expect(agentRunners.get(teamAKey)).toBe(runnerBefore);
-    // 至少一轮补预热落地（并发重配置共享同一池——后到者见池已有当前代际条目时
-    // 可省略自己的补预热，代际照常抬升）；新子进程一律带最新能力
-    await vi.waitFor(() => expect(spawned.length).toBeGreaterThan(mark), { timeout: 5000 });
-    for (const rec of spawned.slice(mark)) {
-      const cfg = rec.runtimeConfig as unknown as AgentRuntimeOpts;
-      expect(cfg.skills?.map((s) => s.slug)).toContain('skill-a');
-    }
-    // 最终池内只剩当前代际（幂等抬代际——无旧代际条目残留）
-    expect(agentWarmPools.get(teamAKey)!.currentGeneration).toBeGreaterThanOrEqual(2);
+    // 两次重配置各抬一次代际
+    expect(agentWarmPools.get(teamAKey)!.currentGeneration).toBe(2);
+    // 补预热恰两条（串行后是确定性的）：第一条 = 先落定者的配置（串行 = R1 的 O1，
+    // 旧），第二条（终态）= 后发起者 R2 的 O2（新，含挂闸门期间新加的能力）
+    expect(spawned.length).toBe(mark + 2);
+    const cfgR1 = spawned.at(-2)!.runtimeConfig as unknown as AgentRuntimeOpts;
+    const cfgR2 = spawned.at(-1)!.runtimeConfig as unknown as AgentRuntimeOpts;
+    expect(cfgR1.skills?.map((s) => s.slug)).toContain('skill-a');
+    expect(cfgR1.skills?.map((s) => s.slug)).not.toContain('skill-b');
+    expect(cfgR2.skills?.map((s) => s.slug)).toContain('skill-a');
+    expect(cfgR2.skills?.map((s) => s.slug)).toContain('skill-b');
+    expect(cfgR2.teamId).toBe(TEAM_A);
+    // 两次重算的读序：R1 旧快照、R2 新快照（后发起者赢的正面证据）
+    const o2 = startChainGate.computed[1] as unknown as AgentRuntimeOpts;
+    expect(o2.skills?.map((s) => s.slug)).toContain('skill-b');
   });
 });

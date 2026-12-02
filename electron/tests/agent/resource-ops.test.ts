@@ -810,7 +810,7 @@ describe('updateCapabilities', () => {
   });
 
   // ── dispatchNotice（OBS-1 提示层回归锁）：目标是多成员会话 leader 且本次
-  //    重启/respawn/deferred-在跑时，返回「派发工具面随重启生效」提示 ──
+  //    重配置/自改/deferred-在跑时，返回「派发工具面随重配置生效」提示 ──
 
   /** 造一个 m1 任 leader 的双成员会话（buildDispatchSnapshot 判 isLeader 的最小形状） */
   function seedLeaderSession(): void {
@@ -819,7 +819,7 @@ describe('updateCapabilities', () => {
     addSessionMember(session.id, m2, false);
   }
 
-  it('dispatchNotice：多成员会话 leader + 他人在跑重启 → restarted 并附派发面提示', async () => {
+  it('dispatchNotice：多成员会话 leader + 他人在跑重配置 → restarted 并附派发面提示', async () => {
     seedSkill('weather');
     seedLeaderSession();
     const { isAgentRunning } = await import('../../src/main/agent/runtime-status');
@@ -831,23 +831,27 @@ describe('updateCapabilities', () => {
       expect(r.restarted).toBe(true);
       expect(r.dispatchNotice).toBeDefined();
       expect(r.dispatchNotice).toContain('团队 leader');
-      expect(r.dispatchNotice).toContain('重启');
+      expect(r.dispatchNotice).toContain('重配置');
+      // 不再有「重启 / respawn」措辞（2026-12-02 池内换芯——零停机）
+      expect(r.dispatchNotice).not.toContain('重启');
+      expect(r.dispatchNotice).not.toContain('respawn');
     } finally {
       vi.mocked(isAgentRunning).mockReturnValue(false);
     }
   });
 
-  it('dispatchNotice：多成员会话 leader 自改 → respawn 提示（effectiveFrom next-turn）', async () => {
+  it('dispatchNotice：多成员会话 leader 自改 → 下一回合生效提示（effectiveFrom next-turn）', async () => {
     seedSkill('weather');
     seedLeaderSession();
     const r = (await executeResourceOp('updateCapabilities',
       { agent: m1, add: { skills: ['weather'] } }, wsId, undefined,
       { background: false, callerInstanceId: m1 })) as UpdateCapabilitiesResult;
     expect(r.effectiveFrom).toBe('next-turn');
-    expect(r.dispatchNotice).toContain('respawn');
+    expect(r.dispatchNotice).toContain('下一回合');
+    expect(r.dispatchNotice).not.toContain('respawn');
   });
 
-  it('dispatchNotice：多成员会话 leader + deferred 且在跑 → 待重启提示', async () => {
+  it('dispatchNotice：多成员会话 leader + deferred 且在跑 → 延后生效提示', async () => {
     seedSkill('weather');
     seedLeaderSession();
     const { isAgentRunning } = await import('../../src/main/agent/runtime-status');
@@ -857,13 +861,13 @@ describe('updateCapabilities', () => {
         { agent: m1, add: { skills: ['weather'] }, restart: 'deferred' }, wsId, undefined,
         { background: false })) as UpdateCapabilitiesResult;
       expect(r.needsRestart).toBe(true);
-      expect(r.dispatchNotice).toContain('待重启');
+      expect(r.dispatchNotice).toContain('延后生效');
     } finally {
       vi.mocked(isAgentRunning).mockReturnValue(false);
     }
   });
 
-  it('dispatchNotice：非 leader（无会话）重启 → 不出提示', async () => {
+  it('dispatchNotice：非 leader（无会话）重配置 → 不出提示', async () => {
     seedSkill('weather');
     const { isAgentRunning } = await import('../../src/main/agent/runtime-status');
     try {

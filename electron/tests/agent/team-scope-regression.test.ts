@@ -129,12 +129,16 @@ vi.mock('../../src/main/agent/runtime-spawner', () => ({
 
 // RouterService lazy 启动替身：真实 startAgentRuntime 的首次注册会触发
 // ensureRouterService——替身掉避免真 RouterService 的清扫计时器挂在测试进程上。
-// 必须用**裸工厂**（不 importOriginal）：本文件不消费 router-bootstrap 的任何其他
-// 导出；若 importOriginal 展开真实模块，registry 的 importOriginal 子图会在求值期
-// 经 hub → router-bootstrap 连带物化 start-chain，使其绑到未 mock 的注册表命名空间
-// 上——下方 startAgentRuntime 替身随即间歇旁路（缺口 E 时红时绿，实测）。
+// 必须用**裸工厂**（不 importOriginal）：本文件用例路径只触达 ensureRouterService，
+// 不触达其他导出；若 importOriginal 展开真实模块，registry 的 importOriginal 子图
+// 会在求值期经 hub → router-bootstrap 连带物化 start-chain，使其绑到未 mock 的
+// 注册表命名空间上——下方 startAgentRuntime 替身随即间歇旁路（缺口 E 时红时绿，
+// 实测）。getRouterService 显式抛错：一旦有用例路径意外触达即显式红，不静默。
 vi.mock('../../src/main/agent/router-bootstrap', () => ({
   ensureRouterService: vi.fn(async () => undefined),
+  getRouterService: vi.fn(() => {
+    throw new Error('team-scope-regression：未预期调用 getRouterService');
+  }),
 }));
 
 // 拉起通道缝隙（缺省全真——overrides.startAgentRuntime 为 null 时原样透传真实现）。
