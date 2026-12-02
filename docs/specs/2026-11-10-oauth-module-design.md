@@ -6,6 +6,8 @@
 - 设计依据：`docs/specs/2026-08-23-v2.0.0-platform-refactor-design.md`（服务组织与进程内事件）、`docs/specs/2026-09-23-p2.1-smithery-direct-dxt-mcpb-design.md`（MCP 远程传输与 OAuth 延后记录）、`docs/specs/2026-09-24-p2.4-mcp-quick-create-and-json-import-design.md`（MCP 注册链）、`docs/specs/2026-10-20-node24-electron44-upgrade-design.md`（keytar 保留、safeStorage 明确不做）
 - 已与用户确认的决策见 §3
 
+> **[加注 2026-12-01]** 本设计的 **MCP 分支**自 `docs/specs/2026-11-30-mcp-oauth-static-client-discovery-design.md` 起由新设计接管并已在主进程落地：§7.2 规定但实现漏接的「401 头优先」发现顺序已落实（`resolveMcpAuthorization`，401 `WWW-Authenticate` 的 `resource_metadata` 优先于候选猜测）；§18 风险表「大量 AS 不支持 DCR → 手工 `client_id` 是一等路径」已接到 MCP 主流程（注册策略三级：预注册 → 复用 → 动态）；§8 的发起流程按新设计稿 §8.2–§8.7（注册策略、回调端口规则、scope / resource 取值、失败推送）。本文其余部分（协议内核、手工端点分支、生命周期、插件扩展点等）仍有效。
+
 ## 1. 背景与目标
 
 MCP 远程服务器中有一大类依赖 OAuth 授权（GitHub、Gmail、Notion、Slack 等官方 MCP，以及企业自建 MCP）。当前平台只能让用户在 `headers_json` 里手工粘贴 Bearer token（明文落 SQLite），既无授权流程，也无刷新、无失效检测、无撤销。Smithery OAuth 服务在 P2.1 被显式列为 P3 候补，邮件插件 spec 也把 OAuth2 标为未来工作——这条能力缺口已影响多个方向。

@@ -361,7 +361,7 @@ async function attachClient(
     //（覆盖归一值，缺省默认 48484）——不是本次动态 attempt 的随机监听地址
     throw failWithTrace(
       'registration_failed',
-      '该授权服务器不支持自动注册。请向管理员申请预注册的 Client ID，填到「高级：OAuth 设置」；登记时回调地址用 ' +
+      '该授权服务器不支持自动注册。请向管理员申请预注册的 Client ID，填到 OAuth 设置的 Client ID；登记时回调地址用 ' +
         effectiveCallbackUri(settings ?? { redirectUri: '' }),
       trace,
     );
@@ -556,17 +556,17 @@ async function notifyBrowserPathFailure(item: PendingAuthorization, err: unknown
     // 可执行提示覆盖两类失败：授权服务器带 error= 回跳（authorization_cancelled）
     // 与换令牌被拒（token_exchange_failed，如预注册 Secret 抄错时的 invalid_client——
     // 此时授权码能正常下发，失败发生在换令牌一步，用户只看到服务端原文会无从下手）。
-    // 提示按阶段取表：换令牌阶段只认 tokenStageHint 的三类，不套回跳阶段的五码全表
+    // 提示按阶段取表：authorization_cancelled 走 challengeFailureMessage、
+    // token_exchange_failed 只认 tokenStageHint 的三类（不套回跳阶段的五码全表）；
+    // 两者都取不到（hint === null）时保留服务端原文——不必再按 code 枚举一遍，
+    // hint 非 null 已蕴含码合法（终审 M-6：与上方阶段分支重复的条件收口）
     const hint =
       failure.code === 'authorization_cancelled'
         ? challengeFailureMessage(failure.detail ?? '')
         : failure.code === 'token_exchange_failed'
           ? tokenStageHint(failure.detail ?? '')
           : null;
-    if (
-      (failure.code === 'authorization_cancelled' || failure.code === 'token_exchange_failed')
-      && hint !== null
-    ) {
+    if (hint !== null) {
       failure = new OAuthFailure(failure.code, `${hint}（${failure.message}）`, failure.connectionId, failure.detail);
     } else if (failure.code === 'authorization_timeout') {
       failure = new OAuthFailure(failure.code, `${failure.message}，请重新点授权`, failure.connectionId, failure.detail);

@@ -15,6 +15,7 @@ import {
 import { beginAuthorizationForMcp, bindConnectionToMcp, unbindConnectionFromMcp } from './mcp-trigger';
 import { listPresets } from './presets';
 import { isMcpOAuthClientConfigInput } from './mcp-client-config';
+import { defaultMcpCallbackUri } from './mcp-registration';
 import { loadMcpOAuthClientConfigView, saveMcpOAuthClientConfig } from './mcp-settings';
 import { OAuthFailure, type OAuthFailurePayload } from './types';
 
@@ -174,6 +175,10 @@ export function registerOAuthHandlers(): void {
     if (!isMcpOAuthClientConfigInput(input)) throw new OAuthFailure('invalid_oauth_config', 'OAuth 设置参数无效');
     return saveMcpOAuthClientConfig(name, input);
   });
+
+  // MCP OAuth 界面默认值（只读）：默认回调地址与 defaultMcpCallbackAddress 同源，
+  // 供 renderer 注册表单展示「登记时回调地址」
+  ipcMain.handle('oauth:getMcpOAuthDefaults', () => ({ defaultCallbackUri: defaultMcpCallbackUri() }));
 
   logger.info('OAuth IPC handlers 已注册');
 }

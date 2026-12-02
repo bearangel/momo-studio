@@ -2737,7 +2737,12 @@ export interface McpOAuthClientConfigInput extends McpOAuthClientConfig {
   clientSecret?: string | null;
 }
 
-/** OAuth 连接管理通道面（oauth/ipc.handlers.ts）——invoke 十三通道 + 推送两通道 */
+/** oauth:getMcpOAuthDefaults 返回形状：界面默认值（默认回调地址，与主进程 defaultMcpCallbackAddress 同源） */
+export interface McpOAuthDefaults {
+  defaultCallbackUri: string;
+}
+
+/** OAuth 连接管理通道面（oauth/ipc.handlers.ts）——invoke 十四通道 + 推送两通道 */
 export interface OAuthApiSurface {
   listConnections(): Promise<OAuthConnectionView[]>;
   getConnection(id: string): Promise<OAuthConnectionView | null>;
@@ -2756,6 +2761,8 @@ export interface OAuthApiSurface {
   getMcpClientConfig(mcpName: string): Promise<McpOAuthClientConfigView>;
   /** MCP 预注册客户端设置整体替换（校验失败抛 invalid_oauth_config） */
   setMcpClientConfig(mcpName: string, input: McpOAuthClientConfigInput): Promise<McpOAuthClientConfigView>;
+  /** MCP OAuth 界面默认值（只读：默认回调地址；注册表单展示「登记时回调地址」用） */
+  getMcpOAuthDefaults(): Promise<McpOAuthDefaults>;
   onAuthorizationChanged(callback: (payload: AuthorizationChangedPayload) => void): () => void;
   onConnectionsChanged(callback: (payload: { at: number }) => void): () => void;
 }

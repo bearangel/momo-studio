@@ -63,13 +63,21 @@ export class MessageEventBuffer {
   // flush() 可能跑在 setTimeout 回调（append 起的 50ms 刷盘计时器）里——计时器
   // 路径上任何向外抛都是主进程未捕获异常（本仓无 uncaughtException 处理器），
   // 故下方两处外部边界（算 seq 的 DB 读取、落盘后的 onFlush 回调）各自兜底并留痕。
-  flush(): void {
-    if (this.destroyed) return;
+  //
+  // 返回值（终审 I-1）：true = 本批已落盘（或本来就没有 pending，含已 destroy()
+  // 的缓冲区——destroy() 已清空 pending）；false = 有 pending 保留待重试（算 seq
+  // 失败与 insert 失败两个分支都返回 false）。仍然不向外抛。计时器路径（append
+  // 的批量阈值 / 50ms 到点）忽略返回值——无人可消费它，失败已记 error、pending
+  // 自会随下个窗口重试；同步路径上「先刷盘再读库 / 标终态」的调用方（stream-relay
+  // 的 end / message_roll / segment_boundary）必须按返回值判定，否则会在缺了
+  // pending 增量的事件表上聚合出截断正文。
+  flush(): boolean {
+    if (this.destroyed) return true;
     if (this.timer) {
       clearTimeout(this.timer);
       this.timer = null;
     }
-    if (this.pending.length === 0) return;
+    if (this.pending.length === 0) return true;
 
     // D5（spec 2026-10-31-ledger-storage-package §4.1）：同 message 连续
     // thinking_delta pending 游程合并为单行（delta 拼接全文）——逐 token 落行
@@ -104,11 +112,12 @@ export class MessageEventBuffer {
     } catch (err) {
       // 算 seq 失败（DB 关闭 / 表缺失 / 锁定）不向外抛——pending 保留待下个
       // 窗口 / 下次 append 重试（与下方 insert 失败分支同语义），不重设计时器。
+      // 返回 false：「有 pending 保留」的信号，供同步调用方判定。
       logger.error('MessageEventBuffer 计算 seq 失败（pending 保留待重试）', {
         batchSize: coalesced.length,
         error: err instanceof Error ? err.message : String(err),
       });
-      return;
+      return false;
     }
     // onFlush 必须收到带真实唯一 id 的行（与 DB 落盘行同源）——此前传 id:'buffered'
     // 占位符，renderer 按 id 去重会把第一批之后的全部实时事件误杀（P0-5：
@@ -121,11 +130,12 @@ export class MessageEventBuffer {
       // 旧实现先清空再 insert，DB 锁定 / 磁盘满时整批事件直接丢失。
       // seq 已按 nextSeqForMessage 预分配，重试时会按当时的表内最大 seq
       // 重新计算（失败的 insert 未持久化，不会产生 seq 冲突）。
+      // 返回 false：「有 pending 保留」的信号，供同步调用方判定。
       logger.error('MessageEventBuffer 批量落库失败（pending 保留待重试）', {
         batchSize: rows.length,
         error: err instanceof Error ? err.message : String(err),
       });
-      return;
+      return false;
     }
     this.pending = [];
     if (this.onFlush) {
@@ -138,6 +148,7 @@ export class MessageEventBuffer {
         });
       }
     }
+    return true;
   }
 
   pendingCount(): number {

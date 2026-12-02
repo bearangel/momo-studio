@@ -41,6 +41,7 @@ momo-studio 作为 MCP 客户端连接内网 DAP-E（`https://10.51.104.84:39530
 | U4 | CIMD 不做 | 用户未反对，按建议执行 |
 | U5 | 默认回调地址不取 opencode 的 19876，避免两个客户端同机同时授权时抢端口 | 用户确认 |
 | U6 | 浏览器回调路径的失败（带错误回跳 / 超时 / 换令牌失败）推送到等待框，纳入本次范围 | 用户 2026-11-30 确认 |
+| U7 | **界面（2026-12-02，P1 预览后）**：新建表单改为选择器驱动——远程时多一行「认证方式：无 / OAuth」，选 OAuth 时整组设置随表单一次保存，启动遇 401 自动打开浏览器授权；多行错误取「首行强调 + 轨迹小字块」（候选 B）；编辑面保留「高级：OAuth 设置」折叠。取代 R12「没有 401 时不出现任何 OAuth 痕迹」在新建面的口径 | 用户 2026-12-02 选定形状 1、自动授权、候选 B |
 
 ## 4. 现状事实锚（2026-11-30 读码核实，`33cf1cab`）
 
@@ -72,7 +73,7 @@ momo-studio 作为 MCP 客户端连接内网 DAP-E（`https://10.51.104.84:39530
 
 | 方案 | 做法 | 结论 |
 |---|---|---|
-| **A 每个 MCP 自带一块 OAuth 设置**（选定） | 认证区块加折叠的「高级：OAuth 设置」，独立组件、独立保存；授权失败时报错说明该填哪项并原地展开 | 与 opencode「每个服务一个 `oauth` 块」同形；支持提前配置；设置是用户级状态，市场装的、定义只读的远程 MCP 也能填。代价：五个选填字段、一次迁移、两个新 IPC |
+| **A 每个 MCP 自带一块 OAuth 设置**（选定） | 认证区块加折叠的「高级：OAuth 设置」，独立组件、独立保存；授权失败时报错说明该填哪项并原地展开（**2026-12-02 修订**：新建表单改为「认证方式」选择器驱动、随表单一次保存并自动授权，折叠只留给编辑面，见 §8.10） | 与 opencode「每个服务一个 `oauth` 块」同形；支持提前配置；设置是用户级状态，市场装的、定义只读的远程 MCP 也能填。代价：五个选填字段、一次迁移、两个新 IPC |
 | B 失败后再引导 | 平时不露字段，失败时弹只收缺项的对话框 | 预注册客户端必须提前配置——用户要先拿到回调地址才能找管理员登记，纯靠失败后引导覆盖不到，至少还得另开一个提前看回调地址的入口 |
 | C 复用手工端点表单再绑到 MCP | 手工填全部端点和 client_id 建连接，再选它绑到 MCP | 用户得抄三四个端点地址；发现的问题没解决；要新加「选已有连接」入口，而独立连接管理页当初评审时砍掉过 |
 
@@ -110,7 +111,7 @@ momo-studio 作为 MCP 客户端连接内网 DAP-E（`https://10.51.104.84:39530
 
 - 全部字段 trim；空串即「未设置」。
 - `clientId`：非空时长度 ≤ 512。
-- `scope`：长度 ≤ 1024，按空白切分后无空 token。
+- `scope`：长度 ≤ 1024，按空白切分后无空 token。**[实施注记 2026-12-02]** 主进程实装与字面不同：`normalizeScope` 先把连续空白折叠为单个空格（`trim` + `split(/\s+/)` 重拼），只查归一后的 1024 长度，**从不因空白形态拒绝**；渲染端镜像（`mcp-oauth-draft.ts` 的 `normalizeScope` / `validateMcpOAuthDraft`）与主进程同口径。
 - `redirectUri`：为空或必须同时满足——`http:` 协议；主机是 `127.0.0.1` 或 `localhost`；端口是 1–65535 的整数且必填；路径以 `/` 开头；无查询串、无片段、无用户名密码。这是安全边界：覆盖项不得把回调引到非回环地址。
 - `authServerMetadataUrl`：为空或通过 `isHttpsOrLoopbackHttp`。
 
@@ -124,7 +125,7 @@ momo-studio 作为 MCP 客户端连接内网 DAP-E（`https://10.51.104.84:39530
 
 ### 8.1 发现（MCP 分支）
 
-新函数 `resolveMcpAuthorization(config, settings, deps)`（建议放 `oauth/mcp-discovery.ts`），产出 `{ authServer, resource, scopes, challengeScope?, trace }`，`buildRequirement` 的 MCP 分支只消费它的产出。现有 `discoverForResource` / `discoverAuthorizationServer` 保留，由新函数复用。
+新函数 `resolveMcpAuthorization(config, settings, deps)`（建议放 `oauth/mcp-discovery.ts`），产出 `{ authServer, resource, scopes, challengeScope?, trace }`，`buildRequirement` 的 MCP 分支只消费它的产出。现有 `discoverForResource` / `discoverAuthorizationServer` 保留，由新函数复用。**[实施注记 2026-12-01]** 本节已落地于 `oauth/mcp-discovery.ts`：`discoverAuthorizationServer` 保留复用；`discoverForResource` 经等价重构（候选循环抽成 `fetchResourceMetadata`）后因生产无调用方而删除（`4adcda45`）。
 
 **步骤 0 · 直连模式**：`settings.authServerMetadataUrl` 非空时，直接 GET 该地址（走现有 `getJsonFollowingValidatedRedirects`），按授权服务器元数据解析：要求 `issuer`、`authorization_endpoint`、`token_endpoint` 齐全，端点逐个 `assertEndpointAllowed`。资源地址 = 规范化端点地址（拿不到资源元数据）。失败 → `discovery_failed`，trace 记该地址与结果。
 
@@ -164,7 +165,8 @@ momo-studio 作为 MCP 客户端连接内网 DAP-E（`https://10.51.104.84:39530
 | 3 动态注册 | 其余 | 现有 `registerClient` | 系统分配端口（现状） |
 
 - 第 3 级在元数据无 `registration_endpoint` 时才抛 `registration_failed`，文案改为可执行的指引（§11）。
-- `findRegisteredClient(identity, resource)`（`oauth/store.ts`）：`source = 'mcp'` 且 `client_id != ''` 且 `registered_redirect_uri IS NOT NULL` 且 `status != 'revoked'`，按 `issuer`（无 issuer 时按授权端点 origin，与 `computeProviderKey` 的 identity 同口径）与 `resource` 匹配，`created_at` 倒序取一条。排除 `revoked` 的理由：用户主动撤销时密钥环里的 secret 已被清掉，复用会得到一个没有 secret 的机密客户端。
+- `findRegisteredClient(identity, resource)`（`oauth/store.ts`）：`source = 'mcp'` 且 `client_id != ''` 且 `registered_redirect_uri IS NOT NULL` 且 `status != 'revoked'`，按 `issuer`（无 issuer 时按授权端点 origin，与 `computeProviderKey` 的 identity 同口径）与 `resource` 匹配，`created_at` 倒序取一条。排除 `revoked` 的理由：用户主动撤销时密钥环里的 secret 已被清掉，复用会得到一个没有 secret 的机密客户端。**[实施注记 2026-12-01]** 无 issuer 时跳过复用级、直接落动态注册（`planMcpClientRegistration` 记轨迹「元数据无 issuer，不复用已注册客户端」）；复用查找严格按 issuer 匹配（SQL `issuer = ?`），原稿「无 issuer 时按授权端点 origin」的口径未实施。
+- **复用排除预注册来源 [修订 2026-12-01，迁移 093]**：`oauth_connections.client_origin` 记录连接行的客户端是怎么来的——`'preregistered'`（用户在设置块填的 Client ID）/ `'dynamic'`（RFC 7591 动态注册，或复用自动获得的客户端）/ `NULL`（manual / preset 来源的连接，以及升级前的存量行——存量都来自动态注册，视为自动获得，迁移不回填）。落库时机：`finishAuthorization` 按 pending 上记录的注册模式写（`'preregistered'` 记预注册；动态 / 复用记 `'dynamic'`；非 mcp 来源 NULL）。`findRegisteredClient` 增加 `AND (client_origin IS NULL OR client_origin <> 'preregistered')`：「清空 Client ID」= 用户想回到自动注册，之前预注册得到的客户端不再被复用级捞回来。
 - `provider_key` 的计算时机与规则不变（仍在解析客户端之前算，client_id 段为空串）。预注册模式下 client_id 段就是填写的值，重授权时 key 稳定。
 - **复用的客户端已失效**（授权服务器删了它）：回环回调带回 `error=invalid_client` 或 `unauthorized_client` 且本次是第 2 级 → 把那条旧连接的 `registered_redirect_uri` 置 NULL（下次自然走第 3 级），报错文案提示「已注册的客户端失效，请重新点授权」。授权服务器只弹错误页不回跳的情况无法自动识别，出口是现有的「撤销授权」——`revoked` 行不参与复用。识别与作废都发生在 §8.7 的异步失败处理里。
 
@@ -209,7 +211,7 @@ momo-studio 作为 MCP 客户端连接内网 DAP-E（`https://10.51.104.84:39530
 - 新类型 `OAuthTrace`：`Array<{ step: string; url?: string; result: string }>`，只记 URL、HTTP 状态或错误类别、解析到的关键字段（`authorization_servers`、`issuer`、有无 `registration_endpoint`、`resource`、各级 scope 来源、最终注册方式、使用的回调地址）。**不记响应体、不记 client_secret、不记令牌。**
 - 失败时 `OAuthFailure.message` = 首行结论与下一步 + 换行后的逐条 trace；`detail` = 同内容单行。理由：invoke 拒绝只把 `message` 带到 renderer，放进 message 才能在界面上看到；不改任何 IPC 返回契约。
 - 主进程 `logger.warn('OAuth 授权失败', { code, headline, trace })`。
-- 界面：三处错误区改为多行渲染（`whitespace-pre-line`）——认证区块（`McpAuthSection.tsx:197`）、注册弹窗的错误区（`RegisterMcpDialog.tsx:333`）、等待框（`AuthorizeDialog.tsx:99`）。
+- 界面：三处错误区改为多行渲染 **[修订 2026-12-02：统一用 `OAuthErrorBlock`（首行强调 + 轨迹小字块，§8.10.1）]**——认证区块（`McpAuthSection.tsx`）、注册弹窗的 OAuth 错误（`RegisterMcpDialog.tsx`；非 OAuth 错误维持单行）、等待框（`AuthorizeDialog.tsx`）。
 
 **异步阶段（浏览器已打开之后）**
 
@@ -222,7 +224,7 @@ momo-studio 作为 MCP 客户端连接内网 DAP-E（`https://10.51.104.84:39530
   |---|---|---|
   | 回调带 `error=` | `authorization_cancelled`（现状码，沿用） | 按错误码给提示（下表） |
   | 等待超时 | `authorization_timeout` | 「等待授权超时（10 分钟），请重新点授权」 |
-  | `finishAuthorization` 抛错（换令牌被拒、密钥环不可用等） | 原错误码；非 `OAuthFailure` 的异常归一为 `token_exchange_failed` | 原 message |
+  | `finishAuthorization` 抛错（换令牌被拒、密钥环不可用等） | 原错误码；非 `OAuthFailure` 的异常归一为 `token_exchange_failed` | 客户端 / 范围三类码给「提示（原 message）」，其余原 message（见下方按阶段取表） |
 
 - 不触发：用户取消（IPC 层已推 `cancelled`，`ipc.handlers.ts:129`；pending 先删后关，回调链的 catch 按「预期路径」返回）；手动粘贴回调路径（`completeWithManualCallback` 直接向调用方拒绝，等待框已经显示，不得重复推送）；TTL 清扫。
 - 所有失败都写 `logger.warn('OAuth 授权未完成', { pendingId, code, message, detail })`——补上换令牌失败没有日志的缺口。
@@ -236,6 +238,8 @@ momo-studio 作为 MCP 客户端连接内网 DAP-E（`https://10.51.104.84:39530
   | `invalid_client` / `unauthorized_client` | 「授权服务器不认可这个客户端，请核对 Client ID 与 Client Secret」 |
   | `invalid_scope` | 「授权服务器不接受请求的范围，请在 Scope 里填写管理员登记的范围」 |
   | `invalid_request` | 「授权请求被拒，常见原因是回调地址与服务端登记的不一致，请核对「回调地址覆盖」」 |
+
+- **提示按阶段取表 [修订 2026-12-01]**：上表只用于回跳阶段（`authorization_cancelled`，`challengeFailureMessage` 五码全表）。换令牌阶段（`token_exchange_failed`）只认 `tokenStageHint` 的三类——`invalid_client` / `unauthorized_client`（客户端）与 `invalid_scope`（范围），文案与上表同码同文；换令牌阶段的 `access_denied` / `invalid_request` 与授权页无关（授权码已正常下发，失败发生在换令牌一步，套「你在授权页取消了授权」文不对题），其余码保留服务端原文。落点在失败收口 `notifyBrowserPathFailure`（`service.ts`）按 `failure.code` 选表。
 
 - 等待框收到失败后保持打开、显示错误（现状对绑定失败的做法，`AuthorizeDialog.test.tsx:107`）；新增可选 prop `onFailure?(error: OAuthFailurePayload)`，认证区块与注册弹窗用它把 OAuth 设置面板置为展开。
 
@@ -283,43 +287,51 @@ export interface McpOAuthClientConfigInput extends McpOAuthClientConfig {
 
 ### 8.10 界面
 
-**新组件 `McpOAuthSettings`**（`renderer/src/components/oauth/McpOAuthSettings.tsx`）。Props：`{ mcpName: string; defaultExpanded?: boolean; onSaved?: () => void }`。
+**[实施注记 2026-12-02]** 本节已落地（`3875f545`…`4153c42a`），验收见 `.omo/qa-reports/2026-12-02-mcp-oauth-ui/report.md`（gitignored）。
 
-```
-认证
-  未绑定 OAuth 连接                                       [授权]
-  ▸ 高级：OAuth 设置
-      预注册客户端时，请让管理员登记这个回调地址：
-      http://127.0.0.1:48484/callback                      [复制]
-      Client ID              [________________]   留空 = 自动注册
-      Client Secret          [________________]   公共客户端留空；已设置时显示「已设置」
-      Scope                  [________________]   留空 = 用服务端声明的范围
-      回调地址覆盖            [________________]   留空 = 用上面的默认地址
-      授权服务器元数据地址     [________________]   留空 = 自动发现
-                                                [保存设置]
-```
+**[修订 2026-12-02——用户在 P1 静态预览后裁定，取代本节初稿的「401 主路径」方案]** 新建表单改为**选择器驱动**：用户在表单里一次声明「这个用 OAuth」并填好设置，点一次保存就走到授权，不必先注册失败一次再回头补设置。预览（已获批，gitignored）：`.omo/previews/mcp-oauth-settings.html`；定值清单见 §8.10.6。
 
-行为：
+#### 8.10.1 组件
 
-- 挂载时经 `oauth:getMcpClientConfig` 取现值；字段是本地草稿；「保存设置」调 `oauth:setMcpClientConfig`，成功显示「已保存」，失败把主进程的校验文案显示在面板内。保存即生效，不依赖宿主表单的「保存」。
-- 只在 `transport === 'streamable_http'` 时渲染（MCP 分支要求远程条目）。
-- 「复制」沿用 `AuthorizeDialog` 复制回调地址的做法。
-- 默认回调地址一行显示的是**生效的那条**：有覆盖显示覆盖值，否则显示默认值。
+| 组件 | 文件 | 职责 |
+|---|---|---|
+| `McpOAuthFieldSet` | `renderer/src/components/oauth/McpOAuthFieldSet.tsx` | 受控字段组（无保存按钮）：生效回调地址一行 + `CopyButton`；Client ID；Client Secret（三态：未设置 / 已设置·输入以更换 +「清除」/ 将清除 +「撤销清除」——照搬 `PluginConfigSection` 敏感字段）；「更多设置」折叠（Scope / 回调地址覆盖 / 授权服务器元数据地址，含逐字段提示与错误） |
+| `McpOAuthSettings` | `renderer/src/components/oauth/McpOAuthSettings.tsx` | 编辑面的自包含面板：挂载时 `oauth:getMcpClientConfig` 取现值 → `McpOAuthFieldSet` → 「保存设置」调 `oauth:setMcpClientConfig`；成功「已保存」、失败把主进程文案显示在面板内（§17-8：独立保存，不随宿主表单） |
+| `OAuthErrorBlock` | `renderer/src/components/oauth/OAuthErrorBlock.tsx` | 多行错误（候选 B）：首行结论（`role="alert"`、error 边框 + `bg-status-error-tint`、13px、警示图标）+ 轨迹块（`bg-surface-2`、12px 等宽、默认露 4 行 ≈ 89px（= 4 × 19.2 + 12）、超出时「展开全部（N 步）」/「收起」）。`message` 首个换行之前为首行，其余为轨迹；无换行则只有首行 |
+| 草稿与校验 | `renderer/src/lib/mcp-oauth-draft.ts` | `McpOAuthDraft` ↔ `McpOAuthClientConfigView` / `McpOAuthClientConfigInput` 转换、§7 规则的渲染端镜像校验（字段级错误落点；主进程仍是权威）、`effectiveCallbackUri`、`splitOAuthMessage` |
 
-**三处接入**
+#### 8.10.2 新建表单（`RegisterMcpDialog`，`transport === 'http'`）
 
-| 位置 | 改动 |
-|---|---|
-| `McpAuthSection` | 加一个 `<details>`「高级：OAuth 设置」包住 `McpOAuthSettings`；`authorize()` 失败时把它置为展开。错误区多行渲染 |
-| `RegisterMcpDialog` 已绑定的编辑态（`:312-325`） | 随 `McpAuthSection`，无额外改动 |
-| `RegisterMcpDialog` 401 主路径（`:331`） | `needsAuth` 为真时在 `McpNeedsAuthNotice` 下方渲染 `<McpOAuthSettings mcpName={目标名} defaultExpanded={上次授权失败} />`。R12 的精神不变：没有 401 时不出现任何 OAuth 痕迹；出现 401 时用户在同一屏就能填 |
+- URL 下方加「认证方式」`Segmented`：`无`（默认）/ `OAuth`，与「传输方式」同款。**不落库**：编辑态的初值 = 已绑定连接、或设置块任一字段非空 → `OAuth`，否则 `无`。
+- 选 `OAuth` → 出现 OAuth 组（`McpOAuthFieldSet`，外框 `rounded-md border border-subtle bg-surface-1 px-3 py-2`），字段是表单草稿，随表单**一次保存**；底部按钮文案：`OAuth` → 「注册并授权」（已注册过的覆盖更新同文案），否则「注册并启动」。
+- 提交流程：注册 / 覆盖更新 → **认证方式 = OAuth 且草稿非空或 Secret 有变更**时 `oauth:setMcpClientConfig(targetName, draftToInput(draft))` → `ipc.mcp.start` → 报「需要授权」→ **认证方式 = OAuth 时自动** `beginAuthorizationForMcp(targetName, null)`（成功 → 等待框；失败 → 错误留在表单的 `OAuthErrorBlock`、OAuth 组保持展开、可改后再点）。**[修订 2026-12-02 终审修复]** 「草稿非空」门只管**新建态**（选 OAuth 但什么都没填不写库）：**编辑未绑定态一律保存**——清空四项即清空，这是用户「撤销预注册、回到动态注册」的唯一入口（未绑定远程条目只有这个表单能编设置）；**已绑定态跳过保存**——认证方式只读、字段组由认证区块的「高级：OAuth 设置」接管，拿空草稿覆盖会抹掉库里已存的 Client ID。
+- 字段校验：渲染端镜像校验先行（回调地址覆盖必须是回环 http 且带端口、元数据地址须 https 或回环 http、长度上限），错误落在字段下方（`role="alert"`），不发请求；主进程拒绝（`invalid_oauth_config`）时文案显示在表单错误区。
+- **401 兜底**（认证方式 = 无）：横幅「该服务器需要 OAuth 授权，已为你切到 OAuth」+ 认证方式自动切到 `OAuth` + OAuth 组出现（字段空）；**不自动授权**——用户填好设置再点「注册并授权」，或点横幅上的「去授权」走自动注册。
+- 切回 `无`：OAuth 组隐藏，草稿保留在本次弹窗会话内（不落库）。
+- 没有 401、认证方式 = 无 时，弹窗只比今天多「认证方式」一行。
 
-- 创建态的目标名：`authorizeAndRetry` 里的 `targetName`（此时已注册，`RegisterMcpDialog.tsx:175-179`）。
-- 视觉定值不在本稿：按 `momo-ui-preview-rules` 这是 P1（新组件 + 新增区块），实施前先出静态预览（`.omo/previews/mcp-oauth-settings.html`，真实 token、明暗并排、改动前后并排），用户确认后再落码，事后按定值清单逐项核对。
+#### 8.10.3 编辑面（认证区块 `McpAuthSection`）
+
+- 仅 `transport === 'streamable_http'` 时渲染受控 `<details>`「高级：OAuth 设置」（分隔线 + chevron 14px + 12px secondary），默认收起，包住 `McpOAuthSettings`；`authorize()` 失败与等待框 `onFailure` 都把它置为展开。
+- 错误区改 `OAuthErrorBlock`。stdio 不渲染折叠区（现状不变）。
+- 编辑弹窗（`RegisterMcpDialog` 的 `edit` 态）的远程态也显示「认证方式」行：已绑定 → `OAuth` 且不可切换（认证区块照旧）；未绑定 → 可选，选 `OAuth` 显示 OAuth 组（同新建），提交流程同 §8.10.2。
+
+#### 8.10.4 等待框（`AuthorizeDialog`）
+
+- 新增可选 prop `onFailure?(error: OAuthFailurePayload)`；错误区改 `OAuthErrorBlock`；收到 `failed` 时保持打开（§17-10）并调用 `onFailure`。
+
+#### 8.10.5 主进程配套
+
+- 新 IPC `oauth:getMcpOAuthDefaults` → `{ defaultCallbackUri: string }`（`http://127.0.0.1:48484/callback`，主进程单一来源）。为什么不复用 `getMcpClientConfig`：它对未注册的 MCP 名抛错（防把设置存到不存在的行上），而新建表单在注册前就要显示默认地址。`OAuthApiSurface` 从十三个 invoke 变十四个。
+- 文案去界面名：`discovery_failed`「…填到 OAuth 设置的「授权服务器元数据地址」」、`registration_failed`「…填到 OAuth 设置的 Client ID」（新建面没有「高级：OAuth 设置」这个名字，编辑面有；两处都要读得通）。
+
+#### 8.10.6 预览定值清单（已获批，落码后逐项核对）
+
+「认证方式」用原子件 `Segmented`（label 14px secondary）；OAuth 组外框 `rounded-md border border-subtle bg-surface-1 px-3 py-2`、内距 8px；回调地址 code 条 12px 等宽 + `CopyButton`（11px）；Client ID / Secret 标签 13px secondary、输入与 `Input` 原子件一致（实际 37.5px；原子件优先，避免与同弹窗其它输入错位）/ 6px 圆角 / `bg-surface-2`；「更多设置」折叠 = 分隔线 + chevron 14px + 12px secondary，展开后内容左缩进 22px；提示行 12px tertiary；底部按钮 OAuth 时「注册并授权」；401 横幅文案追加「，已为你切到 OAuth」；Secret 三态按钮 secondary sm「清除 / 撤销清除」；编辑面保存行 primary「保存设置」+「已保存」12px success；字段级错误 12px error `role="alert"`；`OAuthErrorBlock` 6px 圆角、error 边框 + error-tint 底、首行 13px error、轨迹块 `bg-surface-2` 12px 等宽、默认露 4 行（约 89px，= 4 × 19.2 + 12）+「展开全部（N 步）」。
 
 ### 8.11 整行覆盖与删除路径
 
-- **覆盖时保留设置**：`registerMcpDefinition`（`host-manager.ts:384-414`）在 `INSERT OR REPLACE` 前读出同名行的 `oauth_client_json`，随 INSERT 写回。不做这一步，插件贡献的 MCP 每次启动同步（`plugin/mcp-sync.ts:125`）、市场更新（`marketplace/installer.ts:331`）、agent 创建（`resource-ops.ts:1166,1183`）都会把用户填的设置冲掉。绑定两列（`oauth_connection_id` / `oauth_env_var`）在这条路径上的现状行为不在本次范围内（§16 风险 6）。
+- **覆盖时保留设置**：`registerMcpDefinition`（`host-manager.ts:384-414`）在 `INSERT OR REPLACE` 前读出同名行的 `oauth_client_json`，随 INSERT 写回。不做这一步，插件贡献的 MCP 每次启动同步（`plugin/mcp-sync.ts:125`）、市场更新（`marketplace/installer.ts:331`）、agent 创建（`resource-ops.ts:1166,1183`）都会把用户填的设置冲掉。**[修订 2026-12-01] 绑定两列与启停对同一个插件也保留**（原稿「不在本次范围内（§16 风险 6）」的搁置项已落地，`721e417a`）：`keepUserState` 三合取——本次 `config.source === 'plugin'` ∧ 旧行 `source === 'plugin'` ∧ `plugin_id` 相同——成立时写回 `oauth_connection_id` / `oauth_env_var` / `enabled` 原值（保存插件配置 / 重载 / 更新插件后的重新同步不冲掉用户状态）；不成立时维持原稿现状（`enabled` 回默认 1、绑定两列回 NULL）。不同插件同名 MCP 的覆盖不继承前任的绑定与启停；非插件来源的覆盖安装仍清绑定（已知限制，见 §9 行 11）。
 - **删除时清密钥**：`deleteRegistered`（`host-manager.ts:556`）与插件卸载的两处 `DELETE`（`plugin/mcp-sync.ts:150,175`）删行时一并删 `oauth.mcp.<name>.client_secret`，防止孤儿密文。
 - 其余 `UPDATE`（`host-manager.ts:442,496,534,580`、`publish-writeback.ts:98`）的 SET 列表不含新列，自然保留，不改。
 - hub 发布 / 镜像 / 上手计划不导出 `mcp_definitions` 的 OAuth 列（grep 无引用），新列同样不导出——设置是每台机器自己的状态。
@@ -336,6 +348,9 @@ export interface McpOAuthClientConfigInput extends McpOAuthClientConfig {
 | 6 | 认证区块的错误文案变多行 | 看到 OAuth 报错的所有用户 | 首行结论，其后诊断 |
 | 7 | `redirect_port_in_use` 文案区分占用来源 | 配了固定端口的用户（当前只有手工分支） | 纯增益 |
 | 8 | 浏览器回调路径的三类失败（带错误回跳 / 超时 / 换令牌失败）现在显示在等待框里并写日志 | 所有授权入口 | 原先等待框一直显示「等待授权」；这是现有缺陷的修复 |
+| 9 | 换令牌阶段（`token_exchange_failed`）前置可执行提示，但只限客户端（`invalid_client` / `unauthorized_client`）与范围（`invalid_scope`）三类码 [补 2026-12-01] | 预注册 Secret 抄错等换令牌失败的用户 | 提示按阶段取表：换令牌阶段的 `access_denied` / `invalid_request` 不套回跳文案（与授权页无关），保留服务端原文（§8.7） |
+| 10 | 复用级排除预注册来源的连接（`client_origin`，迁移 093）[补 2026-12-01] | 清空 Client ID 的用户 | 清空 Client ID = 回到动态注册，之前预注册得到的客户端不再被复用级捞回（§8.2）；存量行 NULL 视为自动获得，行为不变 |
+| 11 | 插件重同步不再冲掉同一个插件的 OAuth 绑定两列与启停 [补 2026-12-01] | 插件贡献的远程 MCP | 保存插件配置 / 重载 / 更新插件后的整行覆盖保留绑定两列（`oauth_connection_id` / `oauth_env_var`）与 `enabled`（`keepUserState` 三合取，§8.11）；不同插件同名覆盖不继承，非插件来源覆盖安装仍清空 |
 
 ## 10. 安全设计
 
@@ -351,9 +366,9 @@ export interface McpOAuthClientConfigInput extends McpOAuthClientConfig {
 | 场景 | code | 首行文案（trace 另起） |
 |---|---|---|
 | 设置校验失败 | `invalid_oauth_config`（新增） | 具体到字段，如「回调地址覆盖必须是 http://127.0.0.1:端口/路径 或 http://localhost:端口/路径」 |
-| 所有资源元数据候选失败 | `discovery_failed` | 「无法找到这个服务器的 OAuth 配置信息。若管理员给过授权服务器元数据地址，填到「高级：OAuth 设置」里；也可以把下面的结果发给管理员」 |
+| 所有资源元数据候选失败 | `discovery_failed` | 「无法找到这个服务器的 OAuth 配置信息。若管理员给过授权服务器元数据地址，填到 OAuth 设置的「授权服务器元数据地址」；也可以把下面的结果发给管理员」 |
 | 元数据地址直连失败 | `discovery_failed` | 「无法读取填写的授权服务器元数据地址：<url>」 |
-| 无注册端点且未填 Client ID | `registration_failed` | 「该授权服务器不支持自动注册。请向管理员申请预注册的 Client ID，填到「高级：OAuth 设置」；登记时回调地址用 <生效的回调地址>」 |
+| 无注册端点且未填 Client ID | `registration_failed` | 「该授权服务器不支持自动注册。请向管理员申请预注册的 Client ID，填到 OAuth 设置的 Client ID；登记时回调地址用 <生效的回调地址>」 |
 | 动态注册请求失败 / 非 2xx | `registration_failed` | 现状文案 + trace |
 | 预注册端口被占 | `redirect_port_in_use` | §8.4 |
 | 回跳带 `error=` | `authorization_cancelled`（现状码，沿用） | §8.7 提示表 |
@@ -370,9 +385,10 @@ export interface McpOAuthClientConfigInput extends McpOAuthClientConfig {
 - **scope 与 resource**（契约测试：生产者真实产出 → 消费者真实请求体）：四级优先级各一例；授权 URL、令牌交换体、刷新体三处的 `resource` 一致；`extraParams` 仍能覆盖。
 - **存储与覆盖**：迁移 091 在存量库上加列后旧行读出为空设置；`registerMcpDefinition` 覆盖同名行后 `oauth_client_json` 仍在；`deleteRegistered` 与插件卸载后密钥环里无该键（`findSecretKeysByPrefix`）。
 - **IPC**：preload 契约测试锁两个新通道；handler 对畸形入参（名称为空、`input` 为 null、字段类型错）的拒绝；secret 三态（保留 / 清除 / 写入）且读通道永不含 secret。
-- **renderer**（`McpOAuthSettings.test.tsx`、扩 `McpAuthSection.test.tsx` / `RegisterMcpDialog.test.tsx` / `McpConfigDialog.test.tsx`）：面板加载、保存成功与失败、授权失败后自动展开、401 横幅下方出现面板、无 401 时不出现、stdio 不渲染；多行错误渲染。mock 只打在 IPC 边界，且必须作用在 `vi.fn` 本体上（`renderer/src/ipc/client.ts` 的命名空间缓存会让「替换属性」式的 mock 静默失效——2026-11-30 ResumeNotice 用例的教训）。
+- **renderer**（`mcp-oauth-draft.test.ts`、`OAuthErrorBlock.test.tsx`、`McpOAuthFieldSet.test.tsx`、`McpOAuthSettings.test.tsx`、扩 `McpAuthSection.test.tsx` / `AuthorizeDialog.test.tsx` / `RegisterMcpDialog.test.tsx` / `McpConfigDialog.test.tsx`）**[2026-12-02 按 §8.10 修订]**：草稿转换与镜像校验（空草稿 → `draftToInput` 为 null；Secret 三态；§7 规则逐字段）；错误块（无换行只有首行、有换行分首行与轨迹、轨迹超 4 行折叠与展开）；字段组（回调地址行取覆盖值否则默认值、Secret 三态按钮、「更多设置」折叠与错误时自动展开）；编辑面面板（加载、保存成功与失败、清除 Secret）；认证区块（默认收起、授权失败自动展开、等待框 `onFailure` 自动展开、stdio 不渲染）；注册弹窗（认证方式默认「无」只多一行、选 OAuth 出现字段组、按钮文案、提交顺序 注册 → 存设置 → 启动、字段校验失败不发请求、OAuth + 401 自动发起授权、发起失败错误留在表单、「无」+ 401 自动切到 OAuth 且不自动授权、编辑态已绑定时选择器不可切换）。mock 只打在 IPC 边界，且必须作用在 `vi.fn` 本体上（`renderer/src/ipc/client.ts` 的命名空间缓存会让「替换属性」式的 mock 静默失效——2026-11-30 ResumeNotice 用例的教训；`test-setup.ts` 已把命名空间冻结，替换属性会直接抛错）。
+- **IPC（P3 追加）**：`oauth:getMcpOAuthDefaults` 的 preload 形状锁；返回值恒为 `http://127.0.0.1:48484/callback`（与 `DEFAULT_MCP_CALLBACK_PORT` 同源）；`discovery_failed` / `registration_failed` 文案不再含「高级：OAuth 设置」。
 - **异步失败推送**（真实回环 socket + 假令牌端点）：`?error=invalid_scope` 回跳 → 钩子收到 `authorization_cancelled`、`detail = 'invalid_scope'`；超时 → `authorization_timeout`；令牌端点返回 `invalid_client` → `token_exchange_failed` 且有 warn 日志；用户取消不触发钩子；手动粘贴路径失败不触发钩子（不重复推送）；第 2 级复用 + `error=invalid_client` → 旧行 `registered_redirect_uri` 为 NULL。
-- **renderer 异步失败**：`AuthorizeDialog` 收到 `failed` 多行渲染并调用 `onFailure`；`McpAuthSection` / `RegisterMcpDialog` 经 `onFailure` 把设置面板置为展开。
+- **renderer 异步失败**：`AuthorizeDialog` 收到 `failed` 多行渲染并调用 `onFailure`；`McpAuthSection` 经 `onFailure` 把「高级：OAuth 设置」置为展开；`RegisterMcpDialog` 经 `onFailure` 把错误留在表单、OAuth 组保持展开。
 - **错误路径与空输入专项**：每个新函数至少覆盖空输入与一种非法输入（`momo-test-rules` 第 3 条）。
 
 ## 13. 存量兼容
@@ -387,8 +403,8 @@ export interface McpOAuthClientConfigInput extends McpOAuthClientConfig {
 | # | 场景 | 通过标准 |
 |---|---|---|
 | A1 | 本地假服务器全套（自动化） | §12 各用例全绿；typecheck 两 workspace 0 错；lint 0 error |
-| A2 | 内网 DAP-E，方式一：管理员按界面展示的默认回调地址 `http://127.0.0.1:48484/callback` 重新登记 `momo-studio` | 只填 Client ID → 授权 → 浏览器登录 → 回跳 → 连接成功；`tools/list` 可用 |
-| A3 | 内网 DAP-E，方式二：不动服务端登记，用户在「回调地址覆盖」填 `http://localhost:8484/oauth/callback` | 同上 |
+| A2 | 内网 DAP-E，方式一：管理员按界面展示的默认回调地址 `http://127.0.0.1:48484/callback` 重新登记 `momo-studio` | 新建表单选「认证方式：OAuth」、只填 Client ID → 「注册并授权」→ 浏览器登录 → 回跳 → 连接成功；`tools/list` 可用 |
+| A3 | 内网 DAP-E，方式二：不动服务端登记，用户在「更多设置」的「回调地址覆盖」填 `http://localhost:8484/oauth/callback` | 同上 |
 | A4 | 内网 DAP-E，DAP-E 撤掉 nginx 根路径临时转发后重试 | 发现仍成功（经 401 头）；授权成功 |
 | A5 | 存量：升级前已连上的某个动态注册远程 MCP | 重启后照常工作；令牌刷新成功；触发重授权时不报错 |
 | A6 | 市场安装的远程 MCP（只读定义） | 配置弹窗里能填设置、保存、授权成功 |
@@ -404,7 +420,7 @@ A2–A4 需要内网环境；A4 需要 DAP-E 配合撤转发。验收前与验�
 |---|---|---|
 | P1 发现、诊断与异步失败推送 | §8.1、§8.5、§8.6、§8.7 的主进程部分（纯主进程，无界面） | 无 |
 | P2 注册策略与存储 | §7、§8.2–§8.4、§8.8、§8.9、§8.11 | P1 的产出形状 |
-| P3 界面 | §8.10 与 §8.7 的界面部分（三处多行渲染、等待框的 `onFailure`），**先过静态预览门禁** | P2 的两个 IPC |
+| P3 界面 | §8.10 与 §8.7 的界面部分（新建表单选择器驱动 + 一次保存 + 自动授权、编辑面折叠与 `McpOAuthSettings`、三处 `OAuthErrorBlock`、等待框的 `onFailure`、新 IPC `oauth:getMcpOAuthDefaults`、文案去界面名），**先过静态预览门禁**（2026-12-02 已过） | P2 的两个 IPC |
 | P4 收尾 | 内网验收、`AGENTS.md` 要点与关键文档、`CHANGELOG.md`、11-10 设计就地加注、三处 `package.json` alpha 号 +1（alpha.79 → alpha.80） | P1–P3 |
 
 ## 16. 风险
@@ -416,7 +432,7 @@ A2–A4 需要内网环境；A4 需要 DAP-E 配合撤转发。验收前与验�
 | 3 | 48484 被占 | 预注册有明确报错与覆盖出口；动态注册不受影响 |
 | 4 | 主动探测对某些服务器是多余的未认证请求 | 10 秒超时、失败不阻断、不带令牌 |
 | 5 | 授权服务器只弹错误页不回跳，复用的失效客户端无法自动识别 | 带错误码回跳的情况已能自动识别（§8.7）；剩余情况的出口是「撤销授权」 |
-| 6 | 绑定两列在整行覆盖路径上会被清空（现状，未在本次范围内）。若插件同步每次启动都覆盖，插件 MCP 的绑定可能每次启动都丢——**实施 P2 时先核实这条路径，属实则单独上报** | 不在本次改；记录为已知问题 |
+| 6 | **已修（2026-12-01，`721e417a`）**：绑定两列在整行覆盖路径上会被清空的问题——`registerMcpDefinition` 现对**同一个插件**（本次与旧行 `source` 同为 plugin 且 `plugin_id` 相同）保留 `oauth_connection_id` / `oauth_env_var` / `enabled` 原值（`keepUserState` 三合取，见 §8.11），插件每次启动同步不再丢绑定与启停 | 已修；剩余面：非插件来源的覆盖安装仍清空绑定与启停（已知限制） |
 | 7 | DAP-E 报告提到服务端加过「Origin 豁免」，原因不明 | A2 验收时若授权页或令牌请求出现跨域类错误，记录并回报 |
 
 ## 17. 我替你定的（待你核对）
@@ -428,14 +444,17 @@ A2–A4 需要内网环境；A4 需要 DAP-E 配合撤转发。验收前与验�
 | 3 | 主动探测 401，而不是把连接时那次 401 的头跨层传过来 | 发现自包含于一处，三条入口同路 | 多一个请求 |
 | 4 | `registered_redirect_uri` 新列，不复用 `redirect_port` | 一列一义 | 复用会让 `redirect_port` 从「配置值」悄悄变成「实际值」 |
 | 5 | 诊断放进 `message`，不改 invoke 的返回契约；推送事件的形状也不变 | renderer 零契约变化就能显示 | 文案偏长；界面用多行小字承接 |
-| 6 | 复用只排除 `revoked`；失效客户端按回跳的 `error` 码识别 | `revoked` 时 secret 已被清掉 | 只弹错误页的服务器识别不了 |
-| 7 | 整行覆盖只保留新列，不动绑定两列 | 只对本设计引入的列负责 | 绑定被冲的现状问题继续存在（§16 风险 6） |
+| 6 | 复用排除 `revoked` 与预注册来源（`client_origin`，[修订 2026-12-01]）；失效客户端按回跳的 `error` 码识别 | `revoked` 时 secret 已被清掉；排除预注册来源后「清空 Client ID」能真正回到自动注册（迁移 093） | 只弹错误页的服务器识别不了 |
+| 7 | **已落地（2026-12-01，`721e417a`）**：原取舍「整行覆盖只保留新列、不动绑定两列」就此作废——覆盖现在保留 `oauth_client_json`，并对同一个插件（`plugin_id` 相同）追加保留绑定两列与启停（`keepUserState`，见 §8.11） | 插件启动同步冲掉用户级状态的问题已随 §16 风险 6 一并修复 | 非插件来源的覆盖安装仍清空绑定与启停（已知限制） |
 | 8 | 面板独立保存，不随宿主表单的「保存」 | 注册弹窗 401 路径上宿主没有保存动作可搭 | 认证区块里绑定是即时生效、设置是按钮保存，两种节奏并存 |
 | 9 | 删掉「若刚出现网络波动，请重试」 | 把静态注册场景的用户引向了错误方向 | 瞬断场景少一句提示；瞬断已有自动重试一次的机制 |
 | 10 | 失败后等待框保持打开 | 与现有绑定失败的做法一致，有测试锁 | 自动关会让错误一闪而过 |
 | 11 | 回跳错误码放进 `detail` 供主进程识别 | `detail` 字段现成，语义就是「排障细节」 | 只嵌在 message 里就得解析中文文案 |
 | 12 | 给四类常见回跳错误配中文提示 | 这四类正好对应四个可填字段 | 其余错误码原样显示 |
 | 13 | 非 `OAuthFailure` 的异步异常归一为 `token_exchange_failed` | 推送载荷的 `code` 是必填字符串 | — |
+| 14 | **（用户裁定 2026-12-02）** 新建表单选择器驱动：认证方式「无 / OAuth」，选 OAuth 时设置随表单一次保存，401 后自动打开浏览器授权；「无」+ 401 只自动切换、不自动授权 | 用户不想「先注册失败再回头补设置」；自动授权只在用户明确选了 OAuth 时发生，避免意外弹浏览器 | 认证方式 = 无 的远程 MCP 多看到一行选择器（取代 R12 的「零痕迹」） |
+| 15 | **（用户裁定 2026-12-02）** 多行错误取候选 B（首行强调 + 轨迹小字块，默认露 4 行）；注册弹窗的非 OAuth 错误维持单行 | 用户选定；轨迹动辄十几行，全展开会把认证区块撑长 | 多一个组件与一个展开态 |
+| 16 | 默认回调地址经新 IPC `oauth:getMcpOAuthDefaults` 下发，不复用 `getMcpClientConfig`（对未注册名抛错是刻意的保护） | 新建表单注册前就要显示默认地址；渲染端不复制主进程常量 | 多一个只读通道（十四个 invoke） |
 
 ## 18. 未来工作
 

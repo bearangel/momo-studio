@@ -13,6 +13,8 @@
 // forward-only：只加 nullable 列，存量行 NULL、零行为变化，无数据迁移；
 // ALTER 由 schema_migrations 版本记账保证每个库只跑一次（SQLite ADD COLUMN
 // 无 IF NOT EXISTS）。
+// 值域由 `OAuthClientOrigin` + 单一写入点约束，不设 DB 闸门；写入面扩大
+// （加入 PATCHABLE 或新增写入者）时照 092 触发器模式补。
 import type { Migration } from './index';
 
 export const migration093: Migration = {

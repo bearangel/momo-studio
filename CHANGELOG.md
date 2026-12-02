@@ -6,6 +6,43 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — MCP OAuth 预注册客户端与发现修正（主进程）
+
+依据 spec `docs/specs/2026-11-30-mcp-oauth-static-client-discovery-design.md`（取舍一句话：**「预注册 → 复用 → 动态，发现以 401 头为准」**——对齐 opencode 的注册策略，让不做动态注册的内网授权服务器〔如 DAP-E，带 context 路径 + 元数据位置非标准〕只填一个管理员给的 Client ID 就能走完授权码 + PKCE；发现优先读 401 `WWW-Authenticate` 的 `resource_metadata`，不再按完整端点地址瞎猜）与 `docs/specs/2026-11-10-oauth-module-design.md`（公共 OAuth 模块设计——本批落实其 §7.2 规定但实现漏接的「401 头优先」，并把其 §18 风险表「手工 client_id 一等路径」接到 MCP 主流程）。主进程能力已合入 main（实现提交 `785064b0` … `5fb18586`，计划回写 `16eb7b51`）；插件重同步首修 `fdc6706e` / `f7ae2b49` 一并记账；后续小修复批次分支 `fix/oauth-followups-batch`（实现提交 `89c4d6ca` … `abc3446d`）的账也记在本条目。
+
+### 能力
+- **每个 MCP 一块 OAuth 设置**：`mcp_definitions.oauth_client_json`（迁移 091；Client ID / Scope / 回调地址覆盖 / 授权服务器元数据地址，非密四项整体替换、NULL 按全空处理）+ Client Secret 只进密钥环（`oauth.mcp.<mcpName>.client_secret`）；两个 IPC 通道 `oauth:getMcpClientConfig` / `oauth:setMcpClientConfig`（secret 三态：缺省保留 / null 清除 / 字符串写入，读通道只给 `hasClientSecret`、secret 永不出主进程）。
+- **注册策略三级**：填了 Client ID → 预注册（有 Secret 走 `client_secret_post`）；否则复用同 issuer + resource、服务端已登记回调地址的历史客户端；都没有才 RFC 7591 动态注册。默认回调地址 `http://127.0.0.1:48484/callback`（`DEFAULT_MCP_CALLBACK_PORT`，避开 opencode 的 19876）；预注册端口被占不换端口、报可执行指引（区分「本应用另一个授权正在进行」与「被其他程序占用」），复用端口被占静默落动态注册。另一条指引——元数据无注册端点且未填 Client ID 的「不支持自动注册」文案——经 `effectiveCallbackUri` 给出授权将真正使用的回调地址（覆盖可解析用归一覆盖值，否则默认地址）。
+- **失败推送与提示表**：浏览器回调链失败（带 `error=` 回跳 / 等待超时 / 换令牌被拒）经 `setAuthorizationFailureListener` 推送等待框（`oauth:authorizationChanged { status: 'failed' }`，事件形状不变、多带 `detail`），不再静默「等待授权」；回跳错误码按表给可执行提示（`access_denied` / `invalid_client` / `unauthorized_client` / `invalid_scope` / `invalid_request` 五码全表）；复用的客户端失效（回跳 `invalid_client` / `unauthorized_client`）自动作废旧连接的已登记地址、提示再点一次授权，作废写入失败不阻断文案与推送。
+- **删除 MCP 清 Secret**：删 `mcp_definitions` 行统一走 `deleteMcpDefinitionRow`，行删除后经删除钩子（`setMcpDefinitionDeleteHook`，oauth 侧注入避免反向依赖）清理密钥环里的 `client_secret`，不留孤儿密文。
+
+### 修正
+- **401 头优先与基路径候选**：`resolveMcpAuthorization`（`oauth/mcp-discovery.ts`）先向 MCP 端点发一次不带令牌的 `initialize` 探测读 401 头；候选顺序 = 401 头给的地址 → 完整路径插入式 → 根 → 基路径插入式 → 基路径追加式 → 完整路径追加式（基路径两种形态为 DAP-E 形态新增；完整路径追加式为既有候选保留）；用户填了授权服务器元数据地址则直连跳过探测。`720de5ac` 等。
+- **scope 四级**：设置 → 401 头 `scope` → 资源元数据 `scopes_supported` → 授权服务器元数据 `scopes_supported`，四级都取不到才省略 `scope` 参数（第四级是相对规范「省略」的刻意保留——维持今天能连上的服务器的行为）。
+- **`resource` 进令牌请求**：授权码交换与刷新请求带 `resource`（取资源元数据声明，否则规范化端点地址）；存量手工连接的刷新从此也带上——对手工分支的唯一行为变化（`0ecba36d`）。
+- **`discoverForResource` 等价重构后删除**：发现层候选循环先抽成 `fetchResourceMetadata`（`c5e5e386`），MCP 分支改走 `resolveMcpAuthorization` 后 `discoverForResource` 生产零调用方，连同 `fetchResourceMetadata` 的 `accept` 参数一并删除（`4adcda45`）。
+- **密钥环失败回滚**：保存设置先写库后写密钥环，写 / 删密钥环失败把库值回滚到保存前并如实报错（`keychain_unavailable`）；保留现值场景的密钥环预读失败发生在写库之前，库未动直接拒绝（`2e5a2dbe` / `6a968333`）。
+- **换令牌阶段的提示**：`token_exchange_failed` 也前置可执行提示，但只认 `tokenStageHint` 的客户端（`invalid_client` / `unauthorized_client`）与范围（`invalid_scope`）三类码——换令牌阶段的 `access_denied` / `invalid_request` 与授权页无关，不套回跳阶段的五码全表，保留服务端原文（`5fb18586`，收窄 `69a2b02b`）。
+- **资源地址去查询串**：发现轨迹里的资源地址、直连模式元数据地址在轨迹与失败标题里剥掉查询串——用户地址可能带 `?token=…`，令牌不进失败消息与 `main.log`；实际请求仍用原地址，DAP-E 两种部署形态各有回归锁（`e5c9793f` / `eb1587f4`）。
+- **插件重同步保留用户状态〔同一个插件〕**：`registerMcpDefinition` 的 `INSERT OR REPLACE` 整行覆盖对 `oauth_client_json` 恒写回原值；绑定两列（`oauth_connection_id` / `oauth_env_var`）与启停（`enabled`）仅在「同一个插件」（本次与旧行 `source` 同为 plugin 且 `plugin_id` 相同，`keepUserState` 三合取）时写回原值——保存插件配置 / 重载 / 更新插件后的重新同步不再冲掉（`fdc6706e` 首修，`721e417a` 收窄为同一个插件）。
+- **清空 Client ID 不复用预注册客户端**：`oauth_connections.client_origin`（迁移 093）记录客户端来源——`'preregistered'` / `'dynamic'` / `NULL`（manual/preset 来源与升级前存量行，均视为自动获得）；复用级排除 `'preregistered'`，清空 Client ID = 回到动态注册，不再被之前预注册得到的客户端捞回（`5eff6648`）。
+- **事件缓冲区不向外抛**：`MessageEventBuffer.flush()` 的两处外部边界（算 seq 的 DB 读取、落盘后的 `onFlush` 回调）各自兜底留痕——`flush()` 跑在 setTimeout 计时器回调里，此前任何抛出都是主进程未捕获异常；落库失败保留 pending 待重试；同步调用方按 `flush()` 返回值判定是否落盘，失败时消息留在 streaming 由 sweep 收口（终审修订）；测试关库前先 `destroy()` 缓冲区（`89c4d6ca`）。
+- **工程清理（零行为变化）**：renderer 9 个既有 `react-hooks` lint warning 清零（依赖数组与 memo 输入修正，`af6df09b`——上一条目记录的 9 warning 由此归零）；renderer 测试桩 `window.api` 的命名空间成员改为不可写、11 处经 `globalThis.window` 整体替换的安装方式迁到 `window.api = …`（`8e8bbd4d` / `abc3446d`，ResumeNotice 空转教训的堵漏）。
+
+### 界面（P3，2026-12-02）
+
+依据 `docs/plans/2026-12-02-mcp-oauth-ui.md`（设计 §8.10；2026-12-02 用户在静态预览后裁定「选择器驱动」，取代初稿的「401 主路径」）；实现提交 `3875f545`（设计稿修订）… `4153c42a`（P2 修复）。
+
+- **新建 / 编辑远程 MCP 表单的「认证方式：无 / OAuth」选择器**（`RegisterMcpDialog`）：选 OAuth 时预注册设置作为表单草稿随表单**一次保存**，注册 → 启动 → 遇 401 **自动打开浏览器授权**；没选（无）时 401 只自动把认证方式切到 OAuth，**不自动授权**，由用户补设置后手动发起。
+- **编辑面认证区块的「高级：OAuth 设置」折叠**（`McpOAuthSettings`，默认收起、独立「保存设置」）：`Client Secret` 三态——已设置·输入以更换 / 「清除」 / 「撤销清除」。
+- **错误呈现收敛**：三处错误区统一 `OAuthErrorBlock`（首行强调 + 轨迹小字块，默认露 4 行，超出「展开全部（N 步）」）；等待框新增 `onFailure` 把失败回送宿主；新增只读 IPC `oauth:getMcpOAuthDefaults`（默认回调地址，主进程单一来源）；两条错误文案去掉「高级：OAuth 设置」界面名（新建面没有这个名字）；`OAuthFailure: ` 类名前缀在渲染端剥除；401 横幅按钮不再折行。
+
+### 已知限制
+- **CIMD（Client ID Metadata Documents）不做**：需要在公网托管元数据文档，内网授权服务器取不到；注册链留了插入位（预注册与动态注册之间）。
+- **授权服务器发现遇 issuer 不一致直接抛** `discovery_failed`（RFC 8414 §3.3 一致性校验，fail-closed 不降级；仅尾斜杠容差）。
+- **非插件来源的覆盖安装仍清空 OAuth 绑定**：只有「同一个插件」的覆盖保留绑定两列与启停；不同插件同名覆盖不继承前任状态，市场更新 / agent 创建等非插件覆盖安装维持现状（绑定回 NULL、启停回默认）。
+- **界面已落地（2026-12-02，P3）**：新建表单选择器 + 编辑面折叠 + 三处 `OAuthErrorBlock` 已随本批交付（见上方「界面（P3，2026-12-02）」），仅剩内网 DAP-E 验收（§14 A2–A4）。
+
 ## [未发布] — 模型用途类别（kind）能力位与远端拉取自动标注
 
 依据 spec `docs/specs/2026-12-01-model-kind-capability-design.md`（取舍一句话：**「远端标注尽力而为，静态目录兜底，用户覆盖终审」**——三层来源拼出模型用途真值，消费面按用途过滤，杜绝把 chat 模型挂上向量/重排位），实施计划 `docs/plans/2026-12-01-model-kind.md`（12 任务全部实施；实现提交 `ed97ea6f` … `9a6d8d94`，本条目随后补终审 fix 波与研发账本）。**问题起点**（2026-12-01）：设置 → 默认模型的向量 / 重排卡默认挂着 glm5.3-flash（一个 chat 模型），因客户端默认填充只取「首供应商首启用模型」、完全不看能力；系统此前也没有「用途类别」概念（只有 vision / reasoning 两个能力位）。

@@ -20,7 +20,7 @@ const mockApi = {
 };
 
 beforeEach(() => {
-  Object.assign(globalThis, { window: { api: mockApi } });
+  (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
   localStorage.clear();
   // 重置 store 状态：空缓存 + 仅根展开 + 未激活 workspace + 根目录为选中目录
   useFileStore.setState({

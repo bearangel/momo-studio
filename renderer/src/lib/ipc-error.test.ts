@@ -38,6 +38,50 @@ describe('ipcErrorMessage', () => {
   });
 });
 
+describe('类名前缀归一（2026-12-02 验收 D1：OAuthFailure）', () => {
+  it('IPC 包装内的自定义错误类前缀也剥净（OAuthFailure）', () => {
+    const e = new Error(
+      "Error invoking remote method 'mcp:authorize': OAuthFailure: 授权服务器不认可这个客户端，请检查 Client ID 与回调地址",
+    );
+    expect(ipcErrorMessage(e)).toBe('授权服务器不认可这个客户端，请检查 Client ID 与回调地址');
+  });
+
+  it('裸 Error: 前缀剥掉，正文原样保留', () => {
+    expect(ipcErrorMessage(new Error('Error: x'))).toBe('x');
+    expect(ipcErrorMessage(new Error('Error: 外部应用打开失败: Failed to open path'))).toBe(
+      '外部应用打开失败: Failed to open path',
+    );
+  });
+
+  it('非 Error / Failure 结尾的前缀不剥（冒号不是类名分隔符）', () => {
+    expect(ipcErrorMessage(new Error('Timeout: 5000ms'))).toBe('Timeout: 5000ms');
+    expect(ipcErrorMessage(new Error('OAuth: 需要授权'))).toBe('OAuth: 需要授权');
+  });
+
+  it('正文里含 : 不被改坏（无前缀时原样）', () => {
+    expect(ipcErrorMessage(new Error('回调失败：timeout'))).toBe('回调失败：timeout');
+    expect(ipcErrorMessage(new Error('回调失败: timeout'))).toBe('回调失败: timeout');
+  });
+
+  it('剥完为空时回退原文（只由前缀组成的消息不被显示成空白）', () => {
+    // 理论窗口：消息就是前缀本身，剥净后成空串——显示成空白比留前缀更糟
+    expect(ipcErrorMessage(new Error('Error: '))).toBe('Error: ');
+    expect(ipcErrorMessage(new Error("Error invoking remote method 'mcp:start': Error: "))).toBe(
+      "Error invoking remote method 'mcp:start': Error: ",
+    );
+    // normalizeIpcError 同口径：剥空不改 message（保留原样）
+    const e = new Error('Error: ');
+    expect(normalizeIpcError(e)).toBe(e);
+    expect(e.message).toBe('Error: ');
+  });
+
+  it('normalizeIpcError 同样剥自定义错误类前缀，且返回同一实例', () => {
+    const e = new Error("Error invoking remote method 'mcp:authorize': OAuthFailure: 元数据发现失败");
+    expect(normalizeIpcError(e)).toBe(e);
+    expect(e.message).toBe('元数据发现失败');
+  });
+});
+
 describe('normalizeIpcError（D11：client 代理层归一）', () => {
   it('命中包装前缀 → 原地剥净 message，且返回同一 Error 实例（身份与栈保留）', () => {
     const e = new Error(

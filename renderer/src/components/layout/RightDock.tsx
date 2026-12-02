@@ -86,8 +86,9 @@ export function RightDock({ workspaceId }: { workspaceId: string }) {
   };
 
   /** agent 导航 expandHint 联动入口（BrowserSidebar 订阅到信号时回调 → 切浏览器
-   *  tab）。经 getState 取活跃会话——BrowserSidebar 订阅 effect 依赖 [workspaceId]，
-   *  prop 闭包是首渲染快照（P0-7 同构陷阱），不得读渲染期 state。 */
+   *  tab）。回调随父组件重渲染而变化（BrowserSidebar 侧已改 latest-ref 持有），
+   *  仍一律经 getState 读 store 取活跃会话，不得读渲染期 state——纪律与本函数
+   *  内多处 getState 一致（P0-7 同构陷阱的防线上移到「读 store 现值」本身）。 */
   const handleBrowserReveal = (): void => {
     const sid = useSessionStore.getState().activeSessionId;
     if (sid !== null) {

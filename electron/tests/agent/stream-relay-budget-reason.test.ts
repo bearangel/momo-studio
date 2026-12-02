@@ -8,7 +8,10 @@
 //
 // mock 边界（momo-test-rules：只 mock DB / 日志边界，被测单元真实运行）：
 //   - messages/repo + events-repo：返回可控的最小行
-//   - event-buffer：捕获 append 入参（断言 payload 形状）
+//   - event-buffer：捕获 append 入参（断言 payload 形状）；flush 返回 true
+//     = 视为已落盘——对齐真实 flush() 的 boolean 契约（false = 有 pending
+//     保留待重试），返回 undefined 会被「flush 之后标终态」的调用方当失败
+//     提前返回（2026-12-02 修复）
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
 const captured: Array<{ messageId: string; eventType: string; payload: Record<string, unknown> }> =
@@ -31,7 +34,7 @@ vi.mock('../../src/main/storage/messages/event-buffer', () => ({
     append(entry: { messageId: string; eventType: string; payload: Record<string, unknown> }): void {
       captured.push(entry);
     }
-    flush(): void {}
+    flush(): boolean { return true; }
     destroy(): void {}
   },
 }));

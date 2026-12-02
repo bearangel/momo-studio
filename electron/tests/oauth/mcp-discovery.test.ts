@@ -187,6 +187,23 @@ describe('resolveMcpAuthorization / resourceMetadataCandidates / probeMcpChallen
     expect(hits).toEqual([]); // 准入在发请求之前拦截，零请求
   });
 
+  it('直连地址带查询串令牌：insecure_endpoint 的 message / detail 不泄露令牌（标题剥查询串，终审 I-3）', async () => {
+    // 轨迹与失败标题会进失败消息与 main.log：用户填写的地址可能带查询串令牌（?token=…），
+    // 进标题前必须剥掉——否则令牌经诊断文案落进日志（eb1587f4 的回归锁）
+    const err = await resolveMcpAuthorization(
+      { url: `${base}/dape/mcp/mcp` },
+      { scope: '', authServerMetadataUrl: 'http://example.com/meta?token=xyz' },
+    ).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(OAuthFailure);
+    const failure = err as OAuthFailure;
+    expect(failure.code).toBe('insecure_endpoint'); // 准入零请求即拒，保留原码
+    expect(hits).toEqual([]);
+    expect(failure.message).not.toContain('xyz');
+    expect(failure.detail ?? '').not.toContain('xyz');
+    // 标题里仍要有去查询串的地址本体（用户能对上自己填的是什么）
+    expect(failure.message).toContain('http://example.com/meta');
+  });
+
   it('全部候选失败 → discovery_failed，message 逐条列出试过的地址与结果', async () => {
     const err = await resolveMcpAuthorization({ url: `${base}/nothing/here` }, { scope: '', authServerMetadataUrl: '' }).catch((e: unknown) => e);
     expect(err).toBeInstanceOf(OAuthFailure);
@@ -195,7 +212,7 @@ describe('resolveMcpAuthorization / resourceMetadataCandidates / probeMcpChallen
     // 首行是给用户的指引文案
     const lines = failure.message.split('\n');
     expect(lines[0]).toContain('无法找到这个服务器的 OAuth 配置信息');
-    expect(lines[0]).toContain('高级：OAuth 设置');
+    expect(lines[0]).toContain('OAuth 设置的「授权服务器元数据地址」');
     // 三条候选逐条在列，且各自带结果（HTTP 404）
     expect(lines.filter((line) => line.includes('资源元数据候选')).map((line) => line.replace(base, ''))).toEqual([
       '「资源元数据候选：/.well-known/oauth-protected-resource/nothing/here → HTTP 404」',

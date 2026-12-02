@@ -107,17 +107,21 @@ export function sweepStaleStreaming(): number {
     }
   }
 
-  // boot 时序：立即落盘——不等下一 append/50ms 窗口（其后可能长期无写入）
-  getEventBuffer().flush();
-  // 终态快照（C 方案）：final 落盘后补压缩快照；失败只 warn（读路径惰性回填自愈）
-  for (const id of sweptIds) {
-    try {
-      writeCompactSnapshot(id);
-    } catch (err) {
-      logger.warn('陈旧消息压缩快照写入失败（读路径将惰性回填）', {
-        messageId: id,
-        error: err instanceof Error ? err.message : String(err),
-      });
+  // boot 时序：立即落盘——不等下一 append/50ms 窗口（其后可能长期无写入）。
+  // flush 返回 false（落库失败，final 事件仍在 pending 待重试）时跳过快照：
+  // 快照语义是「final 落盘后」的终态补档，缺行时落快照会把不完整内容定格并
+  // 堵住读路径的惰性回填（终审 I-1）；行状态已在上面置 failed，不依赖快照。
+  if (getEventBuffer().flush()) {
+    // 终态快照（C 方案）：final 落盘后补压缩快照；失败只 warn（读路径惰性回填自愈）
+    for (const id of sweptIds) {
+      try {
+        writeCompactSnapshot(id);
+      } catch (err) {
+        logger.warn('陈旧消息压缩快照写入失败（读路径将惰性回填）', {
+          messageId: id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     }
   }
   return swept;

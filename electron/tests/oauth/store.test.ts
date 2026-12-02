@@ -295,6 +295,8 @@ describe('oauth store', () => {
     expect(findRegisteredClient('https://as', 'https://rs/mcp')).toBeNull();
     const legacy = insertConnection({ ...base, providerKey: 'legacy', clientId: 'leg-1' });
     expect(findRegisteredClient('https://as', 'https://rs/mcp')?.id).toBe(legacy.id);
+    // 终审 I-2：未传 clientOrigin 的存量行落 NULL（迁移不回填，视为自动获得）
+    expect(getConnection(legacy.id)?.clientOrigin).toBeNull();
     const dyn = insertConnection({ ...base, providerKey: 'dyn', clientId: 'dyn-1', clientOrigin: 'dynamic' });
     expect(findRegisteredClient('https://as', 'https://rs/mcp')?.id).toBe(dyn.id);
   });

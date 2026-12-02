@@ -13,11 +13,19 @@
 // 非缺省版本必须原值回传（防 electron 全字段 UPDATE 静默降级回归锁）。
 // Mock：window.api 桩（resource.registerMcp / resource.list /
 // resource.getMcpEditView / resource.updateMcpEntry / mcp.start）+ workspace store 注入。
+// Task 9：401 自动授权与兜底——oauth.beginAuthorizationForMcp（发起授权）、
+// misc.openExternal（等待框挂载即开浏览器）。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { RegisterMcpDialog } from './RegisterMcpDialog';
 import { useWorkspaceStore } from '../../stores/workspace.store';
-import type { McpEditView, ResourceItem, Workspace } from '../../ipc/types';
+import type {
+  AuthorizationChangedPayload,
+  McpEditView,
+  McpOAuthClientConfigView,
+  ResourceItem,
+  Workspace,
+} from '../../ipc/types';
 
 const resourceRegisterMcp = vi.fn();
 const resourceList = vi.fn();
@@ -28,7 +36,27 @@ const mcpStart = vi.fn();
 // 订阅桩 impl 常驻——mockReset 会清掉返回退订函数的实现）
 const oauthListConnections = vi.fn();
 const oauthListBoundMcps = vi.fn();
-const oauthOnAuthorizationChanged = vi.fn(() => () => undefined);
+// 撤销授权（McpAuthSection 两步确认的确认步）：disconnect 吊销令牌 + unbindMcp 清绑定
+const oauthDisconnect = vi.fn();
+const oauthUnbindMcp = vi.fn();
+// 参数显式标注（Task 9）：测试要从 mock.calls 里取回订阅 handler，向等待框推 failed 载荷
+const oauthOnAuthorizationChanged = vi.fn((_cb: (payload: AuthorizationChangedPayload) => void) => () => undefined);
+// Task 8：OAuth 预注册设置读写与界面默认值（安装前进字面量——命名空间冻结后只能 mock*）
+const oauthGetMcpClientConfig = vi.fn();
+const oauthGetMcpOAuthDefaults = vi.fn();
+const oauthSetMcpClientConfig = vi.fn();
+// Task 9：授权发起（自动授权与横幅「去授权」共用）+ 等待框挂载开浏览器
+const oauthBeginAuthorizationForMcp = vi.fn();
+const miscOpenExternal = vi.fn();
+
+/** oauth:getMcpClientConfig 的「全空」视图（未设置 = 四项空串 + 无 secret） */
+const EMPTY_OAUTH_CONFIG_VIEW = {
+  clientId: '',
+  scope: '',
+  redirectUri: '',
+  authServerMetadataUrl: '',
+  hasClientSecret: false,
+};
 
 const mockApi = {
   resource: {
@@ -38,10 +66,17 @@ const mockApi = {
     updateMcpEntry: resourceUpdateMcpEntry,
   },
   mcp: { start: mcpStart },
+  misc: { openExternal: miscOpenExternal },
   oauth: {
     listConnections: oauthListConnections,
     listBoundMcps: oauthListBoundMcps,
+    disconnect: oauthDisconnect,
+    unbindMcp: oauthUnbindMcp,
     onAuthorizationChanged: oauthOnAuthorizationChanged,
+    getMcpClientConfig: oauthGetMcpClientConfig,
+    getMcpOAuthDefaults: oauthGetMcpOAuthDefaults,
+    setMcpClientConfig: oauthSetMcpClientConfig,
+    beginAuthorizationForMcp: oauthBeginAuthorizationForMcp,
   },
 };
 
@@ -83,6 +118,26 @@ beforeEach(() => {
   oauthListConnections.mockResolvedValue([]);
   oauthListBoundMcps.mockReset();
   oauthListBoundMcps.mockResolvedValue([]);
+  oauthDisconnect.mockReset();
+  oauthDisconnect.mockResolvedValue({ affectedMcpNames: [] });
+  oauthUnbindMcp.mockReset();
+  oauthUnbindMcp.mockResolvedValue(undefined);
+  oauthGetMcpClientConfig.mockReset();
+  oauthGetMcpClientConfig.mockResolvedValue({ ...EMPTY_OAUTH_CONFIG_VIEW });
+  oauthGetMcpOAuthDefaults.mockReset();
+  oauthGetMcpOAuthDefaults.mockResolvedValue({ defaultCallbackUri: 'http://127.0.0.1:48484/callback' });
+  oauthSetMcpClientConfig.mockReset();
+  oauthSetMcpClientConfig.mockResolvedValue({ ...EMPTY_OAUTH_CONFIG_VIEW });
+  oauthBeginAuthorizationForMcp.mockReset();
+  // 默认走动态注册形态：pendingId + URL 齐全（复用连接形态在各用例内覆盖）
+  oauthBeginAuthorizationForMcp.mockResolvedValue({
+    pendingId: 'pending-1',
+    authorizationUrl: 'https://auth.example.com/authorize?x=1',
+    redirectUri: 'http://127.0.0.1:48484/callback',
+    existingConnectionId: null,
+  });
+  miscOpenExternal.mockReset();
+  miscOpenExternal.mockResolvedValue(undefined);
   (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
   useWorkspaceStore.setState({ workspaces: [WS], activeWorkspaceId: 'ws-active', loading: false, error: null });
 });
@@ -291,6 +346,8 @@ describe('RegisterMcpDialog — 新建态不渲染认证区块（R8）', () => {
     render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
     fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
     expect(screen.queryByText('认证')).toBeNull();
+    // Task 8：认证方式默认「无」——字段组不出现
+    expect(screen.queryByLabelText('Client ID')).toBeNull();
   });
 
   it('编辑态（http）：已绑定 OAuth → 直接渲染「认证」区块', async () => {
@@ -312,7 +369,7 @@ describe('RegisterMcpDialog — 新建态不渲染认证区块（R8）', () => {
     expect(screen.queryByText('高级：OAuth 授权')).toBeNull();
   });
 
-  it('编辑态（http）未绑定：无任何 OAuth UI 痕迹（R12：binding 即标记）', async () => {
+  it('编辑态（http）未绑定：无 OAuth 字段组，只有「认证方式」选择器（R12：binding 即标记）', async () => {
     resourceGetMcpEditView.mockResolvedValue({
       name: 'context7',
       transport: 'streamable_http',
@@ -328,6 +385,9 @@ describe('RegisterMcpDialog — 新建态不渲染认证区块（R8）', () => {
     await screen.findByLabelText('URL');
     expect(screen.queryByText('认证')).toBeNull();
     expect(screen.queryByText('高级：OAuth 授权')).toBeNull();
+    // Task 8：未绑定 + 预注册设置为空 → 认证方式保持「无」，字段组不出现
+    expect(screen.getByRole('radio', { name: '无' })).toBeChecked();
+    expect(screen.queryByLabelText('Client ID')).toBeNull();
   });
 
   it('编辑态不渲染传输类型切换器，改只读说明（R12）', async () => {
@@ -430,6 +490,8 @@ describe('RegisterMcpDialog — 编辑模式（P2.5 Task 3）', () => {
     render(<RegisterMcpDialog edit={{ name: 'my-mcp' }} onClose={() => {}} onSuccess={() => {}} />);
     expect(await screen.findByLabelText('命令')).toBeInTheDocument();
     expect(resourceGetMcpEditView).toHaveBeenCalledWith('my-mcp');
+    // stdio 编辑不发起 OAuth 预注册设置读取（认证方式选择器只在远程态渲染，多等一次 IPC 纯浪费）
+    expect(oauthGetMcpClientConfig).not.toHaveBeenCalled();
     expect((screen.getByLabelText('命令') as HTMLInputElement).value).toBe('npx');
     expect((screen.getByLabelText('参数') as HTMLTextAreaElement).value).toBe(
       '-y\n@modelcontextprotocol/server-github',
@@ -517,5 +579,742 @@ describe('RegisterMcpDialog — 编辑模式（P2.5 Task 3）', () => {
     fireEvent.click(screen.getByRole('button', { name: '保存' }));
     await waitFor(() => expect(resourceUpdateMcpEntry).toHaveBeenCalledTimes(1));
     expect(resourceUpdateMcpEntry.mock.calls[0]![1].version).toBe('2.1.0');
+  });
+});
+
+// ── Task 8：认证方式选择器 + OAuth 预注册设置随表单一次保存（预览 v2 §1）──
+// 远程态：URL 下方「认证方式」（无/OAuth，Segmented 同款）；选 OAuth 出字段组、
+// 按钮变「注册并授权」。提交顺序：镜像校验（有错不发任何请求）→ 注册/覆盖更新 →
+// setMcpClientConfig（新建态草稿全空不保存；编辑未绑定态一律保存、清空即清空；
+// 已绑定态跳过；被拒 → OAuthErrorBlock、不启动）→ mcp.start。
+describe('RegisterMcpDialog — 认证方式与 OAuth 设置（Task 8）', () => {
+  it('远程新建：认证方式默认「无」，无 Client ID 字段，按钮「注册并启动」；切到 OAuth 出现字段组，按钮变「注册并授权」', async () => {
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    expect(screen.getByRole('radio', { name: '无' })).toBeChecked();
+    expect(screen.queryByLabelText('Client ID')).toBeNull();
+    expect(screen.getByRole('button', { name: '注册并启动' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('radio', { name: 'OAuth' }));
+    expect(await screen.findByLabelText('Client ID')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '注册并授权' })).toBeInTheDocument();
+    // 默认回调地址来自 oauth:getMcpOAuthDefaults（锁成功路径——defaults effect 被删则此断言红）
+    expect(await screen.findByText('http://127.0.0.1:48484/callback', { selector: 'code' })).toBeInTheDocument();
+  });
+
+  it('镜像校验不过：不再发请求，字段红字 role=alert 在回调地址覆盖下方、旧 general 红字被清', async () => {
+    // 先制造一条 general 错误（启动失败、非 401）——校验不过时它必须被清掉：
+    // 字段级红字才是可操作的，两路错误不同现
+    mcpStart.mockRejectedValueOnce(new Error('MCP m 连接超时'));
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'OAuth' }));
+    fireEvent.change(await screen.findByLabelText('名称'), { target: { value: 'm' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.example.com/mcp' } });
+    fireEvent.change(screen.getByLabelText('Client ID'), { target: { value: 'client-1' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并授权' }));
+    expect(await screen.findByText('MCP m 连接超时')).toBeInTheDocument();
+    // 再展开「更多设置」，把回调地址覆盖填成非回环地址（镜像校验必拒）→ 再提交
+    fireEvent.click(screen.getByText('更多设置（Scope / 回调地址覆盖 / 授权服务器元数据地址）'));
+    fireEvent.change(screen.getByLabelText('回调地址覆盖'), { target: { value: 'https://example.com/cb' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并授权' }));
+    const alerts = await screen.findAllByRole('alert');
+    expect(alerts.map((el) => el.textContent).join('\n')).toContain('回调地址覆盖必须是');
+    expect(screen.queryByText('MCP m 连接超时')).toBeNull();
+    // 校验失败提前返回：第二次提交不发任何请求（两调各停在第一次的次数）
+    expect(resourceRegisterMcp).toHaveBeenCalledTimes(1);
+    expect(mcpStart).toHaveBeenCalledTimes(1);
+  });
+
+  it('远程切 OAuth 后切回本地：OAuth 态复位——按钮回「注册并启动」，提交不调 setMcpClientConfig', async () => {
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'OAuth' }));
+    // 草稿填成非空——复位必须连草稿一起清，否则提交仍带保存副作用
+    fireEvent.change(await screen.findByLabelText('Client ID'), { target: { value: 'client-1' } });
+    fireEvent.click(screen.getByRole('radio', { name: '本地（stdio）' }));
+    expect(screen.getByRole('button', { name: '注册并启动' })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('名称'), { target: { value: 'm' } });
+    fireEvent.change(screen.getByLabelText('命令'), { target: { value: 'cmd' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并启动' }));
+    await waitFor(() => expect(mcpStart).toHaveBeenCalledTimes(1));
+    expect(oauthSetMcpClientConfig).not.toHaveBeenCalled();
+    // 切回远程：从「无」重新开始（与 URL 等字段被清空一致），字段组不出现
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    expect(screen.getByRole('radio', { name: '无' })).toBeChecked();
+    expect(screen.queryByLabelText('Client ID')).toBeNull();
+  });
+
+  it('提交顺序：registerMcp → setMcpClientConfig(名, 草稿) → mcp.start（按 invocationCallOrder）', async () => {
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'OAuth' }));
+    fireEvent.change(await screen.findByLabelText('名称'), { target: { value: 'gh' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.example.com/mcp' } });
+    fireEvent.change(screen.getByLabelText('Client ID'), { target: { value: 'client-1' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并授权' }));
+    await waitFor(() => expect(mcpStart).toHaveBeenCalledTimes(1));
+    expect(resourceRegisterMcp).toHaveBeenCalledTimes(1);
+    expect(oauthSetMcpClientConfig).toHaveBeenCalledTimes(1);
+    const registerOrder = resourceRegisterMcp.mock.invocationCallOrder[0]!;
+    const saveOrder = oauthSetMcpClientConfig.mock.invocationCallOrder[0]!;
+    const startOrder = mcpStart.mock.invocationCallOrder[0]!;
+    expect(registerOrder).toBeLessThan(saveOrder);
+    expect(saveOrder).toBeLessThan(startOrder);
+    // 名与注册用名一致（targetName）；草稿经 draftToInput（本次 Secret 输入为空 → 保留现值 undefined）
+    expect(oauthSetMcpClientConfig).toHaveBeenCalledWith('gh', {
+      clientId: 'client-1',
+      scope: '',
+      redirectUri: '',
+      authServerMetadataUrl: '',
+      clientSecret: undefined,
+    });
+  });
+
+  it('草稿为空：不调 setMcpClientConfig；setMcpClientConfig 拒绝：OAuthErrorBlock 显示文案、不调 mcp.start', async () => {
+    // 前半：选了 OAuth 但草稿全空 → 不保存设置（注册与启动照常走）
+    const { unmount } = render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'OAuth' }));
+    fireEvent.change(await screen.findByLabelText('名称'), { target: { value: 'bare' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.example.com/mcp' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并授权' }));
+    await waitFor(() => expect(mcpStart).toHaveBeenCalledTimes(1));
+    expect(oauthSetMcpClientConfig).not.toHaveBeenCalled();
+    unmount();
+
+    // 后半：填了设置但保存被拒 → OAuth 错误块显示首行文案、不再启动
+    oauthSetMcpClientConfig.mockRejectedValueOnce(new Error('OAuth 设置保存失败\n• Client ID 超长'));
+    mcpStart.mockClear();
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'OAuth' }));
+    fireEvent.change(await screen.findByLabelText('名称'), { target: { value: 'refused' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.example.com/mcp' } });
+    fireEvent.change(screen.getByLabelText('Client ID'), { target: { value: 'client-1' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并授权' }));
+    expect(await screen.findByTestId('oauth-error-headline')).toHaveTextContent('OAuth 设置保存失败');
+    expect(mcpStart).not.toHaveBeenCalled();
+  });
+
+  it('getMcpOAuthDefaults 失败：字段组仍渲染、回调地址行显示「读取中…」，注册与启动照常', async () => {
+    oauthGetMcpOAuthDefaults.mockRejectedValue(new Error('defaults down'));
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'OAuth' }));
+    expect(await screen.findByLabelText('Client ID')).toBeInTheDocument();
+    expect(screen.getByText('读取中…')).toBeInTheDocument();
+    // Review Focus ③：defaults 拉取失败不阻塞注册（草稿为空不保存设置，直接注册启动）
+    fireEvent.change(screen.getByLabelText('名称'), { target: { value: 'm' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.example.com/mcp' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并授权' }));
+    await waitFor(() => expect(mcpStart).toHaveBeenCalledTimes(1));
+    expect(resourceRegisterMcp).toHaveBeenCalledTimes(1);
+    expect(oauthSetMcpClientConfig).not.toHaveBeenCalled();
+  });
+
+  it('编辑态已绑定：只读行「认证方式：OAuth」，页面只有折叠里的那一个 Client ID 字段', async () => {
+    resourceGetMcpEditView.mockResolvedValue({
+      name: 'notion',
+      transport: 'streamable_http',
+      version: '1.0.0',
+      command: '',
+      args: [],
+      env: {},
+      url: 'https://mcp.notion.com/mcp',
+      headers: {},
+      enabled: true,
+      oauthConnectionId: 'conn-1',
+    });
+    render(<RegisterMcpDialog edit={{ name: 'notion' }} onClose={() => {}} onSuccess={() => {}} />);
+    // 文本跨 span 拆分，用函数匹配器断言整行（写法同「传输类型」只读行用例）
+    expect(
+      await screen.findByText((_, el) => el?.tagName === 'DIV' && el.textContent === '认证方式：OAuth'),
+    ).toBeInTheDocument();
+    // 绑定即只读：不渲染认证方式选择器
+    expect(screen.queryByRole('radio', { name: '无' })).toBeNull();
+    // 新表单不渲染 OAuth 字段组——展开认证区块的「高级：OAuth 设置」后，
+    // 页面上的 Client ID 只有折叠区里那一个
+    fireEvent.click(screen.getByText('高级：OAuth 设置'));
+    expect((await screen.findAllByLabelText('Client ID')).length).toBe(1);
+  });
+
+  it('编辑态未绑定但设置非空：认证方式为 OAuth、字段预填', async () => {
+    resourceGetMcpEditView.mockResolvedValue({
+      name: 'context7',
+      transport: 'streamable_http',
+      version: '1.0.0',
+      command: '',
+      args: [],
+      env: {},
+      url: 'https://mcp.context7.com/mcp',
+      headers: {},
+      enabled: true,
+    });
+    oauthGetMcpClientConfig.mockResolvedValue({
+      clientId: 'momo-studio',
+      scope: 'read',
+      redirectUri: '',
+      authServerMetadataUrl: '',
+      hasClientSecret: true,
+    });
+    render(<RegisterMcpDialog edit={{ name: 'context7' }} onClose={() => {}} onSuccess={() => {}} />);
+    expect(await screen.findByLabelText('Client ID')).toHaveValue('momo-studio');
+    expect(screen.getByRole('radio', { name: 'OAuth' })).toBeChecked();
+    // 只清除 Secret 再保存：编辑未绑定态一律保存（不受草稿全空门限制），落 clientSecret: null
+    fireEvent.click(screen.getByRole('button', { name: '清除' }));
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(oauthSetMcpClientConfig).toHaveBeenCalledTimes(1));
+    expect(oauthSetMcpClientConfig).toHaveBeenCalledWith('context7', expect.objectContaining({ clientSecret: null }));
+  });
+
+  it('编辑态未绑定但设置非空：表单等 OAuth 初值落定才渲染——首帧即 OAuth 选中，无「先画无后翻」覆盖窗口', async () => {
+    resourceGetMcpEditView.mockResolvedValue({
+      name: 'context7',
+      transport: 'streamable_http',
+      version: '1.0.0',
+      command: '',
+      args: [],
+      env: {},
+      url: 'https://mcp.context7.com/mcp',
+      headers: {},
+      enabled: true,
+    });
+    // 手动 deferred 卡住 getMcpClientConfig，观察「视图就位、初值未落定」的窗口
+    let resolveConfig!: (value: McpOAuthClientConfigView) => void;
+    oauthGetMcpClientConfig.mockImplementation(
+      () => new Promise<McpOAuthClientConfigView>((resolve) => {
+        resolveConfig = resolve;
+      }),
+    );
+    render(<RegisterMcpDialog edit={{ name: 'context7' }} onClose={() => {}} onSuccess={() => {}} />);
+    // 视图 promise 已落定（配置读取已在 .then 里发起）但初值未落定：表单仍是加载占位
+    await waitFor(() => expect(oauthGetMcpClientConfig).toHaveBeenCalledWith('context7'));
+    expect(screen.getByText('加载中…')).toBeInTheDocument();
+    expect(screen.queryByLabelText('名称')).toBeNull();
+    expect(screen.queryByRole('radio', { name: 'OAuth' })).toBeNull();
+    // 初值落定：首帧即 OAuth 选中、草稿预填——不存在先画「无」再翻 OAuth 的覆盖窗口
+    resolveConfig({ clientId: 'momo-studio', scope: '', redirectUri: '', authServerMetadataUrl: '', hasClientSecret: true });
+    expect(await screen.findByRole('radio', { name: 'OAuth' })).toBeChecked();
+    expect(screen.getByLabelText('Client ID')).toHaveValue('momo-studio');
+  });
+
+  it('编辑态未绑定的读取被拒（未注册过 OAuth 的最常见远程编辑路径）：认证方式保持「无」、无读取失败红字', async () => {
+    resourceGetMcpEditView.mockResolvedValue({
+      name: 'fresh',
+      transport: 'streamable_http',
+      version: '1.0.0',
+      command: '',
+      args: [],
+      env: {},
+      url: 'https://mcp.example.com/mcp',
+      headers: {},
+      enabled: true,
+    });
+    // 内层 .catch 是承重件：reject =「未注册」裁定为认证方式「无」。若删掉它，
+    // reject 直达外层 .catch——每一条从未配过 OAuth 的远程条目打开编辑弹窗都显示红字
+    oauthGetMcpClientConfig.mockRejectedValueOnce(new Error('MCP fresh 未注册'));
+    render(<RegisterMcpDialog edit={{ name: 'fresh' }} onClose={() => {}} onSuccess={() => {}} />);
+    await screen.findByLabelText('URL');
+    expect(screen.getByRole('radio', { name: '无' })).toBeChecked();
+    expect(screen.queryByText(/读取 MCP 配置失败/)).toBeNull();
+    expect(screen.queryByLabelText('Client ID')).toBeNull();
+  });
+
+  it('仅存 Secret 的条目：只清除再保存仍落 clientSecret: null（编辑未绑定态一律保存）', async () => {
+    resourceGetMcpEditView.mockResolvedValue({
+      name: 'secretly',
+      transport: 'streamable_http',
+      version: '1.0.0',
+      command: '',
+      args: [],
+      env: {},
+      url: 'https://mcp.example.com/mcp',
+      headers: {},
+      enabled: true,
+    });
+    // 四项全空 + 已存 Secret：hasClientSecret 是认证方式判定与 draftIsBlank 的唯一信号
+    oauthGetMcpClientConfig.mockResolvedValue({
+      clientId: '',
+      scope: '',
+      redirectUri: '',
+      authServerMetadataUrl: '',
+      hasClientSecret: true,
+    });
+    render(<RegisterMcpDialog edit={{ name: 'secretly' }} onClose={() => {}} onSuccess={() => {}} />);
+    expect(await screen.findByLabelText('Client ID')).toHaveValue('');
+    expect(screen.getByRole('radio', { name: 'OAuth' })).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: '清除' }));
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(oauthSetMcpClientConfig).toHaveBeenCalledTimes(1));
+    expect(oauthSetMcpClientConfig).toHaveBeenCalledWith('secretly', {
+      clientId: '',
+      scope: '',
+      redirectUri: '',
+      authServerMetadataUrl: '',
+      clientSecret: null,
+    });
+  });
+
+  it('编辑态未绑定：四项全清后保存仍调 setMcpClientConfig（撤销预注册、回到动态注册的入口）', async () => {
+    resourceGetMcpEditView.mockResolvedValue({
+      name: 'context7',
+      transport: 'streamable_http',
+      version: '1.0.0',
+      command: '',
+      args: [],
+      env: {},
+      url: 'https://mcp.context7.com/mcp',
+      headers: {},
+      enabled: true,
+    });
+    oauthGetMcpClientConfig.mockResolvedValue({
+      clientId: 'momo-studio',
+      scope: '',
+      redirectUri: '',
+      authServerMetadataUrl: '',
+      hasClientSecret: false,
+    });
+    render(<RegisterMcpDialog edit={{ name: 'context7' }} onClose={() => {}} onSuccess={() => {}} />);
+    const clientId = await screen.findByLabelText('Client ID');
+    expect(screen.getByRole('radio', { name: 'OAuth' })).toBeChecked();
+    // 用户清空唯一填过的 Client ID：草稿全空，但编辑态必须落库（否则库里旧值仍在、无入口撤销）
+    fireEvent.change(clientId, { target: { value: '' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(oauthSetMcpClientConfig).toHaveBeenCalledTimes(1));
+    expect(oauthSetMcpClientConfig).toHaveBeenCalledWith('context7', {
+      clientId: '',
+      scope: '',
+      redirectUri: '',
+      authServerMetadataUrl: '',
+      clientSecret: undefined,
+    });
+  });
+
+  it('编辑态已绑定：提交不调 setMcpClientConfig（空草稿不得覆盖库里已存设置）', async () => {
+    const onClose = vi.fn();
+    resourceGetMcpEditView.mockResolvedValue({
+      name: 'notion',
+      transport: 'streamable_http',
+      version: '1.0.0',
+      command: '',
+      args: [],
+      env: {},
+      url: 'https://mcp.notion.com/mcp',
+      headers: {},
+      enabled: true,
+      oauthConnectionId: 'conn-1',
+    });
+    render(<RegisterMcpDialog edit={{ name: 'notion' }} onClose={onClose} onSuccess={() => {}} />);
+    await screen.findByLabelText('URL');
+    // 已绑定 = 认证方式只读、字段组由认证区块接管；弹窗表单里的空草稿不是用户清空
+    expect(screen.queryByRole('radio', { name: 'OAuth' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(oauthSetMcpClientConfig).not.toHaveBeenCalled();
+  });
+
+  // ── 终审修复 2026-12-02：撤销授权不得连带抹掉预注册设置 ──────────────
+  // 撤销只清绑定列（主进程 unbindConnectionFromMcp），不动 oauth_client_json；
+  // 但绑定期草稿从未预填（预填链对已绑定条目早退）——旧实现里撤销后提交会用
+  // 四项空串整体覆盖设置（数据丢失）。现在撤销后先锁就绪位、重读设置再放行。
+  const BOUND_HTTP_VIEW: McpEditView = {
+    name: 'notion',
+    transport: 'streamable_http',
+    version: '1.0.0',
+    command: '',
+    args: [],
+    env: {},
+    url: 'https://mcp.notion.com/mcp',
+    headers: {},
+    enabled: true,
+    oauthConnectionId: 'conn-1',
+  };
+  const CONNECTION_VIEW = {
+    id: 'conn-1',
+    displayName: 'Notion',
+    accountLabel: '',
+    status: 'connected' as const,
+    scopes: '',
+    expiresAt: null,
+    source: 'mcp' as const,
+  };
+
+  /** 渲染已绑定编辑态并走完「撤销授权…」两步确认 */
+  const renderAndRevoke = async (onClose: () => void): Promise<void> => {
+    resourceGetMcpEditView.mockResolvedValue(BOUND_HTTP_VIEW);
+    oauthListConnections.mockResolvedValue([CONNECTION_VIEW]);
+    oauthListBoundMcps.mockResolvedValue(['notion']);
+    oauthDisconnect.mockResolvedValue({ affectedMcpNames: ['notion'] });
+    oauthUnbindMcp.mockResolvedValue(undefined);
+    render(<RegisterMcpDialog edit={{ name: 'notion' }} onClose={onClose} onSuccess={() => {}} />);
+    await screen.findByLabelText('URL');
+    fireEvent.click(await screen.findByText('撤销授权…'));
+    fireEvent.click(await screen.findByRole('button', { name: '确认撤销' }));
+    // 撤销落定：只读行消失、绑定态认证区块卸载（认证方式选择器出现）
+    expect(await screen.findByRole('radio', { name: '无' })).toBeInTheDocument();
+  };
+
+  it('已绑定 → 撤销授权 → 重读在途时保存：setMcpClientConfig 未被调用（空草稿不得抹掉库里设置）', async () => {
+    // 重读设置卡住：停在「绑定已清、草稿尚未回填」的窗口
+    let resolveConfig!: (value: McpOAuthClientConfigView) => void;
+    oauthGetMcpClientConfig.mockImplementation(
+      () => new Promise<McpOAuthClientConfigView>((resolve) => { resolveConfig = resolve; }),
+    );
+    const onClose = vi.fn();
+    await renderAndRevoke(onClose);
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(oauthSetMcpClientConfig).not.toHaveBeenCalled();
+    // 释放在途重读（避免卸载后悬着的 promise；就绪位此后才置真）
+    await act(async () => {
+      resolveConfig({ clientId: 'library-client', scope: '', redirectUri: '', authServerMetadataUrl: '', hasClientSecret: false });
+    });
+  });
+
+  it('已绑定 → 撤销授权 → 重读回填库里的设置；此后再保存把该值写回（撤销不丢设置）', async () => {
+    oauthGetMcpClientConfig.mockResolvedValue({
+      clientId: 'library-client',
+      scope: 'read',
+      redirectUri: '',
+      authServerMetadataUrl: '',
+      hasClientSecret: false,
+    });
+    await renderAndRevoke(() => {});
+    // 重读落定：认证方式回到 OAuth、Client ID 显示库里的真值
+    await waitFor(() => expect(screen.getByLabelText('Client ID')).toHaveValue('library-client'));
+    expect(screen.getByRole('radio', { name: 'OAuth' })).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(oauthSetMcpClientConfig).toHaveBeenCalledTimes(1));
+    expect(oauthSetMcpClientConfig).toHaveBeenCalledWith('notion', {
+      clientId: 'library-client',
+      scope: 'read',
+      redirectUri: '',
+      authServerMetadataUrl: '',
+      clientSecret: undefined,
+    });
+  });
+
+  it('已绑定 → 撤销授权 → 点保存后在途重读才落定：仍不调 setMcpClientConfig（判定读入口快照，不读实时就绪位）', async () => {
+    // 重读设置卡住；提交里的 updateMcpEntry 也卡住——制造「提交已发出、重读在往返中落定」的窗口
+    let resolveConfig!: (value: McpOAuthClientConfigView) => void;
+    oauthGetMcpClientConfig.mockImplementation(
+      () => new Promise<McpOAuthClientConfigView>((resolve) => { resolveConfig = resolve; }),
+    );
+    let resolveUpdate!: () => void;
+    resourceUpdateMcpEntry.mockImplementationOnce(
+      () => new Promise<void>((resolve) => { resolveUpdate = resolve; }),
+    );
+    const onClose = vi.fn();
+    await renderAndRevoke(onClose);
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(resourceUpdateMcpEntry).toHaveBeenCalledTimes(1));
+    // 提交已在 IPC 往返中：此刻重读落定（就绪位移到真、草稿回填库里的真值）
+    await act(async () => {
+      resolveConfig({ clientId: 'library-client', scope: 'read', redirectUri: '', authServerMetadataUrl: '', hasClientSecret: false });
+    });
+    expect(screen.getByLabelText('Client ID')).toHaveValue('library-client');
+    await act(async () => { resolveUpdate(); });
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    // 这次提交在点击那一刻拿到的是撤销后的空草稿 / 未就绪位——不落库（落库即四项空串整体覆盖）
+    expect(oauthSetMcpClientConfig).not.toHaveBeenCalled();
+  });
+
+  it('已绑定 → 撤销授权 → 重读落定前：OAuth 字段组禁用（手输必被重读结果覆写或清掉）', async () => {
+    let resolveConfig!: (value: McpOAuthClientConfigView) => void;
+    oauthGetMcpClientConfig.mockImplementation(
+      () => new Promise<McpOAuthClientConfigView>((resolve) => { resolveConfig = resolve; }),
+    );
+    await renderAndRevoke(() => {});
+    // 重读在途：草稿不可信——字段组已渲染但禁用
+    expect(screen.getByLabelText('Client ID')).toBeDisabled();
+    await act(async () => {
+      resolveConfig({ clientId: 'library-client', scope: '', redirectUri: '', authServerMetadataUrl: '', hasClientSecret: false });
+    });
+    // 落定：回填库里的真值并恢复可编辑
+    await waitFor(() => expect(screen.getByLabelText('Client ID')).toHaveValue('library-client'));
+    expect(screen.getByLabelText('Client ID')).toBeEnabled();
+  });
+
+  it('编辑态未绑定：getMcpClientConfig 因「密钥环不可用」被拒 → 认证方式「无」+ 可关闭的黄字提示', async () => {
+    resourceGetMcpEditView.mockResolvedValue({
+      name: 'keyless',
+      transport: 'streamable_http',
+      version: '1.0.0',
+      command: '',
+      args: [],
+      env: {},
+      url: 'https://mcp.example.com/mcp',
+      headers: {},
+      enabled: true,
+    });
+    oauthGetMcpClientConfig.mockRejectedValueOnce(new Error('密钥环不可用'));
+    render(<RegisterMcpDialog edit={{ name: 'keyless' }} onClose={() => {}} onSuccess={() => {}} />);
+    await screen.findByLabelText('URL');
+    // 非「未注册」原因不再静默：认证方式仍按「无」，但把原因留成黄字（不是 general 红字）
+    expect(screen.getByRole('radio', { name: '无' })).toBeChecked();
+    const warning = screen.getByText(/密钥环不可用/);
+    expect(warning).toBeInTheDocument();
+    expect(screen.queryByText(/读取 MCP 配置失败/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '关闭提示' }));
+    expect(screen.queryByText(/密钥环不可用/)).toBeNull();
+  });
+
+  it('父层重渲染（内联 edit 对象换新身份）不重跑预填：用户刚填的 OAuth 草稿不被冲掉', async () => {
+    resourceGetMcpEditView.mockResolvedValue({
+      name: 'context7',
+      transport: 'streamable_http',
+      version: '1.0.0',
+      command: '',
+      args: [],
+      env: {},
+      url: 'https://mcp.context7.com/mcp',
+      headers: {},
+      enabled: true,
+    });
+    oauthGetMcpClientConfig.mockResolvedValue({
+      clientId: 'momo-studio',
+      scope: '',
+      redirectUri: '',
+      authServerMetadataUrl: '',
+      hasClientSecret: false,
+    });
+    const { rerender } = render(
+      <RegisterMcpDialog edit={{ name: 'context7' }} onClose={() => {}} onSuccess={() => {}} />,
+    );
+    const clientId = await screen.findByLabelText('Client ID');
+    expect(clientId).toHaveValue('momo-studio');
+    fireEvent.change(clientId, { target: { value: 'typed-by-user' } });
+    // 父层每次渲染都传内联字面量：依赖整个 edit 会让 effect 重跑、重读视图把草稿冲回去
+    rerender(<RegisterMcpDialog edit={{ name: 'context7' }} onClose={() => {}} onSuccess={() => {}} />);
+    // 收紧微任务队列（若 effect 重跑，其读取链会在此期间落定并覆写）
+    await act(async () => {
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    });
+    expect(screen.getByLabelText('Client ID')).toHaveValue('typed-by-user');
+  });
+});
+
+// ── Task 9：401 自动授权与兜底（预览 v2 §2「点『注册并授权』之后」/「401 兜底」）──
+// 选了 OAuth 的远程注册：启动报「需要授权」后自动 beginAuthorizationForMcp（弹等待框；
+// 发起失败 → 不留横幅，错误留在表单 OAuth 组）。「无」兜底：自动切到 OAuth + 横幅带
+// 提示，不自动授权。横幅「去授权」在 OAuth 态走底部按钮同一条提交路径（先存设置再授权）。
+describe('RegisterMcpDialog — 401 自动授权与兜底（Task 9）', () => {
+  it('OAuth + 401：自动调 beginAuthorizationForMcp，等待框出现', async () => {
+    mcpStart.mockRejectedValueOnce(new Error('MCP gh 需要授权（HTTP 401）'));
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'OAuth' }));
+    fireEvent.change(await screen.findByLabelText('名称'), { target: { value: 'gh' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.example.com/mcp' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并授权' }));
+    await waitFor(() => expect(oauthBeginAuthorizationForMcp).toHaveBeenCalledWith('gh', null));
+    expect(await screen.findByText('等待授权')).toBeInTheDocument();
+  });
+
+  it('OAuth + 401 + 自动授权发起失败：不显示横幅，OAuthErrorBlock 显示首行', async () => {
+    mcpStart.mockRejectedValueOnce(new Error('MCP gh 需要授权（HTTP 401）'));
+    oauthBeginAuthorizationForMcp.mockRejectedValue(
+      new Error('该授权服务器不支持自动注册，请手填预注册的 Client ID\n注册策略：动态注册 → 失败（元数据无 registration_endpoint）'),
+    );
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'OAuth' }));
+    fireEvent.change(await screen.findByLabelText('名称'), { target: { value: 'gh' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.example.com/mcp' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并授权' }));
+    expect(await screen.findByTestId('oauth-error-headline')).toHaveTextContent(
+      '该授权服务器不支持自动注册，请手填预注册的 Client ID',
+    );
+    // 预览定值：自动授权发起失败那一格没有黄色横幅——错误块 + 展开的 OAuth 组即全部
+    expect(screen.queryByText(/该服务器需要 OAuth 授权/)).not.toBeInTheDocument();
+    // OAuth 组保持展开（发起失败 → 引导手填预注册设置）
+    expect(screen.getByLabelText('Client ID')).toBeInTheDocument();
+    // 预览 v2 §2 顺序：URL → 认证方式 → 错误块 → OAuth 组——错误块须在 Client ID 之前
+    const errorBlock = screen.getByTestId('oauth-error-headline').closest('[role="alert"]');
+    expect(errorBlock).not.toBeNull();
+    expect(
+      errorBlock!.compareDocumentPosition(screen.getByLabelText('Client ID')) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it('OAuth + 401 复用既有连接：重试启动失败落 general 红字，不冒充 OAuth 设置错误', async () => {
+    // 主进程已回写绑定后直接重试启动；启动失败与「发起授权失败」不同类——
+    // 与 authorizeAndRetry / 等待框 onSuccess 同口径落 general 红字，
+    // 否则会冒出一块引导用户手填预注册设置的 OAuthErrorBlock（评审轮 1 Minor 3）
+    mcpStart
+      .mockRejectedValueOnce(new Error('MCP gh 需要授权（HTTP 401）'))
+      .mockRejectedValueOnce(new Error('MCP gh 连接超时'));
+    oauthBeginAuthorizationForMcp.mockResolvedValue({
+      pendingId: null,
+      authorizationUrl: null,
+      redirectUri: null,
+      existingConnectionId: 'conn-1',
+    });
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'OAuth' }));
+    fireEvent.change(await screen.findByLabelText('名称'), { target: { value: 'gh' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.example.com/mcp' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并授权' }));
+    await waitFor(() => expect(mcpStart).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('MCP gh 连接超时')).toBeInTheDocument();
+    // general 单行红字，不是多行 OAuth 错误块；也没有授权等待框
+    expect(screen.queryByTestId('oauth-error-headline')).toBeNull();
+    expect(screen.queryByText('等待授权')).toBeNull();
+  });
+
+  it('空草稿 + OAuth + 401：仍自动授权（走动态注册）', async () => {
+    mcpStart.mockRejectedValueOnce(new Error('MCP bare 需要授权（HTTP 401）'));
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'OAuth' }));
+    fireEvent.change(await screen.findByLabelText('名称'), { target: { value: 'bare' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.example.com/mcp' } });
+    // Client ID 留空——草稿全空不保存设置，但 401 后仍自动发起（服务器支持自动注册）
+    fireEvent.click(screen.getByRole('button', { name: '注册并授权' }));
+    await waitFor(() => expect(oauthBeginAuthorizationForMcp).toHaveBeenCalledWith('bare', null));
+    expect(oauthSetMcpClientConfig).not.toHaveBeenCalled();
+  });
+
+  it('「无」+ 401：认证方式切到 OAuth、横幅文案含「已为你切到 OAuth」、beginAuthorizationForMcp 未被调用', async () => {
+    mcpStart.mockRejectedValueOnce(new Error('MCP note 需要授权（HTTP 401）'));
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.change(await screen.findByLabelText('名称'), { target: { value: 'note' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.notion.com/mcp' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并启动' }));
+    // 横幅带兜底提示；认证方式已自动切到 OAuth 且字段组出现（草稿保持为空）
+    expect(await screen.findByText(/已为你切到 OAuth/)).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: 'OAuth' })).toBeChecked();
+    expect((screen.getByLabelText('Client ID') as HTMLInputElement).value).toBe('');
+    // 兜底不自动授权——「去授权」留给用户（可能想先填预注册设置）
+    expect(oauthBeginAuthorizationForMcp).not.toHaveBeenCalled();
+  });
+
+  it('兜底态填了 Client ID 后点「去授权」：先 setMcpClientConfig 再 beginAuthorizationForMcp', async () => {
+    // 常驻 401：兜底后的再提交启动仍报需要授权 → 走到自动授权
+    mcpStart.mockRejectedValue(new Error('MCP note 需要授权（HTTP 401）'));
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.change(await screen.findByLabelText('名称'), { target: { value: 'note' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.notion.com/mcp' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并启动' }));
+    await screen.findByText(/已为你切到 OAuth/);
+    fireEvent.change(screen.getByLabelText('Client ID'), { target: { value: 'client-9' } });
+    fireEvent.click(screen.getByRole('button', { name: '去授权' }));
+    await waitFor(() => expect(oauthBeginAuthorizationForMcp).toHaveBeenCalledWith('note', null));
+    expect(oauthSetMcpClientConfig).toHaveBeenCalledTimes(1);
+    // 提交路径：先存预注册设置再发起授权
+    expect(oauthSetMcpClientConfig.mock.invocationCallOrder[0]!).toBeLessThan(
+      oauthBeginAuthorizationForMcp.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it('本弹窗会话刚注册过的名字免同名预检：兜底改完再点一次即可（不弹确认覆盖）', async () => {
+    // 主进程语义：首次预检 list 还没有它（未注册）→ 注册成功；再点时 list 已含它。
+    // Once 优先——第一次预检返回空、第二次起返回已注册
+    resourceList.mockResolvedValue([{ slug: 'note' }]);
+    resourceList.mockResolvedValueOnce([]);
+    // 常驻 401：再提交启动仍报需要授权 → 走到自动授权
+    mcpStart.mockRejectedValue(new Error('MCP note 需要授权（HTTP 401）'));
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.change(await screen.findByLabelText('名称'), { target: { value: 'note' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.notion.com/mcp' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并启动' }));
+    await screen.findByText(/已为你切到 OAuth/);
+    fireEvent.change(screen.getByLabelText('Client ID'), { target: { value: 'client-9' } });
+    fireEvent.click(screen.getByRole('button', { name: '去授权' }));
+    // 免预检：直接走完整提交，不弹「将覆盖同名服务器」/按钮不变「确认覆盖」
+    expect(await screen.findByText('等待授权')).toBeInTheDocument();
+    expect(screen.queryByText(/将覆盖同名服务器/)).toBeNull();
+    expect(screen.queryByRole('button', { name: '确认覆盖' })).toBeNull();
+    // 对自己刚建的条目做覆盖更新（既有覆盖更新路径 = registerMcp 覆盖语义）→ 存设置 → 发起授权
+    expect(resourceRegisterMcp).toHaveBeenCalledTimes(2);
+    expect(oauthSetMcpClientConfig).toHaveBeenCalledTimes(1);
+    expect(oauthBeginAuthorizationForMcp).toHaveBeenCalledWith('note', null);
+  });
+
+  it('等待框 onFailure：错误留在表单的 OAuthErrorBlock', async () => {
+    mcpStart.mockRejectedValueOnce(new Error('MCP gh 需要授权（HTTP 401）'));
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'OAuth' }));
+    fireEvent.change(await screen.findByLabelText('名称'), { target: { value: 'gh' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.example.com/mcp' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并授权' }));
+    await waitFor(() => expect(oauthBeginAuthorizationForMcp).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText('等待授权')).toBeInTheDocument();
+    // 主进程推送 failed（写法同 McpAuthSection：取回订阅 handler 直调）
+    await act(async () => {
+      for (const cb of oauthOnAuthorizationChanged.mock.calls.map((c) => c[0])) {
+        cb({
+          pendingId: 'pending-1',
+          status: 'failed',
+          error: { code: 'token_exchange_failed', message: '交换令牌被拒绝\nPOST /token → HTTP 400 invalid_grant' },
+        });
+      }
+    });
+    // 等待框内一份 + 表单一份（onFailure 上抛 → 错误留在表单 OAuth 组）
+    const headlines = screen.getAllByTestId('oauth-error-headline');
+    expect(headlines).toHaveLength(2);
+    for (const el of headlines) expect(el).toHaveTextContent('交换令牌被拒绝');
+  });
+
+  it('兜底横幅后用户手动切认证方式：提示复位、横幅回基础文案', async () => {
+    mcpStart.mockRejectedValueOnce(new Error('MCP note 需要授权（HTTP 401）'));
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.change(await screen.findByLabelText('名称'), { target: { value: 'note' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.notion.com/mcp' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并启动' }));
+    await screen.findByText(/已为你切到 OAuth/);
+    // 用户手动切回「无」——兜底提示作废，横幅回基础文案
+    fireEvent.click(screen.getByRole('radio', { name: '无' }));
+    expect(screen.getByText('该服务器需要 OAuth 授权')).toBeInTheDocument();
+    expect(screen.queryByText(/已为你切到 OAuth/)).toBeNull();
+  });
+
+  it('兜底横幅后切换传输：兜底提示复位（横幅回基础文案）', async () => {
+    mcpStart.mockRejectedValueOnce(new Error('MCP note 需要授权（HTTP 401）'));
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.change(await screen.findByLabelText('名称'), { target: { value: 'note' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.notion.com/mcp' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并启动' }));
+    await screen.findByText(/已为你切到 OAuth/);
+    // 切回本地：选择器消失、authMode 复位——提示不能再声称「已切到 OAuth」
+    fireEvent.click(screen.getByRole('radio', { name: '本地（stdio）' }));
+    expect(screen.getByText('该服务器需要 OAuth 授权')).toBeInTheDocument();
+    expect(screen.queryByText(/已为你切到 OAuth/)).toBeNull();
+  });
+
+  it('提交防重入：第一击预检在途时第二击不再进入提交链（双击注册并启动）', async () => {
+    // 重入窗：非豁免链的同步前缀止于预检 await list——此时 submitting 仍 false、
+    // 底部按钮未禁用，双击的第二击会再走一轮 registerMcp → setMcpClientConfig → mcp.start。
+    // 守卫在 submitFlow 入口（底部按钮与横幅「去授权」共用一道）；横幅入口因 needsAuth
+    // 同步复位、重渲染即卸载，天然无第二击，故用例落在有真实窗口的底部按钮上
+    // 每次调 list 的 resolver 都收起来一起放行——只留一个的话第二击会覆盖第一击的
+    // resolver，第一击永远悬着、用例对重入失去辨别力（守卫删掉也照样绿）
+    const listResolvers: Array<(value: ResourceItem[]) => void> = [];
+    resourceList.mockImplementation(
+      () => new Promise<ResourceItem[]>((resolve) => { listResolvers.push(resolve); }),
+    );
+    mcpStart.mockRejectedValueOnce(new Error('MCP note 需要授权（HTTP 401）'));
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.change(await screen.findByLabelText('名称'), { target: { value: 'note' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.notion.com/mcp' } });
+    const submitButton = screen.getByRole('button', { name: '注册并启动' });
+    fireEvent.click(submitButton);
+    fireEvent.click(submitButton); // 第二击：第一击仍卡在预检（按钮未禁用）
+    // 守卫在场时只有一个在途预检；无守卫时两个都进链，一起放行即各自注册一轮
+    expect(listResolvers).toHaveLength(1);
+    listResolvers[0]!([]);
+    // 只有第一击走完整提交链：注册恰 1 次；401 → 兜底（不自动授权）
+    await waitFor(() => expect(resourceRegisterMcp).toHaveBeenCalledTimes(1));
+    await screen.findByText(/已为你切到 OAuth/);
+    expect(oauthBeginAuthorizationForMcp).not.toHaveBeenCalled();
   });
 });

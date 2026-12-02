@@ -37,7 +37,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   progressCb = undefined;
   disposeSubscription = vi.fn();
-  (globalThis as unknown as { window: { api: typeof api } }).window = { api };
+  (globalThis as unknown as { window: { api: typeof api } }).window.api = api;
   __resetHubInstallProgressForTest();
 });
 

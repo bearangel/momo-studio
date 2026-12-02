@@ -369,17 +369,24 @@ describe('缓冲区计时器不跨用例存活', () => {
     expect(getEventBuffer().pendingCount()).toBe(0); // 旧缓冲区已销毁；新缓冲区为空
   });
 
-  it('H. 复现原故障序列（不销毁就关库删目录）→ 计时器到点只记 error、不再向外抛', async () => {
+  it('H. 复现原故障序列（不销毁就关库删目录）→ flush 只记 error、不再向外抛、返回 false', async () => {
     const handler = await setupHandler((c: StreamChunk) => handleStreamChunk(c));
     await handler({ type: 'start', streamSessionId: 'ssi-db-outage-2', sessionId: '!sess-mcp', senderAgentId: '@bot:mcp' } as StreamChunk);
     const errorSpy = vi.spyOn(logger, 'error').mockImplementation(() => {});
-    // 故意复刻有缺陷的旧收尾顺序：不 __resetEventBufferForTest
-    closeDb();
-    fs.rmSync(tmpRoot, { recursive: true, force: true });
-    delete process.env.AP_USER_DATA_DIR;
-    // 计时器回调调用的就是 flush()——同步调用它，等价于「计时器在关库之后触发」，且不依赖真实时间
-    expect(() => getEventBuffer().flush()).not.toThrow();
-    expect(errorSpy).toHaveBeenCalledWith('MessageEventBuffer 计算 seq 失败（pending 保留待重试）', expect.objectContaining({ batchSize: 1 }));
-    errorSpy.mockRestore();
+    try {
+      // 故意复刻有缺陷的旧收尾顺序：不 __resetEventBufferForTest
+      closeDb();
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      delete process.env.AP_USER_DATA_DIR;
+      // 计时器回调调用的就是 flush()——同步调用它，等价于「计时器在关库之后触发」，且不依赖真实时间
+      let flushed: boolean | undefined;
+      expect(() => { flushed = getEventBuffer().flush(); }).not.toThrow();
+      expect(errorSpy).toHaveBeenCalledWith('MessageEventBuffer 计算 seq 失败（pending 保留待重试）', expect.objectContaining({ batchSize: 1 }));
+      // 终审 I-1 的返回值契约：有 pending 保留待重试 = false（同步调用方按它判定）
+      expect(flushed).toBe(false);
+    } finally {
+      // 断言失败也要还原 spy，避免泄漏到后续用例
+      errorSpy.mockRestore();
+    }
   });
 });

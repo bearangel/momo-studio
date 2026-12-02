@@ -51,7 +51,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   stateChangedCb = undefined;
   presenceCb = undefined;
-  (globalThis as unknown as { window: { api: typeof mockApi } }).window = { api: mockApi };
+  (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
   mockApi.hub.getStatus.mockResolvedValue(ONLINE);
   mockApi.hub.getNodes.mockResolvedValue([]);
   useHubStore.setState({ status: null, nodes: [], loadError: null });

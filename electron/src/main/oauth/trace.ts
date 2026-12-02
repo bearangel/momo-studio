@@ -40,7 +40,9 @@ export function failWithTrace(
 
 /**
  * 端点地址可能带查询串令牌（如 `?token=…`）：进轨迹前剥掉 `search` 与 `hash`，
- * 本仓约定日志不打带令牌的 url。解析失败原样返回（轨迹不因脱敏丢条目）。
+ * 本仓约定日志不打带令牌的 url。URL 构造器解析失败时退化成正则剥
+ * `url.replace(/[?#].*$/, '')`（纯加固，终审 M-5）：解析失败多半是极端畸形串，
+ * 正则兜底仍能把 `?token=…` 剥掉——脱敏优先于保形，轨迹条目不丢。
  */
 export function stripQuery(url: string): string {
   try {
@@ -49,6 +51,6 @@ export function stripQuery(url: string): string {
     parsed.hash = '';
     return parsed.toString();
   } catch {
-    return url;
+    return url.replace(/[?#].*$/, '');
   }
 }

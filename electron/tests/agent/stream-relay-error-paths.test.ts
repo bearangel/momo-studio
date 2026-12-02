@@ -9,7 +9,10 @@
 //   - messages/repo：可控抛错
 //   - messages/events-repo：aggregateTextDeltas 可控抛错（end 分支终态回写的
 //     第一跳 DB 读——locked 场景在此先行抛错，C5 契约不变）
-//   - event-buffer：空实现（本测试不触达批量落盘路径的 DB）
+//   - event-buffer：空实现（本测试不触达批量落盘路径的 DB）；flush 返回
+//     true = 视为已落盘——对齐真实 flush() 的 boolean 契约（false = 有
+//     pending 保留待重试），返回 undefined 会被「flush 之后标终态」的调用方
+//     当失败提前返回（2026-12-02 修复）
 //   - logger：spy 断言分级
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 
@@ -49,7 +52,7 @@ vi.mock('../../src/main/storage/messages/events-repo', () => ({
 vi.mock('../../src/main/storage/messages/event-buffer', () => ({
   MessageEventBuffer: class {
     append(): void {}
-    flush(): void {}
+    flush(): boolean { return true; }
     destroy(): void {}
   },
 }));

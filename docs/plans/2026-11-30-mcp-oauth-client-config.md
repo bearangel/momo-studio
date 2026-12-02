@@ -10,6 +10,8 @@
 
 **Spec:** `docs/specs/2026-11-30-mcp-oauth-static-client-discovery-design.md`（下文「设计稿」；本计划覆盖其 §15 的 P1 与 P2，P3 界面与 P4 收尾另出计划）
 
+> **[加注 2026-12-01]** `discoverForResource` 已删除（`4adcda45`——本计划实施后期其生产调用方归零；候选循环已抽成 `fetchResourceMetadata`，连其 `accept` 参数一并删除），下文涉及 `discoverForResource` 的段落仅作历史参考；现行发现主流程为 `resolveMcpAuthorization`。
+
 ## Global Constraints
 
 - 注释、提交说明用中文；标识符英文。TypeScript strict，禁 `any` / `@ts-ignore` / `as any`。Conventional Commits（`feat:` / `test:` / `refactor:`）。不动版本号。

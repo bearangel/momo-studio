@@ -489,7 +489,21 @@ describe('MCP 注册策略三级（预注册 / 复用 / 动态）', () => {
     await cancelAuthorization(again.pendingId!);
     expect(getConnection(old.id)?.registeredRedirectUri).toBe(`http://127.0.0.1:${p1}/callback`);   // 端口被占不作废旧行
   });
-  it('预注册授权完成后的连接带 client_origin=preregistered；清空 Client ID 再发起 → 走动态注册', async () => {
+  it('复用已注册客户端完成授权：新连接记 client_origin=dynamic（终审 I-2）', async () => {
+    // 复用级（clientMode='reused'）与动态注册同属「客户端是自动获得的」——落库
+    // 都必须记 'dynamic'；若映射把非预注册恒记 'preregistered'，复用级对所有
+    // 新连接静默失效（store 的排除条件 `client_origin <> 'preregistered'` 永不命中）。
+    const p1 = await freePort();
+    insertConnection({ providerKey: 'k-reuse-origin', displayName: 'dape', authorizationEndpoint: `${base}/authorize`, tokenEndpoint: `${base}/token`, issuer: base, resource: `${base}/mcp`, clientId: 'dcr-old', status: 'needs_reauth', source: 'mcp', registeredRedirectUri: `http://127.0.0.1:${p1}/callback` });
+    const begin = await beginAuthorization({ mcpName: 'mcp' });
+    expect(begin.redirectUri).toBe(`http://127.0.0.1:${p1}/callback`); // 确认走的复用级（不发注册请求）
+    const state = new URL(begin.authorizationUrl!).searchParams.get('state');
+    const view = await completeWithManualCallback({ pendingId: begin.pendingId!, input: `${begin.redirectUri}?code=a&state=${state}` });
+    const conn = getConnection(view.id)!;
+    expect(conn.clientId).toBe('dcr-old'); // 复用的客户端
+    expect(conn.clientOrigin).toBe('dynamic');
+  });
+  it('预注册授权完成后的连接带 client_origin=preregistered；清空 Client ID 再发起 → 走动态注册，新连接记 dynamic', async () => {
     // dape 的授权服务器无注册端点——换用带注册端点的 mcp，并在设置里填 clientId
     setMcpOAuthClientConfigJson('mcp', JSON.stringify({ clientId: 'pre-mcp', scope: '', redirectUri: `http://127.0.0.1:${await freePort()}/callback`, authServerMetadataUrl: '' }));
     const begin = await beginAuthorization({ mcpName: 'mcp' });
@@ -500,7 +514,11 @@ describe('MCP 注册策略三级（预注册 / 复用 / 动态）', () => {
     registerHits = 0;
     const again = await beginAuthorization({ mcpName: 'mcp' });
     expect(registerHits).toBe(1); // 没有复用 pre-mcp，重新动态注册
-    await cancelAuthorization(again.pendingId!);
+    // 终审 I-2：一条用例锁两支——动态注册完成的新连接必须记 'dynamic'
+    //（若落库映射把非预注册也恒记 'preregistered'，复用级对所有新连接静默失效）
+    const state2 = new URL(again.authorizationUrl!).searchParams.get('state');
+    const view2 = await completeWithManualCallback({ pendingId: again.pendingId!, input: `${again.redirectUri}?code=a&state=${state2}` });
+    expect(getConnection(view2.id)?.clientOrigin).toBe('dynamic');
   });
   it('无注册端点、未填 Client ID：报错说明该填什么并给出回调地址', async () => {
     setMcpOAuthClientConfigJson('dape', null);
@@ -512,6 +530,13 @@ describe('MCP 注册策略三级（预注册 / 复用 / 动态）', () => {
     // 指引文案必须带生效的回调地址（设置已清空 → 默认 48484）
     await expect(failing).rejects.toMatchObject({
       message: expect.stringContaining('http://127.0.0.1:48484/callback'),
+    });
+    // 文案去界面名（2026-12-02 P3）：新建面没有「高级：OAuth 设置」，指向改成「OAuth 设置的 Client ID」
+    await expect(failing).rejects.toMatchObject({
+      message: expect.stringContaining('填到 OAuth 设置的 Client ID'),
+    });
+    await expect(failing).rejects.toMatchObject({
+      message: expect.not.stringContaining('高级：OAuth 设置'),
     });
   });
   it('填了回调地址覆盖、无注册端点且未填 Client ID：指引给覆盖地址', async () => {
@@ -634,6 +659,8 @@ describe('浏览器回调路径的失败推送与诊断收口', () => {
     await vi.waitFor(() => expect(seen).toHaveLength(1), { timeout: 3000 });
     // invalid_client 有提示表条目：message = <提示>（<服务端原文>）——服务端描述仍在其中
     expect(seen[0]).toMatchObject({ code: 'token_exchange_failed', detail: 'invalid_client' });
+    // 终审 T3-55：提示本体也在列（此前只断言服务端原文，提示表失灵这里不红）
+    expect(seen[0]!.message).toContain('请核对 Client ID 与 Client Secret');
     expect(seen[0]!.message).toContain('client unknown');
   });
   it('换令牌阶段回 access_denied：不套「授权页取消」的提示，保留服务端原文', async () => {
@@ -656,6 +683,45 @@ describe('浏览器回调路径的失败推送与诊断收口', () => {
     await fetch(`${begin.redirectUri}?code=a&state=${state}`);
     await vi.waitFor(() => expect(seen).toHaveLength(1), { timeout: 3000 });
     expect(seen[0]!.message).toContain('请在 Scope 里填写');
+  });
+  // 终审 T3-57：tokenStageHint 未导出（不为测试改生产导出面）——经
+  // notifyBrowserPathFailure 的端到端用例覆盖提示表的分支与「取不到返回 null」：
+  // invalid_client / invalid_scope 在上有用例，这里补 unauthorized_client（套提示）
+  // 与 invalid_request（回跳阶段的提示码，换令牌阶段必须不套）+ 未知码（null）。
+  it('换令牌阶段回 unauthorized_client：套客户端提示（与 invalid_client 同文）', async () => {
+    tokenStatus = 400; tokenError = { error: 'unauthorized_client', error_description: 'client not allowed' };
+    const seen: OAuthFailure[] = [];
+    setAuthorizationFailureListener((_id, f) => seen.push(f));
+    const begin = await beginAuthorization({ mcpName: 'mcp' });
+    const state = new URL(begin.authorizationUrl!).searchParams.get('state');
+    await fetch(`${begin.redirectUri}?code=a&state=${state}`);
+    await vi.waitFor(() => expect(seen).toHaveLength(1), { timeout: 3000 });
+    expect(seen[0]).toMatchObject({ code: 'token_exchange_failed', detail: 'unauthorized_client' });
+    expect(seen[0]!.message).toContain('请核对 Client ID 与 Client Secret');
+    expect(seen[0]!.message).toContain('client not allowed');
+  });
+  it('换令牌阶段回 invalid_request：不套回跳阶段的提示，保留服务端原文', async () => {
+    // invalid_request 在回跳阶段有提示（回调地址核对），换令牌阶段必须取不到——
+    // 套过来就是「文不对题」：授权码已正常下发，失败不在授权页
+    tokenStatus = 400; tokenError = { error: 'invalid_request', error_description: 'malformed token request' };
+    const seen: OAuthFailure[] = [];
+    setAuthorizationFailureListener((_id, f) => seen.push(f));
+    const begin = await beginAuthorization({ mcpName: 'mcp' });
+    const state = new URL(begin.authorizationUrl!).searchParams.get('state');
+    await fetch(`${begin.redirectUri}?code=a&state=${state}`);
+    await vi.waitFor(() => expect(seen).toHaveLength(1), { timeout: 3000 });
+    expect(seen[0]!.message).toBe('malformed token request');
+    expect(seen[0]!.message).not.toContain('回调地址');
+  });
+  it('换令牌阶段回未知错误码：无提示，保留服务端原文', async () => {
+    tokenStatus = 400; tokenError = { error: 'server_error', error_description: 'upstream exploded' };
+    const seen: OAuthFailure[] = [];
+    setAuthorizationFailureListener((_id, f) => seen.push(f));
+    const begin = await beginAuthorization({ mcpName: 'mcp' });
+    const state = new URL(begin.authorizationUrl!).searchParams.get('state');
+    await fetch(`${begin.redirectUri}?code=a&state=${state}`);
+    await vi.waitFor(() => expect(seen).toHaveLength(1), { timeout: 3000 });
+    expect(seen[0]!.message).toBe('upstream exploded');
   });
   it('用户取消、手动粘贴失败都不触发失败监听', async () => {
     const seen: OAuthFailure[] = [];

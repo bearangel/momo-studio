@@ -68,7 +68,7 @@ beforeEach(() => {
   resourceList.mockResolvedValue([] as ResourceItem[]);
   resourceInstall.mockResolvedValue(undefined);
 
-  (globalThis as unknown as { window: { api: typeof mockApi } }).window = { api: mockApi };
+  (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
 
   useResourceStore.setState({
     items: [],

@@ -55,7 +55,7 @@ function resetStore(): void {
 beforeEach(() => {
   vi.clearAllMocks();
   mirrorResultCb = undefined;
-  (globalThis as unknown as { window: { api: typeof api } }).window = { api };
+  (globalThis as unknown as { window: { api: typeof api } }).window.api = api;
   api.hub.snapshotBuildUpload.mockResolvedValue(UPLOAD_RESULT);
   api.hub.mirrorWorkspace.mockResolvedValue({ accepted: true, mirrorId: 'm-1' });
   resetStore();

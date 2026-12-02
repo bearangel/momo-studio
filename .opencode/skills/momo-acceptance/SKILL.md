@@ -22,7 +22,7 @@ description: Momo Studio App 级功能验收与测试技能。启动真实 App�
 
 ## 第一步：前置门禁（全部通过才启动）
 
-1. **Node 20 可用性**：`node -v` 非 v20.x 不等于停止——先解析 v20 bin 路径（`nvm which 20`，或已知路径如 `~/.nvm/versions/node/v20.20.2/bin`），后续**所有启动命令统一显式带该 PATH**。原因：tmux server 预先存在时，新窗口继承的是 server 的陈旧环境，`nvm use 20` 不透传（评审实测）；v20 完全不可用才停止并提示安装
+1. **Node 24 可用性**：`node -v` 非 v24.x 不等于停止——先解析 v24 bin 路径（`nvm which 24`，或已知路径如 `~/.nvm/versions/node/v24.14.1/bin`），后续**所有启动命令统一显式带该 PATH**。原因：tmux server 预先存在时，新窗口继承的是 server 的陈旧环境，`nvm use 24` 不透传（评审实测）；v24 完全不可用才停止并提示安装
 2. momo Electron 进程探测（`pgrep -fl`），**三分法**处置：**用户活实例**（user-data-dir 指向真实目录）→ 不杀，启动走「直启共存」变体（第二步）；**本技能残留**（cmdline 含 `qa-reports` / `AP_USER_DATA_DIR=…qa-reports` 特征）→ 上次中断遗留，确认后清理再继续；**来历不明的僵尸** → 与用户确认后清理
 3. 依赖可用：启动后若遇 better-sqlite3 `ERR_DLOPEN_FAILED` / `NODE_MODULE_VERSION` 不匹配 → 按 AGENTS.md 陷阱表修复，处置过程记入报告「环境异常记录」
 4. dev 模式下构建新鲜度由 `electron/scripts/dev.mjs` 自带判定（dist mtime 晚于编排器启动），本技能不重复检查
@@ -34,17 +34,17 @@ description: Momo Studio App 级功能验收与测试技能。启动真实 App�
 
 ```bash
 RUN_DIR=<repo>/.omo/qa-reports/<YYYY-MM-DD>-<topic>
-V20=<门禁 1 已解析的 v20 bin 路径>
+V24=<门禁 1 已解析的 v24 bin 路径>
 mkdir -p "$RUN_DIR/evidence"
 # tmux 幂等：上次中断残留的同名会话先清（否则 duplicate session 报错——评审实测）
 tmux has-session -t momo-acceptance 2>/dev/null && tmux kill-session -t momo-acceptance
 tmux new-session -d -s momo-acceptance
-# 常规（无其他实例在跑）：dev 编排器全链启动——显式 v20 PATH（tmux server 陈旧环境不透传 nvm use）
-tmux send-keys -t momo-acceptance "cd <repo> && PATH=\"$V20:\$PATH\" AP_USER_DATA_DIR=$RUN_DIR/profile-appdata npx pnpm@9.0.0 dev -- --remote-debugging-port=<port> --user-data-dir=$RUN_DIR/profile" Enter
+# 常规（无其他实例在跑）：dev 编排器全链启动——显式 v24 PATH（tmux server 陈旧环境不透传 nvm use）
+tmux send-keys -t momo-acceptance "cd <repo> && PATH=\"$V24:\$PATH\" AP_USER_DATA_DIR=$RUN_DIR/profile-appdata npx pnpm@9.0.0 dev -- --remote-debugging-port=<port> --user-data-dir=$RUN_DIR/profile" Enter
 # 变体（用户 dev 实例已在跑）：复用其 vite + tsc watch 产物直启第二实例——
 # 再起一份 pnpm dev 会双 vite/双 tsc watch 互相干扰（狗粮实测）。
 # vite 端口先确认：5173 被占时 vite 自动跳 5174——lsof 探测 / 从用户实例 vite 进程参数读实际端口
-tmux send-keys -t momo-acceptance "cd <repo> && PATH=\"$V20:\$PATH\" AP_USER_DATA_DIR=$RUN_DIR/profile-appdata VITE_DEV_SERVER_URL=http://localhost:<vite端口> npx pnpm@9.0.0 --filter ./electron exec electron . --remote-debugging-port=<port> --user-data-dir=$RUN_DIR/profile" Enter
+tmux send-keys -t momo-acceptance "cd <repo> && PATH=\"$V24:\$PATH\" AP_USER_DATA_DIR=$RUN_DIR/profile-appdata VITE_DEV_SERVER_URL=http://localhost:<vite端口> npx pnpm@9.0.0 --filter ./electron exec electron . --remote-debugging-port=<port> --user-data-dir=$RUN_DIR/profile" Enter
 ```
 
 - **隔离三作用域铁律（P0，评审修正）**：①`--user-data-dir` 只隔离 Chromium 层；②应用数据根在 `~/.momo-studio`（`electron/src/main/paths.ts`），**必须同时设 `AP_USER_DATA_DIR`**——漏设会直接打开用户真实库（狗粮首跑事故，只读即暴露全部真实数据）；③**OS keychain 不随 profile 隔离**（`keychain.ts` 服务名 `Momo Studio` 常量）：读路径安全（keychain 键由隔离库的 instanceId/providerId 派生，读不到真实 key），但**验收中向表单输入的任何 secret 会写入真实 OS keychain 且收尾不清理**——隔离跑一律用一次性假值，绝不输入真实 API key；报告元信息注明 keychain 残留风险。隔离生效自检：AP 目录长出全新 `state.db` + `p2p-identity.json`，且 UI 无任何既有工作区
@@ -61,7 +61,7 @@ tmux send-keys -t momo-acceptance "cd <repo> && PATH=\"$V20:\$PATH\" AP_USER_DAT
   ```bash
   cp .opencode/skills/momo-acceptance/references/qa-driver.mjs "$RUN_DIR/qa-driver.mjs"
   tmux new-window -t momo-acceptance -n driver
-  tmux send-keys -t momo-acceptance:driver "cd <repo> && PATH=\"$V20:\$PATH\" QA_CDP_PORT=<port> QA_RUN_DIR=$RUN_DIR node $RUN_DIR/qa-driver.mjs" Enter
+  tmux send-keys -t momo-acceptance:driver "cd <repo> && PATH=\"$V24:\$PATH\" QA_CDP_PORT=<port> QA_RUN_DIR=$RUN_DIR node $RUN_DIR/qa-driver.mjs" Enter
   ```
   命令经 `cmd/*.cmd.json` → `*.result.json` 文件轮询执行（url/title/snapshot/screenshot/click/fill/press/type/eval/waitFor/wait/quit），console error/warning、pageerror、requestfailed 持续落盘 `evidence/console.log`
 - 定位纪律：`getByRole({name})` 是**子串匹配**——「关闭」会命中 tab 上 `aria-label="关闭 工作区名"` 的 opacity-0 hover 按钮导致超时；对话框内控件用 `[role=dialog]` 作用域限定或 eval 精确点击

@@ -98,7 +98,7 @@ const mockApi = {
 };
 
 beforeEach(() => {
-  (globalThis as unknown as { window: { api: typeof mockApi } }).window = { api: mockApi };
+  (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
   useAgentStore.getState().reset();
   mockApi.agent.list.mockReset();
   mockApi.agent.list.mockResolvedValue(MOCK_DEFS);

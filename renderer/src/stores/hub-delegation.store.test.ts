@@ -55,7 +55,7 @@ beforeEach(() => {
   failedCb = undefined;
   interruptedCb = undefined;
   groupChangedCb = undefined;
-  (globalThis as unknown as { window: { api: typeof mockApi } }).window = { api: mockApi };
+  (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
   mockApi.hub.taskList.mockResolvedValue({ tasks: [task()] });
   mockApi.hub.groupList.mockResolvedValue({ groups: [] });
 });

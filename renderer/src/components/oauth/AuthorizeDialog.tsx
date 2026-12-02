@@ -2,26 +2,30 @@
 //
 // 授权等待对话框（spec §13.3，预览 v2 区块 C）：所有授权入口共用。
 // 契约：挂载即开系统浏览器（misc:openExternal，https 任意 + 回环 http）；
-// 完成事件经 oauth:authorizationChanged 推送驱动 onSuccess；手动粘贴为
-// 容器/远程开发/防火墙场景的兜底，走同一条 complete 路径。
+// 完成事件经 oauth:authorizationChanged 推送驱动 onSuccess；失败推送除在
+// 弹窗内展示错误块外，经 onFailure 上抛给宿主（多行消息走 OAuthErrorBlock）。
+// 手动粘贴为容器/远程开发/防火墙场景的兜底，走同一条 complete 路径。
 import { useEffect, useRef, useState } from 'react';
 import { Copy, KeyRound } from 'lucide-react';
 import { ipc } from '../../ipc/client';
-import type { AuthorizationChangedPayload } from '../../ipc/types';
+import type { AuthorizationChangedPayload, OAuthFailurePayload } from '../../ipc/types';
 import { Button } from '../ui/Button';
 import { Dialog } from '../ui/Dialog';
 import { IconButton } from '../ui/IconButton';
 import { Input } from '../ui/Input';
+import { OAuthErrorBlock } from './OAuthErrorBlock';
 
 interface Props {
   pendingId: string;
   authorizationUrl: string;
   redirectUri: string;
   onSuccess: () => void;
+  /** 浏览器授权失败推送时上抛 error 载荷（宿主据此展开 OAuth 设置展示错误） */
+  onFailure?: (error: OAuthFailurePayload) => void;
   onClose: () => void;
 }
 
-export function AuthorizeDialog({ pendingId, authorizationUrl, redirectUri, onSuccess, onClose }: Props) {
+export function AuthorizeDialog({ pendingId, authorizationUrl, redirectUri, onSuccess, onFailure, onClose }: Props) {
   const [manual, setManual] = useState('');
   const [openManual, setOpenManual] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -32,6 +36,13 @@ export function AuthorizeDialog({ pendingId, authorizationUrl, redirectUri, onSu
   const openedRef = useRef(false);
   // 取消后在途的手动提交 / 迟到的 connected 推送都不得再触发 onSuccess
   const cancelledRef = useRef(false);
+  // onFailure 经 ref 间接持有（与 BrowserSidebar 同款 latest-ref）：宿主多半传
+  // 内联函数，直接进订阅依赖会让本订阅 effect 随父渲染反复重订阅——ref 只在
+  // onFailure 变化时同步，订阅 effect 依赖保持不变（触发次数不变）
+  const onFailureRef = useRef(onFailure);
+  useEffect(() => {
+    onFailureRef.current = onFailure;
+  }, [onFailure]);
 
   useEffect(() => {
     if (openedRef.current) return;
@@ -51,6 +62,7 @@ export function AuthorizeDialog({ pendingId, authorizationUrl, redirectUri, onSu
           if (!cancelledRef.current) onSuccess();
         } else if (payload.status === 'failed') {
           setError(payload.error?.message ?? '授权失败');
+          if (payload.error) onFailureRef.current?.(payload.error);
         }
       }),
     [pendingId, onSuccess],
@@ -96,7 +108,7 @@ export function AuthorizeDialog({ pendingId, authorizationUrl, redirectUri, onSu
         <p className="text-secondary">
           {opened ? '已在浏览器中打开授权页，完成授权后会自动返回。' : '正在打开浏览器…'}
         </p>
-        {error && <div className="text-status-error">{error}</div>}
+        {error && <OAuthErrorBlock message={error} />}
         <div className="flex flex-col gap-1">
           <span className="text-xs text-tertiary">回调地址（请在你使用的授权服务中登记）</span>
           <div className="flex items-center gap-2">

@@ -89,8 +89,14 @@ beforeAll(async () => {
      VALUES (?, 'ws-sc', '山海小队', '⛰️', ?)`,
   ).run(TEAM_ID, INST_ID);
 
+  // 假后端必须在 setSecret 之前安装，否则 setSecret 走生产 keytar，
+  // 把测试值写进用户真实钥匙串（2026-12-02 发现，见 docs/dev/testing.md）
+  setKeytarBackendForTest(fakeKeytar);
+
   // provider key 走真实 resolveApiKey 链解析成功（fake keytar 后端供值）
   await setSecret(`provider.${PROVIDER_ID}.api_key`, 'k');
+  // 钉住：值落进了假后端（进程内 Map）而不是真实钥匙串
+  expect(secretStore.get(`provider.${PROVIDER_ID}.api_key`)).toBe('k');
 });
 
 afterAll(() => {

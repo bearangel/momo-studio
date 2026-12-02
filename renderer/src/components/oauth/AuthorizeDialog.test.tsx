@@ -3,14 +3,14 @@
 // 授权等待对话框行为测试（预览 v2 区块 C 契约）：挂载即开系统浏览器（幂等，
 // 含 StrictMode 双挂载回归）、回调地址展示 + 复制（失败兜底文案）、手动粘贴
 // 提交（成功 / 失败不关窗 / 取消后迟到结果不触发 onSuccess）、
-// authorizationChanged 推送（connected → onSuccess；failed → 错误文案；
-// 取消后推送不触发 onSuccess）、打开浏览器失败中文兜底、
-// 取消 = cancelAuthorization + onClose。
+// authorizationChanged 推送（connected → onSuccess；failed → 错误块 +
+// onFailure 上抛〔latest-ref，父组件重渲染不重订阅〕；取消后推送不触发
+// onSuccess）、打开浏览器失败中文兜底、取消 = cancelAuthorization + onClose。
 import { StrictMode } from 'react';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { AuthorizeDialog } from './AuthorizeDialog';
-import type { AuthorizationChangedPayload, OAuthConnectionView } from '../../ipc/types';
+import type { AuthorizationChangedPayload, OAuthConnectionView, OAuthFailurePayload } from '../../ipc/types';
 
 const openExternal = vi.fn().mockResolvedValue(undefined);
 const completeWithManualCallback = vi.fn();
@@ -111,9 +111,62 @@ describe('AuthorizeDialog', () => {
       status: 'failed',
       error: { code: 'token_exchange_failed', message: '令牌交换失败，请重试' },
     });
-    expect(await screen.findByText('令牌交换失败，请重试')).toBeTruthy();
+    // 错误区是多行错误块：单行消息只落首行结论（无轨迹块）
+    expect(await screen.findByTestId('oauth-error-headline')).toHaveTextContent('令牌交换失败，请重试');
     expect(PROPS.onSuccess).not.toHaveBeenCalled();
     expect(PROPS.onClose).not.toHaveBeenCalled();
+  });
+
+  it('failed 推送：错误块显示首行与轨迹，并以 error 载荷调用 onFailure', async () => {
+    const onFailure = vi.fn();
+    // 多行消息（首行结论 + 两条轨迹）必须 join('\n') 构造——JSX 字符串属性不处理
+    // 反斜杠转义，字面 \n 会整串落进首行（OAuthErrorBlock.test.tsx 同款实录）
+    const failure: OAuthFailurePayload = {
+      code: 'token_exchange_failed',
+      message: ['令牌交换失败', '→ 探测 MCP 端点：失败（401）', '→ 取授权服务器元数据：失败（404）'].join('\n'),
+    };
+    render(<AuthorizeDialog {...PROPS} onFailure={onFailure} />);
+    changedHandler?.({ pendingId: 'p-1', status: 'failed', error: failure });
+    expect(await screen.findByTestId('oauth-error-headline')).toHaveTextContent(/^令牌交换失败$/);
+    expect(screen.getByTestId('oauth-error-trace')).toHaveTextContent('→ 取授权服务器元数据：失败（404）');
+    expect(onFailure).toHaveBeenCalledWith(failure);
+  });
+
+  it('onFailure 是内联函数时父组件重渲染不重订阅（onAuthorizationChanged 只被调用一次）', async () => {
+    const received: string[] = [];
+    // 宿主模拟：每轮渲染都传一个新的内联 onFailure（闭包捕获轮次号）——
+    // 若进了订阅依赖会重订阅三次（断言一红）；若订阅闭包直接捕获首次的
+    // onFailure（没走 ref）则只有第 1 轮收到（断言二红）
+    function Host({ round }: { round: number }): JSX.Element {
+      return (
+        <AuthorizeDialog
+          {...PROPS}
+          onFailure={(error) => {
+            received.push(`${round}:${error.code}`);
+          }}
+        />
+      );
+    }
+    const { rerender } = render(<Host round={1} />);
+    rerender(<Host round={2} />);
+    rerender(<Host round={3} />);
+    expect(onAuthorizationChanged).toHaveBeenCalledTimes(1);
+    changedHandler?.({
+      pendingId: 'p-1',
+      status: 'failed',
+      error: { code: 'token_exchange_failed', message: '令牌交换失败' },
+    });
+    await waitFor(() => expect(received).toEqual(['3:token_exchange_failed']));
+  });
+
+  it('不传 onFailure 收到 failed 也不报错', async () => {
+    render(<AuthorizeDialog {...PROPS} />);
+    changedHandler?.({
+      pendingId: 'p-1',
+      status: 'failed',
+      error: { code: 'token_exchange_failed', message: '令牌交换失败' },
+    });
+    expect(await screen.findByTestId('oauth-error-headline')).toHaveTextContent('令牌交换失败');
   });
 
   it('非本 pendingId 的推送被忽略', () => {

@@ -31,13 +31,14 @@ describe('MessageEventBuffer 落库失败保留 pending（minor-2）', () => {
     vi.clearAllMocks();
   });
 
-  it('insertEventBatch 抛错 → pending 保留 + logger.error + onFlush 不触发', () => {
+  it('insertEventBatch 抛错 → pending 保留 + 返回 false + logger.error + onFlush 不触发', () => {
     bufState.failInsert = true;
     const onFlush = vi.fn();
     const buf = new MessageEventBuffer({ flushMs: 1000, onFlush });
 
     buf.append({ messageId: 'm1', eventType: 'text_delta', payload: { delta: 'a' } });
-    buf.flush();
+    // 修复波复审：insert 失败分支的返回值也要锁（false = 有 pending 保留待重试）
+    expect(buf.flush()).toBe(false);
 
     expect(buf.pendingCount()).toBe(1); // 关键断言：失败不清空
     expect(logger.error).toHaveBeenCalledWith(
@@ -54,7 +55,8 @@ describe('MessageEventBuffer 落库失败保留 pending（minor-2）', () => {
 
     buf.append({ messageId: 'm1', eventType: 'text_delta', payload: { delta: 'a' } });
     bufState.failInsert = true;
-    buf.flush();
+    // 修复波复审：失败那次返回 false（insert 失败分支的返回值锁）
+    expect(buf.flush()).toBe(false);
     expect(buf.pendingCount()).toBe(1);
 
     // 故障恢复后再次 flush——保留的 pending 应完整落库
@@ -70,23 +72,29 @@ describe('MessageEventBuffer 落库失败保留 pending（minor-2）', () => {
     buf.destroy();
   });
 
-  it('nextSeqForMessage 抛错（同步 flush）→ 不向外抛、pending 保留、logger.error、onFlush 不触发', () => {
+  it('nextSeqForMessage 抛错（同步 flush）→ 不向外抛、pending 保留、返回 false、logger.error、onFlush 不触发', () => {
     const onFlush = vi.fn();
     const buf = new MessageEventBuffer({ flushMs: 1000, onFlush });
     buf.append({ messageId: 'm1', eventType: 'text_delta', payload: { delta: 'a' } });
     vi.mocked(nextSeqForMessage).mockImplementationOnce(() => { throw new Error('no such table: message_events'); });
-    expect(() => buf.flush()).not.toThrow();
+    let flushed: boolean | undefined;
+    expect(() => { flushed = buf.flush(); }).not.toThrow();
+    // 终审 I-1：false = 有 pending 保留待重试——「先刷盘再读库」的同步调用方按它判定
+    expect(flushed).toBe(false);
     expect(buf.pendingCount()).toBe(1);
     expect(logger.error).toHaveBeenCalledWith('MessageEventBuffer 计算 seq 失败（pending 保留待重试）', expect.objectContaining({ batchSize: 1, error: 'no such table: message_events' }));
     expect(onFlush).not.toHaveBeenCalled();
     buf.destroy();
   });
 
-  it('onFlush 抛错 → 不向外抛、logger.error、pending 已清空（事件已落盘）', () => {
+  it('onFlush 抛错 → 不向外抛、返回 true（事件已落盘）、logger.error、pending 已清空', () => {
     const onFlush = vi.fn(() => { throw new Error('win destroyed'); });
     const buf = new MessageEventBuffer({ flushMs: 1000, onFlush });
     buf.append({ messageId: 'm1', eventType: 'text_delta', payload: { delta: 'a' } });
-    expect(() => buf.flush()).not.toThrow();
+    let flushed: boolean | undefined;
+    expect(() => { flushed = buf.flush(); }).not.toThrow();
+    // 通知失败不回滚落盘事实：本批已落库 = true（同步调用方可安全读库 / 标终态）
+    expect(flushed).toBe(true);
     expect(buf.pendingCount()).toBe(0);
     expect(logger.error).toHaveBeenCalledWith('MessageEventBuffer 刷盘后通知失败（事件已落盘）', expect.objectContaining({ error: 'win destroyed' }));
     buf.destroy();
@@ -98,13 +106,18 @@ describe('MessageEventBuffer 落库失败保留 pending（minor-2）', () => {
       const onFlush = vi.fn();
       const buf = new MessageEventBuffer({ flushMs: 50, onFlush });
       buf.append({ messageId: 'm1', eventType: 'text_delta', payload: { delta: 'a' } });
-      vi.mocked(nextSeqForMessage).mockImplementationOnce(() => { throw new Error('no such table: message_events'); });
+      // 持续抛错（mockImplementationOnce 会被计时器那次 flush 消费掉，测不到后续）
+      vi.mocked(nextSeqForMessage).mockImplementation(() => { throw new Error('no such table: message_events'); });
       expect(() => vi.advanceTimersByTime(60)).not.toThrow();
       expect(buf.pendingCount()).toBe(1);
       expect(onFlush).not.toHaveBeenCalled();
+      // 计时器路径忽略 flush() 返回值（无人可消费）；手动补一次直接验证返回语义：
+      // pending 仍在 → false（终审 I-1 的返回值契约在计时器失败后依然成立）
+      expect(buf.flush()).toBe(false);
       buf.destroy();
     } finally {
       vi.useRealTimers();
+      vi.mocked(nextSeqForMessage).mockReset();
     }
   });
 
@@ -113,12 +126,19 @@ describe('MessageEventBuffer 落库失败保留 pending（minor-2）', () => {
     const buf = new MessageEventBuffer({ flushMs: 1000, onFlush });
     buf.append({ messageId: 'm1', eventType: 'text_delta', payload: { delta: 'a' } });
     vi.mocked(nextSeqForMessage).mockImplementationOnce(() => { throw new Error('db closed'); });
-    buf.flush();
+    expect(buf.flush()).toBe(false);
     expect(buf.pendingCount()).toBe(1);
+    // 与 insert 失败重试用例同档：失败那次根本没走到落库
+    expect(insertEventBatch).not.toHaveBeenCalled();
     vi.mocked(nextSeqForMessage).mockImplementation(() => 0); // 恢复
-    buf.flush();
+    buf.append({ messageId: 'm1', eventType: 'text_delta', payload: { delta: 'b' } });
+    expect(buf.flush()).toBe(true);
     expect(buf.pendingCount()).toBe(0);
     expect(onFlush).toHaveBeenCalledTimes(1);
+    // 重试那批内容正确：失败批与新批同保（messageId / eventType 逐条核对）
+    const rows = vi.mocked(insertEventBatch).mock.calls[0]![0] as Array<{ messageId: string; eventType: string }>;
+    expect(rows).toHaveLength(2);
+    expect(rows.every((r) => r.messageId === 'm1' && r.eventType === 'text_delta')).toBe(true);
     buf.destroy();
   });
 });
