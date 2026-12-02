@@ -879,6 +879,41 @@ describe('RegisterMcpDialog — 401 自动授权与兜底（Task 9）', () => {
     );
     // 预览定值：自动授权发起失败那一格没有黄色横幅——错误块 + 展开的 OAuth 组即全部
     expect(screen.queryByText(/该服务器需要 OAuth 授权/)).not.toBeInTheDocument();
+    // OAuth 组保持展开（发起失败 → 引导手填预注册设置）
+    expect(screen.getByLabelText('Client ID')).toBeInTheDocument();
+    // 预览 v2 §2 顺序：URL → 认证方式 → 错误块 → OAuth 组——错误块须在 Client ID 之前
+    const errorBlock = screen.getByTestId('oauth-error-headline').closest('[role="alert"]');
+    expect(errorBlock).not.toBeNull();
+    expect(
+      errorBlock!.compareDocumentPosition(screen.getByLabelText('Client ID')) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
+
+  it('OAuth + 401 复用既有连接：重试启动失败落 general 红字，不冒充 OAuth 设置错误', async () => {
+    // 主进程已回写绑定后直接重试启动；启动失败与「发起授权失败」不同类——
+    // 与 authorizeAndRetry / 等待框 onSuccess 同口径落 general 红字，
+    // 否则会冒出一块引导用户手填预注册设置的 OAuthErrorBlock（评审轮 1 Minor 3）
+    mcpStart
+      .mockRejectedValueOnce(new Error('MCP gh 需要授权（HTTP 401）'))
+      .mockRejectedValueOnce(new Error('MCP gh 连接超时'));
+    oauthBeginAuthorizationForMcp.mockResolvedValue({
+      pendingId: null,
+      authorizationUrl: null,
+      redirectUri: null,
+      existingConnectionId: 'conn-1',
+    });
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.click(screen.getByRole('radio', { name: 'OAuth' }));
+    fireEvent.change(await screen.findByLabelText('名称'), { target: { value: 'gh' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.example.com/mcp' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并授权' }));
+    await waitFor(() => expect(mcpStart).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('MCP gh 连接超时')).toBeInTheDocument();
+    // general 单行红字，不是多行 OAuth 错误块；也没有授权等待框
+    expect(screen.queryByTestId('oauth-error-headline')).toBeNull();
+    expect(screen.queryByText('等待授权')).toBeNull();
   });
 
   it('空草稿 + OAuth + 401：仍自动授权（走动态注册）', async () => {
@@ -991,5 +1026,47 @@ describe('RegisterMcpDialog — 401 自动授权与兜底（Task 9）', () => {
     fireEvent.click(screen.getByRole('radio', { name: '无' }));
     expect(screen.getByText('该服务器需要 OAuth 授权')).toBeInTheDocument();
     expect(screen.queryByText(/已为你切到 OAuth/)).toBeNull();
+  });
+
+  it('兜底横幅后切换传输：兜底提示复位（横幅回基础文案）', async () => {
+    mcpStart.mockRejectedValueOnce(new Error('MCP note 需要授权（HTTP 401）'));
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.change(await screen.findByLabelText('名称'), { target: { value: 'note' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.notion.com/mcp' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并启动' }));
+    await screen.findByText(/已为你切到 OAuth/);
+    // 切回本地：选择器消失、authMode 复位——提示不能再声称「已切到 OAuth」
+    fireEvent.click(screen.getByRole('radio', { name: '本地（stdio）' }));
+    expect(screen.getByText('该服务器需要 OAuth 授权')).toBeInTheDocument();
+    expect(screen.queryByText(/已为你切到 OAuth/)).toBeNull();
+  });
+
+  it('提交防重入：第一击预检在途时第二击不再进入提交链（双击注册并启动）', async () => {
+    // 重入窗：非豁免链的同步前缀止于预检 await list——此时 submitting 仍 false、
+    // 底部按钮未禁用，双击的第二击会再走一轮 registerMcp → setMcpClientConfig → mcp.start。
+    // 守卫在 submitFlow 入口（底部按钮与横幅「去授权」共用一道）；横幅入口因 needsAuth
+    // 同步复位、重渲染即卸载，天然无第二击，故用例落在有真实窗口的底部按钮上
+    // 每次调 list 的 resolver 都收起来一起放行——只留一个的话第二击会覆盖第一击的
+    // resolver，第一击永远悬着、用例对重入失去辨别力（守卫删掉也照样绿）
+    const listResolvers: Array<(value: ResourceItem[]) => void> = [];
+    resourceList.mockImplementation(
+      () => new Promise<ResourceItem[]>((resolve) => { listResolvers.push(resolve); }),
+    );
+    mcpStart.mockRejectedValueOnce(new Error('MCP note 需要授权（HTTP 401）'));
+    render(<RegisterMcpDialog onClose={() => {}} onSuccess={() => {}} />);
+    fireEvent.click(screen.getByRole('radio', { name: '远程（HTTP）' }));
+    fireEvent.change(await screen.findByLabelText('名称'), { target: { value: 'note' } });
+    fireEvent.change(screen.getByLabelText('URL'), { target: { value: 'https://mcp.notion.com/mcp' } });
+    const submitButton = screen.getByRole('button', { name: '注册并启动' });
+    fireEvent.click(submitButton);
+    fireEvent.click(submitButton); // 第二击：第一击仍卡在预检（按钮未禁用）
+    // 守卫在场时只有一个在途预检；无守卫时两个都进链，一起放行即各自注册一轮
+    expect(listResolvers).toHaveLength(1);
+    listResolvers[0]!([]);
+    // 只有第一击走完整提交链：注册恰 1 次；401 → 兜底（不自动授权）
+    await waitFor(() => expect(resourceRegisterMcp).toHaveBeenCalledTimes(1));
+    await screen.findByText(/已为你切到 OAuth/);
+    expect(oauthBeginAuthorizationForMcp).not.toHaveBeenCalled();
   });
 });

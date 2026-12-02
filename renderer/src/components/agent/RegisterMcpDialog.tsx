@@ -25,6 +25,8 @@
 // 不留横幅）；「无」兜底自动切到 OAuth（横幅带「已为你切到 OAuth」提示，不自动授权）；
 // stdio 维持既有横幅（去授权走 envVar 重试）。横幅「去授权」在 OAuth 态改走底部按钮
 // 同一条提交路径（先存设置再授权）；等待框失败推送经 onFailure 落表单错误块。
+// 评审轮 1：提交入口与横幅共用同步防重入守卫（submitting 置位晚于预检 await）；
+// 远程 OAuth 态的错误块排在认证方式行之后（预览顺序）；兜底提示随传输切换复位。
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { ipc } from '../../ipc/client';
 import { isSupportedRemoteUrl } from '../../lib/mcp-json';
@@ -218,11 +220,19 @@ export function RegisterMcpDialog({
     transport === 'stdio'
       ? name.trim() !== '' && command.trim() !== ''
       : name.trim() !== '' && isSupportedRemoteUrl(url.trim());
+  // OAuth 错误块位置（裁定 R22，预览 v2 §2 顺序：URL → 认证方式 → 错误块 → OAuth 组）：
+  // 远程态、认证方式选择器在场且选了 OAuth（字段组随之渲染）时排在选择器之后；
+  // 已绑定编辑态（只读行）与其余形态仍落表单底部槽位
+  const inlineOAuthError =
+    transport === 'http' && authMode === 'oauth' && !(edit && oauthConnectionId);
 
   const switchTransport = (next: Transport): void => {
     if (next === transport) return;
     setTransport(next);
     setOverwriteWarning(null);
+    // 兜底提示随传输切换作废（评审轮 1）：切到 stdio 后认证方式选择器消失，
+    // 横幅若留着「已为你切到 OAuth」就是在说一件界面上不存在的事
+    setAuthSwitched(false);
     // 清空对方态专属字段（防脏数据残留误提交，spec §4.1）
     if (next === 'http') {
       setCommand(''); setArgsText(''); setCwd(''); setEnvRows([{ key: '', value: '' }]);
@@ -263,6 +273,10 @@ export function RegisterMcpDialog({
   // 401 自动授权与横幅「去授权」共用同一把防重入锁（Task 9）：同 tick 双触发只发一次
   // beginAuthorizationForMcp（横幅按钮无禁用态，handler 侧自守）
   const authorizeRetryBusyRef = useRef(false);
+  // 提交流程防重入（评审轮 1）：底部按钮的 disabled 依赖 submitting，而 submitting 在
+  // 同步前缀（必填/镜像校验、同名预检 await）之后才置 true——双击的第二击会在此窗口内
+  // 再走一轮注册 → 存设置 → 启动。底部按钮与横幅「去授权」共用这一道同步守卫
+  const submitBusyRef = useRef(false);
 
   /** Task 9（预览 v2 §2）：选了 OAuth 的远程注册启动报「需要授权」后自动发起授权——
    *  等待框弹出（复用连接则直接重试启动）；发起失败不留横幅（横幅的「去授权」此刻
@@ -273,11 +287,17 @@ export function RegisterMcpDialog({
     try {
       const result = await ipc.oauth.beginAuthorizationForMcp(targetName, null);
       if (result.existingConnectionId) {
-        // 复用连接（重授权场景）：主进程已回写绑定，直接重试启动
+        // 复用连接（重授权场景）：主进程已回写绑定，直接重试启动。
+        // 启动失败不是 OAuth 设置问题——内层 catch 落 general（与 authorizeAndRetry /
+        // 等待框 onSuccess 同口径），不能掉进外层「发起授权失败」的 OAuth 分支
         if (!activeWorkspaceId) return;
-        await ipc.mcp.start(activeWorkspaceId, targetName);
-        setNeedsAuth(false);
-        onSuccess();
+        try {
+          await ipc.mcp.start(activeWorkspaceId, targetName);
+          setNeedsAuth(false);
+          onSuccess();
+        } catch (err) {
+          setError({ kind: 'general', message: (err as Error).message });
+        }
         return;
       }
       if (result.pendingId && result.authorizationUrl && result.redirectUri) {
@@ -288,6 +308,7 @@ export function RegisterMcpDialog({
         });
       }
     } catch (err) {
+      // 只包 beginAuthorizationForMcp——上面的重试启动失败已由内层 catch 消化
       setNeedsAuth(false);
       setError({ kind: 'oauth', message: (err as Error).message });
     } finally {
@@ -302,103 +323,112 @@ export function RegisterMcpDialog({
 
   /** 提交全流程（Task 9：兜底横幅「去授权」在 OAuth 态也走这条——先存设置再授权） */
   const submitFlow = async (): Promise<void> => {
-    if (!valid) return;
-    const trimmedName = name.trim();
-    const targetName = edit ? edit.name : trimmedName;
-    // Task 8：镜像校验先行——OAuth 模式且有错 → 落字段下方并返回（不发任何请求，含同名预检）。
-    // 返回前清掉旧的表单级错误：字段级红字才是可操作的，两路错误不同现
-    if (authMode === 'oauth') {
-      const fieldErrors = validateMcpOAuthDraft(oauthDraft);
-      if (Object.keys(fieldErrors).length > 0) {
-        setOauthErrors(fieldErrors);
-        setError(null);
-        return;
-      }
-      setOauthErrors({});
-    }
-    if (!activeWorkspaceId) { setError({ kind: 'general', message: '未激活的工作空间，无法启动 MCP' }); return; }
-    // 一段态先做同名预检（与 JSON 导入流同手法）；list 失败不阻塞（主进程覆盖语义兜底）。
-    // 编辑模式跳过——UPDATE 语义即覆盖自身条目，不存在「覆盖他人」歧义。
-    // 本会话刚注册成功的名字也跳过（兜底/授权失败改完再点一次即可，预览口径）；
-    // 用户改名后重新按「是否有同名」预检
-    if (!edit && overwriteWarning === null && trimmedName !== registeredInSessionRef.current) {
-      try {
-        const installed = await ipc.resource.list({ type: 'mcp' });
-        const names = new Set(installed.map((i) => i.slug));
-        if (names.has(trimmedName)) { setOverwriteWarning(trimmedName); return; }
-      } catch { /* 预检失败放行 */ }
-    }
-    setSubmitting(true);
-    setError(null);
-    setNeedsAuth(false);
+    // 防重入（评审轮 1）：submitting 在预检 await 之后才置 true，底部按钮在那之前未禁用。
+    // 守卫在入口同步置位、包住全函数体（四个提前 return 都在 try 内），finally 清零；
+    // 底部按钮与横幅「去授权」共用这一道
+    if (submitBusyRef.current) return;
+    submitBusyRef.current = true;
     try {
-      const parsedArgs = argsText.split('\n').map((s) => s.trim()).filter(Boolean);
-      const payload = transport === 'http'
-        ? {
-            version: version.trim() || undefined,
-            command: '',
-            transport: 'streamable_http' as const,
-            url: url.trim(),
-            headers: rowsToRecord(headerRows),
-          }
-        : {
-            version: version.trim() || undefined,
-            command: command.trim(),
-            args: parsedArgs,
-            env: rowsToRecord(envRows),
-            cwd: cwd.trim() || undefined,
-          };
-      if (edit) {
-        await ipc.resource.updateMcpEntry(edit.name, payload);
-      } else {
-        await ipc.resource.registerMcp({ name: trimmedName, ...payload });
-        // 注册成功即记住：本会话内对该名的再提交免同名预检（见上）
-        registeredInSessionRef.current = trimmedName;
-      }
-      // Task 8：OAuth 预注册设置随表单一次保存（注册/覆盖成功之后、启动之前）。
-      // 传输门是纵深防御：switchTransport 切回本地已复位 OAuth 态，这里再挡一道。
-      // 草稿全空（选了 OAuth 但什么都没填）不保存；保存被拒 → OAuth 错误块、不启动
-      if (transport === 'http' && authMode === 'oauth' && !draftIsBlank(oauthDraft)) {
-        try {
-          await ipc.oauth.setMcpClientConfig(targetName, draftToInput(oauthDraft));
-        } catch (err) {
-          setError({ kind: 'oauth', message: (err as Error).message });
+      if (!valid) return;
+      const trimmedName = name.trim();
+      const targetName = edit ? edit.name : trimmedName;
+      // Task 8：镜像校验先行——OAuth 模式且有错 → 落字段下方并返回（不发任何请求，含同名预检）。
+      // 返回前清掉旧的表单级错误：字段级红字才是可操作的，两路错误不同现
+      if (authMode === 'oauth') {
+        const fieldErrors = validateMcpOAuthDraft(oauthDraft);
+        if (Object.keys(fieldErrors).length > 0) {
+          setOauthErrors(fieldErrors);
+          setError(null);
           return;
         }
+        setOauthErrors({});
       }
-      // 组⑤：禁用态编辑保存后跳过预热（mcp.start 对禁用条目会抛「已禁用」）
-      if (edit && !editEnabled) {
+      if (!activeWorkspaceId) { setError({ kind: 'general', message: '未激活的工作空间，无法启动 MCP' }); return; }
+      // 一段态先做同名预检（与 JSON 导入流同手法）；list 失败不阻塞（主进程覆盖语义兜底）。
+      // 编辑模式跳过——UPDATE 语义即覆盖自身条目，不存在「覆盖他人」歧义。
+      // 本会话刚注册成功的名字也跳过（兜底/授权失败改完再点一次即可，预览口径）；
+      // 用户改名后重新按「是否有同名」预检
+      if (!edit && overwriteWarning === null && trimmedName !== registeredInSessionRef.current) {
+        try {
+          const installed = await ipc.resource.list({ type: 'mcp' });
+          const names = new Set(installed.map((i) => i.slug));
+          if (names.has(trimmedName)) { setOverwriteWarning(trimmedName); return; }
+        } catch { /* 预检失败放行 */ }
+      }
+      setSubmitting(true);
+      setError(null);
+      setNeedsAuth(false);
+      try {
+        const parsedArgs = argsText.split('\n').map((s) => s.trim()).filter(Boolean);
+        const payload = transport === 'http'
+          ? {
+              version: version.trim() || undefined,
+              command: '',
+              transport: 'streamable_http' as const,
+              url: url.trim(),
+              headers: rowsToRecord(headerRows),
+            }
+          : {
+              version: version.trim() || undefined,
+              command: command.trim(),
+              args: parsedArgs,
+              env: rowsToRecord(envRows),
+              cwd: cwd.trim() || undefined,
+            };
+        if (edit) {
+          await ipc.resource.updateMcpEntry(edit.name, payload);
+        } else {
+          await ipc.resource.registerMcp({ name: trimmedName, ...payload });
+          // 注册成功即记住：本会话内对该名的再提交免同名预检（见上）
+          registeredInSessionRef.current = trimmedName;
+        }
+        // Task 8：OAuth 预注册设置随表单一次保存（注册/覆盖成功之后、启动之前）。
+        // 传输门是纵深防御：switchTransport 切回本地已复位 OAuth 态，这里再挡一道。
+        // 草稿全空（选了 OAuth 但什么都没填）不保存；保存被拒 → OAuth 错误块、不启动
+        if (transport === 'http' && authMode === 'oauth' && !draftIsBlank(oauthDraft)) {
+          try {
+            await ipc.oauth.setMcpClientConfig(targetName, draftToInput(oauthDraft));
+          } catch (err) {
+            setError({ kind: 'oauth', message: (err as Error).message });
+            return;
+          }
+        }
+        // 组⑤：禁用态编辑保存后跳过预热（mcp.start 对禁用条目会抛「已禁用」）
+        if (edit && !editEnabled) {
+          onSuccess();
+          onClose();
+          return;
+        }
+        await ipc.mcp.start(activeWorkspaceId, targetName);
         onSuccess();
         onClose();
-        return;
-      }
-      await ipc.mcp.start(activeWorkspaceId, targetName);
-      onSuccess();
-      onClose();
-    } catch (err) {
-      const message = (err as Error).message;
-      // 401 → needs_reauth：原始报错（「MCP … 需要授权（HTTP 401）」）不再走红字（R9）。
-      // 非 401 失败仍走红字。判定口径沿用主进程文案「需要授权」/错误码 needs_reauth。
-      // Task 9 三分支（预览 v2 §2）：选了 OAuth 的远程注册自动发起授权；「无」兜底切到
-      // OAuth（横幅带提示、不自动授权）；stdio 无认证方式选择器，维持既有横幅
-      // （「去授权」走 envVar 重试——预注册设置与 stdio 无关，认证方式切了也不可见）
-      if (message.includes('需要授权') || message.includes('needs_reauth')) {
-        if (transport === 'http' && authMode === 'oauth') {
-          await autoAuthorize(targetName);
-        } else if (transport === 'http') {
-          // 兜底：没选 OAuth、服务器却要授权——自动切到 OAuth（草稿保持为空不预填）、
-          // 横幅说明原因；用户填好设置再提交，或直接点横幅「去授权」走自动注册
-          setAuthMode('oauth');
-          setNeedsAuth(true);
-          setAuthSwitched(true);
+      } catch (err) {
+        const message = (err as Error).message;
+        // 401 → needs_reauth：原始报错（「MCP … 需要授权（HTTP 401）」）不再走红字（R9）。
+        // 非 401 失败仍走红字。判定口径沿用主进程文案「需要授权」/错误码 needs_reauth。
+        // Task 9 三分支（预览 v2 §2）：选了 OAuth 的远程注册自动发起授权；「无」兜底切到
+        // OAuth（横幅带提示、不自动授权）；stdio 无认证方式选择器，维持既有横幅
+        // （「去授权」走 envVar 重试——预注册设置与 stdio 无关，认证方式切了也不可见）
+        if (message.includes('需要授权') || message.includes('needs_reauth')) {
+          if (transport === 'http' && authMode === 'oauth') {
+            await autoAuthorize(targetName);
+          } else if (transport === 'http') {
+            // 兜底：没选 OAuth、服务器却要授权——自动切到 OAuth（草稿保持为空不预填）、
+            // 横幅说明原因；用户填好设置再提交，或直接点横幅「去授权」走自动注册
+            setAuthMode('oauth');
+            setNeedsAuth(true);
+            setAuthSwitched(true);
+          } else {
+            setNeedsAuth(true);
+          }
         } else {
-          setNeedsAuth(true);
+          setError({ kind: 'general', message });
         }
-      } else {
-        setError({ kind: 'general', message });
+      } finally {
+        setSubmitting(false);
       }
     } finally {
-      setSubmitting(false);
+      submitBusyRef.current = false;
     }
   };
 
@@ -410,9 +440,11 @@ export function RegisterMcpDialog({
   /** 401 横幅「去授权」（非 OAuth 态）：就地发起授权（复用连接直接重试启动，否则开授权等待框） */
   const authorizeAndRetry = async (): Promise<void> => {
     if (authorizeRetryBusyRef.current) return;
-    authorizeRetryBusyRef.current = true;
+    // 无活动工作空间是纯前置条件，不占用锁：先判再置位（评审轮 1——否则该 return
+    // 留下 busy=true，后续 autoAuthorize / 本函数在同周期内全部 no-op）
     const targetName = edit ? edit.name : name.trim();
     if (!activeWorkspaceId) { setError({ kind: 'general', message: '未激活的工作空间，无法启动 MCP' }); return; }
+    authorizeRetryBusyRef.current = true;
     try {
       const result = await ipc.oauth.beginAuthorizationForMcp(targetName, oauthEnvVar?.trim() || null);
       if (result.existingConnectionId) {
@@ -531,6 +563,8 @@ export function RegisterMcpDialog({
                     aria-label="认证方式"
                   />
                 </div>
+                {/* 裁定 R22：错误块紧跟认证方式行、在字段组之前（预览 v2 §2） */}
+                {inlineOAuthError && error?.kind === 'oauth' && <OAuthErrorBlock message={error.message} />}
                 {authMode === 'oauth' && (
                   <McpOAuthFieldSet
                     draft={oauthDraft}
@@ -581,8 +615,10 @@ export function RegisterMcpDialog({
             }}
           />
         )}
-        {/* Task 8：错误分两路——OAuth 设置保存被拒走多行错误块；其余保持既有单行红字 */}
-        {error?.kind === 'oauth' && <OAuthErrorBlock message={error.message} />}
+        {/* Task 8：错误分两路——OAuth 设置保存被拒走多行错误块；其余保持既有单行红字。
+            R22：远程未绑定 OAuth 态的错误块已上移到认证方式行下（inlineOAuthError），
+            此处只兜其余形态（已绑定编辑态 / stdio / 认证方式为「无」） */}
+        {error?.kind === 'oauth' && !inlineOAuthError && <OAuthErrorBlock message={error.message} />}
         {error?.kind === 'general' && <div className="text-status-error text-sm">{error.message}</div>}
         <div className="flex gap-2 justify-end mt-2">
           <Button variant="ghost" type="button" onClick={onClose}>取消</Button>
