@@ -31,7 +31,8 @@
 //   代际 → 回合归还即销毁且不入任何表
 // C dispose 撞上在途重配置：重算挂在闸门上时销毁作用域 → 放开后早退（不回写
 //   scopeConfigs、不动已销毁的池）、晚到的子进程被终态池 kill
-// D grep 锁：十个被删符号在 electron/src 与 electron/tests 零引用
+// D grep 锁：十一个被删符号（含 pendingRespawn）与 `__…[Rr]espawn…ForTest` 后门
+// 形态在 electron/src 与 electron/tests 非注释行零引用
 // E 同键并发两次重配置：终态 = 第二次的配置、代际 2、池里无代际 0/1 条目
 //   （team-capability-reconfigure.test.ts 已锁串行次序与「后发起者赢」，本文件补
 //   池内容物断言）
@@ -119,8 +120,9 @@ const { fake, spawned, spawnEntered, spawnOverrides, ipcHandlers, mockSend, star
     mockSend: vi.fn<(channel: string, payload?: unknown) => void>(),
     // buildMemberRuntimeOpts 闸门（缺口 C / E / F）：gates 队列非空时每次重算按序
     // 消费一个闸门、算完 opts 后挂起不落定（模拟 resolveApiKey / buildSpawnOpts 慢）；
-    // failFor 定向抛错（缺口 F 的「重算失败只 warn」）；entered / computed 记录每次
-    // 重算的进入与快照。缺省（队列空且 failFor 空）逐字透传真实现。
+    // failFor 定向抛错且**一次性**（抛一次后自动清空——缺口 F 的「r1 失败、排在其后
+    // 的 r2 成功」需要后继重算读到恢复后的状态）；entered / computed 记录每次重算的
+    // 进入与快照。缺省（队列空且 failFor 空）逐字透传真实现。
     startChainGate: {
       gates: [] as Promise<void>[],
       entered: { n: 0 },
@@ -179,7 +181,10 @@ vi.mock('../../src/main/agent/start-chain', async (importOriginal) => {
     buildMemberRuntimeOpts: async (instanceId: string, teamId: string | null) => {
       startChainGate.entered.n += 1;
       if (startChainGate.failFor && startChainGate.failFor.teamId === teamId) {
-        throw new Error(startChainGate.failFor.message);
+        // 一次性：清空后再抛——排队在同一链位上的后继重算读到恢复后的状态
+        const message = startChainGate.failFor.message;
+        startChainGate.failFor = null;
+        throw new Error(message);
       }
       const opts = await actual.buildMemberRuntimeOpts(instanceId, teamId);
       startChainGate.computed.push(opts as unknown as Record<string, unknown>);
@@ -220,7 +225,6 @@ import type { AgentRuntimeOpts } from '../../src/main/agent/runtime-config';
 import type { AgentDefinition } from '../../src/main/agent/types';
 
 // 注册一次即可；用例从 ipcHandlers Map 取回调（缺口 A 只需 workspace 的 allocation 通道）
-let registerWorkspaceHandlers: () => void;
 let registerAllocationHandlers: () => void;
 
 const tmpRoot = path.join(os.tmpdir(), `ap-cfg-generation-${Date.now()}-${process.pid}`);
@@ -364,7 +368,6 @@ let roundSeq = 0;
 beforeAll(async () => {
   // 动态 import：vi.mock 提升在静态 import 之前生效
   const wsMod = await import('../../src/main/workspace/ipc.handlers');
-  registerWorkspaceHandlers = wsMod.registerWorkspaceHandlers;
   registerAllocationHandlers = wsMod.registerAllocationHandlers;
 });
 
@@ -385,7 +388,6 @@ beforeEach(async () => {
   startChainGate.failFor = null;
   warnSpy.mockClear();
   __clearRuntimeRegistryForTest();
-  registerWorkspaceHandlers();
   registerAllocationHandlers();
 });
 
@@ -449,7 +451,11 @@ describe('缺口 A（D11）：工作空间能力分配增删触发重配置', ()
     // m2 基础作用域：同样吃到工作空间分配
     const cfgBase2 = findCfg(m2, null)!;
     expect(cfgBase2.mcpNames).toContain('github');
-    // 离线成员零动作：没有任何 spawn 落在 m3；电平保持 0
+    // 离线成员零动作：没有任何 spawn 落在 m3；电平保持 0。
+    // 合取锁说明（评审更正）：m3 没有任何在册作用域，单看本断言无区分度——任何
+    // 枚举口径下它都是零动作；它的锁力来自与「两个在线成员各自作用域都拿到新配置
+    // + runner 对象不变」的合取——合起来才排除「退回停机重建」「把离线成员也拉起」
+    // 一类变异，不锁「枚举清单漏掉 last_running 过滤」本身
     expect(spawned.some((r) => cfgOf(r).instanceId === m3)).toBe(false);
     expect(lastRunningOf(m3)).toBe(0);
     // 池内重配置不重建运行时：三个 runner 对象不变
@@ -535,6 +541,7 @@ describe('缺口 B（旧代际泄漏专项）：借出的旧代际子进程全�
     const borrowedRec = spawned.find((r) => (r.child as unknown) === borrowed.child);
     expect(borrowedRec).toBeDefined();
     expect(cfgOf(borrowedRec!).skills?.map((s) => s.slug)).toContain('code-review');
+    expect(c0.killCalls).toBe(0); // 探针借出全程 C0 未被杀（防「acquire 直接销毁在用旧代际」的实现靠下面 ≥1 蒙混）
     pool.release(borrowed); // 探针借出即还（release = v1 销毁语义，不占常驻表）
 
     // 回合 1 收尾：C0 归还 → 旧代际即销毁，且不入任何表
@@ -608,7 +615,7 @@ describe('缺口 C：dispose 撞上在途重配置', () => {
 });
 
 describe('缺口 D（grep 锁）：被删的归零边沿换芯机制符号零引用', () => {
-  it('十个被删符号在 electron/src 与 electron/tests 非注释行零引用（本文件除外）', () => {
+  it('十一个被删符号与测试后门形态在 electron/src 与 electron/tests 非注释行零引用（本文件除外）', () => {
     const ROOTS = [path.resolve(__dirname, '../../src'), path.resolve(__dirname, '..')];
     const SELF = path.resolve(__filename);
     /** 递归收集 .ts 文件（绝对路径） */
@@ -621,18 +628,23 @@ describe('缺口 D（grep 锁）：被删的归零边沿换芯机制符号零引
       return out;
     };
     // 被删符号（2026-12-02 设计 §3.4「删除的机制」+ D8 删除的默认 agent 重启函数）
+    // + 测试后门形态（§3.4「及其测试后门」——`__xxxRespawnForTest` 类注入口一并零引用；
+    //   正则形扫描与字面量清单分开跑，`pendingRespawn` 不是 `pendingScopeRespawn`
+    //   的子串，需单列）
     const SYMBOLS = [
       'requestRespawnAfterIdle',
       'requestRespawnForTeamScopes',
       'drainRespawnQueue',
       'respawnScopeNow',
       'pendingScopeRespawn',
+      'pendingRespawn',
       'respawnWindows',
       'lastMemberStops',
       'stopEpoch',
       'restartDefaultAgentInstance',
       'stopRunningInstancesByDefinition',
     ];
+    const PATTERNS: RegExp[] = [/__\w*[Rr]espawn\w*ForTest/];
     const files = ROOTS.flatMap((r) => collect(r)).sort();
     // 扫描面健全性：两棵树确实被覆盖（防止目录走错让本锁空转成假绿）
     const srcFiles = files.filter((f) => f.startsWith(path.resolve(__dirname, '../../src')));
@@ -652,6 +664,12 @@ describe('缺口 D（grep 锁）：被删的归零边沿换芯机制符号零引
         for (const sym of SYMBOLS) {
           if (rawLine.includes(sym)) {
             violations.push(`${rel}:${i + 1} 出现被删符号 ${sym} → ${t}`);
+          }
+        }
+        for (const re of PATTERNS) {
+          const hit = re.exec(rawLine);
+          if (hit) {
+            violations.push(`${rel}:${i + 1} 出现被删机制测试后门 ${hit[0]} → ${t}`);
           }
         }
       }
@@ -717,7 +735,7 @@ describe('缺口 E：同键并发两次重配置的终态', () => {
 });
 
 describe('缺口 F：重算失败只 warn、不断链', () => {
-  it('单作用域重算抛错 → 不上抛、warn 留痕一次、其余作用域照常；同键后继重配置正常执行', async () => {
+  it('单作用域重算抛错 → 不上抛、warn 留痕一次、其余作用域照常；排队在失败环之后的同键后继不被吞掉', async () => {
     // m1 三个活作用域：基础 + 甲队（将失败）+ 乙队（应照常重配置）
     const T2 = createTeam(WS, '乙队', '🌊', [m1, m2], m1).id;
     addTeamCapability(T2, 'skill', 'code-review');
@@ -737,7 +755,8 @@ describe('缺口 F：重算失败只 warn、不断链', () => {
       [t2Key, agentRunners.get(t2Key)],
     ]);
 
-    // 甲队作用域的重算定向抛错（模拟 def 的 provider 行被删）
+    // 甲队作用域的重算定向抛错（模拟 def 的 provider 行被删；failFor 一次性——
+    // 抛一次后自动清空，排在后面的同键重算读到恢复后的状态）
     startChainGate.failFor = { teamId: T1, message: '供应商行已被删除（测试注入）' };
     const mark = spawned.length;
     // 不上抛：成员级重配置把单作用域失败吞在 warn 里（D3）
@@ -763,15 +782,30 @@ describe('缺口 F：重算失败只 warn、不断链', () => {
     expect(agentRunners.get(t1Key)).toBe(runnersBefore.get(t1Key));
     expect(agentRunners.get(t2Key)).toBe(runnersBefore.get(t2Key));
 
-    // 链上后继：撤销注入后再对同一（失败过的）键重配置 → 正常执行（失败环不断链）
-    startChainGate.failFor = null;
+    // 排队在失败环之后的同键后继（「失败环不断链」的正题——上面成员级循环里每个
+    // 作用域的链位已随 finally 拆除，这里必须让 r2 真正排进 r1 的链位才算数）：
+    // 再注入一次一次性 failFor，同键同步连发——r1 读到失败状态（抛错、自清），
+    // r2 经 scopeReconfigureChains 串行排队到 r1 落定之后重算成功。若实现把 catch
+    // 挪出 doReconfigureScope（run reject 沿链传播），r2 的 .then 跳根本不执行——
+    // entered 不会 +2、spawn 不会 +1，Promise.all 直接 reject，本用例红
+    startChainGate.failFor = { teamId: T1, message: '供应商行已被删除（测试注入）' };
     addTeamCapability(T1, 'mcp', 'github');
     const mark2 = spawned.length;
-    await reconfigureScopeRuntime({ instanceId: m1, teamId: T1 });
+    const warnBeforePair = reconfigWarnCount();
+    const enteredBeforePair = startChainGate.entered.n;
+    const r1 = reconfigureScopeRuntime({ instanceId: m1, teamId: T1 });
+    const r2 = reconfigureScopeRuntime({ instanceId: m1, teamId: T1 });
+    await expect(Promise.all([r1, r2])).resolves.toBeDefined();
+    // r1（失败）与 r2（成功）都真正进了重算——后者证明链没被失败环吞掉
+    expect(startChainGate.entered.n).toBe(enteredBeforePair + 2);
+    // r1 失败不孵（零补预热）、r2 成功补预热恰一条，配置为恢复后的新读（含 github）
     await vi.waitFor(() => expect(spawned.length).toBe(mark2 + 1), { timeout: 5000 });
     const cfgT1 = findCfg(m1, T1)!;
     expect(cfgT1.mcpNames).toContain('github');
     expect(cfgT1.teamId).toBe(T1);
-    expect(reconfigWarnCount()).toBe(1); // 后继成功不再追加失败留痕
+    // 失败留痕：这一对连发里恰 r1 一次（r2 成功零追加）；全用例累计两次
+    //（成员级一次 + 本段 r1 一次）
+    expect(reconfigWarnCount()).toBe(warnBeforePair + 1);
+    expect(reconfigWarnCount()).toBe(2);
   });
 });
