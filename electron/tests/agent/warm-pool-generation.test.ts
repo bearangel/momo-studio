@@ -1,0 +1,209 @@
+// electron/tests/agent/warm-pool-generation.test.ts
+//
+// WarmPool 配置代际测试（设计 docs/specs/2026-12-02-warm-pool-config-generation-design.md
+// §3.1、§7 锁 1–5）：reconfigure 同步抬代际 → 等在途 warming → 清旧代际且未被借出的
+// 预热 / 常驻条目 → 后台补预热；destroyAll 终态化（晚到 child 立即 kill、acquire 抛错）。
+// 不调 reconfigure 时行为与改动前一致——既有 warm-pool*.test.ts 全绿是硬门槛（锁 7）。
+// 夹具照既有 warm-pool 测试：注入假 spawn 返回假 child，kill 用 vi.fn() 记录；
+// 没有任何用例真的 spawn 子进程。
+
+import { describe, it, expect, vi } from 'vitest';
+import { WarmPool, type WarmRuntime } from '../../src/main/agent/warm-pool';
+import type { ChildProcess } from 'node:child_process';
+
+/** 构造 mock 子进程——只暴露 WarmPool 用到的接口（默认存活），kill 用 vi.fn() 记录 */
+function fakeChild(): ChildProcess {
+  const c = {
+    kill: vi.fn(),
+    pid: 12345,
+    on: vi.fn(),
+    off: vi.fn(),
+    send: vi.fn(),
+    // 真实 fork 语义：运行中 exitCode 为 null、IPC connected 为 true
+    connected: true,
+    exitCode: null,
+  };
+  return c as unknown as ChildProcess;
+}
+
+/** 手控 spawn 队列：第 n 次调用挂在第 n 个 gate 上，测试精确控制子进程何时孵出 */
+function gatedSpawn() {
+  const calls: Array<{ child: ChildProcess; open: () => void }> = [];
+  const spawn = vi.fn((): Promise<ChildProcess> => {
+    let open!: () => void;
+    const done = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const child = fakeChild();
+    calls.push({ child, open });
+    return done.then(() => child);
+  });
+  return { spawn, calls };
+}
+
+describe('WarmPool 配置代际', () => {
+  // 设计 §7 锁 1：reconfigure 杀空闲旧代际（预热 + 未借出常驻）、代际同步 +1、后台补新代际
+  it('锁 1：reconfigure 杀空闲旧代际（预热 + 未借出常驻），代际同步 +1，后台补新代际', async () => {
+    const g = gatedSpawn();
+    const pool = new WarmPool({ poolSize: 2, spawn: g.spawn });
+    const w = pool.warm('agent-a'); // 预热 2 个（gen 0）
+    g.calls[0]!.open();
+    g.calls[1]!.open();
+    await w;
+    expect(pool.size('agent-a')).toBe(2);
+    // 常驻 1 个（未借出，gen 0）——手搓字面量直接入表，不经过 acquire（免 replenish 噪声）
+    const residentRt: WarmRuntime = {
+      child: fakeChild(),
+      spawnedAt: Date.now(),
+      agentId: 'agent-a',
+      generation: 0,
+    };
+    pool.releaseResident('agent-a', residentRt);
+    expect(pool.residentCount()).toBe(1);
+
+    await pool.reconfigure();
+    expect(pool.currentGeneration).toBe(1);
+    // 三者 kill 各被调 1 次：两个预热条目 + 未借出常驻
+    expect(g.calls[0]!.child.kill).toHaveBeenCalledTimes(1);
+    expect(g.calls[1]!.child.kill).toHaveBeenCalledTimes(1);
+    expect(residentRt.child.kill).toHaveBeenCalledTimes(1);
+    // 后台补预热完成 → 池里有新代际条目，acquire 拿到 gen 1
+    g.calls[2]!.open();
+    g.calls[3]!.open();
+    await vi.waitFor(() => expect(pool.size('agent-a')).toBe(2));
+    const rt = await pool.acquire('agent-a');
+    expect(rt.generation).toBe(1);
+    pool.destroyAll();
+  });
+
+  // 设计 §7 锁 2 前半：acquire 只发当前代际；旧代际预热条目被销毁而非发出
+  it('锁 2：acquire 只发当前代际——旧代际预热条目被销毁而非发出（补预热未完成时现孵新代际）', async () => {
+    const g = gatedSpawn();
+    const pool = new WarmPool({ poolSize: 1, spawn: g.spawn });
+    const w = pool.warm('agent-a');
+    g.calls[0]!.open();
+    await w;
+    expect(pool.size('agent-a')).toBe(1);
+
+    // reconfigure：同步抬代际 → 清旧代际（k0 被 kill）→ 后台补预热（spawn #2 挂着不放开）
+    await pool.reconfigure();
+    expect(pool.currentGeneration).toBe(1);
+    expect(g.calls[0]!.child.kill).toHaveBeenCalledTimes(1); // 旧代际预热条目被销毁
+    expect(g.calls.length).toBe(2); // 后台补预热已发起但未完成
+
+    // 补预热未完成 → acquire 现孵新代际（spawn #3），旧代际条目未被发出
+    const p = pool.acquire('agent-a');
+    expect(g.calls.length).toBe(3);
+    g.calls[2]!.open();
+    const rt = await p;
+    expect(rt.generation).toBe(1);
+    expect(rt.child).toBe(g.calls[2]!.child);
+    expect(rt.child).not.toBe(g.calls[0]!.child);
+    pool.destroyAll();
+  });
+
+  // 设计 §7 锁 2 后半：旧代际且 inUse 的常驻条目被跳过而非销毁（在跑回合不受 reconfigure 影响）
+  it('锁 2b：旧代际且在用（inUse）的常驻条目被跳过——不销毁、不外发，归还时才按代际销毁', async () => {
+    const g = gatedSpawn();
+    const pool = new WarmPool({ spawn: g.spawn });
+    const first = pool.acquire('agent-a'); // 冷启动 k0（gen 0，挂在 gate 上）
+    g.calls[0]!.open();
+    const rt0 = await first;
+    // 等 acquire 触发的 replenish 入池（spawn #2），保持后续 spawn 计数确定
+    await vi.waitFor(() => expect(g.calls.length).toBe(2));
+    g.calls[1]!.open();
+    await vi.waitFor(() => expect(pool.size('agent-a')).toBe(1));
+    pool.releaseResident('agent-a', rt0); // 入常驻表（inUse = false）
+    const borrowed = await pool.acquire('agent-a'); // 借出 k0（inUse = true）
+    expect(borrowed.child).toBe(rt0.child);
+
+    await pool.reconfigure(); // gen→1：池中 k1（旧代际）被清；k0 在借 → 跳过不杀
+    expect(rt0.child.kill).not.toHaveBeenCalled(); // 在跑回合的子进程未被 kill
+    expect(pool.residentCount()).toBe(1); // 在借条目保留在表（既有锁语义）
+
+    // 再 acquire：常驻旧代际且在借 → 跳过（不外发 k0）；池空 → 现孵新代际
+    const p = pool.acquire('agent-a');
+    expect(g.calls.length).toBe(4); // calls[2]=后台补预热（挂起）、calls[3]=现孵冷启动
+    g.calls[3]!.open();
+    const next = await p;
+    expect(next.generation).toBe(1);
+    expect(next.child).not.toBe(rt0.child);
+    expect(rt0.child.kill).not.toHaveBeenCalled(); // 仍未被销毁
+    expect(pool.residentCount()).toBe(1); // 旧条目仍在表且未被销毁
+    pool.destroyAll();
+  });
+
+  // 设计 §7 锁 3：releaseResident 按代际——旧代际归还即销毁；新代际入表且 inUse 复位
+  it('锁 3：releaseResident 按代际——旧代际归还即销毁不入表；新代际入表且 inUse 为假', async () => {
+    const g = gatedSpawn();
+    const pool = new WarmPool({ spawn: g.spawn });
+    const first = pool.acquire('agent-a'); // 冷启动 k0（gen 0，挂在 gate 上）
+    g.calls[0]!.open();
+    const old = await first;
+    await vi.waitFor(() => expect(g.calls.length).toBe(2));
+    g.calls[1]!.open();
+    await vi.waitFor(() => expect(pool.size('agent-a')).toBe(1));
+    await pool.reconfigure(); // gen→1；池中 k1 被清；k0 由调用方持有、不受影响
+    expect(g.calls[1]!.child.kill).toHaveBeenCalledTimes(1);
+
+    pool.releaseResident('agent-a', old); // 旧代际（gen 0）归还 → 直接销毁
+    expect(old.child.kill).toHaveBeenCalledTimes(1);
+    expect(pool.residentCount()).toBe(0); // 不入表
+
+    // 新代际：池已被清空、后台补预热未放开 → acquire 现孵 gen 1
+    const p = pool.acquire('agent-a');
+    expect(g.calls.length).toBe(4); // calls[2]=后台补预热（挂起）、calls[3]=冷启动
+    g.calls[3]!.open();
+    const fresh = await p;
+    expect(fresh.generation).toBe(1);
+    pool.releaseResident('agent-a', fresh); // 新代际 → 入表
+    expect(pool.residentCount()).toBe(1);
+    expect(fresh.child.kill).not.toHaveBeenCalled();
+
+    // 「inUse 为假」的行为学证明：放开后台补预热（避免下次 reconfigure 等在途 fill），
+    // 再抬一次代际——未被借出的旧代际常驻必被 reconfigure 清掉
+    g.calls[2]!.open();
+    await vi.waitFor(() => expect(pool.size('agent-a')).toBe(1));
+    await pool.reconfigure(); // gen→2
+    expect(fresh.child.kill).toHaveBeenCalledTimes(1);
+    expect(pool.residentCount()).toBe(0);
+    pool.destroyAll();
+  });
+
+  // 设计 §7 锁 4：在途 warm() 晚于代际自增孵出的 child 标旧代际，被 reconfigure 清掉
+  it('锁 4：在途 warm 晚于代际自增孵出的 child 标旧代际——reconfigure 等在途 warming 后清掉', async () => {
+    const g = gatedSpawn();
+    const pool = new WarmPool({ poolSize: 1, spawn: g.spawn });
+    void pool.warm('agent-a'); // spawn #0 挂起（在途 warming）
+    await vi.waitFor(() => expect(g.calls.length).toBe(1));
+    const rec = pool.reconfigure(); // gen→1；等在途 warming（挂在 spawn 上）
+    g.calls[0]!.open(); // 放开 → child 孵出（spawn 开始时捕获的是 gen 0）
+    await rec; // reconfigure 等 fill 落定 → 清旧代际
+    expect(pool.currentGeneration).toBe(1);
+    expect(g.calls[0]!.child.kill).toHaveBeenCalledTimes(1); // 旧代际标记成立且被清
+    expect(pool.size('agent-a')).toBe(0); // 未留在池中
+
+    // 后台补预热（reconfigure 发起，spawn 开始时已是 gen 1）：放开后入池，acquire 拿到新代际
+    await vi.waitFor(() => expect(g.calls.length).toBe(2));
+    g.calls[1]!.open();
+    await vi.waitFor(() => expect(pool.size('agent-a')).toBe(1));
+    const rt = await pool.acquire('agent-a');
+    expect(rt.generation).toBe(1);
+    pool.destroyAll();
+  });
+
+  // 设计 §7 锁 5：destroyAll 终态——在途 warm 晚到的 child 被 kill 不入池；acquire 抛「已销毁」
+  it('锁 5：destroyAll 终态——在途 warm 晚到的 child 被 kill 不入池；acquire 抛「已销毁」', async () => {
+    const g = gatedSpawn();
+    const pool = new WarmPool({ poolSize: 1, spawn: g.spawn });
+    const w = pool.warm('agent-a'); // spawn #0 挂起
+    await vi.waitFor(() => expect(g.calls.length).toBe(1));
+    pool.destroyAll();
+    expect(pool.isDisposed).toBe(true);
+    g.calls[0]!.open(); // 放开 → 晚到 child
+    await w; // warm 静默落定：晚到 child 被 kill、不入池
+    expect(g.calls[0]!.child.kill).toHaveBeenCalledTimes(1);
+    expect(pool.size('agent-a')).toBe(0); // pools 为空
+    await expect(pool.acquire('agent-a')).rejects.toThrow(/已销毁/);
+  });
+});

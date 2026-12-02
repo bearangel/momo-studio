@@ -12,7 +12,9 @@
 //   - release()：v1 销毁该 runtime（不复用）；v2 可改为重置 + 归还
 //   - releaseResident(agentId, rt)：归还为常驻（不 kill，acquire 优先复用，
 //     上限 RESIDENT_CAP / 10min 空闲回收，spec §4.1/§4.2）
-//   - destroyAll()：进程退出或测试结束时清理所有 runtime
+//   - destroyAll()：进程退出或测试结束时清理所有 runtime（终态——之后不再孵化/外发）
+//   - reconfigure()：配置代际换芯（2026-12-02 设计 §3.1）——同步抬代际，清空闲
+//     旧代际条目，后台补预热；在跑回合借走的旧代际子进程归还时按代际销毁
 //
 // 并发安全（C4 修复）：
 //   - warm() 用 per-agentId in-flight Promise 去重——两个并发调用共享同一次
@@ -32,6 +34,8 @@ export interface WarmRuntime {
   child: ChildProcess;
   spawnedAt: number;
   agentId: string;
+  /** 配置代际：spawn 开始时从池的当前代际捕获（2026-12-02 设计 §3.1 规则 1） */
+  generation: number;
 }
 
 /** WarmPool 构造选项 */
@@ -73,17 +77,34 @@ export class WarmPool {
   private readonly pools = new Map<string, WarmRuntime[]>();
   /** agentId → 进行中的 warm 填充 Promise（C4：并发 warm 去重） */
   private readonly warming = new Map<string, Promise<void>>();
-  /** agentId → 常驻 runtime 条目（spec §4.1：releaseResident 入表，acquire 优先复用） */
+  /** agentId → 常驻 runtime 条目（spec §4.1：releaseResident 入表，acquire 优先复用）。
+   *  inUse = 该条目正被某个在跑回合借出（2026-12-02 设计 §3.1 规则 4）——借出条目
+   *  保留在表里（既有锁语义不变），reconfigure 据此跳过、不杀在跑回合的子进程；
+   *  release / evict 移除条目时标记随之清除 */
   private readonly residents = new Map<
     string,
-    { runtime: WarmRuntime; timer: NodeJS.Timeout }
+    { runtime: WarmRuntime; timer: NodeJS.Timeout; inUse: boolean }
   >();
   /** 常驻空闲超时（测试注入用 setResidentIdleMs 缩短） */
   private residentIdleMs = RESIDENT_IDLE_MS;
+  /** 当前配置代际——reconfigure() 抬升；每个条目按 spawn 开始时的代际标记（规则 1） */
+  private generation = 0;
+  /** 终态标记——destroyAll() 置真；终态池不再孵化 / 外发（2026-12-02 设计 §3.1 规则 5） */
+  private disposed = false;
 
   constructor(opts: WarmPoolOpts) {
     this.poolSize = opts.poolSize ?? DEFAULT_POOL_SIZE;
     this.spawn = opts.spawn;
+  }
+
+  /** 当前代际（测试可读） */
+  get currentGeneration(): number {
+    return this.generation;
+  }
+
+  /** 是否已 dispose（`destroyAll()` 之后恒真；测试可读） */
+  get isDisposed(): boolean {
+    return this.disposed;
   }
 
   /**
@@ -94,6 +115,7 @@ export class WarmPool {
    * 总 spawn 次数收敛到「缺口数」而非「缺口数 × 并发数」。
    */
   async warm(agentId: string): Promise<void> {
+    if (this.disposed) return; // 终态池（规则 5）：不再孵化新子进程
     const inFlight = this.warming.get(agentId);
     if (inFlight) return inFlight;
 
@@ -101,6 +123,10 @@ export class WarmPool {
       const pool = this.pools.get(agentId) ?? [];
       const need = this.poolSize - pool.length;
       if (need <= 0) return;
+      // 规则 1（设计 §3.1）：代际在 spawn 开始时捕获——reconfigure 抬代际后，
+      // 在途预热子进程即便晚于自增才孵出，也带旧代际标记（reconfigure 等在途
+      // warming 落定后统一清掉，不会漏）
+      const gen = this.generation;
       // 并发 spawn（2026-11-09 Windows 性能修复）：原实现 while + await 串行，
       // 每个 runtime 子进程 boot 的墙钟线性叠加（实测单次 ~11s ⇒ 池预热 22s+）。
       // 并发填充后墙钟 ≈ 最慢一个子进程。
@@ -109,12 +135,30 @@ export class WarmPool {
       const results = await Promise.allSettled(
         Array.from({ length: need }, () => this.spawn(agentId)),
       );
+      if (this.disposed) {
+        // 规则 5：await 之后复核 disposed——池已终态时晚到的 child 立即 kill、
+        // 不入池；静默 resolve（池已丢弃，spawn 失败原因无人关心）
+        for (const r of results) {
+          if (r.status === 'fulfilled') {
+            try {
+              r.value.kill();
+            } catch {
+              // 忽略——见 release()
+            }
+          }
+        }
+        return;
+      }
+      // await 之后重读在册数组：期间 reconfigure / evict 可能已用过滤后的新数组
+      // 覆盖 Map（pools.set）——继续写捕获时的旧引用会把已清掉的条目「复活」回
+      // 池中（2026-12-02 设计 §6「旧代际子进程泄漏」防线）
+      const live = this.pools.get(agentId) ?? [];
       for (const r of results) {
         if (r.status !== 'fulfilled') continue;
-        pool.push({ child: r.value, spawnedAt: Date.now(), agentId });
+        live.push({ child: r.value, spawnedAt: Date.now(), agentId, generation: gen });
         // 每产出一条立即写回 Map：spawn 中途抛错时已产出的子进程
         // 仍留在池中（destroyAll 可达），不产生孤儿
-        this.pools.set(agentId, pool);
+        this.pools.set(agentId, live);
       }
       const failed = results.find((r) => r.status === 'rejected');
       if (failed) throw (failed as PromiseRejectedResult).reason;
@@ -137,6 +181,7 @@ export class WarmPool {
    * 调用后异步触发 replenish 把池补回 poolSize，调用方无需等待。
    */
   async acquire(agentId: string): Promise<WarmRuntime> {
+    if (this.disposed) throw new Error('WarmPool 已销毁'); // 规则 5：终态池不外发任何子进程
     const resident = this.residents.get(agentId);
     if (resident) {
       if (!isChildAlive(resident.runtime.child)) {
@@ -148,6 +193,20 @@ export class WarmPool {
           agentId,
           pid: resident.runtime.child.pid,
         });
+      } else if (resident.runtime.generation !== this.generation) {
+        // 规则 2：旧代际且在跑回合正在用（inUse 为真）——只跳过、不销毁、不外发
+        //（在跑回合正在用这个子进程）；条目保留在表，归还时 releaseResident 按
+        // 代际销毁（设计 §6「reconfigure 误杀在跑回合」防线）
+        if (!resident.inUse) {
+          // 规则 2：旧代际且空闲——销毁并跳过（配置已过时，绝不外发）
+          clearTimeout(resident.timer);
+          this.residents.delete(agentId);
+          this.release(resident.runtime);
+          logger.warn('WarmPool 丢弃旧代际常驻 runtime（acquire 只发当前代际）', {
+            agentId,
+            pid: resident.runtime.child.pid,
+          });
+        }
       } else {
         // 常驻复用（终审 C1）：只解除空闲计时，**不重新武装**——计时器的唯一
         // 武装点是 releaseResident。回合借出期间无刷新点，重武装会让活跃回合
@@ -156,6 +215,7 @@ export class WarmPool {
         // 假失败。「借出后永不归还」的泄漏由 destroyAll/evict 兜底（已在案）。
         // 不 replenish：常驻本身已消除本 agent 的 spawn 延迟
         clearTimeout(resident.timer);
+        resident.inUse = true; // 规则 3：借出标记——reconfigure 据此跳过在跑回合
         return resident.runtime;
       }
     }
@@ -164,6 +224,15 @@ export class WarmPool {
       const rt = pool.pop()!;
       this.pools.set(agentId, pool);
       if (isChildAlive(rt.child)) {
+        if (rt.generation !== this.generation) {
+          // 规则 2：旧代际预热条目——销毁并跳过（新代际照旧），绝不外发
+          this.release(rt);
+          logger.warn('WarmPool 丢弃旧代际 warm runtime（acquire 只发当前代际）', {
+            agentId,
+            pid: rt.child.pid,
+          });
+          continue;
+        }
         this.replenishAsync(agentId);
         return rt;
       }
@@ -174,8 +243,19 @@ export class WarmPool {
       });
     }
     // 池空：fallback 立即 spawn（cold start；acquirer 自己承担延迟）
+    // 规则 1：代际在 spawn 开始时捕获——换配置后在途的冷启动 child 也带正确代际
+    const gen = this.generation;
     const child = await this.spawn(agentId);
-    const rt: WarmRuntime = { child, spawnedAt: Date.now(), agentId };
+    if (this.disposed) {
+      // 规则 5：await 之后复核 disposed——晚到的 child 立即 kill，绝不外发
+      try {
+        child.kill();
+      } catch {
+        // 忽略——见 release()
+      }
+      throw new Error('WarmPool 已销毁');
+    }
+    const rt: WarmRuntime = { child, spawnedAt: Date.now(), agentId, generation: gen };
     this.replenishAsync(agentId);
     return rt;
   }
@@ -207,6 +287,18 @@ export class WarmPool {
    * release 销毁（实施裁定 1：保内存上限，续跑靠冷启动 + history_prefix）。
    */
   releaseResident(agentId: string, runtime: WarmRuntime): void {
+    // 规则 4（设计 §3.1）：旧代际 runtime 归还即销毁——不放回常驻表。旧代际
+    // 子进程的配置已过时，复用会让下一回合跑在旧配置上（设计 §6「旧代际泄漏」
+    // 防线：换配置后在跑回合借走的子进程从这里收口）
+    if (runtime.generation !== this.generation) {
+      logger.info('旧代际 runtime 归还即销毁', {
+        agentId,
+        generation: runtime.generation,
+        currentGeneration: this.generation,
+      });
+      this.release(runtime);
+      return;
+    }
     if (this.residents.size >= RESIDENT_CAP) {
       this.release(runtime);
       logger.info('常驻上限已满，runtime 降级销毁', { agentId, cap: RESIDENT_CAP });
@@ -226,7 +318,7 @@ export class WarmPool {
       this.release(runtime);
     }, this.residentIdleMs);
     timer.unref?.();
-    this.residents.set(agentId, { runtime, timer });
+    this.residents.set(agentId, { runtime, timer, inUse: false }); // 规则 3：入表即复位借出标记
   }
 
   /** 当前常驻 runtime 数。测试 + 监控用。 */
@@ -266,9 +358,12 @@ export class WarmPool {
 
   /**
    * 销毁所有 warm runtime——进程退出或单元测试 teardown 时调用。
-   * 调用后所有池清空；后续 acquire 会触发 cold spawn。
+   * 调用后所有池清空；本池进入终态（规则 5，设计 D6）：在途 warm / replenish /
+   * acquire 晚到的子进程立即 kill 且不入池，acquire 抛「已销毁」。
    */
   destroyAll(): void {
+    // 终态标记先行——kill 循环期间孵出的晚到 child 也能被 await 后的复核拦住
+    this.disposed = true;
     for (const pool of this.pools.values()) {
       for (const rt of pool) {
         try {
@@ -292,10 +387,64 @@ export class WarmPool {
   }
 
   /**
+   * 换配置（2026-12-02 设计 §3.1 规则 5）：池内换芯，零等待、不杀在跑回合。
+   * 步骤：
+   *   1. 同步：generation += 1（第一行）——之后任何 acquire / warm 都不会再
+   *      产出或外发旧代际子进程（代际在 spawn 开始时捕获，规则 1）
+   *   2. 等在途的 warming（所有 agentId）——fill 落定后其条目才可达、可清；
+   *      不等会出现「清完又被旧代际 fill 写回」的漏清（设计 §6 风险防线）
+   *   3. 清掉**所有 agentId** 下旧代际且未被借出的预热条目与常驻条目（kill）；
+   *      在跑回合借走的常驻条目（inUse）不动——归还时 releaseResident 按代际销毁
+   *   4. 对所有 agentId 后台补预热（不等待，D7）——调用方拿到「代际已换」即可，
+   *      下一个回合若撞上空池就现孵
+   * 幂等：连续两次 reconfigure 只是代际再 +1。
+   */
+  async reconfigure(): Promise<void> {
+    // 第 1 步：同步抬代际——必须在任何异步步骤之前
+    this.generation += 1;
+    // 第 2 步：等在途 warming（allSettled：个别 fill 失败不阻塞换芯，失败原因
+    // 已由 warm() 的调用方各自拿到）
+    await Promise.allSettled([...this.warming.values()]);
+    if (this.disposed) return; // 等待期间被 destroyAll——终态池止步，不再清理 / 补预热
+    // 换芯时有活动条目的全部 agentId（含只有常驻 / 只有在途 warming 的）——第 4 步补预热用
+    const scopeIds = new Set<string>([
+      ...this.pools.keys(),
+      ...this.residents.keys(),
+      ...this.warming.keys(),
+    ]);
+    // 第 3 步：清旧代际且未被借出的条目（warming 已全部落定，此时清不会被写回）
+    for (const [agentId, pool] of this.pools) {
+      const next: WarmRuntime[] = [];
+      for (const rt of pool) {
+        if (rt.generation === this.generation) {
+          next.push(rt);
+        } else {
+          this.release(rt); // kill（release 对池条目只 kill，不动常驻表）
+        }
+      }
+      if (next.length !== pool.length) this.pools.set(agentId, next);
+    }
+    for (const resident of this.residents.values()) {
+      if (resident.runtime.generation !== this.generation && !resident.inUse) {
+        // release 自带「清计时器 + 移出常驻表 + kill」；在借条目（inUse）跳过
+        // 不杀，归还时 releaseResident 按代际销毁（设计 §6「误杀在跑回合」防线）
+        this.release(resident.runtime);
+      }
+    }
+    // 第 4 步：后台补预热（不等待）
+    for (const agentId of scopeIds) {
+      void this.warm(agentId).catch((err: unknown) => {
+        logger.warn('WarmPool reconfigure 后台补预热失败', { agentId, error: String(err) });
+      });
+    }
+  }
+
+  /**
    * 异步补充指定 agent 的池到 poolSize——不阻塞调用方。
    * 失败静默：spawn 失败的 runtime 不会入池，下次 acquire 时会再重试一次。
    */
   private replenishAsync(agentId: string): void {
+    if (this.disposed) return; // 规则 5：终态池不补预热
     void this.warm(agentId).catch(() => {
       // spawn 失败——下次 acquire 时再尝试
     });

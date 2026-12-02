@@ -107,7 +107,7 @@ describe('WarmPool 常驻表', () => {
     pool.setResidentIdleMs(10 * 60_000);
     const oldRt = await pool.acquire('agent-a');
     pool.releaseResident('agent-a', oldRt); // 旧条目 + 计时器 #1
-    const newRt: WarmRuntime = { child: fakeChild(), spawnedAt: Date.now(), agentId: 'agent-a' };
+    const newRt: WarmRuntime = { child: fakeChild(), spawnedAt: Date.now(), agentId: 'agent-a', generation: 0 };
     pool.releaseResident('agent-a', newRt); // 覆盖归还（计时器 #2）
     expect(pool.residentCount()).toBe(1);
     vi.advanceTimersByTime(10 * 60_001);
