@@ -56,18 +56,18 @@ function FieldShell({ id, label, error, hint, children }: {
 
 export function McpOAuthFieldSet(props: McpOAuthFieldSetProps): JSX.Element {
   const { draft, onChange, defaultCallbackUri, errors, idPrefix, disabled = false, footerHint } = props;
-  // 「更多设置」展开态是组件内部 state；errors 命中高级字段时自动展开
+  // 「更多设置」展开态是组件内部 state；高级字段错误**出现**时自动展开——
+  // 按布尔跃迁触发而非 errors 对象引用：父层按 draft 重算 errors 时每次都是新对象，
+  // 按引用会在用户收起后被任意一次重渲染再次拉开（同一错误持续期间收起即保持）
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const advancedFieldErrored =
+    errors?.scope !== undefined ||
+    errors?.redirectUri !== undefined ||
+    errors?.authServerMetadataUrl !== undefined;
 
   useEffect(() => {
-    if (
-      errors?.scope !== undefined ||
-      errors?.redirectUri !== undefined ||
-      errors?.authServerMetadataUrl !== undefined
-    ) {
-      setAdvancedOpen(true);
-    }
-  }, [errors]);
+    if (advancedFieldErrored) setAdvancedOpen(true);
+  }, [advancedFieldErrored]);
 
   const patch = (part: Partial<McpOAuthDraft>): void => {
     onChange({ ...draft, ...part });
@@ -110,7 +110,7 @@ export function McpOAuthFieldSet(props: McpOAuthFieldSetProps): JSX.Element {
           value={draft.clientId}
           placeholder="留空 = 自动注册"
           disabled={disabled}
-          className={errors?.clientId ? errorInputClass : undefined}
+          className={cn('font-mono', errors?.clientId && errorInputClass)}
           onChange={(e) => patch({ clientId: e.target.value })}
         />
       </FieldShell>
@@ -118,16 +118,20 @@ export function McpOAuthFieldSet(props: McpOAuthFieldSetProps): JSX.Element {
       {/* Client Secret 三态（照 PluginSettings 敏感字段）：未设置 / 已设置（可清除）/ 将清除（输入框锁定） */}
       <FieldShell id={`${idPrefix}-secret`} label="Client Secret" error={errors?.clientSecret}>
         <div className="flex items-center gap-1.5">
-          <Input
-            id={`${idPrefix}-secret`}
-            type="password"
-            autoComplete="off"
-            value={draft.clearSecret ? '' : draft.secretInput}
-            disabled={disabled || draft.clearSecret}
-            placeholder={secretPlaceholder}
-            onChange={(e) => patch({ secretInput: e.target.value })}
-            className={cn('min-w-0 flex-1 font-mono', errors?.clientSecret && errorInputClass)}
-          />
+          {/* Input 原子件把 className 落在 <input> 上、外面还包一层 flex-col wrapper——
+              行内撑满须包 wrapper（flex-1 的 flex 项是 wrapper 而非 input），照 PluginSettings 惯例 */}
+          <div className="min-w-0 flex-1">
+            <Input
+              id={`${idPrefix}-secret`}
+              type="password"
+              autoComplete="off"
+              value={draft.clearSecret ? '' : draft.secretInput}
+              disabled={disabled || draft.clearSecret}
+              placeholder={secretPlaceholder}
+              onChange={(e) => patch({ secretInput: e.target.value })}
+              className={cn('w-full font-mono', errors?.clientSecret && errorInputClass)}
+            />
+          </div>
           {draft.hasClientSecret && (
             <Button
               variant="secondary"
@@ -175,7 +179,7 @@ export function McpOAuthFieldSet(props: McpOAuthFieldSetProps): JSX.Element {
                 value={draft.redirectUri}
                 placeholder={redirectUriDefaultHint}
                 disabled={disabled}
-                className={errors?.redirectUri ? errorInputClass : undefined}
+                className={cn('font-mono', errors?.redirectUri && errorInputClass)}
                 onChange={(e) => patch({ redirectUri: e.target.value })}
               />
             </FieldShell>
@@ -185,7 +189,7 @@ export function McpOAuthFieldSet(props: McpOAuthFieldSetProps): JSX.Element {
                 value={draft.authServerMetadataUrl}
                 placeholder="留空 = 自动发现"
                 disabled={disabled}
-                className={errors?.authServerMetadataUrl ? errorInputClass : undefined}
+                className={cn('font-mono', errors?.authServerMetadataUrl && errorInputClass)}
                 onChange={(e) => patch({ authServerMetadataUrl: e.target.value })}
               />
             </FieldShell>

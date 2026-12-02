@@ -146,4 +146,67 @@ describe('McpOAuthFieldSet', () => {
     expect(screen.getByText('留空 = 用默认地址')).toBeInTheDocument();
     expect(screen.getByLabelText('回调地址覆盖')).toHaveProperty('placeholder', '留空 = 用默认地址');
   });
+
+  it('自动展开按错误跃迁触发：errors 挂载后到达即展开；同一错误持续期间用户收起后，新对象同键的 errors 不再拉开', () => {
+    const { view } = renderSet();
+    expect(screen.queryByLabelText('Scope')).not.toBeInTheDocument();
+    // errors 挂载后到达 → 自动展开
+    view.rerender(
+      <McpOAuthFieldSet
+        draft={EMPTY_MCP_OAUTH_DRAFT}
+        onChange={vi.fn()}
+        defaultCallbackUri={DEFAULT_CB}
+        errors={{ scope: 'Scope 不能超过 1024 个字符' }}
+        idPrefix="fs"
+      />,
+    );
+    expect(screen.getByLabelText('Scope')).toBeInTheDocument();
+    // 用户收起
+    fireEvent.click(screen.getByText('更多设置'));
+    expect(screen.queryByLabelText('Scope')).not.toBeInTheDocument();
+    // 新对象、同键的 errors：按引用比较会重新拉开（旧实现），按布尔跃迁应保持收起
+    view.rerender(
+      <McpOAuthFieldSet
+        draft={EMPTY_MCP_OAUTH_DRAFT}
+        onChange={vi.fn()}
+        defaultCallbackUri={DEFAULT_CB}
+        errors={{ scope: 'Scope 不能超过 1024 个字符' }}
+        idPrefix="fs"
+      />,
+    );
+    expect(screen.queryByLabelText('Scope')).not.toBeInTheDocument();
+  });
+
+  it('Secret 三态占位与输入：未设置「公共客户端留空」可输入、已设置「已设置 · 输入以更换」、将清除「将清除（已设置的值）」；输入框经 wrapper 撑满行宽', () => {
+    const { onChange, view } = renderSet();
+    // 未设置：占位「公共客户端留空」，可输入并经 onChange 回传
+    expect(screen.getByLabelText('Client Secret')).toHaveProperty('placeholder', '公共客户端留空');
+    fireEvent.change(screen.getByLabelText('Client Secret'), { target: { value: 's3cret' } });
+    expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ secretInput: 's3cret' }));
+    // 已设置：占位「已设置 · 输入以更换」
+    view.rerender(
+      <McpOAuthFieldSet
+        draft={{ ...EMPTY_MCP_OAUTH_DRAFT, hasClientSecret: true, secretInput: '' }}
+        onChange={onChange}
+        defaultCallbackUri={DEFAULT_CB}
+        idPrefix="fs"
+      />,
+    );
+    expect(screen.getByLabelText('Client Secret')).toHaveProperty('placeholder', '已设置 · 输入以更换');
+    // 将清除：占位「将清除（已设置的值）」；结构锁——flex 项是 wrapper（flex-1）、input 撑满（w-full）
+    view.rerender(
+      <McpOAuthFieldSet
+        draft={{ ...EMPTY_MCP_OAUTH_DRAFT, hasClientSecret: true, clearSecret: true }}
+        onChange={onChange}
+        defaultCallbackUri={DEFAULT_CB}
+        idPrefix="fs"
+      />,
+    );
+    const secretInput = screen.getByLabelText('Client Secret');
+    expect(secretInput).toHaveProperty('placeholder', '将清除（已设置的值）');
+    // 结构锁：Input 原子件外包一层自己的 wrapper，行内 flex 项（原子件 wrapper 的父级）才有 flex-1
+    expect(secretInput.parentElement).toHaveClass('flex flex-col gap-1');
+    expect(secretInput.parentElement?.parentElement).toHaveClass('min-w-0 flex-1');
+    expect(secretInput).toHaveClass('w-full');
+  });
 });
