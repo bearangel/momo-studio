@@ -280,14 +280,25 @@ export function registerAgentHandlers(): void {
       // 重配置、不再停机——stoppedInstanceIds 恒空数组（字段名保留，renderer
       // 契约不变）；reconfiguredInstanceIds 返回**候选**清单（在线成员），重配置
       // 已发起、不等待握手（与 team:addCapability 同款 fire-and-forget——IPC 不
-      // 被 keytar / 子进程 spawn 拖住；失败按作用域 warn 留痕，下一次变更自愈）
+      // 被 keytar / 子进程 spawn 拖住）。**返回候选清单不承诺成功**：逐作用域失败
+      // 在 runtime-registry 留痕，这里补一条带失败数与键的汇总 warn（T2）；下一次
+      // 变更自然自愈，返回体不新增失败字段
       const candidates = listReconfigurableInstanceIdsByDefinition(input.id);
-      void reconfigureInstanceRuntimes(candidates).catch((err) => {
-        logger.warn('Agent 定义更新后的重配置失败（定义已写入）', {
-          id: input.id,
-          error: err instanceof Error ? err.message : String(err),
+      void reconfigureInstanceRuntimes(candidates)
+        .then(({ failedScopes }) => {
+          if (failedScopes.length === 0) return;
+          logger.warn('Agent 定义更新后的重配置部分失败（定义已写入，下一轮可能仍是旧配置）', {
+            id: input.id,
+            failedScopeCount: failedScopes.length,
+            failedScopes: failedScopes.slice(0, 3),
+          });
+        })
+        .catch((err) => {
+          logger.warn('Agent 定义更新后的重配置失败（定义已写入）', {
+            id: input.id,
+            error: err instanceof Error ? err.message : String(err),
+          });
         });
-      });
       if (candidates.length > 0) {
         logger.info('Agent 定义更新，已发起运行中实例重配置（不等待握手）', {
           id: input.id,
@@ -542,8 +553,9 @@ export function registerAgentHandlers(): void {
   //     ——2026-12-02 池内换芯设计 §3.3）─────────────────────────────────────
   // DB 写入 + 生效两步：写成功即返回 { ok: true }，重配置经
   // reconfigureTeamRuntime 在后台进行（IPC 不阻塞在池内换芯上；尚未建立的
-  // 作用域首次 spawn 自然读到新能力，不处理）。重配置失败只 warn 留痕（能力已
-  // 写入；下次派发自然拉起新配置兜底），不回滚、不让 IPC 报错。
+  // 作用域首次 spawn 自然读到新能力，不处理）。逐作用域失败已在 runtime-registry
+  // 留痕，这里补一条带失败数与键的汇总 warn（T2；能力已写入，下次派发自然拉起新
+  // 配置兜底），不回滚、不让 IPC 报错、不改返回形状。
 
   ipcMain.handle('team:listCapabilities', async (_evt, teamId: string) => {
     return listTeamCapabilities(teamId);
@@ -554,12 +566,21 @@ export function registerAgentHandlers(): void {
     async (_evt, teamId: string, type: TeamCapabilityType, ref: string) => {
       addTeamCapability(teamId, type, ref);
       // 写成功才重配置（校验抛错零副作用）；重配置后台进行不阻塞 IPC
-      void reconfigureTeamRuntime(teamId).catch((err) =>
-        logger.warn('团队能力变更后的重配置失败（能力已写入）', {
-          teamId,
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
+      void reconfigureTeamRuntime(teamId)
+        .then((failed) => {
+          if (failed.length === 0) return;
+          logger.warn('团队能力变更后的重配置部分失败（能力已写入，下一轮可能仍是旧配置）', {
+            teamId,
+            failedScopeCount: failed.length,
+            failedScopes: failed.slice(0, 3),
+          });
+        })
+        .catch((err) =>
+          logger.warn('团队能力变更后的重配置失败（能力已写入）', {
+            teamId,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
       return { ok: true } as const;
     },
   );
@@ -569,12 +590,21 @@ export function registerAgentHandlers(): void {
     async (_evt, teamId: string, type: TeamCapabilityType, ref: string) => {
       removeTeamCapability(teamId, type, ref);
       // 同 addCapability：重配置后台进行（生效与失效同通道），失败只 warn 留痕
-      void reconfigureTeamRuntime(teamId).catch((err) =>
-        logger.warn('团队能力变更后的重配置失败（能力已写入）', {
-          teamId,
-          error: err instanceof Error ? err.message : String(err),
-        }),
-      );
+      void reconfigureTeamRuntime(teamId)
+        .then((failed) => {
+          if (failed.length === 0) return;
+          logger.warn('团队能力变更后的重配置部分失败（能力已写入，下一轮可能仍是旧配置）', {
+            teamId,
+            failedScopeCount: failed.length,
+            failedScopes: failed.slice(0, 3),
+          });
+        })
+        .catch((err) =>
+          logger.warn('团队能力变更后的重配置失败（能力已写入）', {
+            teamId,
+            error: err instanceof Error ? err.message : String(err),
+          }),
+        );
       return { ok: true } as const;
     },
   );

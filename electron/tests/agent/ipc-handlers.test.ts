@@ -58,7 +58,8 @@ const {
       createCustomDef: vi.fn<() => unknown>(() => ({})),
       // fire-and-forget 拆分（D18）：先取候选清单、再后台重配置
       listReconfigurableInstanceIdsByDefinition: vi.fn<() => string[]>(() => []),
-      reconfigureInstanceRuntimes: vi.fn(async () => []),
+      // 返回形状对齐生产（T2：attempted 与失败作用域键清单）
+      reconfigureInstanceRuntimes: vi.fn(async () => ({ attempted: [], failedScopes: [] })),
     },
     teamMocks: {
       listTeams: vi.fn<() => unknown[]>(() => []),
@@ -88,7 +89,8 @@ const {
       startAgentRuntime: vi.fn(async () => undefined),
       stopAgentRuntime: vi.fn(async () => undefined),
       liveScopesOfTeam: vi.fn(() => []),
-      reconfigureTeamRuntime: vi.fn(),
+      // 返回形状对齐生产（T2：失败的作用域键清单）
+      reconfigureTeamRuntime: vi.fn(async () => [] as string[]),
     },
     runtimeStatusMocks: {
       isAgentRunning: vi.fn(() => false),

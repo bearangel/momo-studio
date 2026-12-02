@@ -158,7 +158,8 @@ describe('reconfigureRunningInstancesByDefinition', () => {
 
     const { reconfigureRunningInstancesByDefinition } = await import('../../src/main/agent/crud');
     const reconfigured = await reconfigureRunningInstancesByDefinition(def.id);
-    expect(reconfigured).toEqual([member.instanceId]);
+    // T2：返回形状改为 { attempted, failedScopes }——attempted 与旧「已重配置清单」同义
+    expect(reconfigured).toEqual({ attempted: [member.instanceId], failedScopes: [] });
     expect(vi.mocked(reconfigureMemberRuntime)).toHaveBeenCalledWith(member.instanceId);
     // 配置变更不再停机（2026-12-02 池内换芯设计 §3.3）
     expect(vi.mocked(stopAgentRuntime)).not.toHaveBeenCalled();
@@ -180,7 +181,7 @@ describe('reconfigureRunningInstancesByDefinition', () => {
 
     const { reconfigureRunningInstancesByDefinition } = await import('../../src/main/agent/crud');
     const reconfigured = await reconfigureRunningInstancesByDefinition(def.id);
-    expect(reconfigured).toEqual([]);
+    expect(reconfigured).toEqual({ attempted: [], failedScopes: [] });
     expect(vi.mocked(reconfigureMemberRuntime)).not.toHaveBeenCalled();
     expect(vi.mocked(stopAgentRuntime)).not.toHaveBeenCalled();
   });

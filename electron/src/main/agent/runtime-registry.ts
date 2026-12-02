@@ -454,16 +454,22 @@ export async function reconfigureMemberRuntime(instanceId: string): Promise<stri
   return failed;
 }
 
-/** 某团队的全部活作用域逐个重配置（D8：只认注册表活作用域，不按 team_members 推导） */
-export async function reconfigureTeamRuntime(teamId: string): Promise<void> {
+/** 某团队的全部活作用域逐个重配置（D8：只认注册表活作用域，不按 team_members 推导；
+ *  顺序处理，单个作用域失败只 warn、继续其余）。
+ *  @returns 失败的作用域键清单（空数组 = 全部成功；T2：调用方据此如实留痕，不再丢弃） */
+export async function reconfigureTeamRuntime(teamId: string): Promise<string[]> {
+  const failed: string[] = [];
   for (const scope of liveScopesOfTeam(teamId)) {
-    await reconfigureScopeRuntime(scope);
+    const ok = await reconfigureScopeRuntime(scope);
+    if (!ok) failed.push(runtimeKey(scope));
   }
+  return failed;
 }
 
 /** 某 workspace 全部在线成员逐个重配置（工作空间能力分配增删的生效通道，
- *  2026-12-02 设计 §3.3 / D11——Layer 2 也是下一轮生效） */
-export async function reconfigureWorkspaceRuntime(workspaceId: string): Promise<void> {
+ *  2026-12-02 设计 §3.3 / D11——Layer 2 也是下一轮生效）。
+ *  @returns 失败的作用域键清单（空数组 = 全部成功；T2：跨成员聚合并如实回传） */
+export async function reconfigureWorkspaceRuntime(workspaceId: string): Promise<string[]> {
   // 在线成员清单直查 DB（last_running = 1；与 isAgentRunning 同一口径）。
   // 不经 agent-queries：注册表的求值期静态模块图保持与既有完全一致（一个新静态
   // 边都会移动 start-chain 等模块在 importOriginal 期间的物化次序，实测会让
@@ -473,9 +479,11 @@ export async function reconfigureWorkspaceRuntime(workspaceId: string): Promise<
       'SELECT instance_id FROM workspace_agent_members WHERE workspace_id = ? AND last_running = 1',
     )
     .all(workspaceId) as Array<{ instance_id: string }>;
+  const failed: string[] = [];
   for (const row of rows) {
-    await reconfigureMemberRuntime(row.instance_id);
+    failed.push(...(await reconfigureMemberRuntime(row.instance_id)));
   }
+  return failed;
 }
 
 // ── 空闲团队作用域回收（评审 I-2；设计 §4.4 用户裁定 U4「无活动的队伍不占进程」）──

@@ -620,28 +620,41 @@ export function listReconfigurableInstanceIdsByDefinition(
   return candidates;
 }
 
+/** 实例清单重配置的结果（T2）：attempted = 已尝试清单（不论成败都计入，
+ *  与旧返回语义一致）；failedScopes = 失败的作用域键（运行键，基础作用域 = instanceId） */
+export interface ReconfigureInstancesResult {
+  attempted: string[];
+  failedScopes: string[];
+}
+
 /** 对给定实例清单逐个池内重配置（顺序处理；单个失败只 warn、继续其余——失败由
- *  runtime-registry 按作用域留痕并回传，这里不中断清单）。返回已发起重配置的清单。 */
-export async function reconfigureInstanceRuntimes(instanceIds: readonly string[]): Promise<string[]> {
-  const reconfigured: string[] = [];
+ *  runtime-registry 按作用域留痕并回传，这里跨成员聚合，不中断清单）。
+ *  T2：失败清单如实回传（此前「已尝试」掩盖了失败——调用方以为全部成功）。 */
+export async function reconfigureInstanceRuntimes(
+  instanceIds: readonly string[],
+): Promise<ReconfigureInstancesResult> {
+  const attempted: string[] = [];
+  const failedScopes: string[] = [];
   for (const instanceId of instanceIds) {
     // 配置变更只进 AGENT_CONFIG——池内重配置（2026-12-02 设计 §3.3），
     // 真正的停止只留给成员移除 / 定义删除（cascadeRemoveDefinition）等路径
-    await reconfigureMemberRuntime(instanceId);
-    reconfigured.push(instanceId);
+    const failed = await reconfigureMemberRuntime(instanceId);
+    attempted.push(instanceId);
+    failedScopes.push(...failed);
   }
-  return reconfigured;
+  return { attempted, failedScopes };
 }
 
 /** 配置变更某定义后，重配置该定义的全部运行中实例（2026-12-02 池内换芯设计
  *  §3.3——定义编辑后的停机语义已退役，改为池内重配置）：
  *  取候选清单（在线成员）后逐个 `reconfigureMemberRuntime`（池内换芯——在跑
- *  回合不受影响、下一轮生效；不再停机、last_running 不动），返回已尝试的实例 id。
+ *  回合不受影响、下一轮生效；不再停机、last_running 不动），返回已尝试的实例 id
+ *  与失败的作用域键（T2）。
  *  opts.excludeInstanceId：豁免该实例——会话内自改场景发起者正等 op 回包，
  *  由调用方的 callerReconfigureNow 即时重配置并发 'next-turn'。 */
 export async function reconfigureRunningInstancesByDefinition(
   definitionId: string,
   opts?: { excludeInstanceId?: string },
-): Promise<string[]> {
+): Promise<ReconfigureInstancesResult> {
   return reconfigureInstanceRuntimes(listReconfigurableInstanceIdsByDefinition(definitionId, opts));
 }

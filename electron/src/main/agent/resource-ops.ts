@@ -661,14 +661,15 @@ async function opUpdateCapabilities(
     const reconfigured = await reconfigureRunningInstancesByDefinition(def.id, { excludeInstanceId: ctx?.callerInstanceId });
     const callerReconfig = await callerReconfigureNow(def.id, ctx);
     const effectiveFrom = callerReconfig?.effectiveFrom;
-    // D19：发起者自身的即时重配置若部分失败，如实附 notice（与 member 分支同一常量）
-    const callerFailedNotice =
-      callerReconfig !== undefined && callerReconfig.failed.length > 0
-        ? RECONFIG_PARTIAL_FAILURE_NOTICE
-        : undefined;
+    // D19 / T2：批量重配置（其它运行实例）或发起者自身即时重配置任一有失败，都
+    // 如实附 notice；同一句文案最多出现一次（两处都失败不重复）
+    const hasPartialFailure =
+      reconfigured.failedScopes.length > 0
+      || (callerReconfig !== undefined && callerReconfig.failed.length > 0);
+    const partialFailureNotice = hasPartialFailure ? RECONFIG_PARTIAL_FAILURE_NOTICE : undefined;
     // 审计（F3 T5③）：对齐 member 分支审计面，definition 分支补记 op/defId/重配置实例数
     logger.info('会话内更新定义能力', {
-      op: 'updateCapabilities', defId: def.id, reconfiguredInstances: reconfigured.length,
+      op: 'updateCapabilities', defId: def.id, reconfiguredInstances: reconfigured.attempted.length,
       ...(effectiveFrom !== undefined && { effectiveFrom }),
     });
     const defDenied = def.deniedTools ?? [];
@@ -682,7 +683,7 @@ async function opUpdateCapabilities(
         deniedTools: defDenied,
         grantedPlugin: nextTools.filter((r) => r.startsWith('plugin:') && !toolRefMatches(r, defDenied)),
       },
-      stoppedInstances: reconfigured.length,
+      stoppedInstances: reconfigured.attempted.length,
       otherWorkspaceMembers: otherWs.n,
       ...(effectiveFrom !== undefined && { effectiveFrom }),
     };
@@ -690,11 +691,11 @@ async function opUpdateCapabilities(
       const restartNotice = 'definition 分支只重配置不停机：restart 参数已忽略（其它运行实例池内重配置，下一轮生效）'
         + (effectiveFrom !== undefined ? '；发起者自身已即时重配置，在跑回合不受影响' : '');
       // 两个来源都要保留：restart 参数被忽略的说明 + 失败如实提示（不互相覆盖）
-      result.notice = callerFailedNotice !== undefined
-        ? `${restartNotice}；${callerFailedNotice}`
+      result.notice = partialFailureNotice !== undefined
+        ? `${restartNotice}；${partialFailureNotice}`
         : restartNotice;
-    } else if (callerFailedNotice !== undefined) {
-      result.notice = callerFailedNotice;
+    } else if (partialFailureNotice !== undefined) {
+      result.notice = partialFailureNotice;
     }
     return result;
   }
@@ -845,20 +846,21 @@ async function opUpdateProfile(a: Record<string, unknown>, workspaceId: string, 
   const reconfigured = await reconfigureRunningInstancesByDefinition(def.id, { excludeInstanceId: ctx?.callerInstanceId });
   const callerReconfig = await callerReconfigureNow(def.id, ctx);
   const effectiveFrom = callerReconfig?.effectiveFrom;
-  // D19：发起者自身即时重配置部分失败 → 如实附 notice（与 member 分支同一常量）
-  const callerFailedNotice =
-    callerReconfig !== undefined && callerReconfig.failed.length > 0
-      ? RECONFIG_PARTIAL_FAILURE_NOTICE
-      : undefined;
+  // D19 / T2：批量重配置（其它运行实例）或发起者自身即时重配置任一有失败，都
+  // 如实附 notice；同一句文案最多出现一次（与 member / definition 分支同一常量）
+  const hasPartialFailure =
+    reconfigured.failedScopes.length > 0
+    || (callerReconfig !== undefined && callerReconfig.failed.length > 0);
+  const partialFailureNotice = hasPartialFailure ? RECONFIG_PARTIAL_FAILURE_NOTICE : undefined;
   logger.info('会话内更新 agent 档案', {
-    op: 'updateProfile', defId: def.id, reconfiguredInstances: reconfigured.length,
+    op: 'updateProfile', defId: def.id, reconfiguredInstances: reconfigured.attempted.length,
     ...(effectiveFrom !== undefined && { effectiveFrom }),
   });
   return {
     definition: updated,
-    stoppedInstances: reconfigured.length,
+    stoppedInstances: reconfigured.attempted.length,
     ...(effectiveFrom !== undefined && { effectiveFrom }),
-    ...(callerFailedNotice !== undefined && { notice: callerFailedNotice }),
+    ...(partialFailureNotice !== undefined && { notice: partialFailureNotice }),
   };
 }
 

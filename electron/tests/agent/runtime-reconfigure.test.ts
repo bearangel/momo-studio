@@ -519,6 +519,24 @@ describe('配置变更触发源改接（2026-12-02 设计 §3.3）', () => {
     await vi.waitFor(() => expect(spawned.length).toBeGreaterThan(mark), { timeout: 5000 });
   });
 
+  it('锁 9c（T2 形状锁）：agent:updateDefinition 返回形状不变——无失败字段，reconfiguredInstanceIds 为候选清单', async () => {
+    createTaskDrivenRuntime(await buildOpts(), baseScope(m1));
+    await agentWarmPools.get(baseScope(m1).instanceId)!.warm(m1);
+    const mark = spawned.length;
+
+    const handler = ipcHandlers.get('agent:updateDefinition');
+    expect(handler).toBeDefined();
+    const res = (await handler!(null, { id: def1, description: '改描述' })) as Record<string, unknown>;
+
+    // T2：fire-and-forget 语义不变——返回候选清单、不承诺重配置成功；失败只 warn，
+    // 不新增任何失败字段（D18）
+    expect(Object.keys(res).sort()).toEqual(['definition', 'reconfiguredInstanceIds', 'stoppedInstanceIds']);
+    expect(res.stoppedInstanceIds).toEqual([]);
+    expect(res.reconfiguredInstanceIds).toEqual([m1]);
+    // 后台重配置照常发起（候选清单不是空转）
+    await vi.waitFor(() => expect(spawned.length).toBeGreaterThan(mark), { timeout: 5000 });
+  });
+
   it('锁 10a：allocation:add / remove 触发 reconfigureWorkspaceRuntime——工作空间共享能力下一轮生效', async () => {
     createTaskDrivenRuntime(await buildOpts(), baseScope(m1));
     const baseKey = baseScope(m1).instanceId;

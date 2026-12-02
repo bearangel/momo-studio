@@ -118,16 +118,17 @@ const { fake, spawned, spawnEntered, spawnOverrides, ipcHandlers, mockSend, star
     // electron.ipcMain.handle 捕获（缺口 A 的 allocation:add/remove 测生产 handler）
     ipcHandlers: new Map<string, (...args: unknown[]) => unknown>(),
     mockSend: vi.fn<(channel: string, payload?: unknown) => void>(),
-    // buildMemberRuntimeOpts 闸门（缺口 C / E / F）：gates 队列非空时每次重算按序
+    // buildMemberRuntimeOpts 闸门（缺口 C / E / F / T2）：gates 队列非空时每次重算按序
     // 消费一个闸门、算完 opts 后挂起不落定（模拟 resolveApiKey / buildSpawnOpts 慢）；
-    // failFor 定向抛错且**一次性**（抛一次后自动清空——缺口 F 的「r1 失败、排在其后
-    // 的 r2 成功」需要后继重算读到恢复后的状态）；entered / computed 记录每次重算的
-    // 进入与快照。缺省（队列空且 failFor 空）逐字透传真实现。
+    // failFor 定向抛错且**默认一次性**（抛一次后自动清空——缺口 F 的「r1 失败、排在其后
+    // 的 r2 成功」需要后继重算读到恢复后的状态）；times 可放大到多次（T2 的「其它实例
+    // 与 caller 都失败」需要两连击）；entered / computed 记录每次重算的进入与快照。
+    // 缺省（队列空且 failFor 空）逐字透传真实现。
     startChainGate: {
       gates: [] as Promise<void>[],
       entered: { n: 0 },
       computed: [] as Array<Record<string, unknown>>,
-      failFor: null as null | { teamId: string | null; message: string },
+      failFor: null as null | { teamId: string | null; message: string; times?: number },
     },
     // logger.warn 替身（缺口 F 的「留痕一次」断言面）
     warnSpy: vi.fn((..._args: unknown[]) => undefined),
@@ -181,9 +182,12 @@ vi.mock('../../src/main/agent/start-chain', async (importOriginal) => {
     buildMemberRuntimeOpts: async (instanceId: string, teamId: string | null) => {
       startChainGate.entered.n += 1;
       if (startChainGate.failFor && startChainGate.failFor.teamId === teamId) {
-        // 一次性：清空后再抛——排队在同一链位上的后继重算读到恢复后的状态
+        // 默认一次性：清空后再抛——排队在同一链位上的后继重算读到恢复后的状态；
+        // times > 1 时按剩余次数递减（T2 的两连击注入）
         const message = startChainGate.failFor.message;
-        startChainGate.failFor = null;
+        const remaining = startChainGate.failFor.times ?? 1;
+        if (remaining <= 1) startChainGate.failFor = null;
+        else startChainGate.failFor.times = remaining - 1;
         throw new Error(message);
       }
       const opts = await actual.buildMemberRuntimeOpts(instanceId, teamId);
@@ -206,7 +210,7 @@ import {
   setSecret,
   type KeytarLike,
 } from '../../src/main/storage/keychain';
-import { saveAgentDefinition, addMember } from '../../src/main/agent/crud';
+import { saveAgentDefinition, addMember, reconfigureInstanceRuntimes } from '../../src/main/agent/crud';
 import { createTeam } from '../../src/main/agent/team';
 import { addTeamCapability } from '../../src/main/agent/team-capabilities';
 import {
@@ -214,6 +218,7 @@ import {
   reconfigureScopeRuntime,
   reconfigureMemberRuntime,
   reconfigureTeamRuntime,
+  reconfigureWorkspaceRuntime,
   destroyScopeRuntime,
   __clearRuntimeRegistryForTest,
   agentRunners,
@@ -882,5 +887,120 @@ describe('缺口 H（D19 定义级自改）：callerReconfigureNow 失败时同�
     expect(r.stoppedInstances).toBe(0); // 发起者被豁免批量重配置
     expect(reconfigWarnCount()).toBe(1);
     expect(lastRunningOf(m1)).toBe(1);
+  });
+});
+
+// ─── T2：失败清单如实 ────────────────────────────────────────────────────────
+// 聚合入口（团队 / 工作空间 / 实例清单 / 定义级）此前把 reconfigureMemberRuntime
+// 的失败键清单丢掉，只 warn；T2 要求如实回传给调用方，定义分支并入 LLM 可见 notice。
+const PARTIAL_FAILURE_NOTICE = '部分作用域重配置失败（见主进程日志），下一回合可能仍是旧配置';
+
+describe('失败清单如实（T2）：聚合入口回传失败作用域键', () => {
+  it('reconfigureTeamRuntime：两个活作用域、注入其一失败 → 返回恰一个失败键 + warn 留痕', async () => {
+    createTaskDrivenRuntime(await buildOpts({ teamId: T1 }), { instanceId: m1, teamId: T1 });
+    createTaskDrivenRuntime(
+      await buildOpts({ instanceId: m2, teamId: T1 }),
+      { instanceId: m2, teamId: T1 },
+    );
+    const t1KeyM1 = runtimeKey({ instanceId: m1, teamId: T1 });
+    const t1KeyM2 = runtimeKey({ instanceId: m2, teamId: T1 });
+    // 甲队的第一个活作用域（m1@T1）重算定向抛错、一次性——第二个照常成功
+    startChainGate.failFor = { teamId: T1, message: '供应商行已被删除（测试注入）' };
+
+    const failed = await reconfigureTeamRuntime(T1);
+
+    expect(failed).toEqual([t1KeyM1]);
+    expect(failed).not.toContain(t1KeyM2);
+    // 逐作用域失败仍在主进程日志留痕（回传不取代 warn）
+    expect(reconfigWarnCount()).toBe(1);
+  });
+
+  it('reconfigureWorkspaceRuntime：两个在线成员、注入其一失败 → 返回失败键', async () => {
+    createTaskDrivenRuntime(await buildOpts(), baseScope(m1));
+    createTaskDrivenRuntime(await buildOpts({ instanceId: m2 }), baseScope(m2));
+    // 在线成员按成员顺序处理：m1 的基础作用域重算失败、m2 照常成功
+    startChainGate.failFor = { teamId: null, message: '供应商行已被删除（测试注入）' };
+
+    const failed = await reconfigureWorkspaceRuntime(WS);
+
+    // 基础作用域键 = instanceId 本身
+    expect(failed).toEqual([m1]);
+    expect(reconfigWarnCount()).toBe(1);
+  });
+
+  it('reconfigureInstanceRuntimes：两个实例、一个失败 → attempted 两个、failedScopes 恰失败那条', async () => {
+    createTaskDrivenRuntime(await buildOpts(), baseScope(m1));
+    createTaskDrivenRuntime(await buildOpts({ instanceId: m2 }), baseScope(m2));
+    startChainGate.failFor = { teamId: null, message: '供应商行已被删除（测试注入）' };
+
+    const r = await reconfigureInstanceRuntimes([m1, m2]);
+
+    // attempted = 已尝试清单（不论成败都计入）；failedScopes 只列失败的作用域键
+    expect(r.attempted).toEqual([m1, m2]);
+    expect(r.failedScopes).toEqual([m1]);
+  });
+
+  it('updateCapabilities definition 分支：其它实例失败（caller 成功）→ notice 含部分失败文案', async () => {
+    // 同一定义在第二个工作空间的成员 = 重配置批量里的「其它实例」
+    getDb()
+      .prepare(
+        `INSERT INTO workspaces (id, name, directory_path, owner_id)
+         VALUES ('ws-cg-2', 'WS2', '/tmp/ws-cg-2', '@o')`,
+      )
+      .run();
+    const other = (await addMember('ws-cg-2', def1, 'agent-other')).instanceId;
+    createTaskDrivenRuntime(await buildOpts({ instanceId: other }), baseScope(other));
+    createTaskDrivenRuntime(await buildOpts(), baseScope(m1));
+    // 其它实例的基础作用域失败（一次性）；随后 caller 自身重配置成功
+    startChainGate.failFor = { teamId: null, message: '供应商行已被删除（测试注入）' };
+
+    const { executeResourceOp } = await import('../../src/main/agent/resource-ops');
+    const r = (await executeResourceOp(
+      'updateCapabilities',
+      { agent: m1, scope: 'definition', add: { mcps: ['github'] } },
+      WS,
+      undefined,
+      { background: false, callerInstanceId: m1 },
+    )) as UpdateCapabilitiesResult;
+
+    expect(r.appliedTo).toBe('definition');
+    // 其它实例的失败不再被吞：LLM 可见结果如实附 notice
+    expect(r.notice).toBe(PARTIAL_FAILURE_NOTICE);
+    expect(r.stoppedInstances).toBe(1); // 已尝试的其它实例（发起者被豁免）
+    expect(reconfigWarnCount()).toBe(1);
+  });
+
+  it('updateCapabilities definition 分支：caller 与其它都失败 → 同一文案只出现一次（与 restart 说明拼接）', async () => {
+    getDb()
+      .prepare(
+        `INSERT INTO workspaces (id, name, directory_path, owner_id)
+         VALUES ('ws-cg-2b', 'WS2', '/tmp/ws-cg-2b', '@o')`,
+      )
+      .run();
+    const other = (await addMember('ws-cg-2b', def1, 'agent-other-2')).instanceId;
+    createTaskDrivenRuntime(await buildOpts({ instanceId: other }), baseScope(other));
+    createTaskDrivenRuntime(await buildOpts(), baseScope(m1));
+    // 两连击：其它实例失败一次、caller 自身失败一次
+    startChainGate.failFor = {
+      teamId: null,
+      message: '供应商行已被删除（测试注入）',
+      times: 2,
+    };
+
+    const { executeResourceOp } = await import('../../src/main/agent/resource-ops');
+    const r = (await executeResourceOp(
+      'updateCapabilities',
+      { agent: m1, scope: 'definition', add: { mcps: ['github'] }, restart: 'auto' },
+      WS,
+      undefined,
+      { background: false, callerInstanceId: m1 },
+    )) as UpdateCapabilitiesResult;
+
+    expect(r.appliedTo).toBe('definition');
+    expect(r.notice).toBeDefined();
+    // 两处失败合并成同一句：不重复、不与 restart 说明互相覆盖
+    expect(r.notice!.split(PARTIAL_FAILURE_NOTICE).length - 1).toBe(1);
+    expect(r.notice).toContain('restart 参数已忽略');
+    expect(reconfigWarnCount()).toBe(2);
   });
 });
