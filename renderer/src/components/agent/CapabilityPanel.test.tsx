@@ -772,6 +772,20 @@ describe('CapabilityPanel — 布局契约与说明行', () => {
     ).toBeInTheDocument();
   });
 
+  it('搜索框键盘焦点环（与名牌同一个 FOCUS_RING_CLASSES；jsdom 算不了 :focus-visible，这里只锁类名）', async () => {
+    await renderPanel();
+    const search = await screen.findByRole('searchbox', { name: '搜索工具' });
+    // 输入框自己 focus:outline-none（否则双环），焦点环画在外框上——
+    // 键盘 Tab 到搜索框时看得见焦点在哪（与名牌 R-P9 同一规格：2px 实线 focus 色、外偏 2px）
+    expect(search).toHaveClass('focus:outline-none');
+    expect(search.parentElement).toHaveClass(
+      'has-[:focus-visible]:outline',
+      'has-[:focus-visible]:outline-2',
+      'has-[:focus-visible]:outline-focus',
+      'has-[:focus-visible]:outline-offset-2',
+    );
+  });
+
   it('面板根节点与滚动区类名契约（预览定值；jsdom 算不了布局，只能锁类名）', async () => {
     await renderPanel();
     await awaitCatalog();

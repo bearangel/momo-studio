@@ -423,7 +423,14 @@ function SearchBox({
   onChange: (next: string) => void;
 }): JSX.Element {
   return (
-    <div className="flex h-[30px] shrink-0 items-center gap-1.5 rounded-md border border-subtle bg-surface-2 px-2">
+    // 焦点环画在外框上（FOCUS_RING_CLASSES，与名牌同一规格）：input 自己 focus:outline-none，
+    // 否则键盘 Tab 到这里看不出焦点在哪
+    <div
+      className={cn(
+        'flex h-[30px] shrink-0 items-center gap-1.5 rounded-md border border-subtle bg-surface-2 px-2',
+        FOCUS_RING_CLASSES,
+      )}
+    >
       <Search size={16} strokeWidth={1.75} aria-hidden className="shrink-0 text-tertiary" />
       <input
         type="search"
@@ -973,7 +980,7 @@ function ResourceTab({ panel, kind, candidates, query }: ResourceTabProps): JSX.
 
   /**
    * 空态文案：候选本来就没有 → 页签空态；否则是搜索无命中，或只读模式一个都没启用
-   * （措辞按页签区分，R-P19）。已选 slug 有值、但都不在候选池里（R-P34 修复波 N2）：
+   * （措辞按页签区分，R-P19）。已选 slug 有值、但都不在候选池里（R-P35 修复波 N2）：
    * 页签计数显示 N、正文却写「未启用任何 …」会自相矛盾——单独给「未在候选中找到（N 个引用）」。
    */
   const missingFromPool =
