@@ -1,11 +1,11 @@
 # 2026-12-03 智能体配置界面统一（分组目录 + 名牌）设计
 
 > 状态：**已批准**——用户 2026-12-03 看预览选定方向（B 分组目录 / 取消向导 / 详情只列已启用 / 成员编辑一起做），对定稿预览 rev2「整体没有问题，开始」。独立评审（builder check）后的裁定见附录 B。
-> 范围：纯 renderer 展示层重组，主进程、IPC、数据库、能力合并与 spawn 一行不改。
+> 范围：纯 renderer 展示层重组；主进程仅有一处加法式改动——`tools:getCatalog` 载荷增加只读 `mechanismTools` 名单、`previewBuiltinPreset` 过滤机制工具（R-P33 / R-P36，依据 AGENTS.md 红线「协作机制工具不进用户工具清单」）；数据库、能力合并、spawn 与其余 IPC 不改。
 > 文中「用户裁定」= 用户明确决定；「设计者裁定」= 设计者替用户决定，用户可否决（汇总见附录 A）。
 > 预览（`.omo` 已 gitignored，不入库）：第一版 `2026-12-03-agent-config-ui.html`（选型用，含现状 before / A / B / U1 / U2）；定稿 `2026-12-03-agent-config-ui-b-rev2.html`（**落码合同**，含定值清单）。消费面矩阵：`.omo/feature-matrices/2026-12-03-agent-config-ui.md`。
 >
-> **实施期修订**：执行中的裁定逐条记在台账 `.superpowers/sdd/2026-12-03-agent-config-ui-unify/progress.md`，编号 **R-P1–R-P32**（与本文附录 A / B 的 U1–U5、R1–R25 并列，后续读者以台账为准查裁定理由）。与正文原本口径不同的几处已就地更正：R24 面板 `flex: 0 1 628px`（R-P15）+ 内层网格 `grid-rows-[minmax(0,1fr)]`（R-P16）、§8 分组行组头→名牌 12px（R-P20 更正）、§3.6 详情卡按源失败分级与插件组口径（R-P29 / R-P30 / R-P31）。
+> **实施期修订**：执行中的裁定逐条记在台账 `.superpowers/sdd/2026-12-03-agent-config-ui-unify/progress.md`，编号 **R-P1–R-P36**（与本文附录 A / B 的 U1–U5、R1–R25 并列，后续读者以台账为准查裁定理由）。与正文原本口径不同的几处已就地更正：R24 面板 `flex: 0 1 628px`（R-P15）+ 内层网格 `grid-rows-[minmax(0,1fr)]`（R-P16）、§8 分组行组头→名牌 12px（R-P20 更正）、§3.6 详情卡按源失败分级与插件组口径（R-P29 / R-P30 / R-P31）、§3.6 伴随工具按行折叠（R-P34）、§3.4.4 fork 高亮口径（D3）、IPC `tools:getCatalog` 载荷与机制工具名单（R-P33 / R-P36）。
 
 ## 0. 一句话
 
@@ -91,7 +91,7 @@ DOM 形状沿用现有勾选行：`<label class="chip"><input type="checkbox" ar
 - **说明条**（内容区底部常驻）：分类图标 + 中文名 + 英文名（等宽右对齐）+ 说明 + 风险行 + 伴随行。显示「当前聚焦的名牌」：默认 = 本组第一个已启用的名牌（没有则第一个）；名牌 `pointerenter` / `focus` 时切换；移开后保持不闪。切换分组时重置为该组默认。
 - **伴随工具**（沿用 `ToolPickerPanel` 的 `ROW_COMPANIONS`）：`create_task` 行代表 `create_task` + `list_delegation_targets`，勾 / 取消 / 计数 / 搜索字段都按一行算；说明条多一行「伴随：可派发成员（list_delegation_targets）——建任务时要能列出可指派的对象」。
 - **插件分组**：勾选集 = `pluginChecked`，变化经 `onPluginToggle`（精确名或 `plugin:<id>/*` 组模式，与现状一致）；说明条显示 `description`。
-- **未识别引用**：`value.tools` 里不在目录、也不是伴随工具的名字（历史数据、已下线工具）不渲染名牌、保存时原样保留（现状如此）；`plugin:` 前缀的引用归插件分组、不算未识别。目录下方一行 11.5px 提示「另有 N 个未识别的工具引用（保存时保留原样）」，`title` 列出名字。
+- **未识别引用**：`value.tools` 里不在目录、也不是伴随工具、也不是机制工具的名字（历史数据、已下线工具）不渲染名牌、保存时原样保留（现状如此）；`plugin:` 前缀的引用归插件分组；机制工具（`catalog.mechanismTools`，R-P33）由平台按角色注入，不出现、不计数、不提示。目录下方一行 11.5px 提示「另有 N 个未识别的工具引用（保存时保留原样）」，`title` 列出名字。
 - **插件工具的显示口径（定义级：新建 / 编辑 / 配置预置）**：勾选 = 定义**未禁用**（黑名单视图：`!deniedMatch(fullName, deniedTools)`，与现状 `DefinitionEditor` 一致）。新建定义的 `deniedTools` 初始为空，所以插件分组初始全部显示为勾选；取消勾选写入禁用模式串（`computeDeniedTools`）。工作空间分配决定的运行时授权不在这个弹窗里显示。
 - **快速填充**只替换目录内的内置工具部分；未识别引用与 `plugin:` 引用原样保留。
 - **只读模式**：不渲染勾选框与全选框，只列已启用的名牌；组内 0 个启用时内容区显示「未启用任何工具」；目录计数照常。
@@ -174,7 +174,7 @@ type AgentConfigDialogProps =
 
 #### 3.4.4 fork（「复制为自定义」）
 
-`mode: 'create'` + `seed`：标题「复制为自定义智能体」；名称 = `${seed.name} 副本`、描述 / 图标 / 提示词 = `seed`；能力 = `seed` 全量（快速填充三档都不高亮）。
+`mode: 'create'` + `seed`：标题「复制为自定义智能体」；名称 = `${seed.name} 副本`、描述 / 图标 / 提示词 = `seed`；能力 = `seed` 全量（不强制选择预设档；若当前勾选恰等于某档则如实高亮，D3）。
 
 定义反查规则（custom：`source === 'custom' && id === item.slug`；builtin：`id === 'builtin-' + slug`，兜底 `slug`；plugin：`id === item.slug`；其余：`slug === item.slug`）抽成纯函数 `findAgentDefForResource(defs, item)`（`renderer/src/lib/agent-def-lookup.ts`），入口接线和详情卡共用，不在两处各写一遍。
 
@@ -222,7 +222,7 @@ deriveOverrideMarkers(args: {
 
 版式（384px 面板，自上而下）：描述 → 状态徽标行（不变）→ **模型**卡（供应商 · 模型 / 思维模式）→ **工具 n / 总数**：每组一行「图标 组名 已启用 / 总数」+ 该组已启用名牌 → **MCP n**、**技能 n** 名牌 → **系统提示词**：默认两行截断 +「展开」切换全文 → **技术信息**折叠行（展开 = 标识符 · 提示词哈希（custom）· 版本 · 上传 / 安装时间）。页脚按钮不变（custom：编辑 / 发布 / 删除；builtin 未启用：启用 / 复制为自定义；builtin 已启用：停用 / 复制为自定义 / 配置 / 已启用标记）。没有 MCP / 技能时该区显示「无」。预置未启用时模型卡为虚线「未配置 · 启用时选择模型」。
 
-取不到中文名 / 显示名的引用：回退显示 ref 本身（仍算已启用，照常列出）。不在目录里的工具 ref 归入末尾「未识别」组。
+取不到中文名 / 显示名的引用：回退显示 ref 本身（仍算已启用，照常列出）。不在目录里的工具 ref 归入末尾「未识别」组（机制工具除外，R-P33）；伴随工具在详情卡也按行折叠、组内计数按行（与面板同口径，R-P34）。
 
 **插件组口径**（R-P30）：组员 = `usePluginTools` 装配清单 − `deniedTools`（`deniedMatch`，支持 `plugin:<id>/*` 组模式）；`defaultTools` 里声明但未装配的 `plugin:` 引用运行时不可用，不算已启用（归「未识别」或忽略）。工具区计数：「已启用 / 总数」的分子 = 目录内已启用内置 + 已启用插件 + 未识别，分母 = 目录内置总数 + 装配插件工具总数 + 未识别数。旧形态（`plugin:` 引用写在 `defaultTools`）仅作 legacy 输入，不再决定展示。
 
@@ -236,7 +236,7 @@ deriveOverrideMarkers(args: {
 
 ## 4. 不变项（契约）
 
-- IPC 载荷形状：`agent:createCustom`、`agent:updateDefinition`、`agent:setMemberDeltas`、`plugin:listAssembledTools`、`tools:getCatalog`、`resource:*` 全部不变。
+- IPC 载荷形状：`agent:createCustom`、`agent:updateDefinition`、`agent:setMemberDeltas`、`plugin:listAssembledTools`、`resource:*` 不变；`tools:getCatalog` 由 `ToolCatalogEntry[]` 改为显式 `ToolCatalogPayload { tools: ToolCatalogEntry[]; mechanismTools: string[] }`（R-P33 / R-P36，唯一渲染消费方 `useToolCatalog` 同步；`previewBuiltinPreset` 的 `tools` 同步过滤机制工具）。
 - 勾选语义：`value` 是绝对集合；插件工具走 `pluginChecked` / `onPluginToggle`；定义级 `deniedTools` 换算（`computeDeniedTools`）与成员级授权换算（`computePluginToolGrants`）不变。
 - 机制工具不进清单（`MECHANISM_TOOL_NAMES`）；面板底部说明行保留。
 - `AgentPickerCard`、`TeamCapabilityPicker`、onboarding `ManualAgentStep`、`DanglingRefsCard` 不改（矩阵行 8 / 9 / 12 / 13）。
