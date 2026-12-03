@@ -657,7 +657,8 @@ describe('CapabilityPanel — 布局契约与说明行', () => {
   it('面板根节点与滚动区类名契约（预览定值；jsdom 算不了布局，只能锁类名）', async () => {
     await renderPanel();
     await awaitCatalog();
-    // 面板：basis 628、不伸不缩放随内容（grow 0）、min-height 0、内边距 12、圆角 8、border-subtle、bg-canvas
+    // 面板：basis 628、不随内容增高（grow 0）、min-height 0、内边距 12、圆角 8、border-subtle、bg-canvas
+    //（能否在矮窗口里收缩见下一条用例）
     const root = screen.getByTestId('capability-panel');
     for (const cls of ['flex', 'min-h-0', 'grow-0', 'basis-[628px]', 'flex-col', 'gap-2.5', 'rounded-lg', 'border', 'border-subtle', 'bg-canvas', 'p-3']) {
       expect(root).toHaveClass(cls);
@@ -678,5 +679,34 @@ describe('CapabilityPanel — 布局契约与说明行', () => {
     expect(strip()).toHaveClass('shrink-0');
     // 搜索框高 30
     expect(screen.getByRole('searchbox', { name: '搜索工具' }).parentElement).toHaveClass('h-[30px]', 'bg-surface-2', 'rounded-md');
+  });
+
+  it('短窗口可收缩：面板根节点 flex: 0 1 628px（shrink，非 shrink-0），内层网格行受面板高度约束（裁定 R-P15 / R-P16）', async () => {
+    await renderPanel();
+    await awaitCatalog();
+    // 面板随可用高度收缩：右栏容器被 Dialog 的 max-height + overflow-hidden 限死，shrink-0 会让 628px 的面板
+    // 溢出右栏、底部（说明条 / 页脚说明行）被裁掉。toHaveClass 按 class 记号精确匹配——shrink 不会被 shrink-0 蒙混
+    const root = screen.getByTestId('capability-panel');
+    expect(root).toHaveClass('min-h-0', 'shrink', 'basis-[628px]');
+    expect(root).not.toHaveClass('shrink-0');
+
+    // 内层网格（目录 | 内容）的行显式有界：隐式 auto 行会长到内容高度，目录条目一多 / 窗口一矮就溢出面板
+    const list = screen.getByRole('tablist', { name: '工具分组' });
+    const grid = list.parentElement?.parentElement;
+    expect(grid).toHaveClass('grid-rows-[minmax(0,1fr)]');
+    expect(grid).not.toBeNull();
+    // 行有界之后，真正滚动的是目录与名牌区（各自 min-h-0 overflow-y-auto），且都挂在这条有界的行里
+    expect(list).toHaveClass('min-h-0', 'overflow-y-auto');
+    const chipScroll = chip('读取文件（read_file）').closest('.overflow-y-auto');
+    expect(chipScroll).toHaveClass('min-h-0', 'overflow-y-auto');
+    expect(chipScroll).not.toBe(list);
+    expect(grid?.contains(list)).toBe(true);
+    expect(grid?.contains(chipScroll ?? null)).toBe(true);
+    // 搜索态的名牌区是另一个滚动容器，同样挂在有界的行里
+    fireEvent.change(screen.getByRole('searchbox', { name: '搜索工具' }), { target: { value: '文件' } });
+    const searchChipScroll = chip('读取文件（read_file）').closest('.overflow-y-auto');
+    expect(searchChipScroll).toHaveClass('min-h-0', 'overflow-y-auto');
+    expect(searchChipScroll).not.toBe(list);
+    expect(grid?.contains(searchChipScroll ?? null)).toBe(true);
   });
 });

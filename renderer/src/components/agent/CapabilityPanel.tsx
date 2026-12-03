@@ -16,8 +16,10 @@
 // 伴随工具（ROW_COMPANIONS）：宿主行代表自己 + 伴随工具，勾 / 取消 / 计数 / 搜索字段都按一行算。
 //
 // 滚动契约（Task 1 裁定：壳只保证行高可收缩，右栏滚动区由面板自带）：AgentFormDialog 的右栏容器没有
-// overflow——面板根节点 min-h-0，目录与名牌区各自 min-h-0 overflow-y-auto，说明条与页脚说明行 shrink-0 常驻；
-// 内容超高时只有所在区域内滚，不会被 Dialog body 的 overflow-hidden 裁掉。
+// overflow、高度被 Dialog 的 max-height 限死——面板根节点 flex: 0 1 628px / min-height 0（高 628 不随内容增高，
+// 矮窗口里随可用高度收缩，裁定 R-P15），内层网格（目录 | 内容）的行显式 minmax(0, 1fr) 有界（隐式 auto 行会
+// 长到内容高度而溢出面板，裁定 R-P16），目录与名牌区各自 min-h-0 overflow-y-auto，说明条与页脚说明行
+// shrink-0 常驻；内容超高时只有所在区域内滚，不会被 Dialog body 的 overflow-hidden 裁掉。
 // 名牌滚动区四周留 6px（p-1.5）：「+」徽标外凸 6px、键盘焦点环在名牌外占 4px，滚动容器会把溢出裁掉。
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react';
 import { Check, Info, Minus, Puzzle, Search, TriangleAlert } from 'lucide-react';
@@ -469,7 +471,7 @@ export function CapabilityPanel(props: CapabilityPanelProps): JSX.Element {
   return (
     <div
       data-testid="capability-panel"
-      className="flex min-h-0 shrink-0 grow-0 basis-[628px] flex-col gap-2.5 rounded-lg border border-subtle bg-canvas p-3"
+      className="flex min-h-0 shrink grow-0 basis-[628px] flex-col gap-2.5 rounded-lg border border-subtle bg-canvas p-3"
     >
       <div className="flex shrink-0 items-center">
         <Segmented aria-label="能力类型" options={tabOptions} value={tab} onChange={changeTab} />
@@ -516,7 +518,7 @@ export function CapabilityPanel(props: CapabilityPanelProps): JSX.Element {
             />
           </div>
 
-          <div className="grid min-h-0 flex-1 grid-cols-[148px_minmax(0,1fr)] gap-3">
+          <div className="grid min-h-0 flex-1 grid-cols-[148px_minmax(0,1fr)] grid-rows-[minmax(0,1fr)] gap-3">
             <div className="flex min-h-0 flex-col">
               {/* 负外边距 + 等量内边距把滚动口向外扩 4px：目录项的全局焦点环（2px + 偏移 2px）不被滚动容器裁掉 */}
               <div
