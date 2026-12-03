@@ -789,16 +789,18 @@ describe('CapabilityPanel — 布局契约与说明行', () => {
   it('面板根节点与滚动区类名契约（预览定值；jsdom 算不了布局，只能锁类名）', async () => {
     await renderPanel();
     await awaitCatalog();
-    // 面板：basis 628、不随内容增高（grow 0）、min-height 0、内边距 12、圆角 8、border-subtle、bg-canvas
-    //（能否在矮窗口里收缩见下一条用例）
+    // 面板：basis 628、随两栏网格的行高生长（grow——grow-0 会让它停在 628、与左栏底边不齐，见「两栏等高」用例）、
+    // min-height 0、内边距 12、圆角 8、border-subtle、bg-canvas（能否在矮窗口里收缩见下一条用例）
     const root = screen.getByTestId('capability-panel');
-    for (const cls of ['flex', 'min-h-0', 'grow-0', 'basis-[628px]', 'flex-col', 'gap-2.5', 'rounded-lg', 'border', 'border-subtle', 'bg-canvas', 'p-3']) {
+    for (const cls of ['flex', 'min-h-0', 'grow', 'basis-[628px]', 'flex-col', 'gap-2.5', 'rounded-lg', 'border', 'border-subtle', 'bg-canvas', 'p-3']) {
       expect(root).toHaveClass(cls);
     }
-    // 目录宽 148；右栏的滚动区由面板自带：目录与名牌区各自 min-h-0 overflow-y-auto，说明条不在滚动容器里
+    // 目录宽 280（2026-12-03 用户裁定：148 扣掉图标 / 徽标 / 计数后只剩约 29px，「Codegraph 代码图谱」这类插件分组名放不下）；
+    // 右栏的滚动区由面板自带：目录与名牌区各自 min-h-0 overflow-y-auto，说明条不在滚动容器里
     const list = screen.getByRole('tablist', { name: '工具分组' });
     const grid = list.parentElement?.parentElement;
-    expect(grid).toHaveClass('grid', 'min-h-0', 'flex-1', 'grid-cols-[148px_minmax(0,1fr)]', 'gap-3');
+    expect(grid).toHaveClass('grid', 'min-h-0', 'flex-1', 'grid-cols-[280px_minmax(0,1fr)]', 'gap-3');
+    expect(grid).not.toHaveClass('grid-cols-[148px_minmax(0,1fr)]');
     expect(list).toHaveClass('min-h-0', 'overflow-y-auto');
     expect(screen.getByRole('tabpanel')).toHaveClass('min-h-0');
     const chipScroll = chip('读取文件（read_file）').closest('.overflow-y-auto');
@@ -813,7 +815,7 @@ describe('CapabilityPanel — 布局契约与说明行', () => {
     expect(screen.getByRole('searchbox', { name: '搜索工具' }).parentElement).toHaveClass('h-[30px]', 'bg-surface-2', 'rounded-md');
   });
 
-  it('短窗口可收缩：面板根节点 flex: 0 1 628px（shrink，非 shrink-0），内层网格行受面板高度约束（裁定 R-P15 / R-P16）', async () => {
+  it('短窗口可收缩：面板根节点 flex: 1 1 628px（shrink，非 shrink-0），内层网格行受面板高度约束（裁定 R-P15 / R-P16）', async () => {
     await renderPanel();
     await awaitCatalog();
     // 面板随可用高度收缩：右栏容器被 Dialog 的 max-height + overflow-hidden 限死，shrink-0 会让 628px 的面板
@@ -841,6 +843,18 @@ describe('CapabilityPanel — 布局契约与说明行', () => {
     expect(searchChipScroll).toHaveClass('min-h-0', 'overflow-y-auto');
     expect(searchChipScroll).not.toBe(list);
     expect(grid?.contains(searchChipScroll ?? null)).toBe(true);
+  });
+
+  it('两栏等高：面板 grow 跟随两栏网格的行高（grow-0 会让面板停在 628，左栏更高时底边差 = 行高 − 628）', async () => {
+    await renderPanel();
+    await awaitCatalog();
+    // 2026-12-03 真机实录：配置预置弹窗的左栏被长描述撑到 743px，面板 grow-0 停在 628 → 底边差 115px。
+    // 两栏网格的行高取两栏中较高者；面板是右栏唯一的纵向 flex 项，grow 才会填满行高；矮窗口仍靠 shrink 收缩
+    //（上一条用例）。jsdom 算不了布局，这里只能锁类名——toHaveClass 按 class 记号精确匹配，grow-0 冒充不了 grow。
+    const root = screen.getByTestId('capability-panel');
+    expect(root).toHaveClass('grow', 'shrink', 'basis-[628px]', 'min-h-0');
+    expect(root).not.toHaveClass('grow-0');
+    expect(root).not.toHaveClass('shrink-0');
   });
 
   it('分组行间距按预览定值（裁定 R-P20 更正）：组头到名牌 12px（gap-3）、组间 12px；名牌之间仍 6px', async () => {
@@ -1400,9 +1414,9 @@ describe('CapabilityPanel — MCP / 技能页签的说明条与布局', () => {
     const rootClass = root.className;
     fireEvent.click(tabRadio(/^MCP/));
     await screen.findByRole('checkbox', { name: 'GitHub（github）' });
-    // 切页签不换根节点类名（flex: 0 1 628px / min-height 0 / 内边距 12 …）
+    // 切页签不换根节点类名（flex: 1 1 628px / min-height 0 / 内边距 12 …）
     expect(root.className).toBe(rootClass);
-    expect(root).toHaveClass('min-h-0', 'shrink', 'grow-0', 'basis-[628px]', 'p-3');
+    expect(root).toHaveClass('min-h-0', 'shrink', 'grow', 'basis-[628px]', 'p-3');
     // 不设目录；内容区撑满剩余高度、可收缩
     expect(screen.queryByRole('tablist')).toBeNull();
     expect(screen.getByRole('tabpanel')).toHaveClass('min-h-0', 'flex-1');

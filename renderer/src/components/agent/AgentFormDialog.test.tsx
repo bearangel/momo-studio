@@ -1,6 +1,6 @@
 // renderer/src/components/agent/AgentFormDialog.test.tsx
 //
-// 双栏表单壳行为（840px 统一 agent 配置弹窗计划 Task 1）：
+// 双栏表单壳行为（1000px 统一 agent 配置弹窗计划 Task 1；宽度 2026-12-03 由 840 调到 1000）：
 //   - 渲染 Dialog（role=dialog，可访问名 = title），left / right / footer 各归其容器
 //   - 两栏容器类名契约（滚动防线）：壳只保证行高可收缩，右栏滚动区由面板内容自带
 //   - Esc 关闭透传 Dialog
@@ -36,6 +36,13 @@ describe('AgentFormDialog', () => {
     }
     expect(screen.getByTestId('agent-form-left').className).toContain('overflow-y-auto');
     expect(screen.getByTestId('agent-form-right').className).toContain('min-h-0');
+  });
+
+  it('弹窗宽度定值 1000px（2026-12-03 用户裁定：目录 148 放不下插件分组名，弹窗与目录一起加宽）', () => {
+    render(
+      <AgentFormDialog title="T" onClose={() => {}} left={<span>左</span>} right={<span>右</span>} />,
+    );
+    expect(screen.getByRole('dialog', { name: 'T' })).toHaveStyle({ width: '1000px' });
   });
 
   it('Esc 关闭', () => {

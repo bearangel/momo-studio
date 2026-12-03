@@ -1,6 +1,7 @@
 // renderer/src/components/agent/AgentFormDialog.tsx
 //
-// agent 配置统一双栏表单壳（840px）：左栏基本信息、右栏能力面板，
+// agent 配置统一双栏表单壳（1000px——2026-12-03 由 840 调宽：目录 148 放不下插件分组名，
+// 弹窗与目录一起加宽，用户裁定）：左栏基本信息、右栏能力面板，
 // MemberEditDialog / AgentConfigDialog 在其上填充两栏内容。
 //
 // 布局契约（滚动防线）：Dialog body 经 bodyClassName 改为 flex-col +
@@ -53,7 +54,7 @@ export function AgentFormDialog({ title, onClose, left, right, footer, ariaLabel
       open
       onClose={onClose}
       title={title}
-      width={840}
+      width={1000}
       bodyClassName="flex flex-col overflow-hidden min-h-0"
       footer={footer}
       ariaLabel={ariaLabel}

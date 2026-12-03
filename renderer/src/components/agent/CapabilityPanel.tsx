@@ -36,8 +36,9 @@
 // 伴随工具（ROW_COMPANIONS）：宿主行代表自己 + 伴随工具，勾 / 取消 / 计数 / 搜索字段都按一行算。
 //
 // 滚动契约（Task 1 裁定：壳只保证行高可收缩，右栏滚动区由面板自带）：AgentFormDialog 的右栏容器没有
-// overflow、高度被 Dialog 的 max-height 限死——面板根节点 flex: 0 1 628px / min-height 0（高 628 不随内容增高，
-// 矮窗口里随可用高度收缩，裁定 R-P15）。工具页签的内层网格（目录 | 内容）另把行显式写成 minmax(0, 1fr)
+// overflow、高度被 Dialog 的 max-height 限死——面板根节点 flex: 1 1 628px / min-height 0：基准高 628，
+// 两栏网格的行高更高时随行高生长（grow——2026-12-03 用户反馈：grow-0 让面板停在 628，左栏被长描述撑高后
+// 两栏底边不齐，实测差 115px），矮窗口里随可用高度收缩（裁定 R-P15）。工具页签的内层网格（目录 | 内容）另把行显式写成 minmax(0, 1fr)
 // （裁定 R-P16）——这是冗余保险：两个网格项都带 min-h-0 时，隐式 auto 行在 Chromium 里同样被钳在容器高度
 // （2026-12-03 真机探针实测，两种写法读数相同）；显式写上是为了日后哪个网格项丢了 min-h-0 时，行不会按
 // 内容撑高、溢出被 Dialog body 的 overflow-hidden 裁掉。目录与名牌区各自 min-h-0 overflow-y-auto，说明条与
@@ -805,7 +806,7 @@ function ToolsTab({ panel, model, directory, baseId }: ToolsTabProps): JSX.Eleme
   };
 
   return (
-    <div className="grid min-h-0 flex-1 grid-cols-[148px_minmax(0,1fr)] grid-rows-[minmax(0,1fr)] gap-3">
+    <div className="grid min-h-0 flex-1 grid-cols-[280px_minmax(0,1fr)] grid-rows-[minmax(0,1fr)] gap-3">
       <div className="flex min-h-0 flex-col">
         {/* 负外边距 + 等量内边距把滚动口向外扩 4px：目录项的全局焦点环（2px + 偏移 2px）不被滚动容器裁掉 */}
         <div
@@ -1142,7 +1143,7 @@ export function CapabilityPanel(props: CapabilityPanelProps): JSX.Element {
   return (
     <div
       data-testid="capability-panel"
-      className="flex min-h-0 shrink grow-0 basis-[628px] flex-col gap-2.5 rounded-lg border border-subtle bg-canvas p-3"
+      className="flex min-h-0 shrink grow basis-[628px] flex-col gap-2.5 rounded-lg border border-subtle bg-canvas p-3"
     >
       <div className="flex shrink-0 items-center">
         <Segmented aria-label="能力类型" options={tabOptions} value={tab} onChange={setTab} />

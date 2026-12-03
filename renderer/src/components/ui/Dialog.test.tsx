@@ -21,6 +21,14 @@ describe('Dialog', () => {
     expect(dlg.parentElement).toBe(document.body);
   });
 
+  it('容器有视口上限：高度与宽度都不超过视口减 2rem（宽弹窗在窄窗口里不被裁切）', () => {
+    render(<Dialog open onClose={() => {}} title="宽弹窗" width={1000} />);
+    expect(screen.getByRole('dialog', { name: '宽弹窗' })).toHaveClass(
+      'max-h-[calc(100vh-2rem)]',
+      'max-w-[calc(100vw-2rem)]',
+    );
+  });
+
   it('Esc 触发 onClose', () => {
     const onClose = vi.fn();
     render(<Dialog open onClose={onClose} title="T" />);
