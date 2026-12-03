@@ -51,8 +51,9 @@ const MARKER_NOTE: Record<NonNullable<CapabilityChipProps['marker']>, string> = 
  * 2px 实线 focus 色、外偏 2px。原生 checkbox 是 opacity-0，它自己那份全局焦点环看不见，
  * 所以焦点落在它里面时（has-[:focus-visible]）把环画在整块名牌上；鼠标点击不触发 focus-visible，
  * 与全局策略一致。Tailwind 3.4 的 outline 只给 outline-style，2px 宽度必须另给 outline-2。
+ * 导出给面板的组头全选框共用（同样包着一个视觉隐藏的原生 checkbox），不要各复制一份。
  */
-const FOCUS_RING_CLASSES =
+export const FOCUS_RING_CLASSES =
   'has-[:focus-visible]:outline has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-focus has-[:focus-visible]:outline-offset-2';
 
 export function CapabilityChip({

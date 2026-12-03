@@ -1,17 +1,20 @@
 // renderer/src/components/agent/CapabilityPanel.test.tsx
 //
-// 能力面板测试（agent 配置界面统一计划 Task 4：工具页签 = 分组目录 + 名牌 + 说明条）。
+// 能力面板测试（agent 配置界面统一计划 Task 4：工具页签 = 分组目录 + 名牌 + 说明条；
+// Task 5：MCP / 技能页签、只读模式、override 例外标记）。
 // 行为锁迁移（保留每一条行为锁，只换查询方式）：
 //   - ToolPickerPanel.test.tsx（19 条）→ 目录导航 / 组头三态 / 名牌勾选 / 伴随 / 搜索 / 插件分组 / 状态 / 说明行
 //   - CapabilityTabs.test.tsx 的页签结构、加载态与错误态、edit 模式勾选与快捷按钮
-// MCP / 技能页签、只读、override 例外标记由 Task 5 追加。
+//   - CapabilityTabs.test.tsx 的 MCP / 技能列表、未安装与停用插件过滤、workspaceId 透传、只读、override、
+//     页签计数 → 文件末尾「MCP 页签 / 技能页签 / MCP / 技能搜索 / 候选拉取失败 / 只读 / override / 页签计数」各段
 //
 // Mock 策略（裁定 R-P2，CapabilityTabs.test.tsx 同款）：全文件只用 vi.mock('../../ipc/client') + vi.hoisted 桩，
 // 夹具经 mockGetCatalog.mockResolvedValue(...) 注入。useToolCatalog 是模块级缓存——beforeEach resetModules +
 // renderPanel 动态 import 取 fresh module。不混用 window.api 注入（vi.mock 提升后全文件生效，混用互相顶掉）。
+// resource.list 单桩按 filter.type 分流（mockResources），与生产调用 ipc.resource.list({ type, workspaceId }) 同形。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { fireEvent, render, screen, within } from '@testing-library/react';
-import type { PluginToolInfo, ToolCatalogEntry } from '../../ipc/types';
+import type { PluginToolInfo, ResourceFilter, ResourceItem, ResourceSource, ToolCatalogEntry } from '../../ipc/types';
 import type { Capabilities } from '../../lib/capability-helpers';
 import type { CapabilityPanelProps } from './CapabilityPanel';
 
@@ -46,10 +49,52 @@ const PLUGIN_TOOLS: PluginToolInfo[] = [
   { pluginId: 'q', pluginName: '插件Q', toolName: 'c', fullName: 'plugin:q/c', description: '工具C' },
 ];
 
+/**
+ * MCP / 技能候选夹具（ResourceItem 的通用必填字段齐全，同 CapabilityTabs.test.tsx 的夹具形状）；
+ * extra 覆盖 installed / pluginDisabled / description 等按用例变化的字段。
+ */
+function resource(
+  type: 'mcp' | 'skill',
+  source: ResourceSource,
+  slug: string,
+  name: string,
+  extra: Partial<ResourceItem> = {},
+): ResourceItem {
+  return {
+    id: `${source}-${type}-${slug}`,
+    type,
+    source,
+    slug,
+    name,
+    description: '',
+    installed: true,
+    installable: false,
+    removable: source === 'custom',
+    ...extra,
+  };
+}
+
+/** resource.list 桩：按 filter.type 分流，其余 type 返回空数组（缺省 beforeEach 已是「都返回空」） */
+function mockResources(mcp: ResourceItem[], skill: ResourceItem[]): void {
+  mockResourceList.mockImplementation(async (filter?: ResourceFilter): Promise<ResourceItem[]> => {
+    if (filter?.type === 'mcp') return mcp;
+    if (filter?.type === 'skill') return skill;
+    return [];
+  });
+}
+
+/** Task 5 逐字文案（计划「文案（逐字）」） */
+const MCP_EMPTY = '尚未注册任何 MCP（去 Marketplace → + 添加 MCP）';
+const SKILL_EMPTY = '尚未安装任何技能';
+const NO_MATCH = '无匹配工具';
+const READONLY_EMPTY = '未启用任何工具';
+const OVERRIDE_LEGEND = '无标记 = 跟随默认（定义 + 工作空间）；虚线 = 默认启用但已在此移除；右上 + = 本成员追加';
+const FOOTNOTE_TEXT = '派发、追问、交回结果、提问、报告失败由平台按角色自动提供，无需配置。';
+
 beforeEach(() => {
   // 清模块注册表：配合 renderPanel 的动态 import 拿全新 useToolCatalog（cache = null）
   vi.resetModules();
-  // 默认空：MCP / 技能候选查询都返回空数组（Task 5 接线前的缺省）
+  // 默认空：MCP / 技能候选查询都返回空数组（空态用例依赖此默认）
   mockResourceList.mockResolvedValue([]);
   mockGetCatalog.mockResolvedValue(MOCK_CATALOG);
 });
@@ -92,6 +137,33 @@ function chipRow(name: string): HTMLElement {
   if (!row) throw new Error(`未找到名牌「${name}」的行容器`);
   return row;
 }
+
+/** 名牌根节点（<label class="chip">）：标记类 / data-marker / title 都挂在它上面 */
+function chipLabel(name: string): HTMLElement {
+  const label = chip(name).closest('label');
+  if (!label) throw new Error(`未找到名牌「${name}」的 <label> 根节点`);
+  return label;
+}
+
+/** 只读名牌没有 checkbox 角色：按正文取名牌根节点（说明条里同名的 <b> 不算） */
+function chipByText(text: string): HTMLElement {
+  const label = screen
+    .getAllByText(text)
+    .map((node) => node.closest('label'))
+    .find((el) => el?.classList.contains('chip'));
+  if (!label) throw new Error(`未找到正文为「${text}」的名牌`);
+  return label;
+}
+
+/** 组头容器（高 28）：三态全选框所在的行，含图标 / 组名 / 计数 */
+function headOf(name: string): HTMLElement {
+  const head = chip(name).closest<HTMLElement>('.h-7');
+  if (!head) throw new Error(`未找到组头「${name}」`);
+  return head;
+}
+
+/** 页签头的单选钮（名字以「MCP」「技能」「工具」开头） */
+const tabRadio = (name: RegExp): HTMLElement => screen.getByRole('radio', { name });
 
 describe('CapabilityPanel — 页签头', () => {
   it('页签文案「工具 / MCP / 技能」+ 已选计数；默认工具页签；点击切换', async () => {
@@ -734,7 +806,8 @@ describe('CapabilityPanel — 布局契约与说明行', () => {
     expect(root).toHaveClass('min-h-0', 'shrink', 'basis-[628px]');
     expect(root).not.toHaveClass('shrink-0');
 
-    // 内层网格（目录 | 内容）的行显式有界：隐式 auto 行会长到内容高度，目录条目一多 / 窗口一矮就溢出面板
+    // 内层网格（目录 | 内容）的行显式有界（R-P16，冗余保险：两个网格项都带 min-h-0 时 Chromium 实测隐式 auto 行
+    // 同样被钳在容器高度；显式写上是为了日后哪个网格项丢了 min-h-0 时，行不会按内容撑高、溢出被 Dialog body 裁掉）
     const list = screen.getByRole('tablist', { name: '工具分组' });
     const grid = list.parentElement?.parentElement;
     expect(grid).toHaveClass('grid-rows-[minmax(0,1fr)]');
@@ -752,5 +825,534 @@ describe('CapabilityPanel — 布局契约与说明行', () => {
     expect(searchChipScroll).toHaveClass('min-h-0', 'overflow-y-auto');
     expect(searchChipScroll).not.toBe(list);
     expect(grid?.contains(searchChipScroll ?? null)).toBe(true);
+  });
+});
+
+describe('CapabilityPanel — MCP 页签', () => {
+  it('MCP 页签：候选按来源分组（自定义 / 系统预置 / 插件 / 网络资源），组头有三态全选框，名牌 = name，勾选 → onChange.mcps 加入；取消 → 移除', async () => {
+    mockResources(
+      [
+        // 候选顺序故意打乱：分组顺序固定为 自定义 → 系统预置 → 插件 → 网络资源，组内保持候选顺序
+        resource('mcp', 'marketplace', 'github', 'GitHub', { description: '代码托管平台' }),
+        resource('mcp', 'custom', 'db-query', '序列数据库查询'),
+        resource('mcp', 'builtin', 'figma', 'Figma'),
+        resource('mcp', 'smithery', 'notion', 'Notion'),
+        resource('mcp', 'custom', 'filesystem', 'Filesystem'),
+        resource('mcp', 'hub', 'gitlab', 'GitLab'),
+        resource('mcp', 'plugin', 'playwright', 'Playwright', { removable: false }),
+      ],
+      [],
+    );
+    const { onChange, rerenderPanel } = await renderPanel({ value: caps(['read_file'], ['figma']) });
+    await awaitCatalog();
+    fireEvent.click(tabRadio(/^MCP/));
+    await screen.findByRole('checkbox', { name: 'GitHub（github）' });
+    const panel = screen.getByRole('tabpanel');
+    // DOM 顺序 = 组头 + 该组名牌；marketplace / smithery / hub 合并进「网络资源」
+    expect(within(panel).getAllByRole('checkbox').map((el) => el.getAttribute('aria-label'))).toEqual([
+      '启用 自定义 全部 MCP',
+      '序列数据库查询（db-query）',
+      'Filesystem（filesystem）',
+      '启用 系统预置 全部 MCP',
+      'Figma（figma）',
+      '启用 插件 全部 MCP',
+      'Playwright（playwright）',
+      '启用 网络资源 全部 MCP',
+      'GitHub（github）',
+      'Notion（notion）',
+      'GitLab（gitlab）',
+    ]);
+    // 组名与来源图标（规格 §3.2.3：自定义 Wrench / 系统预置 Package / 插件 Puzzle / 网络资源 ExternalLink）
+    const iconOf = (head: string): HTMLElement => {
+      const icon = chip(head).closest('label')?.nextElementSibling as HTMLElement | null;
+      if (!icon) throw new Error(`未找到组头「${head}」的图标`);
+      return icon;
+    };
+    expect(within(headOf('启用 自定义 全部 MCP')).getByText('自定义')).toBeInTheDocument();
+    expect(within(headOf('启用 系统预置 全部 MCP')).getByText('系统预置')).toBeInTheDocument();
+    expect(within(headOf('启用 插件 全部 MCP')).getByText('插件')).toBeInTheDocument();
+    expect(within(headOf('启用 网络资源 全部 MCP')).getByText('网络资源')).toBeInTheDocument();
+    expect(iconOf('启用 自定义 全部 MCP')).toHaveClass('lucide-wrench');
+    expect(iconOf('启用 系统预置 全部 MCP')).toHaveClass('lucide-package');
+    expect(iconOf('启用 插件 全部 MCP')).toHaveClass('lucide-puzzle');
+    expect(iconOf('启用 网络资源 全部 MCP')).toHaveClass('lucide-external-link');
+    // 组头计数 = 已启用 / 总数
+    expect(within(headOf('启用 系统预置 全部 MCP')).getByText('1/1')).toBeInTheDocument();
+    expect(within(headOf('启用 网络资源 全部 MCP')).getByText('0/3')).toBeInTheDocument();
+    // 名牌 = name；title =「名称（slug）」
+    expect(chipLabel('序列数据库查询（db-query）')).toHaveTextContent(/^序列数据库查询$/);
+    expect(chipLabel('序列数据库查询（db-query）').title).toBe('序列数据库查询（db-query）');
+
+    // 组头三态：未勾 → 点全选 = 整组并入（已有项在前，组内按候选顺序）
+    const network = () => chip('启用 网络资源 全部 MCP') as HTMLInputElement;
+    expect(network().checked).toBe(false);
+    expect(network().indeterminate).toBe(false);
+    fireEvent.click(network());
+    expect(onChange).toHaveBeenLastCalledWith({ tools: ['read_file'], mcps: ['figma', 'github', 'notion', 'gitlab'], skills: [] });
+
+    // 部分 → indeterminate；取消已勾的名牌 → 移除；勾选未勾的名牌 → 加入
+    rerenderPanel({ value: caps(['read_file'], ['figma', 'github']) });
+    expect(network().checked).toBe(false);
+    expect(network().indeterminate).toBe(true);
+    expect(within(headOf('启用 网络资源 全部 MCP')).getByText('1/3')).toBeInTheDocument();
+    expect(chip('GitHub（github）')).toBeChecked();
+    fireEvent.click(chip('GitHub（github）'));
+    expect(onChange).toHaveBeenLastCalledWith({ tools: ['read_file'], mcps: ['figma'], skills: [] });
+    fireEvent.click(chip('Notion（notion）'));
+    expect(onChange).toHaveBeenLastCalledWith({ tools: ['read_file'], mcps: ['figma', 'github', 'notion'], skills: [] });
+
+    // 全勾 → checked；点取消 → 整组移除
+    rerenderPanel({ value: caps(['read_file'], ['figma', 'github', 'notion', 'gitlab']) });
+    expect(network().checked).toBe(true);
+    expect(network().indeterminate).toBe(false);
+    fireEvent.click(network());
+    expect(onChange).toHaveBeenLastCalledWith({ tools: ['read_file'], mcps: ['figma'], skills: [] });
+    // 页签计数 = 已选数
+    expect(within(tabRadio(/^MCP/)).getByText('4')).toBeInTheDocument();
+  });
+
+  it('MCP 页签：未安装（installed=false）不展示；pluginDisabled 不展示；resource.list 收到 workspaceId', async () => {
+    mockResources(
+      [
+        resource('mcp', 'custom', 'a', '甲'),
+        resource('mcp', 'marketplace', 'remote', 'remote', { installed: false, installable: true, removable: false }),
+        resource('mcp', 'plugin', 'cgx', 'cgx', { pluginDisabled: true, removable: false }),
+      ],
+      [resource('skill', 'plugin', 'cg-usage', 'cg-usage', { pluginDisabled: true, removable: false })],
+    );
+    await renderPanel({ workspaceId: 'ws1' });
+    await awaitCatalog();
+    // 两类候选都在挂载时按 workspaceId 拉取（plugin 源行按 ws 启停标注后才判过滤）
+    expect(mockResourceList).toHaveBeenCalledWith({ type: 'mcp', workspaceId: 'ws1' });
+    expect(mockResourceList).toHaveBeenCalledWith({ type: 'skill', workspaceId: 'ws1' });
+    fireEvent.click(tabRadio(/^MCP/));
+    await screen.findByRole('checkbox', { name: '甲（a）' });
+    expect(screen.queryByRole('checkbox', { name: /remote|cgx/ })).toBeNull();
+    expect(screen.queryByText('remote')).toBeNull();
+    expect(screen.queryByText('cgx')).toBeNull();
+    // 技能候选只有停用插件的一行 → 过滤后为空 → 空态，不残留停用行
+    fireEvent.click(tabRadio(/^技能/));
+    expect(await screen.findByText(SKILL_EMPTY)).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(screen.queryByText('cg-usage')).toBeNull();
+  });
+
+  it('空态文案逐字：MCP →「尚未注册任何 MCP（去 Marketplace → + 添加 MCP）」；技能 →「尚未安装任何技能」；未安装项全被过滤后同样落空态', async () => {
+    mockResources(
+      [resource('mcp', 'marketplace', 'remote', 'remote', { installed: false, installable: true, removable: false })],
+      [],
+    );
+    await renderPanel();
+    await awaitCatalog();
+    fireEvent.click(tabRadio(/^MCP/));
+    // 未安装的条目不展示：候选为空 → 空态文案（三级文字色，不是错误色）；无名牌、无说明条
+    expect(await screen.findByText(MCP_EMPTY)).toHaveClass('text-tertiary');
+    expect(screen.queryByRole('checkbox', { name: /remote/ })).toBeNull();
+    expect(screen.queryByTestId('capability-strip')).toBeNull();
+    fireEvent.click(tabRadio(/^技能/));
+    expect(await screen.findByText(SKILL_EMPTY)).toBeInTheDocument();
+  });
+});
+
+describe('CapabilityPanel — 技能页签', () => {
+  it('技能页签：候选 / 勾选 / 未安装过滤同上', async () => {
+    mockResources(
+      [],
+      [
+        resource('skill', 'builtin', 'code-review', '代码审查', { description: '审查代码变更', removable: false }),
+        resource('skill', 'custom', 'prd', 'PRD 写作'),
+        resource('skill', 'marketplace', 'web-research', 'web-research', { installed: false, installable: true }),
+        resource('skill', 'plugin', 'cg-usage', 'cg-usage', { pluginDisabled: true, removable: false }),
+      ],
+    );
+    const { onChange, rerenderPanel } = await renderPanel({ value: caps([], ['github']) });
+    await awaitCatalog();
+    fireEvent.click(tabRadio(/^技能/));
+    await screen.findByRole('checkbox', { name: '代码审查（code-review）' });
+    // 来源分组与组头同 MCP；未安装与停用插件的技能不出现
+    expect(within(screen.getByRole('tabpanel')).getAllByRole('checkbox').map((el) => el.getAttribute('aria-label'))).toEqual([
+      '启用 自定义 全部技能',
+      'PRD 写作（prd）',
+      '启用 系统预置 全部技能',
+      '代码审查（code-review）',
+    ]);
+    // 勾选 → onChange.skills 加入（tools / mcps 原样带回）；取消 → 移除
+    fireEvent.click(chip('代码审查（code-review）'));
+    expect(onChange).toHaveBeenLastCalledWith({ tools: [], mcps: ['github'], skills: ['code-review'] });
+    rerenderPanel({ value: caps([], ['github'], ['code-review']) });
+    expect(chip('代码审查（code-review）')).toBeChecked();
+    fireEvent.click(chip('代码审查（code-review）'));
+    expect(onChange).toHaveBeenLastCalledWith({ tools: [], mcps: ['github'], skills: [] });
+    // 组头全选 = 整组并入（已有项在前）
+    fireEvent.click(chip('启用 自定义 全部技能'));
+    expect(onChange).toHaveBeenLastCalledWith({ tools: [], mcps: ['github'], skills: ['code-review', 'prd'] });
+  });
+});
+
+describe('CapabilityPanel — MCP / 技能搜索', () => {
+  it('MCP / 技能搜索：按 name / slug 过滤，空组隐藏', async () => {
+    mockResources(
+      [
+        resource('mcp', 'custom', 'github', 'GitHub'),
+        resource('mcp', 'custom', 'db-query', '序列数据库查询'),
+        resource('mcp', 'builtin', 'figma', 'Figma'),
+        resource('mcp', 'builtin', 'slack', 'Slack'),
+      ],
+      [resource('skill', 'builtin', 'code-review', '代码审查'), resource('skill', 'custom', 'prd', 'PRD 写作')],
+    );
+    const { onChange } = await renderPanel();
+    await awaitCatalog();
+    fireEvent.click(tabRadio(/^MCP/));
+    await screen.findByRole('checkbox', { name: 'GitHub（github）' });
+    const mcpSearch = screen.getByRole('searchbox', { name: '搜索 MCP' });
+    expect(mcpSearch).toHaveAttribute('placeholder', '搜索 MCP…');
+    expect(screen.queryByRole('tablist')).toBeNull();
+
+    // slug 通道：只剩「序列数据库查询」；没有命中的「系统预置」整组隐藏（组头也不留）
+    fireEvent.change(mcpSearch, { target: { value: 'db-q' } });
+    expect(chip('序列数据库查询（db-query）')).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: 'GitHub（github）' })).toBeNull();
+    expect(screen.queryByRole('checkbox', { name: '启用 系统预置 全部 MCP' })).toBeNull();
+    expect(screen.queryByText('系统预置')).toBeNull();
+    // 组头计数与全选仍按整组算（与工具页签搜索态一致）：0/2，点全选 = 整组并入（含被搜索藏起的 GitHub）
+    expect(within(headOf('启用 自定义 全部 MCP')).getByText('0/2')).toBeInTheDocument();
+    fireEvent.click(chip('启用 自定义 全部 MCP'));
+    expect(onChange).toHaveBeenLastCalledWith({ tools: [], mcps: ['github', 'db-query'], skills: [] });
+
+    // name 通道（大小写不敏感）
+    fireEvent.change(mcpSearch, { target: { value: '序列' } });
+    expect(chip('序列数据库查询（db-query）')).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: 'GitHub（github）' })).toBeNull();
+    fireEvent.change(mcpSearch, { target: { value: 'GITHUB' } });
+    expect(chip('GitHub（github）')).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: '序列数据库查询（db-query）' })).toBeNull();
+    // 无命中 →「无匹配工具」：组头、名牌、说明条都不留
+    fireEvent.change(mcpSearch, { target: { value: 'zzz' } });
+    expect(screen.getByText(NO_MATCH)).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(screen.queryByTestId('capability-strip')).toBeNull();
+    // 清空 → 两组全部回来（2 个组头 + 4 个名牌）
+    fireEvent.change(mcpSearch, { target: { value: '' } });
+    expect(screen.getAllByRole('checkbox')).toHaveLength(6);
+
+    // 关键字各页签独立：MCP 的关键字不带到技能 / 工具页签；切回 MCP 仍在
+    fireEvent.change(mcpSearch, { target: { value: 'slack' } });
+    fireEvent.click(tabRadio(/^技能/));
+    await screen.findByRole('checkbox', { name: '代码审查（code-review）' });
+    const skillSearch = screen.getByRole('searchbox', { name: '搜索技能' });
+    expect(skillSearch).toHaveAttribute('placeholder', '搜索技能…');
+    expect(skillSearch).toHaveValue('');
+    expect(chip('PRD 写作（prd）')).toBeInTheDocument();
+    // 技能搜索：slug 片段命中 代码审查；「自定义」组没有命中 → 隐藏
+    fireEvent.change(skillSearch, { target: { value: 'code-re' } });
+    expect(chip('代码审查（code-review）')).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: 'PRD 写作（prd）' })).toBeNull();
+    expect(screen.queryByRole('checkbox', { name: '启用 自定义 全部技能' })).toBeNull();
+    fireEvent.click(tabRadio(/^MCP/));
+    expect(screen.getByRole('searchbox', { name: '搜索 MCP' })).toHaveValue('slack');
+    expect(chip('Slack（slack）')).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: 'GitHub（github）' })).toBeNull();
+    // 工具页签的搜索框没有被 MCP 的关键字污染，目录照常
+    fireEvent.click(tabRadio(/^工具/));
+    expect(screen.getByRole('searchbox', { name: '搜索工具' })).toHaveValue('');
+    expect(screen.getAllByRole('tab')).toHaveLength(4);
+  });
+});
+
+describe('CapabilityPanel — MCP / 技能候选拉取失败', () => {
+  it('MCP / 技能候选拉取失败 → 行内错误（含「加载失败」）且不崩', async () => {
+    // 两个 type 各自失败：错误文案带页签名，互不影响
+    mockResourceList.mockImplementation((filter?: ResourceFilter): Promise<ResourceItem[]> =>
+      filter?.type === 'skill' ? Promise.reject(new Error('skill 挂了')) : Promise.reject(new Error('mcp 挂了')),
+    );
+    await renderPanel({ value: caps([], ['github']) });
+    await awaitCatalog();
+    fireEvent.click(tabRadio(/^MCP/));
+    const err = await screen.findByText(/^MCP 候选加载失败：\s*mcp 挂了$/);
+    expect(err).toHaveClass('text-status-error');
+    expect(err).not.toHaveClass('text-tertiary');
+    // 错误 ≠ 空态：不出空态文案、不出名牌；不崩：页签、页脚说明行、面板根节点照常
+    expect(screen.queryByText(MCP_EMPTY)).toBeNull();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(screen.getByText(FOOTNOTE_TEXT)).toBeInTheDocument();
+    expect(screen.getByTestId('capability-panel')).toBeInTheDocument();
+    // 不阻塞别的页签：技能页签的错误是自己的那一行；工具页签照常可勾
+    fireEvent.click(tabRadio(/^技能/));
+    expect(await screen.findByText(/^技能候选加载失败：\s*skill 挂了$/)).toHaveClass('text-status-error');
+    expect(screen.queryByText(/MCP 候选加载失败/)).toBeNull();
+    fireEvent.click(tabRadio(/^工具/));
+    expect(await screen.findByRole('checkbox', { name: '读取文件（read_file）' })).not.toBeDisabled();
+  });
+
+  it('候选拉取失败与成功互不影响：MCP 失败时技能页签的候选照常列出；被拒的不是 Error（字符串）也能落到错误行', async () => {
+    mockResourceList.mockImplementation((filter?: ResourceFilter): Promise<ResourceItem[]> => {
+      if (filter?.type === 'skill') {
+        return Promise.resolve([resource('skill', 'builtin', 'code-review', '代码审查', { removable: false })]);
+      }
+      return Promise.reject('network down');
+    });
+    await renderPanel();
+    await awaitCatalog();
+    fireEvent.click(tabRadio(/^技能/));
+    expect(await screen.findByRole('checkbox', { name: '代码审查（code-review）' })).toBeInTheDocument();
+    expect(screen.queryByText(/加载失败/)).toBeNull();
+    fireEvent.click(tabRadio(/^MCP/));
+    expect(await screen.findByText(/^MCP 候选加载失败：\s*network down$/)).toHaveClass('text-status-error');
+  });
+});
+
+describe('CapabilityPanel — 只读模式（配置预置）', () => {
+  it('只读：无 checkbox 角色；只列已启用名牌；组内 0 启用 →「未启用任何工具」；点击名牌不触发 onChange；无快速填充', async () => {
+    mockResources(
+      [resource('mcp', 'custom', 'github', 'GitHub'), resource('mcp', 'builtin', 'figma', 'Figma')],
+      [resource('skill', 'builtin', 'code-review', '代码审查')],
+    );
+    const { onChange, rerenderPanel } = await renderPanel({
+      mode: 'readonly',
+      quickFill: true,
+      value: caps(['bash'], ['github']),
+    });
+    await awaitCatalog();
+    // 目录计数照常；初始选中第一个有已启用工具的组（Shell）
+    expect(selectedTab()).toHaveAccessibleName('Shell 1/1');
+    expect(screen.getByRole('tab', { name: '文件 0/2' })).toBeInTheDocument();
+    // 无 checkbox 角色：组头全选框与名牌勾选框都不渲染（不再是 disabled 的 checkbox）
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(within(screen.getByRole('tabpanel')).getByText('1 个工具 · 已启用 1')).toBeInTheDocument();
+    // 只列已启用名牌：只读外观（chip-ro、内部无 input）；未启用的不列
+    const bash = chipByText('终端命令');
+    expect(bash).toHaveClass('chip', 'chip-ro', 'bg-surface-2');
+    expect(bash.querySelector('input')).toBeNull();
+    expect(within(screen.getByRole('tabpanel')).queryByText(/读取文件|写入文件/)).toBeNull();
+    // 说明条照常：默认显示本组（唯一的）已启用名牌
+    expect(within(strip()).getByText('终端命令')).toBeInTheDocument();
+    // 点击名牌不触发 onChange
+    fireEvent.click(within(bash).getByText('终端命令'));
+    expect(onChange).not.toHaveBeenCalled();
+    // 组内 0 启用 → 内容区「未启用任何工具」；该组名牌不出现
+    fireEvent.click(tab('文件 0/2'));
+    expect(screen.getByText(READONLY_EMPTY)).toHaveClass('text-tertiary');
+    expect(screen.queryByText('读取文件')).toBeNull();
+    expect(screen.queryByText('写入文件')).toBeNull();
+    expect(screen.queryByTestId('capability-strip')).toBeNull();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    // 无快速填充（即便传了 quickFill）
+    expect(screen.queryByRole('button', { name: /^标准/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^全部/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: '清空' })).toBeNull();
+    // MCP / 技能页签同样只读：只列已启用；0 启用的组不出现
+    fireEvent.click(tabRadio(/^MCP/));
+    await screen.findByText('GitHub', { selector: '.chip span' });
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(chipByText('GitHub')).toHaveClass('chip-ro');
+    expect(screen.queryByText('Figma')).toBeNull();
+    expect(screen.queryByText('系统预置')).toBeNull();
+    expect(within(screen.getByRole('tabpanel')).getByText('来源：自定义')).toBeInTheDocument();
+    // 一个都没启用 →「未启用任何工具」（组头也不留）
+    rerenderPanel({ value: caps(['bash']) });
+    expect(screen.getByText(READONLY_EMPTY)).toBeInTheDocument();
+    expect(screen.queryByText('自定义')).toBeNull();
+    expect(screen.queryByTestId('capability-strip')).toBeNull();
+  });
+
+  it('只读搜索：只在已启用名牌里过滤；命中组里没有已启用的命中行 → 该组不出现；清空搜索回到之前选中的组', async () => {
+    await renderPanel({ mode: 'readonly', value: caps(['read_file', 'grep', 'bash']) });
+    await awaitCatalog();
+    expect(selectedTab()).toHaveAccessibleName('文件 1/2');
+    const search = screen.getByRole('searchbox', { name: '搜索工具' });
+    // 「写入」只命中未启用的 write_file → 等同无匹配（目录只剩「全部结果 0/0」，与编辑模式无命中时同款）
+    fireEvent.change(search, { target: { value: '写入' } });
+    expect(screen.getByText(NO_MATCH)).toBeInTheDocument();
+    expect(screen.getAllByRole('tab')).toHaveLength(1);
+    expect(selectedTab()).toHaveAccessibleName('全部结果 0/0');
+    // 「re」命中三组（read_file / grep / create_task）：有已启用命中行的两组留下，任务组没有 → 不出现
+    fireEvent.change(search, { target: { value: 're' } });
+    expect(screen.getAllByRole('tab')).toHaveLength(3);
+    expect(selectedTab()).toHaveAccessibleName('全部结果 2/3');
+    expect(tab('文件 1/2')).toBeInTheDocument();
+    expect(tab('搜索 1/1')).toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: /^任务/ })).toBeNull();
+    expect(chipByText('读取文件')).toBeInTheDocument();
+    expect(chipByText('内容搜索')).toBeInTheDocument();
+    expect(screen.queryByText('写入文件')).toBeNull();
+    // 分组行的组头不带全选框，计数照常
+    expect(within(screen.getByRole('tabpanel')).getByText('1/2')).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    // 清空搜索 → 回到之前选中的组
+    fireEvent.change(search, { target: { value: '' } });
+    expect(selectedTab()).toHaveAccessibleName('文件 1/2');
+    expect(chipByText('读取文件')).toBeInTheDocument();
+    expect(screen.getByText('2 个工具 · 已启用 1')).toBeInTheDocument();
+  });
+
+  it('例外标记只在 override 模式画：edit / readonly 传了 markers 也不带标记、不出图例（R-P10）', async () => {
+    const markers = { added: new Set(['bash']), removed: new Set(['write_file']) };
+    const edit = await renderPanel({ mode: 'edit', markers });
+    await awaitCatalog();
+    expect(chipLabel('写入文件（write_file）')).not.toHaveAttribute('data-marker');
+    expect(chipLabel('写入文件（write_file）')).not.toHaveClass('marker-removed', 'border-dashed');
+    expect(screen.queryByText(OVERRIDE_LEGEND)).toBeNull();
+    edit.unmount();
+
+    await renderPanel({ mode: 'readonly', markers, value: caps(['bash']) });
+    expect((await screen.findByText('终端命令', { selector: '.chip span' })).closest('label')).not.toHaveAttribute(
+      'data-marker',
+    );
+    expect(screen.queryByText(OVERRIDE_LEGEND)).toBeNull();
+  });
+});
+
+describe('CapabilityPanel — override 模式（成员编辑）', () => {
+  it('override：图例行文案逐字；markers.added 含某行 → marker-added；markers.removed 含某行 → marker-removed；可交互；无快速填充', async () => {
+    mockResources(
+      [resource('mcp', 'custom', 'github', 'GitHub'), resource('mcp', 'builtin', 'figma', 'Figma')],
+      [],
+    );
+    const onPluginToggle = vi.fn();
+    const { onChange } = await renderPanel({
+      mode: 'override',
+      quickFill: true,
+      value: caps(['read_file', 'bash'], ['github']),
+      pluginTools: PLUGIN_TOOLS,
+      pluginChecked: ['plugin:p/a', 'plugin:q/c'],
+      onPluginToggle,
+      markers: { added: new Set(['bash', 'plugin:q/c', 'github']), removed: new Set(['write_file', 'figma']) },
+    });
+    await awaitCatalog();
+    // 图例行逐字（取代旧的「默认（def + workspace）：… 勾选 = 保留/添加；取消 = 移除」提示）
+    expect(screen.getByText(OVERRIDE_LEGEND)).toBeInTheDocument();
+    expect(screen.queryByText(/默认（def \+ workspace）/)).toBeNull();
+    expect(screen.queryByText(/勾选 = 保留\/添加/)).toBeNull();
+    // 初始选中文件组：write_file 在 markers.removed → 虚线（marker-removed），title 由名牌追加标记说明；
+    // read_file 不在任一集合 → 无标记（data-marker 不落）
+    expect(chipLabel('写入文件（write_file）')).toHaveClass('marker-removed', 'border-dashed');
+    expect(chipLabel('写入文件（write_file）')).toHaveAttribute('data-marker', 'removed');
+    expect(chipLabel('写入文件（write_file）').title).toBe('写入文件（write_file） · 默认启用，已在此移除');
+    expect(chipLabel('读取文件（read_file）')).not.toHaveClass('marker-added', 'marker-removed');
+    expect(chipLabel('读取文件（read_file）')).not.toHaveAttribute('data-marker');
+    expect(chipLabel('读取文件（read_file）').title).toBe('读取文件（read_file）');
+    // 可交互：不 disabled；点击按最终值走 onChange（标记由调用方换算，面板只画）
+    expect(chip('写入文件（write_file）')).not.toBeDisabled();
+    fireEvent.click(chip('写入文件（write_file）'));
+    expect(onChange).toHaveBeenLastCalledWith(caps(['read_file', 'bash', 'write_file'], ['github']));
+    // markers.added 含某行 → marker-added（右上 +）：Shell 组的 bash
+    fireEvent.click(tab('Shell 1/1'));
+    expect(chipLabel('终端命令（bash）')).toHaveClass('marker-added');
+    expect(chipLabel('终端命令（bash）')).toHaveAttribute('data-marker', 'added');
+    expect(chipLabel('终端命令（bash）').title).toBe('终端命令（bash） · 本成员追加');
+    // 插件行按全名：plugin:q/c 追加、plugin:p/a 无标记；插件勾选仍只走 onPluginToggle
+    fireEvent.click(tab('插件Q 1/1'));
+    expect(chipLabel('启用 plugin:q/c')).toHaveClass('marker-added');
+    fireEvent.click(chip('启用 plugin:q/c'));
+    expect(onPluginToggle).toHaveBeenLastCalledWith('plugin:q/c', false);
+    fireEvent.click(tab('插件P 1/2'));
+    expect(chipLabel('启用 plugin:p/a')).not.toHaveClass('marker-added', 'marker-removed');
+    // MCP 页签：按 slug 标记；图例同样在场
+    fireEvent.click(tabRadio(/^MCP/));
+    await screen.findByRole('checkbox', { name: 'GitHub（github）' });
+    expect(chipLabel('GitHub（github）')).toHaveClass('marker-added');
+    expect(chipLabel('Figma（figma）')).toHaveClass('marker-removed', 'border-dashed');
+    expect(screen.getByText(OVERRIDE_LEGEND)).toBeInTheDocument();
+    // 无快速填充（即便传了 quickFill：override 下用户精细调整，不提供批量操作）
+    expect(screen.queryByRole('button', { name: /^标准/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^全部/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: '清空' })).toBeNull();
+  });
+});
+
+describe('CapabilityPanel — 页签计数', () => {
+  it('页签计数：工具 = 内置已选 + pluginChecked.length（传 pluginChecked 时同时传 pluginTools）；MCP / 技能 = 已选数', async () => {
+    const { rerenderPanel } = await renderPanel({
+      value: caps(['read_file', 'write_file'], ['github', 'figma'], ['code-review']),
+      pluginTools: PLUGIN_TOOLS,
+      pluginChecked: ['plugin:p/a', 'plugin:q/c'],
+    });
+    const count = (name: RegExp): string => within(tabRadio(name)).getByText(/^\d+$/).textContent ?? '';
+    expect(count(/^工具/)).toBe('4');
+    expect(count(/^MCP/)).toBe('2');
+    expect(count(/^技能/)).toBe('1');
+    // value.tools 里的 plugin: 引用归插件侧、不计入内置；计数只跟 value / pluginChecked 走（与目录是否就绪、候选多少无关）
+    rerenderPanel({
+      value: caps(['read_file', 'plugin:p/b'], ['figma'], []),
+      pluginTools: PLUGIN_TOOLS,
+      pluginChecked: ['plugin:p/a', 'plugin:q/c'],
+    });
+    expect(count(/^工具/)).toBe('3');
+    expect(count(/^MCP/)).toBe('1');
+    expect(count(/^技能/)).toBe('0');
+  });
+});
+
+describe('CapabilityPanel — MCP / 技能页签的说明条与布局', () => {
+  it('MCP 说明条 = 名称 · slug · description · 来源；pointerenter / focus 换名牌；悬停目标是生成盒子的元素', async () => {
+    mockResources(
+      [
+        resource('mcp', 'custom', 'github', 'GitHub', { description: '代码托管平台：仓库、Issue、PR 与评审流。' }),
+        resource('mcp', 'builtin', 'figma', 'Figma'),
+      ],
+      [],
+    );
+    await renderPanel();
+    await awaitCatalog();
+    fireEvent.click(tabRadio(/^MCP/));
+    await screen.findByRole('checkbox', { name: 'GitHub（github）' });
+    // 默认 = 第一个候选；来源图标随组（GitHub 在「自定义」→ Wrench）
+    expect(within(strip()).getByText('GitHub')).toBeInTheDocument();
+    expect(within(strip()).getByText('github')).toBeInTheDocument();
+    expect(within(strip()).getByText('代码托管平台：仓库、Issue、PR 与评审流。')).toBeInTheDocument();
+    expect(within(strip()).getByText('来源：自定义')).toBeInTheDocument();
+    expect(strip().querySelector('svg')).toHaveClass('lucide-wrench');
+    // 悬停另一个名牌 → 切换；description 为空不出说明行；图标换成「系统预置」的 Package
+    fireEvent.pointerEnter(chipRow('Figma（figma）'));
+    expect(within(strip()).getByText('Figma')).toBeInTheDocument();
+    expect(within(strip()).getByText('figma')).toBeInTheDocument();
+    expect(within(strip()).getByText('来源：系统预置')).toBeInTheDocument();
+    expect(within(strip()).queryByText(/代码托管平台/)).toBeNull();
+    expect(strip().querySelector('svg')).toHaveClass('lucide-package');
+    // 键盘聚焦同样切换
+    fireEvent.focus(chip('GitHub（github）'));
+    expect(within(strip()).getByText('GitHub')).toBeInTheDocument();
+    // 包裹层：生成盒子的元素（不是 display: contents），是名牌区的直接 flex 项、只包这一个名牌
+    const wrapper = chipRow('GitHub（github）');
+    expect(wrapper).not.toHaveClass('contents');
+    expect(wrapper).toHaveClass('flex');
+    expect(wrapper.parentElement).toHaveClass('flex-wrap');
+    expect(wrapper.children).toHaveLength(1);
+  });
+
+  it('MCP / 技能页签：面板不跳高——根节点类名不变、无目录、滚动区由页签自带且说明条常驻其外（类名契约，同工具页签）', async () => {
+    mockResources(
+      [resource('mcp', 'custom', 'github', 'GitHub'), resource('mcp', 'builtin', 'figma', 'Figma')],
+      [resource('skill', 'builtin', 'code-review', '代码审查')],
+    );
+    await renderPanel();
+    await awaitCatalog();
+    const root = screen.getByTestId('capability-panel');
+    const rootClass = root.className;
+    fireEvent.click(tabRadio(/^MCP/));
+    await screen.findByRole('checkbox', { name: 'GitHub（github）' });
+    // 切页签不换根节点类名（flex: 0 1 628px / min-height 0 / 内边距 12 …）
+    expect(root.className).toBe(rootClass);
+    expect(root).toHaveClass('min-h-0', 'shrink', 'grow-0', 'basis-[628px]', 'p-3');
+    // 不设目录；内容区撑满剩余高度、可收缩
+    expect(screen.queryByRole('tablist')).toBeNull();
+    expect(screen.getByRole('tabpanel')).toHaveClass('min-h-0', 'flex-1');
+    expect(screen.getByRole('tabpanel')).not.toHaveClass('shrink-0');
+    // 名牌区自带滚动（min-h-0 overflow-y-auto）、四周留 6px、组间距 12；说明条不在滚动容器里
+    const chipScroll = chip('GitHub（github）').closest('.overflow-y-auto');
+    expect(chipScroll).toHaveClass('min-h-0', 'overflow-y-auto');
+    expect(chipScroll?.firstElementChild).toHaveClass('flex-col', 'gap-3', 'p-1.5');
+    expect(headOf('启用 自定义 全部 MCP')).toHaveClass('h-7');
+    expect(strip().closest('.overflow-y-auto')).toBeNull();
+    expect(strip()).toHaveClass('shrink-0');
+    // 搜索框高 30；页脚说明行常驻
+    expect(screen.getByRole('searchbox', { name: '搜索 MCP' }).parentElement).toHaveClass('h-[30px]');
+    expect(screen.getByText(FOOTNOTE_TEXT).closest('p')).toHaveClass('shrink-0');
+    // 技能页签同款
+    fireEvent.click(tabRadio(/^技能/));
+    await screen.findByRole('checkbox', { name: '代码审查（code-review）' });
+    expect(root.className).toBe(rootClass);
+    expect(screen.getByRole('tabpanel')).toHaveClass('min-h-0', 'flex-1');
+    expect(chip('代码审查（code-review）').closest('.overflow-y-auto')).toHaveClass('min-h-0', 'overflow-y-auto');
   });
 });
