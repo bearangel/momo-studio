@@ -1,11 +1,12 @@
 // renderer/src/components/agent/EnablePresetDialog.test.tsx
 //
-// 启用/配置弹窗行为（spec 2026-09-22 §4）：
+// 启用预设弹窗行为（spec 2026-09-22 §4；2026-12-03 起只剩启用模式）：
 //   - 启用模式：必填拦截；保存调用 enablePreset（含 joinWorkspaceId/setAsDefault 联动）
-//   - 编辑模式：预填 def 模型；保存调用 updateDefinition（仅模型字段）
 //   - 默认模型预填（defaultChatModel）
 //   - D4：enable 成功后重载 workspace store（真实 load → ipc.workspace.list）
 //   - D13：enable 成功写 installNotice（对象形态带「去会话」CTA）
+// 原「编辑模式（配置已启用 def）」用例迁移至 AgentConfigDialog.test.tsx 的 configure 段
+// （agent 配置界面统一计划 Task 7）。
 //
 // Mock 策略（momo-test-rules，对齐邻近 ProviderModelPicker/DefinitionEditor 测试）：
 // mock 收窄到 window.api 进程边界（ipc client 是运行时读 window.api 的 Proxy，
@@ -20,13 +21,12 @@ import { useWorkspaceStore } from '../../stores/workspace.store';
 import { useProviderStore } from '../../stores/provider.store';
 import { useAgentStore } from '../../stores/agent.store';
 import { useResourceStore } from '../../stores/resource.store';
-import type { AgentDefinition, ProviderModel } from '../../ipc/types';
+import type { ProviderModel } from '../../ipc/types';
 
 const getGlobal = vi.fn();
 const providerList = vi.fn();
 const listModels = vi.fn();
 const enablePreset = vi.fn();
-const updateDefinition = vi.fn();
 const agentList = vi.fn();
 const listMembers = vi.fn();
 const getBuiltinSuggestions = vi.fn();
@@ -34,15 +34,8 @@ const getBuiltinSuggestions = vi.fn();
 const workspaceList = vi.fn();
 const workspaceSwitch = vi.fn();
 
-const DEF: AgentDefinition = {
-  id: 'builtin-coder', name: '程序员', slug: 'coder', version: '1.0.0',
-  runtime: 'declarative', systemPrompt: 'p', defaultTools: [], source: 'builtin',
-  description: '', iconEmoji: '💻', workspaceId: null,
-  modelProviderId: 'p1', modelName: 'm-old', thinkingJson: null,
-};
-
 /** 选供应商与模型（picker 两个 Select：第 1 个=供应商，第 2 个=模型）。
- *  模型选项经 listModels 异步到达——先等 option 出现再 change（DefinitionEditor.test 同模式）。 */
+ *  模型选项经 listModels 异步到达——先等 option 出现再 change（AgentConfigDialog.test 同模式）。 */
 async function pickModel(providerId: string, modelId: string): Promise<void> {
   const combos = screen.getAllByRole('combobox');
   fireEvent.change(combos[0]!, { target: { value: providerId } });
@@ -74,7 +67,7 @@ beforeEach(() => {
   (globalThis as unknown as { window: { api: unknown } }).window.api = {
     settings: { getGlobal },
     provider: { list: providerList, listModels },
-    agent: { enablePreset, updateDefinition, list: agentList, listMembers, getBuiltinSuggestions },
+    agent: { enablePreset, list: agentList, listMembers, getBuiltinSuggestions },
     workspace: { list: workspaceList, switch: workspaceSwitch },
   };
   useProviderStore.setState({
@@ -182,22 +175,6 @@ describe('EnablePresetDialog — D4/D13 启用成功链', () => {
         actionView: 'im',
       }),
     );
-  });
-});
-
-describe('EnablePresetDialog — 编辑模式（配置）', () => {
-  it('预填 def 模型；保存调用 updateDefinition（仅模型字段）', async () => {
-    render(<EnablePresetDialog slug="coder" name="程序员" def={DEF} onClose={() => {}} />);
-    // 编辑模式无加入 checkbox
-    expect(screen.queryByRole('checkbox', { name: /加入当前工作空间/ })).not.toBeInTheDocument();
-    await waitFor(() => expect(screen.getAllByRole('combobox')[0]).toHaveValue('p1'));
-    await pickModel('p1', 'm-1');
-    fireEvent.click(screen.getByRole('button', { name: /保存$/ }));
-    await waitFor(() => expect(updateDefinition).toHaveBeenCalledTimes(1));
-    expect(updateDefinition).toHaveBeenCalledWith({
-      id: 'builtin-coder', modelProviderId: 'p1', modelName: 'm-1', thinkingJson: null,
-    });
-    expect(enablePreset).not.toHaveBeenCalled();
   });
 });
 

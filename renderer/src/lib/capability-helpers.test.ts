@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { describe, it, expect } from 'vitest';
 import {
+  computeDeniedTools,
   deriveOverrideMarkers,
   effectivePluginGranted,
   computePluginToolGrants,
@@ -157,5 +158,23 @@ describe('deriveOverrideMarkers（成员编辑的例外标记：按 default / �
     expect([...out.removed]).toEqual(['plugin:cg/explore']);
     expect(out.removed.has('plugin:cg/status')).toBe(false);
     expect(out.added.size).toBe(0);
+  });
+});
+
+// 2026-12-03：DefinitionEditor 退场时自其测试迁入（原用例逐字保留）——
+// 定义级 deniedTools 换算的组模式展开 / 收起语义。
+describe('computeDeniedTools：组模式展开 / 收起语义', () => {
+  it('关单个工具 / 开单个摘组模式 / 关整组 / 开整组清该插件全部模式', () => {
+    const names = ['plugin:cg/explore', 'plugin:cg/status'];
+    // 关单个工具（组开态）
+    expect(computeDeniedTools([], 'cg', names, 'plugin:cg/explore', false)).toEqual(['plugin:cg/explore']);
+    // 组模式下开单个 → 摘组模式并展开其余精确名
+    expect(computeDeniedTools(['plugin:cg/*'], 'cg', names, 'plugin:cg/explore', true)).toEqual([
+      'plugin:cg/status',
+    ]);
+    // 关整组
+    expect(computeDeniedTools([], 'cg', names, 'plugin:cg/*', false)).toEqual(['plugin:cg/*']);
+    // 开整组 → 清该插件全部相关模式
+    expect(computeDeniedTools(['plugin:cg/*', 'plugin:cg/explore'], 'cg', names, 'plugin:cg/*', true)).toEqual([]);
   });
 });

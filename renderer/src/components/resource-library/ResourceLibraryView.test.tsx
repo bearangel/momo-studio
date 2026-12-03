@@ -26,7 +26,7 @@ import { Toast } from '../ui/Toast';
 import { useResourceStore } from '../../stores/resource.store';
 import { useHubStore } from '../../stores/hub.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
-import type { AgentDefinition, ResourceItem, ResourceType } from '../../ipc/types';
+import type { AgentDefinition, ResourceItem, ResourceType, ToolCatalogEntry } from '../../ipc/types';
 
 // ---- mock IPC 桩（本壳测试触达 resource / agent / provider / settings 命名空间）----
 const resourceList = vi.fn();
@@ -37,6 +37,14 @@ const resourceDanglingMcpRefs = vi.fn();
 const agentList = vi.fn();
 const agentBuiltinSuggestions = vi.fn();
 const providerList = vi.fn();
+// AgentConfigDialog（edit / configure）挂载时拉工具目录与模型候选
+const toolsGetCatalog = vi.fn();
+const providerListModels = vi.fn();
+
+/** 统一弹窗只需目录就绪即可断言标题；一条 Shell 工具足够（分组 tab 是目录就绪锚点） */
+const UI_CATALOG: ToolCatalogEntry[] = [
+  { name: 'bash', displayName: '终端命令', description: '执行命令', category: 'Shell', categoryEmoji: '💻', defaultOn: false },
+];
 const settingsGetGlobal = vi.fn();
 const hubGetStatus = vi.fn();
 const hubOnResourcePublished = vi.fn(() => () => undefined);
@@ -53,8 +61,9 @@ const mockApi = {
     onResourceChanged: vi.fn().mockReturnValue(() => {}),
   },
   agent: { list: agentList, getBuiltinSuggestions: agentBuiltinSuggestions },
-  provider: { list: providerList },
+  provider: { list: providerList, listModels: providerListModels },
   settings: { getGlobal: settingsGetGlobal },
+  tools: { getCatalog: toolsGetCatalog },
   hub: {
     getStatus: hubGetStatus,
     onResourcePublished: hubOnResourcePublished,
@@ -88,6 +97,8 @@ beforeEach(() => {
   agentList.mockReset().mockResolvedValue([] as AgentDefinition[]);
   agentBuiltinSuggestions.mockReset().mockResolvedValue({});
   providerList.mockReset().mockResolvedValue([]);
+  providerListModels.mockReset().mockResolvedValue([]);
+  toolsGetCatalog.mockReset().mockResolvedValue(UI_CATALOG);
   settingsGetGlobal.mockReset().mockResolvedValue({});
   hubGetStatus.mockReset().mockResolvedValue({
     configured: false, state: 'disconnected', hubUrl: null, nodeName: null, nodeId: null, lastError: null,
@@ -259,6 +270,71 @@ describe('预置启用链路（菜单入口已删）', () => {
     // agent.list 返回空 = 未启用 → def undefined → EnablePresetDialog 以 enable 模式挂载
     await screen.findByRole('dialog', { name: '启用预设智能体：程序员' });
     await waitFor(() => expect(agentList).toHaveBeenCalled());
+  });
+
+  it('builtin 已启用 agent 行「配置」→ def 命中 → AgentConfigDialog configure 模式（只读身份）', async () => {
+    resourceList.mockResolvedValueOnce([
+      {
+        id: 'agent-coder',
+        type: 'agent',
+        source: 'builtin',
+        slug: 'coder',
+        name: '程序员',
+        description: '根据需求实现代码，支持多种编程语言',
+        installed: true,
+        installable: false,
+        removable: false,
+        builtin: { agentEnabled: true },
+      } as ResourceItem,
+    ]);
+    agentList.mockResolvedValueOnce([
+      {
+        id: 'builtin-coder', name: '程序员', slug: 'coder', version: '1.0.0',
+        runtime: 'declarative', systemPrompt: 'p', defaultTools: [], source: 'builtin',
+        description: '', iconEmoji: '🤖', workspaceId: null,
+        modelProviderId: 'p1', modelName: 'm-1', thinkingJson: null,
+      } as AgentDefinition,
+    ]);
+    render(<ResourceLibraryView />);
+    const card = await screen.findByTestId('resource-card-agent-coder');
+    fireEvent.click(within(card).getByRole('button', { name: '配置' }));
+
+    // 命中 def = configure 模式（标题带图标与名称）；只读身份行在场
+    await screen.findByRole('dialog', { name: '配置智能体：🤖 程序员' });
+    expect(screen.getByTestId('ro-name')).toHaveTextContent('程序员');
+    // 目录就绪（等异步目录落定，避免收尾 act 抖动）
+    await screen.findByRole('tab', { name: /^Shell \d+\/1$/ });
+  });
+
+  it('custom agent 行「编辑」→ AgentConfigDialog edit 模式（全量编辑表单）', async () => {
+    resourceList.mockResolvedValueOnce([
+      {
+        id: 'agent-custom-def-1',
+        type: 'agent',
+        source: 'custom',
+        slug: 'def-1',
+        name: '自定义智能体',
+        description: 'd',
+        installed: true,
+        installable: false,
+        removable: true,
+      } as ResourceItem,
+    ]);
+    agentList.mockResolvedValueOnce([
+      {
+        id: 'def-1', name: '自定义智能体', slug: 'my-agent', version: '1.0.0',
+        runtime: 'declarative', systemPrompt: 'p', defaultTools: [{ kind: 'builtin', ref: 'bash' }],
+        source: 'custom', description: 'd', iconEmoji: '🤖', workspaceId: null,
+        modelProviderId: 'p1', modelName: 'm-1', thinkingJson: null,
+      } as AgentDefinition,
+    ]);
+    render(<ResourceLibraryView />);
+    const card = await screen.findByTestId('resource-card-agent-custom-def-1');
+    fireEvent.click(within(card).getByRole('button', { name: '编辑' }));
+
+    await screen.findByRole('dialog', { name: '编辑智能体定义' });
+    expect(screen.getByLabelText('名称')).toHaveValue('自定义智能体');
+    await screen.findByRole('tab', { name: /^Shell \d+\/1$/ });
   });
 });
 

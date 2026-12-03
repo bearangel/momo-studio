@@ -19,8 +19,9 @@ import type { AddMenuItem } from './AddMenu';
 import { RegisterMcpDialog } from '../agent/RegisterMcpDialog';
 import { UploadSkillDialog } from '../agent/UploadSkillDialog';
 import { AgentCreateWizard } from '../agent/AgentCreateWizard';
-import { DefinitionEditor } from '../agent/DefinitionEditor';
+import { AgentConfigDialog } from '../agent/AgentConfigDialog';
 import { EnablePresetDialog } from '../agent/EnablePresetDialog';
+import { findAgentDefForResource } from '../../lib/agent-def-lookup';
 import { McpConfigDialog } from './McpConfigDialog';
 import { McpJsonPasteDialog } from './McpJsonPasteDialog';
 import { ImportBundleDialog } from './ImportBundleDialog';
@@ -96,7 +97,8 @@ export function ResourceLibraryView() {
     if (!item) return;
     try {
       const defs = await ipc.agent.list();
-      const def = defs.find((d) => d.source === 'custom' && d.id === item.slug);
+      // 匹配口径单点收敛在 findAgentDefForResource（custom 按 id；见 lib/agent-def-lookup）
+      const def = findAgentDefForResource(defs, item);
       if (def) setEditingDef(def);
       else console.warn('未找到资源对应的 agent 定义', { itemId, slug: item.slug });
     } catch (err) {
@@ -109,15 +111,10 @@ export function ResourceLibraryView() {
     if (!item || item.type !== 'agent') return;
     try {
       const defs = await ipc.agent.list();
-      // def 匹配口径按 source：builtin 行 slug=YAML slug（id=builtin-<slug>）；
-      // plugin 行 slug=def.id（plugin:<pid>:<slug>，custom.ts 映射约定）；custom 行
-      // slug=def.id（UUID）。plugin 按 id 匹配，其余按 slug 兜底。
-      const def =
-        item.source === 'builtin'
-          ? (defs.find((d) => d.id === `builtin-${item.slug}`) ?? defs.find((d) => d.slug === item.slug))
-          : item.source === 'plugin'
-            ? defs.find((d) => d.id === item.slug)
-            : defs.find((d) => d.slug === item.slug);
+      // def 匹配口径单点收敛在 findAgentDefForResource（builtin 按 builtin-<slug>
+      // 再兜底 slug；plugin / custom 按 id；其余按 slug）——命中 def = configure 模式，
+      // 未命中 = 未启用，走 EnablePresetDialog 的 enable 模式。
+      const def = findAgentDefForResource(defs, item);
       setPresetTarget({ slug: item.slug, name: item.name, def });
     } catch (err) {
       console.error('打开预设 agent 配置失败', { itemId, error: err instanceof Error ? err.message : String(err) });
@@ -338,10 +335,13 @@ export function ResourceLibraryView() {
         />
       )}
       {editingDef && (
-        <DefinitionEditor mode="edit" def={editingDef} onClose={() => { setEditingDef(null); void load(); }} />
+        <AgentConfigDialog mode="edit" def={editingDef} onClose={() => { setEditingDef(null); void load(); }} />
       )}
-      {presetTarget && (
-        <EnablePresetDialog slug={presetTarget.slug} name={presetTarget.name} def={presetTarget.def} onClose={closePresetDialog} />
+      {presetTarget?.def && (
+        <AgentConfigDialog mode="configure" def={presetTarget.def} onClose={closePresetDialog} />
+      )}
+      {presetTarget && !presetTarget.def && (
+        <EnablePresetDialog slug={presetTarget.slug} name={presetTarget.name} onClose={closePresetDialog} />
       )}
       {/* 停用确认（2026-10-10 披露式级联）：影响面逐条披露后才可确认 */}
       {disableTarget && (
