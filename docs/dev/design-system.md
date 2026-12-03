@@ -71,8 +71,8 @@ import { Star } from 'lucide-react';
 下列领域组件带业务语义，不放进 `ui/`；新增 agent 能力展示面优先复用，不要另起一套。
 
 - `agent/CapabilityChip.tsx` — 名牌（能力项展示单元）：`<label>` 包视觉隐藏的原生 checkbox（留在无障碍树，`getByRole('checkbox')` / Tab + Space 照常可用）；含只读、选中、高危（`TriangleAlert` 12px）、追加「+」、已移除虚线五态。`size` 只管尺寸（缺省 `md` = 28 高 / 13px，`sm` = 22 高 / 12px 仅详情卡），**只读与尺寸正交**；焦点环 2px `outline-focus` + 外偏 2px（`FOCUS_RING_CLASSES`）。
-- `agent/CapabilityPanel.tsx` — 能力面板：工具 / MCP / 技能三页签（工具 = 148px 分组目录 + 内容区 + 说明条；MCP / 技能 = 来源分组行），`edit` / `override` / `readonly` 三模式；自带滚动契约（面板根 `flex: 0 1 628px`、内层网格 `grid-rows-[minmax(0,1fr)]`）。替代已删除的 `CapabilityTabs` / `ToolPickerPanel`。
-- `agent/AgentFormDialog.tsx` — 840px 双栏弹窗壳（`Dialog width={840}` + 两栏网格 + 页脚 + `ReadOnlyField`），`AgentConfigDialog` / `MemberEditDialog` 共用；body 不再整体滚动。
+- `agent/CapabilityPanel.tsx` — 能力面板：工具 / MCP / 技能三页签（工具 = 280px 分组目录〔2026-12-03 验收反馈由 148 调宽〕 + 内容区 + 说明条；MCP / 技能 = 来源分组行），`edit` / `override` / `readonly` 三模式；自带滚动契约（面板根 `flex: 1 1 628px`（grow：跟随两栏行高、与左栏底边齐平）、内层网格 `grid-rows-[minmax(0,1fr)]`）。替代已删除的 `CapabilityTabs` / `ToolPickerPanel`。
+- `agent/AgentFormDialog.tsx` — 1000px 双栏弹窗壳（`Dialog width={1000}`，2026-12-03 验收反馈由 840 调宽 + 两栏网格 + 页脚 + `ReadOnlyField`），`AgentConfigDialog` / `MemberEditDialog` 共用；body 不再整体滚动。
 - `resource-library/AgentCapabilityCard.tsx` — 资源库详情的能力卡：模型卡 + 工具分组名牌（只列已启用）+ MCP / 技能名牌 + 提示词两行预览 + 「技术信息」折叠行；数据源失败按源分级（规格 §3.6）。
 - `ui/Segmented` 的 `label` 自 2026-12-03 起支持 `ReactNode`（页签文案带已选计数），字符串用法不变。
 

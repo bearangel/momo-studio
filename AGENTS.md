@@ -20,7 +20,7 @@ v2.0.0 已发布（commit ac51236 起合并）。五期重构收官：
 - **alpha.78（派发按供应商并发上限，2026-11-29 实施）**：每个模型供应商一个并发上限，超限的派发排队、「派发不等待」不变；配额续跑按同一上限让位、模型请求重试退避带随机抖动（设计 `docs/specs/2026-11-28-dispatch-provider-concurrency-design.md`，实施期修订见其附录 D；要点见下文「架构关键点」）。
 - **派发链摘出任务看板 P2（2026-11-30 实施，分支 `feat/dispatch-chain-off-task-board-p2`，叠在 P1 之上）**：协作机制工具按运行时角色注入——派发、追问、交回结果、提问、报告失败由平台在每一轮按 agent 当时的角色（队长 / 子 agent / 执行者）决定可见面，用户不勾选、编辑器里不出现；删除 `accept_task` / `reject_task`（迁移 090）；配额续跑轮带派发上下文并关闭裁决通道；代问绑卡按被问的任务判——自己的看板任务或已停下等决定的任务才绑（设计 `docs/specs/2026-11-29-dispatch-chain-off-task-board-design.md` §5.3，实施期修订见其附录 E；要点见下文「架构关键点」）。
 - **派发链摘出任务看板 P3（2026-11-30 实施，分支 `feat/dispatch-chain-off-task-board-p3`，叠在 P2 之上）**：看板摘除派发链——看板卡片、计数、归档面、来源筛选、`#` 提及菜单不再出现派发链，会话界面照常读到；设计三期至此全部落地（设计 `docs/specs/2026-11-29-dispatch-chain-off-task-board-design.md` §5.5，实施期修订见其附录 F；要点见下文「架构关键点」）。
-- **智能体配置界面统一（2026-12-03，分支 `feat/agent-config-ui-unify`）**：新建 / 编辑 / 配置预置 / 成员编辑收成一个 840px 双栏弹窗（B 分组目录 + 中文名牌），详情面板改为「只列已启用」的能力卡（custom / builtin / marketplace / hub / smithery / plugin 来源同一张卡），4 步向导删除、成员编辑换双栏壳；纯 renderer 重组（主进程 / IPC / 能力合并零改动，提交载荷形状不变）。消费面矩阵 `.omo/feature-matrices/2026-12-03-agent-config-ui.md`（W1–W5 全过）；定值 / 明暗 / 600 高走预览门禁 + 真机验收（设计 `docs/specs/2026-12-03-agent-config-ui-unify-design.md`，计划 `docs/plans/2026-12-03-agent-config-ui-unify.md`）。
+- **智能体配置界面统一（2026-12-03，分支 `feat/agent-config-ui-unify`）**：新建 / 编辑 / 配置预置 / 成员编辑收成一个 1000px 双栏弹窗（B 分组目录 + 中文名牌；2026-12-03 验收反馈后弹窗 840 → 1000、目录列 148 → 280、面板 grow 跟随行高〔两栏底边齐平〕，设计附录 C），详情面板改为「只列已启用」的能力卡（custom / builtin / marketplace / hub / smithery / plugin 来源同一张卡），4 步向导删除、成员编辑换双栏壳；纯 renderer 重组（主进程 / IPC / 能力合并零改动，提交载荷形状不变）。消费面矩阵 `.omo/feature-matrices/2026-12-03-agent-config-ui.md`（W1–W5 全过）；定值 / 明暗 / 600 高走预览门禁 + 真机验收（设计 `docs/specs/2026-12-03-agent-config-ui-unify-design.md`，计划 `docs/plans/2026-12-03-agent-config-ui-unify.md`）。
 
 ## 架构关键点
 
@@ -166,7 +166,7 @@ docs/       — 设计文档(specs) + 实施计划(plans) + 开发指南(dev)
 - `docs/plans/2026-11-30-mcp-oauth-client-config.md` — MCP OAuth 主进程实施计划（设计 §15 的 P1/P2，含执行期修订）
 - `docs/plans/2026-11-10-oauth-module.md` — 公共 OAuth 模块实施计划（内核 + MCP 端到端；`discoverForResource` 相关段落仅作历史参考，见稿顶加注）
 - `docs/specs/2026-11-13-task-human-loop-lifecycle-design.md` — 任务生命周期 v2 现行设计（状态机十一态/两段式验收/跨节点协议 1.11-1.12），任务/run/人工请求域实现以此为准
-- `docs/specs/2026-12-03-agent-config-ui-unify-design.md` — **智能体配置界面统一现行设计**（840px 双栏弹窗 / B 分组目录 + 中文名牌 / 取消 4 步向导 / 详情能力卡只列已启用 / 成员编辑并入；附录 A 为用户裁定 U1–U5 与设计者裁定 R1–R18、附录 B 为独立评审后 R19–R25；实施期修订 R-P1–R-P32 见 `.superpowers/sdd/2026-12-03-agent-config-ui-unify/progress.md`），agent 配置界面与详情卡实现以此为准
+- `docs/specs/2026-12-03-agent-config-ui-unify-design.md` — **智能体配置界面统一现行设计**（1000px 双栏弹窗 / B 分组目录 + 中文名牌 / 取消 4 步向导 / 详情能力卡只列已启用 / 成员编辑并入；附录 A 为用户裁定 U1–U5 与设计者裁定 R1–R18、附录 B 为独立评审后 R19–R25、附录 C 为验收后用户反馈修订 U6 / R-C1–R-C3；实施期修订 R-P1–R-P36 见 `.superpowers/sdd/2026-12-03-agent-config-ui-unify/progress.md`），agent 配置界面与详情卡实现以此为准
 - `docs/plans/2026-12-03-agent-config-ui-unify.md` — 智能体配置界面统一实施计划（11 个任务，含行为锁迁移表与 Review Focus 落位）
 - `docs/specs/2026-08-31-agent-team-session-redesign.md` — v25 agent/会话域现行设计（去编排 + 团队 + 双会话），agent 域实现以此为准
 - `docs/specs/2026-08-23-v2.0.0-platform-refactor-design.md` — v2.0.0 现行架构设计（18 节），所有 2.x 实现的依据
