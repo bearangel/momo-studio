@@ -3,7 +3,7 @@
 // 插件工具目录（工作空间维度 v1.1 spec §7.3）：主进程实例化启用插件的工具模块，
 // 取静态 name/description 供 agent 配置 UI 渲染。装了即信模型下主进程持模块与
 // service 同权限级；坏模块跳过不拖垮（P1 resources 同款降级）。
-// 无显式缓存——createRequire 进程级缓存天然去重，DefinitionEditor 打开频度下成本可忽略。
+// 无显式缓存——createRequire 进程级缓存天然去重，智能体配置弹窗打开频度下成本可忽略。
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { buildPluginToolRefs } from './assembly';

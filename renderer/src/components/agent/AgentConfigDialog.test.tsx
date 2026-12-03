@@ -41,6 +41,8 @@ const MOCK_CATALOG: ToolCatalogEntry[] = [
   { name: 'write_file', displayName: '写入文件', description: '写文件', category: '文件', categoryEmoji: '📁', defaultOn: true },
   { name: 'bash', displayName: '终端命令', description: '执行命令', category: 'Shell', categoryEmoji: '💻', defaultOn: false },
 ];
+/** 协作机制工具名单（tools:getCatalog 的只读字段；不在 MOCK_CATALOG 里） */
+const MECHANISM_TOOLS = ['submit_task', 'fail_task', 'request_human', 'complete_task', 'request_adjudication'];
 
 const PROVIDERS = [
   {
@@ -65,7 +67,7 @@ beforeEach(() => {
   listAssembledTools.mockReset().mockResolvedValue([]);
   agentList.mockResolvedValue([]);
   providerList.mockResolvedValue(PROVIDERS);
-  getCatalog.mockReset().mockResolvedValue(MOCK_CATALOG);
+  getCatalog.mockReset().mockResolvedValue({ tools: MOCK_CATALOG, mechanismTools: MECHANISM_TOOLS });
   // 夹具显式类型化为 ProviderModel[]：kind / kindOverride / effectiveVision 契约漂移即报错
   const providerModels: ProviderModel[] = [
     {
@@ -289,6 +291,16 @@ describe('AgentConfigDialog — edit 模式', () => {
     await waitFor(() => expect(updateDefinition).toHaveBeenCalledTimes(1));
     expect(updateDefinition.mock.calls[0]![0].defaultTools).toEqual([{ kind: 'builtin', ref: 'bash' }]);
   });
+
+  it('保存 rejection 是非 Error（字符串）→ 错误行照常显示该字符串（修复波 M1）', async () => {
+    updateDefinition.mockRejectedValue('后端拒绝了这次保存');
+    const def = buildDef();
+    render(<AgentConfigDialog mode="edit" def={def} onClose={() => {}} />);
+    await awaitCatalog();
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    // 用 (err as Error).message 时这里是 undefined，错误行整块消失
+    expect(await screen.findByText('后端拒绝了这次保存')).toBeInTheDocument();
+  });
 });
 
 // ── 插件工具门控（工作空间维度 v1.1；2026-11-04 起插件分组并入工具页签）──
@@ -393,6 +405,12 @@ describe('AgentConfigDialog — configure 模式', () => {
     fireEvent.click(screen.getByRole('button', { name: '保存' }));
     expect(await screen.findByText('模型供应商和模型名不能为空')).toBeInTheDocument();
     expect(updateDefinition).not.toHaveBeenCalled();
+  });
+
+  it('iconEmoji 为空 → 配置标题不留双空格（修复波 M6）', () => {
+    render(<AgentConfigDialog mode="configure" def={buildDef({ iconEmoji: '' })} onClose={() => {}} />);
+    expect(screen.getByRole('dialog', { name: '配置智能体：原 agent' })).toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: '配置智能体： 原 agent' })).toBeNull();
   });
 });
 
@@ -606,6 +624,21 @@ describe('AgentConfigDialog — create 模式（新建 / fork）', () => {
     expect(createCustom).not.toHaveBeenCalled();
   });
 
+  it('create：目录加载失败 →「工具目录加载失败：…，请关闭后重试」且不调 createCustom（修复波 M2）', async () => {
+    getCatalog.mockRejectedValue(new Error('目录挂了'));
+    const Fresh = await importFreshDialog();
+    render(<Fresh mode="create" source="library" onClose={vi.fn()} />);
+
+    fillCreateFields();
+    await pickModel();
+    fireEvent.click(screen.getByRole('button', { name: '创建' }));
+
+    expect(
+      await screen.findByText('工具目录加载失败：目录挂了，请关闭后重试'),
+    ).toBeInTheDocument();
+    expect(createCustom).not.toHaveBeenCalled();
+  });
+
   it('create（library）：页脚提示「仅创建全局定义；加入具体工作空间请在「智能体成员」面板点「+ 添加智能体」」；无「设为默认」复选框；成功后 onSuccess + onClose', async () => {
     const onSuccess = vi.fn();
     const onClose = vi.fn();
@@ -749,5 +782,30 @@ describe('AgentConfigDialog — create 模式（新建 / fork）', () => {
     expect(arg.defaultMcps).toEqual([{ kind: 'mcp', ref: 'github' }]);
     expect(arg.defaultSkills).toEqual([{ kind: 'skill', ref: 'pdf' }]);
     expect(arg.deniedTools).toEqual([]);
+  });
+
+  it('fork：seed 里残留的机制工具不算能力项——不出现未识别提示、不写进 defaultTools（R-P33）', async () => {
+    const seed: BuiltinPresetPreview = {
+      slug: 'general-assistant',
+      name: 'Momo',
+      iconEmoji: '🐾',
+      description: '',
+      systemPrompt: '你是 Momo。',
+      tools: ['read_file', 'submit_task', 'request_human'],
+      mcps: [],
+      skills: [],
+    };
+    render(<AgentConfigDialog mode="create" source="library" seed={seed} onClose={vi.fn()} />);
+
+    await awaitCatalog();
+    // 机制工具不在目录里、也不算未识别（名单来自 tools:getCatalog 的 mechanismTools）
+    expect(screen.queryByTestId('unrecognized-tools')).toBeNull();
+
+    await pickModel();
+    fireEvent.click(screen.getByRole('button', { name: '创建' }));
+    await waitFor(() => expect(createCustom).toHaveBeenCalledTimes(1));
+    expect(createCustom.mock.calls[0]![0].defaultTools).toEqual([
+      { kind: 'builtin', ref: 'read_file' },
+    ]);
   });
 });

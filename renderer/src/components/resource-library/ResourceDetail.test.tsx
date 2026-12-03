@@ -75,7 +75,7 @@ beforeEach(() => {
     slug: 'pm', name: '项目经理', iconEmoji: '👔', description: '',
     systemPrompt: '协调', tools: ['read_file'], mcps: [], skills: [],
   });
-  getCatalogMock.mockReset().mockResolvedValue([]);
+  getCatalogMock.mockReset().mockResolvedValue({ tools: [], mechanismTools: [] });
   resourceListMock.mockReset().mockResolvedValue([]);
   listAssembledToolsMock.mockReset().mockResolvedValue([]);
   providerListMock.mockReset().mockResolvedValue([]);

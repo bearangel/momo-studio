@@ -3,7 +3,7 @@
 // 能力面板测试（agent 配置界面统一计划 Task 4：工具页签 = 分组目录 + 名牌 + 说明条；
 // Task 5：MCP / 技能页签、只读模式、override 例外标记）。
 // 行为锁迁移（保留每一条行为锁，只换查询方式）：
-//   - ToolPickerPanel.test.tsx（19 条）→ 目录导航 / 组头三态 / 名牌勾选 / 伴随 / 搜索 / 插件分组 / 状态 / 说明行
+//   - ToolPickerPanel.test.tsx（18 条）→ 目录导航 / 组头三态 / 名牌勾选 / 伴随 / 搜索 / 插件分组 / 状态 / 说明行
 //   - CapabilityTabs.test.tsx 的页签结构、加载态与错误态、edit 模式勾选与快捷按钮
 //   - CapabilityTabs.test.tsx 的 MCP / 技能列表、未安装与停用插件过滤、workspaceId 透传、只读、override、
 //     页签计数 → 文件末尾「MCP 页签 / 技能页签 / MCP / 技能搜索 / 候选拉取失败 / 只读 / override / 页签计数」各段
@@ -39,6 +39,8 @@ const MOCK_CATALOG: ToolCatalogEntry[] = [
   { name: 'create_task', displayName: '在看板上建任务', description: '建任务', category: '任务', categoryEmoji: '🗃️', defaultOn: false, riskNote: '任务板状态变更' },
   { name: 'list_delegation_targets', displayName: '可派发成员', description: '列成员', category: '任务', categoryEmoji: '🗃️', defaultOn: false },
 ];
+/** tools:getCatalog 的只读机制工具名单（协作机制工具不在 MOCK_CATALOG 里） */
+const MECHANISM_TOOLS = ['submit_task', 'fail_task', 'request_human', 'complete_task', 'request_adjudication'];
 /** mock 目录派生：全集（6）与 defaultOn 集（3），快速填充断言用这两份 */
 const ALL_TOOLS = ['read_file', 'write_file', 'grep', 'bash', 'create_task', 'list_delegation_targets'];
 const SAFE_MINIMUM = ['read_file', 'write_file', 'grep'];
@@ -96,7 +98,7 @@ beforeEach(() => {
   vi.resetModules();
   // 默认空：MCP / 技能候选查询都返回空数组（空态用例依赖此默认）
   mockResourceList.mockResolvedValue([]);
-  mockGetCatalog.mockResolvedValue(MOCK_CATALOG);
+  mockGetCatalog.mockResolvedValue({ tools: MOCK_CATALOG, mechanismTools: MECHANISM_TOOLS });
 });
 
 function caps(tools: string[], mcps: string[] = [], skills: string[] = []): Capabilities {
@@ -848,7 +850,7 @@ describe('CapabilityPanel — 布局契约与说明行', () => {
         stack: row.parentElement,
       };
     };
-    // 工具页签搜索态的分组行（预览 rev2：.grp.stack { gap: 12px }、.stack { gap: 12px }）
+    // 工具页签搜索态的分组行（规格 §3.2.4 / 裁定 R-P20：组头到名牌 12px、组间 12px）
     fireEvent.change(screen.getByRole('searchbox', { name: '搜索工具' }), { target: { value: 're' } });
     const tools = rowParts('启用 文件 全类工具');
     expect(within(tools.row).getByRole('checkbox', { name: '读取文件（read_file）' })).toBeInTheDocument();
@@ -1273,6 +1275,9 @@ describe('CapabilityPanel — override 模式（成员编辑）', () => {
     expect(chipLabel('读取文件（read_file）')).not.toHaveClass('marker-added', 'marker-removed');
     expect(chipLabel('读取文件（read_file）')).not.toHaveAttribute('data-marker');
     expect(chipLabel('读取文件（read_file）').title).toBe('读取文件（read_file）');
+    // 弱行为锁（自 CapabilityTabs.test.tsx:295 迁入）：在 value 里但不在 markers.added 的行
+    // 仍按 value 勾选——「没有追加标记」不等于「没勾」
+    expect(screen.getByRole('checkbox', { name: '读取文件（read_file）' })).toBeChecked();
     // 可交互：不 disabled；点击按最终值走 onChange（标记由调用方换算，面板只画）
     expect(chip('写入文件（write_file）')).not.toBeDisabled();
     fireEvent.click(chip('写入文件（write_file）'));
@@ -1322,6 +1327,14 @@ describe('CapabilityPanel — 页签计数', () => {
     expect(count(/^工具/)).toBe('3');
     expect(count(/^MCP/)).toBe('1');
     expect(count(/^技能/)).toBe('0');
+  });
+
+  it('工具页签计数排除协作机制工具（R-P33）：旧定义残留的机制工具名不计入、也不出未识别提示', async () => {
+    await renderPanel({ value: caps(['read_file', 'submit_task', 'request_human']) });
+    await awaitCatalog();
+    const count = (name: RegExp): string => within(tabRadio(name)).getByText(/^\d+$/).textContent ?? '';
+    expect(count(/^工具/)).toBe('1');
+    expect(screen.queryByTestId('unrecognized-tools')).toBeNull();
   });
 });
 
@@ -1468,5 +1481,31 @@ describe('CapabilityPanel — 空态文案按页签区分（R-P19）', () => {
     expect(screen.queryByText('无匹配技能')).toBeNull();
     expect(screen.queryByText('未启用任何 MCP')).toBeNull();
     expect(screen.queryByText('未启用任何技能')).toBeNull();
+  });
+
+  it('只读：已选 slug 都不在候选池 →「未在候选中找到（N 个引用）」，不写「未启用任何 …」（修复波 N2）', async () => {
+    oneEach();
+    // 引用里有 mcp / skill 各 1 个，但候选池里只有 github / code-review——一个都对不上
+    await renderPanel({ mode: 'readonly', value: caps(['bash'], ['ghost-mcp'], ['ghost-skill']) });
+    await awaitCatalog();
+
+    // 页签计数照常显示已选数（N = 2 各自 1）
+    expect(within(tabRadio(/^MCP/)).getByText(/^\d+$/)).toHaveTextContent('1');
+    fireEvent.click(tabRadio(/^MCP/));
+    expect(await screen.findByText('未在候选中找到（1 个引用）')).toHaveClass('text-tertiary');
+    expect(screen.queryByText('未启用任何 MCP')).toBeNull();
+
+    fireEvent.click(tabRadio(/^技能/));
+    expect(await screen.findByText('未在候选中找到（1 个引用）')).toBeInTheDocument();
+    expect(screen.queryByText('未启用任何技能')).toBeNull();
+  });
+
+  it('只读：已选 slug 为空 → 仍是「未启用任何 MCP / 技能」（真·空选，不走候选缺失文案）', async () => {
+    oneEach();
+    await renderPanel({ mode: 'readonly', value: caps(['bash']) });
+    await awaitCatalog();
+    fireEvent.click(tabRadio(/^MCP/));
+    expect(await screen.findByText('未启用任何 MCP')).toBeInTheDocument();
+    expect(screen.queryByText(/未在候选中找到/)).toBeNull();
   });
 });

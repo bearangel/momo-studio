@@ -50,7 +50,7 @@ describe('EmojiPicker - 渲染与受控', () => {
     expect(trigger.querySelector('svg')).not.toBeNull();
   });
 
-  it('disabled → 触发器不可点、弹层不展开（DefinitionEditor 只读态）', () => {
+  it('disabled → 触发器不可点、弹层不展开（只读态；原 DefinitionEditor 已删除）', () => {
     const onChange = vi.fn();
     const initialValue = '🤖';
     render(<EmojiPicker label="图标" value={initialValue} onChange={onChange} disabled />);

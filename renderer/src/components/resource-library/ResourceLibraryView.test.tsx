@@ -98,7 +98,7 @@ beforeEach(() => {
   agentBuiltinSuggestions.mockReset().mockResolvedValue({});
   providerList.mockReset().mockResolvedValue([]);
   providerListModels.mockReset().mockResolvedValue([]);
-  toolsGetCatalog.mockReset().mockResolvedValue(UI_CATALOG);
+  toolsGetCatalog.mockReset().mockResolvedValue({ tools: UI_CATALOG, mechanismTools: [] });
   settingsGetGlobal.mockReset().mockResolvedValue({});
   hubGetStatus.mockReset().mockResolvedValue({
     configured: false, state: 'disconnected', hubUrl: null, nodeName: null, nodeId: null, lastError: null,

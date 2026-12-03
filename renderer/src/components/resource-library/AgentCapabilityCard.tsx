@@ -9,6 +9,12 @@
 //   - MCP / 技能显示名：ipc.resource.list 的 slug → name，查不到回退 slug
 //   - 模型供应商名：沿用 D4 行为——providers 为空时拉一次，失败回退裸 providerId
 //
+// 工具分组按「行」算（裁定 R-P34，与 CapabilityPanel 同一口径）：伴随工具（lib/tool-companions
+// 的 ROW_COMPANIONS）不单列——宿主行代表自己 + 伴随，启用 = 行内全部名字都在；组头 n/m 与
+// 顶部「工具 n / 总数」都数行。伴随只出现在宿主行的 title 里，与面板 rowTitle 同语义。
+// 诚实兜底：只有伴随、没有宿主（或反过来）时不被吞掉——这类引用进末尾「未识别」组。
+// 协作机制工具（catalog.mechanismTools）由平台按角色注入：不算未识别、不进计数（R-P33）。
+//
 // 非智能体、或非 builtin 项查不到定义行 → 返回 null（ResourceDetail 维持旧渲染）。
 // 名牌一律只读（CapabilityChip 不传 onChange），永不传 marker（R-P10）；
 // title 只给「中文名 · 英文名」，风险说明由 CapabilityChip 自己追加（R-P8）。
@@ -28,6 +34,7 @@ import { useWorkspaceStore } from '../../stores/workspace.store';
 import { useProviderStore } from '../../stores/provider.store';
 import { findAgentDefForResource } from '../../lib/agent-def-lookup';
 import { deniedMatch } from '../../lib/capability-helpers';
+import { ROW_COMPANIONS, isCompanionOnly, rowToolNames } from '../../lib/tool-companions';
 import { useToolCatalog, type ToolCatalogData } from '../../lib/useToolCatalog';
 import { usePluginTools } from '../../lib/usePluginTools';
 import { CapabilityChip } from '../agent/CapabilityChip';
@@ -53,9 +60,16 @@ interface ToolGroupView {
   /** 目录里没有 lucide 图标时的数据字段 emoji 回退 */
   emoji?: string;
   rows: ToolChipView[];
-  /** 组总数 = 目录里该分类的全部工具 / 该插件的全部工具 / 未识别引用数 */
+  /** 组总数（按行）= 目录里该分类的宿主行数 / 该插件的全部工具 / 未识别引用数 */
   total: number;
 }
+
+/** 伴随工具 → 宿主的反查（事实源仍是 lib/tool-companions；只用于「只有伴随、没有宿主」的兜底文案） */
+const HOST_OF_COMPANION: ReadonlyMap<string, string> = new Map(
+  [...ROW_COMPANIONS].flatMap(([host, companions]) =>
+    companions.map((companion): [string, string] => [companion, host]),
+  ),
+);
 
 /** 已加载的卡片数据（loading / none / error / ready 四态） */
 type CardState =
@@ -100,9 +114,31 @@ function unionTotal(items: readonly ResourceItem[], refs: readonly string[]): nu
 }
 
 /**
- * 工具分组视图（只含已启用的组）：内置分类按目录 categories 顺序；
+ * 未被任何可见行代表的引用（R-P34 诚实兜底）：只有伴随、没有宿主 → 标明「仅伴随引用」；
+ * 宿主在、伴随缺 → 标明伴随未同时启用；目录外名字 → 沿用旧文案。一律保留原样、不静默吞掉。
+ */
+function untrackedChip(catalog: ToolCatalogData, ref: string): ToolChipView {
+  const label = catalog.displayName(ref);
+  const host = HOST_OF_COMPANION.get(ref);
+  if (host !== undefined) {
+    return {
+      ref,
+      label,
+      title: `${label} · ${ref} · 仅伴随引用（宿主 ${host} 未启用），保存时原样保留`,
+    };
+  }
+  if (catalog.allTools.includes(ref)) {
+    return { ref, label, title: `${label} · ${ref} · 伴随工具未同时启用，保存时原样保留` };
+  }
+  return { ref, label, title: `${ref} · 不在当前工具目录中（可能已下线），保存时原样保留` };
+}
+
+/**
+ * 工具分组视图（只含已启用的组）：内置分类按目录 categories 顺序，行 = 宿主行（伴随不单列），
+ * 宿主行启用 = 行内全部工具名都在 value 里；组总数 = 该分类的宿主行数（R-P34，与面板同口径）。
  * 插件组员 = 装配清单 − 定义级 deniedTools（R-P30），组总数 = 装配清单该插件全量；
- * 未识别组恒在末尾。legacy plugin: 引用不参与插件组（不在装配清单即不显示）。
+ * 未识别组恒在末尾，兜住未被任何行代表的引用。legacy plugin: 引用不参与插件组
+ * （不在装配清单即不显示）。协作机制工具不进任何组（R-P33）。
  */
 function buildToolGroups(
   catalog: ToolCatalogData,
@@ -110,28 +146,43 @@ function buildToolGroups(
   enabledRefs: readonly string[],
   deniedTools: string[],
 ): ToolGroupView[] {
-  const known = new Set(catalog.allTools);
+  const enabled = new Set(enabledRefs);
   const entryByName = new Map(catalog.entries.map((e) => [e.name, e]));
   const groups: ToolGroupView[] = [];
+  /** 已被某个可见行代表的工具名（宿主行含伴随）——剩余的非插件引用进「未识别」兜底 */
+  const covered = new Set<string>();
 
   for (const category of catalog.categories) {
-    const categoryTools = new Set(category.tools);
-    const rows = enabledRefs
-      .filter((ref) => categoryTools.has(ref))
-      .map((ref): ToolChipView => {
-        const label = catalog.displayName(ref);
-        const chip: ToolChipView = { ref, label, title: `${label} · ${ref}` };
-        const riskNote = entryByName.get(ref)?.riskNote;
-        if (riskNote) chip.riskNote = riskNote;
-        return chip;
-      });
+    // 伴随工具不单列一行；它的启用态跟着宿主行走
+    const hostNames = category.tools.filter((tool) => !isCompanionOnly(tool));
+    const rows = hostNames.flatMap((host): ToolChipView[] => {
+      const names = rowToolNames(host);
+      if (!names.every((name) => enabled.has(name))) return [];
+      const label = catalog.displayName(host);
+      const companions = names.slice(1);
+      const chip: ToolChipView = {
+        ref: host,
+        label,
+        // 与面板 rowTitle 同语义：伴随在本行 title 里注明，不另立名牌
+        title:
+          companions.length === 0
+            ? `${label} · ${host}`
+            : `${label} · ${host} · 伴随：${companions
+                .map((name) => `${catalog.displayName(name)}（${name}）`)
+                .join('、')}`,
+      };
+      const riskNote = entryByName.get(host)?.riskNote;
+      if (riskNote) chip.riskNote = riskNote;
+      for (const name of names) covered.add(name);
+      return [chip];
+    });
     if (rows.length > 0) {
       const group: ToolGroupView = {
         key: category.label,
         label: category.label,
         emoji: category.emoji,
         rows,
-        total: category.tools.length,
+        total: hostNames.length,
       };
       const icon = categoryIcon(category.label);
       if (icon) group.icon = icon;
@@ -148,14 +199,14 @@ function buildToolGroups(
     toolsByPlugin.set(tool.pluginId, list);
   }
   for (const [pluginId, tools] of toolsByPlugin) {
-    const enabled = tools.filter((tool) => !deniedMatch(tool.fullName, deniedTools));
-    if (enabled.length === 0) continue;
+    const enabledTools = tools.filter((tool) => !deniedMatch(tool.fullName, deniedTools));
+    if (enabledTools.length === 0) continue;
     const pluginName = tools[0]?.pluginName ?? pluginId;
     groups.push({
       key: `plugin:${pluginId}`,
       label: `插件 · ${pluginName}`,
       icon: Puzzle,
-      rows: enabled.map((tool): ToolChipView => ({
+      rows: enabledTools.map((tool): ToolChipView => ({
         ref: tool.fullName,
         label: tool.toolName,
         title: `${tool.toolName} · ${tool.fullName} · 插件 ${pluginName}`,
@@ -165,18 +216,15 @@ function buildToolGroups(
   }
 
   const unrecognized = enabledRefs.filter(
-    (ref) => !ref.startsWith('plugin:') && !known.has(ref),
+    (ref) =>
+      !ref.startsWith('plugin:') && !catalog.mechanismTools.has(ref) && !covered.has(ref),
   );
   if (unrecognized.length > 0) {
     groups.push({
       key: 'unrecognized',
       label: '未识别',
       icon: CircleDot,
-      rows: unrecognized.map((ref): ToolChipView => ({
-        ref,
-        label: ref,
-        title: `${ref} · 不在当前工具目录中（可能已下线），保存时原样保留`,
-      })),
+      rows: unrecognized.map((ref) => untrackedChip(catalog, ref)),
       total: unrecognized.length,
     });
   }
@@ -388,22 +436,20 @@ export function AgentCapabilityCard({ item }: Props): JSX.Element | null {
   if (state.status === 'none') return null;
   if (state.status !== 'ready' || catalog === null) return null;
 
-  const tools = pluginTools ?? [];
+  // N1：builtin 未启用（没有定义行）时不知道定义级 deniedTools——把装配清单全部显示成已启用
+  // 是错的，干脆不渲染插件组（启用后按定义行算则照常）。
+  const tools = item.source === 'builtin' && state.def === null ? [] : (pluginTools ?? []);
   const toolGroups = buildToolGroups(catalog, tools, state.toolRefs, state.deniedTools);
-  // R-P30 计数口径：分子 = 目录内已启用的内置工具 + 未禁用的装配插件工具 + 未识别；
-  // 分母 = 目录全集 + 装配插件工具全集 + 未识别。legacy plugin: 引用不计数。
-  const catalogSet = new Set(catalog.allTools);
-  const enabledBuiltinCount = state.toolRefs.filter(
-    (ref) => !ref.startsWith('plugin:') && catalogSet.has(ref),
-  ).length;
-  const enabledPluginCount = tools.filter(
-    (tool) => !deniedMatch(tool.fullName, state.deniedTools),
-  ).length;
-  const unrecognizedCount = state.toolRefs.filter(
-    (ref) => !ref.startsWith('plugin:') && !catalogSet.has(ref),
-  ).length;
-  const enabledToolCount = enabledBuiltinCount + enabledPluginCount + unrecognizedCount;
-  const totalToolCount = catalog.allTools.length + tools.length + unrecognizedCount;
+  // 计数口径按行（R-P34，与面板一致）：分子 = 可见行（宿主行含伴随、插件行、未识别）；
+  // 分母 = 目录宿主行总数（含未启用 / 未成组的分类）+ 装配清单插件工具全量 + 未识别。
+  // 机制工具不进任何组，也不进计数（R-P33）。
+  const catalogRowTotal = catalog.categories.reduce(
+    (sum, category) => sum + category.tools.filter((tool) => !isCompanionOnly(tool)).length,
+    0,
+  );
+  const unrecognizedTotal = toolGroups.find((group) => group.key === 'unrecognized')?.total ?? 0;
+  const enabledToolCount = toolGroups.reduce((sum, group) => sum + group.rows.length, 0);
+  const totalToolCount = catalogRowTotal + tools.length + unrecognizedTotal;
 
   const mcpChips = state.mcpRefs.map((ref) => ({
     ref,

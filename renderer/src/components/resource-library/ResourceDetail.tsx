@@ -12,7 +12,7 @@
 //   - installed && removable        → 显示「删除」按钮（Trash2 图标）
 //   - installed && !removable       → 显示「已安装」静态标记（Check 图标，builtin）
 //   - type=agent && source=custom   → 显示「编辑」按钮（Pencil 图标，调用 onEdit 挂载
-//                                       DefinitionEditor 编辑定义；仅 installed 渲染）
+//                                       AgentConfigDialog 的 edit 模式；仅 installed 渲染）
 //   - builtin agent 未启用            → 「启用」按钮（onEnable；spec 2026-09-22）
 //   - builtin 已启用 / marketplace 装 → 「配置」按钮（onConfigure）+ builtin「已启用」标记
 //
@@ -430,7 +430,7 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
             安装
           </Button>
         )}
-        {/* 编辑按钮：仅 custom agent（installed）显示——挂载 DefinitionEditor 编辑定义 */}
+        {/* 编辑按钮：仅 custom agent（installed）显示——挂载 AgentConfigDialog 的 edit 模式 */}
         {item.type === 'agent' && item.source === 'custom' && item.installed && onEdit && (
           <Button
             size="sm"

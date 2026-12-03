@@ -12,6 +12,7 @@ import {
   buildToolCatalog,
   MECHANISM_TOOL_NAMES,
   selectableToolCatalog,
+  toolCatalogPayload,
 } from '../../src/main/agent/tools/catalog';
 import { unconditionalModules } from '../../src/main/agent/tools/index';
 
@@ -86,5 +87,15 @@ describe('tools/catalog 派生常量', () => {
 
   it('create_task 的显示名为「在看板上建任务」（勾选列表里与「可派发成员」合并为一项）', () => {
     expect(buildToolCatalog().find((e) => e.name === 'create_task')?.displayName).toBe('在看板上建任务');
+  });
+
+  // ── IPC 载荷（R-P33）：目录 + 只读机制工具名单，供 renderer 的「未识别」判定排除 ──
+  it('toolCatalogPayload()：tools 与 selectableToolCatalog 同形，mechanismTools = 五个机制工具', () => {
+    const payload = toolCatalogPayload();
+    expect(payload.tools.map((e) => e.name)).toEqual(selectableToolCatalog().map((e) => e.name));
+    expect([...payload.mechanismTools].sort()).toEqual([...MECHANISM_TOOL_NAMES].sort());
+    for (const name of payload.mechanismTools) {
+      expect(payload.tools.map((e) => e.name)).not.toContain(name);
+    }
   });
 });

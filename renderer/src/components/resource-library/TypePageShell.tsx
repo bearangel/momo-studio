@@ -119,7 +119,7 @@ interface TypePageShellProps {
   addItems: AddMenuItem[];
   /** 本地安装回调（installed 列表 installable 项；实现直连 store.installResource） */
   onInstall: (id: string) => void;
-  /** custom agent 编辑入口（DefinitionEditor 挂载在 View 层） */
+  /** custom agent 编辑入口（AgentConfigDialog 的 edit 模式挂载在 View 层） */
   onEditAgent: (id: string) => void;
   /** builtin/marketplace agent 启用/配置入口（EnablePresetDialog 挂载在 View 层） */
   onOpenPreset: (id: string) => void;

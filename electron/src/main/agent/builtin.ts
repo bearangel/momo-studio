@@ -13,6 +13,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseAgentManifestWithSuggestion } from './manifest-parser';
 import { saveAgentDefinition, getAgentDefinition, listAgentDefinitions } from './crud';
+import { MECHANISM_TOOL_NAMES } from './tools/catalog-entry';
 import { logger } from '../logger';
 import { isBundledRuntime } from '../util/bundled-runtime';
 import type { BuiltinSuggestion, BuiltinSuggestionMap, AgentDefinition } from './types';
@@ -122,7 +123,10 @@ export function previewBuiltinPresetAgent(slug: string): BuiltinPresetPreview {
     iconEmoji: def.iconEmoji,
     description: def.description,
     systemPrompt: def.systemPrompt,
-    tools: def.defaultTools.map((t) => t.ref),
+    // 协作机制工具由平台按角色注入，不是能力项（派发链摘出任务看板 P2 §5.3 / R-P33）：
+    // 预置 YAML 声明了它们（启动白名单据此放行），但预览不返回——否则 fork 会把它们
+    // 抄进新定义的 defaultTools、详情卡把它们算成未识别引用。
+    tools: def.defaultTools.map((t) => t.ref).filter((ref) => !MECHANISM_TOOL_NAMES.has(ref)),
     mcps: def.defaultMcps.map((m) => m.ref),
     skills: def.defaultSkills.map((s) => s.ref),
   };

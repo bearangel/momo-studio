@@ -26,7 +26,8 @@
 //     顺序 自定义 → 系统预置 → 插件 → 网络资源（marketplace / smithery / hub 合并，裁定 R-P11）；
 //     名牌 = name、title =「名称（slug）」；组头计数与全选按整组算，搜索只决定哪些名牌露出（与工具页签搜索态一致）。
 //   搜索：按 name / slug 过滤，命中为空的组整组隐藏；无命中 →「无匹配 MCP / 技能」，只读下一个都没启用 →
-//     「未启用任何 MCP / 技能」——空态文案按页签区分，不借用工具页签的措辞（裁定 R-P19）。
+//     「未启用任何 MCP / 技能」——空态文案按页签区分，不借用工具页签的措辞（裁定 R-P19）；
+//     已选 slug 有值但都不在候选池时另给「未在候选中找到（N 个引用）」（修复波 N2）。
 //   说明条 = 名称 · slug · description · 来源。
 //
 // 勾态语义不变（沿用旧 ToolPickerPanel）：内置组 = value.tools 绝对集合；插件组 = 受控 pluginChecked +
@@ -62,6 +63,7 @@ import {
 import { ipc } from '../../ipc/client';
 import { cn } from '../../lib/cn';
 import type { Capabilities } from '../../lib/capability-helpers';
+import { errorMessage } from '../../lib/error-message';
 import { useToolCatalog, type ToolCatalogData } from '../../lib/useToolCatalog';
 import type { PluginToolInfo, ResourceItem } from '../../ipc/types';
 import { Segmented, type SegmentedOption } from '../ui/Segmented';
@@ -538,10 +540,6 @@ function isCandidate(item: ResourceItem): boolean {
   return item.installed && !item.pluginDisabled;
 }
 
-function errorMessage(e: unknown): string {
-  return e instanceof Error ? e.message : String(e);
-}
-
 /**
  * MCP / 技能候选池：按 type 与 workspaceId 拉取。失败落 error 不抛（规格 §3.2.7：行内一行错误，不重试不阻塞）。
  * workspaceId 变化时重新拉取，新结果到达前列表保持原样；卸载或依赖变化后晚到的结果丢弃。
@@ -973,10 +971,22 @@ function ResourceTab({ panel, kind, candidates, query }: ResourceTabProps): JSX.
   const stripRow =
     (focusedKey !== null ? flatRows.find((x) => x.item.slug === focusedKey) : undefined) ?? flatRows[0];
 
-  /** 空态文案：候选本来就没有 → 页签空态；否则是搜索无命中，或只读模式一个都没启用（措辞按页签区分，R-P19） */
+  /**
+   * 空态文案：候选本来就没有 → 页签空态；否则是搜索无命中，或只读模式一个都没启用
+   * （措辞按页签区分，R-P19）。已选 slug 有值、但都不在候选池里（R-P34 修复波 N2）：
+   * 页签计数显示 N、正文却写「未启用任何 …」会自相矛盾——单独给「未在候选中找到（N 个引用）」。
+   */
+  const missingFromPool =
+    !searching &&
+    candidates.status === 'ready' &&
+    sections.length === 0 &&
+    candidates.items.length > 0 &&
+    bucket.length > 0;
   const emptyText =
     candidates.status === 'ready' && sections.length === 0
-      ? resolveEmptyText(kind, candidates.items.length, searching)
+      ? missingFromPool
+        ? `未在候选中找到（${bucket.length} 个引用）`
+        : resolveEmptyText(kind, candidates.items.length, searching)
       : null;
 
   const enabledCount = (group: ResourceGroupModel): number =>
@@ -1095,9 +1105,14 @@ export function CapabilityPanel(props: CapabilityPanelProps): JSX.Element {
     markers: mode === 'override' ? props.markers : undefined,
   };
 
-  // 页签计数（口径沿用旧 CapabilityTabs）：plugin: 前缀 ref 归插件分组，不计入内置侧
+  // 页签计数（口径沿用旧 CapabilityTabs）：plugin: 前缀 ref 归插件分组，不计入内置侧；
+  // 协作机制工具不提供勾选、面板里也不渲染——旧定义里残留的机制工具名不计入工具页签计数
+  // （R-P33；目录未就绪时名单未知，先按原值计，就绪后收敛）
   const tabCounts: Record<Tab, number> = {
-    tools: value.tools.filter((t) => !t.startsWith('plugin:')).length + (pluginChecked?.length ?? 0),
+    tools:
+      value.tools.filter(
+        (t) => !t.startsWith('plugin:') && !(catalog?.mechanismTools.has(t) ?? false),
+      ).length + (pluginChecked?.length ?? 0),
     mcp: value.mcps.length,
     skill: value.skills.length,
   };

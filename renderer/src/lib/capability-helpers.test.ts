@@ -24,7 +24,12 @@ describe('capability-helpers 的 import 图（跨 workspace 契约）', () => {
     // 取路径走 fileURLToPath(import.meta.url)（同 styles/tokens.test.ts）：jsdom 环境下的全局 URL
     // 不是 Node 的，readFileSync(new URL(...)) 会报「The URL must be of scheme file」。
     const src = readFileSync(path.join(here, 'capability-helpers.ts'), 'utf-8');
-    const specifiers = [...src.matchAll(/^import\b[^'"]*?from\s+'([^']+)';/gm)].map((m) => m[1]!).sort();
+    // import … from / export … from 都要算，裸副作用 import（import './x'）也不能漏
+    const fromSpecifiers = [...src.matchAll(/^\s*(?:import|export)\b[^'"]*?from\s+'([^']+)';/gm)].map(
+      (m) => m[1]!,
+    );
+    const bareSpecifiers = [...src.matchAll(/^\s*import\s+'([^']+)';/gm)].map((m) => m[1]!);
+    const specifiers = [...fromSpecifiers, ...bareSpecifiers].sort();
     expect(specifiers).toEqual(['../ipc/types', './tool-companions']);
   });
 });

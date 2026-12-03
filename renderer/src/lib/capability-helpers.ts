@@ -1,7 +1,7 @@
 // renderer/src/lib/capability-helpers.ts
 //
 // 三层能力模型的共享纯函数库（v1.6 Task 11 自成员能力弹窗抽取）。
-// 供 MemberEditDialog、DefinitionEditor 等组件复用，
+// 供 MemberEditDialog、AgentConfigDialog（CapabilityPanel）等组件复用；原 DefinitionEditor 已删除。
 // 避免在多个组件里重复 def→caps 扁平化、default 合并、delta 计算/比较逻辑。
 //
 // 三层能力模型：
@@ -264,7 +264,7 @@ export function computeDeniedTools(
   return [...base, ...rest];
 }
 
-/** denied 模式串命中（精确名或组前缀）——DefinitionEditor 由 deniedTools 换算
+/** denied 模式串命中（精确名或组前缀）——AgentConfigDialog 由 deniedTools 换算
  *  checked 用；AgentPickerCard 徽标展示用 */
 export function deniedMatch(fullName: string, patterns: string[]): boolean {
   for (const p of patterns) {

@@ -183,14 +183,18 @@ export function applyQuickFill(value: string[], preset: string[], catalogBuiltin
 }
 
 /**
- * 未识别的工具引用：value.tools 里不在目录、不是伴随工具、也不是 plugin: 引用的名字
- * （历史数据 / 已下线工具）——不渲染名牌、保存时原样保留，面板只给一行提示。
+ * 未识别的工具引用：value.tools 里不在目录、不是伴随工具、不是协作机制工具、也不是
+ * plugin: 引用的名字（历史数据 / 已下线工具）——不渲染名牌、保存时原样保留，面板只给一行提示。
+ * 机制工具由平台按角色注入（catalog.mechanismTools 只读名单）——它们出现在旧定义里不算未识别。
  * 目录未就绪 / 加载失败（null）时无从判定 → []（不在加载态误报）。
  */
 export function unrecognizedTools(value: string[], catalog: ToolCatalogData | null): string[] {
   if (!catalog) return [];
   const known = new Set(catalog.allTools);
-  return value.filter((t) => !t.startsWith('plugin:') && !known.has(t) && !isCompanionOnly(t));
+  return value.filter(
+    (t) =>
+      !t.startsWith('plugin:') && !known.has(t) && !isCompanionOnly(t) && !catalog.mechanismTools.has(t),
+  );
 }
 
 /** MCP / 技能候选的来源分组（裁定 R-P11：network = marketplace / smithery / hub 合并组） */

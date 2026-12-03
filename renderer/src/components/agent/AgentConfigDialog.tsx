@@ -28,6 +28,7 @@ import { AgentFormDialog, ReadOnlyField } from './AgentFormDialog';
 import { CapabilityPanel } from './CapabilityPanel';
 import { ProviderModelPicker } from './ProviderModelPicker';
 import { ThinkingOverrideControl } from './ThinkingOverrideControl';
+import { errorMessage } from '../../lib/error-message';
 import { usePluginTools } from '../../lib/usePluginTools';
 import { useToolCatalog } from '../../lib/useToolCatalog';
 import {
@@ -88,7 +89,7 @@ function CreateConfigDialog({ source, seed, onClose, onSuccess }: CreateConfigDi
   const setDefaultAgent = useWorkspaceStore((s) => s.setDefaultAgent);
   const addMember = useAgentStore((s) => s.addMember);
   const loadDefinitions = useAgentStore((s) => s.loadDefinitions);
-  const { data: catalog } = useToolCatalog();
+  const { data: catalog, error: catalogError } = useToolCatalog();
   const { data: pluginTools } = usePluginTools(activeWorkspaceId);
 
   const [name, setName] = useState(seed ? `${seed.name} 副本` : '');
@@ -150,12 +151,20 @@ function CreateConfigDialog({ source, seed, onClose, onSuccess }: CreateConfigDi
       return;
     }
     if (!catalog) {
-      setError('工具目录加载中，请稍候再提交');
+      // 目录失败 ≠ 加载中（R-P33 修复波 M2）：失败时等多久都不会就绪，得告诉用户关掉重来；
+      // 两者都阻止提交（没有目录就没有可选工具集）
+      setError(
+        catalogError !== null
+          ? `工具目录加载失败：${catalogError}，请关闭后重试`
+          : '工具目录加载中，请稍候再提交',
+      );
       return;
     }
+    // R-P33：协作机制工具不是能力项——旧预览 / 旧夹具带进 seed 的名字不写进 defaultTools
+    const toolRefs = capabilities.tools.filter((t) => !catalog.mechanismTools.has(t));
     // 空工具集守卫（终审 Finding 1）：只勾插件工具不算——空 defaultTools 会穿透后端
     // SAFE_MINIMUM 兜底，运行时空 allowedTools 反而放行全部工具（与 edit 同一文案，R-P4）。
-    if (capabilities.tools.length === 0) {
+    if (toolRefs.length === 0) {
       setError('至少勾选一个工具，或点「标准」快速填充');
       return;
     }
@@ -173,7 +182,7 @@ function CreateConfigDialog({ source, seed, onClose, onSuccess }: CreateConfigDi
         modelName: modelName.trim(),
         thinkingJson,
         deniedTools,
-        defaultTools: capabilities.tools.map((ref) => ({ kind: 'builtin' as const, ref })),
+        defaultTools: toolRefs.map((ref) => ({ kind: 'builtin' as const, ref })),
         defaultMcps: capabilities.mcps.map((ref) => ({ kind: 'mcp' as const, ref })),
         defaultSkills: capabilities.skills.map((ref) => ({ kind: 'skill' as const, ref })),
       });
@@ -188,7 +197,7 @@ function CreateConfigDialog({ source, seed, onClose, onSuccess }: CreateConfigDi
       onSuccess?.();
       onClose();
     } catch (err) {
-      setError((err as Error).message);
+      setError(errorMessage(err));
     } finally {
       setSaving(false);
     }
@@ -361,7 +370,7 @@ function DefinitionConfigDialog({ mode, def, onClose }: DefinitionConfigDialogPr
         });
         onClose();
       } catch (err) {
-        setError((err as Error).message);
+        setError(errorMessage(err));
       } finally {
         setSaving(false);
       }
@@ -403,13 +412,16 @@ function DefinitionConfigDialog({ mode, def, onClose }: DefinitionConfigDialogPr
       await loadDefinitions(activeWorkspaceId ?? undefined);
       onClose();
     } catch (err) {
-      setError((err as Error).message);
+      setError(errorMessage(err));
     } finally {
       setSaving(false);
     }
   }
 
-  const title = isConfigure ? `配置智能体：${def.iconEmoji} ${def.name}` : '编辑智能体定义';
+  // 图标为空时不留下「配置智能体： 名称」的双空格（R-P33 修复波 M6）
+  const title = isConfigure
+    ? `配置智能体：${[def.iconEmoji, def.name].filter(Boolean).join(' ')}`
+    : '编辑智能体定义';
 
   const modelFields = (
     <>

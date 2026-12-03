@@ -54,7 +54,7 @@ const PLUGIN_TOOLS: PluginToolInfo[] = [
  * 目录派生——与 useToolCatalog.ts 的 derive 同语义（生产路径的 ToolCatalogData 只由它产生）：
  * 分类按首次出现顺序、displayName 查不到的名字回退英文名。
  */
-function buildCatalog(entries: ToolCatalogEntry[]): ToolCatalogData {
+function buildCatalog(entries: ToolCatalogEntry[], mechanismTools: string[] = []): ToolCatalogData {
   const categories: ToolCatalogGroup[] = [];
   const byCat = new Map<string, ToolCatalogGroup>();
   const displayByTool = new Map(entries.map((e) => [e.name, e.displayName]));
@@ -72,6 +72,7 @@ function buildCatalog(entries: ToolCatalogEntry[]): ToolCatalogData {
     categories,
     safeMinimum: entries.filter((e) => e.defaultOn).map((e) => e.name),
     allTools: entries.map((e) => e.name),
+    mechanismTools: new Set(mechanismTools),
     displayName: (name) => displayByTool.get(name) ?? name,
   };
 }
@@ -204,7 +205,7 @@ describe('buildToolGroups', () => {
     ]);
   });
 
-  it('catalog 为 null → []', () => {
+  it('catalog 为 null 且无插件工具 → []（插件分组不依赖目录，见下条，裁定 R-P14）', () => {
     expect(buildToolGroups(null, null)).toEqual([]);
     expect(buildToolGroups(null, undefined)).toEqual([]);
     expect(buildToolGroups(null, [])).toEqual([]);
@@ -297,7 +298,7 @@ describe('applyQuickFill', () => {
 });
 
 describe('unrecognizedTools', () => {
-  it('排除 plugin: 前缀、目录内名字、伴随工具；catalog 为 null → []', () => {
+  it('排除 plugin: 前缀、目录内名字、伴随工具、机制工具；catalog 为 null → []', () => {
     const catalog = buildCatalog(CATALOG_ENTRIES);
     expect(
       unrecognizedTools(['legacy_x', 'plugin:p/a', 'read_file', 'create_task', 'list_delegation_targets', 'zzz'], catalog),
@@ -307,6 +308,22 @@ describe('unrecognizedTools', () => {
     expect(unrecognizedTools(['list_delegation_targets', 'legacy_x'], withoutCompanion)).toEqual(['legacy_x']);
     // 目录未就绪 / 加载失败：无从判定，不误报
     expect(unrecognizedTools(['legacy_x'], null)).toEqual([]);
+  });
+
+  it('协作机制工具不算未识别（catalog.mechanismTools 只读名单，R-P33）', () => {
+    const catalog = buildCatalog(
+      CATALOG_ENTRIES,
+      ['submit_task', 'fail_task', 'request_human', 'complete_task', 'request_adjudication'],
+    );
+    // 旧定义里残留的机制工具名不进「未识别」提示；真正的下线工具仍然进
+    expect(
+      unrecognizedTools(
+        ['submit_task', 'fail_task', 'request_human', 'complete_task', 'request_adjudication', 'legacy_x'],
+        catalog,
+      ),
+    ).toEqual(['legacy_x']);
+    // 名单为空时（如目录未声明）行为回到旧口径：机制工具名照旧算未识别
+    expect(unrecognizedTools(['submit_task'], buildCatalog(CATALOG_ENTRIES))).toEqual(['submit_task']);
   });
 });
 

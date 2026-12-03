@@ -38,14 +38,17 @@ const fakeCatalog: ToolCatalogEntry[] = [
   entry('bash', '终端命令', 'Shell', false),
 ];
 
+/** tools:getCatalog 载荷（entries + 只读机制工具名单） */
+const fakePayload = { tools: fakeCatalog, mechanismTools: ['submit_task', 'fail_task'] };
+
 describe('useToolCatalog', () => {
   beforeEach(() => {
     vi.resetModules();
     vi.clearAllMocks();
   });
 
-  it('成功：派生 categories / safeMinimum / allTools / displayName 映射', async () => {
-    mockGetCatalog.mockResolvedValue(fakeCatalog);
+  it('成功：派生 categories / safeMinimum / allTools / displayName 映射 + 机制工具名单', async () => {
+    mockGetCatalog.mockResolvedValue(fakePayload);
     const { useToolCatalog } = await import('./useToolCatalog');
     const { result } = renderHook(() => useToolCatalog());
     await waitFor(() => expect(result.current.data).not.toBeNull());
@@ -56,6 +59,9 @@ describe('useToolCatalog', () => {
     // 2026-10-12 工具名中文化：英文名 → 中文显示名；目录未含的名字回退英文原名
     expect(result.current.data?.displayName('bash')).toBe('终端命令');
     expect(result.current.data?.displayName('not_in_catalog')).toBe('not_in_catalog');
+    // R-P33：机制工具名单随载荷下发（只读集合，不在 allTools 里）
+    expect([...(result.current.data?.mechanismTools ?? [])].sort()).toEqual(['fail_task', 'submit_task']);
+    expect(result.current.data?.allTools).not.toContain('submit_task');
   });
 
   it('失败：error 置位、data 为 null（不抛出——表单其余部分不受阻塞）', async () => {
@@ -68,7 +74,7 @@ describe('useToolCatalog', () => {
   });
 
   it('模块级缓存：成功后第二次挂载不再发 IPC（单飞去重共享一次请求）', async () => {
-    mockGetCatalog.mockResolvedValue(fakeCatalog);
+    mockGetCatalog.mockResolvedValue(fakePayload);
     const { useToolCatalog } = await import('./useToolCatalog');
     const first = renderHook(() => useToolCatalog());
     await waitFor(() => expect(first.result.current.data).not.toBeNull());

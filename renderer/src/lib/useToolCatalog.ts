@@ -4,7 +4,7 @@
 // 消费方（能力配置区）降级为错误提示，不阻塞表单其余字段。
 import { useEffect, useState } from 'react';
 import { ipc } from '../ipc/client';
-import type { ToolCatalogEntry } from '../ipc/types';
+import type { ToolCatalogEntry, ToolCatalogPayload } from '../ipc/types';
 
 export interface ToolCatalogGroup {
   label: string;
@@ -17,6 +17,8 @@ export interface ToolCatalogData {
   categories: ToolCatalogGroup[];
   safeMinimum: string[];
   allTools: string[];
+  /** 协作机制工具名单（只读；不是可勾选项——用于「未识别」判定排除，见 catalog-entry.ts） */
+  mechanismTools: ReadonlySet<string>;
   /** 工具英文名 → 中文显示名；目录未含的名字回退英文名（勾选值/提交仍是英文 name） */
   displayName: (name: string) => string;
 }
@@ -24,7 +26,8 @@ export interface ToolCatalogData {
 let cache: ToolCatalogData | null = null;
 let inFlight: Promise<ToolCatalogData> | null = null;
 
-function derive(entries: ToolCatalogEntry[]): ToolCatalogData {
+function derive(payload: ToolCatalogPayload): ToolCatalogData {
+  const entries = payload.tools;
   const order: string[] = [];
   const byCat = new Map<string, ToolCatalogGroup>();
   const displayByTool = new Map<string, string>(entries.map((e) => [e.name, e.displayName]));
@@ -42,6 +45,7 @@ function derive(entries: ToolCatalogEntry[]): ToolCatalogData {
     categories: order.map((c) => byCat.get(c)!),
     safeMinimum: entries.filter((e) => e.defaultOn).map((e) => e.name),
     allTools: entries.map((e) => e.name),
+    mechanismTools: new Set(payload.mechanismTools),
     displayName: (name: string) => displayByTool.get(name) ?? name,
   };
 }

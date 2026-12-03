@@ -18,6 +18,17 @@ describe('previewBuiltinPresetAgent（预置能力预览，只读不落库）', 
     // 能力三元组：ref 字符串数组（renderer CapabilityPanel 直接消费）
     expect(Array.isArray(preview.tools)).toBe(true);
     expect(preview.tools).toContain('webfetch');
+    // 协作机制工具由平台按角色注入（R-P33）：YAML 里仍声明它们（启动白名单据此放行），
+    // 但预览不下发——否则 fork 种子与引导计划会把它们当成能力项
+    for (const mechanism of [
+      'submit_task',
+      'fail_task',
+      'request_human',
+      'complete_task',
+      'request_adjudication',
+    ]) {
+      expect(preview.tools).not.toContain(mechanism);
+    }
     expect(Array.isArray(preview.mcps)).toBe(true);
     // 2026-11-09 资源创建：defaultSkills 恢复——挂资源创建技能
     // （与 builtin.test.ts 引用一致性锁同名单；原 3 册写作技能不回潮）

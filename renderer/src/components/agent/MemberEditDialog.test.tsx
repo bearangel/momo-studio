@@ -87,7 +87,7 @@ beforeEach(() => {
   allocationGet.mockResolvedValue({ workspaceId: 'ws-1', tools: [], mcps: [], skills: [] } satisfies WorkspaceAllocation);
   workspaceGet.mockResolvedValue(null);
   resourceList.mockResolvedValue([]);
-  getCatalog.mockResolvedValue(MOCK_CATALOG);
+  getCatalog.mockResolvedValue({ tools: MOCK_CATALOG, mechanismTools: [] });
   // 默认返回 p1 的两个已启用模型（与 buildDef.modelProviderId='p1' / modelName='m' 对齐）
   providerListModels.mockResolvedValue([
     { providerId: 'p1', modelId: 'm', enabled: true, addedAt: 0 },

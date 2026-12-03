@@ -841,6 +841,15 @@ export interface ToolCatalogEntry {
   tier?: 'capability' | 'mechanism';
 }
 
+/**
+ * tools:getCatalog 的载荷（electron 侧 catalog.ts 的 ToolCatalogPayload 镜像）：
+ * tools = 可勾选的能力工具；mechanismTools = 协作机制工具名单（只读，用于「未识别」判定排除）。
+ */
+export interface ToolCatalogPayload {
+  tools: ToolCatalogEntry[];
+  mechanismTools: string[];
+}
+
 
 /**
  * A 子系统：IM 消息（SQLite messages 表 row）。
@@ -946,7 +955,7 @@ export interface WorkspaceAllocation {
 /**
  * Per-assignment 能力 delta（Layer 3），与 electron 端 assignment-capabilities.ts 的
  * AssignmentDeltas 对齐。renderer 端独立定义（跨 workspace 不共享类型，仅结构对齐）。
- * 由 DefinitionEditor / MemberEditDialog 消费。
+ * 由 AgentConfigDialog / MemberEditDialog 消费。
  */
 export interface AssignmentDeltas {
   addedTools: string[];
@@ -3022,8 +3031,8 @@ export interface ApiSurface {
   };
   /** v2.x：工具目录（注册中心自描述，单一真相源）——agent 创建/编辑界面据此渲染 */
   tools: {
-    /** 工具目录（注册中心自描述，单一真相源） */
-    getCatalog(): Promise<ToolCatalogEntry[]>;
+    /** 工具目录载荷：可勾选目录 + 只读的机制工具名单 */
+    getCatalog(): Promise<ToolCatalogPayload>;
   };
   provider: {
     list(): Promise<ModelProvider[]>;

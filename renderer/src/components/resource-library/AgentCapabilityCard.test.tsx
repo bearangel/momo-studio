@@ -54,6 +54,13 @@ const CATALOG: ToolCatalogEntry[] = [
   { name: 'grep', displayName: '内容搜索', description: '搜索', category: '搜索', categoryEmoji: '🔍', defaultOn: true },
 ];
 
+/** 带伴随工具的任务组夹具（create_task 宿主 + list_delegation_targets 只作伴随，与真实目录同形） */
+const TASK_CATALOG: ToolCatalogEntry[] = [
+  ...CATALOG,
+  { name: 'create_task', displayName: '在看板上建任务', description: '建任务', category: '任务', categoryEmoji: '🗃️', defaultOn: false },
+  { name: 'list_delegation_targets', displayName: '可派发成员', description: '列成员', category: '任务', categoryEmoji: '🗃️', defaultOn: false },
+];
+
 function provider(overrides: Partial<ModelProvider> = {}): ModelProvider {
   return {
     id: 'prov-1', name: '智谱 GLM', baseUrl: 'https://example.com', defaultModel: null,
@@ -107,7 +114,7 @@ beforeEach(() => {
   mockAgentList.mockReset().mockResolvedValue([]);
   mockPreviewBuiltinPreset.mockReset().mockResolvedValue(BUILTIN_PREVIEW);
   mockResourceList.mockReset().mockResolvedValue([]);
-  mockGetCatalog.mockReset().mockResolvedValue(CATALOG);
+  mockGetCatalog.mockReset().mockResolvedValue({ tools: CATALOG, mechanismTools: [] });
   mockListAssembledTools.mockReset().mockResolvedValue([]);
   mockProviderList.mockReset().mockResolvedValue([]);
 });
@@ -414,7 +421,7 @@ describe('AgentCapabilityCard - 兜底与状态', () => {
     // 定义查询失败：整卡降级为错误文案
     vi.resetModules();
     mockAgentList.mockReset().mockRejectedValue(new Error('boom'));
-    mockGetCatalog.mockReset().mockResolvedValue(CATALOG);
+    mockGetCatalog.mockReset().mockResolvedValue({ tools: CATALOG, mechanismTools: [] });
     mockResourceList.mockReset().mockResolvedValue([]);
     mockProviderList.mockReset().mockResolvedValue([]);
     mockListAssembledTools.mockReset().mockResolvedValue([]);
@@ -425,7 +432,7 @@ describe('AgentCapabilityCard - 兜底与状态', () => {
     vi.resetModules();
     mockAgentList.mockReset().mockResolvedValue([]);
     mockPreviewBuiltinPreset.mockReset().mockRejectedValue(new Error('preview 挂了'));
-    mockGetCatalog.mockReset().mockResolvedValue(CATALOG);
+    mockGetCatalog.mockReset().mockResolvedValue({ tools: CATALOG, mechanismTools: [] });
     mockResourceList.mockReset().mockResolvedValue([]);
     mockProviderList.mockReset().mockResolvedValue([]);
     mockListAssembledTools.mockReset().mockResolvedValue([]);
@@ -473,5 +480,117 @@ describe('AgentCapabilityCard - 兜底与状态', () => {
     expect(screen.queryByText('能力信息加载失败：装配清单挂了')).toBeNull();
     // 目录内的已启用工具照常显示
     expect(within(card).getByText('读取文件')).toBeInTheDocument();
+  });
+});
+
+// ── 行口径（R-P34）与协作机制工具（R-P33）——整分支评审修复波 ──
+describe('AgentCapabilityCard — 伴随折行 / 机制工具 / 跨面同口径', () => {
+  it('伴随工具折进宿主行：组 n/m 与顶部「工具 n / 总数」都按行算，伴随只出现在 title（R-P34）', async () => {
+    mockGetCatalog.mockResolvedValue({ tools: TASK_CATALOG, mechanismTools: [] });
+    mockAgentList.mockResolvedValue([
+      definition({
+        defaultTools: [
+          { kind: 'builtin', ref: 'create_task' },
+          { kind: 'builtin', ref: 'list_delegation_targets' },
+        ],
+      }),
+    ]);
+
+    await renderCard(customItem());
+
+    const taskGroup = await screen.findByTestId('cap-tool-group-任务');
+    // 任务组 1 行（create_task），不是 2 个工具
+    expect(within(taskGroup).getByText('1/1')).toBeInTheDocument();
+    expect(within(taskGroup).getByText('在看板上建任务')).toBeInTheDocument();
+    // 伴随不单列名牌
+    expect(within(taskGroup).queryByText('可派发成员')).toBeNull();
+    // 与面板 rowTitle 同语义：伴随在本行 title 里注明
+    const hostChip = within(taskGroup).getByText('在看板上建任务').closest('label');
+    expect(hostChip?.title).toContain('伴随：可派发成员（list_delegation_targets）');
+    // 行口径计数：目录行 = 文件 2 + 搜索 1 + 任务 1（伴随不占行）；已启用 1 行
+    expect(screen.getByTestId('cap-tool-count')).toHaveTextContent('1 / 4');
+  });
+
+  it('只有伴随、没有宿主 → 不静默吞掉：进「未识别」并标明仅伴随引用（R-P34 兜底）', async () => {
+    mockGetCatalog.mockResolvedValue({ tools: TASK_CATALOG, mechanismTools: [] });
+    mockAgentList.mockResolvedValue([
+      definition({ defaultTools: [{ kind: 'builtin', ref: 'list_delegation_targets' }] }),
+    ]);
+
+    await renderCard(customItem());
+
+    const unknownGroup = await screen.findByTestId('cap-tool-group-未识别');
+    expect(within(unknownGroup).getByText('可派发成员')).toBeInTheDocument();
+    const chip = within(unknownGroup).getByText('可派发成员').closest('label');
+    expect(chip?.title).toContain('仅伴随引用（宿主 create_task 未启用）');
+    // 未识别引用进分子也进分母（与旧口径一致）：1 行已启用 / 目录 4 行 + 1 个未识别
+    expect(screen.getByTestId('cap-tool-count')).toHaveTextContent('1 / 5');
+  });
+
+  it('协作机制工具不算未识别、不进计数（R-P33）', async () => {
+    mockGetCatalog.mockResolvedValue({
+      tools: CATALOG,
+      mechanismTools: ['submit_task', 'request_human', 'fail_task', 'complete_task', 'request_adjudication'],
+    });
+    mockAgentList.mockResolvedValue([
+      definition({
+        defaultTools: [
+          { kind: 'builtin', ref: 'read_file' },
+          { kind: 'builtin', ref: 'submit_task' },
+          { kind: 'builtin', ref: 'request_human' },
+        ],
+      }),
+    ]);
+
+    await renderCard(customItem());
+
+    expect(await screen.findByText('读取文件')).toBeInTheDocument();
+    expect(screen.queryByTestId('cap-tool-group-未识别')).toBeNull();
+    expect(screen.queryByText('submit_task')).toBeNull();
+    expect(screen.getByTestId('cap-tool-count')).toHaveTextContent('1 / 3');
+  });
+
+  it('builtin 未启用（无定义行）→ 不渲染插件组、装配清单不进计数（N1）', async () => {
+    mockListAssembledTools.mockResolvedValue([
+      { pluginId: 'p', pluginName: '插件P', toolName: 'alpha', fullName: 'plugin:p/alpha', description: '' },
+      { pluginId: 'p', pluginName: '插件P', toolName: 'beta', fullName: 'plugin:p/beta', description: '' },
+    ]);
+    const { useWorkspaceStore } = await import('../../stores/workspace.store');
+    useWorkspaceStore.setState({ activeWorkspaceId: 'ws-1' });
+
+    await renderCard(builtinItem());
+
+    expect(await screen.findByText('读取文件')).toBeInTheDocument();
+    // 定义级 denies 未知 → 整组不显示（不能把工作空间装配全部当成已启用）
+    expect(screen.queryByText(/^插件 · /)).toBeNull();
+    expect(screen.getByTestId('cap-tool-count')).toHaveTextContent('1 / 3');
+  });
+
+  it('跨面锁：同一夹具下详情卡的任务组 n/m 与能力面板的组 n/m 相同（R-P34）', async () => {
+    mockGetCatalog.mockResolvedValue({ tools: TASK_CATALOG, mechanismTools: [] });
+    mockAgentList.mockResolvedValue([
+      definition({
+        defaultTools: [
+          { kind: 'builtin', ref: 'create_task' },
+          { kind: 'builtin', ref: 'list_delegation_targets' },
+        ],
+      }),
+    ]);
+    await renderCard(customItem());
+    const cardGroup = await screen.findByTestId('cap-tool-group-任务');
+    const cardCount = within(cardGroup).getByText(/^\d+\/\d+$/).textContent;
+
+    const { CapabilityPanel } = await import('../agent/CapabilityPanel');
+    render(
+      <CapabilityPanel
+        mode="readonly"
+        value={{ tools: ['create_task', 'list_delegation_targets'], mcps: [], skills: [] }}
+        onChange={() => {}}
+      />,
+    );
+    // 面板目录条目名 =「组名 已启用/总数」，按行计（伴随不单列）
+    const panelTab = await screen.findByRole('tab', { name: /^任务 / });
+    expect(panelTab).toHaveAccessibleName(`任务 ${cardCount}`);
+    expect(cardCount).toBe('1/1');
   });
 });

@@ -2,7 +2,7 @@
 //
 // 插件工具清单 hook（工作空间维度 v1.1 spec §7.3）：数据来自 IPC
 // plugin:listAssembledTools（主进程装配面派生）。失败置 error 不抛出——
-// 消费方（DefinitionEditor 插件工具分组）降级为不渲染分组，不阻塞表单。
+// 消费方（CapabilityPanel 的插件工具分组 / AgentCapabilityCard 的插件组）降级为不渲染分组，不阻塞表单。
 import { useEffect, useState } from 'react';
 import { ipc } from '../ipc/client';
 import type { PluginToolInfo } from '../ipc/types';
