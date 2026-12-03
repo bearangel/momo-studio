@@ -34,7 +34,7 @@ const providerListModels = vi.fn();
 const updateDefinition = vi.fn();
 const getCatalog = vi.fn();
 
-/** mock 工具目录（v2.x 切源：CapabilityTabs 经 useToolCatalog 拉 IPC，缺通道会让 effect 同步抛错炸渲染树） */
+/** mock 工具目录（v2.x 切源：CapabilityPanel 的工具页签经 useToolCatalog 拉 IPC，缺通道会让 effect 同步抛错炸渲染树） */
 const MOCK_CATALOG: ToolCatalogEntry[] = [
   { name: 'read_file', displayName: '读取文件', description: '读文件', category: '文件', categoryEmoji: '📁', defaultOn: true },
   { name: 'grep', displayName: '内容搜索', description: '搜索', category: '搜索', categoryEmoji: '🔍', defaultOn: true },

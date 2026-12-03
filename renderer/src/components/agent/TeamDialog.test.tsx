@@ -21,7 +21,7 @@ const { useAgentStore } = await import('../../stores/agent.store');
 const { useWorkspaceStore } = await import('../../stores/workspace.store');
 
 // vi.hoisted + vi.mock：TeamCapabilityPicker（编辑模式内嵌）拉候选走 ipc.resource.list，
-// 在 ipc client 层替身（CapabilityTabs.test.tsx 先例）；store 动作仍走 setState 注入桩。
+// 在 ipc client 层替身（CapabilityPanel.test.tsx 先例）；store 动作仍走 setState 注入桩。
 const { mockResourceList } = vi.hoisted(() => ({ mockResourceList: vi.fn() }));
 
 vi.mock('../../ipc/client', () => ({

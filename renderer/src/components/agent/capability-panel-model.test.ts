@@ -266,7 +266,7 @@ describe('searchToolGroups', () => {
   });
 
   it('插件行的描述可搜（R-P13，保留旧锁「搜索命中插件工具短名与描述」）：描述独有片段命中该行', () => {
-    // 「工具C」只出现在 plugin:q/gamma 的 description 里（ToolPickerPanel.test:182 同款针）
+    // 「工具C」只出现在 plugin:q/gamma 的 description 里（旧 ToolPickerPanel.test:182 同款针）
     expect(outline(searchToolGroups(groups, '工具C'))).toEqual([['plugin:q', ['plugin:q/gamma']]]);
     // 组内按行命中：工具B 只命中 beta，不是整组
     expect(outline(searchToolGroups(groups, '工具B'))).toEqual([['plugin:p', ['plugin:p/beta']]]);

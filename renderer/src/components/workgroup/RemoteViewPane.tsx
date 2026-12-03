@@ -7,7 +7,7 @@
 //   node:xxxx…yyyy」+ 会话上下文徽标（回放态）+ 刷新（回放态=刷新回放）+「退出查看」
 // - 只读红线横幅常驻（四页签 + 回放视图）：EyeOff +「只读视图——远程操作 M2 不
 //   提供 · 关闭入口仅目标侧「允许本组查看」」（§8.4 红线，UI 测试断言）
-// - 四页签 = CapabilityTabs 文字下划线页签节律（S4 定值 px 12/7/6、计数 10.5px
+// - 四页签 = 原 CapabilityTabs（已删除）的文字下划线页签节律（S4 定值 px 12/7/6、计数 10.5px
 //   tertiary、active 2px accent 下划线 + -mb-px）
 // - 会话页 = 会话列表 → 回放消息流：MessageFrame/ToolCallChip 同基准渲染（与本地
 //   会话/T12 进度流共用，不发明第二套气泡）+ 居中「加载更早（seq 范围）」pill +

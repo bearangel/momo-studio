@@ -23,7 +23,7 @@ import { isCompanionOnly } from './tool-companions';
 
 /**
  * 能力集合：三类能力的当前勾选值（绝对集合，与 mode 无关）。
- * CapabilityTabs 组件以此作为 value/defaultValue 的类型。
+ * CapabilityPanel 组件以此作为 value/defaultValue 的类型。
  */
 export interface Capabilities {
   tools: string[];
@@ -43,7 +43,7 @@ export const EMPTY_DELTAS: AssignmentDeltas = {
   removedPluginTools: [],
 };
 
-/** 把 def 的 Ref 形态能力（含 kind 字段）扁平化为 CapabilityTabs 期望的 string[] */
+/** 把 def 的 Ref 形态能力（含 kind 字段）扁平化为 CapabilityPanel 期望的 string[] */
 export function defToCapabilities(def: AgentDefinition): Capabilities {
   return {
     tools: def.defaultTools.map((t) => t.ref),

@@ -12,7 +12,7 @@
 //
 // Mock 策略（momo-test-rules）：store 用真实 zustand 实例（setState 注入
 // action 桩）；ipc.resource.list 在 ipc client 层替身（vi.hoisted +
-// vi.mock，CapabilityTabs.test.tsx 先例）。不 mock 整个 store 模块。
+// vi.mock，CapabilityPanel.test.tsx 先例）。不 mock 整个 store 模块。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import type { ResourceItem, TeamCapabilities, Workspace } from '../../ipc/types';
@@ -251,7 +251,7 @@ describe('TeamCapabilityPicker — 页签与候选渲染', () => {
     fireEvent.click(screen.getByRole('button', { name: /^技能/ }));
     expect(await screen.findByText('技能一')).toBeInTheDocument();
     expect(screen.queryByText('技能二')).not.toBeInTheDocument();
-    // 候选拉取照 CapabilityTabs 先例：type 分流 + workspaceId 上下文
+    // 候选拉取照 CapabilityPanel 先例：type 分流 + workspaceId 上下文
     expect(mockResourceList).toHaveBeenCalledWith({ type: 'mcp', workspaceId: 'ws-1' });
     expect(mockResourceList).toHaveBeenCalledWith({ type: 'skill', workspaceId: 'ws-1' });
   });

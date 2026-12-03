@@ -1347,7 +1347,7 @@ export interface BuiltinPresetPreview {
   description: string;
   /** 全量系统提示词——展示层自行截断；「复制为自定义」预填需要全量 */
   systemPrompt: string;
-  /** 工具 ref 列表（CapabilityTabs Capabilities.tools 同形） */
+  /** 工具 ref 列表（CapabilityPanel 的 Capabilities.tools 同形） */
   tools: string[];
   mcps: string[];
   skills: string[];

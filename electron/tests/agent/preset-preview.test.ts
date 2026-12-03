@@ -15,7 +15,7 @@ describe('previewBuiltinPresetAgent（预置能力预览，只读不落库）', 
     expect(preview.name).toBe('Momo');
     expect(typeof preview.iconEmoji).toBe('string');
     expect(typeof preview.description).toBe('string');
-    // 能力三元组：ref 字符串数组（renderer CapabilityTabs 直接消费）
+    // 能力三元组：ref 字符串数组（renderer CapabilityPanel 直接消费）
     expect(Array.isArray(preview.tools)).toBe(true);
     expect(preview.tools).toContain('webfetch');
     expect(Array.isArray(preview.mcps)).toBe(true);

@@ -4,8 +4,9 @@
 // 与 CapabilityTabs（成员/定义级能力，本地暂存 + 保存时提交）不同，本组件
 // **写穿**：勾选即经 store 增删（team_capabilities 表），不做本地暂存、
 // 不走「保存」按钮；受控 value 由调用方从 store.listTeamCapabilities 读回。
-// 候选池照 CapabilityTabs.tsx 的做法拉 ipc.resource.list，只列
-// installed && !pluginDisabled 项（slug 即 ref）。页签头样式沿用其写法。
+// 候选池照 CapabilityPanel 的 MCP / 技能页签做法拉 ipc.resource.list，只列
+// installed && !pluginDisabled 项（slug 即 ref）。页签头沿用旧文字下划线页签节律
+// （原 CapabilityTabs，已删除）。
 // 不可用组（T5 / 评审 Important 1）：value 里列不出来又移除不掉的死引用合并
 // 单列、可移除——两类来源在形态 A（插件 MCP、插件在本 workspace 停用）下
 // 分叉：① unresolved*（主进程判定：技能未安装 / MCP 未注册 / 插件停用）
@@ -169,7 +170,7 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
         团队附加能力只在从本团队发起的会话里生效；成员自身的配置不变。改动在该团队的空闲回合后生效。
       </div>
 
-      {/* Tab 头（样式沿用 CapabilityTabs.tsx）；X = selected ∩ 候选 slug（评审
+      {/* Tab 头（样式沿用原 CapabilityTabs 的文字下划线节律，组件已删除）；X = selected ∩ 候选 slug（评审
           Important 1）：X ≤ Y 由构造保证，杜绝「已选 > 候选」 */}
       <div className="flex gap-1 border-b border-subtle">
         {(['mcp', 'skill'] as const).map((t) => {
