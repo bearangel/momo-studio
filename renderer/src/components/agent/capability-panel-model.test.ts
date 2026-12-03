@@ -2,8 +2,8 @@
 //
 // 能力面板纯函数模型测试（agent 配置界面统一计划 Task 3，规格 §3.2）：
 //   - triState / rowToolNames / isCompanionOnly / matchesQuery：组级三态、伴随行、搜索匹配
-//   - buildToolGroups / searchToolGroups：工具分组与搜索（行搜索字段 = label + names + aliases，
-//     description 不参与——裁定 R-P12）
+//   - buildToolGroups / searchToolGroups：工具分组与搜索（行搜索字段 = label + names + aliases；
+//     内置行 description 不参与，插件行的描述经 aliases 参与——裁定 R-P12 / R-P13）
 //   - applyQuickFill / unrecognizedTools：快速填充只替换目录内内置工具、未识别引用的判定
 //   - groupResourcesBySource：MCP / 技能候选的来源分组（裁定 R-P11：network 合并组）
 // 行为锁迁移：ROW_COMPANIONS / matchesQuery 自 ToolPickerPanel 平移，这里锁住平移后的语义。
@@ -188,8 +188,8 @@ describe('buildToolGroups', () => {
       label: '插件P',
       pluginId: 'p',
       rows: [
-        { key: 'plugin:p/alpha', names: ['plugin:p/alpha'], label: 'alpha', description: '工具A', aliases: ['插件P', 'p'] },
-        { key: 'plugin:p/beta', names: ['plugin:p/beta'], label: 'beta', description: '工具B', aliases: ['插件P', 'p'] },
+        { key: 'plugin:p/alpha', names: ['plugin:p/alpha'], label: 'alpha', description: '工具A', aliases: ['插件P', 'p', '工具A'] },
+        { key: 'plugin:p/beta', names: ['plugin:p/beta'], label: 'beta', description: '工具B', aliases: ['插件P', 'p', '工具B'] },
       ],
     });
     // q 的工具排到最前 → plugin:q 在前
@@ -260,9 +260,16 @@ describe('searchToolGroups', () => {
     expect(outline(searchToolGroups(groups, 'p/be'))).toEqual([['plugin:p', ['plugin:p/beta']]]);
   });
 
-  it('description 不参与搜索（R-P12）：插件描述与内置说明都搜不到', () => {
-    expect(searchToolGroups(groups, '工具A')).toEqual([]);
+  it('内置行的 description 不参与搜索（旧面板也不搜）：搜内置说明无命中', () => {
     expect(searchToolGroups(groups, '执行命令')).toEqual([]);
+    expect(searchToolGroups(groups, '读文件')).toEqual([]);
+  });
+
+  it('插件行的描述可搜（R-P13，保留旧锁「搜索命中插件工具短名与描述」）：描述独有片段命中该行', () => {
+    // 「工具C」只出现在 plugin:q/gamma 的 description 里（ToolPickerPanel.test:182 同款针）
+    expect(outline(searchToolGroups(groups, '工具C'))).toEqual([['plugin:q', ['plugin:q/gamma']]]);
+    // 组内按行命中：工具B 只命中 beta，不是整组
+    expect(outline(searchToolGroups(groups, '工具B'))).toEqual([['plugin:p', ['plugin:p/beta']]]);
   });
 
   it('无命中 → []；未命中的组不出现，命中组保持原序', () => {

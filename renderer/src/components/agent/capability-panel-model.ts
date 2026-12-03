@@ -51,8 +51,9 @@ export function matchesQuery(query: string, fields: string[]): boolean {
 /**
  * 工具行模型。key = 内置工具名或插件工具全名（plugin:<id>/<短名>）；label = 中文名（内置）
  * 或插件短名；names = 该行代表的全部英文名（内置 = 宿主 + 伴随；插件 = 全名）；
- * aliases = 仅用于搜索的额外字段（裁定 R-P12：内置宿主行放伴随工具的中英文名，插件行放
- * [插件名, 插件 id]）。行的搜索字段 = label + names + aliases，description 不参与。
+ * aliases = 仅用于搜索的额外字段（裁定 R-P12 / R-P13：内置宿主行放伴随工具的中英文名，插件行放
+ * [插件名, 插件 id, 描述]——旧面板按插件描述可搜，是既有行为锁）。行的搜索字段 = label + names +
+ * aliases；内置行的 description 不参与搜索（旧面板也不搜）。
  */
 export interface ToolRow {
   key: string;
@@ -104,14 +105,14 @@ function builtinRow(
   return row;
 }
 
-/** 插件行：label = 短名，names = 全名，aliases = [插件名, 插件 id] */
+/** 插件行：label = 短名，names = 全名，aliases = [插件名, 插件 id, 描述] */
 function pluginRow(tool: PluginToolInfo): ToolRow {
   return {
     key: tool.fullName,
     names: [tool.fullName],
     label: tool.toolName,
     description: tool.description,
-    aliases: [tool.pluginName, tool.pluginId],
+    aliases: [tool.pluginName, tool.pluginId, tool.description],
   };
 }
 
