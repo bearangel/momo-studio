@@ -5,29 +5,15 @@
 // 无 React、无 DOM、无副作用——CapabilityPanel（Task 4 / 5）只负责把模型渲染出来。
 // 行为锁迁移：ROW_COMPANIONS / matchesQuery 自 ToolPickerPanel.tsx 原样平移，语义不变
 // （旧组件由 Task 10 删除，在此之前两处并存）。
+// 伴随工具（ROW_COMPANIONS / rowToolNames / isCompanionOnly）的事实源是零依赖叶子
+// lib/tool-companions.ts——lib/capability-helpers 的例外标记换算也要用它，而那份 lib 被
+// electron 测试跨 workspace 导入，import 图不能经这里牵进 hook 模块（见叶子文件头）。
+// 这里原样再导出：本模块的接口（Task 3 的三个导出）不变。
 import type { PluginToolInfo, ResourceItem, ResourceSource, ToolCatalogEntry } from '../../ipc/types';
 import type { ToolCatalogData } from '../../lib/useToolCatalog';
+import { isCompanionOnly, rowToolNames, ROW_COMPANIONS } from '../../lib/tool-companions';
 
-/**
- * 勾选列表的「合并行」：键工具在列表里代表自己 + 伴随工具，伴随工具不单列一行
- * （派发链摘出任务看板 P2）：「在看板上建任务」必带「可派发成员」——建任务时要能列出
- * 可指派的对象，两者在用户眼里是一件事。组内计数按可见行数计。
- */
-export const ROW_COMPANIONS: ReadonlyMap<string, readonly string[]> = new Map([
-  ['create_task', ['list_delegation_targets']],
-]);
-/** 只作伴随、不单列一行的工具 */
-const COMPANION_ONLY: ReadonlySet<string> = new Set([...ROW_COMPANIONS.values()].flat());
-
-/** 一行代表的全部工具名（键工具 + 伴随工具） */
-export function rowToolNames(tool: string): string[] {
-  return [tool, ...(ROW_COMPANIONS.get(tool) ?? [])];
-}
-
-/** 该工具是否只作伴随（不单列一行，随宿主行勾 / 取消 / 计数） */
-export function isCompanionOnly(tool: string): boolean {
-  return COMPANION_ONLY.has(tool);
-}
+export { ROW_COMPANIONS, isCompanionOnly, rowToolNames };
 
 /** 组级三态：全选 / 部分 / 未选 */
 export type TriState = 'all' | 'some' | 'none';

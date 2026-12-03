@@ -15,8 +15,12 @@
 //
 // Mock 策略（momo-test-rules）：mock 收窄到 IPC 边界（window.api 桩）+
 // store.setState 注入 mock action；deltas 计算/比较走真实 capability-helpers。
+//
+// agent 配置界面统一（spec 2026-12-03 §3.5）：弹窗换 AgentFormDialog 双栏壳 + CapabilityPanel
+// （override 模式 + 例外标记）。行为锁全部保留，只换取元素的查询——分组不再是可展开的按钮，
+// 而是面板目录里的 role=tab 条目，名牌只在该组选中时渲染（见 openGroup）。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { MemberEditDialog } from './MemberEditDialog';
 import { useAgentStore } from '../../stores/agent.store';
 import { useProviderStore } from '../../stores/provider.store';
@@ -167,10 +171,12 @@ function buildDef(overrides: Partial<AgentDefinition> = {}): AgentDefinition {
   };
 }
 
-/** 等工具目录就绪并展开指定分类分组（ToolPickerPanel 2026-11-04 起默认全收起） */
+/** 等工具目录就绪并切到指定分组：能力面板的目录条目是 role=tab，可访问名「组名 已启用/总数」；
+ *  名牌只在该组选中时渲染（分组目录 + 名牌，只显示当前组），断言要紧跟在切组之后 */
 async function openGroup(label: string): Promise<void> {
-  await screen.findByRole('button', { name: `${label} 分组` });
-  fireEvent.click(screen.getByRole('button', { name: `${label} 分组` }));
+  const name = new RegExp(`^${label} \\d+/\\d+$`);
+  await screen.findByRole('tab', { name });
+  fireEvent.click(screen.getByRole('tab', { name }));
 }
 
 describe('MemberEditDialog — 加载', () => {
@@ -186,13 +192,13 @@ describe('MemberEditDialog — 加载', () => {
     render(
       <MemberEditDialog member={buildMember()} def={buildDef()} onClose={() => {}} />,
     );
-    // 等待加载完成（分组头出现）并展开三个分组
+    // 逐组查看（面板只显示当前组的名牌）
     await openGroup('文件');
-    await openGroup('搜索');
-    await openGroup('Shell');
     expect((screen.getByLabelText('读取文件（read_file）') as HTMLInputElement).checked).toBe(true);
+    await openGroup('搜索');
     expect((screen.getByLabelText('内容搜索（grep）') as HTMLInputElement).checked).toBe(true);
     // bash 既不在 def 也不在 allocation → 未勾
+    await openGroup('Shell');
     expect((screen.getByLabelText('终端命令（bash）') as HTMLInputElement).checked).toBe(false);
   });
 
@@ -212,7 +218,7 @@ describe('MemberEditDialog — 加载', () => {
     expect((screen.getByLabelText('读取文件（read_file）') as HTMLInputElement).checked).toBe(false);
   });
 
-  it('override 模式显示默认值提示（让用户知道 def+ws 默认是什么）', async () => {
+  it('override 模式显示图例行（逐字）且不再出现默认值文案', async () => {
     allocationGet.mockResolvedValueOnce({
       workspaceId: 'ws-1',
       tools: ['grep'],
@@ -223,8 +229,15 @@ describe('MemberEditDialog — 加载', () => {
       <MemberEditDialog member={buildMember()} def={buildDef()} onClose={() => {}} />,
     );
     await waitFor(() => {
-      expect(screen.getByText(/默认（def \+ workspace）/)).toBeInTheDocument();
+      expect(
+        screen.getByText('无标记 = 跟随默认（定义 + 工作空间）；虚线 = 默认启用但已在此移除；右上 + = 本成员追加'),
+      ).toBeInTheDocument();
     });
+    // 原「默认（def + workspace）：… 勾选 = 保留/添加；取消 = 移除」三段提示随 CapabilityTabs 退场，
+    // 由面板的图例行取代（规格 §3.5）
+    expect(screen.queryByText(/默认（def \+ workspace）/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/勾选 = 保留\/添加/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/取消 = 移除/)).not.toBeInTheDocument();
   });
 });
 
@@ -411,7 +424,8 @@ describe('MemberEditDialog — 重启提示', () => {
 describe('MemberEditDialog — 模型区（全局定义）', () => {
   it('显示全局影响提示文案与初始模型（def 的 provider/model）', async () => {
     render(<MemberEditDialog member={buildMember()} def={buildDef()} onClose={() => {}} />);
-    expect(screen.getByText(/定义全局共享，模型修改对所有工作空间的同名智能体生效/)).toBeInTheDocument();
+    // 左栏提示文案逐字（规格 §3.5 / 预览 rev2 成员编辑帧）
+    expect(screen.getByText('模型为全局定义属性，修改对所有工作空间的同名智能体生效。')).toBeInTheDocument();
     await waitFor(() => {
       expect(screen.getByLabelText('模型名')).toHaveValue('m');
     });
@@ -513,18 +527,19 @@ describe('MemberEditDialog — 模型区（全局定义）', () => {
 
 
 // ── 功能全面性规则案例：插件工具成员级覆盖（builtin 只读对象的管理通道）──
-// 2026-11-04：插件分组并入工具 tab（ToolPickerPanel 附加分组，默认收起——单工具
-// 断言前先点组行展开；组头 checkbox 收起态即渲染）
+// 2026-11-04：插件分组并入工具 tab；换 CapabilityPanel 后（2026-12-03）插件分组是目录里的一条
+// （带「插件」徽标）——组头与名牌只在该组选中时渲染，断言前先点目录条目切过去
 describe('MemberEditDialog — 插件工具覆盖（铁律 4/5：builtin 存量场景）', () => {
   const TOOLS = [
     { pluginId: 'cg', pluginName: 'Codegraph 代码图谱', toolName: 'explore', fullName: 'plugin:cg/explore', description: '查图谱' },
     { pluginId: 'cg', pluginName: 'Codegraph 代码图谱', toolName: 'status', fullName: 'plugin:cg/status', description: '索引状态' },
   ];
 
-  /** 等插件分组渲染（目录 IPC + 装配面 IPC 均异步）并展开 */
+  /** 等插件分组进目录（目录 IPC + 装配面 IPC 均异步）并切过去 */
   async function openPluginGroup(): Promise<void> {
-    await screen.findByRole('button', { name: 'Codegraph 代码图谱 分组' });
-    fireEvent.click(screen.getByRole('button', { name: 'Codegraph 代码图谱 分组' }));
+    const name = /^Codegraph 代码图谱 \d+\/2$/;
+    await screen.findByRole('tab', { name });
+    fireEvent.click(screen.getByRole('tab', { name }));
   }
 
   it('builtin agent（只读定义）渲染插件分组；新语义默认全不勾，组头勾选 → addedPluginTools 授权行', async () => {
@@ -549,7 +564,7 @@ describe('MemberEditDialog — 插件工具覆盖（铁律 4/5：builtin 存量�
     getMemberDeltasMock.mockResolvedValue({ ...EMPTY_DELTAS });
     const def = buildDef({ deniedTools: ['plugin:cg/*'] });
     render(<MemberEditDialog member={buildMember()} def={def} onClose={() => {}} />);
-    await screen.findByRole('button', { name: 'Codegraph 代码图谱 分组' });
+    await openPluginGroup();
     expect(screen.getByLabelText('启用插件 Codegraph 代码图谱 全部工具')).not.toBeChecked();
     fireEvent.click(screen.getByLabelText('启用插件 Codegraph 代码图谱 全部工具'));
     fireEvent.click(screen.getByText('保存'));
@@ -610,5 +625,127 @@ describe('MemberEditDialog — 插件工具覆盖（铁律 4/5：builtin 存量�
     await openPluginGroup();
     expect(screen.getByLabelText('启用 plugin:cg/status')).toBeChecked();
     expect(screen.getByLabelText('启用 plugin:cg/explore')).not.toBeChecked();
+  });
+
+  // ── 例外标记（spec 2026-12-03 §3.5）：插件一侧按「无成员覆盖时的授权集」反推 ──
+  // 名牌根节点（label）的 data-marker 是面板的锚点（CapabilityPanel.test 同款）：added / removed
+
+  it('例外标记按授权基线反推：成员取消的默认授权带「已移除」、成员追加的带「追加」', async () => {
+    listAssembledTools.mockResolvedValue(TOOLS);
+    // def 声明 explore（进基线）；成员追加 status、取消 explore
+    getMemberDeltasMock.mockResolvedValue({
+      ...EMPTY_DELTAS,
+      addedPluginTools: ['plugin:cg/status'],
+      removedPluginTools: ['plugin:cg/explore'],
+    });
+    const def = buildDef({
+      defaultTools: [
+        { kind: 'builtin', ref: 'read_file' },
+        { kind: 'builtin', ref: 'plugin:cg/explore' },
+      ],
+    });
+    render(<MemberEditDialog member={buildMember()} def={def} onClose={() => {}} />);
+    await openPluginGroup();
+    const explore = screen.getByLabelText('启用 plugin:cg/explore');
+    expect(explore).not.toBeChecked();
+    expect(explore.closest('label')).toHaveAttribute('data-marker', 'removed');
+    const status = screen.getByLabelText('启用 plugin:cg/status');
+    expect(status).toBeChecked();
+    expect(status.closest('label')).toHaveAttribute('data-marker', 'added');
+  });
+
+  it('定义级禁掉的插件工具不算「已在此移除」（插件基线已扣除 def 禁）；ws 授权内的一律无标记', async () => {
+    listAssembledTools.mockResolvedValue(TOOLS);
+    allocationGet.mockResolvedValue({
+      workspaceId: buildMember().workspaceId, tools: ['plugin:cg/*'], mcps: [], skills: [],
+    } satisfies WorkspaceAllocation);
+    getMemberDeltasMock.mockResolvedValue({ ...EMPTY_DELTAS });
+    const def = buildDef({ deniedTools: ['plugin:cg/status'] });
+    render(<MemberEditDialog member={buildMember()} def={def} onClose={() => {}} />);
+    await openPluginGroup();
+    // status：ws 授权整组、但被定义级禁掉 → 未勾且无标记（不是本成员移除的）
+    const status = screen.getByLabelText('启用 plugin:cg/status');
+    expect(status).not.toBeChecked();
+    expect(status.closest('label')).not.toHaveAttribute('data-marker');
+    // explore：ws 授权、未禁 → 已勾、无标记
+    const explore = screen.getByLabelText('启用 plugin:cg/explore');
+    expect(explore).toBeChecked();
+    expect(explore.closest('label')).not.toHaveAttribute('data-marker');
+  });
+});
+
+// ── agent 配置界面统一（spec 2026-12-03 §3.5）：双栏壳 + 例外标记 ──
+// 标记由弹窗经 deriveOverrideMarkers 按「default（def + ws allocation）」反推、经 markers 传给面板；
+// 面板只负责画。左栏的只读文本行用 data-testid（ro-name / ro-slug）取。
+describe('MemberEditDialog — 双栏壳与例外标记（spec 2026-12-03 §3.5）', () => {
+  it('左栏：图标静态（非按钮）、名称 / 标识符只读文本行、全局影响提示、提示词只读；右栏 override 面板无快速填充', async () => {
+    render(
+      <MemberEditDialog member={buildMember()} def={buildDef({ systemPrompt: '你是测试 agent' })} onClose={() => {}} />,
+    );
+    const left = within(screen.getByTestId('agent-form-left'));
+    expect(screen.getByTestId('ro-name')).toHaveTextContent('测试 agent');
+    expect(screen.getByTestId('ro-slug')).toHaveTextContent('test');
+    expect(left.getByText('模型为全局定义属性，修改对所有工作空间的同名智能体生效。')).toBeInTheDocument();
+    // 图标是用户数据（iconEmoji）的静态展示：左栏没有可点的图标按钮
+    expect(left.getByText('🤖')).toBeInTheDocument();
+    expect(left.queryByRole('button', { name: '图标' })).toBeNull();
+    // 名称 / 标识符 / 提示词不可编辑：没有对应输入框；提示词是只读 textarea
+    expect(left.queryByRole('textbox', { name: '名称' })).toBeNull();
+    expect(left.queryByRole('textbox', { name: '标识符' })).toBeNull();
+    const prompt = left.getByLabelText('系统提示词');
+    expect(prompt.tagName).toBe('TEXTAREA');
+    expect(prompt).toHaveValue('你是测试 agent');
+    expect(prompt).toHaveAttribute('readonly');
+    // 左栏不列描述字段（规格 §3.5）
+    expect(left.queryByText('描述')).toBeNull();
+    // 右栏是能力面板（allocation / deltas 加载完成后才挂载）；成员编辑是相对默认的覆盖，
+    // 没有快速填充（规格 §3.2.5）
+    const panel = await screen.findByTestId('capability-panel');
+    expect(within(screen.getByTestId('agent-form-right')).getByTestId('capability-panel')).toBe(panel);
+    expect(screen.getByText('无标记 = 跟随默认（定义 + 工作空间）；虚线 = 默认启用但已在此移除；右上 + = 本成员追加')).toBeInTheDocument();
+    await openGroup('Shell');
+    expect(screen.queryByRole('button', { name: /^(标准|全部) · \d+ 个$/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: '清空' })).toBeNull();
+  });
+
+  it('例外标记按 default 反推：成员追加的工具带「追加」、移除的默认工具带「已移除」、跟随默认的无标记', async () => {
+    // default=[read_file], deltas: added=[bash], removed=[read_file] → value=[bash]
+    getMemberDeltasMock.mockResolvedValueOnce({
+      ...EMPTY_DELTAS,
+      addedTools: ['bash'],
+      removedTools: ['read_file'],
+    });
+    render(<MemberEditDialog member={buildMember()} def={buildDef()} onClose={() => {}} />);
+    // 初始选中第一个有已启用工具的分组 = Shell（bash 已勾、是本成员追加的）
+    const bash = await screen.findByRole('checkbox', { name: '终端命令（bash）' });
+    expect(bash).toBeChecked();
+    expect(bash.closest('label')).toHaveAttribute('data-marker', 'added');
+    await openGroup('文件');
+    const readFile = screen.getByRole('checkbox', { name: '读取文件（read_file）' });
+    expect(readFile).not.toBeChecked();
+    expect(readFile.closest('label')).toHaveAttribute('data-marker', 'removed');
+    // 既不在 default 也不在 value 的行：无标记
+    await openGroup('搜索');
+    const grep = screen.getByRole('checkbox', { name: '内容搜索（grep）' });
+    expect(grep.closest('label')).not.toHaveAttribute('data-marker');
+    // 标记随勾选实时重算：勾上 grep（不在 default）→ 变成「追加」
+    fireEvent.click(grep);
+    expect(grep).toBeChecked();
+    expect(grep.closest('label')).toHaveAttribute('data-marker', 'added');
+  });
+
+  it('例外标记的「默认」= 定义 + 工作空间：ws 分配的工具已勾选且无标记（不是本成员追加）', async () => {
+    // def.defaultTools=[read_file], allocation.tools=[grep] → default=[read_file, grep]，无 deltas
+    allocationGet.mockResolvedValue({
+      workspaceId: 'ws-1',
+      tools: ['grep'],
+      mcps: [],
+      skills: [],
+    } satisfies WorkspaceAllocation);
+    render(<MemberEditDialog member={buildMember()} def={buildDef()} onClose={() => {}} />);
+    await openGroup('搜索');
+    const grep = screen.getByRole('checkbox', { name: '内容搜索（grep）' });
+    expect(grep).toBeChecked();
+    expect(grep.closest('label')).not.toHaveAttribute('data-marker');
   });
 });

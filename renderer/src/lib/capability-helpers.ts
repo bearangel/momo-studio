@@ -13,7 +13,13 @@
 //   default = Layer1 ∪ Layer2
 //   value   = (default + deltas.addedX) - deltas.removedX  ← 从已存 deltas 反推
 //   保存时：addedX = value - default；removedX = default - value
+// override 模式的例外标记（哪个勾选是成员相对 default 的例外）由 deriveOverrideMarkers 反推
+// （agent 配置界面统一 spec 2026-12-03 §3.5）。
 import type { AgentDefinition, AssignmentDeltas, EffectiveCapabilities, WorkspaceAllocation } from '../ipc/types';
+// 伴随工具的事实源（零依赖叶子）——这里只借判定，不复制映射表。本文件的 import 图必须停在叶子上：
+// electron 测试跨 workspace 导入本文件（electron/tests/agent/resource-ops-delta-parity.test.ts，
+// 非 DOM 的编译程序），牵进任何 React / hook / ipc 模块都会让 electron 的 typecheck 报错。
+import { isCompanionOnly } from './tool-companions';
 
 /**
  * 能力集合：三类能力的当前勾选值（绝对集合，与 mode 无关）。
@@ -137,6 +143,47 @@ export function isEmptyDeltas(deltas: AssignmentDeltas): boolean {
     deltas.addedSkills.length === 0 &&
     deltas.removedSkills.length === 0
   );
+}
+
+/**
+ * override 例外标记换算（agent 配置界面统一 spec 2026-12-03 §3.5）：成员编辑弹窗按「无成员覆盖时」
+ * 的基准反推哪些行是例外，结果经 CapabilityPanel 的 markers 画出来（面板只负责画、不做换算）。
+ * 键与面板的行键同域：内置工具名 / MCP slug / 技能 slug / 插件工具全名。
+ *   - 内置工具 / MCP / 技能：按名字差集——在 value 不在 default = 追加；在 default 不在 value = 已移除。
+ *     伴随行按宿主名算：只作伴随的工具（如 list_delegation_targets）不单列一行，不进结果；
+ *     plugin: 引用归插件一侧，不参与（否则同一个插件工具会被两个来源各算一次）。
+ *   - 插件工具：pluginChecked（当前生效授权集）比 pluginBaseline（无成员覆盖时的授权集）按全名差集。
+ *     基线由调用方经 effectivePluginGranted 对「成员 deltas 取空」求值——已扣除定义级 denied，
+ *     所以被禁的名字不会进 removed（它不是「已在此移除」）。
+ */
+export function deriveOverrideMarkers(args: {
+  value: Capabilities;
+  defaultValue: Capabilities;
+  pluginChecked: string[];
+  pluginBaseline: string[];
+}): { added: Set<string>; removed: Set<string> } {
+  const { value, defaultValue, pluginChecked, pluginBaseline } = args;
+  const added = new Set<string>();
+  const removed = new Set<string>();
+  const diff = (
+    valueNames: readonly string[],
+    defaultNames: readonly string[],
+    isSkipped: (name: string) => boolean = () => false,
+  ): void => {
+    const valueSet = new Set(valueNames);
+    const defaultSet = new Set(defaultNames);
+    for (const name of valueSet) {
+      if (!defaultSet.has(name) && !isSkipped(name)) added.add(name);
+    }
+    for (const name of defaultSet) {
+      if (!valueSet.has(name) && !isSkipped(name)) removed.add(name);
+    }
+  };
+  diff(value.tools, defaultValue.tools, (name) => name.startsWith('plugin:') || isCompanionOnly(name));
+  diff(value.mcps, defaultValue.mcps);
+  diff(value.skills, defaultValue.skills);
+  diff(pluginChecked, pluginBaseline);
+  return { added, removed };
 }
 
 

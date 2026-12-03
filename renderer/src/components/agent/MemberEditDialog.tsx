@@ -5,12 +5,14 @@
 // 供应商处管理；后端 setMemberApiKeyOverride / keychain 机制保留），改为
 // 模型区（全局定义属性）+ 能力覆盖区。
 //
-// 两个区域：
-//   - 模型区：ProviderModelPicker 受控，写入 agent_definitions（全局影响，
-//     spec §3.3b）—— def.modelProviderId / def.modelName 修改对所有
-//     工作空间的同名 agent 生效
-//   - 能力覆盖区：CapabilityTabs mode='override'（default = L1∪allocation、
-//     value = applyDeltas 反推，沿用原能力弹窗的加载/合并/保存逻辑）
+// 壳（agent 配置界面统一 spec 2026-12-03 §3.5）：表单态走 AgentFormDialog 双栏壳（840px）。
+//   - 左栏 = 图标静态（非按钮）+ 名称 / 标识符只读文本行 + 全局影响提示 +
+//     ProviderModelPicker + ThinkingOverrideControl + 只读提示词
+//   - 右栏 = CapabilityPanel mode='override'（default = L1∪allocation、
+//     value = applyDeltas 反推，沿用原能力弹窗的加载/合并/保存逻辑）；
+//     例外标记（追加 / 已移除）由 deriveOverrideMarkers 按 default 与插件授权基线反推、
+//     经 markers 传入，面板只负责画。原「默认（def + workspace）：…」三段提示随 CapabilityTabs
+//     一起退场，由面板的图例行取代。
 //
 // 保存链顺序：模型有变化 → ipc.agent.updateDefinition 先于 setMemberDeltas
 // （spec §3.3b：定义修改是先行条件，能力 deltas 是成员级追加）。pendingRestart
@@ -18,30 +20,34 @@
 //
 // 重启提示：保存成功后若（模型 或 deltas 有变化）且成员运行中（lastRunning）
 // → 弹内提示「需重启才能生效」，用户可选 [立即重启]（stop + start）或
-// [稍后]（仅关闭）。
+// [稍后]（仅关闭）。提示态替换整个弹窗（仍是普通 Dialog，不走双栏壳）。
 //
 // v2.1 P3：手写 modal 外壳 → Dialog 原子件（P2 Task 14/15 先例）；旧色阶
 // token → 语义 token；待重启态吞掉 Dialog 的 Esc/遮罩关闭（保持原
 // 「重启提示期间点遮罩不关闭」语义）。
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
+import { Smile } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import { useAgentStore } from '../../stores/agent.store';
 import { Button } from '../ui/Button';
 import { Dialog } from '../ui/Dialog';
-import { CapabilityTabs } from './CapabilityTabs';
+import { CapabilityPanel } from './CapabilityPanel';
+import { AgentFormDialog, ReadOnlyField } from './AgentFormDialog';
 import { usePluginTools } from '../../lib/usePluginTools';
-import { computePluginToolGrants, effectivePluginGranted } from '../../lib/capability-helpers';
-import { ProviderModelPicker } from './ProviderModelPicker';
-import { ThinkingOverrideControl } from './ThinkingOverrideControl';
 import {
   EMPTY_DELTAS,
   applyDeltas,
   computeDeltas,
+  computePluginToolGrants,
   defToCapabilities,
   deltasEqual,
+  deriveOverrideMarkers,
+  effectivePluginGranted,
   mergeDefault,
   type Capabilities,
 } from '../../lib/capability-helpers';
+import { ProviderModelPicker } from './ProviderModelPicker';
+import { ThinkingOverrideControl } from './ThinkingOverrideControl';
 import type {
   WorkspaceAgentMember,
   AgentDefinition,
@@ -55,6 +61,12 @@ interface Props {
   def: AgentDefinition;
   onClose: () => void;
 }
+
+/** 例外标记的插件基线按「无成员覆盖」求值——成员 deltas 取空（规格 §3.5） */
+const EMPTY_PLUGIN_DELTAS: Pick<AssignmentDeltas, 'addedPluginTools' | 'removedPluginTools'> = {
+  addedPluginTools: [],
+  removedPluginTools: [],
+};
 
 export function MemberEditDialog({ member, def, onClose }: Props) {
   const getMemberDeltas = useAgentStore((s) => s.getMemberDeltas);
@@ -80,7 +92,7 @@ export function MemberEditDialog({ member, def, onClose }: Props) {
   // def 默认能力（Layer 1，不含 workspace allocation）
   const defCaps = useMemo(() => defToCapabilities(def), [def]);
 
-  // default = Layer1 ∪ Layer2 合集（CapabilityTabs override 模式的 defaultValue）
+  // default = Layer1 ∪ Layer2 合集（override 模式的「无成员覆盖」基准）
   const [defaultCaps, setDefaultCaps] = useState<Capabilities>(defCaps);
   // 当前勾选值（最终生效集，override 模式的 value）
   const [value, setValue] = useState<Capabilities>(defCaps);
@@ -99,15 +111,26 @@ export function MemberEditDialog({ member, def, onClose }: Props) {
   // 如 office-pro 声明自身工具）开箱即授权，与 electron spawn 侧授权集、
   // MCP/Skill「定义声明是合法授权通道」语义三方对齐。
   const [allocCaps, setAllocCaps] = useState<Capabilities>({ tools: [], mcps: [], skills: [] });
-  const wsGranted = allocCaps.tools.filter((t) => t.startsWith('plugin:'));
-  const declaredPluginRefs = (def.defaultTools ?? [])
-    .map((t) => t.ref)
-    .filter((ref) => ref.startsWith('plugin:'));
-  const pluginChecked = effectivePluginGranted(
-    def.deniedTools ?? [],
-    pluginDeltas,
-    [...wsGranted, ...declaredPluginRefs],
-    (pluginTools ?? []).map((t) => t.fullName),
+  const pluginToolList = useMemo(() => pluginTools ?? [], [pluginTools]);
+  const pluginFullNames = useMemo(() => pluginToolList.map((t) => t.fullName), [pluginToolList]);
+  const defDenied = useMemo(() => def.deniedTools ?? [], [def.deniedTools]);
+  const grantBase = useMemo(
+    () => [
+      ...allocCaps.tools.filter((t) => t.startsWith('plugin:')),
+      ...(def.defaultTools ?? []).map((t) => t.ref).filter((ref) => ref.startsWith('plugin:')),
+    ],
+    [allocCaps, def.defaultTools],
+  );
+  // 当前生效授权集（面板的 pluginChecked）
+  const pluginChecked = useMemo(
+    () => effectivePluginGranted(defDenied, pluginDeltas, grantBase, pluginFullNames),
+    [defDenied, pluginDeltas, grantBase, pluginFullNames],
+  );
+  // 例外标记的插件基线 = 无成员覆盖时的授权集（成员 deltas 取空；已扣除定义级 denied，
+  // 所以被禁的名字不会被判成「已在此移除」）
+  const pluginBaseline = useMemo(
+    () => effectivePluginGranted(defDenied, EMPTY_PLUGIN_DELTAS, grantBase, pluginFullNames),
+    [defDenied, grantBase, pluginFullNames],
   );
   const handlePluginToggle = (changed: string, on: boolean): void => {
     setPluginDeltas((prev) => computePluginToolGrants(def.deniedTools ?? [], prev, changed, on));
@@ -210,98 +233,130 @@ export function MemberEditDialog({ member, def, onClose }: Props) {
   // 待重启提示态吞掉 Dialog 的 Esc/遮罩关闭（原手写弹窗此态点遮罩不关闭，防误关重启提示）
   const handleDialogClose = pendingRestart ? () => undefined : onClose;
 
-  return (
-    <Dialog
-      open
-      onClose={handleDialogClose}
-      title={`编辑成员：${def.iconEmoji} ${def.name}`}
-      width={560}
-    >
-      <div className="flex flex-col gap-3">
-        <div className="text-xs text-tertiary">
-          更新模型与能力覆盖。模型为全局定义属性，修改对所有工作空间的同名智能体生效。
+  /** 例外标记：相对 default（L1 ∪ L2）与插件授权基线反推，随勾选实时重算 */
+  const markers = useMemo(
+    () => deriveOverrideMarkers({ value, defaultValue: defaultCaps, pluginChecked, pluginBaseline }),
+    [value, defaultCaps, pluginChecked, pluginBaseline],
+  );
+  const promptId = useId();
+  const title = `编辑成员：${def.iconEmoji} ${def.name}`;
+
+  // 待重启提示态：替换整个弹窗（不走双栏壳），文案与按钮原样保留（规格 §3.5 / R22）
+  if (pendingRestart) {
+    return (
+      <Dialog open onClose={handleDialogClose} title={title} width={560}>
+        <div className="flex flex-col gap-3">
+          <div className="text-sm text-secondary">
+            已保存。该智能体正在运行，<span className="text-accent-600 dark:text-accent-300">需重启</span>才能生效。
+          </div>
+          {/* D16（验收报告）：「稍后」生效语义——模型/能力随 spawn 定型（预热池持旧配置
+              子进程），无「下次派发自动拾取」链路；人话注明生效时机 */}
+          <div className="text-xs text-tertiary">
+            选「稍后」：运行期间继续使用当前配置；新配置在该成员下次启动时生效（成员行「停止 → 启动」，或重启应用后自动启用）。
+          </div>
+          {error && <div className="text-status-error text-sm">{error}</div>}
+          <div className="flex gap-2 justify-end">
+            <Button variant="ghost" type="button" onClick={onClose} disabled={saving}>
+              稍后
+            </Button>
+            <Button type="button" onClick={() => void handleRestartNow()} disabled={saving}>
+              {saving ? '重启中…' : '立即重启'}
+            </Button>
+          </div>
         </div>
+      </Dialog>
+    );
+  }
 
-        {/* 模型区（全局定义属性——写入 agent_definitions）；与能力区解耦，
-            不依赖 allocation，可在加载中即时渲染（picker 自理 listModels）。 */}
-        {!pendingRestart && (
-          <section className="flex flex-col gap-2">
-            <div className="text-sm text-secondary">模型</div>
-            <div className="text-xs text-tertiary">
-              定义全局共享，模型修改对所有工作空间的同名智能体生效
+  return (
+    <AgentFormDialog
+      title={title}
+      onClose={onClose}
+      left={
+        <>
+          {/* 图标 emoji 为用户数据（iconEmoji 字段值照渲染，豁免禁 emoji 规则）；成员编辑不改图标，
+              与可改的弹窗同一 40px 方框、但不是按钮 */}
+          <div className="flex items-start gap-2">
+            <span
+              aria-hidden
+              title="图标"
+              className="inline-flex h-10 w-10 shrink-0 cursor-default items-center justify-center rounded-md border border-subtle bg-surface-2 text-[17px] leading-none text-tertiary"
+            >
+              {def.iconEmoji || <Smile size={16} strokeWidth={1.75} />}
+            </span>
+            <div className="min-w-0 flex-1">
+              <ReadOnlyField label="名称" value={def.name} testId="ro-name" />
             </div>
-            <ProviderModelPicker
-              providerId={modelProviderId}
-              modelId={modelName}
-              onProviderChange={setModelProviderId}
-              onModelChange={(id) => {
-                setModelName(id);
-                // 换模型即重置覆盖，防旧模型档位残留（含换供应商联动清空）
-                setThinkingJson(null);
-              }}
-              onModelInfo={(m) => setModelCapability(m?.reasoning ?? null)}
+          </div>
+          <ReadOnlyField label="标识符" value={def.slug} testId="ro-slug" />
+          <p className="text-xs leading-[1.6] text-tertiary">
+            模型为全局定义属性，修改对所有工作空间的同名智能体生效。
+          </p>
+          {/* 模型区（全局定义属性——写入 agent_definitions）；与能力区解耦，
+              不依赖 allocation，可在加载中即时渲染（picker 自理 listModels）。 */}
+          <ProviderModelPicker
+            providerId={modelProviderId}
+            modelId={modelName}
+            onProviderChange={setModelProviderId}
+            onModelChange={(id) => {
+              setModelName(id);
+              // 换模型即重置覆盖，防旧模型档位残留（含换供应商联动清空）
+              setThinkingJson(null);
+            }}
+            onModelInfo={(m) => setModelCapability(m?.reasoning ?? null)}
+          />
+          <ThinkingOverrideControl
+            capability={modelCapability}
+            value={thinkingJson}
+            onChange={setThinkingJson}
+          />
+          {/* 系统提示词：定义级属性，成员编辑只读、留作上下文（规格 §3.5 裁定 R6） */}
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
+            <label htmlFor={promptId} className="text-sm leading-[21px] text-secondary">
+              系统提示词
+            </label>
+            <textarea
+              id={promptId}
+              readOnly
+              value={def.systemPrompt}
+              rows={8}
+              className="min-h-[150px] flex-1 resize-y rounded-md border border-subtle bg-surface-2 px-3 py-2 text-[13px] leading-[19.5px] text-secondary"
             />
-            <ThinkingOverrideControl
-              capability={modelCapability}
-              value={thinkingJson}
-              onChange={setThinkingJson}
-            />
-          </section>
-        )}
-
-        {loading && !pendingRestart && <div className="text-sm text-tertiary">加载中…</div>}
-
-        {!loading && !pendingRestart && (
+          </div>
+        </>
+      }
+      right={
+        loading ? (
+          <div className="text-sm text-tertiary">加载中…</div>
+        ) : (
+          // 能力覆盖区（2026-11-04：插件工具并入工具 tab）；面板挂载时 value 已是终值——
+          // 目录的初始选中按挂载那一刻的勾选定格。成员编辑是相对默认的覆盖：不传 quickFill。
+          <CapabilityPanel
+            mode="override"
+            workspaceId={member.workspaceId}
+            value={value}
+            onChange={(next) => setValue(next)}
+            pluginTools={pluginToolList}
+            pluginChecked={pluginChecked}
+            onPluginToggle={handlePluginToggle}
+            markers={markers}
+          />
+        )
+      }
+      footer={
+        // 加载中不出按钮（与换壳前一致）
+        loading ? undefined : (
           <>
-            {/* 能力覆盖区（2026-11-04：插件工具并入工具 tab，不再渲染 tab 外挂区块——
-                修「切 MCP/Skill 标签插件工具仍显示」bug） */}
-            <section className="flex flex-col gap-2 border-t border-subtle pt-3">
-              <CapabilityTabs
-                mode="override"
-                workspaceId={member.workspaceId}
-                defaultValue={defaultCaps}
-                value={value}
-                onChange={(next) => setValue(next)}
-                pluginTools={pluginTools ?? []}
-                pluginChecked={pluginChecked}
-                onPluginToggle={handlePluginToggle}
-              />
-            </section>
-
-            {error && <div className="text-status-error text-sm">{error}</div>}
-            <div className="flex gap-2 justify-end">
-              <Button variant="ghost" type="button" onClick={onClose} disabled={saving}>
-                取消
-              </Button>
-              <Button type="button" onClick={() => void handleSave()} disabled={saving}>
-                {saving ? '保存中…' : '保存'}
-              </Button>
-            </div>
+            {error && <span className="mr-auto self-center text-sm text-status-error">{error}</span>}
+            <Button variant="ghost" type="button" onClick={onClose} disabled={saving}>
+              取消
+            </Button>
+            <Button type="button" onClick={() => void handleSave()} disabled={saving}>
+              {saving ? '保存中…' : '保存'}
+            </Button>
           </>
-        )}
-
-        {!loading && pendingRestart && (
-          <>
-            <div className="text-sm text-secondary">
-              已保存。该智能体正在运行，<span className="text-accent-600 dark:text-accent-300">需重启</span>才能生效。
-            </div>
-            {/* D16（验收报告）：「稍后」生效语义——模型/能力随 spawn 定型（预热池持旧配置
-                子进程），无「下次派发自动拾取」链路；人话注明生效时机 */}
-            <div className="text-xs text-tertiary">
-              选「稍后」：运行期间继续使用当前配置；新配置在该成员下次启动时生效（成员行「停止 → 启动」，或重启应用后自动启用）。
-            </div>
-            {error && <div className="text-status-error text-sm">{error}</div>}
-            <div className="flex gap-2 justify-end">
-              <Button variant="ghost" type="button" onClick={onClose} disabled={saving}>
-                稍后
-              </Button>
-              <Button type="button" onClick={() => void handleRestartNow()} disabled={saving}>
-                {saving ? '重启中…' : '立即重启'}
-              </Button>
-            </div>
-          </>
-        )}
-      </div>
-    </Dialog>
+        )
+      }
+    />
   );
 }
