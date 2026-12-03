@@ -25,9 +25,11 @@ interface Props {
   icon?: ReactNode;
   /** 标题行右侧扩展位（ml-auto——如新建任务弹窗的单/批量 seg + 关闭钮） */
   headerExtra?: ReactNode;
+  /** 追加进 body 容器的类（经 cn() 合并，冲突类以后者为准——如双栏壳改 flex-col + overflow-hidden + min-h-0） */
+  bodyClassName?: string;
 }
 
-export function Dialog({ open, onClose, title, children, footer, width = 480, ariaLabel, icon, headerExtra }: Props) {
+export function Dialog({ open, onClose, title, children, footer, width = 480, ariaLabel, icon, headerExtra, bodyClassName }: Props) {
   const dialogRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -70,7 +72,7 @@ export function Dialog({ open, onClose, title, children, footer, width = 480, ar
             <div className="ml-auto flex items-center gap-1.5">{headerExtra}</div>
           )}
         </header>
-        <div className="flex-1 overflow-auto px-5 pb-2 text-[13px] text-secondary">{children}</div>
+        <div className={cn('flex-1 overflow-auto px-5 pb-2 text-[13px] text-secondary', bodyClassName)}>{children}</div>
         {footer ? <footer className="flex justify-end gap-2 px-5 py-4">{footer}</footer> : null}
       </div>
     </>,

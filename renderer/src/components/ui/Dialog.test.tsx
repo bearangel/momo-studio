@@ -72,4 +72,14 @@ describe('Dialog', () => {
     );
     expect(document.activeElement).toBe(screen.getByTestId('inner'));
   });
+
+  it('bodyClassName：合并进 body 容器，冲突类以后者为准、其余保留', () => {
+    render(<Dialog open onClose={vi.fn()} title="T" bodyClassName="flex flex-col overflow-hidden min-h-0">x</Dialog>);
+    // children 是裸字符串：getByText('x') 命中的就是 body 容器本身，.parentElement 会爬到 role=dialog 外层容器
+    const body = screen.getByText('x');
+    expect(body.className).toContain('overflow-hidden');
+    expect(body.className).not.toContain('overflow-auto');
+    expect(body.className).toContain('min-h-0');
+    expect(body.className).toContain('px-5');
+  });
 });
