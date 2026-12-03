@@ -439,10 +439,12 @@ export function CapabilityPanel(props: CapabilityPanelProps): JSX.Element {
 
   const renderChips = (section: GroupHit): ReactNode =>
     section.rows.map((row) => (
-      // contents：包裹层不产生盒子，名牌仍是 flex 项；只借 DOM 层接说明条的 pointerenter / focus
+      // 包裹层必须是生成盒子的元素：说明条的 pointerenter / focus 挂在它上面，而 display: contents
+      // 不生成盒子、不是可靠的悬停目标。它是名牌区的 flex 项、唯一子节点是名牌，所以几何与名牌
+      // 本身完全一致（不经行盒，不会被基线对齐 / strut 撑高）
       <span
         key={row.key}
-        className="contents"
+        className="flex"
         onPointerEnter={() => setFocusedKey(row.key)}
         onFocus={() => setFocusedKey(row.key)}
       >

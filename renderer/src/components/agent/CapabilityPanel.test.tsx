@@ -644,6 +644,50 @@ describe('CapabilityPanel — 说明条', () => {
       '伴随：可派发成员（list_delegation_targets）——建任务时要能列出可指派的对象',
     );
   });
+
+  it('说明条的悬停目标是生成盒子的元素（不是 display: contents），且经真实事件路径也能切换', async () => {
+    await renderPanel({ value: caps(['write_file']) });
+    await awaitCatalog();
+    /** 内容区里每个名牌的包裹层（悬停 / 聚焦监听挂在它上面）：真实盒子、名牌区的直接子项、只包这一个名牌 */
+    const chipWrappers = (): Array<HTMLElement | null> =>
+      within(screen.getByRole('tabpanel'))
+        .getAllByRole('checkbox')
+        .filter((cb) => cb.closest('label')?.classList.contains('chip'))
+        .map((cb) => cb.closest('label')?.parentElement ?? null);
+    const expectRealWrappers = (): void => {
+      const wrappers = chipWrappers();
+      expect(wrappers.length).toBeGreaterThan(0);
+      for (const wrapper of wrappers) {
+        // display: contents 不生成盒子——悬停目标必须是个真实元素
+        expect(wrapper).not.toBeNull();
+        expect(wrapper).not.toHaveClass('contents');
+        expect(wrapper).toHaveClass('flex');
+        // 包裹层是名牌区的 flex 项，几何由唯一的名牌子节点决定
+        expect(wrapper?.parentElement).toHaveClass('flex-wrap');
+        expect(wrapper?.children).toHaveLength(1);
+      }
+      // 内容区里任何地方都不允许出现无盒子的 display: contents
+      expect(screen.getByRole('tabpanel').querySelectorAll('.contents')).toHaveLength(0);
+    };
+    expectRealWrappers();
+
+    // 真实事件路径：命中测试命中的是名牌里的文本节点，事件冒泡上去由 React 合成 enter / leave
+    const readLabel = chip('读取文件（read_file）').closest('label');
+    const writeLabel = chip('写入文件（write_file）').closest('label');
+    const readText = within(readLabel as HTMLElement).getByText('读取文件');
+    const writeText = within(writeLabel as HTMLElement).getByText('写入文件');
+    // 指针从窗口外移入：目标上的 pointerover（无 relatedTarget）
+    fireEvent.pointerOver(readText, { relatedTarget: null });
+    expect(within(strip()).getByText('读取文件')).toBeInTheDocument();
+    // 从一个名牌移到另一个：旧目标上的 pointerout（relatedTarget = 新目标）驱动切换
+    fireEvent.pointerOut(readText, { relatedTarget: writeText });
+    expect(within(strip()).getByText('写入文件')).toBeInTheDocument();
+    expect(within(strip()).queryByText('读取文件')).toBeNull();
+
+    // 搜索态的名牌是另一批包裹层，同样是有盒子的元素
+    fireEvent.change(screen.getByRole('searchbox', { name: '搜索工具' }), { target: { value: '文件' } });
+    expectRealWrappers();
+  });
 });
 
 describe('CapabilityPanel — 布局契约与说明行', () => {
