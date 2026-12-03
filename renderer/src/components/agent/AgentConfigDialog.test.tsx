@@ -153,12 +153,15 @@ async function importFreshDialog(): Promise<typeof AgentConfigDialog> {
 }
 
 describe('AgentConfigDialog — edit 模式', () => {
-  it('标题「编辑智能体定义」；名牌勾选 = def.defaultTools（bash 已选）；提交载荷含全部编辑字段', async () => {
+  it('标题「编辑智能体定义」；名牌勾选 = def.defaultTools（read_file 已选、bash 未选）；提交载荷含全部编辑字段', async () => {
     const def = buildDef({ defaultTools: [{ kind: 'builtin', ref: 'read_file' }] });
     const onClose = vi.fn();
     render(<AgentConfigDialog mode="edit" def={def} onClose={onClose} />);
 
     expect(screen.getByRole('dialog', { name: '编辑智能体定义' })).toBeInTheDocument();
+    // 图标 = 40px 方钮（规格 §3.4.1 / 裁定 R-P26）：无可见「图标」标签、可访问名仍在
+    expect(screen.getByRole('button', { name: '图标' })).toHaveClass('h-10', 'w-10', 'flex-col');
+    expect(screen.queryByText('图标')).toBeNull();
     await openGroup(/^文件 /);
     expect(chip('读取文件（read_file）')).toBeChecked();
     await openGroup(/^Shell /);

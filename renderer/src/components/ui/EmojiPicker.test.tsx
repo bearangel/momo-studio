@@ -62,6 +62,24 @@ describe('EmojiPicker - 渲染与受控', () => {
   });
 });
 
+describe('EmojiPicker - 方形变体（40px 方钮，agent 配置弹窗编辑模式）', () => {
+  it('无可见「图标」标签；40px 方钮内 emoji + 下置 chevron；可访问名仍为「图标」；点击仍展开弹层', () => {
+    const onChange = vi.fn();
+    const squareValue = '🤖';
+    render(<EmojiPicker variant="square" value={squareValue} onChange={onChange} />);
+    // 标签只作可访问名，不渲染可见文本
+    expect(screen.queryByText('图标')).toBeNull();
+    const trigger = screen.getByRole('button', { name: '图标' });
+    // 40px 方钮、纵向排列（emoji 在上、chevron 在下）
+    expect(trigger).toHaveClass('h-10', 'w-10', 'flex-col');
+    expect(trigger.textContent).toContain('🤖');
+    expect(trigger.querySelector('svg')).not.toBeNull();
+    fireEvent.click(trigger);
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    expect(document.querySelector('[aria-label="图标选择"]')).not.toBeNull();
+  });
+});
+
 describe('EmojiPicker - 展开与选择', () => {
   it('展开时默认定位到 value 所在分类（🤖 → 角色），当前值 aria-pressed 高亮', () => {
     setup('🤖');

@@ -32,8 +32,15 @@ interface Props {
   onChange: (emoji: string) => void;
   /** 表单 label（渲染在触发器上方，对齐 Input 视觉节奏；同时是触发器 aria-label） */
   label?: string;
-  /** 禁用（DefinitionEditor 只读态）：触发器不可点、不展开 */
+  /** 禁用（成员编辑 / 配置预置的只读态）：触发器不可点、不展开 */
   disabled?: boolean;
+  /**
+   * 触发器形态（agent 配置弹窗编辑模式，规格 §3.4.1 预览定值）：
+   *   - default：标签在上 + 76px 横向按钮（emoji + chevron），存量调用方零变化；
+   *   - square：40×40 方钮，emoji 在上、12px chevron 在下（列向），无可见标签——
+   *     标签仍作 aria-label（可访问名「图标」）。与名称输入同行使用。
+   */
+  variant?: 'default' | 'square';
 }
 
 /** 弹层与触发器的间距 px */
@@ -41,7 +48,7 @@ const PANEL_GAP = 6;
 /** 弹层贴视口边缘的安全距 px */
 const VIEWPORT_MARGIN = 8;
 
-export function EmojiPicker({ value, onChange, label = '图标', disabled = false }: Props) {
+export function EmojiPicker({ value, onChange, label = '图标', disabled = false, variant = 'default' }: Props) {
   const [open, setOpen] = useState(false);
   const [activeCat, setActiveCat] = useState(DEFAULT_CATEGORY.key);
   const [coords, setCoords] = useState<{ top: number; left: number } | null>(null);
@@ -130,9 +137,11 @@ export function EmojiPicker({ value, onChange, label = '图标', disabled = fals
     setOpen(true);
   };
 
+  const isSquare = variant === 'square';
+
   return (
     <div className="flex flex-col gap-1">
-      <span className="text-sm text-secondary">{label}</span>
+      {!isSquare && <span className="text-sm text-secondary">{label}</span>}
       <div ref={anchorRef} className="w-fit">
         <button
           ref={triggerRef}
@@ -142,7 +151,9 @@ export function EmojiPicker({ value, onChange, label = '图标', disabled = fals
           onClick={toggle}
           disabled={disabled}
           className={cn(
-            'inline-flex w-[76px] items-center justify-center gap-1.5 rounded-md border border-subtle bg-surface-2 px-3 py-2 text-[13px] text-primary',
+            isSquare
+              ? 'inline-flex h-10 w-10 flex-col items-center justify-center gap-0.5 rounded-md border border-subtle bg-surface-2 text-[17px] leading-none text-primary'
+              : 'inline-flex w-[76px] items-center justify-center gap-1.5 rounded-md border border-subtle bg-surface-2 px-3 py-2 text-[13px] text-primary',
             'hover:bg-surface-3',
             'disabled:cursor-not-allowed disabled:opacity-50',
             open && 'border-focus',
@@ -153,7 +164,7 @@ export function EmojiPicker({ value, onChange, label = '图标', disabled = fals
           ) : (
             <Smile size={16} strokeWidth={1.75} aria-hidden />
           )}
-          <ChevronDown size={14} strokeWidth={1.75} aria-hidden className="text-tertiary" />
+          <ChevronDown size={isSquare ? 12 : 14} strokeWidth={1.75} aria-hidden className="text-tertiary" />
         </button>
         {open
           ? createPortal(

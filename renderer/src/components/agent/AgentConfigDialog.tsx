@@ -236,7 +236,7 @@ function DefinitionConfigDialog({ mode, def, onClose }: DefinitionConfigDialogPr
         ) : (
           <>
             <div className="flex items-end gap-2">
-              <EmojiPicker label="图标" value={iconEmoji} onChange={setIconEmoji} />
+              <EmojiPicker variant="square" label="图标" value={iconEmoji} onChange={setIconEmoji} />
               <div className="min-w-0 flex-1">
                 <Input label="名称" value={name} onChange={(e) => setName(e.target.value)} placeholder="如：代码审查员" />
               </div>
