@@ -19,22 +19,23 @@
 // v2.1 P3：token 化；类型兜底 emoji → lucide（Bot/Puzzle/Package，iconEmoji 用户数据照渲染）；
 // × 关闭 / 🗑 删除 / ✓ 已安装 / ✏️ 编辑 → X / Trash2 / Check / Pencil lucide。
 //
-// v2.1 Task 15：内容区三段式（状态 / 配置预览 / 元数据，「描述」保留为导语）；
-// custom agent 新增定义预览——经 ipc.agent.list 反查 def（资源 slug = def.id，
-// 与 View 层 handleEditAgent 同口径），YAML-ish 只读渲染 systemPrompt 前 200 字。
+// v2.1 Task 15：内容区三段式（状态 / 配置预览 / 元数据，「描述」保留为导语）。
+// agent 配置界面统一（2026-12-03 Task 9）：智能体项不再渲染 YAML 预览与裸哈希，
+// 改由 AgentCapabilityCard 只列已启用的能力（模型 / 工具 / MCP / 技能 / 提示词 / 技术信息）；
+// 非 agent 分支与页脚按钮不变。
 import { Fragment, useEffect, useState } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import { Bot, Blocks, Check, Copy, ExternalLink, Package, Pencil, Power, Puzzle, RotateCw, Settings2, Trash2, Upload, X } from 'lucide-react';
-import type { BuiltinPresetPreview, ModelProvider, ResourceItem } from '../../ipc/types';
+import type { BuiltinPresetPreview, ResourceItem } from '../../ipc/types';
 import { ipc } from '../../ipc/client';
 import type { PluginDetail } from '../../ipc/types';
 import { useWorkspaceStore } from '../../stores/workspace.store';
-import { useProviderStore } from '../../stores/provider.store';
 import { useUiStore } from '../../stores/ui.store';
 import { Button } from '../ui/Button';
 import { Badge } from '../ui/Badge';
 import type { BadgeTone } from '../ui/Badge';
 import { MarkdownBody } from '../im/MarkdownBody';
+import { AgentCapabilityCard } from './AgentCapabilityCard';
 import { SourceBadge } from './SourceBadge';
 import { canPublishToHub, resolveHubOwnership, type HubSlugOwnership } from './publish-entry';
 
@@ -140,6 +141,8 @@ function PathCode({ path }: { path: string }): React.JSX.Element {
 
 export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onEnable, onConfigure, onEditMcpConfig, onEditMcpEntry, onToggleMcp, onTogglePlugin, onReloadPlugin, onForkPreset, onDisable, onPublishToHub, hubEnrolled, hubOwnership, hubSelfNodeId }: Props) {
   const setActiveView = useUiStore((s) => s.setActiveView);
+  // agent 项的能力卡统一由 AgentCapabilityCard 渲染；「配置预览」只留给非 agent 分支
+  const isAgent = item.type === 'agent';
   // M5.0 归属三态：'other' → 发布钮/引导条不渲染；'own' + custom → 「已发布」徽标
   const ownershipState = resolveHubOwnership(hubOwnership, hubSelfNodeId ?? null);
   const publishedToHub =
@@ -167,79 +170,38 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
     item.source === 'marketplace' ||
     item.source === 'smithery' ||
     item.source === 'hub';
-
-  // custom agent 定义预览（只读 YAML-ish）；非 custom agent 项恒为 null
-  const [defPreview, setDefPreview] = useState<string | null>(null);
-  useEffect(() => {
-    if (!(item.source === 'custom' && item.type === 'agent')) {
-      setDefPreview(null);
-      return;
-    }
-    let cancelled = false;
-    // custom agent 资源 slug = def.id（UUID）——与 View 层 handleEditAgent 同口径
-    ipc.agent
-      .list()
-      .then(async (defs) => {
-        if (cancelled) return;
-        const def = defs.find((d) => d.source === 'custom' && d.id === item.slug);
-        if (!def) {
-          setDefPreview(null);
-          return;
-        }
-        // D4（2026-10-23 验收）：model 行显示供应商名称而非裸 UUID——providers
-        // 未加载时拉一次；失败回落 UUID 直出（定义仍可读，不因名称解析失败空白）
-        let providers = useProviderStore.getState().providers;
-        if (providers.length === 0) {
-          try {
-            await useProviderStore.getState().loadProviders();
-            providers = useProviderStore.getState().providers;
-          } catch {
-            providers = [];
-          }
-        }
-        if (cancelled) return;
-        const providerLabel = def.modelProviderId
-          ? providers.find((p: ModelProvider) => p.id === def.modelProviderId)?.name ?? def.modelProviderId
-          : '(未配置)';
-        const promptHead = def.systemPrompt.slice(0, 200);
-        setDefPreview(
-          `# ${def.name} (${def.slug})\n` +
-            `model: ${providerLabel} / ${def.modelName}\n` +
-            `tools: ${def.defaultTools.map((t) => t.ref).join(', ') || '(空)'}\n` +
-            `mcps: ${(def.defaultMcps ?? []).map((m) => m.ref).join(', ') || '(空)'}\n` +
-            `skills: ${(def.defaultSkills ?? []).map((s) => s.ref).join(', ') || '(空)'}\n\n` +
-            `systemPrompt:\n${promptHead}${def.systemPrompt.length > 200 ? '…' : ''}`,
-        );
-      })
-      .catch(() => {
-        if (!cancelled) setDefPreview(null);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [item]);
+  // builtin / marketplace / hub（smithery）：README Markdown 渲染（组③ B7：复用会话区
+  // MarkdownBody，禁裸 # 直出）。非 agent 项留在「配置预览」段内；agent 项没有该段标题，
+  // 单独成段显示（内置 / 市场 / hub 智能体带 catalog 元数据）。
+  const readmeBlock =
+    hasMarketplaceMeta && item.marketplace !== undefined ? (
+      <>
+        <div className="text-xs text-tertiary mb-1">README</div>
+        <div className="max-h-60 overflow-y-auto text-secondary text-[13px]">
+          <MarkdownBody>{item.marketplace.readme}</MarkdownBody>
+        </div>
+      </>
+    ) : null;
 
   // builtin agent 能力预览（2026-10-08 预设可见化）：恒 YAML 最新版（previewBuiltinPreset
-  // 直读内置目录，不受已启用 DB 行版本影响）；失败红字不阻塞面板其余部分。
+  // 直读内置目录，不受已启用 DB 行版本影响）。页脚「复制为自定义」用它预填创建向导；
+  // 详情卡的预览由 AgentCapabilityCard 自行获取（两处独立，失败互不拖累）。
   const isBuiltinAgent = item.type === 'agent' && item.source === 'builtin';
   const [presetPreview, setPresetPreview] = useState<BuiltinPresetPreview | null>(null);
-  const [presetPreviewError, setPresetPreviewError] = useState<string | null>(null);
   useEffect(() => {
     if (!isBuiltinAgent) {
       setPresetPreview(null);
-      setPresetPreviewError(null);
       return;
     }
     let cancelled = false;
     setPresetPreview(null);
-    setPresetPreviewError(null);
     ipc.resource
       .previewBuiltinPreset(item.slug)
       .then((preview) => {
         if (!cancelled) setPresetPreview(preview);
       })
-      .catch((err: unknown) => {
-        if (!cancelled) setPresetPreviewError(err instanceof Error ? err.message : String(err));
+      .catch(() => {
+        if (!cancelled) setPresetPreview(null);
       });
     return () => {
       cancelled = true;
@@ -303,7 +265,11 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
           </div>
         </section>
 
-        {/* ── 配置预览 ── */}
+        {/* ── 智能体能力卡（只列已启用；custom / builtin / 已装市场项） ── */}
+        {isAgent && <AgentCapabilityCard item={item} />}
+
+        {/* ── 配置预览（仅非 agent 项；agent 的能力预览改由 AgentCapabilityCard 承担） ── */}
+        {!isAgent && (
         <section>
           <div className="text-xs text-tertiary mb-1">配置预览</div>
           <div className="flex flex-col gap-3">
@@ -404,53 +370,13 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
               </>
             )}
 
-            {/* custom Agent：定义预览（YAML-ish 只读，反查 def 结果） */}
-            {defPreview && (
-              <pre className="text-xs text-secondary font-mono whitespace-pre-wrap">{defPreview}</pre>
-            )}
-
-            {/* builtin Agent：能力清单（YAML 最新版；2026-10-08 预设可见化） */}
-            {isBuiltinAgent && (
-              <div>
-                <div className="text-xs text-tertiary mb-1">能力清单（YAML 最新版）</div>
-                {presetPreviewError !== null ? (
-                  <div className="text-xs text-status-error">
-                    能力预览加载失败：{presetPreviewError}
-                  </div>
-                ) : presetPreview !== null ? (
-                  <pre className="text-xs text-secondary font-mono whitespace-pre-wrap">
-                    {`tools: ${presetPreview.tools.join(', ') || '(空)'}\n` +
-                      `mcps: ${presetPreview.mcps.join(', ') || '(空)'}\n` +
-                      `skills: ${presetPreview.skills.join(', ') || '(空)'}\n\n` +
-                      `systemPrompt:\n${presetPreview.systemPrompt.slice(0, 200)}${
-                        presetPreview.systemPrompt.length > 200 ? '…' : ''
-                      }`}
-                  </pre>
-                ) : (
-                  <div className="text-xs text-tertiary">能力预览加载中…</div>
-                )}
-              </div>
-            )}
-
-            {/* custom Agent：systemPromptHash */}
-            {item.source === 'custom' && item.type === 'agent' && item.custom?.agentSystemPromptHash && (
-              <div>
-                <div className="text-xs text-tertiary mb-1">System Prompt Hash</div>
-                <code className="text-xs text-secondary break-all">{item.custom.agentSystemPromptHash}</code>
-              </div>
-            )}
-
-            {/* builtin / marketplace / hub（smithery）：README Markdown 渲染（组③ B7：复用会话区 MarkdownBody，禁裸 # 直出） */}
-            {hasMarketplaceMeta && item.marketplace && (
-              <div>
-                <div className="text-xs text-tertiary mb-1">README</div>
-                <div className="max-h-60 overflow-y-auto text-secondary text-[13px]">
-                  <MarkdownBody>{item.marketplace.readme}</MarkdownBody>
-                </div>
-              </div>
-            )}
+            {/* builtin / marketplace / hub（smithery）：README Markdown 渲染 */}
+            {readmeBlock && <div>{readmeBlock}</div>}
           </div>
         </section>
+        )}
+
+        {isAgent && readmeBlock && <section>{readmeBlock}</section>}
 
         {/* ── 元数据（D2：无任何行时整节隐藏——dev 源插件无 installedAt 不留空悬标题） ── */}
         {((hasMarketplaceMeta && item.marketplace) || item.custom?.installedAt) && (

@@ -1,0 +1,363 @@
+// renderer/src/components/resource-library/AgentCapabilityCard.test.tsx
+//
+// 详情卡行为（agent 配置界面统一计划 Task 9，规格 §3.6 / rev2 §8）：
+//   - 只列已启用：工具按目录分组（组头 n/m）、插件工具归「插件 · {pluginName}」、
+//     目录外引用归末尾「未识别」；未启用的工具不出现；
+//   - 模型卡：供应商名（D4，providers 为空时拉一次、失败回退 providerId）+ 思维模式；
+//     预置未启用（无定义行）→ 虚线「未配置」/「启用时选择模型」；
+//   - MCP / 技能：名字取 resource.list 的 name，查不到回退 slug，为空显示「无」；
+//   - 系统提示词两行截断 +「展开」/「收起」；技术信息默认折叠；
+//   - 加载中 / 失败文案；非智能体或非 builtin 查不到定义 → 不渲染。
+//
+// Mock 策略（同 CapabilityPanel.test.tsx）：vi.mock('../../ipc/client') 在 IPC 边界打桩；
+// useToolCatalog 是模块级缓存，beforeEach resetModules + 动态 import 取 fresh 模块。
+import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import type {
+  AgentDefinition,
+  ModelProvider,
+  PluginToolInfo,
+  ResourceFilter,
+  ResourceItem,
+  ToolCatalogEntry,
+} from '../../ipc/types';
+
+const {
+  mockAgentList,
+  mockPreviewBuiltinPreset,
+  mockResourceList,
+  mockGetCatalog,
+  mockListAssembledTools,
+  mockProviderList,
+} = vi.hoisted(() => ({
+  mockAgentList: vi.fn(),
+  mockPreviewBuiltinPreset: vi.fn(),
+  mockResourceList: vi.fn(),
+  mockGetCatalog: vi.fn(),
+  mockListAssembledTools: vi.fn(),
+  mockProviderList: vi.fn(),
+}));
+
+vi.mock('../../ipc/client', () => ({
+  ipc: {
+    agent: { list: mockAgentList },
+    resource: { previewBuiltinPreset: mockPreviewBuiltinPreset, list: mockResourceList },
+    tools: { getCatalog: mockGetCatalog },
+    plugin: { listAssembledTools: mockListAssembledTools },
+    provider: { list: mockProviderList },
+  },
+}));
+
+const CATALOG: ToolCatalogEntry[] = [
+  { name: 'read_file', displayName: '读取文件', description: '读文件', category: '文件', categoryEmoji: '📁', defaultOn: true },
+  { name: 'write_file', displayName: '写入文件', description: '写文件', category: '文件', categoryEmoji: '📁', defaultOn: true },
+  { name: 'grep', displayName: '内容搜索', description: '搜索', category: '搜索', categoryEmoji: '🔍', defaultOn: true },
+];
+
+function provider(overrides: Partial<ModelProvider> = {}): ModelProvider {
+  return {
+    id: 'prov-1', name: '智谱 GLM', baseUrl: 'https://example.com', defaultModel: null,
+    isDefault: false, createdAt: '', platform: 'openai', presetKey: null, maxConcurrency: null,
+    ...overrides,
+  };
+}
+
+function definition(overrides: Partial<AgentDefinition> = {}): AgentDefinition {
+  return {
+    id: 'def-1', name: '审查员', slug: 'def-1', version: '1.0.0', runtime: 'local',
+    systemPrompt: '你是资深代码审查员。', defaultTools: [{ kind: 'builtin', ref: 'read_file' }],
+    source: 'custom', description: '', iconEmoji: '🤖', workspaceId: null,
+    modelProviderId: 'prov-1', modelName: 'glm-5.3',
+    ...overrides,
+  };
+}
+
+function customItem(overrides: Partial<ResourceItem> = {}): ResourceItem {
+  return {
+    id: 'custom-agent-def-1', type: 'agent', source: 'custom', slug: 'def-1', name: '审查员',
+    description: '', installed: true, installable: false, removable: true,
+    custom: { installedAt: '2026-08-12T03:00:00.000Z', agentSystemPromptHash: 'sha256:abcdef' },
+    ...overrides,
+  };
+}
+
+function builtinItem(overrides: Partial<ResourceItem> = {}): ResourceItem {
+  return {
+    id: 'builtin-agent-general', type: 'agent', source: 'builtin', slug: 'general', name: '通用助手',
+    description: '', installed: true, installable: false, removable: false,
+    ...overrides,
+  };
+}
+
+function resource(type: 'mcp' | 'skill', slug: string, name: string): ResourceItem {
+  return {
+    id: `custom-${type}-${slug}`, type, source: 'custom', slug, name, description: '',
+    installed: true, installable: false, removable: true,
+  };
+}
+
+const BUILTIN_PREVIEW = {
+  slug: 'general', name: '通用助手', iconEmoji: '🐾', description: '',
+  systemPrompt: '你是 Momo Studio 的通用助手。', tools: ['read_file'], mcps: [], skills: ['docx'],
+};
+
+beforeEach(() => {
+  // 清模块注册表：useToolCatalog 的模块级缓存按用例重置（同 CapabilityPanel.test.tsx）
+  vi.resetModules();
+  mockAgentList.mockReset().mockResolvedValue([]);
+  mockPreviewBuiltinPreset.mockReset().mockResolvedValue(BUILTIN_PREVIEW);
+  mockResourceList.mockReset().mockResolvedValue([]);
+  mockGetCatalog.mockReset().mockResolvedValue(CATALOG);
+  mockListAssembledTools.mockReset().mockResolvedValue([]);
+  mockProviderList.mockReset().mockResolvedValue([]);
+});
+
+/** fresh module 渲染（绕过 useToolCatalog 模块级缓存） */
+async function renderCard(item: ResourceItem): Promise<{ unmount: () => void }> {
+  const { AgentCapabilityCard } = await import('./AgentCapabilityCard');
+  const view = render(<AgentCapabilityCard item={item} />);
+  return { unmount: view.unmount };
+}
+
+describe('AgentCapabilityCard - custom', () => {
+  it('工具按目录分组、只列已启用，组头 n/m；模型卡显示供应商名，不出现裸 UUID（D4）', async () => {
+    mockAgentList.mockResolvedValue([
+      definition({
+        defaultTools: [
+          { kind: 'builtin', ref: 'read_file' },
+          { kind: 'builtin', ref: 'grep' },
+        ],
+      }),
+    ]);
+    mockProviderList.mockResolvedValue([provider()]);
+
+    await renderCard(customItem());
+
+    expect(await screen.findByText('智谱 GLM')).toBeInTheDocument();
+    expect(screen.getByText('glm-5.3')).toBeInTheDocument();
+    expect(screen.queryByText(/prov-1/)).toBeNull();
+
+    // 工具总量 = 目录全集 3；已启用 2
+    expect(screen.getByTestId('cap-tool-count')).toHaveTextContent('2 / 3');
+    const fileGroup = screen.getByTestId('cap-tool-group-文件');
+    expect(within(fileGroup).getByText('1/2')).toBeInTheDocument();
+    expect(within(fileGroup).getByText('读取文件')).toBeInTheDocument();
+    // 未启用的 write_file 不出现
+    expect(within(fileGroup).queryByText('写入文件')).toBeNull();
+    const searchGroup = screen.getByTestId('cap-tool-group-搜索');
+    expect(within(searchGroup).getByText('1/1')).toBeInTheDocument();
+    expect(within(searchGroup).getByText('内容搜索')).toBeInTheDocument();
+  });
+
+  it('providers 拉取失败 → 模型行回退显示 providerId（不空白）', async () => {
+    mockAgentList.mockResolvedValue([
+      definition({ modelProviderId: 'prov-uuid-2', modelName: 'glm-4.7' }),
+    ]);
+    mockProviderList.mockRejectedValue(new Error('IPC 不可用'));
+
+    await renderCard(customItem());
+
+    expect(await screen.findByText('prov-uuid-2')).toBeInTheDocument();
+    expect(screen.getByText('glm-4.7')).toBeInTheDocument();
+  });
+
+  it('plugin: 引用归入「插件 · {pluginName}」组；不在目录的名字归入末尾「未识别」组（显示原名）', async () => {
+    mockAgentList.mockResolvedValue([
+      definition({
+        defaultTools: [
+          { kind: 'builtin', ref: 'read_file' },
+          { kind: 'builtin', ref: 'plugin:kit/gen' },
+          { kind: 'builtin', ref: 'legacy_lint' },
+        ],
+      }),
+    ]);
+    const pluginTools: PluginToolInfo[] = [
+      {
+        pluginId: 'kit', pluginName: 'frontend-kit', toolName: '生成组件',
+        fullName: 'plugin:kit/gen', description: '生成前端组件',
+      },
+    ];
+    mockListAssembledTools.mockResolvedValue(pluginTools);
+    const { useWorkspaceStore } = await import('../../stores/workspace.store');
+    useWorkspaceStore.setState({ activeWorkspaceId: 'ws-1' });
+
+    await renderCard(customItem());
+
+    expect(await screen.findByText('生成组件')).toBeInTheDocument();
+    const pluginGroup = screen.getByTestId('cap-tool-group-插件 · frontend-kit');
+    expect(within(pluginGroup).getByText('1/1')).toBeInTheDocument();
+
+    const unknownGroup = screen.getByTestId('cap-tool-group-未识别');
+    expect(within(unknownGroup).getByText('legacy_lint')).toBeInTheDocument();
+    expect(within(unknownGroup).getByText('1/1')).toBeInTheDocument();
+
+    // 总量 = 目录 3 + 插件 1 + 未识别 1；已启用 3
+    expect(screen.getByTestId('cap-tool-count')).toHaveTextContent('3 / 5');
+    // 未识别组排在末尾
+    const allGroups = screen.getAllByTestId(/^cap-tool-group-/);
+    expect(allGroups[allGroups.length - 1]).toBe(unknownGroup);
+  });
+
+  it('MCP / 技能显示名取 resource.list 的 name；查不到回退 slug；为空显示「无」', async () => {
+    mockAgentList.mockResolvedValue([
+      definition({
+        defaultMcps: [
+          { kind: 'mcp', ref: 'github' },
+          { kind: 'mcp', ref: 'notion' },
+        ],
+        defaultSkills: [{ kind: 'skill', ref: 'docx' }],
+      }),
+    ]);
+    mockResourceList.mockImplementation(async (filter?: ResourceFilter): Promise<ResourceItem[]> => {
+      if (filter?.type === 'mcp') return [resource('mcp', 'github', 'GitHub')];
+      if (filter?.type === 'skill') return [resource('skill', 'docx', 'Word 文档')];
+      return [];
+    });
+
+    const { unmount } = await renderCard(customItem());
+
+    expect(await screen.findByText('GitHub')).toBeInTheDocument();
+    // 列表里没有 notion → 回退 slug
+    expect(screen.getByText('notion')).toBeInTheDocument();
+    expect(screen.getByText('Word 文档')).toBeInTheDocument();
+    // 计数 = 已启用 / 可用（列表 ∪ 已启用）
+    expect(screen.getByTestId('cap-mcp-count')).toHaveTextContent('2 / 2');
+    expect(screen.getByTestId('cap-skill-count')).toHaveTextContent('1 / 1');
+    unmount();
+
+    mockAgentList.mockResolvedValue([
+      definition({ id: 'def-2', slug: 'def-2', defaultMcps: [], defaultSkills: [] }),
+    ]);
+    await renderCard(customItem({ id: 'custom-agent-def-2', slug: 'def-2' }));
+    expect(await screen.findByText('MCP')).toBeInTheDocument();
+    // MCP 与技能都为空 → 两个「无」
+    expect(screen.getAllByText('无')).toHaveLength(2);
+  });
+
+  it('提示词默认两行截断，点「展开」显示全文，再点收起', async () => {
+    mockAgentList.mockResolvedValue([
+      definition({ systemPrompt: '第一段：审查正确性。\n第二段：审查安全性。\n第三段：审查性能与可读性。' }),
+    ]);
+
+    await renderCard(customItem());
+
+    const prompt = await screen.findByTestId('cap-system-prompt');
+    expect(prompt).toHaveClass('line-clamp-2');
+    expect(prompt).toHaveTextContent('第三段：审查性能与可读性。');
+
+    fireEvent.click(screen.getByRole('button', { name: '展开' }));
+    expect(prompt).not.toHaveClass('line-clamp-2');
+    expect(screen.getByRole('button', { name: '收起' })).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '收起' }));
+    expect(prompt).toHaveClass('line-clamp-2');
+    expect(screen.getByRole('button', { name: '展开' })).toBeInTheDocument();
+  });
+
+  it('技术信息默认折叠；展开后显示标识符 / 提示词哈希 / 版本 / 上传时间', async () => {
+    mockAgentList.mockResolvedValue([definition({ version: '1.2.0' })]);
+
+    await renderCard(customItem());
+
+    expect(await screen.findByTestId('agent-capability-card')).toBeInTheDocument();
+    expect(screen.queryByText('标识符')).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: /技术信息/ }));
+    expect(screen.getByText('标识符')).toBeInTheDocument();
+    expect(screen.getByText('def-1')).toBeInTheDocument();
+    expect(screen.getByText('提示词哈希')).toBeInTheDocument();
+    expect(screen.getByText('sha256:abcdef')).toBeInTheDocument();
+    expect(screen.getByText('版本')).toBeInTheDocument();
+    expect(screen.getByText('1.2.0')).toBeInTheDocument();
+    expect(screen.getByText('上传时间')).toBeInTheDocument();
+    expect(
+      screen.getByText(new Date('2026-08-12T03:00:00.000Z').toLocaleString('zh-CN')),
+    ).toBeInTheDocument();
+  });
+});
+
+describe('AgentCapabilityCard - builtin', () => {
+  it('未启用：数据来自 previewBuiltinPreset；模型卡「未配置」+「启用时选择模型」', async () => {
+    await renderCard(builtinItem());
+
+    expect(await screen.findByText('未配置')).toBeInTheDocument();
+    expect(screen.getByText('启用时选择模型')).toBeInTheDocument();
+    // 工具 / 技能来自 preview
+    expect(screen.getByText('读取文件')).toBeInTheDocument();
+    expect(screen.getByText('docx')).toBeInTheDocument();
+    // MCP 为空 → 「无」
+    expect(screen.getAllByText('无')).toHaveLength(1);
+  });
+
+  it('已启用：模型卡 = 定义行 provider/model', async () => {
+    mockAgentList.mockResolvedValue([
+      definition({
+        id: 'builtin-general', slug: 'general', source: 'builtin',
+        modelProviderId: 'prov-1', modelName: 'glm-4.6',
+      }),
+    ]);
+    mockProviderList.mockResolvedValue([provider()]);
+
+    await renderCard(builtinItem());
+
+    expect(await screen.findByText('智谱 GLM')).toBeInTheDocument();
+    expect(screen.getByText('glm-4.6')).toBeInTheDocument();
+    expect(screen.queryByText('未配置')).toBeNull();
+  });
+});
+
+describe('AgentCapabilityCard - 兜底与状态', () => {
+  it('marketplace 已装：命中定义 → 出卡；未命中 → 渲染为空', async () => {
+    const item = builtinItem({
+      id: 'marketplace-agent-market', source: 'marketplace', slug: 'market', name: '市场智能体',
+      installed: true, removable: false,
+    });
+
+    mockAgentList.mockResolvedValue([
+      definition({ id: 'market-def', slug: 'market', source: 'marketplace' }),
+    ]);
+    const { unmount } = await renderCard(item);
+    expect(await screen.findByTestId('agent-capability-card')).toBeInTheDocument();
+    unmount();
+
+    mockAgentList.mockResolvedValue([]);
+    await renderCard(item);
+    await waitFor(() => expect(screen.queryByTestId('agent-capability-card')).toBeNull());
+  });
+
+  it('非智能体条目 → 不渲染', async () => {
+    const { unmount } = await renderCard(
+      builtinItem({ type: 'mcp', source: 'custom', slug: 'x', name: 'X' }),
+    );
+    expect(screen.queryByTestId('agent-capability-card')).toBeNull();
+    unmount();
+  });
+
+  it('加载中「能力信息加载中…」；任一数据源失败 →「能力信息加载失败：${message}」且不崩', async () => {
+    mockAgentList.mockReturnValue(new Promise(() => {}));
+    const { unmount } = await renderCard(customItem());
+    expect(screen.getByText('能力信息加载中…')).toBeInTheDocument();
+    unmount();
+
+    // 定义查询失败：整卡降级为错误文案
+    vi.resetModules();
+    mockAgentList.mockReset().mockRejectedValue(new Error('boom'));
+    mockGetCatalog.mockReset().mockResolvedValue(CATALOG);
+    mockResourceList.mockReset().mockResolvedValue([]);
+    mockProviderList.mockReset().mockResolvedValue([]);
+    mockListAssembledTools.mockReset().mockResolvedValue([]);
+    await renderCard(customItem());
+    expect(await screen.findByText('能力信息加载失败：boom')).toBeInTheDocument();
+
+    // 预置预览失败同样降级（builtin 走另一条数据源）
+    vi.resetModules();
+    mockAgentList.mockReset().mockResolvedValue([]);
+    mockPreviewBuiltinPreset.mockReset().mockRejectedValue(new Error('preview 挂了'));
+    mockGetCatalog.mockReset().mockResolvedValue(CATALOG);
+    mockResourceList.mockReset().mockResolvedValue([]);
+    mockProviderList.mockReset().mockResolvedValue([]);
+    mockListAssembledTools.mockReset().mockResolvedValue([]);
+    await renderCard(builtinItem());
+    expect(await screen.findByText('能力信息加载失败：preview 挂了')).toBeInTheDocument();
+  });
+});

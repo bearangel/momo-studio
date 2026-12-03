@@ -11,10 +11,11 @@
 // 真实 jsdom window 上装 window.api 属性——ipc.client 是真实 Proxy，组件经
 // ipc.agent.list 反查 custom agent def 走真通道（momo-test-rules：mock 收窄到 IPC 边界）。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, within } from '@testing-library/react';
 import { ResourceDetail } from './ResourceDetail';
 import type { AgentDefinition, ResourceItem } from '../../ipc/types';
 import { useUiStore } from '../../stores/ui.store';
+import { useProviderStore } from '../../stores/provider.store';
 
 /** 测试用基线 item，默认为 builtin agent */
 const baseItem = (overrides: Partial<ResourceItem> = {}): ResourceItem => ({
@@ -34,6 +35,10 @@ const baseItem = (overrides: Partial<ResourceItem> = {}): ResourceItem => ({
 const agentListMock = vi.fn();
 // 2026-10-08 能力预览：默认给最小可用形状（builtin agent 面板挂载即拉，老用例无感）
 const previewBuiltinPresetMock = vi.fn();
+// Task 9 能力卡的数据源：工具目录 / MCP·技能资源列表 / 插件工具
+const getCatalogMock = vi.fn();
+const resourceListMock = vi.fn();
+const listAssembledToolsMock = vi.fn();
 
 const pluginGetDetailMock = vi.fn();
 
@@ -45,9 +50,14 @@ const mockApi = {
   },
   resource: {
     previewBuiltinPreset: previewBuiltinPresetMock,
+    list: resourceListMock,
+  },
+  tools: {
+    getCatalog: getCatalogMock,
   },
   plugin: {
     getDetail: pluginGetDetailMock,
+    listAssembledTools: listAssembledToolsMock,
   },
   provider: {
     list: providerListMock,
@@ -63,7 +73,12 @@ beforeEach(() => {
     slug: 'pm', name: '项目经理', iconEmoji: '👔', description: '',
     systemPrompt: '协调', tools: ['read_file'], mcps: [], skills: [],
   });
+  getCatalogMock.mockReset().mockResolvedValue([]);
+  resourceListMock.mockReset().mockResolvedValue([]);
+  listAssembledToolsMock.mockReset().mockResolvedValue([]);
   providerListMock.mockReset().mockResolvedValue([]);
+  // 供应商全局状态跨用例复位：D4 错误路径要真的走「拉取失败 → 回退 UUID」
+  useProviderStore.setState({ providers: [] });
   (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
 });
 
@@ -192,11 +207,17 @@ describe('ResourceDetail - 按 source 分支显示', () => {
     expect(screen.getByText(/1\.0\.0/)).toBeInTheDocument();
   });
 
-  it('custom Agent: 显示 system prompt hash + 安装时间', () => {
+  it('custom Agent: 能力卡在场，技术信息展开后显示 system prompt hash 与上传时间', async () => {
+    agentListMock.mockResolvedValue([{
+      id: 'researcher', name: 'Researcher', slug: 'researcher', version: '1.0.0', runtime: 'local',
+      systemPrompt: '你是研究员', defaultTools: [], source: 'custom', description: '',
+      iconEmoji: '🤖', workspaceId: null, modelProviderId: 'prov-r', modelName: 'glm-4.6',
+    } as AgentDefinition]);
     const item = baseItem({
       id: 'custom-agent-researcher',
       source: 'custom',
       type: 'agent',
+      slug: 'researcher',
       name: 'Researcher',
       description: '自定义 agent',
       installed: true,
@@ -208,7 +229,15 @@ describe('ResourceDetail - 按 source 分支显示', () => {
       },
     });
     render(<ResourceDetail item={item} onClose={() => {}} />);
-    expect(screen.getByText('sha256:abcdef1234567890')).toBeInTheDocument();
+    const card = await screen.findByTestId('agent-capability-card');
+    // 技术信息默认折叠；展开后才看得到提示词哈希与上传时间
+    expect(screen.queryByText('sha256:abcdef1234567890')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: /技术信息/ }));
+    expect(within(card).getByText('sha256:abcdef1234567890')).toBeInTheDocument();
+    expect(within(card).getByText('上传时间')).toBeInTheDocument();
+    expect(
+      within(card).getByText(new Date('2026-08-12T03:00:00.000Z').toLocaleString('zh-CN')),
+    ).toBeInTheDocument();
   });
 
   // P2 终审 Important-1 回归锁（spec §4.4）：hub 源须复用 marketplace 元数据段
@@ -345,7 +374,7 @@ describe('ResourceDetail — 详情面板验收缺陷回归锁（2026-10-23 D2/D
     expect(code.className).not.toContain('break-all');
   });
 
-  it('D4: 定义预览 model 行显示供应商名称，不出现裸 UUID', async () => {
+  it('D4: 能力卡模型行显示供应商名称，不出现裸 UUID', async () => {
     providerListMock.mockResolvedValue([{
       id: 'prov-uuid-1', name: '智谱 GLM', baseUrl: 'https://a', defaultModel: null,
       isDefault: false, createdAt: '', platform: 'openai' as const, presetKey: null, maxConcurrency: null,
@@ -362,7 +391,8 @@ describe('ResourceDetail — 详情面板验收缺陷回归锁（2026-10-23 D2/D
       custom: { installedAt: '2026-08-12T03:00:00.000Z', agentSystemPromptHash: 'h' },
     });
     render(<ResourceDetail item={item} onClose={vi.fn()} />);
-    expect(await screen.findByText(/model: 智谱 GLM \/ glm-5\.3/)).toBeInTheDocument();
+    expect(await screen.findByText('智谱 GLM')).toBeInTheDocument();
+    expect(screen.getByText('glm-5.3')).toBeInTheDocument();
     expect(screen.queryByText(/prov-uuid-1/)).not.toBeInTheDocument();
   });
 
@@ -379,7 +409,8 @@ describe('ResourceDetail — 详情面板验收缺陷回归锁（2026-10-23 D2/D
       custom: { installedAt: '2026-08-12T03:00:00.000Z', agentSystemPromptHash: 'h' },
     });
     render(<ResourceDetail item={item} onClose={vi.fn()} />);
-    expect(await screen.findByText(/model: prov-uuid-2 \/ glm-4\.7/)).toBeInTheDocument();
+    expect(await screen.findByText('prov-uuid-2')).toBeInTheDocument();
+    expect(screen.getByText('glm-4.7')).toBeInTheDocument();
   });
 
   it('D5: mcp 停用态徽标「已停用」（不再「已禁用」）+ 启停按钮文案「停用」', () => {
