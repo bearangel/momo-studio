@@ -54,4 +54,20 @@ describe('Segmented', () => {
     expect(screen.getByRole('radio', { name: '浅色' }).tabIndex).toBe(-1);
     expect(screen.getByRole('radio', { name: '跟随系统' }).tabIndex).toBe(-1);
   });
+
+  it('label 为 ReactNode 时照常渲染且可访问名拼合文本', () => {
+    render(
+      <Segmented
+        options={[{ value: 'tools', label: <span>工具<b>23</b></span> }]}
+        value="tools"
+        onChange={() => {}}
+        aria-label="能力类型"
+      />,
+    );
+    // 可访问名 = 各文本子节点拼合（「工具」+「23」）。只锁「拼合」不锁空白：jsdom 没有布局，
+    // dom-accessibility-api 给 computed display 不是 inline 的元素子节点两侧补空格（jsdom 里
+    // 恒为空串，所以恒补）；真实浏览器 <b> 是 inline、不补——写死 '工具23' 或 '工具 23' 都只在一边成立
+    expect(screen.getByRole('radio', { name: /^工具\s*23$/ })).toBeInTheDocument();
+    expect(screen.getByText('23')).toBeInTheDocument();
+  });
 });

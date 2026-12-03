@@ -2,7 +2,7 @@
 //
 // 双栏表单壳行为（840px 统一 agent 配置弹窗计划 Task 1）：
 //   - 渲染 Dialog（role=dialog，可访问名 = title），left / right / footer 各归其容器
-//   - 两栏容器类名契约（滚动防线）：min-h-0 + overflow-y-auto 防短窗下右栏被裁剪
+//   - 两栏容器类名契约（滚动防线）：壳只保证行高可收缩，右栏滚动区由面板内容自带
 //   - Esc 关闭透传 Dialog
 import { describe, expect, it, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';

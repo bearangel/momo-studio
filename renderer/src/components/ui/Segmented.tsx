@@ -1,12 +1,13 @@
 // renderer/src/components/ui/Segmented.tsx
 // 分段单选控件（v2.1 设计系统原子件）：主题切换器等三态/二态选择。
 // v2.1 P1：补 WAI-ARIA radiogroup 键盘语义——方向键漫游 + roving tabindex。
-import { useRef } from 'react';
+// v2.1 agent 配置统一：label 放宽为 ReactNode——页签可以带计数（「工具 23」），可访问名由各文本子节点拼合。
+import { useRef, type ReactNode } from 'react';
 import { cn } from '../../lib/cn';
 
 export interface SegmentedOption<T extends string> {
   value: T;
-  label: string;
+  label: ReactNode;
 }
 
 interface Props<T extends string> {

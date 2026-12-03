@@ -5,7 +5,7 @@
 //
 // 布局契约（滚动防线）：Dialog body 经 bodyClassName 改为 flex-col +
 // overflow-hidden + min-h-0；两栏容器 min-h-0，左栏 overflow-y-auto，
-// 右栏 min-h-0——短窗下右栏可滚动而非被裁剪。
+// 右栏 min-h-0——壳只保证行高可收缩，右栏滚动区由面板内容自带。
 import type { ReactNode } from 'react';
 import { Dialog } from '../ui/Dialog';
 
