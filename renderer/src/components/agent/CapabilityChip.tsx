@@ -4,6 +4,7 @@
 // 原生 checkbox 只做视觉隐藏（opacity-0 + 1px），留在无障碍树里——
 // getByRole('checkbox', { name }) / fireEvent.click / Tab + Space 照常可用，
 // 既有按名字取 checkbox 的测试只换布局查询、不换语义。
+// 键盘焦点环画在整块名牌上（has-[:focus-visible]），规格同全局 :focus-visible。
 //
 // 两个正交维度（裁定 R-P1）：
 //   - 只读（不传 onChange）只管外观：无勾选框、边框透明、bg-surface-2、text-primary；
@@ -45,6 +46,15 @@ const MARKER_NOTE: Record<NonNullable<CapabilityChipProps['marker']>, string> = 
   removed: '默认启用，已在此移除',
 };
 
+/**
+ * 键盘焦点环（裁定 R-P9）：与 globals.css 的全局 :focus-visible 同一规格——
+ * 2px 实线 focus 色、外偏 2px。原生 checkbox 是 opacity-0，它自己那份全局焦点环看不见，
+ * 所以焦点落在它里面时（has-[:focus-visible]）把环画在整块名牌上；鼠标点击不触发 focus-visible，
+ * 与全局策略一致。Tailwind 3.4 的 outline 只给 outline-style，2px 宽度必须另给 outline-2。
+ */
+const FOCUS_RING_CLASSES =
+  'has-[:focus-visible]:outline has-[:focus-visible]:outline-2 has-[:focus-visible]:outline-focus has-[:focus-visible]:outline-offset-2';
+
 export function CapabilityChip({
   label,
   inputLabel,
@@ -67,6 +77,7 @@ export function CapabilityChip({
         // leading-none 必须排在尺寸类之后：twMerge 把「字号类」视作覆盖此前的行高类，
         // 写在前面会被静默丢弃
         'chip relative inline-flex items-center gap-1 rounded whitespace-nowrap',
+        FOCUS_RING_CLASSES,
         SIZE_CLASSES[size],
         'leading-none',
         editable

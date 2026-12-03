@@ -25,6 +25,11 @@ function partOf(chip: HTMLElement, selector: string): HTMLElement {
   return el;
 }
 
+/** 子串出现次数（「恰好一次」类断言用）。 */
+function occurrences(text: string, part: string): number {
+  return text.split(part).length - 1;
+}
+
 describe('CapabilityChip', () => {
   it('渲染中文名 + 原生 checkbox（可访问名 = inputLabel，checked 反映状态）', () => {
     const { rerender } = render(
@@ -88,6 +93,25 @@ describe('CapabilityChip', () => {
     cb.click();
     expect(onChange).toHaveBeenCalledOnce();
     expect(onChange).toHaveBeenCalledWith(true);
+  });
+
+  it('键盘焦点环（R-P9；jsdom 算不了 :focus-visible，这里只锁类名）：名牌带 has-[:focus-visible] 描边环，原生 checkbox 的 class 不变', () => {
+    render(
+      <CapabilityChip label="读取文件" inputLabel="读取文件（read_file）" checked onChange={noop} />,
+    );
+    // 焦点环画在整块名牌上，与 globals.css 的全局 :focus-visible 同一规格：
+    // 2px 实线 focus 色、外偏 2px。原生 checkbox 是 opacity-0，它自己那份全局焦点环看不见。
+    // 按 token 精确匹配——toContain('…:outline') 会被 '…:outline-2' 的子串蒙混过去
+    expect(chipOf('读取文件')).toHaveClass(
+      'has-[:focus-visible]:outline',
+      'has-[:focus-visible]:outline-2',
+      'has-[:focus-visible]:outline-focus',
+      'has-[:focus-visible]:outline-offset-2',
+    );
+    // 视觉隐藏方式不动：checkbox 仍留在无障碍树
+    expect(screen.getByRole('checkbox', { name: '读取文件（read_file）' }).className).toBe(
+      'pointer-events-none absolute h-px w-px opacity-0',
+    );
   });
 
   it('不传 onChange = 只读：无 checkbox 角色，文本在场，带 chip-ro 类', () => {
@@ -231,6 +255,27 @@ describe('CapabilityChip', () => {
     expect(chipOf('在看板上建任务').title).toBe(
       '在看板上建任务（create_task） · 伴随：可派发成员（list_delegation_targets） · 风险：任务板状态变更 · 本成员追加',
     );
+  });
+
+  it('title 拼装（R-P8）：显式 title 作开头，风险与标记说明各追加一次', () => {
+    const explicit = '在看板上建任务（create_task） · 伴随：可派发成员（list_delegation_targets）';
+    render(
+      <CapabilityChip
+        label="在看板上建任务"
+        inputLabel="在看板上建任务（create_task）"
+        checked
+        onChange={noop}
+        title={explicit}
+        riskNote="任务板状态变更"
+        marker="added"
+      />,
+    );
+    const title = chipOf('在看板上建任务').title;
+    expect(title.startsWith(explicit)).toBe(true);
+    // 各恰好一次：说明由组件负责追加，调用方不要自己再拼进 title
+    expect(occurrences(title, '风险：任务板状态变更')).toBe(1);
+    expect(occurrences(title, '本成员追加')).toBe(1);
+    expect(title).toBe(`${explicit} · 风险：任务板状态变更 · 本成员追加`);
   });
 
   it('已选 / 未选样式类（按预览定值）', () => {
