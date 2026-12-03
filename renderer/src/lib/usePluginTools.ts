@@ -6,6 +6,7 @@
 import { useEffect, useState } from 'react';
 import { ipc } from '../ipc/client';
 import type { PluginToolInfo } from '../ipc/types';
+import { errorMessage } from './error-message';
 
 export function usePluginTools(workspaceId: string | null): { data: PluginToolInfo[] | null; error: string | null } {
   const [data, setData] = useState<PluginToolInfo[] | null>(null);
@@ -23,8 +24,9 @@ export function usePluginTools(workspaceId: string | null): { data: PluginToolIn
       .then((tools) => {
         if (alive) setData(tools);
       })
-      .catch((err) => {
-        if (alive) setError((err as Error).message);
+      .catch((err: unknown) => {
+        // rejection 不一定是 Error（ipc client 对非 Error 原样放行）：统一经 errorMessage 取文
+        if (alive) setError(errorMessage(err));
       });
     return () => {
       alive = false;
