@@ -1,8 +1,9 @@
 // renderer/src/components/agent/ProviderModelPicker.tsx
 //
 // 供应商→模型二级联动选择（受控组件，数据自理）。
-// 三个 agent 表单（CreateAgentDialog / DefinitionEditor / MemberEditDialog 模型区）
-// 的唯一模型数据入口——彻底取代 deprecated 的 provider.defaultModel 快填。
+// 三个 agent 表单的共同模型数据入口——AgentConfigDialog（新建 / 编辑定义 / 配置预置）、
+// EnablePresetDialog（启用预设）与 MemberEditDialog（模型区）——彻底取代 deprecated 的
+// provider.defaultModel 快填。
 //
 // 行为：
 //   - 供应商下拉：数据来自 useProviderStore（挂载时 loadProviders），保留

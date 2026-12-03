@@ -23,7 +23,8 @@ import { isCompanionOnly } from './tool-companions';
 
 /**
  * 能力集合：三类能力的当前勾选值（绝对集合，与 mode 无关）。
- * CapabilityPanel 组件以此作为 value/defaultValue 的类型。
+ * CapabilityPanel 以此作为 value 的类型（面板没有 defaultValue；`defaultValue`
+ * 只出现在 deriveOverrideMarkers 的入参里，用于反推成员相对默认值的例外）。
  */
 export interface Capabilities {
   tools: string[];

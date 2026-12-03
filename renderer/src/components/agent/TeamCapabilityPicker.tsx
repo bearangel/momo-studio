@@ -1,7 +1,7 @@
 // renderer/src/components/agent/TeamCapabilityPicker.tsx
 //
 // 团队附加能力选择器（2026-12-01 团队作用域设计 §8）：「MCP / 技能」两个页签。
-// 与 CapabilityTabs（成员/定义级能力，本地暂存 + 保存时提交）不同，本组件
+// 与 CapabilityTabs（已删除；成员/定义级能力，本地暂存 + 保存时提交）不同，本组件
 // **写穿**：勾选即经 store 增删（team_capabilities 表），不做本地暂存、
 // 不走「保存」按钮；受控 value 由调用方从 store.listTeamCapabilities 读回。
 // 候选池照 CapabilityPanel 的 MCP / 技能页签做法拉 ipc.resource.list，只列
