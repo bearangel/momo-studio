@@ -361,10 +361,14 @@ function ChipSlot({
   );
 }
 
-/** 「分组行」（规格 §3.2.3 / §3.2.4 是同一个组件）：组头在上、名牌在下 */
+/**
+ * 「分组行」（规格 §3.2.3 / §3.2.4 是同一个组件；工具页签搜索态与 MCP / 技能页签共用）：组头在上、名牌在下。
+ * 间距按预览 rev2 定值（裁定 R-P20 更正：预览是合同）：组头到名牌 12px、组间 12px（外层组列表，同为 gap-3）；
+ * 名牌之间的 6px 在 ChipArea 里。
+ */
 function GroupRow({ head, children }: { head: ReactNode; children: ReactNode }): JSX.Element {
   return (
-    <div className="flex flex-col gap-1.5">
+    <div className="flex flex-col gap-3">
       {head}
       <ChipArea>{children}</ChipArea>
     </div>

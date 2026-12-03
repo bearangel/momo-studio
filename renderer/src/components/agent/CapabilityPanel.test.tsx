@@ -826,6 +826,46 @@ describe('CapabilityPanel — 布局契约与说明行', () => {
     expect(searchChipScroll).not.toBe(list);
     expect(grid?.contains(searchChipScroll ?? null)).toBe(true);
   });
+
+  it('分组行间距按预览定值（裁定 R-P20 更正）：组头到名牌 12px（gap-3）、组间 12px；名牌之间仍 6px', async () => {
+    mockResources(
+      [resource('mcp', 'custom', 'github', 'GitHub'), resource('mcp', 'builtin', 'figma', 'Figma')],
+      [],
+    );
+    await renderPanel();
+    await awaitCatalog();
+    /**
+     * 分组行容器 = 组头所在的那个元素（里面是「组头 + 名牌区」，名牌区是组头的下一个兄弟）；
+     * 连同名牌区与外层的组列表一起取。
+     */
+    const rowParts = (head: string): { row: HTMLElement; chips: HTMLElement | null; stack: HTMLElement | null } => {
+      const headElement = headOf(head);
+      const row = headElement.parentElement;
+      if (!row) throw new Error(`未找到组头「${head}」所在的分组行`);
+      return {
+        row,
+        chips: headElement.nextElementSibling as HTMLElement | null,
+        stack: row.parentElement,
+      };
+    };
+    // 工具页签搜索态的分组行（预览 rev2：.grp.stack { gap: 12px }、.stack { gap: 12px }）
+    fireEvent.change(screen.getByRole('searchbox', { name: '搜索工具' }), { target: { value: 're' } });
+    const tools = rowParts('启用 文件 全类工具');
+    expect(within(tools.row).getByRole('checkbox', { name: '读取文件（read_file）' })).toBeInTheDocument();
+    expect(tools.row).toHaveClass('flex-col', 'gap-3');
+    expect(tools.row).not.toHaveClass('gap-1.5');
+    expect(tools.stack).toHaveClass('flex-col', 'gap-3');
+    expect(tools.chips).toHaveClass('flex-wrap', 'gap-1.5');
+    // MCP / 技能页签的分组行是同一个组件，同一组定值
+    fireEvent.click(tabRadio(/^MCP/));
+    await screen.findByRole('checkbox', { name: 'GitHub（github）' });
+    const mcp = rowParts('启用 自定义 全部 MCP');
+    expect(within(mcp.row).getByRole('checkbox', { name: 'GitHub（github）' })).toBeInTheDocument();
+    expect(mcp.row).toHaveClass('flex-col', 'gap-3');
+    expect(mcp.row).not.toHaveClass('gap-1.5');
+    expect(mcp.stack).toHaveClass('flex-col', 'gap-3');
+    expect(mcp.chips).toHaveClass('flex-wrap', 'gap-1.5');
+  });
 });
 
 describe('CapabilityPanel — MCP 页签', () => {
