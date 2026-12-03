@@ -133,7 +133,7 @@ interface TypePageShellProps {
   onTogglePlugin?: (item: ResourceItem, next: boolean) => void;
   /** 插件重载入口（View 层接 ipc.plugin.reload，P2 §3.3） */
   onReloadPlugin?: (item: ResourceItem) => void;
-  /** builtin agent 薄 fork 入口（AgentCreateWizard 预填挂载在 View 层；2026-10-08） */
+  /** builtin agent 薄 fork 入口（预览种子由 ResourceLibraryView 传入 AgentConfigDialog mode="create"；2026-10-08） */
   onForkPreset?: (preview: BuiltinPresetPreview) => void;
   /** builtin agent 停用入口（2026-10-10 披露式级联：View 层挂影响面确认框） */
   onDisableAgent?: (id: string) => void;

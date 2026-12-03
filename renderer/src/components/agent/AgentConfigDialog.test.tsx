@@ -723,7 +723,9 @@ describe('AgentConfigDialog — create 模式（新建 / fork）', () => {
       seed.systemPrompt,
     );
 
-    // 快速填充三档都不高亮（预填集不等于 safeMinimum / allTools / 空集）
+    // 快速填充三档都不高亮（预填集不等于 safeMinimum / allTools / 空集）。
+    // 必须等目录就绪后再断言：catalog === null 时 matchesPreset 恒 false，提前断言会空转。
+    await awaitCatalog();
     expect(screen.getByRole('button', { name: /^标准/ })).toHaveAttribute('aria-pressed', 'false');
     expect(screen.getByRole('button', { name: /^全部/ })).toHaveAttribute('aria-pressed', 'false');
     expect(screen.getByRole('button', { name: '清空' })).toHaveAttribute('aria-pressed', 'false');
