@@ -955,7 +955,8 @@ export interface WorkspaceAllocation {
 /**
  * Per-assignment 能力 delta（Layer 3），与 electron 端 assignment-capabilities.ts 的
  * AssignmentDeltas 对齐。renderer 端独立定义（跨 workspace 不共享类型，仅结构对齐）。
- * 由 AgentConfigDialog / MemberEditDialog 消费。
+ * 消费方：MemberEditDialog（经 lib/capability-helpers 的 computeDeltas / applyDeltas）
+ * 与 stores/agent.store 的成员 delta 读写。AgentConfigDialog 编辑的是定义本身，不经此类型。
  */
 export interface AssignmentDeltas {
   addedTools: string[];

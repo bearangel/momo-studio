@@ -88,6 +88,8 @@ beforeEach(() => {
     create: vi.fn(),
     select: vi.fn(),
     getActive: () => null,
+    // 用例里会往 store 塞 setDefaultAgent 桩（提交链顺序那条）；不复位会漏给后面的用例
+    setDefaultAgent: vi.fn().mockResolvedValue(undefined),
   });
 
   useProviderStore.setState({

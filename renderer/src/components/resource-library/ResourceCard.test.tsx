@@ -3,7 +3,7 @@
 //   - 渲染名称/描述 + 选中态 accent 边框；P1 预览批准定值锁（卡片解剖 / 两行截断）
 //   - 状态矩阵 13 形态契约锁（P1 预览 §D：安装/启用/已启用/已安装/已禁用/删除/
 //     编辑/配置/插件三态/插件停用源徽标）——custom agent →「编辑」（模型配置走
-//     DefinitionEditor）、marketplace 已装 agent →「配置」，二者互斥分断言
+//     AgentConfigDialog 的 edit 模式）、marketplace 已装 agent →「配置」，二者互斥分断言
 //   - 2D 键盘导航：列数按 offsetTop 分组动态推导。jsdom 无布局引擎，用
 //     Object.defineProperty 模拟真实网格行分组（浏览器运行时同值 offsetTop 分行
 //     同语义）——仿真布局而非简化组件（momo-test-rules 铁律 1）。

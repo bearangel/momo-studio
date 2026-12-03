@@ -81,7 +81,7 @@ export function MemberEditDialog({ member, def, onClose }: Props) {
   const [modelCapability, setModelCapability] = useState<ReasoningCapability | null>(null);
   const [thinkingJson, setThinkingJson] = useState<ThinkingConfig | null>(def.thinkingJson ?? null);
 
-  // def 变化时同步模型选择（与 DefinitionEditor 同模式）
+  // def 变化时同步模型选择
   useEffect(() => {
     setModelProviderId(def.modelProviderId ?? '');
     setModelName(def.modelName);

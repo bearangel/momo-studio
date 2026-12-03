@@ -8,7 +8,7 @@
 // 原「编辑模式（配置已启用 def）」用例迁移至 AgentConfigDialog.test.tsx 的 configure 段
 // （agent 配置界面统一计划 Task 7）。
 //
-// Mock 策略（momo-test-rules，对齐邻近 ProviderModelPicker/DefinitionEditor 测试）：
+// Mock 策略（momo-test-rules，对齐邻近 ProviderModelPicker/AgentConfigDialog 测试）：
 // mock 收窄到 window.api 进程边界（ipc client 是运行时读 window.api 的 Proxy，
 // 不做模块级 vi.mock）；provider store 按邻近模式 setState 注入 + loadProviders
 // 桩（供应商选项同步就绪），agent store 走真实实现（members/builtinSuggestions
