@@ -440,15 +440,24 @@ export function AgentCapabilityCard({ item }: Props): JSX.Element | null {
   // 是错的，干脆不渲染插件组（启用后按定义行算则照常）。
   const tools = item.source === 'builtin' && state.def === null ? [] : (pluginTools ?? []);
   const toolGroups = buildToolGroups(catalog, tools, state.toolRefs, state.deniedTools);
-  // 计数口径按行（R-P34，与面板一致）：分子 = 可见行（宿主行含伴随、插件行、未识别）；
-  // 分母 = 目录宿主行总数（含未启用 / 未成组的分类）+ 装配清单插件工具全量 + 未识别。
+  // 计数口径按行（R-P34，与面板一致）：分子 = 已启用的行（宿主行含伴随、插件行、目录外引用）；
+  // 分母 = 目录宿主行总数（含未启用 / 未成组的分类）+ 装配清单插件工具全量 + 目录外引用。
   // 机制工具不进任何组，也不进计数（R-P33）。
+  // 半开行（宿主启用、伴随缺——只有手改定义能产生，运行时不会自动补伴随）：宿主落在兜底组里
+  // 只作提示，不算已启用行（面板同样要求行内全部名字都启用）；它的目录行已计入 catalogRowTotal，
+  // 不再按兜底引用重复进分母。
+  const catalogHosts = new Set(
+    catalog.categories.flatMap((category) => category.tools.filter((tool) => !isCompanionOnly(tool))),
+  );
   const catalogRowTotal = catalog.categories.reduce(
     (sum, category) => sum + category.tools.filter((tool) => !isCompanionOnly(tool)).length,
     0,
   );
-  const unrecognizedTotal = toolGroups.find((group) => group.key === 'unrecognized')?.total ?? 0;
-  const enabledToolCount = toolGroups.reduce((sum, group) => sum + group.rows.length, 0);
+  const fallbackRows = toolGroups.find((group) => group.key === 'unrecognized')?.rows ?? [];
+  const partialHosts = fallbackRows.filter((row) => catalogHosts.has(row.ref)).length;
+  const unrecognizedTotal = fallbackRows.length - partialHosts;
+  const enabledToolCount =
+    toolGroups.reduce((sum, group) => sum + group.rows.length, 0) - partialHosts;
   const totalToolCount = catalogRowTotal + tools.length + unrecognizedTotal;
 
   const mcpChips = state.mcpRefs.map((ref) => ({

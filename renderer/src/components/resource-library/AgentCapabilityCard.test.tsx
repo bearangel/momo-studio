@@ -527,6 +527,34 @@ describe('AgentCapabilityCard — 伴随折行 / 机制工具 / 跨面同口径'
     expect(screen.getByTestId('cap-tool-count')).toHaveTextContent('1 / 5');
   });
 
+  it('宿主启用、伴随缺（半开行）→ 兜底可见但不算已启用行，目录行不在分母里重复计（与面板同口径）', async () => {
+    mockGetCatalog.mockResolvedValue({ tools: TASK_CATALOG, mechanismTools: [] });
+    mockAgentList.mockResolvedValue([
+      definition({ defaultTools: [{ kind: 'builtin', ref: 'create_task' }] }),
+    ]);
+
+    await renderCard(customItem());
+
+    // 不静默吞掉：宿主落在兜底组，title 标明伴随未同时启用
+    const unknownGroup = await screen.findByTestId('cap-tool-group-未识别');
+    const chip = within(unknownGroup).getByText('在看板上建任务').closest('label');
+    expect(chip?.title).toContain('伴随工具未同时启用');
+    // 行口径与面板一致：行内全部名字启用才算已启用行 → 分子 0；
+    // 它的目录行已计入分母（目录 4 行），不再按「未识别」多加一次
+    expect(screen.getByTestId('cap-tool-count')).toHaveTextContent('0 / 4');
+
+    // 面板对同一份值的口径：半开行不计入已启用（任务组 0/1）——上面分子的依据
+    const { CapabilityPanel } = await import('../agent/CapabilityPanel');
+    render(
+      <CapabilityPanel
+        mode="readonly"
+        value={{ tools: ['create_task'], mcps: [], skills: [] }}
+        onChange={() => {}}
+      />,
+    );
+    expect(await screen.findByRole('tab', { name: /^任务 / })).toHaveAccessibleName('任务 0/1');
+  });
+
   it('协作机制工具不算未识别、不进计数（R-P33）', async () => {
     mockGetCatalog.mockResolvedValue({
       tools: CATALOG,
