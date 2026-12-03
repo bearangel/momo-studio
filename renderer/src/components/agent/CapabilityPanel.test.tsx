@@ -1026,9 +1026,10 @@ describe('CapabilityPanel — MCP / 技能搜索', () => {
     fireEvent.change(mcpSearch, { target: { value: 'GITHUB' } });
     expect(chip('GitHub（github）')).toBeInTheDocument();
     expect(screen.queryByRole('checkbox', { name: '序列数据库查询（db-query）' })).toBeNull();
-    // 无命中 →「无匹配工具」：组头、名牌、说明条都不留
+    // 无命中 →「无匹配 MCP」（按页签区分，裁定 R-P19；不借用工具页签的措辞）：组头、名牌、说明条都不留
     fireEvent.change(mcpSearch, { target: { value: 'zzz' } });
-    expect(screen.getByText(NO_MATCH)).toBeInTheDocument();
+    expect(screen.getByText('无匹配 MCP')).toBeInTheDocument();
+    expect(screen.queryByText(NO_MATCH)).toBeNull();
     expect(screen.queryByRole('checkbox')).toBeNull();
     expect(screen.queryByTestId('capability-strip')).toBeNull();
     // 清空 → 两组全部回来（2 个组头 + 4 个名牌）
@@ -1148,9 +1149,10 @@ describe('CapabilityPanel — 只读模式（配置预置）', () => {
     expect(screen.queryByText('Figma')).toBeNull();
     expect(screen.queryByText('系统预置')).toBeNull();
     expect(within(screen.getByRole('tabpanel')).getByText('来源：自定义')).toBeInTheDocument();
-    // 一个都没启用 →「未启用任何工具」（组头也不留）
+    // 一个都没启用 →「未启用任何 MCP」（按页签区分，裁定 R-P19；组头也不留）
     rerenderPanel({ value: caps(['bash']) });
-    expect(screen.getByText(READONLY_EMPTY)).toBeInTheDocument();
+    expect(screen.getByText('未启用任何 MCP')).toBeInTheDocument();
+    expect(screen.queryByText(READONLY_EMPTY)).toBeNull();
     expect(screen.queryByText('自定义')).toBeNull();
     expect(screen.queryByTestId('capability-strip')).toBeNull();
   });
@@ -1354,5 +1356,77 @@ describe('CapabilityPanel — MCP / 技能页签的说明条与布局', () => {
     expect(root.className).toBe(rootClass);
     expect(screen.getByRole('tabpanel')).toHaveClass('min-h-0', 'flex-1');
     expect(chip('代码审查（code-review）').closest('.overflow-y-auto')).toHaveClass('min-h-0', 'overflow-y-auto');
+  });
+});
+
+/**
+ * 空态文案按页签区分（裁定 R-P19）：搜索无命中 / 只读一个都没启用时，MCP / 技能页签把「工具」换成页签名，
+ * 不借用工具页签的措辞（工具页签的两句仍是计划「文案（逐字）」）。候选为空的页签空态文案另见「空态文案逐字」用例。
+ */
+describe('CapabilityPanel — 空态文案按页签区分（R-P19）', () => {
+  /** 两类候选各一条，夹具同款 */
+  const oneEach = (): void => {
+    mockResources(
+      [resource('mcp', 'custom', 'github', 'GitHub')],
+      [resource('skill', 'builtin', 'code-review', '代码审查', { removable: false })],
+    );
+  };
+
+  // [页签名, 搜索无命中, 页签单选钮, 搜索框可访问名, 候选名牌, 另一个页签的搜索无命中]
+  it.each([
+    ['MCP', '无匹配 MCP', /^MCP/, '搜索 MCP', 'GitHub（github）', '无匹配技能'],
+    ['技能', '无匹配技能', /^技能/, '搜索技能', '代码审查（code-review）', '无匹配 MCP'],
+  ] as const)('%s 页签：搜索无命中 →「%s」', async (_tab, noMatch, radio, searchLabel, candidate, otherNoMatch) => {
+    oneEach();
+    await renderPanel();
+    await awaitCatalog();
+    fireEvent.click(tabRadio(radio));
+    await screen.findByRole('checkbox', { name: candidate });
+    const search = screen.getByRole('searchbox', { name: searchLabel });
+    fireEvent.change(search, { target: { value: 'zzz' } });
+    // 三级文字色（不是错误色）；不出现工具页签 / 另一个页签的措辞
+    expect(screen.getByText(noMatch)).toHaveClass('text-tertiary');
+    expect(screen.queryByText(NO_MATCH)).toBeNull();
+    expect(screen.queryByText(otherNoMatch)).toBeNull();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    // 清空搜索 → 候选回来
+    fireEvent.change(search, { target: { value: '' } });
+    expect(screen.getByRole('checkbox', { name: candidate })).toBeInTheDocument();
+    expect(screen.queryByText(noMatch)).toBeNull();
+  });
+
+  // [页签名, 只读且一个都没启用, 页签单选钮, 另一个页签的同一状态]
+  it.each([
+    ['MCP', '未启用任何 MCP', /^MCP/, '未启用任何技能'],
+    ['技能', '未启用任何技能', /^技能/, '未启用任何 MCP'],
+  ] as const)('%s 页签：只读且一个都没启用 →「%s」', async (_tab, noneEnabled, radio, otherNoneEnabled) => {
+    oneEach();
+    // MCP / 技能一个都没启用（只勾了 bash）
+    await renderPanel({ mode: 'readonly', value: caps(['bash']) });
+    await awaitCatalog();
+    fireEvent.click(tabRadio(radio));
+    // 等候选落定：加载中不出文案，落定后才是这一行
+    expect(await screen.findByText(noneEnabled)).toHaveClass('text-tertiary');
+    expect(screen.queryByText(READONLY_EMPTY)).toBeNull();
+    expect(screen.queryByText(otherNoneEnabled)).toBeNull();
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(screen.queryByTestId('capability-strip')).toBeNull();
+  });
+
+  it('工具页签的两句不变：搜索无命中「无匹配工具」、只读组内 0 启用「未启用任何工具」', async () => {
+    await renderPanel({ mode: 'readonly', value: caps(['bash']) });
+    await awaitCatalog();
+    // 只读、组内 0 个启用
+    fireEvent.click(tab('文件 0/2'));
+    expect(screen.getByText('2 个工具 · 已启用 0')).toBeInTheDocument();
+    expect(screen.getByText(READONLY_EMPTY)).toBeInTheDocument();
+    // 搜索无命中（「zzz」不命中任何行）
+    fireEvent.change(screen.getByRole('searchbox', { name: '搜索工具' }), { target: { value: 'zzz' } });
+    expect(screen.getByText(NO_MATCH)).toBeInTheDocument();
+    // 不出现 MCP / 技能页签的措辞
+    expect(screen.queryByText('无匹配 MCP')).toBeNull();
+    expect(screen.queryByText('无匹配技能')).toBeNull();
+    expect(screen.queryByText('未启用任何 MCP')).toBeNull();
+    expect(screen.queryByText('未启用任何技能')).toBeNull();
   });
 });

@@ -25,7 +25,9 @@
 //   分组行（与工具页签搜索态同一个组件）= 组头（三态全选框 + 来源图标 + 中文组名 +「已启用/总数」）+ 名牌在下；
 //     顺序 自定义 → 系统预置 → 插件 → 网络资源（marketplace / smithery / hub 合并，裁定 R-P11）；
 //     名牌 = name、title =「名称（slug）」；组头计数与全选按整组算，搜索只决定哪些名牌露出（与工具页签搜索态一致）。
-//   搜索：按 name / slug 过滤，命中为空的组整组隐藏。说明条 = 名称 · slug · description · 来源。
+//   搜索：按 name / slug 过滤，命中为空的组整组隐藏；无命中 →「无匹配 MCP / 技能」，只读下一个都没启用 →
+//     「未启用任何 MCP / 技能」——空态文案按页签区分，不借用工具页签的措辞（裁定 R-P19）。
+//   说明条 = 名称 · slug · description · 来源。
 //
 // 勾态语义不变（沿用旧 ToolPickerPanel）：内置组 = value.tools 绝对集合；插件组 = 受控 pluginChecked +
 // onPluginToggle(changed, on)（changed 为精确名或 plugin:<id>/* 组模式串，denied / 授权换算归调用方）；
@@ -128,9 +130,16 @@ const ALL_RESULTS_LABEL = '全部结果';
 /** 协作机制工具不进勾选列表（派发链摘出任务看板 P2 §5.3）——页脚说明行文案逐字 */
 const FOOTNOTE = '派发、追问、交回结果、提问、报告失败由平台按角色自动提供，无需配置。';
 
-/** 空态文案（计划「文案（逐字）」）：搜索无命中；只读模式下组内 / 页签内一个都没启用 */
-const NO_MATCH_TEXT = '无匹配工具';
-const READONLY_EMPTY_TEXT = '未启用任何工具';
+/**
+ * 空态文案按页签区分（裁定 R-P19）：搜索无命中 / 只读模式下一个都没启用。
+ * 工具页签的两句是计划「文案（逐字）」；MCP / 技能页签把「工具」换成页签名，不借用工具页签的措辞。
+ * （候选本来就没有的页签空态文案另见 RESOURCE_TABS.empty。）
+ */
+const TAB_EMPTY_COPY: Record<Tab, { noMatch: string; noneEnabled: string }> = {
+  tools: { noMatch: '无匹配工具', noneEnabled: '未启用任何工具' },
+  mcp: { noMatch: '无匹配 MCP', noneEnabled: '未启用任何 MCP' },
+  skill: { noMatch: '无匹配技能', noneEnabled: '未启用任何技能' },
+};
 
 /** override 模式的图例行（规格 §3.5，文案逐字） */
 const OVERRIDE_LEGEND_TEXT =
@@ -238,10 +247,13 @@ function resourceLabel(item: ResourceItem): string {
   return `${item.name}（${item.slug}）`;
 }
 
-/** MCP / 技能页签的空态文案：搜索无命中 →「无匹配工具」；候选本来就没有 → 页签空态；否则是只读模式一个都没启用 */
-function resolveEmptyText(spec: ResourceTabSpec, candidateCount: number, searching: boolean): string {
-  if (searching) return NO_MATCH_TEXT;
-  return candidateCount === 0 ? spec.empty : READONLY_EMPTY_TEXT;
+/**
+ * MCP / 技能页签的空态文案：搜索无命中 → 本页签的「无匹配 …」；候选本来就没有 → 页签空态；
+ * 否则是只读模式一个都没启用 → 本页签的「未启用任何 …」（按页签区分，裁定 R-P19）。
+ */
+function resolveEmptyText(kind: ResourceKind, candidateCount: number, searching: boolean): string {
+  if (searching) return TAB_EMPTY_COPY[kind].noMatch;
+  return candidateCount === 0 ? RESOURCE_TABS[kind].empty : TAB_EMPTY_COPY[kind].noneEnabled;
 }
 
 /** 分组图标：内置 = 分类名 → lucide 映射，查不到回退目录自带的 emoji（数据字段）；插件 = Puzzle */
@@ -866,7 +878,7 @@ function ToolsTab({ panel, model, directory, baseId }: ToolsTabProps): JSX.Eleme
 
         {searching ? (
           sections.length === 0 ? (
-            <p className="shrink-0 px-1.5 py-2 text-xs text-tertiary">{NO_MATCH_TEXT}</p>
+            <p className="shrink-0 px-1.5 py-2 text-xs text-tertiary">{TAB_EMPTY_COPY.tools.noMatch}</p>
           ) : (
             <>
               <div className="min-h-0 overflow-y-auto">
@@ -900,7 +912,7 @@ function ToolsTab({ panel, model, directory, baseId }: ToolsTabProps): JSX.Eleme
                 </div>
               ) : (
                 // 只读模式、组内 0 个启用：组头照常（看得出这组有几个、开了几个），名牌位换一行提示
-                <p className="px-1.5 py-2 text-xs text-tertiary">{READONLY_EMPTY_TEXT}</p>
+                <p className="px-1.5 py-2 text-xs text-tertiary">{TAB_EMPTY_COPY.tools.noneEnabled}</p>
               )}
             </div>
             {stripRow && renderStrip(stripRow)}
@@ -957,10 +969,10 @@ function ResourceTab({ panel, kind, candidates, query }: ResourceTabProps): JSX.
   const stripRow =
     (focusedKey !== null ? flatRows.find((x) => x.item.slug === focusedKey) : undefined) ?? flatRows[0];
 
-  /** 空态文案：候选本来就没有 → 页签空态；否则是搜索无命中，或只读模式一个都没启用 */
+  /** 空态文案：候选本来就没有 → 页签空态；否则是搜索无命中，或只读模式一个都没启用（措辞按页签区分，R-P19） */
   const emptyText =
     candidates.status === 'ready' && sections.length === 0
-      ? resolveEmptyText(spec, candidates.items.length, searching)
+      ? resolveEmptyText(kind, candidates.items.length, searching)
       : null;
 
   const enabledCount = (group: ResourceGroupModel): number =>
