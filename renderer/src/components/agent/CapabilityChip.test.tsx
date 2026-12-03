@@ -128,27 +128,6 @@ describe('CapabilityChip', () => {
     expect(chip).not.toHaveClass('border-strong', 'pl-1.5', 'cursor-pointer');
   });
 
-  it('disabled：checkbox disabled，点击不触发 onChange', () => {
-    const onChange = vi.fn();
-    render(
-      <CapabilityChip
-        label="读取文件"
-        inputLabel="读取文件（read_file）"
-        checked={false}
-        onChange={onChange}
-        disabled
-      />,
-    );
-    expect(screen.getByRole('checkbox', { name: '读取文件（read_file）' })).toBeDisabled();
-    // 点的是名牌正文（用户实际的点击落点——原生 checkbox 只有 1px 且 pointer-events:none），
-    // 经 label 激活到被禁用的 checkbox 上应当落空。不要改成 fireEvent.click(checkbox)：
-    // 那是把合成事件直接派发到禁用元素上，绕过了浏览器 / jsdom 对禁用控件的点击拦截，
-    // 用户做不到这种点击，测出来的红是假红
-    fireEvent.click(screen.getByText('读取文件'));
-    expect(onChange).not.toHaveBeenCalled();
-    expect(screen.getByRole('checkbox', { name: '读取文件（read_file）' })).not.toBeChecked();
-  });
-
   it('riskNote：title 含风险文案，且渲染一个 aria-hidden 的 svg', () => {
     const { container } = render(
       <CapabilityChip

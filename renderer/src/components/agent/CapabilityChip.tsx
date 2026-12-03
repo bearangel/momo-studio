@@ -20,7 +20,6 @@ export interface CapabilityChipProps {
   checked: boolean;
   /** 缺省 = 只读：不渲染 checkbox */
   onChange?: (next: boolean) => void;
-  disabled?: boolean;
   /** 高危说明（尾部 TriangleAlert，并拼进 title） */
   riskNote?: string;
   /** override 模式的例外标记：added = 右上「+」徽标；removed = 虚线边 + 三级文字 */
@@ -61,7 +60,6 @@ export function CapabilityChip({
   inputLabel,
   checked,
   onChange,
-  disabled,
   riskNote,
   marker,
   title,
@@ -100,7 +98,6 @@ export function CapabilityChip({
           type="checkbox"
           aria-label={inputLabel}
           checked={checked}
-          disabled={disabled}
           className="pointer-events-none absolute h-px w-px opacity-0"
           onChange={(e) => onChange(e.target.checked)}
         />

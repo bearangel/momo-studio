@@ -40,6 +40,7 @@ import {
 import type {
   AgentDefinition,
   BuiltinPresetPreview,
+  PluginToolInfo,
   ReasoningCapability,
   ThinkingConfig,
 } from '../../ipc/types';
@@ -67,6 +68,49 @@ export function AgentConfigDialog(props: AgentConfigDialogProps): JSX.Element {
     );
   }
   return <DefinitionConfigDialog mode={props.mode} def={props.def} onClose={props.onClose} />;
+}
+
+/** pluginTools 为 null（清单未到位 / 无激活工作空间）时的稳定空数组：每次渲染新建 [] 会作为新引用
+ *  打进面板 groups 的 memo 依赖，让它在清单到位前每次渲染重算 */
+const NO_PLUGIN_TOOLS: PluginToolInfo[] = [];
+
+interface DefinitionPluginTools {
+  /** 定义级插件工具黑名单（提交时原样进 payload） */
+  deniedTools: string[];
+  pluginToolList: PluginToolInfo[];
+  /** 面板的 pluginChecked：装配清单 − 已禁名单 */
+  pluginChecked: string[];
+  handlePluginToggle: (changed: string, on: boolean) => void;
+}
+
+/**
+ * 定义级插件勾选（create / edit 共用一份，语义原样自旧 DefinitionEditor，spec §6 黑名单优先）：
+ * 勾选态 = 装配清单 − 已禁名单；切换时把组模式 / 精确名换算成 deniedTools 的增删。
+ * initialDenied 只在挂载时读一次（edit 从 def 定格，create 为空）。
+ */
+function useDefinitionPluginTools(
+  pluginTools: PluginToolInfo[] | null,
+  initialDenied: string[],
+): DefinitionPluginTools {
+  const [deniedTools, setDeniedTools] = useState<string[]>(initialDenied);
+  const pluginToolList = pluginTools ?? NO_PLUGIN_TOOLS;
+  const pluginChecked = pluginToolList
+    .map((t) => t.fullName)
+    .filter((n) => !deniedMatch(n, deniedTools));
+  const handlePluginToggle = (changed: string, on: boolean): void => {
+    // changed 为组模式或精确名，组模式需按插件展开——从串反解 pluginId
+    const pid = changed.slice('plugin:'.length).split('/')[0] ?? '';
+    setDeniedTools((prev) =>
+      computeDeniedTools(
+        prev,
+        pid,
+        pluginToolList.filter((t) => t.pluginId === pid).map((t) => t.fullName),
+        changed,
+        on,
+      ),
+    );
+  };
+  return { deniedTools, pluginToolList, pluginChecked, handlePluginToggle };
 }
 
 interface CreateConfigDialogProps {
@@ -100,7 +144,10 @@ function CreateConfigDialog({ source, seed, onClose, onSuccess }: CreateConfigDi
   const [modelName, setModelName] = useState('');
   const [modelCapability, setModelCapability] = useState<ReasoningCapability | null>(null);
   const [thinkingJson, setThinkingJson] = useState<ThinkingConfig | null>(null);
-  const [deniedTools, setDeniedTools] = useState<string[]>([]);
+  const { deniedTools, pluginToolList, pluginChecked, handlePluginToggle } = useDefinitionPluginTools(
+    pluginTools,
+    [],
+  );
   const [capabilities, setCapabilities] = useState<Capabilities>(() =>
     seed
       ? { tools: [...seed.tools], mcps: [...seed.mcps], skills: [...seed.skills] }
@@ -119,24 +166,6 @@ function CreateConfigDialog({ source, seed, onClose, onSuccess }: CreateConfigDi
     );
   }, [catalog, seed]);
 
-  const pluginToolList = pluginTools ?? [];
-  // 定义级插件勾选态 = 插件候选 − 已禁名单（黑名单优先，spec §6）
-  const pluginChecked = pluginToolList
-    .map((t) => t.fullName)
-    .filter((n) => !deniedMatch(n, deniedTools));
-  const handlePluginToggle = (changed: string, on: boolean): void => {
-    const pid = changed.slice('plugin:'.length).split('/')[0] ?? '';
-    setDeniedTools((prev) =>
-      computeDeniedTools(
-        prev,
-        pid,
-        pluginToolList.filter((t) => t.pluginId === pid).map((t) => t.fullName),
-        changed,
-        on,
-      ),
-    );
-  };
-
   async function handleCreate(): Promise<void> {
     if (!name.trim() || !prompt.trim()) {
       setError('名称和系统提示词不能为空');
@@ -151,7 +180,7 @@ function CreateConfigDialog({ source, seed, onClose, onSuccess }: CreateConfigDi
       return;
     }
     if (!catalog) {
-      // 目录失败 ≠ 加载中（R-P33 修复波 M2）：失败时等多久都不会就绪，得告诉用户关掉重来；
+      // 目录失败 ≠ 加载中（R-P35 修复波 M2）：失败时等多久都不会就绪，得告诉用户关掉重来；
       // 两者都阻止提交（没有目录就没有可选工具集）
       setError(
         catalogError !== null
@@ -318,6 +347,9 @@ function DefinitionConfigDialog({ mode, def, onClose }: DefinitionConfigDialogPr
   const loadDefinitions = useAgentStore((s) => s.loadDefinitions);
   const { data: pluginTools } = usePluginTools(activeWorkspaceId);
 
+  // 四个身份字段（名称 / 描述 / 提示词 / 图标）只有 edit 模式读写：configure 模式左栏直接渲染 def.*，
+  // 保存也只带模型三字段。hook 不能按模式条件调用，要去掉这四个 state 只能把弹窗拆成两个组件——
+  // 代价是模型区与壳的重复，刻意不拆；读代码时不要以为 configure 会改到它们。
   const [name, setName] = useState(def.name);
   const [description, setDescription] = useState(def.description);
   const [prompt, setPrompt] = useState(def.systemPrompt);
@@ -326,31 +358,14 @@ function DefinitionConfigDialog({ mode, def, onClose }: DefinitionConfigDialogPr
   const [modelName, setModelName] = useState(def.modelName);
   const [modelCapability, setModelCapability] = useState<ReasoningCapability | null>(null);
   const [thinkingJson, setThinkingJson] = useState<ThinkingConfig | null>(def.thinkingJson ?? null);
-  const [deniedTools, setDeniedTools] = useState<string[]>(def.deniedTools ?? []);
+  const { deniedTools, pluginToolList, pluginChecked, handlePluginToggle } = useDefinitionPluginTools(
+    pluginTools,
+    def.deniedTools ?? [],
+  );
   const [capabilities, setCapabilities] = useState<Capabilities>(() => defToCapabilities(def));
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const promptId = useId();
-
-  const pluginToolList = pluginTools ?? [];
-  // 定义级插件勾选态 = 插件候选 − 已禁名单（黑名单优先，spec §6）
-  const pluginChecked = pluginToolList
-    .map((t) => t.fullName)
-    .filter((n) => !deniedMatch(n, deniedTools));
-  const handlePluginToggle = (changed: string, on: boolean): void => {
-    // 定义级语义保留（spec §6 黑名单优先）：changed 为组模式或精确名，
-    // 组模式需按插件展开——从串反解 pluginId
-    const pid = changed.slice('plugin:'.length).split('/')[0] ?? '';
-    setDeniedTools((prev) =>
-      computeDeniedTools(
-        prev,
-        pid,
-        pluginToolList.filter((t) => t.pluginId === pid).map((t) => t.fullName),
-        changed,
-        on,
-      ),
-    );
-  };
 
   async function handleSave(): Promise<void> {
     if (isConfigure) {
@@ -418,7 +433,7 @@ function DefinitionConfigDialog({ mode, def, onClose }: DefinitionConfigDialogPr
     }
   }
 
-  // 图标为空时不留下「配置智能体： 名称」的双空格（R-P33 修复波 M6）
+  // 图标为空时不留下「配置智能体： 名称」的双空格（R-P35 修复波 M6）
   const title = isConfigure
     ? `配置智能体：${[def.iconEmoji, def.name].filter(Boolean).join(' ')}`
     : '编辑智能体定义';
