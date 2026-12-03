@@ -198,6 +198,60 @@ describe('AgentCapabilityCard - custom', () => {
     expect(allGroups[allGroups.length - 1]).toBe(unknownGroup);
   });
 
+  it('装配清单有插件工具、定义未声明 plugin: → 插件组照常出现（R-P30：组员取装配清单）', async () => {
+    mockAgentList.mockResolvedValue([
+      definition({
+        // 只声明内置工具 + 一个装配清单里没有的历史插件引用（不得凭空造牌）
+        defaultTools: [
+          { kind: 'builtin', ref: 'read_file' },
+          { kind: 'builtin', ref: 'plugin:ghost/x' },
+        ],
+      }),
+    ]);
+    mockListAssembledTools.mockResolvedValue([
+      { pluginId: 'p', pluginName: '插件P', toolName: 'alpha', fullName: 'plugin:p/alpha', description: '' },
+      { pluginId: 'p', pluginName: '插件P', toolName: 'beta', fullName: 'plugin:p/beta', description: '' },
+    ]);
+    const { useWorkspaceStore } = await import('../../stores/workspace.store');
+    useWorkspaceStore.setState({ activeWorkspaceId: 'ws-1' });
+
+    await renderCard(customItem());
+
+    expect(await screen.findByText('alpha')).toBeInTheDocument();
+    expect(screen.getByText('beta')).toBeInTheDocument();
+    const pluginGroup = screen.getByTestId('cap-tool-group-插件 · 插件P');
+    expect(within(pluginGroup).getByText('2/2')).toBeInTheDocument();
+    // 历史 plugin: 引用不在装配清单 → 不显示、不计数
+    expect(screen.queryByText('ghost')).toBeNull();
+    expect(screen.queryByText('x')).toBeNull();
+    // 分子 = 目录内已启用 1 + 插件 2；分母 = 目录 3 + 装配 2
+    expect(screen.getByTestId('cap-tool-count')).toHaveTextContent('3 / 5');
+  });
+
+  it('装配清单有插件工具、deniedTools 精确名禁用一个 → 该名牌不出现，计数 1/2（R-P30）', async () => {
+    mockAgentList.mockResolvedValue([
+      definition({
+        defaultTools: [{ kind: 'builtin', ref: 'read_file' }],
+        deniedTools: ['plugin:p/beta'],
+      }),
+    ]);
+    mockListAssembledTools.mockResolvedValue([
+      { pluginId: 'p', pluginName: '插件P', toolName: 'alpha', fullName: 'plugin:p/alpha', description: '' },
+      { pluginId: 'p', pluginName: '插件P', toolName: 'beta', fullName: 'plugin:p/beta', description: '' },
+    ]);
+    const { useWorkspaceStore } = await import('../../stores/workspace.store');
+    useWorkspaceStore.setState({ activeWorkspaceId: 'ws-1' });
+
+    await renderCard(customItem());
+
+    expect(await screen.findByText('alpha')).toBeInTheDocument();
+    expect(screen.queryByText('beta')).toBeNull();
+    const pluginGroup = screen.getByTestId('cap-tool-group-插件 · 插件P');
+    expect(within(pluginGroup).getByText('1/2')).toBeInTheDocument();
+    // 分子 = 内置 1 + 插件 1；分母仍含被禁的装配工具：目录 3 + 装配 2
+    expect(screen.getByTestId('cap-tool-count')).toHaveTextContent('2 / 5');
+  });
+
   it('MCP / 技能显示名取 resource.list 的 name；查不到回退 slug；为空显示「无」', async () => {
     mockAgentList.mockResolvedValue([
       definition({
@@ -244,14 +298,24 @@ describe('AgentCapabilityCard - custom', () => {
     const prompt = await screen.findByTestId('cap-system-prompt');
     expect(prompt).toHaveClass('line-clamp-2');
     expect(prompt).toHaveTextContent('第三段：审查性能与可读性。');
+    expect(screen.getByRole('button', { name: '展开' })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
 
     fireEvent.click(screen.getByRole('button', { name: '展开' }));
     expect(prompt).not.toHaveClass('line-clamp-2');
-    expect(screen.getByRole('button', { name: '收起' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '收起' })).toHaveAttribute(
+      'aria-expanded',
+      'true',
+    );
 
     fireEvent.click(screen.getByRole('button', { name: '收起' }));
     expect(prompt).toHaveClass('line-clamp-2');
-    expect(screen.getByRole('button', { name: '展开' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '展开' })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
   });
 
   it('技术信息默认折叠；展开后显示标识符 / 提示词哈希 / 版本 / 上传时间', async () => {
@@ -261,8 +325,16 @@ describe('AgentCapabilityCard - custom', () => {
 
     expect(await screen.findByTestId('agent-capability-card')).toBeInTheDocument();
     expect(screen.queryByText('标识符')).toBeNull();
+    expect(screen.getByRole('button', { name: /技术信息/ })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
 
     fireEvent.click(screen.getByRole('button', { name: /技术信息/ }));
+    expect(screen.getByRole('button', { name: /技术信息/ })).toHaveAttribute(
+      'aria-expanded',
+      'true',
+    );
     expect(screen.getByText('标识符')).toBeInTheDocument();
     expect(screen.getByText('def-1')).toBeInTheDocument();
     expect(screen.getByText('提示词哈希')).toBeInTheDocument();
@@ -359,5 +431,47 @@ describe('AgentCapabilityCard - 兜底与状态', () => {
     mockListAssembledTools.mockReset().mockResolvedValue([]);
     await renderCard(builtinItem());
     expect(await screen.findByText('能力信息加载失败：preview 挂了')).toBeInTheDocument();
+  });
+
+  it('工具目录失败 → 「能力信息加载失败：${message}」（R-P31：整卡降级）', async () => {
+    mockAgentList.mockResolvedValue([definition()]);
+    mockGetCatalog.mockRejectedValue(new Error('目录挂了'));
+
+    await renderCard(customItem());
+
+    expect(await screen.findByText('能力信息加载失败：目录挂了')).toBeInTheDocument();
+  });
+
+  it('resource.list 失败 → MCP / 技能回退 slug 显示，不崩、不整卡报错（R-P31：降级）', async () => {
+    mockAgentList.mockResolvedValue([
+      definition({
+        defaultMcps: [{ kind: 'mcp', ref: 'github' }],
+        defaultSkills: [{ kind: 'skill', ref: 'docx' }],
+      }),
+    ]);
+    mockResourceList.mockRejectedValue(new Error('资源列表挂了'));
+
+    await renderCard(customItem());
+
+    expect(await screen.findByTestId('agent-capability-card')).toBeInTheDocument();
+    expect(screen.getByText('github')).toBeInTheDocument();
+    expect(screen.getByText('docx')).toBeInTheDocument();
+    expect(screen.queryByText('能力信息加载失败：资源列表挂了')).toBeNull();
+  });
+
+  it('plugin.listAssembledTools 失败 → 不渲染任何插件组、不崩、卡片照常（R-P31）', async () => {
+    mockAgentList.mockResolvedValue([definition()]);
+    mockListAssembledTools.mockRejectedValue(new Error('装配清单挂了'));
+    const { useWorkspaceStore } = await import('../../stores/workspace.store');
+    useWorkspaceStore.setState({ activeWorkspaceId: 'ws-1' });
+
+    await renderCard(customItem());
+
+    const card = await screen.findByTestId('agent-capability-card');
+    expect(card).toBeInTheDocument();
+    expect(within(card).queryByText(/^插件 · /)).toBeNull();
+    expect(screen.queryByText('能力信息加载失败：装配清单挂了')).toBeNull();
+    // 目录内的已启用工具照常显示
+    expect(within(card).getByText('读取文件')).toBeInTheDocument();
   });
 });

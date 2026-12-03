@@ -27,6 +27,7 @@ import { ipc } from '../../ipc/client';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { useProviderStore } from '../../stores/provider.store';
 import { findAgentDefForResource } from '../../lib/agent-def-lookup';
+import { deniedMatch } from '../../lib/capability-helpers';
 import { useToolCatalog, type ToolCatalogData } from '../../lib/useToolCatalog';
 import { usePluginTools } from '../../lib/usePluginTools';
 import { CapabilityChip } from '../agent/CapabilityChip';
@@ -77,6 +78,8 @@ type CardState =
       version: string | undefined;
       hash: string | undefined;
       installedAt: string | undefined;
+      /** 定义级插件工具黑名单（R-P30：插件组员 = 装配清单 − deniedTools） */
+      deniedTools: string[];
     };
 
 /** 思维模式展示文案（null / auto = 跟随模型设置） */
@@ -84,15 +87,6 @@ function thinkingLabel(cfg: ThinkingConfig | null | undefined): string {
   if (!cfg || cfg.mode === 'auto') return '跟随模型设置';
   if (cfg.mode === 'off') return '关闭';
   return cfg.effort ? `开启 · ${cfg.effort}` : '开启';
-}
-
-/** plugin:<id>/<tool> 拆解；非插件引用返回 null */
-function parsePluginRef(ref: string): { pluginId: string; toolRef: string } | null {
-  if (!ref.startsWith('plugin:')) return null;
-  const rest = ref.slice('plugin:'.length);
-  const slash = rest.indexOf('/');
-  if (slash < 0) return { pluginId: rest, toolRef: ref };
-  return { pluginId: rest.slice(0, slash), toolRef: rest.slice(slash + 1) };
 }
 
 /** 去重并保序 */
@@ -106,13 +100,15 @@ function unionTotal(items: readonly ResourceItem[], refs: readonly string[]): nu
 }
 
 /**
- * 工具分组视图（只含已启用的组）：内置分类按目录 categories 顺序，
- * 插件组按已启用引用的首次出现顺序，未识别组恒在末尾。
+ * 工具分组视图（只含已启用的组）：内置分类按目录 categories 顺序；
+ * 插件组员 = 装配清单 − 定义级 deniedTools（R-P30），组总数 = 装配清单该插件全量；
+ * 未识别组恒在末尾。legacy plugin: 引用不参与插件组（不在装配清单即不显示）。
  */
 function buildToolGroups(
   catalog: ToolCatalogData,
   pluginTools: readonly PluginToolInfo[],
   enabledRefs: readonly string[],
+  deniedTools: string[],
 ): ToolGroupView[] {
   const known = new Set(catalog.allTools);
   const entryByName = new Map(catalog.entries.map((e) => [e.name, e]));
@@ -143,39 +139,28 @@ function buildToolGroups(
     }
   }
 
-  // 插件组：范围来自已启用引用（详细名与总数补自 usePluginTools）
-  const refsByPlugin = new Map<string, string[]>();
-  for (const ref of enabledRefs) {
-    const parsed = parsePluginRef(ref);
-    if (!parsed) continue;
-    const list = refsByPlugin.get(parsed.pluginId) ?? [];
-    list.push(ref);
-    refsByPlugin.set(parsed.pluginId, list);
-  }
+  // 插件组：组员来自工作空间装配清单（统一对话框以 deniedTools 黑名单表达禁用，
+  // 见 AgentConfigDialog 的 pluginChecked），legacy defaultTools 里的 plugin: 引用不参与。
   const toolsByPlugin = new Map<string, PluginToolInfo[]>();
   for (const tool of pluginTools) {
     const list = toolsByPlugin.get(tool.pluginId) ?? [];
     list.push(tool);
     toolsByPlugin.set(tool.pluginId, list);
   }
-  for (const [pluginId, refs] of refsByPlugin) {
-    const tools = toolsByPlugin.get(pluginId) ?? [];
-    const byFullName = new Map(tools.map((t) => [t.fullName, t]));
+  for (const [pluginId, tools] of toolsByPlugin) {
+    const enabled = tools.filter((tool) => !deniedMatch(tool.fullName, deniedTools));
+    if (enabled.length === 0) continue;
     const pluginName = tools[0]?.pluginName ?? pluginId;
-    const rows = refs.map((ref): ToolChipView => {
-      const parsed = parsePluginRef(ref);
-      const tool = byFullName.get(ref);
-      const label = tool?.toolName ?? parsed?.toolRef ?? ref;
-      return { ref, label, title: `${label} · ${ref} · 插件 ${pluginName}` };
-    });
-    const knownFullNames = new Set(tools.map((t) => t.fullName));
-    const unknownRefs = refs.filter((ref) => !knownFullNames.has(ref)).length;
     groups.push({
       key: `plugin:${pluginId}`,
       label: `插件 · ${pluginName}`,
       icon: Puzzle,
-      rows,
-      total: tools.length + unknownRefs,
+      rows: enabled.map((tool): ToolChipView => ({
+        ref: tool.fullName,
+        label: tool.toolName,
+        title: `${tool.toolName} · ${tool.fullName} · 插件 ${pluginName}`,
+      })),
+      total: tools.length,
     });
   }
 
@@ -359,6 +344,7 @@ export function AgentCapabilityCard({ item }: Props): JSX.Element | null {
           version: def?.version ?? item.version,
           hash: item.custom?.agentSystemPromptHash,
           installedAt: item.custom?.installedAt,
+          deniedTools: def?.deniedTools ?? [],
         });
       } catch (err) {
         if (!cancelled) {
@@ -403,16 +389,21 @@ export function AgentCapabilityCard({ item }: Props): JSX.Element | null {
   if (state.status !== 'ready' || catalog === null) return null;
 
   const tools = pluginTools ?? [];
-  const toolGroups = buildToolGroups(catalog, tools, state.toolRefs);
-  const knownPluginTools = new Set(tools.map((t) => t.fullName));
-  const unknownPluginRefs = state.toolRefs.filter(
-    (ref) => ref.startsWith('plugin:') && !knownPluginTools.has(ref),
+  const toolGroups = buildToolGroups(catalog, tools, state.toolRefs, state.deniedTools);
+  // R-P30 计数口径：分子 = 目录内已启用的内置工具 + 未禁用的装配插件工具 + 未识别；
+  // 分母 = 目录全集 + 装配插件工具全集 + 未识别。legacy plugin: 引用不计数。
+  const catalogSet = new Set(catalog.allTools);
+  const enabledBuiltinCount = state.toolRefs.filter(
+    (ref) => !ref.startsWith('plugin:') && catalogSet.has(ref),
+  ).length;
+  const enabledPluginCount = tools.filter(
+    (tool) => !deniedMatch(tool.fullName, state.deniedTools),
   ).length;
   const unrecognizedCount = state.toolRefs.filter(
-    (ref) => !ref.startsWith('plugin:') && !catalog.allTools.includes(ref),
+    (ref) => !ref.startsWith('plugin:') && !catalogSet.has(ref),
   ).length;
-  const totalToolCount =
-    catalog.allTools.length + tools.length + unknownPluginRefs + unrecognizedCount;
+  const enabledToolCount = enabledBuiltinCount + enabledPluginCount + unrecognizedCount;
+  const totalToolCount = catalog.allTools.length + tools.length + unrecognizedCount;
 
   const mcpChips = state.mcpRefs.map((ref) => ({
     ref,
@@ -463,7 +454,7 @@ export function AgentCapabilityCard({ item }: Props): JSX.Element | null {
       <section>
         <SectionHead
           title="工具"
-          count={`${state.toolRefs.length} / ${totalToolCount}`}
+          count={`${enabledToolCount} / ${totalToolCount}`}
           testId="cap-tool-count"
         />
         <div className="mt-1 flex flex-col gap-2">
@@ -529,6 +520,7 @@ export function AgentCapabilityCard({ item }: Props): JSX.Element | null {
           <button
             type="button"
             onClick={() => setPromptExpanded((v) => !v)}
+            aria-expanded={promptExpanded}
             className="ml-auto inline-flex items-center gap-0.5 text-xs text-accent-600 hover:underline dark:text-accent-300"
           >
             {promptExpanded ? (
@@ -556,6 +548,7 @@ export function AgentCapabilityCard({ item }: Props): JSX.Element | null {
         <button
           type="button"
           onClick={() => setTechExpanded((v) => !v)}
+          aria-expanded={techExpanded}
           className="flex w-full items-center gap-1 text-left"
         >
           {techExpanded ? (

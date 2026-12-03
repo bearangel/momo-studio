@@ -378,8 +378,9 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
 
         {isAgent && readmeBlock && <section>{readmeBlock}</section>}
 
-        {/* ── 元数据（D2：无任何行时整节隐藏——dev 源插件无 installedAt 不留空悬标题） ── */}
-        {((hasMarketplaceMeta && item.marketplace) || item.custom?.installedAt) && (
+        {/* ── 元数据（D2：无任何行时整节隐藏——dev 源插件无 installedAt 不留空悬标题；
+            agent 项的上传时间已由能力卡技术信息承载，这里不再重复） ── */}
+        {((hasMarketplaceMeta && item.marketplace) || (!isAgent && item.custom?.installedAt)) && (
         <section>
           <div className="text-xs text-tertiary mb-1">元数据</div>
           <div className="flex flex-col gap-3">
@@ -405,8 +406,8 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
               </>
             )}
 
-            {/* custom 共用：上传时间 */}
-            {item.custom?.installedAt && (
+            {/* custom 共用：上传时间（agent 项除外——技术信息里已有） */}
+            {!isAgent && item.custom?.installedAt && (
               <div>
                 <div className="text-xs text-tertiary mb-1">
                   {item.source === 'custom' ? '上传时间' : '安装时间'}

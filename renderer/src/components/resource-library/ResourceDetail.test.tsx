@@ -3,10 +3,12 @@
 //   - builtin/marketplace（含 marketplace 元数据）: README + author + 校验状态 + downloadUrl
 //   - custom MCP: command + args + env(KEY=*** 隐藏值) + installedAt
 //   - custom Skill: frontmatter + installedAt
-//   - custom Agent: systemPromptHash + installedAt + 定义预览（YAML-ish，反查 def）
+//   - custom Agent: 能力卡（模型 / 工具 / MCP / 技能 / 提示词 / 技术信息；技术信息展开后
+//     可见 systemPromptHash 与上传时间）
 // 底部按钮区按 installed / installable / removable 三态切换。
 //
-// v2.1 Task 15：内容区三段式（状态/配置预览/元数据）+ custom agent 定义预览。
+// v2.1 Task 15：内容区三段式（状态/配置预览/元数据）。
+// 2026-12-03 Task 9：agent 项改由 AgentCapabilityCard 渲染，旧 YAML 定义预览与裸哈希块删除。
 // Mock 方式遵循 TypePageShell.test.tsx 既有形态：不 vi.mock ipc/client 模块，而是在
 // 真实 jsdom window 上装 window.api 属性——ipc.client 是真实 Proxy，组件经
 // ipc.agent.list 反查 custom agent def 走真通道（momo-test-rules：mock 收窄到 IPC 边界）。
@@ -238,6 +240,8 @@ describe('ResourceDetail - 按 source 分支显示', () => {
     expect(
       within(card).getByText(new Date('2026-08-12T03:00:00.000Z').toLocaleString('zh-CN')),
     ).toBeInTheDocument();
+    // 上传时间不再在「元数据」段重复出现（agent 项由技术信息承载）
+    expect(screen.getAllByText('上传时间')).toHaveLength(1);
   });
 
   // P2 终审 Important-1 回归锁（spec §4.4）：hub 源须复用 marketplace 元数据段
