@@ -4,7 +4,7 @@
 // 搜索框（中文名/英文名双通道）+ 分类折叠分组（默认全收起）+ 组级三态勾选
 // + n/m 计数徽标；插件工具作为附加分组并入本面板——取代旧 tab 外挂
 // PluginToolsSection（修「切到 MCP/Skill 标签插件工具仍显示」bug）。
-// 消费方：CapabilityTabs 工具 tab（成员/定义编辑）、AgentCreateWizard 自定义档。
+// 消费方：CapabilityTabs 工具 tab（成员/定义编辑）。
 // 勾态语义不变：内置组 = value 绝对集合；插件组 = 受控 pluginChecked +
 // onPluginToggle(changed, on)（changed 为精确名或 plugin:<id>/* 组模式串，
 // denied/授权换算归调用方——DefinitionEditor 用 denied、MemberEditDialog 用授权）。

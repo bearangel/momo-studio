@@ -34,6 +34,15 @@ vi.mock('./MemberEditDialog', () => ({
   },
 }));
 
+// 统一配置弹窗桩：记录 mode / source，避免在面板测试里拉起整张表单
+const configDialogMock = vi.fn();
+vi.mock('./AgentConfigDialog', () => ({
+  AgentConfigDialog: (props: { mode: string; source: string; onClose: () => void }) => {
+    configDialogMock(props);
+    return <div data-testid="agent-config-dialog">{`${props.mode}:${props.source}`}</div>;
+  },
+}));
+
 // 延迟导入，确保 mock 已注册
 const { MembersPanel } = await import('./MembersPanel');
 const { useAgentStore } = await import('../../stores/agent.store');
@@ -115,6 +124,7 @@ let alertSpy: MockInstance<typeof window.alert>;
 
 beforeEach(() => {
   editDialogMock.mockReset();
+  configDialogMock.mockReset();
   loadMembersMock.mockReset().mockResolvedValue(undefined);
   startMemberMock.mockReset().mockResolvedValue(undefined);
   stopMemberMock.mockReset().mockResolvedValue(undefined);
@@ -240,19 +250,17 @@ describe('MembersPanel — 成员卡片渲染', () => {
   });
 });
 
-describe('MembersPanel — 新建智能体入口接线（2026-10-12 表单统一）', () => {
-  it('点「+ 新建智能体」→ 渲染 AgentCreateWizard（source=agentView）', async () => {
-    // 向导挂载即经 useToolCatalog 拉 tools:getCatalog——补最小 window.api 桩
-    // （进程边界），目录返回空即可（本用例不走到能力步）
-    const getCatalog = vi.fn().mockResolvedValue([]);
-    (globalThis as unknown as { window: { api: unknown } }).window.api = {
-      tools: { getCatalog },
-    };
+describe('MembersPanel — 新建智能体入口接线（2026-12-03 统一弹窗）', () => {
+  it('点「+ 新建智能体」→ 渲染 AgentConfigDialog（mode=create / source=agentView）', async () => {
     await renderLoaded();
     fireEvent.click(screen.getByRole('button', { name: '+ 新建智能体' }));
-    // 向导挂载：标题 + 步进条第 1 步（基础信息）
-    expect(await screen.findByText('新建智能体')).toBeInTheDocument();
-    expect(screen.getByText('基础信息')).toBeInTheDocument();
+
+    await waitFor(() => expect(configDialogMock).toHaveBeenCalledTimes(1));
+    expect(configDialogMock.mock.calls[0]![0]).toMatchObject({
+      mode: 'create',
+      source: 'agentView',
+    });
+    expect(await screen.findByTestId('agent-config-dialog')).toHaveTextContent('create:agentView');
   });
 });
 

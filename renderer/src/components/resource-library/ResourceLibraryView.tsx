@@ -1,7 +1,7 @@
 // renderer/src/components/resource-library/ResourceLibraryView.tsx
 // 资源库壳（spec §2.1 重设计）：TypeSidebar（Agent/MCP/Skill 二级菜单）+ TypePageShell。
 // 弹窗开关全部集中在本层；agent 专属回调和 preset/edit 逻辑自旧单页 View 平移。
-// Task 10/12/13 接线三个新弹窗；Task 14 新建智能体入口已替换为 AgentCreateWizard。
+// Task 10/12/13 接线三个新弹窗；Task 14 / 2026-12-03 新建智能体入口统一为 AgentConfigDialog。
 // P2.3 Task 1：移除网络获取模式接线（registry 安装流 / smithery 连接配置弹窗）。
 // 「启用预置库」入口已删（与列表行「启用」完全重复：同起点同终点 EnablePresetDialog，
 // 且 catalog 与 YAML 双源有漂移风险）——预置启用走列表行/详情面板，批量启用走 onboarding。
@@ -18,7 +18,6 @@ import { ConfirmDialog } from '../ui/ConfirmDialog';
 import type { AddMenuItem } from './AddMenu';
 import { RegisterMcpDialog } from '../agent/RegisterMcpDialog';
 import { UploadSkillDialog } from '../agent/UploadSkillDialog';
-import { AgentCreateWizard } from '../agent/AgentCreateWizard';
 import { AgentConfigDialog } from '../agent/AgentConfigDialog';
 import { EnablePresetDialog } from '../agent/EnablePresetDialog';
 import { findAgentDefForResource } from '../../lib/agent-def-lookup';
@@ -62,7 +61,7 @@ export function ResourceLibraryView() {
   const [configTarget, setConfigTarget] = useState<{ name: string; displayName: string } | null>(null);
   // P2.5：MCP 全字段编辑目标（null = 弹窗关）。值为 MCP 定义名（ResourceItem.slug）
   const [mcpEditTarget, setMcpEditTarget] = useState<string | null>(null);
-  // 2026-10-08 薄 fork：预置能力预览 → AgentCreateWizard 预填种子（null = 非 fork 模式）
+  // 2026-10-08 薄 fork：预置能力预览 → AgentConfigDialog create 模式的 seed（null = 非 fork 模式）
   const [forkSeed, setForkSeed] = useState<BuiltinPresetPreview | null>(null);
   // 停用确认目标（2026-10-10 披露式级联；impact null = 预查失败回落通用文案）
   const [disableTarget, setDisableTarget] = useState<{
@@ -218,7 +217,7 @@ export function ResourceLibraryView() {
     const local: AddMenuItem[] = (() => {
       if (type === 'agent') {
         return [
-          { key: 'wizard', title: '新建智能体…', hint: '分步向导：基础信息 → 提示词 → 能力 → 模型', onSelect: () => setCreateAgentOpen(true) },
+          { key: 'wizard', title: '新建智能体…', hint: '单页表单：基础信息、能力与模型', onSelect: () => setCreateAgentOpen(true) },
           { key: 'import-yaml', title: '导入 YAML 文件…', hint: 'manifest 格式，校验后注册为自定义 agent', onSelect: () => setImportYamlOpen(true) },
         ];
       }
@@ -328,8 +327,10 @@ export function ResourceLibraryView() {
         <ImportAgentYamlDialog onClose={() => setImportYamlOpen(false)} onSuccess={() => void load()} />
       )}
       {createAgentOpen && (
-        <AgentCreateWizard
-          initialDef={forkSeed ?? undefined}
+        <AgentConfigDialog
+          mode="create"
+          source="library"
+          seed={forkSeed ?? undefined}
           onClose={() => { setCreateAgentOpen(false); setForkSeed(null); void load(); }}
           onSuccess={() => void load()}
         />

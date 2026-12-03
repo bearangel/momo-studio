@@ -9,17 +9,19 @@
 //     身份 / 说明 / 提示词只读、能力面板只读，只有模型与思维模式可改；保存只写
 //     { id, modelProviderId, modelName, thinkingJson }，成功后直接 onClose。
 //     不再弹「需重启」：2026-12-02 池内配置代际起改配置不停机（裁定 R21）。
-//   - create（Task 8）：类型先占位，运行期不接线。
+//   - create（Task 8）：新建 / 复制为自定义——单页表单取代原 4 步向导；页脚按入口
+//     （agentView / library）给提示与「设为默认」复选框；成功后 agentView 自动加入成员。
 //
 // 能力面板：复用 Task 4/5 的 CapabilityPanel（面板自带页签 / 搜索 / 快速填充 / 只读态 /
 // 插件分组）；插件勾选态 = 定义未禁名单（deniedMatch 反推），切换经 computeDeniedTools
 // 换算定义级 deniedTools（语义原样自旧 DefinitionEditor）。
-import { useId, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { Smile } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import { useAgentStore } from '../../stores/agent.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { Button } from '../ui/Button';
+import { Checkbox } from '../ui/Checkbox';
 import { EmojiPicker } from '../ui/EmojiPicker';
 import { Input } from '../ui/Input';
 import { AgentFormDialog, ReadOnlyField } from './AgentFormDialog';
@@ -27,6 +29,7 @@ import { CapabilityPanel } from './CapabilityPanel';
 import { ProviderModelPicker } from './ProviderModelPicker';
 import { ThinkingOverrideControl } from './ThinkingOverrideControl';
 import { usePluginTools } from '../../lib/usePluginTools';
+import { useToolCatalog } from '../../lib/useToolCatalog';
 import {
   computeDeniedTools,
   defToCapabilities,
@@ -53,11 +56,244 @@ export type AgentConfigDialogProps =
 
 export function AgentConfigDialog(props: AgentConfigDialogProps): JSX.Element {
   if (props.mode === 'create') {
-    // create 分支由 Task 8 落地（联合类型先占位，当前无调用方）——误接线时立即暴露，
-    // 而不是静默渲染一个半成品表单。
-    throw new Error('AgentConfigDialog 的 create 模式尚未实现（Task 8）');
+    return (
+      <CreateConfigDialog
+        source={props.source}
+        seed={props.seed}
+        onClose={props.onClose}
+        onSuccess={props.onSuccess}
+      />
+    );
   }
   return <DefinitionConfigDialog mode={props.mode} def={props.def} onClose={props.onClose} />;
+}
+
+interface CreateConfigDialogProps {
+  source: 'agentView' | 'library';
+  seed?: BuiltinPresetPreview;
+  onClose: () => void;
+  onSuccess?: () => void;
+}
+
+/**
+ * create 模式（新建 / 复制为自定义）：单页表单取代原 4 步向导。
+ * 左栏 = 图标 + 名称同行 / 描述 / 模型 / 提示词（无标识符字段，提交时由名称生成）；
+ * 右栏能力面板 = 编辑态 + 快速填充，插件分组与编辑同口径（deniedTools 未禁名单）。
+ * 页脚左侧按入口给提示与「设为默认」复选框；成功链：createCustom →（agentView）加入成员 /
+ * 设默认 / 刷新定义 → onSuccess → onClose。
+ */
+function CreateConfigDialog({ source, seed, onClose, onSuccess }: CreateConfigDialogProps): JSX.Element {
+  const workspace = useWorkspaceStore((s) => s.getActive());
+  const activeWorkspaceId = useWorkspaceStore((s) => s.activeWorkspaceId);
+  const setDefaultAgent = useWorkspaceStore((s) => s.setDefaultAgent);
+  const addMember = useAgentStore((s) => s.addMember);
+  const loadDefinitions = useAgentStore((s) => s.loadDefinitions);
+  const { data: catalog } = useToolCatalog();
+  const { data: pluginTools } = usePluginTools(activeWorkspaceId);
+
+  const [name, setName] = useState(seed ? `${seed.name} 副本` : '');
+  const [description, setDescription] = useState(seed?.description ?? '');
+  const [prompt, setPrompt] = useState(seed?.systemPrompt ?? '');
+  const [iconEmoji, setIconEmoji] = useState(seed?.iconEmoji ?? '🤖');
+  const [providerId, setProviderId] = useState('');
+  const [modelName, setModelName] = useState('');
+  const [modelCapability, setModelCapability] = useState<ReasoningCapability | null>(null);
+  const [thinkingJson, setThinkingJson] = useState<ThinkingConfig | null>(null);
+  const [deniedTools, setDeniedTools] = useState<string[]>([]);
+  const [capabilities, setCapabilities] = useState<Capabilities>(() =>
+    seed
+      ? { tools: [...seed.tools], mcps: [...seed.mcps], skills: [...seed.skills] }
+      : { tools: [], mcps: [], skills: [] },
+  );
+  const [setAsDefault, setSetAsDefault] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const promptId = useId();
+
+  // 目录就绪后、用户未改动且非 fork 预填时灌入安全最小集（一次性；参照旧向导 / DefinitionEditor）
+  useEffect(() => {
+    if (!catalog || seed) return;
+    setCapabilities((cur) =>
+      cur.tools.length === 0 ? { ...cur, tools: [...catalog.safeMinimum] } : cur,
+    );
+  }, [catalog, seed]);
+
+  const pluginToolList = pluginTools ?? [];
+  // 定义级插件勾选态 = 插件候选 − 已禁名单（黑名单优先，spec §6）
+  const pluginChecked = pluginToolList
+    .map((t) => t.fullName)
+    .filter((n) => !deniedMatch(n, deniedTools));
+  const handlePluginToggle = (changed: string, on: boolean): void => {
+    const pid = changed.slice('plugin:'.length).split('/')[0] ?? '';
+    setDeniedTools((prev) =>
+      computeDeniedTools(
+        prev,
+        pid,
+        pluginToolList.filter((t) => t.pluginId === pid).map((t) => t.fullName),
+        changed,
+        on,
+      ),
+    );
+  };
+
+  async function handleCreate(): Promise<void> {
+    if (!name.trim() || !prompt.trim()) {
+      setError('名称和系统提示词不能为空');
+      return;
+    }
+    if (!providerId || !modelName.trim()) {
+      setError('请选择模型供应商与模型');
+      return;
+    }
+    if (source === 'agentView' && !workspace) {
+      setError('无激活工作空间，无法加入成员');
+      return;
+    }
+    if (!catalog) {
+      setError('工具目录加载中，请稍候再提交');
+      return;
+    }
+    // 空工具集守卫（终审 Finding 1）：只勾插件工具不算——空 defaultTools 会穿透后端
+    // SAFE_MINIMUM 兜底，运行时空 allowedTools 反而放行全部工具（与 edit 同一文案，R-P4）。
+    if (capabilities.tools.length === 0) {
+      setError('至少勾选一个工具，或点「标准」快速填充');
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      const def = await ipc.agent.createCustom({
+        name: name.trim(),
+        slug: name.trim().toLowerCase().replace(/\s+/g, '-'),
+        description: description.trim() || `自定义智能体: ${name.trim()}`,
+        systemPrompt: prompt.trim(),
+        iconEmoji,
+        scope: 'global',
+        modelProviderId: providerId,
+        modelName: modelName.trim(),
+        thinkingJson,
+        deniedTools,
+        defaultTools: capabilities.tools.map((ref) => ({ kind: 'builtin' as const, ref })),
+        defaultMcps: capabilities.mcps.map((ref) => ({ kind: 'mcp' as const, ref })),
+        defaultSkills: capabilities.skills.map((ref) => ({ kind: 'skill' as const, ref })),
+      });
+      // agentView 入口：创建成功自动加入当前 workspace；勾选「设为默认」再写默认会话
+      if (source === 'agentView' && workspace) {
+        const member = await addMember(workspace.id, def.id);
+        if (setAsDefault) {
+          await setDefaultAgent(workspace.id, member.instanceId);
+        }
+        await loadDefinitions(workspace.id);
+      }
+      onSuccess?.();
+      onClose();
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  const title = seed ? '复制为自定义智能体' : '新建智能体';
+
+  return (
+    <AgentFormDialog
+      title={title}
+      onClose={onClose}
+      left={
+        <>
+          <div className="flex items-end gap-2">
+            <EmojiPicker variant="square" label="图标" value={iconEmoji} onChange={setIconEmoji} />
+            <div className="min-w-0 flex-1">
+              <Input label="名称" value={name} onChange={(e) => setName(e.target.value)} placeholder="如：代码审查员" />
+            </div>
+          </div>
+          <Input
+            label="描述"
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+            placeholder="一句话说明这个智能体做什么"
+          />
+          <ProviderModelPicker
+            providerId={providerId}
+            modelId={modelName}
+            onProviderChange={setProviderId}
+            onModelChange={(id) => {
+              setModelName(id);
+              setThinkingJson(null);
+            }}
+            onModelInfo={(m) => setModelCapability(m?.reasoning ?? null)}
+          />
+          <ThinkingOverrideControl
+            capability={modelCapability}
+            value={thinkingJson}
+            onChange={setThinkingJson}
+          />
+          <div className="flex min-w-0 flex-1 flex-col gap-1">
+            <label htmlFor={promptId} className="text-sm leading-[21px] text-secondary">
+              系统提示词
+            </label>
+            <textarea
+              id={promptId}
+              value={prompt}
+              onChange={(e) => setPrompt(e.target.value)}
+              placeholder="你是一名资深审查员..."
+              rows={8}
+              className="min-h-[150px] flex-1 resize-y rounded-md border border-subtle bg-surface-2 px-3 py-2 text-[13px] leading-[19.5px] text-primary focus:border-focus focus:outline-none"
+            />
+          </div>
+        </>
+      }
+      right={
+        <CapabilityPanel
+          mode="edit"
+          quickFill
+          value={capabilities}
+          onChange={setCapabilities}
+          workspaceId={activeWorkspaceId ?? undefined}
+          pluginTools={pluginToolList}
+          pluginChecked={pluginChecked}
+          onPluginToggle={handlePluginToggle}
+        />
+      }
+      footer={
+        <>
+          <div className="mr-auto flex min-w-0 flex-col gap-1 self-center">
+            {error && <span className="text-sm text-status-error">{error}</span>}
+            {source === 'agentView' ? (
+              workspace && (
+                <>
+                  <span className="text-xs text-tertiary">
+                    创建后自动加入「{workspace.name}」
+                  </span>
+                  <div className="flex items-center gap-3">
+                    <Checkbox
+                      label="设为默认会话智能体"
+                      checked={setAsDefault}
+                      onChange={(e) => setSetAsDefault(e.target.checked)}
+                    />
+                    {workspace.defaultAgentInstanceId && (
+                      <span className="text-xs text-status-warning">将替换现有默认</span>
+                    )}
+                  </div>
+                </>
+              )
+            ) : (
+              <span className="text-xs text-tertiary">
+                仅创建全局定义；加入具体工作空间请在「智能体成员」面板点「+ 添加智能体」
+              </span>
+            )}
+          </div>
+          <Button variant="ghost" type="button" onClick={onClose} disabled={saving}>
+            取消
+          </Button>
+          <Button type="button" onClick={() => void handleCreate()} disabled={saving}>
+            {saving ? '创建中…' : '创建'}
+          </Button>
+        </>
+      }
+    />
+  );
 }
 
 interface DefinitionConfigDialogProps {

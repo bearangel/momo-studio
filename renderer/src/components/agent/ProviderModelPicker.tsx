@@ -19,7 +19,7 @@
 //     且不代发 onModelChange('')——绑定值归父组件所有，不静默清空。
 //   - D5（预览 S3 after）：providers 为空 → 双下拉禁用（供应商显示「暂无供应商」）
 //     + warning 提示块 + 底部「去设置创建供应商」链接（openProviderSettings 切
-//     视图即卸载宿主弹窗——EnablePresetDialog / AgentCreateWizard 均在视图分支内）
+//     视图即卸载宿主弹窗——EnablePresetDialog / AgentConfigDialog 均在视图分支内）
 import { useEffect, useRef, useState } from 'react';
 import { CircleAlert, Info, RefreshCw } from 'lucide-react';
 import { ipc } from '../../ipc/client';

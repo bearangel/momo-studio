@@ -3,8 +3,7 @@
 // 图标 emoji 选择器（2026-10-11 P1 预览批准稿）：触发器显示当前 emoji，
 // 点击展开分类网格（emoji-presets.ts：6 类 × 16），点选即填。
 //
-// 取代 4 处 agent/team 表单的「图标」裸文本输入框（CreateAgentDialog /
-// TeamDialog / DefinitionEditor / AgentCreateWizard）——iconEmoji 数据契约
+// 取代 agent/team 表单的「图标」裸文本输入框（TeamDialog / AgentConfigDialog）——iconEmoji 数据契约
 // 不变（仍是 string），仅采集 UI 从自由输入改为预设选择。
 //
 // 弹层定位（溢出 bug 修复）：portal 到 document.body + position:fixed，

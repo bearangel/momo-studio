@@ -5,8 +5,8 @@
 // 移出工作空间）。移出被 leader 守卫拦截时 alert blockedTeams 团队名。
 // 「编辑」→ MemberEditDialog（API key + 能力覆盖统一弹窗；关闭时刷新成员列表，
 // 因 setMemberDeltas 不像 updateMemberApiKey 那样内部刷新）。
-// 「+ 新建智能体」→ AgentCreateWizard（source='agentView'，创建成功自动加入当前 ws；
-// 2026-10-12 表单统一——原 CreateAgentDialog 已删除，向导是唯一创建表单）。
+// 「+ 新建智能体」→ AgentConfigDialog（mode='create' / source='agentView'）——创建成功
+// 自动加入当前 ws，可选设默认（2026-12-03 统一弹窗取代 4 步向导 AgentCreateWizard）。
 // 「+ 添加智能体」→ AddAgentDialog（Bug 3：移出后可重新加入）。
 // v2.1 P3：token 全量语义化；🤖/⭐/▶/⏸ → Bot/Star/Play/Pause lucide（iconEmoji 用户数据豁免）。
 // 2026-10-22 卡片化流式布局（P1 预览 .omo/previews/agent-members-cards.html 已批准）：
@@ -20,7 +20,7 @@ import { useAgentStore } from '../../stores/agent.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { useSessionStore } from '../../stores/session.store';
 import { MemberEditDialog } from './MemberEditDialog';
-import { AgentCreateWizard } from './AgentCreateWizard';
+import { AgentConfigDialog } from './AgentConfigDialog';
 import { AddAgentDialog } from './AddAgentDialog';
 import { Button } from '../ui/Button';
 import { EmptyState } from '../ui/EmptyState';
@@ -111,7 +111,9 @@ export function MembersPanel() {
         )}
       </div>
 
-      {createOpen && <AgentCreateWizard source="agentView" onClose={() => setCreateOpen(false)} />}
+      {createOpen && (
+        <AgentConfigDialog mode="create" source="agentView" onClose={() => setCreateOpen(false)} />
+      )}
       {addOpen && <AddAgentDialog onClose={() => setAddOpen(false)} />}
       {editingMember && (
         <MemberEditDialog
