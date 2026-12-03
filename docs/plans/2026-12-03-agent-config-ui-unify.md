@@ -17,7 +17,7 @@
 - renderer 只用语义 token（`bg-surface-*` / `text-secondary` / `border-subtle` / `bg-surface-active` / `text-accent-600 dark:text-accent-300` / `text-status-warning`），禁标准 Tailwind 色阶、禁 inline 颜色、禁 emoji 作图标（lucide；密集行 14px / 1.75）。目录自带的 `categoryEmoji` 是数据字段，仅作图标映射查不到时的回退。
 - 单测贴源：`Foo.test.tsx` 与 `Foo.tsx` 同目录；跑单文件 `cd renderer && npx pnpm@9.0.0 vitest run <path>`；全量 `cd renderer && npx pnpm@9.0.0 vitest run`（后面什么都不加）。
 - 行为锁迁移原则：**保留每一条行为锁，只换查询方式**；删一个旧测试文件前，对照附录 A 的迁移表逐条落到新位置。mock 不得简化运行时语义（沿用各旧测试的 IPC 边界桩：`(globalThis).window.api` 注入或 `vi.mock('../../ipc/client')`）。
-- 预览定值是合同（rev2「定值清单」）：弹窗宽 840；左栏 264、栏间距 20；面板 `flex: 0 0 628px; min-height: 0`、内边距 12、圆角 8、`border-subtle`、`bg-canvas`；目录宽 148、项高 28；名牌 28 高 / 13px 字 / 圆角 4；分组行组头高 28、组间距 12；说明条内边距 8 / 10；搜索框高 30；页脚按钮高 36。发现定值不合理 → 回预览门禁，不得静默改值。
+- 预览定值是合同（rev2「定值清单」）：弹窗宽 840；左栏 264、栏间距 20；面板 `flex: 0 1 628px; min-height: 0`（`shrink` 不是 `shrink-0`，R-P15）、内层网格 `grid-rows-[minmax(0,1fr)]`（R-P16）、内边距 12、圆角 8、`border-subtle`、`bg-canvas`；目录宽 148、项高 28；名牌 28 高 / 13px 字 / 圆角 4；分组行组头高 28、组头→名牌 12px、组间 12px；说明条内边距 8 / 10；搜索框高 30；页脚按钮高 36。发现定值不合理 → 回预览门禁，不得静默改值。
 - 文案（逐字）：页脚说明行「派发、追问、交回结果、提问、报告失败由平台按角色自动提供，无需配置。」；空态「尚未注册任何 MCP（去 Marketplace → + 添加 MCP）」「尚未安装任何技能」「无匹配工具」「未启用任何工具」；override 图例「无标记 = 跟随默认（定义 + 工作空间）；虚线 = 默认启用但已在此移除；右上 + = 本成员追加」；未识别提示「另有 N 个未识别的工具引用（保存时保留原样）」。
 - Conventional Commits（`feat:` / `refactor:` / `test:` / `docs:`），每个任务至少一个提交。
 
@@ -178,7 +178,7 @@
     {marker === 'added' && <i aria-hidden className="marker-plus">+</i>}
   </label>
   ```
-  样式（token，按预览定值）：基线 `inline-flex h-7 items-center gap-1 rounded border px-[9px] pl-1.5 text-[13px] leading-none whitespace-nowrap`；未选 `border-strong text-secondary`；已选 `border-accent-300 bg-surface-active text-accent-600 dark:text-accent-300`；box 12px `rounded-[3px] border border-strong`，已选 `border-accent-500 bg-accent-500 text-inverse`；`marker-removed` → `border-dashed text-tertiary`；只读 / `sm` → `h-[22px] bg-surface-2 px-2 text-xs text-primary`（只读无边框）；`marker-plus` → 12px 圆形 `bg-accent-500 text-inverse`。输入框必须留在无障碍树（`opacity-0` + 1px）。
+  样式（token，按预览定值）：基线 `inline-flex h-7 items-center gap-1 rounded border px-[9px] pl-1.5 text-[13px] leading-none whitespace-nowrap`；未选 `border-strong text-secondary`；已选 `border-accent-300 bg-surface-active text-accent-600 dark:text-accent-300`；box 12px `rounded-[3px] border border-strong`，已选 `border-accent-500 bg-accent-500 text-inverse`；`marker-removed` → `border-dashed text-tertiary`；`marker-plus` → 12px 圆形 `bg-accent-500 text-inverse`。**尺寸与只读正交（裁定 R-P1）**：尺寸只由 `size` 决定——`md`（缺省）= 28 高 / 13px（面板，含只读态），`sm` = 22 高 / 12px（仅详情卡）；只读（不传 `onChange`）只管外观——无勾选框、`border-transparent bg-surface-2 px-2 text-primary`（原「只读 / `sm` 同一档」的措辞作废）。输入框必须留在无障碍树（`opacity-0` + 1px）。
 - [ ] **Step 5: 跑测试确认通过** — Run: 同 Step 3 — Expected: PASS
 - [ ] **Step 6: Commit** — `git commit -am "feat(agent): 名牌原子件 CapabilityChip 与分类图标映射"`
 
@@ -281,18 +281,18 @@
 - [ ] **Step 3: 跑测试确认失败** — Run: `cd renderer && npx pnpm@9.0.0 vitest run src/components/ui/Segmented.test.tsx src/components/agent/CapabilityPanel.test.tsx` — Expected: FAIL
 - [ ] **Step 4: 实现** — `SegmentedOption<T>.label: ReactNode`。面板根节点与结构固定（类名按预览定值）：
   ```tsx
-  <div className="flex min-h-0 shrink-0 grow-0 basis-[628px] flex-col gap-2.5 rounded-lg border border-subtle bg-canvas p-3">
+  <div className="flex min-h-0 shrink grow-0 basis-[628px] flex-col gap-2.5 rounded-lg border border-subtle bg-canvas p-3">
     <Segmented … />                                   {/* 页签：计数字号 11.5px、text-tertiary */}
     {quickFill && mode !== 'readonly' && <div className="flex items-center gap-1.5">…</div>}
     <div className="flex h-[30px] items-center gap-1.5 rounded-md border border-subtle bg-surface-2 px-2">…搜索…</div>
-    <div className="grid min-h-0 flex-1 grid-cols-[148px_minmax(0,1fr)] gap-3">
+    <div className="grid min-h-0 flex-1 grid-cols-[148px_minmax(0,1fr)] grid-rows-[minmax(0,1fr)] gap-3">
       <div role="tablist" aria-label="工具分组" aria-orientation="vertical" className="min-h-0 overflow-y-auto …">目录</div>
       <div role="tabpanel" className="flex min-h-0 flex-col gap-2.5">头行 + 名牌区（min-h-0 overflow-y-auto）+ 说明条（shrink-0）</div>
     </div>
     <p className="text-[11.5px] leading-4 text-tertiary">底部说明行</p>
   </div>
   ```
-  要点：① 目录条目 `role=tab` + `aria-selected`，`onKeyDown` 处理方向键；② 内容区头 = 三态全选框（原生 checkbox，`ref` 设 `indeterminate`）+ 分类图标（`categoryIcon(label) ?? group.emoji`）+ 组名 +「N 个工具 · 已启用 M」；③ 名牌区 `flex flex-wrap gap-1.5`；④ 搜索态：目录首条「全部结果 N/M」，内容区按命中组渲染「分组行」= 组头在上、命中名牌在下，组间距 12；⑤ 说明条焦点：`useState<string | null>`，名牌 `onPointerEnter` / `onFocus` 设为该行，为 null 时取本组第一个已启用行，再退第一行；⑥ 快速填充经 `applyQuickFill`，`aria-pressed` = 当前内置勾选与该档集合相等；⑦ 插件勾选态只读 `pluginChecked`，变化只经 `onPluginToggle`；⑧ 未识别提示放在目录列末尾。
+  要点：① 目录条目 `role=tab` + `aria-selected`，`onKeyDown` 处理方向键；② 内容区头 = 三态全选框（原生 checkbox，`ref` 设 `indeterminate`）+ 分类图标（`categoryIcon(label) ?? group.emoji`）+ 组名 +「N 个工具 · 已启用 M」；③ 名牌区 `flex flex-wrap gap-1.5`；④ 搜索态：目录首条「全部结果 N/M」，内容区按命中组渲染「分组行」= 组头在上、命中名牌在下，组间距 12；⑤ 说明条焦点：`useState<string | null>`，名牌 `onPointerEnter` / `onFocus` 设为该行，为 null 时取本组第一个已启用行，再退第一行；⑥ 快速填充经 `applyQuickFill`，`aria-pressed` = 当前内置勾选与该档集合相等；⑦ 插件勾选态只读 `pluginChecked`，变化只经 `onPluginToggle`；⑧ 未识别提示放在目录列末尾。面板根为 `flex: 0 1 628px`——`shrink` 不是 `shrink-0`，矮窗口要能收缩（R-P15）；内层网格写 `grid-rows-[minmax(0,1fr)]`，行高受面板高度约束（R-P16）。
 - [ ] **Step 5: 跑测试确认通过** — Run: 同 Step 3 — Expected: PASS
 - [ ] **Step 6: Commit** — `git commit -am "feat(agent): 能力面板 CapabilityPanel（工具页签：分组目录 + 名牌 + 说明条）"`
 
@@ -511,7 +511,7 @@
 - Modify: `AGENTS.md`（项目概述加一条；关键文档加一行；测试计数行追加）
 
 - [ ] **Step 1: 启动 dev** — Run: `npx pnpm@9.0.0 dev` — Expected: App 起来
-- [ ] **Step 2: 定值核对（属性级）** — 打开「编辑智能体定义」，DevTools 按 rev2 定值清单逐项 `getComputedStyle` / `getBoundingClientRect`，结果填进矩阵「验收回填」：弹窗宽 840；左栏宽 264、栏间距 20；面板高 628、内边距 12、圆角 8；目录宽 148、目录项高 28；名牌高 28、字号 13；搜索框高 30；页脚按钮高 36；切到 MCP 页签后面板高度仍为 628。
+- [ ] **Step 2: 定值核对（属性级）** — 打开「编辑智能体定义」，DevTools 按 rev2 定值清单逐项 `getComputedStyle` / `getBoundingClientRect`，结果填进矩阵「验收回填」：弹窗宽 840；左栏宽 264、栏间距 20；面板高 628（`flex: 0 1 628px`，R-P15）、内边距 12、圆角 8；目录宽 148、目录项高 28；名牌高 28、字号 13；分组行组头→名牌 12px、组间 12px（工具页签单组视图另有名牌滚动区顶部 6px 内边距，视觉合计 16px，R-P21）；搜索框高 30；页脚按钮高 36；切到 MCP 页签后面板高度仍为 628。
 - [ ] **Step 3: 真机行为核对 + 明暗截图** — 编辑（搜索「任务」看目录过滤与「全部结果」）→ MCP / 技能页签 → 配置预置（只读）→ 新建（快速填充「标准」高亮；页脚提示 + 复选框）→ 成员编辑（虚线 / + 标记）→ 详情（custom / 预置已启用 / 预置未启用）；每步明亮与暗黑各截一张，与 rev2 对应帧并排贴进矩阵。
 - [ ] **Step 4: 矮窗口检查（600 高）** — 窗口高调到 600：右栏面板高 ≤ 可用高度、目录可滚、说明条与「保存」可达、左栏可独立滚动；截图。
 - [ ] **Step 5: 文档** — `design-system.md` 登记；`AGENTS.md` 三处更新（测试计数用 Step 10.4 记下的数）。

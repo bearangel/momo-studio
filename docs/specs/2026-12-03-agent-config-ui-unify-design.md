@@ -4,6 +4,8 @@
 > 范围：纯 renderer 展示层重组，主进程、IPC、数据库、能力合并与 spawn 一行不改。
 > 文中「用户裁定」= 用户明确决定；「设计者裁定」= 设计者替用户决定，用户可否决（汇总见附录 A）。
 > 预览（`.omo` 已 gitignored，不入库）：第一版 `2026-12-03-agent-config-ui.html`（选型用，含现状 before / A / B / U1 / U2）；定稿 `2026-12-03-agent-config-ui-b-rev2.html`（**落码合同**，含定值清单）。消费面矩阵：`.omo/feature-matrices/2026-12-03-agent-config-ui.md`。
+>
+> **实施期修订**：执行中的裁定逐条记在台账 `.superpowers/sdd/2026-12-03-agent-config-ui-unify/progress.md`，编号 **R-P1–R-P32**（与本文附录 A / B 的 U1–U5、R1–R25 并列，后续读者以台账为准查裁定理由）。与正文原本口径不同的几处已就地更正：R24 面板 `flex: 0 1 628px`（R-P15）+ 内层网格 `grid-rows-[minmax(0,1fr)]`（R-P16）、§8 分组行组头→名牌 12px（R-P20 更正）、§3.6 详情卡按源失败分级与插件组口径（R-P29 / R-P30 / R-P31）。
 
 ## 0. 一句话
 
@@ -128,9 +130,9 @@ DOM 形状沿用现有勾选行：`<label class="chip"><input type="checkbox" ar
 ### 3.3 弹窗壳与滚动（`AgentFormDialog`）
 
 - `Dialog` `width={840}`（窗口最小宽 960，两侧各余 60）。`bodyClassName="flex flex-col overflow-hidden min-h-0"`——body 不再整体滚动。
-- 两栏容器：`flex-1 min-h-0 grid grid-cols-[264px_minmax(0,1fr)] gap-5`。**用 flex 收缩而不是 `h-full`**：Dialog 的高度来自 `max-h`（不定高），百分比高度解析不到会让内层不滚而被裁掉。
+- 两栏容器：`flex-1 min-h-0 grid grid-cols-[264px_minmax(0,1fr)] grid-rows-[minmax(0,1fr)] gap-5`。**用 flex 收缩而不是 `h-full`**：Dialog 的高度来自 `max-h`（不定高），百分比高度解析不到会让内层不滚而被裁掉；`grid-rows-[minmax(0,1fr)]` 让行高受容器高度约束，不被内容撑开。
 - 左栏、目录、名牌区各自 `min-h-0 overflow-y-auto`：内容超过可视上限时**只有所在区域滚动**；窗口矮于约 700px（如最小高 600）时三区各自内滚、互不拖累。
-- 右栏面板固定 `flex: 0 0 628px; min-height: 0`（628 = 15 个目录条目时的实测高度）：**面板永不随内容增高**——切页签 / 搜索不跳高（搜索 433 / MCP 467 / 技能 547 都保持 628）；目录超过约 15 条时目录区内滚、名牌超过约 12 行时名牌区内滚；矮窗口里面板随可用高度收缩（所以不能用 `min-height`——`min-height` 会压过 Dialog 的 `max-height`，把面板底部裁掉）（评审后裁定 R24，执行时修订）。
+- 右栏面板 `flex: 0 1 628px; min-height: 0`（628 = 15 个目录条目时的实测高度；`shrink` 不是 `shrink-0`——矮窗口面板要能随可用高度收缩，裁定 R-P15）：**面板永不随内容增高**——切页签 / 搜索不跳高（搜索 433 / MCP 467 / 技能 547 都保持 628）；目录超过约 15 条时目录区内滚、名牌超过约 12 行时名牌区内滚；矮窗口里面板随可用高度收缩（所以不能用 `min-height`——`min-height` 会压过 Dialog 的 `max-height`，把面板底部裁掉）。面板内层网格（目录 | 内容）显式写 `grid-rows-[minmax(0,1fr)]`，行高受面板高度约束（裁定 R-P16；与 §3.3 外层网格同款防线）。（评审后裁定 R24，执行时修订）
 - 页脚固定（取消 / 保存）。新建时页脚左侧：提示「创建后自动加入「{工作空间名}」」+ `Checkbox`「设为默认会话智能体」+ 已有默认时的警示「将替换现有默认」。
 - 实测（真实渲染，上限 840）：编辑 772px、配置预置 795px、新建 760px、成员编辑 750px；高度由目录行数决定，与当前分组无关。
 
@@ -215,12 +217,22 @@ deriveOverrideMarkers(args: {
 | 定义 | `findAgentDefForResource(await ipc.agent.list(), item)`（§3.4.5）：custom / marketplace / hub / smithery / plugin 来源命中定义行即走定义口径（R23）；查不到定义 → 不出卡，维持现状（README + 元数据） | `ipc.resource.previewBuiltinPreset(slug)`（`tools` / `mcps` / `skills` / `systemPrompt`） |
 | 模型 | 定义行 | 已启用（`agent.list()` 里有 `id === 'builtin-' + slug` 的行）→ 模型卡；否则「未配置（启用时选择）」 |
 | 工具中文名 / 分组 | `useToolCatalog()`：按目录 `entries` 归类、按 `categories` 顺序排 | 同左 |
-| 插件工具（`plugin:` 前缀） | `usePluginTools(activeWorkspaceId)`：名牌 = `toolName`，组「插件 · {pluginName}」 | 同左 |
+| 插件工具（`plugin:` 前缀） | `usePluginTools(activeWorkspaceId)`：名牌 = `toolName`，组「插件 · {pluginName}」；组员 = 装配清单 − `deniedTools`（R-P30） | 同左 |
 | MCP / 技能显示名 | `ipc.resource.list({ type, workspaceId })` 的 slug → `name`；查不到回退 slug | 同左 |
 
 版式（384px 面板，自上而下）：描述 → 状态徽标行（不变）→ **模型**卡（供应商 · 模型 / 思维模式）→ **工具 n / 总数**：每组一行「图标 组名 已启用 / 总数」+ 该组已启用名牌 → **MCP n**、**技能 n** 名牌 → **系统提示词**：默认两行截断 +「展开」切换全文 → **技术信息**折叠行（展开 = 标识符 · 提示词哈希（custom）· 版本 · 上传 / 安装时间）。页脚按钮不变（custom：编辑 / 发布 / 删除；builtin 未启用：启用 / 复制为自定义；builtin 已启用：停用 / 复制为自定义 / 配置 / 已启用标记）。没有 MCP / 技能时该区显示「无」。预置未启用时模型卡为虚线「未配置 · 启用时选择模型」。
 
 取不到中文名 / 显示名的引用：回退显示 ref 本身（仍算已启用，照常列出）。不在目录里的工具 ref 归入末尾「未识别」组。
+
+**插件组口径**（R-P30）：组员 = `usePluginTools` 装配清单 − `deniedTools`（`deniedMatch`，支持 `plugin:<id>/*` 组模式）；`defaultTools` 里声明但未装配的 `plugin:` 引用运行时不可用，不算已启用（归「未识别」或忽略）。工具区计数：「已启用 / 总数」的分子 = 目录内已启用内置 + 已启用插件 + 未识别，分母 = 目录内置总数 + 装配插件工具总数 + 未识别数。旧形态（`plugin:` 引用写在 `defaultTools`）仅作 legacy 输入，不再决定展示。
+
+**数据源失败按源分级**（R-P29 / R-P31，取代「任一数据源失败 → 整卡错误行」的一刀切）：
+
+| 失败项 | 表现 |
+|---|---|
+| 定义行查询（`ipc.agent.list`）/ 预置预览（`previewBuiltinPreset`）/ 工具目录（`useToolCatalog`） | 整卡错误行「能力信息加载失败：…」，不崩面板 |
+| MCP / 技能名字查询（`ipc.resource.list`） | 回退显示 slug（名字查询失败 ≠ 卡不可渲染） |
+| 插件装配清单（`plugin.listAssembledTools`） | 不渲染插件组（装配未知，不猜），卡片其余部分照常 |
 
 ## 4. 不变项（契约）
 
@@ -263,7 +275,7 @@ deriveOverrideMarkers(args: {
 
 ## 8. 预览定值清单
 
-以 `2026-12-03-agent-config-ui-b-rev2.html` 的「定值清单」一节为准（弹窗 840 / 栏 264 + 516 / 间距 20；面板内边距 12；目录宽 148、项高 28；名牌 28 / 13 / 圆角 4；分组行组头高 28、组间距 12；说明条 8 / 10；搜索框 30；页脚按钮 36；分类图标 14 / 1.75 及映射表）。实现中发现定值不合理 → 回预览门禁，不得静默改值。
+以 `2026-12-03-agent-config-ui-b-rev2.html` 的「定值清单」一节为准（弹窗 840 / 栏 264 + 516 / 间距 20；面板内边距 12；目录宽 148、项高 28；名牌 28 / 13 / 圆角 4；分组行组头高 28、组头→名牌 12px（R-P20 更正后口径）、组间 12px；说明条 8 / 10；搜索框 30；页脚按钮 36；分类图标 14 / 1.75 及映射表）。实现中发现定值不合理 → 回预览门禁，不得静默改值。
 
 ## 9. 工作量
 
@@ -307,5 +319,5 @@ deriveOverrideMarkers(args: {
 | R21 | **configure 模式保存后不弹「待重启」** | `agent:updateDefinition` 处理器写库后对在线成员池内重配置（`ipc.handlers.ts:244-292`，2026-12-02 起）；`EnablePresetDialog.test.tsx` 无用例锁该提示 |
 | R22 | 成员编辑的待重启提示**原样保留**（含过时的模型分支），收窄条件另立任务 | `MemberEditDialog.test.tsx:318-389` 有回归锁；`setMemberDeltas` 仍只写库（`ipc.handlers.ts:415-417`），deltas 变更确需重启 |
 | R23 | 详情卡覆盖**市场 / hub / smithery 已安装**的智能体（查得到定义行即出卡） | 它们正是「配置」入口的对象，配置弹窗里看得见能力、详情里看不见会割裂；矩阵行 7 已同步 |
-| R24 | 右栏面板固定 `flex-basis: 628px` + `min-height: 0`（不用 `min-height`），切页签 / 搜索不跳高，矮窗口可收缩 | rev2 实测：工具 628 / 搜索 433 / MCP 467 / 技能 547；CSS 里 `min-height` 压过 `max-height`，矮窗口会裁掉面板底部 |
+| R24 | 右栏面板 `flex: 0 1 628px`（`shrink`，不是 `shrink-0`）+ `min-height: 0`（不用 `min-height`），内层网格 `grid-rows-[minmax(0,1fr)]`；切页签 / 搜索不跳高，矮窗口可收缩 | rev2 实测：工具 628 / 搜索 433 / MCP 467 / 技能 547；CSS 里 `min-height` 压过 `max-height`，矮窗口会裁掉面板底部；`shrink-0` 在矮窗口不收缩（实施期 R-P15 / R-P16，2026-12-03 更正） |
 | R25 | 详情卡补充状态（插件组、未识别引用、预置已启用 / 未启用、空 MCP「无」）已补进 rev2 第 8 节；**T6 开工前需用户过目**（P1 门禁） | 第一版只画了 custom 一种；`momo-ui-preview-rules` |
