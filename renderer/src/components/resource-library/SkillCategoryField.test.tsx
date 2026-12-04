@@ -825,7 +825,7 @@ describe('SkillCategoryField — 无草稿高亮跟随 value（M2 微调轮）',
 // 过了宏任务才失焦）照常提交。值经 fireEvent.change 进草稿（组字期的 input 事件
 // 同形），composition 事件用 testing-library 的 compositionStart / compositionEnd。
 describe('SkillCategoryField — 组字失焦不提交（D1 修复轮）', () => {
-  it('组字中 → compositionend → 同一任务内 blur（Chromium 形态）：拼音不提交、还原为 value、下拉收起', () => {
+  it('组字中 → compositionend → 同一任务内 blur（Chromium 形态）：拼音不提交、还原为 value、下拉收起', async () => {
     const { input, onChange } = renderField({ value: '数据库' });
     act(() => {
       input.focus();
@@ -840,9 +840,15 @@ describe('SkillCategoryField — 组字失焦不提交（D1 修复轮）', () =>
     expect(onChange).not.toHaveBeenCalled(); // shujuku 不得成为分类
     expect(input.value).toBe('数据库'); // 还原为 value
     expect(screen.queryByRole('listbox')).toBeNull(); // 下拉收起
-    // 还原之后再失焦（标记已被宏任务清掉）也不提交（草稿已不在）
+    // 还原之后过宏任务（「刚结束」标记清掉）→ 重新输入再失焦：照常提交——守卫只挡
+    // 当次，不误伤后续正常输入（N5：原尾部断言在此处空转，重写成有牙形态）
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    fireEvent.change(input, { target: { value: '爬虫' } });
     fireEvent.blur(input);
-    expect(onChange).not.toHaveBeenCalled();
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith('爬虫');
   });
 
   it('用户确认过的组字（compositionend 之后过了一个宏任务再失焦）：照常提交上屏文本', async () => {
@@ -863,7 +869,7 @@ describe('SkillCategoryField — 组字失焦不提交（D1 修复轮）', () =>
     expect(screen.queryByRole('listbox')).toBeNull();
   });
 
-  it('组字中直接 blur（无 compositionend 的形态）：不提交、还原', () => {
+  it('组字中直接 blur（无 compositionend 的形态）：不提交、还原；此后正常输入照常提交（组字态不滞留，N2）', () => {
     const { input, onChange } = renderField({ value: '数据库' });
     act(() => {
       input.focus();
@@ -874,25 +880,49 @@ describe('SkillCategoryField — 组字失焦不提交（D1 修复轮）', () =>
     expect(onChange).not.toHaveBeenCalled();
     expect(input.value).toBe('数据库');
     expect(screen.queryByRole('listbox')).toBeNull();
+    // 组字态不得滞留（N2）：守卫还原后正常输入 → 失焦照常提交——isComposingRef
+    // 若在守卫里不复位，这里的提交会被堵掉（先红后绿锁住 N2 的复位行为）
+    fireEvent.change(input, { target: { value: '爬虫' } });
+    fireEvent.blur(input);
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith('爬虫');
   });
 
-  it('卸载后定时器不泄漏：组字刚结束即卸载，推进宏任务不抛、不产生状态更新告警', async () => {
-    const onChange = vi.fn();
-    const view = render(<SkillCategoryField value="数据库" onChange={onChange} candidates={CANDIDATES} />);
-    const input = screen.getByRole('textbox') as HTMLInputElement;
+  it('守卫先后：窗口失活时即便组字态在场也先走失活分支——草稿保留、不还原（合同第 4 条，N4）', () => {
+    const { input, onChange } = renderField({ value: '数据库' });
     act(() => {
       input.focus();
     });
     fireEvent.compositionStart(input);
     fireEvent.change(input, { target: { value: 'shujuku' } });
-    fireEvent.compositionEnd(input); // 「刚结束」定时器已排
-    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    view.unmount(); // 卸载应清掉定时器
-    await act(async () => {
-      await new Promise((resolve) => setTimeout(resolve, 0));
-    });
-    expect(errorSpy).not.toHaveBeenCalled();
-    errorSpy.mockRestore();
+    const hasFocusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+    fireEvent.blur(input);
+    hasFocusSpy.mockRestore();
+    expect(onChange).not.toHaveBeenCalled();
+    expect(input.value).toBe('shujuku'); // 草稿保留（守卫换序会走 revert → 回 value，此处即红）
+    expect(screen.getByRole('listbox')).toBeTruthy(); // 下拉也未收
+  });
+
+  it('卸载后定时器不泄漏：组字刚结束即卸载，排着的宏任务定时器被清掉（N3：getTimerCount 归零）', () => {
+    vi.useFakeTimers();
+    try {
+      const onChange = vi.fn();
+      const view = render(<SkillCategoryField value="数据库" onChange={onChange} candidates={CANDIDATES} />);
+      const input = screen.getByRole('textbox') as HTMLInputElement;
+      act(() => {
+        input.focus();
+      });
+      fireEvent.compositionStart(input);
+      fireEvent.change(input, { target: { value: 'shujuku' } });
+      // 环境里可能有别的定时器（RTL / React 排的），取基线做相对断言
+      const baseline = vi.getTimerCount();
+      fireEvent.compositionEnd(input); // 「刚结束」定时器已排
+      expect(vi.getTimerCount()).toBe(baseline + 1); // 前提：我们的定时器确实在册
+      view.unmount(); // 卸载应清掉定时器
+      expect(vi.getTimerCount()).toBe(baseline); // 有牙：删掉卸载清理（clearTimeout effect）此断言即红
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

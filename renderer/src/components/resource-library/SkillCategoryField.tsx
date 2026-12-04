@@ -248,6 +248,10 @@ export function SkillCategoryField({
   const handleBlur = (): void => {
     if (!document.hasFocus()) return;
     if (isComposingRef.current || justEndedRef.current) {
+      // 组字态不活着走出失焦（N2）：「组字中直接 blur、无 compositionend」的形态下
+      // 不复位，会把之后所有页内失焦堵成不提交。Chromium 上失焦必先发 compositionend，
+      // 该形态当下不可达，此处是健壮性兜底；「刚结束」标记随宏任务自清，不用管
+      isComposingRef.current = false;
       revert();
       return;
     }

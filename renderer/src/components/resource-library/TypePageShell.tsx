@@ -395,7 +395,9 @@ export function TypePageShell({ type, addItems, onInstall, onEditAgent, onOpenPr
             )}
             {middleCategories.map((name) => (
               <option key={name} value={name}>
-                {/* D5 修复轮：超长分类名按码点截到前 10 + 「…」，计数留在末尾；value 仍是全名 */}
+                {/* D5 修复轮（评审前修正）：超长分类名按显示宽度截——总单位 ≤ 14 原样，
+                    超过截到累计 ≤ 13 单位 + 「…」（码点 ≥ U+2E80 记 2、其余记 1），
+                    计数留在末尾；value 仍是全名 */}
                 {categoryFilterOptionLabel(name, categoryCounts.get(name) ?? 0)}
               </option>
             ))}
