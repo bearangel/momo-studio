@@ -12,8 +12,9 @@
 //   - resolveResourceById 合法 id 反查
 //   - resolveResourceById 非法 id 返回 null
 //   - 技能分类读侧（技能库界面优化设计 2026-12-04 §6.1，见文末 describe）：技能行带
-//     skillCategory（用户值 > 插件名 > 系统预置 > 未分类）、非技能行不带、分类表不可读
-//     时全部落缺省且不抛、依赖装配整体失败时列表照常返回
+//     skillCategory（用户值 > 插件名 > 系统预置 > 未分类）、非技能行不带；分类表 / 插件
+//     清单任一侧读不到都落缺省且不抛（库未就绪 → 全部落缺省），两侧互不拖累；依赖装配
+//     意外抛错时 library.ts 的最后一道兜底让列表照常返回
 // 隔离：vi.mock 替换 fetchCatalog / listCustomResources / installer.listInstalled /
 // zip-uploader，避免真实 HTTP + 各来源拼装的 DB + fs 依赖。技能分类读侧走真实链：
 // 真实迁移链建表（skill_categories / plugins），分类行经真实 repo 写入，插件技能清单
@@ -29,6 +30,7 @@ import { closeDb, runMigrations } from '../../src/main/storage/db';
 import { getSkillCategoryMap, upsertSkillCategory } from '../../src/main/storage/skill-categories/repo';
 import { listAllPluginSkills } from '../../src/main/plugin/assembly';
 import { upsertPlugin } from '../../src/main/plugin/registry';
+import { loadSkillCategoryDeps } from '../../src/main/skill/category';
 import { logger } from '../../src/main/logger';
 const mockCatalog = {
   version: '1.0', updatedAt: '2026-11-02',
@@ -119,6 +121,12 @@ vi.mock('../../src/main/plugin/assembly', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/main/plugin/assembly')>();
   return { ...actual, listAllPluginSkills: vi.fn(actual.listAllPluginSkills) };
 });
+// 依赖装配入口同理：loadSkillCategoryDeps 自身不抛，library.ts 的 try/catch 够不到——
+// 「最后一道兜底」用例只能让它整个抛一次
+vi.mock('../../src/main/skill/category', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/skill/category')>();
+  return { ...actual, loadSkillCategoryDeps: vi.fn(actual.loadSkillCategoryDeps) };
+});
 
 let tmpRoot: string;
 
@@ -143,6 +151,7 @@ beforeEach(() => {
   // mockReset 把 vi.fn(真实实现) 复位回真实实现，并清掉上个用例残留的「抛一次」
   vi.mocked(getSkillCategoryMap).mockReset();
   vi.mocked(listAllPluginSkills).mockReset();
+  vi.mocked(loadSkillCategoryDeps).mockReset();
   vi.mocked(logger.warn).mockClear();
 });
 
@@ -394,14 +403,41 @@ describe('技能分类读侧（listResources 出口给技能行填 skillCategory
     expect(vi.mocked(logger.warn).mock.calls[0]?.[0]).toMatch(/分类/);
   });
 
-  it('依赖装配整体失败（如插件表不可读）：列表照常返回，只 warn 不抛', async () => {
+  it('插件清单读不到（如插件表不可读）：技能行仍带缺省分类，只 warn 不抛（库未就绪 → 全部落缺省）', async () => {
+    // 插件确实提供 office-export——清单读不到时查不到插件名，只能落「未分类」
+    seedDevPlugin('office-pro', 'Office Pro', ['office-export']);
+    await withCustomRows(skillRow('custom', 'fx'), skillRow('plugin', 'office-export'));
+    vi.mocked(listAllPluginSkills).mockImplementationOnce(() => {
+      throw new Error('no such table: plugins');
+    });
+
+    const skills = await listResources({ type: 'skill' });
+    expect(skills.find((i) => i.slug === 'fx')?.skillCategory).toBe('未分类');
+    expect(skills.find((i) => i.slug === 'code-review')?.skillCategory).toBe('系统预置');
+    expect(skills.find((i) => i.slug === 'office-export')?.skillCategory).toBe('未分类');
+    // 只留一条 warn，且是插件清单那条（分类表读得好好的，不该替它背）
+    expect(vi.mocked(logger.warn)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(logger.warn).mock.calls[0]?.[0]).toMatch(/插件/);
+  });
+
+  it('分类表与插件清单互不拖累：插件清单读不到时，分类表里的用户值照常生效', async () => {
+    upsertSkillCategory('custom', 'fx', '数据库');
     await withCustomRows(skillRow('custom', 'fx'));
     vi.mocked(listAllPluginSkills).mockImplementationOnce(() => {
       throw new Error('no such table: plugins');
     });
 
     const skills = await listResources({ type: 'skill' });
-    // 行照常返回，只是技能行不带分类（渲染层对缺字段回落「未分类」）
+    expect(skills.find((i) => i.slug === 'fx')?.skillCategory).toBe('数据库');
+  });
+
+  it('依赖装配意外抛错（最后一道兜底）：列表照常返回、技能行不带分类，只 warn 不抛', async () => {
+    await withCustomRows(skillRow('custom', 'fx'));
+    vi.mocked(loadSkillCategoryDeps).mockImplementationOnce(() => {
+      throw new Error('boom');
+    });
+
+    const skills = await listResources({ type: 'skill' });
     expect(skills.map((i) => i.slug).sort()).toEqual(['code-review', 'fx', 'remote']);
     expect(skills.some((i) => 'skillCategory' in i)).toBe(false);
     expect(vi.mocked(logger.warn)).toHaveBeenCalledTimes(1);

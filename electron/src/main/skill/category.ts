@@ -9,25 +9,33 @@ import { getSkillCategoryMap } from '../storage/skill-categories/repo';
 import type { SkillCategoryDeps } from './category-rules';
 
 /**
- * 装配派生分类所需的依赖。分类表读不到（没跑迁移的库等）时只 warn 并用空 Map——
- * 分类全部按缺省派生，不阻断列表（设计 §6.1）。
+ * 装配派生分类所需的依赖。**本函数不抛错**：分类表与插件技能清单两处读取各自兜底、
+ * 互不拖累——读不到的那一侧按「没有数据」处理并留一条 warn，另一侧照常生效
+ * （设计 §6.1：数据库未就绪时按全部缺省处理并留 warn，不阻断列表）：
+ *   - 分类表读不到（没跑迁移的库等）：用户值全部视同没设置，按来源落缺省；
+ *   - 插件清单读不到（plugins 表缺、manifest 坏等）：插件技能查不到插件名，落「未分类」。
  */
 export function loadSkillCategoryDeps(): SkillCategoryDeps {
-  let categoryMap: Map<string, string>;
+  let categoryMap: Map<string, string> = new Map();
   try {
     categoryMap = getSkillCategoryMap();
   } catch (err) {
     logger.warn('技能分类表读取失败，分类按缺省派生', {
       error: err instanceof Error ? err.message : String(err),
     });
-    categoryMap = new Map();
   }
 
   // 插件技能 → 插件显示名。两个插件提供同名技能时取先列出的那个（插件 id 升序），
   // 与 zip-uploader / ownership 里 `listAllPluginSkills().find(…)` 的取法同口径。
   const pluginNames = new Map<string, string>();
-  for (const skill of listAllPluginSkills()) {
-    if (!pluginNames.has(skill.slug)) pluginNames.set(skill.slug, skill.pluginName);
+  try {
+    for (const skill of listAllPluginSkills()) {
+      if (!pluginNames.has(skill.slug)) pluginNames.set(skill.slug, skill.pluginName);
+    }
+  } catch (err) {
+    logger.warn('插件技能清单读取失败，插件技能的分类按缺省派生', {
+      error: err instanceof Error ? err.message : String(err),
+    });
   }
 
   return {
