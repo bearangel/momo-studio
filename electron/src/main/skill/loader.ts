@@ -13,16 +13,18 @@ import path from 'node:path';
 import { readFileSync, realpathSync } from 'node:fs';
 import type { SkillDefinition, SkillFrontmatter } from './types';
 
-/** 匹配 --- 包围的 YAML frontmatter + 其后的 Markdown 正文 */
-const FRONTMATTER_RE = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/;
+/** 匹配 --- 包围的 YAML frontmatter + 其后的 Markdown 正文。
+ *  导出供 skill/content.ts 复用：详情面板读内容与这里是同一个分离口径（那边解析不出不抛错）。 */
+export const FRONTMATTER_RE = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/;
 
 /**
  * 行尾归一：SKILL.md 可能来自 Windows 检出（core.autocrlf=true）或用户自建的
  * CRLF 文件。frontmatter 正则按 \n 切分，CRLF 会直接判成「缺少 frontmatter」
  * （症状：插件装上了但技能列表空）。统一折成 \n 后再解析——YAML 与正文都不受
  * 行尾形态影响，也只是纯粹的输入归一，不放松任何字段校验。
+ * 导出供 skill/content.ts 复用（先归一再过同一个 FRONTMATTER_RE）。
  */
-function normalizeLineEndings(text: string): string {
+export function normalizeLineEndings(text: string): string {
   if (!text.includes('\r')) return text;
   return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 }
