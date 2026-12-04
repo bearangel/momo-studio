@@ -93,7 +93,7 @@ import { deleteCustomSkill, uploadSkillZip } from '../skill/zip-uploader';
 import { createSkillFromForm, type SkillCreateInput } from '../skill/form-create';
 import { importGitRepoSkills, scanGitRepoSkills } from '../skill/git-import';
 import { setSkillCategory } from '../skill/category';
-import { locateSkillDir } from '../skill/locate';
+import { locateSkillDir, resolveSkillDirCandidate } from '../skill/locate';
 import { readSkillContent } from '../skill/content';
 import { deleteDefinition, removeMcpRefsFromAgents } from '../agent/crud';
 import { broadcastSessionListChanged } from '../im/session-service';
@@ -350,12 +350,16 @@ export function registerResourceHandlers(): void {
   );
 
   // resource:getSkillContent — 读技能目录的 SKILL.md 与附属文件清单（详情面板数据源）。
-  // 与 reveal 共用同一处目录定位；定位不到（未安装 / 目录坏）抛中文错误，不读内容。
+  // 定位命中照常读内容；目录被删 / 缺 SKILL.md 时由候选解析给出规范路径（面板据此
+  // 禁用按钮并说明），readSkillContent 按目录不在 / 缺 SKILL.md 降级为空、不抛；
+  // 候选也没有（未安装 / 符号链接逃逸）才报中文错误。
   ipcMain.handle('resource:getSkillContent', async (_evt, id: string) => {
     const { source, slug } = parseSkillResourceId(id);
     const dir = locateSkillDir(source, slug);
-    if (dir === null) throw new Error(`技能目录不存在：${id}`);
-    return readSkillContent(dir);
+    if (dir !== null) return readSkillContent(dir);
+    const candidate = resolveSkillDirCandidate(source, slug);
+    if (candidate === null) throw new Error(`技能目录不存在：${id}`);
+    return readSkillContent(candidate);
   });
 
   // resource:revealSkillInFolder — 在系统文件管理器中显示技能目录，并选中 SKILL.md。

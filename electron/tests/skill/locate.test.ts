@@ -22,7 +22,7 @@ vi.mock('../../src/main/logger', () => ({
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { locateSkillDir } from '../../src/main/skill/locate';
+import { locateSkillDir, resolveSkillDirCandidate } from '../../src/main/skill/locate';
 import { closeDb, getDb, runMigrations } from '../../src/main/storage/db';
 import { upsertPlugin } from '../../src/main/plugin/registry';
 import { resolvePluginInstalledDir } from '../../src/main/paths';
@@ -290,5 +290,115 @@ describe('skill/locate', () => {
     } finally {
       fs.unlinkSync(alias);
     }
+  });
+
+  // 技能内容降级（任务 6 评审 Important 2）：目录不在 / 缺 SKILL.md 时仍要能给出
+  // 一个可显示的路径，供详情面板禁用按钮并说明原因。候选解析不要求目录存在，
+  // 但符号链接逃逸仍按不可用处理（不降级）。
+  describe('resolveSkillDirCandidate（候选路径解析 / 降级）', () => {
+    it('自定义与系统预置返回候选路径：目录存在给真实路径，不存在也给出规范路径', () => {
+      const custom = writeSkill(path.join(skillsDir, 'candidate-custom'));
+      expect(resolveSkillDirCandidate('custom', 'candidate-custom')).toBe(fs.realpathSync(custom));
+      // 不存在：仍要给出规范路径（详情面板拿它显示 + 禁用按钮）
+      expect(resolveSkillDirCandidate('custom', 'never-installed')).toBe(
+        path.join(skillsDir, 'never-installed'),
+      );
+
+      const builtin = path.resolve(__dirname, '../../resources/skills/create-skill');
+      expect(resolveSkillDirCandidate('builtin', 'create-skill')).toBe(fs.realpathSync(builtin));
+      expect(resolveSkillDirCandidate('builtin', 'never-builtin')).toBe(
+        path.resolve(__dirname, '../../resources/skills/never-builtin'),
+      );
+    });
+
+    it('hub / marketplace 取 skill_definitions.cache_path：目录不存在也给出候选路径', () => {
+      const existing = writeSkill(path.join(tmpRoot, 'cache', 'skills', 'hub-cand', '1.0.0'));
+      insertSkillDefinition('hub-cand', existing);
+      expect(resolveSkillDirCandidate('hub', 'hub-cand')).toBe(fs.realpathSync(existing));
+      expect(resolveSkillDirCandidate('marketplace', 'hub-cand')).toBe(fs.realpathSync(existing));
+
+      // 缓存目录被手动删掉：行还在，候选路径照常给出（handler 据此降级）
+      const gone = path.join(tmpRoot, 'cache', 'skills', 'hub-gone', '1.0.0');
+      insertSkillDefinition('hub-gone', gone);
+      expect(resolveSkillDirCandidate('hub', 'hub-gone')).toBe(gone);
+      expect(resolveSkillDirCandidate('marketplace', 'hub-gone')).toBe(gone);
+    });
+
+    it('插件取在位清单的 cachePath；未知 slug → null', () => {
+      const skillDir = registerPlugin('cand');
+      expect(resolveSkillDirCandidate('plugin', 'usage')).toBe(fs.realpathSync(skillDir));
+      expect(resolveSkillDirCandidate('plugin', 'nope')).toBeNull();
+    });
+
+    it('插件不在位（dev 源目录被删）→ null', () => {
+      const devRoot = path.join(tmpRoot, 'dev-cand');
+      registerDevPlugin('dev-cand', devRoot);
+      expect(resolveSkillDirCandidate('plugin', 'usage')).not.toBeNull();
+      fs.rmSync(devRoot, { recursive: true, force: true });
+      expect(resolveSkillDirCandidate('plugin', 'usage')).toBeNull();
+    });
+
+    it('读库失败返回 null，不抛：未迁移的库里 hub / marketplace / 插件都没有候选', () => {
+      closeDb();
+      const unmigrated = path.join(tmpRoot, 'unmigrated-candidate');
+      process.env.AP_USER_DATA_DIR = unmigrated;
+      for (const source of ['hub', 'marketplace', 'plugin'] as const) {
+        expect(() => resolveSkillDirCandidate(source, 'any'), source).not.toThrow();
+        expect(resolveSkillDirCandidate(source, 'any'), source).toBeNull();
+      }
+      // 自定义与系统预置不走库，候选照常
+      expect(resolveSkillDirCandidate('custom', 'any')).toBe(path.join(unmigrated, 'skills', 'any'));
+    });
+
+    it('自定义候选是指向根外的符号链接 → null（逃逸不降级）；根内链接照常', () => {
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-skill-outside-'));
+      try {
+        writeSkill(path.join(outside, 'real'));
+        fs.mkdirSync(skillsDir, { recursive: true });
+        fs.symlinkSync(
+          path.join(outside, 'real'),
+          path.join(skillsDir, 'escaped-candidate'),
+          'dir',
+        );
+        expect(resolveSkillDirCandidate('custom', 'escaped-candidate')).toBeNull();
+
+        const inside = writeSkill(path.join(skillsDir, 'real-inside'));
+        fs.symlinkSync(inside, path.join(skillsDir, 'linked-inside'), 'dir');
+        expect(resolveSkillDirCandidate('custom', 'linked-inside')).toBe(fs.realpathSync(inside));
+      } finally {
+        fs.rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    it('hub 候选 cache_path 是指向根外的符号链接 → null', () => {
+      const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-skill-outside-'));
+      try {
+        const real = writeSkill(path.join(outside, 'v1'));
+        const cachePath = path.join(tmpRoot, 'cache', 'skills', 'linked-cand', '1.0.0');
+        fs.mkdirSync(path.dirname(cachePath), { recursive: true });
+        fs.symlinkSync(real, cachePath, 'dir');
+        insertSkillDefinition('linked-cand', cachePath);
+        expect(resolveSkillDirCandidate('hub', 'linked-cand')).toBeNull();
+      } finally {
+        fs.rmSync(outside, { recursive: true, force: true });
+      }
+    });
+
+    it('目录在但缺 SKILL.md：locateSkillDir 为 null，候选照常给出路径', () => {
+      const dir = path.join(skillsDir, 'empty-dir');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, '.sha256'), 'deadbeef');
+      expect(locateSkillDir('custom', 'empty-dir')).toBeNull();
+      expect(resolveSkillDirCandidate('custom', 'empty-dir')).toBe(fs.realpathSync(dir));
+    });
+
+    it('非法 slug 与 smithery 一律 null（与 locateSkillDir 同款路径防御）', () => {
+      for (const slug of ['', '.', '..', '../target', 'a/../target', 'target/', 'sub\\target']) {
+        expect(resolveSkillDirCandidate('custom', slug), JSON.stringify(slug)).toBeNull();
+      }
+      expect(resolveSkillDirCandidate('custom', undefined as unknown as string)).toBeNull();
+      expect(resolveSkillDirCandidate('smithery', 'present')).toBeNull();
+      expect(resolveSkillDirCandidate('nonsense' as never, 'present')).toBeNull();
+    });
   });
 });

@@ -55,22 +55,28 @@ vi.mock('../../src/main/skill/zip-uploader', () => ({
   uploadSkillZip: vi.fn(),
 }));
 
-// 技能库界面优化（2026-12-04）任务 6：三条技能通道的新依赖。目录定位 / 内容读取 /
-// 分类写入的真实语义分别由 tests/skill/{locate,content,category}.test.ts 覆盖，
-// 本文件只锁 IPC 边界：id 反解、中文错误文案、参数透传与返回保真。
-const { skillCategoryMock, skillLocateMock, skillContentMock, gitImportMocks } = vi.hoisted(() => ({
-  skillCategoryMock: vi.fn(),
-  skillLocateMock: vi.fn(),
-  skillContentMock: vi.fn(),
-  gitImportMocks: {
-    // 任务 6 起 importGitRepoSkills 带第二参分类——mock 以便断言透传形状
-    importGitRepoSkills: vi.fn(),
-    scanGitRepoSkills: vi.fn(),
-  },
-}));
+// 技能库界面优化（2026-12-04）任务 6：三条技能通道的新依赖。目录定位 / 分类写入
+// 的真实语义分别由 tests/skill/{locate,category}.test.ts 覆盖；内容读取用真实实现
+// （纯文件系统叶子，无 DB/electron 依赖），降级形状才不是手写替身。本文件锁 IPC
+// 边界：id 反解、中文错误文案、候选回退、参数透传与返回保真。
+const { skillCategoryMock, skillLocateMock, skillCandidateMock, gitImportMocks } = vi.hoisted(
+  () => ({
+    skillCategoryMock: vi.fn(),
+    skillLocateMock: vi.fn(),
+    // 候选路径解析（评审 Important 2）：默认无候选——各用例按需给路径
+    skillCandidateMock: vi.fn(() => null),
+    gitImportMocks: {
+      // 任务 6 起 importGitRepoSkills 带第二参分类——mock 以便断言透传形状
+      importGitRepoSkills: vi.fn(),
+      scanGitRepoSkills: vi.fn(),
+    },
+  }),
+);
 vi.mock('../../src/main/skill/category', () => ({ setSkillCategory: skillCategoryMock }));
-vi.mock('../../src/main/skill/locate', () => ({ locateSkillDir: skillLocateMock }));
-vi.mock('../../src/main/skill/content', () => ({ readSkillContent: skillContentMock }));
+vi.mock('../../src/main/skill/locate', () => ({
+  locateSkillDir: skillLocateMock,
+  resolveSkillDirCandidate: skillCandidateMock,
+}));
 vi.mock('../../src/main/skill/git-import', () => gitImportMocks);
 vi.mock('../../src/main/agent/crud', () => ({
   deleteDefinition: vi.fn(),
@@ -158,8 +164,7 @@ import { listResources, resolveResourceById } from '../../src/main/resource/libr
 import { deleteRegistered, registerMcpDefinition } from '../../src/main/mcp/host-manager';
 import { deleteCustomSkill, uploadSkillZip } from '../../src/main/skill/zip-uploader';
 import { setSkillCategory } from '../../src/main/skill/category';
-import { locateSkillDir } from '../../src/main/skill/locate';
-import { readSkillContent } from '../../src/main/skill/content';
+import { locateSkillDir, resolveSkillDirCandidate } from '../../src/main/skill/locate';
 import { importGitRepoSkills } from '../../src/main/skill/git-import';
 import {
   parseMcpBundle,
@@ -1076,37 +1081,92 @@ describe('registerResourceHandlers', () => {
       expect(setSkillCategory).toHaveBeenCalledWith('custom', 'xlsx', null);
     });
 
-    it('getSkillContent：非技能 id / 目录定位不到 → 中文错误，且不读内容', async () => {
+    it('getSkillContent：非技能 id / 定位与候选都拿不到 → 中文错误', async () => {
       const handler = getHandler('resource:getSkillContent');
       await expect(handler({}, 'custom-agent-uuid1')).rejects.toThrow(/仅技能支持此操作/);
       (locateSkillDir as ReturnType<typeof vi.fn>).mockReturnValueOnce(null);
+      (resolveSkillDirCandidate as ReturnType<typeof vi.fn>).mockReturnValueOnce(null);
       await expect(handler({}, 'custom-skill-gone')).rejects.toThrow(/技能目录不存在/);
-      expect(readSkillContent).not.toHaveBeenCalled();
     });
 
-    it('getSkillContent：定位到目录 → readSkillContent(dir) 并保真返回内容', async () => {
-      const content = {
-        dir: '/skills/xlsx',
-        dirExists: true,
-        skillMd: '---\nname: xlsx\n---\n正文',
-        body: '正文',
-        frontmatter: { name: 'xlsx', description: '表格', version: '1.0.0', tags: [] },
-        files: [{ path: 'scripts/run.js', size: 12 }],
+    it('getSkillContent：定位到目录 → 返回真实内容与附属文件清单', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-ipc-skill-'));
+      try {
+        fs.writeFileSync(
+          path.join(dir, 'SKILL.md'),
+          '---\nname: xlsx\ndescription: 表格\nversion: 1.2.3\n---\n正文\n',
+          'utf-8',
+        );
+        fs.writeFileSync(path.join(dir, 'notes.txt'), 'x', 'utf-8');
+        (locateSkillDir as ReturnType<typeof vi.fn>).mockReturnValueOnce(dir);
+        const result = (await getHandler('resource:getSkillContent')(
+          {},
+          'custom-skill-xlsx',
+        )) as {
+          dir: string;
+          dirExists: boolean;
+          body: string;
+          frontmatter: { name: string } | null;
+          files: Array<{ path: string; size: number }>;
+        };
+        expect(locateSkillDir).toHaveBeenCalledWith('custom', 'xlsx');
+        expect(result.dir).toBe(dir);
+        expect(result.dirExists).toBe(true);
+        expect(result.frontmatter?.name).toBe('xlsx');
+        expect(result.body).toBe('正文\n');
+        expect(result.files).toEqual([{ path: 'notes.txt', size: 1 }]);
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    // 评审 Important 2：目录被删后仍要给详情面板一个可显示的路径（ResourceItem 没有
+    // 安装路径字段），由候选解析给出、readSkillContent 按「目录不在」降级，不抛。
+    it('getSkillContent：hub 技能候选路径（cache_path）指向不存在的目录 → dirExists:false 空内容，不抛', async () => {
+      const candidate = path.join(os.tmpdir(), `momo-skill-missing-${process.pid}`, '1.0.0');
+      (locateSkillDir as ReturnType<typeof vi.fn>).mockReturnValueOnce(null);
+      (resolveSkillDirCandidate as ReturnType<typeof vi.fn>).mockReturnValueOnce(candidate);
+      const result = await getHandler('resource:getSkillContent')({}, 'hub-skill-gone');
+      expect(resolveSkillDirCandidate).toHaveBeenCalledWith('hub', 'gone');
+      expect(result).toEqual({
+        dir: candidate,
+        dirExists: false,
+        skillMd: '',
+        body: '',
+        frontmatter: null,
+        files: [],
         truncated: false,
         filesTruncated: false,
-      };
-      (locateSkillDir as ReturnType<typeof vi.fn>).mockReturnValueOnce('/skills/xlsx');
-      (readSkillContent as ReturnType<typeof vi.fn>).mockReturnValueOnce(content);
-      const result = await getHandler('resource:getSkillContent')({}, 'custom-skill-xlsx');
-      expect(locateSkillDir).toHaveBeenCalledWith('custom', 'xlsx');
-      expect(readSkillContent).toHaveBeenCalledWith('/skills/xlsx');
-      expect(result).toBe(content);
+      });
+    });
+
+    // 「目录在但缺 SKILL.md」那一格：定位失败、候选给路径，内容按缺 SKILL.md 降级
+    it('getSkillContent：候选目录在但缺 SKILL.md → dirExists:true 且其余为空，不抛', async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-ipc-skill-empty-'));
+      try {
+        (locateSkillDir as ReturnType<typeof vi.fn>).mockReturnValueOnce(null);
+        (resolveSkillDirCandidate as ReturnType<typeof vi.fn>).mockReturnValueOnce(dir);
+        const result = await getHandler('resource:getSkillContent')({}, 'custom-skill-empty');
+        expect(result).toEqual({
+          dir,
+          dirExists: true,
+          skillMd: '',
+          body: '',
+          frontmatter: null,
+          files: [],
+          truncated: false,
+          filesTruncated: false,
+        });
+      } finally {
+        fs.rmSync(dir, { recursive: true, force: true });
+      }
     });
 
     it('revealSkillInFolder：定位到目录 → showItemInFolder 选中 SKILL.md，返回 { ok: true }', async () => {
       (locateSkillDir as ReturnType<typeof vi.fn>).mockReturnValueOnce('/skills/xlsx');
       const result = await getHandler('resource:revealSkillInFolder')({}, 'custom-skill-xlsx');
-      expect(shellShowItemInFolder).toHaveBeenCalledWith('/skills/xlsx/SKILL.md');
+      // 评审 Important 1：路径由 path.join 拼，Windows 上分隔符是 \，不能写 POSIX 字面量
+      expect(shellShowItemInFolder).toHaveBeenCalledWith(path.join('/skills/xlsx', 'SKILL.md'));
       expect(result).toEqual({ ok: true });
     });
 

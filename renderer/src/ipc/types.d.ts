@@ -1315,7 +1315,7 @@ export interface SkillFrontmatter {
 export interface SkillContent {
   /** 技能目录绝对路径（原样回带，供面板显示与「在文件夹中显示」） */
   dir: string;
-  /** 目录是否仍在（false 时以下字段全为空值） */
+  /** 目录是否仍在（false=目录不在，此时其余字段为空；路径仍由 dir 给出，供面板禁用说明） */
   dirExists: boolean;
   /** SKILL.md 全文（含 frontmatter），行尾归一为 \n */
   skillMd: string;

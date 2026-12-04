@@ -27,6 +27,84 @@ import { listAllPluginSkills } from '../plugin/assembly';
 import { getSkillsDir, resolveBuiltinSkillsDir } from './zip-uploader';
 
 /**
+ * 解析技能的候选目录（技能库界面优化设计 2026-12-04 §6.7 降级面）：与
+ * locateSkillDir 同源同路径，但**不要求目录存在**——目录被删、或缺 SKILL.md 时仍
+ * 返回规范路径，供详情面板显示与禁用说明（ResourceItem 不带安装路径）。
+ * smithery / 未知来源没有候选，返回 null。
+ *
+ * 安全边界：候选路径存在时必须仍 realpath 在该来源的根内——符号链接逃逸返回 null
+ * （逃逸不降级）。路径不存在、读库 / 读文件系统失败都按「没有候选」处理，不抛。
+ */
+export function resolveSkillDirCandidate(
+  source: ResourceSource,
+  slug: string,
+): string | null {
+  if (!isSafeSlug(slug)) return null;
+  try {
+    switch (source) {
+      case 'custom': {
+        const root = getSkillsDir();
+        return candidateWithin(path.join(root, slug), root);
+      }
+      case 'builtin': {
+        const root = resolveBuiltinSkillsDir();
+        return candidateWithin(path.join(root, slug), root);
+      }
+      case 'hub':
+      case 'marketplace':
+        return candidateCached(slug);
+      case 'plugin':
+        return candidatePlugin(slug);
+      default:
+        // smithery 来源没有技能
+        return null;
+    }
+  } catch {
+    // 读库 / 读文件系统失败——没有可用候选
+    return null;
+  }
+}
+
+/**
+ * hub / marketplace 的候选：行在取 cache_path；行不存在退到自定义目录（与
+ * locateCached 同口径）；cache_path 空串 / 非字符串按没有候选。根目录同样取
+ * cache_path 去掉版本段与 slug 段。
+ */
+function candidateCached(slug: string): string | null {
+  const row = getDb()
+    .prepare('SELECT cache_path FROM skill_definitions WHERE slug = ?')
+    .get(slug) as { cache_path: unknown } | undefined;
+  if (row === undefined) {
+    const root = getSkillsDir();
+    return candidateWithin(path.join(root, slug), root);
+  }
+  const cachePath = row.cache_path;
+  if (typeof cachePath !== 'string' || cachePath === '') return null;
+  return candidateWithin(cachePath, path.resolve(cachePath, '..', '..'));
+}
+
+/** 插件候选：取在位清单里该技能的 cachePath；插件不在位 / 技能未声明 → 没有候选 */
+function candidatePlugin(slug: string): string | null {
+  const skill = listAllPluginSkills().find((s) => s.slug === slug);
+  if (skill === undefined) return null;
+  return candidateWithin(skill.cachePath, path.dirname(skill.cachePath));
+}
+
+/**
+ * 候选路径的符号链接防线：路径不存在直接返回（「目录确实不在」是合法降级场景）；
+ * 路径存在则要求 realpath 仍落在 root 内——逃逸返回 null（不降级）。root realpath
+ * 失败同样按不可用处理（不抛）。
+ */
+function candidateWithin(candidate: string, root: string): string | null {
+  if (!fs.existsSync(candidate)) return candidate;
+  try {
+    return realpathWithin(candidate, root);
+  } catch {
+    return null;
+  }
+}
+
+/**
  * 按 (来源, slug) 定位技能目录，返回 realpath 后的绝对路径；定位不到返回 null。
  * 整个函数不抛错。
  */
