@@ -86,23 +86,39 @@ describe('compareCategoryNames（分类名排序：拉丁在前，CJK 按拼音�
   });
 });
 
-describe('categoryFilterOptionLabel（分类筛选选项文案，D5 修复轮）', () => {
+describe('categoryFilterOptionLabel（分类筛选选项文案，D5 修复轮 + 评审前修正：按显示宽度截）', () => {
   // 真机证据 30-t16-long-category-filter-selected-closeup.png：原生 <select>（宽
-  // 150px）里 40 字分类名被硬裁切、无省略号、计数不可见——文案先按码点截好，
-  // 计数必须留在末尾。
-  it('恰好 10 个码点不截；11 个码点截到前 10 + 「…」；计数恒在文案末尾', () => {
-    expect(categoryFilterOptionLabel('一二三四五六七八九十', 2)).toBe('一二三四五六七八九十 2');
-    expect(categoryFilterOptionLabel('一二三四五六七八九十A', 2)).toBe('一二三四五六七八九十… 2');
-    expect(categoryFilterOptionLabel('ops', 3)).toBe('ops 3');
+  // 150px）里 40 字分类名被硬裁切、无省略号、计数不可见——文案先截好，
+  // 计数必须留在末尾。评审前修正（取代按码点截 10）：拉丁只有汉字约半宽，
+  // superpowers（11 码点）按码点截会被误伤——改按宽度单位：码点 ≥ U+2E80 记 2、
+  // 其余记 1；总单位 ≤ 14 原样，超过截到累计 ≤ 13 + 「…」。
+  it('superpowers（11 单位）原样不截；7 个汉字（14 单位）原样', () => {
+    expect(categoryFilterOptionLabel('superpowers', 2)).toBe('superpowers 2');
+    expect(categoryFilterOptionLabel('一二三四五六七', 1)).toBe('一二三四五六七 1');
   });
 
-  it('emoji 按码点计：10 个 emoji 不截，11 个截（按 UTF-16 单元会误判）', () => {
-    expect(categoryFilterOptionLabel('😀'.repeat(10), 1)).toBe(`${'😀'.repeat(10)} 1`);
-    expect(categoryFilterOptionLabel('😀'.repeat(11), 1)).toBe(`${'😀'.repeat(10)}… 1`);
+  it('8 个汉字（16 单位）截成前 6 个 + 「…」；15 个拉丁字母截成前 13 个 + 「…」；计数恒在末尾', () => {
+    expect(categoryFilterOptionLabel('一二三四五六七八', 2)).toBe('一二三四五六… 2');
+    expect(categoryFilterOptionLabel('abcdefghijklmno', 3)).toBe('abcdefghijklm… 3');
+  });
+
+  it('14 个拉丁字母（14 单位）恰好不截', () => {
+    expect(categoryFilterOptionLabel('abcdefghijklmn', 1)).toBe('abcdefghijklmn 1');
+  });
+
+  it('emoji 每个记 2 个单位：7 个（14 单位）原样，8 个截成 6 个 + 「…」', () => {
+    expect(categoryFilterOptionLabel('😀'.repeat(7), 1)).toBe(`${'😀'.repeat(7)} 1`);
+    expect(categoryFilterOptionLabel('😀'.repeat(8), 1)).toBe(`${'😀'.repeat(6)}… 1`);
+  });
+
+  it('混合宽度：4 拉丁 + 5 汉字（14 单位）原样；5 拉丁 + 5 汉字（15 单位）截到累计 13 单位', () => {
+    expect(categoryFilterOptionLabel('abcd一二三四五', 1)).toBe('abcd一二三四五 1');
+    // 截断账：5 拉丁（5）+ 4 汉字（8）= 13 单位，第 5 个汉字会到 15 > 13 → 停
+    expect(categoryFilterOptionLabel('abcde一二三四五', 2)).toBe('abcde一二三四… 2');
   });
 
   it('空名与零计数也成立（防御）', () => {
     expect(categoryFilterOptionLabel('', 0)).toBe(' 0');
-    expect(categoryFilterOptionLabel('😀'.repeat(11), 0)).toBe(`${'😀'.repeat(10)}… 0`);
+    expect(categoryFilterOptionLabel('😀'.repeat(8), 0)).toBe(`${'😀'.repeat(6)}… 0`);
   });
 });

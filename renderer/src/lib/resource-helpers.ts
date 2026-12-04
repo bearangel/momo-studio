@@ -55,20 +55,43 @@ export function compareCategoryNames(a: string, b: string): number {
   return a.localeCompare(b, 'zh-Hans');
 }
 
-/** 分类筛选下拉选项里分类名的码点上限（D5 修复轮定值：150px 定宽下拉内可读） */
-export const CATEGORY_FILTER_LABEL_MAX_CODE_POINTS = 10;
+/**
+ * 分类名一个码点的显示宽度单位（评审前修正，取代按码点计）：≥ U+2E80（汉字、
+ * 假名、谚文、全角符号、emoji 等）记 2，其余（拉丁、西里尔、希腊等）记 1——
+ * 拉丁只有汉字约半宽，按码点截会把 superpowers（11 码点）这类真实分类名误伤。
+ */
+const WIDE_CODE_POINT_FROM = 0x2e80;
+
+function categoryLabelUnitWidth(ch: string): number {
+  return (ch.codePointAt(0) ?? 0) >= WIDE_CODE_POINT_FROM ? 2 : 1;
+}
+
+/** 分类名在选项文案里的宽度单位上限：不超过它原样显示 */
+export const CATEGORY_FILTER_LABEL_MAX_UNITS = 14;
+/** 超限截断保留的目标单位数（省出「…」的位） */
+const CATEGORY_FILTER_LABEL_TRUNCATE_TO_UNITS = 13;
 
 /**
- * 分类筛选下拉的选项文案（D5 修复轮）：超长分类名按码点截到前 10 个 + 「…」，
- * 计数恒在文案末尾。原生 <select> 不出省略号，超长名在 150px 定宽里被硬裁切、
- * 连计数一起看不见，所以文案先截好。按码点计（不是 UTF-16 单元）——emoji 名字
- * 不被提前截断。只动展示文案：选项的 value 仍是全名（选中 / 过滤口径不变）。
+ * 分类筛选下拉的选项文案（D5 修复轮；评审前修正为按显示宽度截）：总单位数 ≤ 14
+ * 原样；超过则截到累计 ≤ 13 个单位 + 「…」，计数恒在文案末尾（空格分隔）。
+ * 原生 <select> 不出省略号，超长名在 150px 定宽里被硬裁切、连计数一起看不见，
+ * 所以文案先截好。只动展示文案：选项的 value 仍是全名（选中 / 过滤口径不变）。
  */
 export function categoryFilterOptionLabel(name: string, count: number): string {
   const points = [...name];
-  const shown =
-    points.length > CATEGORY_FILTER_LABEL_MAX_CODE_POINTS
-      ? `${points.slice(0, CATEGORY_FILTER_LABEL_MAX_CODE_POINTS).join('')}…`
-      : name;
+  let totalUnits = 0;
+  for (const ch of points) totalUnits += categoryLabelUnitWidth(ch);
+  let shown = name;
+  if (totalUnits > CATEGORY_FILTER_LABEL_MAX_UNITS) {
+    const kept: string[] = [];
+    let units = 0;
+    for (const ch of points) {
+      const w = categoryLabelUnitWidth(ch);
+      if (units + w > CATEGORY_FILTER_LABEL_TRUNCATE_TO_UNITS) break;
+      kept.push(ch);
+      units += w;
+    }
+    shown = `${kept.join('')}…`;
+  }
   return `${shown} ${count}`;
 }
