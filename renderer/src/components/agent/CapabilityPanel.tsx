@@ -358,8 +358,9 @@ function GroupHead({ icon, label, count, checkbox }: GroupHeadProps): JSX.Elemen
         </label>
       )}
       {icon}
-      <span className="text-[13px] font-medium text-primary">{label}</span>
-      <span className="text-[11.5px] text-tertiary">{count}</span>
+      {/* D3 修复轮：组名单行截断（省略号 + title 全名），计数 shrink-0 恒在、行高不变 */}
+      <span className="min-w-0 truncate text-[13px] font-medium text-primary" title={label}>{label}</span>
+      <span className="shrink-0 text-[11.5px] text-tertiary">{count}</span>
     </div>
   );
 }

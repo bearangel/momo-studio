@@ -1122,6 +1122,27 @@ describe('CapabilityPanel — 技能页签按分类分组（C9）', () => {
     expect(headIcon('启用 系统预置 全部技能')).not.toHaveClass('lucide-package');
   });
 
+  it('组头超长分类名单行截断（D3 修复轮）：组名 span 带 min-w-0 truncate + title 全名，计数 shrink-0 恒在、行高 h-7', async () => {
+    const long = '一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十'; // 30 码点
+    mockResources(
+      [],
+      [resource('skill', 'custom', 'db-helper', '数据库助手', { skillCategory: long })],
+    );
+    await renderPanel();
+    await awaitCatalog();
+    fireEvent.click(tabRadio(/^技能/));
+    await screen.findByRole('checkbox', { name: '数据库助手（db-helper）' });
+    const head = headOf(`启用 ${long} 全部技能`); // 全选框的可访问名仍是全名（只有文案截断）
+    expect(head.classList.contains('h-7')).toBe(true); // 行高不变（28px）
+    const label = head.querySelector('span.min-w-0.truncate');
+    expect(label, '组头应有截断的组名 span').not.toBeNull();
+    expect(label!.textContent).toBe(long);
+    expect(label!.getAttribute('title')).toBe(long); // 悬停见全名
+    const count = label!.nextElementSibling;
+    expect(count?.classList.contains('shrink-0')).toBe(true); // 计数不被挤掉
+    expect(count?.textContent).toBe('0/1');
+  });
+
   it('组头勾选框：勾整组 = 组内全部 slug 进 value.skills；取消 = 全部移除', async () => {
     mockResources(
       [],

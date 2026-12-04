@@ -816,3 +816,110 @@ describe('SkillCategoryField — 无草稿高亮跟随 value（M2 微调轮）',
     expect(options()[0]!.getAttribute('aria-selected')).toBe('true'); // 末项循环回首项
   });
 });
+
+// ── D1 修复轮（2026-12-05 真机验收 P2）：组字未确认时失焦，拼音不得提交成分类 ──
+// 真机证据 69-t22-ime-events.json：失焦时 Chromium 先把组字文本落成明文
+//（compositionend 在 blur 之前、同一任务里），随后「失焦即提交」把 shujuku 当
+// 分类提交落库。修法合同：组字结束记「刚结束」标记、下一宏任务清除；失焦时仍在
+// 组字中或标记还在 → 不提交、还原。用户自己确认过的组字（compositionend 之后
+// 过了宏任务才失焦）照常提交。值经 fireEvent.change 进草稿（组字期的 input 事件
+// 同形），composition 事件用 testing-library 的 compositionStart / compositionEnd。
+describe('SkillCategoryField — 组字失焦不提交（D1 修复轮）', () => {
+  it('组字中 → compositionend → 同一任务内 blur（Chromium 形态）：拼音不提交、还原为 value、下拉收起', () => {
+    const { input, onChange } = renderField({ value: '数据库' });
+    act(() => {
+      input.focus();
+    });
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: 'shujuku' } }); // 组字文本经 input 进草稿
+    expect(input.value).toBe('shujuku');
+    expect(screen.getByRole('listbox')).toBeTruthy(); // 前提：草稿已展开下拉
+    // 失焦逼出 compositionend：与 blur 同一任务（真机事件顺序）
+    fireEvent.compositionEnd(input);
+    fireEvent.blur(input);
+    expect(onChange).not.toHaveBeenCalled(); // shujuku 不得成为分类
+    expect(input.value).toBe('数据库'); // 还原为 value
+    expect(screen.queryByRole('listbox')).toBeNull(); // 下拉收起
+    // 还原之后再失焦（标记已被宏任务清掉）也不提交（草稿已不在）
+    fireEvent.blur(input);
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('用户确认过的组字（compositionend 之后过了一个宏任务再失焦）：照常提交上屏文本', async () => {
+    const { input, onChange } = renderField({ value: '数据库' });
+    act(() => {
+      input.focus();
+    });
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: 'shujuku' } });
+    fireEvent.compositionEnd(input); // 选词 / 回车上屏 = 用户确认
+    // 过一个宏任务：「刚结束」标记已清——这次失焦是用户的后续动作，不是逼出组字结束
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    fireEvent.blur(input);
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith('shujuku');
+    expect(screen.queryByRole('listbox')).toBeNull();
+  });
+
+  it('组字中直接 blur（无 compositionend 的形态）：不提交、还原', () => {
+    const { input, onChange } = renderField({ value: '数据库' });
+    act(() => {
+      input.focus();
+    });
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: 'shujuku' } });
+    fireEvent.blur(input);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(input.value).toBe('数据库');
+    expect(screen.queryByRole('listbox')).toBeNull();
+  });
+
+  it('卸载后定时器不泄漏：组字刚结束即卸载，推进宏任务不抛、不产生状态更新告警', async () => {
+    const onChange = vi.fn();
+    const view = render(<SkillCategoryField value="数据库" onChange={onChange} candidates={CANDIDATES} />);
+    const input = screen.getByRole('textbox') as HTMLInputElement;
+    act(() => {
+      input.focus();
+    });
+    fireEvent.compositionStart(input);
+    fireEvent.change(input, { target: { value: 'shujuku' } });
+    fireEvent.compositionEnd(input); // 「刚结束」定时器已排
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    view.unmount(); // 卸载应清掉定时器
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(errorSpy).not.toHaveBeenCalled();
+    errorSpy.mockRestore();
+  });
+});
+
+// ── D2 修复轮（2026-12-05 真机验收 P3）：超长候选名单行截断 ──────────────────
+// 真机证据 65-c12-dropdown-detail-panel-dark-closeup.png：该行 li 高 28px、
+// scrollHeight 34px、文字两行。类名契约：文字 span 单行截断（省略号）+ title 全名，
+// 新建项与已有分类项都处理，图标不被挤压，行高保持 h-7（C12）。
+describe('SkillCategoryField — 候选项单行截断（D2 修复轮）', () => {
+  it('超长候选行：文字 span 带 min-w-0 truncate + title 全名（新建项与已有项），行高保持 h-7、图标 shrink-0', () => {
+    const long = '一二三四五六七八九十一二三四五六七八九十一二三四五六七八九十'; // 30 码点
+    const { input } = renderField({ value: '', candidates: ['数据库', long] });
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: '一' } }); // 有草稿 → 首项「新建」+ 命中的已有分类
+    const items = options();
+    // 前提：新建项与超长已有分类项都在场
+    expect(items.some((o) => o.textContent!.startsWith('新建「'))).toBe(true);
+    expect(items.some((o) => o.textContent === long)).toBe(true);
+    // 行高保持 28px（C12）；图标不被挤压
+    for (const item of items) {
+      expect(item.classList.contains('h-7'), `候选项「${item.textContent}」应保持 h-7`).toBe(true);
+      expect(item.querySelector('svg')?.classList.contains('shrink-0')).toBe(true);
+    }
+    // 文字 span 单行截断 + title 全名（截断的是 span，不是 li 的整行文本）
+    for (const item of items) {
+      const text = item.querySelector('span.min-w-0.truncate');
+      expect(text, `候选项「${item.textContent}」应有截断 span`).not.toBeNull();
+      expect(text!.getAttribute('title')).toBe(item.textContent); // 悬停见全名
+    }
+  });
+});

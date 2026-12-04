@@ -21,7 +21,11 @@ import { useResourceStore } from '../../stores/resource.store';
 import { useHubStore } from '../../stores/hub.store';
 import { useUiStore } from '../../stores/ui.store';
 import { hasKnownErrorPrefix } from '../../lib/error-prefix';
-import { SKILL_CATEGORY_UNCATEGORIZED, compareCategoryNames } from '../../lib/resource-helpers';
+import {
+  SKILL_CATEGORY_UNCATEGORIZED,
+  categoryFilterOptionLabel,
+  compareCategoryNames,
+} from '../../lib/resource-helpers';
 import { skillCategoryOf } from '../agent/capability-panel-model';
 import { EmptyState } from '../ui/EmptyState';
 import { Input } from '../ui/Input';
@@ -383,12 +387,16 @@ export function TypePageShell({ type, addItems, onInstall, onEditAgent, onOpenPr
             <option value="">全部分类 {categoryTotal}</option>
             {categoryCounts.has(SKILL_CATEGORY_UNCATEGORIZED) && (
               <option value={SKILL_CATEGORY_UNCATEGORIZED}>
-                {SKILL_CATEGORY_UNCATEGORIZED} {categoryCounts.get(SKILL_CATEGORY_UNCATEGORIZED)}
+                {categoryFilterOptionLabel(
+                  SKILL_CATEGORY_UNCATEGORIZED,
+                  categoryCounts.get(SKILL_CATEGORY_UNCATEGORIZED) ?? 0,
+                )}
               </option>
             )}
             {middleCategories.map((name) => (
               <option key={name} value={name}>
-                {name} {categoryCounts.get(name)}
+                {/* D5 修复轮：超长分类名按码点截到前 10 + 「…」，计数留在末尾；value 仍是全名 */}
+                {categoryFilterOptionLabel(name, categoryCounts.get(name) ?? 0)}
               </option>
             ))}
           </Select>

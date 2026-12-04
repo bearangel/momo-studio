@@ -98,8 +98,10 @@ function SkillGroupHead({ label, state, count, disabled, onToggle }: {
         </span>
       </label>
       <Folder size={14} strokeWidth={1.75} aria-hidden className="shrink-0 text-tertiary" />
-      <span className="text-[13px] font-medium text-primary">{label}</span>
-      <span className="text-[11.5px] text-tertiary">{count}</span>
+      {/* D3 修复轮：组名单行截断（省略号 + title 全名），计数 shrink-0 恒在、行高不变——
+          与 CapabilityPanel.GroupHead 同一类名（同一视觉） */}
+      <span className="min-w-0 truncate text-[13px] font-medium text-primary" title={label}>{label}</span>
+      <span className="shrink-0 text-[11.5px] text-tertiary">{count}</span>
     </div>
   );
 }

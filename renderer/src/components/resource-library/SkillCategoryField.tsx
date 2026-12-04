@@ -23,6 +23,14 @@
 // 校验点）；窗口失活（document.hasFocus() 为 false）的失焦既不提交也不还原、草稿
 // 保留——点到别的窗口不等于确认（判据用 hasFocus，Chromium 里页内点击的
 // relatedTarget 也可能是 null，按它判会把页内点击误当失活）。
+// 组字失焦（D1 修复轮，2026-12-05 真机验收）：仍在组字中、或组字「刚结束」→ 不提交、
+// 还原。失焦时 Chromium 先把组字文本落成明文（compositionend 在 blur 之前、同一任务
+// 里），组字结束记一个「刚结束」标记、下一个宏任务清掉（setTimeout(…, 0)，卸载时清
+// 定时器）——blur 时标记还在 = 这次组字是失焦逼出来的，用户没确认过，拼音不得提交
+// 成分类。用户自己确认过的组字（选词上屏之后再去点别处）失焦发生在后续任务里，标记
+// 已清，照常提交上屏后的文本；用输入法打拉丁字母（Enter 原样上屏）后失焦同理。
+// 候选项（D2 修复轮）：文字单行截断（省略号）+ title 全名，行高保持 28px（C12），
+// 图标 shrink-0 不被挤压——「新建「…」」项与已有分类项同处理。
 // allowClear 为真且 value 非空时显示叉号（12px，C4，位于箭头左侧、间隔 4px）：点击
 // 调 onClear 并清草稿、高亮置回「跟随 value」——叉号清掉的是值不是输入，父层回写
 // 新值后按新值派生、清空即无高亮（M1 微调轮，与「无输入的 Enter 不改分类」同口径）。
@@ -112,6 +120,13 @@ export function SkillCategoryField({
   const inputRef = useRef<HTMLInputElement | null>(null);
   // 组件根（Esc 消费登记的判定范围：事件目标落在根内才算这个控件的事）
   const rootRef = useRef<HTMLDivElement | null>(null);
+  // 组字跟踪（D1 修复轮；不参与渲染，用 ref 不用 state）：isComposingRef = 输入法
+  // 组字进行中；justEndedRef = 组字「刚结束」标记（下一个宏任务清掉，卸载时清
+  // 定时器）——失焦逼出来的 compositionend 与 blur 同任务，blur 时标记还在即视为
+  // 未确认（见 handleBlur）
+  const isComposingRef = useRef(false);
+  const justEndedRef = useRef(false);
+  const compositionTimerRef = useRef<number | null>(null);
 
   const query = draft ?? '';
   // 输入即过滤：不区分大小写、子串匹配；候选按传入顺序
@@ -172,6 +187,35 @@ export function SkillCategoryField({
     if (disabled) revert();
   }, [disabled, revert]);
 
+  // 「刚结束」标记的宏任务定时器：卸载即清（防泄漏）
+  useEffect(() => {
+    return () => {
+      if (compositionTimerRef.current !== null) {
+        clearTimeout(compositionTimerRef.current);
+        compositionTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  // 组字跟踪（D1 修复轮）：compositionstart → 组字中（上一轮的「刚结束」标记作废）；
+  // compositionend → 组字结束 + 记「刚结束」标记，下一个宏任务清掉。用户确认组字
+  // （选词 / Enter 上屏）后到失焦之间隔了宏任务，标记已清、照常提交；失焦逼出的
+  // compositionend 与 blur 同任务，标记还在 → 不提交。
+  const handleCompositionStart = (): void => {
+    isComposingRef.current = true;
+    justEndedRef.current = false;
+  };
+
+  const handleCompositionEnd = (): void => {
+    isComposingRef.current = false;
+    justEndedRef.current = true;
+    if (compositionTimerRef.current !== null) clearTimeout(compositionTimerRef.current);
+    compositionTimerRef.current = window.setTimeout(() => {
+      justEndedRef.current = false;
+      compositionTimerRef.current = null;
+    }, 0);
+  };
+
   // 弹窗 Esc 协作（任务 14b）：下拉正在显示时登记 Esc 消费，收起（或禁用）即撤。
   // 宿主 ui/Dialog 的 capture 监听在关弹窗之前先问登记表，事件目标落在本根内
   // → 只收下拉并还原草稿、弹窗不关；组字期（isComposing）的 Esc 是输入法的事，
@@ -198,9 +242,15 @@ export function SkillCategoryField({
    * 点到别的窗口不等于确认。判据用 hasFocus 而不是 relatedTarget：Chromium 实测点
    * 禁用按钮 / 段落文字 / 页内空白时 blur 的 relatedTarget 也是 null（hasFocus 仍 true），
    * 按 relatedTarget 判会把「先点标题文字再点创建」的页内点击当失活、分类静默丢失。
+   * 组字未确认（D1 修复轮）：仍在组字中、或「刚结束」标记还在（= 这次 compositionend
+   * 是失焦逼出来的，用户没有确认过）→ 不提交，走还原（草稿回 value、下拉收起）。
    */
   const handleBlur = (): void => {
     if (!document.hasFocus()) return;
+    if (isComposingRef.current || justEndedRef.current) {
+      revert();
+      return;
+    }
     if (draft !== null) {
       const trimmed = draft.trim();
       if (trimmed !== '' && trimmed !== value) onChange(trimmed);
@@ -272,6 +322,8 @@ export function SkillCategoryField({
           value={draft ?? value}
           onChange={handleChange}
           onKeyDown={handleKeyDown}
+          onCompositionStart={handleCompositionStart}
+          onCompositionEnd={handleCompositionEnd}
           onFocus={() => {
             setOpen(true);
             // 无草稿展开：高亮跟随 value（G2）；有草稿（窗口失活后重聚焦）
@@ -330,6 +382,9 @@ export function SkillCategoryField({
           >
             {entries.map((entry, i) => {
               const active = i === activeIdx;
+              // D2 修复轮：超长候选名文字单行截断（省略号 + title 全名），图标 shrink-0 不被挤压；
+              // 「新建「…」」项与已有分类项同处理（title = 完整显示文案）
+              const label = entry.kind === 'create' ? `新建「${entry.value}」` : entry.value;
               return (
                 <li
                   key={`${entry.kind}:${entry.value}`}
@@ -354,7 +409,9 @@ export function SkillCategoryField({
                   ) : (
                     <Folder size={14} strokeWidth={1.75} aria-hidden className="shrink-0 text-tertiary" />
                   )}
-                  {entry.kind === 'create' ? `新建「${entry.value}」` : entry.value}
+                  <span className="min-w-0 truncate" title={label}>
+                    {label}
+                  </span>
                 </li>
               );
             })}

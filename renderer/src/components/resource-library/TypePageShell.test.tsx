@@ -808,14 +808,15 @@ describe('TypePageShell - 技能页分类筛选（技能库界面优化 Task 9�
 
   const catSelect = (): HTMLElement => screen.getByLabelText('分类筛选');
 
-  it('分类下拉只在技能页出现，选项带计数：全部分类 4 / 未分类 1 / superpowers 2 / 系统预置 1', () => {
+  it('分类下拉只在技能页出现，选项带计数：全部分类 4 / 未分类 1 / superpower… 2（11 码点截断）/ 系统预置 1', () => {
     useResourceStore.setState({ typeFilter: 'skill', activeType: 'skill', items: catItems });
     const { unmount } = render(
       <TypePageShell type="skill" addItems={[]} onInstall={vi.fn()} onEditAgent={vi.fn()} onOpenPreset={vi.fn()} />,
     );
     // C1：选项序 = 全部分类 → 未分类 → 其余按 compareCategoryNames（拉丁在前：superpowers 先于系统预置）
+    //（D5 修复轮：superpowers 是 11 码点，选项文案截到前 10 + 「…」；value 仍是全名）
     const labels = within(catSelect()).getAllByRole('option').map((o) => o.textContent);
-    expect(labels).toEqual(['全部分类 4', '未分类 1', 'superpowers 2', '系统预置 1']);
+    expect(labels).toEqual(['全部分类 4', '未分类 1', 'superpower… 2', '系统预置 1']);
     // C1 定值：分类下拉在来源下拉右侧；宽 150px、与来源下拉同一个 Select 原子件（py-1.5 shrink-0）
     const sourceSelect = screen.getByLabelText('来源筛选');
     // DOM 位置常量是位掩码——compareDocumentPosition 结果含 FOLLOWING 位 = 来源在分类之前
@@ -844,9 +845,10 @@ describe('TypePageShell - 技能页分类筛选（技能库界面优化 Task 9�
     });
     renderSkillPage();
     // 计数口径（裁定 2）：选项与计数从「来源筛选之后、搜索与分类筛选之前」派生——
-    // 来源=custom 时 builtin 的 superpowers 技能三不计入
+    // 来源=custom 时 builtin 的 superpowers 技能三不计入（D5：11 码点的 superpowers
+    // 选项文案截到前 10 + 「…」）
     const scopedLabels = within(catSelect()).getAllByRole('option').map((o) => o.textContent);
-    expect(scopedLabels).toEqual(['全部分类 2', 'superpowers 1', '写作 1']);
+    expect(scopedLabels).toEqual(['全部分类 2', 'superpower… 1', '写作 1']);
     // 来源 ∩ 分类：技能三（builtin）被来源筛掉，只剩技能二
     expect(document.querySelectorAll('[data-testid^="resource-card-"]')).toHaveLength(1);
     expect(screen.getByText('技能二')).toBeTruthy();
@@ -884,6 +886,24 @@ describe('TypePageShell - 技能页分类筛选（技能库界面优化 Task 9�
     //（技能甲已改走「读书」，筛「编程」后不在列表里）
     act(() => { useResourceStore.setState({ categoryFilter: '编程' }); });
     expect(screen.queryByLabelText('关闭详情')).toBeNull();
+  });
+
+  it('超长分类名的选项文案按码点截到前 10 + 「…」、计数留在末尾；选项 value 仍是全名（D5 修复轮）', () => {
+    const long = '一二三四五六七八九十一二三四五六七八九十'; // 20 码点
+    const items: ResourceItem[] = [
+      mkSkill({ id: 'custom-skill-1', slug: 's1', name: '技能一', skillCategory: long }),
+      mkSkill({ id: 'custom-skill-2', slug: 's2', name: '技能二', skillCategory: long }),
+      mkSkill({ id: 'custom-skill-3', slug: 's3', name: '技能三' }),
+    ];
+    useResourceStore.setState({ typeFilter: 'skill', activeType: 'skill', items });
+    renderSkillPage();
+    const labels = within(catSelect()).getAllByRole('option').map((o) => o.textContent);
+    // 截的是文案不是值：全部分类 / 未分类 / 超长名（前 10 码点 + …）+ 计数
+    expect(labels).toEqual(['全部分类 3', '未分类 1', '一二三四五六七八九十… 2']);
+    const longOption = within(catSelect()).getByText('一二三四五六七八九十… 2') as HTMLOptionElement;
+    expect(longOption.value).toBe(long); // 选中/过滤仍按全名
+    // 下拉宽度定值不动（C1 150px）
+    expect(catSelect()).toHaveClass('w-[150px]');
   });
 
   it('详情面板宽度上限是 720（localStorage 里存 900 → 读回 720）', () => {

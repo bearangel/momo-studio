@@ -54,3 +54,21 @@ export function compareCategoryNames(a: string, b: string): number {
   if (bucketA !== bucketB) return bucketA - bucketB;
   return a.localeCompare(b, 'zh-Hans');
 }
+
+/** 分类筛选下拉选项里分类名的码点上限（D5 修复轮定值：150px 定宽下拉内可读） */
+export const CATEGORY_FILTER_LABEL_MAX_CODE_POINTS = 10;
+
+/**
+ * 分类筛选下拉的选项文案（D5 修复轮）：超长分类名按码点截到前 10 个 + 「…」，
+ * 计数恒在文案末尾。原生 <select> 不出省略号，超长名在 150px 定宽里被硬裁切、
+ * 连计数一起看不见，所以文案先截好。按码点计（不是 UTF-16 单元）——emoji 名字
+ * 不被提前截断。只动展示文案：选项的 value 仍是全名（选中 / 过滤口径不变）。
+ */
+export function categoryFilterOptionLabel(name: string, count: number): string {
+  const points = [...name];
+  const shown =
+    points.length > CATEGORY_FILTER_LABEL_MAX_CODE_POINTS
+      ? `${points.slice(0, CATEGORY_FILTER_LABEL_MAX_CODE_POINTS).join('')}…`
+      : name;
+  return `${shown} ${count}`;
+}

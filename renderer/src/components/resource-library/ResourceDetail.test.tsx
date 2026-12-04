@@ -833,6 +833,16 @@ describe('ResourceDetail — 技能详情面板（技能库界面优化 Task 10�
     expect(await screen.findByText('无法定位技能目录')).toBeTruthy();
   });
 
+  it('安装目录行类名契约（C5 回归，D4 修复轮）：按钮内容宽（self-start）、与路径行间距 6px（容器 gap-1 + 按钮 mt-0.5，不再是 mt-1.5）', async () => {
+    getSkillContentMock.mockResolvedValue(skillContent());
+    render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
+    const reveal = await screen.findByTestId('skill-reveal-button');
+    expect(reveal).toHaveClass('self-start', 'mt-0.5'); // 内容宽 + 2px，叠加容器 gap-1（4px）= 6px
+    expect(reveal.className).not.toContain('mt-1.5'); // 旧定值（10px 实测偏差）不得残留
+    const row = reveal.parentElement as HTMLElement;
+    expect(row).toHaveClass('flex-col', 'gap-1'); // 容器间距定值不变
+  });
+
   it('dirExists=false：内容段提示目录不存在，文件段不渲染，按钮禁用且 title 说明', async () => {
     getSkillContentMock.mockResolvedValue(skillContent({ dirExists: false }));
     render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);

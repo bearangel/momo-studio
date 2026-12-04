@@ -14,6 +14,7 @@ import {
   SKILL_CATEGORY_BUILTIN,
   SKILL_CATEGORY_MAX_CODE_POINTS,
   SKILL_CATEGORY_UNCATEGORIZED,
+  categoryFilterOptionLabel,
   compareCategoryNames,
   sourceLabel,
 } from './resource-helpers';
@@ -82,5 +83,26 @@ describe('compareCategoryNames（分类名排序：拉丁在前，CJK 按拼音�
     expect(
       ['数据库', 'superpowers', '爬虫', '系统预置'].sort(compareCategoryNames),
     ).toEqual(['superpowers', '爬虫', '数据库', '系统预置']);
+  });
+});
+
+describe('categoryFilterOptionLabel（分类筛选选项文案，D5 修复轮）', () => {
+  // 真机证据 30-t16-long-category-filter-selected-closeup.png：原生 <select>（宽
+  // 150px）里 40 字分类名被硬裁切、无省略号、计数不可见——文案先按码点截好，
+  // 计数必须留在末尾。
+  it('恰好 10 个码点不截；11 个码点截到前 10 + 「…」；计数恒在文案末尾', () => {
+    expect(categoryFilterOptionLabel('一二三四五六七八九十', 2)).toBe('一二三四五六七八九十 2');
+    expect(categoryFilterOptionLabel('一二三四五六七八九十A', 2)).toBe('一二三四五六七八九十… 2');
+    expect(categoryFilterOptionLabel('ops', 3)).toBe('ops 3');
+  });
+
+  it('emoji 按码点计：10 个 emoji 不截，11 个截（按 UTF-16 单元会误判）', () => {
+    expect(categoryFilterOptionLabel('😀'.repeat(10), 1)).toBe(`${'😀'.repeat(10)} 1`);
+    expect(categoryFilterOptionLabel('😀'.repeat(11), 1)).toBe(`${'😀'.repeat(10)}… 1`);
+  });
+
+  it('空名与零计数也成立（防御）', () => {
+    expect(categoryFilterOptionLabel('', 0)).toBe(' 0');
+    expect(categoryFilterOptionLabel('😀'.repeat(11), 0)).toBe(`${'😀'.repeat(10)}… 0`);
   });
 });

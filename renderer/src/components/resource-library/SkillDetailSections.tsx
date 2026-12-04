@@ -188,12 +188,13 @@ function SkillDirRow({ item, content }: { item: ResourceItem; content: SkillCont
             </code>
             <CopyButton text={c?.dir ?? ''} label="复制路径" iconOnly />
           </div>
-          {/* 其下 6px（C5）：secondary 小号（h-7）+ FolderOpen 14px */}
+          {/* 其下恰 6px（C5 回归，D4 修复轮）：容器 gap-1 的 4px + 按钮 mt-0.5 的 2px；
+              self-start = 内容宽（不拉伸整行）——secondary 小号（h-7）+ FolderOpen 14px */}
           <Button
             data-testid="skill-reveal-button"
             variant="secondary"
             size="sm"
-            className="mt-1.5"
+            className="mt-0.5 self-start"
             disabled={revealDisabled}
             title={disabledTitle}
             onClick={() => {

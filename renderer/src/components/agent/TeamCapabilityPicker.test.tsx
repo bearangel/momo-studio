@@ -463,6 +463,22 @@ describe('TeamCapabilityPicker — 技能页签按分类分组与整组勾选（
     expect(screen.getByText('(skill-doc-a)')).toBeInTheDocument();
   });
 
+  it('组头类名契约（D3 修复轮）：组名 span 单行截断（min-w-0 truncate）+ title 全名，计数 shrink-0 恒在、行高 h-7', async () => {
+    mockGroupCandidates();
+    renderPicker({ skills: [], mcps: [] });
+    fireEvent.click(screen.getByRole('button', { name: /^技能/ }));
+    await screen.findByText('文档');
+    const head = screen.getByText('文档').closest('.h-7') as HTMLElement;
+    expect(head.classList.contains('h-7')).toBe(true);
+    const label = head.querySelector('span.min-w-0.truncate');
+    expect(label, '组头应有截断的组名 span').not.toBeNull();
+    expect(label!.textContent).toBe('文档');
+    expect(label!.getAttribute('title')).toBe('文档');
+    const count = label!.nextElementSibling;
+    expect(count?.classList.contains('shrink-0')).toBe(true);
+    expect(count?.textContent).toBe('0/3');
+  });
+
   it('勾整组：组内未选中的逐条 addTeamCapability，按顺序；全程 busy；onChanged 只调一次', async () => {
     mockGroupCandidates();
     // 首条 add 挂起（deferred）、后续立即 resolve——观察中途 busy 与写序
