@@ -77,6 +77,8 @@ describe('缺省规则', () => {
     expect(resolveSkillCategory('plugin', 'p', deps())).toBe('未分类');
     expect(resolveSkillCategory('builtin', 'b', deps())).toBe('系统预置');
     expect(resolveSkillCategory('custom', 'c', deps())).toBe('未分类');
+    // 系统预置技能也能设分类（设计 §6.1：所有来源都可改）——用户值压过「系统预置」
+    expect(resolveSkillCategory('builtin', 'b', deps({ 'builtin:b': '常用' }))).toBe('常用');
   });
 
   it('两个常量的值', () => {

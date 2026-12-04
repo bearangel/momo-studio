@@ -353,6 +353,16 @@ describe('技能分类读侧（listResources 出口给技能行填 skillCategory
     expect(skills.find((i) => i.slug === 'fx')?.skillCategory).toBe('未分类');
   });
 
+  it('系统预置技能设过分类：用户值优先于「系统预置」，没设过的照常落缺省', async () => {
+    // 分类表对 source 没有约束，builtin 行写得进去——「给预置技能改分类」走的就是这条读路径
+    upsertSkillCategory('builtin', 'code-review', '数据库');
+
+    const skills = await listResources({ type: 'skill' });
+    expect(skills.find((i) => i.slug === 'code-review')?.skillCategory).toBe('数据库');
+    // 同为系统预置、没设过分类的 remote（catalog 内置技能）照常落「系统预置」
+    expect(skills.find((i) => i.slug === 'remote')?.skillCategory).toBe('系统预置');
+  });
+
   it('插件技能缺省 = 插件名（manifest 的 name）；设过分类则用户值优先', async () => {
     seedDevPlugin('office-pro', 'Office Pro', ['office-export']);
 
