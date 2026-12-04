@@ -2,7 +2,7 @@
 //
 // 迁移 093 专项（oauth_connections + client_origin，清空 Client ID 后不再复用预注册
 // 客户端）：锁什么：
-//   - 093 已注册进 MIGRATIONS：version=93（末位哨兵自 092 移交）、链升序完整
+//   - 093 已注册进 MIGRATIONS：version=93（末位哨兵已随 095 移交）、链升序完整
 //   - 092 终态库上的存量行升级后 client_origin 为 NULL（旧行零回填——升级前的连接
 //     都来自动态注册，NULL 即「自动获得」；store 的插入缺省路径测不出这一点，
 //     必须在迁移层裸 SQL 造存量行验证）

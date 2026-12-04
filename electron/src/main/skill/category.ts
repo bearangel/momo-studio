@@ -3,7 +3,9 @@
 // 技能分类的编排（纯规则在 category-rules.ts，那里是零依赖的叶子）：
 // loadSkillCategoryDeps 把「分类表 + 插件技能清单」装配成 SkillCategoryDeps，
 // 供 resource/library 在列表出口给技能行填 skillCategory（设计 2026-12-04 §6.1）。
-// setSkillCategory 是分类写入的唯一入口（定位 → 校验 → 写/删行 → 广播）。
+// setSkillCategory 是按已装技能改分类的入口（定位 → 校验 → 写/删行 → 广播）。
+// 初始分类不经这里：四个创建入口（表单 form-create / zip zip-uploader / Git
+// git-import / agent 侧 create_skill resource-ops）在写盘后经 repo 直记分类。
 import { listAllPluginSkills } from '../plugin/assembly';
 import { logger } from '../logger';
 import { broadcastResourceChanged } from '../resource/changed-emit';
@@ -53,7 +55,8 @@ export function loadSkillCategoryDeps(): SkillCategoryDeps {
 }
 
 /**
- * 设置一个技能的分类（技能库界面优化设计 2026-12-04 §6.1，分类写入的唯一入口）。
+ * 设置一个已装技能的分类（技能库界面优化设计 2026-12-04 §6.1）。初始分类由四个
+ * 创建入口（表单 / zip / Git / agent create_skill）写盘后经 repo 直记，不经本函数。
  * `category = null` 表示清除（删行、回到缺省分类）。
  *
  * 顺序固定，任何前置校验失败都零写入、不广播：

@@ -30,14 +30,10 @@ import { logger } from '../logger';
 import { isBundledRuntime } from '../util/bundled-runtime';
 import { getDb } from '../storage/db';
 import { listAllPluginSkills } from '../plugin/assembly';
+// 可选分类归一 normalizeOptionalSkillCategory 住在 ./category-rules（规则唯一校验点、
+// 零依赖叶子）——本模块按需 import，不本地定义、也不转发导出。
 import { normalizeOptionalSkillCategory } from './category-rules';
 import { upsertSkillCategory } from '../storage/skill-categories/repo';
-
-/**
- * 三个创建入口（表单 / zip / Git）共用的可选分类归一 normalizeOptionalSkillCategory
- * 自 F2 修复波起住在 ./category-rules（规则唯一校验点，零依赖叶子）——本模块按需
- * import，不再本地定义、也不转发导出。
- */
 
 /** 技能 zip 落盘成功后的全局池内重配置（T6 触发源第二批）：技能内容经 spawn 注入
  *  AGENT_CONFIG，在线成员经 reconfigureAllRunningMembers 池内换芯下一轮生效——

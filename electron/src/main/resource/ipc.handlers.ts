@@ -44,7 +44,10 @@ import { emitPluginEvent } from '../plugin/event-sources';
 //   - registerMcp / uploadSkill 是注册表写入口，语义归 resource 域：registerMcp
 //     落库 source='custom' 后复用 library 的 custom 映射取回 ResourceItem 返回。
 //
-// P4 Task 4 追加：三个 custom 写通道成功后 fire-and-forget 广播资源目录
+// 广播口径：resource:changed 全窗口广播只在两处发出——setSkillCategory（按已装技能
+// 改分类，skill/category.ts）与 agent 自改资源（resource-ops-bridge）。本文件的写通道
+// （registerMcp / uploadSkill / createSkill / importGitRepoSkills）均不广播，写后刷新
+// 由 renderer 在成功回调里主动重拉列表（上传 / Git 导入 / MCP 注册的 onSuccess）。
 //
 
 import { randomUUID } from 'node:crypto';
@@ -293,7 +296,6 @@ export function registerResourceHandlers(): void {
     if (!item) {
       throw new Error(`注册后未在自定义资源中找到 MCP ${config.name}`);
     }
-    // custom 资源变更 → 广播资源目录（fire-and-forget）
     return item;
   });
 
@@ -301,8 +303,8 @@ export function registerResourceHandlers(): void {
   // renderer 经 preload 用 Uint8Array 传输（contextBridge 里 Node Buffer 跨 IPC
   // structured clone 会损坏），main 收到后转回 Buffer。第三参可选分类（2026-12-04）：
   // 留空 = 不改动已有分类，非空由 uploadSkillZip 内统一校验。
-  // 本通道不广播 resource:changed（uploadSkillZip 无广播；renderer 拿到返回后经
-  // onSuccess 主动重拉列表——文件头曾写「统一触发广播」与事实不符，修复波改正）。
+  // 本通道不广播 resource:changed（uploadSkillZip 不广播；renderer 拿到返回后经
+  // onSuccess 主动重拉列表——见文件头「广播口径」）。
   ipcMain.handle(
     'resource:uploadSkill',
     async (_evt, data: Uint8Array | Buffer, filename: string, category?: string) => {
@@ -328,9 +330,9 @@ export function registerResourceHandlers(): void {
 
   // P2.6：第二阶段——按 importId 一次性消费 tmp，逐 skill 幂等/覆盖落盘，返回
   // { imported, failures }（单条失败不中断）。本通道不广播 resource:changed
-  // （importGitRepoSkills 无广播；renderer 全成功走 installNotice 横幅 + onSuccess
-  // 重拉，失败留窗手动处理——此处注释曾写「await 之后才广播」与事实不符，修复波
-  // 改正）。第二参可选分类（2026-12-04）：deps 固定空对象，分类由服务函数统一校验。
+  // （importGitRepoSkills 不广播；renderer 全成功走 installNotice 横幅 + 自动关，
+  // 部分成功留窗展示结果并 onSuccess 重拉，失败留窗手动处理——见文件头「广播口径」）。
+  // 第二参可选分类（2026-12-04）：deps 固定空对象，分类由服务函数统一校验。
   ipcMain.handle(
     'resource:importGitRepoSkills',
     async (_evt, importId: string, category?: string) => {
@@ -448,8 +450,8 @@ export function registerResourceHandlers(): void {
 
   // P2.5 Task 2：MCP 全字段编辑（stdio + 远程；custom 源专用入口，spec §3.3）。
   // view 供编辑弹窗预填全字段；update 走 mcp-config.updateMcpEntry（专用 UPDATE
-  // 保 id/source/installed_at + 池驱逐 + 目录广播），async 包裹让 getMcpEditView
-  // 的同步抛错在 IPC 侧统一为 rejected promise。
+  // 保 id/source/installed_at + 池驱逐，不广播 resource:changed），async 包裹让
+  // getMcpEditView 的同步抛错在 IPC 侧统一为 rejected promise。
   ipcMain.handle(
     'resource:getMcpEditView',
     async (_evt, name: string) => {

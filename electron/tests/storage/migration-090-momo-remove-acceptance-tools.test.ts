@@ -12,7 +12,7 @@
 //
 // 覆盖：089 终态库上的真实升级路径（65 → 63）、替换而非并入、非目标行零改动、
 // 重复重放幂等、冻结名单与 ALL_BUILTIN_TOOLS 全集一致（含顺序——顺序即落库顺序）、
-// 末位哨兵（自 089 移交）、YAML 与冻结名单一致。
+// 末位哨兵（已随 095 移交）、YAML 与冻结名单一致。
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';

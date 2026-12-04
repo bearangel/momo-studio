@@ -31,7 +31,8 @@ import { executeResourceOp } from '../../src/main/agent/resource-ops';
 import type { ListModelsResult, DescribeAgentResult, UpdateCapabilitiesResult, UpdateProfileResult, ResourceOpDeps } from '../../src/main/agent/resource-ops';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { upsertSkillCategory } from '../../src/main/storage/skill-categories/repo';
-import { buildResourceId, parseResourceId } from '../../src/main/resource/types';
+import { listResources } from '../../src/main/resource/library';
+import { parseResourceId } from '../../src/main/resource/types';
 
 // 与 crud-custom-def.test.ts 同款 mock：crud.ts 引入的 runtime 依赖在测试环境不可用。
 // updateCapabilities 的 restart 接线（2026-12-02 池内换芯设计 §3.3）也经这两个边界
@@ -250,11 +251,19 @@ describe('list skills — 分类键与资源库同源（F1 修复波真实链路
     // ④ hub 已装（安装端态夹具，见上）
     seedHubInstalledSkill('hub-skill');
 
-    // item id 一律由 buildResourceId 生成（资源库给已装技能分配 id 的那个函数）
-    setByItemId(buildResourceId('custom', 'skill', 'form-skill'), '数据库');
-    setByItemId(buildResourceId('custom', 'skill', 'zip-skill'), '数据库');
-    setByItemId(buildResourceId('custom', 'skill', 'git-skill'), '数据库');
-    setByItemId(buildResourceId('hub', 'skill', 'hub-skill'), '数据库');
+    // item id 一律取自资源库列表出口（listResources）：详情面板给的是资源库行 id，
+    // 这里从同一条链取——资源库侧的 id 派生一旦漂移（来源标签 / 前缀变了），本用例
+    // 立即红，锁得住 F1 的「分类键与资源库同源」
+    const rows = await listResources({ type: 'skill' });
+    const libraryItemId = (slug: string): string => {
+      const row = rows.find((i) => i.type === 'skill' && i.slug === slug);
+      if (!row) throw new Error(`资源库列表缺技能行：${slug}`);
+      return row.id;
+    };
+    setByItemId(libraryItemId('form-skill'), '数据库');
+    setByItemId(libraryItemId('zip-skill'), '数据库');
+    setByItemId(libraryItemId('git-skill'), '数据库');
+    setByItemId(libraryItemId('hub-skill'), '数据库');
 
     const r = (await executeResourceOp('list', { type: 'skills' }, wsId)) as {
       skills: Array<{ slug: string; source: string; category: string }>;

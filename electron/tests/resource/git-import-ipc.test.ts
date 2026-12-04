@@ -54,7 +54,7 @@ function getHandler(channel: string): (evt: unknown, ...args: unknown[]) => Prom
 }
 
 describe('resource:scanGitRepoSkills — 通道契约', () => {
-  it('透传 url，返回 {importId, skills} 原样；scan 为只读预览不广播', async () => {
+  it('透传 url，返回 {importId, skills} 原样', async () => {
     // importId 形态仿真 randomUUID（Task 3 弹窗以它作 import 凭证回传）
     const stub = {
       importId: '0192f0a0-1234-4000-8000-00000000abcd',
@@ -111,7 +111,7 @@ describe('resource:importGitRepoSkills — 通道契约', () => {
     expect(result).toEqual(stub);
   });
 
-  it('导入抛错（会话失效）→ handler reject 中文透传且不广播', async () => {
+  it('导入抛错（会话失效）→ handler reject 中文透传', async () => {
     gitImportMocks.importGitRepoSkills.mockRejectedValue(new Error('导入会话已失效，请重新扫描'));
     await expect(
       getHandler('resource:importGitRepoSkills')({}, 'stale-import-id'),
