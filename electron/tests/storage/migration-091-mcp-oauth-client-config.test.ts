@@ -90,7 +90,7 @@ describe('migration 091 —— 注册与升级兼容', () => {
         .get('mcp-090') as { oauth_client_json: string | null };
       expect(mcp.oauth_client_json).toBeNull();
       const versions = loadMigrations().map((m) => m.version);
-      expect(versions.at(-1)).toBe(94); // 末位哨兵随迁移 094（team_capabilities + sessions.team_id）落地移交
+      expect(versions.at(-1)).toBe(95); // 末位哨兵随迁移 095（skill_categories）落地移交
       expect(versions).toEqual([...versions].sort((a, b) => a - b));
     } finally {
       cleanup();

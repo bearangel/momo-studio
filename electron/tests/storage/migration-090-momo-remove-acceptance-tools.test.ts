@@ -109,9 +109,9 @@ describe('migration 090 Momo 验收工具删除回填（65 → 63）', () => {
     expect(MOMO_OFF_BOARD_ALL_BUILTIN_TOOL_REFS).not.toContain('reject_task');
   });
 
-  it('用例 E：090 注册为顺延迁移（末位哨兵随 094 落地移交）', () => {
+  it('用例 E：090 注册为顺延迁移（末位哨兵随 095 落地移交）', () => {
     const versions = loadMigrations().map((m) => m.version);
-    expect(versions.at(-1)).toBe(94); // 末位哨兵随迁移 094（team_capabilities + sessions.team_id）落地移交
+    expect(versions.at(-1)).toBe(95); // 末位哨兵随迁移 095（skill_categories）落地移交
     // 版本唯一性（重复注册会让 runner 静默跳过第二条，属契约破坏）
     expect(new Set(versions).size).toBe(versions.length);
   });
