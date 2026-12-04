@@ -18,17 +18,20 @@
 //   搜索态：目录首条「全部结果 N/M」+ 命中的分组；内容区按命中组渲染「分组行」（组头在上、命中名牌在下）；
 //     点目录某组 = 只看该组命中；清空搜索 = 回到之前选中的组。
 //
-// MCP / 技能页签的形态（规格 §3.2.3）：
+// MCP / 技能页签的形态（规格 §3.2.3；技能分组依据自 2026-12-04 起为分类，规格 2026-12-04 §6.4 / C9）：
 //   候选池 = ipc.resource.list({ type, workspaceId }) 过滤 installed && !pluginDisabled；两类候选在挂载时
 //     都拉好（与旧 CapabilityTabs 一致——切到页签时列表已就绪）。拉取失败 → 行内一行错误（不重试、不阻塞；
 //     错误 ≠ 空态）；加载中内容区留空（不拿空态文案顶替）。
-//   分组行（与工具页签搜索态同一个组件）= 组头（三态全选框 + 来源图标 + 中文组名 +「已启用/总数」）+ 名牌在下；
-//     顺序 自定义 → 系统预置 → 插件 → 网络资源（marketplace / smithery / hub 合并，裁定 R-P11）；
-//     名牌 = name、title =「名称（slug）」；组头计数与全选按整组算，搜索只决定哪些名牌露出（与工具页签搜索态一致）。
-//   搜索：按 name / slug 过滤，命中为空的组整组隐藏；无命中 →「无匹配 MCP / 技能」，只读下一个都没启用 →
+//   分组行（与工具页签搜索态同一个组件）= 组头（三态全选框 + 图标 + 中文组名 +「已启用/总数」）+ 名牌在下；
+//     MCP 按来源分组：顺序 自定义 → 系统预置 → 插件 → 网络资源（marketplace / smithery / hub 合并，裁定 R-P11）、
+//     图标按来源；技能按分类分组（在 agent 中一次过选择某个分类下所有技能）：组序 系统预置 → 其余按名称 →
+//     未分类、组头图标统一文件夹（不按来源区分），勾整组 = 当下这批 slug 一次性并入 / 移出（无按分类绑定）；
+//     名牌 = name、title =「名称（slug）」；组头计数与全选按整组算，搜索只决定哪些名牌露出。
+//   搜索：按 name / slug 过滤（技能组：分类名命中 = 整组露出，与工具页签「组名命中 = 整组」同规则），
+//     命中为空的组整组隐藏；无命中 →「无匹配 MCP / 技能」，只读下一个都没启用 →
 //     「未启用任何 MCP / 技能」——空态文案按页签区分，不借用工具页签的措辞（裁定 R-P19）；
 //     已选 slug 有值但都不在候选池时另给「未在候选中找到（N 个引用）」（修复波 N2）。
-//   说明条 = 名称 · slug · description · 来源。
+//   说明条 = 名称 · slug · description · 脚注（MCP =「来源：X」；技能 =「分类：X · 来源：Y」，Y 取 sourceLabel）。
 //
 // 勾态语义不变（沿用旧 ToolPickerPanel）：内置组 = value.tools 绝对集合；插件组 = 受控 pluginChecked +
 // onPluginToggle(changed, on)（changed 为精确名或 plugin:<id>/* 组模式串，denied / 授权换算归调用方）；
@@ -52,6 +55,7 @@ import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type R
 import {
   Check,
   ExternalLink,
+  Folder,
   Info,
   Minus,
   Package,
@@ -65,6 +69,7 @@ import { ipc } from '../../ipc/client';
 import { cn } from '../../lib/cn';
 import type { Capabilities } from '../../lib/capability-helpers';
 import { errorMessage } from '../../lib/error-message';
+import { sourceLabel } from '../../lib/resource-helpers';
 import { useToolCatalog, type ToolCatalogData } from '../../lib/useToolCatalog';
 import type { PluginToolInfo, ResourceItem } from '../../ipc/types';
 import { Segmented, type SegmentedOption } from '../ui/Segmented';
@@ -74,6 +79,7 @@ import {
   applyQuickFill,
   buildToolGroups,
   groupResourcesBySource,
+  groupSkillsByCategory,
   matchesQuery,
   searchToolGroups,
   triState,
@@ -283,6 +289,15 @@ const RESOURCE_GROUP_ICONS: Record<ResourceGroupModel['kind'], LucideIcon> = {
 function ResourceIcon({ kind }: { kind: ResourceGroupModel['kind'] }): JSX.Element {
   const Icon = RESOURCE_GROUP_ICONS[kind];
   return <Icon size={14} strokeWidth={1.75} aria-hidden className="shrink-0 text-tertiary" />;
+}
+
+/**
+ * MCP / 技能页签分组行与说明条的图标（在 ResourceTab 内按组选）：来源组 = 来源图标（MCP，不变）；
+ * 分类组 = 统一文件夹（C9：14px、三级文字色，不按来源区分——技能组不区分候选来源）。
+ */
+function SectionIcon({ section }: { section: ResourceSection }): JSX.Element {
+  if (section.sourceKind) return <ResourceIcon kind={section.sourceKind} />;
+  return <Folder size={14} strokeWidth={1.75} aria-hidden className="shrink-0 text-tertiary" />;
 }
 
 /** 组头的三态全选框；不传 = 不渲染（只读模式「不渲染全选框」） */
@@ -933,9 +948,22 @@ function ToolsTab({ panel, model, directory, baseId }: ToolsTabProps): JSX.Eleme
   );
 }
 
-/** 一行候选：group = 所属来源组（整组——计数与全选按整组算）；item = 露出的候选 */
+/**
+ * ResourceTab 的一个分组（MCP / 技能两种组的最小公共结构）：MCP = 来源组（key = 来源 kind、
+ * 带 sourceKind → 图标按来源选）；技能 = 分类组（key = 分类名、无 sourceKind → 图标统一文件夹，C9）。
+ * key 用作 GroupRow 的 React key。
+ */
+interface ResourceSection {
+  key: string;
+  label: string;
+  items: ResourceItem[];
+  /** 仅来源组（MCP）有：组头 / 说明条图标按它选；分类组（技能）不带此字段 */
+  sourceKind?: ResourceGroupModel['kind'];
+}
+
+/** 一行候选：group = 所属分组（整组——计数与全选按整组算）；item = 露出的候选 */
 interface ResourceRow {
-  group: ResourceGroupModel;
+  group: ResourceSection;
   item: ResourceItem;
 }
 
@@ -946,7 +974,7 @@ interface ResourceTabProps {
   query: string;
 }
 
-/** MCP / 技能页签主体：来源分组行 + 说明条（无目录；搜索框由编排层画） */
+/** MCP / 技能页签主体：MCP 按来源分组、技能按分类分组（C9）+ 说明条（无目录；搜索框由编排层画） */
 function ResourceTab({ panel, kind, candidates, query }: ResourceTabProps): JSX.Element {
   const { mode, value, onChange, markers } = panel;
   const spec = RESOURCE_TABS[kind];
@@ -958,21 +986,35 @@ function ResourceTab({ panel, kind, candidates, query }: ResourceTabProps): JSX.
   const searching = query.trim().length > 0;
 
   /**
-   * 列出的分组行：候选按来源分组，只留命中搜索的候选；只读模式再只留已启用的，空组隐藏。
-   * group 保留整组条目——组头的「已启用/总数」与全选按整组算，搜索只决定哪些名牌露出。
+   * 列出的分组行：MCP 候选按来源分组、技能候选按分类分组（2026-12-04 技能库界面优化，C9），
+   * 只留命中搜索的候选；只读模式再只留已启用的，空组隐藏。group 保留整组条目——组头的「已启用/总数」
+   * 与全选按整组算，搜索只决定哪些名牌露出（技能组：分类名命中 = 整组露出，与工具页签「组名命中 = 整组」同规则）。
    */
-  const sections = useMemo<Array<{ group: ResourceGroupModel; rows: ResourceRow[] }>>(() => {
+  const sections = useMemo<Array<{ group: ResourceSection; rows: ResourceRow[] }>>(() => {
     if (candidates.status !== 'ready') return [];
-    return groupResourcesBySource(candidates.items)
-      .map((group) => ({
-        group,
-        rows: group.items
-          .filter((item) => !searching || matchesQuery(query, [item.name, item.slug]))
-          .filter((item) => !readonly || selected.has(item.slug))
-          .map((item) => ({ group, item })),
-      }))
+    const groups: ResourceSection[] =
+      kind === 'skill'
+        ? groupSkillsByCategory(candidates.items)
+        : groupResourcesBySource(candidates.items).map((group) => ({
+            key: group.kind,
+            label: group.label,
+            items: group.items,
+            sourceKind: group.kind,
+          }));
+    return groups
+      .map((group) => {
+        // 技能组的搜索谓词加一档「分类名命中 = 整组」；MCP 组保持只按 name / slug（一行不改）
+        const wholeGroup = kind === 'skill' && matchesQuery(query, [group.label]);
+        return {
+          group,
+          rows: group.items
+            .filter((item) => !searching || wholeGroup || matchesQuery(query, [item.name, item.slug]))
+            .filter((item) => !readonly || selected.has(item.slug))
+            .map((item) => ({ group, item })),
+        };
+      })
       .filter((section) => section.rows.length > 0);
-  }, [candidates, searching, query, readonly, selected]);
+  }, [candidates, searching, query, readonly, selected, kind]);
 
   // 说明条显示「当前聚焦的名牌」：悬停 / 聚焦过的行（仍在列出）优先，否则第一行
   const flatRows = sections.flatMap((section) => section.rows);
@@ -997,7 +1039,7 @@ function ResourceTab({ panel, kind, candidates, query }: ResourceTabProps): JSX.
         : resolveEmptyText(kind, candidates.items.length, searching)
       : null;
 
-  const enabledCount = (group: ResourceGroupModel): number =>
+  const enabledCount = (group: ResourceSection): number =>
     group.items.filter((item) => selected.has(item.slug)).length;
 
   function toggleItem(item: ResourceItem, next: boolean): void {
@@ -1007,7 +1049,7 @@ function ResourceTab({ panel, kind, candidates, query }: ResourceTabProps): JSX.
     onChange({ ...value, [spec.bucket]: list });
   }
 
-  function toggleGroup(group: ResourceGroupModel, next: boolean): void {
+  function toggleGroup(group: ResourceSection, next: boolean): void {
     const slugs = group.items.map((item) => item.slug);
     const list = next ? [...new Set([...bucket, ...slugs])] : bucket.filter((slug) => !slugs.includes(slug));
     onChange({ ...value, [spec.bucket]: list });
@@ -1029,10 +1071,10 @@ function ResourceTab({ panel, kind, candidates, query }: ResourceTabProps): JSX.
             <div className="flex flex-col gap-3 p-1.5">
               {sections.map(({ group, rows }) => (
                 <GroupRow
-                  key={group.kind}
+                  key={group.key}
                   head={
                     <GroupHead
-                      icon={<ResourceIcon kind={group.kind} />}
+                      icon={<SectionIcon section={group} />}
                       label={group.label}
                       checkbox={
                         readonly
@@ -1064,11 +1106,15 @@ function ResourceTab({ panel, kind, candidates, query }: ResourceTabProps): JSX.
           </div>
           {stripRow && (
             <Strip
-              icon={<ResourceIcon kind={stripRow.group.kind} />}
+              icon={<SectionIcon section={stripRow.group} />}
               label={stripRow.item.name}
               code={stripRow.item.slug}
               description={stripRow.item.description}
-              foot={`来源：${stripRow.group.label}`}
+              foot={
+                kind === 'skill'
+                  ? `分类：${stripRow.group.label} · 来源：${sourceLabel(stripRow.item.source)}`
+                  : `来源：${stripRow.group.label}`
+              }
             />
           )}
         </>

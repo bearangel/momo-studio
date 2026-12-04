@@ -1039,12 +1039,11 @@ describe('CapabilityPanel — 技能页签', () => {
     await awaitCatalog();
     fireEvent.click(tabRadio(/^技能/));
     await screen.findByRole('checkbox', { name: '代码审查（code-review）' });
-    // 来源分组与组头同 MCP；未安装与停用插件的技能不出现
+    // 按分类分组（夹具不带 skillCategory → 同落「未分类」，组内保持候选顺序）；未安装与停用插件的技能不出现
     expect(within(screen.getByRole('tabpanel')).getAllByRole('checkbox').map((el) => el.getAttribute('aria-label'))).toEqual([
-      '启用 自定义 全部技能',
-      'PRD 写作（prd）',
-      '启用 系统预置 全部技能',
+      '启用 未分类 全部技能',
       '代码审查（code-review）',
+      'PRD 写作（prd）',
     ]);
     // 勾选 → onChange.skills 加入（tools / mcps 原样带回）；取消 → 移除
     fireEvent.click(chip('代码审查（code-review）'));
@@ -1054,8 +1053,214 @@ describe('CapabilityPanel — 技能页签', () => {
     fireEvent.click(chip('代码审查（code-review）'));
     expect(onChange).toHaveBeenLastCalledWith({ tools: [], mcps: ['github'], skills: [] });
     // 组头全选 = 整组并入（已有项在前）
-    fireEvent.click(chip('启用 自定义 全部技能'));
+    fireEvent.click(chip('启用 未分类 全部技能'));
     expect(onChange).toHaveBeenLastCalledWith({ tools: [], mcps: ['github'], skills: ['code-review', 'prd'] });
+  });
+});
+
+/**
+ * 技能页签按分类分组（技能库界面优化 2026-12-04，规格 §6.4 / 预览定值 C9）：
+ * 分组依据从来源换成分类（groupSkillsByCategory），组头图标统一文件夹，
+ * 组头勾选框一键勾整组——勾的是当下这一批 slug，不引入按分类绑定。
+ * MCP 页签一行不改，回归锁见本 describe 末条与上方「MCP 页签」段。
+ */
+describe('CapabilityPanel — 技能页签按分类分组（C9）', () => {
+  /** 组头勾选框旁的图标（label 的下一个兄弟，同「MCP 页签」段的 iconOf） */
+  const headIcon = (head: string): Element => {
+    const icon = chip(head).closest('label')?.nextElementSibling;
+    if (!icon) throw new Error(`未找到组头「${head}」的图标`);
+    return icon;
+  };
+
+  it('技能页签按分类分组，组顺序与组头计数正确；组头图标统一为文件夹', async () => {
+    mockResources(
+      [],
+      [
+        // 输入顺序故意打乱：组序 = 系统预置 → 其余按名称（拉丁开头在前、CJK 之间按拼音）→ 未分类，组内保持候选顺序
+        resource('skill', 'custom', 'db-helper', '数据库助手', { skillCategory: '数据库' }),
+        resource('skill', 'marketplace', 'writer', '写作助手', { skillCategory: '写作' }),
+        resource('skill', 'custom', 'agent-ops', 'Agent 运维', { skillCategory: 'agent-ops' }),
+        resource('skill', 'plugin', 'cg-usage', 'cg-usage', { skillCategory: '插件技能' }),
+        resource('skill', 'builtin', 'code-review', '代码审查', { skillCategory: '系统预置' }),
+        resource('skill', 'custom', 'sql-lint', 'SQL 检查', { skillCategory: '数据库' }),
+        resource('skill', 'custom', 'no-cat', '无分类技能'),
+      ],
+    );
+    await renderPanel();
+    await awaitCatalog();
+    fireEvent.click(tabRadio(/^技能/));
+    await screen.findByRole('checkbox', { name: '代码审查（code-review）' });
+    // DOM 顺序 = 组头 + 该组名牌（与来源无关——marketplace / 插件来源的技能同样按分类落组）
+    expect(within(screen.getByRole('tabpanel')).getAllByRole('checkbox').map((el) => el.getAttribute('aria-label'))).toEqual([
+      '启用 系统预置 全部技能',
+      '代码审查（code-review）',
+      '启用 agent-ops 全部技能',
+      'Agent 运维（agent-ops）',
+      '启用 插件技能 全部技能',
+      'cg-usage（cg-usage）',
+      '启用 数据库 全部技能',
+      '数据库助手（db-helper）',
+      'SQL 检查（sql-lint）',
+      '启用 写作 全部技能',
+      '写作助手（writer）',
+      '启用 未分类 全部技能',
+      '无分类技能（no-cat）',
+    ]);
+    // 组头计数 = 已启用 / 总数（按整组算）
+    expect(within(headOf('启用 数据库 全部技能')).getByText('0/2')).toBeInTheDocument();
+    // 组头图标统一为文件夹（不按来源区分——「系统预置」分类的组也是文件夹，不是 Package）
+    for (const head of [
+      '启用 系统预置 全部技能',
+      '启用 agent-ops 全部技能',
+      '启用 插件技能 全部技能',
+      '启用 数据库 全部技能',
+      '启用 写作 全部技能',
+      '启用 未分类 全部技能',
+    ]) {
+      expect(headIcon(head)).toHaveClass('lucide-folder');
+    }
+    expect(headIcon('启用 系统预置 全部技能')).not.toHaveClass('lucide-package');
+  });
+
+  it('组头勾选框：勾整组 = 组内全部 slug 进 value.skills；取消 = 全部移除', async () => {
+    mockResources(
+      [],
+      [
+        resource('skill', 'custom', 'db-helper', '数据库助手', { skillCategory: '数据库' }),
+        resource('skill', 'custom', 'sql-lint', 'SQL 检查', { skillCategory: '数据库' }),
+        resource('skill', 'marketplace', 'writer', '写作助手', { skillCategory: '写作' }),
+      ],
+    );
+    const { onChange, rerenderPanel } = await renderPanel({ value: caps([], ['github'], ['writer']) });
+    await awaitCatalog();
+    fireEvent.click(tabRadio(/^技能/));
+    await screen.findByRole('checkbox', { name: '数据库助手（db-helper）' });
+    const db = () => chip('启用 数据库 全部技能') as HTMLInputElement;
+    // 未勾 → 点全选 = 整组并入（已有项在前，组内按候选顺序）；tools / mcps 原样带回
+    expect(db().checked).toBe(false);
+    expect(db().indeterminate).toBe(false);
+    fireEvent.click(db());
+    expect(onChange).toHaveBeenLastCalledWith({ tools: [], mcps: ['github'], skills: ['writer', 'db-helper', 'sql-lint'] });
+
+    // 全勾 → checked；点取消 = 整组移除，别的组不受影响
+    rerenderPanel({ value: caps([], ['github'], ['writer', 'db-helper', 'sql-lint']) });
+    expect(db().checked).toBe(true);
+    expect(db().indeterminate).toBe(false);
+    fireEvent.click(db());
+    expect(onChange).toHaveBeenLastCalledWith({ tools: [], mcps: ['github'], skills: ['writer'] });
+
+    // 部分勾选 → indeterminate
+    rerenderPanel({ value: caps([], ['github'], ['db-helper']) });
+    expect(db().checked).toBe(false);
+    expect(db().indeterminate).toBe(true);
+    // 提交载荷仍是 slug 数组：勾整组不产生任何「按分类」的中间概念
+    expect(onChange).not.toHaveBeenCalledWith(expect.objectContaining({ skills: expect.arrayContaining(['category:数据库']) }));
+  });
+
+  it('搜索命中分类名时整组全部露出；说明条脚注是「分类：X · 来源：Y」', async () => {
+    mockResources(
+      [],
+      [
+        resource('skill', 'custom', 'db-helper', '数据库助手', { skillCategory: '数据库' }),
+        resource('skill', 'custom', 'sql-lint', 'SQL 检查', { skillCategory: '数据库' }),
+        resource('skill', 'marketplace', 'writer', '写作助手', { skillCategory: '写作' }),
+      ],
+    );
+    await renderPanel();
+    await awaitCatalog();
+    fireEvent.click(tabRadio(/^技能/));
+    await screen.findByRole('checkbox', { name: '数据库助手（db-helper）' });
+    const search = screen.getByRole('searchbox', { name: '搜索技能' });
+
+    // 分类名命中 = 整组全部露出（两个名牌都在），没有命中的「写作」组整组隐藏
+    fireEvent.change(search, { target: { value: '数据库' } });
+    expect(chip('数据库助手（db-helper）')).toBeInTheDocument();
+    expect(chip('SQL 检查（sql-lint）')).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: '写作助手（writer）' })).toBeNull();
+    expect(screen.queryByRole('checkbox', { name: '启用 写作 全部技能' })).toBeNull();
+    // 组头计数仍按整组算
+    expect(within(headOf('启用 数据库 全部技能')).getByText('0/2')).toBeInTheDocument();
+
+    // 分类名未命中 → 退回 name / slug 过滤，只留命中的名牌；组头照常
+    fireEvent.change(search, { target: { value: 'sql' } });
+    expect(chip('SQL 检查（sql-lint）')).toBeInTheDocument();
+    expect(screen.queryByRole('checkbox', { name: '数据库助手（db-helper）' })).toBeNull();
+    expect(chip('启用 数据库 全部技能')).toBeInTheDocument();
+
+    // 无命中 → 本页签的「无匹配技能」；清空 → 全部回来
+    fireEvent.change(search, { target: { value: 'zzz' } });
+    expect(screen.getByText('无匹配技能')).toBeInTheDocument();
+    fireEvent.change(search, { target: { value: '' } });
+    expect(chip('数据库助手（db-helper）')).toBeInTheDocument();
+    expect(chip('写作助手（writer）')).toBeInTheDocument();
+
+    // 说明条脚注 =「分类：X · 来源：Y」（默认 = 第一行；悬停另一名牌 → 随之切换）；图标随组 = 文件夹
+    expect(within(strip()).getByText('分类：数据库 · 来源：自定义')).toBeInTheDocument();
+    expect(strip().querySelector('svg')).toHaveClass('lucide-folder');
+    fireEvent.pointerEnter(chipRow('写作助手（writer）'));
+    expect(within(strip()).getByText('分类：写作 · 来源：网络资源')).toBeInTheDocument();
+    expect(within(strip()).queryByText('分类：数据库 · 来源：自定义')).toBeNull();
+  });
+
+  it('候选不带 skillCategory 字段时归入「未分类」组', async () => {
+    mockResources(
+      [],
+      [
+        resource('skill', 'builtin', 'code-review', '代码审查'),
+        resource('skill', 'custom', 'prd', 'PRD 写作'),
+        // 纯空白同缺字段处理（skillCategoryOf trim 后落「未分类」）
+        resource('skill', 'marketplace', 'blank', '空白分类', { skillCategory: '   ' }),
+      ],
+    );
+    await renderPanel();
+    await awaitCatalog();
+    fireEvent.click(tabRadio(/^技能/));
+    await screen.findByRole('checkbox', { name: '代码审查（code-review）' });
+    // 缺字段 / 纯空白同落「未分类」，一组到底；组内保持候选顺序
+    expect(within(screen.getByRole('tabpanel')).getAllByRole('checkbox').map((el) => el.getAttribute('aria-label'))).toEqual([
+      '启用 未分类 全部技能',
+      '代码审查（code-review）',
+      'PRD 写作（prd）',
+      '空白分类（blank）',
+    ]);
+  });
+
+  it('MCP 页签仍按来源分组（回归锁）；只读模式技能页签同样按分类、无勾选框', async () => {
+    mockResources(
+      [resource('mcp', 'custom', 'github', 'GitHub'), resource('mcp', 'builtin', 'figma', 'Figma')],
+      [
+        resource('skill', 'custom', 'db-helper', '数据库助手', { skillCategory: '数据库' }),
+        resource('skill', 'marketplace', 'writer', '写作助手', { skillCategory: '写作' }),
+        resource('skill', 'custom', 'no-cat', '无分类技能'),
+      ],
+    );
+    const { onChange, rerenderPanel } = await renderPanel({ value: caps([], [], ['db-helper', 'writer']) });
+    await awaitCatalog();
+    // MCP 回归锁：仍是来源分组与来源图标，说明条脚注仍是「来源：X」（无「分类：」前缀）
+    fireEvent.click(tabRadio(/^MCP/));
+    await screen.findByRole('checkbox', { name: 'GitHub（github）' });
+    expect(within(headOf('启用 自定义 全部 MCP')).getByText('自定义')).toBeInTheDocument();
+    expect(within(headOf('启用 系统预置 全部 MCP')).getByText('系统预置')).toBeInTheDocument();
+    expect(headIcon('启用 自定义 全部 MCP')).toHaveClass('lucide-wrench');
+    expect(within(strip()).getByText('来源：自定义')).toBeInTheDocument();
+    expect(within(strip()).queryByText(/分类：/)).toBeNull();
+
+    // 只读技能页签：同样按分类分组；只列已启用（「未分类」组 0 启用 → 整组隐藏）；无勾选框
+    fireEvent.click(tabRadio(/^技能/));
+    await screen.findByRole('checkbox', { name: '数据库助手（db-helper）' });
+    rerenderPanel({ mode: 'readonly', value: caps([], [], ['db-helper', 'writer']) });
+    await screen.findByText('数据库助手', { selector: '.chip span' });
+    expect(screen.queryByRole('checkbox')).toBeNull();
+    expect(within(screen.getByRole('tabpanel')).getByText('数据库')).toBeInTheDocument();
+    expect(within(screen.getByRole('tabpanel')).getByText('写作')).toBeInTheDocument();
+    expect(within(screen.getByRole('tabpanel')).queryByText('未分类')).toBeNull();
+    expect(chipByText('数据库助手')).toHaveClass('chip-ro');
+    expect(chipByText('写作助手')).toBeInTheDocument();
+    expect(screen.queryByText('无分类技能')).toBeNull();
+    // 说明条脚注仍是「分类：X · 来源：Y」（默认 = 第一个已启用行）；点击名牌不触发 onChange
+    expect(within(strip()).getByText('分类：数据库 · 来源：自定义')).toBeInTheDocument();
+    fireEvent.click(chipByText('数据库助手'));
+    expect(onChange).not.toHaveBeenCalled();
   });
 });
 
@@ -1114,11 +1319,12 @@ describe('CapabilityPanel — MCP / 技能搜索', () => {
     expect(skillSearch).toHaveAttribute('placeholder', '搜索技能…');
     expect(skillSearch).toHaveValue('');
     expect(chip('PRD 写作（prd）')).toBeInTheDocument();
-    // 技能搜索：slug 片段命中 代码审查；「自定义」组没有命中 → 隐藏
+    // 技能搜索：slug 片段命中 代码审查；分类名「未分类」未命中 → 只留命中的名牌，组头照常（计数按整组算）
     fireEvent.change(skillSearch, { target: { value: 'code-re' } });
     expect(chip('代码审查（code-review）')).toBeInTheDocument();
     expect(screen.queryByRole('checkbox', { name: 'PRD 写作（prd）' })).toBeNull();
-    expect(screen.queryByRole('checkbox', { name: '启用 自定义 全部技能' })).toBeNull();
+    expect(chip('启用 未分类 全部技能')).toBeInTheDocument();
+    expect(within(headOf('启用 未分类 全部技能')).getByText('0/2')).toBeInTheDocument();
     fireEvent.click(tabRadio(/^MCP/));
     expect(screen.getByRole('searchbox', { name: '搜索 MCP' })).toHaveValue('slack');
     expect(chip('Slack（slack）')).toBeInTheDocument();
