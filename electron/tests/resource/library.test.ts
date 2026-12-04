@@ -11,12 +11,25 @@
 //   - fetchCatalog 失败时 builtin 返回空，但 custom 仍工作
 //   - resolveResourceById 合法 id 反查
 //   - resolveResourceById 非法 id 返回 null
+//   - 技能分类读侧（技能库界面优化设计 2026-12-04 §6.1，见文末 describe）：技能行带
+//     skillCategory（用户值 > 插件名 > 系统预置 > 未分类）、非技能行不带、分类表不可读
+//     时全部落缺省且不抛、依赖装配整体失败时列表照常返回
 // 隔离：vi.mock 替换 fetchCatalog / listCustomResources / installer.listInstalled /
-// zip-uploader，避免真实 HTTP + DB + fs 依赖。
+// zip-uploader，避免真实 HTTP + 各来源拼装的 DB + fs 依赖。技能分类读侧走真实链：
+// 真实迁移链建表（skill_categories / plugins），分类行经真实 repo 写入，插件技能清单
+// 经 dev 源插件行 + 临时目录走真实扫描；logger 只静音（warn 可断言）。
 
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { listResources, resolveResourceById } from '../../src/main/resource/library';
 import type { ResourceItem } from '../../src/main/resource/types';
+import { closeDb, runMigrations } from '../../src/main/storage/db';
+import { getSkillCategoryMap, upsertSkillCategory } from '../../src/main/storage/skill-categories/repo';
+import { listAllPluginSkills } from '../../src/main/plugin/assembly';
+import { upsertPlugin } from '../../src/main/plugin/registry';
+import { logger } from '../../src/main/logger';
 const mockCatalog = {
   version: '1.0', updatedAt: '2026-11-02',
   items: [
@@ -88,6 +101,27 @@ const { hubInstallMocks } = vi.hoisted(() => ({
 }));
 vi.mock('../../src/main/resource/hub-install', () => hubInstallMocks);
 
+// ─── 技能分类读侧（技能库界面优化 2026-12-04 §6.1）──────────────────────────
+// 只静音日志（控制台 / 日志文件边界）：真实迁移链每条用例打近百行 Applying migration。
+// warn 可断言——分类表不可读、依赖装配失败各留一条。
+vi.mock('../../src/main/logger', () => ({
+  logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
+// 分类表 repo（任务 1）与插件技能清单：缺省行为 = 真实实现（vi.fn 只是包了一层，好让
+// 个别用例用 mockImplementationOnce 让它抛一次）。「分类表不可读」原本想靠「不跑迁移」
+// 模拟，但同文件其它用例已跑迁移，改为让 getSkillCategoryMap 抛错等价模拟。
+vi.mock('../../src/main/storage/skill-categories/repo', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/storage/skill-categories/repo')>();
+  return { ...actual, getSkillCategoryMap: vi.fn(actual.getSkillCategoryMap) };
+});
+vi.mock('../../src/main/plugin/assembly', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/plugin/assembly')>();
+  return { ...actual, listAllPluginSkills: vi.fn(actual.listAllPluginSkills) };
+});
+
+let tmpRoot: string;
+
 beforeEach(() => {
   installerMocks.listInstalled.mockReset();
   installerMocks.listInstalled.mockReturnValue([]);
@@ -101,6 +135,21 @@ beforeEach(() => {
   hubInstallMocks.listHubInstalledResources.mockReturnValue([]);
   hubInstallMocks.listHubCatalogResources.mockReset();
   hubInstallMocks.listHubCatalogResources.mockResolvedValue([]);
+  // 真实迁移链（技能分类读侧要读 skill_categories / plugins 两张表）：每条用例一个全新的
+  // 用户数据目录——分类行、插件行不跨用例留存
+  tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ap-resource-library-'));
+  process.env.AP_USER_DATA_DIR = tmpRoot;
+  runMigrations();
+  // mockReset 把 vi.fn(真实实现) 复位回真实实现，并清掉上个用例残留的「抛一次」
+  vi.mocked(getSkillCategoryMap).mockReset();
+  vi.mocked(listAllPluginSkills).mockReset();
+  vi.mocked(logger.warn).mockClear();
+});
+
+afterEach(() => {
+  closeDb();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  delete process.env.AP_USER_DATA_DIR;
 });
 
 describe('listResources', () => {
@@ -212,6 +261,159 @@ describe('resolveResourceById', () => {
   it('非法 id 返回 null', async () => {
     const item = await resolveResourceById('invalid');
     expect(item).toBeNull();
+  });
+});
+
+// ─── 技能分类读侧（技能库界面优化设计 2026-12-04 §6.1）──────────────────────
+// listResources 出口统一给已安装的技能行填 skillCategory：用户值（skill_categories，
+// 经任务 1 的 repo 写入）> 插件名（listAllPluginSkills 真实扫描）> 系统预置 > 未分类。
+// custom / plugin 源的技能行经 listCustomResources 桩注入——library 只从它取这两类行
+// （zip-uploader listInstalled 的非 builtin 条目在 library 的 builtin 合并面被跳过，
+// 桩它出不了 custom 行）。
+describe('技能分类读侧（listResources 出口给技能行填 skillCategory）', () => {
+  /** 已安装的技能行（custom / plugin 源，形状同 resource/custom.ts 的产出） */
+  function skillRow(source: 'custom' | 'plugin', slug: string): ResourceItem {
+    return {
+      id: `${source}-skill-${slug}`,
+      type: 'skill',
+      source,
+      slug,
+      name: slug,
+      description: '',
+      installed: true,
+      installable: false,
+      removable: source === 'custom',
+      custom: { installedAt: '2026-12-04' },
+    };
+  }
+
+  /** dev 源插件：momo-plugin.json（name 可缺省）+ skills/<slug>/SKILL.md——listAllPluginSkills 真实扫描链 */
+  function seedDevPlugin(pluginId: string, name: string | undefined, skills: string[]): void {
+    const root = path.join(tmpRoot, 'dev-plugins', pluginId);
+    for (const slug of skills) {
+      fs.mkdirSync(path.join(root, 'skills', slug), { recursive: true });
+      fs.writeFileSync(
+        path.join(root, 'skills', slug, 'SKILL.md'),
+        `---\nname: ${slug}\ndescription: 插件技能\n---\n\n插件正文。\n`,
+      );
+    }
+    const manifest = JSON.stringify({
+      id: pluginId,
+      version: '1.0.0',
+      description: '测试插件',
+      components: { skills: './skills' },
+      ...(name !== undefined ? { name } : {}),
+    });
+    fs.writeFileSync(path.join(root, 'momo-plugin.json'), manifest);
+    upsertPlugin({
+      id: pluginId,
+      version: '1.0.0',
+      manifestJson: manifest,
+      state: 'active',
+      source: 'dev',
+      sourcePath: root,
+      installedAt: new Date().toISOString(),
+    });
+  }
+
+  /** 让下一次 listResources 的 listCustomResources 桩只返回这几行（同本文件对 fetchCatalog 的覆写写法） */
+  async function withCustomRows(...rows: ResourceItem[]): Promise<void> {
+    const { listCustomResources } = await import('../../src/main/resource/custom');
+    vi.mocked(listCustomResources).mockReturnValueOnce([...rows]);
+  }
+
+  it('listResources：技能行带 skillCategory（用户值优先），非技能行不带', async () => {
+    await withCustomRows(skillRow('custom', 'fx'));
+    upsertSkillCategory('custom', 'fx', '数据库');
+
+    const items = await listResources({ type: 'skill' });
+    expect(items.find((i) => i.slug === 'fx')?.skillCategory).toBe('数据库');
+
+    // 非技能行不带该字段（这次调用走 listCustomResources 的缺省桩：custom mcp 一行）
+    const all = await listResources();
+    expect(all.find((i) => i.id === 'custom-mcp-github')).toBeDefined();
+    expect(all.filter((i) => i.type !== 'skill').some((i) => 'skillCategory' in i)).toBe(false);
+  });
+
+  it('没设置过分类的技能按来源落缺省：系统预置 →「系统预置」，自定义 →「未分类」', async () => {
+    await withCustomRows(skillRow('custom', 'fx'));
+
+    const skills = await listResources({ type: 'skill' });
+    expect(skills.find((i) => i.slug === 'code-review')?.skillCategory).toBe('系统预置');
+    expect(skills.find((i) => i.slug === 'remote')?.skillCategory).toBe('系统预置');
+    expect(skills.find((i) => i.slug === 'fx')?.skillCategory).toBe('未分类');
+  });
+
+  it('插件技能缺省 = 插件名（manifest 的 name）；设过分类则用户值优先', async () => {
+    seedDevPlugin('office-pro', 'Office Pro', ['office-export']);
+
+    await withCustomRows(skillRow('plugin', 'office-export'));
+    const skills = await listResources({ type: 'skill' });
+    expect(skills.find((i) => i.slug === 'office-export')?.skillCategory).toBe('Office Pro');
+
+    upsertSkillCategory('plugin', 'office-export', '数据库');
+    await withCustomRows(skillRow('plugin', 'office-export'));
+    const categorized = await listResources({ type: 'skill' });
+    expect(categorized.find((i) => i.slug === 'office-export')?.skillCategory).toBe('数据库');
+  });
+
+  it('manifest 没有 name 的插件：技能缺省分类 = 插件 id', async () => {
+    seedDevPlugin('bare', undefined, ['bare-skill']);
+
+    await withCustomRows(skillRow('plugin', 'bare-skill'));
+    const skills = await listResources({ type: 'skill' });
+    expect(skills.find((i) => i.slug === 'bare-skill')?.skillCategory).toBe('bare');
+  });
+
+  it('两个插件提供同名技能：取插件 id 升序第一个的插件名（与 listAllPluginSkills().find 同口径）', async () => {
+    seedDevPlugin('plug-a', '甲插件', ['shared']);
+    seedDevPlugin('plug-b', '乙插件', ['shared']);
+
+    await withCustomRows(skillRow('plugin', 'shared'));
+    const skills = await listResources({ type: 'skill' });
+    expect(skills.find((i) => i.slug === 'shared')?.skillCategory).toBe('甲插件');
+  });
+
+  it('分类表不可读时全部落缺省且不抛', async () => {
+    // 表里明明有用户值——「不可读」必须视同没有（落缺省），既不抛也不读到旧值
+    upsertSkillCategory('custom', 'fx', '数据库');
+    seedDevPlugin('office-pro', 'Office Pro', ['office-export']);
+    await withCustomRows(skillRow('custom', 'fx'), skillRow('plugin', 'office-export'));
+    vi.mocked(getSkillCategoryMap).mockImplementationOnce(() => {
+      throw new Error('no such table: skill_categories');
+    });
+
+    const skills = await listResources({ type: 'skill' });
+    // 同一条夹具技能行：落缺省「未分类」
+    expect(skills.find((i) => i.slug === 'fx')?.skillCategory).toBe('未分类');
+    // 缺省规则照常生效：插件名照常装配、系统预置照常
+    expect(skills.find((i) => i.slug === 'office-export')?.skillCategory).toBe('Office Pro');
+    expect(skills.find((i) => i.slug === 'code-review')?.skillCategory).toBe('系统预置');
+    // 只留一条 warn
+    expect(vi.mocked(logger.warn)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(logger.warn).mock.calls[0]?.[0]).toMatch(/分类/);
+  });
+
+  it('依赖装配整体失败（如插件表不可读）：列表照常返回，只 warn 不抛', async () => {
+    await withCustomRows(skillRow('custom', 'fx'));
+    vi.mocked(listAllPluginSkills).mockImplementationOnce(() => {
+      throw new Error('no such table: plugins');
+    });
+
+    const skills = await listResources({ type: 'skill' });
+    // 行照常返回，只是技能行不带分类（渲染层对缺字段回落「未分类」）
+    expect(skills.map((i) => i.slug).sort()).toEqual(['code-review', 'fx', 'remote']);
+    expect(skills.some((i) => 'skillCategory' in i)).toBe(false);
+    expect(vi.mocked(logger.warn)).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(logger.warn).mock.calls[0]?.[0]).toMatch(/分类/);
+  });
+
+  it('列表里没有技能行时不装配分类依赖（纯 agent / mcp 列表零额外 IO）', async () => {
+    const agents = await listResources({ type: 'agent' });
+    expect(agents.length).toBeGreaterThan(0);
+    expect(agents.every((i) => i.type === 'agent')).toBe(true);
+    expect(getSkillCategoryMap).not.toHaveBeenCalled();
+    expect(listAllPluginSkills).not.toHaveBeenCalled();
   });
 });
 

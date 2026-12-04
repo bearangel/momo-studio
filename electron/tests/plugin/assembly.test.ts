@@ -6,13 +6,21 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { beforeEach, afterEach, describe, expect, it } from 'vitest';
+import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
+
+// 只静音日志（控制台 / 日志文件边界）——迁移链、库、插件树全部真实。不静音的话每条
+// 用例打近百行「Applying migration」，淹没真正的失败信息。
+vi.mock('../../src/main/logger', () => ({
+  logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
 import { closeDb, getDb, runMigrations } from '../../src/main/storage/db';
 import {
   buildPluginToolRefs,
   buildPluginSkillRefs,
   buildPluginMcpNames,
   filterDisabledPluginMcps,
+  listAllPluginSkills,
   resolvePluginRoot,
 } from '../../src/main/plugin/assembly';
 import { upsertPlugin, setPluginEnabled } from '../../src/main/plugin/registry';
@@ -168,6 +176,33 @@ describe('buildPluginSkillRefs', () => {
     setPluginEnabled('cg', 'ws2', true);
     setPluginEnabled('cg', 'ws1', false);
     expect(buildPluginSkillRefs('ws1')).toHaveLength(0);
+  });
+});
+
+describe('listAllPluginSkills', () => {
+  it('pluginName = manifest 的 name（每个技能行都带）；slug / cachePath / pluginId 不变', () => {
+    const root = mkPluginTree('cg', { manifest: { name: 'CodeGraph Pro' } });
+    upsertPlugin(mkRec('cg', root));
+    expect(listAllPluginSkills()).toEqual([
+      {
+        slug: 'usage',
+        cachePath: path.join(root, 'skills', 'usage'),
+        pluginId: 'cg',
+        pluginName: 'CodeGraph Pro',
+      },
+    ]);
+  });
+
+  it('manifest 没有 name、name 为空白、name 不是字符串 → pluginName 用插件 id', () => {
+    upsertPlugin(mkRec('noname', mkPluginTree('noname', { manifest: { name: undefined } })));
+    upsertPlugin(mkRec('blank', mkPluginTree('blank', { manifest: { name: '   ' } })));
+    upsertPlugin(mkRec('numeric', mkPluginTree('numeric', { manifest: { name: 42 } })));
+    // listPlugins 按插件 id 升序
+    expect(listAllPluginSkills().map((s) => [s.pluginId, s.pluginName])).toEqual([
+      ['blank', 'blank'],
+      ['noname', 'noname'],
+      ['numeric', 'numeric'],
+    ]);
   });
 });
 

@@ -1392,6 +1392,12 @@ export interface ResourceItem {
   installable: boolean;
   /** 是否可删除（仅 builtin = false） */
   removable: boolean;
+  /**
+   * 技能分类（技能库界面优化 2026-12-04 §6.1）：仅技能行（type='skill' 且已安装）携带，
+   * 非空——用户在本机设置的值，或没设置时按来源派生的缺省（插件名 / 系统预置 / 未分类）。
+   * 非技能行不带；主进程填充失败时技能行也可能不带，消费方按「未分类」处理。
+   */
+  skillCategory?: string;
   /** builtin 项的扩展元数据 */
   builtin?: {
     category?: string;

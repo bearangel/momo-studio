@@ -89,20 +89,28 @@ export function buildPluginToolRefs(workspaceId: string): PluginToolRef[] {
   });
 }
 
-/** 全部 active 插件贡献的 skills（资源面列举用——无工作空间维度，全量） */
-export function listAllPluginSkills(): Array<{ slug: string; cachePath: string; pluginId: string }> {
+/**
+ * 全部 active 插件贡献的 skills（资源面列举用——无工作空间维度，全量）。
+ * pluginName 是插件显示名：manifest 的 name，没有（或不是非空字符串）则用插件 id
+ * ——技能分类的缺省值取它（skill/category-rules.ts defaultSkillCategory）。
+ */
+export function listAllPluginSkills(): Array<{ slug: string; cachePath: string; pluginId: string; pluginName: string }> {
   return listPlugins()
     .filter((rec) => rec.state === 'active')
     .flatMap((rec) => {
       const root = resolvePluginRoot(rec);
-      const rel = rec.manifestJson ? (JSON.parse(rec.manifestJson) as { components?: { skills?: string } }).components?.skills : undefined;
+      const manifest = rec.manifestJson
+        ? (JSON.parse(rec.manifestJson) as { name?: unknown; components?: { skills?: string } })
+        : undefined;
+      const rel = manifest?.components?.skills;
       if (!root || typeof rel !== 'string') return [];
+      const pluginName = typeof manifest?.name === 'string' && manifest.name.trim() !== '' ? manifest.name : rec.id;
       const dir = path.resolve(root, rel);
       try {
         return fs
           .readdirSync(dir, { withFileTypes: true })
           .filter((e) => e.isDirectory() && fs.existsSync(path.join(dir, e.name, 'SKILL.md')))
-          .map((e) => ({ slug: e.name, cachePath: path.join(dir, e.name), pluginId: rec.id }));
+          .map((e) => ({ slug: e.name, cachePath: path.join(dir, e.name), pluginId: rec.id, pluginName }));
       } catch {
         return [];
       }

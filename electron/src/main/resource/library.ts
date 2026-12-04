@@ -17,6 +17,8 @@
 
 import { fetchCatalog } from '../marketplace/client';
 import { listInstalled as listInstalledSkills } from '../skill/zip-uploader';
+import { applySkillCategories } from '../skill/category-rules';
+import { loadSkillCategoryDeps } from '../skill/category';
 import { listBuiltinResources } from './builtin';
 import { listCustomResources } from './custom';
 import { listHubCatalogResources, listHubInstalledResources } from './hub-install';
@@ -159,6 +161,20 @@ export async function listResources(filter?: ResourceFilter): Promise<ResourceIt
   // 时同 type+slug 的 custom 本地副本行不输出（隐藏非删除——清理走
   // resource:pluginDupScan / pluginDupCleanup 提示条一键清理）。
   items = dedupePluginLocalCopies(items);
+
+  // 技能分类（技能库界面优化设计 2026-12-04 §6.1）：统一在出口给已安装的技能行填
+  // skillCategory（用户值 > 插件名 > 系统预置 > 未分类），不放进各来源的拼装函数。
+  // 没有技能行就不装配依赖（纯 agent / mcp 列表零额外 IO）；装配或填充失败只 warn、
+  // 不阻断列表——技能行不带该字段，渲染层按「未分类」处理。
+  if (items.some((i) => i.type === 'skill')) {
+    try {
+      applySkillCategories(items, loadSkillCategoryDeps());
+    } catch (err) {
+      logger.warn('listResources: 技能分类填充失败，技能行不带分类', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
 
   return items;
 }
