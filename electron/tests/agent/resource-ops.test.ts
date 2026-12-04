@@ -26,6 +26,7 @@ import { McpHttpError } from '../../src/main/mcp/http-client';
 import { executeResourceOp } from '../../src/main/agent/resource-ops';
 import type { ListModelsResult, DescribeAgentResult, UpdateCapabilitiesResult, UpdateProfileResult, ResourceOpDeps } from '../../src/main/agent/resource-ops';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
+import { upsertSkillCategory } from '../../src/main/storage/skill-categories/repo';
 
 // 与 crud-custom-def.test.ts 同款 mock：crud.ts 引入的 runtime 依赖在测试环境不可用。
 // updateCapabilities 的 restart 接线（2026-12-02 池内换芯设计 §3.3）也经这两个边界
@@ -139,6 +140,29 @@ describe('list（resource_list 聚合）', () => {
     const byName = new Map(r.mcps.map((m) => [m.name, m]));
     expect(byName.get('stdio-server')).toEqual({ name: 'stdio-server', transport: 'stdio', enabled: true });
     expect(byName.get('remote-server')).toEqual({ name: 'remote-server', transport: 'streamable_http', enabled: false });
+  });
+
+  it('resource_list 的 skills 条目带 category：用户值优先、来源缺省兜底', async () => {
+    // 自定义技能（真实目录 + .sha256 标记）；分类行经 repo 写入（与界面写入口同表）
+    const seed = (slug: string, name: string): void => {
+      const dir = path.join(getSkillsDir(), slug);
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'SKILL.md'), `---\nname: ${name}\ndescription: 测试\n---\n正文\n`);
+      fs.writeFileSync(path.join(dir, '.sha256'), 'x');
+    };
+    seed('listed-skill', '用户分类技能');
+    upsertSkillCategory('custom', 'listed-skill', '数据库');
+    seed('plain-skill', '无分类技能');
+
+    const r = (await executeResourceOp('list', { type: 'skills' }, wsId)) as {
+      skills: Array<{ slug: string; name: string; source: string; category: string }>;
+    };
+    expect(r.skills.find((s) => s.slug === 'listed-skill')).toEqual({
+      slug: 'listed-skill', name: '用户分类技能', source: 'custom', category: '数据库',
+    });
+    // 自定义源没设分类 → 「未分类」；内置源 → 「系统预置」（create-skill 随包发布）
+    expect(r.skills.find((s) => s.slug === 'plain-skill')?.category).toBe('未分类');
+    expect(r.skills.find((s) => s.slug === 'create-skill')?.category).toBe('系统预置');
   });
 });
 
@@ -375,6 +399,45 @@ description: 写结构化报告时使用
     const installed = listInstalled().find((s) => s.slug === 'ref-skill');
     expect(installed?.source).toBe('custom');
     expect(installed?.name).toBe('报告撰写');
+  });
+
+  it('create_skill 带 category：安装成功且分类表有该行；非法名：零落盘（目录不存在）', async () => {
+    // 分类名先 trim 再写入（normalizeSkillCategory 的唯一校验口径）
+    await executeResourceOp(
+      'createSkill',
+      { slug: 'cat-skill', skillMd: md, category: '  数据库  ' },
+      wsId,
+    );
+    const row = getDb()
+      .prepare("SELECT category FROM skill_categories WHERE source = 'custom' AND slug = 'cat-skill'")
+      .get() as { category: string } | undefined;
+    expect(row?.category).toBe('数据库');
+    expect(fs.existsSync(path.join(getSkillsDir(), 'cat-skill', 'SKILL.md'))).toBe(true);
+
+    // 非法分类名：校验先于任何写盘——目录不建、分类行不写
+    await expect(
+      executeResourceOp(
+        'createSkill',
+        { slug: 'bad-cat-skill', skillMd: md, category: '坏\n分类' },
+        wsId,
+      ),
+    ).rejects.toThrow('分类名不能含换行、制表符或控制字符');
+    expect(fs.existsSync(path.join(getSkillsDir(), 'bad-cat-skill'))).toBe(false);
+    const bad = getDb()
+      .prepare("SELECT COUNT(*) AS n FROM skill_categories WHERE slug = 'bad-cat-skill'")
+      .get() as { n: number };
+    expect(bad.n).toBe(0);
+
+    // 留空（空白串）= 没填分类，不写行（读侧按来源派生「未分类」）
+    await executeResourceOp(
+      'createSkill',
+      { slug: 'blank-cat-skill', skillMd: md, category: '   ' },
+      wsId,
+    );
+    const blank = getDb()
+      .prepare("SELECT COUNT(*) AS n FROM skill_categories WHERE slug = 'blank-cat-skill'")
+      .get() as { n: number };
+    expect(blank.n).toBe(0);
   });
 });
 

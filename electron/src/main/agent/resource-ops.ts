@@ -19,7 +19,14 @@ import type { ModelKind } from '../llm/provider-presets';
 import { getGlobalSettings } from '../settings/crud';
 import { parseAgentManifest } from './manifest-parser';
 import { createTeam, listTeams } from './team';
-import { getSkillsDir, listInstalled as listInstalledSkills } from '../skill/zip-uploader';
+import {
+  getSkillsDir,
+  listInstalled as listInstalledSkills,
+  normalizeOptionalSkillCategory,
+} from '../skill/zip-uploader';
+import { loadSkillCategoryDeps } from '../skill/category';
+import { resolveSkillCategory } from '../skill/category-rules';
+import { upsertSkillCategory } from '../storage/skill-categories/repo';
 import { parseSkillMd } from '../skill/loader';
 import { listRegistered, registerMcpDefinition } from '../mcp/host-manager';
 import { McpClient } from '../mcp/client';
@@ -257,7 +264,7 @@ export function buildConfirmPayload(
 export interface ResourceListResult {
   agents?: Array<{ id: string; slug: string; name: string; source: string; modelConfigured: boolean }>;
   members?: Array<{ instanceId: string; definitionId: string; name: string; running: boolean }>;
-  skills?: Array<{ slug: string; name: string; source: string }>;
+  skills?: Array<{ slug: string; name: string; source: string; category: string }>;
   mcps?: Array<{ name: string; transport: RegisteredMcp['transport']; enabled: boolean }>;
   teams?: Array<{ id: string; name: string; leaderInstanceId: string; memberInstanceIds: string[] }>;
   /** 插件工具清单（2026-11-19）：fullName 即 update_agent_capabilities 的授权 ref */
@@ -378,8 +385,12 @@ function opList(typeFilter: unknown, workspaceId: string): ResourceListResult {
     }));
   }
   if (need('skills')) {
+    // 分类经 loadSkillCategoryDeps 一次装配（分类表 + 插件清单各自降级），逐行派生；
+    // 走读侧 resolveSkillCategory 而不是 setSkillCategory——后者是写入口会广播。
+    const categoryDeps = loadSkillCategoryDeps();
     result.skills = listInstalledSkills().map((s) => ({
       slug: s.slug, name: s.name, source: s.source,
+      category: resolveSkillCategory(s.source, s.slug, categoryDeps),
     }));
   }
   if (need('mcps')) {
@@ -1008,6 +1019,11 @@ function opCreateSkill(a: Record<string, unknown>): CreateSkillResult {
   if (!isValidSlug(slug)) throw new Error(`非法 slug: ${slug}`);
   const dup = listInstalledSkills().find((s) => s.slug === slug);
   if (dup) throw new Error(`skill 已存在: ${slug}（source=${dup.source}）——如需覆盖请先在资源库删除`);
+  // 可选分类：留空（undefined / 空白）= 不写行；非空过 normalizeSkillCategory 唯一校验点。
+  // 校验排在写盘之前——非法名时目录与分类表零变化（与表单 / zip / Git 三入口同口径）。
+  const category = normalizeOptionalSkillCategory(
+    a['category'] === undefined ? undefined : (a['category'] as string),
+  );
 
   const dir = path.join(getSkillsDir(), slug);
   const def = parseSkillMd(skillMd, dir); // name/description 必填校验（缺则抛）
@@ -1028,6 +1044,9 @@ function opCreateSkill(a: Record<string, unknown>): CreateSkillResult {
   } catch (err) {
     throw translateSkillIoError(dir, err);
   }
+  // 文件已落盘、技能一定存在：直接写分类行（轻量路径，不经 setSkillCategory 的
+  // 存在性校验与广播；也避开 category → locate → zip-uploader 那条成环链）
+  if (category !== undefined) upsertSkillCategory('custom', slug, category);
   logger.info('会话内安装 skill', { slug });
   return { slug, name: def.name };
 }
