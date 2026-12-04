@@ -4,7 +4,7 @@
 // 流程：
 //   1. 用户点 [选择文件...] → <input type="file" accept=".zip"> 弹原生选择器
 //   2. 选中后：回显文件名；读 ArrayBuffer（FileReader）
-//   3. 点 [上传] → ipc.resource.uploadSkill(buffer, file.name)
+//   3. 点 [上传] → ipc.resource.uploadSkill(buffer, file.name, category?)
 //      后端返回 UploadedSkill[]，前端显示成功提示
 //   4. 成功 → onSuccess() 通知父组件刷新列表（弹窗保留显示成功消息，手动关闭）
 //   5. 失败（zip 缺 SKILL.md / 多根目录 / 解压失败）→ 红字错误，弹窗保持打开
@@ -18,10 +18,16 @@
 //
 // v2.1 P3：手写 modal 外壳 → Dialog 原子件；文件选择 input 保留原生
 // （原生选择器语义 + aria-label 测试钩子），周边仅 token 化。
-import { useRef, useState, type ChangeEvent } from 'react';
+// 技能库界面优化 2026-12-04（C13）：文件选择下方加「分类（可选）」——整包归同一
+// 分类，上传第三参随载荷上报（trim 后空 → undefined）；候选 = 挂载时拉一次
+// 已装列表（本弹窗原本不拉列表；失败静默，不影响上传主路径）。上传锁定期分类
+// 字段随操作锁一并禁用——SkillCategoryField 无 disabled prop，借 fieldset
+// disabled 包住（浏览器原生语义：disabled fieldset 内表单控件不可交互，不改编者）。
+import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { ipc } from '../../ipc/client';
 import { Button } from '../ui/Button';
 import { Dialog } from '../ui/Dialog';
+import { categoryCandidates, SkillCategoryField } from '../resource-library/SkillCategoryField';
 
 /**
  * 用 FileReader 把 File 读成 ArrayBuffer。
@@ -52,8 +58,27 @@ export function UploadSkillDialog({ onClose, onSuccess }: Props) {
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const [uploading, setUploading] = useState(false);
+  // 分类（可选）：提交前 trim，空 → 不带分类（undefined）
+  const [category, setCategory] = useState('');
+  // 分类候选（挂载拉一次已装列表派生；失败静默——分类是可选字段）
+  const [candidates, setCandidates] = useState<string[]>([]);
   // 隐藏的 input[type=file]，由 [选择文件...] 按钮触发 click
   const inputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    let cancelled = false;
+    ipc.resource
+      .list({ type: 'skill' })
+      .then((items) => {
+        if (!cancelled) setCandidates(categoryCandidates(items));
+      })
+      .catch(() => {
+        // 候选拉取失败静默——不影响上传主路径
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const handlePick = (): void => {
     inputRef.current?.click();
@@ -77,8 +102,14 @@ export function UploadSkillDialog({ onClose, onSuccess }: Props) {
       // readFileAsArrayBuffer 拿到 ArrayBuffer；preload 层转 Uint8Array，
       // 再经 ipcRenderer.invoke 序列化传给主进程 resource:uploadSkill handler。
       // v1.6.2 起后端返回 UploadedSkill[]（支持扁平 / 包裹 / 多 skill 批量三种 zip 结构）。
+      // 分类第三参：trim 后空 → undefined（可选参数缺省语义，不传空串）。
       const buffer = await readFileAsArrayBuffer(file);
-      const skills = await ipc.resource.uploadSkill(buffer, file.name);
+      const trimmedCategory = category.trim();
+      const skills = await ipc.resource.uploadSkill(
+        buffer,
+        file.name,
+        trimmedCategory === '' ? undefined : trimmedCategory,
+      );
       // 成功提示：1 个显示 skill 名 + 描述；多个显示数量 + slug 列表
       const msg =
         skills.length === 1
@@ -136,6 +167,26 @@ export function UploadSkillDialog({ onClose, onSuccess }: Props) {
             name / description）。macOS 的 <code>__MACOSX</code> 元数据会自动忽略。
           </p>
         </div>
+
+        {/* 分类（可选）：整包归同一分类（预览 C13）。fieldset disabled = 上传锁定期
+            一并禁用（浏览器原生语义，不改编者）；说明行按定值合同贴在字段下方。 */}
+        <fieldset disabled={lockAll} className="min-w-0">
+          <div className="flex flex-col gap-1">
+            <label htmlFor="upload-skill-category" className="text-sm text-secondary">
+              分类（可选）
+            </label>
+            <SkillCategoryField
+              id="upload-skill-category"
+              value={category}
+              onChange={setCategory}
+              candidates={candidates}
+              placeholder="选择已有分类，或输入新分类"
+            />
+          </div>
+        </fieldset>
+        <p className="text-xs text-tertiary">
+          整包归同一分类。已安装且内容未变的技能会跳过安装，只更新分类。
+        </p>
 
         {successMsg && (
           <div className="text-status-success text-sm break-all">{successMsg}</div>

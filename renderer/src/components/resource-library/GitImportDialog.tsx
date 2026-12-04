@@ -10,6 +10,11 @@
 //   - 全成功 → 直写 installNotice 横幅 + 自动关（P2.5 D3 模式）；部分失败 →
 //     留窗逐条明细（不横幅化，等用户手动处理）；import reject → 红字回 review
 //     （数据保留，可「返回修改」重扫）
+// 技能库界面优化 2026-12-04（C13）：review 阶段待导入列表下方加「分类（可选）」
+// ——默认 = 仓库名（本次扫描 URL 路径段 [1] 去结尾 .git，推不出为空串；「返回修改」
+// 再扫描按新 URL 重取），确认导入第二参随载荷上报（trim 后空 → undefined）；候选
+// 复用同名预检那一次 list({type:'skill'})，不额外拉接口。importing / done 阶段
+// 不渲染分类字段（只在 review 出现）。
 import { useState } from 'react';
 import { ipc } from '../../ipc/client';
 import type { ScannedSkill } from '../../ipc/types';
@@ -17,6 +22,7 @@ import { useResourceStore } from '../../stores/resource.store';
 import { Button } from '../ui/Button';
 import { Dialog } from '../ui/Dialog';
 import { Input } from '../ui/Input';
+import { categoryCandidates, SkillCategoryField } from './SkillCategoryField';
 
 interface Props {
   onClose: () => void;
@@ -33,12 +39,32 @@ type Phase =
 /** 前端 URL 预校验：https + github/gitlab（含 www）+ owner/repo 至少两段 */
 const REPO_URL_RE = /^https:\/\/(www\.)?(github|gitlab)\.com\/[\w.-]+\/[\w.-]+/;
 
+/**
+ * 从扫描 URL 推算默认分类（裁定：仓库名 = pathname 按 / 切分滤空后的第 2 段，即
+ * [1]，去掉结尾 .git；推不出（空）返回空串）。仅在通过 REPO_URL_RE 预校验的
+ * URL 上调用——防御性 try/catch 兜住非法形态，失败同样落空串。
+ */
+function repoNameFromUrl(url: string): string {
+  try {
+    const segments = new URL(url).pathname.split('/').filter(Boolean);
+    const name = segments[1] ?? '';
+    return name.replace(/\.git$/, '');
+  } catch {
+    return '';
+  }
+}
+
 export function GitImportDialog({ onClose, onSuccess }: Props) {
   const [url, setUrl] = useState('');
   const [phase, setPhase] = useState<Phase>({ kind: 'input' });
   // 扫描是 input 阶段的按钮子态（非独立阶段——无独立 UI 分支）
   const [scanning, setScanning] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // 分类（可选）：扫描成功进入 review 时按本次 URL 取默认（仓库名），用户可改；
+  // 确认导入时 trim，空 → undefined
+  const [category, setCategory] = useState('');
+  // 分类候选：复用同名预检那一次 list 的结果派生，不额外拉接口
+  const [candidates, setCandidates] = useState<string[]>([]);
 
   // 提示只在「输过但非法」时出现（空输入只 disable 不催促）
   const urlInvalid = url.trim() !== '' && !REPO_URL_RE.test(url.trim());
@@ -46,11 +72,15 @@ export function GitImportDialog({ onClose, onSuccess }: Props) {
   const handleScan = async (): Promise<void> => {
     setError(null);
     setScanning(true);
+    const trimmedUrl = url.trim();
     try {
-      const { importId, skills } = await ipc.resource.scanGitRepoSkills(url.trim());
+      const { importId, skills } = await ipc.resource.scanGitRepoSkills(trimmedUrl);
       const installed = await ipc.resource.list({ type: 'skill' });
       const slugs = new Set(installed.map((i) => i.slug));
       const conflicts = skills.map((s) => s.slug).filter((s) => slugs.has(s));
+      // 默认分类按本次扫描 URL 重取（「返回修改」换 URL 再扫描时跟随新仓库名）
+      setCategory(repoNameFromUrl(trimmedUrl));
+      setCandidates(categoryCandidates(installed));
       setPhase({ kind: 'review', importId, skills, conflicts });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -64,10 +94,15 @@ export function GitImportDialog({ onClose, onSuccess }: Props) {
     // 闭包快照：import reject 时恢复 review 数据（重导入会话已失效，但仍可
     // 「返回修改」重新扫描；不留死窗）
     const review = phase;
+    // 分类提交前 trim；空 → undefined（可选参数缺省语义，不传空串）
+    const trimmedCategory = category.trim();
     setError(null);
     setPhase({ kind: 'importing' });
     try {
-      const { imported, failures } = await ipc.resource.importGitRepoSkills(review.importId);
+      const { imported, failures } = await ipc.resource.importGitRepoSkills(
+        review.importId,
+        trimmedCategory === '' ? undefined : trimmedCategory,
+      );
       // 全成功 → 横幅 + 自动关（弹窗内直写 store，与 McpJsonPasteDialog 同模式）。
       // electron 端空清单不走此返回（scan 阶段已拒），failures 空即 imported ≥ 1。
       if (failures.length === 0) {
@@ -130,6 +165,24 @@ export function GitImportDialog({ onClose, onSuccess }: Props) {
                 </li>
               ))}
             </ul>
+            {/* 分类（可选）：默认 = 仓库名（预览 C13，紧跟待导入列表）；候选复用
+                同名预检那次 list。importing / done 阶段不渲染本字段（整个 review
+                分支已卸载）。 */}
+            <div className="flex flex-col gap-1">
+              <label htmlFor="git-import-category" className="text-sm text-secondary">
+                分类（可选）
+              </label>
+              <SkillCategoryField
+                id="git-import-category"
+                value={category}
+                onChange={setCategory}
+                candidates={candidates}
+                placeholder="选择已有分类，或输入新分类"
+              />
+            </div>
+            <p className="text-xs text-tertiary">
+              默认取仓库名。整包归同一分类。已安装且内容未变的技能会跳过安装，只更新分类。
+            </p>
             {phase.conflicts.length > 0 && (
               <div className="text-xs text-status-warning">
                 将覆盖 {phase.conflicts.length} 个同名技能：{phase.conflicts.join('、')}

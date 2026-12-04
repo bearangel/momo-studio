@@ -9,6 +9,9 @@
 //     横幅「导入成功 N 条技能」+ onSuccess + onClose（P2.5 D3 模式）
 //   - 部分失败 → 留窗展示成功数 + 失败明细；imported>0 时 onSuccess
 //   - import reject → 红字留窗
+//   - 分类（可选，技能库界面优化 2026-12-04 C13）：review 阶段出现，默认 = 仓库名
+//     （URL 路径第 2 段去结尾 .git；「返回修改」再扫描按新 URL 重取）；确认导入
+//     第二参 = trim 后分类（留空 undefined）；候选复用同名预检那一次 list
 //
 // Mock 策略与 McpJsonPasteDialog.test.tsx 同形态：不 vi.mock 模块，在真实
 // jsdom window 上装 window.api 属性（resource.scanGitRepoSkills /
@@ -16,7 +19,7 @@
 // useResourceStore 用真实 store（弹窗直写横幅；beforeEach 重置防跨用例污染）。
 // vitest globals:false，显式导入。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { GitImportDialog } from './GitImportDialog';
 import { useResourceStore } from '../../stores/resource.store';
 import type { ResourceItem, ScannedSkill } from '../../ipc/types';
@@ -145,8 +148,11 @@ describe('GitImportDialog', () => {
     fireEvent.change(screen.getByLabelText('仓库地址'), { target: { value: REPO_URL } });
     fireEvent.click(screen.getByRole('button', { name: '扫描' }));
     fireEvent.click(await screen.findByRole('button', { name: '确认导入 2 条' }));
-    // 两阶段接力：importId 来自 scan 返回（跨模块 ID 单点透传）
-    await waitFor(() => expect(resourceImport).toHaveBeenCalledWith('git-import-uuid-1'));
+    // 两阶段接力：importId 来自 scan 返回（跨模块 ID 单点透传）；分类默认 = 仓库名
+    // （C13 起第二参随载荷上报，留空才是 undefined——见下方专门用例）
+    await waitFor(() =>
+      expect(resourceImport).toHaveBeenCalledWith('git-import-uuid-1', 'superpowers'),
+    );
     // P2.5 D3：全成功 → 横幅 + 自动关
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     expect(useResourceStore.getState().installNotice).toBe('导入成功 2 条技能');
@@ -170,6 +176,8 @@ describe('GitImportDialog', () => {
     expect(useResourceStore.getState().installNotice).toBeNull();
     // 1 条成功 → onSuccess 已触发（父级刷新可见部分结果）
     expect(onSuccess).toHaveBeenCalledTimes(1);
+    // done 阶段不渲染分类字段（只在 review 阶段出现）
+    expect(screen.queryByLabelText('分类（可选）')).toBeNull();
     // 手动关闭可用
     expect(screen.getByRole('button', { name: '关闭' })).toBeTruthy();
   });
@@ -182,5 +190,96 @@ describe('GitImportDialog', () => {
     const alert = await screen.findByRole('alert');
     expect(alert.textContent).toContain('导入会话已失效');
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  // ── 分类（可选）（技能库界面优化 2026-12-04 C13）──────────────────────────
+
+  it('review 阶段有分类字段，默认值是仓库名（https://github.com/obra/superpowers → superpowers）', async () => {
+    await renderToReview();
+    const catInput = screen.getByLabelText('分类（可选）') as HTMLInputElement;
+    expect(catInput.value).toBe('superpowers');
+    // 说明行（预览定值）在场；placeholder 统一（C13 定值合同）
+    expect(
+      screen.getByText('默认取仓库名。整包归同一分类。已安装且内容未变的技能会跳过安装，只更新分类。'),
+    ).toBeTruthy();
+    expect(catInput).toHaveAttribute('placeholder', '选择已有分类，或输入新分类');
+  });
+
+  it('默认分类按 URL 推算：.git 结尾剥离；返回修改换 URL 再扫描按新 URL 重取', async () => {
+    render(<GitImportDialog onClose={vi.fn()} onSuccess={vi.fn()} />);
+    const urlInput = screen.getByLabelText('仓库地址');
+    fireEvent.change(urlInput, { target: { value: 'https://github.com/obra/superpowers.git' } });
+    fireEvent.click(screen.getByRole('button', { name: '扫描' }));
+    await screen.findByText('待导入 2 条：');
+    expect((screen.getByLabelText('分类（可选）') as HTMLInputElement).value).toBe('superpowers');
+    // 返回修改 → 换 URL 再扫描：默认值按新 URL 重取（不残留上一次的仓库名）
+    fireEvent.click(screen.getByRole('button', { name: '返回修改' }));
+    fireEvent.change(screen.getByLabelText('仓库地址'), {
+      target: { value: 'https://gitlab.com/usr/other-repo.git' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '扫描' }));
+    await screen.findByText('待导入 2 条：');
+    expect((screen.getByLabelText('分类（可选）') as HTMLInputElement).value).toBe('other-repo');
+  });
+
+  it('确认导入：importGitRepoSkills 第二参是分类；留空为 undefined', async () => {
+    // 带分类：默认仓库名直接确认导入，第二参收到 superpowers
+    const first = render(<GitImportDialog onClose={vi.fn()} onSuccess={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText('仓库地址'), { target: { value: REPO_URL } });
+    fireEvent.click(screen.getByRole('button', { name: '扫描' }));
+    fireEvent.click(await screen.findByRole('button', { name: '确认导入 2 条' }));
+    await waitFor(() => {
+      expect(resourceImport).toHaveBeenCalledWith('git-import-uuid-1', 'superpowers');
+    });
+    first.unmount();
+
+    // 留空：合法 URL 校验保证 owner/repo 段非空，默认分类为空的唯一可达路径是
+    // 仓库名恰为「.git」（剥离后空串）——此时第二参为 undefined（trim 后空不传）
+    render(<GitImportDialog onClose={vi.fn()} onSuccess={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText('仓库地址'), {
+      target: { value: 'https://github.com/obra/.git' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: '扫描' }));
+    await screen.findByText('待导入 2 条：');
+    expect((screen.getByLabelText('分类（可选）') as HTMLInputElement).value).toBe('');
+    fireEvent.click(screen.getByRole('button', { name: '确认导入 2 条' }));
+    await waitFor(() => {
+      expect(resourceImport).toHaveBeenCalledWith('git-import-uuid-1', undefined);
+    });
+  });
+
+  it('importing 阶段不渲染分类字段（只在 review 出现）', async () => {
+    // 挂起 import promise：停留 importing
+    resourceImport.mockReturnValueOnce(new Promise(() => {}));
+    const { unmount } = render(<GitImportDialog onClose={vi.fn()} onSuccess={vi.fn()} />);
+    fireEvent.change(screen.getByLabelText('仓库地址'), { target: { value: REPO_URL } });
+    fireEvent.click(screen.getByRole('button', { name: '扫描' }));
+    fireEvent.click(await screen.findByRole('button', { name: '确认导入 2 条' }));
+    await screen.findByText('导入中…');
+    expect(screen.queryByLabelText('分类（可选）')).toBeNull();
+    unmount();
+  });
+
+  it('分类候选复用同名预检那一次 list（不多拉），候选出现在下拉', async () => {
+    const installedWithCategory: ResourceItem = {
+      ...INSTALLED_BRAINSTORMING,
+      skillCategory: '数据分析',
+    };
+    resourceList.mockResolvedValueOnce([installedWithCategory]);
+    await renderToReview();
+    // review 阶段：同名预检与分类候选共用同一份 list 结果（只拉一次）
+    expect(resourceList).toHaveBeenCalledTimes(1);
+    // 候选展示：聚焦输入框展开下拉（jsdom 里 fireEvent.focus 不改 activeElement）
+    const catInput = screen.getByLabelText('分类（可选）');
+    act(() => {
+      catInput.focus();
+    });
+    expect(await screen.findByText('数据分析')).toBeTruthy();
+    // 确认导入不触发第二次 list（import 流程不多拉）
+    fireEvent.click(screen.getByRole('button', { name: '确认导入 2 条' }));
+    await waitFor(() => {
+      expect(resourceImport).toHaveBeenCalledTimes(1);
+    });
+    expect(resourceList).toHaveBeenCalledTimes(1);
   });
 });

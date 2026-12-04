@@ -13,21 +13,28 @@
 //   - 成功（N 个 skill）→ 显示 "已安装 N 个 skill：a, b, c"
 //   - 失败（缺 SKILL.md / 路径过深 / 解压失败）→ 红字错误，弹窗保持打开
 //   - 上传中 → 按钮 disabled（防双击）
+//   - 分类（可选，技能库界面优化 2026-12-04 C13）：挂载拉已装列表出候选；上传第
+//     三参 = trim 后的分类，留空传 undefined；上传锁定期分类字段一并禁用
 //
-// Mock 策略：window.api.resource.uploadSkill 桩 + File 构造模拟用户选文件。
+// Mock 策略：window.api.resource.uploadSkill / list 桩 + File 构造模拟用户选文件。
+// list 是挂载时分类候选拉取（失败静默）——测试桩必须在安装时一并给出（test-setup
+// 冻结命名空间成员，安装后不可再替换）。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { UploadSkillDialog } from './UploadSkillDialog';
+import type { ResourceItem } from '../../ipc/types';
 
 // ---- mock IPC 桩 ----
 const uploadSkill = vi.fn();
+const resourceList = vi.fn();
 const mockApi = {
-  resource: { uploadSkill },
+  resource: { uploadSkill, list: resourceList },
 };
 
 beforeEach(() => {
   uploadSkill.mockReset();
   uploadSkill.mockResolvedValue([{ slug: 'demo-skill', name: 'Demo', description: '示例 skill' }]);
+  resourceList.mockReset().mockResolvedValue([] as ResourceItem[]);
   (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
 });
 
@@ -201,5 +208,123 @@ describe('UploadSkillDialog — 本地 zip 上传自定义 skill', () => {
     fireEvent.click(screen.getByRole('button', { name: '取消' }));
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(uploadSkill).not.toHaveBeenCalled();
+  });
+
+  // ── 分类（可选）（技能库界面优化 2026-12-04 C13）──────────────────────────
+
+  it('带分类上传：uploadSkill 第三参是归一后的分类；留空：第三参为 undefined', async () => {
+    // 带分类：输入带首尾空白的分类，失焦提交草稿（真实时序——用户输入分类后直接点
+    // 上传，点击前的失焦先把 trim 后的值送进 state），uploadSkill 第三参收到归一后的值
+    const { unmount } = render(<UploadSkillDialog onClose={() => {}} onSuccess={() => {}} />);
+    pickZip(new File([new Uint8Array([0])], 'demo.zip', { type: 'application/zip' }));
+    const catInput = screen.getByLabelText('分类（可选）');
+    fireEvent.change(catInput, { target: { value: '  数据分析  ' } });
+    act(() => {
+      catInput.focus(); // jsdom 里 fireEvent.focus 不改 activeElement，须真实聚焦再失焦
+    });
+    fireEvent.blur(catInput);
+    fireEvent.click(screen.getByRole('button', { name: '上传' }));
+    await waitFor(() => {
+      expect(uploadSkill).toHaveBeenCalledTimes(1);
+    });
+    expect(uploadSkill).toHaveBeenCalledWith(expect.any(ArrayBuffer), 'demo.zip', '数据分析');
+    unmount();
+
+    // 留空：不碰分类字段，第三参为 undefined（可选参数缺省语义，不传空串）
+    uploadSkill.mockClear();
+    render(<UploadSkillDialog onClose={() => {}} onSuccess={() => {}} />);
+    pickZip(new File([new Uint8Array([0])], 'empty-cat.zip', { type: 'application/zip' }));
+    fireEvent.click(screen.getByRole('button', { name: '上传' }));
+    await waitFor(() => {
+      expect(uploadSkill).toHaveBeenCalledTimes(1);
+    });
+    expect(uploadSkill).toHaveBeenCalledWith(expect.any(ArrayBuffer), 'empty-cat.zip', undefined);
+  });
+
+  it('上传中 → 分类字段随操作锁禁用（fieldset disabled），解锁后恢复', async () => {
+    // 用未决 Promise 卡住上传
+    let resolveUpload: (v: Array<{ slug: string; name: string; description: string }>) => void =
+      () => {};
+    uploadSkill.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveUpload = resolve;
+        }),
+    );
+    render(<UploadSkillDialog onClose={() => {}} onSuccess={() => {}} />);
+    pickZip(new File([new Uint8Array([0])], 'slow.zip', { type: 'application/zip' }));
+    fireEvent.click(screen.getByRole('button', { name: '上传' }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: '上传中…' })).toBeDisabled();
+    });
+    // uploadSkill 调用发生在 FileReader.onload 之后（另一轮事件循环）——等它真正
+    // 被调（resolveUpload 已被赋值）再解锁，否则 resolve 到的还是初始 no-op
+    await waitFor(() => {
+      expect(uploadSkill).toHaveBeenCalledTimes(1);
+    });
+    // 分类字段被 fieldset disabled 包住（SkillCategoryField 无 disabled prop，
+    // 禁用走浏览器原生 fieldset 语义）
+    const catInput = screen.getByLabelText('分类（可选）');
+    const fieldset = catInput.closest('fieldset');
+    expect(fieldset).not.toBeNull();
+    expect(fieldset).toBeDisabled();
+    // 解除卡死：锁解除，分类字段恢复可用
+    resolveUpload([{ slug: 'slow', name: 'Slow', description: '' }]);
+    await waitFor(() => {
+      expect(fieldset).not.toBeDisabled();
+    });
+  });
+
+  it('挂载拉已装列表出分类候选（聚焦输入框展开下拉可见）', async () => {
+    resourceList.mockResolvedValue([
+      {
+        id: 'custom-a',
+        type: 'skill',
+        source: 'custom',
+        slug: 'a',
+        name: 'A',
+        description: '',
+        installed: true,
+        installable: false,
+        removable: true,
+        skillCategory: '数据分析',
+      },
+      {
+        id: 'custom-b',
+        type: 'skill',
+        source: 'custom',
+        slug: 'b',
+        name: 'B',
+        description: '',
+        installed: true,
+        installable: false,
+        removable: true,
+        skillCategory: '写作',
+      },
+    ] as ResourceItem[]);
+    render(<UploadSkillDialog onClose={() => {}} onSuccess={() => {}} />);
+    // 挂载拉取走 { type: 'skill' }
+    await waitFor(() => {
+      expect(resourceList).toHaveBeenCalledWith({ type: 'skill' });
+    });
+    const catInput = screen.getByLabelText('分类（可选）');
+    expect(catInput).toHaveAttribute('placeholder', '选择已有分类，或输入新分类');
+    act(() => {
+      catInput.focus(); // 展开下拉
+    });
+    expect(await screen.findByText('数据分析')).toBeTruthy();
+    expect(screen.getByText('写作')).toBeTruthy();
+  });
+
+  it('分类候选拉取失败 → 静默，上传主路径不受影响', async () => {
+    resourceList.mockRejectedValueOnce(new Error('list 失败'));
+    render(<UploadSkillDialog onClose={() => {}} onSuccess={() => {}} />);
+    pickZip(new File([new Uint8Array([0])], 'ok.zip', { type: 'application/zip' }));
+    fireEvent.click(screen.getByRole('button', { name: '上传' }));
+    // 上传照常（第三参 undefined），无错误提示
+    await waitFor(() => {
+      expect(uploadSkill).toHaveBeenCalledWith(expect.any(ArrayBuffer), 'ok.zip', undefined);
+    });
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 });
