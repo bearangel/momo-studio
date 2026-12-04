@@ -67,6 +67,7 @@ import { migration091 } from './091_mcp_oauth_client_config';
 import { migration092 } from './092_provider_models_kind';
 import { migration093 } from './093_oauth_client_origin';
 import { migration094 } from './094_team_capabilities';
+import { migration095 } from './095_skill_categories';
 import * as migration082 from './082_task_lifecycle_backfill';
 import { migration083 } from './083_momo_lifecycle_v2_tools';
 
@@ -1352,6 +1353,13 @@ ALTER TABLE agent_definitions ADD COLUMN thinking_json TEXT;
     // SQL 住在独立模块 094_team_capabilities.ts（约定同 032-093）。
     version: migration094.version,
     sql: migration094.sql,
+  },
+  {
+    // 技能分类（2026-12-04 技能库界面优化设计 §6.1）：skill_categories 新表
+    // （用户显式设置的技能分类，键 = 来源 + slug；没设置过的技能不落行、读时派生）。
+    // SQL 住在独立模块 095_skill_categories.ts（约定同 032-094）。
+    version: migration095.version,
+    sql: migration095.sql,
   },
 ];
 
