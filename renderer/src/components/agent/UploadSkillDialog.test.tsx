@@ -14,7 +14,9 @@
 //   - 失败（缺 SKILL.md / 路径过深 / 解压失败）→ 红字错误，弹窗保持打开
 //   - 上传中 → 按钮 disabled（防双击）
 //   - 分类（可选，技能库界面优化 2026-12-04 C13）：挂载拉已装列表出候选；上传第
-//     三参 = trim 后的分类，留空传 undefined；上传锁定期分类字段一并禁用
+//     三参 = trim 后的分类，留空传 undefined；上传锁定期分类字段随操作锁一并禁用
+//     （任务 14b 起走 SkillCategoryField 的 disabled prop，真实禁用——不再借 fieldset）；
+//     点叉号清空分类后上传第三参 undefined
 //
 // Mock 策略：window.api.resource.uploadSkill / list 桩 + File 构造模拟用户选文件。
 // list 是挂载时分类候选拉取（失败静默）——测试桩必须在安装时一并给出（test-setup
@@ -42,6 +44,29 @@ beforeEach(() => {
 function pickZip(file: File): void {
   const input = screen.getByLabelText('选择文件') as HTMLInputElement;
   fireEvent.change(input, { target: { files: [file] } });
+}
+
+/** 带分类的已装 skill（出分类候选「数据分析」）——候选非空时箭头点击在无守卫下会展开列表，锁用例有牙 */
+const INSTALLED_WITH_CATEGORY: ResourceItem = {
+  id: 'custom-a',
+  type: 'skill',
+  source: 'custom',
+  slug: 'a',
+  name: 'A',
+  description: '',
+  installed: true,
+  installable: false,
+  removable: true,
+  skillCategory: '数据分析',
+};
+
+/** 分类字段右侧的下拉箭头（svg 的父级 span）——锁用例「点箭头不展开」用 */
+function categoryArrowOf(input: HTMLElement): HTMLElement {
+  const relative = input.closest('.relative');
+  expect(relative).not.toBeNull();
+  const svg = relative!.querySelector('svg.lucide-chevron-down');
+  expect(svg).not.toBeNull();
+  return svg!.parentElement as HTMLElement;
 }
 
 describe('UploadSkillDialog — 本地 zip 上传自定义 skill', () => {
@@ -241,7 +266,9 @@ describe('UploadSkillDialog — 本地 zip 上传自定义 skill', () => {
     expect(uploadSkill).toHaveBeenCalledWith(expect.any(ArrayBuffer), 'empty-cat.zip', undefined);
   });
 
-  it('上传中 → 分类字段随操作锁禁用（fieldset disabled），解锁后恢复', async () => {
+  it('上传中 → 分类字段真实禁用：输入框 disabled、点箭头不展开下拉、点叉号不改变分类；解锁后恢复', async () => {
+    // 候选在场（箭头点击在无守卫下会展开列表，本用例的「不展开」断言才有牙）
+    resourceList.mockResolvedValue([INSTALLED_WITH_CATEGORY]);
     // 用未决 Promise 卡住上传
     let resolveUpload: (v: Array<{ slug: string; name: string; description: string }>) => void =
       () => {};
@@ -253,6 +280,14 @@ describe('UploadSkillDialog — 本地 zip 上传自定义 skill', () => {
     );
     render(<UploadSkillDialog onClose={() => {}} onSuccess={() => {}} />);
     pickZip(new File([new Uint8Array([0])], 'slow.zip', { type: 'application/zip' }));
+    // 先填分类（真实时序：失焦提交草稿）→ 叉号在场
+    const catInput = screen.getByLabelText('分类（可选）');
+    fireEvent.change(catInput, { target: { value: '数据分析' } });
+    act(() => {
+      catInput.focus(); // jsdom 里 fireEvent.focus 不改 activeElement，须真实聚焦再失焦
+    });
+    fireEvent.blur(catInput);
+    expect(screen.getByRole('button', { name: '清除分类' })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '上传' }));
     await waitFor(() => {
       expect(screen.getByRole('button', { name: '上传中…' })).toBeDisabled();
@@ -262,17 +297,42 @@ describe('UploadSkillDialog — 本地 zip 上传自定义 skill', () => {
     await waitFor(() => {
       expect(uploadSkill).toHaveBeenCalledTimes(1);
     });
-    // 分类字段被 fieldset disabled 包住（SkillCategoryField 无 disabled prop，
-    // 禁用走浏览器原生 fieldset 语义）
-    const catInput = screen.getByLabelText('分类（可选）');
-    const fieldset = catInput.closest('fieldset');
-    expect(fieldset).not.toBeNull();
-    expect(fieldset).toBeDisabled();
-    // 解除卡死：锁解除，分类字段恢复可用
+    // 锁定期：输入框真实 disabled（disabled prop 透传，不再借 fieldset）
+    expect(catInput).toBeDisabled();
+    // 点箭头不展开下拉（点击处理器首行早退，零副作用）
+    const arrow = categoryArrowOf(catInput);
+    fireEvent.mouseDown(arrow);
+    fireEvent.click(arrow);
+    expect(screen.queryByRole('listbox')).toBeNull();
+    // 点叉号零副作用：分类不丢（解锁后核对）
+    fireEvent.click(screen.getByRole('button', { name: '清除分类' }));
+    // 解除卡死：锁解除，分类字段恢复且分类未被叉号改动
     resolveUpload([{ slug: 'slow', name: 'Slow', description: '' }]);
     await waitFor(() => {
-      expect(fieldset).not.toBeDisabled();
+      expect(catInput).not.toBeDisabled();
     });
+    expect((catInput as HTMLInputElement).value).toBe('数据分析');
+    expect(screen.getByRole('button', { name: '清除分类' })).toBeTruthy(); // 分类还在 → 叉号还在
+  });
+
+  it('点叉号清空分类后上传 → uploadSkill 第三参是 undefined（任务 14b 补清除死角）', async () => {
+    render(<UploadSkillDialog onClose={() => {}} onSuccess={() => {}} />);
+    pickZip(new File([new Uint8Array([0])], 'clear-cat.zip', { type: 'application/zip' }));
+    // 填分类（真实时序：失焦提交草稿）→ 叉号在场
+    const catInput = screen.getByLabelText('分类（可选）');
+    fireEvent.change(catInput, { target: { value: '数据分析' } });
+    act(() => {
+      catInput.focus(); // jsdom 里 fireEvent.focus 不改 activeElement，须真实聚焦再失焦
+    });
+    fireEvent.blur(catInput);
+    // 点叉号清空，输入框回空
+    fireEvent.click(screen.getByRole('button', { name: '清除分类' }));
+    expect((screen.getByLabelText('分类（可选）') as HTMLInputElement).value).toBe('');
+    fireEvent.click(screen.getByRole('button', { name: '上传' }));
+    await waitFor(() => {
+      expect(uploadSkill).toHaveBeenCalledTimes(1);
+    });
+    expect(uploadSkill).toHaveBeenCalledWith(expect.any(ArrayBuffer), 'clear-cat.zip', undefined);
   });
 
   it('挂载拉已装列表出分类候选（聚焦输入框展开下拉可见）', async () => {

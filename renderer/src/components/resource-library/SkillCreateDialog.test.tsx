@@ -154,6 +154,29 @@ describe('SkillCreateDialog', () => {
     );
   });
 
+  it('选了分类后点叉号：分类清空、预览头分类标签消失，创建载荷不带 category 键（任务 14b 补清除死角）', async () => {
+    render(<SkillCreateDialog onClose={vi.fn()} onSuccess={vi.fn()} />);
+    fillForm();
+    // 填分类（真实时序：失焦提交草稿 → 预览头出现分类标签与叉号）
+    const catInput = screen.getByLabelText('分类（可选）');
+    fireEvent.change(catInput, { target: { value: '  我的分类  ' } });
+    act(() => {
+      catInput.focus(); // jsdom 里 fireEvent.focus 不改 activeElement，须真实聚焦再失焦
+    });
+    fireEvent.blur(catInput);
+    expect(screen.getByRole('button', { name: '清除分类' })).toBeTruthy();
+    expect(screen.getByTestId('skill-create-preview').querySelector('.bg-surface-3')).not.toBeNull();
+    // 点叉号：分类清空、预览头分类标签消失
+    fireEvent.click(screen.getByRole('button', { name: '清除分类' }));
+    expect((screen.getByLabelText('分类（可选）') as HTMLInputElement).value).toBe('');
+    expect(screen.getByTestId('skill-create-preview').querySelector('.bg-surface-3')).toBeNull();
+    // 创建：载荷不带 category 键（与本文件既有分类用例同写法）
+    fireEvent.click(screen.getByRole('button', { name: '创建' }));
+    await waitFor(() => expect(resourceCreateSkill).toHaveBeenCalledTimes(1));
+    const payload = resourceCreateSkill.mock.calls[0]?.[0] as Record<string, unknown>;
+    expect(Object.keys(payload)).toEqual(['name', 'description', 'body']);
+  });
+
   it('正文为空：渲染态占位提示、预览头占位「（未命名）」；源码态只显示 frontmatter', () => {
     render(<SkillCreateDialog onClose={vi.fn()} onSuccess={vi.fn()} />);
     // 名称 / 描述 / 分类为空：预览头显示「（未命名）」，无描述行、无分类标签

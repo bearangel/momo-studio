@@ -16,6 +16,7 @@ import { afterEach, describe, it, expect, vi } from 'vitest';
 import { useState } from 'react';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { SkillCategoryField, categoryCandidates } from './SkillCategoryField';
+import { Dialog } from '../ui/Dialog';
 
 const CANDIDATES = ['数据库', 'superpowers', 'Office Pro'];
 const HINT = '从已有分类里选，或直接输入新名字（Enter 确认）';
@@ -75,6 +76,30 @@ function ControlledHarness({ onClear }: { onClear: () => void }) {
         setValue('');
       }}
     />
+  );
+}
+
+/**
+ * Dialog 宿主夹具（任务 14b）：真实的 ui/Dialog 做宿主（不手写仿真监听），值由
+ * 父层持有。showField 控制分类字段是否在树里（仿真 Git 导入 review 阶段才挂载的
+ * 形态——控件晚于 Dialog 出现）；disabled 透传给字段。
+ */
+function DialogHost({
+  onClose,
+  showField = true,
+  disabled = false,
+}: {
+  onClose: () => void;
+  showField?: boolean;
+  disabled?: boolean;
+}) {
+  const [value, setValue] = useState('数据库');
+  return (
+    <Dialog open onClose={onClose} title="宿主弹窗">
+      {showField && (
+        <SkillCategoryField value={value} onChange={setValue} candidates={CANDIDATES} disabled={disabled} />
+      )}
+    </Dialog>
   );
 }
 
@@ -457,5 +482,117 @@ describe('SkillCategoryField', () => {
     fireEvent.click(arrow);
     expect(document.activeElement).toBe(input);
     expect(screen.getByRole('listbox')).toBeTruthy();
+  });
+});
+
+// ── 任务 14b：弹窗 Esc 协作与 disabled ────────────────────────────────────
+// 用真实的 ui/Dialog 做宿主（不手写仿真 Dialog 监听）：Dialog 的 window capture
+// 监听在关弹窗之前先问 lib/escape-consumers 登记表，下拉展开期间控件登记消费
+// ——Esc 只收下拉并还原草稿、不关弹窗；登记与挂载顺序无关（Git 导入弹窗的分类
+// 字段在 review 阶段才出现，晚于 Dialog）。
+describe('SkillCategoryField — 弹窗 Esc 协作与 disabled（任务 14b）', () => {
+  it('Dialog 里下拉展开时按 Esc：只收下拉（草稿还原为 value）、onClose 不被调；收起后再按 Esc 才关弹窗（恰好一次）', () => {
+    const onClose = vi.fn();
+    render(<DialogHost onClose={onClose} />);
+    const input = screen.getByRole('textbox') as HTMLInputElement;
+    act(() => {
+      input.focus(); // 真实聚焦（fireEvent.focus 不改 activeElement）→ 下拉展开
+    });
+    fireEvent.change(input, { target: { value: 'dat' } });
+    expect(screen.getByRole('listbox')).toBeTruthy();
+    expect(input.value).toBe('dat');
+    // 第一次 Esc：登记的消费函数收下拉 + 还原草稿，弹窗不关
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(input.value).toBe('数据库');
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    // 第二次 Esc：下拉已收起（登记已撤）→ 照常归 Dialog，关弹窗
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('控件晚于 Dialog 挂载（Git 导入 review 阶段形态）：rerender 后才出现，Esc 协作同样成立', () => {
+    const onClose = vi.fn();
+    const view = render(<DialogHost onClose={onClose} showField={false} />);
+    view.rerender(<DialogHost onClose={onClose} showField />);
+    const input = screen.getByRole('textbox') as HTMLInputElement;
+    act(() => {
+      input.focus();
+    });
+    fireEvent.change(input, { target: { value: 'dat' } });
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(input.value).toBe('数据库');
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('Dialog 里组字期（isComposing）的 Esc：消费函数什么都不做——草稿与下拉保留、弹窗不关', () => {
+    const onClose = vi.fn();
+    render(<DialogHost onClose={onClose} />);
+    const input = screen.getByRole('textbox') as HTMLInputElement;
+    act(() => {
+      input.focus();
+    });
+    fireEvent.change(input, { target: { value: 'dat' } });
+    fireEvent.keyDown(input, { key: 'Escape', isComposing: true });
+    expect(input.value).toBe('dat'); // 草稿保留
+    expect(screen.getByRole('listbox')).toBeTruthy(); // 下拉未收
+    expect(onClose).not.toHaveBeenCalled(); // 弹窗未关（Dialog 让位，输入法处理组字）
+  });
+
+  it('Dialog 里下拉未展开时按 Esc：没登记消费 → 照常关弹窗', () => {
+    const onClose = vi.fn();
+    render(<DialogHost onClose={onClose} />);
+    const input = screen.getByRole('textbox') as HTMLInputElement;
+    // 不聚焦输入框：下拉未展开、无登记
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('disabled：输入框禁用、点箭头不展开、有 value 时叉号也禁用（点击不调 onClear）', () => {
+    const onClear = vi.fn();
+    const onChange = vi.fn();
+    const { container } = render(
+      <SkillCategoryField value="数据库" onChange={onChange} candidates={CANDIDATES} allowClear onClear={onClear} disabled />,
+    );
+    const input = screen.getByRole('textbox') as HTMLInputElement;
+    expect(input).toBeDisabled();
+    // 点箭头不展开（首行早退：不聚焦、不 setOpen）
+    const arrow = arrowOf(container)!.parentElement!;
+    fireEvent.mouseDown(arrow);
+    fireEvent.click(arrow);
+    expect(screen.queryByRole('listbox')).toBeNull();
+    // 叉号带 disabled 属性，点击零副作用
+    const clearBtn = screen.getByRole('button', { name: '清除分类' });
+    expect(clearBtn).toBeDisabled();
+    fireEvent.click(clearBtn);
+    expect(onClear).not.toHaveBeenCalled();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('disabled 变真：已展开的下拉收起、草稿还原（既有 revert，不引入第三种状态）', () => {
+    const view = render(<SkillCategoryField value="数据库" onChange={vi.fn()} candidates={CANDIDATES} />);
+    const input = screen.getByRole('textbox') as HTMLInputElement;
+    act(() => {
+      input.focus();
+    });
+    fireEvent.change(input, { target: { value: 'dat' } });
+    expect(screen.getByRole('listbox')).toBeTruthy();
+    expect(input.value).toBe('dat');
+    view.rerender(<SkillCategoryField value="数据库" onChange={vi.fn()} candidates={CANDIDATES} disabled />);
+    expect(screen.queryByRole('listbox')).toBeNull(); // 下拉收起
+    expect(input.value).toBe('数据库'); // 草稿还原
+    expect(input).toBeDisabled();
+  });
+
+  it('disabled 期间在 Dialog 里按 Esc：没登记消费 → 照常关弹窗', () => {
+    const onClose = vi.fn();
+    render(<DialogHost onClose={onClose} disabled />);
+    const input = screen.getByRole('textbox') as HTMLInputElement;
+    expect(input).toBeDisabled();
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(onClose).toHaveBeenCalledTimes(1);
   });
 });

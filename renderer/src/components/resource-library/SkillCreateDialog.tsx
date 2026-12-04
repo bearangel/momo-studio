@@ -160,6 +160,8 @@ export function SkillCreateDialog({ onClose, onSuccess }: Props) {
               onChange={setCategory}
               candidates={categoryOptions}
               placeholder="选择已有分类，或输入新分类"
+              allowClear
+              onClear={() => setCategory('')}
             />
           </div>
           <Input

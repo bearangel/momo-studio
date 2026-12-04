@@ -178,6 +178,8 @@ export function GitImportDialog({ onClose, onSuccess }: Props) {
                 onChange={setCategory}
                 candidates={candidates}
                 placeholder="选择已有分类，或输入新分类"
+                allowClear
+                onClear={() => setCategory('')}
               />
             </div>
             <p className="text-xs text-tertiary">

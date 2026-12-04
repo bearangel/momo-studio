@@ -2,6 +2,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { Dialog } from './Dialog';
+import { registerEscapeConsumer } from '../../lib/escape-consumers';
 
 describe('Dialog', () => {
   it('open=false 不渲染', () => {
@@ -45,6 +46,51 @@ describe('Dialog', () => {
     expect(onClose).toHaveBeenCalledOnce();
     expect(sibling).not.toHaveBeenCalled();
     window.removeEventListener('keydown', sibling);
+  });
+
+  it('已登记 Esc 消费者且事件目标在其根元素内 → 消费函数收到原事件、不调 onClose，同窗口其余 Esc 监听仍被阻断', () => {
+    const onClose = vi.fn();
+    const consume = vi.fn();
+    const sibling = vi.fn();
+    // probe 先于 Dialog 注册（capture 同序按注册先后），只记录派发的原事件对象，
+    // 供「consume 收到的是原事件」同一性断言——不是仿真宿主，Dialog 仍是真实监听方
+    const seen: Event[] = [];
+    const probe = (e: Event): void => {
+      seen.push(e);
+    };
+    window.addEventListener('keydown', probe, { capture: true });
+    window.addEventListener('keydown', sibling);
+    render(
+      <Dialog open onClose={onClose} title="T">
+        <div data-testid="inner">内容</div>
+      </Dialog>,
+    );
+    const inner = screen.getByTestId('inner');
+    const unregister = registerEscapeConsumer(inner, consume);
+    fireEvent.keyDown(inner, { key: 'Escape' });
+    expect(consume).toHaveBeenCalledTimes(1);
+    expect(seen).toHaveLength(1);
+    expect(consume.mock.calls[0]?.[0]).toBe(seen[0]); // 原事件同一对象
+    expect(onClose).not.toHaveBeenCalled();
+    expect(sibling).not.toHaveBeenCalled(); // stopImmediatePropagation 原位保留
+    unregister();
+    window.removeEventListener('keydown', probe, { capture: true });
+    window.removeEventListener('keydown', sibling);
+  });
+
+  it('已登记 Esc 消费者但事件目标不在其根元素内 → 照常 onClose', () => {
+    const onClose = vi.fn();
+    const consume = vi.fn();
+    render(<Dialog open onClose={onClose} title="T" />);
+    const outside = document.createElement('div');
+    document.body.appendChild(outside);
+    const unregister = registerEscapeConsumer(outside, consume);
+    // 目标是弹窗容器（在登记根之外）
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    expect(consume).not.toHaveBeenCalled();
+    expect(onClose).toHaveBeenCalledOnce();
+    unregister();
+    outside.remove();
   });
 
   it('点击遮罩触发 onClose；点击内容区不触发', () => {

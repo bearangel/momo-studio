@@ -21,8 +21,9 @@
 // 技能库界面优化 2026-12-04（C13）：文件选择下方加「分类（可选）」——整包归同一
 // 分类，上传第三参随载荷上报（trim 后空 → undefined）；候选 = 挂载时拉一次
 // 已装列表（本弹窗原本不拉列表；失败静默，不影响上传主路径）。上传锁定期分类
-// 字段随操作锁一并禁用——SkillCategoryField 无 disabled prop，借 fieldset
-// disabled 包住（浏览器原生语义：disabled fieldset 内表单控件不可交互，不改编者）。
+// 字段经 SkillCategoryField 的 disabled prop 随操作锁一并禁用（输入框不可输、
+// 箭头 / 叉号 / 候选点击零副作用、下拉不渲染——不借 fieldset）。
+// 任务 14b：分类可选清（allowClear + onClear），选了想改回「不分类」不用关弹窗重填。
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
 import { ipc } from '../../ipc/client';
 import { Button } from '../ui/Button';
@@ -168,22 +169,24 @@ export function UploadSkillDialog({ onClose, onSuccess }: Props) {
           </p>
         </div>
 
-        {/* 分类（可选）：整包归同一分类（预览 C13）。fieldset disabled = 上传锁定期
-            一并禁用（浏览器原生语义，不改编者）；说明行按定值合同贴在字段下方。 */}
-        <fieldset disabled={lockAll} className="min-w-0">
-          <div className="flex flex-col gap-1">
-            <label htmlFor="upload-skill-category" className="text-sm text-secondary">
-              分类（可选）
-            </label>
-            <SkillCategoryField
-              id="upload-skill-category"
-              value={category}
-              onChange={setCategory}
-              candidates={candidates}
-              placeholder="选择已有分类，或输入新分类"
-            />
-          </div>
-        </fieldset>
+        {/* 分类（可选）：整包归同一分类（预览 C13）。上传锁定期经 disabled prop
+            随操作锁一并禁用（真实禁用：点击处理器零副作用、下拉不渲染）；说明行
+            按定值合同贴在字段下方。 */}
+        <div className="flex flex-col gap-1 min-w-0">
+          <label htmlFor="upload-skill-category" className="text-sm text-secondary">
+            分类（可选）
+          </label>
+          <SkillCategoryField
+            id="upload-skill-category"
+            value={category}
+            onChange={setCategory}
+            candidates={candidates}
+            placeholder="选择已有分类，或输入新分类"
+            disabled={lockAll}
+            allowClear
+            onClear={() => setCategory('')}
+          />
+        </div>
         <p className="text-xs text-tertiary">
           整包归同一分类。已安装且内容未变的技能会跳过安装，只更新分类。
         </p>

@@ -2,9 +2,13 @@
 // 模态弹窗原子件：portal 到 body + 遮罩 + Esc/点遮罩关闭。
 // Esc 在 capture 阶段拦截并阻断同窗口其余 Esc 监听——弹窗内 Esc 只关弹窗，
 // 不再同时触发宿主视图（如 SettingsView 全局返回）的双触发问题。
+// 扩展点（任务 14b）：自管 Esc 的弹层控件（如 SkillCategoryField 候选下拉）
+// 展开期间经 lib/escape-consumers 登记根元素，这里在关弹窗之前先问登记表——
+// 事件目标落在登记根内则只消费（收弹层）、不关弹窗；没有任何登记时行为逐字不变。
 import { useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { cn } from '../../lib/cn';
+import { consumeEscape } from '../../lib/escape-consumers';
 
 /** 全屏遮罩 class（单一真相源，F3 关系化）：ui/Dialog 与 Tier A 阻断卡
  *  （AgentOpConfirmCard 等自绘遮罩卡）共同消费——改遮罩视觉一处定义两处
@@ -38,6 +42,8 @@ export function Dialog({ open, onClose, title, children, footer, width = 480, ar
       if (e.key === 'Escape') {
         // capture 阶段最先执行，阻断同窗口其余 Esc 监听（如 SettingsView 全局返回）——弹窗内 Esc 只关弹窗
         e.stopImmediatePropagation();
+        // 自管 Esc 的控件（如分类候选下拉）展开期间先消费：只收起弹层、不关弹窗
+        if (consumeEscape(e)) return;
         onClose();
       }
     };

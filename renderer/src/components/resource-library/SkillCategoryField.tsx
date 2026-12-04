@@ -8,6 +8,14 @@
 // 仅当输入非空且不在候选里时出现）；其后是已有分类（Folder 14px）。
 // 键盘：输入即过滤候选（不区分大小写、子串匹配）；↑↓ 移动高亮（循环，收起时先重开）；
 // Enter 确认（高亮是候选取候选值，否则取输入的原样文本）；Esc 显式还原并收起。
+// 弹窗宿主（任务 14b）：下拉展开期间经 lib/escape-consumers 登记 Esc 消费——宿主
+// ui/Dialog 的 capture 监听在关弹窗之前先问登记表，故 Esc 只收下拉并还原草稿、
+// 不关弹窗；登记与挂载顺序无关（Git 导入弹窗的分类字段在 review 阶段才出现，晚于
+// Dialog 挂载同样成立）。组字期（isComposing）的 Esc 什么都不做，交输入法处理。
+// 非弹窗宿主（技能详情面板）仍走本组件 handleKeyDown 的 Esc 分支。
+// disabled（任务 14b）：输入框禁用；箭头 / 叉号 / 候选的点击处理器首行早退（零
+// 副作用）、叉号带 disabled 属性；不渲染下拉（即使 open 仍为真）；不登记 Esc 消费；
+// disabled 由假变真时走既有 revert()（收起 + 草稿还原），不引入第三种状态。
 // 失焦：草稿（trim 后）非空且不同于 value → 提交，否则还原——「输入分类 → 直接点
 // 创建」是主路径，失焦还原会静默丢输入；超长草稿失焦照常提交（拦截交给主进程唯一
 // 校验点）；窗口失活（document.hasFocus() 为 false）的失焦既不提交也不还原、草稿
@@ -19,9 +27,10 @@
 // 32px / 44px。
 // 超长即时提示（规格 §6.3）：草稿按码点计超 SKILL_CATEGORY_MAX_CODE_POINTS（镜像主进程
 // 上限 40）时提示换「分类名最多 40 个字符」（warning 色），Enter / 点候选不提交、草稿保留。
-import { useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { ChevronDown, Folder, Plus, X } from 'lucide-react';
 import { cn } from '../../lib/cn';
+import { registerEscapeConsumer } from '../../lib/escape-consumers';
 import {
   SKILL_CATEGORY_MAX_CODE_POINTS,
   SKILL_CATEGORY_UNCATEGORIZED,
@@ -42,6 +51,8 @@ interface Props {
   allowClear?: boolean;
   /** 叉号点击回调（需配合 allowClear） */
   onClear?: () => void;
+  /** 禁用（如上传弹窗的上传锁定期）：输入框不可输，点击处理器零副作用，下拉不渲染 */
+  disabled?: boolean;
 }
 
 /** 下拉条目：新建（输入出落的新名字）或已有分类 */
@@ -74,12 +85,15 @@ export function SkillCategoryField({
   placeholder,
   allowClear,
   onClear,
+  disabled = false,
 }: Props): JSX.Element {
   // 编辑草稿：null = 未在编辑（显示 value）；非 null = 显示草稿原文
   const [draft, setDraft] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const [highlight, setHighlight] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  // 组件根（Esc 消费登记的判定范围：事件目标落在根内才算这个控件的事）
+  const rootRef = useRef<HTMLDivElement | null>(null);
 
   const query = draft ?? '';
   // 输入即过滤：不区分大小写、子串匹配；候选按传入顺序
@@ -106,11 +120,38 @@ export function SkillCategoryField({
     setOpen(false);
   };
 
-  /** 还原为 value 并收起（Esc / 失焦还原分支共用） */
-  const revert = (): void => {
+  /**
+   * 还原为 value 并收起（Esc / 失焦还原 / disabled 生效三处共用）。
+   * useCallback 只依赖两个 setter（恒稳定）：弹窗 Esc 协作的登记 effect 与键盘
+   * 处理器共用同一个引用，登记不随渲染抖动（react-hooks/exhaustive-deps）。
+   */
+  const revert = useCallback((): void => {
     setDraft(null);
     setOpen(false);
-  };
+  }, []);
+
+  // disabled 由假变真：收起下拉并还原草稿（复用 revert，不引入第三种状态）。
+  // 挂载即 disabled 的首跑是空操作（草稿本就为 null、下拉未展开）
+  useEffect(() => {
+    if (disabled) revert();
+  }, [disabled, revert]);
+
+  // 弹窗 Esc 协作（任务 14b）：下拉正在显示时登记 Esc 消费，收起（或禁用）即撤。
+  // 宿主 ui/Dialog 的 capture 监听在关弹窗之前先问登记表，事件目标落在本根内
+  // → 只收下拉并还原草稿、弹窗不关；组字期（isComposing）的 Esc 是输入法的事，
+  // 消费函数什么都不做（草稿与下拉都保留）。登记表查询发生在事件时刻，与挂载
+  // 顺序无关——控件晚于 Dialog 挂载同样成立。
+  // escConsumable 先算成布尔再进依赖：entries 每渲染都是新数组，直接引用会抖动重挂
+  const escConsumable = open && entries.length > 0 && !disabled;
+  useEffect(() => {
+    if (!escConsumable) return;
+    const root = rootRef.current;
+    if (root === null) return;
+    return registerEscapeConsumer(root, (e) => {
+      if (e instanceof KeyboardEvent && e.isComposing) return;
+      revert();
+    });
+  }, [escConsumable, revert]);
 
   /**
    * 失焦：草稿（trim 后）非空且不同于 value → 提交，否则还原。
@@ -137,7 +178,7 @@ export function SkillCategoryField({
     setHighlight(0);
   };
 
-  const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>): void => {
+  const handleKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>): void => {
     // IME 组字期的 Enter / 方向键是输入法的事，不触发确认与移动
     if (e.nativeEvent.isComposing) return;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
@@ -175,7 +216,7 @@ export function SkillCategoryField({
   const clearable = allowClear === true && value !== '';
 
   return (
-    <div className="flex flex-col gap-1">
+    <div ref={rootRef} className="flex flex-col gap-1">
       <div className="relative">
         <Input
           ref={inputRef}
@@ -190,6 +231,7 @@ export function SkillCategoryField({
           onBlur={handleBlur}
           placeholder={placeholder}
           autoComplete="off"
+          disabled={disabled}
           // 右侧内边距随叉号有无切换（C4：无叉号 32px / 有叉号 44px，箭头恒占 24px）
           className={cn('w-full', clearable ? 'pr-11' : 'pr-8')}
         />
@@ -201,7 +243,9 @@ export function SkillCategoryField({
             className="absolute right-7 top-1/2 -translate-y-1/2 text-tertiary hover:text-primary"
             // 按下不夺焦点：输入框不 blur、下拉不收，点击即清
             onMouseDown={(e) => e.preventDefault()}
+            disabled={disabled}
             onClick={() => {
+              if (disabled) return; // 禁用期零副作用
               // 草稿一并清掉：清完列表换成全部候选，高亮归零（与「换了一份列表就归零」一致），
               // 否则残留高亮位上的项会被下一次 Enter 提交
               setDraft(null);
@@ -219,6 +263,7 @@ export function SkillCategoryField({
           className="absolute right-2.5 top-1/2 -translate-y-1/2 text-tertiary"
           onMouseDown={(e) => e.preventDefault()}
           onClick={() => {
+            if (disabled) return; // 禁用期零副作用（禁用输入框也不可聚焦）
             inputRef.current?.focus();
             setOpen(true);
             setHighlight(0);
@@ -226,7 +271,7 @@ export function SkillCategoryField({
         >
           <ChevronDown size={14} strokeWidth={1.75} aria-hidden />
         </span>
-        {open && entries.length > 0 && (
+        {open && entries.length > 0 && !disabled && (
           <ul
             role="listbox"
             className="absolute left-0 right-0 top-full z-10 mt-1 rounded-md border border-strong bg-surface-1 p-1 shadow-2xl"
@@ -247,6 +292,7 @@ export function SkillCategoryField({
                   // 按下不夺焦点：click 才能落在仍处编辑态的控件上；超长时不提交（草稿保留让提示在场）
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
+                    if (disabled) return; // 禁用期零副作用（下拉此时本就不渲染，纵深防御）
                     if (overLimit) return;
                     commit(entry.value);
                   }}

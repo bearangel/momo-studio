@@ -248,6 +248,20 @@ describe('GitImportDialog', () => {
     });
   });
 
+  it('review 阶段默认分类非空 → 叉号在场；点叉号清空后确认导入 → 第二参 undefined（任务 14b 补清除死角）', async () => {
+    await renderToReview();
+    // 默认分类 = 仓库名 superpowers（非空）→ 叉号在场
+    expect(screen.getByRole('button', { name: '清除分类' })).toBeTruthy();
+    // 点叉号清空，输入框回空
+    fireEvent.click(screen.getByRole('button', { name: '清除分类' }));
+    expect((screen.getByLabelText('分类（可选）') as HTMLInputElement).value).toBe('');
+    // 确认导入：trim 后空 → 第二参 undefined（可选参数缺省语义，不传空串）
+    fireEvent.click(screen.getByRole('button', { name: '确认导入 2 条' }));
+    await waitFor(() => {
+      expect(resourceImport).toHaveBeenCalledWith('git-import-uuid-1', undefined);
+    });
+  });
+
   it('importing 阶段不渲染分类字段（只在 review 出现）', async () => {
     // 挂起 import promise：停留 importing
     resourceImport.mockReturnValueOnce(new Promise(() => {}));
