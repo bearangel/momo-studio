@@ -14,7 +14,7 @@
 // action 桩）；ipc.resource.list 在 ipc client 层替身（vi.hoisted +
 // vi.mock，CapabilityPanel.test.tsx 先例）。不 mock 整个 store 模块。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import type { ResourceItem, TeamCapabilities, Workspace } from '../../ipc/types';
 
 const { TeamCapabilityPicker } = await import('./TeamCapabilityPicker');
@@ -56,6 +56,42 @@ const SKILL_NOT_INSTALLED: ResourceItem = {
   id: 'market-skill-two', type: 'skill', source: 'marketplace', slug: 'skill-two', name: '技能二',
   description: '', installed: false, installable: true, removable: false,
 };
+
+// ===== 任务 12（技能库界面优化）夹具：带分类的技能候选 =====
+// 文档 ×3（整组勾选的顺序 / 即停用例需要 ≥3 条）+ 系统预置 ×2 + 插件来源 ×1
+//（插件技能挂不上团队，不应出现在候选里）。
+const SKILL_DOC_A: ResourceItem = {
+  id: 'custom-skill-doc-a', type: 'skill', source: 'custom', slug: 'skill-doc-a', name: '文档技能甲',
+  description: '', installed: true, installable: false, removable: false, skillCategory: '文档',
+};
+const SKILL_DOC_B: ResourceItem = {
+  id: 'custom-skill-doc-b', type: 'skill', source: 'custom', slug: 'skill-doc-b', name: '文档技能乙',
+  description: '', installed: true, installable: false, removable: false, skillCategory: '文档',
+};
+const SKILL_DOC_C: ResourceItem = {
+  id: 'custom-skill-doc-c', type: 'skill', source: 'custom', slug: 'skill-doc-c', name: '文档技能丙',
+  description: '', installed: true, installable: false, removable: false, skillCategory: '文档',
+};
+const SKILL_SYS_D: ResourceItem = {
+  id: 'builtin-skill-sys-d', type: 'skill', source: 'builtin', slug: 'skill-sys-d', name: '系统技能丁',
+  description: '', installed: true, installable: false, removable: false, skillCategory: '系统预置',
+};
+const SKILL_SYS_F: ResourceItem = {
+  id: 'builtin-skill-sys-f', type: 'skill', source: 'builtin', slug: 'skill-sys-f', name: '系统技能己',
+  description: '', installed: true, installable: false, removable: false, skillCategory: '系统预置',
+};
+const SKILL_PLUGIN_E: ResourceItem = {
+  id: 'plugin-skill-plug-e', type: 'skill', source: 'plugin', slug: 'skill-plug-e', name: '插件技能戊',
+  description: '', installed: true, installable: false, removable: false, skillCategory: '插件',
+};
+
+/** 任务 12 候选池：1 个 MCP + 文档 ×3 + 系统预置 ×2 + 插件 ×1（插件不应进候选） */
+function mockGroupCandidates(): void {
+  mockResourceList.mockImplementation(async (filter?: { type?: string }) => {
+    if (filter?.type === 'mcp') return [MCP_A];
+    return [SKILL_DOC_A, SKILL_DOC_B, SKILL_DOC_C, SKILL_SYS_D, SKILL_SYS_F, SKILL_PLUGIN_E];
+  });
+}
 
 const addTeamCapability = vi.fn();
 const removeTeamCapability = vi.fn();
@@ -261,7 +297,10 @@ describe('TeamCapabilityPicker — 页签与候选渲染', () => {
     renderPicker({ skills: ['skill-one'], mcps: ['mcp-alpha'] });
     expect(await screen.findByText('1/2')).toBeInTheDocument(); // MCP：1 已选 / 2 候选
     fireEvent.click(screen.getByRole('button', { name: /^技能/ }));
-    expect(await screen.findByText('1/1')).toBeInTheDocument(); // 技能：1 已选 / 1 已装候选
+    // 技能：1 已选 / 1 已装候选。分组后（任务 12）组头也显示 n/m——「1/1」同时
+    // 出现在页签头与未分类组头，页签计数在页签按钮范围内断言
+    const skillTab = await screen.findByRole('button', { name: /^技能/ });
+    expect(within(skillTab).getByText('1/1')).toBeInTheDocument();
   });
 
   it('空态：无候选显示「尚未注册任何 MCP」/「尚未安装任何技能」', async () => {
@@ -388,5 +427,146 @@ describe('TeamCapabilityPicker — 候选拉取失败的「无法核对」组（
     // 拉取落定：plugin-mcp 进「不可用」组；无「无法核对」组
     expect(await screen.findByText('不可用（1）')).toBeInTheDocument();
     expect(screen.queryByText(/无法核对/)).not.toBeInTheDocument();
+  });
+});
+
+describe('TeamCapabilityPicker — 技能页签按分类分组与整组勾选（任务 12）', () => {
+  it('候选不含插件技能；按分类分组，组头带三态勾选框与计数', async () => {
+    mockGroupCandidates();
+    renderPicker({ skills: ['skill-doc-a'], mcps: [] });
+    fireEvent.click(screen.getByRole('button', { name: /^技能/ }));
+
+    // 插件来源技能不进候选（主进程团队能力校验只认 listInstalled——内置 / hub /
+    // 自定义，插件技能挂不上团队；现状是列出来但勾了必报错）
+    expect(await screen.findByText('文档技能甲')).toBeInTheDocument();
+    expect(screen.queryByLabelText('skill-plug-e')).not.toBeInTheDocument();
+
+    // 分组渲染：组头 = 三态勾选框（aria-label「启用 <分类> 全部技能」）+ 组名 + 计数
+    const docHead = screen.getByRole('checkbox', { name: '启用 文档 全部技能' }) as HTMLInputElement;
+    const sysHead = screen.getByRole('checkbox', { name: '启用 系统预置 全部技能' }) as HTMLInputElement;
+    expect(screen.getByText('文档')).toBeInTheDocument();
+    expect(screen.getByText('系统预置')).toBeInTheDocument();
+    // 组序：系统预置 → 其余按名称（C9/C10 口径；组序模型单测另锁，这里锁接线）
+    const sysLabel = screen.getByText('系统预置');
+    const docLabel = screen.getByText('文档');
+    expect(sysLabel.compareDocumentPosition(docLabel) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    // 计数 n/m 按「组内全部候选」：文档 1/3（部分选中 → indeterminate）、系统预置 0/2
+    expect(screen.getByText('1/3')).toBeInTheDocument();
+    expect(screen.getByText('0/2')).toBeInTheDocument();
+    expect(docHead.indeterminate).toBe(true);
+    expect(docHead.checked).toBe(false);
+    expect(sysHead.checked).toBe(false);
+    expect(sysHead.indeterminate).toBe(false);
+
+    // 行样式不变：复选框（aria-label = slug）+ 名称 + 括号里的 slug
+    expect(screen.getByLabelText('skill-doc-a')).toBeInTheDocument();
+    expect(screen.getByText('(skill-doc-a)')).toBeInTheDocument();
+  });
+
+  it('勾整组：组内未选中的逐条 addTeamCapability，按顺序；全程 busy；onChanged 只调一次', async () => {
+    mockGroupCandidates();
+    // 首条 add 挂起（deferred）、后续立即 resolve——观察中途 busy 与写序
+    let releaseFirst!: () => void;
+    let first = true;
+    addTeamCapability.mockImplementation(() => {
+      if (first) {
+        first = false;
+        return new Promise<void>((resolve) => { releaseFirst = resolve; });
+      }
+      return Promise.resolve();
+    });
+    const onChanged = vi.fn().mockResolvedValue(undefined);
+    renderPicker({ skills: [], mcps: [] }, onChanged);
+    fireEvent.click(screen.getByRole('button', { name: /^技能/ }));
+
+    fireEvent.click(await screen.findByRole('checkbox', { name: '启用 文档 全部技能' }));
+
+    // 逐条写：首条已在途，不是一把梭整组一次调用
+    expect(addTeamCapability).toHaveBeenCalledTimes(1);
+    expect(addTeamCapability).toHaveBeenCalledWith('team-1', 'skill', 'skill-doc-a');
+    // 全程 busy：首条在途时组头勾选框与每行复选框一律禁用（含别的组）
+    expect(screen.getByRole('checkbox', { name: '启用 文档 全部技能' })).toBeDisabled();
+    expect(screen.getByRole('checkbox', { name: '启用 系统预置 全部技能' })).toBeDisabled();
+    expect(screen.getByLabelText('skill-doc-a')).toBeDisabled();
+    expect(screen.getByLabelText('skill-sys-d')).toBeDisabled();
+
+    releaseFirst();
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    // 组内 3 条按列表顺序逐条写（invocationCallOrder 全局单调；跨 mock 断言全部写完才重读）
+    expect(addTeamCapability).toHaveBeenCalledTimes(3);
+    expect(addTeamCapability).toHaveBeenNthCalledWith(1, 'team-1', 'skill', 'skill-doc-a');
+    expect(addTeamCapability).toHaveBeenNthCalledWith(2, 'team-1', 'skill', 'skill-doc-b');
+    expect(addTeamCapability).toHaveBeenNthCalledWith(3, 'team-1', 'skill', 'skill-doc-c');
+    // 逐条按列表顺序（invocationCallOrder 全局单调，末次调用序最大）；跨 mock 断言
+    // 三条全部写完才走收尾重读
+    const [firstOrder, secondOrder, thirdOrder] = addTeamCapability.mock.invocationCallOrder;
+    expect(firstOrder!).toBeLessThan(secondOrder!);
+    expect(secondOrder!).toBeLessThan(thirdOrder!);
+    expect(thirdOrder!).toBeLessThan(onChanged.mock.invocationCallOrder[0]!);
+    expect(removeTeamCapability).not.toHaveBeenCalled();
+    // 重读落定后闸门放开
+    await waitFor(() => expect(screen.getByLabelText('skill-doc-a')).toBeEnabled());
+  });
+
+  it('部分选中的组点组头 = 补齐全选：只写未选中的，已选的不重写', async () => {
+    mockGroupCandidates();
+    const onChanged = vi.fn().mockResolvedValue(undefined);
+    renderPicker({ skills: ['skill-doc-b'], mcps: [] }, onChanged);
+    fireEvent.click(screen.getByRole('button', { name: /^技能/ }));
+    // some 态（1/3，indeterminate）→ 点击 → 全选方向：只补未选中的两条
+    const head = (await screen.findByRole('checkbox', { name: '启用 文档 全部技能' })) as HTMLInputElement;
+    expect(head.indeterminate).toBe(true);
+    fireEvent.click(head);
+    await waitFor(() => expect(addTeamCapability).toHaveBeenCalledTimes(2));
+    expect(addTeamCapability).toHaveBeenCalledWith('team-1', 'skill', 'skill-doc-a');
+    expect(addTeamCapability).toHaveBeenCalledWith('team-1', 'skill', 'skill-doc-c');
+    // 已处于目标状态的那条不重写
+    expect(addTeamCapability).not.toHaveBeenCalledWith('team-1', 'skill', 'skill-doc-b');
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+  });
+
+  it('取消整组：组内已选中的逐条 removeTeamCapability', async () => {
+    mockGroupCandidates();
+    const onChanged = vi.fn().mockResolvedValue(undefined);
+    renderPicker({ skills: ['skill-doc-a', 'skill-doc-b', 'skill-doc-c'], mcps: [] }, onChanged);
+    fireEvent.click(screen.getByRole('button', { name: /^技能/ }));
+
+    const head = (await screen.findByRole('checkbox', { name: '启用 文档 全部技能' })) as HTMLInputElement;
+    expect(head.checked).toBe(true); // 全选态
+    fireEvent.click(head); // → 取消整组
+    await waitFor(() => expect(removeTeamCapability).toHaveBeenCalledTimes(3));
+    expect(removeTeamCapability).toHaveBeenNthCalledWith(1, 'team-1', 'skill', 'skill-doc-a');
+    expect(removeTeamCapability).toHaveBeenNthCalledWith(2, 'team-1', 'skill', 'skill-doc-b');
+    expect(removeTeamCapability).toHaveBeenNthCalledWith(3, 'team-1', 'skill', 'skill-doc-c');
+    const [firstOrder, secondOrder, thirdOrder] = removeTeamCapability.mock.invocationCallOrder;
+    expect(firstOrder!).toBeLessThan(secondOrder!);
+    expect(secondOrder!).toBeLessThan(thirdOrder!);
+    expect(addTeamCapability).not.toHaveBeenCalled();
+    // 整组取消也只重读一次
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+  });
+
+  it('整组勾选中途失败即停：显示那条错误，onChanged 调一次，后面的不再写', async () => {
+    mockGroupCandidates();
+    // 第二条失败：错误停在这一条，第三条不再写
+    addTeamCapability.mockImplementation((_teamId: unknown, _type: unknown, slug: unknown) =>
+      slug === 'skill-doc-b'
+        ? Promise.reject(new Error('技能乙已被删除，无法添加'))
+        : Promise.resolve(),
+    );
+    const onChanged = vi.fn().mockResolvedValue(undefined);
+    renderPicker({ skills: [], mcps: [] }, onChanged);
+    fireEvent.click(screen.getByRole('button', { name: /^技能/ }));
+
+    fireEvent.click(await screen.findByRole('checkbox', { name: '启用 文档 全部技能' }));
+    // 行内错误显示的是失败那一条的文案
+    expect(await screen.findByText('技能乙已被删除，无法添加')).toBeInTheDocument();
+    // 即停：只写了前两条，第三条没写
+    expect(addTeamCapability).toHaveBeenCalledTimes(2);
+    expect(addTeamCapability).toHaveBeenNthCalledWith(2, 'team-1', 'skill', 'skill-doc-b');
+    expect(addTeamCapability).not.toHaveBeenCalledWith('team-1', 'skill', 'skill-doc-c');
+    // 失败也只重读一次；闸门放开（busy 不卡死）
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(screen.getByLabelText('skill-doc-c')).toBeEnabled());
   });
 });

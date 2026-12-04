@@ -5,7 +5,14 @@
 // **写穿**：勾选即经 store 增删（team_capabilities 表），不做本地暂存、
 // 不走「保存」按钮；受控 value 由调用方从 store.listTeamCapabilities 读回。
 // 候选池照 CapabilityPanel 的 MCP / 技能页签做法拉 ipc.resource.list，只列
-// installed && !pluginDisabled 项（slug 即 ref）。页签头沿用旧文字下划线页签节律
+// installed && !pluginDisabled 项（slug 即 ref）；技能候选再排除 plugin 来源——
+// 主进程的团队能力校验只认 listInstalled（内置 / hub / 自定义），插件技能挂不上
+// 团队，列出来只会「勾了必报错」（技能库界面优化 2026-12-04，预览附录 C10）。
+// 技能页签按分类分组渲染（groupSkillsByCategory：系统预置 → 其余按名称 → 未分类），
+// 组头 = 三态勾选框 + 文件夹图标 + 分类名 + 计数 n/m（同 CapabilityPanel 技能页签的
+// 组头口径，预览附录 C9/C10）；组头勾选 = 整组写穿——组内尚未处于目标状态的技能
+// 按列表顺序逐条写，中途失败即停（行内错误），收尾 onChanged 只重读一次。MCP 页签
+// 保持平铺、逻辑不变。页签头沿用旧文字下划线页签节律
 // （原 CapabilityTabs，已删除）。
 // 不可用组（T5 / 评审 Important 1）：value 里列不出来又移除不掉的死引用合并
 // 单列、可移除——两类来源在形态 A（插件 MCP、插件在本 workspace 停用）下
@@ -21,13 +28,16 @@
 // 失败（如 ref 已下线被人话拒绝）→ 行内错误文案，并调 onChanged() 重读
 // 清单让勾选态回到真实值；请求进行中全部 checkbox / 移除按钮禁用（防连点乱序）。
 import { useEffect, useState } from 'react';
-import { X } from 'lucide-react';
+import { Check, Folder, Minus, X } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import { cn } from '../../lib/cn';
 import { useAgentStore } from '../../stores/agent.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { Badge } from '../ui/Badge';
 import { IconButton } from '../ui/IconButton';
+import { FOCUS_RING_CLASSES } from './CapabilityChip';
+import { groupSkillsByCategory, triState } from './capability-panel-model';
+import type { TriState } from './capability-panel-model';
 import type { ResourceItem, TeamCapabilities, TeamCapabilityType } from '../../ipc/types';
 
 type Tab = Extract<TeamCapabilityType, 'mcp' | 'skill'>;
@@ -41,6 +51,80 @@ const EMPTY_STATE: Record<Tab, string> = {
   mcp: '尚未注册任何 MCP',
   skill: '尚未安装任何技能',
 };
+
+/**
+ * 技能组头（技能库界面优化 2026-12-04，预览附录 C9 / C10：同 CapabilityPanel 技能
+ * 页签的组头口径）：三态勾选框 + 文件夹图标（统一文件夹，不按来源区分）+ 组名 +
+ * 计数 n/m。勾选框结构与 CapabilityPanel.GroupHead 一致（视觉隐藏的原生 checkbox
+ * 留在无障碍树里，盒子与焦点环由 label 承担）；本组件多一个 disabled——写穿单飞闸
+ * 期间组头与行一样禁用。
+ */
+function SkillGroupHead({ label, state, count, disabled, onToggle }: {
+  label: string;
+  state: TriState;
+  count: string;
+  disabled: boolean;
+  onToggle: (next: boolean) => void;
+}): JSX.Element {
+  return (
+    <div className="flex h-7 shrink-0 items-center gap-1.5">
+      <label
+        className={cn(
+          'relative flex shrink-0 select-none items-center',
+          disabled ? 'cursor-not-allowed opacity-50' : 'cursor-pointer',
+          FOCUS_RING_CLASSES,
+        )}
+      >
+        <input
+          type="checkbox"
+          aria-label={`启用 ${label} 全部技能`}
+          checked={state === 'all'}
+          disabled={disabled}
+          ref={(el) => {
+            if (el) el.indeterminate = state === 'some';
+          }}
+          onChange={(e) => onToggle(e.target.checked)}
+          className="pointer-events-none absolute h-px w-px opacity-0"
+        />
+        <span
+          aria-hidden
+          className={cn(
+            'flex h-3.5 w-3.5 items-center justify-center rounded-[3px] border',
+            state === 'none' ? 'border-strong' : 'border-accent-500 bg-accent-500 text-inverse',
+          )}
+        >
+          {state === 'all' && <Check size={10} strokeWidth={2.5} />}
+          {state === 'some' && <Minus size={10} strokeWidth={2.5} />}
+        </span>
+      </label>
+      <Folder size={14} strokeWidth={1.75} aria-hidden className="shrink-0 text-tertiary" />
+      <span className="text-[13px] font-medium text-primary">{label}</span>
+      <span className="text-[11.5px] text-tertiary">{count}</span>
+    </div>
+  );
+}
+
+/** 候选行（MCP 平铺与技能分组共用，样式不变）：复选框（aria-label = slug）+ 名称 + slug */
+function CandidateRow({ item, checked, disabled, onToggle }: {
+  item: ResourceItem;
+  checked: boolean;
+  disabled: boolean;
+  onToggle: (next: boolean) => void;
+}): JSX.Element {
+  return (
+    <label className="flex items-center gap-1 text-xs text-secondary">
+      <input
+        type="checkbox"
+        aria-label={item.slug}
+        checked={checked}
+        disabled={disabled}
+        onChange={(e) => onToggle(e.target.checked)}
+      />
+      {item.name}
+      <span className="text-tertiary">({item.slug})</span>
+    </label>
+  );
+}
 
 export interface TeamCapabilityPickerProps {
   teamId: string;
@@ -86,7 +170,9 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
       .then(([mcpItems, skillItems]) => {
         if (cancelled) return;
         setMcps(mcpItems.filter((i) => i.installed && !i.pluginDisabled));
-        setSkills(skillItems.filter((i) => i.installed && !i.pluginDisabled));
+        // 技能候选再排除 plugin 来源：主进程团队能力校验只认 listInstalled（内置 /
+        // hub / 自定义），插件技能挂不上团队——列出来但勾了必报错，干脆不列（任务 12）
+        setSkills(skillItems.filter((i) => i.installed && !i.pluginDisabled && i.source !== 'plugin'));
         setCandidatesLoaded(true);
       })
       .catch((err) => {
@@ -99,14 +185,22 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
     };
   }, [workspace?.id]);
 
+  /**
+   * 单条写穿（勾选 = 加，取消 = 删），不带 busy / onChanged——闸门与重读由调用方
+   * 统一包（单条勾选与整组勾选都走这里，写法只有一份）。
+   */
+  async function writeOne(type: TeamCapabilityType, slug: string, checked: boolean): Promise<void> {
+    if (checked) await addTeamCapability(teamId, type, slug);
+    else await removeTeamCapability(teamId, type, slug);
+  }
+
   /** 勾选 = 加；取消 = 删（写穿）。失败 → 行内错误 + onChanged 重读回落勾选态 */
   async function toggle(type: TeamCapabilityType, slug: string, checked: boolean): Promise<void> {
     if (busy) return;
     setBusy(true);
     setError(null);
     try {
-      if (checked) await addTeamCapability(teamId, type, slug);
-      else await removeTeamCapability(teamId, type, slug);
+      await writeOne(type, slug, checked);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -120,8 +214,42 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
     }
   }
 
+  /**
+   * 整组勾选（技能页签组头，任务 12）：置 busy → 对组内**尚未处于目标状态**的技能
+   * 按列表顺序逐条 writeOne——中途任何一条失败即停（行内错误落那条的错误，后面的
+   * 不再写）→ finally 里 onChanged 只重读一次 → 清 busy。目标状态对照取进入时的
+   * value 快照：写穿期间 value 不变（onChanged 收尾才重读），组内每条至多写一次。
+   */
+  async function toggleGroup(type: TeamCapabilityType, items: ResourceItem[], checked: boolean): Promise<void> {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
+    const selectedAtStart = type === 'mcp' ? value.mcps : value.skills;
+    try {
+      for (const item of items) {
+        if (selectedAtStart.includes(item.slug) === checked) continue;
+        try {
+          await writeOne(type, item.slug, checked);
+        } catch (err) {
+          setError(err instanceof Error ? err.message : String(err));
+          break;
+        }
+      }
+    } finally {
+      // 与 toggle 同款闸门：重读完成前保持禁用（防读到旧清单乱序）
+      try {
+        await onChanged();
+      } finally {
+        setBusy(false);
+      }
+    }
+  }
+
   const items = tab === 'mcp' ? mcps : skills;
   const selected = tab === 'mcp' ? value.mcps : value.skills;
+  // 技能页签按分类分组（组序与组内顺序由模型定：系统预置 → 其余按名称 → 未分类）；
+  // MCP 页签保持平铺，不分组建模。
+  const skillGroups = tab === 'skill' ? groupSkillsByCategory(skills) : [];
   const candidateSlugs = items.map((i) => i.slug);
   // ① 主进程判定的已失效（技能未安装 / MCP 未注册 / 插件停用 MCP——DB 口径）
   const unresolvedRefs = tab === 'mcp'
@@ -200,7 +328,8 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
         })}
       </div>
 
-      {/* 候选列表（名称 + slug；slug 即 ref，勾选态按 value 判定） */}
+      {/* 候选列表：MCP 平铺；技能按分类分组（组头三态整组勾选 + 行不变）。slug 即
+          ref，勾选态按 value 判定 */}
       <div className="flex flex-col gap-1">
         {items.length === 0 ? (
           <div className="text-xs text-tertiary">
@@ -214,23 +343,45 @@ export function TeamCapabilityPicker({ teamId, value, onChanged }: TeamCapabilit
                 ? `${EMPTY_STATE[tab]}；另有 ${deadRefs.length} 个不可用引用`
                 : EMPTY_STATE[tab]}
           </div>
+        ) : tab === 'skill' ? (
+          // 技能页签：分类分组（任务 12，预览附录 C10）——组头在上、行在下；
+          // 三态与计数按「组内全部候选」算，已选但不在候选里的引用不算（它们
+          // 属于「不可用 / 无法核对」组）
+          <div className="flex flex-col gap-2">
+            {skillGroups.map((group) => {
+              const checkedCount = group.items.filter((i) => selected.includes(i.slug)).length;
+              return (
+                <div key={group.key} className="flex flex-col gap-1">
+                  <SkillGroupHead
+                    label={group.label}
+                    state={triState(checkedCount, group.items.length)}
+                    count={`${checkedCount}/${group.items.length}`}
+                    disabled={busy}
+                    onToggle={(next) => void toggleGroup(tab, group.items, next)}
+                  />
+                  {group.items.map((item) => (
+                    <CandidateRow
+                      key={item.slug}
+                      item={item}
+                      checked={selected.includes(item.slug)}
+                      disabled={busy}
+                      onToggle={(next) => void toggle(tab, item.slug, next)}
+                    />
+                  ))}
+                </div>
+              );
+            })}
+          </div>
         ) : (
-          items.map((item) => {
-            const checked = selected.includes(item.slug);
-            return (
-              <label key={item.slug} className="flex items-center gap-1 text-xs text-secondary">
-                <input
-                  type="checkbox"
-                  aria-label={item.slug}
-                  checked={checked}
-                  disabled={busy}
-                  onChange={(e) => void toggle(tab, item.slug, e.target.checked)}
-                />
-                {item.name}
-                <span className="text-tertiary">({item.slug})</span>
-              </label>
-            );
-          })
+          items.map((item) => (
+            <CandidateRow
+              key={item.slug}
+              item={item}
+              checked={selected.includes(item.slug)}
+              disabled={busy}
+              onToggle={(next) => void toggle(tab, item.slug, next)}
+            />
+          ))
         )}
 
         {/* 不可用组（T5 / 评审 Important 1）：两类死引用合并展示——① unresolved*
