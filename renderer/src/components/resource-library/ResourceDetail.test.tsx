@@ -846,15 +846,16 @@ describe('ResourceDetail — 技能详情面板（技能库界面优化 Task 10�
     expect(revealSkillInFolderMock).not.toHaveBeenCalled();
   });
 
-  it('目录在但缺 SKILL.md：内容段「未找到 SKILL.md」+ 按钮禁用；body 空而 skillMd 非空 → 渲染态「（无正文）」', async () => {
+  it('目录在但缺 SKILL.md：内容段「未找到 SKILL.md」+ 按钮禁用；空清单不渲染文件段；body 空而 skillMd 非空 → 渲染态「（无正文）」', async () => {
     getSkillContentMock.mockResolvedValue(emptySkillContent());
     const { unmount } = render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
     expect(await screen.findByText('未找到 SKILL.md')).toBeTruthy();
     const reveal = screen.getByTestId('skill-reveal-button') as HTMLButtonElement;
     expect(reveal.disabled).toBe(true);
     expect(reveal.getAttribute('title')).toBe('未找到 SKILL.md');
-    // 附属文件照常列（SKILL.md 缺失不影响清单）
-    expect(screen.getByTestId('skill-detail-files')).toBeTruthy();
+    // 无附属文件且 SKILL.md 缺失：文件段整段不渲染（列「SKILL.md 0 B」是误导，评审 Important 2）
+    expect(screen.queryByText(/文件 ·/)).toBeNull();
+    expect(screen.queryByTestId('skill-detail-files')).toBeNull();
     unmount();
 
     // frontmatter-only 文件：渲染态显示「（无正文）」
@@ -862,6 +863,23 @@ describe('ResourceDetail — 技能详情面板（技能库界面优化 Task 10�
     render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
     const box = await screen.findByTestId('skill-detail-content');
     expect(within(box).getByText('（无正文）')).toBeTruthy();
+  });
+
+  it('缺 SKILL.md 但有附属文件：文件段只列附属文件，计数不含 SKILL.md', async () => {
+    getSkillContentMock.mockResolvedValue(
+      skillContent({
+        skillMd: '',
+        body: '',
+        frontmatter: null,
+        files: [{ path: 'references/a.md', size: 100 }],
+      }),
+    );
+    render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
+    const list = await screen.findByTestId('skill-detail-files');
+    // 计数 = 附属文件数（不补 SKILL.md）
+    expect(screen.getByText('文件 · 1')).toBeTruthy();
+    expect(within(list).queryByText('SKILL.md')).toBeNull();
+    expect(within(list).getByText('references/a.md')).toBeTruthy();
   });
 
   it('内容加载中两段「加载中…」；失败显示红字与重试，重试成功后内容出现', async () => {
@@ -929,6 +947,75 @@ describe('ResourceDetail — 技能详情面板（技能库界面优化 Task 10�
     fireEvent.change(input, { target: { value: '技术' } });
     fireEvent.blur(input);
     expect(await screen.findByText('分类写入失败')).toBeTruthy();
+  });
+
+  it('切换技能：A 的分类超长提示与 reveal 红字不残留到 B（key 按 item.id 重挂载）', async () => {
+    getSkillContentMock.mockResolvedValue(skillContent());
+    revealSkillInFolderMock.mockRejectedValue(new Error('无法定位技能目录'));
+    const itemA = skillItem({ id: 'custom-skill-a', slug: 'a', name: '技能甲' });
+    const itemB = skillItem({ id: 'custom-skill-b', slug: 'b', name: '技能乙' });
+    const view = render(<ResourceDetail item={itemA} onClose={vi.fn()} />);
+    // A 上触发超长提示（失焦提交 → 渲染层校验拦截）
+    const input = screen.getByRole('textbox') as HTMLInputElement;
+    act(() => {
+      input.focus();
+    });
+    fireEvent.change(input, { target: { value: 'a'.repeat(41) } });
+    fireEvent.blur(input);
+    expect(await screen.findByText('分类名最多 40 个字符')).toBeTruthy();
+    // A 上触发 reveal 失败红字
+    fireEvent.click(screen.getByTestId('skill-reveal-button'));
+    expect(await screen.findByText('无法定位技能目录')).toBeTruthy();
+    // 切到 B（实例复用：rerender 不换组件树身份）
+    getSkillContentMock.mockResolvedValue(
+      skillContent({ dir: '/Users/demo/.momo-studio/skills/b' }),
+    );
+    view.rerender(<ResourceDetail item={itemB} onClose={vi.fn()} />);
+    // A 的两类提示都不得出现在 B 的面板上（重挂载即复位，不等内容加载）
+    expect(screen.queryByText('分类名最多 40 个字符')).toBeNull();
+    expect(screen.queryByText('无法定位技能目录')).toBeNull();
+    // B 的内容照常加载（目录是 B 的）
+    expect(await screen.findByTestId('skill-detail-dir')).toHaveTextContent(
+      '/Users/demo/.momo-studio/skills/b',
+    );
+    // 面板不重复挂载（key 值若在兄弟间重复，旧实例会残留成第二份段）
+    expect(screen.getAllByTestId('skill-detail-dir')).toHaveLength(1);
+    expect(screen.getAllByText('描述')).toHaveLength(1);
+  });
+
+  it('在途内容不跨技能残留：A 的 getSkillContent 切到 B 后才 resolve，B 不显示 A 的目录（cancelled 守卫）', async () => {
+    let resolveA: (c: SkillContent) => void = () => undefined;
+    getSkillContentMock.mockImplementation((id: string) =>
+      id === 'custom-skill-a'
+        ? new Promise<SkillContent>((resolve) => {
+            resolveA = resolve;
+          })
+        : Promise.resolve(skillContent({ dir: '/dir-of-b' })),
+    );
+    const view = render(
+      <ResourceDetail item={skillItem({ id: 'custom-skill-a' })} onClose={vi.fn()} />,
+    );
+    // A 仍在加载
+    expect(screen.getAllByText('加载中…')).toHaveLength(2);
+    // 未落定即切到 B（B 的内容直接 resolve）
+    view.rerender(<ResourceDetail item={skillItem({ id: 'custom-skill-b' })} onClose={vi.fn()} />);
+    expect(await screen.findByTestId('skill-detail-dir')).toHaveTextContent('/dir-of-b');
+    // 此时 A 的承诺才落定——cancelled 守卫必须把它丢掉，B 的面板仍是 B 的目录
+    await act(async () => {
+      resolveA(skillContent({ dir: '/dir-of-a' }));
+    });
+    expect(screen.getByTestId('skill-detail-dir')).toHaveTextContent('/dir-of-b');
+    expect(screen.queryByText('/dir-of-a')).toBeNull();
+  });
+
+  it('frontmatter 四项皆空：元数据段整节隐藏（无悬空标题，D2）', async () => {
+    getSkillContentMock.mockResolvedValue(
+      skillContent({ frontmatter: { name: '', description: '演示用技能', version: '' } }),
+    );
+    // custom 源且夹具无 custom.installedAt、无 marketplace——门控只剩 frontmatter 行
+    render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
+    expect(await screen.findByTestId('skill-detail-content')).toBeTruthy();
+    expect(screen.queryByText('元数据')).toBeNull();
   });
 
   it('系统预置技能（目录清单）有 README 折叠块；非技能项不出现技能专属段', async () => {

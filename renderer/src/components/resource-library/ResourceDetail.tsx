@@ -46,6 +46,7 @@ import {
   SkillDetailContentSections,
   SkillDetailIntro,
   SkillFrontmatterRows,
+  skillFrontmatterHasRows,
   useSkillContent,
 } from './SkillDetailSections';
 import { canPublishToHub, resolveHubOwnership, type HubSlugOwnership } from './publish-entry';
@@ -160,7 +161,9 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
   const skillContent = useSkillContent(isSkill ? item.id : null);
   const skillFrontmatter =
     skillContent.status === 'ready' ? skillContent.content.frontmatter : null;
-  const hasSkillFrontmatterRows = isSkill && skillFrontmatter !== null;
+  // 元数据段门控与行组件共用「有无行」判定（skillFrontmatterHasRows）——门控说有行、
+  // 行组件返回 null 会出悬空标题（D2；评审顺手项）
+  const hasSkillFrontmatterRows = isSkill && skillFrontmatterHasRows(skillFrontmatter);
   // M5.0 归属三态：'other' → 发布钮/引导条不渲染；'own' + custom → 「已发布」徽标
   const ownershipState = resolveHubOwnership(hubOwnership, hubSelfNodeId ?? null);
   const publishedToHub =
@@ -249,8 +252,12 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
       </div>
 
       <div className="flex-1 overflow-y-auto px-4 py-3 flex flex-col gap-3 text-sm">
-        {/* ── 技能专属前两段（C3 段序：分类 → 安装目录 → 描述 …）── */}
-        {isSkill && <SkillDetailIntro item={item} content={skillContent} />}
+        {/* ── 技能专属前两段（C3 段序：分类 → 安装目录 → 描述 …）──
+            key 带 intro-/content- 前缀：两处组件是同一父级的兄弟，key 值必须互异
+            （重复 key 会让 React 配对错乱、旧实例残留）；按 item.id 变化重挂载，
+            分类行 / 目录行的局部状态（提交错误、reveal 红字）不跨技能残留
+            （评审 Important 1）── */}
+        {isSkill && <SkillDetailIntro key={`intro-${item.id}`} item={item} content={skillContent} />}
 
         {/* 导语：描述（不属于三段） */}
         <div>
@@ -289,8 +296,9 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
         {/* ── 智能体能力卡（只列已启用；custom / builtin / 已装市场项） ── */}
         {isAgent && <AgentCapabilityCard item={item} />}
 
-        {/* ── 技能：内容（渲染 / 源码）+ 文件清单 + README 折叠块（C3 段序） ── */}
-        {isSkill && <SkillDetailContentSections item={item} content={skillContent} />}
+        {/* ── 技能：内容（渲染 / 源码）+ 文件清单 + README 折叠块（C3 段序；
+            key 前缀同上——视图态等局部状态随重挂载复位） ── */}
+        {isSkill && <SkillDetailContentSections key={`content-${item.id}`} item={item} content={skillContent} />}
 
         {/* ── 配置预览（仅非 agent、非 skill 项；agent 由能力卡承担、skill 走专属段序） ── */}
         {!isAgent && !isSkill && (

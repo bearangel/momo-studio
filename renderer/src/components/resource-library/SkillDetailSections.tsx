@@ -254,11 +254,9 @@ function FileRow({ path, size }: { path: string; size: string | null }): JSX.Ele
  * （分段控件恒显示，加载 / 失败只替换内容框）。
  */
 export function SkillDetailContentSections({ item, content }: { item: ResourceItem; content: SkillContentState }): JSX.Element {
+  // 视图态不设复位 effect：组件按 item.id 挂 key（ResourceDetail），切技能即重挂载、
+  // state 自然回渲染态
   const [view, setView] = useState<ContentView>('render');
-  // 切技能回到渲染态（内容与视图一起重置）
-  useEffect(() => {
-    setView('render');
-  }, [item.id]);
 
   const c = content.status === 'ready' ? content.content : null;
   const dirMissing = c !== null && !c.dirExists;
@@ -322,16 +320,22 @@ export function SkillDetailContentSections({ item, content }: { item: ResourceIt
         )}
       </section>
 
-      {/* ── 文件 ──（目录不在时不渲染；SKILL.md 不在 files 里，这里补排第一） */}
-      {c !== null && !dirMissing && (
+      {/* ── 文件 ──（目录不在时不渲染；SKILL.md 不在 files 里，正常态补排第一；
+          缺 SKILL.md 的 mdMissing 态不补——列一个 0 B 的不存在文件是误导（评审
+          Important 2），计数只用附属文件数，为 0 时整段不渲染） */}
+      {c !== null && !dirMissing && !(mdMissing && c.files.length === 0) && (
         <section>
-          <div className="text-xs text-tertiary mb-1">文件 · {c.files.length + 1}</div>
+          <div className="text-xs text-tertiary mb-1">
+            文件 · {mdMissing ? c.files.length : c.files.length + 1}
+          </div>
           <ul data-testid="skill-detail-files" className="text-xs text-secondary space-y-1">
-            <FileRow
-              path="SKILL.md"
-              // 大小按 UTF-8 编码字节数；截断时不显示（显示会谎报完整大小）
-              size={c.truncated ? null : formatSkillFileSize(new TextEncoder().encode(c.skillMd).length)}
-            />
+            {!mdMissing && (
+              <FileRow
+                path="SKILL.md"
+                // 大小按 UTF-8 编码字节数；截断时不显示（显示会谎报完整大小）
+                size={c.truncated ? null : formatSkillFileSize(new TextEncoder().encode(c.skillMd).length)}
+              />
+            )}
             {c.files.map((f) => (
               <FileRow key={f.path} path={f.path} size={formatSkillFileSize(f.size)} />
             ))}
@@ -354,18 +358,29 @@ export function SkillDetailContentSections({ item, content }: { item: ResourceIt
 }
 
 /**
+ * frontmatter 是否有可显示的行（name / version / allowedTools / tags 任一非空）。
+ * 元数据段门控（ResourceDetail）与行组件共用同一判定——防「门控说有行、行组件
+ * 返回 null」的悬空标题（D2：无任何行时整节隐藏；评审顺手项）。
+ */
+export function skillFrontmatterHasRows(frontmatter: SkillFrontmatter | null): boolean {
+  if (frontmatter === null) return false;
+  const hasTools = frontmatter.allowedTools !== undefined && frontmatter.allowedTools.length > 0;
+  const hasTags = frontmatter.tags !== undefined && frontmatter.tags.length > 0;
+  return Boolean(frontmatter.name) || Boolean(frontmatter.version) || hasTools || hasTags;
+}
+
+/**
  * 元数据段里的 frontmatter 行（name / version / allowedTools / tags，有才显示，
- * 一行一个；description 不重复——它是面板导语）。全空 / 无 frontmatter → null。
+ * 一行一个；description 不重复——它是面板导语）。无行 → null。
  */
 export function SkillFrontmatterRows({ frontmatter }: { frontmatter: SkillFrontmatter | null }): JSX.Element | null {
-  if (frontmatter === null) return null;
+  if (frontmatter === null || !skillFrontmatterHasRows(frontmatter)) return null;
   const toolLine =
     frontmatter.allowedTools !== undefined && frontmatter.allowedTools.length > 0
       ? frontmatter.allowedTools.join('、')
       : null;
   const tagLine =
     frontmatter.tags !== undefined && frontmatter.tags.length > 0 ? frontmatter.tags.join('、') : null;
-  if (!frontmatter.name && !frontmatter.version && toolLine === null && tagLine === null) return null;
   return (
     <div className="text-secondary text-xs space-y-0.5">
       {frontmatter.name && <div>name: {frontmatter.name}</div>}
