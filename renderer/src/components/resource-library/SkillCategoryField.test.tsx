@@ -9,7 +9,7 @@
 //     Esc 还原为 value 并收起；allowClear 且 value 非空时点叉号调 onClear。
 import { describe, it, expect, vi } from 'vitest';
 import { useState } from 'react';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 import { SkillCategoryField, categoryCandidates } from './SkillCategoryField';
 
 const CANDIDATES = ['数据库', 'superpowers', 'Office Pro'];
@@ -195,7 +195,13 @@ describe('SkillCategoryField', () => {
 
   it('Esc 收起后输入框仍有焦点：按 ↓ / 点箭头都重新展开（选完想改选的高频路径）', () => {
     const { input, container } = renderField({});
-    fireEvent.focus(input);
+    // 真实焦点（act + input.focus()）：jsdom 里 fireEvent.focus 不改 activeElement，
+    // 那样箭头里的 focus() 会真的派发 focus 事件、把「展开」的功劳记到 onFocus 头上——
+    // 箭头退化为只 focus() 时本用例必须红（变异已验证）
+    act(() => {
+      input.focus();
+    });
+    expect(screen.getByRole('listbox')).toBeTruthy();
     fireEvent.keyDown(input, { key: 'Escape' });
     expect(screen.queryByRole('listbox')).toBeNull();
     // ↓ 重新展开（此时已聚焦，再 focus() 不会触发 onFocus——必须由 ↓ 自己展开）
@@ -210,59 +216,81 @@ describe('SkillCategoryField', () => {
     expect(screen.getByRole('listbox')).toBeTruthy();
   });
 
-  it('编辑中点叉号：草稿被清、onClear 被调、输入框随父层回空（草稿不再被 Enter 提交）', () => {
+  it('编辑中点叉号：草稿被清、onClear 被调、输入框随父层回空、高亮归零（Enter 提交首项）', () => {
     const onClear = vi.fn();
     render(<ControlledHarness onClear={onClear} />);
     const input = screen.getByRole('textbox') as HTMLInputElement;
-    fireEvent.change(input, { target: { value: 'dat' } });
-    expect(input.value).toBe('dat');
+    // 输入 'o'（两项候选 + 新建）→ ↓ 把高亮移到第 1 项 → 点叉号
+    fireEvent.change(input, { target: { value: 'o' } });
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
     fireEvent.click(screen.getByRole('button', { name: '清除分类' }));
     expect(onClear).toHaveBeenCalledTimes(1);
-    // 父层清空 value、草稿也已清 → 输入框为空（而不是回落草稿或旧值）
+    // 父层清空 value、草稿也已清 → 输入框为空
     expect(input.value).toBe('');
-    // 草稿 'dat' 不会被随后的 Enter 提交出去
+    // 高亮已归零：Enter 提交的是首项「数据库」而不是残留高亮位上的项
     fireEvent.keyDown(input, { key: 'Enter' });
-    expect(input.value).not.toBe('dat');
-    expect(screen.queryByText(/新建「dat」/)).toBeNull();
+    expect(input.value).toBe('数据库');
+    expect(screen.queryByText(/新建「/)).toBeNull();
   });
 
-  it('失焦提交：草稿（trim 后）非空且不同于 value → onChange(trim 后的草稿)', () => {
+  it('失焦提交：草稿（trim 后）非空且不同于 value → onChange(trim 后的草稿)；提交后再失焦不重复提交', () => {
     const { input, onChange } = renderField({ value: '数据库' });
     fireEvent.focus(input);
     fireEvent.change(input, { target: { value: '  爬虫  ' } });
-    fireEvent.blur(input);
+    fireEvent.blur(input, { relatedTarget: document.body });
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(onChange).toHaveBeenCalledWith('爬虫');
     // 草稿已清、父层未更新（夹具不回写）→ 显示回落 props.value
     expect(input.value).toBe('数据库');
     expect(screen.queryByRole('listbox')).toBeNull();
+    // 草稿已清，之后的失焦不再提交
+    fireEvent.blur(input, { relatedTarget: document.body });
+    expect(onChange).toHaveBeenCalledTimes(1);
   });
 
-  it('失焦还原：草稿为空 → 不提交、输入框回到 value', () => {
+  it('失焦还原：草稿为空 → 不提交、输入框回到 value；再次失焦仍不提交', () => {
     const { input, onChange } = renderField({ value: '数据库' });
     fireEvent.focus(input);
     fireEvent.change(input, { target: { value: '   ' } });
-    fireEvent.blur(input);
+    fireEvent.blur(input, { relatedTarget: document.body });
     expect(onChange).not.toHaveBeenCalled();
     expect(input.value).toBe('数据库');
+    fireEvent.blur(input, { relatedTarget: document.body });
+    expect(onChange).not.toHaveBeenCalled();
   });
 
-  it('失焦还原：草稿 trim 后等于 value → 不提交、输入框回到 value', () => {
+  it('失焦还原：草稿 trim 后等于 value → 不提交、输入框回到 value；再次失焦仍不提交', () => {
     const { input, onChange } = renderField({ value: '数据库' });
     fireEvent.focus(input);
     fireEvent.change(input, { target: { value: ' 数据库 ' } });
-    fireEvent.blur(input);
+    fireEvent.blur(input, { relatedTarget: document.body });
     expect(onChange).not.toHaveBeenCalled();
     expect(input.value).toBe('数据库');
+    fireEvent.blur(input, { relatedTarget: document.body });
+    expect(onChange).not.toHaveBeenCalled();
   });
 
-  it('失焦时草稿超长 → 不提交、还原（不把非法值送进父层）', () => {
+  it('失焦时草稿超长照常提交（复审裁定：拦截交给主进程唯一校验点）→ onChange(trim)', () => {
     const { input, onChange } = renderField({ value: '数据库' });
     fireEvent.focus(input);
     fireEvent.change(input, { target: { value: 'a'.repeat(41) } });
-    fireEvent.blur(input);
+    fireEvent.blur(input, { relatedTarget: document.body });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith('a'.repeat(41));
+  });
+
+  it('窗口失活（relatedTarget 为 null）的失焦：不提交、不还原、草稿保留（点到别的窗口不等于确认）', () => {
+    const { input, onChange } = renderField({ value: '数据库' });
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: 'dat' } });
+    fireEvent.blur(input); // 不带 relatedTarget = 焦点没有移到页内别处
     expect(onChange).not.toHaveBeenCalled();
-    expect(input.value).toBe('数据库');
+    expect(input.value).toBe('dat'); // 草稿保留
+    // 回到窗口（重新聚焦）后草稿仍在、下拉照常可用
+    fireEvent.focus(input);
+    expect(screen.getByRole('listbox')).toBeTruthy();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onChange).toHaveBeenCalledWith('dat'); // 之前的草稿仍可确认
   });
 
   it('点候选项：onChange(候选值) 并收起', () => {

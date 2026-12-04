@@ -2,20 +2,23 @@
 //
 // 技能分类控件（技能库界面优化 2026-12-04，预览第 4 节「分类控件」/ 规格 C12）：
 // 文本框（ui/Input 原子件）+ 绝对定位候选下拉。纯受控——组件不持有分类状态、
-// 不调任何 IPC：提交只经 onChange 上报，显示跟随 props.value；草稿（未 Enter 确认
-// 的输入）只是编辑态，Esc / 失焦一律还原为 value。
+// 不调任何 IPC：提交只经 onChange 上报，显示跟随 props.value；草稿（未确认的输入）
+// 是编辑态，Esc 显式还原为 value。
 // 下拉（预览定值合同）：项高 28px；首项「新建「<输入>」」（Plus 14px、选中态底色，
 // 仅当输入非空且不在候选里时出现）；其后是已有分类（Folder 14px）。
 // 键盘：输入即过滤候选（不区分大小写、子串匹配）；↑↓ 移动高亮（循环，收起时先重开）；
-// Enter 确认（高亮是候选取候选值，否则取输入的原样文本）；Esc 显式还原并收起；
-// 失焦提交：草稿（trim 后）非空且不同于 value → 提交，否则还原（「输入分类 → 直接点
-// 创建」是主路径，失焦还原会静默丢输入）。
-// allowClear 为真且 value 非空时显示叉号（12px，C4；点击调 onClear 并清草稿，位于箭头
-// 左侧、间隔 4px）；输入框右侧恒内嵌下拉箭头（ChevronDown 14px，同 ui/Select）——视觉
-// 提示，点击即聚焦输入框展开下拉，不是独立的展开 / 收起开关；右侧内边距随之 32px / 44px。
+// Enter 确认（高亮是候选取候选值，否则取输入的原样文本）；Esc 显式还原并收起。
+// 失焦（焦点移到页内别处）：草稿（trim 后）非空且不同于 value → 提交，否则还原——
+// 「输入分类 → 直接点创建」是主路径，失焦还原会静默丢输入；超长草稿失焦照常提交
+// （拦截交给主进程唯一校验点）；窗口失活（relatedTarget 为 null）的失焦既不提交
+// 也不还原、草稿保留——点到别的窗口不等于确认。
+// allowClear 为真且 value 非空时显示叉号（12px，C4；点击调 onClear 并清草稿、高亮归零，
+// 位于箭头左侧、间隔 4px）；输入框右侧恒内嵌下拉箭头（ChevronDown 14px，同 ui/Select）
+// ——视觉提示，点击即聚焦输入框展开下拉，不是独立的展开 / 收起开关；右侧内边距随之
+// 32px / 44px。
 // 超长即时提示（规格 §6.3）：草稿按码点计超 SKILL_CATEGORY_MAX_CODE_POINTS（镜像主进程
-// 上限 40）时提示换「分类名最多 40 个字符」（warning 色），Enter / 点候选 / 失焦都不提交。
-import { useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
+// 上限 40）时提示换「分类名最多 40 个字符」（warning 色），Enter / 点候选不提交、草稿保留。
+import { useRef, useState, type ChangeEvent, type FocusEvent, type KeyboardEvent } from 'react';
 import { ChevronDown, Folder, Plus, X } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import {
@@ -102,18 +105,22 @@ export function SkillCategoryField({
     setOpen(false);
   };
 
-  /** 还原为 value 并收起（Esc 用） */
+  /** 还原为 value 并收起（Esc / 失焦还原分支共用） */
   const revert = (): void => {
     setDraft(null);
     setOpen(false);
   };
 
   /**
-   * 失焦：草稿（trim 后）非空且不同于 value 且不超长 → 提交；否则还原。
-   * 「输入分类 → 直接点创建」是主路径——失焦还原会静默丢弃用户输入，所以提交。
+   * 失焦（焦点移到页内别处时）：草稿（trim 后）非空且不同于 value → 提交，否则还原。
+   * 「输入分类 → 直接点创建」是主路径——失焦还原会静默丢弃用户输入，所以提交；
+   * 超长草稿也照常提交（复审裁定）：拦截交给主进程唯一校验点 normalizeSkillCategory，
+   * 中文错误用户看得见、能改。Enter / 点候选的超长拦截不变（裁定 B）。
    */
-  const handleBlur = (): void => {
-    if (draft !== null && !overLimit) {
+  const handleBlur = (e: FocusEvent<HTMLInputElement>): void => {
+    // 窗口失活等「焦点没有移到页内别处」的失焦：既不提交也不还原，保留草稿
+    if (e.relatedTarget === null) return;
+    if (draft !== null) {
       const trimmed = draft.trim();
       if (trimmed !== '' && trimmed !== value) onChange(trimmed);
     }
@@ -191,8 +198,10 @@ export function SkillCategoryField({
             // 按下不夺焦点：输入框不 blur、下拉不收，点击即清
             onMouseDown={(e) => e.preventDefault()}
             onClick={() => {
-              // 草稿一并清掉：清完仍显示 / 仍按草稿过滤、Enter 还会把草稿提交出去
+              // 草稿一并清掉：清完列表换成全部候选，高亮归零（与「换了一份列表就归零」一致），
+              // 否则残留高亮位上的项会被下一次 Enter 提交
               setDraft(null);
+              setHighlight(0);
               onClear?.();
             }}
           >
