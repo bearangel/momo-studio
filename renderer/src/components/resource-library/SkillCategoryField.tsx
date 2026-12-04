@@ -8,8 +8,8 @@
 // 仅当输入非空且不在候选里时出现）；其后是已有分类（Folder 14px）。
 // 键盘：输入即过滤候选（不区分大小写、子串匹配）；↑↓ 移动高亮（循环，收起时先重开，
 // 重开时高亮落当前值所在项——见下方 G2 说明）；Enter 确认（高亮是候选取候选值，否则
-// 取输入的原样文本；提交值等于当前 value 时不进父层——与失焦提交同口径）；Esc 显式
-// 还原并收起。
+// 取输入的原样文本；展开时无高亮项则只收起、不改分类；提交值等于当前 value 时不进
+// 父层——与失焦提交同口径）；Esc 显式还原并收起。
 // 弹窗宿主（任务 14b）：下拉展开期间经 lib/escape-consumers 登记 Esc 消费——宿主
 // ui/Dialog 的 capture 监听在关弹窗之前先问登记表，故 Esc 只收下拉并还原草稿、
 // 不关弹窗；登记与挂载顺序无关（Git 导入弹窗的分类字段在 review 阶段才出现，晚于
@@ -33,9 +33,12 @@
 // 超长草稿 Enter / 点候选不提交、草稿保留；失焦照常提交（拦截交给主进程唯一校验点
 // 与详情面板的渲染层兜底）；无草稿时超长 value 不拦换选（点候选 / Enter 提交的是
 // 候选值，本来就是合法名字）。
-// 展开高亮（G2）：无草稿展开（聚焦 / 点箭头 / 收起后按 ↓ / ↑ 重开）时高亮落在等于
-// 当前 value 的候选项上，value 为空或不在候选里仍高亮首项——详情面板即时生效，一次
-// 没输入的 Enter 不得改掉分类；有草稿（未确认输入）时与输入态同语义、高亮归零。
+// 展开高亮（G2，补充轮裁定）：无草稿展开（聚焦 / 点箭头 / 收起后按 ↓ / ↑ 重开）时
+// 高亮落在等于当前 value 的候选项上；value 不在候选里（空值、「未分类」或任何不在
+// 候选里的名字——候选恒不含「未分类」）→ 不高亮任何项（高亮记 -1）。没有高亮项的
+// Enter 只收起（草稿为空时输入框回到 value）、不调 onChange——详情面板即时生效，
+// 一次没输入的 Enter 不得改掉分类。方向键从「无高亮」出发：↓ 到首项、↑ 到末项，
+// 之后循环移动照旧。有草稿（未确认输入）时与输入态同语义、高亮归零。
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { ChevronDown, Folder, Plus, X } from 'lucide-react';
 import { cn } from '../../lib/cn';
@@ -99,6 +102,7 @@ export function SkillCategoryField({
   // 编辑草稿：null = 未在编辑（显示 value）；非 null = 显示草稿原文
   const [draft, setDraft] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
+  // 下拉高亮下标；-1 = 无高亮（无草稿展开且 value 不在候选里，见 highlightOfValue）
   const [highlight, setHighlight] = useState(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   // 组件根（Esc 消费登记的判定范围：事件目标落在根内才算这个控件的事）
@@ -125,18 +129,19 @@ export function SkillCategoryField({
     ...(hasCreate ? [{ kind: 'create' as const, value: freshName }] : []),
     ...filtered.map((c) => ({ kind: 'existing' as const, value: c })),
   ];
-  // 过滤把列表缩短时高亮钳到末项（新序列语义上已是另一份列表时由 reset 归零）
-  const activeIdx = entries.length === 0 ? 0 : Math.min(highlight, entries.length - 1);
+  // 过滤把列表缩短时高亮钳到末项（新序列语义上已是另一份列表时由 reset 归零）；
+  // highlight === -1（无高亮）原样透传——任何项都不选中
+  const activeIdx =
+    highlight === -1 ? -1 : entries.length === 0 ? 0 : Math.min(highlight, entries.length - 1);
 
   /**
    * 当前 value 在候选里的下标（G2）：无草稿展开时高亮落点——落在等于当前值的
-   * 候选项上，value 为空或不在候选里返回 0（首项）。有草稿时不走这里（展开按
+   * 候选项上；value 为空或不在候选里返回 -1（无高亮：候选恒不含「未分类」，空值
+   * 也一样——没有高亮项的 Enter 只收起、不改分类）。有草稿时不走这里（展开按
    * 输入态语义归零）。
    */
-  const highlightOfValue = (): number => {
-    const idx = entries.findIndex((e) => e.kind === 'existing' && e.value === value);
-    return idx === -1 ? 0 : idx;
-  };
+  const highlightOfValue = (): number =>
+    entries.findIndex((e) => e.kind === 'existing' && e.value === value);
 
   const commit = (next: string): void => {
     // 与失焦提交同口径：next 等于当前 value 时不进父层（G2——详情面板即时生效，
@@ -218,6 +223,11 @@ export function SkillCategoryField({
         return;
       }
       e.preventDefault();
+      // 从「无高亮」出发（G2 补充轮裁定）：↓ 到首项、↑ 到末项；之后循环移动照旧
+      if (activeIdx === -1) {
+        setHighlight(e.key === 'ArrowDown' ? 0 : entries.length - 1);
+        return;
+      }
       const delta = e.key === 'ArrowDown' ? 1 : -1;
       setHighlight((activeIdx + delta + entries.length) % entries.length);
       return;
@@ -227,7 +237,13 @@ export function SkillCategoryField({
       if (draftOverLimit) return; // 超长草稿：不提交（高亮候选也一样），保留草稿让提示在场
       if (open && entries.length > 0) {
         const entry = entries[activeIdx];
-        if (entry) commit(entry.value);
+        // 无高亮项（value 不在候选里的展开态）：只收起（草稿为空时输入框回到
+        // value）、不调 onChange——一次没输入的 Enter 不得改掉分类（G2 补充轮裁定）
+        if (!entry) {
+          revert();
+          return;
+        }
+        commit(entry.value);
         return;
       }
       // 下拉不可用但有未确认的输入 → 取输入的原样文本（照任务书契约）

@@ -216,8 +216,10 @@ export function SkillDetailIntro({ item, content }: { item: ResourceItem; conten
     <>
       <div>
         {/* 可访问名（G4 修复波）：外层「分类」由纯 div 改 label——分类输入框经
-            htmlFor + id 关联（role="combobox" / aria-* 不在本次范围，另行跟进） */}
-        <label htmlFor="skill-detail-category" className="text-xs text-tertiary mb-1">
+            htmlFor + id 关联（role="combobox" / aria-* 不在本次范围，另行跟进）。
+            block 必须在：label 是 inline 元素，缺它纵向 margin（mb-1）不生效，
+            段头到输入框的间距归零（补充轮 S2；先例 MirrorWizard.tsx 同款） */}
+        <label htmlFor="skill-detail-category" className="text-xs text-tertiary mb-1 block">
           分类
         </label>
         <SkillCategoryRow item={item} inputId="skill-detail-category" />

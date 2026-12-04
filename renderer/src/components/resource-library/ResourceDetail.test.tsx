@@ -1061,9 +1061,14 @@ describe('ResourceDetail — 技能详情面板（技能库界面优化 Task 10�
     // label 的 htmlFor 与输入框 id 对应
     const label = screen.getByText('分类');
     expect(label.getAttribute('for')).toBe('skill-detail-category');
+    // label 是 inline 元素，缺 block 时纵向 margin（mb-1）不生效——「分类」段头到
+    // 输入框的间距归零（补充轮 S2 视觉回归锁；类名契约照 mb-1 block，先例
+    // MirrorWizard.tsx 同款）
+    expect(label.className).toContain('block');
+    expect(label.className).toContain('mb-1');
   });
 
-  // ── G5 修复波（Minor 5）：内容未就绪时 name / version 回落列表行 ─────────
+  // ── G5 修复波（Minor 12）：内容未就绪时 name / version 回落列表行 ────────
   // 改动前这两个值来自列表行（零 IO）；只从内容取后，加载中 / 失败两态会失去它们。
   // 回落源 = item.custom.skillFrontmatter（有才显示）；内容就绪后以内容为准。
   it('内容加载中：元数据段的 name / version 回落 item.custom.skillFrontmatter', async () => {

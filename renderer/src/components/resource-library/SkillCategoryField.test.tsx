@@ -6,8 +6,10 @@
 //   - 控件：纯受控（不持有分类状态、不调任何 IPC），文本框 + 绝对定位候选下拉
 //     输入即过滤（不区分大小写、子串）；首项「新建「<输入>」」仅当输入非空且不在候选里；
 //     ↑↓ 移动高亮（循环，收起时先重开）；Enter 确认（高亮是候选取候选值，否则取输入
-//     原样文本）；Esc 显式还原并收起；失焦（页内）按草稿提交或还原——「输入分类 →
-//     直接点创建」是主路径；窗口失活（document.hasFocus() 为 false）的失焦不提交
+//     原样文本；展开时无高亮项——value 不在候选里——Enter 只收起不改分类，见文末
+//     「展开高亮与无高亮 Enter」describe）；Esc 显式还原并收起；失焦（页内）按草稿
+//     提交或还原——「输入分类 → 直接点创建」是主路径；窗口失活（document.hasFocus()
+//     为 false）的失焦不提交
 //     不还原、草稿保留——点到别的窗口不等于确认；超长（>40 码点）即时提示、Enter 与
 //     点候选不提交；allowClear 且 value 非空时点叉号清草稿调 onClear。
 //   - 「页内失焦」用例一律先 act(() => input.focus()) 真实聚焦再 fireEvent.blur——
@@ -170,20 +172,19 @@ describe('SkillCategoryField', () => {
     expect(options().map((o) => o.textContent)).toEqual(['数据库']);
   });
 
-  it('高亮默认第一项；aria-selected 标出高亮位置', () => {
+  it('展开且无输入 + value 为空（不在候选里）→ 无任何高亮项（aria-selected 全 false）', () => {
     const { input } = renderField({});
     fireEvent.focus(input);
-    expect(options()[0]!.getAttribute('aria-selected')).toBe('true');
-    expect(options()[1]!.getAttribute('aria-selected')).toBe('false');
+    expect(options().every((o) => o.getAttribute('aria-selected') !== 'true')).toBe(true);
   });
 
-  it('Enter 确认：高亮是候选取候选值（默认第一项）', () => {
-    const { input, onChange } = renderField({});
+  it('value 为空（三个弹窗的形态）→ 聚焦展开直接 Enter：onChange 不被调、只收起、输入框仍显示 value', () => {
+    const { input, onChange } = renderField({ value: '' });
     fireEvent.focus(input);
     fireEvent.keyDown(input, { key: 'Enter' });
-    expect(onChange).toHaveBeenCalledTimes(1);
-    expect(onChange).toHaveBeenCalledWith('数据库');
+    expect(onChange).not.toHaveBeenCalled();
     expect(screen.queryByRole('listbox')).toBeNull();
+    expect(input.value).toBe('');
   });
 
   it('Enter 确认：高亮是「新建」时取输入的原样文本', () => {
@@ -195,10 +196,10 @@ describe('SkillCategoryField', () => {
     expect(screen.queryByRole('listbox')).toBeNull();
   });
 
-  it('↑↓ 移动高亮（循环：↑ 从首项回末项；↓ 到末项后回首项）', () => {
+  it('↑↓ 移动高亮（无高亮时 ↑ 直接到末项；之后循环照旧：↓ 到末项后回首项）', () => {
     const { input } = renderField({});
     fireEvent.focus(input);
-    // ↑ 从首项（0）循环回末项（2）
+    // ↑ 从「无高亮」（value 为空不在候选）直接到末项（2）
     fireEvent.keyDown(input, { key: 'ArrowUp' });
     expect(options()[2]!.getAttribute('aria-selected')).toBe('true');
     // ↓ 两步：2 → 0 → 1
@@ -212,9 +213,9 @@ describe('SkillCategoryField', () => {
     const onChange = vi.fn();
     const { input } = renderField({ onChange });
     fireEvent.focus(input);
-    fireEvent.keyDown(input, { key: 'ArrowDown' }); // 0 → 1（superpowers）
+    fireEvent.keyDown(input, { key: 'ArrowDown' }); // 无高亮 → 首项（数据库）
     fireEvent.keyDown(input, { key: 'Enter' });
-    expect(onChange).toHaveBeenCalledWith('superpowers');
+    expect(onChange).toHaveBeenCalledWith('数据库');
   });
 
   it('Esc：还原为 value 并收起下拉，不触发 onChange；Esc 后失焦也不提交', () => {
@@ -485,11 +486,13 @@ describe('SkillCategoryField', () => {
   });
 });
 
-// ── G2 修复波（Minor 2）：展开时高亮落在当前值所在项 ─────────────────────────
+// ── G2 修复波 + 补充轮裁定：展开时高亮落当前值；无高亮项的 Enter 不改分类 ──────
 // 此前展开（聚焦 / 点箭头 / 收起后按 ↓ / ↑ 重开）一律高亮归零——详情面板即时生效，
 // 首项 ≠ 当前值时一次没输入的 Enter 就把分类改掉。修法：无草稿展开时高亮落到等于
-// 当前 value 的候选项；value 为空或不在候选里仍高亮首项；输入照旧把高亮归零。
-describe('SkillCategoryField — 展开时高亮落当前值（G2 修复波）', () => {
+// 当前 value 的候选项；value 不在候选里（空值、「未分类」或任何不在候选的名字）→
+// 不高亮任何项，没有高亮项的 Enter 只收起（草稿为空时输入框回到 value）、不改分类；
+// 方向键从「无高亮」出发 ↓ 到首项、↑ 到末项；输入照旧把高亮归零。
+describe('SkillCategoryField — 展开高亮与无高亮 Enter（G2 修复波 + 补充轮）', () => {
   it('聚焦展开：高亮落在等于当前 value 的候选项上', () => {
     const { input } = renderField({ value: 'superpowers' });
     fireEvent.focus(input);
@@ -529,16 +532,42 @@ describe('SkillCategoryField — 展开时高亮落当前值（G2 修复波）',
     ).toBe('true');
   });
 
-  it('value 为空 → 仍高亮首项', () => {
+  it('value 为空 → 无任何高亮项（空值不在候选里）', () => {
     const { input } = renderField({ value: '' });
     fireEvent.focus(input);
-    expect(options()[0]!.getAttribute('aria-selected')).toBe('true');
+    expect(options().some((o) => o.getAttribute('aria-selected') === 'true')).toBe(false);
   });
 
-  it('value 不在候选里 → 仍高亮首项', () => {
-    const { input } = renderField({ value: '不在候选的分类' });
+  it('value 为「未分类」（候选恒不含它）→ 聚焦展开无高亮 → 直接 Enter：不提交、只收起、输入框仍显示 value', () => {
+    const { input, onChange } = renderField({ value: '未分类' });
     fireEvent.focus(input);
+    expect(options().some((o) => o.getAttribute('aria-selected') === 'true')).toBe(false);
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(input.value).toBe('未分类');
+  });
+
+  it('无高亮时方向键：↓ → 高亮首项（Enter 提交首项）；收起重开后 ↑ → 高亮末项（Enter 提交末项）', () => {
+    const { input, onChange } = renderField({ value: '不在候选的分类' });
+    fireEvent.focus(input);
+    // 前提：value 不在候选里 → 展开后无高亮
+    expect(options().some((o) => o.getAttribute('aria-selected') === 'true')).toBe(false);
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
     expect(options()[0]!.getAttribute('aria-selected')).toBe('true');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith('数据库');
+    // 无高亮的 Enter 只收起（草稿为空，输入框回到 value）；再按 ↓ 重开——
+    // 重开同样无高亮（value 仍不在候选），↑ 直接到末项
+    expect(screen.queryByRole('listbox')).toBeNull();
+    fireEvent.keyDown(input, { key: 'ArrowDown' }); // 重开，不移动
+    expect(options().some((o) => o.getAttribute('aria-selected') === 'true')).toBe(false);
+    fireEvent.keyDown(input, { key: 'ArrowUp' });
+    expect(options()[2]!.getAttribute('aria-selected')).toBe('true');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onChange).toHaveBeenCalledTimes(2);
+    expect(onChange).toHaveBeenCalledWith('Office Pro');
   });
 
   it('聚焦后直接 Enter：高亮=当前值 → onChange 不被调、只收起（详情面板即时生效，没输入的 Enter 不得改分类）', () => {
