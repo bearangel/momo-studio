@@ -26,7 +26,7 @@ interface FieldProps {
 function renderField(props: FieldProps = {}) {
   const onChange = props.onChange ?? vi.fn();
   const onClear = props.onClear ?? vi.fn();
-  render(
+  const view = render(
     <SkillCategoryField
       value={props.value ?? ''}
       onChange={onChange}
@@ -37,12 +37,17 @@ function renderField(props: FieldProps = {}) {
     />,
   );
   const input = screen.getByRole('textbox') as HTMLInputElement;
-  return { onChange, onClear, input };
+  return { onChange, onClear, input, container: view.container };
 }
 
 /** 取当前下拉全部选项 */
 function options(): HTMLElement[] {
   return screen.getAllByRole('option');
+}
+
+/** 输入框右侧的下拉箭头（视觉提示：点击=聚焦输入框） */
+function arrowOf(container: HTMLElement): SVGSVGElement | null {
+  return container.querySelector<SVGSVGElement>('svg.lucide-chevron-down');
 }
 
 describe('categoryCandidates', () => {
@@ -192,20 +197,38 @@ describe('SkillCategoryField', () => {
     expect(input.value).toBe(''); // 草稿清空、显示回落 props.value
   });
 
-  it('allowClear 且 value 非空 → 显示叉号，点击调 onClear（不调 onChange）', () => {
-    const { onClear, onChange } = renderField({ value: '数据库', allowClear: true });
+  it('allowClear 且 value 非空 → 叉号与下拉箭头同时渲染，点叉号调 onClear（不调 onChange）', () => {
+    const { container, onClear, onChange } = renderField({ value: '数据库', allowClear: true });
+    expect(screen.getByRole('button', { name: '清除分类' })).toBeTruthy();
+    // 下拉箭头恒在（C4：叉号与箭头并排，箭头在右）；定值 14px / stroke 1.75
+    const arrow = arrowOf(container);
+    expect(arrow).toBeTruthy();
+    expect(arrow!.getAttribute('width')).toBe('14');
+    expect(arrow!.getAttribute('stroke-width')).toBe('1.75');
     fireEvent.click(screen.getByRole('button', { name: '清除分类' }));
     expect(onClear).toHaveBeenCalledTimes(1);
     expect(onChange).not.toHaveBeenCalled();
   });
 
-  it('allowClear 缺省 → 无叉号（即使 value 非空）', () => {
-    renderField({ value: '数据库' });
+  it('allowClear 缺省 → 无叉号、只有箭头（即使 value 非空）', () => {
+    const { container } = renderField({ value: '数据库' });
     expect(screen.queryByRole('button', { name: '清除分类' })).toBeNull();
+    expect(arrowOf(container)).toBeTruthy();
   });
 
-  it('value 为空 → 即使 allowClear 也无叉号', () => {
-    renderField({ value: '', allowClear: true });
+  it('value 为空 → 即使 allowClear 也无叉号；箭头仍在', () => {
+    const { container } = renderField({ value: '', allowClear: true });
     expect(screen.queryByRole('button', { name: '清除分类' })).toBeNull();
+    expect(arrowOf(container)).toBeTruthy();
+  });
+
+  it('点箭头 = 聚焦输入框并展开下拉（视觉提示，不是独立开关）', () => {
+    const { container, input } = renderField({});
+    expect(screen.queryByRole('listbox')).toBeNull();
+    const arrow = arrowOf(container)!.parentElement!;
+    fireEvent.mouseDown(arrow); // 不夺焦点
+    fireEvent.click(arrow);
+    expect(document.activeElement).toBe(input);
+    expect(screen.getByRole('listbox')).toBeTruthy();
   });
 });

@@ -8,9 +8,11 @@
 // 仅当输入非空且不在候选里时出现）；其后是已有分类（Folder 14px）。
 // 键盘：输入即过滤候选（不区分大小写、子串匹配）；↑↓ 移动高亮（循环）；Enter 确认
 // （高亮是候选取候选值，否则取输入的原样文本）；Esc 还原并收起。
-// allowClear 为真且 value 非空时显示叉号，点击调 onClear。
-import { useState, type ChangeEvent, type KeyboardEvent } from 'react';
-import { Folder, Plus, X } from 'lucide-react';
+// allowClear 为真且 value 非空时显示叉号（点击调 onClear，位于箭头左侧、间隔 4px）；
+// 输入框右侧恒内嵌下拉箭头（ChevronDown 14px，同 ui/Select）——视觉提示，点击即聚焦
+// 输入框展开下拉，不是独立的展开 / 收起开关；右侧内边距随之 32px / 44px（C4）。
+import { useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
+import { ChevronDown, Folder, Plus, X } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import {
   SKILL_CATEGORY_UNCATEGORIZED,
@@ -68,6 +70,7 @@ export function SkillCategoryField({
   const [draft, setDraft] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const [highlight, setHighlight] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
 
   const query = draft ?? '';
   // 输入即过滤：不区分大小写、子串匹配；候选按传入顺序
@@ -136,6 +139,7 @@ export function SkillCategoryField({
     <div className="flex flex-col gap-1">
       <div className="relative">
         <Input
+          ref={inputRef}
           id={id}
           value={draft ?? value}
           onChange={handleChange}
@@ -147,13 +151,15 @@ export function SkillCategoryField({
           onBlur={revert}
           placeholder={placeholder}
           autoComplete="off"
-          className="w-full pr-8"
+          // 右侧内边距随叉号有无切换（C4：无叉号 32px / 有叉号 44px，箭头恒占 24px）
+          className={cn('w-full', clearable ? 'pr-11' : 'pr-8')}
         />
         {clearable && (
           <button
             type="button"
             aria-label="清除分类"
-            className="absolute right-2.5 top-1/2 -translate-y-1/2 text-tertiary hover:text-primary"
+            // 叉号在箭头左侧：右缘 28px（right-7），与箭头左缘 24px 之间留 4px 间隔
+            className="absolute right-7 top-1/2 -translate-y-1/2 text-tertiary hover:text-primary"
             // 按下不夺焦点：输入框不 blur、下拉不收，点击即清
             onMouseDown={(e) => e.preventDefault()}
             onClick={onClear}
@@ -161,6 +167,15 @@ export function SkillCategoryField({
             <X size={14} strokeWidth={1.75} aria-hidden />
           </button>
         )}
+        <span
+          // 下拉箭头（C4 / 预览：14px、text-tertiary、右侧内嵌垂直居中，同 ui/Select）——
+          // 视觉提示：点击等于聚焦输入框展开下拉，不是独立的展开 / 收起开关
+          className="absolute right-2.5 top-1/2 -translate-y-1/2 text-tertiary"
+          onMouseDown={(e) => e.preventDefault()}
+          onClick={() => inputRef.current?.focus()}
+        >
+          <ChevronDown size={14} strokeWidth={1.75} aria-hidden />
+        </span>
         {open && entries.length > 0 && (
           <ul
             role="listbox"
