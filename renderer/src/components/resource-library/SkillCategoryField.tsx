@@ -8,17 +8,18 @@
 // 仅当输入非空且不在候选里时出现）；其后是已有分类（Folder 14px）。
 // 键盘：输入即过滤候选（不区分大小写、子串匹配）；↑↓ 移动高亮（循环，收起时先重开）；
 // Enter 确认（高亮是候选取候选值，否则取输入的原样文本）；Esc 显式还原并收起。
-// 失焦（焦点移到页内别处）：草稿（trim 后）非空且不同于 value → 提交，否则还原——
-// 「输入分类 → 直接点创建」是主路径，失焦还原会静默丢输入；超长草稿失焦照常提交
-// （拦截交给主进程唯一校验点）；窗口失活（relatedTarget 为 null）的失焦既不提交
-// 也不还原、草稿保留——点到别的窗口不等于确认。
+// 失焦：草稿（trim 后）非空且不同于 value → 提交，否则还原——「输入分类 → 直接点
+// 创建」是主路径，失焦还原会静默丢输入；超长草稿失焦照常提交（拦截交给主进程唯一
+// 校验点）；窗口失活（document.hasFocus() 为 false）的失焦既不提交也不还原、草稿
+// 保留——点到别的窗口不等于确认（判据用 hasFocus，Chromium 里页内点击的
+// relatedTarget 也可能是 null，按它判会把页内点击误当失活）。
 // allowClear 为真且 value 非空时显示叉号（12px，C4；点击调 onClear 并清草稿、高亮归零，
 // 位于箭头左侧、间隔 4px）；输入框右侧恒内嵌下拉箭头（ChevronDown 14px，同 ui/Select）
 // ——视觉提示，点击即聚焦输入框展开下拉，不是独立的展开 / 收起开关；右侧内边距随之
 // 32px / 44px。
 // 超长即时提示（规格 §6.3）：草稿按码点计超 SKILL_CATEGORY_MAX_CODE_POINTS（镜像主进程
 // 上限 40）时提示换「分类名最多 40 个字符」（warning 色），Enter / 点候选不提交、草稿保留。
-import { useRef, useState, type ChangeEvent, type FocusEvent, type KeyboardEvent } from 'react';
+import { useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
 import { ChevronDown, Folder, Plus, X } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import {
@@ -112,14 +113,17 @@ export function SkillCategoryField({
   };
 
   /**
-   * 失焦（焦点移到页内别处时）：草稿（trim 后）非空且不同于 value → 提交，否则还原。
+   * 失焦：草稿（trim 后）非空且不同于 value → 提交，否则还原。
    * 「输入分类 → 直接点创建」是主路径——失焦还原会静默丢弃用户输入，所以提交；
    * 超长草稿也照常提交（复审裁定）：拦截交给主进程唯一校验点 normalizeSkillCategory，
    * 中文错误用户看得见、能改。Enter / 点候选的超长拦截不变（裁定 B）。
+   * 窗口失活（document.hasFocus() 为 false）的失焦：既不提交也不还原，保留草稿——
+   * 点到别的窗口不等于确认。判据用 hasFocus 而不是 relatedTarget：Chromium 实测点
+   * 禁用按钮 / 段落文字 / 页内空白时 blur 的 relatedTarget 也是 null（hasFocus 仍 true），
+   * 按 relatedTarget 判会把「先点标题文字再点创建」的页内点击当失活、分类静默丢失。
    */
-  const handleBlur = (e: FocusEvent<HTMLInputElement>): void => {
-    // 窗口失活等「焦点没有移到页内别处」的失焦：既不提交也不还原，保留草稿
-    if (e.relatedTarget === null) return;
+  const handleBlur = (): void => {
+    if (!document.hasFocus()) return;
     if (draft !== null) {
       const trimmed = draft.trim();
       if (trimmed !== '' && trimmed !== value) onChange(trimmed);

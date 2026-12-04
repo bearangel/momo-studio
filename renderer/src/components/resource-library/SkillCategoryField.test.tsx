@@ -5,9 +5,14 @@
 //     （zh-Hans；「系统预置」不置顶——置顶是列表分组 groupSkillsByCategory 的规则）
 //   - 控件：纯受控（不持有分类状态、不调任何 IPC），文本框 + 绝对定位候选下拉
 //     输入即过滤（不区分大小写、子串）；首项「新建「<输入>」」仅当输入非空且不在候选里；
-//     ↑↓ 移动高亮（循环）；Enter 确认（高亮是候选取候选值，否则取输入原样文本）；
-//     Esc 还原为 value 并收起；allowClear 且 value 非空时点叉号调 onClear。
-import { describe, it, expect, vi } from 'vitest';
+//     ↑↓ 移动高亮（循环，收起时先重开）；Enter 确认（高亮是候选取候选值，否则取输入
+//     原样文本）；Esc 显式还原并收起；失焦（页内）按草稿提交或还原——「输入分类 →
+//     直接点创建」是主路径；窗口失活（document.hasFocus() 为 false）的失焦不提交
+//     不还原、草稿保留——点到别的窗口不等于确认；超长（>40 码点）即时提示、Enter 与
+//     点候选不提交；allowClear 且 value 非空时点叉号清草稿调 onClear。
+//   - 「页内失焦」用例一律先 act(() => input.focus()) 真实聚焦再 fireEvent.blur——
+//     jsdom 24 的 document.hasFocus() 读 _lastFocusedElement，fireEvent.focus 不置位。
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { useState } from 'react';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import { SkillCategoryField, categoryCandidates } from './SkillCategoryField';
@@ -74,6 +79,11 @@ function ControlledHarness({ onClear }: { onClear: () => void }) {
 }
 
 describe('categoryCandidates', () => {
+  afterEach(() => {
+    // 兜底恢复 vi.spyOn(document, 'hasFocus') 等 spy，防用例中途断言失败时泄漏到后续用例
+    vi.restoreAllMocks();
+  });
+
   it('去重、剔「未分类」、纯按名称排序（系统预置不置顶）', () => {
     expect(
       categoryCandidates([
@@ -182,15 +192,21 @@ describe('SkillCategoryField', () => {
     expect(onChange).toHaveBeenCalledWith('superpowers');
   });
 
-  it('Esc：还原为 value 并收起下拉，不触发 onChange', () => {
+  it('Esc：还原为 value 并收起下拉，不触发 onChange；Esc 后失焦也不提交', () => {
     const { input, onChange } = renderField({ value: '数据库' });
-    fireEvent.focus(input);
+    act(() => {
+      input.focus();
+    });
     fireEvent.change(input, { target: { value: 'dat' } });
     expect(input.value).toBe('dat');
     fireEvent.keyDown(input, { key: 'Escape' });
     expect(input.value).toBe('数据库');
     expect(screen.queryByRole('listbox')).toBeNull();
     expect(onChange).not.toHaveBeenCalled();
+    // Esc 后失焦（草稿已被 Esc 清掉）：仍不提交、输入框是 value
+    fireEvent.blur(input);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(input.value).toBe('数据库');
   });
 
   it('Esc 收起后输入框仍有焦点：按 ↓ / 点箭头都重新展开（选完想改选的高频路径）', () => {
@@ -235,57 +251,84 @@ describe('SkillCategoryField', () => {
 
   it('失焦提交：草稿（trim 后）非空且不同于 value → onChange(trim 后的草稿)；提交后再失焦不重复提交', () => {
     const { input, onChange } = renderField({ value: '数据库' });
-    fireEvent.focus(input);
+    act(() => {
+      input.focus();
+    });
     fireEvent.change(input, { target: { value: '  爬虫  ' } });
-    fireEvent.blur(input, { relatedTarget: document.body });
+    fireEvent.blur(input);
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(onChange).toHaveBeenCalledWith('爬虫');
     // 草稿已清、父层未更新（夹具不回写）→ 显示回落 props.value
     expect(input.value).toBe('数据库');
     expect(screen.queryByRole('listbox')).toBeNull();
     // 草稿已清，之后的失焦不再提交
-    fireEvent.blur(input, { relatedTarget: document.body });
+    fireEvent.blur(input);
     expect(onChange).toHaveBeenCalledTimes(1);
   });
 
   it('失焦还原：草稿为空 → 不提交、输入框回到 value；再次失焦仍不提交', () => {
     const { input, onChange } = renderField({ value: '数据库' });
-    fireEvent.focus(input);
+    act(() => {
+      input.focus();
+    });
     fireEvent.change(input, { target: { value: '   ' } });
-    fireEvent.blur(input, { relatedTarget: document.body });
+    fireEvent.blur(input);
     expect(onChange).not.toHaveBeenCalled();
     expect(input.value).toBe('数据库');
-    fireEvent.blur(input, { relatedTarget: document.body });
+    fireEvent.blur(input);
     expect(onChange).not.toHaveBeenCalled();
   });
 
   it('失焦还原：草稿 trim 后等于 value → 不提交、输入框回到 value；再次失焦仍不提交', () => {
     const { input, onChange } = renderField({ value: '数据库' });
-    fireEvent.focus(input);
+    act(() => {
+      input.focus();
+    });
     fireEvent.change(input, { target: { value: ' 数据库 ' } });
-    fireEvent.blur(input, { relatedTarget: document.body });
+    fireEvent.blur(input);
     expect(onChange).not.toHaveBeenCalled();
     expect(input.value).toBe('数据库');
-    fireEvent.blur(input, { relatedTarget: document.body });
+    fireEvent.blur(input);
     expect(onChange).not.toHaveBeenCalled();
   });
 
   it('失焦时草稿超长照常提交（复审裁定：拦截交给主进程唯一校验点）→ onChange(trim)', () => {
     const { input, onChange } = renderField({ value: '数据库' });
-    fireEvent.focus(input);
+    act(() => {
+      input.focus();
+    });
     fireEvent.change(input, { target: { value: 'a'.repeat(41) } });
-    fireEvent.blur(input, { relatedTarget: document.body });
+    fireEvent.blur(input);
     expect(onChange).toHaveBeenCalledTimes(1);
     expect(onChange).toHaveBeenCalledWith('a'.repeat(41));
   });
 
-  it('窗口失活（relatedTarget 为 null）的失焦：不提交、不还原、草稿保留（点到别的窗口不等于确认）', () => {
+  it('页内点到不可聚焦处（relatedTarget null 但 hasFocus true）→ 照常提交（回归锁）', () => {
+    // Chromium 实测：点禁用按钮 / 段落文字 / 页内空白时 blur 的 relatedTarget 为 null，
+    // 但 document.hasFocus() 仍 true——必须走页内提交，否则分类静默丢失
     const { input, onChange } = renderField({ value: '数据库' });
-    fireEvent.focus(input);
+    act(() => {
+      input.focus(); // jsdom 真实聚焦 → document.hasFocus() true
+    });
+    fireEvent.change(input, { target: { value: '爬虫' } });
+    fireEvent.blur(input); // 不带 relatedTarget
+    expect(document.hasFocus()).toBe(true); // 用例前提：仍是页内失焦语义
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith('爬虫');
+    expect(input.value).toBe('数据库'); // 草稿清、显示回落 props.value
+  });
+
+  it('窗口失活（document.hasFocus() false）的失焦：不提交、不还原、草稿保留（点到别的窗口不等于确认）', () => {
+    const { input, onChange } = renderField({ value: '数据库' });
+    act(() => {
+      input.focus();
+    });
     fireEvent.change(input, { target: { value: 'dat' } });
-    fireEvent.blur(input); // 不带 relatedTarget = 焦点没有移到页内别处
+    const hasFocusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+    fireEvent.blur(input);
     expect(onChange).not.toHaveBeenCalled();
     expect(input.value).toBe('dat'); // 草稿保留
+    hasFocusSpy.mockRestore();
     // 回到窗口（重新聚焦）后草稿仍在、下拉照常可用
     fireEvent.focus(input);
     expect(screen.getByRole('listbox')).toBeTruthy();
