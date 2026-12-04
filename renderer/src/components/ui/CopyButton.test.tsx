@@ -61,4 +61,33 @@ describe('CopyButton', () => {
       document.execCommand = origExec;
     }
   });
+
+  // iconOnly（技能详情「复制路径」，预览 C5 定值）：只渲染 14px 图标、无文字底
+  it('iconOnly：无文字、图标 14px、可访问名走 label（aria-label + title）', () => {
+    render(<CopyButton text="x" label="复制路径" iconOnly />);
+    const btn = screen.getByRole('button', { name: '复制路径' });
+    expect(btn.textContent).toBe('');
+    expect(btn.getAttribute('title')).toBe('复制路径');
+    const svg = btn.querySelector('svg');
+    expect(svg).toBeTruthy();
+    expect(svg!.getAttribute('width')).toBe('14');
+    expect(svg!.getAttribute('stroke-width')).toBe('1.75');
+    expect(btn.className).toContain('border-0');
+    // 普通态不受影响：默认仍带文字「复制」、图标 11px
+    render(<CopyButton text="x" />);
+    const normal = screen.getByRole('button', { name: '复制' });
+    expect(normal.textContent).toContain('复制');
+    expect(normal.querySelector('svg')!.getAttribute('width')).toBe('11');
+  });
+
+  it('iconOnly：点击复制、反馈只翻图标（Copy → Check），不出现文字', () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.assign(navigator, { clipboard: { writeText } });
+    render(<CopyButton text="x" label="复制路径" iconOnly />);
+    const btn = screen.getByRole('button', { name: '复制路径' });
+    fireEvent.click(btn);
+    expect(writeText).toHaveBeenCalledWith('x');
+    expect(btn.querySelector('svg')!.classList.contains('lucide-check')).toBe(true);
+    expect(screen.queryByText('已复制')).toBeNull();
+  });
 });

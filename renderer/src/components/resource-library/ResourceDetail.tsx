@@ -3,7 +3,8 @@
 // 详情面板（右侧滑出）。按 source 分支显示不同字段：
 //   - builtin/marketplace（含 catalog 元数据）: README + 作者 + 校验状态 + 下载地址
 //   - custom MCP: command + args + env（KEY=*** 隐藏值）+ 上传时间
-//   - custom Skill: frontmatter（name/version）+ 上传时间
+//   - Skill（任意源）: 走 SkillDetailSections 的专属段序（分类 / 安装目录 / 内容 /
+//     文件 / README / frontmatter 行；见文件头）
 //   - custom Agent: systemPromptHash + 上传时间
 //   - p2p: 来源节点（peerName）——「导入」按钮走 onInstall（安装后端为 P4 Task 5）
 //
@@ -23,6 +24,10 @@
 // agent 配置界面统一（2026-12-03 Task 9）：智能体项不再渲染 YAML 预览与裸哈希，
 // 改由 AgentCapabilityCard 只列已启用的能力（模型 / 工具 / MCP / 技能 / 提示词 / 技术信息）；
 // 非 agent 分支与页脚按钮不变。
+// 技能库界面优化（2026-12-04 Task 10）：技能项改走专属段序（预览 C3：分类 → 安装目录 →
+// 描述 → 状态 → 内容 → 文件 → README → 元数据），分类可改、正文可读（渲染 / 源码）、
+// 文件清单、安装目录与「在文件夹中显示」——段渲染拆给 SkillDetailSections，本文件
+// 只负责接线（useSkillContent 的宿主）与共用段；技能项不再渲染旧「配置预览」段。
 import { Fragment, useEffect, useState } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import { Bot, Blocks, Check, Copy, ExternalLink, Package, Pencil, Power, Puzzle, RotateCw, Settings2, Trash2, Upload, X } from 'lucide-react';
@@ -37,6 +42,12 @@ import type { BadgeTone } from '../ui/Badge';
 import { MarkdownBody } from '../im/MarkdownBody';
 import { AgentCapabilityCard } from './AgentCapabilityCard';
 import { SourceBadge } from './SourceBadge';
+import {
+  SkillDetailContentSections,
+  SkillDetailIntro,
+  SkillFrontmatterRows,
+  useSkillContent,
+} from './SkillDetailSections';
 import { canPublishToHub, resolveHubOwnership, type HubSlugOwnership } from './publish-entry';
 
 interface Props {
@@ -143,6 +154,13 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
   const setActiveView = useUiStore((s) => s.setActiveView);
   // agent 项的能力卡统一由 AgentCapabilityCard 渲染；「配置预览」只留给非 agent 分支
   const isAgent = item.type === 'agent';
+  // 技能项走专属段序（Task 10 / 预览 C3），共用段（描述 / 状态 / 元数据）仍在本文件
+  const isSkill = item.type === 'skill';
+  // 技能内容（规格 §6.7）：面板打开即拉、item 切换重拉；非技能项不拉（id = null）
+  const skillContent = useSkillContent(isSkill ? item.id : null);
+  const skillFrontmatter =
+    skillContent.status === 'ready' ? skillContent.content.frontmatter : null;
+  const hasSkillFrontmatterRows = isSkill && skillFrontmatter !== null;
   // M5.0 归属三态：'other' → 发布钮/引导条不渲染；'own' + custom → 「已发布」徽标
   const ownershipState = resolveHubOwnership(hubOwnership, hubSelfNodeId ?? null);
   const publishedToHub =
@@ -231,6 +249,9 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
       </div>
 
       <div className="flex-1 overflow-y-auto px-4 py-3 flex flex-col gap-3 text-sm">
+        {/* ── 技能专属前两段（C3 段序：分类 → 安装目录 → 描述 …）── */}
+        {isSkill && <SkillDetailIntro item={item} content={skillContent} />}
+
         {/* 导语：描述（不属于三段） */}
         <div>
           <div className="text-xs text-tertiary mb-1">描述</div>
@@ -268,8 +289,11 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
         {/* ── 智能体能力卡（只列已启用；custom / builtin / 已装市场项） ── */}
         {isAgent && <AgentCapabilityCard item={item} />}
 
-        {/* ── 配置预览（仅非 agent 项；agent 的能力预览改由 AgentCapabilityCard 承担） ── */}
-        {!isAgent && (
+        {/* ── 技能：内容（渲染 / 源码）+ 文件清单 + README 折叠块（C3 段序） ── */}
+        {isSkill && <SkillDetailContentSections item={item} content={skillContent} />}
+
+        {/* ── 配置预览（仅非 agent、非 skill 项；agent 由能力卡承担、skill 走专属段序） ── */}
+        {!isAgent && !isSkill && (
         <section>
           <div className="text-xs text-tertiary mb-1">配置预览</div>
           <div className="flex flex-col gap-3">
@@ -297,21 +321,6 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
                   </div>
                 )}
               </>
-            )}
-
-            {/* custom Skill：frontmatter（name/version） */}
-            {item.source === 'custom' && item.type === 'skill' && item.custom?.skillFrontmatter && (
-              <div>
-                <div className="text-xs text-tertiary mb-1">Frontmatter</div>
-                <div className="text-secondary text-xs space-y-0.5">
-                  {item.custom.skillFrontmatter.name && (
-                    <div>name: {item.custom.skillFrontmatter.name}</div>
-                  )}
-                  {item.custom.skillFrontmatter.version && (
-                    <div>version: {item.custom.skillFrontmatter.version}</div>
-                  )}
-                </div>
-              </div>
             )}
 
             {/* 插件：组件清单（spec 2026-10-21 §9② getDetail 五组）+ dev 源目录 */}
@@ -379,11 +388,15 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
         {isAgent && readmeBlock && <section>{readmeBlock}</section>}
 
         {/* ── 元数据（D2：无任何行时整节隐藏——dev 源插件无 installedAt 不留空悬标题；
-            agent 项的上传时间已由能力卡技术信息承载，这里不再重复） ── */}
-        {((hasMarketplaceMeta && item.marketplace) || (!isAgent && item.custom?.installedAt)) && (
+            agent 项的上传时间已由能力卡技术信息承载，这里不再重复；
+            技能项另有 frontmatter 行（内容加载出的，有才显示）） ── */}
+        {((hasMarketplaceMeta && item.marketplace) || (!isAgent && item.custom?.installedAt) || hasSkillFrontmatterRows) && (
         <section>
           <div className="text-xs text-tertiary mb-1">元数据</div>
           <div className="flex flex-col gap-3">
+            {/* 技能 frontmatter 行（name / version / allowedTools / tags，有才显示） */}
+            {isSkill && <SkillFrontmatterRows frontmatter={skillFrontmatter} />}
+
             {/* builtin / marketplace / hub（smithery）共用 catalog 元数据（仅当 item.marketplace 存在时显示） */}
             {hasMarketplaceMeta && item.marketplace && (
               <>

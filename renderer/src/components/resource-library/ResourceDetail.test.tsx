@@ -9,15 +9,19 @@
 //
 // v2.1 Task 15：内容区三段式（状态/配置预览/元数据）。
 // 2026-12-03 Task 9：agent 项改由 AgentCapabilityCard 渲染，旧 YAML 定义预览与裸哈希块删除。
+// 技能库界面优化 Task 10（2026-12-04）：技能项改走新段序（分类 → 安装目录 → 描述 → 状态 →
+// 内容 → 文件 → README → 元数据，预览 C3–C7），内容经 getSkillContent 拉取，
+// 分类可改（setSkillCategory + 列表重拉）、安装目录可显示 / 复制 / 在文件夹中显示。
 // Mock 方式遵循 TypePageShell.test.tsx 既有形态：不 vi.mock ipc/client 模块，而是在
 // 真实 jsdom window 上装 window.api 属性——ipc.client 是真实 Proxy，组件经
 // ipc.agent.list 反查 custom agent def 走真通道（momo-test-rules：mock 收窄到 IPC 边界）。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, within } from '@testing-library/react';
+import { render, screen, fireEvent, within, act, waitFor } from '@testing-library/react';
 import { ResourceDetail } from './ResourceDetail';
-import type { AgentDefinition, ResourceItem } from '../../ipc/types';
+import type { AgentDefinition, ResourceItem, SkillContent } from '../../ipc/types';
 import { useUiStore } from '../../stores/ui.store';
 import { useProviderStore } from '../../stores/provider.store';
+import { useResourceStore } from '../../stores/resource.store';
 
 /** 测试用基线 item，默认为 builtin agent */
 const baseItem = (overrides: Partial<ResourceItem> = {}): ResourceItem => ({
@@ -33,6 +37,53 @@ const baseItem = (overrides: Partial<ResourceItem> = {}): ResourceItem => ({
   ...overrides,
 });
 
+/** 技能 item 夹具（Task 10 详情面板用例共用） */
+const skillItem = (overrides: Partial<ResourceItem> = {}): ResourceItem =>
+  baseItem({
+    id: 'custom-skill-demo',
+    source: 'custom',
+    type: 'skill',
+    slug: 'demo',
+    name: '演示技能',
+    description: '演示用技能',
+    installed: true,
+    installable: false,
+    removable: true,
+    skillCategory: '写作',
+    ...overrides,
+  });
+
+/** getSkillContent 空返回（目录在、缺 SKILL.md）——既有技能用例的缺省桩 */
+const emptySkillContent = (): SkillContent => ({
+  dir: '/Users/demo/.momo-studio/skills/demo',
+  dirExists: true,
+  skillMd: '',
+  body: '',
+  frontmatter: null,
+  files: [],
+  truncated: false,
+  filesTruncated: false,
+});
+
+/** getSkillContent 正常返回（SKILL.md + frontmatter + 1 个附属文件） */
+const skillContent = (overrides: Partial<SkillContent> = {}): SkillContent => ({
+  dir: '/Users/demo/.momo-studio/skills/demo',
+  dirExists: true,
+  skillMd: '---\nname: demo\ndescription: 演示用技能\nversion: 1.2.0\n---\n\n# 演示技能\n\n正文第一段。',
+  body: '\n# 演示技能\n\n正文第一段。',
+  frontmatter: {
+    name: 'demo',
+    description: '演示用技能',
+    version: '1.2.0',
+    allowedTools: ['read_file'],
+    tags: ['demo', '文档'],
+  },
+  files: [{ path: 'references/guide.md', size: 2458 }],
+  truncated: false,
+  filesTruncated: false,
+  ...overrides,
+});
+
 // window.api 属性安装（ipc.client 是真实 Proxy，装组件触达的 agent/resource 命名空间）
 const agentListMock = vi.fn();
 // 2026-10-08 能力预览：默认给最小可用形状（builtin agent 面板挂载即拉，老用例无感）
@@ -44,6 +95,11 @@ const listAssembledToolsMock = vi.fn();
 
 const pluginGetDetailMock = vi.fn();
 
+// Task 10 技能详情：内容拉取 / 分类写入 / 在文件夹中显示
+const getSkillContentMock = vi.fn();
+const setSkillCategoryMock = vi.fn();
+const revealSkillInFolderMock = vi.fn();
+
 const providerListMock = vi.fn();
 
 const mockApi = {
@@ -53,6 +109,9 @@ const mockApi = {
   resource: {
     previewBuiltinPreset: previewBuiltinPresetMock,
     list: resourceListMock,
+    getSkillContent: getSkillContentMock,
+    setSkillCategory: setSkillCategoryMock,
+    revealSkillInFolder: revealSkillInFolderMock,
   },
   tools: {
     getCatalog: getCatalogMock,
@@ -79,8 +138,14 @@ beforeEach(() => {
   resourceListMock.mockReset().mockResolvedValue([]);
   listAssembledToolsMock.mockReset().mockResolvedValue([]);
   providerListMock.mockReset().mockResolvedValue([]);
+  // 技能详情默认空内容（目录在、无 SKILL.md）——技能项用例不逐个铺 getSkillContent
+  getSkillContentMock.mockReset().mockResolvedValue(emptySkillContent());
+  setSkillCategoryMock.mockReset().mockResolvedValue(undefined);
+  revealSkillInFolderMock.mockReset().mockResolvedValue({ ok: true });
   // 供应商全局状态跨用例复位：D4 错误路径要真的走「拉取失败 → 回退 UUID」
   useProviderStore.setState({ providers: [] });
+  // 技能分类行读 store.items 派生候选——用例间不留残留
+  useResourceStore.setState({ items: [] });
   (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
 });
 
@@ -189,7 +254,10 @@ describe('ResourceDetail - 按 source 分支显示', () => {
     expect(screen.getByText('API_KEY=***')).toBeInTheDocument();
   });
 
-  it('custom Skill: 显示 frontmatter + 安装时间', () => {
+  it('custom Skill: 元数据段显示 frontmatter（name/version）+ 安装时间（旧「配置预览」段退役）', async () => {
+    getSkillContentMock.mockResolvedValue(
+      skillContent({ frontmatter: { name: 'my-helper', description: '', version: '1.0.0' } }),
+    );
     const item = baseItem({
       id: 'custom-skill-my-helper',
       source: 'custom',
@@ -205,8 +273,11 @@ describe('ResourceDetail - 按 source 分支显示', () => {
       },
     });
     render(<ResourceDetail item={item} onClose={() => {}} />);
-    expect(screen.getByText(/my-helper/)).toBeInTheDocument();
-    expect(screen.getByText(/1\.0\.0/)).toBeInTheDocument();
+    expect(await screen.findByText('name: my-helper')).toBeInTheDocument();
+    expect(screen.getByText('version: 1.0.0')).toBeInTheDocument();
+    expect(screen.getByText('上传时间')).toBeInTheDocument();
+    // 旧「配置预览」段不再出现在技能项里（C3：frontmatter 并入元数据段）
+    expect(screen.queryByText('配置预览')).toBeNull();
   });
 
   it('custom Agent: 能力卡在场，技术信息展开后显示 system prompt hash 与上传时间', async () => {
@@ -627,5 +698,267 @@ describe('ResourceDetail — MCP 配置/编辑入口矩阵（R9）', () => {
     );
     expect(screen.getByRole('button', { name: /配置/ })).toBeTruthy();
     expect(screen.queryByRole('button', { name: /编辑/ })).toBeNull();
+  });
+});
+
+// ── 技能库界面优化 Task 10：技能详情面板（预览 C3–C7 落码合同） ──────────────
+describe('ResourceDetail — 技能详情面板（技能库界面优化 Task 10）', () => {
+  /** 带目录清单元数据的 item（README 折叠块只对 item.marketplace 存在的技能出现） */
+  const catalogSkill = (overrides: Partial<ResourceItem> = {}): ResourceItem =>
+    skillItem({
+      source: 'builtin',
+      removable: false,
+      marketplace: {
+        author: 'Momo Studio',
+        readme: '# 目录清单里的 README',
+        downloadUrl: '',
+        checksum: '',
+        verificationStatus: 'official',
+        tags: [],
+        category: 'skill',
+      },
+      ...overrides,
+    });
+
+  it('技能详情的段序：分类 → 安装目录 → 描述 → 状态 → 内容 → 文件 → README → 元数据', async () => {
+    getSkillContentMock.mockResolvedValue(skillContent());
+    render(<ResourceDetail item={catalogSkill()} onClose={vi.fn()} />);
+    expect(await screen.findByTestId('skill-detail-content')).toBeTruthy();
+    // 各段标题按文档顺序排列（compareDocumentPosition FOLLOWING 位 = 后者在文档流之后）
+    const order = [
+      '分类',
+      '安装目录',
+      '描述',
+      '状态',
+      '内容',
+      '文件 · 2',
+      'README（内置目录清单）',
+      '元数据',
+    ];
+    const nodes = order.map((t) => screen.getByText(t));
+    for (let i = 0; i + 1 < nodes.length; i += 1) {
+      const followed = nodes[i]!.compareDocumentPosition(nodes[i + 1]!) & Node.DOCUMENT_POSITION_FOLLOWING;
+      expect(followed, `「${order[i]}」应在「${order[i + 1]}」之前`).toBeTruthy();
+    }
+    // 旧「配置预览」段在技能项上退役（frontmatter / README 并入新段序）
+    expect(screen.queryByText('配置预览')).toBeNull();
+    // 元数据段：frontmatter 行 + 目录清单元数据（作者）都在
+    expect(screen.getByText('name: demo')).toBeTruthy();
+    expect(screen.getByText('version: 1.2.0')).toBeTruthy();
+    expect(screen.getByText('allowedTools: read_file')).toBeTruthy();
+    expect(screen.getByText('tags: demo、文档')).toBeTruthy();
+    expect(screen.getByText('Momo Studio')).toBeTruthy();
+  });
+
+  it('内容默认渲染正文；切到「源码」显示含 frontmatter 的全文', async () => {
+    const md = '---\nname: demo\ndescription: 演示\nversion: 1.2.0\n---\n\n# 演示技能\n\n正文第一段。';
+    getSkillContentMock.mockResolvedValue(
+      skillContent({ skillMd: md, body: '\n# 演示技能\n\n正文第一段。' }),
+    );
+    render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
+    const box = await screen.findByTestId('skill-detail-content');
+    // 默认渲染态：Markdown 正文成 h1；frontmatter 全文不出现在内容框里
+    expect(within(box).getByRole('heading', { level: 1, name: '演示技能' })).toBeTruthy();
+    expect(box.textContent).not.toContain('---');
+    expect(within(box).queryByText(/name: demo/)).toBeNull();
+    // 切「源码」：全文（含 frontmatter）等宽直出、保留换行
+    fireEvent.click(screen.getByRole('radio', { name: '源码' }));
+    expect(box.textContent).toContain('---');
+    expect(box.textContent).toContain('name: demo');
+    expect(box.textContent).toContain('# 演示技能');
+  });
+
+  it('文件清单逐条显示路径与字节数；SKILL.md 排第一、大小按编码字节数', async () => {
+    const md = '---\nname: demo\n---\n正文';
+    getSkillContentMock.mockResolvedValue(
+      skillContent({
+        skillMd: md,
+        body: '正文',
+        files: [
+          { path: 'references/guide.md', size: 2458 }, // 2458/1024 = 2.4 KB
+          { path: 'tiny.txt', size: 20 }, // 20 B
+          { path: 'big.bin', size: 1572864 }, // 1.5 MB
+        ],
+      }),
+    );
+    render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
+    const list = await screen.findByTestId('skill-detail-files');
+    // 段头计数含补进来的 SKILL.md（1 + 3 附属）
+    expect(screen.getByText('文件 · 4')).toBeTruthy();
+    expect(within(list).getAllByText('SKILL.md')).toHaveLength(1);
+    expect(within(list).getByText('references/guide.md')).toBeTruthy();
+    expect(within(list).getByText('2.4 KB')).toBeTruthy();
+    expect(within(list).getByText('20 B')).toBeTruthy();
+    expect(within(list).getByText('1.5 MB')).toBeTruthy();
+    // SKILL.md 大小 = skillMd 的 UTF-8 编码字节数
+    const mdBytes = new TextEncoder().encode(md).length;
+    expect(within(list).getByText(`${mdBytes} B`)).toBeTruthy();
+  });
+
+  it('截断提示：truncated 时 SKILL.md 不显示大小；filesTruncated 时清单末尾有提示行', async () => {
+    const md = 'x'.repeat(300);
+    getSkillContentMock.mockResolvedValue(
+      skillContent({
+        skillMd: md,
+        body: md,
+        truncated: true,
+        filesTruncated: true,
+        files: [{ path: 'a.md', size: 100 }],
+      }),
+    );
+    render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
+    const list = await screen.findByTestId('skill-detail-files');
+    expect(screen.getByText('SKILL.md 超过 256 KB，已截断')).toBeTruthy();
+    expect(screen.getByText('仅显示前 300 个文件')).toBeTruthy();
+    const mdBytes = new TextEncoder().encode(md).length;
+    expect(within(list).queryByText(`${mdBytes} B`)).toBeNull();
+    expect(within(list).getByText('a.md')).toBeTruthy();
+  });
+
+  it('安装目录：显示路径，点「在文件夹中显示」调 revealSkillInFolder(item.id)；定位失败显示中文错误', async () => {
+    getSkillContentMock.mockResolvedValue(skillContent());
+    const { unmount } = render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
+    const dirEl = await screen.findByTestId('skill-detail-dir');
+    expect(dirEl.textContent).toBe('/Users/demo/.momo-studio/skills/demo');
+    // 复制按钮在场（复制路径）
+    expect(screen.getByRole('button', { name: '复制路径' })).toBeTruthy();
+    fireEvent.click(screen.getByTestId('skill-reveal-button'));
+    await waitFor(() => expect(revealSkillInFolderMock).toHaveBeenCalledWith('custom-skill-demo'));
+    unmount();
+
+    // 定位失败：reject 的中文错误显示在按钮下方
+    revealSkillInFolderMock.mockRejectedValueOnce(new Error('无法定位技能目录'));
+    render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
+    fireEvent.click(await screen.findByTestId('skill-reveal-button'));
+    expect(await screen.findByText('无法定位技能目录')).toBeTruthy();
+  });
+
+  it('dirExists=false：内容段提示目录不存在，文件段不渲染，按钮禁用且 title 说明', async () => {
+    getSkillContentMock.mockResolvedValue(skillContent({ dirExists: false }));
+    render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
+    expect(await screen.findByText('技能目录不存在，无法读取内容')).toBeTruthy();
+    expect(screen.queryByTestId('skill-detail-files')).toBeNull();
+    // 路径照常显示
+    expect(screen.getByTestId('skill-detail-dir').textContent).toBe('/Users/demo/.momo-studio/skills/demo');
+    const reveal = screen.getByTestId('skill-reveal-button') as HTMLButtonElement;
+    expect(reveal.disabled).toBe(true);
+    expect(reveal.getAttribute('title')).toBe('技能目录不存在');
+    expect(revealSkillInFolderMock).not.toHaveBeenCalled();
+  });
+
+  it('目录在但缺 SKILL.md：内容段「未找到 SKILL.md」+ 按钮禁用；body 空而 skillMd 非空 → 渲染态「（无正文）」', async () => {
+    getSkillContentMock.mockResolvedValue(emptySkillContent());
+    const { unmount } = render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
+    expect(await screen.findByText('未找到 SKILL.md')).toBeTruthy();
+    const reveal = screen.getByTestId('skill-reveal-button') as HTMLButtonElement;
+    expect(reveal.disabled).toBe(true);
+    expect(reveal.getAttribute('title')).toBe('未找到 SKILL.md');
+    // 附属文件照常列（SKILL.md 缺失不影响清单）
+    expect(screen.getByTestId('skill-detail-files')).toBeTruthy();
+    unmount();
+
+    // frontmatter-only 文件：渲染态显示「（无正文）」
+    getSkillContentMock.mockResolvedValue(skillContent({ body: '' }));
+    render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
+    const box = await screen.findByTestId('skill-detail-content');
+    expect(within(box).getByText('（无正文）')).toBeTruthy();
+  });
+
+  it('内容加载中两段「加载中…」；失败显示红字与重试，重试成功后内容出现', async () => {
+    getSkillContentMock.mockReturnValue(new Promise(() => {})); // 永不 resolve
+    const { unmount } = render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
+    // 安装目录行 + 内容段各一处
+    expect(screen.getAllByText('加载中…')).toHaveLength(2);
+    unmount();
+
+    getSkillContentMock.mockRejectedValueOnce(new Error('读取失败'));
+    // mockReturnValue（永不 resolve）覆盖过基础实现——重置为空内容，重试走它
+    getSkillContentMock.mockResolvedValue(emptySkillContent());
+    render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
+    expect(await screen.findByText(/内容加载失败：读取失败/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: '重试' }));
+    // 重试走默认桩（空内容）→ 内容框出现
+    expect(await screen.findByTestId('skill-detail-content')).toBeTruthy();
+  });
+
+  it('改分类调 setSkillCategory(item.id, 值) 并触发列表重拉；清除调 setSkillCategory(item.id, null)', async () => {
+    useResourceStore.setState({ items: [skillItem()] });
+    render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
+    const input = screen.getByRole('textbox') as HTMLInputElement;
+    expect(input.value).toBe('写作');
+    const callsBefore = resourceListMock.mock.calls.length;
+    // 页内失焦提交（照 SkillCategoryField.test 的真实聚焦写法）
+    act(() => {
+      input.focus();
+    });
+    fireEvent.change(input, { target: { value: '技术' } });
+    fireEvent.blur(input);
+    await waitFor(() => expect(setSkillCategoryMock).toHaveBeenCalledWith('custom-skill-demo', '技术'));
+    await waitFor(() => expect(resourceListMock.mock.calls.length).toBeGreaterThan(callsBefore));
+    // 清除（叉号）
+    fireEvent.click(screen.getByRole('button', { name: '清除分类' }));
+    await waitFor(() => expect(setSkillCategoryMock).toHaveBeenCalledWith('custom-skill-demo', null));
+  });
+
+  it('超长分类不调 IPC，分类行下方提示「分类名最多 40 个字符」；空串 / 空白不提交', async () => {
+    render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
+    const input = screen.getByRole('textbox') as HTMLInputElement;
+    act(() => {
+      input.focus();
+    });
+    fireEvent.change(input, { target: { value: 'a'.repeat(41) } });
+    fireEvent.blur(input);
+    expect(setSkillCategoryMock).not.toHaveBeenCalled();
+    expect(await screen.findByText('分类名最多 40 个字符')).toBeTruthy();
+    // 纯空白草稿：控件失焦还原，不提交
+    act(() => {
+      input.focus();
+    });
+    fireEvent.change(input, { target: { value: '   ' } });
+    fireEvent.blur(input);
+    expect(setSkillCategoryMock).not.toHaveBeenCalled();
+  });
+
+  it('setSkillCategory 失败：分类行下方显示中文错误（ipcErrorMessage 取文案）', async () => {
+    setSkillCategoryMock.mockRejectedValueOnce(new Error('分类写入失败'));
+    render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
+    const input = screen.getByRole('textbox') as HTMLInputElement;
+    act(() => {
+      input.focus();
+    });
+    fireEvent.change(input, { target: { value: '技术' } });
+    fireEvent.blur(input);
+    expect(await screen.findByText('分类写入失败')).toBeTruthy();
+  });
+
+  it('系统预置技能（目录清单）有 README 折叠块；非技能项不出现技能专属段', async () => {
+    getSkillContentMock.mockResolvedValue(skillContent());
+    const { unmount } = render(<ResourceDetail item={catalogSkill()} onClose={vi.fn()} />);
+    expect(await screen.findByText('README（内置目录清单）')).toBeTruthy();
+    unmount();
+
+    // custom MCP：无分类 / 安装目录 / 内容 / 文件段，仍走配置预览
+    const mcpItem = baseItem({
+      id: 'custom-mcp-github',
+      source: 'custom',
+      type: 'mcp',
+      name: 'GitHub MCP',
+      description: '自定义注册',
+      installed: true,
+      removable: true,
+      custom: {
+        installedAt: '2026-08-12T03:00:00.000Z',
+        mcpConfig: { command: 'npx', args: ['-y', 'server'] },
+      },
+    });
+    render(<ResourceDetail item={mcpItem} onClose={vi.fn()} />);
+    expect(screen.getByText('配置预览')).toBeTruthy();
+    expect(screen.queryByText('分类')).toBeNull();
+    expect(screen.queryByText('安装目录')).toBeNull();
+    expect(screen.queryByTestId('skill-detail-content')).toBeNull();
+    expect(screen.queryByTestId('skill-detail-files')).toBeNull();
+    expect(screen.queryByTestId('skill-reveal-button')).toBeNull();
+    // 非技能项不拉内容
+    expect(getSkillContentMock).toHaveBeenCalledTimes(1);
   });
 });

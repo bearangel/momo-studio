@@ -32,6 +32,10 @@ const pluginDupCleanupMock = vi.fn();
 
 const pluginGetDetailMock = vi.fn();
 
+// 技能详情面板（Task 10）：技能项详情一挂载即拉 getSkillContent——详情面板打开
+// 技能项的用例（分类筛选 × 面板收起）需要这个桩（空返回：目录在、缺 SKILL.md）
+const getSkillContentMock = vi.fn();
+
 const mockApi = {
   resource: {
     list: listMock,
@@ -40,6 +44,7 @@ const mockApi = {
     getCatalogStatus: getCatalogStatusMock,
     pluginDupScan: pluginDupScanMock,
     pluginDupCleanup: pluginDupCleanupMock,
+    getSkillContent: getSkillContentMock,
   },
   plugin: {
     getDetail: pluginGetDetailMock,
@@ -60,6 +65,10 @@ beforeEach(() => {
   pluginGetDetailMock.mockReset();
   pluginGetDetailMock.mockResolvedValue({
     pluginId: '', mcps: [], tools: [], skills: [], agents: [], panels: [], service: false, config: false,
+  });
+  getSkillContentMock.mockReset().mockResolvedValue({
+    dir: '/x', dirExists: true, skillMd: '', body: '', frontmatter: null,
+    files: [], truncated: false, filesTruncated: false,
   });
   listMock.mockReset();
   listMock.mockResolvedValue([] as ResourceItem[]);
