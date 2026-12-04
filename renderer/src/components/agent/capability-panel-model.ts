@@ -11,6 +11,11 @@
 // 这里原样再导出：本模块的接口（Task 3 的三个导出）不变。
 import type { PluginToolInfo, ResourceItem, ResourceSource, ToolCatalogEntry } from '../../ipc/types';
 import type { ToolCatalogData } from '../../lib/useToolCatalog';
+import {
+  SKILL_CATEGORY_BUILTIN,
+  SKILL_CATEGORY_UNCATEGORIZED,
+  compareCategoryNames,
+} from '../../lib/resource-helpers';
 import { isCompanionOnly, rowToolNames, ROW_COMPANIONS } from '../../lib/tool-companions';
 
 export { ROW_COMPANIONS, isCompanionOnly, rowToolNames };
@@ -241,4 +246,56 @@ export function groupResourcesBySource(items: ResourceItem[]): ResourceGroupMode
     const list = byKind.get(kind);
     return list ? [{ kind, label, items: list }] : [];
   });
+}
+
+// ===== 技能分类分组（技能库界面优化 2026-12-04）=====
+
+/** 按分类分组的技能组：key 与 label 同为分类名（同名合并为一组，排序见 groupSkillsByCategory） */
+export interface SkillCategoryGroup {
+  key: string;
+  label: string;
+  items: ResourceItem[];
+}
+
+/**
+ * 一个技能行的分类名。`skillCategory` trim 后非空则原样返回——不去内部空白、不改
+ * 大小写（主进程侧归类键就是 trim 后的精确匹配）；缺字段 / 纯空白回落「未分类」，
+ * 这是渲染层拿到不带 skillCategory 的旧数据（主进程填充失败）时的防线。
+ */
+export function skillCategoryOf(item: Pick<ResourceItem, 'skillCategory'>): string {
+  const value = item.skillCategory?.trim();
+  return value !== undefined && value !== '' ? value : SKILL_CATEGORY_UNCATEGORIZED;
+}
+
+/**
+ * 技能行按分类分组：组序 = 「系统预置」置首（存在时）→ 其余按名称升序
+ * （compareCategoryNames：拉丁开头在前，CJK 之间按拼音——zh-Hans 直排会把汉字
+ * 脚本整体排到拉丁前，与任务书锁定的组序断言相反）→ 「未分类」置尾；组内保持
+ * 输入顺序；同名（trim 后）合并为一组，key = label = 分类名——缺省分类与用户起的
+ * 同名分类自然并在一起；空组不出现，空输入返回 []。
+ */
+export function groupSkillsByCategory(items: ResourceItem[]): SkillCategoryGroup[] {
+  const byLabel = new Map<string, ResourceItem[]>();
+  for (const item of items) {
+    const label = skillCategoryOf(item);
+    const list = byLabel.get(label) ?? [];
+    list.push(item);
+    byLabel.set(label, list);
+  }
+  const middle: string[] = [];
+  let head: string | null = null;
+  let tail: string | null = null;
+  for (const label of byLabel.keys()) {
+    if (label === SKILL_CATEGORY_BUILTIN) head = label;
+    else if (label === SKILL_CATEGORY_UNCATEGORIZED) tail = label;
+    else middle.push(label);
+  }
+  middle.sort(compareCategoryNames);
+  const groups: SkillCategoryGroup[] = [];
+  for (const label of [head, ...middle, tail]) {
+    if (label === null) continue;
+    const groupItems = byLabel.get(label);
+    if (groupItems) groups.push({ key: label, label, items: groupItems });
+  }
+  return groups;
 }

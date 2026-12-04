@@ -4,6 +4,7 @@
 // 保持文案一致（builtin=系统预置 / custom=自定义 / marketplace=网络资源 /
 // smithery=Smithery）。custom 2026-10-09 走查 A1 起与来源筛选
 // chip 同名（旧名「我的上传」退役）。
+// 2026-12-04 起兼放技能分类常量镜像（与 electron 端 skill/category-rules.ts 逐字一致）。
 // 跨 workspace 不共享类型，仅结构对齐（与项目其他 renderer lib 同套做法）。
 import type { ResourceSource } from '../ipc/types';
 
@@ -23,4 +24,31 @@ const SOURCE_LABELS: Record<ResourceSource, string> = {
  */
 export function sourceLabel(source: ResourceSource): string {
   return SOURCE_LABELS[source];
+}
+
+// ===== 技能分类常量（技能库界面优化 2026-12-04）=====
+// 与 electron 端 skill/category-rules.ts 的同名常量逐字镜像（contract 锁见
+// resource-helpers.test.ts：读主进程源码比对，措辞漂移即红）。
+
+/** 没设置过分类、又没有更具体缺省（插件名 / 系统预置）的技能落在这里 */
+export const SKILL_CATEGORY_UNCATEGORIZED = '未分类';
+/** 系统预置技能的缺省分类 */
+export const SKILL_CATEGORY_BUILTIN = '系统预置';
+
+/** 首字符是否 ASCII（拉丁字母 / 数字等）——分类名排序的分桶依据 */
+const LEADING_ASCII = /^[\x00-\x7f]/;
+
+/**
+ * 分类名排序（groupSkillsByCategory 与 categoryCandidates 共用）：拉丁字母开头的
+ * 名字在前，其余在后；同桶内按 zh-Hans（拼音）升序。
+ * 为什么不直接 `localeCompare(other, 'zh-Hans')`：本机 ICU（Node 24 / full-icu）的
+ * zh-Hans 整体把汉字脚本排在拉丁之前——「数据库」会排到「superpowers」前面，与
+ * 任务书锁定的组序断言相反；先按首字符分桶再拼音，拉丁在前与 CJK 按拼音两头都成立，
+ * 且不依赖运行环境默认 locale。
+ */
+export function compareCategoryNames(a: string, b: string): number {
+  const bucketA = LEADING_ASCII.test(a) ? 0 : 1;
+  const bucketB = LEADING_ASCII.test(b) ? 0 : 1;
+  if (bucketA !== bucketB) return bucketA - bucketB;
+  return a.localeCompare(b, 'zh-Hans');
 }

@@ -10,16 +10,18 @@
 import { describe, expect, it } from 'vitest';
 import type { PluginToolInfo, ResourceItem, ToolCatalogEntry } from '../../ipc/types';
 import type { ToolCatalogData, ToolCatalogGroup } from '../../lib/useToolCatalog';
-import { sourceLabel } from '../../lib/resource-helpers';
+import { sourceLabel, SKILL_CATEGORY_UNCATEGORIZED } from '../../lib/resource-helpers';
 import {
   ROW_COMPANIONS,
   applyQuickFill,
   buildToolGroups,
   groupResourcesBySource,
+  groupSkillsByCategory,
   isCompanionOnly,
   matchesQuery,
   rowToolNames,
   searchToolGroups,
+  skillCategoryOf,
   triState,
   unrecognizedTools,
   type BuiltinGroupModel,
@@ -361,5 +363,65 @@ describe('groupResourcesBySource', () => {
     expect(itemAt(groups, 1).label).toBe(sourceLabel('builtin'));
     expect(itemAt(groups, 2).label).toBe(sourceLabel('plugin'));
     expect(itemAt(groups, 3).label).toBe(sourceLabel('marketplace'));
+  });
+});
+
+describe('skillCategoryOf / groupSkillsByCategory（技能库界面优化 2026-12-04）', () => {
+  let mkSeq = 0;
+  /** 技能行夹具：带可选 skillCategory（undefined = 行上不带该字段，模拟旧数据 / 填充失败） */
+  function mk(category?: string): ResourceItem {
+    mkSeq += 1;
+    const item: ResourceItem = {
+      id: `custom-skill-${mkSeq}`,
+      type: 'skill',
+      source: 'custom',
+      slug: `skill-${mkSeq}`,
+      name: `技能${mkSeq}`,
+      description: '',
+      installed: true,
+      installable: false,
+      removable: true,
+    };
+    if (category !== undefined) item.skillCategory = category;
+    return item;
+  }
+
+  it('缺 skillCategory 字段回落未分类；与缺省同名的分类合并为一组', () => {
+    // 回落语义：缺字段 / 纯空白（trim 后非空才算有值）都落「未分类」
+    expect(skillCategoryOf({})).toBe(SKILL_CATEGORY_UNCATEGORIZED);
+    expect(skillCategoryOf({ skillCategory: '' })).toBe(SKILL_CATEGORY_UNCATEGORIZED);
+    expect(skillCategoryOf({ skillCategory: '   ' })).toBe(SKILL_CATEGORY_UNCATEGORIZED);
+    // 有值则原样返回：trim 首尾、不去内部空白、不改大小写（分类按精确名匹配）
+    expect(skillCategoryOf({ skillCategory: '  Data Base  ' })).toBe('Data Base');
+
+    // 分组：显式「未分类」+ 缺字段 + 纯空白 → 合并为一组，组内保持输入顺序
+    const explicit = mk('未分类');
+    const missing = mk();
+    const blank = mk('   ');
+    const groups = groupSkillsByCategory([explicit, missing, blank]);
+    expect(groups).toHaveLength(1);
+    expect(itemAt(groups, 0).key).toBe('未分类');
+    expect(itemAt(groups, 0).label).toBe('未分类');
+    expect(itemAt(groups, 0).items).toEqual([explicit, missing, blank]);
+  });
+
+  it('组顺序：系统预置 → 其余按名称 → 未分类', () => {
+    const groups = groupSkillsByCategory([mk('未分类'), mk('数据库'), mk('superpowers'), mk('系统预置')]);
+    expect(groups.map((g) => g.label)).toEqual(['系统预置', 'superpowers', '数据库', '未分类']);
+    // 每组 key = label = 分类名
+    for (const g of groups) expect(g.key).toBe(g.label);
+  });
+
+  it('同名分类（trim 后）合并为一组，组内保持输入顺序；空组不出现；空输入返回 []', () => {
+    const a = mk('数据库');
+    const b = mk(' 数据库 ');
+    const c = mk('数据库');
+    const groups = groupSkillsByCategory([a, b, c]);
+    expect(groups).toHaveLength(1);
+    expect(itemAt(groups, 0).key).toBe('数据库');
+    expect(itemAt(groups, 0).items).toEqual([a, b, c]);
+    // 没有技能的分类不出组；没有分类的输入返回空
+    expect(groupSkillsByCategory([mk('superpowers')]).map((g) => g.label)).toEqual(['superpowers']);
+    expect(groupSkillsByCategory([])).toEqual([]);
   });
 });

@@ -1,0 +1,211 @@
+// renderer/src/components/resource-library/SkillCategoryField.test.tsx
+//
+// 分类控件（技能库界面优化 2026-12-04，预览第 4 节 / 规格 C12）：
+//   - categoryCandidates：经 skillCategoryOf 取名、去重、剔「未分类」、纯按名称排序
+//     （zh-Hans；「系统预置」不置顶——置顶是列表分组 groupSkillsByCategory 的规则）
+//   - 控件：纯受控（不持有分类状态、不调任何 IPC），文本框 + 绝对定位候选下拉
+//     输入即过滤（不区分大小写、子串）；首项「新建「<输入>」」仅当输入非空且不在候选里；
+//     ↑↓ 移动高亮（循环）；Enter 确认（高亮是候选取候选值，否则取输入原样文本）；
+//     Esc 还原为 value 并收起；allowClear 且 value 非空时点叉号调 onClear。
+import { describe, it, expect, vi } from 'vitest';
+import { render, screen, fireEvent } from '@testing-library/react';
+import { SkillCategoryField, categoryCandidates } from './SkillCategoryField';
+
+const CANDIDATES = ['数据库', 'superpowers', 'Office Pro'];
+
+interface FieldProps {
+  value?: string;
+  candidates?: string[];
+  placeholder?: string;
+  allowClear?: boolean;
+  onChange?: (next: string) => void;
+  onClear?: () => void;
+}
+
+/** 渲染控件并返回 spy 与输入框（fireEvent.change 不聚焦，键盘用例先 fireEvent.focus） */
+function renderField(props: FieldProps = {}) {
+  const onChange = props.onChange ?? vi.fn();
+  const onClear = props.onClear ?? vi.fn();
+  render(
+    <SkillCategoryField
+      value={props.value ?? ''}
+      onChange={onChange}
+      candidates={props.candidates ?? CANDIDATES}
+      placeholder={props.placeholder}
+      allowClear={props.allowClear}
+      onClear={onClear}
+    />,
+  );
+  const input = screen.getByRole('textbox') as HTMLInputElement;
+  return { onChange, onClear, input };
+}
+
+/** 取当前下拉全部选项 */
+function options(): HTMLElement[] {
+  return screen.getAllByRole('option');
+}
+
+describe('categoryCandidates', () => {
+  it('去重、剔「未分类」、纯按名称排序（系统预置不置顶）', () => {
+    expect(
+      categoryCandidates([
+        { skillCategory: '数据库' },
+        { skillCategory: ' 数据库 ' }, // trim 后同名 → 去重
+        { skillCategory: 'superpowers' },
+        { skillCategory: '未分类' }, // 剔除
+        { skillCategory: '系统预置' }, // 保留，但不置顶（按名称落位）
+        {}, // 缺字段 → 未分类 → 剔除
+        { skillCategory: '   ' }, // 纯空白 → 未分类 → 剔除
+      ]),
+    ).toEqual(['superpowers', '数据库', '系统预置']);
+    expect(categoryCandidates([])).toEqual([]);
+    // 全是未分类 → 空
+    expect(categoryCandidates([{}, { skillCategory: '未分类' }])).toEqual([]);
+  });
+});
+
+describe('SkillCategoryField', () => {
+  it('初始渲染：输入框显示 value、提示文案在、下拉未展开', () => {
+    const { input } = renderField({ value: '数据库' });
+    expect(input.value).toBe('数据库');
+    expect(screen.getByText('从已有分类里选，或直接输入新名字（Enter 确认）')).toBeTruthy();
+    expect(screen.queryByRole('listbox')).toBeNull();
+  });
+
+  it('placeholder 透传到输入框', () => {
+    const { input } = renderField({ placeholder: '例如：数据库' });
+    expect(input.placeholder).toBe('例如：数据库');
+  });
+
+  it('聚焦展开候选（全部候选按传入顺序）；输入为空时无「新建」项', () => {
+    const { input } = renderField({});
+    fireEvent.focus(input);
+    expect(screen.getByRole('listbox')).toBeTruthy();
+    const labels = options().map((o) => o.textContent);
+    expect(labels).toEqual(['数据库', 'superpowers', 'Office Pro']);
+    expect(screen.queryByText(/新建/)).toBeNull();
+  });
+
+  it('输入即过滤候选（不区分大小写、子串匹配）', () => {
+    const { input } = renderField({});
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: 'POWER' } });
+    const labels = options().map((o) => o.textContent);
+    expect(labels).toContain('superpowers');
+    expect(labels).not.toContain('数据库');
+    expect(labels).not.toContain('Office Pro');
+  });
+
+  it('首项「新建「<输入>」」仅当输入非空且不在候选里；输入恰为候选名时不出现', () => {
+    const { input } = renderField({});
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: 'brand new' } });
+    expect(options()[0]!.textContent).toBe('新建「brand new」');
+    // 输入恰为候选名（trim 后）→ 无新建项，过滤后列出自身
+    fireEvent.change(input, { target: { value: '数据库' } });
+    expect(screen.queryByText(/新建/)).toBeNull();
+    expect(options().map((o) => o.textContent)).toEqual(['数据库']);
+  });
+
+  it('高亮默认第一项；aria-selected 标出高亮位置', () => {
+    const { input } = renderField({});
+    fireEvent.focus(input);
+    expect(options()[0]!.getAttribute('aria-selected')).toBe('true');
+    expect(options()[1]!.getAttribute('aria-selected')).toBe('false');
+  });
+
+  it('Enter 确认：高亮是候选取候选值（默认第一项）', () => {
+    const { input, onChange } = renderField({});
+    fireEvent.focus(input);
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith('数据库');
+    expect(screen.queryByRole('listbox')).toBeNull();
+  });
+
+  it('Enter 确认：高亮是「新建」时取输入的原样文本', () => {
+    const { input, onChange } = renderField({});
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: 'brand new' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onChange).toHaveBeenCalledWith('brand new');
+    expect(screen.queryByRole('listbox')).toBeNull();
+  });
+
+  it('↑↓ 移动高亮（循环：↑ 从首项回末项；↓ 到末项后回首项）', () => {
+    const { input } = renderField({});
+    fireEvent.focus(input);
+    // ↑ 从首项（0）循环回末项（2）
+    fireEvent.keyDown(input, { key: 'ArrowUp' });
+    expect(options()[2]!.getAttribute('aria-selected')).toBe('true');
+    // ↓ 两步：2 → 0 → 1
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(options()[1]!.getAttribute('aria-selected')).toBe('true');
+    expect(options()[0]!.getAttribute('aria-selected')).toBe('false');
+  });
+
+  it('↑↓ 移动后 Enter 取当前高亮的候选值', () => {
+    const onChange = vi.fn();
+    const { input } = renderField({ onChange });
+    fireEvent.focus(input);
+    fireEvent.keyDown(input, { key: 'ArrowDown' }); // 0 → 1（superpowers）
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onChange).toHaveBeenCalledWith('superpowers');
+  });
+
+  it('Esc：还原为 value 并收起下拉，不触发 onChange', () => {
+    const { input, onChange } = renderField({ value: '数据库' });
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: 'dat' } });
+    expect(input.value).toBe('dat');
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(input.value).toBe('数据库');
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('失焦收起并还原（未 Enter 确认的输入不算数）', () => {
+    const { input, onChange } = renderField({ value: '数据库' });
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: 'dat' } });
+    fireEvent.blur(input);
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(input.value).toBe('数据库');
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('点候选项：onChange(候选值) 并收起', () => {
+    const { input, onChange } = renderField({});
+    fireEvent.focus(input);
+    fireEvent.click(screen.getByText('superpowers'));
+    expect(onChange).toHaveBeenCalledWith('superpowers');
+    expect(screen.queryByRole('listbox')).toBeNull();
+  });
+
+  it('纯受控：提交经 onChange 上报，输入框显示跟随 props.value（父层不更新则回显旧值）', () => {
+    const { input, onChange } = renderField({ value: '' });
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: 'dat' } });
+    fireEvent.keyDown(input, { key: 'Enter' }); // 高亮「新建」→ onChange('dat')
+    expect(onChange).toHaveBeenCalledWith('dat');
+    expect(input.value).toBe(''); // 草稿清空、显示回落 props.value
+  });
+
+  it('allowClear 且 value 非空 → 显示叉号，点击调 onClear（不调 onChange）', () => {
+    const { onClear, onChange } = renderField({ value: '数据库', allowClear: true });
+    fireEvent.click(screen.getByRole('button', { name: '清除分类' }));
+    expect(onClear).toHaveBeenCalledTimes(1);
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('allowClear 缺省 → 无叉号（即使 value 非空）', () => {
+    renderField({ value: '数据库' });
+    expect(screen.queryByRole('button', { name: '清除分类' })).toBeNull();
+  });
+
+  it('value 为空 → 即使 allowClear 也无叉号', () => {
+    renderField({ value: '', allowClear: true });
+    expect(screen.queryByRole('button', { name: '清除分类' })).toBeNull();
+  });
+});
