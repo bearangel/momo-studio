@@ -5,8 +5,15 @@
 // 供 resource/library 在列表出口给技能行填 skillCategory（设计 2026-12-04 §6.1）。
 import { listAllPluginSkills } from '../plugin/assembly';
 import { logger } from '../logger';
-import { getSkillCategoryMap } from '../storage/skill-categories/repo';
-import type { SkillCategoryDeps } from './category-rules';
+import { broadcastResourceChanged } from '../resource/changed-emit';
+import type { ResourceSource } from '../resource/types';
+import {
+  deleteSkillCategoryRow,
+  getSkillCategoryMap,
+  upsertSkillCategory,
+} from '../storage/skill-categories/repo';
+import { normalizeSkillCategory, type SkillCategoryDeps } from './category-rules';
+import { locateSkillDir } from './locate';
 
 /**
  * 装配派生分类所需的依赖。**本函数不抛错**：分类表与插件技能清单两处读取各自兜底、
@@ -42,4 +49,31 @@ export function loadSkillCategoryDeps(): SkillCategoryDeps {
     categoryMap,
     pluginSkillName: (slug) => pluginNames.get(slug),
   };
+}
+
+/**
+ * 设置一个技能的分类（技能库界面优化设计 2026-12-04 §6.1，分类写入的唯一入口）。
+ * `category = null` 表示清除（删行、回到缺省分类）。
+ *
+ * 顺序固定，任何前置校验失败都零写入、不广播：
+ *   1. 先定位技能目录——定位不到说明这个技能没装（或目录已坏），拒绝写入垃圾行；
+ *   2. 分类不是 null 时过一遍 normalizeSkillCategory（唯一校验点）；
+ *   3. 写分类表（upsert）或删行；
+ *   4. 写入成功后广播一次 `resource:changed`，让卡片、筛选计数与分组同步刷新。
+ */
+export function setSkillCategory(
+  source: ResourceSource,
+  slug: string,
+  category: string | null,
+): void {
+  if (locateSkillDir(source, slug) === null) {
+    throw new Error(`技能未安装：${source}:${slug}`);
+  }
+  // 清除不校验分类名；设置时校验先于写入（normalize 抛错时下面一行不会执行）
+  if (category === null) {
+    deleteSkillCategoryRow(source, slug);
+  } else {
+    upsertSkillCategory(source, slug, normalizeSkillCategory(category));
+  }
+  broadcastResourceChanged();
 }

@@ -10,8 +10,18 @@
 //
 // 编排层 loadSkillCategoryDeps（读分类表 + 插件技能清单）经 listResources 端到端测——
 // 见 tests/resource/library.test.ts「技能分类读侧」。
-import { describe, it, expect, vi } from 'vitest';
+//
+// 本文件末尾的 setSkillCategory 不是纯函数：夹具是真实迁移链 + 真实分类 repo，
+// 只桩两处进程边界——locateSkillDir（读磁盘）与 broadcastResourceChanged（推窗口）。
+vi.mock('../../src/main/skill/locate', () => ({ locateSkillDir: vi.fn() }));
+vi.mock('../../src/main/resource/changed-emit', () => ({ broadcastResourceChanged: vi.fn() }));
+vi.mock('../../src/main/logger', () => ({
+  logger: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+}));
+
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   SKILL_CATEGORY_BUILTIN,
@@ -23,6 +33,11 @@ import {
   resolveSkillCategory,
   type SkillCategoryDeps,
 } from '../../src/main/skill/category-rules';
+import { setSkillCategory } from '../../src/main/skill/category';
+import { locateSkillDir } from '../../src/main/skill/locate';
+import { broadcastResourceChanged } from '../../src/main/resource/changed-emit';
+import { closeDb, runMigrations } from '../../src/main/storage/db';
+import { getSkillCategoryMap } from '../../src/main/storage/skill-categories/repo';
 import type { ResourceItem } from '../../src/main/resource/types';
 
 const deps = (map: Record<string, string> = {}, plugins: Record<string, string> = {}): SkillCategoryDeps => ({
@@ -247,5 +262,49 @@ describe('叶子约束', () => {
     // 动态加载与 CommonJS require 同样算运行时依赖
     expect(code).not.toMatch(/\brequire\(/);
     expect(code).not.toMatch(/\bimport\(/);
+  });
+});
+
+describe('setSkillCategory', () => {
+  const locateSkillDirMock = vi.mocked(locateSkillDir);
+  const broadcastMock = vi.mocked(broadcastResourceChanged);
+
+  let tmpRoot: string;
+
+  beforeEach(() => {
+    // 每条用例一个全新的用户数据目录：同 worker 内库文件跨用例留存，「零写入」类
+    // 断言会被前序用例写的行污染（与 tests/storage/skill-categories-repo.test.ts 同口径）
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-skill-category-set-'));
+    process.env.AP_USER_DATA_DIR = tmpRoot;
+    runMigrations();
+    locateSkillDirMock.mockReset();
+    broadcastMock.mockReset();
+  });
+
+  afterEach(() => {
+    closeDb();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    delete process.env.AP_USER_DATA_DIR;
+  });
+
+  it('技能未安装 → 抛中文错误，分类表零写入', () => {
+    locateSkillDirMock.mockReturnValue(null);
+    expect(() => setSkillCategory('custom', 'ghost', '数据库')).toThrow(/未安装/);
+    expect(getSkillCategoryMap().size).toBe(0);
+    // 前置校验失败连广播都不该触发
+    expect(broadcastMock).not.toHaveBeenCalled();
+  });
+
+  it('非法分类名拒绝且零写；合法名写入；null 删行；成功后广播', () => {
+    locateSkillDirMock.mockReturnValue('/tmp/x');
+    runMigrations();
+    expect(() => setSkillCategory('custom', 'a', '  ')).toThrow(/分类/);
+    expect(getSkillCategoryMap().size).toBe(0);
+    expect(broadcastMock).not.toHaveBeenCalled();
+    setSkillCategory('custom', 'a', ' 数据库 ');
+    expect(getSkillCategoryMap().get('custom:a')).toBe('数据库');
+    setSkillCategory('custom', 'a', null);
+    expect(getSkillCategoryMap().has('custom:a')).toBe(false);
+    expect(broadcastMock).toHaveBeenCalledTimes(2);
   });
 });
