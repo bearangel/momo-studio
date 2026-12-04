@@ -34,6 +34,8 @@ export function sourceLabel(source: ResourceSource): string {
 export const SKILL_CATEGORY_UNCATEGORIZED = '未分类';
 /** 系统预置技能的缺省分类 */
 export const SKILL_CATEGORY_BUILTIN = '系统预置';
+/** 分类名长度上限（按 Unicode 码点计，不是 UTF-16 单元；消费见 SkillCategoryField 的超长即时提示） */
+export const SKILL_CATEGORY_MAX_CODE_POINTS = 40;
 
 /** 首字符是否 ASCII（拉丁字母 / 数字等）——分类名排序的分桶依据 */
 const LEADING_ASCII = /^[\x00-\x7f]/;

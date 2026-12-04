@@ -10,7 +10,13 @@ import { describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { SKILL_CATEGORY_BUILTIN, SKILL_CATEGORY_UNCATEGORIZED, compareCategoryNames, sourceLabel } from './resource-helpers';
+import {
+  SKILL_CATEGORY_BUILTIN,
+  SKILL_CATEGORY_MAX_CODE_POINTS,
+  SKILL_CATEGORY_UNCATEGORIZED,
+  compareCategoryNames,
+  sourceLabel,
+} from './resource-helpers';
 import type { ResourceSource } from '../ipc/types';
 
 const ALL_SOURCES: ReadonlyArray<{ source: ResourceSource; label: string }> = [
@@ -52,13 +58,19 @@ describe('技能分类常量（与 electron skill/category-rules.ts 镜像）', 
       /export const SKILL_CATEGORY_UNCATEGORIZED = '([^']+)';/,
     );
     const builtin = electronCategoryRules.match(/export const SKILL_CATEGORY_BUILTIN = '([^']+)';/);
+    const maxCodePoints = electronCategoryRules.match(
+      /export const SKILL_CATEGORY_MAX_CODE_POINTS = (\d+);/,
+    );
     expect(uncategorized).not.toBeNull();
     expect(builtin).not.toBeNull();
+    expect(maxCodePoints).not.toBeNull();
     expect(SKILL_CATEGORY_UNCATEGORIZED).toBe(uncategorized![1]);
     expect(SKILL_CATEGORY_BUILTIN).toBe(builtin![1]);
-    // 字面量自锁：主进程与镜像一起漂移时上面的镜像锁不会红，这里钉住约定文案
+    expect(SKILL_CATEGORY_MAX_CODE_POINTS).toBe(Number(maxCodePoints![1]));
+    // 字面量自锁：主进程与镜像一起漂移时上面的镜像锁不会红，这里钉住约定文案 / 定值
     expect(SKILL_CATEGORY_UNCATEGORIZED).toBe('未分类');
     expect(SKILL_CATEGORY_BUILTIN).toBe('系统预置');
+    expect(SKILL_CATEGORY_MAX_CODE_POINTS).toBe(40);
   });
 });
 

@@ -6,15 +6,20 @@
 // 的输入）只是编辑态，Esc / 失焦一律还原为 value。
 // 下拉（预览定值合同）：项高 28px；首项「新建「<输入>」」（Plus 14px、选中态底色，
 // 仅当输入非空且不在候选里时出现）；其后是已有分类（Folder 14px）。
-// 键盘：输入即过滤候选（不区分大小写、子串匹配）；↑↓ 移动高亮（循环）；Enter 确认
-// （高亮是候选取候选值，否则取输入的原样文本）；Esc 还原并收起。
-// allowClear 为真且 value 非空时显示叉号（点击调 onClear，位于箭头左侧、间隔 4px）；
-// 输入框右侧恒内嵌下拉箭头（ChevronDown 14px，同 ui/Select）——视觉提示，点击即聚焦
-// 输入框展开下拉，不是独立的展开 / 收起开关；右侧内边距随之 32px / 44px（C4）。
+// 键盘：输入即过滤候选（不区分大小写、子串匹配）；↑↓ 移动高亮（循环，收起时先重开）；
+// Enter 确认（高亮是候选取候选值，否则取输入的原样文本）；Esc 显式还原并收起；
+// 失焦提交：草稿（trim 后）非空且不同于 value → 提交，否则还原（「输入分类 → 直接点
+// 创建」是主路径，失焦还原会静默丢输入）。
+// allowClear 为真且 value 非空时显示叉号（12px，C4；点击调 onClear 并清草稿，位于箭头
+// 左侧、间隔 4px）；输入框右侧恒内嵌下拉箭头（ChevronDown 14px，同 ui/Select）——视觉
+// 提示，点击即聚焦输入框展开下拉，不是独立的展开 / 收起开关；右侧内边距随之 32px / 44px。
+// 超长即时提示（规格 §6.3）：草稿按码点计超 SKILL_CATEGORY_MAX_CODE_POINTS（镜像主进程
+// 上限 40）时提示换「分类名最多 40 个字符」（warning 色），Enter / 点候选 / 失焦都不提交。
 import { useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
 import { ChevronDown, Folder, Plus, X } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import {
+  SKILL_CATEGORY_MAX_CODE_POINTS,
   SKILL_CATEGORY_UNCATEGORIZED,
   compareCategoryNames,
 } from '../../lib/resource-helpers';
@@ -79,6 +84,9 @@ export function SkillCategoryField({
       ? candidates
       : candidates.filter((c) => c.toLowerCase().includes(query.toLowerCase()));
   const freshName = query.trim();
+  // 超长即时提示（规格 §6.3，镜像主进程 category-rules 的上限）：草稿按码点计超上限时
+  // 提示换超长文案，Enter / 点候选 / 失焦都不提交（不把非法值送进父层），草稿保留
+  const overLimit = [...freshName].length > SKILL_CATEGORY_MAX_CODE_POINTS;
   // 新建项仅当输入非空且不在候选里（与已有分类精确同名就不算新建）
   const hasCreate = freshName !== '' && !candidates.includes(freshName);
   const entries: DropdownEntry[] = [
@@ -94,10 +102,22 @@ export function SkillCategoryField({
     setOpen(false);
   };
 
-  /** 还原为 value 并收起（Esc / 失焦共用） */
+  /** 还原为 value 并收起（Esc 用） */
   const revert = (): void => {
     setDraft(null);
     setOpen(false);
+  };
+
+  /**
+   * 失焦：草稿（trim 后）非空且不同于 value 且不超长 → 提交；否则还原。
+   * 「输入分类 → 直接点创建」是主路径——失焦还原会静默丢弃用户输入，所以提交。
+   */
+  const handleBlur = (): void => {
+    if (draft !== null && !overLimit) {
+      const trimmed = draft.trim();
+      if (trimmed !== '' && trimmed !== value) onChange(trimmed);
+    }
+    revert();
   };
 
   const handleChange = (e: ChangeEvent<HTMLInputElement>): void => {
@@ -110,7 +130,14 @@ export function SkillCategoryField({
     // IME 组字期的 Enter / 方向键是输入法的事，不触发确认与移动
     if (e.nativeEvent.isComposing) return;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-      if (!open || entries.length === 0) return;
+      if (entries.length === 0) return;
+      // 已聚焦但下拉收起（Esc / Enter 之后）：↓ / ↑ 先重新展开，不移动
+      if (!open) {
+        e.preventDefault();
+        setOpen(true);
+        setHighlight(0);
+        return;
+      }
       e.preventDefault();
       const delta = e.key === 'ArrowDown' ? 1 : -1;
       setHighlight((activeIdx + delta + entries.length) % entries.length);
@@ -118,6 +145,7 @@ export function SkillCategoryField({
     }
     if (e.key === 'Enter') {
       e.preventDefault();
+      if (overLimit) return; // 超长：不提交（高亮候选也一样），保留草稿让提示在场
       if (open && entries.length > 0) {
         const entry = entries[activeIdx];
         if (entry) commit(entry.value);
@@ -148,7 +176,7 @@ export function SkillCategoryField({
             setOpen(true);
             setHighlight(0);
           }}
-          onBlur={revert}
+          onBlur={handleBlur}
           placeholder={placeholder}
           autoComplete="off"
           // 右侧内边距随叉号有无切换（C4：无叉号 32px / 有叉号 44px，箭头恒占 24px）
@@ -162,17 +190,26 @@ export function SkillCategoryField({
             className="absolute right-7 top-1/2 -translate-y-1/2 text-tertiary hover:text-primary"
             // 按下不夺焦点：输入框不 blur、下拉不收，点击即清
             onMouseDown={(e) => e.preventDefault()}
-            onClick={onClear}
+            onClick={() => {
+              // 草稿一并清掉：清完仍显示 / 仍按草稿过滤、Enter 还会把草稿提交出去
+              setDraft(null);
+              onClear?.();
+            }}
           >
-            <X size={14} strokeWidth={1.75} aria-hidden />
+            <X size={12} strokeWidth={1.75} aria-hidden />
           </button>
         )}
         <span
           // 下拉箭头（C4 / 预览：14px、text-tertiary、右侧内嵌垂直居中，同 ui/Select）——
-          // 视觉提示：点击等于聚焦输入框展开下拉，不是独立的展开 / 收起开关
+          // 视觉提示：点击等于聚焦输入框展开下拉，不是独立的展开 / 收起开关。
+          // Esc / Enter 收起后输入框仍有焦点，再 focus() 不触发 onFocus——这里显式重开
           className="absolute right-2.5 top-1/2 -translate-y-1/2 text-tertiary"
           onMouseDown={(e) => e.preventDefault()}
-          onClick={() => inputRef.current?.focus()}
+          onClick={() => {
+            inputRef.current?.focus();
+            setOpen(true);
+            setHighlight(0);
+          }}
         >
           <ChevronDown size={14} strokeWidth={1.75} aria-hidden />
         </span>
@@ -194,9 +231,12 @@ export function SkillCategoryField({
                       ? 'bg-surface-active text-accent-600 dark:text-accent-300'
                       : 'text-primary hover:bg-surface-3',
                   )}
-                  // 按下不夺焦点：click 才能落在仍处编辑态的控件上
+                  // 按下不夺焦点：click 才能落在仍处编辑态的控件上；超长时不提交（草稿保留让提示在场）
                   onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => commit(entry.value)}
+                  onClick={() => {
+                    if (overLimit) return;
+                    commit(entry.value);
+                  }}
                 >
                   {entry.kind === 'create' ? (
                     <Plus size={14} strokeWidth={1.75} aria-hidden className="shrink-0" />
@@ -210,7 +250,9 @@ export function SkillCategoryField({
           </ul>
         )}
       </div>
-      <span className="text-xs text-tertiary">{HINT}</span>
+      <span className={cn('text-xs', overLimit ? 'text-status-warning' : 'text-tertiary')}>
+        {overLimit ? `分类名最多 ${SKILL_CATEGORY_MAX_CODE_POINTS} 个字符` : HINT}
+      </span>
     </div>
   );
 }

@@ -8,10 +8,13 @@
 //     ↑↓ 移动高亮（循环）；Enter 确认（高亮是候选取候选值，否则取输入原样文本）；
 //     Esc 还原为 value 并收起；allowClear 且 value 非空时点叉号调 onClear。
 import { describe, it, expect, vi } from 'vitest';
+import { useState } from 'react';
 import { render, screen, fireEvent } from '@testing-library/react';
 import { SkillCategoryField, categoryCandidates } from './SkillCategoryField';
 
 const CANDIDATES = ['数据库', 'superpowers', 'Office Pro'];
+const HINT = '从已有分类里选，或直接输入新名字（Enter 确认）';
+const OVER_LIMIT_HINT = '分类名最多 40 个字符';
 
 interface FieldProps {
   value?: string;
@@ -48,6 +51,26 @@ function options(): HTMLElement[] {
 /** 输入框右侧的下拉箭头（视觉提示：点击=聚焦输入框） */
 function arrowOf(container: HTMLElement): SVGSVGElement | null {
   return container.querySelector<SVGSVGElement>('svg.lucide-chevron-down');
+}
+
+/**
+ * 受控父层夹具：父层真实响应 onChange / onClear（清空）——仿真对话框里的真实用法，
+ * 用于「点叉号后输入框为空」这类需要父层跟着变的用例。
+ */
+function ControlledHarness({ onClear }: { onClear: () => void }) {
+  const [value, setValue] = useState('数据库');
+  return (
+    <SkillCategoryField
+      value={value}
+      onChange={setValue}
+      candidates={CANDIDATES}
+      allowClear
+      onClear={() => {
+        onClear();
+        setValue('');
+      }}
+    />
+  );
 }
 
 describe('categoryCandidates', () => {
@@ -170,14 +193,76 @@ describe('SkillCategoryField', () => {
     expect(onChange).not.toHaveBeenCalled();
   });
 
-  it('失焦收起并还原（未 Enter 确认的输入不算数）', () => {
+  it('Esc 收起后输入框仍有焦点：按 ↓ / 点箭头都重新展开（选完想改选的高频路径）', () => {
+    const { input, container } = renderField({});
+    fireEvent.focus(input);
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    // ↓ 重新展开（此时已聚焦，再 focus() 不会触发 onFocus——必须由 ↓ 自己展开）
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(screen.getByRole('listbox')).toBeTruthy();
+    // 再 Esc 收起，点箭头同样重新展开
+    fireEvent.keyDown(input, { key: 'Escape' });
+    expect(screen.queryByRole('listbox')).toBeNull();
+    const arrow = arrowOf(container)!.parentElement!;
+    fireEvent.mouseDown(arrow); // 不夺焦点
+    fireEvent.click(arrow);
+    expect(screen.getByRole('listbox')).toBeTruthy();
+  });
+
+  it('编辑中点叉号：草稿被清、onClear 被调、输入框随父层回空（草稿不再被 Enter 提交）', () => {
+    const onClear = vi.fn();
+    render(<ControlledHarness onClear={onClear} />);
+    const input = screen.getByRole('textbox') as HTMLInputElement;
+    fireEvent.change(input, { target: { value: 'dat' } });
+    expect(input.value).toBe('dat');
+    fireEvent.click(screen.getByRole('button', { name: '清除分类' }));
+    expect(onClear).toHaveBeenCalledTimes(1);
+    // 父层清空 value、草稿也已清 → 输入框为空（而不是回落草稿或旧值）
+    expect(input.value).toBe('');
+    // 草稿 'dat' 不会被随后的 Enter 提交出去
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(input.value).not.toBe('dat');
+    expect(screen.queryByText(/新建「dat」/)).toBeNull();
+  });
+
+  it('失焦提交：草稿（trim 后）非空且不同于 value → onChange(trim 后的草稿)', () => {
     const { input, onChange } = renderField({ value: '数据库' });
     fireEvent.focus(input);
-    fireEvent.change(input, { target: { value: 'dat' } });
+    fireEvent.change(input, { target: { value: '  爬虫  ' } });
     fireEvent.blur(input);
-    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenCalledWith('爬虫');
+    // 草稿已清、父层未更新（夹具不回写）→ 显示回落 props.value
     expect(input.value).toBe('数据库');
+    expect(screen.queryByRole('listbox')).toBeNull();
+  });
+
+  it('失焦还原：草稿为空 → 不提交、输入框回到 value', () => {
+    const { input, onChange } = renderField({ value: '数据库' });
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: '   ' } });
+    fireEvent.blur(input);
     expect(onChange).not.toHaveBeenCalled();
+    expect(input.value).toBe('数据库');
+  });
+
+  it('失焦还原：草稿 trim 后等于 value → 不提交、输入框回到 value', () => {
+    const { input, onChange } = renderField({ value: '数据库' });
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: ' 数据库 ' } });
+    fireEvent.blur(input);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(input.value).toBe('数据库');
+  });
+
+  it('失焦时草稿超长 → 不提交、还原（不把非法值送进父层）', () => {
+    const { input, onChange } = renderField({ value: '数据库' });
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: 'a'.repeat(41) } });
+    fireEvent.blur(input);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(input.value).toBe('数据库');
   });
 
   it('点候选项：onChange(候选值) 并收起', () => {
@@ -197,15 +282,86 @@ describe('SkillCategoryField', () => {
     expect(input.value).toBe(''); // 草稿清空、显示回落 props.value
   });
 
+  it('IME 组字期：isComposing 的 Enter / ↑↓ / Esc 不提交、不移动、不还原', () => {
+    const { input, onChange } = renderField({ value: '数据库' });
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: 'o' } }); // 拼音组字中的半截输入（两项候选 + 新建）
+    fireEvent.keyDown(input, { key: 'Enter', isComposing: true });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(input.value).toBe('o'); // 没提交
+    expect(screen.getByRole('listbox')).toBeTruthy(); // 也没收起
+    fireEvent.keyDown(input, { key: 'ArrowDown', isComposing: true });
+    expect(options()[0]!.getAttribute('aria-selected')).toBe('true'); // 高亮没动
+    expect(options()[1]!.getAttribute('aria-selected')).toBe('false');
+    fireEvent.keyDown(input, { key: 'Escape', isComposing: true });
+    expect(input.value).toBe('o'); // 没还原
+    expect(onChange).not.toHaveBeenCalled();
+  });
+
+  it('三处 mousedown preventDefault：叉号 / 箭头 / 候选项按下不夺焦点', () => {
+    const { container, input } = renderField({ value: '数据库', allowClear: true });
+    fireEvent.focus(input);
+    const targets = [
+      ['叉号', screen.getByRole('button', { name: '清除分类' })],
+      ['箭头', arrowOf(container)!.parentElement!],
+      ['候选项', screen.getByText('superpowers')],
+    ] as const;
+    for (const [name, el] of targets) {
+      // 可取消的 mousedown：真浏览器里若不 preventDefault，输入框 blur → 列表在 click 前卸载，鼠标选择整体失效
+      const down = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+      el.dispatchEvent(down);
+      expect(down.defaultPrevented, `${name} 的 mousedown 应被 preventDefault`).toBe(true);
+    }
+  });
+
+  it('超长即时提示：草稿超 40 码点 → 提示换超长文案，Enter / 点候选都不提交、草稿保留', () => {
+    // 夹具带一个超长候选（组件信任调用方），超长草稿是它的子串 → 下拉里确有候选项可点
+    const { input, onChange } = renderField({ candidates: ['superpowers', 'x'.repeat(45)] });
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: 'x'.repeat(41) } });
+    expect(screen.getByText(OVER_LIMIT_HINT)).toBeTruthy();
+    expect(screen.queryByText(HINT)).toBeNull();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(input.value).toBe('x'.repeat(41)); // 草稿保留
+    fireEvent.click(screen.getByText('x'.repeat(45))); // 点候选项也不提交
+    expect(onChange).not.toHaveBeenCalled();
+    expect(input.value).toBe('x'.repeat(41));
+    expect(screen.getByText(OVER_LIMIT_HINT)).toBeTruthy(); // 提示仍在场
+  });
+
+  it('超长按码点计而非 UTF-16 单元：21 个 emoji（42 单元 / 21 码点）不算超长', () => {
+    const { input } = renderField({});
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: '😀'.repeat(21) } });
+    expect(screen.queryByText(OVER_LIMIT_HINT)).toBeNull();
+    expect(screen.getByText(HINT)).toBeTruthy();
+  });
+
+  it('降到 40 码点 → 提示恢复原文案', () => {
+    const { input } = renderField({});
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: 'a'.repeat(41) } });
+    expect(screen.getByText(OVER_LIMIT_HINT)).toBeTruthy();
+    fireEvent.change(input, { target: { value: 'a'.repeat(40) } });
+    expect(screen.queryByText(OVER_LIMIT_HINT)).toBeNull();
+    expect(screen.getByText(HINT)).toBeTruthy();
+  });
+
   it('allowClear 且 value 非空 → 叉号与下拉箭头同时渲染，点叉号调 onClear（不调 onChange）', () => {
     const { container, onClear, onChange } = renderField({ value: '数据库', allowClear: true });
-    expect(screen.getByRole('button', { name: '清除分类' })).toBeTruthy();
+    const clearBtn = screen.getByRole('button', { name: '清除分类' });
+    // 叉号定值：C4 明写 12px（箭头才是 14px）
+    const clearSvg = clearBtn.querySelector('svg.lucide-x');
+    expect(clearSvg).toBeTruthy();
+    expect(clearSvg!.getAttribute('width')).toBe('12');
+    expect(clearSvg!.getAttribute('stroke-width')).toBe('1.75');
     // 下拉箭头恒在（C4：叉号与箭头并排，箭头在右）；定值 14px / stroke 1.75
     const arrow = arrowOf(container);
     expect(arrow).toBeTruthy();
     expect(arrow!.getAttribute('width')).toBe('14');
     expect(arrow!.getAttribute('stroke-width')).toBe('1.75');
-    fireEvent.click(screen.getByRole('button', { name: '清除分类' }));
+    fireEvent.click(clearBtn);
     expect(onClear).toHaveBeenCalledTimes(1);
     expect(onChange).not.toHaveBeenCalled();
   });
