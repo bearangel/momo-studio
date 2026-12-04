@@ -43,7 +43,7 @@ import {
   buildArchiveUrl, scanGitRepoSkills, importGitRepoSkills,
 } from '../../src/main/skill/git-import';
 import { closeDb, runMigrations } from '../../src/main/storage/db';
-import { getSkillCategoryMap } from '../../src/main/storage/skill-categories/repo';
+import { getSkillCategoryMap, upsertSkillCategory } from '../../src/main/storage/skill-categories/repo';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-git-import-${Date.now()}`);
 const skillsDir = path.join(tmpRoot, 'skills');
@@ -391,6 +391,28 @@ describe('git 导入 — 可选分类', () => {
     await importGitRepoSkills(s4.importId, { skillsDir }, '   ');
     expect(getSkillCategoryMap().get('custom:cat-a')).toBe('新归类');
     expect(getSkillCategoryMap().get('custom:cat-b')).toBe('新归类');
+
+    // F2 修复波：null 与留空同口径——不报错、不动已有分类行
+    const s5 = await scanOnce(archive);
+    await importGitRepoSkills(s5.importId, { skillsDir }, null as unknown as string);
+    expect(getSkillCategoryMap().get('custom:cat-a')).toBe('新归类');
+    expect(getSkillCategoryMap().get('custom:cat-b')).toBe('新归类');
+  });
+
+  // F6 修复波（台账 L91）：git 侧「空串留空」格——空串与缺省 / 全空白同口径，
+  // 不改动已有分类行
+  it('分类为空串视同留空：不报错、不改动已有分类', async () => {
+    const archive = makeArchive({
+      'superpowers-main/skills/cat-blank/SKILL.md': SKILL_MD('Cat Blank', 'b'),
+    });
+    // 先有旧分类行（如早前导入时归过类）
+    upsertSkillCategory('custom', 'cat-blank', '旧类');
+
+    const s = await scanOnce(archive);
+    const imp = await importGitRepoSkills(s.importId, { skillsDir }, '');
+    expect(imp.imported.map((x) => x.slug)).toEqual(['cat-blank']);
+    expect(imp.failures).toEqual([]);
+    expect(getSkillCategoryMap().get('custom:cat-blank')).toBe('旧类');
   });
 
   it('failures 里的技能不记分类', async () => {

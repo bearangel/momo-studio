@@ -3,6 +3,7 @@
 // 技能分类的编排（纯规则在 category-rules.ts，那里是零依赖的叶子）：
 // loadSkillCategoryDeps 把「分类表 + 插件技能清单」装配成 SkillCategoryDeps，
 // 供 resource/library 在列表出口给技能行填 skillCategory（设计 2026-12-04 §6.1）。
+// setSkillCategory 是分类写入的唯一入口（定位 → 校验 → 写/删行 → 广播）。
 import { listAllPluginSkills } from '../plugin/assembly';
 import { logger } from '../logger';
 import { broadcastResourceChanged } from '../resource/changed-emit';

@@ -74,6 +74,8 @@ describe('skill_categories repo', () => {
     const versions = loadMigrations().map((m) => m.version);
     expect(versions.at(-1)).toBe(95);
     expect(versions.filter((v) => v === 95)).toHaveLength(1);
+    // 链升序（与兄弟哨兵用例同款断言——runner 依赖升序执行）
+    expect(versions).toEqual([...versions].sort((a, b) => a - b));
   });
 
   it('联合主键就是 (source, slug)，按这两个字段命中', () => {

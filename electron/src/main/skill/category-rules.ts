@@ -60,6 +60,19 @@ export function normalizeSkillCategory(raw: string): string {
 }
 
 /**
+ * 四个创建入口（表单 / zip / Git / create_skill）共用的可选分类归一（F2 修复波起
+ * 落位在规则模块——校验规则的唯一出口，此前在 zip-uploader 导致三处绕行 import）。
+ * null / undefined / 空串 / 纯空白一律视为「留空」，返回 undefined——不写分类行，
+ * 也不删已有行（同名技能重建时沿用旧行）；非空值一律过 normalizeSkillCategory
+ * （唯一校验点；非字符串入参也由它抛中文错误，这里不能先 .trim()）。
+ */
+export function normalizeOptionalSkillCategory(raw: string | null | undefined): string | undefined {
+  if (raw === null || raw === undefined) return undefined;
+  if (typeof raw === 'string' && raw.trim() === '') return undefined;
+  return normalizeSkillCategory(raw);
+}
+
+/**
  * 缺省分类（用户没设置时按来源派生）：系统预置 → 「系统预置」；插件 → 插件名（没有
  * 则「未分类」）；其余来源 → 「未分类」。
  */

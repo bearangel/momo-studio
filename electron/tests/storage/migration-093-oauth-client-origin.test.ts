@@ -69,7 +69,7 @@ function columnsOf(db: DB, table: string): string[] {
 }
 
 describe('migration 093 —— 注册与升级兼容', () => {
-  it('093：oauth_connections 加 nullable 列 client_origin，存量行升级后为 NULL（末位哨兵自 092 移交）', () => {
+  it('093：oauth_connections 加 nullable 列 client_origin，存量行升级后为 NULL（链升序哨兵断言，末位已随 095 移交）', () => {
     const { db, cleanup } = openTempDb();
     try {
       applyUpTo(db, 92);

@@ -84,6 +84,32 @@ describe('资源管理工具面（spec 2026-11-12 §5）', () => {
     expect(def.description).not.toContain('需重启拉起新配置');
   });
 
+  // F3 修复波：create_skill 的口径与 schema 回归锁（台账 L109 / L116）
+  it('create_skill schema：category 可选且 type=string、required 只钉 slug/skillMd', () => {
+    const def = new ResourceTools(fakeOp(null)).getDefs().find((d) => d.name === 'create_skill')!;
+    expect(def.inputSchema.type).toBe('object');
+    const props = def.inputSchema.properties as Record<string, { type: string }>;
+    expect(props['category']?.type).toBe('string');
+    expect(props['slug']?.type).toBe('string');
+    expect(props['skillMd']?.type).toBe('string');
+    expect(def.inputSchema.required).toEqual(['slug', 'skillMd']);
+    expect(def.inputSchema.required).not.toContain('category');
+  });
+
+  it('create_skill description 口径：留空沿用旧分类（不再说「留空则为未分类」）、问清归属、结果带生效分类', () => {
+    const def = new ResourceTools(fakeOp(null)).getDefs().find((d) => d.name === 'create_skill')!;
+    // 问清归属（规格 §6.2 字面要求，台账 L116）
+    expect(def.description).toContain('问清归属');
+    // 新口径：留空 = 不改动此前的分类；旧口径「留空则为未分类」不得回潮
+    expect(def.description).toContain('留空 = 不改动这个 slug 此前的分类');
+    expect(def.description).not.toContain('留空则为未分类');
+    // 结果带生效分类（agent 的建完报告依据）
+    expect(def.description).toContain('category 是生效分类');
+    const categoryProp = (def.inputSchema.properties as Record<string, { description: string }>)['category'];
+    expect(categoryProp?.description).toContain('留空 = 不改动这个 slug 此前的分类');
+    expect(categoryProp?.description).not.toContain('留空则为未分类');
+  });
+
   it('catalog：分类「资源管理」、defaultOn 全 false、riskNote 就位（buildCatalog fail-fast 兜底）', () => {
     const cat = new ResourceTools(vi.fn(async () => ({}))).getCatalog();
     const upd = cat.find((c) => c.name === 'update_agent_capabilities')!;

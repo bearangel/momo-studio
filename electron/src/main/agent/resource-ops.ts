@@ -22,10 +22,9 @@ import { createTeam, listTeams } from './team';
 import {
   getSkillsDir,
   listInstalled as listInstalledSkills,
-  normalizeOptionalSkillCategory,
 } from '../skill/zip-uploader';
 import { loadSkillCategoryDeps } from '../skill/category';
-import { resolveSkillCategory } from '../skill/category-rules';
+import { normalizeOptionalSkillCategory, resolveSkillCategory } from '../skill/category-rules';
 import { upsertSkillCategory } from '../storage/skill-categories/repo';
 import { parseSkillMd } from '../skill/loader';
 import { listRegistered, registerMcpDefinition } from '../mcp/host-manager';
@@ -34,6 +33,7 @@ import { HttpMcpClient, McpHttpError } from '../mcp/http-client';
 import type { McpServerConfig, McpToolInfo, RegisteredMcp, McpEntryUpdateInput } from '../mcp/types';
 import { updateMcpEntry } from '../resource/mcp-config';
 import { getWorkspace } from '../workspace/crud';
+import { installedSkillLibrarySource } from '../resource/library';
 import { getDb } from '../storage/db';
 import { isValidSlug } from '../marketplace/types';
 import { createHash, randomUUID } from 'node:crypto';
@@ -284,10 +284,12 @@ export interface AddMemberResult {
   agentName: string;
 }
 
-/** create_skill 返回 */
+/** create_skill 返回（category=创建后读侧派生的生效分类，与 resource_list 同一个
+ *  派生函数——agent 的建完报告以此为准，不再可能说错分类，F3 修复波） */
 export interface CreateSkillResult {
   slug: string;
   name: string;
+  category: string;
 }
 
 /** create_mcp 返回（toolNames 为首层工具名摘要，截断至前 20）。
@@ -387,11 +389,16 @@ function opList(typeFilter: unknown, workspaceId: string): ResourceListResult {
   if (need('skills')) {
     // 分类经 loadSkillCategoryDeps 一次装配（分类表 + 插件清单各自降级），逐行派生；
     // 走读侧 resolveSkillCategory 而不是 setSkillCategory——后者是写入口会广播。
+    // 来源标签经 library 的单点换算（F1）：skill_definitions 行可能是 hub 已装，
+    // 分类键必须与资源库行 id（详情面板写分类用的那个）同源。
     const categoryDeps = loadSkillCategoryDeps();
-    result.skills = listInstalledSkills().map((s) => ({
-      slug: s.slug, name: s.name, source: s.source,
-      category: resolveSkillCategory(s.source, s.slug, categoryDeps),
-    }));
+    result.skills = listInstalledSkills().map((s) => {
+      const source = installedSkillLibrarySource(s);
+      return {
+        slug: s.slug, name: s.name, source,
+        category: resolveSkillCategory(source, s.slug, categoryDeps),
+      };
+    });
   }
   if (need('mcps')) {
     // spec §5.1：name + transport + 启停态（字段名对齐 RegisteredMcp 真实形状）
@@ -1019,11 +1026,11 @@ function opCreateSkill(a: Record<string, unknown>): CreateSkillResult {
   if (!isValidSlug(slug)) throw new Error(`非法 slug: ${slug}`);
   const dup = listInstalledSkills().find((s) => s.slug === slug);
   if (dup) throw new Error(`skill 已存在: ${slug}（source=${dup.source}）——如需覆盖请先在资源库删除`);
-  // 可选分类：留空（undefined / 空白）= 不写行；非空过 normalizeSkillCategory 唯一校验点。
-  // 校验排在写盘之前——非法名时目录与分类表零变化（与表单 / zip / Git 三入口同口径）。
-  const category = normalizeOptionalSkillCategory(
-    a['category'] === undefined ? undefined : (a['category'] as string),
-  );
+  // 可选分类：留空（null / undefined / 空白）= 不写行；非空过 normalizeSkillCategory
+  // 唯一校验点。校验排在写盘之前——非法名时目录与分类表零变化（与表单 / zip / Git
+  // 三入口同口径）。null 与 undefined 同义（F2：模型传 null 视同留空，不再报
+  // 「分类名必须是字符串」）。
+  const category = normalizeOptionalSkillCategory(a['category'] as string | null | undefined);
 
   const dir = path.join(getSkillsDir(), slug);
   const def = parseSkillMd(skillMd, dir); // name/description 必填校验（缺则抛）
@@ -1047,8 +1054,11 @@ function opCreateSkill(a: Record<string, unknown>): CreateSkillResult {
   // 文件已落盘、技能一定存在：直接写分类行（轻量路径，不经 setSkillCategory 的
   // 存在性校验与广播；也避开 category → locate → zip-uploader 那条成环链）
   if (category !== undefined) upsertSkillCategory('custom', slug, category);
+  // 生效分类与 resource_list 同一个读侧派生函数（F3）：显式分类即写值；留空沿用
+  // 该 slug 此前的分类（同名重建语义），从没归类过才是「未分类」
+  const effectiveCategory = resolveSkillCategory('custom', slug, loadSkillCategoryDeps());
   logger.info('会话内安装 skill', { slug });
-  return { slug, name: def.name };
+  return { slug, name: def.name, category: effectiveCategory };
 }
 
 // ── updateSkill（写面，spec 2026-11-12 §5.4——仅 custom 源可更新；全部校验

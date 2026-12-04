@@ -26,6 +26,20 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 const { mockReconfigureAll } = vi.hoisted(() => ({
   mockReconfigureAll: vi.fn(async (): Promise<string[]> => []),
 }));
+// 分类 repo：默认逐调用委托真实实现（其余用例照走真库）——F4 用例里用
+// mockImplementationOnce 临时让「记分类」抛错，验「finally 不盖原始异常」。
+// 直接 vi.mock 整模块会断掉其余用例的真库断言面（getSkillCategoryMap），
+// 故 importOriginal 展开、只包一层 upsertSkillCategory。
+const { mockUpsertCategory } = vi.hoisted(() => ({
+  mockUpsertCategory: vi.fn(),
+}));
+vi.mock('../../src/main/storage/skill-categories/repo', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/storage/skill-categories/repo')>();
+  mockUpsertCategory.mockImplementation(
+    (...args: Parameters<typeof actual.upsertSkillCategory>) => actual.upsertSkillCategory(...args),
+  );
+  return { ...actual, upsertSkillCategory: mockUpsertCategory };
+});
 vi.mock('../../src/main/agent/runtime-registry', () => ({
   // agent/crud 等静态引用方在本文件图上也会落到本替身——常用出口一并给桩
   reconfigureAllRunningMembers: mockReconfigureAll,
@@ -37,6 +51,7 @@ import AdmZip from 'adm-zip';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import { createHash } from 'node:crypto';
 import {
   uploadSkillZip,
   deleteCustomSkill,
@@ -45,6 +60,7 @@ import {
 import { runMigrations, closeDb } from '../../src/main/storage/db';
 import { upsertPlugin } from '../../src/main/plugin/registry';
 import { getSkillCategoryMap } from '../../src/main/storage/skill-categories/repo';
+import { logger } from '../../src/main/logger';
 
 let tmpRoot: string;
 let skillsDir: string;
@@ -424,6 +440,10 @@ describe('skill zip 上传 — 可选分类', () => {
     uploadSkillZip(zip, 'a.zip');
     uploadSkillZip(zip, 'a.zip', '   ');
     expect(getSkillCategoryMap().get('custom:cat-skip')).toBe('第二类');
+
+    // F2 修复波：null 与留空同口径——不报错、不动已有分类行
+    uploadSkillZip(zip, 'a.zip', null as unknown as string);
+    expect(getSkillCategoryMap().get('custom:cat-skip')).toBe('第二类');
   });
 
   it('非法分类名：校验先于解压/写盘，异常照常上抛', () => {
@@ -474,5 +494,63 @@ describe('skill zip 上传 — 可选分类', () => {
     expect(getSkillCategoryMap().has('custom:z-after-block')).toBe(false);
     // 之后的技能未落盘（循环在第二个即中止）
     expect(fs.existsSync(path.join(skillsDir, 'z-after-block'))).toBe(false);
+  });
+
+  // F6 修复波（台账 L91）：「抛错前先跳过再抛错」格——第一个技能同 hash 幂等跳过
+  //（结果数组照常推入）、第二个技能抛错，finally 的记分类必须覆盖被跳过的那个。
+  it('前一个技能同 hash 跳过、后一个抛错：被跳过的仍记上分类', () => {
+    const zip = new AdmZip();
+    zip.addFile('skip-a/SKILL.md', Buffer.from('---\nname: A\ndescription: 先跳过\n---\n'));
+    zip.addFile('x/y/SKILL.md', Buffer.from('---\nname: X\ndescription: x\n---\n'));
+    const buf = zip.toBuffer();
+    // 预写 skip-a 的安装标记 = 本包 hash（「此前从同一个 zip 装过」的端态）→ 命中同 hash 幂等跳过
+    fs.mkdirSync(path.join(skillsDir, 'skip-a'), { recursive: true });
+    fs.writeFileSync(
+      path.join(skillsDir, 'skip-a', '.sha256'),
+      createHash('sha256').update(buf).digest('hex'),
+    );
+
+    expect(() => uploadSkillZip(buf, 'mid.zip', '跳过类')).toThrow('路径过深');
+    // 被跳过的那个（零写盘）仍然记上分类——它在结果数组里，与正常结束同一段落库
+    expect(getSkillCategoryMap().get('custom:skip-a')).toBe('跳过类');
+  });
+});
+
+// ─── F4 修复波（台账 L89）：finally 里记分类失败只告警，不得盖掉原始异常 ──────
+// 评审分流裁定「包一层只告警的 try 更稳」：DB 写失败（库不可用等）只在日志留痕，
+// 循环先抛出的原始异常（路径过深等）原样冒给调用方；安装全部成功时记分类失败
+// 同样不让上传报错（安装本身已成功）。
+describe('skill zip 上传 — 分类写入失败只告警（F4）', () => {
+  it('中途抛错 + 记分类也抛错 → 调用方拿到的仍是原始异常，且有一条告警日志', () => {
+    const zip = new AdmZip();
+    zip.addFile('f4-a/SKILL.md', Buffer.from('---\nname: A\ndescription: 先处理\n---\n'));
+    zip.addFile('x/y/SKILL.md', Buffer.from('---\nname: X\ndescription: x\n---\n'));
+
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    mockUpsertCategory.mockImplementationOnce(() => {
+      throw new Error('库锁住了（F4 夹具）');
+    });
+    // mockRestore 会清调用记录——先断言后还原
+    expect(() => uploadSkillZip(zip.toBuffer(), 'f4.zip', '分类')).toThrow('路径过深');
+    // 有且仅有一条分类写入失败告警，带 slug 与错误摘要
+    const warnCalls = warnSpy.mock.calls.filter((c) => String(c[0]).includes('分类写入失败'));
+    expect(warnCalls).toHaveLength(1);
+    expect(JSON.stringify(warnCalls[0])).toContain('f4-a');
+    expect(JSON.stringify(warnCalls[0])).toContain('库锁住了');
+    warnSpy.mockRestore();
+  });
+
+  it('安装全部成功但记分类抛错 → 上传照常成功返回（告警不掩盖成功）', () => {
+    const zip = new AdmZip();
+    zip.addFile('f4-ok/SKILL.md', Buffer.from('---\nname: OK\ndescription: 全成功\n---\n'));
+
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    mockUpsertCategory.mockImplementationOnce(() => {
+      throw new Error('库锁住了（F4 夹具）');
+    });
+    const result = uploadSkillZip(zip.toBuffer(), 'f4-ok.zip', '分类');
+    expect(result.map((r) => r.slug)).toEqual(['f4-ok']);
+    expect(warnSpy.mock.calls.some((c) => String(c[0]).includes('分类写入失败'))).toBe(true);
+    warnSpy.mockRestore();
   });
 });

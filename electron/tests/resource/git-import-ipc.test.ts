@@ -2,7 +2,8 @@
 //
 // P2.6 Task 2 契约测试：resource:scanGitRepoSkills / resource:importGitRepoSkills
 // 两通道的 IPC 边界——通道注册、参数序（url / importId 透传）、返回体透传、
-// import 成功后广播资源目录、异常中文上抛。
+// 异常中文上抛。本通道不广播 resource:changed（文件头旧稿「import 成功后广播」
+// 与事实不符，修复波 F7 顺手改正；全成功走 renderer 的 installNotice + onSuccess）。
 //
 // 分层职责（momo-test-rules 第 5 条——mock 收窄到模块边界）：
 //   - skill/git-import 模块桩化：真实下载/解析/落盘链路由 tests/skill/git-import.test.ts
@@ -25,8 +26,8 @@ const { gitImportMocks } = vi.hoisted(() => ({
 }));
 vi.mock('../../src/main/skill/git-import', () => gitImportMocks);
 
-// 广播 spy：import 成功后的唯一外副作用（P2P 未启用时真实实现为静默 no-op，
-// 此处桩化才能锁「调用事实」）
+// 本文件只锁「renderer → handler → 服务函数」对接面，无广播断言（现行实现
+// 不广播 resource:changed；「import 成功后广播」是文件头旧稿的死说法，已改正）
 import { ipcMain } from 'electron';
 import { registerResourceHandlers } from '../../src/main/resource/ipc.handlers';
 
@@ -86,7 +87,7 @@ describe('resource:scanGitRepoSkills — 通道契约', () => {
 });
 
 describe('resource:importGitRepoSkills — 通道契约', () => {
-  it('透传 importId，返回 {imported, failures} 原样，成功后广播目录一次', async () => {
+  it('透传 importId + deps + 可选分类（三参形状，任务 6 起），返回 {imported, failures} 原样', async () => {
     const stub = {
       imported: [
         { slug: 'brainstorming', name: 'Brainstorming', description: '想法变设计' },
@@ -99,9 +100,15 @@ describe('resource:importGitRepoSkills — 通道契约', () => {
     const result = await getHandler('resource:importGitRepoSkills')({}, '0192f0a0-1234-4000-8000-00000000abcd');
 
     expect(gitImportMocks.importGitRepoSkills).toHaveBeenCalledTimes(1);
-    expect(gitImportMocks.importGitRepoSkills).toHaveBeenCalledWith('0192f0a0-1234-4000-8000-00000000abcd');
+    // 参数形状：importId + 固定空 deps + 分类缺省 undefined（三参契约与
+    // ipc-handlers.test.ts「透传可选分类」同源——此用例曾锁单参调用，
+    // 与任务 5 加参后的真实形状脱节，2026-12-05 修复波对齐）
+    expect(gitImportMocks.importGitRepoSkills).toHaveBeenCalledWith(
+      '0192f0a0-1234-4000-8000-00000000abcd',
+      {},
+      undefined,
+    );
     expect(result).toEqual(stub);
-    // 有失败条目也属「成功返回」（逐条结果不中断）→ 仍广播
   });
 
   it('导入抛错（会话失效）→ handler reject 中文透传且不广播', async () => {

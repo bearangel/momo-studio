@@ -8,6 +8,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import AdmZip from 'adm-zip';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { setKeychainImpl, type KeychainImpl } from '../../src/main/storage/keychain';
 import { addMember } from '../../src/main/agent/crud';
@@ -20,13 +21,17 @@ import {
   setProviderModelWindow,
 } from '../../src/main/agent/provider-crud';
 import { updateGlobalSettings } from '../../src/main/settings/crud';
-import { getSkillsDir, listInstalled } from '../../src/main/skill/zip-uploader';
+import { getSkillsDir, listInstalled, uploadSkillZip } from '../../src/main/skill/zip-uploader';
+import { createSkillFromForm } from '../../src/main/skill/form-create';
+import { scanGitRepoSkills, importGitRepoSkills } from '../../src/main/skill/git-import';
+import { setSkillCategory } from '../../src/main/skill/category';
 import type { McpToolInfo } from '../../src/main/mcp/types';
 import { McpHttpError } from '../../src/main/mcp/http-client';
 import { executeResourceOp } from '../../src/main/agent/resource-ops';
 import type { ListModelsResult, DescribeAgentResult, UpdateCapabilitiesResult, UpdateProfileResult, ResourceOpDeps } from '../../src/main/agent/resource-ops';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { upsertSkillCategory } from '../../src/main/storage/skill-categories/repo';
+import { buildResourceId, parseResourceId } from '../../src/main/resource/types';
 
 // 与 crud-custom-def.test.ts 同款 mock：crud.ts 引入的 runtime 依赖在测试环境不可用。
 // updateCapabilities 的 restart 接线（2026-12-02 池内换芯设计 §3.3）也经这两个边界
@@ -163,6 +168,103 @@ describe('list（resource_list 聚合）', () => {
     // 自定义源没设分类 → 「未分类」；内置源 → 「系统预置」（create-skill 随包发布）
     expect(r.skills.find((s) => s.slug === 'plain-skill')?.category).toBe('未分类');
     expect(r.skills.find((s) => s.slug === 'create-skill')?.category).toBe('系统预置');
+  });
+});
+
+// ── F1 修复波：分类键与资源库同源的真实链路回归 ──────────────────────────────
+// 评审 Important ②：资源库详情面板给已装技能写分类用的是资源库行 id
+// （`<source>-skill-<slug>` → setSkillCategory 反解出 `${source}:${slug}`），
+// 而 resource_list 曾直接拿 zip-uploader listInstalled 的来源标签查键——hub 已装
+// 技能在库里的行一律标 'marketplace'，键错一格，agent 永远读到「未分类」。
+// 验收标准：表单新建 / zip 导入 / Git 导入 / hub 已装四种来源的技能各一个，
+// 都经界面同一条路——setSkillCategory(<资源库给这个技能的 item id>, '数据库')——
+// 记上分类，然后 resource_list 必须对每一个都回「数据库」。
+describe('list skills — 分类键与资源库同源（F1 修复波真实链路）', () => {
+  /** zip 导入夹具：单技能包（`<slug>/SKILL.md` 两段结构） */
+  function zipArchive(slug: string): Buffer {
+    const zip = new AdmZip();
+    zip.addFile(
+      `${slug}/SKILL.md`,
+      Buffer.from(`---\nname: ${slug}\ndescription: zip 导入\n---\n正文\n`),
+    );
+    return zip.toBuffer();
+  }
+
+  /** git 导入夹具：单技能仓库归档（fetchZip 注入，零网络） */
+  function gitArchive(slug: string): Buffer {
+    const zip = new AdmZip();
+    zip.addFile(
+      `repo-main/skills/${slug}/SKILL.md`,
+      Buffer.from(`---\nname: ${slug}\ndescription: git 导入\n---\n正文\n`),
+    );
+    return zip.toBuffer();
+  }
+
+  /** hub 已装端态夹具：真实安装链落的三处痕迹（缓存目录 + skill_definitions + installed_packages）。
+   *  hub 安装主链走网络（momo-hub 节点），单测造不出——按 installer.registerInstalledPackage
+   *  与记账 upsert 的真实行形状落地安装后的端态，分类链消费的正是这些行。 */
+  function seedHubInstalledSkill(slug: string): void {
+    const cachePath = path.join(tmpRoot, 'hub-cache', slug, '1.0.0');
+    fs.mkdirSync(cachePath, { recursive: true });
+    fs.writeFileSync(
+      path.join(cachePath, 'SKILL.md'),
+      `---\nname: ${slug}\ndescription: hub 技能\n---\n正文\n`,
+    );
+    const db = getDb();
+    // skill_definitions 行（registerInstalledPackage 的 INSERT OR REPLACE 同形状）
+    db.prepare(
+      `INSERT INTO skill_definitions (id, name, slug, version, description, allowed_tools, cache_path, tags)
+       VALUES (?, ?, ?, '1.0.0', 'hub 技能', '[]', ?, '[]')`,
+    ).run(`sd-${slug}`, slug, slug, cachePath);
+    // installed_packages 记账行（hub 前缀 + cache_path 非空 = 真实安装，M5.2 口径）
+    db.prepare(
+      `INSERT INTO installed_packages (id, item_id, item_type, slug, version, cache_path, checksum)
+       VALUES (?, ?, 'skill', ?, '1.0.0', ?, 'sha256:x')`,
+    ).run(`ip-${slug}`, `hub:${slug}`, slug, cachePath);
+  }
+
+  it('四种来源各经 setSkillCategory(<资源库 item id>, …) 记分类后 resource_list 全部读得到', async () => {
+    // 界面的唯一写入口：详情面板拿资源库行 id 走 resource:setSkillCategory——
+    // handler 先按资源库 id 规则反解出 (source, slug) 再进服务函数（ipc.handlers
+    // parseSkillResourceId 的同款两步；handler 本体要整套 Electron 桩，这里按同一
+    // 反解函数走同一条链）。
+    const setByItemId = (id: string, category: string): void => {
+      const parsed = typeof id === 'string' ? parseResourceId(id) : null;
+      if (parsed === null || parsed.type !== 'skill') throw new Error(`仅技能支持此操作：${id}`);
+      setSkillCategory(parsed.source, parsed.slug, category);
+    };
+
+    // ① 表单新建 → custom
+    createSkillFromForm({ name: 'Form Skill', description: '表单', body: '正文' });
+    // ② zip 导入 → custom
+    uploadSkillZip(zipArchive('zip-skill'), 'zip-skill.zip');
+    // ③ Git 导入 → custom
+    const gitTmp = path.join(tmpRoot, 'git-tmp');
+    fs.mkdirSync(gitTmp, { recursive: true });
+    const scan = await scanGitRepoSkills('https://github.com/obra/repo', {
+      fetchZip: async () => gitArchive('git-skill'),
+      tmpDir: gitTmp,
+    });
+    const imported = await importGitRepoSkills(scan.importId, {});
+    expect(imported.imported.map((s) => s.slug)).toEqual(['git-skill']);
+    // ④ hub 已装（安装端态夹具，见上）
+    seedHubInstalledSkill('hub-skill');
+
+    // item id 一律由 buildResourceId 生成（资源库给已装技能分配 id 的那个函数）
+    setByItemId(buildResourceId('custom', 'skill', 'form-skill'), '数据库');
+    setByItemId(buildResourceId('custom', 'skill', 'zip-skill'), '数据库');
+    setByItemId(buildResourceId('custom', 'skill', 'git-skill'), '数据库');
+    setByItemId(buildResourceId('hub', 'skill', 'hub-skill'), '数据库');
+
+    const r = (await executeResourceOp('list', { type: 'skills' }, wsId)) as {
+      skills: Array<{ slug: string; source: string; category: string }>;
+    };
+    const bySlug = new Map(r.skills.map((s) => [s.slug, s]));
+    expect(bySlug.get('form-skill')).toMatchObject({ source: 'custom', category: '数据库' });
+    expect(bySlug.get('zip-skill')).toMatchObject({ source: 'custom', category: '数据库' });
+    expect(bySlug.get('git-skill')).toMatchObject({ source: 'custom', category: '数据库' });
+    // hub 行的来源与分类键都必须是资源库口径（hub），不是 listInstalled 的 marketplace 标签
+    expect(bySlug.get('hub-skill')).toMatchObject({ source: 'hub', category: '数据库' });
   });
 });
 
@@ -438,6 +540,61 @@ description: 写结构化报告时使用
       .prepare("SELECT COUNT(*) AS n FROM skill_categories WHERE slug = 'blank-cat-skill'")
       .get() as { n: number };
     expect(blank.n).toBe(0);
+  });
+
+  // F2 修复波：模型给 create_skill 传 null 一律视同留空（不写行、不报错），
+  // 与三个界面入口的留空同口径——此前得到「分类名必须是字符串」
+  it('create_skill 传 category: null 视同留空：不报错、不写分类行', async () => {
+    const r = (await executeResourceOp(
+      'createSkill',
+      { slug: 'null-cat-skill', skillMd: md, category: null },
+      wsId,
+    )) as { slug: string };
+    expect(r.slug).toBe('null-cat-skill');
+    expect(fs.existsSync(path.join(getSkillsDir(), 'null-cat-skill', 'SKILL.md'))).toBe(true);
+    const row = getDb()
+      .prepare("SELECT COUNT(*) AS n FROM skill_categories WHERE slug = 'null-cat-skill'")
+      .get() as { n: number };
+    expect(row.n).toBe(0);
+  });
+
+  // F3 修复波：返回值带生效分类（与 resource_list 同一个读侧派生函数）——
+  // 建完报告不再可能说错分类；口径同步改对：留空沿用旧分类，不再说「未分类」
+  it('create_skill 结果带生效分类：显式分类即写值；整体省略不写行、沿用该 slug 此前的分类', async () => {
+    // 显式分类 → 结果 = trim 后的值
+    const r1 = (await executeResourceOp(
+      'createSkill',
+      { slug: 'cat-result', skillMd: md, category: '  数据库  ' },
+      wsId,
+    )) as { slug: string; name: string; category: string };
+    expect(r1.category).toBe('数据库');
+
+    // 整体省略 → 不写分类行（显式断言，台账 L109）；从没归类过 → 生效分类「未分类」
+    const r2 = (await executeResourceOp(
+      'createSkill',
+      { slug: 'cat-omitted', skillMd: md },
+      wsId,
+    )) as { category: string };
+    const omittedRow = getDb()
+      .prepare("SELECT COUNT(*) AS n FROM skill_categories WHERE slug = 'cat-omitted'")
+      .get() as { n: number };
+    expect(omittedRow.n).toBe(0);
+    expect(r2.category).toBe('未分类');
+
+    // 留空沿用旧行（R18）：该 slug 曾归「旧类」（删技能不删分类行）——重建时
+    // 留空不写行，结果里的生效分类是旧值而不是「未分类」
+    await executeResourceOp(
+      'createSkill',
+      { slug: 'cat-kept', skillMd: md, category: '旧类' },
+      wsId,
+    );
+    fs.rmSync(path.join(getSkillsDir(), 'cat-kept'), { recursive: true, force: true });
+    const r3 = (await executeResourceOp(
+      'createSkill',
+      { slug: 'cat-kept', skillMd: md },
+      wsId,
+    )) as { category: string };
+    expect(r3.category).toBe('旧类');
   });
 });
 

@@ -1,7 +1,7 @@
 // electron/tests/storage/migration-089-dispatch-chain-settle.test.ts
 //
 // 迁移 089 专项（存量派发链收口，spec 派发链摘出任务看板 P1 设计稿 §6）。锁什么：
-//   - 089 注册为末位迁移、链升序且无重复
+//   - 089 在册且链升序无重复（末位哨兵已随后续迁移移交）
 //   - 存量 origin='dispatch' 且 status='submitted' 的任务行 → completed
 //     （completed_at/accepted_at 回填 submitted_at），其 submitted 的 run →
 //     accepted 并补 ended_at；用户任务（origin='user'）一行不动

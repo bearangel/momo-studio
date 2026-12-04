@@ -10,9 +10,9 @@ import path from 'node:path';
 import {
   getSkillsDir,
   nameToSlug,
-  normalizeOptionalSkillCategory,
   type UploadedSkill,
 } from './zip-uploader';
+import { normalizeOptionalSkillCategory } from './category-rules';
 import { upsertSkillCategory } from '../storage/skill-categories/repo';
 import { logger } from '../logger';
 

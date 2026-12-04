@@ -227,7 +227,7 @@ describe('skill/content', () => {
     expect(readSkillContent(dir)).toMatchObject({ skillMd: exact, body: exact, truncated: true });
   });
 
-  it('截断不切在多字节字符中间：2 / 3 / 4 字节字符落在上限边界的每一种切法', () => {
+  it('截断不切在多字节字符中间：2 / 3 / 4 字节字符 × 边界后第 1–3 字节（2 字节字符只有前 2 组是边界切法，第 3 组为普通截断回归）', () => {
     for (const ch of ['é', '中', '😀']) {
       for (let inside = 1; inside <= 3; inside += 1) {
         // 上限边界落在这个字符的第 inside 个字节之后

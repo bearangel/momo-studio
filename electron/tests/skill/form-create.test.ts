@@ -106,6 +106,14 @@ describe('createSkillFromForm — 可选分类', () => {
     createSkillFromForm({ name: 'kept', description: 'd', body: 'v4', category: '   ' }, dir);
     expect(getSkillCategoryMap().get('custom:kept')).toBe('已有');
     expect(fs.readFileSync(path.join(dir, 'kept', 'SKILL.md'), 'utf-8')).toContain('v4');
+
+    // F2 修复波：null 与留空同口径——不报错、不动已有分类行
+    createSkillFromForm(
+      { name: 'kept', description: 'd', body: 'v5', category: null as unknown as string },
+      dir,
+    );
+    expect(getSkillCategoryMap().get('custom:kept')).toBe('已有');
+    expect(fs.readFileSync(path.join(dir, 'kept', 'SKILL.md'), 'utf-8')).toContain('v5');
   });
 
   it('非法分类名：校验先于写盘（新 slug 不建目录；已有目录不被清空；无分类行）', () => {

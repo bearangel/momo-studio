@@ -16,12 +16,13 @@
 // resource:registryList（momo-hub 弹窗通道），未装远端条目不混入本列表。
 
 import { fetchCatalog } from '../marketplace/client';
-import { listInstalled as listInstalledSkills } from '../skill/zip-uploader';
+import { listInstalled as listInstalledSkills, type InstalledSkill } from '../skill/zip-uploader';
 import { applySkillCategories } from '../skill/category-rules';
 import { loadSkillCategoryDeps } from '../skill/category';
 import { listBuiltinResources } from './builtin';
 import { listCustomResources } from './custom';
 import { listHubCatalogResources, listHubInstalledResources } from './hub-install';
+import { isHubInstallAccounted } from './hub/ownership';
 import { listPluginResourceRows } from '../plugin/resources';
 import { dedupePluginLocalCopies } from './plugin-dedup';
 import {
@@ -29,8 +30,24 @@ import {
   parseResourceId,
   type ResourceFilter,
   type ResourceItem,
+  type ResourceSource,
 } from './types';
 import { logger } from '../logger';
+
+/**
+ * 已装技能行（zip-uploader listInstalled）→ 资源库给它的来源标签（F1 修复波）。
+ *
+ * listInstalled 的 marketplace 行一律来自 skill_definitions 表——而 hub 已装技能
+ * 走的也是这张表（installPackage 全链复用），真实来源要看 installed_packages 记账：
+ * `hub:<slug>` 且 cache_path 非空 = 真从 hub 装过（isHubInstallAccounted 单源，
+ * 与 listHubCatalogResources 兜底行同一条判定）。资源库行 id / 详情面板写分类的
+ * 键都按本函数的来源走——消费方（resource_list 等）不得直接用 listInstalled 的
+ * marketplace 标签拼 `${source}:${slug}`，否则 hub 已装技能的分类永远查不到。
+ */
+export function installedSkillLibrarySource(row: InstalledSkill): ResourceSource {
+  if (row.source === 'marketplace' && isHubInstallAccounted('skill', row.slug)) return 'hub';
+  return row.source;
+}
 
 export async function listResources(filter?: ResourceFilter): Promise<ResourceItem[]> {
   const needCatalog = !filter?.source || filter.source === 'builtin';

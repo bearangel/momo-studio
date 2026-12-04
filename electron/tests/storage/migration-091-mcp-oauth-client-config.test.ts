@@ -3,7 +3,7 @@
 // 迁移 091 专项（MCP OAuth 预注册客户端，spec docs/specs/2026-11-30-mcp-oauth-static-client-discovery-design.md）：
 // mcp_definitions + oauth_client_json、oauth_connections + registered_redirect_uri（均 nullable TEXT）。
 // 锁什么：
-//   - 091 已注册进 MIGRATIONS：version=91（末位哨兵）、链升序完整
+//   - 091 已注册进 MIGRATIONS：version=91 在册、链升序完整（末位哨兵已随后续迁移移交）
 //   - 090 终态库上的存量行升级后两列均 NULL（旧行零回填兼容——store 的插入缺省
 //     路径测不出这一点，必须在迁移层裸 SQL 造存量行验证）
 //   - 两张表都有新列

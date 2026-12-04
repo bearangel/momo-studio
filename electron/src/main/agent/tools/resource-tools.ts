@@ -104,7 +104,7 @@ export class ResourceTools implements ToolModule {
       {
         name: 'create_skill',
         description:
-          '安装技能（SKILL.md 全文入参，frontmatter 须含 name/description；slug 显式必填，小写字母数字连字符）。可选 references 附属文件；可选 category：技能归属的分类名（如“数据库”“superpowers”），留空则为未分类。同名已装会拒绝。格式见 create-skill 技能。',
+          '安装技能（SKILL.md 全文入参，frontmatter 须含 name/description；slug 显式必填，小写字母数字连字符）。可选 references 附属文件；可选 category：技能归属的分类名（如“数据库”“superpowers”）。问清归属：这个技能属于哪个分类；留空 = 不改动这个 slug 此前的分类（从没归类过时为「未分类」）。同名已装会拒绝。返回的 category 是生效分类，建完报告分类时以它为准。格式见 create-skill 技能。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -112,7 +112,7 @@ export class ResourceTools implements ToolModule {
             skillMd: { type: 'string', description: 'SKILL.md 全文（含 frontmatter）' },
             category: {
               type: 'string',
-              description: '可选：技能归属的分类名（如“数据库”“superpowers”），留空则为未分类',
+              description: '可选：技能归属的分类名（如“数据库”“superpowers”）；留空 = 不改动这个 slug 此前的分类（从没归类过时为「未分类」）',
             },
             references: {
               type: 'array',

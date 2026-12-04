@@ -4,6 +4,7 @@
 import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
+import { SkillRegistry } from '../../src/main/skill/registry';
 
 const SKILLS_ROOT = path.join(__dirname, '../../resources/skills');
 const SLUGS = ['create-agent', 'create-skill', 'create-mcp', 'build-team'] as const;
@@ -41,8 +42,37 @@ describe('builtin 资源创建技能', () => {
     expect(md).toContain('原样传');
     expect(md).toContain('新名字即新分类');
     expect(md).toContain('resource_list');
-    expect(md).toContain('用户没指定才留空');
-    expect(md).not.toContain('打不中已有分类');
+    expect(md).toContain('type=skills');
+    // F3 修复波口径：留空沿用旧分类（旧句「用户没指定才留空 = 未分类」不得回潮）
+    expect(md).toContain('留空 = 不改动这个 slug 此前的分类');
+    expect(md).toContain('从没归类过时为「未分类」');
+    expect(md).not.toContain('用户没指定才留空');
+    expect(md).not.toContain('留空 = 未分类');
+  });
+
+  // F3 修复波（规格 §6.2 字面要求，台账 L116）：「问清归属」逐字在场，且带
+  // 「用户没说归属，就在复述时问一句」的补充；ALWAYS 行的「建完报告…与分类」
+  // 有结果字段兜底（create_skill 返回生效分类）
+  it('create-skill 问清归属纪律在场（复述确认步骤）', () => {
+    const md = fs.readFileSync(path.join(SKILLS_ROOT, 'create-skill/SKILL.md'), 'utf-8');
+    expect(md).toContain('问清归属：这个技能属于哪个分类');
+    expect(md).toContain('用户没说归属，就在复述时问一句');
+    // ALWAYS 行锁（台账 L115）：建完报告带分类——结果字段生效后这句有真实依据
+    expect(md).toContain('建完报告 slug、触发场景与分类');
+  });
+
+  // F3 修复波（机制断言）：改内置技能册文件后，已「入库」的副本会随之更新——
+  // builtin 技能没有 DB 副本（skill_definitions 表是 marketplace 安装专用），每个
+  // 运行时子进程 buildRuntimeContext 时经 SkillRegistry.register 从
+  // resolveBuiltinSkillsDir 现读现注册（spawn-helpers.resolveSkillSlugs 双源回退的
+  // 第 2 源）。本用例按真实链路（文件 → register → loadFull）断言新句子已可被
+  // agent 读到；文件回退为旧文案时本用例红。
+  it('create-skill 经 SkillRegistry 从内置目录现读现注册（改文件即生效，无入库副本）', () => {
+    const registry = new SkillRegistry();
+    registry.register(path.join(SKILLS_ROOT, 'create-skill'));
+    expect(registry.has('create-skill')).toBe(true);
+    expect(registry.loadFull('create-skill')).toContain('问清归属');
+    expect(registry.loadFull('create-skill')).toContain('留空 = 不改动这个 slug 此前的分类');
   });
 
   it('create-agent model 块必填纪律在场（回归锁：模板注释曾标「建议位」致 agent 省略整块、create_agent 两次失败）', () => {

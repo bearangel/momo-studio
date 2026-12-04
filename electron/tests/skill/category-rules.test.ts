@@ -1,18 +1,18 @@
 // electron/tests/skill/category-rules.test.ts
 //
-// 技能分类规则（技能库界面优化设计 2026-12-04 §6.1）——纯函数单测，零 IO、零 mock：
+// 技能分类规则（技能库界面优化设计 2026-12-04 §6.1）单测：
 //   - normalizeSkillCategory（分类名的唯一校验点）：trim；全空白 / 超 40 码点 / 含换行、
 //     制表符等控制字符抛中文错误；非字符串输入同样抛中文错误（IPC 入参不保证类型）
+//   - normalizeOptionalSkillCategory（留空归一，F2 修复波落位规则模块）：null 视同留空
 //   - 缺省规则：用户值 > 插件名 > 系统预置 > 未分类
 //   - applySkillCategories：只动已安装的技能行，就地写 skillCategory
 //   - 叶子约束：category-rules.ts 只有 import type（硬要求——zip-uploader / form-create /
 //     git-import 与 locate 的引用关系会让带依赖的版本成环）
+// 上面的纯函数段零 IO；文件级三处 vi.mock 桩的是进程边界（locate 读盘 / 广播推窗 /
+// 日志），为末尾的 setSkillCategory 段服务——该段夹具是真实迁移链 + 真实分类 repo。
 //
 // 编排层 loadSkillCategoryDeps（读分类表 + 插件技能清单）经 listResources 端到端测——
 // 见 tests/resource/library.test.ts「技能分类读侧」。
-//
-// 本文件末尾的 setSkillCategory 不是纯函数：夹具是真实迁移链 + 真实分类 repo，
-// 只桩两处进程边界——locateSkillDir（读磁盘）与 broadcastResourceChanged（推窗口）。
 vi.mock('../../src/main/skill/locate', () => ({ locateSkillDir: vi.fn() }));
 vi.mock('../../src/main/resource/changed-emit', () => ({ broadcastResourceChanged: vi.fn() }));
 vi.mock('../../src/main/logger', () => ({
@@ -29,6 +29,7 @@ import {
   SKILL_CATEGORY_UNCATEGORIZED,
   applySkillCategories,
   defaultSkillCategory,
+  normalizeOptionalSkillCategory,
   normalizeSkillCategory,
   resolveSkillCategory,
   type SkillCategoryDeps,
@@ -82,6 +83,24 @@ describe('normalizeSkillCategory', () => {
     for (const bad of [undefined, null, 42, {}]) {
       expect(() => normalizeSkillCategory(bad as unknown as string)).toThrow(/分类/);
     }
+  });
+});
+
+// ── F2 修复波：留空归一 helper 落位在规则模块（唯一校验点），null 视同留空 ──────
+// 四入口（create_skill / zip / Git / 表单）的「留空」口径此前不一致：模型给
+// create_skill 传 null 会得到「分类名必须是字符串」，界面三入口的留空都是不写行。
+describe('normalizeOptionalSkillCategory', () => {
+  it('null / undefined / 空串 / 纯空白一律视为留空（返回 undefined = 不写分类行）', () => {
+    expect(normalizeOptionalSkillCategory(null)).toBeUndefined();
+    expect(normalizeOptionalSkillCategory(undefined)).toBeUndefined();
+    expect(normalizeOptionalSkillCategory('')).toBeUndefined();
+    expect(normalizeOptionalSkillCategory('   ')).toBeUndefined();
+  });
+
+  it('非空值过唯一校验点：trim 后原样返回；非字符串仍抛中文错误', () => {
+    expect(normalizeOptionalSkillCategory('  数据库  ')).toBe('数据库');
+    expect(() => normalizeOptionalSkillCategory(42 as unknown as string)).toThrow(/分类/);
+    expect(() => normalizeOptionalSkillCategory('坏\n名')).toThrow(/分类/);
   });
 });
 

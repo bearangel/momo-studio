@@ -301,13 +301,13 @@ export function registerResourceHandlers(): void {
   // renderer 经 preload 用 Uint8Array 传输（contextBridge 里 Node Buffer 跨 IPC
   // structured clone 会损坏），main 收到后转回 Buffer。第三参可选分类（2026-12-04）：
   // 留空 = 不改动已有分类，非空由 uploadSkillZip 内统一校验。
+  // 本通道不广播 resource:changed（uploadSkillZip 无广播；renderer 拿到返回后经
+  // onSuccess 主动重拉列表——文件头曾写「统一触发广播」与事实不符，修复波改正）。
   ipcMain.handle(
     'resource:uploadSkill',
     async (_evt, data: Uint8Array | Buffer, filename: string, category?: string) => {
       const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data);
-      const uploaded = uploadSkillZip(buffer, filename, category);
-      // skill 虽不入 P2P 目录（2.1 排除），仍统一触发广播保持 custom 写通道行为一致
-      return uploaded;
+      return uploadSkillZip(buffer, filename, category);
     },
   );
 
@@ -327,9 +327,10 @@ export function registerResourceHandlers(): void {
   );
 
   // P2.6：第二阶段——按 importId 一次性消费 tmp，逐 skill 幂等/覆盖落盘，返回
-  // { imported, failures }（单条失败不中断）。await 之后才广播：失败 reject 时
-  // 不广播旧目录（与 registerMcp/uploadSkill 同语义）。第二参可选分类
-  //（2026-12-04）：deps 固定空对象，分类由服务函数统一校验。
+  // { imported, failures }（单条失败不中断）。本通道不广播 resource:changed
+  // （importGitRepoSkills 无广播；renderer 全成功走 installNotice 横幅 + onSuccess
+  // 重拉，失败留窗手动处理——此处注释曾写「await 之后才广播」与事实不符，修复波
+  // 改正）。第二参可选分类（2026-12-04）：deps 固定空对象，分类由服务函数统一校验。
   ipcMain.handle(
     'resource:importGitRepoSkills',
     async (_evt, importId: string, category?: string) => {

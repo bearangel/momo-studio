@@ -1081,6 +1081,18 @@ describe('registerResourceHandlers', () => {
       expect(setSkillCategory).toHaveBeenCalledWith('custom', 'xlsx', null);
     });
 
+    // F5 修复波（裁定 L163 依赖的前提锁）：handler 在写库前没有任何 await——
+    // IPC 按到达顺序同步写，连续两次改分类的终值 = 最后一次。锁法：调用 handler
+    // 后刻意不 await，立刻断言 setSkillCategory 已被调（写库前若有人插入 await，
+    // 本用例即红）。
+    it('写前同步：handler 被调用后 setSkillCategory 同步已执行（调用后不 await 立即断言）', async () => {
+      const handler = getHandler('resource:setSkillCategory');
+      const pending = handler({}, 'custom-skill-sync-lock', '同步');
+      expect(setSkillCategory).toHaveBeenCalledTimes(1);
+      expect(setSkillCategory).toHaveBeenCalledWith('custom', 'sync-lock', '同步');
+      await pending;
+    });
+
     it('getSkillContent：非技能 id / 定位与候选都拿不到 → 中文错误', async () => {
       const handler = getHandler('resource:getSkillContent');
       await expect(handler({}, 'custom-agent-uuid1')).rejects.toThrow(/仅技能支持此操作/);

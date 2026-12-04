@@ -30,20 +30,14 @@ import { logger } from '../logger';
 import { isBundledRuntime } from '../util/bundled-runtime';
 import { getDb } from '../storage/db';
 import { listAllPluginSkills } from '../plugin/assembly';
-import { normalizeSkillCategory } from './category-rules';
+import { normalizeOptionalSkillCategory } from './category-rules';
 import { upsertSkillCategory } from '../storage/skill-categories/repo';
 
 /**
- * 三个创建入口（表单 / zip / Git）共用的可选分类归一：
- * 留空（undefined / 空串 / 全空白）= 调用方没有填，返回 undefined——不写分类行，
- * 也不删已有行。非空值一律过 normalizeSkillCategory（分类名唯一校验点；非字符串
- * 入参也由它抛中文错误，这里不能先 .trim()）。
+ * 三个创建入口（表单 / zip / Git）共用的可选分类归一 normalizeOptionalSkillCategory
+ * 自 F2 修复波起住在 ./category-rules（规则唯一校验点，零依赖叶子）——本模块按需
+ * import，不再本地定义、也不转发导出。
  */
-export function normalizeOptionalSkillCategory(raw: string | undefined): string | undefined {
-  if (raw === undefined) return undefined;
-  if (typeof raw === 'string' && raw.trim() === '') return undefined;
-  return normalizeSkillCategory(raw);
-}
 
 /** 技能 zip 落盘成功后的全局池内重配置（T6 触发源第二批）：技能内容经 spawn 注入
  *  AGENT_CONFIG，在线成员经 reconfigureAllRunningMembers 池内换芯下一轮生效——
@@ -321,10 +315,19 @@ export function uploadSkillZip(
       reconfigureAfterZipWrite(writtenSlugs);
     }
     // 分类落库（任务 5）：对象是「抛错前已推入结果数组」的技能，正常结束走同一段；
-    // 留空整段跳过（不改动已有分类行）
+    // 留空整段跳过（不改动已有分类行）。逐 slug 包一层只告警的 try / catch
+    //（F4 / 台账 L89 评审裁定）：记分类失败（库不可用等）只在日志留痕——安装本身
+    // 已成功，循环先抛出的原始异常必须原样冒给调用方，不得被 DB 写失败盖掉。
     if (normalizedCategory !== undefined) {
       for (const result of results) {
-        upsertSkillCategory('custom', result.slug, normalizedCategory);
+        try {
+          upsertSkillCategory('custom', result.slug, normalizedCategory);
+        } catch (err) {
+          logger.warn('Skill zip 上传后的分类写入失败（安装已成功）', {
+            slug: result.slug,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
     }
   }

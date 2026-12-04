@@ -14,10 +14,10 @@ import {
   getSkillsDir,
   isIgnoredEntry,
   nameToSlug,
-  normalizeOptionalSkillCategory,
   parseFrontmatter,
   type UploadedSkill,
 } from './zip-uploader';
+import { normalizeOptionalSkillCategory } from './category-rules';
 import { upsertSkillCategory } from '../storage/skill-categories/repo';
 
 /** git 导入落盘成功后的全局池内重配置（T6 触发源第二批）：技能内容经 spawn 注入
