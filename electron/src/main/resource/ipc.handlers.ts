@@ -45,9 +45,10 @@ import { emitPluginEvent } from '../plugin/event-sources';
 //     落库 source='custom' 后复用 library 的 custom 映射取回 ResourceItem 返回。
 //
 // 广播口径：resource:changed 全窗口广播只在两处发出——setSkillCategory（按已装技能
-// 改分类，skill/category.ts）与 agent 自改资源（resource-ops-bridge）。本文件的写通道
-// （registerMcp / uploadSkill / createSkill / importGitRepoSkills）均不广播，写后刷新
-// 由 renderer 在成功回调里主动重拉列表（上传 / Git 导入 / MCP 注册的 onSuccess）。
+// 改分类，skill/category.ts）与 agent 自改资源（resource-ops-bridge）；本文件的
+// resource:setSkillCategory 通道即经前者广播。创建类写通道（registerMcp / uploadSkill /
+// createSkill / importGitRepoSkills）的 handler 自身不发起广播，创建成功后由 renderer
+// 经 onSuccess 主动重拉列表（上传 / Git 导入 / MCP 注册）。
 //
 
 import { randomUUID } from 'node:crypto';

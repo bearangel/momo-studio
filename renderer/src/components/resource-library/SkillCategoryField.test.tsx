@@ -258,7 +258,7 @@ describe('SkillCategoryField', () => {
     expect(screen.getByRole('listbox')).toBeTruthy();
   });
 
-  it('编辑中点叉号：草稿被清、onClear 被调、输入框随父层回空、高亮归零（Enter 提交首项）', () => {
+  it('编辑中点叉号：草稿被清、onClear 被调、输入框随父层回空、高亮置无 → 直接 Enter 不提交（↓ 后 Enter 才提交首项）', () => {
     const onClear = vi.fn();
     render(<ControlledHarness onClear={onClear} />);
     const input = screen.getByRole('textbox') as HTMLInputElement;
@@ -269,9 +269,20 @@ describe('SkillCategoryField', () => {
     expect(onClear).toHaveBeenCalledTimes(1);
     // 父层清空 value、草稿也已清 → 输入框为空
     expect(input.value).toBe('');
-    // 高亮已归零：Enter 提交的是首项「数据库」而不是残留高亮位上的项
+    // 叉号后高亮置「无」（M1 微调轮）：清掉的是值不是输入——不得残留旧高亮位，
+    // 也不落首项（值已回空，与「无输入的 Enter 不改分类」同口径）
+    expect(options().some((o) => o.getAttribute('aria-selected') === 'true')).toBe(false);
+    // 直接 Enter：无高亮 → 只收起、不提交（输入框仍是空值）
     fireEvent.keyDown(input, { key: 'Enter' });
-    expect(input.value).toBe('数据库');
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(input.value).toBe('');
+    // ↓ 重开（无草稿 → 无高亮），再 ↓ 从无高亮到首项，此时 Enter 才提交首项
+    fireEvent.keyDown(input, { key: 'ArrowDown' }); // 重开，不移动
+    expect(options().some((o) => o.getAttribute('aria-selected') === 'true')).toBe(false);
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(options()[0]!.getAttribute('aria-selected')).toBe('true');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(input.value).toBe('数据库'); // 父层回写
     expect(screen.queryByText(/新建「/)).toBeNull();
   });
 
@@ -749,5 +760,59 @@ describe('SkillCategoryField — 弹窗 Esc 协作与 disabled（任务 14b）',
     expect(input).toBeDisabled();
     fireEvent.keyDown(input, { key: 'Escape' });
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ── M2 微调轮：无草稿时高亮始终跟随 value ──────────────────────────────────
+// 此前展开时高亮一次性写入 state：展开期间 candidates 变化（后台 resource:changed
+// 重拉、父层回写）后 Math.min 把高亮钳到别的候选上，Enter 提交的就不再是 value。
+// 修法：无草稿且未导航时高亮按当前候选派生（value 位置，不在则无高亮）；显式位置
+// 只在输入归零与方向键移动后存在。
+describe('SkillCategoryField — 无草稿高亮跟随 value（M2 微调轮）', () => {
+  it('展开期间候选变化（父层重拉）：value 从候选里消失 → 高亮跟随消失 → Enter 只收起不提交', () => {
+    const onChange = vi.fn();
+    const view = render(
+      <SkillCategoryField value="数据库" onChange={onChange} candidates={CANDIDATES} />,
+    );
+    const input = screen.getByRole('textbox') as HTMLInputElement;
+    fireEvent.focus(input);
+    expect(options().find((o) => o.textContent === '数据库')!.getAttribute('aria-selected')).toBe(
+      'true',
+    );
+    // 重拉后「数据库」分类没了（父层传入更短的候选，value 本身不动）
+    view.rerender(
+      <SkillCategoryField value="数据库" onChange={onChange} candidates={['superpowers']} />,
+    );
+    expect(options().some((o) => o.getAttribute('aria-selected') === 'true')).toBe(false);
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(screen.queryByRole('listbox')).toBeNull();
+    expect(input.value).toBe('数据库'); // 输入框回到 value
+  });
+
+  it('展开期间候选变化：value 仍在候选里但位置后移 → 高亮跟着挪到 value 的新位置', () => {
+    const view = render(
+      <SkillCategoryField
+        value="数据库"
+        onChange={vi.fn()}
+        candidates={['数据库', 'superpowers', 'Office Pro']}
+      />,
+    );
+    const input = screen.getByRole('textbox') as HTMLInputElement;
+    fireEvent.focus(input);
+    expect(options()[0]!.getAttribute('aria-selected')).toBe('true');
+    // 重拉后候选重排，value 挪到末位——高亮跟随，不留在首项
+    view.rerender(
+      <SkillCategoryField
+        value="数据库"
+        onChange={vi.fn()}
+        candidates={['superpowers', 'Office Pro', '数据库']}
+      />,
+    );
+    expect(options()[2]!.getAttribute('aria-selected')).toBe('true');
+    expect(options()[0]!.getAttribute('aria-selected')).toBe('false');
+    // 导航不受影响：↓ 从 value 的新位置往下走
+    fireEvent.keyDown(input, { key: 'ArrowDown' });
+    expect(options()[0]!.getAttribute('aria-selected')).toBe('true'); // 末项循环回首项
   });
 });
