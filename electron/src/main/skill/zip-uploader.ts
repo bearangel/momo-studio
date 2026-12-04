@@ -30,6 +30,20 @@ import { logger } from '../logger';
 import { isBundledRuntime } from '../util/bundled-runtime';
 import { getDb } from '../storage/db';
 import { listAllPluginSkills } from '../plugin/assembly';
+import { normalizeSkillCategory } from './category-rules';
+import { upsertSkillCategory } from '../storage/skill-categories/repo';
+
+/**
+ * 三个创建入口（表单 / zip / Git）共用的可选分类归一：
+ * 留空（undefined / 空串 / 全空白）= 调用方没有填，返回 undefined——不写分类行，
+ * 也不删已有行。非空值一律过 normalizeSkillCategory（分类名唯一校验点；非字符串
+ * 入参也由它抛中文错误，这里不能先 .trim()）。
+ */
+export function normalizeOptionalSkillCategory(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw === 'string' && raw.trim() === '') return undefined;
+  return normalizeSkillCategory(raw);
+}
 
 /** 技能 zip 落盘成功后的全局池内重配置（T6 触发源第二批）：技能内容经 spawn 注入
  *  AGENT_CONFIG，在线成员经 reconfigureAllRunningMembers 池内换芯下一轮生效——
@@ -160,8 +174,17 @@ export function resolveBuiltinSkillsDir(): string {
  *
  * 每个 skill 独立做 SHA256 幂等判断：同 hash 跳过，不同 hash 覆盖。
  * 因此批量场景（模式 C）下部分 skill 可能跳过、部分覆盖，结果数组记录全部处理结果。
+ *
+ * category 可选（任务 5）：留空 = 不改动已有分类；非空先校验（先于解压/写盘），
+ * 落库在 finally 里覆盖抛错前已推入结果数组的技能。
  */
-export function uploadSkillZip(buffer: Buffer, filename: string): UploadedSkill[] {
+export function uploadSkillZip(
+  buffer: Buffer,
+  filename: string,
+  category?: string,
+): UploadedSkill[] {
+  // 分类名校验先于解压/写盘：非法名时文件与分类表零变化
+  const normalizedCategory = normalizeOptionalSkillCategory(category);
   const zip = new AdmZip(buffer);
   const allEntries = zip.getEntries();
 
@@ -296,6 +319,13 @@ export function uploadSkillZip(buffer: Buffer, filename: string): UploadedSkill[
     // 写成功（含部分落盘）→ 全部在线成员池内重配置；至少一个 skill 实际落盘才发
     if (writtenSlugs.length > 0) {
       reconfigureAfterZipWrite(writtenSlugs);
+    }
+    // 分类落库（任务 5）：对象是「抛错前已推入结果数组」的技能，正常结束走同一段；
+    // 留空整段跳过（不改动已有分类行）
+    if (normalizedCategory !== undefined) {
+      for (const result of results) {
+        upsertSkillCategory('custom', result.slug, normalizedCategory);
+      }
     }
   }
 

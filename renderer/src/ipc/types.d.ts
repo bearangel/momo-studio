@@ -1288,6 +1288,8 @@ export interface SkillCreateInput {
   name: string;
   description: string;
   body: string;
+  /** 可选分类：留空 = 不改动已有分类；新技能留空由主进程派生「未分类」 */
+  category?: string;
 }
 
 /**

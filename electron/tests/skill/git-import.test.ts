@@ -42,6 +42,8 @@ import AdmZip from 'adm-zip';
 import {
   buildArchiveUrl, scanGitRepoSkills, importGitRepoSkills,
 } from '../../src/main/skill/git-import';
+import { closeDb, runMigrations } from '../../src/main/storage/db';
+import { getSkillCategoryMap } from '../../src/main/storage/skill-categories/repo';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-git-import-${Date.now()}`);
 const skillsDir = path.join(tmpRoot, 'skills');
@@ -92,8 +94,17 @@ const SUPERPOWERS_LIKE = {
   'superpowers-main/skills/.DS_Store': '垃圾',
 };
 
-beforeEach(() => { fs.mkdirSync(tmpRoot, { recursive: true }); });
-afterEach(() => { fs.rmSync(tmpRoot, { recursive: true, force: true }); });
+// 分类落库（任务 5）需要真实迁移链：库落在注入的 tmpRoot 下，不碰真实用户目录。
+beforeEach(() => {
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  process.env.AP_USER_DATA_DIR = tmpRoot;
+  runMigrations();
+});
+afterEach(() => {
+  closeDb();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  delete process.env.AP_USER_DATA_DIR;
+});
 
 describe('buildArchiveUrl — host 适配与 URL 归一（D1/D6）', () => {
   it('github → codeload HEAD；尾斜杠 / .git 后缀 / www 前缀均归一', () => {
@@ -340,5 +351,83 @@ describe('git 导入 — 写成功接全局池内重配置（T6）', () => {
     expect(imp2.imported.map((s) => s.slug)).toEqual(['beta']); // imported 含幂等命中项
     await new Promise((r) => setTimeout(r, 20)); // flush 后台微任务
     expect(mockReconfigureAll).not.toHaveBeenCalled();
+  });
+});
+
+// ─── 可选分类（任务 5）──────────────────────────────────────────────────────
+// 语义三处统一：留空（undefined / 空串 / 全空白）= 不改动已有分类；新技能留空
+// 由读侧派生「未分类」。分类名校验发生在消费导入会话之前——非法名时会话保持
+// 有效，用户可带正确分类重试。夹具走真实迁移链 + 真实分类 repo。
+describe('git 导入 — 可选分类', () => {
+  const scanOnce = (archive: Buffer) =>
+    scanGitRepoSkills('https://github.com/obra/superpowers', {
+      fetchZip: async () => archive,
+      tmpDir: tmpRoot,
+    });
+
+  it('imported 全部记分类（同 hash 跳过的也记）；留空不动已有分类', async () => {
+    const archive = makeArchive({
+      'superpowers-main/skills/cat-a/SKILL.md': SKILL_MD('Cat A', 'a'),
+      'superpowers-main/skills/cat-b/SKILL.md': SKILL_MD('Cat B', 'b'),
+    });
+
+    const s1 = await scanOnce(archive);
+    const r1 = await importGitRepoSkills(s1.importId, { skillsDir }, '归类');
+    expect(r1.imported.map((s) => s.slug).sort()).toEqual(['cat-a', 'cat-b']);
+    expect(getSkillCategoryMap().get('custom:cat-a')).toBe('归类');
+    expect(getSkillCategoryMap().get('custom:cat-b')).toBe('归类');
+
+    // 同内容重扫重导（两个都命中幂等跳过）→ imported 仍含它们，分类照常更新
+    const s2 = await scanOnce(archive);
+    const r2 = await importGitRepoSkills(s2.importId, { skillsDir }, '新归类');
+    expect(r2.imported.map((s) => s.slug).sort()).toEqual(['cat-a', 'cat-b']);
+    expect(getSkillCategoryMap().get('custom:cat-a')).toBe('新归类');
+    expect(getSkillCategoryMap().get('custom:cat-b')).toBe('新归类');
+
+    // 留空（缺省 / 全空白）→ 不动已有分类行
+    const s3 = await scanOnce(archive);
+    await importGitRepoSkills(s3.importId, { skillsDir });
+    const s4 = await scanOnce(archive);
+    await importGitRepoSkills(s4.importId, { skillsDir }, '   ');
+    expect(getSkillCategoryMap().get('custom:cat-a')).toBe('新归类');
+    expect(getSkillCategoryMap().get('custom:cat-b')).toBe('新归类');
+  });
+
+  it('failures 里的技能不记分类', async () => {
+    const s = await scanOnce(
+      makeArchive({
+        'superpowers-main/skills/cat-fail/SKILL.md': SKILL_MD('Cat Fail', 'f'),
+      }),
+    );
+    // skillsDir 指向一个文件 → 每个 skill 落盘必失败（failures 非空、imported 空）
+    const blockedDir = path.join(tmpRoot, 'blocked-skills');
+    fs.writeFileSync(blockedDir, '不是目录');
+
+    const imp = await importGitRepoSkills(s.importId, { skillsDir: blockedDir }, '归类');
+    expect(imp.imported).toEqual([]);
+    expect(imp.failures.map((f) => f.slug)).toEqual(['cat-fail']);
+    expect(getSkillCategoryMap().size).toBe(0);
+  });
+
+  it('非法分类名：抛错且导入会话不被消费（可带正确分类重试）', async () => {
+    const s = await scanOnce(
+      makeArchive({
+        'superpowers-main/skills/cat-retry/SKILL.md': SKILL_MD('Cat Retry', 'r'),
+      }),
+    );
+
+    await expect(
+      importGitRepoSkills(s.importId, { skillsDir }, '字'.repeat(41)),
+    ).rejects.toThrow(/分类/);
+    // 会话仍有效：tmp zip 未被清理（校验发生在 IMPORT_SESSIONS.delete 之前）
+    expect(fs.existsSync(path.join(tmpRoot, `git-import-${s.importId}.zip`))).toBe(true);
+    // 校验先于落盘：目录与分类表零写入
+    expect(fs.existsSync(path.join(skillsDir, 'cat-retry'))).toBe(false);
+    expect(getSkillCategoryMap().size).toBe(0);
+
+    // 带正确分类重试成功
+    const imp = await importGitRepoSkills(s.importId, { skillsDir }, '正确类');
+    expect(imp.imported.map((x) => x.slug)).toEqual(['cat-retry']);
+    expect(getSkillCategoryMap().get('custom:cat-retry')).toBe('正确类');
   });
 });

@@ -7,16 +7,26 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { getSkillsDir, nameToSlug, type UploadedSkill } from './zip-uploader';
+import {
+  getSkillsDir,
+  nameToSlug,
+  normalizeOptionalSkillCategory,
+  type UploadedSkill,
+} from './zip-uploader';
+import { upsertSkillCategory } from '../storage/skill-categories/repo';
 import { logger } from '../logger';
 
 export interface SkillCreateInput {
   name: string;
   description: string;
   body: string;
+  /** 可选分类：留空 = 不改动已有分类；新技能留空由读侧派生「未分类」 */
+  category?: string;
 }
 
 export function createSkillFromForm(input: SkillCreateInput, skillsDir: string = getSkillsDir()): UploadedSkill {
+  // 分类名校验先于任何写盘（含下面清空旧目录）：非法名时目录与分类表零变化
+  const category = normalizeOptionalSkillCategory(input.category);
   if (!input.name.trim()) throw new Error('name 不能为空');
   if (!input.description.trim()) throw new Error('description 不能为空');
   if (!input.body.trim()) throw new Error('正文不能为空');
@@ -35,6 +45,9 @@ export function createSkillFromForm(input: SkillCreateInput, skillsDir: string =
     path.join(targetDir, '.sha256'),
     crypto.createHash('sha256').update(content, 'utf-8').digest('hex'),
   );
+  // 文件已落盘、技能一定存在：直接写分类行（轻量路径，不经 setSkillCategory 的
+  // 存在性校验与广播；也避开 category → locate → zip-uploader 那条成环链）
+  if (category !== undefined) upsertSkillCategory('custom', slug, category);
   logger.info('Skill 表单创建成功', { slug });
   return { slug, name: input.name, description: input.description };
 }

@@ -10,7 +10,15 @@ import path from 'node:path';
 import AdmZip from 'adm-zip';
 import { logger } from '../logger';
 import { resolveTmpDir } from '../paths';
-import { getSkillsDir, isIgnoredEntry, nameToSlug, parseFrontmatter, type UploadedSkill } from './zip-uploader';
+import {
+  getSkillsDir,
+  isIgnoredEntry,
+  nameToSlug,
+  normalizeOptionalSkillCategory,
+  parseFrontmatter,
+  type UploadedSkill,
+} from './zip-uploader';
+import { upsertSkillCategory } from '../storage/skill-categories/repo';
 
 /** git 导入落盘成功后的全局池内重配置（T6 触发源第二批）：技能内容经 spawn 注入
  *  AGENT_CONFIG，在线成员经 reconfigureAllRunningMembers 池内换芯下一轮生效。
@@ -199,10 +207,18 @@ export async function scanGitRepoSkills(
   return { importId, skills };
 }
 
+/**
+ * 消费扫描会话并落盘。category 可选（任务 5）：留空 = 不改动已有分类。
+ * 分类名校验先于 IMPORT_SESSIONS.delete——非法名时会话保持有效，用户可带
+ * 正确分类重试；循环结束后只给 imported 里的 slug 记分类（含同 hash 跳过的），
+ * failures 里的不记。
+ */
 export async function importGitRepoSkills(
   importId: string,
   deps: { skillsDir?: string } = {},
+  category?: string,
 ): Promise<{ imported: UploadedSkill[]; failures: Array<{ slug: string; reason: string }> }> {
+  const normalizedCategory = normalizeOptionalSkillCategory(category);
   const session = IMPORT_SESSIONS.get(importId);
   if (!session) throw new Error('导入会话已失效，请重新扫描');
   IMPORT_SESSIONS.delete(importId);
@@ -255,6 +271,13 @@ export async function importGitRepoSkills(
         writtenSlugs.push(root.slug);
       } catch (err) {
         failures.push({ slug: root.slug, reason: err instanceof Error ? err.message : String(err) });
+      }
+    }
+    // 分类落库（任务 5）：只给 imported 里的 slug 记分类（含同 hash 跳过的），
+    // failures 不记；留空整段跳过（不改动已有分类行）
+    if (normalizedCategory !== undefined) {
+      for (const skill of imported) {
+        upsertSkillCategory('custom', skill.slug, normalizedCategory);
       }
     }
     // 写成功 → 全部在线成员池内重配置（T6 触发源第二批；至少一个 skill 实际落盘才发）

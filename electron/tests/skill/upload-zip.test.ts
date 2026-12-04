@@ -44,6 +44,7 @@ import {
 } from '../../src/main/skill/zip-uploader';
 import { runMigrations, closeDb } from '../../src/main/storage/db';
 import { upsertPlugin } from '../../src/main/plugin/registry';
+import { getSkillCategoryMap } from '../../src/main/storage/skill-categories/repo';
 
 let tmpRoot: string;
 let skillsDir: string;
@@ -396,5 +397,82 @@ describe('skill zip 上传 — 部分落盘也触发重配置（T6 评审 Minor 
     // 落盘事实核对：第一个在、第二个未写
     expect(fs.existsSync(path.join(skillsDir, 'partial-a', 'SKILL.md'))).toBe(true);
     expect(fs.existsSync(path.join(skillsDir, 'x'))).toBe(false);
+  });
+});
+
+// ─── 可选分类（任务 5）──────────────────────────────────────────────────────
+// 语义三处统一：留空（undefined / 空串 / 全空白）= 不改动已有分类；新技能留空
+// 由读侧派生「未分类」。分类名校验先于解压/写盘；落库在 finally 里覆盖「抛错前
+// 已推入结果数组」的技能（正常结束同一段）。夹具走真实迁移链 + 真实分类 repo。
+describe('skill zip 上传 — 可选分类', () => {
+  it('留空新装不写分类行；同 hash 跳过也记分类；带新分类重传更新；留空不动已有行', () => {
+    const zip = makeSkillZip('cat-skip', '分类面');
+
+    // 留空 → 新技能无分类行（读侧按来源派生「未分类」）
+    uploadSkillZip(zip, 'a.zip');
+    expect(getSkillCategoryMap().has('custom:cat-skip')).toBe(false);
+
+    // 同 hash 重传（幂等跳过、零写盘）→ 仍记分类
+    uploadSkillZip(zip, 'a.zip', '第一类');
+    expect(getSkillCategoryMap().get('custom:cat-skip')).toBe('第一类');
+
+    // 同包带新分类再传 → 分类更新
+    uploadSkillZip(zip, 'a.zip', '第二类');
+    expect(getSkillCategoryMap().get('custom:cat-skip')).toBe('第二类');
+
+    // 留空（缺省 / 全空白）→ 不动已有分类行
+    uploadSkillZip(zip, 'a.zip');
+    uploadSkillZip(zip, 'a.zip', '   ');
+    expect(getSkillCategoryMap().get('custom:cat-skip')).toBe('第二类');
+  });
+
+  it('非法分类名：校验先于解压/写盘，异常照常上抛', () => {
+    expect(() => uploadSkillZip(makeSkillZip('bad-cat', 'x'), 'bad.zip', '坏\n名')).toThrow(/分类/);
+    expect(fs.existsSync(path.join(skillsDir, 'bad-cat'))).toBe(false);
+    expect(getSkillCategoryMap().size).toBe(0);
+  });
+
+  it('中途抛错（第二个技能与插件同名）：抛错前已处理的记分类，之后的与留空的不记', () => {
+    // 插件占位：blocked-skill 由插件提供 → 循环到它时抛错（第一个已推入结果数组）
+    const root = path.join(tmpRoot, 'plugins', 'cat-plugin');
+    fs.mkdirSync(path.join(root, 'skills', 'blocked-skill'), { recursive: true });
+    fs.writeFileSync(
+      path.join(root, 'skills', 'blocked-skill', 'SKILL.md'),
+      '---\nname: blocked-skill\ndescription: 插件技能\n---\n',
+    );
+    const manifest = JSON.stringify({
+      id: 'cat-plugin', name: 'cat-plugin', version: '1.0.0', description: '',
+      components: { skills: './skills' },
+    });
+    fs.writeFileSync(path.join(root, 'momo-plugin.json'), manifest);
+    upsertPlugin({
+      id: 'cat-plugin', version: '1.0.0', manifestJson: manifest, state: 'active',
+      source: 'dev', sourcePath: root, installedAt: new Date().toISOString(),
+    });
+
+    // AdmZip 从 buffer 读回时按 entry 名排序（非 addFile 顺序）：a-* < blocked-* < z-*，
+    // 保证「合法技能 → 被拦截技能 → 未处理技能」的处理次序确定
+    const zip = new AdmZip();
+    zip.addFile(
+      'a-first-ok/SKILL.md',
+      Buffer.from('---\nname: first-ok\ndescription: 先处理\n---\n'),
+    );
+    zip.addFile(
+      'blocked-skill/SKILL.md',
+      Buffer.from('---\nname: blocked-skill\ndescription: 被拦截\n---\n'),
+    );
+    zip.addFile(
+      'z-after-block/SKILL.md',
+      Buffer.from('---\nname: after-block\ndescription: 之后\n---\n'),
+    );
+
+    expect(() => uploadSkillZip(zip.toBuffer(), 'mid.zip', '中途类')).toThrow(
+      '已提供技能 blocked-skill',
+    );
+    expect(getSkillCategoryMap().get('custom:a-first-ok')).toBe('中途类');
+    expect(getSkillCategoryMap().has('custom:blocked-skill')).toBe(false);
+    expect(getSkillCategoryMap().has('custom:z-after-block')).toBe(false);
+    // 之后的技能未落盘（循环在第二个即中止）
+    expect(fs.existsSync(path.join(skillsDir, 'z-after-block'))).toBe(false);
   });
 });
