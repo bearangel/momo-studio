@@ -2,7 +2,8 @@
 //
 // v1.7 Task 9：资源库统一 store。把 builtin / marketplace / custom 三源合并后的
 // ResourceItem[] 存进 store，并维护双层 tab（typeFilter × sourceFilter）+ 搜索框（query）
-// + 加载/错误状态。
+// + 加载/错误状态。2026-12-04 技能页新增分类筛选（categoryFilter，纯前端过滤，
+// 只对技能页生效——见 setCategoryFilter 与 TypePageShell 的过滤谓词）。
 //
 // 行为约定：
 //   - load()：按当前 typeFilter 组装 ResourceFilter 调 ipc.resource.list，结果写 items。
@@ -12,7 +13,7 @@
 //   - setSourceFilter：P2-5（M2 D7）起切换即重拉列表——纯前端过滤会让 hub 目录
 //     等远程源的增量（新发布/下架）不可见，需手动刷新；重拉后来源筛选仍在
 //     前端做（IPC filter 只下发 type 维度，计数需全量）。setQuery 维持纯前端
-//     （本地关键词匹配无远程增量问题）；两者变化时均清掉 installNotice
+//     （本地关键词匹配无远程增量问题）；三者变化时均清掉 installNotice
 //     （防止下一次切换仍显示陈旧的成功提示）
 //   - deleteResource / installResource：调对应 IPC 后立即 load 刷新
 //   - installResource：包 try/catch——安装失败必须落到 error 字段，
@@ -22,6 +23,7 @@
 //
 // 注意：搜索（query）刻意不进 IPC filter——v1.7 后端 filter 只支持 type/source 两个维度，
 // 关键词搜索在前端 in-memory 完成（name/description/slug 模糊匹配，见 View 层）。
+// 技能页的分类搜索字段与分类筛选同样在前端做（categoryFilter 同理，见 TypePageShell）。
 import { create } from 'zustand';
 import { ipc } from '../ipc/client';
 import { useWorkspaceStore } from './workspace.store';
@@ -93,6 +95,11 @@ interface ResourceStore {
   typeFilter: ResourceFilter['type'] | 'all';
   /** 当前 source tab，'all' = 不限 */
   sourceFilter: ResourceFilter['source'] | 'all';
+  /**
+   * 技能页分类筛选（技能库界面优化 2026-12-04 §6.3）：'all' = 不限。纯前端过滤
+   * （与来源筛选同一套口径），不跨重启记忆；setActiveType 切页时重置（N1 同理由）。
+   */
+  categoryFilter: string;
   /** 搜索关键词（前端过滤，无 IPC） */
   query: string;
 
@@ -112,6 +119,8 @@ interface ResourceStore {
   setTypeFilter: (f: ResourceFilter['type'] | 'all') => void;
   /** 切换 source tab 并刷新 */
   setSourceFilter: (f: ResourceFilter['source'] | 'all') => void;
+  /** 设置技能页分类筛选（纯前端过滤，无 IPC；'all' = 不限）；同时清掉陈旧的成功提示 */
+  setCategoryFilter: (next: string) => void;
   /** 设置搜索关键词（不触发 IPC）；同时清掉陈旧的成功提示 */
   setQuery: (q: string) => void;
   /** 切换资源页：驱动 typeFilter、持久化、立即刷新 */
@@ -197,6 +206,7 @@ export const useResourceStore = create<ResourceStore>((set, get) => ({
   hubSelfNodeId: null,
   typeFilter: 'all',
   sourceFilter: 'all',
+  categoryFilter: 'all',
   query: '',
   pluginDups: [],
   activeType: 'agent',
@@ -257,6 +267,9 @@ export const useResourceStore = create<ResourceStore>((set, get) => ({
     void get().load();
   },
 
+  // 分类筛选是纯前端过滤（技能页下拉需要全量计数），不触发 IPC——与 setQuery 同口径
+  setCategoryFilter: (next) => set({ categoryFilter: next, installNotice: null }),
+
   setQuery: (q) => set({ query: q, installNotice: null }),
 
   setActiveType: (t) => {
@@ -266,9 +279,10 @@ export const useResourceStore = create<ResourceStore>((set, get) => ({
     } catch {
       // 忽略
     }
-    // 切类型页时重置来源筛选：筛选是页面上下文，跨页残留会让新页列表静默变空
-    // （2026-10-09 真机走查 N1：Agent 页点「网络」→ 切 MCP 页空列表被误读为空库）
-    set({ activeType: t, typeFilter: t, sourceFilter: 'all', installNotice: null });
+    // 切类型页时重置来源与分类筛选：筛选是页面上下文，跨页残留会让新页列表静默变空
+    // （2026-10-09 真机走查 N1：Agent 页点「网络」→ 切 MCP 页空列表被误读为空库；
+    // 分类筛选随 2026-12-04 技能页加入，同理由一并重置）
+    set({ activeType: t, typeFilter: t, sourceFilter: 'all', categoryFilter: 'all', installNotice: null });
     void get().load();
   },
 

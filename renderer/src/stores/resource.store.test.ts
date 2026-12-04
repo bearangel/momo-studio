@@ -77,6 +77,7 @@ beforeEach(() => {
     installNotice: null,
     typeFilter: 'all',
     sourceFilter: 'all',
+    categoryFilter: 'all',
     query: '',
     activeType: 'agent',
     hubUpdates: {},
@@ -837,6 +838,31 @@ describe('load 过期响应丢弃', () => {
     const items = useResourceStore.getState().items;
     expect(items.map((i) => i.type)).toEqual(['skill']);
     expect(useResourceStore.getState().loading).toBe(false);
+  });
+});
+
+// ── 技能库界面优化 Task 9：分类筛选 store 字段 ───────────────────────────
+describe('resource.store — categoryFilter（技能页分类筛选）', () => {
+  it('categoryFilter 缺省 all，setCategoryFilter 改写', () => {
+    expect(useResourceStore.getState().categoryFilter).toBe('all');
+    useResourceStore.getState().setCategoryFilter('superpowers');
+    expect(useResourceStore.getState().categoryFilter).toBe('superpowers');
+    useResourceStore.getState().setCategoryFilter('all');
+    expect(useResourceStore.getState().categoryFilter).toBe('all');
+  });
+
+  it('setActiveType 重置 categoryFilter 为 all（与来源筛选重置同理由：筛选是页面上下文，跨页残留静默变空）', () => {
+    useResourceStore.getState().setCategoryFilter('superpowers');
+    expect(useResourceStore.getState().categoryFilter).toBe('superpowers');
+    useResourceStore.getState().setActiveType('mcp');
+    expect(useResourceStore.getState().categoryFilter).toBe('all');
+  });
+
+  it('setCategoryFilter 清掉 installNotice（与 setQuery / setSourceFilter 同口径，防陈旧成功提示）', async () => {
+    await useResourceStore.getState().installResource('p2p-agent-x1y2-research');
+    expect(useResourceStore.getState().installNotice).not.toBeNull();
+    useResourceStore.getState().setCategoryFilter('superpowers');
+    expect(useResourceStore.getState().installNotice).toBeNull();
   });
 });
 

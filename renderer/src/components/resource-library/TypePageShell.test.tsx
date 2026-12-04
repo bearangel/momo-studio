@@ -79,7 +79,7 @@ beforeEach(() => {
   useResourceStore.setState({
     items: [], loading: false, error: null, installNotice: null,
     hubDegraded: false, hubUpdates: {},
-    typeFilter: 'mcp', sourceFilter: 'all', query: '',
+    typeFilter: 'mcp', sourceFilter: 'all', categoryFilter: 'all', query: '',
     activeType: 'mcp', pluginDups: [],
   });
   useHubStore.setState({ status: null, nodes: [], loadError: null });
@@ -415,12 +415,12 @@ describe('TypePageShell - 详情面板拖宽（组③ B8）', () => {
     expect(localStorage.getItem(WIDTH_KEY)).toBe('434');
   });
 
-  it('拖拽越界钳制在 [280, 560]', () => {
+  it('拖拽越界钳制在 [280, 720]（Task 9 C8：上限 560 → 720）', () => {
     const pane = openDetail();
     const grip = screen.getByRole('separator', { name: '调整详情面板宽度' });
     fireEvent.mouseDown(grip, { clientX: 600 });
     fireEvent.mouseMove(document, { clientX: 100 }); // 右移 500 → 384+500 越界
-    expect(pane.style.width).toBe('560px');
+    expect(pane.style.width).toBe('720px');
     fireEvent.mouseMove(document, { clientX: 2000 }); // 左移回 1400 → 越下界
     expect(pane.style.width).toBe('280px');
     fireEvent.mouseUp(document);
@@ -434,7 +434,7 @@ describe('TypePageShell - 详情面板拖宽（组③ B8）', () => {
     fireEvent.keyDown(grip, { key: 'ArrowRight' });
     expect(screen.getByTestId('detail-pane').style.width).toBe('384px');
     fireEvent.keyDown(grip, { key: 'End' });
-    expect(screen.getByTestId('detail-pane').style.width).toBe('560px');
+    expect(screen.getByTestId('detail-pane').style.width).toBe('720px');
     fireEvent.keyDown(grip, { key: 'Home' });
     expect(screen.getByTestId('detail-pane').style.width).toBe('280px');
     expect(localStorage.getItem(WIDTH_KEY)).toBe('280');
@@ -443,7 +443,7 @@ describe('TypePageShell - 详情面板拖宽（组③ B8）', () => {
   it('持久化值恢复：越界值钳制、垃圾值回退默认', () => {
     localStorage.setItem(WIDTH_KEY, '999');
     const pane1 = openDetail();
-    expect(pane1.style.width).toBe('560px');
+    expect(pane1.style.width).toBe('720px');
   });
 
   it('垃圾持久化值回退 384 默认', () => {
@@ -776,5 +776,124 @@ describe('TypePageShell - 插件重复提示条（M5.1）', () => {
     render(<TypePageShell type="mcp" addItems={[]} onInstall={vi.fn()} onEditAgent={vi.fn()} onOpenPreset={vi.fn()} />);
     fireEvent.click(await screen.findByRole('button', { name: '一键清理' }));
     expect(await screen.findByText(/清理部分失败：bad-1（目录不可写）/)).toBeTruthy();
+  });
+});
+
+// ── 技能库界面优化 Task 9：技能页分类下拉 / 搜索命中分类 / 面板宽度 720 ──────
+describe('TypePageShell - 技能页分类筛选（技能库界面优化 Task 9）', () => {
+  /** 技能页夹具：按分类造行（无字段 → 未分类；superpowers × 2；系统预置 × 1） */
+  const mkSkill = (over: Partial<ResourceItem> & Pick<ResourceItem, 'id' | 'slug' | 'name'>): ResourceItem => ({
+    type: 'skill', source: 'custom', description: '技能描述',
+    installed: true, installable: false, removable: true, ...over,
+  });
+  const catItems: ResourceItem[] = [
+    mkSkill({ id: 'custom-skill-1', slug: 's1', name: '技能一' }),
+    mkSkill({ id: 'custom-skill-2', slug: 's2', name: '技能二', skillCategory: 'superpowers' }),
+    mkSkill({ id: 'custom-skill-3', slug: 's3', name: '技能三', skillCategory: 'superpowers' }),
+    mkSkill({ id: 'custom-skill-4', slug: 's4', name: '技能四', skillCategory: '系统预置' }),
+  ];
+
+  const renderSkillPage = (): void => {
+    render(<TypePageShell type="skill" addItems={[]} onInstall={vi.fn()} onEditAgent={vi.fn()} onOpenPreset={vi.fn()} />);
+  };
+
+  const catSelect = (): HTMLElement => screen.getByLabelText('分类筛选');
+
+  it('分类下拉只在技能页出现，选项带计数：全部分类 4 / 未分类 1 / superpowers 2 / 系统预置 1', () => {
+    useResourceStore.setState({ typeFilter: 'skill', activeType: 'skill', items: catItems });
+    const { unmount } = render(
+      <TypePageShell type="skill" addItems={[]} onInstall={vi.fn()} onEditAgent={vi.fn()} onOpenPreset={vi.fn()} />,
+    );
+    // C1：选项序 = 全部分类 → 未分类 → 其余按 compareCategoryNames（拉丁在前：superpowers 先于系统预置）
+    const labels = within(catSelect()).getAllByRole('option').map((o) => o.textContent);
+    expect(labels).toEqual(['全部分类 4', '未分类 1', 'superpowers 2', '系统预置 1']);
+    // C1 定值：分类下拉在来源下拉右侧；宽 150px、与来源下拉同一个 Select 原子件（py-1.5 shrink-0）
+    const sourceSelect = screen.getByLabelText('来源筛选');
+    // DOM 位置常量是位掩码——compareDocumentPosition 结果含 FOLLOWING 位 = 来源在分类之前
+    expect(sourceSelect.compareDocumentPosition(catSelect()) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(catSelect()).toHaveClass('w-[150px]', 'py-1.5', 'shrink-0');
+    unmount();
+
+    // 其它类型页不渲染下拉；即使 store 残留非 all 的分类筛选也不过滤列表（裁定 1）
+    useResourceStore.setState({
+      typeFilter: 'mcp', activeType: 'mcp', categoryFilter: 'superpowers', items: [itemA],
+    });
+    render(<TypePageShell type="mcp" addItems={[]} onInstall={vi.fn()} onEditAgent={vi.fn()} onOpenPreset={vi.fn()} />);
+    expect(screen.queryByLabelText('分类筛选')).toBeNull();
+    expect(screen.getByRole('button', { name: '甲，描述甲' })).toBeTruthy();
+  });
+
+  it('分类筛选与来源筛选、搜索取交集；搜索命中分类名也算命中', () => {
+    const items: ResourceItem[] = [
+      mkSkill({ id: 'custom-skill-w', slug: 'w', name: '技能写', skillCategory: '写作' }),
+      mkSkill({ id: 'custom-skill-s2', slug: 's2', name: '技能二', skillCategory: 'superpowers' }),
+      mkSkill({ id: 'builtin-skill-s3', slug: 's3', name: '技能三', source: 'builtin', skillCategory: 'superpowers' }),
+    ];
+    useResourceStore.setState({
+      typeFilter: 'skill', activeType: 'skill', items,
+      sourceFilter: 'custom', categoryFilter: 'superpowers',
+    });
+    renderSkillPage();
+    // 计数口径（裁定 2）：选项与计数从「来源筛选之后、搜索与分类筛选之前」派生——
+    // 来源=custom 时 builtin 的 superpowers 技能三不计入
+    const scopedLabels = within(catSelect()).getAllByRole('option').map((o) => o.textContent);
+    expect(scopedLabels).toEqual(['全部分类 2', 'superpowers 1', '写作 1']);
+    // 来源 ∩ 分类：技能三（builtin）被来源筛掉，只剩技能二
+    expect(document.querySelectorAll('[data-testid^="resource-card-"]')).toHaveLength(1);
+    expect(screen.getByText('技能二')).toBeTruthy();
+
+    // 搜索命中分类名（不区分大小写）：SUPER 命中两条 superpowers；技能写被滤掉
+    act(() => { useResourceStore.setState({ sourceFilter: 'all', categoryFilter: 'all', query: 'SUPER' }); });
+    expect(document.querySelectorAll('[data-testid^="resource-card-"]')).toHaveLength(2);
+    expect(screen.queryByText('技能写')).toBeNull();
+
+    // 搜索 ∩ 分类零行 → 过滤空态（文案改「清除来源 / 分类筛选」，裁定 3）
+    act(() => { useResourceStore.setState({ categoryFilter: '写作' }); });
+    expect(screen.getByText('没有匹配的资源')).toBeTruthy();
+    expect(screen.getByText('换个关键词，或清除来源 / 分类筛选再试')).toBeTruthy();
+    // 清除筛选 → 搜索词、来源、分类三样全清
+    fireEvent.click(screen.getByRole('button', { name: '清除筛选' }));
+    const s = useResourceStore.getState();
+    expect(s.query).toBe('');
+    expect(s.sourceFilter).toBe('all');
+    expect(s.categoryFilter).toBe('all');
+  });
+
+  it('有分类筛选时改分类把选中技能筛掉 → 详情面板收起（现有 N2 规则）；无筛选时就地更新', () => {
+    const skillA = mkSkill({ id: 'custom-skill-a', slug: 'a', name: '技能甲', skillCategory: '写作' });
+    const skillB = mkSkill({ id: 'custom-skill-b', slug: 'b', name: '技能乙', skillCategory: '编程' });
+    useResourceStore.setState({ typeFilter: 'skill', activeType: 'skill', items: [skillA, skillB] });
+    renderSkillPage();
+    // 先验「无筛选时就地更新」：改选中技能的分类（面板内编辑触发的 store 刷新同形）
+    // → 选中项未被筛掉，面板保持打开、就地跟随新数据
+    fireEvent.click(screen.getByText('技能甲'));
+    expect(screen.getByLabelText('关闭详情')).toBeTruthy();
+    act(() => { useResourceStore.setState({ items: [{ ...skillA, skillCategory: '读书' }, skillB] }); });
+    expect(screen.getByLabelText('关闭详情')).toBeTruthy();
+
+    // 再验 N2 规则不改（裁定 6）：有分类筛选时，改分类把选中技能筛掉 → 面板收起
+    //（技能甲已改走「读书」，筛「编程」后不在列表里）
+    act(() => { useResourceStore.setState({ categoryFilter: '编程' }); });
+    expect(screen.queryByLabelText('关闭详情')).toBeNull();
+  });
+
+  it('详情面板宽度上限是 720（localStorage 里存 900 → 读回 720）', () => {
+    localStorage.setItem('momo.resourceLibrary.detailWidth', '900');
+    useResourceStore.setState({ items: [itemA] });
+    render(<TypePageShell type="mcp" addItems={[]} onInstall={vi.fn()} onEditAgent={vi.fn()} onOpenPreset={vi.fn()} />);
+    fireEvent.click(screen.getByText('甲'));
+    expect(screen.getByTestId('detail-pane').style.width).toBe('720px');
+  });
+
+  it('空分类（技能全部改走）不出现在下拉里', () => {
+    const skillA = mkSkill({ id: 'custom-skill-a', slug: 'a', name: '技能甲', skillCategory: '旧分类' });
+    const skillB = mkSkill({ id: 'custom-skill-b', slug: 'b', name: '技能乙', skillCategory: '新分类' });
+    useResourceStore.setState({ typeFilter: 'skill', activeType: 'skill', items: [skillA, skillB] });
+    renderSkillPage();
+    expect(within(catSelect()).getByRole('option', { name: '旧分类 1' })).toBeTruthy();
+    // 技能甲改走新分类 → 旧分类没有技能条目，从下拉里消失（选项从当前列表派生，裁定 2）
+    act(() => { useResourceStore.setState({ items: [{ ...skillA, skillCategory: '新分类' }, skillB] }); });
+    expect(within(catSelect()).queryByRole('option', { name: /^旧分类/ })).toBeNull();
+    expect(within(catSelect()).getByRole('option', { name: '新分类 2' })).toBeTruthy();
   });
 });

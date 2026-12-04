@@ -1,7 +1,7 @@
 // renderer/src/components/resource-library/TypePageShell.tsx
-// 资源页公共骨架：单行工具栏（标题 + 搜索(flex) + 来源下拉(带计数) + AddMenu）
-// + 已安装卡片网格（2026-10-23 卡片化：流式网格 minmax(240px,1fr)，随详情面板
-// 拖宽/窗口缩放自动增减列）+ 右侧详情面板（可拖宽，280–560px，宽度持久化）。
+// 资源页公共骨架：单行工具栏（标题 + 搜索(flex) + 来源下拉(带计数) + 分类下拉(仅技能页)
+// + AddMenu）+ 已安装卡片网格（2026-10-23 卡片化：流式网格 minmax(240px,1fr)，随详情面板
+// 拖宽/窗口缩放自动增减列）+ 右侧详情面板（可拖宽，280–720px，宽度持久化）。
 // 四页同构，type 参数驱动。P2.3 起恒「已安装」单态；2026-10-09 组③：
 // 工具栏改单行、来源筛选前端化（下拉计数需全量数据）、详情面板拖拽调宽、
 // 加载失败加重试按钮。
@@ -9,6 +9,9 @@
 // 只剩 全部/系统预置/自定义 三档；外部市场弹层与三条提示横幅（hub 未接入灰条 /
 // hub 降级黄条 / 市场降级黄条）随退场，语义迁 FetchDialog 特殊态；远端获取收进
 // AddMenu 远端组。
+// 技能库界面优化（2026-12-04 §6.3，预览定值 C1）：技能页在来源下拉右侧加「分类」
+// 下拉（全部分类/未分类/各分类，带计数，选项从当前列表派生）；搜索字段加分类名；
+// 分类筛选与来源筛选、搜索取交集，纯前端过滤，只对技能页生效。
 import { useCallback, useEffect, useRef, useState, type MouseEvent as ReactMouseEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { AlertTriangle } from 'lucide-react';
 import type { BuiltinPresetPreview, DefinitionImpact, ResourceItem, ResourceType } from '../../ipc/types';
@@ -18,6 +21,8 @@ import { useResourceStore } from '../../stores/resource.store';
 import { useHubStore } from '../../stores/hub.store';
 import { useUiStore } from '../../stores/ui.store';
 import { hasKnownErrorPrefix } from '../../lib/error-prefix';
+import { SKILL_CATEGORY_UNCATEGORIZED, compareCategoryNames } from '../../lib/resource-helpers';
+import { skillCategoryOf } from '../agent/capability-panel-model';
 import { EmptyState } from '../ui/EmptyState';
 import { Input } from '../ui/Input';
 import { Button } from '../ui/Button';
@@ -77,7 +82,8 @@ const ADD_LABEL: Record<ResourceType, string> = {
 
 const DETAIL_WIDTH_KEY = 'momo.resourceLibrary.detailWidth';
 const DETAIL_WIDTH_MIN = 280;
-const DETAIL_WIDTH_MAX = 560;
+// 技能库界面优化 Task 9（C8 预览定值）：上限 560 → 720；默认 384、下限 280 不变
+const DETAIL_WIDTH_MAX = 720;
 const DETAIL_WIDTH_DEFAULT = 384;
 
 const clampDetailWidth = (w: number): number => Math.min(DETAIL_WIDTH_MAX, Math.max(DETAIL_WIDTH_MIN, w));
@@ -145,8 +151,8 @@ interface TypePageShellProps {
 
 export function TypePageShell({ type, addItems, onInstall, onEditAgent, onOpenPreset, onEditMcpConfig, onEditMcpEntry, onToggleMcp, onTogglePlugin, onReloadPlugin, onForkPreset, onDisableAgent, onPublishToHub, onUnpublishFromHub }: TypePageShellProps) {
   const {
-    items, loading, error, installNotice, hubUpdates, hubSeeded, sourceFilter, query,
-    setSourceFilter, setQuery, deleteResource, load, loadCatalogStatus, loadHubOwnership,
+    items, loading, error, installNotice, hubUpdates, hubSeeded, sourceFilter, categoryFilter, query,
+    setSourceFilter, setCategoryFilter, setQuery, deleteResource, load, loadCatalogStatus, loadHubOwnership,
     hubOwnership, hubOwnershipKnown, hubSelfNodeId, pluginDups, loadPluginDups, cleanupPluginDups,
   } = useResourceStore();
   const setActiveView = useUiStore((s) => s.setActiveView);
@@ -281,25 +287,33 @@ export function TypePageShell({ type, addItems, onInstall, onEditAgent, onOpenPr
     }
   };
 
-  // 前端过滤（搜索与来源筛选同语义，内存过滤——来源计数需全量 items）
+  // 前端过滤（搜索与来源筛选同语义，内存过滤——来源计数需全量 items）。
+  // 技能页（2026-12-04 §6.3）：搜索字段加分类名，分类筛选与来源、搜索取交集；
+  // 分类维度只对技能页生效（其它类型页即使 store 残留非 all 值也不过滤）。
   const q = query.trim().toLowerCase();
   const filteredItems = items.filter((i) => {
     if (sourceFilter !== 'all' && i.source !== sourceFilter) return false;
+    const category = type === 'skill' ? skillCategoryOf(i) : null;
     if (
       q &&
       !i.name.toLowerCase().includes(q) &&
       !i.description.toLowerCase().includes(q) &&
-      !i.slug.toLowerCase().includes(q)
+      !i.slug.toLowerCase().includes(q) &&
+      (category === null || !category.toLowerCase().includes(q))
     ) {
+      return false;
+    }
+    if (type === 'skill' && categoryFilter !== 'all' && category !== categoryFilter) {
       return false;
     }
     return true;
   });
-  // 有搜索词或来源筛选 = 「过滤视图」；空结果须与「真空库」区分（走查 A2/N6）
-  const hasActiveFilter = q !== '' || sourceFilter !== 'all';
+  // 有搜索词或任一筛选 = 「过滤视图」；空结果须与「真空库」区分（走查 A2/N6）
+  const hasActiveFilter = q !== '' || sourceFilter !== 'all' || (type === 'skill' && categoryFilter !== 'all');
   const clearFilter = (): void => {
     setQuery('');
     setSourceFilter('all');
+    setCategoryFilter('all');
   };
 
   // 来源计数（下拉选项标签；marketplace/smithery/hub 已装条目只计入 all）
@@ -309,13 +323,31 @@ export function TypePageShell({ type, addItems, onInstall, onEditAgent, onOpenPr
     else if (i.source === 'custom') counts.custom += 1;
   }
 
+  // 分类下拉选项与计数（仅技能页，C1）：从「来源筛选之后、搜索与分类筛选之前」的
+  // 条目派生——与来源下拉的计数口径对齐（来源计数同样不看搜索词）；没有技能条目的
+  // 分类不出现；顺序 = 全部分类、未分类、其余按 compareCategoryNames（与全应用
+  // 技能分组同一排序）。
+  const categoryCounts = new Map<string, number>();
+  let categoryTotal = 0;
+  if (type === 'skill') {
+    for (const i of items) {
+      if (sourceFilter !== 'all' && i.source !== sourceFilter) continue;
+      const label = skillCategoryOf(i);
+      categoryCounts.set(label, (categoryCounts.get(label) ?? 0) + 1);
+      categoryTotal += 1;
+    }
+  }
+  const middleCategories = [...categoryCounts.keys()]
+    .filter((name) => name !== SKILL_CATEGORY_UNCATEGORIZED)
+    .sort(compareCategoryNames);
+
   // 详情数据：从「过滤后」列表解析——选中项被搜索/筛选排除时详情面板自动收起
   // （走查 N2：空态与详情同屏矛盾）。删除后 items 更新同样让 selected 失效收起。
   const selected = selectedId ? filteredItems.find((i) => i.id === selectedId) : undefined;
 
   return (
     <div className="flex-1 flex flex-col overflow-hidden">
-      {/* 工具栏（组③ B10 方案 B：单行——标题 / 搜索(flex 自适应) / 来源下拉 / 动作） */}
+      {/* 工具栏（组③ B10 方案 B：单行——标题 / 搜索(flex 自适应) / 来源下拉 / 分类下拉(仅技能页) / 动作） */}
       <div className="px-4 py-2.5 border-b border-subtle flex items-center gap-2 min-w-0">
         <h2 className="flex items-center gap-1.5 text-sm font-semibold text-primary shrink-0">
           <Icon size={14} strokeWidth={1.75} aria-hidden />
@@ -336,6 +368,28 @@ export function TypePageShell({ type, addItems, onInstall, onEditAgent, onOpenPr
             </option>
           ))}
         </Select>
+        {/* 分类下拉（C1 预览定值）：仅技能页渲染，在来源下拉右侧、宽 150px，
+            与来源下拉同一个 Select 原子件；选项带计数 */}
+        {type === 'skill' && (
+          <Select
+            aria-label="分类筛选"
+            value={categoryFilter}
+            onChange={(e) => setCategoryFilter(e.target.value)}
+            className="w-[150px] py-1.5 shrink-0"
+          >
+            <option value="all">全部分类 {categoryTotal}</option>
+            {categoryCounts.has(SKILL_CATEGORY_UNCATEGORIZED) && (
+              <option value={SKILL_CATEGORY_UNCATEGORIZED}>
+                {SKILL_CATEGORY_UNCATEGORIZED} {categoryCounts.get(SKILL_CATEGORY_UNCATEGORIZED)}
+              </option>
+            )}
+            {middleCategories.map((name) => (
+              <option key={name} value={name}>
+                {name} {categoryCounts.get(name)}
+              </option>
+            ))}
+          </Select>
+        )}
         <div className="flex items-center gap-2 shrink-0">
           <AddMenu label={ADD_LABEL[type]} items={addItems} />
         </div>
@@ -411,7 +465,7 @@ export function TypePageShell({ type, addItems, onInstall, onEditAgent, onOpenPr
               <EmptyState
                 icon={Icon}
                 title="没有匹配的资源"
-                description="换个关键词，或清除来源筛选再试"
+                description="换个关键词，或清除来源 / 分类筛选再试"
                 action={
                   <Button size="sm" variant="secondary" onClick={clearFilter}>
                     清除筛选

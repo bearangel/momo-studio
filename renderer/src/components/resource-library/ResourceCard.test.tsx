@@ -8,7 +8,7 @@
 //     Object.defineProperty 模拟真实网格行分组（浏览器运行时同值 offsetTop 分行
 //     同语义）——仿真布局而非简化组件（momo-test-rules 铁律 1）。
 import { describe, it, expect, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, within } from '@testing-library/react';
 import { ResourceCard } from './ResourceCard';
 import type { ResourceItem } from '../../ipc/types';
 
@@ -858,5 +858,42 @@ describe('ResourceCard 归属三态（own 徽标 / other 隐藏钮 / unknown 保
     expect(screen.getByTestId('unpublish-arm')).toBeTruthy();
     rerender(mk(undefined));
     expect(screen.getByTestId('unpublish-arm')).toBeTruthy();
+  });
+});
+
+// ── 技能库界面优化 Task 9：技能卡分类标签（C2 预览定值）──────────────────
+describe('ResourceCard 技能卡分类标签（技能库界面优化 Task 9 C2）', () => {
+  it('技能卡第二行是分类标签 + 来源徽章；非技能卡没有分类标签', () => {
+    const skill = mkItem({
+      id: 'custom-skill-writer', type: 'skill', source: 'custom', slug: 'writer', name: '写作助手',
+      skillCategory: '写作',
+    });
+    const { unmount } = render(<ResourceCard item={skill} selected={false} onSelect={noop} />);
+    // 第二行分类标签（C2 定值：字号 11px、高 18px、bg-surface-3 底 + text-secondary、左右内边距 6px、圆角）
+    const text = screen.getByText('写作');
+    expect(text).toHaveClass('truncate');
+    const label = text.parentElement;
+    expect(label).toHaveClass('text-[11px]', 'h-[18px]', 'px-1.5', 'bg-surface-3', 'text-secondary', 'rounded');
+    // 分类标签带 Folder 图标 12px（C2 定值）
+    expect(label?.querySelector('svg')?.getAttribute('width')).toBe('12');
+    // 第二行与名称行间距 4px（gap-2 容器内 -mt-1），来源徽章右贴在同一行
+    const row = text.closest('div');
+    expect(row).toHaveClass('-mt-1', 'flex', 'items-center', 'gap-2', 'min-w-0');
+    expect(within(row as HTMLElement).getByText('自定义')).toBeTruthy();
+    unmount();
+
+    // 非技能卡完全不变：无分类标签、无第二行，来源徽章留在名称行
+    const { container } = render(<ResourceCard item={mkItem({})} selected={false} onSelect={noop} />);
+    expect(screen.queryByText('写作')).toBeNull();
+    expect(screen.getByText('自定义')).toBeTruthy();
+    expect(container.querySelector('.-mt-1')).toBeNull();
+  });
+
+  it('技能卡缺分类字段显示「未分类」（经 skillCategoryOf 归一，不直读 skillCategory）', () => {
+    const skill = mkItem({
+      id: 'custom-skill-nocat', type: 'skill', source: 'builtin', slug: 'nocat', name: '无分类技能',
+    });
+    render(<ResourceCard item={skill} selected={false} onSelect={noop} />);
+    expect(screen.getByText('未分类')).toBeTruthy();
   });
 });

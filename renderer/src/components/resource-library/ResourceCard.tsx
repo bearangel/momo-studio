@@ -3,7 +3,12 @@
 // （spec 2026-09-22 §6.1 行形态退役；当时否决卡片的「状态难承载」由底栏
 // 左状态/右操作双簇解决）。结构：
 //   头：emoji/类型图标 + 名称(truncate) + 来源徽章（右贴，与行内「徽章紧随名称」
-//       不同——卡片头部横向空间按弹性分配，右贴避免名称截断宽度被挤压）
+//       不同——卡片头部横向空间按弹性分配，右贴避免名称截断宽度被挤压）。
+//       技能卡（2026-12-04 技能库界面优化 C2 预览定值）例外：名称行只有图标 + 名称，
+//       来源徽章下移到第二行与分类标签同行（名称行让位给分类信息）。
+//   第二行（仅技能卡）：分类标签（Folder 12px + 分类名，11px / 高 18px /
+//       bg-surface-3 + text-secondary / 左右内边距 6px）+ 右贴来源徽章；
+//       与名称行间距 4px（容器 gap-2 内用 -mt-1）。
 //   身：描述两行截断（min-h-9 保证同行卡片底栏对齐）
 //   底栏：状态标记簇居左（插件停用/目录缺失/已启用/已安装/已禁用）、
 //         操作簇居右（开关/安装/启用/编辑/配置/停用/删除图标钮）。
@@ -13,10 +18,11 @@
 // ←→↑↓/Home/End 网格导航（列数按 offsetTop 分组动态推导——详情面板拖宽/
 // 窗口缩放引起重排后列数变化，不写死）。
 import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
-import { Check, RefreshCw, Trash2 } from 'lucide-react';
+import { Check, Folder, RefreshCw, Trash2 } from 'lucide-react';
 import type { ResourceItem } from '../../ipc/types';
 import { cn } from '../../lib/cn';
 import { compareVersions } from '../../lib/version-compare';
+import { skillCategoryOf } from '../agent/capability-panel-model';
 import { Badge } from '../ui/Badge';
 import { SourceBadge } from './SourceBadge';
 import { Switch } from '../ui/Switch';
@@ -85,6 +91,10 @@ export function ResourceCard({
   onPublishToHub, onUnpublishFromHub, hubEnrolled, hubUpdates, hubSeeded, hubOwnership, hubSelfNodeId,
 }: ResourceCardProps) {
   const TypeIcon = TYPE_ICON[item.type];
+  // 技能卡分类（2026-12-04 C2）：经 skillCategoryOf 归一（缺字段回落「未分类」），
+  // 不直读 item.skillCategory；非技能卡不带分类维度（第二行不渲染）
+  const isSkill = item.type === 'skill';
+  const skillCategory = isSkill ? skillCategoryOf(item) : null;
   // 下架两步确认（M3.4 §2.4）：uninstall 模板臂态——首击 arm（3s 窗口），臂态内
   // 再击才执行；到期/disarm 双回落（useArmedConfirm 单源）
   const unpublishConfirm = useArmedConfirm();
@@ -157,7 +167,7 @@ export function ResourceCard({
       onClick={() => onSelect(item.id)}
       onKeyDown={onKeyDown}
     >
-      {/* 头：图标 + 名称 + 来源徽章右贴 */}
+      {/* 头：图标 + 名称 + 来源徽章右贴（技能卡徽章下移到分类行——C2 预览定值） */}
       <div className="flex items-center gap-2 min-w-0">
         {item.iconEmoji ? (
           <span className="text-xl leading-none shrink-0">{item.iconEmoji}</span>
@@ -165,10 +175,27 @@ export function ResourceCard({
           <TypeIcon size={16} strokeWidth={1.75} aria-hidden className="shrink-0 text-secondary" />
         )}
         <span className="font-medium truncate text-primary text-[13px] min-w-0">{item.name}</span>
-        <span className="ml-auto shrink-0">
-          <SourceBadge source={item.source} />
-        </span>
+        {!isSkill && (
+          <span className="ml-auto shrink-0">
+            <SourceBadge source={item.source} />
+          </span>
+        )}
       </div>
+
+      {/* 第二行（仅技能卡，C2 预览定值）：分类标签（Folder 12px + 分类名，11px /
+          高 18px / bg-surface-3 + text-secondary / 左右内边距 6px / 圆角）+ 来源徽章
+          右贴；与名称行间距 4px（容器 gap-2 内用 -mt-1 压掉 4px） */}
+      {isSkill && skillCategory && (
+        <div className="flex items-center gap-2 min-w-0 -mt-1">
+          <span className="inline-flex h-[18px] items-center gap-1 rounded bg-surface-3 px-1.5 text-[11px] text-secondary min-w-0">
+            <Folder size={12} strokeWidth={1.75} aria-hidden className="shrink-0" />
+            <span className="truncate">{skillCategory}</span>
+          </span>
+          <span className="ml-auto shrink-0">
+            <SourceBadge source={item.source} />
+          </span>
+        </div>
+      )}
 
       {/* 身：描述两行截断（min-h-9 对齐同行卡片底栏） */}
       <span className="text-xs text-tertiary leading-normal line-clamp-2 min-h-9">
