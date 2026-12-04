@@ -10,7 +10,7 @@ description: 用户要求新建技能 / 做一个 skill / 把某套方法论沉�
 ## 工作流
 
 1. **问清边界**：这个技能教什么、什么时候触发、不该管什么
-2. **复述确认**：slug、名称、触发场景、是否要附属 references、分类（分类记在本机、不写进 SKILL.md；打不中已有分类或用户没指定就留空 = 未分类）
+2. **复述确认**：slug、名称、触发场景、是否要附属 references、分类（分类记在本机、不写进 SKILL.md：用户说了就原样传 `category`，新名字即新分类；想看已有分类可先 `resource_list`（type=skills）；用户没指定才留空 = 未分类）
 3. **起草 SKILL.md**（模板见下）；内容超 3KB 拆 `references/` 附属文件（正文只留主干）
 4. 调 `create_skill`（slug 显式必填——英文小写-连字符；skillMd 全文；references 数组带附属文件；category 可选——与复述确认的分类一致）
 5. 同名拒绝时报告既有技能信息，问用户换 slug 还是先删旧的（删除走资源库 UI）
@@ -38,4 +38,4 @@ description: <一句话定位 + 触发短语：用户说 XX 时使用>
 ## 硬规则
 
 - NEVER: 递归自举（不创建「创建技能」类的技能）；description 缺触发场景；未经复述直接安装
-- ALWAYS: slug 显式传入；正文 ≤3KB 超出拆 references；建完报告 slug 与触发场景
+- ALWAYS: slug 显式传入；正文 ≤3KB 超出拆 references；建完报告 slug、触发场景与分类

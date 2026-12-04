@@ -36,6 +36,15 @@ describe('builtin 资源创建技能', () => {
     expect(md).toContain('递归');
   });
 
+  it('create-skill 分类纪律在场（回归锁：曾写「打不中已有分类…留空」，与 U1「新名字即新分类」相反，用户报新分类名会被静默落未分类）', () => {
+    const md = fs.readFileSync(path.join(SKILLS_ROOT, 'create-skill/SKILL.md'), 'utf-8');
+    expect(md).toContain('原样传');
+    expect(md).toContain('新名字即新分类');
+    expect(md).toContain('resource_list');
+    expect(md).toContain('用户没指定才留空');
+    expect(md).not.toContain('打不中已有分类');
+  });
+
   it('create-agent model 块必填纪律在场（回归锁：模板注释曾标「建议位」致 agent 省略整块、create_agent 两次失败）', () => {
     const md = fs.readFileSync(path.join(SKILLS_ROOT, 'create-agent/SKILL.md'), 'utf-8');
     expect(md).toContain('必填');
