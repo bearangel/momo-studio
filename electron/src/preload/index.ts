@@ -37,6 +37,7 @@ import type {
   ScannedSkill,
   SessionAttention,
   SessionGroupRow,
+  SkillContent,
   SkillCreateInput,
   HubInstallResult,
   HubCatalogOwnership,
@@ -555,18 +556,31 @@ const api: ApiSurface = {
     // v1.6.3: 不能用 Buffer.from(buffer)——contextBridge 里 Node Buffer 跨 IPC
     // structured clone 时底层 ArrayBuffer view 关联会断，main 收到的是损坏数据。
     // 用标准 Uint8Array view 让 structured clone 正确拷贝，main process 自己转回 Buffer。
-    uploadSkill: (buffer: ArrayBuffer, filename: string) =>
-      invoke<UploadedSkill[]>('resource:uploadSkill', new Uint8Array(buffer), filename),
-    /** 表单创建 skill（frontmatter+正文 → custom skill；slug 冲突覆盖） */
+    // 第三参可选分类（2026-12-04）：留空 = 不改动已有分类。
+    uploadSkill: (buffer: ArrayBuffer, filename: string, category?: string) =>
+      invoke<UploadedSkill[]>(
+        'resource:uploadSkill',
+        new Uint8Array(buffer),
+        filename,
+        category,
+      ),
+    /** 表单创建 skill（frontmatter+正文 → custom skill；slug 冲突覆盖；input.category 可选） */
     createSkill: (input: SkillCreateInput) => invoke<UploadedSkill>('resource:createSkill', input),
     // P2.6：Git 仓库 skill 导入两通道——scan 下载+解析落 tmp（只读预览，返回
     // importId 一次性凭证 + skills 清单）；import 消费 tmp 落正式目录，返回
     // { imported, failures } 逐条结果（单条失败不中断）。通道名与 renderer
-    // types.d.ts 的 ApiSurface 两方法逐字对齐。
+    // types.d.ts 的 ApiSurface 两方法逐字对齐。import 第二参可选分类（2026-12-04）。
     scanGitRepoSkills: (url: string) =>
       invoke<{ importId: string; skills: ScannedSkill[] }>('resource:scanGitRepoSkills', url),
-    importGitRepoSkills: (importId: string) =>
-      invoke<GitImportResult>('resource:importGitRepoSkills', importId),
+    importGitRepoSkills: (importId: string, category?: string) =>
+      invoke<GitImportResult>('resource:importGitRepoSkills', importId, category),
+    // 技能库界面优化（2026-12-04）：分类设置（null=清除）/ 内容读取 / 在文件夹中显示。
+    // 三条新通道的通道名与参数位置由 tests/ipc/preload-skill-category-contract.test.ts
+    // 与主进程 handler 源码机械比对锁定。
+    setSkillCategory: (id: string, category: string | null) =>
+      invoke<void>('resource:setSkillCategory', id, category),
+    getSkillContent: (id: string) => invoke<SkillContent>('resource:getSkillContent', id),
+    revealSkillInFolder: (id: string) => invoke<{ ok: true }>('resource:revealSkillInFolder', id),
     // P2.1 Task 5：DXT/MCPB 本地包两阶段导入。与 uploadSkill 同款 Uint8Array
     // 传输——contextBridge 里 Node Buffer 跨 IPC structured clone 会损坏，main
     // 收到后自行 Buffer.from 重建。

@@ -27,12 +27,13 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 // mock electron 模块（ipcMain.handle 在测试环境不存在）。
 // P2.3 Task 2：补 shell.openExternal spy——misc:openExternal 校验放行后的唯一副作用，
 // 经 vi.hoisted 声明共享（同 smitheryList 先例，避免 mock 工厂提升导致 TDZ）。
-const { shellOpenExternal } = vi.hoisted(() => ({
+const { shellOpenExternal, shellShowItemInFolder } = vi.hoisted(() => ({
   shellOpenExternal: vi.fn(),
+  shellShowItemInFolder: vi.fn(),
 }));
 vi.mock('electron', () => ({
   ipcMain: { handle: vi.fn() },
-  shell: { openExternal: shellOpenExternal },
+  shell: { openExternal: shellOpenExternal, showItemInFolder: shellShowItemInFolder },
   // T12：resource:install hub 分支经 hubInstallContext 读 app.getVersion()
   // （plugin 链 minAppVersion 闸）——边界 mock 仿真真实返回
   app: { getVersion: () => '2.1.0-test' },
@@ -53,6 +54,24 @@ vi.mock('../../src/main/skill/zip-uploader', () => ({
   deleteCustomSkill: vi.fn(),
   uploadSkillZip: vi.fn(),
 }));
+
+// 技能库界面优化（2026-12-04）任务 6：三条技能通道的新依赖。目录定位 / 内容读取 /
+// 分类写入的真实语义分别由 tests/skill/{locate,content,category}.test.ts 覆盖，
+// 本文件只锁 IPC 边界：id 反解、中文错误文案、参数透传与返回保真。
+const { skillCategoryMock, skillLocateMock, skillContentMock, gitImportMocks } = vi.hoisted(() => ({
+  skillCategoryMock: vi.fn(),
+  skillLocateMock: vi.fn(),
+  skillContentMock: vi.fn(),
+  gitImportMocks: {
+    // 任务 6 起 importGitRepoSkills 带第二参分类——mock 以便断言透传形状
+    importGitRepoSkills: vi.fn(),
+    scanGitRepoSkills: vi.fn(),
+  },
+}));
+vi.mock('../../src/main/skill/category', () => ({ setSkillCategory: skillCategoryMock }));
+vi.mock('../../src/main/skill/locate', () => ({ locateSkillDir: skillLocateMock }));
+vi.mock('../../src/main/skill/content', () => ({ readSkillContent: skillContentMock }));
+vi.mock('../../src/main/skill/git-import', () => gitImportMocks);
 vi.mock('../../src/main/agent/crud', () => ({
   deleteDefinition: vi.fn(),
   // P2.2 Task 5：卸载级联 helper——返回空名单（IPC 路由层只锁调用事实，
@@ -138,6 +157,10 @@ import { registerResourceHandlers } from '../../src/main/resource/ipc.handlers';
 import { listResources, resolveResourceById } from '../../src/main/resource/library';
 import { deleteRegistered, registerMcpDefinition } from '../../src/main/mcp/host-manager';
 import { deleteCustomSkill, uploadSkillZip } from '../../src/main/skill/zip-uploader';
+import { setSkillCategory } from '../../src/main/skill/category';
+import { locateSkillDir } from '../../src/main/skill/locate';
+import { readSkillContent } from '../../src/main/skill/content';
+import { importGitRepoSkills } from '../../src/main/skill/git-import';
 import {
   parseMcpBundle,
   importMcpBundle,
@@ -1008,6 +1031,108 @@ describe('registerResourceHandlers', () => {
 
       const presets = (await getPresetHandler()({}, 'agent')) as Array<{ slug: string }>;
       expect(presets.map((p) => p.slug)).toEqual(['good-one']);
+    });
+  });
+
+  // 技能库界面优化（2026-12-04）任务 6：三条技能通道 + 两个创建入口的可选分类。
+  // 三条新通道共用同一套 id 反解与目录定位；本组只锁 IPC 边界（非技能 id 拒绝、
+  // 定位不到的中文错误、服务函数入参形状与返回保真），业务语义由 skill 单测覆盖。
+  describe('任务 6：技能分类 / 内容 / 定位三通道', () => {
+    const getHandler = (channel: string) => {
+      const calls = (ipcMain.handle as ReturnType<typeof vi.fn>).mock.calls;
+      const call = calls.find((c: unknown[]) => c[0] === channel);
+      expect(call, `未注册 ${channel}`).toBeDefined();
+      return call![1] as (evt: unknown, ...args: unknown[]) => Promise<unknown>;
+    };
+
+    it('注册 setSkillCategory / getSkillContent / revealSkillInFolder 三条通道', () => {
+      const channels = (ipcMain.handle as ReturnType<typeof vi.fn>).mock.calls.map(
+        (c: unknown[]) => c[0],
+      );
+      expect(channels).toEqual(
+        expect.arrayContaining([
+          'resource:setSkillCategory',
+          'resource:getSkillContent',
+          'resource:revealSkillInFolder',
+        ]),
+      );
+    });
+
+    it('setSkillCategory：非技能类型的 id 被拒，且不触达目录定位与分类写入', async () => {
+      const handler = getHandler('resource:setSkillCategory');
+      await expect(handler({}, 'custom-mcp-github', '办公')).rejects.toThrow(/仅技能支持此操作/);
+      await expect(handler({}, 'not-a-resource-id', null)).rejects.toThrow(/仅技能支持此操作/);
+      // 运行期防类型：非字符串入参也走中文拒绝，不落到 id.match 的 TypeError
+      await expect(handler({}, 12345, null)).rejects.toThrow(/仅技能支持此操作/);
+      expect(locateSkillDir).not.toHaveBeenCalled();
+      expect(setSkillCategory).not.toHaveBeenCalled();
+    });
+
+    it('setSkillCategory：技能 id 透传 (source, slug, category)，null 原样透传表示清除', async () => {
+      const handler = getHandler('resource:setSkillCategory');
+      await handler({}, 'hub-skill-xlsx', '办公');
+      expect(setSkillCategory).toHaveBeenCalledWith('hub', 'xlsx', '办公');
+      await handler({}, 'custom-skill-xlsx', null);
+      expect(setSkillCategory).toHaveBeenCalledWith('custom', 'xlsx', null);
+    });
+
+    it('getSkillContent：非技能 id / 目录定位不到 → 中文错误，且不读内容', async () => {
+      const handler = getHandler('resource:getSkillContent');
+      await expect(handler({}, 'custom-agent-uuid1')).rejects.toThrow(/仅技能支持此操作/);
+      (locateSkillDir as ReturnType<typeof vi.fn>).mockReturnValueOnce(null);
+      await expect(handler({}, 'custom-skill-gone')).rejects.toThrow(/技能目录不存在/);
+      expect(readSkillContent).not.toHaveBeenCalled();
+    });
+
+    it('getSkillContent：定位到目录 → readSkillContent(dir) 并保真返回内容', async () => {
+      const content = {
+        dir: '/skills/xlsx',
+        dirExists: true,
+        skillMd: '---\nname: xlsx\n---\n正文',
+        body: '正文',
+        frontmatter: { name: 'xlsx', description: '表格', version: '1.0.0', tags: [] },
+        files: [{ path: 'scripts/run.js', size: 12 }],
+        truncated: false,
+        filesTruncated: false,
+      };
+      (locateSkillDir as ReturnType<typeof vi.fn>).mockReturnValueOnce('/skills/xlsx');
+      (readSkillContent as ReturnType<typeof vi.fn>).mockReturnValueOnce(content);
+      const result = await getHandler('resource:getSkillContent')({}, 'custom-skill-xlsx');
+      expect(locateSkillDir).toHaveBeenCalledWith('custom', 'xlsx');
+      expect(readSkillContent).toHaveBeenCalledWith('/skills/xlsx');
+      expect(result).toBe(content);
+    });
+
+    it('revealSkillInFolder：定位到目录 → showItemInFolder 选中 SKILL.md，返回 { ok: true }', async () => {
+      (locateSkillDir as ReturnType<typeof vi.fn>).mockReturnValueOnce('/skills/xlsx');
+      const result = await getHandler('resource:revealSkillInFolder')({}, 'custom-skill-xlsx');
+      expect(shellShowItemInFolder).toHaveBeenCalledWith('/skills/xlsx/SKILL.md');
+      expect(result).toEqual({ ok: true });
+    });
+
+    it('revealSkillInFolder：非技能 id / 定位不到 → 中文错误且不调 showItemInFolder', async () => {
+      const handler = getHandler('resource:revealSkillInFolder');
+      await expect(handler({}, 'custom-mcp-github')).rejects.toThrow(/仅技能支持此操作/);
+      (locateSkillDir as ReturnType<typeof vi.fn>).mockReturnValueOnce(null);
+      await expect(handler({}, 'custom-skill-gone')).rejects.toThrow(/技能目录不存在/);
+      expect(shellShowItemInFolder).not.toHaveBeenCalled();
+    });
+
+    it('uploadSkill / importGitRepoSkills 把可选分类参数透传给服务函数', async () => {
+      (uploadSkillZip as ReturnType<typeof vi.fn>).mockReturnValueOnce([]);
+      const upload = getHandler('resource:uploadSkill');
+      await upload({}, new Uint8Array([0x50, 0x4b, 0x03, 0x04]), 'demo.zip', '办公');
+      const [buf, filename, category] = (uploadSkillZip as ReturnType<typeof vi.fn>).mock
+        .calls[0] as [Buffer, string, string | undefined];
+      expect(Buffer.isBuffer(buf)).toBe(true);
+      expect(filename).toBe('demo.zip');
+      expect(category).toBe('办公');
+
+      gitImportMocks.importGitRepoSkills.mockResolvedValueOnce({ imported: [], failures: [] });
+      const result = await getHandler('resource:importGitRepoSkills')({}, 'imp-1', '效率');
+      // 裁定 3：第二参是分类，调用服务函数时 deps 固定为空对象
+      expect(importGitRepoSkills).toHaveBeenCalledWith('imp-1', {}, '效率');
+      expect(result).toEqual({ imported: [], failures: [] });
     });
   });
 });

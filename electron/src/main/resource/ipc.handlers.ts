@@ -11,6 +11,9 @@
 //   - resource:scanGitRepoSkills / resource:importGitRepoSkills  Git 仓库
 //     skill 导入两通道（P2.6 spec 2026-09-24 §4——scan 下载+解析落 tmp 返回
 //     importId+清单；import 一次性消费返回 imported/failures 逐条结果）
+//   - resource:setSkillCategory / resource:getSkillContent / resource:revealSkillInFolder
+//     技能库界面优化（2026-12-04）三通道：分类写入（null=清除）/ 内容读取 /
+//     在文件夹中显示（选中 SKILL.md）
 import { emitPluginEvent } from '../plugin/event-sources';
 //   - resource:registryList  网络注册表浏览（momo-hub 单源，spec 2026-09-22 §4.1
 //     ——renderer 经此通道消费 hub，不直连外网）
@@ -45,6 +48,7 @@ import { emitPluginEvent } from '../plugin/event-sources';
 //
 
 import { randomUUID } from 'node:crypto';
+import path from 'node:path';
 import { ipcMain, shell, app } from 'electron';
 import { logger } from '../logger';
 // URL 准入口径（https 任意 + http 仅回环），2026-11-10 起与 OAuth / provider 共用
@@ -55,6 +59,7 @@ import {
   sourceLabel,
   type ResourceFilter,
   type ResourceItem,
+  type ResourceSource,
   type ResourceType,
 } from './types';
 import {
@@ -87,6 +92,9 @@ import {
 import { deleteCustomSkill, uploadSkillZip } from '../skill/zip-uploader';
 import { createSkillFromForm, type SkillCreateInput } from '../skill/form-create';
 import { importGitRepoSkills, scanGitRepoSkills } from '../skill/git-import';
+import { setSkillCategory } from '../skill/category';
+import { locateSkillDir } from '../skill/locate';
+import { readSkillContent } from '../skill/content';
 import { deleteDefinition, removeMcpRefsFromAgents } from '../agent/crud';
 import { broadcastSessionListChanged } from '../im/session-service';
 import { listBuiltinPresetAgents, previewBuiltinPresetAgent } from '../agent/builtin';
@@ -119,6 +127,19 @@ function assertMcpName(name: string): void {
   if (typeof name !== 'string' || name.trim() === '') {
     throw new Error('MCP 名不能为空');
   }
+}
+
+/**
+ * 技能三通道（分类 / 内容 / 定位）共用的 id 反解：非技能 id——解析失败或
+ * type !== 'skill'——一律在这里拒绝，不触达文件系统。三条通道各写一份会漂移。
+ */
+function parseSkillResourceId(id: string): { source: ResourceSource; slug: string } {
+  // 运行期防类型：入参来自 IPC，TypeScript 的 string 标注保证不了
+  const parsed = typeof id === 'string' ? parseResourceId(id) : null;
+  if (parsed === null || parsed.type !== 'skill') {
+    throw new Error(`仅技能支持此操作：${String(id)}`);
+  }
+  return { source: parsed.source, slug: parsed.slug };
 }
 
 /** hub 安装上下文（plugin 链消费：minAppVersion 闸 + enablement 作用域——
@@ -278,12 +299,13 @@ export function registerResourceHandlers(): void {
 
   // resource:uploadSkill — 上传自定义 skill zip，返回 UploadedSkill[]（v1.6.2 起支持批量）。
   // renderer 经 preload 用 Uint8Array 传输（contextBridge 里 Node Buffer 跨 IPC
-  // structured clone 会损坏），main 收到后转回 Buffer。
+  // structured clone 会损坏），main 收到后转回 Buffer。第三参可选分类（2026-12-04）：
+  // 留空 = 不改动已有分类，非空由 uploadSkillZip 内统一校验。
   ipcMain.handle(
     'resource:uploadSkill',
-    async (_evt, data: Uint8Array | Buffer, filename: string) => {
+    async (_evt, data: Uint8Array | Buffer, filename: string, category?: string) => {
       const buffer = Buffer.isBuffer(data) ? data : Buffer.from(data);
-      const uploaded = uploadSkillZip(buffer, filename);
+      const uploaded = uploadSkillZip(buffer, filename, category);
       // skill 虽不入 P2P 目录（2.1 排除），仍统一触发广播保持 custom 写通道行为一致
       return uploaded;
     },
@@ -306,10 +328,43 @@ export function registerResourceHandlers(): void {
 
   // P2.6：第二阶段——按 importId 一次性消费 tmp，逐 skill 幂等/覆盖落盘，返回
   // { imported, failures }（单条失败不中断）。await 之后才广播：失败 reject 时
-  // 不广播旧目录（与 registerMcp/uploadSkill 同语义）。
-  ipcMain.handle('resource:importGitRepoSkills', async (_evt, importId: string) => {
-    const result = await importGitRepoSkills(importId);
-    return result;
+  // 不广播旧目录（与 registerMcp/uploadSkill 同语义）。第二参可选分类
+  //（2026-12-04）：deps 固定空对象，分类由服务函数统一校验。
+  ipcMain.handle(
+    'resource:importGitRepoSkills',
+    async (_evt, importId: string, category?: string) => {
+      const result = await importGitRepoSkills(importId, {}, category);
+      return result;
+    },
+  );
+
+  // resource:setSkillCategory — 设置 / 清除技能分类（null=清除，回到来源缺省）。
+  // 写入、分类名校验与广播全部在 skill/category.setSkillCategory 内；本层只做
+  // id 反解与非技能拒绝（校验失败时零写入、零广播）。
+  ipcMain.handle(
+    'resource:setSkillCategory',
+    async (_evt, id: string, category: string | null) => {
+      const { source, slug } = parseSkillResourceId(id);
+      setSkillCategory(source, slug, category);
+    },
+  );
+
+  // resource:getSkillContent — 读技能目录的 SKILL.md 与附属文件清单（详情面板数据源）。
+  // 与 reveal 共用同一处目录定位；定位不到（未安装 / 目录坏）抛中文错误，不读内容。
+  ipcMain.handle('resource:getSkillContent', async (_evt, id: string) => {
+    const { source, slug } = parseSkillResourceId(id);
+    const dir = locateSkillDir(source, slug);
+    if (dir === null) throw new Error(`技能目录不存在：${id}`);
+    return readSkillContent(dir);
+  });
+
+  // resource:revealSkillInFolder — 在系统文件管理器中显示技能目录，并选中 SKILL.md。
+  ipcMain.handle('resource:revealSkillInFolder', async (_evt, id: string) => {
+    const { source, slug } = parseSkillResourceId(id);
+    const dir = locateSkillDir(source, slug);
+    if (dir === null) throw new Error(`技能目录不存在：${id}`);
+    shell.showItemInFolder(path.join(dir, 'SKILL.md'));
+    return { ok: true as const };
   });
 
   // resource:parseMcpBundle — DXT/MCPB 本地包两阶段导入的第一阶段（P2.1 Task 5）。

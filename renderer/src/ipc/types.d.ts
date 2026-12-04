@@ -1293,6 +1293,45 @@ export interface SkillCreateInput {
 }
 
 /**
+ * 技能 SKILL.md 的 YAML frontmatter（技能库界面优化 2026-12-04 §6.7）。
+ * 与 electron 端 skill/types.ts 的 SkillFrontmatter 对齐：name / description /
+ * version 恒在（主进程缺省 version='1.0.0'），其余可选。
+ */
+export interface SkillFrontmatter {
+  name: string;
+  description: string;
+  version: string;
+  /** 该技能允许调用的工具白名单（留空表示不限制） */
+  allowedTools?: string[];
+  /** 标签，用于分类与检索 */
+  tags?: string[];
+}
+
+/**
+ * 技能内容视图（resource:getSkillContent 返回，详情面板数据源）。
+ * 与 electron 端 skill/content.ts 的 SkillContent 逐字段对齐——主进程不抛错：
+ * 目录不在时 dirExists=false、字符串为空；SKILL.md 读不了时内容为空、附属文件照常列。
+ */
+export interface SkillContent {
+  /** 技能目录绝对路径（原样回带，供面板显示与「在文件夹中显示」） */
+  dir: string;
+  /** 目录是否仍在（false 时以下字段全为空值） */
+  dirExists: boolean;
+  /** SKILL.md 全文（含 frontmatter），行尾归一为 \n */
+  skillMd: string;
+  /** 正文（不含 frontmatter）；frontmatter 为 null 时等于 skillMd */
+  body: string;
+  /** 解析出的 frontmatter；解析不出 / name·description 缺失时为 null */
+  frontmatter: SkillFrontmatter | null;
+  /** 附属文件清单：相对 dir 的 POSIX 路径 + 字节数，按路径升序；不含根目录 SKILL.md */
+  files: Array<{ path: string; size: number }>;
+  /** SKILL.md 超过上限被截断 */
+  truncated: boolean;
+  /** 附属文件超过上限，清单被截断 */
+  filesTruncated: boolean;
+}
+
+/**
  * v1.7 资源类型：agent（子 agent 定义）/ mcp（MCP server 包）/ skill（技能包）/
  * plugin（插件包——P1 注册与展示，组件激活在 P2+，spec 2026-10-15）。
  * 与 electron 端 resource/types.ts 的 ResourceType 对齐。
@@ -3203,7 +3242,7 @@ export interface ApiSurface {
     /** P3 Task 7：注册自定义 MCP（source 固定 'custom'），返回新条目的 ResourceItem */
     registerMcp(config: RegisterMcpInput): Promise<ResourceItem>;
     /** P3 Task 7：上传自定义 skill zip，返回 UploadedSkill[]（v1.6.2 起支持批量） */
-    uploadSkill(buffer: ArrayBuffer, filename: string): Promise<UploadedSkill[]>;
+    uploadSkill(buffer: ArrayBuffer, filename: string, category?: string): Promise<UploadedSkill[]>;
     /** 表单创建 skill（frontmatter+正文 → custom skill；slug 冲突覆盖，返回同 zip 上传形状） */
     createSkill(input: SkillCreateInput): Promise<UploadedSkill>;
     /**
@@ -3216,8 +3255,24 @@ export interface ApiSurface {
      * P2.6：确认导入扫描结果（importId 一次性，失效须重扫）。逐 skill 幂等/覆盖
      * （同内容 hash 跳过、不同 hash 全量替换），单条失败不中断——结果分
      * imported / failures 两栏，全成功由弹窗自动关闭+绿横幅。
+     * 第二参可选分类（2026-12-04）：留空 = 不改动已有分类。
      */
-    importGitRepoSkills(importId: string): Promise<GitImportResult>;
+    importGitRepoSkills(importId: string, category?: string): Promise<GitImportResult>;
+    /**
+     * 技能库界面优化（2026-12-04）：设置 / 清除技能分类（null=清除，回到来源缺省）。
+     * 非技能 id 抛中文错误，校验失败零写入零广播。
+     */
+    setSkillCategory(id: string, category: string | null): Promise<void>;
+    /**
+     * 技能库界面优化（2026-12-04）：读技能目录的 SKILL.md 与附属文件清单
+     * （详情面板数据源）。目录定位不到抛中文错误。
+     */
+    getSkillContent(id: string): Promise<SkillContent>;
+    /**
+     * 技能库界面优化（2026-12-04）：在系统文件管理器中显示技能目录并选中
+     * SKILL.md；目录定位不到抛中文错误。
+     */
+    revealSkillInFolder(id: string): Promise<{ ok: true }>;
     /**
      * P2.1 Task 5：解析 DXT/MCPB 本地包（两阶段导入第一阶段）。解包校验 + manifest
      * 解析 + user_config 形状判定，不落正式目录。返回 BundlePreview 供 Task 6
