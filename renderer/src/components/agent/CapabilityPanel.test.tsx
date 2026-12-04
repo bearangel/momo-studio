@@ -1194,9 +1194,11 @@ describe('CapabilityPanel — 技能页签按分类分组（C9）', () => {
     expect(chip('数据库助手（db-helper）')).toBeInTheDocument();
     expect(chip('写作助手（writer）')).toBeInTheDocument();
 
-    // 说明条脚注 =「分类：X · 来源：Y」（默认 = 第一行；悬停另一名牌 → 随之切换）；图标随组 = 文件夹
+    // 说明条脚注 =「分类：X · 来源：Y」（默认 = 第一行；悬停另一名牌 → 随之切换）；
+    // 说明条图标 = 技能类型图标 Package（已批准预览第 2 节；文件夹只在组头，C9）
     expect(within(strip()).getByText('分类：数据库 · 来源：自定义')).toBeInTheDocument();
-    expect(strip().querySelector('svg')).toHaveClass('lucide-folder');
+    expect(strip().querySelector('svg')).toHaveClass('lucide-package');
+    expect(strip().querySelector('svg')).not.toHaveClass('lucide-folder');
     fireEvent.pointerEnter(chipRow('写作助手（writer）'));
     expect(within(strip()).getByText('分类：写作 · 来源：网络资源')).toBeInTheDocument();
     expect(within(strip()).queryByText('分类：数据库 · 来源：自定义')).toBeNull();

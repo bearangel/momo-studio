@@ -31,7 +31,8 @@
 //     命中为空的组整组隐藏；无命中 →「无匹配 MCP / 技能」，只读下一个都没启用 →
 //     「未启用任何 MCP / 技能」——空态文案按页签区分，不借用工具页签的措辞（裁定 R-P19）；
 //     已选 slug 有值但都不在候选池时另给「未在候选中找到（N 个引用）」（修复波 N2）。
-//   说明条 = 名称 · slug · description · 脚注（MCP =「来源：X」；技能 =「分类：X · 来源：Y」，Y 取 sourceLabel）。
+//   说明条 = 名称 · slug · description · 脚注（MCP =「来源：X」；技能 =「分类：X · 来源：Y」，Y 取 sourceLabel）；
+//     图标 MCP = 来源图标、技能 = 技能类型图标 Package（已批准预览第 2 节；文件夹只出现在组头）。
 //
 // 勾态语义不变（沿用旧 ToolPickerPanel）：内置组 = value.tools 绝对集合；插件组 = 受控 pluginChecked +
 // onPluginToggle(changed, on)（changed 为精确名或 plugin:<id>/* 组模式串，denied / 授权换算归调用方）；
@@ -292,12 +293,21 @@ function ResourceIcon({ kind }: { kind: ResourceGroupModel['kind'] }): JSX.Eleme
 }
 
 /**
- * MCP / 技能页签分组行与说明条的图标（在 ResourceTab 内按组选）：来源组 = 来源图标（MCP，不变）；
- * 分类组 = 统一文件夹（C9：14px、三级文字色，不按来源区分——技能组不区分候选来源）。
+ * MCP / 技能页签的图标按组分两处选：来源组（MCP）= 来源图标；分类组（技能）的**组头** = 统一文件夹
+ * （C9：14px、三级文字色，不按来源区分）。
  */
 function SectionIcon({ section }: { section: ResourceSection }): JSX.Element {
   if (section.sourceKind) return <ResourceIcon kind={section.sourceKind} />;
   return <Folder size={14} strokeWidth={1.75} aria-hidden className="shrink-0 text-tertiary" />;
+}
+
+/**
+ * **说明条**的图标（同一分法，回落不同）：分类组（技能）= 技能类型图标 Package——已批准预览第 2 节
+ * 「改后（按分类分组）」里说明条左侧是技能图标，文件夹只出现在组头；MCP 仍来源图标。
+ */
+function StripIcon({ section }: { section: ResourceSection }): JSX.Element {
+  if (section.sourceKind) return <ResourceIcon kind={section.sourceKind} />;
+  return <Package size={14} strokeWidth={1.75} aria-hidden className="shrink-0 text-tertiary" />;
 }
 
 /** 组头的三态全选框；不传 = 不渲染（只读模式「不渲染全选框」） */
@@ -1106,7 +1116,7 @@ function ResourceTab({ panel, kind, candidates, query }: ResourceTabProps): JSX.
           </div>
           {stripRow && (
             <Strip
-              icon={<SectionIcon section={stripRow.group} />}
+              icon={<StripIcon section={stripRow.group} />}
               label={stripRow.item.name}
               code={stripRow.item.slug}
               description={stripRow.item.description}
