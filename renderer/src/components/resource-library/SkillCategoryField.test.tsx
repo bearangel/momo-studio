@@ -485,6 +485,132 @@ describe('SkillCategoryField', () => {
   });
 });
 
+// ── G2 修复波（Minor 2）：展开时高亮落在当前值所在项 ─────────────────────────
+// 此前展开（聚焦 / 点箭头 / 收起后按 ↓ / ↑ 重开）一律高亮归零——详情面板即时生效，
+// 首项 ≠ 当前值时一次没输入的 Enter 就把分类改掉。修法：无草稿展开时高亮落到等于
+// 当前 value 的候选项；value 为空或不在候选里仍高亮首项；输入照旧把高亮归零。
+describe('SkillCategoryField — 展开时高亮落当前值（G2 修复波）', () => {
+  it('聚焦展开：高亮落在等于当前 value 的候选项上', () => {
+    const { input } = renderField({ value: 'superpowers' });
+    fireEvent.focus(input);
+    const labels = options().map((o) => o.textContent);
+    const valueIdx = labels.indexOf('superpowers');
+    expect(valueIdx).toBeGreaterThan(0); // 用例前提：当前值不在首项
+    expect(options()[valueIdx]!.getAttribute('aria-selected')).toBe('true');
+    expect(options()[0]!.getAttribute('aria-selected')).toBe('false');
+  });
+
+  it('点箭头重开：高亮同样落在当前值所在项', () => {
+    const { container, input } = renderField({ value: 'Office Pro' });
+    act(() => {
+      input.focus();
+    });
+    fireEvent.keyDown(input, { key: 'Escape' }); // 收起
+    expect(screen.queryByRole('listbox')).toBeNull();
+    const arrow = arrowOf(container)!.parentElement!;
+    fireEvent.mouseDown(arrow);
+    fireEvent.click(arrow);
+    expect(options().map((o) => o.textContent)).toContain('Office Pro');
+    expect(
+      options().find((o) => o.textContent === 'Office Pro')!.getAttribute('aria-selected'),
+    ).toBe('true');
+    expect(options()[0]!.getAttribute('aria-selected')).toBe('false');
+  });
+
+  it('收起后按 ↓ 重开：高亮落在当前值所在项（不再是首项）', () => {
+    const { input } = renderField({ value: 'Office Pro' });
+    act(() => {
+      input.focus();
+    });
+    fireEvent.keyDown(input, { key: 'Escape' });
+    fireEvent.keyDown(input, { key: 'ArrowDown' }); // 重开，不移动
+    expect(
+      options().find((o) => o.textContent === 'Office Pro')!.getAttribute('aria-selected'),
+    ).toBe('true');
+  });
+
+  it('value 为空 → 仍高亮首项', () => {
+    const { input } = renderField({ value: '' });
+    fireEvent.focus(input);
+    expect(options()[0]!.getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('value 不在候选里 → 仍高亮首项', () => {
+    const { input } = renderField({ value: '不在候选的分类' });
+    fireEvent.focus(input);
+    expect(options()[0]!.getAttribute('aria-selected')).toBe('true');
+  });
+
+  it('聚焦后直接 Enter：高亮=当前值 → onChange 不被调、只收起（详情面板即时生效，没输入的 Enter 不得改分类）', () => {
+    const { input, onChange } = renderField({ value: 'superpowers' });
+    act(() => {
+      input.focus();
+    });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onChange).not.toHaveBeenCalled();
+    expect(screen.queryByRole('listbox')).toBeNull();
+  });
+
+  it('高亮落当前值后，↓ 一次移到下一项、Enter 提交下一项（键盘导航不受影响）', () => {
+    const { input, onChange } = renderField({ value: 'superpowers' });
+    fireEvent.focus(input);
+    fireEvent.keyDown(input, { key: 'ArrowDown' }); // 从 superpowers 移到 Office Pro
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onChange).toHaveBeenCalledWith('Office Pro');
+  });
+
+  it('有草稿时（窗口失活后重聚焦）展开仍高亮首项——草稿是未确认输入，按输入态语义走', () => {
+    const { input, onChange } = renderField({ value: '数据库' });
+    act(() => {
+      input.focus();
+    });
+    fireEvent.change(input, { target: { value: 'dat' } });
+    const hasFocusSpy = vi.spyOn(document, 'hasFocus').mockReturnValue(false);
+    fireEvent.blur(input); // 窗口失活：草稿保留
+    hasFocusSpy.mockRestore();
+    fireEvent.focus(input); // 重聚焦：草稿在场 → 高亮归零（create 项在首）
+    expect(options()[0]!.getAttribute('aria-selected')).toBe('true');
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(onChange).toHaveBeenCalledWith('dat'); // 草稿确认语义不变
+  });
+});
+
+// ── G3 修复波（Minor 13）：超长提示把 value 算进去 ───────────────────────────
+// 无草稿（用户还没输入）时超长判定只看草稿，超长默认值（Git 导入的仓库名可到
+// 100 字符）没有任何即时提示。修法：提示行口径 = 有草稿看草稿、无草稿看 value
+// （trim 后按码点）；提交拦截口径不变（仍只拦未确认的草稿——无草稿时点候选 /
+// Enter 换选与改动前一致，不被 value 的超长拦住）。
+describe('SkillCategoryField — 超长提示算上 value（G3 修复波）', () => {
+  it('无草稿 + value 超长 → 提示行显示超长文案', () => {
+    renderField({ value: 'x'.repeat(45) });
+    expect(screen.getByText(OVER_LIMIT_HINT)).toBeTruthy();
+    expect(screen.queryByText(HINT)).toBeNull();
+  });
+
+  it('无草稿 + value 正常 → 提示行正常文案', () => {
+    renderField({ value: '数据库' });
+    expect(screen.getByText(HINT)).toBeTruthy();
+    expect(screen.queryByText(OVER_LIMIT_HINT)).toBeNull();
+  });
+
+  it('value 超长在编辑后由草稿接管：输入短草稿提示恢复正常（口径跟草稿走）', () => {
+    const { input } = renderField({ value: 'x'.repeat(45) });
+    expect(screen.getByText(OVER_LIMIT_HINT)).toBeTruthy();
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: 'dat' } });
+    expect(screen.getByText(HINT)).toBeTruthy();
+    expect(screen.queryByText(OVER_LIMIT_HINT)).toBeNull();
+  });
+
+  it('其余行为不变：无草稿 + value 超长时点候选照常提交（换选是用户的正路）', () => {
+    const { input, onChange } = renderField({ value: 'x'.repeat(45) });
+    fireEvent.focus(input);
+    fireEvent.click(screen.getByText('superpowers'));
+    expect(onChange).toHaveBeenCalledWith('superpowers');
+    expect(screen.queryByRole('listbox')).toBeNull();
+  });
+});
+
 // ── 任务 14b：弹窗 Esc 协作与 disabled ────────────────────────────────────
 // 用真实的 ui/Dialog 做宿主（不手写仿真 Dialog 监听）：Dialog 的 window capture
 // 监听在关弹窗之前先问 lib/escape-consumers 登记表，下拉展开期间控件登记消费

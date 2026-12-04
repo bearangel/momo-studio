@@ -294,8 +294,9 @@ export function groupSkillsByCategory(items: ResourceItem[]): SkillCategoryGroup
   const groups: SkillCategoryGroup[] = [];
   for (const label of [head, ...middle, tail]) {
     if (label === null) continue;
-    const groupItems = byLabel.get(label);
-    if (groupItems) groups.push({ key: label, label, items: groupItems });
+    // label 全部来自 byLabel 的键，get 必命中（G7：恒真 if 守卫清掉）
+    const groupItems = byLabel.get(label)!;
+    groups.push({ key: label, label, items: groupItems });
   }
   return groups;
 }

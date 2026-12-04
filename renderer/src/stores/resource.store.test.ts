@@ -77,7 +77,7 @@ beforeEach(() => {
     installNotice: null,
     typeFilter: 'all',
     sourceFilter: 'all',
-    categoryFilter: 'all',
+    categoryFilter: '',
     query: '',
     activeType: 'agent',
     hubUpdates: {},
@@ -841,21 +841,21 @@ describe('load 过期响应丢弃', () => {
   });
 });
 
-// ── 技能库界面优化 Task 9：分类筛选 store 字段 ───────────────────────────
+// ── 技能库界面优化 Task 9：分类筛选 store 字段（G8 修复波：哨兵 'all' → ''）──
 describe('resource.store — categoryFilter（技能页分类筛选）', () => {
-  it('categoryFilter 缺省 all，setCategoryFilter 改写', () => {
-    expect(useResourceStore.getState().categoryFilter).toBe('all');
+  it('categoryFilter 缺省空串（空串 = 不限），setCategoryFilter 改写', () => {
+    expect(useResourceStore.getState().categoryFilter).toBe('');
     useResourceStore.getState().setCategoryFilter('superpowers');
     expect(useResourceStore.getState().categoryFilter).toBe('superpowers');
-    useResourceStore.getState().setCategoryFilter('all');
-    expect(useResourceStore.getState().categoryFilter).toBe('all');
+    useResourceStore.getState().setCategoryFilter('');
+    expect(useResourceStore.getState().categoryFilter).toBe('');
   });
 
-  it('setActiveType 重置 categoryFilter 为 all（与来源筛选重置同理由：筛选是页面上下文，跨页残留静默变空）', () => {
+  it('setActiveType 重置 categoryFilter 为空串（与来源筛选重置同理由：筛选是页面上下文，跨页残留静默变空）', () => {
     useResourceStore.getState().setCategoryFilter('superpowers');
     expect(useResourceStore.getState().categoryFilter).toBe('superpowers');
     useResourceStore.getState().setActiveType('mcp');
-    expect(useResourceStore.getState().categoryFilter).toBe('all');
+    expect(useResourceStore.getState().categoryFilter).toBe('');
   });
 
   it('setCategoryFilter 清掉 installNotice（与 setQuery / setSourceFilter 同口径，防陈旧成功提示）', async () => {

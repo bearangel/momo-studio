@@ -31,7 +31,7 @@
 import { Fragment, useEffect, useState } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import { Bot, Blocks, Check, Copy, ExternalLink, Package, Pencil, Power, Puzzle, RotateCw, Settings2, Trash2, Upload, X } from 'lucide-react';
-import type { BuiltinPresetPreview, ResourceItem } from '../../ipc/types';
+import type { BuiltinPresetPreview, ResourceItem, SkillFrontmatter } from '../../ipc/types';
 import { ipc } from '../../ipc/client';
 import type { PluginDetail } from '../../ipc/types';
 import { useWorkspaceStore } from '../../stores/workspace.store';
@@ -151,6 +151,19 @@ function PathCode({ path }: { path: string }): React.JSX.Element {
   );
 }
 
+/**
+ * 内容未就绪时的 frontmatter 兜底（G5 修复波）：列表行自带的 skillFrontmatter 是
+ * { name?, version? } 摘要，转成行组件的 SkillFrontmatter 形状（description /
+ * version 空串占位——行组件按真值显示，空串行不出现）。name 与 version 都没有时
+ * 返回 null（无行可显，元数据段门控随之收起）。
+ */
+function fallbackSkillFrontmatter(
+  fm: { name?: string; version?: string } | undefined,
+): SkillFrontmatter | null {
+  if (fm === undefined || (fm.name === undefined && fm.version === undefined)) return null;
+  return { name: fm.name ?? '', description: '', version: fm.version ?? '' };
+}
+
 export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onEnable, onConfigure, onEditMcpConfig, onEditMcpEntry, onToggleMcp, onTogglePlugin, onReloadPlugin, onForkPreset, onDisable, onPublishToHub, hubEnrolled, hubOwnership, hubSelfNodeId }: Props) {
   const setActiveView = useUiStore((s) => s.setActiveView);
   // agent 项的能力卡统一由 AgentCapabilityCard 渲染；「配置预览」只留给非 agent 分支
@@ -159,8 +172,13 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
   const isSkill = item.type === 'skill';
   // 技能内容（规格 §6.7）：面板打开即拉、item 切换重拉；非技能项不拉（id = null）
   const skillContent = useSkillContent(isSkill ? item.id : null);
-  const skillFrontmatter =
-    skillContent.status === 'ready' ? skillContent.content.frontmatter : null;
+  // frontmatter 行的数据源（G5 修复波）：内容就绪以内容为准（全量四字段）；加载中 /
+  // 加载失败回落列表行自带的 skillFrontmatter 摘要（name / version，无 IO）——改动前
+  // 这两个值来自列表行，目录读不到的自定义技能不该失去它们
+  const skillFrontmatter: SkillFrontmatter | null =
+    skillContent.status === 'ready'
+      ? skillContent.content.frontmatter
+      : fallbackSkillFrontmatter(item.custom?.skillFrontmatter);
   // 元数据段门控与行组件共用「有无行」判定（skillFrontmatterHasRows）——门控说有行、
   // 行组件返回 null 会出悬空标题（D2；评审顺手项）
   const hasSkillFrontmatterRows = isSkill && skillFrontmatterHasRows(skillFrontmatter);

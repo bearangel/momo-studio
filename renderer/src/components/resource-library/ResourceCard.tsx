@@ -184,8 +184,10 @@ export function ResourceCard({
 
       {/* 第二行（仅技能卡，C2 预览定值）：分类标签（Folder 12px + 分类名，11px /
           高 18px / bg-surface-3 + text-secondary / 左右内边距 6px / 圆角）+ 来源徽章
-          右贴；与名称行间距 4px（容器 gap-2 内用 -mt-1 压掉 4px） */}
-      {isSkill && skillCategory && (
+          右贴；与名称行间距 4px（容器 gap-2 内用 -mt-1 压掉 4px）。
+          isSkill 即渲染（G7 修复波）：skillCategoryOf 恒非空，「skillCategory &&」
+          是恒真死条件 */}
+      {isSkill && (
         <div className="flex items-center gap-2 min-w-0 -mt-1">
           <span className="inline-flex h-[18px] items-center gap-1 rounded bg-surface-3 px-1.5 text-[11px] text-secondary min-w-0">
             <Folder size={12} strokeWidth={1.75} aria-hidden className="shrink-0" />

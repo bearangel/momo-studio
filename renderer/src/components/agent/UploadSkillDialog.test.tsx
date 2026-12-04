@@ -387,4 +387,22 @@ describe('UploadSkillDialog — 本地 zip 上传自定义 skill', () => {
     });
     expect(screen.queryByRole('alert')).toBeNull();
   });
+
+  // ── F6 修复波（台账 L196）：说明行定值与「挂载只拉一次」的回归锁（Git 侧原有，
+  // zip 侧此前无锁）──
+  it('说明行在场（预览 C13 定值）；分类列表只在挂载时拉一次，上传完成后再断言次数不变', async () => {
+    render(<UploadSkillDialog onClose={() => {}} onSuccess={() => {}} />);
+    // 先等挂载拉取落定（此后全程不该再拉）
+    await waitFor(() => expect(resourceList).toHaveBeenCalledTimes(1));
+    // 说明行逐字在场
+    expect(
+      screen.getByText('整包归同一分类。已安装且内容未变的技能会跳过安装，只更新分类。'),
+    ).toBeTruthy();
+    // 走一遍完整上传
+    pickZip(new File([new Uint8Array([0])], 'once.zip', { type: 'application/zip' }));
+    fireEvent.click(screen.getByRole('button', { name: '上传' }));
+    await screen.findByText('已安装：demo-skill（示例 skill）');
+    // 上传完成后 list 仍是挂载那一次（不重拉）
+    expect(resourceList).toHaveBeenCalledTimes(1);
+  });
 });

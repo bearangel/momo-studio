@@ -80,7 +80,7 @@ export function useSkillContent(id: string | null): SkillContentState {
 type CategoryError = { kind: 'overLimit' } | { kind: 'ipc'; message: string };
 
 /** 分类值提交：渲染层先校验，再写 IPC 并重拉列表（错误显示在分类行下方） */
-function SkillCategoryRow({ item }: { item: ResourceItem }): JSX.Element {
+function SkillCategoryRow({ item, inputId }: { item: ResourceItem; inputId: string }): JSX.Element {
   const items = useResourceStore((s) => s.items);
   // 候选 = 库里技能项的分类名（去重排序）；未分类不算候选
   const candidates = useMemo(
@@ -126,6 +126,7 @@ function SkillCategoryRow({ item }: { item: ResourceItem }): JSX.Element {
   return (
     <div className="flex flex-col gap-1">
       <SkillCategoryField
+        id={inputId}
         value={current}
         onChange={(next) => {
           void commit(next);
@@ -214,8 +215,12 @@ export function SkillDetailIntro({ item, content }: { item: ResourceItem; conten
   return (
     <>
       <div>
-        <div className="text-xs text-tertiary mb-1">分类</div>
-        <SkillCategoryRow item={item} />
+        {/* 可访问名（G4 修复波）：外层「分类」由纯 div 改 label——分类输入框经
+            htmlFor + id 关联（role="combobox" / aria-* 不在本次范围，另行跟进） */}
+        <label htmlFor="skill-detail-category" className="text-xs text-tertiary mb-1">
+          分类
+        </label>
+        <SkillCategoryRow item={item} inputId="skill-detail-category" />
       </div>
       <section>
         <div className="text-xs text-tertiary mb-1">安装目录</div>

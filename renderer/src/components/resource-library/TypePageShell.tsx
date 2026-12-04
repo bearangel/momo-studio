@@ -289,7 +289,7 @@ export function TypePageShell({ type, addItems, onInstall, onEditAgent, onOpenPr
 
   // 前端过滤（搜索与来源筛选同语义，内存过滤——来源计数需全量 items）。
   // 技能页（2026-12-04 §6.3）：搜索字段加分类名，分类筛选与来源、搜索取交集；
-  // 分类维度只对技能页生效（其它类型页即使 store 残留非 all 值也不过滤）。
+  // 分类维度只对技能页生效（其它类型页即使 store 残留非空串值也不过滤）。
   const q = query.trim().toLowerCase();
   const filteredItems = items.filter((i) => {
     if (sourceFilter !== 'all' && i.source !== sourceFilter) return false;
@@ -303,17 +303,17 @@ export function TypePageShell({ type, addItems, onInstall, onEditAgent, onOpenPr
     ) {
       return false;
     }
-    if (type === 'skill' && categoryFilter !== 'all' && category !== categoryFilter) {
+    if (type === 'skill' && categoryFilter !== '' && category !== categoryFilter) {
       return false;
     }
     return true;
   });
   // 有搜索词或任一筛选 = 「过滤视图」；空结果须与「真空库」区分（走查 A2/N6）
-  const hasActiveFilter = q !== '' || sourceFilter !== 'all' || (type === 'skill' && categoryFilter !== 'all');
+  const hasActiveFilter = q !== '' || sourceFilter !== 'all' || (type === 'skill' && categoryFilter !== '');
   const clearFilter = (): void => {
     setQuery('');
     setSourceFilter('all');
-    setCategoryFilter('all');
+    setCategoryFilter('');
   };
 
   // 来源计数（下拉选项标签；marketplace/smithery/hub 已装条目只计入 all）
@@ -331,6 +331,9 @@ export function TypePageShell({ type, addItems, onInstall, onEditAgent, onOpenPr
   let categoryTotal = 0;
   if (type === 'skill') {
     for (const i of items) {
+      // 只统计技能行（G7 修复波，台账 L155）：切页瞬间 items 可能还是上一页的行
+      //（load 未返回）——不过滤会把非技能行按「未分类」计进技能页的分类下拉，计数闪变
+      if (i.type !== 'skill') continue;
       if (sourceFilter !== 'all' && i.source !== sourceFilter) continue;
       const label = skillCategoryOf(i);
       categoryCounts.set(label, (categoryCounts.get(label) ?? 0) + 1);
@@ -377,7 +380,7 @@ export function TypePageShell({ type, addItems, onInstall, onEditAgent, onOpenPr
             onChange={(e) => setCategoryFilter(e.target.value)}
             className="w-[150px] py-1.5 shrink-0"
           >
-            <option value="all">全部分类 {categoryTotal}</option>
+            <option value="">全部分类 {categoryTotal}</option>
             {categoryCounts.has(SKILL_CATEGORY_UNCATEGORIZED) && (
               <option value={SKILL_CATEGORY_UNCATEGORIZED}>
                 {SKILL_CATEGORY_UNCATEGORIZED} {categoryCounts.get(SKILL_CATEGORY_UNCATEGORIZED)}
@@ -465,7 +468,12 @@ export function TypePageShell({ type, addItems, onInstall, onEditAgent, onOpenPr
               <EmptyState
                 icon={Icon}
                 title="没有匹配的资源"
-                description="换个关键词，或清除来源 / 分类筛选再试"
+                // 空态文案按页区分（G6 修复波）：分类筛选只存在于技能页，其它页不提
+                description={
+                  type === 'skill'
+                    ? '换个关键词，或清除来源 / 分类筛选再试'
+                    : '换个关键词，或清除来源筛选再试'
+                }
                 action={
                   <Button size="sm" variant="secondary" onClick={clearFilter}>
                     清除筛选

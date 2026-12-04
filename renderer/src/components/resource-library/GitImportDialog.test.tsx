@@ -296,4 +296,33 @@ describe('GitImportDialog', () => {
     });
     expect(resourceList).toHaveBeenCalledTimes(1);
   });
+
+  // ── F6 修复波（台账 L196）：Git 侧两条补锁 ────────────────────────────────
+
+  it('默认分类被用户改写后确认导入：第二参是改写值（不是仓库名默认值）', async () => {
+    await renderToReview();
+    const catInput = screen.getByLabelText('分类（可选）');
+    // 真实聚焦 + 输入 + 页内失焦 → 失焦提交把改写值上报父层（handleBlur 主路径）
+    act(() => {
+      catInput.focus();
+    });
+    fireEvent.change(catInput, { target: { value: '改写类' } });
+    fireEvent.blur(catInput);
+    expect((catInput as HTMLInputElement).value).toBe('改写类');
+    fireEvent.click(screen.getByRole('button', { name: '确认导入 2 条' }));
+    await waitFor(() => {
+      expect(resourceImport).toHaveBeenCalledWith('git-import-uuid-1', '改写类');
+    });
+  });
+
+  it('import reject 后分类值保留在输入框里（回 review 可改后重试）', async () => {
+    resourceImport.mockRejectedValueOnce(new Error('导入会话已失效，请重新扫描'));
+    await renderToReview();
+    expect((screen.getByLabelText('分类（可选）') as HTMLInputElement).value).toBe('superpowers');
+    fireEvent.click(screen.getByRole('button', { name: '确认导入 2 条' }));
+    await screen.findByRole('alert');
+    // 回 review：红字在场、分类值原样保留
+    expect((screen.getByLabelText('分类（可选）') as HTMLInputElement).value).toBe('superpowers');
+    expect(screen.getByRole('button', { name: '确认导入 2 条' })).toBeTruthy();
+  });
 });

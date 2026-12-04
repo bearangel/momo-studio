@@ -1048,4 +1048,65 @@ describe('ResourceDetail — 技能详情面板（技能库界面优化 Task 10�
     // 非技能项不拉内容
     expect(getSkillContentMock).toHaveBeenCalledTimes(1);
   });
+
+  // ── G4 修复波：详情面板分类输入框的可访问名 ──────────────────────────────
+  // 外层「分类」由纯 div 改 <label htmlFor>，SkillCategoryField 的输入框带同 id
+  // （role="combobox" / aria-* 不在本次范围，另行跟进）
+  it('分类字段有可访问名：label htmlFor 关联输入框（getByLabelText 命中输入框）', async () => {
+    getSkillContentMock.mockResolvedValue(skillContent());
+    render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
+    const input = await screen.findByLabelText('分类');
+    expect((input as HTMLInputElement).tagName).toBe('INPUT');
+    expect(input.id).toBe('skill-detail-category');
+    // label 的 htmlFor 与输入框 id 对应
+    const label = screen.getByText('分类');
+    expect(label.getAttribute('for')).toBe('skill-detail-category');
+  });
+
+  // ── G5 修复波（Minor 5）：内容未就绪时 name / version 回落列表行 ─────────
+  // 改动前这两个值来自列表行（零 IO）；只从内容取后，加载中 / 失败两态会失去它们。
+  // 回落源 = item.custom.skillFrontmatter（有才显示）；内容就绪后以内容为准。
+  it('内容加载中：元数据段的 name / version 回落 item.custom.skillFrontmatter', async () => {
+    getSkillContentMock.mockReturnValue(new Promise(() => {})); // 挂起 = loading 态
+    render(
+      <ResourceDetail
+        item={skillItem({ custom: { installedAt: 'x', skillFrontmatter: { name: '列表行名', version: '0.9.0' } } })}
+        onClose={vi.fn()}
+      />,
+    );
+    // 内容未就绪（加载中态，目录段与内容段都是「加载中…」）时摘要行已在场
+    expect(screen.getAllByText('加载中…').length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText('name: 列表行名')).toBeTruthy();
+    expect(screen.getByText('version: 0.9.0')).toBeTruthy();
+  });
+
+  it('内容加载失败：name / version 同样回落；内容就绪后以内容为准', async () => {
+    getSkillContentMock.mockRejectedValueOnce(new Error('读不了'));
+    const failView = render(
+      <ResourceDetail
+        item={skillItem({ custom: { installedAt: 'x', skillFrontmatter: { name: '列表行名', version: '0.9.0' } } })}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(await screen.findByText(/内容加载失败/)).toBeTruthy();
+    expect(screen.getByText('name: 列表行名')).toBeTruthy();
+    expect(screen.getByText('version: 0.9.0')).toBeTruthy();
+    failView.unmount();
+
+    // 就绪后以内容为准（列表行摘要不再出）
+    getSkillContentMock.mockResolvedValue(skillContent());
+    render(<ResourceDetail item={skillItem({ custom: { installedAt: 'x', skillFrontmatter: { name: '列表行名', version: '0.9.0' } } })} onClose={vi.fn()} />);
+    expect(await screen.findByTestId('skill-detail-content')).toBeTruthy();
+    expect(screen.getByText('name: demo')).toBeTruthy();
+    expect(screen.getByText('version: 1.2.0')).toBeTruthy();
+    expect(screen.queryByText('name: 列表行名')).toBeNull();
+  });
+
+  it('内容未就绪且列表行没有 frontmatter 摘要 → 元数据段不出悬空 frontmatter 行', async () => {
+    getSkillContentMock.mockReturnValue(new Promise(() => {}));
+    render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
+    expect(screen.getAllByText('加载中…').length).toBeGreaterThanOrEqual(1);
+    expect(screen.queryByText(/^name:/)).toBeNull();
+    expect(screen.queryByText(/^version:/)).toBeNull();
+  });
 });

@@ -96,8 +96,10 @@ interface ResourceStore {
   /** 当前 source tab，'all' = 不限 */
   sourceFilter: ResourceFilter['source'] | 'all';
   /**
-   * 技能页分类筛选（技能库界面优化 2026-12-04 §6.3）：'all' = 不限。纯前端过滤
-   * （与来源筛选同一套口径），不跨重启记忆；setActiveType 切页时重置（N1 同理由）。
+   * 技能页分类筛选（技能库界面优化 2026-12-04 §6.3）：'' = 不限（G8 修复波起哨兵
+   * 用空串——分类名经校验恒非空，不会与用户起名的分类撞车；该功能未发布、无存量
+   * 持久化值）。纯前端过滤（与来源筛选同一套口径），不跨重启记忆；setActiveType
+   * 切页时重置（N1 同理由）。
    */
   categoryFilter: string;
   /** 搜索关键词（前端过滤，无 IPC） */
@@ -119,7 +121,7 @@ interface ResourceStore {
   setTypeFilter: (f: ResourceFilter['type'] | 'all') => void;
   /** 切换 source tab 并刷新 */
   setSourceFilter: (f: ResourceFilter['source'] | 'all') => void;
-  /** 设置技能页分类筛选（纯前端过滤，无 IPC；'all' = 不限）；同时清掉陈旧的成功提示 */
+  /** 设置技能页分类筛选（纯前端过滤，无 IPC；'' = 不限）；同时清掉陈旧的成功提示 */
   setCategoryFilter: (next: string) => void;
   /** 设置搜索关键词（不触发 IPC）；同时清掉陈旧的成功提示 */
   setQuery: (q: string) => void;
@@ -206,7 +208,7 @@ export const useResourceStore = create<ResourceStore>((set, get) => ({
   hubSelfNodeId: null,
   typeFilter: 'all',
   sourceFilter: 'all',
-  categoryFilter: 'all',
+  categoryFilter: '',
   query: '',
   pluginDups: [],
   activeType: 'agent',
@@ -281,8 +283,8 @@ export const useResourceStore = create<ResourceStore>((set, get) => ({
     }
     // 切类型页时重置来源与分类筛选：筛选是页面上下文，跨页残留会让新页列表静默变空
     // （2026-10-09 真机走查 N1：Agent 页点「网络」→ 切 MCP 页空列表被误读为空库；
-    // 分类筛选随 2026-12-04 技能页加入，同理由一并重置）
-    set({ activeType: t, typeFilter: t, sourceFilter: 'all', categoryFilter: 'all', installNotice: null });
+    // 分类筛选随 2026-12-04 技能页加入，同理由一并重置；G8 起哨兵是空串）
+    set({ activeType: t, typeFilter: t, sourceFilter: 'all', categoryFilter: '', installNotice: null });
     void get().load();
   },
 

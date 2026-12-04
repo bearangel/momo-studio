@@ -88,7 +88,7 @@ beforeEach(() => {
   useResourceStore.setState({
     items: [], loading: false, error: null, installNotice: null,
     hubDegraded: false, hubUpdates: {},
-    typeFilter: 'mcp', sourceFilter: 'all', categoryFilter: 'all', query: '',
+    typeFilter: 'mcp', sourceFilter: 'all', categoryFilter: '', query: '',
     activeType: 'mcp', pluginDups: [],
   });
   useHubStore.setState({ status: null, nodes: [], loadError: null });
@@ -852,7 +852,7 @@ describe('TypePageShell - 技能页分类筛选（技能库界面优化 Task 9�
     expect(screen.getByText('技能二')).toBeTruthy();
 
     // 搜索命中分类名（不区分大小写）：SUPER 命中两条 superpowers；技能写被滤掉
-    act(() => { useResourceStore.setState({ sourceFilter: 'all', categoryFilter: 'all', query: 'SUPER' }); });
+    act(() => { useResourceStore.setState({ sourceFilter: 'all', categoryFilter: '', query: 'SUPER' }); });
     expect(document.querySelectorAll('[data-testid^="resource-card-"]')).toHaveLength(2);
     expect(screen.queryByText('技能写')).toBeNull();
 
@@ -865,7 +865,7 @@ describe('TypePageShell - 技能页分类筛选（技能库界面优化 Task 9�
     const s = useResourceStore.getState();
     expect(s.query).toBe('');
     expect(s.sourceFilter).toBe('all');
-    expect(s.categoryFilter).toBe('all');
+    expect(s.categoryFilter).toBe('');
   });
 
   it('有分类筛选时改分类把选中技能筛掉 → 详情面板收起（现有 N2 规则）；无筛选时就地更新', () => {
@@ -904,5 +904,66 @@ describe('TypePageShell - 技能页分类筛选（技能库界面优化 Task 9�
     act(() => { useResourceStore.setState({ items: [{ ...skillA, skillCategory: '新分类' }, skillB] }); });
     expect(within(catSelect()).queryByRole('option', { name: /^旧分类/ })).toBeNull();
     expect(within(catSelect()).getByRole('option', { name: '新分类 2' })).toBeTruthy();
+  });
+
+  // ── G8 修复波：哨兵 'all' → ''（用户起名 "all" 的分类不再与「全部」撞车）──
+
+  it('「全部分类」选项的 value 是空串（哨兵），选中即回不限', () => {
+    useResourceStore.setState({ typeFilter: 'skill', activeType: 'skill', items: catItems, categoryFilter: 'superpowers' });
+    renderSkillPage();
+    const firstOption = within(catSelect()).getAllByRole('option')[0] as HTMLOptionElement;
+    expect(firstOption.value).toBe('');
+    expect(firstOption.textContent).toContain('全部分类');
+    // 切回全部分类 → categoryFilter 回空串哨兵，列表恢复全量
+    fireEvent.change(catSelect(), { target: { value: '' } });
+    expect(useResourceStore.getState().categoryFilter).toBe('');
+    expect(document.querySelectorAll('[data-testid^="resource-card-"]')).toHaveLength(catItems.length);
+  });
+
+  it('用户起名 "all" 的分类可以正常筛选（不再与哨兵撞车）', () => {
+    const allNamed = mkSkill({ id: 'custom-skill-all', slug: 'allcat', name: 'all 分类技能', skillCategory: 'all' });
+    const other = mkSkill({ id: 'custom-skill-x', slug: 'x', name: '其它技能', skillCategory: '写作' });
+    useResourceStore.setState({ typeFilter: 'skill', activeType: 'skill', items: [allNamed, other] });
+    renderSkillPage();
+    // "all" 作为普通分类名出现在下拉里
+    expect(within(catSelect()).getByRole('option', { name: 'all 1' })).toBeTruthy();
+    // 选它 → 只剩这一条（旧哨兵语义下 value='all' 是「全部」，会列出两条）
+    fireEvent.change(catSelect(), { target: { value: 'all' } });
+    expect(useResourceStore.getState().categoryFilter).toBe('all');
+    expect(document.querySelectorAll('[data-testid^="resource-card-"]')).toHaveLength(1);
+    expect(screen.getByText('all 分类技能')).toBeTruthy();
+    expect(screen.queryByText('其它技能')).toBeNull();
+  });
+
+  // ── G7 修复波（台账 L155）：计数循环按类型过滤——切页瞬间 items 还是上一页的
+  // 行（load 未返回）时，非技能行不得按「未分类」计进技能页的分类下拉 ──
+  it('items 里混入非技能行（切页瞬间的陈旧行）→ 不计入分类下拉计数', () => {
+    useResourceStore.setState({ typeFilter: 'skill', activeType: 'skill', items: [itemA] });
+    renderSkillPage();
+    // itemA 是 mcp 行：修复前它被按「未分类」计入（全部分类 1 / 未分类 1 闪变）
+    expect(within(catSelect()).getByRole('option', { name: '全部分类 0' })).toBeTruthy();
+    expect(within(catSelect()).queryByRole('option', { name: /^未分类/ })).toBeNull();
+  });
+
+  // ── G6 修复波（Minor 12）：空态文案按页区分——分类筛选只存在于技能页 ──
+  it('非技能页过滤空态不提「分类筛选」', () => {
+    useResourceStore.setState({ items: [itemA], query: 'zzz不存在xyz' });
+    render(
+      <TypePageShell type="mcp" addItems={[]} onInstall={vi.fn()} onEditAgent={vi.fn()} onOpenPreset={vi.fn()} />,
+    );
+    expect(screen.getByText('没有匹配的资源')).toBeTruthy();
+    expect(screen.getByText('换个关键词，或清除来源筛选再试')).toBeTruthy();
+    expect(screen.queryByText('换个关键词，或清除来源 / 分类筛选再试')).toBeNull();
+  });
+
+  it('技能页过滤空态保留「分类筛选」提示', () => {
+    useResourceStore.setState({
+      typeFilter: 'skill', activeType: 'skill',
+      items: [mkSkill({ id: 'custom-skill-g', slug: 'g', name: '技能庚', skillCategory: '写作' })],
+      query: 'zzz不存在xyz',
+    });
+    renderSkillPage();
+    expect(screen.getByText('没有匹配的资源')).toBeTruthy();
+    expect(screen.getByText('换个关键词，或清除来源 / 分类筛选再试')).toBeTruthy();
   });
 });

@@ -6,8 +6,10 @@
 // 是编辑态，Esc 显式还原为 value。
 // 下拉（预览定值合同）：项高 28px；首项「新建「<输入>」」（Plus 14px、选中态底色，
 // 仅当输入非空且不在候选里时出现）；其后是已有分类（Folder 14px）。
-// 键盘：输入即过滤候选（不区分大小写、子串匹配）；↑↓ 移动高亮（循环，收起时先重开）；
-// Enter 确认（高亮是候选取候选值，否则取输入的原样文本）；Esc 显式还原并收起。
+// 键盘：输入即过滤候选（不区分大小写、子串匹配）；↑↓ 移动高亮（循环，收起时先重开，
+// 重开时高亮落当前值所在项——见下方 G2 说明）；Enter 确认（高亮是候选取候选值，否则
+// 取输入的原样文本；提交值等于当前 value 时不进父层——与失焦提交同口径）；Esc 显式
+// 还原并收起。
 // 弹窗宿主（任务 14b）：下拉展开期间经 lib/escape-consumers 登记 Esc 消费——宿主
 // ui/Dialog 的 capture 监听在关弹窗之前先问登记表，故 Esc 只收下拉并还原草稿、
 // 不关弹窗；登记与挂载顺序无关（Git 导入弹窗的分类字段在 review 阶段才出现，晚于
@@ -25,8 +27,15 @@
 // 位于箭头左侧、间隔 4px）；输入框右侧恒内嵌下拉箭头（ChevronDown 14px，同 ui/Select）
 // ——视觉提示，点击即聚焦输入框展开下拉，不是独立的展开 / 收起开关；右侧内边距随之
 // 32px / 44px。
-// 超长即时提示（规格 §6.3）：草稿按码点计超 SKILL_CATEGORY_MAX_CODE_POINTS（镜像主进程
-// 上限 40）时提示换「分类名最多 40 个字符」（warning 色），Enter / 点候选不提交、草稿保留。
+// 超长即时提示（规格 §6.3）：有草稿时按草稿、无草稿时按 value（trim 后按码点计，
+// G3——超长默认值如 Git 导入的仓库名也要有即时提示）超 SKILL_CATEGORY_MAX_CODE_POINTS
+// （镜像主进程上限 40）时提示换「分类名最多 40 个字符」。提交拦截只对未确认的草稿：
+// 超长草稿 Enter / 点候选不提交、草稿保留；失焦照常提交（拦截交给主进程唯一校验点
+// 与详情面板的渲染层兜底）；无草稿时超长 value 不拦换选（点候选 / Enter 提交的是
+// 候选值，本来就是合法名字）。
+// 展开高亮（G2）：无草稿展开（聚焦 / 点箭头 / 收起后按 ↓ / ↑ 重开）时高亮落在等于
+// 当前 value 的候选项上，value 为空或不在候选里仍高亮首项——详情面板即时生效，一次
+// 没输入的 Enter 不得改掉分类；有草稿（未确认输入）时与输入态同语义、高亮归零。
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { ChevronDown, Folder, Plus, X } from 'lucide-react';
 import { cn } from '../../lib/cn';
@@ -102,9 +111,14 @@ export function SkillCategoryField({
       ? candidates
       : candidates.filter((c) => c.toLowerCase().includes(query.toLowerCase()));
   const freshName = query.trim();
-  // 超长即时提示（规格 §6.3，镜像主进程 category-rules 的上限）：草稿按码点计超上限时
-  // 提示换超长文案，Enter / 点候选 / 失焦都不提交（不把非法值送进父层），草稿保留
-  const overLimit = [...freshName].length > SKILL_CATEGORY_MAX_CODE_POINTS;
+  // 超长即时提示（规格 §6.3，镜像主进程 category-rules 的上限）：有草稿看草稿、
+  // 无草稿看 value（trim 后按码点计，G3——超长默认值也要有即时提示）
+  const shownName = draft !== null ? freshName : value.trim();
+  const overLimit = [...shownName].length > SKILL_CATEGORY_MAX_CODE_POINTS;
+  // 提交拦截只对未确认的草稿（G1 注释勘正：失焦对超长草稿照常提交，拦截交给
+  // 主进程唯一校验点与详情面板的渲染层兜底；无草稿时点候选 / Enter 换选提交的是
+  // 候选值，不被 value 的超长拦住）
+  const draftOverLimit = draft !== null && overLimit;
   // 新建项仅当输入非空且不在候选里（与已有分类精确同名就不算新建）
   const hasCreate = freshName !== '' && !candidates.includes(freshName);
   const entries: DropdownEntry[] = [
@@ -114,8 +128,20 @@ export function SkillCategoryField({
   // 过滤把列表缩短时高亮钳到末项（新序列语义上已是另一份列表时由 reset 归零）
   const activeIdx = entries.length === 0 ? 0 : Math.min(highlight, entries.length - 1);
 
+  /**
+   * 当前 value 在候选里的下标（G2）：无草稿展开时高亮落点——落在等于当前值的
+   * 候选项上，value 为空或不在候选里返回 0（首项）。有草稿时不走这里（展开按
+   * 输入态语义归零）。
+   */
+  const highlightOfValue = (): number => {
+    const idx = entries.findIndex((e) => e.kind === 'existing' && e.value === value);
+    return idx === -1 ? 0 : idx;
+  };
+
   const commit = (next: string): void => {
-    onChange(next);
+    // 与失焦提交同口径：next 等于当前 value 时不进父层（G2——详情面板即时生效，
+    // 聚焦后直接 Enter 落在高亮=当前值上，一次没输入的 Enter 不得触发写库）
+    if (next !== value) onChange(next);
     setDraft(null);
     setOpen(false);
   };
@@ -183,11 +209,12 @@ export function SkillCategoryField({
     if (e.nativeEvent.isComposing) return;
     if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       if (entries.length === 0) return;
-      // 已聚焦但下拉收起（Esc / Enter 之后）：↓ / ↑ 先重新展开，不移动
+      // 已聚焦但下拉收起（Esc / Enter 之后）：↓ / ↑ 先重新展开，不移动——
+      // 无草稿时高亮落当前值所在项（与聚焦 / 点箭头一致，G2）
       if (!open) {
         e.preventDefault();
         setOpen(true);
-        setHighlight(0);
+        setHighlight(draft === null ? highlightOfValue() : 0);
         return;
       }
       e.preventDefault();
@@ -197,7 +224,7 @@ export function SkillCategoryField({
     }
     if (e.key === 'Enter') {
       e.preventDefault();
-      if (overLimit) return; // 超长：不提交（高亮候选也一样），保留草稿让提示在场
+      if (draftOverLimit) return; // 超长草稿：不提交（高亮候选也一样），保留草稿让提示在场
       if (open && entries.length > 0) {
         const entry = entries[activeIdx];
         if (entry) commit(entry.value);
@@ -226,7 +253,9 @@ export function SkillCategoryField({
           onKeyDown={handleKeyDown}
           onFocus={() => {
             setOpen(true);
-            setHighlight(0);
+            // 无草稿展开：高亮落当前值所在项（G2）；有草稿（窗口失活后重聚焦）
+            // 是未确认输入，按输入态语义归零
+            setHighlight(draft === null ? highlightOfValue() : 0);
           }}
           onBlur={handleBlur}
           placeholder={placeholder}
@@ -266,7 +295,8 @@ export function SkillCategoryField({
             if (disabled) return; // 禁用期零副作用（禁用输入框也不可聚焦）
             inputRef.current?.focus();
             setOpen(true);
-            setHighlight(0);
+            // 与聚焦同口径：无草稿落当前值所在项（G2），有草稿归零
+            setHighlight(draft === null ? highlightOfValue() : 0);
           }}
         >
           <ChevronDown size={14} strokeWidth={1.75} aria-hidden />
@@ -289,11 +319,11 @@ export function SkillCategoryField({
                       ? 'bg-surface-active text-accent-600 dark:text-accent-300'
                       : 'text-primary hover:bg-surface-3',
                   )}
-                  // 按下不夺焦点：click 才能落在仍处编辑态的控件上；超长时不提交（草稿保留让提示在场）
+                  // 按下不夺焦点：click 才能落在仍处编辑态的控件上；超长草稿不提交（草稿保留让提示在场）
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => {
                     if (disabled) return; // 禁用期零副作用（下拉此时本就不渲染，纵深防御）
-                    if (overLimit) return;
+                    if (draftOverLimit) return;
                     commit(entry.value);
                   }}
                 >
