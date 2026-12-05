@@ -4,7 +4,7 @@
 // 2026-12-05 验收反馈修订：段序重排 +「状态」改「来源」+ 内容框上限，设计附录 F U4 / R-F3 / R-F4）。
 // ResourceDetail 在 item.type === 'skill' 时拆给本文件渲染——非技能项路径零改动；
 // 段序（C3，2026-12-05 修订后）：分类 → 描述 → 来源 → 内容 → 文件 → README（折叠块）→
-// 元数据 → 安装目录（挪到最后一段），其中「描述 / 来源 / 元数据」是各类型共用的既有段，
+// 元数据 → 安装目录（挪到最后一段），其中「描述 / 状态（技能项的段头作「来源」）/ 元数据」是各类型共用的既有段，
 // 仍留在 ResourceDetail。
 // 本文件产出：
 //   - useSkillContent：getSkillContent 加载 hook（面板打开即拉、item 切换重拉、
@@ -215,8 +215,7 @@ function SkillDirRow({ item, content }: { item: ResourceItem; content: SkillCont
 }
 
 /** 技能详情首段（C3 段序）：只剩分类（可改）——安装目录已挪到 SkillDetailOutro（末段） */
-export function SkillDetailIntro({ item }: { item: ResourceItem; content: SkillContentState }): JSX.Element {
-  // content 保留在 props 类型里（签名不变，调用方照传）——重排后本段不再消费内容态
+export function SkillDetailIntro({ item }: { item: ResourceItem }): JSX.Element {
   return (
     <div>
       {/* 可访问名（G4 修复波）：外层「分类」由纯 div 改 label——分类输入框经

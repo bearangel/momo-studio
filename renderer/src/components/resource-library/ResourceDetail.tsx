@@ -172,7 +172,7 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
   const setActiveView = useUiStore((s) => s.setActiveView);
   // agent 项的能力卡统一由 AgentCapabilityCard 渲染；「配置预览」只留给非 agent 分支
   const isAgent = item.type === 'agent';
-  // 技能项走专属段序（Task 10 / 预览 C3），共用段（描述 / 状态 / 元数据）仍在本文件
+  // 技能项走专属段序（Task 10 / 预览 C3），共用段（描述 / 状态（技能项的段头作「来源」）/ 元数据）仍在本文件
   const isSkill = item.type === 'skill';
   // 技能内容（规格 §6.7）：面板打开即拉、item 切换重拉；非技能项不拉（id = null）
   const skillContent = useSkillContent(isSkill ? item.id : null);
@@ -279,7 +279,7 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
             （重复 key 会让 React 配对错乱、旧实例残留）；按 item.id 变化重挂载，
             分类行 / 目录行的局部状态（提交错误、reveal 红字）不跨技能残留
             （评审 Important 1）── */}
-        {isSkill && <SkillDetailIntro key={`intro-${item.id}`} item={item} content={skillContent} />}
+        {isSkill && <SkillDetailIntro key={`intro-${item.id}`} item={item} />}
 
         {/* 导语：描述（不属于三段） */}
         <div>

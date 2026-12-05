@@ -212,6 +212,8 @@ describe('UploadSkillDialog — 本地 zip 上传自定义 skill', () => {
     await waitFor(() => {
       expect(screen.getByRole('button', { name: '上传中…' })).toBeDisabled();
     });
+    // 文件选择按钮同在锁定期（R-F1 评审顺手项 M3）
+    expect(screen.getByRole('button', { name: '选择文件...' })).toBeDisabled();
     // 再次点击不应触发第二次调用
     fireEvent.click(screen.getByRole('button', { name: '上传中…' }));
     // FileReader.onload 异步——必须 waitFor（与 RegisterMcp 测试的同步断言不同），
@@ -413,10 +415,10 @@ describe('UploadSkillDialog — 本地 zip 上传自定义 skill', () => {
     expect(screen.queryByText(/__MACOSX/)).toBeNull();
     // zip 结构锁一整句（<p> 的整段 textContent）：只锁首个片段的话，删掉后半句
     // 「单子目录包裹…多子目录批量」不会红。期望文本以渲染后的 DOM 为准（折行空白：
-    // 「、」后有一个半角空格；「多个」与 <code> 之间无空格）。
+    // 「、」后无空格；「多个」与 <code> 之间有一个半角空格——写在同一行保留下来）。
     const zipNote = screen.getByText(/支持三种 zip 结构/);
     expect(zipNote).toHaveTextContent(
-      '支持三种 zip 结构：扁平（SKILL.md 在根目录）、 单子目录包裹（<slug>/SKILL.md）、多子目录批量（多个<slug>/）。',
+      '支持三种 zip 结构：扁平（SKILL.md 在根目录）、单子目录包裹（<slug>/SKILL.md）、多子目录批量（多个 <slug>/）。',
     );
     expect(screen.getByLabelText('分类（可选）')).toHaveAttribute('placeholder', '选择已有分类，或输入新分类');
     expect(screen.queryByText('选已有分类，或输入新分类')).toBeNull();

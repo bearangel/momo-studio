@@ -180,7 +180,7 @@ describe('SkillCategoryField', () => {
     expect(options().every((o) => o.getAttribute('aria-selected') !== 'true')).toBe(true);
   });
 
-  it('value 为空（三个弹窗的形态）→ 聚焦展开直接 Enter：onChange 不被调、只收起、输入框仍显示 value', () => {
+  it('value 为空（弹窗宿主的形态）→ 聚焦展开直接 Enter：onChange 不被调、只收起、输入框仍显示 value', () => {
     const { input, onChange } = renderField({ value: '' });
     fireEvent.focus(input);
     fireEvent.keyDown(input, { key: 'Enter' });
@@ -519,6 +519,8 @@ describe('SkillCategoryField', () => {
     expect(screen.queryByText(HINT)).toBeNull();
     fireEvent.change(input, { target: { value: 'ok' } });
     expect(screen.queryByText(OVER_LIMIT_HINT)).toBeNull();
+    // 降回后提示行整行消失（hideHint 在，不回落默认文案）
+    expect(screen.queryByText(HINT)).toBeNull();
   });
 });
 

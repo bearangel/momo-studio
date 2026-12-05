@@ -750,6 +750,9 @@ describe('ResourceDetail — 技能详情面板（技能库界面优化 Task 10�
     expect(screen.getByText('allowedTools: read_file')).toBeTruthy();
     expect(screen.getByText('tags: demo、文档')).toBeTruthy();
     expect(screen.getByText('Momo Studio')).toBeTruthy();
+    // 详情面板不设 hideHint（回归锁）：面板没有占位提示，这行默认提示是唯一引导文案，
+    // 宿主误传 hideHint 会把它整个吞掉
+    expect(screen.getByText('选已有分类，或输入新分类')).toBeTruthy();
   });
 
   it('技能项的状态段改名「来源」：不显示类型文字「技能」，版本号保留；无版本时只有来源徽标', async () => {
@@ -761,12 +764,18 @@ describe('ResourceDetail — 技能详情面板（技能库界面优化 Task 10�
     expect(screen.queryByText('技能')).toBeNull();
     expect(screen.getByText('v1.0.0')).toBeTruthy();
     expect(screen.getByText('自定义')).toBeTruthy();
+    // 「来源」段整段文本精确断言（有版本）：段头 + 来源徽章 + 版本号，无别的字符
+    const sectionWithVersion = screen.getByText('来源').closest('section') as HTMLElement;
+    expect(sectionWithVersion.textContent).toBe('来源自定义v1.0.0');
     unmount();
 
     render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
     await screen.findByTestId('skill-detail-content');
     expect(screen.getByText('来源')).toBeTruthy();
-    expect(screen.queryByText(/^v\d/)).toBeNull();
+    // 「来源」段整段文本精确断言（无版本）：只有来源徽章——无版本文字、无孤立 v / ·
+    // （旧断言 queryByText(/^v\d/) 锁不住孤立的「v」，也从未断言过「·」）
+    const sectionNoVersion = screen.getByText('来源').closest('section') as HTMLElement;
+    expect(sectionNoVersion.textContent).toBe('来源自定义');
   });
 
   it('非技能项的状态段不变（回归锁）：MCP 仍叫「状态」并显示类型文字与版本', () => {
@@ -781,7 +790,10 @@ describe('ResourceDetail — 技能详情面板（技能库界面优化 Task 10�
     render(<ResourceDetail item={skillItem({ source: 'plugin', pluginDisabled: true })} onClose={vi.fn()} />);
     await screen.findByTestId('skill-detail-content');
     expect(screen.getByText('来源')).toBeTruthy();
-    expect(screen.getByText('插件已停用')).toBeTruthy();
+    // 徽标锁「在来源段里」而不只是「在场」：段头改名 / 重排时徽标被挪出段的回归
+    expect(
+      within(screen.getByText('来源').closest('section') as HTMLElement).getByText('插件已停用'),
+    ).toBeTruthy();
   });
 
   it('内容框类名契约（验收反馈 U4）：最大高 60vh、超出内滚；旧定值 168px 不得残留', async () => {

@@ -164,13 +164,13 @@ export function UploadSkillDialog({ onClose, onSuccess }: Props) {
             disabled={lockAll}
           />
           <p className="text-xs text-tertiary mt-1">
-            支持三种 zip 结构：扁平（<code>SKILL.md</code> 在根目录）、
-            单子目录包裹（<code>{'<slug>/SKILL.md'}</code>）、多子目录批量（多个
-            <code>{'<slug>/'}</code>）。
+            支持三种 zip 结构：扁平（
+            <code>SKILL.md</code> 在根目录）、单子目录包裹（
+            <code>{'<slug>/SKILL.md'}</code>）、多子目录批量（多个 <code>{'<slug>/'}</code>）。
           </p>
         </div>
 
-        {/* 分类（可选）：整包归同一分类（设计附录 F）。上传锁定期经 disabled prop
+        {/* 分类（可选）：整包归入同一分类；文案见设计附录 F R-F6。上传锁定期经 disabled prop
             随操作锁一并禁用（真实禁用：点击处理器零副作用、下拉不渲染）；说明行
             按定值合同贴在字段下方。 */}
         <div className="flex flex-col gap-1 min-w-0">
