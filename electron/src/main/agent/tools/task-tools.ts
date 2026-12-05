@@ -685,8 +685,9 @@ export function listDelegationTargets(workspaceId: string, roomId: string): Dele
   }));
 
   // 队长不可用的团队不列；队长查不到（成员行不在）的团队照旧列——查不到不等于不可用
+  const allTeams = listTeams(workspaceId);
   const teams: DelegationTargetTeam[] = [];
-  for (const t of listTeams(workspaceId)) {
+  for (const t of allTeams) {
     const leader = t.members.find((m) => m.instanceId === t.leaderInstanceId);
     if (leader !== undefined && (leader.unavailableReason ?? null) !== null) continue;
     teams.push({
@@ -712,7 +713,14 @@ export function listDelegationTargets(workspaceId: string, roomId: string): Dele
         : '本工作空间暂无 agent 成员，无法指派 assigneeAgentId',
     );
   }
-  if (teams.length === 0) notes.push('本工作空间暂无团队');
+  if (teams.length === 0) {
+    // 团队同理（与成员那句同构）：原本有团队、因队长都不可用才被滤空 → 说清原因
+    notes.push(
+      allTeams.length > 0
+        ? '本工作空间的团队队长都不可用（所属插件已停用），无法本机指派 targetTeamId'
+        : '本工作空间暂无团队',
+    );
+  }
   return { agents, teams, sessions, notes };
 }
 

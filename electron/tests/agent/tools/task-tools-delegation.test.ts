@@ -301,4 +301,33 @@ describe('list_delegation_targets：不可用的插件智能体不在名单里�
     expect(result.notes).toContain('本工作空间的 agent 成员都不可用（所属插件已停用），无法本机指派 assigneeAgentId');
     expect(result.notes).not.toContain('本工作空间暂无 agent 成员，无法指派 assigneeAgentId');
   });
+
+  it('有团队、但队长都不可用而被滤成空列表 → notes 提示队长都不可用，不再说「暂无团队」', async () => {
+    // 工作空间里有两个团队、队长都是 X（不可用）；成员里还有可用的——成员那句提示不该出现
+    const wsId = await newDisabledWorkspace();
+    seedMember('inst-pg', wsId, AV.pluginDef);
+    saveAgentDefinition(makeDef('def-ok', '可用执行者', '自定义智能体'));
+    const ok = (await addMember(wsId, 'def-ok', generateAgentUserId('ok-executor'))).instanceId;
+    createTeam(wsId, '甲队', '👥', ['inst-pg', ok], 'inst-pg');
+    createTeam(wsId, '丙队', '👥', ['inst-pg', ok], 'inst-pg');
+
+    const result = await list(wsId);
+
+    expect(result.teams).toEqual([]);
+    expect(result.notes).toContain('本工作空间的团队队长都不可用（所属插件已停用），无法本机指派 targetTeamId');
+    expect(result.notes).not.toContain('本工作空间暂无团队');
+    expect(result.notes).toHaveLength(1); // 成员里还有可用的 → 只有团队这一句
+  });
+
+  it('原本就没有团队 → 仍是既有的「暂无团队」（控制器的裁定：这句只换「有团队而被滤空」的情形）', async () => {
+    const wsId = await newDisabledWorkspace();
+    seedMember('inst-pg', wsId, AV.pluginDef);
+    saveAgentDefinition(makeDef('def-ok', '可用执行者', '自定义智能体'));
+    await addMember(wsId, 'def-ok', generateAgentUserId('ok-executor'));
+
+    const result = await list(wsId);
+
+    expect(result.teams).toEqual([]);
+    expect(result.notes).toEqual(['本工作空间暂无团队']);
+  });
 });
