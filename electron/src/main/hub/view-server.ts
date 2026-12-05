@@ -318,19 +318,33 @@ export class ViewServer {
     }
   }
 
-  /** view.workspace 组装（七字段——配置面与 snapshot-builder 查询域对齐）。 */
+  /**
+   * view.workspace 组装（七字段——配置面与 snapshot-builder 查询域对齐）。
+   * 名单排除（2026-12-05 插件总闸设计 §3.3(c)，R9）：所属插件在本工作空间已停用的插件智能体
+   * 是「不可用的成员」——agentMembers 不列它；队长不可用的团队整队不列；其余团队的
+   * memberNames 只列可用成员的名字。判定不在这里另写：读成员行上现算的 unavailableReason
+   * （agent-queries 的 rowToMember → definition-availability）。
+   * 节点快照（snapshot-builder）不走这条——它是配置面的忠实描述，照常列出。
+   */
   private assembleWorkspace(workspaceId: string, workspaceName: string): ViewOverview {
-    const members = listMembers(workspaceId);
+    const members = listMembers(workspaceId).filter((m) => (m.unavailableReason ?? null) === null);
     const nameByInstance = new Map(members.map((m) => [m.instanceId, m.agentName]));
     const agentMembers = members.map((m) => {
       const def = getAgentDefinition(m.agentDefinitionId);
       return { name: m.agentName, ...(def?.slug ? { agentSlug: def.slug } : {}) };
     });
-    const teams = listTeams(workspaceId).map((t) => ({
-      name: t.name,
-      leaderName: nameByInstance.get(t.leaderInstanceId) ?? '',
-      memberNames: t.members.map((mm) => nameByInstance.get(mm.instanceId) ?? mm.agentName),
-    }));
+    const teams = listTeams(workspaceId)
+      // 队长不在可用名单里 → 整队不列
+      .filter((t) => nameByInstance.has(t.leaderInstanceId))
+      .map((t) => ({
+        name: t.name,
+        leaderName: nameByInstance.get(t.leaderInstanceId) ?? '',
+        // 成员名只取可用名单里的（不可用的成员没有名字可列）
+        memberNames: t.members.flatMap((mm) => {
+          const memberName = nameByInstance.get(mm.instanceId);
+          return memberName === undefined ? [] : [memberName];
+        }),
+      }));
     const mcpEnabled = listRegistered()
       .filter((m) => m.enabled && m.transport === 'stdio' && !m.url && m.source !== 'plugin')
       .map((m) => m.name);

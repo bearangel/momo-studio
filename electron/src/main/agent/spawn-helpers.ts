@@ -13,6 +13,8 @@
 //   （取代 v1 parent_instance_id 链查询，spec §4.7）；opts 携带本地身份
 //   agentUserId，不再传 Matrix 凭据。Task 15：团队会话 id 字段随团队会话
 //   概念退役删除（dispatch 目标会话一律用 executionSessionId）。
+// 插件总闸（2026-12-05-plugin-master-switch-agents §3.3(c)）：所属插件在本工作空间
+//   已停用的插件智能体不进派发快照——不在 subAgents 里，也不计入「有效成员数 > 1」。
 
 import path from 'node:path';
 import fs from 'node:fs';
@@ -43,8 +45,9 @@ import {
 import { getProvider, type ModelProvider } from './provider-crud';
 import { resolveAgentModelRef } from './agent-model-ref';
 // 拉起总闸（2026-12-05 插件总闸覆盖插件智能体）：插件自带的智能体在所属插件停用的
-// 工作空间里装配不出 AGENT_CONFIG——叶子模块，只依赖 plugin/registry 与 storage/db
-import { assertAgentDefAvailable } from './definition-availability';
+// 工作空间里装配不出 AGENT_CONFIG——叶子模块，只依赖 plugin/registry 与 storage/db。
+// 同一模块的 agentUnavailableReason 给派发快照做名单排除（§3.3(c)）：可用性判定只此一个入口
+import { agentUnavailableReason, assertAgentDefAvailable } from './definition-availability';
 import { getSecret } from '../storage/keychain';
 import { getDb } from '../storage/db';
 import { logger } from '../logger';
@@ -75,10 +78,11 @@ export interface DispatchSnapshot {
   subAgents: SubAgentRef[];
 }
 
-/** 快照查询的扁平行：会话内一个有效成员（含自己）对应一行 */
+/** 快照查询的扁平行：会话内一个成员（含自己）对应一行 */
 interface SnapshotRow {
   session_id: string;
   instance_id: string;
+  agent_definition_id: string;
   slug: string;
   name: string;
   description: string;
@@ -98,8 +102,13 @@ interface SnapshotRow {
  *   3. 有效性过滤：JOIN workspace_agent_members + agent_definitions——被移出
  *      workspace 的成员（FK 级联通常已清行，防御历史残留）不计入成员数，
  *      也不进 subAgents
- *   4. 按 sessions.workspace_id 限定本 workspace，跨 ws 会话不串位
- *   5. 按 sessions.team_id 限定作用域（2026-12-01 团队作用域设计 §5.2）：
+ *   4. 名单排除（2026-12-05 插件总闸设计 §3.3(c)）：所属插件在本工作空间已停用的
+ *      插件智能体同样不计入成员数、不进 subAgents——取回后、分组之前经
+ *      definition-availability 的 agentUnavailableReason 滤掉（判定的唯一入口；
+ *      不在 SQL 里另写一份启停 JOIN）。只剩队长的会话 isLeader=false，不注入
+ *      派发工具；滤掉的那个也不占 dispatch:<slug> 的名字
+ *   5. 按 sessions.workspace_id 限定本 workspace，跨 ws 会话不串位
+ *   6. 按 sessions.team_id 限定作用域（2026-12-01 团队作用域设计 §5.2）：
  *      teamId=null 只看无团会话；否则只看挂该团的会话——派发注入条件与
  *      subAgents 随运行时作用域收窄，跨作用域不串位
  *
@@ -107,7 +116,7 @@ interface SnapshotRow {
  * 已 spawn 的配置（下一次 spawn 才重算）。不按 last_running 过滤——spec §4.6
  * 接待路由对离线目标自动拉起，离线成员可被 dispatch。
  *
- * @param workspaceId 目标 workspace（会话归属过滤）
+ * @param workspaceId 目标 workspace（会话归属过滤；也是可用性判定的工作空间）
  * @param instanceId 被判定的成员实例
  * @param teamId 运行时作用域的团队归属（null = 基础作用域，只看无团会话）
  */
@@ -118,7 +127,7 @@ export function buildDispatchSnapshot(
 ): DispatchSnapshot {
   // 团队过滤拼进 SQL：teamId=null → IS NULL（命中无团会话），否则等值过滤。
   // 参数顺序固定在 WHERE 末尾（workspaceId → instanceId → [teamId]）
-  const sql = `SELECT m.session_id, m.instance_id, d.slug, d.name, d.description
+  const sql = `SELECT m.session_id, m.instance_id, a.agent_definition_id, d.slug, d.name, d.description
        FROM session_members m
        JOIN sessions s ON s.id = m.session_id
        JOIN workspace_agent_members a ON a.instance_id = m.instance_id
@@ -129,11 +138,16 @@ export function buildDispatchSnapshot(
          )
          ${teamId === null ? 'AND s.team_id IS NULL' : 'AND s.team_id = ?'}
        ORDER BY m.added_at ASC`;
-  const rows = (
+  const allRows = (
     teamId === null
       ? getDb().prepare(sql).all(workspaceId, instanceId)
       : getDb().prepare(sql).all(workspaceId, instanceId, teamId)
   ) as SnapshotRow[];
+  // 名单排除（§3.3(c)）：取回后、分组之前滤掉不可用的成员——过滤后的行才参与
+  // 「有效成员数 > 1」与 subAgents 的去重。非插件定义不触库；插件定义每次现读启停表
+  const rows = allRows.filter(
+    (row) => agentUnavailableReason(row.agent_definition_id, workspaceId) === null,
+  );
 
   // 按会话分组：有效成员数 > 1 的 leader 会话才命中
   const bySession = new Map<string, SnapshotRow[]>();

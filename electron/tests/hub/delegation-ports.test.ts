@@ -4,7 +4,12 @@
 //                         新回合无流行」不得误判假 failed）
 //   sessionTailProduct    事件挑选（text_delta / final.body / tool_call_start）与
 //                         rowid 单调游标（含不可读条目推进游标、跨会话隔离）
-//   resolveAgentInstanceProduct  slug 匹配与默认 agent 回退（跨空间脏默认值拒绝）
+//   resolveAgentInstanceProduct  slug 匹配与默认 agent 回退（跨空间脏默认值拒绝）；
+//                         名单排除（设计 2026-12-05-plugin-master-switch-agents
+//                         §3.3(c)，R9）：不可用的插件智能体当作找不到——slug 命中与
+//                         默认智能体兜底两条都算；resolveAgentInstanceByNameProduct 同
+//   startTurn              委派进站首回合在接待者不可用时显式失败（控制器裁定）——
+//                         发送前看 mention 的成员、发送后看 sendUserMessage 的 readOnly
 // 夹具纪律（mirror-applier.test 同款）：真 migrations DB（AP_USER_DATA_DIR 指向 tmp
 // 目录），只 mock 进程边界（electron / 会话执行入口 / logger）——agent/workspace/
 // messages 全部走真实表与真实查询代码（momo-test-rules #5 mock 收窄）。
@@ -22,8 +27,9 @@ vi.mock('electron', () => ({
 vi.mock('../../src/main/im/session-ops', () => ({
   createCollabSession: vi.fn(() => ({ id: 'sess-x' })),
 }));
+// sendUserMessage 生产恒返回 { readOnly }——替身保持同一形状（startTurn 读它判会话有没有可用成员）
 vi.mock('../../src/main/im/session-service', () => ({
-  sendUserMessage: vi.fn(async () => undefined),
+  sendUserMessage: vi.fn(async () => ({ readOnly: false })),
   broadcastSessionListChanged: vi.fn(),
 }));
 vi.mock('../../src/main/agent/router-bootstrap', () => ({
@@ -37,15 +43,24 @@ import { closeDb, getDb, runMigrations } from '../../src/main/storage/db';
 import { setKeychainImpl, type KeychainImpl } from '../../src/main/storage/keychain';
 import { createWorkspace } from '../../src/main/workspace/crud';
 import { addMember, saveAgentDefinition } from '../../src/main/agent/crud';
+import { listMembers } from '../../src/main/agent/agent-queries';
+import { memberUnavailableReason } from '../../src/main/agent/definition-availability';
 import type { AgentDefinition } from '../../src/main/agent/types';
-import { insertSession } from '../../src/main/storage/sessions/repo';
+import { getRouterService } from '../../src/main/agent/router-bootstrap';
+import type { RouterService } from '../../src/main/agent/router-service';
+import { sendUserMessage } from '../../src/main/im/session-service';
+import { insertSession, addSessionMember, listSessionMembers } from '../../src/main/storage/sessions/repo';
+import { setPluginEnabled } from '../../src/main/plugin/registry';
+import { AV, disablePluginIn, seedPluginAgentDef } from '../agent/availability-fixture';
 import { getGrantedDirs, grantWriteDirs } from '../../src/main/sandbox/write-grant';
 import {
   applyRunPolicyProduct,
+  resolveAgentInstanceByNameProduct,
   resolveAgentInstanceProduct,
   sessionTailProduct,
   sessionWaitingProduct,
   watchTurnProduct,
+  wireDelegationRunnerPorts,
 } from '../../src/main/hub/delegation-ports';
 import {
   clearPendingOnDeny,
@@ -105,6 +120,24 @@ async function seedWorkspaceWithMember(wsName: string, slug: string): Promise<{ 
   saveAgentDefinition(makeDef(slug));
   const member = await addMember(ws.id, `def-${slug}`, `@${slug}:localhost`);
   return { wsId: ws.id, instanceId: member.instanceId };
+}
+
+/**
+ * 在 workspaceId 里让插件 pg 停用，并种一个它自带的智能体成员 X（定义 plugin:pg:x：slug x、名字 X）
+ * ——委派进站眼里的「不可用的智能体」。启停走生产门面（夹具的 disablePluginIn）。
+ */
+async function seedUnavailablePluginMember(workspaceId: string): Promise<string> {
+  disablePluginIn(workspaceId);
+  seedPluginAgentDef();
+  return (await addMember(workspaceId, AV.pluginDef, '@x:localhost')).instanceId;
+}
+
+/** 取一个 promise 的拒绝原因（没抛返回 undefined）——文案逐字要全等断言：toThrow(字符串) 只做子串匹配 */
+async function rejectionOf(call: Promise<unknown>): Promise<unknown> {
+  return call.then(
+    () => undefined,
+    (e: unknown) => e,
+  );
 }
 
 /** 直插一条消息行（messages 是 watchTurn/sessionTail 的唯一观测表；返回 rowid） */
@@ -337,6 +370,69 @@ describe('resolveAgentInstanceProduct agent 解析', () => {
     getDb().prepare('DELETE FROM agent_definitions WHERE slug = ?').run('temp-agent');
     expect(resolveAgentInstanceProduct(wsId, undefined)).toBeNull();
   });
+
+  // ── 名单排除（设计 2026-12-05-plugin-master-switch-agents §3.3(c)，R9）：
+  //    解析到不可用的智能体一律当作找不到——slug 命中与默认智能体兜底两条都算 ──
+
+  it('resolveAgentInstanceProduct：不可用 → null（slug 命中 / 默认智能体兜底）', async () => {
+    const { wsId, instanceId: yId } = await seedWorkspaceWithMember('ws-off', 'y'); // 自定义 y：可用
+    const xId = await seedUnavailablePluginMember(wsId); // 插件智能体 x：不可用
+    const setDefault = (id: string): void => {
+      getDb().prepare('UPDATE workspaces SET default_agent_instance_id = ? WHERE id = ?').run(id, wsId);
+    };
+
+    // 前置自证：X 确实是本工作空间的在册成员，只是不可用——下面的 null 来自「当作找不到」
+    expect(memberUnavailableReason(xId)).toBe('plugin_disabled');
+
+    // 默认智能体是可用的 Y
+    setDefault(yId);
+    expect(resolveAgentInstanceProduct(wsId, 'x')).toBeNull(); // slug 命中不可用 → null，不落到默认智能体
+    expect(resolveAgentInstanceProduct(wsId, 'y')).toBe(yId); // 对照：可用成员照常解析
+    expect(resolveAgentInstanceProduct(wsId, undefined)).toBe(yId); // 默认兜底可用 → 照常（空间里有不可用成员不影响）
+
+    // 默认智能体是不可用的 X
+    setDefault(xId);
+    expect(resolveAgentInstanceProduct(wsId, undefined)).toBeNull(); // 默认兜底不可用 → null，不悄悄改派给 Y
+
+    // 判定每次现算：插件启用后两条都恢复
+    setPluginEnabled(AV.pluginId, wsId, true);
+    expect(resolveAgentInstanceProduct(wsId, 'x')).toBe(xId);
+    expect(resolveAgentInstanceProduct(wsId, undefined)).toBe(xId);
+  });
+
+  it('resolveAgentInstanceByNameProduct：不可用 → null', async () => {
+    const { wsId, instanceId: yId } = await seedWorkspaceWithMember('ws-off', 'y'); // 自定义 y（名字 y）：可用
+    const xId = await seedUnavailablePluginMember(wsId); // 插件智能体（名字 X）：不可用
+    expect(memberUnavailableReason(xId)).toBe('plugin_disabled'); // 前置自证
+
+    expect(resolveAgentInstanceByNameProduct(wsId, 'X')).toBeNull();
+    expect(resolveAgentInstanceByNameProduct(wsId, 'y')).toBe(yId); // 对照：可用成员照常解析
+
+    // 判定每次现算：插件启用后照常
+    setPluginEnabled(AV.pluginId, wsId, true);
+    expect(resolveAgentInstanceByNameProduct(wsId, 'X')).toBe(xId);
+  });
+
+  it('同 slug 的两个成员里有一个不可用 → 解析到可用的那个（不可用的成员当作不存在，不是把 slug 整个判死）', async () => {
+    const ws = await createWorkspace(
+      { name: 'ws-dup', directoryPath: path.join(tmpRoot, `wsdir-${randomUUID().slice(0, 8)}`) },
+      'owner',
+    );
+    disablePluginIn(ws.id);
+    seedPluginAgentDef(); // 插件智能体 plugin:pg:x：slug x、名字 X —— 不可用
+    const xId = (await addMember(ws.id, AV.pluginDef, '@x:localhost')).instanceId; // 先加入
+    saveAgentDefinition({ ...makeDef('x'), id: 'z-def' }); // 自定义 z-def：同 slug x、名字 x —— 可用
+    const rId = (await addMember(ws.id, 'z-def', '@x2:localhost')).instanceId; // 后加入
+
+    // 前置自证：两个成员的 slug 都是 x，X 不可用、另一个可用，且 X 排在前面
+    // （按加入次序〔rowid〕与按定义 id〔idx_wam_unique〕两种读法 plugin:pg:x 都排在 z-def 前面）
+    expect(listMembers(ws.id).map((m) => m.agentName)).toEqual(['X', 'x']);
+    expect(memberUnavailableReason(xId)).toBe('plugin_disabled');
+    expect(memberUnavailableReason(rId)).toBeNull();
+
+    // 节点查看里只看得到可用的那一个（同 slug）——按 slug 委派应落到它，而不是「未找到」
+    expect(resolveAgentInstanceProduct(ws.id, 'x')).toBe(rId);
+  });
 });
 
 // ── applyRunPolicyProduct：L0 权限档位生产接线（M2.1 T10） ───────────────────
@@ -473,5 +569,145 @@ describe('sessionWaitingProduct 等待信号接线', () => {
   it('防御：会话不存在 → 不炸，waiting=false', () => {
     expect(() => sessionWaitingProduct('sess-ghost')).not.toThrow();
     expect(sessionWaitingProduct('sess-ghost')!.waiting).toBe(false);
+  });
+});
+
+// ── startTurn：接待者不可用时显式失败（设计 2026-12-05-plugin-master-switch-agents §3.3）──
+//
+// 委派进站的首回合：建会之后、注入之前，接待者（团队外派 = mention 的队长；单智能体外派 =
+// 会话唯一的成员）所属插件被停用 → startTurn 显式失败，而不是「kickoff 落库、startTurn
+// resolve、永无回合」。退避重试 / 上报失败由 delegation-runner 既有机制接管（这里不测）。
+//
+// 边界替身（本文件既有纪律：只替进程 / 会话执行边界，成员与可用性走真实库）：
+//   - sendUserMessage（会话执行入口）：生产恒返回 { readOnly }，单智能体会话的成员不可用时为
+//     true——真实派生锁在 tests/im/session-service.test.ts「系统 kickoff 目标不可用」；这里按
+//     用例给定返回值，只测 startTurn 对它的反应。发送前的判定走真实 memberUnavailableReason。
+//   - getRouterService：既有的 boot 竞态守卫只做真值判断、不调实例的任何方法——「就绪」用
+//     RouterService 替身表示。真实 ensureRouterService 会往全局注册表挂监听、起清扫计时器，
+//     且要求取消本文件对 router-bootstrap 的整模块替身（拉入 router-service 整张模块图），
+//     对一条真值守卫不成比例。
+describe('startTurn 接待者可用性（委派进站首回合）', () => {
+  const UNAVAILABLE_MSG = '会话无可用的接待智能体，回合未注入';
+  const NOT_READY_MSG = 'RouterService 未就绪（boot 竞态），回合未注入';
+  /** RouterService 替身：只代表「已就绪」 */
+  const routerStandIn = { stopAll: () => 0 } as unknown as RouterService;
+
+  beforeEach(() => {
+    vi.mocked(sendUserMessage).mockReset();
+    vi.mocked(sendUserMessage).mockResolvedValue({ readOnly: false });
+  });
+  afterEach(() => {
+    vi.mocked(getRouterService).mockReturnValue(null);
+  });
+
+  function port() {
+    return wireDelegationRunnerPorts({
+      clientGetter: () => null,
+      selfNodeId: () => null,
+      settings: () => ({ acceptTasks: true, maxConcurrent: 2, hitlTimeoutMinutes: 15 }),
+    });
+  }
+  function routerReady(): void {
+    vi.mocked(getRouterService).mockReturnValue(routerStandIn);
+  }
+
+  it('接待者不可用 → 拒绝且文案逐字', async () => {
+    const { wsId, instanceId: yId } = await seedWorkspaceWithMember('ws-st', 'y'); // 自定义 y：可用
+    const xId = await seedUnavailablePluginMember(wsId); // 插件智能体 X：不可用
+    routerReady();
+    expect(memberUnavailableReason(xId)).toBe('plugin_disabled'); // 前置自证
+
+    // ① 团队外派首回合：mention 的队长 X 不可用 → 发送之前就拒绝，kickoff 不发（零副作用）
+    const team = insertSession({ workspaceId: wsId, title: '团队外派', kind: 'task_execution' });
+    addSessionMember(team.id, xId, true);
+    addSessionMember(team.id, yId, false);
+    const err1 = await rejectionOf(
+      port().startTurn({ sessionId: team.id, body: '【任务启动】#T-1', mentionedInstanceIds: [xId] }),
+    );
+    expect(err1).toBeInstanceOf(Error);
+    expect((err1 as Error).message).toBe(UNAVAILABLE_MSG);
+    expect(sendUserMessage).not.toHaveBeenCalled();
+
+    // ② mention 里任一成员不可用即拒绝（同一个 mention 里另一名成员可用也不放行）——同样不发
+    const err2 = await rejectionOf(
+      port().startTurn({ sessionId: team.id, body: '【任务启动】#T-2', mentionedInstanceIds: [yId, xId] }),
+    );
+    expect((err2 as Error).message).toBe(UNAVAILABLE_MSG);
+    expect(sendUserMessage).not.toHaveBeenCalled();
+
+    // ③ 单智能体外派（不带 mention）：会话唯一的成员不可用——kickoff 已交给 sendUserMessage，
+    //    它返回 readOnly:true（会话没有可用成员）→ 发送之后拒绝
+    const solo = insertSession({ workspaceId: wsId, title: '单智能体外派', kind: 'task_execution' });
+    addSessionMember(solo.id, xId, true);
+    expect(listSessionMembers(solo.id)).toEqual([{ instanceId: xId, isLeader: true, addedAt: expect.any(Number) }]);
+    vi.mocked(sendUserMessage).mockResolvedValue({ readOnly: true });
+    const err3 = await rejectionOf(port().startTurn({ sessionId: solo.id, body: '【任务启动】#T-3' }));
+    expect(err3).toBeInstanceOf(Error);
+    expect((err3 as Error).message).toBe(UNAVAILABLE_MSG);
+    expect(sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(sendUserMessage).toHaveBeenCalledWith({ sessionId: solo.id, body: '【任务启动】#T-3', systemKickoff: true });
+  });
+
+  it('接待者可用 → 照常 resolve（mention 队长 / 不带 mention）；插件启用后同一个接待者也照常', async () => {
+    const { wsId, instanceId: yId } = await seedWorkspaceWithMember('ws-ok', 'y');
+    const xId = await seedUnavailablePluginMember(wsId);
+    routerReady();
+    const session = insertSession({ workspaceId: wsId, title: '外派会话', kind: 'task_execution' });
+    addSessionMember(session.id, yId, true);
+    addSessionMember(session.id, xId, false);
+
+    // 团队外派形态：mention 可用的队长
+    await expect(
+      port().startTurn({ sessionId: session.id, body: '【任务启动】#T-4', mentionedInstanceIds: [yId] }),
+    ).resolves.toBeUndefined();
+    expect(sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(sendUserMessage).toHaveBeenCalledWith({
+      sessionId: session.id,
+      body: '【任务启动】#T-4',
+      systemKickoff: true,
+      mentionedInstanceIds: [yId],
+    });
+
+    // 续传形态：不带 mention（载荷里没有这个键——既有调用形状不变）
+    vi.mocked(sendUserMessage).mockClear();
+    await expect(port().startTurn({ sessionId: session.id, body: '【委派续传】' })).resolves.toBeUndefined();
+    expect(sendUserMessage).toHaveBeenCalledTimes(1);
+    const resumeCall = vi.mocked(sendUserMessage).mock.calls[0]![0];
+    expect(resumeCall).toEqual({ sessionId: session.id, body: '【委派续传】', systemKickoff: true });
+    expect('mentionedInstanceIds' in resumeCall).toBe(false);
+
+    // 判定每次现算：插件启用后，X 作接待者照常
+    vi.mocked(sendUserMessage).mockClear();
+    setPluginEnabled(AV.pluginId, wsId, true);
+    await expect(
+      port().startTurn({ sessionId: session.id, body: '【任务启动】#T-5', mentionedInstanceIds: [xId] }),
+    ).resolves.toBeUndefined();
+    expect(sendUserMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('边界：mention 里有不是成员行的 id / 空数组 → 不归本判定管，照常；RouterService 未就绪 → 仍是既有的「未就绪」报错、排在本判定之前', async () => {
+    const { wsId, instanceId: yId } = await seedWorkspaceWithMember('ws-edge', 'y');
+    const xId = await seedUnavailablePluginMember(wsId);
+    const session = insertSession({ workspaceId: wsId, title: '边界会话', kind: 'task_execution' });
+    addSessionMember(session.id, yId, true);
+    addSessionMember(session.id, xId, false);
+    routerReady();
+
+    // 不是成员行的 id：查不到成员 → 不算不可用（既有语义：不归闸管，怎么路由交给 sendUserMessage）
+    await expect(
+      port().startTurn({ sessionId: session.id, body: 'b', mentionedInstanceIds: [yId, 'no-such-member'] }),
+    ).resolves.toBeUndefined();
+    await expect(
+      port().startTurn({ sessionId: session.id, body: 'b', mentionedInstanceIds: [] }),
+    ).resolves.toBeUndefined();
+    expect(sendUserMessage).toHaveBeenCalledTimes(2);
+
+    // 未就绪优先：RouterService 为 null 时，即使接待者不可用，报的也是既有的「未就绪」
+    vi.mocked(getRouterService).mockReturnValue(null);
+    const err = await rejectionOf(
+      port().startTurn({ sessionId: session.id, body: 'b', mentionedInstanceIds: [xId] }),
+    );
+    expect((err as Error).message).toBe(NOT_READY_MSG);
+    expect(sendUserMessage).toHaveBeenCalledTimes(2);
   });
 });

@@ -7,6 +7,9 @@
 import { getDb } from '../storage/db';
 import { listWorkspaces, getWorkspace } from '../workspace/crud';
 import { listMembers, getAgentDefinition } from '../agent/agent-queries';
+// 名单排除 / 接待者判定只经 definition-availability（可用性判定的唯一入口）
+import { memberUnavailableReason } from '../agent/definition-availability';
+import type { WorkspaceAgentMember } from '../agent/types';
 import { createCollabSession } from '../im/session-ops';
 import { sendUserMessage, broadcastSessionListChanged } from '../im/session-service';
 import { getRouterService } from '../agent/router-bootstrap';
@@ -29,6 +32,12 @@ import { logger } from '../logger';
 
 /** agent 流行终态轮询周期（1s——messages.status 单一真相源，非高频面） */
 const TURN_POLL_MS = 1000;
+
+/**
+ * startTurn 的接待者不可用拒绝文案（2026-12-05 插件总闸，设计 §3.3）：建会之后、注入之前
+ * 插件被停用时显式失败，而不是「kickoff 落库、startTurn resolve、永无回合」。
+ */
+const RECEIVER_UNAVAILABLE_MSG = '会话无可用的接待智能体，回合未注入';
 
 type Row = { id: string; sender: string; status: string; stream_session_id: string | null };
 
@@ -170,12 +179,23 @@ export interface WireDelegationPortsOpts {
 }
 
 /**
+ * 工作空间里可派发的成员（名单排除，2026-12-05 插件总闸设计 §3.3(c)，R9）：滤掉不可用的——
+ * 所属插件在本工作空间已停用的插件智能体。判定读成员行上现算的 unavailableReason
+ * （agent-queries 的 rowToMember → definition-availability），这里不另写一份。
+ */
+function availableMembers(workspaceId: string): WorkspaceAgentMember[] {
+  return listMembers(workspaceId).filter((m) => (m.unavailableReason ?? null) === null);
+}
+
+/**
  * agent 实例解析：agentSlug 匹配工作空间成员（按定义 slug）；缺省 → 工作空间默认
  * agent（须仍是在册成员——跨空间脏默认值拒绝）；均无 → null。
+ * 名单排除（§3.3(c)，R9）：不可用的成员不参与解析——slug 命中与默认智能体兜底两条都
+ * 「当作找不到」返回 null，由委派执行器既有的「找不到智能体」拒绝分支接管。
  * 导出供真 DB 回归锁直测（delegation-ports.test）。
  */
 export function resolveAgentInstanceProduct(workspaceId: string, agentSlug: string | undefined): string | null {
-  const members = listMembers(workspaceId);
+  const members = availableMembers(workspaceId);
   if (agentSlug !== undefined) {
     const hit = members.find((m) => getAgentDefinition(m.agentDefinitionId)?.slug === agentSlug);
     return hit?.instanceId ?? null;
@@ -187,10 +207,11 @@ export function resolveAgentInstanceProduct(workspaceId: string, agentSlug: stri
 /**
  * M5.3 团队成员按名解析：目标 ws 成员表按 agentName 匹配（镜像成员以 agentName
  * 为键——外派 team.members 名单与快照名同口径）；无 → null。
+ * 名单排除（§3.3(c)，R9）同上：不可用的成员当作找不到。
  * 导出供真 DB 回归锁直测（delegation-ports-session.test）。
  */
 export function resolveAgentInstanceByNameProduct(workspaceId: string, agentName: string): string | null {
-  return listMembers(workspaceId).find((m) => m.agentName === agentName)?.instanceId ?? null;
+  return availableMembers(workspaceId).find((m) => m.agentName === agentName)?.instanceId ?? null;
 }
 
 /**
@@ -370,7 +391,18 @@ export function wireDelegationRunnerPorts(opts: WireDelegationPortsOpts): Delega
       if (!getRouterService()) {
         throw new Error('RouterService 未就绪（boot 竞态），回合未注入');
       }
-      await sendUserMessage({
+      // 接待者不可用 → 显式失败（2026-12-05 插件总闸，设计 §3.3）：系统 kickoff 的路由目标不可用时
+      // sendUserMessage 只跳过派发、不抛（启动 / 恢复在入口拒绝）——放到这里就是「消息落库、
+      // startTurn resolve、永无回合」。两处判定：
+      //   发送前：mention 的成员（团队外派首回合 = 队长）里有一个不可用就拒绝——kickoff 不发，零副作用
+      //   发送后：sendUserMessage 返回 readOnly（会话没有可用成员——单智能体会话的执行者不可用，
+      //          或成员行已全部失效）→ 拒绝；此时 kickoff 行已落库，是这条裁定接受的代价
+      // 抛错即可：退避重试 / 上报失败由 delegation-runner 既有机制接管。
+      const mentioned = input.mentionedInstanceIds ?? [];
+      if (mentioned.some((id) => memberUnavailableReason(id) !== null)) {
+        throw new Error(RECEIVER_UNAVAILABLE_MSG);
+      }
+      const result = await sendUserMessage({
         sessionId: input.sessionId,
         body: input.body,
         systemKickoff: true,
@@ -380,6 +412,9 @@ export function wireDelegationRunnerPorts(opts: WireDelegationPortsOpts): Delega
           ? { mentionedInstanceIds: input.mentionedInstanceIds }
           : {}),
       });
+      if (result.readOnly) {
+        throw new Error(RECEIVER_UNAVAILABLE_MSG);
+      }
     },
     injectSteer: (sessionId, body) => {
       // T11 超时保守指令注入：复用 routeUserChat 的 steer 分流（活跃流期间

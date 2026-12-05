@@ -13,6 +13,9 @@
 //                不推进（重开补投关窗期事件——T13 交接）、unsubscribe 幂等停发
 //   只读红线     源码静态断言：view-server.ts 无 INSERT/UPDATE/DELETE/CREATE
 //                SQL（六方法零写路径——§8.4）
+//   名单排除     view.workspace 不列不可用的插件智能体（设计
+//                2026-12-05-plugin-master-switch-agents §3.3(c)，R9）：agentMembers
+//                不列；队长不可用的团队整队不列；其余团队 memberNames 只列可用的
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -30,8 +33,17 @@ vi.mock('../../src/main/logger', () => ({
 import { closeDb, getDb, runMigrations } from '../../src/main/storage/db';
 import { setKeychainImpl, type KeychainImpl } from '../../src/main/storage/keychain';
 import { createWorkspace, getWorkspace } from '../../src/main/workspace/crud';
+import { createTeam } from '../../src/main/agent/team';
+import { setPluginEnabled } from '../../src/main/plugin/registry';
 import { insertSession } from '../../src/main/storage/sessions/repo';
 import { insertTask } from '../../src/main/storage/tasks/repo';
+import {
+  AV,
+  disablePluginIn,
+  seedCustomDef,
+  seedMember,
+  seedPluginAgentDef,
+} from '../agent/availability-fixture';
 import type { HubClient } from '../../src/main/hub/client';
 import { ViewServer } from '../../src/main/hub/view-server';
 import type { HubViewSettings } from '../../src/main/hub/view-settings';
@@ -295,6 +307,93 @@ describe('四组装器', () => {
     expect(tasks.map((t) => t.title)).toEqual(['新任务', '旧任务']);
     expect(tasks[0]).toMatchObject({ status: 'pending' });
     expect(typeof tasks[0]!.updatedAt).toBe('number');
+    server.destroy();
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// 名单排除（设计 2026-12-05-plugin-master-switch-agents §3.3(c)，R9）
+// ────────────────────────────────────────────────────────────────────────────
+
+describe('view.workspace 名单排除：不列不可用的插件智能体', () => {
+  /** 三个成员的 instance id（字面量——断言里读得出是哪一个） */
+  const A = 'inst-alpha';
+  const B = 'inst-beta';
+  const X = 'inst-x';
+
+  /**
+   * 种工作空间 prod-dev + 三个成员（Alpha / Beta 自定义可用；X 是插件 pg 自带的智能体，
+   * 插件在本工作空间停用 → 不可用）+ 三个团队：
+   *   T1 = [Alpha, X]，队长 Alpha → 列，但成员名只有 Alpha
+   *   T2 = [X, Beta]，队长 X   → 整队不列
+   *   T3 = [Alpha, Beta]，队长 Alpha → 全可用，原样列（对照）
+   */
+  async function seedWorld(): Promise<string> {
+    const wsId = await seedWorkspace('prod-dev');
+    disablePluginIn(wsId);
+    seedCustomDef('cust-alpha', 'Alpha');
+    seedCustomDef('cust-beta', 'Beta');
+    seedPluginAgentDef();
+    seedMember(A, wsId, 'cust-alpha');
+    seedMember(B, wsId, 'cust-beta');
+    seedMember(X, wsId, AV.pluginDef);
+    createTeam(wsId, 'T1', '👥', [A, X], A);
+    createTeam(wsId, 'T2', '👥', [X, B], X);
+    createTeam(wsId, 'T3', '👥', [A, B], A);
+    return wsId;
+  }
+
+  type WorkspacePayload = {
+    agentMembers: Array<{ name: string; agentSlug?: string }>;
+    teams: Array<{ name: string; leaderName: string; memberNames: string[] }>;
+  };
+
+  async function overviewOf(server: ViewServer): Promise<WorkspacePayload> {
+    const r = await server.handleViewRequest(req(VIEW_RPC.workspace, { workspaceName: 'prod-dev' }));
+    expect(r.ok).toBe(true);
+    if (!r.ok) throw new Error('view.workspace 应成功');
+    return r.payload as WorkspacePayload;
+  }
+
+  /** 成员清单的顺序没有契约（listMembers 不带 ORDER BY）——按名字排序后再比形状 */
+  const membersByName = (ms: WorkspacePayload['agentMembers']) => [...ms].sort((a, b) => a.name.localeCompare(b.name));
+
+  it('assembleWorkspace：agentMembers 不列不可用成员；队长不可用的团队不列', async () => {
+    await seedWorld();
+    const server = viewServerOf(null);
+    const p = await overviewOf(server);
+
+    // X 不在成员清单里；两个可用成员原样列出（名字 + slug）
+    expect(membersByName(p.agentMembers)).toEqual([
+      { name: 'Alpha', agentSlug: 'alpha' },
+      { name: 'Beta', agentSlug: 'beta' },
+    ]);
+
+    // T2（队长 X 不可用）整队不列；T1 / T3 的队长都是可用的 Alpha → 列
+    expect(p.teams.map((t) => t.name)).toEqual(['T1', 'T3']);
+    // 其余团队的成员名只列可用的：T1 里 X 的名字不出现，队长名照常
+    expect(p.teams[0]).toEqual({ name: 'T1', leaderName: 'Alpha', memberNames: ['Alpha'] });
+    // 全可用的团队原样（对照：过滤不改写可用团队）
+    expect(p.teams[1]).toEqual({ name: 'T3', leaderName: 'Alpha', memberNames: ['Alpha', 'Beta'] });
+    server.destroy();
+  });
+
+  it('判定每次现算：插件启用后 X 与 T2 回到名单、T1 的成员名补回 X', async () => {
+    const wsId = await seedWorld();
+    const server = viewServerOf(null);
+    setPluginEnabled(AV.pluginId, wsId, true);
+    const p = await overviewOf(server);
+
+    expect(membersByName(p.agentMembers)).toEqual([
+      { name: 'Alpha', agentSlug: 'alpha' },
+      { name: 'Beta', agentSlug: 'beta' },
+      { name: 'X', agentSlug: 'x' },
+    ]);
+    expect(p.teams).toEqual([
+      { name: 'T1', leaderName: 'Alpha', memberNames: ['Alpha', 'X'] },
+      { name: 'T2', leaderName: 'X', memberNames: ['X', 'Beta'] },
+      { name: 'T3', leaderName: 'Alpha', memberNames: ['Alpha', 'Beta'] },
+    ]);
     server.destroy();
   });
 });
