@@ -247,7 +247,8 @@ describe('session-ops', () => {
     const info = getSessionMembersInfo(row.id);
     expect(info).toHaveLength(2);
 
-    // added_at ASC：member 在前；契约六字段逐一断言（vision：def 未配置 provider → false）
+    // added_at ASC：member 在前；契约七字段逐一断言（vision：def 未配置 provider → false；
+    // unavailableReason：非插件定义恒 null——2026-12-05 插件总闸 §3.2 新增，键恒在）
     expect(info[0]).toEqual({
       instanceId: 'inst-member',
       agentName: 'Beta',
@@ -255,6 +256,7 @@ describe('session-ops', () => {
       lastRunning: false,
       isLeader: false,
       vision: false,
+      unavailableReason: null,
     });
     expect(info[1]).toEqual({
       instanceId: 'inst-leader',
@@ -263,6 +265,7 @@ describe('session-ops', () => {
       lastRunning: true,
       isLeader: true,
       vision: false,
+      unavailableReason: null,
     });
 
     // 快照独立性锁：默认 agent 指向 inst-member，但其 isLeader 仍按快照 = false；

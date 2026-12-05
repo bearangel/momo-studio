@@ -34,6 +34,10 @@ import { listTeams } from '../agent/team';
 // listMembers 取自只读叶子模块 agent-queries（断环先例见该文件头注：
 // 叶子不反向依赖 crud，故此处引入不构成 im → agent → im 环）
 import { listMembers } from '../agent/agent-queries';
+import {
+  agentUnavailableReason,
+  type AgentUnavailableReason,
+} from '../agent/definition-availability';
 import { resolveVisionCapability } from '../agent/spawn-helpers';
 // 周期注入合批清理钩子（agent/router-service 模块级状态——无实例依赖；其传递
 // 依赖不含 im/session-ops，不构成环）
@@ -77,6 +81,12 @@ export interface SessionMemberInfo {
    * def 未配置 provider（model_provider_id NULL）时恒 false。
    */
   vision: boolean;
+  /**
+   * 不可用原因（spec 2026-12-05-plugin-master-switch-agents §3.2）：成员的定义是插件自带的
+   * 智能体、且该插件在本成员所在工作空间停用 → 'plugin_disabled'；否则 null（含非插件定义）。
+   * 每次读会话成员时现算，不落库。可选只为兼容旧载荷与存量夹具——缺省 = 可用。
+   */
+  unavailableReason?: AgentUnavailableReason | null;
 }
 
 export interface SessionSummary {
@@ -375,7 +385,9 @@ export function getSessionsForWorkspace(workspaceId?: string): SessionSummary[] 
 /**
  * 读会话成员信息：JOIN session_members → workspace_agent_members → agent_definitions；
  * isLeader 读 session_members.is_leader 快照列（建会时写入，spec §3.3）；
- * vision 按成员 def 的 (model_provider_id, model_name) 同源 resolve（spec §8）。
+ * vision 按成员 def 的 (model_provider_id, model_name) 同源 resolve（spec §8）；
+ * unavailableReason 按成员 def 的 id 与所在工作空间现算（spec 2026-12-05 §3.2——
+ * 判定的唯一入口在 agent/definition-availability）。
  *
  * 空成员返回 []（不抛错）。
  */
@@ -385,7 +397,7 @@ export function getSessionMembersInfo(sessionId: string): SessionMemberInfo[] {
   const rows = db
     .prepare(
       `SELECT m.instance_id, m.is_leader, a.last_running, d.name, d.icon_emoji,
-              d.model_provider_id, d.model_name
+              d.model_provider_id, d.model_name, a.workspace_id, d.id AS agent_definition_id
        FROM session_members m
        JOIN workspace_agent_members a ON m.instance_id = a.instance_id
        JOIN agent_definitions d ON a.agent_definition_id = d.id
@@ -400,6 +412,8 @@ export function getSessionMembersInfo(sessionId: string): SessionMemberInfo[] {
     icon_emoji: string;
     model_provider_id: string | null;
     model_name: string;
+    workspace_id: string;
+    agent_definition_id: string;
   }>;
 
   return rows.map((r) => ({
@@ -412,5 +426,6 @@ export function getSessionMembersInfo(sessionId: string): SessionMemberInfo[] {
       r.model_provider_id !== null
         ? resolveVisionCapability(r.model_provider_id, r.model_name)
         : false,
+    unavailableReason: agentUnavailableReason(r.agent_definition_id, r.workspace_id),
   }));
 }

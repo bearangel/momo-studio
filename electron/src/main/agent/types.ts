@@ -6,6 +6,7 @@
 // `agent_assignments` → `workspace_agent_members`（成员制，无 role/parent/enabled）。
 
 import type { ThinkingConfig } from '../llm/provider-presets';
+import type { AgentUnavailableReason } from './definition-availability';
 
 /** Agent 工具引用 */
 export interface ToolRef {
@@ -80,6 +81,13 @@ export interface AgentDefinition {
   thinkingJson?: ThinkingConfig | null;
   /** 工作空间维度 v1.1（spec §7.1，migration 061）：工具禁用模式串（plugin:<id>/* 前缀 + 精确名）；缺省 [] */
   deniedTools?: string[];
+
+  /**
+   * 不可用原因（spec 2026-12-05-plugin-master-switch-agents §3.2）：插件自带的智能体在所属插件
+   * 停用的工作空间里为 'plugin_disabled'，其余为 null。每次读清单时现算、不落库——只有
+   * listAgentDefinitions(workspaceId) 带工作空间上下文时才附；键不出现（undefined）= 可用。
+   */
+  unavailableReason?: AgentUnavailableReason | null;
 }
 
 /**
@@ -108,6 +116,13 @@ export interface WorkspaceAgentMember {
    */
   lastRunning: boolean;
   createdAt: string;
+  /**
+   * 不可用原因（spec 2026-12-05-plugin-master-switch-agents §3.2）：成员的定义是插件自带的
+   * 智能体、且该插件在本成员所在工作空间停用 → 'plugin_disabled'；否则 null（含非插件定义）。
+   * 每次读清单时现算（rowToMember），不落库。lastRunning 的语义不变（仍是 DB 里的在线意图），
+   * 展示与候选筛选先看本字段。可选只为兼容旧载荷与存量夹具——缺省 = 可用。
+   */
+  unavailableReason?: AgentUnavailableReason | null;
 }
 
 /** 团队（ws 级，spec §3.2；leader 必须同时在 members 内，建团/换 leader 同事务保证） */

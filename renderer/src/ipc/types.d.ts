@@ -51,6 +51,13 @@ export interface CreateWorkspaceInput {
   iconEmoji?: string;
 }
 
+/**
+ * 智能体不可用的原因（2026-12-05 插件总闸，spec §3.2）。与 electron 端
+ * agent/definition-availability.ts 的 AgentUnavailableReason 对齐。目前只有一种：
+ * 所属插件在本工作空间已停用。
+ */
+export type AgentUnavailableReason = 'plugin_disabled';
+
 export interface AgentDefinition {
   id: string;
   name: string;
@@ -80,6 +87,12 @@ export interface AgentDefinition {
   thinkingJson?: ThinkingConfig | null;
   /** 工作空间维度 v1.1：工具禁用模式串（plugin:<id>/* 前缀 + 精确名）；缺省 [] */
   deniedTools?: string[];
+  /**
+   * 不可用原因（2026-12-05 插件总闸，spec §3.2）：插件自带的智能体在所属插件停用的
+   * 工作空间里为 'plugin_disabled'，其余为 null。electron 端每次现算、不落库；只有
+   * agent.list(workspaceId) 带工作空间时才带这个键。缺省（undefined）= 可用。
+   */
+  unavailableReason?: AgentUnavailableReason | null;
 }
 
 /**
@@ -105,6 +118,13 @@ export interface WorkspaceAgentMember {
   /** 用户最近运行意图（true=在线/false=离线）——「agent 在线」的唯一权威源 */
   lastRunning: boolean;
   createdAt: string;
+  /**
+   * 不可用原因（2026-12-05 插件总闸，spec §3.2）：成员的定义是插件自带的智能体、且该
+   * 插件在本成员所在工作空间停用 → 'plugin_disabled'；否则 null（含非插件定义）。
+   * electron 端每次读清单时现算。lastRunning 语义不变——展示「在线 / 不可用」先看本字段
+   * （经渲染层统一的在线判定 helper，不直接读 lastRunning）。缺省（undefined）= 可用。
+   */
+  unavailableReason?: AgentUnavailableReason | null;
 }
 
 /**
@@ -1941,6 +1961,12 @@ export interface SessionMemberInfo {
    * 按 false 消费（vision ?? false）。运行时以 AGENT_CONFIG 快照为准。
    */
   vision?: boolean;
+  /**
+   * 不可用原因（2026-12-05 插件总闸，spec §3.2）：成员的定义是插件自带的智能体、且该
+   * 插件在本成员所在工作空间停用 → 'plugin_disabled'；否则 null（含非插件定义）。
+   * electron 端每次读会话成员时现算。可选兼容旧载荷——缺省（undefined）= 可用。
+   */
+  unavailableReason?: AgentUnavailableReason | null;
 }
 
 /**

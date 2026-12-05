@@ -7,8 +7,9 @@
 //   与既有的 task-tools/session-tools/team → crud 回边构成循环依赖——
 //   catalog 模块体顶层求值时 tools/index 尚未完成初始化，凡 import 链先触
 //   index/crud 的模块全部崩（unconditionalModules is not a function）。
-//   下沉 tools 域需要的只读查询到本叶子（只依赖 storage/db、llm/provider-presets、
-//   ./types），tools 域不再反向依赖 crud 的 CUD 服务面，环断开。
+//   下沉 tools 域需要的只读查询到本叶子（只依赖 storage/db、llm/provider-presets、./types，
+//   以及判定可用性的 ./definition-availability——后者自身只依赖 plugin/registry 与
+//   storage/db），tools 域不再反向依赖 crud 的 CUD 服务面，环断开。
 //   crud.ts 对这些符号做 re-export——21 个既有调用方（renderer store 经 IPC、
 //   init-runtime、preset 等）零改动。
 // 断环先例：removeMcpRefsFromAgents 的放置决策（见 crud.ts 对应注释）。
@@ -16,6 +17,7 @@
 import { getDb } from '../storage/db';
 import { parseThinkingConfig } from '../llm/provider-presets';
 import type { AgentDefinition, WorkspaceAgentMember } from './types';
+import { agentUnavailableReason } from './definition-availability';
 
 /** agent_definitions 行的弱类型映射（v1.3 schema） */
 export interface AgentDefRow {
@@ -109,21 +111,28 @@ export function rowToMember(row: WorkspaceMemberRow): WorkspaceAgentMember {
     hasApiKeyOverride: row.api_key_override === 1,
     lastRunning: row.last_running === 1,
     createdAt: row.created_at,
+    // 可用性每次现算（spec 2026-12-05-plugin-master-switch-agents §3.2）：非插件定义恒 null
+    // 且不触库；插件自带的智能体在所属插件停用的工作空间里为 'plugin_disabled'
+    unavailableReason: agentUnavailableReason(row.agent_definition_id, row.workspace_id),
   };
 }
 
 /**
- * 列出 agent 定义。v25 定义全局化后 workspace 过滤退役（列已 DROP）——
- * 无论 workspaceId 是否提供均返回全部定义；参数保留只为调用方签名兼容
- * （renderer T12 清理后可移除）。
+ * 列出 agent 定义。v25 定义全局化后 workspaceId 不再过滤结果（列已 DROP）——返回始终是
+ * 全部定义。参数是**可用性判定的工作空间上下文**（spec 2026-12-05-plugin-master-switch-agents
+ * §3.2，R15）：传了才给每条定义附 `unavailableReason`（插件自带的智能体在该工作空间停用时为
+ * 'plugin_disabled'，否则 null）；不传（或传空串）则不判、不附这个键——缺省 = 可用。
  */
 export function listAgentDefinitions(workspaceId?: string): AgentDefinition[] {
-  void workspaceId; // 兼容参数，语义退役
   const db = getDb();
   const rows = db
     .prepare('SELECT * FROM agent_definitions ORDER BY source ASC, created_at DESC')
     .all() as AgentDefRow[];
-  return rows.map(rowToDef);
+  return rows.map((row) => {
+    const def = rowToDef(row);
+    if (!workspaceId) return def;
+    return { ...def, unavailableReason: agentUnavailableReason(def.id, workspaceId) };
+  });
 }
 
 /** 按 id 取单条 agent 定义，不存在返回 null */
