@@ -177,6 +177,13 @@ describe('SkillCreateDialog', () => {
     expect(Object.keys(payload)).toEqual(['name', 'description', 'body']);
   });
 
+  // hideHint（2026-12-05 验收反馈 R-F2）：弹窗宿主自带占位提示 → 控件提示行不渲染
+  it('分类字段只留占位提示一句（hideHint）：提示行不渲染', () => {
+    render(<SkillCreateDialog onClose={vi.fn()} onSuccess={vi.fn()} />);
+    expect(screen.getByLabelText('分类（可选）')).toHaveAttribute('placeholder', '选择已有分类，或输入新分类');
+    expect(screen.queryByText('选已有分类，或输入新分类')).toBeNull();
+  });
+
   it('正文为空：渲染态占位提示、预览头占位「（未命名）」；源码态只显示 frontmatter', () => {
     render(<SkillCreateDialog onClose={vi.fn()} onSuccess={vi.fn()} />);
     // 名称 / 描述 / 分类为空：预览头显示「（未命名）」，无描述行、无分类标签

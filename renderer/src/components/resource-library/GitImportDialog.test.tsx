@@ -200,9 +200,11 @@ describe('GitImportDialog', () => {
     expect(catInput.value).toBe('superpowers');
     // 说明行（预览定值）在场；placeholder 统一（C13 定值合同）
     expect(
-      screen.getByText('默认取仓库名。整包归同一分类。已安装且内容未变的技能会跳过安装，只更新分类。'),
+      screen.getByText('默认取仓库名。包内技能都归入这个分类，已安装且未变化的不重装'),
     ).toBeTruthy();
     expect(catInput).toHaveAttribute('placeholder', '选择已有分类，或输入新分类');
+    // hideHint（R-F2）：分类提示行不渲染，只留占位一句
+    expect(screen.queryByText('选已有分类，或输入新分类')).toBeNull();
   });
 
   it('默认分类按 URL 推算：.git 结尾剥离；返回修改换 URL 再扫描按新 URL 重取', async () => {

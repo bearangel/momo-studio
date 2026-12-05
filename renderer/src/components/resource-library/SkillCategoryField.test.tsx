@@ -21,7 +21,7 @@ import { SkillCategoryField, categoryCandidates } from './SkillCategoryField';
 import { Dialog } from '../ui/Dialog';
 
 const CANDIDATES = ['数据库', 'superpowers', 'Office Pro'];
-const HINT = '从已有分类里选，或直接输入新名字（Enter 确认）';
+const HINT = '选已有分类，或输入新分类';
 const OVER_LIMIT_HINT = '分类名最多 40 个字符';
 
 interface FieldProps {
@@ -29,6 +29,7 @@ interface FieldProps {
   candidates?: string[];
   placeholder?: string;
   allowClear?: boolean;
+  hideHint?: boolean;
   onChange?: (next: string) => void;
   onClear?: () => void;
 }
@@ -44,6 +45,7 @@ function renderField(props: FieldProps = {}) {
       candidates={props.candidates ?? CANDIDATES}
       placeholder={props.placeholder}
       allowClear={props.allowClear}
+      hideHint={props.hideHint}
       onClear={onClear}
     />,
   );
@@ -133,7 +135,7 @@ describe('SkillCategoryField', () => {
   it('初始渲染：输入框显示 value、提示文案在、下拉未展开', () => {
     const { input } = renderField({ value: '数据库' });
     expect(input.value).toBe('数据库');
-    expect(screen.getByText('从已有分类里选，或直接输入新名字（Enter 确认）')).toBeTruthy();
+    expect(screen.getByText(HINT)).toBeTruthy();
     expect(screen.queryByRole('listbox')).toBeNull();
   });
 
@@ -494,6 +496,24 @@ describe('SkillCategoryField', () => {
     fireEvent.click(arrow);
     expect(document.activeElement).toBe(input);
     expect(screen.getByRole('listbox')).toBeTruthy();
+  });
+
+  // ── R-F2（2026-12-05 验收反馈）：宿主弹窗自带占位提示时只留一句 ──────────
+  it('hideHint：默认提示行不渲染；输入与候选下拉照常', () => {
+    render(<SkillCategoryField value="" onChange={vi.fn()} candidates={['数据库']} hideHint />);
+    expect(screen.queryByText(HINT)).toBeNull();
+    fireEvent.focus(screen.getByRole('textbox'));
+    expect(options().map((o) => o.textContent)).toEqual(['数据库']);
+  });
+
+  it('hideHint 不吞超长提示：草稿超 40 码点出现超长文案，降回后提示行消失', () => {
+    render(<SkillCategoryField value="" onChange={vi.fn()} candidates={CANDIDATES} hideHint />);
+    const input = screen.getByRole('textbox');
+    fireEvent.change(input, { target: { value: 'a'.repeat(41) } });
+    expect(screen.getByText(OVER_LIMIT_HINT)).toBeTruthy();
+    expect(screen.queryByText(HINT)).toBeNull();
+    fireEvent.change(input, { target: { value: 'ok' } });
+    expect(screen.queryByText(OVER_LIMIT_HINT)).toBeNull();
   });
 });
 

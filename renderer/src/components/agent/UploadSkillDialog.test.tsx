@@ -396,7 +396,7 @@ describe('UploadSkillDialog — 本地 zip 上传自定义 skill', () => {
     await waitFor(() => expect(resourceList).toHaveBeenCalledTimes(1));
     // 说明行逐字在场
     expect(
-      screen.getByText('整包归同一分类。已安装且内容未变的技能会跳过安装，只更新分类。'),
+      screen.getByText('包内技能都归入这个分类，已安装且未变化的不重装'),
     ).toBeTruthy();
     // 走一遍完整上传
     pickZip(new File([new Uint8Array([0])], 'once.zip', { type: 'application/zip' }));
@@ -404,5 +404,15 @@ describe('UploadSkillDialog — 本地 zip 上传自定义 skill', () => {
     await screen.findByText('已安装：demo-skill（示例 skill）');
     // 上传完成后 list 仍是挂载那一次（不重拉）
     expect(resourceList).toHaveBeenCalledTimes(1);
+  });
+
+  // ── R-F5 / R-F2（2026-12-05 验收反馈）：zip 说明删两句、分类只留占位一句 ──
+  it('删去 frontmatter 与 __MACOSX 两句（R-F5）；zip 结构一句保留；分类字段只留占位提示（R-F2）', () => {
+    render(<UploadSkillDialog onClose={() => {}} onSuccess={() => {}} />);
+    expect(screen.queryByText(/YAML frontmatter/)).toBeNull();
+    expect(screen.queryByText(/__MACOSX/)).toBeNull();
+    expect(screen.getByText(/支持三种 zip 结构/)).toBeInTheDocument();
+    expect(screen.getByLabelText('分类（可选）')).toHaveAttribute('placeholder', '选择已有分类，或输入新分类');
+    expect(screen.queryByText('选已有分类，或输入新分类')).toBeNull();
   });
 });

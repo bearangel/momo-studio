@@ -164,12 +164,11 @@ export function UploadSkillDialog({ onClose, onSuccess }: Props) {
           <p className="text-xs text-tertiary mt-1">
             支持三种 zip 结构：扁平（<code>SKILL.md</code> 在根目录）、
             单子目录包裹（<code>{'<slug>/SKILL.md'}</code>）、多子目录批量（多个
-            <code>{'<slug>/'}</code>）。SKILL.md 顶部要有 YAML frontmatter（含
-            name / description）。macOS 的 <code>__MACOSX</code> 元数据会自动忽略。
+            <code>{'<slug>/'}</code>）。
           </p>
         </div>
 
-        {/* 分类（可选）：整包归同一分类（预览 C13）。上传锁定期经 disabled prop
+        {/* 分类（可选）：整包归同一分类（设计附录 F）。上传锁定期经 disabled prop
             随操作锁一并禁用（真实禁用：点击处理器零副作用、下拉不渲染）；说明行
             按定值合同贴在字段下方。 */}
         <div className="flex flex-col gap-1 min-w-0">
@@ -182,13 +181,14 @@ export function UploadSkillDialog({ onClose, onSuccess }: Props) {
             onChange={setCategory}
             candidates={candidates}
             placeholder="选择已有分类，或输入新分类"
+            hideHint
             disabled={lockAll}
             allowClear
             onClear={() => setCategory('')}
           />
         </div>
         <p className="text-xs text-tertiary">
-          整包归同一分类。已安装且内容未变的技能会跳过安装，只更新分类。
+          包内技能都归入这个分类，已安装且未变化的不重装
         </p>
 
         {successMsg && (

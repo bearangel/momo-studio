@@ -37,6 +37,9 @@
 // 输入框右侧恒内嵌下拉箭头（ChevronDown 14px，同 ui/Select）
 // ——视觉提示，点击即聚焦输入框展开下拉，不是独立的展开 / 收起开关；右侧内边距随之
 // 32px / 44px。
+// 提示行（R-F2，2026-12-05 验收反馈）：默认「选已有分类，或输入新分类」；宿主自带
+// 占位提示的三个弹窗传 hideHint，默认提示行不渲染、只留占位一句——hideHint 不吞
+// 超长警示（超长时提示行仍在、内容换警示文案）。
 // 超长即时提示（规格 §6.3）：有草稿时按草稿、无草稿时按 value（trim 后按码点计，
 // G3——超长默认值如 Git 导入的仓库名也要有即时提示）超 SKILL_CATEGORY_MAX_CODE_POINTS
 // （镜像主进程上限 40）时提示换「分类名最多 40 个字符」。提交拦截只对未确认的草稿：
@@ -71,6 +74,8 @@ interface Props {
   /** 已有分类（调用方经 categoryCandidates 得到，已排序去重）；按传入顺序展示 */
   candidates: readonly string[];
   placeholder?: string;
+  /** 宿主自带占位提示时设它——只留一句不重复；超长警示不受影响 */
+  hideHint?: boolean;
   /** 为真且 value 非空时显示叉号 */
   allowClear?: boolean;
   /** 叉号点击回调（需配合 allowClear） */
@@ -85,7 +90,7 @@ interface DropdownEntry {
   value: string;
 }
 
-const HINT = '从已有分类里选，或直接输入新名字（Enter 确认）';
+const HINT = '选已有分类，或输入新分类';
 
 /**
  * 分类候选：对传入资源的分类名（经 skillCategoryOf 归一）去重、剔除「未分类」、
@@ -107,6 +112,7 @@ export function SkillCategoryField({
   onChange,
   candidates,
   placeholder,
+  hideHint = false,
   allowClear,
   onClear,
   disabled = false,
@@ -422,9 +428,11 @@ export function SkillCategoryField({
           </ul>
         )}
       </div>
-      <span className={cn('text-xs', overLimit ? 'text-status-warning' : 'text-tertiary')}>
-        {overLimit ? `分类名最多 ${SKILL_CATEGORY_MAX_CODE_POINTS} 个字符` : HINT}
-      </span>
+      {(!hideHint || overLimit) && (
+        <span className={cn('text-xs', overLimit ? 'text-status-warning' : 'text-tertiary')}>
+          {overLimit ? `分类名最多 ${SKILL_CATEGORY_MAX_CODE_POINTS} 个字符` : HINT}
+        </span>
+      )}
     </div>
   );
 }

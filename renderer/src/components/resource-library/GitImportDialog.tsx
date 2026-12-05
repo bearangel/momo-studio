@@ -178,12 +178,13 @@ export function GitImportDialog({ onClose, onSuccess }: Props) {
                 onChange={setCategory}
                 candidates={candidates}
                 placeholder="选择已有分类，或输入新分类"
+                hideHint
                 allowClear
                 onClear={() => setCategory('')}
               />
             </div>
             <p className="text-xs text-tertiary">
-              默认取仓库名。整包归同一分类。已安装且内容未变的技能会跳过安装，只更新分类。
+              默认取仓库名。包内技能都归入这个分类，已安装且未变化的不重装
             </p>
             {phase.conflicts.length > 0 && (
               <div className="text-xs text-status-warning">
