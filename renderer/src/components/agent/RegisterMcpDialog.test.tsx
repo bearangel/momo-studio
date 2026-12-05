@@ -17,8 +17,9 @@
 // misc.openExternal（等待框挂载即开浏览器）。
 // 定义落库即通知父层（onSaved，2026-12-05 修复）：registerMcp / updateMcpEntry
 // 落库成功即回调一次——早于 OAuth 设置保存与 mcp.start。主进程 resource:registerMcp
-// 通道不广播 resource:changed，onSuccess 是父层刷新列表的唯一信号，而启动一失败
-// （或 401 转授权流程）就进 catch 永远到不了——已入库条目靠 onSaved 出现在列表。
+// 通道不广播 resource:changed，修复前 onSuccess 是父层刷新列表的唯一信号：启动失败
+// 进 catch 调不到它；401 转授权流程在授权完成前也不调（授权完成且重试启动成功后
+// 仍会调）——那些窗口里已入库条目靠 onSaved 出现在列表。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { RegisterMcpDialog } from './RegisterMcpDialog';
@@ -338,8 +339,9 @@ describe('RegisterMcpDialog — 既有语义回归', () => {
 });
 
 // ── 定义落库即通知父层（onSaved，2026-12-05 修复）─────────────────────────
-// 根因：registerMcp / updateMcpEntry 落库成功后 mcp.start 一抛错就进 catch，
-// onSuccess（父层刷新列表的唯一信号）永远到不了——已入库条目从列表缺席。
+// 根因：registerMcp / updateMcpEntry 落库成功后启动一失败（非 401）就进 catch，
+// onSuccess（修复前父层刷新列表的唯一信号）调不到——已入库条目从列表缺席；
+// 401 转授权流程在授权完成前同样不调（授权完成且重试启动成功后仍会调）。
 // 修法：落库后立刻回调 onSaved，父层据此重拉列表；启动成功仍照旧
 // onSuccess + onClose，启动失败 / 401 时弹窗留在原地报错（或横幅）。
 describe('RegisterMcpDialog — 定义落库即通知父层（onSaved）', () => {

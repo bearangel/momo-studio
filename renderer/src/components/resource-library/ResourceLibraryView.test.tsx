@@ -36,6 +36,8 @@ const resourceDelete = vi.fn();
 // 注册 / 启动 / OAuth 桩——window.api 命名空间成员安装后冻结（再替换抛 TypeError），
 // 必须在定义处补齐，不能在用例里换成员
 const resourceRegisterMcp = vi.fn();
+const resourceGetMcpEditView = vi.fn();
+const resourceUpdateMcpEntry = vi.fn();
 const mcpStart = vi.fn();
 const oauthListConnections = vi.fn();
 const oauthListBoundMcps = vi.fn();
@@ -72,6 +74,10 @@ const mockApi = {
     delete: resourceDelete,
     danglingMcpRefs: resourceDanglingMcpRefs,
     registerMcp: resourceRegisterMcp,
+    // 编辑接线锁（评审 F1）：RegisterMcpDialog edit 模式 mount 拉 getMcpEditView 预填、
+    // 提交走 updateMcpEntry
+    getMcpEditView: resourceGetMcpEditView,
+    updateMcpEntry: resourceUpdateMcpEntry,
     // 资源创建六工具 Task 8：ResourceLibraryView 挂载 initResourceChanged 订阅
     onResourceChanged: vi.fn().mockReturnValue(() => {}),
   },
@@ -127,6 +133,12 @@ beforeEach(() => {
     id: 'custom-mcp-quick', type: 'mcp', source: 'custom', slug: 'quick', name: 'quick',
     description: 'd', installed: true, installable: false, removable: true,
   } as ResourceItem);
+  // 编辑接线锁：edit 弹窗预填源（形状照 RegisterMcpDialog.test.tsx 的 stdio 编辑夹具）
+  resourceGetMcpEditView.mockReset().mockResolvedValue({
+    name: 'quick', transport: 'stdio', version: '1.0.0',
+    command: 'not-an-mcp-server', args: [], env: {}, headers: {}, enabled: true,
+  });
+  resourceUpdateMcpEntry.mockReset().mockResolvedValue(undefined);
   mcpStart.mockReset().mockResolvedValue(undefined);
   oauthListConnections.mockReset().mockResolvedValue([]);
   oauthListBoundMcps.mockReset().mockResolvedValue([]);
@@ -525,20 +537,21 @@ describe('ResourceLibraryView — hub 下架链路（M3.4 §2.4）', () => {
   });
 });
 
-// ── 快速创建 MCP 接线锁（2026-12-05 修复：注册成功但启动失败时列表不刷新）──
-// 链路：AddMenu「快速创建…」→ RegisterMcpDialog.submitFlow → registerMcp 落库 →
+// ── MCP 接线锁（2026-12-05 修复：注册成功但启动失败时列表不刷新；评审 F1 补编辑）──
+// 链路：RegisterMcpDialog.submitFlow → registerMcp / updateMcpEntry 落库 →
 // onSaved（父层 load() 重拉）→ mcp.start（可失败）→ 仅启动成功才 onSuccess + onClose。
-// 主进程 resource:registerMcp 通道不广播 resource:changed（ipc.handlers 文件头「广播
-// 口径」），启动失败路径上父层刷新列表的唯一信号就是 onSaved。
-describe('快速创建 MCP 接线锁（定义落库即刷新列表）', () => {
-  /** store.load() 组装的 list filter 在活跃工作空间存在时带 workspaceId；
-   *  弹窗的同名预检是 list({ type: 'mcp' }) 不带——按此区分父层重拉与预检 */
-  const storeLoadCalls = (): number =>
-    resourceList.mock.calls.filter((args) => {
-      const filter = args[0] as { workspaceId?: string } | undefined;
-      return typeof filter === 'object' && filter !== null && filter.workspaceId !== undefined;
-    }).length;
+// 主进程写库通道不广播 resource:changed（ipc.handlers 文件头「广播口径」），
+// 启动失败 / 401 转授权路径上父层刷新列表的唯一信号就是 onSaved。
 
+/** 「父层重拉」判别（评审 F2）：按 invocationCallOrder 找「落库之后、启动之前」的
+ *  一次 resourceList 调用——不依赖 list 入参形状（同名预检与 store.load 共用本桩）。
+ *  写库后才发起的列表调用只可能来自父层 onSaved → load；同时也在视图层锁住
+ *  「重拉早于启动」的时序 */
+function reloadedBetweenWriteAndStart(writeOrder: number, startOrder: number): boolean {
+  return resourceList.mock.invocationCallOrder.some((order) => order > writeOrder && order < startOrder);
+}
+
+describe('快速创建 MCP 接线锁（定义落库即刷新列表）', () => {
   it('注册成功但启动失败 → 父层重拉列表、弹窗保持打开并显示错误', async () => {
     useWorkspaceStore.setState({ activeWorkspaceId: 'ws-active' });
     render(<ResourceLibraryView />);
@@ -546,7 +559,6 @@ describe('快速创建 MCP 接线锁（定义落库即刷新列表）', () => {
     fireEvent.click(screen.getByRole('button', { name: '添加服务器' }));
     fireEvent.click(screen.getByText('快速创建…'));
     await screen.findByRole('button', { name: '注册并启动' });
-    const loadCallsBeforeSubmit = storeLoadCalls();
     fireEvent.change(screen.getByLabelText('名称'), { target: { value: 'quick' } });
     fireEvent.change(screen.getByLabelText('命令'), { target: { value: 'not-an-mcp-server' } });
     mcpStart.mockRejectedValueOnce(new Error('MCP server 退出 (code=0)'));
@@ -554,8 +566,50 @@ describe('快速创建 MCP 接线锁（定义落库即刷新列表）', () => {
     // 注册已落库、启动已发起（终态：错误文案渲染 = 整条提交流走完）
     await waitFor(() => expect(resourceRegisterMcp).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(mcpStart).toHaveBeenCalledTimes(1));
-    // 启动失败后父层仍重拉列表（onSaved → load；该次重拉不可能来自 onSuccess）
-    await waitFor(() => expect(storeLoadCalls()).toBeGreaterThan(loadCallsBeforeSubmit));
+    // 落库之后、启动之前有一次列表重拉（父层 onSaved → load；该窗口内的重拉
+    // 不可能来自 onSuccess——onSuccess 在 mcp.start 成功之后才调）
+    const writeOrder = resourceRegisterMcp.mock.invocationCallOrder[0]!;
+    const startOrder = mcpStart.mock.invocationCallOrder[0]!;
+    await waitFor(() => expect(reloadedBetweenWriteAndStart(writeOrder, startOrder)).toBe(true));
+    // 弹窗仍在：错误文案（mcp.start 的 reject message 原文）在场
+    expect(screen.getByText('MCP server 退出 (code=0)')).toBeInTheDocument();
+  });
+});
+
+// ── 编辑 MCP 接线锁（评审 F1：视图层 onSaved 接线的编辑面保护）──────────────
+// 链路：详情面板「编辑」（仅 custom 已装 MCP，卡片选中后出现）→ RegisterMcpDialog
+// edit 模式 → updateMcpEntry 落库 → onSaved（父层 load() 重拉）→ mcp.start。
+describe('编辑 MCP 接线锁（定义落库即刷新列表）', () => {
+  const EDIT_TARGET: ResourceItem = {
+    id: 'custom-mcp-quick', type: 'mcp', source: 'custom', slug: 'quick', name: 'quick',
+    description: 'd', installed: true, installable: false, removable: true,
+    custom: {
+      installedAt: '2026-12-05T00:00:00.000Z',
+      mcpConfig: { command: 'not-an-mcp-server', args: [] },
+      transport: 'stdio',
+    },
+  };
+
+  it('保存成功但启动失败 → 父层重拉列表、弹窗保持打开并显示错误', async () => {
+    useWorkspaceStore.setState({ activeWorkspaceId: 'ws-active' });
+    resourceList.mockResolvedValue([EDIT_TARGET]);
+    render(<ResourceLibraryView />);
+    fireEvent.click(screen.getByRole('button', { name: /MCP/ }));
+    // 详情面板先选中卡片才出现（selectedId 初始 null）；「编辑」在详情面板
+    // （卡片内编辑按钮是 custom agent 专属，MCP 卡没有）
+    fireEvent.click(await screen.findByTestId('resource-card-custom-mcp-quick'));
+    fireEvent.click(screen.getByRole('button', { name: '编辑' }));
+    // 编辑弹窗（edit 模式）挂载、getMcpEditView 预填落定后 保存 按钮才在场
+    await screen.findByRole('button', { name: '保存' });
+    fireEvent.change(screen.getByLabelText('命令'), { target: { value: 'still-not-an-mcp-server' } });
+    mcpStart.mockRejectedValueOnce(new Error('MCP server 退出 (code=0)'));
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(resourceUpdateMcpEntry).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mcpStart).toHaveBeenCalledTimes(1));
+    // 落库之后、启动之前有一次列表重拉（父层 onSaved → load）
+    const writeOrder = resourceUpdateMcpEntry.mock.invocationCallOrder[0]!;
+    const startOrder = mcpStart.mock.invocationCallOrder[0]!;
+    await waitFor(() => expect(reloadedBetweenWriteAndStart(writeOrder, startOrder)).toBe(true));
     // 弹窗仍在：错误文案（mcp.start 的 reject message 原文）在场
     expect(screen.getByText('MCP server 退出 (code=0)')).toBeInTheDocument();
   });
