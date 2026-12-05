@@ -390,7 +390,7 @@ describe('UploadSkillDialog — 本地 zip 上传自定义 skill', () => {
 
   // ── F6 修复波（台账 L196）：说明行定值与「挂载只拉一次」的回归锁（Git 侧原有，
   // zip 侧此前无锁）──
-  it('说明行在场（预览 C13 定值）；分类列表只在挂载时拉一次，上传完成后再断言次数不变', async () => {
+  it('说明行在场（2026-12-05 验收反馈修订，设计附录 F R-F6）；分类列表只在挂载时拉一次，上传完成后再断言次数不变', async () => {
     render(<UploadSkillDialog onClose={() => {}} onSuccess={() => {}} />);
     // 先等挂载拉取落定（此后全程不该再拉）
     await waitFor(() => expect(resourceList).toHaveBeenCalledTimes(1));
@@ -407,11 +407,17 @@ describe('UploadSkillDialog — 本地 zip 上传自定义 skill', () => {
   });
 
   // ── R-F5 / R-F2（2026-12-05 验收反馈）：zip 说明删两句、分类只留占位一句 ──
-  it('删去 frontmatter 与 __MACOSX 两句（R-F5）；zip 结构一句保留；分类字段只留占位提示（R-F2）', () => {
+  it('删去 frontmatter 与 __MACOSX 两句（R-F5）；zip 结构整句保留；分类字段只留占位提示（R-F2）', () => {
     render(<UploadSkillDialog onClose={() => {}} onSuccess={() => {}} />);
     expect(screen.queryByText(/YAML frontmatter/)).toBeNull();
     expect(screen.queryByText(/__MACOSX/)).toBeNull();
-    expect(screen.getByText(/支持三种 zip 结构/)).toBeInTheDocument();
+    // zip 结构锁一整句（<p> 的整段 textContent）：只锁首个片段的话，删掉后半句
+    // 「单子目录包裹…多子目录批量」不会红。期望文本以渲染后的 DOM 为准（折行空白：
+    // 「、」后有一个半角空格；「多个」与 <code> 之间无空格）。
+    const zipNote = screen.getByText(/支持三种 zip 结构/);
+    expect(zipNote).toHaveTextContent(
+      '支持三种 zip 结构：扁平（SKILL.md 在根目录）、 单子目录包裹（<slug>/SKILL.md）、多子目录批量（多个<slug>/）。',
+    );
     expect(screen.getByLabelText('分类（可选）')).toHaveAttribute('placeholder', '选择已有分类，或输入新分类');
     expect(screen.queryByText('选已有分类，或输入新分类')).toBeNull();
   });

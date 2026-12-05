@@ -198,7 +198,8 @@ describe('GitImportDialog', () => {
     await renderToReview();
     const catInput = screen.getByLabelText('分类（可选）') as HTMLInputElement;
     expect(catInput.value).toBe('superpowers');
-    // 说明行（预览定值）在场；placeholder 统一（C13 定值合同）
+    // 说明行在场（2026-12-05 验收反馈修订，设计附录 F R-F6，不再是预览 C13 原文）；
+    // placeholder 统一（C13 定值合同）
     expect(
       screen.getByText('默认取仓库名。包内技能都归入这个分类，已安装且未变化的不重装'),
     ).toBeTruthy();

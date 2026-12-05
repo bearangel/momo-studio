@@ -499,11 +499,16 @@ describe('SkillCategoryField', () => {
   });
 
   // ── R-F2（2026-12-05 验收反馈）：宿主弹窗自带占位提示时只留一句 ──────────
+  // 经 renderField 走（覆盖 FieldProps→组件的 hideHint 透传本身）
   it('hideHint：默认提示行不渲染；输入与候选下拉照常', () => {
-    render(<SkillCategoryField value="" onChange={vi.fn()} candidates={['数据库']} hideHint />);
+    const { input } = renderField({ hideHint: true });
     expect(screen.queryByText(HINT)).toBeNull();
-    fireEvent.focus(screen.getByRole('textbox'));
-    expect(options().map((o) => o.textContent)).toEqual(['数据库']);
+    fireEvent.focus(input);
+    expect(options().map((o) => o.textContent)).toEqual(CANDIDATES);
+    // 输入照常过滤（hideHint 不影响输入路径）：「数据」过滤出命中的候选；
+    // 输入非空且不在候选里 → 「新建」项照常在首（输入路径整体不受 hideHint 影响）
+    fireEvent.change(input, { target: { value: '数据' } });
+    expect(options().map((o) => o.textContent)).toEqual(['新建「数据」', '数据库']);
   });
 
   it('hideHint 不吞超长提示：草稿超 40 码点出现超长文案，降回后提示行消失', () => {
