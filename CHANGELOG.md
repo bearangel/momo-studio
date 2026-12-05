@@ -28,7 +28,7 @@
 - **新建 SKILL.md 弹窗改两栏**（`3d3b20bf`）：宽 1000，左表单（名称 / 分类（可选）/ 描述 / 正文）右实时预览（渲染 / 源码）；预览 = 将要写入的 SKILL.md，分类不进文件。zip 与 Git 导入弹窗支持可选分类（Git 默认取仓库名）（`2e82ae4b`）。
 
 ### 智能体工具
-- **`create_skill` 增可选 `category`**（`f379736d`）：留空 = 不改动该 slug 此前的分类（从没归类过为「未分类」），`null` 视同留空；返回值带生效分类 `category`；工具描述与内置技能册 `create-skill` 补「问清归属：这个技能属于哪个分类」（`6a0dc457`）。
+- **`create_skill` 增可选 `category`**（`f379736d`）：留空 = 不改动该 slug 此前的分类（从没归类过为「未分类」；删后同名重建留空即沿用旧分类），`null` 视同留空；返回值带生效分类 `category`；内置技能册 `create-skill` 的分类口径同步——传了分类名就归入该分类（新名字即新分类，不再只认已有分类；`9e23ab39` 首修，`6a0dc457` 把留空的口径收准），工具描述与技能册并补「问清归属：这个技能属于哪个分类」（`6a0dc457`）。
 - **`resource_list` 的 skills 条目带 `category`**（`f379736d`）：`source` 与分类键经 `resource/library.ts` 的 `installedSkillLibrarySource` 与资源库同源——hub 已装技能的 `source` 由 `marketplace` 更正为 `hub`，分类不再恒「未分类」（`6a0dc457`）。
 
 ### 已知限制（详见设计 §10 与附录 E）
