@@ -118,7 +118,7 @@
 | `stopAll` 的步骤顺序：② `cancelBySession` 逐链取消 → ③ 中止流 | `router-service.ts:1845–1927` |
 | 子 agent 运行时被停止时：`settleChainsOnAgentStop` 落定链、推 lane-status、投回执，不写账本；账本由 `pauseRunningTasksForAgent` 处理，而它只暂停 `in_progress` 的行 | `router-service.ts:2579–2623`、`agent/runtime-registry.ts:348–368` |
 | lane-status 节流：同相位 5 秒窗，相位翻转即时 | `router-service.ts:2119–2126` |
-| 配额续跑：链先在 `applyRegistryReply` 落定，账本行经 `resetForQuotaRetry` 复位为 `assigned` + `scheduled_at` + `quotaRetryCount`；到点由 executor → `startTask`（trigger `quota_retry`）→ `resumeTask` 直接续跑，不经 `routeDispatch` | `router-service.ts:2017`、`task/lifecycle-runs.ts:985`、`task/starter.ts:159–162`、`task/runtime-init.ts:44` |
+| 配额续跑：链先在 `applyRegistryReply` 落定，账本行经 `resetForQuotaRetry` 复位为 `assigned` + `scheduled_at` + `quotaRetryCount`；到点由 executor → `startTask`（trigger `quota_retry`）→ `resumeTask` 直接续跑，不经 `routeDispatch` **〔已退役 2026-11-30：配额自动续跑随产品裁定 A 下线——LLM 失败 / 配额上限一律「失败并停止」，`resetForQuotaRetry` 已删除，本行仅存历史〕** | `router-service.ts:2017`、`task/lifecycle-runs.ts:985`、`task/starter.ts:159–162`、`task/runtime-init.ts:44` |
 | 「瞬时限流」的 1302 文案不含配额措辞，不进配额续跑 | `task/quota-resume.ts:39, 57` |
 
 ## 5. 设计

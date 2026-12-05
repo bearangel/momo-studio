@@ -3,18 +3,20 @@
 // 任务工具（v2 B10 + 任务生命周期 v2 Task 14）——暴露给 agent 用，让 agent 能读
 // 任务上下文、创建任务、发起人工请求、提交验收、标记失败。
 //
-// 11 个工具的语义：
+// 13 个工具定义的语义（complete_task 是 submit_task 的废弃别名）：
 //   - read_task(taskId)             → TaskContext 摘要（go through MemoryProvider）
 //   - read_task_history(taskId)     → execution_room 内的 messages
 //   - read_task_progress(taskId)    → task 关联的所有 message_events
 //   - list_delegation_targets()     → 三类委派目标清单（agent 成员 / 团队 / 会话）
 //   - create_task(input)            → 新建任务（K1 落态：有目标 assigned / 有计划 pending / 否则 draft）
 //   - request_human(kind,title,...) → 发起人工请求（question/manual_action），任务挂等人体
+//   - request_adjudication(title,prompt) → dispatch 子任务中把问题呈报队长裁决（机制工具）
 //   - submit_task(taskId,summary)   → 提交验收（两段式第一段：任务 submitted，验收权在发起方）
 //   - complete_task(taskId,…)       → 已废弃别名 = submit_task（完成必经验收，spec §6.5）
 //   - fail_task(taskId, reason)     → run + 任务 failed + errorMessage
 //   - list_tasks(filter?)           → 多维过滤列表（结果附 groupName）
 //   - list_task_groups()            → 看板分组清单（活跃组，create_task groupId 的发现入口，Task 8）
+//   - list_workgroups()             → hub 工作组清单（跨节点协作域发现入口，与看板分组不同域）
 //
 // 全部是 SQLite 薄包装，所有数据库读写都走已有的 tasks repo / runs repo /
 //   lifecycle-runs 服务 / messages repo / events repo / agent crud / team /
@@ -861,9 +863,9 @@ const NO_ASSIGNMENT_WARNING =
 
 /**
  * 任务工具模块（v2 B10 + 任务生命周期 v2 Task 14 + P2 裁决协议 Task 1/4）：注册
- * 12 个工具 read_task / read_task_history / read_task_progress /
+ * 13 个工具定义 read_task / read_task_history / read_task_progress /
  *   list_delegation_targets / create_task / request_human / request_adjudication /
- *   submit_task / complete_task（submit 别名）/ fail_task / list_tasks /
+ *   submit_task / complete_task（submit 的废弃别名）/ fail_task / list_tasks /
  *   list_task_groups / list_workgroups。accept_task / reject_task 已随派发链摘出
  *   任务看板 P2 删除（验收只属于用户任务，由验收卡与 hub task.accept / reject 承接）。
  *

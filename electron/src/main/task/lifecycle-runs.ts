@@ -1120,31 +1120,6 @@ export function promoteDraftToPending(taskId: string): void {
 }
 
 /**
- * 配额续跑复位（§9.3 行7，quota-resume 消费）：in_progress 行的 429 配额失败
- * 改排自动续跑——活动 run 以 failed 终结（释放单活动 run 槽，重试由
- * startRun 建**新** run），任务权威复位 assigned + scheduled_at
- * （in_progress→assigned 无状态机合法边——调度权威决策，见 authoritativeReset）。
- * errorMessage 保留配额文案（等待期 UI 显示原因）。下次放行
- * startRun(trigger='quota_retry')。
- */
-export function resetForQuotaRetry(
-  taskId: string,
-  opts: { scheduledAt: number; errorMessage: string; routingJson: string },
-): void {
-  const active = getActiveRun(taskId);
-  if (active) {
-    updateRun(active.id, { status: 'failed', endedAt: Date.now(), rejectReason: '配额受限自动续跑' });
-    emitRunChanged(taskId, active.id, 'failed');
-  }
-  updateTask(taskId, {
-    status: 'assigned',
-    scheduledAt: opts.scheduledAt,
-    errorMessage: opts.errorMessage,
-    routingJson: opts.routingJson,
-  });
-}
-
-/**
  * 中断续派（spec 2026-11-22 §4.4/§8——run/task 状态解耦的唯一定义特例）：
  * run 落 failed + outcome='interrupted' + endedAt；任务保持 in_progress 等
  * 队长 followup（ledgerInsertDispatch 的 followup 权威复位链路承接）。

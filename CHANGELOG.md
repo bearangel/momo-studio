@@ -6,6 +6,10 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 代码卫生清理（无行为变更）
+
+- **退役清尾**：删除 `lifecycle-runs.ts` 死函数 `resetForQuotaRetry`——配额自动续跑已随 2026-11-30 产品裁定 A 下线，函数全仓零调用（配套：`docs/specs/2026-11-28-dispatch-provider-concurrency-design.md` §4 事实表该行就地加注）；`task-tools.ts` 文件头与模块 JSDoc 的工具数注释改准为实际的 13 个工具定义（`complete_task` 是 `submit_task` 的废弃别名）；`general-assistant.yaml` 注释史把 2026-11-02「内置资源极简化」段按日期归位到最前（只动注释行，`version: 2.5.0` 不变，不触发预置重同步）。
+
 ## [未发布] — 修复：快速创建 / 编辑 MCP 落库后列表即时刷新
 
 - **问题**：「快速创建 MCP」注册成功（定义已入库）但 server 启动失败时，弹窗留在原地报错、MCP 列表不重拉，卡片要切到别的类型页再切回来才出现；编辑保存后启动失败、注册后转授权流程同病。根因：刷新列表的唯一信号 `onSuccess` 排在 `mcp.start` 之后（该通道按仓库既有口径不广播 `resource:changed`）。技能库界面验收反馈修订的真机验收顺带发现（设计 `docs/specs/2026-12-04-skill-library-ui-design.md` 附录 E · A16；证据 `.omo/qa-reports/2026-12-05-skill-ui-feedback/report.md` D1 / T16）。
