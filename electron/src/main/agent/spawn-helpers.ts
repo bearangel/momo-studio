@@ -42,6 +42,9 @@ import {
 } from '../plugin/assembly';
 import { getProvider, type ModelProvider } from './provider-crud';
 import { resolveAgentModelRef } from './agent-model-ref';
+// 拉起总闸（2026-12-05 插件总闸覆盖插件智能体）：插件自带的智能体在所属插件停用的
+// 工作空间里装配不出 AGENT_CONFIG——叶子模块，只依赖 plugin/registry 与 storage/db
+import { assertAgentDefAvailable } from './definition-availability';
 import { getSecret } from '../storage/keychain';
 import { getDb } from '../storage/db';
 import { logger } from '../logger';
@@ -391,6 +394,11 @@ export function resolveDispatchProviderId(instanceId: string): string | null {
  *   运行时 runChatLoop 据此显式塞给 createLLMProvider，覆盖 baseUrl 启发式。
  * v25 Task 10：subAgents/isLeader 改由 buildDispatchSnapshot 会话快照计算
  *   （取代 v1 role==='main' + parent 链查询，spec §4.7）。
+ *
+ * 拉起总闸（2026-12-05 插件总闸覆盖插件智能体）：所属插件在本工作空间已停用的
+ * 插件智能体，本函数首行就抛 AgentUnavailableError——装配不出 AGENT_CONFIG，后面
+ * 的读取与校验一概不做。手动启动 / 开机恢复 / 消息与任务懒拉起 / 配置变更重配置
+ * 都经本函数取 opts，闸只设这一处。
  */
 /**
  * 组⑤启停：spawn 时过滤 mcpNames——已注册且 enabled=false 的排除（禁用 MCP
@@ -411,6 +419,10 @@ export async function buildSpawnOpts(input: BuildSpawnOptsInput): Promise<AgentR
     llmApiKey,
     role = 'standalone',
   } = input;
+
+  // 拉起总闸：放在首行、先于其余校验——用户看到的是「所属插件已停用」这个真实原因，
+  // 不是缺 provider 之类的次生错误
+  assertAgentDefAvailable(def.id, workspaceId, def.name);
 
   // 校验 def 已配置 provider
   if (!def.modelProviderId) {

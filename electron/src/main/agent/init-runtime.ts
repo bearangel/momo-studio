@@ -11,6 +11,8 @@
 //   agent 创建 WarmPool + AgentRunner → 预热 → 经 router-bootstrap 统一入口
 //   ensureRouterService 启动 RouterService。
 //   last_running=0：跳过（用户主动下线意图，不自动恢复）。
+//   所属插件在本工作空间已停用的插件智能体：跳过（可用性每次现算，2026-12-05 插件
+//   总闸覆盖插件智能体；在线意图不动，info 留痕）。
 //   团队作用域不预热——首次有消息 / 任务时由 RouterService 懒拉起（设计 §4.4 / U4）。
 //
 // 启动 RouterService 由 router-bootstrap 内部完成（setRouterService 调用同步发生）；
@@ -25,6 +27,7 @@ import {
   populateProviderBuckets,
 } from './runtime-registry';
 import { buildSpawnOpts, resolveApiKey } from './spawn-helpers';
+import { memberUnavailableReason } from './definition-availability';
 
 /**
  * task-driven runtime 初始化：遍历所有 workspace 的成员，
@@ -34,14 +37,22 @@ import { buildSpawnOpts, resolveApiKey } from './spawn-helpers';
  * 过滤层级（全部 AND）：
  *   1. agentRunners 已存在 → 跳过（幂等）
  *   2. member.lastRunning === false → 跳过（用户主动下线意图，不自动恢复）
- *   3. def 不存在 → 跳过
- *   4. def.modelProviderId 为空 → 跳过（未配置 provider）
+ *   3. 成员不可用（所属插件在本工作空间已停用）→ 跳过（info 留痕；在线意图不动）
+ *   4. def 不存在 → 跳过
+ *   5. def.modelProviderId 为空 → 跳过（未配置 provider）
  */
 export async function initTaskDrivenRuntime(): Promise<void> {
   for (const ws of listWorkspaces()) {
     for (const member of listMembers(ws.id)) {
       if (agentRunners.has(member.instanceId)) continue;
       if (!member.lastRunning) continue; // ← 仅恢复用户意图为「在线」的 agent
+      // 开机恢复跳过：所属插件在本工作空间已停用的插件智能体不恢复（可用性每次现算）。
+      // 只是跳过——在线意图（last_running）不动；真正的闸在 buildSpawnOpts 首行与
+      // 注册时复核，这里提前拦下是为了留一条说得出原因的痕，而不是落成「初始化失败」
+      if (memberUnavailableReason(member.instanceId) !== null) {
+        logger.info('开机恢复跳过：所属插件在本工作空间已停用', { instanceId: member.instanceId });
+        continue;
+      }
       const def = getAgentDefinition(member.agentDefinitionId);
       if (!def) continue;
       if (!def.modelProviderId) {

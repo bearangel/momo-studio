@@ -49,6 +49,8 @@ import { getDb } from '../storage/db';
 // 运行时作用域（2026-12-01 团队作用域设计 §4.2）：runner 查找一律先按会话解析作用域；
 // teamIdForSession 供链止损按「链 → 会话 → team_id」过滤（§4.5 / D9）
 import { runtimeKey, scopeForSession, teamIdForSession, type RuntimeScope } from './runtime-scope';
+// spawn 失败气泡按错误类型换标题（2026-12-05 插件总闸覆盖插件智能体）
+import { AgentUnavailableError } from './definition-availability';
 import { writeStreamStartFailure, pushSessionMessage, pushLaneStatus } from './stream-relay';
 import type { AdjudicationSignalPayload } from './tools/types';
 import type { AgentStopTrigger } from './runtime-registry';
@@ -630,7 +632,7 @@ export class RouterService {
           assignmentId: input.assignmentId,
           error: err instanceof Error ? err.message : String(err),
         });
-        this.writeSpawnFailureBubble(input, err instanceof Error ? err.message : String(err));
+        this.writeSpawnFailureBubble(input, err);
         return;
       }
       runner = this.runnerFor(input.sessionId, input.assignmentId);
@@ -1208,8 +1210,19 @@ export class RouterService {
    * 经 StreamErrorBox 渲染）。成员身份反查落空（instance 已删 / DB 异常）时无
    * sender 可用，保持原 warn-only 行为。streamSessionId 一律新生成——不复用
    * 调用方入参 id，防重试同 id 与错误行碰撞。
+   *
+   * 标题按错误类型（2026-12-05 插件总闸覆盖插件智能体）：拉起被总闸拒绝
+   * （AgentUnavailableError——所属插件在本工作空间已停用）换成对应的标题，不再一律
+   * 说「模型服务不可用」；其余错误（含「runner 未找到」的说明文字）标题与正文逐字
+   * 不变。正文形状恒为 `${标题}\n||details||\n${detail}`。
+   *
+   * @param err 拉起失败的原因：Error 取 message、其它值取 String()，落 details 段
    */
-  private writeSpawnFailureBubble(input: RouteUserChatInput, detailText: string): void {
+  private writeSpawnFailureBubble(input: RouteUserChatInput, err: unknown): void {
+    const detailText = err instanceof Error ? err.message : String(err);
+    const title = err instanceof AgentUnavailableError
+      ? '智能体未能启动：所属插件在本工作空间已停用'
+      : '智能体未能启动：模型服务不可用（供应商已删除或密钥丢失）。请到 设置 → 模型服务 检查配置后重发';
     let agentUserId: string | undefined;
     try {
       agentUserId = (
@@ -1226,7 +1239,7 @@ export class RouterService {
       senderAgentUserId: agentUserId,
       workspaceId: this.resolveWorkspaceId(input.sessionId),
       streamSessionId: randomUUID(),
-      errorText: `智能体未能启动：模型服务不可用（供应商已删除或密钥丢失）。请到 设置 → 模型服务 检查配置后重发\n||details||\n${detailText}`,
+      errorText: `${title}\n||details||\n${detailText}`,
     });
   }
 

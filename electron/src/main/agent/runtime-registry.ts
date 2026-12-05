@@ -46,6 +46,9 @@ import { dispatchRegistry } from './dispatch-registry';
 import { spawnForAgent, type SpawnedRuntime } from './runtime-spawner';
 import { childKeyFor } from './resource-ops-bridge';
 import { resolvePendingByChildExit } from './agent-op-confirm';
+// 注册时复核的可用性判定（2026-12-05 插件总闸覆盖插件智能体）——叶子模块，
+// 只依赖 plugin/registry 与 storage/db
+import { AgentUnavailableError, memberUnavailableReason } from './definition-availability';
 import { ensureSandboxProbe, sandboxProbeInFlight } from '../sandbox/probe';
 import { ProviderTokenBucket } from './llm/token-bucket';
 // AGENT_CONFIG 重算链（T6 迁出）：叶子模块，静态依赖只有四个纯读 / 装配模块，
@@ -169,8 +172,17 @@ async function ensureTaskDrivenRuntime(opts: AgentRuntimeOpts, scope: RuntimeSco
  * ensureTaskDrivenRuntime（幂等入口 + RouterService 启动）与
  * createTaskDrivenRuntime（同步幂等入口，init-runtime 启动遍历用）共用本路径，
  * 消除两份近乎重复的构造代码各自漂移的风险。
+ *
+ * 注册时复核（2026-12-05 插件总闸覆盖插件智能体）：成员不可用（所属插件在本工作
+ * 空间已停用）→ 首行抛 AgentUnavailableError，不建池、不写注册表。
  */
 function registerTaskDrivenRuntime(opts: AgentRuntimeOpts, scope: RuntimeScope): WarmPool {
+  // 注册时复核：首行闸（buildSpawnOpts）与注册之间隔着 await，插件可能刚好停用——
+  // 按实例再判一次（每次现算）。不可用就抛，池、runner、配置缓存、last_running
+  // 一概不写（「不可用的成员不可能有在册运行时」）
+  if (memberUnavailableReason(opts.agentAssignmentId) !== null) {
+    throw new AgentUnavailableError('无法启动：所属插件在本工作空间已停用');
+  }
   // T5 minor 守卫：作用域与 runtime 配置必须是同一成员——buildSpawnOpts 按
   // opts.instanceId 装配子进程身份，作用域漂移会造出「键挂着 inst@team、子进程
   // 却是别人」的错位运行时，这里在注册入口直接拒绝

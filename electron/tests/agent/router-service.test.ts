@@ -15,6 +15,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { RouterService } from '../../src/main/agent/router-service';
+import { AgentUnavailableError } from '../../src/main/agent/definition-availability';
 import { __resetDispatchRegistryForTest } from '../../src/main/agent/dispatch-registry';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import type { AgentRunner } from '../../src/main/agent/agent-runner';
@@ -173,6 +174,17 @@ describe('RouterService', () => {
       expect(finalPayload!.error).toContain('智能体未能启动');
       expect(finalPayload!.error).toContain('\n||details||\n');
       expect(finalPayload!.error).toContain('供应商 API key 丢失');
+      // 总闸错误换标题后（2026-12-05 插件总闸覆盖插件智能体 Task 3）：其它错误的标题与正文逐字不变
+      expect(finalPayload!.error).toBe('智能体未能启动：模型服务不可用（供应商已删除或密钥丢失）。请到 设置 → 模型服务 检查配置后重发\n||details||\n供应商 API key 丢失，请检查设置 → 供应商');
+    });
+
+    it('总闸错误（AgentUnavailableError）→ 气泡标题换成「智能体未能启动：所属插件在本工作空间已停用」', async () => {
+      const gate = new AgentUnavailableError('无法启动「X」：所属插件在本工作空间已停用');
+      const svc = new RouterService({ runners: new Map(), dispatcher: { tryPickup: vi.fn() } as never,
+        ensureRunner: vi.fn().mockRejectedValue(gate) });
+      await svc.routeUserChat({ sessionId: '!room:home', assignmentId: 'inst-pm', body: 'hi' });
+      expect(readAgentErrorRow().finalPayload!.error)
+        .toBe(`智能体未能启动：所属插件在本工作空间已停用\n||details||\n${gate.message}`);
     });
 
     it('无 runner 且无 ensureRunner（成员存在）→ 同样写错误气泡', async () => {
