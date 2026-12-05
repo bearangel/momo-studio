@@ -76,6 +76,16 @@ import { Star } from 'lucide-react';
 - `resource-library/AgentCapabilityCard.tsx` — 资源库详情的能力卡：模型卡 + 工具分组名牌（只列已启用）+ MCP / 技能名牌 + 提示词两行预览 + 「技术信息」折叠行；数据源失败按源分级（规格 §3.6）。
 - `ui/Segmented` 的 `label` 自 2026-12-03 起支持 `ReactNode`（页签文案带已选计数），字符串用法不变。
 
+### 4.2 技能库域组件（2026-12-05 起）
+
+技能分类与技能详情的领域组件，同样带业务语义、不放进 `ui/`；视觉定值在 `docs/specs/2026-12-04-skill-library-ui-design.md` 附录 C，实施期修订见其附录 D。
+
+- `resource-library/SkillCategoryField.tsx` — 技能分类输入（`Input` + 自绘候选下拉，**受控**）：props `value` / `onChange` / `candidates`（已去重排序的分类名）/ `allowClear` + `onClear`（可选清除）/ `disabled` / `id` / `placeholder`；组件不持有分类值、不调 IPC，提交只经 `onChange`。行为要点：**失焦即提交草稿**（trim 后非空且不同于 value 才提交，否则还原——「输入分类 → 直接点创建」是主路径）；**窗口失活**（`document.hasFocus()` 为 false）的失焦既不提交也不还原、草稿保留；输入法组字未上屏时失焦不提交；**展开时的 Enter**——当前值在候选里才高亮，不在候选里（空值、「未分类」）无高亮，**无高亮时 Enter 只收起不提交**；超长（> 40 码点）时提示行换成警示文案，超长草稿 Enter / 点候选不提交；候选项单行截断 + `title` 全名。尺寸：候选项高 28px、清除叉号 12px（箭头左侧、间隔 4px）、下拉箭头 14px 恒在、输入框右侧内边距 32px（无叉号）/ 44px（有叉号）；字段下方恒有一行提示（12px 三级文字）。在 `ui/Dialog` 内下拉展开期间 Esc 只收下拉（见 §6）。同文件导出 `categoryCandidates`（候选去重、剔「未分类」、`compareCategoryNames` 排序）。
+- `resource-library/SkillDetailSections.tsx` — 技能详情面板的技能专属段：分类（可改，`SkillCategoryField`）→ 安装目录（路径 + 复制 + 在文件夹中显示）→ 内容（渲染 / 源码分段控件 + 文件清单 + README 折叠块）→ 元数据里的 frontmatter 行；`ResourceDetail` 只做接线（`useSkillContent` 的宿主）。
+- `agent/CapabilityPanel` 的技能页签自 2026-12-05 起按分类分组（`groupSkillsByCategory`；组头文件夹 14px、说明条图标 `Package` 14px），MCP 页签仍按来源分组——§4.1 该条「MCP / 技能 = 来源分组行」的技能部分以本条为准。
+- `ui/CopyButton` 的 `iconOnly` 模式（2026-12-05 起）：只渲染 14px 图标、无文字无描边底，可访问名走 `label`（`aria-label` + `title`），复制反馈只翻图标（Copy → Check）；字符串用法的默认形态不变。纯图标位（如详情面板「复制路径」）用它，不要另写裸图标按钮。
+- `resource-library/SkillCreateDialog.tsx` 的两栏滚动契约与 `AgentFormDialog` 同一套：`Dialog` body 经 `bodyClassName` 改 `flex-col + overflow-hidden + min-h-0`，两栏容器 `grid-rows-[minmax(0,1fr)]`、两栏各自内滚；弹窗自然高度由右栏预览卡的 `basis-[600px]` 驱动（视口不足时被 `Dialog` 的 `max-h` 压下）。两栏壳没有泛化——各自写同款类名（静态字面量），改滚动契约时两处同步。
+
 ## 5. Do / Don't
 
 | Do | Don't |
@@ -97,6 +107,7 @@ class 字面量；运行时拼接的字符串不在扫描结果里，对应 CSS 
 - P1 起 Dialog 已**原子件级防抢焦**（内部已持焦时不抢）+ Esc capture 阻断双触发；`onClose` 传**稳定引用**（useCallback）仍是推荐写法，但不再是硬性要求
 - Dialog 的 Esc 关闭与 SettingsView 的全局 Esc 返回会**同时触发**：设置页内的弹窗消费方应在自身的 keydown 处理中 `stopPropagation` 或先关弹窗再由状态判定是否返回
 - Dialog 不内置焦点陷阱（focus trap）与滚动锁定；多层弹窗叠加时，Esc 由**最外层（最先注册 capture 监听）**的弹窗响应并阻断其余层——逐层关闭自外向内；消费方无需自行管理 Esc 层级
+- 弹窗内**自管 Esc 的控件**（展开的候选下拉等）用 `registerEscapeConsumer`（`renderer/src/lib/escape-consumers.ts`）登记自己的根元素：Dialog 在 window capture 阶段收到 Esc 后先问登记表（`consumeEscape`），事件目标落在登记根内 → 交给该控件处理、弹窗不关；未登记的控件 Esc 仍直接关弹窗（没有任何登记时 Dialog 行为逐字不变）。登记只在弹层展开期间持有、收起即撤（effect cleanup）；不要用「挂载期 window capture 监听抢先手」的办法——晚于 Dialog 挂载的控件抢不到先手。现例：`SkillCategoryField`
 
 ## 7. P4 机制生效（v2.1 收官，2026-09）
 
