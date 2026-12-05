@@ -20,6 +20,8 @@
 //     避免 unhandled rejection；成功后 set installNotice 给 View 渲染一次性成功横幅；
 //     返回 true/false 表示成功/失败（false 时错误已在 error 字段）。
 //     安装源仅 momo-hub（2026-11-02 网络获取下线——marketplace/smithery 链已退役）
+//   - initWorkspaceSync：订阅活动工作空间切换——id 变为非 null 时 load() 重拉（插件行
+//     启停态按 workspaceId 解析，不重拉则开关停在上一个工作空间的状态）；变为 null 不拉
 //
 // 注意：搜索（query）刻意不进 IPC filter——v1.7 后端 filter 只支持 type/source 两个维度，
 // 关键词搜索在前端 in-memory 完成（name/description/slug 模糊匹配，见 View 层）。
@@ -150,6 +152,15 @@ interface ResourceStore {
    */
   initResourceChanged: () => void;
   /**
+   * 订阅活动工作空间切换（插件总闸覆盖插件智能体，问题 ①）：activeWorkspaceId 变为
+   * 非 null 时 load() 重拉——插件行启停态经 resource:list 的 workspaceId 解析，不重拉
+   * 则开关停在上一个工作空间的状态、点击却写进当前工作空间。变为 null（标签全关）
+   * 不拉；id 没变的写入（工作空间列表重拉等）也不拉。幂等：重复调用返回同一个
+   * 解订阅句柄，不重复订阅；订阅生命周期 = 应用进程（与 initResourceChanged 同款，
+   * 不随视图卸载退订）。
+   */
+  initWorkspaceSync: () => () => void;
+  /**
    * M2.5 T1（A1）：用目录版本播种某类型的更新基线——只作用于该类型（其他
    * 类型 key 不动），入表条件 compareVersions(目录版本, 已装版本) > 0。
    * hub 源降级或未接入时整体早退（既不清空也不新增）。事件路径仍为增量。
@@ -192,6 +203,11 @@ let loadSeq = 0;
 
 /** resource:changed 是否已订阅（幂等防重复订阅——见 initResourceChanged） */
 let resourceChangedSubscribed = false;
+
+/** 活动工作空间切换是否已订阅（幂等防重复订阅——见 initWorkspaceSync） */
+let workspaceSyncSubscribed = false;
+/** initWorkspaceSync 的解订阅句柄（重复调用原样返回；未订阅时为 null） */
+let workspaceSyncDispose: (() => void) | null = null;
 
 export const useResourceStore = create<ResourceStore>((set, get) => ({
   items: [],
@@ -403,6 +419,29 @@ export const useResourceStore = create<ResourceStore>((set, get) => ({
     });
   },
 
+  initWorkspaceSync: () => {
+    if (workspaceSyncSubscribed) return workspaceSyncDispose!;
+    const unsubscribe = useWorkspaceStore.subscribe((s, prev) => {
+      // 只认「活动工作空间换成了另一个」：zustand 的任何 set 都会通知订阅者，
+      // id 没变的写入（工作空间列表重拉、重命名）不拉；变为 null（标签全关）不拉
+      if (s.activeWorkspaceId !== prev.activeWorkspaceId && s.activeWorkspaceId !== null) {
+        void get().load();
+      }
+    });
+    // 句柄自清：调用即解订阅并复位幂等标志——否则句柄被调用（如被当 effect 清理
+    // 函数返回）后，再次 init 拿回的是已失效的句柄、永不重订。只清自己这一份：
+    // 旧句柄在状态已清、又 init 出新订阅之后再被调到，不得清掉新订阅的标志
+    const dispose = () => {
+      unsubscribe();
+      if (workspaceSyncDispose !== dispose) return;
+      workspaceSyncDispose = null;
+      workspaceSyncSubscribed = false;
+    };
+    workspaceSyncDispose = dispose;
+    workspaceSyncSubscribed = true;
+    return dispose;
+  },
+
   seedHubUpdates: (type, entries) => {
     // 目录不可信（降级 / 未接入）时整体早退：不清空既有 key，也不新增基线。
     if (get().hubDegraded || get().hubNotEnrolled) return;
@@ -521,6 +560,11 @@ export const useResourceStore = create<ResourceStore>((set, get) => ({
     }
   },
 }));
+
+/** 测试清理：解订阅并复位幂等标志（经句柄自清——见 initWorkspaceSync） */
+export function __resetWorkspaceSyncForTest(): void {
+  workspaceSyncDispose?.();
+}
 
 // 启动恢复上次激活的资源页类型（失效值回退 'agent'；typeFilter 同步对齐）
 {

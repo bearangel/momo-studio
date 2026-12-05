@@ -19,11 +19,11 @@
 //   - ① closePresetDialog 三重刷新：EnablePresetDialog 真实驱动需写表单/选模型，
 //     跨子组件深交互，与本壳渲染测试范畴不成比例；代码修复为权威（见视图 commit）。
 //     详见 /workspace/.superpowers/sdd/task-8-report.md「关注项修复」。
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor, act, within } from '@testing-library/react';
 import { ResourceLibraryView } from './ResourceLibraryView';
 import { Toast } from '../ui/Toast';
-import { useResourceStore } from '../../stores/resource.store';
+import { useResourceStore, __resetWorkspaceSyncForTest } from '../../stores/resource.store';
 import { useHubStore } from '../../stores/hub.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import type { AgentDefinition, ResourceItem, ResourceType, ToolCatalogEntry } from '../../ipc/types';
@@ -178,6 +178,12 @@ beforeEach(() => {
   // activeWorkspaceId 复位为 null——closePresetDialog 三重刷新按 null 走分支，
   // 不发 agent.listMembers，测试避免悬空 mock 引用。
   useWorkspaceStore.setState({ activeWorkspaceId: null });
+});
+
+// 每个用例挂载库页都会建立「活动工作空间切换 → 重拉」的订阅（进程级、不随卸载退订）——
+// 不逐用例解订阅的话，它会残留到后面的用例，那边的 activeWorkspaceId 变化就多出一次重拉。
+afterEach(() => {
+  __resetWorkspaceSyncForTest();
 });
 
 describe('ResourceLibraryView（三页壳）', () => {
@@ -612,5 +618,23 @@ describe('编辑 MCP 接线锁（定义落库即刷新列表）', () => {
     await waitFor(() => expect(reloadedBetweenWriteAndStart(writeOrder, startOrder)).toBe(true));
     // 弹窗仍在：错误文案（mcp.start 的 reject message 原文）在场
     expect(screen.getByText('MCP server 退出 (code=0)')).toBeInTheDocument();
+  });
+});
+
+// ── 活动工作空间切换订阅接线（插件总闸覆盖插件智能体，问题 ①）────────────────
+// 资源库的插件启停开关按活动工作空间解析：切换工作空间后不重拉，开关停在上一个
+// 工作空间的状态、点击却写进当前工作空间。库页挂载即建立订阅（进程级、幂等）。
+describe('ResourceLibraryView — 活动工作空间切换订阅接线', () => {
+  it('挂载后 initWorkspaceSync 被调用一次；订阅生效——切换活动工作空间即带新 workspaceId 重拉', async () => {
+    const syncSpy = vi.spyOn(useResourceStore.getState(), 'initWorkspaceSync');
+    render(<ResourceLibraryView />);
+    expect(syncSpy).toHaveBeenCalledTimes(1);
+    // spy 透传真实实现：挂载后订阅已在——切到另一个工作空间，列表带新的 workspaceId 重拉
+    resourceList.mockClear();
+    useWorkspaceStore.setState({ activeWorkspaceId: 'ws-b' });
+    await waitFor(() =>
+      expect(resourceList).toHaveBeenCalledWith(expect.objectContaining({ workspaceId: 'ws-b' })),
+    );
+    syncSpy.mockRestore();
   });
 });

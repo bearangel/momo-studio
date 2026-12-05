@@ -10,8 +10,9 @@
 //     不再存在于 store（网络获取模式已移除，renderer 收敛本地导入单态）
 //
 // 注：view 层的端到端测试见 ResourceLibraryView.test.tsx；本文件锁 store 层契约。
-import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { useResourceStore } from './resource.store';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { useResourceStore, __resetWorkspaceSyncForTest } from './resource.store';
+import { useWorkspaceStore } from './workspace.store';
 import type { HubOwnershipEntry, ResourceItem } from '../ipc/types';
 
 const resourceList = vi.fn();
@@ -884,5 +885,105 @@ describe('resource.store — resource:changed 推送订阅', () => {
     await vi.waitFor(() => {
       expect(useResourceStore.getState().loading).toBe(false);
     });
+  });
+});
+
+// ── 活动工作空间切换重拉（插件总闸覆盖插件智能体，问题 ① / R14）──────────────
+// 插件行启停态经 resource:list 的 workspaceId 解析。切换工作空间后不重拉，开关就停在
+// 上一个工作空间的状态，而点击写入的是当前工作空间——initWorkspaceSync 订阅
+// useWorkspaceStore：活动工作空间 id 变为非 null 时 load()；变为 null（标签全关）不拉。
+describe('resource.store — 活动工作空间切换重拉（initWorkspaceSync）', () => {
+  /** 插件行夹具（形状照 TypePageShell.test.tsx 的 pluginItem）：enabled = 该工作空间下的启停态 */
+  const mkPluginItem = (id: string, enabled: boolean): ResourceItem => ({
+    id, type: 'plugin', source: 'custom', slug: id, name: id, description: 'd', version: '1.0.0',
+    installed: true, installable: false, removable: true,
+    plugin: { id, state: 'active', devSource: false, sourcePath: null, components: [], enabled },
+  });
+
+  beforeEach(() => {
+    // 起点是「有活动工作空间」：「变为 null 不拉」锁的是有 → 无的切换——起点就是
+    // null 的话订阅回调里的「id 变化」判定已短路，测不到非 null 判断
+    useWorkspaceStore.setState({ activeWorkspaceId: 'ws-before' });
+  });
+
+  afterEach(() => {
+    // 先解订阅再复位：订阅跨用例残留的话，这次复位、别处的工作空间切换都会触发重拉
+    __resetWorkspaceSyncForTest();
+    useWorkspaceStore.setState({ activeWorkspaceId: null });
+  });
+
+  it('活动工作空间变化 → 重拉并带新的 workspaceId，items 随之更新', async () => {
+    useResourceStore.getState().initWorkspaceSync();
+    resourceList.mockResolvedValue([mkPluginItem('p1', true)]);
+    useWorkspaceStore.setState({ activeWorkspaceId: 'ws-a' });
+    await vi.waitFor(() => expect(useResourceStore.getState().items.map((i) => i.id)).toEqual(['p1']));
+    expect(resourceList).toHaveBeenLastCalledWith(expect.objectContaining({ workspaceId: 'ws-a' }));
+    resourceList.mockResolvedValue([mkPluginItem('p2', false)]);
+    useWorkspaceStore.setState({ activeWorkspaceId: 'ws-b' });
+    await vi.waitFor(() => expect(useResourceStore.getState().items.map((i) => i.id)).toEqual(['p2']));
+    expect(resourceList).toHaveBeenLastCalledWith(expect.objectContaining({ workspaceId: 'ws-b' }));
+  });
+
+  it('连切两次：先发后到的旧响应不落地，只有最后一次的结果留在 items', async () => {
+    useResourceStore.getState().initWorkspaceSync();
+    let releaseA: (v: ResourceItem[]) => void = () => {};
+    resourceList.mockImplementationOnce(() => new Promise<ResourceItem[]>((r) => { releaseA = r; }));
+    useWorkspaceStore.setState({ activeWorkspaceId: 'ws-a' });
+    resourceList.mockResolvedValue([mkPluginItem('late', true)]);
+    useWorkspaceStore.setState({ activeWorkspaceId: 'ws-b' });
+    await vi.waitFor(() => expect(useResourceStore.getState().items.map((i) => i.id)).toEqual(['late']));
+    releaseA([mkPluginItem('stale', true)]);
+    await Promise.resolve(); await Promise.resolve();
+    expect(useResourceStore.getState().items.map((i) => i.id)).toEqual(['late']);
+  });
+
+  it('幂等：重复调用不重复订阅；没有活动工作空间时不拉', async () => {
+    useResourceStore.getState().initWorkspaceSync();
+    useResourceStore.getState().initWorkspaceSync();
+    resourceList.mockClear();
+    useWorkspaceStore.setState({ activeWorkspaceId: null });
+    expect(resourceList).not.toHaveBeenCalled();
+    resourceList.mockResolvedValue([]);
+    useWorkspaceStore.setState({ activeWorkspaceId: 'ws-a' });
+    await vi.waitFor(() => expect(resourceList).toHaveBeenCalledTimes(1));
+  });
+
+  it('活动工作空间 id 没变的写入（工作空间列表重拉、重命名）→ 不重拉', () => {
+    useResourceStore.getState().initWorkspaceSync();
+    resourceList.mockClear();
+    // zustand 的任何 set 都会通知订阅者——照 workspace.store.load 的写法带上同一个 activeWorkspaceId
+    useWorkspaceStore.setState({ workspaces: [], activeWorkspaceId: 'ws-before', loading: false });
+    expect(resourceList).not.toHaveBeenCalled();
+  });
+
+  it('切换后重拉失败 → 错误落 error、loading 复位；订阅不受影响，下一次切换照常重拉', async () => {
+    useResourceStore.getState().initWorkspaceSync();
+    resourceList.mockRejectedValueOnce(new Error('资源列表暂不可用'));
+    useWorkspaceStore.setState({ activeWorkspaceId: 'ws-a' });
+    await vi.waitFor(() => expect(useResourceStore.getState().error).toBe('资源列表暂不可用'));
+    expect(useResourceStore.getState().loading).toBe(false);
+    resourceList.mockResolvedValue([mkPluginItem('p1', true)]);
+    useWorkspaceStore.setState({ activeWorkspaceId: 'ws-b' });
+    await vi.waitFor(() => expect(useResourceStore.getState().items.map((i) => i.id)).toEqual(['p1']));
+    expect(useResourceStore.getState().error).toBeNull();
+  });
+
+  it('解订阅句柄：重复调用返回同一个；调用后切换不再重拉，再次 init 重新订阅', async () => {
+    const first = useResourceStore.getState().initWorkspaceSync();
+    expect(useResourceStore.getState().initWorkspaceSync()).toBe(first);
+
+    first();
+    resourceList.mockClear();
+    useWorkspaceStore.setState({ activeWorkspaceId: 'ws-unsubscribed' });
+    expect(resourceList).not.toHaveBeenCalled();
+
+    // 再次 init：拿到的是新句柄，订阅重新生效
+    const again = useResourceStore.getState().initWorkspaceSync();
+    expect(again).not.toBe(first);
+    useWorkspaceStore.setState({ activeWorkspaceId: 'ws-resubscribed' });
+    await vi.waitFor(() => expect(resourceList).toHaveBeenCalledTimes(1));
+    // 过期句柄再被调到：只解自己那一份，不动新订阅的幂等标志
+    first();
+    expect(useResourceStore.getState().initWorkspaceSync()).toBe(again);
   });
 });

@@ -87,6 +87,9 @@ export function ResourceLibraryView() {
     // 资源创建六工具 Task 8：resource:changed 推送订阅（幂等——首挂载后进程
     // 存续期内常驻，不随视图卸载退订）
     useResourceStore.getState().initResourceChanged();
+    // 活动工作空间切换 → 重拉（幂等、进程级常驻，同上）：插件启停开关按活动工作空间
+    // 解析，不重拉则停在上一个工作空间的状态、点击却写进当前工作空间
+    useResourceStore.getState().initWorkspaceSync();
     return useResourceStore.getState().initHubUpdates();
   }, []);
 
