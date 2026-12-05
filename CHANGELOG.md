@@ -6,6 +6,11 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 修复：快速创建 / 编辑 MCP 落库后列表即时刷新
+
+- **问题**：「快速创建 MCP」注册成功（定义已入库）但 server 启动失败时，弹窗留在原地报错、MCP 列表不重拉，卡片要切到别的类型页再切回来才出现；编辑保存后启动失败、注册后转授权流程同病。根因：刷新列表的唯一信号 `onSuccess` 排在 `mcp.start` 之后（该通道按仓库既有口径不广播 `resource:changed`）。技能库界面验收反馈修订的真机验收顺带发现（设计 `docs/specs/2026-12-04-skill-library-ui-design.md` 附录 E · A16；证据 `.omo/qa-reports/2026-12-05-skill-ui-feedback/report.md` D1 / T16）。
+- **修复**（`ebfd2dab`）：`RegisterMcpDialog` 增可选 `onSaved`，定义落库后立刻通知父层重拉列表（早于 OAuth 设置保存与 `mcp.start`）；`ResourceLibraryView` 新建 / 编辑两处挂载点各接 `load()`。回归锁：弹窗层 5 条 + 视图层 2 条接线锁——按 `invocationCallOrder` 锁住「落库之后、启动之前有一次列表重拉」（`251bbd43`）。纯 renderer，不动主进程与广播口径。
+
 ## [未发布] — 技能库界面优化（技能分类 / 两栏预览 / 详情内容与安装目录）
 
 依据 spec `docs/specs/2026-12-04-skill-library-ui-design.md`（取舍一句话：**「分类记在本机、不写进技能文件，只管可见层」**——每个技能一个用户自己起名的分类，存在新表 `skill_categories`、不写进 SKILL.md、不参与能力合并与 spawn；资源库按分类筛选、智能体配置里一键勾整组；表单新建改「左表单、右实时预览」两栏；技能详情面板能读 SKILL.md 正文与文件清单，并一键打开安装目录）与 `docs/plans/2026-12-04-skill-library-ui.md`。**本条目记分支 `feat/skill-library-ui` 的全部产出**（自 `13c4067a` 起；代码与用例的首末提交 `43633c64` … `4f35a9bb`）。实施期修订与勘误见设计附录 D（R22–R60），已知限制见其 §10，跟进项见其附录 E。最终代码 `4f35a9bb` 上的全量门禁：electron 728 文件 / 7766 用例（10 条平台条件跳过）、renderer 293 文件 / 4441 用例；真机验收（隔离实例 + CDP）首轮 25 个测试点 pass 22 / fail 2 / n-a 1，修复环后的定点复验 7 点全过。
