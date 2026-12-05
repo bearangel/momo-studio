@@ -57,6 +57,11 @@ import {
 } from './human-answer-shared';
 import { withoutDispatchQueueMarker } from './dispatch-queue-marker';
 import { spawnNextInstanceIfRecurring } from './recurrence';
+// 插件总闸（spec 2026-12-05-plugin-master-switch-agents §3.4）：answerHuman 落账之前判投递目标
+// （会话队长）的可用性。判定与取队长都在叶子模块 task/reception——im/session-ops 会拖进
+// agent/router-service 等重运行时依赖，不得经本模块进入 starter→tools 链的模块环
+import { AgentUnavailableError } from '../agent/definition-availability';
+import { sessionLeaderUnavailable } from './reception';
 
 /**
  * 人工答复注入回调（Task 14 循环依赖修复）：answerHuman 落【人工答复】系统消息
@@ -958,6 +963,10 @@ export function requestHuman(input: {
  *     → {disposition:'stale'}，零注入零投递（Review Focus #1：终态任务的迟到答复
  *     不惊动会话）
  *   - acceptance kind → 契约错（验收走 acceptTask / rejectTask 通道）
+ *   - 投递目标（会话队长）所属插件在本工作空间已停用 → tryAnswer 之前抛 AgentUnavailableError
+ *     （插件总闸 spec 2026-12-05-plugin-master-switch-agents §3.4，R17）：答复不落账——请求保持
+ *     pending，任务 / run 不恢复，零注入零投递，tool_gate 的消费回调也不触发；三类请求一律生效，
+ *     启用插件后再答复。会话没有队长时不拦（既有的「只落库 + 投递跳过」行为不变）
  *   - 请求仍 pending 但任务已终态的窗口（run 已终结、请求未绑 run 未被顶替）：
  *     答复照落 answered，但注入 / 投递 / 恢复全部跳过（disposition:'answered'——
  *     落账诚实，动作克制，Review Focus #1 后半）
@@ -973,6 +982,14 @@ export function answerHuman(
   if (!req) throw new Error(`人工请求 ${requestId} 不存在`);
   if (req.kind === 'acceptance') {
     throw new Error('acceptance 请求不走 answerHuman 通道——验收请走 acceptTask / rejectTask');
+  }
+  // 插件总闸：答复的投递目标是会话队长（human-answer-inject 的 resolveDeliveryTarget）——
+  // 它所属插件在本工作空间已停用时，答复落账之前拒绝（tryAnswer 之后请求就是 answered 了）
+  const blocked = sessionLeaderUnavailable(req.sessionId);
+  if (blocked !== null) {
+    throw new AgentUnavailableError(
+      `该请求的接待智能体「${blocked.displayName}」所属插件在本工作空间已停用——启用插件后再答复`,
+    );
   }
 
   const res = tryAnswer(requestId, JSON.stringify(answer), byNodeId);

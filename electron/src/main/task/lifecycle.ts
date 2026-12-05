@@ -20,6 +20,7 @@ import { getTask, transitionTaskStatus, type TaskRow } from '../storage/tasks/re
 import { notifyExecutor, buildKickoffBody } from './executor';
 import { failRun, markTaskCancelled } from './lifecycle-runs';
 import { startTask, type StartTaskOpts, type StartTaskResult } from './starter';
+import { assertTaskReceptionAvailable } from './reception';
 import { captureTaskScanBaseline } from '../journal/baseline';
 import { abortTasksBySessionEverywhere } from '../agent/runtime-registry';
 import { notifyTaskUserAction, type TaskUserAction } from '../agent/router-service';
@@ -73,6 +74,9 @@ function settleDispatchChainOnUserAction(taskId: string): void {
  *
  * kickoff 失败 = 无执行驱动（半启动状态不可恢复）——与 executor
  * failQuietly 同语义转 failed，错误信息透出给 UI。
+ *
+ * 插件总闸（spec 2026-12-05-plugin-master-switch-agents §3.4，R20）：接待者所属插件在本工作空间
+ * 已停用 → 在 startTask 之前拒绝（任务留在原状态、零副作用）；executor 对同一类行是原地等待。
  */
 export async function startTaskAndKickoff(
   id: string,
@@ -86,6 +90,8 @@ export async function startTaskAndKickoff(
       `任务存在未完成依赖（${before.blockedBy?.join('、') ?? ''}），依赖完成前不可启动`,
     );
   }
+  // 接待者（指派成员 / 目标团队队长 / 目标会话队长）所属插件在本工作空间已停用 → 改状态之前拒绝
+  assertTaskReceptionAvailable(before, '启动');
   const result = await startTask(id, opts);
   // K10：新建执行会话 → 通知 renderer 刷新会话列表（停留 IM 视图可见）
   if (result.createdNewRoom) broadcastSessionListChanged();
@@ -123,6 +129,9 @@ export async function startTaskAndKickoff(
  * transition paused→in_progress + kickoff 重注入执行会话 + broadcast/notify。
  */
 export async function resumePausedTask(id: string): Promise<TaskRow> {
+  // 插件总闸（spec 2026-12-05-plugin-master-switch-agents §3.4，R20）：接待者所属插件在本工作空间
+  // 已停用 → transition 之前拒绝，任务留在 paused。任务行不存在时闸不抛，照旧是下方既有的报错
+  assertTaskReceptionAvailable(getTask(id), '恢复');
   // K7-5 既有行为逐字节保持：transition + kickoff 重注入
   const row = transitionTaskStatus(id, 'in_progress');
   // paused→in_progress 补基线捕获（未入账误归因根治，2026-09-29）：幂等守卫下

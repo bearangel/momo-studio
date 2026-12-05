@@ -24,6 +24,16 @@ import * as sessionServiceMod from '../../src/main/im/session-service';
 import * as runtimeRegistryMod from '../../src/main/agent/runtime-registry';
 import { startTaskAndKickoff, resumePausedTask, cancelTask, abortTaskExecution } from '../../src/main/task/lifecycle';
 import { setTaskRelations } from '../../src/main/task/relations';
+import { AgentUnavailableError } from '../../src/main/agent/definition-availability';
+import { setPluginEnabled } from '../../src/main/plugin/registry';
+// 插件总闸用例的种子（文件末尾「接待者不可用 → 先拒绝」一组）：插件行 / 启停行 / 定义 / 成员取 Task 1 夹具
+import {
+  AV,
+  seedWorkspaces,
+  seedPluginWithEnablement,
+  seedPluginAgentDef,
+  seedMember,
+} from '../agent/availability-fixture';
 
 // spy 模块导出（tsc→CJS 编译为属性访问，spy 生效——同 ipc-handlers.test.ts
 // 先例），不断言内部实现。sendUserMessage 全文件拦截为成功值（真身是
@@ -57,6 +67,35 @@ function seedAgentMember(instanceId: string): void {
        VALUES (?, 'ws1', ?, ?, 0)`,
     )
     .run(instanceId, `def-${instanceId}`, `@${instanceId}:s`);
+}
+
+/**
+ * 种一个「所属插件在本工作空间已停用」的插件智能体成员（instanceId ∈ ws1，名字 X）。
+ * 夹具的 seedPluginWithEnablement 固定写 ws-on / ws-off 的启停行（对工作空间有外键），
+ * 所以先把这两个工作空间种进来，再用生产门面 setPluginEnabled 让插件在 ws1 停用
+ * （tests/im/session-service.test.ts 同款）。
+ */
+function seedDisabledPluginAgentMember(instanceId: string): void {
+  seedWorkspaces([AV.wsOn, AV.wsOff]);
+  seedPluginWithEnablement();
+  setPluginEnabled(AV.pluginId, 'ws1', false);
+  seedPluginAgentDef();
+  seedMember(instanceId, 'ws1', AV.pluginDef);
+}
+
+/** 取一次调用抛出的错误（没抛返回 undefined）——错误类型与文案全等分开断言用 */
+async function errorOf(call: Promise<unknown>): Promise<unknown> {
+  return call.then(
+    () => undefined,
+    (e: unknown) => e,
+  );
+}
+
+/** 库里的会话 id（「无执行会话」的断言载体） */
+function sessionIds(): string[] {
+  return (getDb().prepare('SELECT id FROM sessions ORDER BY rowid').all() as Array<{ id: string }>).map(
+    (r) => r.id,
+  );
 }
 
 /**
@@ -310,5 +349,91 @@ describe('startTaskAndKickoff blocked 派发闸（M3.3）', () => {
     const res = await startTaskAndKickoff(t.id);
     expect(res.task.status).toBe('in_progress');
     expect(sendUserMessageSpy).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ── 插件总闸：接待者所属插件在本工作空间已停用 → 启动 / 恢复在改状态之前拒绝（计划
+// 2026-12-05-plugin-master-switch-agents Task 6；设计 §3.4，R20 / U5）──
+// 语义：接待者（指派成员 / 目标团队队长 / 目标会话队长）不可用时 startTaskAndKickoff /
+// resumePausedTask 在任何状态写入之前抛 AgentUnavailableError——任务留在原状态（assigned /
+// paused）、零 kickoff、无执行会话；插件启用后同一个任务照常启动 / 恢复（判定每次现算）。
+// task:start IPC 与 move→active 双入口同闸（都经 startTaskAndKickoff）。
+// 世界：本文件的 ws1 + 夹具（availability-fixture）的插件行 / 启停行 / 定义 / 成员；插件 pg 在 ws1 停用。
+describe('startTaskAndKickoff / resumePausedTask 插件总闸（接待者不可用 → 先拒绝）', () => {
+  it('startTaskAndKickoff：接待者不可用 → 拒绝，任务留在 assigned，零 kickoff、无执行会话', async () => {
+    seedDisabledPluginAgentMember('inst-pg');
+    const t = insertTask({
+      workspaceId: 'ws1',
+      title: '等插件',
+      creatorUserId: '@owner:home',
+      assigneeAgentId: 'inst-pg',
+      status: 'assigned',
+    });
+
+    const err = await errorOf(startTaskAndKickoff(t.id));
+
+    // toThrow(字符串) 只做子串匹配——文案逐字在这里做全等
+    expect(err).toBeInstanceOf(AgentUnavailableError);
+    expect((err as Error).message).toBe(
+      '任务「等插件」的执行智能体「X」所属插件在本工作空间已停用，启用插件后再启动',
+    );
+    // 拒绝零副作用：行原样（状态 / 执行会话 / 错误列 / 开始时间）、没建会话、没 kickoff、没广播
+    expect(getTask(t.id)).toMatchObject({
+      status: 'assigned',
+      executionSessionId: null,
+      errorMessage: null,
+      startedAt: null,
+    });
+    expect(sessionIds()).toEqual([]);
+    expect(sendUserMessageSpy).not.toHaveBeenCalled();
+    expect(sessionListChangedSpy).not.toHaveBeenCalled();
+  });
+
+  it('resumePausedTask：接待者不可用 → 拒绝，任务留在 paused', async () => {
+    seedDisabledPluginAgentMember('inst-pg');
+    const taskId = seedStartedTask({ title: '等插件', assignee: 'inst-pg', execSessionId: 'sess-pg', paused: true });
+
+    const err = await errorOf(resumePausedTask(taskId));
+
+    expect(err).toBeInstanceOf(AgentUnavailableError);
+    expect((err as Error).message).toBe(
+      '任务「等插件」的执行智能体「X」所属插件在本工作空间已停用，启用插件后再恢复',
+    );
+    // 拒绝零副作用：行原样（状态 / 执行会话锁定不变）、没重新 kickoff
+    expect(getTask(taskId)).toMatchObject({ status: 'paused', executionSessionId: 'sess-pg' });
+    expect(sendUserMessageSpy).not.toHaveBeenCalled();
+  });
+
+  it('对照：插件启用后同一个任务照常启动 / 恢复（判定每次现算）', async () => {
+    seedDisabledPluginAgentMember('inst-pg');
+    const toStart = insertTask({
+      workspaceId: 'ws1',
+      title: '等插件',
+      creatorUserId: '@owner:home',
+      assigneeAgentId: 'inst-pg',
+      status: 'assigned',
+    });
+    const toResume = seedStartedTask({
+      title: '等插件（已暂停）',
+      assignee: 'inst-pg',
+      execSessionId: 'sess-pg',
+      paused: true,
+    });
+    expect(await errorOf(startTaskAndKickoff(toStart.id))).toBeInstanceOf(AgentUnavailableError);
+    expect(await errorOf(resumePausedTask(toResume))).toBeInstanceOf(AgentUnavailableError);
+
+    setPluginEnabled(AV.pluginId, 'ws1', true);
+
+    const res = await startTaskAndKickoff(toStart.id);
+    expect(res.task.status).toBe('in_progress');
+    const resumed = await resumePausedTask(toResume);
+    expect(resumed.status).toBe('in_progress');
+    expect(sendUserMessageSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('任务行不存在：闸不拦，照旧是既有的「任务不存在」报错', async () => {
+    await expect(startTaskAndKickoff('T-nope')).rejects.toThrow('task T-nope 不存在');
+    await expect(resumePausedTask('T-nope')).rejects.toThrow('task T-nope 不存在');
+    expect(sendUserMessageSpy).not.toHaveBeenCalled();
   });
 });

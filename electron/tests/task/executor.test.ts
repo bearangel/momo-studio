@@ -13,7 +13,16 @@ import os from 'node:os';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertTask, getTask, listTasks, transitionTaskStatus, updateTask } from '../../src/main/storage/tasks/repo';
 import { setTaskRelations } from '../../src/main/task/relations';
-import { insertSession } from '../../src/main/storage/sessions/repo';
+import { addSessionMember, insertSession } from '../../src/main/storage/sessions/repo';
+// 插件总闸用例的种子（文件末尾「接待者所属插件已停用」一组）：插件行 / 启停行 / 定义 / 成员取 Task 1 夹具
+import {
+  AV,
+  seedWorkspaces,
+  seedPluginWithEnablement,
+  seedPluginAgentDef,
+  seedMember,
+} from '../agent/availability-fixture';
+import { setPluginEnabled } from '../../src/main/plugin/registry';
 import { TaskExecutor, taskExecutor } from '../../src/main/task/executor';
 import type { ExecutorDeps } from '../../src/main/task/executor';
 import { startRun, enterWaitingHuman } from '../../src/main/task/lifecycle-runs';
@@ -77,6 +86,20 @@ function seedAgentMember(instanceId: string): void {
       `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id) VALUES (?, 'ws1', 'def1', ?)`,
     )
     .run(instanceId, `@${instanceId}:s`);
+}
+
+/**
+ * 种一个「所属插件在本工作空间已停用」的插件智能体成员（instanceId ∈ ws1，名字 X）。
+ * 夹具的 seedPluginWithEnablement 固定写 ws-on / ws-off 的启停行（对工作空间有外键），
+ * 所以先把这两个工作空间种进来，再用生产门面 setPluginEnabled 让插件在 ws1 停用
+ * （tests/im/session-service.test.ts 同款）。
+ */
+function seedDisabledPluginAgentMember(instanceId: string): void {
+  seedWorkspaces([AV.wsOn, AV.wsOff]);
+  seedPluginWithEnablement();
+  setPluginEnabled(AV.pluginId, 'ws1', false);
+  seedPluginAgentDef();
+  seedMember(instanceId, 'ws1', AV.pluginDef);
 }
 
 function mkExecutor(max: number, kickoff: ExecutorDeps['sendKickoff']): TaskExecutor {
@@ -851,5 +874,122 @@ describe('TaskExecutor.admitOnce 配额续跑让位（供应商并发上限 spec
     } finally {
       infoSpy.mockRestore();
     }
+  });
+});
+
+// ── 插件总闸：接待者所属插件在本工作空间已停用 → 本轮跳过（计划 2026-12-05-plugin-master-switch-agents
+// Task 6；设计 §3.4，R17）──
+// 语义：launch 的首条判定（先于目标校验）——接待者（指派成员 / 目标团队队长 / 目标会话队长）不可用时
+// return false、行保持 assigned 原地等待：不转 failed、不建会话、不 kickoff、不占全局槽、不挡后面的候选；
+// 插件启用后的下一轮评估（任务域写触发的 notify / 30 秒兜底扫描）自然放行。
+// 世界：本文件的 ws1 + 夹具（availability-fixture）的插件行 / 启停行 / 定义 / 成员；插件 pg 在 ws1 停用。
+describe('TaskExecutor.admitOnce 插件总闸（接待者所属插件已停用 → 本轮跳过）', () => {
+  const SKIP_LOG = 'executor 跳过：接待者所属插件在本工作空间已停用';
+
+  /** info 日志里「executor 跳过」那几条带的 taskId（按出现次序） */
+  function skippedTaskIds(calls: unknown[][]): string[] {
+    return calls
+      .filter((c) => c[0] === SKIP_LOG)
+      .map((c) => (c[1] as { taskId: string }).taskId);
+  }
+
+  /** 库里的会话 id（「不建会话」的断言载体） */
+  function sessionIds(): string[] {
+    return (
+      getDb().prepare('SELECT id FROM sessions ORDER BY rowid').all() as Array<{ id: string }>
+    ).map((r) => r.id);
+  }
+
+  it('接待者所属插件已停用 → 本轮跳过：任务行状态不变、不建会话、不 kickoff', async () => {
+    seedDisabledPluginAgentMember('inst-pg');
+    seedAgentMember('inst1');
+    insertTask({ workspaceId: 'ws1', title: '等插件', creatorUserId: 'o', assigneeAgentId: 'inst-pg', status: 'assigned' });
+    insertTask({ workspaceId: 'ws1', title: '正常', creatorUserId: 'o', assigneeAgentId: 'inst1', status: 'assigned', priority: 1 });
+    const kickoff = vi.fn().mockResolvedValue(undefined);
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    try {
+      await mkExecutor(3, kickoff).admitOnce();
+
+      expect(getTask('T-001')!.status).toBe('assigned');
+      expect(getTask('T-001')!.executionSessionId).toBeNull();
+      expect(kickoff).toHaveBeenCalledTimes(1);                // 只有「正常」被放行
+      // 原地等待不是失败：不写 errorMessage、不留跳过日志以外的痕迹；会话只有「正常」的那一个
+      expect(getTask('T-001')!.errorMessage).toBeNull();
+      expect(kickoff.mock.calls[0]![0].taskId).toBe('T-002');
+      expect(getTask('T-002')!.status).toBe('in_progress');
+      expect(sessionIds()).toEqual([getTask('T-002')!.executionSessionId]);
+      expect(skippedTaskIds(infoSpy.mock.calls)).toEqual(['T-001']);
+      expect(infoSpy.mock.calls.find((c) => c[0] === SKIP_LOG)![1]).toEqual({ taskId: 'T-001' });
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+
+  it('被拦下的候选不占槽、不挡道：高优先级的它先被评估，本轮唯一的槽位给了下一位；插件启用后的下一轮放行', async () => {
+    seedAgentMember('inst1');
+    seedDisabledPluginAgentMember('inst-pg');
+    insertTask({ workspaceId: 'ws1', title: '等插件', creatorUserId: 'o', assigneeAgentId: 'inst-pg', status: 'assigned', priority: 10 });
+    insertTask({ workspaceId: 'ws1', title: '正常', creatorUserId: 'o', assigneeAgentId: 'inst1', status: 'assigned', priority: 1 });
+    const kickoff = vi.fn().mockResolvedValue(undefined);
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    try {
+      // 全局上限 1：队首（高优先级）的「等插件」被拦下后，这一个槽位给了「正常」
+      await mkExecutor(1, kickoff).admitOnce();
+
+      expect(getTask('T-001')!.status).toBe('assigned');
+      expect(getTask('T-001')!.executionSessionId).toBeNull();
+      expect(getTask('T-002')!.status).toBe('in_progress');
+      expect(kickoff.mock.calls.map((c) => c[0].taskId)).toEqual(['T-002']);
+      expect(skippedTaskIds(infoSpy.mock.calls)).toEqual(['T-001']); // 本轮只评估一次
+
+      // 原地等待 → 判定每次现算：插件启用后的下一轮照常放行
+      setPluginEnabled(AV.pluginId, 'ws1', true);
+      await mkExecutor(2, kickoff).admitOnce();
+
+      expect(getTask('T-001')!.status).toBe('in_progress');
+      expect(getTask('T-001')!.executionSessionId).not.toBeNull();
+      expect(kickoff.mock.calls.map((c) => c[0].taskId)).toEqual(['T-002', 'T-001']);
+      expect(kickoff.mock.calls[1]![0].mentionedInstanceIds).toEqual(['inst-pg']);
+      expect(skippedTaskIds(infoSpy.mock.calls)).toEqual(['T-001']); // 第二轮不再跳过
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+
+  it('多个被拦下的候选一轮里各评估一次，admitOnce 正常返回（不热循环）', async () => {
+    seedDisabledPluginAgentMember('inst-pg');
+    for (const title of ['等插件一', '等插件二', '等插件三']) {
+      insertTask({ workspaceId: 'ws1', title, creatorUserId: 'o', assigneeAgentId: 'inst-pg', status: 'assigned' });
+    }
+    const kickoff = vi.fn().mockResolvedValue(undefined);
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    try {
+      await mkExecutor(3, kickoff).admitOnce(); // 能 resolve 本身即「无热循环」证据
+
+      for (const id of ['T-001', 'T-002', 'T-003']) {
+        expect(getTask(id)!.status, id).toBe('assigned');
+        expect(getTask(id)!.errorMessage, id).toBeNull();
+      }
+      expect(kickoff).not.toHaveBeenCalled();
+      expect(sessionIds()).toEqual([]);
+      expect(skippedTaskIds(infoSpy.mock.calls)).toEqual(['T-001', 'T-002', 'T-003']);
+    } finally {
+      infoSpy.mockRestore();
+    }
+  });
+
+  it('目标会话的队长所属插件已停用 → 同样跳过（不转 in_progress，不往目标会话 kickoff）', async () => {
+    seedDisabledPluginAgentMember('inst-pg');
+    const sess = insertSession({ workspaceId: 'ws1', title: '委派会话', kind: 'chat' });
+    addSessionMember(sess.id, 'inst-pg', true);
+    insertTask({ workspaceId: 'ws1', title: '会话里做', creatorUserId: 'o', targetSessionId: sess.id, status: 'assigned' });
+    const kickoff = vi.fn().mockResolvedValue(undefined);
+
+    await mkExecutor(3, kickoff).admitOnce();
+
+    expect(getTask('T-001')!.status).toBe('assigned');
+    expect(getTask('T-001')!.executionSessionId).toBeNull();
+    expect(getTask('T-001')!.errorMessage).toBeNull();
+    expect(kickoff).not.toHaveBeenCalled();
   });
 });

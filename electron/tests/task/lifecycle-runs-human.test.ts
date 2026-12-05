@@ -45,7 +45,18 @@ import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import {
   insertHumanRequest,
   getHumanRequest,
+  type HumanRequestRow,
 } from '../../src/main/storage/tasks/human-requests-repo';
+import { AgentUnavailableError } from '../../src/main/agent/definition-availability';
+import { setPluginEnabled } from '../../src/main/plugin/registry';
+// 插件总闸用例的种子（文件末尾「9)」一组）：插件行 / 启停行 / 定义 / 成员取 Task 1 夹具
+import {
+  AV,
+  seedWorkspaces,
+  seedPluginWithEnablement,
+  seedPluginAgentDef,
+  seedMember,
+} from '../agent/availability-fixture';
 import {
   startRun,
   cancelActiveRun,
@@ -113,6 +124,30 @@ function seedSessionLeader(sessionId: string): void {
      VALUES ('inst-leader', 'ws1', 'def-1', '@inst-leader:s', 1)`,
   ).run();
   addSessionMember(sessionId, 'inst-leader', true);
+}
+
+/**
+ * 种一个「所属插件在本工作空间已停用」的插件智能体当会话队长（inst-pg，名字 X）。
+ * 夹具的 seedPluginWithEnablement 固定写 ws-on / ws-off 的启停行（对工作空间有外键），
+ * 所以先把这两个工作空间种进来，再用生产门面 setPluginEnabled 让插件在 ws1 停用。
+ */
+function seedDisabledPluginSessionLeader(sessionId: string): void {
+  seedWorkspaces([AV.wsOn, AV.wsOff]);
+  seedPluginWithEnablement();
+  setPluginEnabled(AV.pluginId, 'ws1', false);
+  seedPluginAgentDef();
+  seedMember('inst-pg', 'ws1', AV.pluginDef);
+  addSessionMember(sessionId, 'inst-pg', true);
+}
+
+/** 取一次调用抛出的错误（没抛返回 undefined）——错误类型与文案全等分开断言用 */
+function errorOf(call: () => unknown): unknown {
+  try {
+    call();
+    return undefined;
+  } catch (e) {
+    return e;
+  }
 }
 
 /** 会话内 system 行计数（注入断言载体） */
@@ -510,5 +545,118 @@ describe('2b) 一回合双问：答其一保持等人体，答其二才恢复', 
     expect(getTask(taskId)!.status).toBe('in_progress');
     expect(getActiveRun(taskId)!.status).toBe('running');
     expect(pushSessionMessageMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+// ── 9) 插件总闸：答复的投递目标（会话队长）所属插件在本工作空间已停用 → 落账之前拒绝（计划
+// 2026-12-05-plugin-master-switch-agents Task 6；设计 §3.4，R17 / U5）──
+// 语义：answerHuman 在 tryAnswer 之前判会话队长的可用性——不可用即抛 AgentUnavailableError，三类请求
+// （question / manual_action / tool_gate）一律生效：请求保持 pending、任务 / run 不恢复、零 system
+// 消息、零投递，tool_gate 的消费回调也不触发。acceptance 更前面就被既有守卫拒绝（见 5)）。
+// 会话没有队长时不拦（既有的「只落库 + 投递跳过」行为不变）。
+// 世界：本文件的 ws1 + 夹具（availability-fixture）的插件行 / 启停行 / 定义 / 成员；插件 pg 在 ws1 停用。
+describe('9) answerHuman 插件总闸：投递目标不可用 → 落账之前拒绝', () => {
+  const REJECT = '该请求的接待智能体「X」所属插件在本工作空间已停用——启用插件后再答复';
+
+  /** 建一条绑了任务与 run 的 pending 请求（question / manual_action 走生产 requestHuman；tool_gate 直插行），
+   *  返回请求行与任务 id（行上的 taskId 可空，断言要的是这一个确定绑上了的） */
+  function seedRequest(kind: 'question' | 'manual_action' | 'tool_gate'): {
+    req: HumanRequestRow;
+    taskId: string;
+  } {
+    const taskId = seedAssignedTask();
+    const run = startRun(taskId, { trigger: 'initial' });
+    const req =
+      kind === 'tool_gate'
+        ? insertHumanRequest({ sessionId: hitlSessionId, kind, title: '写目录授权', taskId, runId: run.id })
+        : requestHuman({
+            sessionId: hitlSessionId, kind, title: '确认方案', prompt: '继续吗', taskId, runId: run.id,
+          });
+    return { req, taskId };
+  }
+
+  it('answerHuman：投递目标不可用 → 拒绝，请求保持 pending、零 system 消息', () => {
+    seedDisabledPluginSessionLeader(hitlSessionId);
+    const { req, taskId } = seedRequest('question');
+    expect(getTask(taskId)!.status).toBe('waiting_human');
+
+    const err = errorOf(() => answerHuman(req.id, { text: '继续' }, 'user:local'));
+
+    // toThrow(字符串) 只做子串匹配——文案逐字在这里做全等
+    expect(err).toBeInstanceOf(AgentUnavailableError);
+    expect((err as Error).message).toBe(REJECT);
+    // 落账之前拒绝：请求原样 pending（没有答复载荷 / 答复人 / 答复时间），任务与 run 仍在等人体
+    expect(getHumanRequest(req.id)).toMatchObject({
+      status: 'pending',
+      answerJson: null,
+      answeredByNodeId: null,
+      answeredAt: null,
+    });
+    expect(getTask(taskId)!.status).toBe('waiting_human');
+    expect(getActiveRun(taskId)!.status).toBe('waiting_human');
+    // 零注入零投递
+    expect(systemRows(hitlSessionId)).toHaveLength(0);
+    expect(routeUserChatMock).not.toHaveBeenCalled();
+    expect(pushSessionMessageMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['manual_action', 'tool_gate'] as const)('三类一律生效：%s 同样在落账之前拒绝', (kind) => {
+    seedDisabledPluginSessionLeader(hitlSessionId);
+    const { req, taskId } = seedRequest(kind);
+
+    const err = errorOf(() => answerHuman(req.id, { text: '继续' }, 'user:local'));
+
+    expect(err).toBeInstanceOf(AgentUnavailableError);
+    expect((err as Error).message).toBe(REJECT);
+    expect(getHumanRequest(req.id)).toMatchObject({ status: 'pending', answerJson: null, answeredAt: null });
+    // tool_gate 直插的请求不改任务态（in_progress）；question / manual_action 经 requestHuman 落在等人体——都不动
+    expect(getTask(taskId)!.status).toBe(kind === 'tool_gate' ? 'in_progress' : 'waiting_human');
+    expect(systemRows(hitlSessionId)).toHaveLength(0);
+    expect(routeUserChatMock).not.toHaveBeenCalled();
+    expect(pushSessionMessageMock).not.toHaveBeenCalled();
+  });
+
+  it('tool_gate 已注册消费回调：回调也不触发（闸在落账与回调之前）', () => {
+    seedDisabledPluginSessionLeader(hitlSessionId);
+    const handler = vi.fn(() => true);
+    setToolGateHandler(handler);
+    try {
+      const { req } = seedRequest('tool_gate');
+
+      expect(errorOf(() => answerHuman(req.id, { decision: 'approve' }, 'user:local'))).toBeInstanceOf(
+        AgentUnavailableError,
+      );
+
+      expect(handler).not.toHaveBeenCalled();
+      expect(getHumanRequest(req.id)!.status).toBe('pending');
+    } finally {
+      setToolGateHandler(null); // 还原模块态，防泄漏
+    }
+  });
+
+  it('对照：插件启用后同一请求照常答复（判定每次现算）', () => {
+    seedDisabledPluginSessionLeader(hitlSessionId);
+    const { req, taskId } = seedRequest('question');
+    expect(errorOf(() => answerHuman(req.id, { text: '继续' }, 'user:local'))).toBeInstanceOf(
+      AgentUnavailableError,
+    );
+
+    setPluginEnabled(AV.pluginId, 'ws1', true);
+
+    expect(answerHuman(req.id, { text: '继续' }, 'user:local')).toEqual({ disposition: 'answered' });
+    expect(getHumanRequest(req.id)!.status).toBe('answered');
+    expect(getTask(taskId)!.status).toBe('in_progress');
+    expect(systemRows(hitlSessionId)).toHaveLength(1);
+    expect(routeUserChatMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('对照：会话没有队长 → 不拦，既有行为不变（只落库 + 注入，投递因无目标跳过）', () => {
+    const { req, taskId } = seedRequest('question');
+
+    expect(answerHuman(req.id, { text: '继续' }, 'user:local')).toEqual({ disposition: 'answered' });
+
+    expect(getTask(taskId)!.status).toBe('in_progress');
+    expect(systemRows(hitlSessionId)).toHaveLength(1);
+    expect(routeUserChatMock).not.toHaveBeenCalled();
   });
 });
