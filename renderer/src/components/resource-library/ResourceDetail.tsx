@@ -3,8 +3,8 @@
 // 详情面板（右侧滑出）。按 source 分支显示不同字段：
 //   - builtin/marketplace（含 catalog 元数据）: README + 作者 + 校验状态 + 下载地址
 //   - custom MCP: command + args + env（KEY=*** 隐藏值）+ 上传时间
-//   - Skill（任意源）: 走 SkillDetailSections 的专属段序（分类 / 安装目录 / 内容 /
-//     文件 / README / frontmatter 行；见文件头）
+//   - Skill（任意源）: 走 SkillDetailSections 的专属段序（分类 / 内容 / 文件 /
+//     README / frontmatter 行 / 安装目录；见文件头）
 //   - custom Agent: systemPromptHash + 上传时间
 //   - p2p: 来源节点（peerName）——「导入」按钮走 onInstall（安装后端为 P4 Task 5）
 //
@@ -24,10 +24,12 @@
 // agent 配置界面统一（2026-12-03 Task 9）：智能体项不再渲染 YAML 预览与裸哈希，
 // 改由 AgentCapabilityCard 只列已启用的能力（模型 / 工具 / MCP / 技能 / 提示词 / 技术信息）；
 // 非 agent 分支与页脚按钮不变。
-// 技能库界面优化（2026-12-04 Task 10）：技能项改走专属段序（预览 C3：分类 → 安装目录 →
-// 描述 → 状态 → 内容 → 文件 → README → 元数据），分类可改、正文可读（渲染 / 源码）、
-// 文件清单、安装目录与「在文件夹中显示」——段渲染拆给 SkillDetailSections，本文件
-// 只负责接线（useSkillContent 的宿主）与共用段；技能项不再渲染旧「配置预览」段。
+// 技能库界面优化（2026-12-04 Task 10）：技能项改走专属段序（预览 C3），分类可改、正文可读
+// （渲染 / 源码）、文件清单、安装目录与「在文件夹中显示」——段渲染拆给 SkillDetailSections，
+// 本文件只负责接线（useSkillContent 的宿主）与共用段；技能项不再渲染旧「配置预览」段。
+// 2026-12-05 验收反馈修订（附录 F R-F3 / R-F4 / U4）：段序改为 分类 → 描述 → 来源 → 内容 →
+// 文件 → README → 元数据 → 安装目录（末段，SkillDetailOutro）；技能项的「状态」段改「来源」，
+// 不显示类型文字「技能」（版本号保留），MCP / 插件 / 智能体的同名段不变。
 import { Fragment, useEffect, useState } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import { Bot, Blocks, Check, Copy, ExternalLink, Package, Pencil, Power, Puzzle, RotateCw, Settings2, Trash2, Upload, X } from 'lucide-react';
@@ -45,6 +47,7 @@ import { SourceBadge } from './SourceBadge';
 import {
   SkillDetailContentSections,
   SkillDetailIntro,
+  SkillDetailOutro,
   SkillFrontmatterRows,
   skillFrontmatterHasRows,
   useSkillContent,
@@ -94,7 +97,8 @@ const TYPE_ICON: Record<ResourceItem['type'], LucideIcon> = {
   plugin: Blocks,
 };
 
-/** 类型中文标签（状态段文字行用；来源已由 SourceBadge 表达，不再重复，走查 N3） */
+/** 类型中文标签（非技能项的「状态」段文字行用；来源已由 SourceBadge 表达，不再重复，走查 N3。
+ *  技能项不显示类型文字「技能」（2026-12-05 验收反馈修订 R-F4），skill 条目仅为 Record 完整保留） */
 const TYPE_LABEL: Record<ResourceItem['type'], string> = {
   agent: '智能体',
   mcp: 'MCP',
@@ -270,8 +274,8 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
       </div>
 
       <div className="flex-1 overflow-y-auto px-4 py-3 flex flex-col gap-3 text-sm">
-        {/* ── 技能专属前两段（C3 段序：分类 → 安装目录 → 描述 …）──
-            key 带 intro-/content- 前缀：两处组件是同一父级的兄弟，key 值必须互异
+        {/* ── 技能专属首段：分类（C3 段序，2026-12-05 修订后安装目录已挪到末段）──
+            key 带 intro-/content-/dir- 前缀：三处组件是同一父级的兄弟，key 值必须互异
             （重复 key 会让 React 配对错乱、旧实例残留）；按 item.id 变化重挂载，
             分类行 / 目录行的局部状态（提交错误、reveal 红字）不跨技能残留
             （评审 Important 1）── */}
@@ -283,14 +287,22 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
           <div className="text-secondary">{item.description}</div>
         </div>
 
-        {/* ── 状态 ── */}
+        {/* ── 状态 / 来源（技能项改「来源」：这一段只有来源徽章与版本，叫「状态」名不副实，
+            2026-12-05 验收反馈修订 R-F4；MCP / 插件 / 智能体的同名段不变。技能项不显示
+            类型文字「技能」，版本号保留；徽标照常都在本段）── */}
         <section>
-          <div className="text-xs text-tertiary mb-1">状态</div>
+          <div className="text-xs text-tertiary mb-1">{isSkill ? '来源' : '状态'}</div>
           <div className="flex gap-1 flex-wrap items-center">
             <SourceBadge source={item.source} />
-            <span className="text-xs text-tertiary">
-              {TYPE_LABEL[item.type]}{item.version && ` · v${item.version}`}
-            </span>
+            {/* 类型文字与版本：技能项只在有版本号时渲染 v<version>（不显示类型文字）；
+                非技能项照旧「类型 · v版本」同一行 */}
+            {isSkill ? (
+              item.version && <span className="text-xs text-tertiary">v{item.version}</span>
+            ) : (
+              <span className="text-xs text-tertiary">
+                {TYPE_LABEL[item.type]}{item.version && ` · v${item.version}`}
+              </span>
+            )}
             {/* 组⑤：停用态徽章（mcp DB 行派生项 / plugin workspace 级启停；D5 措辞与卡片/开关联动统一为「停用」族） */}
             {item.mcp && !item.mcp.enabled && <Badge tone="warning">已停用</Badge>}
             {item.plugin && !item.plugin.enabled && <Badge tone="warning">已停用</Badge>}
@@ -459,6 +471,10 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
           </div>
         </section>
         )}
+
+        {/* ── 技能末段：安装目录（2026-12-05 修订 R-F3：从首段挪到滚动区末尾、元数据段之后；
+            key 前缀 dir- 与 intro- / content- 互异，见上方 key 注释） ── */}
+        {isSkill && <SkillDetailOutro key={`dir-${item.id}`} item={item} content={skillContent} />}
       </div>
 
       <div className="flex flex-col gap-2 px-4 py-3 border-t border-subtle">

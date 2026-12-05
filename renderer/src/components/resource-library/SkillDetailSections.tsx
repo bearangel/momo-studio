@@ -1,13 +1,16 @@
 // renderer/src/components/resource-library/SkillDetailSections.tsx
 //
-// 技能详情面板的技能专属段（技能库界面优化 2026-12-04，预览 C3–C7 已获批）。
+// 技能详情面板的技能专属段（技能库界面优化 2026-12-04，预览 C3–C7 已获批；
+// 2026-12-05 验收反馈修订：段序重排 +「状态」改「来源」+ 内容框上限，设计附录 F U4 / R-F3 / R-F4）。
 // ResourceDetail 在 item.type === 'skill' 时拆给本文件渲染——非技能项路径零改动；
-// 段序（C3）：分类 → 安装目录 → 描述 → 状态 → 内容 → 文件 → README（折叠块）→ 元数据，
-// 其中「描述 / 状态 / 元数据」是各类型共用的既有段，仍留在 ResourceDetail。
+// 段序（C3，2026-12-05 修订后）：分类 → 描述 → 来源 → 内容 → 文件 → README（折叠块）→
+// 元数据 → 安装目录（挪到最后一段），其中「描述 / 来源 / 元数据」是各类型共用的既有段，
+// 仍留在 ResourceDetail。
 // 本文件产出：
 //   - useSkillContent：getSkillContent 加载 hook（面板打开即拉、item 切换重拉、
 //     cancelled 守卫，与插件组件清单同一加载方式；规格 §6.7）
-//   - SkillDetailIntro：分类（可改，SkillCategoryField）+ 安装目录（路径 + 复制 + 在文件夹中显示）
+//   - SkillDetailIntro：分类（可改，SkillCategoryField）——首段
+//   - SkillDetailOutro：安装目录（路径 + 复制 + 在文件夹中显示）——末段，接在共用「元数据」段之后
 //   - SkillDetailContentSections：内容（渲染 / 源码分段控件）+ 文件清单 + README 折叠块
 //   - SkillFrontmatterRows：元数据段里的 frontmatter 行（name / version / allowedTools / tags）
 //
@@ -211,25 +214,30 @@ function SkillDirRow({ item, content }: { item: ResourceItem; content: SkillCont
   );
 }
 
-/** 技能详情前两段（C3 段序）：分类（可改）+ 安装目录——插在「描述」之前 */
-export function SkillDetailIntro({ item, content }: { item: ResourceItem; content: SkillContentState }): JSX.Element {
+/** 技能详情首段（C3 段序）：只剩分类（可改）——安装目录已挪到 SkillDetailOutro（末段） */
+export function SkillDetailIntro({ item }: { item: ResourceItem; content: SkillContentState }): JSX.Element {
+  // content 保留在 props 类型里（签名不变，调用方照传）——重排后本段不再消费内容态
   return (
-    <>
-      <div>
-        {/* 可访问名（G4 修复波）：外层「分类」由纯 div 改 label——分类输入框经
-            htmlFor + id 关联（role="combobox" / aria-* 不在本次范围，另行跟进）。
-            block 必须在：label 是 inline 元素，缺它纵向 margin（mb-1）不生效，
-            段头到输入框的间距归零（补充轮 S2；先例 MirrorWizard.tsx 同款） */}
-        <label htmlFor="skill-detail-category" className="text-xs text-tertiary mb-1 block">
-          分类
-        </label>
-        <SkillCategoryRow item={item} inputId="skill-detail-category" />
-      </div>
-      <section>
-        <div className="text-xs text-tertiary mb-1">安装目录</div>
-        <SkillDirRow item={item} content={content} />
-      </section>
-    </>
+    <div>
+      {/* 可访问名（G4 修复波）：外层「分类」由纯 div 改 label——分类输入框经
+          htmlFor + id 关联（role="combobox" / aria-* 不在本次范围，另行跟进）。
+          block 必须在：label 是 inline 元素，缺它纵向 margin（mb-1）不生效，
+          段头到输入框的间距归零（补充轮 S2；先例 MirrorWizard.tsx 同款） */}
+      <label htmlFor="skill-detail-category" className="text-xs text-tertiary mb-1 block">
+        分类
+      </label>
+      <SkillCategoryRow item={item} inputId="skill-detail-category" />
+    </div>
+  );
+}
+
+/** 技能详情末段（2026-12-05 验收反馈修订 R-F3）：安装目录从首段挪到最后，接在共用「元数据」段之后 */
+export function SkillDetailOutro({ item, content }: { item: ResourceItem; content: SkillContentState }): JSX.Element {
+  return (
+    <section>
+      <div className="text-xs text-tertiary mb-1">安装目录</div>
+      <SkillDirRow item={item} content={content} />
+    </section>
   );
 }
 
@@ -304,10 +312,11 @@ export function SkillDetailContentSections({ item, content }: { item: ResourceIt
         )}
         {c !== null && (
           <>
-            {/* C6：圆角 6px、border-subtle、bg-surface-1、内边距 12px/8px、13px、最大高 168px 超出内滚 */}
+            {/* C6：圆角 6px、border-subtle、bg-surface-1、内边距 12px/8px、13px；最大高 = 窗口高度的 60%
+                （2026-12-05 验收反馈修订，设计附录 F U4；原 168px），超出内滚 */}
             <div
               data-testid="skill-detail-content"
-              className="rounded-md border border-subtle bg-surface-1 px-3 py-2 text-[13px] text-secondary max-h-[168px] overflow-y-auto"
+              className="rounded-md border border-subtle bg-surface-1 px-3 py-2 text-[13px] text-secondary max-h-[60vh] overflow-y-auto"
             >
               {dirMissing ? (
                 <div>技能目录不存在，无法读取内容</div>

@@ -9,9 +9,11 @@
 //
 // v2.1 Task 15：内容区三段式（状态/配置预览/元数据）。
 // 2026-12-03 Task 9：agent 项改由 AgentCapabilityCard 渲染，旧 YAML 定义预览与裸哈希块删除。
-// 技能库界面优化 Task 10（2026-12-04）：技能项改走新段序（分类 → 安装目录 → 描述 → 状态 →
-// 内容 → 文件 → README → 元数据，预览 C3–C7），内容经 getSkillContent 拉取，
+// 技能库界面优化 Task 10（2026-12-04）：技能项改走专属段序，内容经 getSkillContent 拉取，
 // 分类可改（setSkillCategory + 列表重拉）、安装目录可显示 / 复制 / 在文件夹中显示。
+// 2026-12-05 验收反馈修订（设计附录 F U4 / R-F3 / R-F4）：段序改为 分类 → 描述 → 来源 →
+// 内容 → 文件 → README → 元数据 → 安装目录；技能项的「状态」段改「来源」且不显示类型
+// 文字「技能」；内容框最大高提到窗口高度的 60%（max-h-[60vh]，原 168px）。
 // Mock 方式遵循 TypePageShell.test.tsx 既有形态：不 vi.mock ipc/client 模块，而是在
 // 真实 jsdom window 上装 window.api 属性——ipc.client 是真实 Proxy，组件经
 // ipc.agent.list 反查 custom agent def 走真通道（momo-test-rules：mock 收窄到 IPC 边界）。
@@ -628,7 +630,7 @@ describe('ResourceDetail 归属三态（M5.0）', () => {
       name: '我的技能', installed: true, removable: true, version: '1.0.0',
     });
 
-  it('own → 状态段「已发布 vN → momo-hub」徽标 + 发布钮保留', () => {
+  it('own → 来源段「已发布 vN → momo-hub」徽标 + 发布钮保留', () => {
     render(
       <ResourceDetail
         item={customSkill()} onClose={noop} hubEnrolled onPublishToHub={noop}
@@ -720,20 +722,20 @@ describe('ResourceDetail — 技能详情面板（技能库界面优化 Task 10�
       ...overrides,
     });
 
-  it('技能详情的段序：分类 → 安装目录 → 描述 → 状态 → 内容 → 文件 → README → 元数据', async () => {
+  it('技能详情的段序：分类 → 描述 → 来源 → 内容 → 文件 → README → 元数据 → 安装目录（2026-12-05 验收反馈修订）', async () => {
     getSkillContentMock.mockResolvedValue(skillContent());
     render(<ResourceDetail item={catalogSkill()} onClose={vi.fn()} />);
     expect(await screen.findByTestId('skill-detail-content')).toBeTruthy();
     // 各段标题按文档顺序排列（compareDocumentPosition FOLLOWING 位 = 后者在文档流之后）
     const order = [
       '分类',
-      '安装目录',
       '描述',
-      '状态',
+      '来源',
       '内容',
       '文件 · 2',
       'README（内置目录清单）',
       '元数据',
+      '安装目录',
     ];
     const nodes = order.map((t) => screen.getByText(t));
     for (let i = 0; i + 1 < nodes.length; i += 1) {
@@ -748,6 +750,46 @@ describe('ResourceDetail — 技能详情面板（技能库界面优化 Task 10�
     expect(screen.getByText('allowedTools: read_file')).toBeTruthy();
     expect(screen.getByText('tags: demo、文档')).toBeTruthy();
     expect(screen.getByText('Momo Studio')).toBeTruthy();
+  });
+
+  it('技能项的状态段改名「来源」：不显示类型文字「技能」，版本号保留；无版本时只有来源徽标', async () => {
+    getSkillContentMock.mockResolvedValue(skillContent());
+    const { unmount } = render(<ResourceDetail item={skillItem({ version: '1.0.0' })} onClose={vi.fn()} />);
+    await screen.findByTestId('skill-detail-content');
+    expect(screen.getByText('来源')).toBeTruthy();
+    expect(screen.queryByText('状态')).toBeNull();
+    expect(screen.queryByText('技能')).toBeNull();
+    expect(screen.getByText('v1.0.0')).toBeTruthy();
+    expect(screen.getByText('自定义')).toBeTruthy();
+    unmount();
+
+    render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
+    await screen.findByTestId('skill-detail-content');
+    expect(screen.getByText('来源')).toBeTruthy();
+    expect(screen.queryByText(/^v\d/)).toBeNull();
+  });
+
+  it('非技能项的状态段不变（回归锁）：MCP 仍叫「状态」并显示类型文字与版本', () => {
+    render(<ResourceDetail item={baseItem({ type: 'mcp', source: 'custom', version: '1.2.0' })} onClose={vi.fn()} />);
+    expect(screen.getByText('状态')).toBeTruthy();
+    expect(screen.queryByText('来源')).toBeNull();
+    expect(screen.getByText('MCP · v1.2.0')).toBeTruthy();
+  });
+
+  it('来源段里的状态类徽标不丢（改标题的回归锁）：插件已停用徽标照常显示', async () => {
+    getSkillContentMock.mockResolvedValue(skillContent());
+    render(<ResourceDetail item={skillItem({ source: 'plugin', pluginDisabled: true })} onClose={vi.fn()} />);
+    await screen.findByTestId('skill-detail-content');
+    expect(screen.getByText('来源')).toBeTruthy();
+    expect(screen.getByText('插件已停用')).toBeTruthy();
+  });
+
+  it('内容框类名契约（验收反馈 U4）：最大高 60vh、超出内滚；旧定值 168px 不得残留', async () => {
+    getSkillContentMock.mockResolvedValue(skillContent());
+    render(<ResourceDetail item={skillItem()} onClose={vi.fn()} />);
+    const box = await screen.findByTestId('skill-detail-content');
+    expect(box).toHaveClass('max-h-[60vh]', 'overflow-y-auto');
+    expect(box.className).not.toContain('168px');
   });
 
   it('内容默认渲染正文；切到「源码」显示含 frontmatter 的全文', async () => {
