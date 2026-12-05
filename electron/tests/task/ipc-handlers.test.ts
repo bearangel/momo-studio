@@ -875,6 +875,61 @@ describe('插件总闸：task:create / task:update 的指派目标不可用 → 
     expect(getTask(routed.id)!.assigneeAgentId).toBe('inst-pg');
   });
 
+  // 修复轮 1（任务评审 Important 1）：跳过条件要看**补丁之后**的实际执行位置，不能对补丁与任务行取「或」。
+  // handler 自己的规则允许「未派发（delegationId 为空）/ 派发失败」的外派行改执行位置——用户在编辑弹窗里
+  // 把外派行改回本机、同时选了已停用插件的智能体，保存之后任务是本机执行，闸必须管。
+  it.each([
+    ['待派发的外派行（delegationId 为空）', 'pending', null],
+    ['派发失败的外派行', 'failed', 'del-1'],
+  ] as Array<[string, TaskStatus, string | null]>)(
+    '跨节点行被补丁改回本机（%s）+ 把指派改成不可用的智能体 → 拒绝，整笔补丁不落',
+    async (_how, status, delegationId) => {
+      seedAssignWorld();
+      const t = insertTask({
+        workspaceId: 'ws1', title: '外派行', creatorUserId: '@owner:home',
+        status, delegationId, routing: { mode: 'group', groupId: 'g-1' },
+      });
+
+      const err = await rejectionOf(
+        handlers.get('task:update')!(null, t.id, {
+          title: '改回本机',
+          routing: { mode: 'local' },
+          assigneeAgentId: 'inst-pg',
+          targetTeamId: null,
+          targetSessionId: null,
+        }),
+      );
+
+      expect(err).toBeInstanceOf(AgentUnavailableError);
+      expect((err as Error).message).toBe('指派的智能体「X」所属插件在本工作空间已停用');
+      const row = getTask(t.id)!;
+      expect(row.assigneeAgentId).toBeNull(); // 指派没落
+      expect(row.routing).toEqual({ mode: 'group', groupId: 'g-1' }); // 执行位置也没落（整笔补丁被拒）
+      expect(row.title).toBe('外派行');
+      expect(notifyExecutorSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('对照：跨节点行被补丁改回本机 + 可用的指派 → 照常保存（闸不误伤）', async () => {
+    seedAssignWorld();
+    const t = insertTask({
+      workspaceId: 'ws1', title: '外派行', creatorUserId: '@owner:home',
+      status: 'pending', routing: { mode: 'group', groupId: 'g-1' },
+    });
+
+    await handlers.get('task:update')!(null, t.id, {
+      routing: { mode: 'local' },
+      assigneeAgentId: 'inst-y',
+      targetTeamId: null,
+      targetSessionId: null,
+    });
+
+    const row = getTask(t.id)!;
+    expect(row.routing).toEqual({ mode: 'local' });
+    expect(row.assigneeAgentId).toBe('inst-y');
+    expect(notifyExecutorSpy).toHaveBeenCalledTimes(1);
+  });
+
   it('task:update 任务不存在 → 仍是既有的「不存在」报错（闸不另造一条）', async () => {
     seedAssignWorld();
     const err = await rejectionOf(

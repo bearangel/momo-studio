@@ -198,9 +198,12 @@ function assertUpdatedAssignTargetsAvailable(id: string, patch: Partial<TaskRow>
   const row = getTask(id);
   // 任务行不存在：不另造一条报错，交给 updateTask 既有的「task … 不存在」
   if (row === null) return;
-  // 跨节点执行的任务不在本机执行，本地目标的可用性与它无关：补丁切到跨节点路由、
-  // 或任务行现值就是跨节点路由 → 跳过（控制器裁定）
-  if (isCrossNodeRouting(patch.routing) || isCrossNodeRouting(row.routing)) return;
+  // 跨节点执行的任务不在本机执行，本地目标的可用性与它无关 → 跳过（控制器裁定）。
+  // 看**补丁之后**的实际执行位置：补丁带了 routing 键（非 undefined）以补丁为准，否则以任务行现值为准
+  // ——与 handler 落库的口径一致（带 undefined 的 routing 键 = 不改）。只看任务行、或对两者取「或」
+  // 会漏掉「外派行被改回本机、同时指派了不可用的智能体」这一格（任务评审修复轮 1）
+  const effectiveRouting = patch.routing !== undefined ? patch.routing : row.routing;
+  if (isCrossNodeRouting(effectiveRouting)) return;
   assertAssignTargetsAvailable(row.workspaceId, {
     assigneeAgentId:
       patch.assigneeAgentId != null && patch.assigneeAgentId !== row.assigneeAgentId
@@ -594,7 +597,8 @@ export function registerTaskHandlers(): void {
       // 的智能体、或把目标**改成**队长不可用的团队 → 拒绝，任务行不动。三条边界（控制器裁定）：
       //   - 只在补丁值与任务行现值**不同**时校验（两列各自比）——编辑弹窗每次保存都原样回传三列
       //     目标，原样回传不算新指派：已指派的存量任务原地等待（U5），不在这道闸里处理；清空不校验
-      //   - 跨节点执行的任务不做本地校验：补丁切到跨节点 routing、或任务行现值带跨节点 routing → 跳过
+      //   - 跨节点执行的任务不做本地校验：按补丁之后的实际执行位置判——补丁带 routing 键以补丁为准、
+      //     否则以任务行现值为准，实际是跨节点才跳过（外派行被改回本机的那一笔照常校验）
       //   - 任务行不存在 → 不在这里报，交给下面 updateTask 既有的「不存在」
       assertUpdatedAssignTargetsAvailable(id, patch);
       // minor-11 + 看板重构 Task 8 契约洞加固：task:update 是部分字段补丁通道，
