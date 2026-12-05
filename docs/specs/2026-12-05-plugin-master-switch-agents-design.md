@@ -77,7 +77,9 @@ export function assertAgentDefAvailable(defId: string, workspaceId: string, disp
 |---|---|---|
 | `WorkspaceAgentMember`（`agent:listMembers`、`agent:addMember` 返回值、`team:list` 里展开的 members） | `unavailableReason: AgentUnavailableReason \| null` | `rowToMember`（`agent-queries.ts:101`）——行里已有 `agent_definition_id` 与 `workspace_id`，直接算。全部成员清单自动带：`listMembers`、团队的 `loadMembersByTeam`（`agent/team.ts:45`）、`getMemberByInstanceId` |
 | `SessionMemberInfo`（会话成员面板、@ 菜单、路由选目标的数据源） | 同上 | `getSessionMembersInfo`（`im/session-ops.ts:382`）——SELECT 补 `a.workspace_id` |
-| `AgentDefinition`（`agent:list(workspaceId?)`） | 同上；**未传 workspaceId 时恒为 null** | `listAgentDefinitions(workspaceId)`（`agent-queries.ts:120`）——参数语义改为「可用性判定的工作空间上下文」：不过滤，返回仍是全部定义（R15） |
+| `AgentDefinition`（`agent:list(workspaceId?)`） | 同上；**未传 workspaceId 时不附该字段**（`undefined`，视为可用） | `listAgentDefinitions(workspaceId)`（`agent-queries.ts:120`）——参数语义改为「可用性判定的工作空间上下文」：不过滤，返回仍是全部定义（R15） |
+
+三处都是**可选**字段（`?: AgentUnavailableReason | null`），缺省 = 可用（实施期修订，2026-12-05：仓库里大量测试夹具用字面量构造这些对象，改成必填会大面积破坏 typecheck）。
 
 - `lastRunning` **语义不变**（仍是 DB 里的在线意图）。被挂起的成员可能 `lastRunning=true`，所以渲染层判「在线」一律经 §3.4 的 helper，不直接读它（R2）。
 - 镜像改动：`renderer/src/ipc/types.d.ts` 三处接口 + 新类型；`electron/src/main/agent/types.ts`、`im/session-ops.ts`。预加载透传不改。两个 workspace 都要 typecheck。
