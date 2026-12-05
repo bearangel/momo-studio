@@ -33,6 +33,10 @@
 //   - 看板重构 Task 4：start / resume-paused / cancel 三动作的语义单点抽取到
 //     lifecycle.ts（机械搬运，行为零变化），handler 改一行委托——Task 5 的
 //     move.ts 与 IPC 同源消费，杜绝两套语义漂移。
+//   - 插件总闸（2026-12-05 插件总闸覆盖插件智能体，设计 §3.3 生效层·入口）：停用期间不能
+//     指派新任务——task:create / task:update 在写库之前经 assertAssignTargetsAvailable 拒绝
+//     不可用的指派目标；task:resume 对 assigned / session_queued 的任务先拒绝不可用的接待者。
+//     三处都只在写之前抛错，不新增任何状态写入。
 import { ipcMain } from 'electron';
 import { logger } from '../logger';
 import {
@@ -58,6 +62,8 @@ import { notifyExecutor } from './executor';
 import { hasDelegationTarget, type StartTaskOpts } from './starter';
 import { resolveCreateStatus } from './create-status';
 import { inferAutoAccept } from './acceptance-policy';
+// 插件总闸在任务这一侧的两个断言（叶子模块，只读）：指派目标 / 接待者的可用性
+import { assertAssignTargetsAvailable, assertTaskReceptionAvailable } from './reception';
 import { resolveConflict, type ConflictStrategy } from './conflict-resolver';
 import { executeConflictResolution } from './conflict-executor';
 import { startTaskAndKickoff, resumePausedTask, cancelTask, abortTaskExecution } from './lifecycle';
@@ -175,6 +181,37 @@ export function assertBoardGroupValid(workspaceId: string, groupId: string): voi
 }
 
 /**
+ * 跨节点执行的路由在场（mode 为 group / node）——入参取 unknown：IPC 边界的补丁未经校验。
+ * 缺省与显式 {mode:"local"} 都是本机执行；异形值不算在场（随后的 routing 校验会报错）。
+ */
+function isCrossNodeRouting(routing: unknown): boolean {
+  if (routing === undefined || routing === null || typeof routing !== 'object') return false;
+  return (routing as { mode?: unknown }).mode !== 'local';
+}
+
+/**
+ * task:update 的指派目标闸（插件总闸，设计 §3.3 生效层·入口「任务指派」；口径见 handler 处注释）。
+ * 只把**改动的**那一列交给 assertAssignTargetsAvailable：没带 / 清空 / 原样回传的列按 null 传（不校验）。
+ */
+function assertUpdatedAssignTargetsAvailable(id: string, patch: Partial<TaskRow> | undefined): void {
+  if (!patch) return;
+  const row = getTask(id);
+  // 任务行不存在：不另造一条报错，交给 updateTask 既有的「task … 不存在」
+  if (row === null) return;
+  // 跨节点执行的任务不在本机执行，本地目标的可用性与它无关：补丁切到跨节点路由、
+  // 或任务行现值就是跨节点路由 → 跳过（控制器裁定）
+  if (isCrossNodeRouting(patch.routing) || isCrossNodeRouting(row.routing)) return;
+  assertAssignTargetsAvailable(row.workspaceId, {
+    assigneeAgentId:
+      patch.assigneeAgentId != null && patch.assigneeAgentId !== row.assigneeAgentId
+        ? patch.assigneeAgentId
+        : null,
+    targetTeamId:
+      patch.targetTeamId != null && patch.targetTeamId !== row.targetTeamId ? patch.targetTeamId : null,
+  });
+}
+
+/**
  * 表单路径创建单源（M2.1 T8 抽取）：task:create IPC 与 hub:submitRoutedTask 的
  * local 分支共用——draft 语义 / 分组校验 / routing 校验零漂移。
  * K1（2026-09-30 泳道语义重构 §4.1）：表单路径一律 draft——「创建即入队」退役，
@@ -192,6 +229,12 @@ export function createTaskFromForm(input: CreateInput): TaskRow {
   // M2.1 T6：routing 三选校验（异形人话抛错——IPC 边界契约违反要响亮）；
   // undefined = 未指定 → 落列 NULL → 读侧 parseTaskRouting 兜底 local
   const routing = validateTaskRoutingInput(input.routing);
+  // 插件总闸的入口拒绝（设计 §3.3「任务指派」）：指派成员 / 目标团队的队长所属插件在本工作空间
+  // 已停用 → 拒绝，任务行零写入——「停用期间不能指派新任务」。排在既有校验之后、写库之前；
+  // 跨节点执行的任务（routing 在场）不在本机执行，本地目标的可用性与它无关 → 跳过（控制器裁定）
+  if (!isCrossNodeRouting(routing)) {
+    assertAssignTargetsAvailable(input.workspaceId, input);
+  }
   // M3.3：parentTaskId / dependsOn 走 relations 写路径单点（存在性 + 环检测 +
   // 插行插边同事务）；无关系时等价原 insertTask（行为零变化）
   const created = insertTaskWithRelations(
@@ -547,6 +590,13 @@ export function registerTaskHandlers(): void {
     'task:update',
     async (_evt, id: string, patch: Parameters<typeof updateTask>[1]): Promise<void> => {
       assertNotDispatchRow(id);
+      // 插件总闸的入口拒绝（设计 §3.3「任务指派」）：补丁把指派**改成**所属插件在本工作空间已停用
+      // 的智能体、或把目标**改成**队长不可用的团队 → 拒绝，任务行不动。三条边界（控制器裁定）：
+      //   - 只在补丁值与任务行现值**不同**时校验（两列各自比）——编辑弹窗每次保存都原样回传三列
+      //     目标，原样回传不算新指派：已指派的存量任务原地等待（U5），不在这道闸里处理；清空不校验
+      //   - 跨节点执行的任务不做本地校验：补丁切到跨节点 routing、或任务行现值带跨节点 routing → 跳过
+      //   - 任务行不存在 → 不在这里报，交给下面 updateTask 既有的「不存在」
+      assertUpdatedAssignTargetsAvailable(id, patch);
       // minor-11 + 看板重构 Task 8 契约洞加固：task:update 是部分字段补丁通道，
       // 但 status / pinnedAt / archivedAt / groupId 四字段各有专属通道，
       // 直接写会绕过 move / pin / archive 的不变式（Task 7 review 发现通用 update
@@ -785,6 +835,8 @@ export function registerTaskHandlers(): void {
   //     触发既有 executor 放行——并发闸 + 队列序 + kickoff 天然生效）
   // 返回值多路：paused 返回 TaskRow（K7-5 兼容），in_progress/assigned/queued 返回
   // TaskRow & { streamSessionId? }（v2.6 新增；renderer 可选读取用于 SSE 关联）
+  // 插件总闸（设计 §3.3，R20 同口径）：接待者所属插件在本工作空间已停用时先拒绝——paused 在
+  // resumePausedTask 里（Task 6），assigned / session_queued 在本 handler 里（见下）
   ipcMain.handle(
     'task:resume',
     async (_evt, id: string): Promise<TaskRow & { streamSessionId?: string }> => {
@@ -796,6 +848,13 @@ export function registerTaskHandlers(): void {
         // 语义单点在 lifecycle.ts（resumePausedTask = K7-5：transition + kickoff
         // 重注入），move.ts 同源消费
         return await resumePausedTask(id);
+      }
+
+      // 插件总闸的入口拒绝（控制器裁定，Task 6 评审后的跟进）：显式点「恢复」是明确动作，接待者
+      // 不可用时先拒绝、给出原因。只管这两种状态——它们原本只是 notifyExecutor()，执行器遇到不可用
+      // 的接待者会静默原地等待、不报错（用户只看到任务没动）。执行器的自动放行路径不变（仍是原地等待）
+      if (before.status === 'assigned' || before.status === 'session_queued') {
+        assertTaskReceptionAvailable(before, '恢复');
       }
 
       // v2.6.0：其余可恢复状态交由 resume.ts resumeTask 统一处理

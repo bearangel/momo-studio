@@ -377,17 +377,25 @@ function opList(typeFilter: unknown, workspaceId: string): ResourceListResult {
   const t = typeof typeFilter === 'string' ? typeFilter : undefined;
   const need = (x: string): boolean => t === undefined || t === x;
   const result: ResourceListResult = {};
+  // 插件总闸的名单排除（2026-12-05 插件总闸覆盖插件智能体，设计 §3.3(c)）：所属插件在本工作空间
+  // 已停用的插件智能体不列（agents 与 members 两段）。agents 段的清单是全库的定义（listAgentDefinitions
+  // 不传工作空间时没带原因），所以按本 op 的 workspaceId 现判——定义是全局的、启停按工作空间。
   if (need('agents')) {
-    result.agents = listAgentDefinitions().map((d) => ({
-      id: d.id, slug: d.slug, name: d.name, source: d.source,
-      modelConfigured: Boolean(d.modelProviderId),
-    }));
+    result.agents = listAgentDefinitions()
+      .filter((d) => agentUnavailableReason(d.id, workspaceId) === null)
+      .map((d) => ({
+        id: d.id, slug: d.slug, name: d.name, source: d.source,
+        modelConfigured: Boolean(d.modelProviderId),
+      }));
   }
   if (need('members')) {
-    result.members = listMembers(workspaceId).map((m) => ({
-      instanceId: m.instanceId, definitionId: m.agentDefinitionId,
-      name: m.agentName, running: m.lastRunning,
-    }));
+    // 成员行自带现算的 unavailableReason（agent-queries 的 rowToMember；listMembers 只回本工作空间的成员）
+    result.members = listMembers(workspaceId)
+      .filter((m) => (m.unavailableReason ?? null) === null)
+      .map((m) => ({
+        instanceId: m.instanceId, definitionId: m.agentDefinitionId,
+        name: m.agentName, running: m.lastRunning,
+      }));
   }
   if (need('skills')) {
     // 分类经 loadSkillCategoryDeps 一次装配（分类表 + 插件清单各自降级），逐行派生；

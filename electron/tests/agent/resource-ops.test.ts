@@ -28,11 +28,13 @@ import { setSkillCategory } from '../../src/main/skill/category';
 import type { McpToolInfo } from '../../src/main/mcp/types';
 import { McpHttpError } from '../../src/main/mcp/http-client';
 import { executeResourceOp } from '../../src/main/agent/resource-ops';
-import type { ListModelsResult, DescribeAgentResult, UpdateCapabilitiesResult, UpdateProfileResult, ResourceOpDeps } from '../../src/main/agent/resource-ops';
+import type { ListModelsResult, DescribeAgentResult, UpdateCapabilitiesResult, UpdateProfileResult, ResourceOpDeps, ResourceListResult } from '../../src/main/agent/resource-ops';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { upsertSkillCategory } from '../../src/main/storage/skill-categories/repo';
 import { listResources } from '../../src/main/resource/library';
 import { parseResourceId } from '../../src/main/resource/types';
+import { setPluginEnabled } from '../../src/main/plugin/registry';
+import { AV, disablePluginIn, seedPluginAgentDef, seedMember } from './availability-fixture';
 
 // 与 crud-custom-def.test.ts 同款 mock：crud.ts 引入的 runtime 依赖在测试环境不可用。
 // updateCapabilities 的 restart 接线（2026-12-02 池内换芯设计 §3.3）也经这两个边界
@@ -169,6 +171,56 @@ describe('list（resource_list 聚合）', () => {
     // 自定义源没设分类 → 「未分类」；内置源 → 「系统预置」（create-skill 随包发布）
     expect(r.skills.find((s) => s.slug === 'plain-skill')?.category).toBe('未分类');
     expect(r.skills.find((s) => s.slug === 'create-skill')?.category).toBe('系统预置');
+  });
+});
+
+// 插件总闸 · 名单排除（计划 2026-12-05-plugin-master-switch-agents Task 7；设计 §3.3(c)）：resource_list 的
+// agents / members 不列所属插件在本工作空间已停用的插件智能体。agents 按**本 op 的工作空间**判——定义是
+// 全局的、启停按工作空间：同一个插件智能体定义，在插件启用的工作空间里照常列出。
+describe('list agents / members：不可用的插件智能体不列（插件总闸）', () => {
+  /** 按 type 分段取 agents 的 id 清单 */
+  async function agentIds(ws: string): Promise<string[]> {
+    const r = (await executeResourceOp('list', { type: 'agents' }, ws)) as Pick<ResourceListResult, 'agents'>;
+    return r.agents!.map((a) => a.id);
+  }
+
+  /** 按 type 分段取 members 的 instanceId 清单 */
+  async function memberIds(ws: string): Promise<string[]> {
+    const r = (await executeResourceOp('list', { type: 'members' }, ws)) as Pick<ResourceListResult, 'members'>;
+    return r.members!.map((m) => m.instanceId);
+  }
+
+  it('agents / members 都不列不可用的（整份清单与分段取一致）；插件启用的工作空间里同一个定义照常列出；每次现算', async () => {
+    disablePluginIn(wsId);
+    seedPluginAgentDef('plugin:pg:x', 'X');
+    seedMember('inst-pg-x', wsId, 'plugin:pg:x');
+
+    // 不带 type 的整份清单：既有的定义与成员都在，只有不可用的那一个不见
+    const all = (await executeResourceOp('list', {}, wsId)) as Pick<ResourceListResult, 'agents' | 'members'>;
+    expect(all.agents!.map((a) => a.id)).toEqual(expect.arrayContaining(['def-a', 'def-b', 'def-c']));
+    expect(all.agents!.map((a) => a.id)).not.toContain('plugin:pg:x');
+    expect(all.members!.map((m) => m.instanceId)).toEqual(expect.arrayContaining([m1, m2]));
+    expect(all.members!.map((m) => m.instanceId)).not.toContain('inst-pg-x');
+
+    // 按 type 分段取同样不列
+    expect(await agentIds(wsId)).not.toContain('plugin:pg:x');
+    expect(await memberIds(wsId)).not.toContain('inst-pg-x');
+
+    // 定义是全局的、启停按工作空间：插件启用的工作空间里，同一个定义照常列出
+    getDb()
+      .prepare(
+        `INSERT INTO workspaces
+           (id, name, description, directory_path, git_initialized, owner_id, icon_emoji)
+         VALUES (?, '启用空间', '', '/tmp', 0, '@owner:s', '📁')`,
+      )
+      .run('ws-r-on');
+    setPluginEnabled(AV.pluginId, 'ws-r-on', true);
+    expect(await agentIds('ws-r-on')).toContain('plugin:pg:x');
+
+    // 每次现算：本空间启用后列出
+    setPluginEnabled(AV.pluginId, wsId, true);
+    expect(await agentIds(wsId)).toContain('plugin:pg:x');
+    expect(await memberIds(wsId)).toContain('inst-pg-x');
   });
 });
 

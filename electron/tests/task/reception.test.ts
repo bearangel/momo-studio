@@ -9,6 +9,8 @@
 //   - assertTaskReceptionAvailable：不可用即抛 AgentUnavailableError，文案逐字（启动 / 恢复）；
 //     可用、无接待者、任务行不存在都不抛
 //   - sessionLeaderUnavailable：answerHuman 的投递目标（会话队长）同款判定
+//   - assertAssignTargetsAvailable（Task 7）：任务写入口（task:create / task:update / agent 工具
+//     create_task）的指派目标断言——文案逐字、按入参的工作空间判、可用 / 解析不出来不抛、不写库
 //
 // 世界由 availability-fixture 建（每个用例一个全新的临时库）：插件 pg 在 ws-on 启用、在 ws-off 停用；
 // 成员 inst-on（ws-on，插件智能体 X，可用）/ inst-off（ws-off，插件智能体 X，不可用）/
@@ -32,6 +34,7 @@ import {
   taskReception,
   taskReceptionUnavailable,
   assertTaskReceptionAvailable,
+  assertAssignTargetsAvailable,
   sessionLeaderUnavailable,
 } from '../../src/main/task/reception';
 
@@ -226,5 +229,111 @@ describe('sessionLeaderUnavailable：会话队长不可用 → 返回它；可�
     expect(sessionLeaderUnavailable('sess-nope')).toBeNull();
     setPluginEnabled(AV.pluginId, AV.wsOff, true);
     expect(sessionLeaderUnavailable(sessLedByX)).toBeNull();
+  });
+});
+
+// Task 7：任务写入口（task:create / task:update / agent 工具 create_task）的指派目标断言。入参只有
+// 两个键——指派成员的 instanceId 与目标团队的 id。判定按**入参**的工作空间（控制器裁定）：成员属于
+// 本工作空间时，与「按成员自己所在的工作空间判」等价；只有跨工作空间的 id 才有差别——那种指派随后
+// 被执行器的 validateTarget 拦下。
+describe('assertAssignTargetsAvailable：指派目标不可用 → 抛（文案逐字）；可用 / 解析不出来 → 不抛', () => {
+  /** 本模块读到的四张表的行数——断言「可用零副作用 / 拒绝零副作用」用 */
+  function rowCounts(): Record<string, number> {
+    const counts: Record<string, number> = {};
+    for (const table of ['tasks', 'workspace_agent_members', 'teams', 'plugin_enablements']) {
+      counts[table] = (getDb().prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+    }
+    return counts;
+  }
+
+  it('指派成员不可用 → 抛 AgentUnavailableError（reason=plugin_disabled），文案逐字', () => {
+    const err = errorOf(() => assertAssignTargetsAvailable(AV.wsOff, { assigneeAgentId: AV.instOff }));
+    expect(err).toBeInstanceOf(AgentUnavailableError);
+    expect((err as AgentUnavailableError).reason).toBe('plugin_disabled');
+    expect((err as Error).message).toBe('指派的智能体「X」所属插件在本工作空间已停用');
+  });
+
+  it('目标团队的现任队长不可用 → 抛 AgentUnavailableError，文案逐字（团队名取 teams.name）', () => {
+    const err = errorOf(() => assertAssignTargetsAvailable(AV.wsOff, { targetTeamId: teamLedByX.id }));
+    expect(err).toBeInstanceOf(AgentUnavailableError);
+    expect((err as AgentUnavailableError).reason).toBe('plugin_disabled');
+    expect((err as Error).message).toBe('团队「甲队」的队长所属插件在本工作空间已停用');
+  });
+
+  it('可用 → 不抛：自定义智能体 / 队长可用的团队 / 插件启用的工作空间里的同一个插件智能体', () => {
+    expect(() => assertAssignTargetsAvailable(AV.wsOff, { assigneeAgentId: AV.instCust })).not.toThrow();
+    expect(() => assertAssignTargetsAvailable(AV.wsOn, { assigneeAgentId: AV.instOn })).not.toThrow();
+    // 乙队的成员里有不可用的 X，但接待的是队长 Y——非队长成员不算（与 taskReception 同向）
+    expect(() => assertAssignTargetsAvailable(AV.wsOff, { targetTeamId: teamLedByY.id })).not.toThrow();
+  });
+
+  it('没有目标 → 不抛：两个键都缺省 / 都是 null / 都是 undefined', () => {
+    expect(() => assertAssignTargetsAvailable(AV.wsOff, {})).not.toThrow();
+    expect(() =>
+      assertAssignTargetsAvailable(AV.wsOff, { assigneeAgentId: null, targetTeamId: null }),
+    ).not.toThrow();
+    expect(() =>
+      assertAssignTargetsAvailable(AV.wsOff, { assigneeAgentId: undefined, targetTeamId: undefined }),
+    ).not.toThrow();
+  });
+
+  it('解析不出来 → 不抛（那不是「不可用」，交给调用方既有的报错路径）：成员行不在 / 团队不存在 / 队长的成员行不在', () => {
+    expect(() =>
+      assertAssignTargetsAvailable(AV.wsOff, { assigneeAgentId: 'inst-nope' }),
+    ).not.toThrow();
+    expect(() =>
+      assertAssignTargetsAvailable(AV.wsOff, { targetTeamId: 'team-nope' }),
+    ).not.toThrow();
+    // 「队长的成员行不在、团队还在」在外键下造不出来（删队长成员会级联删团队）——关掉外键检查手工构造一行
+    getDb().pragma('foreign_keys = OFF');
+    try {
+      getDb().prepare('UPDATE teams SET leader_instance_id = ? WHERE id = ?').run('inst-nope', teamLedByX.id);
+    } finally {
+      getDb().pragma('foreign_keys = ON');
+    }
+    expect(() =>
+      assertAssignTargetsAvailable(AV.wsOff, { targetTeamId: teamLedByX.id }),
+    ).not.toThrow();
+  });
+
+  it('按入参的工作空间判：同一个目标，插件启用的空间里可用、停用的空间里不可用', () => {
+    // X 是 ws-off 的成员（插件在那儿停用）：在 ws-off 里不可用，在 ws-on（插件启用）里可用
+    expect(
+      errorOf(() => assertAssignTargetsAvailable(AV.wsOff, { assigneeAgentId: AV.instOff })),
+    ).toBeInstanceOf(AgentUnavailableError);
+    expect(() => assertAssignTargetsAvailable(AV.wsOn, { assigneeAgentId: AV.instOff })).not.toThrow();
+    // 团队同理（甲队建在 ws-off、队长是 X）
+    expect(
+      errorOf(() => assertAssignTargetsAvailable(AV.wsOff, { targetTeamId: teamLedByX.id })),
+    ).toBeInstanceOf(AgentUnavailableError);
+    expect(() => assertAssignTargetsAvailable(AV.wsOn, { targetTeamId: teamLedByX.id })).not.toThrow();
+  });
+
+  it('两项目标都给（手工构造的入参——库里委派目标三列互斥）：先查指派成员；指派可用而队长不可用 → 团队那句', () => {
+    const bothBlocked = errorOf(() =>
+      assertAssignTargetsAvailable(AV.wsOff, { assigneeAgentId: AV.instOff, targetTeamId: teamLedByX.id }),
+    );
+    expect((bothBlocked as Error).message).toBe('指派的智能体「X」所属插件在本工作空间已停用');
+    const teamOnly = errorOf(() =>
+      assertAssignTargetsAvailable(AV.wsOff, { assigneeAgentId: AV.instCust, targetTeamId: teamLedByX.id }),
+    );
+    expect((teamOnly as Error).message).toBe('团队「甲队」的队长所属插件在本工作空间已停用');
+  });
+
+  it('每次现算：插件启用后同一个目标不再抛，再停用又抛；可用与拒绝都不写库', () => {
+    const target = { assigneeAgentId: AV.instOff };
+    expect(errorOf(() => assertAssignTargetsAvailable(AV.wsOff, target))).toBeInstanceOf(AgentUnavailableError);
+    const before = rowCounts();
+
+    setPluginEnabled(AV.pluginId, AV.wsOff, true);
+    expect(() => assertAssignTargetsAvailable(AV.wsOff, target)).not.toThrow();
+    expect(() =>
+      assertAssignTargetsAvailable(AV.wsOff, { targetTeamId: teamLedByX.id }),
+    ).not.toThrow();
+
+    setPluginEnabled(AV.pluginId, AV.wsOff, false);
+    expect(errorOf(() => assertAssignTargetsAvailable(AV.wsOff, target))).toBeInstanceOf(AgentUnavailableError);
+    // setPluginEnabled 只覆写已有的那一行启停行——行数不变；断言本身（可用 / 拒绝）一行不写
+    expect(rowCounts()).toEqual(before);
   });
 });

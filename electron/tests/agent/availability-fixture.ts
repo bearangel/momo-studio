@@ -22,6 +22,10 @@
 // seed 函数——seedPluginWithEnablement 写的是 ws-on / ws-off 的启停行，调它之前这两个工作空间
 // 必须已在库里（plugin_enablements.workspace_id 有外键）。
 //
+// 测试文件有自己的工作空间 id 时（Task 7 起）：用 disablePluginIn(<该文件的 wsId>) 让插件 pg
+// 在那个工作空间停用——不要求 ws-on / ws-off 在库里；之后要一个不可用的插件智能体成员，接着调
+// seedPluginAgentDef() + seedMember(instanceId, <wsId>, AV.pluginDef)。
+//
 // 隔离口径（docs/dev/testing.md）：库一律落 AP_USER_DATA_DIR 指向的临时目录，经 paths.ts 的
 // 解析函数取路径，不自己拼 ~/.momo-studio。本夹具不碰钥匙串（provider 行直 INSERT）。
 import fs from 'node:fs';
@@ -100,6 +104,24 @@ export function seedProvider(): void {
  * 前置：ws-on / ws-off 的工作空间行已在库里（启停表对工作空间有外键）。
  */
 export function seedPluginWithEnablement(): void {
+  upsertPluginPg();
+  setPluginEnabled(AV.pluginId, AV.wsOn, true);
+  setPluginEnabled(AV.pluginId, AV.wsOff, false);
+}
+
+/**
+ * 让插件 pg 在 workspaceId 停用（落显式 enabled=0 行，走生产门面 setPluginEnabled）——
+ * 给「测试文件有自己的工作空间 id」的用例用，不动 ws-on / ws-off。
+ * 前置：workspaceId 的工作空间行已在库里（启停表对工作空间有外键）。
+ * 插件行不在时先落（启停表对 plugins 也有外键——只调 setPluginEnabled 不够）；已在则原样覆写。
+ */
+export function disablePluginIn(workspaceId: string): void {
+  upsertPluginPg();
+  setPluginEnabled(AV.pluginId, workspaceId, false);
+}
+
+/** 插件 pg 的注册行（经生产门面 upsertPlugin；重复调用只是覆写同一行） */
+function upsertPluginPg(): void {
   upsertPlugin({
     id: AV.pluginId,
     version: '1.0.0',
@@ -109,8 +131,6 @@ export function seedPluginWithEnablement(): void {
     sourcePath: null,
     installedAt: new Date().toISOString(),
   });
-  setPluginEnabled(AV.pluginId, AV.wsOn, true);
-  setPluginEnabled(AV.pluginId, AV.wsOff, false);
 }
 
 /** 种插件自带的 agent 定义（source='plugin'，模型 pid / m）；缺省 AV.pluginDef、名字 X */

@@ -32,6 +32,10 @@
 //     text_delta 流式增量），而 getTaskContext 过滤掉了 noise 事件。
 //   - 顶层导出独立函数（便于测试 / 复用），同时导出 TaskTools 类
 //     实现 ToolModule 接口（注册到 tools/index.ts）。
+//   - 插件总闸（2026-12-05 插件总闸覆盖插件智能体，设计 §3.3 生效层）：所属插件在本工作空间
+//     已停用的智能体不进「可指派」名单（list_delegation_targets 的 agents / teams），create_task
+//     本机指派它时在写库之前拒绝——两处都只读可用性（task/reception 的断言、成员行上的
+//     unavailableReason），不另写一份判定。
 import { parseAcceptancePolicy } from '../../task/acceptance-policy';
 import { getMemoryProvider } from '../../memory';
 import {
@@ -62,6 +66,8 @@ import { getDb } from '../../storage/db';
 import { notifyExecutor } from '../../task/executor';
 import { hasDelegationTarget } from '../../task/starter';
 import { resolveCreateStatus } from '../../task/create-status';
+// 插件总闸在任务这一侧的断言（叶子模块 task/reception，只读）
+import { assertAssignTargetsAvailable } from '../../task/reception';
 // agent 域只读查询走 agent-queries 叶子而非 crud——避免 crud → tools/catalog →
 // tools/index → 本模块 → crud 的循环依赖（Task 3 目录派生改造断环）
 import { listMembers, listAgentDefinitions } from '../agent-queries';
@@ -658,10 +664,16 @@ export interface DelegationTargetList {
  * sessions 按 COALESCE(last_message_at, created_at) DESC 取最近 20 条。
  * members 按 createdAt ASC 排（listMembers 走 idx_wam_unique 可能按 agent_definition_id 序回，
  * 显式排序保证 LLM 看到的清单稳定、按加入先后）。
+ *
+ * 插件总闸的名单排除（2026-12-05 插件总闸覆盖插件智能体，设计 §3.3(c)）：所属插件在本工作空间
+ * 已停用的成员不列；队长不可用的团队不列（队长查不到的团队照旧列——查不到不等于不可用）。
  */
 export function listDelegationTargets(workspaceId: string, roomId: string): DelegationTargetList {
-  const members = listMembers(workspaceId)
-    .slice()
+  // 可用性读成员行上现算的 unavailableReason（agent-queries 的 rowToMember）——listMembers 只回
+  // 本工作空间的成员，成员所在的工作空间就是这里的工作空间
+  const allMembers = listMembers(workspaceId);
+  const members = allMembers
+    .filter((m) => (m.unavailableReason ?? null) === null)
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   const descByDefId = new Map(listAgentDefinitions().map((d) => [d.id, d.description]));
   const selfIds = new Set(roomId ? listSessionMembers(roomId).map((m) => m.instanceId) : []);
@@ -672,13 +684,18 @@ export function listDelegationTargets(workspaceId: string, roomId: string): Dele
     isSelf: selfIds.has(m.instanceId),
   }));
 
-  const teams: DelegationTargetTeam[] = listTeams(workspaceId).map((t) => ({
-    id: t.id,
-    name: t.name,
-    memberCount: t.members.length,
-    leaderName:
-      t.members.find((m) => m.instanceId === t.leaderInstanceId)?.agentName ?? '（无 leader）',
-  }));
+  // 队长不可用的团队不列；队长查不到（成员行不在）的团队照旧列——查不到不等于不可用
+  const teams: DelegationTargetTeam[] = [];
+  for (const t of listTeams(workspaceId)) {
+    const leader = t.members.find((m) => m.instanceId === t.leaderInstanceId);
+    if (leader !== undefined && (leader.unavailableReason ?? null) !== null) continue;
+    teams.push({
+      id: t.id,
+      name: t.name,
+      memberCount: t.members.length,
+      leaderName: leader?.agentName ?? '（无 leader）',
+    });
+  }
 
   const sessions: DelegationTargetSession[] = listSessionsByWorkspace(workspaceId)
     .map((s) => ({ row: s, sortKey: s.lastMessageAt ?? s.createdAt }))
@@ -687,7 +704,14 @@ export function listDelegationTargets(workspaceId: string, roomId: string): Dele
     .map(({ row }) => ({ id: row.id, title: row.title, kind: row.kind, isCurrent: row.id === roomId }));
 
   const notes: string[] = [];
-  if (agents.length === 0) notes.push('本工作空间暂无 agent 成员，无法指派 assigneeAgentId');
+  if (agents.length === 0) {
+    // 原本有成员、过滤后才空：说清是「都不可用」而不是「没有」（agent 要分得开这两种空）
+    notes.push(
+      allMembers.length > 0
+        ? '本工作空间的 agent 成员都不可用（所属插件已停用），无法本机指派 assigneeAgentId'
+        : '本工作空间暂无 agent 成员，无法指派 assigneeAgentId',
+    );
+  }
   if (teams.length === 0) notes.push('本工作空间暂无团队');
   return { agents, teams, sessions, notes };
 }
@@ -1332,6 +1356,13 @@ export class TaskTools implements ToolModule {
           // 1.10.1 跨节点路由：异形人话抛错；mode='local' 引导省略（本机=缺省）
           routing: parseRoutingArg(args.routing),
         };
+        // 插件总闸的入口拒绝（设计 §3.3「任务指派」）：本机指派的目标不可用 → 拒绝、不建任务。
+        // 排在入参归一之后、写库之前（归一是纯函数，零副作用）。routing 在场（跨节点执行）时跳过
+        // ——任务不在本机执行，本地目标的可用性与它无关；既有的「路由与本机指派互斥」报错
+        // （createTaskRouted 首行）因此保持在前、优先（控制器裁定）
+        if (input.routing === undefined) {
+          assertAssignTargetsAvailable(input.workspaceId, input);
+        }
         const result = await createTask(input);
         // 委派信息闭环 ③：无指派 → TaskRow 顶层附加 warning（形状向后兼容，
         // 有指派时返回纯 TaskRow——现有消费方直接 parse 顶层字段不破坏）。

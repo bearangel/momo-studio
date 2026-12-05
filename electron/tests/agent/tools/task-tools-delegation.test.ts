@@ -3,18 +3,21 @@
 // 任务委派信息闭环回归锁（spec 2026-09-08）：
 // agent 此前无工具发现可指派目标——create_task 留空指派落 draft 死局。
 // 本文件锁 list_delegation_targets 的三类清单 / isSelf·isCurrent 标记 /
-// workspace 收窄 / 空类目提示。
+// workspace 收窄 / 空类目提示；文末另锁插件总闸的名单排除（计划 2026-12-05-plugin-master-switch-agents
+// Task 7；设计 §3.3(c)）——不可用的插件智能体、队长不可用的团队不在「可指派」名单里。
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { runMigrations, closeDb } from '../../../src/main/storage/db';
-import { TaskTools } from '../../../src/main/agent/tools/task-tools';
+import { runMigrations, closeDb, getDb } from '../../../src/main/storage/db';
+import { TaskTools, type DelegationTargetList } from '../../../src/main/agent/tools/task-tools';
 import { __setTodosForTest } from '../../../src/main/agent/tools/todo-tools';
 import { saveAgentDefinition, addMember, generateAgentUserId } from '../../../src/main/agent/crud';
 import { createTeam, removeTeamMember } from '../../../src/main/agent/team';
 import type { AgentDefinition } from '../../../src/main/agent/types';
 import type { ToolContext } from '../../../src/main/agent/tools/types';
+import { setPluginEnabled } from '../../../src/main/plugin/registry';
+import { AV, disablePluginIn, seedPluginAgentDef, seedMember } from '../../agent/availability-fixture';
 
 /** 构造最小可用 AgentDefinition（模式取自 capabilities-rebuild.test.ts makeDef） */
 function makeDef(id: string, name: string, description: string): AgentDefinition {
@@ -203,5 +206,99 @@ describe('create_task 无指派 warning（委派信息闭环）', () => {
     );
     expect(result.status).toBe('draft');
     expect(result.warning).toContain('没有自动指派机制');
+  });
+});
+
+// 插件总闸 · 名单排除（计划 2026-12-05-plugin-master-switch-agents Task 7；设计 §3.3(c)）：所属插件在
+// 本工作空间已停用的成员不进「可指派」名单；队长不可用的团队不列。世界：X（inst-pg）是插件 pg 自带
+// 的智能体（插件在本工作空间停用 → 不可用）；「可用执行者」是自定义智能体。甲队队长 X、乙队队长
+// 「可用执行者」——两队成员相同，只有队长不同。建工作空间 / 建团队成员 / 启停 / 清单全是生产实现。
+describe('list_delegation_targets：不可用的插件智能体不在名单里（插件总闸）', () => {
+  const tools = new TaskTools();
+
+  /** 建一个插件 pg 在其中停用的工作空间（工作空间里还没有任何成员） */
+  async function newDisabledWorkspace(): Promise<string> {
+    const { createWorkspace } = await import('../../../src/main/workspace/crud');
+    const ws = await createWorkspace(
+      { name: '插件总闸', directoryPath: path.join(tmpRoot, 'ws-plugin-gate'), description: '', iconEmoji: '📁' },
+      '@real-owner:home',
+    );
+    disablePluginIn(ws.id);
+    seedPluginAgentDef(); // plugin:pg:x，名字 X
+    return ws.id;
+  }
+
+  /** 种下世界；返回 wsId、可用成员、甲队（队长 X）/ 乙队（队长可用成员） */
+  async function seedWorld(): Promise<{
+    wsId: string;
+    ok: string;
+    teamLedByX: string;
+    teamLedByOk: string;
+  }> {
+    const wsId = await newDisabledWorkspace();
+    saveAgentDefinition(makeDef('def-ok', '可用执行者', '自定义智能体'));
+    const ok = (await addMember(wsId, 'def-ok', generateAgentUserId('ok-executor'))).instanceId;
+    seedMember('inst-pg', wsId, AV.pluginDef);
+    const teamLedByX = createTeam(wsId, '甲队', '👥', ['inst-pg', ok], 'inst-pg');
+    const teamLedByOk = createTeam(wsId, '乙队', '👥', [ok, 'inst-pg'], ok);
+    return { wsId, ok, teamLedByX: teamLedByX.id, teamLedByOk: teamLedByOk.id };
+  }
+
+  async function list(wsId: string): Promise<DelegationTargetList> {
+    return JSON.parse(await tools.execute('list_delegation_targets', {}, seedCtx(wsId, '')));
+  }
+
+  it('agents 不列不可用成员；队长不可用的团队不列（队长可用的团队照常列，哪怕成员里有不可用的）', async () => {
+    const { wsId, ok, teamLedByOk } = await seedWorld();
+
+    const result = await list(wsId);
+
+    expect(result.agents.map((a) => a.instanceId)).toEqual([ok]);
+    expect(result.agents[0]).toMatchObject({ name: '可用执行者', description: '自定义智能体' });
+    expect(result.teams.map((t) => t.id)).toEqual([teamLedByOk]);
+    expect(result.teams[0]).toMatchObject({ name: '乙队', memberCount: 2, leaderName: '可用执行者' });
+    // 两类都还有可指派的目标 → 无空类目提示
+    expect(result.notes).toEqual([]);
+  });
+
+  it('每次现算：插件启用后，同一个成员与团队回到名单', async () => {
+    const { wsId, ok, teamLedByX, teamLedByOk } = await seedWorld();
+    setPluginEnabled(AV.pluginId, wsId, true);
+
+    const result = await list(wsId);
+
+    expect(result.agents.map((a) => a.instanceId)).toHaveLength(2);
+    expect(result.agents.map((a) => a.instanceId)).toEqual(expect.arrayContaining([ok, 'inst-pg']));
+    expect(result.teams.map((t) => t.id)).toEqual(expect.arrayContaining([teamLedByX, teamLedByOk]));
+    expect(result.notes).toEqual([]);
+  });
+
+  it('队长查不到的团队照旧列（手工构造的行）', async () => {
+    const { wsId, teamLedByX, teamLedByOk } = await seedWorld();
+    // 「队长的成员行不在、团队还在」在外键下造不出来（teams.leader_instance_id 对成员表是级联删除）
+    // ——关掉外键检查手工构造一行
+    getDb().pragma('foreign_keys = OFF');
+    try {
+      getDb().prepare('UPDATE teams SET leader_instance_id = ? WHERE id = ?').run('inst-gone', teamLedByX);
+    } finally {
+      getDb().pragma('foreign_keys = ON');
+    }
+
+    const result = await list(wsId);
+
+    expect(result.teams.map((t) => t.id)).toEqual(expect.arrayContaining([teamLedByX, teamLedByOk]));
+    expect(result.teams.find((t) => t.id === teamLedByX)).toMatchObject({ leaderName: '（无 leader）' });
+  });
+
+  it('成员全被滤掉（原本有成员、都不可用）→ notes 提示都不可用，不再说「暂无 agent 成员」', async () => {
+    // 工作空间里只有 X 这一个成员：原本有成员、过滤后 agents 为空
+    const wsId = await newDisabledWorkspace();
+    seedMember('inst-pg', wsId, AV.pluginDef);
+
+    const result = await list(wsId);
+
+    expect(result.agents).toEqual([]);
+    expect(result.notes).toContain('本工作空间的 agent 成员都不可用（所属插件已停用），无法本机指派 assigneeAgentId');
+    expect(result.notes).not.toContain('本工作空间暂无 agent 成员，无法指派 assigneeAgentId');
   });
 });

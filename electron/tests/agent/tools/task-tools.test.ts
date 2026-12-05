@@ -9,6 +9,8 @@
 //   - 这里只测函数本身（按 brief 的 API 表面），不重复测底层 repo / memory。
 //   - 测试隔离：每个 case 用独立 tmp 目录 + closeDb + AP_USER_DATA_DIR 重置。
 //     tasks 表有 FK 到 workspaces(id)，故每个 case 都 seed 一个 ws1。
+//   - 文末另锁插件总闸在 create_task 上的入口（计划 2026-12-05-plugin-master-switch-agents
+//     Task 7；设计 §3.3）：指派目标不可用 → 工具报错、不建任务。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -34,6 +36,23 @@ import {
 import type { ToolContext } from '../../../src/main/agent/tools/types';
 import type { RuntimeRole } from '../../../src/main/agent/runtime-roles';
 import { startRun } from '../../../src/main/task/lifecycle-runs';
+import { AgentUnavailableError } from '../../../src/main/agent/definition-availability';
+import { createTeam } from '../../../src/main/agent/team';
+import { setPluginEnabled } from '../../../src/main/plugin/registry';
+import { buildDispatchSubmitPorts } from '../../../src/main/hub/dispatch-ports';
+import type { DispatchSubmitPorts } from '../../../src/main/hub/dispatch-submit';
+import {
+  AV,
+  disablePluginIn,
+  seedPluginAgentDef,
+  seedCustomDef,
+  seedMember,
+} from '../../agent/availability-fixture';
+
+// create_task 跨节点路由分支的端口装配（hub 边界）：真实装配会拉入 hub/index 的整张模块图，
+// 且用例里没有 hub 连接——只替身这一个装配函数；路由分支自身的逻辑（互斥校验 / 人话报错）
+// 全是生产实现。
+vi.mock('../../../src/main/hub/dispatch-ports', () => ({ buildDispatchSubmitPorts: vi.fn() }));
 
 const tmpRoot = path.join(
   os.tmpdir(),
@@ -375,5 +394,136 @@ describe('list_tasks', () => {
     });
     expect(assigned).toHaveLength(1);
     expect(assigned[0]!.id).toBe(t1.id);
+  });
+});
+
+// 插件总闸（计划 2026-12-05-plugin-master-switch-agents Task 7；设计 §3.3）：停用期间不能指派新任务——
+// create_task 的指派目标不可用 → 工具报错、不建任务。世界：插件 pg 在 ws1 停用；X（inst-pg）是它
+// 自带的智能体 → 不可用；Y（inst-y）是自定义智能体 → 可用；甲队队长 X、乙队队长 Y（成员相同）。
+describe('create_task 指派目标不可用（插件总闸）', () => {
+  const tools = new TaskTools();
+
+  function ctx(): ToolContext {
+    return {
+      wsFs: {} as ToolContext['wsFs'],
+      workspaceId: 'ws1',
+      workspaceDir: '/tmp/ws1',
+      skillRegistry: {} as ToolContext['skillRegistry'],
+      streamSessionId: 'ss-1',
+      roomId: 'room-pg',
+      sendStreamChunk: () => undefined,
+      permissionConfig: { allowedTools: [], deniedTools: [] },
+      creatorUserId: '@owner:home',
+    };
+  }
+
+  /** 取一次调用的拒绝原因（没抛返回 undefined）——文案全等用（toThrow(字符串) 只做子串匹配） */
+  async function rejectionOf(call: Promise<unknown>): Promise<unknown> {
+    try {
+      await call;
+      return undefined;
+    } catch (e) {
+      return e;
+    }
+  }
+
+  /** tasks 表行数——「不建任务」的零写入断言用 */
+  function taskCount(): number {
+    return (getDb().prepare('SELECT COUNT(*) AS n FROM tasks').get() as { n: number }).n;
+  }
+
+  beforeEach(() => {
+    disablePluginIn('ws1');
+    seedPluginAgentDef(); // plugin:pg:x，名字 X
+    seedCustomDef(); // cust-y，名字 Y
+    seedMember('inst-pg', 'ws1', AV.pluginDef);
+    seedMember('inst-y', 'ws1', AV.customDef);
+  });
+
+  afterEach(() => {
+    vi.mocked(buildDispatchSubmitPorts).mockReset();
+  });
+
+  it('create_task 指派不可用智能体 → 工具报错（文案逐字），不建任务', async () => {
+    const before = taskCount();
+
+    const err = await rejectionOf(
+      tools.execute('create_task', { title: '指派任务', assigneeAgentId: 'inst-pg' }, ctx()),
+    );
+
+    expect(err).toBeInstanceOf(AgentUnavailableError);
+    expect((err as Error).message).toBe('指派的智能体「X」所属插件在本工作空间已停用');
+    expect(taskCount()).toBe(before);
+  });
+
+  it('create_task 把任务指给队长不可用的团队 → 工具报错（文案逐字），不建任务', async () => {
+    const teamLedByX = createTeam('ws1', '甲队', '👥', ['inst-pg', 'inst-y'], 'inst-pg');
+    const before = taskCount();
+
+    const err = await rejectionOf(
+      tools.execute('create_task', { title: '团队任务', targetTeamId: teamLedByX.id }, ctx()),
+    );
+
+    expect(err).toBeInstanceOf(AgentUnavailableError);
+    expect((err as Error).message).toBe('团队「甲队」的队长所属插件在本工作空间已停用');
+    expect(taskCount()).toBe(before);
+  });
+
+  it('对照：可用的目标照常创建；插件启用后同一个智能体照常', async () => {
+    const teamLedByY = createTeam('ws1', '乙队', '👥', ['inst-y', 'inst-pg'], 'inst-y');
+
+    const toY = JSON.parse(
+      await tools.execute('create_task', { title: '给 Y', assigneeAgentId: 'inst-y' }, ctx()),
+    );
+    expect(toY).toMatchObject({ assigneeAgentId: 'inst-y', status: 'assigned' });
+    const toTeamY = JSON.parse(
+      await tools.execute('create_task', { title: '给乙队', targetTeamId: teamLedByY.id }, ctx()),
+    );
+    expect(toTeamY).toMatchObject({ targetTeamId: teamLedByY.id, status: 'assigned' });
+
+    // 每次现算：插件启用后 X 照常可指派
+    setPluginEnabled(AV.pluginId, 'ws1', true);
+    const toX = JSON.parse(
+      await tools.execute('create_task', { title: '启用后给 X', assigneeAgentId: 'inst-pg' }, ctx()),
+    );
+    expect(toX).toMatchObject({ assigneeAgentId: 'inst-pg', status: 'assigned' });
+  });
+
+  it('跨节点执行的任务不做本地校验：routing 在场 + 队长不可用的团队 → 不被本地闸拒（走到路由分支自己的报错）', async () => {
+    const teamLedByX = createTeam('ws1', '甲队', '👥', ['inst-pg', 'inst-y'], 'inst-pg');
+    vi.mocked(buildDispatchSubmitPorts).mockResolvedValue({
+      // 路由分支拿组清单时撞上「hub 未连接」——证明这次调用已经越过本地闸、进了 createTaskRouted
+      listGroups: async () => {
+        throw new Error('connection refused');
+      },
+    } as unknown as DispatchSubmitPorts);
+    const before = taskCount();
+
+    const err = await rejectionOf(
+      tools.execute(
+        'create_task',
+        { title: '外派团队任务', routing: { mode: 'group', groupId: 'g-lf' }, targetTeamId: teamLedByX.id },
+        ctx(),
+      ),
+    );
+
+    expect((err as Error).message).toBe(
+      'hub 未连接——无法提交跨节点任务。可稍后重试，或省略 routing 改为本机执行',
+    );
+    expect(taskCount()).toBe(before);
+  });
+
+  it('routing 在场 + 不可用的 assigneeAgentId：既有的互斥校验在前、报错优先（不被插件这句抢在前面）', async () => {
+    const err = await rejectionOf(
+      tools.execute(
+        'create_task',
+        { title: 't', routing: { mode: 'group', groupId: 'g-lf' }, assigneeAgentId: 'inst-pg' },
+        ctx(),
+      ),
+    );
+
+    expect((err as Error).message).toBe(
+      '跨节点路由与本机指派互斥——routing 存在时不可携带 assigneeAgentId / targetSessionId',
+    );
   });
 });

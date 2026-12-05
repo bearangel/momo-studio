@@ -4,6 +4,11 @@
 // task:transition / task:cancel。旧实现 patch.status 直写绕开状态机，
 // 可令 cancelled 任务被"复活"或非法迁移。
 //
+// 另锁插件总闸在任务这一侧的入口（计划 2026-12-05-plugin-master-switch-agents Task 7；设计
+// docs/specs/2026-12-05-plugin-master-switch-agents-design.md §3.3）——停用期间不能指派新任务：
+// task:create / task:update 的指派目标不可用 → 拒绝、零写入；task:resume 点在 assigned /
+// session_queued 的任务上、接待者不可用 → 先拒绝（见文末两个 describe）。
+//
 // mock 边界（momo-test-rules）：只 mock electron 边界（ipcMain.handle 注册）；
 // 业务侧 updateTask / transitionTaskStatus / logger 全部真实运行。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -27,13 +32,29 @@ vi.mock('electron', () => ({
 }));
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
-import { insertTask, transitionTaskStatus, getTask } from '../../src/main/storage/tasks/repo';
+import {
+  insertTask,
+  transitionTaskStatus,
+  getTask,
+  type TaskStatus,
+} from '../../src/main/storage/tasks/repo';
 import type { TaskRow } from '../../src/main/storage/tasks/repo';
 import { createGroup, archiveGroup } from '../../src/main/storage/task-groups/repo';
+import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { registerTaskHandlers } from '../../src/main/task/ipc.handlers';
 import * as executorMod from '../../src/main/task/executor';
 import * as runtimeRegistryMod from '../../src/main/agent/runtime-registry';
 import * as sessionServiceMod from '../../src/main/im/session-service';
+import { AgentUnavailableError } from '../../src/main/agent/definition-availability';
+import { createTeam } from '../../src/main/agent/team';
+import { setPluginEnabled } from '../../src/main/plugin/registry';
+import {
+  AV,
+  disablePluginIn,
+  seedPluginAgentDef,
+  seedCustomDef,
+  seedMember,
+} from '../agent/availability-fixture';
 
 // K3：task:update 成功后需触发调度重评估 + P2P 快照广播——spy 模块导出
 // （tsc→CJS 编译为属性访问，spy 生效），不断言内部实现
@@ -607,5 +628,319 @@ describe('返工上限设置 IPC（P3 E1）', () => {
   it('写侧归一化：99 → 50，0 → 1（delegation-settings 夹取同款）', async () => {
     expect(await handlers.get('task:setMaxRuns')!(undefined, 99)).toBe(50);
     expect(await handlers.get('task:setMaxRuns')!(undefined, 0)).toBe(1);
+  });
+});
+
+// ── 插件总闸：任务写入口（计划 2026-12-05-plugin-master-switch-agents Task 7；设计 §3.3）──
+//
+// 停用期间不能指派新任务。世界（seedAssignWorld，每个用例一个全新的库）：插件 pg 在 ws1 停用；
+// X（inst-pg）是它自带的智能体 → 不可用；Y（inst-y）是自定义智能体 → 可用。甲队与乙队成员相同，
+// 只有队长不同（甲队队长 X、乙队队长 Y）。启停走生产门面 setPluginEnabled；闸与落库全是生产实现。
+
+/** tasks 表行数——「不建任务 / 不改指派」的零写入断言用 */
+function taskCount(): number {
+  return (getDb().prepare('SELECT COUNT(*) AS n FROM tasks').get() as { n: number }).n;
+}
+
+/** 取一次调用的拒绝原因（没抛返回 undefined）——文案全等用（toThrow(字符串) 只做子串匹配） */
+async function rejectionOf(call: Promise<unknown> | unknown): Promise<unknown> {
+  try {
+    await call;
+    return undefined;
+  } catch (e) {
+    return e;
+  }
+}
+
+/** 在 ws1 种下闸用例的世界；返回甲队（队长 X，不可用）/ 乙队（队长 Y，可用）的 id */
+function seedAssignWorld(): { teamLedByX: string; teamLedByY: string } {
+  disablePluginIn('ws1');
+  seedPluginAgentDef(); // plugin:pg:x，名字 X
+  seedCustomDef(); // cust-y，名字 Y
+  seedMember('inst-pg', 'ws1', AV.pluginDef);
+  seedMember('inst-y', 'ws1', AV.customDef);
+  const teamLedByX = createTeam('ws1', '甲队', '👥', ['inst-pg', 'inst-y'], 'inst-pg');
+  const teamLedByY = createTeam('ws1', '乙队', '👥', ['inst-y', 'inst-pg'], 'inst-y');
+  return { teamLedByX: teamLedByX.id, teamLedByY: teamLedByY.id };
+}
+
+describe('插件总闸：task:create / task:update 的指派目标不可用 → 拒绝', () => {
+  it('task:create 指派不可用智能体 → 拒绝，不建任务（文案逐字）', async () => {
+    seedAssignWorld();
+    const handler = handlers.get('task:create')!;
+    const before = taskCount();
+
+    const err = await rejectionOf(
+      handler(null, { workspaceId: 'ws1', title: '指派任务', assigneeAgentId: 'inst-pg' }),
+    );
+
+    expect(err).toBeInstanceOf(AgentUnavailableError);
+    expect((err as Error).message).toBe('指派的智能体「X」所属插件在本工作空间已停用');
+    expect(taskCount()).toBe(before);
+    expect(notifyExecutorSpy).not.toHaveBeenCalled();
+  });
+
+  it('task:create 把任务指给队长不可用的团队 → 拒绝，不建任务（文案逐字）', async () => {
+    const { teamLedByX } = seedAssignWorld();
+    const handler = handlers.get('task:create')!;
+    const before = taskCount();
+
+    const err = await rejectionOf(
+      handler(null, { workspaceId: 'ws1', title: '团队任务', targetTeamId: teamLedByX }),
+    );
+
+    expect(err).toBeInstanceOf(AgentUnavailableError);
+    expect((err as Error).message).toBe('团队「甲队」的队长所属插件在本工作空间已停用');
+    expect(taskCount()).toBe(before);
+    expect(notifyExecutorSpy).not.toHaveBeenCalled();
+  });
+
+  it('对照：可用的目标照常创建；成员行不在 / 团队不存在不归这道闸管；插件启用后同一个目标照常', async () => {
+    const { teamLedByX, teamLedByY } = seedAssignWorld();
+    const handler = handlers.get('task:create')!;
+
+    const toY = (await handler(null, {
+      workspaceId: 'ws1', title: '给 Y', assigneeAgentId: 'inst-y',
+    })) as TaskRow;
+    expect(toY.assigneeAgentId).toBe('inst-y');
+    const toTeamY = (await handler(null, {
+      workspaceId: 'ws1', title: '给乙队', targetTeamId: teamLedByY,
+    })) as TaskRow;
+    expect(toTeamY.targetTeamId).toBe(teamLedByY);
+
+    // 解析不出来 ≠ 不可用：不在这里报（执行器的目标校验接着处理），既有行为不变
+    const ghost = (await handler(null, {
+      workspaceId: 'ws1', title: '给不在的成员', assigneeAgentId: 'inst-nope',
+    })) as TaskRow;
+    expect(ghost.assigneeAgentId).toBe('inst-nope');
+    const noTeam = (await handler(null, {
+      workspaceId: 'ws1', title: '给不存在的团队', targetTeamId: 'team-nope',
+    })) as TaskRow;
+    expect(noTeam.targetTeamId).toBe('team-nope');
+
+    // 每次现算：插件启用后，X 与甲队照常可指派
+    setPluginEnabled(AV.pluginId, 'ws1', true);
+    const toX = (await handler(null, {
+      workspaceId: 'ws1', title: '启用后给 X', assigneeAgentId: 'inst-pg',
+    })) as TaskRow;
+    expect(toX.assigneeAgentId).toBe('inst-pg');
+    const toTeamX = (await handler(null, {
+      workspaceId: 'ws1', title: '启用后给甲队', targetTeamId: teamLedByX,
+    })) as TaskRow;
+    expect(toTeamX.targetTeamId).toBe(teamLedByX);
+  });
+
+  it('跨节点执行的任务不做本地校验：task:create 带跨节点 routing + 队长不可用的团队 → 照常创建；显式 {mode:"local"} 仍校验', async () => {
+    const { teamLedByX } = seedAssignWorld();
+    const handler = handlers.get('task:create')!;
+
+    const routed = (await handler(null, {
+      workspaceId: 'ws1',
+      title: '外派团队任务',
+      routing: { mode: 'group', groupId: 'g-1' },
+      targetTeamId: teamLedByX,
+    })) as TaskRow;
+    expect(routed.targetTeamId).toBe(teamLedByX);
+    expect(routed.routing).toEqual({ mode: 'group', groupId: 'g-1' });
+
+    // 显式写本机路由 = 本机执行，闸照常
+    const err = await rejectionOf(
+      handler(null, {
+        workspaceId: 'ws1',
+        title: '本机团队任务',
+        routing: { mode: 'local' },
+        targetTeamId: teamLedByX,
+      }),
+    );
+    expect((err as Error).message).toBe('团队「甲队」的队长所属插件在本工作空间已停用');
+  });
+
+  it('task:update 把指派改成不可用智能体 → 拒绝，原指派不变', async () => {
+    seedAssignWorld();
+    const t = insertTask({
+      workspaceId: 'ws1', title: '原标题', creatorUserId: '@owner:home',
+      assigneeAgentId: 'inst-y', status: 'assigned',
+    });
+    const handler = handlers.get('task:update')!;
+
+    // 补丁是编辑弹窗的形状（EditTaskDialog）：本地任务也带 routing:{mode:"local"} 与三列目标——
+    // 显式本机路由不算「跨节点执行」，闸照常。同一笔补丁里还带了别的字段：拒绝时它们也不落
+    const err = await rejectionOf(
+      handler(null, t.id, {
+        title: '顺手改名',
+        routing: { mode: 'local' },
+        assigneeAgentId: 'inst-pg',
+        targetTeamId: null,
+        targetSessionId: null,
+      }),
+    );
+
+    expect(err).toBeInstanceOf(AgentUnavailableError);
+    expect((err as Error).message).toBe('指派的智能体「X」所属插件在本工作空间已停用');
+    const row = getTask(t.id)!;
+    expect(row.assigneeAgentId).toBe('inst-y');
+    expect(row.title).toBe('原标题');
+    expect(notifyExecutorSpy).not.toHaveBeenCalled();
+  });
+
+  it('task:update 把目标改成队长不可用的团队 → 拒绝，原目标不变', async () => {
+    const { teamLedByX } = seedAssignWorld();
+    const t = insertTask({ workspaceId: 'ws1', title: '草稿', creatorUserId: '@owner:home' });
+    const handler = handlers.get('task:update')!;
+
+    const err = await rejectionOf(handler(null, t.id, { targetTeamId: teamLedByX }));
+
+    expect(err).toBeInstanceOf(AgentUnavailableError);
+    expect((err as Error).message).toBe('团队「甲队」的队长所属插件在本工作空间已停用');
+    expect(getTask(t.id)!.targetTeamId).toBeNull();
+    expect(notifyExecutorSpy).not.toHaveBeenCalled();
+  });
+
+  it('存量任务：已指派给不可用的目标，只改标题并原样回传目标（编辑弹窗的补丁形状）→ 保存成功、目标不变', async () => {
+    // 渲染层的 EditTaskDialog 每次保存都原样带三列目标：原样回传不算新指派（控制器裁定）——
+    // 存量任务原地等待（U5），不在这道闸里处理
+    const { teamLedByX } = seedAssignWorld();
+    const handler = handlers.get('task:update')!;
+    const toX = insertTask({
+      workspaceId: 'ws1', title: '等插件', creatorUserId: '@owner:home',
+      assigneeAgentId: 'inst-pg', status: 'assigned',
+    });
+    const toTeamX = insertTask({
+      workspaceId: 'ws1', title: '等插件的团队任务', creatorUserId: '@owner:home',
+      targetTeamId: teamLedByX, status: 'assigned',
+    });
+
+    await handler(null, toX.id, {
+      title: '只改标题',
+      description: '改了描述',
+      priority: 5,
+      routing: { mode: 'local' },
+      assigneeAgentId: 'inst-pg',
+      targetTeamId: null,
+      targetSessionId: null,
+    });
+    await handler(null, toTeamX.id, {
+      title: '只改标题',
+      routing: { mode: 'local' },
+      assigneeAgentId: null,
+      targetTeamId: teamLedByX,
+      targetSessionId: null,
+    });
+
+    const rowX = getTask(toX.id)!;
+    expect(rowX.title).toBe('只改标题');
+    expect(rowX.description).toBe('改了描述');
+    expect(rowX.priority).toBe(5);
+    expect(rowX.assigneeAgentId).toBe('inst-pg'); // 指派原样保留
+    expect(rowX.status).toBe('assigned');
+    const rowTeamX = getTask(toTeamX.id)!;
+    expect(rowTeamX.title).toBe('只改标题');
+    expect(rowTeamX.targetTeamId).toBe(teamLedByX);
+    expect(notifyExecutorSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it('task:update 清空指派 → 不校验（把指派清空的补丁照旧放行）', async () => {
+    seedAssignWorld();
+    const t = insertTask({
+      workspaceId: 'ws1', title: '等插件', creatorUserId: '@owner:home',
+      assigneeAgentId: 'inst-pg', status: 'assigned',
+    });
+
+    await handlers.get('task:update')!(null, t.id, {
+      assigneeAgentId: null, targetTeamId: null, targetSessionId: null,
+    });
+
+    expect(getTask(t.id)!.assigneeAgentId).toBeNull();
+    expect(notifyExecutorSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('跨节点执行的任务不做本地校验：task:update 的补丁切到跨节点 routing、或任务行现值带跨节点 routing → 都跳过', async () => {
+    const { teamLedByX } = seedAssignWorld();
+    const handler = handlers.get('task:update')!;
+
+    // ① 补丁带跨节点 routing（编辑弹窗把草稿改成外派）+ 队长不可用的团队 → 不被本地闸拒
+    const draft = insertTask({ workspaceId: 'ws1', title: '草稿', creatorUserId: '@owner:home' });
+    await handler(null, draft.id, {
+      routing: { mode: 'group', groupId: 'g-1' }, targetTeamId: teamLedByX,
+    });
+    expect(getTask(draft.id)!.targetTeamId).toBe(teamLedByX);
+    expect(getTask(draft.id)!.routing).toEqual({ mode: 'group', groupId: 'g-1' });
+
+    // ② 任务行现值带跨节点 routing（外派行 / 承接行）→ 补丁不带 routing 也跳过
+    const routed = insertTask({
+      workspaceId: 'ws1', title: '外派行', creatorUserId: '@owner:home',
+      status: 'pending', routing: { mode: 'group', groupId: 'g-1' },
+    });
+    await handler(null, routed.id, { assigneeAgentId: 'inst-pg' });
+    expect(getTask(routed.id)!.assigneeAgentId).toBe('inst-pg');
+  });
+
+  it('task:update 任务不存在 → 仍是既有的「不存在」报错（闸不另造一条）', async () => {
+    seedAssignWorld();
+    const err = await rejectionOf(
+      handlers.get('task:update')!(null, 'T-9999', { assigneeAgentId: 'inst-pg' }),
+    );
+    expect((err as Error).message).toBe('task T-9999 不存在');
+    expect(notifyExecutorSpy).not.toHaveBeenCalled();
+  });
+});
+
+// 插件总闸 · task:resume（控制器裁定，Task 6 评审后的跟进）：点在 assigned / session_queued 的任务上
+// 原本只是 notifyExecutor()——接待者不可用时执行器静默原地等待、不报错。用户显式点「恢复」是明确
+// 动作，按 R20「和其它入口一样先拒绝」的口径在这里补一句拒绝；执行器的自动放行路径不变。
+describe('插件总闸：task:resume 点在 assigned / session_queued 的任务上，接待者不可用 → 先拒绝', () => {
+  // 两种状态各取它们真实的目标形态：assigned 的行指派给 X；session_queued 的行带目标会话、队长是 X
+  const cases: Array<[TaskStatus, string, 'assigneeAgentId' | 'targetSessionId']> = [
+    ['assigned', '指派给了 X', 'assigneeAgentId'],
+    ['session_queued', '目标会话的队长是 X', 'targetSessionId'],
+  ];
+  it.each(cases)(
+    '状态 %s（%s）：拒绝（文案逐字），任务状态不变，不触发调度',
+    async (status, _how, target) => {
+      seedAssignWorld();
+      const sessionId = insertSession({ workspaceId: 'ws1', title: '等插件的执行会话', kind: 'task_execution' }).id;
+      addSessionMember(sessionId, 'inst-pg', true);
+      const t = insertTask({
+        workspaceId: 'ws1', title: '等插件', creatorUserId: '@owner:home', status,
+        ...(target === 'assigneeAgentId' ? { assigneeAgentId: 'inst-pg' } : { targetSessionId: sessionId }),
+      });
+
+      const err = await rejectionOf(handlers.get('task:resume')!(null, t.id));
+
+      expect(err).toBeInstanceOf(AgentUnavailableError);
+      expect((err as Error).message).toBe(
+        '任务「等插件」的执行智能体「X」所属插件在本工作空间已停用，启用插件后再恢复',
+      );
+      expect(getTask(t.id)!.status).toBe(status);
+      expect(notifyExecutorSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it('对照：插件启用后照常恢复（交给执行器放行）', async () => {
+    seedAssignWorld();
+    const t = insertTask({
+      workspaceId: 'ws1', title: '等插件', creatorUserId: '@owner:home',
+      assigneeAgentId: 'inst-pg', status: 'assigned',
+    });
+    setPluginEnabled(AV.pluginId, 'ws1', true);
+
+    const out = (await handlers.get('task:resume')!(null, t.id)) as { streamSessionId: string };
+
+    expect(out.streamSessionId).toBe('');
+    expect(getTask(t.id)!.status).toBe('assigned');
+    expect(notifyExecutorSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it('只管 assigned / session_queued：接待者不可用的 draft 任务点恢复 → 仍是既有的「不可恢复」报错', async () => {
+    seedAssignWorld();
+    const t = insertTask({
+      workspaceId: 'ws1', title: '草稿', creatorUserId: '@owner:home',
+      assigneeAgentId: 'inst-pg', status: 'draft',
+    });
+
+    const err = await rejectionOf(handlers.get('task:resume')!(null, t.id));
+
+    expect((err as Error).message).toBe(`task ${t.id} 不可恢复：status=draft`);
+    expect(getTask(t.id)!.status).toBe('draft');
   });
 });

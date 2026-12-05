@@ -26,11 +26,17 @@
 //     session_members 点查，取法与 getSessionMembersInfo(...).find(isLeader) 一致；团队队长同理
 //     直接点查 teams.leader_instance_id（不引 agent/team，本模块的依赖面保持最小）
 //   - 本模块只读：不写任务 / run / 人工请求的任何状态（写路径红线——状态只经 lifecycle-runs）
+//
+// 任务写入口的指派目标断言（同计划 Task 7；设计 §3.3 生效层·入口「任务指派」）：task:create /
+// task:update 与 agent 工具 create_task 在写之前调 assertAssignTargetsAvailable——指派成员、目标
+// 团队的现任队长不可用即抛，文案逐字。与 R20 同口径：「停用期间不能指派新任务」。判定入口同样是
+// definition-availability，本模块不另写一份；已经指派的存量任务不归它管（执行器原地等待，见上）。
 import { getDb } from '../storage/db';
 import type { TaskRow } from '../storage/tasks/repo';
 import { getMemberByInstanceId } from '../agent/agent-queries';
 import {
   AgentUnavailableError,
+  agentUnavailableReason,
   type AgentUnavailableReason,
 } from '../agent/definition-availability';
 
@@ -57,12 +63,22 @@ function memberReception(instanceId: string | null): ResolvedReception | null {
   };
 }
 
+/** 目标团队的名字与现任队长（teams.leader_instance_id）；团队不存在（已解散）→ null */
+interface TeamBrief {
+  name: string;
+  leaderInstanceId: string;
+}
+
+function teamBrief(teamId: string): TeamBrief | null {
+  const row = getDb()
+    .prepare('SELECT name, leader_instance_id FROM teams WHERE id = ?')
+    .get(teamId) as { name: string; leader_instance_id: string } | undefined;
+  return row === undefined ? null : { name: row.name, leaderInstanceId: row.leader_instance_id };
+}
+
 /** 目标团队的队长 instanceId（teams.leader_instance_id）；团队不存在（已解散）→ null */
 function teamLeaderInstanceId(teamId: string): string | null {
-  const row = getDb()
-    .prepare('SELECT leader_instance_id FROM teams WHERE id = ?')
-    .get(teamId) as { leader_instance_id: string } | undefined;
-  return row?.leader_instance_id ?? null;
+  return teamBrief(teamId)?.leaderInstanceId ?? null;
 }
 
 /** 目标会话的队长 → 接待者；会话不存在 / 没有队长 / 队长的成员行不在 → null */
@@ -126,4 +142,47 @@ export function assertTaskReceptionAvailable(task: TaskRow | null, verb: '启动
  */
 export function sessionLeaderUnavailable(sessionId: string): TaskReception | null {
   return unavailableOf(sessionLeaderReception(sessionId));
+}
+
+/** 成员在给定工作空间不可用 → 返回它（名字取定义名）；成员行不在 / 可用 → null */
+function memberUnavailableIn(instanceId: string, workspaceId: string): TaskReception | null {
+  const member = getMemberByInstanceId(instanceId);
+  if (member === null || agentUnavailableReason(member.agentDefinitionId, workspaceId) === null) {
+    return null;
+  }
+  return { instanceId: member.instanceId, displayName: member.agentName };
+}
+
+/**
+ * 任务写入口的指派目标断言（设计 §3.3 生效层·入口「任务指派」；task:create / task:update 与
+ * agent 工具 create_task 在写库之前调）——「停用期间不能指派新任务」：
+ *   - assigneeAgentId 非 null，且它所属插件在 workspaceId 已停用 → 抛
+ *     `指派的智能体「X」所属插件在本工作空间已停用`
+ *   - targetTeamId 非 null，且团队现任队长所属插件在 workspaceId 已停用 → 抛
+ *     `团队「T」的队长所属插件在本工作空间已停用`
+ *   - 都可用 → 什么都不做（本模块只读）
+ *
+ * 判定按**入参的** workspaceId 现算：成员属于这个工作空间时，与按成员自己所在的工作空间判等价；
+ * 只有跨工作空间的 id 才有差别（那种指派随后被执行器的 validateTarget 拦下）——文案里的
+ * 「本工作空间」因此恒指调用方传进来的这个。
+ *
+ * 成员行不在 / 团队不存在 / 队长的成员行不在 → 不抛：那不是「不可用」，交给调用方既有的报错路径。
+ */
+export function assertAssignTargetsAvailable(
+  workspaceId: string,
+  targets: { assigneeAgentId?: string | null; targetTeamId?: string | null },
+): void {
+  if (targets.assigneeAgentId != null) {
+    const blocked = memberUnavailableIn(targets.assigneeAgentId, workspaceId);
+    if (blocked !== null) {
+      throw new AgentUnavailableError(`指派的智能体「${blocked.displayName}」所属插件在本工作空间已停用`);
+    }
+  }
+  const team = targets.targetTeamId != null ? teamBrief(targets.targetTeamId) : null;
+  if (team !== null) {
+    const blocked = memberUnavailableIn(team.leaderInstanceId, workspaceId);
+    if (blocked !== null) {
+      throw new AgentUnavailableError(`团队「${team.name}」的队长所属插件在本工作空间已停用`);
+    }
+  }
 }
