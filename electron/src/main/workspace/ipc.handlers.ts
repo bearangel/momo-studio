@@ -23,6 +23,10 @@ import {
   type CapabilityType,
 } from './allocation';
 import { reconfigureWorkspaceRuntime } from '../agent/runtime-registry';
+// 插件总闸的入口拒绝（2026-12-05 插件总闸覆盖插件智能体）：设默认入口对不可用的成员先拒——
+// 叶子模块，只依赖 plugin/registry 与 storage/db
+import { getMemberByInstanceId } from '../agent/agent-queries';
+import { AgentUnavailableError, memberUnavailableReason } from '../agent/definition-availability';
 import {
   onWorkspaceSwitched as stopStalePluginServices,
   stopAllWorkspaceInstances,
@@ -125,6 +129,13 @@ export function registerWorkspaceHandlers(opts: WorkspaceIpcOpts = {}): void {
   ipcMain.handle(
     'workspace:setDefaultAgent',
     async (_evt, workspaceId: string, instanceId: string | null) => {
+      // 插件总闸的入口拒绝：成员所属插件在本工作空间已停用时不能设为默认——先于 setDefaultAgent
+      // 拒，默认智能体零写入；传 null（清除）不判、照常
+      if (instanceId !== null && memberUnavailableReason(instanceId) !== null) {
+        throw new AgentUnavailableError(
+          `「${getMemberByInstanceId(instanceId)?.agentName ?? '该智能体'}」所属插件在本工作空间已停用，不能设为默认智能体`,
+        );
+      }
       setDefaultAgent(workspaceId, instanceId);
       return { ok: true };
     },

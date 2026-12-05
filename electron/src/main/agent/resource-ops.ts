@@ -19,6 +19,9 @@ import type { ModelKind } from '../llm/provider-presets';
 import { getGlobalSettings } from '../settings/crud';
 import { parseAgentManifest } from './manifest-parser';
 import { createTeam, listTeams } from './team';
+// 插件总闸的入口拒绝（2026-12-05 插件总闸覆盖插件智能体）：addMember / createTeam 两个 op 对
+// 所属插件在本工作空间已停用的插件智能体先拒——叶子模块，只依赖 plugin/registry 与 storage/db
+import { AgentUnavailableError, agentUnavailableReason, memberUnavailableReason } from './definition-availability';
 import {
   getSkillsDir,
   listInstalled as listInstalledSkills,
@@ -962,6 +965,12 @@ async function opAddMember(
   const key = str(a['definitionIdOrSlug'], 'definitionIdOrSlug');
   const def = getAgentDefinition(key) ?? listAgentDefinitions().find((d) => d.slug === key);
   if (!def) throw new Error(`未找到 agent 定义: ${key}（可先 resource_list 查询真实 id/slug）`);
+  // 插件总闸的入口拒绝：所属插件在本工作空间已停用的插件智能体加不进来，成员行零写入。放在
+  // 幂等返回之前——「已是成员」也不返回既有成员：它在这个工作空间用不了，照拒。与界面入口
+  //（agent:addMember）同一句文案；服务层原语 addMember 本身不加闸（R3）
+  if (agentUnavailableReason(def.id, workspaceId) !== null) {
+    throw new AgentUnavailableError(`所属插件在本工作空间已停用，无法加入：「${def.name}」`);
+  }
   const existing = listMembers(workspaceId).find((m) => m.agentDefinitionId === def.id);
   if (existing) return { instanceId: existing.instanceId, agentName: existing.agentName };
   const member = await addMember(workspaceId, def.id, generateAgentUserId(def.slug));
@@ -1424,6 +1433,15 @@ function opCreateTeam(a: Record<string, unknown>, workspaceId: string): CreateTe
   const icon = typeof a['iconEmoji'] === 'string' && a['iconEmoji'].trim() ? a['iconEmoji'] : '👥';
   const memberInstanceIds = strArray(a['memberInstanceIds'], 'memberInstanceIds');
   const leaderInstanceId = str(a['leaderInstanceId'], 'leaderInstanceId');
+  // 插件总闸的入口拒绝：成员与队长里有不可用的就整笔拒绝（队长也算成员，团队与成员关系零写入）。
+  // 与界面入口（team:create）同一句文案；服务层原语 createTeam 本身不加闸（R3）。显示名取成员行
+  // JOIN 出来的定义名，取不到（外键下不会发生）时写「该智能体」
+  for (const instanceId of [...memberInstanceIds, leaderInstanceId]) {
+    if (memberUnavailableReason(instanceId) === null) continue;
+    throw new AgentUnavailableError(
+      `「${getMemberByInstanceId(instanceId)?.agentName ?? '该智能体'}」所属插件在本工作空间已停用，不能加入团队或设为队长`,
+    );
+  }
   const team = createTeam(workspaceId, name, icon, memberInstanceIds, leaderInstanceId);
   return { teamId: team.id, name: team.name, memberCount: team.members.length };
 }

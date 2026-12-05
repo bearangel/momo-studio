@@ -76,7 +76,16 @@ import {
 } from './assignment-capabilities';
 import { getEffectiveCapabilities } from './effective-capabilities';
 import { toolCatalogPayload } from './tools/catalog';
-import type { WorkspaceAgentMember } from './types';
+import { getMemberByInstanceId } from './agent-queries';
+// 插件总闸的入口拒绝（2026-12-05 插件总闸覆盖插件智能体）：加入工作空间 / 启动 / 团队入口对
+// 所属插件在本工作空间已停用的插件智能体先拒——叶子模块，只依赖 plugin/registry 与 storage/db
+import {
+  AgentUnavailableError,
+  agentUnavailableReason,
+  assertAgentDefAvailable,
+  memberUnavailableReason,
+} from './definition-availability';
+import type { AgentDefinition, WorkspaceAgentMember } from './types';
 import type { ThinkingConfig } from '../llm/provider-presets';
 
 /** agent:addMember 入参（v25 spec §5：AddMemberInput；无 role/parent；同 ws 同 def 重复加入由 UNIQUE 约束报错） */
@@ -106,6 +115,31 @@ export async function removeAgentMember(instanceId: string): Promise<RemoveMembe
   return result;
 }
 
+/**
+ * 加入工作空间入口的闸（agent:addMember / agent:assign；设计 2026-12-05-plugin-master-switch-agents
+ * §3.3(b)）：定义在该工作空间不可用（所属插件已停用）就抛「无法加入」那句——先于模型兜底与
+ * addMember，半行都不写。闸只设在这两个入口，不进服务层原语 addMember（R3：镜像落位 / 引导落库 /
+ * 预置团队直接调它，必须原样复制配置）。
+ */
+function assertDefJoinable(def: AgentDefinition, workspaceId: string): void {
+  if (agentUnavailableReason(def.id, workspaceId) === null) return;
+  throw new AgentUnavailableError(`所属插件在本工作空间已停用，无法加入：「${def.name}」`);
+}
+
+/**
+ * 团队入口的闸（team:create / team:addMember / team:setLeader）：成员与队长逐个判，遇到不可用的
+ * 就抛团队那句——先于建团 / 加成员 / 换队长，团队与成员关系零写入。同样不进 team.ts 的原语（R3）。
+ * 显示名取成员行 JOIN 出来的定义名；取不到（成员行在、定义行却不在——外键下不会发生）时写「该智能体」。
+ */
+function assertTeamEntrantsAvailable(instanceIds: readonly string[]): void {
+  for (const instanceId of instanceIds) {
+    if (memberUnavailableReason(instanceId) === null) continue;
+    throw new AgentUnavailableError(
+      `「${getMemberByInstanceId(instanceId)?.agentName ?? '该智能体'}」所属插件在本工作空间已停用，不能加入团队或设为队长`,
+    );
+  }
+}
+
 /** 注册全部 agent: / team: 命名空间的 IPC handler。在 app ready 后由 registerIpcHandlers 统一调用。 */
 export function registerAgentHandlers(): void {
   // 成员加入 workspace：本地身份生成 + 启动 runtime（v25：无 role/parent/自动入团）
@@ -116,6 +150,8 @@ export function registerAgentHandlers(): void {
 
       const def = getAgentDefinition(agentDefinitionId);
       if (!def) throw new Error(`未找到 agent 定义: ${agentDefinitionId}`);
+      // 插件总闸的入口拒绝：必须在这里拦——往下走先改写模型绑定、再写成员行，才轮到拉起总闸
+      assertDefJoinable(def, workspaceId);
       // 插件 agent（yaml 预配模型非宿主 provider，注册落 null）：消费全局默认模型兜底并回写
       // 定义——「设置 → 默认模型」已配即可直接添加（装即用；与 createCustomDef P3 语义对齐）
       if (!def.modelProviderId) {
@@ -343,6 +379,10 @@ export function registerAgentHandlers(): void {
   ipcMain.handle(
     'agent:assign',
     async (_evt, workspaceId: string, agentDefinitionId: string, agentUserId: string) => {
+      // 插件总闸的入口拒绝：与 agent:addMember 同一句。定义行不存在时不在这里拒（轮不到可用性），
+      // 照旧由 addMember 的外键报错
+      const def = getAgentDefinition(agentDefinitionId);
+      if (def) assertDefJoinable(def, workspaceId);
       return addMember(workspaceId, agentDefinitionId, agentUserId);
     },
   );
@@ -440,6 +480,9 @@ export function registerAgentHandlers(): void {
       if (!def) {
         throw new Error(`未找到 agent 定义: ${member.agentDefinitionId}`);
       }
+      // 插件总闸的入口拒绝：与 buildSpawnOpts 首行同一句判定，提前到这里——不可用就先拒，
+      // 下面的模型兜底不改写定义（拉起总闸仍兜底）
+      assertAgentDefAvailable(def.id, workspaceId, def.name);
       // 与 agent:addMember 同款兜底（插件/预配 agent 的 modelProviderId 空态消费默认模型）
       if (!def.modelProviderId) {
         const ref = getGlobalSettings().defaultChatModel;
@@ -495,6 +538,8 @@ export function registerAgentHandlers(): void {
         leaderInstanceId: string;
       },
     ) => {
+      // 插件总闸的入口拒绝：成员与队长里有不可用的就整笔拒绝（队长也算成员，零写入）
+      assertTeamEntrantsAvailable([...input.memberInstanceIds, input.leaderInstanceId]);
       // 显式映射，杜绝多余属性混入（契约漂移防线）
       return createTeam(
         workspaceId,
@@ -554,12 +599,16 @@ export function registerAgentHandlers(): void {
   ipcMain.handle(
     'team:setLeader',
     async (_evt, teamId: string, leaderInstanceId: string) => {
+      // 插件总闸的入口拒绝：不可用的成员不能设为队长
+      assertTeamEntrantsAvailable([leaderInstanceId]);
       setLeader(teamId, leaderInstanceId);
       return { ok: true } as const;
     },
   );
 
   ipcMain.handle('team:addMember', async (_evt, teamId: string, instanceId: string) => {
+    // 插件总闸的入口拒绝：不可用的成员不能加入团队
+    assertTeamEntrantsAvailable([instanceId]);
     addTeamMember(teamId, instanceId);
     return { ok: true } as const;
   });
