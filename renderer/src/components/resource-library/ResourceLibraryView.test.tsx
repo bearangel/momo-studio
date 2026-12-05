@@ -32,6 +32,20 @@ import type { AgentDefinition, ResourceItem, ResourceType, ToolCatalogEntry } fr
 const resourceList = vi.fn();
 const resourceInstall = vi.fn();
 const resourceDelete = vi.fn();
+// 快速创建 MCP 接线锁（2026-12-05）：RegisterMcpDialog 挂载与提交流触达的
+// 注册 / 启动 / OAuth 桩——window.api 命名空间成员安装后冻结（再替换抛 TypeError），
+// 必须在定义处补齐，不能在用例里换成员
+const resourceRegisterMcp = vi.fn();
+const mcpStart = vi.fn();
+const oauthListConnections = vi.fn();
+const oauthListBoundMcps = vi.fn();
+const oauthOnAuthorizationChanged = vi.fn(() => () => undefined);
+const oauthGetMcpClientConfig = vi.fn();
+const oauthGetMcpOAuthDefaults = vi.fn();
+const oauthSetMcpClientConfig = vi.fn();
+const oauthBeginAuthorizationForMcp = vi.fn();
+const oauthDisconnect = vi.fn();
+const oauthUnbindMcp = vi.fn();
 // P2.2 Task 7：MCP 页 installed 模式挂载 DanglingRefsCard → mount 拉一次悬空引用
 const resourceDanglingMcpRefs = vi.fn();
 const agentList = vi.fn();
@@ -57,6 +71,7 @@ const mockApi = {
     install: resourceInstall,
     delete: resourceDelete,
     danglingMcpRefs: resourceDanglingMcpRefs,
+    registerMcp: resourceRegisterMcp,
     // 资源创建六工具 Task 8：ResourceLibraryView 挂载 initResourceChanged 订阅
     onResourceChanged: vi.fn().mockReturnValue(() => {}),
   },
@@ -64,6 +79,19 @@ const mockApi = {
   provider: { list: providerList, listModels: providerListModels },
   settings: { getGlobal: settingsGetGlobal },
   tools: { getCatalog: toolsGetCatalog },
+  // RegisterMcpDialog 挂载 / 提交流触达的命名空间（形状照 RegisterMcpDialog.test.tsx 的 mockApi）
+  mcp: { start: mcpStart },
+  oauth: {
+    listConnections: oauthListConnections,
+    listBoundMcps: oauthListBoundMcps,
+    onAuthorizationChanged: oauthOnAuthorizationChanged,
+    getMcpClientConfig: oauthGetMcpClientConfig,
+    getMcpOAuthDefaults: oauthGetMcpOAuthDefaults,
+    setMcpClientConfig: oauthSetMcpClientConfig,
+    beginAuthorizationForMcp: oauthBeginAuthorizationForMcp,
+    disconnect: oauthDisconnect,
+    unbindMcp: oauthUnbindMcp,
+  },
   hub: {
     getStatus: hubGetStatus,
     onResourcePublished: hubOnResourcePublished,
@@ -94,6 +122,26 @@ beforeEach(() => {
   resourceInstall.mockReset().mockResolvedValue(undefined);
   resourceDelete.mockReset().mockResolvedValue(undefined);
   resourceDanglingMcpRefs.mockReset().mockResolvedValue([]);
+  // 快速创建 MCP 接线锁的桩：默认注册成功（落库）、启动成功；OAuth 桩给「未设置/空」默认
+  resourceRegisterMcp.mockReset().mockResolvedValue({
+    id: 'custom-mcp-quick', type: 'mcp', source: 'custom', slug: 'quick', name: 'quick',
+    description: 'd', installed: true, installable: false, removable: true,
+  } as ResourceItem);
+  mcpStart.mockReset().mockResolvedValue(undefined);
+  oauthListConnections.mockReset().mockResolvedValue([]);
+  oauthListBoundMcps.mockReset().mockResolvedValue([]);
+  oauthGetMcpClientConfig.mockReset().mockResolvedValue({
+    clientId: '', scope: '', redirectUri: '', authServerMetadataUrl: '', hasClientSecret: false,
+  });
+  oauthGetMcpOAuthDefaults.mockReset().mockResolvedValue({ defaultCallbackUri: 'http://127.0.0.1:48484/callback' });
+  oauthSetMcpClientConfig.mockReset().mockResolvedValue({
+    clientId: '', scope: '', redirectUri: '', authServerMetadataUrl: '', hasClientSecret: false,
+  });
+  oauthBeginAuthorizationForMcp.mockReset().mockResolvedValue({
+    pendingId: null, authorizationUrl: null, redirectUri: null, existingConnectionId: null,
+  });
+  oauthDisconnect.mockReset().mockResolvedValue({ affectedMcpNames: [] });
+  oauthUnbindMcp.mockReset().mockResolvedValue(undefined);
   agentList.mockReset().mockResolvedValue([] as AgentDefinition[]);
   agentBuiltinSuggestions.mockReset().mockResolvedValue({});
   providerList.mockReset().mockResolvedValue([]);
@@ -474,5 +522,41 @@ describe('ResourceLibraryView — hub 下架链路（M3.4 §2.4）', () => {
     renderEnrolled([mkInstallable({ id: 'marketplace-skill-x', type: 'skill', slug: 'x', name: '市场技能' })]);
     await waitFor(() => expect(screen.getByText('市场技能')).toBeTruthy());
     expect(screen.queryByTestId('unpublish-arm')).toBeNull();
+  });
+});
+
+// ── 快速创建 MCP 接线锁（2026-12-05 修复：注册成功但启动失败时列表不刷新）──
+// 链路：AddMenu「快速创建…」→ RegisterMcpDialog.submitFlow → registerMcp 落库 →
+// onSaved（父层 load() 重拉）→ mcp.start（可失败）→ 仅启动成功才 onSuccess + onClose。
+// 主进程 resource:registerMcp 通道不广播 resource:changed（ipc.handlers 文件头「广播
+// 口径」），启动失败路径上父层刷新列表的唯一信号就是 onSaved。
+describe('快速创建 MCP 接线锁（定义落库即刷新列表）', () => {
+  /** store.load() 组装的 list filter 在活跃工作空间存在时带 workspaceId；
+   *  弹窗的同名预检是 list({ type: 'mcp' }) 不带——按此区分父层重拉与预检 */
+  const storeLoadCalls = (): number =>
+    resourceList.mock.calls.filter((args) => {
+      const filter = args[0] as { workspaceId?: string } | undefined;
+      return typeof filter === 'object' && filter !== null && filter.workspaceId !== undefined;
+    }).length;
+
+  it('注册成功但启动失败 → 父层重拉列表、弹窗保持打开并显示错误', async () => {
+    useWorkspaceStore.setState({ activeWorkspaceId: 'ws-active' });
+    render(<ResourceLibraryView />);
+    fireEvent.click(screen.getByRole('button', { name: /MCP/ }));
+    fireEvent.click(screen.getByRole('button', { name: '添加服务器' }));
+    fireEvent.click(screen.getByText('快速创建…'));
+    await screen.findByRole('button', { name: '注册并启动' });
+    const loadCallsBeforeSubmit = storeLoadCalls();
+    fireEvent.change(screen.getByLabelText('名称'), { target: { value: 'quick' } });
+    fireEvent.change(screen.getByLabelText('命令'), { target: { value: 'not-an-mcp-server' } });
+    mcpStart.mockRejectedValueOnce(new Error('MCP server 退出 (code=0)'));
+    fireEvent.click(screen.getByRole('button', { name: '注册并启动' }));
+    // 注册已落库、启动已发起（终态：错误文案渲染 = 整条提交流走完）
+    await waitFor(() => expect(resourceRegisterMcp).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(mcpStart).toHaveBeenCalledTimes(1));
+    // 启动失败后父层仍重拉列表（onSaved → load；该次重拉不可能来自 onSuccess）
+    await waitFor(() => expect(storeLoadCalls()).toBeGreaterThan(loadCallsBeforeSubmit));
+    // 弹窗仍在：错误文案（mcp.start 的 reject message 原文）在场
+    expect(screen.getByText('MCP server 退出 (code=0)')).toBeInTheDocument();
   });
 });

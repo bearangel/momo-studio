@@ -15,6 +15,10 @@
 // resource.getMcpEditView / resource.updateMcpEntry / mcp.start）+ workspace store 注入。
 // Task 9：401 自动授权与兜底——oauth.beginAuthorizationForMcp（发起授权）、
 // misc.openExternal（等待框挂载即开浏览器）。
+// 定义落库即通知父层（onSaved，2026-12-05 修复）：registerMcp / updateMcpEntry
+// 落库成功即回调一次——早于 OAuth 设置保存与 mcp.start。主进程 resource:registerMcp
+// 通道不广播 resource:changed，onSuccess 是父层刷新列表的唯一信号，而启动一失败
+// （或 401 转授权流程）就进 catch 永远到不了——已入库条目靠 onSaved 出现在列表。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { RegisterMcpDialog } from './RegisterMcpDialog';
@@ -330,6 +334,97 @@ describe('RegisterMcpDialog — 既有语义回归', () => {
     fireEvent.click(screen.getByRole('button', { name: '注册并启动' }));
     await waitFor(() => expect(resourceRegisterMcp).toHaveBeenCalled());
     expect(resourceRegisterMcp.mock.calls[0]![0].version).toBeUndefined();
+  });
+});
+
+// ── 定义落库即通知父层（onSaved，2026-12-05 修复）─────────────────────────
+// 根因：registerMcp / updateMcpEntry 落库成功后 mcp.start 一抛错就进 catch，
+// onSuccess（父层刷新列表的唯一信号）永远到不了——已入库条目从列表缺席。
+// 修法：落库后立刻回调 onSaved，父层据此重拉列表；启动成功仍照旧
+// onSuccess + onClose，启动失败 / 401 时弹窗留在原地报错（或横幅）。
+describe('RegisterMcpDialog — 定义落库即通知父层（onSaved）', () => {
+  it('新建：注册成功、启动失败（非 401）→ onSaved 一次，onSuccess/onClose 未调，错误文案在场', async () => {
+    mcpStart.mockRejectedValueOnce(new Error('MCP server 退出 (code=0)'));
+    const onSaved = vi.fn();
+    const onSuccess = vi.fn();
+    const onClose = vi.fn();
+    render(<RegisterMcpDialog onSaved={onSaved} onSuccess={onSuccess} onClose={onClose} />);
+    fireEvent.change(screen.getByLabelText('名称'), { target: { value: 'runner' } });
+    fireEvent.change(screen.getByLabelText('命令'), { target: { value: 'not-an-mcp-server' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并启动' }));
+    // 先等终态（错误红字渲染，整个提交流已走完），再断言回调次数
+    expect(await screen.findByText('MCP server 退出 (code=0)')).toBeInTheDocument();
+    expect(onSaved).toHaveBeenCalledTimes(1);
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('新建：注册成功、启动 401（stdio 态只置横幅）→ onSaved 一次、onSuccess 未调（卡片在授权完成前就该可见）', async () => {
+    mcpStart.mockRejectedValueOnce(new Error('MCP x 需要授权（HTTP 401）'));
+    const onSaved = vi.fn();
+    const onSuccess = vi.fn();
+    render(<RegisterMcpDialog onSaved={onSaved} onSuccess={onSuccess} onClose={() => {}} />);
+    fireEvent.change(screen.getByLabelText('名称'), { target: { value: 'x' } });
+    fireEvent.change(screen.getByLabelText('命令'), { target: { value: 'npx' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并启动' }));
+    // stdio 401 分支只置横幅、不自动发起授权——授权等待框（misc.openExternal）不挂载
+    expect(await screen.findByText('该服务器需要 OAuth 授权')).toBeInTheDocument();
+    expect(miscOpenExternal).not.toHaveBeenCalled();
+    expect(onSaved).toHaveBeenCalledTimes(1);
+    expect(onSuccess).not.toHaveBeenCalled();
+  });
+
+  it('编辑：保存成功、启动失败 → onSaved 一次，onSuccess/onClose 未调', async () => {
+    resourceGetMcpEditView.mockResolvedValue({
+      name: 'my-mcp',
+      transport: 'stdio',
+      version: '1.0.0',
+      command: 'npx',
+      args: [],
+      env: {},
+      headers: {},
+      enabled: true,
+    });
+    mcpStart.mockRejectedValueOnce(new Error('MCP my-mcp 启动失败'));
+    const onSaved = vi.fn();
+    const onSuccess = vi.fn();
+    const onClose = vi.fn();
+    render(<RegisterMcpDialog edit={{ name: 'my-mcp' }} onSaved={onSaved} onSuccess={onSuccess} onClose={onClose} />);
+    fireEvent.click(await screen.findByRole('button', { name: '保存' }));
+    // 先等终态（错误红字渲染），再断言回调次数
+    expect(await screen.findByText('MCP my-mcp 启动失败')).toBeInTheDocument();
+    expect(resourceUpdateMcpEntry).toHaveBeenCalledTimes(1);
+    expect(onSaved).toHaveBeenCalledTimes(1);
+    expect(onSuccess).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('新建全成功：onSaved 一次且先于 onSuccess（共享数组记序）；onClose 一次', async () => {
+    const calls: string[] = [];
+    const onClose = vi.fn();
+    render(
+      <RegisterMcpDialog
+        onSaved={() => calls.push('saved')}
+        onSuccess={() => calls.push('success')}
+        onClose={onClose}
+      />,
+    );
+    fireEvent.change(screen.getByLabelText('名称'), { target: { value: 'ok' } });
+    fireEvent.change(screen.getByLabelText('命令'), { target: { value: 'cmd' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并启动' }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(calls).toEqual(['saved', 'success']);
+  });
+
+  it('注册本身失败：onSaved 不调（定义未落库，不得误报刷新）', async () => {
+    resourceRegisterMcp.mockRejectedValueOnce(new Error('注册失败'));
+    const onSaved = vi.fn();
+    render(<RegisterMcpDialog onSaved={onSaved} onSuccess={() => {}} onClose={() => {}} />);
+    fireEvent.change(screen.getByLabelText('名称'), { target: { value: 'm' } });
+    fireEvent.change(screen.getByLabelText('命令'), { target: { value: 'cmd' } });
+    fireEvent.click(screen.getByRole('button', { name: '注册并启动' }));
+    expect(await screen.findByText('注册失败')).toBeInTheDocument();
+    expect(onSaved).not.toHaveBeenCalled();
   });
 });
 

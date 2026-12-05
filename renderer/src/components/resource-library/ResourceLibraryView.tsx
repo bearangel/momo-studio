@@ -282,7 +282,11 @@ export function ResourceLibraryView() {
 
       {/* 弹窗组（Task 10/12/13 的新弹窗接线后追加在此） */}
       {registerMcpOpen && (
-        <RegisterMcpDialog onClose={() => setRegisterMcpOpen(false)} onSuccess={() => { setRegisterMcpOpen(false); void load(); }} />
+        <RegisterMcpDialog
+          onClose={() => setRegisterMcpOpen(false)}
+          onSuccess={() => { setRegisterMcpOpen(false); void load(); }}
+          onSaved={() => void load()}
+        />
       )}
       {mcpJsonOpen && (
         <McpJsonPasteDialog onClose={() => setMcpJsonOpen(false)} onSuccess={() => void load()} />
@@ -364,6 +368,7 @@ export function ResourceLibraryView() {
           edit={{ name: mcpEditTarget }}
           onClose={() => setMcpEditTarget(null)}
           onSuccess={() => { setMcpEditTarget(null); void load(); }}
+          onSaved={() => void load()}
         />
       )}
       {/* M1 Task 14：发布到 momo-hub 弹窗（可发布资源卡片/详情入口置位——gating 见 publish-entry.ts） */}

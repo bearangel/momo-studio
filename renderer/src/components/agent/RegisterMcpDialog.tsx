@@ -4,7 +4,8 @@
 // 远程 streamable HTTP（名称/URL http(s)/高级：headers）。切换清空对方态字段。
 // env/headers 用 KeyValueRows（D5）；同名二段确认（D2：预检命中 → 警示条 +
 // 「确认覆盖」，改任一字段重置）。提交 → resource:registerMcp → mcp:start →
-// onSuccess 刷新 + onClose。
+// onSuccess 刷新 + onClose；定义落库即回调 onSaved（2026-12-05：启动失败 /
+// 401 转授权时弹窗留在原地，已入库条目靠它进列表——该通道不广播 resource:changed）。
 // P2.5 Task 3：edit 模式（spec §3.4/D4）——mount 经 getMcpEditView 预填全
 // 字段，提交分流 updateMcpEntry（保 id/source/installed_at 的 UPDATE）。
 // name 是 agent 引用键，编辑不可改；编辑语义即覆盖自身，跳过同名二段确认。
@@ -111,10 +112,15 @@ function oauthConfigConfigured(config: McpOAuthClientConfigView): boolean {
 export function RegisterMcpDialog({
   onClose,
   onSuccess,
+  onSaved,
   edit,
 }: {
   onClose: () => void;
   onSuccess: () => void;
+  /** 定义已落库（新建注册 / 编辑保存成功）时立刻调用一次——早于 OAuth 设置保存与 mcp.start；
+   *  父层据此刷新列表。启动成功后仍照旧 onSuccess + onClose；启动失败时弹窗留在原地报错，
+   *  但已落库的条目不能因此从列表里缺席 */
+  onSaved?: () => void;
   /** 编辑模式：name 指向已注册 MCP（mount 拉视图预填；名称锁定） */
   edit?: { name: string };
 }) {
@@ -464,8 +470,12 @@ export function RegisterMcpDialog({
             };
         if (edit) {
           await ipc.resource.updateMcpEntry(edit.name, payload);
+          // 定义已落库：立刻通知父层刷新列表（启动失败 / 401 转授权时条目不能从列表缺席）
+          onSaved?.();
         } else {
           await ipc.resource.registerMcp({ name: trimmedName, ...payload });
+          // 定义已落库：立刻通知父层刷新列表（启动失败 / 401 转授权时条目不能从列表缺席）
+          onSaved?.();
           // 注册成功即记住：本会话内对该名的再提交免同名预检（见上）
           registeredInSessionRef.current = trimmedName;
         }
