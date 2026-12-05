@@ -19,11 +19,11 @@
 //     的定义留绕过总闸的缝
 //   - memberUnavailableReason 是按成员实例判的入口：成员行不存在 → null；成员表不存在
 //     （只出现在没跑迁移的测试库）→ null；其余读库错误照常抛。库本身打不开时「表在不在」
-//     无从判断，按真实故障抛出（先例：runtime-roles.ts 的 tasksTablePresent）
+//     无从判断，按真实故障抛出——表存在与否走 storage/db 的 tableExists（口径只此一份）
 //   - 叶子模块：只依赖 plugin/registry 与 storage/db，不得反向依赖 agent 域的其他模块
 //     （agent-queries 要从这里取判定来映射成员行）
 import { isPluginEnabled } from '../plugin/registry';
-import { getDb } from '../storage/db';
+import { getDb, tableExists } from '../storage/db';
 
 /** 智能体不可用的原因。目前只有一种：所属插件在本工作空间已停用。 */
 export type AgentUnavailableReason = 'plugin_disabled';
@@ -77,8 +77,8 @@ export function memberUnavailableReason(instanceId: string): AgentUnavailableRea
     return agentUnavailableReason(row.agent_definition_id, row.workspace_id);
   } catch (err) {
     // 成员表不存在只出现在没跑迁移的测试环境——静默返回 null；生产里迁移先于一切读库，
-    // 读库失败一律原样抛出，不吞
-    if (!membersTablePresent()) return null;
+    // 读库失败一律原样抛出，不吞（表是否存在的判定在 storage/db 的 tableExists）
+    if (!tableExists('workspace_agent_members')) return null;
     throw err;
   }
 }
@@ -90,18 +90,4 @@ export function memberUnavailableReason(instanceId: string): AgentUnavailableRea
 export function assertAgentDefAvailable(defId: string, workspaceId: string, displayName?: string): void {
   if (agentUnavailableReason(defId, workspaceId) === null) return;
   throw new AgentUnavailableError(`无法启动「${displayName ?? '该智能体'}」：所属插件在本工作空间已停用`);
-}
-
-/** 成员表是否存在（sqlite_master 元数据）。库本身打不开（getDb 抛错）时无从判断——返回 true：
- *  「表不存在的静默」只认 sqlite_master 明确说没有表；库打不开在生产里只会是真实故障，要抛出 */
-function membersTablePresent(): boolean {
-  try {
-    return (
-      getDb()
-        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'workspace_agent_members'")
-        .get() !== undefined
-    );
-  } catch {
-    return true;
-  }
 }

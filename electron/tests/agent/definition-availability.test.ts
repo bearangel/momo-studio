@@ -26,7 +26,6 @@ vi.mock('../../src/main/logger', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() },
 }));
 
-import * as dbModule from '../../src/main/storage/db';
 import { closeDb, getDb } from '../../src/main/storage/db';
 import { addSessionMember, insertSession } from '../../src/main/storage/sessions/repo';
 import {
@@ -76,11 +75,27 @@ function switchToBareDb(label: string): string {
   return bareRoot;
 }
 
+/**
+ * 让库本身打不开：把用户数据目录指到世界库文件 state.db（普通文件）下面——resolveUserDataDir
+ * 的 mkdirSync 必抛 ENOTDIR，getDb 对所有调用方都抛同一个错（不依赖权限，root 下同样成立；
+ * 没有任何文件被创建）。调用方在 finally 里 pointDbBackToWorld。
+ * 不用 vi.spyOn(getDb)：桩只拦得住导出，拦不住 storage/db 内部的调用（tableExists 调的是
+ * 模块自己的 getDb）——那样「库打不开」只对一部分调用方成立。
+ */
+function switchToUnopenableDb(): void {
+  closeDb();
+  process.env.AP_USER_DATA_DIR = path.join(tmpRoot, 'state.db', 'unopenable');
+}
+
+/** 把 env 指回世界目录——之后的 getDb 重开的是世界库，不是已删掉的裸库目录 */
+function pointDbBackToWorld(): void {
+  process.env.AP_USER_DATA_DIR = tmpRoot;
+}
+
 function restoreWorld(bareRoot: string): void {
   closeDb();
   fs.rmSync(bareRoot, { recursive: true, force: true });
-  // env 指回世界目录——之后的 getDb 重开的是世界库，不是已删掉的裸库目录
-  process.env.AP_USER_DATA_DIR = tmpRoot;
+  pointDbBackToWorld();
 }
 
 /** 带原因字段的成员形状（WorkspaceAgentMember 与 SessionMemberInfo 的公共子集） */
@@ -264,15 +279,16 @@ describe('memberUnavailableReason 的错误边界', () => {
   });
 
   it('库本身打不开（getDb 抛错）→ 照常抛——「表不存在」的静默无从判断', () => {
-    const getDbSpy = vi
-      .spyOn(dbModule, 'getDb')
-      .mockImplementation(() => {
-        throw new Error('SQLITE_CANTOPEN: unable to open database file');
-      });
+    switchToUnopenableDb();
     try {
-      expect(() => memberUnavailableReason('inst-on')).toThrow('SQLITE_CANTOPEN');
+      // 先拿到「打不开」本身长什么样，再要求判定原样抛出同一个错——不是静默的 null
+      const openErr = thrownBy(() => getDb());
+      expect(openErr).toBeInstanceOf(Error);
+      const err = thrownBy(() => memberUnavailableReason('inst-on'));
+      expect(err).toBeInstanceOf(Error);
+      expect((err as Error).message).toBe((openErr as Error).message);
     } finally {
-      getDbSpy.mockRestore();
+      pointDbBackToWorld();
     }
   });
 });
