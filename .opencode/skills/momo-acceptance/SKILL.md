@@ -73,8 +73,8 @@ tmux send-keys -t momo-acceptance "cd <repo> && PATH=\"$V24:\$PATH\" AP_USER_DAT
 
 - **窗口失活模拟不出来**：驱动器接入期间 `window.blur()` 不让 `document.hasFocus()` 变 false、输入框收不到 blur；锁屏下即使应用重启后从未接入 playwright，`document.hasFocus()` 也是 true。凡依赖「窗口失活」的测试点判 `n-a`、引单测，并在报告里写明需人工验证
 - **第二个 playwright 客户端会翻主题**：驱动器之外再接一个 `connectOverCDP` 客户端（临时 helper）期间，页面的 `prefers-color-scheme` 被模拟成 light——主题停在「跟随系统」时整页翻成浅色，截下来的「暗色」证据其实是浅色。取证前在设置里把主题显式钉成深色或浅色；多客户端并存时截完先核主题
-- **CDP 调不了窗口尺寸**：Electron 44.9.1 上 `Browser.getWindowForTarget` / `Browser.setWindowBounds` 不可用（页面端点与浏览器端点都报 wasn't found）。要换窗口尺寸走「停实例 → 改隔离库 `kv_store` 的 `window_state` 行 → 重启」，验完写回
-- **停实例后 `mode=ro` 打不开 WAL 库**：应用退出、`-wal` / `-shm` 已清掉时 `sqlite3 "file:<db>?mode=ro"` 报 `unable to open database file (14)`（只读连接建不出 `-shm`）。停实例后读隔离库改普通打开，只跑 `SELECT`
+- **CDP 调不了窗口尺寸**：Electron 44.9.1 上 `Browser.getWindowForTarget` / `Browser.setWindowBounds` 不可用（页面端点与浏览器端点都报 wasn't found；未落盘失败输出）。要换窗口尺寸走「停实例 → 改隔离库 `kv_store` 的 `window_state` 行 → 重启」，验完写回
+- **停实例后 `mode=ro` 打不开 WAL 库**：应用退出、`-wal` / `-shm` 已清掉时 `sqlite3 "file:<db>?mode=ro"` 报 `unable to open database file (14)`（只读连接建不出 `-shm`）。改用 `sqlite3 "file:<db>?mode=ro&immutable=1"`——仍是只读、目录里不产生新文件（实测：隔离库副本上 `mode=ro` 报 14、加 `immutable=1` 读出 27 行分类、无新文件）
 - **`click` 的 role+name 会误中列表卡片**：技能卡的可访问名含描述，`getByRole('button', { name: '上传' })` 命中描述里带「上传」的卡片（被弹窗遮罩挡住、超时）。弹窗内控件一律用 css 或 `[role=dialog]` 限定作用域
 - **驱动器对 `quit` 回 FAIL 文案**：`{"action":"quit"}` 的结果文件写 `"ok": false, "未知 action: quit"`，但驱动器随即正常断开退出（`exec` 没有 `quit` 分支，结果先落盘再退出）。看到这行不算失败；驱动器补上 `case 'quit'` 后本条作废
 
@@ -97,7 +97,7 @@ tmux send-keys -t momo-acceptance "cd <repo> && PATH=\"$V24:\$PATH\" AP_USER_DAT
 - 截图 `evidence/NN-<step-slug>.png`（NN 两位全局递增）；关键判定配「元素特写 + 整页」两张
 - a11y 快照存 `evidence/NN-<step-slug>.a11y.txt`（可 grep / diff 的文本证据）
 - 证据引用必须指向**真实存在的文件**；截图失败显式标「证据缺失」，不静默跳过
-- DB 落盘验证：宿主直查 better-sqlite3 会因 Electron ABI（123≠115）失败且**禁止 rebuild**（会破坏运行中实例）——用 `sqlite3 "file:<db>?mode=ro"` 只读查询
+- DB 落盘验证：宿主直查 better-sqlite3 会因 Electron ABI（123≠115）失败且**禁止 rebuild**（会破坏运行中实例）——用 `sqlite3 "file:<db>?mode=ro"` 只读查询；应用退出后 `-wal` / `-shm` 已清时加 `&immutable=1`（即 `"file:<db>?mode=ro&immutable=1"`，否则报 `unable to open database file (14)`）——库不再变化时安全，且不会在目录里产生新文件
 
 ## 第五步：报告（稳定输出四铁律）
 
