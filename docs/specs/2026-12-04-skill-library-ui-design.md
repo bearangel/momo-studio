@@ -3,7 +3,7 @@
 > 状态：**已批准**——用户 2026-12-04 对设计稿与预览一并回复「没有问题」（预览里的六项视觉事项按预览稿定，定值见附录 C）。此前的对齐（分类的用途、落地面、「整组勾选」是一次性批量勾选）用户同样回复「没有问题」。独立评审（builder check）带回的 5 个问题已裁定（附录 B 的 R17–R21）。
 > 范围：分类 = **本机标签**（一张新表、三条新 IPC、三条既有 IPC 加可选参数）；界面 = 资源库技能页、三个新建弹窗、智能体配置的技能页签、团队附加能力的技能页签、技能详情面板；会话内 `create_skill` / `resource_list` 各加一个字段。**不改**：能力合并、spawn、`skills` 引用的形状、MCP 页签、会话「/」技能菜单、发布到 hub。
 > 文中「用户裁定」= 用户明确决定；「设计者裁定」= 设计者替用户决定，用户可否决（汇总见附录 A / B）。
-> 消费面矩阵：`.omo/feature-matrices/2026-12-04-skill-library.md`（W1–W4 已落盘，W5 待验收回填）。预览（**落码合同**，`.omo` 已 gitignored）：`.omo/previews/2026-12-04-skill-library-ui.html`（2026-12-04 获批；定值清单见附录 C）。
+> 消费面矩阵：`.omo/feature-matrices/2026-12-04-skill-library.md`（W1–W5 已落盘；W5 于 2026-12-05 按真机验收回填）。预览（**落码合同**，`.omo` 已 gitignored）：`.omo/previews/2026-12-04-skill-library-ui.html`（2026-12-04 获批；定值清单见附录 C）。
 > 状态更新（2026-12-05）：**已实施**（分支 `feat/skill-library-ui`，提交 `43633c64` … `4f35a9bb`）。实施期与本文不一致之处以**附录 D**（R22–R60）为准；实施后带着的已知限制就地补进 §10；合入后跟进项见附录 E。真机验收（隔离实例 + CDP）的首轮报告与修复环后的定点复验在 `.omo/qa-reports/2026-12-05-skill-library-ui/`（gitignored，随 worktree）；消费面矩阵的 W5 已按验收回填。正文与附录 A / B / C 保持设计评审时的原貌、未删改。
 
 ## 0. 一句话
@@ -433,7 +433,7 @@ U1–U3 见 §2。
 | R35 | §6.3「↑↓ 选择、Enter 确认、Esc 还原」——未写失焦语义 | **失焦即提交草稿**：trim 后非空且不同于 value → `onChange(trim 后的草稿)`；为空或未变 → 还原。「输入分类 → 直接点创建」是主路径，失焦还原会让分类被静默丢弃。Esc 仍是显式还原（丢弃未确认草稿）；详情面板改分类失焦即生效、没有撤销 | 任务 8 评审裁定 |
 | R36 | §6.3「超长即时提示」未分配落点 | 提示行在控件内、字段下方**常驻**：草稿（无草稿时看 value）trim 后超过 40 码点即换成「分类名最多 40 个字符」。提交拦截只对未确认的草稿——超长草稿 Enter / 点候选不提交、草稿保留；**失焦照常提交**，由主进程唯一校验点报中文错误，详情面板另在调 IPC 前用渲染层镜像的上限先行拦截；无草稿时超长 value 不拦换选 | 任务 8 的两条裁定 + 修复波 G1 / G3 |
 | R37 | 窗口失活语义正文未写 | 失焦时 `document.hasFocus()` 为 false → 既不提交也不还原、草稿保留（点到别的窗口不等于确认）。判据不用 `relatedTarget === null`——页内点到不可聚焦处时它也是 null，按它判会把页内点击误当失活 | 任务 8 评审裁定 |
-| R38 | 输入法组字语义正文未写 | **组字未上屏时失焦不提交**：仍在组字中、或组字「刚结束」（`compositionend` 后下一个宏任务才清的标记）→ 还原。失焦逼出的落字与用户上屏在 DOM 事件上无法区分，只能按「是否同一任务」判。真机验收发现时定为 P2，修复后定点复验通过 | 验收修复环裁定 |
+| R38 | 输入法组字语义正文未写 | **组字未上屏时失焦不提交**：仍在组字中、或组字「刚结束」（`compositionend` 后下一个宏任务才清的标记）→ 还原。失焦逼出的落字与用户上屏在 DOM 事件上无法区分，只能按「是否同一任务」判 | 验收修复环裁定 |
 | R39 | §6.3「↑↓ 选择、Enter 确认」 | 展开且无输入时，当前值在候选里 → 高亮那一项；不在候选里（空值、「未分类」——候选恒不含「未分类」）→ **无高亮**。Enter 有高亮项才提交（提交值等于当前 value 时不进父层），无高亮项只收起、不提交——未分类技能不会被一次没输入的 Enter 改掉分类。方向键从无高亮出发 ↓ 到首项 / ↑ 到末项；下拉收起后第一次 ↓ / ↑ 只重开不移动。无草稿且未导航时高亮恒跟随 value 在当前候选里的位置（候选在展开期间变化后亦然）；叉号清值后高亮置「跟随 value」；有草稿时高亮归零 | 修复波 G2 → 补充轮 S1 → 微调轮 M1 / M2 |
 | R40 | §6.3「Esc 还原」在弹窗里与 Dialog 的 Esc 关闭相冲（正文未涉及） | 弹窗里下拉**展开期间** Esc 只收下拉、不关弹窗；下拉收起后 Esc 照常归 Dialog。实现是 Esc 消费登记表（`lib/escape-consumers.ts`）：控件展开期间登记自己的根元素，`ui/Dialog` 的 capture 监听在 `onClose` 前先问登记表，事件目标落在登记根内才交给它；没有任何登记时 Dialog 行为逐字不变。组字期的 Esc 什么都不做（交输入法） | 任务 14b 裁定 |
 | R41 | §6.2「清除分类只在详情面板」；预览的三个弹窗里没画叉号 | 三个新建 / 导入弹窗的分类字段都带清除叉号（`allowClear`，有值时出现；清空后提交不带分类）——否则弹窗里选了分类就无法改回「不分类」。叉号是 C4 已定的 affordance，不走新的预览门禁。详情面板的叉号**只在当前不是「未分类」时出现**；缺省是插件名 / 系统预置的技能出叉号但空操作（§10） | 任务 13 与整分支评审的裁定 |
@@ -521,7 +521,7 @@ U1–U3 见 §2。
 | B6 | 新建弹窗在极矮窗口 + 放大时左栏正文域会塌到 0（正文域 `min-h-0` 没有下限；包装组可给 `min-h-[200px]`）——评审观察，未真机复现 | 本次引入 |
 | B7 | 同族死「广播」注释：`resource/ipc.handlers.ts`（`resource:delete` 分支）、`resource/mcp-config.ts`（`updateMcpEntry`）、`agent/ipc.handlers.ts`（创建 / 更新 / 删除 agent 三处）——`resource:changed` 实际只在 `setSkillCategory` 与 resource-ops-bridge 两处发出；`resource/ipc.handlers.ts` 头注释「20 个 resource 通道」已过期（实为 28 + 1） | 既有 |
 | B8 | `create_skill` / 表单 / Git 入口写盘后记分类失败会直接抛（仅库不可用时），没有 zip 那样的设防 | 本次引入 |
-| B9 | 测试打磨（据执行台账各轮评审的 Minor 记录，未逐条复核）：点名的缺锁项（非技能页搜索守卫、技能页签 override 例外标记、搜索态勾整组、只读技能页签说明条图标、Git reject 后分类保留、已选插件技能引用落「不可用」组、`skillFrontmatterHasRows` 判定式等）；`SkillCategoryField.test.tsx` 的 `afterEach(vi.restoreAllMocks)` 挂在第一个 describe 里、对后面的 describe 不生效；两处组头类名的跨文件锁；「value 被父层回写」形态无直接锁 | 本次引入 |
+| B9 | 测试打磨：各轮评审点名的缺锁项与测试小项以执行台账的对应行为准——`.superpowers/sdd/2026-12-04-skill-library-ui/progress.md` 的 L146、L155、L165、L169、L177、L181、L256、L272（gitignored，随 worktree） | 本次引入 |
 | B10 | 测试环境：electron 测试日志绝大部分是 `Applying migration` 行（2026-12-05 全量日志约 39.5 万行里约 36.3 万行是它）；`tests/sandbox/process-registry.test.ts`「kill by port」在并行负载下超 10s（单独跑约 5s）；全仓 17 个使用 `symlinkSync` 的测试文件（含本分支新增的 `tests/skill/locate.test.ts`、`content.test.ts`）都没有平台守卫，Windows 上会失败 | 既有（噪音 / 负载敏感）；symlink 无守卫沿用既有惯例 |
 | B11 | `momo-acceptance` 驱动器对 `{"action":"quit"}` 回「未知 action」（缺 `case 'quit'`，随后仍正常退出） | 既有（验收技能的驱动器） |
-| B12 | hub 快照解包（`hub/mirror-applier.ts`）的成员守卫只看成员名（`..` / 绝对路径），看不出符号链接成员；市场安装同类——范围外安全观察，本次未动（市场安装一侧未在本次核实） | 既有实现 |
+| B12 | tar 解包的符号链接检查都在解压**之后**（先解后扫、整包拒绝）：`marketplace/installer.ts` 的 `extractTarGz`（市场与 hub 的 agent / mcp / skill 包——hub 安装经 `resource/hub-install.ts` 走同一个 `installPackage`）先 `tar -xzf`，再用 fast-glob（`followSymbolicLinks: false`）列出条目逐个 `lstat`，发现符号链接即删解压目录并报「归档包含符号链接成员，已拒绝安装并清理」；`plugin/hub-install.ts`（hub 插件包）解压前只有成员名守卫 `assertSafeTarMembers`（拒 `..` / 绝对路径），解压后由 `assertRegularEntries` 拒符号链接与 FIFO / 设备条目——解压前的守卫看不出链接成员，范围外安全观察 | 既有实现（本次未动） |
