@@ -39,6 +39,19 @@ import {
   broadcastSessionListChanged,
   setSessionRouter,
 } from '../../src/main/im/session-service';
+import { AgentUnavailableError } from '../../src/main/agent/definition-availability';
+import { setPluginEnabled } from '../../src/main/plugin/registry';
+// 插件总闸用例的种子（文件末尾「发消息与只读判定」一组）：插件行 / 启停行 / 定义 / 成员取 Task 1 夹具；
+// 夹具的 seedMember 与本文件同名的既有 seed 形参不同（本文件的带 db、工作空间固定 ws1），别名区分
+import {
+  AV,
+  seedWorkspaces,
+  seedProvider,
+  seedPluginWithEnablement,
+  seedPluginAgentDef,
+  seedCustomDef,
+  seedMember as seedGateMember,
+} from '../agent/availability-fixture';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-session-service-${Date.now()}`);
 
@@ -741,5 +754,205 @@ describe('推送窗口解析（窗口销毁重建后不断链）', () => {
     expect(destroyed.webContents.send).not.toHaveBeenCalled();
     const rows = db.prepare('SELECT id FROM messages WHERE session_id = ?').all(s.id) as unknown[];
     expect(rows).toHaveLength(1);
+  });
+});
+
+// === 插件总闸：发消息与只读判定（计划 2026-12-05-plugin-master-switch-agents Task 5；设计
+// docs/specs/2026-12-05-plugin-master-switch-agents-design.md §3.3(d)，R10）===
+// 回归锁：目标（既有 pickRoutingTarget 在全成员里选出的那个）所属插件在本工作空间已停用时——
+//   - 用户消息：不落库、抛 AgentUnavailableError；目标是队长带「主 agent 」前缀，@ 到的非队长成员不带
+//   - 系统 kickoff：不派发、不抛，消息照常落库（warn 留痕）——只是兜底，启动 / 恢复在入口拒绝（R20）
+//   - 无队长会话（目标本来就选不出）：行为不变——落库、不派发、不抛
+//   - readOnly：成员全部不可用 → true
+// 世界：本文件的 ws1 + 夹具（availability-fixture）的插件行 / 启停行 / 定义 / 成员；插件 pg 在 ws1 停用。
+describe('插件总闸：发消息与只读判定（2026-12-05 R10）', () => {
+  /** inst-x：插件 pg 自带的智能体 X（ws1 里不可用）；inst-y：自定义智能体 Y（可用） */
+  const X = 'inst-x';
+  const Y = 'inst-y';
+
+  /**
+   * 种世界：本文件的 ws1 + 插件 pg（在 ws1 停用）+ 插件智能体定义 X / 自定义定义 Y + 两个成员。
+   * 夹具的 seedPluginWithEnablement 固定写 ws-on / ws-off 的启停行（对工作空间有外键），
+   * 所以先把这两个工作空间种进来，再用生产门面 setPluginEnabled 让插件在 ws1 停用。
+   */
+  function seedPluginGateWorld(): void {
+    const db = getDb();
+    seedWorkspace(db, 'ws1');
+    seedWorkspaces([AV.wsOn, AV.wsOff]);
+    seedProvider();
+    seedPluginWithEnablement();
+    setPluginEnabled(AV.pluginId, 'ws1', false);
+    seedPluginAgentDef(AV.pluginDef, 'X');
+    seedCustomDef(AV.customDef, 'Y');
+    seedGateMember(X, 'ws1', AV.pluginDef);
+    seedGateMember(Y, 'ws1', AV.customDef);
+  }
+
+  /** 取一次 sendUserMessage 抛出的错误（没抛返回 undefined）——错误类型与文案全等分开断言用 */
+  async function errorOf(call: Promise<unknown>): Promise<unknown> {
+    return call.then(
+      () => undefined,
+      (e: unknown) => e,
+    );
+  }
+
+  /** 会话里已落库的消息正文（rowid 序） */
+  function messageBodies(sessionId: string): string[] {
+    return (
+      getDb().prepare('SELECT body FROM messages WHERE session_id = ? ORDER BY rowid').all(sessionId) as Array<{
+        body: string;
+      }>
+    ).map((r) => r.body);
+  }
+
+  it('发给不可用队长的用户消息：不落库、抛错（文案带「主 agent」）', async () => {
+    seedPluginGateWorld();
+    const s = insertSession({ workspaceId: 'ws1', title: '新会话', titleAuto: true });
+    addSessionMember(s.id, X, true);
+    const { win, send } = makeFakeWindow();
+    installFakeWindows([win]);
+    const { router, routeUserChat } = makeSpyRouter();
+    setSessionRouter(router);
+
+    const err = await errorOf(sendUserMessage({ sessionId: s.id, body: '你好' }));
+
+    // toThrow(字符串) 只做子串匹配——文案逐字在这里做全等
+    expect(err).toBeInstanceOf(AgentUnavailableError);
+    expect((err as Error).message).toBe(
+      '主 agent「X」所属插件在本工作空间已停用——启用插件后再发送，或 @ 一位可用成员',
+    );
+    // 零副作用：消息行没落、没推 renderer、没入启动期补派发队列、没派发、标题与时间戳没动
+    expect(messageBodies(s.id)).toEqual([]);
+    expect(send).not.toHaveBeenCalled();
+    expect(__pendingDispatchesForTest()).toEqual([]);
+    expect(routeUserChat).not.toHaveBeenCalled();
+    expect(getSession(s.id)).toMatchObject({ title: '新会话', titleAuto: true, lastMessageAt: null });
+  });
+
+  it('@ 不可用的非队长成员而队长可用：只拒这一条（文案不带「主 agent」）；不 @ 时队长照常派发', async () => {
+    seedPluginGateWorld();
+    const s = insertSession({ workspaceId: 'ws1', title: '团队会话' });
+    addSessionMember(s.id, Y, true); // 队长 Y（可用）
+    addSessionMember(s.id, X, false); // 成员 X（所属插件已停用）
+    const { router, routeUserChat } = makeSpyRouter();
+    setSessionRouter(router);
+
+    // 不 @：队长接待，照常落库派发
+    await expect(sendUserMessage({ sessionId: s.id, body: '你好' })).resolves.toEqual({ readOnly: false });
+    expect(routeUserChat).toHaveBeenCalledTimes(1);
+    expect(routeUserChat).toHaveBeenCalledWith(expect.objectContaining({ assignmentId: Y, body: '你好' }));
+
+    // @ X：只拒这一条——不落库、不派发；上一条不受影响
+    const err = await errorOf(
+      sendUserMessage({ sessionId: s.id, body: '交给 X 做', mentionedInstanceIds: [X] }),
+    );
+    expect(err).toBeInstanceOf(AgentUnavailableError);
+    expect((err as Error).message).toBe(
+      '「X」所属插件在本工作空间已停用——启用插件后再发送，或 @ 一位可用成员',
+    );
+    expect(messageBodies(s.id)).toEqual(['你好']);
+    expect(routeUserChat).toHaveBeenCalledTimes(1);
+
+    // 对照：启用插件后同一个会话里 @ X 照常派发（判定每次现算）
+    setPluginEnabled(AV.pluginId, 'ws1', true);
+    await expect(
+      sendUserMessage({ sessionId: s.id, body: '再交给 X', mentionedInstanceIds: [X] }),
+    ).resolves.toEqual({ readOnly: false });
+    expect(routeUserChat).toHaveBeenCalledTimes(2);
+    expect(routeUserChat).toHaveBeenLastCalledWith(expect.objectContaining({ assignmentId: X }));
+    expect(messageBodies(s.id)).toEqual(['你好', '再交给 X']);
+  });
+
+  it('系统 kickoff 目标不可用：不派发不抛，消息照常落库', async () => {
+    seedPluginGateWorld();
+    // 任务执行会话的常见形状：唯一成员是队长（执行者），所属插件已停用
+    const s = insertSession({ workspaceId: 'ws1', title: '执行会话' });
+    addSessionMember(s.id, X, true);
+    const { win, send } = makeFakeWindow();
+    installFakeWindows([win]);
+    const { router, routeUserChat } = makeSpyRouter();
+    setSessionRouter(router);
+    vi.mocked(logger.warn).mockClear();
+
+    const body = '【任务启动】#T-900 · 运行中';
+    const result = await sendUserMessage({
+      sessionId: s.id,
+      body,
+      systemKickoff: true,
+      sourceTaskId: 'T-900',
+    });
+
+    // 不派发：router 没被调、也没进启动期补派发队列
+    expect(routeUserChat).not.toHaveBeenCalled();
+    expect(__pendingDispatchesForTest()).toEqual([]);
+    // 不抛；唯一成员不可用 → 会话只读
+    expect(result).toEqual({ readOnly: true });
+    // 消息照常落库（kickoff 行带任务 id）并推给 renderer
+    expect(
+      getDb()
+        .prepare('SELECT body, task_id FROM messages WHERE session_id = ?')
+        .all(s.id),
+    ).toEqual([{ body, task_id: 'T-900' }]);
+    expect(send).toHaveBeenCalledWith('session:message', expect.objectContaining({ sessionId: s.id, body }));
+    // 留痕
+    expect(logger.warn).toHaveBeenCalledWith(
+      expect.stringContaining('不可用'),
+      expect.objectContaining({ sessionId: s.id, target: X }),
+    );
+  });
+
+  it('无队长会话：行为不变——落库、不派发、不抛', async () => {
+    seedPluginGateWorld();
+    // 泛化入口建的会话：成员都不是队长（选不出目标）；其中 X 不可用
+    const s = insertSession({ workspaceId: 'ws1', title: '系统会话' });
+    addSessionMember(s.id, Y, false);
+    addSessionMember(s.id, X, false);
+    const { router, routeUserChat } = makeSpyRouter();
+    setSessionRouter(router);
+
+    // 不 @：目标本来就选不出 → 落库、不派发、不抛（有不可用成员也不拒）
+    await expect(sendUserMessage({ sessionId: s.id, body: '没人接待' })).resolves.toEqual({ readOnly: false });
+    expect(messageBodies(s.id)).toEqual(['没人接待']);
+    expect(routeUserChat).not.toHaveBeenCalled();
+  });
+
+  it('无队长会话 @ 不可用的成员：目标选得出 → 照「发消息」那句拒绝（非队长，不带前缀）', async () => {
+    seedPluginGateWorld();
+    const s = insertSession({ workspaceId: 'ws1', title: '系统会话' });
+    addSessionMember(s.id, Y, false);
+    addSessionMember(s.id, X, false);
+    const { router, routeUserChat } = makeSpyRouter();
+    setSessionRouter(router);
+
+    const err = await errorOf(
+      sendUserMessage({ sessionId: s.id, body: '交给 X 做', mentionedInstanceIds: [X] }),
+    );
+    expect(err).toBeInstanceOf(AgentUnavailableError);
+    expect((err as Error).message).toBe(
+      '「X」所属插件在本工作空间已停用——启用插件后再发送，或 @ 一位可用成员',
+    );
+    expect(messageBodies(s.id)).toEqual([]);
+    expect(routeUserChat).not.toHaveBeenCalled();
+  });
+
+  it('readOnly 返回值：成员全不可用 → true', async () => {
+    seedPluginGateWorld();
+    // 第二个插件智能体 Z（同属停用插件 pg）；无队长会话（选不出目标）+ 成员全部不可用
+    seedPluginAgentDef('plugin:pg:z', 'Z');
+    seedGateMember('inst-z', 'ws1', 'plugin:pg:z');
+    const s = insertSession({ workspaceId: 'ws1', title: '历史会话' });
+    addSessionMember(s.id, X, false);
+    addSessionMember(s.id, 'inst-z', false);
+    const { router, routeUserChat } = makeSpyRouter();
+    setSessionRouter(router);
+
+    // 成员都在（members 非空——不是既有的「全部失效」），但全部不可用 → 只读；消息照常落库不派发
+    await expect(sendUserMessage({ sessionId: s.id, body: '只读' })).resolves.toEqual({ readOnly: true });
+    expect(messageBodies(s.id)).toEqual(['只读']);
+    expect(routeUserChat).not.toHaveBeenCalled();
+
+    // 对照：启用插件后同一个会话不再只读（判定每次现算）
+    setPluginEnabled(AV.pluginId, 'ws1', true);
+    await expect(sendUserMessage({ sessionId: s.id, body: '恢复' })).resolves.toEqual({ readOnly: false });
   });
 });

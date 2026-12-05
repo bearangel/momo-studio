@@ -37,11 +37,18 @@ import { detectConflict } from '../task/conflict-detector';
 import { activateMentionedTasks } from '../task/activation';
 import { listTasks, getTask, hasActiveOutboundTask } from '../storage/tasks/repo';
 import { applyFirstMessageTitle } from './session-naming';
-import { getSessionMembersInfo, type SessionMemberInfo } from './session-ops';
+import {
+  getSessionMembersInfo,
+  sessionMembersReadOnly,
+  type SessionMemberInfo,
+} from './session-ops';
 import { SESSION_COMMANDS, isKnownSessionCommand, COMPACT_ACK_EVENT_TYPE } from './commands';
 import type { MessageContext } from '../../../../renderer/src/ipc/types';
 import { loadElectronApis } from '../electron-access';
 import { logger } from '../logger';
+// 插件总闸的拒绝错误：取自叶子模块 definition-availability（只依赖 plugin/registry 与 storage/db，
+// 无静态回边——与上方 isSessionRunning 的引入同理，不构成 im → agent → im 环）
+import { AgentUnavailableError } from '../agent/definition-availability';
 
 /** 进程内路由器最小契约（RouterService 的结构子集；避免直接依赖 agent 模块防循环引用） */
 interface SessionRouter {
@@ -317,7 +324,11 @@ function pickRoutingTarget(
   return members.find((m) => m.isLeader)?.instanceId ?? null;
 }
 
-/** sendUserMessage 返回：readOnly=true 表示会话全部成员失效（renderer 据此禁用输入） */
+/**
+ * sendUserMessage 返回：readOnly=true 表示会话没有可用成员——成员全部失效（被移出 ws）或
+ * 全部不可用（所属插件在本工作空间已停用，spec 2026-12-05-plugin-master-switch-agents §3.3(d)），
+ * renderer 据此禁用输入。判定单点 sessionMembersReadOnly。
+ */
 export interface SendUserMessageResult {
   readOnly: boolean;
 }
@@ -328,9 +339,14 @@ export interface SendUserMessageResult {
  * - 会话不存在直接抛错（调用方 IPC 层转 renderer 错误提示）
  * - P2P 广播与冲突检测均为非阻塞路径：失败不影响消息落库与路由
  * - 无 router（RouterService 未启动）或无目标（无 leader / 全失效）时跳过路由，消息仍落库
+ * - 目标不可用（所属插件在本工作空间已停用，spec 2026-12-05-plugin-master-switch-agents
+ *   §3.3(d)）：目标按既有规则在全成员里选（mention 优先 → leader）——
+ *     用户消息：不落库，在 insertMessage 之前抛 AgentUnavailableError；
+ *     系统 kickoff：不派发、不抛（记 warn），消息照常落库——只是兜底，启动 / 恢复在入口拒绝；
+ *     目标本来就选不出（无 leader）：行为不变，落库、不派发
  * - 首条用户消息落库后接线 applyFirstMessageTitle 截断占位（T8 命名服务，内部守卫
  *   仅占位态生效，重复调用不覆盖）
- * - 返回 readOnly：会话内有效成员数为 0（全部被移出 ws）时为 true（spec §7「会话只读」）
+ * - 返回 readOnly：会话内没有可用成员（全部被移出 ws，或全部不可用）时为 true（spec §7「会话只读」）
  */
 export async function sendUserMessage(input: {
   sessionId: string;
@@ -374,6 +390,19 @@ export async function sendUserMessage(input: {
   if (gated) {
     throw new Error('只读跟踪会话：操作经请求面板进行');
   }
+
+  // 选目标（mention 优先 → leader 接待，pickRoutingTarget）——提前到落库之前，只为做到零副作用：
+  // 目标不可用（所属插件在本工作空间已停用，spec 2026-12-05-plugin-master-switch-agents §3.3(d)）
+  // 的用户消息在这里拒绝，消息行一行不写。派发仍在落库之后（见下方派发段），落库后各钩子的顺序不变。
+  const members = getSessionMembersInfo(input.sessionId);
+  const target = pickRoutingTarget(members, input.mentionedInstanceIds ?? []);
+  const targetMember = target === null ? undefined : members.find((m) => m.instanceId === target);
+  if (targetMember?.unavailableReason != null && !input.systemKickoff) {
+    // 文案表「发消息」：目标是队长带「主 agent 」前缀，@ 到的非队长成员不带
+    const subject = targetMember.isLeader ? `主 agent「${targetMember.agentName}」` : `「${targetMember.agentName}」`;
+    throw new AgentUnavailableError(`${subject}所属插件在本工作空间已停用——启用插件后再发送，或 @ 一位可用成员`);
+  }
+  const targetUnavailable = targetMember?.unavailableReason != null;
 
   const msg = insertMessage({
     sessionId: input.sessionId,
@@ -440,10 +469,9 @@ export async function sendUserMessage(input: {
     }
   }
 
-  // 有效成员（JOIN 过滤失效）→ 选目标派发；全失效时 members 为空（readOnly）
-  const members = getSessionMembersInfo(input.sessionId);
-  const target = pickRoutingTarget(members, input.mentionedInstanceIds ?? []);
-  if (target) {
+  // 派发：目标与成员是落库前选好的（见上方选目标段）。能带着不可用目标走到这里的只有系统
+  // kickoff——用户消息已在落库前拒绝
+  if (target && !targetUnavailable) {
     if (router && !flushingPendingDispatches) {
       // routeUserChat.assignmentId：RouterService 现行契约字段（值即 instance_id），
       // 随 Task 9 路由改造一并更名。drain 进行中不入直路由（见
@@ -461,7 +489,6 @@ export async function sendUserMessage(input: {
       // 而非丢弃/直路由：推 renderer 占位气泡（agent「正在启动智能体」），
       // RouterService 就绪后由 router-bootstrap flush 补派发；drain 场景由
       // 在途循环按序消化。
-      const targetMember = members.find((m) => m.instanceId === target);
       enqueuePendingDispatch({
         sessionId: input.sessionId,
         assignmentId: target,
@@ -479,8 +506,17 @@ export async function sendUserMessage(input: {
         queued: pendingCountOf(input.sessionId),
       });
     }
+  } else if (target) {
+    // 系统 kickoff 的目标不可用：消息照常落库，但不派发、不抛（记 warn 留痕）。这只是兜底——
+    // 启动 / 恢复两条路径在入口拒绝（设计 2026-12-05-plugin-master-switch-agents R20），执行器也跳过
+    logger.warn('系统 kickoff 的路由目标不可用（所属插件在本工作空间已停用），跳过派发', {
+      sessionId: input.sessionId,
+      target,
+      unavailableReason: targetMember?.unavailableReason,
+      sourceTaskId: input.sourceTaskId ?? null,
+    });
   }
-  return { readOnly: members.length === 0 };
+  return { readOnly: sessionMembersReadOnly(members) };
 }
 
 /** 推送 SQLite MessageRow 到 renderer（与 im:message 载荷形状对齐，跨 IPC 一致） */

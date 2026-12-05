@@ -34,8 +34,23 @@ import {
   deleteSessionOp,
   getSessionsForWorkspace,
   getSessionMembersInfo,
+  sessionMembersReadOnly,
+  type SessionMemberInfo,
 } from '../../src/main/im/session-ops';
 import { createTeam, setLeader, addTeamMember, listTeams } from '../../src/main/agent/team';
+import { AgentUnavailableError } from '../../src/main/agent/definition-availability';
+import { setPluginEnabled } from '../../src/main/plugin/registry';
+// 插件总闸用例的种子（文件末尾「会话类入口」一组）：插件行 / 启停行 / 定义 / 成员取 Task 1 夹具；
+// 夹具的 seedMember 与本文件同名的既有 seed 形参不同（本文件的带 db 与 agentUserId），别名区分
+import {
+  AV,
+  seedWorkspaces,
+  seedProvider,
+  seedPluginWithEnablement,
+  seedPluginAgentDef,
+  seedCustomDef,
+  seedMember as seedGateMember,
+} from '../agent/availability-fixture';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-session-ops-${Date.now()}`);
 
@@ -467,5 +482,204 @@ describe('createCollabSession（spec §4.4）', () => {
     expect(() =>
       createCollabSession('ws-nope', null, { type: 'agent', instanceId: 'inst7' }),
     ).toThrow('未找到 workspace');
+  });
+});
+
+// === 插件总闸：会话类入口（计划 2026-12-05-plugin-master-switch-agents Task 5；设计
+// docs/specs/2026-12-05-plugin-master-switch-agents-design.md §3.3(a)(b)、R10 / R11）===
+// 回归锁：所属插件在本工作空间已停用的插件智能体——
+//   - createCollabSession：agent 目标 → 拒绝；members 目标含不可用成员（不论是否主 agent）→
+//     整笔拒绝（R11：不悄悄剔除）；team 目标队长不可用 → 拒绝，非队长不可用 → 剔除后建。
+//     文案全等，拒绝零建会副作用（sessions / session_members 都没有行）
+//   - createQuickSession：默认智能体不可用 → NoDefaultAgentError（与未设置同一出口，走现有引导）
+//   - sessionMembersReadOnly：空 / 全不可用 → true；有可用成员 → false
+//   - 反向对照：插件启用后同一个智能体照常建会（防「判定恒不可用」式误伤）
+// 世界：本文件的 ws1 + 夹具（availability-fixture）的插件行 / 启停行 / 定义 / 成员；插件 pg 在 ws1 停用。
+describe('会话类入口对不可用的插件智能体（2026-12-05 插件总闸）', () => {
+  /** inst-x：插件 pg 自带的智能体 X（ws1 里不可用）；inst-y：自定义智能体 Y（可用） */
+  const X = 'inst-x';
+  const Y = 'inst-y';
+
+  /**
+   * 种世界：本文件的 ws1 + 插件 pg（在 ws1 停用）+ 插件智能体定义 X / 自定义定义 Y + 两个成员。
+   * 夹具的 seedPluginWithEnablement 固定写 ws-on / ws-off 的启停行（对工作空间有外键），
+   * 所以先把这两个工作空间种进来，再用生产门面 setPluginEnabled 让插件在 ws1 停用。
+   */
+  function seedPluginGateWorld(): void {
+    const db = getDb();
+    seedWorkspace(db, 'ws1');
+    seedWorkspaces([AV.wsOn, AV.wsOff]);
+    seedProvider();
+    seedPluginWithEnablement();
+    setPluginEnabled(AV.pluginId, 'ws1', false);
+    seedPluginAgentDef(AV.pluginDef, 'X');
+    seedCustomDef(AV.customDef, 'Y');
+    seedGateMember(X, 'ws1', AV.pluginDef);
+    seedGateMember(Y, 'ws1', AV.customDef);
+  }
+
+  /** 取一次调用抛出的错误（没抛返回 undefined）——错误类型与文案全等分开断言用 */
+  function errorOf(call: () => unknown): unknown {
+    try {
+      call();
+      return undefined;
+    } catch (e) {
+      return e;
+    }
+  }
+
+  /** 拒绝的零副作用面：sessions 与 session_members 都没有行 */
+  function expectNoSessionRows(): void {
+    const db = getDb();
+    expect(db.prepare('SELECT id FROM sessions').all()).toEqual([]);
+    expect(db.prepare('SELECT session_id FROM session_members').all()).toEqual([]);
+  }
+
+  it('协作会话 agent 目标不可用 → 拒绝，不建会话', () => {
+    seedPluginGateWorld();
+
+    const err = errorOf(() => createCollabSession('ws1', '不可用', { type: 'agent', instanceId: X }));
+
+    // toThrow(字符串) 只做子串匹配——文案逐字在这里做全等
+    expect(err).toBeInstanceOf(AgentUnavailableError);
+    expect((err as Error).message).toBe('「X」所属插件在本工作空间已停用，不能作为会话成员');
+    expectNoSessionRows();
+
+    // 对照：插件启用后同一个目标照常建会
+    setPluginEnabled(AV.pluginId, 'ws1', true);
+    const row = createCollabSession('ws1', '可用', { type: 'agent', instanceId: X });
+    expect(getSessionMembersInfo(row.id)).toMatchObject([
+      { instanceId: X, isLeader: true, unavailableReason: null },
+    ]);
+  });
+
+  it('agent 目标的成员行不在：照旧被外键拦下（不是插件那句），零建会副作用', () => {
+    seedPluginGateWorld();
+
+    // 这条分支的存在性一直由外键兜底——闸只管「成员行在但不可用」，不改既有报错
+    const err = errorOf(() => createCollabSession('ws1', null, { type: 'agent', instanceId: 'inst-nope' }));
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toMatch(/FOREIGN KEY constraint failed/);
+    expect(err).not.toBeInstanceOf(AgentUnavailableError);
+    expectNoSessionRows();
+  });
+
+  it('协作会话 members 目标含不可用成员 → 整笔拒绝', () => {
+    seedPluginGateWorld();
+    // 第二个插件智能体 Z（同属停用插件 pg）——锁「名字取第一个不可用的成员」
+    const Z = 'inst-z';
+    seedPluginAgentDef('plugin:pg:z', 'Z');
+    seedGateMember(Z, 'ws1', 'plugin:pg:z');
+
+    // 非队长成员不可用（主 agent Y 可用）→ 整笔拒绝，不是剔除后建（R11）
+    const err = errorOf(() =>
+      createCollabSession('ws1', null, { type: 'members', instanceIds: [Y, X, Z], leaderInstanceId: Y }),
+    );
+    expect(err).toBeInstanceOf(AgentUnavailableError);
+    // X 与 Z 都不可用：名字取所选成员里第一个不可用的
+    expect((err as Error).message).toBe('「X」所属插件在本工作空间已停用，不能作为会话成员');
+
+    // 主 agent 不可用 → 同样拒绝
+    const errLeader = errorOf(() =>
+      createCollabSession('ws1', null, { type: 'members', instanceIds: [X, Y], leaderInstanceId: X }),
+    );
+    expect(errLeader).toBeInstanceOf(AgentUnavailableError);
+    expect((errLeader as Error).message).toBe('「X」所属插件在本工作空间已停用，不能作为会话成员');
+
+    // 所选次序反过来：第一个不可用的是 Z
+    const errZ = errorOf(() =>
+      createCollabSession('ws1', null, { type: 'members', instanceIds: [Z, X, Y], leaderInstanceId: Y }),
+    );
+    expect((errZ as Error).message).toBe('「Z」所属插件在本工作空间已停用，不能作为会话成员');
+
+    // 三次都零建会副作用
+    expectNoSessionRows();
+  });
+
+  it('协作会话 team 目标：队长不可用 → 拒绝；非队长不可用 → 剔除后建', () => {
+    seedPluginGateWorld();
+
+    // 队长 X 不可用 → 拒绝（团队那句，T = 团队名）
+    const ledByX = createTeam('ws1', '甲队', '👥', [X, Y], X);
+    const err = errorOf(() => createCollabSession('ws1', null, { type: 'team', teamId: ledByX.id }));
+    expect(err).toBeInstanceOf(AgentUnavailableError);
+    expect((err as Error).message).toBe('团队「甲队」的队长所属插件在本工作空间已停用，无法创建会话');
+    expectNoSessionRows();
+
+    // 队长 Y 可用、非队长 X 不可用 → 剔除 X 后建：会话成员只有队长
+    const ledByY = createTeam('ws1', '乙队', '👥', [Y, X], Y);
+    const row = createCollabSession('ws1', '乙队会话', { type: 'team', teamId: ledByY.id });
+    const members = getSessionMembersInfo(row.id);
+    expect(members.map((m) => m.instanceId)).toEqual([Y]);
+    expect(members[0]).toMatchObject({ isLeader: true, unavailableReason: null });
+    // 会话照常挂团队；团队自身的成员关系不动（只剔除会话成员，不改团队）
+    expect(row.teamId).toBe(ledByY.id);
+    const teamAfter = listTeams('ws1').find((t) => t.id === ledByY.id);
+    expect(teamAfter?.members.map((m) => m.instanceId).sort()).toEqual([X, Y].sort());
+  });
+
+  it('快速会话：默认智能体不可用 → NoDefaultAgentError', () => {
+    seedPluginGateWorld();
+    getDb().prepare('UPDATE workspaces SET default_agent_instance_id = ? WHERE id = ?').run(X, 'ws1');
+
+    const err = errorOf(() => createQuickSession('ws1'));
+    expect(err).toBeInstanceOf(NoDefaultAgentError);
+    // 与「未设置默认智能体」同一出口：code 与 message 子串契约不变（renderer 据此走引导弹窗）
+    expect((err as NoDefaultAgentError).code).toBe('NO_DEFAULT_AGENT');
+    expect((err as Error).message).toContain('NO_DEFAULT_AGENT');
+    expectNoSessionRows();
+
+    // 对照：插件启用后同一个默认智能体照常建快速会话
+    setPluginEnabled(AV.pluginId, 'ws1', true);
+    const row = createQuickSession('ws1');
+    expect(getSessionMembersInfo(row.id)).toMatchObject([{ instanceId: X, isLeader: true }]);
+  });
+
+  it('sessionMembersReadOnly：空 → true；全不可用 → true；有可用成员 → false', () => {
+    /** 最小合法成员行；over 覆写个别字段 */
+    const member = (over: Partial<SessionMemberInfo> = {}): SessionMemberInfo => ({
+      instanceId: 'i',
+      agentName: 'A',
+      iconEmoji: '',
+      lastRunning: true,
+      isLeader: false,
+      vision: false,
+      unavailableReason: null,
+      ...over,
+    });
+    const off = { unavailableReason: 'plugin_disabled' } as const;
+
+    // 空（成员全部失效，既有只读源）→ true
+    expect(sessionMembersReadOnly([])).toBe(true);
+    // 全不可用 → true
+    expect(sessionMembersReadOnly([member(off)])).toBe(true);
+    expect(sessionMembersReadOnly([member(off), member({ instanceId: 'j', ...off })])).toBe(true);
+    // 有可用成员 → false（可用的排第几、是不是队长都一样）
+    expect(sessionMembersReadOnly([member()])).toBe(false);
+    expect(sessionMembersReadOnly([member(off), member({ instanceId: 'j' })])).toBe(false);
+    expect(sessionMembersReadOnly([member({ instanceId: 'j', isLeader: true }), member(off)])).toBe(false);
+    // 旧载荷 / 存量夹具不带该键：缺省 = 可用
+    const legacy: SessionMemberInfo = {
+      instanceId: 'l', agentName: 'L', iconEmoji: '', lastRunning: false, isLeader: true, vision: false,
+    };
+    expect(sessionMembersReadOnly([legacy])).toBe(false);
+  });
+
+  it('sessionMembersReadOnly 接真库成员：成员全部不可用的会话只读，插件启用后解除', () => {
+    seedPluginGateWorld();
+    // 泛化入口建的会话不过闸——拿来放一个只有不可用成员的会话
+    const onlyX = createSession({ workspaceId: 'ws1', title: '只有 X', memberInstanceIds: [X] });
+    const withY = createSession({ workspaceId: 'ws1', title: '带 Y', memberInstanceIds: [X, Y] });
+
+    // 前提自检：X 不可用、Y 可用（判定每次现算，取自 getSessionMembersInfo）
+    expect(getSessionMembersInfo(onlyX.id).map((m) => m.unavailableReason)).toEqual(['plugin_disabled']);
+    expect(getSessionMembersInfo(withY.id).map((m) => m.unavailableReason)).toEqual(['plugin_disabled', null]);
+
+    expect(sessionMembersReadOnly(getSessionMembersInfo(onlyX.id))).toBe(true);
+    expect(sessionMembersReadOnly(getSessionMembersInfo(withY.id))).toBe(false);
+
+    // 启用插件：同一个会话不再只读
+    setPluginEnabled(AV.pluginId, 'ws1', true);
+    expect(sessionMembersReadOnly(getSessionMembersInfo(onlyX.id))).toBe(false);
   });
 });

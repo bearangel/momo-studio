@@ -13,6 +13,10 @@
 //     可接管）；用户实名配 title_auto=0（永不自动改名）。
 //   - getSessionMembersInfo 三表 JOIN（session_members/workspace_agent_members +
 //     agent_definitions）；isLeader 读 session_members.is_leader 建会快照（spec §3.3）。
+//   - 插件总闸（spec 2026-12-05-plugin-master-switch-agents §3.3）：所属插件在本工作空间已停用的
+//     插件智能体进不了快速 / 协作会话（入口拒绝、零建会副作用）；判定只有一个入口
+//     （agent/definition-availability——这里要么直接调它，要么读它附在成员行上的
+//     unavailableReason，不另写一份）。
 //
 // v25 过渡态：workspaces.team_session_id 已退役，deleteSessionOp 的团队会话保护
 // 待后续 task 按新会话模型（spec §4.4）重接。
@@ -33,9 +37,11 @@ import { getWorkspace } from '../workspace/crud';
 import { listTeams } from '../agent/team';
 // listMembers 取自只读叶子模块 agent-queries（断环先例见该文件头注：
 // 叶子不反向依赖 crud，故此处引入不构成 im → agent → im 环）
-import { listMembers } from '../agent/agent-queries';
+import { listMembers, getMemberByInstanceId } from '../agent/agent-queries';
 import {
+  AgentUnavailableError,
   agentUnavailableReason,
+  memberUnavailableReason,
   type AgentUnavailableReason,
 } from '../agent/definition-availability';
 import { resolveVisionCapability } from '../agent/spawn-helpers';
@@ -203,12 +209,17 @@ export function createSession(input: {
 /**
  * 快速会话（spec §4.4）：workspace 默认 agent 单成员直达。
  * - 无默认 agent → NoDefaultAgentError（renderer 弹一次性选择/引导）
+ * - 默认 agent 不可用（所属插件在本工作空间已停用，spec 2026-12-05-plugin-master-switch-agents
+ *   §3.3）→ 同一个 NoDefaultAgentError：与「未设置」同一出口，走现有的选择 / 引导，零建会副作用
  * - title='新会话' + title_auto=1；唯一成员 is_leader=1（接待判定）
  */
 export function createQuickSession(workspaceId: string): SessionRow {
   const ws = getWorkspace(workspaceId);
   if (!ws) throw new Error(`未找到 workspace: ${workspaceId}`);
   if (!ws.defaultAgentInstanceId) throw new NoDefaultAgentError(workspaceId);
+  if (memberUnavailableReason(ws.defaultAgentInstanceId) !== null) {
+    throw new NoDefaultAgentError(workspaceId);
+  }
 
   return insertSessionWithMembers({
     workspaceId,
@@ -218,6 +229,11 @@ export function createQuickSession(workspaceId: string): SessionRow {
     members: [{ instanceId: ws.defaultAgentInstanceId, isLeader: true }],
     sessionType: 'quick',
   });
+}
+
+/** 协作会话拒绝文案（文案表「协作会话」，spec 2026-12-05-plugin-master-switch-agents）；name = 成员显示名 */
+function unavailableCollabMemberMessage(name: string): string {
+  return `「${name}」所属插件在本工作空间已停用，不能作为会话成员`;
 }
 
 /**
@@ -230,6 +246,11 @@ export function createQuickSession(workspaceId: string): SessionRow {
  * - title 留空（null/空白）→ 占位标题 + title_auto=1；用户命名 → title_auto=0
  * - opts.kind：会话 kind 覆写（缺省 'chat'）——M5.3 外派团队执行会话用
  *   'task_execution'（与本地任务执行会话同 kind 口径）
+ * - 插件总闸（spec 2026-12-05-plugin-master-switch-agents §3.3，R11）：所属插件在本工作空间已
+ *   停用的插件智能体不能成为会话成员——agent 目标不可用 → 拒绝；members 目标里有不可用成员
+ *   （不论是否主 agent）→ 整笔拒绝（不悄悄剔除：用户明确选了这几个）；team 目标队长不可用 →
+ *   拒绝，非队长成员不可用 → 剔除后再建（团队的成员关系跨启停长期存在，不剔除就没法给
+ *   「含一个停用插件智能体的团队」建会话）。拒绝都发生在 insertSessionWithMembers 之前
  */
 export function createCollabSession(
   workspaceId: string,
@@ -247,16 +268,31 @@ export function createCollabSession(
   // 团队归属（2026-12-01 团队作用域设计）：只有从团队建的会话挂团队，其余为 NULL。
   let teamId: string | null = null;
   if (target.type === 'agent') {
+    // 按实例查成员：这条分支既有的存在性由外键兜底（不校验所属工作空间），成员行不在
+    // （查不到）就不判，照旧走到外键报错
+    const targetMember = getMemberByInstanceId(target.instanceId);
+    if (targetMember?.unavailableReason != null) {
+      throw new AgentUnavailableError(unavailableCollabMemberMessage(targetMember.agentName));
+    }
     members = [{ instanceId: target.instanceId, isLeader: true }];
   } else if (target.type === 'members') {
     // 校验顺序（spec 2026-10-22 §5.2）：先去重 → 空列表 → leader 越集 → 成员存在性
     const ids = [...new Set(target.instanceIds)];
     if (ids.length === 0) throw new Error('会话目标不能为空：请至少选择一个 agent');
     if (!ids.includes(target.leaderInstanceId)) throw new Error('主 agent 必须是所选成员之一');
-    const validIds = new Set(listMembers(workspaceId).map((m) => m.instanceId));
+    const wsMembers = listMembers(workspaceId);
+    const validIds = new Set(wsMembers.map((m) => m.instanceId));
     const invalid = ids.find((id) => !validIds.has(id));
     if (invalid !== undefined) {
       throw new Error(`成员不存在或不属于当前工作空间：${invalid}`);
+    }
+    // 整笔拒绝；文案里的名字取所选次序里第一个不可用的成员
+    const memberById = new Map(wsMembers.map((m) => [m.instanceId, m]));
+    for (const id of ids) {
+      const m = memberById.get(id);
+      if (m?.unavailableReason != null) {
+        throw new AgentUnavailableError(unavailableCollabMemberMessage(m.agentName));
+      }
     }
     // leader 唯一（ids 已去重 → 恰一条 isLeader=true），其余成员 is_leader=0
     members = ids.map((id) => ({ instanceId: id, isLeader: id === target.leaderInstanceId }));
@@ -266,10 +302,14 @@ export function createCollabSession(
     if (team.members.length === 0) {
       throw new Error(`团队 ${team.name} 无成员，无法创建会话`);
     }
-    members = team.members.map((m) => ({
-      instanceId: m.instanceId,
-      isLeader: m.instanceId === team.leaderInstanceId,
-    }));
+    // 队长不可用 → 拒绝（队长恒在成员集内，剔除后至少还剩队长）
+    const leader = team.members.find((m) => m.instanceId === team.leaderInstanceId);
+    if (leader?.unavailableReason != null) {
+      throw new AgentUnavailableError(`团队「${team.name}」的队长所属插件在本工作空间已停用，无法创建会话`);
+    }
+    members = team.members
+      .filter((m) => m.instanceId === team.leaderInstanceId || m.unavailableReason == null)
+      .map((m) => ({ instanceId: m.instanceId, isLeader: m.instanceId === team.leaderInstanceId }));
     teamId = team.id;
   }
 
@@ -428,4 +468,14 @@ export function getSessionMembersInfo(sessionId: string): SessionMemberInfo[] {
         : false,
     unavailableReason: agentUnavailableReason(r.agent_definition_id, r.workspace_id),
   }));
+}
+
+/**
+ * 会话成员是否全部不可用（spec 2026-12-05-plugin-master-switch-agents §3.3(d)，R10）：
+ * 没有成员（既有的「成员全部失效」）或每个成员都不可用 → true。
+ * 只读判定的单点：sendUserMessage 的返回值用它；渲染层有同名判定，契约测试读本函数源码比对——
+ * 改这里的表达式要同步那边。
+ */
+export function sessionMembersReadOnly(members: readonly SessionMemberInfo[]): boolean {
+  return members.length === 0 || members.every((m) => m.unavailableReason != null);
 }
