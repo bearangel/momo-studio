@@ -25,6 +25,7 @@
 // 箭头 / 叉号 / 候选点击零副作用、下拉不渲染——不借 fieldset）。
 // 任务 14b：分类可选清（allowClear + onClear），选了想改回「不分类」不用关弹窗重填。
 import { useEffect, useRef, useState, type ChangeEvent } from 'react';
+import { FolderOpen } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import { Button } from '../ui/Button';
 import { Dialog } from '../ui/Dialog';
@@ -140,11 +141,12 @@ export function UploadSkillDialog({ onClose, onSuccess }: Props) {
           <label className="text-sm text-secondary">Skill 压缩包（.zip）</label>
           <div className="flex gap-2 items-center">
             <Button
-              variant="ghost"
+              variant="secondary"
               type="button"
               onClick={handlePick}
               disabled={lockAll}
             >
+              <FolderOpen size={14} strokeWidth={1.75} aria-hidden />
               选择文件...
             </Button>
             <span className="text-sm text-tertiary truncate flex-1">

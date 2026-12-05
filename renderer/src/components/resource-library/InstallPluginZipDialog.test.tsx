@@ -84,4 +84,14 @@ describe('InstallPluginZipDialog', () => {
     render(<InstallPluginZipDialog onClose={vi.fn()} onSuccess={vi.fn()} />);
     expect(screen.getByRole('button', { name: '安装' })).toBeDisabled();
   });
+
+  // ── R-F1（2026-12-05 验收反馈）：文件选择按钮改描边 + 文件夹图标 ──
+  it('「选择文件...」是描边按钮并带文件夹图标（验收反馈 R-F1）', () => {
+    render(<InstallPluginZipDialog onClose={vi.fn()} onSuccess={vi.fn()} />);
+    const pick = screen.getByRole('button', { name: '选择文件...' });
+    expect(pick).toHaveClass('border', 'border-accent-500');
+    expect(pick.querySelector('svg.lucide-folder-open')).not.toBeNull();
+    // 隐藏的文件 input 仍按可访问名可定位（既有用例依赖它）
+    expect(screen.getByLabelText('选择文件')).toBeInTheDocument();
+  });
 });

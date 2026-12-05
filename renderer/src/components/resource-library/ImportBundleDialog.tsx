@@ -14,6 +14,7 @@
 // 约束：解析 / 导入进行中禁用全部可交互元素（防双击），Esc / 遮罩关闭锁死；
 // 换文件即复位回阶段一（需重新解析）；失败红字留在弹窗。
 import { useRef, useState, type ChangeEvent } from 'react';
+import { FolderOpen } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import { Button } from '../ui/Button';
 import { Dialog } from '../ui/Dialog';
@@ -130,11 +131,12 @@ export function ImportBundleDialog({ onClose, onSuccess }: Props) {
           <label className="text-sm text-secondary">MCP 包文件（.dxt / .mcpb / .zip）</label>
           <div className="flex gap-2 items-center">
             <Button
-              variant="ghost"
+              variant="secondary"
               type="button"
               onClick={() => inputRef.current?.click()}
               disabled={lockAll}
             >
+              <FolderOpen size={14} strokeWidth={1.75} aria-hidden />
               选择文件...
             </Button>
             <span className="text-sm text-tertiary truncate flex-1">

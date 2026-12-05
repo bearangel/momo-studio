@@ -2,6 +2,7 @@
 // 导入 Agent YAML（spec §4.1）——复用现有 agent.createFromYaml 通道
 // （manifest 解析+校验+落库一体；校验错误含字段名，内联展示不关弹窗）。
 import { useRef, useState, type ChangeEvent } from 'react';
+import { FolderOpen } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import { Button } from '../ui/Button';
 import { Dialog } from '../ui/Dialog';
@@ -63,7 +64,8 @@ export function ImportAgentYamlDialog({ onClose, onSuccess }: Props) {
         <div className="flex flex-col gap-1">
           <label className="text-sm text-secondary">Agent manifest 文件（.yaml / .yml）</label>
           <div className="flex gap-2 items-center">
-            <Button variant="ghost" type="button" onClick={() => inputRef.current?.click()} disabled={importing}>
+            <Button variant="secondary" type="button" onClick={() => inputRef.current?.click()} disabled={importing}>
+              <FolderOpen size={14} strokeWidth={1.75} aria-hidden />
               选择文件...
             </Button>
             <span className="text-sm text-tertiary truncate flex-1">{file ? file.name : '未选择文件'}</span>

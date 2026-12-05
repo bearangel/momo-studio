@@ -4,6 +4,7 @@
 // structured clone 会损坏，主进程侧归一）。成功即自动关闭（反馈走 View 层横幅）；
 // 校验失败错误逐条内联展示不关弹窗。
 import { useRef, useState, type ChangeEvent } from 'react';
+import { FolderOpen } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { Button } from '../ui/Button';
@@ -69,11 +70,12 @@ export function InstallPluginZipDialog({ onClose, onSuccess }: Props) {
           <label className="text-sm text-secondary">插件包（.zip）</label>
           <div className="flex gap-2 items-center">
             <Button
-              variant="ghost"
+              variant="secondary"
               type="button"
               onClick={() => inputRef.current?.click()}
               disabled={installing}
             >
+              <FolderOpen size={14} strokeWidth={1.75} aria-hidden />
               选择文件...
             </Button>
             <span className="text-sm text-tertiary truncate flex-1">
