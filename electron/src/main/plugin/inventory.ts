@@ -3,6 +3,9 @@
 // 插件明细组件清单（spec 2026-10-21 §9②）：MCP / 工具 / skill / agent / 面板 /
 // service / config 七面只读展示。missing 态容错（各数组空，不 throw——坏一行
 // 不崩明细）；「谁在用」反查不做（YAGNI）。
+// 2026-12-05 插件总闸设计 R7：清单是展示面，不按工作空间启停过滤——工具组取
+// listAssembledToolDefs 时显式带上停用插件，与 MCP / skill / agent 三组口径一致
+//（那三组读库与目录，本就不看启停）。只有这里放开；装配面的调用不传该选项。
 import { getPlugin } from './registry';
 import { resolvePluginRoot, listAllPluginSkills } from './assembly';
 import { listAssembledToolDefs } from './tool-catalog';
@@ -38,7 +41,7 @@ export function getPluginDetail(pluginId: string, workspaceId?: string): PluginD
 
   const tools =
     root !== null
-      ? listAssembledToolDefs(workspaceId ?? '')
+      ? listAssembledToolDefs(workspaceId ?? '', { includeDisabledPlugins: true })
           .filter((t) => t.pluginId === pluginId)
           .map((t) => ({ fullName: t.fullName, description: t.description, pluginName: t.pluginName }))
       : [];

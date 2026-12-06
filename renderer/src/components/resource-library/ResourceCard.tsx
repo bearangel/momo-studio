@@ -207,9 +207,11 @@ export function ResourceCard({
       {/* 底栏：左状态标记簇 + 右操作簇（mt-auto 锚底） */}
       <span className="mt-auto flex flex-wrap items-center gap-1">
         {/* ── 左：状态标记 ─────────────────────────────────────────── */}
-        {/* plugin 源卡（mcp/skill/agent）：来源插件在当前 ws 停用——管理面保留卡+徽标（矩阵 C7） */}
+        {/* plugin 源卡（mcp/skill/agent）：来源插件在当前 ws 停用——管理面保留卡+徽标（矩阵 C7）。
+            2026-12-05 插件总闸设计：徽标统一 warning 档（与详情面板的「插件已停用」同色），
+            且停用态只留这一个标记——下方的「已安装」不渲染 */}
         {item.pluginDisabled && (
-          <span className="text-xs px-2 py-0.5 rounded-full bg-surface-3 text-tertiary">插件已停用</span>
+          <span className="text-xs px-2 py-0.5 rounded-full bg-status-warning-tint text-status-warning">插件已停用</span>
         )}
         {/* 插件启停面（spec 2026-10-21 §9①）：恒显徽标（当前 ws 视角） */}
         {item.type === 'plugin' && item.plugin && (
@@ -231,12 +233,15 @@ export function ResourceCard({
           </span>
         )}
         {/* 已安装静态标记：installed 且不可删的 builtin 非 agent 项（随应用分发语义）。
-            mcp DB 行派生项在停用态改显「已停用」（warning，组⑤；D5 措辞统一） */}
+            mcp DB 行派生项在停用态改显「已停用」（warning，组⑤；D5 措辞统一）。
+            来源插件在当前工作空间停用的 plugin 源行不显示——只剩上方的「插件已停用」
+            （2026-12-05 插件总闸设计 R13） */}
         {item.mcp && !item.mcp.enabled ? (
           <span className="inline-flex items-center gap-1 text-xs text-status-warning">已停用</span>
         ) : (
           item.installed &&
           !item.removable &&
+          !item.pluginDisabled &&
           !(item.type === 'agent' && item.source === 'builtin') && (
             <span className="inline-flex items-center gap-1 text-xs text-status-success">
               <Check size={12} strokeWidth={1.75} aria-hidden />

@@ -154,6 +154,37 @@ describe('buildPluginToolRefs', () => {
     expect(refs).toHaveLength(1);
     expect(refs[0]!.modulePaths).toEqual([]);
   });
+
+  // 插件总闸设计 R7（2026-12-05）：includeDisabled 是给插件详情（展示面）留的口子——
+  // 缺省口径（spawn 装配链 / 已知工具名 / 授权过滤）不变，仍只认本工作空间启用的插件。
+  it('includeDisabled：停用插件的 ref 照常产出（缺省仍为空）；dev 目录消失 / 坏 manifest 照旧跳过', () => {
+    const root = mkPluginTree('cg');
+    upsertPlugin(mkRec('cg', root));
+    setPluginEnabled('cg', 'ws1', true);
+    setPluginEnabled('cg', 'ws2', true);
+    setPluginEnabled('cg', 'ws1', false);
+    // 缺省口径：ws1 停用 → 空（不传 / 空对象 / 显式 false 三种写法一致）
+    expect(buildPluginToolRefs('ws1')).toHaveLength(0);
+    expect(buildPluginToolRefs('ws1', {})).toHaveLength(0);
+    expect(buildPluginToolRefs('ws1', { includeDisabled: false })).toHaveLength(0);
+    // 展示面口径：显式放开
+    const refs = buildPluginToolRefs('ws1', { includeDisabled: true });
+    expect(refs).toHaveLength(1);
+    expect(refs[0]!.pluginId).toBe('cg');
+    expect(refs[0]!.rootDir).toBe(root);
+    expect(refs[0]!.modulePaths).toEqual([path.join(root, 'tools', 'main.js')]);
+    // 启用的工作空间不受选项影响（不多不少）
+    expect(buildPluginToolRefs('ws2', { includeDisabled: true })).toHaveLength(1);
+
+    // 放开启停过滤后，装配不了的行由本函数自己挡住——不进 ref
+    //（dev 目录消失：listPlugins 读路径标 missing → 根目录解析为 null）
+    upsertPlugin(
+      mkRec('gone', mkPluginTree('gone'), { source: 'dev', sourcePath: path.join(tmpRoot, 'nope') }),
+    );
+    upsertPlugin(mkRec('broken', mkPluginTree('broken'), { manifestJson: '{not json' }));
+    expect(buildPluginToolRefs('ws1', { includeDisabled: true }).map((r) => r.pluginId)).toEqual(['cg']);
+    expect(buildPluginToolRefs('ws1')).toHaveLength(0);
+  });
 });
 
 describe('buildPluginSkillRefs', () => {

@@ -31,32 +31,46 @@ interface ResolvedPlugin {
   };
 }
 
-function enabledPlugins(workspaceId: string): ResolvedPlugin[] {
+/** 可装配的插件行（不看启停）：根目录解析（missing 态 / dev 目录消失 → 跳过）+
+ *  清单解析（坏 manifest 行跳过，P1 resources.ts 同款降级） */
+function resolvablePlugins(): ResolvedPlugin[] {
   const out: ResolvedPlugin[] = [];
   for (const rec of listPlugins()) {
-    if (!isPluginEnabled(rec.id, workspaceId)) continue;
     const root = resolvePluginRoot(rec);
     if (root === null) continue;
     let manifest: ResolvedPlugin['manifest'];
     try {
       manifest = JSON.parse(rec.manifestJson) as ResolvedPlugin['manifest'];
     } catch {
-      continue; // 坏 manifest 行跳过（P1 resources.ts 同款降级）
+      continue;
     }
     out.push({ rec, root, manifest });
   }
   return out;
 }
 
-/** 启用插件的工具装配快照（components.tools 顶层 .js，非递归）。
+/** 本工作空间启用的插件（装配面口径：停用的插件不参与） */
+function enabledPlugins(workspaceId: string): ResolvedPlugin[] {
+  return resolvablePlugins().filter(({ rec }) => isPluginEnabled(rec.id, workspaceId));
+}
+
+/** 插件工具装配快照（components.tools 顶层 .js，非递归）。
  *  工作空间维度 v1.1（spec §4.2/§4.4）：ref 附带工作区上下文（id + directoryPath，
- *  workspaces 行缺失时 undefined——存量容错）；multi 插件的 config 合并 workspace 层 */
-export function buildPluginToolRefs(workspaceId: string): PluginToolRef[] {
+ *  workspaces 行缺失时 undefined——存量容错）；multi 插件的 config 合并 workspace 层。
+ *  缺省只含本工作空间启用的插件——spawn 装配面、授权过滤、已知工具名与
+ *  plugin:listAssembledTools（选择类界面的数据源）都是这个口径，调用时不传 opts。
+ *  opts.includeDisabled 为真时放开启停过滤，只给插件详情的只读清单用
+ *  （2026-12-05 插件总闸设计 R7：详情四组组件都不按启停过滤）。 */
+export function buildPluginToolRefs(
+  workspaceId: string,
+  opts?: { includeDisabled?: boolean },
+): PluginToolRef[] {
   const wsRow = getDb()
     .prepare('SELECT id, directory_path FROM workspaces WHERE id = ?')
     .get(workspaceId) as { id: string; directory_path: string } | undefined;
   const workspace = wsRow ? { id: wsRow.id, directoryPath: wsRow.directory_path } : undefined;
-  return enabledPlugins(workspaceId).flatMap(({ rec, root, manifest }) => {
+  const plugins = opts?.includeDisabled === true ? resolvablePlugins() : enabledPlugins(workspaceId);
+  return plugins.flatMap(({ rec, root, manifest }) => {
     const toolsDirRel = manifest.components?.tools;
     if (typeof toolsDirRel !== 'string') return [];
     const toolsDir = path.resolve(root, toolsDirRel);

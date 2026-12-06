@@ -4,6 +4,8 @@
 // 取静态 name/description 供 agent 配置 UI 渲染。装了即信模型下主进程持模块与
 // service 同权限级；坏模块跳过不拖垮（P1 resources 同款降级）。
 // 无显式缓存——createRequire 进程级缓存天然去重，智能体配置弹窗打开频度下成本可忽略。
+// 2026-12-05 插件总闸设计 R7：带 includeDisabledPlugins 时（仅插件详情用），停用插件的
+// 工具模块同样会被实例化——只为取 name/description（桩 ctx：配置为空、service 拒绝）。
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { buildPluginToolRefs } from './assembly';
@@ -28,8 +30,14 @@ const STUB_CTX: PluginToolCtx = {
   callService: () => Promise.reject(new Error('工具目录探测不可调用 service')),
 };
 
-/** 当前工作区装配的插件工具清单（enabled 过滤沿用 buildPluginToolRefs 装配面） */
-export function listAssembledToolDefs(workspaceId: string): PluginToolInfo[] {
+/** 当前工作区装配的插件工具清单（缺省只含启用插件——enabled 过滤沿用 buildPluginToolRefs
+ *  装配面；IPC plugin:listAssembledTools 走的就是它，选择类界面不得出现已停用插件的工具）。
+ *  opts.includeDisabledPlugins 为真时放开启停过滤，只给插件详情的只读清单用
+ *  （2026-12-05 插件总闸设计 R7）。 */
+export function listAssembledToolDefs(
+  workspaceId: string,
+  opts?: { includeDisabledPlugins?: boolean },
+): PluginToolInfo[] {
   const nameByPlugin = new Map<string, string>();
   for (const rec of listPlugins()) {
     try {
@@ -39,7 +47,10 @@ export function listAssembledToolDefs(workspaceId: string): PluginToolInfo[] {
     }
   }
   const out: PluginToolInfo[] = [];
-  for (const ref of buildPluginToolRefs(workspaceId)) {
+  for (const ref of buildPluginToolRefs(
+    workspaceId,
+    opts?.includeDisabledPlugins === true ? { includeDisabled: true } : undefined,
+  )) {
     for (const modulePath of ref.modulePaths) {
       for (const d of instantiateModuleDefs(ref, modulePath) ?? []) {
         out.push({

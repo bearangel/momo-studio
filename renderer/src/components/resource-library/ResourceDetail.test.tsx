@@ -14,6 +14,8 @@
 // 2026-12-05 验收反馈修订（设计附录 F U4 / R-F3 / R-F4）：段序改为 分类 → 描述 → 来源 →
 // 内容 → 文件 → README → 元数据 → 安装目录；技能项的「状态」段改「来源」且不显示类型
 // 文字「技能」；内容框最大高提到窗口高度的 60%（max-h-[60vh]，原 168px）。
+// 插件总闸 Task 12（2026-12-05 设计 R7 / 预览定值 §8）：插件在当前工作空间停用时，
+// 「提供的能力」上方多一行提示，组件清单照列（工具组不按启停过滤由主进程 getDetail 保证）。
 // Mock 方式遵循 TypePageShell.test.tsx 既有形态：不 vi.mock ipc/client 模块，而是在
 // 真实 jsdom window 上装 window.api 属性——ipc.client 是真实 Proxy，组件经
 // ipc.agent.list 反查 custom agent def 走真通道（momo-test-rules：mock 收窄到 IPC 边界）。
@@ -398,6 +400,100 @@ describe('ResourceDetail - 插件组件清单（spec 2026-10-21 §9②：getDeta
     pluginGetDetailMock.mockRejectedValue(new Error('boom'));
     render(<ResourceDetail item={pluginItem()} onClose={vi.fn()} />);
     expect(await screen.findByText(/组件清单加载失败/)).toBeTruthy();
+  });
+});
+
+// ── 插件总闸 Task 12（2026-12-05 设计 R7 / 预览定值 §8）：插件停用提示行 ──
+describe('ResourceDetail — 插件在当前工作空间停用：「提供的能力」上方的提示行', () => {
+  const HINT_TEXT = '所属插件在当前工作空间已停用，以下能力不可用';
+
+  /** 插件行（启用 / 停用只差 enabled） */
+  const pluginRow = (enabled: boolean): ResourceItem =>
+    baseItem({
+      id: 'custom-plugin-cg', type: 'plugin', slug: 'cg',
+      plugin: { id: 'cg', state: 'active', devSource: true, sourcePath: '/x', components: ['mcp'], enabled },
+    });
+
+  /** 四组都有内容的清单桩（MCP / 工具 / Skill / Agent） */
+  const fullDetail = (): void => {
+    pluginGetDetailMock.mockResolvedValue({
+      pluginId: 'cg',
+      mcps: [{ name: 'codegraph' }],
+      tools: [{ fullName: 'plugin:codegraph/search_symbol', description: '查符号', pluginName: 'cg' }],
+      skills: [{ slug: 'graph-usage' }],
+      agents: [{ id: 'plugin:codegraph:navigator', name: '导航员' }],
+      panels: [],
+      service: false,
+      config: false,
+    });
+  };
+
+  it('插件在当前工作空间停用：提供的能力上方有提示行，清单照列', async () => {
+    fullDetail();
+    render(<ResourceDetail item={pluginRow(false)} onClose={vi.fn()} />);
+    const hint = screen.getByTestId('plugin-disabled-notice');
+    expect(hint).toHaveTextContent(HINT_TEXT);
+    // DOM 次序：「状态」段 → 提示行 → 「提供的能力」标签 → 首组 plugin-cap-mcp
+    // （compareDocumentPosition 的 FOLLOWING 位 = 后者在文档流之后）
+    const capMcp = await screen.findByTestId('plugin-cap-mcp');
+    const following = (a: Element, b: Element): boolean =>
+      (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) !== 0;
+    expect(following(screen.getByText('状态'), hint)).toBe(true);
+    expect(following(hint, screen.getByText('提供的能力'))).toBe(true);
+    expect(following(hint, capMcp)).toBe(true);
+    // 清单照列：四组都在，chip 就是条目本身——组名 + 条目名，不带任何标记（文字或图标）
+    expect(capMcp.textContent).toBe('MCP Servercodegraph');
+    expect(screen.getByTestId('plugin-cap-tool').textContent).toBe('工具plugin:codegraph/search_symbol');
+    expect(screen.getByTestId('plugin-cap-skill').textContent).toBe('Skillgraph-usage');
+    expect(screen.getByTestId('plugin-cap-agent').textContent).toBe('Agent导航员');
+    const capsBlock = screen.getByText('提供的能力').parentElement as HTMLElement;
+    expect(capsBlock.querySelectorAll('svg')).toHaveLength(0);
+    expect(screen.getAllByText(HINT_TEXT)).toHaveLength(1);
+  });
+
+  it('提示行样式按预览定值 §8：外层类名逐字 + TriangleAlert（14px / 线宽 1.75 / 装饰性）', async () => {
+    fullDetail();
+    render(<ResourceDetail item={pluginRow(false)} onClose={vi.fn()} />);
+    await screen.findByTestId('plugin-cap-mcp');
+    const hint = screen.getByTestId('plugin-disabled-notice');
+    expect(hint.className).toBe(
+      'flex items-start gap-2 rounded-md border border-subtle bg-status-warning-tint px-2.5 py-1.5 text-xs text-status-warning',
+    );
+    const icon = hint.querySelector('svg');
+    expect(icon).not.toBeNull();
+    expect(icon?.getAttribute('width')).toBe('14');
+    expect(icon?.getAttribute('height')).toBe('14');
+    expect(icon?.getAttribute('stroke-width')).toBe('1.75');
+    expect(icon?.getAttribute('aria-hidden')).toBe('true');
+    expect(icon).toHaveClass('shrink-0', 'mt-px');
+  });
+
+  it('插件启用时没有提示行', async () => {
+    fullDetail();
+    render(<ResourceDetail item={pluginRow(true)} onClose={vi.fn()} />);
+    expect(await screen.findByTestId('plugin-cap-mcp')).toBeTruthy();
+    expect(screen.queryByTestId('plugin-disabled-notice')).toBeNull();
+    expect(screen.queryByText(HINT_TEXT)).toBeNull();
+  });
+
+  it('提示行只属于插件项：plugin 源行（pluginDisabled）与停用的 MCP 行都没有这条提示行', async () => {
+    const { unmount } = render(
+      <ResourceDetail item={skillItem({ source: 'plugin', pluginDisabled: true })} onClose={vi.fn()} />,
+    );
+    await screen.findByTestId('skill-detail-content');
+    // 状态段里的「插件已停用」徽标照常，但能力清单的提示行不出现
+    expect(screen.getByText('插件已停用')).toBeTruthy();
+    expect(screen.queryByText(HINT_TEXT)).toBeNull();
+    unmount();
+    render(
+      <ResourceDetail
+        item={baseItem({ type: 'mcp', source: 'custom', mcp: { enabled: false } })}
+        onClose={vi.fn()}
+      />,
+    );
+    expect(screen.getByText('已停用')).toBeTruthy();
+    expect(screen.queryByText(HINT_TEXT)).toBeNull();
+    expect(screen.queryByTestId('plugin-disabled-notice')).toBeNull();
   });
 });
 

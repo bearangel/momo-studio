@@ -3,6 +3,9 @@
 // 工作空间维度 v1.1（spec §7.3）：插件工具目录（agent 配置 UI 数据源）。
 // 主进程实例化启用插件的工具模块取静态 name/description——装了即信模型下
 // 与 service 同权限级；禁用插件不列出；坏模块跳过不拖垮（P1 resources 同款降级）。
+// 2026-12-05 插件总闸设计 R7：listAssembledToolDefs 加 includeDisabledPlugins 选项，只有
+// 插件详情（getDetail 的只读清单）传它——缺省口径不变，选择类界面的数据源不得放开停用
+// 插件（文末的调用点允许清单锁）。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -90,5 +93,136 @@ describe('listAssembledToolDefs（插件工具目录）', () => {
       'b.js': 'throw new Error("bad module");',
     });
     expect(listAssembledToolDefs('ws1')).toHaveLength(0);
+  });
+
+  // 插件总闸设计 R7（2026-12-05）：同一工作空间里一启一停两个插件——缺省口径（IPC
+  // plugin:listAssembledTools / 已知工具名 / resource_list 的数据源）只含启用的；显式
+  // 传 includeDisabledPlugins: true（仅 getDetail 用）才带上停用插件的工具。
+  it('停用插件的工具：缺省不列出，传 includeDisabledPlugins: true 才列出（启用的插件两种口径都在）', () => {
+    mkPlugin('on', { 'explore.js': GOOD_TOOLS });
+    mkPlugin('off', { 'explore.js': GOOD_TOOLS });
+    setPluginEnabled('off', 'ws1', false);
+    const ids = (plugins: Array<{ pluginId: string }>): string[] => plugins.map((d) => d.pluginId);
+    expect(ids(listAssembledToolDefs('ws1'))).toEqual(['on', 'on']);
+    expect(ids(listAssembledToolDefs('ws1', {}))).toEqual(['on', 'on']);
+    expect(ids(listAssembledToolDefs('ws1', { includeDisabledPlugins: false }))).toEqual(['on', 'on']);
+    const all = listAssembledToolDefs('ws1', { includeDisabledPlugins: true });
+    expect(ids(all)).toEqual(['off', 'off', 'on', 'on']);
+    expect(all.find((d) => d.pluginId === 'off' && d.toolName === 'explore')).toMatchObject({
+      fullName: 'plugin:off/explore',
+      pluginName: '插件off',
+      description: '查询图谱',
+    });
+  });
+
+  it('includeDisabledPlugins 下坏模块同样跳过不拖垮整批（停用插件里的坏模块不炸详情，别的插件照列）', () => {
+    mkPlugin('zbad', {
+      'a.js': 'module.exports = {};',
+      'b.js': 'throw new Error("bad module");',
+    });
+    mkPlugin('zoff', { 'explore.js': GOOD_TOOLS });
+    mkPlugin('zon', {
+      'a.js': 'module.exports = {};',
+      'b.js': 'throw new Error("bad module");',
+    });
+    setPluginEnabled('zbad', 'ws1', false);
+    setPluginEnabled('zoff', 'ws1', false);
+    // 停用的坏模块插件（zbad）与启用的坏模块插件（zon）都跳过；停用的好模块插件（zoff）照列
+    expect(
+      listAssembledToolDefs('ws1', { includeDisabledPlugins: true }).map((d) => d.fullName),
+    ).toEqual(['plugin:zoff/explore', 'plugin:zoff/status']);
+  });
+});
+
+// ── 调用点允许清单（源码读取型回归锁；先例 tests/agent/runner-lookup-lock.test.ts）──
+// 负责人的规则：选择类界面（智能体配置 / 成员编辑的插件工具候选）一律不出现已停用插件的
+// 工具。IPC plugin:listAssembledTools、spawn 装配链、已知工具名、resource_list 都走
+// buildPluginToolRefs / listAssembledToolDefs 的缺省口径——这两个函数带 includeDisabled
+// 的调用只允许两处：getDetail（详情，传 true）与 listAssembledToolDefs 内部的那次透传。
+describe('插件工具清单的调用点口径（带 includeDisabled 的调用允许清单）', () => {
+  const SRC_MAIN = path.resolve(__dirname, '../../src/main');
+  const CALLEES = ['buildPluginToolRefs', 'listAssembledToolDefs'] as const;
+
+  interface CallHit {
+    file: string;
+    callee: string;
+    args: string;
+  }
+
+  /** 允许清单：文件（相对 src/main）+ 被调函数 + 实参里必须出现的片段 */
+  const ALLOWED: Array<{ file: string; callee: string; argsInclude: string }> = [
+    { file: 'plugin/inventory.ts', callee: 'listAssembledToolDefs', argsInclude: 'includeDisabledPlugins: true' },
+    { file: 'plugin/tool-catalog.ts', callee: 'buildPluginToolRefs', argsInclude: 'opts?.includeDisabledPlugins' },
+  ];
+
+  /** 递归收集 src/main 下全部 .ts 源文件（绝对路径） */
+  function collectSourceFiles(dir: string, out: string[] = []): string[] {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const abs = path.join(dir, entry.name);
+      if (entry.isDirectory()) collectSourceFiles(abs, out);
+      else if (entry.isFile() && entry.name.endsWith('.ts')) out.push(abs);
+    }
+    return out;
+  }
+
+  /** 去掉块注释与行注释——文档注释里举例的调用形状不算调用点 */
+  function stripComments(src: string): string {
+    return src
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n')
+      .map((line) => line.replace(/\/\/.*$/, ''))
+      .join('\n');
+  }
+
+  /** openIdx 是调用左括号的位置；按括号配对取实参全文（可跨行） */
+  function argsOf(src: string, openIdx: number): string {
+    let depth = 0;
+    for (let i = openIdx; i < src.length; i += 1) {
+      const ch = src[i];
+      if (ch === '(') depth += 1;
+      else if (ch === ')') {
+        depth -= 1;
+        if (depth === 0) return src.slice(openIdx + 1, i);
+      }
+    }
+    return src.slice(openIdx + 1);
+  }
+
+  it('src/main 下带 includeDisabled 的调用恰好是允许清单里的两处（IPC / 装配链 / 重载链的调用一律不带）', () => {
+    const files = collectSourceFiles(SRC_MAIN).sort();
+    // 扫描面健全性：src/main 全树确实被覆盖
+    expect(files.length).toBeGreaterThan(50);
+
+    const hits: CallHit[] = [];
+    for (const abs of files) {
+      const file = path.relative(SRC_MAIN, abs).split(path.sep).join('/');
+      const src = stripComments(fs.readFileSync(abs, 'utf8'));
+      for (const callee of CALLEES) {
+        // 前面不是标识符字符 / 属性访问——只认裸函数调用；定义行（function X(）另跳过
+        const re = new RegExp(`(?<![\\w$.])${callee}\\s*\\(`, 'g');
+        for (const m of src.matchAll(re)) {
+          if (/function\s*$/.test(src.slice(0, m.index))) continue;
+          const args = argsOf(src, m.index + m[0].length - 1);
+          if (!/includeDisabled/.test(args)) continue;
+          hits.push({ file, callee, args: args.replace(/\s+/g, ' ').trim() });
+        }
+      }
+    }
+
+    const violations: string[] = [];
+    for (const h of hits) {
+      const rule = ALLOWED.find((r) => r.file === h.file && r.callee === h.callee);
+      if (!rule) {
+        violations.push(`${h.file}: ${h.callee} 的调用带了 includeDisabled → ${h.callee}(${h.args})`);
+      } else if (!h.args.includes(rule.argsInclude)) {
+        violations.push(`${h.file}: ${h.callee} 的实参缺片段「${rule.argsInclude}」→ ${h.callee}(${h.args})`);
+      }
+    }
+    for (const r of ALLOWED) {
+      if (!hits.some((h) => h.file === r.file && h.callee === r.callee)) {
+        violations.push(`${r.file}: 期望有一处带 includeDisabled 的 ${r.callee} 调用，实际没有`);
+      }
+    }
+    expect(violations).toEqual([]);
   });
 });

@@ -7,6 +7,9 @@
 //   - 2D 键盘导航：列数按 offsetTop 分组动态推导。jsdom 无布局引擎，用
 //     Object.defineProperty 模拟真实网格行分组（浏览器运行时同值 offsetTop 分行
 //     同语义）——仿真布局而非简化组件（momo-test-rules 铁律 1）。
+// 插件总闸 Task 12（2026-12-05 设计 R13 / 预览定值 §7）：插件源卡片的来源插件在当前
+// 工作空间停用时只剩「插件已停用」一个标记（warning 档），不再同时显示「已安装」；
+// 插件自身卡片的「已停用」胶囊不在此列（文案不同，保持中性灰）。
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent, within } from '@testing-library/react';
 import { ResourceCard } from './ResourceCard';
@@ -895,5 +898,65 @@ describe('ResourceCard 技能卡分类标签（技能库界面优化 Task 9 C2�
     });
     render(<ResourceCard item={skill} selected={false} onSelect={noop} />);
     expect(screen.getByText('未分类')).toBeTruthy();
+  });
+});
+
+// ── 插件总闸 Task 12（2026-12-05 设计 R13 / 预览定值 §7）：插件源卡片的「插件已停用」──
+describe('ResourceCard 插件源卡片 + 来源插件停用（插件总闸 Task 12，R13）', () => {
+  /** 插件源行（MCP 缺省）：来源插件在当前工作空间停用；已装且不可删——「已安装」分支的输入 */
+  const pluginSource = (over: Partial<ResourceItem> = {}): ResourceItem =>
+    mkItem({
+      id: 'plugin-mcp-cgx', source: 'plugin', slug: 'cgx', pluginDisabled: true, removable: false, ...over,
+    });
+
+  it('插件源行 + 插件停用：只有「插件已停用」，没有「已安装」', () => {
+    render(<ResourceCard item={mkItem({ id: 'plugin-mcp-cgx', source: 'plugin', slug: 'cgx', pluginDisabled: true, removable: false })} selected={false} onSelect={noop} />);
+    expect(screen.getByText('插件已停用')).toBeTruthy();
+    expect(screen.queryByText('已安装')).toBeNull();
+  });
+
+  it('技能 / 智能体两类插件源卡与 MCP 卡同一口径（三类卡片共用这一处）', () => {
+    const { unmount } = render(
+      <ResourceCard item={pluginSource({ id: 'plugin-skill-usage', type: 'skill', slug: 'usage' })} selected={false} onSelect={noop} />,
+    );
+    expect(screen.getByText('插件已停用')).toBeTruthy();
+    expect(screen.queryByText('已安装')).toBeNull();
+    unmount();
+    render(
+      <ResourceCard item={pluginSource({ id: 'plugin-agent-doc', type: 'agent', slug: 'plugin:office-pro:doc-engineer' })} selected={false} onSelect={noop} />,
+    );
+    expect(screen.getByText('插件已停用')).toBeTruthy();
+    expect(screen.queryByText('已安装')).toBeNull();
+  });
+
+  it('「插件已停用」胶囊是 warning 档（预览定值形状 E，类名逐字）：布局类不变，颜色由中性灰换成 warning', () => {
+    render(<ResourceCard item={pluginSource()} selected={false} onSelect={noop} />);
+    expect(screen.getByText('插件已停用').className).toBe(
+      'text-xs px-2 py-0.5 rounded-full bg-status-warning-tint text-status-warning',
+    );
+  });
+
+  it('边界：插件自身卡片的「已停用」胶囊不变（文案不同，仍是中性灰，不在统一配色范围）', () => {
+    render(
+      <ResourceCard
+        item={mkItem({
+          id: 'custom-plugin-cg', type: 'plugin', slug: 'cg',
+          plugin: { id: 'cg', state: 'active', devSource: true, sourcePath: '/x', components: [], enabled: false },
+        })}
+        selected={false} onSelect={noop}
+      />,
+    );
+    expect(screen.getByText('已停用').className).toBe('text-xs px-2 py-0.5 rounded-full bg-surface-3 text-tertiary');
+  });
+
+  it('来源插件启用时照旧：插件源行只有「已安装」，没有「插件已停用」（R13 只动停用态）', () => {
+    render(
+      <ResourceCard
+        item={mkItem({ id: 'plugin-mcp-cgx', source: 'plugin', slug: 'cgx', removable: false })}
+        selected={false} onSelect={noop}
+      />,
+    );
+    expect(screen.getByText('已安装')).toBeTruthy();
+    expect(screen.queryByText('插件已停用')).toBeNull();
   });
 });
