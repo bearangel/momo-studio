@@ -17,6 +17,9 @@
 //   6. Task 13（13-D1a 及其修复环）：止损落定逐链隔离（B3——一条链投递抛错
 //      → 其余链仍落定仍投递，warn 带 taskId/instanceId/trigger/cause/error
 //      留痕；抛错链的回执行已落、只是没投递）
+//   7. 挂起变体（Task 9，设计 2026-12-05-plugin-master-switch-agents §3.3(f) / R16）：
+//      停用插件 → suspendAgentRuntime → 同一条停止联动，在跑链 / 排队链正文换成挂起
+//      文案（逐字）；停止类别仍是 runtime-restarted、标题「被系统中止」；既有分支逐字不变
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 RouterService /
 // dispatchRegistry / dispatch-task-ledger / 真实 stopAgentRuntime（含 DB 投影）；
@@ -52,8 +55,8 @@ import {
   dispatchRegistry,
   __resetDispatchRegistryForTest,
 } from '../../src/main/agent/dispatch-registry';
-import { ledgerInsertDispatch } from '../../src/main/agent/dispatch-task-ledger';
-import { stopAgentRuntime } from '../../src/main/agent/runtime-registry';
+import { ledgerInsertDispatch, ledgerEnqueueDispatch } from '../../src/main/agent/dispatch-task-ledger';
+import { stopAgentRuntime, suspendAgentRuntime } from '../../src/main/agent/runtime-registry';
 import { insertCycleAnchor } from '../../src/main/agent/cycle-state';
 import { registerLane, __clearLaneForTest } from '../../src/main/agent/session-lane';
 import { logger } from '../../src/main/logger';
@@ -461,5 +464,186 @@ describe('用户停止回执（stop-truthful receipts）', () => {
       expect.objectContaining({ receipt: expect.objectContaining({ taskId: 'T-iso-b' }) }),
     );
     expect(executeTask).not.toHaveBeenCalled(); // 注入成功不叫起
+  });
+});
+
+// ════════════════════════════════════════════════════════════════════════
+// 挂起的止损回执（Task 9；设计 §3.3(f) / R16）：停用插件 → suspendAgentRuntime →
+// 与成员级停止同一条停止联动（notifyAgentStopped → settleChainsOnAgentStop），正文换成
+// 挂起变体；停止类别不新增（仍是 runtime-restarted——界面标题「被系统中止」据此拼装）
+// ════════════════════════════════════════════════════════════════════════
+
+describe('挂起的止损回执（suspendAgentRuntime → settleChainsOnAgentStop，R16）', () => {
+  /** 停用插件时挂起其智能体成员的触发源（plugin/reload.ts 阶段零的原样形状） */
+  const SUSPEND_TRIGGER = { by: 'system', cause: '所属插件已停用', suspended: true } as const;
+  /** 挂起的暂停原因（与止损回执同源；Global Constraints 文案表，逐字） */
+  const SUSPEND_REASON = 'agent 运行时已被系统停止（所属插件已停用）';
+  /** 两条止损回执（Global Constraints 文案表，逐字；计数与任务 id 的插值位置同既有模板） */
+  const RUNNING_BODY =
+    '子 agent 运行时已被系统停止（所属插件已停用）· 已产出文件变更 3 处 · 工具调用 4 次（截至停止）。产出已落盘，插件启用后可用 dispatch_followup(T-susp-run) 续作。';
+  const QUEUED_BODY =
+    '子 agent 运行时已被系统停止（所属插件已停用），任务尚未开始执行。插件启用后可用 dispatch_followup(T-susp-queued) 续作。';
+
+  /** 登记一条 sub = inst-sub 的在跑链（本文件既有用例的写法：先落账本行再注册链） */
+  function registerRunningChain(taskId: string): void {
+    ledgerInsertDispatch({
+      taskId,
+      body: `${taskId} 任务正文`,
+      pmAssignmentId: 'inst-pm',
+      subAssignmentId: 'inst-sub',
+      sessionId: sessChatId,
+    });
+    dispatchRegistry.register({
+      taskId,
+      pmAssignmentId: 'inst-pm',
+      subAssignmentId: 'inst-sub',
+      sessionId: sessChatId,
+      isFollowupRound: true,
+    });
+  }
+
+  /** 登记一条闸门排队中的链：账本行 assigned + dispatchQueue 标记、不建 run；链句柄带 queued */
+  function registerQueuedChain(taskId: string): void {
+    ledgerEnqueueDispatch({
+      taskId,
+      body: `${taskId} 任务正文`,
+      pmAssignmentId: 'inst-pm',
+      subAssignmentId: 'inst-sub',
+      sessionId: sessChatId,
+      queueProviderId: null,
+    });
+    dispatchRegistry.register({
+      taskId,
+      pmAssignmentId: 'inst-pm',
+      subAssignmentId: 'inst-sub',
+      sessionId: sessChatId,
+      isFollowupRound: true,
+    });
+    dispatchRegistry.markQueued(taskId);
+  }
+
+  /** 该链的止损回执行（system + 回执标题前缀） */
+  function receiptRows(taskId: string): Array<{ body: string; contextJson: string | null }> {
+    return listMessagesBySession(sessChatId)
+      .filter((r) => r.taskId === taskId && r.body.includes('【dispatch 回执自动送达】'))
+      .map((r) => ({ body: String(r.body), contextJson: r.contextJson }));
+  }
+
+  /** 读成员 last_running 电平（挂起不动它的可观测面） */
+  function lastRunningOf(instanceId: string): number {
+    const row = getDb()
+      .prepare('SELECT last_running FROM workspace_agent_members WHERE instance_id = ?')
+      .get(instanceId) as { last_running: number } | undefined;
+    return Number(row?.last_running ?? -1);
+  }
+
+  /** 生产接线形态：bootstrap 把 RouterService 方法绑到模块级停止处理器 */
+  function bindStopHandler(): { spies: { executeTask: Mock; notifyTaskReply: Mock } } {
+    const { runner, spies } = mkRunner();
+    const svc = new RouterService({ runners: new Map([['inst-pm', runner]]) });
+    setAgentStopHandler((instanceId, trigger) => svc.settleChainsOnAgentStop(instanceId, trigger));
+    return { spies };
+  }
+
+  it('在跑链：正文逐字（截至停止 · 插件启用后可续作）；标题「被系统中止」、停止类别仍是 runtime-restarted；任务行 paused + 暂停原因逐字；last_running 不动', async () => {
+    seedAuditRows('T-susp-run', 4);
+    seedJournalRows('T-susp-run', 3);
+    registerRunningChain('T-susp-run');
+    const { spies } = bindStopHandler();
+    expect(lastRunningOf('inst-sub')).toBe(1);
+
+    await suspendAgentRuntime('inst-sub', SUSPEND_TRIGGER);
+
+    // 链句柄：正文逐字（settleUserStop 注入的 body 原样进句柄）；类别不新增
+    const handle = dispatchRegistry.get('T-susp-run');
+    expect(handle?.body).toBe(RUNNING_BODY);
+    expect(handle?.status).toBe('done');
+    expect(handle?.userStopped).toBe(true);
+    expect(handle?.userStopKind).toBe('runtime-restarted');
+
+    // 回执行：挂起文案 + 标题「被系统中止」；不出现重启 / 用户停止 / 叠字
+    const rows = receiptRows('T-susp-run');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.body).toContain('已被系统中止');
+    expect(rows[0]?.body).toContain(RUNNING_BODY);
+    expect(rows[0]?.body).not.toContain('已被系统重启');
+    expect(rows[0]?.body).not.toContain('用户已主动停止');
+    expect(rows[0]?.body).not.toContain('已已');
+    // 结构化状态仍是 cancelled（与用户止损 / 系统重启同族——context_json 口径不变）
+    expect(JSON.parse(rows[0]?.contextJson ?? '{}')).toMatchObject({
+      kind: 'receipt',
+      taskId: 'T-susp-run',
+      status: 'cancelled',
+    });
+
+    // 与暂停原因同源：任务行 paused（K7-1 既有投影，不被回执覆盖成 failed）
+    expect(getTask('T-susp-run')).toMatchObject({ status: 'paused', errorMessage: SUSPEND_REASON });
+    // R4：挂起不写在线意图
+    expect(lastRunningOf('inst-sub')).toBe(1);
+    // 直连注册无周期锚点 → 判定丢弃不唤醒；直推通道照旧退役
+    expect(spies.executeTask).not.toHaveBeenCalled();
+    expect(spies.notifyTaskReply).not.toHaveBeenCalled();
+  });
+
+  it('排队链：正文逐字（尚未开始执行 · 插件启用后可续作）；标题「被系统中止」；账本行 failed + 排队标记清除', async () => {
+    registerQueuedChain('T-susp-queued');
+    expect(dispatchRegistry.get('T-susp-queued')?.queued).toBe(true);
+    const { spies } = bindStopHandler();
+
+    await suspendAgentRuntime('inst-sub', SUSPEND_TRIGGER);
+
+    const handle = dispatchRegistry.get('T-susp-queued');
+    expect(handle?.body).toBe(QUEUED_BODY);
+    expect(handle?.userStopped).toBe(true);
+    expect(handle?.userStopKind).toBe('runtime-restarted');
+
+    const rows = receiptRows('T-susp-queued');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.body).toContain('已被系统中止');
+    expect(rows[0]?.body).toContain(QUEUED_BODY);
+    // 从未执行过——不带产出统计、不写重启 / 用户停止
+    expect(rows[0]?.body).not.toContain('已产出文件变更');
+    expect(rows[0]?.body).not.toContain('已被系统重启');
+    expect(rows[0]?.body).not.toContain('用户已主动停止');
+
+    // 排队行的账本终态：failed（可续派原因）+ dispatchQueue 标记清除（既有出口，原样保留）
+    const task = getTask('T-susp-queued');
+    expect(task?.status).toBe('failed');
+    expect(task?.routingJson ?? '').not.toContain('dispatchQueue');
+    expect(lastRunningOf('inst-sub')).toBe(1);
+    expect(spies.executeTask).not.toHaveBeenCalled();
+  });
+
+  it('对照（既有分支逐字不变）：系统触发未标 suspended → 仍是「已被系统重启（…）」', async () => {
+    registerRunningChain('T-susp-contrast');
+    bindStopHandler();
+
+    await suspendAgentRuntime('inst-sub', { by: 'system', cause: '插件重载' });
+
+    expect(dispatchRegistry.get('T-susp-contrast')?.body).toBe(
+      '子 agent 运行时已被系统重启（插件重载）· 已产出文件变更 0 处 · 工具调用 0 次（截至重启）。产出已落盘，可用 dispatch_followup(T-susp-contrast) 续作。',
+    );
+    expect(dispatchRegistry.get('T-susp-contrast')?.userStopKind).toBe('runtime-restarted');
+    expect(getTask('T-susp-contrast')).toMatchObject({
+      status: 'paused',
+      errorMessage: 'agent 运行时已被系统重启（插件重载）',
+    });
+  });
+
+  it('对照（挂起变体只属于系统触发）：用户触发即使带 suspended 标记，正文与类别仍是用户停止', async () => {
+    registerRunningChain('T-susp-userflag');
+    bindStopHandler();
+
+    await suspendAgentRuntime('inst-sub', { by: 'user', cause: '用户停止', suspended: true });
+
+    expect(dispatchRegistry.get('T-susp-userflag')?.body).toBe(
+      '用户已主动停止子 agent 运行 · 已产出文件变更 0 处 · 工具调用 0 次（截至停止）。产出已落盘，可用 dispatch_followup(T-susp-userflag) 续作。',
+    );
+    expect(dispatchRegistry.get('T-susp-userflag')?.userStopKind).toBe('runtime-stopped');
+    expect(receiptRows('T-susp-userflag')[0]?.body).toContain('被用户停止');
+    expect(getTask('T-susp-userflag')).toMatchObject({
+      status: 'paused',
+      errorMessage: 'agent 运行已被用户停止',
+    });
   });
 });

@@ -535,7 +535,9 @@ async function installResources(
  *  同款生效链）：停用方向先失效该插件 MCP 池（invalidateMcpNames 取该插件的
  *  mcp_definitions 名单——先断旧代际手里的活连接，此后按需拉起由 getOrStartMcp
  *  插件守卫拒绝）；启用方向不失效（无旧连接可断），重配置让在线成员拿到新插件
- *  工具 / MCP。fire-and-forget + 兜底 warn——镜像主流程不因重配置失败而失败。 */
+ *  工具 / MCP。对其自带智能体成员的运行时处置方向同 pluginAgents（2026-12-05 插件
+ *  总闸设计 §3.3(f)）：停用 = 先挂起，启用 = 收尾放行原地等待的任务并广播。
+ *  fire-and-forget + 兜底 warn——镜像主流程不因重配置失败而失败。 */
 function rebuildAfterPluginEnablement(pluginId: string, workspaceId: string, enabled: boolean): void {
   const invalidateMcpNames = enabled
     ? undefined
@@ -544,7 +546,10 @@ function rebuildAfterPluginEnablement(pluginId: string, workspaceId: string, ena
           .prepare(`SELECT name FROM mcp_definitions WHERE plugin_id = ?`)
           .all(pluginId) as Array<{ name: string }>
       ).map((r) => r.name);
-  void rebuildWorkspaceRuntimes(pluginId, workspaceId, { invalidateMcpNames }).catch((err) =>
+  void rebuildWorkspaceRuntimes(pluginId, workspaceId, {
+    invalidateMcpNames,
+    pluginAgents: enabled ? 'release' : 'suspend',
+  }).catch((err) =>
     logger.warn('镜像插件启停后的重配置失败（旧代际继续服务，下一轮自愈）', {
       pluginId,
       workspaceId,
@@ -738,7 +743,8 @@ async function applyConfig(
   // ── pluginsEnabled：本工作空间启用面整体替换 ──
   // 修复波 M6：启停不再只是写 enablement 行——与插件页 plugin:setEnabled 同一
   // 生效链（rebuildWorkspaceRuntimes：停用方向先失效该插件 MCP 池再对该 ws 在线
-  // 成员重算 AGENT_CONFIG；启用方向在线成员立即拿到新插件工具 / MCP）。改前镜像
+  // 成员重算 AGENT_CONFIG，并先挂起该插件自带的智能体成员；启用方向在线成员立即拿到新插件
+  // 工具 / MCP，收尾放行原地等待的任务并广播）。改前镜像
   // 直接 setPluginEnabled，在线成员的运行时面不触达（能力摘除/生效都要等下一轮
   // spawn 或冷启动）。fire-and-forget + 兜底 warn：镜像主流程不因重配置失败而
   // 失败（软失败语义与本函数其余各段一致）。

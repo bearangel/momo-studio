@@ -57,7 +57,7 @@ vi.mock('../../src/main/hub/client', () => ({
 // 生效链）。本文件替身之——真实生效链由 tests/plugin/* 与 tests/mcp/* 覆盖，
 // 这里只记录调用事实供「两个方向都触发、参数正确」断言。
 const reloadFns = vi.hoisted(() => ({
-  rebuildWorkspaceRuntimes: vi.fn(async (_pluginId: string, _workspaceId: string, _opts?: { invalidateMcpNames?: string[] }) => undefined),
+  rebuildWorkspaceRuntimes: vi.fn(async (_pluginId: string, _workspaceId: string, _opts?: { invalidateMcpNames?: string[]; pluginAgents?: 'suspend' | 'release' }) => undefined),
 }));
 vi.mock('../../src/main/plugin/reload', () => reloadFns);
 vi.mock('../../src/main/logger', () => ({
@@ -485,7 +485,7 @@ describe('computeDiffSummary 七子段计数（经 conflict 路径断言）', ()
 // plugin:setEnabled 同一生效链；fire-and-forget，镜像主流程不因重配置失败而失败。
 
 describe('镜像插件启停接 rebuildWorkspaceRuntimes（修复波 M6）', () => {
-  it('启用方向：镜像打开的插件 → rebuild(pluginId, ws)（不失效池——无旧连接可断）', async () => {
+  it('启用方向：镜像打开的插件 → rebuild(pluginId, ws)（不失效池——无旧连接可断；pluginAgents: release 放行等待任务并广播）', async () => {
     const wsId = await mkWorkspace('prod-dev');
     seedPluginRow('fresh-plugin');
     const manifest = baseManifest({
@@ -499,12 +499,12 @@ describe('镜像插件启停接 rebuildWorkspaceRuntimes（修复波 M6）', () 
     // fire-and-forget：等异步链落定再断言
     await vi.waitFor(() =>
       expect(reloadFns.rebuildWorkspaceRuntimes).toHaveBeenCalledWith(
-        'fresh-plugin', wsId, { invalidateMcpNames: undefined },
+        'fresh-plugin', wsId, { invalidateMcpNames: undefined, pluginAgents: 'release' },
       ),
     );
   });
 
-  it('停用方向：镜像关掉的插件 → rebuild 带 invalidateMcpNames（该插件 MCP 名单）', async () => {
+  it('停用方向：镜像关掉的插件 → rebuild 带 invalidateMcpNames（该插件 MCP 名单）与 pluginAgents: suspend（挂起其智能体成员）', async () => {
     const wsId = await mkWorkspace('prod-dev');
     seedPluginRow('gone-plugin');
     // 该插件名下一条 MCP——停用方向应携带它的名字失效池（先断旧代际的活连接）
@@ -521,7 +521,7 @@ describe('镜像插件启停接 rebuildWorkspaceRuntimes（修复波 M6）', () 
     expect(outcome.ok).toBe(true);
     await vi.waitFor(() =>
       expect(reloadFns.rebuildWorkspaceRuntimes).toHaveBeenCalledWith(
-        'gone-plugin', wsId, { invalidateMcpNames: ['gone-mcp'] },
+        'gone-plugin', wsId, { invalidateMcpNames: ['gone-mcp'], pluginAgents: 'suspend' },
       ),
     );
     // 镜像面本身照旧：启停对齐已落库

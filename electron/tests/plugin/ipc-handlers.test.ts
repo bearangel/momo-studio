@@ -138,6 +138,28 @@ describe('registerPluginHandlers', () => {
     expect(registryFns.setPluginEnabled).toHaveBeenCalledWith('cg', 'ws1', false);
   });
 
+  // 启停时对其智能体成员的运行时处置方向（Task 9，设计 2026-12-05-plugin-master-switch-agents
+  // §3.3(f)）：停用 = 先挂起该插件的智能体成员；启用 = 放行原地等待的看板任务并广播。两个方向
+  // 都经 rebuildWorkspaceRuntimes 的第三参声明——这里锁调用形状（真实生效链由
+  // disable-suspends-plugin-agents.test.ts 覆盖）。
+  it('setEnabled 停用 → rebuildWorkspaceRuntimes 带 pluginAgents: "suspend"（挂起该插件的智能体成员）', async () => {
+    await handlerOf('plugin:setEnabled')({}, 'cg', 'ws1', false);
+    expect(reloadFns.rebuildWorkspaceRuntimes).toHaveBeenCalledTimes(1);
+    expect(reloadFns.rebuildWorkspaceRuntimes).toHaveBeenCalledWith('cg', 'ws1', {
+      invalidateMcpNames: [], // 该插件名下没有 MCP 定义 → 空名单（停用方向恒带失效名单）
+      pluginAgents: 'suspend',
+    });
+  });
+
+  it('setEnabled 启用 → 带 pluginAgents: "release"（放行原地等待的任务并广播）、不失效池', async () => {
+    await handlerOf('plugin:setEnabled')({}, 'cg', 'ws1', true);
+    expect(reloadFns.rebuildWorkspaceRuntimes).toHaveBeenCalledTimes(1);
+    expect(reloadFns.rebuildWorkspaceRuntimes).toHaveBeenCalledWith('cg', 'ws1', {
+      invalidateMcpNames: undefined,
+      pluginAgents: 'release',
+    });
+  });
+
   it('uninstall 两参透传', async () => {
     await handlerOf('plugin:uninstall')({}, 'cg', true);
     expect(installFns.uninstallPlugin).toHaveBeenCalledWith('cg', true);

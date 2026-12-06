@@ -6,7 +6,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import AdmZip from 'adm-zip';
-import { beforeEach, afterEach, describe, expect, it } from 'vitest';
+import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
+
+// 启用方向的收尾缝（Task 9，设计 2026-12-05-plugin-master-switch-agents §3.3(f)）：只把
+// releasePluginAgents 包成 vi.fn，安装链其余全真。importOriginal 保留其余导出（镜像链经
+// hub/index 也从 plugin/reload 取 rebuildWorkspaceRuntimes）。真实效果（放行等待任务 + 广播）
+// 由 tests/plugin/disable-suspends-plugin-agents.test.ts 锁，这里只锁「安装链调了它、参数对」。
+const reloadFns = vi.hoisted(() => ({ releasePluginAgents: vi.fn() }));
+vi.mock('../../src/main/plugin/reload', async (importOriginal) => ({
+  ...(await importOriginal<Record<string, unknown>>()),
+  releasePluginAgents: reloadFns.releasePluginAgents,
+}));
 import { closeDb, runMigrations, getDb } from '../../src/main/storage/db';
 import {
   installPluginZip,
@@ -44,6 +54,7 @@ beforeEach(() => {
   getDb()
     .prepare(`INSERT OR IGNORE INTO workspaces (id, name, directory_path, owner_id) VALUES ('ws-t', 'T', '/tmp/x', '@o')`)
     .run();
+  reloadFns.releasePluginAgents.mockClear();
 });
 afterEach(() => {
   closeDb();
@@ -239,6 +250,76 @@ describe('uninstallPlugin', () => {
 
   it('卸载不存在的插件抛中文错', () => {
     expect(() => uninstallPlugin('nope', true)).toThrow(/不存在/);
+  });
+});
+
+// ── 启用的第三个写入点（Task 9，设计 2026-12-05-plugin-master-switch-agents §3.3(f)）──
+// 安装 / 重装 = 在安装工作空间把插件置为启用（setPluginEnabled(rec.id, origin, true)）。同一个
+// 插件此前被停用时成员行还在、指派给它的看板任务停在原地等待——重装启用后要立即放行，不等
+// 执行器 30 秒兜底扫描：所以 setEnabled 之后紧跟启用方向的收尾 releasePluginAgents。
+describe('安装 / 重装启用后调用启用方向的收尾', () => {
+  /** dev 插件目录：manifest + 一个工具文件（installPluginDevDir 要校验组件落盘） */
+  function mkDevPluginDir(id: string): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), `momo-devdir-${id}-`));
+    fs.mkdirSync(path.join(dir, 'tools'));
+    fs.writeFileSync(path.join(dir, 'tools', 'explore.js'), 'module.exports.createTools = () => ({});');
+    fs.writeFileSync(
+      path.join(dir, 'momo-plugin.json'),
+      JSON.stringify({ id, name: id, version: '1.0.0', description: '', components: { tools: './tools' } }),
+    );
+    return dir;
+  }
+
+  it('安装启用后调用：releasePluginAgents(插件 id, 安装工作空间) 恰一次', async () => {
+    await installPluginZip(makePluginZip(VALID_FILES), '2.1.0', 'ws-t');
+
+    expect(getPlugin('cg')?.version).toBe('0.1.0');
+    expect(reloadFns.releasePluginAgents).toHaveBeenCalledTimes(1);
+    expect(reloadFns.releasePluginAgents).toHaveBeenCalledWith('cg', 'ws-t');
+  });
+
+  it('重装同一个插件（成员行还在、等待中的任务要立即放行）：每次安装各调用一次，参数不变', async () => {
+    const v2 = {
+      ...VALID_FILES,
+      'momo-plugin.json': JSON.stringify({
+        id: 'cg',
+        name: 'Codegraph',
+        version: '0.2.0',
+        description: '图谱',
+        components: { tools: './tools' },
+      }),
+    };
+    await installPluginZip(makePluginZip(VALID_FILES), '2.1.0', 'ws-t');
+    await installPluginZip(makePluginZip(v2), '2.1.0', 'ws-t');
+
+    expect(getPlugin('cg')?.version).toBe('0.2.0');
+    expect(reloadFns.releasePluginAgents).toHaveBeenCalledTimes(2);
+    expect(reloadFns.releasePluginAgents).toHaveBeenNthCalledWith(1, 'cg', 'ws-t');
+    expect(reloadFns.releasePluginAgents).toHaveBeenNthCalledWith(2, 'cg', 'ws-t');
+  });
+
+  it('dev 目录注册同样调用（第二个安装入口）', () => {
+    const dir = mkDevPluginDir('devrel');
+
+    const rec = installPluginDevDir(dir, '2.1.0', 'ws-t');
+
+    expect(rec.id).toBe('devrel');
+    expect(reloadFns.releasePluginAgents).toHaveBeenCalledTimes(1);
+    expect(reloadFns.releasePluginAgents).toHaveBeenCalledWith('devrel', 'ws-t');
+  });
+
+  it('安装失败（manifest 校验拒绝）不调用；卸载不调用', async () => {
+    const bad = {
+      ...VALID_FILES,
+      'momo-plugin.json': JSON.stringify({ id: 'X!', name: 'x', version: '0.1.0', description: '', components: {} }),
+    };
+    await expect(installPluginZip(makePluginZip(bad), '2.1.0', 'ws-t')).rejects.toThrow(/id/);
+    expect(reloadFns.releasePluginAgents).not.toHaveBeenCalled();
+
+    await installPluginZip(makePluginZip(VALID_FILES), '2.1.0', 'ws-t');
+    expect(reloadFns.releasePluginAgents).toHaveBeenCalledTimes(1);
+    uninstallPlugin('cg', true);
+    expect(reloadFns.releasePluginAgents).toHaveBeenCalledTimes(1); // 卸载没有「放行」可言
   });
 });
 

@@ -35,6 +35,10 @@ import { syncPluginMcps, removePluginMcps } from './mcp-sync';
 import { listAllPluginSkills } from './assembly';
 import { removePluginCapabilityGrants } from '../agent/grant-cleanup';
 import type { PluginRecord } from './types';
+// 这个 import 追加在 import 清单**末尾**：plugin/reload 与本模块同处静态 import 环（上面的
+// marketplace/installer、resource/hub/momo-hub、plugin/agent-sync、plugin/mcp-sync 已先一步请求过
+// 它），且只在函数体内调用、不在模块顶层取值——新增的直接边不改变任何模块的求值次序
+import { releasePluginAgents } from './reload';
 
 /** zip bomb 守卫：累计解压上限 200MB（zip 链与 hub tar 链共用——单源导出防两链上限漂移） */
 export const MAX_TOTAL_UNCOMPRESSED = 200 * 1024 * 1024;
@@ -320,6 +324,10 @@ function activateDeclarativeComponents(rec: PluginRecord, originWorkspaceId: str
   }
   // 安装 ws 单行启用（其他 ws 行缺失=停用；重装同 id 覆盖为新 origin）
   setPluginEnabled(rec.id, originWorkspaceId, true);
+  // 启用方向的收尾（2026-12-05 插件总闸设计 §3.3(f)）——启用的第三个写入点：同一个插件
+  // 此前被停用时成员行还在、指派给它的看板任务停在原地等待；安装 / 重装把它重新置为启用后
+  // 立即放行，不等执行器 30 秒兜底扫描
+  releasePluginAgents(rec.id, originWorkspaceId);
 }
 
 /**

@@ -118,6 +118,9 @@ export function registerPluginHandlers(): void {
       // 插件 MCP 池——先断掉旧代际手里的活连接；此后旧代际按需拉起由
       // getOrStartMcp 的插件守卫拒绝（终审 I-2 的「防按需复活」自 T4 起由桥侧
       // 守卫兜底，§3.3 冻结语义收窄至配置变更）
+      // 对其自带智能体成员的运行时处置（2026-12-05 插件总闸设计 §3.3(f)）：停用方向先
+      // 挂起（止损链照常、在线意图不动），启用方向收尾放行原地等待的看板任务并广播——
+      // 方向经第三参 pluginAgents 声明
       const invalidateNames = enabled
         ? undefined
         : (
@@ -125,7 +128,10 @@ export function registerPluginHandlers(): void {
               .prepare(`SELECT name FROM mcp_definitions WHERE plugin_id = ?`)
               .all(id) as Array<{ name: string }>
           ).map((r) => r.name);
-      void rebuildWorkspaceRuntimes(id, workspaceId, { invalidateMcpNames: invalidateNames }).catch((err) =>
+      void rebuildWorkspaceRuntimes(id, workspaceId, {
+        invalidateMcpNames: invalidateNames,
+        pluginAgents: enabled ? 'release' : 'suspend',
+      }).catch((err) =>
         logger.warn('启停后的重配置失败（旧代际继续服务，下一轮自愈）', {
           pluginId: id,
           error: String(err),

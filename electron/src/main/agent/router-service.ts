@@ -2723,7 +2723,8 @@ export class RouterService {
     // 标题行（2026-11-04 事故 A 面）沿用：用户停止是独立事实——不显示「失败」，
     // 更不携带心跳超时语义（超时文案只可能来自 sweepDead 注入的 body）。
     // kind 细分：runtime 停止「被用户停止」/ 任务级取消/暂停「被用户取消/
-    // 被用户暂停」/ 系统重启「被系统中止」（AL-R21）——状态词不接「已」字，
+    // 被用户暂停」/ 系统重启「被系统中止」（AL-R21；插件停用导致的挂起同属此类，
+    // R16——类别不新增）——状态词不接「已」字，
     // 标题拼装处统一加（曾产生「已已」叠字，2026-11-27 修正）；需裁决
     //「待你裁决」（同不接「已」字）
     const stopText =
@@ -3107,6 +3108,10 @@ export class RouterService {
    * AL-R21（2026-11-27）：触发源透传——用户动作沿用 W4 正文一字不改（既有
    * 逐字断言保持绿）；系统触发的重启（插件重载 / 配置变更 / 换芯等）如实写
    * 「已被系统重启（原因）」，不再错误归因为「用户已主动停止」。
+   * R16（2026-12-05 插件总闸设计 §3.3(f)）：挂起（系统触发 + trigger.suspended——所属
+   * 插件停用）的正文换挂起变体「已被系统停止（所属插件已停用）」（续作等插件启用后）；
+   * 停止类别仍是 runtime-restarted（界面标题「被系统中止」对挂起同样成立，不新增类别），
+   * 排队行的账本失败原因不变；既有分支逐字不变。
    * 作用域过滤（2026-12-01 团队作用域设计 §4.5 / D9）：teamFilter 三态——
    * undefined = 不过滤（成员级停止，全部在途链落定）；null = 只落定链所在会话
    * team_id IS NULL（基础作用域）的链；'t1' = 只落定该团队会话的链。链 → 会话 →
@@ -3145,9 +3150,17 @@ export class RouterService {
         const changes = wasQueued ? 0 : countJournalChangesForTask(taskId);
         // B3：taskId 经净化插值（防伪造消息结构注入 PM 上下文）
         const idText = safeTaskIdText(taskId);
-        // AL-R21：触发源区分正文——user 沿用 W4 原文（一字不改）；system 写明重启原因
-        const body =
-          wasQueued
+        // AL-R21：触发源区分正文——user 沿用 W4 原文（一字不改）；system 写明重启原因；
+        // R16（2026-12-05 插件总闸设计 §3.3(f)）挂起变体（系统触发 + suspended）：运行时
+        // 是被停掉而不是重启——写「已被系统停止（所属插件已停用）」，续作入口等插件启用后。
+        // 计数与任务 id 的插值位置同既有模板
+        const suspended = trigger.by === 'system' && trigger.suspended === true;
+        const body = suspended
+          ? wasQueued
+            ? `子 agent 运行时已被系统停止（所属插件已停用），任务尚未开始执行。插件启用后可用 dispatch_followup(${idText}) 续作。`
+            : `子 agent 运行时已被系统停止（所属插件已停用）· 已产出文件变更 ${changes} 处 · ` +
+              `工具调用 ${toolCalls} 次（截至停止）。产出已落盘，插件启用后可用 dispatch_followup(${idText}) 续作。`
+          : wasQueued
             ? trigger.by === 'system'
               ? `子 agent 运行时已被系统重启（${trigger.cause}），任务尚未开始执行。可用 dispatch_followup(${idText}) 续作。`
               : `用户已主动停止子 agent 运行，任务尚未开始执行。可用 dispatch_followup(${idText}) 续作。`

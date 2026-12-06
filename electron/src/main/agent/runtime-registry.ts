@@ -19,6 +19,9 @@
 //     pool.reconfigure() 池内换芯；runner / 注册表键不动、零停机
 //   - stopAgentRuntime(target, trigger)：统一停止入口（target = {kind:'member'} 成员全停 / {kind:'scope'} 单作用域；
 //     销毁 runner/pool，成员级另写 DB last_running=0；trigger 透传触发源——AL-R21）
+//   - suspendAgentRuntime(instanceId, trigger)：成员级停止的运行时面（挂起，2026-12-05 插件总闸
+//     设计 §3.3(f) / R4）——与 stopAgentRuntime 成员分支共用同三步（暂停在跑任务 → 销毁全部
+//     作用域 → 停止联动），但不写 last_running：用户的在线意图保留，插件重新启用后原样恢复
 //   - destroyAllTaskDrivenRuntimes()：进程退出时清理（before-quit 调用）
 //
 // v2（Task 10）：dispatch_to/reply_to 值已是 assignmentId，RouterService 直接以 runners
@@ -586,19 +589,27 @@ function armTeamScopeIdleTimer(scope: RuntimeScope): void {
 
 
 /**
- * agent 停止触发源（AL-R21）：stopAgentRuntime 的必填参。
+ * agent 停止触发源（AL-R21）：stopAgentRuntime / suspendAgentRuntime 的必填参。
  * 停止 runtime 不只由用户「停止」触发——团队解散等系统动作同样走这里，而在途链
  * 的止损回执必须如实归因（系统触发写「已被系统重启（原因）」，用户触发沿用
  * 「用户已主动停止」W4 正文）。定义删除 / 成员移除走的是用户动作
  * （`by: 'user'`），不是系统触发。
  * 配置类变更自 2026-12-02 池内换芯起不再停止运行时（改接 reconfigure* 入口）；
- * 插件停用 / 重载自 T4（桥侧守卫落地）起同样改池内重配置，不再经此入口。
+ * 插件重载自 T4（桥侧守卫落地）起同样改池内重配置，不再经此入口；插件停用自
+ * 2026-12-05（插件总闸覆盖插件智能体，设计 §3.3(f)）起对其自带的智能体成员走
+ * suspendAgentRuntime（挂起，带 suspended 标记）。
  */
 export interface AgentStopTrigger {
   /** 触发方：user = 用户动作（停止按钮 / 移除成员 / 删除定义）；system = 系统动作 */
   by: 'user' | 'system';
   /** 简短中文原因（系统触发时进止损回执与任务暂停原因，如「团队解散」；用户动作的原因不进文案——W4 正文按触发方区分） */
   cause: string;
+  /**
+   * 挂起变体（2026-12-05 插件总闸设计 §3.3(f)，R16 / R21）：true = 所属插件停用导致的挂起。
+   * 只在系统触发下有意义——任务暂停原因与止损回执换成挂起文案（「已被系统停止
+   * （所属插件已停用）」），不写「系统重启」；其余组合的文案逐字不变。
+   */
+  suspended?: boolean;
 }
 
 /**
@@ -607,8 +618,8 @@ export interface AgentStopTrigger {
  * 用类型逼出全部调用点逐个声明语义，防「停一个作用域误停全部 / 停成员留半个」。
  * 配置类变更不走这里（2026-12-02 池内换芯设计 §3.3——改接 reconfigure* 入口），
  * 本入口只留给真正的停止：用户停止 / 成员移除 / 定义删除（用户动作）、团队解散
- * （系统动作）。插件停用 / 重载自 T4（桥侧守卫落地，D9 被取代）起改池内重配置，
- * 不再是本入口的调用方。
+ * （系统动作）。插件重载改池内重配置；插件停用对其智能体成员走 suspendAgentRuntime
+ * （不写 last_running）——两者都不是本入口的调用方。
  */
 export type AgentStopTarget =
   | { kind: 'member'; instanceId: string }
@@ -651,16 +662,57 @@ export async function stopAgentRuntime(target: AgentStopTarget, trigger: AgentSt
     return;
   }
   const { instanceId } = target;
+  runMemberStopSteps(instanceId, trigger, () => {
+    // 成员在线态是成员级启停的结果（设计 §4.3）——只有真正的停止写 0；挂起
+    // （suspendAgentRuntime）不传这一步，写不到这里。位置在停止联动之前，与抽取前
+    // 的语句次序一致
+    getDb()
+      .prepare('UPDATE workspace_agent_members SET last_running = 0 WHERE instance_id = ?')
+      .run(instanceId);
+  });
+  logger.info('stopAgentRuntime 完成（成员级：销毁全部作用域 runtime + DB 同步）', {
+    instanceId,
+    by: trigger.by,
+    cause: trigger.cause,
+  });
+}
+
+/**
+ * 成员级停止的运行时面三步（stopAgentRuntime 的成员分支与 suspendAgentRuntime 共用）：
+ *   ① 该成员名下在跑的看板任务转 paused（pauseForTask 服务单点；原因随触发源）
+ *   ② 销毁该成员**全部**作用域的运行时（基础 + 各团队）
+ *   ③ 停止联动（2026-11-04 事故 A 面）：名下在途 dispatch 链立即落终态并投递真实产出
+ *      回执——不留给 sweepDead 误判成心跳超时；成员级不按团队过滤（全部作用域的链
+ *      一起落定）；触发源沿线透传（AL-R21），系统触发的止损回执如实写明原因
+ * afterDestroy 在 ② 与 ③ 之间执行——只有成员级停止传它（写 last_running = 0）；挂起
+ * 不传，结构上就写不到在线意图。
+ */
+function runMemberStopSteps(
+  instanceId: string,
+  trigger: AgentStopTrigger,
+  afterDestroy?: () => void,
+): void {
   pauseRunningTasksForAgent(instanceId, trigger, undefined);
   destroyTaskDrivenRuntime(instanceId);
-  getDb()
-    .prepare('UPDATE workspace_agent_members SET last_running = 0 WHERE instance_id = ?')
-    .run(instanceId);
-  // 停止联动（2026-11-04 事故 A 面）：该 agent 名下在途 dispatch 链立即落终态并
-  // 投递真实产出回执——不留给 sweepDead 误判成心跳超时；成员级不按团队过滤
-  //（全部作用域的链一起落定）；触发源沿线透传（AL-R21），系统触发的止损回执如实写明原因
+  afterDestroy?.();
   notifyAgentStopped(instanceId, trigger);
-  logger.info('stopAgentRuntime 完成（成员级：销毁全部作用域 runtime + DB 同步）', {
+}
+
+/**
+ * 挂起一个成员的运行时（2026-12-05 插件总闸设计 §3.3(f) / R4）：成员级停止的运行时面，
+ * 不写在线意图。
+ *
+ * 与 stopAgentRuntime({ kind: 'member' }) 走同三步（暂停在跑任务 → 销毁全部作用域 →
+ * 停止联动），区别只在不写 last_running：停用插件不是用户的下线动作，在线意图保留，
+ * 所属插件重新启用后原样恢复（下一次拉起 / 开机恢复都读得到）。已暂停的任务不自动
+ * 续跑（R5）。调用方（plugin/reload.ts 阶段零）传带 `suspended: true` 的系统触发源，
+ * 暂停原因与止损回执据此换挂起文案（R16 / R21）。
+ *
+ * 没有运行时 / 没有任务的成员是安全 no-op。
+ */
+export async function suspendAgentRuntime(instanceId: string, trigger: AgentStopTrigger): Promise<void> {
+  runMemberStopSteps(instanceId, trigger);
+  logger.info('suspendAgentRuntime 完成（成员级挂起：销毁全部作用域 runtime，在线意图不动）', {
     instanceId,
     by: trigger.by,
     cause: trigger.cause,
@@ -698,16 +750,21 @@ export function destroyScopeRuntime(scope: RuntimeScope): void {
  *  作用域过滤（2026-12-01 团队作用域设计 §4.5 崩溃归因）：teamFilter 三态——
  *  undefined = 成员级停止，全部 in_progress 任务；null = 基础作用域，只暂停
  *  执行会话为空、或执行会话 team_id IS NULL 的任务；'t1' = 团队作用域，只暂停
- *  执行会话挂该团队的任务。LEFT JOIN sessions 按执行会话团队归属判定。 */
+ *  执行会话挂该团队的任务。LEFT JOIN sessions 按执行会话团队归属判定。
+ *  挂起变体（2026-12-05 插件总闸设计 §3.3(f) / R21）：系统触发且带 suspended 标记 →
+ *  「agent 运行时已被系统停止（所属插件已停用）」；其余组合逐字不变。 */
 function pauseRunningTasksForAgent(
   instanceId: string,
   trigger: AgentStopTrigger,
   teamFilter: string | null | undefined,
 ): void {
-  // user 文案逐字保留（stop-task-pause 回归锁）；system 写明重启原因
+  // user 文案逐字保留（stop-task-pause 回归锁）；system 写明重启原因；挂起变体
+  //（系统触发 + suspended）运行时是被停掉而不是重启——不写「重启」
   const pauseReason =
     trigger.by === 'system'
-      ? `agent 运行时已被系统重启（${trigger.cause}）`
+      ? trigger.suspended === true
+        ? 'agent 运行时已被系统停止（所属插件已停用）'
+        : `agent 运行时已被系统重启（${trigger.cause}）`
       : 'agent 运行已被用户停止';
   // 团队过滤条件三选一（undefined 不拼条件 = 成员级全停，既有行为逐字不变）
   const scopeCondition =
