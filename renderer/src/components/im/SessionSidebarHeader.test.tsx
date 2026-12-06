@@ -6,13 +6,14 @@
 //     createQuick 契约链闭合（T13 移交：onContinue 消费方自 catch）；
 //   ⚡ ws 无成员 → Picker 呈引导文案（去 Agent 管理添加）；
 //   store needsDefaultAgent（NO_DEFAULT_AGENT 错误态）→ 自动弹 Picker；
+//     取消后重进会话视图（组件重挂）不再重弹、再次触发仍然会弹（2026-12-06 D1）；
 //   👥 → CollabSessionDialog 挂载。
 //
 // Mock 策略（momo-test-rules 契约测试）：session/workspace/agent store 均为真实
 // zustand 实例，弹窗组件为真实实现——只在 window.api（IPC 进程边界）mock，
 // 断言生产者真实产出被消费者原样消费（ws id / instanceId 透传）。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import type {
   AgentDefinition,
   SessionMemberInfo,
@@ -69,6 +70,15 @@ const MEMBER_1: WorkspaceAgentMember = {
   lastRunning: true,
   createdAt: '',
 };
+
+/**
+ * 主进程对「工作空间设了默认智能体，但它不可用（所属插件在本工作空间停用）」抛
+ * NoDefaultAgentError（im/session-ops.ts createQuickSession，与「未设置」同一出口）；
+ * 这里是它经 Electron invoke 包装后到达 renderer 的原始形状——ipc/client.ts 的
+ * normalizeIpcError 剥前缀、store 以 message 子串识别 NO_DEFAULT_AGENT，mock 不打折
+ */
+const NO_DEFAULT_AGENT_VIA_IPC =
+  "Error invoking remote method 'session:createQuick': NoDefaultAgentError: NO_DEFAULT_AGENT: workspace ws-1 未设置默认会话 agent";
 
 const DEF_2: AgentDefinition = { ...DEF_1, id: 'def-2', name: '评审员', slug: 'reviewer' };
 
@@ -228,6 +238,60 @@ describe('SessionSidebarHeader — ⚡ 快速会话入口', () => {
     render(<SessionSidebarHeader />);
 
     await waitFor(() => expect(screen.getByText('选择默认会话智能体')).toBeInTheDocument());
+  });
+
+  it('store needsDefaultAgent 触发 Picker → 取消 → 卸载后重新挂载：不再弹出 Picker（D1）', async () => {
+    // 默认智能体所属插件被停用：工作空间设了默认，但主进程建会时抛 NO_DEFAULT_AGENT
+    activateWorkspace(WS_WITH_DEFAULT);
+    mockApi.session.createQuick.mockRejectedValue(new Error(NO_DEFAULT_AGENT_VIA_IPC));
+    const { unmount } = render(<SessionSidebarHeader />);
+
+    // 触发走真实链路：快速会话 → createQuickSession → NO_DEFAULT_AGENT → store 标志置真 → Picker
+    fireEvent.click(screen.getByLabelText('快速会话'));
+    await waitFor(() => expect(screen.getByText('选择默认会话智能体')).toBeInTheDocument());
+    expect(useSessionStore.getState().needsDefaultAgent).toBe(true);
+    // 成员到了弹窗才从空态换成列表 + 取消钮
+    await waitFor(() => expect(screen.getByLabelText('编码助手')).toBeInTheDocument());
+
+    // 取消：只关弹窗、不建会
+    fireEvent.click(screen.getByText('取消'));
+    await waitFor(() =>
+      expect(screen.queryByText('选择默认会话智能体')).not.toBeInTheDocument(),
+    );
+
+    // 切走再切回会话视图 = 头部组件卸载后重新挂载（ViewSidebar 按视图条件渲染）
+    unmount();
+    render(<SessionSidebarHeader />);
+    expect(screen.getByLabelText('快速会话')).toBeInTheDocument();
+    // 给挂载后的 effect 与它触发的重渲染留出落定窗口，再断言「没有自己弹出」
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(screen.queryByText('选择默认会话智能体')).not.toBeInTheDocument();
+  });
+
+  it('取消后再次触发（store 先复位、再置真）仍然会弹——取消不是把弹窗永久压掉', async () => {
+    activateWorkspace(WS_WITH_DEFAULT);
+    mockApi.session.createQuick.mockRejectedValue(new Error(NO_DEFAULT_AGENT_VIA_IPC));
+    render(<SessionSidebarHeader />);
+
+    // 第一次触发 → Picker
+    fireEvent.click(screen.getByLabelText('快速会话'));
+    await waitFor(() => expect(screen.getByText('选择默认会话智能体')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByLabelText('编码助手')).toBeInTheDocument());
+
+    // 取消 → 弹窗关闭（此时 store 标志为 false：弹窗不得滞留，也不得被重新打开）
+    fireEvent.click(screen.getByText('取消'));
+    await waitFor(() =>
+      expect(screen.queryByText('选择默认会话智能体')).not.toBeInTheDocument(),
+    );
+
+    // 组件没有重挂，再点一次快速会话：createQuickSession 开头把标志复位、收到
+    // NO_DEFAULT_AGENT 再置真——effect 按这次翻转重新打开 Picker
+    fireEvent.click(screen.getByLabelText('快速会话'));
+    await waitFor(() => expect(screen.getByText('选择默认会话智能体')).toBeInTheDocument());
+    expect(mockApi.session.createQuick).toHaveBeenCalledTimes(2);
+    expect(mockApi.workspace.setDefaultAgent).not.toHaveBeenCalled();
   });
 
   it('onContinue 消费方自 catch：createQuickSession 抛错不产生未处理 rejection，弹窗已关闭', async () => {

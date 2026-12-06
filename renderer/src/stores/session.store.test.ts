@@ -993,6 +993,27 @@ describe('session.store — createQuickSession / createCollabSession（v25 spec 
     expect(useSessionStore.getState().needsDefaultAgent).toBe(false);
   });
 
+  it('clearNeedsDefaultAgent 把标志置回 false（选择弹窗被取消时调用），不动其他状态', async () => {
+    await useSessionStore.getState().loadSessions('ws-a');
+    useSessionStore.getState().setPendingCreateGroupId('g-1');
+    mockApi.session.createQuick.mockRejectedValueOnce(new Error('NO_DEFAULT_AGENT: 未设置'));
+    await useSessionStore.getState().createQuickSession('ws-a');
+    expect(useSessionStore.getState().needsDefaultAgent).toBe(true);
+
+    useSessionStore.getState().clearNeedsDefaultAgent();
+
+    expect(useSessionStore.getState().needsDefaultAgent).toBe(false);
+    // 只复位这一个标志：会话列表 / 激活会话 / 待归组 id / error 都不受影响
+    const st = useSessionStore.getState();
+    expect(st.sessions).toHaveLength(2);
+    expect(st.activeSessionId).toBe('sess-a1');
+    expect(st.pendingCreateGroupId).toBe('g-1');
+    expect(st.error).toBeNull();
+    // 标志已是 false 时再调（未设默认而手动打开的选择弹窗取消即此形态）：仍为 false
+    useSessionStore.getState().clearNeedsDefaultAgent();
+    expect(useSessionStore.getState().needsDefaultAgent).toBe(false);
+  });
+
   it('createQuickSession 其他 IPC 错误 → error 写入且 needsDefaultAgent 不误置', async () => {
     await useSessionStore.getState().loadSessions('ws-a');
     mockApi.session.createQuick.mockRejectedValueOnce(new Error('数据库锁定'));

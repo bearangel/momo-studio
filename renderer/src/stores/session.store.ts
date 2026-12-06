@@ -85,7 +85,8 @@ interface SessionState {
   currentWorkspaceId: string | null;
   /**
    * createQuickSession 无默认 agent（NO_DEFAULT_AGENT）时置 true——
-   * UI 据此弹一次性选择弹窗；下次 createQuickSession 尝试开始时复位。
+   * UI 据此弹一次性选择弹窗；下次 createQuickSession 尝试开始时复位，
+   * 选择弹窗被取消时也复位（clearNeedsDefaultAgent）——否则重进会话视图会再弹。
    */
   needsDefaultAgent: boolean;
   /**
@@ -200,6 +201,11 @@ interface SessionState {
    * （分组右键菜单建会入口；归组失败 error 提示、会话不回滚）。
    */
   createQuickSession: (workspaceId: string, groupId?: string) => Promise<boolean>;
+  /**
+   * 复位 needsDefaultAgent：选择弹窗被取消时调用。头部组件挂载时也按该标志触发弹窗，
+   * 取消后不复位的话，重进会话视图（组件重挂）会再弹一次。
+   */
+  clearNeedsDefaultAgent: () => void;
   /**
    * 协作会话（spec §4.4）：指定单 agent 或团队（成员快照展开）。
    * title 传 undefined = 动态命名（占位标题起步）。
@@ -713,6 +719,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       return false;
     }
   },
+
+  clearNeedsDefaultAgent: () => set({ needsDefaultAgent: false }),
 
   createCollabSession: async (workspaceId, title, target, groupId) => {
     set({ error: null });

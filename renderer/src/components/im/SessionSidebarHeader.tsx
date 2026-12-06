@@ -36,8 +36,9 @@ export function SessionSidebarHeader() {
     setCollabOpen(true);
   }, [pendingCollabDraft]);
 
-  // needsDefaultAgent 错误态触发：store 在下次 createQuickSession 开始时复位标记，
-  // effect 按翻转触发，不会重复弹（setPickerOpen 幂等）
+  // needsDefaultAgent 错误态触发：effect 按标志翻转触发，挂载时标志为真同样触发；标志在
+  // 下次 createQuickSession 开始时、以及选择弹窗被取消时（onClose → clearNeedsDefaultAgent）
+  // 复位——只靠前者的话，取消后重进会话视图（本组件重挂）会再弹一次
   useEffect(() => {
     if (needsDefaultAgent) setPickerOpen(true);
   }, [needsDefaultAgent]);
@@ -95,7 +96,11 @@ export function SessionSidebarHeader() {
         <DefaultAgentPickerDialog
           workspaceId={workspace.id}
           onContinue={() => void handlePickerContinue()}
-          onClose={() => setPickerOpen(false)}
+          onClose={() => {
+            setPickerOpen(false);
+            // 取消即复位 store 标志：否则本组件随会话视图重挂时，上面的 effect 会再弹一次
+            useSessionStore.getState().clearNeedsDefaultAgent();
+          }}
         />
       )}
       {collabOpen && (
