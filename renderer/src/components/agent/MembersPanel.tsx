@@ -14,11 +14,16 @@
 //   （2 行截断 + 整卡 title 全文，空说明 →「暂无说明」占位）。
 //   定值合同：卡片 surface-1 底 / rounded-lg / p-3 / hover surface-2+border-strong；
 //   说明 12px / 1.55 / min-h 37px；状态徽标 11px 胶囊；操作行 hover 浮现（语义与集合不变）。
+// 插件总闸（2026-12-05 设计 R6；预览定值 §1）：成员卡片是管理面——所属插件在本工作空间停用
+// 的成员保留并标「插件已停用」：状态胶囊第三态（warning 档）、不渲染启动 / 停止、「设为默认」
+// 禁用；编辑 / 移出照常，卡片本体不加降级样式。在线与否一律经 lib/member-status 判——被挂起的
+// 成员仍保留 lastRunning = true（在线意图），裸读会把它显示成「运行中」。
 import { useEffect, useMemo, useState } from 'react';
-import { Bot, Pause, Play, Star } from 'lucide-react';
+import { Ban, Bot, Pause, Play, Star } from 'lucide-react';
 import { useAgentStore } from '../../stores/agent.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { useSessionStore } from '../../stores/session.store';
+import { UNAVAILABLE_LABEL, memberStatus } from '../../lib/member-status';
 import { MemberEditDialog } from './MemberEditDialog';
 import { AgentConfigDialog } from './AgentConfigDialog';
 import { AddAgentDialog } from './AddAgentDialog';
@@ -144,6 +149,10 @@ interface CardProps {
 /** 卡片操作钮共用态（预览定值合同：12px 文字钮，hover 底 surface-3）；移出变体改 error 色 */
 const CARD_OP_BTN = 'rounded px-[5px] py-0.5 text-xs text-secondary transition-colors hover:bg-surface-3 hover:text-primary';
 
+/** 「设为默认」不可点时的样式（定值清单 §1）：接在 CARD_OP_BTN 后面，只在不可用成员的卡片上加 */
+const CARD_OP_BTN_DISABLED =
+  'disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-secondary';
+
 function MemberCard({
   member,
   def,
@@ -155,7 +164,10 @@ function MemberCard({
   onRemove,
 }: CardProps) {
   const isDefault = workspace?.defaultAgentInstanceId === member.instanceId;
-  const isRunning = member.lastRunning;
+  // 三态（lib/member-status）：不可用优先于在线意图——被挂起的成员仍保留 lastRunning = true
+  const status = memberStatus(member);
+  const isRunning = status === 'online';
+  const isUnavailable = status === 'unavailable';
   const desc = def?.description?.trim();
 
   return (
@@ -175,18 +187,26 @@ function MemberCard({
           </span>
         )}
         <span className="flex-1" />
+        {/* 状态胶囊三态：不可用 →「插件已停用」（定值清单 §1 形状 A，warning 档）；其余两支类名不变 */}
         <span
+          data-testid={isUnavailable ? 'member-unavailable-pill' : undefined}
           className={cn(
             'inline-flex shrink-0 items-center gap-1 rounded-full px-[7px] py-px text-[11px]',
-            isRunning ? 'bg-status-success-tint text-status-success' : 'bg-surface-3 text-disabled',
+            isUnavailable
+              ? 'bg-status-warning-tint text-status-warning'
+              : isRunning
+                ? 'bg-status-success-tint text-status-success'
+                : 'bg-surface-3 text-disabled',
           )}
         >
-          {isRunning ? (
+          {isUnavailable ? (
+            <Ban size={10} strokeWidth={2} aria-hidden />
+          ) : isRunning ? (
             <Play size={10} strokeWidth={2} aria-hidden />
           ) : (
             <Pause size={10} strokeWidth={2} aria-hidden />
           )}
-          {isRunning ? '运行中' : '已停止'}
+          {isUnavailable ? UNAVAILABLE_LABEL : isRunning ? '运行中' : '已停止'}
         </span>
       </div>
 
@@ -199,7 +219,8 @@ function MemberCard({
           <span className="truncate text-[11px] text-tertiary">{def.modelName}</span>
         )}
         <div className="ml-auto flex gap-0.5 whitespace-nowrap opacity-0 transition-opacity group-hover:opacity-100">
-          {isRunning ? (
+          {/* 不可用成员被挂起：不渲染启动 / 停止（DOM 里没有，不是禁用） */}
+          {isUnavailable ? null : isRunning ? (
             <button type="button" onClick={() => onStop(member)} className={CARD_OP_BTN}>
               停止
             </button>
@@ -212,7 +233,8 @@ function MemberCard({
             <button
               type="button"
               onClick={() => void setDefaultAgent(workspace.id, member.instanceId)}
-              className={CARD_OP_BTN}
+              disabled={isUnavailable}
+              className={cn(CARD_OP_BTN, isUnavailable && CARD_OP_BTN_DISABLED)}
             >
               设为默认
             </button>

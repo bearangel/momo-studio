@@ -11,7 +11,9 @@
 //
 // 模型区（v2.2 P4 fix）：key 区已移除；模型为全局定义属性（写入 agent_definitions），
 // ProviderModelPicker 受控 + 数据自理，保存链 updateDefinition 先于 setMemberDeltas。
-// pendingRestart 条件 = (modelChanged || deltasChanged) && member.lastRunning。
+// pendingRestart 条件 = (modelChanged || deltasChanged) && isMemberOnline(member)。
+// 插件总闸 Task 13：「在线」经 lib/member-status 判——所属插件停用而被挂起的成员即使
+// lastRunning 仍是 true，保存后也不提示重启、不启停。
 //
 // Mock 策略（momo-test-rules）：mock 收窄到 IPC 边界（window.api 桩）+
 // store.setState 注入 mock action；deltas 计算/比较走真实 capability-helpers。
@@ -418,6 +420,55 @@ describe('MemberEditDialog — 重启提示', () => {
 
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(stopMemberMock).not.toHaveBeenCalled();
+  });
+});
+
+// ── 插件总闸 Task 13（2026-12-05 设计 R6）：成员不可用时「在线」判定经 lib/member-status ──
+describe('MemberEditDialog — 成员不可用（插件总闸 Task 13）', () => {
+  it('成员不可用（lastRunning 仍为 true）+ delta 变化 → 保存后直接关闭：不提示重启、不启停', async () => {
+    const onClose = vi.fn();
+    render(
+      <MemberEditDialog
+        // 被挂起的成员保留 lastRunning = true（在线意图）；不可用只看 unavailableReason
+        member={buildMember({ lastRunning: true, unavailableReason: 'plugin_disabled' })}
+        def={buildDef()}
+        onClose={onClose}
+      />,
+    );
+    await openGroup('Shell');
+    fireEvent.click(screen.getByLabelText('终端命令（bash）'));
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+
+    await waitFor(() => {
+      expect(setMemberDeltasMock).toHaveBeenCalledTimes(1);
+    });
+    await waitFor(() => {
+      expect(onClose).toHaveBeenCalledTimes(1);
+    });
+    // 改动照常落库（保存本身不受影响）
+    expect(setMemberDeltasMock.mock.calls[0]![1]).toMatchObject({ addedTools: ['bash'] });
+    // 没有「需重启」提示态（那会替换整个弹窗、并吞掉关闭）
+    expect(screen.queryByText(/需重启/)).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '立即重启' })).not.toBeInTheDocument();
+    expect(stopMemberMock).not.toHaveBeenCalled();
+    expect(startMemberMock).not.toHaveBeenCalled();
+  });
+
+  it('边界：unavailableReason 为 null 的在线成员照旧提示重启（既有行为不变）', async () => {
+    render(
+      <MemberEditDialog
+        member={buildMember({ lastRunning: true, unavailableReason: null })}
+        def={buildDef()}
+        onClose={() => {}}
+      />,
+    );
+    await openGroup('Shell');
+    fireEvent.click(screen.getByLabelText('终端命令（bash）'));
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => {
+      expect(setMemberDeltasMock).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.getByText(/需重启/)).toBeInTheDocument();
   });
 });
 

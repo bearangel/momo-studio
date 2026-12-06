@@ -11,6 +11,10 @@
 //   - store 为真实 zustand 实例，setState 注入状态与 action 桩；
 //   - IPC 边界 window.api.agent.getEffectiveCapabilities 桩（inst-2 故意缺 key——降级契约）；
 //   - 断言生产消费的字段（instanceId 原样透传给 setDefaultAgent 与 onContinue）。
+//
+// 插件总闸 Task 13（2026-12-05 设计 R6）：本弹窗是选择类界面——所属插件在当前工作空间停用的
+// 成员不列；空态与「仅一名成员时自动预选」都按可用成员判；生效能力只为可用成员拉取。
+// 夹具里不可用的成员同时 lastRunning: true。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import type { AgentDefinition, EffectiveCapabilities, WorkspaceAgentMember } from '../../ipc/types';
@@ -71,6 +75,17 @@ const MEMBER_2: WorkspaceAgentMember = {
   agentUserId: '@reviewer:local',
   agentName: '评审员',
   lastRunning: false,
+};
+
+/** 所属插件在本工作空间停用的成员（插件总闸 Task 13）：被挂起，但 lastRunning 仍是 true */
+const MEMBER_OFF: WorkspaceAgentMember = {
+  ...MEMBER_1,
+  instanceId: 'inst-5',
+  agentDefinitionId: 'def-5',
+  agentUserId: '@navigator:local',
+  agentName: '导航员',
+  lastRunning: true,
+  unavailableReason: 'plugin_disabled',
 };
 
 /** inst-1 生效桶固定；inst-2 故意缺 key——def 级降级契约（Task 12 交接 CRITICAL） */
@@ -262,5 +277,56 @@ describe('DefaultAgentPickerDialog — 单选行为（卡片化回归锁）', ()
       <DefaultAgentPickerDialog workspaceId="ws-1" onContinue={() => {}} onClose={() => {}} />,
     );
     expect(screen.getByRole('button', { name: '设为默认并继续' })).toBeDisabled();
+  });
+});
+
+// ── 插件总闸 Task 13（2026-12-05 设计 R6）：选择类界面不列不可用的插件智能体 ──
+describe('DefaultAgentPickerDialog — 插件总闸：不列不可用成员（Task 13，R6；选择类界面）', () => {
+  function renderPicker(onContinue: (instanceId: string) => void = () => {}): void {
+    render(
+      <DefaultAgentPickerDialog workspaceId="ws-1" onContinue={onContinue} onClose={() => {}} />,
+    );
+  }
+
+  it('不列不可用成员；生效能力只为可用成员拉取', async () => {
+    useAgentStore.setState({ members: [MEMBER_1, MEMBER_2, MEMBER_OFF] });
+    renderPicker();
+    expect(screen.getByLabelText('编码助手')).toBeInTheDocument();
+    expect(screen.getByLabelText('评审员')).toBeInTheDocument();
+    // 整张卡不出现：没有单选卡、没有名字
+    expect(screen.queryByLabelText('导航员')).not.toBeInTheDocument();
+    expect(screen.queryByText('导航员')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('radio')).toHaveLength(2);
+    await waitFor(() => expect(getEffectiveCapabilities).toHaveBeenCalledWith(['inst-1', 'inst-2']));
+  });
+
+  it('只有一名成员且不可用：不自动预选、显示空态；不拉生效能力、没有确认按钮', async () => {
+    useAgentStore.setState({ members: [MEMBER_OFF] });
+    const onContinue = vi.fn();
+    renderPicker(onContinue);
+    expect(await screen.findByText('当前工作空间暂无智能体成员')).toBeInTheDocument();
+    expect(screen.getByText(/请先到「智能体」页添加智能体成员/)).toBeInTheDocument();
+    expect(screen.queryByLabelText('导航员')).not.toBeInTheDocument();
+    expect(screen.queryByRole('radio')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '设为默认并继续' })).not.toBeInTheDocument();
+    expect(getEffectiveCapabilities).not.toHaveBeenCalled();
+    expect(setDefaultAgent).not.toHaveBeenCalled();
+    expect(onContinue).not.toHaveBeenCalled();
+  });
+
+  it('两名成员里只有一名可用 → 按可用清单判「仅一名」：自动预选那一名', async () => {
+    useAgentStore.setState({ members: [MEMBER_2, MEMBER_OFF] });
+    const onContinue = vi.fn();
+    renderPicker(onContinue);
+    expect(screen.queryByLabelText('导航员')).not.toBeInTheDocument();
+    const card = screen.getByLabelText('评审员');
+    await waitFor(() => expect(card).toHaveAttribute('aria-checked', 'true'));
+    const submit = screen.getByRole('button', { name: '设为默认并继续' });
+    expect(submit).not.toBeDisabled();
+    await waitFor(() => expect(getEffectiveCapabilities).toHaveBeenCalledWith(['inst-2']));
+
+    fireEvent.click(submit);
+    await waitFor(() => expect(onContinue).toHaveBeenCalledWith('inst-2'));
+    expect(setDefaultAgent).toHaveBeenCalledWith('ws-1', 'inst-2');
   });
 });

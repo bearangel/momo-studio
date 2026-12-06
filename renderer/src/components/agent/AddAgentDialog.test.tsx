@@ -9,6 +9,11 @@
 // 2026-10-22 Task 13 扩展：def 行换 AgentPickerCard——def 级能力徽标（计数 =
 // defaultTools 长度，title 含「默认能力」）+ 描述两行合同（空描述「暂无说明」占位）。
 // def 行无 instanceId，能力恒为 def 级降级（不触 getEffectiveCapabilities IPC）。
+//
+// 插件总闸 Task 13（2026-12-05 设计 R6）：本弹窗是选择类界面——所属插件在当前工作空间
+// 停用的智能体定义整行不列（既不是禁用行，也不带标记）；空态按**可用**定义判。定义上的
+// unavailableReason 只有 agent.list(workspaceId) 带工作空间时才附，所以 loadDefinitions
+// 必须带活动工作空间 id。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { AddAgentDialog } from './AddAgentDialog';
@@ -273,5 +278,61 @@ describe('AddAgentDialog — 空态与取消', () => {
     await screen.findByText('所有智能体均已加入本工作空间');
     fireEvent.click(screen.getByRole('button', { name: '取消' }));
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('AddAgentDialog — 插件总闸：不可用的插件智能体不列（Task 13，R6；选择类界面）', () => {
+  /** 所属插件在当前工作空间停用的插件智能体定义（载荷带 unavailableReason；清单仍是全量） */
+  const disabledPluginDef = (overrides: Partial<AgentDefinition> = {}): AgentDefinition =>
+    def({
+      id: 'def-off',
+      name: '导航员',
+      slug: 'navigator',
+      source: 'plugin',
+      unavailableReason: 'plugin_disabled',
+      ...overrides,
+    });
+
+  it('挂载时 loadDefinitions 带活动工作空间 id（unavailableReason 标注按工作空间判定）', async () => {
+    seedStore([def({ id: 'def-c', name: '审查员', slug: 'reviewer' })], []);
+    render(<AddAgentDialog onClose={() => {}} />);
+    await screen.findByText('审查员');
+    expect(useAgentStore.getState().loadDefinitions).toHaveBeenCalledWith('ws-1');
+  });
+
+  it('不可用的插件智能体不在可添加列表；可用定义照列（unavailableReason 为 null = 可用）', async () => {
+    seedStore(
+      [
+        // 显式 null 与缺键同义 = 可用
+        def({ id: 'def-c', name: '审查员', slug: 'reviewer', unavailableReason: null }),
+        disabledPluginDef(),
+      ],
+      [],
+    );
+    render(<AddAgentDialog onClose={() => {}} />);
+    expect(await screen.findByText('审查员')).toBeInTheDocument();
+    // 整行不出现：没有名字、没有描述、也没有「加入」按钮
+    expect(screen.queryByText('导航员')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '加入' })).toBeInTheDocument();
+    expect(screen.getAllByRole('button', { name: '加入' })).toHaveLength(1);
+  });
+
+  it('空态按可用定义判：仅有的定义属于已停用插件 → 「暂无可用智能体定义」，不是「均已加入」', async () => {
+    seedStore([disabledPluginDef()], []);
+    render(<AddAgentDialog onClose={() => {}} />);
+    expect(await screen.findByText('暂无可用智能体定义')).toBeInTheDocument();
+    expect(screen.queryByText('所有智能体均已加入本工作空间')).not.toBeInTheDocument();
+    expect(screen.queryByText('导航员')).not.toBeInTheDocument();
+  });
+
+  it('空态按可用定义判：可用定义都已加入、没加入的只有不可用的 → 「所有智能体均已加入本工作空间」', async () => {
+    seedStore(
+      [def({ id: 'def-in', name: '已在工作空间的', slug: 'already-in' }), disabledPluginDef()],
+      [member('def-in', '已在工作空间的')],
+    );
+    render(<AddAgentDialog onClose={() => {}} />);
+    expect(await screen.findByText('所有智能体均已加入本工作空间')).toBeInTheDocument();
+    expect(screen.queryByText('暂无可用智能体定义')).not.toBeInTheDocument();
+    expect(screen.queryByText('导航员')).not.toBeInTheDocument();
   });
 });

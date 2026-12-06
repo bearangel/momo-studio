@@ -7,8 +7,13 @@
 // Mock 策略（momo-test-rules）：
 //   - store 为真实 zustand 实例，setState 注入状态与 action 桩；
 //   - 断言生产消费的字段（teamId / leaderInstanceId 对应关系）。
+//
+// 插件总闸 Task 13（2026-12-05 设计 R6；预览定值 §6a）：团队面板是管理面——所属插件在当前
+// 工作空间停用的成员与队长保留，chip 外侧右边带「插件已停用」行内标记（UnavailableMemberTag，
+// 形状 C）；队长 chip 的 accent 描边 + 皇冠不变。Team.members 来自主进程 rowToMember，
+// 带 unavailableReason；夹具里不可用的成员同时 lastRunning: true。
 import { describe, it, expect, beforeEach, afterEach, vi, type MockInstance } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import type { AgentDefinition, Team, Workspace, WorkspaceAgentMember } from '../../ipc/types';
 
 const { TeamsPanel } = await import('./TeamsPanel');
@@ -91,6 +96,26 @@ const TEAM: Team = {
   leaderInstanceId: 'inst-1',
   members: [MEMBER_LEADER, MEMBER_MEMBER],
   createdAt: '',
+};
+
+/** 所属插件在本工作空间停用的成员「导航员」（插件总闸 Task 13）：被挂起，但 lastRunning 仍是 true */
+const MEMBER_OFF: WorkspaceAgentMember = {
+  ...MEMBER_LEADER,
+  instanceId: 'inst-5',
+  agentDefinitionId: 'def-5',
+  agentUserId: '@navigator:local',
+  agentName: '导航员',
+  lastRunning: true,
+  unavailableReason: 'plugin_disabled',
+};
+
+/** 同样不可用的队长「领航员」 */
+const MEMBER_OFF_LEADER: WorkspaceAgentMember = {
+  ...MEMBER_OFF,
+  instanceId: 'inst-6',
+  agentDefinitionId: 'def-6',
+  agentUserId: '@pilot:local',
+  agentName: '领航员',
 };
 
 const loadTeamsMock = vi.fn();
@@ -293,5 +318,101 @@ describe('TeamsPanel — 团队附加能力徽标（2026-12-01 团队作用域�
       expect(screen.queryByText(/\+\d+ 技能/)).not.toBeInTheDocument();
     });
     expect(screen.queryByText(/\+\d+ MCP/)).not.toBeInTheDocument();
+  });
+});
+
+describe('TeamsPanel — 插件总闸：不可用的成员与队长带「插件已停用」标记（Task 13，R6；管理面：保留并标）', () => {
+  /** 形状 C 行内标记的类名（定值清单 §6a「样式：形状 C（同看板卡片）」，逐字） */
+  const SHAPE_C_CLASS =
+    'inline-flex items-center whitespace-nowrap shrink-0 rounded px-1 py-[3px] text-[11px] leading-none text-status-warning bg-status-warning-tint';
+  const LEADER_CHIP_CLASS =
+    'inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded border border-accent-500/40 bg-surface-active text-accent-600 dark:text-accent-300';
+  const MEMBER_CHIP_CLASS =
+    'inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded border border-subtle bg-surface-2 text-secondary';
+
+  beforeEach(() => {
+    // 一个团队：队长「领航员」不可用；成员「编码助手」可用、「导航员」不可用
+    useAgentStore.setState({
+      teams: [
+        { ...TEAM, leaderInstanceId: 'inst-6', members: [MEMBER_OFF_LEADER, MEMBER_LEADER, MEMBER_OFF] },
+      ],
+    });
+  });
+
+  async function renderLoaded(): Promise<void> {
+    render(<TeamsPanel />);
+    await waitFor(() => expect(loadTeamsMock).toHaveBeenCalledWith('ws-1'));
+  }
+
+  /** 某成员的 chip 与它外面那层（chip 与标记一起包在不换行的一层里） */
+  function chipOf(name: string): { chip: HTMLElement; wrapper: HTMLElement; tag: HTMLElement | null } {
+    const chip = screen.getByText(name);
+    if (!chip.parentElement) throw new Error(`chip「${name}」外面没有包裹层`);
+    const wrapper = chip.parentElement;
+    return { chip, wrapper, tag: within(wrapper).queryByText('插件已停用') };
+  }
+
+  it('不可用的成员与队长 chip 右侧都带标记；可用成员不带', async () => {
+    await renderLoaded();
+    // 管理面保留：三名成员的 chip 都在，标记恰好两个
+    expect(screen.getByText('编码助手')).toBeInTheDocument();
+    expect(screen.getByText('导航员')).toBeInTheDocument();
+    expect(screen.getByText('领航员')).toBeInTheDocument();
+    expect(screen.getAllByText('插件已停用')).toHaveLength(2);
+
+    for (const name of ['导航员', '领航员']) {
+      const { tag } = chipOf(name);
+      expect(tag).not.toBeNull();
+      expect(tag).toHaveTextContent(/^插件已停用$/);
+      expect(tag!.getAttribute('class')).toBe(SHAPE_C_CLASS);
+    }
+    // 可用成员：那一层里只有 chip 自己
+    const ok = chipOf('编码助手');
+    expect(ok.tag).toBeNull();
+    expect(ok.wrapper.children).toHaveLength(1);
+    expect(ok.wrapper.firstElementChild).toBe(ok.chip);
+  });
+
+  it('标记在 chip 外侧右边：两者同在不换行的一层里（间距 gap-1），chip 自身不带标记、不变色', async () => {
+    await renderLoaded();
+    for (const name of ['导航员', '领航员']) {
+      const { chip, wrapper, tag } = chipOf(name);
+      expect(wrapper.tagName).toBe('SPAN');
+      expect(wrapper.getAttribute('class')).toBe('inline-flex items-center gap-1');
+      // 层里只有 chip 与标记两个元素：chip 在前，标记紧随其后
+      expect(wrapper.children).toHaveLength(2);
+      expect(wrapper.firstElementChild).toBe(chip);
+      expect(wrapper.lastElementChild).toBe(tag);
+      expect(chip).not.toContainElement(tag);
+      expect(
+        chip.compareDocumentPosition(tag!) & Node.DOCUMENT_POSITION_FOLLOWING,
+      ).toBeTruthy();
+      // 标记自己不折行（不会折到下一行跟错人）
+      expect(tag).toHaveClass('whitespace-nowrap');
+      // 标记不是 chip 的一部分：chip 里没有这句、也没有 warning 底色
+      expect(within(chip).queryByText('插件已停用')).toBeNull();
+      expect(chip).not.toHaveClass('bg-status-warning-tint');
+    }
+  });
+
+  it('不可用的队长 chip 仍是 accent 描边 + 皇冠（title 不变）；不可用的普通成员 chip 样式不变', async () => {
+    await renderLoaded();
+    const leaderChip = screen.getByTitle('团队 leader');
+    expect(leaderChip).toHaveTextContent('领航员');
+    expect(leaderChip.getAttribute('class')).toBe(LEADER_CHIP_CLASS);
+    expect(leaderChip.querySelector('svg.lucide-crown')).toBeInTheDocument();
+
+    const memberChip = screen.getByText('导航员');
+    expect(memberChip.getAttribute('class')).toBe(MEMBER_CHIP_CLASS);
+    expect(memberChip.querySelector('svg')).not.toBeInTheDocument();
+    expect(memberChip).not.toHaveAttribute('title');
+  });
+
+  it('成员都可用的团队不带任何标记（R6 只动不可用成员）', async () => {
+    useAgentStore.setState({ teams: [TEAM] });
+    await renderLoaded();
+    expect(screen.getByText('攻坚组')).toBeInTheDocument();
+    expect(screen.getByText('编码助手')).toBeInTheDocument();
+    expect(screen.queryByText('插件已停用')).not.toBeInTheDocument();
   });
 });

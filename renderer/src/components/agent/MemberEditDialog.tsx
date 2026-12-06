@@ -16,9 +16,11 @@
 //
 // 保存链顺序：模型有变化 → ipc.agent.updateDefinition 先于 setMemberDeltas
 // （spec §3.3b：定义修改是先行条件，能力 deltas 是成员级追加）。pendingRestart
-// 条件 = (modelChanged || deltasChanged) && member.lastRunning。
+// 条件 = (modelChanged || deltasChanged) && isMemberOnline(member)。
 //
-// 重启提示：保存成功后若（模型 或 deltas 有变化）且成员运行中（lastRunning）
+// 重启提示：保存成功后若（模型 或 deltas 有变化）且成员在线（经 lib/member-status 判——
+// 插件总闸，2026-12-05 设计 R6：所属插件停用而被挂起的成员即使 lastRunning 仍是 true 也不算
+// 在线，保存后不给提示、不启停）
 // → 弹内提示「需重启才能生效」，用户可选 [立即重启]（stop + start）或
 // [稍后]（仅关闭）。提示态替换整个弹窗（仍是普通 Dialog，不走双栏壳）。
 //
@@ -29,6 +31,7 @@ import { useEffect, useId, useMemo, useState } from 'react';
 import { Smile } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import { useAgentStore } from '../../stores/agent.store';
+import { isMemberOnline } from '../../lib/member-status';
 import { Button } from '../ui/Button';
 import { Dialog } from '../ui/Dialog';
 import { CapabilityPanel } from './CapabilityPanel';
@@ -201,7 +204,7 @@ export function MemberEditDialog({ member, def, onClose }: Props) {
       await setMemberDeltasAction(member.instanceId, newDeltas);
       const deltasChanged = !deltasEqual(newDeltas, initialDeltas);
       setInitialDeltas(newDeltas);
-      if ((modelChanged || deltasChanged) && member.lastRunning) {
+      if ((modelChanged || deltasChanged) && isMemberOnline(member)) {
         setPendingRestart(true);
       } else {
         onClose();

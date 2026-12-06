@@ -12,6 +12,11 @@
 //   - store 为真实 zustand 实例，setState 注入状态与 action 桩（不 mock store 模块）；
 //   - 成员操作全部走 store action（startMember/stopMember/removeMember/setDefaultAgent），
 //     断言生产消费的字段（instanceId / workspaceId）。
+//
+// 插件总闸 Task 13（2026-12-05 设计 R6；预览定值 §1）：成员卡片是管理面——所属插件在当前
+// 工作空间停用的成员**保留并标「插件已停用」**：状态胶囊第三态、不渲染启动 / 停止、「设为默认」
+// 禁用，编辑 / 移出照常。在线 / 不可用一律经 lib/member-status 判（被挂起的成员仍保留
+// lastRunning = true，夹具照此造，才能杀死「仍按 lastRunning 判」的变异）。
 import { describe, it, expect, beforeEach, afterEach, vi, type MockInstance } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import type { AgentDefinition, Team, Workspace, WorkspaceAgentMember } from '../../ipc/types';
@@ -110,6 +115,31 @@ const MEMBER_NORMAL: WorkspaceAgentMember = {
   agentUserId: '@reviewer:local',
   agentName: '评审员',
   lastRunning: false,
+};
+
+/** 导航员（插件自带的智能体；def 行——成员卡片的能力 / 模型 / 说明来源） */
+const DEF_NAV: AgentDefinition = {
+  ...DEF_1,
+  id: 'def-nav',
+  name: '导航员',
+  slug: 'navigator',
+  iconEmoji: '🧭',
+  description: '熟悉代码图谱的导航员：按符号查定义与引用',
+  modelName: 'glm-4.6',
+};
+
+/**
+ * 所属插件在本工作空间停用的成员（插件总闸 Task 13）：被挂起，但 lastRunning 仍是 true
+ * ——那是用户的在线意图，裸读 lastRunning 会把它显示成「运行中」。
+ */
+const MEMBER_UNAVAILABLE: WorkspaceAgentMember = {
+  ...MEMBER_DEFAULT,
+  instanceId: 'inst-3',
+  agentDefinitionId: 'def-nav',
+  agentUserId: '@navigator:local',
+  agentName: '导航员',
+  lastRunning: true,
+  unavailableReason: 'plugin_disabled',
 };
 
 // store action 桩
@@ -347,5 +377,116 @@ describe('MembersPanel — 移出工作空间（leader 守卫路径）', () => {
     expect(message).toContain('攻坚组');
     expect(message).toContain('值班组');
     expect(message).toContain('评审员');
+  });
+});
+
+describe('MembersPanel — 插件总闸：不可用成员卡片（Task 13，R6；管理面：保留并标「插件已停用」）', () => {
+  beforeEach(() => {
+    useAgentStore.setState({
+      definitions: [DEF_1, DEF_2, DEF_NAV],
+      members: [MEMBER_UNAVAILABLE],
+    });
+  });
+
+  /** 状态胶囊形状 A（定值清单 §1）：既有布局类 + warning 档 */
+  const PILL_CLASS =
+    'inline-flex shrink-0 items-center gap-1 rounded-full px-[7px] py-px text-[11px] bg-status-warning-tint text-status-warning';
+  /** 卡片操作钮（可用成员的样子；定值清单 §1「设为默认」= 它 + disabled:* 四个类） */
+  const CARD_OP_BTN = 'rounded px-[5px] py-0.5 text-xs text-secondary transition-colors hover:bg-surface-3 hover:text-primary';
+  const CARD_OP_BTN_DISABLED =
+    'disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-secondary';
+  /** 卡片本体（定值清单 §1「卡片本体不变」） */
+  const CARD_CLASS =
+    'group rounded-lg border border-subtle bg-surface-1 p-3 transition-colors hover:border-strong hover:bg-surface-2';
+
+  it('状态胶囊第三态：文案「插件已停用」+ 形状 A 类名（warning 档）+ Ban 图标 10 / 2；不是「运行中」也不是「已停止」', async () => {
+    await renderLoaded();
+    const pill = within(cardOf('导航员')).getByText('插件已停用');
+    expect(pill.getAttribute('class')).toBe(PILL_CLASS);
+    expect(pill).toHaveClass('bg-status-warning-tint', 'text-status-warning');
+    // 图标：Ban（lucide），与既有 Play / Pause 同尺寸同线宽
+    const icon = pill.querySelector('svg');
+    expect(icon).not.toBeNull();
+    expect(icon).toHaveClass('lucide-ban');
+    expect(icon).toHaveAttribute('width', '10');
+    expect(icon).toHaveAttribute('height', '10');
+    expect(icon).toHaveAttribute('stroke-width', '2');
+    expect(icon).toHaveAttribute('aria-hidden', 'true');
+    // 胶囊里只有图标 + 文案
+    expect(pill.textContent).toBe('插件已停用');
+    // lastRunning 仍是 true 的成员不再显示成「运行中」
+    expect(screen.queryByText('运行中')).not.toBeInTheDocument();
+    expect(screen.queryByText('已停止')).not.toBeInTheDocument();
+  });
+
+  it('启动 / 停止按钮不在 DOM（不是禁用）；「设为默认」渲染并 disabled，类名 = CARD_OP_BTN + disabled:*', async () => {
+    await renderLoaded();
+    const card = cardOf('导航员');
+    expect(within(card).queryByRole('button', { name: '启动' })).not.toBeInTheDocument();
+    expect(within(card).queryByRole('button', { name: '停止' })).not.toBeInTheDocument();
+    expect(screen.queryByText('启动')).not.toBeInTheDocument();
+    expect(screen.queryByText('停止')).not.toBeInTheDocument();
+
+    const setDefault = within(card).getByRole('button', { name: '设为默认' });
+    expect(setDefault).toBeDisabled();
+    expect(setDefault.getAttribute('class')).toBe(`${CARD_OP_BTN} ${CARD_OP_BTN_DISABLED}`);
+    // 点了也不生效
+    fireEvent.click(setDefault);
+    expect(setDefaultAgentMock).not.toHaveBeenCalled();
+  });
+
+  it('编辑 / 移出照常可用（收到的是这一个成员）', async () => {
+    await renderLoaded();
+    const card = cardOf('导航员');
+    expect(within(card).getByText('编辑')).toBeInTheDocument();
+    expect(within(card).getByText('移出')).toBeInTheDocument();
+
+    fireEvent.click(within(card).getByText('编辑'));
+    await waitFor(() => {
+      expect(screen.getByTestId('member-edit-dialog')).toBeInTheDocument();
+    });
+    expect(editDialogMock.mock.calls[0]![0]).toMatchObject({
+      member: { instanceId: 'inst-3', unavailableReason: 'plugin_disabled' },
+      def: { id: 'def-nav' },
+    });
+
+    fireEvent.click(within(card).getByText('移出'));
+    await waitFor(() => {
+      expect(removeMemberMock).toHaveBeenCalledWith('inst-3');
+    });
+    expect(confirmSpy).toHaveBeenCalled();
+    // 全程没有任何启停 / 设默认
+    expect(startMemberMock).not.toHaveBeenCalled();
+    expect(stopMemberMock).not.toHaveBeenCalled();
+    expect(setDefaultAgentMock).not.toHaveBeenCalled();
+  });
+
+  it('卡片本体不加降级样式（类名与可用成员的卡片逐字相同）；它是默认成员时星标照旧、不出「设为默认」', async () => {
+    useWorkspaceStore.setState({ workspaces: [{ ...WS, defaultAgentInstanceId: 'inst-3' }] });
+    useAgentStore.setState({ members: [MEMBER_UNAVAILABLE, MEMBER_NORMAL] });
+    await renderLoaded();
+    // 管理面不隐藏：两张卡片都在
+    expect(document.querySelectorAll('[data-member-card]')).toHaveLength(2);
+    const unavailableCard = cardOf('导航员');
+    expect(unavailableCard.getAttribute('class')).toBe(CARD_CLASS);
+    expect(cardOf('评审员').getAttribute('class')).toBe(CARD_CLASS);
+
+    expect(within(unavailableCard).getByTitle('默认会话智能体')).toBeInTheDocument();
+    // 渲染条件仍是 workspace && !isDefault：默认成员不出「设为默认」
+    expect(within(unavailableCard).queryByText('设为默认')).not.toBeInTheDocument();
+  });
+
+  it('可用的离线成员不受影响：「已停止」+ 启动可用 +「设为默认」可用（类名与改前逐字相同）', async () => {
+    useAgentStore.setState({ members: [MEMBER_UNAVAILABLE, MEMBER_NORMAL] });
+    await renderLoaded();
+    const card = cardOf('评审员');
+    expect(within(card).getByText('已停止')).toBeInTheDocument();
+    expect(within(card).getByText('启动')).toBeEnabled();
+
+    const setDefault = within(card).getByRole('button', { name: '设为默认' });
+    expect(setDefault).toBeEnabled();
+    expect(setDefault.getAttribute('class')).toBe(CARD_OP_BTN);
+    fireEvent.click(setDefault);
+    expect(setDefaultAgentMock).toHaveBeenCalledWith('ws-1', 'inst-2');
   });
 });

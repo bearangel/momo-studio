@@ -13,6 +13,10 @@
 // + 能力徽标（getEffectiveCapabilities 批量；record 缺 key 是合法态 → def 级降级，
 // capabilityMode 标注「默认能力」，绝不可空桶冒充零能力）+ 展开手风琴（单开）。
 // D13 单成员自动预选 / 多成员不预选行为原样保留。
+//
+// 插件总闸（2026-12-05 设计 R6）：本弹窗是选择类界面——所属插件在本工作空间停用的成员不列；
+// 空态与 D13 的「仅一名成员」都按**可用**成员判（唯一成员不可用时不得自动预选它）；生效能力
+// 只为可用成员拉取。
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Bot } from 'lucide-react';
 import { useAgentStore } from '../../stores/agent.store';
@@ -23,6 +27,7 @@ import { Dialog } from '../ui/Dialog';
 import { EmptyState } from '../ui/EmptyState';
 import { ipc } from '../../ipc/client';
 import { defToEffectiveCaps } from '../../lib/capability-helpers';
+import { availableMembers } from '../../lib/member-status';
 import type { EffectiveCapabilities, WorkspaceAgentMember } from '../../ipc/types';
 
 interface Props {
@@ -48,18 +53,21 @@ export function DefaultAgentPickerDialog({ workspaceId, onContinue, onClose }: P
     void loadDefinitions(workspaceId);
   }, [workspaceId, loadMembers, loadDefinitions]);
 
+  // 候选只列可用成员（选择类界面）：被滤掉的成员不渲染、不自动预选，也不进入下面的批量拉取
+  const candidates = useMemo(() => availableMembers(members), [members]);
+
   // D13：仅一名成员时自动预选——唯一选项无需用户手动点选即可直接继续；
-  // 多成员不预选（避免替用户做选择）
+  // 多成员不预选（避免替用户做选择）。数的是可用成员：唯一成员不可用时没有可预选的
   useEffect(() => {
-    if (members.length === 1 && selectedId === null) {
-      setSelectedId(members[0]!.instanceId);
+    if (candidates.length === 1 && selectedId === null) {
+      setSelectedId(candidates[0]!.instanceId);
     }
-  }, [members, selectedId]);
+  }, [candidates, selectedId]);
 
   // 批量拉生效能力（打开/成员表变化时）。ipc Proxy 在 window.api 未挂载时同步抛
   // TypeError（测试环境）——整体包 try；失败保持空 record 由 def 级降级承担展示。
   useEffect(() => {
-    const ids = members.map((m) => m.instanceId);
+    const ids = candidates.map((m) => m.instanceId);
     if (ids.length === 0) {
       setCapsByInstance({});
       return;
@@ -80,7 +88,7 @@ export function DefaultAgentPickerDialog({ workspaceId, onContinue, onClose }: P
     return () => {
       cancelled = true;
     };
-  }, [members]);
+  }, [candidates]);
 
   const defMap = useMemo(() => new Map(definitions.map((d) => [d.id, d])), [definitions]);
 
@@ -119,7 +127,7 @@ export function DefaultAgentPickerDialog({ workspaceId, onContinue, onClose }: P
           快速会话需要一个默认智能体直达；本次设置后续可随时在「智能体」页更换
         </p>
 
-        {members.length === 0 ? (
+        {candidates.length === 0 ? (
           <EmptyState
             icon={Bot}
             title="当前工作空间暂无智能体成员"
@@ -139,7 +147,7 @@ export function DefaultAgentPickerDialog({ workspaceId, onContinue, onClose }: P
               aria-label="默认会话智能体"
               className="flex flex-col gap-1.5"
             >
-              {members.map((m) => {
+              {candidates.map((m) => {
                 const capInfo = capsForMember(m);
                 return (
                   <AgentPickerCard

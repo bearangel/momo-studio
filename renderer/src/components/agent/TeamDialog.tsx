@@ -14,6 +14,12 @@
 // v2.1 P3：手写 modal 外壳 → Dialog 原子件；成员行 token 化 + hover surface-3；
 // 成员图标缺省 → Avatar bot（对齐 CollabSessionDialog / MembersPanel 先例）。
 // checkbox / 皇冠 radio 保留原生 input（P2 Task 15 先例：行内单/多选原生 + aria-label）。
+//
+// 插件总闸（2026-12-05 设计 R6，定值清单 §6b / §6d）：候选行只列可用成员——所属插件在本工作
+// 空间停用的成员整行不出现，**编辑时已经在团队里的也不出现**。过滤只做在渲染这一层：
+// selected / leaderId 的初值仍取自 editing 的全部成员，被隐藏的既有成员留在 selected 里，
+// 保存（按 diff）不会把它移出；它是现任队长时队长不变。取消勾选现任队长时皇冠的自动回落
+// 跳过不可用成员——否则队长会在用户看不见的情况下换人，保存被主进程拒绝。
 import { useEffect, useState, type FormEvent } from 'react';
 import { Crown } from 'lucide-react';
 import { useAgentStore } from '../../stores/agent.store';
@@ -24,6 +30,7 @@ import { Dialog } from '../ui/Dialog';
 import { EmojiPicker } from '../ui/EmojiPicker';
 import { Input } from '../ui/Input';
 import { cn } from '../../lib/cn';
+import { availableMembers } from '../../lib/member-status';
 import { TeamCapabilityPicker } from './TeamCapabilityPicker';
 import type { Team, TeamCapabilities, WorkspaceAgentMember } from '../../ipc/types';
 
@@ -58,7 +65,7 @@ export function TeamDialog({ onCreated,  editing, onClose }: Props) {
   useEffect(() => {
     if (workspace) {
       void loadMembers(workspace.id);
-      void loadDefinitions();
+      void loadDefinitions(workspace.id);
     }
   }, [workspace, loadMembers, loadDefinitions]);
 
@@ -93,6 +100,10 @@ export function TeamDialog({ onCreated,  editing, onClose }: Props) {
   const memberDesc = (m: WorkspaceAgentMember): string =>
     definitions.find((d) => d.id === m.agentDefinitionId)?.description ?? '';
 
+  // 候选行只列可用成员（插件总闸 R6）。过滤只在渲染层——上面的 selected / leaderId 初值
+  // **不**跟着过滤：被隐藏的既有成员留在 selected 里，保存时既不会被移出，也不会被当成新成员。
+  const candidates = availableMembers(members);
+
   const toggleMember = (instanceId: string, checked: boolean): void => {
     setSelected((cur) => {
       const next = new Set(cur);
@@ -104,8 +115,11 @@ export function TeamDialog({ onCreated,  editing, onClose }: Props) {
       // 首个勾选成员自动成为队长（皇冠可见，用户可再切换）
       setLeaderId(instanceId);
     } else if (!checked && leaderId === instanceId) {
-      // 取消勾选现任队长 → 皇冠自动落到剩余已选首位
-      const rest = [...selected].filter((id) => id !== instanceId);
+      // 取消勾选现任队长 → 皇冠自动落到剩余已选里第一个**可用**的成员：被隐藏的不可用成员
+      // 不接皇冠（否则队长会在看不见的情况下换人，保存被主进程拒绝）；没有可用的则置空，
+      // 交给既有校验「请选择团队 leader」
+      const candidateIds = new Set(candidates.map((m) => m.instanceId));
+      const rest = [...selected].filter((id) => id !== instanceId && candidateIds.has(id));
       setLeaderId(rest[0] ?? '');
     }
   };
@@ -195,12 +209,12 @@ export function TeamDialog({ onCreated,  editing, onClose }: Props) {
           <div className="text-xs text-tertiary">
             勾选加入团队；点右侧皇冠指定队长（默认首个勾选成员，负责接待非 @ 消息）
           </div>
-          {members.length === 0 && (
+          {candidates.length === 0 && (
             <div className="text-xs text-tertiary">
               当前工作空间暂无智能体成员，请先在「智能体成员」Tab 添加
             </div>
           )}
-          {members.map((m) => {
+          {candidates.map((m) => {
             const checked = selected.has(m.instanceId);
             const isLeader = leaderId === m.instanceId;
             const desc = memberDesc(m);

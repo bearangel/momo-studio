@@ -12,6 +12,12 @@
 // 验收补修（2026-11-02，用户实测）语义更新：成员/leader 双列表合一（皇冠 radio 行内）；
 // 首个勾选自动成为队长；取消勾选现任队长 → 皇冠落到剩余已选首位（报错态消灭）；
 // 简介次行按 definitions 映射（空简介不渲染）。队长视觉 = 「队长/现任队长」徽标。
+//
+// 插件总闸 Task 13（2026-12-05 设计 R6）：候选行只列可用成员（选择类界面）——编辑时已经在
+// 团队里的不可用成员也不出现；过滤只做在渲染层：selected / leaderId 初值仍取自 editing 的
+// 全部成员，被隐藏的既有成员留在 selected 里（保存不会把它移出、也不会悄悄换队长）；取消
+// 勾选现任队长时皇冠的自动回落跳过不可用成员。夹具里不可用的成员**同时** lastRunning: true
+// （被挂起但保留在线意图——这样才能杀死「仍按 lastRunning 判」的变异）。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import type { AgentDefinition, Team, Workspace, WorkspaceAgentMember } from '../../ipc/types';
@@ -99,6 +105,29 @@ const MEMBER_4: WorkspaceAgentMember = {
   agentName: '幽灵成员',
   iconEmoji: '',
 };
+
+/** 所属插件在本工作空间停用的成员（插件总闸 Task 13）：被挂起，但 lastRunning 仍是 true */
+const MEMBER_OFF_1: WorkspaceAgentMember = {
+  ...MEMBER_1,
+  instanceId: 'inst-5',
+  agentDefinitionId: 'def-5',
+  agentUserId: '@navigator:local',
+  agentName: '导航员',
+  lastRunning: true,
+  unavailableReason: 'plugin_disabled',
+};
+
+/** 第二个不可用成员（邮件助手）——「剩余已选里没有可用成员」的场景需要两名 */
+const MEMBER_OFF_2: WorkspaceAgentMember = {
+  ...MEMBER_OFF_1,
+  instanceId: 'inst-6',
+  agentDefinitionId: 'def-6',
+  agentUserId: '@mailer:local',
+  agentName: '邮件助手',
+};
+
+const DEF_OFF_1: AgentDefinition = { ...DEF_3, id: 'def-5', name: '导航员', slug: 'navigator', description: '熟悉代码图谱的导航员' };
+const DEF_OFF_2: AgentDefinition = { ...DEF_3, id: 'def-6', name: '邮件助手', slug: 'mailer', description: '' };
 
 const EXISTING_TEAM: Team = {
   id: 'team-1',
@@ -454,5 +483,150 @@ describe('TeamDialog — 团队附加能力（2026-12-01 团队作用域设计 �
     expect(await within(capGroup).findByText('尚未注册任何 MCP')).toBeInTheDocument();
     // 名称回填等编辑表单行为不受影响
     expect((screen.getByLabelText('名称') as HTMLInputElement).value).toBe('攻坚组');
+  });
+});
+
+// ── 插件总闸 Task 13（2026-12-05 设计 R6）：候选行不列不可用成员 ──
+describe('TeamDialog — 插件总闸：候选行不列不可用成员（Task 13，R6；选择类界面）', () => {
+  const EMPTY_TEXT = '当前工作空间暂无智能体成员，请先在「智能体成员」Tab 添加';
+
+  beforeEach(() => {
+    // 工作空间成员：三名可用 + 两名不可用（导航员 / 邮件助手，所属插件在本工作空间停用）
+    useAgentStore.setState({
+      definitions: [DEF_1, DEF_2, DEF_3, DEF_OFF_1, DEF_OFF_2],
+      members: [MEMBER_1, MEMBER_2, MEMBER_3, MEMBER_OFF_1, MEMBER_OFF_2],
+    });
+  });
+
+  /** 编辑一个团队：store 的 teams 与 editing 是同一个对象（提交基准 = store 现状） */
+  function seedTeam(team: Team): Team {
+    useAgentStore.setState({ teams: [team] });
+    return team;
+  }
+
+  it('挂载时 loadDefinitions 带当前工作空间 id', () => {
+    render(<TeamDialog onClose={() => {}} />);
+    expect(useAgentStore.getState().loadDefinitions).toHaveBeenCalledWith('ws-1');
+  });
+
+  it('新建：候选行里没有不可用成员——成员勾选、皇冠 radio、简介次行都不出现；可用成员照列', () => {
+    render(<TeamDialog onClose={() => {}} />);
+    const group = memberGroup();
+    expect(within(group).queryByLabelText('导航员')).not.toBeInTheDocument();
+    expect(within(group).queryByLabelText('设为队长：导航员')).not.toBeInTheDocument();
+    expect(screen.queryByText('导航员')).not.toBeInTheDocument();
+    expect(screen.queryByText('熟悉代码图谱的导航员')).not.toBeInTheDocument();
+    expect(screen.queryByText('邮件助手')).not.toBeInTheDocument();
+    // 可用成员三行照列；有空态文案就不对（可用成员非空）
+    expect(within(group).getAllByRole('checkbox')).toHaveLength(3);
+    expect(screen.getByText('编码助手')).toBeInTheDocument();
+    expect(screen.getByText('评审员')).toBeInTheDocument();
+    expect(screen.getByText('测试员')).toBeInTheDocument();
+    expect(screen.queryByText(EMPTY_TEXT)).not.toBeInTheDocument();
+  });
+
+  it('空态按可用成员判：仅有的成员不可用 → 显示既有空态文案', () => {
+    useAgentStore.setState({ members: [MEMBER_OFF_1] });
+    render(<TeamDialog onClose={() => {}} />);
+    expect(screen.getByText(EMPTY_TEXT)).toBeInTheDocument();
+    expect(screen.queryByText('导航员')).not.toBeInTheDocument();
+  });
+
+  it('编辑：已在团队里的不可用成员不在候选行里；保存（顺带加一名可用成员）后它仍在团队里——未调用移除、未换队长', async () => {
+    const team = seedTeam({ ...EXISTING_TEAM, members: [MEMBER_1, MEMBER_2, MEMBER_OFF_1] });
+    const onClose = vi.fn();
+    render(<TeamDialog editing={team} onClose={onClose} />);
+    expect(screen.queryByText('导航员')).not.toBeInTheDocument();
+    expect(within(memberGroup()).queryByLabelText('导航员')).not.toBeInTheDocument();
+    // 可用的既有成员回填如常
+    expect((within(memberGroup()).getByLabelText('评审员') as HTMLInputElement).checked).toBe(true);
+
+    // 保存确实动了别的东西：加一名可用成员（测试员）
+    clickMember('测试员');
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+
+    // 加的是测试员——被隐藏的导航员既不算「新成员」…
+    expect(addTeamMember).toHaveBeenCalledTimes(1);
+    expect(addTeamMember).toHaveBeenCalledWith('team-1', 'inst-3');
+    // …也不算「被取消勾选的成员」：没有任何移除
+    expect(removeTeamMember).not.toHaveBeenCalled();
+    expect(setLeader).not.toHaveBeenCalled();
+  });
+
+  it('编辑：现任 leader 不可用时保存后不换 leader——未调用换队长，校验照常通过', async () => {
+    const team = seedTeam({
+      ...EXISTING_TEAM,
+      leaderInstanceId: 'inst-5',
+      members: [MEMBER_OFF_1, MEMBER_2],
+    });
+    useAgentStore.setState({ members: [MEMBER_OFF_1, MEMBER_2] });
+    const onClose = vi.fn();
+    render(<TeamDialog editing={team} onClose={onClose} />);
+    // 现任队长那一行不出现：看不到名字、皇冠、「现任队长」徽标
+    expect(screen.queryByText('导航员')).not.toBeInTheDocument();
+    expect(screen.queryByText('现任队长')).not.toBeInTheDocument();
+    expect(within(memberGroup()).getAllByLabelText(/^设为队长：/)).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(setLeader).not.toHaveBeenCalled();
+    expect(removeTeamMember).not.toHaveBeenCalled();
+    expect(addTeamMember).not.toHaveBeenCalled();
+    // leaderId 初值仍是现任队长：不会被「请选择团队 leader」拦下
+    expect(screen.queryByText('请选择团队 leader')).not.toBeInTheDocument();
+  });
+
+  it('取消勾选现任 leader、剩余已选的首位是不可用成员 → leader 回落到可用的那位（不是看不见的那位）', async () => {
+    // 成员顺序：编码助手（现任队长，可用）→ 导航员（不可用）→ 评审员（可用）
+    const team = seedTeam({ ...EXISTING_TEAM, members: [MEMBER_1, MEMBER_OFF_1, MEMBER_2] });
+    useAgentStore.setState({ members: [MEMBER_1, MEMBER_OFF_1, MEMBER_2] });
+    const onClose = vi.fn();
+    render(<TeamDialog editing={team} onClose={onClose} />);
+    expect((leaderRadio('编码助手') as HTMLInputElement).checked).toBe(true);
+
+    clickMember('编码助手'); // 取消勾选现任队长
+    // 皇冠落到评审员（剩余已选里第一个**可用**的），徽标从「现任队长」变成「队长」
+    expect((leaderRadio('评审员') as HTMLInputElement).checked).toBe(true);
+    expect(screen.getByText('队长')).toBeInTheDocument();
+    expect(screen.queryByText('现任队长')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(setLeader).toHaveBeenCalledTimes(1);
+    expect(setLeader).toHaveBeenCalledWith('team-1', 'inst-2');
+    // 取消勾选的编码助手被移出；被隐藏的导航员留在团队里
+    expect(removeTeamMember).toHaveBeenCalledTimes(1);
+    expect(removeTeamMember).toHaveBeenCalledWith('team-1', 'inst-1');
+  });
+
+  it('取消勾选现任 leader、剩余已选里没有可用成员 → leader 置空，提交被既有校验「请选择团队 leader」拦下', async () => {
+    const team = seedTeam({ ...EXISTING_TEAM, members: [MEMBER_1, MEMBER_OFF_1, MEMBER_OFF_2] });
+    useAgentStore.setState({ members: [MEMBER_1, MEMBER_OFF_1, MEMBER_OFF_2] });
+    const onClose = vi.fn();
+    render(<TeamDialog editing={team} onClose={onClose} />);
+
+    clickMember('编码助手'); // 剩下的已选只有两名不可用成员（selected.size 仍是 2）
+    expect(screen.queryByText('请选择团队 leader')).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    expect(await screen.findByText('请选择团队 leader')).toBeInTheDocument();
+    // 不会把皇冠悄悄塞给不可用成员去提交
+    expect(setLeader).not.toHaveBeenCalled();
+    expect(removeTeamMember).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('「至少选择 2 名团队成员」数的仍是 selected（含被隐藏的成员）：两名成员里一名不可用，不改直接保存可通过', async () => {
+    const team = seedTeam({ ...EXISTING_TEAM, members: [MEMBER_1, MEMBER_OFF_1] });
+    useAgentStore.setState({ members: [MEMBER_1, MEMBER_OFF_1] });
+    const onClose = vi.fn();
+    render(<TeamDialog editing={team} onClose={onClose} />);
+    // 候选行里只有一名可用成员，但团队确实有两名成员
+    expect(within(memberGroup()).getAllByRole('checkbox')).toHaveLength(1);
+
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText('至少选择 2 名团队成员')).not.toBeInTheDocument();
+    expect(removeTeamMember).not.toHaveBeenCalled();
   });
 });

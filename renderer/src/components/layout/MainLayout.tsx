@@ -33,11 +33,14 @@ export function MainLayout() {
   // 此前仅在 onRuntimeChanged 推送时加载，重启后直接新建房间会看到空邀请列表，
   // 切到 Agent 视图（MembersPanel 挂载加载）再切回才恢复。
   // definitions 必须同载：useBotNameMap 需 members ∧ definitions 双源才能映射
-  // 配置名，此前仅 AddAgentDialog 打开才加载 → 作者位退化为内部 ID（CFO 走查 D3）
+  // 配置名，此前仅 AddAgentDialog 打开才加载 → 作者位退化为内部 ID（CFO 走查 D3）。
+  // loadDefinitions 带 activeWorkspaceId（插件总闸，2026-12-05 设计 R6）：清单仍是全量定义，
+  // 工作空间只决定每条定义的 unavailableReason 标注——选择类界面（候选列表）据它剔除
+  // 所属插件在本工作空间停用的智能体；不带工作空间时主进程不附这个键。
   useEffect(() => {
     if (activeWorkspaceId) {
       void loadMembers(activeWorkspaceId);
-      void loadDefinitions();
+      void loadDefinitions(activeWorkspaceId);
     }
   }, [activeWorkspaceId, loadMembers, loadDefinitions]);
 

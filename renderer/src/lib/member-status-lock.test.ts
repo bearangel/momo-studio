@@ -12,7 +12,9 @@
 // 注释后统计 `.lastRunning` 的出现位置，断言「文件 → 命中数」**恰好**等于下方允许清单：
 //   - 新增裸读（清单外的文件出现、或清单内的文件多出一次）→ 红
 //   - 清单过期（清单内的文件已改走 helper、或文件已不存在）→ 也红，提醒同步改清单
-// 允许清单此刻等于现状（Task 10 不改任何组件）；Task 13 / 14 逐个清零。
+// 允许清单起初等于现状（Task 10 不改任何组件），之后按任务逐个清零：Task 13 已清零
+// components/agent/MembersPanel.tsx、components/agent/MemberEditDialog.tsx、
+// components/im/CollabSessionDialog.tsx 三处；剩下的两项留给 Task 14。
 //
 // 注释剔除的口径比先例（electron/tests/agent/runner-lookup-lock.test.ts 的「按行跳过 // 开头的行」）
 // 宽：行注释、块注释、代码行尾的注释都剔——JSDoc 里写 `m.lastRunning`、或改走 helper 之后留在行尾的
@@ -42,17 +44,11 @@ const BARE_READ = /\.lastRunning\b/g;
 /**
  * 允许清单：文件（相对 renderer/src 的 posix 路径）→ 该文件里允许的裸读次数。
  *
- * **新增合法读取点必须同步改清单；Task 13 / 14 会把清单逐个清零。**
+ * **新增合法读取点必须同步改清单；清单按任务逐个清零（剩余两项留给 Task 14）。**
  * 只锁「文件 → 次数」，不钉行号与代码片段（清单内的文件改名、格式化不用跟着改清单）；
  * 每项的注释说明这处读取是干什么的，方便对账。
  */
 const ALLOWED: Readonly<Record<string, number>> = {
-  // 成员卡片的运行态胶囊（运行中 / 已停止）
-  'components/agent/MembersPanel.tsx': 1,
-  // 保存后「需重启才能生效」提示的条件
-  'components/agent/MemberEditDialog.tsx': 1,
-  // 建协作会话时成员候选的在线 / 离线徽标（样式分支 + 文案）
-  'components/im/CollabSessionDialog.tsx': 2,
   // 会话成员侧栏的在线 / 离线徽标（样式分支 + 文案）
   'components/im/MembersPanel.tsx': 2,
   // @ 菜单只列在线成员

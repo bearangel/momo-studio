@@ -20,6 +20,11 @@
 // record 缺 key 是合法态 → defToEffectiveCaps def 级降级，绝不可空桶冒充零能力）+
 // 展开三区手风琴（expandedId 单开）。Task 11 全部锚点（checkbox/leader-radio/
 // leader-badge/引导文案/页签名/payload）经卡片 data-testid 与 aria 面原样保留。
+//
+// 插件总闸（2026-12-05 设计 R6，定值清单 §6c）：本弹窗是选择类界面——所属插件在本工作空间
+// 停用的智能体不列：成员候选与「已启用、未加入本工作空间」的「加入」列表都整行不出现；空态按
+// 两个过滤后的列表判；生效能力只为可用成员拉取。「选择团队」页签不改——全部团队照列（队长
+// 不可用的团队由主进程拒绝，原因经 store 的 error 显示）。
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Crown } from 'lucide-react';
 import { useSessionStore } from '../../stores/session.store';
@@ -33,6 +38,7 @@ import { Input } from '../ui/Input';
 import { cn } from '../../lib/cn';
 import { ipc } from '../../ipc/client';
 import { defToEffectiveCaps } from '../../lib/capability-helpers';
+import { availableMembers, isMemberOnline } from '../../lib/member-status';
 import type {
   CollabTarget,
   EffectiveCapabilities,
@@ -78,11 +84,14 @@ export function CollabSessionDialog({ initialTitle, initialTeamId,  onClose }: P
     }
   }, [workspace, loadMembers, loadTeams, loadDefinitions]);
 
+  // 成员候选只列可用成员（选择类界面）：被滤掉的成员不渲染，也不进入下面的批量拉取
+  const candidates = useMemo(() => availableMembers(members), [members]);
+
   // 批量拉生效能力（打开/成员表变化时）。ipc Proxy 在 window.api 未挂载时同步抛
   // TypeError（测试环境）——整体包 try（useTaskEntityNames 先例），失败保持空 record
   // 由 def 级降级承担展示，弹窗可用性不放大。
   useEffect(() => {
-    const ids = members.map((m) => m.instanceId);
+    const ids = candidates.map((m) => m.instanceId);
     if (ids.length === 0) {
       setCapsByInstance({});
       return;
@@ -103,12 +112,15 @@ export function CollabSessionDialog({ initialTitle, initialTeamId,  onClose }: P
     return () => {
       cancelled = true;
     };
-  }, [members]);
+  }, [candidates]);
 
   // 已启用（def 在库）但未加入本空间的 agent——启用是全局的、成员是按空间的；
-  // 就近提供「加入」入口，免得用户去资源库停用重启用绕一圈（2026-10-10 走查反馈）
+  // 就近提供「加入」入口，免得用户去资源库停用重启用绕一圈（2026-10-10 走查反馈）。
+  // 同样是选择类列表：所属插件在本工作空间停用的定义不列（「已加入」仍按全部成员判）
   const notJoined = workspace
-    ? definitions.filter((d) => !members.some((m) => m.agentDefinitionId === d.id))
+    ? availableMembers(definitions).filter(
+        (d) => !members.some((m) => m.agentDefinitionId === d.id),
+      )
     : [];
 
   // v2.2：agentName/iconEmoji 由后端 JOIN definitions 产出（members 数据面），
@@ -228,7 +240,8 @@ export function CollabSessionDialog({ initialTitle, initialTeamId,  onClose }: P
         {tab === 'agent' ? (
           <fieldset className="flex flex-col gap-1.5">
             <legend className="text-sm text-secondary">选择成员</legend>
-            {members.length === 0 && notJoined.length === 0 && (
+            {/* 空态按两个过滤后的列表判：没有可用的成员、也没有可加入的定义 */}
+            {candidates.length === 0 && notJoined.length === 0 && (
               <div className="text-xs text-tertiary">
                 当前工作空间暂无智能体成员，请先到「智能体」页添加
               </div>
@@ -239,7 +252,7 @@ export function CollabSessionDialog({ initialTitle, initialTeamId,  onClose }: P
                 已选 {selectedIds.length} 个成员——指定一名主 agent 负责接待与任务分派
               </p>
             )}
-            {members.map((m) => {
+            {candidates.map((m) => {
               const capInfo = capsForMember(m);
               return (
                 <AgentPickerCard
@@ -258,15 +271,17 @@ export function CollabSessionDialog({ initialTitle, initialTeamId,  onClose }: P
                   expanded={expandedId === m.instanceId}
                   onToggleExpand={() => toggleRowExpand(m.instanceId)}
                   trailing={
+                    // 在线 / 离线经 lib/member-status 判（被挂起的成员保留 lastRunning = true，
+                    // 但那不是在线）；候选里只有可用成员，所以只有这两支
                     <span
                       className={cn(
                         'text-[10px] px-1.5 py-0.5 rounded',
-                        m.lastRunning
+                        isMemberOnline(m)
                           ? 'bg-status-success/20 text-status-success'
                           : 'bg-surface-2 text-tertiary',
                       )}
                     >
-                      {m.lastRunning ? '在线' : '离线'}
+                      {isMemberOnline(m) ? '在线' : '离线'}
                     </span>
                   }
                 />

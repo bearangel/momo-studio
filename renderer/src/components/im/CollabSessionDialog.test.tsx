@@ -14,7 +14,12 @@
 //   - store 为真实 zustand 实例，setState 注入状态与 action 桩；
 //   - createCollabSession 桩仿真真实语义（失败写 store error 并返回 false）；
 //   - 断言生产消费的字段（CollabTarget / title undefined 语义）。
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+//
+// 插件总闸 Task 13（2026-12-05 设计 R6）：本弹窗是选择类界面——成员候选与「已启用、未加入本
+// 工作空间」的「加入」列表都不列所属插件在当前工作空间停用的智能体；空态按两个过滤后的列表判；
+// 生效能力只为可用成员批量拉取。「选择团队」页签不改（全部团队照列，队长不可用的团队由主进程
+// 拒绝、原因经 store error 显示）。夹具里不可用的成员同时 lastRunning: true。
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import type { AgentDefinition, Team, Workspace, WorkspaceAgentMember } from '../../ipc/types';
 
@@ -87,6 +92,28 @@ const TEAM: Team = {
   leaderInstanceId: 'inst-1',
   members: [MEMBER_1, MEMBER_2],
   createdAt: '',
+};
+
+/** 所属插件在本工作空间停用的成员（插件总闸 Task 13）：被挂起，但 lastRunning 仍是 true */
+const MEMBER_OFF: WorkspaceAgentMember = {
+  ...MEMBER_1,
+  instanceId: 'inst-5',
+  agentDefinitionId: 'def-5',
+  agentUserId: '@navigator:local',
+  agentName: '导航员',
+  lastRunning: true,
+  unavailableReason: 'plugin_disabled',
+};
+
+/** 插件自带的智能体定义；所属插件停用 → agent.list(workspaceId) 给它附 unavailableReason */
+const DEF_OFF: AgentDefinition = {
+  ...DEF_1,
+  id: 'def-5',
+  name: '导航员',
+  slug: 'navigator',
+  source: 'plugin',
+  description: '熟悉代码图谱',
+  unavailableReason: 'plugin_disabled',
 };
 
 const loadMembers = vi.fn();
@@ -458,5 +485,97 @@ describe('CollabSessionDialog — D9 团队创建回填', () => {
         teamId: 'team-1',
       }),
     );
+  });
+});
+
+// ── 插件总闸 Task 13（2026-12-05 设计 R6）：选择类界面不列不可用的插件智能体 ──
+describe('CollabSessionDialog — 插件总闸：成员候选与「加入」列表不列不可用的插件智能体（Task 13，R6；选择类界面）', () => {
+  const EMPTY_TEXT = '当前工作空间暂无智能体成员，请先到「智能体」页添加';
+  const JOIN_HEADER = '已启用、未加入本工作空间（加入后可选）';
+  /** 生效能力的批量 IPC 桩——只为断言「拉了哪些 id」（本文件其余用例不安装 window.api） */
+  const getEffectiveCapabilities = vi.fn();
+  const installApi = (api: unknown): void => {
+    (globalThis as unknown as { window: { api: unknown } }).window.api = api;
+  };
+
+  beforeEach(() => {
+    getEffectiveCapabilities.mockReset().mockResolvedValue({});
+    installApi({ agent: { getEffectiveCapabilities } });
+    useAgentStore.setState({
+      definitions: [DEF_1, DEF_2, DEF_OFF],
+      members: [MEMBER_1, MEMBER_2, MEMBER_OFF],
+    });
+  });
+
+  afterEach(() => {
+    // 还原成「未安装」：本文件其余用例走的是 window.api 缺席时 Proxy 同步抛错的路径
+    installApi(undefined);
+  });
+
+  it('成员候选不列不可用成员；可用成员的在线 / 离线徽标照常', () => {
+    render(<CollabSessionDialog onClose={() => {}} />);
+    expect(screen.getByLabelText('编码助手')).toBeInTheDocument();
+    expect(screen.getByLabelText('评审员')).toBeInTheDocument();
+    // 整张卡不出现：没有勾选框、没有名字、没有简介
+    expect(screen.queryByLabelText('导航员')).not.toBeInTheDocument();
+    expect(screen.queryByText('导航员')).not.toBeInTheDocument();
+    expect(screen.queryByText('熟悉代码图谱')).not.toBeInTheDocument();
+    // lastRunning 仍是 true 的不可用成员不会多出一个「在线」
+    expect(screen.getByText('在线')).toBeInTheDocument();
+    expect(screen.getByText('离线')).toBeInTheDocument();
+    expect(screen.getAllByText(/^(在线|离线)$/)).toHaveLength(2);
+  });
+
+  it('生效能力只为可用成员批量拉取（不展示的成员不拉）', async () => {
+    render(<CollabSessionDialog onClose={() => {}} />);
+    await waitFor(() => expect(getEffectiveCapabilities).toHaveBeenCalledTimes(1));
+    expect(getEffectiveCapabilities).toHaveBeenCalledWith(['inst-1', 'inst-2']);
+  });
+
+  it('「加入」列表不列不可用的定义（不可用且未加入的定义整行不出现）', () => {
+    useAgentStore.setState({ members: [MEMBER_1] }); // def-2 与 def-5 都未加入
+    render(<CollabSessionDialog onClose={() => {}} />);
+    expect(screen.getByText(JOIN_HEADER)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '加入 评审员' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '加入 导航员' })).not.toBeInTheDocument();
+    expect(screen.queryByText('导航员')).not.toBeInTheDocument();
+  });
+
+  it('成员全部不可用、且有可加入的定义 → 不显示空态，「加入」分区照常', () => {
+    useAgentStore.setState({ members: [MEMBER_OFF], definitions: [DEF_OFF, DEF_2] });
+    render(<CollabSessionDialog onClose={() => {}} />);
+    expect(screen.queryByLabelText('导航员')).not.toBeInTheDocument();
+    expect(screen.queryByText(EMPTY_TEXT)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '加入 评审员' })).toBeInTheDocument();
+  });
+
+  it('成员全部不可用、且无可加入的定义 → 显示既有空态文案', () => {
+    useAgentStore.setState({ members: [MEMBER_OFF], definitions: [DEF_OFF] });
+    render(<CollabSessionDialog onClose={() => {}} />);
+    expect(screen.getByText(EMPTY_TEXT)).toBeInTheDocument();
+    expect(screen.queryByLabelText('导航员')).not.toBeInTheDocument();
+    expect(screen.queryByText(JOIN_HEADER)).not.toBeInTheDocument();
+  });
+
+  it('「选择团队」页签不改：队长不可用的团队照列、照常可提交（拒绝与否由主进程裁决）', async () => {
+    useAgentStore.setState({
+      teams: [{ ...TEAM, leaderInstanceId: 'inst-5', members: [MEMBER_OFF, MEMBER_2] }],
+    });
+    const onClose = vi.fn();
+    render(<CollabSessionDialog onClose={onClose} />);
+    fireEvent.click(screen.getByRole('button', { name: '选择团队' }));
+    // 团队行照列：名称、队长名、成员数都在，不带任何标记
+    expect(screen.getByLabelText('攻坚组')).toBeInTheDocument();
+    expect(screen.getByTitle('leader：导航员')).toBeInTheDocument();
+    expect(screen.getByText('2 成员')).toBeInTheDocument();
+    expect(screen.queryByText('插件已停用')).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByLabelText('攻坚组'));
+    fireEvent.click(screen.getByRole('button', { name: '创建' }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(createCollabSession).toHaveBeenCalledWith('ws-1', undefined, {
+      type: 'team',
+      teamId: 'team-1',
+    });
   });
 });

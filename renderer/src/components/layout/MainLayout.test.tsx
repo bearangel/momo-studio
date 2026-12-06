@@ -384,16 +384,43 @@ describe('MainLayout — loadMembers 冷启动（邀请列表回归锁）', () =
   });
 
   // CFO 走查 D3 回归锁：useBotNameMap 需 definitions 才能把 agentUserId 映射为
-  // 配置名；definitions 不随 members 冷启动加载时，消息作者位退化为内部实例 ID
-  it('挂载加载 members 的同 effect 也加载 definitions（作者位配置名双源）', async () => {
+  // 配置名；definitions 不随 members 冷启动加载时，消息作者位退化为内部实例 ID。
+  // 插件总闸 Task 13：loadDefinitions 改带 activeWorkspaceId——定义清单仍是全量，工作空间
+  // 只决定每条定义的 unavailableReason 标注（agent.list 不带工作空间时不附这个键）。
+  it('挂载加载 members 的同 effect 也加载 definitions（作者位配置名双源），且带 activeWorkspaceId', async () => {
     useWorkspaceStore.setState({
       workspaces: [STUB_WORKSPACE],
       activeWorkspaceId: STUB_WORKSPACE.id,
     });
     render(<MainLayout />);
     await new Promise((r) => setTimeout(r, 0));
-    // ipc 代理层把无参调用序列化为显式 undefined（契约即如此）
-    expect(mockApi.agent.list).toHaveBeenCalledWith(undefined);
+    expect(mockApi.agent.list).toHaveBeenCalledWith(STUB_WORKSPACE.id);
     expect(mockApi.agent.listMembers).toHaveBeenCalledWith(STUB_WORKSPACE.id);
+  });
+
+  it('loadDefinitions 带活动工作空间：切换工作空间后按新 id 重拉；无活动工作空间时不拉', async () => {
+    mockApi.agent.list.mockClear();
+    useWorkspaceStore.setState({
+      workspaces: [STUB_WORKSPACE, STUB_WORKSPACE_2],
+      activeWorkspaceId: STUB_WORKSPACE.id,
+    });
+    const { unmount } = render(<MainLayout />);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockApi.agent.list).toHaveBeenCalledTimes(1);
+    expect(mockApi.agent.list).toHaveBeenCalledWith(STUB_WORKSPACE.id);
+
+    // 切到第二个工作空间：同一个 effect 重跑，definitions 按新工作空间重判可用性
+    useWorkspaceStore.setState({ activeWorkspaceId: STUB_WORKSPACE_2.id });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockApi.agent.list).toHaveBeenCalledTimes(2);
+    expect(mockApi.agent.list).toHaveBeenLastCalledWith(STUB_WORKSPACE_2.id);
+    unmount();
+
+    // 没有活动工作空间：不拉（可用的插件智能体要按工作空间判，没有工作空间就没有口径）
+    mockApi.agent.list.mockClear();
+    useWorkspaceStore.setState({ activeWorkspaceId: null });
+    render(<MainLayout />);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockApi.agent.list).not.toHaveBeenCalled();
   });
 });
