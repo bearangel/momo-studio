@@ -890,6 +890,67 @@ describe('session.store — session:listChanged 重拉成员（插件总闸 R10�
   });
 });
 
+// ═══ 评审后跟进 C：发送后主进程回 readOnly=true → 重拉成员 ═══
+// sendMessage 成功后 set({ activeSessionReadOnly: result.readOnly }) 只翻布尔、不写
+// activeSessionReadOnlyReason——新增原因字段后唯一会让「只读 / 原因」分叉的点。只读为真时追加一次
+// loadMembers：重拉会把两者按最新成员一起落定（不另加第二个写原因的地方）。
+describe('session.store — 发送后主进程回 readOnly=true → 重拉成员（只读态与原因同步）', () => {
+  it('sendMessage 返回 { readOnly: true } → 再发一次 session:get；重拉后只读态与原因按回包一起落定', async () => {
+    // 界面上的成员是陈旧的（可用、可写）——只有这种时候主进程才会回 readOnly=true
+    useSessionStore.setState({
+      activeSessionId: 'sess-a1',
+      members: [...MOCK_MEMBERS],
+      activeSessionReadOnly: false,
+      activeSessionReadOnlyReason: 'empty',
+    });
+    mockApi.session.send.mockResolvedValueOnce({ readOnly: true });
+    const allUnavailable = [mkUnavailableMember('inst-nav', '导航员')];
+    mockApi.session.get.mockClear().mockResolvedValue({ session: {}, members: allUnavailable });
+
+    const result = await useSessionStore.getState().sendMessage('你好');
+    expect(result).toEqual({ readOnly: true });
+    // 布尔先按返回值置位
+    expect(useSessionStore.getState().activeSessionReadOnly).toBe(true);
+
+    // 重拉：恰好一次、针对当前会话；布尔与原因按回包（全部不可用）一起落定
+    await vi.waitFor(() => expect(useSessionStore.getState().members).toEqual(allUnavailable));
+    expect(mockApi.session.get).toHaveBeenCalledTimes(1);
+    expect(mockApi.session.get).toHaveBeenCalledWith('sess-a1');
+    expect(useSessionStore.getState().activeSessionReadOnly).toBe(true);
+    expect(useSessionStore.getState().activeSessionReadOnlyReason).toBe('unavailable');
+  });
+
+  it('sendMessage 返回 { readOnly: false } → 不重拉（session:get 零调用）', async () => {
+    useSessionStore.setState({ activeSessionId: 'sess-a1' });
+    mockApi.session.get.mockClear();
+    mockApi.session.send.mockResolvedValueOnce({ readOnly: false });
+
+    const result = await useSessionStore.getState().sendMessage('你好');
+    expect(result).toEqual({ readOnly: false });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockApi.session.get).not.toHaveBeenCalled();
+    expect(useSessionStore.getState().activeSessionReadOnly).toBe(false);
+  });
+
+  // 发送在途时用户切走会话：旧会话的返回值不该把旧会话的成员重拉进当前会话
+  it('发送在途时切走会话 → 不为旧会话重拉成员', async () => {
+    let resolveSend: (r: { readOnly: boolean }) => void = () => {};
+    mockApi.session.send.mockReturnValueOnce(
+      new Promise<{ readOnly: boolean }>((resolve) => {
+        resolveSend = resolve;
+      }),
+    );
+    useSessionStore.setState({ activeSessionId: 'sess-a1', members: [...MOCK_MEMBERS] });
+    const pending = useSessionStore.getState().sendMessage('你好');
+    useSessionStore.setState({ activeSessionId: 'sess-a2', members: [] });
+    resolveSend({ readOnly: true });
+    await pending;
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockApi.session.get).not.toHaveBeenCalled();
+    expect(useSessionStore.getState().members).toEqual([]);
+  });
+});
+
 describe('session.store — createQuickSession / createCollabSession（v25 spec §4.4/§5）', () => {
   it('createQuickSession 成功后新会话进入列表并激活（免弹窗直达）', async () => {
     await useSessionStore.getState().loadSessions('ws-a');

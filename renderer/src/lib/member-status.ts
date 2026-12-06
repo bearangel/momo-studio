@@ -9,8 +9,8 @@
 // unavailableReason 的成员一律不可用，无论 lastRunning。列表载荷（成员清单 / 会话成员 / 定义）的
 // 这个字段由主进程每次现算；缺键（旧载荷）与 null 同义 = 可用。
 //
-// 渲染层判「在线 / 不可用」一律经本模块，生产代码不得再裸读 `.lastRunning`——允许清单锁在
-// member-status-lock.test.ts（新增读取点必须同步改清单）。
+// 渲染层判「在线 / 不可用」一律经本模块，生产代码不得裸读 `.lastRunning`。源码锁在
+// member-status-lock.test.ts，允许清单已清空：新增读取点一律经本模块的 helper，不进清单。
 import type { AgentUnavailableReason } from '../ipc/types';
 
 /** 成员状态三态：不可用（所属插件在本工作空间停用）/ 在线 / 离线 */

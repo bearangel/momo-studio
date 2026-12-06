@@ -25,7 +25,10 @@
 //     展开成员快照 + 版本闸）。批量模式同款执行方式区（整批统一团队，逐行随载荷；
 //     用户 2026-10-31 裁定追加，覆盖原 spec 票桶「批量不提供」与预览条款 8）
 // v2.1：外壳收敛 Dialog 原子件；表单控件换 Input/Select；textarea 无原子件走 token 类。
-import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+// 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6）：「委派目标」候选只列可用成员。预填的
+// 指派对象（preset.assigneeAgentId）可能因此不在候选里（所属插件停用 / 已不存在的成员）——候选到货后
+// 回落为「不指派」，让显示与表单值一致；只针对来自预填、用户还没动过的值。
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react';
 import { TriangleAlert, Users, X } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import type { PermissionTier, RoutingPrecheckResult, TaskCreateBatchResult, TaskRouting, WorkspaceAgentMember } from '../../ipc/types';
@@ -165,6 +168,10 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
   const [description, setDescription] = useState('');
   const [priority, setPriority] = useState<Priority>('medium');
   const [assigneeAgentId, setAssigneeAgentId] = useState<string | null>(null);
+  // 来自预填、用户还没动过的指派对象（null = 没有这种值）。候选只列可用成员，预填的成员可能不在
+  // 其中——候选到货后据此回落为「不指派」（见打开 effect 里 listMembers 的 then）。用户一动委派
+  // 目标（类型或成员）就清掉：回落只针对预填值，不替用户做主
+  const untouchedPresetAssigneeRef = useRef<string | null>(null);
   const [scheduledAt, setScheduledAt] = useState<string>('');
   const [assignments, setAssignments] = useState<Array<{ instanceId: string; agentName: string }>>([]);
   const [submitting, setSubmitting] = useState(false);
@@ -231,6 +238,7 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
     setTitle(preset?.title ?? '');
     setDescription(preset?.description ?? '');
     setAssigneeAgentId(preset?.assigneeAgentId ?? null);
+    untouchedPresetAssigneeRef.current = preset?.assigneeAgentId ?? null;
     setPriority('medium');
     setScheduledAt('');
     // preset.assigneeAgentId 预填时目标类型直接进 agent 分支，保持旧预填体验
@@ -267,9 +275,18 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
     void loadGroups(workspaceId).catch(() => {});
     // 「委派目标」候选只列可用成员（选择类界面不列所属插件在本工作空间停用的智能体，插件总闸 R6）
     ipc.agent.listMembers(workspaceId).then((list: WorkspaceAgentMember[]) => {
-      setAssignments(
-        availableMembers(list).map((a) => ({ instanceId: a.instanceId, agentName: a.agentName })),
-      );
+      const candidates = availableMembers(list).map((a) => ({ instanceId: a.instanceId, agentName: a.agentName }));
+      setAssignments(candidates);
+      // 预填的指派对象不在可用候选里（所属插件停用 / 已不存在的成员）→ 回落为「不指派」：显示与
+      // 表单值一致，用户可以自己再选。只针对来自预填、用户还没动过的值（读 ref 的当前值，不看
+      // 闭包——期间弹窗重跑过加载或用户动过，都不是这个值了）；连 targetKind 一起回落，否则会
+      // 停在「类型是 agent、目标为空」被校验拦住
+      const presetId = untouchedPresetAssigneeRef.current;
+      if (presetId !== null && !candidates.some((c) => c.instanceId === presetId)) {
+        untouchedPresetAssigneeRef.current = null;
+        setAssigneeAgentId(null);
+        setTargetKind('none');
+      }
     });
     // M5.3：teams 保留 leader/成员面（执行方式团队下拉的 chip 与覆盖预检消费）
     ipc.team.list(workspaceId).then((list) =>
@@ -326,6 +343,16 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
     (targetKind === 'team' && !targetTeamId) ||
     (targetKind === 'session' && !targetSessionId) ||
     delegationTeamMissing;
+
+  // 用户动了委派目标（类型或成员）：预填值从此作废，候选到货后的回落不再替用户做主
+  const handleTargetKindChange = (e: ChangeEvent<HTMLSelectElement>): void => {
+    untouchedPresetAssigneeRef.current = null;
+    setTargetKind(e.target.value as TargetKind);
+  };
+  const handleAssigneeChange = (e: ChangeEvent<HTMLSelectElement>): void => {
+    untouchedPresetAssigneeRef.current = null;
+    setAssigneeAgentId(e.target.value || null);
+  };
 
   const submitSingleRemote = async (): Promise<void> => {
     if (!workspaceName) return;
@@ -786,7 +813,7 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
                 <Select
                   label="委派目标类型"
                   value={targetKind}
-                  onChange={(e) => setTargetKind(e.target.value as TargetKind)}
+                  onChange={handleTargetKindChange}
                 >
                   <option value="none">不指派（存为草稿）</option>
                   <option value="agent">agent</option>
@@ -797,7 +824,7 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
                   <Select
                     label="委派目标"
                     value={assigneeAgentId ?? ''}
-                    onChange={(e) => setAssigneeAgentId(e.target.value || null)}
+                    onChange={handleAssigneeChange}
                   >
                     <option value="">未指派</option>
                     {assignments.map((a) => (

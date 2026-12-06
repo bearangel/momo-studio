@@ -679,6 +679,13 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     const result = await ipc.session.send(activeSessionId, body, mentionedInstanceIds, context);
     // T9 契约：readOnly=true 表示会话全部成员失效——UI 据此禁用输入（spec §7）
     set({ activeSessionReadOnly: result.readOnly });
+    // 上面这一行只翻布尔、不写只读原因，两者在这里会分叉——新增原因字段后唯一的分叉点。只读为真
+    // 只可能是界面上的成员陈旧（成员全不可用或为空时主进程直接拒绝发送，走不到这里）：重拉一次，
+    // 让布尔与原因按最新成员一起落定，不另加第二个写原因的地方。发送在途时用户已切走会话则
+    // 不重拉——旧会话的成员不该写进当前会话
+    if (result.readOnly && get().activeSessionId === activeSessionId) {
+      void get().loadMembers(activeSessionId);
+    }
     return result;
   },
 

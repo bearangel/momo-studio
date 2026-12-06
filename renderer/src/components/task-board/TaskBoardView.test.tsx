@@ -235,6 +235,61 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
     expect([...sel.options].map((o) => o.value)).toEqual(['all', 'inst-ok']);
   });
 
+  // ── 评审后跟进 B：正在筛选的执行者变成不可用时筛选复位──
+  // 选项只列可用成员：选中的成员变成不可用后选项消失，受控 select 收起态显示「全部 agent」，
+  // 筛选却仍按那个 id 生效（成员清单会在看板挂载期间经 session:listChanged 刷新，进得来这个状态）。
+  it('B① 选中的筛选成员变成不可用 → 筛选复位为「全部 agent」，列表不再按那个 id 过滤；成员恢复可用后筛选也不悄悄回来', async () => {
+    const fixture = [
+      mkTask({ id: 't-a', title: '甲的任务', status: 'pending', priority: 5, assigneeAgentId: 'inst-a' }),
+      mkTask({ id: 't-b', title: '乙的任务', status: 'pending', priority: 5, assigneeAgentId: 'inst-b' }),
+    ];
+    mockApi.task.list.mockImplementation(listByOrigin(fixture));
+    useTaskStore.setState({ tasks: fixture });
+    useAgentStore.setState({ members: [mkMember('inst-a', '甲'), mkMember('inst-b', '乙')] });
+    render(<TaskBoardView workspaceId="ws-1" />);
+    const sel = screen.getByLabelText('按指派人筛选') as HTMLSelectElement;
+    fireEvent.change(sel, { target: { value: 'inst-a' } });
+    expect(sel.value).toBe('inst-a');
+    expect(screen.getByText(/甲的任务/)).toBeInTheDocument();
+    expect(screen.queryByText(/乙的任务/)).not.toBeInTheDocument();
+
+    // 甲所属插件停用：成员清单刷新，选项里不再有甲
+    useAgentStore.setState({
+      members: [mkMember('inst-a', '甲', { unavailable: true }), mkMember('inst-b', '乙')],
+    });
+    // 复位：受控值回到「全部 agent」（不是「值不在选项里、只剩显示」），乙的任务重新出现
+    await waitFor(() => {
+      expect((screen.getByLabelText('按指派人筛选') as HTMLSelectElement).value).toBe('all');
+    });
+    expect(screen.getByText(/乙的任务/)).toBeInTheDocument();
+    expect(screen.getByText(/甲的任务/)).toBeInTheDocument();
+
+    // 受控值确实被复位：甲恢复可用后筛选不会悄悄回到「只看甲」
+    useAgentStore.setState({ members: [mkMember('inst-a', '甲'), mkMember('inst-b', '乙')] });
+    expect((screen.getByLabelText('按指派人筛选') as HTMLSelectElement).value).toBe('all');
+    expect(screen.getByText(/乙的任务/)).toBeInTheDocument();
+  });
+
+  it('B② 选中的筛选成员仍可用、成员清单刷新 → 筛选保持', () => {
+    const fixture = [
+      mkTask({ id: 't-a', title: '甲的任务', status: 'pending', priority: 5, assigneeAgentId: 'inst-a' }),
+      mkTask({ id: 't-b', title: '乙的任务', status: 'pending', priority: 5, assigneeAgentId: 'inst-b' }),
+    ];
+    mockApi.task.list.mockImplementation(listByOrigin(fixture));
+    useTaskStore.setState({ tasks: fixture });
+    useAgentStore.setState({ members: [mkMember('inst-a', '甲'), mkMember('inst-b', '乙')] });
+    render(<TaskBoardView workspaceId="ws-1" />);
+    fireEvent.change(screen.getByLabelText('按指派人筛选'), { target: { value: 'inst-a' } });
+
+    // 成员清单刷新（新对象；甲仍可用，另多了一名成员）
+    useAgentStore.setState({
+      members: [mkMember('inst-a', '甲'), mkMember('inst-b', '乙'), mkMember('inst-c', '丙')],
+    });
+    expect((screen.getByLabelText('按指派人筛选') as HTMLSelectElement).value).toBe('inst-a');
+    expect(screen.getByText(/甲的任务/)).toBeInTheDocument();
+    expect(screen.queryByText(/乙的任务/)).not.toBeInTheDocument();
+  });
+
   it('selectedTaskId 非空 → TaskDetailDrawer 抽屉叠加，画板仍在（互斥渲染退役）', async () => {
     const task = mkTask({ id: 't1', title: '任务1', status: 'pending', priority: 5 });
     mockApi.task.get.mockResolvedValue(task);

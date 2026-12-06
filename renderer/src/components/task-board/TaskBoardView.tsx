@@ -274,6 +274,16 @@ export function TaskBoardView({ workspaceId }: TaskBoardViewProps) {
     [members, workspaceId],
   );
 
+  // 选中的筛选成员已不在选项里（变成不可用 / 被移出——成员清单会在看板挂载期间经
+  // session:listChanged 刷新）→ 按「全部 agent」生效。生效值在渲染期派生：每一次渲染
+  // 「下拉显示的 = 实际过滤的」（只靠 effect 复位会有一帧显示「全部 agent」、列表仍按旧 id 过滤）；
+  // state 里的受控值随后复位——否则它会一直留着，等那个成员重新可用时筛选悄悄恢复
+  const assigneeSelected = assignee !== 'all' && assigneeOptions.some((o) => o.value === assignee);
+  const effectiveAssignee = assigneeSelected ? assignee : 'all';
+  useEffect(() => {
+    if (!assigneeSelected) setAssignee('all');
+  }, [assigneeSelected]);
+
   // 生效的组过滤：选中组已不在活跃组集合（被归档等）→ 视为未选中，防死过滤
   const activeGroupId = useMemo(
     () =>
@@ -285,9 +295,12 @@ export function TaskBoardView({ workspaceId }: TaskBoardViewProps) {
 
   // 搜索 + 指派人过滤（Task 9 纯函数）+ 组过滤（UX 修复）→ BoardCanvas 可见任务
   const visibleTasks = useMemo(() => {
-    const base = filterBoardTasks(tasks, { text, assigneeId: assignee === 'all' ? null : assignee });
+    const base = filterBoardTasks(tasks, {
+      text,
+      assigneeId: effectiveAssignee === 'all' ? null : effectiveAssignee,
+    });
     return activeGroupId === null ? base : base.filter((t) => t.groupId === activeGroupId);
-  }, [tasks, text, assignee, activeGroupId]);
+  }, [tasks, text, effectiveAssignee, activeGroupId]);
 
   // 选中组时泳道只留该组（view 层先过滤，BoardCanvas 零改动；未分组道因任务
   // 已按组过滤自然为空，splitLanes 不产出空未分组道）
@@ -303,9 +316,9 @@ export function TaskBoardView({ workspaceId }: TaskBoardViewProps) {
     const groupRows = archivedView.rows.filter((t) => t.groupId === selectedArchivedGroupId);
     return filterBoardTasks(groupRows, {
       text,
-      assigneeId: assignee === 'all' ? null : assignee,
+      assigneeId: effectiveAssignee === 'all' ? null : effectiveAssignee,
     });
-  }, [archivedView, selectedArchivedGroupId, text, assignee]);
+  }, [archivedView, selectedArchivedGroupId, text, effectiveAssignee]);
 
   return (
     <div className="flex flex-1 flex-col overflow-hidden">
@@ -317,7 +330,7 @@ export function TaskBoardView({ workspaceId }: TaskBoardViewProps) {
       <BoardToolbar
         text={text}
         onText={setText}
-        assignee={assignee}
+        assignee={effectiveAssignee}
         onAssignee={setAssignee}
         assigneeOptions={assigneeOptions}
         originFilter={originFilter}

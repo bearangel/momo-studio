@@ -20,7 +20,7 @@
 // task.createBatch / hub.routingPrecheck / hub.submitRoutedTask 均为 vi.fn()，
 // 返回形状与 types.d.ts 契约对齐。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { CreateTaskDialog, parseTaskLine, TASK_HITL_REQUIRED_MINOR, TEAM_DELEGATION_REQUIRED_MINOR } from './CreateTaskDialog';
 import { useGroupStore } from '../../stores/group.store';
 import { useTaskStore } from '../../stores/task.store';
@@ -269,6 +269,126 @@ describe('CreateTaskDialog', () => {
     const targetSelect = (await screen.findByLabelText('委派目标')) as HTMLSelectElement;
     await waitFor(() => expect([...targetSelect.options].map((o) => o.value)).toContain('inst-1'));
     expect([...targetSelect.options].map((o) => o.textContent)).toEqual(['未指派', 'Coder']);
+  });
+
+  // ── 评审后跟进 A：预填的指派对象不可用（或已不存在）时回落为「不指派」──
+  // 候选只列可用成员后，preset.assigneeAgentId 指向不可用成员时下拉里没有对应选项：收起态显示
+  // 「未指派」而表单值仍是那个 id，提交被主进程拒绝。回落只针对「来自预填、用户还没动过」的值，
+  // 且发生在候选到货之后。
+  /** 成员清单行（agent.listMembers 的载荷）；不可用成员保留 lastRunning = true（被挂起的成员保留在线意图） */
+  function mkMemberRow(instanceId: string, agentName: string, unavailable = false): WorkspaceAgentMember {
+    return {
+      instanceId,
+      workspaceId: 'ws1',
+      agentDefinitionId: `def-${instanceId}`,
+      agentUserId: `agent:${instanceId}`,
+      agentName,
+      iconEmoji: '',
+      hasApiKeyOverride: false,
+      lastRunning: true,
+      createdAt: '2026-12-05T00:00:00.000Z',
+      unavailableReason: unavailable ? 'plugin_disabled' : null,
+    };
+  }
+
+  it('A① 预填的指派对象不可用 → 候选到货后回落：类型下拉为「不指派（存为草稿）」，提交载荷 assigneeAgentId 为 null', async () => {
+    mockListAssignments.mockResolvedValue([mkMemberRow('inst-1', 'Coder'), mkMemberRow('inst-nav', '导航员', true)]);
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" preset={{ assigneeAgentId: 'inst-nav' }} />);
+    // 候选到货前：按预填进 agent 分支（既有预填体验；此刻下拉里还没有成员选项）
+    const kindSelect = screen.getByLabelText('委派目标类型') as HTMLSelectElement;
+    expect(kindSelect.value).toBe('agent');
+    expect(screen.getByLabelText('委派目标')).toBeInTheDocument();
+
+    // 候选到货后：预填的导航员不在可用候选里 → 回落为不指派（显示与表单值一致）
+    await waitFor(() => expect(kindSelect.value).toBe('none'));
+    expect(kindSelect.selectedOptions[0]?.textContent).toBe('不指派（存为草稿）');
+    expect(screen.queryByLabelText('委派目标')).not.toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('标题*'), { target: { value: '预填对象不可用' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建任务' }));
+    await waitFor(() => expect(mockTaskCreate).toHaveBeenCalled());
+    expect(mockTaskCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ assigneeAgentId: null, targetTeamId: null, targetSessionId: null }),
+    );
+  });
+
+  it('A② 预填的指派对象可用 → 照旧选中（即使另有不可用成员），提交载荷是该 id', async () => {
+    mockListAssignments.mockResolvedValue([mkMemberRow('inst-1', 'Coder'), mkMemberRow('inst-nav', '导航员', true)]);
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" preset={{ assigneeAgentId: 'inst-1' }} />);
+    const targetSelect = (await screen.findByLabelText('委派目标')) as HTMLSelectElement;
+    await waitFor(() => expect(targetSelect.value).toBe('inst-1'));
+    expect((screen.getByLabelText('委派目标类型') as HTMLSelectElement).value).toBe('agent');
+
+    fireEvent.change(screen.getByLabelText('标题*'), { target: { value: '预填对象可用' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建任务' }));
+    await waitFor(() => expect(mockTaskCreate).toHaveBeenCalled());
+    expect(mockTaskCreate).toHaveBeenCalledWith(expect.objectContaining({ assigneeAgentId: 'inst-1' }));
+  });
+
+  it('A③ 预填的指派对象已不存在（不在成员清单里）→ 同样回落为不指派', async () => {
+    mockListAssignments.mockResolvedValue([mkMemberRow('inst-1', 'Coder'), mkMemberRow('inst-2', 'pm-agent')]);
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" preset={{ assigneeAgentId: 'inst-gone' }} />);
+    const kindSelect = screen.getByLabelText('委派目标类型') as HTMLSelectElement;
+    expect(kindSelect.value).toBe('agent');
+
+    await waitFor(() => expect(kindSelect.value).toBe('none'));
+    expect(screen.queryByLabelText('委派目标')).not.toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText('标题*'), { target: { value: '预填对象已移出' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建任务' }));
+    await waitFor(() => expect(mockTaskCreate).toHaveBeenCalled());
+    expect(mockTaskCreate).toHaveBeenCalledWith(expect.objectContaining({ assigneeAgentId: null }));
+  });
+
+  // 候选每次 effect 运行只加载一次；InlineTaskSuggestion 的 preset 是内联对象，父组件一重渲染
+  // 弹窗就重跑加载——「用户已另选」只能摆成两次加载：第一次到货后用户另选，第二次到货时预填成员已不可用
+  it('A④ 用户在候选（再次）到货前已另选一名可用成员 → 不被回落清掉', async () => {
+    mockListAssignments.mockResolvedValueOnce([mkMemberRow('inst-nav', '导航员'), mkMemberRow('inst-1', 'Coder')]);
+    const { rerender } = render(
+      <CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" preset={{ assigneeAgentId: 'inst-nav' }} />,
+    );
+    // 第一次候选到货：预填的导航员此时可用，照旧选中
+    await waitFor(() => expect((screen.getByLabelText('委派目标') as HTMLSelectElement).value).toBe('inst-nav'));
+
+    // 父组件重渲染（preset 内联对象身份变了）→ 弹窗重跑加载，第二次候选挂在途
+    let resolveSecond: (list: WorkspaceAgentMember[]) => void = () => {};
+    mockListAssignments.mockReturnValueOnce(
+      new Promise<WorkspaceAgentMember[]>((resolve) => {
+        resolveSecond = resolve;
+      }),
+    );
+    rerender(
+      <CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" preset={{ assigneeAgentId: 'inst-nav' }} />,
+    );
+    await waitFor(() => expect(mockListAssignments).toHaveBeenCalledTimes(2));
+
+    // 用户另选一名可用成员
+    fireEvent.change(screen.getByLabelText('委派目标'), { target: { value: 'inst-1' } });
+    expect((screen.getByLabelText('委派目标') as HTMLSelectElement).value).toBe('inst-1');
+
+    // 第二次候选到货：预填的导航员已不可用——用户的选择不能被回落清掉
+    await act(async () => {
+      resolveSecond([mkMemberRow('inst-1', 'Coder'), mkMemberRow('inst-nav', '导航员', true)]);
+    });
+    expect((screen.getByLabelText('委派目标类型') as HTMLSelectElement).value).toBe('agent');
+    expect((screen.getByLabelText('委派目标') as HTMLSelectElement).value).toBe('inst-1');
+  });
+
+  it('A④′ 第一次候选到货前用户已改选目标类型 → 回落不动用户的选择', async () => {
+    let resolveFirst: (list: WorkspaceAgentMember[]) => void = () => {};
+    mockListAssignments.mockReturnValueOnce(
+      new Promise<WorkspaceAgentMember[]>((resolve) => {
+        resolveFirst = resolve;
+      }),
+    );
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" preset={{ assigneeAgentId: 'inst-nav' }} />);
+    // 候选到货前：用户把目标类型改成团队
+    fireEvent.change(screen.getByLabelText('委派目标类型'), { target: { value: 'team' } });
+
+    // 候选到货：预填的导航员不可用，但用户已经动过 → 不回落
+    await act(async () => {
+      resolveFirst([mkMemberRow('inst-1', 'Coder'), mkMemberRow('inst-nav', '导航员', true)]);
+    });
+    expect((screen.getByLabelText('委派目标类型') as HTMLSelectElement).value).toBe('team');
   });
 
   it('标题为空时禁用创建按钮', () => {
