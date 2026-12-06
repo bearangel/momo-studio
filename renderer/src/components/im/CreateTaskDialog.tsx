@@ -31,6 +31,7 @@ import { ipc } from '../../ipc/client';
 import type { PermissionTier, RoutingPrecheckResult, TaskCreateBatchResult, TaskRouting, WorkspaceAgentMember } from '../../ipc/types';
 import { serializeRecurrence, type RecurrencePreset } from '../../lib/recurrence';
 import { rpcErrorMessage } from '../../lib/rpc-error';
+import { availableMembers } from '../../lib/member-status';
 import { useGroupStore } from '../../stores/group.store';
 import { useHubStore } from '../../stores/hub.store';
 import { useTaskStore } from '../../stores/task.store';
@@ -264,9 +265,10 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
     // 分组选项与 taskGroup.list 'exclude' 口径一致（只列活跃组）；失败静默——
     // 下拉只剩「不分组」，不阻塞建任务
     void loadGroups(workspaceId).catch(() => {});
+    // 「委派目标」候选只列可用成员（选择类界面不列所属插件在本工作空间停用的智能体，插件总闸 R6）
     ipc.agent.listMembers(workspaceId).then((list: WorkspaceAgentMember[]) => {
       setAssignments(
-        list.map((a) => ({ instanceId: a.instanceId, agentName: a.agentName })),
+        availableMembers(list).map((a) => ({ instanceId: a.instanceId, agentName: a.agentName })),
       );
     });
     // M5.3：teams 保留 leader/成员面（执行方式团队下拉的 chip 与覆盖预检消费）

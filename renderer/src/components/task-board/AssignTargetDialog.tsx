@@ -11,6 +11,7 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { ipc } from '../../ipc/client';
 import type { TaskRow } from '../../ipc/types';
+import { availableMembers } from '../../lib/member-status';
 import { Dialog } from '../ui/Dialog';
 import { Input } from '../ui/Input';
 import { Select } from '../ui/Select';
@@ -68,10 +69,15 @@ export function AssignTargetDialog({ open, taskId, groupId, workspaceId, onCance
         }
       })
       .catch(() => {});
-    // 三类目标选项与 CreateTaskDialog 同源
+    // 三类目标选项与 CreateTaskDialog 同源；agent 候选只列可用成员（选择类界面不列所属插件在
+    // 本工作空间停用的智能体，插件总闸 R6）
     ipc.agent
       .listMembers(workspaceId)
-      .then((list) => setAssignments(list.map((a) => ({ instanceId: a.instanceId, agentName: a.agentName }))))
+      .then((list) =>
+        setAssignments(
+          availableMembers(list).map((a) => ({ instanceId: a.instanceId, agentName: a.agentName })),
+        ),
+      )
       .catch(() => {});
     ipc.team.list(workspaceId).then((list) => setTeams(list.map((t) => ({ id: t.id, name: t.name })))).catch(() => {});
     ipc.session

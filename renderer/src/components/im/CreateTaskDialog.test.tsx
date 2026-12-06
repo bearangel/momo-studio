@@ -256,6 +256,21 @@ describe('CreateTaskDialog', () => {
     );
   });
 
+  // 插件总闸（spec 2026-12-05 R6 选择类界面不列）：「委派目标」下拉不列不可用的插件智能体。
+  // 夹具的不可用成员 lastRunning 仍是 true（被挂起的成员保留在线意图）——带着这个 true，
+  // 「改按 lastRunning 判」的变异才会红。
+  it('「委派目标」下拉不列不可用成员（lastRunning 仍为 true 也不列），可用成员照列', async () => {
+    mockListAssignments.mockResolvedValue([
+      { instanceId: 'inst-1', agentName: 'Coder', lastRunning: true },
+      { instanceId: 'inst-nav', agentName: '导航员', lastRunning: true, unavailableReason: 'plugin_disabled' },
+    ]);
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
+    fireEvent.change(screen.getByLabelText('委派目标类型'), { target: { value: 'agent' } });
+    const targetSelect = (await screen.findByLabelText('委派目标')) as HTMLSelectElement;
+    await waitFor(() => expect([...targetSelect.options].map((o) => o.value)).toContain('inst-1'));
+    expect([...targetSelect.options].map((o) => o.textContent)).toEqual(['未指派', 'Coder']);
+  });
+
   it('标题为空时禁用创建按钮', () => {
     render(<CreateTaskDialog open={true} onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
     expect(screen.getByRole('button', { name: /创建/ })).toBeDisabled();

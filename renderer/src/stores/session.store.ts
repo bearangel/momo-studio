@@ -16,6 +16,9 @@
 //   - 不再有 im:startSync 启动步骤（无 Matrix /sync）
 //   - sendMessage 增加 mentionedInstanceIds（@ 目标为会话成员 instanceId）
 //   - 成员来自 session:get 的 SessionMemberInfo（三表 JOIN，仅 agent 成员）
+//   - 插件总闸（spec 2026-12-05-plugin-master-switch-agents R10）：只读态按可用性判定
+//     （成员全部不可用 → 只读），只读原因与只读态同处算出；session:listChanged 除重拉
+//     列表外还重拉当前会话成员与当前工作空间的 agent 成员（成员上的不可用标记随之刷新）
 import { create } from 'zustand';
 import { ipc } from '../ipc/client';
 import type {
@@ -28,6 +31,25 @@ import type {
   SessionSummary,
 } from '../ipc/types';
 import { useStreamStore } from './stream.store';
+import { useAgentStore } from './agent.store';
+import { sessionMembersReadOnly, type MemberLike } from '../lib/member-status';
+
+/**
+ * 会话只读的原因——只读提示（MentionInput）据此选文案。与 activeSessionReadOnly 在同一处、按
+ * 同一份成员算出（见 readOnlyVariant），**只在 activeSessionReadOnly 为真时有意义**：
+ *   - 'empty'：没有成员（既有的「成员全部移出 / 失效」口径）
+ *   - 'unavailable'：有成员但全部不可用（所属插件在本工作空间已停用）
+ */
+export type SessionReadOnlyReason = 'empty' | 'unavailable';
+
+/**
+ * 只读原因：空清单 → 'empty'；非空 → 'unavailable'（非空却只读 = 全部不可用，只读本身由
+ * sessionMembersReadOnly 对同一份成员判定）。selectSession 的乐观分片与 loadMembers 的权威分片
+ * 都调它——两处若各看各的成员，切会话时「成员尚未重拉」的窗口里提示会按上一个会话的成员算错变体。
+ */
+function readOnlyVariant(members: readonly MemberLike[]): SessionReadOnlyReason {
+  return members.length === 0 ? 'empty' : 'unavailable';
+}
 
 /**
  * pendingDispatch 代数守卫（模块级，单调自增）：invoke 回包
@@ -67,11 +89,16 @@ interface SessionState {
    */
   needsDefaultAgent: boolean;
   /**
-   * 当前激活会话是否只读（有效成员全失效，spec §7「会话只读」）。
+   * 当前激活会话是否只读（没有可用成员，spec §7「会话只读」：成员全部失效或全部不可用）。
    * 三层判定：selectSession 按列表 summary members 乐观置位（同源三表 JOIN，
    * 防切会话闪烁）→ loadMembers 权威重算 → sendMessage 按 session:send 返回值校正。
    */
   activeSessionReadOnly: boolean;
+  /**
+   * 当前激活会话只读的原因（SessionReadOnlyReason）——与 activeSessionReadOnly 同处、按同一份
+   * 成员算出，只在只读时有意义；只读提示据此选文案（成员全部不可用 vs 成员全部移出）。
+   */
+  activeSessionReadOnlyReason: SessionReadOnlyReason;
   /** 输入框聚焦请求信号：新建会话成功后 +1，MentionInput 订阅后聚焦（spec §6.2 ⚡ 直达） */
   inputFocusTick: number;
   /**
@@ -260,6 +287,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   currentWorkspaceId: null,
   needsDefaultAgent: false,
   activeSessionReadOnly: false,
+  activeSessionReadOnlyReason: 'empty',
   inputFocusTick: 0,
   mentionTrigger: null,
   mentionScope: null,
@@ -342,13 +370,16 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }
     // 排队占位态补齐：推送可能在窗口 ready 前发出（启动期首条消息），切会话时拉快照
     void get().hydratePendingDispatches();
-    // 乐观只读判定：列表 summary 的 members 与详情同源（三表 JOIN 有效成员），
-    // 先按它置位避免切会话闪烁；随后 loadMembers 权威重算
+    // 乐观只读判定：列表 summary 的 members 与详情同源（三表 JOIN 有效成员，带 unavailableReason），
+    // 先按它置位避免切会话闪烁；随后 loadMembers 权威重算。只读原因与只读态按同一份 summary
+    // 成员算出——members 要等 loadMembers 才换成新会话的，窗口里只读提示靠它才不会算错变体
     const summary = get().sessions.find((s) => s.id === sessionId);
+    const summaryMembers: MemberLike[] = summary?.members ?? [];
     set({
       activeSessionId: sessionId,
       loading: true,
-      activeSessionReadOnly: (summary?.members.length ?? 0) === 0,
+      activeSessionReadOnly: sessionMembersReadOnly(summaryMembers),
+      activeSessionReadOnlyReason: readOnlyVariant(summaryMembers),
     });
     // 仅当 store 内没有该会话消息时才拉取（首次进入）。
     // 切回已访问过的会话时保留之前分页加载的全部消息，避免被 getMessages 的 limit 截断覆盖。
@@ -475,8 +506,15 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     set({ membersError: null });
     try {
       const { members } = await ipc.session.get(sessionId);
-      // 有效成员（JOIN 过滤失效）为空 → 会话只读（spec §7）
-      set({ members, membersError: null, activeSessionReadOnly: members.length === 0 });
+      // 没有可用成员 → 会话只读（spec §7）：成员为空（JOIN 过滤后失效），或全部不可用
+      // （所属插件在本工作空间已停用——被挂起的成员保留 lastRunning = true，不能按它判）。
+      // 只读原因与只读态按同一份成员算出（同 selectSession）
+      set({
+        members,
+        membersError: null,
+        activeSessionReadOnly: sessionMembersReadOnly(members),
+        activeSessionReadOnlyReason: readOnlyVariant(members),
+      });
     } catch (err) {
       set({ members: [], membersError: `加载成员列表失败：${(err as Error).message}` });
     }
@@ -708,6 +746,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       currentWorkspaceId: null,
       needsDefaultAgent: false,
       activeSessionReadOnly: false,
+      activeSessionReadOnlyReason: 'empty',
       inputFocusTick: 0,
       pendingCreateGroupId: null,
       revealSessionId: null,
@@ -771,8 +810,19 @@ export function subscribeSessionChannels(): () => void {
     useSessionStore.getState().onIncomingEventBatch(batch);
     useStreamStore.getState().applyEventBatch(batch);
   });
-  // K10：主进程新建执行会话 → 轻量刷新列表（不动激活会话）
-  const off3 = ipc.session.onListChanged(() => useSessionStore.getState().pullSessionList());
+  // K10：主进程会话列表变化 → 轻量刷新列表（不动激活会话、不加载消息）。
+  // 插件总闸（R10）：主进程在插件启停两个方向写完后都广播本通道，所以除列表外还重拉
+  //   - 当前会话成员（成员侧栏 / @ 菜单 / 只读态上的不可用标记）
+  //   - 当前工作空间的 agent 成员（看板执行者标记与四个「委派目标」选择点的候选读它）
+  // 没有这两步，停在会话 / 看板视图里去资源库启停插件再回来，看到的还是旧标记。
+  // 两个 loadMembers 内部自捕获错误（失败只写各自的 error 字段），这里不必再包 try。
+  const off3 = ipc.session.onListChanged(() => {
+    const sessionStore = useSessionStore.getState();
+    sessionStore.pullSessionList();
+    if (sessionStore.activeSessionId) void sessionStore.loadMembers(sessionStore.activeSessionId);
+    const workspaceId = sessionStore.currentWorkspaceId;
+    if (workspaceId) void useAgentStore.getState().loadMembers(workspaceId);
+  });
   // 启动期消息排队占位态（2026-11-13）：RouterService 未就绪时用户消息入队，
   // 主进程推 count>0 → 列表底部显示「正在启动智能体」占位；补派发后推 count=0 移除。
   const off4 = ipc.session.onPendingDispatch((state) =>

@@ -11,11 +11,13 @@
 //     成功即本地剔除 / 失败 toast）；可编辑态（draft/pending，isEditableStatus
 //     单源）出「编辑」打开内嵌 EditTaskDialog；执行管线中间态无编辑无归档；
 //     全状态首位「顶置/取消顶置」（迁移 050，调 task.store.pin 乐观更新）
+//   - 插件总闸（spec 2026-12-05 R10）：执行者所属插件在本工作空间停用 → 名字旁带
+//     「插件已停用」行内标记（管理 / 展示面：保留并标）
 // mock 边界对齐 TaskCard.test：仅 mock IPC（window.api），store 用真实实现。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import { BoardCard } from './BoardCard';
-import type { ImMessage, TaskRow } from '../../ipc/types';
+import type { ImMessage, TaskRow, WorkspaceAgentMember } from '../../ipc/types';
 import type { StreamState } from '../../stores/stream.store';
 import { useAgentStore } from '../../stores/agent.store';
 import { useSessionStore } from '../../stores/session.store';
@@ -622,5 +624,81 @@ describe('BoardCard 失败 errorMessage 行（v2 生命周期）', () => {
     unmount();
     render(<BoardCard task={{ ...base, status: 'submitted' }} selected={false} onClick={() => {}} />);
     expect(screen.getByText('待验收', { selector: 'span.bg-surface-active' })).toBeInTheDocument();
+  });
+});
+
+// ═══ 插件总闸（spec 2026-12-05-plugin-master-switch-agents R10）：执行者标记（管理 / 展示面）═══
+// 执行者所属插件在本工作空间停用 → 名字旁带「插件已停用」行内标记（UnavailableMemberTag，形状 C）；
+// 图标、整行字号、卡片本体都不变。
+describe('BoardCard 执行者不可用标记（插件总闸 R10）', () => {
+  /** 成员清单行；unavailable = 所属插件在本工作空间停用（被挂起但保留 lastRunning = true） */
+  function mkMember(instanceId: string, agentName: string, unavailable = false): WorkspaceAgentMember {
+    return {
+      instanceId,
+      workspaceId: 'ws-1',
+      agentDefinitionId: `def-${instanceId}`,
+      agentUserId: `agent:${instanceId}`,
+      agentName,
+      iconEmoji: '',
+      hasApiKeyOverride: false,
+      lastRunning: true,
+      createdAt: '2026-12-05T00:00:00.000Z',
+      unavailableReason: unavailable ? 'plugin_disabled' : null,
+    };
+  }
+
+  /**
+   * 执行者那一项（图标 + 名字 [+ 标记]）。名字是容器自身的文本节点——getByText 返回的
+   * 就是直接包含该文本节点的元素，即这一项的容器本身
+   */
+  function executorItem(): HTMLElement {
+    return screen.getByText('导航员') as HTMLElement;
+  }
+
+  /** 名字的文本节点（容器的 text node 子节点）——判「标记在名字之后」用 */
+  function nameTextNode(item: HTMLElement): Node {
+    const node = Array.from(item.childNodes).find(
+      (n) => n.nodeType === Node.TEXT_NODE && n.textContent === '导航员',
+    );
+    expect(node).toBeDefined();
+    return node as Node;
+  }
+
+  afterEach(() => {
+    useAgentStore.setState({ members: [], teams: [] });
+  });
+
+  it('执行者不可用（lastRunning 仍为 true）→ 名字后有「插件已停用」标记（形状 C）；图标与整行不变', () => {
+    useAgentStore.setState({ members: [mkMember('inst-nav', '导航员', true)] });
+    render(<BoardCard task={{ ...base, assigneeAgentId: 'inst-nav' }} selected={false} onClick={() => {}} />);
+
+    // 既有容器不变：inline-flex items-center gap-1；整行 text-[11px] text-tertiary；Bot 11px
+    const item = executorItem();
+    expect(item.className).toBe('inline-flex items-center gap-1');
+    expect(item.parentElement?.className).toContain('text-[11px] text-tertiary');
+    expect(item.querySelector('svg')).toHaveAttribute('width', '11');
+
+    // 标记在名字文本节点之后（DOM 顺序 = 视觉左右），类名是形状 C 的定值
+    const tag = within(item).getByText('插件已停用');
+    expect(nameTextNode(item).compareDocumentPosition(tag) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(tag.className).toBe(
+      'inline-flex items-center whitespace-nowrap shrink-0 rounded px-1 py-[3px] text-[11px] leading-none text-status-warning bg-status-warning-tint',
+    );
+    // 标记自身不带图标
+    expect(tag.querySelector('svg')).toBeNull();
+  });
+
+  it('执行者可用 → 名字照常显示，后面没有标记', () => {
+    useAgentStore.setState({ members: [mkMember('inst-nav', '导航员')] });
+    render(<BoardCard task={{ ...base, assigneeAgentId: 'inst-nav' }} selected={false} onClick={() => {}} />);
+    expect(executorItem().className).toBe('inline-flex items-center gap-1');
+    expect(screen.queryByText('插件已停用')).not.toBeInTheDocument();
+  });
+
+  it('执行者已不在成员清单里（已移出）→ 名字回退 ID 片段，没有标记', () => {
+    useAgentStore.setState({ members: [] });
+    render(<BoardCard task={{ ...base, assigneeAgentId: 'inst-gone-9999' }} selected={false} onClick={() => {}} />);
+    expect(screen.getByText('inst-gon')).toBeInTheDocument();
+    expect(screen.queryByText('插件已停用')).not.toBeInTheDocument();
   });
 });

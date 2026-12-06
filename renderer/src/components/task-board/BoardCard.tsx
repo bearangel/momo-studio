@@ -16,6 +16,8 @@
 //     violet「平行草稿」来源徽标；draft 态追加「拒收」（确认即删——取消 +
 //     归档两级既有动作承载行消失，主进程监督器上报 declined 给发送方）；
 //     「安排」= 现有编辑入口（EditTaskDialog 指派 agent/团队，无新代码）
+//   - 插件总闸（spec 2026-12-05-plugin-master-switch-agents R10）：执行者所属插件在本工作
+//     空间停用时，名字旁带「插件已停用」行内标记（UnavailableMemberTag；展示面保留并标）
 import { Archive, Bot, Calendar, CircleSlash, Clock, Inbox, Lock, MessagesSquare, Pencil, Pin, PinOff, Repeat, TriangleAlert, Users } from 'lucide-react';
 import { useState, type CSSProperties } from 'react';
 import type { TaskRow } from '../../ipc/types';
@@ -26,6 +28,7 @@ import { useClampedMenuPosition } from '../../lib/use-clamped-menu-position';
 import { useTaskStore } from '../../stores/task.store';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { showToast } from '../ui/Toast';
+import { UnavailableMemberTag } from '../agent/UnavailableMemberTag';
 import { EditTaskDialog } from './EditTaskDialog';
 import { useTaskEntityNames } from './useTaskEntityNames';
 import { usePendingWrapUp } from './usePendingWrapUp';
@@ -204,10 +207,12 @@ export function BoardCard({ task, selected, onClick, groupChip }: BoardCardProps
               {new Date(task.deadlineAt).toLocaleDateString()}
             </span>
           )}
+          {/* 执行者（管理 / 展示面：保留并标）：所属插件在本工作空间停用时名字旁带「插件已停用」 */}
           {task.assigneeAgentId && (
             <span className="inline-flex items-center gap-1">
               <Bot size={11} strokeWidth={1.75} aria-hidden />
               {names.agentName(task.assigneeAgentId)}
+              {names.agentUnavailable(task.assigneeAgentId) && <UnavailableMemberTag />}
             </span>
           )}
           {task.recurrenceRule && (

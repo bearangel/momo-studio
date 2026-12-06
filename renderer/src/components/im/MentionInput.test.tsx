@@ -24,6 +24,10 @@
 //      asset:saveImage → image pill → context.images 序列化；@ 菜单图片扩展名
 //      分流（lucide-image 图标 + 选中进 images 通道，2048 哨兵尺寸）；
 //      上限 6 拦截 + 失败不插 pill；全员 vision=false 时能力提示行
+//  13. 插件总闸（spec 2026-12-05-plugin-master-switch-agents R10）：
+//      @ 菜单不列不可用成员（所属插件停用、lastRunning 仍为 true）/ 只读提示按原因换两个变体
+//      （含切会话时「成员尚未重拉」的窗口边界）/ 发送被拒提示（主进程原因逐字、下一次发送与
+//      切换会话时清掉）
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act, cleanup } from '@testing-library/react';
 import type { ImMessage, ResourceItem, SessionMemberInfo, SessionSummary, TaskRow } from '../../ipc/types';
@@ -53,6 +57,9 @@ const { sessionState, taskState, workspaceState, streamState } = vi.hoisted(() =
     sendMessage: vi.fn(),
     loadSessions: vi.fn(),
     activeSessionReadOnly: false,
+    // 只读原因（插件总闸 Task 14；仿真真实 store 字段形状）：'empty' = 成员全部移出 /
+    // 'unavailable' = 有成员但全部不可用——与 activeSessionReadOnly 在 store 里同一处算出
+    activeSessionReadOnlyReason: 'empty' as 'empty' | 'unavailable',
     inputFocusTick: 0,
     // 工具条选择按钮触发信号 + 限定组（2026-11-05；仿真真实 store 语义：
     // bump 同步置位 scope，close 置 null）
@@ -318,6 +325,7 @@ function resetState(): void {
   sessionState.sendMessage = vi.fn().mockResolvedValue(undefined);
   sessionState.loadSessions = vi.fn().mockResolvedValue(undefined);
   sessionState.activeSessionReadOnly = false;
+  sessionState.activeSessionReadOnlyReason = 'empty';
   sessionState.inputFocusTick = 0;
   sessionState.mentionTrigger = null;
   sessionState.mentionScope = null;
@@ -385,6 +393,106 @@ describe('MentionInput 只读态（v25 spec §7「会话只读」）', () => {
     render(<MentionInput />);
     expect(editor()).toHaveAttribute('contenteditable', 'true');
     expect(screen.queryByText(/会话只读/)).not.toBeInTheDocument();
+  });
+});
+
+// ═══ 插件总闸（spec 2026-12-05-plugin-master-switch-agents R10）：会话只读提示按原因换文案 ═══
+// 成员非空却只读 = 全部不可用（所属插件在本工作空间已停用）→ 插件那句；成员为空 → 既有文案。
+// 变体取自 store 的 activeSessionReadOnlyReason（与只读态同处、按同一份成员算出），组件不看 members。
+describe('MentionInput 只读提示的两个变体（插件总闸 R10）', () => {
+  /** 不可用成员夹具：被挂起但保留在线意图（lastRunning = true）——按 lastRunning 判会当成可用 */
+  const unavailableMember = (overrides: Partial<SessionMemberInfo> = {}): SessionMemberInfo =>
+    makeMember({
+      instanceId: 'inst-nav',
+      agentName: '导航员',
+      lastRunning: true,
+      unavailableReason: 'plugin_disabled',
+      ...overrides,
+    });
+  const PLUGIN_HINT = '会话的智能体所属插件已停用，会话只读（历史可查看）';
+  const EMPTY_HINT = '会话成员已全部移出，会话只读（历史可查看）';
+
+  it('成员全部不可用 → 编辑面禁用，提示「会话的智能体所属插件已停用，会话只读（历史可查看）」', () => {
+    sessionState.activeSessionReadOnly = true;
+    sessionState.activeSessionReadOnlyReason = 'unavailable';
+    sessionState.members = [
+      unavailableMember(),
+      unavailableMember({ instanceId: 'inst-mate', agentName: '通用助手', isLeader: false }),
+    ];
+    render(<MentionInput />);
+
+    expect(screen.getByText(PLUGIN_HINT)).toBeInTheDocument();
+    expect(screen.queryByText(EMPTY_HINT)).not.toBeInTheDocument();
+    // 样式完全不变（定值清单 §3）：容器类名 + Lock 12px
+    const hint = screen.getByText(PLUGIN_HINT).parentElement as HTMLElement;
+    expect(hint.className).toBe('mb-2 text-xs text-tertiary inline-flex items-center gap-1');
+    const lock = hint.querySelector('svg');
+    expect(lock).not.toBeNull();
+    expect(lock).toHaveAttribute('width', '12');
+    expect(lock).toHaveAttribute('aria-hidden', 'true');
+    // 连带（既有行为）：输入框禁用 + 占位「会话只读」+ 回形针禁用
+    const el = editor();
+    expect(el).toHaveAttribute('contenteditable', 'false');
+    expect(el).toHaveAttribute('data-placeholder', '会话只读');
+    expect(screen.getByLabelText('从电脑导入')).toBeDisabled();
+  });
+
+  it('成员全部移出 → 仍显示既有提示「会话成员已全部移出，会话只读（历史可查看）」', () => {
+    sessionState.activeSessionReadOnly = true;
+    sessionState.activeSessionReadOnlyReason = 'empty';
+    sessionState.members = [];
+    render(<MentionInput />);
+
+    expect(screen.getByText(EMPTY_HINT)).toBeInTheDocument();
+    expect(screen.queryByText(PLUGIN_HINT)).not.toBeInTheDocument();
+    expect(editor()).toHaveAttribute('contenteditable', 'false');
+  });
+
+  // 切换边界（task-14-addendum §3.2(b)）：selectSession 先用会话列表 summary 的成员乐观置只读，
+  // members 要等 loadMembers 回包才换成新会话的——窗口里若按 members 算变体，从可用会话切到
+  // 「全部不可用」的会话会闪一句「成员已全部移出」。这里摆的就是窗口里的 store 快照。
+  it('切换边界：可用会话 → 全部不可用的会话，成员尚未重拉的窗口里不闪「成员已全部移出」', () => {
+    // 会话 A：有可用成员，可写
+    sessionState.members = [makeMember({ instanceId: 'inst-pm', agentName: 'PM-agent' })];
+    const { rerender } = render(<MentionInput />);
+    expect(screen.queryByText(PLUGIN_HINT)).not.toBeInTheDocument();
+    expect(screen.queryByText(EMPTY_HINT)).not.toBeInTheDocument();
+
+    // 切到会话 B：store 的乐观分片已落（只读 + 原因 = 全部不可用），members 仍是 A 的（未回包）
+    sessionState.activeSessionId = 'sess-b';
+    sessionState.activeSessionReadOnly = true;
+    sessionState.activeSessionReadOnlyReason = 'unavailable';
+    rerender(<MentionInput />);
+
+    // 窗口里：不显示「成员已全部移出」，直接是插件那句
+    expect(screen.queryByText(EMPTY_HINT)).not.toBeInTheDocument();
+    expect(screen.getByText(PLUGIN_HINT)).toBeInTheDocument();
+
+    // 成员重拉回包（全部不可用）后仍是插件那句
+    sessionState.members = [unavailableMember()];
+    rerender(<MentionInput />);
+    expect(screen.getByText(PLUGIN_HINT)).toBeInTheDocument();
+    expect(screen.queryByText(EMPTY_HINT)).not.toBeInTheDocument();
+  });
+
+  it('切换边界（反向）：全部不可用的会话 → 空成员会话，窗口里不闪插件那句', () => {
+    sessionState.activeSessionReadOnly = true;
+    sessionState.activeSessionReadOnlyReason = 'unavailable';
+    sessionState.members = [unavailableMember()];
+    const { rerender } = render(<MentionInput />);
+    expect(screen.getByText(PLUGIN_HINT)).toBeInTheDocument();
+
+    // 切到空成员会话：members 仍是上一个会话的不可用成员（未回包）
+    sessionState.activeSessionId = 'sess-empty';
+    sessionState.activeSessionReadOnlyReason = 'empty';
+    rerender(<MentionInput />);
+    expect(screen.getByText(EMPTY_HINT)).toBeInTheDocument();
+    expect(screen.queryByText(PLUGIN_HINT)).not.toBeInTheDocument();
+
+    // 回包（空）后仍是既有文案
+    sessionState.members = [];
+    rerender(<MentionInput />);
+    expect(screen.getByText(EMPTY_HINT)).toBeInTheDocument();
   });
 });
 
@@ -536,6 +644,45 @@ describe('MentionInput @ 菜单（在线成员）', () => {
     expect(screen.getByText('选择要 @ 的 agent')).toBeInTheDocument();
     expect(screen.getByText('PM-agent')).toBeInTheDocument();
     expect(screen.queryByText('QA-agent')).not.toBeInTheDocument();
+  });
+
+  // 插件总闸（R6 选择类界面不列）：被挂起的成员保留 lastRunning = true——只读 lastRunning 会把它列出来
+  it('@ 菜单不列不可用成员（所属插件停用、lastRunning 仍为 true），可用成员照列', () => {
+    sessionState.members = [
+      makeMember({ instanceId: 'inst-pm', agentName: 'PM-agent', lastRunning: true }),
+      makeMember({
+        instanceId: 'inst-nav',
+        agentName: '导航员',
+        lastRunning: true,
+        unavailableReason: 'plugin_disabled',
+      }),
+    ];
+    render(<MentionInput />);
+    typeInEditor(editor(), '@');
+    expect(screen.getByText('选择要 @ 的 agent')).toBeInTheDocument();
+    expect(screen.getByText('PM-agent')).toBeInTheDocument();
+    expect(screen.queryByText('导航员')).not.toBeInTheDocument();
+    // 按名字搜也搜不到（不是被截断，是不在候选里）
+    typeInEditor(editor(), '@导航');
+    expect(screen.queryByText('选择要 @ 的 agent')).not.toBeInTheDocument();
+  });
+
+  it('按钮限定的 agent 菜单（完整浏览器语义）同样不列不可用成员', async () => {
+    sessionState.members = [
+      makeMember({ instanceId: 'inst-pm', agentName: 'PM-agent', lastRunning: true }),
+      makeMember({
+        instanceId: 'inst-nav',
+        agentName: '导航员',
+        lastRunning: true,
+        unavailableReason: 'plugin_disabled',
+      }),
+    ];
+    sessionState.mentionTrigger = { kind: 'agent', tick: 1 };
+    sessionState.mentionScope = 'agent';
+    const { rerender } = render(<MentionInput />);
+    rerender(<MentionInput />);
+    expect(await screen.findByText('PM-agent')).toBeInTheDocument();
+    expect(screen.queryByText('导航员')).not.toBeInTheDocument();
   });
 
   it('输入 @qa 时离线成员被过滤，菜单不渲染', () => {
@@ -770,6 +917,219 @@ describe('MentionInput 发送（serializeSegments 三参契约）', () => {
         files: [{ path: 'package.json' }],
       },
     );
+  });
+});
+
+// ═══ 发送被拒提示（插件总闸 R10）═══
+// 此前发送失败只把草稿放回输入框，主进程的拒绝文案到不了用户眼前（如「主 agent「X」所属插件在
+// 本工作空间已停用——启用插件后再发送，或 @ 一位可用成员」）。现在任何发送失败都在输入框正上方
+// 显示主进程返回的原因（逐字）；下一次发送时清掉、切换会话时也清掉。
+describe('MentionInput 发送被拒提示（插件总闸 R10）', () => {
+  /** 主进程 AgentUnavailableError.message（session-service.ts 发消息文案：目标是队长带「主 agent 」前缀） */
+  const REJECTED = '主 agent「导航员」所属插件在本工作空间已停用——启用插件后再发送，或 @ 一位可用成员';
+
+  /** 让 store 的 sendMessage 以给定原因拒绝 */
+  function rejectWith(reason: unknown): void {
+    sessionState.sendMessage = vi.fn().mockRejectedValue(reason);
+  }
+
+  /** 输入正文并回车，等到发送被调用 */
+  async function sendText(text: string): Promise<void> {
+    typeInEditor(editor(), text);
+    fireEvent.keyDown(editor(), { key: 'Enter' });
+    await waitFor(() => expect(sessionState.sendMessage).toHaveBeenCalled());
+  }
+
+  /** 输入框容器（RichComposer 外层的圆角边框容器） */
+  function composerBox(): HTMLElement {
+    return editor().closest('.rounded-lg') as HTMLElement;
+  }
+
+  it('发送失败 → 输入框正上方出现提示行，文案 = 主进程返回的错误逐字；草稿恢复不变', async () => {
+    rejectWith(new Error(REJECTED));
+    render(<MentionInput />);
+    const body = '帮我把销售看板的周环比口径统一成 ISO 周';
+    await sendText(body);
+
+    const hint = await screen.findByTestId('send-error-hint');
+    // 文案逐字（图标 aria-hidden，不贡献文字）
+    expect(hint.textContent).toBe(REJECTED);
+    // 样式（定值清单 §4）：外层块级整行宽；内层图标 + 文字
+    expect(hint.className).toBe('px-3 py-1 text-xs text-status-warning border-t border-subtle');
+    const inner = hint.firstElementChild as HTMLElement;
+    expect(inner.className).toBe('inline-flex items-center gap-1');
+    const icon = inner.querySelector('svg');
+    expect(icon).not.toBeNull();
+    expect(icon).toHaveAttribute('width', '12');
+    expect(icon).toHaveAttribute('stroke-width', '1.75');
+    expect(icon).toHaveAttribute('aria-hidden', 'true');
+    expect(icon?.getAttribute('class')).toContain('inline-block');
+    expect(icon?.getAttribute('class')).toContain('align-[-1px]');
+    // 位置：紧贴输入框容器（无下间距）
+    expect(hint.nextElementSibling).toBe(composerBox());
+    // 草稿恢复不变：正文原样回到输入框里，输入框仍可用
+    expect(visibleText(editor())).toBe(body);
+    expect(editor()).toHaveAttribute('contenteditable', 'true');
+  });
+
+  it('与命令提示条同处：commandHint 在上、发送被拒提示在下，两者都在输入框容器之前', async () => {
+    rejectWith(new Error(REJECTED));
+    const { rerender } = render(<MentionInput />);
+    await sendText('你好');
+    await screen.findByTestId('send-error-hint');
+
+    sessionState.commandHint = '上一条命令留下的提示';
+    rerender(<MentionInput />);
+
+    // DOM 顺序：commandHint → 发送被拒提示 → 输入框容器
+    // （A.compareDocumentPosition(B) 的 FOLLOWING 位 =「B 排在 A 之后」）
+    const hint = screen.getByTestId('send-error-hint');
+    const commandHint = screen.getByText('上一条命令留下的提示');
+    const following = Node.DOCUMENT_POSITION_FOLLOWING;
+    expect(commandHint.compareDocumentPosition(hint) & following).toBeTruthy();
+    expect(hint.compareDocumentPosition(composerBox()) & following).toBeTruthy();
+  });
+
+  it('不自动消失：失败之后没有挂任何定时器去清这条提示', async () => {
+    // 组件里定时器有两种写法（window.setTimeout 与裸 setTimeout），两个入口都盯住。本用例不用
+    // waitFor / findBy——它们自己会挂定时器，分不清是谁挂的；改为让出宏任务手动冲刷 await 链
+    const yieldMacrotask = (): Promise<void> =>
+      new Promise((resolve) => {
+        const channel = new MessageChannel();
+        channel.port1.onmessage = () => resolve();
+        channel.port2.postMessage(null);
+      });
+    const windowSpy = vi.spyOn(window, 'setTimeout');
+    const globalSpy =
+      window.setTimeout === globalThis.setTimeout ? null : vi.spyOn(globalThis, 'setTimeout');
+    try {
+      rejectWith(new Error(REJECTED));
+      render(<MentionInput />);
+      typeInEditor(editor(), '你好');
+      fireEvent.keyDown(editor(), { key: 'Enter' });
+      for (let i = 0; i < 3; i += 1) {
+        await act(async () => {
+          await yieldMacrotask();
+        });
+      }
+      expect(screen.getByTestId('send-error-hint').textContent).toBe(REJECTED);
+    } finally {
+      windowSpy.mockRestore();
+      globalSpy?.mockRestore();
+    }
+    // 失败处理已全部跑完（提示已出现），期间没有任何定时器被挂上
+    expect(windowSpy).not.toHaveBeenCalled();
+    if (globalSpy !== null) expect(globalSpy).not.toHaveBeenCalled();
+    expect(screen.getByTestId('send-error-hint')).toBeInTheDocument();
+  });
+
+  it('其它发送失败同样显示（不再静默吞掉）：只读跟踪会话的服务端闸拒绝', async () => {
+    rejectWith(new Error('只读跟踪会话：操作经请求面板进行'));
+    render(<MentionInput />);
+    await sendText('你好');
+    expect((await screen.findByTestId('send-error-hint')).textContent).toBe(
+      '只读跟踪会话：操作经请求面板进行',
+    );
+  });
+
+  it('rejection 不是 Error（字符串）→ 按 String() 显示', async () => {
+    rejectWith('字符串形态的失败原因');
+    render(<MentionInput />);
+    await sendText('你好');
+    expect((await screen.findByTestId('send-error-hint')).textContent).toBe('字符串形态的失败原因');
+  });
+
+  it('带 Electron 包装前缀的 rejection → 剥净后显示（经 ipcErrorMessage，对已剥净的文案幂等）', async () => {
+    rejectWith(new Error(`Error invoking remote method 'session:send': Error: ${REJECTED}`));
+    render(<MentionInput />);
+    await sendText('你好');
+    expect((await screen.findByTestId('send-error-hint')).textContent).toBe(REJECTED);
+  });
+
+  it('下一次发送时清掉：发送一发出提示就消失（不等回包）', async () => {
+    rejectWith(new Error(REJECTED));
+    const { rerender } = render(<MentionInput />);
+    await sendText('你好');
+    await screen.findByTestId('send-error-hint');
+
+    // 第二次发送在途（永不回包）。假 store 没有订阅机制：换掉 sendMessage 之后要重渲染，
+    // 组件才拿得到新的实现
+    const pendingSend = vi.fn(() => new Promise(() => {}));
+    sessionState.sendMessage = pendingSend;
+    rerender(<MentionInput />);
+    // 只重渲染不清——提示等的是「发送」
+    expect(screen.getByTestId('send-error-hint')).toBeInTheDocument();
+
+    fireEvent.keyDown(editor(), { key: 'Enter' });
+    expect(pendingSend).toHaveBeenCalledTimes(1);
+    expect(screen.queryByTestId('send-error-hint')).toBeNull();
+  });
+
+  it('下一次发送仍失败 → 提示换成这一次的原因', async () => {
+    rejectWith(new Error(REJECTED));
+    const { rerender } = render(<MentionInput />);
+    await sendText('你好');
+    await screen.findByTestId('send-error-hint');
+
+    // 同上：换掉 sendMessage 后重渲染
+    const secondReject = vi.fn().mockRejectedValue(new Error('这一次是别的原因'));
+    sessionState.sendMessage = secondReject;
+    rerender(<MentionInput />);
+    fireEvent.keyDown(editor(), { key: 'Enter' });
+    await waitFor(() =>
+      expect(screen.getByTestId('send-error-hint').textContent).toBe('这一次是别的原因'),
+    );
+    expect(secondReject).toHaveBeenCalledTimes(1);
+  });
+
+  it('空正文 Enter 不是发送：提示保留', async () => {
+    rejectWith(new Error(REJECTED));
+    render(<MentionInput />);
+    await sendText('你好');
+    await screen.findByTestId('send-error-hint');
+
+    // 清空正文后按 Enter（空正文不发送）
+    typeInEditor(editor(), '   ');
+    fireEvent.keyDown(editor(), { key: 'Enter' });
+    expect(sessionState.sendMessage).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('send-error-hint')).toBeInTheDocument();
+  });
+
+  it('切换会话时清掉——提示说的是当前会话的队长，不带到别的会话；切回也不再出现', async () => {
+    rejectWith(new Error(REJECTED));
+    const { rerender } = render(<MentionInput />);
+    await sendText('你好');
+    await screen.findByTestId('send-error-hint');
+
+    sessionState.activeSessionId = 'sess-2';
+    rerender(<MentionInput />);
+    expect(screen.queryByTestId('send-error-hint')).toBeNull();
+
+    sessionState.activeSessionId = 'sess-1';
+    rerender(<MentionInput />);
+    expect(screen.queryByTestId('send-error-hint')).toBeNull();
+  });
+
+  it('发送在途时切走会话、失败回包晚到：提示不落进新会话', async () => {
+    let rejectSend: (reason: unknown) => void = () => {};
+    sessionState.sendMessage = vi.fn(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectSend = reject;
+        }),
+    );
+    const { rerender } = render(<MentionInput />);
+    typeInEditor(editor(), '你好');
+    fireEvent.keyDown(editor(), { key: 'Enter' });
+    await waitFor(() => expect(sessionState.sendMessage).toHaveBeenCalled());
+
+    // 切到会话 2 之后，会话 1 的发送才失败回包
+    sessionState.activeSessionId = 'sess-2';
+    rerender(<MentionInput />);
+    await act(async () => {
+      rejectSend(new Error(REJECTED));
+    });
+    expect(screen.queryByTestId('send-error-hint')).toBeNull();
   });
 });
 

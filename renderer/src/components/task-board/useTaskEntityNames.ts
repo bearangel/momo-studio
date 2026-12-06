@@ -10,14 +10,22 @@
 //     加载消息流，对看板视图是不可接受的副作用）
 // 看板视图下 members/teams 未必已被其他面板加载，故 mount 时幂等兜底
 // 拉取一次；查不到时回退 ID 前 8 位（成员移除/团队解散/会话删除的残留引用）。
+// 插件总闸（spec 2026-12-05-plugin-master-switch-agents R10）：另给出「执行者是否不可用」
+// （所属插件在本工作空间停用），卡片与详情据它在名字旁标「插件已停用」。
 import { useEffect, useMemo, useState } from 'react';
 import { ipc } from '../../ipc/client';
 import { useAgentStore } from '../../stores/agent.store';
 import { useSessionStore } from '../../stores/session.store';
+import { memberStatus } from '../../lib/member-status';
 import type { SessionSummary } from '../../ipc/types';
 
 export interface TaskEntityNames {
   agentName: (instanceId: string) => string;
+  /**
+   * 该成员是否不可用（所属插件在本工作空间已停用，经 lib/member-status 的 memberStatus 判定）。
+   * 查不到的 id（已移出等）→ false；成员数据未就绪时也是 false（就绪后随 store 重渲染）。
+   */
+  agentUnavailable: (instanceId: string) => boolean;
   teamName: (teamId: string) => string;
   sessionTitle: (sessionId: string) => string;
   /**
@@ -62,6 +70,10 @@ export function useTaskEntityNames(workspaceId: string | null): TaskEntityNames 
 
   return useMemo(() => {
     const agentMap = new Map(members.map((m) => [m.instanceId, m.agentName]));
+    // 不可用成员的 id 集合：被挂起的成员保留 lastRunning = true，所以经 memberStatus 判
+    const unavailableAgentIds = new Set(
+      members.filter((m) => memberStatus(m) === 'unavailable').map((m) => m.instanceId),
+    );
     const teamMap = new Map(teams.map((t) => [t.id, t.name]));
     // store 会话（IM 已加载）优先，本地拉取兜底——两源按 id 去重合并
     const sessionMap = new Map<string, string>();
@@ -71,6 +83,7 @@ export function useTaskEntityNames(workspaceId: string | null): TaskEntityNames 
     const sessionsKnown = fetchedSessions !== null || storeSessions.length > 0;
     return {
       agentName: (id: string): string => agentMap.get(id) ?? id.slice(0, FALLBACK_SLICE),
+      agentUnavailable: (id: string): boolean => unavailableAgentIds.has(id),
       teamName: (id: string): string => teamMap.get(id) ?? id.slice(0, FALLBACK_SLICE),
       sessionTitle: (id: string): string => sessionMap.get(id) ?? id.slice(0, FALLBACK_SLICE),
       sessionExists: (id: string): boolean => (sessionsKnown ? sessionMap.has(id) : true),

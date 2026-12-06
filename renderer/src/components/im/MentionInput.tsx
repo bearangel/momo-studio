@@ -7,7 +7,8 @@
 //     技能/命令）是文字流中的原子 pill，DOM 由 imperative handle 操纵，
 //     React 不传 children
 //   - @ 统一菜单（v2.11.1 F2）：agent 组 + 文件组同浮层渲染，同 query 双源；
-//     成员数据源 session.store.members（仅 lastRunning 在线成员），文件数据源
+//     成员数据源 session.store.members（仅在线且可用的成员——经 lib/member-status 判定，
+//     所属插件在本工作空间停用的成员不列），文件数据源
 //     双形态（空 query → ipc.file.list('.') 根目录默认列表，非空 → debounce
 //     200ms ipc.file.searchNames）；选择成员 → agent pill（data-id=instanceId，
 //     序列化进 sendMessage 第 2 参 mentionedInstanceIds）；选择文件 → file pill
@@ -46,14 +47,36 @@
 //     「从电脑导入…」条目 + 拖拽泛化（onDropFiles 全文件路由）——同一管线：
 //     图片扩展名走 image pill（降采样 + saveImage），其余 asset:importFile
 //     复制进 imports/ 后插 file pill（id=相对路径进序列化、label=文件名显示）
+//   - 发送失败提示（插件总闸 spec 2026-12-05-plugin-master-switch-agents R10）：发送失败时把
+//     主进程返回的原因逐字显示在输入框正上方（如队长所属插件停用被拒）；下一次发送时清掉、
+//     切换会话时也清掉。只读提示按 store 的只读原因换文案（成员全部不可用 vs 全部移出）
 import { Fragment, useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
-import { Bot, EyeOff, FileText, Folder, Image as ImageIcon, Loader2, Lock, MessagesSquare, Paperclip, Pin, Send, Square, Terminal, Upload, Zap } from 'lucide-react';
+import {
+  Bot,
+  EyeOff,
+  FileText,
+  Folder,
+  Image as ImageIcon,
+  Loader2,
+  Lock,
+  MessagesSquare,
+  Paperclip,
+  Pin,
+  Send,
+  Square,
+  Terminal,
+  TriangleAlert,
+  Upload,
+  Zap,
+} from 'lucide-react';
 import { useSessionStore, type MentionTriggerKind } from '../../stores/session.store';
 import { useTaskStore } from '../../stores/task.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { ipc } from '../../ipc/client';
 import { hasOpenCycle } from '../../lib/cycle-rows';
 import { isBoardOrigin } from '../../lib/board';
+import { ipcErrorMessage } from '../../lib/ipc-error';
+import { isMemberOnline } from '../../lib/member-status';
 import { IconButton } from '../ui/IconButton';
 import { RichComposer, type RichComposerHandle } from './RichComposer';
 import {
@@ -237,6 +260,10 @@ export function MentionInput() {
   const [imageHint, setImageHint] = useState<{ kind: 'warn' | 'error'; msg: string } | null>(null);
   const imageHintTimerRef = useRef<number | null>(null);
   const [hasImagePill, setHasImagePill] = useState(false);
+  // 发送失败提示（插件总闸 R10）：发送失败时把主进程返回的原因逐字显示在输入框正上方——此前
+  // 失败只恢复草稿，原因到不了用户眼前。不自动定时消失；下一次发送时清掉、切换会话时清掉。
+  // 记下所属会话：发送在途时切走会话、失败回包晚到，提示不能落进新会话（渲染期按会话判）
+  const [sendError, setSendError] = useState<{ sessionId: string; message: string } | null>(null);
 
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
   const members = useSessionStore((s) => s.members);
@@ -245,8 +272,12 @@ export function MentionInput() {
   const sessions = useSessionStore((s) => s.sessions);
   const sendMessage = useSessionStore((s) => s.sendMessage);
   const loadSessions = useSessionStore((s) => s.loadSessions);
-  // 只读态（有效成员全失效，spec §7）与聚焦信号（新建会话后聚焦，spec §6.2）
+  // 只读态（没有可用成员，spec §7）与聚焦信号（新建会话后聚焦，spec §6.2）
   const readOnly = useSessionStore((s) => s.activeSessionReadOnly);
+  // 只读原因（插件总闸 R10）：'unavailable' = 有成员但全部不可用（所属插件在本工作空间已停用），
+  // 其余（'empty'）= 成员全部移出。取自 store——与只读态在同一处、按同一份成员算出；这里若按
+  // members 自己算，切会话时「成员尚未重拉」的窗口会按上一个会话的成员算错变体
+  const readOnlyReason = useSessionStore((s) => s.activeSessionReadOnlyReason);
   // 委派跟踪只读态（T23）：活动会话 summary.readOnly（= delegationRole 'out'，
   // P1 唯一只读源）——输入区整体替换为只读占位，用户操作收敛到请求面板/验收流
   const trackingReadOnly = useSessionStore((s) =>
@@ -359,6 +390,8 @@ export function MentionInput() {
       setFileHits([]);
       setFileTruncated(false);
       syncImageHint();
+      // 发送失败提示说的是上一个会话的队长，不带到别的会话
+      setSendError(null);
     }
     const next =
       activeSessionId !== null ? loadChatDraft(activeSessionId) : undefined;
@@ -477,13 +510,15 @@ export function MentionInput() {
   // 按钮限定菜单消费菜单内搜索框的 scopeQuery
   const effQuery = mentionScope === null ? query : scopeQuery;
 
-  // 在线成员判定与 MembersPanel 同源：lastRunning = 用户最近运行意图。
+  // 成员在线判定与 MembersPanel 同源，一律经 lib/member-status：lastRunning 是用户的最近运行意图，
+  // 但所属插件在本工作空间停用的成员被挂起后仍保留 lastRunning = true——它们不可用，不进 @ 菜单
+  // （选择类界面不列不可用的插件智能体，插件总闸 R6）。
   // 上限分路（2026-11-05）：手动过滤维持 MENU_LIMIT 短列表；按钮限定菜单
   // （scope='agent'）= 完整浏览器语义，SCOPED_MENU_LIMIT 承载
   const filteredMembers =
     menuType === 'agent'
       ? members
-          .filter((m) => m.lastRunning)
+          .filter((m) => isMemberOnline(m))
           .filter((m) => {
             if (!effQuery) return true;
             return m.agentName.toLowerCase().includes(effQuery.toLowerCase());
@@ -981,6 +1016,9 @@ export function MentionInput() {
     // 命令执行中（如 /compact 的 LLM 摘要调用）禁发——并发开新回合会破坏
     // 「摘要下轮生效」语义；pending 提示条已向用户说明原因
     if (commandPending !== undefined) return;
+    // 发送失败提示随这一次发送清掉（与 commandHint 同一清理点：真正发出的那次发送——空正文 /
+    // 命令执行中的 Enter 不是发送，不清）；这一次若再失败，下方 catch 换成新的原因
+    setSendError(null);
     composerRef.current?.clear();
     syncImageHint();
     setMenuType(null);
@@ -992,10 +1030,13 @@ export function MentionInput() {
       await loadSessions();
       // 发送成功 → 草稿随之失效（不删则重挂载会回潮已发出的内容）
       clearChatDraft(activeSessionId);
-    } catch {
-      // 发送失败恢复：pill 原位 + 正文保留（setSegments 快照），用户可修改后重发
+    } catch (err) {
+      // 发送失败恢复：pill 原位 + 正文保留（setSegments 快照），用户可修改后重发。
+      // 原因逐字显示在输入框正上方（任何发送失败——含主进程因队长 / 被 @ 的成员所属插件
+      // 在本工作空间已停用而拒绝；ipcErrorMessage 对已剥过前缀的文案幂等）
       composerRef.current?.setSegments(segs);
       syncImageHint();
+      setSendError({ sessionId: activeSessionId, message: ipcErrorMessage(err) });
     }
   };
 
@@ -1083,10 +1124,15 @@ export function MentionInput() {
         </div>
       )}
 
+      {/* 只读提示：样式不变，文案按 store 的只读原因分两个变体（成员全部不可用 / 全部移出） */}
       {readOnly && (
         <div className="mb-2 text-xs text-tertiary inline-flex items-center gap-1">
           <Lock size={12} strokeWidth={1.75} aria-hidden className="inline-block align-[-1px]" />
-          <span>会话成员已全部移出，会话只读（历史可查看）</span>
+          <span>
+            {readOnlyReason === 'unavailable'
+              ? '会话的智能体所属插件已停用，会话只读（历史可查看）'
+              : '会话成员已全部移出，会话只读（历史可查看）'}
+          </span>
         </div>
       )}
 
@@ -1162,6 +1208,21 @@ export function MentionInput() {
             </div>
           );
         })()}
+
+      {/* 发送失败提示（插件总闸 R10）：主进程返回的原因逐字（如队长所属插件在本工作空间已停用）。
+          位置在命令提示条之后、紧贴输入框（无下间距）；不自动消失——下一次发送 / 切换会话时清掉。
+          只在它所属的会话里显示（发送在途时切走会话、失败回包晚到也不带进新会话） */}
+      {sendError !== null && sendError.sessionId === activeSessionId && (
+        <div
+          data-testid="send-error-hint"
+          className="px-3 py-1 text-xs text-status-warning border-t border-subtle"
+        >
+          <span className="inline-flex items-center gap-1">
+            <TriangleAlert size={12} strokeWidth={1.75} aria-hidden className="inline-block align-[-1px]" />
+            {sendError.message}
+          </span>
+        </div>
+      )}
 
       {/* 委派跟踪只读态（T23，预览合同 #18）：输入区整体禁用占位——Lock 14px +
           文案 13px text-disabled，min-height 42px / opacity .5 / 底透明。

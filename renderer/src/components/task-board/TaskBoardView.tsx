@@ -30,6 +30,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { ipc } from '../../ipc/client';
 import type { GlobalSettings, GroupRow, TaskOrigin, TaskRow } from '../../ipc/types';
 import { boardOrigins, filterBoardTasks, TASK_ORIGINS } from '../../lib/board';
+import { availableMembers } from '../../lib/member-status';
 import { selectBoardTasks, useTaskStore } from '../../stores/task.store';
 import { useGroupStore } from '../../stores/group.store';
 import { useAgentStore } from '../../stores/agent.store';
@@ -263,10 +264,11 @@ export function TaskBoardView({ workspaceId }: TaskBoardViewProps) {
     [tasks, maxConcurrency],
   );
 
-  // assignee 下拉选项：当前 workspace 的 members 派生（TaskSidebarPanel 同款）
+  // 工具栏「按指派人筛选」的下拉选项：当前 workspace 的**可用**成员派生（BoardToolbar 消费）。
+  // 所属插件在本工作空间停用的成员不列——选择类界面不出现不可用的插件智能体（插件总闸 R6）
   const assigneeOptions = useMemo(
     () =>
-      members
+      availableMembers(members)
         .filter((a) => a.workspaceId === workspaceId)
         .map((a) => ({ value: a.instanceId, label: a.agentName })),
     [members, workspaceId],

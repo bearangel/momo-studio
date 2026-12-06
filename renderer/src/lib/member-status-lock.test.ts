@@ -12,9 +12,10 @@
 // 注释后统计 `.lastRunning` 的出现位置，断言「文件 → 命中数」**恰好**等于下方允许清单：
 //   - 新增裸读（清单外的文件出现、或清单内的文件多出一次）→ 红
 //   - 清单过期（清单内的文件已改走 helper、或文件已不存在）→ 也红，提醒同步改清单
-// 允许清单起初等于现状（Task 10 不改任何组件），之后按任务逐个清零：Task 13 已清零
+// 允许清单起初等于现状（Task 10 不改任何组件），之后按任务逐个清零：Task 13 清零
 // components/agent/MembersPanel.tsx、components/agent/MemberEditDialog.tsx、
-// components/im/CollabSessionDialog.tsx 三处；剩下的两项留给 Task 14。
+// components/im/CollabSessionDialog.tsx 三处，Task 14 清零 components/im/MembersPanel.tsx、
+// components/im/MentionInput.tsx 两处——**清单现已为空**。
 //
 // 注释剔除的口径比先例（electron/tests/agent/runner-lookup-lock.test.ts 的「按行跳过 // 开头的行」）
 // 宽：行注释、块注释、代码行尾的注释都剔——JSDoc 里写 `m.lastRunning`、或改走 helper 之后留在行尾的
@@ -44,16 +45,13 @@ const BARE_READ = /\.lastRunning\b/g;
 /**
  * 允许清单：文件（相对 renderer/src 的 posix 路径）→ 该文件里允许的裸读次数。
  *
- * **新增合法读取点必须同步改清单；清单按任务逐个清零（剩余两项留给 Task 14）。**
- * 只锁「文件 → 次数」，不钉行号与代码片段（清单内的文件改名、格式化不用跟着改清单）；
- * 每项的注释说明这处读取是干什么的，方便对账。
+ * **清单为空：生产代码不得裸读 `.lastRunning`，新增读取点必须经 `lib/member-status.ts`**
+ * （memberStatus / isMemberOnline / availableMembers / sessionMembersReadOnly）。往清单里
+ * 加回条目等于承认第二份在线态实现——R2 不接受。
+ * 结构保留（「文件 → 次数」+ 逐文件计数）：新增裸读照样被下面的断言拦下并点名行号；
+ * 将来若真有必须直读的字段级场景，改清单前先改设计。
  */
-const ALLOWED: Readonly<Record<string, number>> = {
-  // 会话成员侧栏的在线 / 离线徽标（样式分支 + 文案）
-  'components/im/MembersPanel.tsx': 2,
-  // @ 菜单只列在线成员
-  'components/im/MentionInput.tsx': 1,
-};
+const ALLOWED: Readonly<Record<string, number>> = {};
 
 /** 整文件不计：ipc/types.d.ts 是字段声明本身；lib/member-status.ts 是在线判定的唯一入口，它必须读 */
 const EXEMPT_FILES: ReadonlySet<string> = new Set(['ipc/types.d.ts', 'lib/member-status.ts']);

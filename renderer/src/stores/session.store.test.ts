@@ -8,8 +8,12 @@
 //   - sendMessage 新增 mentionedAssignmentIds 透传（@ 目标从 Matrix userId 换成 assignmentId）
 //   - loadMembers 改走 session:get（返回 { session, members: SessionMemberInfo[] }）
 //   - 新增 subscribeSessionChannels 接线测试（session:message / session:message_event_batch）
+//   - 插件总闸（spec 2026-12-05-plugin-master-switch-agents R10）：只读态按可用性判定
+//     （成员全部不可用 → 只读）+ 只读原因与只读态同处算出（切会话窗口不漂）；
+//     session:listChanged → 重拉当前会话成员与当前工作空间的 agent 成员
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { useSessionStore, subscribeSessionChannels } from './session.store';
+import { useAgentStore } from './agent.store';
 import { useStreamStore } from './stream.store';
 import type {
   ImMessage,
@@ -17,6 +21,7 @@ import type {
   PendingDispatchState,
   SessionMemberInfo,
   SessionSummary,
+  WorkspaceAgentMember,
 } from '../ipc/types';
 
 const MOCK_SESSIONS_A: SessionSummary[] = [
@@ -30,6 +35,60 @@ const MOCK_SESSIONS_B: SessionSummary[] = [
 const MOCK_MEMBERS: SessionMemberInfo[] = [
   { instanceId: 'inst-1', agentName: 'Agent甲', iconEmoji: '🤖', lastRunning: true, isLeader: true },
 ];
+
+/**
+ * 不可用的会话成员夹具（插件总闸）：所属插件在本工作空间停用的成员被挂起，但**保留
+ * lastRunning = true**（那是用户的在线意图，重新启用后原样恢复）——只读 lastRunning 会把它
+ * 当成可用成员，所以每条「全部不可用」的用例都必须带着这个 true 才杀得死按 lastRunning 判的变异。
+ */
+function mkUnavailableMember(instanceId: string, agentName: string): SessionMemberInfo {
+  return {
+    instanceId,
+    agentName,
+    iconEmoji: '',
+    lastRunning: true,
+    isLeader: false,
+    unavailableReason: 'plugin_disabled',
+  };
+}
+
+/** 构造会话列表项（成员由调用方给） */
+function mkSessionSummary(id: string, members: SessionMemberInfo[]): SessionSummary {
+  return {
+    id,
+    workspaceId: 'ws-a',
+    title: id,
+    titleAuto: false,
+    kind: 'chat',
+    lastMessageAt: null,
+    members,
+    pinnedAt: null,
+    groupId: null,
+    groupName: null,
+    sessionType: null,
+    delegationRole: null,
+    readOnly: false,
+    taskId: null,
+    teamId: null,
+    teamName: null,
+  };
+}
+
+/** 成员清单行（agent.store.members 的载荷）；unavailable = 所属插件在本工作空间停用 */
+function mkAgentMember(instanceId: string, agentName: string, unavailable = false): WorkspaceAgentMember {
+  return {
+    instanceId,
+    workspaceId: 'ws-a',
+    agentDefinitionId: `def-${instanceId}`,
+    agentUserId: `agent:${instanceId}`,
+    agentName,
+    iconEmoji: '',
+    hasApiKeyOverride: false,
+    lastRunning: true,
+    createdAt: '2026-12-05T00:00:00.000Z',
+    unavailableReason: unavailable ? 'plugin_disabled' : null,
+  };
+}
 
 const MOCK_QUICK_SESSION: SessionSummary = {
   id: 'sess-quick',
@@ -92,6 +151,10 @@ const mockApi = {
     onPendingDispatch: vi.fn().mockReturnValue(() => {}),
     pendingDispatches: vi.fn().mockResolvedValue([]),
   },
+  // 插件总闸（Task 14）：session:listChanged → 重拉当前工作空间的 agent 成员（agent.store.loadMembers）
+  agent: {
+    listMembers: vi.fn(),
+  },
 };
 
 /** 构造一条 ImMessage（默认 m.room.message，createdAt 单调递增由调用方指定） */
@@ -153,6 +216,9 @@ beforeEach(() => {
   // 订阅 mock 只清调用记录（保留返回值实现），保证 toHaveBeenCalledTimes 按用例计数
   mockApi.session.onMessage.mockClear();
   mockApi.session.onMessageEventBatch.mockClear();
+  mockApi.agent.listMembers.mockReset();
+  mockApi.agent.listMembers.mockResolvedValue([]);
+  useAgentStore.setState({ members: [], loading: false, error: null });
 });
 
 describe('session.store', () => {
@@ -591,6 +657,236 @@ describe('session.store — 只读态与聚焦信号（v25 spec §7「会话只�
     useSessionStore.getState().reset();
     expect(useSessionStore.getState().mentionTrigger).toBeNull();
     expect(useSessionStore.getState().mentionScope).toBeNull();
+  });
+});
+
+// ═══ 插件总闸（spec 2026-12-05-plugin-master-switch-agents R10）：只读态按可用性判定 ═══
+// 被挂起的成员保留 lastRunning = true，所以只读态不能再按「有没有成员 / lastRunning」判——
+// 一律经 lib/member-status 的 sessionMembersReadOnly（与主进程 sendUserMessage 的返回值同一个表达式）。
+describe('session.store — 只读态按可用性判定（插件总闸 R10）', () => {
+  it('selectSession 乐观判定：summary 成员全部不可用（lastRunning 仍为 true）→ 同步置只读，原因 = unavailable', async () => {
+    await useSessionStore.getState().loadSessions('ws-a');
+    // 前置归位：防前一用例残留态造成假绿
+    useSessionStore.setState({ activeSessionReadOnly: false, activeSessionReadOnlyReason: 'empty' });
+    useSessionStore.setState({
+      sessions: [
+        ...useSessionStore.getState().sessions,
+        mkSessionSummary('sess-off', [mkUnavailableMember('inst-nav', '导航员'), mkUnavailableMember('inst-mate', '通用助手')]),
+      ],
+    });
+
+    // selectSession 首个同步分片内完成乐观置位（loadMembers 异步权威重算之前）
+    const p = useSessionStore.getState().selectSession('sess-off');
+    expect(useSessionStore.getState().activeSessionReadOnly).toBe(true);
+    expect(useSessionStore.getState().activeSessionReadOnlyReason).toBe('unavailable');
+    await p;
+  });
+
+  it('selectSession 乐观判定：summary 成员为空 → 只读，原因 = empty（既有口径）', async () => {
+    await useSessionStore.getState().loadSessions('ws-a');
+    useSessionStore.setState({
+      activeSessionReadOnly: false,
+      activeSessionReadOnlyReason: 'unavailable',
+      sessions: [...useSessionStore.getState().sessions, mkSessionSummary('sess-empty', [])],
+    });
+
+    const p = useSessionStore.getState().selectSession('sess-empty');
+    expect(useSessionStore.getState().activeSessionReadOnly).toBe(true);
+    expect(useSessionStore.getState().activeSessionReadOnlyReason).toBe('empty');
+    await p;
+  });
+
+  it('selectSession 乐观判定：summary 成员里有可用成员 → 不只读（即使另有不可用成员）', async () => {
+    await useSessionStore.getState().loadSessions('ws-a');
+    useSessionStore.setState({
+      activeSessionReadOnly: true,
+      sessions: [
+        ...useSessionStore.getState().sessions,
+        mkSessionSummary('sess-mixed', [mkUnavailableMember('inst-nav', '导航员'), ...MOCK_MEMBERS]),
+      ],
+    });
+
+    const p = useSessionStore.getState().selectSession('sess-mixed');
+    expect(useSessionStore.getState().activeSessionReadOnly).toBe(false);
+    await p;
+  });
+
+  it('loadMembers 权威判定：成员全部不可用 → 只读（原因 unavailable）；成员为空 → 只读（原因 empty）；有可用成员 → 不只读', async () => {
+    useSessionStore.setState({ activeSessionId: 'sess-a1' });
+
+    const allUnavailable = [mkUnavailableMember('inst-nav', '导航员')];
+    mockApi.session.get.mockResolvedValue({ session: {}, members: allUnavailable });
+    await useSessionStore.getState().loadMembers('sess-a1');
+    expect(useSessionStore.getState().members).toEqual(allUnavailable);
+    expect(useSessionStore.getState().activeSessionReadOnly).toBe(true);
+    expect(useSessionStore.getState().activeSessionReadOnlyReason).toBe('unavailable');
+
+    mockApi.session.get.mockResolvedValue({ session: {}, members: [] });
+    await useSessionStore.getState().loadMembers('sess-a1');
+    expect(useSessionStore.getState().activeSessionReadOnly).toBe(true);
+    expect(useSessionStore.getState().activeSessionReadOnlyReason).toBe('empty');
+
+    // 可用成员即使离线也算可用
+    const mixed = [mkUnavailableMember('inst-nav', '导航员'), { ...MOCK_MEMBERS[0]!, lastRunning: false }];
+    mockApi.session.get.mockResolvedValue({ session: {}, members: mixed });
+    await useSessionStore.getState().loadMembers('sess-a1');
+    expect(useSessionStore.getState().members).toEqual(mixed);
+    expect(useSessionStore.getState().activeSessionReadOnly).toBe(false);
+  });
+
+  it('reset() 把只读原因归位为 empty', () => {
+    useSessionStore.setState({ activeSessionReadOnly: true, activeSessionReadOnlyReason: 'unavailable' });
+    useSessionStore.getState().reset();
+    expect(useSessionStore.getState().activeSessionReadOnly).toBe(false);
+    expect(useSessionStore.getState().activeSessionReadOnlyReason).toBe('empty');
+  });
+});
+
+// ═══ 切换边界（只读提示的变体，task-14-addendum §3.2(b)）═══
+// selectSession 用会话列表 summary 的成员乐观置只读，而 members 要等 loadMembers 回包才换成新会话
+// 的——只读原因必须与只读态在同一处、按同一份成员算出；否则这个窗口里界面按上一个会话的成员
+// 算变体，从可用会话切到「全部不可用」的会话会闪一句「成员已全部移出」。
+describe('session.store — 切会话窗口里的只读原因（成员尚未重拉）', () => {
+  it('可用会话 → 全部不可用的会话：session:get 未回包的窗口里，原因已是 unavailable（members 还是上一个会话的）', async () => {
+    const available = [...MOCK_MEMBERS];
+    const allUnavailable = [mkUnavailableMember('inst-nav', '导航员'), mkUnavailableMember('inst-mate', '通用助手')];
+    useSessionStore.setState({
+      currentWorkspaceId: 'ws-a',
+      sessions: [mkSessionSummary('sess-a1', available), mkSessionSummary('sess-off', allUnavailable)],
+      activeSessionId: 'sess-a1',
+    });
+    // 先让会话 A 的成员到位（可写）
+    mockApi.session.get.mockResolvedValue({ session: {}, members: available });
+    await useSessionStore.getState().loadMembers('sess-a1');
+    expect(useSessionStore.getState().activeSessionReadOnly).toBe(false);
+
+    // 挂住 session:get：切过去之后窗口内不回包
+    let release: () => void = () => {};
+    mockApi.session.get.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve({ session: {}, members: allUnavailable });
+        }),
+    );
+    const p = useSessionStore.getState().selectSession('sess-off');
+    // 等 selectSession 走到发起 loadMembers（getMessages 已回包、session:get 挂起中）
+    await vi.waitFor(() => expect(mockApi.session.get).toHaveBeenCalledWith('sess-off'));
+
+    // 窗口：members 还是会话 A 的可用成员，只读态与原因已按 summary 落定
+    expect(useSessionStore.getState().members).toEqual(available);
+    expect(useSessionStore.getState().activeSessionReadOnly).toBe(true);
+    expect(useSessionStore.getState().activeSessionReadOnlyReason).toBe('unavailable');
+
+    // 回包后：权威值与乐观值一致
+    release();
+    await vi.waitFor(() => expect(useSessionStore.getState().members).toEqual(allUnavailable));
+    expect(useSessionStore.getState().activeSessionReadOnly).toBe(true);
+    expect(useSessionStore.getState().activeSessionReadOnlyReason).toBe('unavailable');
+    await p;
+  });
+
+  it('全部不可用的会话 → 空成员会话：窗口里原因已是 empty（members 还是上一个会话的不可用成员）', async () => {
+    const allUnavailable = [mkUnavailableMember('inst-nav', '导航员')];
+    useSessionStore.setState({
+      currentWorkspaceId: 'ws-a',
+      sessions: [mkSessionSummary('sess-off', allUnavailable), mkSessionSummary('sess-empty', [])],
+      activeSessionId: 'sess-off',
+      members: [...allUnavailable],
+      activeSessionReadOnly: true,
+      activeSessionReadOnlyReason: 'unavailable',
+    });
+
+    let release: () => void = () => {};
+    mockApi.session.get.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          release = () => resolve({ session: {}, members: [] });
+        }),
+    );
+    const p = useSessionStore.getState().selectSession('sess-empty');
+    await vi.waitFor(() => expect(mockApi.session.get).toHaveBeenCalledWith('sess-empty'));
+
+    // 窗口：members 还是不可用成员，原因已按 summary（空）落定
+    expect(useSessionStore.getState().members).toEqual(allUnavailable);
+    expect(useSessionStore.getState().activeSessionReadOnly).toBe(true);
+    expect(useSessionStore.getState().activeSessionReadOnlyReason).toBe('empty');
+
+    release();
+    await vi.waitFor(() => expect(useSessionStore.getState().members).toEqual([]));
+    expect(useSessionStore.getState().activeSessionReadOnlyReason).toBe('empty');
+    await p;
+  });
+});
+
+// ═══ 插件总闸（R10）：session:listChanged → 重拉成员 ═══
+// 主进程在插件启停两个方向写完后都广播 session:listChanged。只换会话列表不够：停在会话 / 看板
+// 视图里去资源库启停插件再回来，成员侧栏 / @ 菜单 / 只读态 / 看板执行者标记读的还是旧成员。
+describe('session.store — session:listChanged 重拉成员（插件总闸 R10）', () => {
+  /** 取最近一次注册的 session:listChanged 回调（模拟主进程推送） */
+  function latestListChangedCallback(): () => void {
+    const calls = mockApi.session.onListChanged.mock.calls;
+    return calls[calls.length - 1]![0] as () => void;
+  }
+
+  it('有激活会话 + 有当前工作空间 → 列表照常重拉，并重拉当前会话成员与当前工作空间的 agent 成员', async () => {
+    const freshSessionMembers = [mkUnavailableMember('inst-nav', '导航员')];
+    const freshAgentMembers = [mkAgentMember('inst-nav', '导航员', true), mkAgentMember('inst-coder', '程序员')];
+    // 界面还停在插件停用之前拉到的成员上（全部可用）
+    useSessionStore.setState({
+      currentWorkspaceId: 'ws-a',
+      activeSessionId: 'sess-a1',
+      sessions: [mkSessionSummary('sess-a1', [...MOCK_MEMBERS])],
+      members: [...MOCK_MEMBERS],
+      activeSessionReadOnly: false,
+      activeSessionReadOnlyReason: 'empty',
+    });
+    useAgentStore.setState({ members: [mkAgentMember('inst-nav', '导航员'), mkAgentMember('inst-coder', '程序员')] });
+    mockApi.session.get.mockResolvedValue({ session: {}, members: freshSessionMembers });
+    mockApi.agent.listMembers.mockResolvedValue(freshAgentMembers);
+
+    const off = subscribeSessionChannels();
+    latestListChangedCallback()();
+    // 两路重拉各自落地（mock 被调用之后状态要到下一个 tick 才写进 store——等状态本身）
+    await vi.waitFor(() => {
+      expect(useSessionStore.getState().members).toEqual(freshSessionMembers);
+      expect(useAgentStore.getState().members).toEqual(freshAgentMembers);
+    });
+    expect(mockApi.session.get).toHaveBeenCalledWith('sess-a1');
+    expect(mockApi.agent.listMembers).toHaveBeenCalledWith('ws-a');
+
+    // 会话成员：不可用标记到位 → 只读态与原因跟着变
+    expect(useSessionStore.getState().activeSessionReadOnly).toBe(true);
+    expect(useSessionStore.getState().activeSessionReadOnlyReason).toBe('unavailable');
+    // 会话列表这一次也照常重拉
+    expect(mockApi.session.list).toHaveBeenCalledTimes(1);
+    off();
+  });
+
+  it('没有激活会话 → 不发 session:get；有当前工作空间仍重拉 agent 成员', async () => {
+    useSessionStore.setState({ currentWorkspaceId: 'ws-a', activeSessionId: null });
+    const freshAgentMembers = [mkAgentMember('inst-nav', '导航员', true)];
+    mockApi.agent.listMembers.mockResolvedValue(freshAgentMembers);
+
+    const off = subscribeSessionChannels();
+    latestListChangedCallback()();
+    await vi.waitFor(() => expect(useAgentStore.getState().members).toEqual(freshAgentMembers));
+    expect(mockApi.agent.listMembers).toHaveBeenCalledWith('ws-a');
+    expect(mockApi.session.get).not.toHaveBeenCalled();
+    off();
+  });
+
+  it('没有当前工作空间 → 不发 agent.listMembers（会话列表同样没有工作空间可拉）；有激活会话仍重拉会话成员', async () => {
+    useSessionStore.setState({ currentWorkspaceId: null, activeSessionId: 'sess-a1' });
+    mockApi.session.get.mockResolvedValue({ session: {}, members: [...MOCK_MEMBERS] });
+
+    const off = subscribeSessionChannels();
+    latestListChangedCallback()();
+    await vi.waitFor(() => {
+      expect(useSessionStore.getState().members).toEqual(MOCK_MEMBERS);
+    });
+    expect(mockApi.agent.listMembers).not.toHaveBeenCalled();
+    expect(mockApi.session.list).not.toHaveBeenCalled();
+    off();
   });
 });
 

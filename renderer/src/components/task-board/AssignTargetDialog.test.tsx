@@ -9,6 +9,7 @@
 //   4. 计划时间预填 task.scheduledAt 已有值；min=当前时间（防填过去）
 //   5. update 成功 move 失败 → toast + 关闭（目标已写可重试，卡片留待办）
 //   6. 取消 → 零 IPC 调用（pendingConfirm 同款零副作用语义）
+//   7. 插件总闸（spec 2026-12-05 R6 选择类界面不列）：「委派目标」下拉不列不可用的插件智能体
 //
 // Mock 边界对齐 CreateTaskDialog.test：仅 mock ../../ipc/client，表单交互全真实。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
@@ -186,5 +187,28 @@ describe('AssignTargetDialog 指派并放入队列', () => {
     fireEvent.click(await screen.findByRole('button', { name: '取消' }));
     expect(mockApi.task.update).not.toHaveBeenCalled();
     expect(mockApi.task.move).not.toHaveBeenCalled();
+  });
+
+  // 夹具的不可用成员 lastRunning 仍是 true（被挂起的成员保留在线意图）——带着这个 true，
+  // 「改按 lastRunning 判」的变异才会红。
+  it('「委派目标」下拉不列不可用成员（lastRunning 仍为 true 也不列）；选可用成员照常入队', async () => {
+    mockApi.agent.listMembers.mockResolvedValue([
+      { instanceId: 'inst-1', agentName: 'Sisyphus', lastRunning: true },
+      { instanceId: 'inst-nav', agentName: '导航员', lastRunning: true, unavailableReason: 'plugin_disabled' },
+    ]);
+    renderDialog();
+    const sel = (await screen.findByLabelText('委派目标')) as HTMLSelectElement;
+    await waitFor(() => expect([...sel.options].map((o) => o.value)).toContain('inst-1'));
+    expect([...sel.options].map((o) => o.textContent)).toEqual(['请选择 agent', 'Sisyphus']);
+
+    fireEvent.change(sel, { target: { value: 'inst-1' } });
+    fireEvent.click(screen.getByRole('button', { name: '放入队列' }));
+    await waitFor(() => expect(mockApi.task.move).toHaveBeenCalled());
+    expect(mockApi.task.update).toHaveBeenCalledWith('T-001', {
+      assigneeAgentId: 'inst-1',
+      targetTeamId: null,
+      targetSessionId: null,
+      scheduledAt: null,
+    });
   });
 });

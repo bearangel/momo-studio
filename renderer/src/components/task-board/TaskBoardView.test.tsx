@@ -13,7 +13,7 @@ import { TaskBoardView } from './TaskBoardView';
 import { useTaskStore } from '../../stores/task.store';
 import { useGroupStore } from '../../stores/group.store';
 import { useAgentStore } from '../../stores/agent.store';
-import type { TaskRow } from '../../ipc/types';
+import type { TaskRow, WorkspaceAgentMember } from '../../ipc/types';
 
 const getGlobalMock = vi.fn();
 
@@ -130,6 +130,29 @@ function mkTask(partial: Partial<TaskRow> & Pick<TaskRow, 'id' | 'title' | 'stat
   };
 }
 
+/**
+ * 成员清单行（agent.store.members 的载荷）。unavailable = 所属插件在本工作空间停用——被挂起的
+ * 成员**保留 lastRunning = true**，夹具照实带 true，才杀得死「仍按 lastRunning 判」的变异。
+ */
+function mkMember(
+  instanceId: string,
+  agentName: string,
+  { unavailable = false, workspaceId = 'ws-1' }: { unavailable?: boolean; workspaceId?: string } = {},
+): WorkspaceAgentMember {
+  return {
+    instanceId,
+    workspaceId,
+    agentDefinitionId: `def-${instanceId}`,
+    agentUserId: `agent:${instanceId}`,
+    agentName,
+    iconEmoji: '',
+    hasApiKeyOverride: false,
+    lastRunning: true,
+    createdAt: '2026-12-05T00:00:00.000Z',
+    unavailableReason: unavailable ? 'plugin_disabled' : null,
+  };
+}
+
 describe('TaskBoardView 主区（看板重构 Task 11）', () => {
   beforeEach(() => {
     (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
@@ -195,6 +218,21 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
     });
     expect(screen.getByText(/beta 任务/)).toBeInTheDocument();
     expect(screen.queryByText(/_alpha 任务/)).not.toBeInTheDocument();
+  });
+
+  // 插件总闸（spec 2026-12-05 R6 选择类界面不列）：执行者筛选不列不可用的插件智能体
+  it('指派选项不含不可用成员（lastRunning 仍为 true 也不列）；其它工作空间的成员照旧不列', () => {
+    useAgentStore.setState({
+      members: [
+        mkMember('inst-ok', '通用助手'),
+        mkMember('inst-nav', '导航员', { unavailable: true }),
+        mkMember('inst-other-ws', '别的工作空间成员', { workspaceId: 'ws-2' }),
+      ],
+    });
+    render(<TaskBoardView workspaceId="ws-1" />);
+    const sel = screen.getByLabelText('按指派人筛选') as HTMLSelectElement;
+    expect([...sel.options].map((o) => o.textContent)).toEqual(['全部 agent', '通用助手']);
+    expect([...sel.options].map((o) => o.value)).toEqual(['all', 'inst-ok']);
   });
 
   it('selectedTaskId 非空 → TaskDetailDrawer 抽屉叠加，画板仍在（互斥渲染退役）', async () => {

@@ -107,3 +107,38 @@ describe('useTaskEntityNames', () => {
     expect(mockApi.session.list).not.toHaveBeenCalled();
   });
 });
+
+// ═══ 插件总闸（spec 2026-12-05-plugin-master-switch-agents R10）：执行者是否不可用 ═══
+// 看板卡片 / 任务详情据它在执行者名字旁标「插件已停用」。判定经 lib/member-status 的 memberStatus。
+describe('useTaskEntityNames agentUnavailable（插件总闸 R10）', () => {
+  /** 不可用成员：所属插件在本工作空间停用——被挂起但保留 lastRunning = true（按 lastRunning 判会算成可用） */
+  function mkUnavailableMember(instanceId: string, agentName: string): WorkspaceAgentMember {
+    return { ...mkMember(instanceId, agentName), lastRunning: true, unavailableReason: 'plugin_disabled' };
+  }
+
+  it('不可用 → true；可用 → false；查不到的 id（已移出等）→ false', () => {
+    useAgentStore.setState({
+      members: [mkMember('inst-1', 'coder'), mkUnavailableMember('inst-nav', '导航员')],
+    });
+    const { result } = renderHook(() => useTaskEntityNames('ws-1'));
+    expect(result.current.agentUnavailable('inst-nav')).toBe(true);
+    expect(result.current.agentUnavailable('inst-1')).toBe(false);
+    expect(result.current.agentUnavailable('inst-removed-9999')).toBe(false);
+  });
+
+  it('成员数据未就绪（store 为空）→ 一律 false，不抛', () => {
+    useAgentStore.setState({ members: [] });
+    const { result } = renderHook(() => useTaskEntityNames('ws-1'));
+    expect(result.current.agentUnavailable('inst-nav')).toBe(false);
+  });
+
+  it('unavailableReason 为 null / 缺键（旧载荷）= 可用 → false', () => {
+    // mkMember 不带 unavailableReason 键（旧载荷形状）；inst-2 显式 null
+    useAgentStore.setState({
+      members: [mkMember('inst-1', 'coder'), { ...mkMember('inst-2', 'pm'), unavailableReason: null }],
+    });
+    const { result } = renderHook(() => useTaskEntityNames('ws-1'));
+    expect(result.current.agentUnavailable('inst-1')).toBe(false);
+    expect(result.current.agentUnavailable('inst-2')).toBe(false);
+  });
+});

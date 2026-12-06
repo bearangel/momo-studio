@@ -6,6 +6,11 @@
 // 提交走 task.store.update（后端 task:update 剥离 status，状态仍由
 // transition 通道独占——编辑不会误触状态机）。
 // 仅非终态任务渲染入口（终态任务的执行事实已定，编辑元数据无意义）。
+//
+// 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6 / 定值清单 §5c-5d）：「委派目标」是
+// 选择类界面——候选只列可用成员，所属插件在本工作空间停用的智能体不列。当前指派正是这样的
+// 成员时，下拉以一个中性占位选项选中态占位（value = 当前指派的实例 id，受控 select 才选得中它、
+// 表单值不会被悄悄改掉）：直接保存 = 指派保持不变（主进程只在值变化时才校验）。
 import { useEffect, useState, type FormEvent } from 'react';
 import { useTaskStore } from '../../stores/task.store';
 import { RunRoutingField } from '../workgroup/RunRoutingField';
@@ -19,6 +24,7 @@ import type {
   WorkspaceAgentMember,
 } from '../../ipc/types';
 import { parseRecurrence, serializeRecurrence, type RecurrencePreset } from '../../lib/recurrence';
+import { availableMembers, memberStatus } from '../../lib/member-status';
 import { Dialog } from '../ui/Dialog';
 import { Button } from '../ui/Button';
 import { Input } from '../ui/Input';
@@ -76,6 +82,8 @@ export function EditTaskDialog({ open, onClose, onSaved, task, workspaceId }: Ed
   const [recTime, setRecTime] = useState(preset.time ?? '09:00');
   const [weekday, setWeekday] = useState(String(preset.weekday ?? 1));
   const [assignments, setAssignments] = useState<Array<{ instanceId: string; agentName: string }>>([]);
+  /** 成员清单里不可用成员（所属插件在本工作空间停用）的实例 id——判断当前指派要不要显示占位 */
+  const [unavailableAssigneeIds, setUnavailableAssigneeIds] = useState<ReadonlySet<string>>(new Set());
   const [teams, setTeams] = useState<Array<{ id: string; name: string }>>([]);
   const [sessions, setSessions] = useState<Array<{ id: string; title: string }>>([]);
   const [submitting, setSubmitting] = useState(false);
@@ -126,7 +134,13 @@ export function EditTaskDialog({ open, onClose, onSaved, task, workspaceId }: Ed
         .catch(() => setPrecheck(null));
     }
     ipc.agent.listMembers(workspaceId).then((list: WorkspaceAgentMember[]) => {
-      setAssignments(list.map((a) => ({ instanceId: a.instanceId, agentName: a.agentName })));
+      // 候选只列可用成员；不可用的另记 id（当前指派落在其中时下拉显示中性占位选项）
+      setAssignments(
+        availableMembers(list).map((a) => ({ instanceId: a.instanceId, agentName: a.agentName })),
+      );
+      setUnavailableAssigneeIds(
+        new Set(list.filter((m) => memberStatus(m) === 'unavailable').map((m) => m.instanceId)),
+      );
     });
     ipc.team.list(workspaceId).then((list) => setTeams(list.map((t) => ({ id: t.id, name: t.name }))));
     ipc.session.list(workspaceId).then((list) => setSessions(list.map((s) => ({ id: s.id, title: s.title }))));
@@ -134,6 +148,10 @@ export function EditTaskDialog({ open, onClose, onSaved, task, workspaceId }: Ed
   }, [open]);
 
   if (!open) return null;
+
+  // 当前指派是清单里的不可用成员（所属插件在本工作空间已停用）。已不存在的成员（被移出等，
+  // 不在清单里）不算——占位文案说的是「插件已停用」，对不上
+  const assigneeUnavailable = assigneeAgentId !== '' && unavailableAssigneeIds.has(assigneeAgentId);
 
   // peer 草稿无执行编排目标——委派目标校验豁免（目标区已退场）
   const targetMissing =
@@ -227,6 +245,13 @@ export function EditTaskDialog({ open, onClose, onSaved, task, workspaceId }: Ed
             value={assigneeAgentId}
             onChange={(e) => setAssigneeAgentId(e.target.value)}
           >
+            {/* 当前指派的智能体所属插件已停用：它不进候选（选择类界面不列），以中性占位选项
+                选中态占位——value 就是当前指派的实例 id，直接保存 = 指派保持不变 */}
+            {assigneeUnavailable && (
+              <option value={assigneeAgentId} disabled>
+                请选择 agent（当前指派的智能体所属插件已停用）
+              </option>
+            )}
             <option value="">请选择 agent</option>
             {assignments.map((a) => (
               <option key={a.instanceId} value={a.instanceId}>

@@ -5,6 +5,8 @@
 //   - 提交走 task.store.update（经真实 store → ipc.task.update），互斥三列
 //     按目标类型只写一列
 //   - 目标类型选了但未选对象 → 保存禁用
+//   - 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6 / R10）：委派目标候选不列
+//     不可用的插件智能体；当前指派不可用时下拉以中性占位选项选中态占位（value = 当前指派 id）
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { EditTaskDialog } from './EditTaskDialog';
@@ -341,5 +343,114 @@ describe('EditTaskDialog 执行位置（编辑对齐）', () => {
     const patch = mockApi.task.update.mock.calls[0]![1] as Record<string, unknown>;
     expect(patch.routing).toEqual({ mode: 'local' });
     expect((mockApi.hub as never as { retryDispatch: ReturnType<typeof vi.fn> }).retryDispatch).not.toHaveBeenCalled();
+  });
+});
+
+// ═══ 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6 / R10）：委派目标候选 ═══
+// 选择类界面不列不可用的插件智能体；当前指派不可用时下拉以中性占位选项选中态占位——
+// 占位的 value 就是当前指派的实例 id（受控 <select> 才选得中它、表单值不会被悄悄改掉）。
+describe('EditTaskDialog 委派目标候选（插件总闸 R10）', () => {
+  const PLACEHOLDER = '请选择 agent（当前指派的智能体所属插件已停用）';
+  /** 不可用成员：所属插件在本工作空间停用——被挂起但保留 lastRunning = true */
+  const unavailableNav = {
+    instanceId: 'inst-nav',
+    agentName: '导航员',
+    lastRunning: true,
+    unavailableReason: 'plugin_disabled',
+  };
+
+  /** 成员清单：两个可用成员 + 不可用的导航员（lastRunning 仍是 true） */
+  function seedMembers(): void {
+    mockApi.agent.listMembers.mockResolvedValue([
+      { instanceId: 'inst-1', agentName: 'coder' },
+      { instanceId: 'inst-2', agentName: 'pm-agent' },
+      unavailableNav,
+    ]);
+  }
+
+  /** 等成员清单落地（下拉选项数达到 expected）后取「委派目标」下拉 */
+  async function targetSelect(expectedOptions: number): Promise<HTMLSelectElement> {
+    const sel = (await screen.findByLabelText('委派目标')) as HTMLSelectElement;
+    await waitFor(() => expect(sel.options.length).toBe(expectedOptions));
+    return sel;
+  }
+
+  /** option 的文案清单（断言候选用） */
+  function labels(sel: HTMLSelectElement): string[] {
+    return [...sel.options].map((o) => o.textContent);
+  }
+
+  beforeEach(() => {
+    // 不走执行位置预检（上面路由用例留下的工作空间夹具会打开那条分支）
+    useWorkspaceStore.setState({ workspaces: [] });
+    mockApi.agent.listMembers.mockReset();
+  });
+
+  it('当前指派不可用 → 下拉里没有该成员；有占位选项（value = 当前指派 id、disabled、文案逐字）；提交载荷的 assigneeAgentId 不变', async () => {
+    seedMembers();
+    renderDialog(makeTask({ status: 'draft', assigneeAgentId: 'inst-nav' }));
+    const sel = await targetSelect(4);
+
+    const [placeholder, ...rest] = [...sel.options];
+    expect(placeholder?.value).toBe('inst-nav');
+    expect(placeholder?.disabled).toBe(true);
+    expect(placeholder?.textContent).toBe(PLACEHOLDER);
+    // 其后：既有的「请选择 agent」，再往后是可用成员——不可用的导航员不在下拉里
+    expect(rest.map((o) => o.textContent)).toEqual(['请选择 agent', 'coder', 'pm-agent']);
+    // 不带智能体的名字、不带插件名
+    expect(placeholder?.textContent).not.toContain('导航员');
+    // 受控 select 选得中占位——表单值没有被悄悄改掉
+    expect(sel.value).toBe('inst-nav');
+    expect(sel.selectedOptions[0]).toBe(placeholder);
+
+    // 保存行为 ①：保持占位不动直接保存 → 指派保持不变
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(mockApi.task.update).toHaveBeenCalled());
+    const [id, patch] = mockApi.task.update.mock.calls[0] as [string, Record<string, unknown>];
+    expect(id).toBe('T-001');
+    expect(patch.assigneeAgentId).toBe('inst-nav');
+    expect(patch.targetTeamId).toBeNull();
+    expect(patch.targetSessionId).toBeNull();
+  });
+
+  it('当前指派不可用：选了别的成员 → 改指派', async () => {
+    seedMembers();
+    renderDialog(makeTask({ status: 'draft', assigneeAgentId: 'inst-nav' }));
+    const sel = await targetSelect(4);
+    expect(labels(sel)).toEqual([PLACEHOLDER, '请选择 agent', 'coder', 'pm-agent']);
+    fireEvent.change(sel, { target: { value: 'inst-2' } });
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    await waitFor(() => expect(mockApi.task.update).toHaveBeenCalled());
+    const patch = mockApi.task.update.mock.calls[0]![1] as Record<string, unknown>;
+    expect(patch.assigneeAgentId).toBe('inst-2');
+  });
+
+  it('当前指派不可用：选「请选择 agent」→ 保存被既有表单校验拦下（按钮禁用、不发 update）', async () => {
+    seedMembers();
+    renderDialog(makeTask({ status: 'draft', assigneeAgentId: 'inst-nav' }));
+    const sel = await targetSelect(4);
+    expect(labels(sel)).toEqual([PLACEHOLDER, '请选择 agent', 'coder', 'pm-agent']);
+    fireEvent.change(sel, { target: { value: '' } });
+    const saveBtn = screen.getByRole('button', { name: '保存' }) as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(true);
+    fireEvent.click(saveBtn);
+    expect(mockApi.task.update).not.toHaveBeenCalled();
+  });
+
+  it('当前指派可用 → 无占位；下拉里是「请选择 agent」和可用成员（候选不含不可用成员）', async () => {
+    seedMembers();
+    renderDialog(makeTask({ status: 'draft', assigneeAgentId: 'inst-1' }));
+    const sel = await targetSelect(3);
+    expect(labels(sel)).toEqual(['请选择 agent', 'coder', 'pm-agent']);
+    expect([...sel.options].some((o) => o.disabled)).toBe(false);
+    expect(sel.value).toBe('inst-1');
+  });
+
+  it('当前指派是已不存在的成员（不在清单里）→ 无占位（保持既有行为）', async () => {
+    seedMembers();
+    renderDialog(makeTask({ status: 'draft', assigneeAgentId: 'inst-gone' }));
+    const sel = await targetSelect(3);
+    expect(labels(sel)).toEqual(['请选择 agent', 'coder', 'pm-agent']);
+    expect([...sel.options].some((o) => o.disabled)).toBe(false);
   });
 });
