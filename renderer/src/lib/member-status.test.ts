@@ -24,14 +24,41 @@ import type { MemberLike, MemberStatus } from './member-status';
 import type { AgentUnavailableReason, SessionMemberInfo, WorkspaceAgentMember } from '../ipc/types';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-const readSource = (rel: string): string => readFileSync(path.join(here, rel), 'utf-8');
+/** 读源码：入参是仓库相对路径（失败提示里直接显示它），这里换算成本文件旁边的相对路径 */
+const readSource = (repoRel: string): string =>
+  readFileSync(path.join(here, '../../..', repoRel), 'utf-8');
 
-/** 主进程源码路径（相对本文件）：类型定义、可用性判定的叶子模块、会话只读判定的单点 */
-const MAIN_AGENT_TYPES = '../../../electron/src/main/agent/types.ts';
-const MAIN_DEFINITION_AVAILABILITY = '../../../electron/src/main/agent/definition-availability.ts';
-const MAIN_SESSION_OPS = '../../../electron/src/main/im/session-ops.ts';
-const RENDERER_TYPES = '../ipc/types.d.ts';
-const HELPER = './member-status.ts';
+/** 主进程源码：类型定义、可用性判定的叶子模块、会话只读判定的单点 */
+const MAIN_AGENT_TYPES = 'electron/src/main/agent/types.ts';
+const MAIN_DEFINITION_AVAILABILITY = 'electron/src/main/agent/definition-availability.ts';
+const MAIN_SESSION_OPS = 'electron/src/main/im/session-ops.ts';
+const RENDERER_TYPES = 'renderer/src/ipc/types.d.ts';
+const HELPER = 'renderer/src/lib/member-status.ts';
+
+/** unavailableReason 约定的类型形状：可选 + 可为 null（缺键与 null 同义 = 可用） */
+const EXPECTED_FIELD_TYPE = 'AgentUnavailableReason | null';
+
+/** 带这个字段的三类载荷：接口名 → 主进程声明所在的文件（渲染层三处都在 ipc/types.d.ts） */
+const PAYLOADS: ReadonlyArray<{ name: string; main: string }> = [
+  { name: 'AgentDefinition', main: MAIN_AGENT_TYPES },
+  { name: 'WorkspaceAgentMember', main: MAIN_AGENT_TYPES },
+  { name: 'SessionMemberInfo', main: MAIN_SESSION_OPS },
+];
+
+/** 切出 `export interface <名> {…}` 的正文（到第一个顶格 `}` 为止）；找不到返回 null */
+function interfaceBody(src: string, name: string): string | null {
+  return (
+    src.match(new RegExp(`^export interface ${name}\\b[^{\\n]*\\{([\\s\\S]*?)^\\}`, 'm'))?.[1] ??
+    null
+  );
+}
+
+/** 接口正文里 `unavailableReason?: <T>;` 声明的类型值——只认声明行（行首就是字段名），注释行里提到的不算 */
+function unavailableReasonTypes(body: string): string[] {
+  return [...body.matchAll(/^[ \t]*unavailableReason\?: ([^;\n]+);/gm)].map(
+    (m) => m[1]?.trim() ?? '',
+  );
+}
 
 /** 不可用原因目前只有一种（AgentUnavailableReason 的全部取值） */
 const REASON: AgentUnavailableReason = 'plugin_disabled';
@@ -216,12 +243,49 @@ describe('结构兼容：两类载荷（WorkspaceAgentMember / SessionMemberInfo
 });
 
 describe('契约：与主进程源码对齐（读源码比对，不 import 主进程模块）', () => {
+  // 断言一律写成 `expect(src.match(…), '提示').not.toBeNull()`，不用 `expect(src).toMatch(…)`：
+  // 谓词相同，但后者失败时会把整份源码文件（ipc/types.d.ts 两千多行）打进输出，看不出原因
   it('契约：unavailableReason 在主进程与渲染层类型里同名同形', () => {
-    const main = readSource(MAIN_AGENT_TYPES);
-    const renderer = readSource(RENDERER_TYPES);
-    for (const src of [main, renderer])
-      expect(src).toMatch(/unavailableReason\?: AgentUnavailableReason \| null/);
+    const SHAPE = /unavailableReason\?: AgentUnavailableReason \| null/;
+    expect(
+      readSource(MAIN_AGENT_TYPES).match(SHAPE),
+      `${MAIN_AGENT_TYPES} 里找不到 unavailableReason?: AgentUnavailableReason | null`,
+    ).not.toBeNull();
+    expect(
+      readSource(RENDERER_TYPES).match(SHAPE),
+      `${RENDERER_TYPES} 里找不到 unavailableReason?: AgentUnavailableReason | null`,
+    ).not.toBeNull();
   });
+
+  // 上面那条是文件级的底线，只查「文件里出现过这个形状」：主进程两个接口里只改一个、或第三类载荷
+  // SessionMemberInfo 漂移（主进程那份声明在 im/session-ops.ts，底线根本不读），它都不会红——
+  // 逐接口比对才抓得住单边漂移（ipc/types.d.ts 是手抄镜像，与主进程类型没有编译期关联）
+  it.each(PAYLOADS)(
+    '契约：逐接口 $name 两边各恰好一处 unavailableReason?: <T>;，且都是 AgentUnavailableReason | null',
+    ({ name, main }) => {
+      const mainBody = interfaceBody(readSource(main), name);
+      const rendererBody = interfaceBody(readSource(RENDERER_TYPES), name);
+      expect(mainBody, `${main} 里找不到 export interface ${name}`).not.toBeNull();
+      expect(rendererBody, `${RENDERER_TYPES} 里找不到 export interface ${name}`).not.toBeNull();
+
+      const mainTypes = unavailableReasonTypes(mainBody ?? '');
+      const rendererTypes = unavailableReasonTypes(rendererBody ?? '');
+      expect(
+        mainTypes,
+        `${main} 的 ${name} 里应恰好一处 unavailableReason?: <T>; 声明`,
+      ).toHaveLength(1);
+      expect(
+        rendererTypes,
+        `${RENDERER_TYPES} 的 ${name} 里应恰好一处 unavailableReason?: <T>; 声明`,
+      ).toHaveLength(1);
+      expect(mainTypes[0], `${name}.unavailableReason 的类型：主进程与渲染层不一致`).toBe(
+        rendererTypes[0],
+      );
+      expect(mainTypes[0], `${name}.unavailableReason 的类型应与任务书约定的形状一致`).toBe(
+        EXPECTED_FIELD_TYPE,
+      );
+    },
+  );
 
   it('契约：AgentUnavailableReason 的字面量两边一致（手抄的第二份，防漂移）', () => {
     const extract = (src: string): string | null =>
@@ -237,8 +301,14 @@ describe('契约：与主进程源码对齐（读源码比对，不 import 主�
 
   it('契约：主进程 sessionMembersReadOnly 与本 helper 同义（读主进程源码）', () => {
     const src = readSource(MAIN_SESSION_OPS);
-    expect(src).toMatch(/export function sessionMembersReadOnly\([^)]*\): boolean/);
-    expect(src).toMatch(/unavailableReason/);
+    expect(
+      src.match(/export function sessionMembersReadOnly\([^)]*\): boolean/),
+      `${MAIN_SESSION_OPS} 里找不到 export function sessionMembersReadOnly(…): boolean`,
+    ).not.toBeNull();
+    expect(
+      src.match(/unavailableReason/),
+      `${MAIN_SESSION_OPS} 里没有出现 unavailableReason`,
+    ).not.toBeNull();
   });
 
   it('契约：两边的 sessionMembersReadOnly 是同一个 return 表达式（只比对空白以外的每个字符）', () => {

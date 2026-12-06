@@ -112,7 +112,9 @@ function stripComments(source: string, fileName: string): string {
   // AST 按源码顺序遍历，区间天然有序
   visit(file);
 
-  const chars = [...source];
+  // 按 UTF-16 码元拆开（split('')），与上面 token 区间、扫描下标同一个口径——不能用 [...source]：
+  // 展开是按码点的，星体字符（emoji 等）占 2 个码元却只算 1 个，抹注释时会整体错位
+  const chars = source.split('');
   let i = 0;
   let next = 0;
   while (i < source.length) {
@@ -251,6 +253,19 @@ describe('注释剔除口径（stripComments 自测——虚拟文件，不落�
     {
       name: 'JSX 文本里的网址不是注释（撇号也不碍事），同一行后面的真读取不漏',
       source: "const view = <p>it's at http://x</p>; const r = m.lastRunning;\n",
+      expected: 1,
+    },
+    {
+      // 星体字符（emoji 等）占 2 个 UTF-16 码元、却是 1 个码点：注释区间与扫描下标都是码元下标，
+      // 抹注释时若按码点展开就会整体错位——注释抹不掉、注释之后的真代码反而被抹掉（漏报）
+      name: '星体字符（emoji）在前：行内块注释后紧跟的读取照算——下标按 UTF-16 码元计，不能按码点',
+      source:
+        "const icon = '🤖🦸😀🎯';\nconst view = <aside>{/* 成员在线态 */}{m.lastRunning ? '在线' : '离线'}</aside>;\n",
+      expected: 1,
+    },
+    {
+      name: '星体字符（emoji）在前：行注释里的不算，下一行开头的读取照算',
+      source: "const icon = '🤖🦸😀🎯';\n// 说明\nm.lastRunning;\n",
       expected: 1,
     },
     {
