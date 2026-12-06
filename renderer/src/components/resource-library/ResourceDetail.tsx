@@ -30,8 +30,8 @@
 // 2026-12-05 验收反馈修订（附录 F R-F3 / R-F4 / U4）：段序改为 分类 → 描述 → 来源 → 内容 →
 // 文件 → README → 元数据 → 安装目录（末段，SkillDetailOutro）；技能项的「状态」段改「来源」，
 // 不显示类型文字「技能」（版本号保留），MCP / 插件 / 智能体的同名段不变。
-// 插件总闸（2026-12-05 设计 R7）：插件在当前工作空间停用时，「提供的能力」上方加一行
-// warning 提示（item.plugin.enabled === false 才渲染）；组件清单照列，不按启停过滤。
+// 插件总闸（2026-12-05 设计 R7）：插件在当前工作空间停用时，组件清单照列、不按启停过滤，
+// 并在「状态」段之后、「配置预览」段之前加一行 warning 提示（预览定值 §8）。
 import { Fragment, useEffect, useState } from 'react';
 import type { LucideIcon } from 'lucide-react';
 import { Bot, Blocks, Check, Copy, ExternalLink, Package, Pencil, Power, Puzzle, RotateCw, Settings2, Trash2, TriangleAlert, Upload, X } from 'lucide-react';
@@ -325,6 +325,19 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
           </div>
         </section>
 
+        {/* 插件在当前工作空间停用（2026-12-05 插件总闸设计 R7；预览定值 §8）：内容区的同级块，
+            「状态」段之后、「配置预览」段之前——说明下面「提供的能力」当前不可用（清单本身
+            照列，不按启停过滤）。上下间距由内容区的 gap 给，不另加 margin */}
+        {item.type === 'plugin' && item.plugin && item.plugin.enabled === false && (
+          <div
+            data-testid="plugin-disabled-notice"
+            className="flex items-start gap-2 rounded-md border border-subtle bg-status-warning-tint px-2.5 py-1.5 text-xs text-status-warning"
+          >
+            <TriangleAlert size={14} strokeWidth={1.75} aria-hidden className="shrink-0 mt-px" />
+            <span>所属插件在当前工作空间已停用，以下能力不可用</span>
+          </div>
+        )}
+
         {/* ── 智能体能力卡（只列已启用；custom / builtin / 已装市场项） ── */}
         {isAgent && <AgentCapabilityCard item={item} />}
 
@@ -366,17 +379,8 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
             {/* 插件：组件清单（spec 2026-10-21 §9② getDetail 五组）+ dev 源目录 */}
             {item.type === 'plugin' && item.plugin && (
               <>
-                {/* 插件在当前工作空间停用（2026-12-05 插件总闸设计 R7）：清单是展示面，照列
-                    不按启停过滤；上方加一行提示说明这些能力当前不可用 */}
-                {item.plugin.enabled === false && (
-                  <div
-                    data-testid="plugin-disabled-notice"
-                    className="flex items-start gap-2 rounded-md border border-subtle bg-status-warning-tint px-2.5 py-1.5 text-xs text-status-warning"
-                  >
-                    <TriangleAlert size={14} strokeWidth={1.75} aria-hidden className="shrink-0 mt-px" />
-                    <span>所属插件在当前工作空间已停用，以下能力不可用</span>
-                  </div>
-                )}
+                {/* 插件在当前工作空间停用时（2026-12-05 插件总闸设计 R7）：清单是展示面，照列
+                    不按启停过滤；停用提示行在上方——「状态」段之后、「配置预览」段之前 */}
                 <div>
                   <div className="text-xs text-tertiary mb-1">提供的能力</div>
                   {pluginDetail === null ? (

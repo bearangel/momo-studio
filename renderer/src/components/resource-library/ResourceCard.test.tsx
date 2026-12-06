@@ -9,7 +9,10 @@
 //     同语义）——仿真布局而非简化组件（momo-test-rules 铁律 1）。
 // 插件总闸 Task 12（2026-12-05 设计 R13 / 预览定值 §7）：插件源卡片的来源插件在当前
 // 工作空间停用时只剩「插件已停用」一个标记（warning 档），不再同时显示「已安装」；
-// 插件自身卡片的「已停用」胶囊不在此列（文案不同，保持中性灰）。
+// 插件自身卡片的「已停用」胶囊不在此列（文案不同，保持中性灰）。标记文案取自
+// lib/member-status 的 UNAVAILABLE_LABEL（预览定值 §0），卡片源码里不写字面量。
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent, within } from '@testing-library/react';
 import { ResourceCard } from './ResourceCard';
@@ -934,6 +937,14 @@ describe('ResourceCard 插件源卡片 + 来源插件停用（插件总闸 Task 
     expect(screen.getByText('插件已停用').className).toBe(
       'text-xs px-2 py-0.5 rounded-full bg-status-warning-tint text-status-warning',
     );
+  });
+
+  // 文案是常量还是字面量，渲染结果一模一样——只能读源码锁（先例 RemoteViewPane.test.tsx「断言 7」）
+  it('「插件已停用」的文案取自 UNAVAILABLE_LABEL（lib/member-status），卡片源码里不写这句字面量（预览定值 §0）', () => {
+    const src = fs.readFileSync(path.resolve(__dirname, 'ResourceCard.tsx'), 'utf-8');
+    expect(src).toContain("import { UNAVAILABLE_LABEL } from '../../lib/member-status';");
+    expect(src).toContain('{UNAVAILABLE_LABEL}</span>');
+    expect(src).not.toContain('>插件已停用<');
   });
 
   it('边界：插件自身卡片的「已停用」胶囊不变（文案不同，仍是中性灰，不在统一配色范围）', () => {
