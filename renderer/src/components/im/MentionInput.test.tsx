@@ -990,37 +990,30 @@ describe('MentionInput 发送被拒提示（插件总闸 R10）', () => {
     expect(hint.compareDocumentPosition(composerBox()) & following).toBeTruthy();
   });
 
-  it('不自动消失：失败之后没有挂任何定时器去清这条提示', async () => {
-    // 组件里定时器有两种写法（window.setTimeout 与裸 setTimeout），两个入口都盯住。本用例不用
-    // waitFor / findBy——它们自己会挂定时器，分不清是谁挂的；改为让出宏任务手动冲刷 await 链
-    const yieldMacrotask = (): Promise<void> =>
-      new Promise((resolve) => {
-        const channel = new MessageChannel();
-        channel.port1.onmessage = () => resolve();
-        channel.port2.postMessage(null);
-      });
-    const windowSpy = vi.spyOn(window, 'setTimeout');
-    const globalSpy =
-      window.setTimeout === globalThis.setTimeout ? null : vi.spyOn(globalThis, 'setTimeout');
+  it('不自动消失：失败之后把时间拨过一小时，提示还在', async () => {
+    // 假定时器接管 setTimeout（window.setTimeout 与裸 setTimeout 两种写法都算）——组件若给提示
+    // 挂了「N 秒后自动消失」的定时器，拨过之后提示就不在了。
+    // 不能改成断言「没挂过定时器」：jsdom 的 Selection.addRange 自己会挂 setTimeout(…, 0)
+    // （输入辅助 setCaret 与草稿恢复的光标操作都会经过它），分不清是谁挂的
+    vi.useFakeTimers();
     try {
       rejectWith(new Error(REJECTED));
       render(<MentionInput />);
       typeInEditor(editor(), '你好');
       fireEvent.keyDown(editor(), { key: 'Enter' });
-      for (let i = 0; i < 3; i += 1) {
-        await act(async () => {
-          await yieldMacrotask();
-        });
-      }
+      // 手动冲刷 handleSend 的 await 链（不用 waitFor / findBy——假定时器下它们不会自己醒）
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(screen.getByTestId('send-error-hint').textContent).toBe(REJECTED);
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60 * 60 * 1000);
+      });
       expect(screen.getByTestId('send-error-hint').textContent).toBe(REJECTED);
     } finally {
-      windowSpy.mockRestore();
-      globalSpy?.mockRestore();
+      vi.useRealTimers();
     }
-    // 失败处理已全部跑完（提示已出现），期间没有任何定时器被挂上
-    expect(windowSpy).not.toHaveBeenCalled();
-    if (globalSpy !== null) expect(globalSpy).not.toHaveBeenCalled();
-    expect(screen.getByTestId('send-error-hint')).toBeInTheDocument();
   });
 
   it('其它发送失败同样显示（不再静默吞掉）：只读跟踪会话的服务端闸拒绝', async () => {
