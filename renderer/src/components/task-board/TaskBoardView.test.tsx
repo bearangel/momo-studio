@@ -238,6 +238,17 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
   // ── 评审后跟进 B：正在筛选的执行者变成不可用时筛选复位──
   // 选项只列可用成员：选中的成员变成不可用后选项消失，受控 select 收起态显示「全部 agent」，
   // 筛选却仍按那个 id 生效（成员清单会在看板挂载期间经 session:listChanged 刷新，进得来这个状态）。
+  /** 「按指派人筛选」下拉的选项值清单（每一步用它证明成员刷新确实渲染出来了） */
+  function optionValues(): string[] {
+    return [...(screen.getByLabelText('按指派人筛选') as HTMLSelectElement).options].map((o) => o.value);
+  }
+  /** 「按指派人筛选」下拉当前选中的值 */
+  function filterValue(): string {
+    return (screen.getByLabelText('按指派人筛选') as HTMLSelectElement).value;
+  }
+
+  // 成员刷新要包在 act 里：zustand 触发的重渲染在微任务里才冲刷，不包的话紧跟着的同步断言
+  // 看到的是上一帧的 DOM（空过）。每一步都用选项清单的变化证明「刷新确实生效了」。
   it('B① 选中的筛选成员变成不可用 → 筛选复位为「全部 agent」，列表不再按那个 id 过滤；成员恢复可用后筛选也不悄悄回来', async () => {
     const fixture = [
       mkTask({ id: 't-a', title: '甲的任务', status: 'pending', priority: 5, assigneeAgentId: 'inst-a' }),
@@ -248,29 +259,35 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
     useAgentStore.setState({ members: [mkMember('inst-a', '甲'), mkMember('inst-b', '乙')] });
     render(<TaskBoardView workspaceId="ws-1" />);
     const sel = screen.getByLabelText('按指派人筛选') as HTMLSelectElement;
+    expect([...sel.options].map((o) => o.value)).toEqual(['all', 'inst-a', 'inst-b']);
     fireEvent.change(sel, { target: { value: 'inst-a' } });
     expect(sel.value).toBe('inst-a');
     expect(screen.getByText(/甲的任务/)).toBeInTheDocument();
     expect(screen.queryByText(/乙的任务/)).not.toBeInTheDocument();
 
     // 甲所属插件停用：成员清单刷新，选项里不再有甲
-    useAgentStore.setState({
-      members: [mkMember('inst-a', '甲', { unavailable: true }), mkMember('inst-b', '乙')],
+    await act(async () => {
+      useAgentStore.setState({
+        members: [mkMember('inst-a', '甲', { unavailable: true }), mkMember('inst-b', '乙')],
+      });
     });
     // 复位：受控值回到「全部 agent」（不是「值不在选项里、只剩显示」），乙的任务重新出现
-    await waitFor(() => {
-      expect((screen.getByLabelText('按指派人筛选') as HTMLSelectElement).value).toBe('all');
-    });
+    expect(optionValues()).toEqual(['all', 'inst-b']);
+    expect(optionValues()).not.toContain('inst-a');
+    expect(filterValue()).toBe('all');
     expect(screen.getByText(/乙的任务/)).toBeInTheDocument();
     expect(screen.getByText(/甲的任务/)).toBeInTheDocument();
 
     // 受控值确实被复位：甲恢复可用后筛选不会悄悄回到「只看甲」
-    useAgentStore.setState({ members: [mkMember('inst-a', '甲'), mkMember('inst-b', '乙')] });
-    expect((screen.getByLabelText('按指派人筛选') as HTMLSelectElement).value).toBe('all');
+    await act(async () => {
+      useAgentStore.setState({ members: [mkMember('inst-a', '甲'), mkMember('inst-b', '乙')] });
+    });
+    expect(optionValues()).toEqual(['all', 'inst-a', 'inst-b']);
+    expect(filterValue()).toBe('all');
     expect(screen.getByText(/乙的任务/)).toBeInTheDocument();
   });
 
-  it('B② 选中的筛选成员仍可用、成员清单刷新 → 筛选保持', () => {
+  it('B② 选中的筛选成员仍可用、成员清单刷新 → 筛选保持', async () => {
     const fixture = [
       mkTask({ id: 't-a', title: '甲的任务', status: 'pending', priority: 5, assigneeAgentId: 'inst-a' }),
       mkTask({ id: 't-b', title: '乙的任务', status: 'pending', priority: 5, assigneeAgentId: 'inst-b' }),
@@ -280,12 +297,16 @@ describe('TaskBoardView 主区（看板重构 Task 11）', () => {
     useAgentStore.setState({ members: [mkMember('inst-a', '甲'), mkMember('inst-b', '乙')] });
     render(<TaskBoardView workspaceId="ws-1" />);
     fireEvent.change(screen.getByLabelText('按指派人筛选'), { target: { value: 'inst-a' } });
+    expect(filterValue()).toBe('inst-a');
 
     // 成员清单刷新（新对象；甲仍可用，另多了一名成员）
-    useAgentStore.setState({
-      members: [mkMember('inst-a', '甲'), mkMember('inst-b', '乙'), mkMember('inst-c', '丙')],
+    await act(async () => {
+      useAgentStore.setState({
+        members: [mkMember('inst-a', '甲'), mkMember('inst-b', '乙'), mkMember('inst-c', '丙')],
+      });
     });
-    expect((screen.getByLabelText('按指派人筛选') as HTMLSelectElement).value).toBe('inst-a');
+    expect(optionValues()).toEqual(['all', 'inst-a', 'inst-b', 'inst-c']);
+    expect(filterValue()).toBe('inst-a');
     expect(screen.getByText(/甲的任务/)).toBeInTheDocument();
     expect(screen.queryByText(/乙的任务/)).not.toBeInTheDocument();
   });
