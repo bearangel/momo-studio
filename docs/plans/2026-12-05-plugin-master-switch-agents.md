@@ -790,3 +790,24 @@
   git commit -m "docs: 插件总闸覆盖插件智能体——设计状态、10-21 设计加注、AGENTS 要点与 CHANGELOG"
   ```
   版本号（三处 `package.json` 的 alpha 号 +1）在合入 main 时由控制器处理，本任务不动。
+
+---
+
+## 执行期修订（2026-12-06，以 SDD 台账为准）
+
+计划正文一字不改（仓库惯例）。以下是执行期与计划字面的出入；逐条裁定以 SDD 台账 `.superpowers/sdd/2026-12-05-plugin-master-switch-agents/progress.md` 为准，设计的就地加注与两个附录（附录 A 实施期修订与勘误、附录 B 已知限制）见 `docs/specs/2026-12-05-plugin-master-switch-agents-design.md`。
+
+- **Task 1**：表存在判定**不走**「写法抄 `agent/runtime-roles.ts` 的 `tasksTablePresent`」——本文 Task 1 Step 3 的这句已失效：`storage/db.ts` 新增 `tableExists(name)`，新模块与 `runtime-roles.ts` / `runtime-scope.ts` 的两份存量副本都改走它（评审 Important，提交 `a913f29d`）；定义载荷不传工作空间时不附 `unavailableReason`（`undefined`），设计 §3.2 同步对齐（`4bd8690f`）；契约字段三处都是可选字段。
+- **Task 2**：按计划落地（`019d41c1`）；订阅是进程级的——进过一次资源库后每次切换工作空间都会发一次 `resource:list`（与设计 R14 一致）。
+- **Task 3**：`writeSpawnFailureBubble` 实际有三处调用，签名改 `(input, err)` 后对字符串实参走 `String(err)`、标题走旧文案（行为等价）。
+- **Task 4**：提交比 `git add` 清单多一个共享替身模块 `electron/tests/agent/availability-runtime-stubs.ts`（控制器派发说明里建议的，供后续任务复用）；实现中发现一处存量缺陷（`agent:addMember` / `agent:start` 的模型兜底把写库前的旧 `def` 传给 `buildSpawnOpts`），不在本计划范围，记为合入后的跟进修复。
+- **Task 5**：「发消息被拒」的文案原本到不了用户眼前（`MentionInput` 的 catch 只把草稿放回输入框）——计划漏列的消费面：Task 14 增加发送失败提示、Task 11 的预览清单加第 ⑧ 项；委派进站的 `startTurn` 检查 `readOnly`（Task 8 落地）；派发更正：人工答复投递不经 `sendUserMessage`，`answerHuman` 的首行闸是唯一守卫。
+- **Task 6 / 7 的修订**（详见台账）：`assertTaskReceptionAvailable` 对不存在的任务行不抛；接待者三选一取不到时不拦（「只带来源会话、没有委派目标」的任务手动启动 / 恢复不拦，记已知限制）；`answerHuman` 的闸对全部调用方一律生效（超时清扫器的 `deny_and_wrap` 同样被拒）；`task:resume` 对 `assigned` / `session_queued` 补拒绝；`task:update` 只在补丁值与现值不同时校验、带跨节点路由的任务不做本地校验、跳过条件按补丁之后的实际 `routing` 判（修复轮 1，`9d9d0898`）；`list_delegation_targets` 滤空后的提示语如实（成员句 `a09def56`、团队句 `af4fda67`）；`task/reception.ts` 与 `task/resume.ts` 的「决议执行 agent」不能共用（设计 §11 的开放问题）。
+- **Task 8**：委派进站解析改「先滤后找」——同 slug / 同名里一个不可用时落在可用的那个上。
+- **Task 9**：重配置循环的「跳过不可用成员」不分启停方向一律生效（`d8f5eab6`）；启用方向不主动重建被挂起成员的运行时（设计原文）；挂起的排队链回执换挂起文案、账本行原因仍是「已被系统重启…」（设计 §5 已知限制）。
+- **Task 10**：契约测试由「形状串出现过」补强为逐接口比对，成员在线态锁按 UTF-16 码元抹注释（评审 Important ×2，修复轮 1，`7abd8aca`）。
+- **Task 11**：预览门禁结论——负责人 2026-12-06 确认「按预览落码」：新标记统一 warning 档不改对比度、插件详情提示行放在「配置预览」之前、资源卡片的「插件已停用」统一 warning 色、智能体配置详情面板「已启用」的 MCP / 技能卡片保持现状。**负责人规则**（硬规则，逐字）：「如果插件停用，所有选择类，包括 @、下拉、列表都不应该显示这个停用插件下的 agent、skill、mcp」——选择类界面一律不列、不做成禁用项、不带标记；管理面保留并标记。两处边界随之裁定：编辑任务弹窗用中性占位选项（取代「保留为禁用选项并标记」）；编辑团队弹窗隐藏不可用成员、保存不移出——停用期间移出团队里的不可用成员**不补入口**（负责人定）。读码证伪设计 §6 行 36：看板的三个弹窗各自直连成员清单。
+- **Task 12**：提示行位置按已确认的预览（「状态」之后、「配置预览」之前，`cebd7207`——控制器派发说明写错在先）；装配收窄到被查看的插件——`listAssembledToolDefs` / `buildPluginToolRefs` 的 opts 多了 `pluginId`，`getPluginDetail` 传 `{ includeDisabledPlugins: true, pluginId }`（本文 Task 12 Interfaces 的单选项签名已失效；评审 Important + Ruling，修复轮 1，`ca88e1c8`）；资源卡片的文案改用 `UNAVAILABLE_LABEL`。
+- **Task 13**：新增展示组件 `renderer/src/components/agent/UnavailableMemberTag.tsx`（形状 C 行内标记，三个组件共用——计划的文件清单没有它）；`TeamDialog` 队长皇冠的自动回落跳过不可用成员；`DefaultAgentPickerDialog` 的自动预选与各弹窗空态按可用列表判（`AddAgentDialog` 可用定义为 0 → 「暂无可用智能体定义」）；成员有但全部不可用时三个弹窗的空态句字面不准——待负责人裁定的文案事项。
+- **Task 14**：看板是**四个**选择点而不是两个——只有工具栏筛选由 `TaskBoardView` 派生，新建任务 / 指派并放入队列两个弹窗各自直连 `ipc.agent.listMembers`（文件清单追加 `im/CreateTaskDialog` 与 `task-board/AssignTargetDialog`）；编辑任务的占位选项取代「禁用选项」——本文 Step 1 的「下拉保留为禁用选项并带『（插件已停用）』」与 Review Focus 第 5 条的画法作废（「不悄悄清掉」的意图不变）；新增发送失败提示与 `session.store` 的 `activeSessionReadOnlyReason`（`'empty' | 'unavailable'`）；评审后跟进三项（`b9950493`、`d60f2cfa`）：新建任务弹窗预填的指派对象不可用时回落为未指派、工具栏筛选值不在选项里时复位、发送后只读为真时重拉成员。
+- **Task 15**：执行次序改为「真机验收 →（验收缺陷：一个修复者 + 一次限定复审）→ 全量门禁 → 文档提交 → 整分支评审 → 至多一轮修复波 + 一次限定复审 → 最终全量门禁 → 收尾」（本文 Step 1–4 的编号不改）；全量取数改为两个 workspace 依次各跑一遍（并行的 `npx pnpm@9.0.0 test` 在 8 核机上会让负载敏感的 `electron/tests/sandbox/process-registry.test.ts`「kill by port」超预算，连红两次、单跑全过）；验收缺陷 D1（默认智能体不可用时「选择默认会话智能体」弹窗取消后重进会话视图重弹）的修复提交 `69c42591`。

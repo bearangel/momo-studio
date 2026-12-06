@@ -26,6 +26,8 @@ agent 拥有能力（三层合并）            = 授权：定义声明 ∪ 工�
 - 授权通道复用既有三层合并（`capability-merger.ts`）：Layer 1 `def.default*` / Layer 2 `workspace_allocations` / Layer 3 `agent_assignment_capabilities` deltas
 - 插件自带 agent（如 code-navigator yaml `defaultMcps: [codegraph]`）的 def 声明是合法授权通道，不受影响
 
+> 〔2026-12-07 加注〕总闸范围自 2026-12-05 起也覆盖**插件自带的智能体**：插件在某个工作空间停用后，它自带的智能体在该工作空间「保留但不可用」——不进任何选择类界面（@、下拉、列表）、不能启动、不被拉起、不被派发 / 指派，重新启用后原样恢复；数据一行不动，靠一个判定函数、一道拉起总闸、各入口提前拒绝。依据 `docs/specs/2026-12-05-plugin-master-switch-agents-design.md`（实施分支 `feat/plugin-master-switch-agents`；实施期修订见其附录 A，已知限制见其附录 B）。上面第三条「def 声明是合法授权通道」仍成立——变的是总闸关时插件智能体本身不可用。本节其余内容不变。
+
 ## 3. 现状缺口
 
 | 缺口 | 位置 | 后果 |

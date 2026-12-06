@@ -1,8 +1,8 @@
 # 2026-12-05 插件总闸覆盖插件智能体（附：资源库随工作空间切换）设计
 
-> 状态：**已批准**（用户 2026-12-05 批准设计并指示开始实施；brainstorming 对话定稿于同日：用户选定「插件智能体与 MCP / 技能同等对待」与做法「标记 + 动作闸」）。实施计划：`docs/plans/2026-12-05-plugin-master-switch-agents.md`。
+> 状态：**已实施**（实施完成 2026-12-06，分支 `feat/plugin-master-switch-agents`；代码提交 `3e8fd2e9` … `69c42591`，提交范围以 `git log 6105bde2..HEAD` 为准——其前一条 `8d8fa5ea` 是设计与计划本身的文档提交。批准的来龙去脉：用户 2026-12-05 批准设计并指示开始实施；brainstorming 对话定稿于同日——用户选定「插件智能体与 MCP / 技能同等对待」与做法「标记 + 动作闸」）。实施计划：`docs/plans/2026-12-05-plugin-master-switch-agents.md`。真机验收 42 个测试点（pass 37 / fail 2 / n-a 3；fail 的两条一条已修、一条记为已知限制），报告 `.omo/qa-reports/2026-12-05-plugin-master-switch-agents/report.md`——该目录 gitignored，随 worktree。实施期修订见文末附录 A，已知限制见附录 B。
 > 独立评审（实施者检查，2026-12-05）提出 5 个问题，已回填为设计者裁定 R16–R21、矩阵行 44–49 与 §5 的已知限制；它指出的 4 处事实偏差（加入入口是 `agent:addMember`、`agent:list` 有第三个不带工作空间的调用点、启用的第三个写入点、行 43 的锚点）已就地改正。
-> 上游：`2026-10-21-plugin-scoped-activation-design.md`（插件按工作空间激活）。本设计把它的「总闸」从 MCP / 工具 / 技能 / 面板 / 服务 / 配置扩展到**插件自带的智能体**；10-21 设计的其余部分不变，落地后在它的 §2 就地加注。
+> 上游：`2026-10-21-plugin-scoped-activation-design.md`（插件按工作空间激活）。本设计把它的「总闸」从 MCP / 工具 / 技能 / 面板 / 服务 / 配置扩展到**插件自带的智能体**；10-21 设计的其余部分不变，落地后在它的 §2 就地加注〔2026-12-07 已加注〕。
 > 文中「用户裁定」= 用户明确决定；「设计者裁定」= 设计者替用户决定，用户可否决。裁定编号见 §9，做法取舍见 §10。
 > 行号以 `main@6105bde2` 为准。
 
@@ -177,14 +177,18 @@ export async function rebuildWorkspaceRuntimes(
 通则（R6）：
 
 - **候选类**（加入工作空间、建会话选成员、建团队 / 改队长、选默认智能体、看板指派对象、@ 菜单）：**不列**不可用的插件智能体——与 MCP / 技能候选「停用插件的能力不列」同一规则。
+  - 〔2026-12-06 负责人规则，硬规则，逐字〕「如果插件停用，所有选择类，包括 @、下拉、列表都不应该显示这个停用插件下的 agent、skill、mcp」。落地口径：选择类界面——@ 成员菜单、`/` 技能菜单、添加智能体、协作会话的成员候选（含弹窗内的「加入」列表）、建团队 / 编辑团队的成员与队长候选、默认智能体选择、看板指派对象下拉（工具栏筛选与新建 / 编辑 / 指派并放入队列三个弹窗）、智能体配置与成员编辑的 MCP / 技能页签、团队能力选择器——一律**不列**已停用插件的智能体 / 技能 / MCP，不做成禁用项、不带标记；管理与展示面（成员卡片、会话成员栏、看板执行者、团队面板成员列表、资源库）保留并标 `插件已停用`，统一 warning 色。技能与 MCP 的选择类界面是 10-21 起的既有行为，本次只做回归确认（真机验收 T15 / T16 / T42）；智能体的选择类界面由本次落地。
 - **管理类**（成员卡片、会话成员面板、团队成员、看板卡片上的执行者）：**保留并标「插件已停用」**；启动、设为默认禁用；移除、编辑照常。
+  - 〔已就地修订〕成员卡片的启动 / 停止按钮**不渲染**（不是禁用；「设为默认」才是渲染并禁用）。行内标记抽成了展示组件 `UnavailableMemberTag`（预览定值清单的形状 C——同一句「插件已停用」不要有两种样子）：看板卡片、任务详情、团队面板的成员与队长 chip 共用；成员卡片的状态胶囊与会话成员面板的徽标各只有一处，不抽。
 - **反查类**（历史署名、在途面板名字）：不动。
 
 新 helper `renderer/src/lib/member-status.ts`：`memberStatus(m)` → `'unavailable' | 'online' | 'offline'`、`isMemberOnline(m)`、`availableMembers(list)`、`sessionMembersReadOnly(members)`。渲染层判「在线」一律经它（R2）。
 
 **源码读取型回归锁**：`renderer/src` 的生产代码里 `.lastRunning` 只允许出现在 helper、类型文件与一份允许清单里（先例：`electron/tests/agent/runner-lookup-lock.test.ts`）。没有这道锁，「保留 `last_running`」就会被漏改的展示点变成「显示运行中」。
 
-**刷新**：`session:listChanged` 的渲染层处理（`session.store.ts:775`）在 `pullSessionList()` 之后补两步——重拉当前会话成员（`loadMembers(activeSessionId)`）、重拉当前工作空间的 agent 成员（`useAgentStore` 的 `loadMembers`）。主进程在启停两个方向写完后都广播（§3.3(f)）；没有这一步，停在会话视图里切去资源库启停插件再回来，成员标记还是旧的。
+**刷新**：`session:listChanged` 的渲染层处理（`session.store.ts:775`）在 `pullSessionList()` 之后补两步——重拉当前会话成员（`loadMembers(activeSessionId)`）、重拉当前工作空间的 agent 成员（`useAgentStore` 的 `loadMembers`）。主进程在启停两个方向写完后都广播（§3.3(f)）；没有这一步，停在会话视图里切去资源库启停插件再回来，成员标记还是旧的。〔实施结果〕两步重拉落在 `session.store` 内——它引 `agent.store` 不成环（`agent.store` 只引 `workspace.store`，没有别的 store 引 `agent.store`）。
+
+〔2026-12-06 追加（Task 5 评审发现的计划缺口）〕**发送失败提示**：`sendUserMessage` 的拒绝文案原本到不了用户眼前——`MentionInput` 的 catch 只把草稿放回输入框，不显示任何原因（存量的发送失败同样被静默吞掉）。改为：发送失败（任何原因）时在输入框上方显示一行提示，文案是主进程原话（经 `lib/ipc-error` 的 `ipcErrorMessage` 剥 IPC 前缀）；**不自动消失**，下一次真正发出的发送时清、切换会话时清；草稿恢复行为不变。**只读提示的原因**落在 `session.store` 的新字段 `activeSessionReadOnlyReason`（取 `'empty'` 或 `'unavailable'`），与只读布尔在同一处、看同一份成员算出，`MentionInput` 只读它选文案（§6 行 35）。
 
 逐点裁定见 §6。
 
@@ -194,7 +198,7 @@ export async function rebuildWorkspaceRuntimes(
    - 订阅挂在 store 而不是视图的 effect 上：`items` 是全局单例；订阅常驻、幂等，与 `resource:changed` 订阅同一口径。
    - 不选「按工作空间重挂载整个视图」：每次切换丢滚动位置和打开的详情，还重拉一次 hub 目录。
 2. **插件源卡片**（R13）：`pluginDisabled` 为真时不再显示绿色「已安装」（`ResourceCard.tsx:235-246` 加一个前置分支），只留「插件已停用」。
-3. **插件详情**（R7）：插件在当前工作空间停用时，「提供的能力」上方加一行提示（§3.6）。清单**照列**——它描述的是插件包，不是本工作空间的生效面。`getPluginDetail`（`plugin/inventory.ts:32`）的工具组今天按工作空间启停过滤（停用时为空），与 MCP / 技能 / 智能体三组口径不一致：改为**四组都不按启停过滤**。
+3. **插件详情**（R7）：插件在当前工作空间停用时，「提供的能力」上方加一行提示（§3.6）。清单**照列**——它描述的是插件包，不是本工作空间的生效面。`getPluginDetail`（`plugin/inventory.ts:32`）的工具组今天按工作空间启停过滤（停用时为空），与 MCP / 技能 / 智能体三组口径不一致：改为**四组都不按启停过滤**。〔已就地修订〕`getPluginDetail` 只装配**被查看的那一个**插件——`listAssembledToolDefs(ws, { includeDisabledPlugins: true, pluginId })`、`buildPluginToolRefs(ws, { includeDisabled: true, pluginId })`，两个函数的 opts 都多了 `pluginId`。不传 opts 的调用一个没动（IPC `plugin:listAssembledTools`、spawn 装配链里的 `buildPluginToolRefs(workspaceId)` 与 `collectModuleToolNames`、`known-tool-names` 与 `resource-ops` 的工具名清单；重载链经 `buildSpawnOpts` 重算配置，同样不带 opts）——缺省口径仍是「只认启用的插件」。首版会先装配全部可解析插件再按 `pluginId` 过滤，打开任何一个插件的详情都会加载工作空间里每一个已停用插件的工具模块，评审后收窄到被查看的那一个。保留的部分：打开一个已停用插件**自己的**详情时，主进程会加载它自己的工具模块（只为取名字与描述）——见附录 B。提示行的位置以已确认的预览为准：「状态」段之后、「配置预览」段之前（即「提供的能力」正上方）。
 4. **设置页「插件」分区**（`settings/PluginSettings.tsx`）：配置表单照列全部插件，不改——配置保存后要等插件启用才生效，这是既有语义。
 
 ### 3.6 文案（逐字）
@@ -220,6 +224,10 @@ export async function rebuildWorkspaceRuntimes(
 | 止损回执的触发原因 | `所属插件已停用` |
 | 会话只读提示 | `会话的智能体所属插件已停用，会话只读（历史可查看）` |
 | 插件详情提示行 | `所属插件在当前工作空间已停用，以下能力不可用` |
+
+〔待定项，2026-12-06——**待负责人裁定，尚未定**〕工作空间**有成员但全部不可用**时，建团队 / 编辑团队（`TeamDialog`）、创建协作会话（`CollabSessionDialog`）、选择默认智能体（`DefaultAgentPickerDialog`）三个弹窗显示的是既有的空态句「当前工作空间暂无智能体成员…」（后半句各弹窗不同）——字面不准（成员在，只是都不可用）。选择类界面按规则不能带「插件已停用」标记，而新增用户可见文案须负责人确认：建议文案「当前工作空间的智能体成员都不可用（所属插件已停用）——启用插件，或添加其他智能体」（各弹窗的后半句沿用既有）；负责人点头后在收尾批次落（三处 + 用例 + 定值清单回填），点头前按已知限制记（附录 B）。同表的「添加智能体」弹窗不在此列——它的空态按可用定义数判，两句既有文案在该角落字面都成立。
+
+〔实施期新增、已生效的文案（经预览确认或随评审落地）〕编辑任务弹窗的占位选项 `请选择 agent（当前指派的智能体所属插件已停用）`；agent 工具 `list_delegation_targets` 滤空后的提示语 `本工作空间的 agent 成员都不可用（所属插件已停用），无法本机指派 assigneeAgentId` 与 `本工作空间的团队队长都不可用（所属插件已停用），无法本机指派 targetTeamId`（原本就没有成员 / 团队时维持既有那句）。
 
 ### 3.7 界面预览门禁
 
@@ -253,8 +261,8 @@ R8（设计者裁定，可否决）：按 P1 处理。本设计新增七处用�
 
 已知限制（都是既有口径的沿用，写明以免当成遗漏）：
 
-- **暂停范围同手动停止**（R21）：无指派、由它当队长接待的团队任务不随挂起转暂停——回合被打断后任务停在「进行中」，启用后要手动暂停再恢复。`waiting_human` 的任务也不转暂停，停用期间它的请求不能答复（R17），可能等到超时策略生效。
-- **排队中的派发链账本行**：失败原因沿用既有系统触发文案「子 agent 运行时已被系统重启，任务未开始执行（可续派）」。它只按停止类别取常量、不带原因；带上要改 dispatch-registry 的链句柄，本设计不做。链本身的状态标题「被系统中止」是准确的。
+- **暂停范围同手动停止**（R21）：无指派、由它当队长接待的团队任务不随挂起转暂停——回合被打断后任务停在「进行中」，启用后要手动暂停再恢复。`waiting_human` 的任务也不转暂停，停用期间它的请求不能答复（R17），可能等到超时策略生效。〔已就地修订——实施结果（Task 6 / Task 7 评审）〕「可能等到超时策略生效」不准确：`answerHuman` 的闸对三类请求、全部调用方一律生效，超时清扫器的 `deny_and_wrap` 自动拒绝经 `answerHuman` 同样被拒——请求保持 pending、清扫器每 60 秒留一条 warn，直到插件重新启用；`fail` / `cancel` 类策略不经 `answerHuman`，照常生效。跨节点代答被拒时事件丢弃、远端无反馈。详见附录 B。
+- **排队中的派发链账本行**：失败原因沿用既有系统触发文案「子 agent 运行时已被系统重启，任务未开始执行（可续派）」。它只按停止类别取常量、不带原因；带上要改 dispatch-registry 的链句柄，本设计不做。链本身的状态标题「被系统中止」是准确的。〔实施确认〕挂起方向维持本条（回执换挂起文案、账本行原因不动）；同族的一处——派发路由窗口里 `projectChainSettledDuringRoute` 对挂起的排队链同样写「已被系统重启…」，见附录 B。
 - **委派进站被拒的文案**：沿用既有的「找不到智能体」那句，不细化成「所属插件已停用」。
 
 反目标（做到任何一条就是把设计改回去）：
@@ -298,17 +306,17 @@ R8（设计者裁定，可否决）：按 P1 处理。本设计新增七处用�
 | 25 | 资源库·插件详情「提供的能力」（`plugin/inventory.ts`、`ResourceDetail`） | 资源目录页 | 改：四组不过滤 + 停用提示行（R7） | 同左 | — | 改 |
 | 26 | 资源库·插件智能体卡片：徽标、「配置」按钮 | 资源目录页 | 不改：徽标已有；配置（模型绑定）允许 | 同左 | — | 不改 |
 | 27 | 「添加智能体到工作空间」`AddAgentDialog` | 选择器候选 | 改：不列（R6） | 同左 | 不改 | 改 |
-| 28 | 成员卡片 `agent/MembersPanel.tsx` | 编辑器·管理 | 改：状态胶囊第三态「插件已停用」；启动、设为默认禁用；移除、编辑照常 | 同左 | 不改 | 改 |
+| 28 | 成员卡片 `agent/MembersPanel.tsx` | 编辑器·管理 | 改：状态胶囊第三态「插件已停用」；启动、设为默认禁用；移除、编辑照常 | 同左 | 不改 | 改〔2026-12-06 更正：启动 / 停止按钮**不渲染**，不是禁用；「设为默认」才是渲染并禁用〕 |
 | 29 | 成员编辑 `MemberEditDialog.tsx:204` | 编辑器 | 改：不可用时不给「保存后重启」 | 同左 | 不改 | 改 |
 | 30 | 协作会话 `im/CollabSessionDialog.tsx` | 选择器候选 | 改：成员候选不列；团队候选照列，队长不可用的团队由主进程拒绝并显示原因 | 同左 | 不改 | 改 |
-| 31 | 团队 `agent/TeamDialog.tsx`、`agent/TeamsPanel.tsx` | 选择器候选 + 管理 | 改：成员 / 队长候选不列；团队成员与队长标「插件已停用」 | 同左 | 不改 | 改 |
+| 31 | 团队 `agent/TeamDialog.tsx`、`agent/TeamsPanel.tsx` | 选择器候选 + 管理 | 改：成员 / 队长候选不列；团队成员与队长标「插件已停用」 | 同左 | 不改 | 改〔2026-12-06 负责人规则：`TeamDialog` 里不可用的成员整行不出现——**含已经在团队里的**（新建与编辑共用同一段候选行）；保存不移出被隐藏的成员、现任队长不变（`selected` / `leaderId` 初值不按可见候选清洗）；队长皇冠的自动回落跳过不可用成员；停用期间没有界面路径移出它——负责人定「不补入口」（附录 B）；`TeamsPanel` 的标记经 `UnavailableMemberTag`〕 |
 | 32 | 默认智能体 `im/DefaultAgentPickerDialog.tsx` | 选择器候选 | 改：不列 | 同左 | 不改 | 改 |
 | 33 | 会话成员面板 `im/MembersPanel.tsx` | 编辑器·管理 | 改：徽标「插件已停用」取代在线 / 离线 | 同左 | 不改 | 改 |
 | 34 | @ 菜单 `im/MentionInput.tsx:486` | 命令引用入口 | 改：不列 | 同左 | 不改 | 改 |
-| 35 | 会话输入框只读态 `im/MentionInput.tsx:1089` | 命令引用入口 | 改：按原因给提示文案（R10） | 同左 | 改：既有「成员全部移出」文案不变 | 改 |
-| 36 | 看板：`TaskBoardView` 派生的指派选项（→ 工具栏、侧栏、建任务 / 改任务 / 指派弹窗） | 选择器候选 | 改：指派候选不列；编辑任务的下拉里当前值不可用时保留为禁用选项并标记，不悄悄清掉 | 改：已指派任务在编辑弹窗里看得到原因 | 不改 | 改 |
+| 35 | 会话输入框只读态 `im/MentionInput.tsx:1089` | 命令引用入口 | 改：按原因给提示文案（R10） | 同左 | 改：既有「成员全部移出」文案不变 | 改〔2026-12-06 追加（Task 5 评审发现的计划缺口）：另加**发送失败提示**——发送被主进程拒绝（任何原因）时输入框上方显示主进程原话（经 `ipcErrorMessage` 剥 IPC 前缀），不自动消失，下一次真正发出的发送时清、切换会话时清；只读原因记在 `session.store` 的 `activeSessionReadOnlyReason`（取 `'empty'` 或 `'unavailable'`），与只读布尔同处、看同一份成员算出〕 |
+| 36 | 看板：`TaskBoardView` 派生的指派选项（→ 工具栏、侧栏、建任务 / 改任务 / 指派弹窗） | 选择器候选 | 改：指派候选不列；编辑任务的下拉里当前值不可用时保留为禁用选项并标记，不悄悄清掉 | 改：已指派任务在编辑弹窗里看得到原因 | 不改 | 改〔2026-12-06 更正两处。① 事实：只有工具栏筛选由 `TaskBoardView` 派生；新建任务 / 编辑任务 / 指派并放入队列三个弹窗各自直连 `ipc.agent.listMembers`，「侧栏」没有智能体选项——四处都要过滤（`im/CreateTaskDialog`、`task-board/EditTaskDialog`、`task-board/AssignTargetDialog`、`task-board/TaskBoardView`）。② 画法作废：「保留为禁用选项并标记」换成中性占位选项 `请选择 agent（当前指派的智能体所属插件已停用）`——`value` = 当前指派 id、`disabled`、不带名字；不动它保存则指派不变；当前指派是已不存在的成员时不显示占位〕 |
 | 37 | 看板卡片与任务详情的执行者（`BoardCard.tsx:207`、`TaskDetailPanel`） | 编辑器·管理 | 改：标「插件已停用」 | 同左 | 不改 | 改 |
-| 38 | `/` 技能菜单、成员编辑与智能体配置里的 MCP / 技能页签、团队能力选择器 | 命令引用入口 + 编辑器 | 不改：10-21 已按 `pluginDisabled` 过滤，本次状态不涉及 | 不改 | 不改 | 不改 |
+| 38 | `/` 技能菜单、成员编辑与智能体配置里的 MCP / 技能页签、团队能力选择器 | 命令引用入口 + 编辑器 | 不改：10-21 已按 `pluginDisabled` 过滤，本次状态不涉及 | 不改 | 不改 | 不改〔2026-12-06：按负责人规则列为**回归确认项**——真机验收 T15 / T16 / T42 确认停用期间不列；规则原文见 §3.4〕 |
 | 39 | 引导（onboarding）里的智能体选择（`onboarding/ManualAgentStep.tsx:35`） | 选择器候选 | 不改：数据源是 `resource.listBuiltinPresets('agent')`，只有系统预置，不含插件智能体 | — | 不改 | 不改 |
 | 40 | 设置页「插件」分区 `PluginSettings` | 设置 | 不改（§3.5 第 4 条） | 不改 | — | 不改 |
 | 41 | 其它名字反查：`renderer/src/lib/useBotNames.ts`、`workspace/BrowserSidebar.tsx:61`（浏览器标签归属名） | 数据通路·反查 | **不改**（R6 反查类） | 同左 | 不改 | 不改 |
@@ -354,7 +362,7 @@ R8（设计者裁定，可否决）：按 P1 处理。本设计新增七处用�
 **electron**
 
 1. 判定函数：插件智能体启用 / 停用 / 无行、非插件定义、畸形 id；非插件定义不触库。
-2. `rowToMember` / `getSessionMembersInfo` / `listAgentDefinitions(wsId)` 带 `unavailableReason`；不传工作空间时定义恒 null。
+2. `rowToMember` / `getSessionMembersInfo` / `listAgentDefinitions(wsId)` 带 `unavailableReason`；不传工作空间时定义恒 null。〔2026-12-05 勘误：不传工作空间时**不附该字段**（`undefined`，视为可用），不是 `null`——见 §3.2〕
 3. 四条拉起路径对不可用成员都抛总闸错误；开机恢复跳过并记 info；注册时复核——过闸 → suspend → 注册 → 抛错且注册表无该键。
 4. 各入口拒绝且**零副作用**（断言没有新行写入）：`agent:addMember`（不写模型绑定、不写成员行）、`agent:assign`、`agent:start`、`workspace:setDefaultAgent`、`createCollabSession` 三种目标、`createQuickSession` 抛 `NoDefaultAgentError`、`team:create` / `addMember` / `setLeader`、`opAddMember`、`opCreateTeam`、任务写入口、`startTaskAndKickoff` 与 `resumePausedTask`（不建执行会话、不改状态、不开 run）、`answerHuman`（请求保持 pending）、委派进站解析返回 null。
 5. `createCollabSession` 的 team 目标：队长不可用拒绝；非队长不可用剔除后建。
@@ -364,7 +372,7 @@ R8（设计者裁定，可否决）：按 P1 处理。本设计新增七处用�
 9. `sendUserMessage`：目标不可用的用户消息不落库并抛错；kickoff 不派发不抛；无队长会话行为不变；只读判定。
 10. `opList`、`list_delegation_targets`、节点查看不列；节点快照不变。
 11. 服务层原语无闸：`addMember` / `createTeam` 对不可用成员照常成功。
-12. `getPluginDetail` 四组都不按启停过滤。
+12. `getPluginDetail` 四组都不按启停过滤。〔2026-12-06 补：装配收窄到被查看的那一个插件（opts 带 `pluginId`），用例锁「查看 A 的详情不加载 B 的工具模块」〕
 13. `AgentUnavailableError` → 失败气泡标题切换；其它错误的标题与正文逐字不变。
 14. 安装 / 重装链启用后调用启用方向的收尾（`notifyExecutor` + 广播）。
 
@@ -372,7 +380,7 @@ R8（设计者裁定，可否决）：按 P1 处理。本设计新增七处用�
 
 15. 资源库：活动工作空间变化触发 `load`，调用时带新的 `workspaceId`；连切两次只有最后一次落地；无活动工作空间不拉。
 16. `member-status` helper 与源码读取型锁（`.lastRunning` 允许清单）。
-17. 候选类不列（`AddAgentDialog`、`CollabSessionDialog`、`TeamDialog`、`DefaultAgentPickerDialog`、看板指派选项）；管理类标记与禁用（成员卡片、会话成员面板、看板卡片、团队成员）；@ 菜单；只读提示文案；编辑任务下拉保留禁用选项。
+17. 候选类不列（`AddAgentDialog`、`CollabSessionDialog`、`TeamDialog`、`DefaultAgentPickerDialog`、看板指派选项）；管理类标记与禁用（成员卡片、会话成员面板、看板卡片、团队成员）；@ 菜单；只读提示文案；编辑任务下拉保留禁用选项。〔2026-12-06 作废末句「编辑任务下拉保留禁用选项」——回归锁改为「中性占位选项 + 不动它保存指派不变」；看板指派的锁覆盖四个选择点（工具栏筛选 + 新建 / 编辑 / 指派三个弹窗）；另加发送失败提示与 `activeSessionReadOnlyReason` 的锁〕
 18. 插件源卡片停用时不显示「已安装」；插件详情提示行。
 19. `session:listChanged` 后重拉当前会话成员与 agent 成员。
 20. 契约测试：`sessionMembersReadOnly` 与主进程源码对齐；`unavailableReason` 字段形状。
@@ -382,6 +390,7 @@ R8（设计者裁定，可否决）：按 P1 处理。本设计新增七处用�
 - 存量：一个已装插件（带智能体）在两个工作空间里启停不同——停用的那个：成员卡片标记、启动被拒、会话里发消息被拒且不落库、派发工具里没有它、已指派任务等待、手动启动与恢复被拒、答复它的提问卡被拒；重新启用后恢复。
 - builtin：山海小队 / `general-assistant` 在上述操作前后行为一致。
 - 资源库：插件页开着在两个工作空间之间切换，开关与徽标跟随；在「其实已停用」的工作空间里点一次开关即启用。
+- 〔验收结果 2026-12-06〕42 个测试点，pass 37 / fail 2 / n-a 3。fail 的两条：**D1**——默认智能体所属插件停用时，「选择默认会话智能体」弹窗取消后每次重进会话视图都重弹（P2；已修：`session.store` 增 `clearNeedsDefaultAgent`，选择弹窗取消时复位标志，提交 `69c42591`；修复只有单测钉住，未重起实例做真机复验）；**D2**——看板卡片与任务详情里超长执行者名被标记挤成窄列多行（P3；记已知限制，待负责人定改法，见附录 B）。n-a 的三处：T30 / T31（「标签全关不重拉」「工作空间列表晚到时自动补拉」是不可观察的内部行为，引 `renderer/src/stores/resource.store.test.ts` 的单测）、T40（§3.6 的六句文案在界面上构造不出来，靠 electron 单测）。报告 `.omo/qa-reports/2026-12-05-plugin-master-switch-agents/report.md`（gitignored，随 worktree）；消费面矩阵 `.omo/feature-matrices/2026-12-05-plugin-master-switch-agents.md` 的 W5 已按验收回填。
 
 ## 9. 裁定清单
 
@@ -452,3 +461,88 @@ R8（设计者裁定，可否决）：按 P1 处理。本设计新增七处用�
 - `docs/specs/2026-12-02-warm-pool-config-generation-design.md` —— 启停改池内重配置（本设计在它前面挂一个阶段零，顺序不变）
 - `docs/specs/2026-11-29-dispatch-chain-off-task-board-design.md` §5.3 —— 「标记 + 执行体校验」的先例
 - `docs/specs/2026-12-01-team-scoped-capabilities-design.md` —— `stopAgentRuntime` 的目标判别联合
+
+## 附录 A 实施期修订与勘误（2026-12-05 / 06）
+
+实施期改变了本设计或实施计划字面的裁定、修订与勘误，逐条对应 SDD 台账 `.superpowers/sdd/2026-12-05-plugin-master-switch-agents/progress.md`（gitignored，随 worktree）。正文已加注的位置标「就地加注」；编号 A1–A35 只在本附录内使用。
+
+### A.1 判定与契约
+
+- **A1〔修订〕表存在判定收口为 `storage/db.ts` 的 `tableExists(name)`**：只有 `sqlite_master` 明确说没有这张表才 false，其余错误一律 true。`definition-availability.ts`、`runtime-roles.ts`（原 `tasksTablePresent`）、`runtime-scope.ts`（原 `sessionsTablePresent`）三份只差表名的逐字副本合一——计划 Task 1 Step 3「写法抄 `tasksTablePresent`」随之失效；§3.1「只依赖 `plugin/registry` 与 `storage/db`」不变。连带：`runtime-roles-db-open-fault.test.ts` 整体 mock `storage/db` 的工厂补 `tableExists`，原「库本身打不开 → 照常抛」用例改用真实打不开的库。（来源：Task 1 评审 Important + 修复轮 1；提交 `a913f29d`）
+- **A2〔勘误〕定义清单不传工作空间时不附 `unavailableReason`**（`undefined`，视为可用），不是 §3.2 表里原写的「恒为 null」；以计划为准，§3.2 与 §8 第 2 条已就地加注。三处契约字段都是**可选**字段（§3.2 正文已注）。（来源：Task 1；docs 提交 `4bd8690f`）
+- **A3〔修订〕`unavailableReason` 的契约测试补强为逐接口比对**：`AgentDefinition` / `WorkspaceAgentMember` / `SessionMemberInfo` 三处，每边恰好一处、主进程值 === 渲染层值——任务书原底线「形状串在文件里出现过」对逐接口的单边漂移不会红。成员在线态锁（§3.4）改按 UTF-16 码元抹注释后再统计，允许清单落定为**空**（Task 13 / 14 逐个清零），豁免文件只有 `ipc/types.d.ts` 与 `lib/member-status.ts`。（来源：Task 10 评审 Important ×2 + 修复轮 1；提交 `7abd8aca`）
+
+### A.2 生效层（主进程）
+
+- **A4〔修订〕`writeSpawnFailureBubble` 实际有三处调用**，第三处传的是说明文字：签名改为 `(input, err)` 后对字符串走 `String(err)`、标题走旧文案，行为等价。开机恢复的过滤层用 `memberUnavailableReason(member.instanceId)` 现算，没用清单已附带的字段。（来源：Task 3；提交 `ec55fc49`）
+- **A5〔新增〕委派进站的 `startTurn`（`hub/delegation-ports.ts`）在 `sendUserMessage` 返回 `readOnly` 时抛错**，交给既有的退避重试 / 上报失败机制——堵「建会与首回合之间插件被停用」的窄窗口，顺带让存量同形的「无队长会话 kickoff 永无回合」在「会话没有可用成员」时也被接住。（来源：Task 5 评审裁定，Task 8 落地；提交 `fa52e523`）
+- **A6〔勘误〕人工答复投递不经过 `sendUserMessage`**（`task/human-answer-inject.ts` 直接调 `router.routeUserChat`）——`answerHuman` 的首行闸是唯一守卫；另两处直调 `routeUserChat` 的入口（启动期补派发、跨节点远端介入）由拉起总闸 + 按错误类型换标题的气泡覆盖。（来源：Task 5 派发更正）
+- **A7〔修订〕`assertTaskReceptionAvailable` 对不存在的任务行不抛**，交给调用方既有的「任务不存在」报错路径。（来源：预检裁定 3）
+- **A8〔裁定〕接待者按 §3.3(e) 三选一取不到时不拦**：「只带来源会话、没有委派目标」的任务手动启动 / 恢复**不拦**，不加第 4 级回落；恢复团队任务时闸读**现任**队长、kickoff 去执行会话的队长快照。两条记入附录 B。（来源：Task 6 评审两条 Ruling）
+- **A9〔勘误〕§5「可能等到超时策略生效」不准确**：`answerHuman` 的闸对三类请求、全部调用方一律生效，超时清扫器的 `deny_and_wrap` 经 `answerHuman` 同样被拒；`fail` / `cancel` 类不经 `answerHuman`，照常生效。§5 已就地加注。（来源：Task 6 / Task 7 评审）
+- **A10〔修订〕`task:resume` 对 `assigned` / `session_queued` 的任务补拒绝**（`…启用插件后再恢复`，调 `resumeTask` 之前）——用户显式点「恢复」是明确动作，按 R20「和其它入口一样先拒绝」；执行器的自动放行路径不变（仍是原地等待）。（来源：Task 6 评审裁定，Task 7 落地；提交 `a09def56`）
+- **A11〔修订〕`task:update` 只在补丁值与任务行现值不同时校验**（`assertUpdatedAssignTargetsAvailable`）：原样回传不算新指派，清空照旧不校验——渲染层编辑弹窗每次保存都原样回传三列目标，按字面校验会让「已指派给不可用智能体的存量任务」在停用期间连标题都改不了。（来源：Task 7 开工前裁定；提交 `a09def56`）
+- **A12〔修订〕带跨节点路由（`routing` 的 `mode` 为 `group` / `node`）的任务不做本地接待者校验**（`create_task` / `createTaskFromForm` / `task:update` 三处）——跨节点任务不在本机执行；`create_task` 的闸排在入参归一之后、既有互斥校验之后。修复轮把跳过条件改为按**补丁之后**的实际 `routing` 判（外派行改回本机时不再被跳过）。（来源：Task 7 裁定 ×2 + 修复轮 1；提交 `a09def56`、`9d9d0898`）
+- **A13〔新增〕agent 工具 `list_delegation_targets` 滤空后的提示语如实**：原本有成员、过滤后为空时写「本工作空间的 agent 成员都不可用（所属插件已停用），无法本机指派 assigneeAgentId」，团队队长都不可用时写「本工作空间的团队队长都不可用（所属插件已停用），无法本机指派 targetTeamId」；原本就没有成员 / 团队时维持既有那句（原句「暂无」对 agent 是误导——它区分「没有」与「查询失败」）。文案见 §3.6 表后的加注。（来源：Task 7 裁定 ×2；提交 `a09def56`、`af4fda67`）
+- **A14〔修订〕委派进站解析改「先滤后找」**：同 slug / 同名的两个成员里一个不可用时，解析落在可用的那个上（任务书字面是「命中不可用 → null」）。（来源：Task 8；提交 `fa52e523`）
+- **A15〔确认〕停用 / 启用处置按 §3.3(f) 落地**：`suspendAgentRuntime` 与成员级停止共用抽出的三步 `runMemberStopSteps`——`afterDestroy` 只有成员级停止传（写 `last_running = 0`），挂起不传，结构上写不到在线意图；止损回执与暂停原因的挂起变体只认「系统触发 + `suspended`」；启用方向的收尾 `releasePluginAgents`（`notifyExecutor()` + 广播）有三个写入点——`plugin:setEnabled` 与镜像启停 `rebuildAfterPluginEnablement` 经 `rebuildWorkspaceRuntimes({ pluginAgents: 'release' })`、安装 / 重装链直接调；阶段零单个成员挂起失败只记 warn、继续其余成员（与重配置循环同款）。（来源：Task 9；提交 `af5e7f41`）
+- **A16〔修订〕重配置循环「跳过不可用成员」不分启停方向一律生效**（§3.3(f) 原文只写在停用方向）——防御性过滤：稳态下不可用成员没有活作用域、重配置本是空操作，跳过不改变任何可观测行为。（来源：Task 9；提交 `d8f5eab6`）
+- **A17〔确认〕启用方向不主动重建被挂起成员的运行时**（等下一次拉起或开机，首次使用有冷启动）——§3.3(f) 原文；已暂停的任务不自动续跑（R5）。（来源：Task 9）
+- **A18〔§11 开放问题的答复〕`task/reception.ts` 与 `task/resume.ts` 的「决议执行 agent」不能共用前两级**：后者语义不完全一致（`resolveAssignmentId` 指派了就原样返回、不看成员行在不在），没有直接替换。（来源：Task 6）
+
+### A.3 界面（渲染层）
+
+- **A19〔新增〕发送失败提示**：「发消息被拒」的文案原本到不了用户眼前（`MentionInput` 的 catch 只把草稿放回输入框，存量的发送失败同样被静默吞掉）——计划漏列的消费面。改为任何发送失败都在输入框上方显示主进程原话；不自动消失，在「真正发出的那次发送」清（过空正文 / 命令执行中两个守卫之后，与 `commandHint` 同一清理点）、切换会话清。§3.4 已加注。（来源：Task 5 评审裁定 → Task 11 预览第 ⑧ 项 → Task 14；提交 `286edefe`）
+- **A20〔预览门禁结论〕**（负责人 2026-12-06 确认「按预览落码」）：① 新标记统一 warning 档（底 `bg-status-warning-tint`、字 `text-status-warning`），不改对比度；② 插件详情提示行放在「状态」段之后、「配置预览」段之前；③ 资源卡片的「插件已停用」由中性灰统一成 warning 色；④ 智能体配置详情面板里「已启用」的 MCP / 技能卡片保持现状（不在本次范围）。定值清单 `.superpowers/sdd/2026-12-05-plugin-master-switch-agents/task-11-preview-values.md`（五种形状与逐处定值；预览 `.omo/previews/2026-12-05-plugin-master-switch-agents.html`，gitignored）。（来源：Task 11）
+- **A21〔负责人规则，升格〕**§3.4 通则的「候选类不列」升格为覆盖 @、下拉、列表全部选择类界面的硬规则（含技能 / MCP）：一律不列已停用插件的智能体 / 技能 / MCP，不做成禁用项、不带标记；管理面保留并统一 warning 色标记。原文与落地口径见 §3.4 的加注；§6 行 38 随之列为回归确认项。（来源：Task 11）
+- **A22〔修订〕编辑任务弹窗的画法作废**：§6 行 36 与计划 Review Focus 第 5 条的「保留为禁用选项并标记」换成中性占位选项 `请选择 agent（当前指派的智能体所属插件已停用）`（`value` = 当前指派 id、`disabled`、不带名字，排在最前）；不动它直接保存则指派**不变**（配合 A11），选别的成员才改；选占位之后的「请选择 agent」再保存**被表单校验拦下**（既有行为——取消指派要把委派目标类型改成「不指派」）；当前指派是已不存在的成员时不显示占位。「不悄悄清掉」的意图不变。（来源：Task 11 裁定 + 更正，Task 14 落地；提交 `286edefe`）
+- **A23〔修订〕编辑团队弹窗（`TeamDialog`）隐藏不可用成员的保存语义**：不可用的成员整行不出现（含已在团队里的）；过滤只在渲染层——`selected` 初值仍取自 `editing.members` 的全部 id，保存走既有 diff，被隐藏的成员**不会被移出**、它是现任队长时队长不变；队长皇冠的自动回落（`toggleMember`）跳过不可用成员，没有可用的已选成员则置空（交给既有校验）；「至少选择 2 名团队成员」的校验数的是 `selected.size`，含被隐藏的成员。**禁止**把 `selected` 按可见候选「清洗」。（来源：Task 11 裁定，Task 13 落地；提交 `e92db031`）
+- **A24〔新增〕行内标记抽成展示组件 `UnavailableMemberTag`**（形状 C：看板卡片、任务详情、团队面板的成员与队长 chip 共用——同一句话不要有两种样子，逐字复制三份类名会漂移）；成员卡片的启动 / 停止按钮**不渲染**，不是禁用。计划 Task 13 / 14 的两个文件清单里都没有这个组件文件。（来源：Task 11 裁定，Task 13 / 14 落地；提交 `e92db031`、`286edefe`）
+- **A25〔修订〕各弹窗空态按过滤后的可用列表判、不新增文案**：`AddAgentDialog` 可用定义为 0 → 「暂无可用智能体定义」，否则「所有智能体均已加入本工作空间」（两句都是既有文案，在该角落字面成立）；`TeamDialog`、`CollabSessionDialog` 的空态条件同改；`DefaultAgentPickerDialog`「仅一名成员时自动选中」按可用列表判。成员有但全部不可用时，建团队 / 创建协作会话 / 选择默认智能体三个弹窗的空态句字面不准——§3.6 的待定项（附录 B）。（来源：Task 11 裁定，Task 13 落地；提交 `e92db031`）
+- **A26〔勘误〕§6 行 36 的事实**：只有工具栏筛选由 `TaskBoardView` 派生，新建任务 / 编辑任务 / 指派并放入队列三个弹窗各自直连 `ipc.agent.listMembers`，「侧栏」没有智能体选项——计划 Task 14 的文件清单随之追加 `im/CreateTaskDialog` 与 `task-board/AssignTargetDialog`（按原计划落码，两个弹窗的「委派目标」下拉仍会列出已停用插件的智能体，直接违反负责人规则）。（来源：Task 11 读码核实，Task 14 落地；提交 `286edefe`）
+- **A27〔新增〕只读原因落成 `session.store` 的 `activeSessionReadOnlyReason`**（`'empty' | 'unavailable'`）：与只读布尔在同一处、看同一份成员算出（`selectSession` 乐观、`loadMembers` 权威、`reset`），写点四处成对；`MentionInput` 只读它选文案，没有第二份「是否只读」。（来源：Task 14；提交 `286edefe`）
+- **A28〔修订〕评审后跟进三项**：① 新建任务弹窗预填的指派对象不可用（或已不存在）时回落为「未指派」（`assigneeAgentId` 置 null、`targetKind` 置 `'none'`；候选到货后只回落「来自预填、用户未动」的值；不加占位、不新增文案——新建弹窗没有「当前指派」要保留）；② 看板工具栏选中的筛选值不在选项里时按「全部 agent」生效并复位（派生值，首帧不误复位）；③ 发送后主进程返回 `readOnly === true` 时追加一次 `loadMembers`（带同会话条件），让原因与布尔同步。（来源：Task 14 评审后跟进；提交 `b9950493`、`d60f2cfa`）
+
+### A.4 资源库
+
+- **A29〔修订〕`getPluginDetail` 的装配范围收窄到被查看的那一个插件**：`listAssembledToolDefs` / `buildPluginToolRefs` 的 opts 多了 `pluginId`，`getPluginDetail` 传 `{ includeDisabledPlugins: true, pluginId }`——计划 Task 12 的 Produces 仍是单选项签名，已失效。不传 opts 的调用一个没动，另有调用点允许清单锁（`electron/tests/plugin/tool-catalog.test.ts`，尽力而为——只认裸函数名与字面量实参）。首版先装配全部可解析插件再按 `pluginId` 过滤：打开任何一个插件的详情都会加载工作空间里每一个已停用插件的工具模块，而设计 R7 只要求被查看的那一个四组照列。§3.5 已就地加注。（来源：Task 12 评审 Important + Ruling，修复轮 1；提交 `ca88e1c8`）
+- **A30〔修订〕插件详情提示行的位置以已确认的预览为准**：「状态」段之后、「配置预览」段之前。控制器派发说明里的「『提供的能力』正前方」没核到「配置预览」块排在插件分支之前——错在派发说明，实现者按说明落码并如实报出不一致。（来源：Task 12 评审前裁定；提交 `cebd7207`）
+- **A31〔修订〕资源卡片「插件已停用」胶囊的文案改用 `UNAVAILABLE_LABEL`**（定值清单「各处不写字面量」）并统一成 warning 色；`ResourceDetail` 状态段的既有徽标不动（不在本次改动内）。（来源：Task 12；提交 `cebd7207`）
+- **A32〔确认〕切工作空间重拉按 R14 落在 store**：幂等订阅入口 `initWorkspaceSync`，`loadSeq` 丢弃过期响应；订阅是进程级的——进过一次资源库后每次切换工作空间都会发一次 `resource:list`（与 R14「订阅常驻」一致）。（来源：Task 2；提交 `019d41c1`）
+
+### A.5 收尾（Task 15）
+
+- **A33〔修订〕执行次序**：计划写的是「全量门禁 → 整分支评审 → 真机验收 → 文档」，改为「真机验收 →（验收发现的缺陷：一个修复者 + 一次限定复审）→ 全量门禁 → 文档提交 → 整分支评审（连同文档与验收后的修正一起看，带上台账全部遗留小项分诊）→ 至多一轮修复波 + 一次限定复审 → 最终全量门禁 → 收尾」——整分支评审若排在文档与验收修正之前，那些提交就没人整体看过；每个任务已各自跑过门禁，单独前置一次全量是重复劳动。计划原文的步骤编号不改。（来源：Task 15 Ruling）
+- **A34〔修订〕全量取数方式**：`npx pnpm@9.0.0 test`（两个 workspace 并行）在 8 核机上持续超额订阅，负载敏感的 `electron/tests/sandbox/process-registry.test.ts`「kill by port」10 秒预算被吃掉、连红两次（该文件与沙箱代码在本分支零改动，单跑 3 次全过）——取数改成两个 workspace 依次各跑一遍，汇总行按两遍分别记数；不改与本分支无关的测试。（来源：Task 15；见 AGENTS.md「常见陷阱」）
+- **A35〔验收缺陷 D1 的修复〕**工作空间默认智能体所属插件停用时，点「快速会话」弹出「选择默认会话智能体」、取消后每次重进会话视图都重弹——机制既有（`SessionSidebarHeader` 的挂载效应只看 `needsDefaultAgent`，标志只在下一次 `createQuickSession` 开头复位），本设计把「默认智能体不可用」变成常态场景。修法：`session.store` 增 `clearNeedsDefaultAgent`，选择弹窗取消（`onClose`）时复位；不改 `handlePickerContinue` 与 `RoomList` 的本地态弹窗，不新增文案。修复只有单测钉住，未重起实例做真机复验。（来源：Task 15 Ruling + 修复轮；提交 `69c42591`）
+
+## 附录 B 已知限制（实施后）
+
+只收 §5 正文之外、实施后新增或确认的限制——§5 的三条已知限制与非目标仍然有效，不重复。条目取自 SDD 台账与真机验收报告截至文档提交（2026-12-07）时的记录；整分支评审后的修复波若处置了其中某条，以台账与 `git log` 为准。
+
+### B.1 待负责人定（尚未裁定）
+
+- **B1 空态文案**：工作空间**有成员但全部不可用**时，建团队 / 编辑团队（`TeamDialog`）、创建协作会话（`CollabSessionDialog`）、选择默认智能体（`DefaultAgentPickerDialog`）三个弹窗显示的是既有空态句「当前工作空间暂无智能体成员…」——字面不准。新增用户可见文案须负责人确认，建议文案见 §3.6 的待定项；点头前维持现状。（来源：Task 13 评审 Important）
+- **B2 超长执行者名**：看板卡片与任务详情里，超长执行者名（验收夹具 39 字）被不收缩的标记挤成窄列多行——卡片执行者行高 115.5px、名字 66px 宽 7 行（无标记时行高 66px、名字 132px 宽 4 行），任务详情 6 行 96px；不溢出、不跟错人，极短名正常。实现与已确认的定值一致（形状 C 的 `shrink-0 whitespace-nowrap`），定值清单没给超长名的折行策略；改法是视觉取舍（执行者名单行截断 + `title` 全名，或标记另起一行跟在截断名之后），按预览门禁不擅自从已确认的定值里改——要改先改预览、重出定值清单。（来源：真机验收 D2，P3；Task 15 Ruling）
+
+### B.2 负责人已定、不补
+
+- **B3 停用期间没有界面路径能移出团队里的不可用成员**：`TeamDialog` 的编辑态不列它，而 `removeTeamMember` 在渲染层只有这一个调用点，团队面板的团队卡片只有「编辑 / 删除」。负责人 2026-12-06 定「不补入口」。出路：启用插件后在编辑团队里取消勾选——注意启用会恢复该成员的运行时、并放行指派给它的等待任务。被隐藏的成员是现任队长时，从该团队建会话会被拒（队长不可用），直到换队长。（来源：Task 11 更正 + 用户确认）
+
+### B.3 实施确认的限制
+
+- **B4 打开一个已停用插件自己的详情时，主进程会加载它自己的工具模块**（只为取名字与描述）——设计 R7「四组照列」的必然后果，已收窄到被查看的那一个（A29）；「装了即信」模型下与启用插件同一口径。（来源：Task 12）
+- **B5 人工答复的闸对全部调用方生效的连带**：① 超时清扫器的 `deny_and_wrap` 自动拒绝经 `answerHuman` 同样被拒——请求保持 pending、清扫器每 60 秒留一条 warn（逐行 catch，不饿死其他行），直到插件重新启用；② 跨节点代答被拒时事件丢弃、远端无反馈。（来源：Task 6 评审）
+- **B6 接待者三选一取不到时不拦**：「只带来源会话、没有委派目标」的任务，手动启动 / 恢复不拦，转 `in_progress` 后 kickoff 无人接收——这类行只能来自存量或绕过入口的写法（执行器对它本就判「任务无委派目标，无法自动执行」），可手动暂停、启用插件后恢复。恢复团队任务时闸读现任队长、kickoff 去执行会话的队长快照，换过队长后可能不同。（来源：Task 6 评审）
+- **B7 冲突处理 `preempt` / `fork`（`task/conflict-executor.ts`）直接 `startTask`、不经接待者闸**——窗口是「消息通过之后、用户点选之前插件被停用」。（来源：Task 6 评审）
+- **B8 排队链账本行的失败原因**：挂起的排队链回执已是挂起文案，账本行仍是「已被系统重启…」（§5 已有，维持）；同族确认——派发路由窗口里 `projectChainSettledDuringRoute` 对挂起的排队链同样写「已被系统重启…」。（来源：Task 9 评审）
+- **B9 挂起失败路径下在途链不落定**：`destroyTaskDrivenRuntime` 抛错时 `notifyAgentStopped` 被跳过，在途派发链留给 sweepDead 按心跳超时判死——成员级停止今天也是同一次序（既有）。（来源：Task 9 评审）
+- **B10 委派进站的续传路径不在 `readOnly` 判定的覆盖内**（既有，不是本次引入）：`startTurnWithRetry`（`hub/delegation-runner.ts`）不带 mention、不经 `startTurn`——团队会话队长不可用、另有可用成员时仍会落库后永无回合；三次退避后上报 `resume_boot_timeout:…请重启本节点`，真实原因是插件已停用。补法（`sendUserMessage` 返回「是否真的派发」）要改 `im/session-service.ts` 的返回形状，留待后续。（来源：Task 8 评审）
+- **B11 弹窗开着期间成员变成不可用**（例如在别处停用插件）：选择类弹窗里已选项不自清，提交时由主进程入口闸拒绝并显示原因。（来源：Task 13）
+- **B12 懒拉起路径的原因文案**：闸在 `buildSpawnOpts` 首行，但懒拉起路径（`ensureMemberRuntime` → `buildMemberRuntimeOpts`）先做供应商 / 密钥检查——「插件已停用且密钥缺失」的成员拿到的仍是「模型服务不可用」文案（注册时复核仍会拦住，只是原因说不准）；手动启动的入口闸在 handler 首行，文案准确。（来源：Task 3 评审，计划层面）
+
+### B.4 既有 / 范围外问题（实施与验收中发现，未在本分支修）
+
+- **B13 发送在途切走会话**（既有）：① 失败回包后 `MentionInput` 仍把**上一个会话**的草稿写回当前编辑器（提示已按会话键控，草稿恢复没有）；② `session.store` 发送后按主进程返回值只翻只读布尔，旧会话回的 `true` 会写到新会话上——落到可写会话上会让编辑面一直禁用到下一次 `loadMembers`；③ `loadMembers` 的回包没有「已切走会话」守卫——重拉在途时切走会话仍可能把旧会话成员落到新会话（窗口一次 IPC 往返）；同根的既有闪现：会话列表尚未加载时的跨视图跳转会闪「成员已全部移出」直到 `loadMembers` 回包。本分支随评审后跟进补的「发送后只读为真时重拉成员」带同会话条件（只在发起时刻判），在途窗口与既有两处调用同类。（来源：Task 14 评审）
+- **B14 `agent:addMember` / `agent:start` 的模型兜底把写库前的旧 `def` 传给 `buildSpawnOpts`**（存量缺陷，2026-12-05 实现中发现）：兜底已落库却仍报「未配置 modelProviderId」；`addMember` 这条路成员行已写入，重试撞「不可重复添加」。触发面窄（插件安装时没配默认聊天模型、添加时才配了）且可恢复（成员已在，再点启动即可）——记为合入后的跟进修复。（来源：Task 4）
+- **B15 真机验收观察项**（范围外既有）：D3——任务详情标题把自带 `T-` 前缀的任务 id 再套一层 `#T-`，显示成 `#T-T-001`；D4——移出成员后名下任务的 `assignee_agent_id` 不清（`agent/crud.ts`，2026-09-01 起），看板卡片显示裸实例 id、该任务启动时被判目标无效。（来源：真机验收报告 §4）

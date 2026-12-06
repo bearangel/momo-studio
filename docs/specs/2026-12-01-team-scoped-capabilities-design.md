@@ -363,7 +363,7 @@ CREATE INDEX idx_sessions_team ON sessions(team_id);
 
 - **D16 基础作用域的运行键 = `instanceId` 本身**（修订 §4.1 的键形状）。只有团队作用域才带 `@<teamId>`。理由：路由里既有的按实例查找在无团队会话下零改动即正确，团队作用域是纯增量。已就地修订 §4.1。
 - **D17 `create_task` 只在「所在会话挂了团队」时才落 `source_session_id`**（§6.2 第三写入点的收窄）。普通会话维持「新建执行会话」的既有行为——本设计不顺带改变所有 agent 建任务的执行会话选择。锁：`tests/im/session-team-link.test.ts`。
-- **D18 RouterService 对「会话不存在」不回落**（§4.2 原文的落实细节）：`runnerFor` 得 undefined + warn，不静默回落基础作用域；`sessions` 表不存在（只在没跑迁移的测试里出现）视为基础作用域、静默；其他读库故障 stderr 留痕后按「会话不存在」处理（先例 `runtime-roles.ts` 的 `tasksTablePresent`）。附带收紧：`routeDispatch` 的 runner 查找前移到校验之前后，未校验事件不再能触发进程拉起。既有「幽灵会话不阻塞派发」的测试夹具随新语义改为真实会话行。
+- **D18 RouterService 对「会话不存在」不回落**（§4.2 原文的落实细节）：`runnerFor` 得 undefined + warn，不静默回落基础作用域；`sessions` 表不存在（只在没跑迁移的测试里出现）视为基础作用域、静默；其他读库故障 stderr 留痕后按「会话不存在」处理（先例 `runtime-roles.ts` 的 `tasksTablePresent`〔2026-12-07 加注：`tasksTablePresent` 已随分支 `feat/plugin-master-switch-agents` 移除——表存在判定收口为 `storage/db.ts` 的 `tableExists(name)`，`runtime-roles.ts` / `runtime-scope.ts` / `definition-availability.ts` 三处都从它取，见 `docs/specs/2026-12-05-plugin-master-switch-agents-design.md` 附录 A 的 A1；本条其余内容不变〕）。附带收紧：`routeDispatch` 的 runner 查找前移到校验之前后，未校验事件不再能触发进程拉起。既有「幽灵会话不阻塞派发」的测试夹具随新语义改为真实会话行。
 - **〔已作废 2026-12-02，见 12-02 设计〕D14 作用域级换芯只在本作用域自己的归零边沿排干**（修订 §4.6）。任务评审发现：按成员取条目会让同成员其他作用域的归零边沿 mid-turn 杀掉正在跑的团队作用域。
 - **〔已作废 2026-12-02，见 12-02 设计〕D15 已空闲的活作用域立即换芯**（修订 §4.6 / §6.3）。任务评审发现：只登记到归零边沿的话，空闲的团队作用域要等下一次回合结束才换芯，用户加完能力后的第一条消息会落在旧工具面上。
 - **D19 `task/resume.ts` 续跑在执行会话行缺失时回落基础作用域**（`scopeForSession(...) ?? baseScope(...)`，与 §4.2 的「不回落」不对称）。只为保留「无执行会话的任务保持原行为」；只在会话行被删的竞态下可达；整分支评审后补了 `logger.warn` 留痕。
