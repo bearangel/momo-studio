@@ -185,6 +185,33 @@ describe('buildPluginToolRefs', () => {
     expect(buildPluginToolRefs('ws1', { includeDisabled: true }).map((r) => r.pluginId)).toEqual(['cg']);
     expect(buildPluginToolRefs('ws1')).toHaveLength(0);
   });
+
+  // 修复轮 1（评审 Important 1，空输入）：工作空间 id 是空串——缺省口径下谁都没有启停行，
+  // 恒为空；放开启停后照常产出（getPluginDetail 不带工作空间时走的就是这一条）
+  it('空工作空间 id：缺省口径恒为空；includeDisabled 放开后照常产出', () => {
+    const root = mkPluginTree('cg');
+    upsertPlugin(mkRec('cg', root));
+    setPluginEnabled('cg', 'ws1', true);
+    expect(buildPluginToolRefs('')).toHaveLength(0);
+    const refs = buildPluginToolRefs('', { includeDisabled: true });
+    expect(refs.map((r) => r.pluginId)).toEqual(['cg']);
+    expect(refs[0]!.modulePaths).toEqual([path.join(root, 'tools', 'main.js')]);
+  });
+
+  // 修复轮 1（控制器裁定，装配收窄）：opts.pluginId 给了就只装配这一个插件——启停仍由
+  // includeDisabled 决定（收窄本身不放开启停）；不带 pluginId 的缺省口径照旧看全部。
+  it('pluginId：只装配这一个插件（启停仍由 includeDisabled 决定）；不带 pluginId 的缺省口径看全部', () => {
+    upsertPlugin(mkRec('cg', mkPluginTree('cg')));
+    upsertPlugin(mkRec('dg', mkPluginTree('dg')));
+    setPluginEnabled('cg', 'ws1', true); // dg 在 ws1 没有启停行 = 停用
+    const ids = (refs: ReturnType<typeof buildPluginToolRefs>): string[] => refs.map((r) => r.pluginId);
+    expect(ids(buildPluginToolRefs('ws1'))).toEqual(['cg']);
+    expect(ids(buildPluginToolRefs('ws1', { pluginId: 'cg' }))).toEqual(['cg']);
+    expect(buildPluginToolRefs('ws1', { pluginId: 'dg' })).toEqual([]);
+    expect(ids(buildPluginToolRefs('ws1', { includeDisabled: true, pluginId: 'dg' }))).toEqual(['dg']);
+    expect(buildPluginToolRefs('ws1', { includeDisabled: true, pluginId: 'nope' })).toEqual([]);
+    expect(buildPluginToolRefs('ws1', { includeDisabled: true })).toHaveLength(2);
+  });
 });
 
 describe('buildPluginSkillRefs', () => {

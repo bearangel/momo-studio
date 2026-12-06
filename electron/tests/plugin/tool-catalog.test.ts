@@ -6,6 +6,7 @@
 // 2026-12-05 插件总闸设计 R7：listAssembledToolDefs 加 includeDisabledPlugins 选项，只有
 // 插件详情（getDetail 的只读清单）传它——缺省口径不变，选择类界面的数据源不得放开停用
 // 插件（文末的调用点允许清单锁）。
+// 修复轮 1（2026-12-06）：再加 pluginId（装配收窄到被查看的那一个插件），同样只有插件详情传。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -132,14 +133,30 @@ describe('listAssembledToolDefs（插件工具目录）', () => {
       listAssembledToolDefs('ws1', { includeDisabledPlugins: true }).map((d) => d.fullName),
     ).toEqual(['plugin:zoff/explore', 'plugin:zoff/status']);
   });
+
+  // 修复轮 1（控制器裁定，装配收窄）：pluginId 透传给 buildPluginToolRefs——只装配这一个插件
+  //（查看 A 的详情不去加载 B 的工具模块）；启停仍由 includeDisabledPlugins 决定。
+  it('pluginId 透传：只列这一个插件的工具（启停仍按 includeDisabledPlugins）', () => {
+    mkPlugin('on', { 'explore.js': GOOD_TOOLS });
+    mkPlugin('off', { 'explore.js': GOOD_TOOLS });
+    setPluginEnabled('off', 'ws1', false);
+    const ids = (plugins: Array<{ pluginId: string }>): string[] => plugins.map((d) => d.pluginId);
+    expect(ids(listAssembledToolDefs('ws1', { includeDisabledPlugins: true, pluginId: 'off' }))).toEqual(['off', 'off']);
+    expect(ids(listAssembledToolDefs('ws1', { includeDisabledPlugins: true, pluginId: 'on' }))).toEqual(['on', 'on']);
+    expect(ids(listAssembledToolDefs('ws1', { pluginId: 'on' }))).toEqual(['on', 'on']);
+    // 只给 pluginId 不放开停用：停用的插件在缺省启停口径下仍然取不到
+    expect(listAssembledToolDefs('ws1', { pluginId: 'off' })).toEqual([]);
+    expect(listAssembledToolDefs('ws1', { includeDisabledPlugins: true, pluginId: 'nope' })).toEqual([]);
+  });
 });
 
 // ── 调用点允许清单（源码读取型回归锁；先例 tests/agent/runner-lookup-lock.test.ts）──
 // 负责人的规则：选择类界面（智能体配置 / 成员编辑的插件工具候选）一律不出现已停用插件的
 // 工具。IPC plugin:listAssembledTools、spawn 装配链、已知工具名、resource_list 都走
-// buildPluginToolRefs / listAssembledToolDefs 的缺省口径——这两个函数带 includeDisabled
-// 的调用只允许两处：getDetail（详情，传 true）与 listAssembledToolDefs 内部的那次透传。
-describe('插件工具清单的调用点口径（带 includeDisabled 的调用允许清单）', () => {
+// buildPluginToolRefs / listAssembledToolDefs 的缺省口径——这两个函数带 opts
+//（includeDisabled / pluginId）的调用只允许两处：getDetail（详情，两个选项都传）与
+// listAssembledToolDefs 内部的那次透传。
+describe('插件工具清单的调用点口径（带 opts 的调用允许清单）', () => {
   const SRC_MAIN = path.resolve(__dirname, '../../src/main');
   const CALLEES = ['buildPluginToolRefs', 'listAssembledToolDefs'] as const;
 
@@ -150,9 +167,17 @@ describe('插件工具清单的调用点口径（带 includeDisabled 的调用�
   }
 
   /** 允许清单：文件（相对 src/main）+ 被调函数 + 实参里必须出现的片段 */
-  const ALLOWED: Array<{ file: string; callee: string; argsInclude: string }> = [
-    { file: 'plugin/inventory.ts', callee: 'listAssembledToolDefs', argsInclude: 'includeDisabledPlugins: true' },
-    { file: 'plugin/tool-catalog.ts', callee: 'buildPluginToolRefs', argsInclude: 'opts?.includeDisabledPlugins' },
+  const ALLOWED: Array<{ file: string; callee: string; argsInclude: string[] }> = [
+    {
+      file: 'plugin/inventory.ts',
+      callee: 'listAssembledToolDefs',
+      argsInclude: ['includeDisabledPlugins: true', 'pluginId }'],
+    },
+    {
+      file: 'plugin/tool-catalog.ts',
+      callee: 'buildPluginToolRefs',
+      argsInclude: ['opts?.includeDisabledPlugins', 'pluginId: opts.pluginId'],
+    },
   ];
 
   /** 递归收集 src/main 下全部 .ts 源文件（绝对路径） */
@@ -188,7 +213,7 @@ describe('插件工具清单的调用点口径（带 includeDisabled 的调用�
     return src.slice(openIdx + 1);
   }
 
-  it('src/main 下带 includeDisabled 的调用恰好是允许清单里的两处（IPC / 装配链 / 重载链的调用一律不带）', () => {
+  it('src/main 下带 opts（includeDisabled / pluginId）的调用恰好是允许清单里的两处（IPC / 装配链 / 重载链的调用一律不带）', () => {
     const files = collectSourceFiles(SRC_MAIN).sort();
     // 扫描面健全性：src/main 全树确实被覆盖
     expect(files.length).toBeGreaterThan(50);
@@ -203,7 +228,7 @@ describe('插件工具清单的调用点口径（带 includeDisabled 的调用�
         for (const m of src.matchAll(re)) {
           if (/function\s*$/.test(src.slice(0, m.index))) continue;
           const args = argsOf(src, m.index + m[0].length - 1);
-          if (!/includeDisabled/.test(args)) continue;
+          if (!/includeDisabled|pluginId/.test(args)) continue;
           hits.push({ file, callee, args: args.replace(/\s+/g, ' ').trim() });
         }
       }
@@ -213,14 +238,17 @@ describe('插件工具清单的调用点口径（带 includeDisabled 的调用�
     for (const h of hits) {
       const rule = ALLOWED.find((r) => r.file === h.file && r.callee === h.callee);
       if (!rule) {
-        violations.push(`${h.file}: ${h.callee} 的调用带了 includeDisabled → ${h.callee}(${h.args})`);
-      } else if (!h.args.includes(rule.argsInclude)) {
-        violations.push(`${h.file}: ${h.callee} 的实参缺片段「${rule.argsInclude}」→ ${h.callee}(${h.args})`);
+        violations.push(`${h.file}: ${h.callee} 的调用带了 opts（includeDisabled / pluginId）→ ${h.callee}(${h.args})`);
+      }
+      for (const frag of rule?.argsInclude ?? []) {
+        if (!h.args.includes(frag)) {
+          violations.push(`${h.file}: ${h.callee} 的实参缺片段「${frag}」→ ${h.callee}(${h.args})`);
+        }
       }
     }
     for (const r of ALLOWED) {
       if (!hits.some((h) => h.file === r.file && h.callee === r.callee)) {
-        violations.push(`${r.file}: 期望有一处带 includeDisabled 的 ${r.callee} 调用，实际没有`);
+        violations.push(`${r.file}: 期望有一处带 opts 的 ${r.callee} 调用，实际没有`);
       }
     }
     expect(violations).toEqual([]);

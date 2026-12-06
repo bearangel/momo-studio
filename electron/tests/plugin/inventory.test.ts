@@ -5,6 +5,10 @@
 // 2026-12-05 插件总闸设计 R7：详情的组件清单不按工作空间启停过滤——插件在当前工作
 // 空间停用时四组（MCP / 工具 / Skill / Agent）照列。只有「工具」组原先随装配面
 // （listAssembledToolDefs 缺省只认启用的插件）被滤空；另三组读库与目录，本就不看启停。
+// 修复轮 1（2026-12-06）：① 不带工作空间取详情是渲染层真会走到的路径（ResourceDetail 传
+// activeWorkspaceId ?? undefined），工具组同样照列；② 装配收窄到被查看的那个插件——查看 A 的
+// 详情不去加载 B 的工具模块（尤其是已停用的）。②靠「模块被 require 的那一刻在顶层留痕」
+// 来断言，不看 createTools 有没有被调用（那已经是执行之后）。
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -70,14 +74,25 @@ function mkFullPluginWithAgent(): string {
   return dir;
 }
 
-/** 只带工具的第二个插件——锁「详情的工具组只含本插件」 */
-function mkToolsOnlyPlugin(id: string, toolName: string): string {
+/** 普通工具模块源码：只导出 createTools（一个工具，名字 = toolName） */
+function plainToolSrc(toolName: string): string {
+  return `module.exports.createTools = () => ({ getDefs: () => [{ name: '${toolName}', description: '辅助' }], handles: () => false, execute: async () => '' });`;
+}
+
+/** 「被 require 即留痕」的工具模块源码：模块顶层先往自己所在目录写一个标记文件，再导出
+ *  createTools。痕迹在 require 的那一刻（模块顶层）就留下，不依赖 createTools 被调用。 */
+function tracedToolSrc(toolName: string): string {
+  return [
+    `require('node:fs').writeFileSync(require('node:path').join(__dirname, 'loaded.marker'), '${toolName}');`,
+    plainToolSrc(toolName),
+  ].join('\n');
+}
+
+/** 只带工具的插件（第二个插件——锁「详情的工具组只含本插件」）；toolSrc 缺省是不留痕的普通模块 */
+function mkToolsOnlyPlugin(id: string, toolName: string, toolSrc: string = plainToolSrc(toolName)): string {
   const dir = path.join(tmpRoot, `plug-${id}`);
   fs.mkdirSync(path.join(dir, 'tools'), { recursive: true });
-  fs.writeFileSync(
-    path.join(dir, 'tools', `${toolName}.js`),
-    `module.exports.createTools = () => ({ getDefs: () => [{ name: '${toolName}', description: '辅助' }], handles: () => false, execute: async () => '' });`,
-  );
+  fs.writeFileSync(path.join(dir, 'tools', `${toolName}.js`), toolSrc);
   fs.writeFileSync(
     path.join(dir, 'momo-plugin.json'),
     JSON.stringify({
@@ -86,6 +101,30 @@ function mkToolsOnlyPlugin(id: string, toolName: string): string {
     }),
   );
   return dir;
+}
+
+/**
+ * 同一个工作空间（w1）里一启一停两个插件，各带一个「被 require 即留痕」的工具模块。
+ * 返回两个插件 id 与各自的标记文件路径。
+ *
+ * suffix 用来隔离 require 缓存：Node 的 require 缓存按模块绝对路径计，模块顶层一个进程里
+ * 只跑一次——每条用例必须用自己的插件 id（也就是自己的目录），否则后一条会吃到前一条的痕迹。
+ */
+function installTracedPair(suffix: string): {
+  enabled: string;
+  disabled: string;
+  markerOf: (id: string) => string;
+} {
+  const enabled = `on-${suffix}`;
+  const disabled = `off-${suffix}`;
+  const markers = new Map<string, string>();
+  for (const id of [enabled, disabled]) {
+    const dir = mkToolsOnlyPlugin(id, `${id}-tool`, tracedToolSrc(`${id}-tool`));
+    installPluginDevDir(dir, '2.1.0', 'w1');
+    markers.set(id, path.join(dir, 'tools', 'loaded.marker'));
+  }
+  setPluginEnabled(disabled, 'w1', false);
+  return { enabled, disabled, markerOf: (id: string): string => markers.get(id) ?? '' };
 }
 
 beforeEach(() => {
@@ -143,5 +182,38 @@ describe('getPluginDetail（组件清单）', () => {
     expect(d.mcps.map((m) => m.name)).toEqual(['inv-server']);
     expect(d.skills.map((s) => s.slug)).toEqual(['inv-skill']);
     expect(d.agents.map((a) => a.id)).toEqual(['plugin:inv:inv-agent']);
+  });
+
+  // 修复轮 1（评审 Important 1，空输入）：不带工作空间取详情——改之前这条路径的工具组恒为空
+  // （workspaceId ?? '' 代进去后任何插件都算停用）；渲染层没有活动工作空间时就会走到它。
+  it('不带工作空间取详情：工具组照列，且只含本插件（空输入）', () => {
+    installPluginDevDir(mkFullPlugin(), '2.1.0', 'w1');
+    installPluginDevDir(mkToolsOnlyPlugin('aux', 'aux-tool'), '2.1.0', 'w1');
+    const d = getPluginDetail('inv');
+    expect(d.tools.map((t) => t.fullName)).toEqual(['plugin:inv/nav']);
+  });
+
+  // 修复轮 1（控制器裁定，装配收窄）：查看 A 的详情只装配 A——没被查看的插件（尤其是已停用的）
+  // 的工具模块一个都不加载。痕迹在模块顶层，require 的那一刻就留下。
+  it('只装配被查看的插件：看启用的 on-a 时，停用的 off-a 的工具模块没有被加载', () => {
+    const { enabled, disabled, markerOf } = installTracedPair('a');
+    // 装完两个插件，两个模块此刻都还没被 require 过（本用例独占这两个路径，不吃缓存）
+    expect(fs.existsSync(markerOf(enabled))).toBe(false);
+    expect(fs.existsSync(markerOf(disabled))).toBe(false);
+    const d = getPluginDetail(enabled, 'w1');
+    expect(d.tools.map((t) => t.fullName)).toEqual([`plugin:${enabled}/${enabled}-tool`]);
+    expect(fs.existsSync(markerOf(enabled))).toBe(true); // 被查看的加载了——痕迹机制有效
+    expect(fs.existsSync(markerOf(disabled))).toBe(false); // 没被查看的停用插件：没有被执行
+  });
+
+  it('只装配被查看的插件：看停用的 off-b 时它自己的工具模块被加载、启用的 on-b 不加载；工具组只有它', () => {
+    const { enabled, disabled, markerOf } = installTracedPair('b');
+    // 本用例独占这两个路径（后缀 b，与上一条的 a 不同目录）：此刻两个模块都还没被 require 过
+    expect(fs.existsSync(markerOf(enabled))).toBe(false);
+    expect(fs.existsSync(markerOf(disabled))).toBe(false);
+    const d = getPluginDetail(disabled, 'w1');
+    expect(d.tools.map((t) => t.fullName)).toEqual([`plugin:${disabled}/${disabled}-tool`]);
+    expect(fs.existsSync(markerOf(disabled))).toBe(true); // 被查看的停用插件：自己的模块被加载
+    expect(fs.existsSync(markerOf(enabled))).toBe(false); // 没被查看的启用插件同样不加载
   });
 });
