@@ -102,11 +102,15 @@ export async function reloadPlugin(id: string): Promise<PluginRecord> {
  *  pluginAgents（2026-12-05 插件总闸设计 §3.3(f)「停用 / 启用时的运行时处置」）——对该插件
  *  自带智能体成员的运行时处置方向：
  *   - 'suspend'（停用方向）：**阶段零最前**——该插件的智能体成员逐个挂起（suspendAgentRuntime：
- *     止损链照常、在线意图 last_running 不动，R4），然后才失效池、重配置；重配置循环只走可用
- *     的成员（不可用的成员运行时已销毁，送进重配置只会在挂起落地前的窗口里被拉起总闸拒绝、
- *     叠一条对它们不成立的「下一轮自愈」）；末尾广播会话列表一次（成员全部不可用的会话变只读）
+ *     止损链照常、在线意图 last_running 不动，R4），然后才失效池、重配置；末尾广播会话列表
+ *     一次（成员全部不可用的会话变只读）
  *   - 'release'（启用方向）：末尾 releasePluginAgents——放行原地等待的看板任务 + 广播会话列表
- *   - 不传：不挂起、不放行、不广播（重载路径，行为不变） */
+ *   - 不传：不挂起、不放行、不广播（重载路径）
+ *  三条路径的阶段二都只重配置**可用**的在线成员（lastRunning && unavailableReason == null）：
+ *  不可用的成员（所属插件在本工作空间已停用）没有可重配置的运行时——停用方向它们刚在阶段零
+ *  被销毁；重载 / 启用方向它们是别的已停用插件的成员。没有在册运行时时送进重配置只是空转；
+ *  万一仍有在册运行时（挂起没落地），还会被拉起总闸拒绝、叠一条归因到本次变更的「下一轮
+ *  自愈」warn——对它们不成立（没有下一轮） */
 export async function rebuildWorkspaceRuntimes(
   pluginId: string,
   workspaceId: string,
@@ -145,11 +149,10 @@ export async function rebuildWorkspaceRuntimes(
   // 阶段二：在线成员逐个池内重配置（重算 AGENT_CONFIG 喂池；未在线成员下次拉起
   // 自然读到新配置，无需处理）。单个成员失败如实留痕（带 pluginId / instanceId）
   // 并继续其余成员——旧代际继续服务，下次变更 / 下次拉起自愈。
-  // 停用方向（pluginAgents === 'suspend'）只走可用的成员：不可用的成员在阶段零已销毁
-  // 运行时，「下一轮自愈」对它们不成立（没有下一轮）——不把它们送进重配置
-  const members = listMembers(ws.id).filter(
-    (m) => m.lastRunning && (opts.pluginAgents !== 'suspend' || m.unavailableReason == null),
-  );
+  // 只走可用的成员（三条路径一律）：不可用的成员没有可重配置的运行时，「下一轮自愈」对它们
+  // 不成立（没有下一轮）——不把它们送进重配置。不分方向：重载别的插件时，工作空间里别的
+  // 已停用插件的成员同样不进这个循环
+  const members = listMembers(ws.id).filter((m) => m.lastRunning && m.unavailableReason == null);
   for (const member of members) {
     try {
       const failed = await reconfigureMemberRuntime(member.instanceId);

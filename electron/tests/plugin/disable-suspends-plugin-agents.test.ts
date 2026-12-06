@@ -16,7 +16,9 @@
 //     - 末尾会话列表广播一次（成员全部不可用的会话变只读，界面要重读）
 //   启用——{ pluginAgents: 'release' } 与安装 / 重装：notifyExecutor（放行原地等待的看板任务）
 //     + 会话列表广播，各一次
-//   不传 pluginAgents（重载路径）：不挂起、不放行、不广播——行为与改动前一致
+//   不传 pluginAgents（重载路径）：不挂起、不放行、不广播
+//   三条路径共用的阶段二只重配置**可用**的在线成员（lastRunning && unavailableReason == null）——
+//     重载别的插件时，工作空间里别的已停用插件的成员不进重配置循环
 //
 // 替身边界同 reload-reconfigure.test.ts：spawnForAgent → 假子进程、ensureRouterService →
 // no-op、假钥匙串（后两者与假子进程取自 availability-runtime-stubs，不另复制）；runtime-registry /
@@ -58,9 +60,10 @@ import {
 } from '../../src/main/storage/keychain';
 import { __setElectronApisForTest } from '../../src/main/electron-access';
 import { insertTask, transitionTaskStatus, getTask } from '../../src/main/storage/tasks/repo';
-import { isPluginEnabled, setPluginEnabled } from '../../src/main/plugin/registry';
-import { rebuildWorkspaceRuntimes, releasePluginAgents } from '../../src/main/plugin/reload';
+import { isPluginEnabled, setPluginEnabled, upsertPlugin } from '../../src/main/plugin/registry';
+import { rebuildWorkspaceRuntimes, releasePluginAgents, reloadPlugin } from '../../src/main/plugin/reload';
 import { installPluginDevDir } from '../../src/main/plugin/installer';
+import type { PluginRecord } from '../../src/main/plugin/types';
 import { stopMcp } from '../../src/main/mcp/host-manager';
 import {
   agentRunners,
@@ -126,13 +129,19 @@ interface KillSpy {
   mock: { calls: unknown[] };
 }
 
+/** startRuntime 的返回：注册表键 + 预热子进程的 kill 替身 */
+interface RuntimeHandle {
+  key: string;
+  kill: KillSpy;
+}
+
 /** 给成员建一个作用域并预热一条子进程（真实 buildSpawnOpts → createTaskDrivenRuntime → warm） */
 async function startRuntime(
   instanceId: string,
   defId: string,
   workspaceId: string,
   scope?: RuntimeScope,
-): Promise<{ key: string; kill: KillSpy }> {
+): Promise<RuntimeHandle> {
   const target = scope ?? baseScope(instanceId);
   const opts: AgentRuntimeOpts = await buildSpawnOpts({
     instanceId,
@@ -419,8 +428,8 @@ describe('启用方向：rebuildWorkspaceRuntimes({ pluginAgents: "release" }) �
   });
 });
 
-describe('不传 pluginAgents（重载路径）：行为与改动前一致', () => {
-  it('不挂起、不放行、不广播——插件智能体成员与普通成员一样只是池内重配置；失效池照旧', async () => {
+describe('不传 pluginAgents（重载路径）：不挂起、不放行、不广播', () => {
+  it('在线的可用成员——插件智能体成员与普通成员一样——只是池内重配置；失效池照旧', async () => {
     // 插件在该工作空间启用（重载路径只遍历启用了该插件的工作空间）
     const pg = await startRuntime(AV.instOn, AV.pluginDef, WS);
     seedMember(INST_CUST, WS, AV.customDef);
@@ -446,6 +455,84 @@ describe('不传 pluginAgents（重载路径）：行为与改动前一致', () 
     expect(spawnedSince()).toEqual(expect.arrayContaining([AV.instOn, INST_CUST]));
     expect(warnsFor(AV.instOn)).toEqual([]);
     expect(warnsFor(INST_CUST)).toEqual([]);
+  });
+});
+
+describe('重载别的插件：不可用的成员不进重配置循环', () => {
+  /** 被重载的插件 pp（P）与被停用的插件 pg（Q）共处的工作空间 */
+  const WS_PQ = 'ws-pq';
+  /** Q（pg）自带的智能体成员，在线 */
+  const INST_Q = 'inst-q';
+  /** 同工作空间的普通成员，对照面 */
+  const INST_PQ_CUST = 'inst-pq-cust';
+
+  /** 世界：ws-pq 里 P（pp，dev 源）与 Q（pg）都启用；Q 的成员与普通成员各有一个在线运行时。
+   *  返回 Q 成员的运行时句柄 */
+  async function setupPqWorld(): Promise<RuntimeHandle> {
+    seedWorkspaces([WS_PQ]);
+    seedMember(INST_Q, WS_PQ, AV.pluginDef);
+    seedMember(INST_PQ_CUST, WS_PQ, AV.customDef);
+    setPluginEnabled(AV.pluginId, WS_PQ, true); // pg 先启用，inst-q 才注册得上
+    const q = await startRuntime(INST_Q, AV.pluginDef, WS_PQ);
+    await startRuntime(INST_PQ_CUST, AV.customDef, WS_PQ);
+    const dir = mkDevPlugin('pp');
+    const rec: PluginRecord = {
+      id: 'pp',
+      version: '1.0.0',
+      manifestJson: fs.readFileSync(path.join(dir, 'momo-plugin.json'), 'utf-8'),
+      state: 'active',
+      source: 'dev',
+      sourcePath: dir,
+      installedAt: 'x',
+    };
+    upsertPlugin(rec);
+    setPluginEnabled('pp', WS_PQ, true);
+    return q;
+  }
+
+  it('对照：Q 的成员已被挂起（没有在册运行时）→ 重载 P 本来就不产生 warn（与过滤无关）；last_running 不变', async () => {
+    await setupPqWorld();
+    // Q 在这个工作空间停用——真实生效链：inst-q 被挂起（运行时销毁、在线意图不动）
+    setPluginEnabled(AV.pluginId, WS_PQ, false);
+    await rebuildWorkspaceRuntimes(AV.pluginId, WS_PQ, { pluginAgents: 'suspend' });
+    expect(agentRunners.size).toBe(1); // 只剩普通成员
+    vi.mocked(logger.warn).mockClear(); // 只看重载这一步
+    mark();
+
+    await reloadPlugin('pp');
+
+    // 没有在册运行时的成员，重配置对它是空操作（到不了 buildMemberRuntimeOpts）——不产生任何
+    // warn；这条对照说明过滤在稳态下没有可观测差别，它起作用的是下面那条的状态
+    expect(warnsFor(INST_Q)).toEqual([]);
+    expect(lastRunningOf(INST_Q)).toBe(1);
+    expect(spawnedSince()).toContain(INST_PQ_CUST);
+  });
+
+  it('Q 的成员不可用却仍在册（挂起没落地）→ 重载 P 不把它送进重配置：不叠归因到本次重载的 warn；last_running 不变、运行时不动', async () => {
+    const q = await setupPqWorld();
+    // Q 停用时 inst-q 的挂起落不了地（进程边界故障注入：runner.destroy 抛错）——运行时留在册上
+    vi.spyOn(agentRunners.get(q.key)!, 'destroy').mockImplementation(() => {
+      throw new Error('模拟：销毁失败');
+    });
+    setPluginEnabled(AV.pluginId, WS_PQ, false);
+    await rebuildWorkspaceRuntimes(AV.pluginId, WS_PQ, { pluginAgents: 'suspend' });
+    expect(agentRunners.has(q.key)).toBe(true);
+    expect(lastRunningOf(INST_Q)).toBe(1);
+    vi.mocked(logger.warn).mockClear(); // 清掉停用那一步的留痕——只看重载这一步
+    mark();
+
+    await reloadPlugin('pp');
+
+    // 不把 Q 的成员送进重配置：没有任何 warn 落在它身上
+    //（过滤只在停用方向生效时：它会被送进去、被拉起总闸拒绝，叠一条「插件变更后的重配置…
+    //  失败（旧代际继续服务，下一轮自愈）」——pluginId 记的是 pp，归因到这次重载）
+    expect(warnsFor(INST_Q)).toEqual([]);
+    // 在线意图不变；运行时没被这次重载动过（重载路径不挂起）
+    expect(lastRunningOf(INST_Q)).toBe(1);
+    expect(agentRunners.has(q.key)).toBe(true);
+    expect(q.kill.mock.calls.length).toBe(0);
+    // 同工作空间的普通成员照常重配置
+    expect(spawnedSince()).toContain(INST_PQ_CUST);
   });
 });
 
