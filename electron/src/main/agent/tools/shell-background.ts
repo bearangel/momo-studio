@@ -49,6 +49,7 @@ import {
   groupAlive,
   registerBgCommand,
   BG_EMPTY_WAIT_HINT_AFTER,
+  BG_DETECT_WINDOW_CHARS,
   BG_HANDSHAKE_MS,
   type BgCommand,
 } from './background-tasks';
@@ -227,6 +228,12 @@ const BG_LOG_DIR_MKDIR_MAX_ATTEMPTS = 5;
 const EMPTY_WAIT_HINT =
   '它可能是不会自行结束的服务；如果你是在等它结束，请不要再等——继续后面的工作，回合结束时它会回收，要留到后续回合就 process_keep 保留。';
 
+/** 运行中读到写拒绝签名的提示（设计 §6.4 逐字，追加在该次读取文本的末尾）：
+ * R6 只在命令结束时做门控——运行中途命中就得杀掉正在跑的进程再重跑，而签名字符串
+ * 匹配会误报，所以运行中的读取只提示、不置检查标记、不上报、不杀进程。 */
+const BG_RUNNING_WRITE_HINT =
+  '（输出里有写拒绝的字样。这条命令还在运行，没有自动发起授权；如果它确实因为写不进去而出错，请与用户协商授权目录）';
+
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
@@ -234,8 +241,10 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
  * 启动就退出且进程组为空 → 形态 A（读日志头部、做写拦截检测、不登记后台命令、
  * 删日志目录）；否则登记后台命令、以形态 C 返回（窗口内就退出但进程组里还有
  * 成员时括号里多一句）。结果交给 execute 的写拦截等待循环（与前台同一条路）。
+ * restartOf：写拦截放行后的重执行传入原命令编号——形态 C 的括号一段以
+ * 「已获得授权并重新启动（原编号 …）。」开头（重执行另拿新编号、新日志目录）。
  */
-export async function spawnExplicitBackground(command: string, ctx: ToolContext): Promise<BashRunResult> {
+export async function spawnExplicitBackground(command: string, ctx: ToolContext, restartOf?: string): Promise<BashRunResult> {
   const { plan, env } = await prepareShellSpawn(command, ctx);
   const isWin = process.platform === 'win32';
 
@@ -456,10 +465,11 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext)
   const exitSentence = exited
     ? `启动命令已退出（exit_code: ${exitCode ?? 'null'}），其子进程仍在运行。`
     : '';
+  const restartedPrefix = restartOf === undefined ? '' : `已获得授权并重新启动（原编号 ${restartOf}）。`;
   const parts = [
     'exit_code: null',
     `sandbox: ${plan.tag}`,
-    `(已在后台启动；编号 ${cmd.bgId}；输出持续写入日志 ${outPath} 与 ${errPath}。${exitSentence}它只在本回合内有效，回合结束时回收——要留到后续回合的服务用 process_keep 保留。用 bash 传 bgId:"${cmd.bgId}" 读取输出与退出状态)`,
+    `(${restartedPrefix}已在后台启动；编号 ${cmd.bgId}；输出持续写入日志 ${outPath} 与 ${errPath}。${exitSentence}它只在本回合内有效，回合结束时回收——要留到后续回合的服务用 process_keep 保留。用 bash 传 bgId:"${cmd.bgId}" 读取输出与退出状态)`,
   ];
   if (outHead.text) parts.push(`stdout:\n${outHead.text}${truncated ? '\n…(stdout 已截断)' : ''}`);
   if (errHead.text) parts.push(`stderr:\n${errHead.text}${truncated ? '\n…(stderr 已截断)' : ''}`);
@@ -469,8 +479,16 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext)
 /**
  * 读取一条后台命令：形态 D 的文本。
  * 编号不存在、到读取上限都是说明文本（不抛）；只有等待期间的 abort 抛 AbortError。
+ * gate：命令已结束、且累计输出（最近 64KB）命中写拦截签名时调用（设计 §6.5 第 3 处
+ * 检测时机）；返回非 null 即以它作为这次读取的结果（上报 → 等待 → 放行按原形态重启，
+ * 由 ShellTools 的硬门控循环负责）。
  */
-export async function readBackground(bgId: string, waitMs: number, ctx: ToolContext): Promise<string> {
+export async function readBackground(
+  bgId: string,
+  waitMs: number,
+  ctx: ToolContext,
+  gate: (cmd: BgCommand) => Promise<string | null>,
+): Promise<string> {
   const cmd = findBgCommand(bgId, ctx.streamSessionId);
   if (!cmd) {
     return `后台命令 ${bgId} 不存在：编号只在启动它的那一回合内有效。跨回合要看保留服务的日志，用 bash 读它的日志路径`;
@@ -527,7 +545,38 @@ export async function readBackground(bgId: string, waitMs: number, ctx: ToolCont
   if (cmd.status !== 'ended') {
     cmd.emptyWaitStreak = progressed ? 0 : cmd.emptyWaitStreak + 1;
   }
-  return assembleBgReadText(bgId, cmd, hasNewOutput, outChunk, errChunk);
+
+  // 结束时的写拦截检测（设计 §6.4）：第一次读到「已结束」对累计输出（最近 64KB，
+  // 与读进度无关的检测窗口）做一次检测，命中则这次读取转入与前台相同的硬门控循环。
+  // endedChecked 让检测与门控对每条命令只发生一次——检查过就不再检查。
+  if (cmd.status === 'ended' && !cmd.endedChecked) {
+    cmd.endedChecked = true;
+    const hit = detectWriteBlocked(
+      cmd.sandboxTag,
+      cmd.command,
+      cmd.err.detectWindow(BG_DETECT_WINDOW_CHARS),
+      cmd.out.detectWindow(BG_DETECT_WINDOW_CHARS),
+    );
+    if (hit) {
+      const gated = await gate(cmd);
+      if (gated !== null) return gated;
+    }
+  }
+
+  let text = assembleBgReadText(bgId, cmd, hasNewOutput, outChunk, errChunk);
+  // 运行中的读取（设计 §6.4）：命令未结束而输出里认得出签名时，段尾只追加一句
+  // 提示——不置 endedChecked、不上报、不杀进程。检测文本取本次交付的两条流输出，
+  // 另加命令文本：转后台那一刻之前已随形态 B 交付过的输出不在尾缓冲里（此前交付过
+  // 的不重复交付），运行中的读取只能以命令文本覆盖这一段。
+  if (cmd.status !== 'ended' && detectWriteBlocked(
+    cmd.sandboxTag,
+    cmd.command,
+    `${errChunk.text}\n${outChunk.text}`,
+    cmd.command,
+  )) {
+    text = `${text}\n\n${BG_RUNNING_WRITE_HINT}`;
+  }
+  return text;
 }
 
 /** 形态 D 的状态行：已结束且无新输出在行尾接「（没有更多输出）」；未结束且无新输出另起一行 */

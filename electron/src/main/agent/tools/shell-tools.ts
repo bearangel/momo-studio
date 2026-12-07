@@ -41,7 +41,7 @@ import {
 } from './sandbox-write-hint';
 import { waitForWriteGrant, formatWriteDeniedResult, formatWriteTimeoutResult } from './write-grant-wait';
 import { createMemoryTail } from './background-output';
-import { registerBgCommand, BG_READ_WAIT_MAX_MS, type BgCommand } from './background-tasks';
+import { registerBgCommand, BG_READ_WAIT_MAX_MS, BG_DETECT_WINDOW_CHARS, type BgCommand } from './background-tasks';
 import {
   prepareShellSpawn,
   killProcessGroup,
@@ -259,7 +259,7 @@ export class ShellTools implements ToolModule {
         throw new Error('读取后台命令（bgId）时不要传 run_in_background / timeoutMs；等待用 waitMs');
       }
       const waitMs = clamp(typeof args.waitMs === 'number' ? args.waitMs : 0, 0, BG_READ_WAIT_MAX_MS);
-      return readBackground(args.bgId, waitMs, ctx);
+      return readBackground(args.bgId, waitMs, ctx, (cmd) => this.gateEndedCommand(cmd, ctx));
     }
 
     const command = parseStringArg(args.command, 'command');
@@ -281,7 +281,21 @@ export class ShellTools implements ToolModule {
     // spec hard-gate §5 硬门控等待：首轮被拦 → 上报主进程（弹授权卡）→ 无限等待
     // （covered 原地重执行 / denied 即时返回 / aborted 随停止按钮）。
     // queryNet 每轮现解析 override（等待回调里可能翻转替身——模拟授权落地）
-    let last = await runOnce();
+    return this.runWriteGate(command, await runOnce(), ctx, runOnce);
+  }
+
+  /**
+   * 写拦截硬门控循环：上报 → 等待 → 放行则按 restart 重执行（最多
+   * WRITE_WAIT_MAX_ROUNDS 轮）。行为与抽出前的内联循环逐字一致；三条路径共用：
+   * 前台结束时、显式后台握手形态 A、后台命令已结束后的读取（gateEndedCommand）。
+   */
+  private async runWriteGate(
+    command: string,
+    first: BashRunResult,
+    ctx: ToolContext,
+    restart: () => Promise<BashRunResult>,
+  ): Promise<string> {
+    let last = first;
     for (let round = 0; last.blocked && round < WRITE_WAIT_MAX_ROUNDS; round += 1) {
       // fire-and-forget 上报（proc-group:register 同形态；哨兵门外 no-op——见 internal-event.ts）
       if (process.env.MOMO_RUNTIME_CHILD === '1') {
@@ -316,18 +330,46 @@ export class ShellTools implements ToolModule {
       }
       if (wait.kind === 'denied') return formatWriteDeniedResult(last.dirs);
       if (wait.kind === 'timeout') return formatWriteTimeoutResult(last.dirs);
-      last = await runOnce();
+      last = await restart();
     }
     return last.text;
   }
 
+  /**
+   * 读取时的结束门控（设计 §6.5 的第 3 处检测时机）：后台命令已结束的读取命中
+   * 写拦截签名时，把这次读取转入与前台相同的硬门控循环——上报与等待同一套，
+   * 放行按启动它的形态重启（到点转后台的 → 重新按前台调用启动，到点再转后台；
+   * 显式后台的 → 显式后台），新命令另拿新编号；旧进程已经结束，不需要杀。
+   * dirs 与前台同一套提取与归一，检测窗口取两条流的最近 64KB（累计输出）。
+   */
+  private async gateEndedCommand(cmd: BgCommand, ctx: ToolContext): Promise<string> {
+    const errWindow = cmd.err.detectWindow(BG_DETECT_WINDOW_CHARS);
+    const outWindow = cmd.out.detectWindow(BG_DETECT_WINDOW_CHARS);
+    const blocked: BashRunResult = {
+      text: '',
+      blocked: true,
+      dirs: normalizeGrantDirs(
+        extractBlockedPaths(cmd.command, `${errWindow}\n${outWindow}`, '', ctx.workspaceDir),
+        os.homedir(),
+      ),
+    };
+    return this.runWriteGate(cmd.command, blocked, ctx, () =>
+      cmd.mode === 'explicit'
+        ? spawnExplicitBackground(cmd.command, ctx, cmd.bgId)
+        : this.bashOnce(cmd.command, cmd.timeoutMs, ctx, cmd.bgId),
+    );
+  }
+
   /** 单次执行（spec §12 提取）：查询授权态 → spawn → 收集 → 拼装文本。
    * blocked 时 dirs 为归一授权候选（供上报与覆盖判定）。abort 抛 AbortError 穿透。
-   * 到点未结束转后台：登记后台命令、以形态 B 结算，进程组继续跑（见 toBackground）。 */
+   * 到点未结束转后台：登记后台命令、以形态 B 结算，进程组继续跑（见 toBackground）。
+   * restartOf：写拦截放行后的重执行传入原命令编号——形态 B 的括号一段以
+   * 「已获得授权并重新启动（原编号 …）。」开头（重执行的新命令另拿新编号）。 */
   private async bashOnce(
     command: string,
     timeoutMs: number,
     ctx: ToolContext,
+    restartOf?: string,
   ): Promise<BashRunResult> {
     // 查有效网络态 → resolveShellSpawn → 环境变量 → PATH 合并：抽到
     // shell-background.ts 的 prepareShellSpawn（前台与显式后台共用一段），
@@ -388,15 +430,17 @@ export class ShellTools implements ToolModule {
           out: bgTailOut,
           err: bgTailErr,
         });
-        // 形态 B：前两行照旧，括号一段给编号与读取指引；stdout / stderr 取当时
-        // 收集器的文本与截断标记（格式与前台一致）。
+        // 形态 B：前两行照旧，括号一段给编号与读取指引（写拦截放行后的重执行以
+        // 「已获得授权并重新启动」开头）；stdout / stderr 取当时收集器的文本与
+        // 截断标记（格式与前台一致）。
+        const restartedPrefix = restartOf === undefined ? '' : `已获得授权并重新启动（原编号 ${restartOf}）。`;
         const stdout = outCol.text;
         const stderr = errCol.text;
         const truncated = outCol.truncated || errCol.truncated;
         const parts = [
           'exit_code: null',
           `sandbox: ${plan.tag}`,
-          `(前台等待超过 ${timeoutMs}ms，命令仍在运行，已转入后台；编号 ${bgCmd.bgId}。它只在本回合内有效，回合结束时回收。用 bash 传 bgId:"${bgCmd.bgId}" 读取后续输出与退出状态。要留到后续回合的服务，请改用 run_in_background: true 启动并 process_keep 保留)`,
+          `(${restartedPrefix}前台等待超过 ${timeoutMs}ms，命令仍在运行，已转入后台；编号 ${bgCmd.bgId}。它只在本回合内有效，回合结束时回收。用 bash 传 bgId:"${bgCmd.bgId}" 读取后续输出与退出状态。要留到后续回合的服务，请改用 run_in_background: true 启动并 process_keep 保留)`,
         ];
         if (stdout) parts.push(`stdout:\n${stdout}${truncated ? '\n…(stdout 已截断)' : ''}`);
         if (stderr) parts.push(`stderr:\n${stderr}${truncated ? '\n…(stderr 已截断)' : ''}`);

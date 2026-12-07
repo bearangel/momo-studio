@@ -17,6 +17,7 @@ import type { ChildProcess, SpawnOptions } from 'node:child_process';
 import { WorkspaceFS } from '../../../src/main/files/workspace-fs';
 import type { ToolContext } from '../../../src/main/agent/tools/types';
 import { ShellTools, __setBashWriteWaitForTest } from '../../../src/main/agent/tools/shell-tools';
+import { WRITE_BLOCKED_HINT } from '../../../src/main/agent/tools/sandbox-write-hint';
 import { __setSandboxStateForTest } from '../../../src/main/sandbox/probe';
 import { __setSandboxSettingsForTest } from '../../../src/main/sandbox/settings';
 import {
@@ -144,6 +145,32 @@ function bgIdOf(result: string): string {
 const itDarwin = process.platform === 'darwin' ? it : it.skip;
 /** 与真实 rustup 失败同形的 stderr 签名（同 shell-tools.test.ts 的值） */
 const WRITE_BLOCKED_CMD = "echo 'error: could not write to ~/.rustup: Operation not permitted' >&2; exit 1";
+
+/** Task 7 用：带写拦截签名的 auto 命令（先睡过转后台那一刻再输出——签名落进尾缓冲，读取时的结束检测才看得到） */
+const SIGNED_AUTO_CMD = "sleep 1.2; echo 'x: Operation not permitted'; exit 1";
+/** Task 7 用：同上，显式后台形态（签名写 stderr，落进日志文件） */
+const SIGNED_EXPLICIT_CMD = "sleep 1.2; echo 'x: Operation not permitted' >&2; exit 1";
+
+/** 把 process.send 换成收集器并返回数组；遇到 net-trust-op 抛错让桥快速 reject
+ * （真实子进程有主进程应答；测试环境无桥——吞掉请求会让桥等到 60 秒超时，
+ * 同 shell-tools.test.ts「进程组上报」那条），其余消息收集。restoreSend() 复原。 */
+let restoreSend: (() => void) | null = null;
+function captureSend(): unknown[] {
+  const sent: unknown[] = [];
+  const origSend = process.send;
+  (process as { send?: (msg: unknown) => boolean }).send = (msg: unknown) => {
+    if ((msg as { type?: string }).type === 'net-trust-op') {
+      throw new Error('测试环境无 net-trust 桥');
+    }
+    sent.push(msg);
+    return true;
+  };
+  restoreSend = (): void => {
+    (process as { send?: (msg: unknown) => boolean }).send = origSend;
+    restoreSend = null;
+  };
+  return sent;
+}
 
 describe('bash 显式后台（run_in_background: true）', () => {
   /** 简写：execute('bash', args) */
@@ -410,4 +437,137 @@ describe('bash 显式后台（run_in_background: true）', () => {
       unlinkSpy.mockRestore();
     }
   }, 15_000);
+});
+
+// ═══ 后台命令的写拦截（设计 R6：只在结束时检测）═══
+// 三处检测时机的前两处（前台结束、显式后台握手形态 A）已由上面的用例与
+// shell-tools.test.ts 锁住；这里锁第三处——后台命令已结束后的第一次读取命中
+// 签名 → 上报 → 等待 → 放行按启动形态重启（拒绝 / 超时不重启），以及运行中
+// 读取的只提示路径（不置检查标记、不上报、不杀进程）。整组 itDarwin：检测只认
+// seatbelt/ / bwrap/ 开头的沙箱标记，需要 strict + seatbelt 的真沙箱夹具。
+describe('后台命令的写拦截（设计 R6：只在结束时检测）', () => {
+  /** 简写：execute('bash', args) */
+  function exec(args: Record<string, unknown>): Promise<string> {
+    return new ShellTools().execute('bash', args, ctx);
+  }
+  /** 简写：读一条后台命令的形态 D 文本 */
+  function read(bgId: string, waitMs?: number): Promise<string> {
+    return new ShellTools().execute('bash', waitMs === undefined ? { bgId } : { bgId, waitMs }, ctx);
+  }
+
+  let sent: unknown[] = [];
+  let waits: Array<{ dirs: string[] }> = [];
+
+  beforeEach(() => {
+    // strict + seatbelt 可用（夹具同既有 itDarwin 用例）→ wrapped seatbelt plan：
+    // permissive 降级的 unsandboxed tag 不参与检测，负断言必须踩在真沙箱 tag 上
+    __setSandboxSettingsForTest(settings('strict', 'allow'));
+    __setSandboxStateForTest({
+      platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
+      available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
+    });
+    // 上报哨兵：写拦截循环只在 MOMO_RUNTIME_CHILD=1 时经 process.send 上报——
+    // 断言「上报 / 没上报」的用例都要置位，否则负断言是空转
+    process.env.MOMO_RUNTIME_CHILD = '1';
+    sent = captureSend();
+    waits = [];
+  });
+
+  afterEach(() => {
+    restoreSend?.();
+    delete process.env.MOMO_RUNTIME_CHILD;
+    __setBashWriteWaitForTest(null);
+  });
+
+  /** sent 里 write-blocked-report 的条数 */
+  function reportCount(): number {
+    return sent.filter((m) => (m as { type?: string }).type === 'write-blocked-report').length;
+  }
+
+  it('运行中读到签名 → 只追加提示：不上报、不杀进程', async () => {
+    const first = await exec({ command: "echo 'Permission denied'; sleep 2", timeoutMs: 1000 });
+    expect(first).toContain('Permission denied'); // 签名在形态 B 里已经交付过
+    const bgId = bgIdOf(first);
+    const r = await read(bgId);
+    expect(r).toContain('输出里有写拒绝的字样');
+    expect(r).not.toContain(WRITE_BLOCKED_HINT);
+    expect(sent.some((m) => (m as { type?: string }).type === 'write-blocked-report')).toBe(false);
+    // 命令自然跑到结束（exit_code: 0）——没被杀；签名从未进尾缓冲，结束检测不命中、不门控
+    expect(await read(bgId, 6000)).toContain('已结束（exit_code: 0');
+  }, 15_000);
+
+  it('auto：已结束后的第一次读取命中 → 上报 → 放行 → 按前台调用重启', async () => {
+    // wait 替身记录入参、返回 covered
+    __setBashWriteWaitForTest({
+      wait: async (o) => {
+        waits.push(o);
+        return { kind: 'covered' as const };
+      },
+    });
+    const first = await exec({ command: SIGNED_AUTO_CMD, timeoutMs: 1000 });
+    const bgId = bgIdOf(first);
+    // 等命令自然结束再读：读取的等待循环会在「有新输出」与「已结束」之间竞速，
+    // 输出与 close 事件只差几毫秒——钉住 ended 消除这层抖动（结束检测在读取侧做）
+    await vi.waitFor(() => expect(findBgCommand(bgId, ctx.streamSessionId)!.status).toBe('ended'), { timeout: 8000 });
+    const r = await read(bgId, 6000);
+    expect(r).toContain(`已获得授权并重新启动（原编号 ${bgId}）`);
+    expect(r).toContain('已转入后台');
+    expect(waits).toHaveLength(1);
+    const report = sent.find((m) => (m as { type?: string }).type === 'write-blocked-report') as
+      { dirs?: string[] } | undefined;
+    expect(report?.dirs?.length).toBeGreaterThan(0); // report = sent 里第一条 write-blocked-report
+    expect(findBgCommand(bgId, ctx.streamSessionId)!.status).toBe('ended');
+    await read(bgIdOf(r), 6000); // 新编号是另一条后台命令，等它结束
+  }, 20_000);
+
+  it('explicit：已结束后的第一次读取命中 → 放行 → 显式后台重启', async () => {
+    // 放行 = covered：与 auto 那条同一个等待替身（不注入的话真等待循环会等用户处置）
+    __setBashWriteWaitForTest({ wait: async () => ({ kind: 'covered' as const }) });
+    const first = await exec({ command: SIGNED_EXPLICIT_CMD, run_in_background: true });
+    const bgId = bgIdOf(first);
+    // 显式后台没有把「已结束」推进到 ended 的事件——等退出事件落成 shell-exited，
+    // 读取入口的结束探测会就地探进程组落成 ended（同上：消除输出与退出的竞速抖动）
+    await vi.waitFor(() => expect(findBgCommand(bgId, ctx.streamSessionId)!.status).toBe('shell-exited'), { timeout: 8000 });
+    const r = await read(bgId, 6000);
+    expect(r).toContain(`已获得授权并重新启动（原编号 ${bgId}）`);
+    expect(r).toContain('已在后台启动');
+    await read(bgIdOf(r), 6000);
+  }, 20_000);
+
+  it('拒绝 / 超时：返回现有文案，不重启', async () => {
+    for (const [kind, expected] of [
+      ['denied', '用户已拒绝授权'],
+      ['timeout', '授权等待超时'],
+    ] as const) {
+      __setBashWriteWaitForTest({ wait: async () => ({ kind }) });
+      const first = await exec({ command: SIGNED_AUTO_CMD, timeoutMs: 1000 });
+      const bgId = bgIdOf(first);
+      await vi.waitFor(() => expect(findBgCommand(bgId, ctx.streamSessionId)!.status).toBe('ended'), { timeout: 8000 });
+      expect(await read(bgId, 6000)).toContain(expected);
+    }
+  }, 20_000);
+
+  it('没有签名的命令结束 → 不上报；检查过一次的不再检查', async () => {
+    // wait 替身每次调用 push 一个计数、返回 denied
+    __setBashWriteWaitForTest({
+      wait: async (o) => {
+        waits.push(o);
+        return { kind: 'denied' as const };
+      },
+    });
+    // 带签名的命令：第一次读取命中 → 门控（上报 + wait 各一次）；检查过一次的不再检查
+    const first = await exec({ command: SIGNED_AUTO_CMD, timeoutMs: 1000 });
+    const bgId = bgIdOf(first);
+    await vi.waitFor(() => expect(findBgCommand(bgId, ctx.streamSessionId)!.status).toBe('ended'), { timeout: 8000 });
+    await read(bgId, 6000);
+    await read(bgId); // 第二次 waitMs 缺省
+    expect(waits).toHaveLength(1);
+    const reportsAfterSigned = reportCount();
+    // 不带签名的命令：结束时窗口里认不出签名 → 不上报
+    const second = await exec({ command: 'sleep 1.2; echo ok', timeoutMs: 1000 });
+    const bgId2 = bgIdOf(second);
+    await vi.waitFor(() => expect(findBgCommand(bgId2, ctx.streamSessionId)!.status).toBe('ended'), { timeout: 8000 });
+    await read(bgId2, 6000);
+    expect(reportCount()).toBe(reportsAfterSigned);
+  }, 20_000);
 });
