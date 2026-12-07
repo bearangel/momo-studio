@@ -19,7 +19,9 @@
 // 勾选现任队长时皇冠的自动回落跳过不可用成员。夹具里不可用的成员**同时** lastRunning: true
 // （被挂起但保留在线意图——这样才能杀死「仍按 lastRunning 判」的变异）。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import { act, render, screen, fireEvent, waitFor, within } from '@testing-library/react';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { AgentDefinition, Team, Workspace, WorkspaceAgentMember } from '../../ipc/types';
 
 const { TeamDialog } = await import('./TeamDialog');
@@ -525,11 +527,37 @@ describe('TeamDialog — 插件总闸：候选行不列不可用成员（Task 13
     expect(screen.queryByText(EMPTY_TEXT)).not.toBeInTheDocument();
   });
 
-  it('空态按可用成员判：仅有的成员不可用 → 显示既有空态文案', () => {
+  const NO_AVAILABLE_TEXT = '当前工作空间无可用智能体，请先在「智能体成员」Tab 添加';
+
+  it('有成员但全部不可用 → 空态说「当前工作空间无可用智能体」（不解释原因），不出现「暂无智能体成员」', () => {
     useAgentStore.setState({ members: [MEMBER_OFF_1] });
     render(<TeamDialog onClose={() => {}} />);
-    expect(screen.getByText(EMPTY_TEXT)).toBeInTheDocument();
+    expect(screen.getByText(NO_AVAILABLE_TEXT)).toBeInTheDocument();
+    expect(screen.queryByText(/暂无智能体成员/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/所属插件/)).not.toBeInTheDocument();
     expect(screen.queryByText('导航员')).not.toBeInTheDocument();
+  });
+
+  it('一个成员都没有 → 仍是原来那句', () => {
+    useAgentStore.setState({ members: [] });
+    render(<TeamDialog onClose={() => {}} />);
+    expect(screen.getByText(EMPTY_TEXT)).toBeInTheDocument();
+    expect(screen.queryByText(/无可用智能体/)).not.toBeInTheDocument();
+  });
+
+  it('成员清单晚到：先按空清单显示原句，清单到达且全部不可用后换成新句', () => {
+    useAgentStore.setState({ members: [] });
+    render(<TeamDialog onClose={() => {}} />);
+    expect(screen.getByText(EMPTY_TEXT)).toBeInTheDocument();
+    act(() => useAgentStore.setState({ members: [MEMBER_OFF_1] }));
+    expect(screen.getByText(NO_AVAILABLE_TEXT)).toBeInTheDocument();
+    expect(screen.queryByText(EMPTY_TEXT)).not.toBeInTheDocument();
+  });
+
+  it('首句取自 NO_AVAILABLE_MEMBERS_LEAD：弹窗源码里不写这句字面量', () => {
+    const src = fs.readFileSync(path.resolve(__dirname, 'TeamDialog.tsx'), 'utf-8');
+    expect(src).toContain('NO_AVAILABLE_MEMBERS_LEAD');
+    expect(src).not.toContain('当前工作空间无可用智能体');
   });
 
   it('编辑：已在团队里的不可用成员不在候选行里；保存（顺带加一名可用成员）后它仍在团队里——未调用移除、未换队长', async () => {

@@ -38,7 +38,12 @@ import { Input } from '../ui/Input';
 import { cn } from '../../lib/cn';
 import { ipc } from '../../ipc/client';
 import { defToEffectiveCaps } from '../../lib/capability-helpers';
-import { availableMembers, isMemberOnline } from '../../lib/member-status';
+import {
+  allMembersUnavailable,
+  availableMembers,
+  isMemberOnline,
+  NO_AVAILABLE_MEMBERS_LEAD,
+} from '../../lib/member-status';
 import type {
   CollabTarget,
   EffectiveCapabilities,
@@ -240,10 +245,13 @@ export function CollabSessionDialog({ initialTitle, initialTeamId,  onClose }: P
         {tab === 'agent' ? (
           <fieldset className="flex flex-col gap-1.5">
             <legend className="text-sm text-secondary">选择成员</legend>
-            {/* 空态按两个过滤后的列表判：没有可用的成员、也没有可加入的定义 */}
+            {/* 空态按两个过滤后的列表判：没有可用的成员、也没有可加入的定义。
+                有成员但没有可用的 → 说「无可用智能体」；一个成员都没有 → 原句（负责人 2026-12-07） */}
             {candidates.length === 0 && notJoined.length === 0 && (
               <div className="text-xs text-tertiary">
-                当前工作空间暂无智能体成员，请先到「智能体」页添加
+                {allMembersUnavailable(members)
+                  ? `${NO_AVAILABLE_MEMBERS_LEAD}，请先到「智能体」页添加`
+                  : '当前工作空间暂无智能体成员，请先到「智能体」页添加'}
               </div>
             )}
             {/* 多选引导文案（已选 >1 时出现，预览 B rev2 批准文案） */}

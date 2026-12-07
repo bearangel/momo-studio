@@ -53,3 +53,17 @@ export function availableMembers<T extends { unavailableReason?: AgentUnavailabl
 export function sessionMembersReadOnly(members: readonly MemberLike[]): boolean {
   return members.length === 0 || members.every((m) => m.unavailableReason != null);
 }
+
+/**
+ * 选择类界面的空态首句：工作空间有成员、但没有可用的（负责人 2026-12-07 定——只说这一句，不解释原因）。
+ * 建团队 / 创建协作会话 / 选择默认会话智能体三个弹窗各自把它与自己原有的「去哪儿添加」指引拼成整句；
+ * 一个成员都没有时不用它——那时「暂无智能体成员」字面成立。
+ */
+export const NO_AVAILABLE_MEMBERS_LEAD = '当前工作空间无可用智能体';
+
+/**
+ * 有成员、但每个成员都不可用。空清单 → false（选择类界面据此决定空态显示哪一句）。
+ */
+export function allMembersUnavailable(members: readonly MemberLike[]): boolean {
+  return members.length > 0 && members.every((m) => m.unavailableReason != null);
+}

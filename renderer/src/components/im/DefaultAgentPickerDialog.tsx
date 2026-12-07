@@ -27,7 +27,11 @@ import { Dialog } from '../ui/Dialog';
 import { EmptyState } from '../ui/EmptyState';
 import { ipc } from '../../ipc/client';
 import { defToEffectiveCaps } from '../../lib/capability-helpers';
-import { availableMembers } from '../../lib/member-status';
+import {
+  allMembersUnavailable,
+  availableMembers,
+  NO_AVAILABLE_MEMBERS_LEAD,
+} from '../../lib/member-status';
 import type { EffectiveCapabilities, WorkspaceAgentMember } from '../../ipc/types';
 
 interface Props {
@@ -130,7 +134,8 @@ export function DefaultAgentPickerDialog({ workspaceId, onContinue, onClose }: P
         {candidates.length === 0 ? (
           <EmptyState
             icon={Bot}
-            title="当前工作空间暂无智能体成员"
+            // 有成员但没有可用的 → 标题说「无可用智能体」；一个成员都没有 → 原标题（负责人 2026-12-07）
+            title={allMembersUnavailable(members) ? NO_AVAILABLE_MEMBERS_LEAD : '当前工作空间暂无智能体成员'}
             description="请先到「智能体」页添加智能体成员，再使用快速会话"
             action={
               <div className="flex justify-center mt-2">

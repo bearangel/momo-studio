@@ -17,6 +17,8 @@
 // 夹具里不可用的成员同时 lastRunning: true。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { AgentDefinition, EffectiveCapabilities, WorkspaceAgentMember } from '../../ipc/types';
 
 const { DefaultAgentPickerDialog } = await import('./DefaultAgentPickerDialog');
@@ -300,11 +302,13 @@ describe('DefaultAgentPickerDialog — 插件总闸：不列不可用成员（Ta
     await waitFor(() => expect(getEffectiveCapabilities).toHaveBeenCalledWith(['inst-1', 'inst-2']));
   });
 
-  it('只有一名成员且不可用：不自动预选、显示空态；不拉生效能力、没有确认按钮', async () => {
+  it('只有一名成员且不可用：不自动预选、显示空态「当前工作空间无可用智能体」；不拉生效能力、没有确认按钮', async () => {
     useAgentStore.setState({ members: [MEMBER_OFF] });
     const onContinue = vi.fn();
     renderPicker(onContinue);
-    expect(await screen.findByText('当前工作空间暂无智能体成员')).toBeInTheDocument();
+    expect(await screen.findByText('当前工作空间无可用智能体')).toBeInTheDocument();
+    expect(screen.queryByText('当前工作空间暂无智能体成员')).not.toBeInTheDocument();
+    // 说明不变
     expect(screen.getByText(/请先到「智能体」页添加智能体成员/)).toBeInTheDocument();
     expect(screen.queryByLabelText('导航员')).not.toBeInTheDocument();
     expect(screen.queryByRole('radio')).not.toBeInTheDocument();
@@ -312,6 +316,12 @@ describe('DefaultAgentPickerDialog — 插件总闸：不列不可用成员（Ta
     expect(getEffectiveCapabilities).not.toHaveBeenCalled();
     expect(setDefaultAgent).not.toHaveBeenCalled();
     expect(onContinue).not.toHaveBeenCalled();
+  });
+
+  it('首句取自 NO_AVAILABLE_MEMBERS_LEAD：弹窗源码里不写这句字面量', () => {
+    const src = fs.readFileSync(path.resolve(__dirname, 'DefaultAgentPickerDialog.tsx'), 'utf-8');
+    expect(src).toContain('NO_AVAILABLE_MEMBERS_LEAD');
+    expect(src).not.toContain('当前工作空间无可用智能体');
   });
 
   it('两名成员里只有一名可用 → 按可用清单判「仅一名」：自动预选那一名', async () => {

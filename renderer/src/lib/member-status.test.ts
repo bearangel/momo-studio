@@ -14,7 +14,9 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import {
+  NO_AVAILABLE_MEMBERS_LEAD,
   UNAVAILABLE_LABEL,
+  allMembersUnavailable,
   availableMembers,
   isMemberOnline,
   memberStatus,
@@ -326,5 +328,27 @@ describe('契约：与主进程源码对齐（读源码比对，不 import 主�
       1,
     );
     expect(normalize(mainExprs[0] ?? '')).toBe(normalize(helperExprs[0] ?? ''));
+  });
+});
+
+describe('allMembersUnavailable（有成员、但每个成员都不可用——选择类界面换空态首句的判据）', () => {
+  it('空清单 → false：那句「暂无智能体成员」字面成立，不换句', () => {
+    expect(allMembersUnavailable([])).toBe(false);
+  });
+
+  it('有成员且全部不可用 → true；只要有一名可用 → false', () => {
+    expect(allMembersUnavailable([mkMember('a', REASON)])).toBe(true);
+    expect(allMembersUnavailable([mkMember('a', REASON), mkMember('b', REASON)])).toBe(true);
+    expect(allMembersUnavailable([mkMember('a', REASON), mkMember('b', null)])).toBe(false);
+    expect(allMembersUnavailable([mkMember('a', null)])).toBe(false);
+  });
+
+  it('载荷缺 unavailableReason 键（旧载荷）= 可用 → false', () => {
+    const missingKey: TestMember = { instanceId: 'legacy', lastRunning: true };
+    expect(allMembersUnavailable([missingKey, mkMember('b', REASON)])).toBe(false);
+  });
+
+  it('首句常量逐字（负责人 2026-12-07 定：不解释原因）', () => {
+    expect(NO_AVAILABLE_MEMBERS_LEAD).toBe('当前工作空间无可用智能体');
   });
 });

@@ -30,7 +30,7 @@ import { Dialog } from '../ui/Dialog';
 import { EmojiPicker } from '../ui/EmojiPicker';
 import { Input } from '../ui/Input';
 import { cn } from '../../lib/cn';
-import { availableMembers } from '../../lib/member-status';
+import { allMembersUnavailable, availableMembers, NO_AVAILABLE_MEMBERS_LEAD } from '../../lib/member-status';
 import { TeamCapabilityPicker } from './TeamCapabilityPicker';
 import type { Team, TeamCapabilities, WorkspaceAgentMember } from '../../ipc/types';
 
@@ -211,7 +211,10 @@ export function TeamDialog({ onCreated,  editing, onClose }: Props) {
           </div>
           {candidates.length === 0 && (
             <div className="text-xs text-tertiary">
-              当前工作空间暂无智能体成员，请先在「智能体成员」Tab 添加
+              {/* 有成员但没有可用的 → 说「无可用智能体」；一个成员都没有 → 原句（负责人 2026-12-07） */}
+              {allMembersUnavailable(members)
+                ? `${NO_AVAILABLE_MEMBERS_LEAD}，请先在「智能体成员」Tab 添加`
+                : '当前工作空间暂无智能体成员，请先在「智能体成员」Tab 添加'}
             </div>
           )}
           {candidates.map((m) => {

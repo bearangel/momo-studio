@@ -21,6 +21,8 @@
 // 拒绝、原因经 store error 显示）。夹具里不可用的成员同时 lastRunning: true。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
+import fs from 'node:fs';
+import path from 'node:path';
 import type { AgentDefinition, Team, Workspace, WorkspaceAgentMember } from '../../ipc/types';
 
 const { CollabSessionDialog } = await import('./CollabSessionDialog');
@@ -546,15 +548,32 @@ describe('CollabSessionDialog — 插件总闸：成员候选与「加入」列�
     render(<CollabSessionDialog onClose={() => {}} />);
     expect(screen.queryByLabelText('导航员')).not.toBeInTheDocument();
     expect(screen.queryByText(EMPTY_TEXT)).not.toBeInTheDocument();
+    expect(screen.queryByText(/无可用智能体/)).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: '加入 评审员' })).toBeInTheDocument();
   });
 
-  it('成员全部不可用、且无可加入的定义 → 显示既有空态文案', () => {
+  const NO_AVAILABLE_TEXT = '当前工作空间无可用智能体，请先到「智能体」页添加';
+
+  it('成员全部不可用、且无可加入的定义 → 说「当前工作空间无可用智能体」', () => {
     useAgentStore.setState({ members: [MEMBER_OFF], definitions: [DEF_OFF] });
     render(<CollabSessionDialog onClose={() => {}} />);
-    expect(screen.getByText(EMPTY_TEXT)).toBeInTheDocument();
+    expect(screen.getByText(NO_AVAILABLE_TEXT)).toBeInTheDocument();
+    expect(screen.queryByText(EMPTY_TEXT)).not.toBeInTheDocument();
     expect(screen.queryByLabelText('导航员')).not.toBeInTheDocument();
     expect(screen.queryByText(JOIN_HEADER)).not.toBeInTheDocument();
+  });
+
+  it('没有成员、也没有可加入的定义 → 仍是原来那句', () => {
+    useAgentStore.setState({ members: [], definitions: [] });
+    render(<CollabSessionDialog onClose={() => {}} />);
+    expect(screen.getByText(EMPTY_TEXT)).toBeInTheDocument();
+    expect(screen.queryByText(/无可用智能体/)).not.toBeInTheDocument();
+  });
+
+  it('首句取自 NO_AVAILABLE_MEMBERS_LEAD：弹窗源码里不写这句字面量', () => {
+    const src = fs.readFileSync(path.resolve(__dirname, 'CollabSessionDialog.tsx'), 'utf-8');
+    expect(src).toContain('NO_AVAILABLE_MEMBERS_LEAD');
+    expect(src).not.toContain('当前工作空间无可用智能体');
   });
 
   it('「选择团队」页签不改：队长不可用的团队照列、照常可提交（拒绝与否由主进程裁决）', async () => {
