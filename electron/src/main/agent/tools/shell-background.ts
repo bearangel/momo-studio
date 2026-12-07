@@ -256,6 +256,17 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext)
       if (code !== 'EEXIST' || attempt === BG_LOG_DIR_MKDIR_MAX_ATTEMPTS - 1) throw err;
     }
   }
+  // 日志目录删除兜底：脱离进程组的进程（脚本自己 setsid 守护化）或 Windows 上的
+  // 子进程仍握着 out.log / err.log 时删除会失败（ENOTEMPTY / EBUSY）——写一行
+  // warn 不抛，本次的文本结果 / AbortError 照常交付（disposeBgCommands 同款兜底）
+  const removeLogDir = (): void => {
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[bash 后台] 清理日志目录失败：${dir}（${reason}）\n`);
+    }
+  };
   const outPath = path.join(dir, 'out.log');
   const errPath = path.join(dir, 'err.log');
   // 两个日志文件以追加模式打开，把文件描述符当 stdio 传给子进程（设计 §6.3）：
@@ -276,7 +287,7 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext)
   } catch (err) {
     // spawn 本身抛错（参数非法等）：关掉自己的 fd、删掉空目录，照前台抛错路径走
     try { fs.closeSync(outFd); fs.closeSync(errFd); } catch { /* 已关闭 */ }
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeLogDir();
     throw err;
   }
   fs.closeSync(outFd);
@@ -334,11 +345,15 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext)
     else ctx.abortSignal.addEventListener('abort', onAbort, { once: true });
   }
 
-  // 启动进程一退出 close 就到（stdio 是文件不是管道）——profile 清理与摘
-  // abort 监听都挂在这里，进程何时结束都能走到
+  // 启动进程一退出 close 就到（stdio 是文件描述符，不经过子进程的存活期）——
+  // profile 清理挂在这里。abort 监听是否摘掉要看进程组：启动脚本拉起的服务
+  // 还在跑（R14 场景）时保留监听（once: true，信号随回合失效），用户停止才能
+  // 立即杀整组（R11）；组空或还没退出过才摘
   child.on('close', () => {
     cleanProfileFiles();
-    if (ctx.abortSignal) ctx.abortSignal.removeEventListener('abort', onAbort);
+    if (!(exited && child.pid !== undefined && groupAlive(child.pid))) {
+      if (ctx.abortSignal) ctx.abortSignal.removeEventListener('abort', onAbort);
+    }
   });
 
   // spawn 失败（如 shell 不存在）：error 后 close 可能不来，就地清理 profile；
@@ -367,7 +382,7 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext)
   // 与前台 abort 同形抛 AbortError（chat loop 据此跳出整个循环）
   if (aborted) {
     cleanProfileFiles();
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeLogDir();
     const e = new Error('bash 被中断');
     e.name = 'AbortError';
     throw e;
@@ -376,7 +391,7 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext)
   if (outcome === 'error') {
     // spawn 失败：照 bashOnce 的 error 路径结算成说明文本，不登记后台命令，
     // 日志目录用不上——删掉
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeLogDir();
     return { text: `shell 启动失败: ${spawnErrorMsg ?? '未知错误'}`, blocked: false, dirs: [] };
   }
 
@@ -403,7 +418,7 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext)
     if (blocked) {
       parts.push(WRITE_BLOCKED_HINT);
     }
-    fs.rmSync(dir, { recursive: true, force: true });
+    removeLogDir();
     return {
       text: parts.join('\n\n'),
       blocked,
@@ -466,9 +481,9 @@ export async function readBackground(bgId: string, waitMs: number, ctx: ToolCont
   }
 
   // 显式后台没有管道：启动进程一退出 close 就到，进程组的死亡没有事件可等——
-  // 「已结束」只能在读取时判（设计 §6.1）：shell-exited 状态下探一次进程组，
-  // 组空（pgid 缺失视作不在）即落成 ended。等待前后各探一次：前探让已死的
-  // 命令免等，后探接住等待期间死掉的命令。
+  // 「已结束」只能在读取时判（设计 §6.1）：shell-exited 状态下探进程组，
+  // 组空（pgid 缺失视作不在）即落成 ended。进等待循环前探一次（已死的命令
+  // 免等）、循环每轮探一次（等待期间死掉的即刻返回）、循环后再探一次兜底。
   const settleExplicitEnded = (): void => {
     if (cmd.mode !== 'explicit' || cmd.status !== 'shell-exited') return;
     if (cmd.pgid === null || !groupAlive(cmd.pgid)) cmd.status = 'ended';
@@ -486,6 +501,11 @@ export async function readBackground(bgId: string, waitMs: number, ctx: ToolCont
     && ctx.abortSignal?.aborted !== true
   ) {
     await sleep(BG_READ_POLL_MS);
+    // 每轮做一次显式后台的结束探测：显式后台没有事件把 shell-exited 推进到
+    // ended——命令在等待期间结束时靠这一步认出，读取即刻返回、不等满 waitMs
+    //（design §6.4「一出现新输出或结束就返回」）。探测是 kill(-pgid, 0)，只在
+    // shell-exited 期间发生
+    settleExplicitEnded();
   }
   if (ctx.abortSignal?.aborted) {
     const e = new Error('bash 被中断');
