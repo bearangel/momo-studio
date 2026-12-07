@@ -38,6 +38,7 @@ import {
   insertTask,
   transitionTaskStatus,
   getTask,
+  listTasks,
   type TaskStatus,
 } from '../../src/main/storage/tasks/repo';
 import type { TaskRow } from '../../src/main/storage/tasks/repo';
@@ -402,9 +403,10 @@ describe('task:create（v29 委派目标三列 + 循环规则）', () => {
       scheduledAt: 123,
     })) as TaskRow;
 
-    // 入参三列 + 循环规则落到返回 row（T1/T4/T6 消费者以此为权威源）
+    // 入参三列 + 循环规则落到返回 row（T1/T4/T6 消费者以此为权威源）；
+    // 旧编码 daily@ 写入即换算成 cron 归一形态（cron 化设计 R1）
     expect(created.targetTeamId).toBe('team1');
-    expect(created.recurrenceRule).toBe('daily@09:00');
+    expect(created.recurrenceRule).toBe('cron:0 9 * * *');
     expect(created.scheduledAt).toBe(123);
     // 三列互斥（DB trigger 强制）：未传的两列保持 null
     expect(created.targetSessionId).toBeNull();
@@ -513,6 +515,42 @@ describe('task:create（v29 委派目标三列 + 循环规则）', () => {
       scheduledAt: Date.now() + 60_000,
     })) as TaskRow;
     expect(created.status).toBe('draft');
+  });
+
+  // 循环规则写入即校验（cron 化设计 R1/R5）：合法规则以归一形态入库
+  // （裸表达式补 cron: 前缀、旧编码 daily@ 换算、空白 → null）
+  it('task:create：cron 与旧编码都接受，入库的是归一后的形态', async () => {
+    const handler = handlers.get('task:create')!;
+    const cron = (await handler!(null, { workspaceId: 'ws1', title: 'A', creatorUserId: 'owner', recurrenceRule: '0 9 * * MON-FRI' })) as TaskRow;
+    expect(cron.recurrenceRule).toBe('cron:0 9 * * 1-5');
+    const legacy = (await handler!(null, { workspaceId: 'ws1', title: 'B', creatorUserId: 'owner', recurrenceRule: 'daily@09:00' })) as TaskRow;
+    expect(legacy.recurrenceRule).toBe('cron:0 9 * * *');
+    const blank = (await handler!(null, { workspaceId: 'ws1', title: 'C', creatorUserId: 'owner', recurrenceRule: '  ' })) as TaskRow;
+    expect(blank.recurrenceRule).toBeNull();
+  });
+
+  // 非法规则人话拒绝、零写入——库中没有那条任务
+  it('task:create：非法规则人话拒绝、零写入', async () => {
+    const handler = handlers.get('task:create')!;
+    await expect(handler!(null, { workspaceId: 'ws1', title: 'X', creatorUserId: 'owner', recurrenceRule: '0 9 * *' }))
+      .rejects.toThrow('循环规则无效：循环规则需要 5 段（分 时 日 月 周），收到 4 段');
+    expect(listTasks({ workspaceId: 'ws1' }).filter((t) => t.title === 'X')).toHaveLength(0);
+  });
+
+  // task:update：只在补丁带 recurrenceRule 键且与任务行现值不同时校验（与
+  // 「指派目标只在变化时校验」同一口径）——原样回传的旧编码串不动、清空不校验；
+  // 拒绝时整笔补丁不落（任务行不动）
+  it('task:update：规则变了才校验并归一；原样回传与清空不校验', async () => {
+    const update = handlers.get('task:update')!;
+    const t = insertTask({ workspaceId: 'ws1', title: 'U', creatorUserId: 'owner', recurrenceRule: 'daily@09:00' });
+    await update!(null, t.id, { title: 'U2', recurrenceRule: 'daily@09:00' });      // 原样回传：保持旧串
+    expect(getTask(t.id)!.recurrenceRule).toBe('daily@09:00');
+    await update!(null, t.id, { recurrenceRule: 'cron:0 9,12 * * *' });
+    expect(getTask(t.id)!.recurrenceRule).toBe('cron:0 9,12 * * *');
+    await update!(null, t.id, { recurrenceRule: null });
+    expect(getTask(t.id)!.recurrenceRule).toBeNull();
+    await expect(update!(null, t.id, { recurrenceRule: '0 25 * * *' })).rejects.toThrow('循环规则无效：小时 25 超出 0–23');
+    expect(getTask(t.id)!.recurrenceRule).toBeNull();                              // 拒绝时不动行
   });
 });
 

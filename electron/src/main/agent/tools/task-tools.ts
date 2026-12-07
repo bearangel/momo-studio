@@ -37,6 +37,8 @@
 //     本机指派它时在写库之前拒绝——两处都只读可用性（task/reception 的断言、成员行上的
 //     unavailableReason），不另写一份判定。
 import { parseAcceptancePolicy } from '../../task/acceptance-policy';
+// 循环规则写入口校验与归一（cron 化设计 R1/R6）：零依赖叶子，三个写入口共用
+import { validateRecurrenceRule } from '../../task/recurrence-rule';
 import { getMemoryProvider } from '../../memory';
 import {
   getTask,
@@ -257,6 +259,12 @@ export async function createTask(
     }
     return createTaskRouted(input, deps.ports ?? (await defaultPorts()));
   }
+  // 循环规则写入即校验（cron 化设计 R1/R6）：只管本机落库路径——外派路由在上方
+  // 提前 return 的分支里，不带循环规则。落库前归一：非法规则人话拒绝（工具报错、
+  // 不建任务，落在任何写库之前）；合法规则以归一形态入库（裸表达式补 cron: 前缀、
+  // 旧编码 daily@/weekly@ 换算、空白 → null），验收策略推断同源用归一值
+  const v = validateRecurrenceRule(input.recurrenceRule);
+  if (!v.ok) throw new Error(`循环规则无效：${v.error}`);
   // 分组校验（看板重构 Task 8）：组存在 + 同 ws + 未归档，任一不满足即拒绝落库
   // ——防 LLM 幻觉 ID 产出孤儿分组引用 / 跨 ws 落组 / 落进已归档组复活语义
   if (input.groupId != null) {
@@ -299,9 +307,9 @@ export async function createTask(
       targetTeamId: input.targetTeamId,
       targetSessionId: input.targetSessionId,
       sourceSessionId: inheritedSourceSessionId,
-      recurrenceRule: input.recurrenceRule,
+      recurrenceRule: v.rule,
       // D8：工具面验收策略（字符串枚举对 LLM 友好）→ auto_accept 布尔
-      autoAccept: parseAcceptancePolicy(input.acceptancePolicy, input.recurrenceRule),
+      autoAccept: parseAcceptancePolicy(input.acceptancePolicy, v.rule),
       scheduledAt: input.scheduledAt,
       groupId: input.groupId,
     },

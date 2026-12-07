@@ -19,6 +19,7 @@ import { runMigrations, closeDb, getDb } from '../../../src/main/storage/db';
 import {
   insertTask,
   transitionTaskStatus,
+  getTask,
 } from '../../../src/main/storage/tasks/repo';
 import { insertMessage } from '../../../src/main/storage/messages/repo';
 import { insertEvent } from '../../../src/main/storage/messages/events-repo';
@@ -525,5 +526,36 @@ describe('create_task 指派目标不可用（插件总闸）', () => {
     expect((err as Error).message).toBe(
       '跨节点路由与本机指派互斥——routing 存在时不可携带 assigneeAgentId / targetSessionId',
     );
+  });
+});
+
+// 循环规则写入即校验（cron 化设计 R6）：create_task 落库前归一——裸表达式补
+// cron: 前缀、空白 = 不重复（null）、间隔族原样；非法规则工具报错、不建任务；
+// 非字符串入参由既有的参数解析先拦。listTasks 是工具模块的 async 包装，断言前 await。
+describe('create_task 的循环规则（设计 R6）', () => {
+  const ctx = { workspaceId: 'ws1', creatorUserId: '@owner:home', roomId: null } as unknown as ToolContext;
+  it.each([
+    ['', null],                                              // 空串 = 不重复
+    ['0 9 * * *', 'cron:0 9 * * *'],                          // 裸表达式自动补前缀
+    ['every:2h', 'every:2h'],
+  ])('recurrenceRule=%j → 入库 %j', async (input, stored) => {
+    const tools = new TaskTools();
+    const raw = await tools.execute('create_task', { title: 'T', recurrenceRule: input }, ctx);
+    const row = getTask((JSON.parse(raw) as { id: string }).id)!;
+    expect(row.status).toBe('draft');                         // 无指派 → 草稿，规则照存
+    expect(row.recurrenceRule).toBe(stored);
+  });
+  it.each([
+    ['0 0 9 * * *', '只支持 5 段（分 时 日 月 周），不支持秒或年'],
+    ['@daily', '无法识别的循环规则'],
+  ])('非法输入 %j → 工具报错、不建任务', async (input, text) => {
+    const tools = new TaskTools();
+    await expect(tools.execute('create_task', { title: 'T', recurrenceRule: input }, ctx)).rejects.toThrow(`循环规则无效：${text}`);
+    expect(await listTasks({ workspaceId: 'ws1' })).toHaveLength(0);
+  });
+  it('非字符串入参：工具报错（既有的参数解析先拦）、不建任务', async () => {
+    const tools = new TaskTools();
+    await expect(tools.execute('create_task', { title: 'T', recurrenceRule: 42 }, ctx)).rejects.toThrow();
+    expect(await listTasks({ workspaceId: 'ws1' })).toHaveLength(0);
   });
 });
