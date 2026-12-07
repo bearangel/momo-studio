@@ -6,7 +6,7 @@
 // （constructor / __proto__）与星期区间端点 7 的回归用例分别落在非法输入表与
 // 「星期数值域 0–7」一节。
 import { describe, it, expect } from 'vitest';
-import { nextCronRun, nextRecurrenceRuns, parseCron, parseRecurrenceRule } from '../../src/main/task/recurrence-rule';
+import { nextCronRun, nextRecurrenceRuns, parseCron, parseRecurrenceRule, validateRecurrenceRule } from '../../src/main/task/recurrence-rule';
 
 describe('parseCron（设计 R2）', () => {
   it('通行写法全部可解析', () => {
@@ -180,5 +180,32 @@ describe('nextCronRun / parseRecurrenceRule / nextRecurrenceRuns（设计 R3）'
     } finally {
       if (prev === undefined) delete process.env.TZ; else process.env.TZ = prev;
     }
+  });
+});
+
+const UNRECOGNIZED = '无法识别的循环规则：按时间点重复请写 5 段 cron 表达式（分 时 日 月 周），按间隔重复请写成 every:30m 这样的形式';
+
+describe('validateRecurrenceRule（设计 R1 / R2 / R5）', () => {
+  const NOW = new Date(2026, 0, 1).getTime();
+  it('空白与缺省 → 不重复', () => {
+    for (const v of [null, undefined, '', '   ']) expect(validateRecurrenceRule(v, NOW)).toEqual({ ok: true, rule: null });
+  });
+  it('三族都接受，并归一成应入库的形态', () => {
+    expect(validateRecurrenceRule('every:30m', NOW)).toEqual({ ok: true, rule: 'every:30m' });
+    expect(validateRecurrenceRule('0 8-18/2 * * 1-5', NOW)).toEqual({ ok: true, rule: 'cron:0 8-18/2 * * 1-5' });
+    expect(validateRecurrenceRule('cron:0 9 * * MON-FRI', NOW)).toEqual({ ok: true, rule: 'cron:0 9 * * 1-5' });
+    expect(validateRecurrenceRule('daily@09:00', NOW)).toEqual({ ok: true, rule: 'cron:0 9 * * *' });
+    expect(validateRecurrenceRule('weekly@1,09:00', NOW)).toEqual({ ok: true, rule: 'cron:0 9 * * 1' });
+  });
+  it.each([
+    ['每周一', UNRECOGNIZED],
+    ['every:0m', '间隔需大于 0'],
+    ['every:30x', UNRECOGNIZED],
+    ['daily@25:00', '小时 25 超出 0–23'],
+    ['0 0 31 2 *', '这条规则在未来 5 年内没有运行时间'],
+    ['@daily', UNRECOGNIZED],
+    [42, '循环规则需为字符串'],
+  ])('非法输入 %s → 人话报错', (input, error) => {
+    expect(validateRecurrenceRule(input, NOW)).toEqual({ ok: false, error });
   });
 });

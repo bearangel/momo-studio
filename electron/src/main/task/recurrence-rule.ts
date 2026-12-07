@@ -393,3 +393,72 @@ export function nextRecurrenceRuns(rule: string, from: number, count: number): n
   }
   return runs;
 }
+
+// ---------------------------------------------------------------------------
+// 写入口校验与归一（设计 R1 / R2 / R5）：界面 / IPC / agent 工具三处落库前共用
+// ---------------------------------------------------------------------------
+
+/** 「无法识别」兜底文案：不带前缀，界面与工具报错直接展示 */
+const UNRECOGNIZED_RULE =
+  '无法识别的循环规则：按时间点重复请写 5 段 cron 表达式（分 时 日 月 周），按间隔重复请写成 every:30m 这样的形式';
+
+/** 校验结果：成功带归一后应入库的规则串（空白 / 缺省 → null）；失败带人话报错 */
+export type RecurrenceValidation =
+  | { ok: true; rule: string | null }
+  | { ok: false; error: string };
+
+/**
+ * cron 族共用关卡：parseCron 通过后做 5 年可达性检查（nextCronRun 判 null 即
+ * 永不运行），两关都过才落 `cron:` + 归一串；任何一关不过都把人话报错原样带出，
+ * 全程不抛错。
+ */
+function admitCronRule(parsed: CronParse, now: number): RecurrenceValidation {
+  if (!parsed.ok) return { ok: false, error: parsed.error };
+  if (nextCronRun(now, parsed.expression) === null) {
+    return { ok: false, error: '这条规则在未来 5 年内没有运行时间' };
+  }
+  return { ok: true, rule: `cron:${parsed.expression}` };
+}
+
+/**
+ * 规则串写入口校验与归一（设计 R1 / R2 / R5）：把用户输入归一成应入库的形态——
+ * 间隔族写 `every:<n><单位>`（十进制重写、去前导零），cron 族写 `cron:` + 归一
+ * 表达式；空白 / 缺省 → rule 为 null（不重复）。判定顺序：every: → cron: →
+ * 旧编码（daily@ / weekly@）→ 裸 5 段 → 「无法识别」兜底。cron: 前缀必须先于
+ * 裸表达式判定——`cron:0 9 * * *` 按空白切也是 5 段，顺序反了会把前缀当分钟段
+ * 的非法写法报出来。带前缀的输入先换算再交 parseCron 取具体报错（如
+ * `daily@25:00` →「小时 25 超出 0–23」）；weekly@ 的星期只认 0–6（与
+ * parseRecurrenceRule 同值域），形状对不上的旧编码不算这一类。可达性检查只对
+ * cron 族做（间隔族恒有下一刻），在 admitCronRule 里判 5 年内可达。全程不抛错，
+ * 失败一律走返回值（规则坏不得拖垮调用方）。
+ */
+export function validateRecurrenceRule(rule: unknown, now?: number): RecurrenceValidation {
+  // 缺省（未设置 / 清空）与空白串都表示「不重复」，落库为 null
+  if (rule === null || rule === undefined) return { ok: true, rule: null };
+  if (typeof rule !== 'string') return { ok: false, error: '循环规则需为字符串' };
+  const trimmed = rule.trim();
+  if (trimmed.length === 0) return { ok: true, rule: null };
+
+  // 间隔族：every:<n><单位>——n ≥ 1
+  const ev = /^every:(\d+)([mhd])$/.exec(trimmed);
+  if (ev) {
+    const n = parseInt(ev[1] ?? '', 10);
+    if (n < 1) return { ok: false, error: '间隔需大于 0' };
+    return { ok: true, rule: `every:${n}${ev[2] ?? ''}` };
+  }
+
+  const at = now ?? Date.now();
+  if (trimmed.startsWith('cron:')) return admitCronRule(parseCron(trimmed.slice(5)), at);
+
+  // 旧编码（读侧 parseRecurrenceRule 同款换算的写入口对偶）：形状对得上才换算，
+  // 换算结果交 parseCron 取具体报错
+  const dv = /^daily@(\d{1,2}):(\d{2})$/.exec(trimmed);
+  if (dv) return admitCronRule(parseCron(`${dv[2] ?? ''} ${dv[1] ?? ''} * * *`), at);
+  const wv = /^weekly@([0-6]),(\d{1,2}):(\d{2})$/.exec(trimmed);
+  if (wv) return admitCronRule(parseCron(`${wv[3] ?? ''} ${wv[2] ?? ''} * * ${wv[1] ?? ''}`), at);
+
+  // 裸输入：按空白切恰好 5 段才交 parseCron（段数错误的人话由它统一给出），
+  // 其余一律「无法识别」
+  if (trimmed.split(/\s+/).length === 5) return admitCronRule(parseCron(trimmed), at);
+  return { ok: false, error: UNRECOGNIZED_RULE };
+}
