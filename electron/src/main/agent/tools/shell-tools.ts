@@ -111,8 +111,11 @@ function clamp(v: number, min: number, max: number): number {
 /**
  * ShellTools —— bash 工具模块。v1.5 Task 8 引入。
  *
- * 工具名：bash。参数：command（必填）、timeoutMs（可选，默认 30000，最大 120000）。
- * 返回格式：`exit_code: <code>` 开头，后接 stdout / stderr / 超时标记 / 截断标记。
+ * 工具名：bash。参数五个：command（执行形态必填）、timeoutMs（前台等待上限，默认
+ * 30000，最大 120000——到点未结束转入后台，不杀进程）、run_in_background（显式后台，
+ * 立即返回编号）、bgId + waitMs（读取后台命令的后续输出与状态）。返回格式：前台
+ * 结算以 `exit_code: <code>` 开头；转后台结算以 `exit_code: null` 开头并附编号与
+ * 读取指引；后接 stdout / stderr / 截断标记。
  */
 // 类外常量（Tier 划分见 spec §3）：
 /** 测试钩子：等待循环替身（spec §12——单测注入受控 covered/timeout 序列） */
@@ -136,11 +139,11 @@ const SHELL_CATALOG_META: Record<string, ToolMeta> = {
 const SHELL_DESC_BASE_COMMON_INTRO = '在 workspace 根目录执行 shell 命令';
 
 /**
- * 描述公共段（平台无关）：超时 / 截断 / 退出码 / 每条命令独立 shell。
- * 这类说明三平台一致，也是 brief 要求逐字保留的部分。
+ * 描述公共段（平台无关）：前台等待与到点转后台 / 显式后台指引 / 截断 / 退出码 /
+ * 每条命令独立 shell。这类说明三平台一致，也是 brief 要求逐字保留的部分。
  */
 const SHELL_DESC_BASE_COMMON =
-  '30s 超时，stdout+stderr 各截断 10KB。退出码非 0 不抛错。每条命令独立 shell，cd 不持久。';
+  '默认在前台等待 30s（timeoutMs 可调，最长 120s）；到点还没结束不会杀进程，而是转入后台并返回编号——之后用 bgId 读取它的后续输出与退出状态。不会自行结束的命令（服务、dev server、watch）和已知很耗时的命令，直接传 run_in_background: true。stdout+stderr 每次各截断 10KB。退出码非 0 不抛错。每条命令独立 shell，cd 不持久。';
 
 /**
  * POSIX 专属：沙箱写面与 GUI 启动限制（bwrap/seatbelt 语义）。
@@ -151,12 +154,12 @@ const SHELL_DESC_BASE_POSIX_SANDBOX =
   '（受 OS 沙箱约束：读全盘但敏感目录不可读、仅可写 workspace 与 /tmp；网络出站按沙箱设置双态——永久允许（默认）/拒绝）。沙箱内无法启动 GUI 应用与系统浏览器（open/LaunchServices 被拒）——需要打开网页时用 browser_navigate 等浏览器工具。';
 
 /**
- * POSIX 专属：后台进程（进程组）与 ps / kill 拦截语义。
- * win32 无进程组语义（超时杀树走 taskkill），且 PowerShell 没有 ps/kill/lsof，
- * `&` 是调用运算符而非后台化——同样不得出现在 win32 描述里。
+ * POSIX 专属：进程组存活语义（含 & 启动的后台进程与转入后台的命令）与
+ * ps / kill 拦截语义。win32 无进程组语义（超时杀树走 taskkill），且 PowerShell
+ * 没有 ps/kill/lsof，`&` 是调用运算符而非后台化——同样不得出现在 win32 描述里。
  */
 const SHELL_DESC_BASE_POSIX_PROCESS =
-  '后台进程（& 启动）在本回合内可跨命令存活，回合结束时由平台统一回收——不要依赖跨回合的后台服务（下回合需重启）。沙箱内 ps 与 kill 系统调用被拦截（kill -0/pkill 会误报「进程已死/无权限」）：查自己启动的进程用 process_list，判端口占用用 lsof/curl，关闭自己启动的服务用 process_kill（bash 里 kill 必失败）。';
+  'bash 启动的所有进程（含 & 启动的后台进程与转入后台的命令）都在本回合内有效，回合结束时由平台统一回收；要留到后续回合的服务用 process_keep 保留——不要依赖未经保留的后台服务（下回合需重启）。沙箱内 ps 与 kill 系统调用被拦截（kill -0/pkill 会误报「进程已死/无权限」）：查自己启动的进程用 process_list，判端口占用用 lsof/curl，关闭自己启动的服务用 process_kill（bash 里 kill 必失败）。';
 
 /** posix 白名单提示：posix 清单含 PATH/HOME/USER/TERM…（大小写敏感，见 POSIX_ALLOWED_ENV） */
 const SHELL_DESC_ENV_HINT_POSIX =
@@ -228,7 +231,7 @@ export class ShellTools implements ToolModule {
         type: 'object',
         properties: {
           command: { type: 'string', description: '完整 shell 命令' },
-          timeoutMs: { type: 'number', description: '超时毫秒，默认 30000，最大 120000' },
+          timeoutMs: { type: 'number', description: '前台等待上限毫秒，默认 30000，最大 120000；到点未结束转入后台，不杀进程' },
           run_in_background: { type: 'boolean', description: 'true 时不等前台窗口，立即转入后台并返回编号（服务 / dev server / watch / 已知很耗时的命令）' },
           bgId: { type: 'string', description: '读取后台命令：传入 bash 返回的后台命令编号（如 "bg-3f9a2c"），与 command 二选一；返回尚未读过的输出与状态' },
           waitMs: { type: 'number', description: '配合 bgId：最多等待新输出或结束的毫秒数，默认 0，最大 120000；等待一条还在运行的命令时建议带上，不必反复空轮询' },

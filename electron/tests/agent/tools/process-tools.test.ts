@@ -4,11 +4,17 @@
 //   1. 参数面：port/pid/pgid 校验、三选一必填（错误路径有中文反馈）
 //   2. 非 fork 环境（无 process.send）：桥快速 reject 而非挂等——工具层透传
 //   3. 工具注册中心：process_list / process_kill 已登记
+//   4. 后台命令三件套（Task 9）：process_keep 说明、process_list 并列后台命令、
+//      process_keep 成功后把后台命令标成已保留（主进程应答经 child-ipc-sim 投递）
 // （授权击杀/成员清点的真实语义由 tests/sandbox/process-registry.test.ts
 //   对真进程锁定；runner 路由由 agent-runner.test.ts 锁定）
 import { describe, it, expect } from 'vitest';
 import { ProcessTools } from '../../../src/main/agent/tools/process-tools';
 import { buildToolRegistry } from '../../../src/main/agent/tools';
+import { handleProcessOpResult } from '../../../src/main/agent/tools/process-bridge';
+import { registerBgCommand, takeBgCommands } from '../../../src/main/agent/tools/background-tasks';
+import { createMemoryTail } from '../../../src/main/agent/tools/background-output';
+import { emitChildIpcMessage } from '../child-ipc-sim';
 import type { ToolContext } from '../../../src/main/agent/tools/types';
 import { WorkspaceFS } from '../../../src/main/files/workspace-fs';
 import os from 'node:os';
@@ -60,5 +66,83 @@ describe('工具注册中心', () => {
     const names = defs.map((d) => d.name);
     expect(names).toContain('process_list');
     expect(names).toContain('process_kill');
+  });
+});
+
+// ═══ 后台命令三件套（Task 9）═══
+// 后两条模拟主进程应答：替换 process.send（被调时按 op 用 emitChildIpcMessage 投
+// process-op:result——不回应答桥会等 15s 超时），并临时 process.on('message',
+// handleProcessOpResult)；两者都在 finally 复原/摘除——上面的用例依赖
+// process.send 缺失走桥的快速 reject 路径。
+describe('process 工具与后台命令表（Task 9）', () => {
+  it('process_keep 的说明：两类情况应当保留，并指向 run_in_background', () => {
+    const def = tools.getDefs().find((d) => d.name === 'process_keep')!;
+    expect(def.description).toContain('本会话后续还要继续使用的服务');
+    expect(def.description).toContain('run_in_background');
+    expect(def.description).not.toContain('仅用户明确要求保留时使用');
+  });
+
+  it('process_list：先列本回合的后台命令，再列进程组；两者都没有时是原文案', async () => {
+    takeBgCommands(ctx.streamSessionId);
+    const origSend = process.send;
+    const handler = (m: unknown): void => handleProcessOpResult(m);
+    (process as { send?: (msg: unknown) => boolean }).send = (msg: unknown) => {
+      const op = msg as { type?: string; requestId?: string };
+      if (op.type === 'process-op') {
+        emitChildIpcMessage({ type: 'process-op:result', requestId: op.requestId, ok: true, payload: { groups: [] } });
+      }
+      return true;
+    };
+    process.on('message', handler);
+    try {
+      expect(await tools.execute('process_list', {}, ctx)).toContain('本回合无存活的后台进程组');
+      const cmd = registerBgCommand({
+        streamSessionId: ctx.streamSessionId,
+        command: 'echo hi\n第二行',
+        mode: 'auto',
+        timeoutMs: 30000,
+        pgid: null,
+        sandboxTag: 'unsandboxed:test',
+        out: createMemoryTail(1024),
+        err: createMemoryTail(1024),
+      });
+      const r = await tools.execute('process_list', {}, ctx);
+      expect(r.split('\n')[0]).toMatch(new RegExp(`^后台命令 ${cmd.bgId}：运行中（已运行 \\d+s）  echo hi$`));
+    } finally {
+      (process as { send?: (msg: unknown) => boolean }).send = origSend;
+      process.off('message', handler);
+      takeBgCommands(ctx.streamSessionId);
+    }
+  });
+
+  it('process_keep 成功后把对应进程组的后台命令标成已保留', async () => {
+    const origSend = process.send;
+    const handler = (m: unknown): void => handleProcessOpResult(m);
+    (process as { send?: (msg: unknown) => boolean }).send = (msg: unknown) => {
+      const op = msg as { type?: string; requestId?: string };
+      if (op.type === 'process-op') {
+        emitChildIpcMessage({ type: 'process-op:result', requestId: op.requestId, ok: true, payload: { pgid: 777, port: 8080 } });
+      }
+      return true;
+    };
+    process.on('message', handler);
+    try {
+      const cmd = registerBgCommand({
+        streamSessionId: ctx.streamSessionId,
+        command: 'sleep 9',
+        mode: 'auto',
+        timeoutMs: 30000,
+        pgid: 777,
+        sandboxTag: 'unsandboxed:test',
+        out: createMemoryTail(1024),
+        err: createMemoryTail(1024),
+      });
+      await tools.execute('process_keep', { port: 8080 }, ctx);
+      expect(cmd.kept).toBe(true);
+    } finally {
+      (process as { send?: (msg: unknown) => boolean }).send = origSend;
+      process.off('message', handler);
+      takeBgCommands(ctx.streamSessionId);
+    }
   });
 });

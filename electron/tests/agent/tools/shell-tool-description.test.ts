@@ -78,8 +78,8 @@ describe('shellToolDescription', () => {
     const expected = [
       '在 workspace 根目录执行 shell 命令（受 OS 沙箱约束：读全盘但敏感目录不可读、仅可写 workspace 与 /tmp；网络出站按沙箱设置双态——永久允许（默认）/拒绝）。',
       '沙箱内无法启动 GUI 应用与系统浏览器（open/LaunchServices 被拒）——需要打开网页时用 browser_navigate 等浏览器工具。',
-      '30s 超时，stdout+stderr 各截断 10KB。退出码非 0 不抛错。每条命令独立 shell，cd 不持久。',
-      '后台进程（& 启动）在本回合内可跨命令存活，回合结束时由平台统一回收——不要依赖跨回合的后台服务（下回合需重启）。',
+      '默认在前台等待 30s（timeoutMs 可调，最长 120s）；到点还没结束不会杀进程，而是转入后台并返回编号——之后用 bgId 读取它的后续输出与退出状态。不会自行结束的命令（服务、dev server、watch）和已知很耗时的命令，直接传 run_in_background: true。stdout+stderr 每次各截断 10KB。退出码非 0 不抛错。每条命令独立 shell，cd 不持久。',
+      'bash 启动的所有进程（含 & 启动的后台进程与转入后台的命令）都在本回合内有效，回合结束时由平台统一回收；要留到后续回合的服务用 process_keep 保留——不要依赖未经保留的后台服务（下回合需重启）。',
       '沙箱内 ps 与 kill 系统调用被拦截（kill -0/pkill 会误报「进程已死/无权限」）：查自己启动的进程用 process_list，判端口占用用 lsof/curl，关闭自己启动的服务用 process_kill（bash 里 kill 必失败）。',
       '支持 && 串联；外部程序从 PATH 解析——PATH 已并入用户登录 shell 的工具链目录（如 sdkman、homebrew），出现 command not found 通常确属未安装而非工具链不可见。',
       '环境变量是受限白名单：只传 PATH/HOME 等基础变量，不要依赖 PATH 以外的自定义变量（自设的 API key 等取不到，需要时走专用工具）。',
@@ -87,5 +87,13 @@ describe('shellToolDescription', () => {
     expect(shellToolDescription('linux', null)).toBe(expected);
     // 非 win32 同一条 posix 文案（darwin 不受影响）
     expect(shellToolDescription('darwin', null)).toBe(expected);
+  });
+
+  it('三平台共有段都讲了转后台与显式后台，且 win32 仍不携带 POSIX 专属断言', () => {
+    for (const [p, s] of [['linux', null], ['darwin', null], ['win32', 'pwsh.exe'], ['win32', null]] as const) {
+      const d = shellToolDescription(p, s);
+      expect(d).toContain('转入后台并返回编号'); expect(d).toContain('run_in_background: true'); expect(d).toContain('bgId');
+    }
+    expect(shellToolDescription('win32', 'pwsh.exe')).not.toContain('& 启动');
   });
 });

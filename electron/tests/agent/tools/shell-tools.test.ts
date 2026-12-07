@@ -589,3 +589,17 @@ describe('isCovered 源码锁（spec hard-gate §4.2）', () => {
     expect(src).not.toContain('eff.toolchainOn');
   });
 });
+
+// ═══ 参数表（Task 9）：五个参数与逐字说明 ═══
+// 对前几个任务落好的参数形状与说明文案的回归锁：键序即模型看到的参数顺序。
+// （timeoutMs 的说明随 Task 9 的文案修订落地——到点未结束转入后台，不杀进程。）
+describe('bash 参数表', () => {
+  it('bash 的参数表：五个参数与逐字说明', () => {
+    const props = (new ShellTools().getDefs()[0]!.inputSchema as { properties: Record<string, { description?: string }> }).properties;
+    expect(Object.keys(props)).toEqual(['command', 'timeoutMs', 'run_in_background', 'bgId', 'waitMs']);
+    expect(props.timeoutMs!.description).toBe('前台等待上限毫秒，默认 30000，最大 120000；到点未结束转入后台，不杀进程');
+    expect(props.run_in_background!.description).toBe('true 时不等前台窗口，立即转入后台并返回编号（服务 / dev server / watch / 已知很耗时的命令）');
+    expect(props.bgId!.description).toBe('读取后台命令：传入 bash 返回的后台命令编号（如 "bg-3f9a2c"），与 command 二选一；返回尚未读过的输出与状态');
+    expect(props.waitMs!.description).toBe('配合 bgId：最多等待新输出或结束的毫秒数，默认 0，最大 120000；等待一条还在运行的命令时建议带上，不必反复空轮询');
+  });
+});

@@ -11,6 +11,7 @@
 
 import type { LLMToolDef } from '../llm-provider';
 import { requestProcessList, requestProcessKill, requestProcessKeep } from './process-bridge';
+import { bgStatusLabel, listBgCommands, markBgKeptByPgid } from './background-tasks';
 import type { ToolContext, ToolModule } from './types';
 import { buildCatalog, type ToolCatalogEntry, type ToolMeta } from './catalog-entry';
 
@@ -34,11 +35,13 @@ export class ProcessTools implements ToolModule {
       {
         name: 'process_keep',
         description:
-          '把本回合 bash 启动的服务标记为「用户保留」——回合结束后继续存活，供用户在浏览器中'
-          + '亲自查看/验收（典型场景：起 dev server → 验证 → 本工具保留 → 告知用户访问地址 → 回合正常结束）。'
+          '把本回合 bash 启动的服务标记为「保留」——回合结束后继续存活。两类情况应当保留：用户明确要求保留；'
+          + '或本会话后续还要继续使用的服务（例如你为端到端测试起的环境，稍后还要修了再测）。'
+          + '一次性命令和无人使用的服务不要保留（回合结束平台自动回收即可）。'
+          + '要保留的服务请用 bash 的 run_in_background 启动——它的输出直接写文件，不依赖 agent 的运行时进程；'
+          + '前台启动（含到点转后台）的服务保留之后不保证长期存活。'
           + '三选一指定目标（推荐 port）。上限：每工作空间 5 个保留服务，超出需先 process_kill 关旧的。'
-          + '保留服务的生命周期：app 会话内有效（应用重启即全部回收）；用户验收完毕后可用 process_kill(port) 关闭。'
-          + '仅用户明确要求保留时使用——无人查看的服务不要保留（回合结束平台自动回收即可）。',
+          + '保留服务的生命周期：app 会话内有效（应用重启即全部回收）；用完可用 process_kill(port) 关闭。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -84,17 +87,20 @@ export class ProcessTools implements ToolModule {
 
   private async executeList(ctx: ToolContext): Promise<string> {
     const res = await requestProcessList(ctx.streamSessionId, ctx.workspaceId);
-    if (res.groups.length === 0) {
+    // 本回合的后台命令行排在进程组信息之前（状态短语与命令首行之间两个空格，命令取首行）
+    const bgLines = listBgCommands(ctx.streamSessionId).map(
+      (cmd) => `后台命令 ${cmd.bgId}：${bgStatusLabel(cmd)}  ${cmd.command.split('\n')[0] ?? ''}`,
+    );
+    if (bgLines.length === 0 && res.groups.length === 0) {
       return '（本回合无存活的后台进程组，无保留服务）';
     }
-    return res.groups
-      .map((g) => {
-        const head = g.kept
-          ? `pgid ${g.pgid}${g.port !== undefined ? `（保留服务 :${g.port}）` : '（保留）'}`
-          : `pgid ${g.pgid}`;
-        return `${head}:\n` + g.members.map((mem) => `  pid ${mem.pid}  ${mem.command}`).join('\n');
-      })
-      .join('\n');
+    const groupLines = res.groups.map((g) => {
+      const head = g.kept
+        ? `pgid ${g.pgid}${g.port !== undefined ? `（保留服务 :${g.port}）` : '（保留）'}`
+        : `pgid ${g.pgid}`;
+      return `${head}:\n` + g.members.map((mem) => `  pid ${mem.pid}  ${mem.command}`).join('\n');
+    });
+    return [...bgLines, ...groupLines].join('\n');
   }
 
   private async executeKill(args: Record<string, unknown>, ctx: ToolContext): Promise<string> {
@@ -152,6 +158,8 @@ export class ProcessTools implements ToolModule {
       throw new Error('需要 port / pid / pgid 三选一');
     }
     const res = await requestProcessKeep(ctx.streamSessionId, ctx.workspaceId, target);
+    // 应答的 pgid 命中本回合后台命令表时把它标成已保留（不在表里时是 undefined，照常返回文本）
+    markBgKeptByPgid(res.pgid);
     const addr = res.port !== undefined ? `（端口 ${res.port}）` : '';
     return `已保留进程组 pgid=${res.pgid}${addr}——回合结束后继续存活，用户验收后可用 process_kill 关闭；应用重启时自动回收`;
   }
