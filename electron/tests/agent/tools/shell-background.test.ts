@@ -439,10 +439,14 @@ describe('bash 显式后台（run_in_background: true）', () => {
     const unlinkSpy = vi.spyOn(fs, 'unlinkSync');
     try {
       const r = await exec({ command: 'sleep 1.5; echo x', run_in_background: true });
-      // 显式后台的「已结束」在读取时判：带等待的读取等它结束并探进程组
+      // 显式后台的「已结束」在读取时判：带等待的读取让它跑完。这次读取可能落在
+      // close 之前返回（等待循环在「有新输出」上就退，输出与 close 只差约 1ms）
       await read(bgIdOf(r), 6000);
-      const sbCall = unlinkSpy.mock.calls.find((args) => /momo-sb-.*\.sb$/.test(String(args[0])));
-      expect(sbCall, 'close 时应清理 seatbelt 临时 profile（momo-sb-*.sb）').toBeDefined();
+      // 清理挂在 close 里：钉到「间谍收到过 momo-sb 路径」再断言——不等读取返回的时机
+      await vi.waitFor(() => {
+        const sbCall = unlinkSpy.mock.calls.find((args) => /momo-sb-.*\.sb$/.test(String(args[0])));
+        expect(sbCall, 'close 时应清理 seatbelt 临时 profile（momo-sb-*.sb）').toBeDefined();
+      }, { timeout: 8000 });
     } finally {
       unlinkSpy.mockRestore();
     }
@@ -553,6 +557,7 @@ describe('后台命令的写拦截（设计 R6：只在结束时检测）', () =
     const restarted = findBgCommand(newId, ctx.streamSessionId)!;
     expect(restarted.command).toBe(SIGNED_AUTO_CMD);
     expect(restarted.mode).toBe('auto');
+    expect(restarted.timeoutMs).toBe(1000); // 按启动它的那次调用原样（前台等待上限原样带上）
     await vi.waitFor(() => expect(findBgCommand(newId, ctx.streamSessionId)!.status).toBe('ended'), { timeout: 8000 });
     expect(findBgCommand(newId, ctx.streamSessionId)!.exitCode).toBe(1);
   }, 20_000);
@@ -577,6 +582,8 @@ describe('后台命令的写拦截（设计 R6：只在结束时检测）', () =
     const restarted = findBgCommand(newId, ctx.streamSessionId)!;
     expect(restarted.command).toBe(SIGNED_EXPLICIT_CMD);
     expect(restarted.mode).toBe('explicit');
+    // 显式后台登记时 timeoutMs 固定为 30000：与表里原命令的一致即重启没有改动它
+    expect(restarted.timeoutMs).toBe(findBgCommand(bgId, ctx.streamSessionId)!.timeoutMs);
     await vi.waitFor(() => expect(restarted.status).toBe('shell-exited'), { timeout: 8000 });
     expect(restarted.exitCode).toBe(1);
     await vi.waitFor(() => expect(groupAlive(restarted.pgid!)).toBe(false), { timeout: 3000 });
@@ -627,7 +634,10 @@ describe('后台命令的写拦截（设计 R6：只在结束时检测）', () =
     // 运行中的读取（echo 还没跑，窗口为空）：不含提示
     const running = await read(bgId);
     expect(running).not.toContain('输出里有写拒绝的字样');
-    // 结束后的读取：窗口里只有「ok」→ 不门控、不上报，照常返回形态 D
+    // 结束后的读取：窗口里只有「ok」→ 不门控、不上报，照常返回形态 D。
+    // 输出与 close 只差约 1ms——先钉住 ended 再读（同组同一写法），否则读取会
+    // 带着状态行「运行中」提前返回，这条裁定一的回归锁就会抖红
+    await vi.waitFor(() => expect(findBgCommand(bgId, ctx.streamSessionId)!.status).toBe('ended'), { timeout: 8000 });
     const done = await read(bgId, 6000);
     expect(done).toContain('已结束（exit_code: 0');
     expect(reportCount()).toBe(0);
