@@ -158,6 +158,7 @@ describe('nextCronRun / parseRecurrenceRule / nextRecurrenceRuns（设计 R3）'
     // 间隔 / 步长非安全整数：写侧报人话、读侧判 null（两侧值域由同一份判定保持相等）
     expect(parseRecurrenceRule('every:1000000000000000000000m')).toBeNull();
     expect(parseRecurrenceRule('cron:*/1000000000000000000000 * * * *')).toBeNull();
+    expect(parseRecurrenceRule('every:9007199254740991m')).toBeNull(); // 安全整数，但 × 单位毫秒超 Date 上限
   });
   it('夏令时：不存在的 02:30 顺延到 03:30，重复的 01:30 取先出现的一次（东四区）', () => {
     const prev = process.env.TZ;
@@ -217,7 +218,12 @@ describe('validateRecurrenceRule（设计 R1 / R2 / R5）', () => {
     ['0 9 * *', '循环规则需要 5 段（分 时 日 月 周），收到 4 段'],
     ['0 0 9 * * *', '只支持 5 段（分 时 日 月 周），不支持秒或年'],
     ['every:1000000000000000000000m', '间隔数值超出支持的范围'],
+    ['every:9007199254740991m', '间隔数值超出支持的范围'],   // 是安全整数，但乘上单位毫秒数已超出 Date 的上限
     ['*/1000000000000000000000 * * * *', '步长超出支持的范围'],
+    ['0 9 ? * *', '第 3 段（日）里有不支持的写法「?」'],
+    ['0 9 1#2 * *', '第 3 段（日）里有不支持的写法「1#2」'],
+    ['daily', UNRECOGNIZED],
+    ['every 30m', UNRECOGNIZED],
     ['@daily', UNRECOGNIZED],
     [42, '循环规则需为字符串'],
   ])('非法输入 %s → 人话报错', (input, error) => {

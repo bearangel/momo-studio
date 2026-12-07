@@ -280,10 +280,13 @@ type RecognizedRule =
  * cron 表达式再交 parseCron（设计 R1 / R3），换算后越界的数值（如 `daily@25:00`、
  * `daily@09:60`）由 parseCron 拒绝，与旧实现同一判定域；`weekly@` 的星期只认
  * 0–6（与旧实现同值域，7 及以上判非法，存量库里这类串改前本就不续期，不因升级
- * 开始续期）。各族正则都锚定原文首尾（不 trim）：`null` 与纯空白落到底部返回
- * null，带首尾空白的串也与旧 nextRun 一致判非法。
- * 三族的正则、换算模板与间隔下限全仓只此一份——读侧（parseRecurrenceRule）与
- * 写侧（validateRecurrenceRule）共用，两侧值域不会漂移。
+ * 开始续期）。各族正则都锚定原文首尾（入参是 string，本函数不 trim，是否 trim
+ * 由调用方决定——读侧传 `rule ?? ''`：纯空白落到底部返回 null，带首尾空白的串
+ * 也与旧 nextRun 一致判非法；写侧传 trim 后的串）。
+ * 三族的正则、换算模板与间隔下限本文件内只此一份（renderer 的镜像按计划在
+ * Task 9 整文件复制；在此之前 `renderer/src/lib/recurrence.ts` 里是待重写的
+ * 旧实现）——读侧（parseRecurrenceRule）与写侧（validateRecurrenceRule）共用，
+ * 两侧值域不会漂移。
  */
 function recognizeRule(text: string): RecognizedRule | null {
   const ev = /^every:(\d+)([mhd])$/.exec(text);
@@ -310,27 +313,35 @@ function recognizeRule(text: string): RecognizedRule | null {
   return null;
 }
 
+/** 间隔族单位 → 毫秒（单点换算：间隔合法性判定与 nextRun 的间隔分支同用一份） */
+const UNIT_MS: Record<RecurrenceUnit, number> = { m: 60_000, h: 3_600_000, d: 86_400_000 };
+
+/** Date 的最大时间戳（8.64×10¹⁵ 毫秒）：间隔 n × 单位毫秒不得超过它，否则推不出合法时刻 */
+const MAX_INTERVAL_MS = 8_640_000_000_000_000;
+
 /**
- * 间隔次数的合法域（单点，读 / 写两侧共用）：≥ 1 的安全整数。非 null 即人话
- * 报错——写侧直接展示；读侧非 null 一律判非法（写入口拒收的串读侧也读不出来）。
- * n 是纯数字串的 parseInt 结果（恒 ≥ 0），两条分支互斥。
+ * 间隔次数的合法域（单点，读 / 写两侧共用）：≥ 1 的安全整数，且 n × 单位毫秒
+ * 不超过 Date 上限（如 every:9007199254740991m 是安全整数，乘上 60_000 已超限）。
+ * 非 null 即人话报错——写侧直接展示；读侧非 null 一律判非法（写入口拒收的串
+ * 读侧也读不出来）。n 是纯数字串的 parseInt 结果（恒 ≥ 0），两条数值分支互斥。
  */
-function intervalCountError(n: number): string | null {
+function intervalCountError(n: number, unit: RecurrenceUnit): string | null {
   if (n < 1) return '间隔需大于 0';
-  if (!Number.isSafeInteger(n)) return '间隔数值超出支持的范围';
+  if (!Number.isSafeInteger(n) || n * UNIT_MS[unit] > MAX_INTERVAL_MS) return '间隔数值超出支持的范围';
   return null;
 }
 
 /**
  * 规则串 → 可执行计划；null / 非法 → null（全程不抛错）。识别交给
  * recognizeRule（传 `rule ?? ''`，保持不 trim）；间隔次数经 intervalCountError
- * 判域（0 与非安全整数都判非法）；cron 族 parseCron 不过判 null。
+ * 判域（0、非安全整数、乘单位毫秒超 Date 上限都判非法）；cron 族 parseCron
+ * 不过判 null。
  */
 export function parseRecurrenceRule(rule: string | null): RecurrencePlan | null {
   const recognized = recognizeRule(rule ?? '');
   if (recognized === null) return null;
   if (recognized.kind === 'interval') {
-    if (intervalCountError(recognized.n) !== null) return null;
+    if (intervalCountError(recognized.n, recognized.unit) !== null) return null;
     return { family: 'interval', everyN: recognized.n, unit: recognized.unit };
   }
   if (!recognized.parsed.ok) return null;
@@ -396,9 +407,6 @@ export function nextCronRun(from: number, expression: string): number | null {
   return null;
 }
 
-/** 间隔族单位 → 毫秒（单点换算，nextRun 的间隔分支同用一份） */
-const UNIT_MS: Record<RecurrenceUnit, number> = { m: 60_000, h: 3_600_000, d: 86_400_000 };
-
 /**
  * 接连 count 个下一次运行时刻：间隔族 = from + k·n·单位（k = 1…count）；
  * cron 族 = 从 from 起逐个推进（每个都严格晚于前一个）。规则解析不了、
@@ -453,14 +461,21 @@ function admitCronRule(parsed: CronParse, now: number): RecurrenceValidation {
 }
 
 /**
- * 「长得像 cron」的裸输入判定：按空白切开后每段只含数字、字母与 `*` `,` `-` `/`。
- * 字符类不含 `:` 与 `@`——`cron:` 前缀串、`every:30x`、`@daily`、旧编码
- * （`daily@…` / `weekly@…`）都进不了这个闸（前缀族本就由 recognizeRule 先接住，
- * 这是第二道保险）；段数对不对交给 parseCron 报（4 段、6 段各一句，设计附录 B），
- * 「无法识别」只留给自由文本（如 `每周一`）。
+ * 裸输入要不要交 parseCron 判（三分支，设计附录 B：「无法识别」只给自由文本）：
+ * ① 恰好 5 段的一律交——含 `?` `#` `.` 等不支持的写法也由它报具体错
+ * （「第 N 段（…）里有不支持的写法」）；② 段数为 4、6、7 且每段只含数字、字母
+ * 与 `*` `,` `-` `/` 的也交——段数不对的两句人话（「收到 4 段」「只支持 5 段」）
+ * 由它给出；③ 其余（`daily`、`every 30m`、`每周一`、`@daily`、`every:30x`）
+ * 不是 cron 的形状，「无法识别」那句带写法提示更有用。前缀族（`cron:` /
+ * `every:` / 旧编码）本就由 recognizeRule 先接住，到不了这里。
  */
 function looksLikeCron(text: string): boolean {
-  return text.split(/\s+/).every((part) => /^[0-9A-Za-z*,\-/]+$/.test(part));
+  const parts = text.split(/\s+/);
+  if (parts.length === 5) return true;
+  return (
+    (parts.length === 4 || parts.length === 6 || parts.length === 7)
+    && parts.every((part) => /^[0-9A-Za-z*,\-/]+$/.test(part))
+  );
 }
 
 /**
@@ -468,13 +483,14 @@ function looksLikeCron(text: string): boolean {
  * 间隔族写 `every:<n><单位>`（十进制重写、去前导零），cron 族写 `cron:` + 归一
  * 表达式；空白 / 缺省 → rule 为 null（不重复）。分族识别与读侧共用 recognizeRule
  * （写侧先 trim 再识别、读侧不 trim——写侧收口后入库恒为规范形态，读侧的严格
- * 不会咬到存量数据），两侧值域由同一份判定保持相等。间隔次数 ≥ 1 且为安全整数
- * （否则分别报「间隔需大于 0」「间隔数值超出支持的范围」——超范围的 n 归一成
- * 科学计数法会读不出来）；cron 族经 admitCronRule 透传 parseCron 的人话报错
- * （如 `daily@25:00` →「小时 25 超出 0–23」）并判 5 年内可达（间隔族恒有下一刻，
- * 不做此检查）。不带前缀但「长得像 cron」（见 looksLikeCron）的输入也交
- * parseCron，段数不对的具体报错（4 段、6 段各一句，设计附录 B）由它给出；
- * 其余自由文本（`每周一`、`@daily`、`every:30x`）才落「无法识别」。
+ * 不会咬到存量数据），两侧值域由同一份判定保持相等。间隔次数 ≥ 1、为安全整数
+ * 且 n × 单位毫秒不超 Date 上限（否则报「间隔需大于 0」/「间隔数值超出支持的
+ * 范围」——超范围的 n 归一成科学计数法会读不出来）；cron 族经 admitCronRule
+ * 透传 parseCron 的人话报错（如 `daily@25:00` →「小时 25 超出 0–23」）并判
+ * 5 年内可达（间隔族恒有下一刻，不做此检查）。不带前缀的裸输入按 looksLikeCron
+ * 的三分支交 parseCron：恰 5 段的一律交——`?` `#` 等不支持的写法由它报具体错；
+ * 4、6、7 段且长得像 cron 的也交，段数不对的两句人话（设计附录 B）由它给出；
+ * 其余自由文本（`每周一`、`@daily`、`daily`、`every 30m`）才落「无法识别」。
  * 全程不抛错，失败一律走返回值（规则坏不得拖垮调用方）。
  */
 export function validateRecurrenceRule(rule: unknown, now?: number): RecurrenceValidation {
@@ -489,15 +505,16 @@ export function validateRecurrenceRule(rule: unknown, now?: number): RecurrenceV
   const recognized = recognizeRule(trimmed);
   if (recognized !== null) {
     if (recognized.kind === 'interval') {
-      const countError = intervalCountError(recognized.n);
+      const countError = intervalCountError(recognized.n, recognized.unit);
       if (countError !== null) return { ok: false, error: countError };
       return { ok: true, rule: `every:${recognized.n}${recognized.unit}` };
     }
     return admitCronRule(recognized.parsed, now ?? Date.now());
   }
 
-  // 不带任何前缀的输入：长得像 cron 就交 parseCron——段数不对的具体报错由它
-  // 给出；`cron:` / `every:` / 旧编码等含 : @ 的串进不了这个闸（见 looksLikeCron）
+  // 不带任何前缀的输入（前缀族已被识别助手接住）：恰 5 段一律交 parseCron——
+  // `?` `#` 等不支持的写法由它报具体错；4 / 6 / 7 段且长得像 cron 的也交，
+  // 段数人话由它给出；其余自由文本「无法识别」（三分支见 looksLikeCron）
   if (looksLikeCron(trimmed)) return admitCronRule(parseCron(trimmed), now ?? Date.now());
   return { ok: false, error: UNRECOGNIZED_RULE };
 }
