@@ -9,7 +9,7 @@
 import { getDb } from '../storage/db';
 import { getTask, insertTask } from '../storage/tasks/repo';
 import { logger } from '../logger';
-import { nextRecurrenceRuns } from './recurrence-rule';
+import { describeRecurrence, nextRecurrenceRuns, validateRecurrenceRule } from './recurrence-rule';
 
 /** 推算下次运行时间；规则非法返回 null */
 export function nextRun(from: number, rule: string): number | null {
@@ -84,4 +84,75 @@ export function spawnNextInstanceIfRecurring(taskId: string): void {
     .prepare(`UPDATE tasks SET archived_at = ?, updated_at = ? WHERE id = ? AND archived_at IS NULL`)
     .run(now, now, task.id);
   logger.info('循环任务已续期（旧实例已归档）', { parent: task.id, next: next.id, scheduledAt: at });
+}
+
+// ---------------------------------------------------------------------------
+// 预览（cron 化设计 R7）：设置界面把规则串发给主进程，回「是否合法、报错、
+// 人话摘要、归一后的表达式、接下来几次的运行时间」。纯函数、不读库、全程不抛错。
+// ---------------------------------------------------------------------------
+
+/** 预览入参（renderer 传来的对象形状；count 缺省 5、夹在 1–10；from 缺省取 now） */
+export interface RecurrencePreviewInput {
+  rule: string;
+  count?: number;
+  from?: number;
+}
+
+/** 预览结果：非法时 error 带人话、其余全空；合法空规则（不重复）全字段为空 */
+export interface RecurrencePreview {
+  valid: boolean;
+  error: string | null;
+  /** 与看板卡片同一句（describeRecurrence）；非法时为 null */
+  summary: string | null;
+  /** cron 族：归一后的 5 段（不含前缀）；间隔族与非法时为 null */
+  expression: string | null;
+  /** 毫秒时间戳；间隔族与非法时为 [] */
+  nextRuns: number[];
+}
+
+/** 非法入参的兜底结果：error 带人话，其余字段全空 */
+function previewFailure(error: string): RecurrencePreview {
+  return { valid: false, error, summary: null, expression: null, nextRuns: [] };
+}
+
+/**
+ * 循环规则预览（设计 R7）：`task:previewRecurrence` 通道的单点实现。判定顺序——
+ * ① 入参不是对象（含 null / 数组）或 `rule` 不是字符串 → 「循环规则需为字符串」；
+ * ② `validateRecurrenceRule` 不通过 → 透传它的人话报错；③ 通过且归一规则为
+ * null（空白 = 不重复）→ 合法但全空；④ 间隔族（归一后 `every:` 开头）→ 只要
+ * 摘要，没有表达式与运行时间列表；⑤ cron 族（含旧编码换算，归一后为
+ * `cron:<5 段>`）→ 再给去掉前缀的表达式与接下来几次运行时间——from 取
+ * `input.from`（是有限数时）否则 `now ?? Date.now()`，count 不是整数（含 NaN）
+ * 时用 5，再夹到 1–10。返回对象的键恰好是 valid / error / summary /
+ * expression / nextRuns 五个。
+ */
+export function previewRecurrence(input: unknown, now?: number): RecurrencePreview {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    return previewFailure('循环规则需为字符串');
+  }
+  const { rule, from, count } = input as Record<string, unknown>;
+  if (typeof rule !== 'string') return previewFailure('循环规则需为字符串');
+
+  const validated = validateRecurrenceRule(rule);
+  if (!validated.ok) return previewFailure(validated.error);
+  if (validated.rule === null) {
+    return { valid: true, error: null, summary: null, expression: null, nextRuns: [] };
+  }
+
+  // 间隔族只给摘要；cron 族（归一后必带 cron: 前缀）再给表达式与运行时间
+  const normalized = validated.rule;
+  const summary = describeRecurrence(normalized);
+  if (normalized.startsWith('every:')) {
+    return { valid: true, error: null, summary, expression: null, nextRuns: [] };
+  }
+  const fromValue = typeof from === 'number' && Number.isFinite(from) ? from : now ?? Date.now();
+  const requested = typeof count === 'number' && Number.isInteger(count) ? count : 5;
+  const countValue = Math.min(10, Math.max(1, requested));
+  return {
+    valid: true,
+    error: null,
+    summary,
+    expression: normalized.slice('cron:'.length),
+    nextRuns: nextRecurrenceRuns(normalized, fromValue, countValue),
+  };
 }

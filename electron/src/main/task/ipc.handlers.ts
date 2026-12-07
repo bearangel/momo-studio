@@ -6,6 +6,8 @@
 //   - task:create      新建任务（creatorUserId 由 main process 注入常量 'owner'）
 //   - task:list        多维过滤 + 排序查询
 //   - task:get         按 id 查单条
+//   - task:previewRecurrence 循环规则预览（cron 化设计 R7）：合法性 / 报错 / 摘要 /
+//                      归一表达式 / 接下来几次的运行时间（纯函数，不读库）
 //   - task:update      部分字段更新（绕过状态机；正常路径请用 task:transition）
 //   - task:transition  白名单动作（v2 收窄：paused 暂停 / cancelled 取消；
 //                      completed/failed 人话指路 task:submit/accept/reject）
@@ -82,6 +84,8 @@ import { listRuns } from '../storage/tasks/runs-repo';
 import { listByTask } from '../storage/tasks/human-requests-repo';
 // 循环规则写入口校验与归一（cron 化设计 R1/R5）：零依赖叶子，三个写入口共用
 import { validateRecurrenceRule } from './recurrence-rule';
+// 循环规则预览（cron 化设计 R7）：纯函数单点在 recurrence.ts，通道只做一行转调
+import { previewRecurrence, type RecurrencePreview } from './recurrence';
 /**
  * D4 只读守卫（spec §3.5）：origin='dispatch' 簿记行由会话链管理，任务写通道
  * 一律拒绝（registry 是真相源；从看板取消子任务留后续交互）。
@@ -598,6 +602,12 @@ export function registerTaskHandlers(): void {
   ipcMain.handle('task:get', async (_evt, id: string): Promise<TaskRow | null> => {
     return getTask(id);
   });
+
+  // 循环规则预览（cron 化设计 R7）：同步返回「是否合法、报错、摘要、归一表达式、
+  // 接下来几次」——纯函数不读库、全程不抛错，报错走返回值不走 throw
+  ipcMain.handle('task:previewRecurrence', (_evt, input: unknown): RecurrencePreview =>
+    previewRecurrence(input),
+  );
 
   ipcMain.handle(
     'task:update',

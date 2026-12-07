@@ -1140,3 +1140,28 @@ describe('插件总闸：task:resume 点在 assigned / session_queued 的任务�
     expect(getTask(t.id)!.status).toBe('draft');
   });
 });
+
+describe('task:previewRecurrence（设计 R7）', () => {
+  const NOW = new Date(2026, 11, 7, 19, 30).getTime();
+  const preview = (input: unknown): Record<string, unknown> =>
+    handlers.get('task:previewRecurrence')!({}, input) as Record<string, unknown>;
+  it('合法 cron：摘要、归一表达式、默认 5 次运行时间；返回字段恰好五个', () => {
+    const r = preview({ rule: '0 8-18/2 * * MON-FRI', from: NOW });
+    expect(r).toMatchObject({ valid: true, error: null, summary: '周一到周五 08:00–18:00，每 2 小时运行', expression: '0 8-18/2 * * 1-5' });
+    expect((r.nextRuns as number[]).slice(0, 2)).toEqual([new Date(2026, 11, 8, 8, 0).getTime(), new Date(2026, 11, 8, 10, 0).getTime()]);
+    expect(Object.keys(r).sort()).toEqual(['error', 'expression', 'nextRuns', 'summary', 'valid']);
+  });
+  it('count 夹在 1–10；间隔族没有运行时间列表；旧编码照常', () => {
+    expect(preview({ rule: 'cron:0 9 * * *', from: NOW, count: 99 }).nextRuns).toHaveLength(10);
+    expect(preview({ rule: 'every:30m', from: NOW })).toMatchObject({ valid: true, summary: '每 30 分钟', expression: null, nextRuns: [] });
+    expect(preview({ rule: 'daily@09:00', from: NOW })).toMatchObject({ valid: true, expression: '0 9 * * *' });
+  });
+  it.each([
+    [{ rule: '0 25 * * *' }, '小时 25 超出 0–23'],
+    [{ rule: '0 9 * *' }, '循环规则需要 5 段（分 时 日 月 周），收到 4 段'],
+    [{}, '循环规则需为字符串'],
+    [{ rule: 42 }, '循环规则需为字符串'],
+  ])('非法入参 %j → valid=false + 人话', (input, error) => {
+    expect(preview(input)).toMatchObject({ valid: false, error, summary: null, nextRuns: [] });
+  });
+});
