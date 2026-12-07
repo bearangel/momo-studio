@@ -5,12 +5,19 @@
 //     「未读新输出」（readNew 消费，超出 capChars 丢最旧的并留 note）与
 //     「最近窗口」（detectWindow 查询，不受读进度影响，供写拦截检测用）
 //   - createFileTail：显式后台的命令直接写日志文件——按「已读字节数」游标续读，
-//     文件比游标小（被主进程清零触发滚动上限）时游标复位并留 note
+//     游标按实际消费的字节数推进（日志是 stdout 的原始字节：二进制输出、非 UTF-8
+//     编码都可能出现，无效字节不允许反推游标）；文件比游标小（被主进程清零触发
+//     滚动上限）时游标复位并留 note
 //   - readFileHead：读日志文件头部（握手窗口内启动就退出时拼形态 A 用）
 //
 // 解码思路与 tools/shared/stream-decode.ts 一致：StringDecoder 缓存不完整的
 // 尾字节，跨数据块拼接后再解码，避免把多字节字符解成 U+FFFD；截断一律按
 // UTF-16 码元计（与前台 bash 的 10KB 截断同一口径），且不在代理对中间切断。
+//
+// 读取契约：hasUnread() / hasMore 只在「还有可交付的完整字符」时为 true——只剩
+// 残缺尾字节（写入停在半个字符上）时都是 false。**空读取不等于没有未读输出**：
+// 调用方不得拿 readNew 的空结果当「没有新输出」来循环，有没有新输出一律问
+// hasUnread()。
 //
 // 本模块是零依赖叶子（只用 node:fs / node:string_decoder），后台命令表与
 // 输出工具都会 import 它，不要引入仓库里的其他重模块。
@@ -22,8 +29,11 @@ import { StringDecoder } from 'node:string_decoder';
 export interface BgReadChunk { text: string; hasMore: boolean; note: string | null }
 
 export interface BgStream {
-  /** 取尚未读过的输出，最多 maxChars 个 UTF-16 码元 */
+  /** 取尚未读过的输出，最多 maxChars 个 UTF-16 码元。
+   *  空读取不等于没有未读输出（可能是写入停在半个字符上）；调用方不得据此
+   *  循环——有没有新输出一律问 hasUnread()。 */
   readNew(maxChars: number): BgReadChunk;
+  /** 还有无可交付的完整字符；只剩残缺尾字节（写入停在半个字符上）时为 false */
   hasUnread(): boolean;
   /** 写拦截检测用：最近 windowChars 个字符 */
   detectWindow(windowChars: number): string;
@@ -81,28 +91,110 @@ function readByteRange(filePath: string, start: number, length: number): Buffer 
   }
 }
 
+// buf[i] 处一个 UTF-8 单元的字节长度。整单元喂给 StringDecoder，喂入的字节与
+// 消费的字节同步，输出码元与消费字节的对应才精确：
+//   - ASCII 与无效字节（孤立续字节 / 非法首字节，如 0xff）→ 1
+//   - 合法首字节收满续字节 → 2 / 3 / 4（值域非法的完整序列也整喂，U+FFFD 个数
+//     由 StringDecoder 结算）
+//   - 段尾收不满（残缺尾）→ 0：不算已消费，留在文件里等写入方补齐
+//   - 续字节位置被非续字节打断 → 返回 1，从首字节起逐字节喂（它是流式状态机，
+//     逐字节喂与整段喂的输出一致）
+function utf8UnitLength(buf: Buffer, i: number): number {
+  const b = buf[i]!;
+  if (b < 0x80) return 1;
+  let expect: number;
+  if (b >= 0xc2 && b <= 0xdf) expect = 1;
+  else if (b >= 0xe0 && b <= 0xef) expect = 2;
+  else if (b >= 0xf0 && b <= 0xf4) expect = 3;
+  else return 1;
+  for (let k = 1; k <= expect; k += 1) {
+    if (i + k >= buf.length) return 0;
+    if ((buf[i + k]! & 0xc0) !== 0x80) return 1;
+  }
+  return expect + 1;
+}
+
+// 从字节段解出前 maxUnits 个码元，并给出对应的**实际消费字节数**。
+// 游标推进必须用这个数，不能由文本反推：无效字节（解码为 U+FFFD）重编码比原字节
+// 更宽（如 1 字节 0xff → 3 字节 U+FFFD），反推会让游标漂移——跳字或误触发滚动
+// 上限复位。被 maxUnits 截掉的部分与段尾残缺字节都不算已消费（游标不推进，
+// 下次再读）。
+function decodePrefix(buf: Buffer, maxUnits: number): { text: string; consumed: number } {
+  const decoder = new StringDecoder('utf8');
+  let text = '';
+  let consumed = 0;
+  let i = 0;
+  while (i < buf.length && text.length < maxUnits) {
+    const unit = utf8UnitLength(buf, i);
+    if (unit <= 0) break; // 段尾残缺：留给下次
+    const part = decoder.write(buf.subarray(i, i + unit));
+    if (text.length + part.length > maxUnits) break; // 放不下：末尾代理对跨界，整对留段里
+    text += part;
+    consumed += unit;
+    i += unit;
+  }
+  return { text, consumed };
+}
+
+// 说明持有器：给模型看的说明（丢弃 / 复位等）。同类事件持续发生时只更新计数、
+// 读取时生成一句，不逐次叠句（否则慢速长跑会让说明随溢出次数线性增长）；说明
+// 跟着下一次带回内容的读取一起交付，交付一次就清，空读取不交付也不清。
+function createNoteHolder(): {
+  set(line: string): void;
+  take(hasContent: boolean): string | null;
+} {
+  let note: string | null = null;
+  return {
+    set(line: string): void {
+      note = line;
+    },
+    take(hasContent: boolean): string | null {
+      if (!hasContent || note === null) return null;
+      const out = note;
+      note = null;
+      return out;
+    },
+  };
+}
+
+// 游标之后是否还有「可交付的完整字符」（一个字符最多 2 个码元，用 maxUnits=2 探测）。
+// 只剩残缺尾字节（写入停在半个字符上）→ false，等补齐后再读；这是 hasUnread /
+// hasMore 的统一口径——调用方判「有没有新输出」只能用它，不能拿空读取判。
+function hasDeliverableBytesAfter(filePath: string, cursor: number): boolean {
+  const size = fileSizeOf(filePath);
+  if (size === null) return false;
+  const start = size < cursor ? 0 : cursor; // 被清零过：按从头重读口径
+  const remaining = size - start;
+  if (remaining <= 0) return false;
+  if (remaining > 3) return true; // 残缺尾最多 3 字节，超出必有可交付内容
+  const buf = readByteRange(filePath, start, remaining);
+  if (buf === null) return false;
+  return decodePrefix(buf, 2).consumed > 0;
+}
+
 /**
  * 到点转后台的命令用：管道数据推进来，内存里留「未读新输出」；超出 capChars 丢最旧的。
  * 最近窗口（detectWindow）同样按 capChars 封顶——查询窗口不超过 capChars 时完整可见。
+ * 推进来的半个字符先被解码器持有（不算未读），补齐后才可读。
  */
 export function createMemoryTail(capChars: number): BgStream & { push(chunk: Buffer): void; end(): void } {
   const decoder = new StringDecoder('utf8');
   let unread = ''; // 尚未被 readNew 取走的新输出
   let recentWindow = ''; // 累计输出的最近窗口（与读进度无关，readNew 不动它）
-  let pendingNote: string | null = null;
+  let droppedBytes = 0; // 累计丢弃的字节数（丢弃的是文本，按 UTF-8 编码数）
+  const notes = createNoteHolder();
 
-  // 追加一段已解码文本；未读超出上限丢最旧的并记说明
-  // （说明跟着下一次带回内容的读取一起交付，交付一次就清掉）
+  // 追加一段已解码文本；未读超出上限丢最旧的，丢弃只累计字节数（读取时生成一句）
   const append = (decoded: string): void => {
     if (decoded.length === 0) return;
     recentWindow += decoded;
     if (recentWindow.length > capChars) recentWindow = recentWindow.slice(recentWindow.length - capChars);
     unread += decoded;
     if (unread.length > capChars) {
-      const dropped = unread.length - capChars;
-      unread = unread.slice(dropped);
-      const line = `输出超出内存保留上限（${capChars} 个字符），已丢弃最早的 ${dropped} 个字符`;
-      pendingNote = pendingNote === null ? line : `${pendingNote}；${line}`;
+      const dropped = unread.slice(0, unread.length - capChars);
+      unread = unread.slice(dropped.length);
+      droppedBytes += Buffer.byteLength(dropped, 'utf8');
+      notes.set(`（更早的约 ${droppedBytes} 字节输出已丢弃）`);
     }
   };
 
@@ -117,14 +209,10 @@ export function createMemoryTail(capChars: number): BgStream & { push(chunk: Buf
     readNew(maxChars: number): BgReadChunk {
       const text = takeFirstUnits(unread, maxChars);
       unread = unread.slice(text.length);
-      let note: string | null = null;
-      if (text.length > 0 && pendingNote !== null) {
-        note = pendingNote;
-        pendingNote = null;
-      }
-      return { text, hasMore: unread.length > 0, note };
+      return { text, hasMore: unread.length > 0, note: notes.take(text.length > 0) };
     },
     hasUnread(): boolean {
+      // 半个字符还在解码器手里时 unread 不变——符合「只有可交付的完整字符才算未读」
       return unread.length > 0;
     },
     detectWindow(windowChars: number): string {
@@ -136,12 +224,12 @@ export function createMemoryTail(capChars: number): BgStream & { push(chunk: Buf
 /**
  * 显式后台的命令用：按「已读字节数」游标读日志文件。
  * 文件不需要事先存在（创建时不读它）；文件比游标小（被主进程清零触发滚动上限）
- * 时游标复位并留说明。每次读取用独立的 StringDecoder：本段末尾不完整的字节
- * 留在文件里（游标不前进），下次从头再解，不会把半个字符交付出去。
+ * 时游标复位并留说明。每次读取用独立的 StringDecoder：段尾不完整的字节留在文件里
+ * （游标不推进），等写入方补齐后下次再解，不会把半个字符交付出去。
  */
 export function createFileTail(filePath: string): BgStream {
   let cursor = 0; // 已读字节数
-  let pendingNote: string | null = null;
+  const notes = createNoteHolder();
 
   const readNew = (maxChars: number): BgReadChunk => {
     const size = fileSizeOf(filePath);
@@ -149,33 +237,22 @@ export function createFileTail(filePath: string): BgStream {
     if (size < cursor) {
       // 文件被清零重写过（滚动上限）：游标复位，从头重新读
       cursor = 0;
-      const line = '日志文件比已读游标小，应已被清空重写（触发滚动上限），已从头重新读取';
-      pendingNote = pendingNote === null ? line : `${pendingNote}；${line}`;
+      notes.set('（更早的输出超过滚动上限，已被清除）');
     }
     const remaining = size - cursor;
     if (remaining <= 0) return { text: '', hasMore: false, note: null };
     // 码元上限换算字节上限按最宽的 UTF-8 编码（4 字节）取，读多不读少
     const buf = readByteRange(filePath, cursor, Math.min(remaining, maxChars * 4));
     if (buf === null || buf.length === 0) return { text: '', hasMore: false, note: null };
-    // 不调 decoder.end()：本段末尾的不完整字节属于还没写完的半个字符，
-    // 留在文件里（游标未推进），等后续数据补齐后下次再解
-    const text = takeFirstUnits(new StringDecoder('utf8').write(buf), maxChars);
-    cursor += Buffer.byteLength(text, 'utf8');
-    let note: string | null = null;
-    if (text.length > 0 && pendingNote !== null) {
-      note = pendingNote;
-      pendingNote = null;
-    }
-    return { text, hasMore: size > cursor, note };
+    const { text, consumed } = decodePrefix(buf, maxChars);
+    cursor += consumed;
+    return { text, hasMore: hasDeliverableBytesAfter(filePath, cursor), note: notes.take(text.length > 0) };
   };
 
   return {
     readNew,
     hasUnread(): boolean {
-      const size = fileSizeOf(filePath);
-      if (size === null) return false;
-      // 文件比游标小（被清零过）时按「从头重读」口径：有内容即有未读
-      return size > (size < cursor ? 0 : cursor);
+      return hasDeliverableBytesAfter(filePath, cursor);
     },
     detectWindow(windowChars: number): string {
       const size = fileSizeOf(filePath);

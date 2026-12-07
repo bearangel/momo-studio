@@ -5,18 +5,23 @@
 //     「未读新输出」（readNew 消费，超出上限丢最旧的并留 note）与
 //     「最近窗口」（detectWindow 查询，不受读进度影响）
 //   - createFileTail：显式后台的命令直接写日志文件——按「已读字节数」游标续读，
-//     文件比游标小（被清零触发滚动上限）时游标复位并留 note
+//     游标按实际消费的字节数推进（日志是 stdout 的原始字节，无效字节不解成宽码元
+//     反推游标）；文件比游标小（被清零触发滚动上限）时游标复位并留说明
 //   - readFileHead：读文件头部，最多 maxChars 个 UTF-16 码元，多字节字符不在中间截断
+//
+// 读取契约（评审修复后）：hasUnread() / hasMore 只在「还有可交付的完整字符」时为
+// true——只剩残缺尾字节（写入停在半个字符上）时都是 false；空读取不等于没有未读，
+// 调用方有没有新输出一律问 hasUnread()。
 //
 // 保真度要点（momo-test-rules）：
 //   - 全程真实 Buffer 与真实临时文件（os.tmpdir() 下 mkdtempSync，用完删除），
 //     不 mock 文件系统——游标续读、清零复位、字节边界都是真实 fs 行为
-//   - 多字节用例手写 UTF-8 字节序列（0xe4 0xb8 0xad = 「中」），锁的是
-//     解码器跨数据块拼接，不是字符串拼接
-//   - note 的交付语义是「跟着下一次带回内容的读取一起交付、交付一次就清掉」，
+//   - 多字节 / 无效字节用例手写字节序列（0xe4 0xb8 0xad = 「中」；0xff 是非法
+//     UTF-8 字节），锁的是解码器跨数据块拼接与字节游标，不是字符串拼接
+//   - note 的交付语义是「跟着下一次带回内容的读取一起交付、交付一次就清」，
 //     所以涉及 note 的断言与 text 断言取自同一次 readNew
 
-import { mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -56,16 +61,16 @@ describe('createMemoryTail', () => {
 
   it('end 冲出不完整尾字节不抛', () => {
     const t = createMemoryTail(10);
-    t.push(Buffer.from([0xe3]));
+    t.push(Buffer.from([0xe4]));
     expect(() => t.end()).not.toThrow();
   });
 
-  it('超过上限丢最旧的并说明', () => {
+  it('超过上限丢最旧的并说明（按累计字节数生成一句）', () => {
     const t = createMemoryTail(10);
     t.push(Buffer.from('a'.repeat(25)));
     // note 与 text 来自同一次 readNew（说明跟着带回内容的读取交付）
     const r = t.readNew(10);
-    expect(r.note).toContain('已丢弃');
+    expect(r.note).toBe('（更早的约 15 字节输出已丢弃）');
     expect(r.text).toBe('a'.repeat(10));
   });
 
@@ -76,12 +81,28 @@ describe('createMemoryTail', () => {
     expect(t.readNew(10)).toMatchObject({ text: 'de', hasMore: false });
   });
 
+  it('推入半个字符时 hasUnread 是 false，补齐后变 true', () => {
+    const t = createMemoryTail(10);
+    t.push(Buffer.from([0xe4]));
+    expect(t.hasUnread()).toBe(false);
+    t.push(Buffer.from([0xb8, 0xad]));
+    expect(t.hasUnread()).toBe(true);
+    expect(t.readNew(10).text).toBe('中');
+  });
+
   it('detectWindow 取最近窗口；读走未读输出后仍查得到', () => {
     const t = createMemoryTail(10);
     t.push(Buffer.from('abcdef'));
     expect(t.detectWindow(4)).toBe('cdef');
     t.readNew(10);
     expect(t.detectWindow(4)).toBe('cdef');
+  });
+
+  it('说明只交付一次：带说明的读取之后，再读 note 是 null', () => {
+    const t = createMemoryTail(10);
+    t.push(Buffer.from('a'.repeat(25)));
+    expect(t.readNew(10).note).toBe('（更早的约 15 字节输出已丢弃）');
+    expect(t.readNew(10).note).toBeNull();
   });
 });
 
@@ -95,7 +116,35 @@ describe('createFileTail', () => {
     expect(t.hasUnread()).toBe(false);
   });
 
-  it('文件被清零后游标复位', () => {
+  it('游标按字节走：读到多字节字符不截半个', () => {
+    const file = join(dir, 'bg.log');
+    writeFileSync(file, '中文ab', 'utf8');
+    const t = createFileTail(file);
+    expect(t.readNew(3)).toMatchObject({ text: '中文a', hasMore: true });
+    expect(t.readNew(10)).toMatchObject({ text: 'b', hasMore: false });
+    expect(t.hasUnread()).toBe(false);
+  });
+
+  it('文件尾停在半个字符上：不算未读，补齐后可读', () => {
+    const file = join(dir, 'bg.log');
+    writeFileSync(file, Buffer.from([0x61, 0x62, 0xe4, 0xb8])); // 'ab' + 半个「中」
+    const t = createFileTail(file);
+    expect(t.readNew(10)).toMatchObject({ text: 'ab', hasMore: false });
+    expect(t.hasUnread()).toBe(false);
+    appendFileSync(file, Buffer.from([0xad]));
+    expect(t.hasUnread()).toBe(true);
+    expect(t.readNew(10)).toMatchObject({ text: '中', hasMore: false });
+  });
+
+  it('文件不存在：不抛，读为空且无未读', () => {
+    const file = join(dir, 'missing.log');
+    const t = createFileTail(file);
+    expect(() => t.hasUnread()).not.toThrow();
+    expect(t.hasUnread()).toBe(false);
+    expect(t.readNew(10)).toEqual({ text: '', hasMore: false, note: null });
+  });
+
+  it('文件被清零后游标复位并说明（整句）', () => {
     const file = join(dir, 'bg.log');
     writeFileSync(file, 'hello', 'utf8');
     const t = createFileTail(file);
@@ -105,7 +154,39 @@ describe('createFileTail', () => {
     // note 与 text 来自同一次 readNew（说明跟着带回内容的读取交付）
     const r = t.readNew(10);
     expect(r.text).toBe('z');
-    expect(r.note).toContain('滚动上限');
+    expect(r.note).toBe('（更早的输出超过滚动上限，已被清除）');
+  });
+
+  it('说明只交付一次：复位说明跟着第一次带回内容的读取，第二次是 null', () => {
+    const file = join(dir, 'bg.log');
+    writeFileSync(file, 'hello', 'utf8');
+    const t = createFileTail(file);
+    expect(t.readNew(5).text).toBe('hello');
+    truncateSync(file, 0);
+    writeFileSync(file, 'z', 'utf8');
+    expect(t.readNew(10).note).toBe('（更早的输出超过滚动上限，已被清除）');
+    expect(t.readNew(10).note).toBeNull();
+  });
+
+  it('无效字节（0xff）不把游标推过头，不误触发滚动上限复位', () => {
+    const file = join(dir, 'bg.log');
+    writeFileSync(file, Buffer.from([0xff, 0x68, 0x65, 0x6c, 0x6c, 0x6f])); // ff + "hello"
+    const t = createFileTail(file);
+    expect(t.readNew(10).text).toBe('\uFFFDhello');
+    expect(t.readNew(10)).toEqual({ text: '', hasMore: false, note: null });
+    expect(t.hasUnread()).toBe(false);
+  });
+
+  it('无效字节（0xff）不把游标推过头，后续字节不被跳过', () => {
+    const file = join(dir, 'bg.log');
+    writeFileSync(
+      file,
+      Buffer.concat([Buffer.from([0xff, 0xff, 0xff, 0xff, 0xff]), Buffer.from('abcdefghijklmno', 'utf8')]),
+    );
+    const t = createFileTail(file);
+    expect(t.readNew(5).text).toBe('\uFFFD'.repeat(5));
+    expect(t.readNew(100).text).toBe('abcdefghijklmno');
+    expect(t.hasUnread()).toBe(false);
   });
 
   it('detectWindow 读文件末尾，不把多字节字符截成半个', () => {
