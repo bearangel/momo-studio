@@ -5,8 +5,9 @@
 // agent.store.deleteTeam（spec §7：仅删定义，已建会话快照无感）。
 // v2.1 P3：token 全量语义化；👥 → Users lucide、👑 → Crown lucide（P2 先例）；
 // leader chip 选中态 accent 形态（surface-active + accent-600/300）。
-// 插件总闸（2026-12-05 设计 R6）：团队面板是管理面——所属插件在本工作空间停用的成员与队长
-// 保留，chip 外侧右边带「插件已停用」行内标记（UnavailableMemberTag）；chip 自身的样式不变。
+// 插件总闸（2026-12-05 设计 R6）：团队面板是管理面——所属插件在本工作空间停用的成员与队长保留。
+// 2026-12-07 跟进（画法甲）：标记并进成员 chip——不可用成员的 chip 整块换成 warning 档、名字后接
+// 「· 插件已停用」；可用成员 / 队长的 chip 样式不变；名字单行截断（title 给全名）。
 import { useEffect, useState } from 'react';
 import { useUiStore } from '../../stores/ui.store';
 import { Crown, Users } from 'lucide-react';
@@ -14,10 +15,10 @@ import { useAgentStore } from '../../stores/agent.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { Button } from '../ui/Button';
 import { EmptyState } from '../ui/EmptyState';
+import { BADGE_TONE_CLASSES } from '../ui/Badge';
 import { cn } from '../../lib/cn';
-import { memberStatus } from '../../lib/member-status';
+import { UNAVAILABLE_LABEL, memberStatus } from '../../lib/member-status';
 import { TeamDialog } from './TeamDialog';
-import { UnavailableMemberTag } from './UnavailableMemberTag';
 import type { Team, TeamCapabilities, WorkspaceAgentMember } from '../../ipc/types';
 
 export function TeamsPanel() {
@@ -123,27 +124,43 @@ export function TeamsPanel() {
                 </div>
               </div>
               <div className="flex flex-wrap gap-1.5 mt-2">
-                {/* 每个 chip 与它的「插件已停用」标记包进同一层、不换行（gap-1）：标记不会折到下一行而跟错人 */}
-                {team.members.map((m) => (
-                  <span key={m.instanceId} className="inline-flex items-center gap-1">
+                {team.members.map((m) => {
+                  const isLeader = m.instanceId === team.leaderInstanceId;
+                  // 不可用（所属插件在本工作空间停用）的成员与队长：chip 整块换成 warning 档、名字后接标签——
+                  // 一个成员只有一个 chip（2026-12-07 画法甲，负责人定）。队长保留皇冠，皇冠随字色。
+                  // min-w-0 / max-w-full + 名字 truncate：长名字在 chip 里截断（title 给全名），不撑破成员行
+                  const unavailable = memberStatus(m) === 'unavailable';
+                  return (
                     <span
-                      title={m.instanceId === team.leaderInstanceId ? '团队 leader' : undefined}
+                      key={m.instanceId}
+                      title={isLeader ? '团队 leader' : undefined}
                       className={cn(
-                        'inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded border',
-                        m.instanceId === team.leaderInstanceId
-                          ? 'border-accent-500/40 bg-surface-active text-accent-600 dark:text-accent-300'
-                          : 'border-subtle bg-surface-2 text-secondary',
+                        'inline-flex min-w-0 max-w-full items-center gap-1 text-xs px-2 py-0.5 rounded border',
+                        unavailable
+                          ? 'border-status-warning/30'
+                          : isLeader
+                            ? 'border-accent-500/40 bg-surface-active text-accent-600 dark:text-accent-300'
+                            : 'border-subtle bg-surface-2 text-secondary',
+                        unavailable && BADGE_TONE_CLASSES.warning,
                       )}
                     >
-                      {m.instanceId === team.leaderInstanceId && (
-                        <Crown size={11} strokeWidth={1.75} aria-hidden className="text-accent-500" />
+                      {isLeader && (
+                        <Crown
+                          size={11}
+                          strokeWidth={1.75}
+                          aria-hidden
+                          className={unavailable ? 'shrink-0' : 'shrink-0 text-accent-500'}
+                        />
                       )}
-                      {memberLabel(m)}
+                      <span className="truncate" title={memberLabel(m)}>
+                        {memberLabel(m)}
+                      </span>
+                      {unavailable && (
+                        <span className="shrink-0 whitespace-nowrap">{`· ${UNAVAILABLE_LABEL}`}</span>
+                      )}
                     </span>
-                    {/* 不可用（所属插件在本工作空间停用）的成员与队长：chip 右侧带标记，队长照标 */}
-                    {memberStatus(m) === 'unavailable' && <UnavailableMemberTag />}
-                  </span>
-                ))}
+                  );
+                })}
                 {team.members.length === 0 && (
                   <span className="text-xs text-disabled">（无成员）</span>
                 )}

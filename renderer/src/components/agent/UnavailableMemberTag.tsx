@@ -5,8 +5,10 @@
 // 形状取自已确认的界面定值（task-11-preview-values.md §0「插件已停用在各处的形状」的**形状 C**
 // ——最小的那一种）。负责人的要求是同一句「插件已停用」不要有两种样子，所以类名只写在这一处、
 // 不逐字复制。消费方（都是管理 / 展示面：保留并标；选择类界面不列不可用的智能体，没有标记）：
-//   - agent/TeamsPanel——团队成员与队长的 chip 右侧
-//   - task-board/BoardCard、task-board/TaskDetailPanel——执行者名字旁
+//   - task-board/BoardCard、task-board/TaskDetailPanel——执行者名字后（2026-12-07 方案 C：标记排在
+//     名字右边，排不下才换到名字下方）
+//   - agent/TeamsPanel 自 2026-12-07 起不再用它：标记并进了成员 chip（不可用成员的 chip 整块换成
+//     warning 档、名字后接标签——画法甲），同一对颜色取 BADGE_TONE_CLASSES.warning
 //
 // 分工：判「是否不可用」由调用方经 lib/member-status 做，本组件只负责画；文案取同模块的
 // UNAVAILABLE_LABEL（各处不写字面量）。标记本身没有 hover 态、不带图标、不换行。

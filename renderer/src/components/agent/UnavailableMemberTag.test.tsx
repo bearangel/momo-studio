@@ -2,7 +2,8 @@
 //
 // 「插件已停用」行内标记（插件总闸 Task 13，设计裁定 R6）：预览定值清单
 // （task-11-preview-values.md §0「插件已停用在各处的形状」）的形状 C，管理 / 展示面里
-// 跟在名字右边的小标记。三处消费方：TeamsPanel（本任务）、BoardCard 与 TaskDetailPanel（Task 14）。
+// 跟在名字右边的小标记。消费方两处：BoardCard 与 TaskDetailPanel（TeamsPanel 自 2026-12-07 起把标记
+// 并进了成员 chip，不再用它）。
 //
 // 展示组件、无 props、不调 IPC：断言类名（逐字）与文案。
 // 文案取自 lib/member-status 的 UNAVAILABLE_LABEL——常量与字面量渲染结果一模一样，行为测试
