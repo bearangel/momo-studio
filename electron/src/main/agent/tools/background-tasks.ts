@@ -79,7 +79,13 @@ export function bgLogDir(bgId: string): string {
   return join(resolveBashBgDir(), bgId);
 }
 
-/** 往表里登记一条后台命令：编号现生成、运行态字段填缺省，登记后原样返回（调用方直接改它上面的字段） */
+/**
+ * 往表里登记一条后台命令：编号缺省现生成、运行态字段填缺省，登记后原样返回
+ * （调用方直接改它上面的字段）。显式后台可自带编号（bgId）——它的日志目录在
+ * 登记之前就已按编号独占创建、目录名必须等于编号：给定时先按 BG_ID_RE 校验
+ * 格式（不合格抛中文错误——它会成为目录名，不能放任意字符串进来），并记入
+ * 已发编号集合，保证 newBgId() 以后不再发出它。
+ */
 export function registerBgCommand(input: {
   streamSessionId: string;
   command: string;
@@ -90,9 +96,21 @@ export function registerBgCommand(input: {
   out: BgStream;
   err: BgStream;
   logDir?: string | null;
+  /** 显式后台自带编号：日志目录已在登记前按它独占创建 */
+  bgId?: string;
 }): BgCommand {
+  let bgId: string;
+  if (input.bgId === undefined) {
+    bgId = newBgId();
+  } else {
+    if (!BG_ID_RE.test(input.bgId)) {
+      throw new Error(`后台命令编号不合法：${input.bgId}（编号是 bg- 加 6 位十六进制——它会成为日志目录名，不能放任意字符串进来）`);
+    }
+    issuedBgIds.add(input.bgId); // 这个编号已被目录占用，newBgId() 不再发出
+    bgId = input.bgId;
+  }
   const cmd: BgCommand = {
-    bgId: newBgId(),
+    bgId,
     streamSessionId: input.streamSessionId,
     command: input.command,
     mode: input.mode,
@@ -185,10 +203,10 @@ export function groupAlive(pgid: number): boolean {
   }
 }
 
-/** 状态短语：运行中（已运行 Ns） / 启动命令已退出（exit_code: N），其子进程仍在运行 / 已结束（exit_code: N，运行 Ns） */
+/** 状态短语：运行中（已运行 Ns） / 启动它的命令已退出（exit_code: N），其子进程仍在运行 / 已结束（exit_code: N，运行 Ns） */
 export function bgStatusLabel(cmd: BgCommand, now = Date.now()): string {
   const seconds = Math.floor((now - cmd.startedAt) / 1000);
-  if (cmd.status === 'shell-exited') return `启动命令已退出（exit_code: ${cmd.exitCode}），其子进程仍在运行`;
+  if (cmd.status === 'shell-exited') return `启动它的命令已退出（exit_code: ${cmd.exitCode}），其子进程仍在运行`;
   if (cmd.status === 'ended') return `已结束（exit_code: ${cmd.exitCode}，运行 ${seconds}s）`;
   return `运行中（已运行 ${seconds}s）`;
 }

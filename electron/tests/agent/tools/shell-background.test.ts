@@ -156,9 +156,11 @@ describe('bash 显式后台（run_in_background: true）', () => {
   it('握手窗口内启动进程退出、进程组里还有成员 → 形态 C 并带那一句', async () => {
     const r = await exec({ command: 'sleep 3 & echo started', run_in_background: true });
     expect(r).toContain('已在后台启动');
+    // 形态 C 括号里那句（设计稿 §6.1 行 158）：无「它的」
     expect(r).toContain('启动命令已退出（exit_code: 0），其子进程仍在运行');
-    // 状态短语以 Task 4 锁定的 bgStatusLabel 为准（任务书压缩稿里多一个「它的」）
-    expect(await read(bgIdOf(r))).toContain('启动命令已退出（exit_code: 0），其子进程仍在运行');
+    // 读取的状态行（形态 D，设计稿 §6.1 行 164）：「启动它的命令已退出…」——
+    // 与括号里那句是两句不同的话
+    expect(await read(bgIdOf(r))).toContain('启动它的命令已退出（exit_code: 0），其子进程仍在运行');
     expect(await read(bgIdOf(r), 6000)).toContain('已结束（exit_code: 0');
   }, 15_000);
 

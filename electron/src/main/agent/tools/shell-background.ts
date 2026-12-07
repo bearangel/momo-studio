@@ -239,20 +239,17 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext)
   const { plan, env } = await prepareShellSpawn(command, ctx);
   const isWin = process.platform === 'win32';
 
-  // 日志目录独占创建：mkdirSync 不带 recursive（根目录 resolveBashBgDir() 已保证
-  // 存在），抛 EEXIST 就换一个编号重来。目录名与后台命令编号一致（设计 §6.1
-  // 「日志目录名用的是同一个」）——编号在这里先于登记定型；registerBgCommand
-  // 内部自生成的编号在登记后换成本目录对应的那个（它约定调用方直接改返回
-  // 对象上的字段；登记与换号同刻同步，单线程无观察者）。
+  // 日志目录独占创建：编号先于登记生成（newBgId 单点生成、随登记透传——设计
+  // §6.1「编号单点生成、沿线透传」，目录名与编号是同一个）。mkdirSync 不带
+  // recursive（根目录 resolveBashBgDir() 已保证存在），抛 EEXIST 就换一个编号
+  // 重来。
   let dir = '';
   let bgId = '';
   for (let attempt = 0; attempt < BG_LOG_DIR_MKDIR_MAX_ATTEMPTS; attempt += 1) {
-    const candidateId = newBgId();
-    const candidateDir = bgLogDir(candidateId);
+    bgId = newBgId();
+    dir = bgLogDir(bgId);
     try {
-      fs.mkdirSync(candidateDir);
-      bgId = candidateId;
-      dir = candidateDir;
+      fs.mkdirSync(dir);
       break;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
@@ -431,10 +428,9 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext)
     out: createFileTail(outPath),
     err: createFileTail(errPath),
     logDir: dir,
+    bgId, // 目录已按它独占创建（见上）；登记用它，编号沿线透传
   });
   bgCmd = cmd;
-  // 编号先于登记定型（见上面的目录独占创建注释）
-  cmd.bgId = bgId;
   // 窗口到点与退出事件同刻的竞态收口：登记前已退出就把状态落成 shell-exited
   applyExit();
   // 窗口内已交付的输出（形态 C 的 stdout / stderr 段）把 FileTail 的游标推过去，

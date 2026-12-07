@@ -98,6 +98,23 @@ describe('后台命令表', () => {
     expect(c.startedAt).toBeLessThanOrEqual(Date.now());
   });
 
+  it('register 带 bgId：用给定的编号，newBgId() 不再发出它；格式不合格抛错且不入表', () => {
+    // 显式后台的日志目录在登记前按编号独占创建——编号由调用方带来（设计 §6.1
+    // 「编号单点生成、沿线透传」）：给定时登记用它，并保证 newBgId() 不再发出
+    const given = newBgId();
+    const c = mkCmd({ bgId: given });
+    expect(c.bgId).toBe(given);
+    expect(findBgCommand(given, 's1')).toBe(c);
+    for (let i = 0; i < 200; i += 1) {
+      expect(newBgId()).not.toBe(given);
+    }
+    // 格式不合格（它会成为目录名，不能放任意字符串进来）抛中文错误，表里不多出条目
+    const before = listBgCommands('s1').length;
+    expect(() => mkCmd({ bgId: '../x' })).toThrow('后台命令编号不合法');
+    expect(() => mkCmd({ bgId: 'bg-ZZZZZZ' })).toThrow('后台命令编号不合法');
+    expect(listBgCommands('s1')).toHaveLength(before);
+  });
+
   it('takeBgCommands：取出并清空；再取为空；别的流不受影响', () => {
     const a = mkCmd();
     const b = mkCmd({ streamSessionId: 's2' });
@@ -182,7 +199,7 @@ describe('后台命令表', () => {
     expect(bgStatusLabel(c, c.startedAt + 95_000)).toBe('运行中（已运行 95s）');
     c.status = 'shell-exited';
     c.exitCode = 0;
-    expect(bgStatusLabel(c)).toBe('启动命令已退出（exit_code: 0），其子进程仍在运行');
+    expect(bgStatusLabel(c)).toBe('启动它的命令已退出（exit_code: 0），其子进程仍在运行');
     c.status = 'ended';
     expect(bgStatusLabel(c, c.startedAt + 143_000)).toBe('已结束（exit_code: 0，运行 143s）');
   });
