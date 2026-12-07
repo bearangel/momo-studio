@@ -1,0 +1,225 @@
+// electron/tests/agent/tools/background-tasks.test.ts
+//
+// 验证 bash 后台命令表（按流归属）与循环检测的豁免谓词：
+//   - newBgId / register / find / take / markBgKeptByPgid：表的基本读写
+//   - bgReadLimitReached / isExemptBgReadCall：读取上限与「真在等」豁免（设计 R13）
+//   - groupAlive：进程组存活探测（POSIX kill 0；win32 恒 false，用例跳过）
+//   - bgStatusLabel / disposeBgCommands：状态短语与流收尾清理
+//
+// 保真度要点（momo-test-rules）：
+//   - 编号由被测模块用 node:crypto 随机生成，测试不 mock、不占位——「1000 次无重复」
+//     锁的是真实唯一性
+//   - groupAlive 用真实 detached 子进程探真实进程组；先等 'spawn' 事件再断言 true
+//     （fork 与子进程内 setsid 之间有微小窗口，等 exec 完成才能保证组已建立），
+//     杀组后等 'close'（子进程没被 reap 前仍是组员）才断言 false；win32 无进程组
+//     语义，用例跳过
+//   - 日志目录走 paths.ts 解析（测试环境由 tests/setup/user-data-isolation.ts
+//     重定向 AP_USER_DATA_DIR），不写真实用户目录；每个用例结束把根目录整个清掉
+//   - dispose 删失败的分支用「带 NUL 字节的目录名」注入（Node 对含 NUL 的路径
+//     直接同步抛错），断言不抛、stderr 有一行中文 warn、条数照常返回
+
+import { spawn } from 'node:child_process';
+import { existsSync, mkdirSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  BG_ID_RE,
+  BG_PROGRESS_MIN_WAITED_MS,
+  BG_READ_COUNT_MAX,
+  BG_WAIT_BUDGET_MS,
+  bgLogDir,
+  bgReadLimitReached,
+  bgStatusLabel,
+  disposeBgCommands,
+  findBgCommand,
+  groupAlive,
+  isExemptBgReadCall,
+  listBgCommands,
+  markBgKeptByPgid,
+  newBgId,
+  registerBgCommand,
+  takeBgCommands,
+} from '../../../src/main/agent/tools/background-tasks';
+import { createMemoryTail } from '../../../src/main/agent/tools/background-output';
+import { resolveBashBgDir } from '../../../src/main/paths';
+
+/** 登记一条后台命令的夹具：默认 s1 / auto / pgid null，over 覆盖登记入参 */
+type RegisterInput = Parameters<typeof registerBgCommand>[0];
+function mkCmd(over: Partial<RegisterInput> = {}) {
+  return registerBgCommand({
+    streamSessionId: 's1',
+    command: 'echo x',
+    mode: 'auto',
+    timeoutMs: 30000,
+    pgid: null,
+    sandboxTag: 'unsandboxed:test',
+    out: createMemoryTail(1024),
+    err: createMemoryTail(1024),
+    ...over,
+  });
+}
+
+beforeEach(() => {
+  rmSync(resolveBashBgDir(), { recursive: true, force: true });
+});
+
+afterEach(() => {
+  takeBgCommands('s1');
+  takeBgCommands('s2');
+  rmSync(resolveBashBgDir(), { recursive: true, force: true });
+});
+
+describe('后台命令表', () => {
+  it('newBgId：形如 bg-xxxxxx，连续 1000 次无重复', () => {
+    const ids = new Set<string>();
+    for (let i = 0; i < 1000; i += 1) {
+      const id = newBgId();
+      expect(id).toMatch(BG_ID_RE);
+      ids.add(id);
+    }
+    expect(ids.size).toBe(1000);
+  });
+
+  it('register / find：按编号 + 流查得到；别的流查不到', () => {
+    const c = mkCmd();
+    expect(findBgCommand(c.bgId, 's1')).toBe(c);
+    expect(findBgCommand(c.bgId, 's2')).toBeUndefined();
+    expect(findBgCommand('bg-zzzzzz', 's1')).toBeUndefined();
+    // 登记时的缺省运行态字段：running / exitCode null / 计数与进度清零 / logDir null
+    expect(c.status).toBe('running');
+    expect(c.exitCode).toBeNull();
+    expect(c.kept).toBe(false);
+    expect(c.totalWaitedMs).toBe(0);
+    expect(c.readCount).toBe(0);
+    expect(c.emptyWaitStreak).toBe(0);
+    expect(c.lastRead).toBeNull();
+    expect(c.endedChecked).toBe(false);
+    expect(c.logDir).toBeNull();
+    expect(c.startedAt).toBeLessThanOrEqual(Date.now());
+  });
+
+  it('takeBgCommands：取出并清空；再取为空；别的流不受影响', () => {
+    const a = mkCmd();
+    const b = mkCmd({ streamSessionId: 's2' });
+    expect(takeBgCommands('s1').map((cmd) => cmd.bgId)).toEqual([a.bgId]);
+    expect(takeBgCommands('s1')).toEqual([]);
+    expect(findBgCommand(b.bgId, 's2')).toBe(b);
+  });
+
+  it('markBgKeptByPgid：命中标 kept 并返回；未命中返回 undefined', () => {
+    const c = mkCmd({ pgid: 4242 });
+    expect(markBgKeptByPgid(4242)).toBe(c);
+    expect(c.kept).toBe(true);
+    expect(markBgKeptByPgid(1)).toBeUndefined();
+  });
+
+  it('bgReadLimitReached：未到 → null；累计等待到上限 → wait-budget；读取次数到上限 → read-count', () => {
+    const c = mkCmd();
+    expect(bgReadLimitReached(c)).toBeNull();
+    c.totalWaitedMs = BG_WAIT_BUDGET_MS;
+    expect(bgReadLimitReached(c)).toBe('wait-budget');
+    c.totalWaitedMs = 0;
+    c.readCount = BG_READ_COUNT_MAX;
+    expect(bgReadLimitReached(c)).toBe('read-count');
+  });
+
+  it('isExemptBgReadCall：真值表', () => {
+    const c = mkCmd();
+    const call = (args: Record<string, unknown>) => isExemptBgReadCall('bash', args, 's1');
+    expect(isExemptBgReadCall('read_file', { bgId: c.bgId, waitMs: 1000 }, 's1')).toBe(false);
+    expect(call({ command: 'ls' })).toBe(false); // 没有 bgId
+    expect(call({ bgId: c.bgId })).toBe(false); // 没有 waitMs
+    expect(call({ bgId: c.bgId, waitMs: 0 })).toBe(false);
+    expect(call({ bgId: 'bg-zzzzzz', waitMs: 1000 })).toBe(false); // 编号不存在
+    expect(call({ bgId: c.bgId, waitMs: 1000 })).toBe(false); // 首次读取（lastRead 为 null）
+    c.lastRead = { progressed: false, waitedMs: BG_PROGRESS_MIN_WAITED_MS - 1 };
+    expect(call({ bgId: c.bgId, waitMs: 1000 })).toBe(false);
+    c.lastRead = { progressed: false, waitedMs: BG_PROGRESS_MIN_WAITED_MS };
+    expect(call({ bgId: c.bgId, waitMs: 1000 })).toBe(true);
+    c.lastRead = { progressed: true, waitedMs: 0 };
+    expect(call({ bgId: c.bgId, waitMs: 1000 })).toBe(true);
+    c.status = 'ended';
+    expect(call({ bgId: c.bgId, waitMs: 1000 })).toBe(false);
+    c.status = 'running';
+    c.readCount = BG_READ_COUNT_MAX;
+    expect(call({ bgId: c.bgId, waitMs: 1000 })).toBe(false);
+    c.readCount = 0;
+    c.totalWaitedMs = BG_WAIT_BUDGET_MS;
+    expect(call({ bgId: c.bgId, waitMs: 1000 })).toBe(false);
+  });
+
+  // win32 没有进程组语义（groupAlive 恒 false），本用例跳过
+  const itPosix = process.platform === 'win32' ? it.skip : it;
+  itPosix(
+    'groupAlive：自己的进程组活着 → true；退出后 → false；不存在的进程组 → false',
+    { timeout: 10_000 },
+    async () => {
+      const child = spawn('sleep', ['2'], { detached: true, stdio: 'ignore' });
+      const pgid = child.pid!;
+      await new Promise<void>((resolve, reject) => {
+        child.once('spawn', () => resolve());
+        child.once('error', (err) => reject(err));
+      });
+      try {
+        expect(groupAlive(pgid)).toBe(true);
+        process.kill(-pgid, 'SIGKILL');
+        await new Promise<void>((resolve) => child.once('close', () => resolve()));
+        expect(groupAlive(pgid)).toBe(false);
+      } finally {
+        // 兜底防泄漏：前面断言失败时把进程组清掉（已死则忽略）
+        try {
+          process.kill(-pgid, 'SIGKILL');
+        } catch {
+          // 组已不存在
+        }
+      }
+      expect(groupAlive(99999999)).toBe(false);
+    },
+  );
+
+  it('bgStatusLabel：三种状态逐字', () => {
+    const c = mkCmd();
+    expect(bgStatusLabel(c, c.startedAt + 95_000)).toBe('运行中（已运行 95s）');
+    c.status = 'shell-exited';
+    c.exitCode = 0;
+    expect(bgStatusLabel(c)).toBe('启动命令已退出（exit_code: 0），其子进程仍在运行');
+    c.status = 'ended';
+    expect(bgStatusLabel(c, c.startedAt + 143_000)).toBe('已结束（exit_code: 0，运行 143s）');
+  });
+
+  it('disposeBgCommands：清表、删未保留的日志目录、保留已保留的', () => {
+    expect(bgLogDir('bg-abc123')).toBe(join(resolveBashBgDir(), 'bg-abc123'));
+    const keptDir = join(resolveBashBgDir(), 'bg-keeeee');
+    const kept = mkCmd({ mode: 'explicit', logDir: keptDir });
+    mkdirSync(keptDir, { recursive: true });
+    kept.kept = true;
+    const unkeptDir = join(resolveBashBgDir(), 'bg-unkeee');
+    mkCmd({ mode: 'explicit', logDir: unkeptDir });
+    mkdirSync(unkeptDir, { recursive: true });
+    const other = mkCmd({ streamSessionId: 's2' });
+
+    expect(disposeBgCommands('s1')).toBe(2);
+    expect(listBgCommands('s1')).toEqual([]);
+    expect(existsSync(keptDir)).toBe(true);
+    expect(existsSync(unkeptDir)).toBe(false);
+    expect(findBgCommand(other.bgId, 's2')).toBe(other);
+
+    // 空输入：没有命令的流返回 0
+    expect(disposeBgCommands('s-empty')).toBe(0);
+
+    // 错误路径：删除失败不抛，往 stderr 写一行中文 warn（带目录），条数照常返回
+    const bad = mkCmd({ mode: 'explicit', logDir: join(resolveBashBgDir(), 'bg-ba\0d') });
+    const errWrites: string[] = [];
+    const stderrWrite = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: unknown) => {
+      errWrites.push(String(chunk));
+      return true;
+    });
+    try {
+      expect(disposeBgCommands('s1')).toBe(1);
+    } finally {
+      stderrWrite.mockRestore();
+    }
+    expect(errWrites.join('')).toContain(bad.logDir!);
+    expect(listBgCommands('s1')).toEqual([]);
+  });
+});
