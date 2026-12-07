@@ -98,6 +98,18 @@ describe('createMemoryTail', () => {
     expect(t.detectWindow(4)).toBe('cdef');
   });
 
+  it('seedWindow 只进检测窗口：readNew 读不到、hasUnread 不变；与后续 push 的输出同窗可见', () => {
+    const t = createMemoryTail(64);
+    t.seedWindow('Permission denied');
+    expect(t.detectWindow(64)).toContain('Permission denied');
+    expect(t.hasUnread()).toBe(false);
+    expect(t.readNew(10).text).toBe('');
+    t.push(Buffer.from('ok'));
+    expect(t.detectWindow(64)).toContain('Permission denied');
+    expect(t.detectWindow(64)).toContain('ok');
+    expect(t.readNew(10).text).toBe('ok'); // 种子不占未读区：push 的输出才可读
+  });
+
   it('说明只交付一次：带说明的读取之后，再读 note 是 null', () => {
     const t = createMemoryTail(10);
     t.push(Buffer.from('a'.repeat(25)));

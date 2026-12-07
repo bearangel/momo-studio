@@ -420,6 +420,10 @@ export class ShellTools implements ToolModule {
       const toBackground = (): void => {
         bgTailOut = createMemoryTail(256 * 1024);
         bgTailErr = createMemoryTail(256 * 1024);
+        // 形态 B 已交付过的前一段补进检测窗口（设计 §6.4「累计输出」与前台同一口径）：
+        // 尾缓冲从转后台之后才开始收，seedWindow 只进窗口、不产生未读输出（不会重复交付）
+        bgTailOut.seedWindow(outCol.text);
+        bgTailErr.seedWindow(errCol.text);
         bgCmd = registerBgCommand({
           streamSessionId: ctx.streamSessionId,
           command,

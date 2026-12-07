@@ -484,16 +484,35 @@ describe('后台命令的写拦截（设计 R6：只在结束时检测）', () =
     return sent.filter((m) => (m as { type?: string }).type === 'write-blocked-report').length;
   }
 
-  it('运行中读到签名 → 只追加提示：不上报、不杀进程', async () => {
-    const first = await exec({ command: "echo 'Permission denied'; sleep 2", timeoutMs: 1000 });
-    expect(first).toContain('Permission denied'); // 签名在形态 B 里已经交付过
-    const bgId = bgIdOf(first);
-    const r = await read(bgId);
-    expect(r).toContain('输出里有写拒绝的字样');
-    expect(r).not.toContain(WRITE_BLOCKED_HINT);
-    expect(sent.some((m) => (m as { type?: string }).type === 'write-blocked-report')).toBe(false);
-    // 命令自然跑到结束（exit_code: 0）——没被杀；签名从未进尾缓冲，结束检测不命中、不门控
-    expect(await read(bgId, 6000)).toContain('已结束（exit_code: 0');
+  it('运行中读到签名 → 只追加提示、不上报；命令结束后才门控', async () => {
+    // 等待替身用例开头就装上（第二段门控的 denied 收敛）；形态 B 路径 blocked=false
+    // 碰不到它，finally 复位（MOMO_RUNTIME_CHILD 由整组 beforeEach/afterEach 置删）
+    __setBashWriteWaitForTest({ wait: async () => ({ kind: 'denied' as const }) });
+    try {
+      const first = await exec({ command: "echo 'Permission denied'; sleep 2", timeoutMs: 1000 });
+      expect(first).toContain('Permission denied'); // 签名在形态 B 里已经交付过
+      const bgId = bgIdOf(first);
+      // 第一段（运行中）：只追加提示、不上报——转后台之前的输出经 seedWindow 进检测窗口
+      const r = await read(bgId);
+      expect(r).toContain('输出里有写拒绝的字样');
+      expect(r).not.toContain(WRITE_BLOCKED_HINT);
+      expect(sent.some((m) => (m as { type?: string }).type === 'write-blocked-report')).toBe(false);
+      // 第二段（结束后）：签名在累计输出里 → 门控 → denied，不重启；进程自然跑到结束没被杀
+      expect(await read(bgId, 6000)).toContain('用户已拒绝授权');
+      const reports = sent.filter((m) => (m as { type?: string }).type === 'write-blocked-report') as
+        Array<{ dirs?: string[] }>;
+      expect(reports).toHaveLength(1);
+      // 这条命令的签名是裸的「Permission denied」，错误行里没有路径可提取
+      //（UTILITY_ERROR_PATH 认 `<路径>: <errno>`、PATH_TOKEN 认绝对路径，命令兜底
+      // 里同样两者皆无）——dirs 如实为空数组（授权卡走「未能定位」的既有行为）。
+      // 控制者裁定稿里「dirs 非空」对本命令不可能成立，已按实际行为锁定（更正报告有记）。
+      expect(reports[0]?.dirs).toEqual([]);
+      const cmd = findBgCommand(bgId, ctx.streamSessionId)!;
+      expect(cmd.status).toBe('ended');
+      expect(cmd.exitCode).toBe(0);
+    } finally {
+      __setBashWriteWaitForTest(null);
+    }
   }, 15_000);
 
   it('auto：已结束后的第一次读取命中 → 上报 → 放行 → 按前台调用重启', async () => {

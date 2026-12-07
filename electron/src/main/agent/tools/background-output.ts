@@ -176,8 +176,10 @@ function hasDeliverableBytesAfter(filePath: string, cursor: number): boolean {
  * 到点转后台的命令用：管道数据推进来，内存里留「未读新输出」；超出 capChars 丢最旧的。
  * 最近窗口（detectWindow）同样按 capChars 封顶——查询窗口不超过 capChars 时完整可见。
  * 推进来的半个字符先被解码器持有（不算未读），补齐后才可读。
+ * seedWindow：把转后台之前已随形态 B 交付过的那段文本补进检测窗口（shell-tools 的
+ * toBackground 调用）——「累计输出（最近 64KB）」的口径与前台一致。
  */
-export function createMemoryTail(capChars: number): BgStream & { push(chunk: Buffer): void; end(): void } {
+export function createMemoryTail(capChars: number): BgStream & { push(chunk: Buffer): void; end(): void; seedWindow(text: string): void } {
   const decoder = new StringDecoder('utf8');
   let unread = ''; // 尚未被 readNew 取走的新输出
   let recentWindow = ''; // 累计输出的最近窗口（与读进度无关，readNew 不动它）
@@ -205,6 +207,14 @@ export function createMemoryTail(capChars: number): BgStream & { push(chunk: Buf
     end(): void {
       // 冲出不完整尾字节（解成 U+FFFD 收尾），不抛
       append(decoder.end());
+    },
+    // 种进检测窗口（不进未读区）：readNew 读不到它（不产生任何未读输出），
+    // hasUnread() 不因此变 true，也不占用「未读新输出」的丢弃上限——
+    // 只让 detectWindow 查得到，供结束时的写拦截检测与运行中提示使用。
+    seedWindow(text: string): void {
+      if (text.length === 0) return;
+      recentWindow += text;
+      if (recentWindow.length > capChars) recentWindow = recentWindow.slice(recentWindow.length - capChars);
     },
     readNew(maxChars: number): BgReadChunk {
       const text = takeFirstUnits(unread, maxChars);

@@ -565,14 +565,13 @@ export async function readBackground(
 
   let text = assembleBgReadText(bgId, cmd, hasNewOutput, outChunk, errChunk);
   // 运行中的读取（设计 §6.4）：命令未结束而输出里认得出签名时，段尾只追加一句
-  // 提示——不置 endedChecked、不上报、不杀进程。检测文本取本次交付的两条流输出，
-  // 另加命令文本：转后台那一刻之前已随形态 B 交付过的输出不在尾缓冲里（此前交付过
-  // 的不重复交付），运行中的读取只能以命令文本覆盖这一段。
+  // 提示——不置 endedChecked、不上报、不杀进程。检测对象与结束时同一口径：只看
+  // 两条流的检测窗口（含 seedWindow 补进来的转后台之前那一段），不看命令文本。
   if (cmd.status !== 'ended' && detectWriteBlocked(
     cmd.sandboxTag,
     cmd.command,
-    `${errChunk.text}\n${outChunk.text}`,
-    cmd.command,
+    cmd.err.detectWindow(BG_DETECT_WINDOW_CHARS),
+    cmd.out.detectWindow(BG_DETECT_WINDOW_CHARS),
   )) {
     text = `${text}\n\n${BG_RUNNING_WRITE_HINT}`;
   }
