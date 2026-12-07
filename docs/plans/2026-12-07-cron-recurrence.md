@@ -665,9 +665,11 @@ describe('首次运行对齐（设计 R11）', () => {
     expect(getTask(c.id)!.scheduledAt).toBeNull();
   });
   it('拖进「进行中」立刻跑：计划时间不参与', async () => {
-    const t = seed('draft', { assigneeAgentId: 'i-1', recurrenceRule: 'cron:0 8-18/2 * * 1-5', scheduledAt: MONDAY_EVENING + 86_400_000 });
+    // 看板只允许 assigned / session_queued 拖进「进行中」（draft 进不了该列）
+    const t = seed('assigned', { assigneeAgentId: 'i-1', recurrenceRule: 'cron:0 8-18/2 * * 1-5', scheduledAt: MONDAY_EVENING + 86_400_000 });
     await executeMove(t.id, { column: 'active', groupId: null });
     expect(startMock).toHaveBeenCalledWith(t.id);
+    expect(getTask(t.id)!.scheduledAt).toBe(MONDAY_EVENING + 86_400_000);   // 计划时间没被对齐改写
   });
 });
 ```
