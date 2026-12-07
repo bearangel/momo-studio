@@ -11,7 +11,7 @@
 //     paused 可恢复（transition in_progress）；终态无任何操作按钮
 //   - 启动失败显示错误条（不再静默吞 unhandled rejection）
 //   - 插件总闸（spec 2026-12-05 R6）：指派 agent 所属插件在本工作空间停用 → 名字旁带
-//     「插件已停用」行内标记（展示面：保留并标）
+//     「插件已停用」行内标记（展示面：保留并标；2026-12-07 方案 C：名字单行截断，标记排不下才换到名字下方）
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 
@@ -864,9 +864,16 @@ describe('TaskDetailPanel 头部形态与委派副标（S5，CONTRACT #24/#25）
   });
 });
 
-// ═══ 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6）：指派 agent 标记（展示面）═══
-// 指派的 agent 所属插件在本工作空间停用 → 「指派 agent」一格的名字旁带「插件已停用」行内标记。
-describe('TaskDetailPanel 指派 agent 不可用标记（插件总闸 R6）', () => {
+// ═══ 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6）+ 2026-12-07 跟进（方案 C）：指派 agent 一格 ═══
+// 指派的 agent 所属插件在本工作空间停用 → 「指派 agent」一格的名字后带「插件已停用」行内标记。
+// 2026-12-07 方案 C：名字单行截断（truncate + title 全名）；标记排不下才换到名字下方——有没有标记
+// 都是同一串类名。jsdom 量不了布局：这里锁的是类名结构（设计 2026-12-07-plugin-unavailable-followup §4.2）。
+describe('TaskDetailPanel 指派 agent 一格：名字单行截断，「插件已停用」标记排不下才换行（2026-12-07 方案 C）', () => {
+  const VALUE_WRAP = 'inline-flex min-w-0 max-w-full flex-wrap items-center gap-1 text-secondary';
+  const NAME_ROW = 'flex min-w-0 max-w-full items-center gap-1';
+  const SHAPE_C_CLASS =
+    'inline-flex items-center whitespace-nowrap shrink-0 rounded px-1 py-[3px] text-[11px] leading-none bg-status-warning-tint text-status-warning';
+
   /** 成员清单行；unavailable = 所属插件在本工作空间停用（被挂起但保留 lastRunning = true） */
   function mkMember(instanceId: string, agentName: string, unavailable = false): WorkspaceAgentMember {
     return {
@@ -883,7 +890,7 @@ describe('TaskDetailPanel 指派 agent 不可用标记（插件总闸 R6）', ()
     };
   }
 
-  /** 「指派 agent」那一格的值行（图标 + 名字 [+ 标记]）：标签行的下一个兄弟 */
+  /** 「指派 agent」那一格的值行（外层）：标签行的下一个兄弟 */
   async function assigneeValue(): Promise<HTMLElement> {
     await screen.findByText('指派 agent');
     return screen.getByText('指派 agent').nextElementSibling as HTMLElement;
@@ -893,33 +900,30 @@ describe('TaskDetailPanel 指派 agent 不可用标记（插件总闸 R6）', ()
     useAgentStore.setState({ members: [] });
   });
 
-  it('指派的 agent 不可用（lastRunning 仍为 true）→ 名字后有「插件已停用」行内标记（形状 C）', async () => {
+  it('指派的 agent 不可用（lastRunning 仍为 true）→ 名字单行截断（truncate + title 全名）；标记排在外层、那一行之后；类名逐字', async () => {
     useAgentStore.setState({ members: [mkMember('inst-nav', '导航员', true)] });
     mockApi.task.get.mockResolvedValue(
       makeTask({ status: 'draft', executionSessionId: null, assigneeAgentId: 'inst-nav' }),
     );
     render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
 
-    // 既有容器不变：inline-flex items-center gap-1 text-secondary；Bot 11px
     const value = await assigneeValue();
-    expect(value.className).toBe('inline-flex items-center gap-1 text-secondary');
-    expect(value.querySelector('svg')).toHaveAttribute('width', '11');
-    // 名字照常显示，标记紧跟其后
-    expect(value.textContent).toBe('导航员插件已停用');
-
-    // 名字是容器自身的文本节点；标记排在它之后（DOM 顺序 = 视觉左右），类名是形状 C 的定值
-    const nameNode = Array.from(value.childNodes).find(
-      (n) => n.nodeType === Node.TEXT_NODE && n.textContent === '导航员',
-    );
-    expect(nameNode).toBeDefined();
+    expect(value.className).toBe(VALUE_WRAP);
+    const row = value.firstElementChild as HTMLElement;
+    expect(row.className).toBe(NAME_ROW);
+    expect(row.querySelector('svg')).toHaveAttribute('width', '11');
+    const name = within(row).getByTitle('导航员');
+    expect(name.className).toBe('truncate');
+    expect(name.textContent).toBe('导航员');
+    // 外层只有两个元素：那一行在前，标记紧随其后（排不下时标记换到下一行——靠外层的 flex-wrap）
     const tag = within(value).getByText('插件已停用');
-    expect((nameNode as Node).compareDocumentPosition(tag) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(tag.className).toBe(
-      'inline-flex items-center whitespace-nowrap shrink-0 rounded px-1 py-[3px] text-[11px] leading-none bg-status-warning-tint text-status-warning',
-    );
+    expect(value.children).toHaveLength(2);
+    expect(value.lastElementChild).toBe(tag);
+    expect(tag.className).toBe(SHAPE_C_CLASS);
+    expect(tag.querySelector('svg')).toBeNull();
   });
 
-  it('指派的 agent 可用 → 名字照常显示，后面没有标记', async () => {
+  it('指派的 agent 可用 → 同一串类名，没有标记', async () => {
     useAgentStore.setState({ members: [mkMember('inst-nav', '导航员')] });
     mockApi.task.get.mockResolvedValue(
       makeTask({ status: 'draft', executionSessionId: null, assigneeAgentId: 'inst-nav' }),
@@ -927,7 +931,10 @@ describe('TaskDetailPanel 指派 agent 不可用标记（插件总闸 R6）', ()
     render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
 
     const value = await assigneeValue();
-    expect(value.textContent).toBe('导航员');
+    expect(value.className).toBe(VALUE_WRAP);
+    expect(value.firstElementChild?.className).toBe(NAME_ROW);
+    expect(within(value).getByTitle('导航员').className).toBe('truncate');
+    expect(value.children).toHaveLength(1);
     expect(within(value).queryByText('插件已停用')).toBeNull();
   });
 });

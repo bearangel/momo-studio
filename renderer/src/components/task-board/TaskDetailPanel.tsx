@@ -29,7 +29,8 @@
 //       · 验收操作区（#21）：任务 submitted 态显示——通过 task.accept / 打回
 //         复用 RejectReasonDialog（#17 空理由禁用）→ task.reject；非 submitted 不显示
 //   - 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6）：指派的 agent 所属插件在本工作
-//     空间停用时，「指派 agent」一格的名字旁带「插件已停用」行内标记（展示面保留并标）
+//     空间停用时，「指派 agent」一格的名字后带「插件已停用」行内标记（展示面保留并标）；
+//     2026-12-07 方案 C：名字单行截断，标记排不下才换到名字下方
 import { useEffect, useState } from 'react';
 import { Eye,
   Bot,
@@ -510,13 +511,19 @@ export function TaskDetailPanel({ taskId, onClose }: TaskDetailPanelProps) {
             <span className="text-tertiary">优先级</span>
             <span className="text-secondary">{priorityLabel}</span>
           </div>
-          {/* 指派 agent（展示面：保留并标）：所属插件在本工作空间停用时名字旁带「插件已停用」 */}
+          {/* 指派 agent（展示面：保留并标）：所属插件在本工作空间停用时名字后带「插件已停用」。
+              2026-12-07 方案 C：名字单行截断（title 给全名）；标记排在名字右边，排不下才换到名字下方——
+              靠外层的 flex-wrap，所以有没有标记都是同一串类名（看板卡片同形，那边另有 self-start） */}
           {task.assigneeAgentId && (
             <div className="flex flex-col gap-0.5">
               <span className="text-tertiary">指派 agent</span>
-              <span className="inline-flex items-center gap-1 text-secondary">
-                <Bot size={11} strokeWidth={1.75} aria-hidden />
-                {names.agentName(task.assigneeAgentId)}
+              <span className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-1 text-secondary">
+                <span className="flex min-w-0 max-w-full items-center gap-1">
+                  <Bot size={11} strokeWidth={1.75} aria-hidden />
+                  <span className="truncate" title={names.agentName(task.assigneeAgentId)}>
+                    {names.agentName(task.assigneeAgentId)}
+                  </span>
+                </span>
                 {names.agentUnavailable(task.assigneeAgentId) && <UnavailableMemberTag />}
               </span>
             </div>

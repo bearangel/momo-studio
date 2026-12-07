@@ -17,7 +17,8 @@
 //     归档两级既有动作承载行消失，主进程监督器上报 declined 给发送方）；
 //     「安排」= 现有编辑入口（EditTaskDialog 指派 agent/团队，无新代码）
 //   - 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6）：执行者所属插件在本工作
-//     空间停用时，名字旁带「插件已停用」行内标记（UnavailableMemberTag；展示面保留并标）
+//     空间停用时，名字后带「插件已停用」行内标记（UnavailableMemberTag；展示面保留并标）；
+//     2026-12-07 方案 C：名字单行截断，标记排不下才换到名字下方
 import { Archive, Bot, Calendar, CircleSlash, Clock, Inbox, Lock, MessagesSquare, Pencil, Pin, PinOff, Repeat, TriangleAlert, Users } from 'lucide-react';
 import { useState, type CSSProperties } from 'react';
 import type { TaskRow } from '../../ipc/types';
@@ -207,11 +208,19 @@ export function BoardCard({ task, selected, onClick, groupChip }: BoardCardProps
               {new Date(task.deadlineAt).toLocaleDateString()}
             </span>
           )}
-          {/* 执行者（管理 / 展示面：保留并标）：所属插件在本工作空间停用时名字旁带「插件已停用」 */}
+          {/* 执行者（管理 / 展示面：保留并标）：所属插件在本工作空间停用时名字后带「插件已停用」。
+              2026-12-07 方案 C：名字单行截断（title 给全名）；标记排在名字右边，排不下才换到名字下方——
+              靠外层的 flex-wrap，所以有没有标记都是同一串类名。外层 self-start：名字占两行时与同一行里的
+              分组标签顶对齐。内层的 min-w-0 / max-w-full 是截断落在名字上的前提（嵌套 flex 里不写，
+              名字会撑破卡片） */}
           {task.assigneeAgentId && (
-            <span className="inline-flex items-center gap-1">
-              <Bot size={11} strokeWidth={1.75} aria-hidden />
-              {names.agentName(task.assigneeAgentId)}
+            <span className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-1 self-start">
+              <span className="flex min-w-0 max-w-full items-center gap-1">
+                <Bot size={11} strokeWidth={1.75} aria-hidden />
+                <span className="truncate" title={names.agentName(task.assigneeAgentId)}>
+                  {names.agentName(task.assigneeAgentId)}
+                </span>
+              </span>
               {names.agentUnavailable(task.assigneeAgentId) && <UnavailableMemberTag />}
             </span>
           )}
