@@ -18,8 +18,9 @@
 //     Path/PATHEXT/SystemRoot/TEMP/USERPROFILE 等（**没有 HOME**，大小写不敏感）。
 //     API key/token 一律不传入子进程；额外注入 WORKSPACE_DIR / MOMO_STUDIO_AGENT。
 //   - 输出截断：stdout/stderr 各 10KB（OUTPUT_LIMITS），超长追加截断标记。
-//   - 超时：默认 30s，最大 120s，超时 SIGKILL 子进程并返回超时标记；
-//     退出码非 0 不抛错，让 LLM 看到 stderr 自我纠正。
+//   - 超时：默认 30s，最大 120s，到点不杀进程——登记一条后台命令、把编号和
+//     目前的输出交回模型（bgId 读取后续输出与状态；显式后台与读取见
+//     shell-background.ts）；退出码非 0 不抛错，让 LLM 看到 stderr 自我纠正。
 
 import fs from 'node:fs';
 import os from 'node:os';
@@ -45,6 +46,9 @@ import {
   WRITE_BLOCKED_HINT,
 } from './sandbox-write-hint';
 import { waitForWriteGrant, formatWriteDeniedResult, formatWriteTimeoutResult } from './write-grant-wait';
+import { createMemoryTail } from './background-output';
+import { registerBgCommand, BG_READ_WAIT_MAX_MS, type BgCommand } from './background-tasks';
+import { readBackground, type BashRunResult } from './shell-background';
 
 /**
  * 命令黑名单。每条 = 危险模式 + 命中后给 LLM 的理由。
@@ -296,6 +300,8 @@ export class ShellTools implements ToolModule {
         properties: {
           command: { type: 'string', description: '完整 shell 命令' },
           timeoutMs: { type: 'number', description: '超时毫秒，默认 30000，最大 120000' },
+          bgId: { type: 'string', description: '读取后台命令：传入 bash 返回的后台命令编号（如 "bg-3f9a2c"），与 command 二选一；返回尚未读过的输出与状态' },
+          waitMs: { type: 'number', description: '配合 bgId：最多等待新输出或结束的毫秒数，默认 0，最大 120000；等待一条还在运行的命令时建议带上，不必反复空轮询' },
         },
         required: ['command'],
       },
@@ -312,6 +318,17 @@ export class ShellTools implements ToolModule {
 
   async execute(name: string, args: Record<string, unknown>, ctx: ToolContext): Promise<string> {
     if (name !== 'bash') throw new Error(`未知 shell 工具: ${name}`);
+
+    // 读取分支（先于 command 解析：读后台命令时 command 必须缺席，二选一）。
+    if (args.bgId !== undefined) {
+      if (typeof args.bgId !== 'string') throw new Error('参数 "bgId" 必须是字符串（bash 返回的后台命令编号，如 "bg-3f9a2c"）');
+      if (args.command !== undefined) throw new Error('command 与 bgId 只能传一个：要读后台命令就只传 bgId');
+      if (args.run_in_background !== undefined || args.timeoutMs !== undefined) {
+        throw new Error('读取后台命令（bgId）时不要传 run_in_background / timeoutMs；等待用 waitMs');
+      }
+      const waitMs = clamp(typeof args.waitMs === 'number' ? args.waitMs : 0, 0, BG_READ_WAIT_MAX_MS);
+      return readBackground(args.bgId, waitMs, ctx);
+    }
 
     const command = parseStringArg(args.command, 'command');
     // timeoutMs：未传或非 number 走默认 30s；越界时 clamp 到 [1s, 120s]。
@@ -364,12 +381,13 @@ export class ShellTools implements ToolModule {
   }
 
   /** 单次执行（spec §12 提取）：查询授权态 → spawn → 收集 → 拼装文本。
-   * blocked 时 dirs 为归一授权候选（供上报与覆盖判定）。abort 抛 AbortError 穿透。 */
+   * blocked 时 dirs 为归一授权候选（供上报与覆盖判定）。abort 抛 AbortError 穿透。
+   * 到点未结束转后台：登记后台命令、以形态 B 结算，进程组继续跑（见 toBackground）。 */
   private async bashOnce(
     command: string,
     timeoutMs: number,
     ctx: ToolContext,
-  ): Promise<{ text: string; blocked: boolean; dirs: string[] }> {
+  ): Promise<BashRunResult> {
     const queryNet = netQueryOverride ?? requestEffectiveNetwork;
     // v2.4.x 网络态查询（2026-09-13 修订 B 双态化）：spawn 前经 IPC 桥问主进程
     // 有效策略 netOn = (networkPolicy === 'allow')——设置读取在主进程 DB 单例，
@@ -409,7 +427,7 @@ export class ShellTools implements ToolModule {
     }
     const isWin = process.platform === 'win32';
 
-    return await new Promise<{ text: string; blocked: boolean; dirs: string[] }>((resolve, reject) => {
+    return await new Promise<BashRunResult>((resolve, reject) => {
       const child = spawn(plan.shell, plan.args, {
         cwd: ctx.workspaceDir,
         env,
@@ -431,7 +449,13 @@ export class ShellTools implements ToolModule {
       // 逐 chunk toString 会解出 U+FFFD（中文乱码）。按字符累计到上限即截断。
       const outCol = createUtf8Collector(OUTPUT_LIMITS.bash_stdout);
       const errCol = createUtf8Collector(OUTPUT_LIMITS.bash_stderr);
-      let killed = false;
+      // 转后台登记的命令对象：null = 还在前台。定时器到点赋值，此后新输出改写进
+      // 它的尾缓冲、事件只更新它的状态（调用已结算，不再 resolve/reject）。
+      // 尾缓冲另记闭包变量保住 createMemoryTail 的具体类型（push / end 不在
+      // BgCommand 的 BgStream 字段类型上）；两条与 bgCmd 同刻同步赋值，判定等价。
+      let bgCmd: BgCommand | null = null;
+      let bgTailOut: ReturnType<typeof createMemoryTail> | null = null;
+      let bgTailErr: ReturnType<typeof createMemoryTail> | null = null;
       // v1.5.6: 防重复 resolve/reject——close 事件 + 兜底 timer 可能竞争
       let settled = false;
       const guard = (fn: () => void): void => {
@@ -440,13 +464,54 @@ export class ShellTools implements ToolModule {
         fn();
       };
 
-      // 输出按 OUTPUT_LIMITS.bash_stdout / bash_stderr 截断——截断判定与标记
-      // 由收集器承担：配额满后 write 不再累加并置 truncated（见 stream-decode.ts）。
+      // 到点转后台：登记后台命令（尾缓冲从这一刻起收新输出——此前已随前台结果
+      // 交付过的输出不再重复交付），以形态 B 结算调用。不摘 abort 监听：用户
+      // 停止仍要杀这条进程组（见 onAbort）。
+      const toBackground = (): void => {
+        bgTailOut = createMemoryTail(256 * 1024);
+        bgTailErr = createMemoryTail(256 * 1024);
+        bgCmd = registerBgCommand({
+          streamSessionId: ctx.streamSessionId,
+          command,
+          mode: 'auto',
+          timeoutMs,
+          pgid: child.pid ?? null,
+          sandboxTag: plan.tag,
+          out: bgTailOut,
+          err: bgTailErr,
+        });
+        // 形态 B：前两行照旧，括号一段给编号与读取指引；stdout / stderr 取当时
+        // 收集器的文本与截断标记（格式与前台一致）。
+        const stdout = outCol.text;
+        const stderr = errCol.text;
+        const truncated = outCol.truncated || errCol.truncated;
+        const parts = [
+          'exit_code: null',
+          `sandbox: ${plan.tag}`,
+          `(前台等待超过 ${timeoutMs}ms，命令仍在运行，已转入后台；编号 ${bgCmd.bgId}。它只在本回合内有效，回合结束时回收。用 bash 传 bgId:"${bgCmd.bgId}" 读取后续输出与退出状态。要留到后续回合的服务，请改用 run_in_background: true 启动并 process_keep 保留)`,
+        ];
+        if (stdout) parts.push(`stdout:\n${stdout}${truncated ? '\n…(stdout 已截断)' : ''}`);
+        if (stderr) parts.push(`stderr:\n${stderr}${truncated ? '\n…(stderr 已截断)' : ''}`);
+        resolve({ text: parts.join('\n\n'), blocked: false, dirs: [] });
+      };
+
+      // 输出路由：转后台后新数据写进后台命令的尾缓冲（读取契约见 background-output），
+      // 否则照旧写前台收集器。
       child.stdout.on('data', (chunk: Buffer) => {
-        outCol.write(chunk);
+        if (bgTailOut) bgTailOut.push(chunk);
+        else outCol.write(chunk);
       });
       child.stderr.on('data', (chunk: Buffer) => {
-        errCol.write(chunk);
+        if (bgTailErr) bgTailErr.push(chunk);
+        else errCol.write(chunk);
+      });
+
+      // 转后台后的进程退出：只更新后台命令的退出码与状态，不结算调用
+      //（bash 先退、进程组里还有子进程占着管道时，close 未到，状态停在 shell-exited）。
+      child.on('exit', (code) => {
+        if (!bgCmd) return;
+        bgCmd.exitCode = code;
+        if (bgCmd.status === 'running') bgCmd.status = 'shell-exited';
       });
 
       // v1.5.6: 杀整个进程组（bash + 所有子进程）。SIGKILL 不可被捕获/忽略。
@@ -466,9 +531,9 @@ export class ShellTools implements ToolModule {
         }
       };
 
-      // v1.5.6: 兜底 resolve——进程组 SIGKILL 后 close 事件可能仍不触发
+      // v1.5.6: 兜底 resolve——abort 杀掉进程组后 close 事件可能仍不触发
       //（极端 hang / 子进程脱离了进程组 / stdio 未关）。
-      // timeout 和 abort 两个路径共用此兜底，防 Promise 永久卡住。
+      // 超时路径已改为转后台（不杀进程），此兜底只留给 abort。
       let fallbackTimer: ReturnType<typeof setTimeout> | null = null;
       const armFallback = (reason: string): void => {
         if (fallbackTimer) return; // 已在倒计时
@@ -487,21 +552,23 @@ export class ShellTools implements ToolModule {
         }, 2000);
       };
 
-      // 超时定时器：到点 SIGKILL 整个进程组 + 启动 2s 兜底。
+      // 超时定时器：到点转后台（登记后台命令 + 形态 B 结算），不再杀进程组。
       const timer = setTimeout(() => {
-        killed = true;
-        killProcessGroup();
-        armFallback(`超时 ${timeoutMs}ms`);
+        guard(() => toBackground());
       }, timeoutMs);
 
       // v1.5.1：监听外部 abortSignal（chat loop 中断）。被 abort 时立即 SIGKILL + 兜底。
       let aborted = false;
       const onAbort = (): void => {
-        if (aborted || killed || settled) return;
+        if (aborted || (!bgCmd && settled)) return;
         aborted = true;
+        // 转后台后的 abort：调用已结算，这里只把状态落成 ended（进程组随下面的
+        // SIGKILL 收割；随后的 close 只更新后台命令状态，不结算调用）。
+        if (bgCmd) bgCmd.status = 'ended';
         killProcessGroup();
-        // v1.5.6: abort 也要启动兜底 timer——跟 timeout 路径一样，
+        // v1.5.6: abort 也要启动兜底 timer——跟原来 timeout 路径一样，
         // 进程组 SIGKILL 后 close 可能不触发（子进程持有 stdio），不兜底会卡住。
+        // 转后台后的调用里它 no-op（guard 拦住），只对前台 abort 生效。
         armFallback('用户中断');
       };
       if (ctx.abortSignal) {
@@ -510,6 +577,17 @@ export class ShellTools implements ToolModule {
       }
 
       child.on('close', (code) => {
+        // 转后台后的收尾：调用已结算（形态 B 已交回模型），这里只更新后台命令——
+        // 冲尾、退出码、状态落成 ended（转后台的同一刻进程就结束的竞态也在此
+        // 收口）。不进 guard：状态更新不因「调用已结算」被跳过。
+        if (bgCmd) {
+          bgTailOut?.end();
+          bgTailErr?.end();
+          bgCmd.exitCode = code ?? bgCmd.exitCode;
+          bgCmd.status = 'ended';
+          if (ctx.abortSignal) ctx.abortSignal.removeEventListener('abort', onAbort);
+          return;
+        }
         guard(() => {
           clearTimeout(timer);
           if (fallbackTimer) clearTimeout(fallbackTimer);
@@ -535,10 +613,9 @@ export class ShellTools implements ToolModule {
           for (const f of plan.kind === 'wrapped' ? plan.cleanupFiles : []) {
             try { fs.unlinkSync(f); } catch { /* best-effort */ }
           }
-          if (killed) parts.push(`(超时 ${timeoutMs}ms，已强杀)`);
           if (stdout) parts.push(`stdout:\n${stdout}${truncated ? '\n…(stdout 已截断)' : ''}`);
           if (stderr) parts.push(`stderr:\n${stderr}${truncated ? '\n…(stderr 已截断)' : ''}`);
-          if (!stdout && !stderr && code === 0 && !killed) parts.push('(无输出)');
+          if (!stdout && !stderr && code === 0) parts.push('(无输出)');
           // 写拦截检测（spec §12）：命中则返回 blocked + 归一 dirs（execute 外层
           // 负责上报与有界等待；hint 仍置尾——等待超时路径的 LLM 行动指引不变）
           const blocked = detectWriteBlocked(plan.tag, command, stderr, stdout);

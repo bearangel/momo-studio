@@ -1,5 +1,5 @@
 // 验证 v1.5.1 修复：bash 工具监听外部 abortSignal，被中断时立即 SIGKILL + resolve
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
@@ -8,6 +8,14 @@ import { ShellTools } from '../../../src/main/agent/tools/shell-tools';
 import type { ToolContext } from '../../../src/main/agent/tools/types';
 import { __setSandboxStateForTest } from '../../../src/main/sandbox/probe';
 import { __setSandboxSettingsForTest } from '../../../src/main/sandbox/settings';
+import { findBgCommand, groupAlive, takeBgCommands } from '../../../src/main/agent/tools/background-tasks';
+
+/** 从形态 B 文本里提取后台命令编号（形如 bg-3f9a2c） */
+function bgIdOf(result: string): string {
+  const m = /编号 (bg-[0-9a-f]{6})/.exec(result);
+  if (!m) throw new Error(`结果里没有后台命令编号：${result.slice(0, 200)}`);
+  return m[1] ?? '';
+}
 
 /** 测试用 settings 构造器：2026-11-05 起 SandboxSettings 含 mode/networkPolicy/writePolicy（默认 confined） */
 function settings(mode: 'strict' | 'permissive', networkPolicy: 'deny' | 'allow') {
@@ -90,4 +98,34 @@ describe('ShellTools abortSignal 响应', () => {
 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
+
+  // Task 5（到点转后台）：等待中的读取被用户停止打断 → 抛 AbortError；
+  // 已转后台的命令进程组仍要被杀（转后台不摘 abort 监听）。
+  it('等待中的读取在用户停止时抛 AbortError，进程被杀', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-shell-abort-bgread-'));
+    const controller = new AbortController();
+    const c: ToolContext = {
+      wsFs: new WorkspaceFS(tmpDir),
+      workspaceId: 'test-ws',
+      workspaceDir: tmpDir,
+      skillRegistry: { list: () => [] } as never,
+      streamSessionId: 'ssn',
+      roomId: '!r',
+      sendStreamChunk: () => {},
+      permissionConfig: { allowedTools: [], deniedTools: [] },
+      creatorUserId: '',
+      abortSignal: controller.signal,
+    };
+
+    const tools = new ShellTools();
+    const bgId = bgIdOf(await tools.execute('bash', { command: 'sleep 30', timeoutMs: 1000 }, c));
+    const reading = tools.execute('bash', { bgId, waitMs: 10000 }, c);
+    await new Promise((r) => setTimeout(r, 200));
+    controller.abort();
+    await expect(reading).rejects.toThrow(/被中断/);
+    // SIGKILL 送达后进程组还要几十毫秒才消失
+    await vi.waitFor(() => expect(groupAlive(findBgCommand(bgId, 'ssn')!.pgid!)).toBe(false), { timeout: 3000 });
+    takeBgCommands('ssn'); // 用例末尾清表
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }, 10_000);
 });

@@ -25,6 +25,12 @@ import {
   __setNetQueryForTest,
 } from '../../../src/main/agent/tools/shell-tools';
 import { WRITE_BLOCKED_HINT } from '../../../src/main/agent/tools/sandbox-write-hint';
+import {
+  findBgCommand,
+  takeBgCommands,
+  BG_WAIT_BUDGET_MS,
+  BG_READ_COUNT_MAX,
+} from '../../../src/main/agent/tools/background-tasks';
 
 // 登录 shell PATH 探测替身（进程边界 mock，momo-test-rules）：探测结果钉为
 // 确定目录；mergePathEntries 保留真实实现——生产合并语义（去重/顺序）在
@@ -76,6 +82,8 @@ afterEach(() => {
   // 沙箱钩子复位（模块级单例，防泄漏到其他测试文件外的用例）
   __setSandboxSettingsForTest(null);
   __setSandboxStateForTest(null);
+  // 后台命令表清表：转后台用例会往本流的表里登记，防串用例
+  takeBgCommands(ctx.streamSessionId);
   fs.rmSync(tmpRoot, { recursive: true, force: true });
   // 兜底：防止 OPENAI_API_KEY 用例失败时泄漏到后续用例。
   delete process.env.OPENAI_API_KEY;
@@ -115,14 +123,127 @@ describe('bash 正常执行', () => {
   });
 });
 
-describe('bash 超时', () => {
-  it('自定义 timeoutMs 超时', async () => {
+// ═══ bash 到点转后台与读取（Task 5）═══
+// 到点不杀进程组：登记一条后台命令、以形态 B 结算（编号 + 目前的输出交回模型，
+// 进程继续跑）；bash 传 bgId / waitMs 读取后续输出与状态（形态 D）。
+// （`read(bgId, waitMs?)` / `exec(args)` 是同一个 ShellTools 实例上的
+// execute('bash', { bgId, waitMs }, ctx) / execute('bash', args, ctx) 简写。）
+describe('bash 到点转后台与读取', () => {
+  /** 从形态 B 文本里提取后台命令编号（形如 bg-3f9a2c） */
+  function bgIdOf(result: string): string {
+    const m = /编号 (bg-[0-9a-f]{6})/.exec(result);
+    if (!m) throw new Error(`结果里没有后台命令编号：${result.slice(0, 200)}`);
+    return m[1] ?? '';
+  }
+  /** 简写：读一条后台命令的形态 D 文本 */
+  function read(tools: ShellTools, bgId: string, waitMs?: number): Promise<string> {
+    return tools.execute('bash', waitMs === undefined ? { bgId } : { bgId, waitMs }, ctx);
+  }
+  /** 简写：execute('bash', args) */
+  function exec(tools: ShellTools, args: Record<string, unknown>): Promise<string> {
+    return tools.execute('bash', args, ctx);
+  }
+
+  it('到点未结束 → 转后台：返回编号，不杀进程', async () => {
     const tools = new ShellTools();
-    const result = await tools.execute('bash', { command: 'sleep 5', timeoutMs: 1000 }, ctx);
-    expect(result).toContain('超时');
-    // 超时路径（close 事件触发）同样带 sandbox 标记
-    expect(result).toContain('sandbox: unsandboxed:');
-  }, 10000);
+    const r = await tools.execute('bash', { command: 'sleep 2; echo late', timeoutMs: 1000 }, ctx);
+    expect(r).toContain('exit_code: null');
+    expect(r).toContain('sandbox: unsandboxed:');
+    expect(r).toContain('已转入后台');
+    expect(r).toMatch(/编号 bg-[0-9a-f]{6}/);
+    expect(r).not.toContain('已强杀');
+  }, 10_000);
+
+  it('转后台后进程仍活着；结束后读到退出码；再读是「没有更多输出」', async () => {
+    const tools = new ShellTools();
+    const bgId = bgIdOf(await tools.execute('bash', { command: 'sleep 2; echo late', timeoutMs: 1000 }, ctx));
+    expect(await read(tools, bgId)).toContain('运行中');
+    const done = await read(tools, bgId, 5000);
+    expect(done).toContain('已结束（exit_code: 0');
+    expect(done).toContain('late');
+    expect(await read(tools, bgId)).toContain('（没有更多输出）');
+  }, 10_000);
+
+  it('转后台的同一刻进程结束 → 状态落成「已结束」', async () => {
+    const tools = new ShellTools();
+    const bgId = bgIdOf(await tools.execute('bash', { command: 'sleep 1.05', timeoutMs: 1000 }, ctx));
+    const r = await read(tools, bgId, 5000);
+    expect(r).toContain('已结束（exit_code: 0');
+    expect(r).not.toContain('运行中（');
+  }, 10_000);
+
+  it('只交付没读过的输出', async () => {
+    const tools = new ShellTools();
+    const first = await tools.execute('bash', { command: 'echo first; sleep 1.2; echo second', timeoutMs: 1000 }, ctx);
+    expect(first).toContain('first');
+    const second = await read(tools, bgIdOf(first), 5000);
+    expect(second).toContain('second');
+    expect(second).not.toContain('first');
+  }, 10_000);
+
+  it('没有新输出：waitMs 缺省立即返回；waitMs 等到新输出才返回', async () => {
+    const tools = new ShellTools();
+    const bgId = bgIdOf(await tools.execute('bash', { command: 'sleep 3; echo x', timeoutMs: 1000 }, ctx));
+    const idleStart = Date.now();
+    const idle = await read(tools, bgId);
+    const idleMs = Date.now() - idleStart;
+    expect(idleMs).toBeLessThan(300);
+    expect(idle).toContain('（自上次读取以来没有新输出）');
+    const gotStart = Date.now();
+    const got = await read(tools, bgId, 5000);
+    const gotMs = Date.now() - gotStart;
+    expect(gotMs).toBeGreaterThan(1000);
+    expect(got).toContain('x');
+  }, 10_000);
+
+  it('单次读取 10KB 上限 +「还有更多输出未读」', async () => {
+    const tools = new ShellTools();
+    const bgId = bgIdOf(await tools.execute(
+      'bash',
+      { command: "sleep 1.2; head -c 30000 /dev/zero | tr '\\0' a", timeoutMs: 1000 },
+      ctx,
+    ));
+    // 等结束再读，断言才确定
+    await vi.waitFor(() => expect(findBgCommand(bgId, ctx.streamSessionId)!.status).toBe('ended'), { timeout: 8000 });
+    const r1 = await read(tools, bgId);
+    expect(r1).toContain('还有更多输出未读');
+    expect(r1).toContain('a'.repeat(10240));
+    expect(r1).not.toContain('a'.repeat(10241));
+  }, 10_000);
+
+  it('连续 3 次空等后追加提示', async () => {
+    const tools = new ShellTools();
+    const bgId = bgIdOf(await tools.execute('bash', { command: 'sleep 5', timeoutMs: 1000 }, ctx));
+    let last = '';
+    for (let i = 0; i < 3; i += 1) {
+      last = await read(tools, bgId, 400);
+    }
+    expect(last).toContain('不会自行结束的服务');
+  }, 10_000);
+
+  it('到上限的读取立即返回并说明', async () => {
+    const tools = new ShellTools();
+    const bgId = bgIdOf(await tools.execute('bash', { command: 'sleep 3', timeoutMs: 1000 }, ctx));
+    findBgCommand(bgId, ctx.streamSessionId)!.totalWaitedMs = BG_WAIT_BUDGET_MS;
+    expect(await read(tools, bgId, 5000)).toContain('等待上限');
+    findBgCommand(bgId, ctx.streamSessionId)!.totalWaitedMs = 0;
+    findBgCommand(bgId, ctx.streamSessionId)!.readCount = BG_READ_COUNT_MAX;
+    expect(await read(tools, bgId)).toContain('等待上限');
+  }, 10_000);
+
+  it('参数校验', async () => {
+    const tools = new ShellTools();
+    await expect(exec(tools, { command: 'ls', bgId: 'bg-3f9a2c' })).rejects.toThrow('只能传一个');
+    await expect(exec(tools, { bgId: 'bg-3f9a2c', timeoutMs: 1000 })).rejects.toThrow('waitMs');
+    await expect(exec(tools, { bgId: 'bg-3f9a2c', run_in_background: true })).rejects.toThrow('waitMs');
+    await expect(exec(tools, { bgId: 42 })).rejects.toThrow('bgId');
+    await expect(exec(tools, {})).rejects.toThrow(); // 既有：缺 command
+  }, 10_000);
+
+  it('未知编号 → 说明文本，不抛', async () => {
+    const tools = new ShellTools();
+    expect(await exec(tools, { bgId: 'bg-zzzzzz' })).toBe('后台命令 bg-zzzzzz 不存在：编号只在启动它的那一回合内有效。跨回合要看保留服务的日志，用 bash 读它的日志路径');
+  }, 10_000);
 });
 
 describe('bash 黑名单', () => {
