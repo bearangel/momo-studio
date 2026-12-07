@@ -585,12 +585,12 @@ describe('create_task 的循环规则（设计 R6）', () => {
   ])('非法输入 %j → 工具报错、不建任务', async (input, text) => {
     const tools = new TaskTools();
     await expect(tools.execute('create_task', { title: 'T', recurrenceRule: input }, ctx)).rejects.toThrow(`循环规则无效：${text}`);
-    expect(listTasks({ workspaceId: 'ws1' })).toHaveLength(0);
+    expect(await listTasks({ workspaceId: 'ws1' })).toHaveLength(0);
   });
   it('非字符串入参：工具报错（既有的参数解析先拦）、不建任务', async () => {
     const tools = new TaskTools();
     await expect(tools.execute('create_task', { title: 'T', recurrenceRule: 42 }, ctx)).rejects.toThrow();
-    expect(listTasks({ workspaceId: 'ws1' })).toHaveLength(0);
+    expect(await listTasks({ workspaceId: 'ws1' })).toHaveLength(0);
   });
 });
 ```
@@ -713,7 +713,7 @@ it('create_task 同时带 routing 与非空 recurrenceRule → 显式拒绝、�
       ctx,
     ),
   ).rejects.toThrow('跨节点任务不支持循环规则：请去掉 recurrenceRule 或 routing');
-  expect(listTasks({ workspaceId: 'ws1' })).toHaveLength(0);
+  expect(await listTasks({ workspaceId: 'ws1' })).toHaveLength(0);
 });
 it('create_task 带旧编码 daily@09:00 → 入库换算成 cron', async () => {
   const tools = new TaskTools();
