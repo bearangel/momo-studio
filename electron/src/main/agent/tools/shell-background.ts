@@ -1,24 +1,217 @@
 // electron/src/main/agent/tools/shell-background.ts
 //
-// bash 后台命令的读取（形态 D）：bash 传 bgId / waitMs 读一条已登记后台命令的
-// 新输出与状态。登记端在别处——到点转后台的登记在 shell-tools.ts（超时路径），
-// 显式后台的登记见设计 §6.3；本模块只管「查表 → 上限 → 等待 → 记账 → 拼文本」。
+// bash 工具的 spawn 预备与后台命令两端：
+//   - prepareShellSpawn：bashOnce 开头那段（查有效网络态 → resolveShellSpawn →
+//     构造环境变量 → 登录 shell PATH 合并），前台与显式后台共用；blocked 在
+//     spawn 之前抛错（语义与抽出前逐字一致）。net 查询替身与本模块的环境变量
+//     白名单随这段一并住在这里——它们只被这段消费；shell-tools.ts 以 re-export
+//     保持既有 import 路径（避免 shell-tools ↔ shell-background 双向依赖）。
+//   - spawnExplicitBackground：显式后台（run_in_background: true）——stdout /
+//     stderr 直接写日志文件（文件描述符当 stdio，不经管道），spawn 后有
+//     BG_HANDSHAKE_MS 的启动握手窗口：启动就退出且进程组为空按前台结果返回
+//     （形态 A），否则登记后台命令、以形态 C 返回（设计 §6.3）。
+//   - readBackground：后台命令的读取（形态 D）——「查表 → 上限 → 等待 → 记账 →
+//     拼文本」。登记端在别处：到点转后台在 shell-tools.ts（超时路径），显式
+//     后台在上面。显式后台没有管道，「已结束」只能在读取时判（探进程组）。
 //
 // 读取契约（background-output.ts）：「有没有新输出」一律问 BgStream.hasUnread()，
 // 不拿「读出来是空串」当没有未读；readNew 的 maxChars 必须 ≥ 2（本模块用
 // OUTPUT_LIMITS.bash_stdout / bash_stderr，均 10240）。等待期间的 abort 抛
 // AbortError（与 bashOnce 现有 abort 路径同形），其余情况返回文本、不抛错。
 
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn, type ChildProcess } from 'node:child_process';
 import type { ToolContext } from './types';
 import type { BgReadChunk } from './background-output';
+import { createFileTail, readFileHead } from './background-output';
 import { OUTPUT_LIMITS } from './shared/output-truncate';
+import { resolveShellSpawn, type SpawnPlan } from '../../sandbox';
+import { mergePathEntries, resolveLoginShellPath } from '../../sandbox/path-resolve';
+import { buildKillTreeArgs } from '../../sandbox/windows';
+import {
+  requestEffectiveNetwork,
+  type EffectiveNetworkDecision,
+} from './net-trust-bridge';
+import {
+  detectWriteBlocked,
+  extractBlockedPaths,
+  normalizeGrantDirs,
+  WRITE_BLOCKED_HINT,
+} from './sandbox-write-hint';
 import {
   bgReadLimitReached,
   bgStatusLabel,
   findBgCommand,
+  newBgId,
+  bgLogDir,
+  groupAlive,
+  registerBgCommand,
   BG_EMPTY_WAIT_HINT_AFTER,
+  BG_HANDSHAKE_MS,
   type BgCommand,
 } from './background-tasks';
+
+// ---- effective 桥替身与沙箱环境变量（原 shell-tools.ts；prepareShellSpawn 的依赖）----
+
+/** 测试钩子：effective 桥替身（非 fork 环境桥不可达——IPC 边界替身非实现替身） */
+type NetQueryFn = typeof requestEffectiveNetwork;
+let netQueryOverride: NetQueryFn | null = null;
+
+/** 测试钩子：换 effective 桥替身（shell-tools.ts re-export 保持既有 import 路径） */
+export function __setNetQueryForTest(fn: NetQueryFn | null): void {
+  netQueryOverride = fn;
+}
+
+/** 现解析 effective 桥（替身优先）——每轮调用点现取，等待回调里可能翻转替身 */
+export function netQuery(): NetQueryFn {
+  return netQueryOverride ?? requestEffectiveNetwork;
+}
+
+/**
+ * posix 白名单（v2.4 原清单，**大小写敏感**比对——语义不许变）。
+ * 进程运行必需的 PATH/HOME/USER/... 与本地化相关变量。
+ */
+const POSIX_ALLOWED_ENV = new Set([
+  'PATH', 'HOME', 'USER', 'USERPROFILE',
+  'LANG', 'LC_ALL', 'LC_CTYPE',
+  'SHELL', 'TERM',
+  'TMPDIR', 'TMP', 'TEMP',
+  'SYSTEMROOT', 'WINDIR',
+]);
+
+/**
+ * win32 白名单（spec 2026-11-02 §5.1）。Windows 环境变量名大小写不敏感，
+ * 实际环境里是 `Path` / `SystemRoot`——旧实现按大写比对等于把 PATH 整条丢掉，
+ * 子进程解析不到 node / python / npm / git。`PATHEXT` 是 PowerShell 解析外部
+ * 程序的必需项，旧清单同样缺失。
+ */
+const WIN32_ALLOWED_ENV: readonly string[] = [
+  'Path', 'PATHEXT', 'SystemRoot', 'SystemDrive', 'WINDIR', 'ComSpec', 'TEMP', 'TMP',
+  'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'USERNAME', 'USERDOMAIN', 'COMPUTERNAME',
+  'PSModulePath', 'APPDATA', 'LOCALAPPDATA', 'ProgramData', 'ProgramFiles',
+  'ProgramFiles(x86)', 'PUBLIC', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'OS',
+];
+
+/** win32 白名单的小写形态（比对用；复制时保留输入环境里的原始大小写） */
+const WIN32_ALLOWED_ENV_LOWER = new Set(WIN32_ALLOWED_ENV.map((k) => k.toLowerCase()));
+
+/**
+ * win32 固定注入：控制台代码页无关的 UTF-8 输出（Python 默认按 locale 写 cp936
+ * 字节 → 按 UTF-8 解码即乱码）。属工具行为设定，非用户可见配置。
+ * Object.freeze：模块级常量被多个子进程 spawn 复用，冻结防误改（改一处即全平台污染）。
+ */
+const WIN32_FIXED_ENV: NodeJS.ProcessEnv = Object.freeze({
+  PYTHONUTF8: '1',
+  PYTHONIOENCODING: 'utf-8',
+});
+
+/**
+ * 构造沙箱环境变量。白名单外的一律不传入子进程——这是
+ * 「LLM 看不到主机 API key/token」的核心防线。
+ *
+ * posix 与 win32 用两份清单：posix 保持大小写敏感（逐字不变），win32 大小写
+ * 不敏感且额外注入 UTF-8 变量。两分支末尾都注入 WORKSPACE_DIR（让脚本感知
+ * 沙箱根）+ MOMO_STUDIO_AGENT（标记来源）。
+ *
+ * @param env 源环境，缺省 process.env（测试注入用）
+ * @param platform 目标平台，缺省 process.platform（测试注入用）
+ */
+export function buildSandboxEnv(
+  ctx: ToolContext,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  if (platform === 'win32') {
+    for (const key of Object.keys(env)) {
+      // 大小写不敏感命中；键名按输入的原始大小写复制（Path 仍是 Path）
+      if (WIN32_ALLOWED_ENV_LOWER.has(key.toLowerCase())) out[key] = env[key];
+    }
+    Object.assign(out, WIN32_FIXED_ENV);
+  } else {
+    for (const key of Object.keys(env)) {
+      if (POSIX_ALLOWED_ENV.has(key)) out[key] = env[key];
+    }
+  }
+  out.WORKSPACE_DIR = ctx.workspaceDir;
+  out.MOMO_STUDIO_AGENT = '1';
+  return out;
+}
+
+// ---- spawn 预备与杀进程组（前台 bashOnce 与显式后台共用）----
+
+/** prepareShellSpawn 的产物 plan：blocked 已在函数内抛错，返回的是可 spawn 的 wrapped / plain 两态 */
+type SpawnablePlan = Exclude<SpawnPlan, { kind: 'blocked' }>;
+
+/**
+ * bashOnce 开头那段（原样搬自 shell-tools.ts）：查有效网络态 → resolveShellSpawn
+ * → 构造环境变量 → 登录 shell PATH 合并。blocked 的抛错语义不变（错误信息含
+ * 安装指引，由调用方转成 tool result 反馈给 LLM 自行处理）。
+ */
+export async function prepareShellSpawn(
+  command: string,
+  ctx: ToolContext,
+): Promise<{ plan: SpawnablePlan; env: NodeJS.ProcessEnv }> {
+  const queryNet = netQuery();
+  // v2.4.x 网络态查询（2026-09-13 修订 B 双态化）：spawn 前经 IPC 桥问主进程
+  // 有效策略 netOn = (networkPolicy === 'allow')——设置读取在主进程 DB 单例，
+  // 子进程不可见。桥不可用（非 fork 环境直跑单测 / 主进程超时）回退
+  // resolveShellSpawn 的设置双态推导，bash 主路径绝不因查询故障挂死。
+  let net: EffectiveNetworkDecision | null = null;
+  try {
+    net = await queryNet(ctx.streamSessionId, ctx.workspaceId);
+  } catch {
+    net = null;
+  }
+  // v2.4：OS 沙箱接入（spec §5.2）——三态决策替换平台硬编码。
+  // blocked（strict 且沙箱不可用）必须在 spawn 之前抛错：
+  // 错误信息含安装指引，由调用方转成 tool result 反馈给 LLM 自行处理。
+  const plan = resolveShellSpawn(
+    ctx.workspaceDir,
+    command,
+    net === null ? undefined : {
+      networkEnabled: net.netOn,
+      // 动态授权目录（extraDirs，两层合成）——授权卡放行后下一次 spawn 立即生效
+      extraDirs: net.extraDirs,
+      // 写域过桥（spec 2026-11-05 §5.5）：与 networkEnabled 同构——子进程不可见
+      // settings DB，有效写域经桥显式传入
+      writeScope: net.writePolicy,
+    },
+  );
+  if (plan.kind === 'blocked') throw new Error(plan.reason);
+  // wrapped 模式叠加沙箱 env 增量（npm/pip 缓存重定向到 tmp，写剖面自洽）
+  const env = { ...buildSandboxEnv(ctx), ...(plan.kind === 'wrapped' ? plan.envAdditions : {}) };
+  // 工具链可见性（2026-11-04）：GUI 启动的最小 PATH 看不见 ~/.sdkman、
+  // /opt/homebrew 等登录 shell 工具链目录——spawn 前把登录 shell PATH 合并进
+  // 白名单 PATH 的值（只增值、不加键；win32 无登录 shell 语义，解析原样返回
+  // 使合并为 no-op）。解析每进程缓存一次（path-resolve），首条 bash 命令至多
+  // 多付一次探测延迟，后续调用零开销。
+  if (env.PATH !== undefined) {
+    env.PATH = mergePathEntries(env.PATH, await resolveLoginShellPath());
+  }
+  return { plan, env };
+}
+
+/** 杀整个进程组（bash + 所有子进程）。SIGKILL 不可被捕获/忽略。（原 shell-tools.ts；bashOnce 与显式后台共用） */
+export function killProcessGroup(child: ChildProcess): void {
+  if (!child.pid) return;
+  if (process.platform === 'win32') {
+    // Windows：taskkill 树杀（process.kill(-pid) 在 win32 会抛 EINVAL）
+    spawn('taskkill', buildKillTreeArgs(child.pid), { stdio: 'ignore' });
+    return;
+  }
+  // detached 模式下 child.pid 就是 pgid；process.kill(-pid) 给全组发 SIGKILL。
+  try {
+    process.kill(-child.pid, 'SIGKILL');
+  } catch {
+    // 进程组杀失败（已退出/权限），降级杀 child 自身
+    try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
+  }
+}
+
+// ---- 显式后台与读取 ----
 
 /** bash 一次执行（前台或形态 B 结算）的结果：text 给模型，blocked 供写拦截等待循环 */
 export interface BashRunResult { text: string; blocked: boolean; dirs: string[] }
@@ -26,11 +219,241 @@ export interface BashRunResult { text: string; blocked: boolean; dirs: string[] 
 /** 等待轮询间隔（毫秒）：新输出 / 结束 / abort 的探测节奏 */
 const BG_READ_POLL_MS = 50;
 
+/** 日志目录独占创建的换号重试上限：编号是随机 hex，撞上历史遗留同名旧目录
+ *（概率极低）会把新命令的输出写进还在被写的旧目录——EEXIST 就换号重来 */
+const BG_LOG_DIR_MKDIR_MAX_ATTEMPTS = 5;
+
 /** 空等提示（emptyWaitStreak 计满阈值的那次读取追加在文本末尾） */
 const EMPTY_WAIT_HINT =
   '它可能是不会自行结束的服务；如果你是在等它结束，请不要再等——继续后面的工作，回合结束时它会回收，要留到后续回合就 process_keep 保留。';
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+/**
+ * 显式后台（run_in_background: true）：日志落文件 + 握手窗口。
+ * 启动就退出且进程组为空 → 形态 A（读日志头部、做写拦截检测、不登记后台命令、
+ * 删日志目录）；否则登记后台命令、以形态 C 返回（窗口内就退出但进程组里还有
+ * 成员时括号里多一句）。结果交给 execute 的写拦截等待循环（与前台同一条路）。
+ */
+export async function spawnExplicitBackground(command: string, ctx: ToolContext): Promise<BashRunResult> {
+  const { plan, env } = await prepareShellSpawn(command, ctx);
+  const isWin = process.platform === 'win32';
+
+  // 日志目录独占创建：mkdirSync 不带 recursive（根目录 resolveBashBgDir() 已保证
+  // 存在），抛 EEXIST 就换一个编号重来。目录名与后台命令编号一致（设计 §6.1
+  // 「日志目录名用的是同一个」）——编号在这里先于登记定型；registerBgCommand
+  // 内部自生成的编号在登记后换成本目录对应的那个（它约定调用方直接改返回
+  // 对象上的字段；登记与换号同刻同步，单线程无观察者）。
+  let dir = '';
+  let bgId = '';
+  for (let attempt = 0; attempt < BG_LOG_DIR_MKDIR_MAX_ATTEMPTS; attempt += 1) {
+    const candidateId = newBgId();
+    const candidateDir = bgLogDir(candidateId);
+    try {
+      fs.mkdirSync(candidateDir);
+      bgId = candidateId;
+      dir = candidateDir;
+      break;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code !== 'EEXIST' || attempt === BG_LOG_DIR_MKDIR_MAX_ATTEMPTS - 1) throw err;
+    }
+  }
+  const outPath = path.join(dir, 'out.log');
+  const errPath = path.join(dir, 'err.log');
+  // 两个日志文件以追加模式打开，把文件描述符当 stdio 传给子进程（设计 §6.3）：
+  // 不建管道，child.stdout / child.stderr 是 null；spawn 之后父进程把自己的 fd 关掉
+  const outFd = fs.openSync(outPath, 'a');
+  const errFd = fs.openSync(errPath, 'a');
+  let child: ChildProcess;
+  try {
+    child = spawn(plan.shell, plan.args, {
+      cwd: ctx.workspaceDir,
+      env,
+      stdio: ['ignore', outFd, errFd],
+      // POSIX：detached 使 bash 成为进程组长，kill(-pid) 杀全组（与前台同一语义）。
+      // win32 无进程组语义：detached=false + 杀树走 taskkill /T /F（spec §5.5）。
+      detached: !isWin,
+      windowsHide: true,
+    });
+  } catch (err) {
+    // spawn 本身抛错（参数非法等）：关掉自己的 fd、删掉空目录，照前台抛错路径走
+    try { fs.closeSync(outFd); fs.closeSync(errFd); } catch { /* 已关闭 */ }
+    fs.rmSync(dir, { recursive: true, force: true });
+    throw err;
+  }
+  fs.closeSync(outFd);
+  fs.closeSync(errFd);
+
+  // 进程组登记（与前台 bashOnce 同形态）：pgid 经 child IPC 上报主进程——
+  // 回合收尾（finalizeActiveTask）由主进程统一收割。非 fork 环境 send 为
+  // undefined，?. 即 no-op。POSIX 下 detached spawn 的 child.pid 即 pgid。
+  if (child.pid) {
+    process.send?.({ type: 'proc-group:register', streamSessionId: ctx.streamSessionId, pgid: child.pid });
+  }
+
+  // 运行态（登记前的观察窗口内用局部变量记账，登记后同步进命令对象）
+  let exited = false;
+  let exitCode: number | null = null;
+  let spawnErrorMsg: string | null = null;
+  let bgCmd: BgCommand | null = null;
+  // seatbelt 临时 profile 只清理一次（close 与 error 都可能触发清理，double 调用无害但要明确）
+  let profileCleaned = false;
+  const cleanProfileFiles = (): void => {
+    if (profileCleaned) return;
+    profileCleaned = true;
+    // wrapped 模式清理临时 profile 文件（darwin seatbelt .sb 等）——best-effort。
+    // 显式后台的进程多半在调用返回之后才结束：每条结算路径（形态 A / 登记后
+    // 结束 / abort / spawn 失败）都要清掉这份文件。
+    for (const f of plan.kind === 'wrapped' ? plan.cleanupFiles : []) {
+      try { fs.unlinkSync(f); } catch { /* best-effort */ }
+    }
+  };
+  // 把退出事实同步进已登记的命令对象（登记后的 exit / 窗口到点与退出同刻的
+  // 竞态都走这里收口；bash 先退、子进程还在时状态停 shell-exited）。
+  // 只在真的退出过（exited）才动状态——窗口到点路径的命令还在跑
+  const applyExit = (): void => {
+    if (!bgCmd || !exited) return;
+    bgCmd.exitCode = exitCode;
+    if (bgCmd.status === 'running') bgCmd.status = 'shell-exited';
+  };
+
+  child.on('exit', (code) => {
+    exited = true;
+    exitCode = code;
+    applyExit();
+  });
+
+  // 外部 abort：握手窗口内点停止也要杀得掉；已登记的命令状态落成 ended。
+  // 在途读取抛 AbortError 由 readBackground 的等待循环负责（bashOnce 同形）。
+  let aborted = false;
+  const onAbort = (): void => {
+    aborted = true;
+    killProcessGroup(child);
+    if (bgCmd) bgCmd.status = 'ended';
+  };
+  if (ctx.abortSignal) {
+    if (ctx.abortSignal.aborted) onAbort();
+    else ctx.abortSignal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  // 启动进程一退出 close 就到（stdio 是文件不是管道）——profile 清理与摘
+  // abort 监听都挂在这里，进程何时结束都能走到
+  child.on('close', () => {
+    cleanProfileFiles();
+    if (ctx.abortSignal) ctx.abortSignal.removeEventListener('abort', onAbort);
+  });
+
+  // spawn 失败（如 shell 不存在）：error 后 close 可能不来，就地清理 profile；
+  // 已登记（罕见：error 晚到）只落状态，否则把错误文本交给握手窗口结算
+  child.on('error', (err) => {
+    cleanProfileFiles();
+    if (ctx.abortSignal) ctx.abortSignal.removeEventListener('abort', onAbort);
+    if (bgCmd) {
+      bgCmd.status = 'ended';
+      return;
+    }
+    spawnErrorMsg = err.message;
+  });
+
+  // 启动握手窗口：最多等 BG_HANDSHAKE_MS，期间启动进程退出就提前结束窗口
+  const exitOrError = new Promise<'exit' | 'error'>((resolve) => {
+    child.once('exit', () => resolve('exit'));
+    child.once('error', () => resolve('error'));
+  });
+  const outcome = await Promise.race([
+    exitOrError,
+    sleep(BG_HANDSHAKE_MS).then(() => 'timeout' as const),
+  ]);
+
+  // 窗口内点停止（或点停止与窗口到点同刻）：进程组已杀、无编号可交付——
+  // 与前台 abort 同形抛 AbortError（chat loop 据此跳出整个循环）
+  if (aborted) {
+    cleanProfileFiles();
+    fs.rmSync(dir, { recursive: true, force: true });
+    const e = new Error('bash 被中断');
+    e.name = 'AbortError';
+    throw e;
+  }
+
+  if (outcome === 'error') {
+    // spawn 失败：照 bashOnce 的 error 路径结算成说明文本，不登记后台命令，
+    // 日志目录用不上——删掉
+    fs.rmSync(dir, { recursive: true, force: true });
+    return { text: `shell 启动失败: ${spawnErrorMsg ?? '未知错误'}`, blocked: false, dirs: [] };
+  }
+
+  // 窗口内启动进程退出：探进程组（win32 探不了进程组，groupAlive 恒 false →
+  // 按组空处理——设计 §9：启动进程在窗口内退出就按形态 A 返回）
+  const groupAliveAfterExit = child.pid !== undefined && groupAlive(child.pid);
+
+  const outHead = readFileHead(outPath, OUTPUT_LIMITS.bash_stdout);
+  const errHead = readFileHead(errPath, OUTPUT_LIMITS.bash_stderr);
+  const truncated = outHead.truncated || errHead.truncated;
+
+  if (exited && !groupAliveAfterExit) {
+    // 形态 A：启动就失败 / 秒退——读日志头部、做写拦截检测、不登记后台命令、
+    // 删掉日志目录（检测与拼装照 bashOnce 的 close 守卫体）
+    const stdout = outHead.text;
+    const stderr = errHead.text;
+    const parts: string[] = [`exit_code: ${exitCode ?? 'null'}`, `sandbox: ${plan.tag}`];
+    if (stdout) parts.push(`stdout:\n${stdout}${truncated ? '\n…(stdout 已截断)' : ''}`);
+    if (stderr) parts.push(`stderr:\n${stderr}${truncated ? '\n…(stderr 已截断)' : ''}`);
+    if (!stdout && !stderr && exitCode === 0) parts.push('(无输出)');
+    // 写拦截检测：命中则返回 blocked + 归一 dirs（execute 外层负责上报与有界等待；
+    // hint 仍置尾——等待超时路径的 LLM 行动指引不变）
+    const blocked = detectWriteBlocked(plan.tag, command, stderr, stdout);
+    if (blocked) {
+      parts.push(WRITE_BLOCKED_HINT);
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+    return {
+      text: parts.join('\n\n'),
+      blocked,
+      dirs: blocked
+        ? normalizeGrantDirs(
+            extractBlockedPaths(command, `${stderr}\n${stdout}`, '', ctx.workspaceDir),
+            os.homedir(),
+          )
+        : [],
+    };
+  }
+
+  // 形态 C：登记后台命令并返回编号与日志路径。不做写拦截检测——命令还在跑
+  //（窗口到点分支），或已在读取时判（启动命令已退出、子进程还在）。
+  const cmd = registerBgCommand({
+    streamSessionId: ctx.streamSessionId,
+    command,
+    mode: 'explicit',
+    timeoutMs: 30000,
+    pgid: child.pid ?? null,
+    sandboxTag: plan.tag,
+    out: createFileTail(outPath),
+    err: createFileTail(errPath),
+    logDir: dir,
+  });
+  bgCmd = cmd;
+  // 编号先于登记定型（见上面的目录独占创建注释）
+  cmd.bgId = bgId;
+  // 窗口到点与退出事件同刻的竞态收口：登记前已退出就把状态落成 shell-exited
+  applyExit();
+  // 窗口内已交付的输出（形态 C 的 stdout / stderr 段）把 FileTail 的游标推过去，
+  // 后续读取不再重复交付
+  cmd.out.readNew(OUTPUT_LIMITS.bash_stdout);
+  cmd.err.readNew(OUTPUT_LIMITS.bash_stderr);
+
+  const exitSentence = exited
+    ? `启动命令已退出（exit_code: ${exitCode ?? 'null'}），其子进程仍在运行。`
+    : '';
+  const parts = [
+    'exit_code: null',
+    `sandbox: ${plan.tag}`,
+    `(已在后台启动；编号 ${cmd.bgId}；输出持续写入日志 ${outPath} 与 ${errPath}。${exitSentence}它只在本回合内有效，回合结束时回收——要留到后续回合的服务用 process_keep 保留。用 bash 传 bgId:"${cmd.bgId}" 读取输出与退出状态)`,
+  ];
+  if (outHead.text) parts.push(`stdout:\n${outHead.text}${truncated ? '\n…(stdout 已截断)' : ''}`);
+  if (errHead.text) parts.push(`stderr:\n${errHead.text}${truncated ? '\n…(stderr 已截断)' : ''}`);
+  return { text: parts.join('\n\n'), blocked: false, dirs: [] };
+}
 
 /**
  * 读取一条后台命令：形态 D 的文本。
@@ -45,6 +468,16 @@ export async function readBackground(bgId: string, waitMs: number, ctx: ToolCont
   if (limit !== null) {
     return `后台命令 ${bgId}：已达到这条命令的等待上限，不再读取（累计等待 60 分钟或读取 300 次）`;
   }
+
+  // 显式后台没有管道：启动进程一退出 close 就到，进程组的死亡没有事件可等——
+  // 「已结束」只能在读取时判（设计 §6.1）：shell-exited 状态下探一次进程组，
+  // 组空（pgid 缺失视作不在）即落成 ended。等待前后各探一次：前探让已死的
+  // 命令免等，后探接住等待期间死掉的命令。
+  const settleExplicitEnded = (): void => {
+    if (cmd.mode !== 'explicit' || cmd.status !== 'shell-exited') return;
+    if (cmd.pgid === null || !groupAlive(cmd.pgid)) cmd.status = 'ended';
+  };
+  settleExplicitEnded();
 
   // 等待：直到 waitMs 用尽 / 任一条流有未读输出 / 命令结束 / abort。abort 在
   // 循环外统一抛出——与 bashOnce 的 abort 路径同形（chat loop 据此跳出整个循环）。
@@ -63,6 +496,7 @@ export async function readBackground(bgId: string, waitMs: number, ctx: ToolCont
     e.name = 'AbortError';
     throw e;
   }
+  settleExplicitEnded();
   const waitedMs = Date.now() - waitStart;
 
   // 取新输出（readNew 消费未读区）→ 记账。progressed = 有新输出或命令已结束；

@@ -31,13 +31,7 @@ import { buildCatalog, type ToolCatalogEntry, type ToolMeta } from './catalog-en
 import { OUTPUT_LIMITS } from './shared/output-truncate';
 import { createUtf8Collector } from './shared/stream-decode';
 import { parseStringArg } from './shared/arg-parse';
-import { getSandboxState, resolveShellSpawn } from '../../sandbox';
-import { mergePathEntries, resolveLoginShellPath } from '../../sandbox/path-resolve';
-import { buildKillTreeArgs } from '../../sandbox/windows';
-import {
-  requestEffectiveNetwork,
-  type EffectiveNetworkDecision,
-} from './net-trust-bridge';
+import { getSandboxState } from '../../sandbox';
 import {
   detectWriteBlocked,
   extractBlockedPaths,
@@ -48,7 +42,20 @@ import {
 import { waitForWriteGrant, formatWriteDeniedResult, formatWriteTimeoutResult } from './write-grant-wait';
 import { createMemoryTail } from './background-output';
 import { registerBgCommand, BG_READ_WAIT_MAX_MS, type BgCommand } from './background-tasks';
-import { readBackground, type BashRunResult } from './shell-background';
+import {
+  prepareShellSpawn,
+  killProcessGroup,
+  spawnExplicitBackground,
+  netQuery,
+  readBackground,
+  type BashRunResult,
+} from './shell-background';
+
+// spawn 预备（沙箱决策 + 环境变量白名单）与 effective 桥替身随 prepareShellSpawn
+// 搬进了 shell-background.ts——只被那段消费。这两个名字的既有 import 路径用
+// re-export 保持（sandbox-env.test.ts / shell-tools.test.ts 不动），也避免
+// shell-background 反向 import 本模块形成双向依赖。
+export { buildSandboxEnv, __setNetQueryForTest } from './shell-background';
 
 /**
  * 命令黑名单。每条 = 危险模式 + 命中后给 LLM 的理由。
@@ -96,77 +103,6 @@ export function assertCommandAllowed(command: string): void {
   }
 }
 
-/**
- * posix 白名单（v2.4 原清单，**大小写敏感**比对——语义不许变）。
- * 进程运行必需的 PATH/HOME/USER/... 与本地化相关变量。
- */
-const POSIX_ALLOWED_ENV = new Set([
-  'PATH', 'HOME', 'USER', 'USERPROFILE',
-  'LANG', 'LC_ALL', 'LC_CTYPE',
-  'SHELL', 'TERM',
-  'TMPDIR', 'TMP', 'TEMP',
-  'SYSTEMROOT', 'WINDIR',
-]);
-
-/**
- * win32 白名单（spec 2026-11-02 §5.1）。Windows 环境变量名大小写不敏感，
- * 实际环境里是 `Path` / `SystemRoot`——旧实现按大写比对等于把 PATH 整条丢掉，
- * 子进程解析不到 node / python / npm / git。`PATHEXT` 是 PowerShell 解析外部
- * 程序的必需项，旧清单同样缺失。
- */
-const WIN32_ALLOWED_ENV: readonly string[] = [
-  'Path', 'PATHEXT', 'SystemRoot', 'SystemDrive', 'WINDIR', 'ComSpec', 'TEMP', 'TMP',
-  'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH', 'USERNAME', 'USERDOMAIN', 'COMPUTERNAME',
-  'PSModulePath', 'APPDATA', 'LOCALAPPDATA', 'ProgramData', 'ProgramFiles',
-  'ProgramFiles(x86)', 'PUBLIC', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'OS',
-];
-
-/** win32 白名单的小写形态（比对用；复制时保留输入环境里的原始大小写） */
-const WIN32_ALLOWED_ENV_LOWER = new Set(WIN32_ALLOWED_ENV.map((k) => k.toLowerCase()));
-
-/**
- * win32 固定注入：控制台代码页无关的 UTF-8 输出（Python 默认按 locale 写 cp936
- * 字节 → 按 UTF-8 解码即乱码）。属工具行为设定，非用户可见配置。
- * Object.freeze：模块级常量被多个子进程 spawn 复用，冻结防误改（改一处即全平台污染）。
- */
-const WIN32_FIXED_ENV: NodeJS.ProcessEnv = Object.freeze({
-  PYTHONUTF8: '1',
-  PYTHONIOENCODING: 'utf-8',
-});
-
-/**
- * 构造沙箱环境变量。白名单外的一律不传入子进程——这是
- * 「LLM 看不到主机 API key/token」的核心防线。
- *
- * posix 与 win32 用两份清单：posix 保持大小写敏感（逐字不变），win32 大小写
- * 不敏感且额外注入 UTF-8 变量。两分支末尾都注入 WORKSPACE_DIR（让脚本感知
- * 沙箱根）+ MOMO_STUDIO_AGENT（标记来源）。
- *
- * @param env 源环境，缺省 process.env（测试注入用）
- * @param platform 目标平台，缺省 process.platform（测试注入用）
- */
-export function buildSandboxEnv(
-  ctx: ToolContext,
-  env: NodeJS.ProcessEnv = process.env,
-  platform: NodeJS.Platform = process.platform,
-): NodeJS.ProcessEnv {
-  const out: NodeJS.ProcessEnv = {};
-  if (platform === 'win32') {
-    for (const key of Object.keys(env)) {
-      // 大小写不敏感命中；键名按输入的原始大小写复制（Path 仍是 Path）
-      if (WIN32_ALLOWED_ENV_LOWER.has(key.toLowerCase())) out[key] = env[key];
-    }
-    Object.assign(out, WIN32_FIXED_ENV);
-  } else {
-    for (const key of Object.keys(env)) {
-      if (POSIX_ALLOWED_ENV.has(key)) out[key] = env[key];
-    }
-  }
-  out.WORKSPACE_DIR = ctx.workspaceDir;
-  out.MOMO_STUDIO_AGENT = '1';
-  return out;
-}
-
 /** 把 v 钳制到 [min, max] 区间。timeoutMs 越界时归一化到合法范围。 */
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));
@@ -184,13 +120,6 @@ type WriteWaitFn = typeof waitForWriteGrant;
 let writeWaitOverride: WriteWaitFn | null = null;
 export function __setBashWriteWaitForTest(o: { wait?: WriteWaitFn } | null): void {
   writeWaitOverride = o?.wait ?? null;
-}
-
-/** 测试钩子：effective 桥替身（非 fork 环境桥不可达——IPC 边界替身非实现替身） */
-type NetQueryFn = typeof requestEffectiveNetwork;
-let netQueryOverride: NetQueryFn | null = null;
-export function __setNetQueryForTest(fn: NetQueryFn | null): void {
-  netQueryOverride = fn;
 }
 
 /** 等待轮次上限（防病态多目录逐个拦导致 N×120s 拉长；正常两轮内收敛） */
@@ -300,6 +229,7 @@ export class ShellTools implements ToolModule {
         properties: {
           command: { type: 'string', description: '完整 shell 命令' },
           timeoutMs: { type: 'number', description: '超时毫秒，默认 30000，最大 120000' },
+          run_in_background: { type: 'boolean', description: 'true 时不等前台窗口，立即转入后台并返回编号（服务 / dev server / watch / 已知很耗时的命令）' },
           bgId: { type: 'string', description: '读取后台命令：传入 bash 返回的后台命令编号（如 "bg-3f9a2c"），与 command 二选一；返回尚未读过的输出与状态' },
           waitMs: { type: 'number', description: '配合 bgId：最多等待新输出或结束的毫秒数，默认 0，最大 120000；等待一条还在运行的命令时建议带上，不必反复空轮询' },
         },
@@ -339,10 +269,19 @@ export class ShellTools implements ToolModule {
     // 黑名单拦截先于 spawn，命中即抛错（调用方转成 tool result 反馈给 LLM）。
     assertCommandAllowed(command);
 
+    // 显式后台（run_in_background: true）：不走前台等待，spawn 后经握手窗口结算
+    // （timeoutMs 在这条路径下不起作用——忽略）。结果同样交给下面的写拦截等待
+    // 循环：握手窗口内启动就退出且命中签名时 blocked: true，授权后的重执行
+    // 也仍是显式后台。
+    const runOnce = (): Promise<BashRunResult> =>
+      args.run_in_background === true
+        ? spawnExplicitBackground(command, ctx)
+        : this.bashOnce(command, timeoutMs, ctx);
+
     // spec hard-gate §5 硬门控等待：首轮被拦 → 上报主进程（弹授权卡）→ 无限等待
     // （covered 原地重执行 / denied 即时返回 / aborted 随停止按钮）。
     // queryNet 每轮现解析 override（等待回调里可能翻转替身——模拟授权落地）
-    let last = await this.bashOnce(command, timeoutMs, ctx);
+    let last = await runOnce();
     for (let round = 0; last.blocked && round < WRITE_WAIT_MAX_ROUNDS; round += 1) {
       // fire-and-forget 上报（proc-group:register 同形态；哨兵门外 no-op——见 internal-event.ts）
       if (process.env.MOMO_RUNTIME_CHILD === '1') {
@@ -354,7 +293,7 @@ export class ShellTools implements ToolModule {
           command,
         });
       }
-      const queryNet = netQueryOverride ?? requestEffectiveNetwork;
+      const queryNet = netQuery();
       const doWait = writeWaitOverride ?? waitForWriteGrant;
       const wait = await doWait({
         dirs: last.dirs,
@@ -377,7 +316,7 @@ export class ShellTools implements ToolModule {
       }
       if (wait.kind === 'denied') return formatWriteDeniedResult(last.dirs);
       if (wait.kind === 'timeout') return formatWriteTimeoutResult(last.dirs);
-      last = await this.bashOnce(command, timeoutMs, ctx);
+      last = await runOnce();
     }
     return last.text;
   }
@@ -390,43 +329,10 @@ export class ShellTools implements ToolModule {
     timeoutMs: number,
     ctx: ToolContext,
   ): Promise<BashRunResult> {
-    const queryNet = netQueryOverride ?? requestEffectiveNetwork;
-    // v2.4.x 网络态查询（2026-09-13 修订 B 双态化）：spawn 前经 IPC 桥问主进程
-    // 有效策略 netOn = (networkPolicy === 'allow')——设置读取在主进程 DB 单例，
-    // 子进程不可见。桥不可用（非 fork 环境直跑单测 / 主进程超时）回退
-    // resolveShellSpawn 的设置双态推导，bash 主路径绝不因查询故障挂死。
-    let net: EffectiveNetworkDecision | null = null;
-    try {
-      net = await queryNet(ctx.streamSessionId, ctx.workspaceId);
-    } catch {
-      net = null;
-    }
-    // v2.4：OS 沙箱接入（spec §5.2）——三态决策替换平台硬编码。
-    // blocked（strict 且沙箱不可用）必须在 spawn 之前抛错：
-    // 错误信息含安装指引，由调用方转成 tool result 反馈给 LLM 自行处理。
-    const plan = resolveShellSpawn(
-      ctx.workspaceDir,
-      command,
-      net === null ? undefined : {
-        networkEnabled: net.netOn,
-        // 动态授权目录（extraDirs，两层合成）——授权卡放行后下一次 spawn 立即生效
-        extraDirs: net.extraDirs,
-        // 写域过桥（spec 2026-11-05 §5.5）：与 networkEnabled 同构——子进程不可见
-        // settings DB，有效写域经桥显式传入
-        writeScope: net.writePolicy,
-      },
-    );
-    if (plan.kind === 'blocked') throw new Error(plan.reason);
-    // wrapped 模式叠加沙箱 env 增量（npm/pip 缓存重定向到 tmp，写剖面自洽）
-    const env = { ...buildSandboxEnv(ctx), ...(plan.kind === 'wrapped' ? plan.envAdditions : {}) };
-    // 工具链可见性（2026-11-04）：GUI 启动的最小 PATH 看不见 ~/.sdkman、
-    // /opt/homebrew 等登录 shell 工具链目录——spawn 前把登录 shell PATH 合并进
-    // 白名单 PATH 的值（只增值、不加键；win32 无登录 shell 语义，解析原样返回
-    // 使合并为 no-op）。解析每进程缓存一次（path-resolve），首条 bash 命令至多
-    // 多付一次探测延迟，后续调用零开销。
-    if (env.PATH !== undefined) {
-      env.PATH = mergePathEntries(env.PATH, await resolveLoginShellPath());
-    }
+    // 查有效网络态 → resolveShellSpawn → 环境变量 → PATH 合并：抽到
+    // shell-background.ts 的 prepareShellSpawn（前台与显式后台共用一段），
+    // blocked 在 spawn 之前抛错的语义不变
+    const { plan, env } = await prepareShellSpawn(command, ctx);
     const isWin = process.platform === 'win32';
 
     return await new Promise<BashRunResult>((resolve, reject) => {
@@ -516,23 +422,6 @@ export class ShellTools implements ToolModule {
         if (bgCmd.status === 'running') bgCmd.status = 'shell-exited';
       });
 
-      // v1.5.6: 杀整个进程组（bash + 所有子进程）。SIGKILL 不可被捕获/忽略。
-      const killProcessGroup = (): void => {
-        if (!child.pid) return;
-        if (isWin) {
-          // Windows：taskkill 树杀（process.kill(-pid) 在 win32 会抛 EINVAL）
-          spawn('taskkill', buildKillTreeArgs(child.pid), { stdio: 'ignore' });
-          return;
-        }
-        // detached 模式下 child.pid 就是 pgid；process.kill(-pid) 给全组发 SIGKILL。
-        try {
-          process.kill(-child.pid, 'SIGKILL');
-        } catch {
-          // 进程组杀失败（已退出/权限），降级杀 child 自身
-          try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
-        }
-      };
-
       // v1.5.6: 兜底 resolve——abort 杀掉进程组后 close 事件可能仍不触发
       //（极端 hang / 子进程脱离了进程组 / stdio 未关）。
       // 超时路径已改为转后台（不杀进程），此兜底只留给 abort。
@@ -572,7 +461,7 @@ export class ShellTools implements ToolModule {
         // 转后台后的 abort：调用已结算，这里只把状态落成 ended（进程组随下面的
         // SIGKILL 收割；随后的 close 只更新后台命令状态，不结算调用）。
         if (bgCmd) bgCmd.status = 'ended';
-        killProcessGroup();
+        killProcessGroup(child);
         // v1.5.6: abort 也要启动兜底 timer——跟原来 timeout 路径一样，
         // 进程组 SIGKILL 后 close 可能不触发（子进程持有 stdio），不兜底会卡住。
         // 转后台后的调用里它 no-op（guard 拦住），只对前台 abort 生效。
