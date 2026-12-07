@@ -11,6 +11,7 @@ import { describe, it, expect, beforeEach, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import { resolveTmpDir, resolveBashBgDir } from '../../src/main/paths';
+import { logger } from '../../src/main/logger';
 import {
   BG_LOG_CAP_BYTES,
   BG_LOG_SWEEP_INTERVAL_MS,
@@ -20,6 +21,11 @@ import {
 } from '../../src/main/agent/bash-bg-logs';
 
 const bgRoot = () => path.join(resolveTmpDir(), 'bash-bg');
+
+/** EACCES 语义在本环境不可造（Windows 无完整 POSIX 权限位、root 越权写）——相应夹具/用例跳过 */
+const eaccUnproducible =
+  process.platform === 'win32' ||
+  (typeof process.getuid === 'function' && process.getuid() === 0);
 
 /** 造一条后台命令的日志目录：<root>/<id>/out.log（可再补 err.log） */
 function makeBgLog(id: string, outSize: number, errBody?: string): { dir: string; out: string } {
@@ -78,6 +84,72 @@ describe('bash 后台命令日志（根目录解析 / 启动清扫 / 滚动清�
       vi.useRealTimers();
     }
   });
+
+  it('startBashBgLogSweeper：日志根目录是普通文件时（ENOTDIR）本轮只 warn、不向外抛', () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    try {
+      fs.writeFileSync(bgRoot(), '占用 bash-bg 路径的普通文件');
+      const stop = startBashBgLogSweeper();
+      expect(() => vi.advanceTimersByTime(BG_LOG_SWEEP_INTERVAL_MS)).not.toThrow();
+      expect(warnSpy).toHaveBeenCalledTimes(1); // 每轮恰好一条「本轮放弃」告警，定时器不中断
+      stop();
+    } finally {
+      warnSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('sweepBashBgLogs：坏文件只 warn 跳过、不抛；同轮正常超限文件仍被清零、返回数不含失败的', () => {
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    let readonlyOut: string | null = null;
+    try {
+      // 坏文件一：悬空符号链接——statSync 跟随链接 → ENOENT（err.log 正常在位，不额外生 warn）
+      const sDir = path.join(bgRoot(), 'bg-symlink');
+      fs.mkdirSync(sDir, { recursive: true });
+      fs.symlinkSync('missing-target', path.join(sDir, 'out.log'));
+      fs.writeFileSync(path.join(sDir, 'err.log'), '');
+      // 坏文件二：只读的超限文件——truncateSync → EACCES（win32 / root 下无此语义，跳过该夹具）
+      if (!eaccUnproducible) {
+        const r = makeBgLog('bg-readonly', BG_LOG_CAP_BYTES + 1, '');
+        readonlyOut = path.join(r.dir, 'out.log');
+        fs.chmodSync(readonlyOut, 0o444);
+      }
+      // 同轮的正常超限文件：仍应被清零
+      const good = makeBgLog('bg-good', BG_LOG_CAP_BYTES + 1, '');
+
+      let cleared = -1;
+      expect(() => {
+        cleared = sweepBashBgLogs();
+      }).not.toThrow();
+      expect(cleared).toBe(1); // 只计正常文件；坏文件不计入返回数
+      expect(fs.statSync(good.out).size).toBe(0);
+      if (readonlyOut) expect(fs.statSync(readonlyOut).size).toBe(BG_LOG_CAP_BYTES + 1);
+      expect(warnSpy).toHaveBeenCalledTimes(readonlyOut ? 2 : 1); // 每个坏文件恰好一条 warn
+    } finally {
+      warnSpy.mockRestore();
+      // 权限改回去，beforeEach 才能删掉目录（断言失败中断时同样要保清理可行）
+      if (readonlyOut) fs.chmodSync(readonlyOut, 0o644);
+    }
+  });
+
+  it.skipIf(eaccUnproducible)(
+    'clearBashBgDirAtBoot：删不掉的内含文件子目录（EACCES）只 warn、不抛',
+    () => {
+      const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+      const stuck = path.join(bgRoot(), 'bg-stuck');
+      fs.mkdirSync(stuck, { recursive: true });
+      fs.writeFileSync(path.join(stuck, 'out.log'), 'x');
+      fs.chmodSync(stuck, 0o555);
+      try {
+        expect(() => clearBashBgDirAtBoot()).not.toThrow();
+        expect(warnSpy).toHaveBeenCalledTimes(1); // 失败只 warn
+      } finally {
+        warnSpy.mockRestore();
+        fs.chmodSync(stuck, 0o755); // 权限改回去，清理才能删掉目录
+      }
+    },
+  );
 
   it('启动接线（源码锁）：index.ts 在 sweepTaggedOrphans 之后调用 clearBashBgDirAtBoot 与 startBashBgLogSweeper', () => {
     const src = fs.readFileSync(path.resolve(__dirname, '../../src/main/index.ts'), 'utf8');

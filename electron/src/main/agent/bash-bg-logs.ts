@@ -64,7 +64,18 @@ export function sweepBashBgLogs(): number {
 /** 启动滚动定时器（unref）；返回停止函数 */
 export function startBashBgLogSweeper(): () => void {
   const timer = setInterval(() => {
-    sweepBashBgLogs();
+    // 回调整体兜底（评审修复 2026-12-07）：sweepBashBgLogs 的根目录解析与列目录
+    // 不在其内部 try 保护内，bash-bg 处是普通文件（ENOTDIR）、目录在 exists 与
+    // 列目录之间被外部删掉（ENOENT）、权限变化（EACCES）都会向外抛——本仓没有
+    // uncaughtException 处理器，抛出去就是主进程每秒一次未捕获异常直到重启
+    //（event-buffer 2026-12-01 同类事故）。失败只 warn，定时器继续。
+    try {
+      sweepBashBgLogs();
+    } catch (err) {
+      logger.warn('bash 后台日志滚动清零失败（本轮放弃，不中断定时器）', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   }, BG_LOG_SWEEP_INTERVAL_MS);
   timer.unref();
   return () => clearInterval(timer);
