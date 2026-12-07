@@ -111,7 +111,7 @@ describe('parseCron（设计 R2）', () => {
     expect(parseCron('  30   8  * * *  ')).toMatchObject({ ok: true, expression: '30 8 * * *' });
   });
   it('归一：列表排序去重、缩写转数字、7 转 0，且幂等', () => {
-    const once = parseCron('0,30,0 18,8-10 SUN,SAT');
+    const once = parseCron('0,30,0 18,8-10 * * SUN,SAT');
     expect(once).toMatchObject({ ok: true, expression: '0,30 8-10,18 * * 0,6' });
     expect(once.ok && parseCron(once.expression)).toEqual(once);
   });
