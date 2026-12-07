@@ -238,6 +238,10 @@ describe('bash 到点转后台与读取', () => {
     await expect(exec(tools, { bgId: 'bg-3f9a2c', run_in_background: true })).rejects.toThrow('waitMs');
     await expect(exec(tools, { bgId: 42 })).rejects.toThrow('bgId');
     await expect(exec(tools, {})).rejects.toThrow(); // 既有：缺 command
+    // 读取形态（bgId）不能带 command——两种调用形态没有无条件必填的参数，
+    // schema 不再标 required（缺 command 的人话报错由上面 exec({}) 锁住）
+    const schema = new ShellTools().getDefs()[0]!.inputSchema as { required?: string[] };
+    expect(schema.required === undefined || schema.required.length === 0).toBe(true);
   }, 10_000);
 
   it('未知编号 → 说明文本，不抛', async () => {
@@ -395,6 +399,34 @@ describe('bash HOME 写拦截提示层（spec §7）', () => {
     expect(result).toContain('sandbox: unsandboxed:bwrap 未安装');
     expect(result).not.toContain('工作空间外路径写入被沙箱拦截');
   });
+});
+
+// 转后台的命令照样清理 seatbelt 临时 profile（评审修复回归锁）：close 处理器的
+// 清理循环在 if (bgCmd) 提前 return 之前执行——转后台、前台、abort 三条结算
+// 路径都清理。仅 darwin + seatbelt 可达（plain plan 没有 cleanupFiles），itDarwin 门控。
+describe('bash 转后台的沙箱临时 profile 清理（darwin seatbelt）', () => {
+  itDarwin('转后台的命令结束时删除它那份 momo-sb-*.sb（call-through 间谍锁定 unlinkSync 入参）', async () => {
+    // strict + seatbelt 可用 → wrapped seatbelt plan，spawn 前写出 momo-sb-*.sb
+    __setSandboxSettingsForTest(settings('strict', 'allow'));
+    __setSandboxStateForTest({
+      platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
+      available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
+    });
+    const unlinkSpy = vi.spyOn(fs, 'unlinkSync');
+    try {
+      const tools = new ShellTools();
+      const r = await tools.execute('bash', { command: 'sleep 2; echo x', timeoutMs: 1000 }, ctx);
+      const m = /编号 (bg-[0-9a-f]{6})/.exec(r);
+      if (!m) throw new Error(`结果里没有后台命令编号：${r.slice(0, 200)}`);
+      const bgId = m[1] ?? '';
+      // 等 close 到（状态落 ended）——清理发生在 close 处理器最上面
+      await vi.waitFor(() => expect(findBgCommand(bgId, ctx.streamSessionId)!.status).toBe('ended'), { timeout: 8000 });
+      const sbCall = unlinkSpy.mock.calls.find((args) => /momo-sb-.*\.sb$/.test(String(args[0])));
+      expect(sbCall, 'close 时应清理 seatbelt 临时 profile（momo-sb-*.sb）').toBeDefined();
+    } finally {
+      unlinkSpy.mockRestore();
+    }
+  }, 10_000);
 });
 
 // 进程组上报（2026-09-25 生命周期立项）：spawn 成功后经 child IPC 上报 pgid，

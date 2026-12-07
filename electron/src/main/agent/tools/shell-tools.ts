@@ -303,7 +303,9 @@ export class ShellTools implements ToolModule {
           bgId: { type: 'string', description: '读取后台命令：传入 bash 返回的后台命令编号（如 "bg-3f9a2c"），与 command 二选一；返回尚未读过的输出与状态' },
           waitMs: { type: 'number', description: '配合 bgId：最多等待新输出或结束的毫秒数，默认 0，最大 120000；等待一条还在运行的命令时建议带上，不必反复空轮询' },
         },
-        required: ['command'],
+        // 不标 required：执行形态必填 command、读取形态（bgId）不能带 command——
+        // 两种调用形态没有无条件必填的参数，校验由 execute 自己做（缺 command
+        // 的人话报错有既有用例锁住）。
       },
     }];
   }
@@ -552,13 +554,18 @@ export class ShellTools implements ToolModule {
         }, 2000);
       };
 
+      // v1.5.1：外部 abort 标记（先于定时器声明——定时器回调要读它避开竞态）。
+      let aborted = false;
+
       // 超时定时器：到点转后台（登记后台命令 + 形态 B 结算），不再杀进程组。
+      // 用户停止先到（aborted 已置位、进程组正在被杀）时不再登记转后台——
+      // 结算交给 close 或兜底（R11：停止语义不变，被停的调用不落形态 B）。
       const timer = setTimeout(() => {
+        if (aborted) return;
         guard(() => toBackground());
       }, timeoutMs);
 
       // v1.5.1：监听外部 abortSignal（chat loop 中断）。被 abort 时立即 SIGKILL + 兜底。
-      let aborted = false;
       const onAbort = (): void => {
         if (aborted || (!bgCmd && settled)) return;
         aborted = true;
@@ -577,6 +584,12 @@ export class ShellTools implements ToolModule {
       }
 
       child.on('close', (code) => {
+        // wrapped 模式清理临时 profile 文件（darwin seatbelt .sb 等）——best-effort。
+        // 放最上面：转后台的命令在下面的 bgCmd 分支提前 return（走不到守卫体），
+        // abort 的 reject 也发生在守卫体内——三条结算路径都必须清掉这份文件。
+        for (const f of plan.kind === 'wrapped' ? plan.cleanupFiles : []) {
+          try { fs.unlinkSync(f); } catch { /* best-effort */ }
+        }
         // 转后台后的收尾：调用已结算（形态 B 已交回模型），这里只更新后台命令——
         // 冲尾、退出码、状态落成 ended（转后台的同一刻进程就结束的竞态也在此
         // 收口）。不进 guard：状态更新不因「调用已结算」被跳过。
@@ -609,10 +622,6 @@ export class ShellTools implements ToolModule {
           // v2.4：sandbox 行紧跟 exit_code 行——LLM 与调用方据此感知本次执行
           // 是否落在 OS 沙箱内（unsandboxed:* = permissive 降级直跑）。
           const parts: string[] = [`exit_code: ${code ?? 'null'}`, `sandbox: ${plan.tag}`];
-          // wrapped 模式清理临时 profile 文件（darwin seatbelt .sb 等）——best-effort
-          for (const f of plan.kind === 'wrapped' ? plan.cleanupFiles : []) {
-            try { fs.unlinkSync(f); } catch { /* best-effort */ }
-          }
           if (stdout) parts.push(`stdout:\n${stdout}${truncated ? '\n…(stdout 已截断)' : ''}`);
           if (stderr) parts.push(`stderr:\n${stderr}${truncated ? '\n…(stderr 已截断)' : ''}`);
           if (!stdout && !stderr && code === 0) parts.push('(无输出)');
