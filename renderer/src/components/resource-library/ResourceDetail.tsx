@@ -41,8 +41,9 @@ import type { PluginDetail } from '../../ipc/types';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { useUiStore } from '../../stores/ui.store';
 import { Button } from '../ui/Button';
-import { Badge } from '../ui/Badge';
+import { Badge, BADGE_TONE_CLASSES } from '../ui/Badge';
 import type { BadgeTone } from '../ui/Badge';
+import { cn } from '../../lib/cn';
 import { MarkdownBody } from '../im/MarkdownBody';
 import { AgentCapabilityCard } from './AgentCapabilityCard';
 import { SourceBadge } from './SourceBadge';
@@ -327,11 +328,15 @@ export function ResourceDetail({ item, onClose, onDelete, onInstall, onEdit, onE
 
         {/* 插件在当前工作空间停用（2026-12-05 插件总闸设计 R7；预览定值 §8）：内容区的同级块，
             「状态」段之后、「配置预览」段之前——说明下面「提供的能力」当前不可用（清单本身
-            照列，不按启停过滤）。上下间距由内容区的 gap 给，不另加 margin */}
+            照列，不按启停过滤）。上下间距由内容区的 gap 给，不另加 margin。
+            状态色引徽章同源常量 BADGE_TONE_CLASSES.warning（定值清单 §0：不在组件里重造） */}
         {item.type === 'plugin' && item.plugin && item.plugin.enabled === false && (
           <div
             data-testid="plugin-disabled-notice"
-            className="flex items-start gap-2 rounded-md border border-subtle bg-status-warning-tint px-2.5 py-1.5 text-xs text-status-warning"
+            className={cn(
+              'flex items-start gap-2 rounded-md border border-subtle px-2.5 py-1.5 text-xs',
+              BADGE_TONE_CLASSES.warning,
+            )}
           >
             <TriangleAlert size={14} strokeWidth={1.75} aria-hidden className="shrink-0 mt-px" />
             <span>所属插件在当前工作空间已停用，以下能力不可用</span>

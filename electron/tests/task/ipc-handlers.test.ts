@@ -3,6 +3,8 @@
 // minor-11 回归锁：task:update IPC 剥离 status 字段——状态变更必须走
 // task:transition / task:cancel。旧实现 patch.status 直写绕开状态机，
 // 可令 cancelled 任务被"复活"或非法迁移。
+// 整分支评审修复波（M-2）把 routingJson 纳入同一张剥离清单：它是 routing_json 列原文的载体，
+// 不是执行位置的编辑入口——经它改道会绕过在账守卫、形状校验与指派目标闸。
 //
 // 另锁插件总闸在任务这一侧的入口（计划 2026-12-05-plugin-master-switch-agents Task 7；设计
 // docs/specs/2026-12-05-plugin-master-switch-agents-design.md §3.3）——停用期间不能指派新任务：
@@ -103,6 +105,23 @@ describe('task:update（minor-11）', () => {
 
     const row = getTask(t.id)!;
     expect(row.status).toBe('draft'); // 未走 transition：状态保持
+    expect(row.title).toBe('new-title'); // 其他字段仍生效
+  });
+
+  // 整分支评审修复波（M-2）：routingJson 是 routing_json 列原文的载体（配额续跑计数等非 hub
+  // 附加键的写侧，主进程内部用），不是执行位置的编辑入口——渲染层零使用，只有直连 IPC 能带。
+  // 它此前不在受保护字段剥离清单里：经它改写执行位置会同时绕过 handler 的在账守卫、形状校验与
+  // 指派目标闸（见文末「routingJson 旁路」几条）。与 status 同款：静默剥离 + warn，其余字段照常生效
+  it('patch 含 routingJson → 静默剥离，执行位置（routing 与 routingJson 列原值）不变，其他字段仍生效', async () => {
+    const t = insertTask({ workspaceId: 'ws1', title: 'orig', creatorUserId: '@owner:home' });
+    const before = getTask(t.id)!;
+
+    const handler = handlers.get('task:update')!;
+    await handler!(null, t.id, { routingJson: '{"mode":"group","groupId":"g-1"}', title: 'new-title' });
+
+    const row = getTask(t.id)!;
+    expect(row.routing).toEqual({ mode: 'local' }); // 没被改道
+    expect(row.routingJson).toBe(before.routingJson); // 列原文也没被整串覆盖
     expect(row.title).toBe('new-title'); // 其他字段仍生效
   });
 
@@ -794,6 +813,90 @@ describe('插件总闸：task:create / task:update 的指派目标不可用 → 
     expect((err as Error).message).toBe('团队「甲队」的队长所属插件在本工作空间已停用');
     expect(getTask(t.id)!.targetTeamId).toBeNull();
     expect(notifyExecutorSpy).not.toHaveBeenCalled();
+  });
+
+  // ── 整分支评审修复波（M-2）：task:update 的 routingJson 旁路 ──
+  //
+  // routingJson 是 routing_json 列原文的载体，不是执行位置的编辑入口。它此前不在受保护字段剥离
+  // 清单里，而指派目标闸按「补丁之后的实际执行位置」判：补丁带 routing 键才以补丁为准，否则看任务行
+  // 现值——闸与 handler 的在账守卫、形状校验都读不到 routingJson，updateTask 却把它原样写进列。
+  // 于是手构造的直连 IPC 补丁可以不经 routing 键改写执行位置（渲染层零使用，走不到这里）。
+  it('routingJson 旁路：先经 routingJson 把本机行改道成跨节点、再把指派改成不可用的智能体 → 闸拒绝（文案逐字），任务行未变', async () => {
+    seedAssignWorld();
+    const t = insertTask({
+      workspaceId: 'ws1', title: '本机行', creatorUserId: '@owner:home',
+      assigneeAgentId: 'inst-y', status: 'assigned',
+    });
+    const handler = handlers.get('task:update')!;
+
+    // 第一笔：经 routingJson 改道（不带 routing 键——形状校验与在账守卫都不经）。剥离后它不落
+    await handler(null, t.id, { routingJson: '{"mode":"node","groupId":"g-1","targetNodeId":"n-1"}' });
+    // 第二笔：闸若以为任务已是跨节点就会跳过本地校验
+    notifyExecutorSpy.mockClear();
+    const err = await rejectionOf(handler(null, t.id, { assigneeAgentId: 'inst-pg' }));
+
+    expect(err).toBeInstanceOf(AgentUnavailableError);
+    expect((err as Error).message).toBe('指派的智能体「X」所属插件在本工作空间已停用');
+    const row = getTask(t.id)!;
+    expect(row.assigneeAgentId).toBe('inst-y'); // 指派没落
+    expect(row.routing).toEqual({ mode: 'local' }); // 改道也没落（第一笔被剥离）
+    expect(notifyExecutorSpy).not.toHaveBeenCalled();
+  });
+
+  it('routingJson 旁路·对照：本机行的单笔补丁同时带 routingJson 改道与不可用的指派 → 闸看任务行现值，照常拒绝（闸本身不读 routingJson）', async () => {
+    seedAssignWorld();
+    const t = insertTask({
+      workspaceId: 'ws1', title: '本机行', creatorUserId: '@owner:home',
+      assigneeAgentId: 'inst-y', status: 'assigned',
+    });
+
+    const err = await rejectionOf(
+      handlers.get('task:update')!(null, t.id, {
+        routingJson: '{"mode":"node","groupId":"g-1","targetNodeId":"n-1"}', assigneeAgentId: 'inst-pg',
+      }),
+    );
+
+    expect(err).toBeInstanceOf(AgentUnavailableError);
+    expect((err as Error).message).toBe('指派的智能体「X」所属插件在本工作空间已停用');
+    const row = getTask(t.id)!;
+    expect(row.assigneeAgentId).toBe('inst-y');
+    expect(row.routing).toEqual({ mode: 'local' });
+    expect(notifyExecutorSpy).not.toHaveBeenCalled();
+  });
+
+  it('routingJson 旁路：跨节点行的单笔补丁同时带 routingJson（改回本机）与不可用的指派 → 改道被剥离，行仍是跨节点执行', async () => {
+    seedAssignWorld();
+    const t = insertTask({
+      workspaceId: 'ws1', title: '外派行', creatorUserId: '@owner:home',
+      status: 'pending', routing: { mode: 'group', groupId: 'g-1' },
+    });
+
+    await handlers.get('task:update')!(null, t.id, {
+      routingJson: '{"mode":"local"}', assigneeAgentId: 'inst-pg',
+    });
+
+    // 改道没落：没有 routingJson 这条旁路，行不会在本闸看不见的情况下变成本机执行
+    expect(getTask(t.id)!.routing).toEqual({ mode: 'group', groupId: 'g-1' });
+    // 指派按既有口径落——跨节点执行的任务不做本地校验（与上面「任务行现值带跨节点 routing → 跳过」
+    // 那条同一结果：不带 routingJson 的同一笔补丁也是如此）
+    expect(getTask(t.id)!.assigneeAgentId).toBe('inst-pg');
+  });
+
+  it('routingJson 旁路：已派发在账的行经 routingJson 改执行位置 → 剥离（与 routing 键撞上的是同一道守卫的结果：位置不变）', async () => {
+    const t = insertTask({
+      workspaceId: 'ws1', title: '外派行', creatorUserId: '@owner:home',
+      status: 'pending', delegationId: 'del-1', routing: { mode: 'group', groupId: 'g-1' },
+    });
+    const handler = handlers.get('task:update')!;
+
+    // 守卫本身（既有行为，对照）：routing 键改回本机被拒
+    await expect(handler(null, t.id, { routing: { mode: 'local' } })).rejects.toThrow(
+      '任务已派发在账，不能改执行位置（失败后可重派换道）',
+    );
+    // 旁路：同一笔改道换成 routingJson——此前会静默写进去
+    await handler(null, t.id, { routingJson: '{"mode":"local"}' });
+
+    expect(getTask(t.id)!.routing).toEqual({ mode: 'group', groupId: 'g-1' });
   });
 
   it('存量任务：已指派给不可用的目标，只改标题并原样回传目标（编辑弹窗的补丁形状）→ 保存成功、目标不变', async () => {

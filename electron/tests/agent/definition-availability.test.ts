@@ -12,6 +12,8 @@
 //   4) 载荷带原因：成员清单（listMembers / getMemberByInstanceId / 团队展开）与会话成员信息
 //      恒带 unavailableReason（可用为 null）；定义清单只在传工作空间时带
 //   5) memberUnavailableReason 的错误边界：成员行不存在 / 成员表不存在 → null；其余读库错误照常抛
+//   6) listAvailableMembers（整分支评审修复波）：可用成员清单——滤掉不可用的，次序与 listMembers
+//      相同；全部可用 / 没有成员 / 不存在的 ws 的边界
 //
 // 隔离：世界由 availability-fixture 的 setupAvailabilityWorld 建（AP_USER_DATA_DIR 临时目录 +
 // runMigrations + 种子），库是真实 SQLite，判定与三处映射都是生产实现。
@@ -31,6 +33,7 @@ import { addSessionMember, insertSession } from '../../src/main/storage/sessions
 import {
   getMemberByInstanceId,
   listAgentDefinitions,
+  listAvailableMembers,
   listMembers,
 } from '../../src/main/agent/agent-queries';
 import {
@@ -42,7 +45,12 @@ import {
 } from '../../src/main/agent/definition-availability';
 import { createTeam, listTeams } from '../../src/main/agent/team';
 import { getSessionMembersInfo } from '../../src/main/im/session-ops';
-import { AV, setupAvailabilityWorld, teardownAvailabilityWorld } from './availability-fixture';
+import {
+  AV,
+  seedWorkspaces,
+  setupAvailabilityWorld,
+  teardownAvailabilityWorld,
+} from './availability-fixture';
 
 let tmpRoot = '';
 
@@ -235,6 +243,26 @@ describe('载荷：成员清单 / 会话成员 / 定义清单带原因', () => {
       'inst-cust': null,
       'inst-off': 'plugin_disabled',
     });
+  });
+
+  // 整分支评审修复波：可用成员的过滤表达式收口为 listAvailableMembers（名单排除点共用）
+  it('listAvailableMembers：滤掉不可用的成员，次序与 listMembers 相同；留下的每一条原因都是 null（键在）', () => {
+    const all = listMembers(AV.wsOff);
+    expect([...all.map((m) => m.instanceId)].sort()).toEqual(['inst-cust', 'inst-off']);
+    // 恰好是全量里原因为 null 的那些，顺序不变（同一查询、同一序）
+    const off = listAvailableMembers(AV.wsOff);
+    expect(off).toEqual(all.filter((m) => m.unavailableReason === null));
+    expect(off.map((m) => m.instanceId)).toEqual(['inst-cust']);
+    expect(reasonsByInstance(off)).toEqual({ 'inst-cust': null });
+  });
+
+  it('listAvailableMembers 边界：全部可用的 ws 与 listMembers 同序原样回；没有成员的 ws / 不存在的 ws → 空数组', () => {
+    expect(listAvailableMembers(AV.wsOn).map((m) => m.instanceId))
+      .toEqual(listMembers(AV.wsOn).map((m) => m.instanceId));
+    expect(listAvailableMembers(AV.wsOn).map((m) => m.instanceId)).toEqual(['inst-on']);
+    seedWorkspaces(['ws-empty']);
+    expect(listAvailableMembers('ws-empty')).toEqual([]);
+    expect(listAvailableMembers('ws-nope')).toEqual([]);
   });
 });
 

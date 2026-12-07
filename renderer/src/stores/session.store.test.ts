@@ -949,6 +949,73 @@ describe('session.store — 发送后主进程回 readOnly=true → 重拉成员
     expect(mockApi.session.get).not.toHaveBeenCalled();
     expect(useSessionStore.getState().members).toEqual([]);
   });
+
+  // 整分支评审修复波（评审 M-3）：发送后的只读置位带同会话条件。此前这一行只翻布尔、不带条件，
+  // 旧会话回的 true 会写到新会话上——落到可写会话上的 true 会让编辑面一直禁用到下一次 loadMembers；
+  // 反方向（旧会话回 false、新会话只读）则把只读会话的输入放开
+  function armPendingSend(): { promise: Promise<{ readOnly: boolean } | undefined>; resolve: (r: { readOnly: boolean }) => void } {
+    let resolveSend: (r: { readOnly: boolean }) => void = () => {};
+    mockApi.session.send.mockReturnValueOnce(
+      new Promise<{ readOnly: boolean }>((resolve) => {
+        resolveSend = resolve;
+      }),
+    );
+    const promise = useSessionStore.getState().sendMessage('你好');
+    return { promise, resolve: (r) => resolveSend(r) };
+  }
+
+  it('发送在途时切走会话、旧会话回 { readOnly: true } → 新会话的只读布尔保持 false、原因不动，不发 session:get', async () => {
+    useSessionStore.setState({
+      activeSessionId: 'sess-a1',
+      members: [...MOCK_MEMBERS],
+      activeSessionReadOnly: false,
+      activeSessionReadOnlyReason: 'empty',
+    });
+    const { promise, resolve } = armPendingSend();
+    // 发送在途：切到另一个可写的会话
+    useSessionStore.setState({
+      activeSessionId: 'sess-a2',
+      members: [...MOCK_MEMBERS],
+      activeSessionReadOnly: false,
+      activeSessionReadOnlyReason: 'empty',
+    });
+    mockApi.session.get.mockClear();
+    resolve({ readOnly: true });
+    const result = await promise;
+    await new Promise((r) => setTimeout(r, 0));
+
+    // 返回值照常透出（调用方据它提示）；写进 store 的只读布尔与原因都没被旧会话的回包动过
+    expect(result).toEqual({ readOnly: true });
+    expect(useSessionStore.getState().activeSessionId).toBe('sess-a2');
+    expect(useSessionStore.getState().activeSessionReadOnly).toBe(false);
+    expect(useSessionStore.getState().activeSessionReadOnlyReason).toBe('empty');
+    expect(mockApi.session.get).not.toHaveBeenCalled();
+  });
+
+  it('发送在途时切走会话、旧会话回 { readOnly: false } → 新会话（只读）的只读布尔保持 true、原因不动', async () => {
+    useSessionStore.setState({
+      activeSessionId: 'sess-a1',
+      members: [...MOCK_MEMBERS],
+      activeSessionReadOnly: false,
+      activeSessionReadOnlyReason: 'empty',
+    });
+    const { promise, resolve } = armPendingSend();
+    // 发送在途：切到另一个只读会话（成员全部不可用——被挂起但保留 lastRunning = true）
+    const allUnavailable = [mkUnavailableMember('inst-nav', '导航员')];
+    useSessionStore.setState({
+      activeSessionId: 'sess-a2',
+      members: allUnavailable,
+      activeSessionReadOnly: true,
+      activeSessionReadOnlyReason: 'unavailable',
+    });
+    resolve({ readOnly: false });
+    await promise;
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(useSessionStore.getState().activeSessionReadOnly).toBe(true);
+    expect(useSessionStore.getState().activeSessionReadOnlyReason).toBe('unavailable');
+    expect(useSessionStore.getState().members).toEqual(allUnavailable);
+  });
 });
 
 describe('session.store — createQuickSession / createCollabSession（v25 spec §4.4/§5）', () => {

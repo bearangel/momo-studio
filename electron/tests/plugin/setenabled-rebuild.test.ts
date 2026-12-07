@@ -15,6 +15,9 @@ import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 const registryFns = vi.hoisted(() => ({
   startAgentRuntime: vi.fn(async () => undefined),
   stopAgentRuntime: vi.fn(async () => undefined),
+  // 整分支评审修复波：整体替身要给全导出——plugin:setEnabled 停用方向的阶段零取 suspendAgentRuntime
+  //（挂起插件智能体成员），缺了它时一旦工作空间里有该插件的成员就是「导出未定义」的 TypeError
+  suspendAgentRuntime: vi.fn(async (_instanceId: string, _trigger?: unknown) => undefined),
   reconfigureMemberRuntime: vi.fn(async () => [] as string[]),
   // M2.2 T3：write-blocked-emit 经 runtime-registry 广播即时拒——import 链要求该导出在 mock 在场
   broadcastWriteGrantDenied: vi.fn(),
@@ -99,6 +102,7 @@ beforeEach(() => {
   registryFns.stopAgentRuntime.mockClear();
   registryFns.startAgentRuntime.mockClear();
   registryFns.reconfigureMemberRuntime.mockClear();
+  registryFns.suspendAgentRuntime.mockClear();
   hostFns.stopMcp.mockClear();
   registerPluginHandlers();
 });

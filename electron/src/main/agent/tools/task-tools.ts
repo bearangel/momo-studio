@@ -70,7 +70,7 @@ import { resolveCreateStatus } from '../../task/create-status';
 import { assertAssignTargetsAvailable } from '../../task/reception';
 // agent 域只读查询走 agent-queries 叶子而非 crud——避免 crud → tools/catalog →
 // tools/index → 本模块 → crud 的循环依赖（Task 3 目录派生改造断环）
-import { listMembers, listAgentDefinitions } from '../agent-queries';
+import { listMembers, listAvailableMembers, listAgentDefinitions } from '../agent-queries';
 import { listTeams } from '../team';
 import { listSessionsByWorkspace, listSessionMembers, getSession } from '../../storage/sessions/repo';
 import { findOwnBoardTask, isMechanismToolCallable } from '../runtime-roles';
@@ -669,11 +669,10 @@ export interface DelegationTargetList {
  * 已停用的成员不列；队长不可用的团队不列（队长查不到的团队照旧列——查不到不等于不可用）。
  */
 export function listDelegationTargets(workspaceId: string, roomId: string): DelegationTargetList {
-  // 可用性读成员行上现算的 unavailableReason（agent-queries 的 rowToMember）——listMembers 只回
-  // 本工作空间的成员，成员所在的工作空间就是这里的工作空间
-  const allMembers = listMembers(workspaceId);
-  const members = allMembers
-    .filter((m) => (m.unavailableReason ?? null) === null)
+  // 可指派的成员名单取 listAvailableMembers（agent-queries；可用性过滤表达式只此一份——成员行上
+  // 现算的 unavailableReason 非 null 的不列）。它只回本工作空间的成员，成员所在的工作空间就是
+  // 这里的工作空间
+  const members = listAvailableMembers(workspaceId)
     .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   const descByDefId = new Map(listAgentDefinitions().map((d) => [d.id, d.description]));
   const selfIds = new Set(roomId ? listSessionMembers(roomId).map((m) => m.instanceId) : []);
@@ -706,9 +705,10 @@ export function listDelegationTargets(workspaceId: string, roomId: string): Dele
 
   const notes: string[] = [];
   if (agents.length === 0) {
-    // 原本有成员、过滤后才空：说清是「都不可用」而不是「没有」（agent 要分得开这两种空）
+    // 原本有成员、过滤后才空：说清是「都不可用」而不是「没有」（agent 要分得开这两种空）——
+    // 全量成员清单只在这时读一次（可指派名单非空时用不到它）
     notes.push(
-      allMembers.length > 0
+      listMembers(workspaceId).length > 0
         ? '本工作空间的 agent 成员都不可用（所属插件已停用），无法本机指派 assigneeAgentId'
         : '本工作空间暂无 agent 成员，无法指派 assigneeAgentId',
     );

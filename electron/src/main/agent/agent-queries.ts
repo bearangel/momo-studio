@@ -174,3 +174,19 @@ export function listMembers(workspaceId: string): WorkspaceAgentMember[] {
     .all(workspaceId) as WorkspaceMemberRow[];
   return rows.map(rowToMember);
 }
+
+/**
+ * 某工作空间下**可用**的成员（插件总闸覆盖插件智能体，设计 2026-12-05-plugin-master-switch-agents
+ * §3.3(c)「名单排除」）：listMembers 之后滤掉不可用的——所属插件在本工作空间已停用的插件智能体
+ *（成员行上现算的 unavailableReason 非 null；可用带的是 null，缺键按可用算，与载荷「缺省 = 可用」
+ * 的契约一致）。次序与 listMembers 相同。
+ *
+ * 「可用成员」的过滤表达式只此一份（整分支评审修复波）：读成员清单（WorkspaceAgentMember）的
+ * 名单排除点——agent 工具 resource_list / list_delegation_targets、委派进站解析、节点查看——都从
+ * 这里取，不在调用方各写一遍 `(m.unavailableReason ?? null) === null`。派发快照
+ *（buildDispatchSnapshot）在行映射之前按定义 id 现判，是另一条输入；按**单个**成员判用
+ * definition-availability 的 memberUnavailableReason，不要拿本函数的结果做 includes 代替。
+ */
+export function listAvailableMembers(workspaceId: string): WorkspaceAgentMember[] {
+  return listMembers(workspaceId).filter((m) => (m.unavailableReason ?? null) === null);
+}

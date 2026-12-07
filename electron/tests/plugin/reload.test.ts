@@ -14,6 +14,9 @@ import { closeDb, getDb, runMigrations } from '../../src/main/storage/db';
 const registryFns = vi.hoisted(() => ({
   stopAgentRuntime: vi.fn(),
   startAgentRuntime: vi.fn(),
+  // 整分支评审修复波：整体替身要给全导出——plugin/reload 的阶段零取 suspendAgentRuntime（停用方向
+  // 挂起插件智能体成员），缺了它时一旦工作空间里有该插件的成员就是「导出未定义」的 TypeError
+  suspendAgentRuntime: vi.fn(async (_instanceId: string, _trigger?: unknown) => undefined),
   // 参数形参化（_instanceId）让失败注入用例的 mockImplementation(按 instanceId 分流) 类型对齐
   reconfigureMemberRuntime: vi.fn(async (_instanceId: string) => [] as string[]),
 }));
@@ -75,6 +78,7 @@ beforeEach(() => {
   registryFns.stopAgentRuntime.mockReset();
   registryFns.startAgentRuntime.mockReset();
   registryFns.reconfigureMemberRuntime.mockReset().mockResolvedValue([]);
+  registryFns.suspendAgentRuntime.mockClear(); // 保留替身实现，只清调用记录
   hostFns.stopMcp.mockReset().mockResolvedValue(undefined);
   hostFns.registerMcpDefinition.mockReset();
   hostFns.deleteMcpDefinitionRow.mockReset();

@@ -5,7 +5,7 @@
 // v2.1 P2 Task 13：token 化——border-l/border-subtle + bg-surface-1 + shadow-lg；
 // leader 徽标 👑 → lucide-react Crown（accent token 配色）。
 //
-// 插件总闸（spec 2026-12-05-plugin-master-switch-agents R10）：本面板是**管理面**——所属插件在
+// 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6）：本面板是**管理面**——所属插件在
 // 本工作空间停用的成员被挂起但仍保留在侧栏，徽标换成「插件已停用」（不是在线 / 离线）。
 // 被挂起的成员保留 lastRunning = true（用户的在线意图），所以三态一律经 lib/member-status 判。
 import { Bot, Crown } from 'lucide-react';

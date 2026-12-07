@@ -8,7 +8,7 @@
 //     → 向执行会话注入 kickoff 消息；配额续跑的派发行在启动前按供应商并发上限
 //     让位（launch 返回 false、行保持 assigned，见 isBlockedForResume 的调用点）；
 //     接待者所属插件在本工作空间已停用的行同样原地等待（launch 首条判定，不转 failed——
-//     插件总闸 spec 2026-12-05-plugin-master-switch-agents §3.4，判定在 task/reception）；
+//     插件总闸 spec 2026-12-05-plugin-master-switch-agents §3.3 生效层，判定在 task/reception）；
 //     循环末尾 dispatchGate.pumpAll() 让闸门队列里等待的派发补位
 //     （续跑落定后数据库口径的在跑数下降，闸门收不到事件，并发上限 spec §5.12）
 //   - notify：写触发入口（100ms 去抖合并）——task 域写通道成功后调用
@@ -140,7 +140,7 @@ export class TaskExecutor {
 
   /** 单候选放行：接待者可用性 → 目标校验 → 配额续跑让位 → 车道 gate → startTask → kickoff。返回是否占槽 */
   private async launch(task: TaskRow): Promise<boolean> {
-    // 插件总闸（spec 2026-12-05-plugin-master-switch-agents §3.4，R17）：接待者（指派成员 / 目标团队
+    // 插件总闸（spec 2026-12-05-plugin-master-switch-agents §3.3 生效层，U5）：接待者（指派成员 / 目标团队
     // 队长 / 目标会话队长）所属插件在本工作空间已停用 → 本轮跳过、行保持 assigned **原地等待**——
     // 不转 failed、不建会话、不 kickoff、不占全局槽；插件启用后的下一轮评估（30 秒兜底扫描 /
     // 任务域写触发的 notify）自然放行。先于目标校验：接待者行还在、只是暂时不能用，不是目标失效

@@ -29,6 +29,7 @@ import { AgentConfigDialog } from './AgentConfigDialog';
 import { AddAgentDialog } from './AddAgentDialog';
 import { Button } from '../ui/Button';
 import { EmptyState } from '../ui/EmptyState';
+import { BADGE_TONE_CLASSES } from '../ui/Badge';
 import { cn } from '../../lib/cn';
 import type { AgentDefinition, WorkspaceAgentMember } from '../../ipc/types';
 
@@ -187,13 +188,14 @@ function MemberCard({
           </span>
         )}
         <span className="flex-1" />
-        {/* 状态胶囊三态：不可用 →「插件已停用」（定值清单 §1 形状 A，warning 档）；其余两支类名不变 */}
+        {/* 状态胶囊三态：不可用 →「插件已停用」（定值清单 §1 形状 A，warning 档——状态色引徽章同源常量
+            BADGE_TONE_CLASSES.warning，不在组件里重造）；其余两支类名不变 */}
         <span
           data-testid={isUnavailable ? 'member-unavailable-pill' : undefined}
           className={cn(
             'inline-flex shrink-0 items-center gap-1 rounded-full px-[7px] py-px text-[11px]',
             isUnavailable
-              ? 'bg-status-warning-tint text-status-warning'
+              ? BADGE_TONE_CLASSES.warning
               : isRunning
                 ? 'bg-status-success-tint text-status-success'
                 : 'bg-surface-3 text-disabled',

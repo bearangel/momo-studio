@@ -28,7 +28,7 @@
 //         T22 卡组件——面板双挂载焦点冲突，Task 24 裁定）；#7 的 N 计数仅此处展示
 //       · 验收操作区（#21）：任务 submitted 态显示——通过 task.accept / 打回
 //         复用 RejectReasonDialog（#17 空理由禁用）→ task.reject；非 submitted 不显示
-//   - 插件总闸（spec 2026-12-05-plugin-master-switch-agents R10）：指派的 agent 所属插件在本工作
+//   - 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6）：指派的 agent 所属插件在本工作
 //     空间停用时，「指派 agent」一格的名字旁带「插件已停用」行内标记（展示面保留并标）
 import { useEffect, useState } from 'react';
 import { Eye,

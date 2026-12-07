@@ -76,16 +76,11 @@ import {
 } from './assignment-capabilities';
 import { getEffectiveCapabilities } from './effective-capabilities';
 import { toolCatalogPayload } from './tools/catalog';
-import { getMemberByInstanceId } from './agent-queries';
-// 插件总闸的入口拒绝（2026-12-05 插件总闸覆盖插件智能体）：加入工作空间 / 启动 / 团队入口对
-// 所属插件在本工作空间已停用的插件智能体先拒——叶子模块，只依赖 plugin/registry 与 storage/db
-import {
-  AgentUnavailableError,
-  agentUnavailableReason,
-  assertAgentDefAvailable,
-  memberUnavailableReason,
-} from './definition-availability';
-import type { AgentDefinition, WorkspaceAgentMember } from './types';
+// 插件总闸的入口拒绝（2026-12-05 插件总闸覆盖插件智能体）：启动入口的闸直接用叶子模块的
+// assertAgentDefAvailable；加入工作空间 / 团队入口的两个闸（唯一实现）在 availability-gates
+import { assertAgentDefAvailable } from './definition-availability';
+import { assertDefJoinable, assertTeamEntrantsAvailable } from './availability-gates';
+import type { WorkspaceAgentMember } from './types';
 import type { ThinkingConfig } from '../llm/provider-presets';
 
 /** agent:addMember 入参（v25 spec §5：AddMemberInput；无 role/parent；同 ws 同 def 重复加入由 UNIQUE 约束报错） */
@@ -116,29 +111,13 @@ export async function removeAgentMember(instanceId: string): Promise<RemoveMembe
 }
 
 /**
- * 加入工作空间入口的闸（agent:addMember / agent:assign；设计 2026-12-05-plugin-master-switch-agents
- * §3.3(b)）：定义在该工作空间不可用（所属插件已停用）就抛「无法加入」那句——先于模型兜底与
- * addMember，半行都不写。闸只设在这两个入口，不进服务层原语 addMember（R3：镜像落位 / 引导落库 /
- * 预置团队直接调它，必须原样复制配置）。
+ * 加入工作空间 / 团队入口的闸（设计 2026-12-05-plugin-master-switch-agents §3.3(b)）：
+ * assertDefJoinable（「无法加入」那句，agent:addMember / agent:assign）与 assertTeamEntrantsAvailable
+ * （「不能加入团队或设为队长」那句，team:create / team:addMember / team:setLeader）的实现在
+ * availability-gates.ts（唯一实现，agent 工具入口 resource-ops.ts 从同一处导入）。闸只设在这些
+ * 入口，不进服务层原语 addMember / createTeam 等（R3：镜像落位 / 引导落库 / 预置团队直接调它们，
+ * 必须原样复制配置）。
  */
-function assertDefJoinable(def: AgentDefinition, workspaceId: string): void {
-  if (agentUnavailableReason(def.id, workspaceId) === null) return;
-  throw new AgentUnavailableError(`所属插件在本工作空间已停用，无法加入：「${def.name}」`);
-}
-
-/**
- * 团队入口的闸（team:create / team:addMember / team:setLeader）：成员与队长逐个判，遇到不可用的
- * 就抛团队那句——先于建团 / 加成员 / 换队长，团队与成员关系零写入。同样不进 team.ts 的原语（R3）。
- * 显示名取成员行 JOIN 出来的定义名；取不到（成员行在、定义行却不在——外键下不会发生）时写「该智能体」。
- */
-function assertTeamEntrantsAvailable(instanceIds: readonly string[]): void {
-  for (const instanceId of instanceIds) {
-    if (memberUnavailableReason(instanceId) === null) continue;
-    throw new AgentUnavailableError(
-      `「${getMemberByInstanceId(instanceId)?.agentName ?? '该智能体'}」所属插件在本工作空间已停用，不能加入团队或设为队长`,
-    );
-  }
-}
 
 /** 注册全部 agent: / team: 命名空间的 IPC handler。在 app ready 后由 registerIpcHandlers 统一调用。 */
 export function registerAgentHandlers(): void {

@@ -24,7 +24,7 @@ import { cn } from '../../lib/cn';
 import { compareVersions } from '../../lib/version-compare';
 import { UNAVAILABLE_LABEL } from '../../lib/member-status';
 import { skillCategoryOf } from '../agent/capability-panel-model';
-import { Badge } from '../ui/Badge';
+import { Badge, BADGE_TONE_CLASSES } from '../ui/Badge';
 import { SourceBadge } from './SourceBadge';
 import { Switch } from '../ui/Switch';
 import { TYPE_ICON } from './type-icons';
@@ -209,11 +209,12 @@ export function ResourceCard({
       <span className="mt-auto flex flex-wrap items-center gap-1">
         {/* ── 左：状态标记 ─────────────────────────────────────────── */}
         {/* plugin 源卡（mcp/skill/agent）：来源插件在当前 ws 停用——管理面保留卡+徽标（矩阵 C7）。
-            2026-12-05 插件总闸设计：徽标统一 warning 档（与详情面板的「插件已停用」同色），
+            2026-12-05 插件总闸设计：徽标统一 warning 档（与详情面板的「插件已停用」同色——状态色引
+            徽章同源常量 BADGE_TONE_CLASSES.warning，不在组件里重造），
             文案取 UNAVAILABLE_LABEL（各处不写字面量）；停用态只留这一个标记——下方的
             「已安装」不渲染 */}
         {item.pluginDisabled && (
-          <span className="text-xs px-2 py-0.5 rounded-full bg-status-warning-tint text-status-warning">{UNAVAILABLE_LABEL}</span>
+          <span className={cn('text-xs px-2 py-0.5 rounded-full', BADGE_TONE_CLASSES.warning)}>{UNAVAILABLE_LABEL}</span>
         )}
         {/* 插件启停面（spec 2026-10-21 §9①）：恒显徽标（当前 ws 视角） */}
         {item.type === 'plugin' && item.plugin && (

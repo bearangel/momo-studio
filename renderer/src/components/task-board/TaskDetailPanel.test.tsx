@@ -10,7 +10,7 @@
 //   - 操作矩阵：draft 无目标无启动按钮+引导文案；draft 有目标可启动；
 //     paused 可恢复（transition in_progress）；终态无任何操作按钮
 //   - 启动失败显示错误条（不再静默吞 unhandled rejection）
-//   - 插件总闸（spec 2026-12-05 R10）：指派 agent 所属插件在本工作空间停用 → 名字旁带
+//   - 插件总闸（spec 2026-12-05 R6）：指派 agent 所属插件在本工作空间停用 → 名字旁带
 //     「插件已停用」行内标记（展示面：保留并标）
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
@@ -864,9 +864,9 @@ describe('TaskDetailPanel 头部形态与委派副标（S5，CONTRACT #24/#25）
   });
 });
 
-// ═══ 插件总闸（spec 2026-12-05-plugin-master-switch-agents R10）：指派 agent 标记（展示面）═══
+// ═══ 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6）：指派 agent 标记（展示面）═══
 // 指派的 agent 所属插件在本工作空间停用 → 「指派 agent」一格的名字旁带「插件已停用」行内标记。
-describe('TaskDetailPanel 指派 agent 不可用标记（插件总闸 R10）', () => {
+describe('TaskDetailPanel 指派 agent 不可用标记（插件总闸 R6）', () => {
   /** 成员清单行；unavailable = 所属插件在本工作空间停用（被挂起但保留 lastRunning = true） */
   function mkMember(instanceId: string, agentName: string, unavailable = false): WorkspaceAgentMember {
     return {
@@ -915,7 +915,7 @@ describe('TaskDetailPanel 指派 agent 不可用标记（插件总闸 R10）', (
     const tag = within(value).getByText('插件已停用');
     expect((nameNode as Node).compareDocumentPosition(tag) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(tag.className).toBe(
-      'inline-flex items-center whitespace-nowrap shrink-0 rounded px-1 py-[3px] text-[11px] leading-none text-status-warning bg-status-warning-tint',
+      'inline-flex items-center whitespace-nowrap shrink-0 rounded px-1 py-[3px] text-[11px] leading-none bg-status-warning-tint text-status-warning',
     );
   });
 

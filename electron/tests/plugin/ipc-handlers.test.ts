@@ -27,7 +27,13 @@ vi.mock('../../src/main/plugin/registry', () => ({
   isPluginEnabled: vi.fn().mockReturnValue(true),
 }));
 
-const reloadFns = vi.hoisted(() => ({ reloadPlugin: vi.fn(), rebuildWorkspaceRuntimes: vi.fn(async () => undefined) }));
+// 整分支评审修复波：整体替身要给全导出——installer.ts 从 plugin/reload 取 releasePluginAgents
+//（启用方向放行等待任务），缺了它时一旦被触发的路径走到就是「导出未定义」的 TypeError
+const reloadFns = vi.hoisted(() => ({
+  reloadPlugin: vi.fn(),
+  rebuildWorkspaceRuntimes: vi.fn(async () => undefined),
+  releasePluginAgents: vi.fn((_pluginId: string, _workspaceId: string) => undefined),
+}));
 vi.mock('../../src/main/plugin/reload', () => reloadFns);
 // 真库隔离（momo-test-rules：forks 池文件串行共享 getDb 单例——本文件无 env 隔离，
 // setEnabled 的 invalidateMcpByName 真实现会打开 ~/.momo-studio 真库并污染缓存单例，

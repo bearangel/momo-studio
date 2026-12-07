@@ -339,8 +339,10 @@ describe('CreateTaskDialog', () => {
     expect(mockTaskCreate).toHaveBeenCalledWith(expect.objectContaining({ assigneeAgentId: null }));
   });
 
-  // 候选每次 effect 运行只加载一次；InlineTaskSuggestion 的 preset 是内联对象，父组件一重渲染
-  // 弹窗就重跑加载——「用户已另选」只能摆成两次加载：第一次到货后用户另选，第二次到货时预填成员已不可用
+  // 候选每次 effect 运行只加载一次。preset 是内联对象时，父组件一重渲染弹窗就重跑加载——这是**潜在**
+  // 路径，不是今天走得到的：会这么传的只有 InlineTaskSuggestion，而该组件在本检出里没有挂载点（全仓
+  // 只有它自己和 task/create-status.ts 的注释提到它）；另一个调用方 TaskBoardView 不传 preset。
+  // 「用户已另选」只能摆成两次加载来锁：第一次到货后用户另选，第二次到货时预填成员已不可用
   it('A④ 用户在候选（再次）到货前已另选一名可用成员 → 不被回落清掉', async () => {
     mockListAssignments.mockResolvedValueOnce([mkMemberRow('inst-nav', '导航员'), mkMemberRow('inst-1', 'Coder')]);
     const { rerender } = render(

@@ -30,7 +30,13 @@ vi.mock('../../src/main/plugin/registry', () => ({
   isPluginEnabled: vi.fn().mockReturnValue(true),
 }));
 
-const reloadFns = vi.hoisted(() => ({ reloadPlugin: vi.fn() }));
+// 整分支评审修复波：整体替身要给全导出——同文件其余模块替身的分工不变；plugin/reload 现在还导出
+// rebuildWorkspaceRuntimes 与 releasePluginAgents（后者被 installer.ts 取用），一并给上
+const reloadFns = vi.hoisted(() => ({
+  reloadPlugin: vi.fn(),
+  rebuildWorkspaceRuntimes: vi.fn(async () => undefined),
+  releasePluginAgents: vi.fn((_pluginId: string, _workspaceId: string) => undefined),
+}));
 vi.mock('../../src/main/plugin/reload', () => reloadFns);
 
 const svcFns = vi.hoisted(() => ({

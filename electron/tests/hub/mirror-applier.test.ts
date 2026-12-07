@@ -58,6 +58,9 @@ vi.mock('../../src/main/hub/client', () => ({
 // 这里只记录调用事实供「两个方向都触发、参数正确」断言。
 const reloadFns = vi.hoisted(() => ({
   rebuildWorkspaceRuntimes: vi.fn(async (_pluginId: string, _workspaceId: string, _opts?: { invalidateMcpNames?: string[]; pluginAgents?: 'suspend' | 'release' }) => undefined),
+  // 整分支评审修复波：整体替身要给全导出——installer.ts 从 plugin/reload 取 releasePluginAgents
+  //（启用方向放行等待任务），缺了它时一旦被触发的路径走到就是「导出未定义」的 TypeError
+  releasePluginAgents: vi.fn((_pluginId: string, _workspaceId: string) => undefined),
 }));
 vi.mock('../../src/main/plugin/reload', () => reloadFns);
 vi.mock('../../src/main/logger', () => ({
@@ -89,6 +92,7 @@ beforeEach(() => {
   setKeychainImpl(memKeychain);
   runMigrations();
   reloadFns.rebuildWorkspaceRuntimes.mockClear();
+  reloadFns.releasePluginAgents.mockClear();
 });
 afterEach(() => {
   closeDb();

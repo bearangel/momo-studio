@@ -1,7 +1,7 @@
 // electron/src/main/agent/definition-availability.ts
 //
 // 插件智能体可用性判定（计划 2026-12-05-plugin-master-switch-agents Task 1；设计
-// docs/specs/2026-12-05-plugin-master-switch-agents-design.md §3.2 契约 / §3.4 判定）。
+// docs/specs/2026-12-05-plugin-master-switch-agents-design.md §3.2 契约 / §3.1 判定）。
 //
 // 取舍一句话：「插件在工作空间里停用 = 它自带的智能体在这个工作空间不可用，每次现算、
 // 不落第二份状态」。

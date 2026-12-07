@@ -10,7 +10,7 @@
 //     加载消息流，对看板视图是不可接受的副作用）
 // 看板视图下 members/teams 未必已被其他面板加载，故 mount 时幂等兜底
 // 拉取一次；查不到时回退 ID 前 8 位（成员移除/团队解散/会话删除的残留引用）。
-// 插件总闸（spec 2026-12-05-plugin-master-switch-agents R10）：另给出「执行者是否不可用」
+// 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6）：另给出「执行者是否不可用」
 // （所属插件在本工作空间停用），卡片与详情据它在名字旁标「插件已停用」。
 import { useEffect, useMemo, useState } from 'react';
 import { ipc } from '../../ipc/client';

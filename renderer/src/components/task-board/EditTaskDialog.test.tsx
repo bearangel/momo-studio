@@ -5,7 +5,7 @@
 //   - 提交走 task.store.update（经真实 store → ipc.task.update），互斥三列
 //     按目标类型只写一列
 //   - 目标类型选了但未选对象 → 保存禁用
-//   - 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6 / R10）：委派目标候选不列
+//   - 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6）：委派目标候选不列
 //     不可用的插件智能体；当前指派不可用时下拉以中性占位选项选中态占位（value = 当前指派 id）
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
@@ -346,10 +346,10 @@ describe('EditTaskDialog 执行位置（编辑对齐）', () => {
   });
 });
 
-// ═══ 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6 / R10）：委派目标候选 ═══
+// ═══ 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6）：委派目标候选 ═══
 // 选择类界面不列不可用的插件智能体；当前指派不可用时下拉以中性占位选项选中态占位——
 // 占位的 value 就是当前指派的实例 id（受控 <select> 才选得中它、表单值不会被悄悄改掉）。
-describe('EditTaskDialog 委派目标候选（插件总闸 R10）', () => {
+describe('EditTaskDialog 委派目标候选（插件总闸 R6）', () => {
   const PLACEHOLDER = '请选择 agent（当前指派的智能体所属插件已停用）';
   /** 不可用成员：所属插件在本工作空间停用——被挂起但保留 lastRunning = true */
   const unavailableNav = {

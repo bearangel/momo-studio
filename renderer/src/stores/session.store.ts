@@ -683,14 +683,18 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     // v2.11 Task 7：context 第 4 参透传——主进程落 messages.context_json，
     // 派发时由 context-expander 展开为正文 <user-context> 块。
     const result = await ipc.session.send(activeSessionId, body, mentionedInstanceIds, context);
-    // T9 契约：readOnly=true 表示会话全部成员失效——UI 据此禁用输入（spec §7）
-    set({ activeSessionReadOnly: result.readOnly });
-    // 上面这一行只翻布尔、不写只读原因，两者在这里会分叉——新增原因字段后唯一的分叉点。只读为真
-    // 只可能是界面上的成员陈旧（成员全不可用或为空时主进程直接拒绝发送，走不到这里）：重拉一次，
-    // 让布尔与原因按最新成员一起落定，不另加第二个写原因的地方。发送在途时用户已切走会话则
-    // 不重拉——旧会话的成员不该写进当前会话
-    if (result.readOnly && get().activeSessionId === activeSessionId) {
-      void get().loadMembers(activeSessionId);
+    // T9 契约：readOnly=true 表示会话全部成员失效——UI 据此禁用输入（spec §7）。
+    // 发送在途时用户已切走会话则不置位：旧会话回的只读布尔不该写到新会话上——true 落到可写会话
+    // 会让编辑面一直禁用到下一次 loadMembers，false 落到只读会话则反过来放开输入
+    if (get().activeSessionId === activeSessionId) {
+      set({ activeSessionReadOnly: result.readOnly });
+      // 上面只翻布尔、不写只读原因，两者在这里会分叉——新增原因字段后唯一的分叉点。只读为真时
+      // 重拉一次，让布尔与原因按最新成员一起落定，不另加第二个写原因的地方。
+      // 什么时候拿得到 true：主进程只在「按既有规则选得出路由目标、且该目标不可用」时拒绝发送
+      //（抛错，走不到这里）；成员为空、或全部不可用但选不出目标（没有队长、也没 @ 到在册成员）
+      // 时，消息照常落库不派发并返回 readOnly: true。渲染层知道只读时编辑面是禁用的，所以只有
+      // 渲染层的成员陈旧（界面以为可写、主进程按最新成员算出只读）时才会走到这里
+      if (result.readOnly) void get().loadMembers(activeSessionId);
     }
     return result;
   },

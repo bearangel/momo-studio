@@ -182,7 +182,10 @@ export function assertBoardGroupValid(workspaceId: string, groupId: string): voi
 
 /**
  * 跨节点执行的路由在场（mode 为 group / node）——入参取 unknown：IPC 边界的补丁未经校验。
- * 缺省与显式 {mode:"local"} 都是本机执行；异形值不算在场（随后的 routing 校验会报错）。
+ * 缺省与显式 {mode:"local"} 都是本机执行。异形值分两种：非对象值（undefined / null / 字符串 /
+ * 数字等）不算在场；**对象形态**的异形值（`{}`、`{mode:'bogus'}`、数组）算在场（mode !== 'local'）——
+ * 它只可能来自补丁的 routing 键，随后过不了 validateTaskRoutingInput（整笔补丁照样被拒，只是报错
+ * 文案不同）；任务行上的 routing 经读侧 parseTaskRouting 兜底，永远是三个规范形状之一。
  */
 function isCrossNodeRouting(routing: unknown): boolean {
   if (routing === undefined || routing === null || typeof routing !== 'object') return false;
@@ -611,6 +614,11 @@ export function registerTaskHandlers(): void {
       // 归档走 task:archive / task:unarchive，分组管理走 taskGroup 通道。
       // M3.3 追加：parentTaskId / dependsOn 走 task:setRelations（存在性 + 环检测
       // 专属校验），blocked / blockedBy 为只读派生态——五字段同样剥离。
+      // 整分支评审修复波（M-2）追加：routingJson 是 routing_json 列原文的载体（配额续跑
+      // 计数等非 hub 附加键的主进程内部写侧），不是执行位置的编辑入口——执行位置只能经
+      // 下面的 routing 键改（形状校验 + 在账守卫 + 指派目标闸都看它）。补丁带 routingJson
+      // 会原样写进列：绕过守卫与形状校验改道，跨节点行还能在本闸看不见的情况下变回本机。
+      // 渲染层零使用，只有直连 IPC 能带——与 status 同款剥离
       // renderer 误传时记 warn 帮助定位，受保护字段静默丢弃
       let applied: Partial<TaskRow>;
       if (patch) {
@@ -630,6 +638,7 @@ export function registerTaskHandlers(): void {
           blockedBy: _blockedBy,
           dependsOn: _dependsOn,
           parentId: _parentId,
+          routingJson: _routingJson,
           ...rest
         } = patchRecord;
         const protectedKeys = (
@@ -643,6 +652,7 @@ export function registerTaskHandlers(): void {
             'parentId',
             'blocked',
             'blockedBy',
+            'routingJson',
           ] as const
         ).filter((k) => Object.prototype.hasOwnProperty.call(patchRecord, k));
         if (protectedKeys.length > 0) {
@@ -651,6 +661,7 @@ export function registerTaskHandlers(): void {
               '状态走 task:transition / task:submit / task:accept / task:reject，分组请用 task:move，' +
               '顶置请用 task:setPinned，归档请用 task:archive / task:unarchive，' +
               '分组管理请走 taskGroup 通道，任务关系（父任务/依赖）请用 task:setRelations，' +
+              '执行位置请用补丁的 routing 键，' +
               'blocked/blockedBy 为只读派生态',
             { id },
           );

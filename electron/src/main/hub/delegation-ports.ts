@@ -6,10 +6,11 @@
 // stream-relay end 路径回写 done/failed/aborted；重启后 sweepStaleStreaming 兜底）。
 import { getDb } from '../storage/db';
 import { listWorkspaces, getWorkspace } from '../workspace/crud';
-import { listMembers, getAgentDefinition } from '../agent/agent-queries';
-// 名单排除 / 接待者判定只经 definition-availability（可用性判定的唯一入口）
+import { listAvailableMembers, getAgentDefinition } from '../agent/agent-queries';
+// 名单排除（2026-12-05 插件总闸设计 §3.3(c)，R9）：委派进站的两次成员解析都只看可用成员——
+// listAvailableMembers（agent-queries，过滤表达式只此一份）滤掉所属插件在本工作空间已停用的
+// 插件智能体；接待者判定只经 definition-availability（可用性判定的唯一入口）
 import { memberUnavailableReason } from '../agent/definition-availability';
-import type { WorkspaceAgentMember } from '../agent/types';
 import { createCollabSession } from '../im/session-ops';
 import { sendUserMessage, broadcastSessionListChanged } from '../im/session-service';
 import { getRouterService } from '../agent/router-bootstrap';
@@ -179,15 +180,6 @@ export interface WireDelegationPortsOpts {
 }
 
 /**
- * 工作空间里可派发的成员（名单排除，2026-12-05 插件总闸设计 §3.3(c)，R9）：滤掉不可用的——
- * 所属插件在本工作空间已停用的插件智能体。判定读成员行上现算的 unavailableReason
- * （agent-queries 的 rowToMember → definition-availability），这里不另写一份。
- */
-function availableMembers(workspaceId: string): WorkspaceAgentMember[] {
-  return listMembers(workspaceId).filter((m) => (m.unavailableReason ?? null) === null);
-}
-
-/**
  * agent 实例解析：agentSlug 匹配工作空间成员（按定义 slug）；缺省 → 工作空间默认
  * agent（须仍是在册成员——跨空间脏默认值拒绝）；均无 → null。
  * 名单排除（§3.3(c)，R9）：不可用的成员不参与解析——slug 命中与默认智能体兜底两条都
@@ -195,7 +187,7 @@ function availableMembers(workspaceId: string): WorkspaceAgentMember[] {
  * 导出供真 DB 回归锁直测（delegation-ports.test）。
  */
 export function resolveAgentInstanceProduct(workspaceId: string, agentSlug: string | undefined): string | null {
-  const members = availableMembers(workspaceId);
+  const members = listAvailableMembers(workspaceId);
   if (agentSlug !== undefined) {
     const hit = members.find((m) => getAgentDefinition(m.agentDefinitionId)?.slug === agentSlug);
     return hit?.instanceId ?? null;
@@ -211,7 +203,7 @@ export function resolveAgentInstanceProduct(workspaceId: string, agentSlug: stri
  * 导出供真 DB 回归锁直测（delegation-ports-session.test）。
  */
 export function resolveAgentInstanceByNameProduct(workspaceId: string, agentName: string): string | null {
-  return availableMembers(workspaceId).find((m) => m.agentName === agentName)?.instanceId ?? null;
+  return listAvailableMembers(workspaceId).find((m) => m.agentName === agentName)?.instanceId ?? null;
 }
 
 /**

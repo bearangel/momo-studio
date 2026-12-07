@@ -75,7 +75,7 @@ function settleDispatchChainOnUserAction(taskId: string): void {
  * kickoff 失败 = 无执行驱动（半启动状态不可恢复）——与 executor
  * failQuietly 同语义转 failed，错误信息透出给 UI。
  *
- * 插件总闸（spec 2026-12-05-plugin-master-switch-agents §3.4，R20）：接待者所属插件在本工作空间
+ * 插件总闸（spec 2026-12-05-plugin-master-switch-agents §3.3 生效层，R20）：接待者所属插件在本工作空间
  * 已停用 → 在 startTask 之前拒绝（任务留在原状态、零副作用）；executor 对同一类行是原地等待。
  */
 export async function startTaskAndKickoff(
@@ -129,7 +129,7 @@ export async function startTaskAndKickoff(
  * transition paused→in_progress + kickoff 重注入执行会话 + broadcast/notify。
  */
 export async function resumePausedTask(id: string): Promise<TaskRow> {
-  // 插件总闸（spec 2026-12-05-plugin-master-switch-agents §3.4，R20）：接待者所属插件在本工作空间
+  // 插件总闸（spec 2026-12-05-plugin-master-switch-agents §3.3 生效层，R20）：接待者所属插件在本工作空间
   // 已停用 → transition 之前拒绝，任务留在 paused。任务行不存在时闸不抛，照旧是下方既有的报错
   assertTaskReceptionAvailable(getTask(id), '恢复');
   // K7-5 既有行为逐字节保持：transition + kickoff 重注入

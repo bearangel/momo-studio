@@ -29,7 +29,7 @@ import { logger } from '../logger';
 import { listWorkspaces } from '../workspace/crud';
 import { listSessionsByWorkspace } from '../storage/sessions/repo';
 import { listTasks } from '../storage/tasks/repo';
-import { listMembers, getAgentDefinition, listAgentDefinitions } from '../agent/agent-queries';
+import { listAvailableMembers, getAgentDefinition, listAgentDefinitions } from '../agent/agent-queries';
 import { listTeams } from '../agent/team';
 import { listRegistered } from '../mcp/host-manager';
 import { listInstalled } from '../skill/zip-uploader';
@@ -322,12 +322,12 @@ export class ViewServer {
    * view.workspace 组装（七字段——配置面与 snapshot-builder 查询域对齐）。
    * 名单排除（2026-12-05 插件总闸设计 §3.3(c)，R9）：所属插件在本工作空间已停用的插件智能体
    * 是「不可用的成员」——agentMembers 不列它；队长不可用的团队整队不列；其余团队的
-   * memberNames 只列可用成员的名字。判定不在这里另写：读成员行上现算的 unavailableReason
-   * （agent-queries 的 rowToMember → definition-availability）。
+   * memberNames 只列可用成员的名字。判定不在这里另写：可用成员清单取 agent-queries 的
+   * listAvailableMembers（过滤表达式只此一份；成员行上的 unavailableReason 由 rowToMember 现算）。
    * 节点快照（snapshot-builder）不走这条——它是配置面的忠实描述，照常列出。
    */
   private assembleWorkspace(workspaceId: string, workspaceName: string): ViewOverview {
-    const members = listMembers(workspaceId).filter((m) => (m.unavailableReason ?? null) === null);
+    const members = listAvailableMembers(workspaceId);
     const nameByInstance = new Map(members.map((m) => [m.instanceId, m.agentName]));
     const agentMembers = members.map((m) => {
       const def = getAgentDefinition(m.agentDefinitionId);

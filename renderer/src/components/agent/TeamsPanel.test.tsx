@@ -324,7 +324,7 @@ describe('TeamsPanel — 团队附加能力徽标（2026-12-01 团队作用域�
 describe('TeamsPanel — 插件总闸：不可用的成员与队长带「插件已停用」标记（Task 13，R6；管理面：保留并标）', () => {
   /** 形状 C 行内标记的类名（定值清单 §6a「样式：形状 C（同看板卡片）」，逐字） */
   const SHAPE_C_CLASS =
-    'inline-flex items-center whitespace-nowrap shrink-0 rounded px-1 py-[3px] text-[11px] leading-none text-status-warning bg-status-warning-tint';
+    'inline-flex items-center whitespace-nowrap shrink-0 rounded px-1 py-[3px] text-[11px] leading-none bg-status-warning-tint text-status-warning';
   const LEADER_CHIP_CLASS =
     'inline-flex items-center gap-1 text-xs px-2 py-0.5 rounded border border-accent-500/40 bg-surface-active text-accent-600 dark:text-accent-300';
   const MEMBER_CHIP_CLASS =

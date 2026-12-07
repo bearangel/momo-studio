@@ -108,9 +108,9 @@ describe('useTaskEntityNames', () => {
   });
 });
 
-// ═══ 插件总闸（spec 2026-12-05-plugin-master-switch-agents R10）：执行者是否不可用 ═══
+// ═══ 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6）：执行者是否不可用 ═══
 // 看板卡片 / 任务详情据它在执行者名字旁标「插件已停用」。判定经 lib/member-status 的 memberStatus。
-describe('useTaskEntityNames agentUnavailable（插件总闸 R10）', () => {
+describe('useTaskEntityNames agentUnavailable（插件总闸 R6）', () => {
   /** 不可用成员：所属插件在本工作空间停用——被挂起但保留 lastRunning = true（按 lastRunning 判会算成可用） */
   function mkUnavailableMember(instanceId: string, agentName: string): WorkspaceAgentMember {
     return { ...mkMember(instanceId, agentName), lastRunning: true, unavailableReason: 'plugin_disabled' };

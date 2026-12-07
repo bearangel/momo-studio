@@ -20,10 +20,14 @@
 // Mock 方式遵循 TypePageShell.test.tsx 既有形态：不 vi.mock ipc/client 模块，而是在
 // 真实 jsdom window 上装 window.api 属性——ipc.client 是真实 Proxy，组件经
 // ipc.agent.list 反查 custom agent def 走真通道（momo-test-rules：mock 收窄到 IPC 边界）。
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, within, act, waitFor } from '@testing-library/react';
 import { ResourceDetail } from './ResourceDetail';
 import type { AgentDefinition, ResourceItem, SkillContent } from '../../ipc/types';
+import { BADGE_TONE_CLASSES } from '../ui/Badge';
+import { cn } from '../../lib/cn';
 import { useUiStore } from '../../stores/ui.store';
 import { useProviderStore } from '../../stores/provider.store';
 import { useResourceStore } from '../../stores/resource.store';
@@ -460,13 +464,21 @@ describe('ResourceDetail — 插件在当前工作空间停用：「提供的能
     expect(screen.getAllByText(HINT_TEXT)).toHaveLength(1);
   });
 
-  it('提示行样式按预览定值 §8：外层类名逐字 + TriangleAlert（14px / 线宽 1.75 / 装饰性）', async () => {
+  // 整分支评审修复波（定值清单 §0「不在组件里重造状态色映射」）：提示行的 warning 档改引徽章同源常量
+  // BADGE_TONE_CLASSES.warning。类的**集合**与改前的字面量相同；cn 走 tailwind-merge，拼出来的串在
+  // 先后次序上与原字面量不同（底色类挪到文字大小之后）——逐字断言按新的串更新
+  it('提示行样式按预览定值 §8：外层类名逐字（= cn(布局类, BADGE_TONE_CLASSES.warning)）+ TriangleAlert（14px / 线宽 1.75 / 装饰性）', async () => {
     fullDetail();
     render(<ResourceDetail item={pluginRow(false)} onClose={vi.fn()} />);
     await screen.findByTestId('plugin-cap-mcp');
     const hint = screen.getByTestId('plugin-disabled-notice');
+    const NOTICE_CLASS =
+      'flex items-start gap-2 rounded-md border border-subtle px-2.5 py-1.5 text-xs bg-status-warning-tint text-status-warning';
+    expect(hint.className).toBe(NOTICE_CLASS);
+    // 引用关系本身：期望值从 BADGE_TONE_CLASSES 动态取——徽章的 warning 档改了这里自动跟随
+    //（实现若手抄副本，徽章一改即红）
     expect(hint.className).toBe(
-      'flex items-start gap-2 rounded-md border border-subtle bg-status-warning-tint px-2.5 py-1.5 text-xs text-status-warning',
+      cn('flex items-start gap-2 rounded-md border border-subtle px-2.5 py-1.5 text-xs', BADGE_TONE_CLASSES.warning),
     );
     const icon = hint.querySelector('svg');
     expect(icon).not.toBeNull();
@@ -475,6 +487,14 @@ describe('ResourceDetail — 插件在当前工作空间停用：「提供的能
     expect(icon?.getAttribute('stroke-width')).toBe('1.75');
     expect(icon?.getAttribute('aria-hidden')).toBe('true');
     expect(icon).toHaveClass('shrink-0', 'mt-px');
+  });
+
+  // 渲染结果分不出「引常量」与「抄字面量」——只能读源码锁（先例：本文件 / ResourceCard.test.tsx 的文案锁）
+  it('提示行的状态色不在组件里重造：ResourceDetail.tsx 引 BADGE_TONE_CLASSES.warning，源码里不写这对状态色字面量', () => {
+    const src = fs.readFileSync(path.resolve(__dirname, 'ResourceDetail.tsx'), 'utf-8');
+    expect(src).toContain('BADGE_TONE_CLASSES.warning,');
+    expect(src).not.toContain('bg-status-warning-tint');
+    expect(src).not.toContain('text-status-warning');
   });
 
   it('插件启用时没有提示行', async () => {

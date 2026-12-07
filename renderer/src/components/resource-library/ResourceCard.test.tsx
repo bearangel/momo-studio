@@ -17,6 +17,8 @@ import { describe, it, expect, vi } from 'vitest';
 import { render, screen, fireEvent, within } from '@testing-library/react';
 import { ResourceCard } from './ResourceCard';
 import type { ResourceItem } from '../../ipc/types';
+import { BADGE_TONE_CLASSES } from '../ui/Badge';
+import { cn } from '../../lib/cn';
 
 function mkItem(over: Partial<ResourceItem>): ResourceItem {
   return {
@@ -937,6 +939,21 @@ describe('ResourceCard 插件源卡片 + 来源插件停用（插件总闸 Task 
     expect(screen.getByText('插件已停用').className).toBe(
       'text-xs px-2 py-0.5 rounded-full bg-status-warning-tint text-status-warning',
     );
+  });
+
+  // 整分支评审修复波（定值清单 §0「不在组件里重造状态色映射」）：胶囊的 warning 档改引徽章同源常量
+  // BADGE_TONE_CLASSES.warning——这一处的类串与改前逐字相同（cn 不改这一次序），渲染结果分不出
+  // 「引常量」与「抄字面量」，所以除动态断言外另有读源码锁
+  it('胶囊的 warning 档引 BADGE_TONE_CLASSES.warning（徽章同源），卡片源码里不写这对状态色字面量', () => {
+    render(<ResourceCard item={pluginSource()} selected={false} onSelect={noop} />);
+    const capsule = screen.getByText('插件已停用');
+    // 引用关系本身：期望值从 BADGE_TONE_CLASSES 动态取——徽章的 warning 档改了这里自动跟随
+    expect(capsule.className).toBe(cn('text-xs px-2 py-0.5 rounded-full', BADGE_TONE_CLASSES.warning));
+    const src = fs.readFileSync(path.resolve(__dirname, 'ResourceCard.tsx'), 'utf-8');
+    expect(src).toContain("cn('text-xs px-2 py-0.5 rounded-full', BADGE_TONE_CLASSES.warning)");
+    // 只锁底色字面量：卡片里另有一处纯文字的 text-status-warning（插件自身卡的「已停用」，不在统一配色范围），
+    // 而这一对 token 的任何字面量写法都少不了底色类
+    expect(src).not.toContain('bg-status-warning-tint');
   });
 
   // 文案是常量还是字面量，渲染结果一模一样——只能读源码锁（先例 RemoteViewPane.test.tsx「断言 7」）

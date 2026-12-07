@@ -5,7 +5,7 @@
 // 真相源）。workspaceId 由桥的主进程侧从 spawn 上下文注入，本层入参不含
 // workspaceId——子进程不可伪造归属。
 import { createCustomDef, addMember, generateAgentUserId, updateAgentDefinition, reconfigureRunningInstancesByDefinition } from './crud';
-import { listAgentDefinitions, getAgentDefinition, listMembers, getMemberByInstanceId } from './agent-queries';
+import { listAgentDefinitions, getAgentDefinition, listMembers, listAvailableMembers, getMemberByInstanceId } from './agent-queries';
 import { mergeCapabilities, readAllocationLayer, readAssignmentDeltas, union, subtract, type MergedCapabilities } from './capability-merger';
 import { setAssignmentDeltas } from './assignment-capabilities';
 import { applyCapabilityDelta, hasCapabilityAdditions, type CapabilityDeltaInput } from './resource-ops-delta';
@@ -19,9 +19,11 @@ import type { ModelKind } from '../llm/provider-presets';
 import { getGlobalSettings } from '../settings/crud';
 import { parseAgentManifest } from './manifest-parser';
 import { createTeam, listTeams } from './team';
-// 插件总闸的入口拒绝（2026-12-05 插件总闸覆盖插件智能体）：addMember / createTeam 两个 op 对
-// 所属插件在本工作空间已停用的插件智能体先拒——叶子模块，只依赖 plugin/registry 与 storage/db
-import { AgentUnavailableError, agentUnavailableReason, memberUnavailableReason } from './definition-availability';
+// 插件总闸（2026-12-05 插件总闸覆盖插件智能体）：名单排除按判定函数现判（resource_list 的 agents 段）；
+// addMember / createTeam 两个 op 的入口闸与界面入口（agent/ipc.handlers.ts）是同一份实现——
+// assertDefJoinable / assertTeamEntrantsAvailable（availability-gates，文案逐字只此一处）
+import { agentUnavailableReason } from './definition-availability';
+import { assertDefJoinable, assertTeamEntrantsAvailable } from './availability-gates';
 import {
   getSkillsDir,
   listInstalled as listInstalledSkills,
@@ -389,9 +391,9 @@ function opList(typeFilter: unknown, workspaceId: string): ResourceListResult {
       }));
   }
   if (need('members')) {
-    // 成员行自带现算的 unavailableReason（agent-queries 的 rowToMember；listMembers 只回本工作空间的成员）
-    result.members = listMembers(workspaceId)
-      .filter((m) => (m.unavailableReason ?? null) === null)
+    // 只列可用成员（listAvailableMembers——可用性过滤表达式只此一份；成员行自带现算的 unavailableReason，
+    // listMembers 只回本工作空间的成员）
+    result.members = listAvailableMembers(workspaceId)
       .map((m) => ({
         instanceId: m.instanceId, definitionId: m.agentDefinitionId,
         name: m.agentName, running: m.lastRunning,
@@ -975,10 +977,8 @@ async function opAddMember(
   if (!def) throw new Error(`未找到 agent 定义: ${key}（可先 resource_list 查询真实 id/slug）`);
   // 插件总闸的入口拒绝：所属插件在本工作空间已停用的插件智能体加不进来，成员行零写入。放在
   // 幂等返回之前——「已是成员」也不返回既有成员：它在这个工作空间用不了，照拒。与界面入口
-  //（agent:addMember）同一句文案；服务层原语 addMember 本身不加闸（R3）
-  if (agentUnavailableReason(def.id, workspaceId) !== null) {
-    throw new AgentUnavailableError(`所属插件在本工作空间已停用，无法加入：「${def.name}」`);
-  }
+  //（agent:addMember）同一句文案（assertDefJoinable，唯一实现）；服务层原语 addMember 本身不加闸（R3）
+  assertDefJoinable(def, workspaceId);
   const existing = listMembers(workspaceId).find((m) => m.agentDefinitionId === def.id);
   if (existing) return { instanceId: existing.instanceId, agentName: existing.agentName };
   const member = await addMember(workspaceId, def.id, generateAgentUserId(def.slug));
@@ -1442,14 +1442,9 @@ function opCreateTeam(a: Record<string, unknown>, workspaceId: string): CreateTe
   const memberInstanceIds = strArray(a['memberInstanceIds'], 'memberInstanceIds');
   const leaderInstanceId = str(a['leaderInstanceId'], 'leaderInstanceId');
   // 插件总闸的入口拒绝：成员与队长里有不可用的就整笔拒绝（队长也算成员，团队与成员关系零写入）。
-  // 与界面入口（team:create）同一句文案；服务层原语 createTeam 本身不加闸（R3）。显示名取成员行
-  // JOIN 出来的定义名，取不到（外键下不会发生）时写「该智能体」
-  for (const instanceId of [...memberInstanceIds, leaderInstanceId]) {
-    if (memberUnavailableReason(instanceId) === null) continue;
-    throw new AgentUnavailableError(
-      `「${getMemberByInstanceId(instanceId)?.agentName ?? '该智能体'}」所属插件在本工作空间已停用，不能加入团队或设为队长`,
-    );
-  }
+  // 与界面入口（team:create）同一句文案（assertTeamEntrantsAvailable，唯一实现）；服务层原语 createTeam
+  // 本身不加闸（R3）
+  assertTeamEntrantsAvailable([...memberInstanceIds, leaderInstanceId]);
   const team = createTeam(workspaceId, name, icon, memberInstanceIds, leaderInstanceId);
   return { teamId: team.id, name: team.name, memberCount: team.members.length };
 }

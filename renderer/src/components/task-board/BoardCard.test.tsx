@@ -11,7 +11,7 @@
 //     成功即本地剔除 / 失败 toast）；可编辑态（draft/pending，isEditableStatus
 //     单源）出「编辑」打开内嵌 EditTaskDialog；执行管线中间态无编辑无归档；
 //     全状态首位「顶置/取消顶置」（迁移 050，调 task.store.pin 乐观更新）
-//   - 插件总闸（spec 2026-12-05 R10）：执行者所属插件在本工作空间停用 → 名字旁带
+//   - 插件总闸（spec 2026-12-05 R6）：执行者所属插件在本工作空间停用 → 名字旁带
 //     「插件已停用」行内标记（管理 / 展示面：保留并标）
 // mock 边界对齐 TaskCard.test：仅 mock IPC（window.api），store 用真实实现。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
@@ -627,10 +627,10 @@ describe('BoardCard 失败 errorMessage 行（v2 生命周期）', () => {
   });
 });
 
-// ═══ 插件总闸（spec 2026-12-05-plugin-master-switch-agents R10）：执行者标记（管理 / 展示面）═══
+// ═══ 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6）：执行者标记（管理 / 展示面）═══
 // 执行者所属插件在本工作空间停用 → 名字旁带「插件已停用」行内标记（UnavailableMemberTag，形状 C）；
 // 图标、整行字号、卡片本体都不变。
-describe('BoardCard 执行者不可用标记（插件总闸 R10）', () => {
+describe('BoardCard 执行者不可用标记（插件总闸 R6）', () => {
   /** 成员清单行；unavailable = 所属插件在本工作空间停用（被挂起但保留 lastRunning = true） */
   function mkMember(instanceId: string, agentName: string, unavailable = false): WorkspaceAgentMember {
     return {
@@ -682,7 +682,7 @@ describe('BoardCard 执行者不可用标记（插件总闸 R10）', () => {
     const tag = within(item).getByText('插件已停用');
     expect(nameTextNode(item).compareDocumentPosition(tag) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(tag.className).toBe(
-      'inline-flex items-center whitespace-nowrap shrink-0 rounded px-1 py-[3px] text-[11px] leading-none text-status-warning bg-status-warning-tint',
+      'inline-flex items-center whitespace-nowrap shrink-0 rounded px-1 py-[3px] text-[11px] leading-none bg-status-warning-tint text-status-warning',
     );
     // 标记自身不带图标
     expect(tag.querySelector('svg')).toBeNull();

@@ -12,7 +12,17 @@
 //
 // 保真度（momo-test-rules）：mock 只覆盖 DB/keychain/runtime 进程边界；
 // mock 产出的 instanceId / agentUserId 用自增序号保证唯一（消费方去重语义不误杀）。
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+//
+// 插件总闸的入口闸在本文件走**真实库**（整分支评审修复波）：团队三个入口的闸
+// （availability-gates.assertTeamEntrantsAvailable → definition-availability.memberUnavailableReason）
+// 不经 crud，直接读成员表——crud 替身拦不住它。此前本文件既没跑迁移也没关库，闸靠「成员表不存在
+// → null」的静默分支保持绿（那条分支只该服务没跑迁移的测试库）。现在每个用例一个跑完迁移的临时库、
+// 用完关库：团队用例里的成员行不存在 → 走的是生产的「成员行不存在 → null」；文末另有一条正例锁住
+// 「成员在且不可用 → 真的被闸拒」，删掉迁移那条就红。
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 // vi.hoisted：vi.mock 工厂提升到 import 之前，可变桩需在此声明
 const {
@@ -149,6 +159,15 @@ vi.mock('../../src/main/agent/manifest-parser', () => ({
 }));
 
 import { registerAgentHandlers } from '../../src/main/agent/ipc.handlers';
+import { closeDb, runMigrations, tableExists } from '../../src/main/storage/db';
+import { AgentUnavailableError } from '../../src/main/agent/definition-availability';
+import {
+  AV,
+  disablePluginIn,
+  seedMember,
+  seedPluginAgentDef,
+  seedWorkspaces,
+} from './availability-fixture';
 
 /** 最小可用 def fixture（modelProviderId 已配置） */
 const DEF = {
@@ -164,7 +183,12 @@ const WORKSPACE = {
   defaultAgentInstanceId: null,
 } as const;
 
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-ipc-handlers-'));
+
 beforeEach(() => {
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  process.env.AP_USER_DATA_DIR = tmpRoot;
+  runMigrations();
   ipcHandlers.clear();
   Object.values(crudMocks).forEach((m) => m.mockClear());
   Object.values(teamMocks).forEach((m) => m.mockClear());
@@ -176,6 +200,12 @@ beforeEach(() => {
   Object.values(builtinMocks).forEach((m) => m.mockClear());
   Object.values(capsMocks).forEach((m) => m.mockClear());
   registerAgentHandlers();
+});
+
+afterEach(() => {
+  closeDb();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  delete process.env.AP_USER_DATA_DIR;
 });
 
 describe('通道注册面（spec §5）', () => {
@@ -408,6 +438,27 @@ describe('team: 通道（spec §4.2 委托）', () => {
   it('team:addMember 委托 addTeamMember(teamId, instanceId)', async () => {
     await ipcHandlers.get('team:addMember')!({} as never, 'team-1', 'inst-c');
     expect(teamMocks.addTeamMember).toHaveBeenCalledWith('team-1', 'inst-c');
+  });
+
+  // 插件总闸的入口闸在本文件走真实库（见文件头）：成员行在、所属插件在本工作空间已停用 → 闸真的拒。
+  // 这条同时是「本文件不再依赖『成员表不存在 → null』静默分支」的锁——没有迁移时成员表不存在、
+  // memberUnavailableReason 静默返回 null，handler 会放行到 teamMocks.addTeamMember，这里就红
+  it('team:addMember 的成员所属插件在本工作空间已停用（成员行在、表也在）→ 入口闸拒绝（文案逐字），addTeamMember 未被调', async () => {
+    // 前提自检：成员表在（跑过迁移），不是靠「表不存在 → null」的静默分支
+    expect(tableExists('workspace_agent_members')).toBe(true);
+    seedWorkspaces([WORKSPACE.id]);
+    disablePluginIn(WORKSPACE.id);
+    seedPluginAgentDef(); // plugin:pg:x，名字 X
+    seedMember('inst-pg', WORKSPACE.id, AV.pluginDef);
+
+    const call = ipcHandlers.get('team:addMember')!({} as never, 'team-1', 'inst-pg');
+    await expect(call).rejects.toBeInstanceOf(AgentUnavailableError);
+    // toHaveProperty 做全等比较（toThrow(字符串) 只做子串匹配）
+    await expect(call).rejects.toHaveProperty(
+      'message',
+      '「X」所属插件在本工作空间已停用，不能加入团队或设为队长',
+    );
+    expect(teamMocks.addTeamMember).not.toHaveBeenCalled();
   });
 
   it('team:removeMember 委托 removeTeamMember；leader 守卫错误传播', async () => {

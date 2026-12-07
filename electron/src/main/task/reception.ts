@@ -1,11 +1,11 @@
 // electron/src/main/task/reception.ts
 //
 // 任务接待者判定（计划 2026-12-05-plugin-master-switch-agents Task 6；设计
-// docs/specs/2026-12-05-plugin-master-switch-agents-design.md §3.4，R17 / R20 / U5）。
+// docs/specs/2026-12-05-plugin-master-switch-agents-design.md §3.3 生效层，R17 / R20 / U5）。
 //
 // 取舍一句话：「任务的接待者所属插件在本工作空间已停用时——执行器原地等待，手动启动 / 恢复先拒绝」。
 //
-// 接待者三选一（设计 §3.4 的定义；按次序取第一个解析得出来的）：
+// 接待者三选一（设计 §3.3 生效层 (e) 的定义；按次序取第一个解析得出来的）：
 //   1. 指派成员（tasks.assignee_agent_id）——kickoff @ 的对象，新建执行会话时标 is_leader
 //      （starter.createNewTaskRoom）。指派了但成员行不在 → null：不落到团队 / 会话，交给既有的
 //      「指派 agent 已不在工作空间」

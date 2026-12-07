@@ -18,8 +18,12 @@
 // 禁用，编辑 / 移出照常。在线 / 不可用一律经 lib/member-status 判（被挂起的成员仍保留
 // lastRunning = true，夹具照此造，才能杀死「仍按 lastRunning 判」的变异）。
 import { describe, it, expect, beforeEach, afterEach, vi, type MockInstance } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
 import type { AgentDefinition, Team, Workspace, WorkspaceAgentMember } from '../../ipc/types';
+import { BADGE_TONE_CLASSES } from '../ui/Badge';
+import { cn } from '../../lib/cn';
 
 // ---- 子弹窗桩：占位渲染 + 暴露 onClose 触发点 ----
 const editDialogMock = vi.fn();
@@ -417,6 +421,22 @@ describe('MembersPanel — 插件总闸：不可用成员卡片（Task 13，R6�
     // lastRunning 仍是 true 的成员不再显示成「运行中」
     expect(screen.queryByText('运行中')).not.toBeInTheDocument();
     expect(screen.queryByText('已停止')).not.toBeInTheDocument();
+  });
+
+  // 整分支评审修复波（定值清单 §0「不在组件里重造状态色映射」）：胶囊的 warning 档改引徽章同源常量
+  // BADGE_TONE_CLASSES.warning——这一处的类串与改前逐字相同（cn 不改这一次序），渲染结果分不出
+  // 「引常量」与「抄字面量」，所以除动态断言外另有读源码锁
+  it('状态胶囊的 warning 档引 BADGE_TONE_CLASSES.warning（徽章同源），组件源码里不写这对状态色字面量', async () => {
+    await renderLoaded();
+    const pill = within(cardOf('导航员')).getByText('插件已停用');
+    // 引用关系本身：期望值从 BADGE_TONE_CLASSES 动态取——徽章的 warning 档改了这里自动跟随
+    expect(pill.className).toBe(
+      cn('inline-flex shrink-0 items-center gap-1 rounded-full px-[7px] py-px text-[11px]', BADGE_TONE_CLASSES.warning),
+    );
+    const src = fs.readFileSync(path.resolve(__dirname, 'MembersPanel.tsx'), 'utf-8');
+    expect(src).toMatch(/isUnavailable\s*\?\s*BADGE_TONE_CLASSES\.warning/);
+    expect(src).not.toContain('bg-status-warning-tint');
+    expect(src).not.toContain('text-status-warning');
   });
 
   it('启动 / 停止按钮不在 DOM（不是禁用）；「设为默认」渲染并 disabled，类名 = CARD_OP_BTN + disabled:*', async () => {

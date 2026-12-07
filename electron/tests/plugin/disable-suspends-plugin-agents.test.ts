@@ -15,7 +15,9 @@
 //     - 单个成员挂起失败不阻断其余步骤（warn 留痕、继续）
 //     - 末尾会话列表广播一次（成员全部不可用的会话变只读，界面要重读）
 //   启用——{ pluginAgents: 'release' } 与安装 / 重装：notifyExecutor（放行原地等待的看板任务）
-//     + 会话列表广播，各一次
+//     + 会话列表广播，各一次；正在跑的插件智能体成员**不被挂起**（阶段零只属停用方向）
+//   方向互斥的两面都要咬住（整分支评审修复波）：停用方向不调 notifyExecutor、启用方向不挂起——
+//     两个方向都造出「对方才该动」的状态（在跑的插件智能体成员 / 等待放行的时机）
 //   不传 pluginAgents（重载路径）：不挂起、不放行、不广播
 //   三条路径共用的阶段二只重配置**可用**的在线成员（lastRunning && unavailableReason == null）——
 //     重载别的插件时，工作空间里别的已停用插件的成员不进重配置循环
@@ -322,6 +324,33 @@ describe('停用方向：rebuildWorkspaceRuntimes({ pluginAgents: "suspend" })',
 
     // ⑤ 末尾会话列表广播一次（成员全部不可用的会话变只读，界面要重读）
     expect(listChangedCount()).toBe(1);
+
+    // ⑥ 不放行：notifyExecutor 恰好一次，且那一次来自「在跑任务转 paused」的既有联动
+    //（pauseRunningTasksForAgent 真的暂停了任务才触发调度重评估，runtime-registry），不是放行——
+    // 来源用调用次序钉住：它发生在「挂起完成」日志之前（挂起这一步的内部）；收尾若对两个方向都
+    // 放行，会多出一次、且落在挂起完成之后
+    expect(notifySpy).toHaveBeenCalledTimes(1);
+    const doneLogIdx = vi.mocked(logger.info).mock.calls.findIndex(([msg]) => msg === SUSPEND_DONE_LOG);
+    expect(doneLogIdx).toBeGreaterThanOrEqual(0);
+    expect(notifySpy.mock.invocationCallOrder[0]!).toBeLessThan(
+      vi.mocked(logger.info).mock.invocationCallOrder[doneLogIdx]!,
+    );
+  });
+
+  // 整分支评审修复波（Task 9 评审的点名校验）：停用方向不放行。主用例里在跑任务转 paused 会经既有
+  // 联动调一次 notifyExecutor，分不出「放行」——这里让插件智能体成员有在册运行时、名下没有在跑任务：
+  // 挂起之后 notifyExecutor 零调用（把收尾改成两个方向都放行 → 红）
+  it('停用方向不放行：插件智能体成员有在册运行时、名下没有在跑任务 → 挂起之后 notifyExecutor 零调用', async () => {
+    const pg = await startRuntime(AV.instOn, AV.pluginDef, WS);
+    pluginKeys = [pg.key];
+
+    setPluginEnabled(AV.pluginId, WS, false);
+    await rebuildWorkspaceRuntimes(AV.pluginId, WS, { pluginAgents: 'suspend' });
+
+    expect(agentRunners.has(pg.key)).toBe(false); // 挂起确实发生了
+    expect(lastRunningOf(AV.instOn)).toBe(1);
+    expect(notifySpy).not.toHaveBeenCalled();
+    expect(listChangedCount()).toBe(1);
   });
 
   it('挂起失败的成员（不可用却仍在册）不被重配置循环触达：留一条挂起失败的 warn，不叠「下一轮自愈」的重配置 warn；失效池、普通成员重配置与广播照常', async () => {
@@ -380,24 +409,42 @@ describe('停用方向：rebuildWorkspaceRuntimes({ pluginAgents: "suspend" })',
 });
 
 describe('启用方向：rebuildWorkspaceRuntimes({ pluginAgents: "release" }) 与 releasePluginAgents', () => {
-  it('release：notifyExecutor 与会话列表广播各一次（放行原地等待的看板任务）；在线成员照常重配置、不失效池', async () => {
-    // ws-off：插件此前停用——插件智能体成员 inst-off 没有运行时（被挂起过），在线意图仍是 1
+  // 整分支评审修复波（Task 9 评审的点名校验）：这条原先在「插件智能体成员既无运行时也无在跑任务」的
+  // 状态下断言——把阶段零改成 suspend / release 都执行，用例照样绿，方向互斥没有被咬住。启用方向
+  // 也会落在「插件智能体成员带着在册运行时与在跑任务」的时刻（已启用的插件再走一次启用——启停 /
+  // 镜像启停同步；安装链在成员运行期间放行），所以先让 inst-off 真跑起来、名下有一条在跑任务。
+  it('release：notifyExecutor 与会话列表广播各一次（放行原地等待的看板任务）；在线成员照常重配置、不失效池；正在跑的插件智能体成员不被挂起', async () => {
+    // ws-off：夹具里插件停用。先启用插件、让 inst-off（插件自带的智能体）注册得上并真跑起来
+    setPluginEnabled(AV.pluginId, AV.wsOff, true);
+    const pg = await startRuntime(AV.instOff, AV.pluginDef, AV.wsOff);
+    const pgRunnerBefore = agentRunners.get(pg.key);
+    const pgPoolBefore = agentWarmPools.get(pg.key);
+    const taskId = seedInProgressTask('T-release-keeps-running', AV.instOff, AV.wsOff);
     const cust = await startRuntime(AV.instCust, AV.customDef, AV.wsOff);
     const runnerBefore = agentRunners.get(cust.key);
-    setPluginEnabled(AV.pluginId, AV.wsOff, true);
+    vi.mocked(logger.info).mockClear(); // 只看启用这一步的日志
 
     mark();
     await rebuildWorkspaceRuntimes(AV.pluginId, AV.wsOff, { pluginAgents: 'release' });
     spawnSeen = null;
 
+    // 没被挂起（阶段零只属停用方向）：运行时仍在册——runner / pool 是原对象、作用域还在；
+    // 在跑任务仍是 in_progress（没转 paused）；在线意图不动；没有挂起完成的日志
+    expect(agentRunners.get(pg.key)).toBe(pgRunnerBefore);
+    expect(agentWarmPools.get(pg.key)).toBe(pgPoolBefore);
+    expect(liveScopesOfMember(AV.instOff)).toEqual([baseScope(AV.instOff)]);
+    expect(getTask(taskId)).toMatchObject({ status: 'in_progress' });
+    expect(lastRunningOf(AV.instOff)).toBe(1);
+    expect(vi.mocked(logger.info)).not.toHaveBeenCalledWith(SUSPEND_DONE_LOG, expect.anything());
+
     expect(notifySpy).toHaveBeenCalledTimes(1);
     expect(listChangedCount()).toBe(1);
     // 启用方向不失效池（无旧连接可断）
     expect(vi.mocked(stopMcp)).not.toHaveBeenCalled();
-    // 在线成员照常重配置（立即拿到新插件工具 / MCP）：runner 是原对象，新代际已孵出
+    // 在线成员照常重配置（立即拿到新插件工具 / MCP）：runner 是原对象，新代际已孵出——
+    // 普通成员与（此刻可用的）插件智能体成员一样
     expect(agentRunners.get(cust.key)).toBe(runnerBefore);
-    expect(spawnedSince()).toContain(AV.instCust);
-    expect(lastRunningOf(AV.instOff)).toBe(1);
+    expect(spawnedSince()).toEqual(expect.arrayContaining([AV.instCust, AV.instOff]));
   });
 
   it('releasePluginAgents：notifyExecutor 与会话列表广播各一次——一次调用只广播一次', () => {
