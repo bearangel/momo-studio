@@ -3,7 +3,7 @@
 //   - 在线/离线 badge 经 lib/member-status 三态判定（插件总闸 Task 14 前直接读 lastRunning）
 //   - leader 成员显示 Leader 徽标（isLeader；v2.1 P2 Task 13 👑 emoji 改 lucide-react Crown）
 //   - 成员图标与名称来自三表 JOIN（iconEmoji / agentName）
-//   - 插件总闸（spec 2026-12-05 R10）：所属插件在本工作空间停用的成员被挂起但保留在侧栏
+//   - 插件总闸（spec 2026-12-05 R6）：所属插件在本工作空间停用的成员被挂起但保留在侧栏
 //     （管理面：保留并标），徽标换成「插件已停用」（Badge 的 warning 档）——不是在线 / 离线
 import { describe, it, expect, vi, afterEach } from 'vitest';
 import { render, screen, within } from '@testing-library/react';
@@ -71,10 +71,10 @@ describe('MembersPanel 在线/离线标签', () => {
   });
 });
 
-// ═══ 插件总闸（spec 2026-12-05-plugin-master-switch-agents R10）：会话成员侧栏是管理面 ═══
+// ═══ 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6）：会话成员侧栏是管理面 ═══
 // 不可用成员保留在侧栏、徽标换成「插件已停用」。夹具的不可用成员 lastRunning 仍是 true
 // （被挂起的成员保留在线意图，插件重新启用后原样恢复）——只读 lastRunning 会把它显示成「在线」。
-describe('MembersPanel 不可用成员（插件总闸 R10：保留并标「插件已停用」）', () => {
+describe('MembersPanel 不可用成员（插件总闸 R6：保留并标「插件已停用」）', () => {
   const baseline = [...mockMembers];
 
   afterEach(() => {

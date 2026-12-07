@@ -1,7 +1,7 @@
 {
   "name": "momo-studio-renderer",
   "private": true,
-  "version": "2.1.0-alpha.90",
+  "version": "2.1.0-alpha.91",
   "type": "module",
   "scripts": {
     "dev": "vite",

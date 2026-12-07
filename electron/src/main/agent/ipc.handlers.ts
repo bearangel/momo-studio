@@ -110,7 +110,7 @@ export async function removeAgentMember(instanceId: string): Promise<RemoveMembe
   return result;
 }
 
-/**
+/*
  * 加入工作空间 / 团队入口的闸（设计 2026-12-05-plugin-master-switch-agents §3.3(b)）：
  * assertDefJoinable（「无法加入」那句，agent:addMember / agent:assign）与 assertTeamEntrantsAvailable
  * （「不能加入团队或设为队长」那句，team:create / team:addMember / team:setLeader）的实现在

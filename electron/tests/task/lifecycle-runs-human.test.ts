@@ -549,7 +549,7 @@ describe('2b) 一回合双问：答其一保持等人体，答其二才恢复', 
 });
 
 // ── 9) 插件总闸：答复的投递目标（会话队长）所属插件在本工作空间已停用 → 落账之前拒绝（计划
-// 2026-12-05-plugin-master-switch-agents Task 6；设计 §3.4，R17 / U5）──
+// 2026-12-05-plugin-master-switch-agents Task 6；设计 §3.3，R17 / U5）──
 // 语义：answerHuman 在 tryAnswer 之前判会话队长的可用性——不可用即抛 AgentUnavailableError，三类请求
 // （question / manual_action / tool_gate）一律生效：请求保持 pending、任务 / run 不恢复、零 system
 // 消息、零投递，tool_gate 的消费回调也不触发。acceptance 更前面就被既有守卫拒绝（见 5)）。

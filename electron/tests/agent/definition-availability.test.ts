@@ -1,7 +1,7 @@
 // electron/tests/agent/definition-availability.test.ts
 //
 // 插件智能体可用性判定——回归锁（计划 2026-12-05-plugin-master-switch-agents Task 1；
-// 设计 docs/specs/2026-12-05-plugin-master-switch-agents-design.md §3.2 契约 / §3.4 判定）。
+// 设计 docs/specs/2026-12-05-plugin-master-switch-agents-design.md §3.1 判定 / §3.2 契约）。
 //
 // 锁五件事：
 //   1) 判定函数：插件智能体在插件启用的工作空间可用、停用的工作空间不可用；非插件定义恒可用；

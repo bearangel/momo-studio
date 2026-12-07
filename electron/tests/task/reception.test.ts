@@ -1,7 +1,7 @@
 // electron/tests/task/reception.test.ts
 //
 // 任务接待者判定回归锁（计划 2026-12-05-plugin-master-switch-agents Task 6；设计
-// docs/specs/2026-12-05-plugin-master-switch-agents-design.md §3.4，R17 / R20 / U5）。
+// docs/specs/2026-12-05-plugin-master-switch-agents-design.md §3.3，R17 / R20 / U5）。
 //
 // 锁四件事（task/reception.ts 是叶子模块——只读库、不写任何状态；生产实现零 mock）：
 //   - taskReception：接待者三选一（指派成员 → 目标团队的队长 → 目标会话的队长），都没有 → null

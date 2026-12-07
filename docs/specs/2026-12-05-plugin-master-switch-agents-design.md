@@ -1,6 +1,6 @@
 # 2026-12-05 插件总闸覆盖插件智能体（附：资源库随工作空间切换）设计
 
-> 状态：**已实施**（实施完成 2026-12-06，分支 `feat/plugin-master-switch-agents`；代码提交 `3e8fd2e9` … `69c42591`，提交范围以 `git log 6105bde2..HEAD` 为准——其前一条 `8d8fa5ea` 是设计与计划本身的文档提交。批准的来龙去脉：用户 2026-12-05 批准设计并指示开始实施；brainstorming 对话定稿于同日——用户选定「插件智能体与 MCP / 技能同等对待」与做法「标记 + 动作闸」）。实施计划：`docs/plans/2026-12-05-plugin-master-switch-agents.md`。真机验收 42 个测试点（pass 37 / fail 2 / n-a 3；fail 的两条一条已修、一条记为已知限制），报告 `.omo/qa-reports/2026-12-05-plugin-master-switch-agents/report.md`——该目录 gitignored，随 worktree。实施期修订见文末附录 A，已知限制见附录 B。
+> 状态：**已实施**（实施完成 2026-12-06，分支 `feat/plugin-master-switch-agents`；代码提交 `3e8fd2e9` … `12ce6da6`，提交范围以 `git log 6105bde2..HEAD` 为准——其前一条 `8d8fa5ea` 是设计与计划本身的文档提交。批准的来龙去脉：用户 2026-12-05 批准设计并指示开始实施；brainstorming 对话定稿于同日——用户选定「插件智能体与 MCP / 技能同等对待」与做法「标记 + 动作闸」）。实施计划：`docs/plans/2026-12-05-plugin-master-switch-agents.md`。真机验收 42 个测试点（pass 37 / fail 2 / n-a 3；fail 的两条一条已修、一条记为已知限制），报告 `.omo/qa-reports/2026-12-05-plugin-master-switch-agents/report.md`——该目录 gitignored，随 worktree。实施期修订见文末附录 A，已知限制见附录 B。
 > 独立评审（实施者检查，2026-12-05）提出 5 个问题，已回填为设计者裁定 R16–R21、矩阵行 44–49 与 §5 的已知限制；它指出的 4 处事实偏差（加入入口是 `agent:addMember`、`agent:list` 有第三个不带工作空间的调用点、启用的第三个写入点、行 43 的锚点）已就地改正。
 > 上游：`2026-10-21-plugin-scoped-activation-design.md`（插件按工作空间激活）。本设计把它的「总闸」从 MCP / 工具 / 技能 / 面板 / 服务 / 配置扩展到**插件自带的智能体**；10-21 设计的其余部分不变，落地后在它的 §2 就地加注〔2026-12-07 已加注〕。
 > 文中「用户裁定」= 用户明确决定；「设计者裁定」= 设计者替用户决定，用户可否决。裁定编号见 §9，做法取舍见 §10。

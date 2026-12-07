@@ -353,7 +353,7 @@ describe('startTaskAndKickoff blocked 派发闸（M3.3）', () => {
 });
 
 // ── 插件总闸：接待者所属插件在本工作空间已停用 → 启动 / 恢复在改状态之前拒绝（计划
-// 2026-12-05-plugin-master-switch-agents Task 6；设计 §3.4，R20 / U5）──
+// 2026-12-05-plugin-master-switch-agents Task 6；设计 §3.3，R20 / U5）──
 // 语义：接待者（指派成员 / 目标团队队长 / 目标会话队长）不可用时 startTaskAndKickoff /
 // resumePausedTask 在任何状态写入之前抛 AgentUnavailableError——任务留在原状态（assigned /
 // paused）、零 kickoff、无执行会话；插件启用后同一个任务照常启动 / 恢复（判定每次现算）。
