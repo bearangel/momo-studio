@@ -315,8 +315,11 @@ const NEXT_RUN_MAX_DAYS = 366 * 5 + 2;
  * 算法：从 from 所在的本地日期起逐日向后——本地日期运算（`new Date(年, 月, 日+1)`
  * 的规范化翻月翻年），不做毫秒累加 24 小时，避免夏令时日的整点偏移。某天是否
  * 匹配：先看月字段；再看日——日与周都不是 `*` 时任一匹配即算（cron 语义取
- * 「或」），否则看被限制的那一个，都是 `*` 则每天匹配。匹配日里按小时升序 ×
- * 分钟升序遍历，取第一个严格大于 from 的 `new Date(年, 月, 日, 时, 分)`。
+ * 「或」），否则看被限制的那一个，都是 `*` 则每天匹配。匹配日里遍历分钟集合 ×
+ * 小时集合的**全部**候选，取严格大于 from 的**最小**时间戳——不能按升序取首个
+ * 命中：夏令时半小时换挡的时区里钟面 → 时刻的映射不单调（如豪勋爵岛 2026-10-04
+ * 02:29 映射 15:59Z、02:30 映射 15:30Z），升序首个命中会跳过早一次。候选至多
+ * minutes × hours ≤ 1440 个，代价可忽略。
  *
  * 夏令时（2026-12-07 实测，Electron node 模式 / V8）：不存在的钟面时刻（春季
  * 缺口）由 Date 构造顺延为缺口后的时刻；重复出现的钟面时刻（秋季重叠）默认取
@@ -341,13 +344,15 @@ export function nextCronRun(from: number, expression: string): number | null {
       const dowOk = daysOfWeek === null || daysOfWeek.includes(new Date(year, month, day).getDay());
       const dayOk = daysOfMonth !== null && daysOfWeek !== null ? domOk || dowOk : domOk && dowOk;
       if (dayOk) {
-        // 小时升序 × 分钟升序，第一个严格晚于 from 的钟面时刻
+        // 全部候选取严格晚于 from 的最小值（升序首个命中会在换挡区跳过早一次）
+        let best: number | null = null;
         for (const hour of hours) {
           for (const minute of minutes) {
             const at = new Date(year, month, day, hour, minute).getTime();
-            if (at > from) return at;
+            if (at > from && (best === null || at < best)) best = at;
           }
         }
+        if (best !== null) return best;
       }
     }
     // 推进到下一天（本地日期运算；翻月翻年由 Date 规范化处理）

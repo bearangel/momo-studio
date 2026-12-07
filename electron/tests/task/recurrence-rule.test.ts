@@ -133,12 +133,18 @@ describe('nextCronRun / parseRecurrenceRule / nextRecurrenceRuns（设计 R3）'
   it('每分钟的规则与 5 年无解', () => {
     expect(nextCronRun(at(2026, 12, 7, 8, 30), '* * * * *')).toBe(at(2026, 12, 7, 8, 31));
     expect(nextCronRun(at(2026, 1, 1), '0 0 31 2 *')).toBeNull();
+    expect(nextCronRun(NaN, '0 9 * * *')).toBeNull(); // from 非有限数
   });
   it('nextRecurrenceRuns：cron 接连取几个；间隔从 from 起算；非法为空', () => {
     expect(nextRecurrenceRuns('cron:0 9 * * 1-5', at(2026, 12, 11, 10), 3))
       .toEqual([at(2026, 12, 14, 9), at(2026, 12, 15, 9), at(2026, 12, 16, 9)]);
     expect(nextRecurrenceRuns('every:30m', 1000, 2)).toEqual([1000 + 30 * 60_000, 1000 + 60 * 60_000]);
     expect(nextRecurrenceRuns('???', 1000, 2)).toEqual([]);
+    // 控制会话点名的守卫：count 非正整数 / from 非有限数一律空数组
+    expect(nextRecurrenceRuns('every:30m', 1000, 0)).toEqual([]);
+    expect(nextRecurrenceRuns('every:30m', 1000, 1.5)).toEqual([]);
+    expect(nextRecurrenceRuns('every:30m', 1000, NaN)).toEqual([]);
+    expect(nextRecurrenceRuns('every:30m', NaN, 2)).toEqual([]);
   });
   it('parseRecurrenceRule：三族 + 旧编码换算', () => {
     expect(parseRecurrenceRule('every:30m')).toEqual({ family: 'interval', everyN: 30, unit: 'm' });
@@ -147,6 +153,7 @@ describe('nextCronRun / parseRecurrenceRule / nextRecurrenceRuns（设计 R3）'
     expect(parseRecurrenceRule('weekly@1,09:00')).toEqual({ family: 'cron', expression: '0 9 * * 1' });
     expect(parseRecurrenceRule(null)).toBeNull();
     expect(parseRecurrenceRule('???')).toBeNull();
+    expect(parseRecurrenceRule('weekly@7,09:00')).toBeNull(); // 星期只认 0–6（与旧实现同值域）
   });
   it('夏令时：不存在的 02:30 顺延到 03:30，重复的 01:30 取先出现的一次（东四区）', () => {
     const prev = process.env.TZ;
@@ -156,6 +163,20 @@ describe('nextCronRun / parseRecurrenceRule / nextRecurrenceRuns（设计 R3）'
       expect(new Date(spring).getUTCHours()).toBe(7);        // 03:30 EDT
       const autumn = nextCronRun(at(2026, 11, 1), '30 1 * * *')!;
       expect(new Date(autumn).getUTCHours()).toBe(5);        // 01:30 EDT（不是 06:30Z 的那一次）
+    } finally {
+      if (prev === undefined) delete process.env.TZ; else process.env.TZ = prev;
+    }
+  });
+  it('夏令时半小时换挡：钟面→时刻映射不单调，取严格晚于 from 的最小候选（豪勋爵岛）', () => {
+    const prev = process.env.TZ;
+    process.env.TZ = 'Australia/Lord_Howe';
+    try {
+      // 2026-10-04 02:00→02:30（+30min），钟面→时刻映射不单调：02:29（不存在）
+      // 构造映射 15:59Z、02:30（存在）= 15:30Z。起算点取换挡前真实存在的
+      // 01:59 std（15:29Z）——评审原拟的 02:25 落在缺口里，会被顺延成 15:55Z，
+      // 已越过 15:30Z，「严格晚于 from」就轮不到 02:30 了。升序首个命中会返回
+      // 15:59Z（02:59），最小候选才是 02:30。
+      expect(nextCronRun(at(2026, 10, 4, 1, 59), '29,30 2 * * *')).toBe(new Date(2026, 9, 4, 2, 30).getTime());
     } finally {
       if (prev === undefined) delete process.env.TZ; else process.env.TZ = prev;
     }

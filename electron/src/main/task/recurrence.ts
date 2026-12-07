@@ -1,30 +1,19 @@
 // electron/src/main/task/recurrence.ts
 //
-// 循环任务规则（spec §7）：规则分族 + 完成后续期生成。
-//   every:Nm|Nh|Nd    间隔型——从完成时间起算加时段
-//   cron:<5 段表达式>  cron 型——严格晚于 from 的下一个匹配时刻
-//   daily@HH:mm / weekly@D,HH:mm  旧编码——经 parseRecurrenceRule 换算成 cron，
-//                     与 cron: 族走同一推算引擎（设计 R1 / R3），存量行为不变
-// 规则解析与 cron 推算统一在 recurrence-rule.ts（纯规则叶子）；非法规则一律
-// nextRun → null（不抛错，spawn 侧静默跳过——规则坏了不能拖垮任务终态处理链）。
+// 循环任务规则（spec §7）：规则分族推算 + 完成后续期生成。
+// 三族编码——every:Nm|Nh|Nd（间隔）、cron:<5 段表达式>、旧编码 daily@HH:mm /
+// weekly@D,HH:mm（换算成 cron）——的解析与「下一个运行时刻」的推算只在
+// recurrence-rule.ts（纯规则叶子）有一份；nextRun 是它的单次委托
+// （nextRecurrenceRuns 取第 1 个，设计 R1 / R3），非法规则 → null（不抛错，
+// spawn 侧静默跳过——规则坏了不能拖垮任务终态处理链）。
 import { getDb } from '../storage/db';
 import { getTask, insertTask } from '../storage/tasks/repo';
 import { logger } from '../logger';
-import { nextCronRun, parseRecurrenceRule } from './recurrence-rule';
-
-const MINUTE = 60_000;
-const HOUR = 3_600_000;
-const DAY = 86_400_000;
+import { nextRecurrenceRuns } from './recurrence-rule';
 
 /** 推算下次运行时间；规则非法返回 null */
 export function nextRun(from: number, rule: string): number | null {
-  const plan = parseRecurrenceRule(rule);
-  if (plan === null) return null;
-  if (plan.family === 'interval') {
-    const unitMs = plan.unit === 'm' ? MINUTE : plan.unit === 'h' ? HOUR : DAY;
-    return from + plan.everyN * unitMs;
-  }
-  return nextCronRun(from, plan.expression);
+  return nextRecurrenceRuns(rule, from, 1)[0] ?? null;
 }
 
 /**
