@@ -1,6 +1,6 @@
 # 插件总闸覆盖插件智能体（附资源库随工作空间切换）实施计划（2026-12-05）
 
-> **给执行者：** REQUIRED SUB-SKILL：用 superpowers:subagent-driven-development（或 superpowers:executing-plans）按任务逐条实现，步骤用复选框（`- [ ]`）跟踪。依据：`docs/specs/2026-12-05-plugin-master-switch-agents-design.md`（下称「设计」；裁定编号 U / R 见其 §9）。消费面矩阵：`.omo/feature-matrices/2026-12-05-plugin-master-switch-agents.md`（gitignored，随 worktree 走）。主进程在前（Task 1、3–9），渲染层在后（Task 10、12–14）；**Task 11 是界面预览门禁，要停下来等用户确认**后才做 Task 12–14 的界面改动。
+> **给执行者：** REQUIRED SUB-SKILL：用 superpowers:subagent-driven-development（或 superpowers:executing-plans）按任务逐条实现，步骤用复选框（`- [ ]`）跟踪。依据：`docs/specs/2026-12-05-plugin-master-switch-agents-design.md`（下称「设计」；裁定编号 U / R 见其 §9）。消费面矩阵：`.omo/feature-matrices/2026-12-05-plugin-master-switch-agents.md`（gitignored；收尾时已拷到主检出）。主进程在前（Task 1、3–9），渲染层在后（Task 10、12–14）；**Task 11 是界面预览门禁，要停下来等用户确认**后才做 Task 12–14 的界面改动。
 
 **Goal:** 插件在某个工作空间停用后，它自带的智能体在该工作空间保留但不可用（不进候选名单、不能启动、不被拉起、不被派发 / 指派），重新启用后原样恢复；另修资源库的插件启停开关不随工作空间切换刷新。
 
