@@ -5,8 +5,21 @@
 // 评审修复波（2026-12-07）：补齐 R2 点名的写法矩阵与全量幂等回归；别名表原型链
 // （constructor / __proto__）与星期区间端点 7 的回归用例分别落在非法输入表与
 // 「星期数值域 0–7」一节。
+// Task 5（2026-12-07）：追加 ruleToBuilder / builderToRule（设计 R4）的双向映射
+// 用例与 describeRecurrence（设计 R9、附录 A）的摘要对照表（逐字验收）。
 import { describe, it, expect } from 'vitest';
-import { nextCronRun, nextRecurrenceRuns, parseCron, parseRecurrenceRule, validateRecurrenceRule } from '../../src/main/task/recurrence-rule';
+import {
+  builderToRule,
+  describeRecurrence,
+  emptyBuilderModel,
+  nextCronRun,
+  nextRecurrenceRuns,
+  parseCron,
+  parseRecurrenceRule,
+  ruleToBuilder,
+  validateRecurrenceRule,
+} from '../../src/main/task/recurrence-rule';
+import type { BuilderModel } from '../../src/main/task/recurrence-rule';
 
 describe('parseCron（设计 R2）', () => {
   it('通行写法全部可解析', () => {
@@ -228,5 +241,72 @@ describe('validateRecurrenceRule（设计 R1 / R2 / R5）', () => {
     [42, '循环规则需为字符串'],
   ])('非法输入 %s → 人话报错', (input, error) => {
     expect(validateRecurrenceRule(input, NOW)).toEqual({ ok: false, error });
+  });
+});
+
+describe('ruleToBuilder / builderToRule（设计 R4）', () => {
+  const userCase = 'cron:0 8-18/2 * * 1-5';
+  it('用户例子：回读成「每周 + 工作日 + 时间段」，再生成回去是同一条', () => {
+    const m = ruleToBuilder(userCase);
+    expect(m).toMatchObject({ mode: 'weekly', weekdays: [1, 2, 3, 4, 5], timeKind: 'window', windowStart: '08:00', windowEveryHours: 2, windowEnd: '18:00' });
+    expect(builderToRule(m)).toEqual({ ok: true, rule: userCase });
+  });
+  it.each([
+    ['cron:0 9 * * *', { mode: 'daily', timeKind: 'points', hours: [9], minutes: [0] }],
+    ['cron:0 9,12,18 * * *', { mode: 'daily', timeKind: 'points', hours: [9, 12, 18], minutes: [0] }],
+    ['cron:30 8,10,12 * * 0,6', { mode: 'weekly', weekdays: [0, 6], timeKind: 'points' }],
+    ['cron:0 9 1,15 * *', { mode: 'monthly', monthDays: [1, 15], timeKind: 'points' }],
+    ['cron:0 0 1 1 *', { mode: 'custom', expression: '0 0 1 1 *' }],
+    ['cron:0 9 1 * 1', { mode: 'custom' }],                                       // 日与周同时受限
+    ['daily@09:00', { mode: 'daily', timeKind: 'points', hours: [9], minutes: [0] }],   // 旧编码回填
+    ['every:30m', { mode: 'interval', everyN: 30, unit: 'm' }],
+    ['???', { mode: 'custom', expression: '???' }],                              // 库里的坏规则原样露出
+  ])('回读 %s', (rule, expected) => {
+    expect(ruleToBuilder(rule)).toMatchObject(expected);
+  });
+  it.each([
+    'cron:0 9 * * *', 'cron:0 9,12,18 * * *', 'cron:0 9 * * 1-5', 'cron:0 9 1,15 * *',
+    'cron:0,30 9,18 * * *', 'cron:30 8-17/2 * * 1-5', 'cron:0 8-18 * * *', 'every:2h',
+  ])('生成 → 回读 → 再生成，逐形状稳定：%s', (rule) => {
+    expect(builderToRule(ruleToBuilder(rule))).toEqual({ ok: true, rule });
+  });
+  it.each<[Partial<BuilderModel>, string]>([
+    [{ mode: 'weekly' }, '请至少选择一个星期'],
+    [{ mode: 'monthly' }, '请至少选择一个日期'],
+    [{ mode: 'daily' }, '请至少选择一个小时'],
+    [{ mode: 'daily', hours: [9] }, '请至少选择一个分钟'],
+    [{ mode: 'daily', timeKind: 'window', windowStart: '08:00', windowEveryHours: 0, windowEnd: '18:00' }, '每隔的小时数需为 1–23 的整数'],
+    [{ mode: 'daily', timeKind: 'window', windowStart: '08:30', windowEveryHours: 2, windowEnd: '08:00' }, '结束时间需晚于第一次运行'],
+    [{ mode: 'custom', expression: '0 25 * * *' }, '小时 25 超出 0–23'],
+    [{ mode: 'custom', expression: '' }, '请输入 cron 表达式（分 时 日 月 周）'],
+  ])('不完整的模型报人话错误：%j', (patch, error) => {
+    expect(builderToRule({ ...emptyBuilderModel('daily'), ...patch })).toEqual({ ok: false, error });
+  });
+  it('固定时间点是小时 × 分钟；时间段按截止线收口', () => {
+    expect(builderToRule({ ...emptyBuilderModel('daily'), hours: [9, 18], minutes: [0, 30] })).toEqual({ ok: true, rule: 'cron:0,30 9,18 * * *' });
+    expect(builderToRule({ ...emptyBuilderModel('daily'), timeKind: 'window', windowStart: '08:30', windowEveryHours: 2, windowEnd: '17:00' }))
+      .toEqual({ ok: true, rule: 'cron:30 8-16/2 * * *' });       // 截止 17:00 早于 17:30 → 小时区间止于 16
+  });
+});
+
+describe('describeRecurrence（设计 R9、附录 A）', () => {
+  it.each([
+    ['cron:0 9 * * *', '每天 09:00'],
+    ['cron:0 9,12,18 * * *', '每天 09:00、12:00、18:00'],
+    ['cron:0 8-18/2 * * 1-5', '周一到周五 08:00–18:00，每 2 小时运行'],
+    ['cron:30 8-17/2 * * 1-5', '周一到周五 08:30–16:30，每 2 小时运行'],
+    ['cron:0 8-18 * * *', '每天 08:00–18:00，每小时运行'],
+    ['cron:0 9 * * 0,6', '每周六、周日 09:00'],
+    ['cron:0 9 1,15 * *', '每月 1 号、15 号 09:00'],
+    ['cron:*/10 * * * *', '每 10 分钟'],
+    ['cron:0,30 9-18 * * *', '每天 09:00–18:30，每 30 分钟'],
+    ['cron:0 0 1 1 *', '1 月 1 号 00:00'],
+    ['cron:15,45 8,12 * * 1-5', '周一到周五 08:15、08:45、12:15、12:45'],
+    ['every:30m', '每 30 分钟'],                 // 与现状逐字一致（存量展示不变）
+    ['daily@09:00', '每天 09:00'],
+    ['weekly@1,09:00', '每周一 09:00'],
+    ['???', '???'],
+  ])('%s → %s', (rule, text) => {
+    expect(describeRecurrence(rule)).toBe(text);
   });
 });

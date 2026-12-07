@@ -518,3 +518,447 @@ export function validateRecurrenceRule(rule: unknown, now?: number): RecurrenceV
   if (looksLikeCron(trimmed)) return admitCronRule(parseCron(trimmed), now ?? Date.now());
   return { ok: false, error: UNRECOGNIZED_RULE };
 }
+
+// ---------------------------------------------------------------------------
+// 界面模型（设计 R4）：设置界面的模式与字段，规则串 ↔ 模型双向映射
+// ---------------------------------------------------------------------------
+
+/** 设置界面的循环规则模式 */
+export type BuilderMode = 'once' | 'interval' | 'daily' | 'weekly' | 'monthly' | 'custom';
+
+/** daily / weekly / monthly 的时间形状：固定时间点 / 小时区间段 */
+export type BuilderTimeKind = 'points' | 'window';
+
+/**
+ * 设置界面的模型。用不到的成员保持默认值（数字 0 / 数组空 / 字符串空 /
+ * timeKind 'points' / unit 'm'），不写成可选——消费方按 mode 读对应成员。
+ */
+export interface BuilderModel {
+  mode: BuilderMode;
+  /** interval：间隔次数 */
+  everyN: number;
+  /** interval：间隔单位 */
+  unit: RecurrenceUnit;
+  /** weekly：选中的星期（0 = 周日） */
+  weekdays: number[];
+  /** monthly：选中的日期（1–31） */
+  monthDays: number[];
+  /** daily / weekly / monthly：时间形状 */
+  timeKind: BuilderTimeKind;
+  /** points：小时集合 */
+  hours: number[];
+  /** points：分钟集合 */
+  minutes: number[];
+  /** window：起始时刻 'HH:mm' */
+  windowStart: string;
+  /** window：每隔的小时数 */
+  windowEveryHours: number;
+  /** window：截止时刻 'HH:mm'（截止线，未必是某次运行的时刻） */
+  windowEnd: string;
+  /** custom：表达式原文，不含 cron: 前缀 */
+  expression: string;
+}
+
+/** 给定模式的空模型：除 mode 外全部默认值 */
+export function emptyBuilderModel(mode: BuilderMode): BuilderModel {
+  return {
+    mode,
+    everyN: 0,
+    unit: 'm',
+    weekdays: [],
+    monthDays: [],
+    timeKind: 'points',
+    hours: [],
+    minutes: [],
+    windowStart: '',
+    windowEveryHours: 0,
+    windowEnd: '',
+    expression: '',
+  };
+}
+
+/** 两位补零：9 → '09'（HH:mm 展示用） */
+function pad2(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+/** 严格解析 'HH:mm'（小时 0–23、分钟 0–59，分钟须两位数字）；不合法 → null */
+function parseHHmm(text: string): { hour: number; minute: number } | null {
+  const match = /^(\d{1,2}):(\d{2})$/.exec(text.trim());
+  if (match === null) return null;
+  const hour = parseInt(match[1] ?? '', 10);
+  const minute = parseInt(match[2] ?? '', 10);
+  if (hour > 23 || minute > 59) return null;
+  return { hour, minute };
+}
+
+/**
+ * 升序数值集合 → 逗号列表，连续段压缩成区间（星期 / 日期部分用）。
+ * 固定时间点的小时与分钟按设计 R4 一律逗号列表、不走这里。
+ */
+function formatRunList(values: number[]): string {
+  const unique = [...new Set(values)].sort((a, b) => a - b);
+  const parts: string[] = [];
+  let index = 0;
+  while (index < unique.length) {
+    const start = unique[index] ?? 0;
+    let end = start;
+    while (index + 1 < unique.length && (unique[index + 1] ?? 0) === end + 1) {
+      end = unique[index + 1] ?? end;
+      index += 1;
+    }
+    parts.push(start === end ? String(start) : `${start}-${end}`);
+    index += 1;
+  }
+  return parts.join(',');
+}
+
+/** 归一表达式按空白切段（归一串恒为单空格分隔的 5 段；兜底沿用 parseCron 的收拢规则） */
+function splitSegments(expression: string): string[] {
+  return expression.trim().split(/\s+/).filter((part) => part.length > 0);
+}
+
+/**
+ * 规则串 → 界面模型（设计 R4）：先经 validateRecurrenceRule 归一（旧编码
+ * `daily@` / `weekly@` 因此自然回填到对应模式），再按形状约定拆字段。
+ * null / 空白 → once；库里的坏规则 → custom，表达式为去掉 cron: 前缀的原文
+ * （原样保留，不再归一）；cron 族里识别不了的形状（月受限、日与周同时受限）
+ * → custom。时间形状看小时段文本：单独一个区间项且分钟展开后只有一个值 →
+ * 时间段（windowEnd 是区间末端 = 截止线）；否则固定时间点。全程不抛错。
+ */
+export function ruleToBuilder(rule: string | null): BuilderModel {
+  const text = rule ?? '';
+  if (text.trim().length === 0) return emptyBuilderModel('once');
+  const validated = validateRecurrenceRule(text);
+  if (!validated.ok || validated.rule === null) {
+    // 空白已在上方接住（validated.rule === null 到不了）；坏规则走自定义露出原文
+    const model = emptyBuilderModel('custom');
+    model.expression = text.startsWith('cron:') ? text.slice(5) : text;
+    return model;
+  }
+  const stored = validated.rule;
+  const intervalMatch = /^every:(\d+)([mhd])$/.exec(stored);
+  if (intervalMatch !== null) {
+    const model = emptyBuilderModel('interval');
+    model.everyN = parseInt(intervalMatch[1] ?? '', 10);
+    const unit = intervalMatch[2] ?? 'm';
+    model.unit = unit === 'h' ? 'h' : unit === 'd' ? 'd' : 'm';
+    return model;
+  }
+  // cron 族：stored 恒为 cron: + 归一表达式
+  const expression = stored.startsWith('cron:') ? stored.slice(5) : stored;
+  const parsed = parseCron(expression);
+  if (!parsed.ok) {
+    // validate 已经过 parseCron——理论到不了；兜底走自定义露出原文
+    const model = emptyBuilderModel('custom');
+    model.expression = expression;
+    return model;
+  }
+  const segments = splitSegments(parsed.expression);
+  const hoursText = segments[1] ?? '';
+  const domText = segments[2] ?? '';
+  const monthText = segments[3] ?? '';
+  const dowText = segments[4] ?? '';
+  // 模式判定只看日 / 月 / 星期三段：三段全 * → 每天；只星期受限 → 每周；
+  // 只日受限 → 每月；其余（月受限、日与周同时受限）→ 自定义
+  const daily = domText === '*' && monthText === '*' && dowText === '*';
+  const weekly = !daily && domText === '*' && monthText === '*' && dowText !== '*';
+  const monthly = !daily && !weekly && domText !== '*' && monthText === '*' && dowText === '*';
+  if (!daily && !weekly && !monthly) {
+    const model = emptyBuilderModel('custom');
+    model.expression = parsed.expression;
+    return model;
+  }
+  const model = emptyBuilderModel(daily ? 'daily' : weekly ? 'weekly' : 'monthly');
+  if (weekly) model.weekdays = parsed.fields.daysOfWeek ?? [];
+  if (monthly) model.monthDays = parsed.fields.daysOfMonth ?? [];
+  // 时间形状（设计 R4）：小时段是单独一个区间项（a-b 或 a-b/n）且分钟展开后
+  // 只有一个值 → 时间段；否则固定时间点（小时 / 分钟取展开集合）
+  const rangeMatch = /^(\d+)-(\d+)(?:\/(\d+))?$/.exec(hoursText);
+  if (rangeMatch !== null && parsed.fields.minutes.length === 1) {
+    const startHour = parseInt(rangeMatch[1] ?? '', 10);
+    const endHour = parseInt(rangeMatch[2] ?? '', 10);
+    const minute = parsed.fields.minutes[0] ?? 0;
+    model.timeKind = 'window';
+    model.windowEveryHours = rangeMatch[3] !== undefined ? parseInt(rangeMatch[3], 10) : 1;
+    model.windowStart = `${pad2(startHour)}:${pad2(minute)}`;
+    model.windowEnd = `${pad2(endHour)}:${pad2(minute)}`;
+  } else {
+    model.hours = parsed.fields.hours;
+    model.minutes = parsed.fields.minutes;
+  }
+  return model;
+}
+
+/**
+ * 界面模型 → 规则串（设计 R4）：校验顺序为模式自己的检查在前、时间检查在后；
+ * 固定时间点的小时与分钟一律逗号列表（不压缩成区间），时间段写成单个小时区间、
+ * 步长大于 1 才带 /n；起始分钟不大于截止分钟时止时 = 截止小时，否则 =
+ * 截止小时 − 1，止时小于起时报「结束时间需晚于第一次运行」。拼出的表达式交
+ * parseCron，用归一结果落 cron: 前缀（解析失败透传人话报错）。全程不抛错。
+ */
+export function builderToRule(model: BuilderModel): RecurrenceValidation {
+  if (model.mode === 'once') return { ok: true, rule: null };
+  if (model.mode === 'interval') {
+    if (!Number.isInteger(model.everyN) || model.everyN < 1) {
+      return { ok: false, error: '间隔需为大于 0 的整数' };
+    }
+    // 上限（安全整数 × 单位毫秒不超 Date 上限）等错误由 validateRecurrenceRule 原样透传
+    return validateRecurrenceRule(`every:${model.everyN}${model.unit}`);
+  }
+  if (model.mode === 'custom') {
+    const expression = model.expression.trim();
+    if (expression.length === 0) return { ok: false, error: '请输入 cron 表达式（分 时 日 月 周）' };
+    const result = validateRecurrenceRule(expression);
+    if (!result.ok) return result; // parseCron 的人话报错（越界 / 写法 / 段数 / 5 年无解）原样透传
+    // 通过但不是 cron 族（如误填 every:30m）→ 与空白同一句提示
+    if (result.rule === null || !result.rule.startsWith('cron:')) {
+      return { ok: false, error: '请输入 cron 表达式（分 时 日 月 周）' };
+    }
+    return result;
+  }
+  // daily / weekly / monthly：先模式自己的检查，再做时间的检查
+  let dayPart = '*';
+  if (model.mode === 'weekly') {
+    const weekdays = [...new Set(model.weekdays)].sort((a, b) => a - b);
+    if (weekdays.length === 0) return { ok: false, error: '请至少选择一个星期' };
+    dayPart = formatRunList(weekdays);
+  } else if (model.mode === 'monthly') {
+    // 日期取值限 1–31，超出的丢弃；丢完为空同「未选择」
+    const days = [...new Set(model.monthDays)].filter((day) => day >= 1 && day <= 31).sort((a, b) => a - b);
+    if (days.length === 0) return { ok: false, error: '请至少选择一个日期' };
+    dayPart = formatRunList(days);
+  }
+  let minutePart: string;
+  let hourPart: string;
+  if (model.timeKind === 'window') {
+    if (!Number.isInteger(model.windowEveryHours) || model.windowEveryHours < 1 || model.windowEveryHours > 23) {
+      return { ok: false, error: '每隔的小时数需为 1–23 的整数' };
+    }
+    const start = parseHHmm(model.windowStart);
+    const end = parseHHmm(model.windowEnd);
+    if (start === null || end === null) return { ok: false, error: '时间格式需为 HH:mm' };
+    // 收口：起始分钟不大于截止分钟 → 止时 = 截止小时；否则 = 截止小时 − 1
+    const endHour = start.minute <= end.minute ? end.hour : end.hour - 1;
+    if (endHour < start.hour) return { ok: false, error: '结束时间需晚于第一次运行' };
+    minutePart = String(start.minute);
+    hourPart = endHour === start.hour
+      ? String(start.hour)
+      : `${start.hour}-${endHour}${model.windowEveryHours > 1 ? `/${model.windowEveryHours}` : ''}`;
+  } else {
+    const hours = [...new Set(model.hours)].sort((a, b) => a - b);
+    const minutes = [...new Set(model.minutes)].sort((a, b) => a - b);
+    if (hours.length === 0) return { ok: false, error: '请至少选择一个小时' };
+    if (minutes.length === 0) return { ok: false, error: '请至少选择一个分钟' };
+    // 固定时间点的小时与分钟一律逗号列表（设计 R4，不压缩成区间）
+    minutePart = minutes.join(',');
+    hourPart = hours.join(',');
+  }
+  const domPart = model.mode === 'monthly' ? dayPart : '*';
+  const dowPart = model.mode === 'weekly' ? dayPart : '*';
+  const parsed = parseCron(`${minutePart} ${hourPart} ${domPart} * ${dowPart}`);
+  if (!parsed.ok) return { ok: false, error: parsed.error }; // 越界值（如小时 25）透传 parseCron 的人话
+  return { ok: true, rule: `cron:${parsed.expression}` };
+}
+
+// ---------------------------------------------------------------------------
+// 人话摘要（设计 R9、附录 A）：看板卡片 / 任务详情 / 设置摘要块 / agent 工具共用
+// ---------------------------------------------------------------------------
+
+/** 星期数字 → 名称（0 = 周日） */
+const WEEKDAY_NAMES = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'] as const;
+
+/** 「周一=0 … 周日=6」的展示序位置（星期说法按周一…周六、周日的顺序排） */
+function weekdayOrder(day: number): number {
+  return (day + 6) % 7;
+}
+
+/**
+ * 星期集合 → 基础短语（不带「每」前缀）：恰好周一到周五等连续的一段写
+ * 「周一到周五」；跨周末的循环段（周五六日）也合成一段「周五到周日」；
+ * `0,6` 特例「周六、周日」；全选「每天」；不连续的逐个「、」连（「周一、周三」）。
+ */
+function weekdayBasePhrase(weekdays: number[]): string {
+  const unique = [...new Set(weekdays)].sort((a, b) => weekdayOrder(a) - weekdayOrder(b));
+  const posName = (pos: number): string => WEEKDAY_NAMES[(pos + 1) % 7] ?? '';
+  if (unique.length === 0) return '';
+  if (unique.length === 7) return '每天';
+  if (unique.length === 1) return WEEKDAY_NAMES[unique[0] ?? 0] ?? '';
+  if (unique.length === 2 && unique.includes(0) && unique.includes(6)) return `${WEEKDAY_NAMES[6] ?? ''}、${WEEKDAY_NAMES[0] ?? ''}`;
+  // 在展示序里找极大连续段；首段以 0 开头且末段止于 6 → 首尾相接，合并成一段跨周末表达
+  const runs: number[][] = [];
+  for (const day of unique) {
+    const pos = weekdayOrder(day);
+    const current = runs[runs.length - 1];
+    if (current !== undefined && pos === (current[current.length - 1] ?? -2) + 1) current.push(pos);
+    else runs.push([pos]);
+  }
+  const first = runs[0];
+  const last = runs[runs.length - 1];
+  if (runs.length >= 2 && first !== undefined && last !== undefined && first[0] === 0 && last[last.length - 1] === 6) {
+    const merged = [...last, ...first];
+    return `${posName(merged[0] ?? 0)}到${posName(merged[merged.length - 1] ?? 0)}`;
+  }
+  return runs
+    .map((run) => (run.length === 1 ? posName(run[0] ?? 0) : `${posName(run[0] ?? 0)}到${posName(run[run.length - 1] ?? 0)}`))
+    .join('、');
+}
+
+/**
+ * weekly 模式的星期说法（对照表定值）：单个与「周六、周日」带「每」更顺口
+ * （「每周一 09:00」「每周六、周日 09:00」）；连续段与多段列表不加
+ * （「周一到周五 08:00–18:00」「周一、周三」）。
+ */
+function weekdayWeeklyPhrase(weekdays: number[]): string {
+  const base = weekdayBasePhrase(weekdays);
+  const count = new Set(weekdays).size;
+  if (base.length === 0 || base === '每天') return base;
+  if (count === 1 || (count === 2 && weekdays.includes(0) && weekdays.includes(6))) return `每${base}`;
+  return base;
+}
+
+/** 日期集合 → 「1 号、15 号」 */
+function dayListPhrase(days: number[]): string {
+  return [...new Set(days)].sort((a, b) => a - b).map((day) => `${day} 号`).join('、');
+}
+
+/** 升序数组是否逐个 +1（单值视作连续） */
+function isConsecutive(values: number[]): boolean {
+  for (let i = 1; i < values.length; i += 1) {
+    if ((values[i] ?? 0) !== (values[i - 1] ?? 0) + 1) return false;
+  }
+  return true;
+}
+
+/** 分钟集合的等差步长：至少两个值、差值恒定且能整除 60 → 步长；否则 null */
+function minuteGridStep(minutes: number[]): number | null {
+  const unique = [...new Set(minutes)].sort((a, b) => a - b);
+  if (unique.length < 2) return null;
+  const step = (unique[1] ?? 0) - (unique[0] ?? 0);
+  if (step <= 0 || 60 % step !== 0) return null;
+  for (let i = 2; i < unique.length; i += 1) {
+    if ((unique[i] ?? 0) !== (unique[i - 1] ?? 0) + step) return null;
+  }
+  return step;
+}
+
+/**
+ * 固定时间点的时刻说法：全部时刻按时间排好后——排成规则网格（小时连续、分钟
+ * 等差且能整除 60）→ 「首个–末个，每 N 分钟」；不超过 6 个逐个列出
+ * （小时与分钟都是单个值时自然落成一句 HH:mm）；其余写前 6 个再报总数
+ * （「… 等 N 个时刻」）。描述不了（没有时刻）→ null。
+ */
+function describePointsPhrase(hours: number[], minutes: number[]): string | null {
+  const sortedHours = [...new Set(hours)].sort((a, b) => a - b);
+  const sortedMinutes = [...new Set(minutes)].sort((a, b) => a - b);
+  if (sortedHours.length === 0 || sortedMinutes.length === 0) return null;
+  const times: string[] = [];
+  for (const hour of sortedHours) {
+    for (const minute of sortedMinutes) {
+      times.push(`${pad2(hour)}:${pad2(minute)}`);
+    }
+  }
+  const step = minuteGridStep(sortedMinutes);
+  if (step !== null && isConsecutive(sortedHours)) {
+    return `${times[0] ?? ''}–${times[times.length - 1] ?? ''}，每 ${step} 分钟`;
+  }
+  if (times.length <= 6) return times.join('、');
+  return `${times.slice(0, 6).join('、')} 等 ${times.length} 个时刻`;
+}
+
+/**
+ * 时间段的时刻说法：「起–最后一次实际运行的时刻，每 N 小时运行」——「止」不是
+ * 截止线，是按步数收口后最后一次真正会跑的时刻（如 30 8-17/2 最后一次是 16:30）；
+ * 步长 1 写「每小时运行」。描述不了 → null。
+ */
+function describeWindowPhrase(windowStart: string, windowEveryHours: number, windowEnd: string): string | null {
+  const start = parseHHmm(windowStart);
+  const end = parseHHmm(windowEnd);
+  if (start === null || end === null || !Number.isInteger(windowEveryHours) || windowEveryHours < 1) return null;
+  const endHour = start.minute <= end.minute ? end.hour : end.hour - 1;
+  if (endHour < start.hour) return null;
+  const lastHour = start.hour + Math.floor((endHour - start.hour) / windowEveryHours) * windowEveryHours;
+  const cadence = windowEveryHours === 1 ? '每小时运行' : `每 ${windowEveryHours} 小时运行`;
+  return `${pad2(start.hour)}:${pad2(start.minute)}–${pad2(lastHour)}:${pad2(start.minute)}，${cadence}`;
+}
+
+/**
+ * 整条规则就是「每 N 分钟」的步长写法：分钟段是单独一个星号步长项（星号后接
+ * 步长，如每 10 分钟一条的写法）且其余四段都是裸星号 → 「每 N 分钟」；
+ * 分钟段也是裸星号时视作每 1 分钟（全星号规则）。其余 → null。
+ */
+function minuteStepOnlyPhrase(expression: string): string | null {
+  const segments = splitSegments(expression);
+  if (segments.length !== 5) return null;
+  const minutesText = segments[0] ?? '';
+  if ((segments[1] ?? '') !== '*' || (segments[2] ?? '') !== '*' || (segments[3] ?? '') !== '*' || (segments[4] ?? '') !== '*') {
+    return null;
+  }
+  const stepMatch = /^\*\/(\d+)$/.exec(minutesText);
+  if (stepMatch !== null) return `每 ${stepMatch[1] ?? ''} 分钟`;
+  if (minutesText === '*') return '每 1 分钟';
+  return null;
+}
+
+/**
+ * 自定义模式的说法：逐段直译——月 / 日 / 星期在前（「1 月」「1 号、15 号」
+ * 「每周一到周五」）、时刻在后（照固定时间点的规则；小时与分钟都是单个值时
+ * 自然落成一句 HH:mm）。描述不了 → null（调用方回落规则原文）。
+ */
+function describeCustomExpression(expression: string): string | null {
+  const parsed = parseCron(expression);
+  if (!parsed.ok) return null;
+  const { months, daysOfMonth, daysOfWeek, hours, minutes } = parsed.fields;
+  const parts: string[] = [];
+  if (months !== null) parts.push(`${months.map((month) => `${month} 月`).join('、')}`);
+  if (daysOfMonth !== null) parts.push(dayListPhrase(daysOfMonth));
+  if (daysOfWeek !== null) {
+    const base = weekdayBasePhrase(daysOfWeek);
+    if (base === '每天') parts.push(base);
+    else if (base.length > 0) parts.push(`每${base}`);
+  }
+  const time = describePointsPhrase(hours, minutes);
+  if (time !== null) parts.push(time);
+  return parts.length > 0 ? parts.join(' ') : null;
+}
+
+/** cron 族的界面模型 → 人话短语；描述不了 → null（调用方回落规则原文） */
+function describeBuilderCron(model: BuilderModel): string | null {
+  if (model.mode === 'custom') return describeCustomExpression(model.expression);
+  if (model.mode !== 'daily' && model.mode !== 'weekly' && model.mode !== 'monthly') return null;
+  const time = model.timeKind === 'window'
+    ? describeWindowPhrase(model.windowStart, model.windowEveryHours, model.windowEnd)
+    : describePointsPhrase(model.hours, model.minutes);
+  if (time === null) return null;
+  if (model.mode === 'daily') return `每天 ${time}`;
+  if (model.mode === 'weekly') {
+    const weekdays = weekdayWeeklyPhrase(model.weekdays);
+    if (weekdays.length === 0) return null;
+    return `${weekdays} ${time}`;
+  }
+  const days = dayListPhrase(model.monthDays);
+  if (days.length === 0) return null;
+  return `每月 ${days} ${time}`;
+}
+
+/**
+ * 规则串 → 一句人话（设计 R9、附录 A）：间隔族「每 30 分钟」；cron 族走界面
+ * 模型的形状（「每天 09:00」「周一到周五 08:00–18:00，每 2 小时运行」「每月
+ * 1 号、15 号 09:00」），整条就是分钟步长的写法（如每 10 分钟一条的星号步长
+ * 规则）直说「每 10 分钟」不绕道界面形状。校验不通过原样返回规则串，空白返回
+ * 空串，描述不了回落规则原文。全程不抛错。
+ */
+export function describeRecurrence(rule: string): string {
+  const validated = validateRecurrenceRule(rule);
+  if (!validated.ok) return rule;
+  if (validated.rule === null) return '';
+  const plan = parseRecurrenceRule(validated.rule);
+  if (plan === null) return validated.rule; // 理论到不了：validate 已通过
+  if (plan.family === 'interval') {
+    const unit = plan.unit === 'm' ? '分钟' : plan.unit === 'h' ? '小时' : '天';
+    return `每 ${plan.everyN} ${unit}`;
+  }
+  const minuteStep = minuteStepOnlyPhrase(plan.expression);
+  if (minuteStep !== null) return minuteStep;
+  return describeBuilderCron(ruleToBuilder(validated.rule)) ?? validated.rule;
+}
