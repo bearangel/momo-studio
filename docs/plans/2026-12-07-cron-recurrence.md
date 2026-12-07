@@ -112,7 +112,7 @@ describe('parseCron（设计 R2）', () => {
   });
   it('归一：列表排序去重、缩写转数字、7 转 0，且幂等', () => {
     const once = parseCron('0,30,0 18,8-10 SUN,SAT');
-    expect(once).toMatchObject({ ok: true, expression: '0,30 8,9,10,18 * * 0,6' });
+    expect(once).toMatchObject({ ok: true, expression: '0,30 8-10,18 * * 0,6' });
     expect(once.ok && parseCron(once.expression)).toEqual(once);
   });
   it.each([
@@ -137,6 +137,8 @@ Expected: FAIL（模块不存在）。
 - [ ] **Step 3: 实现 `parseCron`**
 
 按空白切分，段数不是 5 直接报段数错（4 段与 6 段各一句）。每段按 `,` 拆列表项，每项形如 `*`、`a`、`a-b`、`a/n`、`a-b/n`：先替换月份 / 星期缩写（只在那两段认）与星期的 `7`，再按各段范围校验，最后排序去重并拼回归一串。`a/n` 展开为「a 到该段上限、步长 n」。
+
+归一串只做四件事：缩写转数字、星期的 `7` 转 `0`、列表项按起始值排序并去掉**完全相同**的重复项、收拢多余空白。区间与步长原样保留——`5-5` 不收成 `5`，连续的 `8,9,10` 不压成 `8-10`，`8-18/2` 不展开成列表（用户例子入库后必须仍是 `0 8-18/2 * * 1-5`，Task 5 的回读也靠它）。`fields` 里的数值集合才是展开后的结果。
 
 - [ ] **Step 4: 跑测试确认通过**
 
