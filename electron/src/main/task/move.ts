@@ -35,6 +35,8 @@ import { notifyExecutor } from './executor';
 import { startTaskAndKickoff, cancelTask } from './lifecycle';
 import { submitRun, acceptTask, rejectTask, enqueueTask } from './lifecycle-runs';
 import { columnOf, canDropIntoColumn, type BoardColumnKey } from './board-columns';
+// 首次运行对齐（设计 R11）：入队时带时间点规则且未填计划开始 → 排到规则的下一个时间点
+import { firstRunAt } from './recurrence';
 
 export interface MoveTarget {
   column: BoardColumnKey;
@@ -101,6 +103,12 @@ export async function executeMove(
             `任务存在未完成依赖（${task.blockedBy?.join('、') ?? ''}），依赖完成前不可入队`,
           );
         }
+        // 首次运行对齐（设计 R11）：带时间点规则（原文 cron: 前缀）且未填计划开始
+        // → 第一次运行排到规则的下一个时间点（否则周一晚入队的「工作日 8–18 点每
+        // 2 小时」会先在 19:30 跑一次）。只写 scheduledAt 这一非状态列，转态仍由
+        // 下方 enqueueTask 走服务单点；放在打回分支之后——打回的返工照旧立刻跑
+        const aligned = firstRunAt(task.recurrenceRule, task.scheduledAt);
+        if (aligned !== null) updateTask(id, { scheduledAt: aligned });
         // v2 收敛（消费面 ①-16，Task 15）：入队投影走服务单点（draft/pending → assigned）
         enqueueTask(id);
         notifyExecutor();

@@ -64,4 +64,13 @@ describe('activateMentionedTasks', () => {
   it('无 mention 正文 → no-op 不抛错', () => {
     expect(() => activateMentionedTasks('sess-9', '普通消息 #hashtag')).not.toThrow();
   });
+
+  // 首次运行对齐（设计 R11）只挂在看板入队与 agent 建任务两个入口——#T 激活是
+  // 用户显式的「现在就做」，计划开始时间保持为空、不被对齐改写（回归锁）
+  it('#T 激活带 cron 规则的草稿任务：计划开始时间保持为空并就地启动', () => {
+    const t = insertTask({ workspaceId: 'ws1', title: '巡检', creatorUserId: 'owner', recurrenceRule: 'cron:0 9 * * *' });
+    activateMentionedTasks('sess-9', `#${t.id} 现在就做`);
+    expect(getTask(t.id)!.scheduledAt).toBeNull();
+    expect(getTask(t.id)!.status).not.toBe('draft');     // 已就地启动或已入队
+  });
 });

@@ -559,3 +559,39 @@ describe('create_task 的循环规则（设计 R6）', () => {
     expect(await listTasks({ workspaceId: 'ws1' })).toHaveLength(0);
   });
 });
+
+// 首次运行对齐与规则回显（cron 化设计 R11）：带时间点规则的任务建即入队时第一次
+// 运行排在规则的下一个时间点；返回对象带回规则人话说明与接下来 3 次运行时间；
+// 循环规则与跨节点路由显式互斥（外派链路不转发该字段，静默丢弃会让 agent 以为
+// 建成了循环任务）
+describe('create_task 的首次对齐与规则回显（设计 R11）', () => {
+  const ctx = { workspaceId: 'ws1', creatorUserId: '@owner:home', roomId: null } as unknown as ToolContext;
+  it('create_task 带 cron 规则与指派：建即入队，第一次运行排在下一个时间点，结果带回说明与接下来 3 次', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(new Date(2026, 11, 7, 19, 30).getTime());
+    try {
+      const tools = new TaskTools();
+      const raw = await tools.execute('create_task', { title: '巡检', recurrenceRule: '0 8-18/2 * * 1-5', assigneeAgentId: 'i-1' }, ctx);
+      const row = JSON.parse(raw) as { status: string; scheduledAt: number; schedule: { summary: string; nextRuns: string[] } };
+      expect(row.status).toBe('assigned');
+      expect(row.scheduledAt).toBe(new Date(2026, 11, 8, 8, 0).getTime());
+      expect(row.schedule.summary).toBe('周一到周五 08:00–18:00，每 2 小时运行');
+      expect(row.schedule.nextRuns).toEqual(['2026-12-08 08:00', '2026-12-08 10:00', '2026-12-08 12:00']);
+    } finally { vi.useRealTimers(); }
+  });
+  it('create_task 同时带 routing 与非空 recurrenceRule → 显式拒绝、不建任务（跨节点任务不带循环规则）', async () => {
+    const tools = new TaskTools();
+    await expect(
+      tools.execute(
+        'create_task',
+        { title: 'T', recurrenceRule: '0 9 * * *', routing: { mode: 'node', groupId: 'g1', targetNodeId: 'n1' } },
+        ctx,
+      ),
+    ).rejects.toThrow('跨节点任务不支持循环规则：请去掉 recurrenceRule 或 routing');
+    expect(await listTasks({ workspaceId: 'ws1' })).toHaveLength(0);
+  });
+  it('create_task 带旧编码 daily@09:00 → 入库换算成 cron', async () => {
+    const tools = new TaskTools();
+    const raw = await tools.execute('create_task', { title: 'T', recurrenceRule: 'daily@09:00' }, ctx);
+    expect(getTask((JSON.parse(raw) as { id: string }).id)!.recurrenceRule).toBe('cron:0 9 * * *');
+  });
+});

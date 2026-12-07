@@ -17,6 +17,23 @@ export function nextRun(from: number, rule: string): number | null {
 }
 
 /**
+ * 首次运行对齐（设计 R11）：规则属 cron 族且计划开始时间为空 → 返回 now 起算的
+ * 下一个时间点；否则 null。只认**原文以 `cron:` 为前缀**的规则——旧编码
+ * `daily@` / `weekly@` 换算后虽也是 cron 族，但设计 R11 明文「仍是旧编码的存量
+ * 任务保持『启动即跑第一次』」，不能按换算后的族判。`rule` 非字符串（防御）、
+ * 或 `scheduledAt` 非 null/undefined（显式计划时间优先）→ null。
+ */
+export function firstRunAt(
+  rule: string | null,
+  scheduledAt: number | null | undefined,
+  now?: number,
+): number | null {
+  if (typeof rule !== 'string' || !rule.startsWith('cron:')) return null;
+  if (scheduledAt !== null && scheduledAt !== undefined) return null;
+  return nextRun(now ?? Date.now(), rule);
+}
+
+/**
  * 完成后续期（spec §7.2）：任务带规则且已 completed → 生成下一实例。
  * failed / cancelled / 无规则 / 规则非法 → 静默跳过（链自然停止）。
  * transition 单点调用（agent-runner task-end / task-tools completeTask），

@@ -345,3 +345,36 @@ describe('executeMove blocked 派发闸（M3.3）', () => {
     expect(row.status).toBe('draft');
   });
 });
+
+// ── 首次运行对齐（设计 R11）──────────────────────────────────────────────────
+// 入队（拖进排队中）时带时间点规则且未填计划开始 → 第一次运行排在规则的下一个
+// 时间点；显式计划开始时间、间隔族、旧编码（非 cron: 前缀原值）都不对齐；
+// 拖进「进行中」是用户显式的「现在就跑」，计划时间不参与、也不被改写。
+describe('首次运行对齐（设计 R11）', () => {
+  const MONDAY_EVENING = new Date(2026, 11, 7, 19, 30).getTime();
+  it('draft + cron 规则 + 无计划开始时间 → 入队时排到下一个时间点', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(MONDAY_EVENING);
+    try {
+      const t = seed('draft', { assigneeAgentId: 'i-1', recurrenceRule: 'cron:0 8-18/2 * * 1-5' });
+      await executeMove(t.id, { column: 'assigned', groupId: null });
+      expect(getTask(t.id)!.status).toBe('assigned');
+      expect(getTask(t.id)!.scheduledAt).toBe(new Date(2026, 11, 8, 8, 0).getTime());
+    } finally { vi.useRealTimers(); }
+  });
+  it('显式计划开始时间、间隔族、旧编码：都不对齐', async () => {
+    const a = seed('draft', { assigneeAgentId: 'i-1', recurrenceRule: 'cron:0 9 * * *', scheduledAt: 123 });
+    const b = seed('draft', { assigneeAgentId: 'i-1', recurrenceRule: 'every:30m' });
+    const c = seed('draft', { assigneeAgentId: 'i-1', recurrenceRule: 'daily@09:00' });
+    for (const t of [a, b, c]) await executeMove(t.id, { column: 'assigned', groupId: null });
+    expect(getTask(a.id)!.scheduledAt).toBe(123);
+    expect(getTask(b.id)!.scheduledAt).toBeNull();
+    expect(getTask(c.id)!.scheduledAt).toBeNull();
+  });
+  it('拖进「进行中」立刻跑：计划时间不参与', async () => {
+    // 看板只允许 assigned / session_queued 拖进「进行中」（draft 进不了该列）
+    const t = seed('assigned', { assigneeAgentId: 'i-1', recurrenceRule: 'cron:0 8-18/2 * * 1-5', scheduledAt: MONDAY_EVENING + 86_400_000 });
+    await executeMove(t.id, { column: 'active', groupId: null });
+    expect(startMock).toHaveBeenCalledWith(t.id);
+    expect(getTask(t.id)!.scheduledAt).toBe(MONDAY_EVENING + 86_400_000);   // 计划时间没被对齐改写
+  });
+});
