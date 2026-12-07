@@ -698,6 +698,28 @@ it('create_task 带 cron 规则与指派：建即入队，第一次运行排在�
 });
 ```
 
+另加两条（Task 6 评审查出：`create_task` 带 `routing` 时 `recurrenceRule` 被静默丢弃；工具路径的旧编码归一没有直接锁）：
+
+```ts
+// task-tools.test.ts
+it('create_task 同时带 routing 与非空 recurrenceRule → 显式拒绝、不建任务（跨节点任务不带循环规则）', async () => {
+  const tools = new TaskTools();
+  await expect(
+    tools.execute(
+      'create_task',
+      { title: 'T', recurrenceRule: '0 9 * * *', routing: { mode: 'node', groupId: 'g1', targetNodeId: 'n1' } },
+      ctx,
+    ),
+  ).rejects.toThrow('跨节点任务不支持循环规则：请去掉 recurrenceRule 或 routing');
+  expect(listTasks({ workspaceId: 'ws1' })).toHaveLength(0);
+});
+it('create_task 带旧编码 daily@09:00 → 入库换算成 cron', async () => {
+  const tools = new TaskTools();
+  const raw = await tools.execute('create_task', { title: 'T', recurrenceRule: 'daily@09:00' }, ctx);
+  expect(getTask((JSON.parse(raw) as { id: string }).id)!.recurrenceRule).toBe('cron:0 9 * * *');
+});
+```
+
 - [ ] **Step 3: 跑测试确认失败**
 
 Run: `cd electron && node scripts/test.mjs tests/task/move.test.ts tests/task/activation.test.ts tests/agent/tools/task-tools.test.ts`
@@ -705,17 +727,21 @@ Expected: FAIL（`scheduledAt` 仍为空；返回里没有 `schedule`）。
 
 - [ ] **Step 4: 实现**
 
-`firstRunAt`：`parseRecurrenceRule(rule)?.family === 'cron'` 且 `scheduledAt == null` → `nextRun(now ?? Date.now(), rule)`。`move.ts` 入队分支在 `enqueueTask(id)` 之前加（放在 `submitted` 打回分支之后——打回的返工照旧立刻跑）：
+`firstRunAt`：**只认原文以 `cron:` 为前缀的规则**（`rule.startsWith('cron:')`）且 `scheduledAt == null` → `nextRun(now ?? Date.now(), rule)`；否则 `null`。不能按换算后的族判——旧编码 `daily@` / `weekly@` 换算后也是 cron 族，但设计 R11 明文「仍是旧编码的存量任务保持『启动即跑第一次』」。`move.ts` 入队分支在 `enqueueTask(id)` 之前加（放在 `submitted` 打回分支之后——打回的返工照旧立刻跑）：
 
 ```ts
 const aligned = firstRunAt(task.recurrenceRule, task.scheduledAt);
 if (aligned !== null) updateTask(id, { scheduledAt: aligned });
 ```
 
-`createTask` 的 `scheduledAt` 取 `input.scheduledAt ?? (将落 assigned ? firstRunAt(recurrenceRule, null) : undefined)`。`execute` 里三个 `JSON.stringify` 返回点统一先并入 `schedule`（规则非空才有；`summary` 取 `describeRecurrence`，`nextRuns` 取 `nextRecurrenceRuns(rule, Date.now(), 3)` 格式化成「YYYY-MM-DD HH:mm」，间隔族为 `[]`）。`recurrenceRule` 的参数说明换成下面的原文：
+`createTask` 的 `scheduledAt` 取 `input.scheduledAt ?? (将落 assigned ? firstRunAt(recurrenceRule, null) : undefined)`（此处的 `recurrenceRule` 是 Task 6 校验后的归一值，带 `cron:` 前缀）。`execute` 里三个 `JSON.stringify` 返回点统一先并入 `schedule`（规则非空才有；`summary` 取 `describeRecurrence`，`nextRuns` 取 `nextRecurrenceRuns(rule, Date.now(), 3)` 格式化成「YYYY-MM-DD HH:mm」，间隔族为 `[]`）。
+
+跨节点互斥：`execute` 的 `create_task` 分支里，入参归一之后、调用 `createTask` 之前——`input.routing !== undefined` 且 `input.recurrenceRule` 去首尾空白后非空 → 抛 `Error('跨节点任务不支持循环规则：请去掉 recurrenceRule 或 routing')`。外派链路不转发该字段，静默丢弃会让 agent 以为建成了循环任务。
+
+`recurrenceRule` 的参数说明换成下面的原文：
 
 ```
-循环规则。不填 = 不重复。按时间点重复：直接写 5 段 cron 表达式（分 时 日 月 周，本机时区，星期 0=周日），如 "0 8-18/2 * * 1-5" 表示周一到周五 8 点到 18 点每 2 小时、"0 9 * * *" 表示每天 09:00。按间隔重复：写 "every:30m" / "every:2h" / "every:1d"（从上一轮完成后起算）。规则无效会拒绝创建。按时间点重复且未填 scheduledAt 时，第一次运行排在规则的下一个时间点
+循环规则。不填 = 不重复。按时间点重复：直接写 5 段 cron 表达式（分 时 日 月 周，本机时区，星期 0=周日），如 "0 8-18/2 * * 1-5" 表示周一到周五 8 点到 18 点每 2 小时、"0 9 * * *" 表示每天 09:00。按间隔重复：写 "every:30m" / "every:2h" / "every:1d"（从上一轮完成后起算）。规则无效会拒绝创建。按时间点重复且未填 scheduledAt 时，第一次运行排在规则的下一个时间点。与 routing 互斥（跨节点任务不支持循环规则）
 ```
 
 - [ ] **Step 5: 跑测试确认通过**
