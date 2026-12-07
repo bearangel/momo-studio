@@ -2,6 +2,9 @@
 //
 // parseCron（设计 R2）：通行写法 / 归一幂等 / 非法输入人话报错的用例矩阵。
 // 实现是零依赖叶子，同 commit 整文件镜像到 renderer（Task 9），用例矩阵两侧共用。
+// 评审修复波（2026-12-07）：补齐 R2 点名的写法矩阵与全量幂等回归；别名表原型链
+// （constructor / __proto__）与星期区间端点 7 的回归用例分别落在非法输入表与
+// 「星期数值域 0–7」一节。
 import { describe, it, expect } from 'vitest';
 import { parseCron } from '../../src/main/task/recurrence-rule';
 
@@ -10,24 +13,98 @@ describe('parseCron（设计 R2）', () => {
     expect(parseCron('0 8-18/2 * * 1-5')).toMatchObject({
       ok: true, fields: { minutes: [0], hours: [8, 10, 12, 14, 16, 18], daysOfMonth: null, months: null, daysOfWeek: [1, 2, 3, 4, 5] },
     });
-    expect(parseCron('*/15 9,12 1,15 3-5 MON-FRI').ok).toBe(true);
+    expect(parseCron('*/15 9,12 1,15 3-5 MON-FRI')).toEqual({
+      ok: true,
+      expression: '*/15 9,12 1,15 3-5 1-5',
+      fields: { minutes: [0, 15, 30, 45], hours: [9, 12], daysOfMonth: [1, 15], months: [3, 4, 5], daysOfWeek: [1, 2, 3, 4, 5] },
+    });
     expect(parseCron('0 0 * * 7')).toMatchObject({ ok: true, fields: { daysOfWeek: [0] } });
     expect(parseCron('  30   8  * * *  ')).toMatchObject({ ok: true, expression: '30 8 * * *' });
   });
-  it('归一：列表排序去重、缩写转数字、7 转 0，且幂等', () => {
+  it('归一：列表排序去重、缩写转数字、7 转 0', () => {
     const once = parseCron('0,30,0 18,8-10 * * SUN,SAT');
     expect(once).toMatchObject({ ok: true, expression: '0,30 8-10,18 * * 0,6' });
-    expect(once.ok && parseCron(once.expression)).toEqual(once);
   });
   it.each([
     ['0 9 * *', '循环规则需要 5 段（分 时 日 月 周），收到 4 段'],
     ['0 0 9 * * *', '只支持 5 段（分 时 日 月 周），不支持秒或年'],
     ['0 9 L * *', '第 3 段（日）里有不支持的写法「L」'],
+    ['0 9 W * *', '第 3 段（日）里有不支持的写法「W」'],
+    ['0 9 1W * *', '第 3 段（日）里有不支持的写法「1W」'],
+    ['0 9 ? * *', '第 3 段（日）里有不支持的写法「?」'],
+    ['0 9 1#2 * *', '第 3 段（日）里有不支持的写法「1#2」'],
+    ['* 9 MON * *', '第 3 段（日）里有不支持的写法「MON」'],
+    ['* * DEC * *', '第 3 段（日）里有不支持的写法「DEC」'],
+    ['* * * sat *', '第 4 段（月）里有不支持的写法「sat」'],
+    ['* * * constructor *', '第 4 段（月）里有不支持的写法「constructor」'],
+    ['* * * __proto__ *', '第 4 段（月）里有不支持的写法「__proto__」'],
+    ['* * * * constructor', '第 5 段（星期）里有不支持的写法「constructor」'],
+    ['* * * * __proto__', '第 5 段（星期）里有不支持的写法「__proto__」'],
+    ['0 0 * * constructor-SUN', '第 5 段（星期）里有不支持的写法「constructor-SUN」'],
     ['0 25 * * *', '小时 25 超出 0–23'],
+    ['* * * * 8', '星期 8 超出 0–6'],
     ['0 9 1-32 * *', '日的区间 1–32 超出 1–31'],
+    ['* * * * 5-9', '星期的区间 5–9 超出 0–6'],
     ['*/0 * * * *', '步长需大于 0'],
+    ['0 9-17/0 * * *', '步长需大于 0'],
     ['0 22-9 * * *', '小时的区间 22–9 需从小到大'],
   ])('非法输入 %s → 人话报错', (input, error) => {
     expect(parseCron(input)).toEqual({ ok: false, error });
+  });
+});
+
+describe('parseCron（R2 写法矩阵——评审补齐）', () => {
+  it('步长写法：星号步长 / a/n / 列表里的带步长区间', () => {
+    expect(parseCron('*/10 0 * * *')).toMatchObject({ ok: true, fields: { minutes: [0, 10, 20, 30, 40, 50] } });
+    expect(parseCron('50/10 0 * * *')).toMatchObject({ ok: true, expression: '50/10 0 * * *', fields: { minutes: [50] } });
+    expect(parseCron('0 8-12/2,18 * * *')).toMatchObject({ ok: true, expression: '0 8-12/2,18 * * *', fields: { hours: [8, 10, 12, 18] } });
+    expect(parseCron('0 12 * * 7/2')).toMatchObject({ ok: true, expression: '0 12 * * 0/2', fields: { daysOfWeek: [0, 2, 4, 6] } });
+  });
+  it('月份缩写与大小写不敏感（缩写转数字）', () => {
+    expect(parseCron('* * * MAR-MAY *')).toMatchObject({ ok: true, expression: '* * * 3-5 *', fields: { months: [3, 4, 5] } });
+    expect(parseCron('* * * MAY *')).toMatchObject({ ok: true, expression: '* * * 5 *', fields: { months: [5] } });
+    expect(parseCron('30 8 * * sun')).toMatchObject({ ok: true, expression: '30 8 * * 0', fields: { daysOfWeek: [0] } });
+    expect(parseCron('* * * * Sat')).toMatchObject({ ok: true, expression: '* * * * 6', fields: { daysOfWeek: [6] } });
+  });
+  it('分钟 / 小时裸 * 展开成全段；日 / 月 / 星期裸 * 记 null', () => {
+    const allMinutes = Array.from({ length: 60 }, (_, i) => i);
+    const allHours = Array.from({ length: 24 }, (_, i) => i);
+    expect(parseCron('* * * * *')).toEqual({
+      ok: true,
+      expression: '* * * * *',
+      fields: { minutes: allMinutes, hours: allHours, daysOfMonth: null, months: null, daysOfWeek: null },
+    });
+  });
+  it('星期数值域 0–7：单值 7→0；区间端点 7 原样保留、展开值映射成 0', () => {
+    expect(parseCron('0 12 * * 0-7')).toMatchObject({ ok: true, expression: '0 12 * * 0-7', fields: { daysOfWeek: [0, 1, 2, 3, 4, 5, 6] } });
+    expect(parseCron('* * * * 6-7')).toMatchObject({ ok: true, expression: '* * * * 6-7', fields: { daysOfWeek: [0, 6] } });
+    expect(parseCron('* * * * SAT-SUN')).toMatchObject({ ok: true, expression: '* * * * 6-7', fields: { daysOfWeek: [0, 6] } });
+    expect(parseCron('* * * * MON-SUN')).toMatchObject({ ok: true, expression: '* * * * 1-7', fields: { daysOfWeek: [0, 1, 2, 3, 4, 5, 6] } });
+    expect(parseCron('* * * * 5-7')).toMatchObject({ ok: true, expression: '* * * * 5-7', fields: { daysOfWeek: [0, 5, 6] } });
+  });
+});
+
+describe('parseCron 幂等（合法输入全量回归）', () => {
+  it.each([
+    '0 8-18/2 * * 1-5',
+    '*/15 9,12 1,15 3-5 MON-FRI',
+    '0,30,0 18,8-10 * * SUN,SAT',
+    '0 12 * * 0-7',
+    '* * * * 6-7',
+    '* * * * SAT-SUN',
+    '* * * * MON-SUN',
+    '* * * * 5-7',
+    '0 0 * * 7',
+    '  30   8  * * *  ',
+    '5-5 8,9,10 * * *',
+    '50/10 */3 * MAY sat',
+    '0 8-12/2,18 * * *',
+    '0 12 * * 7/2',
+    '01,02 03-04/2 * * 7',
+    '* * * * *',
+  ])('归一结果再归一一次不变：%s', (input) => {
+    const once = parseCron(input);
+    expect(once.ok, input).toBe(true);
+    if (once.ok) expect(parseCron(once.expression), input).toEqual(once);
   });
 });

@@ -8,9 +8,10 @@
 // 人话摘要都在本文件追加导出。
 //
 // 归一只做四件事（设计附录 B）：缩写转数字、星期的 7 转 0、列表项按起始值排序并
-// 去掉完全相同的重复项、收拢空白。区间与步长原样保留（`5-5` 不收成 `5`、连续
-// 列表不压缩成区间、`8-18/2` 不展开成列表）——归一串要原样入库回读；fields 里
-// 的数值集合才是展开后的结果。
+// 去掉完全相同的重复项、收拢空白。星期段数值域是 0–7：单值的 7 归一成 0；区间
+// 端点按 0–7 判方向并展开，端点的 7 原样保留在归一串里（展开值里的 7 映射成 0）。
+// 区间与步长原样保留（`5-5` 不收成 `5`、连续列表不压缩成区间、`8-18/2` 不展开成
+// 列表）——归一串要原样入库回读；fields 里的数值集合才是展开后的结果。
 
 /** cron 五段展开后的数值集合（null = 该段为裸 `*`） */
 export interface CronFields {
@@ -26,15 +27,23 @@ export type CronParse =
   | { ok: true; expression: string; fields: CronFields }
   | { ok: false; error: string };
 
-// 月份 / 星期缩写（大小写不敏感；只在各自的段里认——日段写 MON 是不支持的写法）
+// 月份 / 星期缩写（大小写不敏感；只在各自的段里认——日段写 MON 是不支持的写法）。
+// 查表用 Map：普通对象下标查表会踩原型链，constructor / __proto__ 会被当成合法缩写
 const MONTH_NAMES = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec'];
-const DOW_NAMES = ['sun', 'mon', 'tue', 'wed', 'thu', 'fri', 'sat'];
-const MONTH_ALIASES: Record<string, number> = Object.fromEntries(
+const MONTH_ALIASES = new Map<string, number>(
   MONTH_NAMES.map((name, i): [string, number] => [name, i + 1]),
 );
-const DOW_ALIASES: Record<string, number> = Object.fromEntries(
-  DOW_NAMES.map((name, i): [string, number] => [name, i]),
-);
+// 星期缩写 → 数值判定域 0–7 里的原始值（sun = 7；单值归一时再映射成 0，
+// 所以 SAT-SUN 是「周六到周日」6-7，SUN 单写归一成 0）
+const DOW_ALIASES = new Map<string, number>([
+  ['sun', 7],
+  ['mon', 1],
+  ['tue', 2],
+  ['wed', 3],
+  ['thu', 4],
+  ['fri', 5],
+  ['sat', 6],
+]);
 
 /** 段定义：报错文案的字段名、取值范围、缩写表在此单点维护（顺序即第 1–5 段） */
 interface SegmentDef {
@@ -42,20 +51,24 @@ interface SegmentDef {
   readonly field: keyof CronFields;
   /** 报错文案里的字段名（「第 N 段（…）」括号里也用它） */
   readonly label: string;
+  /** 名义下限（越界报错文案显示用） */
   readonly min: number;
+  /** 名义上限（越界报错文案显示用） */
   readonly max: number;
-  /** 本段可识别的英文缩写 → 数值（仅月 / 星期段非 null） */
-  readonly aliases: Record<string, number> | null;
-  /** 星期段接受 7 并归一为 0（0 与 7 都表示周日） */
+  /** 数值判定域上限：星期段按 0–7 判（7 与 0 同义），其余段等于 max */
+  readonly rawMax: number;
+  /** 本段可识别的英文缩写 → 原始数值（仅月 / 星期段非 null） */
+  readonly aliases: ReadonlyMap<string, number> | null;
+  /** 星期段：单值 7 归一成 0；区间展开值里的 7 也映射成 0 */
   readonly sundaySeven: boolean;
 }
 
 const SEGMENT_DEFS: readonly SegmentDef[] = [
-  { field: 'minutes', label: '分钟', min: 0, max: 59, aliases: null, sundaySeven: false },
-  { field: 'hours', label: '小时', min: 0, max: 23, aliases: null, sundaySeven: false },
-  { field: 'daysOfMonth', label: '日', min: 1, max: 31, aliases: null, sundaySeven: false },
-  { field: 'months', label: '月', min: 1, max: 12, aliases: MONTH_ALIASES, sundaySeven: false },
-  { field: 'daysOfWeek', label: '星期', min: 0, max: 6, aliases: DOW_ALIASES, sundaySeven: true },
+  { field: 'minutes', label: '分钟', min: 0, max: 59, rawMax: 59, aliases: null, sundaySeven: false },
+  { field: 'hours', label: '小时', min: 0, max: 23, rawMax: 23, aliases: null, sundaySeven: false },
+  { field: 'daysOfMonth', label: '日', min: 1, max: 31, rawMax: 31, aliases: null, sundaySeven: false },
+  { field: 'months', label: '月', min: 1, max: 12, rawMax: 12, aliases: MONTH_ALIASES, sundaySeven: false },
+  { field: 'daysOfWeek', label: '星期', min: 0, max: 6, rawMax: 7, aliases: DOW_ALIASES, sundaySeven: true },
 ];
 
 /** 单个列表项的解析产物：text = 归一写法（区间与步长原样保留），values = 展开值 */
@@ -79,14 +92,10 @@ function expand(from: number, to: number, step: number): number[] {
   return values;
 }
 
-/** 值记号 → 数值：纯数字直接取（星期段的 7 归一为 0），否则查本段缩写表 */
+/** 值记号 → 原始数值（不代做 7→0）：纯数字直接取，否则查本段缩写表（Map 查自有键） */
 function resolveValue(def: SegmentDef, token: string): number | null {
-  if (/^\d+$/.test(token)) {
-    const v = parseInt(token, 10);
-    return def.sundaySeven && v === 7 ? 0 : v;
-  }
-  const aliased = def.aliases?.[token.toLowerCase()];
-  return aliased !== undefined ? aliased : null;
+  if (/^\d+$/.test(token)) return parseInt(token, 10);
+  return def.aliases?.get(token.toLowerCase()) ?? null;
 }
 
 /** 段内不认识的写法——报错带段序号与原文（如：第 3 段（日）里有不支持的写法「L」） */
@@ -97,6 +106,7 @@ function unsupportedItem(segNo: number, label: string, raw: string): string {
 /**
  * 解析单个列表项。支持裸 `*`、星号带步长、单值 `a`、`a/n`（a 到段上限、步长 n）、
  * 区间 `a-b` 与 `a-b/n`。校验次序：写法 → 步长 → 越界 → 区间方向，首个错误即返回。
+ * 星期段数值域 0–7：单值 7 归一成 0；区间端点按 0–7 判，端点的 7 原样保留。
  */
 function parseItem(def: SegmentDef, segNo: number, raw: string): ItemResult {
   // 步长拆分：base[/step]——step 必须是纯数字且大于 0
@@ -124,12 +134,14 @@ function parseItem(def: SegmentDef, segNo: number, raw: string): ItemResult {
   }
   const dash = base.indexOf('-');
   if (dash < 0) {
-    // 单值 a（带步长即 a/n——a 到段上限、步长 n）
-    const v = resolveValue(def, base);
-    if (v === null) return { ok: false, error: unsupportedItem(segNo, def.label, raw) };
-    if (v < def.min || v > def.max) {
-      return { ok: false, error: `${def.label} ${v} 超出 ${def.min}–${def.max}` };
+    // 单值 a（带步长即 a/n——a 到段上限、步长 n）；星期段数值域 0–7，7 与 0 同义
+    const value = resolveValue(def, base);
+    if (value === null) return { ok: false, error: unsupportedItem(segNo, def.label, raw) };
+    if (value < def.min || value > def.rawMax) {
+      // 越界报错文案沿用各段名义上限（星期段显示 0–6）
+      return { ok: false, error: `${def.label} ${value} 超出 ${def.min}–${def.max}` };
     }
+    const v = def.sundaySeven && value === 7 ? 0 : value;
     return {
       ok: true,
       item: {
@@ -139,21 +151,23 @@ function parseItem(def: SegmentDef, segNo: number, raw: string): ItemResult {
       },
     };
   }
-  // 区间 a-b（可带步长）；a / b 都归一后再校验范围与方向
+  // 区间 a-b（可带步长）：端点按本段数值判定域（星期段 0–7）判范围与方向，
+  // 展开值里的 7（周日）映射成 0；归一串端点原样保留（如 SAT-SUN → 6-7）
   const a = resolveValue(def, base.slice(0, dash));
   const b = resolveValue(def, base.slice(dash + 1));
   if (a === null || b === null) return { ok: false, error: unsupportedItem(segNo, def.label, raw) };
   const shown = `${a}–${b}`;
-  if (a < def.min || a > def.max || b < def.min || b > def.max) {
+  if (a < def.min || a > def.rawMax || b < def.min || b > def.rawMax) {
     return { ok: false, error: `${def.label}的区间 ${shown} 超出 ${def.min}–${def.max}` };
   }
   if (a > b) return { ok: false, error: `${def.label}的区间 ${shown} 需从小到大` };
+  const values = expand(a, b, step ?? 1).map((v) => (def.sundaySeven && v === 7 ? 0 : v));
   return {
     ok: true,
     item: {
       text: step === null ? `${a}-${b}` : `${a}-${b}/${step}`,
       start: a,
-      values: expand(a, b, step ?? 1),
+      values,
     },
   };
 }
@@ -186,8 +200,9 @@ function parseSegment(def: SegmentDef, segNo: number, raw: string): SegmentResul
 
 /**
  * 解析 5 段 cron（分 时 日 月 周），返回归一串与展开集合。归一串只做四件事：
- * 缩写转数字、星期的 7 转 0、列表项按起始值排序去重、收拢空白；区间与步长
- * 原样保留。任何一段非法即返回人话报错（首个错误优先）。
+ * 缩写转数字、星期的 7 转 0（单值 7 → 0；区间端点 7 原样保留）、列表项按起始值
+ * 排序去重、收拢空白；区间与步长原样保留。任何一段非法即返回人话报错（首个
+ * 错误优先）。
  */
 export function parseCron(expression: string): CronParse {
   // 收拢空白：trim 后按连续空白切分（输入首尾与段间的多余空格都吃掉）
