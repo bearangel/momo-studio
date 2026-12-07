@@ -58,6 +58,10 @@ import {
   getBuiltinLoopToolDefs,
 } from './builtin-tools';
 import { buildToolRegistry, executeTool as executeToolModule, getAllToolDefs } from './tools';
+// bash 后台命令表（设计 2026-12-07-bash-background-tasks R13 / §7）：聊天循环的
+// 两处消费——循环检测的豁免判定（真在等的读取不进签名窗口）与流收尾清理
+// （end chunk 发出后清掉本流的后台命令表）
+import { disposeBgCommands, isExemptBgReadCall } from './tools/background-tasks';
 // 协作机制按角色注入（设计 2026-11-29-dispatch-chain-off-task-board §5.3 / D2）：
 // 角色判定（Task 1）+ 每轮可见面的机制工具名单
 import {
@@ -1597,6 +1601,16 @@ export async function runChatLoop(
   const sendEndChunk = (chunk: Extract<StreamChunk, { type: 'end' }>): void => {
     sendStreamChunk(chunk);
     if (stats) stats.endChunkSent = true;
+    // 流收尾清理（设计 §7）：end chunk 落定后清掉本流的后台命令表（未保留的
+    // 显式后台日志目录一并删除）。键用 ctx.streamSessionId——后台命令表按工具
+    // 上下文的流 id 归属（toolCtx.streamSessionId 取的就是它）。清理失败不能
+    // 带崩收尾路径：防重标记已先落，warn 一行即可。
+    try {
+      disposeBgCommands(ctx.streamSessionId);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`[bash 后台] 流收尾清理后台命令失败（流 ${ctx.streamSessionId}）：${reason}\n`);
+    }
   };
 
   // v2.8.0 链路打标（Task 5）：任务板任务（currentTaskId）或 dispatch 链（chainTaskId）——
@@ -2167,20 +2181,26 @@ export async function runChatLoop(
       }
       // v1.5.6: 循环检测——同名 + 同参数连续重复 MAX_DUPLICATE_TOOLS 次强制终止。
       // 防 LLM 上下文爆炸后失忆，每轮重复相同操作（如反复 list_files 同一目录）。
-      const sig = `${tc.name}:${JSON.stringify(tc.arguments)}`;
-      recentToolCallSignatures.push(sig);
-      if (recentToolCallSignatures.length > MAX_DUPLICATE_TOOLS) {
-        recentToolCallSignatures.shift();
-      }
-      const dupCount = recentToolCallSignatures.filter((s) => s === sig).length;
-      if (dupCount >= MAX_DUPLICATE_TOOLS) {
-        process.off('message', abortListener);
-        const finalText = buildFinalText(
-          `(检测到连续 ${MAX_DUPLICATE_TOOLS} 次重复操作 ${tc.name}，已强制终止防循环)`,
-        );
-        sendEndChunk({ type: 'end', streamSessionId, finishReason: 'stop' });
-        if (stats) stats.toolCallsUsed = toolCallCount;
-        return finalText;
+      // bash 后台读取豁免（设计 R13）：真在等的读取（bgId + waitMs>0 + 命令未
+      // 结束 + 未到上限 + 上次有进展或确实等过）不进签名窗口——等一条跑几分钟的
+      // 后台命令时模型会反复读同一条，照常计数会把回合截断、命令随回合被回收。
+      // 键用 ctx.streamSessionId：后台命令表按工具上下文的流 id 归属。
+      if (!isExemptBgReadCall(tc.name, tc.arguments, ctx.streamSessionId)) {
+        const sig = `${tc.name}:${JSON.stringify(tc.arguments)}`;
+        recentToolCallSignatures.push(sig);
+        if (recentToolCallSignatures.length > MAX_DUPLICATE_TOOLS) {
+          recentToolCallSignatures.shift();
+        }
+        const dupCount = recentToolCallSignatures.filter((s) => s === sig).length;
+        if (dupCount >= MAX_DUPLICATE_TOOLS) {
+          process.off('message', abortListener);
+          const finalText = buildFinalText(
+            `(检测到连续 ${MAX_DUPLICATE_TOOLS} 次重复操作 ${tc.name}，已强制终止防循环)`,
+          );
+          sendEndChunk({ type: 'end', streamSessionId, finishReason: 'stop' });
+          if (stats) stats.toolCallsUsed = toolCallCount;
+          return finalText;
+        }
       }
 
       if (budgetRemaining <= 0) {
@@ -2337,18 +2357,22 @@ export async function runChatLoop(
         let exitAfterSegment: { finishReason: 'stop' | 'budget_exhausted'; fallbackText: string } | null = null;
         while (segEnd < toolCalls.length && toolCalls[segEnd]!.name.startsWith('dispatch:')) {
           const next = toolCalls[segEnd]!;
-          const nextSig = `${next.name}:${JSON.stringify(next.arguments)}`;
-          recentToolCallSignatures.push(nextSig);
-          if (recentToolCallSignatures.length > MAX_DUPLICATE_TOOLS) {
-            recentToolCallSignatures.shift();
-          }
-          const nextDup = recentToolCallSignatures.filter((s) => s === nextSig).length;
-          if (nextDup >= MAX_DUPLICATE_TOOLS) {
-            exitAfterSegment = {
-              finishReason: 'stop',
-              fallbackText: `(检测到连续 ${MAX_DUPLICATE_TOOLS} 次重复操作 ${next.name}，已强制终止防循环)`,
-            };
-            break;
+          // 重复检测同串行路径（规则同源）：dispatch 段只会有 dispatch: 调用，
+          // 豁免判定恒 false——包一层是为将来两处判定不漂移
+          if (!isExemptBgReadCall(next.name, next.arguments, ctx.streamSessionId)) {
+            const nextSig = `${next.name}:${JSON.stringify(next.arguments)}`;
+            recentToolCallSignatures.push(nextSig);
+            if (recentToolCallSignatures.length > MAX_DUPLICATE_TOOLS) {
+              recentToolCallSignatures.shift();
+            }
+            const nextDup = recentToolCallSignatures.filter((s) => s === nextSig).length;
+            if (nextDup >= MAX_DUPLICATE_TOOLS) {
+              exitAfterSegment = {
+                finishReason: 'stop',
+                fallbackText: `(检测到连续 ${MAX_DUPLICATE_TOOLS} 次重复操作 ${next.name}，已强制终止防循环)`,
+              };
+              break;
+            }
           }
           // 纳入本成员后段长 = segEnd - ti + 1，须 ≤ 剩余预算；否则截断（§4.3）
           if (budgetRemaining !== Infinity && budgetRemaining < segEnd - ti + 1) {
