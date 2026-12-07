@@ -105,7 +105,8 @@ function unsupportedItem(segNo: number, label: string, raw: string): string {
 
 /**
  * 解析单个列表项。支持裸 `*`、星号带步长、单值 `a`、`a/n`（a 到段上限、步长 n）、
- * 区间 `a-b` 与 `a-b/n`。校验次序：写法 → 步长 → 越界 → 区间方向，首个错误即返回。
+ * 区间 `a-b` 与 `a-b/n`。校验次序：写法 → 步长（> 0 且为安全整数）→ 越界 →
+ * 区间方向，首个错误即返回。
  * 星期段数值域 0–7：单值 7 归一成 0；区间端点按 0–7 判，端点的 7 原样保留。
  */
 function parseItem(def: SegmentDef, segNo: number, raw: string): ItemResult {
@@ -119,6 +120,8 @@ function parseItem(def: SegmentDef, segNo: number, raw: string): ItemResult {
     if (!/^\d+$/.test(stepRaw)) return { ok: false, error: unsupportedItem(segNo, def.label, raw) };
     const n = parseInt(stepRaw, 10);
     if (n === 0) return { ok: false, error: '步长需大于 0' };
+    // 超出安全整数的步长（如 21 位数字）会让归一串出现科学计数法，读侧认不出来
+    if (!Number.isSafeInteger(n)) return { ok: false, error: '步长超出支持的范围' };
     step = n;
   }
   // 通配：裸 `*`（整段）或 `*/n`（段下限到上限、步长 n）
@@ -266,43 +269,72 @@ export type RecurrencePlan =
   | { family: 'interval'; everyN: number; unit: RecurrenceUnit }
   | { family: 'cron'; expression: string }; // 归一后的 5 段，不含 cron: 前缀
 
+/** 三族识别的产物：间隔族带原始次数（尚未判域）；cron 族带 parseCron 结果（可能不 ok） */
+type RecognizedRule =
+  | { kind: 'interval'; n: number; unit: RecurrenceUnit }
+  | { kind: 'cron'; parsed: CronParse };
+
 /**
- * 规则串 → 可执行计划；null / 非法 → null（全程不抛错）。
- * 识别顺序：`every:` → `cron:` → `daily@` / `weekly@`——旧编码在此换算成
- * cron 表达式再交 parseCron（设计 R1 / R3），换算后越界的数值（如
- * `daily@25:00`、`daily@09:60`）由 parseCron 拒绝，与旧实现同一判定域、
- * 结果同为 null；`weekly@` 的星期只认 0–6（与旧实现同值域，7 及以上判非法，
- * 存量库里这类串改前本就不续期，不因升级开始续期）。
- * 各族正则都锚定原文首尾（不 trim）：`null` 与纯空白落到底部返回 null，
- * 带首尾空白的串也与旧 nextRun 一致判非法。
+ * 内部：三族识别（不 trim，由调用方决定传什么串）。返回 null = 不是任何一族。
+ * 识别顺序：`every:` → `cron:` → 旧编码 `daily@` / `weekly@`——旧编码在此换算成
+ * cron 表达式再交 parseCron（设计 R1 / R3），换算后越界的数值（如 `daily@25:00`、
+ * `daily@09:60`）由 parseCron 拒绝，与旧实现同一判定域；`weekly@` 的星期只认
+ * 0–6（与旧实现同值域，7 及以上判非法，存量库里这类串改前本就不续期，不因升级
+ * 开始续期）。各族正则都锚定原文首尾（不 trim）：`null` 与纯空白落到底部返回
+ * null，带首尾空白的串也与旧 nextRun 一致判非法。
+ * 三族的正则、换算模板与间隔下限全仓只此一份——读侧（parseRecurrenceRule）与
+ * 写侧（validateRecurrenceRule）共用，两侧值域不会漂移。
  */
-export function parseRecurrenceRule(rule: string | null): RecurrencePlan | null {
-  const ev = /^every:(\d+)([mhd])$/.exec(rule ?? '');
+function recognizeRule(text: string): RecognizedRule | null {
+  const ev = /^every:(\d+)([mhd])$/.exec(text);
   if (ev) {
     const n = parseInt(ev[1] ?? '', 10);
-    if (n < 1) return null;
     const unit = ev[2] ?? '';
     if (unit !== 'm' && unit !== 'h' && unit !== 'd') return null;
-    return { family: 'interval', everyN: n, unit };
+    return { kind: 'interval', n, unit };
   }
-  if (rule !== null && rule.startsWith('cron:')) {
+  if (text.startsWith('cron:')) {
     // 表达式部分（首尾与段间空白）由 parseCron 收拢，落库存归一串
-    const parsed = parseCron(rule.slice(5));
-    return parsed.ok ? { family: 'cron', expression: parsed.expression } : null;
+    return { kind: 'cron', parsed: parseCron(text.slice(5)) };
   }
-  const dv = /^daily@(\d{1,2}):(\d{2})$/.exec(rule ?? '');
+  const dv = /^daily@(\d{1,2}):(\d{2})$/.exec(text);
   if (dv) {
     // daily@HH:mm → <分> <时> * * *
-    const parsed = parseCron(`${dv[2] ?? ''} ${dv[1] ?? ''} * * *`);
-    return parsed.ok ? { family: 'cron', expression: parsed.expression } : null;
+    return { kind: 'cron', parsed: parseCron(`${dv[2] ?? ''} ${dv[1] ?? ''} * * *`) };
   }
-  const wv = /^weekly@([0-6]),(\d{1,2}):(\d{2})$/.exec(rule ?? '');
+  const wv = /^weekly@([0-6]),(\d{1,2}):(\d{2})$/.exec(text);
   if (wv) {
     // weekly@D,HH:mm → <分> <时> * * <星期>
-    const parsed = parseCron(`${wv[3] ?? ''} ${wv[2] ?? ''} * * ${wv[1] ?? ''}`);
-    return parsed.ok ? { family: 'cron', expression: parsed.expression } : null;
+    return { kind: 'cron', parsed: parseCron(`${wv[3] ?? ''} ${wv[2] ?? ''} * * ${wv[1] ?? ''}`) };
   }
   return null;
+}
+
+/**
+ * 间隔次数的合法域（单点，读 / 写两侧共用）：≥ 1 的安全整数。非 null 即人话
+ * 报错——写侧直接展示；读侧非 null 一律判非法（写入口拒收的串读侧也读不出来）。
+ * n 是纯数字串的 parseInt 结果（恒 ≥ 0），两条分支互斥。
+ */
+function intervalCountError(n: number): string | null {
+  if (n < 1) return '间隔需大于 0';
+  if (!Number.isSafeInteger(n)) return '间隔数值超出支持的范围';
+  return null;
+}
+
+/**
+ * 规则串 → 可执行计划；null / 非法 → null（全程不抛错）。识别交给
+ * recognizeRule（传 `rule ?? ''`，保持不 trim）；间隔次数经 intervalCountError
+ * 判域（0 与非安全整数都判非法）；cron 族 parseCron 不过判 null。
+ */
+export function parseRecurrenceRule(rule: string | null): RecurrencePlan | null {
+  const recognized = recognizeRule(rule ?? '');
+  if (recognized === null) return null;
+  if (recognized.kind === 'interval') {
+    if (intervalCountError(recognized.n) !== null) return null;
+    return { family: 'interval', everyN: recognized.n, unit: recognized.unit };
+  }
+  if (!recognized.parsed.ok) return null;
+  return { family: 'cron', expression: recognized.parsed.expression };
 }
 
 /** 5 年窗口按天推进的天数上限：366×5 + 2，任何 5 年（含两个闰日）都够 */
@@ -421,16 +453,29 @@ function admitCronRule(parsed: CronParse, now: number): RecurrenceValidation {
 }
 
 /**
+ * 「长得像 cron」的裸输入判定：按空白切开后每段只含数字、字母与 `*` `,` `-` `/`。
+ * 字符类不含 `:` 与 `@`——`cron:` 前缀串、`every:30x`、`@daily`、旧编码
+ * （`daily@…` / `weekly@…`）都进不了这个闸（前缀族本就由 recognizeRule 先接住，
+ * 这是第二道保险）；段数对不对交给 parseCron 报（4 段、6 段各一句，设计附录 B），
+ * 「无法识别」只留给自由文本（如 `每周一`）。
+ */
+function looksLikeCron(text: string): boolean {
+  return text.split(/\s+/).every((part) => /^[0-9A-Za-z*,\-/]+$/.test(part));
+}
+
+/**
  * 规则串写入口校验与归一（设计 R1 / R2 / R5）：把用户输入归一成应入库的形态——
  * 间隔族写 `every:<n><单位>`（十进制重写、去前导零），cron 族写 `cron:` + 归一
- * 表达式；空白 / 缺省 → rule 为 null（不重复）。判定顺序：every: → cron: →
- * 旧编码（daily@ / weekly@）→ 裸 5 段 → 「无法识别」兜底。cron: 前缀必须先于
- * 裸表达式判定——`cron:0 9 * * *` 按空白切也是 5 段，顺序反了会把前缀当分钟段
- * 的非法写法报出来。带前缀的输入先换算再交 parseCron 取具体报错（如
- * `daily@25:00` →「小时 25 超出 0–23」）；weekly@ 的星期只认 0–6（与
- * parseRecurrenceRule 同值域），形状对不上的旧编码不算这一类。可达性检查只对
- * cron 族做（间隔族恒有下一刻），在 admitCronRule 里判 5 年内可达。全程不抛错，
- * 失败一律走返回值（规则坏不得拖垮调用方）。
+ * 表达式；空白 / 缺省 → rule 为 null（不重复）。分族识别与读侧共用 recognizeRule
+ * （写侧先 trim 再识别、读侧不 trim——写侧收口后入库恒为规范形态，读侧的严格
+ * 不会咬到存量数据），两侧值域由同一份判定保持相等。间隔次数 ≥ 1 且为安全整数
+ * （否则分别报「间隔需大于 0」「间隔数值超出支持的范围」——超范围的 n 归一成
+ * 科学计数法会读不出来）；cron 族经 admitCronRule 透传 parseCron 的人话报错
+ * （如 `daily@25:00` →「小时 25 超出 0–23」）并判 5 年内可达（间隔族恒有下一刻，
+ * 不做此检查）。不带前缀但「长得像 cron」（见 looksLikeCron）的输入也交
+ * parseCron，段数不对的具体报错（4 段、6 段各一句，设计附录 B）由它给出；
+ * 其余自由文本（`每周一`、`@daily`、`every:30x`）才落「无法识别」。
+ * 全程不抛错，失败一律走返回值（规则坏不得拖垮调用方）。
  */
 export function validateRecurrenceRule(rule: unknown, now?: number): RecurrenceValidation {
   // 缺省（未设置 / 清空）与空白串都表示「不重复」，落库为 null
@@ -439,26 +484,20 @@ export function validateRecurrenceRule(rule: unknown, now?: number): RecurrenceV
   const trimmed = rule.trim();
   if (trimmed.length === 0) return { ok: true, rule: null };
 
-  // 间隔族：every:<n><单位>——n ≥ 1
-  const ev = /^every:(\d+)([mhd])$/.exec(trimmed);
-  if (ev) {
-    const n = parseInt(ev[1] ?? '', 10);
-    if (n < 1) return { ok: false, error: '间隔需大于 0' };
-    return { ok: true, rule: `every:${n}${ev[2] ?? ''}` };
+  // 三族识别与读侧同一份（recognizeRule）：间隔族按越界方式报人话，cron 族
+  // （含 cron: 前缀与旧编码换算）交 admitCronRule 透传 parseCron 的具体报错
+  const recognized = recognizeRule(trimmed);
+  if (recognized !== null) {
+    if (recognized.kind === 'interval') {
+      const countError = intervalCountError(recognized.n);
+      if (countError !== null) return { ok: false, error: countError };
+      return { ok: true, rule: `every:${recognized.n}${recognized.unit}` };
+    }
+    return admitCronRule(recognized.parsed, now ?? Date.now());
   }
 
-  const at = now ?? Date.now();
-  if (trimmed.startsWith('cron:')) return admitCronRule(parseCron(trimmed.slice(5)), at);
-
-  // 旧编码（读侧 parseRecurrenceRule 同款换算的写入口对偶）：形状对得上才换算，
-  // 换算结果交 parseCron 取具体报错
-  const dv = /^daily@(\d{1,2}):(\d{2})$/.exec(trimmed);
-  if (dv) return admitCronRule(parseCron(`${dv[2] ?? ''} ${dv[1] ?? ''} * * *`), at);
-  const wv = /^weekly@([0-6]),(\d{1,2}):(\d{2})$/.exec(trimmed);
-  if (wv) return admitCronRule(parseCron(`${wv[3] ?? ''} ${wv[2] ?? ''} * * ${wv[1] ?? ''}`), at);
-
-  // 裸输入：按空白切恰好 5 段才交 parseCron（段数错误的人话由它统一给出），
-  // 其余一律「无法识别」
-  if (trimmed.split(/\s+/).length === 5) return admitCronRule(parseCron(trimmed), at);
+  // 不带任何前缀的输入：长得像 cron 就交 parseCron——段数不对的具体报错由它
+  // 给出；`cron:` / `every:` / 旧编码等含 : @ 的串进不了这个闸（见 looksLikeCron）
+  if (looksLikeCron(trimmed)) return admitCronRule(parseCron(trimmed), now ?? Date.now());
   return { ok: false, error: UNRECOGNIZED_RULE };
 }

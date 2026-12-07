@@ -47,6 +47,7 @@ describe('parseCron（设计 R2）', () => {
     ['* * * * 5-9', '星期的区间 5–9 超出 0–6'],
     ['*/0 * * * *', '步长需大于 0'],
     ['0 9-17/0 * * *', '步长需大于 0'],
+    ['*/1000000000000000000000 * * * *', '步长超出支持的范围'],
     ['0 22-9 * * *', '小时的区间 22–9 需从小到大'],
   ])('非法输入 %s → 人话报错', (input, error) => {
     expect(parseCron(input)).toEqual({ ok: false, error });
@@ -154,6 +155,9 @@ describe('nextCronRun / parseRecurrenceRule / nextRecurrenceRuns（设计 R3）'
     expect(parseRecurrenceRule(null)).toBeNull();
     expect(parseRecurrenceRule('???')).toBeNull();
     expect(parseRecurrenceRule('weekly@7,09:00')).toBeNull(); // 星期只认 0–6（与旧实现同值域）
+    // 间隔 / 步长非安全整数：写侧报人话、读侧判 null（两侧值域由同一份判定保持相等）
+    expect(parseRecurrenceRule('every:1000000000000000000000m')).toBeNull();
+    expect(parseRecurrenceRule('cron:*/1000000000000000000000 * * * *')).toBeNull();
   });
   it('夏令时：不存在的 02:30 顺延到 03:30，重复的 01:30 取先出现的一次（东四区）', () => {
     const prev = process.env.TZ;
@@ -197,12 +201,23 @@ describe('validateRecurrenceRule（设计 R1 / R2 / R5）', () => {
     expect(validateRecurrenceRule('daily@09:00', NOW)).toEqual({ ok: true, rule: 'cron:0 9 * * *' });
     expect(validateRecurrenceRule('weekly@1,09:00', NOW)).toEqual({ ok: true, rule: 'cron:0 9 * * 1' });
   });
+  it('归一后的串再校验一次不变；去前导零；先 trim 再匹配', () => {
+    for (const input of ['every:30m', '0 8-18/2 * * 1-5', 'cron:0 9 * * MON-FRI', 'daily@09:00', 'weekly@1,09:00', 'every:00030m', '  every:2h  ']) {
+      const once = validateRecurrenceRule(input, NOW);
+      expect(once.ok && validateRecurrenceRule(once.rule, NOW)).toEqual(once);
+    }
+    expect(validateRecurrenceRule('every:00030m', NOW)).toEqual({ ok: true, rule: 'every:30m' });
+  });
   it.each([
     ['每周一', UNRECOGNIZED],
     ['every:0m', '间隔需大于 0'],
     ['every:30x', UNRECOGNIZED],
     ['daily@25:00', '小时 25 超出 0–23'],
     ['0 0 31 2 *', '这条规则在未来 5 年内没有运行时间'],
+    ['0 9 * *', '循环规则需要 5 段（分 时 日 月 周），收到 4 段'],
+    ['0 0 9 * * *', '只支持 5 段（分 时 日 月 周），不支持秒或年'],
+    ['every:1000000000000000000000m', '间隔数值超出支持的范围'],
+    ['*/1000000000000000000000 * * * *', '步长超出支持的范围'],
     ['@daily', UNRECOGNIZED],
     [42, '循环规则需为字符串'],
   ])('非法输入 %s → 人话报错', (input, error) => {
