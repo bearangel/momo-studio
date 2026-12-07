@@ -85,3 +85,10 @@ export function resolvePluginInstalledDir(id: string, version: string): string {
 export function resolvePluginDataDir(id: string): string {
   return path.join(resolvePluginsDir(), 'data', id);
 }
+
+/** bash 后台命令的日志根目录（<userData>/tmp/bash-bg，不存在就建）——主进程与运行时子进程都经它取（设计 R9） */
+export function resolveBashBgDir(): string {
+  const dir = path.join(resolveTmpDir(), 'bash-bg');
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  return dir;
+}

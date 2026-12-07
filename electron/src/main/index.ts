@@ -29,6 +29,7 @@ import { initTaskDrivenRuntime } from './agent/init-runtime';
 import { destroyRouterService } from './agent/router-bootstrap';
 import { loadBuiltinSuggestionsOnly, syncBuiltinPresetVersions } from './agent/builtin';
 import { ensureShanhaiTeamsBootstrapped } from './agent/preset-team-bootstrap';
+import { clearBashBgDirAtBoot, startBashBgLogSweeper } from './agent/bash-bg-logs';
 import { tokenizeForIndex } from './storage/memories/tokenize';
 import { ensureSandboxProbe } from './sandbox/probe';
 import { enforceQuota } from './journal/quota';
@@ -176,6 +177,17 @@ if (!app.requestSingleInstanceLock()) {
         }
       } catch (err) {
         logger.warn('boot 沙箱孤儿清扫失败（不阻塞启动）', {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+
+      // bash 后台命令日志（设计 2026-12-07 R8/R9）：启动清空日志根目录（保留组此刻
+      // 本就全部回收），并启动滚动清零（每秒把超过 1 MiB 的日志清零）
+      try {
+        clearBashBgDirAtBoot();
+        startBashBgLogSweeper();
+      } catch (err) {
+        logger.warn('bash 后台日志启动清扫失败（不阻塞启动）', {
           error: err instanceof Error ? err.message : String(err),
         });
       }
