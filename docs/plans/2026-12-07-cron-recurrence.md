@@ -273,7 +273,7 @@ Expected: FAIL（`nextCronRun` 等未导出；`nextRun` 不认 cron）。
 
 - [ ] **Step 4: 实现引擎，并让 `nextRun` 经 `parseRecurrenceRule` 分派**
 
-`nextCronRun`：从 `from` 的本地日期起逐日向后（最多 5 年），先判月字段，再判日——日与周都不是 `*` 时任一匹配即算，否则看被限制的那个；匹配日里按 `(小时, 分钟)` 升序遍历分钟集合 × 小时集合，取第一个严格晚于 `from` 的 `new Date(y, mo, d, h, mi)`。`parseRecurrenceRule` 依次认 `every:`、`cron:`、`daily@` / `weekly@`（换算成 cron 表达式），交 `parseCron`。`recurrence.ts` 的 `nextRun` 删掉三个正则，改成「解析 → 间隔族加时段、cron 族调 `nextCronRun`、解析不了返回 null」。
+`nextCronRun`：从 `from` 的本地日期起逐日向后（最多 5 年），先判月字段，再判日——日与周都不是 `*` 时任一匹配即算，否则看被限制的那个；匹配日里遍历分钟集合 × 小时集合的**全部**候选 `new Date(y, mo, d, h, mi)`，取**严格晚于 `from` 的最小值**（钟面到时刻的映射在半小时换挡的时区里不单调，不能取首个命中）。`parseRecurrenceRule` 依次认 `every:`、`cron:`、`daily@` / `weekly@`（换算成 cron 表达式），交 `parseCron`。`recurrence.ts` 的 `nextRun` 删掉三个正则与单位常量，改成委托：`nextRecurrenceRuns(rule, from, 1)[0] ?? null`——间隔与 cron 两族都只在 `recurrence-rule.ts` 里有一份实现。
 
 - [ ] **Step 5: 跑测试确认通过**
 
