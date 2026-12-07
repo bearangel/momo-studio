@@ -623,8 +623,9 @@ function splitSegments(expression: string): string[] {
  * `daily@` / `weekly@` 因此自然回填到对应模式），再按形状约定拆字段。
  * null / 空白 → once；库里的坏规则 → custom，表达式为去掉 cron: 前缀的原文
  * （原样保留，不再归一）；cron 族里识别不了的形状（月受限、日与周同时受限）
- * → custom。时间形状看小时段文本：单独一个区间项且分钟展开后只有一个值 →
- * 时间段（windowEnd 是区间末端 = 截止线）；否则固定时间点。全程不抛错。
+ * → custom。时间形状看小时段文本：单独一个区间项、步长在界面范围（1–23）内
+ * 且分钟展开后只有一个值 → 时间段（windowEnd 是区间末端 = 截止线）；步长超
+ * 范围的区间按固定时间点回读。全程不抛错。
  */
 export function ruleToBuilder(rule: string | null): BuilderModel {
   const text = rule ?? '';
@@ -672,15 +673,22 @@ export function ruleToBuilder(rule: string | null): BuilderModel {
   const model = emptyBuilderModel(daily ? 'daily' : weekly ? 'weekly' : 'monthly');
   if (weekly) model.weekdays = parsed.fields.daysOfWeek ?? [];
   if (monthly) model.monthDays = parsed.fields.daysOfMonth ?? [];
-  // 时间形状（设计 R4）：小时段是单独一个区间项（a-b 或 a-b/n）且分钟展开后
-  // 只有一个值 → 时间段；否则固定时间点（小时 / 分钟取展开集合）
+  // 时间形状（设计 R4）：小时段是单独一个区间项（a-b 或 a-b/n）且步长在界面
+  // 范围（1–23）内、分钟展开后只有一个值 → 时间段；步长超范围（如 8-18/24，
+  // 界面生成不出这样的时间段，照原样回读会让编辑弹窗不动它直接保存也被拒）
+  // 或分钟不是单值 → 固定时间点（小时 / 分钟取展开集合）
   const rangeMatch = /^(\d+)-(\d+)(?:\/(\d+))?$/.exec(hoursText);
-  if (rangeMatch !== null && parsed.fields.minutes.length === 1) {
+  const rangeStep = rangeMatch === null
+    ? null
+    : rangeMatch[3] !== undefined
+      ? parseInt(rangeMatch[3], 10)
+      : 1;
+  if (rangeMatch !== null && rangeStep !== null && rangeStep >= 1 && rangeStep <= 23 && parsed.fields.minutes.length === 1) {
     const startHour = parseInt(rangeMatch[1] ?? '', 10);
     const endHour = parseInt(rangeMatch[2] ?? '', 10);
     const minute = parsed.fields.minutes[0] ?? 0;
     model.timeKind = 'window';
-    model.windowEveryHours = rangeMatch[3] !== undefined ? parseInt(rangeMatch[3], 10) : 1;
+    model.windowEveryHours = rangeStep;
     model.windowStart = `${pad2(startHour)}:${pad2(minute)}`;
     model.windowEnd = `${pad2(endHour)}:${pad2(minute)}`;
   } else {
@@ -830,12 +838,16 @@ function isConsecutive(values: number[]): boolean {
   return true;
 }
 
-/** 分钟集合的等差步长：至少两个值、差值恒定且能整除 60 → 步长；否则 null */
+/**
+ * 分钟集合的等差步长：至少两个值、差值恒定，且「个数 × 步长 = 60」（分钟集合
+ * 铺满整小时）→ 步长；否则 null。铺满整小时是跨小时网格的前提——{0,20} ×
+ * {9,10} 的实际节奏在 09:20 → 10:00 处是 40 分钟，不能写成「每 20 分钟」。
+ */
 function minuteGridStep(minutes: number[]): number | null {
   const unique = [...new Set(minutes)].sort((a, b) => a - b);
   if (unique.length < 2) return null;
   const step = (unique[1] ?? 0) - (unique[0] ?? 0);
-  if (step <= 0 || 60 % step !== 0) return null;
+  if (step <= 0 || unique.length * step !== 60) return null;
   for (let i = 2; i < unique.length; i += 1) {
     if ((unique[i] ?? 0) !== (unique[i - 1] ?? 0) + step) return null;
   }
@@ -844,9 +856,9 @@ function minuteGridStep(minutes: number[]): number | null {
 
 /**
  * 固定时间点的时刻说法：全部时刻按时间排好后——排成规则网格（小时连续、分钟
- * 等差且能整除 60）→ 「首个–末个，每 N 分钟」；不超过 6 个逐个列出
- * （小时与分钟都是单个值时自然落成一句 HH:mm）；其余写前 6 个再报总数
- * （「… 等 N 个时刻」）。描述不了（没有时刻）→ null。
+ * 等差、且分钟个数 × 步长 = 60，即分钟集合铺满整小时）→ 「首个–末个，每 N 分钟」；
+ * 不超过 6 个逐个列出（小时与分钟都是单个值时自然落成一句 HH:mm）；其余写
+ * 前 6 个再报总数（「… 等 N 个时刻」）。描述不了（没有时刻）→ null。
  */
 function describePointsPhrase(hours: number[], minutes: number[]): string | null {
   const sortedHours = [...new Set(hours)].sort((a, b) => a - b);
@@ -869,6 +881,7 @@ function describePointsPhrase(hours: number[], minutes: number[]): string | null
 /**
  * 时间段的时刻说法：「起–最后一次实际运行的时刻，每 N 小时运行」——「止」不是
  * 截止线，是按步数收口后最后一次真正会跑的时刻（如 30 8-17/2 最后一次是 16:30）；
+ * 最后一次就落在起始小时时只写起始（0 8-9/2 只跑 08:00 一次，不写「08:00–08:00」）；
  * 步长 1 写「每小时运行」。描述不了 → null。
  */
 function describeWindowPhrase(windowStart: string, windowEveryHours: number, windowEnd: string): string | null {
@@ -878,6 +891,7 @@ function describeWindowPhrase(windowStart: string, windowEveryHours: number, win
   const endHour = start.minute <= end.minute ? end.hour : end.hour - 1;
   if (endHour < start.hour) return null;
   const lastHour = start.hour + Math.floor((endHour - start.hour) / windowEveryHours) * windowEveryHours;
+  if (lastHour === start.hour) return `${pad2(start.hour)}:${pad2(start.minute)}`;
   const cadence = windowEveryHours === 1 ? '每小时运行' : `每 ${windowEveryHours} 小时运行`;
   return `${pad2(start.hour)}:${pad2(start.minute)}–${pad2(lastHour)}:${pad2(start.minute)}，${cadence}`;
 }
@@ -903,7 +917,9 @@ function minuteStepOnlyPhrase(expression: string): string | null {
 /**
  * 自定义模式的说法：逐段直译——月 / 日 / 星期在前（「1 月」「1 号、15 号」
  * 「每周一到周五」）、时刻在后（照固定时间点的规则；小时与分钟都是单个值时
- * 自然落成一句 HH:mm）。描述不了 → null（调用方回落规则原文）。
+ * 自然落成一句 HH:mm）。日与周同时受限时引擎取「或」，两段用「或」连接
+ * （「1 号或周一」；星期全选 7 天时已覆盖每天，只说「每天」）。描述不了 → null
+ * （调用方回落规则原文）。
  */
 function describeCustomExpression(expression: string): string | null {
   const parsed = parseCron(expression);
@@ -911,11 +927,17 @@ function describeCustomExpression(expression: string): string | null {
   const { months, daysOfMonth, daysOfWeek, hours, minutes } = parsed.fields;
   const parts: string[] = [];
   if (months !== null) parts.push(`${months.map((month) => `${month} 月`).join('、')}`);
-  if (daysOfMonth !== null) parts.push(dayListPhrase(daysOfMonth));
-  if (daysOfWeek !== null) {
-    const base = weekdayBasePhrase(daysOfWeek);
-    if (base === '每天') parts.push(base);
-    else if (base.length > 0) parts.push(`每${base}`);
+  const dayPart = daysOfMonth !== null ? dayListPhrase(daysOfMonth) : null;
+  const weekBase = daysOfWeek !== null ? weekdayBasePhrase(daysOfWeek) : null;
+  if (dayPart !== null && weekBase !== null) {
+    // 日与周同时受限：「或」连接（对照表定值「1 号或周一 09:00」，不带「每」）
+    parts.push(weekBase === '每天' ? '每天' : `${dayPart}或${weekBase}`);
+  } else {
+    if (dayPart !== null) parts.push(dayPart);
+    if (weekBase !== null) {
+      if (weekBase === '每天') parts.push(weekBase);
+      else parts.push(`每${weekBase}`);
+    }
   }
   const time = describePointsPhrase(hours, minutes);
   if (time !== null) parts.push(time);

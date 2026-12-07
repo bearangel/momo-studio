@@ -7,6 +7,9 @@
 // 「星期数值域 0–7」一节。
 // Task 5（2026-12-07）：追加 ruleToBuilder / builderToRule（设计 R4）的双向映射
 // 用例与 describeRecurrence（设计 R9、附录 A）的摘要对照表（逐字验收）。
+// 修复环第 1 轮（2026-12-08）：规则网格判据收紧（小时连续、分钟等差、且
+// 分钟个数 × 步长 = 60）；小时区间步长超出 1–23 的按固定时间点回读；只跑一次的
+// 时间段直接写起始；自定义模式日与周同时受限写「或」；补兜底与分支回归锁。
 import { describe, it, expect } from 'vitest';
 import {
   builderToRule,
@@ -257,6 +260,7 @@ describe('ruleToBuilder / builderToRule（设计 R4）', () => {
     ['cron:30 8,10,12 * * 0,6', { mode: 'weekly', weekdays: [0, 6], timeKind: 'points' }],
     ['cron:0 9 1,15 * *', { mode: 'monthly', monthDays: [1, 15], timeKind: 'points' }],
     ['cron:0 0 1 1 *', { mode: 'custom', expression: '0 0 1 1 *' }],
+    ['cron:0 8-18/24 * * *', { mode: 'daily', timeKind: 'points', hours: [8], minutes: [0] }],   // 步长超出 1–23，不回读成时间段
     ['cron:0 9 1 * 1', { mode: 'custom' }],                                       // 日与周同时受限
     ['daily@09:00', { mode: 'daily', timeKind: 'points', hours: [9], minutes: [0] }],   // 旧编码回填
     ['every:30m', { mode: 'interval', everyN: 30, unit: 'm' }],
@@ -269,6 +273,13 @@ describe('ruleToBuilder / builderToRule（设计 R4）', () => {
     'cron:0,30 9,18 * * *', 'cron:30 8-17/2 * * 1-5', 'cron:0 8-18 * * *', 'every:2h',
   ])('生成 → 回读 → 再生成，逐形状稳定：%s', (rule) => {
     expect(builderToRule(ruleToBuilder(rule))).toEqual({ ok: true, rule });
+  });
+  it('模型级幂等：回读 → 生成 → 再回读，模型不变', () => {
+    for (const rule of ['cron:0 9,12,18 * * *', 'cron:0 8-18/2 * * 1-5', 'cron:0 9 1,15 * *', 'cron:0 8-18/24 * * *', 'every:2h']) {
+      const once = ruleToBuilder(rule);
+      const again = builderToRule(once);
+      expect(again.ok && ruleToBuilder(again.rule)).toEqual(once);
+    }
   });
   it.each<[Partial<BuilderModel>, string]>([
     [{ mode: 'weekly' }, '请至少选择一个星期'],
@@ -296,6 +307,13 @@ describe('describeRecurrence（设计 R9、附录 A）', () => {
     ['cron:0 8-18/2 * * 1-5', '周一到周五 08:00–18:00，每 2 小时运行'],
     ['cron:30 8-17/2 * * 1-5', '周一到周五 08:30–16:30，每 2 小时运行'],
     ['cron:0 8-18 * * *', '每天 08:00–18:00，每小时运行'],
+    ['cron:0 8-9/2 * * *', '每天 08:00'],                                  // 只跑一次的时间段
+    ['cron:0,20 9,10 * * *', '每天 09:00、09:20、10:00、10:20'],           // 分钟没铺满整小时，不是网格
+    ['cron:10,40 9,10 * * *', '每天 09:10–10:40，每 30 分钟'],
+    ['cron:0 8-18/24 * * *', '每天 08:00'],                                // 步长超出界面范围的区间按固定时间点回读
+    ['cron:0 9 * * 0-6', '每天 09:00'],                                    // 全选 7 天
+    ['cron:* * * * *', '每 1 分钟'],
+    ['cron:0 9 1 * 1', '1 号或周一 09:00'],                                // 日与周同时受限，引擎取或
     ['cron:0 9 * * 0,6', '每周六、周日 09:00'],
     ['cron:0 9 1,15 * *', '每月 1 号、15 号 09:00'],
     ['cron:*/10 * * * *', '每 10 分钟'],
@@ -308,5 +326,36 @@ describe('describeRecurrence（设计 R9、附录 A）', () => {
     ['???', '???'],
   ])('%s → %s', (rule, text) => {
     expect(describeRecurrence(rule)).toBe(text);
+  });
+});
+
+describe('回归锁（修复环第 1 轮补充：兜底、错误分支、生成侧排序与「等 N 个时刻」）', () => {
+  it('回读兜底：null 与空白 → once；带 cron: 前缀的坏规则原样露出', () => {
+    expect(ruleToBuilder(null)).toEqual(emptyBuilderModel('once'));
+    expect(ruleToBuilder('  ')).toEqual(emptyBuilderModel('once'));
+    expect(ruleToBuilder('cron:0 25 * * *')).toMatchObject({ mode: 'custom', expression: '0 25 * * *' });
+  });
+  it('连续小时的固定时间点不判成时间段（小时段是列表不是区间）', () => {
+    expect(ruleToBuilder('cron:0 9,10,11 * * *')).toMatchObject({ mode: 'daily', timeKind: 'points', hours: [9, 10, 11], minutes: [0] });
+  });
+  it.each<[Partial<BuilderModel>, string]>([
+    [{ mode: 'interval', everyN: 0 }, '间隔需为大于 0 的整数'],
+    [{ mode: 'interval', everyN: 1.5 }, '间隔需为大于 0 的整数'],
+    [{ mode: 'daily', timeKind: 'window', windowStart: '8:0', windowEveryHours: 1, windowEnd: '18:00' }, '时间格式需为 HH:mm'],
+    [{ mode: 'custom', expression: 'every:30m' }, '请输入 cron 表达式（分 时 日 月 周）'],
+  ])('错误分支补锁：%j → %s', (patch, error) => {
+    expect(builderToRule({ ...emptyBuilderModel('daily'), ...patch })).toEqual({ ok: false, error });
+  });
+  it('生成侧：日期与星期排序去重、连续段压缩', () => {
+    expect(builderToRule({ ...emptyBuilderModel('monthly'), monthDays: [31, 1, 15], hours: [9], minutes: [0] })).toEqual({ ok: true, rule: 'cron:0 9 1,15,31 * *' });
+    expect(builderToRule({ ...emptyBuilderModel('weekly'), weekdays: [4, 1, 3, 2, 5], hours: [9], minutes: [0] })).toEqual({ ok: true, rule: 'cron:0 9 * * 1-5' });
+    expect(builderToRule({ ...emptyBuilderModel('weekly'), weekdays: [0, 1, 2, 3, 4, 5, 6], hours: [9], minutes: [0] })).toEqual({ ok: true, rule: 'cron:0 9 * * 0-6' });
+  });
+  it('摘要兜底与「等 N 个时刻」分支', () => {
+    expect(describeRecurrence('cron:*/1 * * * *')).toBe('每 1 分钟');          // 星号步长的步长 1
+    expect(describeRecurrence('cron:0 9 * * 0,1')).toBe('周日到周一 09:00');   // 跨周末循环段（两个值不带「每」）
+    expect(describeRecurrence('cron:0 9 * * 6,0,1')).toBe('周六到周一 09:00'); // 跨周末循环段（三个值）
+    expect(describeRecurrence('cron:0,5,15,30,45 9,10,11 * * *'))
+      .toBe('每天 09:00、09:05、09:15、09:30、09:45、10:00 等 15 个时刻');     // 分钟不等差 → 超过 6 个报总数
   });
 });
