@@ -140,6 +140,16 @@ function bgIdOf(result: string): string {
   return m[1] ?? '';
 }
 
+/** 从「已获得授权并重新启动」的形态 B / C 文本里取新编号：括号一段以「原编号 bg-X」
+ * 开头，普通 bgIdOf 会先取到它——这里取最后一次「编号 bg-」匹配（重启文本里新编号
+ * 的括号提及在原编号之后，bgId:"…" 与日志路径前面都没有「编号」二字） */
+function restartedBgIdOf(result: string): string {
+  const all = [...result.matchAll(/编号 (bg-[0-9a-f]{6})/g)];
+  const last = all.at(-1);
+  if (!last) throw new Error(`结果里没有重启出的新编号：${result.slice(0, 200)}`);
+  return last[1] ?? '';
+}
+
 // seatbelt 真跑仅 darwin（linux 容器无 bwrap 时 wrapped 分支不可达）——
 // itDarwin 门控同 shell-tools.test.ts。
 const itDarwin = process.platform === 'darwin' ? it : it.skip;
@@ -484,7 +494,7 @@ describe('后台命令的写拦截（设计 R6：只在结束时检测）', () =
     return sent.filter((m) => (m as { type?: string }).type === 'write-blocked-report').length;
   }
 
-  it('运行中读到签名 → 只追加提示、不上报；命令结束后才门控', async () => {
+  itDarwin('运行中读到签名 → 只追加提示、不上报；命令结束后才门控', async () => {
     // 等待替身用例开头就装上（第二段门控的 denied 收敛）；形态 B 路径 blocked=false
     // 碰不到它，finally 复位（MOMO_RUNTIME_CHILD 由整组 beforeEach/afterEach 置删）
     __setBashWriteWaitForTest({ wait: async () => ({ kind: 'denied' as const }) });
@@ -515,7 +525,7 @@ describe('后台命令的写拦截（设计 R6：只在结束时检测）', () =
     }
   }, 15_000);
 
-  it('auto：已结束后的第一次读取命中 → 上报 → 放行 → 按前台调用重启', async () => {
+  itDarwin('auto：已结束后的第一次读取命中 → 上报 → 放行 → 按前台调用重启', async () => {
     // wait 替身记录入参、返回 covered
     __setBashWriteWaitForTest({
       wait: async (o) => {
@@ -536,10 +546,18 @@ describe('后台命令的写拦截（设计 R6：只在结束时检测）', () =
       { dirs?: string[] } | undefined;
     expect(report?.dirs?.length).toBeGreaterThan(0); // report = sent 里第一条 write-blocked-report
     expect(findBgCommand(bgId, ctx.streamSessionId)!.status).toBe('ended');
-    await read(bgIdOf(r), 6000); // 新编号是另一条后台命令，等它结束
+    // 重启出的命令：新编号、command / mode 按启动它的那次调用原样（auto）。经表观察
+    // 它跑到结束——不用带等待的读取去等：它输出里同样有签名，读取会再触发一轮门控
+    const newId = restartedBgIdOf(r);
+    expect(newId).not.toBe(bgId);
+    const restarted = findBgCommand(newId, ctx.streamSessionId)!;
+    expect(restarted.command).toBe(SIGNED_AUTO_CMD);
+    expect(restarted.mode).toBe('auto');
+    await vi.waitFor(() => expect(findBgCommand(newId, ctx.streamSessionId)!.status).toBe('ended'), { timeout: 8000 });
+    expect(findBgCommand(newId, ctx.streamSessionId)!.exitCode).toBe(1);
   }, 20_000);
 
-  it('explicit：已结束后的第一次读取命中 → 放行 → 显式后台重启', async () => {
+  itDarwin('explicit：已结束后的第一次读取命中 → 放行 → 显式后台重启', async () => {
     // 放行 = covered：与 auto 那条同一个等待替身（不注入的话真等待循环会等用户处置）
     __setBashWriteWaitForTest({ wait: async () => ({ kind: 'covered' as const }) });
     const first = await exec({ command: SIGNED_EXPLICIT_CMD, run_in_background: true });
@@ -550,10 +568,21 @@ describe('后台命令的写拦截（设计 R6：只在结束时检测）', () =
     const r = await read(bgId, 6000);
     expect(r).toContain(`已获得授权并重新启动（原编号 ${bgId}）`);
     expect(r).toContain('已在后台启动');
-    await read(bgIdOf(r), 6000);
+    // 重启出的命令：新编号、command / mode 按启动它的那次调用原样（explicit）。经表
+    // 观察它跑到结束——不带等待的读取等不得它：它的输出里同样有签名，读取（哪怕
+    // 不带等待）会在「已结束」的检测点上再触发一轮门控。显式后台的 ended 只能由
+    // 读取入口的「探进程组」推进，这里用同一个判定谓词（组空）观察结束
+    const newId = restartedBgIdOf(r);
+    expect(newId).not.toBe(bgId);
+    const restarted = findBgCommand(newId, ctx.streamSessionId)!;
+    expect(restarted.command).toBe(SIGNED_EXPLICIT_CMD);
+    expect(restarted.mode).toBe('explicit');
+    await vi.waitFor(() => expect(restarted.status).toBe('shell-exited'), { timeout: 8000 });
+    expect(restarted.exitCode).toBe(1);
+    await vi.waitFor(() => expect(groupAlive(restarted.pgid!)).toBe(false), { timeout: 3000 });
   }, 20_000);
 
-  it('拒绝 / 超时：返回现有文案，不重启', async () => {
+  itDarwin('拒绝 / 超时：返回现有文案，不重启', async () => {
     for (const [kind, expected] of [
       ['denied', '用户已拒绝授权'],
       ['timeout', '授权等待超时'],
@@ -566,7 +595,7 @@ describe('后台命令的写拦截（设计 R6：只在结束时检测）', () =
     }
   }, 20_000);
 
-  it('没有签名的命令结束 → 不上报；检查过一次的不再检查', async () => {
+  itDarwin('没有签名的命令结束 → 不上报；检查过一次的不再检查', async () => {
     // wait 替身每次调用 push 一个计数、返回 denied
     __setBashWriteWaitForTest({
       wait: async (o) => {
@@ -589,4 +618,18 @@ describe('后台命令的写拦截（设计 R6：只在结束时检测）', () =
     await read(bgId2, 6000);
     expect(reportCount()).toBe(reportsAfterSigned);
   }, 20_000);
+
+  itDarwin('命令文本含签名、输出不含 → 不提示、不门控（裁定一：检测只看输出）', async () => {
+    // `#` 起注释：命令文本里有「Permission denied」，实际输出只有「ok」——
+    // 检测若把命令文本算进去（第一个提交那版），凭空弹授权卡
+    const first = await exec({ command: 'sleep 1.5; echo ok # Permission denied', timeoutMs: 1000 });
+    const bgId = bgIdOf(first);
+    // 运行中的读取（echo 还没跑，窗口为空）：不含提示
+    const running = await read(bgId);
+    expect(running).not.toContain('输出里有写拒绝的字样');
+    // 结束后的读取：窗口里只有「ok」→ 不门控、不上报，照常返回形态 D
+    const done = await read(bgId, 6000);
+    expect(done).toContain('已结束（exit_code: 0');
+    expect(reportCount()).toBe(0);
+  }, 15_000);
 });
