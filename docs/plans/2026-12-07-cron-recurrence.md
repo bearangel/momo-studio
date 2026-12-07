@@ -340,6 +340,9 @@ describe('validateRecurrenceRule（设计 R1 / R2 / R5）', () => {
     ['0 0 9 * * *', '只支持 5 段（分 时 日 月 周），不支持秒或年'],
     ['every:1000000000000000000000m', '间隔数值超出支持的范围'],
     ['*/1000000000000000000000 * * * *', '步长超出支持的范围'],
+    ['0 9 ? * *', '第 3 段（日）里有不支持的写法「?」'],
+    ['daily', UNRECOGNIZED],
+    ['every 30m', UNRECOGNIZED],
     ['@daily', UNRECOGNIZED],
     [42, '循环规则需为字符串'],
   ])('非法输入 %s → 人话报错', (input, error) => {
@@ -355,7 +358,7 @@ Expected: FAIL（`validateRecurrenceRule` 未导出）。
 
 - [ ] **Step 3: 实现 `validateRecurrenceRule`**
 
-`null` / `undefined` / 空白 → `null`；非字符串报「需为字符串」。分族识别只写一份——抽一个私有助手，供 `parseRecurrenceRule`（读侧，不 trim）与 `validateRecurrenceRule`（写侧，先 trim）共用，三族的正则、换算模板与间隔下限不得各抄一份。带 `cron:` / `daily@` / `weekly@` 前缀的输入先取表达式或换算，再交 `parseCron`；不带前缀但「长得像 cron」的输入（按空白切开后每段只含数字、字母、`*` `,` `-` `/`）也交 `parseCron`，段数不对的具体报错（4 段、6 段各一句，附录 B）由它给出；其余（`每周一`、`@daily`、`every:30x`）才给「无法识别」那句。间隔的 n 与 cron 的步长都必须是安全整数：否则分别报「间隔数值超出支持的范围」「步长超出支持的范围」——否则归一串会出现科学计数法，读侧认不出来（R2「重复归一不再变化」、R5「写入即校验」）。解析成功后归一——间隔族写 `every:<n><unit>`，cron 族写 `cron:` + 归一表达式，并用 `nextCronRun(now ?? Date.now(), 表达式)` 判 5 年内可达。**全程不抛错**，失败一律走返回值（规则坏不得拖垮调用方）。
+`null` / `undefined` / 空白 → `null`；非字符串报「需为字符串」。分族识别只写一份——抽一个私有助手，供 `parseRecurrenceRule`（读侧，不 trim）与 `validateRecurrenceRule`（写侧，先 trim）共用，三族的正则、换算模板与间隔下限不得各抄一份。带 `cron:` / `daily@` / `weekly@` 前缀的输入先取表达式或换算，再交 `parseCron`。不带前缀的输入分三种：恰好 5 段的**一律**交 `parseCron`（哪怕是 `0 9 ? * *`，具体的不支持写法报错由它给出）；段数为 4、6、7 且每段只含数字、字母、`*` `,` `-` `/` 的也交 `parseCron`（段数不对的具体报错〔4 段、6 段各一句，附录 B〕由它给出）；其余（`每周一`、`@daily`、`every:30x`、`daily`、`every 30m` 这类自由文本）才给「无法识别」那句。间隔的 n 与 cron 的步长都必须是安全整数，且 n × 单位毫秒数不超过 Date 的上限（8.64×10¹⁵）：否则分别报「间隔数值超出支持的范围」「步长超出支持的范围」——否则归一串会出现科学计数法，读侧认不出来（R2「重复归一不再变化」、R5「写入即校验」）。解析成功后归一——间隔族写 `every:<n><unit>`，cron 族写 `cron:` + 归一表达式，并用 `nextCronRun(now ?? Date.now(), 表达式)` 判 5 年内可达。**全程不抛错**，失败一律走返回值（规则坏不得拖垮调用方）。
 
 - [ ] **Step 4: 跑测试确认通过**
 
