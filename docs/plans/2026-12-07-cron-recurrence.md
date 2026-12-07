@@ -204,7 +204,8 @@ describe('nextCronRun / parseRecurrenceRule / nextRecurrenceRuns（设计 R3）'
   it('日与周同时受限取「或」；时刻 = 分钟集合 × 小时集合', () => {
     expect(nextCronRun(at(2026, 12, 7), '0 9 15 * 1')).toBe(at(2026, 12, 7, 9));      // 周一命中（不是 15 号）
     expect(nextCronRun(at(2026, 12, 7, 9, 1), '0 9 15 * 1')).toBe(at(2026, 12, 14, 9));
-    expect(nextCronRun(at(2026, 12, 7, 8, 1), '15,45 8,12 * * *')).toBe(at(2026, 12, 7, 8, 45));
+    expect(nextCronRun(at(2026, 12, 7, 8, 1), '15,45 8,12 * * *')).toBe(at(2026, 12, 7, 8, 15));   // 起算点在首个分钟值之前
+    expect(nextCronRun(at(2026, 12, 7, 8, 41), '15,45 8,12 * * *')).toBe(at(2026, 12, 7, 8, 45));  // 同小时内取后一个分钟值
     expect(nextCronRun(at(2026, 12, 7, 8, 46), '15,45 8,12 * * *')).toBe(at(2026, 12, 7, 12, 15));
   });
   it('每分钟的规则与 5 年无解', () => {
