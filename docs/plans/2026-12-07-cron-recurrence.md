@@ -409,7 +409,7 @@ export function builderToRule(model: BuilderModel): RecurrenceValidation;
 export function describeRecurrence(rule: string): string;
 ```
 
-形状约定（设计 R4）：固定时间点的小时与分钟一律写成逗号列表（不压缩成区间）；时间段写成单个小时区间、步长大于 1 才带 `/n`，起始分钟不大于截止分钟时止时 = 截止小时，否则 = 截止小时 − 1（止时小于起时报「结束时间需晚于第一次运行」）。回读：分钟是单个值且小时是单个区间 → 时间段，否则 → 固定时间点；月受限、或日与周同时受限 → 自定义。识别不了的规则 → 自定义模式，`expression` = 去掉 `cron:` 前缀的原文。
+形状约定（设计 R4）：固定时间点的小时与分钟一律写成逗号列表（不压缩成区间）；时间段写成单个小时区间、步长大于 1 才带 `/n`，起始分钟不大于截止分钟时止时 = 截止小时，否则 = 截止小时 − 1（止时小于起时报「结束时间需晚于第一次运行」）。回读：分钟是单个值且小时是单个区间 → 时间段，否则 → 固定时间点；月受限、或日与周同时受限 → 自定义。识别不了的规则 → 自定义模式，`expression` = 去掉 `cron:` 前缀的原文。回读时小时区间的步长不在 1–23 的（如 `8-18/24`），按固定时间点处理（取展开后的小时集合）——界面生成不出这样的时间段，照原样回读成时间段会让编辑弹窗不动它直接保存也被拒。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -427,6 +427,7 @@ describe('ruleToBuilder / builderToRule（设计 R4）', () => {
     ['cron:30 8,10,12 * * 0,6', { mode: 'weekly', weekdays: [0, 6], timeKind: 'points' }],
     ['cron:0 9 1,15 * *', { mode: 'monthly', monthDays: [1, 15], timeKind: 'points' }],
     ['cron:0 0 1 1 *', { mode: 'custom', expression: '0 0 1 1 *' }],
+    ['cron:0 8-18/24 * * *', { mode: 'daily', timeKind: 'points', hours: [8], minutes: [0] }],   // 步长超出 1–23，不回读成时间段
     ['cron:0 9 1 * 1', { mode: 'custom' }],                                       // 日与周同时受限
     ['daily@09:00', { mode: 'daily', timeKind: 'points', hours: [9], minutes: [0] }],   // 旧编码回填
     ['every:30m', { mode: 'interval', everyN: 30, unit: 'm' }],
@@ -439,6 +440,13 @@ describe('ruleToBuilder / builderToRule（设计 R4）', () => {
     'cron:0,30 9,18 * * *', 'cron:30 8-17/2 * * 1-5', 'cron:0 8-18 * * *', 'every:2h',
   ])('生成 → 回读 → 再生成，逐形状稳定：%s', (rule) => {
     expect(builderToRule(ruleToBuilder(rule))).toEqual({ ok: true, rule });
+  });
+  it('模型级幂等：回读 → 生成 → 再回读，模型不变', () => {
+    for (const rule of ['cron:0 9,12,18 * * *', 'cron:0 8-18/2 * * 1-5', 'cron:0 9 1,15 * *', 'cron:0 8-18/24 * * *', 'every:2h']) {
+      const once = ruleToBuilder(rule);
+      const again = builderToRule(once);
+      expect(again.ok && ruleToBuilder(again.rule)).toEqual(once);
+    }
   });
   it.each<[Partial<BuilderModel>, string]>([
     [{ mode: 'weekly' }, '请至少选择一个星期'],
@@ -466,6 +474,13 @@ describe('describeRecurrence（设计 R9、附录 A）', () => {
     ['cron:0 8-18/2 * * 1-5', '周一到周五 08:00–18:00，每 2 小时运行'],
     ['cron:30 8-17/2 * * 1-5', '周一到周五 08:30–16:30，每 2 小时运行'],
     ['cron:0 8-18 * * *', '每天 08:00–18:00，每小时运行'],
+    ['cron:0 8-9/2 * * *', '每天 08:00'],                                  // 只跑一次的时间段
+    ['cron:0,20 9,10 * * *', '每天 09:00、09:20、10:00、10:20'],           // 分钟没铺满整小时，不是网格
+    ['cron:10,40 9,10 * * *', '每天 09:10–10:40，每 30 分钟'],
+    ['cron:0 8-18/24 * * *', '每天 08:00'],                                // 步长超出界面范围的区间按固定时间点回读
+    ['cron:0 9 * * 0-6', '每天 09:00'],                                    // 全选 7 天
+    ['cron:* * * * *', '每 1 分钟'],
+    ['cron:0 9 1 * 1', '1 号或周一 09:00'],                                // 日与周同时受限，引擎取或
     ['cron:0 9 * * 0,6', '每周六、周日 09:00'],
     ['cron:0 9 1,15 * *', '每月 1 号、15 号 09:00'],
     ['cron:*/10 * * * *', '每 10 分钟'],
@@ -489,7 +504,7 @@ Expected: FAIL（四个函数未导出）。
 
 - [ ] **Step 3: 实现 `emptyBuilderModel` / `ruleToBuilder` / `builderToRule` / `describeRecurrence`**
 
-`ruleToBuilder` 先经 `validateRecurrenceRule` 归一（旧编码因此自然回填到对应模式），再按形状约定拆字段。`describeRecurrence` 走 `ruleToBuilder`：界面形状用自然句式——星期连成一串的写「周一到周五」；时刻排成规则网格的写「起–止，每 N 分钟 / 小时」（步长 1 写「每小时运行」）；否则逐个列出，超过 6 个写成「前几个 等 N 个时刻」；时间段的「止」是**最后一次实际运行的时刻**。自定义模式逐段直译，月 / 日 / 星期在前、时刻在后；实在描述不了返回规则原文。
+`ruleToBuilder` 先经 `validateRecurrenceRule` 归一（旧编码因此自然回填到对应模式），再按形状约定拆字段。`describeRecurrence` 走 `ruleToBuilder`：界面形状用自然句式——星期连成一串的写「周一到周五」；时刻排成规则网格的写「起–止，每 N 分钟 / 小时」（步长 1 写「每小时运行」），**规则网格的判据是「小时连续、分钟等差、且分钟个数 × 步长 = 60」**（分钟集合没铺满整小时就不是网格，逐个列出）；否则逐个列出，超过 6 个写成「前几个 等 N 个时刻」；时间段的「止」是**最后一次实际运行的时刻**，最后一次就落在起始小时时直接写 `${起始}`（不写「08:00–08:00」）。自定义模式逐段直译，月 / 日 / 星期在前、时刻在后，日与周同时受限时用「或」连接（引擎取或，如「1 号或周一 09:00」）；实在描述不了返回规则原文。
 
 - [ ] **Step 4: 跑测试确认通过**
 
