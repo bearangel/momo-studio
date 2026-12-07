@@ -210,13 +210,15 @@ export function BoardCard({ task, selected, onClick, groupChip }: BoardCardProps
           )}
           {/* 执行者（管理 / 展示面：保留并标）：所属插件在本工作空间停用时名字后带「插件已停用」。
               2026-12-07 方案 C：名字单行截断（title 给全名）；标记排在名字右边，排不下才换到名字下方——
-              靠外层的 flex-wrap，所以有没有标记都是同一串类名。外层 self-start：名字占两行时与同一行里的
-              分组标签顶对齐。内层的 min-w-0 / max-w-full 是截断落在名字上的前提（嵌套 flex 里不写，
-              名字会撑破卡片） */}
+              靠外层的 flex-wrap，所以有没有标记都是同一串类名。内层的 min-w-0 / max-w-full 是截断落在
+              名字上的前提（嵌套 flex 里不写，名字会撑破卡片）；图标 shrink-0——名字再长也不参与收缩
+              （不写时图标和名字按比例分摊收缩，长名下被压成细屑）。外层不加 self-start：分组标签与两行的
+              执行者永远上不了同一行（flex 换行按各项的最大内容宽度收行），加了反而让「标签 + 单行执行者」
+              的同行配置错位 */}
           {task.assigneeAgentId && (
-            <span className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-1 self-start">
+            <span className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-1">
               <span className="flex min-w-0 max-w-full items-center gap-1">
-                <Bot size={11} strokeWidth={1.75} aria-hidden />
+                <Bot size={11} strokeWidth={1.75} aria-hidden className="shrink-0" />
                 <span className="truncate" title={names.agentName(task.assigneeAgentId)}>
                   {names.agentName(task.assigneeAgentId)}
                 </span>

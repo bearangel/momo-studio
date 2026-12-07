@@ -633,8 +633,12 @@ describe('BoardCard 失败 errorMessage 行（v2 生命周期）', () => {
 // （靠外层的 flex-wrap）——有没有标记都是同一串类名。jsdom 量不了布局：这里锁的是类名结构，
 // 真实尺寸由预览的测量脚本与真机验收对（设计 2026-12-07-plugin-unavailable-followup §4.2）。
 describe('BoardCard 执行者一项：名字单行截断，「插件已停用」标记排不下才换行（2026-12-07 方案 C）', () => {
-  /** 外层：排不下才换行；名字占两行时与同一行里的分组标签顶对齐 */
-  const EXEC_WRAP = 'inline-flex min-w-0 max-w-full flex-wrap items-center gap-1 self-start';
+  /**
+   * 外层：排不下才换行。没有 self-start——分组标签与两行的执行者永远上不了同一行（flex 换行按各项的
+   * 最大内容宽度收行），而可达的「标签 + 单行执行者」同行配置里 self-start 反而让执行者文字高出
+   * 约一像素（整分支评审 Important 2，设计 R4 已撤销）
+   */
+  const EXEC_WRAP = 'inline-flex min-w-0 max-w-full flex-wrap items-center gap-1';
   /** 内层一行：图标 + 名字 */
   const NAME_ROW = 'flex min-w-0 max-w-full items-center gap-1';
   const SHAPE_C_CLASS =
@@ -679,7 +683,11 @@ describe('BoardCard 执行者一项：名字单行截断，「插件已停用」
     expect(name.className).toBe('truncate');
     expect(name.textContent).toBe('导航员');
     expect(row.className).toBe(NAME_ROW);
-    expect(row.querySelector('svg')).toHaveAttribute('width', '11');
+    // 图标不参与收缩：名字再长，图标也是 11 × 11（整分支评审 Important 1——没写 shrink-0 时
+    // 图标和名字按比例分摊收缩，长名下被压成 3.6px 宽的细屑）
+    const icon = row.querySelector('svg');
+    expect(icon).toHaveAttribute('width', '11');
+    expect(icon).toHaveClass('shrink-0');
     expect(wrap.className).toBe(EXEC_WRAP);
     // 整行字号不变
     expect(wrap.parentElement?.className).toContain('text-[11px] text-tertiary');

@@ -513,13 +513,14 @@ export function TaskDetailPanel({ taskId, onClose }: TaskDetailPanelProps) {
           </div>
           {/* 指派 agent（展示面：保留并标）：所属插件在本工作空间停用时名字后带「插件已停用」。
               2026-12-07 方案 C：名字单行截断（title 给全名）；标记排在名字右边，排不下才换到名字下方——
-              靠外层的 flex-wrap，所以有没有标记都是同一串类名（看板卡片同形，那边另有 self-start） */}
+              靠外层的 flex-wrap，所以有没有标记都是同一串类名（看板卡片同形）。图标 shrink-0：名字再长
+              也不参与收缩 */}
           {task.assigneeAgentId && (
             <div className="flex flex-col gap-0.5">
               <span className="text-tertiary">指派 agent</span>
               <span className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-1 text-secondary">
                 <span className="flex min-w-0 max-w-full items-center gap-1">
-                  <Bot size={11} strokeWidth={1.75} aria-hidden />
+                  <Bot size={11} strokeWidth={1.75} aria-hidden className="shrink-0" />
                   <span className="truncate" title={names.agentName(task.assigneeAgentId)}>
                     {names.agentName(task.assigneeAgentId)}
                   </span>

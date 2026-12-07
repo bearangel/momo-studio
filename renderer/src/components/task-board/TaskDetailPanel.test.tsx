@@ -911,7 +911,10 @@ describe('TaskDetailPanel 指派 agent 一格：名字单行截断，「插件�
     expect(value.className).toBe(VALUE_WRAP);
     const row = value.firstElementChild as HTMLElement;
     expect(row.className).toBe(NAME_ROW);
-    expect(row.querySelector('svg')).toHaveAttribute('width', '11');
+    // 图标不参与收缩：名字再长，图标也是 11 × 11（整分支评审 Important 1）
+    const icon = row.querySelector('svg');
+    expect(icon).toHaveAttribute('width', '11');
+    expect(icon).toHaveClass('shrink-0');
     const name = within(row).getByTitle('导航员');
     expect(name.className).toBe('truncate');
     expect(name.textContent).toBe('导航员');
