@@ -1,14 +1,16 @@
 // electron/src/main/task/recurrence.ts
 //
-// 循环任务规则（spec §7）：三种预设编码 + 完成后续期生成。
-//   every:Nm|Nh|Nd  间隔型——从完成时间起算
-//   daily@HH:mm      每天——取严格晚于 from 的下一个时间点
-//   weekly@D,HH:mm   每周（0=周日）——取严格晚于 from 的下一个时间点
-// 本期不做 cron 解析（spec D5）；非法规则一律 nextRun → null（不抛错，
-// spawn 侧静默跳过——规则坏了不能拖垮任务终态处理链）。
+// 循环任务规则（spec §7）：规则分族 + 完成后续期生成。
+//   every:Nm|Nh|Nd    间隔型——从完成时间起算加时段
+//   cron:<5 段表达式>  cron 型——严格晚于 from 的下一个匹配时刻
+//   daily@HH:mm / weekly@D,HH:mm  旧编码——经 parseRecurrenceRule 换算成 cron，
+//                     与 cron: 族走同一推算引擎（设计 R1 / R3），存量行为不变
+// 规则解析与 cron 推算统一在 recurrence-rule.ts（纯规则叶子）；非法规则一律
+// nextRun → null（不抛错，spawn 侧静默跳过——规则坏了不能拖垮任务终态处理链）。
 import { getDb } from '../storage/db';
 import { getTask, insertTask } from '../storage/tasks/repo';
 import { logger } from '../logger';
+import { nextCronRun, parseRecurrenceRule } from './recurrence-rule';
 
 const MINUTE = 60_000;
 const HOUR = 3_600_000;
@@ -16,39 +18,13 @@ const DAY = 86_400_000;
 
 /** 推算下次运行时间；规则非法返回 null */
 export function nextRun(from: number, rule: string): number | null {
-  // 捕获组索引访问（noUncheckedIndexedAccess 下为 string | undefined）；
-  // 正则匹配后必存在，?? '' 仅作 TS 兜底，运行时不触发（regex 命中）。
-  const ev = /^every:(\d+)([mhd])$/.exec(rule);
-  if (ev) {
-    const n = parseInt(ev[1] ?? '', 10);
-    if (n <= 0) return null;
-    const unitMs = ev[2] === 'm' ? MINUTE : ev[2] === 'h' ? HOUR : DAY;
-    return from + n * unitMs;
+  const plan = parseRecurrenceRule(rule);
+  if (plan === null) return null;
+  if (plan.family === 'interval') {
+    const unitMs = plan.unit === 'm' ? MINUTE : plan.unit === 'h' ? HOUR : DAY;
+    return from + plan.everyN * unitMs;
   }
-  const dv = /^daily@(\d{1,2}):(\d{2})$/.exec(rule);
-  if (dv) {
-    const h = parseInt(dv[1] ?? '', 10);
-    const mi = parseInt(dv[2] ?? '', 10);
-    if (h > 23 || mi > 59) return null;
-    const d = new Date(from);
-    d.setHours(h, mi, 0, 0);
-    if (d.getTime() <= from) d.setDate(d.getDate() + 1);
-    return d.getTime();
-  }
-  const wv = /^weekly@(\d),(\d{1,2}):(\d{2})$/.exec(rule);
-  if (wv) {
-    const wd = parseInt(wv[1] ?? '', 10);
-    const h = parseInt(wv[2] ?? '', 10);
-    const mi = parseInt(wv[3] ?? '', 10);
-    if (wd > 6 || h > 23 || mi > 59) return null;
-    const d = new Date(from);
-    d.setHours(h, mi, 0, 0);
-    const offset = (wd - d.getDay() + 7) % 7;
-    let t = d.getTime() + offset * DAY;
-    if (t <= from) t += 7 * DAY;
-    return t;
-  }
-  return null;
+  return nextCronRun(from, plan.expression);
 }
 
 /**

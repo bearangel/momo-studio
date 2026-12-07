@@ -6,7 +6,7 @@
 // （constructor / __proto__）与星期区间端点 7 的回归用例分别落在非法输入表与
 // 「星期数值域 0–7」一节。
 import { describe, it, expect } from 'vitest';
-import { parseCron } from '../../src/main/task/recurrence-rule';
+import { nextCronRun, nextRecurrenceRuns, parseCron, parseRecurrenceRule } from '../../src/main/task/recurrence-rule';
 
 describe('parseCron（设计 R2）', () => {
   it('通行写法全部可解析', () => {
@@ -106,5 +106,58 @@ describe('parseCron 幂等（合法输入全量回归）', () => {
     const once = parseCron(input);
     expect(once.ok, input).toBe(true);
     if (once.ok) expect(parseCron(once.expression), input).toEqual(once);
+  });
+});
+
+describe('nextCronRun / parseRecurrenceRule / nextRecurrenceRuns（设计 R3）', () => {
+  const at = (y: number, mo: number, d: number, h = 0, mi = 0): number => new Date(y, mo - 1, d, h, mi).getTime();
+  it('用户例子：周一 08:30 起算 → 当天 10:00；周一 19:30 起算 → 周二 08:00', () => {
+    expect(nextCronRun(at(2026, 12, 7, 8, 30), '0 8-18/2 * * 1-5')).toBe(at(2026, 12, 7, 10));
+    expect(nextCronRun(at(2026, 12, 7, 19, 30), '0 8-18/2 * * 1-5')).toBe(at(2026, 12, 8, 8));
+  });
+  it('严格晚于：恰在匹配时刻上起算 → 取下一个（周五 18:00 → 周一 08:00）', () => {
+    expect(nextCronRun(at(2026, 12, 11, 18), '0 8-18/2 * * 1-5')).toBe(at(2026, 12, 14, 8));
+  });
+  it('跨周末、跨月、闰日', () => {
+    expect(nextCronRun(at(2026, 12, 11, 10), '0 9 * * 1-5')).toBe(at(2026, 12, 14, 9));
+    expect(nextCronRun(at(2026, 2, 1), '0 9 31 * *')).toBe(at(2026, 3, 31, 9));
+    expect(nextCronRun(at(2026, 3, 1), '0 0 29 2 *')).toBe(at(2028, 2, 29));
+  });
+  it('日与周同时受限取「或」；时刻 = 分钟集合 × 小时集合', () => {
+    expect(nextCronRun(at(2026, 12, 7), '0 9 15 * 1')).toBe(at(2026, 12, 7, 9));      // 周一命中（不是 15 号）
+    expect(nextCronRun(at(2026, 12, 7, 9, 1), '0 9 15 * 1')).toBe(at(2026, 12, 14, 9));
+    expect(nextCronRun(at(2026, 12, 7, 8, 1), '15,45 8,12 * * *')).toBe(at(2026, 12, 7, 8, 15));   // 起算点在首个分钟值之前
+    expect(nextCronRun(at(2026, 12, 7, 8, 41), '15,45 8,12 * * *')).toBe(at(2026, 12, 7, 8, 45));  // 同小时内取后一个分钟值
+    expect(nextCronRun(at(2026, 12, 7, 8, 46), '15,45 8,12 * * *')).toBe(at(2026, 12, 7, 12, 15));
+  });
+  it('每分钟的规则与 5 年无解', () => {
+    expect(nextCronRun(at(2026, 12, 7, 8, 30), '* * * * *')).toBe(at(2026, 12, 7, 8, 31));
+    expect(nextCronRun(at(2026, 1, 1), '0 0 31 2 *')).toBeNull();
+  });
+  it('nextRecurrenceRuns：cron 接连取几个；间隔从 from 起算；非法为空', () => {
+    expect(nextRecurrenceRuns('cron:0 9 * * 1-5', at(2026, 12, 11, 10), 3))
+      .toEqual([at(2026, 12, 14, 9), at(2026, 12, 15, 9), at(2026, 12, 16, 9)]);
+    expect(nextRecurrenceRuns('every:30m', 1000, 2)).toEqual([1000 + 30 * 60_000, 1000 + 60 * 60_000]);
+    expect(nextRecurrenceRuns('???', 1000, 2)).toEqual([]);
+  });
+  it('parseRecurrenceRule：三族 + 旧编码换算', () => {
+    expect(parseRecurrenceRule('every:30m')).toEqual({ family: 'interval', everyN: 30, unit: 'm' });
+    expect(parseRecurrenceRule('cron:0 9 * * 1')).toEqual({ family: 'cron', expression: '0 9 * * 1' });
+    expect(parseRecurrenceRule('daily@09:00')).toEqual({ family: 'cron', expression: '0 9 * * *' });
+    expect(parseRecurrenceRule('weekly@1,09:00')).toEqual({ family: 'cron', expression: '0 9 * * 1' });
+    expect(parseRecurrenceRule(null)).toBeNull();
+    expect(parseRecurrenceRule('???')).toBeNull();
+  });
+  it('夏令时：不存在的 02:30 顺延到 03:30，重复的 01:30 取先出现的一次（东四区）', () => {
+    const prev = process.env.TZ;
+    process.env.TZ = 'America/New_York';
+    try {
+      const spring = nextCronRun(at(2026, 3, 8), '30 2 * * *')!;
+      expect(new Date(spring).getUTCHours()).toBe(7);        // 03:30 EDT
+      const autumn = nextCronRun(at(2026, 11, 1), '30 1 * * *')!;
+      expect(new Date(autumn).getUTCHours()).toBe(5);        // 01:30 EDT（不是 06:30Z 的那一次）
+    } finally {
+      if (prev === undefined) delete process.env.TZ; else process.env.TZ = prev;
+    }
   });
 });

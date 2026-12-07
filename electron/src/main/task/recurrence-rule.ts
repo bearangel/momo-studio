@@ -253,3 +253,138 @@ export function parseCron(expression: string): CronParse {
   }
   return { ok: true, expression: normalized.join(' '), fields };
 }
+
+// ---------------------------------------------------------------------------
+// 推算引擎（设计 R3）：cron 语义的「下一个匹配时刻」与规则串分族
+// ---------------------------------------------------------------------------
+
+/** 间隔族的时间单位（`every:<n><单位>`） */
+export type RecurrenceUnit = 'm' | 'h' | 'd';
+
+/** 规则串解析出的可执行计划：间隔族直接加时段；cron 族交给推算引擎 */
+export type RecurrencePlan =
+  | { family: 'interval'; everyN: number; unit: RecurrenceUnit }
+  | { family: 'cron'; expression: string }; // 归一后的 5 段，不含 cron: 前缀
+
+/**
+ * 规则串 → 可执行计划；null / 非法 → null（全程不抛错）。
+ * 识别顺序：`every:` → `cron:` → `daily@` / `weekly@`——旧编码在此换算成
+ * cron 表达式再交 parseCron（设计 R1 / R3），换算后越界的数值（如
+ * `daily@25:00`、`daily@09:60`）由 parseCron 拒绝，与旧实现同一判定域、
+ * 结果同为 null；`weekly@` 的星期只认 0–6（与旧实现同值域，7 及以上判非法，
+ * 存量库里这类串改前本就不续期，不因升级开始续期）。
+ * 各族正则都锚定原文首尾（不 trim）：`null` 与纯空白落到底部返回 null，
+ * 带首尾空白的串也与旧 nextRun 一致判非法。
+ */
+export function parseRecurrenceRule(rule: string | null): RecurrencePlan | null {
+  const ev = /^every:(\d+)([mhd])$/.exec(rule ?? '');
+  if (ev) {
+    const n = parseInt(ev[1] ?? '', 10);
+    if (n < 1) return null;
+    const unit = ev[2] ?? '';
+    if (unit !== 'm' && unit !== 'h' && unit !== 'd') return null;
+    return { family: 'interval', everyN: n, unit };
+  }
+  if (rule !== null && rule.startsWith('cron:')) {
+    // 表达式部分（首尾与段间空白）由 parseCron 收拢，落库存归一串
+    const parsed = parseCron(rule.slice(5));
+    return parsed.ok ? { family: 'cron', expression: parsed.expression } : null;
+  }
+  const dv = /^daily@(\d{1,2}):(\d{2})$/.exec(rule ?? '');
+  if (dv) {
+    // daily@HH:mm → <分> <时> * * *
+    const parsed = parseCron(`${dv[2] ?? ''} ${dv[1] ?? ''} * * *`);
+    return parsed.ok ? { family: 'cron', expression: parsed.expression } : null;
+  }
+  const wv = /^weekly@([0-6]),(\d{1,2}):(\d{2})$/.exec(rule ?? '');
+  if (wv) {
+    // weekly@D,HH:mm → <分> <时> * * <星期>
+    const parsed = parseCron(`${wv[3] ?? ''} ${wv[2] ?? ''} * * ${wv[1] ?? ''}`);
+    return parsed.ok ? { family: 'cron', expression: parsed.expression } : null;
+  }
+  return null;
+}
+
+/** 5 年窗口按天推进的天数上限：366×5 + 2，任何 5 年（含两个闰日）都够 */
+const NEXT_RUN_MAX_DAYS = 366 * 5 + 2;
+
+/**
+ * 严格晚于 from 的下一个匹配时刻（毫秒）；非法表达式、from 不是有限数、
+ * 或 5 年内无解 → null（不抛错）。
+ *
+ * 算法：从 from 所在的本地日期起逐日向后——本地日期运算（`new Date(年, 月, 日+1)`
+ * 的规范化翻月翻年），不做毫秒累加 24 小时，避免夏令时日的整点偏移。某天是否
+ * 匹配：先看月字段；再看日——日与周都不是 `*` 时任一匹配即算（cron 语义取
+ * 「或」），否则看被限制的那一个，都是 `*` 则每天匹配。匹配日里按小时升序 ×
+ * 分钟升序遍历，取第一个严格大于 from 的 `new Date(年, 月, 日, 时, 分)`。
+ *
+ * 夏令时（2026-12-07 实测，Electron node 模式 / V8）：不存在的钟面时刻（春季
+ * 缺口）由 Date 构造顺延为缺口后的时刻；重复出现的钟面时刻（秋季重叠）默认取
+ * 先出现的一次（DST 偏移那次）——正合本引擎口径，无需显式取边。
+ */
+export function nextCronRun(from: number, expression: string): number | null {
+  if (!Number.isFinite(from)) return null;
+  const parsed = parseCron(expression);
+  if (!parsed.ok) return null;
+  const { minutes, hours, daysOfMonth, months, daysOfWeek } = parsed.fields;
+
+  // from 所在的本地日期（年 / 月（0 起）/ 日）
+  const start = new Date(from);
+  let year = start.getFullYear();
+  let month = start.getMonth();
+  let day = start.getDate();
+  for (let visited = 0; visited < NEXT_RUN_MAX_DAYS; visited += 1) {
+    // 月字段（months 为 null = '*'；fields.months 的值域是 1–12）
+    if (months === null || months.includes(month + 1)) {
+      // 日与周都受限 → 任一命中即算；只受限一个 → 看被限制的（另一个恒 true）
+      const domOk = daysOfMonth === null || daysOfMonth.includes(day);
+      const dowOk = daysOfWeek === null || daysOfWeek.includes(new Date(year, month, day).getDay());
+      const dayOk = daysOfMonth !== null && daysOfWeek !== null ? domOk || dowOk : domOk && dowOk;
+      if (dayOk) {
+        // 小时升序 × 分钟升序，第一个严格晚于 from 的钟面时刻
+        for (const hour of hours) {
+          for (const minute of minutes) {
+            const at = new Date(year, month, day, hour, minute).getTime();
+            if (at > from) return at;
+          }
+        }
+      }
+    }
+    // 推进到下一天（本地日期运算；翻月翻年由 Date 规范化处理）
+    const nextDay = new Date(year, month, day + 1);
+    year = nextDay.getFullYear();
+    month = nextDay.getMonth();
+    day = nextDay.getDate();
+  }
+  return null;
+}
+
+/** 间隔族单位 → 毫秒（单点换算，nextRun 的间隔分支同用一份） */
+const UNIT_MS: Record<RecurrenceUnit, number> = { m: 60_000, h: 3_600_000, d: 86_400_000 };
+
+/**
+ * 接连 count 个下一次运行时刻：间隔族 = from + k·n·单位（k = 1…count）；
+ * cron 族 = 从 from 起逐个推进（每个都严格晚于前一个）。规则解析不了、
+ * count 不是正整数、from 不是有限数 → []（不抛错）；cron 族推到 5 年无解
+ * 时提前收束（返回已得到的若干个）。
+ */
+export function nextRecurrenceRuns(rule: string, from: number, count: number): number[] {
+  if (!Number.isInteger(count) || count < 1 || !Number.isFinite(from)) return [];
+  const plan = parseRecurrenceRule(rule);
+  if (plan === null) return [];
+  if (plan.family === 'interval') {
+    const step = plan.everyN * UNIT_MS[plan.unit];
+    const runs: number[] = [];
+    for (let k = 1; k <= count; k += 1) runs.push(from + k * step);
+    return runs;
+  }
+  const runs: number[] = [];
+  let cursor = from;
+  for (let k = 0; k < count; k += 1) {
+    const next = nextCronRun(cursor, plan.expression);
+    if (next === null) break;
+    runs.push(next);
+    cursor = next;
+  }
+  return runs;
+}

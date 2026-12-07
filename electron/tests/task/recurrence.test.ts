@@ -54,10 +54,15 @@ describe('nextRun 纯函数', () => {
     expect(nextRun(base, 'weekly@3,09:00')).toBe(new Date(2026, 8, 9, 9, 0).getTime());
   });
   it('非法规则 / 非法数值 → null', () => {
-    expect(nextRun(base, 'cron:0 9 * * *')).toBeNull();
+    expect(nextRun(base, '???')).toBeNull();
     expect(nextRun(base, 'every:0m')).toBeNull();
     expect(nextRun(base, 'daily@25:00')).toBeNull();
     expect(nextRun(base, '')).toBeNull();
+  });
+  it('cron 族经 nextRun 与旧编码走同一引擎；库里的坏规则不抛（设计 R3）', () => {
+    expect(nextRun(base, 'cron:0 8-18/2 * * 1-5')).toBe(new Date(2026, 8, 7, 10, 0).getTime());
+    expect(nextRun(base, 'cron:0 9 * *')).toBeNull();
+    expect(nextRun(base, '???')).toBeNull();
   });
 });
 
@@ -116,6 +121,18 @@ describe('spawnNextInstanceIfRecurring', () => {
     spawnNextInstanceIfRecurring('T-002');
     expect(listTasks({ workspaceId: 'ws1' })).toHaveLength(2);
   });
+
+  it('cron 族续期：子实例的计划时间 = 下一个时间点，规则串原样复制', () => {
+    const id = insertTask({
+      workspaceId: 'ws1', title: '巡检', description: '', creatorUserId: 'owner',
+      status: 'completed', recurrenceRule: 'cron:0 8-18/2 * * 1-5',
+      completedAt: new Date(2026, 11, 7, 9, 5).getTime(),   // 周一 09:05 完成
+    }).id;
+    spawnNextInstanceIfRecurring(id);
+    const child = listTasks({ workspaceId: 'ws1', archived: 'exclude' })[0]!;
+    expect(child.scheduledAt).toBe(new Date(2026, 11, 7, 10, 0).getTime());
+    expect(child.recurrenceRule).toBe('cron:0 8-18/2 * * 1-5');
+  });
 });
 
 
@@ -167,7 +184,7 @@ describe('循环任务自动归档 + 链根继承（2026-11-19）', () => {
   });
 
   it('链断（规则解析失败）→ 不归档、不续期（最后实例留 completed 泳道）', () => {
-    const id = seedCompleted('cron:0 9 * * *'); // 非法规则
+    const id = seedCompleted('cron:0 9 * *'); // 非法规则（4 段）
     spawnNextInstanceIfRecurring(id);
     expect(getTask(id)!.archivedAt).toBeNull();
     expect(listTasks({ workspaceId: 'ws1' })).toHaveLength(1);
