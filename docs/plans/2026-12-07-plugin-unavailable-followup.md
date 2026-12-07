@@ -551,3 +551,14 @@ Expected: typecheck 0、lint 0；electron 与 main 基线一致（738 文件 / 7
 Expected: 六项全部与预览一致；报告写进 `.omo/qa-reports/2026-12-07-plugin-unavailable-followup/report.md`，矩阵 W5 回填。
 
 - [ ] **Step 3: 收尾**：`Final review`（全新上下文的评审者审整条分支）→ 修复波（每条 RED→GREEN + 全量绿）→ `finishing-a-development-branch`。
+
+---
+
+## 执行期修订（2026-12-07；以台账 `.superpowers/sdd/2026-12-07-plugin-unavailable-followup/progress.md` 为准）
+
+- **Task 2 的定值改了两处**（整分支评审 Important 1 / 2，提交 `75e96d36`；设计 §7）：
+  - 内层一行的 `Bot` 图标加 `shrink-0`——不写它，名字被截断时图标被横向压成细屑。`BoardCard.test.tsx` 与 `TaskDetailPanel.test.tsx` 的「不可用」用例各加 `toHaveClass('shrink-0')`。
+  - `EXEC_WRAP` 去掉末尾的 ` self-start`（上面 Interfaces 与 Step 1 代码块里的旧值作废）——设计 R4 撤销。
+  - 实测数字随之变化：长名在卡片里截到 131px（任务详情 150.5px）。
+- **Review Focus** 五条不变；评审另指出创建协作会话弹窗「成员先到、定义后到」的切换路径没有专门测试（未处理）。
+- **Task 5** 的验收报告按修订后的代码重测过（看板 / 任务详情 / 同行对齐），以报告为准。
