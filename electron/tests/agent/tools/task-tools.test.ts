@@ -32,6 +32,7 @@ import {
   completeTask,
   failTask,
   listTasks,
+  scheduleEcho,
   TaskTools,
 } from '../../../src/main/agent/tools/task-tools';
 import type { ToolContext } from '../../../src/main/agent/tools/types';
@@ -647,6 +648,15 @@ describe('create_task 的首次对齐与规则回显（设计 R11）', () => {
       );
       const row = JSON.parse(raw) as { schedule: { nextRuns: string[] } };
       expect(row.schedule.nextRuns[0]).toBe('2026-12-08 09:00');
+    } finally { vi.useRealTimers(); }
+  });
+  // scheduleEcho 的起算点对 undefined 也要按「现在」处理（防御分支，经 create_task 不可达）：
+  // 旧的 `!== null` 会算出 NaN、nextRecurrenceRuns 静默返回空表
+  it('计划开始时间是 undefined：按「现在」起算，时刻表不为空', () => {
+    vi.useFakeTimers(); vi.setSystemTime(new Date(2026, 11, 7, 19, 30).getTime());
+    try {
+      expect(scheduleEcho('cron:0 9 * * *', undefined)?.nextRuns)
+        .toEqual(['2026-12-08 09:00', '2026-12-09 09:00', '2026-12-10 09:00']);
     } finally { vi.useRealTimers(); }
   });
 

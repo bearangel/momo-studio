@@ -8,7 +8,7 @@
 //   - read_task_history(taskId)     → execution_room 内的 messages
 //   - read_task_progress(taskId)    → task 关联的所有 message_events
 //   - list_delegation_targets()     → 三类委派目标清单（agent 成员 / 团队 / 会话）
-//   - create_task(input)            → 新建任务（K1 落态：有目标 assigned / 有计划 pending / 否则 draft）
+//   - create_task(input)            → 新建任务（K1 落态：有目标 assigned、否则 draft——pending 已随迁移 051 退役）
 //   - request_human(kind,title,...) → 发起人工请求（question/manual_action），任务挂等人体
 //   - request_adjudication(title,prompt) → dispatch 子任务中把问题呈报队长裁决（机制工具）
 //   - submit_task(taskId,summary)   → 提交验收（两段式第一段：任务 submitted，验收权在发起方）
@@ -255,7 +255,7 @@ async function defaultPorts(): Promise<DispatchSubmitPorts> {
  *
  * 循环规则写入即校验（cron 化设计 R6）：落库前归一，非法规则人话拒绝、不建任务；
  * cron 族且未显式填计划开始、建即入队时首次运行对齐到规则的下一个时间点
- * （设计 R11）。与 routing 互斥——路由分支在本函数之前提前 return，不带循环规则。
+ * （设计 R11）。与 routing 互斥——路由分支在本函数开头提前 return，不带循环规则。
  *
  * description / priority 缺省取 '' / 0；返回插入后的 TaskRow（含自动生成的 id）。
  */
@@ -937,13 +937,17 @@ function formatLocalRunTime(ts: number): string {
  * 整分钟），恰在规则时间点上的计划开始时间本身就是列出的第一次（首次对齐过的
  * 任务不漏真正的第一次）。间隔族（从上一轮完成后起算，创建时无法预排）为空
  * 数组。全程不抛错——规则坏了 summary 回落原文、nextRuns 为空，不挡建任务。
+ * 导出供单测直调（`undefined` 起算点的分支经 create_task 不可达：repo 把 NULL
+ * 映射成 null）。
  */
-function scheduleEcho(
+export function scheduleEcho(
   rule: string | null,
-  scheduledAt: number | null,
+  scheduledAt: number | null | undefined,
 ): { summary: string; nextRuns: string[] } | undefined {
   if (!rule) return undefined;
-  const from = scheduledAt !== null ? Math.max(Date.now(), scheduledAt - 1) : Date.now();
+  // != null 同时挡 undefined：`!== null` 时 undefined 会算出 Math.max(now, NaN) = NaN，
+  // nextRecurrenceRuns 对非有限起算点静默返回空表（规则没坏、时刻表却空）
+  const from = scheduledAt != null ? Math.max(Date.now(), scheduledAt - 1) : Date.now();
   const nextRuns =
     parseRecurrenceRule(rule)?.family === 'cron'
       ? nextRecurrenceRuns(rule, from, 3).map(formatLocalRunTime)
@@ -1031,7 +1035,7 @@ export class TaskTools implements ToolModule {
       {
         name: 'create_task',
         description:
-          '创建新任务（本机指派或跨节点路由二选一）。返回刚创建的 TaskRow（含 id / status=draft；未指派委派目标时返回对象额外含 warning 字段——任务不会被调度执行）。workspaceId 与 creatorUserId 由工具上下文自动注入（LLM 无需填、也不应填——args 中的同名键会被忽略以防 FK 违约与跨用户冒名）。本机指派：assigneeAgentId / targetTeamId / targetSessionId 三者提供其一（先 list_delegation_targets 查真实 ID）。跨节点执行（用户要求派给某工作组/某节点时）：传 routing（先 list_workgroups 查组与节点），返回含 dispatched / nodeId 派发去向。',
+          '创建新任务（本机指派或跨节点路由二选一）。返回刚创建的 TaskRow（含 id；有委派目标时 status=assigned 建即入队，未指派时 status=draft 且返回对象额外含 warning 字段——任务不会被调度执行）。workspaceId 与 creatorUserId 由工具上下文自动注入（LLM 无需填、也不应填——args 中的同名键会被忽略以防 FK 违约与跨用户冒名）。本机指派：assigneeAgentId / targetTeamId / targetSessionId 三者提供其一（先 list_delegation_targets 查真实 ID）。跨节点执行（用户要求派给某工作组/某节点时）：传 routing（先 list_workgroups 查组与节点），返回含 dispatched / nodeId 派发去向。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1444,8 +1448,8 @@ export class TaskTools implements ToolModule {
           return JSON.stringify(result);
         }
         // 规则回显（设计 R11）：规则非空才带 schedule——人话摘要 + cron 族接下来 3 次
-        // 运行时间（起点=现在与行上 scheduledAt 的较晚者，见 scheduleEcho；间隔族从
-        // 上一轮完成后起算、无法预排，nextRuns 为空数组；无规则时 schedule 为
+        // 运行时间（起点 = max(现在, 行上 scheduledAt − 1ms)，见 scheduleEcho；间隔族
+        // 从上一轮完成后起算、无法预排，nextRuns 为空数组；无规则时 schedule 为
         // undefined，JSON.stringify 省略该键）
         const schedule = scheduleEcho(result.recurrenceRule, result.scheduledAt);
         // 委派信息闭环 ③：无指派 → TaskRow 顶层附加 warning（形状向后兼容，
