@@ -23,6 +23,7 @@ const RULES: Record<string, { summary: string; nextRuns: number[] }> = {
     nextRuns: [T(8, 8), T(8, 10), T(8, 12), T(8, 14), T(8, 16)],
   },
   'cron:0 9,18 * * *': { summary: '每天 09:00、18:00', nextRuns: [T(8, 9)] },
+  'cron:*/10 * * * *': { summary: '每 10 分钟', nextRuns: [T(8, 8), T(8, 10), T(8, 12), T(8, 14), T(8, 16)] },
 };
 
 beforeEach(() => {
@@ -236,5 +237,38 @@ describe('RecurrenceField', () => {
     });
     expect(screen.queryByText('每天 09:00')).toBeNull();
     expect(screen.getByText('每天 18:00')).toBeInTheDocument();
+  });
+
+  // ── D2（设计 R9「同一句」，2026-12-07 真机验收）：用户没动过模型时回传原文 ──
+  // 库里手写的 cron:*/10 * * * * 挂载时回读成「每天 + 固定时间点」模型，旧实现按
+  // 模型重新生成回传展开串（30 个数字），摘要与看板卡片不是同一句、不动规则直接
+  // 保存还会改写库里的表达式。未动过任何控件 → cron 族回传原文；动过之后才按
+  // 模型重新生成。
+  it('库里手写 cron:*/10 * * * *：未动过任何控件 → 回传原文，摘要按原文（与卡片同一句）', async () => {
+    const onChange = vi.fn();
+    render(<RecurrenceField value="cron:*/10 * * * *" onChange={onChange} />);
+    // 模式照常回读成「每天 + 固定时间点」（回读面不因回传原文而变）
+    expect(screen.getByRole('radio', { name: '每天' })).toHaveAttribute('aria-checked', 'true');
+    // 回传的是原文，不是按模型重新生成的展开串（旧实现在这里红）
+    expect(onChange).toHaveBeenLastCalledWith({ rule: 'cron:*/10 * * * *', error: null });
+    // 预览按原文请求 → 摘要 = describeRecurrence(原文) = 看板卡片那句
+    await waitFor(() => expect(preview).toHaveBeenCalledWith({ rule: 'cron:*/10 * * * *' }));
+    expect(await screen.findByText('每 10 分钟')).toBeInTheDocument();
+  });
+
+  it('动过控件之后回传按模型重新生成：取消 23 点 → 分钟与小时都是集合形态的展开串', () => {
+    const onChange = vi.fn();
+    render(<RecurrenceField value="cron:*/10 * * * *" onChange={onChange} />);
+    fireEvent.click(screen.getByRole('button', { name: '23 点' })); // 取消 23 点
+    expect(onChange).toHaveBeenLastCalledWith({
+      rule: 'cron:0,10,20,30,40,50 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22 * * *',
+      error: null,
+    });
+  });
+
+  it('旧编码 daily@09:00 未动过：首次回传仍是归一后的 cron（不动规则直接保存即归一入库，现状不变）', () => {
+    const onChange = vi.fn();
+    render(<RecurrenceField value="daily@09:00" onChange={onChange} />);
+    expect(onChange).toHaveBeenLastCalledWith({ rule: 'cron:0 9 * * *', error: null });
   });
 });

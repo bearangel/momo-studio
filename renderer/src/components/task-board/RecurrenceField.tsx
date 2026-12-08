@@ -5,12 +5,15 @@
 // 收尾槽位：格式提示 / 报错行 / 摘要块，定值 V40）。
 //
 // 受控契约（Task 12 的弹窗依赖此形状）：props.value 即规则串，只在挂载时读取
-// （弹窗每次打开都会重新挂载）；模型每次变化经 builderToRule 归一后由 onChange
-// 回传 { rule, error }——不完整或非法时 rule 为 null、error 带人话（文案全部来自
-// 规则模块镜像，组件不另写）。「接下来几次」的日期推算只在主进程做（设计 R7）：
-// 规则合法时以 250ms 防抖调 task:previewRecurrence 刷新摘要块，迟到响应按规则串
-// 比对丢弃；规则变为空或不完整时摘要块立即清掉，不留上一次的。「运行时刻」一行
-// 由模型本地算出（选中小时 × 选中分钟，按时间先后；超 12 个折叠并缀总数）。
+// （弹窗每次打开都会重新挂载）；用户动过控件之后，模型每次变化经 builderToRule
+// 归一后由 onChange 回传 { rule, error }——不完整或非法时 rule 为 null、error 带
+// 人话（文案全部来自规则模块镜像，组件不另写）。用户还没动过任何控件时，cron 族
+// 的回传取原文（D2，2026-12-07 真机验收——摘要块与看板卡片同一句，不动规则直接
+// 保存不改写库里原文）；旧编码照旧回传归一后的串。「接下来几次」的日期推算只在
+// 主进程做（设计 R7）：规则合法时以 250ms 防抖调 task:previewRecurrence 刷新摘要
+// 块，迟到响应按规则串比对丢弃；规则变为空或不完整时摘要块立即清掉，不留上一
+// 次的。「运行时刻」一行由模型本地算出（选中小时 × 选中分钟，按时间先后；超 12
+// 个折叠并缀总数）。
 // 视觉定值照获批预览清单 V05–V43（.superpowers/sdd/2026-12-07-cron-recurrence/
 // preview-values.md），类名逐条照抄；实现提醒见 task-10-report.md 第 7 节
 // （分段控件外层 items-start、「其他分钟」回车 preventDefault、时间框 88px 下限、
@@ -198,11 +201,26 @@ export function RecurrenceField({ value, onChange, disabled = false }: Recurrenc
   const [otherMinuteDraft, setOtherMinuteDraft] = useState('');
   // 预览结果连同它对应的规则串一起存——迟到响应按规则串比对丢弃（任务书 Step 3）
   const [previewState, setPreviewState] = useState<{ rule: string; data: RecurrencePreview } | null>(null);
+  // 「用户动过任何控件」的单向闩（D2，2026-12-07 真机验收）：patchModel 是全部
+  // 交互入口（切换按钮、单选、输入、模式切换、「其他分钟」提交）的单点，在这里
+  // 置位。不用「当前模型与初始模型深比较」判——时间段的等价形态判不全，且每次
+  // 渲染深比较成本高
+  const touchedRef = useRef(false);
 
-  // 模型 → 规则串（每次渲染现算；写路径校验与报错文案全部来自规则模块镜像）
+  // 模型 → 规则串（每次渲染现算；写路径校验与报错文案全部来自规则模块镜像）。
+  // D2（设计 R9「同一句」）：用户还没动过任何控件时，cron 族的回传取**原文**——
+  // 库里手写的 `cron:*/10 * * * *` 不在挂载时被按模型重新生成的展开串改写（摘要
+  // 块随原文走，与看板卡片同一句；不动规则直接保存也不改写库里原文）。旧编码与
+  // 坏规则保持现状：旧编码回传归一后的串（不动规则直接保存即归一入库，设计 §7
+  // 第 5 条）；坏规则模型校验不过，照旧落 { rule: null, error }。用户一旦动过
+  // 任何控件，回传一律按模型重新生成——此时表达式变成规范形态是预期的
   const validation = builderToRule(model);
-  const rule = validation.ok ? validation.rule : null;
+  const modelRule = validation.ok ? validation.rule : null;
   const error = validation.ok ? null : validation.error;
+  const rule =
+    !touchedRef.current && value !== null && value.startsWith('cron:') && modelRule !== null
+      ? value
+      : modelRule;
 
   // 父组件每次渲染可能传新函数——onChange 经 ref 取最新引用，不进依赖数组
   const onChangeRef = useRef(onChange);
@@ -241,6 +259,7 @@ export function RecurrenceField({ value, onChange, disabled = false }: Recurrenc
   }, [rule]);
 
   const patchModel = (partial: Partial<BuilderModel>): void => {
+    touchedRef.current = true; // D2：任何控件交互之后，回传一律按模型重新生成
     setModel((prev) => ({ ...prev, ...partial }));
   };
   const toggleValue = (values: number[], v: number): number[] =>
