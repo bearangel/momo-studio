@@ -37,6 +37,12 @@ describe('describeToolCall — 已知工具映射', () => {
   it('空参数返回空摘要', () => {
     expect(describeToolCall('bash', {}).summary).toBe('');
   });
+  it('bash 读取后台命令（带 bgId、不带 command）→ 摘要是「读取后台命令 <编号>」', () => {
+    expect(describeToolCall('bash', { bgId: 'bg-3f9a2c', waitMs: 1000 })).toEqual({ summary: '读取后台命令 bg-3f9a2c', extraArgs: [] });
+  });
+  it('bash 带 command 时摘要仍是命令首行（bgId 不参与）', () => {
+    expect(describeToolCall('bash', { command: 'echo hi', bgId: 'bg-3f9a2c' }).summary).toBe('echo hi');
+  });
 });
 
 describe('describeToolCall — 未知/MCP 工具回退', () => {
