@@ -21,7 +21,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
-import { insertTask, transitionTaskStatus } from '../../src/main/storage/tasks/repo';
+import { insertTask, transitionTaskStatus, getTask } from '../../src/main/storage/tasks/repo';
 import { insertSession, listSessionMembers } from '../../src/main/storage/sessions/repo';
 
 // starter.ts 延迟 import（与实现模块解耦）：顶层 await 在 CJS 类型检查下不可用——
@@ -81,6 +81,30 @@ describe('startTask execution_room 决策树', () => {
     const result = await startTask(t.id);
     expect(result.executionSessionId).toBe('!src:home');
     expect(result.createdNewRoom).toBe(false);
+  });
+
+  // D1（2026-12-07 真机验收）：计划时间在真正开始执行时已被消费——带未来
+  // scheduledAt 的任务启动后 scheduledAt 清成 null（与排队行启动 startRunFromQueue
+  // 的清零同口径）。不清的后果：任务被打回回 assigned 后，executor 按
+  // scheduled_at 闸门放行（NULL 或已到点），残留的未来时间把返工卡到对齐时刻。
+  it('带未来 scheduledAt 的任务启动：scheduledAt 清成 null、startedAt 落值；已 in_progress 再调幂等不改任何字段', async () => {
+    const t = insertTask({
+      workspaceId: 'ws1',
+      title: 'T1',
+      creatorUserId: '@owner:home',
+      scheduledAt: Date.now() + 86_400_000, // 入队对齐 / 用户显式填的未来计划时间
+    });
+    transitionTaskStatus(t.id, 'assigned');
+    const result = await startTask(t.id, { executionSessionId: '!preset:home' });
+    expect(result.task.startedAt).not.toBeNull();
+    expect(result.task.scheduledAt).toBeNull(); // 旧实现不清（残留未来时间）在这里红
+
+    // 幂等分支：已 in_progress 再调 → 任何字段不变（scheduledAt 不被重写）
+    const before = getTask(t.id)!;
+    const again = await startTask(t.id, { executionSessionId: '!preset:home' });
+    expect(again.task.startedAt).toBe(before.startedAt);
+    expect(again.task.updatedAt).toBe(before.updatedAt);
+    expect(again.task.scheduledAt).toBe(before.scheduledAt);
   });
 
   it('createNewRoom=true 强制新建会话（本地 sessions 表，kind=task_execution）', async () => {

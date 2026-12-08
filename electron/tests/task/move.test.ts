@@ -349,8 +349,8 @@ describe('executeMove blocked 派发闸（M3.3）', () => {
 // ── 首次运行对齐（设计 R11）──────────────────────────────────────────────────
 // 入队（拖进排队中）时带时间点规则且未填计划开始 → 第一次运行排在规则的下一个
 // 时间点；显式计划开始时间、间隔族、旧编码（非 cron: 前缀原值）都不对齐；
-// 拖进「进行中」是用户显式的「现在就跑」，计划时间不参与、也不被改写（夹具不带
-// scheduledAt——非空 scheduledAt 恒不对齐，那样写锁不住启动分支）；打回
+// 拖进「进行中」是用户显式的「现在就跑」，计划时间不参与入队对齐（不被改写为
+// 对齐值），启动时按 D1（2026-12-07 真机验收）被消费清零；打回
 // （submitted→assigned）的返工照旧立刻跑，同样不对齐。
 describe('首次运行对齐（设计 R11）', () => {
   const MONDAY_EVENING = new Date(2026, 11, 7, 19, 30).getTime();
@@ -372,16 +372,37 @@ describe('首次运行对齐（设计 R11）', () => {
     expect(getTask(b.id)!.scheduledAt).toBeNull();
     expect(getTask(c.id)!.scheduledAt).toBeNull();
   });
-  it('拖进「进行中」立刻跑：计划时间不参与', async () => {
-    // 看板只允许 assigned / session_queued 拖进「进行中」（draft 进不了该列）
-    const t = seed('assigned', { assigneeAgentId: 'i-1', recurrenceRule: 'cron:0 8-18/2 * * 1-5', scheduledAt: MONDAY_EVENING + 86_400_000 });
-    await executeMove(t.id, { column: 'active', groupId: null });
-    expect(startMock).toHaveBeenCalledWith(t.id);
-    expect(getTask(t.id)!.scheduledAt).toBe(MONDAY_EVENING + 86_400_000);   // 计划时间没被对齐改写
+  // D1 真机流程（2026-12-07 验收）：前提是任务在入队时已经按规则对齐出未来的
+  // scheduledAt（先经入队分支对齐）→ 拖进「进行中」→ 启动 mock 委托真实
+  // startTask（move 的边界只替换 lifecycle 外壳，真机链路 move →
+  // startTaskAndKickoff → startTask 才走到启动事务里的 scheduledAt 清零）→
+  // 计划时间随启动被消费成 null。旧实现不清 scheduledAt：任务打回回 assigned 后
+  // executor 按 scheduled_at 闸门（NULL 或已到点）放行，残留的未来时间把返工
+  // 卡到对齐时刻——那条缺陷在这里红。
+  it('拖进「进行中」立刻跑（真机流程）：入队对齐出的未来计划时间随启动清成 null', async () => {
+    // 委派目标用会话（真实存在的行）：draft→assigned 要求三列之一；不带 assignee
+    // 则真实 startTask 不会往 session_members 补成员（FK 到 workspace_agent_members，
+    // 本文件的 mock 边界从未 seed 成员行）。本锁的目标是启动事务里的 scheduledAt
+    // 清零，与目标列形态无关
+    const ses = insertSession({ workspaceId: WS, title: '执行', kind: 'chat' });
+    const seeded = seed('draft', { targetSessionId: ses.id, recurrenceRule: 'cron:0 8-18/2 * * 1-5' });
+    vi.useFakeTimers(); vi.setSystemTime(MONDAY_EVENING);
+    try {
+      await executeMove(seeded.id, { column: 'assigned', groupId: null }); // 入队对齐
+    } finally { vi.useRealTimers(); }
+    const aligned = getTask(seeded.id)!;
+    expect(aligned.scheduledAt).toBe(new Date(2026, 11, 8, 8, 0).getTime()); // 前提：已对齐出明早 08:00
+    startMock.mockImplementationOnce(async (id: string) =>
+      (await import('../../src/main/task/starter')).startTask(id),
+    );
+    await executeMove(seeded.id, { column: 'active', groupId: null });
+    expect(startMock).toHaveBeenCalledTimes(1);
+    expect(getTask(seeded.id)!.status).toBe('in_progress');
+    expect(getTask(seeded.id)!.scheduledAt).toBeNull(); // 旧实现残留未来时间，在这里红
   });
   // 启动分支的「不对齐」此前锁不住：旧夹具带非空 scheduledAt，而 firstRunAt 对
   // 非空 scheduledAt 恒回 null——实现对不对都绿。补一条不带 scheduledAt 的：
-  // 启动被触发，且计划开始时间仍是空（启动分支没把首次运行对齐写进去）
+  // 启动被触发，且计划开始时间仍是空（move 的启动分支没把首次运行对齐写进去）
   it('拖进「进行中」（无计划开始时间）：启动、且 scheduledAt 仍为 null（启动分支不对齐）', async () => {
     const t = seed('assigned', { assigneeAgentId: 'i-1', recurrenceRule: 'cron:0 9 * * *' });
     await executeMove(t.id, { column: 'active', groupId: null });
@@ -399,5 +420,38 @@ describe('首次运行对齐（设计 R11）', () => {
     await executeMove(t.id, { column: 'assigned', groupId: null }, { reason: '返工' });
     expect(getTask(t.id)!.status).toBe('assigned');
     expect(getTask(t.id)!.scheduledAt).toBeNull();
+  });
+  // D1 打回链（2026-12-07 真机验收缺陷的完整链）：入队对齐出未来计划时间 → 启动
+  // （计划时间被清）→ 提交 → 带理由打回 → 任务回 assigned 且 scheduledAt 为
+  // null——按 executor 拾起排队行的判据（peekNextAssigned 的放行条件）逐项断言
+  // 这一行「现在就会被拾起」，返工不再被残留的未来计划时间卡住。
+  it('打回链：入队对齐 → 启动清计划时间 → 提交 → 打回 → 回 assigned 且现在就会被 executor 拾起', async () => {
+    // 委派目标用会话（同上：draft→assigned 要求三列之一；无 assignee 不触发补成员 FK）
+    const ses = insertSession({ workspaceId: WS, title: '执行', kind: 'chat' });
+    const seeded = seed('draft', { targetSessionId: ses.id, recurrenceRule: 'cron:0 9 * * *' });
+    vi.useFakeTimers(); vi.setSystemTime(MONDAY_EVENING);
+    try {
+      await executeMove(seeded.id, { column: 'assigned', groupId: null }); // 入队对齐
+    } finally { vi.useRealTimers(); }
+    const aligned = getTask(seeded.id)!;
+    expect(aligned.scheduledAt).toBe(new Date(2026, 11, 8, 9, 0).getTime()); // 前提：对齐出明早 09:00
+    startMock.mockImplementationOnce(async (id: string) =>
+      (await import('../../src/main/task/starter')).startTask(id),
+    );
+    await executeMove(seeded.id, { column: 'active', groupId: null }); // 启动
+    expect(getTask(seeded.id)!.scheduledAt).toBeNull();
+    await submitRun(seeded.id, { summary: '' }); // 提交验收
+    expect(getTask(seeded.id)!.status).toBe('submitted');
+    await executeMove(seeded.id, { column: 'assigned', groupId: null }, { reason: '返工' }); // 带理由打回
+    const after = getTask(seeded.id)!;
+    expect(after.status).toBe('assigned');
+    expect(after.scheduledAt).toBeNull(); // 打回不重建计划时间（rejectTask 不动它；启动时已清）
+    // executor peekNextAssigned 的放行条件逐项（electron/src/main/task/executor.ts
+    // 的 WHERE：status IN (assigned, session_queued) + origin<>dispatch +
+    // delegation 闸门 + scheduled_at IS NULL OR <= now + 无未完成依赖）
+    expect(after.origin).not.toBe('dispatch');
+    expect(after.delegationRole).toBeNull();
+    expect(after.blocked).toBe(false);
+    expect(after.scheduledAt === null || after.scheduledAt <= Date.now()).toBe(true);
   });
 });

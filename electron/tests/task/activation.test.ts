@@ -73,4 +73,24 @@ describe('activateMentionedTasks', () => {
     expect(getTask(t.id)!.scheduledAt).toBeNull();
     expect(getTask(t.id)!.status).not.toBe('draft');     // 已就地启动或已入队
   });
+
+  // D1 不变量（2026-12-07 真机验收）：并发已满 → 走排队等待分支，startTask 没被
+  // 调到——计划时间原样保留（「等到计划时间」行为不变；scheduled_at 闸门仍由
+  // executor 按 NULL 或已到点放行）。activation.test.ts 此前没有并发已满的夹具，
+  // 补一条把不变量锁住。
+  it('并发已满的 #T 激活：入队等待，计划时间不被清（等待分支不发生启动）', () => {
+    getDb().prepare(`UPDATE global_settings SET max_concurrent_tasks = 1 WHERE id = 1`).run();
+    insertTask({ workspaceId: 'ws1', title: '占位', creatorUserId: 'o', status: 'in_progress', startedAt: Date.now() });
+    const t = insertTask({
+      workspaceId: 'ws1',
+      title: '定时',
+      creatorUserId: 'o',
+      status: 'pending',
+      scheduledAt: Date.now() + 999_999,
+    });
+    activateMentionedTasks('sess-9', `#${t.id} 到点再说`);
+    const row = getTask(t.id)!;
+    expect(row.status).toBe('assigned'); // 排队等待（没启动）
+    expect(row.scheduledAt).not.toBeNull(); // 等待分支不动计划时间
+  });
 });
