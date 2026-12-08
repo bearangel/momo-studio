@@ -733,3 +733,29 @@ describe('BoardCard 执行者一项：名字单行截断，「插件已停用」
     expect(screen.queryByText('插件已停用')).not.toBeInTheDocument();
   });
 });
+
+// ═══ 循环规则一项（cron 化 Task 13，设计 R9/R10 · 预览定值 V48/V49）═══
+// 摘要与设置界面摘要块同一句（describeRecurrence 单源，规则模块镜像）；卡片单行
+// 截断、title 悬停全文；存量 every: 规则的文字不变。
+describe('BoardCard 循环规则一项：人话摘要单行截断（cron 化 · 设计 R10）', () => {
+  it('cron 规则 → 显示人话摘要（与摘要块同一句），文字 truncate + title 全文；外层与图标类名逐字（V48）', () => {
+    const text = '周一到周五 08:15、08:45、12:15、12:45';
+    render(
+      <BoardCard task={{ ...base, recurrenceRule: 'cron:15,45 8,12 * * 1-5' }} selected={false} onClick={() => {}} />,
+    );
+    const textEl = screen.getByText(text).closest('.truncate') as HTMLElement;
+    expect(textEl).toHaveAttribute('title', text);
+    // 外层结构照预览定值 V48（与同一行执行者名字的截断写法一致）
+    expect(textEl.parentElement?.className).toBe('inline-flex min-w-0 max-w-full items-center gap-1');
+    // 图标不参与收缩（shrink-0）：文字再长，图标也是 11 × 11（不写时图标和文字按比例
+    // 分摊收缩，长文本下图标被压成细屑——仓库实录）
+    const icon = textEl.parentElement?.querySelector('svg');
+    expect(icon).toHaveAttribute('width', '11');
+    expect(icon).toHaveClass('shrink-0');
+  });
+
+  it('存量 every: 规则 → 文字不变（每 30 分钟，V49）', () => {
+    render(<BoardCard task={{ ...base, recurrenceRule: 'every:30m' }} selected={false} onClick={() => {}} />);
+    expect(screen.getByText('每 30 分钟')).toBeInTheDocument();
+  });
+});

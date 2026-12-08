@@ -57,7 +57,7 @@ import type {
 import { PENDING_WRAP_UP_STYLE, taskStatusStyle } from '../../lib/task-status';
 import { hasDelegationTarget, isEditableStatus } from '../../lib/board';
 import { buildTurnReconcileNotice, collectOpenTodoItems } from '../../lib/turn-reconcile';
-import { humanizeRecurrence } from '../../lib/recurrence';
+import { describeRecurrence } from '../../lib/recurrence-rule';
 import { locateMessage, locateTaskExecution } from '../../lib/locate-message';
 import { Badge, type BadgeTone } from '../ui/Badge';
 import { Button } from '../ui/Button';
@@ -568,7 +568,7 @@ export function TaskDetailPanel({ taskId, onClose }: TaskDetailPanelProps) {
           {task.recurrenceRule && (
             <div className="flex flex-col gap-0.5">
               <span className="text-tertiary">循环规则</span>
-              <span className="text-secondary">{humanizeRecurrence(task.recurrenceRule)}</span>
+              <span className="text-secondary">{describeRecurrence(task.recurrenceRule)}</span>
             </div>
           )}
           {task.recurrenceParentId && (

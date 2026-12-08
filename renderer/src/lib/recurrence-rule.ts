@@ -241,7 +241,7 @@ export function parseCron(expression: string): CronParse {
   for (const def of SEGMENT_DEFS) {
     segNo += 1;
     // 段数已校验为 5、定义表也是 5 项——按位取段原始串运行时恒存在；
-    // ?? '' 仅作 noUncheckedIndexedAccess 的类型兜底（惯例同 recurrence.ts）
+    // ?? '' 仅作 noUncheckedIndexedAccess 的类型兜底（双端独立声明、契约测试锁死的惯例）
     const res = parseSegment(def, segNo, parts[segNo - 1] ?? '');
     if (!res.ok) return res;
     normalized.push(res.text);
@@ -293,9 +293,9 @@ type RecognizedRule =
  * 开始续期）。各族正则都锚定原文首尾（入参是 string，本函数不 trim，是否 trim
  * 由调用方决定——读侧传 `rule ?? ''`：纯空白落到底部返回 null，带首尾空白的串
  * 也与旧 nextRun 一致判非法；写侧传 trim 后的串）。
- * 三族的正则、换算模板与间隔下限本文件内只此一份（renderer 的镜像按计划在
- * Task 9 整文件复制；在此之前 `renderer/src/lib/recurrence.ts` 里是待重写的
- * 旧实现）——读侧（parseRecurrenceRule）与写侧（validateRecurrenceRule）共用，
+ * 三族的正则、换算模板与间隔下限本文件内只此一份（渲染层镜像
+ * `renderer/src/lib/recurrence-rule.ts` 由镜像同步锁绑定，逐字一致）——读侧
+ * （parseRecurrenceRule）与写侧（validateRecurrenceRule）共用，
  * 两侧值域不会漂移。
  */
 function recognizeRule(text: string): RecognizedRule | null {

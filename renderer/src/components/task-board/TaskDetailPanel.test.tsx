@@ -315,6 +315,12 @@ describe('TaskDetailPanel 人性化展示（K4）', () => {
     expect(await screen.findByText('中')).toBeInTheDocument();
   });
 
+  it('循环规则显示人话摘要全文（describeRecurrence 单源，cron 化 Task 13）', async () => {
+    mockApi.task.get.mockResolvedValue(makeTask({ recurrenceRule: 'cron:0 8-18/2 * * 1-5' }));
+    render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
+    expect(await screen.findByText('周一到周五 08:00–18:00，每 2 小时运行')).toBeInTheDocument();
+  });
+
   it('failed 任务展示 errorMessage', async () => {
     mockApi.task.get.mockResolvedValue(
       makeTask({ status: 'failed', errorMessage: '指派 agent 已不在工作空间' }),
