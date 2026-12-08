@@ -291,6 +291,28 @@ describe('EditTaskDialog 快照语义（K8）', () => {
     expect((screen.getByLabelText('委派目标类型') as HTMLSelectElement).value).toBe('agent');
   });
 
+  it('K8: 打开 A（自动验收）后点人工，换 task 引用重渲染 → 人工仍选中（验收方式无独立 effect）', async () => {
+    const taskA = makeTask({ status: 'draft', autoAccept: true });
+    const { rerender } = render(
+      <EditTaskDialog open onClose={() => {}} onSaved={() => {}} task={taskA} workspaceId="ws-1" />,
+    );
+    await screen.findByText('编辑任务 #T-001');
+    expect(screen.getByRole('radio', { name: /^自动验收/ })).toBeChecked();
+    fireEvent.click(screen.getByRole('radio', { name: /^人工验收/ }));
+    expect(screen.getByRole('radio', { name: /^人工验收/ })).toBeChecked();
+    // 详情面板 5s 轮询：同一任务数据、新对象引用（仍带 autoAccept: true）
+    rerender(
+      <EditTaskDialog
+        open
+        onClose={() => {}}
+        onSaved={() => {}}
+        task={makeTask({ ...taskA })}
+        workspaceId="ws-1"
+      />,
+    );
+    expect(screen.getByRole('radio', { name: /^人工验收/ })).toBeChecked();
+  });
+
   it('K8: 重新打开（open false→true）时按最新 task 快照重新预填', async () => {
     const base = makeTask({ status: 'draft', assigneeAgentId: null, targetTeamId: null, targetSessionId: null });
     const { rerender } = render(

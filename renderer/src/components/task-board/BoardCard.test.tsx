@@ -13,6 +13,8 @@
 //     全状态首位「顶置/取消顶置」（迁移 050，调 task.store.pin 乐观更新）
 //   - 插件总闸（spec 2026-12-05 R6）+ 2026-12-07 方案 C：执行者所属插件在本工作空间停用 → 名字单行截断，
 //     名字后带「插件已停用」行内标记（管理 / 展示面：保留并标；标记排不下才换到名字下方）
+//   - 循环规则摘要（cron 化 Task 13，设计 R9/R10 · V48/V49）：cron / 旧编码 / 坏规则
+//     都由 describeRecurrence 给同一句；卡片单行 truncate + title 全文
 // mock 边界对齐 TaskCard.test：仅 mock IPC（window.api），store 用真实实现。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
@@ -754,8 +756,13 @@ describe('BoardCard 循环规则一项：人话摘要单行截断（cron 化 · 
     expect(icon).toHaveClass('shrink-0');
   });
 
-  it('存量 every: 规则 → 文字不变（每 30 分钟，V49）', () => {
-    render(<BoardCard task={{ ...base, recurrenceRule: 'every:30m' }} selected={false} onClick={() => {}} />);
-    expect(screen.getByText('每 30 分钟')).toBeInTheDocument();
+  it.each<[string, string]>([
+    ['daily@09:00', '每天 09:00'],
+    ['weekly@1,09:00', '每周一 09:00'],
+    ['every:30m', '每 30 分钟'],
+    ['???', '???'],
+  ])('旧编码 / 坏规则 %s → 卡片文字 %s（V49，与摘要块同一句）', (rule, text) => {
+    render(<BoardCard task={{ ...base, recurrenceRule: rule }} selected={false} onClick={() => {}} />);
+    expect(screen.getByText(text)).toBeInTheDocument();
   });
 });

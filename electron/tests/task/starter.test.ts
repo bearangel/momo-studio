@@ -107,6 +107,21 @@ describe('startTask execution_room 决策树', () => {
     expect(again.task.scheduledAt).toBe(before.scheduledAt);
   });
 
+  it('已 in_progress 且带非空 scheduledAt 的行：幂等返回不改计划时间（锁幂等分支不写 scheduledAt）', async () => {
+    const scheduledAt = Date.now() + 86_400_000;
+    const t = insertTask({
+      workspaceId: 'ws1',
+      title: 'T1',
+      creatorUserId: '@owner:home',
+      status: 'in_progress',
+      startedAt: Date.now(),
+      scheduledAt,
+    });
+    const result = await startTask(t.id);
+    expect(result.task.status).toBe('in_progress');
+    expect(result.task.scheduledAt).toBe(scheduledAt);
+  });
+
   it('createNewRoom=true 强制新建会话（本地 sessions 表，kind=task_execution）', async () => {
     const t = insertTask({
       workspaceId: 'ws1',

@@ -318,7 +318,21 @@ describe('TaskDetailPanel 人性化展示（K4）', () => {
   it('循环规则显示人话摘要全文（describeRecurrence 单源，cron 化 Task 13）', async () => {
     mockApi.task.get.mockResolvedValue(makeTask({ recurrenceRule: 'cron:0 8-18/2 * * 1-5' }));
     render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
-    expect(await screen.findByText('周一到周五 08:00–18:00，每 2 小时运行')).toBeInTheDocument();
+    const summary = await screen.findByText('周一到周五 08:00–18:00，每 2 小时运行');
+    // 详情这一层不截断：全文直接显示，不带 truncate / title（与卡片的单行截断相反）
+    expect(summary).not.toHaveClass('truncate');
+    expect(summary).not.toHaveAttribute('title');
+  });
+
+  it.each<[string, string]>([
+    ['daily@09:00', '每天 09:00'],
+    ['weekly@1,09:00', '每周一 09:00'],
+    ['every:30m', '每 30 分钟'],
+    ['???', '???'],
+  ])('旧编码 / 坏规则 %s → 详情文字 %s（与卡片同一句）', async (rule, text) => {
+    mockApi.task.get.mockResolvedValue(makeTask({ recurrenceRule: rule }));
+    render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
+    expect(await screen.findByText(text)).toBeInTheDocument();
   });
 
   it('failed 任务展示 errorMessage', async () => {

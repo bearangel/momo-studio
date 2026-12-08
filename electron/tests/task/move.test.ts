@@ -446,9 +446,10 @@ describe('首次运行对齐（设计 R11）', () => {
     const after = getTask(seeded.id)!;
     expect(after.status).toBe('assigned');
     expect(after.scheduledAt).toBeNull(); // 打回不重建计划时间（rejectTask 不动它；启动时已清）
-    // executor peekNextAssigned 的放行条件逐项（electron/src/main/task/executor.ts
-    // 的 WHERE：status IN (assigned, session_queued) + origin<>dispatch +
-    // delegation 闸门 + scheduled_at IS NULL OR <= now + 无未完成依赖）
+    // 以下四条断言逐一照抄 executor 拾起排队行的放行条件（electron/src/main/task/executor.ts
+    // 的 peekNextAssigned：函数未导出、不新开测试专用导出，故在此手抄）——status IN
+    // (assigned, session_queued) + origin<>dispatch + delegation 闸门 +
+    // scheduled_at IS NULL OR <= now + 无未完成依赖
     expect(after.origin).not.toBe('dispatch');
     expect(after.delegationRole).toBeNull();
     expect(after.blocked).toBe(false);

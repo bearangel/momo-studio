@@ -81,16 +81,17 @@ describe('activateMentionedTasks', () => {
   it('并发已满的 #T 激活：入队等待，计划时间不被清（等待分支不发生启动）', () => {
     getDb().prepare(`UPDATE global_settings SET max_concurrent_tasks = 1 WHERE id = 1`).run();
     insertTask({ workspaceId: 'ws1', title: '占位', creatorUserId: 'o', status: 'in_progress', startedAt: Date.now() });
+    const seededScheduledAt = Date.now() + 999_999;
     const t = insertTask({
       workspaceId: 'ws1',
       title: '定时',
       creatorUserId: 'o',
       status: 'pending',
-      scheduledAt: Date.now() + 999_999,
+      scheduledAt: seededScheduledAt,
     });
     activateMentionedTasks('sess-9', `#${t.id} 到点再说`);
     const row = getTask(t.id)!;
     expect(row.status).toBe('assigned'); // 排队等待（没启动）
-    expect(row.scheduledAt).not.toBeNull(); // 等待分支不动计划时间
+    expect(row.scheduledAt).toBe(seededScheduledAt); // 等待分支不动计划时间（原值原样）
   });
 });
