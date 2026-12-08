@@ -1116,6 +1116,8 @@ it('循环规则报错时保存被禁用', async () => {
 
 `CreateTaskDialog.test.tsx` 追加：「选了带循环的规则且用户没动过验收方式 → 自动验收被选中；选回不重复 → 人工验收」（单选的可访问名沿用现有的验收方式文案）。
 
+`EditTaskDialog.test.tsx` 另加两条锁（Task 6 评审带过来的——旧的编辑弹窗每次保存都发 `recurrenceRule: null`，会把规则清空）：带 cron 规则的任务打开后不改规则直接保存，补丁里的规则串原样（如 `cron:0 8-18/2 * * 1-5`）；不带规则的任务保存，补丁里的规则是 `null`。
+
 - [ ] **Step 2: 跑测试确认失败**
 
 Run: `cd renderer && npx pnpm@9.0.0 vitest run src/components/task-board/EditTaskDialog.test.tsx src/components/im/CreateTaskDialog.test.tsx`
@@ -1123,7 +1125,7 @@ Expected: FAIL（找不到分段控件）。
 
 - [ ] **Step 3: 接入**
 
-两个弹窗：import `RecurrenceField`，状态换成 `recurrence`，打开时的重置 effect 里设 `setRecurrence({ rule: task.recurrenceRule ?? null, error: null })`（新建为 `{ rule: null, error: null }`）；`<RecurrenceField value={recurrence.rule} onChange={setRecurrenceLinked} />` 放在原「循环规则」下拉的位置（紧接优先级之后）；`setRecurrenceLinked` 在新建弹窗里顺带做验收联动——用户没显式选过验收方式时，`next.rule` 非空 → 自动、为空 → 人工。「计划开始」输入框下加一行说明「留空：带时间点规则的任务，启动后等到下一个时间点再跑」（文案以获批预览为准）；提交载荷与禁用条件按上面的 Interfaces。
+两个弹窗：import `RecurrenceField`，状态换成 `recurrence`——**这个状态只由组件的 `onChange` 写入**（2026-12-08 派 Task 12 前的控制会话修订）。组件只在挂载时读 `value`，而同一次提交里子组件的 effect 先于父组件的 effect 执行；若在「打开时的重置 effect」里再设 `recurrence`，组件挂载时回调的归一规则 / 错误会被随后执行的父组件重置覆盖成原始串 + `error: null`——旧编码不再归一入库、库里带坏规则的任务保存也不被禁用。所以：`value` 传**打开瞬间的任务规则快照**（编辑弹窗 `task.recurrenceRule ?? null`，新建弹窗 `null`），不要传 `recurrence.rule`；`recurrence` 的初值是 `{ rule: null, error: null }`，清零放在**关闭时**（`open` 变 false 的 effect 里 `setRecurrence({ rule: null, error: null })`——两个弹窗关闭时都 `return null`，重新打开即重新挂载，组件会按新快照重新回调）；`<RecurrenceField value={…} onChange={setRecurrenceLinked} />` 放在原「循环规则」下拉的位置（紧接优先级之后）；`setRecurrenceLinked` 在新建弹窗里顺带做验收联动——用户没显式选过验收方式时，`next.rule` 非空 → 自动、为空 → 人工（联动只按 `next.rule` 与「用户动过」标记算，不带按调用次数计的副作用——`main.tsx` 开着 `React.StrictMode`，开发模式下挂载那次回调会发两次）。「计划开始」输入框下加一行说明「留空：带时间点规则的任务，启动后等到下一个时间点再跑」（文案与显示条件以获批预览为准）；提交载荷与禁用条件按上面的 Interfaces。
 
 - [ ] **Step 4: 跑测试与门禁**
 
