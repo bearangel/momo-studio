@@ -38,6 +38,7 @@ import {
   insertTask,
   transitionTaskStatus,
   getTask,
+  listTasks,
   type TaskStatus,
 } from '../../src/main/storage/tasks/repo';
 import type { TaskRow } from '../../src/main/storage/tasks/repo';
@@ -402,9 +403,10 @@ describe('task:create（v29 委派目标三列 + 循环规则）', () => {
       scheduledAt: 123,
     })) as TaskRow;
 
-    // 入参三列 + 循环规则落到返回 row（T1/T4/T6 消费者以此为权威源）
+    // 入参三列 + 循环规则落到返回 row（T1/T4/T6 消费者以此为权威源）；
+    // 旧编码 daily@ 写入即换算成 cron 归一形态（cron 化设计 R1）
     expect(created.targetTeamId).toBe('team1');
-    expect(created.recurrenceRule).toBe('daily@09:00');
+    expect(created.recurrenceRule).toBe('cron:0 9 * * *');
     expect(created.scheduledAt).toBe(123);
     // 三列互斥（DB trigger 强制）：未传的两列保持 null
     expect(created.targetSessionId).toBeNull();
@@ -513,6 +515,82 @@ describe('task:create（v29 委派目标三列 + 循环规则）', () => {
       scheduledAt: Date.now() + 60_000,
     })) as TaskRow;
     expect(created.status).toBe('draft');
+  });
+
+  // 循环规则写入即校验（cron 化设计 R1/R5）：合法规则以归一形态入库
+  // （裸表达式补 cron: 前缀、旧编码 daily@ 换算、空白 → null）
+  it('task:create：cron 与旧编码都接受，入库的是归一后的形态', async () => {
+    const handler = handlers.get('task:create')!;
+    const cron = (await handler!(null, { workspaceId: 'ws1', title: 'A', creatorUserId: 'owner', recurrenceRule: '0 9 * * MON-FRI' })) as TaskRow;
+    expect(cron.recurrenceRule).toBe('cron:0 9 * * 1-5');
+    const legacy = (await handler!(null, { workspaceId: 'ws1', title: 'B', creatorUserId: 'owner', recurrenceRule: 'daily@09:00' })) as TaskRow;
+    expect(legacy.recurrenceRule).toBe('cron:0 9 * * *');
+    const blank = (await handler!(null, { workspaceId: 'ws1', title: 'C', creatorUserId: 'owner', recurrenceRule: '  ' })) as TaskRow;
+    expect(blank.recurrenceRule).toBeNull();
+  });
+
+  // 非法规则人话拒绝、零写入——库中没有那条任务
+  it('task:create：非法规则人话拒绝、零写入', async () => {
+    const handler = handlers.get('task:create')!;
+    await expect(handler!(null, { workspaceId: 'ws1', title: 'X', creatorUserId: 'owner', recurrenceRule: '0 9 * *' }))
+      .rejects.toThrow('循环规则无效：循环规则需要 5 段（分 时 日 月 周），收到 4 段');
+    expect(listTasks({ workspaceId: 'ws1' }).filter((t) => t.title === 'X')).toHaveLength(0);
+  });
+
+});
+
+// task:update 的循环规则写入即校验（cron 化设计 R1/R5）——从上面 task:create 那组
+// describe 挪出、名实相符。口径与「指派目标只在变化时校验」一致：只在补丁带
+// recurrenceRule 键、值与任务行现值不同时校验——原样回传的旧编码串不动、清空不校验、
+// 值为 undefined 视同键不在；拒绝时整笔补丁不落（任务行不动，含标题等其他字段）。
+describe('task:update 的循环规则（写入即校验）', () => {
+  it('task:update：规则变了才校验并归一；原样回传与清空不校验', async () => {
+    const update = handlers.get('task:update')!;
+    const t = insertTask({ workspaceId: 'ws1', title: 'U', creatorUserId: 'owner', recurrenceRule: 'daily@09:00' });
+    await update!(null, t.id, { title: 'U2', recurrenceRule: 'daily@09:00' });      // 原样回传：保持旧串
+    expect(getTask(t.id)!.recurrenceRule).toBe('daily@09:00');
+    await update!(null, t.id, { recurrenceRule: 'cron:0 9,12 * * *' });
+    expect(getTask(t.id)!.recurrenceRule).toBe('cron:0 9,12 * * *');
+    await update!(null, t.id, { recurrenceRule: null });
+    expect(getTask(t.id)!.recurrenceRule).toBeNull();
+    await expect(update!(null, t.id, { recurrenceRule: '0 25 * * *' })).rejects.toThrow('循环规则无效：小时 25 超出 0–23');
+    expect(getTask(t.id)!.recurrenceRule).toBeNull();                              // 拒绝时不动行
+  });
+
+  // 「值变化才校验」对库里已有的坏规则同样成立——校验入口是补丁变化，不是行健康
+  // 检查：不带规则键、原样回传都不校验不动行；只有真的改成另一条非法串才拒绝
+  it('task:update：库里已有的坏规则——不带键 / 原样回传都不动，改成另一条非法串才拒绝', async () => {
+    const update = handlers.get('task:update')!;
+    const t = insertTask({ workspaceId: 'ws1', title: '坏规则', creatorUserId: 'owner', recurrenceRule: 'cron:99 9 * * *' });
+    await update!(null, t.id, { title: '坏规则2' });                                // ① 不带规则键：成功、规则原样
+    expect(getTask(t.id)!.recurrenceRule).toBe('cron:99 9 * * *');
+    await update!(null, t.id, { recurrenceRule: 'cron:99 9 * * *' });              // ② 原样回传非法串：不校验、不动
+    expect(getTask(t.id)!.recurrenceRule).toBe('cron:99 9 * * *');
+    await expect(update!(null, t.id, { recurrenceRule: 'cron:9 98 * * *' }))       // ③ 改成另一条非法串：拒绝
+      .rejects.toThrow('循环规则无效：小时 98 超出 0–23');
+    expect(getTask(t.id)!.recurrenceRule).toBe('cron:99 9 * * *');
+    expect(getTask(t.id)!.title).toBe('坏规则2');                                   // 拒绝时标题也不动
+  });
+
+  // 拒绝的零写入此前只锁了规则列——补丁里的其他字段（标题）同样不得落
+  it('task:update：非法规则被拒时整笔补丁不落——标题也不变', async () => {
+    const update = handlers.get('task:update')!;
+    const t = insertTask({ workspaceId: 'ws1', title: '原标题', creatorUserId: 'owner' });
+    await expect(update!(null, t.id, { title: 'X', recurrenceRule: '0 25 * * *' }))
+      .rejects.toThrow('循环规则无效：小时 25 超出 0–23');
+    expect(getTask(t.id)!.recurrenceRule).toBeNull();
+    expect(getTask(t.id)!.title).toBe('原标题');
+  });
+
+  // 本文件对补丁里 undefined 值的惯例是「= 不改」（routing 键同款）：带键值为
+  // undefined 视同键不在——不校验、不改规则（此前 undefined !== 现值恒成立，
+  // validateRecurrenceRule(undefined) 判成「不重复」，规则被静默清空）
+  it('task:update：补丁带 recurrenceRule 键、值为 undefined → 视同键不在，规则不被清空', async () => {
+    const update = handlers.get('task:update')!;
+    const t = insertTask({ workspaceId: 'ws1', title: 'U', creatorUserId: 'owner', recurrenceRule: 'cron:0 9 * * *' });
+    await update!(null, t.id, { title: '改名', recurrenceRule: undefined });
+    expect(getTask(t.id)!.title).toBe('改名');
+    expect(getTask(t.id)!.recurrenceRule).toBe('cron:0 9 * * *');
   });
 });
 
@@ -1100,5 +1178,67 @@ describe('插件总闸：task:resume 点在 assigned / session_queued 的任务�
 
     expect((err as Error).message).toBe(`task ${t.id} 不可恢复：status=draft`);
     expect(getTask(t.id)!.status).toBe('draft');
+  });
+});
+
+describe('task:previewRecurrence（设计 R7）', () => {
+  const NOW = new Date(2026, 11, 7, 19, 30).getTime();
+  const preview = (input: unknown): Record<string, unknown> =>
+    handlers.get('task:previewRecurrence')!({}, input) as Record<string, unknown>;
+  it('合法 cron：摘要、归一表达式、默认 5 次运行时间；返回字段恰好五个', () => {
+    const r = preview({ rule: '0 8-18/2 * * MON-FRI', from: NOW });
+    expect(r).toMatchObject({ valid: true, error: null, summary: '周一到周五 08:00–18:00，每 2 小时运行', expression: '0 8-18/2 * * 1-5' });
+    expect((r.nextRuns as number[]).slice(0, 2)).toEqual([new Date(2026, 11, 8, 8, 0).getTime(), new Date(2026, 11, 8, 10, 0).getTime()]);
+    expect(Object.keys(r).sort()).toEqual(['error', 'expression', 'nextRuns', 'summary', 'valid']);
+  });
+  it('count 夹在 1–10；间隔族没有运行时间列表；旧编码照常', () => {
+    expect(preview({ rule: 'cron:0 9 * * *', from: NOW, count: 99 }).nextRuns).toHaveLength(10);
+    expect(preview({ rule: 'every:30m', from: NOW })).toMatchObject({ valid: true, summary: '每 30 分钟', expression: null, nextRuns: [] });
+    expect(preview({ rule: 'daily@09:00', from: NOW })).toMatchObject({ valid: true, expression: '0 9 * * *' });
+  });
+  it('合法但规则空白（不重复）→ 合法且全空', () => {
+    expect(preview({ rule: '   ', from: NOW })).toEqual({
+      valid: true,
+      error: null,
+      summary: null,
+      expression: null,
+      nextRuns: [],
+    });
+  });
+  it.each([
+    [null],
+    [['0 9 * * *']],
+  ])('入参不是对象 %j → 「循环规则需为字符串」', (input) => {
+    expect(preview(input)).toMatchObject({
+      valid: false,
+      error: '循环规则需为字符串',
+      summary: null,
+      expression: null,
+      nextRuns: [],
+    });
+  });
+  it('count 非整数（含 NaN）/ 字符串 → 落 5；负数与 0 → 夹到 1', () => {
+    expect(preview({ rule: '0 9 * * *', from: NOW, count: Number.NaN }).nextRuns).toHaveLength(5);
+    expect(preview({ rule: '0 9 * * *', from: NOW, count: 2.5 }).nextRuns).toHaveLength(5);
+    expect(preview({ rule: '0 9 * * *', from: NOW, count: '3' }).nextRuns).toHaveLength(5);
+    expect(preview({ rule: '0 9 * * *', from: NOW, count: -3 }).nextRuns).toHaveLength(1);
+    expect(preview({ rule: '0 9 * * *', from: NOW, count: 0 }).nextRuns).toHaveLength(1);
+  });
+  it('from 为 NaN / Infinity → 当作没传（从当前时间起算，这里冻结在 NOW）', () => {
+    vi.useFakeTimers(); vi.setSystemTime(NOW);
+    try {
+      // count 缺省 5：NOW=12-07 19:30 起、每天 09:00 的接下来五次
+      const expected = [8, 9, 10, 11, 12].map((day) => new Date(2026, 11, day, 9, 0).getTime());
+      expect(preview({ rule: '0 9 * * *', from: Number.NaN }).nextRuns).toEqual(expected);
+      expect(preview({ rule: '0 9 * * *', from: Number.POSITIVE_INFINITY }).nextRuns).toEqual(expected);
+    } finally { vi.useRealTimers(); }
+  });
+  it.each([
+    [{ rule: '0 25 * * *' }, '小时 25 超出 0–23'],
+    [{ rule: '0 9 * *' }, '循环规则需要 5 段（分 时 日 月 周），收到 4 段'],
+    [{}, '循环规则需为字符串'],
+    [{ rule: 42 }, '循环规则需为字符串'],
+  ])('非法入参 %j → valid=false + 人话', (input, error) => {
+    expect(preview(input)).toMatchObject({ valid: false, error, summary: null, expression: null, nextRuns: [] });
   });
 });

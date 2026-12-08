@@ -111,8 +111,8 @@ describe('parseCron（设计 R2）', () => {
     expect(parseCron('  30   8  * * *  ')).toMatchObject({ ok: true, expression: '30 8 * * *' });
   });
   it('归一：列表排序去重、缩写转数字、7 转 0，且幂等', () => {
-    const once = parseCron('0,30,0 18,8-10 SUN,SAT');
-    expect(once).toMatchObject({ ok: true, expression: '0,30 8,9,10,18 * * 0,6' });
+    const once = parseCron('0,30,0 18,8-10 * * SUN,SAT');
+    expect(once).toMatchObject({ ok: true, expression: '0,30 8-10,18 * * 0,6' });
     expect(once.ok && parseCron(once.expression)).toEqual(once);
   });
   it.each([
@@ -136,7 +136,11 @@ Expected: FAIL（模块不存在）。
 
 - [ ] **Step 3: 实现 `parseCron`**
 
-按空白切分，段数不是 5 直接报段数错（4 段与 6 段各一句）。每段按 `,` 拆列表项，每项形如 `*`、`a`、`a-b`、`a/n`、`a-b/n`：先替换月份 / 星期缩写（只在那两段认）与星期的 `7`，再按各段范围校验，最后排序去重并拼回归一串。`a/n` 展开为「a 到该段上限、步长 n」。
+按空白切分，段数不是 5 直接报段数错（4 段与 6 段各一句）。每段按 `,` 拆列表项，每项形如 `*`、`a`、`a-b`、`a/n`、`a-b/n`：先替换月份 / 星期缩写（只在那两段认），再按各段范围校验，最后排序去重并拼回归一串。`a/n` 展开为「a 到该段上限、步长 n」。
+
+星期段的数值域是 0–7：**单个值**的 `7` 归一成 `0`；**区间的端点**按 0–7 判方向并展开，展开后把 7 映射成 0——所以 `6-7`、`SAT-SUN` 都是「周六到周日」，`0-7` 是整周；归一串里区间端点的 7 原样保留。别名表用 `Map`（或无原型的对象）来查——用普通对象下标查表，`constructor` / `__proto__` 这类继承键会被当成合法缩写。
+
+归一串只做四件事：缩写转数字、星期的 `7` 转 `0`、列表项按起始值排序并去掉**完全相同**的重复项、收拢多余空白。区间与步长原样保留——`5-5` 不收成 `5`，连续的 `8,9,10` 不压成 `8-10`，`8-18/2` 不展开成列表（用户例子入库后必须仍是 `0 8-18/2 * * 1-5`，Task 5 的回读也靠它）。`fields` 里的数值集合才是展开后的结果。
 
 - [ ] **Step 4: 跑测试确认通过**
 
@@ -200,7 +204,8 @@ describe('nextCronRun / parseRecurrenceRule / nextRecurrenceRuns（设计 R3）'
   it('日与周同时受限取「或」；时刻 = 分钟集合 × 小时集合', () => {
     expect(nextCronRun(at(2026, 12, 7), '0 9 15 * 1')).toBe(at(2026, 12, 7, 9));      // 周一命中（不是 15 号）
     expect(nextCronRun(at(2026, 12, 7, 9, 1), '0 9 15 * 1')).toBe(at(2026, 12, 14, 9));
-    expect(nextCronRun(at(2026, 12, 7, 8, 1), '15,45 8,12 * * *')).toBe(at(2026, 12, 7, 8, 45));
+    expect(nextCronRun(at(2026, 12, 7, 8, 1), '15,45 8,12 * * *')).toBe(at(2026, 12, 7, 8, 15));   // 起算点在首个分钟值之前
+    expect(nextCronRun(at(2026, 12, 7, 8, 41), '15,45 8,12 * * *')).toBe(at(2026, 12, 7, 8, 45));  // 同小时内取后一个分钟值
     expect(nextCronRun(at(2026, 12, 7, 8, 46), '15,45 8,12 * * *')).toBe(at(2026, 12, 7, 12, 15));
   });
   it('每分钟的规则与 5 年无解', () => {
@@ -268,7 +273,7 @@ Expected: FAIL（`nextCronRun` 等未导出；`nextRun` 不认 cron）。
 
 - [ ] **Step 4: 实现引擎，并让 `nextRun` 经 `parseRecurrenceRule` 分派**
 
-`nextCronRun`：从 `from` 的本地日期起逐日向后（最多 5 年），先判月字段，再判日——日与周都不是 `*` 时任一匹配即算，否则看被限制的那个；匹配日里按 `(小时, 分钟)` 升序遍历分钟集合 × 小时集合，取第一个严格晚于 `from` 的 `new Date(y, mo, d, h, mi)`。`parseRecurrenceRule` 依次认 `every:`、`cron:`、`daily@` / `weekly@`（换算成 cron 表达式），交 `parseCron`。`recurrence.ts` 的 `nextRun` 删掉三个正则，改成「解析 → 间隔族加时段、cron 族调 `nextCronRun`、解析不了返回 null」。
+`nextCronRun`：从 `from` 的本地日期起逐日向后（最多 5 年），先判月字段，再判日——日与周都不是 `*` 时任一匹配即算，否则看被限制的那个；匹配日里遍历分钟集合 × 小时集合的**全部**候选 `new Date(y, mo, d, h, mi)`，取**严格晚于 `from` 的最小值**（钟面到时刻的映射在半小时换挡的时区里不单调，不能取首个命中）。`parseRecurrenceRule` 依次认 `every:`、`cron:`、`daily@` / `weekly@`（换算成 cron 表达式），交 `parseCron`。`recurrence.ts` 的 `nextRun` 删掉三个正则与单位常量，改成委托：`nextRecurrenceRuns(rule, from, 1)[0] ?? null`——间隔与 cron 两族都只在 `recurrence-rule.ts` 里有一份实现。
 
 - [ ] **Step 5: 跑测试确认通过**
 
@@ -318,12 +323,27 @@ describe('validateRecurrenceRule（设计 R1 / R2 / R5）', () => {
     expect(validateRecurrenceRule('daily@09:00', NOW)).toEqual({ ok: true, rule: 'cron:0 9 * * *' });
     expect(validateRecurrenceRule('weekly@1,09:00', NOW)).toEqual({ ok: true, rule: 'cron:0 9 * * 1' });
   });
+  it('归一后的串再校验一次不变；去前导零；先 trim 再匹配', () => {
+    for (const input of ['every:30m', '0 8-18/2 * * 1-5', 'cron:0 9 * * MON-FRI', 'daily@09:00', 'weekly@1,09:00', 'every:00030m', '  every:2h  ']) {
+      const once = validateRecurrenceRule(input, NOW);
+      expect(once.ok && validateRecurrenceRule(once.rule, NOW)).toEqual(once);
+    }
+    expect(validateRecurrenceRule('every:00030m', NOW)).toEqual({ ok: true, rule: 'every:30m' });
+  });
   it.each([
     ['每周一', UNRECOGNIZED],
     ['every:0m', '间隔需大于 0'],
     ['every:30x', UNRECOGNIZED],
     ['daily@25:00', '小时 25 超出 0–23'],
     ['0 0 31 2 *', '这条规则在未来 5 年内没有运行时间'],
+    ['0 9 * *', '循环规则需要 5 段（分 时 日 月 周），收到 4 段'],
+    ['0 0 9 * * *', '只支持 5 段（分 时 日 月 周），不支持秒或年'],
+    ['every:1000000000000000000000m', '间隔数值超出支持的范围'],
+    ['every:9007199254740991m', '间隔数值超出支持的范围'],   // 是安全整数，但乘上单位毫秒数已超出 Date 的上限
+    ['*/1000000000000000000000 * * * *', '步长超出支持的范围'],
+    ['0 9 ? * *', '第 3 段（日）里有不支持的写法「?」'],
+    ['daily', UNRECOGNIZED],
+    ['every 30m', UNRECOGNIZED],
     ['@daily', UNRECOGNIZED],
     [42, '循环规则需为字符串'],
   ])('非法输入 %s → 人话报错', (input, error) => {
@@ -339,7 +359,7 @@ Expected: FAIL（`validateRecurrenceRule` 未导出）。
 
 - [ ] **Step 3: 实现 `validateRecurrenceRule`**
 
-非字符串报「需为字符串」；trim 后为空返回 null；`parseRecurrenceRule` 解析不了时，切得出 5 段的交 `parseCron` 报具体错，其余给「无法识别」那句；解析成功后归一——间隔族写 `every:<n><unit>`，cron 族写 `cron:` + 归一表达式，并用 `nextCronRun(now ?? Date.now(), 表达式)` 判 5 年内可达。**全程不抛错**，失败一律走返回值（规则坏不得拖垮调用方）。
+`null` / `undefined` / 空白 → `null`；非字符串报「需为字符串」。分族识别只写一份——抽一个私有助手，供 `parseRecurrenceRule`（读侧，不 trim）与 `validateRecurrenceRule`（写侧，先 trim）共用，三族的正则、换算模板与间隔下限不得各抄一份。带 `cron:` / `daily@` / `weekly@` 前缀的输入先取表达式或换算，再交 `parseCron`。不带前缀的输入分三种：恰好 5 段的**一律**交 `parseCron`（哪怕是 `0 9 ? * *`，具体的不支持写法报错由它给出）；段数为 4、6、7 且每段只含数字、字母、`*` `,` `-` `/` 的也交 `parseCron`（段数不对的具体报错〔4 段、6 段各一句，附录 B〕由它给出）；其余（`每周一`、`@daily`、`every:30x`、`daily`、`every 30m` 这类自由文本）才给「无法识别」那句。间隔的 n 与 cron 的步长都必须是安全整数，且 n × 单位毫秒数不超过 Date 的上限（8.64×10¹⁵）：否则分别报「间隔数值超出支持的范围」「步长超出支持的范围」——否则归一串会出现科学计数法，读侧认不出来（R2「重复归一不再变化」、R5「写入即校验」）。解析成功后归一——间隔族写 `every:<n><unit>`，cron 族写 `cron:` + 归一表达式，并用 `nextCronRun(now ?? Date.now(), 表达式)` 判 5 年内可达。**全程不抛错**，失败一律走返回值（规则坏不得拖垮调用方）。
 
 - [ ] **Step 4: 跑测试确认通过**
 
@@ -389,7 +409,7 @@ export function builderToRule(model: BuilderModel): RecurrenceValidation;
 export function describeRecurrence(rule: string): string;
 ```
 
-形状约定（设计 R4）：固定时间点的小时与分钟一律写成逗号列表（不压缩成区间）；时间段写成单个小时区间、步长大于 1 才带 `/n`，起始分钟不大于截止分钟时止时 = 截止小时，否则 = 截止小时 − 1（止时小于起时报「结束时间需晚于第一次运行」）。回读：分钟是单个值且小时是单个区间 → 时间段，否则 → 固定时间点；月受限、或日与周同时受限 → 自定义。识别不了的规则 → 自定义模式，`expression` = 去掉 `cron:` 前缀的原文。
+形状约定（设计 R4）：固定时间点的小时与分钟一律写成逗号列表（不压缩成区间）；时间段写成单个小时区间、步长大于 1 才带 `/n`，起始分钟不大于截止分钟时止时 = 截止小时，否则 = 截止小时 − 1（止时小于起时报「结束时间需晚于第一次运行」）。回读：分钟是单个值且小时是单个区间 → 时间段，否则 → 固定时间点；月受限、或日与周同时受限 → 自定义。识别不了的规则 → 自定义模式，`expression` = 去掉 `cron:` 前缀的原文。回读时小时区间的步长不在 1–23 的（如 `8-18/24`），按固定时间点处理（取展开后的小时集合）——界面生成不出这样的时间段，照原样回读成时间段会让编辑弹窗不动它直接保存也被拒。
 
 - [ ] **Step 1: 写失败测试**
 
@@ -407,6 +427,7 @@ describe('ruleToBuilder / builderToRule（设计 R4）', () => {
     ['cron:30 8,10,12 * * 0,6', { mode: 'weekly', weekdays: [0, 6], timeKind: 'points' }],
     ['cron:0 9 1,15 * *', { mode: 'monthly', monthDays: [1, 15], timeKind: 'points' }],
     ['cron:0 0 1 1 *', { mode: 'custom', expression: '0 0 1 1 *' }],
+    ['cron:0 8-18/24 * * *', { mode: 'daily', timeKind: 'points', hours: [8], minutes: [0] }],   // 步长超出 1–23，不回读成时间段
     ['cron:0 9 1 * 1', { mode: 'custom' }],                                       // 日与周同时受限
     ['daily@09:00', { mode: 'daily', timeKind: 'points', hours: [9], minutes: [0] }],   // 旧编码回填
     ['every:30m', { mode: 'interval', everyN: 30, unit: 'm' }],
@@ -419,6 +440,13 @@ describe('ruleToBuilder / builderToRule（设计 R4）', () => {
     'cron:0,30 9,18 * * *', 'cron:30 8-17/2 * * 1-5', 'cron:0 8-18 * * *', 'every:2h',
   ])('生成 → 回读 → 再生成，逐形状稳定：%s', (rule) => {
     expect(builderToRule(ruleToBuilder(rule))).toEqual({ ok: true, rule });
+  });
+  it('模型级幂等：回读 → 生成 → 再回读，模型不变', () => {
+    for (const rule of ['cron:0 9,12,18 * * *', 'cron:0 8-18/2 * * 1-5', 'cron:0 9 1,15 * *', 'cron:0 8-18/24 * * *', 'every:2h']) {
+      const once = ruleToBuilder(rule);
+      const again = builderToRule(once);
+      expect(again.ok && ruleToBuilder(again.rule)).toEqual(once);
+    }
   });
   it.each<[Partial<BuilderModel>, string]>([
     [{ mode: 'weekly' }, '请至少选择一个星期'],
@@ -446,6 +474,13 @@ describe('describeRecurrence（设计 R9、附录 A）', () => {
     ['cron:0 8-18/2 * * 1-5', '周一到周五 08:00–18:00，每 2 小时运行'],
     ['cron:30 8-17/2 * * 1-5', '周一到周五 08:30–16:30，每 2 小时运行'],
     ['cron:0 8-18 * * *', '每天 08:00–18:00，每小时运行'],
+    ['cron:0 8-9/2 * * *', '每天 08:00'],                                  // 只跑一次的时间段
+    ['cron:0,20 9,10 * * *', '每天 09:00、09:20、10:00、10:20'],           // 分钟没铺满整小时，不是网格
+    ['cron:10,40 9,10 * * *', '每天 09:10–10:40，每 30 分钟'],
+    ['cron:0 8-18/24 * * *', '每天 08:00'],                                // 步长超出界面范围的区间按固定时间点回读
+    ['cron:0 9 * * 0-6', '每天 09:00'],                                    // 全选 7 天
+    ['cron:* * * * *', '每 1 分钟'],
+    ['cron:0 9 1 * 1', '1 号或周一 09:00'],                                // 日与周同时受限，引擎取或
     ['cron:0 9 * * 0,6', '每周六、周日 09:00'],
     ['cron:0 9 1,15 * *', '每月 1 号、15 号 09:00'],
     ['cron:*/10 * * * *', '每 10 分钟'],
@@ -469,7 +504,7 @@ Expected: FAIL（四个函数未导出）。
 
 - [ ] **Step 3: 实现 `emptyBuilderModel` / `ruleToBuilder` / `builderToRule` / `describeRecurrence`**
 
-`ruleToBuilder` 先经 `validateRecurrenceRule` 归一（旧编码因此自然回填到对应模式），再按形状约定拆字段。`describeRecurrence` 走 `ruleToBuilder`：界面形状用自然句式——星期连成一串的写「周一到周五」；时刻排成规则网格的写「起–止，每 N 分钟 / 小时」（步长 1 写「每小时运行」）；否则逐个列出，超过 6 个写成「前几个 等 N 个时刻」；时间段的「止」是**最后一次实际运行的时刻**。自定义模式逐段直译，月 / 日 / 星期在前、时刻在后；实在描述不了返回规则原文。
+`ruleToBuilder` 先经 `validateRecurrenceRule` 归一（旧编码因此自然回填到对应模式），再按形状约定拆字段。`describeRecurrence` 走 `ruleToBuilder`：界面形状用自然句式——星期连成一串的写「周一到周五」；时刻排成规则网格的写「起–止，每 N 分钟 / 小时」（步长 1 写「每小时运行」），**规则网格的判据是「小时连续、分钟等差、且分钟个数 × 步长 = 60」**（分钟集合没铺满整小时就不是网格，逐个列出）；否则逐个列出，超过 6 个写成「前几个 等 N 个时刻」；时间段的「止」是**最后一次实际运行的时刻**，最后一次就落在起始小时时直接写 `${起始}`（不写「08:00–08:00」）。自定义模式逐段直译，月 / 日 / 星期在前、时刻在后，日与周同时受限时用「或」连接（引擎取或，如「1 号或周一 09:00」）；实在描述不了返回规则原文。
 
 - [ ] **Step 4: 跑测试确认通过**
 
@@ -550,12 +585,12 @@ describe('create_task 的循环规则（设计 R6）', () => {
   ])('非法输入 %j → 工具报错、不建任务', async (input, text) => {
     const tools = new TaskTools();
     await expect(tools.execute('create_task', { title: 'T', recurrenceRule: input }, ctx)).rejects.toThrow(`循环规则无效：${text}`);
-    expect(listTasks({ workspaceId: 'ws1' })).toHaveLength(0);
+    expect(await listTasks({ workspaceId: 'ws1' })).toHaveLength(0);
   });
   it('非字符串入参：工具报错（既有的参数解析先拦）、不建任务', async () => {
     const tools = new TaskTools();
     await expect(tools.execute('create_task', { title: 'T', recurrenceRule: 42 }, ctx)).rejects.toThrow();
-    expect(listTasks({ workspaceId: 'ws1' })).toHaveLength(0);
+    expect(await listTasks({ workspaceId: 'ws1' })).toHaveLength(0);
   });
 });
 ```
@@ -630,9 +665,11 @@ describe('首次运行对齐（设计 R11）', () => {
     expect(getTask(c.id)!.scheduledAt).toBeNull();
   });
   it('拖进「进行中」立刻跑：计划时间不参与', async () => {
-    const t = seed('draft', { assigneeAgentId: 'i-1', recurrenceRule: 'cron:0 8-18/2 * * 1-5', scheduledAt: MONDAY_EVENING + 86_400_000 });
+    // 看板只允许 assigned / session_queued 拖进「进行中」（draft 进不了该列）
+    const t = seed('assigned', { assigneeAgentId: 'i-1', recurrenceRule: 'cron:0 8-18/2 * * 1-5', scheduledAt: MONDAY_EVENING + 86_400_000 });
     await executeMove(t.id, { column: 'active', groupId: null });
     expect(startMock).toHaveBeenCalledWith(t.id);
+    expect(getTask(t.id)!.scheduledAt).toBe(MONDAY_EVENING + 86_400_000);   // 计划时间没被对齐改写
   });
 });
 ```
@@ -663,6 +700,28 @@ it('create_task 带 cron 规则与指派：建即入队，第一次运行排在�
 });
 ```
 
+另加两条（Task 6 评审查出：`create_task` 带 `routing` 时 `recurrenceRule` 被静默丢弃；工具路径的旧编码归一没有直接锁）：
+
+```ts
+// task-tools.test.ts
+it('create_task 同时带 routing 与非空 recurrenceRule → 显式拒绝、不建任务（跨节点任务不带循环规则）', async () => {
+  const tools = new TaskTools();
+  await expect(
+    tools.execute(
+      'create_task',
+      { title: 'T', recurrenceRule: '0 9 * * *', routing: { mode: 'node', groupId: 'g1', targetNodeId: 'n1' } },
+      ctx,
+    ),
+  ).rejects.toThrow('跨节点任务不支持循环规则：请去掉 recurrenceRule 或 routing');
+  expect(await listTasks({ workspaceId: 'ws1' })).toHaveLength(0);
+});
+it('create_task 带旧编码 daily@09:00 → 入库换算成 cron', async () => {
+  const tools = new TaskTools();
+  const raw = await tools.execute('create_task', { title: 'T', recurrenceRule: 'daily@09:00' }, ctx);
+  expect(getTask((JSON.parse(raw) as { id: string }).id)!.recurrenceRule).toBe('cron:0 9 * * *');
+});
+```
+
 - [ ] **Step 3: 跑测试确认失败**
 
 Run: `cd electron && node scripts/test.mjs tests/task/move.test.ts tests/task/activation.test.ts tests/agent/tools/task-tools.test.ts`
@@ -670,17 +729,21 @@ Expected: FAIL（`scheduledAt` 仍为空；返回里没有 `schedule`）。
 
 - [ ] **Step 4: 实现**
 
-`firstRunAt`：`parseRecurrenceRule(rule)?.family === 'cron'` 且 `scheduledAt == null` → `nextRun(now ?? Date.now(), rule)`。`move.ts` 入队分支在 `enqueueTask(id)` 之前加（放在 `submitted` 打回分支之后——打回的返工照旧立刻跑）：
+`firstRunAt`：**只认原文以 `cron:` 为前缀的规则**（`rule.startsWith('cron:')`）且 `scheduledAt == null` → `nextRun(now ?? Date.now(), rule)`；否则 `null`。不能按换算后的族判——旧编码 `daily@` / `weekly@` 换算后也是 cron 族，但设计 R11 明文「仍是旧编码的存量任务保持『启动即跑第一次』」。`move.ts` 入队分支在 `enqueueTask(id)` 之前加（放在 `submitted` 打回分支之后——打回的返工照旧立刻跑）：
 
 ```ts
 const aligned = firstRunAt(task.recurrenceRule, task.scheduledAt);
 if (aligned !== null) updateTask(id, { scheduledAt: aligned });
 ```
 
-`createTask` 的 `scheduledAt` 取 `input.scheduledAt ?? (将落 assigned ? firstRunAt(recurrenceRule, null) : undefined)`。`execute` 里三个 `JSON.stringify` 返回点统一先并入 `schedule`（规则非空才有；`summary` 取 `describeRecurrence`，`nextRuns` 取 `nextRecurrenceRuns(rule, Date.now(), 3)` 格式化成「YYYY-MM-DD HH:mm」，间隔族为 `[]`）。`recurrenceRule` 的参数说明换成下面的原文：
+`createTask` 的 `scheduledAt` 取 `input.scheduledAt ?? (将落 assigned ? firstRunAt(recurrenceRule, null) : undefined)`（此处的 `recurrenceRule` 是 Task 6 校验后的归一值，带 `cron:` 前缀）。`execute` 里三个 `JSON.stringify` 返回点统一先并入 `schedule`（规则非空才有；`summary` 取 `describeRecurrence`，`nextRuns` 取 `nextRecurrenceRuns(rule, Date.now(), 3)` 格式化成「YYYY-MM-DD HH:mm」，间隔族为 `[]`）。
+
+跨节点互斥：`execute` 的 `create_task` 分支里，入参归一之后、调用 `createTask` 之前——`input.routing !== undefined` 且 `input.recurrenceRule` 去首尾空白后非空 → 抛 `Error('跨节点任务不支持循环规则：请去掉 recurrenceRule 或 routing')`。外派链路不转发该字段，静默丢弃会让 agent 以为建成了循环任务。
+
+`recurrenceRule` 的参数说明换成下面的原文：
 
 ```
-循环规则。不填 = 不重复。按时间点重复：直接写 5 段 cron 表达式（分 时 日 月 周，本机时区，星期 0=周日），如 "0 8-18/2 * * 1-5" 表示周一到周五 8 点到 18 点每 2 小时、"0 9 * * *" 表示每天 09:00。按间隔重复：写 "every:30m" / "every:2h" / "every:1d"（从上一轮完成后起算）。规则无效会拒绝创建。按时间点重复且未填 scheduledAt 时，第一次运行排在规则的下一个时间点
+循环规则。不填 = 不重复。按时间点重复：直接写 5 段 cron 表达式（分 时 日 月 周，本机时区，星期 0=周日），如 "0 8-18/2 * * 1-5" 表示周一到周五 8 点到 18 点每 2 小时、"0 9 * * *" 表示每天 09:00。按间隔重复：写 "every:30m" / "every:2h" / "every:1d"（从上一轮完成后起算）。规则无效会拒绝创建。按时间点重复且未填 scheduledAt 时，第一次运行排在规则的下一个时间点。与 routing 互斥（跨节点任务不支持循环规则）
 ```
 
 - [ ] **Step 5: 跑测试确认通过**
@@ -1053,6 +1116,8 @@ it('循环规则报错时保存被禁用', async () => {
 
 `CreateTaskDialog.test.tsx` 追加：「选了带循环的规则且用户没动过验收方式 → 自动验收被选中；选回不重复 → 人工验收」（单选的可访问名沿用现有的验收方式文案）。
 
+`EditTaskDialog.test.tsx` 另加两条锁（Task 6 评审带过来的——旧的编辑弹窗每次保存都发 `recurrenceRule: null`，会把规则清空）：带 cron 规则的任务打开后不改规则直接保存，补丁里的规则串原样（如 `cron:0 8-18/2 * * 1-5`）；不带规则的任务保存，补丁里的规则是 `null`。
+
 - [ ] **Step 2: 跑测试确认失败**
 
 Run: `cd renderer && npx pnpm@9.0.0 vitest run src/components/task-board/EditTaskDialog.test.tsx src/components/im/CreateTaskDialog.test.tsx`
@@ -1060,7 +1125,7 @@ Expected: FAIL（找不到分段控件）。
 
 - [ ] **Step 3: 接入**
 
-两个弹窗：import `RecurrenceField`，状态换成 `recurrence`，打开时的重置 effect 里设 `setRecurrence({ rule: task.recurrenceRule ?? null, error: null })`（新建为 `{ rule: null, error: null }`）；`<RecurrenceField value={recurrence.rule} onChange={setRecurrenceLinked} />` 放在原「循环规则」下拉的位置（紧接优先级之后）；`setRecurrenceLinked` 在新建弹窗里顺带做验收联动——用户没显式选过验收方式时，`next.rule` 非空 → 自动、为空 → 人工。「计划开始」输入框下加一行说明「留空：带时间点规则的任务，启动后等到下一个时间点再跑」（文案以获批预览为准）；提交载荷与禁用条件按上面的 Interfaces。
+两个弹窗：import `RecurrenceField`，状态换成 `recurrence`——**这个状态只由组件的 `onChange` 写入**（2026-12-08 派 Task 12 前的控制会话修订）。组件只在挂载时读 `value`，而同一次提交里子组件的 effect 先于父组件的 effect 执行；若在「打开时的重置 effect」里再设 `recurrence`，组件挂载时回调的归一规则 / 错误会被随后执行的父组件重置覆盖成原始串 + `error: null`——旧编码不再归一入库、库里带坏规则的任务保存也不被禁用。所以：`value` 传**打开瞬间的任务规则快照**（编辑弹窗 `task.recurrenceRule ?? null`，新建弹窗 `null`），不要传 `recurrence.rule`；`recurrence` 的初值是 `{ rule: null, error: null }`，清零放在**关闭时**（`open` 变 false 的 effect 里 `setRecurrence({ rule: null, error: null })`——两个弹窗关闭时都 `return null`，重新打开即重新挂载，组件会按新快照重新回调）；`<RecurrenceField value={…} onChange={setRecurrenceLinked} />` 放在原「循环规则」下拉的位置（紧接优先级之后）；`setRecurrenceLinked` 在新建弹窗里顺带做验收联动——用户没显式选过验收方式时，`next.rule` 非空 → 自动、为空 → 人工（联动只按 `next.rule` 与「用户动过」标记算，不带按调用次数计的副作用——`main.tsx` 开着 `React.StrictMode`，开发模式下挂载那次回调会发两次）。「计划开始」输入框下加一行说明「留空：带时间点规则的任务，启动后等到下一个时间点再跑」（文案与显示条件以获批预览为准）；提交载荷与禁用条件按上面的 Interfaces。
 
 - [ ] **Step 4: 跑测试与门禁**
 
@@ -1194,3 +1259,9 @@ git commit -m "docs: 循环规则改用 cron——CHANGELOG、AGENTS 要点、�
 - [ ] **Step 5: 收尾认知维护**
 
 按 AGENTS.md 的 AOCI 收尾原则，受管理对象已到最终稳定状态后调用一次 `aoci_maintain`，按它的返回提交本批条目；之后不要再改受管理对象，也不要重复调用。
+
+---
+
+## 执行期核对（2026-12-08，Task 15 追加；不改写上方正文）
+
+计划里各任务写下的用例数与 RED/GREEN 基数是**起草时的数**，不是入库后的实际数——例如 Task 2 Step 4 写「PASS（9 条）」，而 `electron/tests/task/recurrence-rule.test.ts` 现有 146 条。入库测试的实际条数以测试文件为准。计划与实现的全部出入，以设计文档 `docs/specs/2026-12-07-cron-recurrence-design.md` 的「实施期修订」附录（附录 D，R-P1–R-P16）与 `git log` 为准；执行台账见 `.superpowers/sdd/2026-12-07-cron-recurrence/progress.md`（gitignored，在 worktree 里）。

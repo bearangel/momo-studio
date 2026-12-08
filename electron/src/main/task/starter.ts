@@ -147,9 +147,14 @@ export async function startTask(
     }
 
     // 状态机转换 + 锁定 execution_room（assigned/pending → in_progress）
+    // scheduledAt 一并清零（D1，2026-12-07 真机验收）：计划时间在真正开始执行时
+    // 已被消费——不清的话，任务被打回回 assigned 后 executor 按 scheduled_at 闸门
+    // （NULL 或已到点才放行）拾起，残留的未来计划时间把返工卡到对齐时刻。与排队
+    // 行启动 startRunFromQueue 的「scheduledAt·errorMessage 清零」同口径
     const updated = transitionTaskStatus(taskId, 'in_progress', {
       executionSessionId,
       startedAt: Date.now(),
+      scheduledAt: null,
     });
 
     // Task 9：run 记账——全部 →in_progress 生产流量都经 startTask，单点补

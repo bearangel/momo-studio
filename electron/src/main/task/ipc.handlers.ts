@@ -6,6 +6,8 @@
 //   - task:create      新建任务（creatorUserId 由 main process 注入常量 'owner'）
 //   - task:list        多维过滤 + 排序查询
 //   - task:get         按 id 查单条
+//   - task:previewRecurrence 循环规则预览（cron 化设计 R7）：合法性 / 报错 / 摘要 /
+//                      归一表达式 / 接下来几次的运行时间（纯函数，不读库）
 //   - task:update      部分字段更新（绕过状态机；正常路径请用 task:transition）
 //   - task:transition  白名单动作（v2 收窄：paused 暂停 / cancelled 取消；
 //                      completed/failed 人话指路 task:submit/accept/reject）
@@ -80,6 +82,10 @@ import {
 } from './lifecycle-runs';
 import { listRuns } from '../storage/tasks/runs-repo';
 import { listByTask } from '../storage/tasks/human-requests-repo';
+// 循环规则写入口校验与归一（cron 化设计 R1/R5）：零依赖叶子，三个写入口共用
+import { validateRecurrenceRule } from './recurrence-rule';
+// 循环规则预览（cron 化设计 R7）：纯函数单点在 recurrence.ts，通道只做一行转调
+import { previewRecurrence, type RecurrencePreview } from './recurrence';
 /**
  * D4 只读守卫（spec §3.5）：origin='dispatch' 簿记行由会话链管理，任务写通道
  * 一律拒绝（registry 是真相源；从看板取消子任务留后续交互）。
@@ -241,6 +247,11 @@ export function createTaskFromForm(input: CreateInput): TaskRow {
   if (!isCrossNodeRouting(routing)) {
     assertAssignTargetsAvailable(input.workspaceId, input);
   }
+  // 循环规则写入即校验（cron 化设计 R1/R5）：落库前归一——非法规则人话拒绝、
+  // 零写入（落在任何写库之前）；合法规则以归一形态入库（裸表达式补 cron: 前缀、
+  // 旧编码 daily@/weekly@ 换算、空白 → null），autoAccept 推断同源用归一值
+  const v = validateRecurrenceRule(input.recurrenceRule);
+  if (!v.ok) throw new Error(`循环规则无效：${v.error}`);
   // M3.3：parentTaskId / dependsOn 走 relations 写路径单点（存在性 + 环检测 +
   // 插行插边同事务）；无关系时等价原 insertTask（行为零变化）
   const created = insertTaskWithRelations(
@@ -250,7 +261,7 @@ export function createTaskFromForm(input: CreateInput): TaskRow {
       creatorUserId: 'owner',
       status,
       // D8 验收策略：显式值优先，缺省按推断单源（循环 → 自动验收）
-      autoAccept: input.autoAccept ?? inferAutoAccept(input.recurrenceRule),
+      autoAccept: input.autoAccept ?? inferAutoAccept(v.rule),
       description: input.description,
       priority: input.priority,
       sourceSessionId: input.sourceSessionId,
@@ -258,7 +269,7 @@ export function createTaskFromForm(input: CreateInput): TaskRow {
       assigneeAgentId: input.assigneeAgentId,
       targetTeamId: input.targetTeamId,
       targetSessionId: input.targetSessionId,
-      recurrenceRule: input.recurrenceRule,
+      recurrenceRule: v.rule,
       scheduledAt: input.scheduledAt,
       deadlineAt: input.deadlineAt,
       groupId: input.groupId,
@@ -592,6 +603,12 @@ export function registerTaskHandlers(): void {
     return getTask(id);
   });
 
+  // 循环规则预览（cron 化设计 R7）：同步返回「是否合法、报错、摘要、归一表达式、
+  // 接下来几次」——纯函数不读库、全程不抛错，报错走返回值不走 throw
+  ipcMain.handle('task:previewRecurrence', (_evt, input: unknown): RecurrencePreview =>
+    previewRecurrence(input),
+  );
+
   ipcMain.handle(
     'task:update',
     async (_evt, id: string, patch: Parameters<typeof updateTask>[1]): Promise<void> => {
@@ -667,6 +684,26 @@ export function registerTaskHandlers(): void {
           );
         }
         applied = rest;
+        // 循环规则写入即校验（cron 化设计 R1/R5）：只在补丁带 recurrenceRule 键、
+        // 且值与任务行现值不同（!==）时校验——与「指派目标只在变化时校验」同一口径：
+        // 编辑弹窗原样回传的旧编码串不动、清空不校验。通过则以归一后的形态覆盖补丁值；
+        // 失败人话拒绝、整笔补丁不落（排在任何写库之前——含下方 routing 分支的提前写）。
+        // 任务行不存在不在这里报，交给 updateTask 既有的「不存在」
+        if (Object.prototype.hasOwnProperty.call(patchRecord, 'recurrenceRule')) {
+          if (patchRecord.recurrenceRule === undefined) {
+            // 带键但值 undefined → 视同键不在（本文件对补丁 undefined 的惯例 = 不改）：
+            // 不校验，并把 rest 里带的 undefined 键删掉——rest 原样进 updateTask 的
+            // 全字段 UPDATE，undefined 展开进合并会把规则清成 null（静默清空）
+            delete applied.recurrenceRule;
+          } else {
+            const currentRow = getTask(id);
+            if (currentRow !== null && patchRecord.recurrenceRule !== currentRow.recurrenceRule) {
+              const v = validateRecurrenceRule(patchRecord.recurrenceRule);
+              if (!v.ok) throw new Error(`循环规则无效：${v.error}`);
+              applied.recurrenceRule = v.rule;
+            }
+          }
+        }
         // 1.10.0 编辑对齐（spec §6）：执行位置（routing）可在「未派发态」修改——
         // 校验形状（异形人话拒）+ 在账行（delegation_id 非空且非 failed）拒改道
         // （重派换道走既有失败重派语义）。切到外派路由的 draft 行原子提级 pending

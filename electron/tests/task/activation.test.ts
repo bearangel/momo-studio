@@ -64,4 +64,34 @@ describe('activateMentionedTasks', () => {
   it('无 mention 正文 → no-op 不抛错', () => {
     expect(() => activateMentionedTasks('sess-9', '普通消息 #hashtag')).not.toThrow();
   });
+
+  // 首次运行对齐（设计 R11）只挂在看板入队与 agent 建任务两个入口——#T 激活是
+  // 用户显式的「现在就做」，计划开始时间保持为空、不被对齐改写（回归锁）
+  it('#T 激活带 cron 规则的草稿任务：计划开始时间保持为空并就地启动', () => {
+    const t = insertTask({ workspaceId: 'ws1', title: '巡检', creatorUserId: 'owner', recurrenceRule: 'cron:0 9 * * *' });
+    activateMentionedTasks('sess-9', `#${t.id} 现在就做`);
+    expect(getTask(t.id)!.scheduledAt).toBeNull();
+    expect(getTask(t.id)!.status).not.toBe('draft');     // 已就地启动或已入队
+  });
+
+  // D1 不变量（2026-12-07 真机验收）：并发已满 → 走排队等待分支，startTask 没被
+  // 调到——计划时间原样保留（「等到计划时间」行为不变；scheduled_at 闸门仍由
+  // executor 按 NULL 或已到点放行）。activation.test.ts 此前没有并发已满的夹具，
+  // 补一条把不变量锁住。
+  it('并发已满的 #T 激活：入队等待，计划时间不被清（等待分支不发生启动）', () => {
+    getDb().prepare(`UPDATE global_settings SET max_concurrent_tasks = 1 WHERE id = 1`).run();
+    insertTask({ workspaceId: 'ws1', title: '占位', creatorUserId: 'o', status: 'in_progress', startedAt: Date.now() });
+    const seededScheduledAt = Date.now() + 999_999;
+    const t = insertTask({
+      workspaceId: 'ws1',
+      title: '定时',
+      creatorUserId: 'o',
+      status: 'pending',
+      scheduledAt: seededScheduledAt,
+    });
+    activateMentionedTasks('sess-9', `#${t.id} 到点再说`);
+    const row = getTask(t.id)!;
+    expect(row.status).toBe('assigned'); // 排队等待（没启动）
+    expect(row.scheduledAt).toBe(seededScheduledAt); // 等待分支不动计划时间（原值原样）
+  });
 });

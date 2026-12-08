@@ -49,6 +49,7 @@ import type {
   TaskCreateBatchResult,
   TaskRunRow,
   RecurrenceArchiveGroup,
+  RecurrencePreview,
   HumanRequestRow,
   UploadedSkill,
   PluginSummary,
@@ -699,6 +700,8 @@ const api: ApiSurface = {
     // 归档区循环链聚合（2026-11-19）：chainRoot/title/instanceCount/latestCompletedAt
     listRecurrenceGroups: (workspaceId) =>
       invoke<RecurrenceArchiveGroup[]>('task:listRecurrenceGroups', workspaceId),
+    // 循环规则预览（cron 化设计 R7）：合法性 / 报错 / 摘要 / 归一表达式 / 接下来几次
+    previewRecurrence: (input) => invoke<RecurrencePreview>('task:previewRecurrence', input),
     // 返工上限可配（P3 E1）：读生效值（脏数据回落缺省 10）；写夹取 1..50 后
     // 返回归一化生效值（语义单点主进程 lifecycle-runs）
     getMaxRuns: () => invoke<number>('task:getMaxRuns'),

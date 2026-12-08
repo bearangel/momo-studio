@@ -19,6 +19,7 @@ import { runMigrations, closeDb, getDb } from '../../../src/main/storage/db';
 import {
   insertTask,
   transitionTaskStatus,
+  getTask,
 } from '../../../src/main/storage/tasks/repo';
 import { insertMessage } from '../../../src/main/storage/messages/repo';
 import { insertEvent } from '../../../src/main/storage/messages/events-repo';
@@ -31,6 +32,7 @@ import {
   completeTask,
   failTask,
   listTasks,
+  scheduleEcho,
   TaskTools,
 } from '../../../src/main/agent/tools/task-tools';
 import type { ToolContext } from '../../../src/main/agent/tools/types';
@@ -40,7 +42,9 @@ import { AgentUnavailableError } from '../../../src/main/agent/definition-availa
 import { createTeam } from '../../../src/main/agent/team';
 import { setPluginEnabled } from '../../../src/main/plugin/registry';
 import { buildDispatchSubmitPorts } from '../../../src/main/hub/dispatch-ports';
-import type { DispatchSubmitPorts } from '../../../src/main/hub/dispatch-submit';
+import type { DispatchSubmitPorts, RemoteCreateInput } from '../../../src/main/hub/dispatch-submit';
+import { __setTodosForTest } from '../../../src/main/agent/tools/todo-tools';
+import { SIDEEFFECT_UNLINKED_WARNING } from '../../../src/main/agent/tools/shared/mandate-warning';
 import {
   AV,
   disablePluginIn,
@@ -525,5 +529,218 @@ describe('create_task 指派目标不可用（插件总闸）', () => {
     expect((err as Error).message).toBe(
       '跨节点路由与本机指派互斥——routing 存在时不可携带 assigneeAgentId / targetSessionId',
     );
+  });
+});
+
+// 循环规则写入即校验（cron 化设计 R6）：create_task 落库前归一——裸表达式补
+// cron: 前缀、空白 = 不重复（null）、间隔族原样；非法规则工具报错、不建任务；
+// 非字符串入参由既有的参数解析先拦。listTasks 是工具模块的 async 包装，断言前 await。
+describe('create_task 的循环规则（设计 R6）', () => {
+  const ctx = { workspaceId: 'ws1', creatorUserId: '@owner:home', roomId: null } as unknown as ToolContext;
+  it.each([
+    ['', null],                                              // 空串 = 不重复
+    ['0 9 * * *', 'cron:0 9 * * *'],                          // 裸表达式自动补前缀
+    ['every:2h', 'every:2h'],
+  ])('recurrenceRule=%j → 入库 %j', async (input, stored) => {
+    const tools = new TaskTools();
+    const raw = await tools.execute('create_task', { title: 'T', recurrenceRule: input }, ctx);
+    const row = getTask((JSON.parse(raw) as { id: string }).id)!;
+    expect(row.status).toBe('draft');                         // 无指派 → 草稿，规则照存
+    expect(row.recurrenceRule).toBe(stored);
+  });
+  it.each([
+    ['0 0 9 * * *', '只支持 5 段（分 时 日 月 周），不支持秒或年'],
+    ['@daily', '无法识别的循环规则'],
+  ])('非法输入 %j → 工具报错、不建任务', async (input, text) => {
+    const tools = new TaskTools();
+    await expect(tools.execute('create_task', { title: 'T', recurrenceRule: input }, ctx)).rejects.toThrow(`循环规则无效：${text}`);
+    expect(await listTasks({ workspaceId: 'ws1' })).toHaveLength(0);
+  });
+  it('非字符串入参：工具报错（既有的参数解析先拦）、不建任务', async () => {
+    const tools = new TaskTools();
+    await expect(tools.execute('create_task', { title: 'T', recurrenceRule: 42 }, ctx)).rejects.toThrow();
+    expect(await listTasks({ workspaceId: 'ws1' })).toHaveLength(0);
+  });
+});
+
+// 首次运行对齐与规则回显（cron 化设计 R11）：带时间点规则的任务建即入队时第一次
+// 运行排在规则的下一个时间点；返回对象带回规则人话说明与接下来 3 次运行时间；
+// 循环规则与跨节点路由显式互斥（外派链路不转发该字段，静默丢弃会让 agent 以为
+// 建成了循环任务）
+describe('create_task 的首次对齐与规则回显（设计 R11）', () => {
+  const ctx = { workspaceId: 'ws1', creatorUserId: '@owner:home', roomId: null } as unknown as ToolContext;
+  it('create_task 带 cron 规则与指派：建即入队，第一次运行排在下一个时间点，结果带回说明与接下来 3 次', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(new Date(2026, 11, 7, 19, 30).getTime());
+    try {
+      const tools = new TaskTools();
+      const raw = await tools.execute('create_task', { title: '巡检', recurrenceRule: '0 8-18/2 * * 1-5', assigneeAgentId: 'i-1' }, ctx);
+      const row = JSON.parse(raw) as { status: string; scheduledAt: number; schedule: { summary: string; nextRuns: string[] } };
+      expect(row.status).toBe('assigned');
+      expect(row.scheduledAt).toBe(new Date(2026, 11, 8, 8, 0).getTime());
+      expect(row.schedule.summary).toBe('周一到周五 08:00–18:00，每 2 小时运行');
+      expect(row.schedule.nextRuns).toEqual(['2026-12-08 08:00', '2026-12-08 10:00', '2026-12-08 12:00']);
+    } finally { vi.useRealTimers(); }
+  });
+  it('create_task 同时带 routing 与非空 recurrenceRule → 显式拒绝、不建任务（跨节点任务不带循环规则）', async () => {
+    const tools = new TaskTools();
+    await expect(
+      tools.execute(
+        'create_task',
+        { title: 'T', recurrenceRule: '0 9 * * *', routing: { mode: 'node', groupId: 'g1', targetNodeId: 'n1' } },
+        ctx,
+      ),
+    ).rejects.toThrow('跨节点任务不支持循环规则：请去掉 recurrenceRule 或 routing');
+    expect(await listTasks({ workspaceId: 'ws1' })).toHaveLength(0);
+  });
+  it('create_task 带旧编码 daily@09:00 → 入库换算成 cron', async () => {
+    const tools = new TaskTools();
+    const raw = await tools.execute('create_task', { title: 'T', recurrenceRule: 'daily@09:00' }, ctx);
+    expect(getTask((JSON.parse(raw) as { id: string }).id)!.recurrenceRule).toBe('cron:0 9 * * *');
+  });
+
+  // 回显的 nextRuns 起算点（Task 7 裁定）：从「现在」与「行上的 scheduledAt」的较晚者
+  // 起算，且恰在规则时间点上的计划开始时间本身就是列出的第一次——agent 显式填了未来的
+  // 计划开始时间时，起点之前的时刻不会发生，nextRuns[0] 不是真正的第一次
+  it('未填计划开始、直接入队：nextRuns[0] 就是首次对齐后的 scheduledAt', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(new Date(2026, 11, 7, 19, 30).getTime());
+    try {
+      const tools = new TaskTools();
+      const raw = await tools.execute('create_task', { title: '巡检', recurrenceRule: '0 9 * * *', assigneeAgentId: 'i-1' }, ctx);
+      const row = JSON.parse(raw) as { scheduledAt: number; schedule: { nextRuns: string[] } };
+      expect(row.scheduledAt).toBe(new Date(2026, 11, 8, 9, 0).getTime());
+      expect(row.schedule.nextRuns[0]).toBe('2026-12-08 09:00');
+    } finally { vi.useRealTimers(); }
+  });
+  it('显式填了未来且不在时间点上的计划开始时间：nextRuns[0] 是次日 09:00，不是当天', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(new Date(2026, 11, 8, 8, 0).getTime());
+    try {
+      const tools = new TaskTools();
+      const raw = await tools.execute(
+        'create_task',
+        { title: '巡检', recurrenceRule: '0 9 * * *', assigneeAgentId: 'i-1', scheduledAt: new Date(2026, 11, 8, 10, 0).getTime() },
+        ctx,
+      );
+      const row = JSON.parse(raw) as { schedule: { nextRuns: string[] } };
+      expect(row.schedule.nextRuns[0]).toBe('2026-12-09 09:00');
+    } finally { vi.useRealTimers(); }
+  });
+  it('显式填了未来且恰在时间点上的计划开始时间：它本身就是 nextRuns[0]', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(new Date(2026, 11, 8, 10, 0).getTime());
+    try {
+      const tools = new TaskTools();
+      const raw = await tools.execute(
+        'create_task',
+        { title: '巡检', recurrenceRule: '0 9 * * *', assigneeAgentId: 'i-1', scheduledAt: new Date(2026, 11, 9, 9, 0).getTime() },
+        ctx,
+      );
+      const row = JSON.parse(raw) as { schedule: { nextRuns: string[] } };
+      expect(row.schedule.nextRuns[0]).toBe('2026-12-09 09:00');
+    } finally { vi.useRealTimers(); }
+  });
+  it('计划开始时间已过去：照旧从现在起算', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(new Date(2026, 11, 7, 19, 30).getTime());
+    try {
+      const tools = new TaskTools();
+      const raw = await tools.execute(
+        'create_task',
+        { title: '巡检', recurrenceRule: '0 9 * * *', assigneeAgentId: 'i-1', scheduledAt: new Date(2026, 11, 7, 9, 0).getTime() },
+        ctx,
+      );
+      const row = JSON.parse(raw) as { schedule: { nextRuns: string[] } };
+      expect(row.schedule.nextRuns[0]).toBe('2026-12-08 09:00');
+    } finally { vi.useRealTimers(); }
+  });
+  // scheduleEcho 的起算点对 undefined 也要按「现在」处理（防御分支，经 create_task 不可达）：
+  // 旧的 `!== null` 会算出 NaN、nextRecurrenceRuns 静默返回空表
+  it('计划开始时间是 undefined：按「现在」起算，时刻表不为空', () => {
+    vi.useFakeTimers(); vi.setSystemTime(new Date(2026, 11, 7, 19, 30).getTime());
+    try {
+      expect(scheduleEcho('cron:0 9 * * *', undefined)?.nextRuns)
+        .toEqual(['2026-12-08 09:00', '2026-12-09 09:00', '2026-12-10 09:00']);
+    } finally { vi.useRealTimers(); }
+  });
+
+  // 回显契约（Task 7 次要）：scheduleEcho 与 create_task 执行分支各返回点的形状——
+  // 间隔族只带摘要没有时刻表；无规则时 schedule 键整个省略（JSON.stringify 落掉
+  // undefined 键，不是 undefined 值的键）；路由分支的返回不带 schedule；带 schedule
+  // 的三个本机返回点（无指派带 warning / 有指派失挂靠带 warning / 有指派挂靠的
+  // 纯行）各有一条用例走到
+  it('间隔族：schedule.summary 有、nextRuns 为空数组（无指派分支，附死局 warning）', async () => {
+    const tools = new TaskTools();
+    const raw = await tools.execute('create_task', { title: 'T', recurrenceRule: 'every:30m' }, ctx);
+    const row = JSON.parse(raw) as { schedule: { summary: string; nextRuns: string[] }; warning?: string };
+    expect(row.schedule).toEqual({ summary: '每 30 分钟', nextRuns: [] });
+    expect(row.warning).toContain('未指派委派目标');
+  });
+  it('无规则：返回的 JSON 里没有 schedule 键', async () => {
+    const tools = new TaskTools();
+    const raw = await tools.execute('create_task', { title: 'T' }, ctx);
+    const row = JSON.parse(raw) as Record<string, unknown>;
+    expect('schedule' in row).toBe(false);
+  });
+  it('有指派且本轮有 user 挂靠：返回纯 TaskRow + schedule，无 warning 键', async () => {
+    __setTodosForTest('ss-linked', [
+      { id: 'todo-1', subject: '用户要求的巡检', status: 'in_progress', source: 'user' },
+    ]);
+    const linkedCtx = { ...ctx, streamSessionId: 'ss-linked' } as unknown as ToolContext;
+    vi.useFakeTimers(); vi.setSystemTime(new Date(2026, 11, 7, 19, 30).getTime());
+    try {
+      const tools = new TaskTools();
+      const raw = await tools.execute(
+        'create_task',
+        { title: '巡检', recurrenceRule: '0 9 * * *', assigneeAgentId: 'i-1' },
+        linkedCtx,
+      );
+      const row = JSON.parse(raw) as { schedule: { summary: string; nextRuns: string[] }; warning?: string };
+      expect(row.schedule.summary).toBe('每天 09:00');
+      expect(row.schedule.nextRuns).toEqual(['2026-12-08 09:00', '2026-12-09 09:00', '2026-12-10 09:00']);
+      expect('warning' in row).toBe(false);
+    } finally { vi.useRealTimers(); }
+  });
+  it('有指派但本轮无 user 挂靠：schedule 照带，附失挂靠 warning（原文全等）', async () => {
+    vi.useFakeTimers(); vi.setSystemTime(new Date(2026, 11, 7, 19, 30).getTime());
+    try {
+      const tools = new TaskTools();
+      const raw = await tools.execute('create_task', { title: '巡检', recurrenceRule: '0 9 * * *', assigneeAgentId: 'i-1' }, ctx);
+      const row = JSON.parse(raw) as { schedule: { summary: string }; warning?: string };
+      expect(row.schedule.summary).toBe('每天 09:00');
+      expect(row.warning).toBe(SIDEEFFECT_UNLINKED_WARNING);
+    } finally { vi.useRealTimers(); }
+  });
+  it('路由分支：返回里没有 schedule 键（跨节点任务不带循环规则，回显不并入）', async () => {
+    // 路由分支的端口装配（hub 边界替身）：组内有一名在线节点、镜像登记表为空
+    // → 无候选，submitRoutedTask 返回 dispatched=false 的落库结果（不走 delegate）
+    vi.mocked(buildDispatchSubmitPorts).mockResolvedValue({
+      listGroups: async () => [
+        { groupId: 'g-lf', groupName: '主从组', members: [{ nodeId: 'n1', name: 'N1', online: true }] },
+      ],
+      hubProtoVer: () => null,
+      listDelegations: async () => [],
+      listMirrorRegistry: () => [],
+      createRemoteTask: (input: RemoteCreateInput) =>
+        insertTask({
+          workspaceId: input.workspaceId,
+          title: input.title,
+          description: input.description,
+          creatorUserId: '@owner:home',
+          status: input.status,
+          routing: input.routing,
+        }),
+      deriveBlockedBy: () => [],
+    } as unknown as DispatchSubmitPorts);
+    try {
+      const tools = new TaskTools();
+      const raw = await tools.execute(
+        'create_task',
+        { title: '外派', routing: { mode: 'group', groupId: 'g-lf' } },
+        ctx,
+      );
+      const row = JSON.parse(raw) as Record<string, unknown>;
+      expect('schedule' in row).toBe(false);
+      expect(row.dispatched).toBe(false); // 无候选：行留待处理
+      expect((await listTasks({ workspaceId: 'ws1' }))[0]?.status).toBe('pending');
+    } finally {
+      vi.mocked(buildDispatchSubmitPorts).mockReset();
+    }
   });
 });

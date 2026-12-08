@@ -8,7 +8,7 @@
 //   - read_task_history(taskId)     → execution_room 内的 messages
 //   - read_task_progress(taskId)    → task 关联的所有 message_events
 //   - list_delegation_targets()     → 三类委派目标清单（agent 成员 / 团队 / 会话）
-//   - create_task(input)            → 新建任务（K1 落态：有目标 assigned / 有计划 pending / 否则 draft）
+//   - create_task(input)            → 新建任务（K1 落态：有目标 assigned、否则 draft——pending 已随迁移 051 退役）
 //   - request_human(kind,title,...) → 发起人工请求（question/manual_action），任务挂等人体
 //   - request_adjudication(title,prompt) → dispatch 子任务中把问题呈报队长裁决（机制工具）
 //   - submit_task(taskId,summary)   → 提交验收（两段式第一段：任务 submitted，验收权在发起方）
@@ -37,6 +37,15 @@
 //     本机指派它时在写库之前拒绝——两处都只读可用性（task/reception 的断言、成员行上的
 //     unavailableReason），不另写一份判定。
 import { parseAcceptancePolicy } from '../../task/acceptance-policy';
+// 循环规则写入口校验与归一（cron 化设计 R1/R6）：零依赖叶子，三个写入口共用；
+// R11 的回显（人话摘要 / 接下来几次）与首次对齐（firstRunAt）同源这两处
+import {
+  describeRecurrence,
+  nextRecurrenceRuns,
+  parseRecurrenceRule,
+  validateRecurrenceRule,
+} from '../../task/recurrence-rule';
+import { firstRunAt } from '../../task/recurrence';
 import { getMemoryProvider } from '../../memory';
 import {
   getTask,
@@ -199,7 +208,10 @@ export interface CreateTaskInput {
    * auto，否则 manual（与 UI 表单同一推断——acceptance-policy.ts）
    */
   acceptancePolicy?: 'auto' | 'manual';
-  /** 计划开始时间（ms epoch）；设置时任务落 pending 交 scheduler 接管 */
+  /**
+   * 计划开始时间（ms epoch）；不改落态（有无委派目标决定 assigned / draft）——
+   * 未来时间由 executor 闸门等到点，到点前任务不执行
+   */
   scheduledAt?: number | null;
   /** 看板分组 ID（task_groups.id，G-<seq>）；设置时校验组存在 / 同 ws / 未归档（Task 8） */
   groupId?: string;
@@ -235,12 +247,15 @@ async function defaultPorts(): Promise<DispatchSubmitPorts> {
 /**
  * create_task：新建任务。
  *
- * K1 落态决策（有目标 / 有计划 / 否则 draft，三选一）：
- *   - 有委派目标（assigneeAgentId / targetTeamId / targetSessionId 任一非空）→ assigned
- *     即时评估放行——executor 只消费 assigned，否则带目标草稿死局
- *   - 有计划时间（scheduledAt 非空）→ pending 到点由 scheduler 接管转 assigned
- *     ——C1 定时管线入口，与 task:create IPC 入口同语义
- *   - 两者皆无 → draft（repo 默认值；草稿暂存不会被调度，execute() 返回 warning）
+ * 落态决策（create-status.ts 单源，'agent' 路径；pending 已随迁移 051 退役、
+ * 不再产出）：有委派目标（assigneeAgentId / targetTeamId / targetSessionId 任一
+ * 非空）→ assigned 建即入队——scheduledAt 为未来时间时由 executor 闸门等到点
+ * （spec §3.2）；无目标 → draft（repo 默认值；草稿暂存不会被调度，execute()
+ * 返回 warning）。
+ *
+ * 循环规则写入即校验（cron 化设计 R6）：落库前归一，非法规则人话拒绝、不建任务；
+ * cron 族且未显式填计划开始、建即入队时首次运行对齐到规则的下一个时间点
+ * （设计 R11）。与 routing 互斥——路由分支在本函数开头提前 return，不带循环规则。
  *
  * description / priority 缺省取 '' / 0；返回插入后的 TaskRow（含自动生成的 id）。
  */
@@ -257,6 +272,12 @@ export async function createTask(
     }
     return createTaskRouted(input, deps.ports ?? (await defaultPorts()));
   }
+  // 循环规则写入即校验（cron 化设计 R1/R6）：只管本机落库路径——外派路由在上方
+  // 提前 return 的分支里，不带循环规则。落库前归一：非法规则人话拒绝（工具报错、
+  // 不建任务，落在任何写库之前）；合法规则以归一形态入库（裸表达式补 cron: 前缀、
+  // 旧编码 daily@/weekly@ 换算、空白 → null），验收策略推断同源用归一值
+  const v = validateRecurrenceRule(input.recurrenceRule);
+  if (!v.ok) throw new Error(`循环规则无效：${v.error}`);
   // 分组校验（看板重构 Task 8）：组存在 + 同 ws + 未归档，任一不满足即拒绝落库
   // ——防 LLM 幻觉 ID 产出孤儿分组引用 / 跨 ws 落组 / 落进已归档组复活语义
   if (input.groupId != null) {
@@ -282,16 +303,23 @@ export async function createTask(
   // 普通会话保持既有「新建执行会话」行为（不因本设计改动任务执行会话的选择）。
   const sourceSession = input.sourceSessionId ? getSession(input.sourceSessionId) : null;
   const inheritedSourceSessionId = sourceSession?.teamId ? input.sourceSessionId ?? null : null;
+  // 落态决策提成常量：首次对齐（下方）与落库两处共用同一次判定
+  const status = resolveCreateStatus(
+    { hasDelegationTarget: hasTarget, scheduledAt: input.scheduledAt ?? null },
+    'agent',
+  );
+  // 首次运行对齐（设计 R11）：带时间点规则、未填计划开始且将直接入队（assigned）
+  // → 第一次运行排在规则的下一个时间点。判定用 Task 6 校验后的归一值（cron 族恒带
+  // cron: 前缀，间隔族与 null 不命中 firstRunAt）——落 draft 的任务不对齐
+  const scheduledAt =
+    input.scheduledAt ?? (status === 'assigned' ? (firstRunAt(v.rule, null) ?? undefined) : undefined);
   // M3.3：dependsOn 走 relations 写路径单点（存在性 + 环检测 + 插行插边同事务，
   // 与表单 createTaskFromForm 同源校验）；无依赖时等价原 insertTask
   const row = insertTaskWithRelations(
     {
       workspaceId: input.workspaceId,
       title: input.title,
-      status: resolveCreateStatus(
-        { hasDelegationTarget: hasTarget, scheduledAt: input.scheduledAt ?? null },
-        'agent',
-      ),
+      status,
       description: input.description ?? '',
       creatorUserId: input.creatorUserId,
       priority: input.priority ?? 0,
@@ -299,10 +327,10 @@ export async function createTask(
       targetTeamId: input.targetTeamId,
       targetSessionId: input.targetSessionId,
       sourceSessionId: inheritedSourceSessionId,
-      recurrenceRule: input.recurrenceRule,
+      recurrenceRule: v.rule,
       // D8：工具面验收策略（字符串枚举对 LLM 友好）→ auto_accept 布尔
-      autoAccept: parseAcceptancePolicy(input.acceptancePolicy, input.recurrenceRule),
-      scheduledAt: input.scheduledAt,
+      autoAccept: parseAcceptancePolicy(input.acceptancePolicy, v.rule),
+      scheduledAt,
       groupId: input.groupId,
     },
     { dependsOn: input.dependsOn },
@@ -893,6 +921,40 @@ const NO_ASSIGNMENT_WARNING =
   '1) 调用 list_delegation_targets 查看可指派目标，重新创建携带指派的新任务；' +
   '2) 告知用户在看板手动处理本条死任务（取消或编辑指派）。';
 
+/** 本地时间「YYYY-MM-DD HH:mm」（月、日、时、分补零）——schedule.nextRuns 的展示格式 */
+function formatLocalRunTime(ts: number): string {
+  const at = new Date(ts);
+  const pad = (value: number): string => String(value).padStart(2, '0');
+  return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ${pad(at.getHours())}:${pad(at.getMinutes())}`;
+}
+
+/**
+ * create_task 返回的 schedule 字段（设计 R11）：规则非空才带（`!rule` 返回
+ * undefined，JSON.stringify 自动省略该键）。summary 取 describeRecurrence 的人话
+ * 摘要；nextRuns 对 cron 族取接下来 3 次的本地时间——起点取「现在」与「行上的
+ * scheduledAt」的较晚者：任务要到计划开始之后才会跑，起点之前的时刻不会发生；
+ * from 取 scheduledAt − 1（推算函数取「严格晚于 from」的时刻、规则时间点都是
+ * 整分钟），恰在规则时间点上的计划开始时间本身就是列出的第一次（首次对齐过的
+ * 任务不漏真正的第一次）。间隔族（从上一轮完成后起算，创建时无法预排）为空
+ * 数组。全程不抛错——规则坏了 summary 回落原文、nextRuns 为空，不挡建任务。
+ * 导出供单测直调（`undefined` 起算点的分支经 create_task 不可达：repo 把 NULL
+ * 映射成 null）。
+ */
+export function scheduleEcho(
+  rule: string | null,
+  scheduledAt: number | null | undefined,
+): { summary: string; nextRuns: string[] } | undefined {
+  if (!rule) return undefined;
+  // != null 同时挡 undefined：`!== null` 时 undefined 会算出 Math.max(now, NaN) = NaN，
+  // nextRecurrenceRuns 对非有限起算点静默返回空表（规则没坏、时刻表却空）
+  const from = scheduledAt != null ? Math.max(Date.now(), scheduledAt - 1) : Date.now();
+  const nextRuns =
+    parseRecurrenceRule(rule)?.family === 'cron'
+      ? nextRecurrenceRuns(rule, from, 3).map(formatLocalRunTime)
+      : [];
+  return { summary: describeRecurrence(rule), nextRuns };
+}
+
 /**
  * 任务工具模块（v2 B10 + 任务生命周期 v2 Task 14 + P2 裁决协议 Task 1/4）：注册
  * 13 个工具定义 read_task / read_task_history / read_task_progress /
@@ -973,7 +1035,7 @@ export class TaskTools implements ToolModule {
       {
         name: 'create_task',
         description:
-          '创建新任务（本机指派或跨节点路由二选一）。返回刚创建的 TaskRow（含 id / status=draft；未指派委派目标时返回对象额外含 warning 字段——任务不会被调度执行）。workspaceId 与 creatorUserId 由工具上下文自动注入（LLM 无需填、也不应填——args 中的同名键会被忽略以防 FK 违约与跨用户冒名）。本机指派：assigneeAgentId / targetTeamId / targetSessionId 三者提供其一（先 list_delegation_targets 查真实 ID）。跨节点执行（用户要求派给某工作组/某节点时）：传 routing（先 list_workgroups 查组与节点），返回含 dispatched / nodeId 派发去向。',
+          '创建新任务（本机指派或跨节点路由二选一）。返回刚创建的 TaskRow（含 id；有委派目标时 status=assigned 建即入队，未指派时 status=draft 且返回对象额外含 warning 字段——任务不会被调度执行）。workspaceId 与 creatorUserId 由工具上下文自动注入（LLM 无需填、也不应填——args 中的同名键会被忽略以防 FK 违约与跨用户冒名）。本机指派：assigneeAgentId / targetTeamId / targetSessionId 三者提供其一（先 list_delegation_targets 查真实 ID）。跨节点执行（用户要求派给某工作组/某节点时）：传 routing（先 list_workgroups 查组与节点），返回含 dispatched / nodeId 派发去向。',
         inputSchema: {
           type: 'object',
           properties: {
@@ -1016,7 +1078,8 @@ export class TaskTools implements ToolModule {
             },
             recurrenceRule: {
               type: 'string',
-              description: '循环规则（如 "daily@09:00"）；设置后由 recurrence 续期生成下一实例',
+              description:
+                '循环规则。不填 = 不重复。按时间点重复：直接写 5 段 cron 表达式（分 时 日 月 周，本机时区，星期 0=周日），如 "0 8-18/2 * * 1-5" 表示周一到周五 8 点到 18 点每 2 小时、"0 9 * * *" 表示每天 09:00。按间隔重复：写 "every:30m" / "every:2h" / "every:1d"（从上一轮完成后起算）。规则无效会拒绝创建。按时间点重复且未填 scheduledAt 时，第一次运行排在规则的下一个时间点。与 routing 互斥（跨节点任务不支持循环规则）',
             },
             acceptancePolicy: {
               type: 'string',
@@ -1026,7 +1089,7 @@ export class TaskTools implements ToolModule {
             },
             scheduledAt: {
               type: 'number',
-              description: '计划开始时间（毫秒 epoch；设置后任务直接落 pending 由调度器接管）',
+              description: '计划开始时间（毫秒 epoch）；到点前任务不会被执行（调度闸门管），落态由是否指派委派目标决定',
             },
             groupId: {
               type: 'string',
@@ -1364,32 +1427,45 @@ export class TaskTools implements ToolModule {
           // 1.10.1 跨节点路由：异形人话抛错；mode='local' 引导省略（本机=缺省）
           routing: parseRoutingArg(args.routing),
         };
+        // 跨节点互斥（设计 R11）：外派链路不转发循环规则——静默丢弃会让 agent 以为
+        // 建成了循环任务。显式拒绝、不建任务（纯读校验先行，排在插件总闸与任何写之前）
+        if (input.routing !== undefined && (input.recurrenceRule ?? '').trim().length > 0) {
+          throw new Error('跨节点任务不支持循环规则：请去掉 recurrenceRule 或 routing');
+        }
         // 插件总闸的入口拒绝（设计 §3.3「任务指派」）：本机指派的目标不可用 → 拒绝、不建任务。
-        // 排在入参归一之后、写库之前（归一是纯函数，零副作用）。routing 在场（跨节点执行）时跳过
+        // 排在入参归一与「跨节点互斥」拒绝（上方：routing 与非空循环规则不能同带）之后、
+        // 写库之前——前两步都是纯读校验，零副作用。routing 在场（跨节点执行）时跳过
         // ——任务不在本机执行，本地目标的可用性与它无关；既有的「路由与本机指派互斥」报错
         // （createTaskRouted 首行）因此保持在前、优先（控制器裁定）
         if (input.routing === undefined) {
           assertAssignTargetsAvailable(input.workspaceId, input);
         }
         const result = await createTask(input);
+        // 路由分支自带派发去向（dispatched/nodeId）——本机两条 warning 不适用，
+        // 也不并入规则回显（跨节点任务不带循环规则，见上方的互斥拒绝）；提前
+        // return 在回显求值之前，路由分支的返回里没有 schedule 键
+        if (input.routing !== undefined) {
+          return JSON.stringify(result);
+        }
+        // 规则回显（设计 R11）：规则非空才带 schedule——人话摘要 + cron 族接下来 3 次
+        // 运行时间（起点 = max(现在, 行上 scheduledAt − 1ms)，见 scheduleEcho；间隔族
+        // 从上一轮完成后起算、无法预排，nextRuns 为空数组；无规则时 schedule 为
+        // undefined，JSON.stringify 省略该键）
+        const schedule = scheduleEcho(result.recurrenceRule, result.scheduledAt);
         // 委派信息闭环 ③：无指派 → TaskRow 顶层附加 warning（形状向后兼容，
         // 有指派时返回纯 TaskRow——现有消费方直接 parse 顶层字段不破坏）。
         // 谓词统一走 starter.hasDelegationTarget——与 createTask 内部落态决策
         // 同义（终审 N1/M6：谓词分叉导致双重新话回归锁）
-        // 路由分支自带派发去向（dispatched/nodeId）——本机两条 warning 不适用
-        if (input.routing !== undefined) {
-          return JSON.stringify(result);
-        }
         if (!hasDelegationTarget(input)) {
-          return JSON.stringify({ ...result, warning: NO_ASSIGNMENT_WARNING });
+          return JSON.stringify({ ...result, schedule, warning: NO_ASSIGNMENT_WARNING });
         }
         // 持久副作用软门禁（spec §5.3）：有指派但本轮无 user 挂靠 → 附 warning，
         // 不阻断（TaskRow 仍顶层返回）。两条 warning 互斥——无指派走上一分支
         // 已带 NO_ASSIGNMENT_WARNING，此处只覆盖「有指派但失挂靠」一种情况。
         if (!hasPendingUserTodos(ctx.streamSessionId)) {
-          return JSON.stringify({ ...result, warning: SIDEEFFECT_UNLINKED_WARNING });
+          return JSON.stringify({ ...result, schedule, warning: SIDEEFFECT_UNLINKED_WARNING });
         }
-        return JSON.stringify(result);
+        return JSON.stringify({ ...result, schedule });
       }
       case 'request_human': {
         // 服务端角色闸（队长或执行者可调；子 agent 一律拒绝——问题须呈报队长裁决）

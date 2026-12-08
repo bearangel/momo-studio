@@ -1,54 +1,36 @@
 // electron/src/main/task/recurrence.ts
 //
-// 循环任务规则（spec §7）：三种预设编码 + 完成后续期生成。
-//   every:Nm|Nh|Nd  间隔型——从完成时间起算
-//   daily@HH:mm      每天——取严格晚于 from 的下一个时间点
-//   weekly@D,HH:mm   每周（0=周日）——取严格晚于 from 的下一个时间点
-// 本期不做 cron 解析（spec D5）；非法规则一律 nextRun → null（不抛错，
+// 循环任务规则（spec §7）：规则分族推算 + 完成后续期生成。
+// 三族编码——every:Nm|Nh|Nd（间隔）、cron:<5 段表达式>、旧编码 daily@HH:mm /
+// weekly@D,HH:mm（换算成 cron）——的解析与「下一个运行时刻」的推算只在
+// recurrence-rule.ts（纯规则叶子）有一份；nextRun 是它的单次委托
+// （nextRecurrenceRuns 取第 1 个，设计 R1 / R3），非法规则 → null（不抛错，
 // spawn 侧静默跳过——规则坏了不能拖垮任务终态处理链）。
 import { getDb } from '../storage/db';
 import { getTask, insertTask } from '../storage/tasks/repo';
 import { logger } from '../logger';
-
-const MINUTE = 60_000;
-const HOUR = 3_600_000;
-const DAY = 86_400_000;
+import { describeRecurrence, nextRecurrenceRuns, validateRecurrenceRule } from './recurrence-rule';
 
 /** 推算下次运行时间；规则非法返回 null */
 export function nextRun(from: number, rule: string): number | null {
-  // 捕获组索引访问（noUncheckedIndexedAccess 下为 string | undefined）；
-  // 正则匹配后必存在，?? '' 仅作 TS 兜底，运行时不触发（regex 命中）。
-  const ev = /^every:(\d+)([mhd])$/.exec(rule);
-  if (ev) {
-    const n = parseInt(ev[1] ?? '', 10);
-    if (n <= 0) return null;
-    const unitMs = ev[2] === 'm' ? MINUTE : ev[2] === 'h' ? HOUR : DAY;
-    return from + n * unitMs;
-  }
-  const dv = /^daily@(\d{1,2}):(\d{2})$/.exec(rule);
-  if (dv) {
-    const h = parseInt(dv[1] ?? '', 10);
-    const mi = parseInt(dv[2] ?? '', 10);
-    if (h > 23 || mi > 59) return null;
-    const d = new Date(from);
-    d.setHours(h, mi, 0, 0);
-    if (d.getTime() <= from) d.setDate(d.getDate() + 1);
-    return d.getTime();
-  }
-  const wv = /^weekly@(\d),(\d{1,2}):(\d{2})$/.exec(rule);
-  if (wv) {
-    const wd = parseInt(wv[1] ?? '', 10);
-    const h = parseInt(wv[2] ?? '', 10);
-    const mi = parseInt(wv[3] ?? '', 10);
-    if (wd > 6 || h > 23 || mi > 59) return null;
-    const d = new Date(from);
-    d.setHours(h, mi, 0, 0);
-    const offset = (wd - d.getDay() + 7) % 7;
-    let t = d.getTime() + offset * DAY;
-    if (t <= from) t += 7 * DAY;
-    return t;
-  }
-  return null;
+  return nextRecurrenceRuns(rule, from, 1)[0] ?? null;
+}
+
+/**
+ * 首次运行对齐（设计 R11）：规则属 cron 族且计划开始时间为空 → 返回 now 起算的
+ * 下一个时间点；否则 null。只认**原文以 `cron:` 为前缀**的规则——旧编码
+ * `daily@` / `weekly@` 换算后虽也是 cron 族，但设计 R11 明文「仍是旧编码的存量
+ * 任务保持『启动即跑第一次』」，不能按换算后的族判。`rule` 非字符串（防御）、
+ * 或 `scheduledAt` 非 null/undefined（显式计划时间优先）→ null。
+ */
+export function firstRunAt(
+  rule: string | null,
+  scheduledAt: number | null | undefined,
+  now?: number,
+): number | null {
+  if (typeof rule !== 'string' || !rule.startsWith('cron:')) return null;
+  if (scheduledAt !== null && scheduledAt !== undefined) return null;
+  return nextRun(now ?? Date.now(), rule);
 }
 
 /**
@@ -102,4 +84,75 @@ export function spawnNextInstanceIfRecurring(taskId: string): void {
     .prepare(`UPDATE tasks SET archived_at = ?, updated_at = ? WHERE id = ? AND archived_at IS NULL`)
     .run(now, now, task.id);
   logger.info('循环任务已续期（旧实例已归档）', { parent: task.id, next: next.id, scheduledAt: at });
+}
+
+// ---------------------------------------------------------------------------
+// 预览（cron 化设计 R7）：设置界面把规则串发给主进程，回「是否合法、报错、
+// 人话摘要、归一后的表达式、接下来几次的运行时间」。纯函数、不读库、全程不抛错。
+// ---------------------------------------------------------------------------
+
+/** 预览入参（renderer 传来的对象形状；count 缺省 5、夹在 1–10；from 缺省取 now） */
+export interface RecurrencePreviewInput {
+  rule: string;
+  count?: number;
+  from?: number;
+}
+
+/** 预览结果：非法时 error 带人话、其余全空；合法空规则（不重复）全字段为空 */
+export interface RecurrencePreview {
+  valid: boolean;
+  error: string | null;
+  /** 与看板卡片同一句（describeRecurrence）；非法时为 null */
+  summary: string | null;
+  /** cron 族：归一后的 5 段（不含前缀）；间隔族与非法时为 null */
+  expression: string | null;
+  /** 毫秒时间戳；间隔族与非法时为 [] */
+  nextRuns: number[];
+}
+
+/** 非法入参的兜底结果：error 带人话，其余字段全空 */
+function previewFailure(error: string): RecurrencePreview {
+  return { valid: false, error, summary: null, expression: null, nextRuns: [] };
+}
+
+/**
+ * 循环规则预览（设计 R7）：`task:previewRecurrence` 通道的单点实现。判定顺序——
+ * ① 入参不是对象（含 null / 数组）或 `rule` 不是字符串 → 「循环规则需为字符串」；
+ * ② `validateRecurrenceRule` 不通过 → 透传它的人话报错；③ 通过且归一规则为
+ * null（空白 = 不重复）→ 合法但全空；④ 间隔族（归一后 `every:` 开头）→ 只要
+ * 摘要，没有表达式与运行时间列表；⑤ cron 族（含旧编码换算，归一后为
+ * `cron:<5 段>`）→ 再给去掉前缀的表达式与接下来几次运行时间——from 取
+ * `input.from`（是有限数时）否则 `now ?? Date.now()`，count 不是整数（含 NaN）
+ * 时用 5，再夹到 1–10。返回对象的键恰好是 valid / error / summary /
+ * expression / nextRuns 五个。
+ */
+export function previewRecurrence(input: unknown, now?: number): RecurrencePreview {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    return previewFailure('循环规则需为字符串');
+  }
+  const { rule, from, count } = input as Record<string, unknown>;
+  if (typeof rule !== 'string') return previewFailure('循环规则需为字符串');
+
+  const validated = validateRecurrenceRule(rule);
+  if (!validated.ok) return previewFailure(validated.error);
+  if (validated.rule === null) {
+    return { valid: true, error: null, summary: null, expression: null, nextRuns: [] };
+  }
+
+  // 间隔族只给摘要；cron 族（归一后必带 cron: 前缀）再给表达式与运行时间
+  const normalized = validated.rule;
+  const summary = describeRecurrence(normalized);
+  if (normalized.startsWith('every:')) {
+    return { valid: true, error: null, summary, expression: null, nextRuns: [] };
+  }
+  const fromValue = typeof from === 'number' && Number.isFinite(from) ? from : now ?? Date.now();
+  const requested = typeof count === 'number' && Number.isInteger(count) ? count : 5;
+  const countValue = Math.min(10, Math.max(1, requested));
+  return {
+    valid: true,
+    error: null,
+    summary,
+    expression: normalized.slice('cron:'.length),
+    nextRuns: nextRecurrenceRuns(normalized, fromValue, countValue),
+  };
 }

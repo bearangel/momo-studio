@@ -557,6 +557,12 @@ export interface TaskApiSurface {
   /** 归档区循环链聚合（2026-11-19）：按链根 GROUP BY，次数/最近完成 SQL 直出 */
   listRecurrenceGroups(workspaceId: string): Promise<RecurrenceArchiveGroup[]>;
   /**
+   * 循环规则预览（cron 化设计 R7）：设置界面把规则串发给主进程，结果经 Promise
+   * 应答带回（调用处 await 后取字段）——「是否合法、报错、摘要、归一表达式、
+   * 接下来几次的运行时间」。主进程侧是纯函数不读库，报错走返回值不走 throw
+   */
+  previewRecurrence(input: RecurrencePreviewInput): Promise<RecurrencePreview>;
+  /**
    * 返工上限（P3 E1）：读生效值（同一任务最大执行尝试数，1-50 缺省 10，
    * 脏数据回落缺省）；语义单点主进程 lifecycle-runs（startRun / rejectTask 同源）
    */
@@ -666,6 +672,35 @@ export interface RecurrenceArchiveGroup {
   title: string;
   instanceCount: number;
   latestCompletedAt: number | null;
+}
+
+/**
+ * 循环规则预览入参（cron 化设计 R7，与 electron 端 task/recurrence.ts 的
+ * RecurrencePreviewInput 同形——跨进程独立定义）：设置界面把规则串发给主进程。
+ * count：要预览的运行时间条数，缺省 5、主进程夹取 1–10；from：推算起点
+ * （毫秒时间戳），缺省取主进程当前时间。
+ */
+export interface RecurrencePreviewInput {
+  rule: string;
+  count?: number;
+  from?: number;
+}
+
+/**
+ * 循环规则预览结果（与 electron 端 RecurrencePreview 同形）：非法时 error 带
+ * 人话、其余全空；合法空规则（不重复）全字段为 null / []。
+ */
+export interface RecurrencePreview {
+  /** 规则是否合法 */
+  valid: boolean;
+  /** 非法时的人话报错；合法时为 null */
+  error: string | null;
+  /** 与看板卡片同一句的人话摘要（如「每天 09:00」）；非法时为 null */
+  summary: string | null;
+  /** cron 族：归一后的 5 段表达式（不含 cron: 前缀）；间隔族与非法时为 null */
+  expression: string | null;
+  /** 接下来几次的运行时间（毫秒时间戳）；间隔族与非法时为 [] */
+  nextRuns: number[];
 }
 
 export interface TaskRunRow {

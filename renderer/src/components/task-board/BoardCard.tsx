@@ -24,7 +24,7 @@ import { useState, type CSSProperties } from 'react';
 import type { TaskRow } from '../../ipc/types';
 import { BLOCKED_STYLE, PENDING_WRAP_UP_STYLE, taskStatusStyle } from '../../lib/task-status';
 import { isEditableStatus, isTerminalStatus } from '../../lib/board';
-import { humanizeRecurrence } from '../../lib/recurrence';
+import { describeRecurrence } from '../../lib/recurrence-rule';
 import { useClampedMenuPosition } from '../../lib/use-clamped-menu-position';
 import { useTaskStore } from '../../stores/task.store';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
@@ -68,6 +68,8 @@ export function BoardCard({ task, selected, onClick, groupChip }: BoardCardProps
   // 派生「待收尾」（spec §3.5）：与状态徽标并列的提示，不替换 in_progress 真相
   const pendingWrapUp = usePendingWrapUp(task);
   const priorityLabel = PRIORITY_LABEL[task.priority];
+  // 循环规则的人话摘要（设计 R9：与设置摘要块同一句；规则模块 describeRecurrence 单源）
+  const recurrenceSummary = task.recurrenceRule ? describeRecurrence(task.recurrenceRule) : null;
   const names = useTaskEntityNames(task.workspaceId);
   // 右键菜单定位（null=关）；全状态可开——可编辑态出「编辑」/ 终态出「归档」（UX 波 2 #1）
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
@@ -226,10 +228,15 @@ export function BoardCard({ task, selected, onClick, groupChip }: BoardCardProps
               {names.agentUnavailable(task.assigneeAgentId) && <UnavailableMemberTag />}
             </span>
           )}
-          {task.recurrenceRule && (
-            <span className="inline-flex items-center gap-1">
-              <Repeat size={11} strokeWidth={1.75} aria-hidden />
-              {humanizeRecurrence(task.recurrenceRule)}
+          {/* 循环规则（设计 R10 / 预览 V48）：人话摘要单行截断，title 悬停全文——写法与
+              同一行执行者名字的截断一致；图标 shrink-0，文字再长也不参与收缩（不写时
+              图标和文字按比例分摊收缩，长文本下被压成细屑） */}
+          {recurrenceSummary !== null && (
+            <span className="inline-flex min-w-0 max-w-full items-center gap-1">
+              <Repeat size={11} strokeWidth={1.75} aria-hidden className="shrink-0" />
+              <span className="truncate" title={recurrenceSummary}>
+                {recurrenceSummary}
+              </span>
             </span>
           )}
           {task.targetTeamId && (

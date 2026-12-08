@@ -13,6 +13,8 @@
 //     全状态首位「顶置/取消顶置」（迁移 050，调 task.store.pin 乐观更新）
 //   - 插件总闸（spec 2026-12-05 R6）+ 2026-12-07 方案 C：执行者所属插件在本工作空间停用 → 名字单行截断，
 //     名字后带「插件已停用」行内标记（管理 / 展示面：保留并标；标记排不下才换到名字下方）
+//   - 循环规则摘要（cron 化 Task 13，设计 R9/R10 · V48/V49）：cron / 旧编码 / 坏规则
+//     都由 describeRecurrence 给同一句；卡片单行 truncate + title 全文
 // mock 边界对齐 TaskCard.test：仅 mock IPC（window.api），store 用真实实现。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
@@ -731,5 +733,36 @@ describe('BoardCard 执行者一项：名字单行截断，「插件已停用」
     expect(name.textContent).toBe('inst-gon');
     expect(wrap.className).toBe(EXEC_WRAP);
     expect(screen.queryByText('插件已停用')).not.toBeInTheDocument();
+  });
+});
+
+// ═══ 循环规则一项（cron 化 Task 13，设计 R9/R10 · 预览定值 V48/V49）═══
+// 摘要与设置界面摘要块同一句（describeRecurrence 单源，规则模块镜像）；卡片单行
+// 截断、title 悬停全文；存量 every: 规则的文字不变。
+describe('BoardCard 循环规则一项：人话摘要单行截断（cron 化 · 设计 R10）', () => {
+  it('cron 规则 → 显示人话摘要（与摘要块同一句），文字 truncate + title 全文；外层与图标类名逐字（V48）', () => {
+    const text = '周一到周五 08:15、08:45、12:15、12:45';
+    render(
+      <BoardCard task={{ ...base, recurrenceRule: 'cron:15,45 8,12 * * 1-5' }} selected={false} onClick={() => {}} />,
+    );
+    const textEl = screen.getByText(text).closest('.truncate') as HTMLElement;
+    expect(textEl).toHaveAttribute('title', text);
+    // 外层结构照预览定值 V48（与同一行执行者名字的截断写法一致）
+    expect(textEl.parentElement?.className).toBe('inline-flex min-w-0 max-w-full items-center gap-1');
+    // 图标不参与收缩（shrink-0）：文字再长，图标也是 11 × 11（不写时图标和文字按比例
+    // 分摊收缩，长文本下图标被压成细屑——仓库实录）
+    const icon = textEl.parentElement?.querySelector('svg');
+    expect(icon).toHaveAttribute('width', '11');
+    expect(icon).toHaveClass('shrink-0');
+  });
+
+  it.each<[string, string]>([
+    ['daily@09:00', '每天 09:00'],
+    ['weekly@1,09:00', '每周一 09:00'],
+    ['every:30m', '每 30 分钟'],
+    ['???', '???'],
+  ])('旧编码 / 坏规则 %s → 卡片文字 %s（V49，与摘要块同一句）', (rule, text) => {
+    render(<BoardCard task={{ ...base, recurrenceRule: rule }} selected={false} onClick={() => {}} />);
+    expect(screen.getByText(text)).toBeInTheDocument();
   });
 });
