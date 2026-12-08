@@ -186,7 +186,7 @@ function ToggleButton({
 export interface RecurrenceFieldProps {
   /** 规则串本身（真相）；null = 不重复。只在挂载时读取——弹窗每次打开都会重新挂载 */
   value: string | null;
-  /** 模型每次变化都会回调：rule = 此刻应保存的规则（不完整或非法时为 null），error = 就地错误（无错为 null） */
+  /** 规则串或错误串变化时回调（两者都没变不重发；挂载那次照发）：rule = 此刻应保存的规则（不完整或非法时为 null），error = 就地错误（无错为 null） */
   onChange: (next: { rule: string | null; error: string | null }) => void;
   disabled?: boolean;
 }
@@ -232,7 +232,9 @@ export function RecurrenceField({ value, onChange, disabled = false }: Recurrenc
           if (ruleRef.current === target) setPreviewState({ rule: target, data });
         })
         .catch(() => {
-          // 通道级失败（业务报错走返回值、不经 rejection）：放弃本次刷新，摘要块维持清空
+          // 通道级失败（业务报错走返回值、不经 rejection）：行为不变——放弃本次刷新，
+          // 留一条告警带规则串方便排查（评审后补测 #3）
+          console.warn(`[RecurrenceField] 循环规则预览请求失败，放弃本次刷新：${target}`);
         });
     }, PREVIEW_DEBOUNCE_MS);
     return () => clearTimeout(timer);
@@ -244,13 +246,15 @@ export function RecurrenceField({ value, onChange, disabled = false }: Recurrenc
   const toggleValue = (values: number[], v: number): number[] =>
     values.includes(v) ? values.filter((x) => x !== v) : [...values, v];
 
-  // 「其他分钟」提交（V20）：合法数值按顺序加入本行；非法草稿不提交、不清空（可继续改）。
-  // 回车必须 preventDefault——组件在 <form> 里，回车会触发表单隐式提交（出稿提醒）
+  // 「其他分钟」提交（V20）：合法数值按数值顺序加入本行；回车必须 preventDefault——
+  // 组件在 <form> 里，回车会触发表单隐式提交（出稿提醒）。
+  // 值不是 0–59 的整数 → 不加入，但草稿仍要清空：控件是 max=59 的 number 输入，
+  // 留着非法草稿会被弹窗 <form> 的约束校验拦下弹原生气泡，而字段自己的报错行是空的（评审后补测 #2）
   const commitOtherMinute = (): void => {
     const parsed = Number.parseInt(otherMinuteDraft, 10);
+    setOtherMinuteDraft('');
     if (!Number.isInteger(parsed) || parsed < 0 || parsed > 59) return;
     patchModel({ minutes: [...new Set([...model.minutes, parsed])] });
-    setOtherMinuteDraft('');
   };
 
   const isCronMode = model.mode === 'daily' || model.mode === 'weekly' || model.mode === 'monthly';

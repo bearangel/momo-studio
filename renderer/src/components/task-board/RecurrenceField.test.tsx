@@ -11,8 +11,9 @@
 // 存取器安装——先备好 previewRecurrence 再给 window.api 赋值（不要整体替换 window）。
 // 交互用 fireEvent（仓库未装 @testing-library/user-event，全仓惯例）。
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { RecurrenceField } from './RecurrenceField';
+import type { RecurrencePreview } from '../../ipc/types';
 
 const preview = vi.fn();
 const T = (day: number, hour: number): number => new Date(2026, 11, day, hour).getTime();
@@ -55,10 +56,13 @@ describe('RecurrenceField', () => {
     fireEvent.change(screen.getByLabelText('每隔小时数'), { target: { value: '2' } });
     fireEvent.change(screen.getByLabelText('结束时间'), { target: { value: '18:00' } });
     expect(onChange).toHaveBeenLastCalledWith({ rule: 'cron:0 8-18/2 * * 1-5', error: null });
-    expect(await screen.findByText('周一到周五 08:00–18:00，每 2 小时运行')).toBeInTheDocument();
-    expect(preview).toHaveBeenCalledTimes(1); // 防抖后只发一次
+    expect(preview).not.toHaveBeenCalled(); // 防抖：最后一次改动之后的同步时刻还没发（即时调用的实现在这里就红）
+    await waitFor(() => expect(preview).toHaveBeenCalledTimes(1)); // 停 250ms 后恰好发一次
     expect(preview).toHaveBeenLastCalledWith({ rule: 'cron:0 8-18/2 * * 1-5' });
-    expect(screen.getByText('Cron 表达式').closest('details')).toBeInTheDocument(); // 默认折叠
+    expect(await screen.findByText('周一到周五 08:00–18:00，每 2 小时运行')).toBeInTheDocument();
+    const details = screen.getByText('Cron 表达式').closest('details');
+    expect(details).toBeInTheDocument();
+    expect(details).not.toHaveAttribute('open'); // 默认折叠
   });
 
   it('固定时间点是小时 × 分钟，并当场列出运行时刻', async () => {
@@ -70,8 +74,21 @@ describe('RecurrenceField', () => {
     fireEvent.click(screen.getByRole('button', { name: '0 分' }));
     expect(onChange).toHaveBeenLastCalledWith({ rule: 'cron:0 9,18 * * *', error: null });
     expect(await screen.findByText('每天 09:00、18:00')).toBeInTheDocument();
-    // V31 双色拆 span：定位「运行时刻：」所在行（closest('p')），toHaveTextContent 读整行 textContent
-    expect(screen.getByText('运行时刻：').closest('p')).toHaveTextContent('运行时刻：09:00、18:00');
+    // V31 双色拆 span：定位「运行时刻：」所在行（closest('p')），首尾锚定正则断言整行文本
+    expect(screen.getByText('运行时刻：').closest('p')).toHaveTextContent(/^运行时刻：09:00、18:00$/);
+  });
+
+  it('交叉语义：两个分钟 × 两个小时按时刻先后列出（锁「分钟优先」的错实现）', async () => {
+    const onChange = vi.fn();
+    render(<RecurrenceField value={null} onChange={onChange} />);
+    fireEvent.click(screen.getByRole('radio', { name: '每天' }));
+    fireEvent.click(screen.getByRole('button', { name: '9 点' }));
+    fireEvent.click(screen.getByRole('button', { name: '18 点' }));
+    fireEvent.click(screen.getByRole('button', { name: '0 分' }));
+    fireEvent.click(screen.getByRole('button', { name: '15 分' }));
+    expect(onChange).toHaveBeenLastCalledWith({ rule: 'cron:0,15 9,18 * * *', error: null });
+    // 小时 × 分钟交叉出 4 个时刻，按时间先后（分钟优先的错实现会排成 09:00、18:00、09:15、18:15）
+    expect(screen.getByText('运行时刻：').closest('p')).toHaveTextContent(/^运行时刻：09:00、09:15、18:00、18:15$/);
   });
 
   it.each<[string, string, string[]]>([
@@ -86,12 +103,44 @@ describe('RecurrenceField', () => {
     for (const name of pressed) expect(screen.getByRole('button', { name })).toHaveAttribute('aria-pressed', 'true');
   });
 
+  it('旧规则 every:30m 回填：间隔数值框是 30、单位是分钟（锁间隔字段回填）', () => {
+    render(<RecurrenceField value="every:30m" onChange={vi.fn()} />);
+    expect((screen.getByLabelText('间隔数值') as HTMLInputElement).value).toBe('30');
+    expect((screen.getByLabelText('单位') as HTMLSelectElement).value).toBe('m');
+  });
+
+  it('旧规则 cron:0 0 1 1 * 回填：自定义输入框的值就是表达式原文（锁自定义回填）', () => {
+    render(<RecurrenceField value="cron:0 0 1 1 *" onChange={vi.fn()} />);
+    expect((screen.getByLabelText('Cron 表达式') as HTMLInputElement).value).toBe('0 0 1 1 *');
+  });
+
+  it('旧规则 cron:0 8-18/2 * * 1-5 回读成时间段：每周 + 起始 08:00 每 2 到 18:00（锁时间段回读）', () => {
+    render(<RecurrenceField value="cron:0 8-18/2 * * 1-5" onChange={vi.fn()} />);
+    expect(screen.getByRole('radio', { name: '每周' })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByLabelText('在时间段内重复')).toBeChecked();
+    expect((screen.getByLabelText('起始时间') as HTMLInputElement).value).toBe('08:00');
+    expect((screen.getByLabelText('每隔小时数') as HTMLInputElement).value).toBe('2');
+    expect((screen.getByLabelText('结束时间') as HTMLInputElement).value).toBe('18:00');
+    for (const name of ['星期一', '星期二', '星期三', '星期四', '星期五']) {
+      expect(screen.getByRole('button', { name })).toHaveAttribute('aria-pressed', 'true');
+    }
+  });
+
   it('库里的坏规则：落进自定义模式、原样露出、传出「保存被禁」的信号', () => {
     const onChange = vi.fn();
     render(<RecurrenceField value="???" onChange={onChange} />);
     expect((screen.getByLabelText('Cron 表达式') as HTMLInputElement).value).toBe('???');
     expect(onChange).toHaveBeenLastCalledWith({ rule: null, error: expect.stringContaining('无法识别的循环规则') });
     expect(screen.getByRole('alert')).toBeInTheDocument();
+  });
+
+  it('自定义输入为空：中性格式提示、无 alert，error 仍回传（锁「空输入不出红字」）', () => {
+    const onChange = vi.fn();
+    render(<RecurrenceField value={null} onChange={onChange} />);
+    fireEvent.click(screen.getByRole('radio', { name: '自定义' }));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByText('分 时 日 月 周，用空格分开')).toBeInTheDocument();
+    expect(onChange).toHaveBeenLastCalledWith({ rule: null, error: '请输入 cron 表达式（分 时 日 月 周）' });
   });
 
   it('自定义输入非法：就地报错，规则回传 null', async () => {
@@ -121,15 +170,71 @@ describe('RecurrenceField', () => {
     expect(screen.getByRole('radio', { name: '每周' })).toHaveAttribute('aria-checked', 'false');
   });
 
-  it('时刻很多时折叠：24 小时 × 分钟 00/30 → 只列前 12 个并写「等共 48 个时刻」', () => {
+  it('其他分钟输入 20 回车：20 分按钮按数值顺序加入并按下、草稿清空（锁合法提交路径）', () => {
+    const onChange = vi.fn();
+    render(<RecurrenceField value="cron:0,30 9 * * *" onChange={onChange} />);
+    const other = screen.getByLabelText('其他分钟');
+    fireEvent.change(other, { target: { value: '20' } });
+    fireEvent.keyDown(other, { key: 'Enter' });
+    expect((other as HTMLInputElement).value).toBe('');
+    expect(screen.getByRole('button', { name: '20 分' })).toHaveAttribute('aria-pressed', 'true');
+    expect(onChange).toHaveBeenLastCalledWith({ rule: 'cron:0,20,30 9 * * *', error: null });
+  });
+
+  it('其他分钟输入 99 失焦：草稿清空、分钟选择不变（锁非法草稿清空）', () => {
+    render(<RecurrenceField value="cron:0,30 9 * * *" onChange={vi.fn()} />);
+    const other = screen.getByLabelText('其他分钟');
+    fireEvent.change(other, { target: { value: '99' } });
+    fireEvent.blur(other);
+    expect((other as HTMLInputElement).value).toBe('');
+    expect(screen.getByRole('button', { name: '0 分' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: '30 分' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: '15 分' })).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByRole('button', { name: '45 分' })).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.queryByRole('button', { name: '99 分' })).toBeNull();
+  });
+
+  it('时刻很多时折叠：48 个时刻只列前 12 个（锁折叠截断），后缀与按下态按钮计数', () => {
     render(<RecurrenceField value="cron:0,30 0-23 * * *" onChange={vi.fn()} />);
     expect(screen.getByText(/等共 48 个时刻/)).toBeInTheDocument();
     expect(screen.getAllByRole('button', { pressed: true })).toHaveLength(26); // 24 个小时 + 2 个分钟
+    // 行内 HH:MM 形式的时刻恰好 12 个（把 48 个全列出来的错实现在这里就红）
+    const line = screen.getByText('运行时刻：').closest('p');
+    const times = line?.textContent?.match(/\d{2}:\d{2}/g) ?? [];
+    expect(times).toHaveLength(12);
+    expect(times[0]).toBe('00:00');
+    expect(times[11]).toBe('05:30');
   });
 
   it('预览通道报非法时显示它的人话', async () => {
     render(<RecurrenceField value="cron:0 9 * * *" onChange={vi.fn()} />);
     preview.mockResolvedValueOnce({ valid: false, error: '来自主进程的报错', summary: null, expression: null, nextRuns: [] });
     expect(await screen.findByRole('alert')).toHaveTextContent('来自主进程的报错');
+  });
+
+  it('迟到响应丢弃：规则 A 的预览后到，摘要仍是 B 的（锁响应按规则串比对）', async () => {
+    let resolveA!: (data: RecurrencePreview) => void;
+    const pendingA = new Promise<RecurrencePreview>((resolve) => {
+      resolveA = resolve;
+    });
+    preview.mockImplementation(async ({ rule }: { rule: string }) => {
+      if (rule === 'cron:0 9 * * *') return pendingA; // 规则 A 的响应挂起，时机由用例控制
+      return { valid: true, error: null, summary: '每天 18:00', nextRuns: [T(9, 18)], expression: '0 18 * * *' };
+    });
+    render(<RecurrenceField value="cron:0 9 * * *" onChange={vi.fn()} />);
+    await waitFor(() => expect(preview).toHaveBeenCalledWith({ rule: 'cron:0 9 * * *' })); // A 的请求已发出
+    // 换成规则 B：取消 9 点、选 18 点 → cron:0 18 * * *
+    fireEvent.click(screen.getByRole('button', { name: '9 点' }));
+    fireEvent.click(screen.getByRole('button', { name: '18 点' }));
+    expect(await screen.findByText('每天 18:00')).toBeInTheDocument(); // B 的摘要已回来
+    // A 的响应此刻才返回，带着 A 独有的摘要——必须被丢弃，页面不得出现 A 的内容
+    await act(async () => {
+      resolveA({ valid: true, error: null, summary: '每天 09:00', nextRuns: [T(9, 9)], expression: '0 9 * * *' });
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.queryByText('每天 09:00')).toBeNull();
+    expect(screen.getByText('每天 18:00')).toBeInTheDocument();
   });
 });
