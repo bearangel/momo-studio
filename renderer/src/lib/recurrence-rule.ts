@@ -10,7 +10,8 @@
 //
 // 归一只做四件事（设计附录 B）：缩写转数字、星期的 7 转 0、列表项按起始值排序并
 // 去掉完全相同的重复项、收拢空白。星期段数值域是 0–7：单值的 7 归一成 0；区间
-// 端点按 0–7 判方向并展开，端点的 7 原样保留在归一串里（展开值里的 7 映射成 0）。
+// 端点按 0–7 判方向并展开，首端点为 7 且方向不对时按 0 重试一次（SUN-MON →
+// 0-1），其余端点的 7 原样保留在归一串里（展开值里的 7 映射成 0）。
 // 区间与步长原样保留（`5-5` 不收成 `5`、连续列表不压缩成区间、`8-18/2` 不展开成
 // 列表）——归一串要原样入库回读；fields 里的数值集合才是展开后的结果。
 
@@ -108,7 +109,9 @@ function unsupportedItem(segNo: number, label: string, raw: string): string {
  * 解析单个列表项。支持裸 `*`、星号带步长、单值 `a`、`a/n`（a 到段上限、步长 n）、
  * 区间 `a-b` 与 `a-b/n`。校验次序：写法 → 步长（> 0 且为安全整数）→ 越界 →
  * 区间方向，首个错误即返回。
- * 星期段数值域 0–7：单值 7 归一成 0；区间端点按 0–7 判，端点的 7 原样保留。
+ * 星期段数值域 0–7：单值 7 归一成 0；区间端点按 0–7 判，端点的 7 原样保留；
+ * 首端点为 7 且首 > 尾时按 0 重试一次（SUN-MON、7-1 = 周日到周一），重试后
+ * 仍方向不对才报「需从小到大」。
  */
 function parseItem(def: SegmentDef, segNo: number, raw: string): ItemResult {
   // 步长拆分：base[/step]——step 必须是纯数字且大于 0
@@ -142,8 +145,8 @@ function parseItem(def: SegmentDef, segNo: number, raw: string): ItemResult {
     const value = resolveValue(def, base);
     if (value === null) return { ok: false, error: unsupportedItem(segNo, def.label, raw) };
     if (value < def.min || value > def.rawMax) {
-      // 越界报错文案沿用各段名义上限（星期段显示 0–6）
-      return { ok: false, error: `${def.label} ${value} 超出 ${def.min}–${def.max}` };
+      // 越界报错的范围与数值判定域同口径（星期段端点接受 0–7，显示 0–7）
+      return { ok: false, error: `${def.label} ${value} 超出 ${def.min}–${def.rawMax}` };
     }
     const v = def.sundaySeven && value === 7 ? 0 : value;
     return {
@@ -156,21 +159,27 @@ function parseItem(def: SegmentDef, segNo: number, raw: string): ItemResult {
     };
   }
   // 区间 a-b（可带步长）：端点按本段数值判定域（星期段 0–7）判范围与方向，
-  // 展开值里的 7（周日）映射成 0；归一串端点原样保留（如 SAT-SUN → 6-7）
+  // 展开值里的 7（周日）映射成 0；归一串端点原样保留（如 SAT-SUN → 6-7），
+  // 触发首端点按 0 重试的除外（SUN-MON → 0-1）
   const a = resolveValue(def, base.slice(0, dash));
   const b = resolveValue(def, base.slice(dash + 1));
   if (a === null || b === null) return { ok: false, error: unsupportedItem(segNo, def.label, raw) };
   const shown = `${a}–${b}`;
   if (a < def.min || a > def.rawMax || b < def.min || b > def.rawMax) {
-    return { ok: false, error: `${def.label}的区间 ${shown} 超出 ${def.min}–${def.max}` };
+    // 越界检查先于重试：SUN-8 的 8 仍报越界；范围与数值判定域同口径（星期段 0–7）
+    return { ok: false, error: `${def.label}的区间 ${shown} 超出 ${def.min}–${def.rawMax}` };
   }
-  if (a > b) return { ok: false, error: `${def.label}的区间 ${shown} 需从小到大` };
-  const values = expand(a, b, step ?? 1).map((v) => (def.sundaySeven && v === 7 ? 0 : v));
+  // 星期段惯用写法：首端点是 7（数字 `7` 或别名 `SUN`）且首 > 尾时按 0 重试
+  // 一次（「周日写段首」的 SUN-MON、7-1 = 周日到周一）；重试后仍方向不对才报
+  // 「需从小到大」。不触发重试的端点 7 原样保留（如 6-7、7-7）
+  const start = def.sundaySeven && a === 7 && a > b ? 0 : a;
+  if (start > b) return { ok: false, error: `${def.label}的区间 ${shown} 需从小到大` };
+  const values = expand(start, b, step ?? 1).map((v) => (def.sundaySeven && v === 7 ? 0 : v));
   return {
     ok: true,
     item: {
-      text: step === null ? `${a}-${b}` : `${a}-${b}/${step}`,
-      start: a,
+      text: step === null ? `${start}-${b}` : `${start}-${b}/${step}`,
+      start,
       values,
     },
   };
@@ -333,13 +342,15 @@ function intervalCountError(n: number, unit: RecurrenceUnit): string | null {
 }
 
 /**
- * 规则串 → 可执行计划；null / 非法 → null（全程不抛错）。识别交给
- * recognizeRule（传 `rule ?? ''`，保持不 trim）；间隔次数经 intervalCountError
- * 判域（0、非安全整数、乘单位毫秒超 Date 上限都判非法）；cron 族 parseCron
- * 不过判 null。
+ * 规则串 → 可执行计划；null / 非字符串 / 非法 → null（全程不抛错）。非字符串
+ * 在入口按类型挡下、与「无法识别」同路径返回 null——交 recognizeRule 会在
+ * startsWith 处抛 TypeError。识别交给 recognizeRule（不 trim）；间隔次数经
+ * intervalCountError 判域（0、非安全整数、乘单位毫秒超 Date 上限都判非法）；
+ * cron 族 parseCron 不过判 null。
  */
 export function parseRecurrenceRule(rule: string | null): RecurrencePlan | null {
-  const recognized = recognizeRule(rule ?? '');
+  if (typeof rule !== 'string') return null;
+  const recognized = recognizeRule(rule);
   if (recognized === null) return null;
   if (recognized.kind === 'interval') {
     if (intervalCountError(recognized.n, recognized.unit) !== null) return null;

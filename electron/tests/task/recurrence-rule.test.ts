@@ -58,13 +58,15 @@ describe('parseCron（设计 R2）', () => {
     ['* * * * __proto__', '第 5 段（星期）里有不支持的写法「__proto__」'],
     ['0 0 * * constructor-SUN', '第 5 段（星期）里有不支持的写法「constructor-SUN」'],
     ['0 25 * * *', '小时 25 超出 0–23'],
-    ['* * * * 8', '星期 8 超出 0–6'],
+    ['* * * * 8', '星期 8 超出 0–7'],        // 星期段端点接受 0–7，报错范围与判定域同口径
     ['0 9 1-32 * *', '日的区间 1–32 超出 1–31'],
-    ['* * * * 5-9', '星期的区间 5–9 超出 0–6'],
+    ['* * * * 5-9', '星期的区间 5–9 超出 0–7'],
+    ['* * * * SUN-8', '星期的区间 7–8 超出 0–7'],   // 越界检查先于首端点按 0 重试
     ['*/0 * * * *', '步长需大于 0'],
     ['0 9-17/0 * * *', '步长需大于 0'],
     ['*/1000000000000000000000 * * * *', '步长超出支持的范围'],
     ['0 22-9 * * *', '小时的区间 22–9 需从小到大'],
+    ['* * * * FRI-MON', '星期的区间 5–1 需从小到大'],   // 首端点不是 7，不重试
   ])('非法输入 %s → 人话报错', (input, error) => {
     expect(parseCron(input)).toEqual({ ok: false, error });
   });
@@ -99,6 +101,17 @@ describe('parseCron（R2 写法矩阵——评审补齐）', () => {
     expect(parseCron('* * * * MON-SUN')).toMatchObject({ ok: true, expression: '* * * * 1-7', fields: { daysOfWeek: [0, 1, 2, 3, 4, 5, 6] } });
     expect(parseCron('* * * * 5-7')).toMatchObject({ ok: true, expression: '* * * * 5-7', fields: { daysOfWeek: [0, 5, 6] } });
   });
+  it('星期区间首端点为 7 且方向不对 → 按 0 重试一次（SUN-MON = 周日和周一）', () => {
+    expect(parseCron('* * * * SUN-MON')).toMatchObject({ ok: true, expression: '* * * * 0-1', fields: { daysOfWeek: [0, 1] } });
+    expect(parseCron('* * * * 7-1')).toMatchObject({ ok: true, expression: '* * * * 0-1', fields: { daysOfWeek: [0, 1] } });
+    expect(parseCron('* * * * 7-6')).toMatchObject({ ok: true, expression: '* * * * 0-6', fields: { daysOfWeek: [0, 1, 2, 3, 4, 5, 6] } });
+    expect(parseCron('* * * * 7-0')).toMatchObject({ ok: true, expression: '* * * * 0-0', fields: { daysOfWeek: [0] } });
+    // 不触发重试时端点的 7 原样保留（既有裁定）
+    expect(parseCron('* * * * 7-7')).toMatchObject({ ok: true, expression: '* * * * 7-7', fields: { daysOfWeek: [0] } });
+    expect(parseCron('* * * * SAT-SUN')).toMatchObject({ ok: true, expression: '* * * * 6-7', fields: { daysOfWeek: [0, 6] } });
+    expect(parseCron('* * * * MON-SUN')).toMatchObject({ ok: true, expression: '* * * * 1-7', fields: { daysOfWeek: [0, 1, 2, 3, 4, 5, 6] } });
+    expect(parseCron('* * * * 0-7')).toMatchObject({ ok: true, expression: '* * * * 0-7', fields: { daysOfWeek: [0, 1, 2, 3, 4, 5, 6] } });
+  });
 });
 
 describe('parseCron 幂等（合法输入全量回归）', () => {
@@ -111,6 +124,17 @@ describe('parseCron 幂等（合法输入全量回归）', () => {
     '* * * * SAT-SUN',
     '* * * * MON-SUN',
     '* * * * 5-7',
+    '* * * * SUN-MON',
+    '* * * * 7-1',
+    '* * * * 7-6',
+    '* * * * 7-0',
+    '* * * * 7-7',
+    '*/10 0 * * *',
+    '50/10 0 * * *',
+    '* * * MAR-MAY *',
+    '* * * MAY *',
+    '30 8 * * sun',
+    '* * * * Sat',
     '0 0 * * 7',
     '  30   8  * * *  ',
     '5-5 8,9,10 * * *',
@@ -170,13 +194,16 @@ describe('nextCronRun / parseRecurrenceRule / nextRecurrenceRuns（设计 R3）'
     expect(parseRecurrenceRule('weekly@1,09:00')).toEqual({ family: 'cron', expression: '0 9 * * 1' });
     expect(parseRecurrenceRule(null)).toBeNull();
     expect(parseRecurrenceRule('???')).toBeNull();
+    // 非字符串与「无法识别」同路径返回 null（模块承诺全程不抛错，入口先按类型挡下）
+    expect(parseRecurrenceRule(42 as unknown as string)).toBeNull();
+    expect(parseRecurrenceRule(3.14 as unknown as string)).toBeNull();
     expect(parseRecurrenceRule('weekly@7,09:00')).toBeNull(); // 星期只认 0–6（与旧实现同值域）
     // 间隔 / 步长非安全整数：写侧报人话、读侧判 null（两侧值域由同一份判定保持相等）
     expect(parseRecurrenceRule('every:1000000000000000000000m')).toBeNull();
     expect(parseRecurrenceRule('cron:*/1000000000000000000000 * * * *')).toBeNull();
     expect(parseRecurrenceRule('every:9007199254740991m')).toBeNull(); // 安全整数，但 × 单位毫秒超 Date 上限
   });
-  it('夏令时：不存在的 02:30 顺延到 03:30，重复的 01:30 取先出现的一次（东四区）', () => {
+  it('夏令时：不存在的 02:30 顺延到 03:30，重复的 01:30 取先出现的一次（西四区）', () => {
     const prev = process.env.TZ;
     process.env.TZ = 'America/New_York';
     try {
