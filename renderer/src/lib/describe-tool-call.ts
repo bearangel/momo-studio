@@ -40,9 +40,11 @@ const FILE_TOOLS = new Set([
 
 export function describeToolCall(toolName: string, args: Record<string, unknown>): ToolCallSummary {
   if (toolName === 'bash') {
-    // 读取形态（带 bgId、不带 command）：显示目标后台命令编号；带 command 的照旧取命令首行
-    if (typeof args.command !== 'string' && typeof args.bgId === 'string') {
-      return { summary: `读取后台命令 ${args.bgId}`, extraArgs: [] };
+    // 读取形态（带 bgId、不带 command）：显示目标后台命令编号；带 command 的照旧取命令首行。
+    // bgId 先 trim、空串（含全空白）落空——失败调用的空编号不显示「读取后台命令 」
+    const bgId = typeof args.bgId === 'string' ? args.bgId.trim() : '';
+    if (typeof args.command !== 'string' && bgId.length > 0) {
+      return { summary: `读取后台命令 ${bgId}`, extraArgs: [] };
     }
     const cmd = typeof args.command === 'string' ? args.command.split('\n')[0] ?? '' : '';
     return { summary: cmd !== '' ? truncate(cmd) : '', extraArgs: [] };

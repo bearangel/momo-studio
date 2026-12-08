@@ -43,6 +43,13 @@ describe('describeToolCall — 已知工具映射', () => {
   it('bash 带 command 时摘要仍是命令首行（bgId 不参与）', () => {
     expect(describeToolCall('bash', { command: 'echo hi', bgId: 'bg-3f9a2c' }).summary).toBe('echo hi');
   });
+  it('bgId 不是字符串时落空：摘要为空串（读取分支不命中、命令首行也没有）', () => {
+    expect(describeToolCall('bash', { bgId: 42 })).toEqual({ summary: '', extraArgs: [] });
+  });
+  it('bgId 是空串（trim 后长度 0）时同样落空：摘要为空串，不显示「读取后台命令 」', () => {
+    expect(describeToolCall('bash', { bgId: '  ' })).toEqual({ summary: '', extraArgs: [] });
+    expect(describeToolCall('bash', { bgId: '' })).toEqual({ summary: '', extraArgs: [] });
+  });
 });
 
 describe('describeToolCall — 未知/MCP 工具回退', () => {

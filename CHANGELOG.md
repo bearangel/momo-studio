@@ -8,7 +8,7 @@
 
 ## [未发布] — bash 长命令转后台
 
-依据 spec `docs/specs/2026-12-07-bash-background-tasks-design.md`（取舍一句话：**「到点不杀，转后台——一条命令可以活得比一次调用久；一套服务要活得比一个回合久，靠保留」**——启动脚本、几分钟的测试脚本、起了不返回的服务，到 30 秒不再连进程组一起强杀；要跨回合的服务必须用显式后台启动并 `process_keep` 保留，否则回合结束照旧回收）与 `docs/plans/2026-12-07-bash-background-tasks.md`。**本条目记分支 `feat/bash-background-tasks` 的全部产出**（起点 `fcc79462`；代码与用例的首末提交 `5987c9f7` … `c91c368e`，验收查出的修复至 `6142515b`）。实施期修订见设计附录 C（C1–C18），已知限制见其 §9；消费面矩阵 `.omo/feature-matrices/2026-12-07-bash-background-tasks.md`（gitignored）。最终代码 `c91c368e` 上的全量门禁：typecheck / lint 0 错误（本分支新增 / 修改的 10 个 electron 测试文件手工 eslint 同为 0 错误）；electron 744 文件 / 8045 用例（8035 通过 / 10 条平台条件跳过）、renderer 296 文件 / 4637 用例——较分支起点 `fcc79462` 的基线（electron 738 文件 / 7963 用例、renderer 296 文件 / 4635 用例）净增 electron 6 文件 / 82 用例（6 个新测试文件 65 条，其余 17 条落在既有文件的改动里）、renderer 2 用例；两个 workspace 依次各跑一遍取数，真实库 `~/.momo-studio/state.db*` 的修改时间全量前后一致（Task 13 之后 renderer 复跑为 296 文件 / 4641 用例，见「真机验收」节的修复条）。真机验收（设计 §8 的 A1–A5）2026-12-08 通过，见下方「真机验收」节。
+依据 spec `docs/specs/2026-12-07-bash-background-tasks-design.md`（取舍一句话：**「到点不杀，转后台——一条命令可以活得比一次调用久；一套服务要活得比一个回合久，靠保留」**——启动脚本、几分钟的测试脚本、起了不返回的服务，到 30 秒不再连进程组一起强杀；要跨回合的服务必须用显式后台启动并 `process_keep` 保留，否则回合结束照旧回收）与 `docs/plans/2026-12-07-bash-background-tasks.md`。**本条目记分支 `feat/bash-background-tasks` 的全部产出**（起点 `fcc79462`；代码与用例的首末提交 `5987c9f7` … `c91c368e`，验收查出的修复至 `6142515b`）。实施期修订见设计附录 C（C1–C23），已知限制见其 §9；消费面矩阵 `.omo/feature-matrices/2026-12-07-bash-background-tasks.md`（gitignored）。最终代码 `c91c368e` 上的全量门禁：typecheck / lint 0 错误（本分支新增 / 修改的 10 个 electron 测试文件手工 eslint 同为 0 错误）；electron 744 文件 / 8045 用例（8035 通过 / 10 条平台条件跳过）、renderer 296 文件 / 4637 用例——较分支起点 `fcc79462` 的基线（electron 738 文件 / 7963 用例、renderer 296 文件 / 4635 用例）净增 electron 6 文件 / 82 用例（6 个新测试文件 65 条，其余 17 条落在既有文件的改动里）、renderer 2 用例；两个 workspace 依次各跑一遍取数，真实库 `~/.momo-studio/state.db*` 的修改时间全量前后一致（Task 13 之后 renderer 复跑为 296 文件 / 4641 用例，见「真机验收」节的修复条）。真机验收（设计 §8 的 A1–A5）2026-12-08 通过，见下方「真机验收」节。
 
 ### 判定与契约
 - **不新增工具名，三种调用形态同名 `bash`**（`2ee1bdba` / `2400680e`）：启动命令（`command`）、显式后台（`run_in_background: true`）、读取（`bgId` [+ `waitMs`]）。授权面、可见面、工具目录、能力面板、预置清单全部不动——存量 agent 不重新保存即获得新形态；`inputSchema` 不再带 `required`（`ecb79276`，C10）——`command` 与 `bgId` 二选一、没有无条件必填的参数，缺参 / 同传 / 读取形态多带参数由工具自己做中文报错。
@@ -25,15 +25,23 @@
 
 ### 界面（渲染层）
 - **读取调用的摘要**（`c91c368e`）：`describe-tool-call.ts` 对带 `bgId`、不带 `command` 的调用显示「读取后台命令 <编号>」；无新组件。
-- **修复：能力面板说明条放不下时收进可用高度、保住名牌**（`97dafaf8`；`6142515b`，验收查出的 D3、本分支带出）：编辑弹窗工具面板里 `bash` 的说明条比可用高度高时，末尾几行与「⚠ 风险」行画到框外压住页脚说明行、名牌区被挤没（说明条 `Strip` 是 `shrink-0`、无滚动无裁剪的既有布局根因，说明加长 493→801 字后在 1470×863 暴露）；修复：`Strip` 改成可收缩的纵向 flex 容器，标题 / 风险行 / 附加行常驻、只有说明正文内滚，名牌滚动区有名牌时 `min-h-10` 保底一行；放得下时布局逐像素不变，真机复验通过（详见设计附录 C16）。修复后 renderer 全量 296 文件 / 4641 用例（electron 主进程代码未变，electron 套件数字同上）。
+- **修复：能力面板说明条放不下时收进可用高度、保住名牌**（`97dafaf8`；`6142515b`，验收查出的 D3、本分支带出）：编辑弹窗工具面板里 `bash` 的说明条比可用高度高时，末尾几行与「⚠ 风险」行画到框外压住页脚说明行、名牌区被挤没（说明条 `Strip` 是 `shrink-0`、无滚动无裁剪的既有布局根因，说明加长 607→801 字后在 1470×863 暴露）；修复：`Strip` 改成可收缩的纵向 flex 容器，标题 / 风险行 / 附加行常驻、只有说明正文内滚，名牌滚动区有名牌时 `min-h-10` 保底一行；放得下时布局逐像素不变，真机复验通过（详见设计附录 C16）。修复后 renderer 全量 296 文件 / 4641 用例（electron 主进程代码未变，electron 套件数字同上）。
+
+### 整分支评审修复波（2026-12-08）
+- **循环检测的豁免只认合法的读取形态**（`1f4dc683`）：带多余 `command` / `run_in_background` / `timeoutMs` 的读取 execute 必拒、失败读取不更新进度——豁免不再被陈旧的 `progressed` 掩护而放过畸形读取；`waitMs` 非有限值（NaN / Infinity）不豁免（C19）。
+- **读日志时的 fs 错误不再被吞成「没有新输出」**（`1f4dc683`）：EACCES / EIO 等保留错误码，带等待的读取立即返回并在文本尾附「（日志文件读取失败：<错误码>，这条命令的后续输出读不到了）」；权限恢复后自愈（C20）。
+- **`process_keep` 的成功文本改新口径 + `auto` 模式的保留提示**（`1f4dc683`）：「用完可用 process_kill(port) 关闭」；命中的命令是前台启动或到点转后台时追加「保留之后不保证长期存活，要长期保留请用 run_in_background: true 重启并重新保留」；`process_list` 的说明补「也列出本回合转入后台的命令」半句（C21；这一处只有单测锁、未经真机复验）。
+- **已结束命令的运行时长取结束时刻**（`1f4dc683`）：状态行「运行 Ns」不再随读取时刻增长（C22）。
+- **到上限的文案由常量拼并给出路；`run_in_background` 非布尔值报人话错**（`1f4dc683`）：显式后台指路日志目录与 `process_list`，到点转后台写明此后取不到退出码；`"true"` 字符串不再静默走前台路径（C23）。
+- **顺手包 22 条测试与注释改进**（`22f11f8e`；`9b9545bc` 补一处调用点同步）：S0 冒烟加沙箱阴性对照、清扫不跟随符号链接、`detectWriteBlocked` 删无用形参、源码锁「不发裸 end chunk」等，逐条见该提交正文。整波改动只有单测锁、未经真机复验（设计附录 C19–C23）。
 
 ### 真机验收（2026-12-08）
-- 三轮：首轮 10:22–10:58、复验轮 11:14–11:20（撤回首轮误报 D1）、第二轮复验 15:08–15:45（验证上述修复、补证据、按审计改报告）；隔离实例（本检出 vite + `AP_USER_DATA_DIR` / `--user-data-dir` 双设 + mock LLM 剧本驱动）、macOS、窗口 1470×863；报告 `.omo/qa-reports/2026-12-07-bash-background-tasks/report.md`（gitignored，收尾时拷到主检出）。**pass 28 / 总 28**（fail 0 / blocked 0 / n-a 0；另两个 n-a 子项：「真实模型会不会自己选对调用形态」在 mock 下不可验；MCP 页签没有可测条目）。核心断言全部成立：三种调用形态在存量自定义与 builtin `general-assistant` 两类 agent 上逐项符合设计（到点转后台 1006ms / 显式后台 1011ms / 缺省 30 秒转后台 30029ms）；保留的服务跨回合可用、活过运行时重配置、`process_kill` 收干净；未保留的后台命令回合结束即回收（含显式后台日志目录）；「真在等」的读取豁免生效（同参读取 8037 / 8036 / 8041ms 连续三次不被循环检测终止）；停止后 0.34 秒内进程组消失；错误路径 E1–E3 文案逐字一致；写拦截的拒绝路径完整走通。
+- 三轮：首轮 10:22–10:58、复验轮 11:14–11:20（撤回首轮误报 D1）、第二轮复验 15:08–15:45（验证上述修复、补证据、按审计改报告）；隔离实例（本检出 vite + `AP_USER_DATA_DIR` / `--user-data-dir` 双设 + mock LLM 剧本驱动）、macOS、窗口 1470×863；报告 `.omo/qa-reports/2026-12-07-bash-background-tasks/report.md`（gitignored，收尾时拷到主检出）。**pass 28 / 总 28**（fail 0 / blocked 0 / n-a 0；另两个 n-a 子项：「真实模型会不会自己选对调用形态」在 mock 下不可验；MCP 页签没有可测条目）。核心断言全部成立：三种调用形态在未重新保存的自定义 agent（存储形态未变）与 builtin `general-assistant` 两类 agent 上逐项符合设计（到点转后台 1006ms / 显式后台 1011ms / 缺省 30 秒转后台 30029ms）；保留的服务跨回合可用、活过运行时重配置、`process_kill` 收干净；未保留的后台命令回合结束即回收（含显式后台日志目录）；「真在等」的读取豁免生效（同参读取 8037 / 8036 / 8041ms 连续三次不被循环检测终止）；停止后 0.34 秒内进程组消失；错误路径 E1–E3 符合预期（E1 / E2 文案逐字一致，E3 是形态判定）；写拦截的拒绝路径完整走通。
 - 首轮误报 D1 已撤回：夹具盲区（拒绝文案无编号、mock 的 `$bgId` 取不到值连发字面量读取）触发循环检测按设计终止（第 3 次同参调用执行之前被拦下），`runtime 退出 { code: null }` 是回合末常规回收；不需要任何拒绝的对照 E4C 复现同一签名。mock 模型的边界：调用形态由剧本指定，「真实模型会不会自己选对调用形态」未验；Linux / Windows 未验。
 
 ### 前置冒烟与回归锁
 - **前置冒烟**（`5987c9f7`）：S0 在 macOS 真 `sandbox-exec` 上绿（沙箱内经继承的文件描述符写日志）、S1 在 macOS 上绿——不经沙箱（追加模式清零不留空洞）；结果已回填设计 §8，Linux 的 S0 未验证。
-- 新增 electron 测试 6 个文件（`inherited-fd-log` / `bash-bg-logs` / `background-output` / `background-tasks` / `shell-background` / `runtime-loop-guard-bg-read`），既有 `shell-tools` / `shell-tools-abort` / `shell-tool-description` / `process-tools` 随改；renderer `describe-tool-call.test.ts` 新增读取摘要用例。前台短命令返回文本的既有用例全部保留。
+- 新增 electron 测试 6 个文件（`inherited-fd-log` / `bash-bg-logs` / `background-output` / `background-tasks` / `shell-background` / `runtime-loop-guard-bg-read`），既有 `shell-tools` / `shell-tools-abort` / `shell-tool-description` / `process-tools` 随改；renderer `describe-tool-call.test.ts` 新增读取摘要用例、`CapabilityPanel.test.tsx` 新增说明条布局锁（Task 13 的 D3 修复——放得下逐像素不变 / 放不下不压页脚 / 名牌区保底一行，含负向断言与两处改写锁）。前台短命令返回文本的既有用例全部保留。
 
 ### 已知限制（详见设计 §9）
 - 到点转后台走管道、只保证回合内，保留之后不保证存活——要跨回合的服务必须用显式后台启动；Linux 上 bwrap 带 `--die-with-parent`，保留的服务活不过运行时子进程的回收，「经继承的文件描述符写日志」只在 macOS 上验证过；Windows 探不了进程组；显式后台已结束但未被读过时状态是 `shell-exited`、这一次读取豁免循环检测（每条至多一次）；远程会话面板不走 `describeToolCall`、读取调用显示参数摘录；macOS 的启动清扫可能误杀守护化的服务（分不清负责人自己在终端里起的服务，§9 第 9 条，建议单独立项）；工具面板说明条（D3 修复后）的三条边界——可滚动的说明正文多一个键盘停靠点（Chromium 把可滚动区域做成可聚焦，焦点环不被裁）、说明里有放不下的不可断词元时正文多一条横向滚动（内置条目里没有这种词元）、极矮窗口（视口高 420）下说明正文接近 0 高；循环检测终止时界面没有任何提示（终止文案只走 `runChatLoop` 返回值，v1.5.6 起的既有行为，本分支未改）；其余见设计 §9（实施期追加 10–16、验收回填追加 17–18）。

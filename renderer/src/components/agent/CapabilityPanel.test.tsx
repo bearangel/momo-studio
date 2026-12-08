@@ -719,7 +719,7 @@ describe('CapabilityPanel — 说明条', () => {
     );
   });
 
-  it('换说明即换 <p> 节点（key = slug）：说明 A 滚到底再悬停说明同样长的 B，B 从头打开、滚动位置不带走', async () => {
+  it('换说明即换 <p> 节点（key = slug）：悬停另一条说明后 <p> 不是同一个 DOM 节点（key 重挂——滚动位置因此不带走；jsdom 不算布局，scrollTop 归零由真机复核）', async () => {
     // 评审 Minor-5：悬停换名牌 / 切分组前后 <p> 若是同一个 DOM 节点，说明 A 的滚动位置会带到说明 B
     await renderPanel();
     await awaitCatalog();
@@ -808,7 +808,7 @@ describe('CapabilityPanel — 布局契约与说明行', () => {
       expect(root).toHaveClass(cls);
     }
     // 目录宽 280（2026-12-03 用户裁定：148 扣掉图标 / 徽标 / 计数后只剩约 29px，「Codegraph 代码图谱」这类插件分组名放不下）；
-    // 右栏的滚动区由面板自带：目录与名牌区各自 min-h-0 overflow-y-auto，说明条不在滚动容器里
+    // 右栏的滚动区由面板自带：目录 min-h-0 overflow-y-auto，名牌区 min-h-10 max-h-max flex-1 overflow-y-auto（有名牌时保底一行），说明条不在滚动容器里
     const list = screen.getByRole('tablist', { name: '工具分组' });
     const grid = list.parentElement?.parentElement;
     expect(grid).toHaveClass('grid', 'min-h-0', 'flex-1', 'grid-cols-[280px_minmax(0,1fr)]', 'gap-3');
@@ -896,7 +896,7 @@ describe('CapabilityPanel — 布局契约与说明行', () => {
     const grid = list.parentElement?.parentElement;
     expect(grid).toHaveClass('grid-rows-[minmax(0,1fr)]');
     expect(grid).not.toBeNull();
-    // 行有界之后，真正滚动的是目录与名牌区（各自 min-h-0 overflow-y-auto），且都挂在这条有界的行里
+    // 行有界之后，真正滚动的是目录（min-h-0 overflow-y-auto）与名牌区（min-h-10 max-h-max flex-1 overflow-y-auto），且都挂在这条有界的行里
     expect(list).toHaveClass('min-h-0', 'overflow-y-auto');
     const chipScroll = chip('读取文件（read_file）').closest('.overflow-y-auto');
     expect(chipScroll).toHaveClass('min-h-10', 'max-h-max', 'flex-1', 'overflow-y-auto');
@@ -1716,7 +1716,7 @@ describe('CapabilityPanel — MCP / 技能页签的说明条与布局', () => {
     expect(screen.queryByRole('tablist')).toBeNull();
     expect(screen.getByRole('tabpanel')).toHaveClass('min-h-0', 'flex-1');
     expect(screen.getByRole('tabpanel')).not.toHaveClass('shrink-0');
-    // 名牌区自带滚动（min-h-0 overflow-y-auto）、四周留 6px、组间距 12；说明条不在滚动容器里
+    // 名牌区自带滚动（min-h-10 max-h-max flex-1 overflow-y-auto，有名牌时保底一行）、四周留 6px、组间距 12；说明条不在滚动容器里
     const chipScroll = chip('GitHub（github）').closest('.overflow-y-auto');
     expect(chipScroll).toHaveClass('min-h-10', 'max-h-max', 'flex-1', 'overflow-y-auto');
     expect(chipScroll?.firstElementChild).toHaveClass('flex-col', 'gap-3', 'p-1.5');

@@ -86,7 +86,8 @@ export function resolvePluginDataDir(id: string): string {
   return path.join(resolvePluginsDir(), 'data', id);
 }
 
-/** bash 后台命令的日志根目录（<userData>/tmp/bash-bg，不存在就建）——主进程与运行时子进程都经它取（设计 R9） */
+/** bash 后台命令的日志根目录（<userData>/tmp/bash-bg，不存在就建）——写日志一侧（运行时子进程）经它取；
+ *  主进程的清扫现算同一路径、不调它——它会顺手建目录，而「目录不存在 → 返回 0 且不创建」是清扫的行为契约（设计附录 C14） */
 export function resolveBashBgDir(): string {
   const dir = path.join(resolveTmpDir(), 'bash-bg');
   if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });

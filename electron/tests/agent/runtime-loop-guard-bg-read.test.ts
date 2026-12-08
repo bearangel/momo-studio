@@ -15,9 +15,9 @@
 // shell-tools.test.ts（permissive + linux 不可用 → plain 直跑；path-resolve
 // 探测钉死；net-trust-op 抛错让桥快速 reject）。
 // 注意：runChatLoop 第 8 参（streamSessionIdOverride）传 ctx.streamSessionId——
-// 生产里 AgentRunner 预分配的 id 两边都传、天然相等；工具侧后台命令表按
-// toolCtx.streamSessionId（= ctx.streamSessionId）归属，覆盖值不传的话循环
-// 里的局部流 id 与它不等、表键错位。startChunk 的流 id 断言防夹具悄悄走样。
+// 生产里 AgentRunner 预分配的 id 两边都传、天然相等；三处接线（登记 / 豁免判定 /
+// 收尾清理）的键都是 toolCtx.streamSessionId，只漏传第 8 个参数时查表、豁免、清理
+// 照常命中，失败的只是 startChunk 的流 id 断言。startChunk 的流 id 断言防夹具悄悄走样。
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
