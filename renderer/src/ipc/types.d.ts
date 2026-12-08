@@ -557,9 +557,9 @@ export interface TaskApiSurface {
   /** 归档区循环链聚合（2026-11-19）：按链根 GROUP BY，次数/最近完成 SQL 直出 */
   listRecurrenceGroups(workspaceId: string): Promise<RecurrenceArchiveGroup[]>;
   /**
-   * 循环规则预览（cron 化设计 R7）：设置界面把规则串发给主进程，同步回
-   * 「是否合法、报错、摘要、归一表达式、接下来几次的运行时间」——纯函数
-   * 不读库，报错走返回值不走 throw
+   * 循环规则预览（cron 化设计 R7）：设置界面把规则串发给主进程，结果经 Promise
+   * 应答带回（调用处 await 后取字段）——「是否合法、报错、摘要、归一表达式、
+   * 接下来几次的运行时间」。主进程侧是纯函数不读库，报错走返回值不走 throw
    */
   previewRecurrence(input: RecurrencePreviewInput): Promise<RecurrencePreview>;
   /**

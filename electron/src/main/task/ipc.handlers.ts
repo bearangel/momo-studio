@@ -690,11 +690,18 @@ export function registerTaskHandlers(): void {
         // 失败人话拒绝、整笔补丁不落（排在任何写库之前——含下方 routing 分支的提前写）。
         // 任务行不存在不在这里报，交给 updateTask 既有的「不存在」
         if (Object.prototype.hasOwnProperty.call(patchRecord, 'recurrenceRule')) {
-          const currentRow = getTask(id);
-          if (currentRow !== null && patchRecord.recurrenceRule !== currentRow.recurrenceRule) {
-            const v = validateRecurrenceRule(patchRecord.recurrenceRule);
-            if (!v.ok) throw new Error(`循环规则无效：${v.error}`);
-            applied.recurrenceRule = v.rule;
+          if (patchRecord.recurrenceRule === undefined) {
+            // 带键但值 undefined → 视同键不在（本文件对补丁 undefined 的惯例 = 不改）：
+            // 不校验，并把 rest 里带的 undefined 键删掉——rest 原样进 updateTask 的
+            // 全字段 UPDATE，undefined 展开进合并会把规则清成 null（静默清空）
+            delete applied.recurrenceRule;
+          } else {
+            const currentRow = getTask(id);
+            if (currentRow !== null && patchRecord.recurrenceRule !== currentRow.recurrenceRule) {
+              const v = validateRecurrenceRule(patchRecord.recurrenceRule);
+              if (!v.ok) throw new Error(`循环规则无效：${v.error}`);
+              applied.recurrenceRule = v.rule;
+            }
           }
         }
         // 1.10.0 编辑对齐（spec §6）：执行位置（routing）可在「未派发态」修改——

@@ -349,7 +349,9 @@ describe('executeMove blocked 派发闸（M3.3）', () => {
 // ── 首次运行对齐（设计 R11）──────────────────────────────────────────────────
 // 入队（拖进排队中）时带时间点规则且未填计划开始 → 第一次运行排在规则的下一个
 // 时间点；显式计划开始时间、间隔族、旧编码（非 cron: 前缀原值）都不对齐；
-// 拖进「进行中」是用户显式的「现在就跑」，计划时间不参与、也不被改写。
+// 拖进「进行中」是用户显式的「现在就跑」，计划时间不参与、也不被改写（夹具不带
+// scheduledAt——非空 scheduledAt 恒不对齐，那样写锁不住启动分支）；打回
+// （submitted→assigned）的返工照旧立刻跑，同样不对齐。
 describe('首次运行对齐（设计 R11）', () => {
   const MONDAY_EVENING = new Date(2026, 11, 7, 19, 30).getTime();
   it('draft + cron 规则 + 无计划开始时间 → 入队时排到下一个时间点', async () => {
@@ -376,5 +378,26 @@ describe('首次运行对齐（设计 R11）', () => {
     await executeMove(t.id, { column: 'active', groupId: null });
     expect(startMock).toHaveBeenCalledWith(t.id);
     expect(getTask(t.id)!.scheduledAt).toBe(MONDAY_EVENING + 86_400_000);   // 计划时间没被对齐改写
+  });
+  // 启动分支的「不对齐」此前锁不住：旧夹具带非空 scheduledAt，而 firstRunAt 对
+  // 非空 scheduledAt 恒回 null——实现对不对都绿。补一条不带 scheduledAt 的：
+  // 启动被触发，且计划开始时间仍是空（启动分支没把首次运行对齐写进去）
+  it('拖进「进行中」（无计划开始时间）：启动、且 scheduledAt 仍为 null（启动分支不对齐）', async () => {
+    const t = seed('assigned', { assigneeAgentId: 'i-1', recurrenceRule: 'cron:0 9 * * *' });
+    await executeMove(t.id, { column: 'active', groupId: null });
+    expect(startMock).toHaveBeenCalledWith(t.id);
+    expect(getTask(t.id)!.scheduledAt).toBeNull();
+  });
+  // 打回分支同样不对齐（走生产合法链造 submitted 态——直插派生态不贴真实运行时）：
+  // 带理由移回排队中 → 落 assigned、scheduledAt 仍为 null，返工照旧立刻跑
+  it('打回（submitted→assigned）：落 assigned、scheduledAt 仍为 null（打回分支不对齐）', async () => {
+    const ses = insertSession({ workspaceId: WS, title: '执行', kind: 'chat' });
+    const t = seed('assigned', { assigneeAgentId: 'i-1', executionSessionId: ses.id, recurrenceRule: 'cron:0 9 * * *' });
+    startRun(t.id, { trigger: 'initial', executionSessionId: ses.id });
+    await submitRun(t.id, { summary: '' });
+    expect(getTask(t.id)!.status).toBe('submitted');
+    await executeMove(t.id, { column: 'assigned', groupId: null }, { reason: '返工' });
+    expect(getTask(t.id)!.status).toBe('assigned');
+    expect(getTask(t.id)!.scheduledAt).toBeNull();
   });
 });

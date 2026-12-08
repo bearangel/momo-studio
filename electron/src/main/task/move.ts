@@ -10,7 +10,10 @@
 //   - 同列跨组 = 纯换泳道(不动状态;含 paused——controller 修订:断点续跑是
 //     重副作用,只走卡片/抽屉按钮(task:resume),不被拖拽手势误触发)
 //   - →assigned:draft 须有委派目标;pending 手动放行(均 transition + notify);
-//     submitted = 打回(reason 必填,先校验后调 rejectTask——v2 Task 8)
+//     submitted = 打回(reason 必填,先校验后调 rejectTask——v2 Task 8;打回返工
+//     照旧立刻跑,首次运行不对齐);draft/pending 入队时带 cron: 时间点规则且
+//     未填计划开始 → 对齐到规则的下一个时间点(设计 R11,只写 scheduledAt 这一
+//     非状态列,转态仍走 enqueueTask 服务单点)
 //   - →active:assigned/session_queued 走 startTaskAndKickoff
 //   - →waiting:一律拒(等待中由系统驱动,HITL 答复进出)
 //   - →review:in_progress 走 submitRun(提交验收——v2 Task 8 骨架,Task 10 接线)
