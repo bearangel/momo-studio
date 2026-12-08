@@ -86,6 +86,10 @@ import { Star } from 'lucide-react';
 - `ui/CopyButton` 的 `iconOnly` 模式（2026-12-04 起）：只渲染 14px 图标、无文字无描边底，可访问名走 `label`（`aria-label` + `title`），复制反馈只翻图标（Copy → Check）；字符串用法的默认形态不变。纯图标位（如详情面板「复制路径」）用它，不要另写裸图标按钮。
 - `resource-library/SkillCreateDialog.tsx` 的两栏滚动契约与 `AgentFormDialog` 同一套：`Dialog` body 经 `bodyClassName` 改 `flex-col + overflow-hidden + min-h-0`，两栏容器 `grid-rows-[minmax(0,1fr)]`、两栏各自内滚；弹窗自然高度由右栏预览卡的 `basis-[600px]` 驱动（视口不足时被 `Dialog` 的 `max-h` 压下）。两栏壳没有泛化——各自写同款类名（静态字面量），改滚动契约时两处同步。
 
+### 4.3 循环规则设置组件（2026-12-08 起）
+
+- `task-board/RecurrenceField.tsx` — 看板任务的循环规则设置（cron 化，按频率切换：不重复 / 间隔 / 每天 / 每周 / 每月 / 自定义，下方共用一块人话摘要）。**受控**：props `value` 即规则串（只在挂载时读取——弹窗每次打开重新挂载），`onChange` 回传 `{ rule, error }`（不完整或非法时 rule 为 null、error 带人话，文案来自规则模块镜像）；预览（摘要 / 归一表达式 / 接下来几次）经 `task:previewRecurrence` IPC 取（250ms 防抖、迟到响应按规则串丢弃），组件不自己推算日期；「运行时刻」由模型本地交叉算出。视觉定值见设计 `docs/specs/2026-12-07-cron-recurrence-design.md` 与获批预览定值清单 V05–V43。新建 / 编辑任务弹窗（Task 12）与看板卡片 / 详情（Task 13）接入时不要另起一套。
+
 ## 5. Do / Don't
 
 | Do | Don't |
