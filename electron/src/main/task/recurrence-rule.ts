@@ -4,8 +4,7 @@
 //
 // 零依赖叶子：不 import 数据库 / electron / logger / 任何项目模块——本文件同时被
 // 主进程与 agent 子进程加载，并以整文件复制的方式镜像到 renderer：改任何一份，
-// 同一 commit 必须同步改另一份（见实施计划 Task 9）。后续的推算引擎 / 校验 /
-// 人话摘要都在本文件追加导出。
+// 同一 commit 必须同步改另一份（见实施计划 Task 9）。
 //
 // 归一只做四件事（设计附录 B）：缩写转数字、星期的 7 转 0、列表项按起始值排序并
 // 去掉完全相同的重复项、收拢空白。星期段数值域是 0–7：单值的 7 归一成 0；区间
@@ -52,9 +51,9 @@ interface SegmentDef {
   readonly field: keyof CronFields;
   /** 报错文案里的字段名（「第 N 段（…）」括号里也用它） */
   readonly label: string;
-  /** 名义下限（越界报错文案显示用） */
+  /** 名义下限：裸星号与其带步长写法的展开起点，也是越界报错文案的下限 */
   readonly min: number;
-  /** 名义上限（越界报错文案显示用） */
+  /** 名义上限：裸星号、`a/n` 与星号带步长写法展开的上限（星期段的 6 是 `7/2` 这类步长展开的上限）；越界报错的上限显示 rawMax */
   readonly max: number;
   /** 数值判定域上限：星期段按 0–7 判（7 与 0 同义），其余段等于 max */
   readonly rawMax: number;
@@ -322,7 +321,7 @@ function recognizeRule(text: string): RecognizedRule | null {
   return null;
 }
 
-/** 间隔族单位 → 毫秒（单点换算：间隔合法性判定与 nextRun 的间隔分支同用一份） */
+/** 间隔族单位 → 毫秒（单点换算：间隔合法性判定与 nextRecurrenceRuns 的间隔分支用，nextRun 经它委托） */
 const UNIT_MS: Record<RecurrenceUnit, number> = { m: 60_000, h: 3_600_000, d: 86_400_000 };
 
 /** Date 的最大时间戳（8.64×10¹⁵ 毫秒）：间隔 n × 单位毫秒不得超过它，否则推不出合法时刻 */
@@ -476,9 +475,12 @@ function admitCronRule(parsed: CronParse, now: number): RecurrenceValidation {
  * ① 恰好 5 段的一律交——含 `?` `#` `.` 等不支持的写法也由它报具体错
  * （「第 N 段（…）里有不支持的写法」）；② 段数为 4、6、7 且每段只含数字、字母
  * 与 `*` `,` `-` `/` 的也交——段数不对的两句人话（「收到 4 段」「只支持 5 段」）
- * 由它给出；③ 其余（`daily`、`every 30m`、`每周一`、`@daily`、`every:30x`）
- * 不是 cron 的形状，「无法识别」那句带写法提示更有用。前缀族（`cron:` /
- * `every:` / 旧编码）本就由 recognizeRule 先接住，到不了这里。
+ * 由它给出；③ 其余（`daily`、`every 30m`、`每周一`、`@daily`）不是 cron 的形状，
+ * 「无法识别」那句带写法提示更有用。到这里的不只是无前缀的自由文本：前缀族里
+ * 正则接不住的串（`every:30x`、`every:30 m`、坏掉的旧编码如 `daily@9:0`）
+ * 识别返回 null 后照走这三分支，落 ③ 的「无法识别」；正则接住的前缀族
+ * （`cron:` 全部、合法的 `every:` 与旧编码）才由 recognizeRule 先处理、
+ * 到不了这里。
  */
 function looksLikeCron(text: string): boolean {
   const parts = text.split(/\s+/);
