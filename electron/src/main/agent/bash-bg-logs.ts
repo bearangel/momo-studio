@@ -82,7 +82,8 @@ export function __resetSweepWarnOnceForTest(): void {
   warnedOnce.clear();
 }
 
-/** 启动滚动定时器（unref）；返回停止函数 */export function startBashBgLogSweeper(): () => void {
+/** 启动滚动定时器（unref）；返回停止函数 */
+export function startBashBgLogSweeper(): () => void {
   const timer = setInterval(() => {
     // 回调整体兜底（评审修复 2026-12-07）：sweepBashBgLogs 的根目录解析与列目录
     // 不在其内部 try 保护内，bash-bg 处是普通文件（ENOTDIR）、目录在 exists 与
