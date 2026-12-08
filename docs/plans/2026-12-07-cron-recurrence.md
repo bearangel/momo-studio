@@ -1259,3 +1259,9 @@ git commit -m "docs: 循环规则改用 cron——CHANGELOG、AGENTS 要点、�
 - [ ] **Step 5: 收尾认知维护**
 
 按 AGENTS.md 的 AOCI 收尾原则，受管理对象已到最终稳定状态后调用一次 `aoci_maintain`，按它的返回提交本批条目；之后不要再改受管理对象，也不要重复调用。
+
+---
+
+## 执行期核对（2026-12-08，Task 15 追加；不改写上方正文）
+
+计划里各任务写下的用例数与 RED/GREEN 基数是**起草时的数**，不是入库后的实际数——例如 Task 2 Step 4 写「PASS（9 条）」，而 `electron/tests/task/recurrence-rule.test.ts` 现有 146 条。入库测试的实际条数以测试文件为准。计划与实现的全部出入，以设计文档 `docs/specs/2026-12-07-cron-recurrence-design.md` 的「实施期修订」附录（附录 D，R-P1–R-P16）与 `git log` 为准；执行台账见 `.superpowers/sdd/2026-12-07-cron-recurrence/progress.md`（gitignored，在 worktree 里）。
