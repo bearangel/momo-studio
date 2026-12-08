@@ -161,7 +161,7 @@ launch(task):
 
 ## 7. 循环任务
 
-> 2026-12-07 起本节的规则格式由 `docs/specs/2026-12-07-cron-recurrence-design.md` 取代：规则改由 cron 表达式定义（`every:` / `cron:` 三族加旧编码读时换算），D5 失效；续期机制（§7.2）不变。
+> 2026-12-07 起本节的规则格式由 `docs/specs/2026-12-07-cron-recurrence-design.md` 取代：规则改由 cron 表达式定义（`NULL` / `every:` / `cron:` 三族加旧编码读时换算），D5 失效；续期机制（§7.2）不变。
 
 ### 7.1 规则格式（`recurrence_rule`，预设编码）
 
@@ -228,7 +228,7 @@ if (task.recurrence_rule && status === 'completed'):
 
 ## 11. 范围外（下轮候选）
 
-> 加注（2026-12-08）：下表里的「cron / monthly 规则」已由 `docs/specs/2026-12-07-cron-recurrence-design.md` 交付——2026-12-07 起规则改由 cron 表达式定义，D5 失效；续期机制（§7.2）不变。
+> 加注（2026-12-08）：下列清单里的「cron / monthly 规则」已由 `docs/specs/2026-12-07-cron-recurrence-design.md` 交付——2026-12-07 起规则改由 cron 表达式定义，D5 失效；续期机制（§7.2）不变。
 
 Kanban 列/拖拽形态 · cron / monthly 规则 · paused 恢复队列化 / 状态机改动 · 僵尸 in_progress 自动恢复 · 任务编辑（改标题/描述/目标）· per-agent 并发限制
 
