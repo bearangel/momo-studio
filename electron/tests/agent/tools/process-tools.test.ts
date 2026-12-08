@@ -157,6 +157,88 @@ describe('process 工具与后台命令表（Task 9）', () => {
     }
   });
 
+  it('process_keep 的成功文本：新口径（带端口 / 不带端口整句 toBe）；pgid 不在后台命令表里时文本照旧', async () => {
+    const origSend = process.send;
+    const handler = (m: unknown): void => handleProcessOpResult(m);
+    // 应答 payload 可换：第一段带端口，第二段不带
+    let keepPayload: unknown = { pgid: 777, port: 8080 };
+    (process as { send?: (msg: unknown) => boolean }).send = (msg: unknown) => {
+      const op = msg as { type?: string; requestId?: string };
+      if (op.type === 'process-op') {
+        emitChildIpcMessage({ type: 'process-op:result', requestId: op.requestId, ok: true, payload: keepPayload });
+      }
+      return true;
+    };
+    process.on('message', handler);
+    try {
+      // pgid 不在后台命令表里（& 起的服务走 keep 的传统路径）：文本照旧、不追加
+      expect(await tools.execute('process_keep', { port: 8080 }, ctx))
+        .toBe('已保留进程组 pgid=777（端口 8080）——回合结束后继续存活，用完可用 process_kill(port) 关闭；应用重启时自动回收');
+      // 命中的命令是显式后台：照旧、不追加（带端口的整句 toBe）
+      registerBgCommand({
+        streamSessionId: ctx.streamSessionId,
+        command: 'sleep 9',
+        mode: 'explicit',
+        timeoutMs: 30000,
+        pgid: 777,
+        sandboxTag: 'unsandboxed:test',
+        out: createMemoryTail(1024),
+        err: createMemoryTail(1024),
+      });
+      expect(await tools.execute('process_keep', { port: 8080 }, ctx))
+        .toBe('已保留进程组 pgid=777（端口 8080）——回合结束后继续存活，用完可用 process_kill(port) 关闭；应用重启时自动回收');
+      // 不带端口：括号那段省去
+      keepPayload = { pgid: 777 };
+      expect(await tools.execute('process_keep', { pgid: 777 }, ctx))
+        .toBe('已保留进程组 pgid=777——回合结束后继续存活，用完可用 process_kill(port) 关闭；应用重启时自动回收');
+    } finally {
+      (process as { send?: (msg: unknown) => boolean }).send = origSend;
+      process.off('message', handler);
+      takeBgCommands(ctx.streamSessionId);
+    }
+  });
+
+  it('process_keep 命中的后台命令是 auto 模式（前台启动或到点转后台）时，返回文本尾追加保留提示', async () => {
+    const origSend = process.send;
+    const handler = (m: unknown): void => handleProcessOpResult(m);
+    (process as { send?: (msg: unknown) => boolean }).send = (msg: unknown) => {
+      const op = msg as { type?: string; requestId?: string };
+      if (op.type === 'process-op') {
+        emitChildIpcMessage({ type: 'process-op:result', requestId: op.requestId, ok: true, payload: { pgid: 777, port: 8080 } });
+      }
+      return true;
+    };
+    process.on('message', handler);
+    try {
+      registerBgCommand({
+        streamSessionId: ctx.streamSessionId,
+        command: 'sleep 9',
+        mode: 'auto',
+        timeoutMs: 30000,
+        pgid: 777,
+        sandboxTag: 'unsandboxed:test',
+        out: createMemoryTail(1024),
+        err: createMemoryTail(1024),
+      });
+      expect(await tools.execute('process_keep', { port: 8080 }, ctx)).toBe(
+        '已保留进程组 pgid=777（端口 8080）——回合结束后继续存活，用完可用 process_kill(port) 关闭；应用重启时自动回收\n'
+        + '这条服务是前台启动或到点转后台的，保留之后不保证长期存活，要长期保留请用 run_in_background: true 重启并重新保留',
+      );
+    } finally {
+      (process as { send?: (msg: unknown) => boolean }).send = origSend;
+      process.off('message', handler);
+      takeBgCommands(ctx.streamSessionId);
+    }
+  });
+
+  it('process_list 的说明：补「也列出本回合转入后台的命令」半句', () => {
+    const def = tools.getDefs().find((d) => d.name === 'process_list')!;
+    expect(def.description).toBe(
+      '列出本回合用 bash 启动的后台进程组及存活成员（pid + 命令行），也列出本回合转入后台的命令（编号与状态）。'
+      + '沙箱内 ps/kill 被系统拦截——查看自己启动的进程用本工具，不要用 bash 里的 ps/kill -0。',
+    );
+  });
+
   it('收尾核验：process.send 已复原为缺失，桥仍走快速 reject（复原不变量）', async () => {
     // 本文件此前的用例都依赖 process.send 缺失走桥的快速 reject 路径；上面两条
     // 替换过 process.send 的用例必须在 finally 里复原成原值 undefined——本用例

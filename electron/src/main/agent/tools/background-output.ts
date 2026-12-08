@@ -37,6 +37,9 @@ export interface BgStream {
   hasUnread(): boolean;
   /** 写拦截检测用：最近 windowChars 个字符 */
   detectWindow(windowChars: number): string;
+  /** 最近一次 fs 探测 / 读取的错误码（EACCES 等——ENOENT 视作文件未建、不算错误）；
+   *  探测成功即清除（权限恢复自愈）。内存尾缓冲恒为 null。 */
+  error(): string | null;
 }
 
 // ---- 私有小函数 ----
@@ -62,30 +65,55 @@ function takeLastUnits(text: string, units: number): string {
   return text.slice(cut);
 }
 
-/** 文件大小；读不到（不存在等）返回 null */
-function fileSizeOf(filePath: string): number | null {
-  try {
-    return statSync(filePath).size;
-  } catch {
-    return null;
-  }
+/** fs 读的结果：error 为 null 表示成功或「文件不在」（ENOENT 不算错误）；
+ *  其余错误保留错误码（EACCES / EIO 等），不再一律吞成「读不到」 */
+interface FsOutcome<T> { value: T | null; error: string | null }
+
+function errCode(err: unknown): string {
+  return (err as NodeJS.ErrnoException).code ?? String(err);
 }
 
-/** 读文件 [start, start + length) 的字节段；文件读不出来（不存在等）返回 null */
-function readByteRange(filePath: string, start: number, length: number): Buffer | null {
-  if (length <= 0) return Buffer.alloc(0);
+/** 打开探针：文件打开得了吗（chmod 000 的文件 stat 得到、打开抛 EACCES）；
+ *  ENOENT 不算错误，其余错误保留错误码 */
+function probeOpen(filePath: string): string | null {
   let fd: number;
   try {
     fd = openSync(filePath, 'r');
-  } catch {
-    return null;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    return errCode(err);
+  }
+  closeSync(fd);
+  return null;
+}
+
+/** 文件大小；文件不在（ENOENT）→ { value: null, error: null }，其余错误保留错误码 */
+function fileSizeOf(filePath: string): FsOutcome<number> {
+  try {
+    return { value: statSync(filePath).size, error: null };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { value: null, error: null };
+    return { value: null, error: errCode(err) };
+  }
+}
+
+/** 读文件 [start, start + length) 的字节段；文件不在（ENOENT）→ { value: null, error: null }，其余错误保留错误码 */
+function readByteRange(filePath: string, start: number, length: number): FsOutcome<Buffer> {
+  if (length <= 0) return { value: Buffer.alloc(0), error: null };
+  let fd: number;
+  try {
+    fd = openSync(filePath, 'r');
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { value: null, error: null };
+    return { value: null, error: errCode(err) };
   }
   try {
     const buf = Buffer.alloc(length);
     const bytesRead = readSync(fd, buf, 0, length, start);
-    return buf.subarray(0, bytesRead);
-  } catch {
-    return null;
+    return { value: buf.subarray(0, bytesRead), error: null };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { value: null, error: null };
+    return { value: null, error: errCode(err) };
   } finally {
     closeSync(fd);
   }
@@ -160,16 +188,27 @@ function createNoteHolder(): {
 // 游标之后是否还有「可交付的完整字符」（一个字符最多 2 个码元，用 maxUnits=2 探测）。
 // 只剩残缺尾字节（写入停在半个字符上）→ false，等补齐后再读；这是 hasUnread /
 // hasMore 的统一口径——调用方判「有没有新输出」只能用它，不能拿空读取判。
-function hasDeliverableBytesAfter(filePath: string, cursor: number): boolean {
-  const size = fileSizeOf(filePath);
-  if (size === null) return false;
+// 探测遇到的 fs 错误经 error 给出（错误码；ENOENT 与成功都给 null——调用方据它
+// 刷新错误记录，权限恢复后自愈）——读不到就谈不上可交付，与 readNew 的空读取
+// 不再互相矛盾。
+function probeDeliverable(filePath: string, cursor: number): { deliverable: boolean; error: string | null } {
+  const { value: size, error } = fileSizeOf(filePath);
+  if (error !== null) return { deliverable: false, error };
+  if (size === null) return { deliverable: false, error: null };
   const start = size < cursor ? 0 : cursor; // 被清零过：按从头重读口径
   const remaining = size - start;
-  if (remaining <= 0) return false;
-  if (remaining > 3) return true; // 残缺尾最多 3 字节，超出必有可交付内容
-  const buf = readByteRange(filePath, start, remaining);
-  if (buf === null) return false;
-  return decodePrefix(buf, 2).consumed > 0;
+  if (remaining <= 0) return { deliverable: false, error: null };
+  if (remaining > 3) {
+    // 残缺尾最多 3 字节，超出必有可交付内容——但要打开得了才谈得上可交付
+    //（chmod 000 的文件 stat 得到、打开抛 EACCES）
+    const openErr = probeOpen(filePath);
+    if (openErr !== null) return { deliverable: false, error: openErr };
+    return { deliverable: true, error: null };
+  }
+  const { value: buf, error: readErr } = readByteRange(filePath, start, remaining);
+  if (readErr !== null) return { deliverable: false, error: readErr };
+  if (buf === null) return { deliverable: false, error: null };
+  return { deliverable: decodePrefix(buf, 2).consumed > 0, error: null };
 }
 
 /**
@@ -225,6 +264,10 @@ export function createMemoryTail(capChars: number): BgStream & { push(chunk: Buf
       // 半个字符还在解码器手里时 unread 不变——符合「只有可交付的完整字符才算未读」
       return unread.length > 0;
     },
+    // 内存尾缓冲没有 fs 参与：恒无错误
+    error(): string | null {
+      return null;
+    },
     detectWindow(windowChars: number): string {
       return takeLastUnits(recentWindow, windowChars);
     },
@@ -240,9 +283,20 @@ export function createMemoryTail(capChars: number): BgStream & { push(chunk: Buf
 export function createFileTail(filePath: string): BgStream {
   let cursor = 0; // 已读字节数
   const notes = createNoteHolder();
+  // 最近一次 fs 探测 / 读取的错误码：error() 对外（readBackground 据此不再空等、
+  // 文本里给出说明）；探测成功即清除——权限恢复后下一次读取照常（自愈）
+  let lastError: string | null = null;
+  const recordError = (code: string): void => {
+    lastError = code;
+  };
 
   const readNew = (maxChars: number): BgReadChunk => {
-    const size = fileSizeOf(filePath);
+    const { value: size, error } = fileSizeOf(filePath);
+    if (error !== null) {
+      recordError(error);
+      return { text: '', hasMore: false, note: null };
+    }
+    lastError = null; // 成功或 ENOENT（文件未建）：错误消失
     if (size === null) return { text: '', hasMore: false, note: null };
     if (size < cursor) {
       // 文件被清零重写过（滚动上限）：游标复位，从头重新读
@@ -252,25 +306,58 @@ export function createFileTail(filePath: string): BgStream {
     const remaining = size - cursor;
     if (remaining <= 0) return { text: '', hasMore: false, note: null };
     // 码元上限换算字节上限按最宽的 UTF-8 编码（4 字节）取，读多不读少
-    const buf = readByteRange(filePath, cursor, Math.min(remaining, maxChars * 4));
+    const { value: buf, error: readErr } = readByteRange(filePath, cursor, Math.min(remaining, maxChars * 4));
+    if (readErr !== null) {
+      recordError(readErr);
+      return { text: '', hasMore: false, note: null };
+    }
     if (buf === null || buf.length === 0) return { text: '', hasMore: false, note: null };
     const { text, consumed } = decodePrefix(buf, maxChars);
     cursor += consumed;
-    return { text, hasMore: hasDeliverableBytesAfter(filePath, cursor), note: notes.take(text.length > 0) };
+    const probe = probeDeliverable(filePath, cursor);
+    lastError = probe.error;
+    return { text, hasMore: probe.deliverable, note: notes.take(text.length > 0) };
   };
 
   return {
     readNew,
     hasUnread(): boolean {
-      return hasDeliverableBytesAfter(filePath, cursor);
+      const probe = probeDeliverable(filePath, cursor);
+      lastError = probe.error; // 失败记下；成功 / ENOENT 清掉（权限恢复自愈）
+      return probe.deliverable;
+    },
+    error(): string | null {
+      // 主动探一次「现在读这条流行不行」：stat + open 各一步（chmod 000 的文件
+      // stat 得到、打开抛 EACCES——空日志文件也要探得出）。ENOENT 视作文件未建、
+      // 不算错误；探测结果同步进错误记录（权限恢复后自愈）。内存尾缓冲恒 null。
+      const { value: size, error } = fileSizeOf(filePath);
+      if (error !== null) {
+        lastError = error;
+        return error;
+      }
+      if (size === null) {
+        lastError = null;
+        return null;
+      }
+      lastError = probeOpen(filePath);
+      return lastError;
     },
     detectWindow(windowChars: number): string {
-      const size = fileSizeOf(filePath);
+      const { value: size, error } = fileSizeOf(filePath);
+      if (error !== null) {
+        recordError(error);
+        return '';
+      }
       if (size === null || windowChars <= 0) return '';
+      lastError = null;
       // 从末尾取 windowChars 个码元所需字节（最宽 4 字节/码元）外加前沿余量：
       // 段首若切在字符中间，解码出的替换符会被 takeLastUnits 裁掉
       const byteLen = Math.min(size, windowChars * 4 + 16);
-      const buf = readByteRange(filePath, size - byteLen, byteLen);
+      const { value: buf, error: readErr } = readByteRange(filePath, size - byteLen, byteLen);
+      if (readErr !== null) {
+        recordError(readErr);
+        return '';
+      }
       if (buf === null) return '';
       // 不调 decoder.end()：文件末尾若恰好停在半个字符上，不交付替换符
       return takeLastUnits(new StringDecoder('utf8').write(buf), windowChars);
@@ -280,9 +367,9 @@ export function createFileTail(filePath: string): BgStream {
 
 /** 读文件头部（握手窗口内启动就退出时拼形态 A 用），多字节字符不在中间截断 */
 export function readFileHead(filePath: string, maxChars: number): { text: string; truncated: boolean } {
-  const size = fileSizeOf(filePath);
+  const { value: size } = fileSizeOf(filePath);
   if (size === null || size === 0) return { text: '', truncated: false };
-  const buf = readByteRange(filePath, 0, Math.min(size, maxChars * 4));
+  const { value: buf } = readByteRange(filePath, 0, Math.min(size, maxChars * 4));
   if (buf === null) return { text: '', truncated: false };
   const text = takeFirstUnits(new StringDecoder('utf8').write(buf), maxChars);
   // 交付文本之外文件里还有字节（含恰好停在半个字符上的情况）即视为被截断

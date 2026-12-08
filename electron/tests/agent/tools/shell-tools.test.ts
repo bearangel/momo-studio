@@ -166,7 +166,8 @@ describe('bash 到点转后台与读取', () => {
 
   it('转后台的同一刻进程结束 → 状态落成「已结束」', async () => {
     const tools = new ShellTools();
-    const bgId = bgIdOf(await tools.execute('bash', { command: 'sleep 1.05', timeoutMs: 1000 }, ctx));
+    // sleep 3 对 timeoutMs 1000 有 2 秒余量（定时器晚触发一次也不会走成前台路径）
+    const bgId = bgIdOf(await tools.execute('bash', { command: 'sleep 3', timeoutMs: 1000 }, ctx));
     const r = await read(tools, bgId, 5000);
     expect(r).toContain('已结束（exit_code: 0');
     expect(r).not.toContain('运行中（');
@@ -174,7 +175,7 @@ describe('bash 到点转后台与读取', () => {
 
   it('只交付没读过的输出', async () => {
     const tools = new ShellTools();
-    const first = await tools.execute('bash', { command: 'echo first; sleep 1.2; echo second', timeoutMs: 1000 }, ctx);
+    const first = await tools.execute('bash', { command: 'echo first; sleep 3; echo second', timeoutMs: 1000 }, ctx);
     expect(first).toContain('first');
     const second = await read(tools, bgIdOf(first), 5000);
     expect(second).toContain('second');
@@ -200,7 +201,7 @@ describe('bash 到点转后台与读取', () => {
     const tools = new ShellTools();
     const bgId = bgIdOf(await tools.execute(
       'bash',
-      { command: "sleep 1.2; head -c 30000 /dev/zero | tr '\\0' a", timeoutMs: 1000 },
+      { command: "sleep 3; head -c 30000 /dev/zero | tr '\\0' a", timeoutMs: 1000 },
       ctx,
     ));
     // 等结束再读，断言才确定
@@ -211,24 +212,42 @@ describe('bash 到点转后台与读取', () => {
     expect(r1).not.toContain('a'.repeat(10241));
   }, 10_000);
 
-  it('连续 3 次空等后追加提示', async () => {
+  it('连续 3 次空等后追加提示；第 2 次（计满阈值之前）不含提示', async () => {
     const tools = new ShellTools();
     const bgId = bgIdOf(await tools.execute('bash', { command: 'sleep 5', timeoutMs: 1000 }, ctx));
     let last = '';
     for (let i = 0; i < 3; i += 1) {
       last = await read(tools, bgId, 400);
+      if (i === 1) expect(last).not.toContain('不会自行结束的服务'); // 还没计满阈值
     }
     expect(last).toContain('不会自行结束的服务');
   }, 10_000);
 
-  it('到上限的读取立即返回并说明', async () => {
+  it('到上限的读取立即返回并说明（文案由常量拼，两种形态各有出路）', async () => {
     const tools = new ShellTools();
     const bgId = bgIdOf(await tools.execute('bash', { command: 'sleep 3', timeoutMs: 1000 }, ctx));
-    findBgCommand(bgId, ctx.streamSessionId)!.totalWaitedMs = BG_WAIT_BUDGET_MS;
-    expect(await read(tools, bgId, 5000)).toContain('等待上限');
-    findBgCommand(bgId, ctx.streamSessionId)!.totalWaitedMs = 0;
-    findBgCommand(bgId, ctx.streamSessionId)!.readCount = BG_READ_COUNT_MAX;
+    const cmd = findBgCommand(bgId, ctx.streamSessionId)!;
+    cmd.totalWaitedMs = BG_WAIT_BUDGET_MS;
+    const startedAt = Date.now();
+    // 到点转后台：整句 toBe（出路 = 此后取不到退出码与后续输出）
+    expect(await read(tools, bgId, 5000)).toBe(
+      `后台命令 ${bgId}：已达到这条命令的等待上限，不再读取（累计等待 60 分钟或读取 300 次）。到点转后台的命令没有落盘日志，此后取不到它的退出码与后续输出`,
+    );
+    expect(Date.now() - startedAt).toBeLessThan(1000); // 立即返回，不等满 waitMs
+    cmd.totalWaitedMs = 0;
+    cmd.readCount = BG_READ_COUNT_MAX;
     expect(await read(tools, bgId)).toContain('等待上限');
+    // 显式后台：整句 toBe（出路 = bash 读日志目录 + process_list 看退出状态）
+    const r = await tools.execute('bash', { command: 'sleep 30', run_in_background: true }, ctx);
+    const exBgId = bgIdOf(r);
+    const exCmd = findBgCommand(exBgId, ctx.streamSessionId)!;
+    exCmd.totalWaitedMs = BG_WAIT_BUDGET_MS;
+    expect(await read(tools, exBgId)).toBe(
+      `后台命令 ${exBgId}：已达到这条命令的等待上限，不再读取（累计等待 60 分钟或读取 300 次）。后续输出可以用 bash 读它的日志目录（${exCmd.logDir}）下的 out.log / err.log；退出状态还能从 process_list 的状态行看到`,
+    );
+    // 进程组与日志目录手动收尾（上限后不再读取，等不得它自然结束）
+    try { process.kill(-exCmd.pgid!, 'SIGKILL'); } catch { /* 已退出 */ }
+    fs.rmSync(exCmd.logDir!, { recursive: true, force: true });
   }, 10_000);
 
   it('参数校验', async () => {
@@ -238,6 +257,8 @@ describe('bash 到点转后台与读取', () => {
     await expect(exec(tools, { bgId: 'bg-3f9a2c', run_in_background: true })).rejects.toThrow('waitMs');
     await expect(exec(tools, { bgId: 42 })).rejects.toThrow('bgId');
     await expect(exec(tools, {})).rejects.toThrow(); // 既有：缺 command
+    // run_in_background 非布尔值（如 "true" 字符串）报人话错——静默忽略会走前台路径
+    await expect(exec(tools, { command: 'echo x', run_in_background: 'true' })).rejects.toThrow('参数 "run_in_background" 必须是布尔值');
     // 读取形态（bgId）不能带 command——两种调用形态没有无条件必填的参数，
     // schema 不再标 required（缺 command 的人话报错由上面 exec({}) 锁住）
     const schema = new ShellTools().getDefs()[0]!.inputSchema as { required?: string[] };

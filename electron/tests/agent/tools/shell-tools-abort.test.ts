@@ -122,7 +122,11 @@ describe('ShellTools abortSignal 响应', () => {
     const reading = tools.execute('bash', { bgId, waitMs: 10000 }, c);
     await new Promise((r) => setTimeout(r, 200));
     controller.abort();
-    await expect(reading).rejects.toThrow(/被中断/);
+    // 聊天循环据 err.name === 'AbortError' 跳出——name 与 message 一起断言
+    const abortErr = await reading.then(() => null).catch((e: Error) => e);
+    expect(abortErr).toBeInstanceOf(Error);
+    expect(abortErr?.name).toBe('AbortError');
+    expect(abortErr?.message).toMatch(/被中断/);
     // SIGKILL 送达后进程组还要几十毫秒才消失
     await vi.waitFor(() => expect(groupAlive(findBgCommand(bgId, 'ssn')!.pgid!)).toBe(false), { timeout: 3000 });
     takeBgCommands('ssn'); // 用例末尾清表

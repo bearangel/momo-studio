@@ -108,7 +108,7 @@ export interface ProcessKeepPayload {
   port?: number;
 }
 
-/** process_keep：把本回合启动的服务标记为用户保留（跨回合存活） */
+/** process_keep：把本回合启动的服务标记为保留（跨回合存活；用完可用 process_kill 关闭） */
 export function requestProcessKeep(
   streamSessionId: string,
   workspaceId: string,

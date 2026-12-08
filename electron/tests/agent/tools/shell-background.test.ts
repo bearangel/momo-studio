@@ -156,19 +156,22 @@ const itDarwin = process.platform === 'darwin' ? it : it.skip;
 /** 与真实 rustup 失败同形的 stderr 签名（同 shell-tools.test.ts 的值） */
 const WRITE_BLOCKED_CMD = "echo 'error: could not write to ~/.rustup: Operation not permitted' >&2; exit 1";
 
-/** Task 7 用：带写拦截签名的 auto 命令（先睡过转后台那一刻再输出——签名落进尾缓冲，读取时的结束检测才看得到） */
-const SIGNED_AUTO_CMD = "sleep 1.2; echo 'x: Operation not permitted'; exit 1";
+/** Task 7 用：带写拦截签名的 auto 命令（先睡过转后台那一刻再输出——签名落进尾缓冲，读取时的结束检测才看得到；sleep 3 对 timeoutMs 1000 有 2 秒余量，定时器晚触发也不会走成前台路径） */
+const SIGNED_AUTO_CMD = "sleep 3; echo 'x: Operation not permitted'; exit 1";
 /** Task 7 用：同上，显式后台形态（签名写 stderr，落进日志文件） */
-const SIGNED_EXPLICIT_CMD = "sleep 1.2; echo 'x: Operation not permitted' >&2; exit 1";
+const SIGNED_EXPLICIT_CMD = "sleep 3; echo 'x: Operation not permitted' >&2; exit 1";
 
 /** 把 process.send 换成收集器并返回数组；遇到 net-trust-op 抛错让桥快速 reject
  * （真实子进程有主进程应答；测试环境无桥——吞掉请求会让桥等到 60 秒超时，
- * 同 shell-tools.test.ts「进程组上报」那条），其余消息收集。restoreSend() 复原。 */
+ * 同 shell-tools.test.ts「进程组上报」那条），其余消息收集。restoreSend() 复原。
+ * 替身校验 this 绑定（momo-test-rules）：真实 Node 内部读 this.connected，
+ * 裸调用即崩——替身必须以 process 为 this 被调。 */
 let restoreSend: (() => void) | null = null;
 function captureSend(): unknown[] {
   const sent: unknown[] = [];
   const origSend = process.send;
-  (process as { send?: (msg: unknown) => boolean }).send = (msg: unknown) => {
+  (process as { send?: (msg: unknown) => boolean }).send = function (this: unknown, msg: unknown): boolean {
+    if (this !== process) throw new Error('process.send 替身被裸调用（this 不是 process）');
     if ((msg as { type?: string }).type === 'net-trust-op') {
       throw new Error('测试环境无 net-trust 桥');
     }
@@ -281,12 +284,41 @@ describe('bash 显式后台（run_in_background: true）', () => {
     expect(done).not.toContain('err-y');
   }, 15_000);
 
+  it('日志文件读不到（EACCES）→ 带等待的读取立即返回说明文本，不等满 waitMs', async () => {
+    // chmod 000 的文件 stat 得到、打开抛 EACCES——win32 无完整 POSIX 权限位、root 越权读，语义不可造，跳过
+    if (process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() === 0)) {
+      return;
+    }
+    const r = await exec({ command: 'sleep 30', run_in_background: true });
+    const bgId = bgIdOf(r);
+    const cmd = findBgCommand(bgId, ctx.streamSessionId)!;
+    // 两个日志文件 chmod 000：读取不再把 fs 错误当「没有新输出」等满 waitMs
+    const outPath = path.join(bgLogDir(bgId), 'out.log');
+    const errPath = path.join(bgLogDir(bgId), 'err.log');
+    fs.chmodSync(outPath, 0o000);
+    fs.chmodSync(errPath, 0o000);
+    try {
+      const startedAt = Date.now();
+      const text = await read(bgId, 5000);
+      expect(Date.now() - startedAt).toBeLessThan(3000); // 不等满 5s（一个轮询间隔内就认出错）
+      expect(text).toContain('（日志文件读取失败：EACCES，这条命令的后续输出读不到了）');
+    } finally {
+      fs.chmodSync(outPath, 0o644);
+      fs.chmodSync(errPath, 0o644);
+      // 收尾进程组：本用例不等它自然结束（sleep 30），用户停止杀整组
+      abortCtl.abort();
+      await vi.waitFor(() => expect(groupAlive(cmd.pgid!)).toBe(false), { timeout: 3000 });
+    }
+  }, 15_000);
+
   it('显式后台同样上报进程组', async () => {
     const sent: unknown[] = [];
     const origSend = process.send;
-    (process as { send?: (msg: unknown) => boolean }).send = (msg: unknown) => {
+    (process as { send?: (msg: unknown) => boolean }).send = function (this: unknown, msg: unknown): boolean {
       // net-trust 桥请求抛错让桥快速 reject（真实子进程有主进程应答；测试环境
-      // 无桥——吞掉请求会让桥等到超时，见 net-trust-bridge.ts sendNetTrustOp）
+      // 无桥——吞掉请求会让桥等到超时，见 net-trust-bridge.ts sendNetTrustOp）。
+      // this 校验：替身必须以 process 为 this 被调（momo-test-rules）
+      if (this !== process) throw new Error('process.send 替身被裸调用（this 不是 process）');
       if ((msg as { type?: string }).type === 'net-trust-op') {
         throw new Error('测试环境无 net-trust 桥');
       }
@@ -308,7 +340,11 @@ describe('bash 显式后台（run_in_background: true）', () => {
     const reading = read(bgId, 10000);
     await new Promise((resolve) => setTimeout(resolve, 200));
     abortCtl.abort();
-    await expect(reading).rejects.toThrow(/被中断/);
+    // 聊天循环据 err.name === 'AbortError' 跳出——name 与 message 一起断言
+    const abortErr = await reading.then(() => null).catch((e: Error) => e);
+    expect(abortErr).toBeInstanceOf(Error);
+    expect(abortErr?.name).toBe('AbortError');
+    expect(abortErr?.message).toMatch(/被中断/);
     // SIGKILL 送达后进程组还要几十毫秒才消失
     await vi.waitFor(() => expect(groupAlive(findBgCommand(bgId, ctx.streamSessionId)!.pgid!)).toBe(false), { timeout: 3000 });
   }, 10_000);
@@ -329,7 +365,9 @@ describe('bash 显式后台（run_in_background: true）', () => {
     // pgid 从 proc-group:register 上报拿（此路径不登记后台命令，表里查不到）
     const sent: unknown[] = [];
     const origSend = process.send;
-    (process as { send?: (msg: unknown) => boolean }).send = (msg: unknown) => {
+    (process as { send?: (msg: unknown) => boolean }).send = function (this: unknown, msg: unknown): boolean {
+      // this 校验：替身必须以 process 为 this 被调（momo-test-rules）
+      if (this !== process) throw new Error('process.send 替身被裸调用（this 不是 process）');
       if ((msg as { type?: string }).type === 'net-trust-op') {
         throw new Error('测试环境无 net-trust 桥');
       }
@@ -358,7 +396,6 @@ describe('bash 显式后台（run_in_background: true）', () => {
       (process as { send?: (msg: unknown) => boolean }).send = origSend;
     }
   }, 10_000);
-
   it('spawn 失败（error 事件）→ shell 启动失败 文本、不登记、日志目录已删', async () => {
     const dirsBefore = fs.readdirSync(resolveBashBgDir()).length;
     spawnControl.failSpawnError = '仿真 spawn 失败';
@@ -385,21 +422,102 @@ describe('bash 显式后台（run_in_background: true）', () => {
     }
   });
 
-  it('日志目录撞上已存在的同名旧目录 → 换号重来，旧目录不动', async () => {
-    // 把第一个编号钉成 bg-aaaaaa 并预置同目录（node:crypto 随机字节替身，进程边界）
-    scriptedRandomHexes.push('aaaaaa');
+  it('第二个日志文件 openSync 抛错 → 已开的第一个 fd 关掉、空目录删掉（照抛错路径走）', async () => {
+    // 包装 fs.openSync：第一次（out.log）真开，第二次（err.log）抛 EACCES——
+    // 运行时子进程常驻，第一个 fd 与空目录留下会累积泄漏
+    let calls = 0;
+    const realOpenSync = fs.openSync.bind(fs);
+    const openSpy = vi.spyOn(fs, 'openSync').mockImplementation(((pathArg: fs.PathLike, flags: string) => {
+      calls += 1;
+      if (calls === 2) throw Object.assign(new Error('仿真 open 失败'), { code: 'EACCES' });
+      return realOpenSync(pathArg, flags);
+    }) as typeof fs.openSync);
     try {
-      const legacyDir = bgLogDir('bg-aaaaaa');
-      fs.mkdirSync(legacyDir, { recursive: true });
-      const r = await exec({ command: 'sleep 1.2', run_in_background: true });
+      const dirsBefore = fs.readdirSync(resolveBashBgDir()).length;
+      await expect(exec({ command: 'echo x', run_in_background: true })).rejects.toThrow('仿真 open 失败');
+      // 空目录已删（条数回到原样）；fd 已关（无法直接观察，靠产品代码关掉——泄漏不抛错）
+      expect(fs.readdirSync(resolveBashBgDir()).length).toBe(dirsBefore);
+    } finally {
+      openSpy.mockRestore();
+    }
+  });
+
+  itDarwin('spawn 同步抛错时也清理 seatbelt 临时 profile（close 事件不会到）', async () => {
+    // strict + seatbelt 可用 → wrapped plan 在 spawn 前写出 momo-sb-*.sb；spawn 同步
+    // 抛错的结算路径没有 close 事件，清理要就地做
+    __setSandboxSettingsForTest(settings('strict', 'allow'));
+    __setSandboxStateForTest({
+      platform: 'darwin', sandboxTool: 'seatbelt', toolVersion: 'sandbox-exec',
+      available: true, unavailableReason: null, windowsShell: null, executionPolicy: null, probedAt: 0,
+    });
+    const unlinkSpy = vi.spyOn(fs, 'unlinkSync');
+    spawnControl.throwSpawn = '仿真 spawn 抛错';
+    try {
+      await expect(exec({ command: 'echo boom', run_in_background: true })).rejects.toThrow('仿真 spawn 抛错');
+      const sbCall = unlinkSpy.mock.calls.find((args) => /momo-sb-.*\.sb$/.test(String(args[0])));
+      expect(sbCall, 'spawn 同步抛错路径也应清理 seatbelt 临时 profile（momo-sb-*.sb）').toBeDefined();
+    } finally {
+      spawnControl.throwSpawn = null;
+      unlinkSpy.mockRestore();
+    }
+  }, 10_000);
+
+  it('日志目录删不掉（EPERM）→ warn 一行、AbortError 照常交付、目录留下', async () => {
+    // chmod 0o500（可列不可写）的目录里 rmSync 删文件必 EPERM——win32 无完整
+    // POSIX 权限位、root 越权删，语义不可造，跳过
+    if (process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() === 0)) {
+      return;
+    }
+    // 窗口内点停止的 removeLogDir 路径：目录在 spawn 之前创建（此时尚未登记），
+    // 从目录差集观察它建好，chmod 成 0o500 让删除必失败
+    const dirsBefore = new Set(fs.readdirSync(resolveBashBgDir()));
+    const pending = exec({ command: 'sleep 30', run_in_background: true });
+    await vi.waitFor(() => {
+      const newDirs = fs.readdirSync(resolveBashBgDir()).filter((d) => !dirsBefore.has(d));
+      expect(newDirs).toHaveLength(1); // 日志目录已建（编号目录在 spawn 前独占创建）
+    }, { timeout: 3000 });
+    const newDirName = fs.readdirSync(resolveBashBgDir()).find((d) => !dirsBefore.has(d))!;
+    const newDir = path.join(resolveBashBgDir(), newDirName);
+    fs.chmodSync(newDir, 0o500);
+    const errWrites: string[] = [];
+    const stderrWrite = vi.spyOn(process.stderr, 'write').mockImplementation((chunk: unknown) => {
+      errWrites.push(String(chunk));
+      return true;
+    });
+    try {
+      abortCtl.abort();
+      const err = await pending.then(() => null).catch((e: Error) => e);
+      expect(err?.name).toBe('AbortError'); // 删除失败不吞中断——AbortError 照常交付
+      expect(errWrites.join('')).toContain('清理日志目录失败');
+      expect(errWrites.join('')).toContain(newDir);
+      expect(fs.existsSync(newDir)).toBe(true); // 目录留下（下一轮启动清扫兜底）
+    } finally {
+      stderrWrite.mockRestore();
+      fs.chmodSync(newDir, 0o755); // 权限改回去，清理才能删掉
+      fs.rmSync(newDir, { recursive: true, force: true });
+    }
+  }, 10_000);
+
+  it('日志目录撞上已存在的同名旧目录 → 换号重来，旧目录不动', async () => {
+    // 把头两个编号钉成 bg-aaaaaa / bg-bbbbbb（node:crypto 随机字节替身，进程边界）：
+    // 第一个撞上预置旧目录、EEXIST 换号取第二个——断言拿到 bg-bbbbbb（换号分支非空转的护栏）
+    scriptedRandomHexes.push('aaaaaa');
+    scriptedRandomHexes.push('bbbbbb');
+    const legacyDir = bgLogDir('bg-aaaaaa');
+    fs.mkdirSync(legacyDir, { recursive: true });
+    try {
+      const r = await exec({ command: 'sleep 3', run_in_background: true });
       const bgId = bgIdOf(r);
-      expect(bgId).not.toBe('bg-aaaaaa');
+      expect(bgId).toBe('bg-bbbbbb'); // 真的走了换号分支（第二个编号被用上）
       expect(r).not.toContain('bg-aaaaaa'); // 交付的是换号后的目录
       expect(fs.existsSync(legacyDir)).toBe(true); // 旧目录没被动过
       expect(fs.existsSync(bgLogDir(bgId))).toBe(true); // 新目录为本次命令所建
       await read(bgId, 6000); // 等它结束，不留活进程
     } finally {
       scriptedRandomHexes.length = 0;
+      // 预置旧目录与新目录都自己收尾（单测没有回合收尾，表清掉不删目录）
+      fs.rmSync(legacyDir, { recursive: true, force: true });
+      fs.rmSync(bgLogDir('bg-bbbbbb'), { recursive: true, force: true });
     }
   }, 15_000);
 

@@ -51,6 +51,8 @@ import {
   BG_EMPTY_WAIT_HINT_AFTER,
   BG_DETECT_WINDOW_CHARS,
   BG_HANDSHAKE_MS,
+  BG_READ_COUNT_MAX,
+  BG_WAIT_BUDGET_MS,
   type BgCommand,
 } from './background-tasks';
 
@@ -276,12 +278,34 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext,
       process.stderr.write(`[bash 后台] 清理日志目录失败：${dir}（${reason}）\n`);
     }
   };
+  // seatbelt 临时 profile 只清理一次（close 与 error 都可能触发清理，double 调用无害
+  // 但要明确）；定义在 spawn 之前——spawn 同步抛错的结算路径没有 close 事件，就地清
+  let profileCleaned = false;
+  const cleanProfileFiles = (): void => {
+    if (profileCleaned) return;
+    profileCleaned = true;
+    // wrapped 模式清理临时 profile 文件（darwin seatbelt .sb 等）——best-effort。
+    // 显式后台的进程多半在调用返回之后才结束：每条结算路径（形态 A / 登记后
+    // 结束 / abort / spawn 失败）都要清掉这份文件。
+    for (const f of plan.kind === 'wrapped' ? plan.cleanupFiles : []) {
+      try { fs.unlinkSync(f); } catch { /* best-effort */ }
+    }
+  };
   const outPath = path.join(dir, 'out.log');
   const errPath = path.join(dir, 'err.log');
   // 两个日志文件以追加模式打开，把文件描述符当 stdio 传给子进程（设计 §6.3）：
-  // 不建管道，child.stdout / child.stderr 是 null；spawn 之后父进程把自己的 fd 关掉
+  // 不建管道，child.stdout / child.stderr 是 null；spawn 之后父进程把自己的 fd 关掉。
+  // 第二个 openSync 抛错时把已开的第一个 fd 关掉、空目录删掉——运行时子进程常驻，
+  // fd 泄漏会累积。
   const outFd = fs.openSync(outPath, 'a');
-  const errFd = fs.openSync(errPath, 'a');
+  let errFd: number;
+  try {
+    errFd = fs.openSync(errPath, 'a');
+  } catch (err) {
+    try { fs.closeSync(outFd); } catch { /* 已关闭 */ }
+    removeLogDir();
+    throw err;
+  }
   let child: ChildProcess;
   try {
     child = spawn(plan.shell, plan.args, {
@@ -294,9 +318,11 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext,
       windowsHide: true,
     });
   } catch (err) {
-    // spawn 本身抛错（参数非法等）：关掉自己的 fd、删掉空目录，照前台抛错路径走
+    // spawn 本身抛错（参数非法等）：关掉自己的 fd、删掉空目录、清掉已写出的
+    // seatbelt 临时 profile（close 事件不会到），照前台抛错路径走
     try { fs.closeSync(outFd); fs.closeSync(errFd); } catch { /* 已关闭 */ }
     removeLogDir();
+    cleanProfileFiles();
     throw err;
   }
   fs.closeSync(outFd);
@@ -314,18 +340,6 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext,
   let exitCode: number | null = null;
   let spawnErrorMsg: string | null = null;
   let bgCmd: BgCommand | null = null;
-  // seatbelt 临时 profile 只清理一次（close 与 error 都可能触发清理，double 调用无害但要明确）
-  let profileCleaned = false;
-  const cleanProfileFiles = (): void => {
-    if (profileCleaned) return;
-    profileCleaned = true;
-    // wrapped 模式清理临时 profile 文件（darwin seatbelt .sb 等）——best-effort。
-    // 显式后台的进程多半在调用返回之后才结束：每条结算路径（形态 A / 登记后
-    // 结束 / abort / spawn 失败）都要清掉这份文件。
-    for (const f of plan.kind === 'wrapped' ? plan.cleanupFiles : []) {
-      try { fs.unlinkSync(f); } catch { /* best-effort */ }
-    }
-  };
   // 把退出事实同步进已登记的命令对象（登记后的 exit / 窗口到点与退出同刻的
   // 竞态都走这里收口；bash 先退、子进程还在时状态停 shell-exited）。
   // 只在真的退出过（exited）才动状态——窗口到点路径的命令还在跑
@@ -347,7 +361,10 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext,
   const onAbort = (): void => {
     aborted = true;
     killProcessGroup(child);
-    if (bgCmd) bgCmd.status = 'ended';
+    if (bgCmd) {
+      bgCmd.status = 'ended';
+      bgCmd.endedAt = Date.now();
+    }
   };
   if (ctx.abortSignal) {
     if (ctx.abortSignal.aborted) onAbort();
@@ -372,6 +389,7 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext,
     if (ctx.abortSignal) ctx.abortSignal.removeEventListener('abort', onAbort);
     if (bgCmd) {
       bgCmd.status = 'ended';
+      bgCmd.endedAt = Date.now();
       return;
     }
     spawnErrorMsg = err.message;
@@ -495,7 +513,12 @@ export async function readBackground(
   }
   const limit = bgReadLimitReached(cmd);
   if (limit !== null) {
-    return `后台命令 ${bgId}：已达到这条命令的等待上限，不再读取（累计等待 60 分钟或读取 300 次）`;
+    // 文案由常量拼（上限数字与 background-tasks.ts 一份真相源）；按形态给出路——
+    // 显式后台读它的日志目录、退出状态看 process_list；到点转后台的没有落盘日志
+    const tail = cmd.mode === 'explicit'
+      ? `。后续输出可以用 bash 读它的日志目录（${cmd.logDir ?? bgLogDir(bgId)}）下的 out.log / err.log；退出状态还能从 process_list 的状态行看到`
+      : '。到点转后台的命令没有落盘日志，此后取不到它的退出码与后续输出';
+    return `后台命令 ${bgId}：已达到这条命令的等待上限，不再读取（累计等待 ${BG_WAIT_BUDGET_MS / 60_000} 分钟或读取 ${BG_READ_COUNT_MAX} 次）${tail}`;
   }
 
   // 显式后台没有管道：启动进程一退出 close 就到，进程组的死亡没有事件可等——
@@ -504,15 +527,24 @@ export async function readBackground(
   // 免等）、循环每轮探一次（等待期间死掉的即刻返回）、循环后再探一次兜底。
   const settleExplicitEnded = (): void => {
     if (cmd.mode !== 'explicit' || cmd.status !== 'shell-exited') return;
-    if (cmd.pgid === null || !groupAlive(cmd.pgid)) cmd.status = 'ended';
+    if (cmd.pgid === null || !groupAlive(cmd.pgid)) {
+      cmd.status = 'ended';
+      cmd.endedAt = Date.now();
+    }
   };
   settleExplicitEnded();
 
-  // 等待：直到 waitMs 用尽 / 任一条流有未读输出 / 命令结束 / abort。abort 在
-  // 循环外统一抛出——与 bashOnce 的 abort 路径同形（chat loop 据此跳出整个循环）。
+  // 等待：直到 waitMs 用尽 / 任一条流有未读输出 / 读日志出错 / 命令结束 / abort。
+  // 读日志的 fs 错误（评审修复 2026-12-08）：EACCES / EIO 等不再被吞成「没有新
+  // 输出」——错误由流的探测记下（ENOENT 视作文件未建、不算错误），循环每轮先看
+  // 两条流的 error()，有错立即退出、文本里给出一句说明；错误消失（如权限恢复）
+  // 后记录被成功探测清掉，下一次读取照常。abort 在循环外统一抛出——与 bashOnce
+  // 的 abort 路径同形（chat loop 据此跳出整个循环）。
+  const streamError = (): string | null => cmd.out.error() ?? cmd.err.error();
   const waitStart = Date.now();
   while (
     Date.now() - waitStart < waitMs
+    && streamError() === null
     && !cmd.out.hasUnread()
     && !cmd.err.hasUnread()
     && cmd.status !== 'ended'
@@ -564,6 +596,12 @@ export async function readBackground(
   }
 
   let text = assembleBgReadText(bgId, cmd, hasNewOutput, outChunk, errChunk);
+  // 读日志出错的说明（评审修复 2026-12-08）：错误码原样给模型——不再当作「没有
+  // 新输出」无声空等（这条命令的后续输出读不到了，去查权限而不是接着轮询）
+  const bgError = streamError();
+  if (bgError !== null) {
+    text = `${text}\n\n（日志文件读取失败：${bgError}，这条命令的后续输出读不到了）`;
+  }
   // 运行中的读取（设计 §6.4）：命令未结束而输出里认得出签名时，段尾只追加一句
   // 提示——不置 endedChecked、不上报、不杀进程。检测对象与结束时同一口径：只看
   // 两条流的检测窗口（含 seedWindow 补进来的转后台之前那一段），不看命令文本。

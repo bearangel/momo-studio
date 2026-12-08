@@ -19,6 +19,16 @@ export const BG_LOG_SWEEP_INTERVAL_MS = 1_000;
 /** 每条后台命令目录下的日志文件名（Task 5 / 6 的写入口与此对齐） */
 const BG_LOG_FILE_NAMES = ['out.log', 'err.log'] as const;
 
+// 同一个错误只告警一次（键 = 文件 / 路径 + 错误码）：滚动定时器每秒扫一轮，同一个
+// 坏文件 / 同一个占用路径会反复出现，每秒一条 warn 是噪声。集合只增，量级是出现过的
+// 不同坏点数，可忽略。
+const warnedOnce = new Set<string>();
+function warnSweepOnce(key: string, msg: string, meta: Record<string, unknown>): void {
+  if (warnedOnce.has(key)) return;
+  warnedOnce.add(key);
+  logger.warn(msg, meta);
+}
+
 /** 日志根目录路径（现算，不创建——与 resolveBashBgDir 的差别就在这一步） */
 function bashBgRootPath(): string {
   return path.join(resolveTmpDir(), 'bash-bg');
@@ -51,7 +61,10 @@ export function sweepBashBgLogs(): number {
           cleared += 1;
         }
       } catch (err) {
-        logger.warn('bash 后台日志滚动清零失败（跳过该文件）', {
+        const code = (err as NodeJS.ErrnoException).code;
+        // 文件不在（命令刚登记 / 组被并发清走）是常态：静默跳过，不打 warn
+        if (code === 'ENOENT') continue;
+        warnSweepOnce(`${file}:${code ?? 'unknown'}`, 'bash 后台日志滚动清零失败（跳过该文件）', {
           file,
           error: err instanceof Error ? err.message : String(err),
         });
@@ -61,18 +74,24 @@ export function sweepBashBgLogs(): number {
   return cleared;
 }
 
-/** 启动滚动定时器（unref）；返回停止函数 */
-export function startBashBgLogSweeper(): () => void {
+/** 测试钩子：清空「同一错误只告警一次」的集合（模块级状态，跨用例隔离用） */
+export function __resetSweepWarnOnceForTest(): void {
+  warnedOnce.clear();
+}
+
+/** 启动滚动定时器（unref）；返回停止函数 */export function startBashBgLogSweeper(): () => void {
   const timer = setInterval(() => {
     // 回调整体兜底（评审修复 2026-12-07）：sweepBashBgLogs 的根目录解析与列目录
     // 不在其内部 try 保护内，bash-bg 处是普通文件（ENOTDIR）、目录在 exists 与
     // 列目录之间被外部删掉（ENOENT）、权限变化（EACCES）都会向外抛——本仓没有
     // uncaughtException 处理器，抛出去就是主进程每秒一次未捕获异常直到重启
-    //（event-buffer 2026-12-01 同类事故）。失败只 warn，定时器继续。
+    //（event-buffer 2026-12-01 同类事故）。失败只 warn，定时器继续；同一个错误
+    // 只告警一次（根目录每秒坏下去也不刷屏）。
     try {
       sweepBashBgLogs();
     } catch (err) {
-      logger.warn('bash 后台日志滚动清零失败（本轮放弃，不中断定时器）', {
+      const code = (err as NodeJS.ErrnoException).code;
+      warnSweepOnce(`root:${code ?? 'unknown'}`, 'bash 后台日志滚动清零失败（本轮放弃，不中断定时器）', {
         error: err instanceof Error ? err.message : String(err),
       });
     }

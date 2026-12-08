@@ -15,6 +15,7 @@ import { logger } from '../../src/main/logger';
 import {
   BG_LOG_CAP_BYTES,
   BG_LOG_SWEEP_INTERVAL_MS,
+  __resetSweepWarnOnceForTest,
   clearBashBgDirAtBoot,
   sweepBashBgLogs,
   startBashBgLogSweeper,
@@ -39,6 +40,7 @@ function makeBgLog(id: string, outSize: number, errBody?: string): { dir: string
 
 beforeEach(() => {
   fs.rmSync(bgRoot(), { recursive: true, force: true });
+  __resetSweepWarnOnceForTest(); // 「同一错误只告警一次」的集合是模块级状态，跨用例隔离
 });
 
 describe('bash 后台命令日志（根目录解析 / 启动清扫 / 滚动清零）', () => {
@@ -100,16 +102,32 @@ describe('bash 后台命令日志（根目录解析 / 启动清扫 / 滚动清�
     }
   });
 
-  it('sweepBashBgLogs：坏文件只 warn 跳过、不抛；同轮正常超限文件仍被清零、返回数不含失败的', () => {
+  it('startBashBgLogSweeper：同一个错误只告警一次（根目录每秒坏下去也不刷屏）', () => {
+    vi.useFakeTimers();
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    try {
+      fs.writeFileSync(bgRoot(), '占用 bash-bg 路径的普通文件');
+      const stop = startBashBgLogSweeper();
+      vi.advanceTimersByTime(BG_LOG_SWEEP_INTERVAL_MS * 5);
+      expect(warnSpy).toHaveBeenCalledTimes(1); // 同一个错误只告警一次，不再每秒一条
+      stop();
+    } finally {
+      warnSpy.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('sweepBashBgLogs：坏文件只 warn 跳过、不抛（同一错误只告警一次）；文件不在（ENOENT）静默跳过；同轮正常超限文件仍被清零、返回数不含失败的', () => {
     const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
     let readonlyOut: string | null = null;
     try {
-      // 坏文件一：悬空符号链接——statSync 跟随链接 → ENOENT（err.log 正常在位，不额外生 warn）
+      // 悬空符号链接——statSync 跟随链接 → ENOENT：文件不在是常态（命令刚登记 /
+      // 目录被并发清走），静默跳过、不打 warn
       const sDir = path.join(bgRoot(), 'bg-symlink');
       fs.mkdirSync(sDir, { recursive: true });
       fs.symlinkSync('missing-target', path.join(sDir, 'out.log'));
       fs.writeFileSync(path.join(sDir, 'err.log'), '');
-      // 坏文件二：只读的超限文件——truncateSync → EACCES（win32 / root 下无此语义，跳过该夹具）
+      // 坏文件：只读的超限文件——truncateSync → EACCES（win32 / root 下无此语义，跳过该夹具）
       if (!eaccUnproducible) {
         const r = makeBgLog('bg-readonly', BG_LOG_CAP_BYTES + 1, '');
         readonlyOut = path.join(r.dir, 'out.log');
@@ -118,14 +136,17 @@ describe('bash 后台命令日志（根目录解析 / 启动清扫 / 滚动清�
       // 同轮的正常超限文件：仍应被清零
       const good = makeBgLog('bg-good', BG_LOG_CAP_BYTES + 1, '');
 
-      let cleared = -1;
+      let first = -1;
+      let second = -1;
       expect(() => {
-        cleared = sweepBashBgLogs();
+        first = sweepBashBgLogs();
+        second = sweepBashBgLogs(); // 第二轮：good 已清零、坏文件不再刷 warn
       }).not.toThrow();
-      expect(cleared).toBe(1); // 只计正常文件；坏文件不计入返回数
+      expect(first).toBe(1); // 只计正常文件；坏文件不计入返回数
+      expect(second).toBe(0); // 第二轮已无事可做
       expect(fs.statSync(good.out).size).toBe(0);
       if (readonlyOut) expect(fs.statSync(readonlyOut).size).toBe(BG_LOG_CAP_BYTES + 1);
-      expect(warnSpy).toHaveBeenCalledTimes(readonlyOut ? 2 : 1); // 每个坏文件恰好一条 warn
+      expect(warnSpy).toHaveBeenCalledTimes(readonlyOut ? 1 : 0); // 只读坏文件恰好一条 warn、且不逐轮重复
     } finally {
       warnSpy.mockRestore();
       // 权限改回去，beforeEach 才能删掉目录（断言失败中断时同样要保清理可行）

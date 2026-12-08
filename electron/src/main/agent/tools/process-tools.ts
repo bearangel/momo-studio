@@ -28,7 +28,7 @@ export class ProcessTools implements ToolModule {
       {
         name: 'process_list',
         description:
-          '列出本回合用 bash 启动的后台进程组及存活成员（pid + 命令行）。'
+          '列出本回合用 bash 启动的后台进程组及存活成员（pid + 命令行），也列出本回合转入后台的命令（编号与状态）。'
           + '沙箱内 ps/kill 被系统拦截——查看自己启动的进程用本工具，不要用 bash 里的 ps/kill -0。',
         inputSchema: { type: 'object', properties: {} },
       },
@@ -87,9 +87,9 @@ export class ProcessTools implements ToolModule {
 
   private async executeList(ctx: ToolContext): Promise<string> {
     const res = await requestProcessList(ctx.streamSessionId, ctx.workspaceId);
-    // 本回合的后台命令行排在进程组信息之前（状态短语与命令首行之间两个空格，命令取首行）
+    // 本回合的后台命令行排在进程组信息之前（状态短语与命令首行之间两个空格，命令取首行并去掉空白）
     const bgLines = listBgCommands(ctx.streamSessionId).map(
-      (cmd) => `后台命令 ${cmd.bgId}：${bgStatusLabel(cmd)}  ${cmd.command.split('\n')[0] ?? ''}`,
+      (cmd) => `后台命令 ${cmd.bgId}：${bgStatusLabel(cmd)}  ${(cmd.command.split('\n')[0] ?? '').trim()}`,
     );
     if (bgLines.length === 0 && res.groups.length === 0) {
       return '（本回合无存活的后台进程组，无保留服务）';
@@ -158,9 +158,15 @@ export class ProcessTools implements ToolModule {
       throw new Error('需要 port / pid / pgid 三选一');
     }
     const res = await requestProcessKeep(ctx.streamSessionId, ctx.workspaceId, target);
-    // 应答的 pgid 命中本回合后台命令表时把它标成已保留（不在表里时是 undefined，照常返回文本）
-    markBgKeptByPgid(res.pgid);
+    // 应答的 pgid 命中本回合后台命令表时把它标成已保留（不在表里时是 undefined，照常返回文本）；
+    // 命中的命令是 auto 模式（前台启动或到点转后台）时，返回文本尾追加保留提示——
+    // 与说明里「前台启动的服务保留之后不保证长期存活」同一口径
+    const keptCmd = markBgKeptByPgid(res.pgid);
     const addr = res.port !== undefined ? `（端口 ${res.port}）` : '';
-    return `已保留进程组 pgid=${res.pgid}${addr}——回合结束后继续存活，用户验收后可用 process_kill 关闭；应用重启时自动回收`;
+    let text = `已保留进程组 pgid=${res.pgid}${addr}——回合结束后继续存活，用完可用 process_kill(port) 关闭；应用重启时自动回收`;
+    if (keptCmd?.mode === 'auto') {
+      text += '\n这条服务是前台启动或到点转后台的，保留之后不保证长期存活，要长期保留请用 run_in_background: true 重启并重新保留';
+    }
+    return text;
   }
 }

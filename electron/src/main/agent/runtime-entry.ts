@@ -1601,7 +1601,7 @@ export async function runChatLoop(
   const sendEndChunk = (chunk: Extract<StreamChunk, { type: 'end' }>): void => {
     sendStreamChunk(chunk);
     if (stats) stats.endChunkSent = true;
-    // 流收尾清理（设计 §7）：end chunk 落定后清掉本流的后台命令表（未保留的
+    // 流收尾清理（设计 §6.6）：end chunk 落定后清掉本流的后台命令表（未保留的
     // 显式后台日志目录一并删除）。键用 ctx.streamSessionId——后台命令表按工具
     // 上下文的流 id 归属（toolCtx.streamSessionId 取的就是它）。清理失败不能
     // 带崩收尾路径：防重标记已先落，warn 一行即可。

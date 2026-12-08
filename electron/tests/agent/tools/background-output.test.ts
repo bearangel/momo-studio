@@ -21,7 +21,7 @@
 //   - note 的交付语义是「跟着下一次带回内容的读取一起交付、交付一次就清」，
 //     所以涉及 note 的断言与 text 断言取自同一次 readNew
 
-import { appendFileSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, mkdtempSync, rmSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -206,6 +206,37 @@ describe('createFileTail', () => {
     writeFileSync(file, '中文中文中文', 'utf8');
     const t = createFileTail(file);
     expect(t.detectWindow(3)).toBe('文中文');
+  });
+
+  it('读日志出错（EACCES）不再被吞成「没有新输出」：hasUnread 为 false、readNew 空、error() 给出错误码；权限恢复后自愈', () => {
+    // chmod 000 的文件 stat 得到、打开抛 EACCES——win32 无完整 POSIX 权限位、root 越权读，语义不可造，跳过
+    if (process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() === 0)) {
+      return;
+    }
+    const file = join(dir, 'bg.log');
+    writeFileSync(file, 'hello', 'utf8');
+    const t = createFileTail(file);
+    chmodSync(file, 0o000);
+    try {
+      // 读不到就没有可交付（false 与空读取不再互相矛盾——错误经 error() 浮出来）
+      expect(t.hasUnread()).toBe(false);
+      expect(t.readNew(10)).toEqual({ text: '', hasMore: false, note: null });
+      expect(t.error()).toBe('EACCES');
+      // 自愈：权限恢复后下一次探测（hasUnread）成功、错误记录被清，照常可读
+      chmodSync(file, 0o644);
+      expect(t.hasUnread()).toBe(true);
+      expect(t.error()).toBeNull();
+      expect(t.readNew(10).text).toBe('hello');
+    } finally {
+      chmodSync(file, 0o644); // 断言失败中断时也要保 afterEach 能删目录
+    }
+  });
+
+  it('文件不在（ENOENT）不算错误：error() 为 null', () => {
+    const t = createFileTail(join(dir, 'missing.log'));
+    expect(t.hasUnread()).toBe(false);
+    expect(t.readNew(10)).toEqual({ text: '', hasMore: false, note: null });
+    expect(t.error()).toBeNull();
   });
 });
 

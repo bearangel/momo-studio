@@ -100,8 +100,10 @@ describe('后台命令表', () => {
 
   it('register 带 bgId：用给定的编号，newBgId() 不再发出它；格式不合格抛错且不入表', () => {
     // 显式后台的日志目录在登记前按编号独占创建——编号由调用方带来（设计 §6.1
-    // 「编号单点生成、沿线透传」）：给定时登记用它，并保证 newBgId() 不再发出
-    const given = newBgId();
+    // 「编号单点生成、沿线透传」）：给定时登记用它，并保证 newBgId() 不再发出它。
+    // 编号手写（合法格式即可）——若用 newBgId() 取，given 本身已在已发集合里，
+    // 「不再发出」的断言会空转
+    const given = 'bg-123456';
     const c = mkCmd({ bgId: given });
     expect(c.bgId).toBe(given);
     expect(findBgCommand(given, 's1')).toBe(c);
@@ -130,6 +132,17 @@ describe('后台命令表', () => {
     expect(markBgKeptByPgid(1)).toBeUndefined();
   });
 
+  it('markBgKeptByPgid：已结束的命令不标（pgid 复用时保留不落错对象）、遍历全部命中并返回第一个未结束的', () => {
+    // 同一 pgid 在本回合内被新命令复用（旧命令已结束）：标成保留的必须是新命令——
+    // 标错对象会让新命令的日志目录在回合结束时被误删
+    const old = mkCmd({ pgid: 4242 });
+    old.status = 'ended';
+    const fresh = mkCmd({ pgid: 4242, streamSessionId: 's2' });
+    expect(markBgKeptByPgid(4242)).toBe(fresh); // 返回第一个未结束的命中
+    expect(fresh.kept).toBe(true);
+    expect(old.kept).toBe(false);
+  });
+
   it('bgReadLimitReached：未到 → null；累计等待到上限 → wait-budget；读取次数到上限 → read-count', () => {
     const c = mkCmd();
     expect(bgReadLimitReached(c)).toBeNull();
@@ -155,6 +168,20 @@ describe('后台命令表', () => {
     expect(call({ bgId: c.bgId, waitMs: 1000 })).toBe(true);
     c.lastRead = { progressed: true, waitedMs: 0 };
     expect(call({ bgId: c.bgId, waitMs: 1000 })).toBe(true);
+    // 豁免成立的形态下补边界：多余参数的读取形态 execute 必拒绝（command /
+    // run_in_background / timeoutMs 与 bgId 不同传）——失败读取不更新 lastRead，
+    // 豁免若放行它们，这里陈旧的 progressed 会一直掩护畸形读取、绕过循环检测
+    expect(call({ bgId: c.bgId, waitMs: 1000, command: 'ls' })).toBe(false);
+    expect(call({ bgId: c.bgId, waitMs: 1000, run_in_background: true })).toBe(false);
+    expect(call({ bgId: c.bgId, waitMs: 1000, timeoutMs: 1000 })).toBe(false);
+    // 非有限 waitMs 不豁免（NaN / Infinity 过掉 waitMs <= 0 的检查）
+    expect(call({ bgId: c.bgId, waitMs: Number.NaN })).toBe(false);
+    expect(call({ bgId: c.bgId, waitMs: Number.POSITIVE_INFINITY })).toBe(false);
+    // 非字符串 bgId / 非数字 waitMs：类型不对直接不豁免
+    expect(isExemptBgReadCall('bash', { bgId: 42, waitMs: 1000 }, 's1')).toBe(false);
+    expect(call({ bgId: c.bgId, waitMs: '1000' as unknown as number })).toBe(false);
+    // 别的流里的同编号：后台命令表按流归属，别的流查不到
+    expect(isExemptBgReadCall('bash', { bgId: c.bgId, waitMs: 1000 }, 's2')).toBe(false);
     c.status = 'ended';
     expect(call({ bgId: c.bgId, waitMs: 1000 })).toBe(false);
     c.status = 'running';
@@ -202,6 +229,15 @@ describe('后台命令表', () => {
     expect(bgStatusLabel(c)).toBe('启动它的命令已退出（exit_code: 0），其子进程仍在运行');
     c.status = 'ended';
     expect(bgStatusLabel(c, c.startedAt + 143_000)).toBe('已结束（exit_code: 0，运行 143s）');
+  });
+
+  it('bgStatusLabel：已结束命令的运行时长取结束时刻（endedAt），不随读取时刻增长', () => {
+    // 命令在 +5s 结束：+600s 读取到的状态行仍是「运行 5s」（设计 §6.1 的秒数指运行时长）
+    const c = mkCmd();
+    c.status = 'ended';
+    c.exitCode = 0;
+    c.endedAt = c.startedAt + 5_000;
+    expect(bgStatusLabel(c, c.startedAt + 600_000)).toBe('已结束（exit_code: 0，运行 5s）');
   });
 
   it('disposeBgCommands：清表、删未保留的日志目录、保留已保留的', () => {

@@ -79,11 +79,11 @@ function lastToolResult(): string {
 }
 
 /** 从 tool_result 文本取后台命令编号：形态 B「编号 bg-xxxxxx」（启动那次调用）/
- *  形态 D「后台命令 bg-xxxxxx：…」（读取各次）——同一编号两种提法 */
-function bgIdFromResult(result: string): string {
+ *  形态 D「后台命令 bg-xxxxxx：…」（读取各次）——同一编号两种提法；取不到
+ * （如被 execute 拒绝的畸形读取的错误文本）返回 null 不抛 */
+function bgIdFromResult(result: string): string | null {
   const m = /编号 (bg-[0-9a-f]{6})/.exec(result) ?? /bg-[0-9a-f]{6}/.exec(result);
-  if (!m) throw new Error(`tool_result 里没有后台命令编号：${result.slice(0, 200)}`);
-  return m[1] ?? m[0];
+  return m ? (m[1] ?? m[0]) : null;
 }
 
 /** 本用例 spawn 出来的后台进程组号（proc-group:register 上报）——回合结束不杀
@@ -117,6 +117,10 @@ function bgReadProvider(
   finalText: string,
 ): void {
   let round = 0;
+  // 最近一次从 tool_result 提到的编号：启动 / 合法读取的结算文本都带编号；被
+  // execute 拒绝的畸形读取只有错误文本——后续轮沿用缓存（畸形读取用例要靠它
+  // 发出同签名的第三次调用，让循环检测在执行之前拦下）
+  let cachedBgId = '';
   vi.mocked(createLLMProvider).mockReturnValue({
     chat: vi.fn(),
     chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
@@ -128,12 +132,14 @@ function bgReadProvider(
       }
       const readNo = round - 1;
       if (readNo <= reads) {
+        const id = bgIdFromResult(lastToolResult());
+        if (id) cachedBgId = id;
         yield {
           type: 'tool_use',
           toolCall: {
             id: `c-read-${readNo}`,
             name: 'bash',
-            arguments: readArgs(bgIdFromResult(lastToolResult()), readNo),
+            arguments: readArgs(cachedBgId, readNo),
           },
         };
         yield { type: 'done', finishReason: 'tool_use' };
@@ -249,13 +255,16 @@ describe('bash 后台读取的循环检测豁免与流收尾清理（Task 8 / �
     // process.send 收集器：net-trust-op 必须抛错——真实 ShellTools 每次 bash 调用
     // 开头经 net-trust 桥发这种消息，吞掉会让桥等到 60 秒超时（同 shell-tools
     // .test.ts「进程组上报」）；其余消息推进 sentChunks（chunk 流 + proc-group 上报）。
-    process.send = ((msg: unknown): boolean => {
+    // this 校验：替身必须以 process 为 this 被调（momo-test-rules——真实 Node 内部
+    // 读 this.connected，裸调用即崩）
+    process.send = function (this: unknown, msg: unknown): boolean {
+      if (this !== process) throw new Error('process.send 替身被裸调用（this 不是 process）');
       if ((msg as { type?: string }).type === 'net-trust-op') {
         throw new Error('测试环境无 net-trust 桥');
       }
       sentChunks.push(msg);
       return true;
-    }) as NonNullable<typeof process.send>;
+    } as NonNullable<typeof process.send>;
   });
 
   afterEach(() => {
@@ -313,9 +322,10 @@ describe('bash 后台读取的循环检测豁免与流收尾清理（Task 8 / �
   }, 20_000);
 
   it('对已结束命令带等待读取连续 3 次 → 回合被循环检测终止', async () => {
-    // 第 1 次读 3000ms 读到结束；之后三次 100ms——签名相同、命令已结束，不豁免
+    // 第 1 次读 3000ms 读到结束（sleep 3 对 timeoutMs 1000 有 2 秒余量）；之后三次
+    // 100ms——签名相同、命令已结束，不豁免
     bgReadProvider(
-      { command: 'sleep 1.2', timeoutMs: 1000 },
+      { command: 'sleep 3', timeoutMs: 1000 },
       (bgId, n) => ({ bgId, waitMs: n === 1 ? 3000 : 100 }),
       4,
       '不该到这里',
@@ -323,6 +333,26 @@ describe('bash 后台读取的循环检测豁免与流收尾清理（Task 8 / �
     const ctx = makeContext();
     const result = await runChatLoop(
       'room', '读已结束的命令', makeConfig(), ctx, undefined, undefined, undefined, ctx.streamSessionId,
+    );
+    const startChunk = streamChunks().find((c) => c.type === 'start');
+    expect(startChunk?.streamSessionId).toBe(ctx.streamSessionId);
+    expect(result).toContain('已强制终止防循环');
+  }, 20_000);
+
+  it('带多余参数的畸形读取连续 3 次 → 回合被循环检测终止（豁免不认 execute 会拒绝的形态）', async () => {
+    // 先合法地读一次带 waitMs（等够 1 秒）——让 lastRead 留下「确实等过」，正是这
+    // 条记录让旧谓词对后续畸形读取放行；之后连发三次带 command 的畸形读取：
+    // execute 必抛「只能传一个」、失败读取不更新 lastRead，谓词若不收紧，
+    // 循环检测看不见它们、回合不会终止（本用例在产品修复前是红的）
+    bgReadProvider(
+      { command: 'sleep 8', timeoutMs: 1000 },
+      (bgId, n) => (n === 1 ? { bgId, waitMs: 1200 } : { bgId, waitMs: 3000, command: 'ls' }),
+      4,
+      '不该到这里',
+    );
+    const ctx = makeContext();
+    const result = await runChatLoop(
+      'room', '畸形读取', makeConfig(), ctx, undefined, undefined, undefined, ctx.streamSessionId,
     );
     const startChunk = streamChunks().find((c) => c.type === 'start');
     expect(startChunk?.streamSessionId).toBe(ctx.streamSessionId);

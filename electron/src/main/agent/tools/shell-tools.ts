@@ -13,7 +13,7 @@
 //     改写 /etc/passwd|shadow|sudoers、chmod -R /、关机重启。命中即抛错，由
 //     调用方转成 tool result。git 命令全量放行（2026-11-20 拍板：git 工具域
 //     下线，reset/revert/push 等全量操作经 bash 执行，命令级审计兜底）。
-//   - 环境变量白名单（两套清单，见下方 POSIX_ALLOWED_ENV / WIN32_ALLOWED_ENV）：
+//   - 环境变量白名单（两套清单在 shell-background.ts 的 POSIX_ALLOWED_ENV / WIN32_ALLOWED_ENV）：
 //     posix 只传 PATH/HOME/USER/TERM 等基础变量（大小写敏感）；win32 只传
 //     Path/PATHEXT/SystemRoot/TEMP/USERPROFILE 等（**没有 HOME**，大小写不敏感）。
 //     API key/token 一律不传入子进程；额外注入 WORKSPACE_DIR / MOMO_STUDIO_AGENT。
@@ -161,13 +161,13 @@ const SHELL_DESC_BASE_POSIX_SANDBOX =
 const SHELL_DESC_BASE_POSIX_PROCESS =
   'bash 启动的所有进程（含 & 启动的后台进程与转入后台的命令）都在本回合内有效，回合结束时由平台统一回收；要留到后续回合的服务用 process_keep 保留——不要依赖未经保留的后台服务（下回合需重启）。沙箱内 ps 与 kill 系统调用被拦截（kill -0/pkill 会误报「进程已死/无权限」）：查自己启动的进程用 process_list，判端口占用用 lsof/curl，关闭自己启动的服务用 process_kill（bash 里 kill 必失败）。';
 
-/** posix 白名单提示：posix 清单含 PATH/HOME/USER/TERM…（大小写敏感，见 POSIX_ALLOWED_ENV） */
+/** posix 白名单提示：posix 清单含 PATH/HOME/USER/TERM…（大小写敏感，见 shell-background.ts 的 POSIX_ALLOWED_ENV） */
 const SHELL_DESC_ENV_HINT_POSIX =
   '环境变量是受限白名单：只传 PATH/HOME 等基础变量，不要依赖 PATH 以外的自定义变量（自设的 API key 等取不到，需要时走专用工具）。';
 
 /**
  * win32 白名单提示：清单是 Path / PATHEXT / SystemRoot / TEMP / USERPROFILE… 且
- * **没有 HOME**（见 WIN32_ALLOWED_ENV，环境变量名大小写不敏感）。
+ * **没有 HOME**（见 shell-background.ts 的 WIN32_ALLOWED_ENV，环境变量名大小写不敏感）。
  */
 const SHELL_DESC_ENV_HINT_WIN32 =
   '环境变量是受限白名单：只传 Path / PATHEXT / SystemRoot / TEMP / USERPROFILE 等基础变量（没有 HOME），不要依赖白名单以外的自定义变量（自设的 API key 等取不到，需要时走专用工具）。';
@@ -266,6 +266,11 @@ export class ShellTools implements ToolModule {
     }
 
     const command = parseStringArg(args.command, 'command');
+    // run_in_background 非布尔值（模型传 "true" 字符串等）报人话错——静默忽略会让
+    // 想进后台的命令走前台路径
+    if (args.run_in_background !== undefined && typeof args.run_in_background !== 'boolean') {
+      throw new Error('参数 "run_in_background" 必须是布尔值');
+    }
     // timeoutMs：未传或非 number 走默认 30s；越界时 clamp 到 [1s, 120s]。
     const timeoutMs = clamp(typeof args.timeoutMs === 'number' ? args.timeoutMs : 30000, 1000, 120000);
 
@@ -511,7 +516,10 @@ export class ShellTools implements ToolModule {
         aborted = true;
         // 转后台后的 abort：调用已结算，这里只把状态落成 ended（进程组随下面的
         // SIGKILL 收割；随后的 close 只更新后台命令状态，不结算调用）。
-        if (bgCmd) bgCmd.status = 'ended';
+        if (bgCmd) {
+          bgCmd.status = 'ended';
+          bgCmd.endedAt = Date.now();
+        }
         killProcessGroup(child);
         // v1.5.6: abort 也要启动兜底 timer——跟原来 timeout 路径一样，
         // 进程组 SIGKILL 后 close 可能不触发（子进程持有 stdio），不兜底会卡住。
@@ -538,6 +546,7 @@ export class ShellTools implements ToolModule {
           bgTailErr?.end();
           bgCmd.exitCode = code ?? bgCmd.exitCode;
           bgCmd.status = 'ended';
+          bgCmd.endedAt = Date.now();
           if (ctx.abortSignal) ctx.abortSignal.removeEventListener('abort', onAbort);
           return;
         }

@@ -46,6 +46,8 @@ export interface BgCommand {
   startedAt: number;
   status: BgStatus;
   exitCode: number | null;
+  /** 落成 ended 的时刻（已结束的运行时长取它，不随读取时刻增长；未结束为 null） */
+  endedAt: number | null;
   out: BgStream;
   err: BgStream;
   kept: boolean;
@@ -120,6 +122,7 @@ export function registerBgCommand(input: {
     startedAt: Date.now(),
     status: 'running',
     exitCode: null,
+    endedAt: null,
     out: input.out,
     err: input.err,
     kept: false,
@@ -154,16 +157,22 @@ export function takeBgCommands(streamSessionId: string): BgCommand[] {
   return list;
 }
 
-/** 按进程组号跨所有流找（保留应答只带进程组号），命中标 kept 并返回 */
+/**
+ * 按进程组号跨所有流找（保留应答只带进程组号）：未结束的命中全部标 kept，返回
+ * 第一个未结束的命中（auto 模式的保留提示用它判）。已结束的不标、不返回——已结束
+ * 命令的 pgid 若在本回合内被新命令复用，标错对象会让新命令的日志目录在回合结束
+ * 时被误删。
+ */
 export function markBgKeptByPgid(pgid: number): BgCommand | undefined {
+  let first: BgCommand | undefined;
   for (const list of table.values()) {
-    const hit = list.find((cmd) => cmd.pgid === pgid);
-    if (hit) {
-      hit.kept = true;
-      return hit;
+    for (const cmd of list) {
+      if (cmd.pgid !== pgid || cmd.status === 'ended') continue;
+      cmd.kept = true;
+      first ??= cmd;
     }
   }
-  return undefined;
+  return first;
 }
 
 /** 读取的两道上限：先看累计等待预算，再看读取次数；都没到返回 null */
@@ -182,8 +191,12 @@ export function isExemptBgReadCall(name: string, args: Record<string, unknown>, 
   if (name !== 'bash') return false;
   const bgId = args.bgId;
   if (typeof bgId !== 'string') return false;
+  // 只豁免合法的读取形态：带多余参数（command / run_in_background / timeoutMs）
+  // 的调用到 execute 必被拒绝、失败读取不更新 lastRead——若放行，之前某次读取
+  // 留下的 progressed 会一直掩护这条畸形读取、绕过循环检测
+  if (args.command !== undefined || args.run_in_background !== undefined || args.timeoutMs !== undefined) return false;
   const waitMs = args.waitMs;
-  if (typeof waitMs !== 'number' || waitMs <= 0) return false;
+  if (typeof waitMs !== 'number' || !Number.isFinite(waitMs) || waitMs <= 0) return false;
   const cmd = findBgCommand(bgId, streamSessionId);
   if (!cmd) return false;
   if (cmd.status === 'ended') return false;
@@ -203,9 +216,10 @@ export function groupAlive(pgid: number): boolean {
   }
 }
 
-/** 状态短语：运行中（已运行 Ns） / 启动它的命令已退出（exit_code: N），其子进程仍在运行 / 已结束（exit_code: N，运行 Ns） */
+/** 状态短语：运行中（已运行 Ns） / 启动它的命令已退出（exit_code: N），其子进程仍在运行 / 已结束（exit_code: N，运行 Ns）。
+ *  已结束的秒数取结束时刻（endedAt）——设计 §6.1 的「运行 Ns」指运行时长，不随读取时刻增长。 */
 export function bgStatusLabel(cmd: BgCommand, now = Date.now()): string {
-  const seconds = Math.floor((now - cmd.startedAt) / 1000);
+  const seconds = Math.floor(((cmd.status === 'ended' ? cmd.endedAt ?? now : now) - cmd.startedAt) / 1000);
   if (cmd.status === 'shell-exited') return `启动它的命令已退出（exit_code: ${cmd.exitCode}），其子进程仍在运行`;
   if (cmd.status === 'ended') return `已结束（exit_code: ${cmd.exitCode}，运行 ${seconds}s）`;
   return `运行中（已运行 ${seconds}s）`;
