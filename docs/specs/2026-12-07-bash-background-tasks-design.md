@@ -459,3 +459,5 @@ POSIX 那一段（`SHELL_DESC_BASE_POSIX_PROCESS`）的首句改成：
 - **C11 豁免判定与流收尾清理的键。** 都以 `ctx.streamSessionId`（工具上下文的流 id，后台命令表按它归属）为键；生产里它与聊天循环的流 id 相等（AgentRunner 预分配的 id 两边都传）。清理挂在 `sendEndChunk` 的最后并带兜底。
 - **C12 循环层回归锁的落点。** §8 的循环层四条锁里，三条落在循环层（真在等的读取连续 4 次不终止；即时轮询 3 次终止；对已结束命令带等待读取 3 次终止，落点 `electron/tests/agent/runtime-loop-guard-bg-read.test.ts`），「到上限之后照常终止」落在谓词层（`isExemptBgReadCall` 的真值表）——循环层复现要读满 300 次或等满 60 分钟。
 - **C13 重启参数只用于那一句注明。** `bashOnce` 的第 4 个参数、`spawnExplicitBackground` 的第 3 个参数 `restartOf` 是「原编号」，只用于括号里那一句「已获得授权并重新启动（原编号 …）。」；重执行的新命令另拿新编号、新日志目录。
+- **C14 主进程清扫不调 `resolveBashBgDir()`。** §6.7 / R9 说两侧调同一个解析函数；主进程的两处清扫（启动清空、滚动清零）故意不走它——`resolveBashBgDir()` 会顺手把目录建出来，而清扫的行为契约是「目录不存在 → 返回 0 且不创建」，所以 `agent/bash-bg-logs.ts` 用 `path.join(resolveTmpDir(), 'bash-bg')` 现算同一路径（路径与写日志一侧仍是同一个，字面偏离记于此）。
+- **C15 滚动定时器不是「模块级定时器」。** §6.7 说「主进程一个模块级定时器」；实施是 `startBashBgLogSweeper()` 里闭包持有的 `setInterval`（`unref`、回调整体兜底 try），返回的停止函数在 `index.ts` 的调用处被丢弃——清扫器随主进程生命周期存在，没有停止路径。
