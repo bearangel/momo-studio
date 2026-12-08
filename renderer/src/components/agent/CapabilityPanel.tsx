@@ -45,9 +45,12 @@
 // 两栏底边不齐，实测差 115px），矮窗口里随可用高度收缩（裁定 R-P15）。工具页签的内层网格（目录 | 内容）另把行显式写成 minmax(0, 1fr)
 // （裁定 R-P16）——这是冗余保险：两个网格项都带 min-h-0 时，隐式 auto 行在 Chromium 里同样被钳在容器高度
 // （2026-12-03 真机探针实测，两种写法读数相同）；显式写上是为了日后哪个网格项丢了 min-h-0 时，行不会按
-// 内容撑高、溢出被 Dialog body 的 overflow-hidden 裁掉。目录与名牌区各自 min-h-0 overflow-y-auto，说明条与
-// 页脚说明行 shrink-0 常驻；内容超高时只有所在区域内滚。MCP / 技能页签没有网格：内容区（role=tabpanel）
-// 自己 min-h-0 flex-1，名牌区同样内滚——切页签时面板高度不变。
+// 内容撑高、溢出被 Dialog body 的 overflow-hidden 裁掉。目录与名牌区各自 min-h-0 max-h-max flex-1 overflow-y-auto
+// （max-h-max + flex-1：放得下时高度贴内容、说明条紧随其后不被推离，放不下时给说明条让位）；说明条与页脚说明行
+// 常驻，但说明条也是可收缩的纵向 flex 容器（flex min-h-0 flex-col）——比可用高度还高时收进可用高度、只有说明正文
+// 内滚（标题 / 风险 / 附加行 shrink-0；不整条内滚是保住「⚠ 风险」行常驻），不再溢出压住页脚（2026-12-08 修复：
+// bash 说明加长后在常见窗口尺寸暴露；真 Chromium 九情形最小复现 + 真机验收证明「放得下时逐像素不变」）。
+// MCP / 技能页签没有网格：内容区（role=tabpanel）自己 min-h-0 flex-1，名牌区同样内滚——切页签时面板高度不变。
 // 名牌滚动区四周留 6px（p-1.5）：「+」徽标外凸 6px、键盘焦点环在名牌外占 4px，滚动容器会把溢出裁掉。
 // 说明条的悬停目标：名牌外包一层 <span class="flex">（ChipSlot），悬停 / 聚焦监听挂在生成盒子的元素上
 // （Task 4 修复轮的写法，回归锁在案）。注意这是稳健性约定、不是缺陷修复：真机探针实测 display: contents
@@ -404,7 +407,10 @@ function GroupRow({ head, children }: { head: ReactNode; children: ReactNode }):
   );
 }
 
-/** 说明条（内容区底部常驻）：图标 + 名称 + 标识（等宽右对齐）+ 说明 + 风险行 + 附加行（伴随 / 来源） */
+/**
+ * 说明条（内容区底部常驻，2026-12-08 起可收缩）：图标 + 名称 + 标识（等宽右对齐）+ 说明 + 风险行 + 附加行（伴随 / 来源）。
+ * 放不下时整条收进可用高度、只有说明正文内滚（标题 / 风险 / 附加行 shrink-0 常驻——整条内滚会把「⚠ 风险」卷出可视区）。
+ */
 interface StripProps {
   icon: ReactNode;
   label: string;
@@ -418,21 +424,21 @@ function Strip({ icon, label, code, description, riskNote, foot }: StripProps): 
   return (
     <div
       data-testid="capability-strip"
-      className="shrink-0 rounded-md border border-subtle bg-surface-1 px-2.5 py-2"
+      className="flex min-h-0 flex-col rounded-md border border-subtle bg-surface-1 px-2.5 py-2"
     >
-      <div className="flex items-center gap-1.5 text-[12.5px] text-primary">
+      <div className="flex shrink-0 items-center gap-1.5 text-[12.5px] text-primary">
         {icon}
         <b className="font-medium">{label}</b>
         <code className="ml-auto font-mono text-[11px] text-tertiary">{code}</code>
       </div>
-      {description && <p className="mt-1 text-xs leading-[1.55] text-secondary">{description}</p>}
+      {description && <p className="mt-1 min-h-0 overflow-y-auto text-xs leading-[1.55] text-secondary">{description}</p>}
       {riskNote && (
-        <div className="mt-1 flex items-center gap-1 text-[11.5px] text-status-warning">
+        <div className="mt-1 flex shrink-0 items-center gap-1 text-[11.5px] text-status-warning">
           <TriangleAlert size={12} strokeWidth={1.75} aria-hidden className="shrink-0" />
           风险：{riskNote}
         </div>
       )}
-      {foot && <div className="mt-1 text-[11.5px] text-tertiary">{foot}</div>}
+      {foot && <div className="mt-1 shrink-0 text-[11.5px] text-tertiary">{foot}</div>}
     </div>
   );
 }
@@ -917,7 +923,7 @@ function ToolsTab({ panel, model, directory, baseId }: ToolsTabProps): JSX.Eleme
             <p className="shrink-0 px-1.5 py-2 text-xs text-tertiary">{TAB_EMPTY_COPY.tools.noMatch}</p>
           ) : (
             <>
-              <div className="min-h-0 overflow-y-auto">
+              <div className="min-h-0 max-h-max flex-1 overflow-y-auto">
                 <div className="flex flex-col gap-3 p-1.5">
                   {sections.map((section) => (
                     <GroupRow
@@ -941,7 +947,7 @@ function ToolsTab({ panel, model, directory, baseId }: ToolsTabProps): JSX.Eleme
               selectedGroup,
               `${selectedGroup.rows.length} 个工具 · 已启用 ${checkedRowCount(selectedGroup, selectedSet, pluginCheckedSet)}`,
             )}
-            <div className="min-h-0 overflow-y-auto">
+            <div className="min-h-0 max-h-max flex-1 overflow-y-auto">
               {singleRows.length > 0 ? (
                 <div className="flex flex-wrap gap-1.5 p-1.5">
                   {renderChips({ group: selectedGroup, rows: singleRows })}
@@ -1078,7 +1084,7 @@ function ResourceTab({ panel, kind, candidates, query }: ResourceTabProps): JSX.
       {emptyText !== null && <p className="shrink-0 px-1.5 py-2 text-xs text-tertiary">{emptyText}</p>}
       {sections.length > 0 && (
         <>
-          <div className="min-h-0 overflow-y-auto">
+          <div className="min-h-0 max-h-max flex-1 overflow-y-auto">
             <div className="flex flex-col gap-3 p-1.5">
               {sections.map(({ group, rows }) => (
                 <GroupRow
