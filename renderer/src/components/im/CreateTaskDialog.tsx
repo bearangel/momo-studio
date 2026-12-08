@@ -177,10 +177,12 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
   const [targetKind, setTargetKind] = useState<TargetKind>('none');
   const [targetTeamId, setTargetTeamId] = useState('');
   const [targetSessionId, setTargetSessionId] = useState('');
-  // 循环规则 cron 化（Task 12）：唯一循环状态，只由 RecurrenceField 的 onChange 写入
-  //（value 恒 null——新建没有既存规则；组件只在挂载时读 value，弹窗每次打开即重新挂载）。
+  // 循环规则 cron 化（Task 12）：唯一循环状态，只由 RecurrenceField 的 onChange 写入。
   // 不能在打开的重置 effect 里再写——组件与弹窗在同一次提交里挂载，子组件的挂载回调
-  // 先于父组件的 effect 执行，先写入的值会被随后执行的重置覆盖；关闭时清零（见下方 effect）
+  // 先于父组件的 effect 执行，先写入的值会被随后执行的重置覆盖；关闭时清零（见下方 effect）。
+  // value 传 recurrence.rule（2026-12-08 控制会话裁定 2）：打开时它刚被清零、等价于 null
+  //（新建没有既存规则）；单任务 ↔ 批量往返字段重挂时把用户上一次回传的规则传回去，
+  // 合法的选择原样恢复——不完整 / 非法的选择规则为 null，回来是「不重复」，可接受
   const [recurrence, setRecurrence] = useState<{ rule: string | null; error: string | null }>({
     rule: null,
     error: null,
@@ -510,6 +512,12 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
     onClose();
   };
 
+  // 循环规则报错只拦「载荷带 recurrenceRule」的提交路径（2026-12-08 控制会话裁定 1）：
+  // 建载荷的代码里只有 submitSingleLocal（单任务 × 本机）带该字段；批量与外派
+  // （submitBatch / submitSingleRemote）不带，字段卸载后的报错残值不波及它们
+  const recurrenceErrorBlocksSubmit =
+    mode === 'single' && !(remoteRouting && routingAvailable) && recurrence.error !== null;
+
   const handleSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
     if (submitting) return;
@@ -523,7 +531,7 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
       }
       return;
     }
-    if (!title.trim() || targetMissing || recurrence.error !== null) return;
+    if (!title.trim() || targetMissing || recurrenceErrorBlocksSubmit) return;
     setSubmitting(true);
     try {
       if (remoteRouting && routingAvailable) {
@@ -539,7 +547,7 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
   const canSubmit =
     (mode === 'batch' ? batchCount > 0 && !delegationTeamMissing : Boolean(title.trim()) && !targetMissing) &&
     !peerTargetUnbound &&
-    recurrence.error === null;
+    !recurrenceErrorBlocksSubmit;
   const submitLabel =
     mode === 'batch' && batchCount > 0 ? `创建 ${batchCount} 个任务` : '创建任务';
 
@@ -883,9 +891,10 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
                   <option value="high">高</option>
                 </Select>
                 {/* 循环规则（Task 12）：六段式 RecurrenceField 取代旧下拉 + 零散输入；
-                    位置紧接优先级之后（定值 V04）。新建没有既存规则，value 恒 null；
+                    位置紧接优先级之后（定值 V04）。value 传 recurrence.rule（裁定 2）——
+                    打开时刚清零等价 null，切模式回来把上一次的规则传回去恢复选择；
                     onChange 经 setRecurrenceLinked 顺带做验收联动（V47） */}
-                <RecurrenceField value={null} onChange={setRecurrenceLinked} />
+                <RecurrenceField value={recurrence.rule} onChange={setRecurrenceLinked} />
                 <div className="flex flex-col gap-1">
                   <Input
                     label="计划开始"

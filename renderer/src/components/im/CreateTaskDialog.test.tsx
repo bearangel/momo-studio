@@ -493,6 +493,41 @@ describe('CreateTaskDialog', () => {
     expect(screen.getByRole('radio', { name: /^人工验收（交付型任务）/ })).toBeChecked();
   });
 
+  // ── 2026-12-08 控制会话裁定 1 / 2（评审反馈修复）────────────────────────────
+
+  // 裁定 1：报错只拦「载荷带 recurrenceRule」的提交路径（单任务 × 本机 → submitSingleLocal）；
+  // 批量 / 外派不带该字段，字段卸载后的报错残值不波及它们
+  it('单任务下循环规则报错 → 切批量后创建按钮可用（批量不带 recurrenceRule）', () => {
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
+    fireEvent.change(screen.getByLabelText('标题*'), { target: { value: '轮询' } });
+    fireEvent.click(screen.getByRole('radio', { name: '间隔' }));
+    // 间隔数值缺省 0 → 规则报错，载荷带 recurrenceRule 的本机单任务创建按钮禁用
+    expect(screen.getByRole('button', { name: '创建任务' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('radio', { name: '批量' }));
+    fireEvent.change(screen.getByLabelText(/批量任务书/), { target: { value: '行一' } });
+    expect(screen.getByRole('button', { name: '创建 1 个任务' })).toBeEnabled();
+  });
+
+  // 裁定 2：value 传 recurrence.rule——切模式回来字段重挂，把用户上一次回传的规则传回去，
+  // 合法的选择原样恢复（旧实现在这个往返里也保留选择）
+  it('单任务点出合法规则 → 切批量再切回：每天仍选中、9 点仍是按下态，载荷规则不变', async () => {
+    const onCreated = vi.fn();
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={onCreated} workspaceId="ws1" />);
+    fireEvent.click(screen.getByRole('radio', { name: '每天' }));
+    fireEvent.click(screen.getByRole('button', { name: '9 点' }));
+    fireEvent.click(screen.getByRole('button', { name: '0 分' }));
+    fireEvent.click(screen.getByRole('radio', { name: '批量' }));
+    fireEvent.click(screen.getByRole('radio', { name: '单任务' }));
+    expect(screen.getByRole('radio', { name: '每天' })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByRole('button', { name: '9 点' })).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.change(screen.getByLabelText('标题*'), { target: { value: '恢复选择' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建任务' }));
+    await waitFor(() => expect(onCreated).toHaveBeenCalled());
+    expect(mockTaskCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ recurrenceRule: 'cron:0 9 * * *' }),
+    );
+  });
+
   it('团队目标未选时禁用创建按钮，选中后恢复', async () => {
     render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
     fireEvent.change(screen.getByLabelText('标题*'), { target: { value: '等团队' } });
