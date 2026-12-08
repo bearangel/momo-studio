@@ -1,6 +1,6 @@
 # 循环规则改用 cron 并提供可视化设置（2026-12-07）设计
 
-> 状态：**已实施（2026-12-08）**（2026-12-07 头脑风暴定稿；同日经独立评审一轮，负责人确认 U5 / U6 并批准设计。分支 `feat/cron-recurrence`，提交范围 `1a202d50` … `de949dfa`；真机验收报告 `.omo/qa-reports/2026-12-07-cron-recurrence/report.md`〔gitignored，在 worktree 里〕，消费面矩阵 `.omo/feature-matrices/2026-12-07-cron-recurrence.md`。执行中对本稿的偏离与细化见附录 D，R-P1–R-P16）。
+> 状态：**已实施（2026-12-08）**（2026-12-07 头脑风暴定稿；同日经独立评审一轮，负责人确认 U5 / U6 并批准设计。分支 `feat/cron-recurrence`，提交范围 `1a202d50` … `d29532b7`（代码与用例；其后为文档提交）；真机验收报告 `.omo/qa-reports/2026-12-07-cron-recurrence/report.md`〔gitignored，在 worktree 里〕，消费面矩阵 `.omo/feature-matrices/2026-12-07-cron-recurrence.md`。执行中对本稿的偏离与细化见附录 D，R-P1–R-P16）。
 > 上游：`docs/specs/2026-09-07-task-execution-runtime-design.md` §7（循环任务）与决策 D5（「不做 cron」）。本稿落地后 D5 失效、§7 就地加注；任务生命周期的写路径红线（状态只经 `lifecycle-runs.ts`）不动。
 > 排法草图（负责人已看，选定方案 A）：浏览器草图稿 `.superpowers/brainstorm/50818-1796642935/content/schedule-builder-layout.html`（gitignored，只看结构）。**正式视觉稿已按预览门禁出齐并经负责人 2026-12-08 确认**（真实 token、明暗双主题 HTML 稿落 `.omo/previews/2026-12-07-cron-recurrence.html`；定值清单见 `.superpowers/sdd/2026-12-07-cron-recurrence/preview-values.md`）。
 
