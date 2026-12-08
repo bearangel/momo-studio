@@ -165,6 +165,50 @@ describe('EditTaskDialog 循环规则（RecurrenceField 接入，Task 12）', ()
     const patch = mockApi.task.update.mock.calls[0]![1] as { recurrenceRule: string | null };
     expect(patch.recurrenceRule).toBeNull();
   });
+
+  // V44 / V45（编辑侧）：带 cron 规则打开即显示；选回不重复（rule 为 null）后消失
+  it('计划开始说明行：带 cron 规则打开即显示，选回不重复后消失', async () => {
+    renderDialog(makeTask({ status: 'draft', recurrenceRule: 'cron:0 9 * * *' }));
+    await screen.findByText('编辑任务 #T-001');
+    expect(screen.getByText('留空：带时间点规则的任务，启动后等到下一个时间点再跑')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('radio', { name: '不重复' }));
+    expect(screen.queryByText('留空：带时间点规则的任务，启动后等到下一个时间点再跑')).not.toBeInTheDocument();
+  });
+
+  // 重新打开另一条任务按新快照回填：value 传打开瞬间的 task.recurrenceRule（组件只在
+  // 挂载时读），关闭即卸载、换任务重开即按 B 的规则重建模型
+  it('重新打开另一条任务按新快照回填：规则 A 关闭后换规则 B 打开，界面是 B 的回填', async () => {
+    const taskA = makeTask({ status: 'draft', recurrenceRule: 'cron:0 9 * * *' });
+    const { rerender } = render(
+      <EditTaskDialog open onClose={() => {}} onSaved={() => {}} task={taskA} workspaceId="ws-1" />,
+    );
+    await screen.findByText('编辑任务 #T-001');
+    expect(screen.getByRole('radio', { name: '每天' })).toHaveAttribute('aria-checked', 'true');
+    rerender(<EditTaskDialog open={false} onClose={() => {}} onSaved={() => {}} task={taskA} workspaceId="ws-1" />);
+    rerender(
+      <EditTaskDialog
+        open
+        onClose={() => {}}
+        onSaved={() => {}}
+        task={makeTask({ status: 'draft', recurrenceRule: 'cron:0 8-18/2 * * 1-5' })}
+        workspaceId="ws-1"
+      />,
+    );
+    expect(screen.getByRole('radio', { name: '每周' })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByLabelText('在时间段内重复')).toBeChecked();
+    expect((screen.getByLabelText('起始时间') as HTMLInputElement).value).toBe('08:00');
+    expect((screen.getByLabelText('结束时间') as HTMLInputElement).value).toBe('18:00');
+  });
+
+  // handleSubmit 的报错守卫是按钮禁用之外的另一道：程序化提交（fireEvent.submit）绕过
+  // 按钮也不能把报错状态下的任务规则清空
+  it('规则报错时程序化提交（fireEvent.submit）不发 task.update（按钮禁用之外的守卫）', async () => {
+    renderDialog(makeTask({ status: 'draft', recurrenceRule: '???' }));
+    await screen.findByRole('alert');
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+    fireEvent.submit(screen.getByRole('button', { name: '保存' }).closest('form')!);
+    expect(mockApi.task.update).not.toHaveBeenCalled();
+  });
 });
 
 // K8 回归锁：预填是打开瞬间的快照语义——父组件（TaskDetailPanel）5s 轮询

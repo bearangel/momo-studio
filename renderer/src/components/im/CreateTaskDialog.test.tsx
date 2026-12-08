@@ -528,6 +528,98 @@ describe('CreateTaskDialog', () => {
     );
   });
 
+  // ── 评审后补锁（2026-12-08 评审结论）────────────────────────────
+
+  // 关闭清零回归锁：value={recurrence.rule} 之后，关闭清零 effect 是唯一防止上一次会话的
+  // 规则漏进下一次「新建任务」的闸——漏进去的规则还会经联动把验收方式带成自动
+  it('关闭清零：点出合法规则后关闭重开 → 不重复 + 人工验收，载荷规则为 null', async () => {
+    const onCreated = vi.fn();
+    const { rerender } = render(
+      <CreateTaskDialog open onClose={() => {}} onCreated={onCreated} workspaceId="ws1" />,
+    );
+    fireEvent.click(screen.getByRole('radio', { name: '每天' }));
+    fireEvent.click(screen.getByRole('button', { name: '9 点' }));
+    fireEvent.click(screen.getByRole('button', { name: '0 分' }));
+    // 联动随之选中自动验收（泄漏路径的放大器）
+    expect(screen.getByRole('radio', { name: /^自动验收（循环 \/ 巡检任务推荐）/ })).toBeChecked();
+    // 关闭（open false → 关闭清零）→ 重新打开（字段重挂载、按新值回调）
+    rerender(<CreateTaskDialog open={false} onClose={() => {}} onCreated={onCreated} workspaceId="ws1" />);
+    rerender(<CreateTaskDialog open onClose={() => {}} onCreated={onCreated} workspaceId="ws1" />);
+    expect(screen.getByRole('radio', { name: '不重复' })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByRole('radio', { name: /^人工验收（交付型任务）/ })).toBeChecked();
+    fireEvent.change(screen.getByLabelText('标题*'), { target: { value: '重开后的任务' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建任务' }));
+    await waitFor(() => expect(onCreated).toHaveBeenCalled());
+    expect(mockTaskCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ recurrenceRule: null }),
+    );
+  });
+
+  // 存量问题修复锁：acceptancePolicy / policyTouched 原本从不重置——用户显式选过一次后
+  // 「动过」标记跨开合常驻，下一次打开联动永久失效（本弹窗的验收联动正建在它上面）
+  it('验收方式随关闭清零：显式选人工 → 关闭重开 → 选带时间的规则 → 联动回自动', async () => {
+    const { rerender } = render(
+      <CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />,
+    );
+    // 显式选「人工验收」→ 动过标记；此刻点出规则联动不覆盖，仍是人工。
+    // 点击已选中的单选不触发 onChange（值没变）——先点自动制造一次真实选择事件，
+    // 再落回人工，标记才算立起来
+    fireEvent.click(screen.getByRole('radio', { name: /^自动验收（循环 \/ 巡检任务推荐）/ }));
+    fireEvent.click(screen.getByRole('radio', { name: /^人工验收（交付型任务）/ }));
+    fireEvent.click(screen.getByRole('radio', { name: '每天' }));
+    fireEvent.click(screen.getByRole('button', { name: '9 点' }));
+    fireEvent.click(screen.getByRole('button', { name: '0 分' }));
+    expect(screen.getByRole('radio', { name: /^人工验收（交付型任务）/ })).toBeChecked();
+    // 关闭 → 重开：动过标记随关闭清掉，联动恢复工作
+    rerender(<CreateTaskDialog open={false} onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
+    rerender(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
+    fireEvent.click(screen.getByRole('radio', { name: '每天' }));
+    fireEvent.click(screen.getByRole('button', { name: '9 点' }));
+    fireEvent.click(screen.getByRole('button', { name: '0 分' }));
+    expect(screen.getByRole('radio', { name: /^自动验收（循环 \/ 巡检任务推荐）/ })).toBeChecked();
+  });
+
+  // V44 / V45 说明行显示条件：当前规则是 cron: 时间点规则才显示——不重复（null）、
+  // 间隔（every: 前缀）、报错（rule 为 null）都不显示
+  it('计划开始说明行：不重复时不显示', () => {
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
+    expect(screen.queryByText('留空：带时间点规则的任务，启动后等到下一个时间点再跑')).not.toBeInTheDocument();
+  });
+
+  it('计划开始说明行：间隔模式（每 30 分钟）不显示', () => {
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
+    fireEvent.click(screen.getByRole('radio', { name: '间隔' }));
+    fireEvent.change(screen.getByLabelText('间隔数值'), { target: { value: '30' } });
+    expect(screen.queryByText('留空：带时间点规则的任务，启动后等到下一个时间点再跑')).not.toBeInTheDocument();
+  });
+
+  it('计划开始说明行：每天选完时间后显示，规则改成报错后消失', () => {
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
+    fireEvent.click(screen.getByRole('radio', { name: '每天' }));
+    fireEvent.click(screen.getByRole('button', { name: '9 点' }));
+    fireEvent.click(screen.getByRole('button', { name: '0 分' }));
+    expect(screen.getByText('留空：带时间点规则的任务，启动后等到下一个时间点再跑')).toBeInTheDocument();
+    // 改成非法自定义（小时 25 越界）→ 规则回传 null → 说明行消失
+    fireEvent.click(screen.getByRole('radio', { name: '自定义' }));
+    fireEvent.change(screen.getByLabelText('Cron 表达式'), { target: { value: '0 25 * * *' } });
+    expect(screen.queryByText('留空：带时间点规则的任务，启动后等到下一个时间点再跑')).not.toBeInTheDocument();
+  });
+
+  // 裁定 1 的另一半：外派路径（submitSingleRemote 不带 recurrenceRule）同样不被残值报错禁用
+  //（已有的那条只覆盖切批量）
+  it('单任务下循环规则报错 → 切外派（组内调度）后创建按钮可用', async () => {
+    render(
+      <CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" workspaceName="dev-ws" />,
+    );
+    fireEvent.change(screen.getByLabelText('标题*'), { target: { value: '外派轮询' } });
+    // 本机（缺省路由）：间隔缺省 0 → 规则报错 → 载荷带 recurrenceRule 的本机单任务禁用
+    fireEvent.click(screen.getByRole('radio', { name: '间隔' }));
+    expect(screen.getByRole('button', { name: '创建任务' })).toBeDisabled();
+    // 切外派组内调度 → 该提交路径不带 recurrenceRule → 按钮恢复可用
+    fireEvent.click(await screen.findByRole('radio', { name: '组内调度' }));
+    expect(screen.getByRole('button', { name: '创建任务' })).toBeEnabled();
+  });
+
   it('团队目标未选时禁用创建按钮，选中后恢复', async () => {
     render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
     fireEvent.change(screen.getByLabelText('标题*'), { target: { value: '等团队' } });

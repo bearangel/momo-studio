@@ -310,10 +310,18 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
 
   // 关闭清零：recurrence 只由组件 onChange 写入（打开的重置 effect 不碰它）；弹窗关闭即
   // 卸载（!open 时 return null），重新打开组件重挂载、回调按初值重来——这里清掉的是
-  // 关闭瞬间的残值，不跨开合泄漏
+  // 关闭瞬间的残值，不跨开合泄漏。value={recurrence.rule} 之后这道清零是唯一防止上一次
+  // 会话的规则漏进下一次「新建任务」的闸。
+  // 打开的重置 effect 中途重跑（依赖 preset / defaultGroupId 等变化）时，标题、路由、模式
+  // 都回缺省，唯独循环规则保留——这是有意的：它只由组件回调写、只在关闭时清。
+  // acceptancePolicy / policyTouched 一并清（评审补锁，存量问题）：两者原本从不重置，
+  // 用户显式选过一次后「动过」标记跨开合常驻，下一次打开联动永久失效——本弹窗的验收
+  // 联动正建在它上面
   useEffect(() => {
     if (open) return;
     setRecurrence({ rule: null, error: null });
+    setAcceptancePolicy('manual');
+    setPolicyTouched(false);
   }, [open]);
 
   // M5.3 成员覆盖预检数据面（spec §5.4 本地零 hub RPC）：外派单任务 × 团队协作 ×
