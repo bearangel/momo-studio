@@ -511,20 +511,13 @@ export async function readBackground(
   if (!cmd) {
     return `后台命令 ${bgId} 不存在：编号只在启动它的那一回合内有效。跨回合要看保留服务的日志，用 bash 读它的日志路径`;
   }
-  const limit = bgReadLimitReached(cmd);
-  if (limit !== null) {
-    // 文案由常量拼（上限数字与 background-tasks.ts 一份真相源）；按形态给出路——
-    // 显式后台读它的日志目录、退出状态看 process_list；到点转后台的没有落盘日志
-    const tail = cmd.mode === 'explicit'
-      ? `。后续输出可以用 bash 读它的日志目录（${cmd.logDir ?? bgLogDir(bgId)}）下的 out.log / err.log；退出状态还能从 process_list 的状态行看到`
-      : '。到点转后台的命令没有落盘日志，此后取不到它的退出码与后续输出';
-    return `后台命令 ${bgId}：已达到这条命令的等待上限，不再读取（累计等待 ${BG_WAIT_BUDGET_MS / 60_000} 分钟或读取 ${BG_READ_COUNT_MAX} 次）${tail}`;
-  }
-
   // 显式后台没有管道：启动进程一退出 close 就到，进程组的死亡没有事件可等——
   // 「已结束」只能在读取时判（设计 §6.1）：shell-exited 状态下探进程组，
-  // 组空（pgid 缺失视作不在）即落成 ended。进等待循环前探一次（已死的命令
-  // 免等）、循环每轮探一次（等待期间死掉的即刻返回）、循环后再探一次兜底。
+  // 组空（pgid 缺失视作不在）即落成 ended。定义与第一次调用放在读取上限判断
+  // 之前（补充修复 2026-12-08）：到上限的读取也先把状态落准再返回——否则
+  // process_list 的状态行对到上限的显式后台命令永远停在「启动它的命令已退出…」。
+  // 进等待循环前探一次（已死的命令免等）、循环每轮探一次（等待期间死掉的即刻
+  // 返回）、循环后再探一次兜底。
   const settleExplicitEnded = (): void => {
     if (cmd.mode !== 'explicit' || cmd.status !== 'shell-exited') return;
     if (cmd.pgid === null || !groupAlive(cmd.pgid)) {
@@ -533,6 +526,18 @@ export async function readBackground(
     }
   };
   settleExplicitEnded();
+
+  const limit = bgReadLimitReached(cmd);
+  if (limit !== null) {
+    // 文案由常量拼（上限数字与 background-tasks.ts 一份真相源）；先给此刻的真实
+    // 状态（bgStatusLabel——上一步刚把显式后台的状态落准），再按事实给出路：
+    // 显式后台读它的日志目录、到点转后台的没有落盘日志；两种形态都不承诺
+    // 「process_list 能看到退出状态」——状态已经直接写进前缀
+    const tail = cmd.mode === 'explicit'
+      ? `。后续输出可以用 bash 读它的日志目录（${cmd.logDir ?? bgLogDir(bgId)}）下的 out.log / err.log；进程是否还在用 process_list 看。`
+      : '。到点转后台的命令没有落盘日志，此后读不到它的新输出；进程是否还在用 process_list 看。';
+    return `后台命令 ${bgId}：已达到这条命令的等待上限，不再读取（累计等待 ${BG_WAIT_BUDGET_MS / 60_000} 分钟或读取 ${BG_READ_COUNT_MAX} 次）。它此刻的状态：${bgStatusLabel(cmd)}${tail}`;
+  }
 
   // 等待：直到 waitMs 用尽 / 任一条流有未读输出 / 读日志出错 / 命令结束 / abort。
   // 读日志的 fs 错误（评审修复 2026-12-08）：EACCES / EIO 等不再被吞成「没有新

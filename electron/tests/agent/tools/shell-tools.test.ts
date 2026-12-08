@@ -28,6 +28,7 @@ import { WRITE_BLOCKED_HINT } from '../../../src/main/agent/tools/sandbox-write-
 import {
   findBgCommand,
   takeBgCommands,
+  bgStatusLabel,
   BG_WAIT_BUDGET_MS,
   BG_READ_COUNT_MAX,
 } from '../../../src/main/agent/tools/background-tasks';
@@ -223,32 +224,47 @@ describe('bash 到点转后台与读取', () => {
     expect(last).toContain('不会自行结束的服务');
   }, 10_000);
 
-  it('到上限的读取立即返回并说明（文案由常量拼，两种形态各有出路）', async () => {
+  it('到上限的读取先把显式后台的状态落准再返回（前缀带此刻状态，两种形态整句锁）', async () => {
     const tools = new ShellTools();
-    const bgId = bgIdOf(await tools.execute('bash', { command: 'sleep 3', timeoutMs: 1000 }, ctx));
+    // 到点转后台：命令还在跑（sleep 30）→ 状态行「运行中」；整句 toBe（冻结时钟定秒数）
+    const bgId = bgIdOf(await tools.execute('bash', { command: 'sleep 30', timeoutMs: 1000 }, ctx));
     const cmd = findBgCommand(bgId, ctx.streamSessionId)!;
     cmd.totalWaitedMs = BG_WAIT_BUDGET_MS;
-    const startedAt = Date.now();
-    // 到点转后台：整句 toBe（出路 = 此后取不到退出码与后续输出）
-    expect(await read(tools, bgId, 5000)).toBe(
-      `后台命令 ${bgId}：已达到这条命令的等待上限，不再读取（累计等待 60 分钟或读取 300 次）。到点转后台的命令没有落盘日志，此后取不到它的退出码与后续输出`,
-    );
-    expect(Date.now() - startedAt).toBeLessThan(1000); // 立即返回，不等满 waitMs
-    cmd.totalWaitedMs = 0;
-    cmd.readCount = BG_READ_COUNT_MAX;
-    expect(await read(tools, bgId)).toContain('等待上限');
-    // 显式后台：整句 toBe（出路 = bash 读日志目录 + process_list 看退出状态）
-    const r = await tools.execute('bash', { command: 'sleep 30', run_in_background: true }, ctx);
+    const autoNow = cmd.startedAt + 125_000;
+    const autoSpy = vi.spyOn(Date, 'now').mockReturnValue(autoNow);
+    try {
+      const startedAt = Date.now();
+      // 到点转后台：整句 toBe（此刻状态 + 出路 = 没有落盘日志、进程是否还在用 process_list 看）
+      expect(await read(tools, bgId, 5000)).toBe(
+        `后台命令 ${bgId}：已达到这条命令的等待上限，不再读取（累计等待 60 分钟或读取 300 次）。它此刻的状态：运行中（已运行 125s）。到点转后台的命令没有落盘日志，此后读不到它的新输出；进程是否还在用 process_list 看。`,
+      );
+      expect(Date.now() - startedAt).toBeLessThan(1000); // 立即返回，不等满 waitMs
+    } finally {
+      autoSpy.mockRestore();
+      try { process.kill(-cmd.pgid!, 'SIGKILL'); } catch { /* 已退出 */ }
+    }
+    // 显式后台：等命令自然结束（bash 退出后状态停 shell-exited、组死）→ 再推到上限读取。
+    // 修复点：到上限的返回之前也先做一次结束探测——状态落成 ended，process_list 的
+    // 状态行对到上限的命令仍然真实（不再永远停在「启动它的命令已退出…」）
+    const r = await tools.execute('bash', { command: 'sleep 3', run_in_background: true }, ctx);
     const exBgId = bgIdOf(r);
     const exCmd = findBgCommand(exBgId, ctx.streamSessionId)!;
-    exCmd.totalWaitedMs = BG_WAIT_BUDGET_MS;
-    expect(await read(tools, exBgId)).toBe(
-      `后台命令 ${exBgId}：已达到这条命令的等待上限，不再读取（累计等待 60 分钟或读取 300 次）。后续输出可以用 bash 读它的日志目录（${exCmd.logDir}）下的 out.log / err.log；退出状态还能从 process_list 的状态行看到`,
-    );
-    // 进程组与日志目录手动收尾（上限后不再读取，等不得它自然结束）
-    try { process.kill(-exCmd.pgid!, 'SIGKILL'); } catch { /* 已退出 */ }
-    fs.rmSync(exCmd.logDir!, { recursive: true, force: true });
-  }, 10_000);
+    await vi.waitFor(() => expect(exCmd.status).toBe('shell-exited'), { timeout: 8000 });
+    exCmd.readCount = BG_READ_COUNT_MAX;
+    const exNow = exCmd.startedAt + 125_000;
+    const exSpy = vi.spyOn(Date, 'now').mockReturnValue(exNow);
+    try {
+      expect(await read(tools, exBgId)).toBe(
+        `后台命令 ${exBgId}：已达到这条命令的等待上限，不再读取（累计等待 60 分钟或读取 300 次）。它此刻的状态：已结束（exit_code: 0，运行 125s）。后续输出可以用 bash 读它的日志目录（${exCmd.logDir}）下的 out.log / err.log；进程是否还在用 process_list 看。`,
+      );
+      // 状态已落准：process_list 的状态行（executeList 直接调 bgStatusLabel）对它显示「已结束」
+      expect(exCmd.status).toBe('ended');
+      expect(bgStatusLabel(exCmd)).toContain('已结束');
+    } finally {
+      exSpy.mockRestore();
+      fs.rmSync(exCmd.logDir!, { recursive: true, force: true });
+    }
+  }, 15_000);
 
   it('参数校验', async () => {
     const tools = new ShellTools();
