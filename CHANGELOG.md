@@ -6,6 +6,33 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — bash 长命令转后台
+
+依据 spec `docs/specs/2026-12-07-bash-background-tasks-design.md`（取舍一句话：**「到点不杀，转后台——一条命令可以活得比一次调用久；一套服务要活得比一个回合久，靠保留」**——启动脚本、几分钟的测试脚本、起了不返回的服务，到 30 秒不再连进程组一起强杀；要跨回合的服务必须用显式后台启动并 `process_keep` 保留，否则回合结束照旧回收）与 `docs/plans/2026-12-07-bash-background-tasks.md`。**本条目记分支 `feat/bash-background-tasks` 的全部产出**（起点 `fcc79462`；代码与用例的首末提交 `5987c9f7` … `c91c368e`）。实施期修订见设计附录 C（C1–C13），已知限制见其 §9；消费面矩阵 `.omo/feature-matrices/2026-12-07-bash-background-tasks.md`（gitignored）。最终代码 `c91c368e` 上的全量门禁：typecheck / lint 0 错误（本分支新增 / 修改的 10 个 electron 测试文件手工 eslint 同为 0 错误）；electron 744 文件 / 8045 用例（8035 通过 / 10 条平台条件跳过）、renderer 296 文件 / 4637 用例——较分支起点 `fcc79462` 的基线（electron 738 文件 / 7963 用例、renderer 296 文件 / 4635 用例）净增 electron 6 文件 / 82 用例（6 个新测试文件 65 条，其余 17 条落在既有文件的改动里）、renderer 2 用例；两个 workspace 依次各跑一遍取数，真实库 `~/.momo-studio/state.db*` 的修改时间全量前后一致。真机验收（设计 §8 的 A1–A5）待任务 12。
+
+### 判定与契约
+- **不新增工具名，三种调用形态同名 `bash`**（`2ee1bdba` / `2400680e`）：启动命令（`command`）、显式后台（`run_in_background: true`）、读取（`bgId` [+ `waitMs`]）。授权面、可见面、工具目录、能力面板、预置清单全部不动——存量 agent 不重新保存即获得新形态；`inputSchema` 不再带 `required`（`ecb79276`，C10）——`command` 与 `bgId` 二选一、没有无条件必填的参数，缺参 / 同传 / 读取形态多带参数由工具自己做中文报错。
+- **后台命令表与循环检测的豁免谓词**（`234884e6`）：新叶子模块 `tools/background-tasks.ts`——按 `streamSessionId` 归属的后台命令表、豁免谓词 `isExemptBgReadCall`（`bash` + `bgId` + `waitMs > 0` + 命令未结束 + 未到上限 + 上一次读取有进展或确实等过至少 1 秒）、`groupAlive`、`bgStatusLabel`、流收尾清理 `disposeBgCommands`；读取自己的两道上限——每条后台命令每回合累计等待 60 分钟、读取 300 次，到上限后立即返回并计入循环检测。
+- **读取契约**（`a5a1672f`；`ff259d4c`）：新叶子模块 `tools/background-output.ts`——管道尾缓冲与日志文件游标对外同一个 `BgStream`；`hasUnread()` / `hasMore` 只在还有可交付的完整字符时为 true（只剩残缺尾字节时 false），「有没有新输出」一律问 `hasUnread()`，空读取不等于没有未读；单次交付各 10KB；尾缓冲每条流 256K 码元（C4），超出丢最旧并计数、读取时生成丢弃说明（C5）；日志文件被清零后游标复位并注明。
+
+### 生效层（主进程与运行时子进程）
+- **到点转后台**（`2ee1bdba`）：前台等待到点不再 `killProcessGroup()`，登记后台命令、返回编号与当前输出；转后台时把前台收集器当时的文本种进尾缓冲的检测窗口（`seedWindow`，C2）；转后台与 abort 路径同样清理沙箱临时 profile（`ecb79276`，C9）；短命令的返回文本逐字不变。
+- **显式后台**（`2400680e`；`fc3537b3`；`79bac038`）：stdout / stderr 用追加模式打开的日志文件描述符当 stdio（`<userData>/tmp/bash-bg/<编号>/out.log|err.log`），不依赖运行时子进程；1 秒启动握手窗口——启动就退出且进程组为空按前台结果返回（含写拦截检测）、起了服务自己返回则登记后台命令并注明「启动**它的**命令已退出」；「已结束」在等待循环的每一轮探进程组（C7）；启动脚本返回后保留 abort 监听——用户停止仍立即杀整组（C8）；日志目录独占创建、`EEXIST` 视为撞号换编号重建（C6）。
+- **结束时的写拦截检测**（`9b60278a`；`7ba849c9`）：只看命令的输出（两条流的检测窗口；累计输出含转后台之前已交付的部分）、不看命令文本（C1）；运行中的读取认出签名只在段尾追加提示、不上报、不杀进程；已结束后的第一次读取命中走与前台同一套 `runWriteGate`——放行后按启动它的那次调用的形态重启（新编号、新日志目录），首行注明「已获得授权并重新启动（原编号 …）」（C13）；`WRITE_WAIT_MAX_ROUNDS` 沿用。
+- **循环检测豁免接线与流收尾清理**（`cf8f1196`）：`runtime-entry.ts` 的两处签名统计先问豁免谓词，其余读取照常 3 次终止；豁免判定与收尾清理以 `ctx.streamSessionId` 为键（C11），清理挂在 `sendEndChunk` 最后并带兜底，删除未保留的显式后台日志目录。
+- **主进程日志清扫**（`5fcf22f0`；`cb7ea82c`）：`paths.ts` 新增 `resolveBashBgDir()`（主进程与运行时子进程两侧同算，R9）；启动时清空日志根目录；每秒滚动清扫、超过 1 MiB 的 `*.log` 清零，定时器 `unref`、回调整体兜底。
+- **工具说明与进程三件套**（`9ad7e63f`；`b48e63a5`）：`bash` 的说明改成三形态文案（到点转后台 / 显式后台 / 读取，三平台逐字锁随改）；`process_keep` 说明放宽——两类应保留（用户明确要求；本会话后续还要用的服务）并写明「要保留的服务请用 run_in_background 启动——前台启动（含到点转后台）保留之后不保证长期存活」；`process_list` 先列本回合的后台命令再列进程组信息。
+
+### 界面（渲染层）
+- **读取调用的摘要**（`c91c368e`）：`describe-tool-call.ts` 对带 `bgId`、不带 `command` 的调用显示「读取后台命令 <编号>」；无新组件、无布局与样式变化。
+
+### 前置冒烟与回归锁
+- **前置冒烟**（`5987c9f7`）：S0 沙箱内经继承的文件描述符写日志、S1 追加模式清零不留空洞，均在 macOS 真 `sandbox-exec` 上绿（结果已回填设计 §8；Linux 的 S0 未验证）。
+- 新增 electron 测试 6 个文件（`inherited-fd-log` / `bash-bg-logs` / `background-output` / `background-tasks` / `shell-background` / `runtime-loop-guard-bg-read`），既有 `shell-tools` / `shell-tools-abort` / `shell-tool-description` / `process-tools` 随改；renderer `describe-tool-call.test.ts` 新增读取摘要用例。前台短命令返回文本的既有用例全部保留。
+
+### 已知限制（详见设计 §9）
+- 到点转后台走管道、只保证回合内，保留之后不保证存活——要跨回合的服务必须用显式后台启动；Linux 上 bwrap 带 `--die-with-parent`，保留的服务活不过运行时子进程的回收，「经继承的文件描述符写日志」只在 macOS 上验证过；Windows 探不了进程组；显式后台已结束但未被读过时状态是 `shell-exited`、这一次读取豁免循环检测（每条至多一次）；远程会话面板不走 `describeToolCall`、读取调用显示参数摘录；其余见设计 §9（实施期追加 10–16）。
+
 ## [未发布] — 插件总闸覆盖插件智能体（附：资源库随工作空间切换）
 
 依据 spec `docs/specs/2026-12-05-plugin-master-switch-agents-design.md`（取舍一句话：**「保留但不可用——数据一行不动：一个判定函数、一道拉起总闸、各入口提前拒绝」**——插件在某个工作空间停用后，它自带的智能体在这个工作空间里不进任何「可选 / 可派发 / 可指派」的名单、不能启动、不被拉起，重新启用后原样恢复；成员关系、团队、任务、默认智能体设置一行不动。此前的缺口：10-21 设计只裁定了「停用后 MCP / 工具 / 技能失效」，没提插件自带的智能体——停用插件只是让它失去这些能力，agent 本体照常运行）与 `docs/plans/2026-12-05-plugin-master-switch-agents.md`。**本条目记分支 `feat/plugin-master-switch-agents` 的全部产出**（自 `8d8fa5ea` 起；代码与用例的首末提交 `3e8fd2e9` … `12ce6da6`）。实施期修订与勘误见设计附录 A（A1–A47），已知限制见其附录 B。**负责人的硬规则**（2026-12-06，界面预览确认时定，逐字）：「如果插件停用，所有选择类，包括 @、下拉、列表都不应该显示这个停用插件下的 agent、skill、mcp」——选择类界面一律不列已停用插件的智能体 / 技能 / MCP（不做成禁用项、不带标记），管理与展示面保留并标琥珀色「插件已停用」。最终代码 `12ce6da6`（整分支评审修复波之后）上的全量门禁：typecheck / lint 0 错误；electron 738 文件 / 7963 用例（10 条平台条件跳过）、renderer 296 文件 / 4622 用例（较基线 `main@6105bde2` 净增 electron 10 文件 / 197 用例、renderer 3 文件 / 162 用例）；真机验收（隔离实例 + CDP）42 个测试点 pass 37 / fail 2 / n-a 3（fail：D1 已修、D2 记已知限制）。

@@ -172,7 +172,7 @@ momo-studio 仓库
 |---|---|---|
 | 文件（8） | read_file / write_file / list_files / edit_file / mkdir / rm / mv / exists | edit_file str_replace 唯一匹配 |
 | 搜索（2） | grep / glob | 尊重 .gitignore（mtime 缓存）；50/200 条上限；>1MB 跳过 |
-| Shell（1） | bash | 命令黑名单（rm -rf /、mkfs、dd、fork bomb、关机、git commit…）；环境变量白名单（不传 key）；10KB 截断；30s 超时 SIGKILL |
+| Shell（1） | bash | 命令黑名单（rm -rf /、mkfs、dd、fork bomb、关机、git commit…）；环境变量白名单（不传 key）；10KB 截断；30s 超时 SIGKILL（2026-12-07 起到点转后台，见设计稿） |
 | Git（9） | status/diff/log/show（读）+ add/branch/checkout/stash（写）+ commit（走 GitPolicy 三层校验，拦截 `-c key=val` 防绕过身份） | 无 push/merge/reset（保留给人） |
 | Web（1） | webfetch | 强制 HTTPS；HTML→Markdown；CSS 选择器提取；双阶段截断 |
 | Todo（1） | todowrite | 全量替换协议；实时推送 + 终态持久化；UI TodoSection |
