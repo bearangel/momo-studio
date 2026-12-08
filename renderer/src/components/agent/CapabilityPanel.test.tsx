@@ -719,6 +719,18 @@ describe('CapabilityPanel — 说明条', () => {
     );
   });
 
+  it('换说明即换 <p> 节点（key = slug）：说明 A 滚到底再悬停说明同样长的 B，B 从头打开、滚动位置不带走', async () => {
+    // 评审 Minor-5：悬停换名牌 / 切分组前后 <p> 若是同一个 DOM 节点，说明 A 的滚动位置会带到说明 B
+    await renderPanel();
+    await awaitCatalog();
+    fireEvent.pointerEnter(chipRow('读取文件（read_file）'));
+    const first = strip().querySelector('p');
+    expect(first).not.toBeNull();
+    fireEvent.pointerEnter(chipRow('写入文件（write_file）'));
+    // key 换了 → React 重挂 <p> → 不是同一个节点（scrollTop 归零）
+    expect(strip().querySelector('p')).not.toBe(first);
+  });
+
   it('说明条的悬停目标是生成盒子的元素（不是 display: contents），且经真实事件路径也能切换', async () => {
     await renderPanel({ value: caps(['write_file']) });
     await awaitCatalog();
@@ -804,14 +816,16 @@ describe('CapabilityPanel — 布局契约与说明行', () => {
     expect(list).toHaveClass('min-h-0', 'overflow-y-auto');
     expect(screen.getByRole('tabpanel')).toHaveClass('min-h-0');
     const chipScroll = chip('读取文件（read_file）').closest('.overflow-y-auto');
-    expect(chipScroll).toHaveClass('min-h-0', 'max-h-max', 'flex-1', 'overflow-y-auto');
+    expect(chipScroll).toHaveClass('min-h-10', 'max-h-max', 'flex-1', 'overflow-y-auto');
     expect(chipScroll).not.toBe(list);
     expect(chipScroll?.contains(list)).toBe(false);
     // 名牌区：四周 6px（「+」徽标外凸 6px、焦点环外占 4px）
     expect(chipScroll?.firstElementChild).toHaveClass('flex-wrap', 'gap-1.5', 'p-1.5');
-    // 说明条：原锁的意图是「说明条常驻、不跟着芯片滚」——这一点仍然成立（不在芯片滚动区里）；2026-12-08
-    // 改的是「放不下时怎么办」：说明条自身不是滚动容器，但改为可收缩的纵向 flex 容器（flex min-h-0 flex-col），
-    // 放不下时收进可用高度、只有说明正文内滚，不再溢出压住页脚
+    // 说明条：原锁的意图是「说明条常驻、不跟着芯片滚」——这一点仍然成立；2026-12-08 改的是「放不下时怎么办」：
+    // 改为可收缩的纵向 flex 容器（flex min-h-0 flex-col），放不下时收进可用高度、只有说明正文内滚，不再溢出压住页脚。
+    // closest 从说明条自身起向上找（评审 Important-2）：「不在任何滚动容器里（含自身）」这条原锁要保留——
+    // 给 tabpanel / 名牌区外层加 overflow-y-auto 的顺手错误修法，新断言全绿、它红
+    expect(strip().closest('.overflow-y-auto')).toBeNull();
     expect(chipScroll?.contains(strip())).toBe(false);
     expect(strip()).not.toHaveClass('overflow-y-auto');
     expect(strip()).toHaveClass('flex', 'min-h-0', 'flex-col');
@@ -821,7 +835,8 @@ describe('CapabilityPanel — 布局契约与说明行', () => {
   });
 
   it('说明条内部收缩契约（2026-12-08 修复：放不下时收进可用高度、只有说明正文内滚）——标题 / 风险 / 附加行 shrink-0 常驻', async () => {
-    // 布局行为由 2026-12-08 的最小复现探针（真 Chromium，九种情形）与随后的真机验收证明，jsdom 只锁类名契约
+    // 布局行为由 2026-12-08 的最小复现探针（真 Chromium，九种情形 + 面板 760/420 两档）与随后的真机验收复核，
+    // jsdom 只锁类名契约
     await renderPanel();
     await awaitCatalog();
     // 任务组：说明条四个子节点齐全（标题行 + 说明正文 + 风险行 + 附加行〔伴随〕）
@@ -831,21 +846,39 @@ describe('CapabilityPanel — 布局契约与说明行', () => {
     expect(within(panel).getByText('在看板上建任务').parentElement).toHaveClass('shrink-0');
     expect(within(panel).getByText('风险：任务板状态变更')).toHaveClass('shrink-0');
     expect(within(panel).getByText(/伴随：/)).toHaveClass('shrink-0');
-    // 说明正文是整个面板里唯一新增的内滚区：min-h-0 让它可以被压短，overflow-y-auto 承接放不下的部分；
+    // 说明正文是整个面板里唯一新增的内滚区：min-h-0 让它可以被压短，overflow-y-auto 承接放不下的部分
+    const desc = within(panel).getByText('建任务').closest('p');
+    expect(desc).toHaveClass('min-h-0', 'overflow-y-auto');
+    // 负向锁（评审 Important-1，回归守卫）：说明正文自己 shrink-0 / flex-none 会拒绝让位，
+    // 风险行被推出条外、回到压页脚的状态——改前代码上就是绿的，有牙与否靠变异验证证明
+    expect(desc).not.toHaveClass('shrink-0');
+    expect(desc).not.toHaveClass('flex-none');
     // 说明条根节点不内滚——「⚠ 风险」行是刻意常驻的安全提示，整条内滚会把它卷出可视区
-    expect(within(panel).getByText('建任务').closest('p')).toHaveClass('min-h-0', 'overflow-y-auto');
     expect(panel).not.toHaveClass('overflow-y-auto');
   });
 
-  it('description 为空 → 说明条里没有滚动容器（说明正文不渲染，唯一新增的内滚区随它消失）', async () => {
-    // 布局行为由 2026-12-08 的最小复现探针（真 Chromium，九种情形）与随后的真机验收证明，jsdom 只锁类名契约
+  it('description 为空 → 说明条里没有滚动容器（说明正文不渲染，唯一新增的内滚区随它消失；条自身也不是滚动容器）', async () => {
+    // 布局行为由 2026-12-08 的最小复现探针（真 Chromium，九种情形 + 面板 760/420 两档）与随后的真机验收复核，
+    // jsdom 只锁类名契约。querySelector 不匹配元素自身（评审 Minor-4）——「根节点带 overflow-y-auto」的变体
+    // 由下一条断言兜住；「被放进某个滚动容器」的形态由两条改写锁的 closest 断言兜住
     mockResources([resource('mcp', 'custom', 'github', 'GitHub')], []);
     await renderPanel();
     await awaitCatalog();
     fireEvent.click(tabRadio(/^MCP/));
     await screen.findByRole('checkbox', { name: 'GitHub（github）' });
     expect(strip()).toBeInTheDocument();
+    expect(strip()).not.toHaveClass('overflow-y-auto');
     expect(strip().querySelector('.overflow-y-auto')).toBeNull();
+  });
+
+  it('只读态组内 0 启用：提示行的滚动区 min-h-0、不带 min-h-10（提示 <p> 高 32px，保底一行会让该状态比改前高 8px）', async () => {
+    // 修订一的负向面（回归守卫）：改前代码上就是绿的——三处滚动区在有名牌时才有 min-h-10，提示行不在其列
+    await renderPanel({ mode: 'readonly', value: caps(['bash']) });
+    await awaitCatalog();
+    fireEvent.click(tab('文件 0/2'));
+    const hintScroll = screen.getByText(READONLY_EMPTY).closest('.overflow-y-auto');
+    expect(hintScroll).toHaveClass('min-h-0', 'max-h-max', 'flex-1', 'overflow-y-auto');
+    expect(hintScroll).not.toHaveClass('min-h-10');
   });
 
   it('短窗口可收缩：面板根节点 flex: 1 1 628px（shrink，非 shrink-0），内层网格行受面板高度约束（裁定 R-P15 / R-P16）', async () => {
@@ -866,14 +899,14 @@ describe('CapabilityPanel — 布局契约与说明行', () => {
     // 行有界之后，真正滚动的是目录与名牌区（各自 min-h-0 overflow-y-auto），且都挂在这条有界的行里
     expect(list).toHaveClass('min-h-0', 'overflow-y-auto');
     const chipScroll = chip('读取文件（read_file）').closest('.overflow-y-auto');
-    expect(chipScroll).toHaveClass('min-h-0', 'max-h-max', 'flex-1', 'overflow-y-auto');
+    expect(chipScroll).toHaveClass('min-h-10', 'max-h-max', 'flex-1', 'overflow-y-auto');
     expect(chipScroll).not.toBe(list);
     expect(grid?.contains(list)).toBe(true);
     expect(grid?.contains(chipScroll ?? null)).toBe(true);
     // 搜索态的名牌区是另一个滚动容器，同样挂在有界的行里
     fireEvent.change(screen.getByRole('searchbox', { name: '搜索工具' }), { target: { value: '文件' } });
     const searchChipScroll = chip('读取文件（read_file）').closest('.overflow-y-auto');
-    expect(searchChipScroll).toHaveClass('min-h-0', 'max-h-max', 'flex-1', 'overflow-y-auto');
+    expect(searchChipScroll).toHaveClass('min-h-10', 'max-h-max', 'flex-1', 'overflow-y-auto');
     expect(searchChipScroll).not.toBe(list);
     expect(grid?.contains(searchChipScroll ?? null)).toBe(true);
   });
@@ -1685,11 +1718,12 @@ describe('CapabilityPanel — MCP / 技能页签的说明条与布局', () => {
     expect(screen.getByRole('tabpanel')).not.toHaveClass('shrink-0');
     // 名牌区自带滚动（min-h-0 overflow-y-auto）、四周留 6px、组间距 12；说明条不在滚动容器里
     const chipScroll = chip('GitHub（github）').closest('.overflow-y-auto');
-    expect(chipScroll).toHaveClass('min-h-0', 'max-h-max', 'flex-1', 'overflow-y-auto');
+    expect(chipScroll).toHaveClass('min-h-10', 'max-h-max', 'flex-1', 'overflow-y-auto');
     expect(chipScroll?.firstElementChild).toHaveClass('flex-col', 'gap-3', 'p-1.5');
     expect(headOf('启用 自定义 全部 MCP')).toHaveClass('h-7');
-    // 说明条：原锁的意图是「说明条常驻、不跟着名牌滚」——这一点仍然成立（不在滚动容器里）；2026-12-08
-    // 改的是「放不下时怎么办」：可收缩的纵向 flex 容器，放不下时收进可用高度、只有说明正文内滚
+    // 说明条：原锁的意图是「说明条常驻、不跟着名牌滚」——这一点仍然成立；2026-12-08 改的是「放不下时怎么办」：
+    // 可收缩的纵向 flex 容器，放不下时收进可用高度、只有说明正文内滚。closest 含自身（同工具页签那条的理由）
+    expect(strip().closest('.overflow-y-auto')).toBeNull();
     expect(chipScroll?.contains(strip())).toBe(false);
     expect(strip()).not.toHaveClass('overflow-y-auto');
     expect(strip()).toHaveClass('flex', 'min-h-0', 'flex-col');
@@ -1702,7 +1736,7 @@ describe('CapabilityPanel — MCP / 技能页签的说明条与布局', () => {
     await screen.findByRole('checkbox', { name: '代码审查（code-review）' });
     expect(root.className).toBe(rootClass);
     expect(screen.getByRole('tabpanel')).toHaveClass('min-h-0', 'flex-1');
-    expect(chip('代码审查（code-review）').closest('.overflow-y-auto')).toHaveClass('min-h-0', 'max-h-max', 'flex-1', 'overflow-y-auto');
+    expect(chip('代码审查（code-review）').closest('.overflow-y-auto')).toHaveClass('min-h-10', 'max-h-max', 'flex-1', 'overflow-y-auto');
   });
 });
 
