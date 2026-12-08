@@ -271,4 +271,48 @@ describe('RecurrenceField', () => {
     render(<RecurrenceField value="daily@09:00" onChange={onChange} />);
     expect(onChange).toHaveBeenLastCalledWith({ rule: 'cron:0 9 * * *', error: null });
   });
+
+  // ── D3（2026-12-07 真机验收，预览定值 V37）：「接下来」按天成组 ──
+  // 「接下来」一行折行时，日期与其首个时刻不得被拆到两行——同一天的「日期 +
+  // 它的时刻」整组包进一个不折行的内联块，折行只发生在组与组之间（「；」之后）。
+  // 日期、时刻、分隔符、字号、颜色都不变，只动结构。
+  describe('「接下来」按天成组（D3）', () => {
+    /** 本地时区的某天某时刻（2026-12-08 周二 / 12-09 周三） */
+    const at = (day: number, hour: number, minute: number): number =>
+      new Date(2026, 11, day, hour, minute).getTime();
+    const mockRuns = (runs: number[]): void => {
+      preview.mockImplementation(async () => ({
+        valid: true,
+        error: null,
+        summary: '每天 09:00',
+        expression: '0 9 * * *',
+        nextRuns: runs,
+      }));
+    };
+
+    it('5 次落在同一天：日期与它的全部时刻在一个 whitespace-nowrap 的组元素里', async () => {
+      mockRuns([at(9, 9, 0), at(9, 9, 10), at(9, 9, 20), at(9, 9, 30), at(9, 9, 40)]);
+      render(<RecurrenceField value="cron:0 9 * * *" onChange={vi.fn()} />);
+      await screen.findByText('接下来：');
+      // 组元素：以日期开头的那个 span 必须带走全部时刻（旧实现日期单独成 span
+      // 只包住日期，整组文本断言在这里红）
+      const group = screen.getByText(/^12-09 周三/);
+      expect(group).toHaveClass('whitespace-nowrap');
+      expect(group.textContent).toBe('12-09 周三 09:00、09:10、09:20、09:30、09:40');
+    });
+
+    it('5 次跨两天：两个组，分隔符仍在组间，各组带走自己的时刻', async () => {
+      mockRuns([at(8, 9, 0), at(8, 9, 30), at(9, 9, 0), at(9, 9, 30), at(9, 9, 40)]);
+      render(<RecurrenceField value="cron:0 9 * * *" onChange={vi.fn()} />);
+      await screen.findByText('接下来：');
+      const groups = screen.getAllByText(/^(12-08 周二|12-09 周三)/);
+      expect(groups).toHaveLength(2);
+      expect(groups[0]).toHaveClass('whitespace-nowrap');
+      expect(groups[1]).toHaveClass('whitespace-nowrap');
+      expect(groups[0]!.textContent).toBe('12-08 周二 09:00、09:30');
+      expect(groups[1]!.textContent).toBe('12-09 周三 09:00、09:30、09:40');
+      const line = screen.getByText('接下来：').closest('p');
+      expect(line!.textContent).toBe('接下来：12-08 周二 09:00、09:30；12-09 周三 09:00、09:30、09:40');
+    });
+  });
 });

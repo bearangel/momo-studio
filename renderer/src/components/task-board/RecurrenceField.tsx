@@ -120,7 +120,10 @@ function pad2(value: number): string {
 
 /**
  * 「接下来」一行（定值 V37）：「MM-DD 周X HH:mm」，同一天的时刻并在一个日期后
- * （「、」连），不同的天用「；」分隔；日期与时刻各自不折行（whitespace-nowrap）。
+ * （「、」连），不同的天用「；」分隔。同一天的「日期 + 它的时刻」整组包进一个
+ * 不折行的内联块（D3，2026-12-07 真机验收：折行只发生在组与组之间——旧实现
+ * 只给日期和每个时刻各自 nowrap，日期与其首个时刻仍会被折到两行）；分隔符、
+ * 字号、颜色、间距不动。
  */
 function formatNextRuns(runs: number[]): ReactNode {
   const groups: Array<{ key: string; times: string[] }> = [];
@@ -135,13 +138,15 @@ function formatNextRuns(runs: number[]): ReactNode {
   return groups.map((group, groupIdx) => (
     <Fragment key={group.key}>
       {groupIdx > 0 ? '；' : null}
-      <span className="whitespace-nowrap">{group.key}</span>{' '}
-      {group.times.map((time, timeIdx) => (
-        <Fragment key={`${group.key}-${time}`}>
-          {timeIdx > 0 ? '、' : null}
-          <span className="whitespace-nowrap">{time}</span>
-        </Fragment>
-      ))}
+      <span className="whitespace-nowrap">
+        {group.key}{' '}
+        {group.times.map((time, timeIdx) => (
+          <Fragment key={`${group.key}-${time}`}>
+            {timeIdx > 0 ? '、' : null}
+            {time}
+          </Fragment>
+        ))}
+      </span>
     </Fragment>
   ));
 }
