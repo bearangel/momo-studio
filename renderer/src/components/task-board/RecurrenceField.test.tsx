@@ -70,7 +70,8 @@ describe('RecurrenceField', () => {
     fireEvent.click(screen.getByRole('button', { name: '0 分' }));
     expect(onChange).toHaveBeenLastCalledWith({ rule: 'cron:0 9,18 * * *', error: null });
     expect(await screen.findByText('每天 09:00、18:00')).toBeInTheDocument();
-    expect(screen.getByText(/运行时刻：09:00、18:00/)).toBeInTheDocument();
+    // V31 双色拆 span：定位「运行时刻：」所在行（closest('p')），toHaveTextContent 读整行 textContent
+    expect(screen.getByText('运行时刻：').closest('p')).toHaveTextContent('运行时刻：09:00、18:00');
   });
 
   it.each<[string, string, string[]]>([
@@ -107,6 +108,17 @@ describe('RecurrenceField', () => {
     render(<RecurrenceField value={null} onChange={onChange} />);
     fireEvent.click(screen.getByRole('radio', { name: '每周' }));
     expect(onChange).toHaveBeenLastCalledWith({ rule: null, error: '请至少选择一个星期' });
+  });
+
+  it('disabled：点分段选项不切换模式、也不多发 onChange', () => {
+    const onChange = vi.fn();
+    render(<RecurrenceField value={null} onChange={onChange} disabled />);
+    expect(onChange).toHaveBeenCalledTimes(1); // 挂载那次照常回传初值
+    expect(onChange).toHaveBeenLastCalledWith({ rule: null, error: null });
+    fireEvent.click(screen.getByRole('radio', { name: '每周' }));
+    expect(onChange).toHaveBeenCalledTimes(1); // 点击没有产生新的回调
+    expect(screen.getByRole('radio', { name: '不重复' })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByRole('radio', { name: '每周' })).toHaveAttribute('aria-checked', 'false');
   });
 
   it('时刻很多时折叠：24 小时 × 分钟 00/30 → 只列前 12 个并写「等共 48 个时刻」', () => {

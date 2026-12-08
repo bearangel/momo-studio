@@ -331,9 +331,13 @@ export function RecurrenceField({ value, onChange, disabled = false }: Recurrenc
           aria-label="循环规则"
           options={MODE_OPTIONS}
           value={model.mode}
-          onChange={(mode) => patchModel({ mode })}
+          /* disabled 时空操作：pointer-events-none 只挡鼠标，键盘（Tab 聚焦到选项后按
+             Enter / 空格 / 方向键）仍会触发原子件的 onChange——模式必须改不了才名实相符 */
+          onChange={disabled ? () => undefined : (mode) => patchModel({ mode })}
           className={disabled ? 'pointer-events-none opacity-50' : undefined}
         />
+        {/* 已知限制（不改 Segmented 原子件——不在本任务文件清单）：disabled 时选项按钮
+            仍可 Tab 聚焦，只是切换不生效。留给真机验收时看 */}
       </div>
 
       {model.mode === 'interval' && (
@@ -548,10 +552,14 @@ export function RecurrenceField({ value, onChange, disabled = false }: Recurrenc
                   </span>
                 </div>
                 {/* 「运行时刻」+ 交叉说明（V31 / V34）：小时或分钟一个都没选时两行都不显示。
-                    文本须是同一元素里的直接文本（getByText(/运行时刻：…/) 依赖） */}
+                    双色照 V31（「运行时刻：」tertiary、时刻 secondary，行容器 text-xs leading-4）；
+                    行内文字拆进了 span，用例经 closest('p') + toHaveTextContent 断言整行 */}
                 {hoursSorted.length > 0 && minutesSorted.length > 0 && (
                   <>
-                    <p className="text-xs leading-4 text-secondary">运行时刻：{runTimesText}</p>
+                    <p className="text-xs leading-4">
+                      <span className="text-tertiary">运行时刻：</span>
+                      <span className="text-secondary">{runTimesText}</span>
+                    </p>
                     <p className={HINT_LINE}>每个选中的小时都会在选中的每个分钟各运行一次</p>
                   </>
                 )}
