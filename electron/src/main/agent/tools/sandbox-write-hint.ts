@@ -39,7 +39,7 @@ const UTILITY_ERROR_PATH =
 /** 只从「错误相关行」提路径：签名/失败动词所在行 */
 const ERROR_LINE = /(error|caused by|failed|cannot|denied|not permitted|permission|read-only)/i;
 
-export function detectWriteBlocked(tag: string, command: string, stderr: string, stdout = ''): boolean {
+export function detectWriteBlocked(tag: string, stderr: string, stdout = ''): boolean {
   if (!SANDBOXED_TAG.test(tag)) return false;
   // full-disk 写域：写已全盘放开，剩余拒绝是不可授予的受保护路径（见 FULL_DISK_TAG 注释）
   if (FULL_DISK_TAG.test(tag)) return false;

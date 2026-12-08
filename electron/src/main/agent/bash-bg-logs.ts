@@ -56,6 +56,9 @@ export function sweepBashBgLogs(): number {
     for (const name of BG_LOG_FILE_NAMES) {
       const file = path.join(root, entry.name, name);
       try {
+        // 先 lstat（不跟随符号链接）：日志位被换成符号链接（悬空或指向别处）
+        // 不是我们写的日志文件，跳过不清零也不告警
+        if (!fs.lstatSync(file).isFile()) continue;
         if (fs.statSync(file).size > BG_LOG_CAP_BYTES) {
           fs.truncateSync(file, 0);
           cleared += 1;

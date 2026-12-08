@@ -70,10 +70,11 @@ describe('工具注册中心', () => {
 });
 
 // ═══ 后台命令三件套（Task 9）═══
-// 后两条模拟主进程应答：替换 process.send（被调时按 op 用 emitChildIpcMessage 投
-// process-op:result——不回应答桥会等 15s 超时），并临时 process.on('message',
-// handleProcessOpResult)；两者都在 finally 复原/摘除——上面的用例依赖
-// process.send 缺失走桥的快速 reject 路径。
+// 第二至五条模拟主进程应答（process_list 排布、keep 标记、成功文本、auto 追加句）：
+// 替换 process.send（被调时按 op 用 emitChildIpcMessage 投 process-op:result——
+// 不回应答桥会等 15s 超时），并临时 process.on('message', handleProcessOpResult)；
+// 两者都在 finally 复原/摘除——首条（说明锁）与末两条（process_list 说明、收尾
+// 核验）依赖 process.send 缺失走桥的快速 reject 路径。
 describe('process 工具与后台命令表（Task 9）', () => {
   it('process_keep 的说明：两类情况应当保留，并指向 run_in_background', () => {
     const def = tools.getDefs().find((d) => d.name === 'process_keep')!;

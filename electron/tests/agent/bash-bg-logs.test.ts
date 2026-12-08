@@ -51,9 +51,17 @@ describe('bash 后台命令日志（根目录解析 / 启动清扫 / 滚动清�
 
   it('clearBashBgDirAtBoot：删掉整个日志根目录；目录不存在时不抛', () => {
     makeBgLog('bg-aaaaaa', 3, 'x');
-    clearBashBgDirAtBoot();
-    expect(fs.existsSync(bgRoot())).toBe(false);
-    expect(() => clearBashBgDirAtBoot()).not.toThrow(); // 再跑一次目录仍不存在
+    // 兄弟哨兵：日志根目录之外（<userData>/tmp 下）的东西不误删
+    const sentinel = path.join(resolveTmpDir(), 'not-bash-bg.txt');
+    fs.writeFileSync(sentinel, 'keep me');
+    try {
+      clearBashBgDirAtBoot();
+      expect(fs.existsSync(bgRoot())).toBe(false);
+      expect(fs.existsSync(sentinel)).toBe(true); // 只删日志根目录，兄弟不误删
+      expect(() => clearBashBgDirAtBoot()).not.toThrow(); // 再跑一次目录仍不存在
+    } finally {
+      fs.rmSync(sentinel, { force: true });
+    }
   });
 
   it('sweepBashBgLogs：超过 1 MiB 的日志清零、未超的不动；返回清零的文件数', () => {
@@ -127,9 +135,10 @@ describe('bash 后台命令日志（根目录解析 / 启动清扫 / 滚动清�
       fs.mkdirSync(sDir, { recursive: true });
       fs.symlinkSync('missing-target', path.join(sDir, 'out.log'));
       fs.writeFileSync(path.join(sDir, 'err.log'), '');
-      // 坏文件：只读的超限文件——truncateSync → EACCES（win32 / root 下无此语义，跳过该夹具）
+      // 坏文件：只读的超限文件——truncateSync → EACCES（win32 / root 下无此语义，跳过该夹具）；
+      // 同组再放一个超限的 err.log——坏文件不挡同组内其它文件被清零
       if (!eaccUnproducible) {
-        const r = makeBgLog('bg-readonly', BG_LOG_CAP_BYTES + 1, '');
+        const r = makeBgLog('bg-readonly', BG_LOG_CAP_BYTES + 1, 'x'.repeat(BG_LOG_CAP_BYTES + 1));
         readonlyOut = path.join(r.dir, 'out.log');
         fs.chmodSync(readonlyOut, 0o444);
       }
@@ -142,10 +151,14 @@ describe('bash 后台命令日志（根目录解析 / 启动清扫 / 滚动清�
         first = sweepBashBgLogs();
         second = sweepBashBgLogs(); // 第二轮：good 已清零、坏文件不再刷 warn
       }).not.toThrow();
-      expect(first).toBe(1); // 只计正常文件；坏文件不计入返回数
+      expect(first).toBe(readonlyOut ? 2 : 1); // good.out +（非 root 时）坏文件组的超限 err.log
       expect(second).toBe(0); // 第二轮已无事可做
       expect(fs.statSync(good.out).size).toBe(0);
-      if (readonlyOut) expect(fs.statSync(readonlyOut).size).toBe(BG_LOG_CAP_BYTES + 1);
+      // 坏文件所在组的超限 err.log 照常被清零（同组失败不挡其它文件）
+      if (readonlyOut) {
+        expect(fs.statSync(path.join(bgRoot(), 'bg-readonly', 'err.log')).size).toBe(0);
+        expect(fs.statSync(readonlyOut).size).toBe(BG_LOG_CAP_BYTES + 1); // 坏文件本体不动
+      }
       expect(warnSpy).toHaveBeenCalledTimes(readonlyOut ? 1 : 0); // 只读坏文件恰好一条 warn、且不逐轮重复
     } finally {
       warnSpy.mockRestore();
@@ -155,8 +168,10 @@ describe('bash 后台命令日志（根目录解析 / 启动清扫 / 滚动清�
   });
 
   it.skipIf(eaccUnproducible)(
-    'clearBashBgDirAtBoot：删不掉的内含文件子目录（EACCES）只 warn、不抛',
+    'clearBashBgDirAtBoot：删不掉的内含文件子目录（rmSync 浮出 ENOTEMPTY——EPERM 被 recursive 删除收进目录非空）只 warn、不抛',
     () => {
+      // macOS 实测浮出 ENOTEMPTY 而非 EACCES：0o555 目录里删内部文件被拒（EPERM），
+      // rmSync 的 recursive 删除把它收成「目录非空」一条报上来
       const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
       const stuck = path.join(bgRoot(), 'bg-stuck');
       fs.mkdirSync(stuck, { recursive: true });
@@ -175,6 +190,9 @@ describe('bash 后台命令日志（根目录解析 / 启动清扫 / 滚动清�
   it('启动接线（源码锁）：index.ts 在 sweepTaggedOrphans 之后调用 clearBashBgDirAtBoot 与 startBashBgLogSweeper', () => {
     const src = fs.readFileSync(path.resolve(__dirname, '../../src/main/index.ts'), 'utf8');
     const boot = src.indexOf('sweepTaggedOrphans(listWorkspaces()');
+    // boot 为 -1 时（锚点文本变了）后面两个 indexOf 仍会大于 -1——锁退化成「存在即可」，
+    // 这里先把锚点本身锁住
+    expect(boot).toBeGreaterThan(-1);
     expect(src.indexOf('clearBashBgDirAtBoot()')).toBeGreaterThan(boot);
     expect(src.indexOf('startBashBgLogSweeper()')).toBeGreaterThan(boot);
   });

@@ -25,11 +25,16 @@
 import { closeSync, openSync, readSync, statSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
 
-/** readNew 的一次返回：新读到的文本、是否还有未读、给模型看的说明 */
+/** readNew 的一次返回：新读到的文本、是否还有未读、给模型看的说明。
+ *  契约（与 hasUnread 同一口径）：hasMore 只在「后面只剩残缺尾字节（写入停在
+ *  半个字符上）」时为 false；**空读取不等于没有未读输出**（可能是写入停在半个
+ *  字符上）——调用方不得拿 text 为空当「没有新输出」来循环，有没有新输出一律
+ *  问 hasUnread()。 */
 export interface BgReadChunk { text: string; hasMore: boolean; note: string | null }
 
 export interface BgStream {
-  /** 取尚未读过的输出，最多 maxChars 个 UTF-16 码元。
+  /** 取尚未读过的输出，最多 maxChars 个 UTF-16 码元；maxChars 必须 ≥ 2（= 1 时
+   *  遇到 4 字节字符返回空且 hasUnread() 恒真——生产侧用 OUTPUT_LIMITS 的 10240）。
    *  空读取不等于没有未读输出（可能是写入停在半个字符上）；调用方不得据此
    *  循环——有没有新输出一律问 hasUnread()。 */
   readNew(maxChars: number): BgReadChunk;
@@ -208,7 +213,10 @@ function probeDeliverable(filePath: string, cursor: number): { deliverable: bool
   const { value: buf, error: readErr } = readByteRange(filePath, start, remaining);
   if (readErr !== null) return { deliverable: false, error: readErr };
   if (buf === null) return { deliverable: false, error: null };
-  return { deliverable: decodePrefix(buf, 2).consumed > 0, error: null };
+  // 探测窗口取 4 码元：值非法的字节序列（如 0xf0 0x80 0x80）解出的替换符可能
+  // 不止 2 个，2 码元的窗口会被「放不下」提前截断成 consumed 0——漏报；4 覆盖
+  // ≤ 3 字节残尾任何解出结果的码元数
+  return { deliverable: decodePrefix(buf, 4).consumed > 0, error: null };
 }
 
 /**
@@ -359,7 +367,10 @@ export function createFileTail(filePath: string): BgStream {
         return '';
       }
       if (buf === null) return '';
-      // 不调 decoder.end()：文件末尾若恰好停在半个字符上，不交付替换符
+      // 不调 decoder.end()：文件末尾若恰好停在半个字符上，残字节留在解码器手里、
+      // 不交付替换符。段首若切进字符中间，解出的替换符（一个被中断的 UTF-8 序列
+      // 至多 3 字节 → 至多 3 个）由 takeLastUnits 从窗口前沿裁掉——窗口可能因此
+      // 少给码元（宁可少给，不给半个字符）
       return takeLastUnits(new StringDecoder('utf8').write(buf), windowChars);
     },
   };

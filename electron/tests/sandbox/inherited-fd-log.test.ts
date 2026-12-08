@@ -9,8 +9,9 @@
 //       可写面之外的路径（macOS 合入门槛）。
 // 两条验证的都是操作系统行为、不是产品代码，所以落地即绿（没有先红后绿的阶段）。
 // S0 的日志放 /private/var/tmp 而不是 os.tmpdir()：confined 写面是
-// workspace / realpath(os.tmpdir()) / /private/tmp / 授权目录（sandbox/policy.ts），
-// 系统临时目录就在可写面里，放那里验不出「写到可写面之外」这件事。
+// workspace / realpath(os.tmpdir()) / /private/tmp / 授权目录（写面语义在
+// sandbox/policy.ts，allow 清单实际渲染在 sandbox/macos.ts），系统临时目录就
+// 在可写面里，放那里验不出「写到可写面之外」这件事。
 // Linux（bwrap）本机无环境不验（设计 §9 已知限制 2，不阻塞合入），win32
 // 无 OS 沙箱同理跳过 S0。
 
@@ -73,6 +74,7 @@ describe('前置冒烟：经继承的文件描述符写日志（设计 §8 S0/S1
     const log = path.join(dir, 'out.log');
     let fd: number | null = null;
     let plan: ReturnType<typeof resolveShellSpawn> | null = null;
+    const directPlans: Array<Extract<ReturnType<typeof resolveShellSpawn>, { kind: 'wrapped' }>> = [];
     try {
       plan = resolveShellSpawn(ws, 'echo from-sandbox', { networkEnabled: false, extraDirs: [], writeScope: 'confined' });
       expect(plan.kind).toBe('wrapped');
@@ -90,12 +92,31 @@ describe('前置冒烟：经继承的文件描述符写日志（设计 §8 S0/S1
       expect(code).toBe(0);
       // 可写面不含日志路径——读得到说明沙箱不拦往继承 fd 的写入（S0 合入门槛）
       expect(fs.readFileSync(log, 'utf8')).toBe('from-sandbox\n');
+      // 阴性对照：同一路径的直接写（重定向新文件）应被沙箱拒绝——退出码非 0、
+      // 文件不存在。没有它，「日志读得到」也可能是沙箱根本没生效
+      const directLog = path.join(dir, 'direct.log');
+      const directPlan = resolveShellSpawn(ws, `echo direct > ${JSON.stringify(directLog)}`, { networkEnabled: false, extraDirs: [], writeScope: 'confined' });
+      expect(directPlan.kind).toBe('wrapped');
+      if (directPlan.kind !== 'wrapped') throw new Error(`期望 wrapped 的对照 spawn 计划，实际 ${directPlan.kind}`);
+      const directChild = spawn(directPlan.shell, directPlan.args, {
+        cwd: ws,
+        env: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+        stdio: ['ignore', 'ignore', 'ignore'],
+        detached: true,
+      });
+      const directCode = await closeOf(directChild);
+      expect(directCode).not.toBe(0); // 沙箱拦下：sandbox-exec 非零退出
+      expect(fs.existsSync(directLog)).toBe(false); // 文件没写成
+      directPlans.push(directPlan);
     } finally {
       if (fd !== null) fs.closeSync(fd);
       fs.rmSync(ws, { recursive: true, force: true });
       fs.rmSync(dir, { recursive: true, force: true });
       if (plan?.kind === 'wrapped') {
         for (const file of plan.cleanupFiles) fs.rmSync(file, { force: true });
+      }
+      for (const p of directPlans) {
+        for (const file of p.cleanupFiles) fs.rmSync(file, { force: true });
       }
       __setSandboxSettingsForTest(null);
       __setSandboxStateForTest(null);

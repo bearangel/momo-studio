@@ -234,7 +234,11 @@ export function disposeBgCommands(streamSessionId: string): number {
       rmSync(cmd.logDir, { recursive: true, force: true });
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      process.stderr.write(`[bash 后台] 清理日志目录失败：${cmd.logDir}（${reason}）\n`);
+      try {
+        process.stderr.write(`[bash 后台] 清理日志目录失败：${cmd.logDir}（${reason}）\n`);
+      } catch {
+        // stderr 自己也可能不可用（流已关等）——收尾路径不能再抛
+      }
     }
   }
   return removed.length;

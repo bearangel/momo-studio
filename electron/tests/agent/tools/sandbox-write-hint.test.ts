@@ -27,24 +27,24 @@ const CARGO_STDOUT = [
 
 describe('detectWriteBlocked（通用化，spec §5.2）', () => {
   it('cargo 实录：stdout-only EPERM + 路径 → 触发（原 P0 形态回归锁）', () => {
-    expect(detectWriteBlocked('seatbelt/net-on', 'cargo build', '', CARGO_STDOUT)).toBe(true);
+    expect(detectWriteBlocked('seatbelt/net-on', '', CARGO_STDOUT)).toBe(true);
   });
 
   it('cp stderr EPERM（非 HOME 路径）→ 触发（通用化：HOME 特征不再是必要条件）', () => {
     expect(
-      detectWriteBlocked('bwrap/net-on', 'cp a.txt /opt/local/lib/x.txt', 'cp: /opt/local/lib/x.txt: Operation not permitted', ''),
+      detectWriteBlocked('bwrap/net-on', 'cp: /opt/local/lib/x.txt: Operation not permitted', ''),
     ).toBe(true);
   });
 
   it('非沙箱 tag 不触发；无写拒绝签名不触发', () => {
-    expect(detectWriteBlocked('win-powershell', 'cargo build', '', CARGO_STDOUT)).toBe(false);
-    expect(detectWriteBlocked('unsandboxed:reason', 'npm i -g', 'Operation not permitted', '')).toBe(false);
-    expect(detectWriteBlocked('seatbelt/net-on', 'ls ~', 'some noise', '')).toBe(false);
+    expect(detectWriteBlocked('win-powershell', '', CARGO_STDOUT)).toBe(false);
+    expect(detectWriteBlocked('unsandboxed:reason', 'Operation not permitted', '')).toBe(false);
+    expect(detectWriteBlocked('seatbelt/net-on', 'some noise', '')).toBe(false);
   });
 
   it('stderr 签名保持触发（seatbelt + EPERM）', () => {
     expect(
-      detectWriteBlocked('seatbelt/net-off', 'rustup toolchain install stable', 'error: Permission denied (os error 13)', ''),
+      detectWriteBlocked('seatbelt/net-off', 'error: Permission denied (os error 13)', ''),
     ).toBe(true);
   });
 
@@ -54,13 +54,13 @@ describe('detectWriteBlocked（通用化，spec §5.2）', () => {
   // 授权卡没有可授予对象——不得触发。
   it('full-disk 写域（tag 带 /fdw）：受保护路径的 EPERM 不触发写拦截', () => {
     const stderr = 'ls: .ssh: Operation not permitted\nls: .docker: Operation not permitted';
-    expect(detectWriteBlocked('seatbelt/net-on/fdw', 'ls -la ~', stderr, '')).toBe(false);
-    expect(detectWriteBlocked('seatbelt/net-off/fdw', 'ls -la ~', '', stderr)).toBe(false);
+    expect(detectWriteBlocked('seatbelt/net-on/fdw', stderr, '')).toBe(false);
+    expect(detectWriteBlocked('seatbelt/net-off/fdw', '', stderr)).toBe(false);
   });
 
   it('confined 写域同输出仍触发（既有行为不回归）', () => {
     const stderr = 'ls: .ssh: Operation not permitted\nls: .docker: Operation not permitted';
-    expect(detectWriteBlocked('seatbelt/net-on', 'ls -la ~', stderr, '')).toBe(true);
+    expect(detectWriteBlocked('seatbelt/net-on', stderr, '')).toBe(true);
   });
 });
 

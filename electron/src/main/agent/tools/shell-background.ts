@@ -441,7 +441,7 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext,
     if (!stdout && !stderr && exitCode === 0) parts.push('(无输出)');
     // 写拦截检测：命中则返回 blocked + 归一 dirs（execute 外层负责上报与有界等待；
     // hint 仍置尾——等待超时路径的 LLM 行动指引不变）
-    const blocked = detectWriteBlocked(plan.tag, command, stderr, stdout);
+    const blocked = detectWriteBlocked(plan.tag, stderr, stdout);
     if (blocked) {
       parts.push(WRITE_BLOCKED_HINT);
     }
@@ -550,7 +550,8 @@ export async function readBackground(
     && cmd.status !== 'ended'
     && ctx.abortSignal?.aborted !== true
   ) {
-    await sleep(BG_READ_POLL_MS);
+    // 轮询间隔钳到剩余毫秒内——waitMs 不是间隔整数倍时最后一轮不等满一档
+    await sleep(Math.min(BG_READ_POLL_MS, waitMs - (Date.now() - waitStart)));
     // 每轮做一次显式后台的结束探测：显式后台没有事件把 shell-exited 推进到
     // ended——命令在等待期间结束时靠这一步认出，读取即刻返回、不等满 waitMs
     //（design §6.4「一出现新输出或结束就返回」）。探测是 kill(-pgid, 0)，只在
@@ -585,7 +586,6 @@ export async function readBackground(
     cmd.endedChecked = true;
     const hit = detectWriteBlocked(
       cmd.sandboxTag,
-      cmd.command,
       cmd.err.detectWindow(BG_DETECT_WINDOW_CHARS),
       cmd.out.detectWindow(BG_DETECT_WINDOW_CHARS),
     );
@@ -607,7 +607,6 @@ export async function readBackground(
   // 两条流的检测窗口（含 seedWindow 补进来的转后台之前那一段），不看命令文本。
   if (cmd.status !== 'ended' && detectWriteBlocked(
     cmd.sandboxTag,
-    cmd.command,
     cmd.err.detectWindow(BG_DETECT_WINDOW_CHARS),
     cmd.out.detectWindow(BG_DETECT_WINDOW_CHARS),
   )) {

@@ -707,7 +707,8 @@ describe('后台命令的写拦截（设计 R6：只在结束时检测）', () =
     await vi.waitFor(() => expect(groupAlive(restarted.pgid!)).toBe(false), { timeout: 3000 });
   }, 20_000);
 
-  itDarwin('拒绝 / 超时：返回现有文案，不重启', async () => {
+  itDarwin('拒绝 / 超时：返回现有文案，不重启（表里命令数不变）、各上报一次', async () => {
+    const commandsBefore = listBgCommands(ctx.streamSessionId).length;
     for (const [kind, expected] of [
       ['denied', '用户已拒绝授权'],
       ['timeout', '授权等待超时'],
@@ -718,6 +719,10 @@ describe('后台命令的写拦截（设计 R6：只在结束时检测）', () =
       await vi.waitFor(() => expect(findBgCommand(bgId, ctx.streamSessionId)!.status).toBe('ended'), { timeout: 8000 });
       expect(await read(bgId, 6000)).toContain(expected);
     }
+    // 不重启：拒绝 / 超时后没有按启动形态重启——表里没有多出重启出的命令
+    expect(listBgCommands(ctx.streamSessionId).length).toBe(commandsBefore + 2);
+    // 每条命中各上报一次（两条命令 → 恰好 2 条 write-blocked-report）
+    expect(reportCount()).toBe(2);
   }, 20_000);
 
   itDarwin('没有签名的命令结束 → 不上报；检查过一次的不再检查', async () => {

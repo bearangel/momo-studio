@@ -359,6 +359,14 @@ describe('bash 后台读取的循环检测豁免与流收尾清理（Task 8 / �
     expect(result).toContain('已强制终止防循环');
   }, 20_000);
 
+  it('源码锁：end chunk 全部经 sendEndChunk 发送（runChatLoop 内不发裸 end chunk）', () => {
+    // minor-7：sendEndChunk 负责标记 stats.endChunkSent（错误兜底据此防重）与
+    // 流收尾清理——绕过它直接 sendStreamChunk({ type: 'end' }) 的路径会漏掉这两件
+    const src = fs.readFileSync(path.resolve(__dirname, '../../src/main/agent/runtime-entry.ts'), 'utf8');
+    expect(src).not.toContain("sendStreamChunk({ type: 'end'");
+    expect(src).toContain("sendEndChunk({ type: 'end'"); // 包装确实在用（不是空转的负断言）
+  });
+
   it('流收尾：后台命令表清空、未保留的日志目录删除、已保留的保留', async () => {
     // 用例开头先清一次表并删掉两个目录（afterEach 也清）——防上一轮运行残留
     takeBgCommands(STREAM_ID);

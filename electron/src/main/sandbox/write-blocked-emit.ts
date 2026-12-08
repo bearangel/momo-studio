@@ -439,7 +439,7 @@ export function inspectEventBatch(events: MessageEventRow[]): WriteBlockedSignal
     if (!SANDBOX_TAG_LINE.test(result)) continue;
     const callId = e.payload.callId;
     const command = typeof callId === 'string' ? commandByCallId.get(callId) ?? '' : '';
-    if (!detectWriteBlocked('seatbelt/x', command, result)) continue;
+    if (!detectWriteBlocked('seatbelt/x', result)) continue;
     const dirs = normalizeGrantDirs(extractBlockedPaths(command, result), os.homedir());
     // 3) 归属解析（resolveStreamContext——含子链行，2026-10-15 P1-1 修复）——
     //    异常降级 null，绝不阻断消息主路径

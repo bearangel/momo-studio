@@ -63,6 +63,17 @@ describe('createMemoryTail', () => {
     const t = createMemoryTail(10);
     t.push(Buffer.from([0xe4]));
     expect(() => t.end()).not.toThrow();
+    expect(t.readNew(10).text).toBe('\uFFFD'); // 冲出的残字节解成替换符交付，不再留在解码器手里
+  });
+
+  it('多次溢出只有一句说明（丢弃字节数累计更新、句子不叠加）', () => {
+    const t = createMemoryTail(10);
+    t.push(Buffer.from('a'.repeat(25))); // 溢出一次：丢 15 字节
+    expect(t.readNew(10).note).toBe('（更早的约 15 字节输出已丢弃）');
+    t.push(Buffer.from('b'.repeat(25))); // 再溢出一次：累计丢 30 字节
+    const r = t.readNew(10);
+    expect(r.note).toBe('（更早的约 30 字节输出已丢弃）'); // 计数累计成一句，不逐次叠句
+    expect(r.note?.split('（更早的').length).toBe(2); // 只有句首一处「（更早的」——没有第二句
   });
 
   it('超过上限丢最旧的并说明（按累计字节数生成一句）', () => {
@@ -108,6 +119,14 @@ describe('createMemoryTail', () => {
     expect(t.detectWindow(64)).toContain('Permission denied');
     expect(t.detectWindow(64)).toContain('ok');
     expect(t.readNew(10).text).toBe('ok'); // 种子不占未读区：push 的输出才可读
+  });
+
+  it('seedWindow：空串 no-op；超过 capChars 只留最近窗口', () => {
+    const t = createMemoryTail(4);
+    t.seedWindow(''); // 空串 no-op（不抛、窗口不变）
+    t.seedWindow('abcdefgh'); // 8 码元超 capChars 4 → 只留最近 4 个
+    expect(t.detectWindow(4)).toBe('efgh');
+    expect(t.hasUnread()).toBe(false); // 种子不进未读区
   });
 
   it('说明只交付一次：带说明的读取之后，再读 note 是 null', () => {
@@ -201,10 +220,15 @@ describe('createFileTail', () => {
     expect(t.hasUnread()).toBe(false);
   });
 
-  it('detectWindow 读文件末尾，不把多字节字符截成半个', () => {
+  it('detectWindow 读文件末尾，不把多字节字符截成半个；文件超过前沿余量（28 字节）时段首切在字符中间也不漏不脏', () => {
+    // 30 字节 > 3*4+16=28 的前沿余量：段首真的切进字符中间（decodePrefix 解出
+    // 段首替换符、被 takeLastUnits 裁掉）——短文件走不到这个分支
     const file = join(dir, 'bg.log');
-    writeFileSync(file, '中文中文中文', 'utf8');
+    writeFileSync(file, '中文中文中文中文中文', 'utf8'); // 10 字（中文交替）× 3 字节 = 30 字节
     const t = createFileTail(file);
+    // byteLen = min(30, 28)：段首丢「中」的前 2 字节，0xad 孤立续字节解出 1 个
+    // 段首替换符，其后 9 个完整字（文中文中…文中）——替换符被 takeLastUnits 从
+    // 前沿裁掉，窗口给出的是末尾 3 个完整字
     expect(t.detectWindow(3)).toBe('文中文');
   });
 

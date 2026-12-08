@@ -146,11 +146,26 @@ describe('后台命令表', () => {
   it('bgReadLimitReached：未到 → null；累计等待到上限 → wait-budget；读取次数到上限 → read-count', () => {
     const c = mkCmd();
     expect(bgReadLimitReached(c)).toBeNull();
+    // 上限减一仍放行（恰好到上限才拦——两道上限各验一次边界）
+    c.totalWaitedMs = BG_WAIT_BUDGET_MS - 1;
+    expect(bgReadLimitReached(c)).toBeNull();
     c.totalWaitedMs = BG_WAIT_BUDGET_MS;
     expect(bgReadLimitReached(c)).toBe('wait-budget');
     c.totalWaitedMs = 0;
+    c.readCount = BG_READ_COUNT_MAX - 1;
+    expect(bgReadLimitReached(c)).toBeNull();
     c.readCount = BG_READ_COUNT_MAX;
     expect(bgReadLimitReached(c)).toBe('read-count');
+  });
+
+  it('bgStatusLabel：exitCode 为 null 的渲染（退出码未知，如 abort 杀掉的命令）', () => {
+    const c = mkCmd();
+    c.status = 'ended';
+    c.exitCode = null;
+    expect(bgStatusLabel(c)).toBe('已结束（exit_code: null，运行 0s）');
+    c.exitCode = 0;
+    c.status = 'shell-exited';
+    expect(bgStatusLabel(c)).toBe('启动它的命令已退出（exit_code: 0），其子进程仍在运行');
   });
 
   it('isExemptBgReadCall：真值表', () => {
