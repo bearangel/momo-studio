@@ -153,6 +153,12 @@ function restartedBgIdOf(result: string): string {
 // seatbelt 真跑仅 darwin（linux 容器无 bwrap 时 wrapped 分支不可达）——
 // itDarwin 门控同 shell-tools.test.ts。
 const itDarwin = process.platform === 'darwin' ? it : it.skip;
+// chmod 语义（win32 无完整权限位、root 越权）不可造的用例用 itEacc 跳过——汇总行
+// 如实显示 skipped，而不是在体内早退成「pass」（2026-12-08 整分支复审改准）
+const itEacc =
+  process.platform !== 'win32' && !(typeof process.getuid === 'function' && process.getuid() === 0)
+    ? it
+    : it.skip;
 /** 与真实 rustup 失败同形的 stderr 签名（同 shell-tools.test.ts 的值） */
 const WRITE_BLOCKED_CMD = "echo 'error: could not write to ~/.rustup: Operation not permitted' >&2; exit 1";
 
@@ -194,6 +200,28 @@ describe('bash 显式后台（run_in_background: true）', () => {
   function read(bgId: string, waitMs?: number): Promise<string> {
     return new ShellTools().execute('bash', waitMs === undefined ? { bgId } : { bgId, waitMs }, ctx);
   }
+
+  it('已结束的运行时长取结束时刻（读取时的结束探测落定）：再过 10 分钟读取仍是结束时的秒数', async () => {
+    // 启动脚本立即退出、留一个 2 秒的子进程 → shell-exited；2 秒后组死，读取时
+    // settleExplicitEnded 落 ended 并记 endedAt。之后把时钟推到 +600s 再读——
+    // 状态行的秒数必须仍是结束时的（用 now - startedAt 会给出 600s）
+    const r = await exec({ command: 'sleep 2 &', run_in_background: true });
+    const bgId = bgIdOf(r);
+    const cmd = findBgCommand(bgId, ctx.streamSessionId)!;
+    await vi.waitFor(() => expect(cmd.status).toBe('shell-exited'), { timeout: 8000 });
+    const ended = await read(bgId, 10000);
+    expect(ended).toContain('已结束（exit_code: 0');
+    const secs = /运行 (\d+)s/.exec(ended)?.[1];
+    expect(secs).toBeDefined();
+    const spy = vi.spyOn(Date, 'now').mockReturnValue(cmd.startedAt + 600_000);
+    try {
+      const later = await read(bgId);
+      expect(later).toContain(`运行 ${secs}s`);
+      expect(later).not.toContain('运行 600s');
+    } finally {
+      spy.mockRestore();
+    }
+  }, 20_000);
 
   it('显式后台：约 1 秒内返回编号与日志路径，日志文件已创建', async () => {
     const startedAt = Date.now();
@@ -284,11 +312,7 @@ describe('bash 显式后台（run_in_background: true）', () => {
     expect(done).not.toContain('err-y');
   }, 15_000);
 
-  it('日志文件读不到（EACCES）→ 带等待的读取立即返回说明文本，不等满 waitMs', async () => {
-    // chmod 000 的文件 stat 得到、打开抛 EACCES——win32 无完整 POSIX 权限位、root 越权读，语义不可造，跳过
-    if (process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() === 0)) {
-      return;
-    }
+  itEacc('日志文件读不到（EACCES）→ 带等待的读取立即返回说明文本，不等满 waitMs', async () => {
     const r = await exec({ command: 'sleep 30', run_in_background: true });
     const bgId = bgIdOf(r);
     const cmd = findBgCommand(bgId, ctx.streamSessionId)!;
@@ -462,12 +486,7 @@ describe('bash 显式后台（run_in_background: true）', () => {
     }
   }, 10_000);
 
-  it('日志目录删不掉（EPERM）→ warn 一行、AbortError 照常交付、目录留下', async () => {
-    // chmod 0o500（可列不可写）的目录里 rmSync 删文件必 EPERM——win32 无完整
-    // POSIX 权限位、root 越权删，语义不可造，跳过
-    if (process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() === 0)) {
-      return;
-    }
+  itEacc('日志目录删不掉（EPERM）→ warn 一行、AbortError 照常交付、目录留下', async () => {
     // 窗口内点停止的 removeLogDir 路径：目录在 spawn 之前创建（此时尚未登记），
     // 从目录差集观察它建好，chmod 成 0o500 让删除必失败
     const dirsBefore = new Set(fs.readdirSync(resolveBashBgDir()));

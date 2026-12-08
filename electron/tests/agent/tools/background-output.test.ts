@@ -41,6 +41,13 @@ afterEach(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
+// chmod 语义（win32 无完整权限位、root 越权）不可造的用例用 itEacc 跳过——汇总行
+// 如实显示 skipped，而不是在体内早退成「pass」（2026-12-08 整分支复审改准）
+const itEacc =
+  process.platform !== 'win32' && !(typeof process.getuid === 'function' && process.getuid() === 0)
+    ? it
+    : it.skip;
+
 describe('createMemoryTail', () => {
   it('分块推入后一次读出；读完再读为空', () => {
     const t = createMemoryTail(10);
@@ -232,11 +239,20 @@ describe('createFileTail', () => {
     expect(t.detectWindow(3)).toBe('文中文');
   });
 
-  it('读日志出错（EACCES）不再被吞成「没有新输出」：hasUnread 为 false、readNew 空、error() 给出错误码；权限恢复后自愈', () => {
-    // chmod 000 的文件 stat 得到、打开抛 EACCES——win32 无完整 POSIX 权限位、root 越权读，语义不可造，跳过
-    if (process.platform === 'win32' || (typeof process.getuid === 'function' && process.getuid() === 0)) {
-      return;
-    }
+  it('hasUnread 对「字节数完整但值非法」的 3 字节尾判为可交付（探测窗口 4 码元；2 码元会漏报）', () => {
+    // ed a0 80 是非法三字节序列（编码了代理码点），Node 的 StringDecoder 解出 3 个
+    // 替换符；2 码元窗口「放不下」→ consumed=0 → 漏报成「没有可交付的完整字符」，
+    // 这 3 个替换符在后续输出到来前对轮询方不可见。窗口取 4 才覆盖 ≤3 字节残尾
+    // 任何解出结果的码元数。
+    const file = join(dir, 'bg-bad-tail.log');
+    writeFileSync(file, Buffer.from([0xed, 0xa0, 0x80]));
+    const t = createFileTail(file);
+    expect(t.hasUnread()).toBe(true);
+    expect(t.readNew(10240).text).toBe('\uFFFD\uFFFD\uFFFD');
+    expect(t.hasUnread()).toBe(false);
+  });
+
+  itEacc('读日志出错（EACCES）不再被吞成「没有新输出」：hasUnread 为 false、readNew 空、error() 给出错误码；权限恢复后自愈', () => {
     const file = join(dir, 'bg.log');
     writeFileSync(file, 'hello', 'utf8');
     const t = createFileTail(file);

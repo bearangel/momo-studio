@@ -304,6 +304,9 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext,
   } catch (err) {
     try { fs.closeSync(outFd); } catch { /* 已关闭 */ }
     removeLogDir();
+    // profile 在 resolveShellSpawn 里已经写出（此时已落盘）——errFd 失败没有 close
+    // 事件，就地清掉，与 spawn 同步抛错路径同口径
+    cleanProfileFiles();
     throw err;
   }
   let child: ChildProcess;

@@ -224,6 +224,25 @@ describe('bash 到点转后台与读取', () => {
     expect(last).toContain('不会自行结束的服务');
   }, 10_000);
 
+  it('已结束的运行时长取结束时刻（auto 的 close 落定）：再过 10 分钟读取仍是结束时的秒数', async () => {
+    const tools = new ShellTools();
+    const bgId = bgIdOf(await tools.execute('bash', { command: 'sleep 3; echo hi', timeoutMs: 1000 }, ctx));
+    const cmd = findBgCommand(bgId, ctx.streamSessionId)!;
+    await vi.waitFor(() => expect(cmd.status).toBe('ended'), { timeout: 10_000 });
+    const ended = await read(tools, bgId);
+    expect(ended).toContain('已结束（exit_code: 0');
+    const secs = /运行 (\d+)s/.exec(ended)?.[1];
+    expect(secs).toBeDefined();
+    const spy = vi.spyOn(Date, 'now').mockReturnValue(cmd.startedAt + 600_000);
+    try {
+      const later = await read(tools, bgId);
+      expect(later).toContain(`运行 ${secs}s`);
+      expect(later).not.toContain('运行 600s');
+    } finally {
+      spy.mockRestore();
+    }
+  }, 20_000);
+
   it('到上限的读取先把显式后台的状态落准再返回（前缀带此刻状态，两种形态整句锁）', async () => {
     const tools = new ShellTools();
     // 到点转后台：命令还在跑（sleep 30）→ 状态行「运行中」；整句 toBe（冻结时钟定秒数）
