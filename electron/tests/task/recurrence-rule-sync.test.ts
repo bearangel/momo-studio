@@ -14,7 +14,7 @@ const stripComments = (rel: string): string =>
   fs.readFileSync(path.resolve(__dirname, rel), 'utf8').split('\n').filter((l) => !l.startsWith('//')).join('\n').trim();
 
 describe('recurrence-rule 镜像同步（electron ↔ renderer）', () => {
-  it('导出名单一致，去掉注释后源码逐字相同', () => {
+  it('导出名单一致，去掉行首 // 注释行后源码逐字相同', () => {
     expect(Object.keys(renderer).sort()).toEqual(Object.keys(main).sort());
     expect(stripComments('../../../renderer/src/lib/recurrence-rule.ts')).toBe(stripComments('../../src/main/task/recurrence-rule.ts'));
   });
@@ -43,14 +43,17 @@ describe('recurrence-rule 镜像同步（electron ↔ renderer）', () => {
     }
   });
   it('builderToRule：同一组界面模型两侧结果相同', () => {
-    // 按入参形状（BuilderModel）构造：间隔 / 每周固定时间点 / 每天时间段各一个
-    const models: Array<main.BuilderModel> = [
-      { ...main.emptyBuilderModel('interval'), everyN: 30, unit: 'm' },
-      { ...main.emptyBuilderModel('weekly'), weekdays: [1, 3, 5], hours: [9], minutes: [0] },
-      { ...main.emptyBuilderModel('daily'), timeKind: 'window', windowStart: '08:00', windowEveryHours: 2, windowEnd: '18:00' },
+    // 按入参形状（BuilderModel）构造：间隔 / 每周固定时间点 / 每天时间段各一个。
+    // 两侧各用本侧模块的 emptyBuilderModel 构造，连默认值的漂移也一并盖上
+    const makeModels = (empty: typeof main.emptyBuilderModel): Array<main.BuilderModel> => [
+      { ...empty('interval'), everyN: 30, unit: 'm' },
+      { ...empty('weekly'), weekdays: [1, 3, 5], hours: [9], minutes: [0] },
+      { ...empty('daily'), timeKind: 'window', windowStart: '08:00', windowEveryHours: 2, windowEnd: '18:00' },
     ];
-    for (const model of models) {
-      expect(renderer.builderToRule(model)).toEqual(main.builderToRule(model));
+    const mainModels = makeModels(main.emptyBuilderModel);
+    const rendererModels = makeModels(renderer.emptyBuilderModel);
+    for (let i = 0; i < mainModels.length; i += 1) {
+      expect(renderer.builderToRule(rendererModels[i]!)).toEqual(main.builderToRule(mainModels[i]!));
     }
   });
 });

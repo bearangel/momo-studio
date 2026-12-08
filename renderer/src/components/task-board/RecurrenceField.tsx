@@ -5,15 +5,16 @@
 // 收尾槽位：格式提示 / 报错行 / 摘要块，定值 V40）。
 //
 // 受控契约（Task 12 的弹窗依赖此形状）：props.value 即规则串，只在挂载时读取
-// （弹窗每次打开都会重新挂载）；用户动过控件之后，模型每次变化经 builderToRule
-// 归一后由 onChange 回传 { rule, error }——不完整或非法时 rule 为 null、error 带
-// 人话（文案全部来自规则模块镜像，组件不另写）。用户还没动过任何控件时，cron 族
-// 的回传取原文（D2，2026-12-07 真机验收——摘要块与看板卡片同一句，不动规则直接
-// 保存不改写库里原文）；旧编码照旧回传归一后的串。「接下来几次」的日期推算只在
-// 主进程做（设计 R7）：规则合法时以 250ms 防抖调 task:previewRecurrence 刷新摘要
-// 块，迟到响应按规则串比对丢弃；规则变为空或不完整时摘要块立即清掉，不留上一
-// 次的。「运行时刻」一行由模型本地算出（选中小时 × 选中分钟，按时间先后；超 12
-// 个折叠并缀总数）。
+// （挂载瞬间用一个 ref 承接原文——此后父组件换引用不影响回传；弹窗每次打开都会
+// 重新挂载）；挂载即回调一次，之后规则串或错误串变化时由 onChange 回传
+// { rule, error }——不完整或非法时 rule 为 null、error 带人话（文案全部来自规则
+// 模块镜像，组件不另写）。用户还没动过任何控件时，cron 族的回传取**挂载时的
+// 原文**（D2，2026-12-07 真机验收——摘要块与看板卡片同一句，不动规则直接保存不
+// 改写库里原文）；旧编码照旧回传归一后的串。「接下来几次」的日期推算只在主进程做
+// （设计 R7）：规则合法时以 250ms 防抖调 task:previewRecurrence 刷新摘要块，迟到
+// 响应按规则串比对丢弃；规则变为空或不完整时摘要块立即清掉，不留上一次的。
+// 「运行时刻」一行由模型本地算出（选中小时 × 选中分钟，按时间先后；超 12 个折叠
+// 并缀总数）。
 // 视觉定值照获批预览清单 V05–V43（.superpowers/sdd/2026-12-07-cron-recurrence/
 // preview-values.md），类名逐条照抄；实现提醒见 task-10-report.md 第 7 节
 // （分段控件外层 items-start、「其他分钟」回车 preventDefault、时间框 88px 下限、
@@ -192,7 +193,7 @@ function ToggleButton({
 }
 
 export interface RecurrenceFieldProps {
-  /** 规则串本身（真相）；null = 不重复。只在挂载时读取——弹窗每次打开都会重新挂载 */
+  /** 规则串本身（真相）；null = 不重复。只在挂载时读取——实现用 initialValueRef 承接挂载瞬间的值，此后父组件换引用不跟 */
   value: string | null;
   /** 规则串或错误串变化时回调（两者都没变不重发；挂载那次照发）：rule = 此刻应保存的规则（不完整或非法时为 null），error = 就地错误（无错为 null） */
   onChange: (next: { rule: string | null; error: string | null }) => void;
@@ -200,8 +201,10 @@ export interface RecurrenceFieldProps {
 }
 
 export function RecurrenceField({ value, onChange, disabled = false }: RecurrenceFieldProps): JSX.Element {
-  // 建模只在挂载时做一次（value 是弹窗打开那一刻的规则）
-  const [model, setModel] = useState<BuilderModel>(() => ruleToBuilder(value));
+  // 建模只在挂载时做一次（value 是弹窗打开那一刻的规则）；原文回传同样只认
+  // 挂载瞬间的值——父组件（详情面板 5 秒轮询）换新引用时不跟（契约：只在挂载时读）
+  const initialValueRef = useRef(value);
+  const [model, setModel] = useState<BuilderModel>(() => ruleToBuilder(initialValueRef.current));
   // 「其他分钟」的草稿（V20：回车或失焦才提交成按钮）
   const [otherMinuteDraft, setOtherMinuteDraft] = useState('');
   // 预览结果连同它对应的规则串一起存——迟到响应按规则串比对丢弃（任务书 Step 3）
@@ -223,8 +226,8 @@ export function RecurrenceField({ value, onChange, disabled = false }: Recurrenc
   const modelRule = validation.ok ? validation.rule : null;
   const error = validation.ok ? null : validation.error;
   const rule =
-    !touchedRef.current && value !== null && value.startsWith('cron:') && modelRule !== null
-      ? value
+    !touchedRef.current && initialValueRef.current !== null && initialValueRef.current.startsWith('cron:') && modelRule !== null
+      ? initialValueRef.current
       : modelRule;
 
   // 父组件每次渲染可能传新函数——onChange 经 ref 取最新引用，不进依赖数组
@@ -264,7 +267,10 @@ export function RecurrenceField({ value, onChange, disabled = false }: Recurrenc
   }, [rule]);
 
   const patchModel = (partial: Partial<BuilderModel>): void => {
-    touchedRef.current = true; // D2：任何控件交互之后，回传一律按模型重新生成
+    // D2：任何控件交互之后（含无效操作——已全选时点「工作日」、重复提交一个已选
+    // 分钟，模型内容不变也置位），回传一律按模型重新生成：于是回传从挂载原文切到
+    // 生成的规范串。任务书允许的接受行为，不另做「是否真的变了」的判定
+    touchedRef.current = true;
     setModel((prev) => ({ ...prev, ...partial }));
   };
   const toggleValue = (values: number[], v: number): number[] =>
@@ -275,7 +281,10 @@ export function RecurrenceField({ value, onChange, disabled = false }: Recurrenc
   // 值不是 0–59 的整数 → 不加入，但草稿仍要清空：控件是 max=59 的 number 输入，
   // 留着非法草稿会被弹窗 <form> 的约束校验拦下弹原生气泡，而字段自己的报错行是空的（评审后补测 #2）
   const commitOtherMinute = (): void => {
-    const parsed = Number.parseInt(otherMinuteDraft, 10);
+    // Number() 而非 parseInt：`12.5` 不是 0–59 的整数，不加入（R-P13）；空草稿
+    // （Number('') = 0）也不加入——只收用户真的键入的整数
+    const draft = otherMinuteDraft.trim();
+    const parsed = draft === '' ? Number.NaN : Number(draft);
     setOtherMinuteDraft('');
     if (!Number.isInteger(parsed) || parsed < 0 || parsed > 59) return;
     patchModel({ minutes: [...new Set([...model.minutes, parsed])] });

@@ -59,7 +59,8 @@ interface SegmentDef {
   readonly rawMax: number;
   /** 本段可识别的英文缩写 → 原始数值（仅月 / 星期段非 null） */
   readonly aliases: ReadonlyMap<string, number> | null;
-  /** 星期段：单值 7 归一成 0；区间展开值里的 7 也映射成 0 */
+  /** 星期段：单值 7 归一成 0；区间展开值里的 7 也映射成 0；同时是「区间首端点
+   *  为 7 且方向不对时按 0 重试」的开关 */
   readonly sundaySeven: boolean;
 }
 
@@ -108,8 +109,9 @@ function unsupportedItem(segNo: number, label: string, raw: string): string {
  * 区间 `a-b` 与 `a-b/n`。校验次序：写法 → 步长（> 0 且为安全整数）→ 越界 →
  * 区间方向，首个错误即返回。
  * 星期段数值域 0–7：单值 7 归一成 0；区间端点按 0–7 判，端点的 7 原样保留；
- * 首端点为 7 且首 > 尾时按 0 重试一次（SUN-MON、7-1 = 周日到周一），重试后
- * 仍方向不对才报「需从小到大」。
+ * 首端点为 7 且首 > 尾时按 0 重试一次（SUN-MON、7-1 = 周日到周一）——重试后首
+ * 端点即 0、尾端点经越界检查已 ≥ 0，方向必然成立，故重试不会再报「需从小到大」；
+ * 这句报错只由未触发重试的区间给出。
  */
 function parseItem(def: SegmentDef, segNo: number, raw: string): ItemResult {
   // 步长拆分：base[/step]——step 必须是纯数字且大于 0
@@ -168,8 +170,9 @@ function parseItem(def: SegmentDef, segNo: number, raw: string): ItemResult {
     return { ok: false, error: `${def.label}的区间 ${shown} 超出 ${def.min}–${def.rawMax}` };
   }
   // 星期段惯用写法：首端点是 7（数字 `7` 或别名 `SUN`）且首 > 尾时按 0 重试
-  // 一次（「周日写段首」的 SUN-MON、7-1 = 周日到周一）；重试后仍方向不对才报
-  // 「需从小到大」。不触发重试的端点 7 原样保留（如 6-7、7-7）
+  // 一次（「周日写段首」的 SUN-MON、7-1 = 周日到周一）。重试后首端点即 0、尾端点
+  // 经越界检查已 ≥ 0，方向必然成立——「需从小到大」只由未触发重试的区间给出；
+  // 不触发重试的端点 7 原样保留（如 6-7、7-7）
   const start = def.sundaySeven && a === 7 && a > b ? 0 : a;
   if (start > b) return { ok: false, error: `${def.label}的区间 ${shown} 需从小到大` };
   const values = expand(start, b, step ?? 1).map((v) => (def.sundaySeven && v === 7 ? 0 : v));
@@ -239,7 +242,7 @@ export function parseCron(expression: string): CronParse {
   for (const def of SEGMENT_DEFS) {
     segNo += 1;
     // 段数已校验为 5、定义表也是 5 项——按位取段原始串运行时恒存在；
-    // ?? '' 仅作 noUncheckedIndexedAccess 的类型兜底（双端独立声明、契约测试锁死的惯例）
+    // ?? '' 仅作 noUncheckedIndexedAccess 的类型兜底（同 recognizeRule 里捕获组的兜底写法）
     const res = parseSegment(def, segNo, parts[segNo - 1] ?? '');
     if (!res.ok) return res;
     normalized.push(res.text);
@@ -286,9 +289,9 @@ type RecognizedRule =
  * 内部：三族识别（不 trim，由调用方决定传什么串）。返回 null = 不是任何一族。
  * 识别顺序：`every:` → `cron:` → 旧编码 `daily@` / `weekly@`——旧编码在此换算成
  * cron 表达式再交 parseCron（设计 R1 / R3），换算后越界的数值（如 `daily@25:00`、
- * `daily@09:60`）由 parseCron 拒绝，与旧实现同一判定域；`weekly@` 的星期只认
- * 0–6（与旧实现同值域，7 及以上判非法，存量库里这类串改前本就不续期，不因升级
- * 开始续期）。各族正则都锚定原文首尾（入参是 string，本函数不 trim，是否 trim
+ * `daily@09:60`）由 parseCron 拒绝，值域与 cron 写入口一致；`weekly@` 的星期由
+ * 正则限定在 0–6（7 及以上识别不出、判非法——存量库里这类串改前本就不续期，
+ * 不因升级开始续期）。各族正则都锚定原文首尾（入参是 string，本函数不 trim，是否 trim
  * 由调用方决定——读侧传 `rule ?? ''`：纯空白落到底部返回 null，带首尾空白的串
  * 也与旧 nextRun 一致判非法；写侧传 trim 后的串）。
  * 三族的正则、换算模板与间隔下限本文件内只此一份（渲染层镜像
@@ -500,10 +503,11 @@ function looksLikeCron(text: string): boolean {
  * 且 n × 单位毫秒不超 Date 上限（否则报「间隔需大于 0」/「间隔数值超出支持的
  * 范围」——超范围的 n 归一成科学计数法会读不出来）；cron 族经 admitCronRule
  * 透传 parseCron 的人话报错（如 `daily@25:00` →「小时 25 超出 0–23」）并判
- * 5 年内可达（间隔族恒有下一刻，不做此检查）。不带前缀的裸输入按 looksLikeCron
- * 的三分支交 parseCron：恰 5 段的一律交——`?` `#` 等不支持的写法由它报具体错；
- * 4、6、7 段且长得像 cron 的也交，段数不对的两句人话（设计附录 B）由它给出；
- * 其余自由文本（`每周一`、`@daily`、`daily`、`every 30m`）才落「无法识别」。
+ * 5 年内可达（间隔族恒有下一刻，不做此检查）。未被 recognizeRule 接住的输入按
+ * looksLikeCron 的三分支交 parseCron——不只是无前缀的自由文本：前缀族里正则接
+ * 不住的串（`every:30x` 等）也到这里：恰 5 段的一律交——`?` `#` 等不支持的写法由
+ * 它报具体错；4、6、7 段且长得像 cron 的也交，段数不对的两句人话（设计附录 B）
+ * 由它给出；其余自由文本（`每周一`、`@daily`、`daily`、`every 30m`）才落「无法识别」。
  * 全程不抛错，失败一律走返回值（规则坏不得拖垮调用方）。
  */
 export function validateRecurrenceRule(rule: unknown, now?: number): RecurrenceValidation {
@@ -525,9 +529,10 @@ export function validateRecurrenceRule(rule: unknown, now?: number): RecurrenceV
     return admitCronRule(recognized.parsed, now ?? Date.now());
   }
 
-  // 不带任何前缀的输入（前缀族已被识别助手接住）：恰 5 段一律交 parseCron——
-  // `?` `#` 等不支持的写法由它报具体错；4 / 6 / 7 段且长得像 cron 的也交，
-  // 段数人话由它给出；其余自由文本「无法识别」（三分支见 looksLikeCron）
+  // 未被识别助手接住的输入（不只是无前缀的裸输入——前缀族里正则接不住的串也
+  // 到这里）：恰 5 段一律交 parseCron——`?` `#` 等不支持的写法由它报具体错；
+  // 4 / 6 / 7 段且长得像 cron 的也交，段数人话由它给出；其余自由文本「无法识别」
+  // （三分支见 looksLikeCron）
   if (looksLikeCron(trimmed)) return admitCronRule(parseCron(trimmed), now ?? Date.now());
   return { ok: false, error: UNRECOGNIZED_RULE };
 }
@@ -641,7 +646,8 @@ function splitSegments(expression: string): string[] {
  * 范围的区间按固定时间点回读。全程不抛错。
  */
 export function ruleToBuilder(rule: string | null): BuilderModel {
-  const text = rule ?? '';
+  // 非字符串（含 undefined）按空串处理：入口挡下类型，避免在 .trim() 处抛 TypeError
+  const text = typeof rule === 'string' ? rule : '';
   if (text.trim().length === 0) return emptyBuilderModel('once');
   const validated = validateRecurrenceRule(text);
   if (!validated.ok || validated.rule === null) {

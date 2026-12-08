@@ -191,6 +191,7 @@ describe('nextCronRun / parseRecurrenceRule / nextRecurrenceRuns（设计 R3）'
     expect(parseRecurrenceRule('every:30m')).toEqual({ family: 'interval', everyN: 30, unit: 'm' });
     expect(parseRecurrenceRule('cron:0 9 * * 1')).toEqual({ family: 'cron', expression: '0 9 * * 1' });
     expect(parseRecurrenceRule('daily@09:00')).toEqual({ family: 'cron', expression: '0 9 * * *' });
+    expect(parseRecurrenceRule('daily@09:60')).toBeNull(); // 换算后分钟越界，由 parseCron 拒绝
     expect(parseRecurrenceRule('weekly@1,09:00')).toEqual({ family: 'cron', expression: '0 9 * * 1' });
     expect(parseRecurrenceRule(null)).toBeNull();
     expect(parseRecurrenceRule('???')).toBeNull();
@@ -294,6 +295,10 @@ describe('ruleToBuilder / builderToRule（设计 R4）', () => {
     ['???', { mode: 'custom', expression: '???' }],                              // 库里的坏规则原样露出
   ])('回读 %s', (rule, expected) => {
     expect(ruleToBuilder(rule)).toMatchObject(expected);
+  });
+  it('非字符串入参不抛错：入口按空串兜底，与 null 同形（全程不抛错的承诺）', () => {
+    expect(() => ruleToBuilder(42 as unknown as string)).not.toThrow();
+    expect(ruleToBuilder(42 as unknown as string)).toEqual(ruleToBuilder(null));
   });
   it.each([
     'cron:0 9 * * *', 'cron:0 9,12,18 * * *', 'cron:0 9 * * 1-5', 'cron:0 9 1,15 * *',

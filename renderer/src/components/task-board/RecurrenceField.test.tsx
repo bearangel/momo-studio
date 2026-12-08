@@ -272,6 +272,52 @@ describe('RecurrenceField', () => {
     expect(onChange).toHaveBeenLastCalledWith({ rule: 'cron:0 9 * * *', error: null });
   });
 
+  // 契约：value 只在挂载时读——原文回传经 initialValueRef 承接挂载瞬间的值，
+  // 父组件（TaskDetailPanel 5 秒轮询）换新引用时摘要与回传都不跟
+  it('挂载后父组件换 value 引用：回传与摘要仍按挂载时的原文（initialValueRef）', async () => {
+    const onChange = vi.fn();
+    const { rerender } = render(<RecurrenceField value="cron:0 9 * * *" onChange={onChange} />);
+    await waitFor(() => expect(preview).toHaveBeenCalledWith({ rule: 'cron:0 9 * * *' }));
+    rerender(<RecurrenceField value="cron:0 18 * * *" onChange={onChange} />);
+    expect(onChange).toHaveBeenLastCalledWith({ rule: 'cron:0 9 * * *', error: null });
+    expect(preview).not.toHaveBeenCalledWith({ rule: 'cron:0 18 * * *' });
+  });
+
+  it('原文是 cron 族但校验不过（cron:99 99 * * *）：rule 为 null、带人话错误（原文回传的守卫）', () => {
+    const onChange = vi.fn();
+    render(<RecurrenceField value="cron:99 99 * * *" onChange={onChange} />);
+    expect(onChange).toHaveBeenLastCalledWith({ rule: null, error: '分钟 99 超出 0–59' });
+  });
+
+  it('「其他分钟」留空失焦：不置位、不改写表达式（挂载原文照旧回传）', () => {
+    const onChange = vi.fn();
+    render(<RecurrenceField value="cron:0 9 * * 1,2,3,4,5" onChange={onChange} />);
+    fireEvent.blur(screen.getByLabelText('其他分钟'));
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenLastCalledWith({ rule: 'cron:0 9 * * 1,2,3,4,5', error: null });
+  });
+
+  it('其他分钟输入 12.5：不是 0–59 的整数，不加入、草稿仍清空（R-P13）', () => {
+    const onChange = vi.fn();
+    render(<RecurrenceField value="cron:0,30 9 * * *" onChange={onChange} />);
+    const other = screen.getByLabelText('其他分钟');
+    fireEvent.change(other, { target: { value: '12.5' } });
+    fireEvent.blur(other);
+    expect((other as HTMLInputElement).value).toBe('');
+    expect(screen.queryByRole('button', { name: '12 分' })).toBeNull();
+    expect(screen.queryByRole('button', { name: /12\.5/ })).toBeNull();
+  });
+
+  // 无效操作也算「动过」是任务书允许的接受行为（patchModel 首行置位，无内容比较）：
+  // 已全选时再点「工作日」（模型内容不变）→ 回传从原文切到生成的规范串
+  it('无效操作也算「动过」：已全选时点「工作日」→ 回传从原文切到生成的规范串', () => {
+    const onChange = vi.fn();
+    render(<RecurrenceField value="cron:0 9 * * 1,2,3,4,5" onChange={onChange} />);
+    expect(onChange).toHaveBeenLastCalledWith({ rule: 'cron:0 9 * * 1,2,3,4,5', error: null });
+    fireEvent.click(screen.getByRole('button', { name: '工作日' }));
+    expect(onChange).toHaveBeenLastCalledWith({ rule: 'cron:0 9 * * 1-5', error: null });
+  });
+
   // ── D3（2026-12-07 真机验收，预览定值 V37）：「接下来」按天成组 ──
   // 「接下来」一行折行时，日期与其首个时刻不得被拆到两行——同一天的「日期 +
   // 它的时刻」整组包进一个不折行的内联块，折行只发生在组与组之间（「；」之后）。
