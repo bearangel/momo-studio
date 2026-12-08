@@ -7,7 +7,7 @@
 //   4. 标题为空时禁用创建按钮
 //   5. 提交成功后调 onCreated(taskId) + onClose（none 默认路径回归锁）
 //   6. 选团队目标 → create 携带 targetTeamId（v29）
-//   7. 选循环每天 09:00 → create 携带 recurrenceRule=daily@09:00（v29）
+//   7. 选循环每天 09:00 → create 携带归一 cron 规则（Task 12 接入 RecurrenceField）
 //   8. 团队目标未选时禁用创建按钮，选中后恢复（v29 校验路径）
 //   9. M2.1 T8：单/批量 seg；批量 N 行→N 任务（空行跳过）统一路由；**本机批量走
 //      单 IPC task.createBatch（M3.3 替换逐行循环，store 真实实现承接）**；group/node
@@ -15,10 +15,10 @@
 //  10. M3.3 `::` 依赖语法：parseTaskLine 纯函数（无依赖行零变化锁）+ 批量/单任务
 //      提交链 dependsOn 透传 + 整批 rejection / per-item 失败展示
 //
-// Mock 策略：mock ../../ipc/client（IPC 进程边界，业务逻辑 serializeRecurrence /
-// task.store 走真实实现），agent.listMembers / team.list / session.list / task.create /
-// task.createBatch / hub.routingPrecheck / hub.submitRoutedTask 均为 vi.fn()，
-// 返回形状与 types.d.ts 契约对齐。
+// Mock 策略：mock ../../ipc/client（IPC 进程边界，业务逻辑 task.store 走真实实现；
+// 循环规则经 RecurrenceField 本地归一，previewRecurrence 在定义处备好），agent.listMembers /
+// team.list / session.list / task.create / task.createBatch / hub.routingPrecheck /
+// hub.submitRoutedTask 均为 vi.fn()，返回形状与 types.d.ts 契约对齐。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import { CreateTaskDialog, parseTaskLine, TASK_HITL_REQUIRED_MINOR, TEAM_DELEGATION_REQUIRED_MINOR } from './CreateTaskDialog';
@@ -31,7 +31,7 @@ import type { GroupRow, HubStatus, RoutingPrecheckResult, Team, Workspace, Works
 const {
   mockTaskCreate, mockTaskCreateBatch, mockListAssignments, mockTeamList, mockSessionList, mockTaskGroupList,
   mockRoutingPrecheck, mockSubmitRoutedTask, mockGetDelegationSettings, mockWorkspaceList, showToastMock,
-  mockHubGetStatus, mockHubGetNodes, mockHubOnStateChanged, mockHubOnNodePresence,
+  mockHubGetStatus, mockHubGetNodes, mockHubOnStateChanged, mockHubOnNodePresence, mockPreviewRecurrence,
 } = vi.hoisted(() => ({
   mockTaskCreate: vi.fn(),
   mockTaskCreateBatch: vi.fn(),
@@ -49,11 +49,13 @@ const {
   mockHubGetNodes: vi.fn().mockResolvedValue([]),
   mockHubOnStateChanged: vi.fn(() => () => {}),
   mockHubOnNodePresence: vi.fn(() => () => {}),
+  // 循环规则预览（RecurrenceField 挂载合法规则后 250ms 防抖调用）
+  mockPreviewRecurrence: vi.fn().mockResolvedValue({ valid: true, error: null, summary: '每天 09:00', expression: '0 9 * * *', nextRuns: [] }),
 }));
 
 vi.mock('../../ipc/client', () => ({
   ipc: {
-    task: { create: mockTaskCreate, createBatch: mockTaskCreateBatch },
+    task: { create: mockTaskCreate, createBatch: mockTaskCreateBatch, previewRecurrence: mockPreviewRecurrence },
     agent: { listMembers: mockListAssignments },
     team: { list: mockTeamList },
     session: { list: mockSessionList },
@@ -434,50 +436,61 @@ describe('CreateTaskDialog', () => {
     );
   });
 
-  it('选循环每天 09:00 → create 携带 recurrenceRule=daily@09:00', async () => {
+  // Task 12：循环规则换 RecurrenceField——每天 09:00 归一成 cron 入库
+  it('选循环每天 09:00 → create 携带归一 cron 规则（cron:0 9 * * *）', async () => {
     const onCreated = vi.fn();
     render(<CreateTaskDialog open onClose={() => {}} onCreated={onCreated} workspaceId="ws1" />);
     fireEvent.change(screen.getByLabelText('标题*'), { target: { value: '日报' } });
-    fireEvent.change(screen.getByLabelText('循环规则'), { target: { value: 'daily' } });
-    fireEvent.change(screen.getByLabelText('运行时间'), { target: { value: '09:00' } });
+    fireEvent.click(screen.getByRole('radio', { name: '每天' }));
+    fireEvent.click(screen.getByRole('button', { name: '9 点' }));
+    fireEvent.click(screen.getByRole('button', { name: '0 分' }));
     fireEvent.click(screen.getByRole('button', { name: '创建任务' }));
     await waitFor(() => expect(onCreated).toHaveBeenCalled());
     expect(mockTaskCreate).toHaveBeenCalledWith(
-      expect.objectContaining({ recurrenceRule: 'daily@09:00' }),
+      expect.objectContaining({ recurrenceRule: 'cron:0 9 * * *' }),
     );
   });
 
-  // M-e 回归锁：间隔下限 1——负数/零不能穿透序列化（every:-5m 会打穿 electron
-  // 侧 nextRun 的 \d+ 解析，循环任务静默失效）。min 属性是第一道防线（浏览器
-  // 约束校验拦截提交），handleSubmit 的 Math.max 钳制是第二道（程序化提交路径）
-  it('固定间隔输入负数 → 序列化前钳到下限 1（recurrenceRule=every:1m）', async () => {
-    const onCreated = vi.fn();
-    render(<CreateTaskDialog open onClose={() => {}} onCreated={onCreated} workspaceId="ws1" />);
+  // M-e 回归锁改写（Task 12 接线后）：负数/零不再有「序列化前钳制」——RecurrenceField 的
+  // builderToRule 对间隔 < 1 直接报错，规则回传 null、提交按钮禁用，非法间隔进不了载荷
+  //（主进程 validateRecurrenceRule 是最后一道）。handleSubmit 的报错守卫是双保险（绕过
+  // 按钮的程序化提交也拦下——Dialog 经 portal 渲染到 body，从 document 取 form 直发 submit）
+  it('固定间隔输入负数 → 规则报错、创建按钮禁用，程序化提交也不发 create', () => {
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
     fireEvent.change(screen.getByLabelText('标题*'), { target: { value: '轮询' } });
-    fireEvent.change(screen.getByLabelText('循环规则'), { target: { value: 'every' } });
-    // 第一道防线：Input 带 min=1（jsdom 据此拦截按钮点击提交，故下文直发 submit）
-    expect(screen.getByLabelText('间隔数值')).toHaveAttribute('min', '1');
+    fireEvent.click(screen.getByRole('radio', { name: '间隔' }));
     fireEvent.change(screen.getByLabelText('间隔数值'), { target: { value: '-5' } });
-    // 第二道防线：绕过按钮（约束校验拦截层）直发 submit 事件，锁 handleSubmit 钳制
-    // （Dialog 经 portal 渲染到 body，container 内无 form，从 document 取）
+    expect(screen.getByRole('alert')).toHaveTextContent('间隔需为大于 0 的整数');
+    expect(screen.getByRole('button', { name: '创建任务' })).toBeDisabled();
     fireEvent.submit(document.querySelector('form')!);
-    await waitFor(() => expect(onCreated).toHaveBeenCalled());
-    expect(mockTaskCreate).toHaveBeenCalledWith(
-      expect.objectContaining({ recurrenceRule: 'every:1m' }),
-    );
+    expect(mockTaskCreate).not.toHaveBeenCalled();
   });
 
   it('固定间隔输入合法值 → 原样透传（every:30m 不受下限影响）', async () => {
     const onCreated = vi.fn();
     render(<CreateTaskDialog open onClose={() => {}} onCreated={onCreated} workspaceId="ws1" />);
     fireEvent.change(screen.getByLabelText('标题*'), { target: { value: '轮询' } });
-    fireEvent.change(screen.getByLabelText('循环规则'), { target: { value: 'every' } });
+    fireEvent.click(screen.getByRole('radio', { name: '间隔' }));
     fireEvent.change(screen.getByLabelText('间隔数值'), { target: { value: '30' } });
     fireEvent.click(screen.getByRole('button', { name: '创建任务' }));
     await waitFor(() => expect(onCreated).toHaveBeenCalled());
     expect(mockTaskCreate).toHaveBeenCalledWith(
       expect.objectContaining({ recurrenceRule: 'every:30m' }),
     );
+  });
+
+  // D8 验收联动（Task 12 接线）：联动挂到 RecurrenceField 的 onChange 上——用户没显式
+  // 选过验收方式时，规则非空 → 自动验收；选回不重复（规则为空）→ 人工验收。
+  // 单选的可访问名 = label 全文（标题 + 说明两段 span 拼接），按前缀正则取
+  it('选了带循环的规则且用户没动过验收方式 → 自动验收被选中；选回不重复 → 人工验收', () => {
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
+    expect(screen.getByRole('radio', { name: /^人工验收（交付型任务）/ })).toBeChecked(); // 缺省人工
+    fireEvent.click(screen.getByRole('radio', { name: '每天' }));
+    fireEvent.click(screen.getByRole('button', { name: '9 点' }));
+    fireEvent.click(screen.getByRole('button', { name: '0 分' }));
+    expect(screen.getByRole('radio', { name: /^自动验收（循环 \/ 巡检任务推荐）/ })).toBeChecked();
+    fireEvent.click(screen.getByRole('radio', { name: '不重复' }));
+    expect(screen.getByRole('radio', { name: /^人工验收（交付型任务）/ })).toBeChecked();
   });
 
   it('团队目标未选时禁用创建按钮，选中后恢复', async () => {

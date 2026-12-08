@@ -32,7 +32,6 @@ import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type Rea
 import { TriangleAlert, Users, X } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import type { PermissionTier, RoutingPrecheckResult, TaskCreateBatchResult, TaskRouting, WorkspaceAgentMember } from '../../ipc/types';
-import { serializeRecurrence, type RecurrencePreset } from '../../lib/recurrence';
 import { rpcErrorMessage } from '../../lib/rpc-error';
 import { availableMembers } from '../../lib/member-status';
 import { useGroupStore } from '../../stores/group.store';
@@ -43,6 +42,7 @@ import { Button } from '../ui/Button';
 import { Input } from '../ui/Input';
 import { Select } from '../ui/Select';
 import { Segmented } from '../ui/Segmented';
+import { RecurrenceField } from '../task-board/RecurrenceField';
 import { RunRoutingField } from '../workgroup/RunRoutingField';
 import { showToast } from '../ui/Toast';
 
@@ -74,7 +74,6 @@ interface CreateTaskDialogProps {
 
 type Priority = 'low' | 'medium' | 'high';
 type TargetKind = 'none' | 'agent' | 'team' | 'session';
-type RecurrenceKind = 'once' | 'every' | 'daily' | 'weekly';
 type CreateMode = 'single' | 'batch';
 /** M5.3 外派执行方式：单 agent（默认）/ 团队协作 */
 type ExecMode = 'agent' | 'team';
@@ -178,15 +177,25 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
   const [targetKind, setTargetKind] = useState<TargetKind>('none');
   const [targetTeamId, setTargetTeamId] = useState('');
   const [targetSessionId, setTargetSessionId] = useState('');
-  const [recurrenceKind, setRecurrenceKind] = useState<RecurrenceKind>('once');
+  // 循环规则 cron 化（Task 12）：唯一循环状态，只由 RecurrenceField 的 onChange 写入
+  //（value 恒 null——新建没有既存规则；组件只在挂载时读 value，弹窗每次打开即重新挂载）。
+  // 不能在打开的重置 effect 里再写——组件与弹窗在同一次提交里挂载，子组件的挂载回调
+  // 先于父组件的 effect 执行，先写入的值会被随后执行的重置覆盖；关闭时清零（见下方 effect）
+  const [recurrence, setRecurrence] = useState<{ rule: string | null; error: string | null }>({
+    rule: null,
+    error: null,
+  });
   // D8 验收策略（2026-11-19）：循环缺省自动验收（巡检零打扰），单次缺省人工；
   // 用户显式改过后不再随循环规则联动覆盖
   const [acceptancePolicy, setAcceptancePolicy] = useState<'auto' | 'manual'>('manual');
   const [policyTouched, setPolicyTouched] = useState(false);
-  const [everyN, setEveryN] = useState('30');
-  const [everyUnit, setEveryUnit] = useState<'m' | 'h' | 'd'>('m');
-  const [recTime, setRecTime] = useState('09:00');
-  const [weekday, setWeekday] = useState('1');
+  // onChange 中转（新建弹窗专属）：验收联动（定值 V47）——用户没显式选过验收方式时，
+  // 规则非空 → 自动、为空 → 人工。联动只按 next.rule 与 policyTouched 计算，无按调用
+  // 次数计的副作用（React.StrictMode 开发模式下挂载那次回调连发两次，结果幂等）
+  const setRecurrenceLinked = (next: { rule: string | null; error: string | null }): void => {
+    setRecurrence(next);
+    if (!policyTouched) setAcceptancePolicy(next.rule !== null ? 'auto' : 'manual');
+  };
   const [teams, setTeams] = useState<DelegationTeam[]>([]);
   // M5.3 X3：外派执行方式（单 agent 默认）+ 团队下拉选中值 + 成员覆盖预检数据
   const [execMode, setExecMode] = useState<ExecMode>('agent');
@@ -245,11 +254,6 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
     setTargetKind(preset?.assigneeAgentId ? 'agent' : 'none');
     setTargetTeamId('');
     setTargetSessionId('');
-    setRecurrenceKind('once');
-    setEveryN('30');
-    setEveryUnit('m');
-    setRecTime('09:00');
-    setWeekday('1');
     setGroupId(defaultGroupId ?? '');
     setBatchText('');
     setBatchError(null);
@@ -301,6 +305,14 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
     );
     ipc.session.list(workspaceId).then((list) => setSessions(list.map((s) => ({ id: s.id, title: s.title }))));
   }, [open, preset, workspaceId, workspaceName, loadGroups, defaultGroupId, routingAvailable]);
+
+  // 关闭清零：recurrence 只由组件 onChange 写入（打开的重置 effect 不碰它）；弹窗关闭即
+  // 卸载（!open 时 return null），重新打开组件重挂载、回调按初值重来——这里清掉的是
+  // 关闭瞬间的残值，不跨开合泄漏
+  useEffect(() => {
+    if (open) return;
+    setRecurrence({ rule: null, error: null });
+  }, [open]);
 
   // M5.3 成员覆盖预检数据面（spec §5.4 本地零 hub RPC）：外派单任务 × 团队协作 ×
   // 指定节点时，本地库按名找镜像 workspace（镜像与源同名）→ 其成员名集合作为
@@ -388,17 +400,6 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
 
   const submitSingleLocal = async (): Promise<void> => {
     const priorityNum = priority === 'high' ? 10 : priority === 'medium' ? 5 : 1;
-    const rulePreset: RecurrencePreset =
-      recurrenceKind === 'every'
-        ? // 间隔下限 1：负数/零在序列化前钳制（every:-5m 不匹配 electron 侧
-          // nextRun 的 \d+ 解析，循环任务会静默失效）
-          { kind: 'every', everyN: Math.max(1, Number(everyN) || 1), everyUnit }
-        : recurrenceKind === 'daily'
-          ? { kind: 'daily', time: recTime }
-          : recurrenceKind === 'weekly'
-            ? { kind: 'weekly', weekday: Number(weekday), time: recTime }
-            : { kind: 'once' };
-    const recurrenceRule = serializeRecurrence(rulePreset);
     // M3.3：单任务标题支持同款 `::` 依赖后缀（无新控件，P2 口径——spec §2.2
     // 定稿授权）；无后缀标题 payload 零变化（不带 dependsOn 键）
     const parsed = parseTaskLine(title.trim());
@@ -413,7 +414,8 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
       assigneeAgentId: targetKind === 'agent' ? assigneeAgentId : null,
       targetTeamId: targetKind === 'team' ? targetTeamId || null : null,
       targetSessionId: targetKind === 'session' ? targetSessionId || null : null,
-      recurrenceRule,
+      // 组件归一后的规则串（不重复为 null）；error 非空时提交已被 canSubmit 拦下
+      recurrenceRule: recurrence.rule,
       scheduledAt: scheduledAt ? new Date(scheduledAt).getTime() : null,
       groupId: groupId === '' ? undefined : groupId,
       // D8：显式选择（含推断缺省的联动值）随任务落库
@@ -521,7 +523,7 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
       }
       return;
     }
-    if (!title.trim() || targetMissing) return;
+    if (!title.trim() || targetMissing || recurrence.error !== null) return;
     setSubmitting(true);
     try {
       if (remoteRouting && routingAvailable) {
@@ -536,7 +538,8 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
 
   const canSubmit =
     (mode === 'batch' ? batchCount > 0 && !delegationTeamMissing : Boolean(title.trim()) && !targetMissing) &&
-    !peerTargetUnbound;
+    !peerTargetUnbound &&
+    recurrence.error === null;
   const submitLabel =
     mode === 'batch' && batchCount > 0 ? `创建 ${batchCount} 个任务` : '创建任务';
 
@@ -879,63 +882,25 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
                   <option value="medium">中</option>
                   <option value="high">高</option>
                 </Select>
-                <Select
-                  label="循环规则"
-                  value={recurrenceKind}
-                  onChange={(e) => {
-                    const next = e.target.value as RecurrenceKind;
-                    setRecurrenceKind(next);
-                    // 未显式选过验收方式 → 跟随推断单源（循环→自动验收）
-                    if (!policyTouched) setAcceptancePolicy(next === 'once' ? 'manual' : 'auto');
-                  }}
-                >
-                  <option value="once">单次</option>
-                  <option value="every">固定间隔</option>
-                  <option value="daily">每天</option>
-                  <option value="weekly">每周</option>
-                </Select>
-                {recurrenceKind === 'every' && (
-                  <div className="flex gap-2">
-                    <Input
-                      label="间隔数值"
-                      type="number"
-                      min={1}
-                      value={everyN}
-                      onChange={(e) => setEveryN(e.target.value)}
-                    />
-                    <Select
-                      label="单位"
-                      value={everyUnit}
-                      onChange={(e) => setEveryUnit(e.target.value as 'm' | 'h' | 'd')}
-                    >
-                      <option value="m">分钟</option>
-                      <option value="h">小时</option>
-                      <option value="d">天</option>
-                    </Select>
-                  </div>
-                )}
-                {(recurrenceKind === 'daily' || recurrenceKind === 'weekly') && (
+                {/* 循环规则（Task 12）：六段式 RecurrenceField 取代旧下拉 + 零散输入；
+                    位置紧接优先级之后（定值 V04）。新建没有既存规则，value 恒 null；
+                    onChange 经 setRecurrenceLinked 顺带做验收联动（V47） */}
+                <RecurrenceField value={null} onChange={setRecurrenceLinked} />
+                <div className="flex flex-col gap-1">
                   <Input
-                    label="运行时间"
-                    type="time"
-                    value={recTime}
-                    onChange={(e) => setRecTime(e.target.value)}
+                    label="计划开始"
+                    type="datetime-local"
+                    value={scheduledAt}
+                    onChange={(e) => setScheduledAt(e.target.value)}
                   />
-                )}
-                {recurrenceKind === 'weekly' && (
-                  <Select label="星期" value={weekday} onChange={(e) => setWeekday(e.target.value)}>
-                    {['一', '二', '三', '四', '五', '六', '日'].map((d, i) => (
-                      // 编码契约：1=周一 … 6=周六 0=周日（与 recurrence.ts WEEKDAY_LABEL 对齐）
-                      <option key={d} value={String((i + 1) % 7)}>{`周${d}`}</option>
-                    ))}
-                  </Select>
-                )}
-                <Input
-                  label="计划开始"
-                  type="datetime-local"
-                  value={scheduledAt}
-                  onChange={(e) => setScheduledAt(e.target.value)}
-                />
+                  {/* 说明行（定值 V44 / V45）：当前规则是时间点规则（cron: 前缀）时才显示——
+                      不重复 / 间隔 / 报错（rule 为 null）时不显示 */}
+                  {recurrence.rule !== null && recurrence.rule.startsWith('cron:') && (
+                    <p className="text-xs leading-4 text-tertiary">
+                      留空：带时间点规则的任务，启动后等到下一个时间点再跑
+                    </p>
+                  )}
+                </div>
                 <div className="flex flex-col gap-1.5">
                   <span className="text-xs text-secondary">验收方式</span>
                   <label className="flex items-start gap-2 rounded-md border border-subtle px-2.5 py-2 text-xs">

@@ -1,7 +1,7 @@
 // renderer/src/components/task-board/EditTaskDialog.test.tsx
 //
 // K5 回归锁：任务编辑对话框——此前任务创建后无任何编辑入口。
-//   - 打开时按现有 TaskRow 预填（标题/优先级/委派目标/循环规则反解析）
+//   - 打开时按现有 TaskRow 预填（标题/优先级/委派目标；循环规则交 RecurrenceField 归一回填）
 //   - 提交走 task.store.update（经真实 store → ipc.task.update），互斥三列
 //     按目标类型只写一列
 //   - 目标类型选了但未选对象 → 保存禁用
@@ -19,6 +19,8 @@ const mockApi = {
   task: {
     update: vi.fn().mockResolvedValue(undefined),
     list: vi.fn().mockResolvedValue([]),
+    // 循环规则预览（RecurrenceField 挂载合法规则后 250ms 防抖调用）；定义处备好再装桩
+    previewRecurrence: vi.fn().mockResolvedValue({ valid: true, error: null, summary: '每天 09:00', expression: '0 9 * * *', nextRuns: [] }),
   },
   agent: {
     listMembers: vi.fn().mockResolvedValue([
@@ -106,15 +108,6 @@ describe('EditTaskDialog 预填', () => {
     expect(screen.getByText('编辑任务 #T-001')).toBeInTheDocument();
   });
 
-  it('循环任务 recurrenceRule 反解析预填（daily@09:00 → 每天）', async () => {
-    renderDialog(makeTask({ recurrenceRule: 'daily@09:00' }));
-    await screen.findByText('编辑任务 #T-001');
-    const recSelect = screen.getByLabelText('循环规则') as HTMLSelectElement;
-    expect(recSelect.value).toBe('daily');
-    const timeInput = screen.getByLabelText('运行时间') as HTMLInputElement;
-    expect(timeInput.value).toBe('09:00');
-  });
-
   it('团队目标预填 targetKind=team', async () => {
     renderDialog(
       makeTask({ assigneeAgentId: null, targetTeamId: 'team-1' }),
@@ -124,6 +117,53 @@ describe('EditTaskDialog 预填', () => {
     await waitFor(() => {
       expect((screen.getByLabelText('委派目标') as HTMLSelectElement).value).toBe('team-1');
     });
+  });
+});
+
+// ═══ 循环规则 cron 化（Task 12）：编辑弹窗接入 RecurrenceField ═══
+// value 传打开瞬间的规则快照、recurrence 只由组件 onChange 写入——组件与弹窗在同一次
+// 提交里挂载，子组件的挂载回调先于弹窗的重置 effect 执行，归一规则 / 错误不会被覆盖。
+// 锁四件事：
+//   - 旧编码原样保存即归一入库（daily@09:00 → cron:0 9 * * *），其他字段不动
+//   - 库里的坏规则 → 报错在场、保存禁用（先改成合法或选回不重复才能保存）
+//   - 带 cron 规则的任务不改规则直接保存，补丁规则串原样（Task 6 评审——旧弹窗每次
+//     保存都发 recurrenceRule: null，会把规则清空）
+//   - 不带规则的任务保存，补丁规则是 null
+describe('EditTaskDialog 循环规则（RecurrenceField 接入，Task 12）', () => {
+  it('旧编码任务回填成「每天 09:00」；原样保存后规则换成 cron，计划开始时间等其他字段不动', async () => {
+    renderDialog(makeTask({ status: 'draft', recurrenceRule: 'daily@09:00', scheduledAt: 1735689600000 }));
+    await screen.findByText('编辑任务 #T-001');
+    expect(screen.getByRole('radio', { name: '每天' })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByRole('button', { name: '9 点' })).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.submit(screen.getByRole('button', { name: '保存' }).closest('form')!);
+    await waitFor(() => expect(mockApi.task.update).toHaveBeenCalled());
+    const patch = mockApi.task.update.mock.calls[0]![1] as { recurrenceRule: string | null; scheduledAt: number | null };
+    expect(patch.recurrenceRule).toBe('cron:0 9 * * *');
+    expect(patch.scheduledAt).toBe(1735689600000);
+  });
+
+  it('循环规则报错时保存被禁用', async () => {
+    renderDialog(makeTask({ status: 'draft', recurrenceRule: '???' }));
+    await screen.findByRole('alert');
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+  });
+
+  it('带 cron 规则的任务打开后不改规则直接保存 → 补丁里的规则串原样', async () => {
+    renderDialog(makeTask({ status: 'draft', recurrenceRule: 'cron:0 8-18/2 * * 1-5' }));
+    await screen.findByText('编辑任务 #T-001');
+    fireEvent.submit(screen.getByRole('button', { name: '保存' }).closest('form')!);
+    await waitFor(() => expect(mockApi.task.update).toHaveBeenCalled());
+    const patch = mockApi.task.update.mock.calls[0]![1] as { recurrenceRule: string | null };
+    expect(patch.recurrenceRule).toBe('cron:0 8-18/2 * * 1-5');
+  });
+
+  it('不带规则的任务保存 → 补丁里的规则是 null', async () => {
+    renderDialog(makeTask({ status: 'draft' }));
+    await screen.findByText('编辑任务 #T-001');
+    fireEvent.submit(screen.getByRole('button', { name: '保存' }).closest('form')!);
+    await waitFor(() => expect(mockApi.task.update).toHaveBeenCalled());
+    const patch = mockApi.task.update.mock.calls[0]![1] as { recurrenceRule: string | null };
+    expect(patch.recurrenceRule).toBeNull();
   });
 });
 

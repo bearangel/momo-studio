@@ -2,7 +2,8 @@
 //
 // 任务编辑对话框（K5：此前任务创建后无任何编辑入口——标题/描述/优先级/
 // 委派目标/计划时间全部不可改）。字段布局与 CreateTaskDialog 同构；
-// 打开时按现有 TaskRow 预填（循环规则经 parseRecurrence 反解析到控件），
+// 打开时按现有 TaskRow 预填（循环规则交 RecurrenceField——value 取打开瞬间的
+// 规则快照，组件自行归一回填，旧编码 daily@ / weekly@ 回传的就是 cron: 串），
 // 提交走 task.store.update（后端 task:update 剥离 status，状态仍由
 // transition 通道独占——编辑不会误触状态机）。
 // 仅非终态任务渲染入口（终态任务的执行事实已定，编辑元数据无意义）。
@@ -23,12 +24,12 @@ import type {
   TaskRouting,
   WorkspaceAgentMember,
 } from '../../ipc/types';
-import { parseRecurrence, serializeRecurrence, type RecurrencePreset } from '../../lib/recurrence';
 import { availableMembers, memberStatus } from '../../lib/member-status';
 import { Dialog } from '../ui/Dialog';
 import { Button } from '../ui/Button';
 import { Input } from '../ui/Input';
 import { Select } from '../ui/Select';
+import { RecurrenceField } from './RecurrenceField';
 
 interface EditTaskDialogProps {
   open: boolean;
@@ -41,7 +42,6 @@ interface EditTaskDialogProps {
 
 type Priority = 'low' | 'medium' | 'high';
 type TargetKind = 'none' | 'agent' | 'team' | 'session';
-type RecurrenceKind = 'once' | 'every' | 'daily' | 'weekly';
 
 /** ms 时间戳 → datetime-local 输入值（秒级 ISO）；null → 空串 */
 function toDatetimeLocal(ms: number | null): string {
@@ -71,16 +71,19 @@ export function EditTaskDialog({ open, onClose, onSaved, task, workspaceId }: Ed
   const [targetTeamId, setTargetTeamId] = useState(task.targetTeamId ?? '');
   const [targetSessionId, setTargetSessionId] = useState(task.targetSessionId ?? '');
   const [scheduledAt, setScheduledAt] = useState(toDatetimeLocal(task.scheduledAt));
-  const preset = parseRecurrence(task.recurrenceRule);
-  const [recurrenceKind, setRecurrenceKind] = useState<RecurrenceKind>(preset.kind);
+  // 循环规则 cron 化（Task 12）：唯一循环状态，只由 RecurrenceField 的 onChange 写入。
+  // value 传打开瞬间的 task.recurrenceRule 快照（组件只在挂载时读取）；不能在下方打开的
+  // 重置 effect 里再写——组件与弹窗在同一次提交里挂载，子组件的挂载回调先于父组件的
+  // effect 执行，先写入的归一规则 / 错误会被随后执行的重置覆盖（旧编码不再归一入库、
+  // 库里带坏规则的任务保存不再被禁）
+  const [recurrence, setRecurrence] = useState<{ rule: string | null; error: string | null }>({
+    rule: null,
+    error: null,
+  });
   // D8 验收策略（2026-11-19）：编辑任务可切换验收方式；初值 = 任务现值
   const [acceptancePolicy, setAcceptancePolicy] = useState<'auto' | 'manual'>(
     task.autoAccept ? 'auto' : 'manual',
   );
-  const [everyN, setEveryN] = useState(String(preset.everyN ?? 30));
-  const [everyUnit, setEveryUnit] = useState<'m' | 'h' | 'd'>(preset.everyUnit ?? 'm');
-  const [recTime, setRecTime] = useState(preset.time ?? '09:00');
-  const [weekday, setWeekday] = useState(String(preset.weekday ?? 1));
   const [assignments, setAssignments] = useState<Array<{ instanceId: string; agentName: string }>>([]);
   /** 成员清单里不可用成员（所属插件在本工作空间停用）的实例 id——判断当前指派要不要显示占位 */
   const [unavailableAssigneeIds, setUnavailableAssigneeIds] = useState<ReadonlySet<string>>(new Set());
@@ -114,12 +117,6 @@ export function EditTaskDialog({ open, onClose, onSaved, task, workspaceId }: Ed
     setTargetTeamId(task.targetTeamId ?? '');
     setTargetSessionId(task.targetSessionId ?? '');
     setScheduledAt(toDatetimeLocal(task.scheduledAt));
-    const p = parseRecurrence(task.recurrenceRule);
-    setRecurrenceKind(p.kind);
-    setEveryN(String(p.everyN ?? 30));
-    setEveryUnit(p.everyUnit ?? 'm');
-    setRecTime(p.time ?? '09:00');
-    setWeekday(String(p.weekday ?? 1));
     setRouting(task.routing ?? { mode: 'local' });
     setPermissionTier('confirm');
     setError(null);
@@ -147,6 +144,14 @@ export function EditTaskDialog({ open, onClose, onSaved, task, workspaceId }: Ed
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open]);
 
+  // 关闭清零：recurrence 只由组件 onChange 写入（打开的重置 effect 不碰它）；弹窗关闭即
+  // 卸载（!open 时 return null），重新打开组件重挂载、按新快照重新回调——这里清掉的是
+  // 关闭瞬间的残值，不跨开合泄漏
+  useEffect(() => {
+    if (open) return;
+    setRecurrence({ rule: null, error: null });
+  }, [open]);
+
   if (!open) return null;
 
   // 当前指派是清单里的不可用成员（所属插件在本工作空间已停用）。已不存在的成员（被移出等，
@@ -162,19 +167,13 @@ export function EditTaskDialog({ open, onClose, onSaved, task, workspaceId }: Ed
 
   const handleSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
-    if (!title.trim() || submitting || targetMissing) return;
+    // 循环规则报错时保存禁用（按钮 + submit 双保险）：此刻 recurrence.rule 为 null，
+    // 放行等于把任务既有的规则清空——正是本弹窗修掉的那条丢规则路径
+    if (!title.trim() || submitting || targetMissing || recurrence.error !== null) return;
     setSubmitting(true);
     setError(null);
     try {
       const priorityNum = priority === 'high' ? 10 : priority === 'medium' ? 5 : 1;
-      const rulePreset: RecurrencePreset =
-        recurrenceKind === 'every'
-          ? { kind: 'every', everyN: Math.max(1, Number(everyN) || 1), everyUnit }
-          : recurrenceKind === 'daily'
-            ? { kind: 'daily', time: recTime }
-            : recurrenceKind === 'weekly'
-              ? { kind: 'weekly', weekday: Number(weekday), time: recTime }
-              : { kind: 'once' };
       await update(task.id, {
         title: title.trim(),
         description,
@@ -184,7 +183,9 @@ export function EditTaskDialog({ open, onClose, onSaved, task, workspaceId }: Ed
         assigneeAgentId: peerNodeSelected ? null : targetKind === 'agent' ? assigneeAgentId : null,
         targetTeamId: peerNodeSelected ? null : targetKind === 'team' ? targetTeamId : null,
         targetSessionId: peerNodeSelected ? null : targetKind === 'session' ? targetSessionId : null,
-        recurrenceRule: serializeRecurrence(rulePreset),
+        // 组件归一后的规则串原样入库（旧编码 daily@ / weekly@ 打开即回传 cron: 串——
+        // 原样保存即归一）；不重复为 null
+        recurrenceRule: recurrence.rule,
         scheduledAt: scheduledAt ? new Date(scheduledAt).getTime() : null,
         // D8：验收策略可编辑（影响下次及续期实例）
         autoAccept: acceptancePolicy === 'auto',
@@ -291,53 +292,24 @@ export function EditTaskDialog({ open, onClose, onSaved, task, workspaceId }: Ed
           <option value="medium">中</option>
           <option value="high">高</option>
         </Select>
-        <Select
-          label="循环规则"
-          value={recurrenceKind}
-          onChange={(e) => setRecurrenceKind(e.target.value as RecurrenceKind)}
-        >
-          <option value="once">单次</option>
-          <option value="every">固定间隔</option>
-          <option value="daily">每天</option>
-          <option value="weekly">每周</option>
-        </Select>
-        {recurrenceKind === 'every' && (
-          <div className="flex gap-2">
-            <Input
-              label="间隔数值"
-              type="number"
-              min={1}
-              value={everyN}
-              onChange={(e) => setEveryN(e.target.value)}
-            />
-            <Select
-              label="单位"
-              value={everyUnit}
-              onChange={(e) => setEveryUnit(e.target.value as 'm' | 'h' | 'd')}
-            >
-              <option value="m">分钟</option>
-              <option value="h">小时</option>
-              <option value="d">天</option>
-            </Select>
-          </div>
-        )}
-        {(recurrenceKind === 'daily' || recurrenceKind === 'weekly') && (
-          <Input label="运行时间" type="time" value={recTime} onChange={(e) => setRecTime(e.target.value)} />
-        )}
-        {recurrenceKind === 'weekly' && (
-          <Select label="星期" value={weekday} onChange={(e) => setWeekday(e.target.value)}>
-            {['一', '二', '三', '四', '五', '六', '日'].map((d, i) => (
-              // 编码契约：1=周一 … 6=周六 0=周日（与 recurrence.ts WEEKDAY_LABEL 对齐）
-              <option key={d} value={String((i + 1) % 7)}>{`周${d}`}</option>
-            ))}
-          </Select>
-        )}
-        <Input
-          label="计划开始"
-          type="datetime-local"
-          value={scheduledAt}
-          onChange={(e) => setScheduledAt(e.target.value)}
-        />
+        {/* 循环规则（Task 12）：六段式 RecurrenceField 取代旧下拉 + 零散输入；位置紧接
+            优先级之后（定值 V04）。value 是打开瞬间的规则快照，只被组件挂载时读一次 */}
+        <RecurrenceField value={task.recurrenceRule ?? null} onChange={setRecurrence} />
+        <div className="flex flex-col gap-1">
+          <Input
+            label="计划开始"
+            type="datetime-local"
+            value={scheduledAt}
+            onChange={(e) => setScheduledAt(e.target.value)}
+          />
+          {/* 说明行（定值 V44 / V45）：当前规则是时间点规则（cron: 前缀）时才显示——
+              不重复 / 间隔 / 报错（rule 为 null）时不显示 */}
+          {recurrence.rule !== null && recurrence.rule.startsWith('cron:') && (
+            <p className="text-xs leading-4 text-tertiary">
+              留空：带时间点规则的任务，启动后等到下一个时间点再跑
+            </p>
+          )}
+        </div>
         {/* D8 验收策略（2026-11-19）：任务级属性——巡检/循环选自动（零打扰），交付型选人工 */}
         <div className="flex flex-col gap-1.5">
           <span className="text-xs text-secondary">验收方式</span>
@@ -373,7 +345,10 @@ export function EditTaskDialog({ open, onClose, onSaved, task, workspaceId }: Ed
           <Button type="button" variant="ghost" onClick={onClose} disabled={submitting}>
             取消
           </Button>
-          <Button type="submit" disabled={!title.trim() || submitting || targetMissing}>
+          <Button
+            type="submit"
+            disabled={!title.trim() || submitting || targetMissing || recurrence.error !== null}
+          >
             {submitting ? '保存中...' : '保存'}
           </Button>
         </div>
