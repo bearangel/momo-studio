@@ -576,7 +576,7 @@ export class ShellTools implements ToolModule {
           if (!stdout && !stderr && code === 0) parts.push('(无输出)');
           // 写拦截检测（spec §12）：命中则返回 blocked + 归一 dirs（execute 外层
           // 负责上报与有界等待；hint 仍置尾——等待超时路径的 LLM 行动指引不变）
-          const blocked = detectWriteBlocked(plan.tag, command, stderr, stdout);
+          const blocked = detectWriteBlocked(plan.tag, stderr, stdout);
           if (blocked) {
             parts.push(WRITE_BLOCKED_HINT);
           }
