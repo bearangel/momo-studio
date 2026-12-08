@@ -117,6 +117,10 @@ export function EditTaskDialog({ open, onClose, onSaved, task, workspaceId }: Ed
     setTargetTeamId(task.targetTeamId ?? '');
     setTargetSessionId(task.targetSessionId ?? '');
     setScheduledAt(toDatetimeLocal(task.scheduledAt));
+    // D8 验收策略随打开瞬间的任务重置（复审后存量修复）：初值 useState 只在首次挂载求值，
+    // 而两个父组件（详情面板 / 看板卡片）常驻挂载、只翻转 open——不重置会把上一个任务的
+    // 验收方式带进下一个，补丁恒带 autoAccept，直接保存就写错数据
+    setAcceptancePolicy(task.autoAccept ? 'auto' : 'manual');
     setRouting(task.routing ?? { mode: 'local' });
     setPermissionTier('confirm');
     setError(null);

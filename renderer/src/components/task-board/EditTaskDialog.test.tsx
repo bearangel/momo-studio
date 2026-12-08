@@ -177,6 +177,50 @@ describe('EditTaskDialog 循环规则（RecurrenceField 接入，Task 12）', ()
 
   // 重新打开另一条任务按新快照回填：value 传打开瞬间的 task.recurrenceRule（组件只在
   // 挂载时读），关闭即卸载、换任务重开即按 B 的规则重建模型
+  // ── 复审后存量修复（2026-12-08 复审点名）：验收方式只在首次挂载求值 task.autoAccept，──
+  // ── 而两个父组件（详情面板 / 看板卡片）常驻挂载、只翻转 open——不重置会把上一个任务 ──
+  // ── 的验收方式带进下一个（补丁恒带 autoAccept，直接保存就写错数据）─────────────────
+
+  it('验收方式随打开瞬间的任务重置：A（自动）关闭后换 B（人工）打开，显示人工、保存写 false', async () => {
+    const taskA = makeTask({ status: 'draft', autoAccept: true });
+    const { rerender } = render(
+      <EditTaskDialog open onClose={() => {}} onSaved={() => {}} task={taskA} workspaceId="ws-1" />,
+    );
+    await screen.findByText('编辑任务 #T-001');
+    expect(screen.getByRole('radio', { name: /^自动验收/ })).toBeChecked();
+    rerender(<EditTaskDialog open={false} onClose={() => {}} onSaved={() => {}} task={taskA} workspaceId="ws-1" />);
+    rerender(
+      <EditTaskDialog
+        open
+        onClose={() => {}}
+        onSaved={() => {}}
+        task={makeTask({ status: 'draft', autoAccept: false })}
+        workspaceId="ws-1"
+      />,
+    );
+    expect(screen.getByRole('radio', { name: /^人工验收/ })).toBeChecked();
+    fireEvent.submit(screen.getByRole('button', { name: '保存' }).closest('form')!);
+    await waitFor(() => expect(mockApi.task.update).toHaveBeenCalled());
+    const patch = mockApi.task.update.mock.calls[0]![1] as { autoAccept: boolean };
+    expect(patch.autoAccept).toBe(false);
+  });
+
+  it('改了验收方式不保存就关闭 → 重开显示任务库里存的值', async () => {
+    const taskA = makeTask({ status: 'draft', autoAccept: true });
+    const { rerender } = render(
+      <EditTaskDialog open onClose={() => {}} onSaved={() => {}} task={taskA} workspaceId="ws-1" />,
+    );
+    await screen.findByText('编辑任务 #T-001');
+    expect(screen.getByRole('radio', { name: /^自动验收/ })).toBeChecked();
+    // 显式改人工（不保存，直接关）
+    fireEvent.click(screen.getByRole('radio', { name: /^人工验收/ }));
+    expect(screen.getByRole('radio', { name: /^人工验收/ })).toBeChecked();
+    rerender(<EditTaskDialog open={false} onClose={() => {}} onSaved={() => {}} task={taskA} workspaceId="ws-1" />);
+    rerender(<EditTaskDialog open onClose={() => {}} onSaved={() => {}} task={taskA} workspaceId="ws-1" />);
+    // 任务存的还是 autoAccept: true → 重开显示自动（未保存的改动不跨开合泄漏）
+    expect(screen.getByRole('radio', { name: /^自动验收/ })).toBeChecked();
+  });
+
   it('重新打开另一条任务按新快照回填：规则 A 关闭后换规则 B 打开，界面是 B 的回填', async () => {
     const taskA = makeTask({ status: 'draft', recurrenceRule: 'cron:0 9 * * *' });
     const { rerender } = render(
