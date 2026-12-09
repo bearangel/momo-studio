@@ -1339,8 +1339,11 @@ test.describe.serial('hub 分发链 / readonly 即时拒 / 版本链（M2.3 Task
     const winB = await appB.firstWindow();
     winBHitl = winB;
     await winB.waitForLoadState('domcontentloaded');
-    await winB.getByRole('button', { name: '跳过引导' }).click({ timeout: 15000 });
-    // 不建工作空间——镜像 apply 会创建（ensureWorkspace 落 <userData>/workspaces）
+    // 2026-11-13「0-ws 必填工作空间页」起，跳过引导后是 WorkspaceGate（无活动栏、
+    // 无设置入口）——先用引导空间把主壳打开，才到得了 设置 → momo-hub。
+    // 注意不能提前建同名 WS_NAME：mirror.apply 对同名空间走两段式 confirm（本用例
+    // 的 applied 回执面就没了）；引导空间用另一个名字，镜像空间仍由 apply 创建。
+    await skipOnboardingAndCreateWorkspace(winB, 'e2e-b-引导空间', path.join(userB, 'bootstrap-ws'));
     await enrollViaSettings(winB, 'e2e-node-b');
 
     // 场景2 上传的快照 → 定向 mirror.apply 到 B（req id = mirrorId 对账键）
@@ -2184,7 +2187,10 @@ test.describe.serial('hub 分发链 / readonly 即时拒 / 版本链（M2.3 Task
     const D3_LEADER = 'D3 派发队长';
 
     // B 侧 fixture：mock LLM provider + leader/member 双 agent + 团队 + 本地协作会话
-    const d3SessionId = await winBHitl!.evaluate(async ([llmBase, wsName]) => {
+    // （page.evaluate 在页面上下文执行，测试侧常量不会随函数序列化——名字与 slug
+    //  必须经参数传入；此前直接引用 D3_LEADER / hub.e2eFlowMemberSlug → ReferenceError，
+    //  该场景在 CI 首次真正运行（2026-12）即暴露）
+    const d3SessionId = await winBHitl!.evaluate(async ([llmBase, wsName, leaderName, memberName, memberSlug]) => {
       const w = window as unknown as {
         api: {
           workspace: { list(): Promise<Array<{ id: string; name: string }>> };
@@ -2214,13 +2220,13 @@ test.describe.serial('hub 分发链 / readonly 即时拒 / 版本链（M2.3 Task
           defaultModel: 'e2e-mock-model', platform: 'openai',
         });
       const leader = await w.api.agent.createCustom({
-        name: D3_LEADER, slug: 'e2e-flow-leader', description: 'd3 flow leader fixture',
-        systemPrompt: `你是${D3_LEADER}，负责派发与汇总。`, scope: 'global',
+        name: leaderName, slug: 'e2e-flow-leader', description: 'd3 flow leader fixture',
+        systemPrompt: `你是${leaderName}，负责派发与汇总。`, scope: 'global',
         modelProviderId: prov.id, modelName: 'e2e-mock-model',
       });
       const member = await w.api.agent.createCustom({
-        name: D3_MEMBER, slug: hub.e2eFlowMemberSlug, description: 'd3 flow member fixture',
-        systemPrompt: `你是${D3_MEMBER}。`, scope: 'global',
+        name: memberName, slug: memberSlug, description: 'd3 flow member fixture',
+        systemPrompt: `你是${memberName}。`, scope: 'global',
         modelProviderId: prov.id, modelName: 'e2e-mock-model',
       });
       const lm = await w.api.agent.assign(ws.id, leader.id, 'agent-e2e-flow-leader-01');
@@ -2231,7 +2237,7 @@ test.describe.serial('hub 分发链 / readonly 即时拒 / 版本链（M2.3 Task
       });
       const sess = await w.api.session.createCollab(ws.id, 'D3 派发验证', { type: 'team', teamId: team.id });
       return sess.id;
-    }, [`${hub.baseUrl}/v1`, WS_NAME] as const);
+    }, [`${hub.baseUrl}/v1`, WS_NAME, D3_LEADER, D3_MEMBER, hub.e2eFlowMemberSlug] as const);
 
     // 剧本：队长 r1 派发（工具调用，立即返回确认）→ r2 收工终文；成员延迟 5s
     // 完成（给「外框等待态」留出可断言窗口）→ 回执叫起队长 r3 续写（区分文本）。
@@ -2239,7 +2245,9 @@ test.describe.serial('hub 分发链 / readonly 即时拒 / 版本链（M2.3 Task
     hub.llmScript = ['leader-dispatch-member', 'final-text', 'member-done', 'wake-final'];
     const d3Base = hub.llmRequests.length;
 
-    // B 切到该会话：先回会话导航（场景15 后 B 停在看板），再点会话行
+    // B 切到该会话：场景3 起 B 有两个工作空间（引导空间 + 镜像空间），镜像不会
+    // 自动激活——先把标签切到镜像空间，会话视图才列出 WS_NAME 下新建的 D3 会话
+    await winBHitl!.getByRole('tab', { name: /e2e-hub-dist-ws/ }).click();
     await winBHitl!.getByRole('button', { name: '会话', exact: true }).click();
     await winBHitl!.getByText('D3 派发验证').first().click();
 

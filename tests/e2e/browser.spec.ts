@@ -59,10 +59,28 @@ const BLANK_HTML = `<!doctype html>
 <body><p>blank target page</p></body>
 </html>`;
 
-/** 三个交互目标的固定命中坐标（fixture 元素绝对定位，见上 HTML） */
-const COUNTER_POINT = { x: 120, y: 50 };
-const BLANK_LINK_POINT = { x: 120, y: 120 };
-const DOWNLOAD_LINK_POINT = { x: 120, y: 180 };
+/**
+ * 三个交互目标按元素 id 实时取点击点：先 scrollIntoView 再读 rect 中心。
+ * 不再用固定坐标——1024×677 下右侧 Dock 收成底部抽屉，浏览器视图只有 ~147px
+ * 高，fixture 里 y=160 起的下载链接落在视图可视区之外，固定点点击不会命中
+ * 页面元素（will-download 不触发 → notice 永远等不到）。大屏下 scrollIntoView
+ * 是 no-op，点击点与元素原位一致。
+ */
+function fixturePoint(
+  app: ElectronApplication,
+  elementId: string,
+): Promise<{ x: number; y: number }> {
+  return evalInFixturePage<{ x: number; y: number }>(
+    app,
+    `(() => {
+      const el = document.getElementById(${JSON.stringify(elementId)});
+      if (!el) throw new Error('fixture 元素不存在: ' + ${JSON.stringify(elementId)});
+      el.scrollIntoView({ block: 'center', inline: 'center' });
+      const r = el.getBoundingClientRect();
+      return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+    })()`,
+  );
+}
 
 let server: http.Server | null = null;
 let baseUrl = '';
@@ -199,7 +217,7 @@ test('v2.7 浏览器全链路：导航→user 态点击→popup 收编→下载�
 
     // ---- 1b. 会话建立（v2.x 链路，composer-context.spec 同款 fixture 种子 + 快速会话）：
     // 浏览器侧栏可见性按会话存储（isVisible(sessionId)，sessionId=null 恒 false）——
-    // 无活跃会话时展开钮是 no-op，必须先建立会话侧栏才可展开 ----
+    // 必须先建立会话，浏览器 tab 的 chrome（地址栏 / tab 条）才渲染 ----
     await win.evaluate(async () => {
       const w = window as unknown as {
         api: {
@@ -232,8 +250,14 @@ test('v2.7 浏览器全链路：导航→user 态点击→popup 收编→下载�
     await picker.getByRole('button', { name: '设为默认并继续' }).click();
     await expect(win.getByRole('textbox', { name: '消息输入框' })).toBeEnabled({ timeout: 15000 });
 
-    // 新会话缺省收起（spec §9.1）——点竖条展开钮，空态占位区才渲染
-    await win.getByRole('button', { name: '展开浏览器侧栏' }).click({ timeout: 15000 });
+    // 会话建立后浏览器 chrome 才可展开。UX rev2 ④ 起独立浏览器侧栏并入右侧 Dock
+    // （「浏览器 | 运行」tab 条）：tab=browser 即用户要看浏览器，per-session visible
+    // 由 RightDock 订阅式补置拉回 true——旧「竖条展开钮」是独立侧栏时代语义，已不可达
+    //（BrowserSidebar 的 !visible 分支只剩异常残留自愈）。此处按当前界面点浏览器 tab
+    //（未选中时切换，已选中 no-op），判据仍是地址栏与空态占位区可见。
+    const dockBrowserTab = win.getByTestId('dock-tab-browser');
+    await dockBrowserTab.click({ timeout: 15000 });
+    await expect(dockBrowserTab).toHaveAttribute('aria-selected', 'true');
     await expect(win.getByLabel('地址栏')).toBeVisible({ timeout: 15000 });
     // 侧栏空态：无 tab 时占位区显示引导文案
     await expect(win.getByText('浏览器待命')).toBeVisible();
@@ -254,7 +278,7 @@ test('v2.7 浏览器全链路：导航→user 态点击→popup 收编→下载�
     await expect
       .poll(async () => evalInFixturePage<number>(app, 'window.__count'))
       .toBe(0);
-    await clickFixtureAt(app, COUNTER_POINT);
+    await clickFixtureAt(app, await fixturePoint(app, 'counter'));
     await expect
       .poll(async () => evalInFixturePage<number>(app, 'window.__count'), { timeout: 10000 })
       .toBe(1);
@@ -265,7 +289,7 @@ test('v2.7 浏览器全链路：导航→user 态点击→popup 收编→下载�
     const osWindowsBefore = await app.evaluate(({ BrowserWindow }) =>
       BrowserWindow.getAllWindows().filter((w) => !w.isDestroyed()).length,
     );
-    await clickFixtureAt(app, BLANK_LINK_POINT);
+    await clickFixtureAt(app, await fixturePoint(app, 'blank-link'));
     await expect(sidebar.getByRole('tab', { name: BLANK_TITLE })).toBeVisible({
       timeout: 20000,
     });
@@ -301,11 +325,18 @@ test('v2.7 浏览器全链路：导航→user 态点击→popup 收编→下载�
         });
       });
     });
-    await clickFixtureAt(app, DOWNLOAD_LINK_POINT);
+    await clickFixtureAt(app, await fixturePoint(app, 'download-link'));
+    // 页内 Promise 加超时兜底：没有 race 时点击没命中会挂到整条用例超时（180s），
+    // 失败现场只剩「Test timeout exceeded」——15s 内没收到通知就当场报出来
     const notice = await win.evaluate(
       () =>
-        (window as unknown as { __e2eNotice: Promise<{ kind: string; text: string }> })
-          .__e2eNotice,
+        Promise.race([
+          (window as unknown as { __e2eNotice: Promise<{ kind: string; text: string }> })
+            .__e2eNotice,
+          new Promise<never>((_, reject) => {
+            setTimeout(() => reject(new Error('15s 内未收到 download-blocked 通知')), 15000);
+          }),
+        ]),
     );
     expect(notice.kind).toBe('download-blocked');
     expect(notice.text).toContain('下载已拦截');
