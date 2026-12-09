@@ -85,9 +85,10 @@ describe('RecurrenceField', () => {
     // 表达式被一层可横向滚动的容器包住：宽度不超过摘要块（min-w-0 才有得收缩）
     const scroller = code.parentElement!;
     expect(scroller).toHaveClass('min-w-0', 'max-w-full', 'overflow-x-auto');
-    // 外层行容器同样可收缩；对齐改 items-start（表达式换行滚动时复制按钮仍在首行）
+    // 外层行容器同样可收缩；对齐保持 items-center（修复环回改：短表达式下复制按钮
+    // 与代码块垂直居中，外观与改前一致；长表达式在层内滚动不受影响）
     const row = scroller.parentElement!;
-    expect(row).toHaveClass('flex', 'min-w-0', 'items-start', 'gap-1.5');
+    expect(row).toHaveClass('flex', 'min-w-0', 'items-center', 'gap-1.5');
     expect(within(row).getByRole('button', { name: '复制 Cron 表达式' })).toHaveClass('shrink-0');
     // 表达式本体保持单行（滚动发生在容器里，不是折行）
     expect(code).toHaveClass('whitespace-nowrap');

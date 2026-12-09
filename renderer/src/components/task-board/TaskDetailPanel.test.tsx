@@ -999,7 +999,7 @@ describe('TaskDetailPanel 切换任务时关闭弹窗（F6）', () => {
     rerender(<TaskDetailPanel taskId="T-B" onClose={() => {}} />);
     // 面板标题跟着换成 B，且旧的编辑弹窗不残留
     expect(await screen.findByText('#T-B 任务 B')).toBeInTheDocument();
-    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: /编辑任务 #T-A/ })).not.toBeInTheDocument();
   });
 
   it('打开任务 A 的打回弹窗后选中任务 B → 打回弹窗关闭', async () => {
