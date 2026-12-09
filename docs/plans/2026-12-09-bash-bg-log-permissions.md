@@ -51,7 +51,7 @@
 
 ```ts
 /** POSIX 权限位断言只在有完整权限位的平台上成立（Windows 的 stat.mode 恒按 0666 / 0444 报） */
-const itPosix = process.platform === 'win32' ? it : it.skip;
+const itPosix = process.platform === 'win32' ? it.skip : it;
 ```
 
 `shell-background.test.ts`，加在 `describe('bash 显式后台（run_in_background: true）')` 里、用例「显式后台的 spawn 不建管道：stdio 是文件描述符」之后：
