@@ -1902,3 +1902,53 @@ describe('CreateTaskDialog 按钮行（F4：footer 常驻可见 + form 属性关
     expect(submit).toHaveAttribute('form', screen.getByRole('dialog').querySelector('form')!.id);
   });
 });
+
+// ═══ F4 修复环第 2 轮（2026-12-09 复审）：本机单任务创建失败没有任何反馈 ═══
+// submitSingleLocal 没有 catch、handleSubmit 只有 try/finally——本机单任务创建失败就是
+// 一个未处理的 rejection：批量全失败有错误条、部分失败与外派失败走 toast，唯独这条
+// 路径界面什么都不显示。修法沿用 footer 的错误位（与 batchError 同形）。
+describe('CreateTaskDialog 本机单任务提交失败（F4 修复环第 2 轮）', () => {
+  beforeEach(() => {
+    mockTaskCreate.mockReset();
+    mockListAssignments.mockReset().mockResolvedValue([]);
+    mockTeamList.mockReset().mockResolvedValue([]);
+    mockSessionList.mockReset().mockResolvedValue([]);
+    mockTaskGroupList.mockReset().mockResolvedValue([]);
+    useGroupStore.setState({
+      groups: [],
+      loading: false,
+      error: null,
+      currentWorkspaceId: 'ws1',
+      selectedGroupId: null,
+    });
+  });
+
+  it('create reject → 错误在 footer 里（常驻可见）、弹窗不关、按钮恢复可用', async () => {
+    const onClose = vi.fn();
+    const onCreated = vi.fn();
+    mockTaskCreate.mockRejectedValue(new Error('工作空间目录不可写'));
+    render(<CreateTaskDialog open onClose={onClose} onCreated={onCreated} workspaceId="ws1" />);
+    fireEvent.change(screen.getByLabelText(/标题/), { target: { value: '会失败的任务' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建任务' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('工作空间目录不可写');
+    // 与按钮同在一个 footer（常驻可见），不在滚动表单内
+    expect(alert.closest('footer')).not.toBeNull();
+    expect(screen.getByRole('dialog', { name: '新建任务' })).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onCreated).not.toHaveBeenCalled();
+    // submitting 已复位：按钮恢复可用（可改后重试）
+    expect(screen.getByRole('button', { name: '创建任务' })).toBeEnabled();
+  });
+
+  it('错误在切换模式时清除（切到批量再切回单任务 → 旧错误不露出）', async () => {
+    mockTaskCreate.mockRejectedValue(new Error('工作空间目录不可写'));
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
+    fireEvent.change(screen.getByLabelText(/标题/), { target: { value: '会失败的任务' } });
+    fireEvent.click(screen.getByRole('button', { name: '创建任务' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('工作空间目录不可写');
+    fireEvent.click(screen.getByRole('radio', { name: '批量' }));
+    fireEvent.click(screen.getByRole('radio', { name: '单任务' }));
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+});

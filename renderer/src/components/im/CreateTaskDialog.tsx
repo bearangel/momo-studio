@@ -210,6 +210,9 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
   const [groupId, setGroupId] = useState('');
   const [batchText, setBatchText] = useState('');
   const [batchError, setBatchError] = useState<string | null>(null);
+  // 本机单任务提交失败的人话错误（F4 修复环第 2 轮，2026-12-09 复审）：这条路径没有
+  // toast 兜底，错误进 footer 的错误位常驻显示；再次提交 / 切换模式 / 重新打开时清除
+  const [singleLocalError, setSingleLocalError] = useState<string | null>(null);
   // M2.2 P2-2：目标并发上限预检口径（本机委派设置——各节点自管，leader 只能以
   // 本机设置近似；拉取失败静默降级缺省 2，不阻塞弹窗）
   const [maxConcurrent, setMaxConcurrent] = useState(2);
@@ -262,6 +265,7 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
     setGroupId(defaultGroupId ?? '');
     setBatchText('');
     setBatchError(null);
+    setSingleLocalError(null);
     setRouting({ mode: 'local' });
     setPermissionTier('confirm');
     setPrecheck(null);
@@ -417,26 +421,32 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
     // M3.3：单任务标题支持同款 `::` 依赖后缀（无新控件，P2 口径——spec §2.2
     // 定稿授权）；无后缀标题 payload 零变化（不带 dependsOn 键）
     const parsed = parseTaskLine(title.trim());
-    const created = await ipc.task.create({
-      workspaceId,
-      title: parsed.title,
-      ...(parsed.dependsOn.length > 0 ? { dependsOn: parsed.dependsOn } : {}),
-      description,
-      priority: priorityNum,
-      sourceSessionId: preset?.sourceSessionId ?? null,
-      sourceMessageId: preset?.sourceMessageId ?? null,
-      assigneeAgentId: targetKind === 'agent' ? assigneeAgentId : null,
-      targetTeamId: targetKind === 'team' ? targetTeamId || null : null,
-      targetSessionId: targetKind === 'session' ? targetSessionId || null : null,
-      // 组件归一后的规则串（不重复为 null）；error 非空时提交已被 canSubmit 拦下
-      recurrenceRule: recurrence.rule,
-      scheduledAt: scheduledAt ? new Date(scheduledAt).getTime() : null,
-      groupId: groupId === '' ? undefined : groupId,
-      // D8：显式选择（含推断缺省的联动值）随任务落库
-      autoAccept: acceptancePolicy === 'auto',
-    });
-    onCreated(created.id);
-    onClose();
+    try {
+      const created = await ipc.task.create({
+        workspaceId,
+        title: parsed.title,
+        ...(parsed.dependsOn.length > 0 ? { dependsOn: parsed.dependsOn } : {}),
+        description,
+        priority: priorityNum,
+        sourceSessionId: preset?.sourceSessionId ?? null,
+        sourceMessageId: preset?.sourceMessageId ?? null,
+        assigneeAgentId: targetKind === 'agent' ? assigneeAgentId : null,
+        targetTeamId: targetKind === 'team' ? targetTeamId || null : null,
+        targetSessionId: targetKind === 'session' ? targetSessionId || null : null,
+        // 组件归一后的规则串（不重复为 null）；error 非空时提交已被 canSubmit 拦下
+        recurrenceRule: recurrence.rule,
+        scheduledAt: scheduledAt ? new Date(scheduledAt).getTime() : null,
+        groupId: groupId === '' ? undefined : groupId,
+        // D8：显式选择（含推断缺省的联动值）随任务落库
+        autoAccept: acceptancePolicy === 'auto',
+      });
+      onCreated(created.id);
+      onClose();
+    } catch (err) {
+      // 本机单任务失败（F4 修复环第 2 轮）：此前没有 catch——未处理的 rejection 让界面
+      // 毫无反馈。错误写进 footer 的错误位（常驻可见），弹窗不关，改后重试
+      setSingleLocalError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const submitBatch = async (): Promise<void> => {
@@ -533,6 +543,8 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
   const handleSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
     if (submitting) return;
+    // 再次提交先清上一次的本机单任务失败提示（失败路径会重新写入；成功后弹窗关闭）
+    setSingleLocalError(null);
     if (mode === 'batch') {
       if (batchCount === 0 || delegationTeamMissing) return;
       setSubmitting(true);
@@ -722,7 +734,12 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
               { value: 'batch', label: '批量' },
             ]}
             value={mode}
-            onChange={(v) => setMode(v)}
+            onChange={(v) => {
+              setMode(v);
+              // 切换创建模式时清掉本机单任务失败提示（错误位只在单任务模式显示，
+              // 切回时不露出上一次的旧错误）
+              setSingleLocalError(null);
+            }}
             aria-label="创建模式"
           />
           <button
@@ -743,6 +760,13 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
           {mode === 'batch' && batchError !== null && (
             <p role="alert" className="min-w-0 flex-1 break-words text-xs leading-relaxed text-status-error">
               {batchError}
+            </p>
+          )}
+          {/* 本机单任务提交失败（F4 修复环第 2 轮）：同款错误位——常驻 footer、可换行、
+              不挤按钮组。这条路径没有 toast 兜底，此前失败毫无反馈 */}
+          {mode === 'single' && singleLocalError !== null && (
+            <p role="alert" className="min-w-0 flex-1 break-words text-xs leading-relaxed text-status-error">
+              {singleLocalError}
             </p>
           )}
           <div className="ml-auto flex shrink-0 items-center gap-2">
