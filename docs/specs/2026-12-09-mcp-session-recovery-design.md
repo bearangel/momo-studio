@@ -1,6 +1,6 @@
 # MCP 会话恢复与回合起点补发现（2026-12-09）设计
 
-> 状态：**已实施（待真机验收）**（2026-12-09，分支 fix/mcp-session-recovery，代码提交范围 073aca8e..e9fab775）。全量：electron 753 文件 / 8305 用例〔10 用例为平台条件跳过〕，renderer 296 文件 / 4699 用例。实施期修订见附录 C。
+> 状态：**已实施（待真机验收）**（2026-12-09，分支 fix/mcp-session-recovery；已同步 main，合并提交 0b9226e8）。同步 main 后全量：electron 753 文件 / 8314 用例〔10 用例为平台条件跳过〕，renderer 296 文件 / 4715 用例（两个 workspace 依次各跑一遍）。实施期修订见附录 C。
 > 取舍一句话：**「带旧会话的 404 不是失败，是服务器说换张票再来——客户端按规范就地重建；启动时没发现到的工具不判死刑，常驻进程在下一回合开始时再找一次。」**
 > 消费面矩阵：`.omo/feature-matrices/2026-12-09-mcp-session-recovery.md`（gitignored）。
 > 上游：MCP 规范 2025-03-26 Streamable HTTP「Session Management」；远程 MCP 传输的现行实现 `electron/src/main/mcp/http-client.ts`（2026-09-22 引入，09-23 补会话头回显）。
