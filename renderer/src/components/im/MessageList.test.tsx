@@ -148,6 +148,11 @@ beforeEach(() => {
   taskState.tasks = [];
   laneState.laneStatusByTask = new Map();
   streamState.streams = new Map();
+  // 加载态与激活会话复位：2026-12-09 回归锁会改写全局 loading / activeSessionId，
+  // 不复位则泄漏到后续用例（store 是文件级单例）
+  sessionState.activeSessionId = 'sess-room';
+  sessionState.loading = false;
+  sessionState.messagesBySession = new Map();
 });
 
 describe('MessageList v1.4 过滤', () => {
@@ -1204,5 +1209,46 @@ describe('MessageList — 锁 12 存量会话呈现（§9.5：delegated 段 + �
     // 回执行 body 数据面完整（展开可见原文——P3 未改写/未吞并旧系统行）
     fireEvent.click(screen.getByText('子任务回执 · 已完成 · 第 2 轮 · 工具调用 3 次'));
     expect(screen.getByText(/【dispatch 回执自动送达】任务链 T-old（第 2 轮）已完成/)).toBeInTheDocument();
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// 2026-12-09 发送后白屏回归锁：会话列表刷新（全局 loading=true）不得卸载
+// 已渲染的消息时间线。根因：handleSend 发送后 await loadSessions()，loadSessions
+// 把全局 loading 置真；MessageList 曾把「列表刷新」误当成「当前会话消息加载」。
+describe('MessageList 加载态与时间线生命周期', () => {
+  it('后台会话列表刷新（loading=true）时已渲染的消息时间线不被卸载', () => {
+    const { rerender } = renderForRerender([makeMsg({ id: 'keep-1', body: '长任务回复' })]);
+    expect(screen.getByText('长任务回复')).toBeInTheDocument();
+
+    // 模拟 handleSend → loadSessions：loading 置真，messages 引用不变
+    sessionState.loading = true;
+    rerender(<MessageList />);
+
+    expect(screen.getByText('长任务回复')).toBeInTheDocument();
+    expect(screen.queryByText('加载中…')).not.toBeInTheDocument();
+  });
+
+  it('当前会话无消息缓存且 loading=true → 仍显示「加载中…」', () => {
+    sessionState.messagesBySession = new Map();
+    sessionState.loading = true;
+    render(<MessageList />);
+    expect(screen.getByText('加载中…')).toBeInTheDocument();
+  });
+
+  it('已加载的空会话遇到后台刷新 → 显示「暂无消息」，不退回「加载中…」', () => {
+    sessionState.messagesBySession = new Map([['sess-room', []]]);
+    sessionState.loading = true;
+    render(<MessageList />);
+    expect(screen.getByText('暂无消息')).toBeInTheDocument();
+    expect(screen.queryByText('加载中…')).not.toBeInTheDocument();
+  });
+
+  it('未选择会话时「未选择会话」优先于加载态', () => {
+    sessionState.activeSessionId = null;
+    sessionState.loading = true;
+    render(<MessageList />);
+    expect(screen.getByText('未选择会话')).toBeInTheDocument();
+    expect(screen.queryByText('加载中…')).not.toBeInTheDocument();
   });
 });
