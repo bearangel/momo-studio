@@ -49,7 +49,11 @@ interface JsonRpcResponseShape {
 export class HttpMcpClient {
   private nextId = 1;
   private connected = false;
-  /** initialize 握手返回的服务器会话 id；无状态服务器不发（null = 后续请求不回显） */
+  /**
+   * initialize 握手返回的服务器会话 id；无状态服务器不发（null = 后续请求不回显）。
+   * null 的另一来源：会话重建握手前 reestablishSession 先行置空（R2）——恢复窗口里
+   * 同样是 null，不代表服务器无状态。
+   */
   private sessionId: string | null = null;
   /** 在途的会话重建握手（单飞登记）；null = 当前没有重建在进行 */
   private reestablishing: Promise<void> | null = null;
@@ -71,13 +75,17 @@ export class HttpMcpClient {
 
   /**
    * initialize 握手 + initialized 通知（两次 POST）——首次连接与会话重建共用。
-   * 失败置 disconnected 并抛错。重建场景下旧会话 id 已先行置空（见
-   * reestablishSession），initialize 不携带旧会话头（规范要求新 initialize
-   * 不带会话 id，也保证握手自己失败时不会递归恢复）。
+   * 失败一律原样抛出；connected 的翻转只发生在 HTTP 层错误路径上（rpc / notify 的
+   * !response.ok 分支置 disconnected）——fetch 拒绝 / 超时 / JSON-RPC error 不经过
+   * 那里：首次连接时 connected 本就未置真，重建路径由 reestablishSession 的失败
+   * 兜底置 false（R6）。重建场景下旧会话 id 已先行置空（见 reestablishSession），
+   * initialize 不携带旧会话头（规范要求新 initialize 不带会话 id，也保证握手自己
+   * 失败时不会递归恢复）。
    */
   private async handshake(): Promise<void> {
     // 走 rpc 而非 post：initialize 还要读响应头里的 Mcp-Session-Id。
-    // 第三参 true：握手自己的请求不等在途握手——否则握手会等自己、死锁
+    // 第三参 true：R4——握手自己的请求不等在途握手（initialize 本就先同步进入 rpc、
+    // reestablishing 在其后才登记，等不到自己；true 防登记顺序调整）
     const { response, message } = await this.rpc(
       'initialize',
       {
@@ -101,9 +109,22 @@ export class HttpMcpClient {
   private reestablishSession(): Promise<void> {
     if (this.reestablishing !== null) return this.reestablishing;
     this.sessionId = null;
-    this.reestablishing = this.handshake().finally(() => {
-      this.reestablishing = null;
-    });
+    this.reestablishing = this.handshake()
+      .then(() => {
+        // R8：恢复成功记一条 info——不带 url / headers（token 不进日志）
+        logger.info('远程 MCP 会话已失效，已重建会话', { name: this.config.name });
+      })
+      .catch((err: unknown) => {
+        // R6：握手失败的兜底——rpc 在 await this.send 处抛出（fetch 拒绝 / 超时）
+        // 时不经过它自己的 connected = false；这里无论握手以哪种方式失败
+        // （HTTP 非 2xx / fetch 拒绝或超时 / JSON-RPC error）都先置断开，再把
+        // 同一个错误原样抛给等在这次握手上的所有请求
+        this.connected = false;
+        throw err;
+      })
+      .finally(() => {
+        this.reestablishing = null;
+      });
     return this.reestablishing;
   }
 
@@ -156,6 +177,8 @@ export class HttpMcpClient {
     // 不带会话 id 的请求（无状态服务器 / initialize 握手）收到 404 是真实的资源
     // 错误，走下方现行错误路径，不重试。
     if (response.status === 404 && sentWith !== null) {
+      // R7：404 响应体用不上（第一次被拒在会话校验）——做出重试决定后立即取消、释放连接
+      void response.body?.cancel().catch(() => undefined);
       if (this.sessionId === sentWith) {
         await this.reestablishSession(); // 没人换过会话 id——我来握手（单飞）
       } else if (this.reestablishing !== null) {
