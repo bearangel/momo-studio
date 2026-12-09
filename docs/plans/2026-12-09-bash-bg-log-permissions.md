@@ -4,7 +4,7 @@
 
 **Goal:** 把 bash 显式后台日志的目录与文件权限收紧到仅本用户可读写（任务 1），并在真机上补验「bash 长命令转后台」整分支评审修复波的五项行为改动与本次的权限改动（任务 2）。
 
-**Architecture:** 三处创建点各加一个权限参数——每条命令的日志目录 `0o700`、`out.log` / `err.log` `0o600`、日志根目录新建时 `0o700`；Windows 忽略 `mode`、行为不变；已存在的根目录不改权限。真机复验沿用 2026-12-07 / 08 的隔离实例 + mock 模型夹具，另起一个 RUN_DIR，跑在本分支重建后的产物上。
+**Architecture:** 四处创建点各加一个权限参数——每条命令的日志目录 `0o700`、`out.log` / `err.log` `0o600`、日志根目录新建时 `0o700`；Windows 忽略 `mode`、行为不变；已存在的根目录不改权限。真机复验沿用 2026-12-07 / 08 的隔离实例 + mock 模型夹具，另起一个 RUN_DIR，跑在本分支重建后的产物上。
 
 **Tech Stack:** Node `fs`（`mkdirSync` / `openSync` 的 `mode`）；vitest（electron 套件经 `scripts/test.mjs` 跑在 Electron 的 node 模式下）；`momo-acceptance` 夹具（`mock-llm.mjs` / `qa-driver.mjs` / `qa.sh`）。
 
@@ -43,7 +43,7 @@
 
 **Interfaces:**
 - Consumes: 无（沿用文件内既有的 `exec` / `read` / `bgIdOf` 简写与从 `background-tasks` 导入的 `bgLogDir`）。
-- Produces: 无新增导出；只是三处创建点的权限位。
+- Produces: 无新增导出；只是四处创建点的权限位。
 
 - [ ] **Step 1: 写两条红的权限用例**
 
@@ -91,7 +91,7 @@ itPosix('resolveBashBgDir：新建的日志根目录是 0700（同组与其他�
 Run: `cd electron && node scripts/test.mjs tests/agent/tools/shell-background.test.ts tests/agent/bash-bg-logs.test.ts`
 Expected: 2 failed（各报 `expected 45 to be 0`——0755 的低六位是 0o55 = 45），其余通过。
 
-- [ ] **Step 3: 三处创建点加权限参数，各带一行中文注释说明动机**
+- [ ] **Step 3: 四处创建点加权限参数，各带一行中文注释说明动机**
 
 - `shell-background.ts:263` → `fs.mkdirSync(dir, { mode: 0o700 })`
 - `shell-background.ts:300` → `fs.openSync(outPath, 'a', 0o600)`
