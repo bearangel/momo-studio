@@ -14,7 +14,7 @@ import { aggregateEvents } from '../../lib/stream-aggregator';
 // 实际 state 访问延迟到 render 期，但 hoisted 可规避 TS「used before declaration」告警）。
 const { sessionState, taskState, laneState, streamState, legacyLockFlags } = vi.hoisted(() => ({
   sessionState: {
-    activeSessionId: 'sess-room',
+    activeSessionId: 'sess-room' as string | null,
     messagesBySession: new Map<string, ImMessage[]>(),
     loading: false,
     loadingOlderBySession: new Map<string, boolean>(),
