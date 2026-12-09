@@ -309,9 +309,9 @@ git commit -m "fix(mcp): 会话重建单飞——并发 404 共用一次握手�
 |---|---|
 | A2 | `setInitStatus(404)` 后 `connect()` → 抛 `McpHttpError` 且 `status === 404`、`client.isConnected === false`、`fetchSpy` 只调用 1 次 |
 | A3 | 服务器不发会话头（`initialize` 响应不带 `Mcp-Session-Id`）且 `tools/list` 回 404 → 抛 `McpHttpError(404)`、`isConnected === false`、`fetchSpy` 共 3 次、无第二次 initialize |
-| A5 | 恢复中的 `initialize` 分别回 500 / 401 / 网络错误（`fetchSpy.mockImplementationOnce(() => Promise.reject(new TypeError('fetch failed')))`）→ 抛握手自己的错误、`isConnected === false`、总请求数恰为 4 |
+| A5 | 恢复中的 `initialize` 分别回 500 / 401 / 网络错误 → 抛握手自己的错误、`isConnected === false`、总请求数恰为 4。网络错误的一次性注入要排成 FIFO 两个再放行第 4 次 fetch（重握手的 initialize）——按字面只排一个会被更早的请求消费，拒绝落不到恢复路径上 |
 | A5b | 并发：两个请求带同一旧会话 id 同时 404（同 A7 的前半段），重握手回 500 → 两个请求都以 `/远程 MCP initialize 失败：HTTP 500/` 拒绝，`srv.sessionsOf('tools/list')` 仍是 `['s-1', 's-1']`（等在握手上的那个没有重发），initialize 共 2 次，`isConnected === false` |
-| A6 | 恢复成功但重发仍 404（重握手完成后、重发前再 `expireAll()` 一次）→ 抛 `McpHttpError` 且 `status === 404`、`isConnected === false`、initialize 共 2 次 |
+| A6 | 恢复成功但重发仍 404（用桩的 `hold.notify` 开关在通知应答前插入 `expireAll()`——纯微任务时序下，测试代码插不进「握手完成 → 重发」之间）→ 抛 `McpHttpError` 且 `status === 404`、`isConnected === false`、initialize 共 2 次 |
 | A11 | 带会话 id 的 `tools/list` 分别回 400 / 401 / 403 / 500 → 各自抛错、`isConnected === false`、`fetchSpy` 共 3 次（没有重试） |
 | A12 | `vi.spyOn(logger, 'info')`：恢复后有一条消息为 `'远程 MCP 会话已失效，已重建会话'`；全部 info 调用的参数 `JSON.stringify` 后不含 `cfg.url` 与 `cfg.headers.Authorization` |
 | A14 | 404 分两种形态各来一次——body 是带 `cancel` spy 的 `ReadableStream` 的真 `Response`；无 body 的假对象 `{ ok: false, status: 404, headers: new Headers() }` → 恢复都成功，前一种的 `cancel` spy 被调用 |
