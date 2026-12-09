@@ -295,7 +295,7 @@ git commit -m "fix(mcp): 会话重建单飞——并发 404 共用一次握手�
 ### Task 3: 甲——边界、不触发恢复的状态码、日志
 
 **Files:**
-- Modify: `electron/src/main/mcp/http-client.ts`（404 分支内、`reestablishSession` 内各一行）
+- Modify: `electron/src/main/mcp/http-client.ts`（404 分支内一行、`reestablishSession` 的失败路径与日志、相关注释）
 - Test: `electron/tests/mcp/http-client-session-recovery.test.ts`
 
 **Interfaces:**
@@ -319,9 +319,10 @@ git commit -m "fix(mcp): 会话重建单飞——并发 404 共用一次握手�
 Run: `cd electron && node scripts/test.mjs tests/mcp/http-client-session-recovery.test.ts`
 Expected: A12 失败（日志行还没加）、A14 的 spy 断言失败；其余用例应已绿——它们是落地即绿的锁，走 Step 4 的变异验证。
 
-- [ ] **Step 3: 实现 R7 / R8**
+- [ ] **Step 3: 实现 R6 / R7 / R8**
 
 404 分支进入后先 `void response.body?.cancel().catch(() => undefined);`；`reestablishSession()` 握手成功后记 `logger.info('远程 MCP 会话已失效，已重建会话', { name: this.config.name })`。
+**R6（任务 1 评审查出的计划缺口）**：`rpc()` 在 `await this.send(body)` 处因 fetch 拒绝 / 超时抛出时，不经过它自己的 `connected = false`——所以 `reestablishSession()` 必须在自己的失败路径上兜底：握手以任何方式失败（HTTP 非 2xx、fetch 拒绝或超时、JSON-RPC error）都先置 `this.connected = false` 再原样抛出。同时把 `connect()` 与 `sessionId` 字段上「失败置 disconnected 并抛错」「null = 无状态服务器不发」两处注释改准（R6 评审次要项 1、6）。
 
 - [ ] **Step 4: 变异验证（落地即绿的锁）**
 
