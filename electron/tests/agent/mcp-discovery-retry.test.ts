@@ -52,8 +52,9 @@ async function waitForSentLists(n: number): Promise<Array<Record<string, unknown
   return sent.filter(isListTools);
 }
 
-/** 以 {id, tools} / {id, error} 应答一条 mcp:listTools 请求（id 取发出的消息） */
-function answerListTools(req: Record<string, unknown>, payload: { tools?: unknown[]; error?: string }): void {
+/** 以 {id, tools} / {id, error} 应答一条 mcp:listTools 请求（id 取发出的消息；
+ * tools 形状故意收宽成 unknown——X4 要发的就是畸形形状） */
+function answerListTools(req: Record<string, unknown>, payload: { tools?: unknown; error?: string }): void {
   emitChildIpcMessage({ id: req.id, ...payload });
 }
 
@@ -204,5 +205,35 @@ describe('MCP 发现失败登记与退避重试（mcp-session-recovery ·乙·�
     const before = sent.length;
     expect(await retryFailedMcpDiscovery({ workspaceId: 'ws', mcpNames: [] })).toEqual([]);
     expect(sent.length).toBe(before);
+  });
+
+  it('X4. 重试应答的工具列表形状畸形（{} / 字符串）→ 不抛、登记保留、无 recovered、各补一条 failed（整分支评审修复波）', async () => {
+    // 主进程回 `{ id, tools: {} }` 或 `'abc'` 时旧写法在 try 外抛
+    // `tools.map is not a function`——登记已删、recovered 已发：函数层
+    // 「永不抛错」被破坏，待发提示被撤回而工具缺失。修法：取结果 → 形状校验 →
+    // 删登记 → 发 recovered → map 整体进 try，畸形走既有失败路径。
+    for (const bad of [{}, 'abc'] as const) {
+      __resetMcpDiscoveryStateForTest();
+      sent = [];
+      await seedBootFailure('连不上');
+
+      const rp = retryFailedMcpDiscovery(cfg(['ms']));
+      const retryReqs = await waitForSentLists(2);
+      answerListTools(retryReqs[1]!, { tools: bad });
+      expect(await rp).toEqual([]); // 不抛、返回空
+      // 登记保留且换成形状错误的文本（走既有失败路径）
+      expect(mcpDiscoveryFailureOf('ms')).toContain('不是数组');
+      expect(mcpDiscoveryFailureOf('ms')).toBe('主进程返回的工具列表不是数组');
+      // 不发 recovered（恢复没有发生，待发提示不被撤回）
+      expect(sent.filter((m) => m.type === 'mcp-discovery-recovered')).toHaveLength(0);
+      // boot 一条 + 重试一条 mcp-discovery-failed（重试那条是形状错误的文本）
+      const failedMsgs = sent.filter((m) => m.type === 'mcp-discovery-failed');
+      expect(failedMsgs).toHaveLength(2);
+      expect(failedMsgs[1]).toEqual({
+        type: 'mcp-discovery-failed',
+        serverName: 'ms',
+        error: '主进程返回的工具列表不是数组',
+      });
+    }
   });
 });

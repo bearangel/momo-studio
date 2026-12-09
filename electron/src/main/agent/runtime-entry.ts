@@ -729,13 +729,15 @@ export function unionDynamicToolNames(
   return [...new Set([...allowedTools, ...dynamic])];
 }
 
-/** 在途的回合起点补发现（设计 R17 单飞：并发的回合起点共用一次重试与一次合并） */
+/** 在途的回合起点补发现（设计 R17 单飞：并发的回合起点共用一次重试与一次合并）。
+ * 单飞是进程级的，等待方不合并、只等结果——前提是一个 runtime 进程只服务一份 config / ctx。 */
 let mcpRefreshInFlight: Promise<void> | null = null;
 
 /**
  * 把一次等待包成可被 signal 中止的 Promise（设计 R16 / R17）：中止只结束本回合
- * 的等待，被等的刷新本身照常进行——并发的其它回合还要用它的结果。刷新整体
- * 不抛错，这里也不把它的结果抛给等待方（中止先到时它的后续结果无人消费）。
+ * 的等待，被等的刷新本身照常进行——并发的其它回合还要用它的结果。signal 缺省时
+ * 原样返回 work（无闩路径）；刷新内部整体 try/catch，实际不会 reject，这里也不把
+ * 它的结果抛给等待方（中止先到时它的后续结果无人消费）。
  */
 function abortableWait(work: Promise<void>, signal?: AbortSignal): Promise<void> {
   if (signal === undefined) return work;

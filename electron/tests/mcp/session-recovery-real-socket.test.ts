@@ -140,9 +140,10 @@ describe('MCP 会话恢复——池级真实套接字（node:http）', () => {
     const first = await getOrStartMcp(ws, cfgNow);
     expect((await listMcpTools(ws, 'ms-real')).map((t) => t.name)).toEqual(['query']);
     server.expireAll();
-    // 修复前：下面这行抛「远程 MCP tools/list 失败：HTTP 404」
-    const second = await getOrStartMcp(ws, cfgNow);
+    const second = await getOrStartMcp(ws, cfgNow);                    // 池命中：不发请求
     expect(second).toBe(first);                                        // 没有换成新客户端
+    // 修复前：下面这行抛「远程 MCP tools/list 失败：HTTP 404」（池命中时
+    // getOrStartMcp 不发请求，抛的是 listMcpTools 那一次调用）
     expect((await listMcpTools(ws, 'ms-real')).map((t) => t.name)).toEqual(['query']);
     expect((await callMcpTool(ws, 'ms-real', 'query', {})).text).toBe('ok');
     server.expireAll();

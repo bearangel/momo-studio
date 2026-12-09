@@ -12,6 +12,8 @@
 //     （同一 SSE 流上可能夹杂服务器推送的通知与其他请求的响应，均跳过）
 //   - initialize 响应 MAY 带 Mcp-Session-Id，客户端须在后续请求回显；
 //     无状态服务器（context7）不发此头，则不带
+//   - 会话失效就地重建（规范 Session Management §4，2026-12-09）：
+//     带会话 id 的请求收到 404 → 重新 initialize → 同一请求体重发一次
 //
 // 与 McpClient 的返回值差异（P2 修复）：callTool 改为返回原始 McpToolResult
 // （含 content+isError），由 host-manager.callMcpTool 统一提取 isError + 拼接文本。
@@ -171,7 +173,7 @@ export class HttpMcpClient {
     const sentWith = this.sessionId;
     let response = await this.send(body);
     // 会话失效就地重建（规范 Session Management 第 4 款）：带会话 id 的请求收到
-    // 404，用同一个请求体重发一次——第一次被拒在会话校验、未被处理，重发无副作用。
+    // 404，用同一个请求体重发一次——按规范语义，第一次被 404 拒在会话校验、未被处理。
     // 三种情形（R3）：会话 id 没被并发恢复换过 → 自己发起握手（单飞）；别人正在
     // 握手 → 等它换完（握手失败则在这里抛出同一个错误，R6）；已经换好 → 直接重发。
     // 不带会话 id 的请求（无状态服务器 / initialize 握手）收到 404 是真实的资源
@@ -179,13 +181,19 @@ export class HttpMcpClient {
     if (response.status === 404 && sentWith !== null) {
       // R7：404 响应体用不上（第一次被拒在会话校验）——做出重试决定后立即取消、释放连接
       void response.body?.cancel().catch(() => undefined);
+      let sessionRestored: boolean;
       if (this.sessionId === sentWith) {
         await this.reestablishSession(); // 没人换过会话 id——我来握手（单飞）
+        sessionRestored = true;
       } else if (this.reestablishing !== null) {
         await this.reestablishing; // 别人正在握手——等它换完（失败则抛同一个错误）
+        sessionRestored = true;
+      } else {
+        // 已经换好（握手成功后可能变为无状态、会话 id 为空）；若上一次握手失败，
+        // connected 已被置 false——此时不能重发，让这个请求以它自己的 404 走下方错误路径
+        sessionRestored = this.connected;
       }
-      // 会话 id 已被并发恢复换好：直接用新会话重发
-      response = await this.send(body);
+      if (sessionRestored) response = await this.send(body);
     }
     if (!response.ok) {
       this.connected = false;

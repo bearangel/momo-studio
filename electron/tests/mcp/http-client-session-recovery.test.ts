@@ -11,6 +11,9 @@
 //   - A2/A3 不带会话 id 的 404（握手自己的 initialize / 无状态服务器）不重试，走现行
 //     错误路径；A11 其它状态码不触发恢复；A5/A5b 握手失败不吞、置断开；A6 重发仍 404
 //     只恢复一次；A12 恢复日志与 A14 404 响应体取消（任务 3）
+//   - A15 握手失败后才到达的并发 404：不再无会话重发，以它自己的 404 走错误路径
+//     （整分支评审修复波）；A16 服务器重启后变成无状态：恢复握手不再签发会话 id、
+//     重发的请求不带会话头也成功（A1 修法的回归保护）
 //
 // 响应桩用真 Response（真 fetch 语义：headers / status / body 单次消费；A14 形态二的
 // 「无 body 假对象」是任务书明确要求的例外）；
@@ -47,12 +50,13 @@ interface ReqLog { method: string; session: string | null; body: string }
 function makeSessionServer() {
   const log: ReqLog[] = [];
   const sessions = new Set<string>();
-  const hold: { initialize: Promise<void> | null; list: Promise<void> | null; notify: Promise<void> | null } =
-    { initialize: null, list: null, notify: null };
+  const hold: { initialize: Promise<void> | null; list: Promise<void> | null; notify: Promise<void> | null; secondList: Promise<void> | null } =
+    { initialize: null, list: null, notify: null, secondList: null };
   let initCount = 0;
   let initStatus = 200;
   let listStatus: number | null = null; // 非 null：tools/list 一律回这个状态（A3 / A11）
-  let sendSessionHeader = true;         // false：initialize 响应不发 Mcp-Session-Id（A3 无状态服务器）
+  let sendSessionHeader = true;         // false：initialize 响应不发 Mcp-Session-Id（A3 无状态服务器；A16 重启成无状态）
+  let listSeen = 0;                     // tools/list 计数（secondList 只扣第二条）
   // fetch 以 (url, init) 两参调用：首参是请求 url、桩只消费 init——占位首参照既有
   // http-client.test.ts 的 (_input, init) 形态（任务书桩签名的机械补齐，语义不变）
   const respond = async (_url: unknown, init?: RequestInit): Promise<Response> => {
@@ -80,18 +84,24 @@ function makeSessionServer() {
       if (hold.notify) await hold.notify; // 延迟应答（A6：把「重发」扣在握手落定之前）
       return new Response(null, { status: 202 });
     }
-    let response: Response;
-    if (listStatus !== null && msg.method === 'tools/list') response = new Response(null, { status: listStatus });
-    else if (session === null) response = new Response(null, { status: 400 });
-    else if (!sessions.has(session)) response = new Response(null, { status: 404 });
-    else {
-      const result = msg.method === 'tools/list'
+    const ok = (m: { method: string }): unknown =>
+      m.method === 'tools/list'
         ? { tools: [{ name: 'query', description: 'd', inputSchema: {} }] }
         : { content: [{ type: 'text', text: 'ok' }], isError: false };
-      response = new Response(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result }),
+    let response: Response;
+    if (listStatus !== null && msg.method === 'tools/list') response = new Response(null, { status: listStatus });
+    else if (session === null && sendSessionHeader) response = new Response(null, { status: 400 });
+    else if (session !== null && !sessions.has(session)) response = new Response(null, { status: 404 });
+    else {
+      // 有效会话；或无状态服务器上不带会话头的请求（无状态服务器不要求会话头，A16）
+      response = new Response(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: ok(msg) }),
         { status: 200, headers: { 'content-type': 'application/json' } });
     }
-    if (hold.list && msg.method === 'tools/list') await hold.list; // 延迟应答，用来控制 404 到达的先后
+    if (msg.method === 'tools/list') {
+      listSeen += 1;
+      if (hold.list) await hold.list; // 延迟应答，用来控制 404 到达的先后
+      else if (hold.secondList && listSeen === 2) await hold.secondList; // 只扣第二条（A15：迟到的并发 404 要晚于握手失败到达）
+    }
     return response;
   };
   return {
@@ -347,7 +357,7 @@ describe('HttpMcpClient 会话失效就地重建（规范 Session Management 第
     await vi.waitFor(() => expect(srv.methods()).toEqual([
       'initialize', 'notifications/initialized', 'tools/list', 'initialize', 'notifications/initialized',
     ]));                                             // 重握手到最后一步——客户端还没重发（它等握手落定）
-    srv.expireAll();                                 // 重握手完成后、重发前：新会话 s-2 也失效
+    srv.expireAll();                                 // 时点：重握手的 initialize 已完成（s-2 已签发）、通知尚未应答——新会话 s-2 就此失效
     releaseNotify();                                 // 通知放行 → 握手落定 → 用已失效的 s-2 重发 → 404
     const err = await p.then(() => { throw new Error('不应成功'); }, (e: unknown) => e);
     expect(err).toBeInstanceOf(McpHttpError);
@@ -416,5 +426,62 @@ describe('HttpMcpClient 会话失效就地重建（规范 Session Management 第
       expect(tools.map((t) => t.name)).toEqual(['query']);
       expect(client.isConnected).toBe(true);
     }
+  });
+
+  it('A15 握手失败后才到达的并发 404：不再无会话重发，以它自己的 404 走错误路径', async () => {
+    // 评审查明：请求 A、B 都带旧会话 id 发出；A 的 404 触发重握手、握手失败
+    // （connected 置 false、sessionId 置空、reestablishing 清空）；B 的 404 这才
+    // 到达——落进「会话已换好」分支不带会话 id 重发，被要求会话的服务器回 400，
+    // 误导真实原因。修法：握手已失败（connected=false）时不重发，让它以自己的
+    // 404 走现行错误路径。
+    const srv = makeSessionServer();
+    fetchSpy.mockImplementation(srv.respond);
+    const client = new HttpMcpClient(cfg);
+    await client.connect();
+    srv.expireAll();
+    srv.setInitStatus(500);
+    let releaseInit!: () => void;
+    srv.hold.initialize = new Promise<void>((r) => { releaseInit = r; });
+    let releaseSecond!: () => void;
+    srv.hold.secondList = new Promise<void>((r) => { releaseSecond = r; });
+    const a = client.listTools();
+    const b = client.listTools();
+    // A 的 404 触发重握手并卡在 initialize；B 的请求已到达、应答被扣住
+    await vi.waitFor(() => expect(srv.methods()).toEqual([
+      'initialize', 'notifications/initialized', 'tools/list', 'tools/list', 'initialize',
+    ]));
+    releaseInit(); // 握手失败（500）：connected 置 false、reestablishing 清空
+    await expect(a).rejects.toThrow(/远程 MCP initialize 失败：HTTP 500/);
+    releaseSecond(); // B 的 404 这才到达（握手已失败、没有在途握手可等）
+    const err = await b.then(() => { throw new Error('不应成功'); }, (e: unknown) => e);
+    expect(err).toBeInstanceOf(McpHttpError);
+    expect((err as McpHttpError).status).toBe(404);                 // 它自己的 404，不是误导性的 400
+    expect(srv.sessionsOf('tools/list')).toEqual(['s-1', 's-1']);   // B 没有重发
+    expect(client.isConnected).toBe(false);
+    expect(srv.methods().filter((m) => m === 'initialize')).toHaveLength(2); // 没有第二次重握手
+  });
+
+  it('A16 服务器重启后变成无状态：恢复握手不再签发会话 id，重发的请求不带会话头也成功', async () => {
+    // A1 修法的回归保护：「已经换好 → 重发」分支（第三分支）靠的是握手成功这个
+    // 事实而不是会话 id 非空——服务器重启成无状态（不再签发会话 id、旧会话全部
+    // 失效）时握手成功但 sessionId 为 null，分支必须仍然成立。B 的 404 经
+    // secondList 扣到 A 的整个恢复落定之后到达，走的正是第三分支（变异验证：
+    // `sessionRestored` 恒 false → 本用例红）。
+    const srv = makeSessionServer();
+    fetchSpy.mockImplementation(srv.respond);
+    const client = new HttpMcpClient(cfg);
+    await client.connect();       // s-1
+    srv.setSessionHeader(false);  // 服务器「重启」：不再签发会话 id（无状态）
+    srv.expireAll();              // 旧会话全部失效
+    let releaseSecond!: () => void;
+    srv.hold.secondList = new Promise<void>((r) => { releaseSecond = r; });
+    const a = client.listTools(); // A 的 404 触发重握手（不扣住）
+    const b = client.listTools(); // B 带旧会话 id 发出，应答被扣住（secondList 只扣第二条）
+    expect((await a).length).toBe(1); // A 走完整个恢复：握手成功（不签发会话 id）、重发成功
+    releaseSecond();                  // B 的 404 这才到达——握手已完成、会话 id 为 null
+    expect((await b).length).toBe(1); // 「已经换好」分支：照常重发、无状态服务器受理
+    expect(srv.methods().filter((m) => m === 'initialize')).toHaveLength(2); // 只重握手一次
+    expect(srv.sessionsOf('tools/list')).toEqual(['s-1', 's-1', null, null]); // 重发不带会话头
+    expect(client.isConnected).toBe(true);
   });
 });

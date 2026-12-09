@@ -104,13 +104,7 @@ export async function discoverMcpTools(config: RuntimeConfig): Promise<LLMToolDe
   for (const mcpName of config.mcpNames) {
     try {
       const tools = await requestMcpListTools(config.workspaceId, mcpName);
-      for (const t of tools) {
-        defs.push({
-          name: `mcp:${mcpName}:${t.name}`,
-          description: t.description,
-          inputSchema: t.inputSchema,
-        });
-      }
+      defs.push(...toMcpToolDefs(mcpName, tools));
     } catch (err) {
       // P1 可观测性修复：除了 stderr 一行 + 静默跳过，还向主进程发一次性
       // mcp-discovery-failed 事件。主进程 logger.warn + 待首个 start chunk 时
@@ -150,6 +144,18 @@ const MCP_DISCOVERY_RETRY_BACKOFF_MS = [60_000, 300_000, 900_000];
 /** 时钟：测试经 __setMcpDiscoveryClockForTest 注入，缺省 Date.now */
 let nowMs: () => number = Date.now;
 
+/**
+ * MCP 工具 → LLM 工具定义（name 格式 mcp:<server>:<tool>）。启动发现与回合起点
+ * 重试的成功分支共用这一份映射（2026-12-09 整分支评审抽的小函数），文本不会分叉。
+ */
+function toMcpToolDefs(mcpName: string, tools: McpToolInfo[]): LLMToolDef[] {
+  return tools.map((t) => ({
+    name: `mcp:${mcpName}:${t.name}`,
+    description: t.description,
+    inputSchema: t.inputSchema,
+  }));
+}
+
 /** 收敛任意 throwable 为消息文本：Error 且 message 非空取 message，否则 String()。
  * 非 Error 抛出物（如测试桩抛的字符串）旧写法会得到 'undefined'。 */
 function discoveryErrorText(err: unknown): string {
@@ -185,16 +191,23 @@ function reportDiscoveryFailure(mcpName: string, err: unknown): void {
 /** 重试配置：与 RuntimeConfig 的 MCP 相关两字段同形（调用方传裁剪后的对象） */
 export type McpDiscoveryRetryConfig = Pick<RuntimeConfig, 'workspaceId' | 'mcpNames'>;
 
+/** 到期谓词：这个服务器登记了发现失败且退避已到期（R10 判断与重试共用） */
+function isMcpDiscoveryDue(mcpName: string): boolean {
+  const record = discoveryFailures.get(mcpName);
+  return record !== undefined && nowMs() >= record.nextRetryAt;
+}
+
+/** 到期的服务器名子集（保持 config.mcpNames 的顺序；2026-12-09 整分支评审抽的小函数） */
+function dueMcpNames(config: McpDiscoveryRetryConfig): string[] {
+  return config.mcpNames.filter(isMcpDiscoveryDue);
+}
+
 /**
  * 同步判断：有没有「登记了失败、仍在 config.mcpNames 里、退避已到期」的服务器
  * （设计 R10：没有到期重试时调用方同步返回，零 IPC、零等待）。
  */
 export function hasDueMcpDiscoveryRetry(config: McpDiscoveryRetryConfig): boolean {
-  for (const mcpName of config.mcpNames) {
-    const record = discoveryFailures.get(mcpName);
-    if (record !== undefined && nowMs() >= record.nextRetryAt) return true;
-  }
-  return false;
+  return dueMcpNames(config).length > 0;
 }
 
 /** 最近一次发现失败的错误文本；没有登记返回 null（设计 R15 的文案消费） */
@@ -220,16 +233,29 @@ export function listMcpDiscoveryFailures(): readonly string[] {
 export async function retryFailedMcpDiscovery(
   config: McpDiscoveryRetryConfig,
 ): Promise<LLMToolDef[]> {
-  const due = config.mcpNames.filter((mcpName) => {
-    const record = discoveryFailures.get(mcpName);
-    return record !== undefined && nowMs() >= record.nextRetryAt;
-  });
+  const due = dueMcpNames(config);
   if (due.length === 0) return [];
   const perServer = await Promise.all(
     due.map(async (mcpName): Promise<LLMToolDef[]> => {
-      let tools: McpToolInfo[];
       try {
-        tools = await requestMcpListTools(config.workspaceId, mcpName);
+        const tools = await requestMcpListTools(config.workspaceId, mcpName);
+        if (!Array.isArray(tools)) {
+          // 主进程回的载荷形状畸形（如 `{tools:{}}` 经 IPC 进来）：按 R19 的失败
+          // 路径走——登记保留、照常上报 mcp-discovery-failed、不发 recovered、
+          // 返回值里不含它（2026-12-09 整分支评审：此前 `tools.map` 在 try 外，
+          // 畸形形状会抛 `tools.map is not a function`，而此时登记已删、
+          // recovered 已发，「永不抛错」被破坏）
+          throw new Error('主进程返回的工具列表不是数组');
+        }
+        // 成功：删登记；恢复通知发不出去（通道关闭等）不翻回失败——登记已删，
+        // 工具面照常返回，主进程只是少撤一条待发提示
+        discoveryFailures.delete(mcpName);
+        try {
+          process.send?.({ type: 'mcp-discovery-recovered', serverName: mcpName });
+        } catch {
+          // 通知通道异常：静默（与主进程 sendMcpResponse 的通道关闭防御同纪律）
+        }
+        return toMcpToolDefs(mcpName, tools);
       } catch (err) {
         try {
           reportDiscoveryFailure(mcpName, err);
@@ -239,19 +265,6 @@ export async function retryFailedMcpDiscovery(
         }
         return [];
       }
-      // 成功：删登记；恢复通知发不出去（通道关闭等）不翻回失败——登记已删，
-      // 工具面照常返回，主进程只是少撤一条待发提示
-      discoveryFailures.delete(mcpName);
-      try {
-        process.send?.({ type: 'mcp-discovery-recovered', serverName: mcpName });
-      } catch {
-        // 通知通道异常：静默（与主进程 sendMcpResponse 的通道关闭防御同纪律）
-      }
-      return tools.map((t) => ({
-        name: `mcp:${mcpName}:${t.name}`,
-        description: t.description,
-        inputSchema: t.inputSchema,
-      }));
     }),
   );
   return perServer.flat();
