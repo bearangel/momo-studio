@@ -3,6 +3,9 @@
 // 子进程 → 主进程的 MCP IPC 桥（Task 13 自 runtime-entry.ts 迁出）。
 // MCP Host 运行在主进程，agent 子进程通过 process.send/on('message') 请求
 // 工具发现与调用，按随机 id 配对响应。工具名格式 mcp:<server>:<tool>。
+// 另登记 boot 以来的工具发现失败（2026-12-09 mcp-session-recovery：退避表
+// + 重试入口，回合起点由 runtime-entry 调用；R19 恢复成功发
+// mcp-discovery-recovered 让主进程撤回待发的失败提示）。
 
 import { randomUUID } from 'node:crypto';
 import type { LLMToolDef } from './llm-provider';
@@ -114,17 +117,143 @@ export async function discoverMcpTools(config: RuntimeConfig): Promise<LLMToolDe
       // 落 message_events status_change 事件（事件流渲染可见）。
       // 之前只走 stderr：主进程无痕 / DB 无痕 / UI 无痕——agent 正常上线
       // 但工具面缺一块，用户无从得知（缺陷 #2）。
-      process.stderr.write(
-        `MCP ${mcpName} 工具发现失败（已跳过）: ${(err as Error).message}\n`,
-      );
-      process.send?.({
-        type: 'mcp-discovery-failed',
-        serverName: mcpName,
-        error: (err as Error).message,
-      });
+      // 2026-12-09 起 catch 抽成 reportDiscoveryFailure：除 stderr + 上报外还
+      // 登记失败（failures / nextRetryAt），回合起点的退避重试（R10 / R11）与
+      // 恢复登记（mcpDiscoveryFailureOf）都以它为准——启动与重试共用一条路径，
+      // 文本与消息形状不会分叉。
+      reportDiscoveryFailure(mcpName, err);
     }
   }
   return defs;
+}
+
+// ─── 发现失败登记与退避重试（2026-12-09 mcp-session-recovery ·乙） ──────────
+
+/** 发现失败登记表的一行（设计 R13：模块级，一个 runtime 进程只服务一份配置） */
+interface DiscoveryFailureRecord {
+  /** 最近一次失败的错误文本（mcpDiscoveryFailureOf / R15 文案消费） */
+  error: string;
+  /** 累计失败次数（退避档位的依据） */
+  failures: number;
+  /** 下次允许重试的时刻（nowMs 口径）；0 = 立即到期 */
+  nextRetryAt: number;
+}
+
+/** key = serverName（设计 R13：与 todoStore / readTracker 同形态，不进 RuntimeContext） */
+const discoveryFailures = new Map<string, DiscoveryFailureRecord>();
+
+/** 重试退避表（设计 R11）：首次失败立即到期，之后 60s → 5min → 15min（封顶） */
+const MCP_DISCOVERY_RETRY_BACKOFF_MS = [60_000, 300_000, 900_000];
+
+/** 时钟：测试经 __setMcpDiscoveryClockForTest 注入，缺省 Date.now */
+let nowMs: () => number = Date.now;
+
+/** 收敛任意 throwable 为消息文本：Error 且 message 非空取 message，否则 String()。
+ * 非 Error 抛出物（如测试桩抛的字符串）旧写法会得到 'undefined'。 */
+function discoveryErrorText(err: unknown): string {
+  return err instanceof Error && err.message !== '' ? err.message : String(err);
+}
+
+/**
+ * 登记一次工具发现失败（启动发现与回合起点重试共用）：failures 加一，并按
+ * 退避表算下次到期时间——failures=1 时 nextRetryAt=0（boot 失败后的第一次
+ * 重试不等），否则 now + 退避表[Math.min(failures-2, 表长-1)]（封顶）。
+ * stderr 一行与 mcp-discovery-failed 消息保持原形状。
+ */
+function reportDiscoveryFailure(mcpName: string, err: unknown): void {
+  const error = discoveryErrorText(err);
+  const failures = (discoveryFailures.get(mcpName)?.failures ?? 0) + 1;
+  const nextRetryAt =
+    failures === 1
+      ? 0
+      : nowMs() +
+        // Math.min 已把下标钳在表长内（failures≥2 时下标 ∈ [0, 表长-1]）
+        MCP_DISCOVERY_RETRY_BACKOFF_MS[
+          Math.min(failures - 2, MCP_DISCOVERY_RETRY_BACKOFF_MS.length - 1)
+        ]!;
+  discoveryFailures.set(mcpName, { error, failures, nextRetryAt });
+  process.stderr.write(`MCP ${mcpName} 工具发现失败（已跳过）: ${error}\n`);
+  process.send?.({
+    type: 'mcp-discovery-failed',
+    serverName: mcpName,
+    error,
+  });
+}
+
+/** 重试配置：与 RuntimeConfig 的 MCP 相关两字段同形（调用方传裁剪后的对象） */
+export type McpDiscoveryRetryConfig = Pick<RuntimeConfig, 'workspaceId' | 'mcpNames'>;
+
+/**
+ * 同步判断：有没有「登记了失败、仍在 config.mcpNames 里、退避已到期」的服务器
+ * （设计 R10：没有到期重试时调用方同步返回，零 IPC、零等待）。
+ */
+export function hasDueMcpDiscoveryRetry(config: McpDiscoveryRetryConfig): boolean {
+  for (const mcpName of config.mcpNames) {
+    const record = discoveryFailures.get(mcpName);
+    if (record !== undefined && nowMs() >= record.nextRetryAt) return true;
+  }
+  return false;
+}
+
+/** 最近一次发现失败的错误文本；没有登记返回 null（设计 R15 的文案消费） */
+export function mcpDiscoveryFailureOf(mcpName: string): string | null {
+  return discoveryFailures.get(mcpName)?.error ?? null;
+}
+
+/**
+ * 对到期的服务器并行各重试一次 mcp:listTools（设计 R10 / R11）：成功的删登记
+ * 并发 {type:'mcp-discovery-recovered', serverName}（R19：主进程据此撤回待发的
+ * 失败提示）；失败的走 reportDiscoveryFailure（与启动共用一条登记路径）。
+ * 永不抛错；单飞由调用方（runtime-entry，下一任务接线）负责。
+ */
+export async function retryFailedMcpDiscovery(
+  config: McpDiscoveryRetryConfig,
+): Promise<LLMToolDef[]> {
+  const due = config.mcpNames.filter((mcpName) => {
+    const record = discoveryFailures.get(mcpName);
+    return record !== undefined && nowMs() >= record.nextRetryAt;
+  });
+  if (due.length === 0) return [];
+  const perServer = await Promise.all(
+    due.map(async (mcpName): Promise<LLMToolDef[]> => {
+      let tools: McpToolInfo[];
+      try {
+        tools = await requestMcpListTools(config.workspaceId, mcpName);
+      } catch (err) {
+        try {
+          reportDiscoveryFailure(mcpName, err);
+        } catch {
+          // 上报通道异常不破「永不抛错」：登记已在 reportDiscoveryFailure 内
+          // 完成（先 set 后 send），这里只吞 stderr / send 的同步抛错
+        }
+        return [];
+      }
+      // 成功：删登记；恢复通知发不出去（通道关闭等）不翻回失败——登记已删，
+      // 工具面照常返回，主进程只是少撤一条待发提示
+      discoveryFailures.delete(mcpName);
+      try {
+        process.send?.({ type: 'mcp-discovery-recovered', serverName: mcpName });
+      } catch {
+        // 通知通道异常：静默（与主进程 sendMcpResponse 的通道关闭防御同纪律）
+      }
+      return tools.map((t) => ({
+        name: `mcp:${mcpName}:${t.name}`,
+        description: t.description,
+        inputSchema: t.inputSchema,
+      }));
+    }),
+  );
+  return perServer.flat();
+}
+
+/** 测试钩子：清空发现失败登记表 */
+export function __resetMcpDiscoveryStateForTest(): void {
+  discoveryFailures.clear();
+}
+
+/** 测试钩子：注入时钟（缺省 Date.now） */
+export function __setMcpDiscoveryClockForTest(now: () => number): void {
+  nowMs = now;
 }
 
 /** 生成短随机 id，用于 IPC 请求/响应配对 */

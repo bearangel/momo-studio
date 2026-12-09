@@ -9,7 +9,10 @@
 //   3. 注册 message handler（chunk 转发 → onChunk 回调；audit:toolCall →
 //      审计落库 + 周期性配额巡检，P2 Task 8 恢复 v1 被删的审计桥；
 //      mcp:listTools / mcp:callTool → 复用 host-manager 按 id 回写响应，
-//      P2 Task 9 恢复 task-driven 路径的 MCP 工具可用性）
+//      P2 Task 9 恢复 task-driven 路径的 MCP 工具可用性；
+//      mcp-discovery-failed / mcp-discovery-recovered → 子进程工具发现失败
+//      上报入待发列表（按 serverName 去重）与恢复撤回（R19，2026-12-09
+//      mcp-session-recovery））
 //   4. 注册 exit handler（→ onExit 回调）
 //   5. 返回 SpawnedRuntime 给 WarmPool
 
@@ -419,17 +422,47 @@ export async function spawnForAgent(opts: SpawnOpts): Promise<SpawnedRuntime> {
       readyGate.settle(null);
       return;
     }
-    // P1 MCP 发现失败：子进程逐 server 上报，主进程 warn + 入待发列表
+    // P1 MCP 发现失败：子进程逐 server 上报，主进程 warn + 入待发列表。
+    // R19：待发列表按 serverName 去重——同一服务器重复上报时原地替换 error
+    // （保留最新一条），boot 那次与回合起点重试那次落在同一回合时只落一条提示。
     if (m.type === 'mcp-discovery-failed') {
       const mm = m as { serverName?: unknown; error?: unknown };
       const serverName = String(mm.serverName ?? '');
       const error = String(mm.error ?? '');
-      pendingDiscoveryFailures.push({ serverName, error });
+      const existing = pendingDiscoveryFailures.find((f) => f.serverName === serverName);
+      if (existing) {
+        existing.error = error;
+      } else {
+        pendingDiscoveryFailures.push({ serverName, error });
+      }
       logger.warn('MCP tool discovery failed（已累积待首个 start chunk 落库）', {
         assignmentId,
         serverName,
         error,
       });
+      return;
+    }
+    // R19 撤回：回合起点重试成功（服务器已恢复）时子进程上报——移除该 server
+    // 的全部待发条目，避免首个 start chunk 落一条已不成立的「本次回合该 MCP
+    // 工具不可用」。缺 serverName 或没有匹配条目（已 flush / 从未失败）时
+    // 静默 no-op，不崩、不影响别的待发项。
+    if (m.type === 'mcp-discovery-recovered') {
+      const mm = m as { serverName?: unknown };
+      if (typeof mm.serverName !== 'string' || mm.serverName === '') return;
+      const serverName = mm.serverName;
+      let removed = 0;
+      for (let i = pendingDiscoveryFailures.length - 1; i >= 0; i--) {
+        if (pendingDiscoveryFailures[i]?.serverName === serverName) {
+          pendingDiscoveryFailures.splice(i, 1);
+          removed++;
+        }
+      }
+      if (removed > 0) {
+        logger.info('MCP tool discovery recovered（已撤回待发提示）', {
+          assignmentId,
+          serverName,
+        });
+      }
       return;
     }
     // 审计桥（P2 Task 8，恢复 v1 被删的桥接）：子进程 audit.ts 的 process.send
