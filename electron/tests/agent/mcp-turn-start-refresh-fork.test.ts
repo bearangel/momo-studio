@@ -24,10 +24,11 @@ import os from 'node:os';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { spawnForAgent, __setRuntimeEntryPathForTest } from '../../src/main/agent/runtime-spawner';
+import type { SpawnedRuntime } from '../../src/main/agent/runtime-spawner';
 import type { StreamChunk } from '../../src/main/agent/stream-chunk';
 import { runMigrations, closeDb } from '../../src/main/storage/db';
 import type { AgentRuntimeOpts } from '../../src/main/agent/runtime-config';
-import { registerMcpDefinition } from '../../src/main/mcp/host-manager';
+import { registerMcpDefinition, stopAllMcpForWorkspace } from '../../src/main/mcp/host-manager';
 import { getMessageByStreamSessionId } from '../../src/main/storage/messages/repo';
 import { listEventsByMessage } from '../../src/main/storage/messages/events-repo';
 import { __resetEventBufferForTest, handleStreamChunk } from '../../src/main/agent/stream-relay';
@@ -97,7 +98,8 @@ function makeMcpServer(): {
   });
   return {
     listen: () =>
-      new Promise<number>((resolve) => {
+      new Promise<number>((resolve, reject) => {
+        httpServer.once('error', reject);
         httpServer.listen(0, '127.0.0.1', () => {
           resolve((httpServer.address() as AddressInfo).port);
         });
@@ -131,7 +133,8 @@ function makeLlmServer(): {
   });
   return {
     listen: () =>
-      new Promise<number>((resolve) => {
+      new Promise<number>((resolve, reject) => {
+        httpServer.once('error', reject);
         httpServer.listen(0, '127.0.0.1', () => {
           resolve((httpServer.address() as AddressInfo).port);
         });
@@ -150,12 +153,14 @@ describe.skipIf(!hasDist)('回合起点补发现（真实 fork dist 产物）', 
   let mcpServer: ReturnType<typeof makeMcpServer>;
   let llmServer: ReturnType<typeof makeLlmServer>;
   let llmPort = 0;
+  let runtime: SpawnedRuntime | null = null;
 
   beforeEach(async () => {
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ap-mcp-turn-start-'));
     process.env.AP_USER_DATA_DIR = tmpRoot;
     runMigrations();
     __setRuntimeEntryPathForTest(DIST_ENTRY);
+    runtime = null;
 
     mcpServer = makeMcpServer();
     llmServer = makeLlmServer();
@@ -173,7 +178,17 @@ describe.skipIf(!hasDist)('回合起点补发现（真实 fork dist 产物）', 
   });
 
   afterEach(async () => {
+    // 断言先红时也要先收子进程（评审 Important）：否则遗留 runtime 会在临时目录
+    // 被删、端口关闭后继续 standby（自杀兜底 15 分钟），把 stderr 混进同 worker
+    // 后续文件的输出。子进程已自行退出时这里立即返回，不等满超时。
+    if (runtime !== null) {
+      await stopChild(runtime.child);
+      runtime = null;
+    }
     __setRuntimeEntryPathForTest(null);
+    // 回收主进程 MCP 池里的 ws-fork 连接（评审 Minor）：boot 的 mcp:listTools
+    // 会把 HttpMcpClient 留在模块级池，单靠关服务器不摘池条目。
+    await stopAllMcpForWorkspace('ws-fork').catch(() => undefined);
     __resetEventBufferForTest(); // 先销毁缓冲区（清 50ms 刷盘计时器），再关库
     await mcpServer.close().catch(() => undefined);
     await llmServer.close().catch(() => undefined);
@@ -181,6 +196,24 @@ describe.skipIf(!hasDist)('回合起点补发现（真实 fork dist 产物）', 
     fs.rmSync(tmpRoot, { recursive: true, force: true });
     delete process.env.AP_USER_DATA_DIR;
   });
+
+  /** 结束子进程并等它真的退出：已退出（exitCode / signalCode 非空）时立即返回，
+   * 避免 afterEach 在绿色路径白等超时。 */
+  async function stopChild(child: SpawnedRuntime['child']): Promise<void> {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    try {
+      child.kill();
+    } catch {
+      // 已退出 / 通道已关闭
+    }
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 3_000);
+      child.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  }
 
   /** 轮询等待 onChunk 收到指定类型的 chunk（超时抛中文错误） */
   async function waitForChunk(
@@ -220,7 +253,7 @@ describe.skipIf(!hasDist)('回合起点补发现（真实 fork dist 产物）', 
       mcpNames: ['ms-fork'],
     };
 
-    const runtime = await spawnForAgent({
+    runtime = await spawnForAgent({
       assignmentId: 'inst-fork',
       runtimeConfig,
       // 真实落库链：chat chunk 同生产一样经 handleStreamChunk（start 插消息行、
@@ -264,11 +297,5 @@ describe.skipIf(!hasDist)('回合起点补发现（真实 fork dist 产物）', 
       (e) => e.payload.mcpDiscoveryFailed !== undefined,
     );
     expect(noticeEvents).toEqual([]);
-
-    try {
-      runtime.child.kill();
-    } catch {
-      // 已退出
-    }
   }, 45_000);
 });
