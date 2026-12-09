@@ -607,12 +607,21 @@ it('B10 启动时发现失败、回合开始前服务器恢复 → 该回合发�
 }, 45_000);
 ```
 
-- [ ] **Step 3: 跑两个文件确认绿**
+- [ ] **Step 3: 变异验证**（B10 落地即绿；每次变异后重建 dist，做完 `git checkout -- <生产文件>` 还原并核对 `git status --porcelain`）
+
+| 变异 | 应红的原因 |
+|---|---|
+| 注释掉 `runTaskChatLoop` 里的 `refreshFailedMcpDiscovery` 接线 | 回合起点没有重试，模型工具表里没有 `mcp_ms-fork_query` |
+| 去掉 `refreshFailedMcpDiscovery` 合并里对 `ctx.tools` 的追加 | 白名单并入了，但模型可见面没有这个工具 |
+
+红 / 还原 / 绿的输出写进实现报告。
+
+- [ ] **Step 4: 跑两个文件确认绿**
 
 Run: `cd electron && node scripts/test.mjs tests/agent/mcp-turn-start-refresh-fork.test.ts tests/agent/runtime-boot-handshake-fork.test.ts`
 Expected: 全过。若红，先看隔离目录下的 `logs/main.log` 判断失败发生在桥、刷新还是合并，不要改断言。
 
-- [ ] **Step 4: Commit**
+- [ ] **Step 5: Commit**
 
 ```bash
 git add electron/tests/agent/mcp-turn-start-refresh-fork.test.ts
