@@ -265,7 +265,7 @@ describe('AgentRunner task-end：派发链 LLM 失败 / 配额上限 → 失败�
   it('循环检测终止的 end chunk（finishReason=error + 说明）→ 以任务身份启动的回合 failed、原因就是说明', async () => {
     // 回归锁（设计 2026-12-09）：任务 1 把循环检测终止的结束信号从 stop 改成
     // error + 说明。主进程零改动——这里锁的是「以任务身份启动的回合」（task-driven，
-    // 如派发链 / 暂停后恢复）在收到 finishReason=error 的结束信号后经
+    // 如派发链 / 重启后的断点续跑）在收到 finishReason=error 的结束信号后经
     // transitionTaskTerminal 落 failed：只发 end chunk（不带 task-end 的 error），
     // 失败原因必须取 lastFinish.error 那句说明，而不是回落成「agent 执行出错」；
     // 不能进 submitted 或 waiting_human。注意不是看板任务 ephemeral kickoff 回合的
