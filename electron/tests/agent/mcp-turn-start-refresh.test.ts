@@ -10,6 +10,8 @@
 //   B6b 单飞：并发回合起点共用一次重试与一次合并，工具只追加一次
 //   B7 接线锁：真实 runTaskChatLoop——首次模型请求的 tools 含恢复工具、
 //      工具调用不被白名单拒绝；同一个 config / ctx 连跑两个回合都成立
+//   B8 停止闩：重试等待期间注入本流的 abort → 等待立即结束、回合以「已中断」
+//      收尾、runChatLoop 首次模型请求拿到的信号已中止；刷新本身不被取消（R17）
 //
 // fixture 保真度（momo-test-rules）：真实的 discoverMcpTools /
 // retryFailedMcpDiscovery / refreshFailedMcpDiscovery / runTaskChatLoop；
@@ -422,6 +424,7 @@ describe('runTaskChatLoop 接线锁（回合起点补发现早于浅拷贝）', 
       await turn;
     };
 
+    const listenersBeforeTurns = process.listeners('message').length;
     await runTurn('ss-mcp-turn-1');
     await runTurn('ss-mcp-turn-2');
 
@@ -442,5 +445,89 @@ describe('runTaskChatLoop 接线锁（回合起点补发现早于浅拷贝）', 
     expect(listToolsRequests()).toHaveLength(2); // 1 次启动 + 1 次回合起点重试
     const callToolRequests = sentMessages.filter((m) => m.type === 'mcp:callTool');
     expect(callToolRequests).toHaveLength(2);
+
+    // ④ 停止闩每回合装上、等待结束即摘（R16）：两个非中止回合跑完，process 上
+    //    的 message 监听器数回到回合开始前的原值——摘掉 finally 里的 detach 即红
+    expect(process.listeners('message').length).toBe(listenersBeforeTurns);
+  });
+
+  it('B8 停止闩：重试等待期间的本流 abort 立即结束等待，回合走既有「已中断」路径，刷新不被取消', async () => {
+    // 进程边界桩：启动发现直接失败（登记）；回合起点的重试请求**不应答**，
+    // 让它一直挂着——模拟服务器挂起不响应时那段最长 30 秒的等待。
+    sentMessages = [];
+    let listToolsCalls = 0;
+    let pendingListToolsId = '';
+    const stub = (msg: IpcMessage): boolean => {
+      sentMessages.push(msg);
+      if (msg.type === 'mcp:listTools') {
+        listToolsCalls += 1;
+        if (listToolsCalls === 1) {
+          emitChildIpcMessage({ id: msg.id, error: '连接被拒绝' });
+        } else {
+          pendingListToolsId = String(msg.id);
+        }
+      }
+      return true;
+    };
+    process.send = stub as unknown as NonNullable<typeof process.send>;
+
+    const config = makeRunConfig({ mcpNames: ['ms'], allowedTools: ['read_file'] });
+    const ctx = makeRunContext();
+    await discoverMcpTools(config); // 启动发现失败 → 登记（回合起点重试立即到期）
+
+    // chatStream：首次调用断言收到的信号已中止，并像真实 provider 一样以
+    // AbortError 拒绝——runChatLoop 据此走既有「已中断」出口。
+    const seenSignalAborted: boolean[] = [];
+    vi.mocked(createLLMProvider).mockReturnValue({
+      chat: vi.fn(),
+      chatStream: vi.fn(async function* (
+        _messages: unknown,
+        _tools: unknown,
+        signal?: AbortSignal,
+      ): AsyncGenerator<StreamDelta> {
+        seenSignalAborted.push(signal?.aborted === true);
+        throw Object.assign(new Error('已中断'), { name: 'AbortError' });
+      }),
+    });
+
+    const streamSessionId = 'ss-mcp-turn-abort';
+    const turn = runTaskChatLoop(
+      {
+        type: 'task-config',
+        taskId: null,
+        executionSessionId: sessChatId,
+        body: 'x',
+        streamSessionId,
+      },
+      config,
+      ctx,
+    );
+    // 冲刷真实 IO 轮次（ensureSandboxProbed 的 spawn 探测，B7 同款）
+    await vi.advanceTimersByTimeAsync(500);
+    // 回合起点的重试请求已发出且不应答——正处在等待里
+    await vi.waitFor(() => expect(listToolsRequests()).toHaveLength(2));
+    expect(pendingListToolsId).not.toBe('');
+
+    // 等待期间点停止：本流 abort
+    emitChildIpcMessage({ type: 'abort', streamSessionId });
+
+    // ① 等待立即结束并进入 runChatLoop：首次模型请求拿到的信号已中止
+    await vi.advanceTimersByTimeAsync(500);
+    await vi.waitFor(() => expect(seenSignalAborted).toEqual([true]));
+    await turn;
+    expect(seenSignalAborted).toEqual([true]);
+    // ② 回合按既有「已中断」出口收尾
+    const endChunk = sentMessages.find((m) => m.type === 'end');
+    expect(endChunk?.finishReason).toBe('interrupted');
+
+    // ③ R17：停止只结束本回合的等待，刷新本身照常跑完——挂起的请求最终应答，
+    //    恢复出来的工具仍然并入启动时的 ctx（并发的其它回合要用这份结果）。
+    emitChildIpcMessage({
+      id: pendingListToolsId,
+      tools: [{ name: 'query', description: 'd', inputSchema: {} }],
+    });
+    await vi.waitFor(() => {
+      expect(ctx.tools.map((t) => t.name)).toContain('mcp:ms:query');
+    });
   });
 });

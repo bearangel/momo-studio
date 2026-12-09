@@ -95,6 +95,9 @@ import {
   hasDueMcpDiscoveryRetry,
   retryFailedMcpDiscovery,
 } from './mcp-bridge';
+// 回合起点的停止闩（设计 2026-12-09 mcp-session-recovery · R16）：补发现的等待
+// 发生在 runChatLoop 的 abort 监听器注册之前，等待期间点停止要靠它接住
+import { createTurnAbortLatch } from './turn-abort-latch';
 import { McpToolError } from '../mcp/types';
 import { buildTaskReply } from './dispatch';
 // v2（P1 Task 5）：内部事件桥——dispatch/task_reply/abort_dispatch 经 child IPC
@@ -724,7 +727,31 @@ export function unionDynamicToolNames(
 let mcpRefreshInFlight: Promise<void> | null = null;
 
 /**
- * 回合起点补发现（2026-12-09 mcp-session-recovery ·乙，设计 R9 / R10 / R12 / R17）：
+ * 把一次等待包成可被 signal 中止的 Promise（设计 R16 / R17）：中止只结束本回合
+ * 的等待，被等的刷新本身照常进行——并发的其它回合还要用它的结果。刷新整体
+ * 不抛错，这里也不把它的结果抛给等待方（中止先到时它的后续结果无人消费）。
+ */
+function abortableWait(work: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (signal === undefined) return work;
+  if (signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = (): void => resolve();
+    signal.addEventListener('abort', onAbort, { once: true });
+    void work.then(
+      () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      },
+      () => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      },
+    );
+  });
+}
+
+/**
+ * 回合起点补发现（2026-12-09 mcp-session-recovery ·乙，设计 R9 / R10 / R12 / R16 / R17）：
  * 启动时发现失败的 MCP server 由 mcp-bridge 按退避登记；本函数在每个回合起点
  * 对到期的服务器重试一次，恢复出来的工具并入**启动时的** config 与 ctx
  * （后续回合浅拷贝时自然继承）。任何情况下不抛错——补发现失败不阻塞回合。
@@ -732,13 +759,18 @@ let mcpRefreshInFlight: Promise<void> | null = null;
  * 单飞放在这里而非重试函数上（R17）：并发的回合起点若各自合并，会把同一批
  * 工具往 ctx.tools 里追加两次；在途时后到者只等结果，不再发请求也不再合并。
  * 没有到期的重试且没有在途刷新时同步返回（R10：零 IPC、零等待）。
+ *
+ * `signal` 是回合起点的停止闩（R16）：本回合已中止时不再等待；等待期间收到
+ * 中止只结束等待，刷新本身不被取消（R17）。
  */
 export async function refreshFailedMcpDiscovery(
   config: RuntimeConfig,
   ctx: RuntimeContext,
+  signal?: AbortSignal,
 ): Promise<void> {
+  if (signal?.aborted === true) return;
   if (mcpRefreshInFlight !== null) {
-    await mcpRefreshInFlight;
+    await abortableWait(mcpRefreshInFlight, signal);
     return;
   }
   if (!hasDueMcpDiscoveryRetry(config)) return;
@@ -768,13 +800,13 @@ export async function refreshFailedMcpDiscovery(
       const msg = err instanceof Error ? err.message : String(err);
       process.stderr.write(`MCP 工具发现回合起点重试失败（已跳过）: ${msg}\n`);
     }
-  })();
-  mcpRefreshInFlight = refresh;
-  try {
-    await refresh;
-  } finally {
+  })().finally(() => {
+    // 单飞标记跟着刷新本身走：某个回合被停止只是不再等，刷新要继续跑完——
+    // 在这里清，后到的回合才不会重发一次重试、把同一批工具追加两次（R17）
     mcpRefreshInFlight = null;
-  }
+  });
+  mcpRefreshInFlight = refresh;
+  await abortableWait(refresh, signal);
 }
 
 /** 测试钩子：清空在途刷新（与 __resetMcpDiscoveryStateForTest 配套使用） */
@@ -2852,11 +2884,20 @@ export async function runTaskChatLoop(
   // 应用点晚于首次 LLM 请求则红。
   applyCycleCtxFromTaskConfig(cfg);
 
-  // 2026-12-09 mcp-session-recovery ·乙（设计 R9 / R10 / R12 / R17）：回合起点
+  // 2026-12-09 mcp-session-recovery ·乙（设计 R9 / R10 / R12 / R16 / R17）：回合起点
   // 补做启动时失败的 MCP 工具发现——恢复出来的工具并入启动时的 config / ctx。
   // 必须早于下方 taskConfig / runCtx 的浅拷贝，本回合才用得上；接线锁：
   // tests/agent/mcp-turn-start-refresh.test.ts「B7」——晚于浅拷贝则红。
-  await refreshFailedMcpDiscovery(config, ctx);
+  // 等待期间装停止闩（R16）：这段等待最长 30 秒（服务器挂起不响应），而处理
+  // abort 的监听器在 runChatLoop 内部才注册——不装闩，等待期间点停止的消息会
+  // 丢、落到主进程 5 秒强杀，常驻进程上并发的其它回合一起被杀。闩命中即打断
+  // 等待，信号随后经 runChatLoop 第 7 参走既有「已中断」路径；等待结束摘闩。
+  const abortLatch = createTurnAbortLatch(streamSessionId);
+  try {
+    await refreshFailedMcpDiscovery(config, ctx, abortLatch.signal);
+  } finally {
+    abortLatch.detach();
+  }
 
   // 1. 构造 task-driven 专用的 RuntimeConfig：
   //    - currentTaskId：taskId 非空时设置（runChatLoop 据此向 MemoryProvider 拉 task 上下文注入 system prompt）
@@ -2945,7 +2986,9 @@ export async function runTaskChatLoop(
       runCtx,
       stats,
       parentStreamSessionId,
-      undefined, // 暂无外部 abort_dispatch event 监听（PM 通过 IPC 直接 abort）
+      // R16：等待期间已收到的停止——信号已中止时 runChatLoop 走既有「已中断」
+      // 路径；未中止时这个信号永不触发（闩已摘），回合进行中行为与现在逐字相同
+      abortLatch.signal,
       streamSessionId, // AgentRunner 预分配的 streamSessionId，覆盖 randomUUID
       // v2.6.0 断点续跑（plan Task 4/Task 5 第 10 参接线）：resume 载荷
       // 经 cfg.resume 解构透传到 runChatLoop.resumeTurn；runChatLoop 据此接续
