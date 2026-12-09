@@ -8,6 +8,8 @@
 //   B5 合并：白名单并入 / deniedTools 通配仍过滤 / ctx.tools 追加 / 换新数组
 //   B6a 零开销：没有到期的重试时零 IPC、同步返回
 //   B6b 单飞：并发回合起点共用一次重试与一次合并，工具只追加一次
+//   B6c R17 单飞全景：A 等待重试被中止收尾、B 共用同一次重试拿到工具，全链只有
+//      两条 mcp:listTools（整分支评审补锁）
 //   B7 接线锁：真实 runTaskChatLoop——首次模型请求的 tools 含恢复工具、
 //      工具调用不被白名单拒绝；同一个 config / ctx 连跑两个回合都成立；
 //      停止闩每回合装上、回合结束（含等待被中止）即摘除
@@ -664,6 +666,110 @@ describe('runTaskChatLoop 接线锁（回合起点补发现早于浅拷贝）', 
     // ④ 等待被中止也摘闩（R16）：本回合的 message 监听器数回到回合前基线——
     //    把 finally 里的 detach 移到「只在非中止路径」即红
     expect(process.listeners('message').length).toBe(listenersBeforeTurn);
+  });
+
+  it('B6c R17 单飞全景：A 等待重试被中止收尾、B 共用同一次重试拿到工具；全链只有两条 mcp:listTools', async () => {
+    // 整分支评审补的 R17 直接用例（B8 只锁单回合）：两个回合共用同一次在途刷新
+    // ——A 的停止只结束 A 的等待（刷新不被取消），B 等到同一份结果继续跑。
+    // 进程边界桩：启动发现应答失败（登记）；回合起点的重试请求**不应答**，
+    // 挂住两回合共用的单飞刷新（B8 同款）。
+    sentMessages = [];
+    let listToolsCalls = 0;
+    let pendingListToolsId = '';
+    const stub = (msg: IpcMessage): boolean => {
+      sentMessages.push(msg);
+      if (msg.type === 'mcp:listTools') {
+        listToolsCalls += 1;
+        if (listToolsCalls === 1) {
+          emitChildIpcMessage({ id: msg.id, error: '连接被拒绝' });
+        } else {
+          pendingListToolsId = String(msg.id);
+        }
+      }
+      return true;
+    };
+    process.send = stub as unknown as NonNullable<typeof process.send>;
+
+    const config = makeRunConfig({ mcpNames: ['ms'], allowedTools: ['read_file'] });
+    const ctx = makeRunContext();
+    await discoverMcpTools(config); // 启动发现失败 → 登记（回合起点重试立即到期）
+
+    // chatStream：记录每次调用拿到的工具面与信号状态——A 被中止后的请求信号
+    // 已中止、看不到恢复工具；B 的首次请求要看到恢复出来的工具。
+    const chatStreamCalls: Array<{ tools: string[]; aborted: boolean }> = [];
+    vi.mocked(createLLMProvider).mockReturnValue({
+      chat: vi.fn(),
+      chatStream: vi.fn(async function* (
+        _messages: unknown,
+        tools: Array<{ name: string }> | undefined,
+        signal?: AbortSignal,
+      ): AsyncGenerator<StreamDelta> {
+        chatStreamCalls.push({
+          tools: (tools ?? []).map((t) => t.name),
+          aborted: signal?.aborted === true,
+        });
+        if (chatStreamCalls.length === 1) {
+          // A：等待被中止后进入模型请求——照真实 provider 的样子以 AbortError 拒绝
+          throw Object.assign(new Error('已中断'), { name: 'AbortError' });
+        }
+        yield { type: 'text', content: '已查询' };
+        yield { type: 'done', finishReason: 'stop' };
+      }),
+    });
+
+    const startTurn = (streamSessionId: string): Promise<void> =>
+      runTaskChatLoop(
+        {
+          type: 'task-config',
+          taskId: null,
+          executionSessionId: sessChatId,
+          body: '查询一下',
+          streamSessionId,
+        },
+        config,
+        ctx,
+      );
+
+    const listenersBefore = process.listeners('message').length;
+    const turnA = startTurn('ss-b6c-a');
+    // 冲刷真实 IO 轮次（ensureSandboxProbed 的 spawn 探测，B7 同款）
+    await vi.advanceTimersByTimeAsync(500);
+    await vi.waitFor(() => expect(listToolsRequests()).toHaveLength(2)); // A 的回合起点重试发出且不应答
+
+    const turnB = startTurn('ss-b6c-b'); // 同一 config / ctx 的第二回合
+    await vi.advanceTimersByTimeAsync(500);
+    expect(listToolsRequests()).toHaveLength(2); // B 没有再发（单飞）：挂起的仍是同一条
+
+    // ① 对 A 注入本流 abort：等待立即结束，A 以「已中断」收尾；此刻模型请求只发出 1 次
+    emitChildIpcMessage({ type: 'abort', streamSessionId: 'ss-b6c-a' });
+    await vi.advanceTimersByTimeAsync(500);
+    await vi.waitFor(() => expect(chatStreamCalls).toHaveLength(1));
+    await turnA;
+    const endOf = (sid: string): unknown =>
+      sentMessages.find((m) => m.type === 'end' && m.streamSessionId === sid);
+    expect(endOf('ss-b6c-a')).toMatchObject({ finishReason: 'interrupted' });
+
+    // ② 应答那条挂起的 mcp:listTools：刷新照常跑完（R17——A 的停止不取消刷新），
+    //    B 共用它的结果继续跑完
+    emitChildIpcMessage({ id: pendingListToolsId, tools: MS_TOOLS });
+    await vi.advanceTimersByTimeAsync(500);
+    await turnB;
+    expect(endOf('ss-b6c-b')).toMatchObject({ finishReason: 'stop' });
+
+    // ③ 全链只有两条 mcp:listTools：1 条登记失败时的启动发现 + 1 条两回合共用的重试
+    expect(listToolsRequests()).toHaveLength(2);
+    // A：中止后的请求看不到恢复工具；B：首次请求拿到共用刷新的结果
+    expect(chatStreamCalls).toHaveLength(2);
+    expect(chatStreamCalls[0]!.aborted).toBe(true);
+    expect(chatStreamCalls[0]!.tools).not.toContain('mcp:ms:query');
+    expect(chatStreamCalls[1]!.aborted).toBe(false);
+    expect(chatStreamCalls[1]!.tools).toContain('mcp:ms:query');
+    // 工具只追加一次（单飞合并，不是各回合各并一次）
+    expect(ctx.tools.filter((t) => t.name === 'mcp:ms:query')).toHaveLength(1);
+    expect(config.allowedTools.filter((n) => n === 'mcp:ms:query')).toHaveLength(1);
+
+    // ④ 两回合（含被中止的 A）都摘闩：监听器数回到回合前基线
+    expect(process.listeners('message').length).toBe(listenersBefore);
   });
 
   it('B9e 经真实链路锁：线协议名的工具调用拿到「本回合不可用」说明，而非「不在允许列表中」（真机验收 D2）', async () => {
