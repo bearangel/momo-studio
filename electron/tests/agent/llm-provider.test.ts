@@ -163,6 +163,40 @@ describe('llm-provider 工具名 wire 编解码（冒号工具名 400 修复）'
     expect(toWireToolName('bash_exec-1')).toBe('bash_exec-1');
     expect(toWireToolName('dispatch:e2e-flow-member')).toBe('dispatch_e2e-flow-member');
   });
+
+  it('W2：工具不在本回合 tools 面时——历史 toolCalls 按同规则消毒出站，模型回调线协议名则原样透传', async () => {
+    // 真机验收 D2 的前半条链（B9e 的 provider 桩跳过的那两步）：历史回放走
+    // encode 的表外兜底（mcp:ms-qa:query → mcp_ms-qa_query，连字符保留）；模型
+    // 凭历史调用消毒后的线协议名，decode 查不到映射原样透传——运行时拿到的
+    // 就是线协议名（R15 拒绝分支的线协议名解析建立在这两步之上）。
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        choices: [{
+          message: {
+            content: '',
+            tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'mcp_ms-qa_query', arguments: '{}' } }],
+          },
+          finish_reason: 'tool_calls',
+        }],
+      }),
+    });
+    const provider = createLLMProvider({ provider: 'openai', model: 'glm-5.3' }, 'k');
+    const result = await provider.chat(
+      [
+        { role: 'user', content: 'x' },
+        { role: 'assistant', content: '', toolCalls: [{ id: 'c0', name: 'mcp:ms-qa:query', arguments: {} }] },
+        { role: 'tool', content: 'ok', toolCallId: 'c0' },
+        { role: 'user', content: '再查一次' },
+      ],
+      // 本回合 tools 面只有 read_file——mcp:ms-qa:query 不在映射表里
+      [{ name: 'read_file', description: 'd', inputSchema: {} }],
+    );
+
+    const body = JSON.parse((mockFetch.mock.calls[0]![1] as { body: string }).body);
+    expect(body.messages[1].tool_calls[0].function.name).toBe('mcp_ms-qa_query'); // encode 表外兜底
+    expect(result.toolCalls[0]!.name).toBe('mcp_ms-qa_query'); // decode 未知名透传
+  });
 });
 
 /**

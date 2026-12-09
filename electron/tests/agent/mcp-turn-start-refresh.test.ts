@@ -16,7 +16,9 @@
 //   B9 R15：登记了发现失败的服务器被白名单拒绝时，执行期文案改为说明真实原因；
 //      deniedTools 命中仍报「被禁止使用」；未登记的服务器文案不变；
 //      线协议名同样说明真实原因（B9d / B9e，真机验收 D2——工具不在本回合
-//      工具表时模型用的是消毒后的线协议名，编解码器无从回映）
+//      工具表时模型用的是消毒后的线协议名，编解码器无从回映；编解码器本体
+//      的消毒出站 / 透传两步由 llm-provider.test.ts 的 W2 锁）；
+//      真机的连字符形状与归属精度由 B9f / B9g / B9h 锁
 //
 // fixture 保真度（momo-test-rules）：真实的 discoverMcpTools /
 // retryFailedMcpDiscovery / refreshFailedMcpDiscovery / runTaskChatLoop；
@@ -418,6 +420,48 @@ describe('doExecuteTool 白名单拒绝文案（R15）', () => {
       'MCP "ms" 的工具本回合不可用：工具发现失败（连不上）。请把这个情况告诉用户，不要重复调用。',
     );
   });
+
+  it('B9f 真机形状（连字符）：登记 ms-qa、调消毒后的 mcp_ms-qa_query → 逐字新文案（真机验收 D2）', async () => {
+    // B9d 的 `mcp_ms_query` 不含连字符，锁不住「拒绝分支用的是 toWireToolName」——
+    // 私有一份「连字符也替换」的规则时它仍然绿（真机 T3 的 `mcp_ms-qa_query`
+    // 再次进不去）。本条用真机的形状锁住连字符保留。
+    installChildIpcStub({ listTools: () => ({ error: '连不上' }) });
+    expect(await discoverMcpTools(makeRunConfig({ mcpNames: ['ms-qa'] }))).toEqual([]);
+    expect(mcpDiscoveryFailureOf('ms-qa')).toBe('连不上');
+    const config = makeRunConfig({ mcpNames: ['ms-qa'], allowedTools: ['read_file'] });
+
+    const err = await rejectionOf(doExecuteTool(toolCall('mcp_ms-qa_query'), makeRunContext(), config));
+
+    expect(err.message).toBe(
+      'MCP "ms-qa" 的工具本回合不可用：工具发现失败（连不上）。请把这个情况告诉用户，不要重复调用。',
+    );
+  });
+
+  it('B9g 前缀不匹配不误归：只登记 ms、调 mcp_other_query → 仍报原文案「不在允许列表中」', async () => {
+    // 锁归属判断的精度：不是「任何被拒名字都归登记表里的某个服务器」——
+    // 前缀对不上的名字必须原样走权限口吻的拒绝。
+    await registerMsDiscoveryFailure();
+    const config = makeRunConfig({ mcpNames: ['ms'], allowedTools: ['read_file'] });
+
+    const err = await rejectionOf(doExecuteTool(toolCall('mcp_other_query'), makeRunContext(), config));
+
+    expect(err.message).toBe('工具 mcp_other_query 不在允许列表中');
+  });
+
+  it('B9h 归属按前缀匹配：登记 ms 与 qa、调 mcp_qa_query → 归属 qa（不是先登记的 ms）', async () => {
+    // 锁归属判断的精度：find 是前缀匹配，不是「取登记表第一个」——
+    // 两个服务器都登记失败时，被调的名字要归到前缀命中的那个。
+    installChildIpcStub({ listTools: () => ({ error: '连不上' }) });
+    expect(await discoverMcpTools(makeRunConfig({ mcpNames: ['ms', 'qa'] }))).toEqual([]);
+    expect(mcpDiscoveryFailureOf('qa')).toBe('连不上');
+    const config = makeRunConfig({ mcpNames: ['ms', 'qa'], allowedTools: ['read_file'] });
+
+    const err = await rejectionOf(doExecuteTool(toolCall('mcp_qa_query'), makeRunContext(), config));
+
+    expect(err.message).toBe(
+      'MCP "qa" 的工具本回合不可用：工具发现失败（连不上）。请把这个情况告诉用户，不要重复调用。',
+    );
+  });
 });
 
 // ══════════════════════════════════════════════════════════════════════════
@@ -671,10 +715,14 @@ describe('runTaskChatLoop 接线锁（回合起点补发现早于浅拷贝）', 
     // 兜底：桩确实走到了产出线协议名调用的一步
     expect(sawWireCall).toBe(true);
 
-    // 工具结果走的是 R15 说明文案——权限口吻的「不在允许列表中」不再透传给模型
+    // 工具结果走的是 R15 说明文案——逐字断言整句（含服务器名与回合起点重试的
+    // 原因），权限口吻的「不在允许列表中」不再透传给模型
     const toolResults = sentMessages.filter((m) => m.type === 'tool_result');
     expect(toolResults).toHaveLength(1);
-    expect(String(toolResults[0]!.result)).toContain('本回合不可用');
+    expect(toolResults[0]!.success).toBe(false);
+    expect(String(toolResults[0]!.result)).toBe(
+      '工具执行失败: MCP "ms" 的工具本回合不可用：工具发现失败（连接被拒绝）。请把这个情况告诉用户，不要重复调用。',
+    );
     expect(String(toolResults[0]!.result)).not.toContain('不在允许列表中');
     // 拒绝发生在白名单处：零 mcp:callTool 请求（越权调用零副作用）
     expect(sentMessages.filter((m) => m.type === 'mcp:callTool')).toHaveLength(0);

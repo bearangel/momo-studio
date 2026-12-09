@@ -114,9 +114,11 @@ export async function discoverMcpTools(config: RuntimeConfig): Promise<LLMToolDe
     } catch (err) {
       // P1 可观测性修复：除了 stderr 一行 + 静默跳过，还向主进程发一次性
       // mcp-discovery-failed 事件。主进程 logger.warn + 待首个 start chunk 时
-      // 落 message_events status_change 事件（事件流渲染可见）。
-      // 之前只走 stderr：主进程无痕 / DB 无痕 / UI 无痕——agent 正常上线
-      // 但工具面缺一块，用户无从得知（缺陷 #2）。
+      // 落 message_events status_change 事件——只落库与日志（渲染层没有
+      // notice 的消费者，界面上不渲染，真机验收 D1 查出的既有缺口；模型侧
+      // 的可诊断由 R15 的说明文案补，见 runtime-entry 的拒绝分支）。
+      // 之前只走 stderr：主进程无痕 / DB 无痕——agent 正常上线但工具面缺
+      // 一块，无从诊断（缺陷 #2）。
       // 2026-12-09 起 catch 抽成 reportDiscoveryFailure：除 stderr + 上报外还
       // 登记失败（failures / nextRetryAt），回合起点的退避重试（R10 / R11）与
       // 恢复登记（mcpDiscoveryFailureOf）都以它为准——启动与重试共用一条路径，
