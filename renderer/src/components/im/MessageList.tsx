@@ -270,7 +270,9 @@ export function MessageList() {
     );
   }
 
-  if (loading) {
+  // 全局 loading 同时服务「会话列表刷新」（handleSend → loadSessions）；
+  // 当前会话已有消息缓存时，后台刷新不得拆掉时间线（2026-12-09 发送后白屏）。
+  if (loading && messages === undefined) {
     return (
       <div className="flex flex-1 items-center justify-center">
         <EmptyState icon={MessageSquare} title="加载中…" />
