@@ -6,7 +6,7 @@
 //   3. API 错误时抛出含状态码的异常
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { createLLMProvider } from '../../src/main/agent/llm-provider';
+import { createLLMProvider, toWireToolName } from '../../src/main/agent/llm-provider';
 import { resolveMaxTokensParam } from '../../src/main/llm/model-catalog';
 
 // Mock 全局 fetch
@@ -153,6 +153,104 @@ describe('llm-provider 工具名 wire 编解码（冒号工具名 400 修复）'
     ]);
     const body = JSON.parse((mockFetch.mock.calls[0]![1] as { body: string }).body);
     expect(body.tools.map((t: { function: { name: string } }) => t.function.name)).toEqual(['read_file', 'bash_exec-1']);
+  });
+
+  it('W1：toWireToolName 消毒规则单源——mcp:ms-qa:query → mcp_ms-qa_query（连字符保留），合法名原样返回', () => {
+    // 真机验收 D2：R15 的拒绝分支与 ToolNameCodec 共用这一份消毒规则反查服务器名，
+    // 不得各写一套（连字符保留与上方 dispatch:e2e-flow-member 回归锁同一条规则）
+    expect(toWireToolName('mcp:ms-qa:query')).toBe('mcp_ms-qa_query');
+    expect(toWireToolName('read_file')).toBe('read_file');
+    expect(toWireToolName('bash_exec-1')).toBe('bash_exec-1');
+    expect(toWireToolName('dispatch:e2e-flow-member')).toBe('dispatch_e2e-flow-member');
+  });
+
+  it('W2：工具不在本回合 tools 面时——历史 toolCalls 按同规则消毒出站，模型回调线协议名则原样透传', async () => {
+    // 真机验收 D2 的前半条链（B9e 的 provider 桩跳过的那两步）：历史回放走
+    // encode 的表外兜底（mcp:ms-qa:query → mcp_ms-qa_query，连字符保留）；模型
+    // 凭历史调用消毒后的线协议名，decode 查不到映射原样透传——运行时拿到的
+    // 就是线协议名（R15 拒绝分支的线协议名解析建立在这两步之上）。
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({
+        choices: [{
+          message: {
+            content: '',
+            tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'mcp_ms-qa_query', arguments: '{}' } }],
+          },
+          finish_reason: 'tool_calls',
+        }],
+      }),
+    });
+    const provider = createLLMProvider({ provider: 'openai', model: 'glm-5.3' }, 'k');
+    const result = await provider.chat(
+      [
+        { role: 'user', content: 'x' },
+        { role: 'assistant', content: '', toolCalls: [{ id: 'c0', name: 'mcp:ms-qa:query', arguments: {} }] },
+        { role: 'tool', content: 'ok', toolCallId: 'c0' },
+        { role: 'user', content: '再查一次' },
+      ],
+      // 本回合 tools 面只有 read_file——mcp:ms-qa:query 不在映射表里
+      [{ name: 'read_file', description: 'd', inputSchema: {} }],
+    );
+
+    const body = JSON.parse((mockFetch.mock.calls[0]![1] as { body: string }).body);
+    expect(body.messages[1].tool_calls[0].function.name).toBe('mcp_ms-qa_query'); // encode 表外兜底
+    expect(result.toolCalls[0]!.name).toBe('mcp_ms-qa_query'); // decode 未知名透传
+  });
+
+  it('W3：流式路径未知名原样透传——tools 面没有的线协议名照常产出 tool_use（OpenAI 流式）', async () => {
+    // W2 锁的是非流式 chat() 的 decode；流式调用点的 decode 必须同样不丢弃、
+    // 不改写未知名（整分支评审核出的缺口：只变异流式调用点时 W2 与 B9e 仍绿）。
+    const sse = [
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc1","function":{"name":"mcp_ms-qa_query","arguments":""}}]}}]}',
+      'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{}"}}]}}]}',
+      'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}',
+      'data: [DONE]',
+    ].join('\n\n');
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      headers: { get: () => 'text/event-stream' },
+      body: { getReader: () => new StringReader(sse) },
+    });
+    const provider = createLLMProvider({ provider: 'openai', model: 'glm-5.3' }, 'k');
+    const deltas: Array<{ type: string; toolCall?: { name: string } }> = [];
+    for await (const d of provider.chatStream(
+      [{ role: 'user', content: 'x' }],
+      [{ name: 'read_file', description: 'd', inputSchema: {} }], // 本回合 tools 面没有 mcp:ms-qa:query
+      new AbortController().signal,
+    )) {
+      deltas.push(d as { type: string; toolCall?: { name: string } });
+    }
+    const tu = deltas.find((d) => d.type === 'tool_use');
+    expect(tu).toBeDefined();
+    expect(tu?.toolCall?.name).toBe('mcp_ms-qa_query'); // 未知名透传：没被丢弃、也没被改写
+  });
+
+  it('W3 Anthropic 流式：content_block 的 tool_use 未知名同样不改写', async () => {
+    const events = [
+      { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu1', name: 'mcp_ms-qa_query', input: {} } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{}' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'message_stop' },
+    ];
+    const sse = events.map((e) => `event: message\ndata: ${JSON.stringify(e)}\n\n`).join('');
+    mockFetch.mockResolvedValueOnce({
+      ok: true,
+      headers: { get: () => 'text/event-stream' },
+      body: { getReader: () => new StringReader(sse) },
+    });
+    const provider = createLLMProvider({ provider: 'anthropic', model: 'claude-x' }, 'k');
+    const deltas: Array<{ type: string; toolCall?: { name: string } }> = [];
+    for await (const d of provider.chatStream(
+      [{ role: 'user', content: 'x' }],
+      [{ name: 'read_file', description: 'd', inputSchema: {} }],
+      new AbortController().signal,
+    )) {
+      deltas.push(d as { type: string; toolCall?: { name: string } });
+    }
+    const tu = deltas.find((d) => d.type === 'tool_use');
+    expect(tu).toBeDefined();
+    expect(tu?.toolCall?.name).toBe('mcp_ms-qa_query');
   });
 });
 

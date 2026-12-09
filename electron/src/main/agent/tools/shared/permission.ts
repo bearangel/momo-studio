@@ -7,6 +7,18 @@ export interface ToolPermissionConfig {
   deniedTools: string[];
 }
 
+/**
+ * 白名单拒绝的专用类型（R15）：doExecuteTool 据此把「不在允许列表中」换成
+ * 说明真实原因的一句话（例如该 MCP 服务器的工具发现失败）。文案逐字不变，
+ * 仍按 toThrow(/不在允许列表中/) 可匹配；deniedTools 命中的拒绝**不是**本类型。
+ */
+export class ToolNotAllowedError extends Error {
+  constructor(readonly toolName: string) {
+    super(`工具 ${toolName} 不在允许列表中`);
+    this.name = 'ToolNotAllowedError';
+  }
+}
+
 function matchToolPattern(toolName: string, pattern: string): boolean {
   if (pattern === toolName) return true;
   if (pattern.endsWith('*')) {
@@ -28,7 +40,7 @@ export function assertToolAllowed(name: string, config: ToolPermissionConfig): v
   if (config.allowedTools.length > 0) {
     const allowed = config.allowedTools.some((p) => matchToolPattern(name, p));
     if (!allowed) {
-      throw new Error(`工具 ${name} 不在允许列表中`);
+      throw new ToolNotAllowedError(name);
     }
   }
 }

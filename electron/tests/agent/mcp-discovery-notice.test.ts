@@ -12,8 +12,10 @@
 //     serverName, error}（逐 server 一次性）
 //   - 主进程（runtime-spawner）：logger.warn + 记录到 per-child 待发列表；首个
 //     start chunk 时一次性 flush 为 status_change 事件落 message_events
-//     （payload 携带 mcpDiscoveryFailed 元数据）。messageEvents 一行一渲染，
-//     UI 可观察（renderer 已有事件流渲染）。
+//     （payload 携带 mcpDiscoveryFailed 元数据）。本文件锁的是落库与日志
+//     （以及 R19 的去重 / 撤回），不含界面渲染——渲染层没有 notice 的
+//     消费者（真机验收 D1 查出的既有缺口：提示只在 message_events 与
+//     main.log 里），界面呈现另立项。
 //
 // 测试覆盖：
 //   A. 收到 mcp-discovery-failed → logger.warn 调用且字段收敛（无 throw）
@@ -23,6 +25,17 @@
 //   D. 无 start chunk（child 未服务过 turn）→ 失败不入 DB（buffer 仅保留，不
 //      无故发送错误信息到任意消息行）
 //   E. messageId 不可解析（无对应 messages 行）→ 不崩，pending 保留待下次 start
+//
+// 2026-12-09 追加（mcp-session-recovery R19，见文末 describe「MCP 发现失败去重
+// 与撤回」）：
+//   F. 同一 serverName 连报两次 → 待发列表去重，start 后只落一条（error 取后一次）
+//   G. mcp-discovery-recovered → 撤回该 server 的待发条目；缺 / 未知 serverName 不崩
+//   H. 契约：真实 discoverMcpTools 失败 → 真实 retryFailedMcpDiscovery 成功 →
+//      待发提示被撤回（生产者与消费者同提交）
+//
+// 编号说明（整分支评审）：R19 一组的 F / G / H 位于 R19 的 describe 内，与上方
+// 既有编号撞号——既有 F（全链）在第一个 describe、既有 G / H 在「缓冲区计时器
+// 不跨用例存活」describe；引用时写全 describe 语境（如「R19 describe 的 F」）。
 
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import fs from 'node:fs';
@@ -241,9 +254,9 @@ describe('MCP 发现失败可观测性（缺陷 #2 回归锁）', () => {
         senderAgentId: '@bot:mcp',
       } as StreamChunk),
     ).resolves.toBeUndefined();
-    // 不崩 + warn 仍发过（catch 路径 logger.warn），pending 保守保留
-    // （下次 start 不会重复发同一失败——但实现里没有去重，目前会重复；可接受：
-    // 实际 DB 故障后通常进程也死了，不会复现）
+    // 不崩 + warn 仍发过（catch 路径 logger.warn），pending 保守保留。
+    // 同 serverName 的待发条目按 serverName 去重（原地替换 error，R19），下次
+    // start 至多落一条；实际 DB 故障后通常进程也死了，不会复现
   });
 
   it('F. 全链：command 不存在的 MCP 定义 → 真实 discoverMcpTools 失败 → 子进程上报 → 主进程 warn + start 后落库', async () => {
@@ -389,4 +402,156 @@ describe('缓冲区计时器不跨用例存活', () => {
       errorSpy.mockRestore();
     }
   });
+});
+
+describe('MCP 发现失败去重与撤回（mcp-session-recovery R19 ·主进程侧）', () => {
+  it('F. 去重：同一 serverName 连报两次 → start 后只落一条事件（error 取后一次）', async () => {
+    const handler = await setupHandler((c: StreamChunk) => handleStreamChunk(c));
+    vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    await handler({ type: 'mcp-discovery-failed', serverName: 'dup-mcp', error: '第一次失败' });
+    await handler({ type: 'mcp-discovery-failed', serverName: 'dup-mcp', error: '第二次失败' });
+
+    await handler({
+      type: 'start',
+      streamSessionId: 'ssi-dedup',
+      sessionId: '!sess-mcp',
+      senderAgentId: '@bot:mcp',
+    } as StreamChunk);
+    const messageId = getMessageByStreamSessionId('ssi-dedup')?.id;
+    expect(messageId).toBeDefined();
+    const notices = listEventsByMessage(messageId!).filter(
+      (e) =>
+        e.eventType === 'status_change' &&
+        typeof e.payload.mcpDiscoveryFailed === 'object' &&
+        e.payload.mcpDiscoveryFailed !== null,
+    );
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.payload.mcpDiscoveryFailed).toMatchObject({
+      serverName: 'dup-mcp',
+      error: '第二次失败',
+    });
+  });
+
+  it('G. 撤回：mcp-discovery-recovered 移除该 server 的待发条目；缺 / 未知 serverName 不崩不误伤', async () => {
+    const handler = await setupHandler((c: StreamChunk) => handleStreamChunk(c));
+    const infoSpy = vi.spyOn(logger, 'info').mockImplementation(() => {});
+    vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    await handler({ type: 'mcp-discovery-failed', serverName: 'broken-mcp', error: 'MCP broken-mcp 未注册' });
+    await handler({ type: 'mcp-discovery-failed', serverName: 'other-mcp', error: '保持待发' });
+
+    // 撤回 broken-mcp：确实移除了才记 info
+    await handler({ type: 'mcp-discovery-recovered', serverName: 'broken-mcp' });
+    // 缺 serverName / 未知 serverName：不崩、静默 no-op、不影响别的待发项
+    await expect(handler({ type: 'mcp-discovery-recovered' })).resolves.toBeUndefined();
+    await expect(
+      handler({ type: 'mcp-discovery-recovered', serverName: 'never-seen' }),
+    ).resolves.toBeUndefined();
+
+    await handler({
+      type: 'start',
+      streamSessionId: 'ssi-recover',
+      sessionId: '!sess-mcp',
+      senderAgentId: '@bot:mcp',
+    } as StreamChunk);
+    const messageId = getMessageByStreamSessionId('ssi-recover')?.id;
+    expect(messageId).toBeDefined();
+    const serverNames = listEventsByMessage(messageId!)
+      .filter(
+        (e) =>
+          e.eventType === 'status_change' &&
+          typeof e.payload.mcpDiscoveryFailed === 'object' &&
+          e.payload.mcpDiscoveryFailed !== null,
+      )
+      .map((e) => (e.payload.mcpDiscoveryFailed as { serverName?: string }).serverName);
+    expect(serverNames).toEqual(['other-mcp']);
+
+    // 撤回 info 恰一次（broken-mcp）；缺字段 / 未知 serverName 不记
+    const recoveredInfos = infoSpy.mock.calls.filter(
+      (c) => typeof c[0] === 'string' && c[0].includes('recovered'),
+    );
+    expect(recoveredInfos).toHaveLength(1);
+    expect(recoveredInfos[0]![1]).toEqual(
+      expect.objectContaining({ assignmentId: 'inst-mcp', serverName: 'broken-mcp' }),
+    );
+  });
+
+  it('H. 契约：真实 discover 失败 → 真实 retry 成功 → 待发提示被撤回（同提交两端）', async () => {
+    const handler = await setupHandler((c: StreamChunk) => handleStreamChunk(c));
+    const {
+      discoverMcpTools,
+      retryFailedMcpDiscovery,
+      __resetMcpDiscoveryStateForTest,
+    } = await import('../../src/main/agent/mcp-bridge');
+    __resetMcpDiscoveryStateForTest();
+
+    // 子进程 IPC 线仿真（分工按任务书）：process.send 桩里 mcp:listTools 请求由
+    // 测试应答（第 1 次 {id, error}、第 2 次 {id, tools}），其余消息（两条上报）
+    // 原样转交捕获的真实 handler。beforeEach 的 vi.clearAllMocks 不影响这里——
+    // 桩在用例体内安装。
+    const origSend = process.send;
+    const origOn = process.on;
+    let childListener: ((msg: unknown) => void) | null = null;
+    process.on = ((event: string, cb: (msg: unknown) => void): typeof process => {
+      if (event === 'message') childListener = cb;
+      return process;
+    }) as typeof process.on;
+    const reported: Array<Record<string, unknown>> = [];
+    let listCount = 0;
+    process.send = ((msg: unknown): boolean => {
+      const m = msg as { type?: string; id?: unknown };
+      if (m.type === 'mcp:listTools') {
+        listCount++;
+        const payload =
+          listCount === 1
+            ? { id: m.id, error: 'MCP ms 暂不可达' }
+            : { id: m.id, tools: [{ name: 'query', description: 'd', inputSchema: {} }] };
+        void Promise.resolve().then(() => childListener?.(payload));
+        return true;
+      }
+      reported.push(m);
+      void Promise.resolve(handler(msg)).catch(() => undefined);
+      return true;
+    }) as NonNullable<typeof process.send>;
+
+    try {
+      // 真实 discoverMcpTools：boot 失败 → 上报转交真实 handler → 进待发列表
+      const bootDefs = await discoverMcpTools({
+        workspaceId: 'ws-mcp',
+        mcpNames: ['ms'],
+      } as never);
+      expect(bootDefs).toEqual([]);
+
+      // 真实 retryFailedMcpDiscovery：重试成功 → 恢复工具定义 + 上报 recovered
+      const recoveredDefs = await retryFailedMcpDiscovery({
+        workspaceId: 'ws-mcp',
+        mcpNames: ['ms'],
+      });
+      expect(recoveredDefs).toEqual([{ name: 'mcp:ms:query', description: 'd', inputSchema: {} }]);
+      // 真实两端产出的消息序列：failed → recovered（追加型线协议）
+      expect(reported.map((m) => m.type)).toEqual(['mcp-discovery-failed', 'mcp-discovery-recovered']);
+      expect(reported[1]).toEqual({ type: 'mcp-discovery-recovered', serverName: 'ms' });
+
+      // start chunk 后：没有 mcpDiscoveryFailed 事件——待发提示已被撤回
+      const ssi = 'ssi-recover-contract';
+      await handler({
+        type: 'start',
+        streamSessionId: ssi,
+        sessionId: '!sess-mcp',
+        senderAgentId: '@bot:mcp',
+      } as StreamChunk);
+      const messageId = getMessageByStreamSessionId(ssi)?.id;
+      expect(messageId).toBeDefined();
+      const notices = listEventsByMessage(messageId!).filter(
+        (e) =>
+          e.eventType === 'status_change' &&
+          typeof e.payload.mcpDiscoveryFailed === 'object' &&
+          e.payload.mcpDiscoveryFailed !== null,
+      );
+      expect(notices).toHaveLength(0);
+    } finally {
+      process.send = origSend;
+      process.on = origOn;
+      __resetMcpDiscoveryStateForTest();
+    }
+  }, 30_000);
 });
