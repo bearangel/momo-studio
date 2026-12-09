@@ -17,7 +17,7 @@
 - `electron/src/main/agent/mcp-bridge.ts` 是子进程侧叶子模块，**不得 import `runtime-entry`**。
 - `HttpMcpClient` 对外表面不变（`connect` / `isConnected` / `listTools` / `callTool` / `disconnect`）；`McpHttpError` 文案逐字不变（`远程 MCP ${method} 失败：HTTP ${status}`）。
 - 回归锁只 mock 进程 / 网络边界（IPC、fetch），业务代码用真实实现；响应桩用真 `Response`。子进程下行消息用 `electron/tests/agent/child-ipc-sim.ts` 的 `emitChildIpcMessage` 投递，**不要** `process.emit('message', …)`（forks 池下会抛 TypeError，见 `tests/setup/forks-ipc-guard.ts`）。
-- 先红后绿。落地即绿的锁（实现已先于用例完成）必须做变异验证：至少两种变异、每种恰好让目标用例变红、每次变异后 `git checkout -- <生产文件>` 还原并核对 `git status --porcelain`，红 / 还原 / 绿的输出写进实现报告。
+- 先红后绿。落地即绿的锁（实现已先于用例完成）必须做变异验证：至少两种变异、每种恰好让目标用例变红、每次变异后 `git checkout -- <生产文件>` 还原并核对 `git status --porcelain`（实现尚未提交时先 `git add` 暂存实现，checkout 从索引还原），红 / 还原 / 绿的输出写进实现报告。
 - electron 的测试一律 `cd electron && node scripts/test.mjs <文件>`；全量命令后面不加位置参数；两个 workspace 依次各跑一遍，核对汇总行的文件数与用例数。新 worktree 先 `cd electron && npx electron-rebuild -f -w better-sqlite3 -w keytar`，并在取数前 `cd electron && npx pnpm@9.0.0 build`。
 - 测试的用户数据目录经 `AP_USER_DATA_DIR` 指到临时目录；跑前跑后核对 `~/.momo-studio/state.db-wal` 的修改时间没变。
 - 命令统一写 `npx pnpm@9.0.0`。typecheck：`npx pnpm@9.0.0 typecheck`；lint：`npx pnpm@9.0.0 lint`（electron 的 lint 不扫 tests，测试文件手工 `cd electron && npx eslint <文件>`）。
@@ -244,10 +244,11 @@ it('A9 握手进行中到达的新请求等握手完成后才发出', async () =
   let release!: () => void;
   srv.hold.initialize = new Promise<void>((r) => { release = r; });
   const a = client.listTools();
-  const callP = client.callTool('query', {});
+  // 先等 A 的 404 触发重握手、卡在 initialize，再发新请求——同一同步块里发出的请求带的是旧会话 id，那是另一种情形
   await vi.waitFor(() => expect(srv.methods()).toEqual([
     'initialize', 'notifications/initialized', 'tools/list', 'initialize',
   ]));
+  const callP = client.callTool('query', {});
   expect(srv.sessionsOf('tools/call')).toEqual([]);        // 此刻还没发出去
   release();
   await a;
