@@ -201,6 +201,15 @@ export function mcpDiscoveryFailureOf(mcpName: string): string | null {
 }
 
 /**
+ * 当前登记了发现失败的服务器名只读快照（新数组；插入序、保持稳定）。R15 拒绝
+ * 分支的线协议名反查消费（真机验收 D2）：工具不在本回合工具表时模型用的是消毒
+ * 后的线协议名（编解码器无从回映），按登记表逐个做前缀反查挑出服务器。
+ */
+export function listMcpDiscoveryFailures(): readonly string[] {
+  return [...discoveryFailures.keys()];
+}
+
+/**
  * 对到期的服务器并行各重试一次 mcp:listTools（设计 R10 / R11）：成功的删登记
  * 并发 {type:'mcp-discovery-recovered', serverName}（R19：主进程据此撤回待发的
  * 失败提示）；失败的走 reportDiscoveryFailure（与启动共用一条登记路径）。

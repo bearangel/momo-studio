@@ -89,13 +89,23 @@ export interface LLMProvider {
  */
 const WIRE_TOOL_NAME_RE = /^[a-zA-Z0-9_-]+$/;
 
+/**
+ * 内部名 → wire 名的消毒规则单源（真机验收 D2 抽出）：合法名原样返回，非法字符
+ * 统一替换为下划线（冒号 → 下划线，连字符保留）。ToolNameCodec（出站消毒）与
+ * runtime-entry 的 R15 拒绝分支（对线协议名反查登记了发现失败的服务器）共用
+ * 这一份，不得各写一套——两处规则漂移会让拒绝分支反查不到服务器。
+ */
+export function toWireToolName(name: string): string {
+  return WIRE_TOOL_NAME_RE.test(name) ? name : name.replace(/[^a-zA-Z0-9_-]/g, '_');
+}
+
 /** 请求级编解码器：一次 chat/chatStream 构造一个，tools 面即回映表 */
 class ToolNameCodec {
   private readonly wireToInternal = new Map<string, string>();
 
   constructor(tools: LLMToolDef[] | undefined) {
     for (const t of tools ?? []) {
-      let wire = WIRE_TOOL_NAME_RE.test(t.name) ? t.name : t.name.replace(/[^a-zA-Z0-9_-]/g, '_');
+      let wire = toWireToolName(t.name);
       // 消毒名与另一工具原生名撞车（理论态：原生名本就合法且恰等于他人消毒名）——
       // 追加后缀保唯一，decode 靠本表所以无歧义
       while (this.wireToInternal.has(wire) && this.wireToInternal.get(wire) !== t.name) {
@@ -107,12 +117,13 @@ class ToolNameCodec {
 
   /** 内部名 → wire 名（tools 定义与 assistant 历史 toolCalls 回放共用） */
   encode(name: string): string {
-    if (WIRE_TOOL_NAME_RE.test(name)) return name;
-    for (const [wire, internal] of this.wireToInternal) {
-      if (internal === name) return wire;
+    const wire = toWireToolName(name);
+    if (wire === name) return name;
+    for (const [w, internal] of this.wireToInternal) {
+      if (internal === name) return w;
     }
     // 不在本次 tools 面的历史名（工具已移除等）——无表可查，按同规则消毒兜底
-    return name.replace(/[^a-zA-Z0-9_-]/g, '_');
+    return wire;
   }
 
   /** wire 名 → 内部名（响应 tool_call / tool_use 名回映；未知名透传） */

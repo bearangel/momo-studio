@@ -19,7 +19,7 @@ import path from 'node:path';
 import { WorkspaceFS, setDefaultContentIo } from '../files/workspace-fs';
 import { BridgeContentIo, handleFileIoResp } from '../files/file-io/file-io-bridge';
 import { DirectContentIo } from '../files/file-io/content-io';
-import { createLLMProvider, type LLMMessage, type LLMToolCall, type LLMToolDef } from './llm-provider';
+import { createLLMProvider, toWireToolName, type LLMMessage, type LLMToolCall, type LLMToolDef } from './llm-provider';
 import type { ThinkingRequest } from '../llm/provider-presets';
 import { parseConfig, type RuntimeConfig, type TaskConfig, type ExpandedContext, type ExpandedImageItem } from './runtime-config';
 import { formatBudgetHint, formatDispatchHint, formatTaskHint, buildMandateHint, formatClockHint, formatWorkspaceHygieneHint } from './prompt-hints';
@@ -99,6 +99,7 @@ import {
   hasDueMcpDiscoveryRetry,
   retryFailedMcpDiscovery,
   mcpDiscoveryFailureOf,
+  listMcpDiscoveryFailures,
 } from './mcp-bridge';
 // 回合起点的停止闩（设计 2026-12-09 mcp-session-recovery · R16）：补发现的等待
 // 发生在 runChatLoop 的 abort 监听器注册之前，等待期间点停止要靠它接住
@@ -3257,9 +3258,16 @@ export async function doExecuteTool(
   try {
     assertToolAllowed(name, config);
   } catch (err) {
-    if (err instanceof ToolNotAllowedError && name.startsWith('mcp:')) {
+    if (err instanceof ToolNotAllowedError) {
+      // 服务器名解析两路（真机验收 D2）：内部名 `mcp:<server>:…` 直接切段；
+      // 工具不在本回合工具表时模型用的是消毒后的线协议名（decode 查不到映射
+      // 原样透传），对每个登记了失败的服务器按同一消毒规则（toWireToolName，
+      // 单源）反查前缀——多服务器都匹配时取登记表里的第一个（插入序，稳定）。
+      const server =
+        name.startsWith('mcp:')
+          ? name.split(':')[1]
+          : listMcpDiscoveryFailures().find((s) => name.startsWith(toWireToolName(`mcp:${s}:`)));
       // 畸形名字（mcp: 后没有服务器名）按没有登记处理，原样上抛
-      const server = name.split(':')[1];
       const failure = server ? mcpDiscoveryFailureOf(server) : null;
       if (failure !== null) {
         throw new Error(

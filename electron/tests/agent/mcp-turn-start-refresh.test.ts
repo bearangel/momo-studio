@@ -14,7 +14,9 @@
 //   B8 停止闩：重试等待期间注入本流的 abort → 等待立即结束、回合以「已中断」
 //      收尾、runChatLoop 首次模型请求拿到的信号已中止；刷新本身不被取消（R17）
 //   B9 R15：登记了发现失败的服务器被白名单拒绝时，执行期文案改为说明真实原因；
-//      deniedTools 命中仍报「被禁止使用」；未登记的服务器文案不变
+//      deniedTools 命中仍报「被禁止使用」；未登记的服务器文案不变；
+//      线协议名同样说明真实原因（B9d / B9e，真机验收 D2——工具不在本回合
+//      工具表时模型用的是消毒后的线协议名，编解码器无从回映）
 //
 // fixture 保真度（momo-test-rules）：真实的 discoverMcpTools /
 // retryFailedMcpDiscovery / refreshFailedMcpDiscovery / runTaskChatLoop；
@@ -33,10 +35,17 @@ vi.mock('electron', () => ({
   ipcMain: { handle: vi.fn(), on: vi.fn() },
 }));
 
-// 必须在 import runtime-entry 之前 mock llm-provider（vi.mock 会被 hoist）
-vi.mock('../../src/main/agent/llm-provider', () => ({
-  createLLMProvider: vi.fn(),
-}));
+// 必须在 import runtime-entry 之前 mock llm-provider（vi.mock 会被 hoist）。
+// partial mock（importActual 拼装）：只把 createLLMProvider 换成桩——runtime-entry
+// 的 R15 拒绝分支还引真实的 toWireToolName（消毒规则单源，真机验收 D2），B9d / B9e
+// 要锁的就是这条真实链路。
+vi.mock('../../src/main/agent/llm-provider', async () => {
+  const actual =
+    await vi.importActual<typeof import('../../src/main/agent/llm-provider')>(
+      '../../src/main/agent/llm-provider',
+    );
+  return { ...actual, createLLMProvider: vi.fn() };
+});
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
@@ -396,10 +405,25 @@ describe('doExecuteTool 白名单拒绝文案（R15）', () => {
 
     expect(err.message).toBe('工具 mcp:other:query 不在允许列表中');
   });
+
+  it('B9d 线协议名同样说明真实原因：工具不在本回合工具表时模型用的是消毒后的名字（真机验收 D2）', async () => {
+    await registerMsDiscoveryFailure();
+    const config = makeRunConfig({ mcpNames: ['ms'], allowedTools: ['read_file'] });
+
+    // `mcp:ms:query` 不在本回合工具表里 → 编解码器 decode 查不到映射、线协议名
+    // 原样透传（真机 T3 实录：模型调的是 `mcp_ms-qa_query`），拒绝分支必须也认它
+    const err = await rejectionOf(doExecuteTool(toolCall('mcp_ms_query'), makeRunContext(), config));
+
+    expect(err.message).toBe(
+      'MCP "ms" 的工具本回合不可用：工具发现失败（连不上）。请把这个情况告诉用户，不要重复调用。',
+    );
+  });
 });
 
 // ══════════════════════════════════════════════════════════════════════════
-// B7 接线锁：真实 runTaskChatLoop，恢复的工具进入首次模型请求与工具执行
+// B7 接线锁：真实 runTaskChatLoop，恢复的工具进入首次模型请求与工具执行；
+// B9e：R15 说明文案对线协议名生效（runTaskChatLoop → runChatLoop →
+// doExecuteTool 真实链路，真机验收 D2）
 // ══════════════════════════════════════════════════════════════════════════
 
 const stubMemoryProvider: MemoryProvider = {
@@ -596,5 +620,63 @@ describe('runTaskChatLoop 接线锁（回合起点补发现早于浅拷贝）', 
     // ④ 等待被中止也摘闩（R16）：本回合的 message 监听器数回到回合前基线——
     //    把 finally 里的 detach 移到「只在非中止路径」即红
     expect(process.listeners('message').length).toBe(listenersBeforeTurn);
+  });
+
+  it('B9e 经真实链路锁：线协议名的工具调用拿到「本回合不可用」说明，而非「不在允许列表中」（真机验收 D2）', async () => {
+    // 进程边界桩：启动发现失败（登记）；回合起点的重试也失败（登记更新）
+    installChildIpcStub({ listTools: () => ({ error: '连接被拒绝' }) });
+    const config = makeRunConfig({ mcpNames: ['ms'], allowedTools: ['read_file'] });
+    const ctx = makeRunContext();
+    await discoverMcpTools(config); // 启动发现失败 → 登记
+
+    // chatStream：首次请求先断言本回合工具表里没有发现失败的工具（先断言再产出
+    // 调用），再按模型凭历史调用的样子产出消毒后的线协议名——真实 provider 里
+    // decode 查不到映射会把它原样透传，桩直接给出透传后的名字。
+    let sawWireCall = false;
+    let requestNo = 0;
+    vi.mocked(createLLMProvider).mockReturnValue({
+      chat: vi.fn(),
+      chatStream: vi.fn(async function* (
+        _messages: unknown,
+        tools: Array<{ name: string }> | undefined,
+      ): AsyncGenerator<StreamDelta> {
+        requestNo += 1;
+        if (requestNo === 1) {
+          expect((tools ?? []).map((t) => t.name)).not.toContain('mcp:ms:query');
+          sawWireCall = true;
+          yield { type: 'tool_use', toolCall: { id: 'c9', name: 'mcp_ms_query', arguments: {} } };
+          yield { type: 'done', finishReason: 'tool_use' };
+        } else {
+          yield { type: 'text', content: '已向用户说明' };
+          yield { type: 'done', finishReason: 'stop' };
+        }
+      }),
+    });
+
+    const turn = runTaskChatLoop(
+      {
+        type: 'task-config',
+        taskId: null,
+        executionSessionId: sessChatId,
+        body: '查询一下',
+        streamSessionId: 'ss-mcp-wire-name',
+      },
+      config,
+      ctx,
+    );
+    // 冲刷真实 IO 轮次（ensureSandboxProbed 的 spawn 探测，B7 同款）
+    await vi.advanceTimersByTimeAsync(500);
+    await turn;
+
+    // 兜底：桩确实走到了产出线协议名调用的一步
+    expect(sawWireCall).toBe(true);
+
+    // 工具结果走的是 R15 说明文案——权限口吻的「不在允许列表中」不再透传给模型
+    const toolResults = sentMessages.filter((m) => m.type === 'tool_result');
+    expect(toolResults).toHaveLength(1);
+    expect(String(toolResults[0]!.result)).toContain('本回合不可用');
+    expect(String(toolResults[0]!.result)).not.toContain('不在允许列表中');
+    // 拒绝发生在白名单处：零 mcp:callTool 请求（越权调用零副作用）
+    expect(sentMessages.filter((m) => m.type === 'mcp:callTool')).toHaveLength(0);
   });
 });

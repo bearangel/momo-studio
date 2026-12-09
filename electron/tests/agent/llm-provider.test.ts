@@ -6,7 +6,7 @@
 //   3. API 错误时抛出含状态码的异常
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { createLLMProvider } from '../../src/main/agent/llm-provider';
+import { createLLMProvider, toWireToolName } from '../../src/main/agent/llm-provider';
 import { resolveMaxTokensParam } from '../../src/main/llm/model-catalog';
 
 // Mock 全局 fetch
@@ -153,6 +153,15 @@ describe('llm-provider 工具名 wire 编解码（冒号工具名 400 修复）'
     ]);
     const body = JSON.parse((mockFetch.mock.calls[0]![1] as { body: string }).body);
     expect(body.tools.map((t: { function: { name: string } }) => t.function.name)).toEqual(['read_file', 'bash_exec-1']);
+  });
+
+  it('W1：toWireToolName 消毒规则单源——mcp:ms-qa:query → mcp_ms-qa_query（连字符保留），合法名原样返回', () => {
+    // 真机验收 D2：R15 的拒绝分支与 ToolNameCodec 共用这一份消毒规则反查服务器名，
+    // 不得各写一套（连字符保留与上方 dispatch:e2e-flow-member 回归锁同一条规则）
+    expect(toWireToolName('mcp:ms-qa:query')).toBe('mcp_ms-qa_query');
+    expect(toWireToolName('read_file')).toBe('read_file');
+    expect(toWireToolName('bash_exec-1')).toBe('bash_exec-1');
+    expect(toWireToolName('dispatch:e2e-flow-member')).toBe('dispatch_e2e-flow-member');
   });
 });
 
