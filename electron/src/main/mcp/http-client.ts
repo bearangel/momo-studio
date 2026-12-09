@@ -51,6 +51,8 @@ export class HttpMcpClient {
   private connected = false;
   /** initialize 握手返回的服务器会话 id；无状态服务器不发（null = 后续请求不回显） */
   private sessionId: string | null = null;
+  /** 在途的会话重建握手（单飞登记）；null = 当前没有重建在进行 */
+  private reestablishing: Promise<void> | null = null;
 
   constructor(private readonly config: McpServerConfig) {
     if (!config.url) throw new Error('远程 MCP 缺少 url');
@@ -60,8 +62,20 @@ export class HttpMcpClient {
     return this.connected;
   }
 
-  /** initialize 握手 + initialized 通知（两次 POST）。失败置 disconnected 并抛错。 */
+  /** 首次连接：完成握手并置 connected。对外行为与日志逐字不变。 */
   async connect(): Promise<void> {
+    await this.handshake();
+    this.connected = true;
+    logger.info('远程 MCP 已连接', { name: this.config.name }); // 不打 url/headers（含 token）
+  }
+
+  /**
+   * initialize 握手 + initialized 通知（两次 POST）——首次连接与会话重建共用。
+   * 失败置 disconnected 并抛错。重建场景下旧会话 id 已先行置空（见
+   * reestablishSession），initialize 不携带旧会话头（规范要求新 initialize
+   * 不带会话 id，也保证握手自己失败时不会递归恢复）。
+   */
+  private async handshake(): Promise<void> {
     // 走 rpc 而非 post：initialize 还要读响应头里的 Mcp-Session-Id
     const { response, message } = await this.rpc('initialize', {
       protocolVersion: '2025-03-26',
@@ -72,8 +86,20 @@ export class HttpMcpClient {
     if (session) this.sessionId = session;
     if (message.error) throw new Error(`远程 MCP initialize 错误：${message.error.message}`);
     await this.notify('notifications/initialized', {});
-    this.connected = true;
-    logger.info('远程 MCP 已连接', { name: this.config.name }); // 不打 url/headers（含 token）
+  }
+
+  /**
+   * 会话失效就地重建（单飞）：先把旧会话 id 置空，并在同一段同步代码里登记
+   * 在途握手——其它请求看不到「已置空、未登记」的中间态；并发调用共用同一
+   * 次握手，完成（含失败）后清登记。
+   */
+  private reestablishSession(): Promise<void> {
+    if (this.reestablishing !== null) return this.reestablishing;
+    this.sessionId = null;
+    this.reestablishing = this.handshake().finally(() => {
+      this.reestablishing = null;
+    });
+    return this.reestablishing;
   }
 
   async listTools(): Promise<McpToolInfo[]> {
@@ -107,7 +133,19 @@ export class HttpMcpClient {
     params: Record<string, unknown>,
   ): Promise<{ response: Response; message: JsonRpcResponseShape }> {
     const id = this.nextId++;
-    const response = await this.send(JSON.stringify({ jsonrpc: '2.0', id, method, params }));
+    const body = JSON.stringify({ jsonrpc: '2.0', id, method, params });
+    // 请求发出时携带的会话 id——区分「本请求的会话失效」与「并发恢复已换过会话」
+    const sentWith = this.sessionId;
+    let response = await this.send(body);
+    // 会话失效就地重建（规范 Session Management 第 4 款）：带会话 id 的请求收到
+    // 404，且会话 id 没被并发恢复换过 → 重建会话后用同一个请求体重发一次。服务器
+    // 把第一次拒在会话校验、没有处理它，重发无副作用；同一请求体即同一个
+    // JSON-RPC id，不会重复执行。不带会话 id 的请求（无状态服务器 / initialize
+    // 握手）收到 404 是真实的资源错误，走下方现行错误路径，不重试。
+    if (response.status === 404 && sentWith !== null && this.sessionId === sentWith) {
+      await this.reestablishSession();
+      response = await this.send(body);
+    }
     if (!response.ok) {
       this.connected = false;
       throw new McpHttpError(method, response.status, response.headers.get('www-authenticate'));
