@@ -641,3 +641,26 @@ describe('EditTaskDialog 按钮行（F4：footer 常驻可见 + form 属性关�
     expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
   });
 });
+
+// ═══ F4 修复环（2026-12-09 评审）：保存失败的提示必须常驻可见 ═══
+// 按钮行移进 Dialog footer 后，用户不滚动就能点「保存」；但错误条此前仍是可滚动
+// form 的最后一个子元素——表单自然高度 816–1304、弹窗上限 831 时它在视口之外，
+// 用户点完保存只看到按钮恢复可点、看不到失败原因（本组件没有 toast 兜底）。
+// 修法：错误提示跟按钮一起进 footer 同行——左边错误、右边按钮。
+describe('EditTaskDialog 保存失败提示（F4 修复环）', () => {
+  it('保存失败 → role=alert 文案正确，且错误条在 Dialog 的 footer 里（不随内容滚动）', async () => {
+    mockApi.task.update.mockRejectedValue(new Error('标题被并发改过，请重试'));
+    renderDialog(makeTask({ status: 'draft' }));
+    await screen.findByText('编辑任务 #T-001');
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('标题被并发改过，请重试');
+    // 与「保存」按钮同在一个 footer 里（常驻可见），不在滚动表单内
+    expect(alert.closest('footer')).not.toBeNull();
+    const form = getForm();
+    expect(form.contains(alert)).toBe(false);
+    expect(form.parentElement!.contains(alert)).toBe(false);
+    // 错误在场时按钮仍可再次提交（原行为不变：按钮不禁用）
+    expect(screen.getByRole('button', { name: '保存' })).toBeEnabled();
+  });
+});

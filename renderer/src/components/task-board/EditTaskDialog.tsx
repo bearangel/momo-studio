@@ -218,18 +218,27 @@ export function EditTaskDialog({ open, onClose, onSaved, task, workspaceId }: Ed
       title={`编辑任务 #${task.id}`}
       width={480}
       footer={
-        <>
-          <Button type="button" variant="ghost" onClick={onClose} disabled={submitting}>
-            取消
-          </Button>
-          <Button
-            type="submit"
-            form={formId}
-            disabled={!title.trim() || submitting || targetMissing || recurrence.error !== null}
-          >
-            {submitting ? '保存中...' : '保存'}
-          </Button>
-        </>
+        <div className="flex w-full items-center gap-3">
+          {/* 保存失败的提示常驻 footer（F4 修复环，2026-12-09 评审）：不随内容滚动、
+              与按钮同行可见。无错误时不渲染，按钮组 ml-auto 仍靠右（外观与改前一致） */}
+          {error !== null && (
+            <p role="alert" className="min-w-0 flex-1 break-words text-xs text-status-error">
+              {error}
+            </p>
+          )}
+          <div className="ml-auto flex shrink-0 items-center gap-2">
+            <Button type="button" variant="ghost" onClick={onClose} disabled={submitting}>
+              取消
+            </Button>
+            <Button
+              type="submit"
+              form={formId}
+              disabled={!title.trim() || submitting || targetMissing || recurrence.error !== null}
+            >
+              {submitting ? '保存中...' : '保存'}
+            </Button>
+          </div>
+        </div>
       }
     >
       <form id={formId} onSubmit={handleSubmit} className="flex flex-col gap-3">
@@ -366,7 +375,6 @@ export function EditTaskDialog({ open, onClose, onSaved, task, workspaceId }: Ed
             </span>
           </label>
         </div>
-        {error && <div className="text-xs text-status-error">{error}</div>}
       </form>
     </Dialog>
   );

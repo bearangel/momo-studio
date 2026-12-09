@@ -736,14 +736,24 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
         </>
       }
       footer={
-        <>
-          <Button type="button" variant="ghost" onClick={onClose} disabled={submitting}>
-            取消
-          </Button>
-          <Button type="submit" form={formId} disabled={!canSubmit || submitting}>
-            {submitting ? '创建中...' : submitLabel}
-          </Button>
-        </>
+        <div className="flex w-full items-center gap-3">
+          {/* 批量提交失败的摘要常驻 footer（F4 修复环，2026-12-09 评审）：与编辑弹窗同款——
+              不随内容滚动、与按钮同行可见。只在批量模式显示（错误状态只在批量路径产生；
+              切回单任务时旧摘要不露出，与原「只在批量分支渲染」的行为一致） */}
+          {mode === 'batch' && batchError !== null && (
+            <p role="alert" className="min-w-0 flex-1 break-words text-xs leading-relaxed text-status-error">
+              {batchError}
+            </p>
+          )}
+          <div className="ml-auto flex shrink-0 items-center gap-2">
+            <Button type="button" variant="ghost" onClick={onClose} disabled={submitting}>
+              取消
+            </Button>
+            <Button type="submit" form={formId} disabled={!canSubmit || submitting}>
+              {submitting ? '创建中...' : submitLabel}
+            </Button>
+          </div>
+        </div>
       }
     >
       <form id={formId} onSubmit={handleSubmit} className="flex flex-col gap-3">
@@ -761,11 +771,6 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
                 className="mt-1 min-h-[104px] w-full rounded border border-subtle bg-surface-2 px-3 py-2 text-[12px] leading-[1.75] text-primary focus:border-focus focus:outline-none"
               />
             </div>
-            {batchError !== null && (
-              <p role="alert" className="break-words text-xs leading-relaxed text-status-error">
-                {batchError}
-              </p>
-            )}
             {mode === 'batch' && routingAvailable && remoteRouting && batchCount > maxConcurrent && (
               <p
                 data-testid="batch-concurrency-hint"

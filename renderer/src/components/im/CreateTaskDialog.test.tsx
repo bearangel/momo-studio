@@ -102,7 +102,13 @@ describe('CreateTaskDialog 截止时间退役（2026-09-30 §4.4）', () => {
     mockTeamList.mockReset().mockResolvedValue([]);
     mockSessionList.mockReset().mockResolvedValue([]);
     mockTaskGroupList.mockReset().mockResolvedValue([]);
-    useGroupStore.setState({ groups: [], loading: false, error: null, currentWorkspaceId: 'ws1', selectedGroupId: null });
+    useGroupStore.setState({
+      groups: [],
+      loading: false,
+      error: null,
+      currentWorkspaceId: 'ws1',
+      selectedGroupId: null,
+    });
     mockRoutingPrecheck.mockReset().mockResolvedValue(precheckFixture());
     mockSubmitRoutedTask.mockReset().mockResolvedValue({ task: { id: 'T-rem' }, dispatched: true, nodeId: 'node-a' });
   });
@@ -132,7 +138,13 @@ describe('CreateTaskDialog 分组默认值（看板选中分组透传，2026-09-
     mockTaskGroupList.mockReset().mockResolvedValue(groups);
     // currentWorkspaceId 对齐 ws1：防 effect 里 loadGroups 因 ws 切换判定同步清空
     // groups（受控 select 无匹配 option → value 显示 ''，同步断言误判）
-    useGroupStore.setState({ groups, loading: false, error: null, currentWorkspaceId: 'ws1', selectedGroupId: null });
+    useGroupStore.setState({
+      groups,
+      loading: false,
+      error: null,
+      currentWorkspaceId: 'ws1',
+      selectedGroupId: null,
+    });
     mockRoutingPrecheck.mockReset().mockResolvedValue(precheckFixture());
     mockSubmitRoutedTask.mockReset().mockResolvedValue({ task: { id: 'T-rem' }, dispatched: true, nodeId: 'node-a' });
   });
@@ -693,7 +705,13 @@ describe('CreateTaskDialog — 单/批量与执行位置（M2.1 T8）', () => {
     mockTaskGroupList.mockReset().mockResolvedValue([]);
     mockRoutingPrecheck.mockReset().mockResolvedValue(precheckFixture());
     mockSubmitRoutedTask.mockReset().mockResolvedValue({ task: { id: 'T-rem' }, dispatched: true, nodeId: 'node-a' });
-    useGroupStore.setState({ groups: [], loading: false, error: null, currentWorkspaceId: null, selectedGroupId: null });
+    useGroupStore.setState({
+      groups: [],
+      loading: false,
+      error: null,
+      currentWorkspaceId: null,
+      selectedGroupId: null,
+    });
     // store 真实实现承接批量（M3.3）：tasks 跨用例残留会污染 append 断言
     useTaskStore.setState({ tasks: [], selectedTaskId: null, loading: false, error: null, currentWorkspaceId: null, pendingMoveCount: 0, dragging: false });
   });
@@ -907,7 +925,11 @@ describe('CreateTaskDialog — 单/批量与执行位置（M2.1 T8）', () => {
     await waitFor(() => expect(mockTaskCreateBatch).toHaveBeenCalledTimes(1));
     expect(onCreated).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
-    expect(await screen.findByText(/2 个任务创建失败/)).toBeInTheDocument();
+    const errorLine = await screen.findByText(/2 个任务创建失败/);
+    expect(errorLine).toBeInTheDocument();
+    // F4 修复环（2026-12-09 评审）：错误摘要常驻 Dialog 的 footer（与按钮同行可见、
+    // 不随内容滚动），与编辑弹窗同款
+    expect(errorLine.closest('footer')).not.toBeNull();
     // per-line 错误展示沿用现有 UI：原始行 + 主进程人话错误
     expect(screen.getByText(/「甲行」数据库已锁/)).toBeInTheDocument();
     expect(screen.getByText(/「乙行」数据库已锁/)).toBeInTheDocument();
@@ -979,7 +1001,13 @@ describe('CreateTaskDialog — 批量并发预检（M2.2 P2-2）', () => {
     mockRoutingPrecheck.mockReset().mockResolvedValue(precheckFixture());
     mockSubmitRoutedTask.mockReset().mockResolvedValue({ task: { id: 'T-rem' }, dispatched: true, nodeId: 'node-a' });
     mockGetDelegationSettings.mockReset().mockResolvedValue({ acceptTasks: true, maxConcurrent: 2, hitlTimeoutMinutes: 15 });
-    useGroupStore.setState({ groups: [], loading: false, error: null, currentWorkspaceId: null, selectedGroupId: null });
+    useGroupStore.setState({
+      groups: [],
+      loading: false,
+      error: null,
+      currentWorkspaceId: null,
+      selectedGroupId: null,
+    });
     useTaskStore.setState({ tasks: [], selectedTaskId: null, loading: false, error: null, currentWorkspaceId: null, pendingMoveCount: 0, dragging: false });
   });
 
@@ -1083,7 +1111,13 @@ describe('CreateTaskDialog — `::` 依赖提交链（M3.3）', () => {
     mockRoutingPrecheck.mockReset().mockResolvedValue(precheckFixture());
     mockSubmitRoutedTask.mockReset().mockResolvedValue({ task: { id: 'T-rem' }, dispatched: true, nodeId: 'node-a' });
     showToastMock.mockReset();
-    useGroupStore.setState({ groups: [], loading: false, error: null, currentWorkspaceId: null, selectedGroupId: null });
+    useGroupStore.setState({
+      groups: [],
+      loading: false,
+      error: null,
+      currentWorkspaceId: null,
+      selectedGroupId: null,
+    });
     useTaskStore.setState({ tasks: [], selectedTaskId: null, loading: false, error: null, currentWorkspaceId: null, pendingMoveCount: 0, dragging: false });
   });
 
@@ -1316,7 +1350,13 @@ describe('CreateTaskDialog — 外派团队执行（M5.3 X3）', () => {
     mockSubmitRoutedTask.mockReset().mockResolvedValue({ task: { id: 'T-rem' }, dispatched: true, nodeId: 'node-a' });
     // 默认无本地镜像（覆盖未知态）；用例按需覆写
     mockWorkspaceList.mockReset().mockResolvedValue([]);
-    useGroupStore.setState({ groups: [], loading: false, error: null, currentWorkspaceId: null, selectedGroupId: null });
+    useGroupStore.setState({
+      groups: [],
+      loading: false,
+      error: null,
+      currentWorkspaceId: null,
+      selectedGroupId: null,
+    });
     useTaskStore.setState({ tasks: [], selectedTaskId: null, loading: false, error: null, currentWorkspaceId: null, pendingMoveCount: 0, dragging: false });
   });
 
@@ -1742,7 +1782,13 @@ describe('CreateTaskDialog — 平行草稿分流（1.10.0）', () => {
     mockTeamList.mockReset().mockResolvedValue([]);
     mockSessionList.mockReset().mockResolvedValue([]);
     mockTaskGroupList.mockReset().mockResolvedValue([]);
-    useGroupStore.setState({ groups: [], loading: false, error: null, currentWorkspaceId: 'ws1', selectedGroupId: null });
+    useGroupStore.setState({
+      groups: [],
+      loading: false,
+      error: null,
+      currentWorkspaceId: 'ws1',
+      selectedGroupId: null,
+    });
     mockRoutingPrecheck.mockReset().mockResolvedValue(peerPrecheckFixture());
     mockSubmitRoutedTask.mockReset().mockResolvedValue({ task: { id: 'T-rem' }, dispatched: true, nodeId: 'node-a' });
   });
@@ -1820,7 +1866,13 @@ describe('CreateTaskDialog 按钮行（F4：footer 常驻可见 + form 属性关
     mockTeamList.mockReset().mockResolvedValue([]);
     mockSessionList.mockReset().mockResolvedValue([]);
     mockTaskGroupList.mockReset().mockResolvedValue([]);
-    useGroupStore.setState({ groups: [], loading: false, error: null, currentWorkspaceId: 'ws1', selectedGroupId: null });
+    useGroupStore.setState({
+      groups: [],
+      loading: false,
+      error: null,
+      currentWorkspaceId: 'ws1',
+      selectedGroupId: null,
+    });
   });
 
   it('取消 / 创建任务都在 Dialog 的 footer 里，提交按钮经 form 属性关联表单', () => {
