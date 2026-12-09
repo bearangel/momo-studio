@@ -4,6 +4,10 @@
 //   - A1 tools/list 带会话 id 收 404 → 客户端重新握手 → 用新会话 id 重发同一请求体，成功
 //   - A4 tools/call 带会话 id 收 404 → 恢复后调用成功，服务器只执行一次
 //     （第一次被拒在会话校验、未触达工具；重发的那次才真正执行）
+//   - A7/A8 并发两个请求同撞 404：第二个的 404 在重握手进行中到达 → 等握手、只握手一次；
+//     在握手完成之后到达 → 不重复握手，直接用新会话重发（任务 2）
+//   - A9/A10 握手进行中到达的新请求先等握手完成再发；握手失败时等在它上面的
+//     请求直接抛同一个错误（任务 2）
 //
 // 响应桩用真 Response（真 fetch 语义：headers / status / body 单次消费）；
 // fetch 全程 mock（vi.spyOn(globalThis, 'fetch')，夹具照 http-client.test.ts 头部）。
@@ -92,6 +96,7 @@ describe('HttpMcpClient 会话失效就地重建（规范 Session Management 第
       'initialize', 'notifications/initialized', 'tools/list',
     ]);
     expect(srv.sessionsOf('initialize')).toEqual([null, null]);   // 两次握手都不带会话 id
+    expect(srv.sessionsOf('notifications/initialized')).toEqual(['s-1', 's-2']); // 通知各带当次握手的新会话 id
     expect(srv.sessionsOf('tools/list')).toEqual(['s-1', 's-2']);  // 重发带的是新会话 id
     expect(srv.log[2]!.body).toBe(srv.log[5]!.body);                // 同一个请求体（同一个 JSON-RPC id）
   });
@@ -111,5 +116,89 @@ describe('HttpMcpClient 会话失效就地重建（规范 Session Management 第
     ]);
     // 第一次调用带旧会话 id，被 404 拒在会话校验；只有重发的那次带新会话 id、真正被执行
     expect(srv.sessionsOf('tools/call')).toEqual(['s-1', 's-2']);
+  });
+
+  it('A7 并发：第二个请求的 404 在重握手进行中到达 → 等它换完，只握手一次，两个都用新会话 id 重发', async () => {
+    const srv = makeSessionServer();
+    fetchSpy.mockImplementation(srv.respond);
+    const client = new HttpMcpClient(cfg);
+    await client.connect();
+    srv.expireAll();
+    let release!: () => void;
+    srv.hold.initialize = new Promise<void>((r) => { release = r; });
+    const a = client.listTools();
+    const b = client.listTools();
+    // A 的 404 触发重握手并卡在 initialize；B 的 404 此时已到达
+    await vi.waitFor(() => expect(srv.methods()).toEqual([
+      'initialize', 'notifications/initialized', 'tools/list', 'tools/list', 'initialize',
+    ]));
+    release();
+    expect((await a).length).toBe(1);
+    expect((await b).length).toBe(1);
+    expect(srv.methods().filter((m) => m === 'initialize')).toHaveLength(2);     // 只重握手一次
+    expect(srv.sessionsOf('tools/list')).toEqual(['s-1', 's-1', 's-2', 's-2']);   // 重发都带新会话 id
+  });
+
+  it('A8 并发：第二个请求的 404 在重握手完成之后到达 → 不重复握手，直接用新会话重发', async () => {
+    const srv = makeSessionServer();
+    fetchSpy.mockImplementation(srv.respond);
+    const client = new HttpMcpClient(cfg);
+    await client.connect();
+    srv.expireAll();
+    let release!: () => void;
+    srv.hold.list = new Promise<void>((r) => { release = r; });   // B 的 404 被扣住
+    const b = client.listTools();                                   // B 带旧会话 id 发出
+    await vi.waitFor(() => expect(srv.sessionsOf('tools/list')).toEqual(['s-1']));
+    srv.hold.list = null;
+    expect((await client.listTools()).length).toBe(1);              // A 走完整个恢复
+    release();                                                      // B 的 404 这才到达
+    expect((await b).length).toBe(1);
+    expect(srv.methods().filter((m) => m === 'initialize')).toHaveLength(2);     // 没有第二次重握手
+    expect(srv.sessionsOf('tools/list')).toEqual(['s-1', 's-1', 's-2', 's-2']);
+  });
+
+  it('A9 握手进行中到达的新请求等握手完成后才发出', async () => {
+    const srv = makeSessionServer();
+    fetchSpy.mockImplementation(srv.respond);
+    const client = new HttpMcpClient(cfg);
+    await client.connect();
+    srv.expireAll();
+    let release!: () => void;
+    srv.hold.initialize = new Promise<void>((r) => { release = r; });
+    const a = client.listTools();
+    // 先等 A 的 404 触发重握手、卡在 initialize，再发新请求——此刻会话 id 已被置空，
+    // 新请求若不等握手就会不带会话 id 发出去、被桩回 400
+    await vi.waitFor(() => expect(srv.methods()).toEqual([
+      'initialize', 'notifications/initialized', 'tools/list', 'initialize',
+    ]));
+    const callP = client.callTool('query', {});
+    expect(srv.sessionsOf('tools/call')).toEqual([]);        // 此刻还没发出去
+    release();
+    await a;
+    await expect(callP).resolves.toEqual({ content: [{ type: 'text', text: 'ok' }], isError: false });
+    expect(srv.sessionsOf('tools/call')).toEqual(['s-2']);   // 发出去时带的是新会话 id
+  });
+
+  it('A10 握手失败时，等在它上面的请求直接抛同一个错误，不发请求', async () => {
+    const srv = makeSessionServer();
+    fetchSpy.mockImplementation(srv.respond);
+    const client = new HttpMcpClient(cfg);
+    await client.connect();
+    srv.expireAll();
+    srv.setInitStatus(500);
+    let release!: () => void;
+    srv.hold.initialize = new Promise<void>((r) => { release = r; });
+    const a = client.listTools();
+    await vi.waitFor(() => expect(srv.methods()).toEqual([
+      'initialize', 'notifications/initialized', 'tools/list', 'initialize',
+    ]));
+    const callP = client.callTool('query', {});
+    expect(srv.sessionsOf('tools/call')).toEqual([]);        // 没有发出去
+    release();
+    await expect(a).rejects.toThrow(/远程 MCP initialize 失败：HTTP 500/);
+    await expect(callP).rejects.toThrow(/远程 MCP initialize 失败：HTTP 500/);
+    expect(srv.sessionsOf('tools/call')).toEqual([]);        // 没有发出去
+    expect(client.isConnected).toBe(false);
+    expect(srv.methods().filter((m) => m === 'initialize')).toHaveLength(2); // 没有第二次重握手
   });
 });

@@ -76,12 +76,17 @@ export class HttpMcpClient {
    * 不带会话 id，也保证握手自己失败时不会递归恢复）。
    */
   private async handshake(): Promise<void> {
-    // 走 rpc 而非 post：initialize 还要读响应头里的 Mcp-Session-Id
-    const { response, message } = await this.rpc('initialize', {
-      protocolVersion: '2025-03-26',
-      capabilities: {},
-      clientInfo: { name: 'momo-studio', version: '2.1.0' },
-    });
+    // 走 rpc 而非 post：initialize 还要读响应头里的 Mcp-Session-Id。
+    // 第三参 true：握手自己的请求不等在途握手——否则握手会等自己、死锁
+    const { response, message } = await this.rpc(
+      'initialize',
+      {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: 'momo-studio', version: '2.1.0' },
+      },
+      true,
+    );
     const session = response.headers.get('mcp-session-id');
     if (session) this.sessionId = session;
     if (message.error) throw new Error(`远程 MCP initialize 错误：${message.error.message}`);
@@ -127,23 +132,36 @@ export class HttpMcpClient {
     return message.result;
   }
 
-  /** 发送带 id 的请求并读回响应消息；同时返回原始 Response（initialize 读会话头用） */
+  /**
+   * 发送带 id 的请求并读回响应消息；同时返回原始 Response（initialize 读会话头用）。
+   * insideHandshake：握手自己的调用传 true，跳过开头的在途握手等待（见下方 R4 注释）。
+   */
   private async rpc(
     method: string,
     params: Record<string, unknown>,
+    insideHandshake = false,
   ): Promise<{ response: Response; message: JsonRpcResponseShape }> {
+    // R4：握手进行期间到达的请求先等它完成再发——此时会话 id 已被置空，不带
+    // 会话 id 发出去会被要求会话的服务器回 400，造成假失败
+    if (!insideHandshake && this.reestablishing !== null) await this.reestablishing;
     const id = this.nextId++;
     const body = JSON.stringify({ jsonrpc: '2.0', id, method, params });
     // 请求发出时携带的会话 id——区分「本请求的会话失效」与「并发恢复已换过会话」
     const sentWith = this.sessionId;
     let response = await this.send(body);
     // 会话失效就地重建（规范 Session Management 第 4 款）：带会话 id 的请求收到
-    // 404，且会话 id 没被并发恢复换过 → 重建会话后用同一个请求体重发一次。服务器
-    // 把第一次拒在会话校验、没有处理它，重发无副作用；同一请求体即同一个
-    // JSON-RPC id，不会重复执行。不带会话 id 的请求（无状态服务器 / initialize
-    // 握手）收到 404 是真实的资源错误，走下方现行错误路径，不重试。
-    if (response.status === 404 && sentWith !== null && this.sessionId === sentWith) {
-      await this.reestablishSession();
+    // 404，用同一个请求体重发一次——第一次被拒在会话校验、未被处理，重发无副作用。
+    // 三种情形（R3）：会话 id 没被并发恢复换过 → 自己发起握手（单飞）；别人正在
+    // 握手 → 等它换完（握手失败则在这里抛出同一个错误，R6）；已经换好 → 直接重发。
+    // 不带会话 id 的请求（无状态服务器 / initialize 握手）收到 404 是真实的资源
+    // 错误，走下方现行错误路径，不重试。
+    if (response.status === 404 && sentWith !== null) {
+      if (this.sessionId === sentWith) {
+        await this.reestablishSession(); // 没人换过会话 id——我来握手（单飞）
+      } else if (this.reestablishing !== null) {
+        await this.reestablishing; // 别人正在握手——等它换完（失败则抛同一个错误）
+      }
+      // 会话 id 已被并发恢复换好：直接用新会话重发
       response = await this.send(body);
     }
     if (!response.ok) {
