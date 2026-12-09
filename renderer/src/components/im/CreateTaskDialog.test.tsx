@@ -1807,3 +1807,46 @@ describe('CreateTaskDialog — 平行草稿分流（1.10.0）', () => {
     }
   });
 });
+
+// ═══ F4（2026-12-09 修复）：按钮不再被顶到折叠线下 ═══
+// 新建任务弹窗三个状态的自然高度（904 / 1296 / 1408）都超过窗口上限，按钮行曾放在
+// 可滚动的内容区末尾——连「不重复」都要滚约 65px 才看得到「创建任务」。修法：按钮行
+// 移进 Dialog 的 footer（不随内容滚动），提交按钮用 form 属性关联表单。
+// jsdom 量不了布局，这里锁结构与关联契约；真机量「不滚动即可见」。
+describe('CreateTaskDialog 按钮行（F4：footer 常驻可见 + form 属性关联）', () => {
+  beforeEach(() => {
+    mockTaskCreate.mockReset().mockResolvedValue({ id: 'T-100' });
+    mockListAssignments.mockReset().mockResolvedValue([]);
+    mockTeamList.mockReset().mockResolvedValue([]);
+    mockSessionList.mockReset().mockResolvedValue([]);
+    mockTaskGroupList.mockReset().mockResolvedValue([]);
+    useGroupStore.setState({ groups: [], loading: false, error: null, currentWorkspaceId: 'ws1', selectedGroupId: null });
+  });
+
+  it('取消 / 创建任务都在 Dialog 的 footer 里，提交按钮经 form 属性关联表单', () => {
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
+    const cancel = screen.getByRole('button', { name: '取消' });
+    const submit = screen.getByRole('button', { name: '创建任务' });
+    const footer = cancel.closest('footer');
+    expect(footer).not.toBeNull();
+    expect(submit.closest('footer')).toBe(footer);
+    // footer 是弹窗的直接子元素、在滚动内容区之外（内容区 = 表单的父级）
+    expect(footer!.parentElement).toBe(screen.getByRole('dialog'));
+    const form = screen.getByRole('dialog').querySelector('form')!;
+    expect(form.parentElement!.contains(submit)).toBe(false);
+    // 提交按钮经 form 属性关联到表单（按钮自身不在 form 里）
+    expect(form.id).not.toBe('');
+    expect(submit).toHaveAttribute('form', form.id);
+    expect(form.contains(submit)).toBe(false);
+    expect(cancel.closest('form')).toBeNull();
+  });
+
+  it('批量模式：动态文案「创建 N 个任务」不变，按钮仍在 footer 且关联同一表单', () => {
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
+    fireEvent.click(screen.getByRole('radio', { name: '批量' }));
+    fireEvent.change(screen.getByLabelText(/批量任务书/), { target: { value: '行一\n行二' } });
+    const submit = screen.getByRole('button', { name: '创建 2 个任务' });
+    expect(submit.closest('footer')).not.toBeNull();
+    expect(submit).toHaveAttribute('form', screen.getByRole('dialog').querySelector('form')!.id);
+  });
+});

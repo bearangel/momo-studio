@@ -78,7 +78,9 @@ export function Dialog({ open, onClose, title, children, footer, width = 480, ar
             <div className="ml-auto flex items-center gap-1.5">{headerExtra}</div>
           )}
         </header>
-        <div className={cn('flex-1 overflow-auto px-5 pb-2 text-[13px] text-secondary', bodyClassName)}>{children}</div>
+        {/* 内容区固定留出滚动条槽（F4，2026-12-09）：内容从放得下变成放不下时滚动条
+            出现 / 消失会把内容宽度挤动（实测 8px）——stable 让槽位常驻，切换模式不再横移 */}
+        <div className={cn('flex-1 overflow-auto px-5 pb-2 text-[13px] text-secondary [scrollbar-gutter:stable]', bodyClassName)}>{children}</div>
         {footer ? <footer className="flex justify-end gap-2 px-5 py-4">{footer}</footer> : null}
       </div>
     </>,

@@ -12,7 +12,7 @@
 // 选择类界面——候选只列可用成员，所属插件在本工作空间停用的智能体不列。当前指派正是这样的
 // 成员时，下拉以一个中性占位选项选中态占位（value = 当前指派的实例 id，受控 select 才选得中它、
 // 表单值不会被悄悄改掉）：直接保存 = 指派保持不变（主进程只在值变化时才校验）。
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useId, useState, type FormEvent } from 'react';
 import { useTaskStore } from '../../stores/task.store';
 import { RunRoutingField } from '../workgroup/RunRoutingField';
 import { ipc } from '../../ipc/client';
@@ -59,6 +59,9 @@ function priorityToLabel(p: number): Priority {
 
 export function EditTaskDialog({ open, onClose, onSaved, task, workspaceId }: EditTaskDialogProps) {
   const update = useTaskStore((s) => s.update);
+  // 表单 id（F4，2026-12-09）：按钮行在 Dialog 的 footer 里（不随内容滚动），
+  // footer 的提交按钮经 form 属性关联到下面的 <form>
+  const formId = useId();
   const [title, setTitle] = useState(task.title);
   const [description, setDescription] = useState(task.description);
   const [priority, setPriority] = useState<Priority>(priorityToLabel(task.priority));
@@ -209,8 +212,27 @@ export function EditTaskDialog({ open, onClose, onSaved, task, workspaceId }: Ed
   };
 
   return (
-    <Dialog open onClose={onClose} title={`编辑任务 #${task.id}`} width={480}>
-      <form onSubmit={handleSubmit} className="flex flex-col gap-3">
+    <Dialog
+      open
+      onClose={onClose}
+      title={`编辑任务 #${task.id}`}
+      width={480}
+      footer={
+        <>
+          <Button type="button" variant="ghost" onClick={onClose} disabled={submitting}>
+            取消
+          </Button>
+          <Button
+            type="submit"
+            form={formId}
+            disabled={!title.trim() || submitting || targetMissing || recurrence.error !== null}
+          >
+            {submitting ? '保存中...' : '保存'}
+          </Button>
+        </>
+      }
+    >
+      <form id={formId} onSubmit={handleSubmit} className="flex flex-col gap-3">
         <Input label="标题*" value={title} onChange={(e) => setTitle(e.target.value)} autoFocus />
         <div className="flex flex-col gap-1">
           <label htmlFor="edit-task-desc" className="text-sm text-secondary">
@@ -345,17 +367,6 @@ export function EditTaskDialog({ open, onClose, onSaved, task, workspaceId }: Ed
           </label>
         </div>
         {error && <div className="text-xs text-status-error">{error}</div>}
-        <div className="flex justify-end gap-2">
-          <Button type="button" variant="ghost" onClick={onClose} disabled={submitting}>
-            取消
-          </Button>
-          <Button
-            type="submit"
-            disabled={!title.trim() || submitting || targetMissing || recurrence.error !== null}
-          >
-            {submitting ? '保存中...' : '保存'}
-          </Button>
-        </div>
       </form>
     </Dialog>
   );

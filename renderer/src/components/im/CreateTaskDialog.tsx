@@ -28,7 +28,7 @@
 // 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6）：「委派目标」候选只列可用成员。预填的
 // 指派对象（preset.assigneeAgentId）可能因此不在候选里（所属插件停用 / 已不存在的成员）——候选到货后
 // 回落为「不指派」，让显示与表单值一致；只针对来自预填、用户还没动过的值。
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react';
 import { TriangleAlert, Users, X } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import type { PermissionTier, RoutingPrecheckResult, TaskCreateBatchResult, TaskRouting, WorkspaceAgentMember } from '../../ipc/types';
@@ -162,6 +162,9 @@ export function parseTaskLine(line: string): ParsedTaskLine {
 }
 
 export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, workspaceName, preset, defaultGroupId }: CreateTaskDialogProps) {
+  // 表单 id（F4，2026-12-09）：按钮行在 Dialog 的 footer 里（不随内容滚动），
+  // footer 的提交按钮经 form 属性关联到下面的 <form>
+  const formId = useId();
   const [mode, setMode] = useState<CreateMode>('single');
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
@@ -732,8 +735,18 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
           </button>
         </>
       }
+      footer={
+        <>
+          <Button type="button" variant="ghost" onClick={onClose} disabled={submitting}>
+            取消
+          </Button>
+          <Button type="submit" form={formId} disabled={!canSubmit || submitting}>
+            {submitting ? '创建中...' : submitLabel}
+          </Button>
+        </>
+      }
     >
-      <form onSubmit={handleSubmit} className="flex flex-col gap-3">
+      <form id={formId} onSubmit={handleSubmit} className="flex flex-col gap-3">
         {mode === 'batch' ? (
           <>
             <div className="flex flex-col gap-1">
@@ -952,14 +965,6 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
             )}
           </>
         )}
-        <div className="flex justify-end gap-2">
-          <Button type="button" variant="ghost" onClick={onClose} disabled={submitting}>
-            取消
-          </Button>
-          <Button type="submit" disabled={!canSubmit || submitting}>
-            {submitting ? '创建中...' : submitLabel}
-          </Button>
-        </div>
       </form>
     </Dialog>
   );
