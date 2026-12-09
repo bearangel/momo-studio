@@ -31,7 +31,7 @@
 2. 同一轮里连续派发段的预检是第二处终止点，容易只改一处 → 任务 1 步骤 1 的用例 e。
 3. 预算截断与循环检测共用 `exitAfterSegment`，不能被误标成循环终止 → 任务 1 步骤 1 的用例 f。
 4. 合法的带等待读取豁免不受影响 → 任务 1 步骤 1 的用例 b。
-5. 看板任务（非派发链）的失败原因就是那句说明、不被 `chainFailureReason` 包裹 → 任务 3 步骤 1 的用例。
+5. 以任务身份启动的回合（非派发链）的失败原因就是那句说明、不经 `chain-failure-text` 改写（派发链那条才剥掉续跑提示）→ 任务 3 步骤 1 的用例。
 
 ---
 
@@ -204,7 +204,7 @@ git commit -m "fix: 被循环检测终止的派发回执按 failed 投递（不�
 
 - [ ] **Step 1: 写一条回归锁**
 
-`agent-runner-quota.test.ts` 新用例「循环检测终止的 end chunk（finishReason=error + 说明）→ 看板任务 failed、失败原因就是那句说明、不进待验收」：照该文件既有夹具（`mkMockChild` / `mkRunner` / `executeOnRunner` / `getMessageHandler`）跑一个 `origin` 为 `'user'` 的 `in_progress` 任务，由 mock 子进程发 `end` chunk `{ type: 'end', streamSessionId: 'ss-quota', finishReason: 'error', error: '检测到连续 3 次重复调用 bash，回合已强制终止（防循环保护）' }`，再发 `task-end`。断言：任务行 `status === 'failed'`、`errorMessage` 等于那句说明（不被 `chainFailureReason` 包裹）、不是 `submitted` / `waiting_human`。该用例落地即绿（锁的是现成行为）——按 `momo-test-rules` 做一次变异证明：把 `agent-runner.ts:906` 的 `active.lastFinish?.error ??` 去掉（失败原因回落成「agent 执行出错」）→ 这条用例必须红；还原后再提交。
+`agent-runner-quota.test.ts` 新用例「循环检测终止的 end chunk（finishReason=error + 说明）→ 以任务身份启动的回合 failed、失败原因就是那句说明、不进待验收」：照该文件既有夹具（`mkMockChild` / `mkRunner` / `executeOnRunner` / `getMessageHandler`）跑一个 `origin` 为 `'user'` 的 `in_progress` 任务，由 mock 子进程发 `end` chunk `{ type: 'end', streamSessionId: 'ss-quota', finishReason: 'error', error: '检测到连续 3 次重复调用 bash，回合已强制终止（防循环保护）' }`，再发 `task-end`。断言：任务行 `status === 'failed'`、`errorMessage` 等于那句说明（不经 `chain-failure-text` 加工——这不是派发链）、不是 `submitted` / `waiting_human`。该用例落地即绿（锁的是现成行为）——按 `momo-test-rules` 做一次变异证明：把 `agent-runner.ts:906` 的 `active.lastFinish?.error ??` 去掉（失败原因回落成「agent 执行出错」）→ 这条用例必须红；还原后再提交。
 
 - [ ] **Step 2: 跑该文件，确认绿（变异时红）**
 
@@ -271,4 +271,4 @@ git commit -m "docs: 循环检测终止按失败回合收尾——设计状态�
 
 - 用例 c 的夹具（正文先以 text delta 出现）造不出「已积累正文」——`accumulatedText` 每轮清空，改用分段工具落段（已有）。
 - 不准确的表述只在设计稿 §3.1（§1 表格没有）——已改准。
-- **本次真机验收 D1 的判据改准与根因**（详见设计附录 A3）：原 L2 判据「任务列在失败」来自错误前提——看板任务的执行回合是 ephemeral kickoff（`router-service.ts` 明写会话消息启动的回合 `taskId: null`、不发 taskId），`dispatcher` 未接线、`agent-runner` 对 `taskId === null` 不做任务终态转换，所以此前与现在都不会在回合结束时自动转换任务终态（此前界面绿勾 + 任务停在进行中，现在界面出错 + 说明 + 任务同样停在进行中并带待收尾提示）。L2 新判据 = 执行会话显示「出错」+ 说明、任务停在进行中并带「待收尾」提示（不自动落失败——与任何出错回合一致）；派发链（taskId 非空）的失败路径真实生效。维持行为、只改文档口径（不改产品代码让看板任务自动落失败——那会动「kickoff 流必须保持 ephemeral」的回合调和设计）。
+- **本次真机验收 D1 的判据改准与根因**（详见设计附录 A3）：原 L2 判据「任务列在失败」来自错误前提——看板任务的**开场 kickoff 回合**是 ephemeral（`router-service.ts` 明写会话消息启动的回合 `taskId: null`、不发 taskId），`dispatcher` 未接线、`agent-runner` 对 `taskId === null` 不做任务终态转换，所以此前与现在都不会在回合结束时自动转换任务终态（此前界面绿勾 + 任务停在进行中，现在界面出错 + 说明 + 任务同样停在进行中并带待收尾提示）。**重启后的断点续跑**（`resumeTask`，task-driven、任务处于 `in_progress`）才是本改动影响到的路径——被终止时任务落 `failed`、原因即说明，改动前按 `stop` 收尾进 `submitted`（待验收）。L2 新判据 = 执行会话显示「出错」+ 说明、任务停在进行中并带「待收尾」提示（不自动落失败——与任何出错回合一致）；派发链（taskId 非空）的失败路径真实生效。维持行为、只改文档口径（不改产品代码让看板任务自动落失败——那会动「kickoff 流必须保持 ephemeral」的回合调和设计）。
