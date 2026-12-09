@@ -9,9 +9,12 @@
 //   B6a 零开销：没有到期的重试时零 IPC、同步返回
 //   B6b 单飞：并发回合起点共用一次重试与一次合并，工具只追加一次
 //   B7 接线锁：真实 runTaskChatLoop——首次模型请求的 tools 含恢复工具、
-//      工具调用不被白名单拒绝；同一个 config / ctx 连跑两个回合都成立
+//      工具调用不被白名单拒绝；同一个 config / ctx 连跑两个回合都成立；
+//      停止闩每回合装上、回合结束（含等待被中止）即摘除
 //   B8 停止闩：重试等待期间注入本流的 abort → 等待立即结束、回合以「已中断」
 //      收尾、runChatLoop 首次模型请求拿到的信号已中止；刷新本身不被取消（R17）
+//   B9 R15：登记了发现失败的服务器被白名单拒绝时，执行期文案改为说明真实原因；
+//      deniedTools 命中仍报「被禁止使用」；未登记的服务器文案不变
 //
 // fixture 保真度（momo-test-rules）：真实的 discoverMcpTools /
 // retryFailedMcpDiscovery / refreshFailedMcpDiscovery / runTaskChatLoop；
@@ -39,6 +42,7 @@ import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import {
   runTaskChatLoop,
+  doExecuteTool,
   refreshFailedMcpDiscovery,
   __resetMcpRefreshForTest,
   type RuntimeContext,
@@ -49,7 +53,7 @@ import {
   __resetMcpDiscoveryStateForTest,
 } from '../../src/main/agent/mcp-bridge';
 import { createLLMProvider } from '../../src/main/agent/llm-provider';
-import type { StreamDelta } from '../../src/main/agent/llm-provider';
+import type { StreamDelta, LLMToolCall } from '../../src/main/agent/llm-provider';
 import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
 import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
 import type { McpToolInfo } from '../../src/main/mcp/types';
@@ -337,6 +341,64 @@ describe('refreshFailedMcpDiscovery（回合起点补发现）', () => {
 });
 
 // ══════════════════════════════════════════════════════════════════════════
+// B9：R15——发现失败的工具被调用时说明原因（不改变白名单判定逻辑）
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('doExecuteTool 白名单拒绝文案（R15）', () => {
+  const toolCall = (name: string): LLMToolCall => ({ id: `call-${name}`, name, arguments: {} });
+
+  /** 经真实 discoverMcpTools 登记 ms 的发现失败（错误应答走 child-ipc-sim） */
+  async function registerMsDiscoveryFailure(): Promise<void> {
+    installChildIpcStub({ listTools: () => ({ error: '连不上' }) });
+    expect(await discoverMcpTools(makeRunConfig({ mcpNames: ['ms'] }))).toEqual([]);
+    expect(mcpDiscoveryFailureOf('ms')).toBe('连不上');
+  }
+
+  /** 捕获拒绝原因（文案要逐字断言，不走正则） */
+  async function rejectionOf(promise: Promise<unknown>): Promise<Error> {
+    try {
+      await promise;
+    } catch (e) {
+      return e as Error;
+    }
+    throw new Error('预期被拒绝，实际成功');
+  }
+
+  it('B9a 登记了发现失败的服务器 + 白名单不含 → 说明真实原因，不再报权限口吻', async () => {
+    await registerMsDiscoveryFailure();
+    const config = makeRunConfig({ mcpNames: ['ms'], allowedTools: ['read_file'] });
+
+    const err = await rejectionOf(doExecuteTool(toolCall('mcp:ms:query'), makeRunContext(), config));
+
+    expect(err.message).toBe(
+      'MCP "ms" 的工具本回合不可用：工具发现失败（连不上）。请把这个情况告诉用户，不要重复调用。',
+    );
+  });
+
+  it('B9b deniedTools 命中仍报「被禁止使用」（denied 优先于发现失败说明）', async () => {
+    await registerMsDiscoveryFailure();
+    const config = makeRunConfig({
+      mcpNames: ['ms'],
+      allowedTools: ['read_file'],
+      deniedTools: ['mcp:ms:*'],
+    });
+
+    const err = await rejectionOf(doExecuteTool(toolCall('mcp:ms:query'), makeRunContext(), config));
+
+    expect(err.message).toBe('工具 mcp:ms:query 被禁止使用（匹配 denied 模式 mcp:ms:*）');
+  });
+
+  it('B9c 没有登记发现失败的服务器 → 仍报原文案「不在允许列表中」', async () => {
+    const config = makeRunConfig({ allowedTools: ['read_file'] });
+    expect(mcpDiscoveryFailureOf('other')).toBeNull();
+
+    const err = await rejectionOf(doExecuteTool(toolCall('mcp:other:query'), makeRunContext(), config));
+
+    expect(err.message).toBe('工具 mcp:other:query 不在允许列表中');
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
 // B7 接线锁：真实 runTaskChatLoop，恢复的工具进入首次模型请求与工具执行
 // ══════════════════════════════════════════════════════════════════════════
 
@@ -491,6 +553,7 @@ describe('runTaskChatLoop 接线锁（回合起点补发现早于浅拷贝）', 
     });
 
     const streamSessionId = 'ss-mcp-turn-abort';
+    const listenersBeforeTurn = process.listeners('message').length;
     const turn = runTaskChatLoop(
       {
         type: 'task-config',
@@ -529,5 +592,9 @@ describe('runTaskChatLoop 接线锁（回合起点补发现早于浅拷贝）', 
     await vi.waitFor(() => {
       expect(ctx.tools.map((t) => t.name)).toContain('mcp:ms:query');
     });
+
+    // ④ 等待被中止也摘闩（R16）：本回合的 message 监听器数回到回合前基线——
+    //    把 finally 里的 detach 移到「只在非中止路径」即红
+    expect(process.listeners('message').length).toBe(listenersBeforeTurn);
   });
 });

@@ -41,7 +41,11 @@ export function __setPreToolUseHookForTest(
 ): void {
   preToolUseHook = fn ?? requestPreToolUse;
 }
-import { assertToolAllowed, filterVisibleToolDefs } from './tools/shared/permission';
+import {
+  assertToolAllowed,
+  filterVisibleToolDefs,
+  ToolNotAllowedError,
+} from './tools/shared/permission';
 import {
   estimateTokens,
   estimateConversation,
@@ -94,6 +98,7 @@ import {
   requestMcpCall,
   hasDueMcpDiscoveryRetry,
   retryFailedMcpDiscovery,
+  mcpDiscoveryFailureOf,
 } from './mcp-bridge';
 // 回合起点的停止闩（设计 2026-12-09 mcp-session-recovery · R16）：补发现的等待
 // 发生在 runChatLoop 的 abort 监听器注册之前，等待期间点停止要靠它接住
@@ -3213,7 +3218,25 @@ export async function doExecuteTool(
 
   // M3 工具权限强制：deniedTools 优先于 allowedTools。抛错由 executeTool 的审计
   // 包装捕获并记为失败，再回传给 LLM 自我纠正。判定逻辑见 tools/shared/permission.ts。
-  assertToolAllowed(name, config);
+  // R15（设计 2026-12-09 §6.2）：只有「白名单拒绝 + 该 MCP 服务器登记了发现失败」
+  // 才换成说明真实原因的一句话——启动发现失败的服务器本回合本就没有这些工具，
+  // 权限口吻的「不在允许列表中」会把缺陷方带偏。deniedTools 命中的拒绝类型不同
+  // （ToolNotAllowedError 之外），原样上抛；没有登记失败的服务器也原样上抛。
+  try {
+    assertToolAllowed(name, config);
+  } catch (err) {
+    if (err instanceof ToolNotAllowedError && name.startsWith('mcp:')) {
+      // 畸形名字（mcp: 后没有服务器名）按没有登记处理，原样上抛
+      const server = name.split(':')[1];
+      const failure = server ? mcpDiscoveryFailureOf(server) : null;
+      if (failure !== null) {
+        throw new Error(
+          `MCP "${server}" 的工具本回合不可用：工具发现失败（${failure}）。请把这个情况告诉用户，不要重复调用。`,
+        );
+      }
+    }
+    throw err;
+  }
 
   // v1.5：内置工具统一委托给 tools/index.ts 注册中心。按 ToolModule.handles() 路由——
   //   覆盖 file/search/shell/git/web/todo/lsp 全部 7 类 24 个工具（含 21 个 v1.5 新增：

@@ -5,9 +5,14 @@
 //   - 通配符不会错误匹配前缀不同的工具
 //   - denied 优先于 allowed（含通配符场景）
 //   - 精确匹配仍然有效（向后兼容）
+//   - 白名单拒绝是类型化的 ToolNotAllowedError（R15），denied 拒绝不是
 
 import { describe, it, expect } from 'vitest';
-import { assertToolAllowed, filterVisibleToolDefs } from '../../../../src/main/agent/tools/shared/permission';
+import {
+  assertToolAllowed,
+  ToolNotAllowedError,
+  filterVisibleToolDefs,
+} from '../../../../src/main/agent/tools/shared/permission';
 
 describe('assertToolAllowed - 通配符', () => {
   const config = (allowed: string[], denied: string[]) => ({ allowedTools: allowed, deniedTools: denied });
@@ -82,6 +87,43 @@ describe('filterVisibleToolDefs（P2 审查 I1）', () => {
     expect(
       filterVisibleToolDefs(defs, [], ['plugin:cg/echo']).map((d) => d.name),
     ).toEqual(['read_file', 'bash']);
+  });
+});
+
+// ── R15：白名单拒绝类型化（doExecuteTool 据此识别「不在允许列表中」的拒绝）──
+describe('ToolNotAllowedError（R15）', () => {
+  it('P1 白名单不含时抛 ToolNotAllowedError，toolName 与 message 与改前一致', () => {
+    const config = { allowedTools: ['read_file'], deniedTools: [] };
+
+    let caught: unknown;
+    try {
+      assertToolAllowed('bash', config);
+    } catch (e) {
+      caught = e;
+    }
+
+    expect(caught).toBeInstanceOf(ToolNotAllowedError);
+    expect(caught).toBeInstanceOf(Error);
+    const err = caught as ToolNotAllowedError;
+    expect(err.name).toBe('ToolNotAllowedError');
+    expect(err.toolName).toBe('bash');
+    expect(err.message).toBe('工具 bash 不在允许列表中');
+  });
+
+  it('P1 deniedTools 命中时抛的不是 ToolNotAllowedError（文案保持「被禁止使用」）', () => {
+    const config = { allowedTools: [], deniedTools: ['mcp:ms:*'] };
+
+    let caught: unknown;
+    try {
+      assertToolAllowed('mcp:ms:query', config);
+    } catch (e) {
+      caught = e;
+    }
+
+    expect(caught).not.toBeInstanceOf(ToolNotAllowedError);
+    expect((caught as Error).message).toBe(
+      '工具 mcp:ms:query 被禁止使用（匹配 denied 模式 mcp:ms:*）',
+    );
   });
 });
 
