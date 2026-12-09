@@ -29,7 +29,7 @@ description: Momo Studio 写测试 / 构造 mock / 回归锁的保真度规则�
 - 消息事件缓冲区的 `flush()` 跑在 setTimeout 计时器回调里，用例只同步直调 `flush()` → 「算 seq 抛错」在计时器路径上是主进程未捕获异常，全绿照样崩；测试还要在关库前 `destroy()` 缓冲区，别让计时器在 `closeDb()` 之后开火（2026-12-01，`89c4d6ca`）
 - 锁「换令牌失败不作废旧连接」的 OAuth 用例夹具填了 Client ID，根本没走复用级 → 「未作废」断言空转：作废条件写错也红不了；改夹具真正走上复用路径（断言 `redirectUri` 等于旧端口）断言才有牙（2026-12-01，`69a2b02b`）
 - renderer 的 `window.api` 桩经 Proxy 命名空间缓存（`ipc/client.ts` 首次访问即按原始对象拷贝并缓存）→ 「安装桩之后再替换成员」的 mock 对组件不可见、用例静默空转（ResumeNotice 用例空转 11 天才被发现）；已由 `test-setup.ts` 把 `window.api` 改成存取器并冻结命名空间成员堵住——安装后再替换立即抛 TypeError（2026-11-30 发现，`8e8bbd4d` 堵住）
-- 回合被防循环守卫强制终止时发的是 `finishReason: 'stop'` → 界面绿勾、看板任务进「待验收」、派发回执报「已完成」（P0-3 同型：非成功的终态被当成功）；2026-12-09 修成发 `error` + 说明，回归锁列在 `runtime-loop-guard-bg-read` / `dispatch-parallel` / `adjudication-tool` / `agent-runner-quota` 四个测试文件里。
+- 回合被防循环守卫强制终止时发的是 `finishReason: 'stop'` → 界面绿勾、看板任务的执行回合停在进行中（此前界面绿勾看不出原因）、派发回执报「已完成」（P0-3 同型：非成功的终态被当成功）；2026-12-09 修成发 `error` + 说明，回归锁列在 `runtime-loop-guard-bg-read` / `dispatch-parallel` / `adjudication-tool` / `agent-runner-quota` 四个测试文件里。
 
 ## 回归锁标准写法
 
