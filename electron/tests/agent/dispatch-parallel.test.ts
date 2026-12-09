@@ -34,6 +34,7 @@ import {
 } from '../../src/main/agent/runtime-entry';
 import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
 import { buildToolRegistry } from '../../src/main/agent/tools';
+import { getBuiltinLoopToolDefs } from '../../src/main/agent/builtin-tools';
 import { formatDispatchHint } from '../../src/main/agent/prompt-hints';
 import {
   __setMemoryProviderForTest,
@@ -418,6 +419,14 @@ describe('dispatch 同轮并发执行（spec 2026-08-25）', () => {
     });
     mockProviderMultiRound([
       [
+        // 先经分段工具落一段正文（reply_segment 把 summary 持久化为已积累段）——锁定
+        // 派发段消费点「已积累正文 + 空行 + 说明」的拼法：只拼 fallback 的变异会让
+        // 返回文本只剩这段正文、终止说明丢失
+        { type: 'text', content: '我先看看。' },
+        {
+          type: 'tool_use',
+          toolCall: { id: 'c-seg', name: 'reply_segment', arguments: { summary: '我先看看。' } },
+        },
         { type: 'tool_use', toolCall: mk('c1') },
         { type: 'tool_use', toolCall: mk('c2') },
         { type: 'tool_use', toolCall: mk('c3') },
@@ -428,7 +437,14 @@ describe('dispatch 同轮并发执行（spec 2026-08-25）', () => {
     const dispatched = installDispatchInterceptor();
 
     const stats: RunChatLoopStats = { toolCallsUsed: 0 };
-    const result = await runChatLoop(parallelSessId, '重复任务', makeMainConfig(), makeContext(), stats);
+    const result = await runChatLoop(
+      parallelSessId,
+      '重复任务',
+      makeMainConfig(),
+      // reply_segment 在生产里恒在模型可见面（getBuiltinLoopToolDefs）——按并存写法补上
+      makeContext({ tools: getBuiltinLoopToolDefs() }),
+      stats,
+    );
 
     // 第 3 个成员在段扫描时命中重复检测（窗口内同签名计数 = 3）→ 段截断为前 2 个
     expect(dispatched).toEqual(['inst-researcher', 'inst-researcher']);
@@ -439,6 +455,9 @@ describe('dispatch 同轮并发执行（spec 2026-08-25）', () => {
     expect(endChunk.error).toBe(loopGuardText);
     expect(stats.loopTerminated).toBe(true);
     expect(result).toContain('重复');
+    // 派发段消费点的拼法：已持久化段落 + 空行 + 终止说明全文（只拼 fallback 的
+    // 变异会让正文只剩「我先看看。」、说明丢失）
+    expect(result).toBe('我先看看。\n\n' + loopGuardText);
   });
 });
 

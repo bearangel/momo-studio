@@ -833,7 +833,8 @@ export class AgentRunner {
   /**
    * C1：task-end 终态映射。
    *   - task-end 携带 error（子进程错误路径）→ failed
-   *   - 前置 end chunk finishReason=error → failed（防御：error 未透传到 task-end）
+   *   - 前置 end chunk finishReason=error → failed（防御：error 未透传到 task-end）；
+   *     循环检测终止（finishReason=error + `error` 说明）走同一分支，失败原因就是那句说明
    *   - 前置 end chunk finishReason=budget_exhausted → failed + outcome=budget_exhausted
    *     （spec 2026-11-22 §4.3：预算耗尽独立结局——不是成功也不是 infra 异常）
    *   - 前置 end chunk finishReason=interrupted（abortStream / abort_dispatch）→ cancelled

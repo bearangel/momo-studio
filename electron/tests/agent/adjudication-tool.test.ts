@@ -999,6 +999,18 @@ describe('循环检测终止的回合级回执状态锁（设计 2026-12-09 §3.
     expect(endChunk.finishReason).toBe('error');
     expect(endChunk.error).toContain('回合已强制终止（防循环保护）');
 
+    // 前两轮的 list_sessions 真实执行成功（恰两条、success=true）——证明终止发生在
+    // 第 3 次执行之前，被终止前的两轮不是空转（回合级回执锁的前提事实）
+    const listSessionResults = sentChunks.filter(
+      (c) =>
+        (c as StreamChunk).type === 'tool_result' &&
+        (c as { toolName?: string }).toolName === 'list_sessions',
+    ) as Array<{ success?: boolean }>;
+    expect(listSessionResults).toHaveLength(2);
+    for (const r of listSessionResults) {
+      expect(r.success).toBe(true);
+    }
+
     // 回执按失败投递
     const evt = findReplyEvent('failed');
     expect(evt).toBeDefined();

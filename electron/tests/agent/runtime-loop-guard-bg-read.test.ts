@@ -320,7 +320,7 @@ describe('bash 后台读取的循环检测豁免与流收尾清理（Task 8 / �
     expect(startChunk?.streamSessionId).toBe(ctx.streamSessionId);
     expect(result).toBe('完成');
     expect(stats.toolCallsUsed).toBe(5);
-    expect(sentChunks.some((c) => (c as { result?: string }).result?.includes('已强制终止防循环'))).toBe(false);
+    expect(sentChunks.some((c) => (c as { result?: string }).result?.includes(LOOP_GUARD_TEXT))).toBe(false);
     expect(lastToolResult()).toContain('已结束（exit_code: 0');
     // 豁免不受影响：正常收尾仍是 stop、无 error、不落 loopTerminated
     expect(endChunkOf()).toMatchObject({ finishReason: 'stop' });
@@ -409,8 +409,12 @@ describe('bash 后台读取的循环检测豁免与流收尾清理（Task 8 / �
       [dupCall('c-dup-2'), { type: 'done', finishReason: 'tool_use' }],
     ]);
     // 生产里 reply_segment 恒在模型可见面（buildRuntimeContext 的 getBuiltinLoopToolDefs）；
-    // 本文件 makeContext 的 tools 是空数组，这里补上，让 mock 的调用是「工具真的可调」
-    const ctx: RuntimeContext = { ...makeContext(), tools: getBuiltinLoopToolDefs() };
+    // 本文件 makeContext 的 tools 是空数组，这里按生产同形的并存写法补上（内置工具
+    // 与既有工具表并存，不是整个替换），让 mock 的调用是「工具真的可调」
+    const ctx: RuntimeContext = {
+      ...makeContext(),
+      tools: [...makeContext().tools, ...getBuiltinLoopToolDefs()],
+    };
     const result = await runChatLoop(
       'room', '说话再空转', makeConfig(), ctx, undefined, undefined, undefined, ctx.streamSessionId,
     );

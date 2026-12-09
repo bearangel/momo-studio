@@ -391,7 +391,7 @@ describe('T0 场景 1：同步 dispatch——中止 PM 流后 ID 全链对齐、
     //    dispatch 上，旧『(中断)』文案属阻塞等待模型；本 mock 忽略 abort 信号，
     //    回合由真实防循环守卫强制终止——循环检测终止按失败回合收尾（设计
     //    2026-12-09）：终文含终止说明、finishReason=error 并带同一句说明；
-    //    两格都是被锁对象：文案漂移 / finishReason 变化即红）
+    //    三格都是被锁对象：返回文本、finishReason、error——文案漂移 / 取值变化即红）
     expect(result).toContain('回合已强制终止（防循环保护）');
     const endChunk = streamChunks().find((c) => c.type === 'end') as { finishReason: string; error?: string };
     expect(endChunk?.finishReason).toBe('error');
