@@ -32,6 +32,10 @@
 //   G. mcp-discovery-recovered → 撤回该 server 的待发条目；缺 / 未知 serverName 不崩
 //   H. 契约：真实 discoverMcpTools 失败 → 真实 retryFailedMcpDiscovery 成功 →
 //      待发提示被撤回（生产者与消费者同提交）
+//
+// 编号说明（整分支评审）：R19 一组的 F / G / H 位于 R19 的 describe 内，与上方
+// 既有编号撞号——既有 F（全链）在第一个 describe、既有 G / H 在「缓冲区计时器
+// 不跨用例存活」describe；引用时写全 describe 语境（如「R19 describe 的 F」）。
 
 import { describe, it, expect, beforeEach, vi, afterEach } from 'vitest';
 import fs from 'node:fs';

@@ -1,6 +1,6 @@
 # MCP 会话恢复与回合起点补发现（2026-12-09）设计
 
-> 状态：**已实施（待真机验收）**（2026-12-09，分支 fix/mcp-session-recovery；已同步 main，合并提交 0b9226e8）。同步 main 后全量：electron 753 文件 / 8314 用例〔10 用例为平台条件跳过〕，renderer 296 文件 / 4715 用例（两个 workspace 依次各跑一遍）。实施期修订见附录 C。
+> 状态：**已实施（真机验收通过：2026-12-09 首轮 + D2 修复后的定点复验）**（2026-12-09，分支 fix/mcp-session-recovery，已同步 main；整分支评审修复波后最终全量：electron 753 文件 / 8327 用例〔10 用例为平台条件跳过〕，renderer 296 文件 / 4715 用例——两个 workspace 依次各跑一遍、先重建 electron/dist）。实施期修订见附录 C。
 > 取舍一句话：**「带旧会话的 404 不是失败，是服务器说换张票再来——客户端按规范就地重建；启动时没发现到的工具不判死刑，常驻进程在下一回合开始时再找一次。」**
 > 消费面矩阵：`.omo/feature-matrices/2026-12-09-mcp-session-recovery.md`（gitignored）。
 > 上游：MCP 规范 2025-03-26 Streamable HTTP「Session Management」；远程 MCP 传输的现行实现 `electron/src/main/mcp/http-client.ts`（2026-09-22 引入，09-23 补会话头回显）。
@@ -96,7 +96,7 @@
 | R11 | 退避按进程计：boot 失败后的第一次重试不等（下一回合即试）；之后每失败一次按 60 秒 → 5 分钟 → 15 分钟（封顶）退避。 |
 | R12 | 乙的合并规则与 boot 同源：白名单经 `unionDynamicToolNames` 并入（规则单一来源在 `runtime-entry`），可见面经 `filterVisibleToolDefs` 过滤后追加进 `ctx.tools`。两者都换成新数组、不就地改——并发回合里已经在跑的回合不受影响。 |
 | R13 | 发现失败的状态住在 `mcp-bridge.ts` 的模块级表里（一个 runtime 进程只服务一份配置，与 `todoStore` / `readTracker` 同形态），带测试复位钩子；不往 `RuntimeContext` 加字段。 |
-| R14 | 乙不改主进程桥：重试复用 `mcp:listTools`，重试失败复用 `mcp-discovery-failed`（通知落在触发重试的那个回合的消息上）；恢复成功不另发通知。 |
+| R14 | 乙不改主进程桥：重试复用 `mcp:listTools`，重试失败复用 `mcp-discovery-failed`（通知落在触发重试的那个回合的消息上）；恢复成功不另发通知。（R19 起恢复成功会发内部消息 `mcp-discovery-recovered` 撤回待发提示——不给用户新增通知。） |
 | R15 | 发现失败的服务器被模型调用、且被白名单拒绝时，把「不在允许列表中」换成说明原因的一句话。`deniedTools` 命中的拒绝文案不变。（负责人 2026-12-09 确认要做。） |
 | R16 | 重试等待期间装一个只认本回合的停止闩：收到本流的 `abort` 就中断等待，并把中止信号经 `runChatLoop` 第 7 参交给它，回合按既有的「已中断」路径收尾。等待结束后摘闩。 |
 | R17 | 刷新整体单飞，单飞点在 `runtime-entry` 的 `refreshFailedMcpDiscovery`（并发的回合起点共用一次重试与一次合并）；多个到期服务器并行重试。单飞的刷新本身不因某个回合的停止而取消——并发的其它回合还要用它的结果，被停止的那个回合只是不再等。 |
@@ -201,6 +201,8 @@ if (!response.ok) {
 | A11 | 400 / 401 / 403 / 500 不触发恢复（请求数不变） |
 | A12 | 恢复日志不含 url 与 headers |
 | A13 | 真实套接字、零 mock：本地会过期的 streamable HTTP 服务器 + 真实 `getOrStartMcp` / `listMcpTools` / `callMcpTool`——池内连接的会话过期后发现与调用透明成功，池内仍是同一客户端实例 |
+| A15 | 握手失败后才到达的并发 404：不再无会话重发，以它自己的 404 走错误路径（整分支评审修复波；改前 B 拿到误导性的 HTTP 400） |
+| A16 | 服务器重启后变成无状态（不再签发会话 id、旧会话全部失效）：「已经换好」分支靠握手成功这个事实仍然成立，重发的请求不带会话头也成功（A1 修法的回归保护；变异 `sessionRestored` 恒 false → 红） |
 
 **乙**
 
@@ -216,6 +218,9 @@ if (!response.ok) {
 | B8 | 停止闩：重试等待期间注入本流的 `abort` → 等待立即结束、闩被摘除、`runChatLoop` 发起首次模型请求时拿到的信号已中止、回合以「已中断」收尾；别的流的 `abort` 不触发 | 同上 |
 | B9 | R15：登记了失败的服务器被白名单拒绝 → 新文案；`deniedTools` 命中仍报「被禁止使用」；未登记的服务器文案不变；线协议名同样说明真实原因（B9d 直接给线协议名、B9e 经 `runTaskChatLoop` 真实链路、B9f 真机的连字符形状、B9g / B9h 归属精度）；编解码器本体的消毒出站与未知名透传由 W1 / W2（`llm-provider.test.ts`）锁 | 同上 |
 | B10 | 真实 fork dist 产物：启动发现失败 → 回合起点重试成功 → 该回合工具进模型工具表、失败提示被撤回；「第一回合没有、第二回合有」由进程内用例 B7 覆盖（同一 config / ctx 连跑两回合） | fork 级（取数前先构建 `electron/dist`） |
+| X4 | 重试应答的工具列表形状畸形（`{}` / 字符串）→ 不抛、登记保留、无 `mcp-discovery-recovered`、补一条 `mcp-discovery-failed`（整分支评审修复波；改前在 try 外抛 `tools.map is not a function`，登记已删、recovered 已发） | 同上 |
+| B6c | R17 单飞全景：A 等待重试期间被本流 abort 中止收尾，B 共用同一次在途刷新拿到工具并正常收尾；全链只有两条 `mcp:listTools`（1 条启动发现 + 1 条两回合共用的重试）、工具只追加一次（整分支评审补锁；变异关掉单飞早退 → 红） | 同上 |
+| W3 | 流式调用点的未知名透传：tools 面没有的线协议名照常产出 `tool_use`、不丢弃不改写（OpenAI 与 Anthropic 两条流式路径；整分支评审补锁——W2 只锁非流式 `chat()`，流式调用点变异下 W2 与 B9e 仍绿） | `llm-provider.test.ts` |
 
 **门禁**：typecheck、lint、两个 workspace 的全量测试（依次各跑一遍，核对汇总行文件数与用例数）。
 
@@ -233,7 +238,7 @@ if (!response.ok) {
 - 摘闩之后到 `runChatLoop` 注册 abort 监听器之间还有若干 `await`（读记忆等），这段窗口里点「停止」同样会丢消息、落到主进程 5 秒强杀——R16 只覆盖重试等待本身，不覆盖整段回合入口（与上一条中途补充的窗口同类）。
 - 每个请求各有 30 秒超时，恢复路径最多 4 个 POST。这是既有类别（首次连接本来就是最多 3 个），不是新增风险。
 - 「工具发现失败」提示只落库与日志，不在界面渲染（既有缺口：渲染层没有 `notice` 的消费者）。模型侧经 R15 的说明文案得知原因并被要求转告用户；界面呈现另立项。
-- R15 的线协议名前缀反查取**第一个**前缀命中的登记项（不是最长匹配）：服务器名前缀嵌套时（如登记了 `ms` 与 `ms_q`，`mcp_ms_q_x` 对两者都命中）归到先登记的那个——此时两个服务器的工具都同样不可用，只影响文案里写的服务器名，不影响白名单判定与工具可用性。
+- R15 的线协议名前缀反查取**第一个**前缀命中的登记项（不是最长匹配）：服务器名前缀嵌套时（如登记了 `ms` 与 `ms_q`，`mcp_ms_q_x` 对两者都命中）归到先登记的那个——此时两个服务器的工具都同样不可用，只影响文案里写的服务器名与括号内的原因，不影响白名单判定与工具可用性。
 
 ## 10. 文档联动
 
@@ -306,8 +311,9 @@ if (!response.ok) {
 | C1 | **R19 落地**：设计原文的「主进程侧不改 / 零改动」按实施修正——`runtime-spawner.ts` 新增 `mcp-discovery-recovered` 消费分支与待发列表按服务器去重（任务 4，提交 `36b5be7e`）。§3 反目标、§5、§6.2、§7 已就地加注。 |
 | C2 | 任务 1–4 的实施期小项（A5 / A6 的测试落法、deferred minor 清单）以 SDD 台账 `.superpowers/sdd/2026-12-09-mcp-session-recovery/progress.md` 为准。 |
 | C3 | 设计 §8 的 B10 按实际落法收窄：真实 fork 用例锁的是「启动发现失败 → 回合起点重试成功 → 该回合工具进模型工具表、失败提示被撤回」单回合流程；「第一回合没有、第二回合有」由进程内用例 B7（同一 config / ctx 连跑两回合）覆盖。 |
-| C4 | fork 级锁与 CI：`describe.skipIf(!hasDist)` 让所有 fork 级锁在未构建 dist 时静默跳过。本分支基线（`073aca8e`）上只有打 `v*` 标签的 `build.yml`（先 test 后 build）；main 已于 2026-12-09 合入每次推送都跑的 `checks.yml`（`d4775be9`，先构建 `electron/dist` 再跑测试），本分支合入后推送 CI 上 fork 锁即生效。本地与全量取数一律先构建 dist，锁正常生效。与既有 `runtime-boot-handshake-fork.test.ts` 同一模式。 |
+| C4 | fork 级锁与 CI：`describe.skipIf(!hasDist)` 让所有 fork 级锁在未构建 dist 时静默跳过。本分支基线（`073aca8e`）上只有打 `v*` 标签的 `build.yml`（先 test 后 build）；main 已于 2026-12-09 合入每次推送都跑的 `checks.yml`（`d4775be9`，先构建 `electron/dist` 再跑测试），本分支合入后推送 CI 上 fork 锁即生效。分支上还有只跑 Playwright 的 `e2e.yml`；`checks.yml` 的触发是 push 到 main 与 PR。本地与全量取数一律先构建 dist，锁正常生效。与既有 `runtime-boot-handshake-fork.test.ts` 同一模式。 |
 | C5 | 任务 1–8 评审留下的 deferred minor 清单在 SDD 台账 `.superpowers/sdd/2026-12-09-mcp-session-recovery/progress.md`，由整分支评审统一裁定。 |
 | C6 | 真机验收 D2（任务 11 修复）：R15 的说明文案在真实链路上进不去——工具不在本回合工具表时 `ToolNameCodec.decode` 查不到映射、线协议名原样透传，模型调用的是消毒后的名字，原拒绝分支只认 `mcp:` 内部名。修复：`llm-provider.ts` 导出消毒规则单源 `toWireToolName`（`ToolNameCodec` 改用它）；`mcp-bridge.ts` 导出 `listMcpDiscoveryFailures`；`doExecuteTool` 的拒绝分支对登记了失败的服务器按同一规则反查线协议名前缀，文案逐字不变、`deniedTools` 的拒绝不变。回归锁 B9d（直接给线协议名）/ B9e（经 `runTaskChatLoop` → `runChatLoop` 真实链路；provider 桩直接给出透传后的名字、不经编解码器——encode 表外兜底与 decode 透传两步由 W2 锁）/ W1（消毒规则单源）/ W2（编解码器透传两步）/ B9f（真机的连字符形状）/ B9g / B9h（归属精度）。§6.2 R15 已就地补注。 |
 | C7 | 真机验收 D1（任务 11 改准，不改代码）：「工具发现失败」提示只落库与日志（`message_events` 的 `status_change` 带 `notice` 与 `mcpDiscoveryFailed`），渲染层没有 `notice` 的消费者——既有缺口，不是本分支引入；设计 §7 与消费面矩阵原陈述（「渲染层只渲染通用 notice 文本」）不成立，已改准；界面呈现另立项、不在本分支范围。§3 G3、§7、§9 已就地加注。 |
 | C8 | 真机验收 O3（任务 11 改准）：快速会话的回合由 WarmPool 预热子进程服务，工具发现发生在预热子进程启动时（`agent.start` 时或上一回合进行中），不是每回合各做一次；启动发现失败的预热进程在它服务的第一个回合起点重试——真机 T3（重试仍失败，登记更新、提示照发）/ T4（重试成功，工具回到模型工具表、待发提示被撤回）实证。§9「一回合一进程……每回合重新发现」一句按此改准。 |
+| C9 | **整分支评审的修复波（2026-12-09，提交 `1a05eb39` / `90a96ea6`）**：① 甲 1（握手失败后才到达的并发 404 被当成「会话已换好」、无会话重发拿到误导性的 HTTP 400）——404 分支补失效判定：第三种情形下若 `connected` 已被上次握手失败置 false，不再重发、以它自己的 404 走错误路径；A15（先红：`expected 400 to be 404`）/ A16（服务器重启成无状态时该分支仍成立——变异 `sessionRestored` 恒 false → 红）为证。② 甲 2（重试成功分支的 `tools.map` 在 try 外，主进程回畸形形状时抛 `tools.map is not a function`、而登记已删 / recovered 已发）——成功分支整体进 try 并校验 `Array.isArray(tools)`，畸形走既有失败路径；X4（先红后绿）为证。③ 测试补锁 B6c（R17 单飞全景——变异关掉单飞早退 → 红）与 W3（流式调用点未知名透传，OpenAI / Anthropic 两条路径——变异流式丢弃未知名 → 红；W2 只锁非流式）。④ 评审建议的 B3（fork 级用例加会话过期）**不做**：前提被代码核实证伪——boot 的 500 把池内客户端置 disconnected，回合起点重试经 `ensureMcpStarted` → `getOrStartMcp` 重建连接（`host-manager.ts` 的 `isConnected` 检查），旧会话 id 不会再次发出，「池内旧会话 404 → 重建」在该流程中不可达。 |
