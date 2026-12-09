@@ -1,6 +1,6 @@
 # MCP 会话恢复与回合起点补发现（2026-12-09）设计
 
-> 状态：**已确认**（负责人 2026-12-09 确认设计稿，含附录 B 独立评审后的修订）。实施计划 `docs/plans/2026-12-09-mcp-session-recovery.md`——其中「计划对设计的补充」一节提出了一条待负责人裁决的追加修订（撤回已不成立的待发提示）。
+> 状态：**已实施（待真机验收）**（2026-12-09，分支 fix/mcp-session-recovery，代码提交范围 073aca8e..e9fab775）。全量：electron 753 文件 / 8305 用例〔10 用例为平台条件跳过〕，renderer 296 文件 / 4699 用例。实施期修订见附录 C。
 > 取舍一句话：**「带旧会话的 404 不是失败，是服务器说换张票再来——客户端按规范就地重建；启动时没发现到的工具不判死刑，常驻进程在下一回合开始时再找一次。」**
 > 消费面矩阵：`.omo/feature-matrices/2026-12-09-mcp-session-recovery.md`（gitignored）。
 > 上游：MCP 规范 2025-03-26 Streamable HTTP「Session Management」；远程 MCP 传输的现行实现 `electron/src/main/mcp/http-client.ts`（2026-09-22 引入，09-23 补会话头回显）。
@@ -214,7 +214,7 @@ if (!response.ok) {
 | B7 | 接线锁：调用点早于 `taskConfig` / `runCtx` 的浅拷贝（晚于则红） | 同上 |
 | B8 | 停止闩：重试等待期间注入本流的 `abort` → 等待立即结束、闩被摘除、`runChatLoop` 发起首次模型请求时拿到的信号已中止、回合以「已中断」收尾；别的流的 `abort` 不触发 | 同上 |
 | B9 | R15：登记了失败的服务器被白名单拒绝 → 新文案；`deniedTools` 命中仍报「被禁止使用」；未登记的服务器文案不变 | 同上 |
-| B10 | 真实 fork dist 产物：首个 MCP 请求失败、随后恢复 → 第二回合发给模型的请求体里有该工具，第一回合没有 | fork 级（取数前先构建 `electron/dist`） |
+| B10 | 真实 fork dist 产物：启动发现失败 → 回合起点重试成功 → 该回合工具进模型工具表、失败提示被撤回；「第一回合没有、第二回合有」由进程内用例 B7 覆盖（同一 config / ctx 连跑两回合） | fork 级（取数前先构建 `electron/dist`） |
 
 **门禁**：typecheck、lint、两个 workspace 的全量测试（依次各跑一遍，核对汇总行文件数与用例数）。
 
@@ -301,3 +301,6 @@ if (!response.ok) {
 |---|---|
 | C1 | **R19 落地**：设计原文的「主进程侧不改 / 零改动」按实施修正——`runtime-spawner.ts` 新增 `mcp-discovery-recovered` 消费分支与待发列表按服务器去重（任务 4，提交 `36b5be7e`）。§3 反目标、§5、§6.2、§7 已就地加注。 |
 | C2 | 任务 1–4 的实施期小项（A5 / A6 的测试落法、deferred minor 清单）以 SDD 台账 `.superpowers/sdd/2026-12-09-mcp-session-recovery/progress.md` 为准。 |
+| C3 | 设计 §8 的 B10 按实际落法收窄：真实 fork 用例锁的是「启动发现失败 → 回合起点重试成功 → 该回合工具进模型工具表、失败提示被撤回」单回合流程；「第一回合没有、第二回合有」由进程内用例 B7（同一 config / ctx 连跑两回合）覆盖。 |
+| C4 | 已知限制：`describe.skipIf(!hasDist)` 让所有 fork 级锁在未构建 dist 时静默跳过——仓库 CI 目前先跑测试后构建（`.github/workflows/build.yml`），因此这些锁在 CI 里不生效；本机与全量取数先构建 dist，锁正常生效。与既有 `runtime-boot-handshake-fork.test.ts` 同一模式。 |
+| C5 | 任务 1–8 评审留下的 deferred minor 清单在 SDD 台账 `.superpowers/sdd/2026-12-09-mcp-session-recovery/progress.md`，由整分支评审统一裁定。 |
