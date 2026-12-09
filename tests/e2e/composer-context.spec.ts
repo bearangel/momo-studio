@@ -170,7 +170,13 @@ test('输入框支持文件引用与技能 chip：@ 文件 → / 技能 → 发�
 
     // ---- 3. IM 视图 → ⚡ 快速会话（renderer workspace store 未感知 fixture 写库，
     // 仍弹 DefaultAgentPickerDialog → 选成员设默认并继续，真实 UI 路径） ----
-    await win.getByLabel('会话', { exact: true }).click();
+    // 活动栏「会话」项（收窄到 navigation 活动栏）：输入框工具条上另有一个
+    // aria-label=「会话」的引用按钮（InputToolbar「引用其他会话」，会话内才有），
+    // 裸 getByLabel 会命中两个（strict mode violation，2026-12 首跑实录）
+    await win
+      .getByRole('navigation', { name: '活动栏' })
+      .getByRole('button', { name: '会话', exact: true })
+      .click();
     await win.getByLabel('快速会话').click();
 
     const picker = win.getByRole('dialog');
@@ -193,7 +199,10 @@ test('输入框支持文件引用与技能 chip：@ 文件 → / 技能 → 发�
     // 后续步骤不能用 fill（会 select-all 替换、清掉已插 pill）——改 type 保留 pill。
     await input.fill('/');
     await expect(win.getByRole('button', { name: /^\/compact/ })).toBeVisible();
-    await expect(win.getByText('技能', { exact: true })).toBeVisible();
+    // 菜单组头「技能」——输入框工具条上的「技能」按钮是同名可访问名（选择技能），
+    // 裸 getByText 会命中两个（strict mode violation）；组头是无 role 的 div，
+    // 用 :text-is 收窄到元素类型，指向菜单里的分组头而非工具条按钮
+    await expect(win.locator('div:text-is("技能")')).toBeVisible();
     await win.getByRole('button', { name: 'E2E 审查', exact: true }).click();
     // 技能选择不插正文：/ 触发字符被剥掉、skill pill 替代——编辑器现在
     // 含技能 pill（label = 技能名；spec §3：技能不进 body），编辑器
