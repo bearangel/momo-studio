@@ -23,7 +23,7 @@ jobs:
   macos:
     name: 类型检查 + 单测（macOS）
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -53,9 +53,16 @@ jobs:
       - name: Lint
         run: pnpm lint
 
-      # electron 有两个测试文件在没有 electron/dist 时按设计跳过——先构建让它们也跑
-      - name: Build
-        run: pnpm build
+      # electron 有两个测试文件在没有 electron/dist 时按设计跳过——先构建让它们也跑。
+      # 按工作区分两步、不走根目录的 pnpm build：根脚本是 NODE_OPTIONS=… pnpm -r build，
+      # 这种环境变量前缀写法只有 POSIX shell 认识，Windows 的 pwsh / cmd 下会报错
+      - name: Build renderer
+        run: pnpm --filter ./renderer build
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+
+      - name: Build electron
+        run: pnpm --filter ./electron build
 
       # 两个工作区的测试依次跑：根目录的 pnpm test 是并行的，
       # 核数少的机器上沙箱测试会超预算
@@ -70,7 +77,7 @@ jobs:
   windows:
     name: 类型检查 + 单测（Windows）
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -98,8 +105,16 @@ jobs:
       - name: Lint
         run: pnpm lint
 
-      - name: Build
-        run: pnpm build
+      # electron 有两个测试文件在没有 electron/dist 时按设计跳过——先构建让它们也跑。
+      # 按工作区分两步、不走根目录的 pnpm build：根脚本是 NODE_OPTIONS=… pnpm -r build，
+      # 这种环境变量前缀写法只有 POSIX shell 认识，Windows 的 pwsh / cmd 下会报错
+      - name: Build renderer
+        run: pnpm --filter ./renderer build
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+
+      - name: Build electron
+        run: pnpm --filter ./electron build
 
       - name: Test electron
         working-directory: electron
