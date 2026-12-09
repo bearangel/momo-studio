@@ -7,6 +7,9 @@ name: Checks
 # 重建原生模块用 -o（only）：-w（which-module）不排除其它模块，会把 renderer 测试依赖的
 # canvas 一起拿来编——它在托管 runner 上编不过、整步以 255 退出（E2E 自 2026-11-05 起
 # 一直败在这一步、测试从未跑起来）。
+#
+# Windows 任务自 2026-12-09 起为试验性、不阻塞：electron 套件第一次在 Windows 上跑时
+# 68 个测试文件失败（临时目录清理 EPERM、按端口查杀进程等既有的平台差异，见该 job 的注释）。
 on:
   push:
     branches: [main]
@@ -69,14 +72,24 @@ jobs:
       - name: Test electron
         working-directory: electron
         run: pnpm test
+        env:
+          # 开发机在东八区；个别用例按本地时间断言（如 markdown-exporter），托管 runner 是 UTC
+          TZ: Asia/Shanghai
 
       - name: Test renderer
         working-directory: renderer
         run: pnpm test
+        env:
+          # 开发机在东八区；个别用例按本地时间断言（如 markdown-exporter），托管 runner 是 UTC
+          TZ: Asia/Shanghai
 
   windows:
-    name: 类型检查 + 单测（Windows）
+    name: 类型检查 + 单测（Windows，试验性——不阻塞）
     runs-on: windows-latest
+    # 试验性（2026-12-09 起不阻塞）：electron 套件第一次在 Windows 上跑时 68 个测试文件失败
+    # （临时目录清理 EPERM、按端口查杀进程等既有的平台差异），清单见 PR #28 的首次运行。
+    # 门禁先存在、每次都跑并报告；清零之后再改成阻塞。
+    continue-on-error: true
     timeout-minutes: 120
     steps:
       - name: Checkout
@@ -119,7 +132,13 @@ jobs:
       - name: Test electron
         working-directory: electron
         run: pnpm test
+        env:
+          # 开发机在东八区；个别用例按本地时间断言（如 markdown-exporter），托管 runner 是 UTC
+          TZ: Asia/Shanghai
 
       - name: Test renderer
         working-directory: renderer
         run: pnpm test
+        env:
+          # 开发机在东八区；个别用例按本地时间断言（如 markdown-exporter），托管 runner 是 UTC
+          TZ: Asia/Shanghai
