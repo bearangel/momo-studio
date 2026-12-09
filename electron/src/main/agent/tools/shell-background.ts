@@ -260,7 +260,9 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext,
     bgId = newBgId();
     dir = bgLogDir(bgId);
     try {
-      fs.mkdirSync(dir);
+      // 日志是 agent 启动的服务的完整输出，可能带连接串 / 令牌——目录只给本用户进出。
+      // （Windows 忽略 mode：权限由 ACL 决定，这里不另行处理）
+      fs.mkdirSync(dir, { mode: 0o700 });
       break;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
@@ -295,12 +297,13 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext,
   const errPath = path.join(dir, 'err.log');
   // 两个日志文件以追加模式打开，把文件描述符当 stdio 传给子进程（设计 §6.3）：
   // 不建管道，child.stdout / child.stderr 是 null；spawn 之后父进程把自己的 fd 关掉。
+  // 权限 0o600：日志可能带敏感输出，只给本用户读写（Windows 忽略 mode）。
   // 第二个 openSync 抛错时把已开的第一个 fd 关掉、空目录删掉——运行时子进程常驻，
   // fd 泄漏会累积。
-  const outFd = fs.openSync(outPath, 'a');
+  const outFd = fs.openSync(outPath, 'a', 0o600);
   let errFd: number;
   try {
-    errFd = fs.openSync(errPath, 'a');
+    errFd = fs.openSync(errPath, 'a', 0o600);
   } catch (err) {
     try { fs.closeSync(outFd); } catch { /* 已关闭 */ }
     removeLogDir();

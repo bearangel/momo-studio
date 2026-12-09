@@ -90,6 +90,8 @@ export function resolvePluginDataDir(id: string): string {
  *  主进程的清扫现算同一路径、不调它——它会顺手建目录，而「目录不存在 → 返回 0 且不创建」是清扫的行为契约（设计附录 C14） */
 export function resolveBashBgDir(): string {
   const dir = path.join(resolveTmpDir(), 'bash-bg');
-  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  // 日志根目录只给本用户进出：下面的子目录 / 文件可能带连接串、令牌等敏感输出，
+  // 同组与其他用户连列名都不该有机会（Windows 忽略 mode）。
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   return dir;
 }

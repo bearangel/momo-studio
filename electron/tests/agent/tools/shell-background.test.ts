@@ -159,6 +159,8 @@ const itEacc =
   process.platform !== 'win32' && !(typeof process.getuid === 'function' && process.getuid() === 0)
     ? it
     : it.skip;
+/** POSIX 权限位断言只在有完整权限位的平台上成立（Windows 的 stat.mode 恒按 0666 / 0444 报） */
+const itPosix = process.platform === 'win32' ? it.skip : it;
 /** 与真实 rustup 失败同形的 stderr 签名（同 shell-tools.test.ts 的值） */
 const WRITE_BLOCKED_CMD = "echo 'error: could not write to ~/.rustup: Operation not permitted' >&2; exit 1";
 
@@ -251,6 +253,21 @@ describe('bash 显式后台（run_in_background: true）', () => {
     expect(typeof opts!.stdio?.[2]).toBe('number');
     await read(bgIdOf(r), 6000); // 等它结束，不留活进程
   }, 10_000);
+
+  itPosix('日志目录是 0700、out.log / err.log 是 0600（同组与其他用户不可读）', async () => {
+    // umask 很严时旧代码也会碰巧满足——固定成 022 才能分辨有没有传 mode
+    const prevUmask = process.umask(0o022);
+    try {
+      const r = await exec({ command: 'sleep 2', run_in_background: true });
+      const dir = bgLogDir(bgIdOf(r));
+      expect(fs.statSync(dir).mode & 0o077).toBe(0);
+      expect(fs.statSync(path.join(dir, 'out.log')).mode & 0o077).toBe(0);
+      expect(fs.statSync(path.join(dir, 'err.log')).mode & 0o077).toBe(0);
+      await read(bgIdOf(r), 6000); // 等它结束，不留活进程
+    } finally {
+      process.umask(prevUmask);
+    }
+  }, 15_000);
 
   it('握手窗口内启动进程退出且进程组为空 → 形态 A（带 stdout / stderr），不登记后台命令', async () => {
     const dirsBefore = fs.readdirSync(resolveBashBgDir()).length;
