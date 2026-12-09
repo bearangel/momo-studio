@@ -19,6 +19,9 @@
 //   5) fail_task 的回合级回执状态锁（派发链摘出任务看板 P1 设计稿 D12，Task 3
 //      评审修复）：复用本文件的 runTaskChatLoop harness——回合内调过 fail_task
 //      后回执按 failed 投递（终文非空也不再错报 completed），并断言真库落账
+//   6) 循环检测终止的回合级回执状态锁（设计 2026-12-09 §3.2）：同一个 harness
+//      ——回合被循环检测强制终止后回执按 failed 投递（终文非空也不再错报
+//      completed），正文带那句终止说明
 import { describe, it, expect, beforeEach, afterEach, vi, type MockInstance } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -898,5 +901,126 @@ describe('fail_task 的回合级回执状态锁（设计稿 D12）', () => {
     expect(toolResult.success).toBe(true);
     expect(getTask(task.id)!.status).toBe('failed');
     expect(getTask(task.id)!.errorMessage).toBe('依赖服务持续不可用');
+  });
+});
+
+describe('循环检测终止的回合级回执状态锁（设计 2026-12-09 §3.2）', () => {
+  // 与上方 fail_task describe 同形态：共用模块级 harness（makeConfig /
+  // makeContext / makeTaskConfig / stubMemoryProvider / sentIpc），此处重复装
+  // hook。走真实 runTaskChatLoop（mock LLM）：循环检测在 runChatLoop 内终止
+  // 回合并置 stats.loopTerminated，回执判定必须据此落 failed——否则被掐断的
+  // 子 agent 会向队长报「已完成」。
+  let exitSpy: MockInstance<typeof process.exit>;
+  const originalSend = process.send;
+
+  beforeEach(() => {
+    sentChunks.length = 0;
+    sentIpc.length = 0;
+    vi.mocked(createLLMProvider).mockReset();
+    __setMemoryProviderForTest(stubMemoryProvider);
+    process.send = ((
+      msg: unknown,
+      callback?: (err: Error | null) => void,
+    ): boolean => {
+      const m = msg as { type?: string };
+      if (m.type && ['start', 'thinking', 'text', 'tool_call', 'tool_result', 'end'].includes(m.type)) {
+        sentChunks.push(msg);
+      } else {
+        sentIpc.push(msg);
+      }
+      if (callback) callback(null);
+      return true;
+    }) as NonNullable<typeof process.send>;
+    exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => undefined as never);
+  });
+
+  afterEach(() => {
+    process.send = originalSend;
+    __resetMemoryProviderForTest();
+    exitSpy.mockRestore();
+  });
+
+  /** 从 sentIpc 里找 task_reply 内部事件信封（按 status 过滤——心跳是 in_progress） */
+  function findReplyEvent(status?: string):
+    | { eventType: string; content: Record<string, unknown> }
+    | undefined {
+    return sentIpc.find(
+      (m) =>
+        (m as { type?: string }).type === 'momo-internal-event' &&
+        (m as { eventType?: string }).eventType === 'io.momo-studio.task_reply' &&
+        (status === undefined ||
+          (m as { content?: { status?: string } }).content?.status === status),
+    ) as
+      | { eventType: string; content: Record<string, unknown> }
+      | undefined;
+  }
+
+  it('回合被循环检测强制终止（终文非空）→ task_reply status=failed、正文带终止说明，不再错报 completed', async () => {
+    // 真库 + 活动 run：与生产派发链同形态
+    const sess = insertSession({ workspaceId: 'ws1', title: '循环终止执行间', kind: 'task_execution' }).id;
+    const task = seedRunningTask(sess, 'dispatch');
+
+    // 三轮 LLM：每轮都发**完全相同**的一条无副作用工具调用（list_sessions：
+    // 只读，不写库、不发 chunk），toolCall.id 每轮不同、name 与 arguments 相同
+    // ——第 1、2 轮执行，第 3 轮在第 3 次执行前被循环检测强制终止。终文即那句
+    // 终止说明（非空）——正是缺陷路径：此前按终文非空错报 completed。
+    let llmRound = 0;
+    vi.mocked(createLLMProvider).mockReturnValue({
+      chat: vi.fn(),
+      chatStream: vi.fn(async function* (): AsyncGenerator<StreamDelta> {
+        llmRound += 1;
+        yield {
+          type: 'tool_use',
+          toolCall: {
+            id: `call-loop-${llmRound}`,
+            name: 'list_sessions',
+            arguments: {},
+          },
+        };
+        yield { type: 'done', finishReason: 'tool_use' };
+      }),
+    });
+
+    await runTaskChatLoop(
+      makeTaskConfig({
+        taskId: task.id,
+        streamSessionId: 'sub-sess-loop-guard',
+        dispatchContext: { fromAssignmentId: 'inst-pm', task_id: task.id },
+      }),
+      makeConfig(),
+      makeContext(),
+    );
+
+    // 回合确实被循环检测终止（前置条件——防用例在别处失败时误判）
+    const endChunk = sentChunks.find((c) => (c as StreamChunk).type === 'end') as unknown as {
+      finishReason: string;
+      error?: string;
+    };
+    expect(endChunk.finishReason).toBe('error');
+    expect(endChunk.error).toContain('回合已强制终止（防循环保护）');
+
+    // 前两轮的 list_sessions 真实执行成功（恰两条、success=true）——证明终止发生在
+    // 第 3 次执行之前，被终止前的两轮不是空转（回合级回执锁的前提事实）
+    const listSessionResults = sentChunks.filter(
+      (c) =>
+        (c as StreamChunk).type === 'tool_result' &&
+        (c as { toolName?: string }).toolName === 'list_sessions',
+    ) as Array<{ success?: boolean }>;
+    expect(listSessionResults).toHaveLength(2);
+    for (const r of listSessionResults) {
+      expect(r.success).toBe(true);
+    }
+
+    // 回执按失败投递
+    const evt = findReplyEvent('failed');
+    expect(evt).toBeDefined();
+    expect(evt!.eventType).toBe('io.momo-studio.task_reply');
+    expect(evt!.content.task_id).toBe(task.id);
+    expect(evt!.content.status).toBe('failed');
+    expect(evt!.content.reply_to).toBe('inst-pm');
+    // 正文带那句终止说明（三个出口共用同一句文案）
+    expect(evt!.content.body as string).toContain('回合已强制终止（防循环保护）');
+    // 不再错报 completed（缺陷行为正是这一条）
+    expect(findReplyEvent('completed')).toBeUndefined();
   });
 });

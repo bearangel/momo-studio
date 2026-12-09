@@ -851,6 +851,11 @@ export interface RunChatLoopStats {
   endChunkSent?: boolean;
   aborted?: boolean;
   /**
+   * 回合被循环检测强制终止（同名 + 同参数连续重复 MAX_DUPLICATE_TOOLS 次）——
+   * 收尾据此把派发回执判为 failed（设计 2026-12-09 §3.2）。
+   */
+  loopTerminated?: boolean;
+  /**
    * R3（2026-11-05）真实 token 遥测：本轮运行累计的 provider 上报 usage
    * （跨全部 LLM 轮次整数直加）。provider 未报 usage 时保持 undefined——
    * 下游（task-end / task_reply）不携带该字段，tasks.actual_tokens 保持 NULL。
@@ -1642,6 +1647,12 @@ export async function runChatLoop(
   // v1.5.6: 循环检测——记录最近工具调用，连续重复 N 次强制终止
   const recentToolCallSignatures: string[] = [];
   const MAX_DUPLICATE_TOOLS = 3;
+  /**
+   * 循环检测终止说明（设计 2026-12-09 §3.1）：结束信号的 error、返回文本、
+   * 派发回执正文三个出口共用同一句——阈值取 MAX_DUPLICATE_TOOLS，不另写一份。
+   */
+  const loopGuardNotice = (toolName: string): string =>
+    `检测到连续 ${MAX_DUPLICATE_TOOLS} 次重复调用 ${toolName}，回合已强制终止（防循环保护）`;
 
   // 任务回合对账门禁（spec 2026-09-28 §3.1）：本回合是否调用过宿主任务的闭合
   // 言语行为（complete_task / fail_task 且 taskId 参数指向 hostTaskId）——
@@ -2194,12 +2205,15 @@ export async function runChatLoop(
         const dupCount = recentToolCallSignatures.filter((s) => s === sig).length;
         if (dupCount >= MAX_DUPLICATE_TOOLS) {
           process.off('message', abortListener);
-          const finalText = buildFinalText(
-            `(检测到连续 ${MAX_DUPLICATE_TOOLS} 次重复操作 ${tc.name}，已强制终止防循环)`,
-          );
-          sendEndChunk({ type: 'end', streamSessionId, finishReason: 'stop' });
+          // 循环检测终止 = 失败的回合（设计 2026-12-09 §3.1）：结束信号从 stop 改
+          // 走 error 并带说明——界面、看板任务、派发回执沿现成的出错分支收尾，
+          // 不再把被强制掐断的一轮当成功。返回文本用 buildFinalText(说明, 说明)：
+          // 已积累正文在前、说明在后（此前正文非空时说明会被整个挤掉）。
+          const notice = loopGuardNotice(tc.name);
+          if (stats) stats.loopTerminated = true;
+          sendEndChunk({ type: 'end', streamSessionId, finishReason: 'error', error: notice });
           if (stats) stats.toolCallsUsed = toolCallCount;
-          return finalText;
+          return buildFinalText(notice, notice);
         }
       }
 
@@ -2354,7 +2368,13 @@ export async function runChatLoop(
         // === ③ dispatch 段：向后扫描极大连续 dispatch 段（spec §4.3 截断规则） ===
         // 段内逐位预检（原顺序）：重复检测截断 / 预算截断——被截断的成员不发 tool_call chip
         let segEnd = ti + 1;
-        let exitAfterSegment: { finishReason: 'stop' | 'budget_exhausted'; fallbackText: string } | null = null;
+        // exitAfterSegment 的三族出口：stop（无）/ budget_exhausted / error（循环检测
+        // 终止，设计 2026-12-09 §3.1）——error 在场即循环终止，收尾按失败回合走
+        let exitAfterSegment: {
+          finishReason: 'stop' | 'budget_exhausted' | 'error';
+          error?: string;
+          fallbackText: string;
+        } | null = null;
         while (segEnd < toolCalls.length && toolCalls[segEnd]!.name.startsWith('dispatch:')) {
           const next = toolCalls[segEnd]!;
           // 重复检测同串行路径（规则同源）：dispatch 段只会有 dispatch: 调用，
@@ -2367,10 +2387,8 @@ export async function runChatLoop(
             }
             const nextDup = recentToolCallSignatures.filter((s) => s === nextSig).length;
             if (nextDup >= MAX_DUPLICATE_TOOLS) {
-              exitAfterSegment = {
-                finishReason: 'stop',
-                fallbackText: `(检测到连续 ${MAX_DUPLICATE_TOOLS} 次重复操作 ${next.name}，已强制终止防循环)`,
-              };
+              const notice = loopGuardNotice(next.name);
+              exitAfterSegment = { finishReason: 'error', error: notice, fallbackText: notice };
               break;
             }
           }
@@ -2417,12 +2435,24 @@ export async function runChatLoop(
           toolCallCount++;
         }
 
-        // 段内截断（§4.3）：已执行成员的回执已发，按截断原因退出
+        // 段内截断（§4.3）：已执行成员的回执已发，按截断原因退出。
+        // 循环检测终止（error 在场）= 失败的回合（设计 2026-12-09 §3.1）：结束信号
+        // 带说明、回合打标记、终文把说明并进正文；预算截断那一支逐字不变。
         if (exitAfterSegment) {
           process.off('message', abortListener);
-          const finalText = buildFinalText(exitAfterSegment.fallbackText);
-          sendEndChunk({ type: 'end', streamSessionId, finishReason: exitAfterSegment.finishReason });
-          if (stats) stats.toolCallsUsed = toolCallCount;
+          const finalText = exitAfterSegment.error
+            ? buildFinalText(exitAfterSegment.fallbackText, exitAfterSegment.fallbackText)
+            : buildFinalText(exitAfterSegment.fallbackText);
+          sendEndChunk({
+            type: 'end',
+            streamSessionId,
+            finishReason: exitAfterSegment.finishReason,
+            ...(exitAfterSegment.error ? { error: exitAfterSegment.error } : {}),
+          });
+          if (stats) {
+            stats.toolCallsUsed = toolCallCount;
+            if (exitAfterSegment.error) stats.loopTerminated = true;
+          }
           return finalText;
         }
 
@@ -2908,14 +2938,16 @@ export async function runTaskChatLoop(
       // 失败回执（设计稿 D12）：回合内调过 fail_task → 回执按 failed 投递——
       // fail_task 是子 agent 的失败通道（任务行与 run 已落 failed），此前终文
       // 非空时回执错报 completed。判定序收敛到 dispatch-reply-status 单点
-      // 纯函数（判定表整体单测锁定）：adjudication 之后依次 failed/aborted →
-      // failed（含 minor-6 的 abort → failed 语义）、finalText → completed、
-      // 空终文兜底 failed。stats.aborted 为可选 boolean，`=== true` 归一
-      //（undefined → 未 abort，语义同旧三元的 falsy 分支）。
+      // 纯函数（判定表整体单测锁定）：adjudication 之后依次 failed/aborted/
+      // terminated → failed（含 minor-6 的 abort → failed 语义与 2026-12-09 的
+      // 循环检测终止 → failed 语义）、finalText → completed、空终文兜底 failed。
+      // stats.aborted / stats.loopTerminated 为可选 boolean，`=== true` 归一
+      //（undefined → 未命中，语义同旧三元的 falsy 分支）。
       const replyStatus = resolveDispatchReplyStatus({
         adjudication: roundAdjudication !== null,
         failed: roundTaskFailed,
         aborted: stats.aborted === true,
+        terminated: stats.loopTerminated === true,
         hasFinalText: finalText.length > 0,
       });
       const replyBody = roundAdjudication

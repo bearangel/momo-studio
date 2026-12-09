@@ -1,7 +1,7 @@
 // electron/tests/agent/dispatch-reply-status.test.ts
 //
 // 派发回执状态判定纯函数（设计稿 D12）测试：
-//   - 判定表（adjudication → needs_input 优先；failed/aborted → failed；
+//   - 判定表（adjudication → needs_input 优先；failed/aborted/terminated → failed；
 //     hasFinalText → completed；兜底 → failed；同回合既裁决又失败取 needs_input）
 //   - 接线锁（正则）：只锁 runtime-entry 的【传播点】——
 //     `ctx.signalTaskFailure ? { signalTaskFailure: … } : {}` 这一行展开形态
@@ -19,34 +19,44 @@ import { resolveDispatchReplyStatus } from '../../src/main/agent/dispatch-reply-
 describe('resolveDispatchReplyStatus', () => {
   it.each([
     [
-      { adjudication: true, failed: false, aborted: false, hasFinalText: true },
+      { adjudication: true, failed: false, aborted: false, terminated: false, hasFinalText: true },
       'needs_input',
     ],
     [
       // 同回合既裁决又失败：裁决优先（裁决通道优先于失败通道）
-      { adjudication: true, failed: true, aborted: false, hasFinalText: true },
+      { adjudication: true, failed: true, aborted: false, terminated: false, hasFinalText: true },
       'needs_input',
     ],
     [
       // 今天错报 completed 的那一行：回合内调过 fail_task（任务已落 failed），
       // 回执却因终文非空按 completed 投递——主 agent 收到「已完成」
-      { adjudication: false, failed: true, aborted: false, hasFinalText: true },
+      { adjudication: false, failed: true, aborted: false, terminated: false, hasFinalText: true },
       'failed',
     ],
     [
-      { adjudication: false, failed: true, aborted: true, hasFinalText: false },
+      { adjudication: false, failed: true, aborted: true, terminated: false, hasFinalText: false },
       'failed',
     ],
     [
-      { adjudication: false, failed: false, aborted: true, hasFinalText: true },
+      { adjudication: false, failed: false, aborted: true, terminated: false, hasFinalText: true },
       'failed',
     ],
     [
-      { adjudication: false, failed: false, aborted: false, hasFinalText: true },
+      // 2026-12-09 循环检测：回合被强制终止、终文非空——此前按终文非空错报 completed
+      { adjudication: false, failed: false, aborted: false, terminated: true, hasFinalText: true },
+      'failed',
+    ],
+    [
+      // 同回合既裁决又被循环检测终止：裁决优先（裁决通道优先于失败通道）
+      { adjudication: true, failed: false, aborted: false, terminated: true, hasFinalText: true },
+      'needs_input',
+    ],
+    [
+      { adjudication: false, failed: false, aborted: false, terminated: false, hasFinalText: true },
       'completed',
     ],
     [
-      { adjudication: false, failed: false, aborted: false, hasFinalText: false },
+      { adjudication: false, failed: false, aborted: false, terminated: false, hasFinalText: false },
       'failed',
     ],
   ] as const)('%o → %s', (input, expected) => {
