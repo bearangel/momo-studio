@@ -128,7 +128,7 @@ jobs:
 
       # 试验性（2026-12-09 起不阻塞）：electron 套件第一次在 Windows 上跑时 68 个测试文件失败
       # （临时目录清理 EPERM、按端口查杀进程等既有的平台差异），清单见 PR #28 的首次运行。
-      # 只放开两个测试步骤——Windows 上的类型检查 / lint / 构建仍然阻塞；清零之后去掉这两行 continue-on-error。
+      # 只放开两个测试步骤——Windows 上的类型检查 / lint / 构建仍然阻塞；清零之后去掉这两处 continue-on-error。
       - name: Test electron
         working-directory: electron
         run: pnpm test
