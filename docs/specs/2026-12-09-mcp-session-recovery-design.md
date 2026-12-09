@@ -154,6 +154,7 @@ if (!response.ok) {
 - 新增 `hasDueMcpDiscoveryRetry(config)`：同步判断有没有「登记了失败、仍在 `mcpNames` 里、退避已到期」的服务器。
 - 新增 `retryFailedMcpDiscovery(config)`：对这些服务器**并行**各请求一次 `mcp:listTools`。成功的转成工具定义返回并删登记；失败的走 `reportDiscoveryFailure`。永不抛错。
 - 新增 `mcpDiscoveryFailureOf(serverName)`：读最近一次错误文本（给 R15 用）。
+- 新增 `listMcpDiscoveryFailures()`：登记表服务器名的只读快照（给 R15 拒绝分支的线协议名反查用，真机验收 D2 后补）。
 - 测试钩子：复位登记表、注入时钟。
 
 **`electron/src/main/agent/runtime-entry.ts`**
@@ -213,7 +214,7 @@ if (!response.ok) {
 | B6 | 没有到期重试时零 IPC、同步返回；并发两个回合起点共用一次重试、工具只追加一次 | 同上 |
 | B7 | 接线锁：调用点早于 `taskConfig` / `runCtx` 的浅拷贝（晚于则红） | 同上 |
 | B8 | 停止闩：重试等待期间注入本流的 `abort` → 等待立即结束、闩被摘除、`runChatLoop` 发起首次模型请求时拿到的信号已中止、回合以「已中断」收尾；别的流的 `abort` 不触发 | 同上 |
-| B9 | R15：登记了失败的服务器被白名单拒绝 → 新文案；`deniedTools` 命中仍报「被禁止使用」；未登记的服务器文案不变 | 同上 |
+| B9 | R15：登记了失败的服务器被白名单拒绝 → 新文案；`deniedTools` 命中仍报「被禁止使用」；未登记的服务器文案不变；线协议名同样说明真实原因（B9d 直接给线协议名、B9e 经 `runTaskChatLoop` 真实链路、B9f 真机的连字符形状、B9g / B9h 归属精度）；编解码器本体的消毒出站与未知名透传由 W1 / W2（`llm-provider.test.ts`）锁 | 同上 |
 | B10 | 真实 fork dist 产物：启动发现失败 → 回合起点重试成功 → 该回合工具进模型工具表、失败提示被撤回；「第一回合没有、第二回合有」由进程内用例 B7 覆盖（同一 config / ctx 连跑两回合） | fork 级（取数前先构建 `electron/dist`） |
 
 **门禁**：typecheck、lint、两个 workspace 的全量测试（依次各跑一遍，核对汇总行文件数与用例数）。
@@ -232,6 +233,7 @@ if (!response.ok) {
 - 摘闩之后到 `runChatLoop` 注册 abort 监听器之间还有若干 `await`（读记忆等），这段窗口里点「停止」同样会丢消息、落到主进程 5 秒强杀——R16 只覆盖重试等待本身，不覆盖整段回合入口（与上一条中途补充的窗口同类）。
 - 每个请求各有 30 秒超时，恢复路径最多 4 个 POST。这是既有类别（首次连接本来就是最多 3 个），不是新增风险。
 - 「工具发现失败」提示只落库与日志，不在界面渲染（既有缺口：渲染层没有 `notice` 的消费者）。模型侧经 R15 的说明文案得知原因并被要求转告用户；界面呈现另立项。
+- R15 的线协议名前缀反查取**第一个**前缀命中的登记项（不是最长匹配）：服务器名前缀嵌套时（如登记了 `ms` 与 `ms_q`，`mcp_ms_q_x` 对两者都命中）归到先登记的那个——此时两个服务器的工具都同样不可用，只影响文案里写的服务器名，不影响白名单判定与工具可用性。
 
 ## 10. 文档联动
 
@@ -306,6 +308,6 @@ if (!response.ok) {
 | C3 | 设计 §8 的 B10 按实际落法收窄：真实 fork 用例锁的是「启动发现失败 → 回合起点重试成功 → 该回合工具进模型工具表、失败提示被撤回」单回合流程；「第一回合没有、第二回合有」由进程内用例 B7（同一 config / ctx 连跑两回合）覆盖。 |
 | C4 | fork 级锁与 CI：`describe.skipIf(!hasDist)` 让所有 fork 级锁在未构建 dist 时静默跳过。本分支基线（`073aca8e`）上只有打 `v*` 标签的 `build.yml`（先 test 后 build）；main 已于 2026-12-09 合入每次推送都跑的 `checks.yml`（`d4775be9`，先构建 `electron/dist` 再跑测试），本分支合入后推送 CI 上 fork 锁即生效。本地与全量取数一律先构建 dist，锁正常生效。与既有 `runtime-boot-handshake-fork.test.ts` 同一模式。 |
 | C5 | 任务 1–8 评审留下的 deferred minor 清单在 SDD 台账 `.superpowers/sdd/2026-12-09-mcp-session-recovery/progress.md`，由整分支评审统一裁定。 |
-| C6 | 真机验收 D2（任务 11 修复）：R15 的说明文案在真实链路上进不去——工具不在本回合工具表时 `ToolNameCodec.decode` 查不到映射、线协议名原样透传，模型调用的是消毒后的名字，原拒绝分支只认 `mcp:` 内部名。修复：`llm-provider.ts` 导出消毒规则单源 `toWireToolName`（`ToolNameCodec` 改用它）；`mcp-bridge.ts` 导出 `listMcpDiscoveryFailures`；`doExecuteTool` 的拒绝分支对登记了失败的服务器按同一规则反查线协议名前缀，文案逐字不变、`deniedTools` 的拒绝不变。回归锁 B9d（直接给线协议名）/ B9e（经 `runTaskChatLoop` → `runChatLoop` 真实链路）/ W1（消毒规则单源）。§6.2 R15 已就地补注。 |
+| C6 | 真机验收 D2（任务 11 修复）：R15 的说明文案在真实链路上进不去——工具不在本回合工具表时 `ToolNameCodec.decode` 查不到映射、线协议名原样透传，模型调用的是消毒后的名字，原拒绝分支只认 `mcp:` 内部名。修复：`llm-provider.ts` 导出消毒规则单源 `toWireToolName`（`ToolNameCodec` 改用它）；`mcp-bridge.ts` 导出 `listMcpDiscoveryFailures`；`doExecuteTool` 的拒绝分支对登记了失败的服务器按同一规则反查线协议名前缀，文案逐字不变、`deniedTools` 的拒绝不变。回归锁 B9d（直接给线协议名）/ B9e（经 `runTaskChatLoop` → `runChatLoop` 真实链路；provider 桩直接给出透传后的名字、不经编解码器——encode 表外兜底与 decode 透传两步由 W2 锁）/ W1（消毒规则单源）/ W2（编解码器透传两步）/ B9f（真机的连字符形状）/ B9g / B9h（归属精度）。§6.2 R15 已就地补注。 |
 | C7 | 真机验收 D1（任务 11 改准，不改代码）：「工具发现失败」提示只落库与日志（`message_events` 的 `status_change` 带 `notice` 与 `mcpDiscoveryFailed`），渲染层没有 `notice` 的消费者——既有缺口，不是本分支引入；设计 §7 与消费面矩阵原陈述（「渲染层只渲染通用 notice 文本」）不成立，已改准；界面呈现另立项、不在本分支范围。§3 G3、§7、§9 已就地加注。 |
 | C8 | 真机验收 O3（任务 11 改准）：快速会话的回合由 WarmPool 预热子进程服务，工具发现发生在预热子进程启动时（`agent.start` 时或上一回合进行中），不是每回合各做一次；启动发现失败的预热进程在它服务的第一个回合起点重试——真机 T3（重试仍失败，登记更新、提示照发）/ T4（重试成功，工具回到模型工具表、待发提示被撤回）实证。§9「一回合一进程……每回合重新发现」一句按此改准。 |
