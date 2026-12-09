@@ -6,6 +6,25 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 会话消息列表发送后白屏闪烁修复
+
+依据 spec `docs/specs/2026-12-09-message-list-loading-flash-design.md`（取舍一句话：**「会话列表刷新不是当前会话的消息加载——已有消息缓存时，后台刷新不得拆掉时间线」**）与 `docs/plans/2026-12-09-message-list-loading-flash.md`。分支 `fix/message-list-loading-flash`（起点 `13de77f5`）。
+
+### 问题
+
+生产环境跑过超大任务的会话里，每次发送消息消息区都会短暂白屏、随后整屏重建并伴随渲染延迟。根因：`MentionInput.handleSend` 发送成功后 `await loadSessions()` 刷新会话列表，`loadSessions` 把全局 `loading` 置真（`session.store.ts:330`），而 `MessageList` 只要 `loading` 为真就提前返回「加载中…」（`MessageList.tsx:273`），把整条消息时间线卸载；IPC 回包后从头挂载并全量重渲染。大会话把重建成本放大成可见的白屏与延迟。`RoomList` 已按 `loading && sessions.length === 0` 收窄，`MessageList` 没有。
+
+### 改动
+
+- `MessageList` 加载态判定改为 `loading && messages === undefined`（`9afbfe45`）：只有当前会话尚无消息缓存时才显示「加载中…」；已有消息时的会话列表刷新保持时间线挂载。首载 / 切到未访问会话的加载态不变；已加载的空会话显示「暂无消息」。
+- 回归锁（`f58369b0`、`50308dd8`）：`MessageList.test.tsx` 新增 4 个用例（后台刷新保持时间线、无缓存仍加载中、空会话不退回加载中、未选择会话优先）。红跑 2 failed / 40 passed；修复后 42/42；三种变异分别 2 / 1 / 3 failed。
+- 全量门禁：renderer 296 文件 / 4719 用例、electron 753 文件 / 8327 用例（10 条平台条件跳过）、typecheck / lint 0 错误；测试前后真实库 `~/.momo-studio/state.db*` 修改时间一致。
+- 真机验收（隔离实例 + 生产库一致性拷贝）：置顶触发的 `refreshSessionList → loadSessions` 与真实发送路径均未卸载列表（探针 `marked=true`、锚点 50→52、滚动位置保持）；切未访问会话仍出现「加载中…」。报告 `.omo/qa-reports/2026-12-09-message-list-loading-flash/report.md`（gitignored），5/5 pass。
+
+### 已知限制
+
+发送后的整表 `loadSessions` 仍然存在（方案 B 未做，留作独立性能优化）；本修复不改变超大会话自身的全量重渲染成本。
+
 ## [未发布] — 远程 MCP 会话恢复与回合起点补发现
 
 依据 spec `docs/specs/2026-12-09-mcp-session-recovery-design.md`（取舍一句话：**「带旧会话的 404 不是失败，是服务器说换张票再来——客户端按规范就地重建；启动时没发现到的工具不判死刑，常驻进程在下一回合开始时再找一次」**）与 `docs/plans/2026-12-09-mcp-session-recovery.md`。分支 `fix/mcp-session-recovery`（起点 `073aca8e`，已同步 main）；整分支评审修复波的代码与补锁提交 `1a05eb39` / `90a96ea6`，其后只有文档提交。最终全量门禁（修复波之后重取，两个 workspace 依次各跑一遍、先重建 `electron/dist`）：typecheck / lint 0 错误；electron 753 文件 / 8327 用例（8317 通过 / 10 条平台条件跳过）、renderer 296 文件 / 4715 用例；真实库 `~/.momo-studio/state.db*` 的修改时间全量前后一致。

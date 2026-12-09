@@ -1,7 +1,7 @@
 # 会话消息列表「发送后白屏闪烁」修复设计
 
 - 日期：2026-12-09
-- 状态：待批准（用户已选定方案 A）
+- 状态：已实施（用户 2026-12-09 批准方案 A）
 - 范围：renderer 单点条件修复 + 回归锁
 - 依据：`momo-debug-rules`（先复现后修复）、`momo-test-rules`（回归锁保真）、`momo-ui-preview-rules`（UI bug 修复不走预览门禁，事后截图）
 
@@ -87,3 +87,12 @@
 - 某条未知路径依赖「loading 期间清空消息区」——目前代码里没有这种消费；行为矩阵已列出。
 - 真正首载时 `messages === undefined` 的判定依赖 store 只在回包后写入该会话消息；与现状一致。
 - 本修复不解决大列表自身重渲染成本；若验收仍见发送时卡顿，另立虚拟化 / 性能议题。
+
+## 8. 实施记录（2026-12-09）
+
+- 实施提交：`f58369b0`（回归锁）、`9afbfe45`（条件修复）、`50308dd8`（mock 类型修正）；设计 / 计划提交 `458a364a`。
+- 回归锁：`MessageList.test.tsx` 新增 4 个用例。红跑 2 failed / 40 passed（旧条件卸载时间线）；修复后 42/42。
+- 变异证明：改回 `if (loading)` → 2 failed（用例 1、3）；改成消息数 === 0 → 1 failed（用例 3）；改成 `messages !== undefined` → 3 failed（用例 1、2、3）。每次还原后 `git status --porcelain` 干净。
+- 全量门禁：renderer 296 文件 / 4719 用例；electron 753 文件 / 8327 用例（10 条平台条件跳过）；typecheck / lint 0 错误；两个 workspace 运行前后 `~/.momo-studio/state.db*` 修改时间一致。
+- 真机验收（隔离实例 + 生产库一致性拷贝，报告 `.omo/qa-reports/2026-12-09-message-list-loading-flash/report.md`）：T1 置顶触发 `refreshSessionList` → `loadSessions` 时列表元素全程未卸载、锚点 50、滚动位置不变；T2 真实发送路径消息落库、列表元素未卸载、锚点 50→52；T3 切未访问会话仍出现「加载中…」（首载语义保留）。5/5 pass。
+- 遗留：方案 B（去掉发送后的整表 `loadSessions`，首条消息改名改为主进程广播 `session:listChanged`）未实施，留作独立性能优化；超大会话自身的全量重渲染成本仍是独立议题。
