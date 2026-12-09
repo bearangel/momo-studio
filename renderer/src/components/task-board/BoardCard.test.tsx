@@ -88,10 +88,13 @@ describe('BoardCard 基础渲染', () => {
 });
 
 // 2026-12-09 修复 F1（真机验收 D5）：184px 泳道里，进行中的任务标题被「进行中」+
-// 「待收尾」两枚不收缩的芯片挤成竖排。修法：头部可换行、标题 flex-auto（basis 取内容宽）、
-// 徽标组 ml-auto 换行后靠右。jsdom 量不了布局——这里锁类名契约，真实像素由真机验收量。
+// 「待收尾」两枚不收缩的芯片挤成竖排。修法：头部可换行、标题回到 basis 0 但带保底
+// 宽度（`flex-1 min-w-[88px]`）——单枚三字状态徽标（实测 52）时 88+6+52=146 ≤ 内容宽
+// 146，仍在同一行、标题长满剩余宽度（与改前的 flex-1 一致）；两枚芯片（实测 108）时
+// 88+6+108=202 > 146（232px 列 202 > 192），芯片换到第二行。
+// jsdom 量不了布局——这里锁类名契约，真实像素由静态复现 + 真机验收量。
 describe('BoardCard 头部换行（F1：徽标组放不下时换到标题下方）', () => {
-  it('头部 flex-wrap + gap-y-1；标题 flex-auto + min-w-0；徽标组 shrink-0 + ml-auto', () => {
+  it('头部 flex-wrap + gap-y-1；标题 flex-1 + min-w-[88px]（不是 flex-auto）；徽标组 shrink-0 + ml-auto', () => {
     render(
       <BoardCard
         task={{ ...base, status: 'in_progress', executionSessionId: 'sess-exec' }}
@@ -100,7 +103,9 @@ describe('BoardCard 头部换行（F1：徽标组放不下时换到标题下方�
       />,
     );
     const title = screen.getByText(/#T-001 · 任务A/);
-    expect(title).toHaveClass('min-w-0', 'flex-auto');
+    expect(title).toHaveClass('flex-1', 'min-w-[88px]');
+    // 真机验收 D1：flex-auto 的 basis 取 max-content，两字标题就会把单枚徽标挤到第二行
+    expect(title).not.toHaveClass('flex-auto');
     // 头部容器：放得下不换行、放不下换行（行间距 gap-y-1，列间距 gap-x-1.5 不变）
     const head = title.parentElement!;
     expect(head).toHaveClass('flex', 'flex-wrap', 'items-start', 'justify-between', 'gap-x-1.5', 'gap-y-1');
