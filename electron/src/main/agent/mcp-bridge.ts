@@ -4,8 +4,8 @@
 // MCP Host 运行在主进程，agent 子进程通过 process.send/on('message') 请求
 // 工具发现与调用，按随机 id 配对响应。工具名格式 mcp:<server>:<tool>。
 // 另登记 boot 以来的工具发现失败（2026-12-09 mcp-session-recovery：退避表
-// + 重试入口，回合起点由 runtime-entry 调用；R19 恢复成功发
-// mcp-discovery-recovered 让主进程撤回待发的失败提示）。
+// + 重试入口，回合起点由 runtime-entry 的 refreshFailedMcpDiscovery 调用；
+// R19 恢复成功发 mcp-discovery-recovered 让主进程撤回待发的失败提示）。
 
 import { randomUUID } from 'node:crypto';
 import type { LLMToolDef } from './llm-provider';
@@ -204,7 +204,7 @@ export function mcpDiscoveryFailureOf(mcpName: string): string | null {
  * 对到期的服务器并行各重试一次 mcp:listTools（设计 R10 / R11）：成功的删登记
  * 并发 {type:'mcp-discovery-recovered', serverName}（R19：主进程据此撤回待发的
  * 失败提示）；失败的走 reportDiscoveryFailure（与启动共用一条登记路径）。
- * 永不抛错；单飞由调用方（runtime-entry，下一任务接线）负责。
+ * 永不抛错；单飞由调用方（runtime-entry 的 refreshFailedMcpDiscovery）负责。
  */
 export async function retryFailedMcpDiscovery(
   config: McpDiscoveryRetryConfig,

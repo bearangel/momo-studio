@@ -89,7 +89,12 @@ import {
   type RebuiltSessionContext,
 } from './turn-reconstructor';
 import { MAX_IMAGES_PER_REQUEST } from '../im/context-expander';
-import { discoverMcpTools, requestMcpCall } from './mcp-bridge';
+import {
+  discoverMcpTools,
+  requestMcpCall,
+  hasDueMcpDiscoveryRetry,
+  retryFailedMcpDiscovery,
+} from './mcp-bridge';
 import { McpToolError } from '../mcp/types';
 import { buildTaskReply } from './dispatch';
 // v2（P1 Task 5）：内部事件桥——dispatch/task_reply/abort_dispatch 经 child IPC
@@ -713,6 +718,68 @@ export function unionDynamicToolNames(
     .filter((t) => !builtinNames.has(t.name))
     .map((t) => t.name);
   return [...new Set([...allowedTools, ...dynamic])];
+}
+
+/** 在途的回合起点补发现（设计 R17 单飞：并发的回合起点共用一次重试与一次合并） */
+let mcpRefreshInFlight: Promise<void> | null = null;
+
+/**
+ * 回合起点补发现（2026-12-09 mcp-session-recovery ·乙，设计 R9 / R10 / R12 / R17）：
+ * 启动时发现失败的 MCP server 由 mcp-bridge 按退避登记；本函数在每个回合起点
+ * 对到期的服务器重试一次，恢复出来的工具并入**启动时的** config 与 ctx
+ * （后续回合浅拷贝时自然继承）。任何情况下不抛错——补发现失败不阻塞回合。
+ *
+ * 单飞放在这里而非重试函数上（R17）：并发的回合起点若各自合并，会把同一批
+ * 工具往 ctx.tools 里追加两次；在途时后到者只等结果，不再发请求也不再合并。
+ * 没有到期的重试且没有在途刷新时同步返回（R10：零 IPC、零等待）。
+ */
+export async function refreshFailedMcpDiscovery(
+  config: RuntimeConfig,
+  ctx: RuntimeContext,
+): Promise<void> {
+  if (mcpRefreshInFlight !== null) {
+    await mcpRefreshInFlight;
+    return;
+  }
+  if (!hasDueMcpDiscoveryRetry(config)) return;
+
+  const refresh = (async (): Promise<void> => {
+    try {
+      const recovered = await retryFailedMcpDiscovery(config);
+      if (recovered.length === 0) return;
+      // R12：合并规则与启动发现同源——白名单经 unionDynamicToolNames（规则
+      // 单一来源在本文件），可见面经 filterVisibleToolDefs。两者都换新数组、
+      // 不就地改：并发回合里已经在跑的回合手里的旧数组不受影响。
+      config.allowedTools = unionDynamicToolNames(
+        config.allowedTools,
+        recovered,
+        new Set(getAllToolDefs(ctx.toolModules).map((t) => t.name)),
+      );
+      const alreadyVisible = new Set(ctx.tools.map((t) => t.name));
+      const additions = filterVisibleToolDefs(
+        recovered,
+        config.allowedTools,
+        config.deniedTools,
+      ).filter((t) => !alreadyVisible.has(t.name));
+      if (additions.length > 0) ctx.tools = [...ctx.tools, ...additions];
+    } catch (err) {
+      // R9：重试通道异常只留一行 stderr——登记与退避由 mcp-bridge 维护，
+      // 下一回合照常再试
+      const msg = err instanceof Error ? err.message : String(err);
+      process.stderr.write(`MCP 工具发现回合起点重试失败（已跳过）: ${msg}\n`);
+    }
+  })();
+  mcpRefreshInFlight = refresh;
+  try {
+    await refresh;
+  } finally {
+    mcpRefreshInFlight = null;
+  }
+}
+
+/** 测试钩子：清空在途刷新（与 __resetMcpDiscoveryStateForTest 配套使用） */
+export function __resetMcpRefreshForTest(): void {
+  mcpRefreshInFlight = null;
 }
 
 /**
@@ -2784,6 +2851,12 @@ export async function runTaskChatLoop(
   // tests/agent/cycle-turn-start.test.ts「runTaskChatLoop 接线锁」两用例——
   // 应用点晚于首次 LLM 请求则红。
   applyCycleCtxFromTaskConfig(cfg);
+
+  // 2026-12-09 mcp-session-recovery ·乙（设计 R9 / R10 / R12 / R17）：回合起点
+  // 补做启动时失败的 MCP 工具发现——恢复出来的工具并入启动时的 config / ctx。
+  // 必须早于下方 taskConfig / runCtx 的浅拷贝，本回合才用得上；接线锁：
+  // tests/agent/mcp-turn-start-refresh.test.ts「B7」——晚于浅拷贝则红。
+  await refreshFailedMcpDiscovery(config, ctx);
 
   // 1. 构造 task-driven 专用的 RuntimeConfig：
   //    - currentTaskId：taskId 非空时设置（runChatLoop 据此向 MemoryProvider 拉 task 上下文注入 system prompt）

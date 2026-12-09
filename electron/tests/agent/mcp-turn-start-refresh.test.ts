@@ -1,0 +1,446 @@
+// electron/tests/agent/mcp-turn-start-refresh.test.ts
+//
+// 2026-12-09 mcp-session-recovery · 乙（设计 R9 / R10 / R12 / R17、§6.2）：
+// 常驻 runtime 在回合起点补做启动时失败的 MCP 工具发现——恢复出来的工具按与
+// 启动发现**同源**的规则并入白名单（unionDynamicToolNames）与模型可见面
+// （filterVisibleToolDefs），且必须早于 runTaskChatLoop 的 taskConfig / runCtx
+// 浅拷贝（否则本回合用不上）。
+//   B5 合并：白名单并入 / deniedTools 通配仍过滤 / ctx.tools 追加 / 换新数组
+//   B6a 零开销：没有到期的重试时零 IPC、同步返回
+//   B6b 单飞：并发回合起点共用一次重试与一次合并，工具只追加一次
+//   B7 接线锁：真实 runTaskChatLoop——首次模型请求的 tools 含恢复工具、
+//      工具调用不被白名单拒绝；同一个 config / ctx 连跑两个回合都成立
+//
+// fixture 保真度（momo-test-rules）：真实的 discoverMcpTools /
+// retryFailedMcpDiscovery / refreshFailedMcpDiscovery / runTaskChatLoop；
+// mock 只落进程边界（process.send 记录桩 + child-ipc-sim 应答）、electron、
+// LLM provider 与 MemoryProvider（照抄 cycle-turn-start.test.ts 的接线锁一组）。
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+
+// mock electron：stream-relay 的 BrowserWindow 推送在测试环境静默降级
+vi.mock('electron', () => ({
+  BrowserWindow: {
+    getAllWindows: () => [{ isDestroyed: () => false, webContents: { send: vi.fn() } }],
+  },
+  ipcMain: { handle: vi.fn(), on: vi.fn() },
+}));
+
+// 必须在 import runtime-entry 之前 mock llm-provider（vi.mock 会被 hoist）
+vi.mock('../../src/main/agent/llm-provider', () => ({
+  createLLMProvider: vi.fn(),
+}));
+
+import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
+import {
+  runTaskChatLoop,
+  refreshFailedMcpDiscovery,
+  __resetMcpRefreshForTest,
+  type RuntimeContext,
+} from '../../src/main/agent/runtime-entry';
+import {
+  discoverMcpTools,
+  mcpDiscoveryFailureOf,
+  __resetMcpDiscoveryStateForTest,
+} from '../../src/main/agent/mcp-bridge';
+import { createLLMProvider } from '../../src/main/agent/llm-provider';
+import type { StreamDelta } from '../../src/main/agent/llm-provider';
+import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
+import type { WorkspaceFS } from '../../src/main/files/workspace-fs';
+import type { McpToolInfo } from '../../src/main/mcp/types';
+import { buildToolRegistry } from '../../src/main/agent/tools';
+import {
+  __setMemoryProviderForTest,
+  __resetMemoryProviderForTest,
+  type MemoryProvider,
+} from '../../src/main/memory';
+import { emitChildIpcMessage } from './child-ipc-sim';
+
+// === 进程边界记录桩 ===
+
+/** 子进程 → 主进程的 IPC 消息（只关心 type / id / mcpName） */
+interface IpcMessage {
+  type?: string;
+  id?: string;
+  mcpName?: string;
+  [key: string]: unknown;
+}
+
+/** process.send 记录：每个用例重新赋值（不就地清空，便于持有快照） */
+let sentMessages: IpcMessage[] = [];
+
+interface ChildIpcStubOptions {
+  /** mcp:listTools 的应答；返回 error 或 tools 二者其一 */
+  listTools: (msg: IpcMessage) => { error: string } | { tools: McpToolInfo[] };
+  /** mcp:callTool 的应答（缺省不应答） */
+  callTool?: (msg: IpcMessage) => { result: string; isError: boolean };
+}
+
+/**
+ * 安装 process.send 记录桩：记录每条下行消息，并对 MCP 两个通道经
+ * emitChildIpcMessage 同步应答（生产由主进程应答，这里是进程边界 mock）。
+ */
+function installChildIpcStub(opts: ChildIpcStubOptions): void {
+  sentMessages = [];
+  const stub = (msg: IpcMessage): boolean => {
+    sentMessages.push(msg);
+    if (msg.type === 'mcp:listTools') {
+      emitChildIpcMessage({ id: msg.id, ...opts.listTools(msg) });
+    } else if (msg.type === 'mcp:callTool' && opts.callTool) {
+      emitChildIpcMessage({ id: msg.id, ...opts.callTool(msg) });
+    }
+    return true;
+  };
+  process.send = stub as unknown as NonNullable<typeof process.send>;
+}
+
+/** 本用例里发出的 mcp:listTools 请求 */
+function listToolsRequests(): IpcMessage[] {
+  return sentMessages.filter((m) => m.type === 'mcp:listTools');
+}
+
+/** 模拟的 MCP server 工具面（工具名在 LLM 面是 mcp:ms:query） */
+const MS_TOOLS: McpToolInfo[] = [
+  { name: 'query', description: '查询', inputSchema: { type: 'object', properties: {} } },
+];
+
+const originalSend = process.send;
+const originalRuntimeChild = process.env.MOMO_RUNTIME_CHILD;
+
+// === 共享夹具（cycle-turn-start.test.ts 同款） ===
+
+const tmpRoot = path.join(
+  os.tmpdir(),
+  `ap-mcp-turn-start-${Date.now()}-${Math.random().toString(36).slice(2)}`,
+);
+
+/** beforeEach seed 的会话 id（insertSession 自生成 uuid，测试体经此引用） */
+let sessChatId = '';
+
+/** seed agent 定义 + workspace 成员行（session_members 的外键目标） */
+function seedAgentInstance(instanceId: string): void {
+  const db = getDb();
+  db.prepare(
+    `INSERT INTO agent_definitions
+       (id, name, slug, version, runtime, system_prompt, default_tools, default_mcps,
+        default_skills, source, description, icon_emoji, model_provider_id, model_name, task_driven)
+     VALUES (?, ?, ?, '1.0.0', 'declarative', 'p', '[]', '[]', '[]', 'custom', '', '🤖', 'prov-1', 'm', 1)`,
+  ).run(instanceId, instanceId, instanceId);
+  db.prepare(
+    `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
+     VALUES (?, 'ws', ?, ?)`,
+  ).run(instanceId, instanceId, `agent-${instanceId}`);
+}
+
+let restoreStderr: (() => void) | undefined;
+
+beforeEach(() => {
+  // 真实实现会写 stderr 的「发现失败（已跳过）」行——测试输出保持干净
+  const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  restoreStderr = () => stderrSpy.mockRestore();
+
+  fs.mkdirSync(tmpRoot, { recursive: true });
+  process.env.AP_USER_DATA_DIR = tmpRoot;
+  runMigrations();
+  const db = getDb();
+  db.prepare(
+    `INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES ('ws', 'T', '/tmp', '@o')`,
+  ).run();
+  seedAgentInstance('inst-pm');
+  const sess = insertSession({ workspaceId: 'ws', title: 'mcp-turn-start' });
+  addSessionMember(sess.id, 'inst-pm', true);
+  sessChatId = sess.id;
+
+  __resetMcpDiscoveryStateForTest();
+  __resetMcpRefreshForTest();
+});
+
+afterEach(() => {
+  __resetMcpDiscoveryStateForTest();
+  __resetMcpRefreshForTest();
+  __resetMemoryProviderForTest();
+  vi.useRealTimers();
+  process.send = originalSend;
+  if (originalRuntimeChild === undefined) delete process.env.MOMO_RUNTIME_CHILD;
+  else process.env.MOMO_RUNTIME_CHILD = originalRuntimeChild;
+  closeDb();
+  fs.rmSync(tmpRoot, { recursive: true, force: true });
+  delete process.env.AP_USER_DATA_DIR;
+  restoreStderr?.();
+});
+
+function makeRunConfig(overrides: Partial<RuntimeConfig> = {}): RuntimeConfig {
+  return {
+    agentAssignmentId: 'inst-pm',
+    agentUserId: 'agent-inst-pm',
+    systemPrompt: 'x',
+    modelName: 'm',
+    llmApiKey: 'k',
+    workspaceDir: '/tmp',
+    workspaceId: 'ws',
+    role: 'main',
+    subAgents: [],
+    skills: [],
+    mcpNames: [],
+    allowedTools: [],
+    deniedTools: [],
+    isLeader: true,
+    devMode: false,
+    maxToolCalls: 10,
+    contextWindow: 0,
+    outputTokens: 0,
+    ...overrides,
+  };
+}
+
+function makeRunContext(overrides: Partial<RuntimeContext> = {}): RuntimeContext {
+  const mockWsFs = {
+    readFile: vi.fn().mockResolvedValue(Buffer.from('')),
+    writeFile: vi.fn().mockResolvedValue(undefined),
+    listDir: vi.fn().mockResolvedValue([]),
+  } as unknown as WorkspaceFS;
+  const mockSkillRegistry = {
+    list: () => [],
+    getIndex: () => '',
+  } as unknown as RuntimeContext['skillRegistry'];
+  return {
+    wsFs: mockWsFs,
+    skillRegistry: mockSkillRegistry,
+    tools: [],
+    systemPrompt: 'You are a helpful assistant.',
+    workspaceId: 'ws',
+    workspaceDir: '/tmp/test',
+    creatorUserId: '@owner:test',
+    roomId: sessChatId,
+    streamSessionId: 'test-session',
+    sendStreamChunk: () => {},
+    toolModules: buildToolRegistry({
+      wsFs: mockWsFs,
+      workspaceId: 'ws',
+      workspaceDir: '/tmp/test',
+      creatorUserId: '@owner:test',
+      skillRegistry: mockSkillRegistry,
+      streamSessionId: 'test-session',
+      roomId: sessChatId,
+      sendStreamChunk: () => {},
+      permissionConfig: { allowedTools: [], deniedTools: [] },
+    }),
+    ...overrides,
+  };
+}
+
+// ══════════════════════════════════════════════════════════════════════════
+// B5 / B6：refreshFailedMcpDiscovery（合并、零开销、单飞）
+// ══════════════════════════════════════════════════════════════════════════
+
+describe('refreshFailedMcpDiscovery（回合起点补发现）', () => {
+  it('B5 合并：白名单并入、ctx.tools 追加、两者都换新数组（旧引用内容不变）', async () => {
+    let listToolsCalls = 0;
+    installChildIpcStub({
+      listTools: () => {
+        listToolsCalls += 1;
+        // 第一次（启动发现）失败；第二次（回合起点重试）成功
+        return listToolsCalls === 1 ? { error: '连接被拒绝' } : { tools: MS_TOOLS };
+      },
+    });
+
+    const config = makeRunConfig({ mcpNames: ['ms'], allowedTools: ['read_file'] });
+    const ctx = makeRunContext();
+    expect(await discoverMcpTools(config)).toEqual([]);
+    expect(mcpDiscoveryFailureOf('ms')).toBe('连接被拒绝');
+
+    // 调用前留的旧引用（并发回合手里的数组）——合并必须换新数组
+    const oldAllowedTools = config.allowedTools;
+    const oldCtxTools = ctx.tools;
+
+    await refreshFailedMcpDiscovery(config, ctx);
+
+    expect(config.allowedTools).toEqual(['read_file', 'mcp:ms:query']);
+    expect(config.allowedTools).not.toBe(oldAllowedTools);
+    expect(oldAllowedTools).toEqual(['read_file']);
+
+    expect(ctx.tools.map((t) => t.name)).toContain('mcp:ms:query');
+    expect(ctx.tools).not.toBe(oldCtxTools);
+    expect(oldCtxTools).toEqual([]);
+
+    // 恢复成功删登记（下一回合零开销）
+    expect(mcpDiscoveryFailureOf('ms')).toBeNull();
+  });
+
+  it('B5 deniedTools 通配：白名单并入，但可见面仍被过滤掉（不进 ctx.tools）', async () => {
+    let listToolsCalls = 0;
+    installChildIpcStub({
+      listTools: () => {
+        listToolsCalls += 1;
+        return listToolsCalls === 1 ? { error: '连接被拒绝' } : { tools: MS_TOOLS };
+      },
+    });
+
+    const config = makeRunConfig({
+      mcpNames: ['ms'],
+      allowedTools: ['read_file'],
+      deniedTools: ['mcp:ms:*'],
+    });
+    const ctx = makeRunContext();
+    await discoverMcpTools(config);
+    const oldCtxTools = ctx.tools;
+
+    await refreshFailedMcpDiscovery(config, ctx);
+
+    // 白名单并入与 denied 无关（unionDynamicToolNames 不看 denied）
+    expect(config.allowedTools).toEqual(['read_file', 'mcp:ms:query']);
+    // 可见面按 denied 过滤——工具不进模型可见面
+    expect(ctx.tools.map((t) => t.name)).not.toContain('mcp:ms:query');
+    expect(oldCtxTools).toEqual([]);
+  });
+
+  it('B6a 零开销：没有登记失败时零 IPC、同步返回', async () => {
+    installChildIpcStub({ listTools: () => ({ tools: MS_TOOLS }) });
+    const config = makeRunConfig({ mcpNames: ['ms'], allowedTools: ['read_file'] });
+    const ctx = makeRunContext();
+
+    await refreshFailedMcpDiscovery(config, ctx);
+
+    expect(listToolsRequests()).toHaveLength(0);
+    expect(config.allowedTools).toEqual(['read_file']);
+    expect(ctx.tools).toEqual([]);
+  });
+
+  it('B6b 单飞：并发两次只发一条 mcp:listTools，工具只追加一次', async () => {
+    let listToolsCalls = 0;
+    installChildIpcStub({
+      listTools: () => {
+        listToolsCalls += 1;
+        return listToolsCalls === 1 ? { error: '连接被拒绝' } : { tools: MS_TOOLS };
+      },
+    });
+
+    const config = makeRunConfig({ mcpNames: ['ms'], allowedTools: ['read_file'] });
+    const ctx = makeRunContext();
+    await discoverMcpTools(config); // 启动失败登记
+    // 之后只数回合起点的重试请求
+    sentMessages = [];
+
+    const first = refreshFailedMcpDiscovery(config, ctx);
+    const second = refreshFailedMcpDiscovery(config, ctx);
+    await Promise.all([first, second]);
+
+    expect(listToolsRequests()).toHaveLength(1);
+    expect(ctx.tools.filter((t) => t.name === 'mcp:ms:query')).toHaveLength(1);
+    expect(config.allowedTools.filter((n) => n === 'mcp:ms:query')).toHaveLength(1);
+  });
+});
+
+// ══════════════════════════════════════════════════════════════════════════
+// B7 接线锁：真实 runTaskChatLoop，恢复的工具进入首次模型请求与工具执行
+// ══════════════════════════════════════════════════════════════════════════
+
+const stubMemoryProvider: MemoryProvider = {
+  getTaskContext: async () => null,
+  getConversationContext: async () => ({ messages: [] }),
+  getAgentContext: async () => ({ preferences: [], learnedPatterns: [] }),
+  getUserContext: async () => ({ preferences: [] }),
+  getWorkspaceContext: async () => null,
+  getPinnedContext: async () => ({ hint: '', truncatedCount: 0, pinnedIds: [] }),
+  searchMemories: async () => {
+    throw new Error('测试 stub 不落库');
+  },
+  saveMemory: async () => {
+    throw new Error('测试 stub 不落库');
+  },
+  deleteMemory: async () => {
+    throw new Error('测试 stub 不落库');
+  },
+};
+
+describe('runTaskChatLoop 接线锁（回合起点补发现早于浅拷贝）', () => {
+  beforeEach(() => {
+    // 子进程哨兵：sendStreamChunk / 审计上报才会真正经 process.send 发出
+    process.env.MOMO_RUNTIME_CHILD = '1';
+    vi.useFakeTimers();
+    vi.mocked(createLLMProvider).mockReset();
+    __setMemoryProviderForTest(stubMemoryProvider);
+  });
+
+  it('B7：恢复的工具进入首次模型请求、mcp:callTool 不被白名单拒绝；两回合都成立', async () => {
+    let listToolsCalls = 0;
+    installChildIpcStub({
+      listTools: () => {
+        listToolsCalls += 1;
+        return listToolsCalls === 1 ? { error: '连接被拒绝' } : { tools: MS_TOOLS };
+      },
+      callTool: () => ({ result: 'ok', isError: false }),
+    });
+
+    const config = makeRunConfig({ mcpNames: ['ms'], allowedTools: ['read_file'] });
+    const ctx = makeRunContext();
+    await discoverMcpTools(config); // 启动发现失败 → 登记（回合起点退避到期立即重试）
+
+    // chatStream：每回合首次请求断言模型可见面含恢复工具并触发一次工具调用；
+    // 之后的请求正常收尾。callInTurn 每回合复位。
+    let callInTurn = 0;
+    const firstRequestToolNames: string[][] = [];
+    vi.mocked(createLLMProvider).mockReturnValue({
+      chat: vi.fn(),
+      chatStream: vi.fn(async function* (
+        _messages: unknown,
+        tools: Array<{ name: string }> | undefined,
+      ): AsyncGenerator<StreamDelta> {
+        callInTurn += 1;
+        if (callInTurn === 1) {
+          firstRequestToolNames.push((tools ?? []).map((t) => t.name));
+          yield {
+            type: 'tool_use',
+            toolCall: { id: 'c1', name: 'mcp:ms:query', arguments: {} },
+          };
+          yield { type: 'done', finishReason: 'tool_use' };
+        } else {
+          yield { type: 'text', content: '已查询' };
+          yield { type: 'done', finishReason: 'stop' };
+        }
+      }),
+    });
+
+    const runTurn = async (streamSessionId: string): Promise<void> => {
+      callInTurn = 0;
+      const turn = runTaskChatLoop(
+        {
+          type: 'task-config',
+          taskId: null,
+          executionSessionId: sessChatId,
+          body: '查询一下',
+          streamSessionId,
+        },
+        config,
+        ctx,
+      );
+      // 冲刷真实 IO 轮次（ensureSandboxProbed 的 spawn 探测）
+      await vi.advanceTimersByTimeAsync(500);
+      await turn;
+    };
+
+    await runTurn('ss-mcp-turn-1');
+    await runTurn('ss-mcp-turn-2');
+
+    // ① 两回合的首次模型请求都看得到恢复出来的工具（接线点早于浅拷贝）
+    expect(firstRequestToolNames).toHaveLength(2);
+    expect(firstRequestToolNames[0]).toContain('mcp:ms:query');
+    expect(firstRequestToolNames[1]).toContain('mcp:ms:query');
+
+    // ② 两回合的工具调用都真正执行成功（白名单已并入，不是「不在允许列表中」）
+    const toolResults = sentMessages.filter((m) => m.type === 'tool_result');
+    expect(toolResults).toHaveLength(2);
+    for (const result of toolResults) {
+      expect(result.success).toBe(true);
+      expect(String(result.result)).not.toContain('不在允许列表中');
+    }
+
+    // ③ 启动失败只重试一次：第一回合起点一条 mcp:listTools，第二回合零 IPC
+    expect(listToolsRequests()).toHaveLength(2); // 1 次启动 + 1 次回合起点重试
+    const callToolRequests = sentMessages.filter((m) => m.type === 'mcp:callTool');
+    expect(callToolRequests).toHaveLength(2);
+  });
+});
