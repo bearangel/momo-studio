@@ -131,12 +131,16 @@ export function BoardCard({ task, selected, onClick, groupChip }: BoardCardProps
           selected ? 'border-focus' : 'border-subtle'
         }`}
       >
-      <div className="flex items-start justify-between gap-1.5">
-        <span className="min-w-0 flex-1 text-xs font-medium leading-relaxed text-primary">
+      {/* 头部可换行（F1，2026-12-09）：标题 flex-auto（basis 取内容宽）——放得下时
+          标题占满剩余宽度、徽标组仍在一行；放不下时徽标组换到标题下方并靠右（ml-auto）。
+          旧实现标题 flex-1（basis 0）永远不触发换行，两枚芯片把 184px 泳道里的标题
+          挤成竖排。行间距 gap-y-1；列间距保持改前的 gap-x-1.5 */}
+      <div className="flex flex-wrap items-start justify-between gap-x-1.5 gap-y-1">
+        <span className="min-w-0 flex-auto text-xs font-medium leading-relaxed text-primary">
           {priorityLabel && <span className="mr-0.5 text-status-warning">[{priorityLabel}]</span>}
           #{task.id.slice(0, 6)} · {task.title}
         </span>
-        <span className="flex shrink-0 items-center gap-1">
+        <span className="ml-auto flex shrink-0 items-center gap-1">
           {task.pinnedAt !== null && (
             <Pin
               size={12}
