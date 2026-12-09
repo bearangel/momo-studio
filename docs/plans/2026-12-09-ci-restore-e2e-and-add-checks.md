@@ -193,5 +193,6 @@ git commit -m "ci: 重建原生模块只编 better-sqlite3 与 keytar（修好�
 - **修订二**：`timeout-minutes` macOS 60 → **90**、Windows 90 → **120**（托管 runner 核数少，构建 + 两套全量测试的时长没有先例；公开仓库的标准 runner 不计费，上限放宽只防挂死）。
 - **修订三（2026-12-09 首次运行后）**：两个 job 的「Test electron」「Test renderer」步骤设 `TZ: Asia/Shanghai`。首次运行 macOS 上唯一的失败是时区依赖的用例——`tests/im/markdown-exporter.test.ts` 的断言写死了本地时间，托管 runner 是 UTC、开发机在东八区。**不在本分支改测试文件**，用环境变量让 runner 与开发机同一时区（Windows 同样设置，保持两个 job 写法一致）。
 - **修订四（2026-12-09 首次运行后）**：Windows job 加 `continue-on-error: true`，名字标注「试验性——不阻塞」。首次运行 Windows 上 68 个测试文件失败、668 个通过——electron 套件第一次在 Windows 上跑，失败源于既有的平台差异（临时目录清理 `EPERM`、按端口查杀进程等）。门禁先存在、每次都跑并报告；清零是独立的后续事项，清零之后再改成阻塞。
+- **更正（定点复审后）**：`continue-on-error` 从 job 级收窄到 `windows` job 的两个测试步骤——job 级会让 Windows 上的类型检查 / lint / 构建失败也一并放行；job 名改为「类型检查 + 单测（Windows，单测试验性——不阻塞）」。
 - **首次运行结果（2026-12-09，PR #28）**：`Checks`——两个 job 的重建、类型检查、lint、两步构建全部通过；macOS 的 electron 套件 738 个文件里 1 个失败（上述时区用例）；Windows 的 electron 套件 68 个文件失败（上述平台差异）。`E2E`——重建通过（`-o` 生效，不再是 255 退出），16 过 / 5 败，5 条失败是用例过时（另案修）。
 - 不改：e2e.yml 新注释与 checks.yml 头注释措辞不必逐字相同；`-o` 在本仓 pin 的 `@electron/rebuild` 版本上可用（控制者已在本机的同版本上实跑确认，见台账）。
