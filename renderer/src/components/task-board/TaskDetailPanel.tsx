@@ -446,9 +446,11 @@ export function TaskDetailPanel({ taskId, onClose }: TaskDetailPanelProps) {
       </div>
       <div className="flex-1 p-4 text-sm space-y-3">
         <div>
-          {/* CONTRACT #25 头部形态：主行「#T-{id} {任务名}」13.5px/600；副标行
-              11px tertiary「→ 节点 · 工作站」仅 out 行渲染（本地任务整行不渲染） */}
-          <div className="text-[13.5px] font-semibold text-primary">#T-{task.id} {task.title}</div>
+          {/* CONTRACT #25 头部形态：主行「#{id} {任务名}」13.5px/600；副标行
+              11px tertiary「→ 节点 · 工作站」仅 out 行渲染（本地任务整行不渲染）。
+              任务 id 本身已带 `T-` 前缀（T-001），模板不再另写 `#T-`——否则显示成
+              「#T-T-001」（与同文件顶栏、看板卡片的 `#{id}` 同形） */}
+          <div className="text-[13.5px] font-semibold text-primary">#{task.id} {task.title}</div>
           {task.delegationRole === 'out' && routeSegments.length > 0 && (
             <div data-testid="task-route-line" className="mt-0.5 flex items-center gap-2 text-[11px] text-tertiary">
               <span>→ {routeSegments.join(' · ')}</span>

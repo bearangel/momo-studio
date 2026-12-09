@@ -568,7 +568,7 @@ describe('TaskDetailPanel 待收尾徽标与催收尾按钮（spec §3.5/§3.6�
         makeTask({ status: 'in_progress', archivedAt: 1700000000000 }),
       );
       render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
-      await screen.findByText('#T-task-1 示例任务');
+      await screen.findByText('#task-1 示例任务');
 
       expect(screen.getByText('已归档 · 只读')).toBeInTheDocument();
       expect(screen.getByText('归档时间')).toBeInTheDocument();
@@ -601,7 +601,7 @@ describe('TaskDetailPanel 待收尾徽标与催收尾按钮（spec §3.5/§3.6�
       // get 永不 resolve：证明首帧内容完全来自 store 命中行，而非 IPC 返回
       mockApi.task.get.mockReturnValue(new Promise(() => {}) as ReturnType<typeof mockApi.task.get>);
       render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
-      expect(screen.getByText('#T-task-1 示例任务')).toBeInTheDocument();
+      expect(screen.getByText('#task-1 示例任务')).toBeInTheDocument();
       expect(screen.queryByText('加载中...')).not.toBeInTheDocument();
     });
 
@@ -615,7 +615,7 @@ describe('TaskDetailPanel 待收尾徽标与催收尾按钮（spec §3.5/§3.6�
       render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
       expect(screen.getByText('加载中...')).toBeInTheDocument();
       resolveGet(makeTask({ status: 'draft' }));
-      expect(await screen.findByText('#T-task-1 示例任务')).toBeInTheDocument();
+      expect(await screen.findByText('#task-1 示例任务')).toBeInTheDocument();
     });
   });
 });
@@ -819,10 +819,19 @@ describe('TaskDetailPanel 验收操作区（Task 24，预览 #21）', () => {
 });
 
 describe('TaskDetailPanel 头部形态与委派副标（S5，CONTRACT #24/#25）', () => {
-  it('主行「#T-{id} {任务名}」形态（CONTRACT #25 标题）', async () => {
+  it('主行「#{id} {任务名}」形态（CONTRACT #25 标题）', async () => {
     mockApi.task.get.mockResolvedValue(makeTask({ status: 'in_progress' }));
     render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
-    expect(await screen.findByText('#T-task-1 示例任务')).toBeInTheDocument();
+    expect(await screen.findByText('#task-1 示例任务')).toBeInTheDocument();
+  });
+
+  // 2026-12-09 修复 F2：主行模板曾写死 `#T-{id}` 前缀，而任务 id 本身已是 `T-001`，
+  // 面板顶栏与看板卡片又都是 `#{id}`——于是详情标题显示成「#T-T-001」。
+  it('主行不重复前缀：id 已是 T-001 → 只显示一次（修复前是 #T-T-001）', async () => {
+    mockApi.task.get.mockResolvedValue(makeTask({ id: 'T-001', status: 'in_progress' }));
+    render(<TaskDetailPanel taskId="T-001" onClose={() => {}} />);
+    expect(await screen.findByText('#T-001 示例任务')).toBeInTheDocument();
+    expect(screen.queryByText(/#T-T-/)).not.toBeInTheDocument();
   });
 
   it('out 行 → 副标「→ 节点名 · 工作站」（routing 目标 getNodes 解析 + 账本 workspaceName）', async () => {
@@ -866,7 +875,7 @@ describe('TaskDetailPanel 头部形态与委派副标（S5，CONTRACT #24/#25）
   it('本地任务（delegationRole=null）→ 副标整行不渲染，hub 两口零调用', async () => {
     mockApi.task.get.mockResolvedValue(makeTask({ status: 'in_progress' }));
     render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
-    await screen.findByText('#T-task-1 示例任务');
+    await screen.findByText('#task-1 示例任务');
     expect(screen.queryByTestId('task-route-line')).not.toBeInTheDocument();
     expect(mockApi.hub.taskList).not.toHaveBeenCalled();
     expect(mockApi.hub.getNodes).not.toHaveBeenCalled();
