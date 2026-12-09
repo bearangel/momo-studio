@@ -57,7 +57,7 @@ function makeSessionServer() {
   const hold: { initialize: Promise<void> | null; list: Promise<void> | null } = { initialize: null, list: null };
   let initCount = 0;
   let initStatus = 200;
-  const respond = async (init?: RequestInit): Promise<Response> => {
+  const respond = async (_url: unknown, init?: RequestInit): Promise<Response> => { // fetch 的 mock 收到 (url, init)
     const msg = JSON.parse(String(init?.body ?? '{}')) as { method: string; id?: number };
     const session = (init?.headers as Record<string, string> | undefined)?.['Mcp-Session-Id'] ?? null;
     log.push({ method: msg.method, session, body: String(init?.body) });
