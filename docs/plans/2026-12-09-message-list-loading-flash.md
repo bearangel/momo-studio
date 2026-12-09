@@ -259,6 +259,6 @@ git commit -m "docs: 记录会话消息列表发送后闪烁的根因与修复"
 
 ### Task 6: AOCI 收尾
 
-- [ ] **Step 1: 待所有受管理对象稳定后调用一次 `aoci_maintain`**
+- [x] **Step 1: 待所有受管理对象稳定后调用一次 `aoci_maintain`**
 
 按仓库 AOCI 规则处理候选；如出现 `repair_required` / `stopped`，按工具指引处理，不猜测写入。
