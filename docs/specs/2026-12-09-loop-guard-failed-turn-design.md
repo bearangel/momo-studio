@@ -1,7 +1,7 @@
 # 循环检测终止按失败回合收尾——设计
 
 - 日期：2026-12-09
-- 状态：设计已获负责人认可（「走你推荐的，没问题」，2026-12-09），实施中；实施期修订记在附录 A
+- 状态：已实施（2026-12-09；实施期修订记在附录 A）
 - 取舍一句话：**「循环检测终止的回合是失败的回合——带上原因，走现成的出错路径」**
 - 上游：bash 长命令转后台分支（`feat/bash-background-tasks`）真机验收的范围外观察与整分支评审 B 的点名；同类先例是 `docs/specs/2026-11-29-dispatch-chain-off-task-board-design.md` 的 D12（子 agent 调 `fail_task` 后回执仍报 completed，修成按失败收尾）
 
@@ -44,7 +44,7 @@
 - **串行路径**（工具逐个执行前的检测）：命中时
   - 结束信号从 `{ finishReason: 'stop' }` 改成 `{ finishReason: 'error', error: 说明 }`；
   - `stats.loopTerminated = true`（`RunChatLoopStats` 新增的可选字段）；
-  - 返回文本从「兜底才是提示」改成「已积累的正文 + 空行 + 提示」（`buildFinalText(说明, 说明)`）——此前模型先说了几句话再卡死时，提示会整个丢失。
+  - 返回文本从「兜底才是提示」改成「已积累的正文 + 空行 + 提示」（`buildFinalText(说明, 说明)`）——此前模型先用分段工具落过一段正文再卡死时，返回值里只有那一段、提示会丢失。
 - **派发段预检**（同一轮里连续派发段的截断）：`exitAfterSegment` 加可选的 `error` 字段；重复检测命中时填 `{ finishReason: 'error', error: 说明, fallbackText: 说明 }`，消费点据此发带 `error` 的结束信号、置 `stats.loopTerminated`、按同一口径拼返回文本。**预算截断的那一支不变**（仍是 `budget_exhausted`）。
 
 说明只有一句，三个出口共用（结束信号的 `error`、返回文本、回执正文）：
@@ -105,4 +105,5 @@
 
 ## 附录 A · 实施期修订
 
-（实施中回填）
+- **A1 措辞改准（§3.1 的「已积累正文」来源）**：原稿写「此前模型先说了几句话再卡死时，提示会整个丢失」。读码核实：`runChatLoop` 每轮工具循环之后都会在 `runtime-entry.ts` 里把 `accumulatedText` 清空（v1.5.6 的防退化措施，见 `accumulatedText = ''`），所以终止时累积文本恒为空；返回值在终止时非空的唯一来源是模型先调过 `reply_segment`（分段工具）落进去的已持久化段落。§3.1 已改成「此前模型先用分段工具落过一段正文再卡死时，返回值里只有那一段、提示会丢失」。回归锁因此改用 `reply_segment` 造场景（`runtime-loop-guard-bg-read.test.ts` 的「模型先说了话再卡死」用例、`dispatch-parallel.test.ts` 的段内截断用例）。
+- **A2 实施结论**：主进程与渲染层在产品代码上零改动——结束信号本来就有 `error` 取值，看板任务、记忆提取、周期闭合、界面聚合器都走现成的出错分支。除 A1 的措辞修订外，实现与设计一致，无其他偏离。
