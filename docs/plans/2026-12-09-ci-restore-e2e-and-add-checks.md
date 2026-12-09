@@ -174,3 +174,21 @@ git commit -m "ci: 重建原生模块只编 better-sqlite3 与 keytar（修好�
 - [ ] **Step 5: 推送后的首次运行（控制者执行，不在本任务内）**
 
 推送 `ci/restore-e2e-and-add-checks` 分支并开 PR → `E2E` 与 `Checks` 在 PR 上运行。E2E 在重建修好之后是否还有别的失败、Windows 上单测的首次结果，都要跑了才知道。
+
+## 执行期修订（2026-12-09，任务 1 实现者回报后）
+
+- **修订一（计划缺陷，控制者的疏漏）**：`checks.yml` 两个 job 里的单步 `Build: pnpm build` 行不通——根目录的 `build` 脚本是 `NODE_OPTIONS=--max-old-space-size=4096 pnpm -r build`，`VAR=value command` 这种前缀写法只有 POSIX shell 认识，Windows 的 pwsh / cmd 下会报「'NODE_OPTIONS' 不是内部或外部命令」。改成与 `build.yml` 各任务相同的两步写法，**两个 job 都用**（同一份写法、不按平台分叉）：
+
+  ```yaml
+        - name: Build renderer
+          run: pnpm --filter ./renderer build
+          env:
+            NODE_OPTIONS: --max-old-space-size=4096
+
+        - name: Build electron
+          run: pnpm --filter ./electron build
+  ```
+
+  原先「Build」步骤上方的注释（没有 `electron/dist` 时两个测试文件按设计跳过）挪到「Build electron」上方。
+- **修订二**：`timeout-minutes` macOS 60 → **90**、Windows 90 → **120**（托管 runner 核数少，构建 + 两套全量测试的时长没有先例；公开仓库的标准 runner 不计费，上限放宽只防挂死）。
+- 不改：e2e.yml 新注释与 checks.yml 头注释措辞不必逐字相同；`-o` 在本仓 pin 的 `@electron/rebuild` 版本上可用（控制者已在本机的同版本上实跑确认，见台账）。
