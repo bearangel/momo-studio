@@ -199,6 +199,8 @@ docs/       — 设计文档(specs) + 实施计划(plans) + 开发指南(dev)
 - `docs/plans/2026-12-07-bash-background-tasks.md` — bash 长命令转后台实施计划（12 个任务；执行期修订见文末，以台账 `.superpowers/sdd/2026-12-07-bash-background-tasks/progress.md` 为准）
 - `docs/specs/2026-12-07-cron-recurrence-design.md` — **循环规则（cron + 可视化设置）现行设计**（规则三族 / 写入即校验 / 形状双向映射 / 预览只在主进程 / 首次运行对齐；附录 B 为人话报错对照〔含实施期补全〕、附录 D 为实施期修订 R-P1–R-P16），循环规则的格式、推算引擎与设置界面实现以此为准；它取代 2026-09-07 任务执行运行时设计的 §7 规则格式（D5 失效，已就地加注），续期机制（§7.2）不变
 - `docs/plans/2026-12-07-cron-recurrence.md` — 循环规则改用 cron 实施计划（15 个任务；执行期核对见文末，以台账 `.superpowers/sdd/2026-12-07-cron-recurrence/progress.md` 为准）
+- `docs/specs/2026-12-09-mcp-session-recovery-design.md` — **远程 MCP 会话恢复与回合起点补发现现行设计**（带会话 id 的 404 就地重建 / 发现失败按退避在回合起点重试 / 停止闩 / 失败文案；附录 B 为独立评审后的修订、附录 C 为实施期修订与已知限制），HttpMcpClient 会话恢复与 MCP 工具发现的回合起点补做以此为准
+- `docs/plans/2026-12-09-mcp-session-recovery.md` — MCP 会话恢复与回合起点补发现实施计划（10 个任务；执行记录以台账 `.superpowers/sdd/2026-12-09-mcp-session-recovery/progress.md` 为准）
 - `docs/specs/2026-08-31-agent-team-session-redesign.md` — v25 agent/会话域现行设计（去编排 + 团队 + 双会话），agent 域实现以此为准
 - `docs/specs/2026-08-23-v2.0.0-platform-refactor-design.md` — v2.0.0 现行架构设计（18 节），所有 2.x 实现的依据
 - `docs/specs/2026-07-28-agent-platform-design.md` — v1.x 早期设计（14 节），**已 superseded**；v2.0.0 起仅作历史参考
