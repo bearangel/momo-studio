@@ -310,15 +310,18 @@ git commit -m "fix(mcp): 会话重建单飞——并发 404 共用一次握手�
 | A2 | `setInitStatus(404)` 后 `connect()` → 抛 `McpHttpError` 且 `status === 404`、`client.isConnected === false`、`fetchSpy` 只调用 1 次 |
 | A3 | 服务器不发会话头（`initialize` 响应不带 `Mcp-Session-Id`）且 `tools/list` 回 404 → 抛 `McpHttpError(404)`、`isConnected === false`、`fetchSpy` 共 3 次、无第二次 initialize |
 | A5 | 恢复中的 `initialize` 分别回 500 / 401 / 网络错误（`fetchSpy.mockImplementationOnce(() => Promise.reject(new TypeError('fetch failed')))`）→ 抛握手自己的错误、`isConnected === false`、总请求数恰为 4 |
+| A5b | 并发：两个请求带同一旧会话 id 同时 404（同 A7 的前半段），重握手回 500 → 两个请求都以 `/远程 MCP initialize 失败：HTTP 500/` 拒绝，`srv.sessionsOf('tools/list')` 仍是 `['s-1', 's-1']`（等在握手上的那个没有重发），initialize 共 2 次，`isConnected === false` |
 | A6 | 恢复成功但重发仍 404（重握手完成后、重发前再 `expireAll()` 一次）→ 抛 `McpHttpError` 且 `status === 404`、`isConnected === false`、initialize 共 2 次 |
 | A11 | 带会话 id 的 `tools/list` 分别回 400 / 401 / 403 / 500 → 各自抛错、`isConnected === false`、`fetchSpy` 共 3 次（没有重试） |
 | A12 | `vi.spyOn(logger, 'info')`：恢复后有一条消息为 `'远程 MCP 会话已失效，已重建会话'`；全部 info 调用的参数 `JSON.stringify` 后不含 `cfg.url` 与 `cfg.headers.Authorization` |
 | A14 | 404 分两种形态各来一次——body 是带 `cancel` spy 的 `ReadableStream` 的真 `Response`；无 body 的假对象 `{ ok: false, status: 404, headers: new Headers() }` → 恢复都成功，前一种的 `cancel` spy 被调用 |
+| A9 / A10 加固 | A9 末尾补一条完整的 `srv.methods()` 序列断言，`tools/call` 排在第二个 `notifications/initialized` 之后（锁的是「等握手完成」的「完成」）；A10 把 `a` 与 `callP` 的拒绝原因接出来做 `toBe`（R6 的「同一个错误」是同一个对象，不只是同文案） |
+| 文件头 | 测试文件的头注释改成覆盖任务 1–3（现在只写了任务 1） |
 
 - [ ] **Step 2: 跑文件**
 
 Run: `cd electron && node scripts/test.mjs tests/mcp/http-client-session-recovery.test.ts`
-Expected: A12 失败（日志行还没加）、A14 的 spy 断言失败；其余用例应已绿——它们是落地即绿的锁，走 Step 4 的变异验证。
+Expected: A12 失败（日志行还没加）、A14 的 spy 断言失败、A5 的网络错误变体失败（握手失败的 `connected = false` 兜底还没加）；其余用例应已绿——它们是落地即绿的锁，走 Step 4 的变异验证。
 
 - [ ] **Step 3: 实现 R6 / R7 / R8**
 
@@ -334,6 +337,7 @@ Expected: A12 失败（日志行还没加）、A14 的 spy 断言失败；其余
 | 把恢复条件从 `status === 404` 放宽成 `!response.ok` | A11 |
 | `reestablishSession()` 里吞掉握手错误（`catch` 后不重抛） | A5 |
 | 去掉 `response.body?.cancel()` 那行 | A14 |
+| 把 404 分支里的 `await this.reestablishing` 改成 `await this.reestablishing.catch(() => undefined)` | A5b |
 
 红 / 还原 / 绿的输出写进实现报告。
 
