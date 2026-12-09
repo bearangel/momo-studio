@@ -7,6 +7,7 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 # 同一 ref 只跑最新一次，旧的取消
 concurrency:
@@ -45,8 +46,10 @@ jobs:
       # e2e 启动的是真 Electron（ABI 149）；Node 侧 ABI 是 137，
       # 不 rebuild 则首跑因 NODE_MODULE_VERSION 不匹配必红。
       # 在 electron/ 下跑：electron-rebuild 的 bin 只装在 electron workspace。
+      # 用 -o（only）而不是 -w（which-module）：-w 不排除其它模块，会把 renderer
+      # 测试依赖的 canvas 一起编——托管 runner 上编不过、整步 255 退出。
       - name: Rebuild native modules for Electron
-        run: cd electron && pnpm exec electron-rebuild -f -w better-sqlite3 -w keytar
+        run: cd electron && pnpm exec electron-rebuild -f -o better-sqlite3,keytar
 
       - name: Run e2e
         run: pnpm e2e
