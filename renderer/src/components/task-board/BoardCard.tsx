@@ -131,18 +131,17 @@ export function BoardCard({ task, selected, onClick, groupChip }: BoardCardProps
           selected ? 'border-focus' : 'border-subtle'
         }`}
       >
-      {/* 头部可换行（F1，2026-12-09）：标题 basis 0（flex-1）但带 88px 保底宽度——
-          flex 换行判断用「basis 被 min/max 夹过之后的尺寸」。保底值由真机验收量到的
-          卡片内容宽 146（184px 泳道）反推：单枚三字状态徽标（进行中 / 待验收，实测 52）
-          要留在同一行 → 保底 ≤ 146 − 6 − 52 = 88；两枚芯片（进行中 + 待收尾，实测 108）
-          在 232px 列（内容宽 192）也必须换行 → 保底 > 192 − 6 − 108 = 78。取交集最大
-          88：一手徽标时 88 + 6 + 52 = 146 ≤ 146（标题长满剩余 100px，与改前的
-          flex-1 完全一致）；两枚芯片时 88 + 6 + 108 = 202 > 146（232 列 202 > 192），
-          芯片换到第二行并靠右（ml-auto）。旧实现 flex-auto 的 basis 取整行内容宽
-          （两字标题就 146），几乎任何标题都会先把徽标推到第二行（真机验收 D1）。
+      {/* 头部可换行（F1，2026-12-09；保底值按真机验收 D1 修订 2 为 64px）：标题 basis 0
+          （flex-1）但带 64px 保底——flex 换行判断用「basis 被 min/max 夹过之后的尺寸」。
+          口径是「标题至少留 64px，留不下才让徽标组换行」：单枚徽标里最宽的是四字状态
+          「等待人工」（实测 64），64 + 6 + 64 = 134 ≤ 内容宽 146（184px 泳道）→ 所有
+          单徽标卡照旧同行、标题 76px（与改前的 flex-1 逐像素一致）；两枚芯片（进行中 +
+          待收尾，实测 108）时 64 + 6 + 108 = 178 > 146 → 芯片换到第二行靠右（ml-auto），
+          标题独占一行。232px 列（内容宽 192）下 178 ≤ 192，两枚芯片照旧同行、标题约
+          78px——那是改前的样子，不在本缺陷范围（真机只报了 184px 泳道里的竖排）。
           行间距 gap-y-1；列间距保持改前的 gap-x-1.5 */}
       <div className="flex flex-wrap items-start justify-between gap-x-1.5 gap-y-1">
-        <span className="min-w-[88px] flex-1 text-xs font-medium leading-relaxed text-primary">
+        <span className="min-w-[64px] flex-1 text-xs font-medium leading-relaxed text-primary">
           {priorityLabel && <span className="mr-0.5 text-status-warning">[{priorityLabel}]</span>}
           #{task.id.slice(0, 6)} · {task.title}
         </span>
