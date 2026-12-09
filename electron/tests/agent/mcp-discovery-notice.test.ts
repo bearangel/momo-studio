@@ -12,8 +12,9 @@
 //     serverName, error}（逐 server 一次性）
 //   - 主进程（runtime-spawner）：logger.warn + 记录到 per-child 待发列表；首个
 //     start chunk 时一次性 flush 为 status_change 事件落 message_events
-//     （payload 携带 mcpDiscoveryFailed 元数据）。messageEvents 一行一渲染，
-//     UI 可观察（renderer 已有事件流渲染）。
+//     （payload 携带 mcpDiscoveryFailed 元数据）。本文件只锁「落库与日志」——
+//     渲染层没有 notice 的消费者（真机验收 D1 查出的既有缺口：提示只在
+//     message_events 与 main.log 里，界面上不渲染），界面呈现另立项。
 //
 // 测试覆盖：
 //   A. 收到 mcp-discovery-failed → logger.warn 调用且字段收敛（无 throw）
