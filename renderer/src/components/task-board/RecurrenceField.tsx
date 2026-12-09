@@ -344,8 +344,15 @@ export function RecurrenceField({ value, onChange, disabled = false }: Recurrenc
                 />
                 <span>Cron 表达式</span>
               </summary>
-              <div className="mt-1.5 flex items-center gap-1.5">
-                <code className={CRON_CODE}>{previewForRule.expression}</code>
+              {/* 表达式行（F5，2026-12-09）：界面生成的表达式会把小时逐个列举（24 小时
+                  全选约 60 字符），外层必须可收缩、长串在容器里横向滚动，不撑出摘要块。
+                  对齐沿用 items-center（修复环回改：短表达式下复制按钮与代码块垂直居中对齐，
+                  外观与改前一致；长表达式在层内滚动不受影响）。
+                  字号 / 颜色 / 内边距 / 等宽字体都在 CRON_CODE 里，原样不动 */}
+              <div className="mt-1.5 flex min-w-0 items-center gap-1.5">
+                <div className="min-w-0 max-w-full overflow-x-auto">
+                  <code className={CRON_CODE}>{previewForRule.expression}</code>
+                </div>
                 <CopyButton iconOnly label="复制 Cron 表达式" text={previewForRule.expression} />
               </div>
             </details>

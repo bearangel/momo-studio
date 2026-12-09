@@ -215,6 +215,11 @@ export function TaskDetailPanel({ taskId, onClose }: TaskDetailPanelProps) {
     // taskId 切换时先落 store 命中行（同上：零等待防空白），无命中才显示加载中
     setTask(storeTask);
     setActionError(null);
+    // F6（2026-12-09 修复）：切任务时关掉上一任务打开的弹窗。弹窗是组件内状态，
+    // 不关的话编辑弹窗标题会跟着变成「编辑任务 #B」，表单里却还是 A 的预填值——
+    // 保存就把 A 的字段写进了 B（打回弹窗同类：理由写给了 B）
+    setEditOpen(false);
+    setRejectOpen(false);
     void ipc.task.get(taskId).then((t) => {
       if (!cancelled) setTask(t);
     });
@@ -446,9 +451,11 @@ export function TaskDetailPanel({ taskId, onClose }: TaskDetailPanelProps) {
       </div>
       <div className="flex-1 p-4 text-sm space-y-3">
         <div>
-          {/* CONTRACT #25 头部形态：主行「#T-{id} {任务名}」13.5px/600；副标行
-              11px tertiary「→ 节点 · 工作站」仅 out 行渲染（本地任务整行不渲染） */}
-          <div className="text-[13.5px] font-semibold text-primary">#T-{task.id} {task.title}</div>
+          {/* CONTRACT #25 头部形态：主行「#{id} {任务名}」13.5px/600；副标行
+              11px tertiary「→ 节点 · 工作站」仅 out 行渲染（本地任务整行不渲染）。
+              任务 id 本身已带 `T-` 前缀（T-001），模板不再另写 `#T-`——否则显示成
+              「#T-T-001」（与同文件顶栏、看板卡片的 `#{id}` 同形） */}
+          <div className="text-[13.5px] font-semibold text-primary">#{task.id} {task.title}</div>
           {task.delegationRole === 'out' && routeSegments.length > 0 && (
             <div data-testid="task-route-line" className="mt-0.5 flex items-center gap-2 text-[11px] text-tertiary">
               <span>→ {routeSegments.join(' · ')}</span>

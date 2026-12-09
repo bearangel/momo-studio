@@ -6,6 +6,9 @@
 //   需分步 move 过激活阈值）拖到已关闭列 → 断言卡片移动到位
 //   （draft → cancelled 语义动作，无确认框）。
 //
+// 列语义（v2 生命周期 v2，2026-11-13）：BOARD_COLUMNS 七列，
+// 「待办」= 草稿+待分配、「已关闭」= 失败+已取消；拖入 closed 即 cancelTask。
+//
 // 运行（需先 build 双 workspace + electron-rebuild better-sqlite3；容器内 xvfb）：
 //   npx pnpm@9.0.0 build && cd electron && npx electron-rebuild -f -w better-sqlite3
 //   npx pnpm@9.0.0 e2e tests/e2e/kanban-drag.spec.ts
@@ -39,7 +42,11 @@ test('看板拖拽冒烟：新建任务落待办列 → 拖到已关闭列 → �
   const electronPath = electronRequire('electron') as string;
 
   const app = await electron.launch({
-    args: [ELECTRON_APP_DIR, '--no-sandbox'],
+    // --user-data-dir 隔离 Chromium profile（同 browser/theme/composer 先例）：
+    // 缺它时 Electron userData 落真实默认目录——单实例锁会与开发实例互撞
+    //（次实例直接 app.quit()，launch 报「Target page … has been closed」），
+    // 且测试数据会写进真实 state.db（docs/dev/testing.md 的隔离纪律）。
+    args: [ELECTRON_APP_DIR, '--no-sandbox', `--user-data-dir=${tmpUserData}`],
     env: { ...process.env, AP_USER_DATA_DIR: tmpUserData },
     colorScheme: 'dark',
     timeout: 30000,
@@ -95,14 +102,28 @@ test('看板拖拽冒烟：新建任务落待办列 → 拖到已关闭列 → �
     //    （cancel 语义）与 assigned 同为跨列拖拽链路（激活/碰撞/落点/move IPC/
     //    状态迁移渲染），且 draft→closed 无确认框直落
     //
-    //    CI 几何适配（M3.0 T6）：1024 视口下看板内容 ~1220px 横向溢出，已关闭列
-    //    中心在视口外——鼠标 move 派发进死区，dnd-kit over=null（run 40676120418
-    //    实锤，非时序/焦点问题，纯指针可达性）。dnd-kit（6.3.1）droppable rect 在
-    //    拖拽「开始时」一次性测量（MeasuringFrequency.Optimized，拖拽中不随祖先
-    //    滚动重测），因此把程序化滚动放在 pointerdown 之后、激活位移之前：按住
-    //    卡片先把泳道滚到底，激活后的首次测量即落在滚动后几何上，已关闭列进入
-    //    视口内可达区，再 move 到重取的新坐标。大屏（无横向溢出）时 scrollLeft
-    //    赋值为 no-op，与本机原语义等价。
+    //    CI 几何适配（M3.0 T6）：1024 视口下看板工具条（筛选 / 依赖图 / 归档 /
+    //    新建任务）比中间面板宽 ≈120px，Playwright 点「新建任务」时会把该横向
+    //    滚动容器滚到底——整个画板被推到左侧栏底下，待办卡片的坐标落到侧栏上，
+    //    pointerdown 抓不到卡（2026-12 七列布局 + 工具条溢出后实测：拖拽根本没
+    //    激活）。先收起左侧栏（产品既有 Ctrl/Cmd+B），让工具条与画板回到同一屏宽；
+    //    再防御性复位祖先横向滚动。大屏无溢出时这段是 no-op。
+    await win.keyboard.press('Control+b');
+    await expect(win.getByTestId('view-sidebar')).toHaveCount(0);
+    await win.evaluate(() => {
+      const lane = document.querySelector('section[aria-label="待办"]');
+      let node = lane?.parentElement ?? null;
+      while (node) {
+        if (node.scrollWidth > node.clientWidth) node.scrollLeft = 0;
+        node = node.parentElement;
+      }
+    });
+
+    //    已关闭列仍在泳道横向滚动容器之外（7 列 × 184px > 视口）——dnd-kit
+    //    （6.3.1）droppable rect 在拖拽「开始时」一次性测量（MeasuringFrequency
+    //    .Optimized，拖拽中不随祖先滚动重测），因此把程序化滚动放在 pointerdown
+    //    之后、激活位移之前：按住卡片先把泳道滚到底，激活后的首次测量即落在滚动
+    //    后几何上，已关闭列进入可达区。大屏（无横向溢出）时 scrollLeft 赋值 no-op。
     const cardBox = await backlog.getByText('拖拽冒烟任务').boundingBox();
     if (!cardBox) throw new Error('卡片不可见，无法拖拽');
 
@@ -128,20 +149,30 @@ test('看板拖拽冒烟：新建任务落待办列 → 拖到已关闭列 → �
 
     // 过 PointerSensor 激活阈值（BoardCanvas DRAG_ACTIVATION_DISTANCE_PX=5）
     await win.mouse.move(startX + 12, startY);
+    // 等 dnd-kit 边缘 autoScroll 收敛（泳道容器到边界后几何不再变）
+    await win.waitForTimeout(400);
 
-    // 滚动后重取目标列坐标（大屏未滚动时与原值一致）
-    const targetBox = await win.locator('section[aria-label="已关闭"]').boundingBox();
-    if (!targetBox) throw new Error('目标列不可见，无法拖拽');
-
-    await win.mouse.move(targetBox.x + targetBox.width / 2, targetBox.y + targetBox.height / 2, {
-      steps: 8,
-    });
+    // 落点对准 + 悬停证据：按列的实时 rect 取中心（几何稳定后一次即中），并以
+    // BoardColumn 的 data-drop-state="over"（dnd-kit isOver / dropHint 命中）作为
+    // 「指针确实落在目标列」的判据——只对坐标松手不证明拖拽链走到落点。
+    const closedColumn = win.locator('section[aria-label="已关闭"]');
+    let hoverHit = false;
+    for (let attempt = 0; attempt < 6 && !hoverHit; attempt += 1) {
+      const box = await closedColumn.boundingBox();
+      if (!box) throw new Error('目标列不可见，无法拖拽');
+      await win.mouse.move(box.x + box.width / 2, box.y + box.height / 2, { steps: 6 });
+      await win.waitForTimeout(150);
+      hoverHit = (await closedColumn.getAttribute('data-drop-state')) === 'over';
+    }
+    expect(hoverHit, '指针应悬停在「已关闭」列上方（data-drop-state=over）').toBe(true);
     await win.mouse.up();
 
     // 6. 断言卡片移动到位（draft → cancelled 语义动作，无确认框直落）
     await expect(
       win.locator('section[aria-label="已关闭"]').getByText('拖拽冒烟任务'),
     ).toBeVisible({ timeout: 15000 });
+    // 状态与列语义一致（两段式生命周期后 closed 列 = 失败 + 已取消；拖入 closed 走 cancel）
+    await expect(win.locator('section[aria-label="待办"]').getByText('拖拽冒烟任务')).toHaveCount(0);
   } finally {
     await app.close();
   }

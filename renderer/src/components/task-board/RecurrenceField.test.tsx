@@ -11,7 +11,7 @@
 // 存取器安装——先备好 previewRecurrence 再给 window.api 赋值（不要整体替换 window）。
 // 交互用 fireEvent（仓库未装 @testing-library/user-event，全仓惯例）。
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { RecurrenceField } from './RecurrenceField';
 import type { RecurrencePreview } from '../../ipc/types';
 
@@ -64,6 +64,34 @@ describe('RecurrenceField', () => {
     const details = screen.getByText('Cron 表达式').closest('details');
     expect(details).toBeInTheDocument();
     expect(details).not.toHaveAttribute('open'); // 默认折叠
+  });
+
+  // 2026-12-09 修复 F5（真机验收 P3）：「每天 + 固定时间点」24 个小时全选、分钟选 0 和 30
+  // 时，界面生成的表达式把小时逐个列举（约 60 字符），而表达式那一行 whitespace-nowrap——
+  // 长串横向撑出摘要块。修法：表达式外面套一层可横向滚动、宽度受约束的容器（字号、颜色、
+  // 内边距、等宽字体都不变）；生成器本轮不改（连续小时写成区间是另一件事）。
+  it('长 Cron 表达式在摘要块内横向滚动（外层可滚动容器 + 复制按钮不参与收缩）', async () => {
+    const longExpr =
+      '0,30 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23 * * *';
+    preview.mockImplementation(async () => ({
+      valid: true,
+      error: null,
+      summary: '每天 00:00、00:30 …等共 48 个时刻',
+      nextRuns: [],
+      expression: longExpr,
+    }));
+    render(<RecurrenceField value="cron:0,30 0-23 * * *" onChange={vi.fn()} />);
+    const code = await screen.findByText(longExpr);
+    // 表达式被一层可横向滚动的容器包住：宽度不超过摘要块（min-w-0 才有得收缩）
+    const scroller = code.parentElement!;
+    expect(scroller).toHaveClass('min-w-0', 'max-w-full', 'overflow-x-auto');
+    // 外层行容器同样可收缩；对齐保持 items-center（修复环回改：短表达式下复制按钮
+    // 与代码块垂直居中，外观与改前一致；长表达式在层内滚动不受影响）
+    const row = scroller.parentElement!;
+    expect(row).toHaveClass('flex', 'min-w-0', 'items-center', 'gap-1.5');
+    expect(within(row).getByRole('button', { name: '复制 Cron 表达式' })).toHaveClass('shrink-0');
+    // 表达式本体保持单行（滚动发生在容器里，不是折行）
+    expect(code).toHaveClass('whitespace-nowrap');
   });
 
   it('固定时间点是小时 × 分钟，并当场列出运行时刻', async () => {

@@ -118,6 +118,36 @@ describe('Dialog', () => {
     expect(screen.getByRole('button', { name: '确定' })).toBeInTheDocument();
   });
 
+  // 2026-12-09 修复 F4：新建 / 编辑任务弹窗的按钮曾放在可滚动的内容区末尾，表单一长
+  // 就被顶到折叠线下；内容区没有 scrollbar-gutter，切换模式时滚动条出现 / 消失把整张
+  // 表单挤动 8px。真机验收修订（D2）：滚动条槽只属于那两个弹窗，Dialog 原子件恢复原样
+  // ——加回全局会让两个 1000px 双栏壳（内容区 overflow-hidden）右侧多出 8px 槽。
+  it('原子件内容区不带 [scrollbar-gutter:stable]（槽由需要的弹窗经 bodyClassName 传入）', () => {
+    render(
+      <Dialog open onClose={() => {}} title="T">
+        <p data-testid="body-copy">正文</p>
+      </Dialog>,
+    );
+    const body = screen.getByTestId('body-copy').parentElement!;
+    expect(body).not.toHaveClass('[scrollbar-gutter:stable]');
+    expect(body).toHaveClass('overflow-auto');
+  });
+
+  it('footer 在内容区之外（内容区的兄弟，不随内容滚动）', () => {
+    render(
+      <Dialog open onClose={() => {}} title="T" footer={<button type="button">确定</button>}>
+        <p data-testid="body-copy">正文</p>
+      </Dialog>,
+    );
+    const dialog = screen.getByRole('dialog');
+    const body = screen.getByTestId('body-copy').parentElement!;
+    const footer = screen.getByRole('button', { name: '确定' }).closest('footer');
+    expect(footer).not.toBeNull();
+    expect(body.contains(footer)).toBe(false);
+    expect(body.nextElementSibling).toBe(footer);
+    expect(footer!.parentElement).toBe(dialog);
+  });
+
   it('内部 autoFocus 元素已持焦时不抢焦', () => {
     render(
       <Dialog open onClose={() => {}} title="T">

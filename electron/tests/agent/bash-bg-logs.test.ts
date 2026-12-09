@@ -28,6 +28,9 @@ const eaccUnproducible =
   process.platform === 'win32' ||
   (typeof process.getuid === 'function' && process.getuid() === 0);
 
+/** POSIX 权限位断言只在有完整权限位的平台上成立（Windows 的 stat.mode 恒按 0666 / 0444 报） */
+const itPosix = process.platform === 'win32' ? it.skip : it;
+
 /** 造一条后台命令的日志目录：<root>/<id>/out.log（可再补 err.log） */
 function makeBgLog(id: string, outSize: number, errBody?: string): { dir: string; out: string } {
   const dir = path.join(bgRoot(), id);
@@ -47,6 +50,15 @@ describe('bash 后台命令日志（根目录解析 / 启动清扫 / 滚动清�
   it('resolveBashBgDir：落在 <userData>/tmp/bash-bg，目录存在，重复调用同一路径', () => {
     expect(resolveBashBgDir()).toBe(bgRoot());
     expect(fs.existsSync(resolveBashBgDir())).toBe(true);
+  });
+
+  itPosix('resolveBashBgDir：新建的日志根目录是 0700（同组与其他用户不可进）', () => {
+    const prevUmask = process.umask(0o022); // 同上：固定 umask，断言才有牙
+    try {
+      expect(fs.statSync(resolveBashBgDir()).mode & 0o077).toBe(0);
+    } finally {
+      process.umask(prevUmask);
+    }
   });
 
   it('clearBashBgDirAtBoot：删掉整个日志根目录；目录不存在时不抛', () => {

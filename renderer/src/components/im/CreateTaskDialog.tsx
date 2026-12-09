@@ -28,7 +28,7 @@
 // 插件总闸（spec 2026-12-05-plugin-master-switch-agents R6）：「委派目标」候选只列可用成员。预填的
 // 指派对象（preset.assigneeAgentId）可能因此不在候选里（所属插件停用 / 已不存在的成员）——候选到货后
 // 回落为「不指派」，让显示与表单值一致；只针对来自预填、用户还没动过的值。
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useId, useRef, useState, type ChangeEvent, type FormEvent, type ReactNode } from 'react';
 import { TriangleAlert, Users, X } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import type { PermissionTier, RoutingPrecheckResult, TaskCreateBatchResult, TaskRouting, WorkspaceAgentMember } from '../../ipc/types';
@@ -162,6 +162,9 @@ export function parseTaskLine(line: string): ParsedTaskLine {
 }
 
 export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, workspaceName, preset, defaultGroupId }: CreateTaskDialogProps) {
+  // 表单 id（F4，2026-12-09）：按钮行在 Dialog 的 footer 里（不随内容滚动），
+  // footer 的提交按钮经 form 属性关联到下面的 <form>
+  const formId = useId();
   const [mode, setMode] = useState<CreateMode>('single');
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
@@ -207,6 +210,9 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
   const [groupId, setGroupId] = useState('');
   const [batchText, setBatchText] = useState('');
   const [batchError, setBatchError] = useState<string | null>(null);
+  // 本机单任务提交失败的人话错误（F4 修复环第 2 轮，2026-12-09 复审）：这条路径没有
+  // toast 兜底，错误进 footer 的错误位常驻显示；再次提交 / 切换模式 / 重新打开时清除
+  const [singleLocalError, setSingleLocalError] = useState<string | null>(null);
   // M2.2 P2-2：目标并发上限预检口径（本机委派设置——各节点自管，leader 只能以
   // 本机设置近似；拉取失败静默降级缺省 2，不阻塞弹窗）
   const [maxConcurrent, setMaxConcurrent] = useState(2);
@@ -259,6 +265,7 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
     setGroupId(defaultGroupId ?? '');
     setBatchText('');
     setBatchError(null);
+    setSingleLocalError(null);
     setRouting({ mode: 'local' });
     setPermissionTier('confirm');
     setPrecheck(null);
@@ -414,26 +421,32 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
     // M3.3：单任务标题支持同款 `::` 依赖后缀（无新控件，P2 口径——spec §2.2
     // 定稿授权）；无后缀标题 payload 零变化（不带 dependsOn 键）
     const parsed = parseTaskLine(title.trim());
-    const created = await ipc.task.create({
-      workspaceId,
-      title: parsed.title,
-      ...(parsed.dependsOn.length > 0 ? { dependsOn: parsed.dependsOn } : {}),
-      description,
-      priority: priorityNum,
-      sourceSessionId: preset?.sourceSessionId ?? null,
-      sourceMessageId: preset?.sourceMessageId ?? null,
-      assigneeAgentId: targetKind === 'agent' ? assigneeAgentId : null,
-      targetTeamId: targetKind === 'team' ? targetTeamId || null : null,
-      targetSessionId: targetKind === 'session' ? targetSessionId || null : null,
-      // 组件归一后的规则串（不重复为 null）；error 非空时提交已被 canSubmit 拦下
-      recurrenceRule: recurrence.rule,
-      scheduledAt: scheduledAt ? new Date(scheduledAt).getTime() : null,
-      groupId: groupId === '' ? undefined : groupId,
-      // D8：显式选择（含推断缺省的联动值）随任务落库
-      autoAccept: acceptancePolicy === 'auto',
-    });
-    onCreated(created.id);
-    onClose();
+    try {
+      const created = await ipc.task.create({
+        workspaceId,
+        title: parsed.title,
+        ...(parsed.dependsOn.length > 0 ? { dependsOn: parsed.dependsOn } : {}),
+        description,
+        priority: priorityNum,
+        sourceSessionId: preset?.sourceSessionId ?? null,
+        sourceMessageId: preset?.sourceMessageId ?? null,
+        assigneeAgentId: targetKind === 'agent' ? assigneeAgentId : null,
+        targetTeamId: targetKind === 'team' ? targetTeamId || null : null,
+        targetSessionId: targetKind === 'session' ? targetSessionId || null : null,
+        // 组件归一后的规则串（不重复为 null）；error 非空时提交已被 canSubmit 拦下
+        recurrenceRule: recurrence.rule,
+        scheduledAt: scheduledAt ? new Date(scheduledAt).getTime() : null,
+        groupId: groupId === '' ? undefined : groupId,
+        // D8：显式选择（含推断缺省的联动值）随任务落库
+        autoAccept: acceptancePolicy === 'auto',
+      });
+      onCreated(created.id);
+      onClose();
+    } catch (err) {
+      // 本机单任务失败（F4 修复环第 2 轮）：此前没有 catch——未处理的 rejection 让界面
+      // 毫无反馈。错误写进 footer 的错误位（常驻可见），弹窗不关，改后重试
+      setSingleLocalError(err instanceof Error ? err.message : String(err));
+    }
   };
 
   const submitBatch = async (): Promise<void> => {
@@ -530,6 +543,8 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
   const handleSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
     if (submitting) return;
+    // 再次提交先清上一次的本机单任务失败提示（失败路径会重新写入；成功后弹窗关闭）
+    setSingleLocalError(null);
     if (mode === 'batch') {
       if (batchCount === 0 || delegationTeamMissing) return;
       setSubmitting(true);
@@ -705,12 +720,15 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
     </>
   );
 
+  // 内容区固定滚动条槽（F4；真机验收 D2：只在本弹窗经 bodyClassName 传，Dialog 原子件
+  // 不全局加——否则 1000px 双栏壳的 overflow-hidden 内容区右侧也会多出 8px 槽）
   return (
     <Dialog
       open
       onClose={onClose}
       title={mode === 'single' ? '新建任务' : '批量新建'}
       width={520}
+      bodyClassName="[scrollbar-gutter:stable]"
       headerExtra={
         <>
           <Segmented
@@ -719,7 +737,12 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
               { value: 'batch', label: '批量' },
             ]}
             value={mode}
-            onChange={(v) => setMode(v)}
+            onChange={(v) => {
+              setMode(v);
+              // 切换创建模式时清掉本机单任务失败提示（错误位只在单任务模式显示，
+              // 切回时不露出上一次的旧错误）
+              setSingleLocalError(null);
+            }}
             aria-label="创建模式"
           />
           <button
@@ -732,8 +755,35 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
           </button>
         </>
       }
+      footer={
+        <div className="flex w-full items-center gap-3">
+          {/* 批量提交失败的摘要常驻 footer（F4 修复环，2026-12-09 评审）：与编辑弹窗同款——
+              不随内容滚动、与按钮同行可见。只在批量模式显示（错误状态只在批量路径产生；
+              切回单任务时旧摘要不露出，与原「只在批量分支渲染」的行为一致） */}
+          {mode === 'batch' && batchError !== null && (
+            <p role="alert" className="min-w-0 flex-1 break-words text-xs leading-relaxed text-status-error">
+              {batchError}
+            </p>
+          )}
+          {/* 本机单任务提交失败（F4 修复环第 2 轮）：同款错误位——常驻 footer、可换行、
+              不挤按钮组。这条路径没有 toast 兜底，此前失败毫无反馈 */}
+          {mode === 'single' && singleLocalError !== null && (
+            <p role="alert" className="min-w-0 flex-1 break-words text-xs leading-relaxed text-status-error">
+              {singleLocalError}
+            </p>
+          )}
+          <div className="ml-auto flex shrink-0 items-center gap-2">
+            <Button type="button" variant="ghost" onClick={onClose} disabled={submitting}>
+              取消
+            </Button>
+            <Button type="submit" form={formId} disabled={!canSubmit || submitting}>
+              {submitting ? '创建中...' : submitLabel}
+            </Button>
+          </div>
+        </div>
+      }
     >
-      <form onSubmit={handleSubmit} className="flex flex-col gap-3">
+      <form id={formId} onSubmit={handleSubmit} className="flex flex-col gap-3">
         {mode === 'batch' ? (
           <>
             <div className="flex flex-col gap-1">
@@ -748,11 +798,6 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
                 className="mt-1 min-h-[104px] w-full rounded border border-subtle bg-surface-2 px-3 py-2 text-[12px] leading-[1.75] text-primary focus:border-focus focus:outline-none"
               />
             </div>
-            {batchError !== null && (
-              <p role="alert" className="break-words text-xs leading-relaxed text-status-error">
-                {batchError}
-              </p>
-            )}
             {mode === 'batch' && routingAvailable && remoteRouting && batchCount > maxConcurrent && (
               <p
                 data-testid="batch-concurrency-hint"
@@ -952,14 +997,6 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
             )}
           </>
         )}
-        <div className="flex justify-end gap-2">
-          <Button type="button" variant="ghost" onClick={onClose} disabled={submitting}>
-            取消
-          </Button>
-          <Button type="submit" disabled={!canSubmit || submitting}>
-            {submitting ? '创建中...' : submitLabel}
-          </Button>
-        </div>
       </form>
     </Dialog>
   );

@@ -30,6 +30,7 @@ import { teamIdForSession } from '../agent/runtime-scope';
 import { teamExists, expandTeamMembers, getTeamLeaderInstanceId } from '../agent/team';
 import { captureTaskScanBaseline } from '../journal/baseline';
 import { startRun } from './lifecycle-runs';
+import { countRuns } from '../storage/tasks/runs-repo';
 import { isQuotaResumePending } from './quota-resume';
 import { logger } from '../logger';
 
@@ -161,9 +162,19 @@ export async function startTask(
     // task_runs 初始 run；ensure 幂等（boot 重扫 / 双触发不重复建 run），
     // 嵌套事务自动降级 SAVEPOINT，与启动三步写同笔原子。
     // Task 15（§9.3 行7）：配额续跑排队行（routing_json 带 quotaRetryCount 信封）
-    // 到点放行时 trigger='quota_retry'——与首跑 initial 区分，run 时间线可审计
+    // 到点放行时 trigger='quota_retry'——与首跑 initial 区分，run 时间线可审计。
+    // F3（2026-12-09 修复，验收 D7）：任务已有 run 再启动 = 返工——打回（rejectTask）
+    // 只回 assigned 不建 run，设计（生命周期 spec §6.5）要求下次放行记 'rework'
+    // （主进程此前只有远端干预桥写 rework，本机执行器 / 手动启动一律被记成 initial）。
+    // 判断顺序不可反：配额续跑待放行优先（存量排队行的语义不因本修复变化）。
+    // startRun 的幂等分支（已有活动 run 时直接返回、不新建）不吃这个判断——
+    // 双触发 / 开机重扫时第二个调用拿回的是同一个 run，trigger 参数不生效
     startRun(taskId, {
-      trigger: isQuotaResumePending(taskId) ? 'quota_retry' : 'initial',
+      trigger: isQuotaResumePending(taskId)
+        ? 'quota_retry'
+        : countRuns(taskId) > 0
+          ? 'rework'
+          : 'initial',
       executionSessionId,
     });
 

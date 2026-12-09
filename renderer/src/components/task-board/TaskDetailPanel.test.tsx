@@ -568,7 +568,7 @@ describe('TaskDetailPanel 待收尾徽标与催收尾按钮（spec §3.5/§3.6�
         makeTask({ status: 'in_progress', archivedAt: 1700000000000 }),
       );
       render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
-      await screen.findByText('#T-task-1 示例任务');
+      await screen.findByText('#task-1 示例任务');
 
       expect(screen.getByText('已归档 · 只读')).toBeInTheDocument();
       expect(screen.getByText('归档时间')).toBeInTheDocument();
@@ -601,7 +601,7 @@ describe('TaskDetailPanel 待收尾徽标与催收尾按钮（spec §3.5/§3.6�
       // get 永不 resolve：证明首帧内容完全来自 store 命中行，而非 IPC 返回
       mockApi.task.get.mockReturnValue(new Promise(() => {}) as ReturnType<typeof mockApi.task.get>);
       render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
-      expect(screen.getByText('#T-task-1 示例任务')).toBeInTheDocument();
+      expect(screen.getByText('#task-1 示例任务')).toBeInTheDocument();
       expect(screen.queryByText('加载中...')).not.toBeInTheDocument();
     });
 
@@ -615,7 +615,7 @@ describe('TaskDetailPanel 待收尾徽标与催收尾按钮（spec §3.5/§3.6�
       render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
       expect(screen.getByText('加载中...')).toBeInTheDocument();
       resolveGet(makeTask({ status: 'draft' }));
-      expect(await screen.findByText('#T-task-1 示例任务')).toBeInTheDocument();
+      expect(await screen.findByText('#task-1 示例任务')).toBeInTheDocument();
     });
   });
 });
@@ -819,10 +819,19 @@ describe('TaskDetailPanel 验收操作区（Task 24，预览 #21）', () => {
 });
 
 describe('TaskDetailPanel 头部形态与委派副标（S5，CONTRACT #24/#25）', () => {
-  it('主行「#T-{id} {任务名}」形态（CONTRACT #25 标题）', async () => {
+  it('主行「#{id} {任务名}」形态（CONTRACT #25 标题）', async () => {
     mockApi.task.get.mockResolvedValue(makeTask({ status: 'in_progress' }));
     render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
-    expect(await screen.findByText('#T-task-1 示例任务')).toBeInTheDocument();
+    expect(await screen.findByText('#task-1 示例任务')).toBeInTheDocument();
+  });
+
+  // 2026-12-09 修复 F2：主行模板曾写死 `#T-{id}` 前缀，而任务 id 本身已是 `T-001`，
+  // 面板顶栏与看板卡片又都是 `#{id}`——于是详情标题显示成「#T-T-001」。
+  it('主行不重复前缀：id 已是 T-001 → 只显示一次（修复前是 #T-T-001）', async () => {
+    mockApi.task.get.mockResolvedValue(makeTask({ id: 'T-001', status: 'in_progress' }));
+    render(<TaskDetailPanel taskId="T-001" onClose={() => {}} />);
+    expect(await screen.findByText('#T-001 示例任务')).toBeInTheDocument();
+    expect(screen.queryByText(/#T-T-/)).not.toBeInTheDocument();
   });
 
   it('out 行 → 副标「→ 节点名 · 工作站」（routing 目标 getNodes 解析 + 账本 workspaceName）', async () => {
@@ -866,7 +875,7 @@ describe('TaskDetailPanel 头部形态与委派副标（S5，CONTRACT #24/#25）
   it('本地任务（delegationRole=null）→ 副标整行不渲染，hub 两口零调用', async () => {
     mockApi.task.get.mockResolvedValue(makeTask({ status: 'in_progress' }));
     render(<TaskDetailPanel taskId="task-1" onClose={() => {}} />);
-    await screen.findByText('#T-task-1 示例任务');
+    await screen.findByText('#task-1 示例任务');
     expect(screen.queryByTestId('task-route-line')).not.toBeInTheDocument();
     expect(mockApi.hub.taskList).not.toHaveBeenCalled();
     expect(mockApi.hub.getNodes).not.toHaveBeenCalled();
@@ -959,5 +968,53 @@ describe('TaskDetailPanel 指派 agent 一格：名字单行截断，「插件�
     expect(within(value).getByTitle('导航员').className).toBe('truncate');
     expect(value.children).toHaveLength(1);
     expect(within(value).queryByText('插件已停用')).toBeNull();
+  });
+});
+
+// ═══ F6（2026-12-09 修复，评审的范围外观察）：切换任务时关闭已打开的弹窗 ═══
+// editOpen / rejectOpen 是组件内状态，[taskId] 的 effect 只重置了 task 与 actionError——
+// 选中任务从 A 变成 B 后弹窗不关：编辑弹窗标题跟着变「编辑任务 #B」，表单里还是 A 的
+// 预填值，保存会把 A 的字段写进 B。鼠标路径被遮罩挡住，键盘 Tab 能摸到面板里的「母任务」
+// 链接触发切换——所以修复要把两个弹窗一起关掉。
+describe('TaskDetailPanel 切换任务时关闭弹窗（F6）', () => {
+  afterEach(() => {
+    mockApi.agent.listMembers.mockReset().mockRejectedValue(new Error('no ipc in test'));
+    mockApi.team.list.mockReset().mockRejectedValue(new Error('no ipc in test'));
+    mockApi.session.list.mockReset().mockRejectedValue(new Error('no ipc in test'));
+  });
+
+  it('打开任务 A 的编辑弹窗后选中任务 B → 编辑弹窗关闭（不把 A 的表单带进 B）', async () => {
+    const taskA = makeTask({ id: 'T-A', title: '任务 A', status: 'draft' });
+    const taskB = makeTask({ id: 'T-B', title: '任务 B', status: 'draft' });
+    mockApi.task.get.mockImplementation(async (id: string) => (id === 'T-B' ? taskB : taskA));
+    // 编辑弹窗打开时会拉成员 / 团队 / 会话候选（弹窗自身的数据面）
+    mockApi.agent.listMembers.mockResolvedValue([]);
+    mockApi.team.list.mockResolvedValue([]);
+    mockApi.session.list.mockResolvedValue([]);
+
+    const { rerender } = render(<TaskDetailPanel taskId="T-A" onClose={() => {}} />);
+    fireEvent.click(await screen.findByRole('button', { name: '编辑任务' }));
+    expect(await screen.findByRole('dialog', { name: '编辑任务 #T-A' })).toBeInTheDocument();
+
+    rerender(<TaskDetailPanel taskId="T-B" onClose={() => {}} />);
+    // 面板标题跟着换成 B，且旧的编辑弹窗不残留
+    expect(await screen.findByText('#T-B 任务 B')).toBeInTheDocument();
+    // 按「编辑任务」查（不按 #T-A）：F6 缺陷的形态正是弹窗不关、标题跟着 B 变成
+    // 「编辑任务 #T-B」——按 #T-A 查会在修复前也为 null，丢掉鉴别力（2026-12-09 复审）
+    expect(screen.queryByRole('dialog', { name: /编辑任务/ })).not.toBeInTheDocument();
+  });
+
+  it('打开任务 A 的打回弹窗后选中任务 B → 打回弹窗关闭', async () => {
+    const taskA = makeTask({ id: 'T-A', title: '任务 A', status: 'submitted' });
+    const taskB = makeTask({ id: 'T-B', title: '任务 B', status: 'submitted' });
+    mockApi.task.get.mockImplementation(async (id: string) => (id === 'T-B' ? taskB : taskA));
+
+    const { rerender } = render(<TaskDetailPanel taskId="T-A" onClose={() => {}} />);
+    fireEvent.click(await screen.findByRole('button', { name: '打回返工' }));
+    expect(screen.getByRole('dialog', { name: '打回返工' })).toBeInTheDocument();
+
+    rerender(<TaskDetailPanel taskId="T-B" onClose={() => {}} />);
+    expect(await screen.findByText('#T-B 任务 B')).toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: '打回返工' })).not.toBeInTheDocument();
   });
 });

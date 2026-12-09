@@ -98,6 +98,12 @@ function renderDialog(task: TaskRow, onSaved = vi.fn()): void {
   );
 }
 
+/** 弹窗里的表单元素。F4（2026-12-09）：按钮行移进 Dialog footer 后不再在 form 里，
+ *  程序化提交从 dialog 取 form（断言本身不放宽） */
+function getForm(): HTMLFormElement {
+  return screen.getByRole('dialog').querySelector('form')!;
+}
+
 describe('EditTaskDialog 预填', () => {
   it('打开时预填标题/描述/优先级/指派', async () => {
     renderDialog(makeTask({}));
@@ -135,7 +141,7 @@ describe('EditTaskDialog 循环规则（RecurrenceField 接入，Task 12）', ()
     await screen.findByText('编辑任务 #T-001');
     expect(screen.getByRole('radio', { name: '每天' })).toHaveAttribute('aria-checked', 'true');
     expect(screen.getByRole('button', { name: '9 点' })).toHaveAttribute('aria-pressed', 'true');
-    fireEvent.submit(screen.getByRole('button', { name: '保存' }).closest('form')!);
+    fireEvent.submit(getForm());
     await waitFor(() => expect(mockApi.task.update).toHaveBeenCalled());
     const patch = mockApi.task.update.mock.calls[0]![1] as { recurrenceRule: string | null; scheduledAt: number | null };
     expect(patch.recurrenceRule).toBe('cron:0 9 * * *');
@@ -151,7 +157,7 @@ describe('EditTaskDialog 循环规则（RecurrenceField 接入，Task 12）', ()
   it('带 cron 规则的任务打开后不改规则直接保存 → 补丁里的规则串原样', async () => {
     renderDialog(makeTask({ status: 'draft', recurrenceRule: 'cron:0 8-18/2 * * 1-5' }));
     await screen.findByText('编辑任务 #T-001');
-    fireEvent.submit(screen.getByRole('button', { name: '保存' }).closest('form')!);
+    fireEvent.submit(getForm());
     await waitFor(() => expect(mockApi.task.update).toHaveBeenCalled());
     const patch = mockApi.task.update.mock.calls[0]![1] as { recurrenceRule: string | null };
     expect(patch.recurrenceRule).toBe('cron:0 8-18/2 * * 1-5');
@@ -160,7 +166,7 @@ describe('EditTaskDialog 循环规则（RecurrenceField 接入，Task 12）', ()
   it('不带规则的任务保存 → 补丁里的规则是 null', async () => {
     renderDialog(makeTask({ status: 'draft' }));
     await screen.findByText('编辑任务 #T-001');
-    fireEvent.submit(screen.getByRole('button', { name: '保存' }).closest('form')!);
+    fireEvent.submit(getForm());
     await waitFor(() => expect(mockApi.task.update).toHaveBeenCalled());
     const patch = mockApi.task.update.mock.calls[0]![1] as { recurrenceRule: string | null };
     expect(patch.recurrenceRule).toBeNull();
@@ -199,7 +205,7 @@ describe('EditTaskDialog 循环规则（RecurrenceField 接入，Task 12）', ()
       />,
     );
     expect(screen.getByRole('radio', { name: /^人工验收/ })).toBeChecked();
-    fireEvent.submit(screen.getByRole('button', { name: '保存' }).closest('form')!);
+    fireEvent.submit(getForm());
     await waitFor(() => expect(mockApi.task.update).toHaveBeenCalled());
     const patch = mockApi.task.update.mock.calls[0]![1] as { autoAccept: boolean };
     expect(patch.autoAccept).toBe(false);
@@ -250,7 +256,7 @@ describe('EditTaskDialog 循环规则（RecurrenceField 接入，Task 12）', ()
     renderDialog(makeTask({ status: 'draft', recurrenceRule: '???' }));
     await screen.findByRole('alert');
     expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
-    fireEvent.submit(screen.getByRole('button', { name: '保存' }).closest('form')!);
+    fireEvent.submit(getForm());
     expect(mockApi.task.update).not.toHaveBeenCalled();
   });
 });
@@ -602,5 +608,69 @@ describe('EditTaskDialog 委派目标候选（插件总闸 R6）', () => {
     const sel = await targetSelect(3);
     expect(labels(sel)).toEqual(['请选择 agent', 'coder', 'pm-agent']);
     expect([...sel.options].some((o) => o.disabled)).toBe(false);
+  });
+});
+
+// ═══ F4（2026-12-09 修复）：按钮不再被顶到折叠线下 ═══
+// 编辑任务弹窗自然高度超过窗口上限，按钮行曾放在可滚动的内容区末尾——「不重复」之外
+// 都要滚到底才看得到「保存」。修法：按钮行移进 Dialog 的 footer（不随内容滚动），
+// 提交按钮用 form 属性关联表单。jsdom 量不了布局，这里锁结构与关联契约。
+describe('EditTaskDialog 按钮行（F4：footer 常驻可见 + form 属性关联）', () => {
+  it('取消 / 保存都在 Dialog 的 footer 里，提交按钮经 form 属性关联表单', async () => {
+    renderDialog(makeTask({ status: 'draft' }));
+    await screen.findByText('编辑任务 #T-001');
+    const cancel = screen.getByRole('button', { name: '取消' });
+    const save = screen.getByRole('button', { name: '保存' });
+    const footer = cancel.closest('footer');
+    expect(footer).not.toBeNull();
+    expect(save.closest('footer')).toBe(footer);
+    // footer 是弹窗的直接子元素、在滚动内容区之外（内容区 = 表单的父级）
+    expect(footer!.parentElement).toBe(screen.getByRole('dialog'));
+    const form = getForm();
+    expect(form.parentElement!.contains(save)).toBe(false);
+    // 提交按钮经 form 属性关联到表单（按钮自身不在 form 里）
+    expect(form.id).not.toBe('');
+    expect(save).toHaveAttribute('form', form.id);
+    expect(form.contains(save)).toBe(false);
+    expect(cancel.closest('form')).toBeNull();
+  });
+
+  it('按钮的禁用条件不变：标题为空时保存仍禁用（footer 里的提交按钮）', async () => {
+    renderDialog(makeTask({ status: 'draft', title: '   ' }));
+    await screen.findByText('编辑任务 #T-001');
+    expect(screen.getByRole('button', { name: '保存' })).toBeDisabled();
+  });
+});
+
+// ═══ F4 修复环（2026-12-09 评审）：保存失败的提示必须常驻可见 ═══
+// 按钮行移进 Dialog footer 后，用户不滚动就能点「保存」；但错误条此前仍是可滚动
+// form 的最后一个子元素——表单自然高度 816–1304、弹窗上限 831 时它在视口之外，
+// 用户点完保存只看到按钮恢复可点、看不到失败原因（本组件没有 toast 兜底）。
+// 修法：错误提示跟按钮一起进 footer 同行——左边错误、右边按钮。
+describe('EditTaskDialog 保存失败提示（F4 修复环）', () => {
+  it('保存失败 → role=alert 文案正确，且错误条在 Dialog 的 footer 里（不随内容滚动）', async () => {
+    mockApi.task.update.mockRejectedValue(new Error('标题被并发改过，请重试'));
+    renderDialog(makeTask({ status: 'draft' }));
+    await screen.findByText('编辑任务 #T-001');
+    fireEvent.click(screen.getByRole('button', { name: '保存' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('标题被并发改过，请重试');
+    // 与「保存」按钮同在一个 footer 里（常驻可见），不在滚动表单内
+    expect(alert.closest('footer')).not.toBeNull();
+    const form = getForm();
+    expect(form.contains(alert)).toBe(false);
+    expect(form.parentElement!.contains(alert)).toBe(false);
+    // 错误在场时按钮仍可再次提交（原行为不变：按钮不禁用）
+    expect(screen.getByRole('button', { name: '保存' })).toBeEnabled();
+  });
+});
+
+// D2（2026-12-09 真机验收修订）：滚动条槽只在任务弹窗这一层传，Dialog 原子件不全局加。
+// 否则两个 1000px 双栏壳（内容区 overflow-hidden）右侧各多出 8px 槽，内边距不对称。
+describe('EditTaskDialog 滚动条槽（D2：经 bodyClassName 传入，不落在 Dialog 原子件）', () => {
+  it('内容区（表单的父级）带 [scrollbar-gutter:stable]', async () => {
+    renderDialog(makeTask({ status: 'draft' }));
+    await screen.findByText('编辑任务 #T-001');
+    expect(getForm().parentElement).toHaveClass('[scrollbar-gutter:stable]');
   });
 });

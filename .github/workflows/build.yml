@@ -44,7 +44,7 @@ jobs:
         run: pnpm --filter ./electron build
 
       - name: Rebuild native modules for Electron
-        run: cd electron && npx electron-rebuild -f -w better-sqlite3 -w keytar
+        run: cd electron && npx electron-rebuild -f -o better-sqlite3,keytar
 
       - name: Package (dmg)
         run: pnpm --filter ./electron exec electron-builder -- --mac --publish never
@@ -95,7 +95,7 @@ jobs:
         run: pnpm --filter ./electron build
 
       - name: Rebuild native modules for Electron
-        run: cd electron && npx electron-rebuild -f -w better-sqlite3 -w keytar
+        run: cd electron && npx electron-rebuild -f -o better-sqlite3,keytar
 
       - name: Package (AppImage + deb)
         run: pnpm --filter ./electron exec electron-builder -- --linux --publish never
@@ -141,7 +141,7 @@ jobs:
         run: pnpm --filter ./electron build
 
       - name: Rebuild native modules for Electron
-        run: cd electron && npx electron-rebuild -f -w better-sqlite3 -w keytar
+        run: cd electron && npx electron-rebuild -f -o better-sqlite3,keytar
 
       - name: Package (nsis exe)
         run: pnpm --filter ./electron exec electron-builder -- --win --publish never

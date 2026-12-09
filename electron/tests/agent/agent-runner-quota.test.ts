@@ -76,6 +76,22 @@ function seedDispatchTask(): void {
   startRun(TASK_ID, { trigger: 'initial', executionSessionId: sessionId });
 }
 
+/** 建以任务身份跑的 in_progress 行 + run #1（origin=user，执行经 executeTask）——锁定循环检测终止的落态 */
+function seedUserTask(taskId: string): void {
+  insertTask({
+    id: taskId,
+    origin: 'user',
+    workspaceId: 'ws',
+    title: '用户看板任务',
+    status: 'in_progress',
+    creatorUserId: 'user-owner',
+    assigneeAgentId: 'inst-sub',
+    executionSessionId: sessionId,
+    startedAt: Date.now(),
+  });
+  startRun(taskId, { trigger: 'initial', executionSessionId: sessionId });
+}
+
 function mkMockChild(): ChildProcess {
   const handlers: Record<string, (...args: unknown[]) => void> = {};
   return {
@@ -126,13 +142,13 @@ function mkRunner(pool: WarmPool): AgentRunner {
   });
 }
 
-async function executeOnRunner(): Promise<ChildProcess> {
+async function executeOnRunner(taskId: string = TASK_ID): Promise<ChildProcess> {
   const child = mkMockChild();
   const warmPool = new WarmPool({ spawn: vi.fn().mockResolvedValue(child) });
   await warmPool.warm('inst-sub');
   const runner = mkRunner(warmPool);
   await runner.executeTask({
-    taskId: TASK_ID,
+    taskId,
     executionSessionId: sessionId,
     body: 'x',
     streamSessionId: 'ss-quota',
@@ -244,5 +260,37 @@ describe('AgentRunner task-end：派发链 LLM 失败 / 配额上限 → 失败�
       raw.routing_json === null || !Object.prototype.hasOwnProperty.call(JSON.parse(raw.routing_json), 'quotaRetryCount'),
       '成功结局清计数（防 followup 复用链 id 时计数串轮）',
     ).toBe(true);
+  });
+
+  it('循环检测终止的 end chunk（finishReason=error + 说明）→ 以任务身份启动的回合 failed、原因就是说明', async () => {
+    // 回归锁（设计 2026-12-09）：任务 1 把循环检测终止的结束信号从 stop 改成
+    // error + 说明。主进程零改动——这里锁的是「以任务身份启动的回合」（task-driven，
+    // 如派发链 / 重启后的断点续跑）在收到 finishReason=error 的结束信号后经
+    // transitionTaskTerminal 落 failed：只发 end chunk（不带 task-end 的 error），
+    // 失败原因必须取 lastFinish.error 那句说明，而不是回落成「agent 执行出错」；
+    // 不能进 submitted 或 waiting_human。注意不是看板任务 ephemeral kickoff 回合的
+    // 行为——那个回合不经过 transitionTaskTerminal，任务停在进行中。
+    const userTaskId = 'q-user-loop';
+    seedUserTask(userTaskId);
+    const child = await executeOnRunner(userTaskId);
+    const loopGuardText = '检测到连续 3 次重复调用 bash，回合已强制终止（防循环保护）';
+
+    getMessageHandler(child)({
+      type: 'end',
+      streamSessionId: 'ss-quota',
+      finishReason: 'error',
+      error: loopGuardText,
+    });
+    getMessageHandler(child)({ type: 'task-end', streamSessionId: 'ss-quota', taskId: userTaskId });
+
+    const row = getTask(userTaskId)!;
+    expect(row.status, '循环检测终止 = 失败的回合').toBe('failed');
+    expect(row.errorMessage, '失败原因就是结束信号里的那句说明（不被包裹）').toBe(loopGuardText);
+    expect(row.status).not.toBe('submitted');
+    expect(row.status).not.toBe('waiting_human');
+    const run = getDb()
+      .prepare('SELECT status FROM task_runs WHERE task_id = ? ORDER BY run_no DESC LIMIT 1')
+      .get(userTaskId) as { status: string };
+    expect(run.status, '活动 run 一并落 failed').toBe('failed');
   });
 });

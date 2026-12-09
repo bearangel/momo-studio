@@ -11,15 +11,15 @@
 //      evaluate task:start → 拒绝「依赖完成前不可启动」（同含 T-id 人话）
 //   3. DAG 视图：依赖图入口可切 + 分层渲染（A 第 1 层 / B 第 2 层 / C 第 3 层）
 //      + 只读（dag 画板零 sortable 注册——aria-roledescription 计数锁）+ 可切回
-//   4. A 完成（evaluate IPC：scheduledAt 未来防 executor 抢跑 + 状态机链
-//      assigned → in_progress → completed）→ B 角标消失（C 仍在——正负双控）
+//   4. A 完成（evaluate IPC：v2 两段式生命周期 start → submit → accept）→ B 角标
+//      消失（C 仍在——正负双控）
 //   5. 批量 5 行含 1 行坏依赖（引用不存在 T-999）→ 4 成 1 败 per-line 错误
 //      （toast 摘要含坏行原文 + 「依赖任务 T-999 不存在」）+ 4 张新卡落板
 //   6. M4.3 外派派发闸全链（mock hub 最小面——hello/ping/group.*/task.*，结构沿
 //      hub-distribution.spec mock hub 裁剪）：外派批量两行（受阻行 :: T-B 未完成 /
 //      解锁行 :: T-A 已完成）→ 受阻行建链落板 blocked + 提交 toast 人话拒绝
 //      「任务存在未完成依赖（T-002），依赖完成前不可派发」+ 解锁行即刻委派
-//      （mock hub 捕获 task.dependsOn 透传）→ B 完成（evaluate 状态机链）→
+//      （mock hub 捕获 task.dependsOn 透传）→ B 完成（两段式生命周期）→
 //      受阻行卡右键「重试派发」→ toast「已派发给」（retryDispatch 闸放行）
 //
 // 触达深度标注（如实记录）：
@@ -32,8 +32,9 @@
 //     move→active 列的依赖闸（move.ts「不可启动」分支）要求任务先入 assigned 态，
 //     对「建链即 blocked」的 draft 任务不可达（状态机预检先行拒绝）——与启动闸
 //     同模板同源（lifecycle.ts 单点），此处不重复构造。
-//   - A 完成：evaluate IPC（状态机合法链），卡片操作路径（拖拽入已完成列）因
-//     零几何约束不采用——两侧同走 transitionTaskStatus 单点。
+//   - A 完成：evaluate IPC（v2 两段式：指派占位执行员 → task:start 建 run →
+//     task:submit 交付 → task:accept 验收），卡片操作路径（拖拽入已完成列）因
+//     零几何约束不采用——两侧同走 lifecycle-runs 单点。
 //   - 场景 6：外派提交链全真实 UI（CreateTaskDialog 外派 `::` 解析 →
 //     hub:submitRoutedTask → 建链 → 闸拒绝 per-line toast）；hub 侧为 mock
 //     （真实 hub 链背书 = tests/hub 单测 + hub-distribution e2e——本场景锁闸语义，
@@ -72,9 +73,15 @@ type WinApi = {
     workspace: { list(): Promise<Array<{ id: string; name: string }>> };
     task: {
       list(input: { workspaceId: string }): Promise<Array<{ id: string }>>;
+      get(id: string): Promise<{ id: string; status: string } | null>;
       update(id: string, patch: Record<string, unknown>): Promise<void>;
       transition(id: string, to: string): Promise<unknown>;
       start(id: string, opts?: Record<string, unknown>): Promise<unknown>;
+      submit(id: string, deliverable: { summary: string }): Promise<unknown>;
+      accept(id: string): Promise<unknown>;
+    };
+    agent: {
+      listMembers(workspaceId: string): Promise<Array<{ instanceId: string; agentName: string }>>;
     };
     hub: {
       getStatus(): Promise<{ state: string }>;
@@ -83,6 +90,9 @@ type WinApi = {
     };
   };
 };
+
+/** 场景 2 建的占位执行员定义名（场景 4/6 完成任务时复用该成员做「指派目标」） */
+const WORKER_AGENT_NAME = '依赖链占位执行员';
 
 async function launchApp(): Promise<ElectronApplication> {
   const electronPath = electronRequire('electron') as string;
@@ -154,6 +164,45 @@ async function createBatchTasks(win: Page, lines: string[]): Promise<void> {
 /** 看板卡片定位（BoardCard 根是 button，卡面文本 `#T-xxx · 标题`） */
 function boardCard(win: Page, title: string) {
   return win.locator('button').filter({ hasText: title }).first();
+}
+
+/**
+ * 完成任务（v2 生命周期两段式，2026-11-13 起）。旧 `task:transition` 直转链
+ * （assigned → in_progress → completed）已随两段式验收收窄——transition 只剩
+ * 暂停（paused）/取消（cancelled），启动用 `task:start`、交付用 `task:submit`、
+ * 验收用 `task:accept`（见 electron/src/main/task/ipc.handlers.ts 头注与
+ * starter.ts startTask）。等价流程：
+ *   ① 指派占位执行员（draft 任务的启动资格：hasDelegationTarget）
+ *   ② task:start ——建 run + 转 in_progress + 注入 kickoff
+ *   ③ task:submit ——run submitted + 生成验收请求
+ *   ④ task:accept ——验收通过 → 任务 completed（B/C 的 blocked 派生随之解除）
+ *
+ * start 故意不 await：kickoff 回合会真去连场景 2 那个不可达 provider（重试五档
+ * ≈31s 后才判失败），而 run 行在建会话的同步事务里已经落库——提交/验收只需
+ * 赶在该回合被判失败之前（毫秒级）。迟到的失败落在已 accepted 的 run 上会被
+ * agent-runner 的 try/catch 吞掉（run 已非 running，状态以先落者为准）。
+ */
+async function completeTaskViaLifecycle(win: Page, taskId: string): Promise<void> {
+  await win.evaluate(
+    async ([id, wsName, workerName]) => {
+      const w = window as unknown as WinApi;
+      const ws = (await w.api.workspace.list()).find((x) => x.name === wsName);
+      if (!ws) throw new Error('workspace 不存在');
+      const worker = (await w.api.agent.listMembers(ws.id)).find((m) => m.agentName === workerName);
+      if (!worker) throw new Error(`占位执行员「${workerName}」不存在（场景 2 夹具）`);
+      await w.api.task.update(id, { assigneeAgentId: worker.instanceId });
+      void w.api.task.start(id, {}).catch(() => undefined);
+      // run 就绪即 in_progress（IPC 按到达顺序处理：start 先于 submit）
+      for (let i = 0; i < 100; i += 1) {
+        const row = await w.api.task.get(id);
+        if (row?.status === 'in_progress') break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      await w.api.task.submit(id, { summary: 'e2e：依赖链上游任务已完成（占位交付）' });
+      await w.api.task.accept(id);
+    },
+    [taskId, WS_NAME, WORKER_AGENT_NAME] as const,
+  );
 }
 
 // ── 场景 6 mock hub（最小面——结构沿 hub-distribution.spec 裁剪）─────────────
@@ -492,15 +541,9 @@ test.describe.serial('任务依赖链（M3.3 沉淀：批量建链 / blocked 角
     test.setTimeout(120_000);
     expect(win, '依赖场景1的实例').not.toBeNull();
 
-    // A 完成（evaluate IPC）：scheduledAt 置未来防 executor 抢跑（peek 闸
-    // scheduled_at <= now），再走状态机合法链 assigned → in_progress → completed
-    await win!.evaluate(async (id) => {
-      const w = window as unknown as WinApi;
-      await w.api.task.update(id, { scheduledAt: Date.now() + 3600_000 });
-      await w.api.task.transition(id, 'assigned');
-      await w.api.task.transition(id, 'in_progress');
-      await w.api.task.transition(id, 'completed');
-    }, idA);
+    // A 完成：v2 生命周期两段式（start → submit → accept）——旧 assigned →
+    // in_progress → completed 直转链已随 task:transition 收窄退役
+    await completeTaskViaLifecycle(win!, idA);
 
     // B 解锁：blocked 派生 = 依赖全部 completed（看板 5s 轮询刷新，留足窗口）
     await expect(
@@ -592,14 +635,8 @@ test.describe.serial('任务依赖链（M3.3 沉淀：批量建链 / blocked 角
     // 受阻行零委派（闸在 delegate 之前）
     expect(mockHub.delegateRequests.find((r) => r.title === '外派受阻行')).toBeUndefined();
 
-    // B 完成（场景4 同款状态机合法链）→ 受阻行解锁
-    await win!.evaluate(async (id) => {
-      const w = window as unknown as WinApi;
-      await w.api.task.update(id, { scheduledAt: Date.now() + 3600_000 });
-      await w.api.task.transition(id, 'assigned');
-      await w.api.task.transition(id, 'in_progress');
-      await w.api.task.transition(id, 'completed');
-    }, idB);
+    // B 完成（场景4 同款两段式生命周期：start → submit → accept）→ 受阻行解锁
+    await completeTaskViaLifecycle(win!, idB);
 
     // 重试派发（真实卡菜单 → hub:retryDispatch）：闸放行 → 已派发 toast
     await blockedCard.click({ button: 'right' });

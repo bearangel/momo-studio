@@ -1,0 +1,147 @@
+name: Checks
+
+# 每次 push 到 main 与 PR 都跑的类型检查 + 单测。
+# Build 只在打 v* 标签（或手动触发）时跑打包，E2E 只跑 Playwright——在此之间，
+# 普通推送在 CI 上没有任何类型检查与单测兜底（2026-12-09 之前合并完全靠本地全量门禁）。
+#
+# 重建原生模块用 -o（only）：-w（which-module）不排除其它模块，会把 renderer 测试依赖的
+# canvas 一起拿来编——它在托管 runner 上编不过、整步以 255 退出（E2E 自 2026-11-05 起
+# 一直败在这一步、测试从未跑起来）。
+#
+# Windows 的两个单测步骤自 2026-12-09 起为试验性、不阻塞（类型检查 / lint / 构建仍阻塞）：
+# electron 套件第一次在 Windows 上跑时 68 个测试文件失败
+# （临时目录清理 EPERM、按端口查杀进程等既有的平台差异，见该 job 的注释）。
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+# 同一 ref 只跑最新一次，旧的取消
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: 类型检查 + 单测（macOS）
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 必须在 setup-node 之前：Node 24 不再自带 pnpm shim，
+      # 缺这一步后面的 pnpm install 必失败。
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        # 不传 version：由 package.json 的 packageManager 字段决定
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Rebuild native modules for Electron
+        working-directory: electron
+        run: pnpm exec electron-rebuild -f -o better-sqlite3,keytar
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      # electron 有两个测试文件在没有 electron/dist 时按设计跳过——先构建让它们也跑。
+      # 按工作区分两步、不走根目录的 pnpm build：根脚本是 NODE_OPTIONS=… pnpm -r build，
+      # 这种环境变量前缀写法只有 POSIX shell 认识，Windows 的 pwsh / cmd 下会报错
+      - name: Build renderer
+        run: pnpm --filter ./renderer build
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+
+      - name: Build electron
+        run: pnpm --filter ./electron build
+
+      # 两个工作区的测试依次跑：根目录的 pnpm test 是并行的，
+      # 核数少的机器上沙箱测试会超预算
+      - name: Test electron
+        working-directory: electron
+        run: pnpm test
+        env:
+          # 开发机在东八区；个别用例按本地时间断言（如 markdown-exporter），托管 runner 是 UTC
+          TZ: Asia/Shanghai
+
+      - name: Test renderer
+        working-directory: renderer
+        run: pnpm test
+        env:
+          # 开发机在东八区；个别用例按本地时间断言（如 markdown-exporter），托管 runner 是 UTC
+          TZ: Asia/Shanghai
+
+  windows:
+    name: 类型检查 + 单测（Windows，单测试验性——不阻塞）
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        # 不传 version：由 package.json 的 packageManager 字段决定
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Rebuild native modules for Electron
+        working-directory: electron
+        run: pnpm exec electron-rebuild -f -o better-sqlite3,keytar
+
+      - name: Typecheck
+        run: pnpm typecheck
+
+      - name: Lint
+        run: pnpm lint
+
+      # electron 有两个测试文件在没有 electron/dist 时按设计跳过——先构建让它们也跑。
+      # 按工作区分两步、不走根目录的 pnpm build：根脚本是 NODE_OPTIONS=… pnpm -r build，
+      # 这种环境变量前缀写法只有 POSIX shell 认识，Windows 的 pwsh / cmd 下会报错
+      - name: Build renderer
+        run: pnpm --filter ./renderer build
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
+
+      - name: Build electron
+        run: pnpm --filter ./electron build
+
+      # 试验性（2026-12-09 起不阻塞）：electron 套件第一次在 Windows 上跑时 68 个测试文件失败
+      # （临时目录清理 EPERM、按端口查杀进程等既有的平台差异），清单见 PR #28 的首次运行。
+      # 只放开两个测试步骤——Windows 上的类型检查 / lint / 构建仍然阻塞；清零之后去掉这两处 continue-on-error。
+      - name: Test electron
+        working-directory: electron
+        run: pnpm test
+        env:
+          # 开发机在东八区；个别用例按本地时间断言（如 markdown-exporter），托管 runner 是 UTC
+          TZ: Asia/Shanghai
+        continue-on-error: true
+
+      # 同上：Windows 的 renderer 套件暂不阻塞
+      - name: Test renderer
+        working-directory: renderer
+        run: pnpm test
+        env:
+          # 开发机在东八区；个别用例按本地时间断言（如 markdown-exporter），托管 runner 是 UTC
+          TZ: Asia/Shanghai
+        continue-on-error: true

@@ -27,9 +27,16 @@ import { insertSession, listSessionMembers } from '../../src/main/storage/sessio
 // starter.ts 延迟 import（与实现模块解耦）：顶层 await 在 CJS 类型检查下不可用——
 // beforeAll 懒 import 保持「延迟加载」语义（import 发生在全部 vi.mock 提升之后）。
 type StarterModule = typeof import('../../src/main/task/starter');
+type LifecycleModule = typeof import('../../src/main/task/lifecycle-runs');
+type RunsRepoModule = typeof import('../../src/main/storage/tasks/runs-repo');
 let startTask!: StarterModule['startTask'];
+let submitRun!: LifecycleModule['submitRun'];
+let rejectTask!: LifecycleModule['rejectTask'];
+let listRuns!: RunsRepoModule['listRuns'];
 beforeAll(async () => {
   ({ startTask } = await import('../../src/main/task/starter'));
+  ({ submitRun, rejectTask } = await import('../../src/main/task/lifecycle-runs'));
+  ({ listRuns } = await import('../../src/main/storage/tasks/runs-repo'));
 });
 
 const tmpRoot = path.join(
@@ -422,5 +429,57 @@ describe('startTask execution_room 决策树', () => {
     expect(listSessionMembers(retry.executionSessionId).map((m) => m.instanceId)).toEqual([
       'inst-not-exist',
     ]);
+  });
+});
+
+// ═══ F3（2026-12-09 修复，真机验收 D7）：拖拽 / 手动启动的返工 run 被记成首次运行 ═══
+// 全部「进入进行中」的生产流量都经 startTask；它记账新 run 时曾固定 trigger='initial'，
+// 而设计（2026-11-13 任务生命周期 spec §6.5）写的是「打回不建新 run——回 assigned 排队，
+// 下次放行记 rework」。任务已有 run 再启动 = 返工；配额续跑待放行的行仍优先记 quota_retry。
+describe('run 触发方式记账（F3）', () => {
+  /** 生产合法链需要一个真实执行会话（submitRun 的验收请求 session_id FK → sessions） */
+  function seedAssigned(): { taskId: string; execSessionId: string } {
+    const exec = insertSession({ workspaceId: 'ws1', title: '执行', kind: 'chat' });
+    const t = insertTask({
+      workspaceId: 'ws1',
+      title: '返工任务',
+      creatorUserId: '@owner:home',
+      status: 'assigned',
+      executionSessionId: exec.id,
+    });
+    return { taskId: t.id, execSessionId: exec.id };
+  }
+
+  it('首跑记 initial；打回回 assigned 后再启动 → 新 run 记 rework、runNo 递增；已 in_progress 幂等不新建第三个 run', async () => {
+    const { taskId, execSessionId } = seedAssigned();
+    await startTask(taskId, { executionSessionId: execSessionId });
+    const first = listRuns(taskId);
+    expect(first).toHaveLength(1);
+    expect(first[0]!.trigger).toBe('initial');
+
+    // 生产打回链：提交 → 打回（任务回 assigned，不建新 run）→ 再启动
+    await submitRun(taskId, { summary: '第一版交付' });
+    await rejectTask(taskId, '缺回滚语句，补上再提交');
+    expect(getTask(taskId)!.status).toBe('assigned');
+    expect(listRuns(taskId)).toHaveLength(1);
+
+    await startTask(taskId, { executionSessionId: execSessionId });
+    const runs = listRuns(taskId);
+    expect(runs).toHaveLength(2);
+    expect(runs[1]!.runNo).toBe(2);
+    expect(runs[1]!.trigger).toBe('rework'); // 旧实现固定 initial，这里红
+
+    // startRun 的幂等分支（已有活动 run 直接返回、不新建）不受本判断影响
+    await startTask(taskId, { executionSessionId: execSessionId });
+    expect(listRuns(taskId)).toHaveLength(2);
+  });
+
+  it('配额续跑待放行行（routing_json 带 quotaRetryCount）→ 仍记 quota_retry（优先于 rework）', async () => {
+    const { taskId, execSessionId } = seedAssigned();
+    getDb()
+      .prepare('UPDATE tasks SET routing_json = ? WHERE id = ?')
+      .run(JSON.stringify({ quotaRetryCount: 1 }), taskId);
+    await startTask(taskId, { executionSessionId: execSessionId });
+    expect(listRuns(taskId)[0]!.trigger).toBe('quota_retry');
   });
 });
