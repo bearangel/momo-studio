@@ -2938,14 +2938,16 @@ export async function runTaskChatLoop(
       // 失败回执（设计稿 D12）：回合内调过 fail_task → 回执按 failed 投递——
       // fail_task 是子 agent 的失败通道（任务行与 run 已落 failed），此前终文
       // 非空时回执错报 completed。判定序收敛到 dispatch-reply-status 单点
-      // 纯函数（判定表整体单测锁定）：adjudication 之后依次 failed/aborted →
-      // failed（含 minor-6 的 abort → failed 语义）、finalText → completed、
-      // 空终文兜底 failed。stats.aborted 为可选 boolean，`=== true` 归一
-      //（undefined → 未 abort，语义同旧三元的 falsy 分支）。
+      // 纯函数（判定表整体单测锁定）：adjudication 之后依次 failed/aborted/
+      // terminated → failed（含 minor-6 的 abort → failed 语义与 2026-12-09 的
+      // 循环检测终止 → failed 语义）、finalText → completed、空终文兜底 failed。
+      // stats.aborted / stats.loopTerminated 为可选 boolean，`=== true` 归一
+      //（undefined → 未命中，语义同旧三元的 falsy 分支）。
       const replyStatus = resolveDispatchReplyStatus({
         adjudication: roundAdjudication !== null,
         failed: roundTaskFailed,
         aborted: stats.aborted === true,
+        terminated: stats.loopTerminated === true,
         hasFinalText: finalText.length > 0,
       });
       const replyBody = roundAdjudication
