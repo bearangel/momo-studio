@@ -27,7 +27,11 @@ vi.mock('../../src/main/agent/llm-provider', () => ({
 }));
 
 import { createLLMProvider } from '../../src/main/agent/llm-provider';
-import { runChatLoop, type RuntimeContext } from '../../src/main/agent/runtime-entry';
+import {
+  runChatLoop,
+  type RuntimeContext,
+  type RunChatLoopStats,
+} from '../../src/main/agent/runtime-entry';
 import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
 import { buildToolRegistry } from '../../src/main/agent/tools';
 import { formatDispatchHint } from '../../src/main/agent/prompt-hints';
@@ -355,17 +359,22 @@ describe('dispatch 同轮并发执行（spec 2026-08-25）', () => {
     ]);
     const dispatched = installDispatchInterceptor();
 
+    const stats: RunChatLoopStats = { toolCallsUsed: 0 };
     const result = await runChatLoop(
       parallelSessId,
       '并行查',
       makeMainConfig({ maxToolCalls: 1 }),
       makeContext(),
+      stats,
     );
 
     expect(dispatched).toEqual(['inst-researcher']);
     expect(idxOfChunk('tool_call', 'cB')).toBe(-1);
-    const endChunk = streamChunks().find((c) => c.type === 'end') as { finishReason: string };
+    const endChunk = streamChunks().find((c) => c.type === 'end') as { finishReason: string; error?: string };
     expect(endChunk.finishReason).toBe('budget_exhausted');
+    // 预算截断不是循环检测终止：无 error、不落 loopTerminated（设计 2026-12-09 §3.1）
+    expect(endChunk.error).toBeUndefined();
+    expect(stats.loopTerminated).toBeUndefined();
     expect(result).toBe('(工具预算耗尽)');
   });
 
@@ -418,12 +427,17 @@ describe('dispatch 同轮并发执行（spec 2026-08-25）', () => {
     ]);
     const dispatched = installDispatchInterceptor();
 
-    const result = await runChatLoop(parallelSessId, '重复任务', makeMainConfig(), makeContext());
+    const stats: RunChatLoopStats = { toolCallsUsed: 0 };
+    const result = await runChatLoop(parallelSessId, '重复任务', makeMainConfig(), makeContext(), stats);
 
     // 第 3 个成员在段扫描时命中重复检测（窗口内同签名计数 = 3）→ 段截断为前 2 个
     expect(dispatched).toEqual(['inst-researcher', 'inst-researcher']);
-    const endChunk = streamChunks().find((c) => c.type === 'end') as { finishReason: string };
-    expect(endChunk.finishReason).toBe('stop');
+    const endChunk = streamChunks().find((c) => c.type === 'end') as { finishReason: string; error?: string };
+    // 段内重复检测终止 = 失败的回合（设计 2026-12-09 §3.1）：error 带说明、回合标记
+    const loopGuardText = '检测到连续 3 次重复调用 dispatch:researcher，回合已强制终止（防循环保护）';
+    expect(endChunk.finishReason).toBe('error');
+    expect(endChunk.error).toBe(loopGuardText);
+    expect(stats.loopTerminated).toBe(true);
     expect(result).toContain('重复');
   });
 });

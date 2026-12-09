@@ -51,6 +51,7 @@ vi.mock('../../src/main/sandbox/path-resolve', async (importOriginal) => {
 import { createLLMProvider } from '../../src/main/agent/llm-provider';
 import { runChatLoop, type RunChatLoopStats } from '../../src/main/agent/runtime-entry';
 import type { RuntimeConfig } from '../../src/main/agent/runtime-config';
+import { getBuiltinLoopToolDefs } from '../../src/main/agent/builtin-tools';
 import { ShellTools } from '../../src/main/agent/tools/shell-tools';
 import { __setSandboxStateForTest } from '../../src/main/sandbox/probe';
 import { __setSandboxSettingsForTest } from '../../src/main/sandbox/settings';
@@ -69,6 +70,19 @@ const STREAM_ID = 'bg-loop-stream';
 /** process.send 收集到的流式 chunk（start / tool_call / tool_result / end / text） */
 function streamChunks(): Array<{ type?: string; result?: string; streamSessionId?: string }> {
   return sentChunks.map((c) => c as { type?: string; result?: string; streamSessionId?: string });
+}
+
+/**
+ * 循环检测终止说明（设计 2026-12-09 §3.1）：结束信号的 error、返回文本、
+ * 派发回执正文三个出口共用同一句；`3` 即 MAX_DUPLICATE_TOOLS。
+ */
+const LOOP_GUARD_TEXT = '检测到连续 3 次重复调用 bash，回合已强制终止（防循环保护）';
+
+/** 本流的 end chunk（没发过则 undefined） */
+function endChunkOf(): { finishReason: string; error?: string } | undefined {
+  return streamChunks().find((c) => c.type === 'end') as
+    | { finishReason: string; error?: string }
+    | undefined;
 }
 
 /** sentChunks 里最后一条 tool_result 的 result（没有就是空串） */
@@ -308,17 +322,25 @@ describe('bash 后台读取的循环检测豁免与流收尾清理（Task 8 / �
     expect(stats.toolCallsUsed).toBe(5);
     expect(sentChunks.some((c) => (c as { result?: string }).result?.includes('已强制终止防循环'))).toBe(false);
     expect(lastToolResult()).toContain('已结束（exit_code: 0');
+    // 豁免不受影响：正常收尾仍是 stop、无 error、不落 loopTerminated
+    expect(endChunkOf()).toMatchObject({ finishReason: 'stop' });
+    expect(endChunkOf()?.error).toBeUndefined();
+    expect(stats.loopTerminated).toBeUndefined();
   }, 20_000);
 
   it('不带等待时间的即时轮询连续 3 次 → 回合被循环检测终止', async () => {
     bgReadProvider({ command: 'sleep 8', timeoutMs: 1000 }, (bgId) => ({ bgId }), 6, '不该到这里');
     const ctx = makeContext();
+    const stats: RunChatLoopStats = { toolCallsUsed: 0 };
     const result = await runChatLoop(
-      'room', '空转', makeConfig(), ctx, undefined, undefined, undefined, ctx.streamSessionId,
+      'room', '空转', makeConfig(), ctx, stats, undefined, undefined, ctx.streamSessionId,
     );
     const startChunk = streamChunks().find((c) => c.type === 'start');
     expect(startChunk?.streamSessionId).toBe(ctx.streamSessionId);
-    expect(result).toContain('已强制终止防循环');
+    // 终止 = 失败的回合（设计 2026-12-09）：结束信号 error + 说明、回合标记、返回文本恒含说明
+    expect(endChunkOf()).toMatchObject({ finishReason: 'error', error: LOOP_GUARD_TEXT });
+    expect(stats.loopTerminated).toBe(true);
+    expect(result).toBe(LOOP_GUARD_TEXT);
   }, 20_000);
 
   it('对已结束命令带等待读取连续 3 次 → 回合被循环检测终止', async () => {
@@ -331,12 +353,15 @@ describe('bash 后台读取的循环检测豁免与流收尾清理（Task 8 / �
       '不该到这里',
     );
     const ctx = makeContext();
+    const stats: RunChatLoopStats = { toolCallsUsed: 0 };
     const result = await runChatLoop(
-      'room', '读已结束的命令', makeConfig(), ctx, undefined, undefined, undefined, ctx.streamSessionId,
+      'room', '读已结束的命令', makeConfig(), ctx, stats, undefined, undefined, ctx.streamSessionId,
     );
     const startChunk = streamChunks().find((c) => c.type === 'start');
     expect(startChunk?.streamSessionId).toBe(ctx.streamSessionId);
-    expect(result).toContain('已强制终止防循环');
+    expect(endChunkOf()).toMatchObject({ finishReason: 'error', error: LOOP_GUARD_TEXT });
+    expect(stats.loopTerminated).toBe(true);
+    expect(result).toBe(LOOP_GUARD_TEXT);
   }, 20_000);
 
   it('带多余参数的畸形读取连续 3 次 → 回合被循环检测终止（豁免不认 execute 会拒绝的形态）', async () => {
@@ -351,12 +376,46 @@ describe('bash 后台读取的循环检测豁免与流收尾清理（Task 8 / �
       '不该到这里',
     );
     const ctx = makeContext();
+    const stats: RunChatLoopStats = { toolCallsUsed: 0 };
     const result = await runChatLoop(
-      'room', '畸形读取', makeConfig(), ctx, undefined, undefined, undefined, ctx.streamSessionId,
+      'room', '畸形读取', makeConfig(), ctx, stats, undefined, undefined, ctx.streamSessionId,
     );
     const startChunk = streamChunks().find((c) => c.type === 'start');
     expect(startChunk?.streamSessionId).toBe(ctx.streamSessionId);
-    expect(result).toContain('已强制终止防循环');
+    expect(endChunkOf()).toMatchObject({ finishReason: 'error', error: LOOP_GUARD_TEXT });
+    expect(stats.loopTerminated).toBe(true);
+    expect(result).toBe(LOOP_GUARD_TEXT);
+  }, 20_000);
+
+  it('模型先说了话再卡死 → 返回文本 = 已积累正文 + 空行 + 说明，说明不丢', async () => {
+    // 每轮都发同一条 bash（签名只看工具名 + 参数，id 每轮不同、不参与），第 3 次
+    // 命中循环检测、在第 3 次执行之前终止。正文经 reply_segment 落成已积累段——
+    // accumulatedText 每轮工具执行前就被清空（runChatLoop 的「每轮 push 后重置」），
+    // 循环检测命中时它恒为空；能活到终止出口的「已积累正文」只有已持久化的分段。
+    const dupCall = (id: string): StreamDelta => ({
+      type: 'tool_use',
+      toolCall: { id, name: 'bash', arguments: { command: 'echo hi' } },
+    });
+    mockProviderMultiRound([
+      [
+        { type: 'text', content: '我先看看。' },
+        {
+          type: 'tool_use',
+          toolCall: { id: 'c-seg', name: 'reply_segment', arguments: { summary: '我先看看。' } },
+        },
+        dupCall('c-dup-1'),
+        { type: 'done', finishReason: 'tool_use' },
+      ],
+      [dupCall('c-dup-2'), { type: 'done', finishReason: 'tool_use' }],
+    ]);
+    // 生产里 reply_segment 恒在模型可见面（buildRuntimeContext 的 getBuiltinLoopToolDefs）；
+    // 本文件 makeContext 的 tools 是空数组，这里补上，让 mock 的调用是「工具真的可调」
+    const ctx: RuntimeContext = { ...makeContext(), tools: getBuiltinLoopToolDefs() };
+    const result = await runChatLoop(
+      'room', '说话再空转', makeConfig(), ctx, undefined, undefined, undefined, ctx.streamSessionId,
+    );
+    expect(endChunkOf()).toMatchObject({ finishReason: 'error', error: LOOP_GUARD_TEXT });
+    expect(result).toBe('我先看看。\n\n' + LOOP_GUARD_TEXT);
   }, 20_000);
 
   it('源码锁：end chunk 全部经 sendEndChunk 发送（runChatLoop 内不发裸 end chunk）', () => {
