@@ -211,12 +211,15 @@ export function EditTaskDialog({ open, onClose, onSaved, task, workspaceId }: Ed
     }
   };
 
+  // 内容区固定滚动条槽（F4；真机验收 D2：只在本弹窗经 bodyClassName 传，Dialog 原子件
+  // 不全局加——否则 1000px 双栏壳的 overflow-hidden 内容区右侧也会多出 8px 槽）
   return (
     <Dialog
       open
       onClose={onClose}
       title={`编辑任务 #${task.id}`}
       width={480}
+      bodyClassName="[scrollbar-gutter:stable]"
       footer={
         <div className="flex w-full items-center gap-3">
           {/* 保存失败的提示常驻 footer（F4 修复环，2026-12-09 评审）：不随内容滚动、

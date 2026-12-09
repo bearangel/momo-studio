@@ -720,12 +720,15 @@ export function CreateTaskDialog({ open, onClose, onCreated, workspaceId, worksp
     </>
   );
 
+  // 内容区固定滚动条槽（F4；真机验收 D2：只在本弹窗经 bodyClassName 传，Dialog 原子件
+  // 不全局加——否则 1000px 双栏壳的 overflow-hidden 内容区右侧也会多出 8px 槽）
   return (
     <Dialog
       open
       onClose={onClose}
       title={mode === 'single' ? '新建任务' : '批量新建'}
       width={520}
+      bodyClassName="[scrollbar-gutter:stable]"
       headerExtra={
         <>
           <Segmented

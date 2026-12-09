@@ -120,15 +120,16 @@ describe('Dialog', () => {
 
   // 2026-12-09 修复 F4：新建 / 编辑任务弹窗的按钮曾放在可滚动的内容区末尾，表单一长
   // 就被顶到折叠线下；内容区没有 scrollbar-gutter，切换模式时滚动条出现 / 消失把整张
-  // 表单挤动 8px。内容区固定留出滚动条槽，footer 是内容区的兄弟（不随内容滚动）。
-  it('内容区带 [scrollbar-gutter:stable]（滚动条出现时不挤动内容宽度）', () => {
+  // 表单挤动 8px。真机验收修订（D2）：滚动条槽只属于那两个弹窗，Dialog 原子件恢复原样
+  // ——加回全局会让两个 1000px 双栏壳（内容区 overflow-hidden）右侧多出 8px 槽。
+  it('原子件内容区不带 [scrollbar-gutter:stable]（槽由需要的弹窗经 bodyClassName 传入）', () => {
     render(
       <Dialog open onClose={() => {}} title="T">
         <p data-testid="body-copy">正文</p>
       </Dialog>,
     );
     const body = screen.getByTestId('body-copy').parentElement!;
-    expect(body).toHaveClass('[scrollbar-gutter:stable]');
+    expect(body).not.toHaveClass('[scrollbar-gutter:stable]');
     expect(body).toHaveClass('overflow-auto');
   });
 

@@ -664,3 +664,13 @@ describe('EditTaskDialog 保存失败提示（F4 修复环）', () => {
     expect(screen.getByRole('button', { name: '保存' })).toBeEnabled();
   });
 });
+
+// D2（2026-12-09 真机验收修订）：滚动条槽只在任务弹窗这一层传，Dialog 原子件不全局加。
+// 否则两个 1000px 双栏壳（内容区 overflow-hidden）右侧各多出 8px 槽，内边距不对称。
+describe('EditTaskDialog 滚动条槽（D2：经 bodyClassName 传入，不落在 Dialog 原子件）', () => {
+  it('内容区（表单的父级）带 [scrollbar-gutter:stable]', async () => {
+    renderDialog(makeTask({ status: 'draft' }));
+    await screen.findByText('编辑任务 #T-001');
+    expect(getForm().parentElement).toHaveClass('[scrollbar-gutter:stable]');
+  });
+});

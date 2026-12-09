@@ -1952,3 +1952,20 @@ describe('CreateTaskDialog 本机单任务提交失败（F4 修复环第 2 轮�
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 });
+
+// D2（2026-12-09 真机验收修订）：滚动条槽只在本弹窗经 bodyClassName 传入，
+// Dialog 原子件不再全局携带（1000px 双栏壳右侧会多出 8px 槽）。
+describe('CreateTaskDialog 滚动条槽（D2：经 bodyClassName 传入，不落在 Dialog 原子件）', () => {
+  beforeEach(() => {
+    mockListAssignments.mockReset().mockResolvedValue([]);
+    mockTeamList.mockReset().mockResolvedValue([]);
+    mockSessionList.mockReset().mockResolvedValue([]);
+    mockTaskGroupList.mockReset().mockResolvedValue([]);
+  });
+
+  it('内容区（表单的父级）带 [scrollbar-gutter:stable]', () => {
+    render(<CreateTaskDialog open onClose={() => {}} onCreated={() => {}} workspaceId="ws1" />);
+    const form = screen.getByRole('dialog').querySelector('form')!;
+    expect(form.parentElement).toHaveClass('[scrollbar-gutter:stable]');
+  });
+});

@@ -78,9 +78,10 @@ export function Dialog({ open, onClose, title, children, footer, width = 480, ar
             <div className="ml-auto flex items-center gap-1.5">{headerExtra}</div>
           )}
         </header>
-        {/* 内容区固定留出滚动条槽（F4，2026-12-09）：内容从放得下变成放不下时滚动条
-            出现 / 消失会把内容宽度挤动（实测 8px）——stable 让槽位常驻，切换模式不再横移 */}
-        <div className={cn('flex-1 overflow-auto px-5 pb-2 text-[13px] text-secondary [scrollbar-gutter:stable]', bodyClassName)}>{children}</div>
+        {/* 内容区可滚动（滚动条槽不在这里全局加——2026-12-09 真机验收 D2：那会让
+            两个 1000px 双栏壳的 overflow-hidden 内容区右侧也多出 8px。需要防横移的
+            弹窗（新建 / 编辑任务）经 bodyClassName 自行传入 [scrollbar-gutter:stable]） */}
+        <div className={cn('flex-1 overflow-auto px-5 pb-2 text-[13px] text-secondary', bodyClassName)}>{children}</div>
         {footer ? <footer className="flex justify-end gap-2 px-5 py-4">{footer}</footer> : null}
       </div>
     </>,
