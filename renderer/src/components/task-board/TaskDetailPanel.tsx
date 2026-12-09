@@ -215,6 +215,11 @@ export function TaskDetailPanel({ taskId, onClose }: TaskDetailPanelProps) {
     // taskId 切换时先落 store 命中行（同上：零等待防空白），无命中才显示加载中
     setTask(storeTask);
     setActionError(null);
+    // F6（2026-12-09 修复）：切任务时关掉上一任务打开的弹窗。弹窗是组件内状态，
+    // 不关的话编辑弹窗标题会跟着变成「编辑任务 #B」，表单里却还是 A 的预填值——
+    // 保存就把 A 的字段写进了 B（打回弹窗同类：理由写给了 B）
+    setEditOpen(false);
+    setRejectOpen(false);
     void ipc.task.get(taskId).then((t) => {
       if (!cancelled) setTask(t);
     });

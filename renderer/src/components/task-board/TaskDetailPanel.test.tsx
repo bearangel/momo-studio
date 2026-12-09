@@ -970,3 +970,49 @@ describe('TaskDetailPanel 指派 agent 一格：名字单行截断，「插件�
     expect(within(value).queryByText('插件已停用')).toBeNull();
   });
 });
+
+// ═══ F6（2026-12-09 修复，评审的范围外观察）：切换任务时关闭已打开的弹窗 ═══
+// editOpen / rejectOpen 是组件内状态，[taskId] 的 effect 只重置了 task 与 actionError——
+// 选中任务从 A 变成 B 后弹窗不关：编辑弹窗标题跟着变「编辑任务 #B」，表单里还是 A 的
+// 预填值，保存会把 A 的字段写进 B。鼠标路径被遮罩挡住，键盘 Tab 能摸到面板里的「母任务」
+// 链接触发切换——所以修复要把两个弹窗一起关掉。
+describe('TaskDetailPanel 切换任务时关闭弹窗（F6）', () => {
+  afterEach(() => {
+    mockApi.agent.listMembers.mockReset().mockRejectedValue(new Error('no ipc in test'));
+    mockApi.team.list.mockReset().mockRejectedValue(new Error('no ipc in test'));
+    mockApi.session.list.mockReset().mockRejectedValue(new Error('no ipc in test'));
+  });
+
+  it('打开任务 A 的编辑弹窗后选中任务 B → 编辑弹窗关闭（不把 A 的表单带进 B）', async () => {
+    const taskA = makeTask({ id: 'T-A', title: '任务 A', status: 'draft' });
+    const taskB = makeTask({ id: 'T-B', title: '任务 B', status: 'draft' });
+    mockApi.task.get.mockImplementation(async (id: string) => (id === 'T-B' ? taskB : taskA));
+    // 编辑弹窗打开时会拉成员 / 团队 / 会话候选（弹窗自身的数据面）
+    mockApi.agent.listMembers.mockResolvedValue([]);
+    mockApi.team.list.mockResolvedValue([]);
+    mockApi.session.list.mockResolvedValue([]);
+
+    const { rerender } = render(<TaskDetailPanel taskId="T-A" onClose={() => {}} />);
+    fireEvent.click(await screen.findByRole('button', { name: '编辑任务' }));
+    expect(await screen.findByRole('dialog', { name: '编辑任务 #T-A' })).toBeInTheDocument();
+
+    rerender(<TaskDetailPanel taskId="T-B" onClose={() => {}} />);
+    // 面板标题跟着换成 B，且旧的编辑弹窗不残留
+    expect(await screen.findByText('#T-B 任务 B')).toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('打开任务 A 的打回弹窗后选中任务 B → 打回弹窗关闭', async () => {
+    const taskA = makeTask({ id: 'T-A', title: '任务 A', status: 'submitted' });
+    const taskB = makeTask({ id: 'T-B', title: '任务 B', status: 'submitted' });
+    mockApi.task.get.mockImplementation(async (id: string) => (id === 'T-B' ? taskB : taskA));
+
+    const { rerender } = render(<TaskDetailPanel taskId="T-A" onClose={() => {}} />);
+    fireEvent.click(await screen.findByRole('button', { name: '打回返工' }));
+    expect(screen.getByRole('dialog', { name: '打回返工' })).toBeInTheDocument();
+
+    rerender(<TaskDetailPanel taskId="T-B" onClose={() => {}} />);
+    expect(await screen.findByText('#T-B 任务 B')).toBeInTheDocument();
+    expect(screen.queryByRole('dialog', { name: '打回返工' })).not.toBeInTheDocument();
+  });
+});
