@@ -100,6 +100,11 @@ import {
   retryFailedMcpDiscovery,
   mcpDiscoveryFailureOf,
   listMcpDiscoveryFailures,
+  // 启动期发现预算（agent-wake-reliability）：boot 的 discoverMcpTools 只给它
+  // 有界预算（单 server 10s / 总 20s），慢 MCP 不再把 boot 拖进握手超时
+  BOOT_MCP_DISCOVERY_PER_SERVER_MS,
+  BOOT_MCP_DISCOVERY_TOTAL_MS,
+  type McpBootDiscoveryBudget,
 } from './mcp-bridge';
 // 回合起点的停止闩（设计 2026-12-09 mcp-session-recovery · R16）：补发现的等待
 // 发生在 runChatLoop 的 abort 监听器注册之前，等待期间点停止要靠它接住
@@ -296,6 +301,15 @@ function errWithTrace(err: unknown): string {
 // 共用此实例，保证 read 标记（read_file）与守门判定（edit_file / write_file）落在
 // 同一存储上——此前两处均未注入，可选链静默失效导致守门在生产 no-op（终审 C1）。
 const readTracker = new ReadTracker();
+
+// 启动期 MCP 发现预算（agent-wake-reliability）：boot 的 discoverMcpTools 只拿
+// 有界预算（数值单源在 mcp-bridge），父进程握手超时（runtime-spawner 的
+// RUNTIME_READY_TIMEOUT_MS = 60s）必须覆盖本预算 + 余量——关系由
+// tests/agent/runtime-boot-handshake.test.ts 的常量锁钉死。
+const BOOT_MCP_DISCOVERY_BUDGET: McpBootDiscoveryBudget = {
+  perServerMs: BOOT_MCP_DISCOVERY_PER_SERVER_MS,
+  totalMs: BOOT_MCP_DISCOVERY_TOTAL_MS,
+};
 
 // ─── 压缩合成条前缀（spec §6.1/§6.2 + Task 4 审查交接） ─────────────────────
 //
@@ -886,7 +900,7 @@ ${skillIndex}`
   const tools: LLMToolDef[] = [
     ...getAllToolDefs(toolModules),
     ...getVirtualToolDefs(skillRegistry),
-    ...(await discoverMcpTools(config)),
+    ...(await discoverMcpTools(config, BOOT_MCP_DISCOVERY_BUDGET)),
     // v25 Task 10（spec §4.7）：dispatch 注入条件 = 会话快照判定
     // （isLeader && subAgents 非空，取代 v1 role==='main'）
     ...(config.isLeader && config.subAgents.length > 0

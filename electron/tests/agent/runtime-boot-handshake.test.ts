@@ -110,7 +110,12 @@ vi.mock('node:child_process', async (importOriginal) => ({
   fork: vi.fn(() => fake.newChild()),
 }));
 
-import { spawnForAgent } from '../../src/main/agent/runtime-spawner';
+import {
+  spawnForAgent,
+  // 关系锁（Task 2 agent-wake-reliability）：默认握手超时必须覆盖启动发现预算 + 余量
+  RUNTIME_READY_TIMEOUT_MS,
+} from '../../src/main/agent/runtime-spawner';
+import { BOOT_MCP_DISCOVERY_TOTAL_MS } from '../../src/main/agent/mcp-bridge';
 
 // ─── 公共装置 ───────────────────────────────────────────────────────────────
 
@@ -152,6 +157,13 @@ beforeEach(() => {
   // 握手用例同样经真实 spawnForAgent，沿用临时目录 + 全量迁移夹具
   process.env.AP_USER_DATA_DIR = tmpRoot;
   runMigrations();
+});
+
+// 常量关系锁（Task 2 agent-wake-reliability）：默认握手超时必须 ≥ 启动发现
+// 总预算 + 30s 余量——发现预算只钳 MCP 桥的启动期发现，握手超时是父进程
+// kill 子进程的最后防线，二者关系靠这里锁死（预算改大而超时没跟上会先红）。
+it('默认握手超时覆盖启动发现预算 + 30s 余量', () => {
+  expect(RUNTIME_READY_TIMEOUT_MS).toBeGreaterThanOrEqual(BOOT_MCP_DISCOVERY_TOTAL_MS + 30_000);
 });
 
 describe('runtime-ready 握手（fake child 层）', () => {
