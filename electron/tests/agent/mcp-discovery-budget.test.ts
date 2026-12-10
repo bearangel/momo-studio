@@ -1,0 +1,110 @@
+// electron/tests/agent/mcp-discovery-budget.test.ts
+//
+// 启动期 MCP 发现预算（agent-wake-reliability · 子进程侧）回归锁。
+//
+// 契约（mcp-bridge.ts）：
+//   - discoverMcpTools 可带预算 { perServerMs, totalMs }：单 server 超时钳在
+//     min(perServerMs, 总预算剩余)；总预算用尽后不再发请求，逐个按
+//     「启动期发现预算已用尽」登记（回合起点退避重试兜底）
+//   - 不带预算时行为不变（仍 30s 缺省超时）
+//   - retryFailedMcpDiscovery 不吃预算（回合起点重试仍是 30s）——预算只在
+//     boot 那一轮生效，不泄漏进重试路径
+//
+// 夹具照 mcp-discovery-retry.test.ts：真实 mcp-bridge、process.send 桩、
+// emitChildIpcMessage 下行投递、__resetMcpDiscoveryStateForTest /
+// __setMcpDiscoveryClockForTest。预算的流逝用真实 Date.now（不注入时钟），
+// 注入时钟只管退避表——所以用例里的预算都取 10–20ms 这种真实可等的小值。
+
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import {
+  discoverMcpTools,
+  retryFailedMcpDiscovery,
+  hasDueMcpDiscoveryRetry,
+  mcpDiscoveryFailureOf,
+  __resetMcpDiscoveryStateForTest,
+  __setMcpDiscoveryClockForTest,
+} from '../../src/main/agent/mcp-bridge';
+import { emitChildIpcMessage } from './child-ipc-sim';
+
+const originalSend = process.send;
+
+/** process.send 桩收到的上行消息（子 → 主） */
+let sent: Array<Record<string, unknown>> = [];
+
+const isListTools = (m: Record<string, unknown>): boolean => m.type === 'mcp:listTools';
+
+/** 任务书夹具：cfg = { workspaceId: 'ws', mcpNames: [...] } */
+const cfg = (mcpNames: string[]): { workspaceId: string; mcpNames: string[] } => ({
+  workspaceId: 'ws',
+  mcpNames,
+});
+
+/** 等到恰好 n 条 mcp:listTools 已发出，返回它们（配对 id 用） */
+async function waitForSentLists(n: number): Promise<Array<Record<string, unknown>>> {
+  await vi.waitFor(() => expect(sent.filter(isListTools)).toHaveLength(n));
+  return sent.filter(isListTools);
+}
+
+/** 以 {id, tools} / {id, error} 应答一条 mcp:listTools 请求（id 取发出的消息） */
+function answerListTools(req: Record<string, unknown>, payload: { tools?: unknown; error?: string }): void {
+  emitChildIpcMessage({ id: req.id, ...payload });
+}
+
+beforeEach(() => {
+  __resetMcpDiscoveryStateForTest();
+  __setMcpDiscoveryClockForTest(() => 1_000_000_000_000);
+  sent = [];
+  process.send = ((msg: unknown): boolean => {
+    sent.push(msg as Record<string, unknown>);
+    return true;
+  }) as NonNullable<typeof process.send>;
+});
+
+afterEach(() => {
+  process.send = originalSend;
+});
+
+describe('启动期 MCP 发现预算（agent-wake-reliability · 子进程侧）', () => {
+  it('B1 第一个 server 超时 + 总预算用尽：只发一条请求，两条都登记且到期', async () => {
+    // 裁定 R-P1：总预算（10ms）严格小于单 server 超时（20ms）——第一条请求被
+    // 钳到 10ms，超时落地后剩余预算 ≤ 0，第二个 server 保证被跳过（零请求），
+    // 不靠定时器精度
+    const p = discoverMcpTools(cfg(['slow-a', 'slow-b']) as never, { perServerMs: 20, totalMs: 10 });
+    await waitForSentLists(1);
+    await p; // 10ms（钳后）超时后返回；不回答第一条
+    expect(sent.filter(isListTools)).toHaveLength(1);
+    expect(mcpDiscoveryFailureOf('slow-a')).toMatch(/工具发现超时/);
+    expect(mcpDiscoveryFailureOf('slow-b')).toMatch(/启动期发现预算已用尽/);
+    expect(hasDueMcpDiscoveryRetry(cfg(['slow-a', 'slow-b']) as never)).toBe(true);
+  });
+
+  it('B2 快速 server：两条都返回、无失败登记', async () => {
+    const p = discoverMcpTools(cfg(['fast-a', 'fast-b']) as never, { perServerMs: 1000, totalMs: 2000 });
+    const first = await waitForSentLists(1);
+    answerListTools(first[0]!, { tools: [{ name: 't0', description: 'd', inputSchema: {} }] });
+    const second = await waitForSentLists(2);
+    answerListTools(second[1]!, { tools: [{ name: 't1', description: 'd', inputSchema: {} }] });
+    expect((await p).map((d) => d.name)).toEqual(['mcp:fast-a:t0', 'mcp:fast-b:t1']);
+    expect(mcpDiscoveryFailureOf('fast-a')).toBeNull();
+    expect(mcpDiscoveryFailureOf('fast-b')).toBeNull();
+  });
+
+  it('B3 总预算 0：零请求，全部按预算用尽登记', async () => {
+    const p = discoverMcpTools(cfg(['a', 'b']) as never, { perServerMs: 10, totalMs: 0 });
+    expect(await p).toEqual([]);
+    expect(sent.filter(isListTools)).toHaveLength(0);
+    expect(mcpDiscoveryFailureOf('a')).toMatch(/启动期发现预算已用尽/);
+    expect(mcpDiscoveryFailureOf('b')).toMatch(/启动期发现预算已用尽/);
+  });
+
+  it('B4 预算跳过 → 回合起点重试仍发请求并恢复（预算不泄漏到重试路径）', async () => {
+    const boot = discoverMcpTools(cfg(['slow']) as never, { perServerMs: 20, totalMs: 20 });
+    await waitForSentLists(1);
+    await boot; // 第一条超时
+    const rp = retryFailedMcpDiscovery(cfg(['slow']) as never);
+    const reqs = await waitForSentLists(2);
+    answerListTools(reqs[1]!, { tools: [{ name: 'q', description: 'd', inputSchema: {} }] });
+    expect(await rp).toEqual([{ name: 'mcp:slow:q', description: 'd', inputSchema: {} }]);
+    expect(mcpDiscoveryFailureOf('slow')).toBeNull();
+  });
+});

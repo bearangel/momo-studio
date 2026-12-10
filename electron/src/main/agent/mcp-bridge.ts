@@ -15,11 +15,27 @@ import type { RuntimeConfig } from './runtime-config';
 /** 单次 MCP IPC 调用的超时时间（毫秒） */
 const MCP_CALL_TIMEOUT_MS = 30_000;
 
+/** 启动期单 server 发现预算（只在 boot 使用；回合起点重试 / 工具调用仍是 30s） */
+export const BOOT_MCP_DISCOVERY_PER_SERVER_MS = 10_000;
+/** 启动期发现总预算 */
+export const BOOT_MCP_DISCOVERY_TOTAL_MS = 20_000;
+
+/** 启动期发现预算（agent-wake-reliability）：单 server 超时与总预算，见 discoverMcpTools */
+export interface McpBootDiscoveryBudget {
+  perServerMs: number;
+  totalMs: number;
+}
+
 /**
  * 请求主进程列出某 MCP server 暴露的工具（启动时发现工具定义用）。
  * 通过 process.send 发送 mcp:listTools，监听 process('message') 等待配对响应。
+ * timeoutMs 缺省 30s；启动期发现经 discoverMcpTools 的预算钳到更小的值。
  */
-function requestMcpListTools(workspaceId: string, mcpName: string): Promise<McpToolInfo[]> {
+function requestMcpListTools(
+  workspaceId: string,
+  mcpName: string,
+  timeoutMs: number = MCP_CALL_TIMEOUT_MS,
+): Promise<McpToolInfo[]> {
   return new Promise<McpToolInfo[]>((resolve, reject) => {
     if (!process.send) {
       reject(new Error('MCP 工具发现不可用：子进程未建立 IPC 通道'));
@@ -28,8 +44,8 @@ function requestMcpListTools(workspaceId: string, mcpName: string): Promise<McpT
     const id = randomId();
     const timer = setTimeout(() => {
       process.off('message', handler);
-      reject(new Error(`MCP ${mcpName} 工具发现超时（${MCP_CALL_TIMEOUT_MS / 1000}s）`));
-    }, MCP_CALL_TIMEOUT_MS);
+      reject(new Error(`MCP ${mcpName} 工具发现超时（${timeoutMs / 1000}s）`));
+    }, timeoutMs);
     const handler = (msg: unknown): void => {
       const m = msg as {
         type?: string;
@@ -98,12 +114,34 @@ export function requestMcpCall(
 /**
  * 启动时发现全部配置 MCP server 的工具定义，转为 LLMToolDef（name 格式 mcp:<server>:<tool>）。
  * 单个 MCP 发现失败只记录日志并跳过，不阻塞 agent 上线。
+ * 带预算时（agent-wake-reliability，只在 boot 传）：单 server 超时钳在
+ * min(perServerMs, 总预算剩余)，总预算用尽后不再发请求、逐个按「预算已用尽」
+ * 登记（回合起点退避重试兜底）；不带预算时行为不变（仍 30s 缺省超时）。
+ * 预算流逝用真实 Date.now（不用注入时钟——注入时钟只管退避表，见 reportDiscoveryFailure）。
  */
-export async function discoverMcpTools(config: RuntimeConfig): Promise<LLMToolDef[]> {
+export async function discoverMcpTools(
+  config: RuntimeConfig,
+  budget?: McpBootDiscoveryBudget,
+): Promise<LLMToolDef[]> {
   const defs: LLMToolDef[] = [];
+  const startedAt = Date.now();
   for (const mcpName of config.mcpNames) {
+    let timeoutMs = MCP_CALL_TIMEOUT_MS;
+    if (budget) {
+      const remaining = budget.totalMs - (Date.now() - startedAt);
+      if (remaining <= 0) {
+        // 总预算用尽：不发请求，按预算用尽登记（与发现失败同一登记路径，
+        // 回合起点的退避重试照常兜底）
+        reportDiscoveryFailure(
+          mcpName,
+          new Error(`启动期发现预算已用尽（${budget.totalMs / 1000}s，将在回合起点重试）`),
+        );
+        continue;
+      }
+      timeoutMs = Math.min(budget.perServerMs, remaining);
+    }
     try {
-      const tools = await requestMcpListTools(config.workspaceId, mcpName);
+      const tools = await requestMcpListTools(config.workspaceId, mcpName, timeoutMs);
       defs.push(...toMcpToolDefs(mcpName, tools));
     } catch (err) {
       // P1 可观测性修复：除了 stderr 一行 + 静默跳过，还向主进程发一次性
