@@ -384,9 +384,12 @@ describe('package-mac 入口脚本的源码锁', () => {
 
   it('预检与 G5 两个调用点都走 guardSpawnError + describeNativeCheckSpawnFailure', () => {
     const code = codeOnly(fs.readFileSync(path.join(SCRIPTS, 'package-mac.mjs'), 'utf8'));
-    // 各出现至少 2 次（guardSpawnError 的定义行也计一处，阈值按裁定写 ≥2）
-    expect((code.match(/guardSpawnError\(/g) ?? []).length).toBeGreaterThanOrEqual(2);
+    // describeNativeCheckSpawnFailure 只在入口里被调用、不在入口里定义：
+    // ≥2 恰是预检与 G5 两个调用点，删掉任何一个都会红
     expect((code.match(/describeNativeCheckSpawnFailure\(/g) ?? []).length).toBeGreaterThanOrEqual(2);
+    // guardSpawnError 的 3 = 入口里的函数定义 1 次 + 预检 / G5 两个调用点；
+    // 以后定义形态改了（改名 / 移走定义），这个数要跟着核
+    expect((code.match(/guardSpawnError\(/g) ?? []).length).toBeGreaterThanOrEqual(3);
   });
 
   it('三个脚本都能被运行时以 --check 通过（语法锁）', () => {
