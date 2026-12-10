@@ -91,6 +91,10 @@ npx pnpm@9.0.0 build
 # G1 asar 内协议包版本 = electron/package.json 的 pin；G2 协议 PROTOCOL_VERSION 与仓库实装一致
 # G3 runtime 子进程 eager 依赖图零 electron 运行期依赖；G4 打包 runtime-entry 可加载
 cd electron && node scripts/package-win.mjs          # 加 --no-build 复用既有 dist
+
+# mac 安装包本地打包（Apple Silicon；原生模块预检 + 构建 + 打包 + 对产物做 5 道门禁，详见脚本头注释）
+# G1–G4 同 Windows；G5 包内原生模块在打包运行时下真实加载。只支持 arm64；不主动签名、不公证
+cd electron && node scripts/package-mac.mjs          # 加 --no-build 复用既有 dist
 ```
 
 ## 单元测试文件存放规范
@@ -162,6 +166,8 @@ docs/       — 设计文档(specs) + 实施计划(plans) + 开发指南(dev)
 | `flex-wrap` 行里给标题用 `flex-auto`（或把 Dialog 的按钮挪进固定 footer 后忘了滚动区里的错误条） | 看板卡片头部改成可换行后，两字标题的常见卡片徽标也掉到第二行（2026-12-09 真机验收实录：标题按整行内容宽参与换行判断，`#T-0xx · ` 前缀一拼几乎所有标题都放不下）；「保存」进了 footer 后保存失败的错误条留在表单底部，表单一高就落在视口外（同批评审查出） | 换行判断用的是各项的假设主轴尺寸：要「保底宽度以下才换行」写 `flex-1` + `min-w-[Npx]`（N 取「真缺陷会挤到的宽度」与「改前可读的单徽标卡」之间，用实测的徽标宽度代入两个不等式核），常见卡必须用静态复现在真 Chromium 里量到逐像素不变；控件进了固定 footer，与它相关的提示（错误条）要跟着进 footer |
 | 后台命令的读取在「有新输出」上返回可以早于 `close` 几毫秒（读取如此设计） | 断言进程结束后的副作用（沙箱 profile 清理、状态 `ended`）的用例偶发红，复跑又绿（2026-12-08 bash 长命令转后台分支两次撞上，修复见 `e39f7762`） | 断言前先用 `vi.waitFor` 钉住终态，不要拿读取返回的时机当进程已结束 |
 | 聊天循环夹具里两处流 id 不相等 | 夹具不仿真生产的不变量——聊天循环的局部 `streamSessionId` 是 `streamSessionIdOverride ?? parentStreamSessionId ?? randomUUID()`，`ctx.streamSessionId` 是工具上下文的流 id，不传覆盖值时两边不是同一个 id（生产里 AgentRunner 预分配的 id 两边都传，恒相等）。现有接线的三处（登记 / 豁免判定 / 收尾清理）键全是 `ctx.streamSessionId`，只漏传第 8 个参数时查表、豁免、清理照常命中，失败的只是 `startChunk` 的流 id 断言；若接线处误用循环局部 id 做键，后台命令表才查不到、豁免不命中、表清不掉 | 测试里给 `runChatLoop` 传第 8 个参数（覆盖值）= `ctx.streamSessionId`，与生产一致；接线三处一律用 `ctx.streamSessionId` 做键 |
+| `electron-builder -- <参数>` 之后的参数全部不生效 | pnpm 把 `--` 原样传给 electron-builder，yargs 把其后的 `--mac` / `--publish` / `--config.*` 都当成位置参数：照默认行为打当前平台、照常重建原生模块（2026-12-09 mac 打包实录；`.github/workflows/build.yml` 三个 job 是同样写法，出对的包只是因为默认值碰巧正确） | 调 electron-builder 不要带 `--`（`scripts/package-win.mjs` 走的就是不带 `--` 的命令行形态）。mac 走程序化接口（`scripts/package-mac.mjs` 的做法），直接给布尔值——不带 `--` 的 `--config.npmRebuild=false` 经 yargs 是字符串，在 26.15.3 上靠 app-builder-lib 配置校验里的类型强转才变成布尔，属隐式行为，不要依赖 |
+| electron-builder 打包前自动重建原生模块，扫的是整个 pnpm workspace | `npx pnpm@9.0.0 --filter ./electron dist` 在 mac 本机失败：`node-gyp failed to rebuild …/canvas@2.11.2`（`/bin/sh: pkg-config: command not found`）——`canvas`（electron 生产依赖 `pdfjs-dist` 的可选依赖）在本机编不了（2026-12-09 实录）；重建还会替换主检出里的原生二进制 | mac 打包走 `cd electron && node scripts/package-mac.mjs`（`npmRebuild: false`；打包前用要打进包里的那份 Electron 真实加载原生模块，不对就停下并给出 `electron-rebuild` 命令） |
 
 ## 研发红线（2.0.0 主机验收 8 个 P0 教训沉淀）
 
