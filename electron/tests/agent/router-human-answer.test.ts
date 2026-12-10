@@ -29,7 +29,7 @@ vi.mock('electron', () => ({
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
-import { insertCycleAnchor } from '../../src/main/agent/cycle-state';
+import { insertCycleAnchor, hasOpenCycle } from '../../src/main/agent/cycle-state';
 import {
   RouterService,
   clearPendingHumanAnswers,
@@ -97,6 +97,7 @@ function mkRunner(opts: { steerResult?: boolean } = {}): MockRunner {
 }
 
 let pm: MockRunner;
+let sub: MockRunner;
 let svc: RouterService;
 let ensureRunner: ReturnType<typeof vi.fn>;
 const runners = new Map<string, AgentRunner>();
@@ -141,22 +142,26 @@ beforeEach(() => {
   db.prepare(
     `INSERT INTO workspaces (id, name, directory_path, owner_id) VALUES ('ws', 'T', '/tmp', '@o')`,
   ).run();
-  db.prepare(
-    `INSERT INTO agent_definitions
-       (id, name, slug, version, runtime, system_prompt, default_tools, default_mcps,
-        default_skills, source, description, icon_emoji, model_provider_id, model_name, task_driven)
-     VALUES (?, ?, ?, '1.0.0', 'declarative', 'p', '[]', '[]', '[]', 'custom', '', '🤖', 'prov-1', 'm', 1)`,
-  ).run('inst-pm', 'inst-pm', 'inst-pm');
-  db.prepare(
-    `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
-     VALUES (?, 'ws', ?, ?)`,
-  ).run('inst-pm', 'inst-pm', 'agent-inst-pm');
+  for (const inst of ['inst-pm', 'inst-sub']) {
+    db.prepare(
+      `INSERT INTO agent_definitions
+         (id, name, slug, version, runtime, system_prompt, default_tools, default_mcps,
+          default_skills, source, description, icon_emoji, model_provider_id, model_name, task_driven)
+       VALUES (?, ?, ?, '1.0.0', 'declarative', 'p', '[]', '[]', '[]', 'custom', '', '🤖', 'prov-1', 'm', 1)`,
+    ).run(inst, inst, inst);
+    db.prepare(
+      `INSERT INTO workspace_agent_members (instance_id, workspace_id, agent_definition_id, agent_user_id)
+       VALUES (?, 'ws', ?, ?)`,
+    ).run(inst, inst, `agent-${inst}`);
+  }
   const s1 = insertSession({ workspaceId: 'ws', title: 'human-answer' });
   addSessionMember(s1.id, 'inst-pm', true);
+  addSessionMember(s1.id, 'inst-sub', false);
   sess1 = s1.id;
   // 双会话夹具（B8 用例）：同一主 agent 的第二个会话
   const s2 = insertSession({ workspaceId: 'ws', title: 'human-answer-b' });
   addSessionMember(s2.id, 'inst-pm', true);
+  addSessionMember(s2.id, 'inst-sub', false);
   sess2 = s2.id;
   updateGlobalSettings({ cycleHardTimeoutMin: DEFAULT_TIMEOUT_MIN });
   __resetDispatchRegistryForTest();
@@ -168,9 +173,11 @@ beforeEach(() => {
   __resetIdleEdgeStateForTest();
   __resetPendingHumanAnswersForTest();
   pm = mkRunner();
+  sub = mkRunner();
   ensureRunner = vi.fn(async (): Promise<void> => undefined);
   runners.clear();
   runners.set('inst-pm', pm.runner);
+  runners.set('inst-sub', sub.runner);
   svc = new RouterService({ runners, ensureRunner });
   vi.useFakeTimers();
 });
@@ -268,10 +275,11 @@ describe('人工答复忙时排队（Task 3）', () => {
     expect(pm.executeTask).not.toHaveBeenCalled();
   });
 
-  it('B8 同一 agent 的多会话：A 的回合先结束、B 仍在跑 → B 的空闲边沿也 flush A 的排队答复', async () => {
+  it('B8 同一 agent 的多会话：A 的回合先结束、B 仍在跑 → B 的空闲边沿也 flush A 的排队答复，且不吞掉 B 的周期闭合', async () => {
     // A（sess1）排队一条；B（sess2）也登记一个在跑回合，模拟「A 先结束但 runner 仍忙」
     leaderBusyWithStream('s-a', sess1);
     leaderBusyWithStream('s-b', sess2);
+    insertCycleAnchor(sess2, []); // B 有未闭合周期——兄弟会话的叫起不能跳过 B 的闭合
     await svc.routeHumanAnswer({
       sessionId: sess1,
       assignmentId: 'inst-pm',
@@ -285,5 +293,37 @@ describe('人工答复忙时排队（Task 3）', () => {
     const bodies = pm.executeTask.mock.calls.map((c) => (c[0] as TaskConfig).body);
     expect(bodies).toContain('【人工答复】A 的答复');
     expect(__pendingHumanAnswersForTest().get(sess1)).toBeUndefined();
+    // 兄弟会话的叫起不跳过结束会话（B）的周期闭合（R-P9：返回值只看结束会话）
+    expect(hasOpenCycle(sess2).open).toBe(false);
+  });
+
+  it('B9 同一会话里别的成员开回合：不清队长的排队项', async () => {
+    // 队长排队一条；同一会话的成员 inst-sub 被 kickoff（systemKickoff）→ 不能清队长的队列
+    leaderBusyWithStream('s-live');
+    await svc.routeHumanAnswer({ sessionId: sess1, assignmentId: 'inst-pm', body: '【人工答复】批准' });
+    leaderRoundEnded('s-live');
+    await svc.routeUserChat({
+      sessionId: sess1,
+      assignmentId: 'inst-sub',
+      body: '成员 kickoff',
+      systemKickoff: true,
+    });
+    await flushWake();
+    expect(__pendingHumanAnswersForTest().get(sess1)).toHaveLength(1);
+    idle(sess1);
+    await flushWake();
+    const bodies = pm.executeTask.mock.calls.map((c) => (c[0] as TaskConfig).body);
+    expect(bodies).toContain('【人工答复】批准');
+  });
+
+  it('B10 flush 时只有另一作用域的在跑车道、没有本会话的在途派发：保留队列不丢', async () => {
+    // 模拟：A 的 base-scope 回合仍在跑（车道在场），team-scope 的空闲边沿到达
+    leaderBusyWithStream('s-live');
+    await svc.routeHumanAnswer({ sessionId: sess1, assignmentId: 'inst-pm', body: '【人工答复】批准' });
+    // 不经 idle() 清车道；直接调 onPmIdle，让 flush 看到 getLaneOf 在场但没有 claim
+    svc.onPmIdle(sess1, 'inst-pm', false, 0, 'stop');
+    await flushWake();
+    expect(pm.executeTask).not.toHaveBeenCalled();
+    expect(__pendingHumanAnswersForTest().get(sess1)).toHaveLength(1);
   });
 });

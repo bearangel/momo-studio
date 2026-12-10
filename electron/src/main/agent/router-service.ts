@@ -789,32 +789,43 @@ export class RouterService {
   }
 
   /**
-   * 空闲边沿的人工答复叫起（onPmIdle 第 2.5 步，R-P6）：按 assignmentId 遍历
-   * **所有**有排队项的会话逐会话复核并叫起——同一 agent 可能在多个会话各有
-   * 回合，空闲边沿只带最后结束会话的 id，只 flush 该会话会让同 agent 其它会话
-   * 的排队答复搁浅。flush 时某会话又忙起来了（并发新回合在跑 / 占道在途）→
-   * 该会话整份让位删除：并发回合的历史已含答复行（行已落库），不再补叫。
-   * 叫起经 routeUserChat fire-and-forget（失败只留痕——答复行已落库，用户下次
-   * 发消息时回合从历史读到；不自动重试，同 wakeLeader 的 AL-R17 口径）。
-   * @returns 是否叫起了回合（真则 onPmIdle 到此为止，闭合判定留给叫起回合
-   *          自己的空闲边沿）
+   * 空闲边沿的人工答复叫起（onPmIdle 第 2.5 步，R-P6 / R-P9 / R-P11）：按
+   * assignmentId 遍历**所有**有排队项的会话逐会话复核并叫起——同一 agent 可能
+   * 在多个会话各有回合，空闲边沿只带最后结束会话的 id，只 flush 该会话会让同
+   * agent 其它会话的排队答复搁浅。**返回值只看结束会话本身是否被叫起**
+   * （R-P9）：兄弟会话的叫起不跳过结束会话的闭合 / 收尾提醒 / 交接行——否则
+   * 结束会话唯一的空闲边沿被吞，自然闭合（§6.6）、一次性提醒（D22）与交接行
+   * （§7.5）都不再有机会发生。flush 时某会话有本 agent 的在途派发（占道标记
+   * 在场，R-P11）→ 该会话整份让位删除：并发回合的历史已含答复行（行已落库），
+   * 它自己的清除块随后收尾；只有车道条目在场（另一作用域的在跑回合 / 陈旧
+   * 条目）→ **保留队列跳过**——那个回合开始于答复入队之前，历史不含答复行，
+   * 删了就是丢；它自己回合结束的边沿会再来 flush。叫起经 routeUserChat
+   * fire-and-forget（失败只留痕——答复行已落库，用户下次发消息时回合从历史
+   * 读到；不自动重试，同 wakeLeader 的 AL-R17 口径）。
+   * @returns **结束会话**是否被叫起（真则 onPmIdle 到此为止，闭合判定留给
+   *          叫起回合自己的空闲边沿；只叫起了兄弟会话 → 继续走闭合判定）
    */
-  private flushPendingHumanAnswers(assignmentId: string): boolean {
+  private flushPendingHumanAnswers(endingSessionId: string, assignmentId: string): boolean {
     // 逐会话复核（B5）：空闲边沿时该 agent 的全部回合已归零，但排队项可能
     // 散在同 agent 名下的多个会话——不能只处理最后结束的那个会话
-    let woke = false;
+    let wokeEnding = false;
     for (const [sessionId, items] of [...pendingHumanAnswers]) {
       if (!items.some((i) => i.assignmentId === assignmentId)) continue;
-      if (getLaneOf(sessionId, assignmentId) || hasLaneClaim(sessionId, assignmentId)) {
+      // R-P11：本会话该 agent 的在途派发（占道标记在场）→ 让位删除，它的清除
+      // 块会收尾；只有车道条目在场（另一作用域的在跑回合 / 陈旧条目）→ 保留
+      // 队列跳过——派发与车道条目的关键差别：在途派发的回合历史必含答复行
+      //（答复先落库后路由），另一作用域的在跑回合未必
+      if (hasLaneClaim(sessionId, assignmentId)) {
         pendingHumanAnswers.delete(sessionId);
         logger.info('人工答复排队项让位给并发新回合', { sessionId, assignmentId, count: items.length });
         continue;
       }
+      if (getLaneOf(sessionId, assignmentId)) continue;
       pendingHumanAnswers.delete(sessionId);
       const body = items.map((i) => i.body).join('\n\n');
       const streamSessionId = [...items].reverse().find((i) => i.streamSessionId)?.streamSessionId;
       logger.info('人工答复排队项叫起新回合', { sessionId, assignmentId, count: items.length });
-      woke = true;
+      if (sessionId === endingSessionId) wokeEnding = true;
       void this.routeUserChat({
         sessionId,
         assignmentId,
@@ -827,7 +838,7 @@ export class RouterService {
         });
       });
     }
-    return woke;
+    return wokeEnding;
   }
 
   /**
@@ -1022,11 +1033,16 @@ export class RouterService {
       // 排队项再叫起就是重复回合。「task-config 已发、子进程尚未读历史」的
       // 窄窗口可能漏清一次 → 重复叫起一次，按 at-least-once 接受（设计 §9.6，
       // 不加子进程侧 ack）。queuedAt <= dispatchedAt 判「更早」：本块与
-      // executeTask 之间无让出点，此刻新入队的项不可能早于该时刻
+      // executeTask 之间无让出点，此刻新入队的项不可能早于该时刻。
+      // assignmentId 过滤（R-P10）：本块也处理同会话其他成员的回合（kickoff /
+      // 成员派发）——成员的回合不是排队项的收件人，其历史也不含队长的答复行，
+      // 清了队长的项就丢（队长的下一个边沿 flush 到空队列 → 无叫起）
       const dispatchedAt = Date.now();
       const queued = pendingHumanAnswers.get(input.sessionId);
       if (queued) {
-        const keep = queued.filter((i) => i.queuedAt > dispatchedAt);
+        const keep = queued.filter(
+          (i) => i.queuedAt > dispatchedAt || i.assignmentId !== input.assignmentId,
+        );
         const removed = queued.length - keep.length;
         if (keep.length === 0) pendingHumanAnswers.delete(input.sessionId);
         else pendingHumanAnswers.set(input.sessionId, keep);
@@ -3146,10 +3162,11 @@ export class RouterService {
     //（B8：重投动作的 info 单一来源在 ReceiptDelivery「空闲边沿重投未确认
     // 回执」——此前的「…（叫起新回合）」与之重复，每个投递动作只留一条）
     if (this.receiptDelivery.onLeaderIdle(sessionId)) return;
-    // 2.5 人工答复排队项叫起（fix/agent-wake-reliability Task 3，R-P6）：按
-    //     assignmentId 遍历本 leader 名下全部有排队项的会话；叫起了回合 →
-    //     到此为止（闭合判定留给叫起回合自己的空闲边沿）
-    if (this.flushPendingHumanAnswers(assignmentId)) return;
+    // 2.5 人工答复排队项叫起（fix/agent-wake-reliability Task 3，R-P6/R-P9）：
+    //     按 assignmentId 遍历本 leader 名下全部有排队项的会话；返回值只看
+    //     **结束会话**是否被叫起——只叫起了兄弟会话时继续走闭合判定（结束
+    //     会话的周期闭合 / 收尾提醒不能被吞）；结束了回合 → 到此为止
+    if (this.flushPendingHumanAnswers(sessionId, assignmentId)) return;
     // 3. 强制收尾（非预算）：一律不做闭合判定（D16——闭合判定只在正常收尾做；
     //    出错 / 被中断不闭合、投护照常）
     if (forcedExit) return;
