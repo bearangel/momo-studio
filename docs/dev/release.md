@@ -42,17 +42,27 @@ cd electron && npx electron-rebuild -f -w better-sqlite3
 
 ### 3. 产出安装包
 
+macOS（Apple Silicon）用标准化脚本——构建 + 原生模块预检 + 打包 + 对产物做 5 道门禁（详见 `electron/scripts/package-mac.mjs` 头注释）：
+
+```bash
+cd electron && node scripts/package-mac.mjs          # 加 --no-build 复用既有 dist
+```
+
+其它平台与目标：
+
 ```bash
 npx pnpm@9.0.0 --filter ./electron dist
 ```
 
 产物输出到 `electron/dist-installers/`：
-- macOS arm64：`Momo Studio-2.0.0-arm64.dmg`
+- macOS arm64：`Momo Studio-2.0.0-arm64.dmg`（`package-mac.mjs`）
 - macOS x64：`Momo Studio-2.0.0.dmg`
 - Linux x64：`Momo Studio-2.0.0.AppImage`、`Momo Studio-2.0.0.deb`
 - Windows：CI 产出 nsis exe（`build-windows` job）。
 
 ### 4. 校验产物
+
+经 `package-mac.mjs` 产出的 mac 安装包已含 dmg 校验并在摘要里输出 SHA256；下面是手动校验的命令：
 
 ```bash
 # macOS
