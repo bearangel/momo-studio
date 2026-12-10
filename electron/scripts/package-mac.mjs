@@ -81,6 +81,9 @@ function git(args) {
   return (r.stdout ?? '').trim();
 }
 
+// 子进程怎么退的：被信号杀死带 signal，正常退出带 exit 码（预检 / G5 的人话分支共用）
+const exitDesc = (r) => (r.status === null ? `被信号 ${r.signal} 杀死` : `exit ${r.status}`);
+
 // electron-builder afterPack 钩子：删掉产物 .app 里的 Electron 出厂 default_app.asar——
 // 自定义 Electron 分发包时 electron-builder 不做这一步清理，而本 App 用不到它。
 // 在 appOutDir 里找以 .app 结尾的那一项（不假设产物名）；不存在就什么都不做，删除失败只警告。
@@ -147,6 +150,20 @@ async function main() {
     encoding: 'utf8',
   });
   guardSpawn(pre, '原生模块预检（native-load-check）');
+  // 非 0 退出（含被信号杀死）或没有任何输出：探针给不出结论，不让 parseProbeOutput
+  // 抛裸异常，按该步失败收尾并带上 status / signal 与 stderr（评审并入的失败分支）。
+  // 被信号杀死的情形通常先被 guardSpawn 拦下，这一支是同款人话的兜底。
+  if (pre.status !== 0 || (pre.stdout ?? '') === '') {
+    die(
+      '原生模块预检未通过（打包跳过了自动重建，二进制必须已是 Electron ABI）：\n' +
+        `  - 预检进程没有给出结论（${exitDesc(pre)}）` +
+        (pre.stderr ? `\n${pre.stderr}` : '') +
+        (pre.status === null
+          ? '\n预检进程被信号杀死——可能是 `.node` 的签名态损坏，见 AGENTS.md 陷阱表「ABI 反复横跳后 vitest 全仓 SIGKILL」'
+          : '') +
+        '\n修复：cd electron && npx electron-rebuild -f -w better-sqlite3 -w keytar',
+    );
+  }
   const preVerdict = judgeNativeCheck(parseProbeOutput(pre.stdout ?? ''), nativeExpected);
   if (!preVerdict.ok) {
     die(
@@ -248,6 +265,13 @@ async function main() {
       env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
     });
     guardSpawn(g5Run, '门禁 G5（包内原生模块加载）');
+    // 非 0 退出（含被信号杀死）或没有任何输出：探针给不出结论，按 G5 失败收尾
+    if (g5Run.status !== 0 || (g5Run.stdout ?? '') === '') {
+      die(
+        `G5 失败：包内原生模块加载没有给出结论（${exitDesc(g5Run)}）` +
+          (g5Run.stderr ? `\n${g5Run.stderr}` : ''),
+      );
+    }
     const g5Verdict = judgeNativeCheck(parseProbeOutput(g5Run.stdout ?? ''), nativeExpected);
     if (!g5Verdict.ok) {
       die(`G5 失败（包内原生模块加载）：\n${g5Verdict.reasons.join('\n')}`);

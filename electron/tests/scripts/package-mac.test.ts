@@ -311,9 +311,12 @@ describe('package-mac 入口脚本的源码锁', () => {
 
   it('打包配置里 npmRebuild 是布尔 false 且指定了本地 electronDist', () => {
     const src = fs.readFileSync(path.join(SCRIPTS, 'package-mac.mjs'), 'utf8');
+    // 只认代码行（去掉 // 注释行再断言）：注释里出现 `npmRebuild: false` 不能替配置满足锁，
+    // 否则将来任何一句这样的注释都会让锁悄悄空转（评审发现的鉴别力缺口）
+    const code = src.split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n');
     // npmRebuild 必须写成布尔 false：命令行传入的是字符串 "false"（truthy），关不掉自动重建
-    expect(/npmRebuild:\s*false/.test(src)).toBe(true);
-    expect(/electronDist:/.test(src)).toBe(true);
+    expect(/npmRebuild:\s*false/.test(code)).toBe(true);
+    expect(/electronDist:/.test(code)).toBe(true);
   });
 
   it('不以命令行方式调用 electron-builder', () => {
@@ -321,11 +324,12 @@ describe('package-mac 入口脚本的源码锁', () => {
     expect(src).not.toContain('exec electron-builder');
   });
 
-  it('头注释写全了五道门禁', () => {
+  it.each(['G1', 'G2', 'G3', 'G4', 'G5'])('头注释写全了五道门禁：%s', (gate) => {
     const src = fs.readFileSync(path.join(SCRIPTS, 'package-mac.mjs'), 'utf8');
-    expect(src).toContain('G1');
-    expect(src).toContain('G4');
-    expect(src).toContain('G5');
+    // 只认头注释段（第一个 import 之前）：删掉整段头注释、或五道门禁漏写任何一道都必须红，
+    // 正文代码里的 G1/G4/G5 字样不能凑数（评审发现的鉴别力缺口）
+    const header = src.slice(0, src.indexOf('\nimport '));
+    expect(header).toContain(gate);
   });
 
   it('package.json 的 package:mac 指向本脚本', () => {
