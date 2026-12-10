@@ -158,7 +158,10 @@ async function main() {
   guardSpawnError(pre, '原生模块预检（native-load-check）');
   const preFailure = describeNativeCheckSpawnFailure(pre, {
     prefix: '原生模块预检未通过（打包跳过了自动重建，二进制必须已是 Electron ABI）',
-    remedy: 'cd electron && npx electron-rebuild -f -w better-sqlite3 -w keytar',
+    // 修复命令用 -o（only）不用 -w：@electron/rebuild 4.2.0 里 -w 是 extraModules「额外加上」，
+    // 并不限制范围，照样会扫到 renderer 的测试依赖 canvas（本机编不了）并以退出码 255 失败；
+    // -o 才是 onlyModules「只重建这两个」（2026-12-10 实跑取证，仓库 CI 同款写法）。
+    remedy: 'cd electron && npx electron-rebuild -f -o better-sqlite3,keytar',
     signalHint:
       '预检进程被信号杀死——可能是 `.node` 的签名态损坏，见 AGENTS.md 陷阱表「ABI 反复横跳后 vitest 全仓 SIGKILL」',
   });
@@ -168,7 +171,8 @@ async function main() {
     die(
       '原生模块预检未通过（打包跳过了自动重建，二进制必须已是 Electron ABI）：\n' +
         preVerdict.reasons.map((r) => `  - ${r}`).join('\n') +
-        '\n修复：cd electron && npx electron-rebuild -f -w better-sqlite3 -w keytar',
+        // 同上：-o 只重建这两个；-w 是「额外加上」不限制范围，会撞 canvas 以非零退出
+        '\n修复：cd electron && npx electron-rebuild -f -o better-sqlite3,keytar',
     );
   }
   log('✓ 原生模块预检通过（better-sqlite3 / keytar / jieba 均可加载）');

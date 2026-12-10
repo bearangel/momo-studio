@@ -339,6 +339,15 @@ describe('package-mac 入口脚本的源码锁', () => {
     expect(pkg.scripts['package:mac']).toBe('node scripts/package-mac.mjs');
   });
 
+  it('预检的修复命令用 electron-rebuild -o（-w 不限制范围，会撞 canvas 并以非零退出）', () => {
+    const src = fs.readFileSync(path.join(SCRIPTS, 'package-mac.mjs'), 'utf8');
+    const code = src.split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n');
+    // -w 是 extraModules「额外加上」并不限制范围，会扫到 renderer 的测试依赖 canvas（本机编不了）
+    // 并以退出码 255 失败；-o（only）才是「只重建这两个」（2026-12-10 实跑取证）
+    expect(code).toContain('electron-rebuild -f -o better-sqlite3,keytar');
+    expect(code).not.toContain('-w better-sqlite3');
+  });
+
   it.each(['setPassword', 'getPassword', 'deletePassword', 'findCredentials'])(
     '原生加载检查不调用钥匙串函数：%s',
     (fnName) => {
