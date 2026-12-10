@@ -21,6 +21,7 @@ import type { ImMessage, LaneStatus, TaskRow } from '../../ipc/types';
 import { useSessionStore } from '../../stores/session.store';
 import { useTaskStore } from '../../stores/task.store';
 import { useLaneStore } from '../../stores/lane.store';
+import { useStreamStore } from '../../stores/stream.store';
 import { useRunPanelStore } from '../../stores/run-panel.store';
 import { useBotNameMap, useAgentNameByInstance } from '../../lib/useBotNames';
 import { deriveLanePhase } from '../../lib/task-status';
@@ -28,6 +29,7 @@ import { deriveSessionType } from '../../lib/session-type';
 import { buildCycleIndex, type CycleIndexEntry } from '../../lib/cycle-rows';
 import { isTopLevelMessage, isLaneMilestoneRow } from '../../lib/locate-message';
 import { isReceiptRow } from '../../lib/receipt-meta';
+import { buildDispatchSegmentByTaskId } from '../../lib/dispatch-segment';
 import { EmptyState } from '../ui/EmptyState';
 import { Switch } from '../ui/Switch';
 import { RunChainCard } from './RunChainCard';
@@ -89,6 +91,8 @@ interface CycleGroupProps {
   expandedChains: ReadonlySet<string>;
   /** 链卡展开/折叠请求（写 expandedChains） */
   onToggleChain: (taskId: string) => void;
+  /** taskId → 完整委派任务书（父流 dispatch 段；缺省 = 取不到，RunChainCard 回退标题） */
+  delegationTaskByTaskId: ReadonlyMap<string, string>;
   /** 未分组兜底组形态：组标题「未分组」、无进行中徽章、恒展开（id=UNGROUPED_SECTION_ID） */
   ungrouped?: boolean;
 }
@@ -106,6 +110,7 @@ function CycleGroup({
   agentNameByInstance,
   expandedChains,
   onToggleChain,
+  delegationTaskByTaskId,
   ungrouped = false,
 }: CycleGroupProps) {
   const visibleChains = group.taskIds.filter((taskId) => {
@@ -166,6 +171,7 @@ function CycleGroup({
                 botNameByUserId={botNameByUserId}
                 expanded={expandedChains.has(taskId)}
                 onToggle={() => onToggleChain(taskId)}
+                delegationTask={delegationTaskByTaskId.get(taskId)}
               />
             );
           })}
@@ -179,6 +185,25 @@ export function RunPanelBody({ sessionId }: { sessionId: string; workspaceId?: s
   const messages = useSessionStore((s) => s.messagesBySession.get(sessionId));
   const tasks = useTaskStore((s) => s.tasks);
   const laneStatusByTask = useLaneStore((s) => s.laneStatusByTask);
+  // 派发段轻量订阅键：buildDispatchSegmentByTaskId 内部是非响应式 getState 读取，
+  // 段晚到（stream store 在首渲染后 hydrate）时靠这个键触发 useMemo 重算。
+  const dispatchSegmentsKey = useStreamStore((s) => {
+    let key = '';
+    for (const m of messages ?? []) {
+      for (const d of s.streams.get(m.id)?.dispatches ?? []) {
+        key += `${m.id}:${d.subStreamSessionId}:${d.task.length};`;
+      }
+    }
+    return key;
+  });
+  const delegationTaskByTaskId = useMemo(() => {
+    if (dispatchSegmentsKey === '') return new Map<string, string>();
+    const map = new Map<string, string>();
+    for (const [taskId, d] of buildDispatchSegmentByTaskId(messages ?? [])) {
+      if (d.task.length > 0) map.set(taskId, d.task);
+    }
+    return map;
+  }, [messages, dispatchSegmentsKey]);
   const focus = useRunPanelStore((s) => s.focus);
   const clearFocus = useRunPanelStore((s) => s.clearFocus);
   const [runningOnly, setRunningOnly] = useState(false);
@@ -351,6 +376,7 @@ export function RunPanelBody({ sessionId }: { sessionId: string; workspaceId?: s
     agentNameByInstance,
     expandedChains,
     onToggleChain: toggleChain,
+    delegationTaskByTaskId,
   };
 
   return (

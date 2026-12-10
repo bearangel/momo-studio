@@ -8,7 +8,10 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { render, screen, fireEvent, act, within } from '@testing-library/react';
 import type { ImMessage, LaneStatus, TaskRow } from '../../ipc/types';
+import type { MessageEventRow } from '../../ipc/types';
 import { useRunPanelStore } from '../../stores/run-panel.store';
+import { useStreamStore, type StreamState } from '../../stores/stream.store';
+import { aggregateEvents } from '../../lib/stream-aggregator';
 
 const { sessionState, taskState, laneState } = vi.hoisted(() => ({
   sessionState: {
@@ -159,6 +162,7 @@ beforeEach(() => {
   useRunPanelStore.setState({ focus: null });
   taskState.tasks = [];
   laneState.laneStatusByTask = new Map();
+  useStreamStore.setState({ streams: new Map() });
 });
 
 describe('RunPanel 挂载门控', () => {
@@ -702,3 +706,124 @@ describe('RunPanel 汇总变体标签（P2 停止切片 Task 2）', () => {
     expect(screen.getByTestId('run-cycle-1').textContent).toContain('正常收尾');
   });
 });
+
+// === 运行面板链卡：委派任务书与追问行（2026-12-10） ===
+function seedDispatchSegments(
+  entries: Array<{ messageId: string; task: string; subStreamSessionId: string }>,
+): void {
+  const streams = new Map<string, StreamState>();
+  for (const e of entries) {
+    const events: MessageEventRow[] = [{
+      id: `e-${e.messageId}`,
+      messageId: e.messageId,
+      seq: 1,
+      eventType: 'tool_call_start',
+      payload: {
+        callId: `c-${e.messageId}`,
+        toolName: 'dispatch:coder',
+        isDispatch: true,
+        subStreamSessionId: e.subStreamSessionId,
+        subAgentName: 'coder',
+        args: { task: e.task },
+      },
+      createdAt: 1,
+    }];
+    streams.set(e.messageId, { ...aggregateEvents(events), messageId: e.messageId, startedAt: 1 });
+  }
+  useStreamStore.setState({ streams });
+}
+
+describe('RunPanel 链卡任务书与追问行', () => {
+  it('展开链卡显示父流派发段的任务书原文', () => {
+    setCollabSession([
+      anchorMsg('an-1', 1, ['T-run'], 'open'),
+      makeMsg({ id: 'pm-1', sender: 'agent-pm', body: '' }),
+      makeMsg({
+        id: 'sub-1', sender: 'agent-sub', taskId: 'T-run', streamSessionId: 'ss-1',
+        parentStreamSessionId: 's-pm', body: '子 agent 首条',
+      }),
+    ]);
+    taskState.tasks = [makeTask('T-run', 'in_progress', '链甲')];
+    seedDispatchSegments([{ messageId: 'pm-1', task: '完整任务书正文\n第二段细节。', subStreamSessionId: 'ss-1' }]);
+    render(<RunPanel />);
+    fireEvent.click(screen.getByTestId('run-chain-toggle'));
+    expect(screen.getByTestId('run-chain-brief-body').textContent).toContain('完整任务书正文');
+    expect(screen.getByTestId('run-chain-brief-body').textContent).toContain('第二段细节');
+  });
+
+  it('取不到任务书 → 回退标题并提示', () => {
+    setCollabSession([anchorMsg('an-1', 1, ['T-run'], 'open')]);
+    taskState.tasks = [makeTask('T-run', 'in_progress', '链甲')];
+    render(<RunPanel />);
+    fireEvent.click(screen.getByTestId('run-chain-toggle'));
+    expect(screen.getByTestId('run-chain-brief-missing').textContent).toContain('完整任务书不可用');
+    expect(screen.getByTestId('run-chain-brief-missing').textContent).toContain('链甲');
+  });
+
+  it('派发段晚到（先渲染后 hydrate）→ 不重开面板也出现任务书', () => {
+    setCollabSession([
+      anchorMsg('an-1', 1, ['T-run'], 'open'),
+      makeMsg({ id: 'pm-1', sender: 'agent-pm', body: '' }),
+      makeMsg({
+        id: 'sub-1', sender: 'agent-sub', taskId: 'T-run', streamSessionId: 'ss-1',
+        parentStreamSessionId: 's-pm', body: '子 agent 首条',
+      }),
+    ]);
+    taskState.tasks = [makeTask('T-run', 'in_progress', '链甲')];
+    render(<RunPanel />);
+    fireEvent.click(screen.getByTestId('run-chain-toggle'));
+    expect(screen.getByTestId('run-chain-brief-missing')).toBeInTheDocument();
+    act(() => seedDispatchSegments([{ messageId: 'pm-1', task: '迟到的任务书', subStreamSessionId: 'ss-1' }]));
+    expect(screen.getByTestId('run-chain-brief-body').textContent).toContain('迟到的任务书');
+  });
+
+  it('追问行按时间顺序夹在过程行之间', () => {
+    const followup = makeMsg({
+      id: 'f1', sender: 'system', taskId: 'T-run', parentStreamSessionId: 's-pm', body: '追加要求：补测试',
+    });
+    setCollabSession([
+      anchorMsg('an-1', 1, ['T-run'], 'open'),
+      makeMsg({
+        id: 'sub-1', sender: 'agent-sub', taskId: 'T-run', parentStreamSessionId: 's-pm', body: '第一轮输出',
+      }),
+      followup,
+      makeMsg({
+        id: 'sub-2', sender: 'agent-sub', taskId: 'T-run', parentStreamSessionId: 's-pm', body: '第二轮输出',
+      }),
+    ]);
+    taskState.tasks = [makeTask('T-run', 'in_progress', '链甲')];
+    render(<RunPanel />);
+    fireEvent.click(screen.getByTestId('run-chain-toggle'));
+    const body = screen.getByTestId('run-chain-body').textContent ?? '';
+    expect(body.indexOf('第一轮输出')).toBeLessThan(body.indexOf('追加要求：补测试'));
+    expect(body.indexOf('追加要求：补测试')).toBeLessThan(body.indexOf('第二轮输出'));
+    expect(screen.getByTestId('run-chain-followup-body').textContent).toContain('追加要求：补测试');
+  });
+
+  it('两条链各自显示自己的任务书，不串用', () => {
+    setCollabSession([
+      anchorMsg('an-1', 1, ['T-a', 'T-b'], 'open'),
+      makeMsg({ id: 'pm-a', sender: 'agent-pm' }),
+      makeMsg({ id: 'pm-b', sender: 'agent-pm' }),
+      makeMsg({
+        id: 'sub-a', sender: 'agent-sub', taskId: 'T-a', streamSessionId: 'ss-a', parentStreamSessionId: 's-pm',
+      }),
+      makeMsg({
+        id: 'sub-b', sender: 'agent-sub', taskId: 'T-b', streamSessionId: 'ss-b', parentStreamSessionId: 's-pm',
+      }),
+    ]);
+    taskState.tasks = [makeTask('T-a', 'in_progress', '链甲'), makeTask('T-b', 'in_progress', '链乙')];
+    seedDispatchSegments([
+      { messageId: 'pm-a', task: '任务书 A', subStreamSessionId: 'ss-a' },
+      { messageId: 'pm-b', task: '任务书 B', subStreamSessionId: 'ss-b' },
+    ]);
+    render(<RunPanel />);
+    const cardA = screen.getByTestId('run-chain-T-a');
+    const cardB = screen.getByTestId('run-chain-T-b');
+    fireEvent.click(within(cardA).getByTestId('run-chain-toggle'));
+    fireEvent.click(within(cardB).getByTestId('run-chain-toggle'));
+    expect(within(cardA).getByTestId('run-chain-brief-body').textContent).toContain('任务书 A');
+    expect(within(cardB).getByTestId('run-chain-brief-body').textContent).toContain('任务书 B');
+  });
+});
+
