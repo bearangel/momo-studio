@@ -6,6 +6,9 @@
 //   node scripts/package-mac.mjs --no-build     # 跳过构建（复用既有 dist）
 //   node scripts/package-mac.mjs --skip-verify  # 只打包不跑门禁（不推荐，仅排障用）
 //
+// 经 pnpm 启动（pnpm package:mac）与直接用 node 启动，electron-builder 收集 node_modules
+// 的方式不同，包内依赖布局也不同——与 CI 一致的是前者。
+//
 // 步骤：架构检查（只支持 Apple Silicon arm64，必须是第一件事）→ Node 版本（根 .nvmrc）→
 //   记下构建前提交 → 三处版本一致 + 协议 pin + 仓库实装协议版本 → 原生模块预检 → 构建 →
 //   打包 → 门禁 G1–G5 → 校验 dmg → 摘要（大小 / SHA256 / 版本 / 签名状态 / 提交）。
@@ -21,8 +24,9 @@
 // 不走命令行调用 electron-builder，用编程式接口 build()。两个坑：
 //   1) `--` 之后的参数失效：pnpm 把 `--` 原样传下去，yargs 把其后的 --mac / --config.*
 //      全当位置参数（2026-12-09 mac 打包实录）；
-//   2) `npmRebuild` 命令行传入的是字符串：`--config.npmRebuild=false` 到手是字符串
-//      "false"（truthy），而 app-builder-lib 的判断是 `=== false`——关不掉自动重建。
+//   2) 命令行 `npmRebuild` 的生效是隐式行为：程序化接口直接给布尔值，不依赖 app-builder-lib
+//      配置校验里的类型强转（不带 `--` 的命令行写法在 26.15.3 上是靠那层强转才生效的，
+//      属隐式行为；scripts/package-win.mjs 走的是那种命令行形态）。
 //   所以打包配置对象里把 npmRebuild 写成布尔 false，并显式指定本地 electronDist。
 //
 // 预检的理由：配置关掉了自动重建（npmRebuild 为布尔 false），node_modules 里的二进制

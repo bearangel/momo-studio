@@ -42,7 +42,7 @@ cd electron && npx electron-rebuild -f -w better-sqlite3
 
 ### 3. 产出安装包
 
-macOS（Apple Silicon）用标准化脚本——构建 + 原生模块预检 + 打包 + 对产物做 5 道门禁（详见 `electron/scripts/package-mac.mjs` 头注释）：
+macOS（Apple Silicon）用标准化脚本——原生模块预检 + 构建 + 打包 + 对产物做 5 道门禁（详见 `electron/scripts/package-mac.mjs` 头注释）：
 
 ```bash
 cd electron && node scripts/package-mac.mjs          # 加 --no-build 复用既有 dist

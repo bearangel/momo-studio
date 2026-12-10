@@ -384,6 +384,7 @@ Expected: 退出码 0；全程没有出现 `pnpm -r build` 的输出。
   - 步骤 1 的 keytar 源码锁由「不出现名字」改为「不出现调用」（设计附录 R5）。
   - 控制者裁定补三条：子进程启动失败 / 被信号杀死一律 `die` 并带上 stderr；`codesign -dv` 的输出走 stderr、不因退出码中止；「子进程结果 → 失败说明」的判定抽成 `describeNativeCheckSpawnFailure` 并配单测（设计附录 R4）。守卫拆成 `guardSpawnError`（只判 `error`）与 `guardSpawn`。
   - 评审两轮修复后复审通过：源码锁只认非注释行与头注释段；预检 / G5 被信号杀死走步骤分支。
+  - 整分支评审查明 Architecture 一句里「`--config.npmRebuild=false` 是字符串」这半个坑不成立——app-builder-lib 26.15.3 的配置校验（AJV `coerceTypes: true`）会做类型强转，命令行写法实际生效、属隐式行为（见设计附录）；已改准四处同源文字（AGENTS.md 陷阱表、脚本头注释、设计反目标与附录）。
 - **Task 3**：按代码块内的既有风格，在 Windows 命令与 mac 命令组之间加一个空行；评审通过。
 - **Task 4**（控制者实跑）：
   - 步骤 1 的红用例符合预期。步骤 2 按脚本当时给出的 `-w` 形态重建会以退出码 255 收场（撞 `canvas`），改用 `-o` 形态后退出码 0；脚本给出的修复命令随之改为 `-o`、恒带绝对路径前缀、路径用 shell 单引号转义（设计附录 R2、R3）。这一处前后三轮修复、三轮复审。

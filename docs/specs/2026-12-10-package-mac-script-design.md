@@ -13,7 +13,7 @@
 
 **目标**
 
-- 命令：`cd electron && node scripts/package-mac.mjs`（等价 `pnpm package:mac`）。
+- 命令：`cd electron && node scripts/package-mac.mjs`（也可用 `pnpm package:mac`，但包内依赖布局不同，见文末附录）。
 - 步骤：环境与版本检查 → 构建 → 原生模块预检 → 打包 → 对产物做门禁 → 校验 dmg → 输出摘要。
 
 **非目标**
@@ -26,7 +26,7 @@
 **反目标**
 
 - 脚本自己去重建原生模块——会替换主检出里的二进制（AGENTS.md 陷阱「ABI 反复横跳」），在本机还会撞上 `canvas`。
-- 用命令行方式调用 electron-builder——pnpm 会把 `--` 原样传下去，其后的参数全部失效；`--config.npmRebuild=false` 传进去是字符串 `"false"`，而 app-builder-lib 的判断是 `=== false`（`packager.js:454`）。
+- 用命令行方式调用 electron-builder——pnpm 会把 `--` 原样传下去，其后的参数全部失效；`--config.npmRebuild=false` 传进去是字符串 `"false"`，而 app-builder-lib 的判断是 `=== false`（`packager.js:454`）。〔实施期勘误：不带 `--` 的 `--config.npmRebuild=false` 在 26.15.3 上经 app-builder-lib 配置校验（AJV `coerceTypes: true`）实际会变成布尔、能关掉重建，属隐式行为；本脚本用程序化接口是为了显式给布尔值，见文末附录〕
 - 任一门禁失败后不报错退出。
 
 ## 3. 约束
@@ -161,6 +161,7 @@
 - **陈旧编译产物会被装进包**：主检出的 `electron/dist/main` 累积了 52 个源码已删除的 `.js`（534 个；全新构建是 482 个）。本脚本与 Windows 脚本一样不清空 `electron/dist`，在累积了陈旧产物的检出里打包会把它们带进 asar。要干净的包，先删掉 `electron/dist` 再跑。
 - **新 worktree 的 Electron 二进制**：新版 Electron 包在首次 `require('electron')` 时才安装；本地缓存里有 zip 时 3 秒完成、不联网。
 - **bash 的坑**（写验收脚本时踩到）：这台机器的两个 bash（系统自带的与 Homebrew 5.3.9）里，双引号内 `$变量` 后面紧跟中文或全角标点时，变量名会吞掉下一个字符的第一个字节，不报错、直接输出错内容。写 shell 一律用 `${变量}`。
+- **命令行的 `npmRebuild=false` 实际生效**：实施期曾把「字符串 `"false"` 对 `=== false` 不生效」写成事实，整分支评审查明 app-builder-lib 的配置校验会做类型强转——那只是读码推断，没有实测。教训与研发红线一致：否定性结论要实测。
 
 ### 验收结果（2026-12-10，独立 worktree）
 
@@ -174,6 +175,7 @@
 
 - 只支持 Apple Silicon；不主动签名——钥匙串里有 Developer ID 证书时 electron-builder 会自动签。
 - 不清空 `electron/dist`（见上）。
+- 原生模块清单写死为 `better-sqlite3` / `keytar` / `@node-rs/jieba` 三个；以后新增原生依赖时预检与 G5 不会覆盖，`npmRebuild: false` 下宿主 ABI 的二进制会原样进包。
 - 范围外、建议另案：
   - `AGENTS.md` 陷阱表既有两行，以及 `scripts/abi.sh`、`docs/dev/release.md`、`.opencode/skills/momo-acceptance`、`tests/e2e/` 头注释里的 `electron-rebuild -w … -w keytar` 写法，在 mac 上会以失败收场，可统一改成 `-o`；
   - `docs/dev/release.md` 里的 `nvm use 20` 等过时字样与 `scripts/` 下停在 Node 20 的脚本家族；
