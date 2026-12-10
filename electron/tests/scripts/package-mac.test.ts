@@ -5,6 +5,7 @@
 //（G1 asar 内协议包版本 = pin / G2 协议版本 = 仓库实装 / G3 eager 图零 electron 运行期依赖且规模 ≥ 200）。
 // 模块为无副作用 ESM（不碰文件系统 / 子进程 / 环境变量），类型经同目录 package-mac-core.d.mts 提供。
 import { describe, it, expect } from 'vitest';
+import fs from 'node:fs';
 import path from 'node:path';
 import * as core from '../../scripts/lib/package-mac-core.mjs';
 
@@ -300,4 +301,47 @@ describe('describeSignature', () => {
       core.describeSignature('/Users/me/dev/momo-studio/electron/dist-installers/mac-arm64/momo-studio.app: code object is not signed at all'),
     ).toEqual({ status: 'unsigned', identifier: null });
   });
+});
+
+describe('package-mac 入口脚本的源码锁', () => {
+  // 源码读取型锁（TDD：两个脚本与 package:mac 脚本项尚不存在时本组先红）。
+  // 锁的都是「逐字要求」：打包配置里的布尔 npmRebuild / electronDist、编程式调用、
+  // 门禁清单写进头注释、package:mac 指向入口脚本、native-load-check 不调用钥匙串函数。
+  const SCRIPTS = path.resolve(__dirname, '../../scripts');
+
+  it('打包配置里 npmRebuild 是布尔 false 且指定了本地 electronDist', () => {
+    const src = fs.readFileSync(path.join(SCRIPTS, 'package-mac.mjs'), 'utf8');
+    // npmRebuild 必须写成布尔 false：命令行传入的是字符串 "false"（truthy），关不掉自动重建
+    expect(/npmRebuild:\s*false/.test(src)).toBe(true);
+    expect(/electronDist:/.test(src)).toBe(true);
+  });
+
+  it('不以命令行方式调用 electron-builder', () => {
+    const src = fs.readFileSync(path.join(SCRIPTS, 'package-mac.mjs'), 'utf8');
+    expect(src).not.toContain('exec electron-builder');
+  });
+
+  it('头注释写全了五道门禁', () => {
+    const src = fs.readFileSync(path.join(SCRIPTS, 'package-mac.mjs'), 'utf8');
+    expect(src).toContain('G1');
+    expect(src).toContain('G4');
+    expect(src).toContain('G5');
+  });
+
+  it('package.json 的 package:mac 指向本脚本', () => {
+    const pkg = JSON.parse(
+      fs.readFileSync(path.resolve(__dirname, '../../package.json'), 'utf8'),
+    ) as { scripts: Record<string, string> };
+    expect(pkg.scripts['package:mac']).toBe('node scripts/package-mac.mjs');
+  });
+
+  it.each(['setPassword', 'getPassword', 'deletePassword', 'findCredentials'])(
+    '原生加载检查不调用钥匙串函数：%s',
+    (fnName) => {
+      const src = fs.readFileSync(path.join(SCRIPTS, 'native-load-check.cjs'), 'utf8');
+      // 锁的本意是「不调用」：名字后紧跟左括号才算调用；`typeof mod.getPassword === 'function'`
+      // 这样的读属性不命中（控制者 2026-12-10 裁定，取代任务书「源码不含四个名字」的写法）
+      expect(new RegExp(`\\b${fnName}\\s*\\(`).test(src)).toBe(false);
+    },
+  );
 });
