@@ -92,9 +92,13 @@ function gitInfo(args) {
   const r = spawnSync('git', args, { cwd: repoRoot, encoding: 'utf8' });
   const reason = r.error
     ? r.error.message
-    : r.status !== 0
-      ? `exit ${r.status}${r.signal ? `，信号 ${r.signal}` : ''}`
-      : null;
+    : r.status === null
+      ? r.signal
+        ? `被信号 ${r.signal} 终止`
+        : '被信号终止'
+      : r.status !== 0
+        ? `exit ${r.status}`
+        : null;
   if (reason !== null) {
     log(`⚠ 无法读取 git 状态：git ${args.join(' ')} 失败（${reason}）`);
     return null;
@@ -167,16 +171,22 @@ async function main() {
     renderer: readJson(path.join(repoRoot, 'renderer', 'package.json')).version,
   });
   const pin = parseProtocolPin(electronPkg.dependencies['momo-hub-protocol']);
-  const installedProtocol = readProtocolVersion(
-    fs.readFileSync(
-      path.join(electronRoot, 'node_modules', 'momo-hub-protocol', 'dist', 'version.js'),
-      'utf8',
-    ),
-  );
-  // 仓库实装的协议版本读不到就早停：不带着 null 去跑数分钟的构建、到最后才在 G2 失败
+  // 仓库实装的协议版本：文件不存在与缺 PROTOCOL_VERSION 都按读不到处理，早停给人话——
+  // 文件缺失（依赖没装）是主要场景，不能让它走最外层兜底报英文原始错误
+  let installedProtocol = null;
+  try {
+    installedProtocol = readProtocolVersion(
+      fs.readFileSync(
+        path.join(electronRoot, 'node_modules', 'momo-hub-protocol', 'dist', 'version.js'),
+        'utf8',
+      ),
+    );
+  } catch {
+    installedProtocol = null;
+  }
   if (installedProtocol === null) {
     die(
-      '读不到仓库实装的协议版本（electron/node_modules/momo-hub-protocol/dist/version.js 里没有 PROTOCOL_VERSION）。依赖未安装？先在仓库根执行 npx pnpm@9.0.0 install',
+      '读不到仓库实装的协议版本（文件不存在，或里面没有 PROTOCOL_VERSION）：electron/node_modules/momo-hub-protocol/dist/version.js。依赖未安装？先在仓库根执行 npx pnpm@9.0.0 install',
     );
   }
   log(`目标版本：${version} / 协议 pin：${pin.pinTag}`);
@@ -361,7 +371,7 @@ async function main() {
   // codesign 本身起不来（error）时不报「未签名」，如实说无法确认。
   const cs = spawnSync('codesign', ['-dv', appPath], { encoding: 'utf8' });
   if (cs.error) {
-    log(`✓ 签名状态：无法确认签名状态：${cs.error.message}`);
+    log(`⚠ 无法确认签名状态：${cs.error.message}`);
   } else {
     const sig = describeSignature((cs.stdout ?? '') + (cs.stderr ?? ''));
     if (sig.status === 'signed') {
@@ -385,9 +395,13 @@ async function main() {
   }
 }
 
-// 依赖没装的典型报错（Cannot find module / ENOENT 且涉及 node_modules）补一行安装提示
+// 依赖没装的典型报错：require 解析不到入口依赖（electron / electron-builder / momo-hub-protocol），
+// 或文件层面的 ENOENT 且路径涉及 node_modules——两类都补一行安装提示
 function withDepsHint(message) {
-  if (/Cannot find module|ENOENT/.test(message) && message.includes('node_modules')) {
+  if (
+    /Cannot find module '(electron|electron-builder|momo-hub-protocol)/.test(message) ||
+    (message.includes('ENOENT') && message.includes('node_modules'))
+  ) {
     return `${message}\n依赖未安装？先在仓库根执行 npx pnpm@9.0.0 install`;
   }
   return message;

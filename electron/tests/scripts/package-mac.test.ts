@@ -329,7 +329,7 @@ describe('package-mac 入口脚本的源码锁', () => {
     // 只认代码行（剥整行 // 注释与块注释再断言）：注释里出现 `npmRebuild: false` 不能替配置满足锁，
     // 否则将来任何一句这样的注释都会让锁悄悄空转（评审发现的鉴别力缺口）
     const code = codeOnly(src);
-    // npmRebuild 必须写成布尔 false：命令行传入的是字符串 "false"（truthy），关不掉自动重建
+    // npmRebuild 必须写成布尔 false：程序化接口直接给布尔值，不依赖 app-builder-lib 配置校验里的类型强转（那是命令行写法才需要的隐式行为）
     expect(/npmRebuild:\s*false/.test(code)).toBe(true);
     expect(/electronDist:/.test(code)).toBe(true);
   });
@@ -372,8 +372,9 @@ describe('package-mac 入口脚本的源码锁', () => {
     // pdfjs-dist 的可选依赖，本机没有 pkg-config 编不了）并以退出码 255 失败
     expect(`${coreCode}\n${entryCode}`).not.toContain('-w better-sqlite3');
     expect(entryCode).toContain('formatRebuildRemedy(');
-    // 入口里不得再出现命令字面量的任何形态（两处共用判定模块生成的 rebuildRemedy 常量）
+    // 入口里不得再出现命令字面量的任何形态——两种拼法都堵上（两处共用判定模块生成的 rebuildRemedy 常量）
     expect(entryCode).not.toContain('electron-rebuild');
+    expect(entryCode).not.toContain('@electron/rebuild');
   });
 
   it('electronDist 取 electron 包目录 + dist（path.join 形态）', () => {
@@ -384,12 +385,12 @@ describe('package-mac 入口脚本的源码锁', () => {
 
   it('预检与 G5 两个调用点都走 guardSpawnError + describeNativeCheckSpawnFailure', () => {
     const code = codeOnly(fs.readFileSync(path.join(SCRIPTS, 'package-mac.mjs'), 'utf8'));
-    // describeNativeCheckSpawnFailure 只在入口里被调用、不在入口里定义：
-    // ≥2 恰是预检与 G5 两个调用点，删掉任何一个都会红
-    expect((code.match(/describeNativeCheckSpawnFailure\(/g) ?? []).length).toBeGreaterThanOrEqual(2);
-    // guardSpawnError 的 3 = 入口里的函数定义 1 次 + 预检 / G5 两个调用点；
-    // 以后定义形态改了（改名 / 移走定义），这个数要跟着核
-    expect((code.match(/guardSpawnError\(/g) ?? []).length).toBeGreaterThanOrEqual(3);
+    // 四个调用各恰好一次（pre = 预检、g5Run = 门禁 G5）：多写、漏写、改回通用守卫都会红
+    const count = (needle: string): number => code.split(needle).length - 1;
+    expect(count('guardSpawnError(pre,')).toBe(1);
+    expect(count('describeNativeCheckSpawnFailure(pre,')).toBe(1);
+    expect(count('guardSpawnError(g5Run,')).toBe(1);
+    expect(count('describeNativeCheckSpawnFailure(g5Run,')).toBe(1);
   });
 
   it('三个脚本都能被运行时以 --check 通过（语法锁）', () => {
@@ -417,7 +418,7 @@ describe('package-mac 入口脚本的源码锁', () => {
 });
 
 describe('package-mac-core 的导出清单锁', () => {
-  // .d.mts 与 .mjs 的导出一一对应：多导出、少导出、改名都在这里红
+  // 只锁 .mjs 的运行时导出（.d.mts 的声明不在本锁范围）：多导出、少导出、改名都在这里红
   it('core 的具名导出恰为 12 个（11 个函数 + PackageMacError）', () => {
     expect(Object.keys(core).sort()).toEqual([
       'PackageMacError',
