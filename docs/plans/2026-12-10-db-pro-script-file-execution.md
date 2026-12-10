@@ -15,7 +15,7 @@
 - Node 24（`nvm use 24`）；`momo-plugin` 测试命令：`cd /Users/stbearangel/dev/AiProject/momo-plugin && npx vitest run tests/db-pro/<file>`。
 - 代码注释、文档、提交说明用中文；标识符英文。
 - 不新增依赖，不改 `electron/` 或 `renderer/` 的运行时行为。
-- 内联 `script` 通道逐字不变：2MB 上限、payload 全文、执行路径、返回字段形状。
+- 内联 `script` 通道（非 dryrun）逐字不变：2MB 上限、payload 全文、执行路径、返回字段形状；dryrun 的语句投影去掉 `text` 是有意变更（设计 D7），对 inline 与 path 同时生效。
 - 路径通道：仅当前工作空间内；文件上限 32MB；语句数上限仍 10000。
 - 审批 payload 不得出现脚本全文；执行前必须校验 sha256 与大小。
 - `momo-plugin` 从 `main` 切出分支 `feat/db-pro-script-file`；版本 `0.3.0` → `0.4.0`。
@@ -24,7 +24,7 @@
 
 1. `script_path` 指向工作空间外（`../`、绝对路径、symlink 逃逸）→ 工具层 `wsFs` 必须拒绝，且不读文件、不建审批卡。
 2. 批准与执行之间文件被修改 / 删除 / 替换 → 必须 `file_changed` 且不执行，不得回退到提交时内容或历史结果。
-3. 内联脚本（存量）→ 提交返回、审批 payload、`script_status` 行为逐字不变，不新增字段。
+3. 内联脚本（存量，非 dryrun）→ 提交返回、审批 payload、`script_status` 行为逐字不变，不新增字段；dryrun 语句投影去掉 `text` 是设计 D7 的有意例外。
 4. 大脚本 dryrun → 语句与预检各最多 200 条，输出有界，不得因一万条语句撑爆上下文。
 5. 宿主审批卡遇到 path payload（没有 `db.script`）→ 仍渲染连接、SQL 元数据与头部预览，不报错。
 
@@ -718,6 +718,7 @@ git commit -m "feat(db-pro): script_execute 支持工作空间脚本路径与 dr
 - Modify: `momo-plugin/plugins/db-pro/README.md`
 - Modify: `momo-plugin/plugins/db-pro/skills/db-usage/SKILL.md`
 - Modify: `momo-plugin/plugins/db-pro/momo-plugin.json`
+- Modify: `momo-plugin/plugins/db-pro/package.json`
 
 **Interfaces:**
 - Consumes: Task 1–3 的最终行为。
@@ -751,7 +752,7 @@ git commit -m "feat(db-pro): script_execute 支持工作空间脚本路径与 dr
 
 - [ ] **Step 2: 版本号**
 
-`momo-plugin.json` 的 `"version": "0.3.0"` → `"0.4.0"`。
+`momo-plugin.json` 与 `package.json` 的 `"version": "0.3.0"` → `"0.4.0"`（沿用 92224a1 的同步发版约定）。
 
 - [ ] **Step 3: 跑测试**
 
@@ -762,7 +763,7 @@ Expected: 全部 PASS。
 
 ```bash
 cd /Users/stbearangel/dev/AiProject/momo-plugin
-git add plugins/db-pro/README.md plugins/db-pro/skills/db-usage/SKILL.md plugins/db-pro/momo-plugin.json
+git add plugins/db-pro/README.md plugins/db-pro/skills/db-usage/SKILL.md plugins/db-pro/momo-plugin.json plugins/db-pro/package.json
 git commit -m "docs(db-pro): 补充脚本文件路径用法；0.3.0 → 0.4.0"
 ```
 

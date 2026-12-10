@@ -53,8 +53,8 @@ db-pro 的 `script_execute` 只接受 `script` 正文：
 | D4 | 审批 payload 只存 `scriptPath` / `workspaceDir` / `scriptFilePath` / `scriptHash` / `scriptSize` + 现有摘要与头部预览 | 面板列表、广播、hub 桥保持小载荷 |
 | D5 | 执行时重读文件并校验 sha256 + 大小；不一致 → 新状态 `file_changed`，不执行 | 保证审批所见的字节就是执行的字节 |
 | D6 | 文件上限 32MB；内联上限仍 2MB；语句数上限仍 10000 | 覆盖「几个 MB」的 ERP 脚本，同时保留现有规模护栏 |
-| D7 | dryrun 渲染最多 200 条语句 / 200 条预检项，另给总数；service 的 dryrun 语句投影去掉 `text` | 防止大脚本的 dryrun 再次撑爆上下文；也不让完整正文在 tool→service 桥上往返 |
-| D8 | 内联通道零行为变化（2MB、payload 全文、执行路径照旧） | 回归面最小；存量审批中的请求不受影响 |
+| D7 | dryrun 渲染最多 200 条语句 / 200 条预检项、输出总字符上限 32KB；service 的 dryrun 语句投影去掉 `text` | 防止大脚本的 dryrun 再次撑爆上下文；也不让完整正文在 tool→service 桥上往返。投影与输出上限对 inline 与 path 同时生效 |
+| D8 | 内联通道（非 dryrun）零行为变化（2MB、payload 全文、执行路径照旧）；dryrun 的语句投影例外（D7） | 回归面最小；存量审批中的请求不受影响 |
 | D9 | 宿主零代码改动 | `parseDbGate` 只读 `db.connection/sql/opClass`；`isDbGatePayload` 只认 `db` 键；路径 payload 两者都满足 |
 
 ## 4. 工具面（`plugins/db-pro/tools/index.js`）
@@ -115,7 +115,7 @@ path 模式：
 
 - 标题：`脚本执行：<basename> · <connection> · <N> 语句`
 - prompt 增加一行：`脚本文件：<relPath>（<size 人类可读> · sha256 <前 12 位>）`
-- `db.sql`（宿主审批卡实际展示的「命令块」）以两行注释开头，再接正文前 18 行（合计 ≤20 行）：
+- `db.sql`（宿主审批卡实际展示的「命令块」）以两行注释开头，再接正文前 18 行（合计 ≤20 行），并有 **4096 字符总上限**（单行几 MB 的 dump 文件不整段进 payload / hub；截断时附「预览已截断」）。
 
   ```
   -- 脚本文件：scripts/a.sql（3.2 MB · sha256 1a2b3c4d5e6f）
@@ -170,8 +170,10 @@ inline 模式 payload 保持原样（含 `script` 全文）。
 ## 7. 安全与边界
 
 - **主门**：工具层 `wsFs.assertInWorkspace`——与 `read_file` 同门禁，agent 不因 db-pro 获得工作空间外读取面。
+- **未声明参数注入**：宿主不校验 `inputSchema` 的 `additionalProperties`，模型可直接伪造 service 契约同名键 `scriptPath` / `workspaceDir`。工具层必须**无条件剔除**这两个键，路径模式只由受信任的 `script_path` 分支从 `toolCtx` 重新注入；否则 `workspaceDir: '/'` 会让 service 的包含校验形同虚设。
 - **次门**：service realpath 包含校验，防插件内部调用方的路径穿越。
 - **防 TOCTOU**：sha256 锁；批准后任何变化都不执行。
+- **预览上限**：审批卡预览 4096 字符；dryrun 语句 / 预检各 200 条且总输出 32KB——单行几 MB 的 dump 不会整段进 payload / IPC / hub。
 - **错误回显面**：数据库错误可能带 SQL 片段，但文件内容被限制在工作空间内，与 agent 既有读权限等价，不扩大攻击面。
 - **hub**：payload 变小；远端审批只看到头部预览与文件元数据，执行节点的文件路径只在执行节点有意义（已知限制）。
 
@@ -179,9 +181,9 @@ inline 模式 payload 保持原样（含 `script` 全文）。
 
 | 层 | 用例 |
 |---|---|
-| `tests/db-pro/script-state.test.mjs` | 路径提交：payload 无全文、含 hash/size/relPath；越界 / 相对路径 / 不存在 / 非文件 / 超 32MB 拒绝；二选一校验；内联回归 |
+| `tests/db-pro/script-state.test.mjs` | 路径提交：payload 无全文、含 hash/size/relPath；越界 / 相对路径 / symlink 逃逸 / 不存在 / 非文件 / 超 32MB 拒绝；二选一校验；单行超长脚本的预览上限；内联回归 |
 | 同上 | 执行：hash 一致 → `run` 收到文件正文；文件修改 / 删除 → `file_changed`、`run` 不调用、stale 只落一次 |
-| `tests/db-pro/tools.test.mjs` | schema（`script_path`、required 仅 `connection`）；`scriptPath`/`workspaceDir` 透传；越界由 wsFs 拒绝；dryrun 200 条截断；`file_changed` 文案 |
+| `tests/db-pro/tools.test.mjs` | schema（`script_path`、required 仅 `connection`）；`scriptPath`/`workspaceDir` 透传；越界由 wsFs 拒绝；伪造成同名参数被剔除；dryrun 200 条截断 + 总字符上限；`file_changed` 文案 |
 | `renderer/src/components/im/HumanRequestPanel.test.tsx`（宿主回归） | path payload（无 `script`）仍渲染 db 审批卡 |
 | 全量 | `momo-plugin` 的 db-pro 单测全绿；宿主 renderer 该测试文件全绿 |
 
@@ -200,7 +202,7 @@ inline 模式 payload 保持原样（含 `script` 全文）。
 - `plugins/db-pro/tools/index.js`：schema、`script_path` 解析、渲染与 dryrun 截断。
 - `plugins/db-pro/service/script-state.js`：路径读取 / 哈希 / 审批 payload / 执行校验 / 新状态 / 历史字段。
 - `plugins/db-pro/README.md`、`plugins/db-pro/skills/db-usage/SKILL.md`：使用说明。
-- `plugins/db-pro/momo-plugin.json`：版本 0.3.0 → 0.4.0。
+- `plugins/db-pro/momo-plugin.json`、`plugins/db-pro/package.json`：版本 0.3.0 → 0.4.0（两处同步，沿用既有发版约定）。
 - `tests/db-pro/tools.test.mjs`、`tests/db-pro/script-state.test.mjs`。
 
 `momo-studio`：
