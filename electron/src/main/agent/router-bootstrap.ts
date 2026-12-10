@@ -77,9 +77,10 @@ export async function ensureRouterService(
   });
   setFinalListener(onLeaderFinal);
   // v2.9 事件驱动 dispatch：runner 空闲边沿 → 队长空闲处理（onPmIdle：leader
-  // 门 → 预算耗尽挂起 → 未确认回执空闲重投 → 正常收尾的闭合判定；C21 改准
-  // ——旧「PM 空闲快照 + 未消费回执落行」的补投机器已随投递队列退役，
-  // forcedExit / finishReason 自此承载挂起与闭合判定，不再有落行补投）
+  // 门 → 预算耗尽挂起 → 未确认回执空闲重投 → 人工答复排队项叫起（R-P6/R-P9，
+  // 2026-12-10）→ 正常收尾的闭合判定；C21 改准——旧「PM 空闲快照 + 未消费回执
+  // 落行」的补投机器已随投递队列退役，forcedExit / finishReason 自此承载挂起与
+  // 闭合判定，不再有落行补投）
   setRunnerIdleHandler((assignmentId, forcedExit, roundStartedAt, sessionId, finishReason) =>
     currentRouterService?.onPmIdle(
       // AL-R22：sessionId = 结束回合的 executionSessionId——空闲边沿按会话生效

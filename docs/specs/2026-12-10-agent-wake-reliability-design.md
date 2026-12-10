@@ -84,7 +84,7 @@ runtime 启动握手超时（30s 内未收到 runtime-ready 信号），子进�
 - 为慢 MCP 做无限等待 / 重试风暴；30s 以上仍失败按既有退避。
 - 把人工答复持久化到数据库、做跨重启补投（见 §9 已知限制）。
 - 改 `answerHuman` 的 live / `resumeFromWaiting` / 插件总闸判定。
-- 改周期注入路径（有未闭合周期的会话仍走既有 `routeUserChat`，见 R7 / §9）。
+- 改周期注入路径（有未闭合周期的会话仍走既有 `routeUserChat`，见 B2 / §9）。
 
 **反目标**
 
@@ -376,7 +376,7 @@ void router
 
 ## 8. 验收
 
-- 单元 / 集成：上面 5 组用例全绿；`npx pnpm@9.0.0 typecheck`、`npx pnpm@9.0.0 test`（electron 套件经 `node scripts/test.mjs`）。
+- 单元 / 集成：上面 6 组用例全绿；`npx pnpm@9.0.0 typecheck`；两个 workspace 依次各跑一遍（`cd electron && node scripts/test.mjs`、`cd renderer && npx pnpm@9.0.0 vitest run`）。
 - 真机复验（Windows）：
   1. 用一个慢 MCP（本地延迟代理 / 临时把 jt-dap 的响应延迟 >10s）启动 App：期望 boot 不再报握手超时，会话能回复；首回合最多多等一次发现重试，`mcp-discovery-failed` / recovered 日志可见。
   2. 在 agent 正在输出（回合收尾前几秒）时在面板选择 / 批准：期望回合结束后自动开新回合，无需用户再发消息；日志出现「人工答复已排队」+「叫起新回合」。
@@ -396,9 +396,9 @@ void router
 ## 10. 文档回填（实施后）
 
 - `docs/specs/2026-11-26-autonomous-leader-continuous-reply-design.md` §6.3 / AL-R42：加注「人工答复不再 steer 进正在结束的回合；忙时排队、空闲边沿叫起，见 2026-12-10 设计」。
-- `docs/specs/2026-11-13-task-human-loop-lifecycle-design.md` §6.9 / 答复注入：加注「同一 run 开新回合」现由 `routeHumanAnswer` 的排队 + 空闲叫起实现；周期路径保持 `user_note` 注入。
+- `docs/specs/2026-11-13-task-human-loop-lifecycle-design.md` §9.2 / 答复注入：加注「同一 run 开新回合」现由 `routeHumanAnswer` 的排队 + 空闲叫起实现；周期路径保持 `user_note` 注入。
 - `docs/specs/2026-12-09-mcp-session-recovery-design.md` §6.2 / §9：加注 boot 发现预算（10s/20s）与父进程 60s 的关系；回合起点重试仍 30s。
-- `AGENTS.md`「架构关键点」：新增一条「启动握手与人工答复唤醒」，写明预算、队列、入口与已知限制；「关键文档」加本设计。
+- `AGENTS.md`「项目概述」：新增一条「启动握手与人工答复唤醒可靠性」，写明预算、队列、入口与已知限制；「关键文档」加本设计。
 
 ## 附录 A：证据
 
@@ -445,3 +445,24 @@ void router
 
 - 重启前 jt-dap 每次启动连接约 30.5-30.6s（第一次 16:51:25.477、第二次 16:53:17.531、第三次 16:55:41.267 都紧随对应的 30s kill）；
 - 重启后 MCP 响应回到秒级，boot 不再接近 30s。触发条件消失，代码缺陷仍在。
+
+## 附录 B：实施期裁定（R-P1–R-P12）
+
+> 实施期（写计划与五个任务执行中）产生的裁定，原文在 gitignored 台账
+> `.superpowers/sdd/2026-12-10-agent-wake-reliability/progress.md`；本表收录其要旨，
+> 使正文与源码注释里的 R-P 编号可就地解析。编号与 §5 的 A / B 裁定相互独立。
+
+| 编号 | 裁定要旨 |
+|---|---|
+| R-P1 | 预算用例 B1 的预算取 `{ perServerMs: 20, totalMs: 10 }`（总预算严格小于单 server 超时）。**后被实施期评审修复进一步取代**：20/10 下「只发一条请求」断言仍靠定时器精度，B1 改用 `vi.useFakeTimers()` + `advanceTimersByTimeAsync` 时钟锁步断言（最终形态两者兼有）。 |
+| R-P2 | fork 级用例（`runtime-boot-handshake-fork.test.ts` 等）跑前先 `cd electron && npx pnpm@9.0.0 build`——改了 `runtime-entry` / `runtime-spawner` 后 dist 是旧的。 |
+| R-P3 | `__pendingHumanAnswersForTest()` 返回浅拷贝（Map + 每项数组拷贝），不把 live Map 暴露给测试。 |
+| R-P4 | `lifecycle-runs-human.test.ts` 的 `systemKickoff` 载荷断言改为新载荷字段（sessionId / assignmentId / body / streamSessionId）；其余零唤醒断言保留。 |
+| R-P5 | 预算测试文件补 `import { vi } from 'vitest'`（计划片段漏写）。 |
+| R-P6 | 空闲边沿 flush 按 `assignmentId` 遍历本 leader 名下**全部**有排队项的会话（`PendingHumanAnswer` 带 `assignmentId`；B8 双会话用例）——`AgentRunner.maybeFireIdle` 只在整 runner 空闲时触发、且只带最后结束会话的 id，只 flush 该会话会让同 agent 其它会话的排队答复搁浅。 |
+| R-P7 | 新回合清除时点保留 `dispatchedAt`（task-config 发出后）——「已发出、子进程读历史前」的窄窗口可能重复叫起一次，选 at-least-once（§9 第 6 条），不加子进程侧 ack。 |
+| R-P8 | 只接 `stopAll` / 会话解散 / `RouterService.stop()` 三处清理；成员级停止与派发失败的补清写进 §9 第 7 条，另行立项。 |
+| R-P9 | flush 返回值只看**结束会话本身**是否被叫起——兄弟会话的叫起不跳过结束会话的周期闭合 / 收尾提醒 / 交接行（B8 的 `hasOpenCycle(sess2).open === false` 锁）。 |
+| R-P10 | 新回合清除块按 `assignmentId` 过滤——同一会话里其他成员的 kickoff 不清队长的排队项（B9 锁）。 |
+| R-P11 | flush 的让位删除只认 `hasLaneClaim`（在途派发——其清除块会处理）；只有 `getLaneOf` 在场（另一作用域的在跑回合 / 陈旧条目，历史里没有答复行）时保留队列、跳过本次（B10 锁）。 |
+| R-P12 | 3 个 hub 套件（`worker-answer-consume` / `reconnect-reconcile` / `simhub-interventions`）走真实 `deliverHumanAnswer` + router mock，是合法消费面——机械改名修入 Task 4 同一提交（计划首稿漏列，设计 §7 第 6 条已补列）。 |

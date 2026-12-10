@@ -19,12 +19,30 @@
 //   - closeDb() 在 afterEach 复位单例；foreign_keys = ON
 //   - FK 依赖链：workspaces → agent_definitions → workspace_agent_members
 //   - is_leader 经生产 repo.addSessionMember 写入（不绕过生产路径裸拼快照位）
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
+// 2026-12-10 agent 唤醒可靠性（最终评审 I-1③）：router-service 模块整体 mock——
+// 两个清队列钩子换成共享 spy，锁死 deleteSessionOp 必须接线清队列（删掉任一行
+// 没有 DB 断言能红，只能在 spy 上翻红）。spy 必须放在 vi.hoisted：mock 工厂对
+// 每个导入点各评估一次，工厂内现造的 vi.fn() 是不同实例，session-ops 内部调用
+// 不会落到测试断言的那一个上；importOriginal 保住其余导出，本文件其余用例不受影响
+const { clearInjectSpy, clearAnswersSpy } = vi.hoisted(() => ({
+  clearInjectSpy: vi.fn<(id: string) => void>(),
+  clearAnswersSpy: vi.fn<(id: string) => void>(),
+}));
+vi.mock('../../src/main/agent/router-service', async (importOriginal) => {
+  const actual =
+    await importOriginal<typeof import('../../src/main/agent/router-service')>();
+  return {
+    ...actual,
+    clearPendingCycleInject: clearInjectSpy,
+    clearPendingHumanAnswers: clearAnswersSpy,
+  };
+});
 import {
   createSession,
   createQuickSession,
@@ -204,6 +222,26 @@ describe('session-ops', () => {
       (db.prepare('SELECT instance_id FROM session_members WHERE session_id = ?').all(row.id) as unknown[])
         .length,
     ).toBe(0);
+  });
+
+  it('deleteSessionOp 清人工答复排队与周期注入窗口（接线锁）', () => {
+    // 2026-12-10 agent 唤醒可靠性（最终评审 I-1③）：deleteSessionOp 在删会话前
+    // 必须清周期注入合批窗口与人工答复排队——两条钩子是模块级内存态，删掉接线
+    // 行不会有任何 DB 断言变红，只能靠 spy 锁（mock 装置见文件顶部）。
+    const db = getDb();
+    seedWorkspace(db, 'ws1');
+    const row = insertSession({ workspaceId: 'ws1', title: 'to-delete' });
+    clearInjectSpy.mockClear();
+    clearAnswersSpy.mockClear();
+
+    deleteSessionOp(row.id);
+
+    expect(clearInjectSpy).toHaveBeenCalledTimes(1);
+    expect(clearInjectSpy).toHaveBeenCalledWith(row.id);
+    expect(clearAnswersSpy).toHaveBeenCalledTimes(1);
+    expect(clearAnswersSpy).toHaveBeenCalledWith(row.id);
+    // 会话行照常删除（清队列不减损既有删除行为）
+    expect(db.prepare('SELECT id FROM sessions WHERE id = ?').get(row.id)).toBeUndefined();
   });
 
   it('getSessionsForWorkspace 按 workspace 过滤 + titleAuto 映射；无参返全部', () => {

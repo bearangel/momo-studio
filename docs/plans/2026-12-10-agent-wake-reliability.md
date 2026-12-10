@@ -712,3 +712,16 @@ git commit -m "docs: 回填 agent 唤醒可靠性修复"
 - 类型一致性：`McpBootDiscoveryBudget`（任务 1 定义，任务 2 消费）；`RouteHumanAnswerInput` / `clearPendingHumanAnswers`（任务 3 定义，任务 4 消费）；`TaskConfig` 既有类型。
 - Review Focus 五条各自有测试：任务 1 B1/B3/B4、任务 3 B1–B4/B7。
 - 比例：计划长度约为设计的 1.5 倍；代码块集中在签名、测试断言与关键算法，无逐行转录。
+
+## 执行期修订（2026-12-10）
+
+> 正文按写计划时的原稿保留（任务文本不改）；本节记录执行中的偏差，以台账
+> `.superpowers/sdd/2026-12-10-agent-wake-reliability/progress.md`（gitignored）与设计
+> 附录 B 为准。
+
+- Review Focus 实为**六**条（正文写「五类输入」是笔误，列表本身有 6 项）；第 6 条（多会话并发）在 R-P6 落地后有 B8 锁。
+- 任务 1 的 B1 预算用例最终用 `vi.useFakeTimers()` + `{ perServerMs: 20, totalMs: 10 }`（时钟锁步断言，不靠定时器精度——正文 Step 1 片段的 20/20 与 `vi.waitFor` 写法被 R-P1 及其后续评审修复取代）；测试文件相应补 `import { vi } from 'vitest'`（正文片段漏写）。
+- 任务 3 较正文扩充：B8 增加闭合半边（`insertCycleAnchor(sess2, [])` + 断言 `hasOpenCycle(sess2).open === false`），新增 B9（清除块按 assignmentId 过滤）与 B10（只有 lane 无 claim 时保留队列）两条用例（R-P9 / R-P10 / R-P11）。
+- 任务 4 实际还改了三个 hub 套件（`worker-answer-consume` / `reconnect-reconcile` / `simhub-interventions`）——同款机械改名（R-P12；设计 §7 第 6 条已补列）。
+- 实施期裁定 R-P1–R-P12 收录在台账与设计附录 B（正文与源码注释里的 R-P 编号以此解析）。
+- 任务 5 的 AGENTS 要点实际落在「项目概述」（正文写「架构关键点」）；设计 §10 同一指针已订正。

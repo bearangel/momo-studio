@@ -264,6 +264,16 @@ describe('人工答复忙时排队（Task 3）', () => {
     await svc.routeHumanAnswer({ sessionId: sess1, assignmentId: 'inst-pm', body: '【人工答复】批准' });
     expect(__pendingHumanAnswersForTest().get(sess1)).toBeUndefined();
     expect(pm.executeTask).not.toHaveBeenCalled(); // 8s 合批窗口未到期
+    // 正向锁（最终评审 I-1②）：8s 合批窗口到期必须走既有注入路径——steer 到
+    // 在跑回合（user_note、带答复正文），不开新回合；open-cycle 分支换成裸
+    // return（不进 routeUserChat）会让下面的 steer 断言翻红
+    await vi.advanceTimersByTimeAsync(8000);
+    await flushWake();
+    const noteCall = pm.steer.mock.calls.find((c) => c[3] === 'user_note');
+    expect(noteCall).toBeDefined();
+    expect(noteCall![0]).toBe('s-live');
+    expect(String(noteCall![1])).toContain('【人工答复】批准');
+    expect(pm.executeTask).not.toHaveBeenCalled();
   });
 
   it('B7 会话解散清队列：idle 不再叫起', async () => {

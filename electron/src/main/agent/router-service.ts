@@ -3114,6 +3114,10 @@ export class RouterService {
    *      预算耗尽的边沿不再为未确认注入先叫起一个绕过续期卡的回合）
    *   2. `receiptDelivery.onLeaderIdle(sessionId)`——仍有未确认注入的回执按
    *      「未投递」回到空闲路径重投（一次叫起全部）；若因此叫起了回合，返回
+   *   2.5 人工答复排队项叫起（fix/agent-wake-reliability Task 3，R-P6 / R-P9）：
+   *      按 assignmentId 遍历本 leader 名下全部有排队项的会话逐会话叫起；返回值
+   *      只看结束会话是否被叫起——只叫起了兄弟会话时继续走闭合判定（结束会话
+   *      的周期闭合 / 收尾提醒不能被吞）；结束会话被叫起 → 返回
    *   3. 只要 `forcedExit` 为真 → 返回（出错 / 被中断：不闭合，投护照常——
    *      空闲叫起会继续把主 agent 叫起来）
    *   4. 正常收尾才走闭合判定 `closeOrRemindOnIdle(sessionId)`：
@@ -3165,7 +3169,7 @@ export class RouterService {
     // 2.5 人工答复排队项叫起（fix/agent-wake-reliability Task 3，R-P6/R-P9）：
     //     按 assignmentId 遍历本 leader 名下全部有排队项的会话；返回值只看
     //     **结束会话**是否被叫起——只叫起了兄弟会话时继续走闭合判定（结束
-    //     会话的周期闭合 / 收尾提醒不能被吞）；结束了回合 → 到此为止
+    //     会话的周期闭合 / 收尾提醒不能被吞）；结束会话被叫起 → 到此为止
     if (this.flushPendingHumanAnswers(sessionId, assignmentId)) return;
     // 3. 强制收尾（非预算）：一律不做闭合判定（D16——闭合判定只在正常收尾做；
     //    出错 / 被中断不闭合、投护照常）

@@ -166,6 +166,15 @@ it('默认握手超时覆盖启动发现预算 + 30s 余量', () => {
   expect(RUNTIME_READY_TIMEOUT_MS).toBeGreaterThanOrEqual(BOOT_MCP_DISCOVERY_TOTAL_MS + 30_000);
 });
 
+// boot 预算 pass-through 源码锁（最终评审 I-1①）：上面的常量关系锁只锁父进程
+// 60s ≥ 预算 + 30s，boot 侧 discoverMcpTools 的第二参数（BOOT_MCP_DISCOVERY_BUDGET）
+// 被删掉时它仍绿——子进程发现会退回无界 30s/请求，慢 MCP 仍可能拖过预算语义。
+// 这里读源码锁死「boot 必须把启动预算传给发现」。
+it('boot 发现必须传启动预算（源码锁）', () => {
+  const src = fs.readFileSync(path.join(__dirname, '../../src/main/agent/runtime-entry.ts'), 'utf8');
+  expect(src).toContain('discoverMcpTools(config, BOOT_MCP_DISCOVERY_BUDGET)');
+});
+
 describe('runtime-ready 握手（fake child 层）', () => {
   it('A. 未收到 runtime-ready 前 spawnForAgent 保持 pending；收到后 resolve', async () => {
     const p = spawnForAgent(spawnOpts({ readyTimeoutMs: 5000 }));
