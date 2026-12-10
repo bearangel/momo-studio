@@ -377,6 +377,11 @@ Expected: 退出码 0；全程没有出现 `pnpm -r build` 的输出。
 
 计划原文未改，以本节与台账 `.superpowers/sdd/2026-12-10-package-mac-script/progress.md` 为准；设计侧的对应说明见设计文档的「附录：实施期修订」。
 
+- **整分支评审与之后的两轮**：
+  - 整分支评审（GLM-5.4）的结论是「代码可以直接合并，合并前要改的只有文档」：`AGENTS.md` 新增的陷阱行、脚本头注释、设计与计划里同源的两句与事实相反——不带 `--` 的命令行 `--config.npmRebuild=false` 经 app-builder-lib 配置校验的类型强转**实际生效**（控制者把读码推断写成了事实）；`package-win.mjs` 走的是命令行形态而不是程序化接口。16 条控制者裁定评审者都同意；34 条暂缓的次要条目逐条分诊，没有一条单独构成合并前必须修。
+  - 修复波（一次派完，提交 `193e9cca`、`c61de128`、`5b239039`）：改准上面两句及其同源文字；入口脚本八处加固（协议版本读不到时早停、git 失败不中止、Node 检查打一行、签名探测起不来的措辞、Rosetta 提示、产物存在性检查外移并新增六项、前缀常量、依赖没装的提示）；九条测试与锁。
+  - 小轮次（提交 `b8ba8b06`）：复审指出接线锁的另一半留了余量（按次数计数把守卫函数的定义与转发也计入），改为按调用点逐个断言；控制者实跑又查出协议版本**文件缺失**时走的是英文原始报错，补上；另六处一两行的小改。
+
 - **Task 0**：新 worktree 的 Electron 二进制在首次 `require('electron')` 时才安装（本地缓存 3 秒）。原生模块保持宿主 ABI 直到 Task 4 步骤 2，所以 Task 1–3 期间不跑 electron 全量、也不做基线全量——基线改为 Task 4 步骤 5 的全量。
 - **Task 1**：任务书 Step 1 的 `SCRIPTS` 路径常量当时用不到（会撞 `no-unused-vars`），留到 Task 2 追加源码锁时再加。评审一条重要（`resolveVersion` 三处全空不抛）与两条经裁定并入的次要（失败消息带原文、跳过时说明），一轮修复后复审通过。
 - **Task 2**：
@@ -384,11 +389,11 @@ Expected: 退出码 0；全程没有出现 `pnpm -r build` 的输出。
   - 步骤 1 的 keytar 源码锁由「不出现名字」改为「不出现调用」（设计附录 R5）。
   - 控制者裁定补三条：子进程启动失败 / 被信号杀死一律 `die` 并带上 stderr；`codesign -dv` 的输出走 stderr、不因退出码中止；「子进程结果 → 失败说明」的判定抽成 `describeNativeCheckSpawnFailure` 并配单测（设计附录 R4）。守卫拆成 `guardSpawnError`（只判 `error`）与 `guardSpawn`。
   - 评审两轮修复后复审通过：源码锁只认非注释行与头注释段；预检 / G5 被信号杀死走步骤分支。
-  - 整分支评审查明 Architecture 一句里「`--config.npmRebuild=false` 是字符串」这半个坑不成立——app-builder-lib 26.15.3 的配置校验（AJV `coerceTypes: true`）会做类型强转，命令行写法实际生效、属隐式行为（见设计附录）；已改准四处同源文字（AGENTS.md 陷阱表、脚本头注释、设计反目标与附录）。
+  - 整分支评审查明 Architecture 一句里「`--config.npmRebuild=false` 是字符串、所以关不掉重建」这个坑不成立（字符串这半句成立，不成立的是「因此关不掉」）——app-builder-lib 26.15.3 的配置校验（AJV `coerceTypes: true`）会做类型强转，命令行写法实际生效、属隐式行为（见设计附录）；已改准四处同源文字（AGENTS.md 陷阱表、脚本头注释、设计反目标与附录）。
 - **Task 3**：按代码块内的既有风格，在 Windows 命令与 mac 命令组之间加一个空行；评审通过。
 - **Task 4**（控制者实跑）：
   - 步骤 1 的红用例符合预期。步骤 2 按脚本当时给出的 `-w` 形态重建会以退出码 255 收场（撞 `canvas`），改用 `-o` 形态后退出码 0；脚本给出的修复命令随之改为 `-o`、恒带绝对路径前缀、路径用 shell 单引号转义（设计附录 R2、R3）。这一处前后三轮修复、三轮复审。
   - `AGENTS.md` 新加陷阱表第二行里 `canvas` 的说法改准（electron 生产依赖 `pdfjs-dist` 的可选依赖）。
   - 查明并记入设计附录：两种包管理器收集器的产物布局不同但各自自洽；主检出的 `electron/dist` 有 52 个陈旧 `.js`。
   - 对比脚本里「主进程代码与手测产物完全相同」的预期定错了——手测产物多出的 52 个是陈旧文件，按此裁定为通过。
-  - 最终取数（代码提交 `8df5103a`，其后只有文档提交）：新测试文件 69 条；electron 全量 `752 passed | 2 skipped (754)` 文件、`8386 passed | 10 skipped (8396)` 用例；renderer 全量 296 文件 / 4719 用例；typecheck、lint、测试文件 eslint 全过；`--no-build` 与 `pnpm package:mac --no-build` 均通过；主检出的原生模块哈希、工作区与真实数据库未变。
+  - 最终取数（代码提交 `b8ba8b06`，其后只有文档提交）：新测试文件 74 条；electron 全量 `752 passed | 2 skipped (754)` 文件、`8391 passed | 10 skipped (8401)` 用例；renderer 全量 296 文件 / 4719 用例；typecheck、lint、测试文件 eslint 全过；`--no-build` 与 `pnpm package:mac --no-build` 均通过；主检出的原生模块哈希、工作区与真实数据库未变。

@@ -1,6 +1,6 @@
 # mac 本地打包脚本 package-mac — 设计（2026-12-10）
 
-状态：已实施（分支 `feat/package-mac-script`，最终代码提交 `8df5103a`，2026-12-10；尚未合并）。实施期的修订见文末「附录：实施期修订」，完整裁定与证据见执行台账 `.superpowers/sdd/2026-12-10-package-mac-script/progress.md`（gitignored）。
+状态：已实施（分支 `feat/package-mac-script`，最终代码提交 `b8ba8b06`，2026-12-10；尚未合并）。实施期的修订见文末「附录：实施期修订」，完整裁定与证据见执行台账 `.superpowers/sdd/2026-12-10-package-mac-script/progress.md`（gitignored）。
 范围：方案 1「只加脚本和说明」——负责人 2026-12-10 选定
 
 ## 1. 背景与意图
@@ -92,7 +92,7 @@
 **显式不改**
 
 - `.github/workflows/build.yml`（方案 2）。
-- `electron/scripts/package-win.mjs`（其 `--config.npmRebuild=false` 是否生效未验证，另案）。
+- `electron/scripts/package-win.mjs`（它的命令行写法 `--config.npmRebuild=false` 在 26.15.3 上靠 app-builder-lib 配置校验的类型强转实际生效；没在 Windows 上实跑过，另案）。
 - `scripts/dist.sh`、`scripts/abi.sh`、`scripts/lib/common.sh` 及 `scripts/` 下其余停在 Node 20 的脚本（方案 3）。
 - `docs/dev/release.md` 里的 `nvm use 20` 等过时字样、`docs/dev/setup.md`。
 - `CHANGELOG.md`（要不要记一笔由负责人定）。
@@ -152,7 +152,11 @@
 | R3 | 修复命令带 `cd electron &&` 前缀 | 恒返回 `cd '<electron 目录绝对路径>' && npx electron-rebuild -f -o better-sqlite3,keytar`，路径用 shell 的单引号转义；入参不是非空字符串时退回不带 `cd` 的裸命令 | 脚本用法是在 `electron/` 里运行，带 `cd electron &&` 在该目录里照贴会失败、`&&` 短路；按 `process.cwd()` 判断也不行——经 `pnpm run` 启动时它不等于人的终端目录 |
 | R4 | §6 判定模块的函数清单 | 另加 `describeSignature`、`describeNativeCheckSpawnFailure(run, step)`、`formatRebuildRemedy(electronRoot)` | 预检与 G5 的子进程被信号杀死 / 非 0 退出 / 无输出时要有带前缀与修复命令的人话（`.node` 签名态损坏时加载即 SIGKILL，见 AGENTS.md 陷阱表）；研发红线要求错误路径有专项测试 |
 | R5 | 源码锁对整份源码断言；keytar 的锁是「源码不出现四个函数名」 | 配置锁对「去掉注释（整行 `//` 与块注释）后的源码」断言，并要求入口脚本里不出现命令字面量；头注释锁只认第一个 `import` 之前的段、逐道断言 G1…G5；keytar 的锁是「不出现调用」 | 评审用变异证明原写法会被注释满足而空转；「不出现名字」与 `typeof mod.getPassword === 'function'` 互斥 |
-| R6 | §8 的测试清单 | 判定逻辑 + 源码锁共 69 条；另有 `describeNativeCheckSpawnFailure`、`formatRebuildRemedy`、`resolveVersion` 全空等用例 | 评审与实跑补出来的失败分支 |
+| R6 | §8 的测试清单 | 判定逻辑 + 源码锁共 74 条；另有 `describeNativeCheckSpawnFailure`、`formatRebuildRemedy`、`resolveVersion` 全空等用例，以及接线、取值、导出、语法四类锁 | 评审与实跑补出来的失败分支 |
+| R7 | §5 没有规定「协议版本读不到」时怎么办 | 读不到仓库实装的协议版本（文件不存在，或里面没有 `PROTOCOL_VERSION`）时在构建之前就停，并提示先安装依赖 | 不带着 `null` 白跑一场构建、到最后才在 G2 失败；实跑又查出文件缺失时原本走的是英文原始报错 |
+| R8 | §5 第 0 步：记提交号，变了只警告 | 取提交号与工作区状态的两处 git 调用也不中止：失败时警告一行，提交号记「未知」 | 它们只是信息 |
+| R9 | §5 第 5 步的存在性检查 | 存在性检查不受 `--skip-verify` 影响，并新增六项：`icon.icns`、`renderer/index.html`，以及 `agents` / `marketplace` / `fonts` / `skills` 四个目录；不新增门禁编号 | 图标回落到 `electron.icns`、renderer 入口缺失，此前都不会被拦 |
+| R10 | §5 第 7 步的摘要与几处提示 | 签名探测起不来时报「⚠ 无法确认签名状态」而不是「未签名」；Node 版本检查通过或跳过都打一行；在 Apple Silicon 上用 x64（Rosetta）的 Node 时提醒换 arm64；依赖没装时在最外层兜底追加安装提示；预检与 G5 的步骤前缀抽成常量 | 整分支评审的分诊 |
 
 ### 实施期查明的事实（不是本脚本的缺陷，记下来免得重复踩）
 
@@ -166,9 +170,10 @@
 ### 验收结果（2026-12-10，独立 worktree）
 
 - 全新检出的依赖状态（`better-sqlite3` 是宿主 ABI）下直接跑：退出码 1、停在原生模块预检、没有进入构建，消息含原始报错与修复命令。
-- 按提示重建（`-o` 形态）后再跑：退出码 0，约 70 秒，G1–G5 全过。`--no-build` 约 33 秒；经 `pnpm package:mac --no-build` 约 31 秒。
+- 按提示重建（`-o` 形态）后再跑：退出码 0，约 70 秒，G1–G5 全过。`--no-build` 约 34 秒；经 `pnpm package:mac --no-build` 约 31 秒。
 - 产物与当日手工打包的产物逐项一致（Info.plist 五项、图标、renderer 119 个文件、主进程 482 个文件、包内原生模块三份）；比手工产物干净（没有 `default_app.asar`，没有陈旧 `.js`）。
-- 新测试文件 69 条；在代码提交 `8df5103a` 上取数：electron 全量 754 文件 / 8396 用例（较 `main` 恰好多 1 个文件、69 条），renderer 全量 296 文件 / 4719 用例；typecheck、lint、测试文件 eslint 全过。
+- 新测试文件 74 条；在代码提交 `b8ba8b06` 上取数（其后只有文档提交）：electron 全量 754 文件 / 8401 用例（较 `main` 恰好多 1 个文件、74 条），renderer 全量 296 文件 / 4719 用例；typecheck、lint、测试文件 eslint 全过。
+- 失败路径也实跑过：git 不可用时警告并继续；协议版本文件缺失时在构建前停下并给人话；原生模块预检失败时的修复命令在哪个目录下照贴都能执行。
 - 主检出的原生模块、工作区与真实数据库全程未被触碰。
 
 ### 已知限制与留给负责人的事项
@@ -180,5 +185,5 @@
   - `AGENTS.md` 陷阱表既有两行，以及 `scripts/abi.sh`、`docs/dev/release.md`、`.opencode/skills/momo-acceptance`、`tests/e2e/` 头注释里的 `electron-rebuild -w … -w keytar` 写法，在 mac 上会以失败收场，可统一改成 `-o`；
   - `docs/dev/release.md` 里的 `nvm use 20` 等过时字样与 `scripts/` 下停在 Node 20 的脚本家族；
   - `.github/workflows/build.yml` 三个 job 的 `electron-builder -- …`（`--` 之后的参数无效）；
-  - `scripts/package-win.mjs` 的 `--config.npmRebuild=false` 是否生效未在 Windows 上验证；
+  - `scripts/package-win.mjs` 的命令行写法没在 Windows 上实跑过（`--config.npmRebuild=false` 在 26.15.3 上靠配置校验的类型强转实际生效）；
   - 依赖一致性探针可以做成第六道门禁（脚本留在台账目录：`dep-consistency.cjs`）。
