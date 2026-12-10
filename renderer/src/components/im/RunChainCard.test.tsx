@@ -366,3 +366,76 @@ describe('RunChainCard 终态徽标与紧凑展开体（2026-11-30 验收）', (
     expect(screen.getByTestId('bubble')).toHaveAttribute('data-compact', '1');
   });
 });
+
+// === 运行面板链卡：委派任务书与追问行（2026-12-10） ===
+describe('RunChainCard 委派任务书与追问行', () => {
+  function renderCardWithBrief(overrides: {
+    expanded?: boolean;
+    messages?: ImMessage[];
+    task?: TaskRow | undefined;
+    delegationTask?: string;
+  } = {}) {
+    const onToggle = vi.fn();
+    render(
+      <RunChainCard
+        taskId={TASK_ID}
+        task={overrides.task ?? makeTask()}
+        messages={overrides.messages ?? []}
+        status={undefined}
+        agentName="coder"
+        botNameByUserId={new Map()}
+        expanded={overrides.expanded ?? true}
+        onToggle={onToggle}
+        delegationTask={overrides.delegationTask}
+      />,
+    );
+  }
+
+  it('展开且取到任务书 → 显示完整任务书正文', () => {
+    renderCardWithBrief({ delegationTask: '请实现登录页，并补齐测试。\n第二段细节。' });
+    expect(screen.getByTestId('run-chain-brief')).toBeInTheDocument();
+    expect(screen.getByTestId('run-chain-brief-body').textContent).toContain('请实现登录页');
+    expect(screen.getByTestId('run-chain-brief-body').textContent).toContain('第二段细节');
+    expect(screen.queryByTestId('run-chain-brief-missing')).toBeNull();
+  });
+
+  it('取不到任务书 → 回退任务标题并明确提示', () => {
+    renderCardWithBrief({});
+    expect(screen.getByTestId('run-chain-brief-missing').textContent).toContain('完整任务书不可用');
+    expect(screen.getByTestId('run-chain-brief-missing').textContent).toContain('审查 IAM 策略与密钥管理');
+  });
+
+  it('追问行按对话形态渲染，不走 MessageBubble', () => {
+    const followup = makeMsg({
+      id: 'f1', sender: 'system', taskId: TASK_ID, parentStreamSessionId: 's-pm',
+      body: '把结论展开成表格',
+    });
+    renderCardWithBrief({ messages: [followup] });
+    expect(screen.getByTestId('run-chain-followup')).toBeInTheDocument();
+    expect(screen.getByTestId('run-chain-followup-body').textContent).toContain('把结论展开成表格');
+    expect(screen.queryByTestId('bubble')).toBeNull();
+  });
+
+  it('回执行仍走系统卡（MessageBubble 桩），不被当成追问', () => {
+    const receipt = makeMsg({
+      id: 'r1', sender: 'system', taskId: TASK_ID, parentStreamSessionId: null,
+      body: '【dispatch 回执自动送达】任务链 T-1（第 1 轮）已完成。',
+      contextJson: JSON.stringify({ kind: 'receipt', taskId: TASK_ID, round: 1, status: 'completed' }),
+    });
+    renderCardWithBrief({ messages: [receipt] });
+    expect(screen.getByTestId('bubble')).toBeInTheDocument();
+    expect(screen.queryByTestId('run-chain-followup')).toBeNull();
+  });
+
+  it('任务书与追问正文都有滚动上限（定值以设计文档「实施定值」节为准）', () => {
+    renderCardWithBrief({
+      delegationTask: '长任务书',
+      messages: [makeMsg({
+        id: 'f1', sender: 'system', taskId: TASK_ID, parentStreamSessionId: 's-pm', body: '长追问',
+      })],
+    });
+    expect(screen.getByTestId('run-chain-brief-body')).toHaveClass('max-h-[200px]', 'overflow-auto', 'break-words');
+    expect(screen.getByTestId('run-chain-followup-body')).toHaveClass('max-h-[200px]', 'overflow-auto', 'break-words');
+  });
+});
+

@@ -11,7 +11,7 @@
 // P3-R2（Task 4）：展开态**全受控**——expanded/onToggle 由 RunPanel 单一持有
 // （expandedChains），组件不再持有内部 useState：条目点击定位自动展开（§9.3）
 // 与用户手开/手合同写一张表，避免「受控值 vs 内部态」双源分叉。
-import { ChevronDown, ChevronRight, Clock, FileDiff, Wrench } from 'lucide-react';
+import { ChevronDown, ChevronRight, Clock, FileDiff, FileText, Wrench } from 'lucide-react';
 import type { ImMessage, LaneStatus, TaskRow } from '../../ipc/types';
 import { cn } from '../../lib/cn';
 import { formatAgoLabel } from '../../lib/relative-time';
@@ -21,6 +21,9 @@ import {
   lanePhaseStyle,
   taskStatusStyle,
 } from '../../lib/task-status';
+import { isFollowupQuestionRow } from '../../lib/followup-meta';
+import { FollowupQuestionRow } from './FollowupQuestionRow';
+import { MarkdownBody } from './MarkdownBody';
 import { MessageBubble } from './MessageBubble';
 
 interface RunChainCardProps {
@@ -38,6 +41,11 @@ interface RunChainCardProps {
   expanded: boolean;
   /** 展开/折叠请求（头行与 chevron 双入口都只发此回调，不自切换） */
   onToggle: () => void;
+  /**
+   * 完整委派任务书（父流 dispatch 段原文）；undefined = 取不到
+   * （旧链超出消息窗口 / 排队链首条子消息行未落库）——回退 task.title 并提示。
+   */
+  delegationTask?: string;
 }
 
 /** 链卡头主标题：agent 名 · 任务标题（单行 truncate；tooltip = 完整 taskId） */
@@ -72,6 +80,7 @@ export function RunChainCard({
   botNameByUserId,
   expanded,
   onToggle,
+  delegationTask,
 }: RunChainCardProps) {
   const phase = deriveLanePhase(task, status);
   // 终态徽标按任务真实结果细分（2026-11-30 验收：统一叫「终态」看不出完成还是失败）。
@@ -157,6 +166,26 @@ export function RunChainCard({
         </div>
       )}
       {expanded && (
+        <div className="border-t border-subtle px-2.5 py-1.5" data-testid="run-chain-brief">
+          <div className="flex items-center gap-1 text-[11px] text-tertiary">
+            <FileText size={11} strokeWidth={1.75} aria-hidden />
+            委派任务
+          </div>
+          {delegationTask !== undefined ? (
+            <div
+              className="mt-1 max-h-[200px] overflow-auto break-words text-xs text-secondary"
+              data-testid="run-chain-brief-body"
+            >
+              <MarkdownBody>{delegationTask}</MarkdownBody>
+            </div>
+          ) : (
+            <div className="mt-1 text-xs text-tertiary" data-testid="run-chain-brief-missing">
+              完整任务书不可用{task !== undefined ? `，仅显示任务标题：${task.title}` : ''}
+            </div>
+          )}
+        </div>
+      )}
+      {expanded && (
         <div
           className="divide-y divide-dashed divide-subtle border-t border-subtle px-2.5 py-1.5"
           data-testid="run-chain-body"
@@ -164,14 +193,18 @@ export function RunChainCard({
           {messages.length === 0 && <div className="px-1 text-xs text-tertiary">暂无过程记录</div>}
           {messages.map((m) => (
             <div key={m.id} id={`msg-${m.id}`} className="py-0.5">
-              {/* compact：链卡头已有 agent 名/任务标题，展开体不再重复头像 + 名字 + 时间，
-                  正文 12px（2026-11-30 验收反馈：原 14px 聊天布局在 340px 面板里过高过大） */}
-              <MessageBubble
-                message={m}
-                isSelf={false}
-                senderName={botNameByUserId.get(m.sender)}
-                compact
-              />
+              {isFollowupQuestionRow(m) ? (
+                <FollowupQuestionRow message={m} />
+              ) : (
+                /* compact：链卡头已有 agent 名/任务标题，展开体不再重复头像 + 名字 + 时间，
+                    正文 12px（2026-11-30 验收反馈：原 14px 聊天布局在 340px 面板里过高过大） */
+                <MessageBubble
+                  message={m}
+                  isSelf={false}
+                  senderName={botNameByUserId.get(m.sender)}
+                  compact
+                />
+              )}
             </div>
           ))}
         </div>
