@@ -29,7 +29,7 @@ const show = (value) => (value === null || value === undefined ? '(读不到)' :
  */
 export function resolveVersion(versions) {
   const trimmed = [versions.root.trim(), versions.electron.trim(), versions.renderer.trim()];
-  if (new Set(trimmed).size !== 1) {
+  if (trimmed.some((v) => v === '') || new Set(trimmed).size !== 1) {
     throw new PackageMacError(
       `三处 package.json 版本不一致：root=${versions.root}，electron=${versions.electron}，` +
         `renderer=${versions.renderer}（比较忽略首尾空白，空串视为不一致）`,

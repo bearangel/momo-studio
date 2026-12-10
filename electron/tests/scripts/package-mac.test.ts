@@ -39,6 +39,9 @@ describe('resolveVersion', () => {
     expect(() =>
       core.resolveVersion({ root: '', electron: '2.1.0-alpha.93', renderer: '2.1.0-alpha.93' }),
     ).toThrow(core.PackageMacError);
+    // 三处全空 / 全空白同样要抛（new Set(['', '', '']).size === 1 的洞——空版本会静默流进后续拼路径）
+    expect(() => core.resolveVersion({ root: '', electron: '', renderer: '' })).toThrow(core.PackageMacError);
+    expect(() => core.resolveVersion({ root: '   ', electron: '  ', renderer: '\n' })).toThrow(core.PackageMacError);
   });
 });
 
@@ -83,6 +86,8 @@ describe('parseProbeOutput', () => {
 
   it('没有一行是 JSON 对象时抛 PackageMacError', () => {
     expect(() => core.parseProbeOutput('foo\n[1,2]\n')).toThrow(core.PackageMacError);
+    // 消息要带原文（钉住 stdout.slice(0, 200) 的兜底信息）
+    expect(() => core.parseProbeOutput('foo\n[1,2]\n')).toThrow(/foo/);
   });
 });
 
@@ -208,7 +213,10 @@ describe('checkNodeVersion', () => {
     ['v22.1.0', ''],
     ['v22.1.0', '   '],
   ])('.nvmrc 读不到、为空或只有空白时跳过检查（nvmrc=%j）', (nodeVersion, nvmrc) => {
-    expect(core.checkNodeVersion(nodeVersion, nvmrc).ok).toBe(true);
+    const result = core.checkNodeVersion(nodeVersion, nvmrc);
+    expect(result.ok).toBe(true);
+    // 跳过时要说明（用户能看出这轮检查为什么没跑）
+    expect(result.message).toMatch(/跳过/);
   });
 
   it('当前 Node 版本解析不出主版本时不通过', () => {
