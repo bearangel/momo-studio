@@ -263,6 +263,9 @@ export async function resolveSessionLlm(sessionId: string): Promise<LLMProvider 
     return createLLMProvider(
       { provider: provider.platform, model: def.modelName, baseUrl: provider.baseUrl },
       apiKey,
+      // 内网「仅流式」网关只接受 stream:true（非流式 400/11101）；本链同时
+      // 服务记忆提取与 /compact 压缩，统一强制流式
+      { forceStreaming: true },
     );
   } catch (err) {
     logger.warn('记忆提取：解析 API key 失败，跳过', {

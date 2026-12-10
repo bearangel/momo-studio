@@ -303,6 +303,7 @@ describe('scheduleLlmTitle —— LLM 异步替换 + 竞态锁（spec §4.5）',
     expect(createLLMProviderMock).toHaveBeenCalledWith(
       { provider: 'openai', model: 'gpt-4o-mini', baseUrl: 'https://api.example.com/v1' },
       'sk-test',
+      { forceStreaming: true },
     );
 
     // prompt 拼装：首条用户消息正文 + 首次回复摘录都进入 user 消息（真实拼装不 mock）

@@ -219,6 +219,7 @@ describe('runExtraction —— ADD-only 落库', () => {
     expect(createLLMProviderMock).toHaveBeenCalledWith(
       { provider: 'openai', model: 'gpt-4o-mini', baseUrl: 'https://api.example.com/v1' },
       'sk-test',
+      { forceStreaming: true },
     );
 
     const all = getDb().prepare('SELECT id, scope, workspace_id, session_id, kind, pinned, source, confidence, content, tags FROM memories ORDER BY scope, kind').all() as Array<{

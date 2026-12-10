@@ -247,6 +247,8 @@ describe('默认 LLM 链路（D1 超时链修复，验收报告 2026-10-31 D1）
       mode: 'off',
       effort: null,
     });
+    // 内网「仅流式」网关（400/11101）：后台方案生成同样强制流式传输
+    expect(opts?.forceStreaming).toBe(true);
   });
 
   it('chat 调用携带 AbortSignal（超时中断的唯一通路——不再靠丢弃结果的 race）', async () => {

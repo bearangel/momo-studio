@@ -134,7 +134,8 @@ export async function generateOnboardingPlan(
       const llm = createLLMProvider(
         { provider: provider.platform, model: input.modelId, baseUrl: provider.baseUrl },
         apiKey,
-        { thinking },
+        // 内网「仅流式」网关只接受 stream:true（非流式 400/11101）
+        { thinking, forceStreaming: true },
       );
       // 真中断：AbortController + setTimeout——超时即断底层连接（旧 race 只丢弃
       // 结果，在途请求继续烧 token 且重试叠加）

@@ -138,6 +138,9 @@ async function generateLlmTitle(sessionId: string): Promise<void> {
   const llm = createLLMProvider(
     { provider: provider.platform, model: def.modelName, baseUrl: provider.baseUrl },
     apiKey,
+    // 内网「仅流式」网关只接受 stream:true（非流式 400/11101），标题生成
+    // 属后台调用，强制流式后由 provider 聚合为一次性响应
+    { forceStreaming: true },
   );
   const res = await llm.chat(buildTitleMessages(firstUser.body, firstReply?.body ?? null));
 
