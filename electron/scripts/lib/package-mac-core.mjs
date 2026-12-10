@@ -208,6 +208,22 @@ export function describeNativeCheckSpawnFailure(run, step) {
 }
 
 /**
+ * 预检不过时给人执行的修复命令——按当前目录生成，保证在哪个目录下照贴都能执行。
+ * cwd 就是 electron 目录：直接给命令；否则给带 cd 前缀的绝对路径（路径用 JSON.stringify
+ * 加引号，兼容带空格的路径）。
+ * args = { electronRoot, cwd }；入参不是对象、字段不是非空字符串等畸形输入按「不相等」的
+ * 既有防御风格处理，不抛 TypeError。
+ */
+export function formatRebuildRemedy(args) {
+  const conf = args !== null && typeof args === 'object' ? args : {};
+  const root = typeof conf.electronRoot === 'string' && conf.electronRoot !== '' ? path.resolve(conf.electronRoot) : null;
+  const cwd = typeof conf.cwd === 'string' && conf.cwd !== '' ? path.resolve(conf.cwd) : null;
+  const cmd = 'npx electron-rebuild -f -o better-sqlite3,keytar';
+  if (root !== null && cwd !== null && cwd === root) return cmd;
+  return `cd ${JSON.stringify(show(root))} && ${cmd}`;
+}
+
+/**
  * 当前 Node 与 .nvmrc 的主版本一致性。nvmrc 读不到 / 为空 / 只有空白 → 跳过（视为通过）；
  * 主版本取去掉开头 v 后按 . 切的第一段，与 nvmrc.trim() 比较。
  * 不一致时消息给出当前值、期望值与环境变量跳过办法。

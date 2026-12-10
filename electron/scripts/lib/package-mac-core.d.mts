@@ -51,6 +51,12 @@ export declare function describeNativeCheckSpawnFailure(
   run: NativeCheckSpawnRun | null,
   step: NativeCheckStepSpec | null,
 ): string | null;
+/** formatRebuildRemedy 的入参：electron 包目录与当前目录 */
+export interface RebuildRemedyOptions {
+  electronRoot: string;
+  cwd: string;
+}
+export declare function formatRebuildRemedy(args: RebuildRemedyOptions | null): string;
 export declare function checkNodeVersion(nodeVersion: string, nvmrc: string | null): { ok: boolean; message: string };
 export declare function artifactPaths(input: {
   version: string;
