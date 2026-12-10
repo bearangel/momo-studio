@@ -33,7 +33,8 @@ import {
 import { groupTimelineRows, type TimelineItem } from '../../lib/reply-group';
 import { isReceiptRow } from '../../lib/receipt-meta';
 import { collectRolledStreamIds } from '../../lib/sub-agent-entry';
-import { AgentReplyGroup, buildDispatchSegmentByTaskId, resolveReceiptAgentName } from './AgentReplyGroup';
+import { AgentReplyGroup, resolveReceiptAgentName } from './AgentReplyGroup';
+import { buildDispatchSegmentByTaskId } from '../../lib/dispatch-segment';
 import { ReceiptRow } from './ReceiptRow';
 import { isTurnAnchor } from '../../lib/sender';
 import { PendingDispatchBubble } from './PendingDispatchBubble';

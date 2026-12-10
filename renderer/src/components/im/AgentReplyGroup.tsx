@@ -68,6 +68,7 @@ import {
 import { countFamilyToolCalls } from '../../lib/stream-family';
 import { buildChainCycleNoMap, buildCycleIndex } from '../../lib/cycle-rows';
 import { isReceiptRow } from '../../lib/receipt-meta';
+import { buildDispatchSegmentByTaskId } from '../../lib/dispatch-segment';
 
 /** 组运行态（§7.4 状态行三态）：streaming 组内有行在输出 / waiting 等子链返回 / ended 已收口 */
 export type GroupRunState =
@@ -127,25 +128,6 @@ function isDispatchExecuting(
 ): boolean {
   if (task !== undefined) return isChainExecuting(task, live);
   return isEntryInFlight(deriveEntryState(undefined, live, status));
-}
-
-/**
- * 会话派发段反查表（回执行名第一来源）：扫会话全部行的流派发段，taskId → 段
- * （同 taskId 取首见段）。streams 非响应式读取（段的名字在派发时已定型，且
- * 回执行落库晚于派发段到达——mount 后段集稳定）；供组内回执行与 MessageList
- * 的独立回执行共用。
- */
-export function buildDispatchSegmentByTaskId(messages: readonly ImMessage[]): Map<string, AggregatedDispatch> {
-  const streams = useStreamStore.getState().streams;
-  const streamTaskIdMap = buildStreamTaskIdMap([...messages]);
-  const map = new Map<string, AggregatedDispatch>();
-  for (const m of messages) {
-    for (const d of streams.get(m.id)?.dispatches ?? []) {
-      const tid = streamTaskIdMap.get(d.subStreamSessionId);
-      if (tid !== undefined && !map.has(tid)) map.set(tid, d);
-    }
-  }
-  return map;
 }
 
 /**
