@@ -1,19 +1,20 @@
 // electron/tests/task/human-answer-inject.test.ts
 //
-// deliverHumanAnswer 载荷契约回归锁（2026-11-24 单回合响应 P1 Task 10）。
-// 人工答复投递从「无条件 systemKickoff 唤醒新回合」改为注入分流：队长回合
-// 存续时经 routeUserChat 既有分流（周期注入合批 / steer）进入当前回合；
-// 回合已结束时回落 dispatchChatTask 开启下一周期新回合（既有语义）。
+// deliverHumanAnswer 载荷契约回归锁（2026-11-24 单回合响应 P1 Task 10 建立；
+// 2026-12-10 agent 唤醒可靠性 Task 4 改锁 routeHumanAnswer）。
+// 人工答复投递从「忙时 steer 注入在途回合」改为 routeHumanAnswer 分流：周期
+// 未闭合 / 队长闲走既有 routeUserChat 路径；队长忙不再 steer（旧路径会把答复
+// 注进一个即将结束的回合，答复丢失）——排队，空闲边沿叫起新回合消费。
 //
 // 本文件只锁 deliverHumanAnswer 自身的两个事实（分流本体由
-// router-steer / router-service / cycle-inject 既有测试覆盖，不重测）：
-//   1) 队长在位（router 在位 + 会话有 leader）→ routeUserChat 被调用且
-//      **不带 systemKickoff**（载荷含 sessionId / body / streamSessionId /
-//      assignmentId=leader；sourceTaskId 不携带——周期注入分支保持可达）
+// router-human-answer / router-service 既有测试覆盖，不重测）：
+//   1) 队长在位（router 在位 + 会话有 leader）→ routeHumanAnswer 被调用且
+//      载荷含 sessionId / assignmentId=leader / body / streamSessionId（与
+//      消息行共享回合标识）
 //   2) 无 RouterService / 会话无 leader → 只落行不抛（错误路径专项）
 //
 // mock 边界（momo-test-rules #5，lifecycle-runs-human.test.ts 同款）：router /
-// push 打桩（routeUserChat 仿真真实签名返回 Promise）；DB 真实
+// push 打桩（routeHumanAnswer 仿真真实签名返回 Promise）；DB 真实
 // （AP_USER_DATA_DIR 临时库，member 解析走真实 getSessionMembersInfo）。
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import fs from 'node:fs';
@@ -22,13 +23,14 @@ import os from 'node:os';
 
 // router 边界打桩：getRouterService 单例换 mock；真实语义是 RouterService 未
 // 启动时返回 null——经开关切换「mock router / null」两种形态（无 router 用例）
-const { routeUserChatMock, pushSessionMessageMock, routerAvailability } = vi.hoisted(() => ({
-  routeUserChatMock: vi.fn<(input: unknown) => Promise<void>>(),
+const { routeHumanAnswerMock, pushSessionMessageMock, routerAvailability } = vi.hoisted(() => ({
+  routeHumanAnswerMock: vi.fn<(input: unknown) => Promise<void>>(),
   pushSessionMessageMock: vi.fn<(msg: unknown) => void>(),
   routerAvailability: { on: true },
 }));
 vi.mock('../../src/main/agent/router-bootstrap', () => ({
-  getRouterService: () => (routerAvailability.on ? { routeUserChat: routeUserChatMock } : null),
+  getRouterService: () =>
+    routerAvailability.on ? { routeHumanAnswer: routeHumanAnswerMock } : null,
 }));
 // push 边界打桩：保真 spread 真实模块（其余导出原样），只替换推送函数供断言
 vi.mock('../../src/main/agent/stream-relay', async (importOriginal) => ({
@@ -56,7 +58,7 @@ beforeEach(() => {
     .run('ws1', 'Test', '/tmp', '@owner:home');
   sessId = insertSession({ workspaceId: 'ws1', title: 'HITL', kind: 'chat' }).id;
   routerAvailability.on = true;
-  routeUserChatMock.mockReset().mockResolvedValue(undefined);
+  routeHumanAnswerMock.mockReset().mockResolvedValue(undefined);
   pushSessionMessageMock.mockClear();
 });
 
@@ -103,8 +105,8 @@ function humanAnswerRows(sessionId: string): Array<{
   }>;
 }
 
-describe('1) 队长在位：routeUserChat 注入分流载荷（不带 systemKickoff）', () => {
-  it('落行 + push + routeUserChat({sessionId, body, streamSessionId})——systemKickoff / sourceTaskId 均不携带', () => {
+describe('1) 队长在位：routeHumanAnswer 载荷（忙排队 / 闲派发的入口载荷）', () => {
+  it('落行 + push + routeHumanAnswer({sessionId, assignmentId, body, streamSessionId})', () => {
     seedSessionLeader(sessId);
 
     expect(() => deliverHumanAnswer(sessId, '答复内容')).not.toThrow();
@@ -117,27 +119,21 @@ describe('1) 队长在位：routeUserChat 注入分流载荷（不带 systemKick
     expect(rows[0]!.stream_session_id).toBeTruthy();
     expect(pushSessionMessageMock).toHaveBeenCalledTimes(1);
 
-    // Task 10 核心锁：不带 systemKickoff（分流交给 routeUserChat 既有分支——
-    // 周期注入合批 / steer / 回落新回合；systemKickoff=true 会无条件开并行
-    // ephemeral 回合撕裂在途队长流）
-    expect(routeUserChatMock).toHaveBeenCalledTimes(1);
-    const call = routeUserChatMock.mock.calls[0]![0] as {
+    // Task 4 核心锁：投递走 routeHumanAnswer（忙时排队 / 空闲边沿叫起取代
+    // steer——旧路径把答复注进一个即将结束的回合；分流本体由 router-human-answer
+    // 既有测试覆盖）。新载荷没有 systemKickoff / sourceTaskId 字段，不再断言
+    expect(routeHumanAnswerMock).toHaveBeenCalledTimes(1);
+    const call = routeHumanAnswerMock.mock.calls[0]![0] as {
       sessionId: string;
       assignmentId: string;
       body: string;
       streamSessionId?: string;
-      sourceTaskId?: string | null;
-      systemKickoff?: boolean;
     };
     expect(call.sessionId).toBe(sessId);
     expect(call.assignmentId).toBe('inst-leader');
     expect(call.body).toBe('答复内容');
     // 回合标识共享：消息行与投递载合同一 streamSessionId
     expect(call.streamSessionId).toBe(rows[0]!.stream_session_id);
-    expect(call.systemKickoff).toBeUndefined();
-    // 不携带 sourceTaskId：周期注入分支（!systemKickoff && sourceTaskId == null）
-    // 对人工答复保持可达
-    expect(call.sourceTaskId).toBeUndefined();
   });
 
   it('metaJson 透传 context_json（结构化元信息随行落库）', () => {
@@ -152,7 +148,7 @@ describe('1) 队长在位：routeUserChat 注入分流载荷（不带 systemKick
 });
 
 describe('2) 无 RouterService / 会话无队长：只落行不抛（错误路径专项）', () => {
-  it('RouterService 未启动（getRouterService 返回 null）→ 行落库 + push、零 routeUserChat、不抛', () => {
+  it('RouterService 未启动（getRouterService 返回 null）→ 行落库 + push、零 routeHumanAnswer、不抛', () => {
     seedSessionLeader(sessId);
     routerAvailability.on = false;
 
@@ -160,15 +156,15 @@ describe('2) 无 RouterService / 会话无队长：只落行不抛（错误路�
 
     expect(humanAnswerRows(sessId)).toHaveLength(1);
     expect(pushSessionMessageMock).toHaveBeenCalledTimes(1);
-    expect(routeUserChatMock).not.toHaveBeenCalled();
+    expect(routeHumanAnswerMock).not.toHaveBeenCalled();
   });
 
-  it('会话无 leader 接待目标 → 行落库 + push、零 routeUserChat、不抛', () => {
+  it('会话无 leader 接待目标 → 行落库 + push、零 routeHumanAnswer、不抛', () => {
     // 会话存在但无成员（resolveDeliveryTarget → null，warn 跳过不抛）
     expect(() => deliverHumanAnswer(sessId, '答复')).not.toThrow();
 
     expect(humanAnswerRows(sessId)).toHaveLength(1);
     expect(pushSessionMessageMock).toHaveBeenCalledTimes(1);
-    expect(routeUserChatMock).not.toHaveBeenCalled();
+    expect(routeHumanAnswerMock).not.toHaveBeenCalled();
   });
 });

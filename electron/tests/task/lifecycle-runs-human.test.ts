@@ -6,10 +6,10 @@
 //      （附 manual_action 缺省 escalate + deadlineMinutes → deadline_at）
 //   2) answerHuman：请求 answered + 任务 in_progress + system 消息 1 条
 //      （sender='system'、event_type='human_answer'、body 前缀【人工答复】）
-//      + routeUserChat 调用 1 次（不带 systemKickoff——P1 Task 10 注入分流，
-//      leader 接待目标）
+//      + routeHumanAnswer 调用 1 次（忙时排队 / 闲时派发——2026-12-10 agent
+//      唤醒可靠性 Task 4，leader 接待目标）
 //   3) 任务取消后答复（Review Focus #1）：cancelActiveRun 后 answerHuman →
-//      {disposition:'stale'} + 零消息 + 零 routeUserChat
+//      {disposition:'stale'} + 零消息 + 零 routeHumanAnswer
 //   4) manual_action completed=false + text：同样注入（正文含说明文本与未完成）
 //   5) acceptance kind 走 answerHuman → throw 契约错
 //   6) 双答幂等：第二次 answerHuman → stale（零增量注入）
@@ -24,13 +24,13 @@ import path from 'node:path';
 import os from 'node:os';
 
 // router 边界打桩：human-answer-inject 经 getRouterService 取 RouterService 单例，
-// 测试恒有 router（断言投递调用形状）；routeUserChat 仿真真实签名（返回 Promise）
-const { routeUserChatMock, pushSessionMessageMock } = vi.hoisted(() => ({
-  routeUserChatMock: vi.fn<(input: unknown) => Promise<void>>(),
+// 测试恒有 router（断言投递调用形状）；routeHumanAnswer 仿真真实签名（返回 Promise）
+const { routeHumanAnswerMock, pushSessionMessageMock } = vi.hoisted(() => ({
+  routeHumanAnswerMock: vi.fn<(input: unknown) => Promise<void>>(),
   pushSessionMessageMock: vi.fn<(msg: unknown) => void>(),
 }));
 vi.mock('../../src/main/agent/router-bootstrap', () => ({
-  getRouterService: () => ({ routeUserChat: routeUserChatMock }),
+  getRouterService: () => ({ routeHumanAnswer: routeHumanAnswerMock }),
 }));
 // push 边界打桩：保真 spread 真实模块（其余导出原样），只替换推送函数供断言
 vi.mock('../../src/main/agent/stream-relay', async (importOriginal) => ({
@@ -89,7 +89,7 @@ beforeEach(() => {
     .run('ws1', 'Test', '/tmp', '@owner:home');
   hitlSessionId = insertSession({ workspaceId: 'ws1', title: 'HITL', kind: 'chat' }).id;
   setHumanAnswerDelivery(deliverHumanAnswer);
-  routeUserChatMock.mockReset().mockResolvedValue(undefined);
+  routeHumanAnswerMock.mockReset().mockResolvedValue(undefined);
   pushSessionMessageMock.mockClear();
 });
 
@@ -215,7 +215,7 @@ describe('1) requestHuman(question)：请求 + 任务/双 waiting_human', () => 
 });
 
 describe('2) answerHuman：answered + in_progress + 系统注入 + 投递', () => {
-  it('答复落库 + 任务/run 恢复 + system 消息 1 条 + routeUserChat（注入分流）1 次', () => {
+  it('答复落库 + 任务/run 恢复 + system 消息 1 条 + routeHumanAnswer 1 次', () => {
     const taskId = seedAssignedTask();
     const run = startRun(taskId, { trigger: 'initial' });
     seedSessionLeader(hitlSessionId);
@@ -247,16 +247,17 @@ describe('2) answerHuman：answered + in_progress + 系统注入 + 投递', () =
     expect(sys[0]!.body.startsWith('【人工答复】')).toBe(true);
     expect(sys[0]!.body).toContain('已选：A');
     expect(pushSessionMessageMock).toHaveBeenCalledTimes(1);
-    // T11 评审顺手项：注入消息行的 streamSessionId 原样透传 routeUserChat
-    //（回落新回合时即回合标识；注入路径由车道流 id 定位，本 id 不参与——
+    // T11 评审顺手项：注入消息行的 streamSessionId 原样透传 routeHumanAnswer
+    //（闲时派发即回合标识；忙时排队由空闲边沿叫起新回合消费——
     // P4 测试补强 S6 口径收紧）
     const sysRow = getDb()
       .prepare(`SELECT stream_session_id FROM messages WHERE session_id = ? AND sender = 'system'`)
       .get(hitlSessionId) as { stream_session_id: string };
-    expect(routeUserChatMock).toHaveBeenCalledTimes(1);
-    // P1 Task 10：注入分流——不带 systemKickoff（队长回合存续时进入当前回合，
-    // 不并发第二个回合；分流本体由 router 侧既有测试覆盖）
-    expect(routeUserChatMock).toHaveBeenCalledWith(
+    expect(routeHumanAnswerMock).toHaveBeenCalledTimes(1);
+    // Task 4（2026-12-10）：投递走 routeHumanAnswer——忙时排队 / 空闲边沿叫起
+    // 取代 steer（旧路径把答复注进一个即将结束的回合）；分流本体由
+    // router-human-answer 既有测试覆盖。新载荷没有 systemKickoff 字段，不断言
+    expect(routeHumanAnswerMock).toHaveBeenCalledWith(
       expect.objectContaining({
         sessionId: hitlSessionId,
         assignmentId: 'inst-leader',
@@ -264,13 +265,11 @@ describe('2) answerHuman：answered + in_progress + 系统注入 + 投递', () =
         streamSessionId: sysRow.stream_session_id,
       }),
     );
-    const kickoffCall = routeUserChatMock.mock.calls[0]![0] as { systemKickoff?: boolean };
-    expect(kickoffCall.systemKickoff).toBeUndefined();
   });
 });
 
 describe('3) 任务取消后答复（Review Focus #1）：stale 防竞态', () => {
-  it('cancelActiveRun 后 answerHuman → stale + 零消息 + 零 routeUserChat', () => {
+  it('cancelActiveRun 后 answerHuman → stale + 零消息 + 零 routeHumanAnswer', () => {
     const taskId = seedAssignedTask();
     const run = startRun(taskId, { trigger: 'initial' });
     seedSessionLeader(hitlSessionId);
@@ -289,7 +288,7 @@ describe('3) 任务取消后答复（Review Focus #1）：stale 防竞态', () =
     const disp = answerHuman(req.id, { text: '继续' }, 'user:local');
     expect(disp).toEqual({ disposition: 'stale' });
     expect(systemRows(hitlSessionId)).toHaveLength(0);
-    expect(routeUserChatMock).not.toHaveBeenCalled();
+    expect(routeHumanAnswerMock).not.toHaveBeenCalled();
     expect(pushSessionMessageMock).not.toHaveBeenCalled();
   });
 });
@@ -316,7 +315,7 @@ describe('4) manual_action completed=false + text：同样注入', () => {
     expect(sys).toHaveLength(1);
     expect(sys[0]!.body).toContain('未完成');
     expect(sys[0]!.body).toContain('权限不足改不动');
-    expect(routeUserChatMock).toHaveBeenCalledTimes(1);
+    expect(routeHumanAnswerMock).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -335,7 +334,7 @@ describe('5) acceptance kind 走 answerHuman → 契约错', () => {
     expect(() => answerHuman(req.id, { decision: 'accept' }, 'user:local')).toThrow(/acceptance/);
     expect(getHumanRequest(req.id)!.status).toBe('pending');
     expect(systemRows(hitlSessionId)).toHaveLength(0);
-    expect(routeUserChatMock).not.toHaveBeenCalled();
+    expect(routeHumanAnswerMock).not.toHaveBeenCalled();
   });
 
   it('不存在的请求 → 人话抛错', () => {
@@ -362,7 +361,7 @@ describe('6) 双答幂等：第二次 answerHuman → stale', () => {
 
     expect(getHumanRequest(req.id)!.answerJson).toBe(JSON.stringify({ text: '继续' }));
     expect(systemRows(hitlSessionId)).toHaveLength(1);
-    expect(routeUserChatMock).toHaveBeenCalledTimes(1);
+    expect(routeHumanAnswerMock).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -392,7 +391,7 @@ describe('7) 终态窗口（Review Focus #1 后半）：pending 但任务已终�
     expect(disp).toEqual({ disposition: 'answered' });
     expect(getHumanRequest(req.id)!.status).toBe('answered');
     expect(systemRows(hitlSessionId)).toHaveLength(0); // 零注入
-    expect(routeUserChatMock).not.toHaveBeenCalled(); // 零唤醒
+    expect(routeHumanAnswerMock).not.toHaveBeenCalled(); // 零唤醒
     expect(pushSessionMessageMock).not.toHaveBeenCalled();
   });
 });
@@ -419,7 +418,20 @@ describe('8) tool_gate 分派 + 未消费兜底投递（2026-11-20 批准后续�
     expect(getHumanRequest(req.id)!.status).toBe('answered');
     expect(systemRows(hitlSessionId)).toHaveLength(1);
     expect(systemRows(hitlSessionId)[0]!.body).toContain('批准');
-    expect(routeUserChatMock).toHaveBeenCalledTimes(1);
+    // 兜底投递走 routeHumanAnswer：载荷含会话 / 接待目标 / 正文（含「批准」）/
+    // 与消息行共享的 streamSessionId
+    const sysRow = getDb()
+      .prepare(`SELECT stream_session_id FROM messages WHERE session_id = ? AND sender = 'system'`)
+      .get(hitlSessionId) as { stream_session_id: string };
+    expect(routeHumanAnswerMock).toHaveBeenCalledTimes(1);
+    expect(routeHumanAnswerMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        sessionId: hitlSessionId,
+        assignmentId: 'inst-leader',
+        body: expect.stringContaining('批准'),
+        streamSessionId: sysRow.stream_session_id,
+      }),
+    );
   });
 
   it('回调消费（返回 true）：收到 (requestId, answer)、零注入零唤醒；任务终态时不回调不唤醒', async () => {
@@ -441,7 +453,7 @@ describe('8) tool_gate 分派 + 未消费兜底投递（2026-11-20 批准后续�
     answerHuman(req.id, { decision: 'deny', reason: '不给' }, 'user:local');
     expect(calls).toEqual([[req.id, { decision: 'deny', reason: '不给' }]]);
     expect(systemRows(hitlSessionId)).toHaveLength(0);
-    expect(routeUserChatMock).not.toHaveBeenCalled();
+    expect(routeHumanAnswerMock).not.toHaveBeenCalled();
 
     // 终态窗口：未顶替终态 → 不回调不唤醒
     const req2 = insertHumanRequest({
@@ -479,7 +491,7 @@ describe('8) tool_gate 分派 + 未消费兜底投递（2026-11-20 批准后续�
     expect(systemRows(hitlSessionId)).toHaveLength(1);
     expect(systemRows(hitlSessionId)[0]!.body).toContain('批准');
     expect(systemRows(hitlSessionId)[0]!.body).toContain('S00971511');
-    expect(routeUserChatMock).toHaveBeenCalledTimes(1);
+    expect(routeHumanAnswerMock).toHaveBeenCalledTimes(1);
     setToolGateHandler(null);
   });
 
@@ -494,7 +506,7 @@ describe('8) tool_gate 分派 + 未消费兜底投递（2026-11-20 批准后续�
     });
     answerHuman(req.id, { decision: 'approve' }, 'user:local');
     expect(systemRows(hitlSessionId)).toHaveLength(0);
-    expect(routeUserChatMock).not.toHaveBeenCalled();
+    expect(routeHumanAnswerMock).not.toHaveBeenCalled();
     setToolGateHandler(null);
   });
 
@@ -511,7 +523,7 @@ describe('8) tool_gate 分派 + 未消费兜底投递（2026-11-20 批准后续�
     expect(rows).toHaveLength(1);
     expect(rows[0]!.body).toContain('拒绝');
     expect(rows[0]!.body).toContain('主库别动');
-    expect(routeUserChatMock).toHaveBeenCalledTimes(1);
+    expect(routeHumanAnswerMock).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -596,7 +608,7 @@ describe('9) answerHuman 插件总闸：投递目标不可用 → 落账之前�
     expect(getActiveRun(taskId)!.status).toBe('waiting_human');
     // 零注入零投递
     expect(systemRows(hitlSessionId)).toHaveLength(0);
-    expect(routeUserChatMock).not.toHaveBeenCalled();
+    expect(routeHumanAnswerMock).not.toHaveBeenCalled();
     expect(pushSessionMessageMock).not.toHaveBeenCalled();
   });
 
@@ -612,7 +624,7 @@ describe('9) answerHuman 插件总闸：投递目标不可用 → 落账之前�
     // tool_gate 直插的请求不改任务态（in_progress）；question / manual_action 经 requestHuman 落在等人体——都不动
     expect(getTask(taskId)!.status).toBe(kind === 'tool_gate' ? 'in_progress' : 'waiting_human');
     expect(systemRows(hitlSessionId)).toHaveLength(0);
-    expect(routeUserChatMock).not.toHaveBeenCalled();
+    expect(routeHumanAnswerMock).not.toHaveBeenCalled();
     expect(pushSessionMessageMock).not.toHaveBeenCalled();
   });
 
@@ -647,7 +659,7 @@ describe('9) answerHuman 插件总闸：投递目标不可用 → 落账之前�
     expect(getHumanRequest(req.id)!.status).toBe('answered');
     expect(getTask(taskId)!.status).toBe('in_progress');
     expect(systemRows(hitlSessionId)).toHaveLength(1);
-    expect(routeUserChatMock).toHaveBeenCalledTimes(1);
+    expect(routeHumanAnswerMock).toHaveBeenCalledTimes(1);
   });
 
   it('对照：会话没有队长 → 不拦，既有行为不变（只落库 + 注入，投递因无目标跳过）', () => {
@@ -657,6 +669,6 @@ describe('9) answerHuman 插件总闸：投递目标不可用 → 落账之前�
 
     expect(getTask(taskId)!.status).toBe('in_progress');
     expect(systemRows(hitlSessionId)).toHaveLength(1);
-    expect(routeUserChatMock).not.toHaveBeenCalled();
+    expect(routeHumanAnswerMock).not.toHaveBeenCalled();
   });
 });
