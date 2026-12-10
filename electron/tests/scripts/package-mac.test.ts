@@ -1,0 +1,295 @@
+// electron/tests/scripts/package-mac.test.ts
+//
+// package-mac-core.mjs（mac 打包判定纯函数模块）的单元测试：
+// 判定规则由本文件定死——门禁口径与 package-win.mjs 一致
+//（G1 asar 内协议包版本 = pin / G2 协议版本 = 仓库实装 / G3 eager 图零 electron 运行期依赖且规模 ≥ 200）。
+// 模块为无副作用 ESM（不碰文件系统 / 子进程 / 环境变量），类型经同目录 package-mac-core.d.mts 提供。
+import { describe, it, expect } from 'vitest';
+import path from 'node:path';
+import * as core from '../../scripts/lib/package-mac-core.mjs';
+
+describe('resolveVersion', () => {
+  it('三处一致时返回该版本', () => {
+    expect(
+      core.resolveVersion({
+        root: '2.1.0-alpha.93',
+        electron: '2.1.0-alpha.93',
+        renderer: '2.1.0-alpha.93',
+      }),
+    ).toBe('2.1.0-alpha.93');
+  });
+
+  it('任一处不同时抛 PackageMacError，消息带上不同的那个值', () => {
+    const versions = { root: '2.1.0-alpha.93', electron: '2.1.0-alpha.92', renderer: '2.1.0-alpha.93' };
+    expect(() => core.resolveVersion(versions)).toThrow(core.PackageMacError);
+    expect(() => core.resolveVersion(versions)).toThrow(/2\.1\.0-alpha\.92/);
+  });
+
+  it('首尾空白不参与比较，返回去掉空白的版本', () => {
+    expect(
+      core.resolveVersion({
+        root: '2.1.0-alpha.93',
+        electron: ' 2.1.0-alpha.93\n',
+        renderer: '2.1.0-alpha.93',
+      }),
+    ).toBe('2.1.0-alpha.93');
+  });
+
+  it('空串视为不一致', () => {
+    expect(() =>
+      core.resolveVersion({ root: '', electron: '2.1.0-alpha.93', renderer: '2.1.0-alpha.93' }),
+    ).toThrow(core.PackageMacError);
+  });
+});
+
+describe('parseProtocolPin', () => {
+  it('github:owner/repo#vX.Y.Z 解析出 pinTag 与 pinVersion', () => {
+    expect(core.parseProtocolPin('github:bearangel/momo-hub#v0.7.7')).toEqual({
+      pinTag: 'v0.7.7',
+      pinVersion: '0.7.7',
+    });
+  });
+
+  it.each(['momo-hub-protocol', 'github:bearangel/momo-hub#main', ''])(
+    '不是 #vX.Y.Z 形态时抛 PackageMacError：%s',
+    (depSpec) => {
+      expect(() => core.parseProtocolPin(depSpec)).toThrow(core.PackageMacError);
+    },
+  );
+});
+
+describe('readProtocolVersion', () => {
+  it('读出 PROTOCOL_VERSION 赋值', () => {
+    expect(core.readProtocolVersion(`"use strict";\nexports.PROTOCOL_VERSION = '1.14.0';`)).toBe('1.14.0');
+  });
+
+  it('源码里没有这个赋值时返回 null', () => {
+    expect(core.readProtocolVersion('exports.OTHER = 1;')).toBeNull();
+  });
+});
+
+describe('parseProbeOutput', () => {
+  it('取最后一个能解析成对象的行，前面的非 JSON 行忽略', () => {
+    expect(core.parseProbeOutput('warn: something\n{"a":1}\n')).toEqual({ a: 1 });
+  });
+
+  it('有多行 JSON 时取最后一行', () => {
+    expect(core.parseProbeOutput('{"a":1}\n{"a":2}\n')).toEqual({ a: 2 });
+  });
+
+  it('空串抛 PackageMacError', () => {
+    expect(() => core.parseProbeOutput('')).toThrow(core.PackageMacError);
+  });
+
+  it('没有一行是 JSON 对象时抛 PackageMacError', () => {
+    expect(() => core.parseProbeOutput('foo\n[1,2]\n')).toThrow(core.PackageMacError);
+  });
+});
+
+describe('judgeGates', () => {
+  const OK = { error: null, protocolPkg: '0.7.7', protocolVersion: '1.14.0', graphSize: 373, hasHubIndex: true, offenders: [] };
+  const EXPECTED = { pinVersion: '0.7.7', installedProtocol: '1.14.0' };
+
+  it('全过', () => {
+    expect(core.judgeGates(OK, EXPECTED)).toEqual({ G1: true, G2: true, G3: true, reasons: [] });
+  });
+
+  it('G1：asar 内协议包版本不等于 pin', () => {
+    const verdict = core.judgeGates({ ...OK, protocolPkg: '0.7.6' }, EXPECTED);
+    expect(verdict.G1).toBe(false);
+    expect(verdict.reasons.join()).toMatch(/0\.7\.6/);
+    expect(verdict.reasons.join()).toMatch(/0\.7\.7/);
+  });
+
+  it('G2：协议版本与仓库实装不一致', () => {
+    const verdict = core.judgeGates({ ...OK, protocolVersion: '1.13.0' }, EXPECTED);
+    expect(verdict.G2).toBe(false);
+    expect(verdict.reasons.join()).toMatch(/1\.13\.0/);
+    expect(verdict.reasons.join()).toMatch(/1\.14\.0/);
+  });
+
+  it('G2：仓库实装读不到时判失败', () => {
+    const verdict = core.judgeGates(OK, { pinVersion: '0.7.7', installedProtocol: null });
+    expect(verdict.G2).toBe(false);
+  });
+
+  it('G3：依赖图里出现 electron 运行期依赖', () => {
+    const verdict = core.judgeGates(
+      { ...OK, offenders: [{ file: 'x.js', deps: ["require('electron')"] }] },
+      EXPECTED,
+    );
+    expect(verdict.G3).toBe(false);
+    expect(verdict.reasons.join()).toContain('x.js');
+  });
+
+  it('G3：自检异常（缺 hub/index、图规模不足）', () => {
+    expect(core.judgeGates({ ...OK, hasHubIndex: false }, EXPECTED).G3).toBe(false);
+    expect(core.judgeGates({ ...OK, graphSize: 199 }, EXPECTED).G3).toBe(false);
+  });
+
+  it('探针自报错误时三道全判失败', () => {
+    const verdict = core.judgeGates({ ...OK, error: 'boom' }, EXPECTED);
+    expect(verdict.G1).toBe(false);
+    expect(verdict.G2).toBe(false);
+    expect(verdict.G3).toBe(false);
+    expect(verdict.reasons.join()).toContain('boom');
+  });
+
+  it('字段缺失时判失败而不是抛异常', () => {
+    const verdict = core.judgeGates({}, EXPECTED);
+    expect(verdict.G1).toBe(false);
+    expect(verdict.G2).toBe(false);
+    expect(verdict.G3).toBe(false);
+  });
+});
+
+describe('judgeNativeCheck', () => {
+  const NATIVE_OK = {
+    sqlite: { v: '3.53.2', a: 42 },
+    keytarLoaded: true,
+    jiebaCut: ['远程', ' ', 'MCP'],
+    abi: '149',
+    electron: '44.9.1',
+    arch: 'arm64',
+  };
+  const NATIVE_EXPECTED = { expectedElectronVersion: '44.9.1', expectedArch: 'arm64' };
+
+  it('全过', () => {
+    expect(core.judgeNativeCheck(NATIVE_OK, NATIVE_EXPECTED)).toEqual({ ok: true, reasons: [] });
+  });
+
+  it('带 error 时判失败并带上原文', () => {
+    const verdict = core.judgeNativeCheck({ error: 'Could not locate the bindings file' }, NATIVE_EXPECTED);
+    expect(verdict.ok).toBe(false);
+    expect(verdict.reasons.join()).toContain('bindings');
+  });
+
+  it('读写回读的值不对时判失败', () => {
+    expect(
+      core.judgeNativeCheck({ ...NATIVE_OK, sqlite: { v: '3.53.2', a: 41 } }, NATIVE_EXPECTED).ok,
+    ).toBe(false);
+  });
+
+  it('keytar 没加载上时判失败', () => {
+    expect(core.judgeNativeCheck({ ...NATIVE_OK, keytarLoaded: false }, NATIVE_EXPECTED).ok).toBe(false);
+  });
+
+  it('分词返回空数组时判失败', () => {
+    expect(core.judgeNativeCheck({ ...NATIVE_OK, jiebaCut: [] }, NATIVE_EXPECTED).ok).toBe(false);
+  });
+
+  it('跑检查的 Electron 版本或架构与要打包的不一致时判失败', () => {
+    expect(core.judgeNativeCheck({ ...NATIVE_OK, electron: '44.8.0' }, NATIVE_EXPECTED).ok).toBe(false);
+    expect(core.judgeNativeCheck({ ...NATIVE_OK, arch: 'x64' }, NATIVE_EXPECTED).ok).toBe(false);
+  });
+
+  it('多个问题同时出现时逐条列出', () => {
+    const verdict = core.judgeNativeCheck({ ...NATIVE_OK, keytarLoaded: false, jiebaCut: [] }, NATIVE_EXPECTED);
+    expect(verdict.ok).toBe(false);
+    expect(verdict.reasons.length).toBeGreaterThanOrEqual(2);
+  });
+});
+
+describe('checkNodeVersion', () => {
+  it('主版本一致时通过', () => {
+    expect(core.checkNodeVersion('v24.14.1', '24\n').ok).toBe(true);
+  });
+
+  it('主版本不一致时不通过，消息给出当前值、期望值与跳过办法', () => {
+    const result = core.checkNodeVersion('v22.1.0', '24');
+    expect(result.ok).toBe(false);
+    expect(result.message).toMatch(/v22\.1\.0/);
+    expect(result.message).toMatch(/24/);
+    expect(result.message).toMatch(/MOMO_ALLOW_ANY_NODE/);
+  });
+
+  it.each<[string, string | null]>([
+    ['v22.1.0', null],
+    ['v22.1.0', ''],
+    ['v22.1.0', '   '],
+  ])('.nvmrc 读不到、为空或只有空白时跳过检查（nvmrc=%j）', (nodeVersion, nvmrc) => {
+    expect(core.checkNodeVersion(nodeVersion, nvmrc).ok).toBe(true);
+  });
+
+  it('当前 Node 版本解析不出主版本时不通过', () => {
+    expect(core.checkNodeVersion('abc', '24').ok).toBe(false);
+  });
+});
+
+describe('artifactPaths', () => {
+  it('arm64 的各路径', () => {
+    const p = core.artifactPaths({
+      version: '2.1.0-alpha.93',
+      arch: 'arm64',
+      outputDir: 'dist-installers',
+      productName: 'Momo Studio',
+      executableName: 'momo-studio',
+    });
+    expect(p.appDir).toBe(path.join('dist-installers', 'mac-arm64'));
+    expect(p.appPath).toBe(path.join('dist-installers', 'mac-arm64', 'momo-studio.app'));
+    expect(p.binaryPath).toBe(
+      path.join('dist-installers', 'mac-arm64', 'momo-studio.app', 'Contents', 'MacOS', 'momo-studio'),
+    );
+    expect(p.asarPath).toBe(
+      path.join('dist-installers', 'mac-arm64', 'momo-studio.app', 'Contents', 'Resources', 'app.asar'),
+    );
+    expect(p.dmgPath).toBe(path.join('dist-installers', 'Momo Studio-2.1.0-alpha.93-arm64.dmg'));
+  });
+
+  it.each(['x64', 'universal'])('不支持的架构抛 PackageMacError：arch=%s', (arch) => {
+    const input = {
+      version: '2.1.0-alpha.93',
+      arch,
+      outputDir: 'dist-installers',
+      productName: 'Momo Studio',
+      executableName: 'momo-studio',
+    };
+    expect(() => core.artifactPaths(input)).toThrow(core.PackageMacError);
+    expect(() => core.artifactPaths(input)).toThrow(/arm64/);
+  });
+});
+
+describe('describeSignature', () => {
+  it('Developer ID 签名', () => {
+    const output = [
+      'Executable=/Users/me/dev/momo-studio/electron/dist-installers/mac-arm64/momo-studio.app/Contents/MacOS/momo-studio',
+      'Identifier=io.momo-studio.desktop',
+      'Format=app bundle with Mach-O thin (arm64)',
+      'Authority=Developer ID Application: Example (TEAMID)',
+      'Authority=Developer ID Certification Authority',
+      'Authority=Apple Root CA',
+      'TeamIdentifier=TEAMID',
+    ].join('\n');
+    expect(core.describeSignature(output)).toEqual({ status: 'signed', identifier: 'io.momo-studio.desktop' });
+  });
+
+  it('用户做的 ad-hoc 重签', () => {
+    const output = [
+      'Executable=/Users/me/dev/momo-studio/electron/dist-installers/mac-arm64/momo-studio.app/Contents/MacOS/momo-studio',
+      'Identifier=io.momo-studio.desktop',
+      'Format=app bundle with Mach-O thin (arm64)',
+      'CodeDirectory v=20500 size=1234 flags=0x2(adhoc) hashes=5+5',
+      'Signature=adhoc',
+      'Info.plist entries=22',
+    ].join('\n');
+    expect(core.describeSignature(output)).toEqual({ status: 'adhoc', identifier: 'io.momo-studio.desktop' });
+  });
+
+  it('Electron 出厂签名（等于未签名）', () => {
+    const output = [
+      'Executable=/Users/me/dev/momo-studio/node_modules/.pnpm/electron@44.9.1/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron',
+      'Identifier=Electron',
+      'Format=app bundle with Mach-O universal binary',
+      'CodeDirectory v=20400 size=5678 flags=0x20002(adhoc,linker-signed) hashes=12+15',
+      'Signature=adhoc',
+      'TeamIdentifier=not set',
+    ].join('\n');
+    expect(core.describeSignature(output)).toEqual({ status: 'unsigned', identifier: 'Electron' });
+  });
+
+  it('完全没签名', () => {
+    expect(
+      core.describeSignature('/Users/me/dev/momo-studio/electron/dist-installers/mac-arm64/momo-studio.app: code object is not signed at all'),
+    ).toEqual({ status: 'unsigned', identifier: null });
+  });
+});
