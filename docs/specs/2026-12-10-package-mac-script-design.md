@@ -1,11 +1,11 @@
 # mac 本地打包脚本 package-mac — 设计（2026-12-10）
 
-状态：负责人已确认（2026-12-10；小改动，短设计）
+状态：已实施（分支 `feat/package-mac-script`，最终代码提交 `8df5103a`，2026-12-10；尚未合并）。实施期的修订见文末「附录：实施期修订」，完整裁定与证据见执行台账 `.superpowers/sdd/2026-12-10-package-mac-script/progress.md`（gitignored）。
 范围：方案 1「只加脚本和说明」——负责人 2026-12-10 选定
 
 ## 1. 背景与意图
 
-- 文档里的 mac 打包命令（`npx pnpm@9.0.0 --filter ./electron dist`）在本机会失败：electron-builder 默认在打包前重建原生模块，扫的是整个 pnpm workspace，撞上 renderer 的测试依赖 `canvas`（本机没有 `pkg-config`，编不了）就中止。2026-12-09 实测。
+- 文档里的 mac 打包命令（`npx pnpm@9.0.0 --filter ./electron dist`）在本机会失败：electron-builder 默认在打包前重建原生模块，扫的是整个 pnpm workspace，撞上 `canvas`（本机没有 `pkg-config`，编不了〔实施期勘误：这里原写「renderer 的测试依赖」，实为 electron 生产依赖 `pdfjs-dist` 的可选依赖，见文末附录〕）就中止。2026-12-09 实测。
 - 这条路径产出的安装包没有任何校验。Windows 早有对等的 `electron/scripts/package-win.mjs`（构建 → 打包 → 对产物做 4 道门禁），mac 没有。
 - 意图：一条命令产出**验证过的** mac 安装包，不再靠人手记步骤。
 
@@ -55,7 +55,7 @@
 2. **构建**：仓库根 `npx pnpm@9.0.0 -r build`，带 `NODE_OPTIONS=--max-old-space-size=4096`（同 Windows 脚本）。`--no-build` 复用既有 dist。**不跑 typecheck 与测试**——与 Windows 脚本一致，三道闸见 `docs/dev/release.md`。〔设计者裁定〕
 3. **原生模块预检**〔设计者裁定，核心〕
    - 因为下一步跳过了自动重建，二进制必须已是 Electron ABI。用将要打进包里的那份 Electron（`electron/node_modules/electron/dist/Electron.app`）以 `ELECTRON_RUN_AS_NODE=1` 真实加载：`better-sqlite3` 真实构造 `:memory:` 库、`keytar` 只加载不调用（不碰钥匙串）、`@node-rs/jieba` 按生产同一调用分词。
-   - 不通过即停，给出修复命令：`cd electron && npx electron-rebuild -f -w better-sqlite3 -w keytar`。
+   - 不通过即停，给出修复命令：`cd electron && npx electron-rebuild -f -w better-sqlite3 -w keytar`。〔实施期修订：`-w` 形态在本机会以失败收场，改为 `-o better-sqlite3,keytar`，并恒带 `cd '<electron 目录绝对路径>' &&` 前缀——见文末附录 R2、R3〕
 4. **打包**：electron-builder 程序化接口（不是命令行）。
    - `targets`：mac、dmg、`process.arch`；`publish: 'never'`。
    - `config.npmRebuild: false`（真正的布尔值）；`config.electronDist` 指向本地 Electron（不走网络，同 Windows 脚本的理由）。
@@ -71,7 +71,7 @@
 ## 6. 代码结构〔设计者裁定〕
 
 - `electron/scripts/package-mac.mjs`：入口与编排（参数、子进程、日志、退出码）。
-- `electron/scripts/lib/package-mac-core.mjs`：纯函数——版本一致性、协议 pin 解析、G1–G3 判定、探针输出解析（取最后一个 JSON 行；空、非 JSON 都算失败）、原生检查结果判定、Node 版本检查、dmg 路径。拆出来是为了能单测判定逻辑的失败分支——这些分支在真实运行里不会天天出现，但判错了就是把坏包放行。
+- `electron/scripts/lib/package-mac-core.mjs`：纯函数——版本一致性、协议 pin 解析、G1–G3 判定、探针输出解析（取最后一个 JSON 行；空、非 JSON 都算失败）、原生检查结果判定、Node 版本检查、dmg 路径〔实施期修订：另加 `describeSignature`、`describeNativeCheckSpawnFailure`、`formatRebuildRemedy`，见文末附录 R4〕。拆出来是为了能单测判定逻辑的失败分支——这些分支在真实运行里不会天天出现，但判错了就是把坏包放行。
 - `electron/scripts/lib/package-mac-core.d.mts`：手写类型声明。`electron/tsconfig.test.json` 没开 `allowJs`，测试里直接 import `.mjs` 过不了 typecheck。
 
 ## 7. 文件清单
@@ -138,3 +138,45 @@
 - **测试文件定名 `electron/tests/scripts/package-mac.test.ts`**（判定逻辑的用例 + 入口脚本的源码读取型锁）。类型声明文件名 `package-mac-core.d.mts` 经实验确认可行：本仓库 `moduleResolution: Node`、TypeScript 5.9.3 下，测试 import `x.mjs` 能解析到 `x.d.mts`（无声明文件时报 TS7016）。
 
 实施计划：`docs/plans/2026-12-10-package-mac-script.md`。
+
+## 附录：实施期修订（2026-12-10）
+
+实施与实跑验收期间做的修订。设计正文已就地加注；完整裁定、评审结论与证据见执行台账 `.superpowers/sdd/2026-12-10-package-mac-script/progress.md`（gitignored）。
+
+### 对设计的修订
+
+| 编号 | 原设计 / 计划 | 修订 | 依据 |
+|---|---|---|---|
+| R1 | 打包配置的 `electronDist` 取「可执行文件的上一级目录」 | 取「electron 包目录 + `dist`」（`path.dirname(require.resolve('electron/package.json'))` 再拼 `dist`）；可执行文件路径只用于预检与 G4 / G5 的子进程 | mac 上可执行文件在 `Electron.app/Contents/MacOS/` 里面，上一级不是 dist（Windows 的 `electron.exe` 直接躺在 dist 里，那边的脚本才可以那么写）；app-builder-lib 26.15.3 的 `macPackager.js:347-349` 取 `<electronDist>/Electron.app` |
+| R2 | §5 第 3 步的修复命令 `electron-rebuild -f -w better-sqlite3 -w keytar` | `npx electron-rebuild -f -o better-sqlite3,keytar`（与 CI 同款） | `@electron/rebuild` 4.2.0 的 `-w` 在实现里是「额外加上」，不限制范围：实测会扫到 `canvas` 并以退出码 255、`✖ Rebuild Failed` 收场（两个模块其实已重建）；`-o` 退出码 0、18 秒。**`AGENTS.md` 陷阱表既有两行里的 `-w` 写法不在本次范围** |
+| R3 | 修复命令带 `cd electron &&` 前缀 | 恒返回 `cd '<electron 目录绝对路径>' && npx electron-rebuild -f -o better-sqlite3,keytar`，路径用 shell 的单引号转义；入参不是非空字符串时退回不带 `cd` 的裸命令 | 脚本用法是在 `electron/` 里运行，带 `cd electron &&` 在该目录里照贴会失败、`&&` 短路；按 `process.cwd()` 判断也不行——经 `pnpm run` 启动时它不等于人的终端目录 |
+| R4 | §6 判定模块的函数清单 | 另加 `describeSignature`、`describeNativeCheckSpawnFailure(run, step)`、`formatRebuildRemedy(electronRoot)` | 预检与 G5 的子进程被信号杀死 / 非 0 退出 / 无输出时要有带前缀与修复命令的人话（`.node` 签名态损坏时加载即 SIGKILL，见 AGENTS.md 陷阱表）；研发红线要求错误路径有专项测试 |
+| R5 | 源码锁对整份源码断言；keytar 的锁是「源码不出现四个函数名」 | 配置锁对「去掉注释（整行 `//` 与块注释）后的源码」断言，并要求入口脚本里不出现命令字面量；头注释锁只认第一个 `import` 之前的段、逐道断言 G1…G5；keytar 的锁是「不出现调用」 | 评审用变异证明原写法会被注释满足而空转；「不出现名字」与 `typeof mod.getPassword === 'function'` 互斥 |
+| R6 | §8 的测试清单 | 判定逻辑 + 源码锁共 69 条；另有 `describeNativeCheckSpawnFailure`、`formatRebuildRemedy`、`resolveVersion` 全空等用例 | 评审与实跑补出来的失败分支 |
+
+### 实施期查明的事实（不是本脚本的缺陷，记下来免得重复踩）
+
+- **`canvas` 的来源**：§1 原写「renderer 的测试依赖」不准确。`canvas@2.11.2` 是 electron **生产依赖** `pdfjs-dist` 的可选依赖（同时是 renderer 的 jsdom 的可选对等依赖），所以会进 electron-builder 的重建候选集。它的 49 个 JS 文件会进安装包的 asar（没有原生二进制，无害）——`AGENTS.md` 既有 Windows 行「canvas 不进 `app.asar`」在 mac 上不成立。
+- **包管理器的判定取决于启动方式**：经 pnpm 启动（CI、`scripts/package-win.mjs`、`pnpm package:mac`）→ pnpm 收集器；纯 node 进程（`node scripts/package-mac.mjs`）→ npm 收集器。两种布局不同（多版本包的第二个副本嵌套位置不同，asar 内文件数 4397 对 4376），用依赖一致性探针核对——在产物自带运行时里对 asar 内每个包的每个 dependency 做真实解析并核对 semver 范围：319 / 323 条依赖里解析到包外 0、找不到 0、版本不符 0。不为此改脚本。
+- **陈旧编译产物会被装进包**：主检出的 `electron/dist/main` 累积了 52 个源码已删除的 `.js`（534 个；全新构建是 482 个）。本脚本与 Windows 脚本一样不清空 `electron/dist`，在累积了陈旧产物的检出里打包会把它们带进 asar。要干净的包，先删掉 `electron/dist` 再跑。
+- **新 worktree 的 Electron 二进制**：新版 Electron 包在首次 `require('electron')` 时才安装；本地缓存里有 zip 时 3 秒完成、不联网。
+- **bash 的坑**（写验收脚本时踩到）：这台机器的两个 bash（系统自带的与 Homebrew 5.3.9）里，双引号内 `$变量` 后面紧跟中文或全角标点时，变量名会吞掉下一个字符的第一个字节，不报错、直接输出错内容。写 shell 一律用 `${变量}`。
+
+### 验收结果（2026-12-10，独立 worktree）
+
+- 全新检出的依赖状态（`better-sqlite3` 是宿主 ABI）下直接跑：退出码 1、停在原生模块预检、没有进入构建，消息含原始报错与修复命令。
+- 按提示重建（`-o` 形态）后再跑：退出码 0，约 70 秒，G1–G5 全过。`--no-build` 约 33 秒；经 `pnpm package:mac --no-build` 约 31 秒。
+- 产物与当日手工打包的产物逐项一致（Info.plist 五项、图标、renderer 119 个文件、主进程 482 个文件、包内原生模块三份）；比手工产物干净（没有 `default_app.asar`，没有陈旧 `.js`）。
+- 新测试文件 69 条；在代码提交 `8df5103a` 上取数：electron 全量 754 文件 / 8396 用例（较 `main` 恰好多 1 个文件、69 条），renderer 全量 296 文件 / 4719 用例；typecheck、lint、测试文件 eslint 全过。
+- 主检出的原生模块、工作区与真实数据库全程未被触碰。
+
+### 已知限制与留给负责人的事项
+
+- 只支持 Apple Silicon；不主动签名——钥匙串里有 Developer ID 证书时 electron-builder 会自动签。
+- 不清空 `electron/dist`（见上）。
+- 范围外、建议另案：
+  - `AGENTS.md` 陷阱表既有两行，以及 `scripts/abi.sh`、`docs/dev/release.md`、`.opencode/skills/momo-acceptance`、`tests/e2e/` 头注释里的 `electron-rebuild -w … -w keytar` 写法，在 mac 上会以失败收场，可统一改成 `-o`；
+  - `docs/dev/release.md` 里的 `nvm use 20` 等过时字样与 `scripts/` 下停在 Node 20 的脚本家族；
+  - `.github/workflows/build.yml` 三个 job 的 `electron-builder -- …`（`--` 之后的参数无效）；
+  - `scripts/package-win.mjs` 的 `--config.npmRebuild=false` 是否生效未在 Windows 上验证；
+  - 依赖一致性探针可以做成第六道门禁（脚本留在台账目录：`dep-consistency.cjs`）。

@@ -375,4 +375,19 @@ Expected: 退出码 0；全程没有出现 `pnpm -r build` 的输出。
 
 ## 执行期修订
 
-（执行时追加）
+计划原文未改，以本节与台账 `.superpowers/sdd/2026-12-10-package-mac-script/progress.md` 为准；设计侧的对应说明见设计文档的「附录：实施期修订」。
+
+- **Task 0**：新 worktree 的 Electron 二进制在首次 `require('electron')` 时才安装（本地缓存 3 秒）。原生模块保持宿主 ABI 直到 Task 4 步骤 2，所以 Task 1–3 期间不跑 electron 全量、也不做基线全量——基线改为 Task 4 步骤 5 的全量。
+- **Task 1**：任务书 Step 1 的 `SCRIPTS` 路径常量当时用不到（会撞 `no-unused-vars`），留到 Task 2 追加源码锁时再加。评审一条重要（`resolveVersion` 三处全空不抛）与两条经裁定并入的次要（失败消息带原文、跳过时说明），一轮修复后复审通过。
+- **Task 2**：
+  - 步骤 4 第 7 条的 `electronDist: path.dirname(electronExe)` 作废，改为「electron 包目录 + `dist`」（设计附录 R1）。
+  - 步骤 1 的 keytar 源码锁由「不出现名字」改为「不出现调用」（设计附录 R5）。
+  - 控制者裁定补三条：子进程启动失败 / 被信号杀死一律 `die` 并带上 stderr；`codesign -dv` 的输出走 stderr、不因退出码中止；「子进程结果 → 失败说明」的判定抽成 `describeNativeCheckSpawnFailure` 并配单测（设计附录 R4）。守卫拆成 `guardSpawnError`（只判 `error`）与 `guardSpawn`。
+  - 评审两轮修复后复审通过：源码锁只认非注释行与头注释段；预检 / G5 被信号杀死走步骤分支。
+- **Task 3**：按代码块内的既有风格，在 Windows 命令与 mac 命令组之间加一个空行；评审通过。
+- **Task 4**（控制者实跑）：
+  - 步骤 1 的红用例符合预期。步骤 2 按脚本当时给出的 `-w` 形态重建会以退出码 255 收场（撞 `canvas`），改用 `-o` 形态后退出码 0；脚本给出的修复命令随之改为 `-o`、恒带绝对路径前缀、路径用 shell 单引号转义（设计附录 R2、R3）。这一处前后三轮修复、三轮复审。
+  - `AGENTS.md` 新加陷阱表第二行里 `canvas` 的说法改准（electron 生产依赖 `pdfjs-dist` 的可选依赖）。
+  - 查明并记入设计附录：两种包管理器收集器的产物布局不同但各自自洽；主检出的 `electron/dist` 有 52 个陈旧 `.js`。
+  - 对比脚本里「主进程代码与手测产物完全相同」的预期定错了——手测产物多出的 52 个是陈旧文件，按此裁定为通过。
+  - 最终取数（代码提交 `8df5103a`，其后只有文档提交）：新测试文件 69 条；electron 全量 `752 passed | 2 skipped (754)` 文件、`8386 passed | 10 skipped (8396)` 用例；renderer 全量 296 文件 / 4719 用例；typecheck、lint、测试文件 eslint 全过；`--no-build` 与 `pnpm package:mac --no-build` 均通过；主检出的原生模块哈希、工作区与真实数据库未变。
