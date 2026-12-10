@@ -6,6 +6,17 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — 后台 LLM 流式改造 + mac 本地打包脚本（alpha.94）
+
+`2.1.0-alpha.94`。alpha.93 打包之后 25 个提交（内网网段实测修复 + mac 打包入口 + db-pro 脚本文件通道文档）。
+
+- **LLM provider 支持 `forceStreaming` 流式聚合**（8fdf68ed）：provider 可强制走流式并在客户端聚合，对上层仍呈现「完整响应」
+- **后台 LLM 调用改用流式传输**（b0af94d9）：内网网段（11101）下非流式请求被中间设备挂断——后台调用（压缩、摘要等）改走流式
+- **压缩摘要请求把 system → user**（b1bb93c8）：满足「首条必须是 system」的供应商约束（此前摘要请求首条是 user，部分供应商直接拒）
+- **mac 本地打包脚本**（46e1152e + 19950e09，分支 `feat/package-mac-script`）：Apple Silicon 本机打包，原生模块预检 + 构建 + 打包 + 对产物做 5 道门禁（G1–G4 同 Windows，G5 包内原生模块在打包运行时下真实加载）；只支持 arm64、不主动签名与公证；走 electron-builder 程序化接口（避开「`--` 之后的参数被 yargs 吞掉」与「打包前自动重建扫整个 workspace 撞 canvas@2.11.2」两个坑）
+- **db-pro 脚本文件执行通道**（27fbf9d6 + bd0542d5 + b9ab4d81）：设计与实施计划入库、安全边界与 dryrun 投影说明补充；renderer 锁住路径脚本审批卡的 payload 兼容
+- 陷阱表新增两条 electron-builder 坑（`-- <参数>` 之后全部不生效；打包前自动重建扫整个 workspace 会命中 canvas 并失败）
+
 ## [未发布] — 会话消息列表发送后白屏闪烁修复
 
 依据 spec `docs/specs/2026-12-09-message-list-loading-flash-design.md`（取舍一句话：**「会话列表刷新不是当前会话的消息加载——已有消息缓存时，后台刷新不得拆掉时间线」**）与 `docs/plans/2026-12-09-message-list-loading-flash.md`。分支 `fix/message-list-loading-flash`（起点 `13de77f5`）。
