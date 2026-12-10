@@ -171,6 +171,43 @@ export function judgeNativeCheck(result, expected) {
 }
 
 /**
+ * 原生加载检查子进程的结果 → 「还没到解析输出那一步」的失败说明。
+ * 返回 null 表示可以继续解析输出；返回字符串是完整的失败消息（前缀 + 信号名或退出码 +
+ * stderr + 修复命令，各段按有无拼装）。
+ * run  = { status, signal, stdout, stderr }（spawnSync 的结果，字段可能为 null）
+ * step = { prefix, remedy, signalHint }（remedy / signalHint 可为 null）
+ * run / step 不是对象、stdout 不是字符串等畸形输入，按「全部不满足」的防御风格处理，不抛 TypeError。
+ */
+export function describeNativeCheckSpawnFailure(run, step) {
+  const data = run !== null && typeof run === 'object' ? run : {};
+  const conf = step !== null && typeof step === 'object' ? step : {};
+  const prefix = show(conf.prefix);
+  const remedy = typeof conf.remedy === 'string' && conf.remedy !== '' ? conf.remedy : null;
+  const signalHint = typeof conf.signalHint === 'string' && conf.signalHint !== '' ? conf.signalHint : null;
+  const stderr = typeof data.stderr === 'string' && data.stderr.trim() !== '' ? data.stderr.trim() : null;
+  const stdout = typeof data.stdout === 'string' ? data.stdout : '';
+
+  let msg;
+  if (data.status === null) {
+    // 被信号杀死：没有退出码，报信号名（没有则「未知信号」），带 signalHint
+    const signalName = typeof data.signal === 'string' && data.signal !== '' ? data.signal : '未知信号';
+    msg = `${prefix}：检查进程被信号 ${signalName} 杀死，没有给出结论`;
+    if (signalHint !== null) msg += `\n${signalHint}`;
+  } else if (data.status !== 0) {
+    // 非 0 退出：有退出码但没给出可解析的结论
+    msg = `${prefix}：检查进程没有给出结论（exit ${show(data.status)}）`;
+  } else if (stdout.trim() === '') {
+    // 正常退出但没有任何有效输出（只有空白也算没输出）
+    msg = `${prefix}：检查进程没有给出任何输出（exit ${show(data.status)}）`;
+  } else {
+    return null; // 有输出、正常退出 → 交给调用方解析
+  }
+  if (stderr !== null) msg += `\n${stderr}`;
+  if (remedy !== null) msg += `\n修复：${remedy}`;
+  return msg;
+}
+
+/**
  * 当前 Node 与 .nvmrc 的主版本一致性。nvmrc 读不到 / 为空 / 只有空白 → 跳过（视为通过）；
  * 主版本取去掉开头 v 后按 . 切的第一段，与 nvmrc.trim() 比较。
  * 不一致时消息给出当前值、期望值与环境变量跳过办法。

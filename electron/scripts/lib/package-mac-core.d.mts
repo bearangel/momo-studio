@@ -34,6 +34,23 @@ export declare function judgeNativeCheck(
   result: unknown,
   expected: { expectedElectronVersion: string; expectedArch: string },
 ): { ok: boolean; reasons: string[] };
+/** spawnSync 的结果形状（只取 describeNativeCheckSpawnFailure 消费的字段；字段可能为 null） */
+export interface NativeCheckSpawnRun {
+  status: number | null;
+  signal: string | null;
+  stdout: string | null;
+  stderr: string | null;
+}
+/** describeNativeCheckSpawnFailure 的步骤配置：前缀必填，修复命令与信号提示可为 null */
+export interface NativeCheckStepSpec {
+  prefix: string;
+  remedy: string | null;
+  signalHint: string | null;
+}
+export declare function describeNativeCheckSpawnFailure(
+  run: NativeCheckSpawnRun | null,
+  step: NativeCheckStepSpec | null,
+): string | null;
 export declare function checkNodeVersion(nodeVersion: string, nvmrc: string | null): { ok: boolean; message: string };
 export declare function artifactPaths(input: {
   version: string;

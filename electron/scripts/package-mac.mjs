@@ -39,6 +39,7 @@ import { fileURLToPath } from 'node:url';
 import {
   artifactPaths,
   checkNodeVersion,
+  describeNativeCheckSpawnFailure,
   describeSignature,
   judgeGates,
   judgeNativeCheck,
@@ -62,13 +63,19 @@ const die = (m) => {
 
 const readJson = (p) => JSON.parse(fs.readFileSync(p, 'utf8'));
 
-// 子进程出问题的统一守卫（裁定：不让异常以堆栈形式冒出去）——
-//   r.error：命令 / 二进制根本没启动起来；r.status === null：进程被信号杀死。
-// 两种都直接按失败收尾，消息带上 error.message 与 stderr。
-function guardSpawn(r, label) {
+// 子进程出问题的通用守卫（裁定：不让异常以堆栈形式冒出去）——
+//   r.error：命令 / 二进制根本没启动起来，直接按失败收尾，消息带上 error.message 与 stderr。
+// 预检与 G5 两处只用这一层（信号杀死交给判定模块的步骤分支人话），其余调用点用 guardSpawn。
+function guardSpawnError(r, label) {
   if (r.error) {
     die(`${label}：启动失败（${r.error.message}）${r.stderr ? `\n${r.stderr}` : ''}`);
   }
+}
+
+// 通用守卫（error + 被信号杀死）。预检与 G5 不走这个：被信号杀死（status === null）在
+// 那两处改走 describeNativeCheckSpawnFailure 的步骤分支（带前缀 / 修复命令 / 信号提示）。
+function guardSpawn(r, label) {
+  guardSpawnError(r, label);
   if (r.status === null) {
     die(`${label}：进程被信号终止（${r.signal}）${r.stderr ? `\n${r.stderr}` : ''}`);
   }
@@ -80,9 +87,6 @@ function git(args) {
   guardSpawn(r, `git ${args.join(' ')}`);
   return (r.stdout ?? '').trim();
 }
-
-// 子进程怎么退的：被信号杀死带 signal，正常退出带 exit 码（预检 / G5 的人话分支共用）
-const exitDesc = (r) => (r.status === null ? `被信号 ${r.signal} 杀死` : `exit ${r.status}`);
 
 // electron-builder afterPack 钩子：删掉产物 .app 里的 Electron 出厂 default_app.asar——
 // 自定义 Electron 分发包时 electron-builder 不做这一步清理，而本 App 用不到它。
@@ -149,21 +153,16 @@ async function main() {
     env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
     encoding: 'utf8',
   });
-  guardSpawn(pre, '原生模块预检（native-load-check）');
-  // 非 0 退出（含被信号杀死）或没有任何输出：探针给不出结论，不让 parseProbeOutput
-  // 抛裸异常，按该步失败收尾并带上 status / signal 与 stderr（评审并入的失败分支）。
-  // 被信号杀死的情形通常先被 guardSpawn 拦下，这一支是同款人话的兜底。
-  if (pre.status !== 0 || (pre.stdout ?? '') === '') {
-    die(
-      '原生模块预检未通过（打包跳过了自动重建，二进制必须已是 Electron ABI）：\n' +
-        `  - 预检进程没有给出结论（${exitDesc(pre)}）` +
-        (pre.stderr ? `\n${pre.stderr}` : '') +
-        (pre.status === null
-          ? '\n预检进程被信号杀死——可能是 `.node` 的签名态损坏，见 AGENTS.md 陷阱表「ABI 反复横跳后 vitest 全仓 SIGKILL」'
-          : '') +
-        '\n修复：cd electron && npx electron-rebuild -f -w better-sqlite3 -w keytar',
-    );
-  }
+  // 启动不了的走通用守卫；被信号杀死 / 非 0 退出 / 无输出（含只有空白）走步骤分支，
+  // 由判定模块的 describeNativeCheckSpawnFailure 给完整消息（前缀 + 信号名或退出码 + stderr + 修复命令）
+  guardSpawnError(pre, '原生模块预检（native-load-check）');
+  const preFailure = describeNativeCheckSpawnFailure(pre, {
+    prefix: '原生模块预检未通过（打包跳过了自动重建，二进制必须已是 Electron ABI）',
+    remedy: 'cd electron && npx electron-rebuild -f -w better-sqlite3 -w keytar',
+    signalHint:
+      '预检进程被信号杀死——可能是 `.node` 的签名态损坏，见 AGENTS.md 陷阱表「ABI 反复横跳后 vitest 全仓 SIGKILL」',
+  });
+  if (preFailure !== null) die(preFailure);
   const preVerdict = judgeNativeCheck(parseProbeOutput(pre.stdout ?? ''), nativeExpected);
   if (!preVerdict.ok) {
     die(
@@ -264,14 +263,14 @@ async function main() {
       encoding: 'utf8',
       env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
     });
-    guardSpawn(g5Run, '门禁 G5（包内原生模块加载）');
-    // 非 0 退出（含被信号杀死）或没有任何输出：探针给不出结论，按 G5 失败收尾
-    if (g5Run.status !== 0 || (g5Run.stdout ?? '') === '') {
-      die(
-        `G5 失败：包内原生模块加载没有给出结论（${exitDesc(g5Run)}）` +
-          (g5Run.stderr ? `\n${g5Run.stderr}` : ''),
-      );
-    }
+    // 同预检：启动不了的走通用守卫，其余异常退出走步骤分支
+    guardSpawnError(g5Run, '门禁 G5（包内原生模块加载）');
+    const g5Failure = describeNativeCheckSpawnFailure(g5Run, {
+      prefix: 'G5 失败（包内原生模块加载）',
+      remedy: null,
+      signalHint: null,
+    });
+    if (g5Failure !== null) die(g5Failure);
     const g5Verdict = judgeNativeCheck(parseProbeOutput(g5Run.stdout ?? ''), nativeExpected);
     if (!g5Verdict.ok) {
       die(`G5 失败（包内原生模块加载）：\n${g5Verdict.reasons.join('\n')}`);

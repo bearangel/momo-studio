@@ -349,3 +349,78 @@ describe('package-mac 入口脚本的源码锁', () => {
     },
   );
 });
+
+describe('describeNativeCheckSpawnFailure', () => {
+  // 原生加载检查子进程「还没到解析输出那一步」的失败判定（判定模块纯函数）：
+  // 被信号杀死 / 非 0 退出 / 无输出各给一条带前缀与修复命令的人话；正常结果返回 null。
+  // 预检的 step 形态：前缀 + 修复命令 + 信号杀死提示；G5 的形态：只有前缀。
+  const PRE_STEP = {
+    prefix: '原生模块预检未通过（打包跳过了自动重建，二进制必须已是 Electron ABI）',
+    remedy: 'cd electron && npx electron-rebuild -f -w better-sqlite3 -w keytar',
+    signalHint: '预检进程被信号杀死——可能是 `.node` 的签名态损坏，见 AGENTS.md 陷阱表「ABI 反复横跳后 vitest 全仓 SIGKILL」',
+  };
+  const G5_STEP = { prefix: 'G5 失败（包内原生模块加载）', remedy: null, signalHint: null };
+
+  it('被信号杀死：消息含前缀、信号名、signalHint、stderr 与修复命令', () => {
+    const msg = core.describeNativeCheckSpawnFailure(
+      { status: null, signal: 'SIGKILL', stdout: null, stderr: 'killed' },
+      PRE_STEP,
+    );
+    expect(msg).toContain('原生模块预检未通过');
+    expect(msg).toContain('SIGKILL');
+    expect(msg).toContain('签名态损坏');
+    expect(msg).toContain('killed');
+    expect(msg).toContain('修复：');
+    expect(msg).toContain('electron-rebuild -f -w better-sqlite3 -w keytar');
+  });
+
+  it('被信号杀死且 signalHint / remedy 为 null（G5 形态）：含前缀与信号名，不带修复行', () => {
+    const msg = core.describeNativeCheckSpawnFailure(
+      { status: null, signal: 'SIGKILL', stdout: null, stderr: null },
+      G5_STEP,
+    );
+    expect(msg).toContain('G5 失败');
+    expect(msg).toContain('SIGKILL');
+    expect(msg).not.toContain('修复：');
+  });
+
+  it('非 0 退出且无输出：消息含前缀、「没有给出结论」、退出码、stderr 与修复命令', () => {
+    const msg = core.describeNativeCheckSpawnFailure(
+      { status: 1, signal: null, stdout: '', stderr: 'boom' },
+      PRE_STEP,
+    );
+    expect(msg).toContain('原生模块预检未通过');
+    expect(msg).toContain('没有给出结论');
+    expect(msg).toContain('exit 1');
+    expect(msg).toContain('boom');
+    expect(msg).toContain('electron-rebuild -f -w better-sqlite3 -w keytar');
+  });
+
+  it('只有空白输出（exit 0）：判「没有任何输出」，消息不出现 null / undefined 字样', () => {
+    const msg = core.describeNativeCheckSpawnFailure(
+      { status: 0, signal: null, stdout: '  \n', stderr: null },
+      PRE_STEP,
+    );
+    expect(msg).toContain('原生模块预检未通过');
+    expect(msg).toContain('没有给出任何输出');
+    expect(msg).toContain('exit 0');
+    expect(msg).not.toContain('null');
+    expect(msg).not.toContain('undefined');
+  });
+
+  it('正常结果（exit 0 且有输出）：返回 null，交给调用方解析', () => {
+    expect(
+      core.describeNativeCheckSpawnFailure(
+        { status: 0, signal: null, stdout: '{"sqlite":{"a":42}}', stderr: '' },
+        PRE_STEP,
+      ),
+    ).toBeNull();
+  });
+
+  it('畸形输入（run 或 step 为 null）不抛 TypeError', () => {
+    expect(() => core.describeNativeCheckSpawnFailure(null, PRE_STEP)).not.toThrow();
+    expect(() =>
+      core.describeNativeCheckSpawnFailure({ status: 0, signal: null, stdout: '{"a":1}', stderr: '' }, null),
+    ).not.toThrow();
+  });
+});
