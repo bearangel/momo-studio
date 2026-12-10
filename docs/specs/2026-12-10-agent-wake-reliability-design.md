@@ -1,6 +1,6 @@
 # Agent 唤醒可靠性修复（2026-12-10）设计
 
-> 状态：**已实施（2026-12-10，分支 `fix/agent-wake-reliability`）。单元 / 集成门禁全绿：typecheck / lint 零错；electron 757 文件 / 8422 用例（755 文件 / 8412 用例通过，2 文件 / 10 用例为平台条件跳过；两个 fork 级用例重建 `electron/dist` 后实跑未 skip）；renderer 296 文件 / 4720 用例全绿。Windows 真机复验（慢 MCP 握手 + 面板答复唤醒 + 回归）待负责人执行。**
+> 状态：**已实施（2026-12-10，分支 `fix/agent-wake-reliability`）。单元 / 集成门禁全绿：typecheck / lint 零错；electron 757 文件 / 8424 用例（755 文件 / 8414 用例通过，2 文件 / 10 用例为平台条件跳过；两个 fork 级用例重建 `electron/dist` 后实跑未 skip）；renderer 296 文件 / 4720 用例全绿。Windows 真机复验（慢 MCP 握手 + 面板答复唤醒 + 回归）待负责人执行。**
 > 取舍一句话：**「启动握手不该被 MCP 发现拖死；人工答复不该被塞进一个正在结束的回合。」**
 > 消费面矩阵：`.omo/feature-matrices/2026-12-10-runtime-boot-mcp-budget.md`、`.omo/feature-matrices/2026-12-10-human-answer-wake.md`（均 gitignored）。
 > 证据来源：Windows 生产数据 `~/Desktop/momo-studio-调试`（alpha.94，`main.log` + `state.db` 副本，只读分析；时间均为该机本地时间）。
@@ -184,7 +184,7 @@ for (const mcpName of config.mcpNames) {
 ```
 
 - `retryFailedMcpDiscovery` 保持调用 `requestMcpListTools` 不传 timeout；工具调用不变。
-- `runtime-entry.ts` 的 `buildRuntimeContext` 改为 `await discoverMcpTools(config, BOOT_DISCOVERY_BUDGET)`（常量对象在模块顶部）。
+- `runtime-entry.ts` 的 `buildRuntimeContext` 改为 `await discoverMcpTools(config, BOOT_MCP_DISCOVERY_BUDGET)`（常量对象在模块顶部）。
 - `runtime-spawner.ts` 的 `RUNTIME_READY_TIMEOUT_MS` 改 60_000 并导出；注释改为「子进程 boot（启动 + 有界 MCP 发现 + 装配）远短于此值；发现预算见 mcp-bridge」。
 - `runtime-spawner.ts` 的 30s 注释、`turn-abort-latch.ts:6` 的「最长 30 秒」描述（说的是回合起点重试，不受影响）保持。
 
@@ -352,12 +352,12 @@ void router
 回归锁（先红后绿，变异证明有牙——`momo-test-rules`）：
 
 1. `electron/tests/agent/mcp-discovery-budget.test.ts`（新）
-   - B1 两个 server、单 server 20ms / 总预算 20ms，第一个无响应：第一个按超时登记，第二个按预算用尽登记（零请求）；`discoverMcpTools` 在预算附近返回；两条失败都 `hasDueMcpDiscoveryRetry`。
+   - B1 两个 server、单 server 20ms / 总预算 10ms（fake timers），第一个无响应：第一个按超时登记，第二个按预算用尽登记（零请求）；`discoverMcpTools` 在预算附近返回；两条失败都 `hasDueMcpDiscoveryRetry`。
    - B2 两个快速 server：都返回、无失败登记。
    - B3 总预算 0：零 `mcp:listTools` 请求，全部登记预算用尽。
    - B4 预算跳过 → `retryFailedMcpDiscovery` 仍发请求并恢复（复用既有 B1 形态）。
    - 变异：删掉预算检查 → B1/B3 红；把 `retryFailedMcpDiscovery` 也加预算 → B4 红。
-2. `electron/tests/agent/runtime-boot-handshake.test.ts`（既有）补一条常量关系锁：`RUNTIME_READY_TIMEOUT_MS >= BOOT_MCP_DISCOVERY_TOTAL_MS + 30_000`；变异把父超时改回 30s → 红。
+2. `electron/tests/agent/runtime-boot-handshake.test.ts`（既有）补两条锁：① 常量关系锁 `RUNTIME_READY_TIMEOUT_MS >= BOOT_MCP_DISCOVERY_TOTAL_MS + 30_000`（变异把父超时改回 30s → 红）；② 源码读取型锁——`runtime-entry.ts` 必须含 `discoverMcpTools(config, BOOT_MCP_DISCOVERY_BUDGET)`（删掉 boot 调用的第二参数 → 红）。
 3. `electron/tests/agent/router-human-answer.test.ts`（新；夹具沿用 `cycle-idle-edge.test.ts` 的真实 SQLite + RouterService + mock runner）
    - B1 队长回合在跑：`routeHumanAnswer` 不调 `steer`、不调 `executeTask`，队列快照 1 条。
    - B2 回合结束 `idle`：`executeTask` 恰一次，`TaskConfig.body` 是答复正文，`streamSessionId` 是答复行的；队列清空。
