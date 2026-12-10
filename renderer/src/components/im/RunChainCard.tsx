@@ -173,7 +173,7 @@ export function RunChainCard({
           </div>
           {delegationTask !== undefined ? (
             <div
-              className="mt-1 max-h-[200px] overflow-auto break-words text-xs text-secondary"
+              className="md-body-compact mt-1 max-h-[200px] overflow-auto break-words text-xs leading-[1.5] text-secondary"
               data-testid="run-chain-brief-body"
             >
               <MarkdownBody>{delegationTask}</MarkdownBody>

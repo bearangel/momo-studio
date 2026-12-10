@@ -15,7 +15,7 @@ export function FollowupQuestionRow({ message }: { message: ImMessage }) {
         追问
       </div>
       <div
-        className="mt-0.5 max-h-[200px] overflow-auto break-words text-xs text-secondary"
+        className="md-body-compact mt-0.5 max-h-[200px] overflow-auto break-words text-xs leading-[1.5] text-secondary"
         data-testid="run-chain-followup-body"
       >
         <MarkdownBody>{message.body}</MarkdownBody>

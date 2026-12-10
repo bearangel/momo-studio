@@ -210,6 +210,45 @@ body,
 .md-body img { max-width: 100%; border-radius: 6px; }
 .md-body hr { border: none; border-top: 1px solid rgb(var(--border-subtle)); margin: 8px 0; }
 
+/* ── 运行面板链卡：紧凑 Markdown（任务书 / 追问；定值来自 2026-12-10 预览）──
+   作用域挂在 MarkdownBody 外层（.md-body-compact .md-body …）：行高 1.5、
+   标题 12px/600/text-primary、段落/列表间距 6px。特异性高于 .md-body 默认规则，
+   覆盖 MarkdownBody 的 [&_p]:my-0 段落零间距。 */
+.md-body-compact .md-body {
+  line-height: 1.5;
+}
+.md-body-compact .md-body h1,
+.md-body-compact .md-body h2,
+.md-body-compact .md-body h3,
+.md-body-compact .md-body h4,
+.md-body-compact .md-body h5,
+.md-body-compact .md-body h6 {
+  font-size: 12px;
+  font-weight: 600;
+  color: rgb(var(--text-primary));
+  margin: 8px 0 3px;
+}
+.md-body-compact .md-body h1:first-child,
+.md-body-compact .md-body h2:first-child,
+.md-body-compact .md-body h3:first-child,
+.md-body-compact .md-body h4:first-child,
+.md-body-compact .md-body h5:first-child,
+.md-body-compact .md-body h6:first-child {
+  margin-top: 0;
+}
+.md-body-compact .md-body p {
+  margin: 0 0 6px;
+}
+.md-body-compact .md-body ul,
+.md-body-compact .md-body ol {
+  margin: 0 0 6px;
+  padding-left: 17px;
+  line-height: 1.5;
+}
+.md-body-compact .md-body li {
+  margin: 0 0 2px;
+}
+
 /* ── v2.1 会话渲染：CodeBlock 代码块体（含 shiki 双主题切换）───────── */
 /* 规则置于旧 .md-body pre 之后：同为 (0,1,1) 特异性，后者胜出，
    保证 Task 9 全接线前旧调用点的裸 pre 不受影响 */

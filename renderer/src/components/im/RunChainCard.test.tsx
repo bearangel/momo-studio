@@ -434,8 +434,12 @@ describe('RunChainCard 委派任务书与追问行', () => {
         id: 'f1', sender: 'system', taskId: TASK_ID, parentStreamSessionId: 's-pm', body: '长追问',
       })],
     });
-    expect(screen.getByTestId('run-chain-brief-body')).toHaveClass('max-h-[200px]', 'overflow-auto', 'break-words');
-    expect(screen.getByTestId('run-chain-followup-body')).toHaveClass('max-h-[200px]', 'overflow-auto', 'break-words');
+    expect(screen.getByTestId('run-chain-brief-body')).toHaveClass(
+      'max-h-[200px]', 'overflow-auto', 'break-words', 'leading-[1.5]', 'md-body-compact',
+    );
+    expect(screen.getByTestId('run-chain-followup-body')).toHaveClass(
+      'max-h-[200px]', 'overflow-auto', 'break-words', 'leading-[1.5]', 'md-body-compact',
+    );
   });
 });
 
