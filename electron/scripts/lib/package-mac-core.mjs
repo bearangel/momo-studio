@@ -208,19 +208,20 @@ export function describeNativeCheckSpawnFailure(run, step) {
 }
 
 /**
- * 预检不过时给人执行的修复命令——按当前目录生成，保证在哪个目录下照贴都能执行。
- * cwd 就是 electron 目录：直接给命令；否则给带 cd 前缀的绝对路径（路径用 JSON.stringify
- * 加引号，兼容带空格的路径）。
- * args = { electronRoot, cwd }；入参不是对象、字段不是非空字符串等畸形输入按「不相等」的
- * 既有防御风格处理，不抛 TypeError。
+ * 预检不过时给人执行的修复命令——恒带绝对路径的 cd 前缀，在任何目录下照贴都能执行。
+ * 为什么恒带前缀：pnpm run（--filter … package:mac）会把工作目录切到 electron/，
+ * 脚本进程的 process.cwd() 不等于人的终端目录——从仓库根照贴不带 cd 的裸命令会落空
+ * （electron-rebuild 的可执行文件只装在 electron/node_modules/.bin）。
+ * 路径用 shell 的单引号转义（不用 JSON.stringify——那是 JS 字面量的引法，路径含 $、
+ * 反引号、! 时照贴会被 shell 展开）：整体单引号包住，内部单引号写成 '\''。
+ * 入参不是非空字符串（null / 数字 / 空白串等畸形输入）返回不带 cd 的裸命令，不抛 TypeError。
  */
-export function formatRebuildRemedy(args) {
-  const conf = args !== null && typeof args === 'object' ? args : {};
-  const root = typeof conf.electronRoot === 'string' && conf.electronRoot !== '' ? path.resolve(conf.electronRoot) : null;
-  const cwd = typeof conf.cwd === 'string' && conf.cwd !== '' ? path.resolve(conf.cwd) : null;
+export function formatRebuildRemedy(electronRoot) {
   const cmd = 'npx electron-rebuild -f -o better-sqlite3,keytar';
-  if (root !== null && cwd !== null && cwd === root) return cmd;
-  return `cd ${JSON.stringify(show(root))} && ${cmd}`;
+  if (typeof electronRoot !== 'string' || electronRoot.trim() === '') return cmd;
+  // shell 单引号转义：关单引号、一个转义过的单引号、再开单引号
+  const quoted = `'${path.resolve(electronRoot).replace(/'/g, `'\\''`)}'`;
+  return `cd ${quoted} && ${cmd}`;
 }
 
 /**

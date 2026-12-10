@@ -148,13 +148,13 @@ async function main() {
   ).version;
   const nativeLoadCheck = path.join(electronRoot, 'scripts', 'native-load-check.cjs');
   const nativeExpected = { expectedElectronVersion, expectedArch: 'arm64' };
-  // 预检不过时给人执行的修复命令，按当前目录生成（在哪个目录下照贴都能执行——脚本
-  // 的用法是在 electron/ 目录里跑，写死「cd electron && …」照贴会 cd 失败、&& 短路）。
-  // 用 -o（only）不用 -w：@electron/rebuild 4.2.0 里 -w 是 extraModules「额外加上」，
-  // 并不限制范围，照样会扫到 canvas（electron 生产依赖 pdfjs-dist 的可选依赖，本机
-  // 没有 pkg-config 编不了）并以退出码 255 失败；-o 才是 onlyModules「只重建这两个」
-  //（2026-12-10 实跑取证，仓库 CI 同款写法）。
-  const rebuildRemedy = formatRebuildRemedy({ electronRoot, cwd: process.cwd() });
+  // 预检不过时给人执行的修复命令——恒带绝对路径的 cd 前缀，在任何目录下照贴都能执行
+  //（pnpm run 会把工作目录切到 electron/，脚本进程的 process.cwd() 不等于人的终端目录，
+  // 从仓库根照贴不带 cd 的裸命令会落空）。用 -o（only）不用 -w：@electron/rebuild 4.2.0
+  // 里 -w 是 extraModules「额外加上」，并不限制范围，照样会扫到 canvas（electron 生产
+  // 依赖 pdfjs-dist 的可选依赖，本机没有 pkg-config 编不了）并以退出码 255 失败；-o 才是
+  // onlyModules「只重建这两个」（2026-12-10 实跑取证，仓库 CI 同款写法）。
+  const rebuildRemedy = formatRebuildRemedy(electronRoot);
   log(`原生模块预检（Electron ${expectedElectronVersion}）…`);
   const pre = spawnSync(electronExe, [nativeLoadCheck, electronRoot], {
     cwd: electronRoot,
@@ -166,7 +166,7 @@ async function main() {
   guardSpawnError(pre, '原生模块预检（native-load-check）');
   const preFailure = describeNativeCheckSpawnFailure(pre, {
     prefix: '原生模块预检未通过（打包跳过了自动重建，二进制必须已是 Electron ABI）',
-    // 修复命令见 rebuildRemedy（按当前目录生成；用 -o 不用 -w 的理由在那边的注释里）
+    // 修复命令见 rebuildRemedy（恒带绝对路径前缀；用 -o 不用 -w 的理由在那边的注释里）
     remedy: rebuildRemedy,
     signalHint:
       '预检进程被信号杀死——可能是 `.node` 的签名态损坏，见 AGENTS.md 陷阱表「ABI 反复横跳后 vitest 全仓 SIGKILL」',
@@ -177,7 +177,7 @@ async function main() {
     die(
       '原生模块预检未通过（打包跳过了自动重建，二进制必须已是 Electron ABI）：\n' +
         preVerdict.reasons.map((r) => `  - ${r}`).join('\n') +
-        // 同上：修复命令见 rebuildRemedy（按当前目录生成；-o 只重建这两个）
+        // 同上：修复命令见 rebuildRemedy（恒带绝对路径前缀；-o 只重建这两个）
         `\n修复：${rebuildRemedy}`,
     );
   }

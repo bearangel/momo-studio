@@ -310,11 +310,20 @@ describe('package-mac 入口脚本的源码锁', () => {
   // 修复命令用 -o 形态（-w 是「额外加上」不限制范围）。
   const SCRIPTS = path.resolve(__dirname, '../../scripts');
 
+  // 「只认代码行」的小工具（几处锁共用）：剥掉整行 // 注释与块注释（/* … */ 含 JSDoc）——
+  // 判定模块的注释惯例是 JSDoc，不剥块注释的话一句引用了命令的注释就能替代码满足断言
+  const codeOnly = (src: string): string =>
+    src
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n')
+      .filter((l) => !/^\s*\/\//.test(l))
+      .join('\n');
+
   it('打包配置里 npmRebuild 是布尔 false 且指定了本地 electronDist', () => {
     const src = fs.readFileSync(path.join(SCRIPTS, 'package-mac.mjs'), 'utf8');
-    // 只认代码行（去掉 // 注释行再断言）：注释里出现 `npmRebuild: false` 不能替配置满足锁，
+    // 只认代码行（剥整行 // 注释与块注释再断言）：注释里出现 `npmRebuild: false` 不能替配置满足锁，
     // 否则将来任何一句这样的注释都会让锁悄悄空转（评审发现的鉴别力缺口）
-    const code = src.split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n');
+    const code = codeOnly(src);
     // npmRebuild 必须写成布尔 false：命令行传入的是字符串 "false"（truthy），关不掉自动重建
     expect(/npmRebuild:\s*false/.test(code)).toBe(true);
     expect(/electronDist:/.test(code)).toBe(true);
@@ -347,13 +356,15 @@ describe('package-mac 入口脚本的源码锁', () => {
       'utf8',
     );
     const entrySrc = fs.readFileSync(path.join(SCRIPTS, 'package-mac.mjs'), 'utf8');
-    const coreCode = coreSrc.split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n');
-    const entryCode = entrySrc.split('\n').filter((l) => !/^\s*\/\//.test(l)).join('\n');
+    const coreCode = codeOnly(coreSrc);
+    const entryCode = codeOnly(entrySrc);
     expect(coreCode).toContain('electron-rebuild -f -o better-sqlite3,keytar');
     // -w 是 extraModules「额外加上」并不限制范围：会扫到 canvas（electron 生产依赖
     // pdfjs-dist 的可选依赖，本机没有 pkg-config 编不了）并以退出码 255 失败
     expect(`${coreCode}\n${entryCode}`).not.toContain('-w better-sqlite3');
     expect(entryCode).toContain('formatRebuildRemedy(');
+    // 入口里不得再出现命令字面量（两处共用判定模块生成的 rebuildRemedy 常量）
+    expect(entryCode).not.toContain('electron-rebuild -f');
   });
 
   it.each(['setPassword', 'getPassword', 'deletePassword', 'findCredentials'])(
@@ -444,29 +455,33 @@ describe('describeNativeCheckSpawnFailure', () => {
 });
 
 describe('formatRebuildRemedy', () => {
-  // 修复命令按当前目录生成：脚本的用法是在 electron/ 目录里跑，写死「cd electron && …」
-  // 照贴会 cd 失败、&& 短路，重建根本不执行（实跑复现）
-  it('cwd 就是 electron 目录：返回不带 cd 的命令', () => {
-    expect(
-      core.formatRebuildRemedy({ electronRoot: '/repo/electron', cwd: '/repo/electron' }),
-    ).toBe('npx electron-rebuild -f -o better-sqlite3,keytar');
-    // 末尾斜杠等写法差异经 path.resolve 归一后仍算相等
-    expect(
-      core.formatRebuildRemedy({ electronRoot: '/repo/electron', cwd: '/repo/electron/' }),
-    ).toBe('npx electron-rebuild -f -o better-sqlite3,keytar');
+  // 修复命令恒带绝对路径的 cd 前缀：pnpm run 会把工作目录切到 electron/，脚本进程的
+  // process.cwd() 不等于人的终端目录——从仓库根照贴不带 cd 的裸命令会落空。
+  // 路径用 shell 单引号转义（不用 JSON.stringify：那是 JS 字面量的引法，路径含 $、
+  // 反引号、! 时照贴会被 shell 展开）。期望值用 path.resolve 现算，不写死路径字面量。
+  it('正常入参：等于 cd + 单引号绝对路径 + 命令的拼装', () => {
+    expect(core.formatRebuildRemedy('/repo/electron')).toBe(
+      `cd '${path.resolve('/repo/electron')}' && npx electron-rebuild -f -o better-sqlite3,keytar`,
+    );
   });
 
-  it('cwd 是别的目录：以 cd " 开头、绝对路径加引号、" && npx … 结尾', () => {
-    const msg = core.formatRebuildRemedy({ electronRoot: '/repo/electron', cwd: '/repo' });
-    expect(msg.startsWith('cd "')).toBe(true);
-    expect(msg.endsWith('" && npx electron-rebuild -f -o better-sqlite3,keytar')).toBe(true);
-    expect(msg).toContain('cd "/repo/electron"');
-    // 路径带空格时引号保证照贴可执行（路径用 JSON.stringify 加引号的理由）
-    const spaced = core.formatRebuildRemedy({ electronRoot: '/repo with space/electron', cwd: '/repo' });
-    expect(spaced).toContain('cd "/repo with space/electron"');
+  it("路径含单引号：内部单引号写成 '\\''，整体仍以 cd ' 开头、' && npx … 结尾", () => {
+    const msg = core.formatRebuildRemedy("/repo/it's/electron");
+    expect(msg).toContain("'\\''");
+    expect(msg.startsWith("cd '")).toBe(true);
+    expect(msg.endsWith("' && npx electron-rebuild -f -o better-sqlite3,keytar")).toBe(true);
   });
 
-  it('畸形输入（args 为 null）不抛 TypeError', () => {
-    expect(() => core.formatRebuildRemedy(null)).not.toThrow();
+  it('路径含 $ 与空格：$ 落在单引号里，首尾形状不变', () => {
+    const msg = core.formatRebuildRemedy('/repo with $space/electron');
+    expect(msg.startsWith("cd '")).toBe(true);
+    expect(msg.endsWith("' && npx electron-rebuild -f -o better-sqlite3,keytar")).toBe(true);
   });
+
+  it.each([null, undefined, 123, '', '   '])(
+    '畸形输入（%j）返回不带 cd 的裸命令，不抛',
+    (input) => {
+      expect(core.formatRebuildRemedy(input)).toBe('npx electron-rebuild -f -o better-sqlite3,keytar');
+    },
+  );
 });
