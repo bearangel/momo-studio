@@ -5,6 +5,7 @@
 //（G1 asar 内协议包版本 = pin / G2 协议版本 = 仓库实装 / G3 eager 图零 electron 运行期依赖且规模 ≥ 200）。
 // 模块为无副作用 ESM（不碰文件系统 / 子进程 / 环境变量），类型经同目录 package-mac-core.d.mts 提供。
 import { describe, it, expect } from 'vitest';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import * as core from '../../scripts/lib/package-mac-core.mjs';
@@ -131,6 +132,10 @@ describe('judgeGates', () => {
   it('G3：自检异常（缺 hub/index、图规模不足）', () => {
     expect(core.judgeGates({ ...OK, hasHubIndex: false }, EXPECTED).G3).toBe(false);
     expect(core.judgeGates({ ...OK, graphSize: 199 }, EXPECTED).G3).toBe(false);
+  });
+
+  it('G3：图规模正好 200 达下限（钉死下限边界）', () => {
+    expect(core.judgeGates({ ...OK, graphSize: 200 }, EXPECTED).G3).toBe(true);
   });
 
   it('探针自报错误时三道全判失败', () => {
@@ -329,17 +334,21 @@ describe('package-mac 入口脚本的源码锁', () => {
     expect(/electronDist:/.test(code)).toBe(true);
   });
 
-  it('不以命令行方式调用 electron-builder', () => {
+  it('不以命令行方式调用 electron-builder（走编程式接口）', () => {
     const src = fs.readFileSync(path.join(SCRIPTS, 'package-mac.mjs'), 'utf8');
     expect(src).not.toContain('exec electron-builder');
+    // 编程式接口的两处接线（断言的是非注释源码）：取模块、调用 build
+    const code = codeOnly(src);
+    expect(code).toContain("requireFromElectron('electron-builder')");
+    expect(code).toContain('await build(');
   });
 
   it.each(['G1', 'G2', 'G3', 'G4', 'G5'])('头注释写全了五道门禁：%s', (gate) => {
     const src = fs.readFileSync(path.join(SCRIPTS, 'package-mac.mjs'), 'utf8');
-    // 只认头注释段（第一个 import 之前）：删掉整段头注释、或五道门禁漏写任何一道都必须红，
-    // 正文代码里的 G1/G4/G5 字样不能凑数（评审发现的鉴别力缺口）
+    // 只认头注释段（第一个 import 之前），按描述行匹配：每道门禁一行、以 // G<n> 开头，
+    // 正文代码与普通叙述里的 G<n> 字样不能凑数
     const header = src.slice(0, src.indexOf('\nimport '));
-    expect(header).toContain(gate);
+    expect(new RegExp(`^//\\s+${gate}\\s`, 'm').test(header)).toBe(true);
   });
 
   it('package.json 的 package:mac 指向本脚本', () => {
@@ -363,8 +372,34 @@ describe('package-mac 入口脚本的源码锁', () => {
     // pdfjs-dist 的可选依赖，本机没有 pkg-config 编不了）并以退出码 255 失败
     expect(`${coreCode}\n${entryCode}`).not.toContain('-w better-sqlite3');
     expect(entryCode).toContain('formatRebuildRemedy(');
-    // 入口里不得再出现命令字面量（两处共用判定模块生成的 rebuildRemedy 常量）
-    expect(entryCode).not.toContain('electron-rebuild -f');
+    // 入口里不得再出现命令字面量的任何形态（两处共用判定模块生成的 rebuildRemedy 常量）
+    expect(entryCode).not.toContain('electron-rebuild');
+  });
+
+  it('electronDist 取 electron 包目录 + dist（path.join 形态）', () => {
+    const src = fs.readFileSync(path.join(SCRIPTS, 'package-mac.mjs'), 'utf8');
+    // 评审 R1 修掉的缺陷此前没有锁：electronDist 不能写成可执行文件的上一级目录
+    expect(/electronDist:\s*path\.join\(electronPkgDir,\s*'dist'\)/.test(codeOnly(src))).toBe(true);
+  });
+
+  it('预检与 G5 两个调用点都走 guardSpawnError + describeNativeCheckSpawnFailure', () => {
+    const code = codeOnly(fs.readFileSync(path.join(SCRIPTS, 'package-mac.mjs'), 'utf8'));
+    // 各出现至少 2 次（guardSpawnError 的定义行也计一处，阈值按裁定写 ≥2）
+    expect((code.match(/guardSpawnError\(/g) ?? []).length).toBeGreaterThanOrEqual(2);
+    expect((code.match(/describeNativeCheckSpawnFailure\(/g) ?? []).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('三个脚本都能被运行时以 --check 通过（语法锁）', () => {
+    // 测试跑在 Electron 的 node 模式下，process.execPath 就是它（环境已带 ELECTRON_RUN_AS_NODE=1）
+    const targets = [
+      path.resolve(__dirname, '../../scripts/package-mac.mjs'),
+      path.resolve(__dirname, '../../scripts/lib/package-mac-core.mjs'),
+      path.resolve(__dirname, '../../scripts/native-load-check.cjs'),
+    ];
+    for (const target of targets) {
+      const r = spawnSync(process.execPath, ['--check', target]);
+      expect(r.status, `${target} --check 未通过`).toBe(0);
+    }
   });
 
   it.each(['setPassword', 'getPassword', 'deletePassword', 'findCredentials'])(
@@ -378,13 +413,33 @@ describe('package-mac 入口脚本的源码锁', () => {
   );
 });
 
+describe('package-mac-core 的导出清单锁', () => {
+  // .d.mts 与 .mjs 的导出一一对应：多导出、少导出、改名都在这里红
+  it('core 的具名导出恰为 12 个（11 个函数 + PackageMacError）', () => {
+    expect(Object.keys(core).sort()).toEqual([
+      'PackageMacError',
+      'artifactPaths',
+      'checkNodeVersion',
+      'describeNativeCheckSpawnFailure',
+      'describeSignature',
+      'formatRebuildRemedy',
+      'judgeGates',
+      'judgeNativeCheck',
+      'parseProbeOutput',
+      'parseProtocolPin',
+      'readProtocolVersion',
+      'resolveVersion',
+    ]);
+  });
+});
+
 describe('describeNativeCheckSpawnFailure', () => {
   // 原生加载检查子进程「还没到解析输出那一步」的失败判定（判定模块纯函数）：
   // 被信号杀死 / 非 0 退出 / 无输出各给一条带前缀与修复命令的人话；正常结果返回 null。
   // 预检的 step 形态：前缀 + 修复命令 + 信号杀死提示；G5 的形态：只有前缀。
   const PRE_STEP = {
     prefix: '原生模块预检未通过（打包跳过了自动重建，二进制必须已是 Electron ABI）',
-    // 与入口的修复命令同一 -o 形态（-w 是「额外加上」不限制范围，见源码锁那条的注释）
+    // 夹具是被测函数的样例；入口的修复命令由 formatRebuildRemedy 生成、恒带 cd '<绝对路径>' && 前缀
     remedy: 'npx electron-rebuild -f -o better-sqlite3,keytar',
     signalHint: '预检进程被信号杀死——可能是 `.node` 的签名态损坏，见 AGENTS.md 陷阱表「ABI 反复横跳后 vitest 全仓 SIGKILL」',
   };
