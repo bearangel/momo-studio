@@ -12,8 +12,9 @@
 //
 // 夹具照 mcp-discovery-retry.test.ts：真实 mcp-bridge、process.send 桩、
 // emitChildIpcMessage 下行投递、__resetMcpDiscoveryStateForTest /
-// __setMcpDiscoveryClockForTest。预算的流逝用真实 Date.now（不注入时钟），
-// 注入时钟只管退避表——所以用例里的预算都取 10–20ms 这种真实可等的小值。
+// __setMcpDiscoveryClockForTest。预算的流逝用 Date.now（不注入时钟——注入
+// 时钟只管退避表）；B1 用 fake timers 让时钟与到点严格同步（真钟下该断言
+// 零裕量，见用例内注释），其余用例仍走真实可等的 10ms–2s 小预算。
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
@@ -61,17 +62,26 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  // B1 启用了 fake timers；无论用例成败都还原真钟，B2–B4 与后续文件保持真定时器行为
+  vi.useRealTimers();
   process.send = originalSend;
 });
 
 describe('启动期 MCP 发现预算（agent-wake-reliability · 子进程侧）', () => {
   it('B1 第一个 server 超时 + 总预算用尽：只发一条请求，两条都登记且到期', async () => {
-    // 裁定 R-P1：总预算（10ms）严格小于单 server 超时（20ms）——第一条请求被
-    // 钳到 10ms，超时落地后剩余预算 ≤ 0，第二个 server 保证被跳过（零请求），
-    // 不靠定时器精度
+    // 评审 Important 1 修订：总预算（10ms）严格小于单 server 超时（20ms），
+    // 但真钟下「只发一条」零裕量——第一条请求被钳到剩余预算，iteration-2 的
+    // remaining 恰好压在 0 上；且 Node 定时器唤醒走 libuv 时钟、与 Date.now()
+    // 不同源，唤醒快过时钟偏移时 remaining 可能算出 1（slow-b 会拿到请求）。
+    // 改用 fake timers：时钟与到点严格同步，advance 10ms 后 remaining 恰为 0，
+    // 断言逐字节确定，不依赖唤醒延迟与时钟偏移的赛跑。
+    vi.useFakeTimers();
     const p = discoverMcpTools(cfg(['slow-a', 'slow-b']) as never, { perServerMs: 20, totalMs: 10 });
-    await waitForSentLists(1);
-    await p; // 10ms（钳后）超时后返回；不回答第一条
+    // 第一条请求在 discoverMcpTools 的首个 await 之前同步发出——同步断言，
+    // 不经 vi.waitFor（fake timers 下 waitFor 的轮询定时器也被 fake，没必要）
+    expect(sent.filter(isListTools)).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(10); // 10ms 到点：第一条超时落地、时钟同步 +10
+    await p; // iteration-2 remaining = 0：slow-b 零请求、按预算用尽登记
     expect(sent.filter(isListTools)).toHaveLength(1);
     expect(mcpDiscoveryFailureOf('slow-a')).toMatch(/工具发现超时/);
     expect(mcpDiscoveryFailureOf('slow-b')).toMatch(/启动期发现预算已用尽/);
