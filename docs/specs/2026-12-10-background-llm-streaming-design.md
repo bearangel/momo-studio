@@ -174,8 +174,15 @@ async function collectStream(stream: AsyncIterable<StreamDelta>): Promise<LLMRes
 
 ## 8. 验收
 
-- 单测与类型检查通过。
-- 内网环境（用户侧）：
+自动化回归锁（2026-12-10 实施）：
+
+- `electron/tests/agent/llm-provider-force-streaming.test.ts`（4 例）：`forceStreaming` 请求体 `stream: true`；OpenAI / Anthropic 增量聚合；未开选项时保持非流式；已中断 signal 以 `AbortError` 退出。
+- `electron/tests/compaction/prompt.test.ts`（17 例）：恒返回 `[system, user]`；五节模板 / 规则 / 合并指令在 system；`<conversation>` / `<prior-summary>` 在 user。
+- `electron/tests/compaction/service.test.ts`（11 例）：服务把两条消息送入 LLM；空摘要 / 无模型 / 异常 / 截断路径不变。
+- `electron/tests/im/session-naming.test.ts`、`tests/memory/extraction.test.ts`、`tests/onboarding/plan-generator.test.ts`：`createLLMProvider` 断言带 `forceStreaming: true`。
+- `typecheck` / `lint` 通过；相关目录（im / memory / onboarding / compaction）492 例全绿。
+
+内网环境（用户侧）：
   - 新会话首轮后标题被 LLM 命名替换（不再回退为「新会话 · 日期」）。
   - `/compact` 成功并产出 CompactNotice。
   - 主进程日志不再出现「记忆提取失败」的 11101。
