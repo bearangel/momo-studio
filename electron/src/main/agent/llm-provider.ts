@@ -471,6 +471,29 @@ function toAnthropicMessage(m: LLMMessage, codec: ToolNameCodec): Record<string,
   return { role: m.role, content: m.content };
 }
 
+/**
+ * 把流式增量聚合为一次性响应（forceStreaming 的 chat() 内部使用）。
+ *
+ * 只聚合文本 / 工具调用 / finishReason / usage——thinking delta 丢弃，
+ * 与非流式 chat() 的返回形状保持一致。空文本原样返回空串，由调用方决定
+ * 是否视为失败（例如压缩服务把空摘要当显式错误）。
+ */
+async function collectStream(stream: AsyncIterable<StreamDelta>): Promise<LLMResponse> {
+  let content = '';
+  const toolCalls: LLMToolCall[] = [];
+  let finishReason: 'stop' | 'tool_use' = 'stop';
+  let usage: LLMUsage | undefined;
+  for await (const d of stream) {
+    if (d.type === 'text') content += d.content;
+    else if (d.type === 'tool_use') toolCalls.push(d.toolCall);
+    else if (d.type === 'done') {
+      finishReason = d.finishReason;
+      usage = d.usage;
+    }
+  }
+  return { content, toolCalls, finishReason, ...(usage ? { usage } : {}) };
+}
+
 /** 统一的 LLM provider 工厂。
  *  platform 显式传入时优先用；缺省时按 baseUrl 自动检测（OpenAI 兼容为默认）。
  *  maxTokens（P0-3，spec 2026-09-24 §6）：输出 token 上限——OpenAI 方言按
@@ -478,18 +501,41 @@ function toAnthropicMessage(m: LLMMessage, codec: ToolNameCodec): Record<string,
  *  替换旧硬编码（非流式 4096 / 流式 16384）。来源是 model-catalog 的
  *  outputTokens（resolveModelLimits 解析，>0 才透传）。
  *  maxTokensParam（review B1）：OpenAI 方言参数名——官方 reasoning 模型
- *  （gpt-5/o 系）须用 max_completion_tokens（发 max_tokens 即 400）。 */
+ *  （gpt-5/o 系）须用 max_completion_tokens（发 max_tokens 即 400）。
+ *  forceStreaming（2026-12-10 内网网关 11101）：为 true 时 chat() 内部走
+ *  chatStream() 并把 SSE 增量聚合为一次性响应——内网 WorkBuddy/CodeBuddy
+ *  系网关只接受 stream:true，非流式请求会被 400 code 11101 拒绝。 */
 export function createLLMProvider(
   model: { provider?: 'openai' | 'anthropic'; model: string; baseUrl?: string },
   apiKey: string,
-  opts?: { thinking?: ThinkingRequest; maxTokens?: number; maxTokensParam?: 'max_tokens' | 'max_completion_tokens' },
+  opts?: {
+    thinking?: ThinkingRequest;
+    maxTokens?: number;
+    maxTokensParam?: 'max_tokens' | 'max_completion_tokens';
+    forceStreaming?: boolean;
+  },
 ): LLMProvider {
   const provider = model.provider ?? detectPlatform(model.baseUrl);
   if (provider === 'openai') {
-    return new OpenAIProvider(model.model, apiKey, model.baseUrl, opts?.thinking, opts?.maxTokens, opts?.maxTokensParam);
+    return new OpenAIProvider(
+      model.model,
+      apiKey,
+      model.baseUrl,
+      opts?.thinking,
+      opts?.maxTokens,
+      opts?.maxTokensParam,
+      opts?.forceStreaming ?? false,
+    );
   }
   if (provider === 'anthropic') {
-    return new AnthropicProvider(model.model, apiKey, model.baseUrl, opts?.thinking, opts?.maxTokens);
+    return new AnthropicProvider(
+      model.model,
+      apiKey,
+      model.baseUrl,
+      opts?.thinking,
+      opts?.maxTokens,
+      opts?.forceStreaming ?? false,
+    );
   }
   throw new Error(`不支持的 LLM provider: ${provider}`);
 }
@@ -504,9 +550,16 @@ class OpenAIProvider implements LLMProvider {
     private thinking?: ThinkingRequest,
     private maxTokens?: number,
     private maxTokensParam: 'max_tokens' | 'max_completion_tokens' = 'max_tokens',
+    private forceStreaming = false,
   ) {}
 
   async chat(messages: LLMMessage[], tools?: LLMToolDef[], signal?: AbortSignal): Promise<LLMResponse> {
+    // 内网「仅流式」网关：非流式请求回 400/11101；改走 SSE 后聚合回同样形状
+    if (this.forceStreaming) {
+      return collectStream(
+        this.chatStream(messages, tools, signal ?? new AbortController().signal),
+      );
+    }
     const apiUrl = this.baseUrl
       ? `${this.baseUrl}/chat/completions`
       : 'https://api.openai.com/v1/chat/completions';
@@ -592,9 +645,16 @@ class AnthropicProvider implements LLMProvider {
     private baseUrl?: string,
     private thinking?: ThinkingRequest,
     private maxTokens?: number,
+    private forceStreaming = false,
   ) {}
 
   async chat(messages: LLMMessage[], tools?: LLMToolDef[], signal?: AbortSignal): Promise<LLMResponse> {
+    // 内网「仅流式」网关：非流式请求回 400/11101；改走 SSE 后聚合回同样形状
+    if (this.forceStreaming) {
+      return collectStream(
+        this.chatStream(messages, tools, signal ?? new AbortController().signal),
+      );
+    }
     // Anthropic 把 system 单独传，messages 只含 user/assistant
     const systemMsg = messages.find((m) => m.role === 'system');
     const conversationMessages = messages.filter((m) => m.role !== 'system');
