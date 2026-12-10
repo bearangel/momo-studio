@@ -5,12 +5,12 @@
 //      真实 SQL 往返（含截断到 COMPACTION_SUMMARY_MAX_LEN 的硬帽）
 //   ② llm 返回空摘要 → throw（显式反馈）
 //   ③ 无 LLM 配置（resolveSessionLlm → null）→ throw 指向「模型服务」
-//   ④ 有 prior 行 → buildCompactionPrompt 收到 previousSummary（服务自读 session_compactions）
+//   ④ 有 prior 行 → buildCompactionMessages 收到 previousSummary（服务自读 session_compactions）
 //   ⑤ llm.chat 抛错 → 包装为中文错误向上 throw
 //
 // 保真度约定（momo-test-rules）：
 //   - Mock 收窄：只 mock LLM 边界（extraction.resolveSessionLlm）与 prompt 纯函数
-//     （buildCompactionPrompt——T2 已有独立单测，此处 mock 以断言参数传递）
+//     （buildCompactionMessages——T2 已有独立单测，此处 mock 以断言参数传递）
 //   - DB 全真实：AP_USER_DATA_DIR + runMigrations + closeDb（沿用 extraction.test.ts 模式），
 //     session_compactions 的 upsert/get 用真表断言 SQL 效果
 //   - 截断上限引用本服务导出的 COMPACTION_SUMMARY_MAX_LEN（4000），与 extraction 的
@@ -24,12 +24,14 @@ import { insertSession } from '../../src/main/storage/sessions/repo';
 
 // ─── LLM 边界 + prompt 纯函数 mock ──────────────────────────────────────────
 
-const { resolveSessionLlmMock, chatMock, buildPromptMock } = vi.hoisted(() => ({
+const { resolveSessionLlmMock, chatMock, buildMessagesMock } = vi.hoisted(() => ({
   resolveSessionLlmMock: vi.fn(),
   chatMock: vi.fn(),
-  buildPromptMock: vi.fn(
-    (input: { conversation: string; previousSummary?: string }) =>
-      `PROMPT[conversation=${input.conversation};prior=${input.previousSummary ?? '无'}]`,
+  buildMessagesMock: vi.fn(
+    (input: { conversation: string; previousSummary?: string }) => [
+      { role: 'system', content: 'SYS' },
+      { role: 'user', content: `PROMPT[conversation=${input.conversation};prior=${input.previousSummary ?? '无'}]` },
+    ],
   ),
 }));
 
@@ -40,7 +42,7 @@ vi.mock('../../src/main/memory/extraction', async (importOriginal) => ({
 }));
 
 vi.mock('../../src/main/compaction/prompt', () => ({
-  buildCompactionPrompt: buildPromptMock,
+  buildCompactionMessages: buildMessagesMock,
 }));
 
 import {
@@ -77,7 +79,7 @@ beforeEach(() => {
   SESSION_ID = insertSession({ workspaceId: WORKSPACE_ID, title: 'T', titleAuto: true, kind: 'chat' }).id;
 
   chatMock.mockReset();
-  buildPromptMock.mockClear();
+  buildMessagesMock.mockClear();
   resolveSessionLlmMock.mockReset();
   resolveSessionLlmMock.mockResolvedValue(makeLlm('结构化摘要内容'));
 });
@@ -118,15 +120,16 @@ describe('upsertSessionCompaction / getSessionCompaction', () => {
 // ─── generateCompaction（brief Step 1 四用例） ──────────────────────────────
 
 describe('generateCompaction', () => {
-  it('① 成功生成：返回摘要，prompt 经 llm.chat（单 user 消息）', async () => {
+  it('① 成功生成：返回摘要，prompt 经 llm.chat（system + user 两条消息）', async () => {
     const r = await generateCompaction({ sessionId: SESSION_ID, conversation: '[用户]: 你好' });
     expect(r.summary).toBe('结构化摘要内容');
-    // prompt 纯函数产出作为唯一 user 消息送入 LLM（形状锁：不混入 system/多消息）
+    // 形状锁：首条必须是 system（内网网关 11128），对话在 user
     expect(chatMock).toHaveBeenCalledTimes(1);
     const messages = chatMock.mock.calls[0]![0] as Array<{ role: string; content: string }>;
-    expect(messages).toHaveLength(1);
-    expect(messages[0]!.role).toBe('user');
-    expect(messages[0]!.content).toContain('PROMPT[conversation=[用户]: 你好;prior=无]');
+    expect(messages).toHaveLength(2);
+    expect(messages[0]!.role).toBe('system');
+    expect(messages[1]!.role).toBe('user');
+    expect(messages[1]!.content).toContain('PROMPT[conversation=[用户]: 你好;prior=无]');
   });
 
   it('② llm 返回空摘要 → throw（显式反馈）', async () => {
@@ -143,16 +146,16 @@ describe('generateCompaction', () => {
     ).rejects.toThrow('未配置可用模型服务');
   });
 
-  it('④ 有 prior 行 → buildCompactionPrompt 收到 previousSummary（服务自读表）', async () => {
+  it('④ 有 prior 行 → buildCompactionMessages 收到 previousSummary（服务自读表）', async () => {
     upsertSessionCompaction(SESSION_ID, '旧版结构化摘要', 500);
     await generateCompaction({ sessionId: SESSION_ID, conversation: '[用户]: 新一轮' });
-    expect(buildPromptMock).toHaveBeenCalledWith({
+    expect(buildMessagesMock).toHaveBeenCalledWith({
       conversation: '[用户]: 新一轮',
       previousSummary: '旧版结构化摘要',
     });
     // prompt 文本里 prior 已并入（服务未直接拼旧摘要绕过纯函数）
-    const messages = chatMock.mock.calls[0]![0] as Array<{ content: string }>;
-    expect(messages[0]!.content).toContain('prior=旧版结构化摘要');
+    const messages = chatMock.mock.calls[0]![0] as Array<{ role: string; content: string }>;
+    expect(messages[1]!.content).toContain('prior=旧版结构化摘要');
   });
 
   it('⑤ llm.chat 抛错 → 包装中文错误向上 throw（不吞）', async () => {

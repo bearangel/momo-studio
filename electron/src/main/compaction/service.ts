@@ -15,7 +15,7 @@
 
 import { getDb } from '../storage/db';
 import { resolveSessionLlm } from '../memory/extraction';
-import { buildCompactionPrompt } from './prompt';
+import { buildCompactionMessages } from './prompt';
 
 /**
  * 结构化压缩摘要长度帽（spec §4.3 — 五节结构化摘要）。
@@ -74,8 +74,8 @@ export function upsertSessionCompaction(sessionId: string, summary: string, cove
  * 生成结构化压缩摘要（spec §4.3）。
  *
  * 流程：读 prior（getSessionCompaction）→ resolveSessionLlm（null → throw 指向
- * 模型服务配置）→ buildCompactionPrompt（prior 滚动合并指令）→ llm.chat →
- * 空/失败 throw → slice(0, COMPACTION_SUMMARY_MAX_LEN) 硬帽。
+ * 模型服务配置）→ buildCompactionMessages（system + user；prior 滚动合并指令）→
+ * llm.chat → 空/失败 throw → slice(0, COMPACTION_SUMMARY_MAX_LEN) 硬帽。
  *
  * 注意：本函数只生成不落库——covered_until 由调用方决定后自行 upsert。
  */
@@ -91,14 +91,14 @@ export async function generateCompaction(input: {
     throw new Error('未配置可用模型服务（设置 → 模型服务），无法生成压缩摘要');
   }
 
-  const prompt = buildCompactionPrompt({
+  const messages = buildCompactionMessages({
     conversation: input.conversation,
     ...(prior ? { previousSummary: prior.summary } : {}),
   });
 
   let summary: string;
   try {
-    const res = await llm.chat([{ role: 'user', content: prompt }]);
+    const res = await llm.chat(messages);
     summary = res.content.trim();
   } catch (err) {
     throw new Error(`压缩摘要生成失败：${err instanceof Error ? err.message : String(err)}`);

@@ -1,13 +1,19 @@
 // electron/src/main/compaction/prompt.ts
 //
-// 结构化摘要模板（spec §4.1，opencode 式中文化）：
+// 结构化摘要模板（spec §4.1，opencode 式中文化；2026-12-10 拆 system + user）：
 //   - 五节固定模板：目标 / 重要细节 / 工作状态（已完成·进行中·阻塞）/ 下一步 / 相关文件
 //   - 规则三条：terse 要点、保留精确路径/符号/命令/错误串、勿提及摘要过程本身
 //   - prior 滚动合并：<prior-summary> 包裹 + 合并指令三句（冲突以对话为准 /
 //     完成项搬家 / 用户指令与决策必须携带）
 //
+// 为什么拆两条消息：内网 WorkBuddy/CodeBuddy 系网关要求 messages 首条必须是
+// system（否则 400/11128），而原实现把全部内容塞进一条 user 消息。固定指令、
+// 模板、规则、合并指令进 system；对话与 prior 摘要（数据）进 user。
+//
 // 纯函数：零 DB/IPC 副作用；调用方负责把已序列化 conversation 字符串与
 // prior 摘要传入。失败/空响应由上游 llm.chat 的失败路径处理。
+
+import type { LLMMessage } from '../agent/llm-provider';
 
 /** prior 合并指令——三句固定措辞（spec §4.1 逐字） */
 const PRIOR_MERGE_INSTRUCTIONS = [
@@ -49,54 +55,53 @@ const RULES_BLOCK = [
 ].join('\n');
 
 /**
- * 构造压缩 LLM 请求 prompt。
+ * 构造压缩 LLM 请求消息。
  *
- * - 无 prior：直接包 conversation，附五节骨架 + 规则
- * - 有 prior：先包 prior，再包 conversation，附「合并指令三句」+ 规则
+ * - 恒返回 [system, user] 两条：首条 system 是内网网关的硬约束
+ * - system：助手身份 + 五节模板 + 写作规则 +（有 prior 时）滚动合并三句
+ * - user：<conversation> 包裹的对话；有 prior 时先放 <prior-summary>
  *
  * @param input.conversation 序列化好的对话（serializeMessages 产出）
  * @param input.previousSummary 上次压缩产出的结构化摘要；空/undefined 视为无 prior
  */
-export function buildCompactionPrompt(input: {
+export function buildCompactionMessages(input: {
   conversation: string;
   previousSummary?: string;
-}): string {
+}): LLMMessage[] {
   const { conversation, previousSummary } = input;
   const hasPrior = typeof previousSummary === 'string' && previousSummary.length > 0;
 
-  const header = hasPrior
-    ? buildPriorHeader(previousSummary)
-    : '请基于以下对话生成结构化摘要。\n';
-
-  return [
-    '你是结构化对话摘要助手。',
-    '',
-    header,
-    '<conversation>',
-    conversation,
-    '</conversation>',
-    '',
+  const systemParts: string[] = ['你是结构化对话摘要助手。', ''];
+  if (hasPrior) {
+    systemParts.push(
+      '下面是已有的摘要与新的对话片段，请滚动合并：',
+      '',
+      ...PRIOR_MERGE_INSTRUCTIONS,
+      '',
+    );
+  }
+  systemParts.push(
     '请按下方五节模板输出摘要：',
     '',
     SECTION_SKELETON,
     '',
     RULES_BLOCK,
-  ].join('\n');
-}
+  );
 
-/**
- * prior 模式头部：合并指令三句（spec §4.1 逐字）+ <prior-summary> 包裹。
- */
-function buildPriorHeader(previousSummary: string): string {
-  return [
-    '下面是已有的摘要与新的对话片段，请滚动合并：',
-    '',
-    ...PRIOR_MERGE_INSTRUCTIONS,
-    '',
-    '<prior-summary>',
-    previousSummary,
-    '</prior-summary>',
+  const userParts: string[] = [];
+  if (hasPrior) {
+    userParts.push('<prior-summary>', previousSummary, '</prior-summary>', '');
+  }
+  userParts.push(
+    '请基于以下对话生成结构化摘要。',
     '',
     '<conversation>',
-  ].join('\n');
+    conversation,
+    '</conversation>',
+  );
+
+  return [
+    { role: 'system', content: systemParts.join('\n') },
+    { role: 'user', content: userParts.join('\n') },
+  ];
 }
