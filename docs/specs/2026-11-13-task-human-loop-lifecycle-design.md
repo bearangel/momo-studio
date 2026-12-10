@@ -611,6 +611,7 @@ type TaskAnswerRes = { disposition: 'granted' | 'denied' | 'answered' | 'stale' 
 
 - `request_human` 调用后：写请求 → 结束当前回合（`final` 带 `waiting_human` 标记）；有任务时 run waiting_human，无任务时仅会话徽标。
 - 答复注入：内部 `sendUserMessage(systemKickoff:true)` 路径，`sender='system'`，正文【人工答复】+ 结构化答案；同一 run、新回合。
+  - 加注（2026-12-10，agent 唤醒可靠性修复）：「同一 run 开新回合」现由 `RouterService.routeHumanAnswer` 的排队 + 空闲叫起实现——目标队长忙时不再 steer 进正在结束的回合（那个回合不会再有下一轮 LLM 请求，steer 会丢），答复排队到回合结束的空闲边沿叫起新回合；有未闭合周期的会话保持既有合批 `user_note` 注入路径。见 `docs/specs/2026-12-10-agent-wake-reliability-design.md`。
 - 工具门：sandbox 的 pending 注册表改为 DB 请求；答复 resolve 挂起 Promise，原地重试。
 - turn reconciliation 文案更新：回合结束时若任务未提交/未失败，提示 agent 调用 `submit_task` / `fail_task` / `request_human`。
 
