@@ -180,6 +180,43 @@ describe('HumanRequestPanel — tool_gate 卡', () => {
     expect(screen.queryByRole('button', { name: '允许本次' })).not.toBeInTheDocument();
   });
 
+  it('db-pro 路径脚本 gate（payload 无 script 全文）→ 渲染连接、元数据与 SQL 头部', async () => {
+    const payload = JSON.stringify({
+      db: {
+        kind: 'script',
+        connection: 'erp_dev',
+        sql: [
+          '-- 脚本文件：scripts/a.sql（3.2 MB · sha256 1a2b3c4d5e6f）',
+          '-- 语句：2 · session×1 · insert×1',
+          "SET @__script_no = 'S1';",
+          'SELECT 1;',
+        ].join('\n'),
+        opClass: 'script',
+        scriptPath: '/abs/ws/scripts/a.sql',
+        workspaceDir: '/abs/ws',
+        scriptFilePath: 'scripts/a.sql',
+        scriptHash: 'a'.repeat(64),
+        scriptSize: 1234,
+        onError: 'abort',
+        summary: {},
+        scriptNo: 'S1',
+      },
+    });
+    listMock.mockResolvedValue([
+      makeRow({
+        id: 'req-db-path',
+        kind: 'tool_gate',
+        title: '脚本执行：a.sql · erp_dev · 2 语句',
+        payloadJson: payload,
+      }),
+    ]);
+    await mountPanel();
+
+    expect(screen.getByText(/script 写请求 · 连接 erp_dev/)).toBeInTheDocument();
+    expect(screen.getByText(/-- 脚本文件：scripts\/a\.sql/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '允许本次' })).toBeInTheDocument();
+  });
+
   it('允许本会话 → approve + text=scope:session 注记（答后重拉卡片消失）', async () => {
     const r = row();
     listMock.mockResolvedValueOnce([r]).mockResolvedValue([]);
