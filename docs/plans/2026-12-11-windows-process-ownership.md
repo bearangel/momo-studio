@@ -1059,9 +1059,10 @@ git commit -m "fix: Windows 回合收割改走归属引擎，不再无快照地 
 
 **Files:**
 - Modify: `electron/src/main/sandbox/win-process-ownership.ts`（追加 `WinProcessToolError`）
-- Modify: `electron/src/main/sandbox/process-registry.ts`（追加三个异步函数；`listRoundProcesses` 等原函数不动）
-- Modify: `electron/src/main/agent/agent-runner.ts:697-724`（`routeProcessOpToChild` 分派）
-- Modify: `electron/src/main/agent/tools/process-bridge.ts:29`（`BRIDGE_TIMEOUT_MS`）
+- Modify: `electron/src/main/sandbox/process-registry.ts`（追加三个异步函数、`__clearRegistryForTest` 同步清 `keptGroups`；`listRoundProcesses` 等原 POSIX 函数不动）
+- Modify: `electron/src/main/agent/agent-runner.ts:697-724`（`routeProcessOpToChild` 分派并将 `kill` 零击杀报错转成 `{ ok: false, error }`）
+- Modify: `electron/src/main/agent/tools/process-bridge.ts:29,42-45`（导出 `BRIDGE_TIMEOUT_MS = 30_000`，`ProcessKillPayload` 增可选 `error?: string`）
+- Modify: `electron/src/main/agent/tools/process-tools.ts:130-134`（部分击杀且带 `res.error` 时透出错误行）
 - Test: `electron/tests/sandbox/win-process-registry.test.ts`（追加）、`electron/tests/agent/process-bridge-timeout.test.ts`（新建）
 
 **Interfaces:**
@@ -1192,10 +1193,10 @@ Expected: FAIL（三个 `*Win` 函数未导出；`BRIDGE_TIMEOUT_MS` 仍是 1500
 
 - 三个函数需要快照时一律 `refresh({ fresh: true })`——工具是模型发起的即时查询，不能共用到一张开拍早于目标登记的在途快照（否则刚起的进程这一拍列不出来，被误报成「不属于本回合」）。
 - `listRoundProcessesWin`：`refresh({ fresh: true })`（失败抛 `WinProcessToolError('无法获取进程信息（…）')`）→ 对本回合登记的每个 pid 与本 workspace 的保留组各出一行（`members` 取归属结果里属于该根的存活进程，带命令行；保留组带 `kept: true` 与 `port`）→ 零成员的出清登记表 / 保留表并 `forgetRoot`。
-- `killRoundProcessWin`：按 `pgid` / `pid` / `port` 解析出授权的根（`pgid` 直接查登记表与保留表；`pid` 查归属；`port` 先查监听表再查归属）→ 根在归属结果里没有存活成员时不调 `killRoots`，直接出清登记（零击杀）；否则 `killRoots` → `killedGroups` 按「发出了击杀的根」计 → 击杀全部成功的根出清登记并 `forgetRoot`。快照或 `killRoots` 失败 → `{ killedGroups: 0, refused, error: '无法获取进程信息（…）' }`。授权口径与 POSIX 版一致：本回合登记 ∪ 同 workspace 保留组；不可归属的监听进程的拒绝文案见测试。
-- `keepRoundProcessWin`：`pgid` 路径不拍快照（与 POSIX 版相同）；`pid` / `port` 路径先 `refresh({ fresh: true })`。成功后登记表 → 保留表、`setKept(pid, true)`；上限与越权文案沿用 POSIX 版的现成字符串。
-- `routeProcessOpToChild`：三处改成 `winEngine() ? await xxxWin(…) : xxx(…)`。
-- `BRIDGE_TIMEOUT_MS = 30_000`。
+- `killRoundProcessWin`：按 `pgid` / `pid` / `port` 解析出授权的根（`pgid` 直接查登记表与保留表；`pid` 查归属；`port` 先查监听表再查归属；注意 `listeners === null` 报 `无法获取进程信息（端口监听信息不可用）`，目标行 `startMs === null` 或监听 pid 不在进程表且无其他授权监听匹配时报 `无法获取进程信息（…）` 而非「不属于本回合」）→ 根在归属结果里没有存活成员时不调 `killRoots`，直接出清登记（零击杀）；否则 `killRoots` → `killedGroups` 按「发出了击杀的根」计 → 击杀全部成功且按 R-P11 确认无「覆盖活后代的顶端目标回报 `gone`/`reused`」的根出清登记并 `forgetRoot`（未清完的根保留登记并带出 `error`）。快照或 `killRoots` 失败 → `{ killedGroups: 0, refused, error: '无法获取进程信息（…）' }`。授权口径与 POSIX 版一致：本回合登记 ∪ 同 workspace 保留组；不可归属的监听进程的拒绝文案见测试。
+- `keepRoundProcessWin`：`pgid` 路径不拍快照（与 POSIX 版相同）；`pid` / `port` 路径先 `refresh({ fresh: true })`（快照失败 / `listeners === null` / 目标行 `startMs === null` 返回 `{ ok: false, error: '无法获取进程信息（…）' }`）。成功后登记表 → 保留表、`setKept(pid, true)`；上限与越权文案沿用 POSIX 版的现成字符串。
+- `routeProcessOpToChild`：三处改成 `winEngine() ? await xxxWin(…) : xxx(…)`；`kill` 分支若 `res.error && res.killedGroups === 0` 则 `outcome = { ok: false, error: res.error }`（否则 `process-tools.ts` 会把报错吞成「已终止 0 个进程组」），部分击杀带 `res.error` 时透传给 `process-tools.ts` 输出错误行。
+- `export const BRIDGE_TIMEOUT_MS = 30_000`。`__clearRegistryForTest()` 同步 `keptGroups.clear()` 防单测跨用例污染。
 
 - [ ] **Step 4: 跑测试确认通过 + 变异证明**
 
@@ -1699,3 +1700,4 @@ git commit -m "docs: Windows 进程归属——设计加注、AGENTS 要点与�
 - 任务 3 派单前预检修订：①`WinProcessView.snapshot` 支持 `{ fresh?: boolean }` 使 `refresh({ fresh: true })` 在生产里真正绕过两层单飞；②订正击杀脚本草稿笔误（`$t.startMs`、单引号 JSON、`[long]` 键、`Get-Process` 空表防呆、`root` 归账）与 `parseKillResult` 说明矛盾（`skipped` 未动手杀，不计入 `killed`）；③并入任务 2 评审 Minor #3（`pickKillTargets` 核对父子因果）。
 - 任务 3 评审修订（R-P11）：①PS 5.1 多目标解析改 `@(('...' | ConvertFrom-Json))` 避开嵌套数组崩溃；②`sweep('boot')` 入口冻结初始根键集，避免误杀启动后新起命令；③`KillOutcome` 新增可选 `status?: 'gone' | 'reused' | 'kill'`，顶端目标覆盖活后代却回报 `gone` / `reused` 时引擎保留根与 `observed` 留给下拍（如 `winSweepTwice`）按 O4 补杀，同时 `SweepReport.killed` 对 `gone` / `reused` 计 0。
 - 任务 10 派单前修订：订正 `WinProcessView` / `createTaskKillKiller` 的 `shell: () => string` 签名与 60s 用例超时；补齐任务 1 评审与任务 3 评审要求的真机断言（原始 JSON / System pid 4 / 双 shell 计时与字节数 / 非 UTC 时区启动时刻比对 / 真实失败 stderr 无 CLIXML / PS 5.1 多目标混合击杀）。
+- 任务 6 派单前预检修订：①封堵 `killRoundProcessWin` 报错吞掉缺口：`routeProcessOpToChild` 对 `res.error && res.killedGroups === 0` 返回 `{ ok: false, error: res.error }`，`ProcessKillPayload` 与 `process-tools.ts` 补可选 `error` 行；②带入任务 1 评审指针（`startMs === null` / `listeners === null` / 监听表晚于进程表报「无法获取进程信息」而非「不属于本回合」）与任务 3 R-P11 指针（顶端覆盖活后代却 `gone`/`reused` 不 `forgetRoot`）；③`__clearRegistryForTest` 同步清空 `keptGroups` 防测试串台；④`BRIDGE_TIMEOUT_MS` 显式导出。
