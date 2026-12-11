@@ -97,8 +97,8 @@ type FailureCode = WinSnapshotError['code'];
  *   - 不用 -AsArray、三目、??、?.（都是 7 才有）。ConvertTo-Json 只有一个元素时会把数组折叠成
  *     单个对象——解析器两种形状都认，脚本不为此多绕
  *   - -Depth 4 显式给：5.1 的默认深度是 2，输出结构是「对象 → 数组 → 行对象 → 标量」
- *   - 哈希表键两侧都转成 [long]：PowerShell 哈希表按键的 .NET 类型比较，Win32_Process 的
- *     ProcessId 是 uint32、Get-Process 的 Id 是 int，不转会查不到
+ *   - 哈希表键两侧都转成 [long]：两侧原本是不同的 .NET 类型（Win32_Process 的 ProcessId 是
+ *     uint32、Get-Process 的 Id 是 int），哈希表按键判等，类型不统一不保证能查到
  *   - ([DateTimeOffset]$p.StartTime)：先转再调方法——StartTime 的 Kind 恒为本地时间，转成
  *     DateTimeOffset 再 ToUnixTimeMilliseconds 得到正确的 epoch 毫秒
  *
