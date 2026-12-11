@@ -16,9 +16,21 @@
 //
 // 本文件没有 mock：三个函数都是纯函数，入参是手搭的快照、根登记项与观测项。
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { runMigrations, closeDb } from '../../src/main/storage/db';
 import type { WinProcessRow, WinSnapshot } from '../../src/main/sandbox/win-process-view';
-import { attribute, pickKillTargets, refresh, rootKeyOf, IDENTITY_TOLERANCE_MS, CLOCK_SLACK_MS, type RootRecord, type ObservedRecord } from '../../src/main/sandbox/win-process-ownership';
+import { loadProcLedger, type ProcLedger } from '../../src/main/sandbox/proc-ledger';
+import type { KillTarget } from '../../src/main/sandbox/win-taskkill';
+import {
+  attribute, pickKillTargets, refresh, rootKeyOf, IDENTITY_TOLERANCE_MS, CLOCK_SLACK_MS,
+  OwnershipEngine, REAP_DEBOUNCE_MS, createDefaultOwnershipEngine,
+  type RootRecord, type ObservedRecord, type EngineDeps,
+} from '../../src/main/sandbox/win-process-ownership';
+
+// 只打桩日志出口：避免 createDefaultOwnershipEngine 用例跑迁移把 95 行 SQLite info 打进测试输出，
+// 顺便验证不传 deps.log 时的默认 logger 接线
+const { loggerInfo, loggerWarn } = vi.hoisted(() => ({ loggerInfo: vi.fn(), loggerWarn: vi.fn() }));
+vi.mock('../../src/main/logger', () => ({ logger: { info: loggerInfo, warn: loggerWarn } }));
 
 const row = (pid: number, ppid: number, startMs: number | null): WinProcessRow => ({ pid, ppid, startMs, name: `p${pid}.exe`, command: `cmd-${pid}` });
 const snap = (takenAt: number, rows: WinProcessRow[]): WinSnapshot => ({ takenAt, rows: new Map(rows.map((r) => [r.pid, r])), listeners: null });
@@ -648,6 +660,28 @@ describe('pickKillTargets（补充：并集、边界与升序）', () => {
     const a = given({ [K(100, 1000)]: [900, 500, 700] });
     expect(pickKillTargets(a, s, [K(100, 1000), K(100, 1000)])).toEqual([500, 700, 900]);
   });
+
+  it('父子因果核对（任务 2 评审 Minor #3 / R-P8 对齐）：闭包内有复用父 pid 的新进程时，旧子进程不得被跳过', () => {
+    // 600 是经 O4 找回的旧子进程（1200 启动，ppid = 500）；500 现在是复用同 pid 的新进程（5000 启动），同在闭包里。
+    // R-P8 树杀逐跳核对因果，杀 500 时不会走到 600——pickKillTargets 必须把 600 也选出来
+    const s = snap(9000, [row(500, 1, 5000), row(600, 500, 1200)]);
+    const a = given({ [K(100, 1000)]: [500, 600] });
+    expect(pickKillTargets(a, s, [K(100, 1000)])).toEqual([500, 600]);
+
+    // 端点核对：子进程恰好早于父进程 CLOCK_SLACK_MS → 满足因果，由父进程覆盖而跳过；再早 1ms → 单独入选
+    const sEdge = snap(9000, [
+      row(500, 1, 5000),
+      row(601, 500, 5000 - C),
+      row(602, 500, 5000 - C - 1),
+    ]);
+    const aEdge = given({ [K(100, 1000)]: [500, 601, 602] });
+    expect(pickKillTargets(aEdge, sEdge, [K(100, 1000)])).toEqual([500, 602]);
+
+    // 父进程启动时刻缺失（startMs = null）时核不了因果，同样不跳过子进程
+    const sNullParent = snap(9000, [row(500, 1, null), row(600, 500, 1200)]);
+    const aNullParent = given({ [K(100, 1000)]: [500, 600] });
+    expect(pickKillTargets(aNullParent, sNullParent, [K(100, 1000)])).toEqual([600]);
+  });
 });
 
 describe('refresh（补充：存活核对、观测表的增删与字段）', () => {
@@ -812,5 +846,526 @@ describe('纯函数：不改入参', () => {
     expect(observed).toEqual([obs(500, 100, 1100), obs(700, 600, 1200)]);
     expect(out.roots[0]).not.toBe(roots[0]);
     expect(out.observed[0]).not.toBe(observed[0]);
+  });
+});
+
+// ───────────────────────── 以下为任务 3：OwnershipEngine 行为锁 ─────────────────────────
+
+/** 假引擎依赖：脚本化快照、记录击杀、内存台账 */
+function mkDeps(first: WinSnapshot, opts: { killFails?: boolean } = {}) {
+  const store: { ledger: ProcLedger } = { ledger: { version: 1, roots: [], observed: [] } };
+  const kill = vi.fn(async (targets: readonly KillTarget[]) => targets.map((t) => ({ pid: t.pid, ok: !opts.killFails, ...(opts.killFails ? { error: '拒绝访问' } : {}) })));
+  const logs: Array<{ level: string; message: string; meta: Record<string, unknown> }> = [];
+  let next: Promise<WinSnapshot> = Promise.resolve(first);
+  const deps: EngineDeps = {
+    view: { snapshot: () => next },
+    ledger: { load: () => structuredClone(store.ledger), save: (l) => { store.ledger = structuredClone(l); } },
+    kill,
+    reapDebounceMs: 10,
+    log: (level, message, meta) => { logs.push({ level, message, meta }); },
+  };
+  return { deps, kill, logs, store, setNext: (s: WinSnapshot | Error) => { next = s instanceof Error ? Promise.reject(s) : Promise.resolve(s); } };
+}
+const deadRootCase = () => ({ root: root(100, 1000, { exitedAt: 1500 }), snap: snap(9000, [row(500, 100, 1200)]) });
+const flush = (ms = 60) => new Promise((r) => setTimeout(r, ms));
+
+describe('OwnershipEngine', () => {
+  it('register 即落盘（崩溃后下次启动能凭台账回收，Review Focus 5）；markExited 更新退出时刻并落盘', () => {
+    const { deps } = mkDeps(snap(9000, []));
+    const e = new OwnershipEngine(deps);
+    e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+    expect(deps.ledger.load().roots.map((r) => [r.pid, r.exitedAt])).toEqual([[100, null]]);
+    e.markExited(100, 1500);
+    expect(deps.ledger.load().roots[0]?.exitedAt).toBe(1500);
+    expect(e.keyOfPid(100)).toBe(K(100, 1000));
+  });
+
+  it('refresh 单飞：并发两次只拍一次；失败后不缓存', async () => {
+    const { deps, setNext } = mkDeps(snap(9000, [row(100, 1, 1000)]));
+    const e = new OwnershipEngine(deps);
+    const spy = vi.spyOn(deps.view, 'snapshot');
+    await Promise.all([e.refresh(), e.refresh()]);
+    expect(spy).toHaveBeenCalledTimes(1);
+    setNext(new Error('PowerShell 不可用'));
+    await expect(e.refresh()).rejects.toThrow('PowerShell 不可用');
+    setNext(snap(9000, []));
+    await expect(e.refresh()).resolves.toBeDefined();
+  });
+
+  it("refresh({ fresh: true }) 不复用在途快照——工具每次都看新拍的一张", async () => {
+    const { deps } = mkDeps(snap(9000, []));
+    const e = new OwnershipEngine(deps);
+    const spy = vi.spyOn(deps.view, 'snapshot');
+    await Promise.all([e.refresh(), e.refresh({ fresh: true })]);
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it("sweep：范围内有根登记晚于这张快照的开拍时刻 → 再拍一张，新根这一拍就能被认出并回收", async () => {
+    // 第一张 9000 开拍，根 300 于 9500 才登记，里面没有它；第二张 9900 才看得到
+    const first = snap(9000, [row(100, 1, 1000)]);
+    const second = snap(9900, [row(100, 1, 1000), row(300, 1, 9500)]);
+    const { deps, kill } = mkDeps(first);
+    vi.spyOn(deps.view, 'snapshot').mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+    const e = new OwnershipEngine(deps);
+    e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+    e.register({ pid: 300, spawnedAt: 9500, streamSessionId: 's1' });
+    expect(await e.sweep('quit')).toMatchObject({ attributed: 2, killed: 2, failed: 0 });
+    expect(kill).toHaveBeenCalledWith([{ pid: 100, startMs: 1000 }, { pid: 300, startMs: 9500 }]);
+    expect(deps.ledger.load().roots).toEqual([]);
+  });
+
+  it('sweep：快照失败时不击杀，根与观测项留在台账，报告带 error', async () => {
+    const { deps, kill, setNext } = mkDeps(snap(9000, []));
+    const e = new OwnershipEngine(deps);
+    e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+    e.markExited(100, 1500);
+    setNext(new Error('超时'));
+    const r = await e.sweep('boot');
+    expect(r).toMatchObject({ reason: 'boot', killed: 0, failed: 0 });
+    expect(r.error).toContain('超时');
+    expect(kill).not.toHaveBeenCalled();
+    expect(deps.ledger.load().roots.map((x) => x.pid)).toEqual([100]);
+  });
+
+  it('sweep：击杀目标带着身份（pid + 启动时刻）；成功 → 根与观测项出清；失败 → 根留在台账，failed 计数', async () => {
+    const ok = mkDeps(deadRootCase().snap);
+    const e1 = new OwnershipEngine(ok.deps);
+    e1.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+    e1.markExited(100, 1500);
+    expect(await e1.sweep('quit')).toMatchObject({ roots: 1, attributed: 1, killed: 1, failed: 0 });
+    expect(ok.kill).toHaveBeenCalledWith([{ pid: 500, startMs: 1200 }]);
+    expect(ok.deps.ledger.load()).toEqual({ version: 1, roots: [], observed: [] });
+
+    const bad = mkDeps(deadRootCase().snap, { killFails: true });
+    const e2 = new OwnershipEngine(bad.deps);
+    e2.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+    e2.markExited(100, 1500);
+    expect(await e2.sweep('quit')).toMatchObject({ killed: 0, failed: 1 });
+    expect(bad.deps.ledger.load().roots.map((x) => x.pid)).toEqual([100]);
+    expect(bad.deps.ledger.load().observed.map((x) => x.pid)).toEqual([500]);
+  });
+
+  it('sweep 日志只含 pid、镜像名与计数，不含命令行（D15）', async () => {
+    const base = deadRootCase().snap;
+    const secret = { ...base, rows: new Map([[500, { ...row(500, 100, 1200), command: 'SECRET-PASSWORD-XYZ' }]]) };
+    const { deps, logs } = mkDeps(secret);
+    const e = new OwnershipEngine(deps);
+    e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+    e.markExited(100, 1500);
+    await e.sweep('quit');
+    const line = logs.find((l) => l.message === 'win-process-sweep');
+    expect(line).toBeDefined();
+    expect(JSON.stringify(line?.meta)).not.toContain('SECRET-PASSWORD-XYZ');
+    expect(Object.keys(line?.meta ?? {}).sort()).toEqual(['attributed', 'error', 'failed', 'killed', 'ms', 'reason', 'roots']);
+  });
+
+  it('reapRound：本回合没有未保留的根时不拍快照；有则防抖后只清本回合的根，别的回合与保留的根不动', async () => {
+    const { deps, kill } = mkDeps(snap(9000, [row(100, 1, 1000), row(200, 1, 1000), row(300, 1, 1000)]));
+    const e = new OwnershipEngine(deps);
+    const spy = vi.spyOn(deps.view, 'snapshot');
+    e.reapRound('none');
+    await flush();
+    expect(spy).not.toHaveBeenCalled();
+
+    e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });   // 本回合、未保留
+    e.register({ pid: 200, spawnedAt: 1000, streamSessionId: 's2' });   // 别的回合
+    e.register({ pid: 300, spawnedAt: 1000, streamSessionId: 's1' });   // 本回合、保留
+    e.setKept(300, true);
+    e.reapRound('s1');
+    await flush();
+    expect(kill).toHaveBeenCalledTimes(1);
+    expect(kill.mock.calls[0]?.[0]).toEqual([{ pid: 100, startMs: 1000 }]);
+    expect(deps.ledger.load().roots.map((x) => x.pid).sort()).toEqual([200, 300]);
+  });
+
+  it('boot 清扫从台账恢复：上一轮登记的根与观测项能被认出并清除', async () => {
+    const first = mkDeps(snap(9000, [row(500, 100, 1200), row(700, 500, 2000)]));
+    const a = new OwnershipEngine(first.deps);
+    a.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+    a.markExited(100, 1500);
+    await a.refresh();                         // 见过 500 与 700，写进台账
+    const persisted = first.deps.ledger.load();
+    expect(persisted.observed.map((o) => o.pid).sort()).toEqual([500, 700]);
+
+    const second = mkDeps(snap(60000, [row(700, 500, 2000)]));   // 500 已退出，链断
+    // 注：任务书原稿写 `second.deps.ledger.load = () => structuredClone(persisted)` 会令后续 save 后的
+    // load() 永远返回旧常量 persisted；按 mkDeps 预留的 store 槽位写入，使 save→load 真实回环
+    second.store.ledger = structuredClone(persisted);
+    const b = new OwnershipEngine(second.deps);
+    expect(await b.sweep('boot')).toMatchObject({ killed: 1 });
+    expect(second.kill).toHaveBeenCalledWith([{ pid: 700, startMs: 2000 }]);
+    expect(second.deps.ledger.load().roots).toEqual([]);
+  });
+});
+
+// ───────────────────────── 以下为任务 3 补充：边界、并发时序与默认工厂 ─────────────────────────
+
+describe('OwnershipEngine（补充：根操作、并发乱序快照、结算边界与默认工厂）', () => {
+  it('常量与基本查询：REAP_DEBOUNCE_MS = 500；spawnCalledAt 缺省 null；未知 pid 操作返回 false 不落盘', () => {
+    expect(REAP_DEBOUNCE_MS).toBe(500);
+    const { deps } = mkDeps(snap(9000, []));
+    const saveSpy = vi.spyOn(deps.ledger, 'save');
+    const e = new OwnershipEngine(deps);
+
+    expect(e.hasRoots()).toBe(false);
+    expect(e.keyOfPid(100)).toBeNull();
+    expect(e.rootsOfStream('s1')).toEqual([]);
+    expect(e.markExited(100, 1500)).toBe(false);
+    expect(e.setKept(100, true)).toBe(false);
+    e.forgetRoot(100);
+    expect(saveSpy).not.toHaveBeenCalled();
+
+    e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+    expect(e.hasRoots()).toBe(true);
+    expect(deps.ledger.load().roots[0]?.spawnCalledAt).toBeNull();
+
+    // rootsOfStream 返回副本，修改不影响内部状态
+    const listed = e.rootsOfStream('s1');
+    expect(listed).toHaveLength(1);
+    listed[0]!.kept = true;
+    expect(e.rootsOfStream('s1')[0]?.kept).toBe(false);
+  });
+
+  it('同 pid 双根：keyOfPid / markExited / setKept / forgetRoot 都命中最新的根，不伤旧根与旧根观测项', async () => {
+    const { deps, store } = mkDeps(snap(9000, []));
+    store.ledger = {
+      version: 1,
+      roots: [
+        root(100, 1000, { exitedAt: 1500, streamSessionId: 's1' }),
+        root(100, 3000, { streamSessionId: 's2' }),
+      ],
+      observed: [
+        obs(500, 100, 1200, 100, 1000),
+        obs(600, 100, 3200, 100, 3000),
+      ],
+    };
+    const e = new OwnershipEngine(deps);
+    expect(e.keyOfPid(100)).toBe(K(100, 3000));
+    expect(e.markExited(100, 3500)).toBe(true);
+    expect(e.setKept(100, true)).toBe(true);
+    const afterUpdate = deps.ledger.load().roots;
+    expect(afterUpdate.find((r) => r.spawnedAt === 1000)).toMatchObject({ exitedAt: 1500, kept: false });
+    expect(afterUpdate.find((r) => r.spawnedAt === 3000)).toMatchObject({ exitedAt: 3500, kept: true });
+
+    // forgetRoot 只移出最新的根（100:3000）及其观测项（600）
+    e.forgetRoot(100);
+    expect(e.keyOfPid(100)).toBe(K(100, 1000));
+    expect(deps.ledger.load().roots.map((r) => K(r.pid, r.spawnedAt))).toEqual([K(100, 1000)]);
+    expect(deps.ledger.load().observed.map((o) => o.pid)).toEqual([500]);
+  });
+
+  it('refresh({ fresh: true }) 把 opts 透传给 deps.view.snapshot', async () => {
+    const { deps } = mkDeps(snap(9000, []));
+    const spy = vi.spyOn(deps.view, 'snapshot');
+    const e = new OwnershipEngine(deps);
+    await e.refresh({ fresh: true });
+    expect(spy).toHaveBeenCalledWith({ fresh: true });
+  });
+
+  it('并发乱序快照：较晚开拍先返回、较早开拍后返回 → 较早快照不倒退状态与 lastSeenAt，只在当前状态上算归属返回', async () => {
+    let releaseEarly!: (s: WinSnapshot) => void;
+    let releaseLate!: (s: WinSnapshot) => void;
+    const earlyPromise = new Promise<WinSnapshot>((r) => { releaseEarly = r; });
+    const latePromise = new Promise<WinSnapshot>((r) => { releaseLate = r; });
+
+    const { deps } = mkDeps(snap(0, []));
+    vi.spyOn(deps.view, 'snapshot')
+      .mockReturnValueOnce(earlyPromise)
+      .mockReturnValueOnce(latePromise);
+
+    const e = new OwnershipEngine(deps);
+    e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+
+    const pEarly = e.refresh();
+    const pLate = e.refresh({ fresh: true });
+
+    // 较晚开拍（takenAt = 10000，含进程 100 与 500）先回来
+    releaseLate(snap(10000, [row(100, 1, 1000), row(500, 100, 1200)]));
+    const lateRes = await pLate;
+    expect(lateRes.snapshot.takenAt).toBe(10000);
+    expect(deps.ledger.load().roots[0]?.lastSeenAt).toBe(10000);
+    expect(deps.ledger.load().observed.map((o) => o.pid).sort()).toEqual([100, 500]);
+
+    // 较早开拍（takenAt = 8000，只含进程 100、不含 500）后回来 → 不得把 lastSeenAt 倒退成 8000 或删掉 500
+    releaseEarly(snap(8000, [row(100, 1, 1000)]));
+    const earlyRes = await pEarly;
+    expect(earlyRes.snapshot.takenAt).toBe(8000);
+    expect(earlyRes.attribution.rootOf.get(100)).toBe(K(100, 1000));
+    expect(deps.ledger.load().roots[0]?.lastSeenAt).toBe(10000);
+    expect(deps.ledger.load().observed.map((o) => o.pid).sort()).toEqual([100, 500]);
+  });
+
+  it('refresh await 期间新 register / markExited / setKept 的变更不被旧副本覆盖', async () => {
+    let release!: (s: WinSnapshot) => void;
+    const gate = new Promise<WinSnapshot>((r) => { release = r; });
+    const { deps } = mkDeps(snap(0, []));
+    vi.spyOn(deps.view, 'snapshot').mockReturnValueOnce(gate);
+
+    const e = new OwnershipEngine(deps);
+    e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+    const p = e.refresh();
+
+    // 在途期间发生变更
+    e.register({ pid: 200, spawnedAt: 2000, streamSessionId: 's2' });
+    e.markExited(100, 1500);
+    e.setKept(200, true);
+
+    release(snap(9000, [row(100, 1, 1000), row(200, 1, 2000)]));
+    await p;
+    const saved = deps.ledger.load().roots;
+    expect(saved).toHaveLength(2);
+    expect(saved.find((r) => r.pid === 100)).toMatchObject({ exitedAt: 1500, lastSeenAt: 9000 });
+    expect(saved.find((r) => r.pid === 200)).toMatchObject({ kept: true, lastSeenAt: 9000 });
+  });
+
+  it('sweep 结算按 RootKey：只清同 pid 的旧根时，绝不误删同 pid 的新根及其观测项', async () => {
+    const s = snap(9000, [row(500, 100, 1200), row(100, 1, 3000), row(600, 100, 3200)]);
+    const { deps, kill } = mkDeps(s);
+    const e = new OwnershipEngine(deps);
+    e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+    e.markExited(100, 1500);
+    e.register({ pid: 100, spawnedAt: 3000, streamSessionId: 's2' });
+
+    const r = await e.sweep('kill', [K(100, 1000)]);
+    expect(r).toMatchObject({ roots: 1, attributed: 1, killed: 1, failed: 0 });
+    expect(kill).toHaveBeenCalledWith([{ pid: 500, startMs: 1200 }]);
+    // 旧根 100:1000 与它的观测项 500 出清；新根 100:3000 与它的观测项 100 / 600 都在
+    expect(deps.ledger.load().roots.map((x) => K(x.pid, x.spawnedAt))).toEqual([K(100, 3000)]);
+    expect(deps.ledger.load().observed.map((o) => o.pid).sort()).toEqual([100, 600]);
+  });
+
+  it('sweep：两拍之后依然 spawnedAt > snapshot.takenAt 的新根未参与判定，留在台账不得误删', async () => {
+    const first = snap(9000, [row(100, 1, 1000)]);
+    const second = snap(9200, [row(100, 1, 1000)]);
+    const { deps, kill } = mkDeps(first);
+    const spy = vi.spyOn(deps.view, 'snapshot').mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+
+    const e = new OwnershipEngine(deps);
+    e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+    e.register({ pid: 300, spawnedAt: 9500, streamSessionId: 's1' });   // 晚于第二次开拍（9200）
+
+    const r = await e.sweep('quit');
+    expect(spy).toHaveBeenCalledTimes(2);                              // 至多两拍
+    expect(r).toMatchObject({ roots: 1, attributed: 1, killed: 1, failed: 0 });
+    expect(kill).toHaveBeenCalledWith([{ pid: 100, startMs: 1000 }]);
+    // 新根 300 未参与判定，必须留在台账
+    expect(deps.ledger.load().roots.map((x) => K(x.pid, x.spawnedAt))).toEqual([K(300, 9500)]);
+  });
+
+  it('sweep：父子嵌套根都在本批范围内，父根目标击杀失败时，被其覆盖的子根同样保留在台账', async () => {
+    // 根 A (pid 100) 成员 [100]；根 B (pid 500, ppid 100) 成员 [500, 600]
+    // 一起清扫时 pickKillTargets 只选 [100] 覆盖两个根的全部成员
+    const s = snap(9000, [row(100, 1, 1000), row(500, 100, 1100), row(600, 500, 1200)]);
+    const bad = mkDeps(s, { killFails: true });
+    const e1 = new OwnershipEngine(bad.deps);
+    e1.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+    e1.register({ pid: 500, spawnedAt: 1100, streamSessionId: 's2' });
+
+    const rFail = await e1.sweep('quit');
+    expect(bad.kill).toHaveBeenCalledWith([{ pid: 100, startMs: 1000 }]);
+    expect(rFail).toMatchObject({ roots: 2, attributed: 3, killed: 0, failed: 1 });
+    expect(bad.deps.ledger.load().roots.map((x) => x.pid).sort()).toEqual([100, 500]);
+
+    // 成功时两个根一并出清
+    const ok = mkDeps(s);
+    const e2 = new OwnershipEngine(ok.deps);
+    e2.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+    e2.register({ pid: 500, spawnedAt: 1100, streamSessionId: 's2' });
+    const rOk = await e2.sweep('quit');
+    expect(rOk).toMatchObject({ roots: 2, attributed: 3, killed: 1, failed: 0 });
+    expect(ok.deps.ledger.load()).toEqual({ version: 1, roots: [], observed: [] });
+  });
+
+  it('sweep：boot 清扫结束后若已无根，连同残留孤立观测项一并清成空台账', async () => {
+    const { deps, store } = mkDeps(snap(9000, []));
+    store.ledger = {
+      version: 1,
+      roots: [root(100, 1000, { exitedAt: 1500 })],
+      observed: [obs(999, 1, 100, 888, 1)], // 指向不在 roots 里的旧观测项
+    };
+    const e = new OwnershipEngine(deps);
+    await e.sweep('boot');
+    expect(deps.ledger.load()).toEqual({ version: 1, roots: [], observed: [] });
+  });
+
+  it('reapRound：全局清扫（quit / boot）期间取消既有防抖计时器，且新 reapRound 为 no-op；结束后恢复', async () => {
+    vi.useFakeTimers();
+    try {
+      let releaseQuit!: (s: WinSnapshot) => void;
+      const quitSnap = new Promise<WinSnapshot>((r) => { releaseQuit = r; });
+      const finalSnap = snap(9000, [row(100, 1, 1000), row(200, 1, 1000), row(300, 1, 1000)]);
+      const { deps, kill, logs } = mkDeps(finalSnap);
+      vi.spyOn(deps.view, 'snapshot')
+        .mockReturnValueOnce(quitSnap)
+        .mockResolvedValue(finalSnap);
+
+      const e = new OwnershipEngine({ ...deps, reapDebounceMs: 100 });
+      e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+      // 先排一个回合收割防抖
+      e.reapRound('s1');
+
+      // 防抖还没到点就发起全局 quit 清扫 → 必须取消待跑防抖
+      const pQuit = e.sweep('quit');
+      // 全局清扫进行中再登记新根并调 reapRound → 应为 no-op
+      e.register({ pid: 200, spawnedAt: 1000, streamSessionId: 's2' });
+      e.reapRound('s2');
+
+      // 推进时间远超防抖期：期间绝不触发 round-end
+      await vi.advanceTimersByTimeAsync(500);
+      expect(logs.some((l) => l.meta.reason === 'round-end')).toBe(false);
+
+      releaseQuit(finalSnap);
+      await pQuit;
+      expect(logs.some((l) => l.meta.reason === 'round-end')).toBe(false);
+
+      // 全局清扫结束后，新的 reapRound 恢复生效
+      e.register({ pid: 300, spawnedAt: 1000, streamSessionId: 's3' });
+      e.reapRound('s3');
+      await vi.advanceTimersByTimeAsync(150);
+      expect(logs.some((l) => l.meta.reason === 'round-end')).toBe(true);
+      expect(kill.mock.calls.some(([ts]) => ts.some((t) => t.pid === 300))).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reapRound：防抖期内多次调用合并成一次清扫', async () => {
+    vi.useFakeTimers();
+    try {
+      const { deps, kill, logs } = mkDeps(snap(9000, [row(100, 1, 1000), row(200, 1, 1000)]));
+      const e = new OwnershipEngine({ ...deps, reapDebounceMs: 100 });
+      e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+      e.register({ pid: 200, spawnedAt: 1000, streamSessionId: 's2' });
+
+      e.reapRound('s1');
+      await vi.advanceTimersByTimeAsync(50);
+      e.reapRound('s2');
+      await vi.advanceTimersByTimeAsync(150);
+
+      expect(kill).toHaveBeenCalledTimes(1);
+      expect(kill).toHaveBeenCalledWith([
+        { pid: 100, startMs: 1000 },
+        { pid: 200, startMs: 1000 },
+      ]);
+      expect(logs.filter((l) => l.meta.reason === 'round-end')).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('killRoots：已有最近一次 refresh 时直接复用不再拍快照；尚无快照时先自动 refresh', async () => {
+    const s = snap(9000, [row(500, 100, 1200)]);
+    const { deps, kill } = mkDeps(s);
+    const spy = vi.spyOn(deps.view, 'snapshot');
+    const e = new OwnershipEngine(deps);
+    e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+    e.markExited(100, 1500);
+
+    // 尚无快照 → 自动 refresh 一次
+    const r1 = await e.killRoots([K(100, 1000)]);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(r1).toEqual({
+      targets: [{ pid: 500, startMs: 1200 }],
+      outcomes: [{ pid: 500, ok: true }],
+    });
+
+    // 已有最近一次 refresh → 直接复用，不再拍快照
+    const r2 = await e.killRoots([K(100, 1000)]);
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(r2.targets).toEqual([{ pid: 500, startMs: 1200 }]);
+    expect(kill).toHaveBeenCalledTimes(2);
+
+    // 零成员不调 kill
+    const rEmpty = await e.killRoots([K(999, 1)]);
+    expect(rEmpty).toEqual({ targets: [], outcomes: [] });
+    expect(kill).toHaveBeenCalledTimes(2);
+  });
+
+  it('reapRound：防抖期内或快照在途期间某根被 setKept(true) 保留，均不误杀该根', async () => {
+    vi.useFakeTimers();
+    try {
+      const { deps, kill } = mkDeps(snap(9000, [row(100, 1, 1000)]));
+      const spy = vi.spyOn(deps.view, 'snapshot');
+      const e = new OwnershipEngine({ ...deps, reapDebounceMs: 100 });
+      e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+      e.reapRound('s1');
+      // 场景 1：防抖到期前被 process_keep 保留
+      e.setKept(100, true);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(spy).not.toHaveBeenCalled();
+      expect(kill).not.toHaveBeenCalled();
+      expect(deps.ledger.load().roots.map((r) => [r.pid, r.kept])).toEqual([[100, true]]);
+
+      // 场景 2：防抖已到期、快照在途期间被 process_keep 保留 → 快照回来后绝不击杀
+      let releaseSnap!: (s: WinSnapshot) => void;
+      const inFlightSnap = new Promise<WinSnapshot>((r) => { releaseSnap = r; });
+      const d2 = mkDeps(snap(9000, []));
+      vi.spyOn(d2.deps.view, 'snapshot').mockReturnValueOnce(inFlightSnap);
+      const e2 = new OwnershipEngine({ ...d2.deps, reapDebounceMs: 100 });
+      e2.register({ pid: 200, spawnedAt: 1000, streamSessionId: 's2' });
+      e2.reapRound('s2');
+      await vi.advanceTimersByTimeAsync(120);
+      e2.setKept(200, true);
+      releaseSnap(snap(9000, [row(200, 1, 1000)]));
+      await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(10);
+      expect(d2.kill).not.toHaveBeenCalled();
+      expect(d2.deps.ledger.load().roots.map((r) => [r.pid, r.kept])).toEqual([[200, true]]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('sweep：空范围不拍快照；kill 抛异常时兜底返回失败报告且保留根', async () => {
+    const { deps } = mkDeps(snap(9000, [row(100, 1, 1000)]));
+    const snapSpy = vi.spyOn(deps.view, 'snapshot');
+    const eEmpty = new OwnershipEngine(deps);
+    expect(await eEmpty.sweep('boot')).toMatchObject({ reason: 'boot', roots: 0, attributed: 0, killed: 0, failed: 0 });
+    expect(snapSpy).not.toHaveBeenCalled();
+
+    const throwing = mkDeps(snap(9000, [row(100, 1, 1000)]));
+    throwing.deps.kill = async () => { throw new Error('杀进程异常'); };
+    const eThrow = new OwnershipEngine(throwing.deps);
+    eThrow.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+    const r = await eThrow.sweep('quit');
+    expect(r).toMatchObject({ reason: 'quit', roots: 1, attributed: 1, killed: 0, failed: 1 });
+    expect(r.error).toContain('杀进程异常');
+    expect(throwing.deps.ledger.load().roots.map((x) => x.pid)).toEqual([100]);
+  });
+
+  it('不传 deps.log 时默认接到 logger.info / logger.warn（生产接线）', async () => {
+    loggerInfo.mockClear();
+    loggerWarn.mockClear();
+    const { deps, setNext } = mkDeps(snap(9000, [row(100, 1, 1000)]));
+    const noLogDeps: EngineDeps = { view: deps.view, ledger: deps.ledger, kill: deps.kill };
+    const e = new OwnershipEngine(noLogDeps);
+    e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+    await e.sweep('quit');
+    expect(loggerInfo).toHaveBeenCalledWith(
+      'win-process-sweep',
+      expect.objectContaining({ reason: 'quit', roots: 1, killed: 1, failed: 0, error: undefined }),
+    );
+    e.register({ pid: 200, spawnedAt: 2000, streamSessionId: 's2' });
+    setNext(new Error('快照挂了'));
+    await e.sweep('boot');
+    expect(loggerWarn).toHaveBeenCalledWith(
+      'win-process-sweep',
+      expect.objectContaining({ reason: 'boot', roots: 1, killed: 0, failed: 0, error: '快照挂了' }),
+    );
+  });
+
+  it('createDefaultOwnershipEngine 接线真实 kv 台账，构造与登记落盘正常', () => {
+    runMigrations();
+    try {
+      const engine = createDefaultOwnershipEngine();
+      expect(engine).toBeInstanceOf(OwnershipEngine);
+      expect(engine.hasRoots()).toBe(false);
+      engine.register({ pid: 4242, spawnedAt: 1000, spawnCalledAt: 990, streamSessionId: 's-default' });
+      expect(loadProcLedger().roots).toEqual([
+        { pid: 4242, spawnCalledAt: 990, spawnedAt: 1000, exitedAt: null, lastSeenAt: null, streamSessionId: 's-default', kept: false },
+      ]);
+    } finally {
+      closeDb();
+    }
   });
 });

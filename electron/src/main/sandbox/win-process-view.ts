@@ -240,9 +240,10 @@ const defaultWarn: SnapshotWarn = (message, meta) => {
 
 /**
  * 进程快照的拍摄入口。
- * snapshot() 单飞：同一时刻的并发请求共用一次 PowerShell 调用，拿到同一份快照；拍摄结束后
- * 在途标记清掉——成败都不缓存。失败 reject WinSnapshotError，并经 warn 告警；连续失败只告警
- * 第一次，成功后复位（设计 §5.9）。
+ * snapshot() 默认单飞：同一时刻的并发请求共用一次 PowerShell 调用，拿到同一份快照；拍摄结束后
+ * 在途标记清掉——成败都不缓存。传 `{ fresh: true }` 时绕过单飞直接另起一张，既不复用也不覆盖
+ * 正在进行中的在途快照（供进程工具与 sweep 二次复拍使用）。失败 reject WinSnapshotError，
+ * 并经 warn 告警；连续失败只告警第一次，成功后复位（设计 §5.9）。
  */
 export class WinProcessView {
   private readonly run: SnapshotRunner;
@@ -260,7 +261,8 @@ export class WinProcessView {
     this.warn = opts.warn ?? defaultWarn;
   }
 
-  snapshot(): Promise<WinSnapshot> {
+  snapshot(opts?: { fresh?: boolean }): Promise<WinSnapshot> {
+    if (opts?.fresh === true) return this.take();
     if (this.inFlight === null) {
       // 存下的、返回的都是 finally 派生出来的那一个：拒绝由调用方处理，不另挂分支（那会变成未处理拒绝）
       this.inFlight = this.take().finally(() => {

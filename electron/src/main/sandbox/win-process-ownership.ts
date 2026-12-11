@@ -1,11 +1,15 @@
 // electron/src/main/sandbox/win-process-ownership.ts
 //
-// Windows 进程归属判定（设计 docs/specs/2026-12-11-windows-process-ownership-design.md §5.3 / §5.4 / §5.5）。
+// Windows 进程归属判定与归属引擎（设计 docs/specs/2026-12-11-windows-process-ownership-design.md §5.3–§5.6 / §5.9）。
 //
 // 取舍一句话：「以登记的 shell 为根，按父 pid 链加创建时刻认后代——判不出就不认」。
 //
-// 这里是纯函数部分：类型、常量与四个函数，全部在一份快照上现算——不持有状态、不读时钟、
-// 不改入参。平台无关：不读 process.platform，macOS 上的单测与 Windows 真机走同一段代码。
+// 本文件分两部分：
+//   1) 纯函数部分：类型、常量与四个函数（rootKeyOf / attribute / pickKillTargets / refresh），
+//      全部在一份快照上现算——不持有状态、不读时钟、不改入参；
+//   2) 引擎与默认工厂（OwnershipEngine / createDefaultOwnershipEngine）：持有根登记表、观测表、
+//      kv 台账持久化、单飞快照刷新、回合防抖收割与全局清扫（quit / boot）。
+// 平台无关：不读 process.platform，macOS 上的单测与 Windows 真机走同一段代码。
 //
 // 六条规则（记号：根 S、快照行 P；T = IDENTITY_TOLERANCE_MS，C = CLOCK_SLACK_MS；窗口两端都含端点）：
 //   O1 活根       快照里有同一 pid 的行，且 P.startMs ∈ [下侧, S.spawnedAt + C] → 根自己的那一行属于根
@@ -50,9 +54,18 @@
 // 时刻口径：snapshot.takenAt 是开拍时刻——既当作「最近一次见到」写进 lastSeenAt（它是 O5 的上界，
 // 取早只会收紧上界），也是归属前提的门槛（上面的 R-P7）；没有「到期」类规则。
 //
-// 模块边界：主进程专属（与 win-process-view 同一条约束），不得进入 runtime 子进程的静态
-// import 图；对 win-process-view 只有类型依赖。
-import type { WinProcessRow, WinSnapshot } from './win-process-view';
+// 模块边界：主进程专属（与 win-process-view / proc-ledger / win-taskkill 同一条约束），不得进入 runtime
+// 子进程的静态 import 图。
+import { logger } from '../logger';
+import { getSandboxState } from './index';
+import {
+  WinProcessView,
+  defaultSnapshotRunner,
+  type WinProcessRow,
+  type WinSnapshot,
+} from './win-process-view';
+import { loadProcLedger, saveProcLedger, type ProcLedger } from './proc-ledger';
+import { createTaskKillKiller, type KillOutcome, type KillTarget } from './win-taskkill';
 
 /** 根登记项：agent 启动的每一条命令的 shell 进程（设计 §5.3） */
 export interface RootRecord {
@@ -379,10 +392,15 @@ export function pickKillTargets(attribution: Attribution, snapshot: WinSnapshot,
   }
   const targets: number[] = [];
   for (const pid of closure) {
-    // 成员不在快照里就核不了父进程——不选（判不出就不杀）
+    // 成员不在快照里或读不到启动时刻就核不了身份与父子因果——不选（判不出就不杀）
     const row = snapshot.rows.get(pid);
-    if (row === undefined) continue;
-    if (row.ppid !== pid && closure.has(row.ppid)) continue;
+    if (row === undefined || !hasStartTime(row)) continue;
+    if (row.ppid !== pid && closure.has(row.ppid)) {
+      // 与 R-P8 逐跳核对因果的树杀对齐：只有父进程启动时刻读得到且满足因果下界时，
+      // 杀父进程才会覆盖本进程；否则父 pid 可能是复用后的新进程，本进程必须单独入选
+      const parent = snapshot.rows.get(row.ppid);
+      if (parent !== undefined && hasStartTime(parent) && isLiveChild(row, parent)) continue;
+    }
     targets.push(pid);
   }
   return targets.sort((a, b) => a - b);
@@ -448,4 +466,501 @@ export function refresh(
 function ownsOwnRow(index: RowIndex, root: RootRecord, attribution: Attribution): boolean {
   if (!participatesIn(index, root) || aliveRowOf(index.rows, root) === null) return false;
   return attribution.rootOf.get(root.pid) === rootKeyOf(root.pid, root.spawnedAt);
+}
+
+// ───────────────────────── 引擎与默认工厂（任务 3） ─────────────────────────
+
+export type SweepReason = 'round-end' | 'quit' | 'boot' | 'kill';
+
+export interface SweepReport {
+  reason: SweepReason;
+  roots: number;
+  attributed: number;
+  killed: number;
+  failed: number;
+  error?: string;
+  ms: number;
+}
+
+export interface EngineDeps {
+  view: { snapshot(opts?: { fresh?: boolean }): Promise<WinSnapshot> };
+  ledger: { load(): ProcLedger; save(l: ProcLedger): void };
+  kill: (targets: readonly KillTarget[]) => Promise<KillOutcome[]>;
+  /** 回合收割防抖窗口（毫秒），缺省 REAP_DEBOUNCE_MS */
+  reapDebounceMs?: number;
+  /** 时钟，缺省 Date.now */
+  now?: () => number;
+  /** 日志出口，缺省接 ../logger */
+  log?: (level: 'info' | 'warn', message: string, meta: Record<string, unknown>) => void;
+}
+
+/** 回合收割防抖窗口（毫秒） */
+export const REAP_DEBOUNCE_MS = 500;
+
+function defaultEngineLog(level: 'info' | 'warn', message: string, meta: Record<string, unknown>): void {
+  if (level === 'warn') logger.warn(message, meta);
+  else logger.info(message, meta);
+}
+
+/** 根据归属结果与快照组装带身份（pid + startMs）的击杀目标 */
+function buildKillTargets(
+  attribution: Attribution,
+  snapshot: WinSnapshot,
+  keys: readonly RootKey[],
+): KillTarget[] {
+  const pids = pickKillTargets(attribution, snapshot, keys);
+  const targets: KillTarget[] = [];
+  for (const pid of pids) {
+    const row = snapshot.rows.get(pid);
+    if (row !== undefined && hasStartTime(row)) {
+      targets.push({ pid, startMs: row.startMs });
+    }
+  }
+  return targets;
+}
+
+/**
+ * 沿与 pickKillTargets 同口径的因果父边向上追踪，找出闭包里覆盖成员 pid 的击杀目标 pid。
+ * 找不到（例如极端手造环或快照缺行）返回 null——结算时按「未覆盖」保守保留该根。
+ */
+function findCoveringTarget(
+  pid: number,
+  closure: ReadonlySet<number>,
+  targetPidSet: ReadonlySet<number>,
+  snapshot: WinSnapshot,
+): number | null {
+  let cur = pid;
+  const visited = new Set<number>();
+  while (!visited.has(cur)) {
+    if (targetPidSet.has(cur)) return cur;
+    visited.add(cur);
+    const row = snapshot.rows.get(cur);
+    if (row === undefined || !hasStartTime(row)) return null;
+    if (row.ppid === cur || !closure.has(row.ppid)) return null;
+    const parent = snapshot.rows.get(row.ppid);
+    if (parent === undefined || !hasStartTime(parent) || !isLiveChild(row, parent)) return null;
+    cur = row.ppid;
+  }
+  return null;
+}
+
+/**
+ * Windows 进程归属引擎（设计 §5.3–§5.6、§5.9）：
+ * 统一持有根登记表、观测表与 kv 台账持久化，驱动进程工具、回合防抖收割、退出清扫与启动清扫四个消费点。
+ */
+export class OwnershipEngine {
+  private readonly deps: EngineDeps;
+  private readonly reapDebounceMs: number;
+  private readonly now: () => number;
+  private readonly log: (level: 'info' | 'warn', message: string, meta: Record<string, unknown>) => void;
+
+  private roots: RootRecord[];
+  private observed: ObservedRecord[];
+  /** 引擎层单飞：正在进行中的非 fresh 刷新 */
+  private inFlight: Promise<{ snapshot: WinSnapshot; attribution: Attribution }> | null = null;
+  /** 已应用到内部状态的最新快照开拍时刻（并发乱序时不倒退状态） */
+  private lastTakenAt = Number.NEGATIVE_INFINITY;
+  /** 最近一次已应用的刷新结果（供 killRoots 复用） */
+  private last: { snapshot: WinSnapshot; attribution: Attribution } | null = null;
+  /** 回合防抖定时器与待清根集合 */
+  private reapTimer: ReturnType<typeof setTimeout> | null = null;
+  private pendingReapKeys = new Set<RootKey>();
+  /** 全局清扫（quit / boot）进行中计数 */
+  private globalSweeping = 0;
+
+  constructor(deps: EngineDeps) {
+    this.deps = deps;
+    this.reapDebounceMs = deps.reapDebounceMs ?? REAP_DEBOUNCE_MS;
+    this.now = deps.now ?? Date.now;
+    this.log = deps.log ?? defaultEngineLog;
+    const initial = deps.ledger.load();
+    this.roots = initial.roots.map((r) => ({ ...r }));
+    this.observed = initial.observed.map((o) => ({ ...o }));
+  }
+
+  /** 登记一条新根（bash spawn shell 返回后调用）并立即落盘 */
+  register(input: { pid: number; spawnedAt: number; spawnCalledAt?: number | null; streamSessionId: string }): void {
+    const rec: RootRecord = {
+      pid: input.pid,
+      spawnCalledAt: input.spawnCalledAt ?? null,
+      spawnedAt: input.spawnedAt,
+      exitedAt: null,
+      lastSeenAt: null,
+      streamSessionId: input.streamSessionId,
+      kept: false,
+    };
+    const key = rootKeyOf(rec.pid, rec.spawnedAt);
+    const existingIdx = this.roots.findIndex((r) => rootKeyOf(r.pid, r.spawnedAt) === key);
+    if (existingIdx >= 0) this.roots[existingIdx] = rec;
+    else this.roots.push(rec);
+    this.persist();
+  }
+
+  /** 标记该 pid 最新的根已退出并落盘 */
+  markExited(pid: number, exitedAt: number): boolean {
+    const idx = this.latestRootIndexOfPid(pid);
+    if (idx < 0) return false;
+    const target = this.roots[idx];
+    if (target === undefined) return false;
+    this.roots[idx] = { ...target, exitedAt };
+    this.persist();
+    return true;
+  }
+
+  /** 标记该 pid 最新的根的保留态并落盘 */
+  setKept(pid: number, kept: boolean): boolean {
+    const idx = this.latestRootIndexOfPid(pid);
+    if (idx < 0) return false;
+    const target = this.roots[idx];
+    if (target === undefined) return false;
+    this.roots[idx] = { ...target, kept };
+    this.persist();
+    return true;
+  }
+
+  /** 遗忘该 pid 最新的根（与 keyOfPid 口径一致）及其观测项并落盘 */
+  forgetRoot(pid: number): void {
+    const idx = this.latestRootIndexOfPid(pid);
+    if (idx < 0) return;
+    const target = this.roots[idx];
+    if (target === undefined) return;
+    const key = rootKeyOf(target.pid, target.spawnedAt);
+    this.roots.splice(idx, 1);
+    this.observed = this.observed.filter((o) => rootKeyOf(o.rootPid, o.rootSpawnedAt) !== key);
+    this.pendingReapKeys.delete(key);
+    this.persist();
+  }
+
+  /** 返回该 pid 最新登记的根键；不存在返回 null */
+  keyOfPid(pid: number): RootKey | null {
+    const idx = this.latestRootIndexOfPid(pid);
+    if (idx < 0) return null;
+    const target = this.roots[idx];
+    return target === undefined ? null : rootKeyOf(target.pid, target.spawnedAt);
+  }
+
+  /** 列出归属指定流的全部根（返回浅拷贝，避免外部修改污染内部状态） */
+  rootsOfStream(streamSessionId: string): RootRecord[] {
+    return this.roots.filter((r) => r.streamSessionId === streamSessionId).map((r) => ({ ...r }));
+  }
+
+  hasRoots(): boolean {
+    return this.roots.length > 0;
+  }
+
+  /**
+   * 拍摄快照并刷新归属状态。
+   * 默认单飞；`fresh: true` 绕过引擎和视图两层单飞、另起一张快照。
+   * 并发乱序返回（开拍早于已应用的最新快照）时，不倒退内部状态，仅在当前状态上计算归属返回。
+   */
+  refresh(opts?: { fresh?: boolean }): Promise<{ snapshot: WinSnapshot; attribution: Attribution }> {
+    if (opts?.fresh === true) {
+      return this.doRefresh({ fresh: true });
+    }
+    if (this.inFlight === null) {
+      this.inFlight = this.doRefresh(opts).finally(() => {
+        this.inFlight = null;
+      });
+    }
+    return this.inFlight;
+  }
+
+  /** 使用最近一次成功的 refresh 结果计算击杀目标并击杀；尚无快照时先自动 refresh */
+  async killRoots(keys: readonly RootKey[]): Promise<{ targets: KillTarget[]; outcomes: KillOutcome[] }> {
+    const state = this.last ?? (await this.refresh());
+    const targets = buildKillTargets(state.attribution, state.snapshot, keys);
+    if (targets.length === 0) return { targets: [], outcomes: [] };
+    const outcomes = await this.deps.kill(targets);
+    return { targets, outcomes };
+  }
+
+  /**
+   * 回合结束收割：取本回合未保留的根，经防抖合并后触发清扫。
+   * 全局清扫（quit / boot）进行中或本回合没有未保留的根时为 no-op。
+   */
+  reapRound(streamSessionId: string): void {
+    if (this.globalSweeping > 0) return;
+    const keys = this.roots
+      .filter((r) => r.streamSessionId === streamSessionId && !r.kept)
+      .map((r) => rootKeyOf(r.pid, r.spawnedAt));
+    if (keys.length === 0) return;
+
+    for (const k of keys) this.pendingReapKeys.add(k);
+    if (this.reapTimer !== null) clearTimeout(this.reapTimer);
+    this.reapTimer = setTimeout(() => {
+      this.reapTimer = null;
+      if (this.globalSweeping > 0) {
+        this.pendingReapKeys.clear();
+        return;
+      }
+      const batch = [...this.pendingReapKeys];
+      this.pendingReapKeys.clear();
+      // 防抖期间某些根可能已被保留或遗忘，到点时再过滤一次
+      const eligible = this.filterUnkeptExistingKeys(batch);
+      if (eligible.length === 0) return;
+      void this.runSweep('round-end', eligible).catch((err) => {
+        this.log('warn', 'win-process-sweep-error', {
+          reason: 'round-end',
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    }, this.reapDebounceMs);
+    this.reapTimer.unref?.();
+  }
+
+  /** 清扫指定范围的根（keys 缺省表示全部根）；快照失败不击杀，结果记入 win-process-sweep 日志 */
+  sweep(reason: Exclude<SweepReason, 'round-end'>, keys?: readonly RootKey[]): Promise<SweepReport> {
+    return this.runSweep(reason, keys);
+  }
+
+  private async doRefresh(opts?: { fresh?: boolean }): Promise<{ snapshot: WinSnapshot; attribution: Attribution }> {
+    const snapshot = await this.deps.view.snapshot(opts);
+    // 并发乱序保护：较早开拍的快照晚到时不得倒退 roots / observed / last
+    if (snapshot.takenAt < this.lastTakenAt) {
+      return { snapshot, attribution: attribute(snapshot, this.roots, this.observed) };
+    }
+    // 在此刻最新的 this.roots / this.observed 上刷新，保留 await 期间的新登记与状态变更
+    const updated = refresh(snapshot, this.roots, this.observed);
+    this.roots = updated.roots;
+    this.observed = updated.observed;
+    this.lastTakenAt = snapshot.takenAt;
+    const result = { snapshot, attribution: updated.attribution };
+    this.last = result;
+    this.persist();
+    return result;
+  }
+
+  private async runSweep(reason: SweepReason, keys?: readonly RootKey[]): Promise<SweepReport> {
+    const startedAt = this.now();
+    const isGlobal = reason === 'quit' || reason === 'boot';
+    if (isGlobal) {
+      this.globalSweeping += 1;
+      if (this.reapTimer !== null) {
+        clearTimeout(this.reapTimer);
+        this.reapTimer = null;
+      }
+      this.pendingReapKeys.clear();
+    }
+
+    try {
+      const initialScope = this.resolveScopeRoots(reason, keys);
+      if (initialScope.length === 0) {
+        if (reason === 'boot' && this.roots.length === 0 && this.observed.length > 0) {
+          this.observed = [];
+          this.persist();
+        }
+        return this.finishSweep({
+          reason,
+          roots: 0,
+          attributed: 0,
+          killed: 0,
+          failed: 0,
+          ms: Math.max(0, this.now() - startedAt),
+        });
+      }
+
+      // 第一拍：快照失败直接返回，绝不击杀、不动台账（设计 D7）
+      let refreshed: { snapshot: WinSnapshot; attribution: Attribution };
+      try {
+        refreshed = await this.refresh();
+      } catch (err) {
+        return this.finishSweep({
+          reason,
+          roots: initialScope.length,
+          attributed: 0,
+          killed: 0,
+          failed: 0,
+          error: err instanceof Error ? err.message : String(err),
+          ms: Math.max(0, this.now() - startedAt),
+        });
+      }
+
+      // 范围内有根登记晚于这张快照开拍时刻 → 再拍一张 fresh 快照（整个 sweep 至多两张）
+      const scopeAfterFirst = this.resolveScopeRoots(reason, keys);
+      if (scopeAfterFirst.some((r) => r.spawnedAt > refreshed.snapshot.takenAt)) {
+        try {
+          refreshed = await this.refresh({ fresh: true });
+        } catch (err) {
+          return this.finishSweep({
+            reason,
+            roots: scopeAfterFirst.length,
+            attributed: 0,
+            killed: 0,
+            failed: 0,
+            error: err instanceof Error ? err.message : String(err),
+            ms: Math.max(0, this.now() - startedAt),
+          });
+        }
+      }
+
+      // 仍晚于第二次开拍的新根未参与本拍判定，留在台账不得误删
+      const scopeFinal = this.resolveScopeRoots(reason, keys);
+      const eligibleRoots = scopeFinal.filter((r) => r.spawnedAt <= refreshed.snapshot.takenAt);
+      const eligibleKeys = eligibleRoots.map((r) => rootKeyOf(r.pid, r.spawnedAt));
+
+      const closure = new Set<number>();
+      for (const key of eligibleKeys) {
+        for (const pid of refreshed.attribution.members.get(key) ?? []) {
+          closure.add(pid);
+        }
+      }
+
+      const targets = buildKillTargets(refreshed.attribution, refreshed.snapshot, eligibleKeys);
+      let outcomes: KillOutcome[] = [];
+      if (targets.length > 0) {
+        try {
+          outcomes = await this.deps.kill(targets);
+        } catch (err) {
+          return this.finishSweep({
+            reason,
+            roots: eligibleKeys.length,
+            attributed: closure.size,
+            killed: 0,
+            failed: targets.length,
+            error: err instanceof Error ? err.message : String(err),
+            ms: Math.max(0, this.now() - startedAt),
+          });
+        }
+      }
+
+      const outcomeByPid = new Map<number, KillOutcome>();
+      for (const o of outcomes) outcomeByPid.set(o.pid, o);
+
+      let killed = 0;
+      let failed = 0;
+      let firstKillError: string | undefined;
+      const succeededTargetPids = new Set<number>();
+      for (const t of targets) {
+        const o = outcomeByPid.get(t.pid);
+        if (o !== undefined && o.ok) {
+          succeededTargetPids.add(t.pid);
+          killed += o.killed ?? 1;
+        } else {
+          failed += 1;
+          if (o !== undefined && o.killed !== undefined) killed += o.killed;
+          if (firstKillError === undefined) firstKillError = o?.error ?? '击杀失败';
+        }
+      }
+
+      // 逐根按 RootKey 结算：零成员，或该根的每个成员都被已成功击杀的目标覆盖（含父子嵌套根）→ 出清
+      const targetPidSet = new Set(targets.map((t) => t.pid));
+      const clearedKeys = new Set<RootKey>();
+      for (const key of eligibleKeys) {
+        const members = refreshed.attribution.members.get(key) ?? [];
+        if (members.length === 0) {
+          clearedKeys.add(key);
+          continue;
+        }
+        const allCleared = members.every((pid) => {
+          const cover = findCoveringTarget(pid, closure, targetPidSet, refreshed.snapshot);
+          return cover !== null && succeededTargetPids.has(cover);
+        });
+        if (allCleared) clearedKeys.add(key);
+      }
+
+      let dirty = false;
+      if (clearedKeys.size > 0) {
+        this.roots = this.roots.filter((r) => !clearedKeys.has(rootKeyOf(r.pid, r.spawnedAt)));
+        this.observed = this.observed.filter((o) => !clearedKeys.has(rootKeyOf(o.rootPid, o.rootSpawnedAt)));
+        dirty = true;
+      }
+      if (reason === 'boot' && this.roots.length === 0 && this.observed.length > 0) {
+        this.observed = [];
+        dirty = true;
+      }
+      if (dirty) this.persist();
+
+      return this.finishSweep({
+        reason,
+        roots: eligibleKeys.length,
+        attributed: closure.size,
+        killed,
+        failed,
+        ...(firstKillError !== undefined ? { error: firstKillError } : {}),
+        ms: Math.max(0, this.now() - startedAt),
+      });
+    } finally {
+      if (isGlobal) this.globalSweeping -= 1;
+    }
+  }
+
+  private finishSweep(report: SweepReport): SweepReport {
+    const level: 'info' | 'warn' = report.error !== undefined || report.failed > 0 ? 'warn' : 'info';
+    // meta 精确固定 7 个键（无错误时 error 显式存在且为 undefined），绝不出现进程命令行（设计 D15）
+    this.log(level, 'win-process-sweep', {
+      reason: report.reason,
+      roots: report.roots,
+      attributed: report.attributed,
+      killed: report.killed,
+      failed: report.failed,
+      ms: report.ms,
+      error: report.error,
+    });
+    return report;
+  }
+
+  private resolveScopeRoots(reason: SweepReason, keys?: readonly RootKey[]): RootRecord[] {
+    let base: RootRecord[];
+    if (keys === undefined) {
+      base = [...this.roots];
+    } else if (keys.length === 0) {
+      base = [];
+    } else {
+      const allowed = new Set(keys);
+      base = this.roots.filter((r) => allowed.has(rootKeyOf(r.pid, r.spawnedAt)));
+    }
+    // round-end 收割在等待快照期间若某个根刚被 process_keep 保留，快照回来后绝不误杀
+    return reason === 'round-end' ? base.filter((r) => !r.kept) : base;
+  }
+
+  private filterUnkeptExistingKeys(keys: readonly RootKey[]): RootKey[] {
+    const allowed = new Set(keys);
+    return this.roots
+      .filter((r) => !r.kept && allowed.has(rootKeyOf(r.pid, r.spawnedAt)))
+      .map((r) => rootKeyOf(r.pid, r.spawnedAt));
+  }
+
+  /** 返回该 pid 最新登记的根在 this.roots 里的下标：按 spawnedAt 最大取，同刻取后登记者 */
+  private latestRootIndexOfPid(pid: number): number {
+    let bestIdx = -1;
+    let bestSpawnedAt = Number.NEGATIVE_INFINITY;
+    for (let i = 0; i < this.roots.length; i += 1) {
+      const r = this.roots[i];
+      if (r === undefined || r.pid !== pid) continue;
+      if (r.spawnedAt >= bestSpawnedAt) {
+        bestSpawnedAt = r.spawnedAt;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  private persist(): void {
+    this.deps.ledger.save({
+      version: 1,
+      roots: this.roots.map((r) => ({ ...r })),
+      observed: this.observed.map((o) => ({ ...o })),
+    });
+  }
+}
+
+/** 探测 pid 是否仍存活：信号 0 不发真信号；EPERM 表示进程在、只是无权限，仍算存活 */
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/** 构造默认生产引擎：真 WinProcessView + kv 台账 + 核对身份的击杀器 */
+export function createDefaultOwnershipEngine(): OwnershipEngine {
+  const shell = (): string => getSandboxState()?.windowsShell ?? 'powershell.exe';
+  return new OwnershipEngine({
+    view: new WinProcessView({ run: defaultSnapshotRunner, shell }),
+    ledger: { load: loadProcLedger, save: saveProcLedger },
+    kill: createTaskKillKiller({ run: defaultSnapshotRunner, shell, isAlive: isPidAlive }),
+    log: defaultEngineLog,
+  });
 }

@@ -370,6 +370,64 @@ describe('WinProcessView（补充：单飞的失败面、不缓存、告警节�
     expect(err.message).toBe('Windows 进程快照失败：PowerShell 退出码 1：第一行 第二行 第三行');
     expect(warn.mock.calls[0]?.[1]).toEqual({ code: 'exit', stderr: '第一行 第二行 第三行' });
   });
+
+  it('snapshot({ fresh: true })：绕过单飞另起一张，既不复用也不覆盖正在进行中的在途快照', async () => {
+    const secondProcs = twoProcs.replace('"pid":10', '"pid":30');
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+    let call = 0;
+    const run = vi.fn<SnapshotRunner>(async () => {
+      call += 1;
+      if (call === 1) {
+        await firstGate;
+        return ok;
+      }
+      return { code: 0, stdout: secondProcs, stderr: '' };
+    });
+    const view = mk(run);
+    const p1 = view.snapshot();
+    const pFresh = view.snapshot({ fresh: true });
+    const p3 = view.snapshot({ fresh: false });
+    // 不卡死：若没绕过单飞，50ms 后主动放行并立刻由断言判红，而非空等 15s 测试超时
+    const freshSnap = await Promise.race([
+      pFresh,
+      new Promise<null>((r) => setTimeout(() => r(null), 50)),
+    ]);
+    releaseFirst();
+    const [s1, s3] = await Promise.all([p1, p3]);
+    expect(freshSnap).not.toBeNull();
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(s1).toBe(s3);
+    expect(freshSnap).not.toBe(s1);
+    expect([...s1.rows.keys()]).toEqual([10, 20]);
+    expect([...(freshSnap?.rows.keys() ?? [])]).toEqual([30, 20]);
+  });
+
+  it('snapshot({ fresh: true }) 与普通在途快照成败互不影响', async () => {
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((r) => { releaseFirst = r; });
+    let call = 0;
+    const run = vi.fn<SnapshotRunner>(async () => {
+      call += 1;
+      if (call === 1) {
+        await firstGate;
+        return exitFail;
+      }
+      return ok;
+    });
+    const view = mk(run);
+    const p1 = view.snapshot();
+    const pFresh = view.snapshot({ fresh: true });
+    const freshSnap = await Promise.race([
+      pFresh,
+      new Promise<null>((r) => setTimeout(() => r(null), 50)),
+    ]);
+    releaseFirst();
+    await expect(p1).rejects.toMatchObject({ code: 'exit' });
+    expect(freshSnap).not.toBeNull();
+    expect(freshSnap?.rows.size).toBe(2);
+    expect(run).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe('defaultSnapshotRunner（补充：真实子进程的超时、启动失败与大输出）', () => {
