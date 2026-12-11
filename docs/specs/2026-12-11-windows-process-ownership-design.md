@@ -114,7 +114,8 @@ shell 退出 ────────────proc-group:exit{pgid, exitedAt}
 ```ts
 interface Root {
   pid: number;            // 即 proc-group:register 的 pgid 字段（Windows 上就是 shell 的 pid）
-  spawnedAt: number;      // runtime 子进程 spawn 之后记的 Date.now()
+  spawnCalledAt: number | null; // runtime 子进程调用 spawn() 之前记的时刻；旧子进程没报则保持 null
+  spawnedAt: number;      // runtime 子进程 spawn 返回之后记的 Date.now()
   exitedAt: number | null;// shell 退出时上报；未来得及上报则保持 null
   lastSeenAt: number | null;// 最近一次在快照里见到它；从没被拍到过则保持 null
   streamSessionId: string;
@@ -124,7 +125,7 @@ interface Root {
 
 线协议变更（两端同 commit + 契约测试）：
 
-- `proc-group:register` 新增 `spawnedAt`（生产点 `shell-tools.ts:403`、`shell-background.ts:341`；消费点 `runtime-spawner.ts:418`）。
+- `proc-group:register` 新增 `spawnCalledAt`（调用 `spawn()` 之前）与 `spawnedAt`（返回之后）（生产点 `shell-tools.ts:403`、`shell-background.ts:341`；消费点 `runtime-spawner.ts:418`）。
 - 新增 `proc-group:exit` `{ type, streamSessionId, pgid, exitedAt }`：前台命令与显式后台命令在各自拿到子进程 `exit` 时上报。
 - 两平台都上报；POSIX 只多两个字段、不消费。字段 `pgid` 不改名——它在 Windows 上的含义（登记号）没有变。
 
@@ -146,7 +147,7 @@ interface Observed {
 
 记号：根 S、快照行 P（`pid`、`ppid`、`startMs`）。**没有宽限窗**：每一条规则都有明确的上界，判不出就不认。两个余量各管一个方向（附录 A 的 R-P5）：
 
-- 容差 `T = 2s`：只用在「计量时刻晚于真实时刻」的一侧——进程创建早于 `spawn()` 返回（最多早 T）；快照开拍早于真正查到进程（O5 的上侧）。
+- 容差 `T = 2s`：只用在两处退路上——旧子进程没报 `spawnCalledAt` 时直接子进程的下侧；快照开拍早于真正查到进程（O5 的上侧）。
 - 时钟余量 `SLACK = 50ms`：只用在因果方向上不该发生、只可能有计量误差的一侧——进程创建不会晚于 `spawn()` 返回；子进程不会早于父进程；子进程不会晚于父进程的退出上报。**这些方向上放 2 秒会在 pid 被快速复用时罩住无关进程**（Windows 挑最小的可用 pid，前一条命令的 shell 退出后，紧接着启动的无关进程就可能拿到同一个 pid）。
 
 **前提（附录 A 的 R-P7）**：一个根只参与「开拍不早于它登记」的快照的判定（`snapshot.takenAt ≥ S.spawnedAt`）。开拍早于登记时，同 pid 的那一行可能是上一位持有者，O1、自根出发的 O2 链、O3 / O5 的直接子进程窗口都不认。**O4（精确身份）不受此限**：身份记录只会在开拍不早于登记的快照里产生，本身已经过这道前提；从身份记录出发的 O2 扩张照常。
@@ -155,12 +156,14 @@ interface Observed {
 
 | 规则 | 条件 | 结论 |
 |---|---|---|
-| O1 活根 | P.pid = S.pid，S 在快照里，`S.spawnedAt − P.startMs ∈ [−SLACK, T]` | 属于 |
+| O1 活根 | P.pid = S.pid，S 在快照里，`S.spawnCalledAt − SLACK ≤ P.startMs ≤ S.spawnedAt + SLACK`（没报 `spawnCalledAt` 时下侧退回 `S.spawnedAt − T`） | 属于 |
 | O2 活父链 | P.ppid = Q.pid，Q 在快照里且已判属于，`P.startMs ≥ Q.startMs − SLACK` | 属于 |
-| O3 死根的直接子进程（退出已上报） | P.ppid = S.pid，S.exitedAt 不为空，`S.spawnedAt − T ≤ P.startMs ≤ S.exitedAt + SLACK` | 属于 |
+| O3 死根的直接子进程（退出已上报） | P.ppid = S.pid，S.exitedAt 不为空，`下侧 ≤ P.startMs ≤ S.exitedAt + SLACK` | 属于 |
 | O4 精确身份 | 观测表里有一条 pid 与 startMs 都相同的记录 | 属于该记录的根 |
-| O5 死根的直接子进程（退出未上报，但根曾被快照见到） | P.ppid = S.pid，S.exitedAt 为空，S.lastSeenAt 不为空，S.spawnedAt − T ≤ P.startMs ≤ S.lastSeenAt + T | 属于 |
+| O5 死根的直接子进程（退出未上报，但根曾被快照见到） | P.ppid = S.pid，S.exitedAt 为空，S.lastSeenAt 不为空，`下侧 ≤ P.startMs ≤ S.lastSeenAt + T` | 属于 |
 | O6 其余 | 包括：退出未上报又从没被见到的根的子进程；父进程不在快照里（已退出的中间进程）且自己没有身份记录；P.startMs 缺失；任一时间条件不满足 | **不属于** |
+
+「下侧」= `S.spawnCalledAt − SLACK`，没报时 = `S.spawnedAt − T`（附录 A 的 R-P9）：pid 只有在上一位持有者退出之后才会被复用，而那一定早于「调用 `spawn()`」——上一位 pid 持有者留下的孤儿一律出生在下侧之前。
 
 实现是先按 O4 认领有身份记录的进程，再从每个根与这些进程出发在快照上自顶向下扩张（O1 / O2 / O3 / O5），迭代到不动点；每次判定同时产出每个进程属于哪个根（`rootKey`），供回合收割按根取舍。
 
@@ -354,4 +357,5 @@ handler(event) {
 | R-P5 | 归属规则 O1 / O2 / O3 的容差由双边改为单向（§5.4）：因果方向只留 50 毫秒时钟余量 `SLACK`，2 秒容差 `T` 只留给「计量时刻晚于真实时刻」的一侧；L4 相应收窄 | 任务 2 的实现者指出：O1 双边容差下，根启动后 2 秒内 pid 被无关进程复用，那个进程与它的后代会被判给该根并在收割时被杀——违反 G3。Windows 挑最小的可用 pid，前一条命令的 shell 退出后紧接着启动的进程就可能拿到同一个 pid，这不是罕见情形 |
 | R-P6 | 两个根同时命中同一行时都不认（保守解），之后也不能经链认领 | 先到先得会在 pid 复用时把一个根的进程树判给另一个根；都不认的代价只是那一拍上漏认（未保留的旧根被清算后自愈）——漏杀不误杀 |
 | R-P7 | 根只参与「开拍不早于它登记」的快照的判定（§5.4 前提） | 任务 2 的实现者指出：O1 的下侧仍是 T，快照开拍早于登记时，同 pid 的那一行可能是上一位持有者，它在登记前 2 秒内启动就会被当成根。在途快照被后来的触发点共用时，这种错位是会发生的 |
+| R-P9 | 直接子进程窗口的下侧由 `spawnedAt − T` 改为 `spawnCalledAt − SLACK`；`proc-group:register` 多报一个「调用 `spawn()` 之前」的时刻；O1 改为 `[spawnCalledAt − SLACK, spawnedAt + SLACK]`（§5.3、§5.4） | 任务 2 评审的误杀推演指出：原下侧在「上一位无关持有者于根登记前 2 秒内生出孤儿并退出 → 根复用同 pid 后也退出」时会罩住那个无关孤儿。pid 复用只会发生在上一位持有者退出之后、一定早于调用 `spawn()`，用调用时刻做下侧既精确又不依赖「`spawn()` 多久返回」的估计——负责人机器上冷启动一个进程要 5 秒多，2 秒的估计对真子进程反而可能不够 |
 | R-P8 | 击杀改为「核对身份 + 逐跳核对因果的树杀」，在一次 PowerShell 调用里完成（§5.6、D18）；`win-taskkill.ts` 的接口随之改为收 `KillTarget { pid, startMs }` | 由 R-P7 顺着推出来：归属结果来自某一刻的快照，到动手时目标可能已经退出、pid 已被别的进程占用——直接 `taskkill /PID /T /F` 会杀掉新占用者。原稿「`/T` 覆盖快照之后才出生的子树」是以盲走换覆盖面，不该要 |

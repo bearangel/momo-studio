@@ -222,7 +222,7 @@ git commit -m "fix: Windows 进程快照模块（PowerShell 单次调用、单�
 - Produces:
 
 ```ts
-export interface RootRecord { pid: number; spawnedAt: number; exitedAt: number | null; lastSeenAt: number | null; streamSessionId: string; kept: boolean }
+export interface RootRecord { pid: number; spawnCalledAt: number | null; spawnedAt: number; exitedAt: number | null; lastSeenAt: number | null; streamSessionId: string; kept: boolean }   // spawnCalledAt = 调用 spawn() 之前；旧子进程没报则 null
 export interface ObservedRecord { pid: number; ppid: number; startMs: number; name: string; rootPid: number; rootSpawnedAt: number; lastSeenAt: number }
 export type RootKey = string   // `${pid}:${spawnedAt}`
 export function rootKeyOf(pid: number, spawnedAt: number): RootKey
@@ -243,7 +243,7 @@ import { attribute, pickKillTargets, refresh, rootKeyOf, IDENTITY_TOLERANCE_MS, 
 
 const row = (pid: number, ppid: number, startMs: number | null): WinProcessRow => ({ pid, ppid, startMs, name: `p${pid}.exe`, command: `cmd-${pid}` });
 const snap = (takenAt: number, rows: WinProcessRow[]): WinSnapshot => ({ takenAt, rows: new Map(rows.map((r) => [r.pid, r])), listeners: null });
-const root = (pid: number, spawnedAt: number, over: Partial<RootRecord> = {}): RootRecord => ({ pid, spawnedAt, exitedAt: null, lastSeenAt: null, streamSessionId: 's1', kept: false, ...over });
+const root = (pid: number, spawnedAt: number, over: Partial<RootRecord> = {}): RootRecord => ({ pid, spawnCalledAt: spawnedAt, spawnedAt, exitedAt: null, lastSeenAt: null, streamSessionId: 's1', kept: false, ...over });   // 缺省当作 spawn 立刻返回
 const K = (pid: number, spawnedAt: number) => rootKeyOf(pid, spawnedAt);
 /** 实录形态：shell 100 已退出并上报，留下 cmd 500 → Maven 的 java 600 → 网关的 java 700 */
 const liveCase = () => ({
@@ -252,18 +252,24 @@ const liveCase = () => ({
 });
 
 describe('attribute（O1–O6）', () => {
-  it('O1 活根：进程创建早于 spawn 返回（最多早 T）或只晚时钟余量，属于；晚于 spawn 返回超过时钟余量（pid 已被别的进程占用）不属于', () => {
+  it('O1 活根：进程创建落在「调用 spawn 之后、spawn 返回之后一会儿」属于；早于调用 spawn（上一位持有者的后代）或晚于返回超过时钟余量（pid 已被别的进程占用）不属于', () => {
     const key = K(100, 1000);
-    expect(attribute(snap(5000, [row(100, 1, 1000 - IDENTITY_TOLERANCE_MS)]), [root(100, 1000)], []).members.get(key)).toEqual([100]);
-    expect(attribute(snap(5000, [row(100, 1, 1000 + CLOCK_SLACK_MS)]), [root(100, 1000)], []).members.get(key)).toEqual([100]);
-    expect(attribute(snap(5000, [row(100, 1, 1000 + CLOCK_SLACK_MS + 1)]), [root(100, 1000)], []).rootOf.size).toBe(0);
-    expect(attribute(snap(5000, [row(100, 1, 1000 - IDENTITY_TOLERANCE_MS - 1)]), [root(100, 1000)], []).rootOf.size).toBe(0);
+    const r = root(100, 1000, { spawnCalledAt: 700 });   // 这次 spawn 300ms 才返回
+    expect(attribute(snap(5000, [row(100, 1, 700)]), [r], []).members.get(key)).toEqual([100]);
+    expect(attribute(snap(5000, [row(100, 1, 1000 + CLOCK_SLACK_MS)]), [r], []).members.get(key)).toEqual([100]);
+    expect(attribute(snap(5000, [row(100, 1, 1000 + CLOCK_SLACK_MS + 1)]), [r], []).rootOf.size).toBe(0);
+    expect(attribute(snap(5000, [row(100, 1, 700 - CLOCK_SLACK_MS - 1)]), [r], []).rootOf.size).toBe(0);
+  });
+  it('O1 没报 spawnCalledAt（旧子进程）时下侧退回 spawnedAt − T', () => {
+    const r = root(100, 1000, { spawnCalledAt: null });
+    expect(attribute(snap(5000, [row(100, 1, 1000 - IDENTITY_TOLERANCE_MS)]), [r], []).rootOf.get(100)).toBeDefined();
+    expect(attribute(snap(5000, [row(100, 1, 1000 - IDENTITY_TOLERANCE_MS - 1)]), [r], []).rootOf.size).toBe(0);
   });
   it('O1 快照开拍早于根的登记时，同 pid 的那一行不属于它——可能是上一位持有者（设计 §5.4 前提）', () => {
     // 快照 900 开拍，根 1000 才登记：那一行的启动时刻 800 落在窗口里也不认；换一张开拍不早于登记的快照就认
-    expect(attribute(snap(900, [row(100, 1, 800)]), [root(100, 1000)], []).rootOf.size).toBe(0);
-    expect(attribute(snap(1000, [row(100, 1, 800)]), [root(100, 1000)], []).rootOf.get(100)).toBeDefined();
-    expect(attribute(snap(900, [row(500, 100, 800)]), [root(100, 1000, { exitedAt: 1500 })], []).rootOf.size).toBe(0);
+    expect(attribute(snap(900, [row(100, 1, 800)]), [root(100, 1000, { spawnCalledAt: 700 })], []).rootOf.size).toBe(0);
+    expect(attribute(snap(1000, [row(100, 1, 800)]), [root(100, 1000, { spawnCalledAt: 700 })], []).rootOf.get(100)).toBeDefined();
+    expect(attribute(snap(900, [row(500, 100, 800)]), [root(100, 1000, { spawnCalledAt: 700, exitedAt: 1500 })], []).rootOf.size).toBe(0);
   });
   it('O2 活父链：子进程创建早于父进程超过时钟余量不属于（这个 pid 曾被别人占着）', () => {
     expect(attribute(snap(5000, [row(100, 1, 1000), row(500, 100, 1000 - CLOCK_SLACK_MS - 1)]), [root(100, 1000)], []).rootOf.has(500)).toBe(false);
@@ -278,6 +284,11 @@ describe('attribute（O1–O6）', () => {
     const { root: r } = liveCase();
     expect(attribute(snap(5000, [row(500, 100, r.exitedAt! + CLOCK_SLACK_MS)]), [r], []).rootOf.get(500)).toBeDefined();
     expect(attribute(snap(5000, [row(500, 100, r.exitedAt! + CLOCK_SLACK_MS + 1)]), [r], []).rootOf.size).toBe(0);
+  });
+  it('O3 死根的直接子进程早于「调用 spawn」不属于——那是上一位 pid 持有者留下的孤儿（设计 R-P9）', () => {
+    const r = root(100, 1000, { spawnCalledAt: 990, exitedAt: 1500 });
+    expect(attribute(snap(5000, [row(500, 100, 990 - CLOCK_SLACK_MS - 1)]), [r], []).rootOf.size).toBe(0);
+    expect(attribute(snap(5000, [row(500, 100, 990 - CLOCK_SLACK_MS)]), [r], []).rootOf.get(500)).toBeDefined();
   });
   it('O5 退出未上报、但根曾被快照见到：以 lastSeenAt 为上界', () => {
     const r = root(100, 1000, { lastSeenAt: 4000 });
@@ -350,7 +361,7 @@ Expected: FAIL，模块不存在。
 - [ ] **Step 3: 实现四个纯函数**（`electron/src/main/sandbox/win-process-ownership.ts`）
 
 - 前提：根只参与「开拍不早于它登记」的快照的判定——`snapshot.takenAt ≥ S.spawnedAt`，否则它的任何规则都不认（设计 §5.4 前提、附录 A R-P7）。
-- `attribute`：先按 O4 认领有身份记录的行；再对每个根判 O1（活着），否则取直接子进程窗口（O3 取 `exitedAt`、O5 取 `lastSeenAt`，都没有就不认，O6）；然后沿活链扩张 O2，迭代到不动点。余量是**单向**的（设计 §5.4、附录 A R-P5）：O1 是 `S.spawnedAt − P.startMs ∈ [−CLOCK_SLACK_MS, T]`；O2 是 `P.startMs ≥ Q.startMs − CLOCK_SLACK_MS`；O3 是 `[S.spawnedAt − T, S.exitedAt + CLOCK_SLACK_MS]`；O5 是 `[S.spawnedAt − T, S.lastSeenAt + T]`。两个根同时命中同一行时都不认（附录 A R-P6）。
+- `attribute`：先按 O4 认领有身份记录的行；再对每个根判 O1（活着），否则取直接子进程窗口（O3 取 `exitedAt`、O5 取 `lastSeenAt`，都没有就不认，O6）；然后沿活链扩张 O2，迭代到不动点。余量是**单向**的（设计 §5.4、附录 A R-P5、R-P9）。「下侧」= `S.spawnCalledAt − CLOCK_SLACK_MS`，没报时 = `S.spawnedAt − IDENTITY_TOLERANCE_MS`。O1 是 `[下侧, S.spawnedAt + CLOCK_SLACK_MS]`；O2 是 `P.startMs ≥ Q.startMs − CLOCK_SLACK_MS`；O3 是 `[下侧, S.exitedAt + CLOCK_SLACK_MS]`；O5 是 `[下侧, S.lastSeenAt + IDENTITY_TOLERANCE_MS]`。两个根同时命中同一行时都不认（附录 A R-P6）。
 - `pickKillTargets`：并集里 `ppid` 不是并集内另一个 pid 的进程。
 - `refresh`：步骤 1 刷新存活（根：活着才刷 `lastSeenAt`，不删；观测项：不在快照里的删掉）；步骤 2 `attribute`；步骤 3 把新认出的活进程补进观测表（`rootPid` / `rootSpawnedAt` 取所属根，`lastSeenAt = snapshot.takenAt`）。返回新数组，不改入参。
 
@@ -410,7 +421,7 @@ export interface EngineDeps {
 export const REAP_DEBOUNCE_MS = 500
 export class OwnershipEngine {
   constructor(deps: EngineDeps)                                   // 构造时 ledger.load()
-  register(input: { pid: number; spawnedAt: number; streamSessionId: string }): void
+  register(input: { pid: number; spawnedAt: number; spawnCalledAt?: number | null; streamSessionId: string }): void   // spawnCalledAt 缺省 null
   markExited(pid: number, exitedAt: number): boolean              // 改该 pid 最新的根
   setKept(pid: number, kept: boolean): boolean
   forgetRoot(pid: number): void                                  // 连同它的观测项
@@ -442,7 +453,7 @@ describe('proc-ledger（kv_store）', () => {
   });
   it('保存后读回一致', () => {
     runMigrations();
-    const l = { version: 1 as const, roots: [{ pid: 42, spawnedAt: 1000, exitedAt: 1500, lastSeenAt: null, streamSessionId: 's', kept: false }], observed: [] };
+    const l = { version: 1 as const, roots: [{ pid: 42, spawnCalledAt: 990, spawnedAt: 1000, exitedAt: 1500, lastSeenAt: null, streamSessionId: 's', kept: false }], observed: [] };
     saveProcLedger(l);
     expect(loadProcLedger()).toEqual(l);
   });
@@ -800,7 +811,7 @@ git commit -m "fix: Windows 进程归属引擎（kv 台账、核对身份的击�
 
 ```ts
 // proc-group-report.ts
-export function reportProcGroupRegister(streamSessionId: string, pid: number): void   // 发 { type:'proc-group:register', streamSessionId, pgid: pid, spawnedAt: Date.now() }
+export function reportProcGroupRegister(streamSessionId: string, pid: number, spawnCalledAt: number): void   // 发 { type:'proc-group:register', streamSessionId, pgid: pid, spawnCalledAt, spawnedAt: Date.now() }
 export function reportProcGroupExit(streamSessionId: string, pid: number): void       // 发 { type:'proc-group:exit', streamSessionId, pgid: pid, exitedAt: Date.now() }
 // process-registry.ts
 export function __setWinEngineForTest(engine: OwnershipEngine | null): void
@@ -826,10 +837,11 @@ describe('proc-group 上报（runtime 子进程 → 主进程）', () => {
   it('登记消息带 spawnedAt；退出消息带 exitedAt；pid 原样放在 pgid 字段', () => {
     const send = vi.fn<SendFn>(() => true);
     stubSend(send);
-    reportProcGroupRegister('s1', 4242);
+    reportProcGroupRegister('s1', 4242, 1000);
     reportProcGroupExit('s1', 4242);
     const [reg, exit] = send.mock.calls.map((c) => c[0]) as Array<Record<string, unknown>>;
     expect(reg).toMatchObject({ type: 'proc-group:register', streamSessionId: 's1', pgid: 4242 });
+    expect(reg?.spawnCalledAt).toBe(1000);
     expect(typeof reg?.spawnedAt).toBe('number');
     expect(exit).toMatchObject({ type: 'proc-group:exit', streamSessionId: 's1', pgid: 4242 });
     expect(typeof exit?.exitedAt).toBe('number');
@@ -874,16 +886,16 @@ describe('registerFromChildMsg（Windows 引擎在场）', () => {
   it('登记：登记表与引擎各记一份，spawnedAt 原样透传', () => {
     const eng = fakeEngine();
     __setWinEngineForTest(eng as unknown as OwnershipEngine);
-    expect(registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's1', pgid: 42, spawnedAt: 1000 })).toBe(true);
+    expect(registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's1', pgid: 42, spawnCalledAt: 990, spawnedAt: 1000 })).toBe(true);
     expect(__registeredForTest().get('s1')?.has(42)).toBe(true);
-    expect(eng.register).toHaveBeenCalledWith({ pid: 42, spawnedAt: 1000, streamSessionId: 's1' });
+    expect(eng.register).toHaveBeenCalledWith({ pid: 42, spawnedAt: 1000, spawnCalledAt: 990, streamSessionId: 's1' });
   });
-  it('登记缺 spawnedAt（旧子进程）时按当前时刻补，不丢登记', () => {
+  it('登记缺 spawnCalledAt / spawnedAt（旧子进程）时：前者按 null、后者按当前时刻补，不丢登记', () => {
     const eng = fakeEngine();
     __setWinEngineForTest(eng as unknown as OwnershipEngine);
     const before = Date.now();
     expect(registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's1', pgid: 42 })).toBe(true);
-    expect(eng.register).toHaveBeenCalledWith(expect.objectContaining({ pid: 42, streamSessionId: 's1', spawnedAt: expect.any(Number) }));
+    expect(eng.register).toHaveBeenCalledWith(expect.objectContaining({ pid: 42, streamSessionId: 's1', spawnCalledAt: null, spawnedAt: expect.any(Number) }));
     const at = (eng.register.mock.calls[0] as unknown as [{ spawnedAt: number }])[0][0].spawnedAt as number;
     expect(at).toBeGreaterThanOrEqual(before);
   });
@@ -919,12 +931,12 @@ Expected: FAIL（上报模块不存在；`__setWinEngineForTest` 未导出）。
 
 - [ ] **Step 3: 实现上报模块并改两个生产点**
 
-- 新建 `proc-group-report.ts`（只依赖 `node:*`；没有 `process.send` 时静默）。两个 spawn 点在 `spawn()` 返回后立刻 `reportProcGroupRegister(ctx.streamSessionId, child.pid)`（`child.pid` 为 `undefined` 时不上报），在各自的 `child.on('exit', …)` 回调开头 `reportProcGroupExit(ctx.streamSessionId, child.pid)`。其余逻辑（后台命令登记、结果文本）不动。
+- 新建 `proc-group-report.ts`（只依赖 `node:*`；没有 `process.send` 时静默）。两个 spawn 点在调用 `spawn()` 之前先记下 `const spawnCalledAt = Date.now()`，`spawn()` 返回后立刻 `reportProcGroupRegister(ctx.streamSessionId, child.pid, spawnCalledAt)`（`child.pid` 为 `undefined` 时不上报），在各自的 `child.on('exit', …)` 回调开头 `reportProcGroupExit(ctx.streamSessionId, child.pid)`。其余逻辑（后台命令登记、结果文本）不动。
 
 - [ ] **Step 4: 实现消费端**（`process-registry.ts`）
 
 - 新增 `winEngine()` 与 `__setWinEngineForTest`：测试注入优先；`process.platform === 'win32'` 且未注入时惰性调用 `createDefaultOwnershipEngine()`；其余返回 `null`。
-- `registerFromChildMsg`：认 `proc-group:register`（原逻辑 + 可选的 `spawnedAt`）与 `proc-group:exit`（新增）；引擎在场时各转一次。两种消息都返回 `true`（已消费），形状不符返回 `false`。
+- `registerFromChildMsg`：认 `proc-group:register`（原逻辑 + 可选的 `spawnCalledAt` 与 `spawnedAt`，前者缺省 `null`）与 `proc-group:exit`（新增）；引擎在场时各转一次。两种消息都返回 `true`（已消费），形状不符返回 `false`。
 
 - [ ] **Step 5: 跑测试确认通过，并确认 POSIX 用例一行未改**
 
@@ -1027,7 +1039,7 @@ export async function killRoundProcessWin(streamSessionId: string, target: { pgi
 /** 工具夹具：登记一个根 42（启动于 1000、退出于 1500），引擎的 refresh 返回对给定快照的归属结果 */
 function toolEngine(snapshot: WinSnapshot | Error) {
   const eng = fakeEngine();
-  const rootRec = { pid: 42, spawnedAt: 1000, exitedAt: 1500, lastSeenAt: null, streamSessionId: 's1', kept: false };
+  const rootRec = { pid: 42, spawnCalledAt: 1000, spawnedAt: 1000, exitedAt: 1500, lastSeenAt: null, streamSessionId: 's1', kept: false };
   const attribution = snapshot instanceof Error ? null : attribute(snapshot, [rootRec], []);
   eng.refresh.mockImplementation(async () => {
     if (snapshot instanceof Error || attribution === null) throw snapshot;
@@ -1528,7 +1540,8 @@ describe.skipIf(process.platform !== 'win32')('真 PowerShell（Windows CI 上�
     const ping = [...s.rows.values()].find((p) => p.ppid === child.pid);
     expect(ping).toBeDefined();
     leftover.push(ping!.pid);
-    const rootRec: RootRecord = { pid: child.pid!, spawnedAt: startedAt - IDENTITY_TOLERANCE_MS, exitedAt, lastSeenAt: null, streamSessionId: 's', kept: false };
+    // 调用与返回都夹在 startedAt 与 exitedAt 之间：spawnCalledAt 取前者，spawnedAt 取后者（根已退出，只走 O3）
+    const rootRec: RootRecord = { pid: child.pid!, spawnCalledAt: startedAt, spawnedAt: exitedAt, exitedAt, lastSeenAt: null, streamSessionId: 's', kept: false };
     const a = attribute(s, [rootRec], []);
     expect(a.rootOf.get(ping!.pid)).toBeDefined();
     const [out] = await createTaskKillKiller({ run: defaultSnapshotRunner, shell, isAlive })([{ pid: ping!.pid, startMs: ping!.startMs! }]);
@@ -1553,7 +1566,7 @@ describe.skipIf(process.platform !== 'win32')('真 PowerShell（Windows CI 上�
     expect(ping).toBeDefined();                 // 服务确实被甩出去了
     leftover.push(ping!.pid);
     expect(ping?.ppid).not.toBe(child.pid);     // 父进程是那个一闪而过的 cmd，不是登记的 shell
-    const rootRec: RootRecord = { pid: child.pid!, spawnedAt: startedAt, exitedAt: Date.now(), lastSeenAt: null, streamSessionId: 's', kept: false };
+    const rootRec: RootRecord = { pid: child.pid!, spawnCalledAt: startedAt, spawnedAt: startedAt, exitedAt: Date.now(), lastSeenAt: null, streamSessionId: 's', kept: false };
     expect(attribute(s, [rootRec], []).rootOf.has(ping!.pid)).toBe(false);
   });
 });
@@ -1628,3 +1641,4 @@ git commit -m "docs: Windows 进程归属——设计加注、AGENTS 要点与�
 - 任务 3：击杀器改为「核对身份 + 逐跳核对因果的树杀」，一次 PowerShell 调用完成，不用 `taskkill /T`（设计 §5.6、D18、R-P8）；`KillTarget { pid, startMs }` 取代裸 pid，`TASKKILL_TIMEOUT_MS` 改为 `KILL_SCRIPT_TIMEOUT_MS = 15000`；任务 6 的关系锁与任务 10 的击杀用例随之调整。
 - 任务 2：另四条用例（O3、O5、两条 O6）的快照同样改成开拍不早于登记（第一轮订正只改了四条，漏了这四条）。
 - 任务 3 / 6：`refresh({ fresh: true })`——工具不共用早于目标登记的在途快照；`sweep` 遇到晚于快照开拍才登记的根再拍一张（至多两张）。
+- 任务 2 / 3 / 4：直接子进程窗口的下侧改用「调用 `spawn()` 之前」的时刻 `spawnCalledAt`（设计 R-P9）；`RootRecord` 多一个字段，`proc-group:register` 多报一个时刻，引擎的 `register` 入参多一个可选项。
