@@ -8,7 +8,7 @@
 
 ## [未发布] — Windows 进程归属与回收
 
-依据 spec `docs/specs/2026-12-11-windows-process-ownership-design.md`（取舍一句话：**「给 Windows 补一张进程图——登记的 shell 是根，按父 pid 链加创建时间认后代；三个进程工具、回合收割、退出清扫、启动清扫共用这一张图」**；实施期修订 R-P1–R-P11 见其附录 A，已知限制 L3–L11 见 §7）与 `docs/plans/2026-12-11-windows-process-ownership.md`。分支 `fix/windows-process-ownership`（基线 `main@b0bd9b2d`，最终代码 `e7246242`）；消费面矩阵 `.omo/feature-matrices/2026-12-11-windows-process-ownership.md`（gitignored，W5 已回填自动化证据）。**本批未动版本号（修复类，三处 `package.json` 仍为 `2.1.0-alpha.94`）。**
+依据 spec `docs/specs/2026-12-11-windows-process-ownership-design.md`（取舍一句话：**「给 Windows 补一张进程图——登记的 shell 是根，按父 pid 链加创建时间认后代；三个进程工具、回合收割、退出清扫、启动清扫共用这一张图」**；实施期修订 R-P1–R-P12 见其附录 A，已知限制 L3–L11 见 §7）与 `docs/plans/2026-12-11-windows-process-ownership.md`。分支 `fix/windows-process-ownership`（基线 `main@b0bd9b2d`，最终代码 `e7472e39`）；消费面矩阵 `.omo/feature-matrices/2026-12-11-windows-process-ownership.md`（gitignored，W5 已回填自动化证据）。**本批未动版本号（修复类，三处 `package.json` 仍为 `2.1.0-alpha.94`）。**
 
 ### 问题
 
@@ -16,18 +16,19 @@ Windows 11 实录（2026-12-11）：会话里 agent 启动一组 Spring Cloud �
 
 ### 改动
 
-- **单次 PowerShell 异步快照（`sandbox/win-process-view.ts`，`f5559fb4`）**：一次 PowerShell 调用采集 `Win32_Process`、`Get-Process.StartTime`（避开 PS 5.1/7 对 CIM `CreationDate` 的 Kind 差异，D3）与 `Get-NetTCPConnection -State Listen`；异步单飞并支持 `{ fresh: true }` 绕过两层单飞；超时 `WIN_SNAPSHOT_TIMEOUT_MS = 12000`，失败抛错绝不当空，连续失败告警节流；日志与报错不回显命令行（D15）。
+- **单次 PowerShell 异步快照（`sandbox/win-process-view.ts`，`1cf5d5b3..f5559fb4`）**：一次 PowerShell 调用采集 `Win32_Process`、`Get-Process.StartTime`（避开 PS 5.1/7 对 CIM `CreationDate` 的 Kind 差异，D3）与 `Get-NetTCPConnection -State Listen`；异步单飞并支持 `{ fresh: true }` 绕过两层单飞；超时 `WIN_SNAPSHOT_TIMEOUT_MS = 12000`，失败抛错绝不当空，连续失败告警节流；日志与报错不回显命令行（D15）。
 - **纯函数归属判定（`sandbox/win-process-ownership.ts`，`752bcca9`..`84cdad33`）**：以登记的 shell 为根，按 `O1–O6` 规则认领后代与精确身份（`Observed`）；单向余量（因果方向 `CLOCK_SLACK_MS = 50`，`IDENTITY_TOLERANCE_MS = 2000` 仅留退路与 O5 上侧，R-P5）、双根同命中均不认（R-P6）、根仅参与 `takenAt ≥ spawnedAt` 的快照（O4 豁免，R-P7）、直接子进程下侧用 `spawnCalledAt − SLACK`（R-P9）、死根窗口加持有者三段闸且双 O1 争议不取窗口（R-P10）。
 - **台账、核对身份逐跳树杀与引擎（`sandbox/proc-ledger.ts`、`sandbox/win-taskkill.ts`、`sandbox/win-process-ownership.ts`，`a6240e88`、`1a801337`）**：根与观测项落盘 `kv_store`（键 `proc_ledger`，零迁移，坏 JSON 按空并 warn）；单次 PowerShell 调用核对 `(pid, startMs)` 后再杀，沿父子表逐跳核对父子因果、不用 `taskkill /T`（D18 / R-P8，超时 `KILL_SCRIPT_TIMEOUT_MS = 15000` + 退出等待 `EXIT_WAIT_MS = 3000`）；PS 5.1 多目标用 `@((...))` 展开、`boot` 清扫冻结初始根键集、顶端覆盖活后代却回报 `gone` / `reused` 时保留根与观测项留待下拍按 O4 补杀（R-P11）。
-- **线协议与四消费点单点分派（`tools/proc-group-report.ts`、`sandbox/process-registry.ts`、`agent-runner.ts`、`process-bridge.ts`、`process-tools.ts`，`8a8a3df9`..`49562565`）**：`proc-group:register` 新增 `spawnCalledAt` / `spawnedAt`，新增 `proc-group:exit`（两端契约锁 + IPC 断链写错防护）；平台专属逻辑仅经 `process-registry.ts` 的 `winEngine()` 分派（POSIX 实现体与既有用例零改动，R-P2）：回合收割改 500ms 防抖单飞清扫、不再无快照 `taskkill`；`process_list` / `process_keep` / `process_kill` 接通并一律 `fresh: true`（快照失败不清表不谎报，区隔「无法获取进程信息」与「不属于本回合」，`kill` 零击杀报错转 `{ ok: false, error }`、部分击杀透出 error 行，子进程桥 `BRIDGE_TIMEOUT_MS` 从 15s 提到 30s 带关系锁 R-P1）；`sweepTaggedOrphans` 在 Windows 改为异步发起 `boot` 台账清扫。
+- **线协议与四消费点单点分派（`tools/proc-group-report.ts`、`sandbox/process-registry.ts`、`agent-runner.ts`、`process-bridge.ts`、`process-tools.ts`，`8a8a3df9`..`49562565`）**：`proc-group:register` 新增 `spawnCalledAt` / `spawnedAt`，新增 `proc-group:exit`（两端契约锁 + IPC 断链写错防护）；平台专属逻辑仅经 `process-registry.ts` 的 `winEngine()` 分派（POSIX 实现体与既有用例零改动，R-P2）：回合收割改 500ms 防抖单飞清扫、不再无快照 `taskkill`；`process_list` / `process_keep` / `process_kill` 接通并拍快照时一律 `fresh: true`（`pgid` 路径按设计免快照；快照失败不清表不谎报，区隔「无法获取进程信息」与「不属于本回合」，`kill` 零击杀报错转 `{ ok: false, error }`、部分击杀透出 error 行，子进程桥 `BRIDGE_TIMEOUT_MS` 从 15s 提到 30s 带关系锁 R-P1）；`sweepTaggedOrphans` 在 Windows 改为异步发起 `boot` 台账清扫。
 - **全平台有预算异步退出序列（`quit-sequence.ts`、`index.ts`、`files/file-io/index.ts`，`69ef4f14`）**：`before-quit` 改为 `idle / running / done` 三态防重入编排，总预算 `QUIT_BUDGET_MS = 15000`；顺序停运行时、路由、任务、Hub、OAuth 并等待插件服务（`PLUGIN_STOP_TIMEOUT_MS = 3000`），win32 追加 `winSweepTwice`（剩余 ≥ `WIN_SWEEP_VERIFY_MIN_REMAIN_MS = 6000` 时复核第二拍并补杀）；完成后重调 `app.quit()` 保留 `will-quit` 消费者，超预算显式 `closeFileIoForQuit()` 后 `app.exit(0)`；序列进行中忽略 `second-instance`。
 - **跨平台安全网（`tools/disconnect-exit.ts`、`tools/shell-background.ts`、`tools/background-tasks.ts`、`runtime-entry.ts`，`e7246242`）**：runtime 子进程监听 IPC `disconnect`，在 `DISCONNECT_CLEANUP_BUDGET_MS = 3000` 内经 `killProcessGroupSync` 收掉全部后台命令后 `process.exit(0)`（D11）。
+- **整分支评审修复波（R-P12，`e7472e39`）**：Windows 路径改按精确 `RootKey` 索引与授权（`winRootsByStream` / `winKeptRoots` + `setKeptByKey` / `forgetRootByKey` / `markExitedInStream` / `hasRootKey`，保留 POSIX `keptGroups` 与单 PID 兼容回退）；`win-taskkill.ts` 杀树非零退出后复查目标是否已死或换身份，仍存活超时扣减 `killed`；快照与击杀脚本对 `$p.StartTime` 显式判空、解析器收紧 `start` 为非负安全整数；`killRoundProcessWin` 经 `killRootsWithSnapshot` 绑定当次快照消除并发错位；`boot` 清扫不再抑制启动后新回合 `reapRound`；runtime `disconnect` 经 `filterLiveBgForDisconnect` 过滤已退出项并逐次透传剩余预算；同步收口 O4 矛盾观测项置争议、`isValidPgid` 收紧至安全整数、`exitNow` 经 `try/catch/finally` 强退兜底。
 - **Windows 真 PowerShell 集成测试（`tests/sandbox/win-process-view.win32.test.ts`，`0d6f0062`..`1a99a110`）**：9 条 `describe.skipIf(process.platform !== 'win32')` 用例，覆盖真实快照、TCP 监听、实录断壳后代、身份核对不误杀、L3 回归锁、PS 5.1/7 计时与体积、时区换算、stderr 无 CLIXML、多目标混合击杀。
 
 ### 全量门禁与验证
 
-- 两个 workspace 依次全量实测（macOS，先重建 `electron/dist`）：`typecheck` / `lint` 0 错误；electron **768 文件 / 8731 用例**（765 文件 / 8712 通过，3 文件 / 19 平台条件跳过，耗时 126.62s；较基线 `main@b0bd9b2d` 净增 **11 文件 / 298 用例**，含新增 `win-process-view.win32.test.ts` 1 文件 / 9 用例在非 Windows 跳过）；renderer **298 文件 / 4736 用例**（全部通过，耗时 42.42s，与基线一致，renderer 零改动）。
-- 隔离与进程卫生：`lsof ~/.momo-studio/state.db-wal` 未见测试进程持有（仅本机运行中的 dev App PID 84189）；零孤儿 vitest worker。
+- 两个 workspace 依次全量实测（macOS，先重建 `electron/dist`，`node electron/scripts/asar-probe.cjs electron` 实证 `graphSize: 379, offenders: []`）：`typecheck` / `lint` 0 错误；electron **768 文件 / 8746 用例**（765 文件 / 8727 通过，3 文件 / 19 平台条件跳过，耗时 129.72s；较基线 `main@b0bd9b2d` 净增 **11 文件 / 313 用例**，含新增 `win-process-view.win32.test.ts` 1 文件 / 9 用例在非 Windows 跳过）；renderer **298 文件 / 4736 用例**（全部通过，耗时 42.55s，与基线一致，renderer 零改动）。
+- 隔离与进程卫生：`lsof ~/.momo-studio/state.db-wal` 未见测试进程持有（仅本机运行中的 dev App），真实库修改时间全量前后一致；零孤儿 vitest worker。
 - **待真机验证**：`win-process-view.win32.test.ts` 与 Windows 真机验收清单（设计 §8.4 S1–S7）需负责人在 Windows 机器上实跑验收。
 
 ### 已知限制与升级注意
