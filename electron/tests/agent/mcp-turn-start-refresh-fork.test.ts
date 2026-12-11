@@ -281,7 +281,9 @@ describe.skipIf(!hasDist)('回合起点补发现（真实 fork dist 产物）', 
     await waitForChunk(chunks, 'end', 20_000);
 
     const bodies = llmServer.recordedBodies();
-    expect(bodies.length).toBeGreaterThan(0);
+    // Review Focus 5：回合只发一次模型请求——夹具回的补全没有 tool_call，
+    // 回合在一次请求后结束（这里数的是记录到的请求体，不是次数零假的下限）
+    expect(bodies.length).toBe(1);
     for (const raw of bodies) {
       const parsed = JSON.parse(raw) as {
         tools?: Array<{ function?: { name?: string } }>;

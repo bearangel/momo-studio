@@ -10,7 +10,12 @@
 //   · 排队期间用户消息开了新回合 → 更早排队项被清除（B3——并发回合的历史
 //     已含答复行，不再补叫；「task-config 已发、子进程未读历史」的窄窗口
 //     可能重复叫起一次，按 at-least-once 接受）
-//   · stopAll / 会话解散清队列，idle 不再叫起（B4 / B7）
+//   · stopAll / 会话解散 / RouterService.stop() 清队列，之后的 idle 不再叫起（B4 / B7 / B14）
+//   · 同一会话里其他成员开回合、flush 只见另一作用域车道 → 队长的排队项保留（B9 / B10）
+//   · 多条排队项合并一次叫起：正文按入队顺序拼接、流 id 取最后一条带的（B11）
+//   · 同一 agent 的多个会话各有排队项 → 空闲边沿各自叫起、各用自己的正文（B12）
+//   · 结束会话有未闭合周期 → 先叫起，周期闭合留给叫起回合自己的空闲边沿（B13）
+//   · 叫起失败只 warn 留痕、不产生未处理拒绝，排队项出队（B15）
 //
 // fixture 保真度（momo-test-rules）：真实 SQLite + 真实 RouterService；mock 只落
 // 在 runner 进程边界（executeTask / steer / hasActiveForSession 结构子集）。夹具
@@ -339,17 +344,19 @@ describe('人工答复忙时排队（Task 3）', () => {
   });
 
   it('B11 同一会话多条排队项：合并成一次叫起，正文按入队顺序拼接，流 id 取最后一条带的', async () => {
+    // 中间带 id、末条不带：只看最后一条（或取第一条带的）的实现都会漏掉带 id
+    // 的中间项——顺序与缺位的组合让「倒序找最后一条带的」有牙
     leaderBusyWithStream('s-live');
     await svc.routeHumanAnswer({ sessionId: sess1, assignmentId: 'inst-pm', body: '【人工答复】第一条', streamSessionId: 's-ans-1' });
-    await svc.routeHumanAnswer({ sessionId: sess1, assignmentId: 'inst-pm', body: '【人工答复】第二条' });
-    await svc.routeHumanAnswer({ sessionId: sess1, assignmentId: 'inst-pm', body: '【人工答复】第三条', streamSessionId: 's-ans-3' });
+    await svc.routeHumanAnswer({ sessionId: sess1, assignmentId: 'inst-pm', body: '【人工答复】第二条', streamSessionId: 's-ans-2' });
+    await svc.routeHumanAnswer({ sessionId: sess1, assignmentId: 'inst-pm', body: '【人工答复】第三条' });
     expect(__pendingHumanAnswersForTest().get(sess1)).toHaveLength(3);
     idle(sess1);
     await flushWake();
     expect(pm.executeTask).toHaveBeenCalledTimes(1);
     const task = pm.executeTask.mock.calls[0]![0] as TaskConfig;
     expect(task.body).toBe('【人工答复】第一条\n\n【人工答复】第二条\n\n【人工答复】第三条');
-    expect(task.streamSessionId).toBe('s-ans-3');
+    expect(task.streamSessionId).toBe('s-ans-2');
     expect(__pendingHumanAnswersForTest().size).toBe(0);
   });
 
@@ -375,10 +382,13 @@ describe('人工答复忙时排队（Task 3）', () => {
     leaderBusyWithStream('s-live');
     await svc.routeHumanAnswer({ sessionId: sess1, assignmentId: 'inst-pm', body: '【人工答复】批准' });
     insertCycleAnchor(sess1, []); // 回合进行中周期被打开
+    const { cycleNo } = hasOpenCycle(sess1);
     idle(sess1);
     await flushWake();
     expect(pm.executeTask).toHaveBeenCalledTimes(1);
-    expect(hasOpenCycle(sess1).open).toBe(true);
+    // cycleNo 一并钉住：只断言 open 分不出「保持打开」与「关了又开」——防夹具
+    // 将来重开周期时假绿
+    expect(hasOpenCycle(sess1)).toMatchObject({ open: true, cycleNo });
   });
 
   it('B14 服务级 stop() 清空队列：之后到达的空闲边沿不再叫起', async () => {

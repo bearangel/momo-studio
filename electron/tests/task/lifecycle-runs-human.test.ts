@@ -150,12 +150,13 @@ function errorOf(call: () => unknown): unknown {
   }
 }
 
-/** 会话内 system 行计数（注入断言载体；stream_session_id 供投递载荷断言复用） */
+/** 会话内 system 行计数（注入断言载体；stream_session_id 供投递载荷断言复用）。
+ * stream_session_id 列可空（交接行等 system 行实际是 null），类型照列标 */
 function systemRows(sessionId: string): Array<{
   sender: string;
   event_type: string;
   body: string;
-  stream_session_id: string;
+  stream_session_id: string | null;
 }> {
   return getDb()
     .prepare(
@@ -165,7 +166,7 @@ function systemRows(sessionId: string): Array<{
     sender: string;
     event_type: string;
     body: string;
-    stream_session_id: string;
+    stream_session_id: string | null;
   }>;
 }
 
@@ -271,6 +272,13 @@ describe('2) answerHuman：answered + in_progress + 系统注入 + 投递', () =
       body: sys[0]!.body,
       streamSessionId: sys[0]!.stream_session_id,
     });
+    // 载荷形状：恰好这四个键——多出任何字段（包括值为 undefined 的）都红
+    expect(Object.keys(routeHumanAnswerMock.mock.calls[0]![0] as object).sort()).toEqual([
+      'assignmentId',
+      'body',
+      'sessionId',
+      'streamSessionId',
+    ]);
   });
 });
 

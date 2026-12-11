@@ -13,8 +13,8 @@
 // 夹具照 mcp-discovery-retry.test.ts：真实 mcp-bridge、process.send 桩、
 // emitChildIpcMessage 下行投递、__resetMcpDiscoveryStateForTest /
 // __setMcpDiscoveryClockForTest。预算的流逝用 Date.now（不注入时钟——注入
-// 时钟只管退避表）；B1 用 fake timers 让时钟与到点严格同步（真钟下该断言
-// 零裕量，见用例内注释），其余用例仍走真实可等的 10ms–2s 小预算。
+// 时钟只管退避表）；B1 / B5 / B6 / B7 用 fake timers 让时钟与到点严格同步
+// （真钟下零裕量或要实等 30s，见用例内注释），B2–B4 走真实可等的小预算。
 // process.stderr.write 在 beforeEach 静音（发现失败会真实写 stderr，测试
 // 输出保持干净），afterEach 还原——写法同 mcp-turn-start-refresh.test.ts。
 
@@ -69,7 +69,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  // B1 启用了 fake timers；无论用例成败都还原真钟，B2–B4 与后续文件保持真定时器行为
+  // B1 / B5 / B6 / B7 启用了 fake timers；无论用例成败都还原真钟，B2–B4 与后续文件保持真定时器行为
   vi.useRealTimers();
   process.send = originalSend;
   restoreStderr?.();
@@ -156,8 +156,11 @@ describe('启动期 MCP 发现预算（agent-wake-reliability · 子进程侧）
     expect(settled).toBe(false);
     expect(mcpDiscoveryFailureOf('slow-b')).toBeNull();
     await vi.advanceTimersByTimeAsync(1);
-    await p;
+    // 断言在 await p 之前：钳制失效（B 拿满单 server 预算 100ms）时 settled 保持
+    // false——这里先红（expected false to be true），而不是 await p 永不结算挂到
+    // 用例超时、失败信息只剩 "Test timed out"；await p 留在后面照常让 promise 结算
     expect(settled).toBe(true);
+    await p;
     expect(mcpDiscoveryFailureOf('slow-b')).not.toBeNull();
   });
 
