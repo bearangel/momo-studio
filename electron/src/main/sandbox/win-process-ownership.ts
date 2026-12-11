@@ -523,7 +523,7 @@ function buildKillTargets(
  * 沿与 pickKillTargets 同口径的因果父边向上追踪，找出闭包里覆盖成员 pid 的击杀目标 pid。
  * 找不到（例如极端手造环或快照缺行）返回 null——结算时按「未覆盖」保守保留该根。
  */
-function findCoveringTarget(
+export function findCoveringTarget(
   pid: number,
   closure: ReadonlySet<number>,
   targetPidSet: ReadonlySet<number>,
@@ -970,6 +970,14 @@ function isPidAlive(pid: number): boolean {
     return true;
   } catch (err) {
     return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
+}
+
+/** 进程工具（Windows 引擎路径）在快照或查询失败时抛出的错误，message 即给模型看的中文说明 */
+export class WinProcessToolError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'WinProcessToolError';
   }
 }
 

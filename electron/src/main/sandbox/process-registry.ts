@@ -30,7 +30,16 @@
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { logger } from '../logger';
-import { createDefaultOwnershipEngine, type OwnershipEngine } from './win-process-ownership';
+import {
+  createDefaultOwnershipEngine,
+  findCoveringTarget,
+  WinProcessToolError,
+  type Attribution,
+  type OwnershipEngine,
+  type RootKey,
+} from './win-process-ownership';
+import type { WinSnapshot } from './win-process-view';
+import type { KillOutcome, KillTarget } from './win-taskkill';
 
 /** streamSessionId → 该回合登记的进程组/进程 id 集合 */
 const groupsByStream = new Map<string, Set<number>>();
@@ -501,9 +510,10 @@ export function __registeredForTest(): Map<string, Set<number>> {
   return new Map(Array.from(groupsByStream, ([k, v]) => [k, new Set(v)]));
 }
 
-/** 测试用：清空登记表 */
+/** 测试用：清空登记表与保留表 */
 export function __clearRegistryForTest(): void {
   groupsByStream.clear();
+  keptGroups.clear();
 }
 
 // ── 回合进程管理（process_kill / process_list 工具的主进程侧支撑）──
@@ -713,4 +723,450 @@ export function killRoundProcess(
     }
   }
   return { killedGroups, refused };
+}
+
+// ── Windows 归属引擎路径（设计 §5.6 / 附录 A R-P2）──
+// POSIX 版 listRoundProcesses / keepRoundProcess / killRoundProcess 一行不动；
+// Windows 引擎在场时由 agent-runner.ts 的 routeProcessOpToChild 分派到下方三个异步函数。
+
+/** 提取错误消息，供「无法获取进程信息（原因）」拼接 */
+function formatWinToolErr(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** 取归属结果里某根键名下的存活成员（pid + 命令行；命令为空时回落镜像名） */
+function membersOfWinRootKey(
+  key: RootKey,
+  attribution: Attribution,
+  snapshot: WinSnapshot,
+): Array<{ pid: number; command: string }> {
+  const pids = attribution.members.get(key) ?? [];
+  const members: Array<{ pid: number; command: string }> = [];
+  for (const pid of pids) {
+    const row = snapshot.rows.get(pid);
+    if (row === undefined) continue;
+    members.push({ pid, command: row.command || row.name });
+  }
+  return members;
+}
+
+/**
+ * 列出某回合登记的进程组及同 workspace 保留组（Windows 引擎路径）。
+ *   - 登记表与保留表均为空时免拍快照，直接返回 []
+ *   - 需要快照时一律传 { fresh: true }，避免复用早于刚起进程登记的在途快照
+ *   - 快照失败：绝不清登记表 / 保留表、不 forgetRoot，抛 WinProcessToolError
+ *   - 快照成功且零成员：出清登记表 / 保留表并 forgetRoot
+ */
+export async function listRoundProcessesWin(
+  streamSessionId: string,
+  workspaceId?: string,
+): Promise<RoundProcessInfo[]> {
+  const initialRoundPgids = groupsByStream.get(streamSessionId);
+  const roundCandidates = initialRoundPgids ? [...initialRoundPgids] : [];
+  const keptCandidates = workspaceId !== undefined
+    ? [...keptGroups.values()].filter((k) => k.workspaceId === workspaceId)
+    : [];
+  if (roundCandidates.length === 0 && keptCandidates.length === 0) {
+    return [];
+  }
+
+  const win = winEngine();
+  if (win === null) {
+    throw new WinProcessToolError('无法获取进程信息（Windows 进程归属引擎未启用）');
+  }
+
+  let snapshot: WinSnapshot;
+  let attribution: Attribution;
+  try {
+    ({ snapshot, attribution } = await win.refresh({ fresh: true }));
+  } catch (err) {
+    throw new WinProcessToolError(`无法获取进程信息（${formatWinToolErr(err)}）`);
+  }
+
+  const out: RoundProcessInfo[] = [];
+  const currentRoundPgids = groupsByStream.get(streamSessionId);
+  if (currentRoundPgids !== undefined) {
+    for (const pgid of roundCandidates) {
+      // await 期间可能已被 process_keep 移出或被收割，不在当前表中则跳过
+      if (!currentRoundPgids.has(pgid)) continue;
+      const key = win.keyOfPid(pgid);
+      const members = key !== null ? membersOfWinRootKey(key, attribution, snapshot) : [];
+      if (members.length === 0) {
+        currentRoundPgids.delete(pgid);
+        win.forgetRoot(pgid);
+        continue;
+      }
+      out.push({ pgid, members });
+    }
+    if (currentRoundPgids.size === 0) groupsByStream.delete(streamSessionId);
+  }
+
+  if (workspaceId !== undefined) {
+    for (const candidate of keptCandidates) {
+      const kept = keptGroups.get(candidate.pgid);
+      if (kept === undefined || kept.workspaceId !== workspaceId) continue;
+      const key = win.keyOfPid(kept.pgid);
+      const members = key !== null ? membersOfWinRootKey(key, attribution, snapshot) : [];
+      if (members.length === 0) {
+        keptGroups.delete(kept.pgid);
+        win.forgetRoot(kept.pgid);
+        continue;
+      }
+      out.push({
+        pgid: kept.pgid,
+        members,
+        kept: true,
+        ...(kept.port !== undefined ? { port: kept.port } : {}),
+      });
+    }
+  }
+
+  return out;
+}
+
+/**
+ * 保留本回合进程组（Windows 引擎路径）：
+ *   - pgid 路径免拍快照直接判授权（与 POSIX 版一致）
+ *   - pid / port 路径拍新鲜快照（{ fresh: true }）并严格区分「无法获取进程信息」与「不属于本回合」
+ *   - 成功后从回合表移入保留表并调引擎 setKept(pgid, true)
+ */
+export async function keepRoundProcessWin(
+  streamSessionId: string,
+  workspaceId: string,
+  target: { pgid?: number; pid?: number; port?: number },
+): Promise<{ ok: true; pgid: number; port?: number } | { ok: false; error: string }> {
+  const initialAuthorized = groupsByStream.get(streamSessionId);
+  if (!initialAuthorized || initialAuthorized.size === 0) {
+    return { ok: false, error: '本回合无可保留的后台进程（先用 bash 后台启动服务）' };
+  }
+
+  const win = winEngine();
+  if (win === null) {
+    return { ok: false, error: '无法获取进程信息（Windows 进程归属引擎未启用）' };
+  }
+
+  let resolvedPgid: number | null = null;
+  if (target.pgid !== undefined) {
+    resolvedPgid = initialAuthorized.has(target.pgid) ? target.pgid : null;
+  } else if (target.pid !== undefined || target.port !== undefined) {
+    let snapshot: WinSnapshot;
+    let attribution: Attribution;
+    try {
+      ({ snapshot, attribution } = await win.refresh({ fresh: true }));
+    } catch (err) {
+      return { ok: false, error: `无法获取进程信息（${formatWinToolErr(err)}）` };
+    }
+
+    const currentAuthorized = groupsByStream.get(streamSessionId);
+    if (!currentAuthorized || currentAuthorized.size === 0) {
+      return { ok: false, error: '本回合无可保留的后台进程（先用 bash 后台启动服务）' };
+    }
+
+    const authorizedKeyToPgid = new Map<RootKey, number>();
+    for (const pgid of currentAuthorized) {
+      const key = win.keyOfPid(pgid);
+      if (key !== null) authorizedKeyToPgid.set(key, pgid);
+    }
+
+    let infoError: string | null = null;
+    if (target.pid !== undefined) {
+      const key = attribution.rootOf.get(target.pid);
+      if (key !== undefined && authorizedKeyToPgid.has(key)) {
+        resolvedPgid = authorizedKeyToPgid.get(key) ?? null;
+      } else {
+        const row = snapshot.rows.get(target.pid);
+        if (row !== undefined && row.startMs === null) {
+          infoError = '无法获取进程信息（进程启动时刻读不到）';
+        }
+      }
+    }
+
+    if (resolvedPgid === null && target.port !== undefined) {
+      if (snapshot.listeners === null) {
+        return { ok: false, error: '无法获取进程信息（端口监听信息不可用）' };
+      }
+      const listenPids = snapshot.listeners.get(target.port) ?? [];
+      let missingRow = false;
+      let missingStartMs = false;
+      for (const lp of listenPids) {
+        const key = attribution.rootOf.get(lp);
+        if (key !== undefined && authorizedKeyToPgid.has(key)) {
+          resolvedPgid = authorizedKeyToPgid.get(key) ?? null;
+          break;
+        }
+        const row = snapshot.rows.get(lp);
+        if (row === undefined) missingRow = true;
+        else if (row.startMs === null) missingStartMs = true;
+      }
+      if (resolvedPgid === null) {
+        if (missingStartMs) {
+          infoError = '无法获取进程信息（端口监听进程的启动时刻读不到）';
+        } else if (missingRow) {
+          infoError = '无法获取进程信息（端口监听进程不在进程表中）';
+        }
+      }
+    }
+
+    if (resolvedPgid === null && infoError !== null) {
+      return { ok: false, error: infoError };
+    }
+  }
+
+  const authorized = groupsByStream.get(streamSessionId);
+  if (resolvedPgid === null || !authorized || !authorized.has(resolvedPgid)) {
+    return { ok: false, error: '目标进程不属于本回合启动的进程（keep 仅限自己启动的服务）' };
+  }
+
+  const keptCount = [...keptGroups.values()].filter((k) => k.workspaceId === workspaceId).length;
+  if (keptCount >= KEEP_LIMIT_PER_WORKSPACE) {
+    return {
+      ok: false,
+      error: `本工作空间保留服务已达上限 ${KEEP_LIMIT_PER_WORKSPACE}——先用 process_kill 关闭不再需要的`,
+    };
+  }
+
+  authorized.delete(resolvedPgid);
+  if (authorized.size === 0) groupsByStream.delete(streamSessionId);
+  keptGroups.set(resolvedPgid, {
+    pgid: resolvedPgid,
+    workspaceId,
+    port: target.port,
+    streamSessionId,
+    keptAt: Date.now(),
+  });
+  win.setKept(resolvedPgid, true);
+  return { ok: true, pgid: resolvedPgid, ...(target.port !== undefined ? { port: target.port } : {}) };
+}
+
+/**
+ * 授权击杀（Windows 引擎路径）：
+ *   - 授权口径与 POSIX 一致：本回合登记 ∪ 同 workspace 保留组
+ *   - 仅指定 pgid 且未授权时免拍快照直接拒绝；其余路径拍新鲜快照（{ fresh: true }）
+ *   - 严格区分「无法获取进程信息」（快照失败 / listeners=null / startMs=null / 监听 pid 不在进程表）
+ *     与「不属于本回合或本工作空间保留服务」
+ *   - 目标根无存活成员时不调 killRoots，直接出清登记表/保留表并 forgetRoot（零击杀，不谎报）
+ *   - 击杀结算按 R-P11 与 OwnershipEngine.runSweep 同口径校验因果覆盖：
+ *     未清完的根保留登记表与引擎根并透出 error，仅全部成员确认清除的根出清并 forgetRoot
+ */
+export async function killRoundProcessWin(
+  streamSessionId: string,
+  target: { pgid?: number; pid?: number; port?: number },
+  workspaceId?: string,
+): Promise<KillRoundResult> {
+  const win = winEngine();
+  if (win === null) {
+    return { killedGroups: 0, refused: [], error: '无法获取进程信息（Windows 进程归属引擎未启用）' };
+  }
+
+  const isAuthorizedPgid = (pgid: number): boolean => {
+    if (groupsByStream.get(streamSessionId)?.has(pgid)) return true;
+    const kept = keptGroups.get(pgid);
+    return kept !== undefined && workspaceId !== undefined && kept.workspaceId === workspaceId;
+  };
+
+  if (target.pgid === undefined && target.pid === undefined && target.port === undefined) {
+    return { killedGroups: 0, refused: [] };
+  }
+
+  // 仅按 pgid 杀且未授权：免拍快照直接拒绝（设计 §5.6）
+  if (
+    target.pgid !== undefined
+    && target.pid === undefined
+    && target.port === undefined
+    && !isAuthorizedPgid(target.pgid)
+  ) {
+    return {
+      killedGroups: 0,
+      refused: [`pgid ${target.pgid} 不属于本回合进程或本工作空间保留服务`],
+    };
+  }
+
+  let snapshot: WinSnapshot;
+  let attribution: Attribution;
+  try {
+    ({ snapshot, attribution } = await win.refresh({ fresh: true }));
+  } catch (err) {
+    return { killedGroups: 0, refused: [], error: `无法获取进程信息（${formatWinToolErr(err)}）` };
+  }
+
+  // await 后按最新登记表与保留表构建授权根映射
+  const authorizedPgids = new Set<number>(groupsByStream.get(streamSessionId));
+  if (workspaceId !== undefined) {
+    for (const kept of keptGroups.values()) {
+      if (kept.workspaceId === workspaceId) authorizedPgids.add(kept.pgid);
+    }
+  }
+  const authorizedKeyToPgid = new Map<RootKey, number>();
+  for (const pgid of authorizedPgids) {
+    const key = win.keyOfPid(pgid);
+    if (key !== null) authorizedKeyToPgid.set(key, pgid);
+  }
+
+  const wantedPgids = new Set<number>();
+  const refused: string[] = [];
+  const infoErrors: string[] = [];
+
+  if (target.pgid !== undefined) {
+    if (authorizedPgids.has(target.pgid)) {
+      wantedPgids.add(target.pgid);
+    } else {
+      refused.push(`pgid ${target.pgid} 不属于本回合进程或本工作空间保留服务`);
+    }
+  }
+
+  if (target.pid !== undefined) {
+    const key = attribution.rootOf.get(target.pid);
+    const matchedPgid = key !== undefined ? authorizedKeyToPgid.get(key) : undefined;
+    if (matchedPgid !== undefined) {
+      wantedPgids.add(matchedPgid);
+    } else {
+      const row = snapshot.rows.get(target.pid);
+      if (row === undefined) {
+        refused.push(`pid ${target.pid} 不存在`);
+      } else if (row.startMs === null) {
+        infoErrors.push('无法获取进程信息（进程启动时刻读不到）');
+      } else {
+        refused.push(`pid ${target.pid} 不属于本回合进程或本工作空间保留服务`);
+      }
+    }
+  }
+
+  if (target.port !== undefined) {
+    if (snapshot.listeners === null) {
+      infoErrors.push('无法获取进程信息（端口监听信息不可用）');
+    } else {
+      const listenPids = snapshot.listeners.get(target.port) ?? [];
+      if (listenPids.length > 0) {
+        let matchedPort = false;
+        let missingRow = false;
+        let missingStartMs = false;
+        for (const lp of listenPids) {
+          const key = attribution.rootOf.get(lp);
+          const matchedPgid = key !== undefined ? authorizedKeyToPgid.get(key) : undefined;
+          if (matchedPgid !== undefined) {
+            wantedPgids.add(matchedPgid);
+            matchedPort = true;
+          } else {
+            const row = snapshot.rows.get(lp);
+            if (row === undefined) missingRow = true;
+            else if (row.startMs === null) missingStartMs = true;
+          }
+        }
+        if (!matchedPort) {
+          if (missingStartMs) {
+            infoErrors.push('无法获取进程信息（端口监听进程的启动时刻读不到）');
+          } else if (missingRow) {
+            infoErrors.push('无法获取进程信息（端口监听进程不在进程表中）');
+          } else {
+            refused.push(`端口 ${target.port} 的监听进程不属于本回合进程或本工作空间保留服务`);
+          }
+        }
+      }
+    }
+  }
+
+  if (wantedPgids.size === 0) {
+    return {
+      killedGroups: 0,
+      refused,
+      ...(infoErrors.length > 0 ? { error: infoErrors.join('；') } : {}),
+    };
+  }
+
+  const clearPgidRegistry = (pgid: number): void => {
+    const set = groupsByStream.get(streamSessionId);
+    if (set !== undefined) {
+      set.delete(pgid);
+      if (set.size === 0) groupsByStream.delete(streamSessionId);
+    }
+    keptGroups.delete(pgid);
+  };
+
+  const liveEntries: Array<{ pgid: number; key: RootKey; members: number[] }> = [];
+  for (const pgid of wantedPgids) {
+    const key = win.keyOfPid(pgid);
+    const members = key !== null ? (attribution.members.get(key) ?? []) : [];
+    if (key === null || members.length === 0) {
+      // 目标已无存活成员：不调 killRoots，直接出清登记表/保留表并忘根（零击杀，不谎报）
+      clearPgidRegistry(pgid);
+      win.forgetRoot(pgid);
+      continue;
+    }
+    liveEntries.push({ pgid, key, members });
+  }
+
+  if (liveEntries.length === 0) {
+    return {
+      killedGroups: 0,
+      refused,
+      ...(infoErrors.length > 0 ? { error: infoErrors.join('；') } : {}),
+    };
+  }
+
+  let targets: KillTarget[];
+  let outcomes: KillOutcome[];
+  try {
+    ({ targets, outcomes } = await win.killRoots(liveEntries.map((e) => e.key)));
+  } catch (err) {
+    const errors = [...infoErrors, `无法获取进程信息（${formatWinToolErr(err)}）`];
+    return { killedGroups: 0, refused, error: errors.join('；') };
+  }
+
+  const closure = new Set<number>();
+  for (const entry of liveEntries) {
+    for (const pid of entry.members) closure.add(pid);
+  }
+  const targetPidSet = new Set(targets.map((t) => t.pid));
+  const outcomeByPid = new Map<number, KillOutcome>();
+  for (const o of outcomes) outcomeByPid.set(o.pid, o);
+
+  let killedGroups = 0;
+  const errors: string[] = [...infoErrors];
+
+  for (const entry of liveEntries) {
+    let allCleared = true;
+    let hadEffectiveKill = false;
+    let rootError: string | undefined;
+
+    for (const m of entry.members) {
+      const cover = findCoveringTarget(m, closure, targetPidSet, snapshot);
+      if (cover === null) {
+        allCleared = false;
+        if (rootError === undefined) rootError = `进程 ${m} 未能确认击杀覆盖`;
+        continue;
+      }
+      const outcome = outcomeByPid.get(cover);
+      if (outcome === undefined || !outcome.ok) {
+        allCleared = false;
+        if (rootError === undefined) rootError = outcome?.error ?? `进程 ${cover} 击杀失败`;
+        continue;
+      }
+      if (cover !== m && (outcome.status === 'gone' || outcome.status === 'reused')) {
+        // R-P11：顶端在快照到击杀之间自行退出或被复用，脚本未动手杀子树——
+        // 保留登记表 / 保留表与引擎根，避免漏杀活后代
+        allCleared = false;
+        if (rootError === undefined) {
+          rootError = `进程组 ${entry.pgid} 的顶端进程 ${cover} 已退出或被复用，后代进程未能确认终止`;
+        }
+        continue;
+      }
+      if (outcome.status !== 'gone' && outcome.status !== 'reused') {
+        hadEffectiveKill = true;
+      }
+    }
+
+    if (allCleared) {
+      clearPgidRegistry(entry.pgid);
+      win.forgetRoot(entry.pgid);
+      if (hadEffectiveKill) killedGroups += 1;
+    } else if (rootError !== undefined) {
+      errors.push(rootError);
+    }
+  }
+
+  return {
+    killedGroups,
+    refused,
+    ...(errors.length > 0 ? { error: errors.join('；') } : {}),
+  };
 }

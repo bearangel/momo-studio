@@ -31,9 +31,17 @@ import { WarmPool } from '../../src/main/agent/warm-pool';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import {
   registerProcessGroup,
+  registerFromChildMsg,
   __registeredForTest,
   __clearRegistryForTest,
+  __setWinEngineForTest,
 } from '../../src/main/sandbox/process-registry';
+import {
+  OwnershipEngine,
+  attribute,
+  rootKeyOf,
+} from '../../src/main/sandbox/win-process-ownership';
+import type { WinSnapshot } from '../../src/main/sandbox/win-process-view';
 import {
   insertTask,
   transitionTaskStatus,
@@ -1262,6 +1270,108 @@ describe('AgentRunner 父→子发信护栏（EPIPE 异步投递）', () => {
       );
     } finally {
       warnSpy.mockRestore();
+      runner.destroy();
+    }
+  });
+});
+
+describe('AgentRunner process-op Windows 路由与错误透传', () => {
+  it('winEngine 在场时分派到 *Win；kill 零击杀报错转 { ok: false, error }，部分击杀带 error 透传 payload', async () => {
+    const child = mkMockChild();
+    const warmPool = new WarmPool({ spawn: vi.fn().mockResolvedValue(child) });
+    await warmPool.warm('inst1');
+    const runner = mkRunner(warmPool);
+
+    const snapshotFailErr = new Error('超时');
+    const snapshotTwoRoots: WinSnapshot = {
+      takenAt: 9000,
+      rows: new Map([
+        [500, { pid: 500, ppid: 42, startMs: 1200, name: 'a.exe', command: 'cmd-500' }],
+        [700, { pid: 700, ppid: 43, startMs: 1200, name: 'b.exe', command: 'cmd-700' }],
+      ]),
+      listeners: new Map([[8080, [500, 700]]]),
+    };
+    const roots = [
+      { pid: 42, spawnCalledAt: 1000, spawnedAt: 1000, exitedAt: 1500, lastSeenAt: null, streamSessionId: 'ss-win-op', kept: false },
+      { pid: 43, spawnCalledAt: 1000, spawnedAt: 1000, exitedAt: 1500, lastSeenAt: null, streamSessionId: 'ss-win-op', kept: false },
+    ];
+    const attrTwoRoots = attribute(snapshotTwoRoots, roots, []);
+
+    const eng = {
+      register: vi.fn(),
+      markExited: vi.fn(() => true),
+      setKept: vi.fn(() => true),
+      forgetRoot: vi.fn(),
+      keyOfPid: vi.fn((pid: number) => (pid === 42 || pid === 43 ? rootKeyOf(pid, 1000) : null)),
+      rootsOfStream: vi.fn(() => []),
+      hasRoots: vi.fn(() => true),
+      refresh: vi.fn(),
+      killRoots: vi.fn(),
+      reapRound: vi.fn(),
+      sweep: vi.fn(),
+    };
+    __setWinEngineForTest(eng as unknown as OwnershipEngine);
+    registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 'ss-win-op', pgid: 42, spawnedAt: 1000 });
+    registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 'ss-win-op', pgid: 43, spawnedAt: 1000 });
+
+    const waitReply = async (requestId: string): Promise<{ ok?: boolean; payload?: unknown; error?: string }> => {
+      let found: { ok?: boolean; payload?: unknown; error?: string } | undefined;
+      await vi.waitFor(() => {
+        const calls = (child.send as unknown as ReturnType<typeof vi.fn>).mock.calls.map((c) => c[0]);
+        found = calls.find(
+          (m) => (m as { type?: string }).type === 'process-op:result' && (m as { requestId?: string }).requestId === requestId,
+        ) as { ok?: boolean; payload?: unknown; error?: string } | undefined;
+        expect(found).toBeDefined();
+      });
+      return found!;
+    };
+
+    try {
+      await runner.executeTask({
+        taskId: null,
+        executionSessionId: '!r:home',
+        body: 'x',
+        streamSessionId: 'ss-win-op',
+      });
+      const handler = getMessageHandler(child);
+
+      // 1. list 快照失败 → ok=false，error 含「无法获取进程信息」
+      eng.refresh.mockRejectedValueOnce(snapshotFailErr);
+      handler({ type: 'process-op', requestId: 'win-list-fail', op: 'list', streamSessionId: 'ss-win-op', workspaceId: 'ws1' });
+      const listFail = await waitReply('win-list-fail');
+      expect(listFail.ok).toBe(false);
+      expect(listFail.error).toContain('无法获取进程信息（超时）');
+
+      // 2. kill 零击杀且带 error（快照失败）→ ok=false，error 原样透传（不能包成 ok=true 的 0 击杀）
+      eng.refresh.mockRejectedValueOnce(snapshotFailErr);
+      handler({ type: 'process-op', requestId: 'win-kill-fail', op: 'kill', streamSessionId: 'ss-win-op', workspaceId: 'ws1', pid: 500 });
+      const killFail = await waitReply('win-kill-fail');
+      expect(killFail.ok).toBe(false);
+      expect(killFail.error).toBe('无法获取进程信息（超时）');
+
+      // 3. kill 部分击杀成功（killedGroups=1）且带 error → ok=true，payload 保留 killedGroups 与 error 供 process-tools 展示
+      eng.refresh.mockResolvedValueOnce({ snapshot: snapshotTwoRoots, attribution: attrTwoRoots });
+      eng.killRoots.mockResolvedValueOnce({
+        targets: [{ pid: 500, startMs: 1200 }, { pid: 700, startMs: 1200 }],
+        outcomes: [
+          { pid: 500, ok: true, status: 'kill', killed: 1 },
+          { pid: 700, ok: false, status: 'kill', error: '拒绝访问' },
+        ],
+      });
+      handler({ type: 'process-op', requestId: 'win-kill-partial', op: 'kill', streamSessionId: 'ss-win-op', workspaceId: 'ws1', port: 8080 });
+      const killPartial = await waitReply('win-kill-partial');
+      expect(killPartial.ok).toBe(true);
+      expect(killPartial.payload).toEqual({ killedGroups: 1, refused: [], error: '拒绝访问' });
+
+      // 4. keep by pgid（免快照）→ 走 keepRoundProcessWin 并通知引擎 setKept
+      handler({ type: 'process-op', requestId: 'win-keep-ok', op: 'keep', streamSessionId: 'ss-win-op', workspaceId: 'ws1', pgid: 43 });
+      const keepOk = await waitReply('win-keep-ok');
+      expect(keepOk.ok).toBe(true);
+      expect(keepOk.payload).toEqual({ ok: true, pgid: 43 });
+      expect(eng.setKept).toHaveBeenCalledWith(43, true);
+    } finally {
+      __setWinEngineForTest(null);
+      __clearRegistryForTest();
       runner.destroy();
     }
   });
