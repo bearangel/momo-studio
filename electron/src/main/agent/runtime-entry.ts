@@ -64,8 +64,10 @@ import {
 import { buildToolRegistry, executeTool as executeToolModule, getAllToolDefs } from './tools';
 // bash 后台命令表（设计 2026-12-07-bash-background-tasks R13 / §7）：聊天循环的
 // 两处消费——循环检测的豁免判定（真在等的读取不进签名窗口）与流收尾清理
-// （end chunk 发出后清掉本流的后台命令表）
-import { disposeBgCommands, isExemptBgReadCall } from './tools/background-tasks';
+// （end chunk 发出后清掉本流的后台命令表），另由 disconnect 收尾读取全表
+import { disposeBgCommands, isExemptBgReadCall, listAllBgCommands } from './tools/background-tasks';
+import { killProcessGroupSync } from './tools/shell-background';
+import { createDisconnectHandler, DISCONNECT_CLEANUP_BUDGET_MS } from './tools/disconnect-exit';
 // 协作机制按角色注入（设计 2026-11-29-dispatch-chain-off-task-board §5.3 / D2）：
 // 角色判定（Task 1）+ 每轮可见面的机制工具名单
 import {
@@ -647,6 +649,17 @@ async function main(): Promise<void> {
   // 路径（task-config 监听器在后）。哨兵门同 internal-event——宿主/测试进程
   // （如 vitest forks worker 的 tinypool IPC）禁发，只有真实 runtime 子进程接线。
   if (hasChildIpcChannel()) {
+    // IPC 断开收尾退出（设计 D11）：主进程被强杀或崩溃时自己收尾，
+    // 同步收掉本子进程登记的全部后台命令（保留的服务也收），预算内完成后退出。
+    // 放在 bootRuntimeContext 之前，确保启动期主进程被强杀时子进程同样能自清退出。
+    process.once(
+      'disconnect',
+      createDisconnectHandler({
+        listAll: listAllBgCommands,
+        killByPid: (pid) => killProcessGroupSync(pid, DISCONNECT_CLEANUP_BUDGET_MS),
+        exit: (code) => process.exit(code),
+      }),
+    );
     forwardLifecycleEvents((channel, payload) => {
       process.send?.({ type: 'lifecycle-event', channel, payload });
     });

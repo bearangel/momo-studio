@@ -149,6 +149,15 @@ export function listBgCommands(streamSessionId: string): BgCommand[] {
   return table.get(streamSessionId) ?? [];
 }
 
+/** 全部流的全部后台命令拍平返回新数组（不改动表；runtime 子进程 disconnect 收尾用） */
+export function listAllBgCommands(): BgCommand[] {
+  const out: BgCommand[] = [];
+  for (const list of table.values()) {
+    out.push(...list);
+  }
+  return out;
+}
+
 /** 取出并清空该流的后台命令（流收尾用）；别的流不受影响 */
 export function takeBgCommands(streamSessionId: string): BgCommand[] {
   const list = table.get(streamSessionId);

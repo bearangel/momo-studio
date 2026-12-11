@@ -22,7 +22,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import type { ToolContext } from './types';
 import type { BgReadChunk } from './background-output';
 import { createFileTail, readFileHead } from './background-output';
@@ -212,6 +212,52 @@ export function killProcessGroup(child: ChildProcess): void {
   } catch {
     // 进程组杀失败（已退出/权限），降级杀 child 自身
     try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
+  }
+}
+
+/** killProcessGroupSync 的可注入依赖（测试 Windows 分支与边界行为用；生产缺省走真实系统调用） */
+export interface KillProcessGroupSyncDeps {
+  platform?: NodeJS.Platform;
+  spawnSyncFn?: typeof spawnSync;
+  killFn?: typeof process.kill;
+}
+
+/**
+ * 同步杀整个进程组（runtime 子进程 IPC disconnect 收尾用，设计 D11）：
+ * 收尾路径紧接着调用 process.exit(0)，异步 spawn 无法保证在退出前完成。
+ * - 非正整数 pid 直接返回；
+ * - Windows：同步执行 taskkill /PID <pid> /T /F（隐藏窗口，带 timeoutMs 上限）；
+ * - POSIX：优先 kill(-pid, 'SIGKILL') 杀整组，失败时降级杀单进程 pid。
+ */
+export function killProcessGroupSync(
+  pid: number,
+  timeoutMs: number,
+  deps?: KillProcessGroupSyncDeps,
+): void {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  const platform = deps?.platform ?? process.platform;
+  if (platform === 'win32') {
+    const runSync = deps?.spawnSyncFn ?? spawnSync;
+    try {
+      runSync('taskkill', buildKillTreeArgs(pid), {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: Math.max(1, timeoutMs),
+      });
+    } catch {
+      // taskkill 失败或目标已退出，收尾路径静默忽略
+    }
+    return;
+  }
+  const kill = deps?.killFn ?? process.kill;
+  try {
+    kill(-pid, 'SIGKILL');
+  } catch {
+    try {
+      kill(pid, 'SIGKILL');
+    } catch {
+      // 已退出
+    }
   }
 }
 
