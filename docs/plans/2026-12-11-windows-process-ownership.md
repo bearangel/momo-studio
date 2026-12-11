@@ -14,7 +14,7 @@
 
 - 基线 `main@b0bd9b2d`，分支 `fix/windows-process-ownership`。执行时经 using-git-worktrees 开分支；设计与本计划两份文档随第一个提交入库。
 - 零新依赖：不引入原生模块，不引入 npm 包。
-- 常量：容差 `IDENTITY_TOLERANCE_MS = 2000`；快照超时 `WIN_SNAPSHOT_TIMEOUT_MS = 12000`；退出总预算 `QUIT_BUDGET_MS = 15000`、复核快照门槛 `WIN_SWEEP_VERIFY_MIN_REMAIN_MS = 6000`、等待插件服务 `PLUGIN_STOP_TIMEOUT_MS = 3000`；回合收割防抖 `REAP_DEBOUNCE_MS = 500`；`TASKKILL_TIMEOUT_MS = 5000`；`EXIT_WAIT_MS = 3000`；`DISCONNECT_CLEANUP_BUDGET_MS = 3000`；子进程侧桥超时 `BRIDGE_TIMEOUT_MS` 从 15000 改为 30000。
+- 常量：容差 `IDENTITY_TOLERANCE_MS = 2000`；时钟余量 `CLOCK_SLACK_MS = 50`；快照超时 `WIN_SNAPSHOT_TIMEOUT_MS = 12000`；退出总预算 `QUIT_BUDGET_MS = 15000`、复核快照门槛 `WIN_SWEEP_VERIFY_MIN_REMAIN_MS = 6000`、等待插件服务 `PLUGIN_STOP_TIMEOUT_MS = 3000`；回合收割防抖 `REAP_DEBOUNCE_MS = 500`；`TASKKILL_TIMEOUT_MS = 5000`；`EXIT_WAIT_MS = 3000`；`DISCONNECT_CLEANUP_BUDGET_MS = 3000`；子进程侧桥超时 `BRIDGE_TIMEOUT_MS` 从 15000 改为 30000。
 - 不设宽限窗：任何归属规则都有明确上界，判不出就不杀（设计 D14）。快照失败不杀、不清登记表、明确报错（设计 D7）。
 - 日志只记 pid 与镜像名，不记命令行（设计 D15）。
 - 平台分叉只经显式参数或注入进入；测试不得 mock `process.platform`。Windows 分支在 macOS 上靠注入假引擎 / 假 runner 覆盖；真 PowerShell 只在 `describe.skipIf(process.platform !== 'win32')` 的文件里跑。
@@ -187,7 +187,7 @@ Expected: FAIL，模块 `win-process-view` 不存在。
 
 - [ ] **Step 3: 实现 `electron/src/main/sandbox/win-process-view.ts`**
 
-- 调用形态：`shell -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command buildWindowsCommandLine(buildSnapshotScript())`（`buildWindowsCommandLine` 取自 `./windows`，UTF-8 序言现成）。
+- 调用形态：`shell -NoProfile -NonInteractive -Command buildWindowsCommandLine(buildSnapshotScript())`（`buildWindowsCommandLine` 取自 `./windows`，UTF-8 序言现成；不带 `-ExecutionPolicy Bypass`，与 `sandbox/index.ts` 现有的 Windows bash 工具同形——`-Command` 字符串不受执行策略约束，见文末执行期修订）。
 - `parseWinSnapshot`：去 BOM → `JSON.parse` → 形状不对抛 `WinSnapshotError('parse')`；逐条容错（字段类型不对的进程行跳过）；`processes` 是对象时当作单元素。
 - `WinProcessView.snapshot()`：有在途 Promise 就复用；否则 `run(shell, args, timeoutMs)`：`code === null` 抛 `timeout`，`code !== 0` 抛 `exit`（stderr 摘要进 message），再解析；成败都清在途。失败时经 `warn` 告警，连续失败只告警第一次、成功后复位；meta 只有 `code` 与 stderr 摘要。
 - `defaultSnapshotRunner`：`execFile` 包 Promise，`windowsHide: true`、`encoding: 'utf8'`、`maxBuffer: 32 * 1024 * 1024`、`timeout: timeoutMs`；超时被杀时 `code` 为 `null`。
@@ -228,6 +228,7 @@ export type RootKey = string   // `${pid}:${spawnedAt}`
 export function rootKeyOf(pid: number, spawnedAt: number): RootKey
 export interface Attribution { rootOf: Map<number, RootKey>; members: Map<RootKey, number[]> }
 export const IDENTITY_TOLERANCE_MS = 2000
+export const CLOCK_SLACK_MS = 50   // 因果方向的计量余量：进程创建不会晚于 spawn 返回、子进程不会早于父进程、子进程不会晚于父进程的退出上报（附录 A R-P5）
 export function attribute(snapshot: WinSnapshot, roots: readonly RootRecord[], observed: readonly ObservedRecord[]): Attribution
 export function pickKillTargets(attribution: Attribution, snapshot: WinSnapshot, keys: readonly RootKey[]): number[]
 export function refresh(snapshot: WinSnapshot, roots: readonly RootRecord[], observed: readonly ObservedRecord[]): { roots: RootRecord[]; observed: ObservedRecord[]; attribution: Attribution }
@@ -238,7 +239,7 @@ export function refresh(snapshot: WinSnapshot, roots: readonly RootRecord[], obs
 ```ts
 import { describe, it, expect } from 'vitest';
 import type { WinProcessRow, WinSnapshot } from '../../src/main/sandbox/win-process-view';
-import { attribute, pickKillTargets, refresh, rootKeyOf, IDENTITY_TOLERANCE_MS, type RootRecord, type ObservedRecord } from '../../src/main/sandbox/win-process-ownership';
+import { attribute, pickKillTargets, refresh, rootKeyOf, IDENTITY_TOLERANCE_MS, CLOCK_SLACK_MS, type RootRecord, type ObservedRecord } from '../../src/main/sandbox/win-process-ownership';
 
 const row = (pid: number, ppid: number, startMs: number | null): WinProcessRow => ({ pid, ppid, startMs, name: `p${pid}.exe`, command: `cmd-${pid}` });
 const snap = (takenAt: number, rows: WinProcessRow[]): WinSnapshot => ({ takenAt, rows: new Map(rows.map((r) => [r.pid, r])), listeners: null });
@@ -251,9 +252,15 @@ const liveCase = () => ({
 });
 
 describe('attribute（O1–O6）', () => {
-  it('O1 活根：启动时刻在容差内属于；超出容差（pid 已被别的进程占用）不属于', () => {
-    expect(attribute(snap(0, [row(100, 1, 1000 + IDENTITY_TOLERANCE_MS)]), [root(100, 1000)], []).members.get(K(100, 1000))).toEqual([100]);
-    expect(attribute(snap(0, [row(100, 1, 1000 + IDENTITY_TOLERANCE_MS + 1)]), [root(100, 1000)], []).rootOf.size).toBe(0);
+  it('O1 活根：进程创建早于 spawn 返回（最多早 T）或只晚时钟余量，属于；晚于 spawn 返回超过时钟余量（pid 已被别的进程占用）不属于', () => {
+    const key = K(100, 1000);
+    expect(attribute(snap(0, [row(100, 1, 1000 - IDENTITY_TOLERANCE_MS)]), [root(100, 1000)], []).members.get(key)).toEqual([100]);
+    expect(attribute(snap(0, [row(100, 1, 1000 + CLOCK_SLACK_MS)]), [root(100, 1000)], []).members.get(key)).toEqual([100]);
+    expect(attribute(snap(0, [row(100, 1, 1000 + CLOCK_SLACK_MS + 1)]), [root(100, 1000)], []).rootOf.size).toBe(0);
+    expect(attribute(snap(0, [row(100, 1, 1000 - IDENTITY_TOLERANCE_MS - 1)]), [root(100, 1000)], []).rootOf.size).toBe(0);
+  });
+  it('O2 活父链：子进程创建早于父进程超过时钟余量不属于（这个 pid 曾被别人占着）', () => {
+    expect(attribute(snap(0, [row(100, 1, 1000), row(500, 100, 1000 - CLOCK_SLACK_MS - 1)]), [root(100, 1000)], []).rootOf.has(500)).toBe(false);
   });
   it('O2 + O3 实录形态：死根的直接子进程与它的整条活链都属于同一个根', () => {
     const { root: r, snap: s } = liveCase();
@@ -261,9 +268,10 @@ describe('attribute（O1–O6）', () => {
     expect(a.members.get(K(100, 1000))?.sort()).toEqual([500, 600, 700]);
     expect(a.rootOf.get(700)).toBe(K(100, 1000));
   });
-  it('O3 退出已上报的根：子进程创建晚于 exitedAt + T 不属于（pid 复用）', () => {
+  it('O3 退出已上报的根：子进程创建晚于 exitedAt + 时钟余量不属于（pid 复用）；余量之内属于', () => {
     const { root: r } = liveCase();
-    expect(attribute(snap(0, [row(500, 100, r.exitedAt! + IDENTITY_TOLERANCE_MS + 1)]), [r], []).rootOf.size).toBe(0);
+    expect(attribute(snap(0, [row(500, 100, r.exitedAt! + CLOCK_SLACK_MS)]), [r], []).rootOf.get(500)).toBeDefined();
+    expect(attribute(snap(0, [row(500, 100, r.exitedAt! + CLOCK_SLACK_MS + 1)]), [r], []).rootOf.size).toBe(0);
   });
   it('O5 退出未上报、但根曾被快照见到：以 lastSeenAt 为上界', () => {
     const r = root(100, 1000, { lastSeenAt: 4000 });
@@ -335,7 +343,7 @@ Expected: FAIL，模块不存在。
 
 - [ ] **Step 3: 实现四个纯函数**（`electron/src/main/sandbox/win-process-ownership.ts`）
 
-- `attribute`：先按 O4 认领有身份记录的行；再对每个根判 O1（活着），否则取直接子进程窗口（O3 取 `exitedAt`、O5 取 `lastSeenAt`，都没有就不认，O6）；然后沿活链扩张 O2，迭代到不动点。窗口一律 `[spawnedAt − T, 上界 + T]`。
+- `attribute`：先按 O4 认领有身份记录的行；再对每个根判 O1（活着），否则取直接子进程窗口（O3 取 `exitedAt`、O5 取 `lastSeenAt`，都没有就不认，O6）；然后沿活链扩张 O2，迭代到不动点。余量是**单向**的（设计 §5.4、附录 A R-P5）：O1 是 `S.spawnedAt − P.startMs ∈ [−CLOCK_SLACK_MS, T]`；O2 是 `P.startMs ≥ Q.startMs − CLOCK_SLACK_MS`；O3 是 `[S.spawnedAt − T, S.exitedAt + CLOCK_SLACK_MS]`；O5 是 `[S.spawnedAt − T, S.lastSeenAt + T]`。两个根同时命中同一行时都不认（附录 A R-P6）。
 - `pickKillTargets`：并集里 `ppid` 不是并集内另一个 pid 的进程。
 - `refresh`：步骤 1 刷新存活（根：活着才刷 `lastSeenAt`，不删；观测项：不在快照里的删掉）；步骤 2 `attribute`；步骤 3 把新认出的活进程补进观测表（`rootPid` / `rootSpawnedAt` 取所属根，`lastSeenAt = snapshot.takenAt`）。返回新数组，不改入参。
 
@@ -1456,3 +1464,9 @@ git commit -m "docs: Windows 进程归属——设计加注、AGENTS 要点与�
 - [ ] **Step 5: 交接说明**
 
 在 SDD 台账里写下给负责人的交接：Windows 真机验收清单见设计 §8.4（S1–S7）；本批没有动版本号；`.omo/feature-matrices/2026-12-11-windows-process-ownership.md` 已回填（目录 gitignored，在 worktree 里执行时收尾拷回主检出）。
+
+## 执行期修订（以 SDD 台账 `.superpowers/sdd/2026-12-11-windows-process-ownership/progress.md` 为准）
+
+- 任务 1：调用形态不带 `-ExecutionPolicy Bypass`（原 Step 3 写错，以 Step 1 的测试为准）。
+- 任务 2：归属规则 O1 / O2 / O3 的余量改为单向，新增常量 `CLOCK_SLACK_MS = 50`；两个根同时命中同一行时都不认（设计附录 A 的 R-P5、R-P6）。
+- 执行顺序：任务 10 提前到任务 3 之后执行（它只依赖任务 1–3），其余顺序不变。
