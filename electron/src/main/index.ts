@@ -36,7 +36,16 @@ import { enforceQuota } from './journal/quota';
 import { listWorkspaces } from './workspace/crud';
 import { sweepStaleStreaming } from './task/resume';
 import { reconcileDispatchTasksAtBoot } from './agent/dispatch-task-ledger';
-import { sweepTaggedOrphans } from './sandbox/process-registry';
+import { sweepTaggedOrphans, winEngine } from './sandbox/process-registry';
+import { closeFileIoForQuit } from './files/file-io';
+import {
+  createQuitHandler,
+  PLUGIN_STOP_TIMEOUT_MS,
+  QUIT_BUDGET_MS,
+  runQuitSequence,
+  winSweepTwice,
+  type QuitStep,
+} from './quit-sequence';
 import { backfillAllCompactSnapshotsInBackground } from './storage/messages/event-compaction';
 import { assembleBrowserSubsystem, type BrowserBootHandle } from './browser/boot';
 import { initRealViewFactory } from './browser/view-factory';
@@ -63,8 +72,11 @@ if (!app.requestSingleInstanceLock()) {
   // 浏览器子系统句柄提升到本层：app.on('activate') 窗口重建路径需要再接线
   // （boot 期 whenReady 内组装赋值；未完成时为 null，重建路径可选链安全跳过）
   let browserBootRef: BrowserBootHandle | null = null;
+  // 退出序列进行中标志（设计 §5.7）：序列启动后忽略 second-instance，避免把正在退出的窗口重新拉起
+  let quitting = false;
 
   app.on('second-instance', () => {
+    if (quitting) return;
     // 兜底取第一个可见窗口（主窗口引用不可用时经 BrowserWindow 全局面获取；
     // 不可见窗口不抢焦点；无可见窗口时安静返回）
     const win = BrowserWindow.getAllWindows().find((w) => w.isVisible());
@@ -345,14 +357,54 @@ if (!app.requestSingleInstanceLock()) {
     browserBootRef?.attachToWindow(ipcMain, win.webContents);
   });
 
-  app.on('before-quit', () => {
-  void stopAllPluginServices().catch(() => undefined);
-    destroyAllTaskDrivenRuntimes();
-    destroyRouterService();
-    stopTaskRuntime();
-    // M0 节点互联（spec 2026-10-23）：断开 hub 长连接（幂等——stop 内部先摘连接身份）
-    stopHub();
-    // OAuth 令牌生命周期扫描器停扫（幂等；密钥环等资源由 OS 回收）
-    stopOAuthLifecycle();
-  });
+  app.on(
+    'before-quit',
+    createQuitHandler({
+      run: () => {
+        quitting = true;
+        const quitStartedAt = Date.now();
+        let pluginStopPromise: Promise<unknown> = Promise.resolve();
+        const steps: QuitStep[] = [
+          {
+            name: 'stop-runtimes',
+            run: async () => {
+              // 先发起插件服务停止（与既有同步停机并行推进），在下一步预算内等待收尾
+              pluginStopPromise = stopAllPluginServices().catch(() => undefined);
+              destroyAllTaskDrivenRuntimes();
+              destroyRouterService();
+              stopTaskRuntime();
+              // M0 节点互联（spec 2026-10-23）：断开 hub 长连接（幂等——stop 内部先摘连接身份）
+              stopHub();
+              // OAuth 令牌生命周期扫描器停扫（幂等；密钥环等资源由 OS 回收）
+              stopOAuthLifecycle();
+            },
+          },
+          {
+            name: 'plugin-services',
+            timeoutMs: PLUGIN_STOP_TIMEOUT_MS,
+            run: async () => {
+              await pluginStopPromise;
+            },
+          },
+        ];
+        const win = winEngine();
+        if (win !== null) {
+          steps.push({
+            name: 'win-sweep',
+            run: async () => {
+              // 按退出序列起点计算真实剩余预算，与设计 §5.6「剩余 ≥ 6 秒才复核第二次」对齐
+              const remaining = Math.max(0, QUIT_BUDGET_MS - (Date.now() - quitStartedAt));
+              await winSweepTwice(win, { budgetMs: remaining });
+            },
+          });
+        }
+        return runQuitSequence(steps, { budgetMs: QUIT_BUDGET_MS });
+      },
+      quit: () => app.quit(),
+      exitNow: () => {
+        closeFileIoForQuit();
+        app.exit(0);
+      },
+    }),
+  );
 }
