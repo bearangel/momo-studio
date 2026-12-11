@@ -1555,24 +1555,26 @@ afterEach(() => { for (const pid of leftover) spawnSync('taskkill', ['/PID', Str
 
 describe.skipIf(process.platform !== 'win32')('真 PowerShell（Windows CI 上才跑）', () => {
   it('快照里有当前进程，启动时刻合理、命令行非空', async () => {
-    const view = new WinProcessView({ run: defaultSnapshotRunner, shell: await shellOf() });
+    const shell = await shellOf();
+    const view = new WinProcessView({ run: defaultSnapshotRunner, shell: () => shell });
     const me = (await view.snapshot()).rows.get(process.pid);
     expect(me).toBeDefined();
     expect(me?.startMs).not.toBeNull();
     expect(me!.startMs!).toBeLessThanOrEqual(Date.now());
     expect(me!.startMs!).toBeGreaterThan(Date.now() - 3_600_000);
     expect(me?.name?.toLowerCase()).toMatch(/^(electron|node|momo).*\.exe$/);
-  });
+  }, 60_000);
   it('监听端口表能查到本测试起的 TCP 监听', async () => {
     const srv = http.createServer();
     await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
     try {
       const port = (srv.address() as { port: number }).port;
-      const s = await new WinProcessView({ run: defaultSnapshotRunner, shell: await shellOf() }).snapshot();
+      const shell = await shellOf();
+      const s = await new WinProcessView({ run: defaultSnapshotRunner, shell: () => shell }).snapshot();
       expect(s.listeners).not.toBeNull();
       expect(s.listeners!.get(port)).toContain(process.pid);
     } finally { await new Promise<void>((r) => srv.close(() => r())); }
-  });
+  }, 60_000);
   it('实录形态：shell 退出后留下的后代能被认出并杀掉', async () => {
     const shell = await shellOf();
     const startedAt = Date.now();
@@ -1580,7 +1582,7 @@ describe.skipIf(process.platform !== 'win32')('真 PowerShell（Windows CI 上�
     const child = spawnBridge(shell, "Start-Process ping -ArgumentList '-n 60 127.0.0.1' -WindowStyle Hidden");
     await new Promise((r) => child.once('exit', r));
     const exitedAt = Date.now();
-    const view = new WinProcessView({ run: defaultSnapshotRunner, shell });
+    const view = new WinProcessView({ run: defaultSnapshotRunner, shell: () => shell });
     const s = await view.snapshot();
     const ping = [...s.rows.values()].find((p) => p.ppid === child.pid);
     expect(ping).toBeDefined();
@@ -1589,33 +1591,39 @@ describe.skipIf(process.platform !== 'win32')('真 PowerShell（Windows CI 上�
     const rootRec: RootRecord = { pid: child.pid!, spawnCalledAt: startedAt, spawnedAt: exitedAt, exitedAt, lastSeenAt: null, streamSessionId: 's', kept: false };
     const a = attribute(s, [rootRec], []);
     expect(a.rootOf.get(ping!.pid)).toBeDefined();
-    const [out] = await createTaskKillKiller({ run: defaultSnapshotRunner, shell, isAlive })([{ pid: ping!.pid, startMs: ping!.startMs! }]);
-    expect(out).toMatchObject({ pid: ping!.pid, ok: true });
+    const [out] = await createTaskKillKiller({ run: defaultSnapshotRunner, shell: () => shell, isAlive })([{ pid: ping!.pid, startMs: ping!.startMs! }]);
+    expect(out).toMatchObject({ pid: ping!.pid, ok: true, status: 'kill' });
     expect(isAlive(ping!.pid)).toBe(false);
-  });
+  }, 60_000);
 
   it('击杀前核对身份：启动时刻对不上的目标不动（拿本测试进程自己的 pid 冒充目标）', async () => {
     const shell = await shellOf();
-    const [out] = await createTaskKillKiller({ run: defaultSnapshotRunner, shell, isAlive })([{ pid: process.pid, startMs: 1 }]);
-    expect(out).toMatchObject({ pid: process.pid, ok: true });   // 目标已不在或 pid 已被别的进程占用：没有东西可杀，也不去杀
+    const [out] = await createTaskKillKiller({ run: defaultSnapshotRunner, shell: () => shell, isAlive })([{ pid: process.pid, startMs: 1 }]);
+    expect(out).toMatchObject({ pid: process.pid, ok: true, status: 'reused' });   // 目标已不在或 pid 已被别的进程占用：没有东西可杀，也不去杀
     expect(isAlive(process.pid)).toBe(true);
-  });
+  }, 60_000);
 
   it('L3 形态：中间启动器一闪而过，它拉起的进程不被认领（回归锁）', async () => {
     const shell = await shellOf();
     const startedAt = Date.now();
     const child = spawnBridge(shell, 'cmd /c start /b ping -n 60 127.0.0.1');
     await new Promise((r) => child.once('exit', r));
-    const s = await new WinProcessView({ run: defaultSnapshotRunner, shell }).snapshot();
+    const s = await new WinProcessView({ run: defaultSnapshotRunner, shell: () => shell }).snapshot();
     const ping = [...s.rows.values()].find((p) => p.name.toLowerCase() === 'ping.exe' && (p.startMs ?? 0) >= startedAt - IDENTITY_TOLERANCE_MS);
     expect(ping).toBeDefined();                 // 服务确实被甩出去了
     leftover.push(ping!.pid);
     expect(ping?.ppid).not.toBe(child.pid);     // 父进程是那个一闪而过的 cmd，不是登记的 shell
     const rootRec: RootRecord = { pid: child.pid!, spawnCalledAt: startedAt, spawnedAt: startedAt, exitedAt: Date.now(), lastSeenAt: null, streamSessionId: 's', kept: false };
     expect(attribute(s, [rootRec], []).rootOf.has(ping!.pid)).toBe(false);
-  });
+  }, 60_000);
 });
 ```
+
+另补以下 Windows 真机未验证点断言（来自任务 1 与任务 3 评审指针，同一文件内追加在 `describe.skipIf(process.platform !== 'win32')` 下）：
+- **PS 5.1 / PS 7 原始 JSON 与 System（pid 4）**：直接经 `defaultSnapshotRunner` 跑 `buildWindowsCommandLine(buildSnapshotScript())`（覆盖 `powershell.exe`，若 `pwsh.exe` 可用也覆盖），断言原始输出可 `JSON.parse`、`Array.isArray(raw.processes)` 为 true、输出字节数小于 `10 * 1024 * 1024`（`maxBuffer`）、`rows.get(4)?.startMs === null`（若存在 pid 4 System 进程）；并在同一用例里各计时 3 次（含冷启动）验证单次耗时小于 `WIN_SNAPSHOT_TIMEOUT_MS`。
+- **新进程启动时刻与本机时钟对齐（非 UTC 时区核验）**：现起一个子进程，校验快照里该进程的 `startMs` 与启动前后的 `Date.now()` 偏差在 `IDENTITY_TOLERANCE_MS` 内（若 CIM/StartTime 时区错位会差数小时直接爆红）。
+- **真实失败 stderr**：跑一条确定非零退出的脚本（如 `throw 'boom'`），校验 `WinProcessView` 抛出 `WinSnapshotError('exit', ...)` 且错误消息不含 `#< CLIXML` 残片。
+- **多目标击杀（PS 5.1 `@((...))` 实测，任务 3 Critical #1 兜底）**：对 `powershell.exe`（及可用的 `pwsh.exe`）单次 `createTaskKillKiller` 调用同时传入 2 个及以上目标（如 2 个现起的 `ping` + 1 个拿 `process.pid` 冒充的 `startMs: 1` 假目标），断言一次调用精准杀掉两个 `ping`（`status: 'kill', ok: true`）且 `process.pid` 报 `status: 'reused', ok: true` 并保持存活。
 
 - [ ] **Step 2: 在 macOS 上确认整组跳过**
 
@@ -1690,3 +1698,4 @@ git commit -m "docs: Windows 进程归属——设计加注、AGENTS 要点与�
 - 任务 2：死根窗口加持有者闸、自己那一行有争议的根不取窗口（设计 R-P10，任务 2 修复环第 1 轮的复审发现）；任务书新增五条用例。
 - 任务 3 派单前预检修订：①`WinProcessView.snapshot` 支持 `{ fresh?: boolean }` 使 `refresh({ fresh: true })` 在生产里真正绕过两层单飞；②订正击杀脚本草稿笔误（`$t.startMs`、单引号 JSON、`[long]` 键、`Get-Process` 空表防呆、`root` 归账）与 `parseKillResult` 说明矛盾（`skipped` 未动手杀，不计入 `killed`）；③并入任务 2 评审 Minor #3（`pickKillTargets` 核对父子因果）。
 - 任务 3 评审修订（R-P11）：①PS 5.1 多目标解析改 `@(('...' | ConvertFrom-Json))` 避开嵌套数组崩溃；②`sweep('boot')` 入口冻结初始根键集，避免误杀启动后新起命令；③`KillOutcome` 新增可选 `status?: 'gone' | 'reused' | 'kill'`，顶端目标覆盖活后代却回报 `gone` / `reused` 时引擎保留根与 `observed` 留给下拍（如 `winSweepTwice`）按 O4 补杀，同时 `SweepReport.killed` 对 `gone` / `reused` 计 0。
+- 任务 10 派单前修订：订正 `WinProcessView` / `createTaskKillKiller` 的 `shell: () => string` 签名与 60s 用例超时；补齐任务 1 评审与任务 3 评审要求的真机断言（原始 JSON / System pid 4 / 双 shell 计时与字节数 / 非 UTC 时区启动时刻比对 / 真实失败 stderr 无 CLIXML / PS 5.1 多目标混合击杀）。
