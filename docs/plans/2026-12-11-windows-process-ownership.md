@@ -290,6 +290,43 @@ describe('attribute（O1–O6）', () => {
     expect(attribute(snap(5000, [row(500, 100, 990 - CLOCK_SLACK_MS - 1)]), [r], []).rootOf.size).toBe(0);
     expect(attribute(snap(5000, [row(500, 100, 990 - CLOCK_SLACK_MS)]), [r], []).rootOf.get(500)).toBeDefined();
   });
+  it('死根窗口的持有者闸（设计 R-P10）：子进程出生比现持有者早得多照旧按窗口认；分不清是现持有者的还是上一位的就谁也不认；晚于现持有者的不是这个根的', () => {
+    const jia = root(100, 1000, { lastSeenAt: 2400 });   // 最后一次见到是 2400，之后 pid 100 被无关进程复用
+    const at = (start: number) => attribute(snap(9000, [row(100, 1, 2500), row(500, 100, start)]), [jia], []).rootOf.get(500);
+    expect(at(2500 - CLOCK_SLACK_MS - 1)).toBeDefined();   // 落在 O5 窗口 [950, 4400] 里，又是现持有者启动之前出生的
+    expect(at(2500 - CLOCK_SLACK_MS)).toBeUndefined();
+    expect(at(2500 + CLOCK_SLACK_MS)).toBeUndefined();
+    expect(at(2500 + CLOCK_SLACK_MS + 1)).toBeUndefined();
+  });
+  it('持有者闸不截断活根的子树（设计 R-P10）：现持有者是活根的进程时它的子进程归活根，只有分不清的那一段谁也不认', () => {
+    const jia = root(100, 1000, { lastSeenAt: 2400 });
+    const yi = root(200, 500, { streamSessionId: 's2' });
+    const at = (start: number) => attribute(snap(9000, [row(200, 1, 500), row(100, 200, 2500), row(500, 100, start)]), [jia, yi], []).rootOf.get(500);
+    expect(at(2500 + CLOCK_SLACK_MS)).toBeUndefined();
+    expect(at(2500 + CLOCK_SLACK_MS + 1)).toBe(K(200, 500));
+  });
+  it('自己那一行有争议的根，这一拍不取死根窗口（设计 R-P10）：带退出上报的一方不得单方面认走另一方的子进程', () => {
+    // 100 那一行甲、乙的 O1 都成立。500 是甲（已保留）在 920 生下的服务，乙的 O3 窗口 [830, 1100] 罩得住它——不认
+    const jia = root(100, 940, { spawnCalledAt: 880, kept: true });
+    const yi = root(100, 1000, { spawnCalledAt: 880, exitedAt: 1050, streamSessionId: 's2' });
+    const s = snap(1020, [row(100, 1, 980), row(500, 100, 920)]);
+    expect(attribute(s, [jia, yi], []).rootOf.size).toBe(0);
+    // 只登记乙时也只认得出 100 那一行：500 出生得比它早，不在它的活链上
+    expect(attribute(s, [yi], []).members.get(K(100, 1000))?.sort()).toEqual([100]);
+  });
+  it('同上：上一位持有者（用户进程）留下的孤儿同样不被争议的一方认走', () => {
+    const jia = root(100, 1000, { spawnCalledAt: 700, exitedAt: 1500 });
+    const yi = root(100, 1040, { spawnCalledAt: 980, streamSessionId: 's2' });
+    expect(attribute(snap(9000, [row(100, 1, 1000), row(500, 100, 800)]), [jia, yi], []).rootOf.size).toBe(0);
+  });
+  it('这个 pid 现在的持有者是根自己的后代（凭身份记录认回）时死根窗口照常：早于它出生的直接子进程不漏认（设计 R-P10）', () => {
+    // 根 100 → cmd 500；根退出后 pid 100 被根的孙进程复用（2000 启动），上一拍已凭身份记录认下
+    const { root: r } = liveCase();
+    const seen: ObservedRecord[] = [{ pid: 100, ppid: 500, startMs: 2000, name: 'cmd.exe', rootPid: 100, rootSpawnedAt: 1000, lastSeenAt: 5000 }];
+    const a = attribute(snap(9000, [row(100, 500, 2000), row(500, 100, 1200)]), [r], seen);
+    expect(a.rootOf.get(500)).toBe(K(100, 1000));
+    expect(a.rootOf.get(100)).toBe(K(100, 1000));
+  });
   it('O5 退出未上报、但根曾被快照见到：以 lastSeenAt 为上界', () => {
     const r = root(100, 1000, { lastSeenAt: 4000 });
     expect(attribute(snap(5000, [row(500, 100, 3900)]), [r], []).rootOf.get(500)).toBeDefined();
@@ -361,7 +398,7 @@ Expected: FAIL，模块不存在。
 - [ ] **Step 3: 实现四个纯函数**（`electron/src/main/sandbox/win-process-ownership.ts`）
 
 - 前提：根只参与「开拍不早于它登记」的快照的判定——`snapshot.takenAt ≥ S.spawnedAt`，否则它的任何规则都不认（设计 §5.4 前提、附录 A R-P7）。
-- `attribute`：先按 O4 认领有身份记录的行；再对每个根判 O1（活着），否则取直接子进程窗口（O3 取 `exitedAt`、O5 取 `lastSeenAt`，都没有就不认，O6）；然后沿活链扩张 O2，迭代到不动点。余量是**单向**的（设计 §5.4、附录 A R-P5、R-P9）。「下侧」= `S.spawnCalledAt − CLOCK_SLACK_MS`，没报时 = `S.spawnedAt − IDENTITY_TOLERANCE_MS`。O1 是 `[下侧, S.spawnedAt + CLOCK_SLACK_MS]`；O2 是 `P.startMs ≥ Q.startMs − CLOCK_SLACK_MS`；O3 是 `[下侧, S.exitedAt + CLOCK_SLACK_MS]`；O5 是 `[下侧, S.lastSeenAt + IDENTITY_TOLERANCE_MS]`。两个根同时命中同一行时都不认（附录 A R-P6）。
+- `attribute`：先按 O4 认领有身份记录的行；再对每个根判 O1（活着），否则取直接子进程窗口（O3 取 `exitedAt`、O5 取 `lastSeenAt`，都没有就不认，O6）；然后沿活链扩张 O2，迭代到不动点。余量是**单向**的（设计 §5.4、附录 A R-P5、R-P9）。「下侧」= `S.spawnCalledAt − CLOCK_SLACK_MS`，没报时 = `S.spawnedAt − IDENTITY_TOLERANCE_MS`。O1 是 `[下侧, S.spawnedAt + CLOCK_SLACK_MS]`；O2 是 `P.startMs ≥ Q.startMs − CLOCK_SLACK_MS`；O3 是 `[下侧, S.exitedAt + CLOCK_SLACK_MS]`；O5 是 `[下侧, S.lastSeenAt + IDENTITY_TOLERANCE_MS]`。两个根同时命中同一行时都不认（附录 A R-P6）。没赢下自己那一行的根才取窗口。「自己那一行」指按 O1 对得上的那一行：赢下了就不取窗口（直接子进程全由 O2 从那一行扩张）；有争议（两个以上的根都对得上）也不取窗口。取窗口时先看这个 pid 此刻在快照里的持有者 H：子进程出生晚于 `H.startMs + CLOCK_SLACK_MS` 的不是这个根的；早于 `H.startMs − CLOCK_SLACK_MS` 的照窗口认；两者之间且落在窗口里的是争议，谁也不认（附录 A R-P10）。
 - `pickKillTargets`：并集里 `ppid` 不是并集内另一个 pid 的进程。
 - `refresh`：步骤 1 刷新存活（根：活着才刷 `lastSeenAt`，不删；观测项：不在快照里的删掉）；步骤 2 `attribute`；步骤 3 把新认出的活进程补进观测表（`rootPid` / `rootSpawnedAt` 取所属根，`lastSeenAt = snapshot.takenAt`）。返回新数组，不改入参。
 
@@ -1642,3 +1679,4 @@ git commit -m "docs: Windows 进程归属——设计加注、AGENTS 要点与�
 - 任务 2：另四条用例（O3、O5、两条 O6）的快照同样改成开拍不早于登记（第一轮订正只改了四条，漏了这四条）。
 - 任务 3 / 6：`refresh({ fresh: true })`——工具不共用早于目标登记的在途快照；`sweep` 遇到晚于快照开拍才登记的根再拍一张（至多两张）。
 - 任务 2 / 3 / 4：直接子进程窗口的下侧改用「调用 `spawn()` 之前」的时刻 `spawnCalledAt`（设计 R-P9）；`RootRecord` 多一个字段，`proc-group:register` 多报一个时刻，引擎的 `register` 入参多一个可选项。
+- 任务 2：死根窗口加持有者闸、自己那一行有争议的根不取窗口（设计 R-P10，任务 2 修复环第 1 轮的复审发现）；任务书新增五条用例。
