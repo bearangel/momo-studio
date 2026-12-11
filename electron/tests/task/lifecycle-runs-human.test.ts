@@ -150,11 +150,23 @@ function errorOf(call: () => unknown): unknown {
   }
 }
 
-/** 会话内 system 行计数（注入断言载体） */
-function systemRows(sessionId: string): Array<{ sender: string; event_type: string; body: string }> {
+/** 会话内 system 行计数（注入断言载体；stream_session_id 供投递载荷断言复用） */
+function systemRows(sessionId: string): Array<{
+  sender: string;
+  event_type: string;
+  body: string;
+  stream_session_id: string;
+}> {
   return getDb()
-    .prepare(`SELECT sender, event_type, body FROM messages WHERE session_id = ? AND sender = 'system'`)
-    .all(sessionId) as Array<{ sender: string; event_type: string; body: string }>;
+    .prepare(
+      `SELECT sender, event_type, body, stream_session_id FROM messages WHERE session_id = ? AND sender = 'system'`,
+    )
+    .all(sessionId) as Array<{
+    sender: string;
+    event_type: string;
+    body: string;
+    stream_session_id: string;
+  }>;
 }
 
 describe('1) requestHuman(question)：请求 + 任务/双 waiting_human', () => {
@@ -248,23 +260,17 @@ describe('2) answerHuman：answered + in_progress + 系统注入 + 投递', () =
     expect(sys[0]!.body).toContain('已选：A');
     expect(pushSessionMessageMock).toHaveBeenCalledTimes(1);
     // T11 评审顺手项：注入消息行的 streamSessionId 原样透传 routeHumanAnswer
-    //（闲时派发即回合标识；忙时排队由空闲边沿叫起新回合消费——
-    // P4 测试补强 S6 口径收紧）
-    const sysRow = getDb()
-      .prepare(`SELECT stream_session_id FROM messages WHERE session_id = ? AND sender = 'system'`)
-      .get(hitlSessionId) as { stream_session_id: string };
+    //（闲时派发即回合标识；忙时排队由空闲边沿叫起新回合消费）
     expect(routeHumanAnswerMock).toHaveBeenCalledTimes(1);
     // Task 4（2026-12-10）：投递走 routeHumanAnswer——忙时排队 / 空闲边沿叫起
     // 取代 steer（旧路径把答复注进一个即将结束的回合）；分流本体由
-    // router-human-answer 既有测试覆盖。新载荷没有 systemKickoff 字段，不断言
-    expect(routeHumanAnswerMock).toHaveBeenCalledWith(
-      expect.objectContaining({
-        sessionId: hitlSessionId,
-        assignmentId: 'inst-leader',
-        body: sys[0]!.body,
-        streamSessionId: sysRow.stream_session_id,
-      }),
-    );
+    // router-human-answer 既有测试覆盖。载荷含且只含这四个字段——精确对象断言
+    expect(routeHumanAnswerMock).toHaveBeenCalledWith({
+      sessionId: hitlSessionId,
+      assignmentId: 'inst-leader',
+      body: sys[0]!.body,
+      streamSessionId: sys[0]!.stream_session_id,
+    });
   });
 });
 
@@ -419,19 +425,23 @@ describe('8) tool_gate 分派 + 未消费兜底投递（2026-11-20 批准后续�
     expect(systemRows(hitlSessionId)).toHaveLength(1);
     expect(systemRows(hitlSessionId)[0]!.body).toContain('批准');
     // 兜底投递走 routeHumanAnswer：载荷含会话 / 接待目标 / 正文（含「批准」）/
-    // 与消息行共享的 streamSessionId
-    const sysRow = getDb()
-      .prepare(`SELECT stream_session_id FROM messages WHERE session_id = ? AND sender = 'system'`)
-      .get(hitlSessionId) as { stream_session_id: string };
+    // 与消息行共享的 streamSessionId（正文是合成文本，值断言用子串）
     expect(routeHumanAnswerMock).toHaveBeenCalledTimes(1);
     expect(routeHumanAnswerMock).toHaveBeenCalledWith(
       expect.objectContaining({
         sessionId: hitlSessionId,
         assignmentId: 'inst-leader',
         body: expect.stringContaining('批准'),
-        streamSessionId: sysRow.stream_session_id,
+        streamSessionId: systemRows(hitlSessionId)[0]!.stream_session_id,
       }),
     );
+    // 载荷形状：恰好这四个键——多出任何字段（包括值为 undefined 的）都红
+    expect(Object.keys(routeHumanAnswerMock.mock.calls[0]![0] as object).sort()).toEqual([
+      'assignmentId',
+      'body',
+      'sessionId',
+      'streamSessionId',
+    ]);
   });
 
   it('回调消费（返回 true）：收到 (requestId, answer)、零注入零唤醒；任务终态时不回调不唤醒', async () => {

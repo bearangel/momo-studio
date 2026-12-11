@@ -9,8 +9,8 @@
 // 本文件只锁 deliverHumanAnswer 自身的两个事实（分流本体由
 // router-human-answer / router-service 既有测试覆盖，不重测）：
 //   1) 队长在位（router 在位 + 会话有 leader）→ routeHumanAnswer 被调用且
-//      载荷含 sessionId / assignmentId=leader / body / streamSessionId（与
-//      消息行共享回合标识）
+//      载荷含且只含这四个字段：sessionId / assignmentId=leader / body /
+//      streamSessionId（与消息行共享回合标识）
 //   2) 无 RouterService / 会话无 leader → 只落行不抛（错误路径专项）
 //
 // mock 边界（momo-test-rules #5，lifecycle-runs-human.test.ts 同款）：router /
@@ -121,19 +121,21 @@ describe('1) 队长在位：routeHumanAnswer 载荷（忙排队 / 闲派发的�
 
     // Task 4 核心锁：投递走 routeHumanAnswer（忙时排队 / 空闲边沿叫起取代
     // steer——旧路径把答复注进一个即将结束的回合；分流本体由 router-human-answer
-    // 既有测试覆盖）。新载荷没有 systemKickoff / sourceTaskId 字段，不再断言
+    // 既有测试覆盖）。载荷含且只含这四个字段——值断言逐字段精确
     expect(routeHumanAnswerMock).toHaveBeenCalledTimes(1);
-    const call = routeHumanAnswerMock.mock.calls[0]![0] as {
-      sessionId: string;
-      assignmentId: string;
-      body: string;
-      streamSessionId?: string;
-    };
-    expect(call.sessionId).toBe(sessId);
-    expect(call.assignmentId).toBe('inst-leader');
-    expect(call.body).toBe('答复内容');
-    // 回合标识共享：消息行与投递载合同一 streamSessionId
-    expect(call.streamSessionId).toBe(rows[0]!.stream_session_id);
+    expect(routeHumanAnswerMock).toHaveBeenCalledWith({
+      sessionId: sessId,
+      assignmentId: 'inst-leader',
+      body: '答复内容',
+      streamSessionId: rows[0]!.stream_session_id,
+    });
+    // 载荷形状：恰好这四个键——多出任何字段（包括值为 undefined 的）都红
+    expect(Object.keys(routeHumanAnswerMock.mock.calls[0]![0] as object).sort()).toEqual([
+      'assignmentId',
+      'body',
+      'sessionId',
+      'streamSessionId',
+    ]);
   });
 
   it('metaJson 透传 context_json（结构化元信息随行落库）', () => {
