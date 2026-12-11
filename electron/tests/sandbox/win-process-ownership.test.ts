@@ -482,6 +482,37 @@ describe('refresh（补充：存活核对、观测表的增删与字段）', () 
   it('有争议、没认出来的进程不进观测表', () => {
     const out = refresh(snap(6000, [row(100, 1, 1030), row(500, 100, 1100)]), [root(100, 1000, { spawnCalledAt: 980, exitedAt: 1050 }), root(100, 1040, { spawnCalledAt: 980, streamSessionId: 's2' })], []);
     expect(out.observed).toEqual([]);
+    expect(out.roots.map((x) => x.lastSeenAt)).toEqual([null, null]);
+  });
+
+  it('评审 Important 1：双 O1 争议行不刷新任何一方的 lastSeenAt；同一张快照里赢下自己那一行的根照常刷', () => {
+    // 根甲实际 1030 退出、退出上报丢了（按 O6 永不认领子进程）；根乙 1040 启动、复用 pid 100、长期运行。
+    // 两边的 O1 窗口 [970, 1070] 与 [1010, 1110] 都罩着 1040 那一行：有争议，谁也没赢下
+    const jia = root(100, 1020, { exitedAt: null, lastSeenAt: null });
+    const yi = root(100, 1060);
+    const other = root(300, 1000, { streamSessionId: 's3' });
+    const first = refresh(snap(5000, [row(100, 1, 1040), row(300, 1, 1000)]), [jia, yi, other], []);
+    expect(first.attribution.rootOf.get(300)).toBe(K(300, 1000));
+    expect(first.roots.map((x) => x.lastSeenAt)).toEqual([null, null, 5000]);
+  });
+
+  it('评审 Important 1：那一行已被别的根凭身份记录占着，这个根不刷新 lastSeenAt', () => {
+    const r = root(100, 1000, { exitedAt: null, lastSeenAt: null });
+    const seen = [obs(100, 1, 1000, 200, 500)];
+    const out = refresh(snap(9000, [row(100, 1, 1000)]), [r], seen);
+    expect(out.attribution.rootOf.get(100)).toBe(K(200, 500));
+    expect(out.roots[0]?.lastSeenAt).toBeNull();
+  });
+
+  it('评审 Important 1 的误杀路径：没被见过的根被刷出 lastSeenAt 之后，下一拍会经 O5 认领无关进程的子进程', () => {
+    const jia = root(100, 1020, { exitedAt: null, lastSeenAt: null });
+    const yi = root(100, 1060);
+    const first = refresh(snap(5000, [row(100, 1, 1040)]), [jia, yi], []);
+    // 乙退出并清算、移出 roots；之后无关进程复用 pid 100 并生出子进程
+    const [staleJia] = first.roots;
+    const second = refresh(snap(10000, [row(100, 1, 6500), row(9999, 100, 6600)]), [staleJia ?? jia], []);
+    expect(second.attribution.rootOf.has(9999)).toBe(false);
+    expect(second.attribution.members.size).toBe(0);
   });
 
   it('空输入：根与观测表都为空时返回空的归属结果', () => {

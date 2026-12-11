@@ -356,9 +356,11 @@ export function pickKillTargets(attribution: Attribution, snapshot: WinSnapshot,
 
 /**
  * 快照刷新（设计 §5.5）——任何触发点拿到快照后都走同一步骤：
- *   1. 刷新存活：根活着才刷 lastSeenAt、不删（开拍早于登记的根不算活着，R-P7）；观测项还在快照里且启动时刻相同才留下并刷 lastSeenAt，不在的删掉
- *   2. 归属判定
+ *   1. 刷新观测项的存活：还在快照里且启动时刻相同才留下并刷 lastSeenAt，不在的删掉
+ *   2. 归属判定——拿还没刷新的根来判：赢下 O1 的活根走 O2，不读 lastSeenAt；没赢下的根不该拿本拍的
+ *      takenAt 放宽自己的 O5 窗口
  *   3. 把新认出的活进程补进观测表——归属到哪个根就记哪个根，lastSeenAt 取快照时刻
+ *   4. 根的 lastSeenAt（步骤 1 里根的那一半，要等归属判定的结果）：只有赢下归属判定的根才刷，不删
  * 返回新数组，不改入参。
  */
 export function refresh(
@@ -369,10 +371,7 @@ export function refresh(
   const index = indexRows(snapshot);
   const takenAt = snapshot.takenAt;
 
-  // 步骤 1：刷新存活。核对口径与判定一致——根先过前提（R-P7）再按 O1，观测项按 O4（pid 加启动时刻精确相同）
-  const rootsOut = roots.map((root): RootRecord =>
-    participatesIn(index, root) && aliveRowOf(index.rows, root) !== null ? { ...root, lastSeenAt: takenAt } : { ...root },
-  );
+  // 步骤 1：刷新观测项的存活。核对口径与 O4 一致——pid 加启动时刻精确相同
   const observedOut: ObservedRecord[] = [];
   for (const o of observed) {
     if (index.rows.get(o.pid)?.startMs !== o.startMs) continue;
@@ -380,7 +379,7 @@ export function refresh(
   }
 
   // 步骤 2：归属判定
-  const attribution = attributeIndexed(index, rootsOut, observedOut);
+  const attribution = attributeIndexed(index, roots, observedOut);
 
   // 步骤 3：新认出的活进程补进观测表（已在表里的按 pid 加启动时刻判，不重复写）
   const known = identityIndexOf(observedOut);
@@ -401,5 +400,18 @@ export function refresh(
       lastSeenAt: takenAt,
     });
   }
+
+  // 步骤 4：根的 lastSeenAt。见到的是「这个根自己那一行」才刷——那一行在归属判定里确实判给了它。
+  // 双 O1 争议行、已被别的根凭身份记录占着的行都不算：否则没被见过的根（O6）会悄悄变成 O5 根，
+  // 之后经 O5 窗口认领无关进程的子进程
+  const rootsOut = roots.map((root): RootRecord =>
+    ownsOwnRow(index, root, attribution) ? { ...root, lastSeenAt: takenAt } : { ...root },
+  );
   return { roots: rootsOut, observed: [...observedOut, ...added], attribution };
+}
+
+/** 这一份快照里，根自己那一行（pid 相同、过 O1、过前提）确实判给了这个根 */
+function ownsOwnRow(index: RowIndex, root: RootRecord, attribution: Attribution): boolean {
+  if (!participatesIn(index, root) || aliveRowOf(index.rows, root) === null) return false;
+  return attribution.rootOf.get(root.pid) === rootKeyOf(root.pid, root.spawnedAt);
 }
