@@ -27,6 +27,16 @@ export interface McpBootDiscoveryBudget {
 }
 
 /**
+ * 超时秒数的展示文本：至多一位小数、整秒不带小数点。启动期发现的超时会被钳到
+ * 总预算剩余（任意毫秒数，见 discoverMcpTools），不取整会出现「9.987s」这类
+ * 文案——它会进 stderr、mcp-discovery-failed 上报与 R15 的模型侧拒绝说明。
+ */
+function formatTimeoutSeconds(timeoutMs: number): string {
+  const tenths = Math.round(timeoutMs / 100);
+  return tenths % 10 === 0 ? `${tenths / 10}s` : `${(tenths / 10).toFixed(1)}s`;
+}
+
+/**
  * 请求主进程列出某 MCP server 暴露的工具（启动时发现工具定义用）。
  * 通过 process.send 发送 mcp:listTools，监听 process('message') 等待配对响应。
  * timeoutMs 缺省 30s；启动期发现经 discoverMcpTools 的预算钳到更小的值。
@@ -44,7 +54,7 @@ function requestMcpListTools(
     const id = randomId();
     const timer = setTimeout(() => {
       process.off('message', handler);
-      reject(new Error(`MCP ${mcpName} 工具发现超时（${timeoutMs / 1000}s）`));
+      reject(new Error(`MCP ${mcpName} 工具发现超时（${formatTimeoutSeconds(timeoutMs)}）`));
     }, timeoutMs);
     const handler = (msg: unknown): void => {
       const m = msg as {

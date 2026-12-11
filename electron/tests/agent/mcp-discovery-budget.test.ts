@@ -15,6 +15,8 @@
 // __setMcpDiscoveryClockForTest。预算的流逝用 Date.now（不注入时钟——注入
 // 时钟只管退避表）；B1 用 fake timers 让时钟与到点严格同步（真钟下该断言
 // 零裕量，见用例内注释），其余用例仍走真实可等的 10ms–2s 小预算。
+// process.stderr.write 在 beforeEach 静音（发现失败会真实写 stderr，测试
+// 输出保持干净），afterEach 还原——写法同 mcp-turn-start-refresh.test.ts。
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
@@ -51,7 +53,12 @@ function answerListTools(req: Record<string, unknown>, payload: { tools?: unknow
   emitChildIpcMessage({ id: req.id, ...payload });
 }
 
+let restoreStderr: (() => void) | undefined;
+
 beforeEach(() => {
+  // 真实实现会写 stderr 的「发现失败（已跳过）」行——测试输出保持干净
+  const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+  restoreStderr = () => stderrSpy.mockRestore();
   __resetMcpDiscoveryStateForTest();
   __setMcpDiscoveryClockForTest(() => 1_000_000_000_000);
   sent = [];
@@ -65,6 +72,7 @@ afterEach(() => {
   // B1 启用了 fake timers；无论用例成败都还原真钟，B2–B4 与后续文件保持真定时器行为
   vi.useRealTimers();
   process.send = originalSend;
+  restoreStderr?.();
 });
 
 describe('启动期 MCP 发现预算（agent-wake-reliability · 子进程侧）', () => {
@@ -116,5 +124,56 @@ describe('启动期 MCP 发现预算（agent-wake-reliability · 子进程侧）
     answerListTools(reqs[1]!, { tools: [{ name: 'q', description: 'd', inputSchema: {} }] });
     expect(await rp).toEqual([{ name: 'mcp:slow:q', description: 'd', inputSchema: {} }]);
     expect(mcpDiscoveryFailureOf('slow')).toBeNull();
+  });
+
+  it('B5 回合起点重试不吃预算：重试超时仍是缺省 30s', async () => {
+    vi.useFakeTimers();
+    const boot = discoverMcpTools(cfg(['slow']) as never, { perServerMs: 20, totalMs: 20 });
+    await vi.advanceTimersByTimeAsync(20);
+    await boot; // 启动期 20ms 预算到点：登记失败，首次失败立即到期
+    const rp = retryFailedMcpDiscovery(cfg(['slow']) as never);
+    expect(sent.filter(isListTools)).toHaveLength(2); // 重试请求已发出；不应答
+    const bootFailure = mcpDiscoveryFailureOf('slow');
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(mcpDiscoveryFailureOf('slow')).toBe(bootFailure); // 29.999s 未到点
+    await vi.advanceTimersByTimeAsync(1);
+    await rp;
+    expect(mcpDiscoveryFailureOf('slow')).toMatch(/工具发现超时（30s）$/);
+  });
+
+  it('B6 后续 server 的超时钳到总预算剩余', async () => {
+    vi.useFakeTimers();
+    let settled = false;
+    const p = discoverMcpTools(cfg(['slow-a', 'slow-b']) as never, { perServerMs: 100, totalMs: 150 });
+    void p.then(() => {
+      settled = true;
+    });
+    expect(sent.filter(isListTools)).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(100); // A 按单 server 预算 100ms 超时
+    expect(mcpDiscoveryFailureOf('slow-a')).not.toBeNull();
+    expect(sent.filter(isListTools)).toHaveLength(2); // B 的请求此时才发出
+    await vi.advanceTimersByTimeAsync(49); // B 的超时 = min(100, 剩余 50) = 50ms
+    expect(settled).toBe(false);
+    expect(mcpDiscoveryFailureOf('slow-b')).toBeNull();
+    await vi.advanceTimersByTimeAsync(1);
+    await p;
+    expect(settled).toBe(true);
+    expect(mcpDiscoveryFailureOf('slow-b')).not.toBeNull();
+  });
+
+  it('B7 超时文案的秒数至多一位小数、整秒不带小数点', async () => {
+    vi.useFakeTimers();
+    // x：单 server 预算 10s 没被钳 → 10s；y：只剩 4.32s → 4.3s
+    const p = discoverMcpTools(cfg(['x', 'y']) as never, { perServerMs: 10_000, totalMs: 14_320 });
+    await vi.advanceTimersByTimeAsync(14_320);
+    await p;
+    expect(mcpDiscoveryFailureOf('x')).toBe('MCP x 工具发现超时（10s）');
+    expect(mcpDiscoveryFailureOf('y')).toBe('MCP y 工具发现超时（4.3s）');
+    __resetMcpDiscoveryStateForTest();
+    // z：钳到 9.987s → 进位成 10s
+    const q = discoverMcpTools(cfg(['z']) as never, { perServerMs: 10_000, totalMs: 9_987 });
+    await vi.advanceTimersByTimeAsync(9_987);
+    await q;
+    expect(mcpDiscoveryFailureOf('z')).toBe('MCP z 工具发现超时（10s）');
   });
 });
