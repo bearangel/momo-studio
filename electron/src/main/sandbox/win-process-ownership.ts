@@ -19,6 +19,11 @@
 // O2 活链扩张）写进同一张三态归属表——未访问 / 单一根键 / 争议，只升不降：一行收到两个不同的根键
 // 就升为争议并沿活链向下传，不属于任何一个根（设计附录 A 的 R-P6）。
 //
+// 死根窗口的持有者闸（设计 §5.4、附录 A 的 R-P10）：按 O3 / O5 认直接子进程之前，先看这个 pid 此刻
+// 在快照里的持有者 H。子进程出生晚于 H.startMs + C 的不是这个根的（出生时 pid 已经归 H）；早于
+// H.startMs − C 的照窗口认（H 不可能是它的父进程）；夹在中间的是分不清是谁的——争议。自己那一行
+// （按 O1 对得上的那一行）有争议的根，这一拍不取窗口：谁是在世的那一位分不清。
+//
 // 「下侧」是这个根的直接子进程（含它自己那一行）最早可能的启动时刻（设计 §5.4、附录 A 的 R-P9）：
 // S.spawnCalledAt − C，没报调用时刻（旧子进程）时退回 S.spawnedAt − T。pid 只会在上一位持有者退出
 // 之后被复用，而那一定早于「调用 spawn()」——上一位 pid 持有者留下的孤儿一律出生在下侧之前。
@@ -37,9 +42,9 @@
 //
 // 安全性来自每一条上界（设计 §5.4）：进程活着时 pid 不会被别人占用，O1 / O2 只留因果方向上的
 // 时钟余量；退出的根以上报的退出时刻、或最后一次见到的时刻封顶——根退出之后 pid 被无关进程
-// 复用，那个进程（和它的子进程）的创建时刻落在上界之外。死根的时间窗口同理只管「这个 pid 现在
-// 这位持有者启动之前」出生的子进程：持有者就在快照里、活着，在它启动之后出生的子进程的父进程
-// 只可能是它。没有任何规则拿「现在谁占着这个 pid」去放宽上界；机器重启之后所有上界都在过去，
+// 复用，那个进程（和它的子进程）的创建时刻落在上界之外。复用者还在快照里时再加一道持有者闸
+// （R-P10）：它的子进程只要出生得比它晚得多就不是死根的，出生时刻夹在它启动前后的时钟余量里的
+// 分不清是谁的。没有任何规则拿「现在谁占着这个 pid」去放宽上界；机器重启之后所有上界都在过去，
 // 旧台账里的根自然什么都认不到。
 //
 // 时刻口径：snapshot.takenAt 是开拍时刻——既当作「最近一次见到」写进 lastSeenAt（它是 O5 的上界，
@@ -232,7 +237,9 @@ function parseRootKey(key: RootKey): { pid: number; spawnedAt: number } {
  *   1. O4 身份记录——有记录的行直接归记录里的根，不可被覆盖（不受前提约束：身份记录不靠位置）
  *   2. O1——根自己那一行，只有这一个根提出才算它赢下，赢下的行不可被覆盖；两个以上的根提出（R-P6）
  *      或已被 O4 认给别的根，它都不算赢
- *   3. 没赢下自己那一行的根，按 O3 / O5 的时间窗口给直接子进程提候选
+ *   3. 没赢下自己那一行的根，按 O3 / O5 的时间窗口给直接子进程提候选——先过「持有者闸」（附录 A 的 R-P10）：
+ *      这个 pid 此刻在快照里的持有者 H，子进程出生比 H 早得多照窗口认，晚得多不是这个根的，
+ *      夹在时钟余量里的分不清是谁的、记争议；自己那一行有争议的根这一拍不取窗口
  *   4. 活链扩张（O2）：每一行的归属沿 isLiveChild 向下传，根键往下传，争议也往下传
  * 第 3、4 步写进同一张表：一行收到两个不同的根键就升为争议，之后也不能再被认领（设计附录 A 的 R-P6）。
  */
@@ -311,20 +318,29 @@ function attributeIndexed(
     pending.push(row);
   }
 
-  // 3. 没赢下自己那一行的根：直接子进程按 O3 / O5 的时间窗口提候选
+  // 3. 没赢下自己那一行的根：直接子进程按 O3 / O5 的时间窗口提候选，先过「持有者闸」（R-P10）
   for (const root of present) {
     const key = rootKeyOf(root.pid, root.spawnedAt);
-    // 这个 pid 现在的持有者（在快照里）
-    const holder = index.rows.get(root.pid);
-    // 赢下自己那一行的根：直接子进程由 O2 从那一行扩张（第 4 步）
-    if (holder !== undefined && owner.get(holder) === key) continue;
+    // 「自己那一行」= 按 O1 对得上的那一行
+    const ownRow = aliveRowOf(index.rows, root);
+    // 它赢下了：直接子进程全由 O2 从那一行扩张（第 4 步），不取窗口。
+    // 它有争议：谁是在世的那一位分不清，这一拍也不取窗口——带退出上报的一方照取窗口，
+    // 会把另一方（可能是已保留的）或用户的子进程单方面认走
+    if (ownRow !== null && (owner.get(ownRow) === key || owner.get(ownRow) === BLOCKED)) continue;
     const window = deadChildWindow(root);
     if (window === null) continue;
+    // 这个 pid 此刻在快照里的持有者（读不到启动时刻的行不在索引里，等于没有——那就没有闸）
+    const holder = index.rows.get(root.pid);
     for (const child of index.children.get(root.pid) ?? []) {
-      // 子进程出生时这个 pid 已经归现在的持有者（持有者活着，pid 不可能同时归别人）：
-      // 它的父进程是那位持有者，不是这个根——死根的窗口只管持有者启动之前出生的子进程
-      if (holder !== undefined && holder.startMs <= child.startMs) continue;
-      if (inWindow(child.startMs, window)) offer(child, key);
+      if (!inWindow(child.startMs, window)) continue;
+      if (holder === undefined || child.startMs < holder.startMs - CLOCK_SLACK_MS) {
+        // 没有持有者，或子进程比持有者早得多（持有者不可能是它的父进程）：照窗口认
+        offer(child, key);
+      } else if (child.startMs <= holder.startMs + CLOCK_SLACK_MS) {
+        // 持有者启动的时钟余量之内出生：分不清是现持有者的还是上一位持有者的——争议，谁也不认
+        offer(child, BLOCKED);
+      }
+      // 比持有者晚得多：出生时 pid 已经归现持有者，不是这个根的
     }
   }
 
