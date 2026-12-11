@@ -49,6 +49,7 @@ import { __resetCycleStateForTest } from '../../src/main/agent/dispatch-wait';
 import { __resetCycleTimersForTest } from '../../src/main/agent/cycle-lifecycle';
 import { __resetCycleGuardForTest } from '../../src/main/agent/cycle-guard';
 import { updateGlobalSettings } from '../../src/main/settings/crud';
+import { logger } from '../../src/main/logger';
 import type { AgentRunner, TaskConfig } from '../../src/main/agent/agent-runner';
 
 const tmpRoot = path.join(
@@ -335,5 +336,76 @@ describe('人工答复忙时排队（Task 3）', () => {
     await flushWake();
     expect(pm.executeTask).not.toHaveBeenCalled();
     expect(__pendingHumanAnswersForTest().get(sess1)).toHaveLength(1);
+  });
+
+  it('B11 同一会话多条排队项：合并成一次叫起，正文按入队顺序拼接，流 id 取最后一条带的', async () => {
+    leaderBusyWithStream('s-live');
+    await svc.routeHumanAnswer({ sessionId: sess1, assignmentId: 'inst-pm', body: '【人工答复】第一条', streamSessionId: 's-ans-1' });
+    await svc.routeHumanAnswer({ sessionId: sess1, assignmentId: 'inst-pm', body: '【人工答复】第二条' });
+    await svc.routeHumanAnswer({ sessionId: sess1, assignmentId: 'inst-pm', body: '【人工答复】第三条', streamSessionId: 's-ans-3' });
+    expect(__pendingHumanAnswersForTest().get(sess1)).toHaveLength(3);
+    idle(sess1);
+    await flushWake();
+    expect(pm.executeTask).toHaveBeenCalledTimes(1);
+    const task = pm.executeTask.mock.calls[0]![0] as TaskConfig;
+    expect(task.body).toBe('【人工答复】第一条\n\n【人工答复】第二条\n\n【人工答复】第三条');
+    expect(task.streamSessionId).toBe('s-ans-3');
+    expect(__pendingHumanAnswersForTest().size).toBe(0);
+  });
+
+  it('B12 同一 agent 的两个会话都有排队项：空闲边沿把两个会话都叫起，各用自己的正文', async () => {
+    leaderBusyWithStream('s-a', sess1);
+    leaderBusyWithStream('s-b', sess2);
+    await svc.routeHumanAnswer({ sessionId: sess1, assignmentId: 'inst-pm', body: '【人工答复】给 A' });
+    await svc.routeHumanAnswer({ sessionId: sess2, assignmentId: 'inst-pm', body: '【人工答复】给 B' });
+    leaderRoundEnded('s-a', sess1); // A 的回合先结束，runner 仍忙 → 没有 A 的空闲边沿
+    idle(sess2);
+    await flushWake();
+    expect(pm.executeTask).toHaveBeenCalledTimes(2);
+    const bySession = new Map(
+      pm.executeTask.mock.calls
+        .map((c) => c[0] as TaskConfig)
+        .map((t): [string, string] => [t.executionSessionId, t.body]),
+    );
+    expect(bySession).toEqual(new Map([[sess1, '【人工答复】给 A'], [sess2, '【人工答复】给 B']]));
+    expect(__pendingHumanAnswersForTest().size).toBe(0);
+  });
+
+  it('B13 结束会话有未闭合周期且有排队项：先叫起，周期闭合留给叫起回合自己的空闲边沿', async () => {
+    leaderBusyWithStream('s-live');
+    await svc.routeHumanAnswer({ sessionId: sess1, assignmentId: 'inst-pm', body: '【人工答复】批准' });
+    insertCycleAnchor(sess1, []); // 回合进行中周期被打开
+    idle(sess1);
+    await flushWake();
+    expect(pm.executeTask).toHaveBeenCalledTimes(1);
+    expect(hasOpenCycle(sess1).open).toBe(true);
+  });
+
+  it('B14 服务级 stop() 清空队列：之后到达的空闲边沿不再叫起', async () => {
+    leaderBusyWithStream('s-live');
+    await svc.routeHumanAnswer({ sessionId: sess1, assignmentId: 'inst-pm', body: '【人工答复】批准' });
+    expect(__pendingHumanAnswersForTest().size).toBe(1);
+    svc.stop();
+    expect(__pendingHumanAnswersForTest().size).toBe(0);
+    idle(sess1);
+    await flushWake();
+    expect(pm.executeTask).not.toHaveBeenCalled();
+  });
+
+  it('B15 叫起失败：只 warn 留痕、不产生未处理拒绝，排队项已出队', async () => {
+    leaderBusyWithStream('s-live');
+    await svc.routeHumanAnswer({ sessionId: sess1, assignmentId: 'inst-pm', body: '【人工答复】批准' });
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const routeSpy = vi.spyOn(svc, 'routeUserChat').mockRejectedValue(new Error('boom'));
+    idle(sess1);
+    await flushWake();
+    expect(warnSpy).toHaveBeenCalledWith(
+      '人工答复叫起失败（答复行已落库）',
+      expect.objectContaining({ sessionId: sess1, error: 'boom' }),
+    );
+    expect(pm.executeTask).not.toHaveBeenCalled();
+    expect(__pendingHumanAnswersForTest().size).toBe(0);
+    routeSpy.mockRestore();
+    warnSpy.mockRestore();
   });
 });

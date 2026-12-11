@@ -925,6 +925,15 @@ describe('③⑤ 用户输入注入合批与回落（RouterService 级）', () =
     expect(exec).not.toHaveBeenCalled();
   });
 
+  it('③-续 服务级停服：窗口内 stop() → 到期不注入不派发（RouterService.stop() 接线锁）', async () => {
+    const { svc, steer, exec } = setupLane(true);
+    await svc.routeUserChat({ sessionId: sessChatId, assignmentId: 'inst-pm', body: '随停服而去' });
+    svc.stop();
+    await vi.advanceTimersByTimeAsync(INJECT_DEBOUNCE_MS);
+    expect(steer).not.toHaveBeenCalled();
+    expect(exec).not.toHaveBeenCalled();
+  });
+
   it('⑤ 注入失败（steer 返回 false）→ 回落正常派发新回合（消息不丢）', async () => {
     const { svc, exec, steer } = setupLane(false);
     await svc.routeUserChat({ sessionId: sessChatId, assignmentId: 'inst-pm', body: '回落派发正文' });
