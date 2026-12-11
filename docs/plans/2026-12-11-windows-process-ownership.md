@@ -14,7 +14,7 @@
 
 - 基线 `main@b0bd9b2d`，分支 `fix/windows-process-ownership`。执行时经 using-git-worktrees 开分支；设计与本计划两份文档随第一个提交入库。
 - 零新依赖：不引入原生模块，不引入 npm 包。
-- 常量：容差 `IDENTITY_TOLERANCE_MS = 2000`；时钟余量 `CLOCK_SLACK_MS = 50`；快照超时 `WIN_SNAPSHOT_TIMEOUT_MS = 12000`；退出总预算 `QUIT_BUDGET_MS = 15000`、复核快照门槛 `WIN_SWEEP_VERIFY_MIN_REMAIN_MS = 6000`、等待插件服务 `PLUGIN_STOP_TIMEOUT_MS = 3000`；回合收割防抖 `REAP_DEBOUNCE_MS = 500`；`TASKKILL_TIMEOUT_MS = 5000`；`EXIT_WAIT_MS = 3000`；`DISCONNECT_CLEANUP_BUDGET_MS = 3000`；子进程侧桥超时 `BRIDGE_TIMEOUT_MS` 从 15000 改为 30000。
+- 常量：容差 `IDENTITY_TOLERANCE_MS = 2000`；时钟余量 `CLOCK_SLACK_MS = 50`；快照超时 `WIN_SNAPSHOT_TIMEOUT_MS = 12000`；退出总预算 `QUIT_BUDGET_MS = 15000`、复核快照门槛 `WIN_SWEEP_VERIFY_MIN_REMAIN_MS = 6000`、等待插件服务 `PLUGIN_STOP_TIMEOUT_MS = 3000`；回合收割防抖 `REAP_DEBOUNCE_MS = 500`；击杀脚本超时 `KILL_SCRIPT_TIMEOUT_MS = 15000`；`EXIT_WAIT_MS = 3000`；`DISCONNECT_CLEANUP_BUDGET_MS = 3000`；子进程侧桥超时 `BRIDGE_TIMEOUT_MS` 从 15000 改为 30000。
 - 不设宽限窗：任何归属规则都有明确上界，判不出就不杀（设计 D14）。快照失败不杀、不清登记表、明确报错（设计 D7）。
 - 日志只记 pid 与镜像名，不记命令行（设计 D15）。
 - 平台分叉只经显式参数或注入进入；测试不得 mock `process.platform`。Windows 分支在 macOS 上靠注入假引擎 / 假 runner 覆盖；真 PowerShell 只在 `describe.skipIf(process.platform !== 'win32')` 的文件里跑。
@@ -254,13 +254,19 @@ const liveCase = () => ({
 describe('attribute（O1–O6）', () => {
   it('O1 活根：进程创建早于 spawn 返回（最多早 T）或只晚时钟余量，属于；晚于 spawn 返回超过时钟余量（pid 已被别的进程占用）不属于', () => {
     const key = K(100, 1000);
-    expect(attribute(snap(0, [row(100, 1, 1000 - IDENTITY_TOLERANCE_MS)]), [root(100, 1000)], []).members.get(key)).toEqual([100]);
-    expect(attribute(snap(0, [row(100, 1, 1000 + CLOCK_SLACK_MS)]), [root(100, 1000)], []).members.get(key)).toEqual([100]);
-    expect(attribute(snap(0, [row(100, 1, 1000 + CLOCK_SLACK_MS + 1)]), [root(100, 1000)], []).rootOf.size).toBe(0);
-    expect(attribute(snap(0, [row(100, 1, 1000 - IDENTITY_TOLERANCE_MS - 1)]), [root(100, 1000)], []).rootOf.size).toBe(0);
+    expect(attribute(snap(5000, [row(100, 1, 1000 - IDENTITY_TOLERANCE_MS)]), [root(100, 1000)], []).members.get(key)).toEqual([100]);
+    expect(attribute(snap(5000, [row(100, 1, 1000 + CLOCK_SLACK_MS)]), [root(100, 1000)], []).members.get(key)).toEqual([100]);
+    expect(attribute(snap(5000, [row(100, 1, 1000 + CLOCK_SLACK_MS + 1)]), [root(100, 1000)], []).rootOf.size).toBe(0);
+    expect(attribute(snap(5000, [row(100, 1, 1000 - IDENTITY_TOLERANCE_MS - 1)]), [root(100, 1000)], []).rootOf.size).toBe(0);
+  });
+  it('O1 快照开拍早于根的登记时，同 pid 的那一行不属于它——可能是上一位持有者（设计 §5.4 前提）', () => {
+    // 快照 900 开拍，根 1000 才登记：那一行的启动时刻 800 落在窗口里也不认；换一张开拍不早于登记的快照就认
+    expect(attribute(snap(900, [row(100, 1, 800)]), [root(100, 1000)], []).rootOf.size).toBe(0);
+    expect(attribute(snap(1000, [row(100, 1, 800)]), [root(100, 1000)], []).rootOf.get(100)).toBeDefined();
+    expect(attribute(snap(900, [row(500, 100, 800)]), [root(100, 1000, { exitedAt: 1500 })], []).rootOf.size).toBe(0);
   });
   it('O2 活父链：子进程创建早于父进程超过时钟余量不属于（这个 pid 曾被别人占着）', () => {
-    expect(attribute(snap(0, [row(100, 1, 1000), row(500, 100, 1000 - CLOCK_SLACK_MS - 1)]), [root(100, 1000)], []).rootOf.has(500)).toBe(false);
+    expect(attribute(snap(5000, [row(100, 1, 1000), row(500, 100, 1000 - CLOCK_SLACK_MS - 1)]), [root(100, 1000)], []).rootOf.has(500)).toBe(false);
   });
   it('O2 + O3 实录形态：死根的直接子进程与它的整条活链都属于同一个根', () => {
     const { root: r, snap: s } = liveCase();
@@ -292,10 +298,10 @@ describe('attribute（O1–O6）', () => {
     expect(attribute(snap(0, [row(600, 500, 1300)]), [root(100, 1000, { exitedAt: 1500 })], []).rootOf.size).toBe(0);
   });
   it('startMs 缺失的进程不参与判定', () => {
-    expect(attribute(snap(0, [row(100, 1, 1000), row(500, 100, null)]), [root(100, 1000)], []).rootOf.has(500)).toBe(false);
+    expect(attribute(snap(5000, [row(100, 1, 1000), row(500, 100, null)]), [root(100, 1000)], []).rootOf.has(500)).toBe(false);
   });
   it('两个根的闭包不串', () => {
-    const a = attribute(snap(0, [row(100, 1, 1000), row(500, 100, 1100), row(200, 1, 1000), row(800, 200, 1100)]), [root(100, 1000), root(200, 1000, { streamSessionId: 's2' })], []);
+    const a = attribute(snap(5000, [row(100, 1, 1000), row(500, 100, 1100), row(200, 1, 1000), row(800, 200, 1100)]), [root(100, 1000), root(200, 1000, { streamSessionId: 's2' })], []);
     expect(a.members.get(K(100, 1000))?.sort()).toEqual([100, 500]);
     expect(a.members.get(K(200, 1000))?.sort()).toEqual([200, 800]);
   });
@@ -343,6 +349,7 @@ Expected: FAIL，模块不存在。
 
 - [ ] **Step 3: 实现四个纯函数**（`electron/src/main/sandbox/win-process-ownership.ts`）
 
+- 前提：根只参与「开拍不早于它登记」的快照的判定——`snapshot.takenAt ≥ S.spawnedAt`，否则它的任何规则都不认（设计 §5.4 前提、附录 A R-P7）。
 - `attribute`：先按 O4 认领有身份记录的行；再对每个根判 O1（活着），否则取直接子进程窗口（O3 取 `exitedAt`、O5 取 `lastSeenAt`，都没有就不认，O6）；然后沿活链扩张 O2，迭代到不动点。余量是**单向**的（设计 §5.4、附录 A R-P5）：O1 是 `S.spawnedAt − P.startMs ∈ [−CLOCK_SLACK_MS, T]`；O2 是 `P.startMs ≥ Q.startMs − CLOCK_SLACK_MS`；O3 是 `[S.spawnedAt − T, S.exitedAt + CLOCK_SLACK_MS]`；O5 是 `[S.spawnedAt − T, S.lastSeenAt + T]`。两个根同时命中同一行时都不认（附录 A R-P6）。
 - `pickKillTargets`：并集里 `ppid` 不是并集内另一个 pid 的进程。
 - `refresh`：步骤 1 刷新存活（根：活着才刷 `lastSeenAt`，不删；观测项：不在快照里的删掉）；步骤 2 `attribute`；步骤 3 把新认出的活进程补进观测表（`rootPid` / `rootSpawnedAt` 取所属根，`lastSeenAt = snapshot.takenAt`）。返回新数组，不改入参。
@@ -361,7 +368,7 @@ git commit -m "fix: Windows 进程归属判定（父 pid 链 + 创建时刻，�
 
 ---
 
-### Task 3: 台账、击杀器与引擎
+### Task 3: 台账、核对身份的击杀器与引擎
 
 **Files:**
 - Create: `electron/src/main/sandbox/proc-ledger.ts`
@@ -370,7 +377,7 @@ git commit -m "fix: Windows 进程归属判定（父 pid 链 + 创建时刻，�
 - Test: `electron/tests/sandbox/proc-ledger.test.ts`、`electron/tests/sandbox/win-taskkill.test.ts`、`electron/tests/sandbox/win-process-ownership.test.ts`（追加）
 
 **Interfaces:**
-- Consumes: 任务 2 的类型与 `refresh` / `pickKillTargets`；任务 1 的 `WinProcessView`、`defaultSnapshotRunner`。
+- Consumes: 任务 2 的类型与 `refresh` / `pickKillTargets`；任务 1 的 `WinProcessView`、`defaultSnapshotRunner`、`SnapshotRunner`。
 - Produces:
 
 ```ts
@@ -380,13 +387,14 @@ export const PROC_LEDGER_KEY = 'proc_ledger'
 export function loadProcLedger(): ProcLedger            // 损坏 / 缺表 / 任何异常 → 空台账 + warn，不抛
 export function saveProcLedger(l: ProcLedger): void     // 异常只 warn，不抛
 
-// win-taskkill.ts
-export interface KillOutcome { pid: number; ok: boolean; error?: string }
-export type TaskKillRunner = (args: string[], timeoutMs: number) => Promise<{ code: number | null; stderr: string }>
-export const defaultTaskKillRunner: TaskKillRunner
-export const TASKKILL_TIMEOUT_MS = 5000
+// win-taskkill.ts —— 核对身份后再杀；树杀逐跳核对因果（设计 D18、附录 A R-P8）
+export interface KillTarget { pid: number; startMs: number }
+export interface KillOutcome { pid: number; ok: boolean; error?: string; killed?: number }   // killed = 连同后代一共杀了几个
+export const KILL_SCRIPT_TIMEOUT_MS = 15000
 export const EXIT_WAIT_MS = 3000
-export function createTaskKillKiller(run: TaskKillRunner, isAlive: (pid: number) => boolean, opts?: { timeoutMs?: number; exitWaitMs?: number }): (pids: number[]) => Promise<KillOutcome[]>
+export function buildKillScript(targets: readonly KillTarget[]): string                     // 空目标返回空串
+export function parseKillResult(json: string, targets: readonly KillTarget[]): KillOutcome[]
+export function createTaskKillKiller(deps: { run: SnapshotRunner; shell: () => string; isAlive: (pid: number) => boolean; timeoutMs?: number; exitWaitMs?: number }): (targets: readonly KillTarget[]) => Promise<KillOutcome[]>
 
 // win-process-ownership.ts（追加）
 export type SweepReason = 'round-end' | 'quit' | 'boot' | 'kill'
@@ -394,7 +402,7 @@ export interface SweepReport { reason: SweepReason; roots: number; attributed: n
 export interface EngineDeps {
   view: { snapshot(): Promise<WinSnapshot> };
   ledger: { load(): ProcLedger; save(l: ProcLedger): void };
-  kill: (pids: number[]) => Promise<KillOutcome[]>;
+  kill: (targets: readonly KillTarget[]) => Promise<KillOutcome[]>;
   reapDebounceMs?: number;   // 缺省 500
   now?: () => number;        // 缺省 Date.now
   log?: (level: 'info' | 'warn', message: string, meta: Record<string, unknown>) => void;
@@ -410,11 +418,11 @@ export class OwnershipEngine {
   rootsOfStream(streamSessionId: string): RootRecord[]
   hasRoots(): boolean
   refresh(): Promise<{ snapshot: WinSnapshot; attribution: Attribution }>          // 单飞
-  killRoots(keys: readonly RootKey[]): Promise<{ targets: number[]; outcomes: KillOutcome[] }>   // 用最近一次 refresh 的结果
+  killRoots(keys: readonly RootKey[]): Promise<{ targets: KillTarget[]; outcomes: KillOutcome[] }>   // 用最近一次 refresh 的结果
   reapRound(streamSessionId: string): void                        // 防抖 + 合并；全局清扫进行中 no-op
   sweep(reason: Exclude<SweepReason, 'round-end'>, keys?: readonly RootKey[]): Promise<SweepReport>   // keys 缺省 = 全部根
 }
-export function createDefaultOwnershipEngine(): OwnershipEngine    // 真 view + kv 台账 + taskkill 击杀器
+export function createDefaultOwnershipEngine(): OwnershipEngine    // 真 view + kv 台账 + 核对身份的击杀器
 ```
 
 - [ ] **Step 1: 写失败测试**
@@ -450,25 +458,84 @@ describe('proc-ledger（kv_store）', () => {
 
 ```ts
 import { describe, it, expect, vi } from 'vitest';
-import { createTaskKillKiller, TASKKILL_TIMEOUT_MS, EXIT_WAIT_MS } from '../../src/main/sandbox/win-taskkill';
+import { buildKillScript, parseKillResult, createTaskKillKiller, KILL_SCRIPT_TIMEOUT_MS, EXIT_WAIT_MS } from '../../src/main/sandbox/win-taskkill';
+import type { SnapshotRunner } from '../../src/main/sandbox/win-process-view';
+
+const T = [{ pid: 11, startMs: 1000 }, { pid: 22, startMs: 2000 }];
+
+describe('buildKillScript', () => {
+  it('把目标（pid + 启动时刻）嵌进脚本；核对启动时刻之后才动手；树杀逐跳看父子因果，不用 taskkill /T 的盲走（D18）', () => {
+    const s = buildKillScript(T);
+    expect(s).toContain('[{"pid":11,"startMs":1000},{"pid":22,"startMs":2000}]');
+    expect(s).toContain('Get-Process');
+    expect(s).toContain('StartTime');
+    expect(s).toContain('Win32_Process');
+    expect(s).toContain('taskkill.exe /PID');
+    expect(s).not.toMatch(/taskkill\.exe[^\n]*\/T/);
+  });
+  it('空目标返回空串——调用方据此不发 PowerShell', () => {
+    expect(buildKillScript([])).toBe('');
+  });
+});
+
+describe('parseKillResult', () => {
+  it('gone / reused 都算成功（目标已不在，或 pid 现在是别的进程——不动它）；kill 看 kills 里的结果，跳过的后代计入 killed', () => {
+    const json = JSON.stringify({
+      states: [{ pid: 11, status: 'reused' }, { pid: 22, status: 'kill' }],
+      kills: [{ pid: 22, ok: true }, { pid: 33, ok: true }, { pid: 44, ok: false, error: 'exit 128' }],
+      skipped: [55],
+    });
+    expect(parseKillResult(json, T)).toEqual([
+      { pid: 11, ok: true },
+      { pid: 22, ok: false, error: 'exit 128', killed: 2 },
+    ]);
+  });
+  it('三个键只有一个元素、被折叠成对象时也认；垃圾输出抛错', () => {
+    const one = JSON.stringify({ states: { pid: 11, status: 'gone' }, kills: [], skipped: [] });
+    expect(parseKillResult(one, [{ pid: 11, startMs: 1 }])).toEqual([{ pid: 11, ok: true }]);
+    expect(() => parseKillResult('nope', T)).toThrow();
+  });
+});
 
 describe('createTaskKillKiller', () => {
-  it('每个 pid 一次 taskkill /PID <pid> /T /F；对方消失才算成功', async () => {
-    const run = vi.fn(async () => ({ code: 0, stderr: '' }));
-    expect(await createTaskKillKiller(run, () => false)([11, 22])).toEqual([{ pid: 11, ok: true }, { pid: 22, ok: true }]);
-    expect(run).toHaveBeenCalledTimes(2);
-    expect(run).toHaveBeenCalledWith(['/PID', '11', '/T', '/F'], TASKKILL_TIMEOUT_MS);
+  const okJson = JSON.stringify({ states: [{ pid: 11, status: 'kill' }], kills: [{ pid: 11, ok: true }], skipped: [] });
+
+  it('一次 PowerShell 调用处理全部目标：-NoProfile -NonInteractive -Command <序言 + 脚本>，带超时', async () => {
+    const run = vi.fn<SnapshotRunner>().mockResolvedValue({ code: 0, stdout: okJson, stderr: '' });
+    const k = createTaskKillKiller({ run, shell: () => 'powershell.exe', isAlive: () => false });
+    expect(await k([{ pid: 11, startMs: 1000 }])).toEqual([{ pid: 11, ok: true, killed: 1 }]);
+    expect(run).toHaveBeenCalledTimes(1);
+    const [shell, args, timeoutMs] = run.mock.calls[0]!;
+    expect(shell).toBe('powershell.exe');
+    expect(args.slice(0, 3)).toEqual(['-NoProfile', '-NonInteractive', '-Command']);
+    expect(args[3]).toContain('[{"pid":11,"startMs":1000}]');
+    expect(args[3]).toContain('[Console]::OutputEncoding');
+    expect(timeoutMs).toBe(KILL_SCRIPT_TIMEOUT_MS);
   });
-  it('taskkill 非零退出（如拒绝访问）记为失败并带上原因，不算已回收（Review Focus 4）', async () => {
-    const [r] = await createTaskKillKiller(async () => ({ code: 128, stderr: '拒绝访问' }), () => true)([11]);
-    expect(r?.ok).toBe(false);
-    expect(r?.error).toContain('拒绝访问');
+  it('空目标不发 PowerShell', async () => {
+    const run = vi.fn<SnapshotRunner>();
+    expect(await createTaskKillKiller({ run, shell: () => 'powershell.exe', isAlive: () => false })([])).toEqual([]);
+    expect(run).not.toHaveBeenCalled();
   });
-  it('命令成功但对方还活着：等到 EXIT_WAIT_MS 仍活则记失败', async () => {
+  it('PowerShell 失败（非零退出 / 超时 / 输出解析不了）→ 全部目标记失败并带原因，不算已回收（Review Focus 4）', async () => {
+    const failures = [
+      { code: 128, stdout: '', stderr: '拒绝访问' },
+      { code: null, stdout: '', stderr: '' },
+      { code: 0, stdout: 'garbage', stderr: '' },
+    ];
+    for (const ret of failures) {
+      const k = createTaskKillKiller({ run: async () => ret, shell: () => 'powershell.exe', isAlive: () => true });
+      const [r] = await k([{ pid: 11, startMs: 1000 }]);
+      expect(r?.ok).toBe(false);
+      expect(r?.error).toBeTruthy();
+    }
+  });
+  it('脚本说杀了、对方却还活着：等到 EXIT_WAIT_MS 仍活则记失败', async () => {
     vi.useFakeTimers();
     try {
-      const k = createTaskKillKiller(async () => ({ code: 0, stderr: '' }), () => true, { exitWaitMs: EXIT_WAIT_MS });
-      const p = k([11]);
+      const run: SnapshotRunner = async () => ({ code: 0, stdout: okJson, stderr: '' });
+      const k = createTaskKillKiller({ run, shell: () => 'powershell.exe', isAlive: () => true, exitWaitMs: EXIT_WAIT_MS });
+      const p = k([{ pid: 11, startMs: 1000 }]);
       await vi.advanceTimersByTimeAsync(EXIT_WAIT_MS + 200);
       const [r] = await p;
       expect(r?.ok).toBe(false);
@@ -480,13 +547,13 @@ describe('createTaskKillKiller', () => {
 });
 ```
 
-`electron/tests/sandbox/win-process-ownership.test.ts` 追加（文件头补 import：`vi`、`OwnershipEngine` / `EngineDeps`、`ProcLedger`）：
+`electron/tests/sandbox/win-process-ownership.test.ts` 追加（文件头补 import：`vi`、`OwnershipEngine` / `EngineDeps`、`ProcLedger`、`KillTarget`）：
 
 ```ts
 /** 假引擎依赖：脚本化快照、记录击杀、内存台账 */
 function mkDeps(first: WinSnapshot, opts: { killFails?: boolean } = {}) {
   const store: { ledger: ProcLedger } = { ledger: { version: 1, roots: [], observed: [] } };
-  const kill = vi.fn(async (pids: number[]) => pids.map((pid) => ({ pid, ok: !opts.killFails, ...(opts.killFails ? { error: '拒绝访问' } : {}) })));
+  const kill = vi.fn(async (targets: readonly KillTarget[]) => targets.map((t) => ({ pid: t.pid, ok: !opts.killFails, ...(opts.killFails ? { error: '拒绝访问' } : {}) })));
   const logs: Array<{ level: string; message: string; meta: Record<string, unknown> }> = [];
   let next: Promise<WinSnapshot> = Promise.resolve(first);
   const deps: EngineDeps = {
@@ -503,7 +570,7 @@ const flush = (ms = 60) => new Promise((r) => setTimeout(r, ms));
 
 describe('OwnershipEngine', () => {
   it('register 即落盘（崩溃后下次启动能凭台账回收，Review Focus 5）；markExited 更新退出时刻并落盘', () => {
-    const { deps } = mkDeps(snap(0, []));
+    const { deps } = mkDeps(snap(9000, []));
     const e = new OwnershipEngine(deps);
     e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
     expect(deps.ledger.load().roots.map((r) => [r.pid, r.exitedAt])).toEqual([[100, null]]);
@@ -513,19 +580,19 @@ describe('OwnershipEngine', () => {
   });
 
   it('refresh 单飞：并发两次只拍一次；失败后不缓存', async () => {
-    const { deps, setNext } = mkDeps(snap(0, [row(100, 1, 1000)]));
+    const { deps, setNext } = mkDeps(snap(9000, [row(100, 1, 1000)]));
     const e = new OwnershipEngine(deps);
     const spy = vi.spyOn(deps.view, 'snapshot');
     await Promise.all([e.refresh(), e.refresh()]);
     expect(spy).toHaveBeenCalledTimes(1);
     setNext(new Error('PowerShell 不可用'));
     await expect(e.refresh()).rejects.toThrow('PowerShell 不可用');
-    setNext(snap(0, []));
+    setNext(snap(9000, []));
     await expect(e.refresh()).resolves.toBeDefined();
   });
 
   it('sweep：快照失败时不击杀，根与观测项留在台账，报告带 error', async () => {
-    const { deps, kill, setNext } = mkDeps(snap(0, []));
+    const { deps, kill, setNext } = mkDeps(snap(9000, []));
     const e = new OwnershipEngine(deps);
     e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
     e.markExited(100, 1500);
@@ -537,13 +604,13 @@ describe('OwnershipEngine', () => {
     expect(deps.ledger.load().roots.map((x) => x.pid)).toEqual([100]);
   });
 
-  it('sweep：击杀成功 → 闭包顶端进程被杀、根与观测项出清；击杀失败 → 根留在台账，failed 计数', async () => {
+  it('sweep：击杀目标带着身份（pid + 启动时刻）；成功 → 根与观测项出清；失败 → 根留在台账，failed 计数', async () => {
     const ok = mkDeps(deadRootCase().snap);
     const e1 = new OwnershipEngine(ok.deps);
     e1.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
     e1.markExited(100, 1500);
     expect(await e1.sweep('quit')).toMatchObject({ roots: 1, attributed: 1, killed: 1, failed: 0 });
-    expect(ok.kill).toHaveBeenCalledWith([500]);
+    expect(ok.kill).toHaveBeenCalledWith([{ pid: 500, startMs: 1200 }]);
     expect(ok.deps.ledger.load()).toEqual({ version: 1, roots: [], observed: [] });
 
     const bad = mkDeps(deadRootCase().snap, { killFails: true });
@@ -584,7 +651,7 @@ describe('OwnershipEngine', () => {
     e.reapRound('s1');
     await flush();
     expect(kill).toHaveBeenCalledTimes(1);
-    expect(kill.mock.calls[0]?.[0]).toEqual([100]);
+    expect(kill.mock.calls[0]?.[0]).toEqual([{ pid: 100, startMs: 1000 }]);
     expect(deps.ledger.load().roots.map((x) => x.pid).sort()).toEqual([200, 300]);
   });
 
@@ -601,7 +668,7 @@ describe('OwnershipEngine', () => {
     second.deps.ledger.load = () => structuredClone(persisted);
     const b = new OwnershipEngine(second.deps);
     expect(await b.sweep('boot')).toMatchObject({ killed: 1 });
-    expect(second.kill).toHaveBeenCalledWith([700]);
+    expect(second.kill).toHaveBeenCalledWith([{ pid: 700, startMs: 2000 }]);
     expect(second.deps.ledger.load().roots).toEqual([]);
   });
 });
@@ -615,27 +682,83 @@ Expected: FAIL（两个模块不存在；`OwnershipEngine` 未导出）。
 - [ ] **Step 3: 实现 `proc-ledger.ts` 与 `win-taskkill.ts`**
 
 - `proc-ledger.ts`：`getDb()` 取连接，`SELECT value FROM kv_store WHERE key = ?` 与 `INSERT … ON CONFLICT(key) DO UPDATE`（写法照 `settings/crud.ts:106,156`）。全部包在 try/catch 里，异常 warn。只做类型导入：`import type { RootRecord, ObservedRecord } from './win-process-ownership'`。
-- `win-taskkill.ts`：`createTaskKillKiller` 对每个 pid 并发调一次 `run(['/PID', String(pid), '/T', '/F'], timeoutMs)`；`code === 0` 且 `!isAlive(pid)` → 成功；`code` 非 0 或为 `null` → `error` 取 stderr 摘要；命令成功但还活着 → 每 100ms 轮询 `isAlive` 到 `exitWaitMs`，仍活则 `error: '仍存活'`。`defaultTaskKillRunner` 用 `execFile('taskkill', …)`，选项同任务 1 的 runner。
+- `win-taskkill.ts`：
+  - `buildKillScript(targets)` 把 `JSON.stringify(targets)` 嵌进脚本（空目标返回空串）。`buildKillScript` 用任务 1 的 `buildWindowsCommandLine` 包 UTF-8 序言。
+  - `createTaskKillKiller`：空目标直接返回 `[]`；否则一次 `run(shell, ['-NoProfile', '-NonInteractive', '-Command', 脚本], KILL_SCRIPT_TIMEOUT_MS)`，`code !== 0`（含 `null`）或解析失败 → 每个目标 `{ ok: false, error }`；成功 → `parseKillResult`，再对 `ok` 且确实动了手的目标每 100ms 轮询 `isAlive` 到 `exitWaitMs`，仍活则改记 `{ ok: false, error: '仍存活' }`。
+  - `parseKillResult`：去 BOM、`JSON.parse`；`states` / `kills` / `skipped` 三个键是数组或单个对象都认；`status` 为 `gone` / `reused` → `ok: true`；`kill` → 取 `kills` 里该 pid 的结果，`killed` = 该目标名下杀掉的后代数加一（`skipped` 里的条目也计入，代表读不到启动时刻而没杀的）；缺条目或垃圾输出抛错。
+  - 击杀脚本的语义（**参考草稿，语法未经真机验证，由任务 10 兜底**；实现时可调整写法，语义不能变）：
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$targets = <JSON.stringify(targets)> | ConvertFrom-Json
+$start = @{}
+Get-Process -ErrorAction SilentlyContinue | ForEach-Object {
+  try { $start[[int]$_.Id] = ([DateTimeOffset]$_.StartTime).ToUnixTimeMilliseconds() } catch {}
+}
+$children = @{}
+Get-CimInstance Win32_Process | ForEach-Object {
+  $k = [int]$_.ParentProcessId
+  if (-not $children.ContainsKey($k)) { $children[$k] = New-Object System.Collections.ArrayList }
+  [void]$children[$k].Add([int]$_.ProcessId)
+}
+$states = New-Object System.Collections.ArrayList
+$kills = New-Object System.Collections.ArrayList
+$skipped = New-Object System.Collections.ArrayList
+$queue = New-Object System.Collections.Queue
+$seen = @{}
+foreach ($t in $targets) {
+  $targetPid = [int]$t.pid
+  $s = $start[$targetPid]
+  if ($null -eq $s) { [void]$states.Add(@{ pid = $targetPid; status = 'gone' }); continue }
+  if ([long]$s -ne [long]$t.start) { [void]$states.Add(@{ pid = $targetPid; status = 'reused' }); continue }
+  [void]$states.Add(@{ pid = $targetPid; status = 'kill' })
+  $queue.Enqueue(@{ pid = $targetPid; start = [long]$t.start })
+}
+while ($queue.Count -gt 0) {
+  $n = $queue.Dequeue()
+  if ($seen.ContainsKey($n.pid)) { continue }
+  $seen[$n.pid] = $true
+  $err = $null
+  try {
+    & taskkill.exe /PID $n.pid /F 2>&1 | Out-Null
+    if ($LASTEXITCODE -ne 0) { $err = "exit $LASTEXITCODE" }
+  } catch { $err = $_.Exception.Message }
+  [void]$kills.Add(@{ pid = $n.pid; ok = ($null -eq $err); error = $err })
+  $kids = $children[$n.pid]
+  if ($null -ne $kids) {
+    foreach ($c in $kids) {
+      if ($seen.ContainsKey($c)) { continue }
+      $cs = $start[$c]
+      if ($null -eq $cs) { [void]$skipped.Add($c); continue }
+      if ([long]$cs -ge ([long]$n.start - 50)) { $queue.Enqueue(@{ pid = $c; start = [long]$cs }) }
+    }
+  }
+}
+@{ states = @($states); kills = @($kills); skipped = @($skipped) } | ConvertTo-Json -Compress -Depth 4
+```
+
+  注意：`$PID` 是 PowerShell 的只读自动变量，循环变量不要叫 `$pid`。
 
 - [ ] **Step 4: 实现 `OwnershipEngine` 与 `createDefaultOwnershipEngine`**
 
 - 内部状态：`roots`、`observed`、在途快照 Promise、最近一次 `refresh` 的结果、防抖计时器与待清根集合、全局清扫（quit / boot）进行标志。每次状态变化后 `ledger.save`。
 - `refresh`：成功后用任务 2 的 `refresh` 替换内部状态并落盘；失败清在途后原样抛出。
-- `sweep(reason, keys?)`：`refresh`（失败 → 报告带 `error` 返回，不动状态）→ 取范围内的根 → `pickKillTargets` → `kill` → 逐根结算：击杀全部成功且该根不再有存活成员 → `forgetRoot`；否则保留根与它的观测项。计 `ms`，打一条 `win-process-sweep`，meta 恰好是 `reason / roots / attributed / killed / failed / ms / error` 七个键。`reason: 'boot'` 结束后若已无根，台账清成空。
+- `sweep(reason, keys?)`：`refresh`（失败 → 报告带 `error` 返回，不动状态）→ 取范围内的根 → `pickKillTargets` → `kill`（目标带 `{ pid, startMs }`）→ 逐根结算：击杀全部成功且该根不再有存活成员 → `forgetRoot`；否则保留根与它的观测项。计 `ms`，打一条 `win-process-sweep`，meta 恰好是 `reason / roots / attributed / killed / failed / ms / error` 七个键。`reason: 'boot'` 结束后若已无根，台账清成空。
 - `reapRound(stream)`：取该回合 `kept === false` 的根；没有就直接返回；有则并进待清集合并（重）武装防抖计时器，到点 `sweep('round-end', keys)`，错误只记日志。全局清扫进行中时不排。
 - `killRoots(keys)`：直接用最近一次 `refresh` 的结果算目标并击杀；还没有成功的快照时先 `await this.refresh()`。
-- `createDefaultOwnershipEngine()`：`new WinProcessView({ run: defaultSnapshotRunner, shell: () => getSandboxState()?.windowsShell ?? 'powershell.exe' })` + kv 台账 + `createTaskKillKiller(defaultTaskKillRunner, isPidAlive)`；`isPidAlive` 用 `process.kill(pid, 0)` 探测；日志走 `../logger`。
+- `createDefaultOwnershipEngine()`：`new WinProcessView({ run: defaultSnapshotRunner, shell: () => getSandboxState()?.windowsShell ?? 'powershell.exe' })` + kv 台账 + `createTaskKillKiller({ run: defaultSnapshotRunner, shell: 同上, isAlive })`；`isAlive` 用 `process.kill(pid, 0)` 探测；日志走 `../logger`。
 
-- [ ] **Step 5: 跑测试确认通过**
+- [ ] **Step 5: 跑测试确认通过 + 变异证明**
 
 Run: `cd electron && node scripts/test.mjs tests/sandbox/proc-ledger.test.ts tests/sandbox/win-taskkill.test.ts tests/sandbox/win-process-ownership.test.ts && npx eslint tests/sandbox/proc-ledger.test.ts tests/sandbox/win-taskkill.test.ts tests/sandbox/win-process-ownership.test.ts`
-Expected: PASS
+Expected: PASS。
+变异证明：把 `sweep` 里「`refresh` 失败就直接返回、不击杀」的守卫去掉，`sweep：快照失败时不击杀` 必须变红；把 `buildKillScript` 里的 `/F` 改成 `/F /T`，`win-taskkill` 的第一个用例必须变红；还原后都转绿。
 
 - [ ] **Step 6: 提交**
 
 ```bash
 git add electron/src/main/sandbox/proc-ledger.ts electron/src/main/sandbox/win-taskkill.ts electron/src/main/sandbox/win-process-ownership.ts electron/tests/sandbox/proc-ledger.test.ts electron/tests/sandbox/win-taskkill.test.ts electron/tests/sandbox/win-process-ownership.test.ts
-git commit -m "fix: Windows 进程归属引擎（kv 台账、taskkill 击杀器、单飞快照、回合防抖清扫）"
+git commit -m "fix: Windows 进程归属引擎（kv 台账、核对身份的击杀器、单飞快照、回合防抖清扫）"
 ```
 
 ---
@@ -919,7 +1042,7 @@ describe('三个进程工具（Windows 引擎在场）', () => {
 
   it('kill by port：按端口找到根，击杀闭包顶端；killedGroups 按实际击杀计', async () => {
     const eng = toolEngine(snap(9000, [row(500, 42, 1200), row(600, 500, 1300)], new Map([[8080, [600]]])));
-    eng.killRoots.mockResolvedValue({ targets: [500], outcomes: [{ pid: 500, ok: true }] });
+    eng.killRoots.mockResolvedValue({ targets: [{ pid: 500, startMs: 1200 }], outcomes: [{ pid: 500, ok: true }] });
     expect(await killRoundProcessWin('s1', { port: 8080 })).toEqual({ killedGroups: 1, refused: [] });
     expect(eng.killRoots).toHaveBeenCalledWith([rootKeyOf(42, 1000)]);
     expect(eng.forgetRoot).toHaveBeenCalledWith(42);
@@ -972,11 +1095,11 @@ describe('三个进程工具（Windows 引擎在场）', () => {
 import { describe, it, expect } from 'vitest';
 import { BRIDGE_TIMEOUT_MS } from '../../src/main/agent/tools/process-bridge';
 import { WIN_SNAPSHOT_TIMEOUT_MS } from '../../src/main/sandbox/win-process-view';
-import { TASKKILL_TIMEOUT_MS, EXIT_WAIT_MS } from '../../src/main/sandbox/win-taskkill';
+import { KILL_SCRIPT_TIMEOUT_MS, EXIT_WAIT_MS } from '../../src/main/sandbox/win-taskkill';
 
 describe('process-bridge 超时（关系锁，附录 A R-P1）', () => {
   it('子进程侧等待 ≥ 主进程侧快照 + 击杀 + 等退出之和', () => {
-    expect(BRIDGE_TIMEOUT_MS).toBeGreaterThanOrEqual(WIN_SNAPSHOT_TIMEOUT_MS + TASKKILL_TIMEOUT_MS + EXIT_WAIT_MS);
+    expect(BRIDGE_TIMEOUT_MS).toBeGreaterThanOrEqual(WIN_SNAPSHOT_TIMEOUT_MS + KILL_SCRIPT_TIMEOUT_MS + EXIT_WAIT_MS);
   });
 });
 ```
@@ -1337,7 +1460,7 @@ import http from 'node:http';
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { WinProcessView, defaultSnapshotRunner } from '../../src/main/sandbox/win-process-view';
 import { attribute, IDENTITY_TOLERANCE_MS, type RootRecord } from '../../src/main/sandbox/win-process-ownership';
-import { createTaskKillKiller, defaultTaskKillRunner } from '../../src/main/sandbox/win-taskkill';
+import { createTaskKillKiller } from '../../src/main/sandbox/win-taskkill';
 import { detectWindowsShell } from '../../src/main/sandbox/windows';
 import type { CmdRunner } from '../../src/main/sandbox/probe';
 
@@ -1385,8 +1508,16 @@ describe.skipIf(process.platform !== 'win32')('真 PowerShell（Windows CI 上�
     const rootRec: RootRecord = { pid: child.pid!, spawnedAt: startedAt - IDENTITY_TOLERANCE_MS, exitedAt, lastSeenAt: null, streamSessionId: 's', kept: false };
     const a = attribute(s, [rootRec], []);
     expect(a.rootOf.get(ping!.pid)).toBeDefined();
-    const [out] = await createTaskKillKiller(defaultTaskKillRunner, isAlive)([ping!.pid]);
+    const [out] = await createTaskKillKiller({ run: defaultSnapshotRunner, shell, isAlive })([{ pid: ping!.pid, startMs: ping!.startMs! }]);
     expect(out).toMatchObject({ pid: ping!.pid, ok: true });
+    expect(isAlive(ping!.pid)).toBe(false);
+  });
+
+  it('击杀前核对身份：启动时刻对不上的目标不动（拿本测试进程自己的 pid 冒充目标）', async () => {
+    const shell = await shellOf();
+    const [out] = await createTaskKillKiller({ run: defaultSnapshotRunner, shell, isAlive })([{ pid: process.pid, startMs: 1 }]);
+    expect(out).toMatchObject({ pid: process.pid, ok: true });   // 目标已不在或 pid 已被别的进程占用：没有东西可杀，也不去杀
+    expect(isAlive(process.pid)).toBe(true);
   });
 
   it('L3 形态：中间启动器一闪而过，它拉起的进程不被认领（回归锁）', async () => {
@@ -1415,7 +1546,7 @@ Expected: 全部用例 skipped，汇总行记下 skipped 数；eslint 零报错�
 本机是 macOS 时由 Windows CI 代跑：推分支后看 Checks 工作流的 Windows 单测步（注意它目前是 `continue-on-error`，红了不会阻塞合并，必须人工看结果）。有 Windows 机器时本地跑：
 
 Run: `cd electron && node scripts/test.mjs tests/sandbox/win-process-view.win32.test.ts`
-Expected: 4 个用例 PASS。
+Expected: 5 个用例 PASS。
 
 - [ ] **Step 4: 提交**
 
@@ -1470,3 +1601,5 @@ git commit -m "docs: Windows 进程归属——设计加注、AGENTS 要点与�
 - 任务 1：调用形态不带 `-ExecutionPolicy Bypass`（原 Step 3 写错，以 Step 1 的测试为准）。
 - 任务 2：归属规则 O1 / O2 / O3 的余量改为单向，新增常量 `CLOCK_SLACK_MS = 50`；两个根同时命中同一行时都不认（设计附录 A 的 R-P5、R-P6）。
 - 执行顺序：任务 10 提前到任务 3 之后执行（它只依赖任务 1–3），其余顺序不变。
+- 任务 2：根只参与「开拍不早于它登记」的快照的判定（设计 §5.4 前提、R-P7）；任务书的 O1 / O2 用例改用开拍不早于登记的快照，并新增一条前提用例。
+- 任务 3：击杀器改为「核对身份 + 逐跳核对因果的树杀」，一次 PowerShell 调用完成，不用 `taskkill /T`（设计 §5.6、D18、R-P8）；`KillTarget { pid, startMs }` 取代裸 pid，`TASKKILL_TIMEOUT_MS` 改为 `KILL_SCRIPT_TIMEOUT_MS = 15000`；任务 6 的关系锁与任务 10 的击杀用例随之调整。
