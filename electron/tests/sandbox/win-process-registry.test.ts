@@ -570,4 +570,80 @@ describe('三个进程工具补充边界与 R-P11 结算（Windows 引擎在场�
     expect(__keptForTest().has(42)).toBe(false);
     expect(realEng.hasRoots()).toBe(false);
   });
+
+  it('R-P7 保护：spawnedAt > snapshot.takenAt 的新根在 list（登记组与保留组）和 kill 的 0 成员路径均不出清、不 forgetRoot', async () => {
+    // 1. list 回合登记组：快照开拍于 5000，根登记于 6000（未参与本拍）
+    const engList = fakeEngine();
+    const snap5000 = snap(5000, []);
+    engList.refresh.mockResolvedValue({ snapshot: snap5000, attribution: attribute(snap5000, [], []) });
+    engList.keyOfPid.mockImplementation((pid: number) => (pid === 42 ? rootKeyOf(42, 6000) : null));
+    __setWinEngineForTest(engList as unknown as OwnershipEngine);
+    registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's1', pgid: 42, spawnedAt: 6000 });
+
+    expect(await listRoundProcessesWin('s1', 'ws')).toEqual([]);
+    expect(__registeredForTest().get('s1')?.has(42)).toBe(true);
+    expect(engList.forgetRoot).not.toHaveBeenCalled();
+
+    // 2. kill 0 成员路径：未参与本拍的新根不出清、不 forgetRoot
+    expect(await killRoundProcessWin('s1', { pgid: 42 }, 'ws')).toEqual({ killedGroups: 0, refused: [] });
+    expect(engList.killRoots).not.toHaveBeenCalled();
+    expect(__registeredForTest().get('s1')?.has(42)).toBe(true);
+    expect(engList.forgetRoot).not.toHaveBeenCalled();
+
+    // 3. list 保留组：未参与本拍的保留根同样不出清、不 forgetRoot
+    expect(await keepRoundProcessWin('s1', 'ws', { pgid: 42 })).toEqual({ ok: true, pgid: 42 });
+    expect(await listRoundProcessesWin('s-other', 'ws')).toEqual([]);
+    expect(__keptForTest().has(42)).toBe(true);
+    expect(engList.forgetRoot).not.toHaveBeenCalled();
+  });
+
+  it('PID 复用保护：await killRoots 期间同 PID 被新根接管（keyOfPid 变化）时不误清登记表、不 forgetRoot', async () => {
+    let currentKey = rootKeyOf(42, 1000);
+    const eng = fakeEngine();
+    const rootOld = { pid: 42, spawnCalledAt: 1000, spawnedAt: 1000, exitedAt: 1500, lastSeenAt: null, streamSessionId: 's1', kept: false };
+    const snapshot = snap(9000, [row(500, 42, 1200)]);
+    const attribution = attribute(snapshot, [rootOld], []);
+    eng.refresh.mockResolvedValue({ snapshot, attribution });
+    eng.keyOfPid.mockImplementation((pid: number) => (pid === 42 ? currentKey : null));
+    eng.killRoots.mockImplementation(async () => {
+      // 模拟击杀等待期间旧根退出且 Windows 将 PID 42 复用于新根
+      currentKey = rootKeyOf(42, 9500);
+      return {
+        targets: [{ pid: 500, startMs: 1200 }],
+        outcomes: [{ pid: 500, ok: true, status: 'kill', killed: 1 }],
+      };
+    });
+    __setWinEngineForTest(eng as unknown as OwnershipEngine);
+    registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's1', pgid: 42, spawnedAt: 1000 });
+
+    expect(await killRoundProcessWin('s1', { pgid: 42 }, 'ws')).toEqual({ killedGroups: 1, refused: [] });
+    expect(eng.forgetRoot).not.toHaveBeenCalled();
+    expect(__registeredForTest().get('s1')?.has(42)).toBe(true);
+  });
+
+  it('跨工作空间隔离：ws2 或未传 workspaceId 的回合出清复用同 PID 42 时，ws1 的 keptGroups 条目完好保留', async () => {
+    // 场景 A：ws2 经 0 成员路径出清
+    const engA = toolEngine(NO_DESCENDANTS);
+    expect(await keepRoundProcessWin('s1', 'ws1', { pgid: 42 })).toEqual({ ok: true, pgid: 42 });
+    expect(__keptForTest().get(42)?.workspaceId).toBe('ws1');
+
+    registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's2', pgid: 42, spawnedAt: 1000 });
+    expect(await killRoundProcessWin('s2', { pgid: 42 }, 'ws2')).toEqual({ killedGroups: 0, refused: [] });
+    expect(__registeredForTest().has('s2')).toBe(false);
+    expect(__keptForTest().get(42)?.workspaceId).toBe('ws1');
+    expect(engA.killRoots).not.toHaveBeenCalled();
+
+    // 场景 B：未传 workspaceId 的回合经击杀成功路径出清
+    __clearRegistryForTest();
+    const engB = toolEngine(snap(9000, [row(500, 42, 1200)]));
+    expect(await keepRoundProcessWin('s1', 'ws1', { pgid: 42 })).toEqual({ ok: true, pgid: 42 });
+    registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's3', pgid: 42, spawnedAt: 1000 });
+    engB.killRoots.mockResolvedValue({
+      targets: [{ pid: 500, startMs: 1200 }],
+      outcomes: [{ pid: 500, ok: true, status: 'kill', killed: 1 }],
+    });
+    expect(await killRoundProcessWin('s3', { pgid: 42 })).toEqual({ killedGroups: 1, refused: [] });
+    expect(__registeredForTest().has('s3')).toBe(false);
+    expect(__keptForTest().get(42)?.workspaceId).toBe('ws1');
+  });
 });

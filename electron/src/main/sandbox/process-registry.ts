@@ -33,6 +33,7 @@ import { logger } from '../logger';
 import {
   createDefaultOwnershipEngine,
   findCoveringTarget,
+  parseRootKey,
   WinProcessToolError,
   type Attribution,
   type OwnershipEngine,
@@ -751,6 +752,16 @@ function membersOfWinRootKey(
 }
 
 /**
+ * R-P7 参与性判断：根键对应的根是否参与了开拍于 takenAt 的本拍快照。
+ * 若 spawnedAt 为有限数字且 spawnedAt > takenAt，说明该根晚于本拍快照登记，
+ * 按 R-P7 未参与归属判定，0 成员不代表全灭，不得据此出清登记表/保留表或 forgetRoot。
+ */
+function rootParticipatedInSnapshot(key: RootKey, takenAt: number): boolean {
+  const { spawnedAt } = parseRootKey(key);
+  return !(Number.isFinite(spawnedAt) && spawnedAt > takenAt);
+}
+
+/**
  * 列出某回合登记的进程组及同 workspace 保留组（Windows 引擎路径）。
  *   - 登记表与保留表均为空时免拍快照，直接返回 []
  *   - 需要快照时一律传 { fresh: true }，避免复用早于刚起进程登记的在途快照
@@ -790,8 +801,15 @@ export async function listRoundProcessesWin(
       // await 期间可能已被 process_keep 移出或被收割，不在当前表中则跳过
       if (!currentRoundPgids.has(pgid)) continue;
       const key = win.keyOfPid(pgid);
-      const members = key !== null ? membersOfWinRootKey(key, attribution, snapshot) : [];
+      if (key === null) {
+        // 引擎中已无该根，仅出清本地登记表
+        currentRoundPgids.delete(pgid);
+        continue;
+      }
+      const members = membersOfWinRootKey(key, attribution, snapshot);
       if (members.length === 0) {
+        // R-P7：未参与本拍快照的新根（spawnedAt > takenAt）跳过出清与 forgetRoot
+        if (!rootParticipatedInSnapshot(key, snapshot.takenAt)) continue;
         currentRoundPgids.delete(pgid);
         win.forgetRoot(pgid);
         continue;
@@ -806,8 +824,15 @@ export async function listRoundProcessesWin(
       const kept = keptGroups.get(candidate.pgid);
       if (kept === undefined || kept.workspaceId !== workspaceId) continue;
       const key = win.keyOfPid(kept.pgid);
-      const members = key !== null ? membersOfWinRootKey(key, attribution, snapshot) : [];
+      if (key === null) {
+        // 引擎中已无该根，仅出清本地保留表
+        keptGroups.delete(kept.pgid);
+        continue;
+      }
+      const members = membersOfWinRootKey(key, attribution, snapshot);
       if (members.length === 0) {
+        // R-P7：未参与本拍快照的新根跳过出清与 forgetRoot
+        if (!rootParticipatedInSnapshot(key, snapshot.takenAt)) continue;
         keptGroups.delete(kept.pgid);
         win.forgetRoot(kept.pgid);
         continue;
@@ -1079,14 +1104,25 @@ export async function killRoundProcessWin(
       set.delete(pgid);
       if (set.size === 0) groupsByStream.delete(streamSessionId);
     }
-    keptGroups.delete(pgid);
+    // 跨 workspace 隔离：仅清理属于当前 workspaceId 的保留条目，避免同 PID 复用误删其它工作空间保留服务
+    const kept = keptGroups.get(pgid);
+    if (kept !== undefined && workspaceId !== undefined && kept.workspaceId === workspaceId) {
+      keptGroups.delete(pgid);
+    }
   };
 
   const liveEntries: Array<{ pgid: number; key: RootKey; members: number[] }> = [];
   for (const pgid of wantedPgids) {
     const key = win.keyOfPid(pgid);
-    const members = key !== null ? (attribution.members.get(key) ?? []) : [];
-    if (key === null || members.length === 0) {
+    if (key === null) {
+      // 引擎中已无该根，仅出清本地登记表/保留表（零击杀）
+      clearPgidRegistry(pgid);
+      continue;
+    }
+    const members = attribution.members.get(key) ?? [];
+    if (members.length === 0) {
+      // R-P7：晚于本拍快照开拍登记的根未参与归属判定，跳过出清与 forgetRoot
+      if (!rootParticipatedInSnapshot(key, snapshot.takenAt)) continue;
       // 目标已无存活成员：不调 killRoots，直接出清登记表/保留表并忘根（零击杀，不谎报）
       clearPgidRegistry(pgid);
       win.forgetRoot(pgid);
@@ -1156,8 +1192,12 @@ export async function killRoundProcessWin(
     }
 
     if (allCleared) {
-      clearPgidRegistry(entry.pgid);
-      win.forgetRoot(entry.pgid);
+      // 仅当该 PID 当前仍对应本次击杀的同一根键时才出清与忘根；
+      // 若 await killRoots 期间同 PID 已被新根接管（keyOfPid 变化），不再误清
+      if (win.keyOfPid(entry.pgid) === entry.key) {
+        clearPgidRegistry(entry.pgid);
+        win.forgetRoot(entry.pgid);
+      }
       if (hadEffectiveKill) killedGroups += 1;
     } else if (rootError !== undefined) {
       errors.push(rootError);

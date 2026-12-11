@@ -234,9 +234,10 @@ function identityIndexOf(observed: readonly ObservedRecord[]): Map<number, Map<n
   return index;
 }
 
-/** rootKeyOf 的逆运算：从根键取回根的 pid 与 spawn 时刻 */
-function parseRootKey(key: RootKey): { pid: number; spawnedAt: number } {
+/** rootKeyOf 的逆运算：从根键取回根的 pid 与 spawn 时刻；非法键返回 NaN */
+export function parseRootKey(key: RootKey): { pid: number; spawnedAt: number } {
   const sep = key.indexOf(':');
+  if (sep < 0) return { pid: Number.NaN, spawnedAt: Number.NaN };
   return { pid: Number(key.slice(0, sep)), spawnedAt: Number(key.slice(sep + 1)) };
 }
 
