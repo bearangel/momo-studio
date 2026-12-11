@@ -190,10 +190,18 @@ describe('reapProcessGroups（Windows 引擎在场）', () => {
     expect(spawn).not.toHaveBeenCalled();
   });
 
-  it('引擎不在场时走原来的路径，登记表照样出清', () => {
+  it.skipIf(process.platform === 'win32')('引擎不在场时走原来的路径，登记表照样出清', () => {
     registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's1', pgid: 42, spawnedAt: 1000 });
-    reapProcessGroups('s1');
-    expect(__registeredForTest().has('s1')).toBe(false);
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => {
+      throw Object.assign(new Error('ESRCH'), { code: 'ESRCH' });
+    });
+    try {
+      reapProcessGroups('s1');
+      expect(__registeredForTest().has('s1')).toBe(false);
+      expect(killSpy).toHaveBeenCalledWith(-42, 0);
+    } finally {
+      killSpy.mockRestore();
+    }
   });
 
   it('未登记回合调用时幂等不触发引擎，且不影响已登记的其它回合', () => {
