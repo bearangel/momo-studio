@@ -396,16 +396,16 @@ describe('人工答复忙时排队（Task 3）', () => {
     leaderBusyWithStream('s-live');
     await svc.routeHumanAnswer({ sessionId: sess1, assignmentId: 'inst-pm', body: '【人工答复】批准' });
     const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
-    const routeSpy = vi.spyOn(svc, 'routeUserChat').mockRejectedValue(new Error('boom'));
+    // 故障注入落在进程边界（runner 的 executeTask 拒绝）——真实的叫起失败从这里上抛
+    pm.executeTask.mockRejectedValueOnce(new Error('boom'));
     idle(sess1);
     await flushWake();
     expect(warnSpy).toHaveBeenCalledWith(
       '人工答复叫起失败（答复行已落库）',
       expect.objectContaining({ sessionId: sess1, error: 'boom' }),
     );
-    expect(pm.executeTask).not.toHaveBeenCalled();
+    expect(pm.executeTask).toHaveBeenCalledTimes(1);
     expect(__pendingHumanAnswersForTest().size).toBe(0);
-    routeSpy.mockRestore();
     warnSpy.mockRestore();
   });
 });
