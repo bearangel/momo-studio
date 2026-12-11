@@ -7,17 +7,24 @@
 // 这里是纯函数部分：类型、常量与四个函数，全部在一份快照上现算——不持有状态、不读时钟、
 // 不改入参。平台无关：不读 process.platform，macOS 上的单测与 Windows 真机走同一段代码。
 //
-// 六条规则（容差 T = IDENTITY_TOLERANCE_MS，窗口两端都含端点；记号：根 S、快照行 P）：
-//   O1 活根       快照里有同一 pid 的行，且 |P.startMs − S.spawnedAt| ≤ T → 根自己的那一行属于根
-//   O2 活父链     父进程在快照里且已判属于某根，P.startMs ≥ 父的 startMs − T → 属于同一个根
-//   O3 退出的根   退出已上报：直接子进程的 P.startMs 落在 [S.spawnedAt − T, S.exitedAt + T]
+// 六条规则（记号：根 S、快照行 P；T = IDENTITY_TOLERANCE_MS，C = CLOCK_SLACK_MS；窗口两端都含端点）：
+//   O1 活根       快照里有同一 pid 的行，且 S.spawnedAt − P.startMs ∈ [−C, T] → 根自己的那一行属于根
+//   O2 活父链     父进程在快照里且已判属于某根，P.startMs ≥ 父的 startMs − C → 属于同一个根
+//   O3 退出的根   退出已上报：直接子进程的 P.startMs 落在 [S.spawnedAt − T, S.exitedAt + C]
 //   O4 精确身份   观测表里有 pid 与 startMs 都相同的记录 → 属于该记录的根
 //   O5 退出的根   退出没上报、但根曾被快照见到：[S.spawnedAt − T, S.lastSeenAt + T]
 //   O6 其余       一律不属于——startMs 缺失、任一时间条件不满足、两个根的规则同时命中同一行
 //
-// 安全性来自每一条上界（设计 §5.4）：进程活着时 pid 不会被别人占用，O1 / O2 的核对是精确的；
-// 退出的根以上报的退出时刻、或最后一次见到的时刻封顶——根退出之后 pid 被无关进程复用，
-// 那个进程（和它的子进程）的创建时刻落在上界之外。没有任何规则拿「现在谁占着这个 pid」
+// 两个余量各管一个方向（设计 §5.4、附录 A 的 R-P5），没有宽限窗：
+//   - 容差 T 只用在「计量时刻晚于真实时刻」的一侧——进程创建早于 spawn() 返回（最多早 T）；
+//     快照开拍早于真正查到进程（O5 的上侧）
+//   - 时钟余量 C 只用在因果方向上不该发生、只可能有计量误差的一侧——进程创建不会晚于 spawn()
+//     返回；子进程不会早于父进程；子进程不会晚于父进程的退出上报。这些方向上放 2 秒，会在 pid
+//     被快速复用时罩住无关进程（Windows 挑最小的可用 pid）
+//
+// 安全性来自每一条上界（设计 §5.4）：进程活着时 pid 不会被别人占用，O1 / O2 只留因果方向上的
+// 时钟余量；退出的根以上报的退出时刻、或最后一次见到的时刻封顶——根退出之后 pid 被无关进程
+// 复用，那个进程（和它的子进程）的创建时刻落在上界之外。没有任何规则拿「现在谁占着这个 pid」
 // 去放宽上界；机器重启之后所有上界都在过去，旧台账里的根自然什么都认不到。
 //
 // 时刻口径：snapshot.takenAt 是开拍时刻，只被当作「最近一次见到」写进 lastSeenAt——它是 O5
@@ -68,10 +75,17 @@ export function rootKeyOf(pid: number, spawnedAt: number): RootKey {
 }
 
 /**
- * 身份核对的时间容差（毫秒）。spawnedAt 是 spawn 之后才取的 Date.now()，与进程实际的启动时刻
- * 有偏差，核对时留出这段余量；取值与「不设宽限窗」见设计 D14。
+ * 容差（毫秒）。只用在「计量时刻晚于真实时刻」的一侧：进程创建早于 spawn() 返回（最多早这么多），
+ * 快照开拍早于真正查到进程（O5 的上侧）。取值与「不设宽限窗」见设计 D14，方向见附录 A 的 R-P5。
  */
 export const IDENTITY_TOLERANCE_MS = 2000;
+
+/**
+ * 因果方向的计量余量（毫秒）：进程创建不会晚于 spawn 返回、子进程不会早于父进程、子进程不会晚于
+ * 父进程的退出上报——这些方向上不该发生，只可能有计量误差。放 2 秒会在 pid 被快速复用时罩住
+ * 无关进程（设计附录 A 的 R-P5）。
+ */
+export const CLOCK_SLACK_MS = 50;
 
 /** 一次归属判定的结果：每个进程属于哪个根、每个根名下有哪些进程 */
 export interface Attribution {
@@ -120,31 +134,35 @@ function inWindow(startMs: number, span: TimeWindow): boolean {
   return startMs >= span.lower && startMs <= span.upper;
 }
 
-/** O1：根活着——快照里有同一 pid 的行，且启动时刻与登记的 spawn 时刻相差不超过容差；不活着返回 null */
+/**
+ * O1：根活着——快照里有同一 pid 的行，且 spawn 返回的时刻比这一行的启动时刻晚不到 T、早不过时钟余量
+ * （spawnedAt − startMs ∈ [−C, T]）：进程创建只会早于 spawn() 返回，不会晚过它多少。不活着返回 null。
+ */
 function aliveRowOf(rows: ReadonlyMap<number, DatedRow>, root: RootRecord): DatedRow | null {
   const row = rows.get(root.pid);
-  if (row === undefined || Math.abs(row.startMs - root.spawnedAt) > IDENTITY_TOLERANCE_MS) return null;
-  return row;
+  if (row === undefined) return null;
+  const lead = root.spawnedAt - row.startMs;
+  return lead >= -CLOCK_SLACK_MS && lead <= IDENTITY_TOLERANCE_MS ? row : null;
 }
 
 /**
- * O2 的时间条件：子进程的启动时刻不早于父进程的启动时刻超过 T。
+ * O2 的时间条件：子进程的启动时刻不早于父进程的启动时刻超过时钟余量（子进程不会早于父进程）。
  * 父进程就在快照里、活着，pid 不会被别人占用——所以没有上界，子进程创建得多晚都算。
  */
 function isLiveChild(child: DatedRow, parent: DatedRow): boolean {
-  return child.startMs >= parent.startMs - IDENTITY_TOLERANCE_MS;
+  return child.startMs >= parent.startMs - CLOCK_SLACK_MS;
 }
 
 /**
- * 退出的根的直接子进程窗口：
- *   - 退出已上报（O3）：[spawnedAt − T, exitedAt + T]
- *   - 退出没上报、但曾被快照见到（O5）：[spawnedAt − T, lastSeenAt + T]
+ * 退出的根的直接子进程窗口。下界都是 spawnedAt − T（进程创建早于 spawn 返回）：
+ *   - 退出已上报（O3）：上界 exitedAt + 时钟余量——上报只会晚于真实退出
+ *   - 退出没上报、但曾被快照见到（O5）：上界 lastSeenAt + T——开拍早于真正查到进程
  *   - 都没有：null——不认任何子进程（O6）
  */
 function deadChildWindow(root: RootRecord): TimeWindow | null {
-  const exitedBy = root.exitedAt ?? root.lastSeenAt;
-  if (exitedBy === null) return null;
-  return { lower: root.spawnedAt - IDENTITY_TOLERANCE_MS, upper: exitedBy + IDENTITY_TOLERANCE_MS };
+  const lower = root.spawnedAt - IDENTITY_TOLERANCE_MS;
+  if (root.exitedAt !== null) return { lower, upper: root.exitedAt + CLOCK_SLACK_MS };
+  return root.lastSeenAt === null ? null : { lower, upper: root.lastSeenAt + IDENTITY_TOLERANCE_MS };
 }
 
 /**
@@ -189,8 +207,7 @@ function parseRootKey(key: RootKey): { pid: number; spawnedAt: number } {
  *   2. O1 根自己的那一行
  *   3. 直接子进程——活根按下界，退出的根按窗口（O3 / O5）
  *   4. O2 沿活链扩张，直到认不出新进程
- * 第 2、3 步里同一行被两个以上的根同时命中时不认：pid 复用让两个根的窗口重叠时，规则本身
- * 分不出归属（O6），之后也不能再经父 pid 链认领它。
+ * 第 2、3 步里同一行被两个以上的根同时命中时不认，之后也不能再经父 pid 链认领它（设计附录 A 的 R-P6）。
  */
 export function attribute(
   snapshot: WinSnapshot,
@@ -224,7 +241,8 @@ function attributeIndexed(
 
   /**
    * 规则直接判出来的行先提候选再落定：一行只被一个根提出才认领，被两个以上的根提出就不认
-   * （值 null = 有争议）。
+   * （值 null = 有争议）。先到先得会在 pid 复用时把一个根的进程树判给另一个根；都不认的代价
+   * 只是那一拍上漏认（设计附录 A 的 R-P6）。
    */
   const proposals = new Map<DatedRow, RootKey | null>();
   const propose = (row: DatedRow, key: RootKey): void => {
