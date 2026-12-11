@@ -21,7 +21,7 @@
 //     launchctl procinfo 均不可见，2026-09-25 实测）——改用「孤儿（ppid=1）
 //     + cwd 落在 workspace 目录」（目录清单由调用方传入；bash 工具子进程
 //     cwd 恒为 workspaceDir。用户活跃终端/编辑器进程 ppid≠1，天然豁免）
-//   - win32：no-op（无跨进程环境枚举，v1 放弃存量清扫——增量收割已覆盖）
+//   - win32：交由归属引擎按持久化台账异步清扫（winEngine().sweep('boot')，不阻塞启动）
 // boot 时刻本 app 尚未跑任何 bash 工具，命中者必为历史泄漏。
 //
 // pgid 复用缓解：收割前先 kill(-pgid, 0) 探测组是否仍有成员——空组（ESRCH）
@@ -449,11 +449,23 @@ export function sweepRoundEscapes(
 
 /**
  * boot 清扫存量沙箱孤儿。
- * 识别口径：ppid === 1（孤儿化）且不属于当前 app 进程树，再加平台指纹——
- * Linux 查环境标记；darwin 查 cwd ∈ workspaceDirs。
+ * 识别口径：
+ *   - Windows 引擎在场：异步交由归属引擎按台账清扫（结果由引擎记入 win-process-sweep 日志），同步返回零计数；
+ *   - POSIX：ppid === 1（孤儿化）且不属于当前 app 进程树，再加平台指纹——
+ *     Linux 查环境标记；darwin 查 cwd ∈ workspaceDirs。
  * 返回击杀数（boot 日志用）。
  */
 export function sweepTaggedOrphans(workspaceDirs: string[] = []): { scanned: number; killed: number } {
+  const win = winEngine();
+  if (win !== null) {
+    // Windows 走归属引擎按台账异步清扫，不阻塞启动（结果由引擎写入 win-process-sweep 日志）
+    void win.sweep('boot').catch((err) => {
+      logger.warn('Windows 启动清扫异常', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    });
+    return { scanned: 0, killed: 0 };
+  }
   if (process.platform === 'win32') return { scanned: 0, killed: 0 };
   const { ppidOf, pgidOf, uidOf } = psSnapshot();
   const myUid = typeof process.getuid === 'function' ? process.getuid() : -1;

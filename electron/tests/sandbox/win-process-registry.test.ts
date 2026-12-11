@@ -6,6 +6,7 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { logger } from '../../src/main/logger';
 import type { WinProcessRow, WinSnapshot } from '../../src/main/sandbox/win-process-view';
 import {
   OwnershipEngine,
@@ -16,6 +17,7 @@ import {
 import {
   registerFromChildMsg,
   reapProcessGroups,
+  sweepTaggedOrphans,
   winEngine,
   listRoundProcessesWin,
   keepRoundProcessWin,
@@ -645,5 +647,89 @@ describe('三个进程工具补充边界与 R-P11 结算（Windows 引擎在场�
     expect(await killRoundProcessWin('s3', { pgid: 42 })).toEqual({ killedGroups: 1, refused: [] });
     expect(__registeredForTest().has('s3')).toBe(false);
     expect(__keptForTest().get(42)?.workspaceId).toBe('ws1');
+  });
+});
+
+describe('sweepTaggedOrphans（Windows 引擎在场）', () => {
+  it('引擎在场：异步发起 boot 清扫并返回零计数，不抛', async () => {
+    const eng = fakeEngine();
+    __setWinEngineForTest(eng as unknown as OwnershipEngine);
+    expect(sweepTaggedOrphans(['/tmp/ws'])).toEqual({ scanned: 0, killed: 0 });
+    await vi.waitFor(() => expect(eng.sweep).toHaveBeenCalledWith('boot'));
+  });
+
+  it('引擎在场且 sweep(boot) 异步 reject：同步仍返回零计数、记录告警且不触发 unhandledRejection', async () => {
+    const eng = fakeEngine();
+    eng.sweep.mockRejectedValueOnce(new Error('台账读取异常'));
+    eng.sweep.mockRejectedValueOnce('通道中断');
+    __setWinEngineForTest(eng as unknown as OwnershipEngine);
+
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => undefined);
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      expect(sweepTaggedOrphans(['/tmp/ws'])).toEqual({ scanned: 0, killed: 0 });
+      await vi.waitFor(() => {
+        expect(eng.sweep).toHaveBeenCalledWith('boot');
+        expect(warnSpy).toHaveBeenCalledWith('Windows 启动清扫异常', { error: '台账读取异常' });
+      });
+
+      expect(sweepTaggedOrphans()).toEqual({ scanned: 0, killed: 0 });
+      await vi.waitFor(() => {
+        expect(eng.sweep).toHaveBeenCalledTimes(2);
+        expect(warnSpy).toHaveBeenCalledWith('Windows 启动清扫异常', { error: '通道中断' });
+      });
+
+      // 等待一轮宏任务，确保事件循环完成 unhandledRejection 检查
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      warnSpy.mockRestore();
+    }
+  });
+
+  it('联调真实 OwnershipEngine：加载上一轮台账后异步按 boot 清扫回收残留进程并清空台账', async () => {
+    const killedTargets: Array<{ pid: number; startMs: number }> = [];
+    let savedRoots = 1;
+    const realEng = new OwnershipEngine({
+      view: {
+        snapshot: async () => snap(5000, [row(501, 42, 1200)]),
+      },
+      ledger: {
+        load: () => ({
+          version: 1,
+          roots: [{
+            pid: 42,
+            spawnCalledAt: 990,
+            spawnedAt: 1000,
+            exitedAt: 1500,
+            lastSeenAt: null,
+            streamSessionId: 'prev-session',
+            kept: true,
+          }],
+          observed: [],
+        }),
+        save: (ledger) => {
+          savedRoots = ledger.roots.length;
+        },
+      },
+      kill: async (targets) => {
+        killedTargets.push(...targets);
+        return targets.map((t) => ({ pid: t.pid, ok: true, status: 'kill' as const, killed: 1 }));
+      },
+      log: () => {},
+    });
+    __setWinEngineForTest(realEng);
+
+    expect(sweepTaggedOrphans()).toEqual({ scanned: 0, killed: 0 });
+    await vi.waitFor(() => {
+      expect(killedTargets).toEqual([{ pid: 501, startMs: 1200 }]);
+      expect(savedRoots).toBe(0);
+      expect(realEng.hasRoots()).toBe(false);
+    });
   });
 });
