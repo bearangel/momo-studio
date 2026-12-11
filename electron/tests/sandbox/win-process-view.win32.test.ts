@@ -161,14 +161,12 @@ describe.skipIf(process.platform !== 'win32')('真 PowerShell（Windows CI 上�
     }
   }, 120_000);
 
-  // 注意：本用例仅在非 UTC 系统时区（tzOffsetMin !== 0，如东八区）下才具备时区换算错位的鉴别力；
-  // 在 UTC 托管 runner（tzOffsetMin === 0）上只验基线对齐，时区换算需在非 UTC 本机实跑确认
+  // 注意：本用例仅在 Windows 系统时区为非 UTC（如东八区）时才具备时区换算错位的鉴别力；
+  // PowerShell 只认 Windows 系统时区（忽略 TZ），而 Node 的 getTimezoneOffset() 受 TZ 影响，
+  // 因此即使 CI 设了 TZ=Asia/Shanghai，在 UTC 托管 runner 上仍只验基线对齐，时区换算需在非 UTC 本机实跑确认
   it('新起子进程的启动时刻与本机时钟对齐（非 UTC 时区 DateTimeOffset 换算核验）', async () => {
     const tzOffsetMin = new Date().getTimezoneOffset();
-    const tzHint =
-      tzOffsetMin === 0
-        ? `tzOffsetMin=${tzOffsetMin}（当前为 UTC 机器，仅验基线对齐，时区换算鉴别力需在非 UTC 本机实跑确认）`
-        : `tzOffsetMin=${tzOffsetMin}（非 UTC 系统时区）`;
+    const tzHint = `nodeTzOffsetMin=${tzOffsetMin}, envTZ=${process.env.TZ ?? 'unset'}（PowerShell 只认 Windows 系统时区，忽略 TZ；UTC 托管 runner 仅验基线）`;
     const shells = await availableShells();
     const beforeSpawn = Date.now();
     const child = spawn('ping.exe', ['-n', '120', '127.0.0.1'], { stdio: 'ignore', windowsHide: true });
