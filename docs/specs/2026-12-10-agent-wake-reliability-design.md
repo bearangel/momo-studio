@@ -374,6 +374,14 @@ void router
 5. `electron/tests/task/lifecycle-runs-human.test.ts`（既有）改 mock：`routeUserChat` → `routeHumanAnswer`；tool_gate 未消费的「1 条注入 + 派发」与已消费的「零注入零唤醒」断言不变。
 6. `electron/tests/hub/worker-answer-consume.test.ts`、`electron/tests/hub/reconnect-reconcile.test.ts`、`electron/tests/hub/simhub-interventions.test.ts`（既有）同样走真实 `deliverHumanAnswer`：router mock 同款机械改名（`routeUserChat` → `routeHumanAnswer`），断言语义零变化。计划首稿漏列，实施期由 Task 4 发现并修入同一提交（2026-12-10）。
 
+**2026-12-11 延后小项修复批次追加的锁**（附录 C；落地即绿的新锁都经变异验证「新用例红、旧用例绿」）：
+
+- `mcp-discovery-budget.test.ts` 追加：B5 回合起点重试不吃预算——29_999ms 未到点、30_000ms 报 `工具发现超时（30s）`；B6 后续 server 的超时钳到总预算剩余（单 100ms / 总 150ms：49ms 未结算、50ms 结算）；B7 超时文案取整（`10s` / `4.3s` / 9987ms 进位成 `10s`）。变异：重试传小超时或改缺省常量 → B5 红；只钳第一个 server、或钳成 `Math.max(1, remaining)` → B6 红；`Math.round` 换 `Math.floor` → B7 红。
+- `router-human-answer.test.ts` 追加：B11 同会话多条排队项合并成一次叫起（正文按入队顺序、流 id 取最后一条带的）；B12 两个会话都有排队项时都被叫起、各用自己的正文；B13 结束会话有未闭合周期且有排队项 → 先叫起、周期不闭合；B14 `RouterService.stop()` 清空队列；B15 叫起失败（runner 边界 `executeTask` 拒绝）只 warn 留痕、不产生未处理拒绝。变异：正文倒序 / 流 id 取第一条 → B11 红；只叫起第一个会话 / 都叫到结束会话上 → B12 红；flush 挪到闭合判定之后 / 返回恒 false → B13 红；删掉或条件化 `stop()` 里的清零 → B14 红；删掉 `.catch` / 改成 `logger.error` → B15 红。
+- `cycle-inject.test.ts` 追加：窗口内 `RouterService.stop()` → 到期不注入不派发（`stop()` 清周期注入窗口的接线锁）。变异：删掉清窗口循环 / 循环体置空 → 红。
+- `human-answer-inject.test.ts` 与 `lifecycle-runs-human.test.ts`：载荷由逐字段 / `objectContaining` 改精确对象，另加键集断言（多出任何字段——包括值为 `undefined` 的——都红）。有牙验证：载荷加 `systemKickoff: true` → 值断言与键集断言都红；加 `context: undefined` → 只有键集断言红。
+- 两个 fork 用例（`runtime-boot-handshake-fork` / `mcp-turn-start-refresh-fork`）：LLM 夹具改回一帧合法补全（`tests/agent/fake-llm-sse.ts`），`end` 的 `finishReason` 断言由 `error` 改 `stop`（附录 C.3）。
+
 ## 8. 验收
 
 - 单元 / 集成：上面 6 组用例全绿；`npx pnpm@9.0.0 typecheck`；两个 workspace 依次各跑一遍（`cd electron && node scripts/test.mjs`、`cd renderer && npx pnpm@9.0.0 vitest run`）。
@@ -469,7 +477,9 @@ void router
 
 ## 附录 C：延后小项修复批次（2026-12-11）
 
-分支 `fix/agent-wake-reliability-followups`，计划 `docs/plans/2026-12-11-agent-wake-reliability-followups.md`。合入 main 前的评审分诊留了 14 条「不阻塞合并」的小项，全部在测试、注释、文案层面；本批一次修完，运行时行为不变。
+分支 `fix/agent-wake-reliability-followups`，计划 `docs/plans/2026-12-11-agent-wake-reliability-followups.md`。合入 main 前的评审分诊留了 14 条「不阻塞合并」的小项，全部在测试、注释、文案层面；本批一次修完，运行时行为不变。追加的回归锁见 §7 末段。
+
+**状态（2026-12-11）**：已实施。三个任务的任务级评审全过；其中 B15 初稿把故障注入打在被测方法 `routeUserChat` 上，评审判为不在进程边界，已改到 runner 边界。
 
 ### C.1 清单与处置
 
@@ -482,7 +492,7 @@ void router
 | 5 | flush 顺序未锁 | 新增 B11（同会话多条按入队顺序拼接、流 id 取最后一条带的）、B12（两个会话都有排队项时都被叫起）、B13（结束会话有排队项时先叫起、不做周期闭合） | `router-human-answer.test.ts` |
 | 6 | 多条排队项合并没测 | 并入 B11（只叫起一次） | 同上 |
 | 7 | `RouterService.stop()` 清队列没测 | 新增 B14 | 同上 |
-| 8 | 叫起失败的 `.catch` 没测 | 新增 B15 | 同上 |
+| 8 | 叫起失败的 `.catch` 没测 | 新增 B15：故障注入在 runner 边界（`executeTask` 拒绝）——初稿打在被测方法 `routeUserChat` 上，只证明了「`routeUserChat` 拒绝时会 warn」，任务级评审判为不在进程边界后改掉 | 同上 |
 | 9 | 人工答复载荷没用精确断言 | 改精确对象断言，另加键集断言 | `human-answer-inject.test.ts`、`lifecycle-runs-human.test.ts` |
 | 10 | 悬空注释 | 删旧句子括号的尾巴 | `lifecycle-runs-human.test.ts` |
 | 11 | 重复 SQL | `systemRows` 多返回一列，两处内联 SQL 收进助手 | 同上 |
