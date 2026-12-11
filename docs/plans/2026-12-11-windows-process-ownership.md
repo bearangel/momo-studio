@@ -436,9 +436,10 @@ export const PROC_LEDGER_KEY = 'proc_ledger'
 export function loadProcLedger(): ProcLedger            // 损坏 / 缺表 / 任何异常 → 空台账 + warn，不抛
 export function saveProcLedger(l: ProcLedger): void     // 异常只 warn，不抛
 
-// win-taskkill.ts —— 核对身份后再杀；树杀逐跳核对因果（设计 D18、附录 A R-P8）
+// win-taskkill.ts —— 核对身份后再杀；树杀逐跳核对因果（设计 D18、附录 A R-P8、R-P11）
+export type KillTargetStatus = 'gone' | 'reused' | 'kill'
 export interface KillTarget { pid: number; startMs: number }
-export interface KillOutcome { pid: number; ok: boolean; error?: string; killed?: number }   // killed = 连同后代一共杀了几个
+export interface KillOutcome { pid: number; ok: boolean; status?: KillTargetStatus; error?: string; killed?: number }   // status = 脚本核对结果（附录 A R-P11）；killed = 连同后代一共杀了几个
 export const KILL_SCRIPT_TIMEOUT_MS = 15000
 export const EXIT_WAIT_MS = 3000
 export function buildKillScript(targets: readonly KillTarget[]): string                     // 空目标返回空串
@@ -535,13 +536,13 @@ describe('parseKillResult', () => {
       skipped: [55],
     });
     expect(parseKillResult(json, T)).toEqual([
-      { pid: 11, ok: true },
-      { pid: 22, ok: false, error: 'exit 128', killed: 2 },
+      { pid: 11, ok: true, status: 'reused' },
+      { pid: 22, ok: false, status: 'kill', error: 'exit 128', killed: 2 },
     ]);
   });
   it('三个键只有一个元素、被折叠成对象时也认；垃圾输出抛错', () => {
     const one = JSON.stringify({ states: { pid: 11, status: 'gone' }, kills: [], skipped: [] });
-    expect(parseKillResult(one, [{ pid: 11, startMs: 1 }])).toEqual([{ pid: 11, ok: true }]);
+    expect(parseKillResult(one, [{ pid: 11, startMs: 1 }])).toEqual([{ pid: 11, ok: true, status: 'gone' }]);
     expect(() => parseKillResult('nope', T)).toThrow();
   });
 });
@@ -552,7 +553,7 @@ describe('createTaskKillKiller', () => {
   it('一次 PowerShell 调用处理全部目标：-NoProfile -NonInteractive -Command <序言 + 脚本>，带超时', async () => {
     const run = vi.fn<SnapshotRunner>().mockResolvedValue({ code: 0, stdout: okJson, stderr: '' });
     const k = createTaskKillKiller({ run, shell: () => 'powershell.exe', isAlive: () => false });
-    expect(await k([{ pid: 11, startMs: 1000 }])).toEqual([{ pid: 11, ok: true, killed: 1 }]);
+    expect(await k([{ pid: 11, startMs: 1000 }])).toEqual([{ pid: 11, ok: true, status: 'kill', killed: 1 }]);
     expect(run).toHaveBeenCalledTimes(1);
     const [shell, args, timeoutMs] = run.mock.calls[0]!;
     expect(shell).toBe('powershell.exe');
@@ -756,12 +757,12 @@ Expected: FAIL（两个模块不存在；`OwnershipEngine` 未导出）。
 - `win-taskkill.ts`：
   - `buildKillScript(targets)` 把只含安全整数的 `JSON.stringify(targets)` 用单引号嵌进脚本（空目标返回空串），并经 `./windows` 的 `buildWindowsCommandLine` 包 UTF-8 序言。
   - `createTaskKillKiller`：空目标直接返回 `[]`；否则一次 `run(shell, ['-NoProfile', '-NonInteractive', '-Command', 脚本], KILL_SCRIPT_TIMEOUT_MS)`，`code !== 0`（含 `null`）或解析失败 → 每个目标 `{ ok: false, error }`；成功 → `parseKillResult`，再只对 `ok` 且确实动了手（`status === 'kill'`，非 `gone` / `reused`——`reused` 时该 pid 正归别的进程活着，绝不能当成「仍存活」）的目标每 100ms 轮询 `isAlive` 到 `exitWaitMs`，仍活则改记 `{ ok: false, error: '仍存活' }`。
-  - `parseKillResult`：去 BOM、`JSON.parse`；`states` / `kills` / `skipped` 三个键是数组或单个对象都认；`status` 为 `gone` / `reused` → `ok: true`；`kill` → 取 `kills` 里归属该目标的全部条目（条目带 `root` 字段时按 `root` 归属；不带 `root` 时目标自身按 `pid` 归属、其余后代仅在只有一个 `kill` 目标时归该目标，多 `kill` 目标且后代无 `root` 则抛错），全员 `ok: true` 才算目标 `ok: true`、否则 `error` 取首条失败错误，`killed` = 该目标名下实际杀掉（`ok: true`）的进程数（`skipped` 是读不到启动时刻而未动手的后代，不计入 `killed`）；缺条目或垃圾输出抛错。
+  - `parseKillResult`：去 BOM、`JSON.parse`；`states` / `kills` / `skipped` 三个键是数组或单个对象都认；`status` 为 `gone` / `reused` → `{ pid, ok: true, status }`；`kill` → `{ pid, ok, status: 'kill', ...(error ? { error } : {}), killed }`，取 `kills` 里归属该目标的全部条目（条目带 `root` 字段时按 `root` 归属；不带 `root` 时目标自身按 `pid` 归属、其余后代仅在只有一个 `kill` 目标时归该目标，多 `kill` 目标且后代无 `root` 则抛错），全员 `ok: true` 才算目标 `ok: true`、否则 `error` 取首条失败错误，`killed` = 该目标名下实际杀掉（`ok: true`）的进程数（`skipped` 是读不到启动时刻而未动手的后代，不计入 `killed`）；缺条目或垃圾输出抛错。
   - 击杀脚本的语义（**参考草稿，语法未经真机验证，由任务 10 兜底**；实现时可调整写法，语义不能变）：
 
 ```powershell
 $ErrorActionPreference = 'Stop'
-$targets = @('<JSON.stringify(targets)>' | ConvertFrom-Json)
+$targets = @(('<JSON.stringify(targets)>' | ConvertFrom-Json))
 $start = @{}
 $gp = @(Get-Process -ErrorAction SilentlyContinue)
 if ($gp.Count -eq 0) { throw 'Get-Process 没有返回任何进程' }
@@ -820,7 +821,7 @@ exit 0
 - `win-process-view.ts`：`WinProcessView.snapshot(opts?: { fresh?: boolean })`——`fresh: true` 时绕过 `this.inFlight` 直接拍一张，不覆盖也不复用在途快照；缺省行为不变。
 - `pickKillTargets`（补任务 2 评审 Minor #3）：跳过「父进程在闭包里」的成员时额外核对父子因果（`parent.startMs !== null && row.startMs >= parent.startMs - CLOCK_SLACK_MS`），与 R-P8 逐跳核对因果的树杀对齐，避免同闭包内有复用父 pid 的新进程时漏选旧子进程。
 - `refresh(opts)`：调用 `deps.view.snapshot(opts)`（`fresh: true` 时绕过引擎和视图两层的在途单飞，真正另起一张）；成功后若 `snapshot.takenAt` 不早于已应用的最新开拍时刻，用任务 2 的 `refresh` 替换当前 `this.roots` / `this.observed`（注意不要用 `await` 前的旧副本覆盖期间新登记的根）并落盘；若早于已应用的新快照（并发乱序返回），只对当前状态算一份归属返回，不倒退状态与 `lastSeenAt`；失败清在途后原样抛出。
-- `sweep(reason, keys?)`：`refresh`（失败 → 报告带 `error` 返回，不动状态）→ 范围内有根的 `spawnedAt` 晚于这张快照的开拍时刻时再拍一张 `refresh({ fresh: true })`（在途快照可能早于刚登记的根；整个 sweep 至多两张快照）→ 取范围内 `spawnedAt <= snapshot.takenAt` 的根（仍晚于第二次开拍的新根不参与本次结算，留在台账）→ `pickKillTargets` → `kill`（目标带 `{ pid, startMs }`）→ 逐根按 `RootKey`（不要按裸 `pid`，防止误删同 pid 的新根）结算：该根所有覆盖其成员的击杀目标全部成功（或零成员）→ 从台账移出该根与它的观测项；否则保留根与它的观测项。计 `ms`，打一条 `win-process-sweep`，meta 恰好是 `reason / roots / attributed / killed / failed / ms / error` 七个键（无错误时 `error` 键也要显式存在，值为 `undefined`）。`reason: 'boot'` 结束后若已无根，台账清成空。`quit` / `boot` 进行期间取消待跑的防抖计时器并抑制新的 `reapRound`。
+- `sweep(reason, keys?)`：`reason === 'boot' && keys === undefined` 时在入口先冻结本次清扫的根键集（启动清扫是异步的，绝不能把启动后新登记的活命令纳入清扫并击杀）；随后 `refresh`（失败 → 报告带 `error` 返回，不动状态）→ 范围内有根的 `spawnedAt` 晚于这张快照的开拍时刻时再拍一张 `refresh({ fresh: true })`（在途快照可能早于刚登记的根；整个 sweep 至多两张快照）→ 取范围内 `spawnedAt <= snapshot.takenAt` 的根（仍晚于第二次开拍的新根不参与本次结算，留在台账）→ `pickKillTargets` → `kill`（目标带 `{ pid, startMs }`）→ 逐根按 `RootKey`（不要按裸 `pid`，防止误删同 pid 的新根）结算：该根每个存活成员 `m` 对应的覆盖目标 `t` 须 `ok === true`，且当 `t !== m`（`m` 依赖 `t` 的树杀覆盖）时 `status` 不得为 `gone` / `reused`（否则顶端在快照到击杀之间自行退出 / 被复用导致子树未被杀，须保留该根与观测项交由下拍按 O4 补杀，设计 R-P11）；全部满足（或零成员）才从台账移出该根与观测项。`killed` 计数：`status` 为 `gone` / `reused` 计 `0`，其余 `o.killed ?? (o.ok ? 1 : 0)`。计 `ms`，打一条 `win-process-sweep`，meta 恰好是 `reason / roots / attributed / killed / failed / ms / error` 七个键（无错误时 `error` 键也要显式存在，值为 `undefined`）。`reason: 'boot'` 结束后若已无根，台账清成空。`quit` / `boot` 进行期间取消待跑的防抖计时器并抑制新的 `reapRound`。
 - `reapRound(stream)`：取该回合 `kept === false` 的根；没有就直接返回；有则并进待清集合并（重）武装防抖计时器，到点 `sweep('round-end', keys)`，错误只记日志。全局清扫进行中时不排。
 - `killRoots(keys)`：直接用最近一次 `refresh` 的结果算目标并击杀；还没有成功的快照时先 `await this.refresh()`。
 - `createDefaultOwnershipEngine()`：`new WinProcessView({ run: defaultSnapshotRunner, shell: () => getSandboxState()?.windowsShell ?? 'powershell.exe' })` + kv 台账 + `createTaskKillKiller({ run: defaultSnapshotRunner, shell: 同上, isAlive })`；`isAlive` 用 `process.kill(pid, 0)` 探测；日志走 `../logger`。
@@ -1688,3 +1689,4 @@ git commit -m "docs: Windows 进程归属——设计加注、AGENTS 要点与�
 - 任务 2 / 3 / 4：直接子进程窗口的下侧改用「调用 `spawn()` 之前」的时刻 `spawnCalledAt`（设计 R-P9）；`RootRecord` 多一个字段，`proc-group:register` 多报一个时刻，引擎的 `register` 入参多一个可选项。
 - 任务 2：死根窗口加持有者闸、自己那一行有争议的根不取窗口（设计 R-P10，任务 2 修复环第 1 轮的复审发现）；任务书新增五条用例。
 - 任务 3 派单前预检修订：①`WinProcessView.snapshot` 支持 `{ fresh?: boolean }` 使 `refresh({ fresh: true })` 在生产里真正绕过两层单飞；②订正击杀脚本草稿笔误（`$t.startMs`、单引号 JSON、`[long]` 键、`Get-Process` 空表防呆、`root` 归账）与 `parseKillResult` 说明矛盾（`skipped` 未动手杀，不计入 `killed`）；③并入任务 2 评审 Minor #3（`pickKillTargets` 核对父子因果）。
+- 任务 3 评审修订（R-P11）：①PS 5.1 多目标解析改 `@(('...' | ConvertFrom-Json))` 避开嵌套数组崩溃；②`sweep('boot')` 入口冻结初始根键集，避免误杀启动后新起命令；③`KillOutcome` 新增可选 `status?: 'gone' | 'reused' | 'kill'`，顶端目标覆盖活后代却回报 `gone` / `reused` 时引擎保留根与 `observed` 留给下拍（如 `winSweepTwice`）按 O4 补杀，同时 `SweepReport.killed` 对 `gone` / `reused` 计 0。
