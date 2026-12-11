@@ -25,6 +25,7 @@ import {
   KEEP_LIMIT_PER_WORKSPACE,
   __registeredForTest,
   __keptForTest,
+  __winKeptForTest,
   __clearRegistryForTest,
   __setWinEngineForTest,
 } from '../../src/main/sandbox/process-registry';
@@ -94,7 +95,7 @@ describe('registerFromChildMsg（Windows 引擎在场）', () => {
     __setWinEngineForTest(eng as unknown as OwnershipEngine);
 
     // register 的非法 pgid / streamSessionId
-    for (const bad of [NaN, Infinity, -Infinity, 0, -5, 1.5, '42']) {
+    for (const bad of [NaN, Infinity, -Infinity, 0, -5, 1.5, Number.MAX_SAFE_INTEGER + 1, '42']) {
       expect(registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's-bad', pgid: bad })).toBe(false);
     }
     expect(registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 123, pgid: 42 })).toBe(false);
@@ -107,7 +108,7 @@ describe('registerFromChildMsg（Windows 引擎在场）', () => {
     expect(registerFromChildMsg({ type: 'proc-group:exit', streamSessionId: 's1', pgid: 42, exitedAt: NaN })).toBe(false);
     expect(registerFromChildMsg({ type: 'proc-group:exit', streamSessionId: 's1', pgid: 42, exitedAt: Infinity })).toBe(false);
     expect(registerFromChildMsg({ type: 'proc-group:exit', streamSessionId: 123, pgid: 42, exitedAt: 1500 })).toBe(false);
-    for (const bad of [NaN, Infinity, 0, -1, 2.5]) {
+    for (const bad of [NaN, Infinity, 0, -1, 2.5, Number.MAX_SAFE_INTEGER + 1]) {
       expect(registerFromChildMsg({ type: 'proc-group:exit', streamSessionId: 's1', pgid: bad, exitedAt: 1500 })).toBe(false);
     }
     expect(eng.markExited).not.toHaveBeenCalled();
@@ -359,13 +360,14 @@ describe('三个进程工具补充边界与 R-P11 结算（Windows 引擎在场�
     // 快照失败：抛 WinProcessToolError，保留表不清空
     engLive.refresh.mockRejectedValueOnce(new Error('管道超时'));
     await expect(listRoundProcessesWin('s-other', 'ws')).rejects.toBeInstanceOf(WinProcessToolError);
-    expect(__keptForTest().has(42)).toBe(true);
+    expect(__winKeptForTest().has(rootKeyOf(42, 1000))).toBe(true);
+    expect(__keptForTest().size).toBe(0);
     expect(engLive.forgetRoot).not.toHaveBeenCalled();
 
     // 快照成功且零成员：保留表出清并 forgetRoot
     engLive.refresh.mockResolvedValueOnce({ snapshot: NO_DESCENDANTS, attribution: attribute(NO_DESCENDANTS, [], []) });
     expect(await listRoundProcessesWin('s-other', 'ws')).toEqual([]);
-    expect(__keptForTest().has(42)).toBe(false);
+    expect(__winKeptForTest().has(rootKeyOf(42, 1000))).toBe(false);
     expect(engLive.forgetRoot).toHaveBeenCalledWith(42);
   });
 
@@ -564,12 +566,12 @@ describe('三个进程工具补充边界与 R-P11 结算（Windows 引擎在场�
     ]);
     expect(await keepRoundProcessWin('s1', 'ws', { port: 8080 })).toEqual({ ok: true, pgid: 42, port: 8080 });
     expect(__registeredForTest().has('s1')).toBe(false);
-    expect(__keptForTest().get(42)?.workspaceId).toBe('ws');
+    expect(__winKeptForTest().get(rootKeyOf(42, 1000))?.workspaceId).toBe('ws');
 
     // 后续回合 s2 同 workspace 按端口关闭保留服务
     expect(await killRoundProcessWin('s2', { port: 8080 }, 'ws')).toEqual({ killedGroups: 1, refused: [] });
     expect(killedTargets).toEqual([{ pid: 500, startMs: 1200 }]);
-    expect(__keptForTest().has(42)).toBe(false);
+    expect(__winKeptForTest().has(rootKeyOf(42, 1000))).toBe(false);
     expect(realEng.hasRoots()).toBe(false);
   });
 
@@ -595,7 +597,7 @@ describe('三个进程工具补充边界与 R-P11 结算（Windows 引擎在场�
     // 3. list 保留组：未参与本拍的保留根同样不出清、不 forgetRoot
     expect(await keepRoundProcessWin('s1', 'ws', { pgid: 42 })).toEqual({ ok: true, pgid: 42 });
     expect(await listRoundProcessesWin('s-other', 'ws')).toEqual([]);
-    expect(__keptForTest().has(42)).toBe(true);
+    expect(__winKeptForTest().has(rootKeyOf(42, 6000))).toBe(true);
     expect(engList.forgetRoot).not.toHaveBeenCalled();
   });
 
@@ -623,16 +625,16 @@ describe('三个进程工具补充边界与 R-P11 结算（Windows 引擎在场�
     expect(__registeredForTest().get('s1')?.has(42)).toBe(true);
   });
 
-  it('跨工作空间隔离：ws2 或未传 workspaceId 的回合出清复用同 PID 42 时，ws1 的 keptGroups 条目完好保留', async () => {
+  it('跨工作空间隔离：ws2 或未传 workspaceId 的回合出清复用同 PID 42 时，ws1 的保留条目完好保留', async () => {
     // 场景 A：ws2 经 0 成员路径出清
     const engA = toolEngine(NO_DESCENDANTS);
     expect(await keepRoundProcessWin('s1', 'ws1', { pgid: 42 })).toEqual({ ok: true, pgid: 42 });
-    expect(__keptForTest().get(42)?.workspaceId).toBe('ws1');
+    expect(__winKeptForTest().get(rootKeyOf(42, 1000))?.workspaceId).toBe('ws1');
 
     registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's2', pgid: 42, spawnedAt: 1000 });
     expect(await killRoundProcessWin('s2', { pgid: 42 }, 'ws2')).toEqual({ killedGroups: 0, refused: [] });
     expect(__registeredForTest().has('s2')).toBe(false);
-    expect(__keptForTest().get(42)?.workspaceId).toBe('ws1');
+    expect(__winKeptForTest().get(rootKeyOf(42, 1000))?.workspaceId).toBe('ws1');
     expect(engA.killRoots).not.toHaveBeenCalled();
 
     // 场景 B：未传 workspaceId 的回合经击杀成功路径出清
@@ -646,7 +648,119 @@ describe('三个进程工具补充边界与 R-P11 结算（Windows 引擎在场�
     });
     expect(await killRoundProcessWin('s3', { pgid: 42 })).toEqual({ killedGroups: 1, refused: [] });
     expect(__registeredForTest().has('s3')).toBe(false);
-    expect(__keptForTest().get(42)?.workspaceId).toBe('ws1');
+    expect(__winKeptForTest().get(rootKeyOf(42, 1000))?.workspaceId).toBe('ws1');
+  });
+
+  it('I1 真实 OwnershipEngine 跨工作空间 PID 复用联调：按 RootKey 隔离保留/列举/击杀与迟到退出', async () => {
+    const killedTargets: Array<{ pid: number; startMs: number }> = [];
+    const sharedSnap = () =>
+      snap(
+        9000,
+        [
+          row(600, 42, 1200), // ws1/s1 42:1000 的服务（监听 8080）
+          row(42, 1, 5000), // ws2/s2 复用 pid=42 的新 shell
+          row(900, 42, 5200), // ws2/s2 的子进程
+        ],
+        new Map([[8080, [600]]]),
+      );
+
+    const makeScenario = () => {
+      killedTargets.length = 0;
+      const realEng = new OwnershipEngine({
+        view: { snapshot: async () => sharedSnap() },
+        ledger: { load: () => ({ version: 1, roots: [], observed: [] }), save: () => {} },
+        kill: async (targets) => {
+          killedTargets.push(...targets);
+          return targets.map((t) => ({ pid: t.pid, ok: true, status: 'kill' as const, killed: 1 }));
+        },
+        log: () => {},
+      });
+      __setWinEngineForTest(realEng);
+      // ws1/s1 起 shell 42:1000 → 服务 600 监听 8080 → shell 退出
+      registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's1', pgid: 42, spawnCalledAt: 990, spawnedAt: 1000 });
+      registerFromChildMsg({ type: 'proc-group:exit', streamSessionId: 's1', pgid: 42, exitedAt: 1500 });
+      return realEng;
+    };
+
+    // 场景 1：ws1 keep → ws2 复用 pid=42 并也 keep → 校验 list、双保留互不覆盖、s1 迟到 exit 不串流、ws1 kill(pgid) 不伤 ws2
+    const eng1 = makeScenario();
+    expect(await keepRoundProcessWin('s1', 'ws1', { port: 8080 })).toEqual({ ok: true, pgid: 42, port: 8080 });
+
+    // ws2/s2 启动新 shell 复用 pid=42（42:5000）
+    registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's2', pgid: 42, spawnCalledAt: 4990, spawnedAt: 5000 });
+
+    // ③ ws1 list 只列 600，绝不把 ws2 的 42 / 900 错列进来
+    expect(await listRoundProcessesWin('s1b', 'ws1')).toEqual([
+      { pgid: 42, members: [{ pid: 600, command: 'cmd-600' }], kept: true, port: 8080 },
+    ]);
+
+    // ④ ws2 也保留 42:5000，不得覆盖 ws1 的保留项
+    expect(await keepRoundProcessWin('s2', 'ws2', { pgid: 42 })).toEqual({ ok: true, pgid: 42 });
+    expect(__winKeptForTest().get(rootKeyOf(42, 1000))?.workspaceId).toBe('ws1');
+    expect(__winKeptForTest().get(rootKeyOf(42, 5000))?.workspaceId).toBe('ws2');
+    expect(await listRoundProcessesWin('s1b', 'ws1')).toEqual([
+      { pgid: 42, members: [{ pid: 600, command: 'cmd-600' }], kept: true, port: 8080 },
+    ]);
+    expect(await listRoundProcessesWin('s2b', 'ws2')).toEqual([
+      { pgid: 42, members: [{ pid: 42, command: 'cmd-42' }, { pid: 900, command: 'cmd-900' }], kept: true },
+    ]);
+
+    // ⑤ s1 迟到的 proc-group:exit 不把 exitedAt 错写到 s2 的 42:5000 上
+    expect(registerFromChildMsg({ type: 'proc-group:exit', streamSessionId: 's1', pgid: 42, exitedAt: 1600 })).toBe(true);
+    expect(eng1.rootsOfStream('s1')[0]?.exitedAt).toBe(1600);
+    expect(eng1.rootsOfStream('s2')[0]?.exitedAt).toBeNull();
+
+    // ① ws1 按 pgid: 42 击杀：只杀 42:1000 的 600，绝不杀 ws2 的 42:5000 / 900
+    expect(await killRoundProcessWin('s1b', { pgid: 42 }, 'ws1')).toEqual({ killedGroups: 1, refused: [] });
+    expect(killedTargets).toEqual([{ pid: 600, startMs: 1200 }]);
+    expect(eng1.rootsOfStream('s1')).toEqual([]);
+    expect(eng1.rootsOfStream('s2').map((r) => rootKeyOf(r.pid, r.spawnedAt))).toEqual([rootKeyOf(42, 5000)]);
+
+    // 场景 2：② ws1 按 port: 8080 击杀：即使 ws2 已复用 pid=42，仍能正常找到并杀掉 600 且不伤 ws2
+    __clearRegistryForTest();
+    const eng2 = makeScenario();
+    expect(await keepRoundProcessWin('s1', 'ws1', { port: 8080 })).toEqual({ ok: true, pgid: 42, port: 8080 });
+    registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's2', pgid: 42, spawnCalledAt: 4990, spawnedAt: 5000 });
+
+    expect(await killRoundProcessWin('s1b', { port: 8080 }, 'ws1')).toEqual({ killedGroups: 1, refused: [] });
+    expect(killedTargets).toEqual([{ pid: 600, startMs: 1200 }]);
+    expect(eng2.rootsOfStream('s1')).toEqual([]);
+    expect(eng2.rootsOfStream('s2').map((r) => rootKeyOf(r.pid, r.spawnedAt))).toEqual([rootKeyOf(42, 5000)]);
+  });
+
+  it('I4 并发刷新快照错位锁：killRoundProcessWin 拿到快照后即使并发刷新改写引擎 this.last，仍严格按原快照击杀', async () => {
+    const killedTargets: Array<{ pid: number; startMs: number }> = [];
+    const snap1 = snap(9000, [row(500, 42, 1200)], new Map([[8080, [500]]]));
+    const snap2 = snap(10000, []); // 并发到来的另一张快照，覆盖了引擎 this.last
+    let call = 0;
+    const realEng = new OwnershipEngine({
+      view: {
+        snapshot: async () => {
+          call += 1;
+          return call === 1 ? snap1 : snap2;
+        },
+      },
+      ledger: { load: () => ({ version: 1, roots: [], observed: [] }), save: () => {} },
+      kill: async (targets) => {
+        killedTargets.push(...targets);
+        return targets.map((t) => ({ pid: t.pid, ok: true, status: 'kill' as const, killed: 1 }));
+      },
+      log: () => {},
+    });
+    const origRefresh = realEng.refresh.bind(realEng);
+    vi.spyOn(realEng, 'refresh').mockImplementationOnce(async (opts) => {
+      const first = await origRefresh(opts);
+      // 模拟在 killRoundProcessWin 收到 first 之后、调用 kill 之前，并发刷新把 this.last 改成了 snap2
+      await origRefresh({ fresh: true });
+      return first;
+    });
+    __setWinEngineForTest(realEng);
+    registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's1', pgid: 42, spawnCalledAt: 990, spawnedAt: 1000 });
+    registerFromChildMsg({ type: 'proc-group:exit', streamSessionId: 's1', pgid: 42, exitedAt: 1500 });
+
+    const r = await killRoundProcessWin('s1', { port: 8080 }, 'ws1');
+    expect(r).toEqual({ killedGroups: 1, refused: [] });
+    expect(killedTargets).toEqual([{ pid: 500, startMs: 1200 }]);
   });
 });
 

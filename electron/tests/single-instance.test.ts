@@ -370,6 +370,22 @@ describe('before-quit 退出序列接线（设计 §5.7）', () => {
     expect(h.appMock.quit).not.toHaveBeenCalled();
   });
 
+  it('超预算走 exitNow 时，即便 closeFileIoForQuit 抛错也必须在 finally 中调 app.exit(0)（Triage #7）', async () => {
+    vi.useFakeTimers();
+    b.stopAllPluginServices.mockReturnValue(new Promise<void>(() => {}));
+    b.closeFileIoForQuit.mockImplementation(() => {
+      throw new Error('关闭 worker 异常');
+    });
+    await loadMain();
+
+    getBeforeQuitCb()({ preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(3500);
+
+    expect(b.closeFileIoForQuit).toHaveBeenCalledTimes(1);
+    expect(h.appMock.exit).toHaveBeenCalledWith(0);
+    expect(h.appMock.quit).not.toHaveBeenCalled();
+  });
+
   it('Windows 引擎在场：退出序列执行 win-sweep 后正常 quit', async () => {
     const fakeSweep = vi.fn(async () => ({
       reason: 'quit',

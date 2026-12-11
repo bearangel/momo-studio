@@ -67,7 +67,11 @@ import { buildToolRegistry, executeTool as executeToolModule, getAllToolDefs } f
 // （end chunk 发出后清掉本流的后台命令表），另由 disconnect 收尾读取全表
 import { disposeBgCommands, isExemptBgReadCall, listAllBgCommands } from './tools/background-tasks';
 import { killProcessGroupSync } from './tools/shell-background';
-import { createDisconnectHandler, DISCONNECT_CLEANUP_BUDGET_MS } from './tools/disconnect-exit';
+import {
+  createDisconnectHandler,
+  DISCONNECT_CLEANUP_BUDGET_MS,
+  filterLiveBgForDisconnect,
+} from './tools/disconnect-exit';
 // 协作机制按角色注入（设计 2026-11-29-dispatch-chain-off-task-board §5.3 / D2）：
 // 角色判定（Task 1）+ 每轮可见面的机制工具名单
 import {
@@ -655,8 +659,9 @@ async function main(): Promise<void> {
     process.once(
       'disconnect',
       createDisconnectHandler({
-        listAll: listAllBgCommands,
-        killByPid: (pid) => killProcessGroupSync(pid, DISCONNECT_CLEANUP_BUDGET_MS),
+        listAll: () => filterLiveBgForDisconnect(listAllBgCommands()),
+        killByPid: (pid, remainingMs) =>
+          killProcessGroupSync(pid, remainingMs ?? DISCONNECT_CLEANUP_BUDGET_MS),
         exit: (code) => process.exit(code),
       }),
     );

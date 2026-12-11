@@ -34,6 +34,7 @@ import {
   createDefaultOwnershipEngine,
   findCoveringTarget,
   parseRootKey,
+  rootKeyOf,
   WinProcessToolError,
   type Attribution,
   type OwnershipEngine,
@@ -69,6 +70,28 @@ export function __keptForTest(): Map<number, KeptGroup> {
   return new Map(keptGroups);
 }
 
+/**
+ * Windows 引擎下用户保留的精确根（按 RootKey 索引，跨工作空间同 PID 复用互不覆盖）。
+ * 仅由 Windows 引擎路径读写；POSIX 路径继续使用上方 keptGroups（R-P2 零改动）。
+ */
+export interface WinKeptRoot {
+  key: RootKey;
+  pgid: number;
+  workspaceId: string;
+  port?: number;
+  streamSessionId: string;
+  keptAt: number;
+}
+/** Windows 引擎下：streamSessionId → 该回合登记的精确 RootKey 集合 */
+const winRootsByStream = new Map<string, Set<RootKey>>();
+/** Windows 引擎下：RootKey → 用户保留服务 */
+const winKeptRoots = new Map<RootKey, WinKeptRoot>();
+
+/** 测试用：窥视 Windows 按 RootKey 索引的保留表（只读快照） */
+export function __winKeptForTest(): Map<RootKey, WinKeptRoot> {
+  return new Map(winKeptRoots);
+}
+
 /** bash 工具 spawn 成功后登记（POSIX 下 pgid = detached spawn 的 child.pid） */
 export function registerProcessGroup(streamSessionId: string, pidOrPgid: number): void {
   let set = groupsByStream.get(streamSessionId);
@@ -86,14 +109,17 @@ export function registerProcessGroup(streamSessionId: string, pidOrPgid: number)
  */
 export function reapProcessGroups(streamSessionId: string): void {
   const set = groupsByStream.get(streamSessionId);
-  if (!set) return;
+  const hasWinRoots = winRootsByStream.has(streamSessionId);
+  if (!set && !hasWinRoots) return;
   groupsByStream.delete(streamSessionId);
+  winRootsByStream.delete(streamSessionId);
   const win = winEngine();
   if (win !== null) {
     // Windows 走归属引擎（经快照归属 + 防抖清扫，不再无快照地直接 taskkill）
     win.reapRound(streamSessionId);
     return;
   }
+  if (!set) return;
   for (const id of set) {
     try {
       // 探测组是否仍有成员（pgid 复用窗口缓解——空组跳过不盲杀）
@@ -138,18 +164,18 @@ export function winEngine(): OwnershipEngine | null {
   return defaultWinEngine;
 }
 
-/** 校验 pgid / pid 为有限正整数（拦截 NaN / Infinity / 非正 / 小数） */
+/** 校验 pgid / pid 为有限正安全整数（拦截 NaN / Infinity / 非正 / 小数 / 超出安全整数范围） */
 function isValidPgid(v: unknown): v is number {
-  return typeof v === 'number' && Number.isInteger(v) && v > 0;
+  return typeof v === 'number' && Number.isSafeInteger(v) && v > 0;
 }
 
 /**
  * runtime 子进程上报消息的消费入口（runtime-spawner messageHandler 调用）。
  * 识别两类协议消息：
- *   - proc-group:register：写入进程组登记表；若 Windows 归属引擎在场，同步登记根与时刻
- *     （旧子进程缺 spawnCalledAt / spawnedAt 时，前者降级 null、后者补 Date.now()）
- *   - proc-group:exit：若 Windows 归属引擎在场，标记对应根已退出；非 win32 无引擎时
- *     仍返回 true 消费，避免落回未知消息分支
+ *   - proc-group:register：写入进程组登记表；若 Windows 归属引擎在场，同步按精确 RootKey 记入
+ *     winRootsByStream 并登记引擎根与时刻（旧子进程缺 spawnCalledAt / spawnedAt 时前者降级 null、后者补 Date.now()）
+ *   - proc-group:exit：若 Windows 归属引擎在场，优先按流精准标记对应根已退出（不串流）；
+ *     非 win32 无引擎时仍返回 true 消费，避免落回未知消息分支
  * 载荷形状不符时返回 false（消息原样落回其它分支）。
  */
 export function registerFromChildMsg(msg: unknown): boolean {
@@ -175,6 +201,13 @@ export function registerFromChildMsg(msg: unknown): boolean {
     registerProcessGroup(m.streamSessionId, m.pgid);
     const win = winEngine();
     if (win !== null) {
+      const key = rootKeyOf(m.pgid, spawnedAt);
+      let winSet = winRootsByStream.get(m.streamSessionId);
+      if (winSet === undefined) {
+        winSet = new Set<RootKey>();
+        winRootsByStream.set(m.streamSessionId, winSet);
+      }
+      winSet.add(key);
       win.register({
         pid: m.pgid,
         spawnedAt,
@@ -195,7 +228,11 @@ export function registerFromChildMsg(msg: unknown): boolean {
     }
     const win = winEngine();
     if (win !== null) {
-      win.markExited(m.pgid, m.exitedAt);
+      if (typeof win.markExitedInStream === 'function') {
+        win.markExitedInStream(m.streamSessionId, m.pgid, m.exitedAt);
+      } else {
+        win.markExited(m.pgid, m.exitedAt);
+      }
     }
     return true;
   }
@@ -527,6 +564,8 @@ export function __registeredForTest(): Map<string, Set<number>> {
 export function __clearRegistryForTest(): void {
   groupsByStream.clear();
   keptGroups.clear();
+  winRootsByStream.clear();
+  winKeptRoots.clear();
 }
 
 // ── 回合进程管理（process_kill / process_list 工具的主进程侧支撑）──
@@ -774,28 +813,113 @@ function rootParticipatedInSnapshot(key: RootKey, takenAt: number): boolean {
 }
 
 /**
- * 列出某回合登记的进程组及同 workspace 保留组（Windows 引擎路径）。
+ * 收集某回合在 Windows 引擎下授权的精确 RootKey 集合：
+ * 以 winRootsByStream 为准；若为兼容直接调 registerProcessGroup 的测试而 groupsByStream
+ * 中存在尚未被 winRootsByStream 覆盖的 pgid，经 win.keyOfPid(pgid) 兜底补齐。
+ */
+function winRoundRootKeys(streamSessionId: string, win: OwnershipEngine): Set<RootKey> {
+  const keys = new Set<RootKey>();
+  const coveredPids = new Set<number>();
+  const winSet = winRootsByStream.get(streamSessionId);
+  if (winSet !== undefined) {
+    for (const k of winSet) {
+      keys.add(k);
+      const { pid } = parseRootKey(k);
+      if (Number.isFinite(pid)) coveredPids.add(pid);
+    }
+  }
+  const pgidSet = groupsByStream.get(streamSessionId);
+  if (pgidSet !== undefined) {
+    for (const pgid of pgidSet) {
+      if (coveredPids.has(pgid)) continue;
+      const fallback = win.keyOfPid(pgid);
+      if (fallback !== null) keys.add(fallback);
+    }
+  }
+  return keys;
+}
+
+/**
+ * 从回合 Windows 根表中移出指定精确 RootKey；仅当本回合内不再有同 pgid 的其他未保留根时，
+ * 才同步从 groupsByStream 删除该 pgid（防止同回合内 PID 复用误删在跑根的登记）。
+ */
+function removeWinStreamRootKey(streamSessionId: string, key: RootKey): void {
+  const { pid } = parseRootKey(key);
+  const winSet = winRootsByStream.get(streamSessionId);
+  if (winSet !== undefined) {
+    winSet.delete(key);
+    if (winSet.size === 0) winRootsByStream.delete(streamSessionId);
+  }
+  const stillHasSamePid =
+    winSet !== undefined && [...winSet].some((k) => parseRootKey(k).pid === pid);
+  if (!stillHasSamePid && Number.isFinite(pid)) {
+    const pgidSet = groupsByStream.get(streamSessionId);
+    if (pgidSet !== undefined) {
+      pgidSet.delete(pid);
+      if (pgidSet.size === 0) groupsByStream.delete(streamSessionId);
+    }
+  }
+}
+
+/** 向后兼容封装：真实引擎走精确 RootKey 接口，未实现新方法的 fakeEngine mock 平滑回退旧接口 */
+function engineHasRootKey(win: OwnershipEngine, key: RootKey, pgid: number): boolean {
+  return typeof win.hasRootKey === 'function' ? win.hasRootKey(key) : win.keyOfPid(pgid) !== null;
+}
+
+function engineSetKept(win: OwnershipEngine, key: RootKey, pgid: number, kept: boolean): void {
+  if (typeof win.setKeptByKey === 'function') {
+    win.setKeptByKey(key, kept);
+  } else {
+    win.setKept(pgid, kept);
+  }
+}
+
+function engineForgetRoot(win: OwnershipEngine, key: RootKey, pgid: number): void {
+  if (typeof win.forgetRootByKey === 'function') {
+    win.forgetRootByKey(key);
+  } else {
+    win.forgetRoot(pgid);
+  }
+}
+
+/** 在授权 RootKey 集合中找出匹配给定 pgid 的全部精确根键 */
+function matchAuthorizedKeysByPgid(pgid: number, authorizedKeys: ReadonlySet<RootKey>): RootKey[] {
+  const matched: RootKey[] = [];
+  for (const key of authorizedKeys) {
+    if (parseRootKey(key).pid === pgid) matched.push(key);
+  }
+  return matched;
+}
+
+/**
+ * 列出某回合登记的进程组及同 workspace 保留组（Windows 引擎路径，按精确 RootKey 隔离）。
  *   - 登记表与保留表均为空时免拍快照，直接返回 []
  *   - 需要快照时一律传 { fresh: true }，避免复用早于刚起进程登记的在途快照
- *   - 快照失败：绝不清登记表 / 保留表、不 forgetRoot，抛 WinProcessToolError
- *   - 快照成功且零成员：出清登记表 / 保留表并 forgetRoot
+ *   - 快照失败：绝不清登记表 / 保留表、不忘根，抛 WinProcessToolError
+ *   - 快照成功且零成员（且满足 R-P7）：仅出清该精确 RootKey 并忘根
  */
 export async function listRoundProcessesWin(
   streamSessionId: string,
   workspaceId?: string,
 ): Promise<RoundProcessInfo[]> {
-  const initialRoundPgids = groupsByStream.get(streamSessionId);
-  const roundCandidates = initialRoundPgids ? [...initialRoundPgids] : [];
+  const hasRoundEntries =
+    (winRootsByStream.get(streamSessionId)?.size ?? 0) > 0
+    || (groupsByStream.get(streamSessionId)?.size ?? 0) > 0;
   const keptCandidates = workspaceId !== undefined
-    ? [...keptGroups.values()].filter((k) => k.workspaceId === workspaceId)
+    ? [...winKeptRoots.values()].filter((k) => k.workspaceId === workspaceId)
     : [];
-  if (roundCandidates.length === 0 && keptCandidates.length === 0) {
+  if (!hasRoundEntries && keptCandidates.length === 0) {
     return [];
   }
 
   const win = winEngine();
   if (win === null) {
     throw new WinProcessToolError('无法获取进程信息（Windows 进程归属引擎未启用）');
+  }
+
+  const roundCandidates = [...winRoundRootKeys(streamSessionId, win)];
+  if (roundCandidates.length === 0 && keptCandidates.length === 0) {
+    return [];
   }
 
   let snapshot: WinSnapshot;
@@ -807,46 +931,42 @@ export async function listRoundProcessesWin(
   }
 
   const out: RoundProcessInfo[] = [];
-  const currentRoundPgids = groupsByStream.get(streamSessionId);
-  if (currentRoundPgids !== undefined) {
-    for (const pgid of roundCandidates) {
-      // await 期间可能已被 process_keep 移出或被收割，不在当前表中则跳过
-      if (!currentRoundPgids.has(pgid)) continue;
-      const key = win.keyOfPid(pgid);
-      if (key === null) {
-        // 引擎中已无该根，仅出清本地登记表
-        currentRoundPgids.delete(pgid);
-        continue;
-      }
-      const members = membersOfWinRootKey(key, attribution, snapshot);
-      if (members.length === 0) {
-        // R-P7：未参与本拍快照的新根（spawnedAt > takenAt）跳过出清与 forgetRoot
-        if (!rootParticipatedInSnapshot(key, snapshot.takenAt)) continue;
-        currentRoundPgids.delete(pgid);
-        win.forgetRoot(pgid);
-        continue;
-      }
-      out.push({ pgid, members });
+  const currentRoundKeys = winRoundRootKeys(streamSessionId, win);
+  for (const key of roundCandidates) {
+    // await 期间可能已被 process_keep 移出或被收割，不在当前表中则跳过
+    if (!currentRoundKeys.has(key)) continue;
+    const { pid: pgid } = parseRootKey(key);
+    if (!engineHasRootKey(win, key, pgid)) {
+      // 引擎中已无该精确根，仅出清本地登记表
+      removeWinStreamRootKey(streamSessionId, key);
+      continue;
     }
-    if (currentRoundPgids.size === 0) groupsByStream.delete(streamSessionId);
+    const members = membersOfWinRootKey(key, attribution, snapshot);
+    if (members.length === 0) {
+      // R-P7：未参与本拍快照的新根（spawnedAt > takenAt）跳过出清与忘根
+      if (!rootParticipatedInSnapshot(key, snapshot.takenAt)) continue;
+      removeWinStreamRootKey(streamSessionId, key);
+      engineForgetRoot(win, key, pgid);
+      continue;
+    }
+    out.push({ pgid, members });
   }
 
   if (workspaceId !== undefined) {
     for (const candidate of keptCandidates) {
-      const kept = keptGroups.get(candidate.pgid);
+      const kept = winKeptRoots.get(candidate.key);
       if (kept === undefined || kept.workspaceId !== workspaceId) continue;
-      const key = win.keyOfPid(kept.pgid);
-      if (key === null) {
-        // 引擎中已无该根，仅出清本地保留表
-        keptGroups.delete(kept.pgid);
+      if (!engineHasRootKey(win, kept.key, kept.pgid)) {
+        // 引擎中已无该精确根，仅出清本地保留表
+        winKeptRoots.delete(kept.key);
         continue;
       }
-      const members = membersOfWinRootKey(key, attribution, snapshot);
+      const members = membersOfWinRootKey(kept.key, attribution, snapshot);
       if (members.length === 0) {
-        // R-P7：未参与本拍快照的新根跳过出清与 forgetRoot
-        if (!rootParticipatedInSnapshot(key, snapshot.takenAt)) continue;
-        keptGroups.delete(kept.pgid);
-        win.forgetRoot(kept.pgid);
+        // R-P7：未参与本拍快照的新根跳过出清与忘根
+        if (!rootParticipatedInSnapshot(kept.key, snapshot.takenAt)) continue;
+        winKeptRoots.delete(kept.key);
+        engineForgetRoot(win, kept.key, kept.pgid);
         continue;
       }
       out.push({
@@ -862,18 +982,20 @@ export async function listRoundProcessesWin(
 }
 
 /**
- * 保留本回合进程组（Windows 引擎路径）：
+ * 保留本回合进程组（Windows 引擎路径，按精确 RootKey 索引）：
  *   - pgid 路径免拍快照直接判授权（与 POSIX 版一致）
  *   - pid / port 路径拍新鲜快照（{ fresh: true }）并严格区分「无法获取进程信息」与「不属于本回合」
- *   - 成功后从回合表移入保留表并调引擎 setKept(pgid, true)
+ *   - 成功后从回合表移入 winKeptRoots（跨工作空间同 PID 复用互不覆盖）并调引擎 setKeptByKey
  */
 export async function keepRoundProcessWin(
   streamSessionId: string,
   workspaceId: string,
   target: { pgid?: number; pid?: number; port?: number },
 ): Promise<{ ok: true; pgid: number; port?: number } | { ok: false; error: string }> {
-  const initialAuthorized = groupsByStream.get(streamSessionId);
-  if (!initialAuthorized || initialAuthorized.size === 0) {
+  const hasRoundEntries =
+    (winRootsByStream.get(streamSessionId)?.size ?? 0) > 0
+    || (groupsByStream.get(streamSessionId)?.size ?? 0) > 0;
+  if (!hasRoundEntries) {
     return { ok: false, error: '本回合无可保留的后台进程（先用 bash 后台启动服务）' };
   }
 
@@ -882,9 +1004,22 @@ export async function keepRoundProcessWin(
     return { ok: false, error: '无法获取进程信息（Windows 进程归属引擎未启用）' };
   }
 
-  let resolvedPgid: number | null = null;
+  const initialKeys = winRoundRootKeys(streamSessionId, win);
+  if (initialKeys.size === 0) {
+    return { ok: false, error: '本回合无可保留的后台进程（先用 bash 后台启动服务）' };
+  }
+
+  let resolvedKey: RootKey | null = null;
   if (target.pgid !== undefined) {
-    resolvedPgid = initialAuthorized.has(target.pgid) ? target.pgid : null;
+    // 仅在本回合授权根中匹配 pgid，若同回合复用同 pid 则取 spawnedAt 最新者
+    let bestSpawnedAt = Number.NEGATIVE_INFINITY;
+    for (const key of matchAuthorizedKeysByPgid(target.pgid, initialKeys)) {
+      const { spawnedAt } = parseRootKey(key);
+      if (spawnedAt >= bestSpawnedAt) {
+        bestSpawnedAt = spawnedAt;
+        resolvedKey = key;
+      }
+    }
   } else if (target.pid !== undefined || target.port !== undefined) {
     let snapshot: WinSnapshot;
     let attribution: Attribution;
@@ -894,22 +1029,16 @@ export async function keepRoundProcessWin(
       return { ok: false, error: `无法获取进程信息（${formatWinToolErr(err)}）` };
     }
 
-    const currentAuthorized = groupsByStream.get(streamSessionId);
-    if (!currentAuthorized || currentAuthorized.size === 0) {
+    const currentKeys = winRoundRootKeys(streamSessionId, win);
+    if (currentKeys.size === 0) {
       return { ok: false, error: '本回合无可保留的后台进程（先用 bash 后台启动服务）' };
-    }
-
-    const authorizedKeyToPgid = new Map<RootKey, number>();
-    for (const pgid of currentAuthorized) {
-      const key = win.keyOfPid(pgid);
-      if (key !== null) authorizedKeyToPgid.set(key, pgid);
     }
 
     let infoError: string | null = null;
     if (target.pid !== undefined) {
       const key = attribution.rootOf.get(target.pid);
-      if (key !== undefined && authorizedKeyToPgid.has(key)) {
-        resolvedPgid = authorizedKeyToPgid.get(key) ?? null;
+      if (key !== undefined && currentKeys.has(key)) {
+        resolvedKey = key;
       } else {
         const row = snapshot.rows.get(target.pid);
         if (row !== undefined && row.startMs === null) {
@@ -918,7 +1047,7 @@ export async function keepRoundProcessWin(
       }
     }
 
-    if (resolvedPgid === null && target.port !== undefined) {
+    if (resolvedKey === null && target.port !== undefined) {
       if (snapshot.listeners === null) {
         return { ok: false, error: '无法获取进程信息（端口监听信息不可用）' };
       }
@@ -927,15 +1056,15 @@ export async function keepRoundProcessWin(
       let missingStartMs = false;
       for (const lp of listenPids) {
         const key = attribution.rootOf.get(lp);
-        if (key !== undefined && authorizedKeyToPgid.has(key)) {
-          resolvedPgid = authorizedKeyToPgid.get(key) ?? null;
+        if (key !== undefined && currentKeys.has(key)) {
+          resolvedKey = key;
           break;
         }
         const row = snapshot.rows.get(lp);
         if (row === undefined) missingRow = true;
         else if (row.startMs === null) missingStartMs = true;
       }
-      if (resolvedPgid === null) {
+      if (resolvedKey === null) {
         if (missingStartMs) {
           infoError = '无法获取进程信息（端口监听进程的启动时刻读不到）';
         } else if (missingRow) {
@@ -944,17 +1073,17 @@ export async function keepRoundProcessWin(
       }
     }
 
-    if (resolvedPgid === null && infoError !== null) {
+    if (resolvedKey === null && infoError !== null) {
       return { ok: false, error: infoError };
     }
   }
 
-  const authorized = groupsByStream.get(streamSessionId);
-  if (resolvedPgid === null || !authorized || !authorized.has(resolvedPgid)) {
+  const latestKeys = winRoundRootKeys(streamSessionId, win);
+  if (resolvedKey === null || !latestKeys.has(resolvedKey)) {
     return { ok: false, error: '目标进程不属于本回合启动的进程（keep 仅限自己启动的服务）' };
   }
 
-  const keptCount = [...keptGroups.values()].filter((k) => k.workspaceId === workspaceId).length;
+  const keptCount = [...winKeptRoots.values()].filter((k) => k.workspaceId === workspaceId).length;
   if (keptCount >= KEEP_LIMIT_PER_WORKSPACE) {
     return {
       ok: false,
@@ -962,28 +1091,30 @@ export async function keepRoundProcessWin(
     };
   }
 
-  authorized.delete(resolvedPgid);
-  if (authorized.size === 0) groupsByStream.delete(streamSessionId);
-  keptGroups.set(resolvedPgid, {
+  const resolvedPgid = parseRootKey(resolvedKey).pid;
+  removeWinStreamRootKey(streamSessionId, resolvedKey);
+  winKeptRoots.set(resolvedKey, {
+    key: resolvedKey,
     pgid: resolvedPgid,
     workspaceId,
     port: target.port,
     streamSessionId,
     keptAt: Date.now(),
   });
-  win.setKept(resolvedPgid, true);
+  engineSetKept(win, resolvedKey, resolvedPgid, true);
   return { ok: true, pgid: resolvedPgid, ...(target.port !== undefined ? { port: target.port } : {}) };
 }
 
 /**
- * 授权击杀（Windows 引擎路径）：
- *   - 授权口径与 POSIX 一致：本回合登记 ∪ 同 workspace 保留组
+ * 授权击杀（Windows 引擎路径，按精确 RootKey 隔离并与本次快照绑定）：
+ *   - 授权口径与 POSIX 一致：本回合登记 ∪ 同 workspace 保留组（按精确 RootKey 集合判定，绝不跨流/跨工作空间抓同 PID 新根）
  *   - 仅指定 pgid 且未授权时免拍快照直接拒绝；其余路径拍新鲜快照（{ fresh: true }）
  *   - 严格区分「无法获取进程信息」（快照失败 / listeners=null / startMs=null / 监听 pid 不在进程表）
  *     与「不属于本回合或本工作空间保留服务」
- *   - 目标根无存活成员时不调 killRoots，直接出清登记表/保留表并 forgetRoot（零击杀，不谎报）
+ *   - 目标根无存活成员时不调击杀，直接出清登记表/保留表并忘根（零击杀，不谎报）
+ *   - 击杀优先走 killRootsWithSnapshot 传入本次快照与归属，避免并发刷新覆盖引擎 this.last 导致快照错位
  *   - 击杀结算按 R-P11 与 OwnershipEngine.runSweep 同口径校验因果覆盖：
- *     未清完的根保留登记表与引擎根并透出 error，仅全部成员确认清除的根出清并 forgetRoot
+ *     未清完的根保留登记表与引擎根并透出 error，仅全部成员确认清除的根出清并忘根
  */
 export async function killRoundProcessWin(
   streamSessionId: string,
@@ -995,10 +1126,14 @@ export async function killRoundProcessWin(
     return { killedGroups: 0, refused: [], error: '无法获取进程信息（Windows 进程归属引擎未启用）' };
   }
 
-  const isAuthorizedPgid = (pgid: number): boolean => {
-    if (groupsByStream.get(streamSessionId)?.has(pgid)) return true;
-    const kept = keptGroups.get(pgid);
-    return kept !== undefined && workspaceId !== undefined && kept.workspaceId === workspaceId;
+  const collectAuthorizedKeys = (): Set<RootKey> => {
+    const keys = winRoundRootKeys(streamSessionId, win);
+    if (workspaceId !== undefined) {
+      for (const kept of winKeptRoots.values()) {
+        if (kept.workspaceId === workspaceId) keys.add(kept.key);
+      }
+    }
+    return keys;
   };
 
   if (target.pgid === undefined && target.pid === undefined && target.port === undefined) {
@@ -1010,7 +1145,7 @@ export async function killRoundProcessWin(
     target.pgid !== undefined
     && target.pid === undefined
     && target.port === undefined
-    && !isAuthorizedPgid(target.pgid)
+    && matchAuthorizedKeysByPgid(target.pgid, collectAuthorizedKeys()).length === 0
   ) {
     return {
       killedGroups: 0,
@@ -1026,26 +1161,17 @@ export async function killRoundProcessWin(
     return { killedGroups: 0, refused: [], error: `无法获取进程信息（${formatWinToolErr(err)}）` };
   }
 
-  // await 后按最新登记表与保留表构建授权根映射
-  const authorizedPgids = new Set<number>(groupsByStream.get(streamSessionId));
-  if (workspaceId !== undefined) {
-    for (const kept of keptGroups.values()) {
-      if (kept.workspaceId === workspaceId) authorizedPgids.add(kept.pgid);
-    }
-  }
-  const authorizedKeyToPgid = new Map<RootKey, number>();
-  for (const pgid of authorizedPgids) {
-    const key = win.keyOfPid(pgid);
-    if (key !== null) authorizedKeyToPgid.set(key, pgid);
-  }
+  // await 后按最新登记表与保留表构建授权精确 RootKey 集合
+  const authorizedKeys = collectAuthorizedKeys();
 
-  const wantedPgids = new Set<number>();
+  const wantedKeys = new Set<RootKey>();
   const refused: string[] = [];
   const infoErrors: string[] = [];
 
   if (target.pgid !== undefined) {
-    if (authorizedPgids.has(target.pgid)) {
-      wantedPgids.add(target.pgid);
+    const matched = matchAuthorizedKeysByPgid(target.pgid, authorizedKeys);
+    if (matched.length > 0) {
+      for (const key of matched) wantedKeys.add(key);
     } else {
       refused.push(`pgid ${target.pgid} 不属于本回合进程或本工作空间保留服务`);
     }
@@ -1053,9 +1179,8 @@ export async function killRoundProcessWin(
 
   if (target.pid !== undefined) {
     const key = attribution.rootOf.get(target.pid);
-    const matchedPgid = key !== undefined ? authorizedKeyToPgid.get(key) : undefined;
-    if (matchedPgid !== undefined) {
-      wantedPgids.add(matchedPgid);
+    if (key !== undefined && authorizedKeys.has(key)) {
+      wantedKeys.add(key);
     } else {
       const row = snapshot.rows.get(target.pid);
       if (row === undefined) {
@@ -1079,9 +1204,8 @@ export async function killRoundProcessWin(
         let missingStartMs = false;
         for (const lp of listenPids) {
           const key = attribution.rootOf.get(lp);
-          const matchedPgid = key !== undefined ? authorizedKeyToPgid.get(key) : undefined;
-          if (matchedPgid !== undefined) {
-            wantedPgids.add(matchedPgid);
+          if (key !== undefined && authorizedKeys.has(key)) {
+            wantedKeys.add(key);
             matchedPort = true;
           } else {
             const row = snapshot.rows.get(lp);
@@ -1102,7 +1226,7 @@ export async function killRoundProcessWin(
     }
   }
 
-  if (wantedPgids.size === 0) {
+  if (wantedKeys.size === 0) {
     return {
       killedGroups: 0,
       refused,
@@ -1110,34 +1234,30 @@ export async function killRoundProcessWin(
     };
   }
 
-  const clearPgidRegistry = (pgid: number): void => {
-    const set = groupsByStream.get(streamSessionId);
-    if (set !== undefined) {
-      set.delete(pgid);
-      if (set.size === 0) groupsByStream.delete(streamSessionId);
-    }
-    // 跨 workspace 隔离：仅清理属于当前 workspaceId 的保留条目，避免同 PID 复用误删其它工作空间保留服务
-    const kept = keptGroups.get(pgid);
+  const clearKeyRegistry = (key: RootKey): void => {
+    removeWinStreamRootKey(streamSessionId, key);
+    // 跨 workspace 隔离：仅清理属于当前 workspaceId 的保留条目
+    const kept = winKeptRoots.get(key);
     if (kept !== undefined && workspaceId !== undefined && kept.workspaceId === workspaceId) {
-      keptGroups.delete(pgid);
+      winKeptRoots.delete(key);
     }
   };
 
   const liveEntries: Array<{ pgid: number; key: RootKey; members: number[] }> = [];
-  for (const pgid of wantedPgids) {
-    const key = win.keyOfPid(pgid);
-    if (key === null) {
-      // 引擎中已无该根，仅出清本地登记表/保留表（零击杀）
-      clearPgidRegistry(pgid);
+  for (const key of wantedKeys) {
+    const { pid: pgid } = parseRootKey(key);
+    if (!engineHasRootKey(win, key, pgid)) {
+      // 引擎中已无该精确根，仅出清本地登记表/保留表（零击杀）
+      clearKeyRegistry(key);
       continue;
     }
     const members = attribution.members.get(key) ?? [];
     if (members.length === 0) {
-      // R-P7：晚于本拍快照开拍登记的根未参与归属判定，跳过出清与 forgetRoot
+      // R-P7：晚于本拍快照开拍登记的根未参与归属判定，跳过出清与忘根
       if (!rootParticipatedInSnapshot(key, snapshot.takenAt)) continue;
-      // 目标已无存活成员：不调 killRoots，直接出清登记表/保留表并忘根（零击杀，不谎报）
-      clearPgidRegistry(pgid);
-      win.forgetRoot(pgid);
+      // 目标已无存活成员：不调击杀，直接出清登记表/保留表并忘根（零击杀，不谎报）
+      clearKeyRegistry(key);
+      engineForgetRoot(win, key, pgid);
       continue;
     }
     liveEntries.push({ pgid, key, members });
@@ -1151,10 +1271,14 @@ export async function killRoundProcessWin(
     };
   }
 
+  const keysToKill = liveEntries.map((e) => e.key);
   let targets: KillTarget[];
   let outcomes: KillOutcome[];
   try {
-    ({ targets, outcomes } = await win.killRoots(liveEntries.map((e) => e.key)));
+    ({ targets, outcomes } =
+      typeof win.killRootsWithSnapshot === 'function'
+        ? await win.killRootsWithSnapshot(keysToKill, snapshot, attribution)
+        : await win.killRoots(keysToKill));
   } catch (err) {
     const errors = [...infoErrors, `无法获取进程信息（${formatWinToolErr(err)}）`];
     return { killedGroups: 0, refused, error: errors.join('；') };
@@ -1204,10 +1328,13 @@ export async function killRoundProcessWin(
     }
 
     if (allCleared) {
-      // 仅当该 PID 当前仍对应本次击杀的同一根键时才出清与忘根；
-      // 若 await killRoots 期间同 PID 已被新根接管（keyOfPid 变化），不再误清
-      if (win.keyOfPid(entry.pgid) === entry.key) {
-        clearPgidRegistry(entry.pgid);
+      if (typeof win.forgetRootByKey === 'function') {
+        // 真实引擎按精确 RootKey 出清与忘根，天然不受同 PID 新根干扰
+        clearKeyRegistry(entry.key);
+        win.forgetRootByKey(entry.key);
+      } else if (win.keyOfPid(entry.pgid) === entry.key) {
+        // fakeEngine 回退分支：仅当同 PID 未被新根接管时才出清与忘根
+        clearKeyRegistry(entry.key);
         win.forgetRoot(entry.pgid);
       }
       if (hadEffectiveKill) killedGroups += 1;

@@ -54,8 +54,7 @@
 // 时刻口径：snapshot.takenAt 是开拍时刻——既当作「最近一次见到」写进 lastSeenAt（它是 O5 的上界，
 // 取早只会收紧上界），也是归属前提的门槛（上面的 R-P7）；没有「到期」类规则。
 //
-// 模块边界：主进程专属（与 win-process-view / proc-ledger / win-taskkill 同一条约束），不得进入 runtime
-// 子进程的静态 import 图。
+// 模块边界：主进程专属：零 electron 依赖、零顶层副作用，不被 agent/tools/ 子进程工具模块直接导入。
 import { logger } from '../logger';
 import { getSandboxState } from './index';
 import {
@@ -220,16 +219,31 @@ function deadChildWindow(root: RootRecord): TimeWindow | null {
   return root.lastSeenAt === null ? null : { lower, upper: root.lastSeenAt + IDENTITY_TOLERANCE_MS };
 }
 
-/** O4 的身份索引：pid → 启动时刻 → 根键。记录指向的根不在根列表里也照常入索引——身份记录说的是「这个进程是谁的」，与根此刻在不在册无关 */
-function identityIndexOf(observed: readonly ObservedRecord[]): Map<number, Map<number, RootKey>> {
-  const index = new Map<number, Map<number, RootKey>>();
+/** 归属的三态之一：这一行可能属于两个以上的根——不属于任何一个（设计附录 A 的 R-P6） */
+const BLOCKED: unique symbol = Symbol('blocked');
+
+type Ownership = RootKey | typeof BLOCKED;
+
+/**
+ * O4 的身份索引：pid → 启动时刻 → 归属（根键或 BLOCKED）。
+ * 记录指向的根不在根列表里也照常入索引——身份记录说的是「这个进程是谁的」，与根此刻在不在册无关。
+ * 若同一 (pid, startMs) 存在两条指向不同根的矛盾记录，按 R-P6 置为 BLOCKED，不按后写覆盖。
+ */
+function identityIndexOf(observed: readonly ObservedRecord[]): Map<number, Map<number, Ownership>> {
+  const index = new Map<number, Map<number, Ownership>>();
   for (const o of observed) {
     let byStart = index.get(o.pid);
     if (byStart === undefined) {
-      byStart = new Map<number, RootKey>();
+      byStart = new Map<number, Ownership>();
       index.set(o.pid, byStart);
     }
-    byStart.set(o.startMs, rootKeyOf(o.rootPid, o.rootSpawnedAt));
+    const key = rootKeyOf(o.rootPid, o.rootSpawnedAt);
+    const prior = byStart.get(o.startMs);
+    if (prior === undefined) {
+      byStart.set(o.startMs, key);
+    } else if (prior !== key) {
+      byStart.set(o.startMs, BLOCKED);
+    }
   }
   return index;
 }
@@ -265,11 +279,6 @@ export function attribute(
   return attributeIndexed(indexRows(snapshot), roots, observed);
 }
 
-/** 归属的三态之一：这一行可能属于两个以上的根——不属于任何一个（设计附录 A 的 R-P6） */
-const BLOCKED: unique symbol = Symbol('blocked');
-
-type Ownership = RootKey | typeof BLOCKED;
-
 function attributeIndexed(
   index: RowIndex,
   roots: readonly RootRecord[],
@@ -300,13 +309,13 @@ function attributeIndexed(
     pending.push(row);
   };
 
-  // 1. O4 精确身份
+  // 1. O4 精确身份（同一 (pid, startMs) 指向不同根的矛盾观测项已置 BLOCKED，阻止被其他根认领并沿活链传争议）
   for (const [pid, byStart] of identityIndexOf(observed)) {
     const row = index.rows.get(pid);
     if (row === undefined) continue;
-    const key = byStart.get(row.startMs);
-    if (key === undefined) continue;
-    owner.set(row, key);
+    const value = byStart.get(row.startMs);
+    if (value === undefined) continue;
+    owner.set(row, value);
     fixed.add(row);
     pending.push(row);
   }
@@ -566,7 +575,7 @@ export class OwnershipEngine {
   /** 回合防抖定时器与待清根集合 */
   private reapTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingReapKeys = new Set<RootKey>();
-  /** 全局清扫（quit / boot）进行中计数 */
+  /** 退出清扫（quit）进行中计数 */
   private globalSweeping = 0;
 
   constructor(deps: EngineDeps) {
@@ -608,9 +617,41 @@ export class OwnershipEngine {
     return true;
   }
 
+  /**
+   * 在指定流内标记该 pid 的根已退出并落盘（不匹配其他流的同 PID 根，防止迟到退出串流）：
+   * 优先匹配 r.exitedAt === null 的最新根，若无则回退匹配该流同 PID 的最新根。
+   */
+  markExitedInStream(streamSessionId: string, pid: number, exitedAt: number): boolean {
+    let idx = this.latestRootIndexMatching(
+      (r) => r.pid === pid && r.streamSessionId === streamSessionId && r.exitedAt === null,
+    );
+    if (idx < 0) {
+      idx = this.latestRootIndexMatching(
+        (r) => r.pid === pid && r.streamSessionId === streamSessionId,
+      );
+    }
+    if (idx < 0) return false;
+    const target = this.roots[idx];
+    if (target === undefined) return false;
+    this.roots[idx] = { ...target, exitedAt };
+    this.persist();
+    return true;
+  }
+
   /** 标记该 pid 最新的根的保留态并落盘 */
   setKept(pid: number, kept: boolean): boolean {
     const idx = this.latestRootIndexOfPid(pid);
+    if (idx < 0) return false;
+    const target = this.roots[idx];
+    if (target === undefined) return false;
+    this.roots[idx] = { ...target, kept };
+    this.persist();
+    return true;
+  }
+
+  /** 按精确 RootKey 标记根的保留态并落盘 */
+  setKeptByKey(key: RootKey, kept: boolean): boolean {
+    const idx = this.roots.findIndex((r) => rootKeyOf(r.pid, r.spawnedAt) === key);
     if (idx < 0) return false;
     const target = this.roots[idx];
     if (target === undefined) return false;
@@ -625,11 +666,24 @@ export class OwnershipEngine {
     if (idx < 0) return;
     const target = this.roots[idx];
     if (target === undefined) return;
-    const key = rootKeyOf(target.pid, target.spawnedAt);
-    this.roots.splice(idx, 1);
+    this.forgetRootByKey(rootKeyOf(target.pid, target.spawnedAt));
+  }
+
+  /** 按精确 RootKey 遗忘根及其观测项并落盘（不伤同 PID 的其他根） */
+  forgetRootByKey(key: RootKey): void {
+    const beforeRoots = this.roots.length;
+    const beforeObs = this.observed.length;
+    this.roots = this.roots.filter((r) => rootKeyOf(r.pid, r.spawnedAt) !== key);
     this.observed = this.observed.filter((o) => rootKeyOf(o.rootPid, o.rootSpawnedAt) !== key);
     this.pendingReapKeys.delete(key);
-    this.persist();
+    if (this.roots.length !== beforeRoots || this.observed.length !== beforeObs) {
+      this.persist();
+    }
+  }
+
+  /** 判断指定精确 RootKey 当前是否在册 */
+  hasRootKey(key: RootKey): boolean {
+    return this.roots.some((r) => rootKeyOf(r.pid, r.spawnedAt) === key);
   }
 
   /** 返回该 pid 最新登记的根键；不存在返回 null */
@@ -666,18 +720,28 @@ export class OwnershipEngine {
     return this.inFlight;
   }
 
-  /** 使用最近一次成功的 refresh 结果计算击杀目标并击杀；尚无快照时先自动 refresh */
-  async killRoots(keys: readonly RootKey[]): Promise<{ targets: KillTarget[]; outcomes: KillOutcome[] }> {
-    const state = this.last ?? (await this.refresh());
-    const targets = buildKillTargets(state.attribution, state.snapshot, keys);
+  /** 使用调用方给定的快照与归属结果计算击杀目标并击杀，避免并发刷新覆盖 this.last 导致快照错位 */
+  async killRootsWithSnapshot(
+    keys: readonly RootKey[],
+    snapshot: WinSnapshot,
+    attribution: Attribution,
+  ): Promise<{ targets: KillTarget[]; outcomes: KillOutcome[] }> {
+    const targets = buildKillTargets(attribution, snapshot, keys);
     if (targets.length === 0) return { targets: [], outcomes: [] };
     const outcomes = await this.deps.kill(targets);
     return { targets, outcomes };
   }
 
+  /** 使用最近一次成功的 refresh 结果计算击杀目标并击杀；尚无快照时先自动 refresh */
+  async killRoots(keys: readonly RootKey[]): Promise<{ targets: KillTarget[]; outcomes: KillOutcome[] }> {
+    const state = this.last ?? (await this.refresh());
+    return this.killRootsWithSnapshot(keys, state.snapshot, state.attribution);
+  }
+
   /**
    * 回合结束收割：取本回合未保留的根，经防抖合并后触发清扫。
-   * 全局清扫（quit / boot）进行中或本回合没有未保留的根时为 no-op。
+   * 退出清扫（quit）进行中或本回合没有未保留的根时为 no-op；
+   * boot 仅清扫冻结的初始台账根，不抑制启动后新回合的 reapRound。
    */
   reapRound(streamSessionId: string): void {
     if (this.globalSweeping > 0) return;
@@ -733,7 +797,8 @@ export class OwnershipEngine {
 
   private async runSweep(reason: SweepReason, keys?: readonly RootKey[]): Promise<SweepReport> {
     const startedAt = this.now();
-    const isGlobal = reason === 'quit' || reason === 'boot';
+    // 只有 quit 清扫需要取消/抑制新回合的 reapRound；boot 仅清扫冻结的初始台账根，与新回合根不相交
+    const isGlobal = reason === 'quit';
     if (isGlobal) {
       this.globalSweeping += 1;
       if (this.reapTimer !== null) {
@@ -940,19 +1005,24 @@ export class OwnershipEngine {
       .map((r) => rootKeyOf(r.pid, r.spawnedAt));
   }
 
-  /** 返回该 pid 最新登记的根在 this.roots 里的下标：按 spawnedAt 最大取，同刻取后登记者 */
-  private latestRootIndexOfPid(pid: number): number {
+  /** 返回满足谓词的最新登记根在 this.roots 里的下标：按 spawnedAt 最大取，同刻取后登记者 */
+  private latestRootIndexMatching(pred: (r: RootRecord) => boolean): number {
     let bestIdx = -1;
     let bestSpawnedAt = Number.NEGATIVE_INFINITY;
     for (let i = 0; i < this.roots.length; i += 1) {
       const r = this.roots[i];
-      if (r === undefined || r.pid !== pid) continue;
+      if (r === undefined || !pred(r)) continue;
       if (r.spawnedAt >= bestSpawnedAt) {
         bestSpawnedAt = r.spawnedAt;
         bestIdx = i;
       }
     }
     return bestIdx;
+  }
+
+  /** 返回该 pid 最新登记的根在 this.roots 里的下标：按 spawnedAt 最大取，同刻取后登记者 */
+  private latestRootIndexOfPid(pid: number): number {
+    return this.latestRootIndexMatching((r) => r.pid === pid);
   }
 
   private persist(): void {

@@ -189,6 +189,19 @@ describe('parseWinSnapshot（补充：逐条容错与错误路径）', () => {
     expect(s.rows.get(10)?.startMs).toBeNull();
   });
 
+  it('start 为负数（如 [DateTimeOffset]$null 的 -62135596800000）、小数或非安全整数时跳过该行（I3）', () => {
+    const s = snapWith([
+      { pid: 10, ppid: 1, name: 'ok.exe', cmd: '', start: 1000 },
+      { pid: 11, ppid: 1, name: 'zero.exe', cmd: '', start: 0 },
+      { pid: 12, ppid: 1, name: 'null-date.exe', cmd: '', start: -62135596800000 },
+      { pid: 13, ppid: 1, name: 'neg.exe', cmd: '', start: -1 },
+      { pid: 14, ppid: 1, name: 'float.exe', cmd: '', start: 12.5 },
+      { pid: 15, ppid: 1, name: 'unsafe.exe', cmd: '', start: Number.MAX_SAFE_INTEGER + 1 },
+    ]);
+    expect([...s.rows.keys()]).toEqual([10, 11]);
+    expect(s.rows.get(11)?.startMs).toBe(0);
+  });
+
   it('进程行全都不合法 → 抛 parse（有输出却一条都解析不出来 = 没拿到）', () => {
     for (const bad of [[{ pid: 'a', ppid: 1 }], ['junk'], [null], [[]]]) {
       expect(() => snapWith(bad)).toThrow(WinSnapshotError);
@@ -252,6 +265,13 @@ describe('buildSnapshotScript（补充：静态契约锁）', () => {
     const s = buildSnapshotScript();
     expect(s).not.toContain('-AsArray');
     expect(s).not.toMatch(/\?\?|\?\./);
+  });
+
+  it('StartTime 不可读返回 $null 时显式守卫（$null -ne $st），防止 [DateTimeOffset]$null 变成负时间戳（I3）', () => {
+    const s = buildSnapshotScript();
+    expect(s).toContain('$st = $p.StartTime');
+    expect(s).toContain('$null -ne $st');
+    expect(s).not.toContain('[DateTimeOffset]$p.StartTime');
   });
 });
 

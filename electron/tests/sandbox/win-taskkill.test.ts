@@ -170,6 +170,26 @@ describe('buildKillScript（补充：参数校验与静态契约）', () => {
     const statuses: KillTargetStatus[] = ['gone', 'reused', 'kill'];
     expect(statuses).toHaveLength(3);
   });
+
+  it('StartTime 不可读返回 $null 时显式守卫（$null -ne $st），防止 [DateTimeOffset]$null 变成负时间戳（I3）', () => {
+    const s = buildKillScript(T);
+    expect(s).toContain('$st = $p.StartTime');
+    expect(s).toContain('$null -ne $st');
+    expect(s).not.toContain('[DateTimeOffset]$p.StartTime');
+  });
+
+  it('taskkill 非零退出后复查目标是否已退出或已换身份，已死/已复用视同成功且绝不用 /T（I2）', () => {
+    const s = buildKillScript(T);
+    const killCallIdx = s.indexOf('& taskkill.exe /PID $n.pid /F');
+    const recheckIdx = s.indexOf('$alive = Get-Process -Id $n.pid -ErrorAction SilentlyContinue');
+    const recordIdx = s.indexOf('[void]$kills.Add(');
+    expect(killCallIdx).toBeGreaterThan(-1);
+    expect(recheckIdx).toBeGreaterThan(killCallIdx);
+    expect(recordIdx).toBeGreaterThan(recheckIdx);
+    expect(s).toContain('if ($null -eq $alive) { $err = $null }');
+    expect(s).toContain('if ($null -ne $aliveStart -and [long]$aliveStart -ne [long]$n.start) { $err = $null }');
+    expect(s).not.toMatch(/taskkill\.exe[^\n]*\/T/);
+  });
 });
 
 describe('parseKillResult（补充：多目标归账、边界与错误不回显）', () => {
@@ -358,9 +378,41 @@ describe('createTaskKillKiller（补充：reused/gone 不轮询、延迟退出�
       expect(res).toEqual([
         { pid: 11, ok: true, status: 'reused' },
         { pid: 22, ok: true, status: 'kill', killed: 1 },
-        { pid: 33, ok: false, status: 'kill', error: '仍存活', killed: 1 },
+        { pid: 33, ok: false, status: 'kill', error: '仍存活', killed: 0 },
       ]);
       expect(isAlive.mock.calls.some(([pid]) => pid === 11)).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('仍存活超时从 killed 中扣减目标自身：单目标归 0、树杀已杀子进程但根仍存活时减 1（Triage #5）', async () => {
+    vi.useFakeTimers();
+    try {
+      const json = JSON.stringify({
+        states: [
+          { pid: 11, status: 'kill' },
+          { pid: 22, status: 'kill' },
+        ],
+        kills: [
+          { root: 11, pid: 11, ok: true },
+          { root: 22, pid: 22, ok: true },
+          { root: 22, pid: 201, ok: true },
+        ],
+        skipped: [],
+      });
+      const k = createTaskKillKiller({
+        run: async () => ({ code: 0, stdout: json, stderr: '' }),
+        shell: () => 'powershell.exe',
+        isAlive: () => true,
+        exitWaitMs: 200,
+      });
+      const p = k(T);
+      await vi.advanceTimersByTimeAsync(300);
+      expect(await p).toEqual([
+        { pid: 11, ok: false, status: 'kill', error: '仍存活', killed: 0 },
+        { pid: 22, ok: false, status: 'kill', error: '仍存活', killed: 1 },
+      ]);
     } finally {
       vi.useRealTimers();
     }

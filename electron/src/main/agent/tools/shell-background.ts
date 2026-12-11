@@ -242,7 +242,7 @@ export function killProcessGroupSync(
       runSync('taskkill', buildKillTreeArgs(pid), {
         stdio: 'ignore',
         windowsHide: true,
-        timeout: Math.max(1, timeoutMs),
+        timeout: Number.isFinite(timeoutMs) ? Math.max(1, timeoutMs) : 1,
       });
     } catch {
       // taskkill 失败或目标已退出，收尾路径静默忽略

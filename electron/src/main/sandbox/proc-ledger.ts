@@ -8,7 +8,8 @@
 // 向前兼容：旧格式 RootRecord 缺 spawnCalledAt（字段为 undefined）归一为 null；其余字段缺失或类型不对
 // 视为非法条目跳过（不把脏值静默降级为 null/false，避免放宽归属时间边界或丢失保留态）。
 //
-// 模块边界：主进程专属，不得进入 runtime 子进程的静态 import 图；对 win-process-ownership 仅做类型导入。
+// 模块边界：主进程专属：零 electron 依赖、零顶层副作用，不被 agent/tools/ 子进程工具模块直接导入；
+// 对 win-process-ownership 仅做类型导入。
 
 import { getDb } from '../storage/db';
 import { logger } from '../logger';

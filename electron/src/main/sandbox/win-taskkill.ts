@@ -13,7 +13,7 @@
 // 逐跳要求子进程启动不早于父进程减 50ms 时钟余量。之后仅对确实动手（status === 'kill'）且脚本
 // 报告成功的目标轮询 isAlive 确认退出；gone 与 reused（pid 正归别人活着）绝不轮询 isAlive。
 //
-// 模块边界：主进程专属，不得进入 runtime 子进程的静态 import 图。
+// 模块边界：主进程专属：零 electron 依赖、零顶层副作用，不被 agent/tools/ 子进程工具模块直接导入。
 
 import { buildWindowsCommandLine } from './windows';
 import type { SnapshotRunner } from './win-process-view';
@@ -112,7 +112,7 @@ $start = @{}
 $gp = @(Get-Process -ErrorAction SilentlyContinue)
 if ($gp.Count -eq 0) { throw 'Get-Process 没有返回任何进程' }
 foreach ($p in $gp) {
-  try { $start[([long]$p.Id)] = ([DateTimeOffset]$p.StartTime).ToUnixTimeMilliseconds() } catch {}
+  try { $st = $p.StartTime; if ($null -ne $st) { $start[([long]$p.Id)] = ([DateTimeOffset]$st).ToUnixTimeMilliseconds() } } catch {}
 }
 $children = @{}
 foreach ($c in Get-CimInstance Win32_Process) {
@@ -143,6 +143,15 @@ while ($queue.Count -gt 0) {
     & taskkill.exe /PID $n.pid /F 2>&1 | Out-Null
     if ($LASTEXITCODE -ne 0) { $err = "exit $LASTEXITCODE" }
   } catch { $err = $_.Exception.Message }
+  if ($null -ne $err) {
+    $alive = Get-Process -Id $n.pid -ErrorAction SilentlyContinue
+    if ($null -eq $alive) { $err = $null }
+    else {
+      $aliveStart = $null
+      try { $st = $alive.StartTime; if ($null -ne $st) { $aliveStart = ([DateTimeOffset]$st).ToUnixTimeMilliseconds() } } catch {}
+      if ($null -ne $aliveStart -and [long]$aliveStart -ne [long]$n.start) { $err = $null }
+    }
+  }
   [void]$kills.Add([ordered]@{ root = $n.root; pid = $n.pid; ok = ($null -eq $err); error = $err })
   $kids = $children[$n.pid]
   if ($null -ne $kids) {
@@ -384,11 +393,16 @@ export function createTaskKillKiller(deps: {
       }
     }
 
-    // 超过等待上限仍存活的目标改记失败（不算已回收）
+    // 超过等待上限仍存活的目标改记失败（不算已回收），并从 killed 中扣减未退出的该目标自身
     for (const idx of waiting) {
       const outcome = outcomes[idx];
       if (outcome !== undefined) {
-        outcomes[idx] = { ...outcome, ok: false, error: '仍存活' };
+        outcomes[idx] = {
+          ...outcome,
+          ok: false,
+          error: '仍存活',
+          killed: Math.max(0, (outcome.killed ?? 1) - 1),
+        };
       }
     }
 

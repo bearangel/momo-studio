@@ -8,10 +8,13 @@
 //   - killProcessGroupSync：非正整数直接返回；POSIX 上同步杀真实 detached 进程组
 
 import { spawn, type spawnSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createDisconnectHandler,
   DISCONNECT_CLEANUP_BUDGET_MS,
+  filterLiveBgForDisconnect,
 } from '../../src/main/agent/tools/disconnect-exit';
 import {
   findBgCommand,
@@ -101,7 +104,7 @@ describe('createDisconnectHandler（主进程没了）', () => {
     expect(exit).toHaveBeenCalledWith(0);
   });
 
-  it('剩余预算随已耗时递减并在精确边界停止（耗时 BUDGET-1 仍杀，耗时 BUDGET 停止）', () => {
+  it('剩余预算随已耗时递减并在精确边界停止（耗时 BUDGET-1 仍杀，耗时 BUDGET 停止），且逐次透传剩余预算给 killByPid（I6）', () => {
     let t = 1000;
     const costs = new Map<number, number>([
       [1, 1500],
@@ -109,7 +112,7 @@ describe('createDisconnectHandler（主进程没了）', () => {
       [3, 1],
       [4, 100],
     ]);
-    const killByPid = vi.fn((pid: number) => {
+    const killByPid = vi.fn((pid: number, _remainingMs?: number) => {
       t += costs.get(pid) ?? 0;
     });
     const exit = vi.fn();
@@ -120,7 +123,11 @@ describe('createDisconnectHandler（主进程没了）', () => {
       now: () => t,
     })();
     // 第 3 条开始前耗时为 BUDGET - 1（剩余 1ms）应放行；第 4 条开始前耗时恰好等于 BUDGET 应停止
-    expect(killByPid.mock.calls.map((c) => c[0])).toEqual([1, 2, 3]);
+    expect(killByPid.mock.calls).toEqual([
+      [1, DISCONNECT_CLEANUP_BUDGET_MS],
+      [2, DISCONNECT_CLEANUP_BUDGET_MS - 1500],
+      [3, 1],
+    ]);
     expect(exit).toHaveBeenCalledWith(0);
   });
 
@@ -141,6 +148,33 @@ describe('createDisconnectHandler（主进程没了）', () => {
     handle();
     expect(killByPid.mock.calls.map((c) => c[0])).toEqual([42]);
     expect(exit).toHaveBeenCalledWith(0);
+  });
+});
+
+describe('filterLiveBgForDisconnect（I6：防止 disconnect 盲杀已退出 PID）', () => {
+  const sample = [
+    { pgid: 101, status: 'running' as const },
+    { pgid: 102, status: 'shell-exited' as const },
+    { pgid: 103, status: 'ended' as const },
+    { pgid: null, status: 'running' as const },
+  ];
+
+  it('Windows 上同时排除 ended 与 shell-exited（shell 退出后无进程组，避免 PID 复用误杀）', () => {
+    expect(filterLiveBgForDisconnect(sample, 'win32').map((c) => c.pgid)).toEqual([101, null]);
+  });
+
+  it('POSIX（darwin / linux）仅排除 ended，保留 shell-exited（进程组内后代仍可安全收尾）', () => {
+    expect(filterLiveBgForDisconnect(sample, 'darwin').map((c) => c.pgid)).toEqual([101, 102, null]);
+    expect(filterLiveBgForDisconnect(sample, 'linux').map((c) => c.pgid)).toEqual([101, 102, null]);
+  });
+
+  it('runtime-entry.ts 接线锁：disconnect 经 filterLiveBgForDisconnect 过滤并透传 remainingMs', () => {
+    const code = fs
+      .readFileSync(path.resolve(__dirname, '../../src/main/agent/runtime-entry.ts'), 'utf8')
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .replace(/(^|[^:])\/\/[^\n]*/g, '$1');
+    expect(code).toContain('filterLiveBgForDisconnect(listAllBgCommands())');
+    expect(code).toContain('killProcessGroupSync(pid, remainingMs ?? DISCONNECT_CLEANUP_BUDGET_MS)');
   });
 });
 
@@ -268,10 +302,20 @@ describe('killProcessGroupSync', () => {
       platform: 'win32',
       spawnSyncFn,
     });
+    killProcessGroupSync(4324, Number.NaN, {
+      platform: 'win32',
+      spawnSyncFn,
+    });
+    killProcessGroupSync(4325, Number.POSITIVE_INFINITY, {
+      platform: 'win32',
+      spawnSyncFn,
+    });
 
     expect(calls).toEqual([
       ['taskkill', ['/PID', '4321', '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 3000 }],
       ['taskkill', ['/PID', '4322', '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 1 }],
+      ['taskkill', ['/PID', '4324', '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 1 }],
+      ['taskkill', ['/PID', '4325', '/T', '/F'], { stdio: 'ignore', windowsHide: true, timeout: 1 }],
     ]);
 
     const throwingSpawn = vi.fn(() => {

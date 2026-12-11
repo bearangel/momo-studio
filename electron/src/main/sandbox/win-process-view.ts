@@ -20,8 +20,8 @@
 //     ——V8 的 JSON.parse 报错自带输入片段，它的 message 同样不能带出去
 //
 // 平台分叉：本模块不读 process.platform。用哪个 PowerShell 由调用方经 shell 注入
-// （沿用 getSandboxState().windowsShell：pwsh 优先、回退 powershell.exe）；主进程专属，
-// 不得进入 runtime 子进程的静态 import 图。
+// （沿用 getSandboxState().windowsShell：pwsh 优先、回退 powershell.exe）；主进程专属：
+// 零 electron 依赖、零顶层副作用，不被 agent/tools/ 子进程工具模块直接导入。
 import { execFile } from 'node:child_process';
 import { logger } from '../logger';
 import { buildWindowsCommandLine } from './windows';
@@ -116,7 +116,7 @@ $startMs = @{}
 $gp = @(Get-Process -ErrorAction SilentlyContinue)
 if ($gp.Count -eq 0) { throw 'Get-Process 没有返回任何进程' }
 foreach ($p in $gp) {
-  try { $startMs[([long]$p.Id)] = ([DateTimeOffset]$p.StartTime).ToUnixTimeMilliseconds() } catch { }
+  try { $st = $p.StartTime; if ($null -ne $st) { $startMs[([long]$p.Id)] = ([DateTimeOffset]$st).ToUnixTimeMilliseconds() } } catch { }
 }
 $processes = @(foreach ($c in Get-CimInstance Win32_Process) {
   [ordered]@{ pid = [long]$c.ProcessId; ppid = [long]$c.ParentProcessId; name = [string]$c.Name; cmd = [string]$c.CommandLine; start = $startMs[([long]$c.ProcessId)] }
@@ -136,7 +136,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-/** 非负整数（pid、端口号）；别的类型、非整数、负数都返回 null */
+/** 非负安全整数（pid、端口号、非负毫秒时间戳）；别的类型、非整数、负数、超出安全整数都返回 null */
 function asNonNegInt(value: unknown): number | null {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
@@ -151,7 +151,7 @@ function parseError(reason: string): WinSnapshotError {
   return new WinSnapshotError('parse', `Windows 进程快照解析失败：${reason}`);
 }
 
-/** 一行进程；任一字段类型不对返回 null（整行跳过）。start 缺省或为 null 表示取不到 */
+/** 一行进程；任一字段类型不对返回 null（整行跳过）。start 缺省或为 null 表示取不到，其余须为非负安全整数 */
 function parseRow(item: unknown): WinProcessRow | null {
   if (!isRecord(item)) return null;
   const pid = asNonNegInt(item.pid);
@@ -159,8 +159,14 @@ function parseRow(item: unknown): WinProcessRow | null {
   if (pid === null || ppid === null) return null;
   if (typeof item.name !== 'string' || typeof item.cmd !== 'string') return null;
   const start = item.start;
-  if (start !== null && start !== undefined && !(typeof start === 'number' && Number.isFinite(start))) return null;
-  return { pid, ppid, startMs: typeof start === 'number' ? start : null, name: item.name, command: item.cmd };
+  let startMs: number | null;
+  if (start === null || start === undefined) {
+    startMs = null;
+  } else {
+    startMs = asNonNegInt(start);
+    if (startMs === null) return null;
+  }
+  return { pid, ppid, startMs, name: item.name, command: item.cmd };
 }
 
 /**

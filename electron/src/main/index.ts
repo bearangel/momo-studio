@@ -402,8 +402,15 @@ if (!app.requestSingleInstanceLock()) {
       },
       quit: () => app.quit(),
       exitNow: () => {
-        closeFileIoForQuit();
-        app.exit(0);
+        try {
+          closeFileIoForQuit();
+        } catch (err) {
+          logger.warn('超预算退出前关闭文件 IO 失败（继续强退）', {
+            error: err instanceof Error ? err.message : String(err),
+          });
+        } finally {
+          app.exit(0);
+        }
       },
     }),
   );

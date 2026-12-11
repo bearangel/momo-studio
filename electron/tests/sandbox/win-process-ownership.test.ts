@@ -625,6 +625,23 @@ describe('attribute（补充：空输入、每条规则的边界、余量改单�
     expect(a.members.has(K(700, 1000))).toBe(false);
     expect([...a.rootOf.keys()].sort((x, y) => x - y)).toEqual([100, 200, 500, 800, 900]);
   });
+
+  it('R-P6 / Triage #4：同一 (pid, startMs) 出现指向不同根的矛盾观测项时置为争议，不按后写覆盖且阻止其他根认领（与次序无关）', () => {
+    // 500 的观测项同时指向根 100:1000 与 200:1000；即使 100 是活根且 500 挂在 100 下，也不得认给任何一方，且争议沿 500 -> 600 传播
+    const s = snap(9000, [row(100, 1, 1000), row(500, 100, 1200), row(600, 500, 1300)]);
+    const oA = obs(500, 100, 1200, 100, 1000);
+    const oB = obs(500, 100, 1200, 200, 1000);
+    for (const pair of [[oA, oB], [oB, oA]]) {
+      const a = attribute(s, [root(100, 1000), root(200, 1000, { streamSessionId: 's2' })], pair);
+      expect(a.rootOf.get(100)).toBe(K(100, 1000));
+      expect(a.rootOf.has(500)).toBe(false);
+      expect(a.rootOf.has(600)).toBe(false);
+    }
+    // 指向同一个根的重复观测项不是冲突，照常归该根
+    const dup = attribute(s, [root(100, 1000)], [oA, { ...oA, lastSeenAt: 5000 }]);
+    expect(dup.rootOf.get(500)).toBe(K(100, 1000));
+    expect(dup.rootOf.get(600)).toBe(K(100, 1000));
+  });
 });
 
 describe('pickKillTargets（补充：并集、边界与升序）', () => {
@@ -1188,7 +1205,7 @@ describe('OwnershipEngine（补充：根操作、并发乱序快照、结算边�
     expect(deps.ledger.load()).toEqual({ version: 1, roots: [], observed: [] });
   });
 
-  it('reapRound：全局清扫（quit / boot）期间取消既有防抖计时器，且新 reapRound 为 no-op；结束后恢复', async () => {
+  it('reapRound：退出清扫（quit）期间取消既有防抖计时器，且新 reapRound 为 no-op；结束后恢复', async () => {
     vi.useFakeTimers();
     try {
       let releaseQuit!: (s: WinSnapshot) => void;
@@ -1279,6 +1296,70 @@ describe('OwnershipEngine（补充：根操作、并发乱序快照、结算边�
     const rEmpty = await e.killRoots([K(999, 1)]);
     expect(rEmpty).toEqual({ targets: [], outcomes: [] });
     expect(kill).toHaveBeenCalledTimes(2);
+  });
+
+  it('I1 精确 RootKey 方法：setKeptByKey / forgetRootByKey / hasRootKey / markExitedInStream 在同 PID 双根下互不干扰', () => {
+    const { deps, store } = mkDeps(snap(9000, []));
+    store.ledger = {
+      version: 1,
+      roots: [
+        root(100, 1000, { streamSessionId: 's1' }),
+        root(100, 2000, { streamSessionId: 's1', exitedAt: 2200 }),
+        root(100, 3000, { streamSessionId: 's2' }),
+      ],
+      observed: [
+        obs(500, 100, 1200, 100, 1000),
+        obs(600, 100, 3200, 100, 3000),
+      ],
+    };
+    const e = new OwnershipEngine(deps);
+
+    expect(e.hasRootKey(K(100, 1000))).toBe(true);
+    expect(e.hasRootKey(K(100, 9999))).toBe(false);
+
+    // setKeptByKey 精准命中旧根 100:1000，不碰新根 100:3000；未知键返回 false
+    expect(e.setKeptByKey(K(100, 1000), true)).toBe(true);
+    expect(e.setKeptByKey(K(100, 9999), true)).toBe(false);
+    expect(e.rootsOfStream('s1').find((r) => r.spawnedAt === 1000)?.kept).toBe(true);
+    expect(e.rootsOfStream('s2')[0]?.kept).toBe(false);
+
+    // markExitedInStream：s1 优先匹配 exitedAt === null 的根（100:1000），不碰 s2 的 100:3000
+    expect(e.markExitedInStream('s1', 100, 1500)).toBe(true);
+    expect(e.rootsOfStream('s1').find((r) => r.spawnedAt === 1000)?.exitedAt).toBe(1500);
+    expect(e.rootsOfStream('s1').find((r) => r.spawnedAt === 2000)?.exitedAt).toBe(2200);
+    expect(e.rootsOfStream('s2')[0]?.exitedAt).toBeNull();
+
+    // s1 所有同 PID 根都已退出后再收退出事件：回退匹配该流最新根（100:2000），仍不碰 s2
+    expect(e.markExitedInStream('s1', 100, 2500)).toBe(true);
+    expect(e.rootsOfStream('s1').find((r) => r.spawnedAt === 2000)?.exitedAt).toBe(2500);
+    expect(e.rootsOfStream('s2')[0]?.exitedAt).toBeNull();
+    expect(e.markExitedInStream('s-missing', 100, 9999)).toBe(false);
+
+    // forgetRootByKey 只删旧根 100:1000 及其观测项 500，s2 的 100:3000 与观测项 600 完好
+    e.forgetRootByKey(K(100, 1000));
+    expect(e.hasRootKey(K(100, 1000))).toBe(false);
+    expect(e.hasRootKey(K(100, 3000))).toBe(true);
+    expect(deps.ledger.load().observed.map((o) => o.pid)).toEqual([600]);
+  });
+
+  it('I4 killRootsWithSnapshot：并发刷新改写 this.last 后，仍严格按调用方传入快照与归属击杀', async () => {
+    const snap1 = snap(9000, [row(500, 100, 1200)]);
+    const snap2 = snap(10000, [row(500, 100, 9999)]); // 同 PID 已换启动时刻
+    const { deps, kill } = mkDeps(snap1);
+    vi.spyOn(deps.view, 'snapshot')
+      .mockResolvedValueOnce(snap1)
+      .mockResolvedValueOnce(snap2);
+    const e = new OwnershipEngine(deps);
+    e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+    e.markExited(100, 1500);
+
+    const first = await e.refresh();
+    // 并发刷新覆盖引擎 this.last 为 snap2
+    await e.refresh({ fresh: true });
+
+    const res = await e.killRootsWithSnapshot([K(100, 1000)], first.snapshot, first.attribution);
+    expect(res.targets).toEqual([{ pid: 500, startMs: 1200 }]);
+    expect(kill).toHaveBeenCalledWith([{ pid: 500, startMs: 1200 }]);
   });
 
   it('reapRound：防抖期内或快照在途期间某根被 setKept(true) 保留，均不误杀该根', async () => {
@@ -1391,6 +1472,46 @@ describe('OwnershipEngine（补充：根操作、并发乱序快照、结算边�
       K(200, 9500),
       K(300, 8500),
     ]);
+  });
+
+  it('I5：boot 快照在途期间新回合触发的 reapRound 不被丢弃，防抖到点后正常回收新回合未保留根', async () => {
+    vi.useFakeTimers();
+    try {
+      let releaseBootSnap!: (s: WinSnapshot) => void;
+      const bootSnapGate = new Promise<WinSnapshot>((r) => { releaseBootSnap = r; });
+      const { deps, kill, logs, store } = mkDeps(snap(9000, []));
+      store.ledger = {
+        version: 1,
+        roots: [root(100, 1000, { exitedAt: 1500, streamSessionId: 's-old' })],
+        observed: [],
+      };
+      vi.spyOn(deps.view, 'snapshot')
+        .mockReturnValueOnce(bootSnapGate)
+        .mockResolvedValue(snap(9900, [row(500, 100, 1200), row(200, 1, 9500)]));
+
+      const e = new OwnershipEngine({ ...deps, reapDebounceMs: 100 });
+      const pBoot = e.sweep('boot');
+
+      // boot 在途期间新回合起进程并立刻结束，触发 reapRound
+      e.register({ pid: 200, spawnedAt: 9500, streamSessionId: 's-new' });
+      e.reapRound('s-new');
+
+      // 防抖到期，reapRound 不应被 boot 丢弃——会复用/发起快照并回收 200
+      await vi.advanceTimersByTimeAsync(150);
+
+      releaseBootSnap(snap(9000, [row(500, 100, 1200)]));
+      await pBoot;
+      // 等 round-end 的二次 fresh 快照与击杀完成
+      await vi.advanceTimersByTimeAsync(50);
+
+      expect(logs.some((l) => l.meta.reason === 'boot')).toBe(true);
+      expect(logs.some((l) => l.meta.reason === 'round-end')).toBe(true);
+      const killedPids = kill.mock.calls.flatMap(([ts]) => ts.map((t) => t.pid)).sort((a, b) => a - b);
+      expect(killedPids).toEqual([200, 500]);
+      expect(deps.ledger.load().roots).toEqual([]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('R-P11 回归（两拍 quit 清扫）：第一拍顶端目标 gone 覆盖活后代 → killed: 0 且保留根与观测项；第二拍凭 O4 精准补杀后代 → 台账清空', async () => {
