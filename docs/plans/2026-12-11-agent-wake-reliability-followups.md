@@ -150,7 +150,7 @@ Expected: 全绿；单跑预算文件时输出里不再有 `MCP slow` / `MCP a �
 
 **Interfaces:**
 - Consumes: `router-human-answer.test.ts` 既有夹具 `leaderBusyWithStream` / `leaderRoundEnded` / `idle` / `flushWake` / `pm`；`cycle-inject.test.ts` 既有 `setupLane` / `sessChatId` / `INJECT_DEBOUNCE_MS`
-- 两条新 import：`router-human-answer.test.ts` 加 `import { logger } from '../../src/main/logger';`
+- 新增 import：`router-human-answer.test.ts` 加 `import { logger } from '../../src/main/logger';`
 
 本任务全部是落地即绿的新增锁：每条都按 Global Constraints 做变异验证（整文件运行里新用例红、旧用例绿）。
 
@@ -241,21 +241,23 @@ it('B15 叫起失败：只 warn 留痕、不产生未处理拒绝，排队项已
   leaderBusyWithStream('s-live');
   await svc.routeHumanAnswer({ sessionId: sess1, assignmentId: 'inst-pm', body: '【人工答复】批准' });
   const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
-  const routeSpy = vi.spyOn(svc, 'routeUserChat').mockRejectedValue(new Error('boom'));
+  // 故障注入落在进程边界（runner 的 executeTask 拒绝）——真实的叫起失败从这里上抛
+  pm.executeTask.mockRejectedValueOnce(new Error('boom'));
   idle(sess1);
   await flushWake();
   expect(warnSpy).toHaveBeenCalledWith(
     '人工答复叫起失败（答复行已落库）',
     expect.objectContaining({ sessionId: sess1, error: 'boom' }),
   );
-  expect(pm.executeTask).not.toHaveBeenCalled();
+  expect(pm.executeTask).toHaveBeenCalledTimes(1);
   expect(__pendingHumanAnswersForTest().size).toBe(0);
-  routeSpy.mockRestore();
   warnSpy.mockRestore();
 });
 ```
 
 变异①：删掉 flush 里叫起后面的整段 `.catch(...)`（运行因未处理拒绝判红）。变异②：`.catch` 里改成 `logger.error(...)`。
+
+（2026-12-11 修订：初稿把故障注入打在 `svc.routeUserChat` 上——被测对象自己的方法，不在进程边界，只证明了「`routeUserChat` 拒绝时会 warn」；改到 runner 边界后锁的才是真实的叫起失败路径。）
 
 - [ ] **Step 6: `cycle-inject.test.ts` 的 `stop()` 接线锁**
 
