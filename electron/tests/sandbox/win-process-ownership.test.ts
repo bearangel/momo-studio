@@ -256,7 +256,8 @@ describe('attribute（补充：空输入与每条规则的边界）', () => {
   });
 
   it('根自己的那一行先于「它是别人的子进程」：嵌套的根各归各的，闭包不串', () => {
-    // 根乙（pid 500）的父进程是根甲。生产里 shell 都由 runtime 子进程直接拉起、不会嵌套，这里锁的是次序
+    // 根乙（pid 500）的父进程是根甲。生产里 shell 都由 runtime 子进程直接拉起、不会真的嵌套；
+    // 但旧根的 pid 被复用成 runtime 子进程的 pid 时就是这副形状——这里锁的是认领的次序
     const s = snap(0, [row(100, 1, 1000), row(500, 100, 1100), row(600, 500, 1200)]);
     const a = attribute(s, [root(100, 1000), root(500, 1100, { streamSessionId: 's2' })], []);
     expect(a.members.get(K(100, 1000))?.sort()).toEqual([100]);

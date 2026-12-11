@@ -67,7 +67,10 @@ export function rootKeyOf(pid: number, spawnedAt: number): RootKey {
   return `${pid}:${spawnedAt}`;
 }
 
-/** 身份核对的时间容差（毫秒）：吸收「spawn 之后才取 Date.now()」的延迟与时钟粒度（设计 D14） */
+/**
+ * 身份核对的时间容差（毫秒）。spawnedAt 是 spawn 之后才取的 Date.now()，与进程实际的启动时刻
+ * 有偏差，核对时留出这段余量；取值与「不设宽限窗」见设计 D14。
+ */
 export const IDENTITY_TOLERANCE_MS = 2000;
 
 /** 一次归属判定的结果：每个进程属于哪个根、每个根名下有哪些进程 */
