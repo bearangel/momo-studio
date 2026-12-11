@@ -14,7 +14,7 @@
 // emitChildIpcMessage 下行投递、__resetMcpDiscoveryStateForTest /
 // __setMcpDiscoveryClockForTest。预算的流逝用 Date.now（不注入时钟——注入
 // 时钟只管退避表）；B1 / B5 / B6 / B7 用 fake timers 让时钟与到点严格同步
-// （真钟下零裕量或要实等 30s，见用例内注释），B2–B4 走真实可等的小预算。
+// （真钟下零裕量或要实等 30s，见 B1 用例内注释），B2–B4 走真实可等的小预算。
 // process.stderr.write 在 beforeEach 静音（发现失败会真实写 stderr，测试
 // 输出保持干净），afterEach 还原——写法同 mcp-turn-start-refresh.test.ts。
 

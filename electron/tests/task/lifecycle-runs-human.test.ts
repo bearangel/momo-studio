@@ -266,6 +266,7 @@ describe('2) answerHuman：answered + in_progress + 系统注入 + 投递', () =
     // Task 4（2026-12-10）：投递走 routeHumanAnswer——忙时排队 / 空闲边沿叫起
     // 取代 steer（旧路径把答复注进一个即将结束的回合）；分流本体由
     // router-human-answer 既有测试覆盖。载荷含且只含这四个字段——精确对象断言
+    // 锁四个字段的值，紧随其后的键集断言锁「只含」
     expect(routeHumanAnswerMock).toHaveBeenCalledWith({
       sessionId: hitlSessionId,
       assignmentId: 'inst-leader',
