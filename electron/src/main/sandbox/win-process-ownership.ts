@@ -15,6 +15,11 @@
 //   O5 退出的根   退出没上报、但根曾被快照见到：[S.spawnedAt − T, S.lastSeenAt + T]
 //   O6 其余       一律不属于——startMs 缺失、任一时间条件不满足、两个根的规则同时命中同一行
 //
+// 前提（设计 §5.4、附录 A 的 R-P7）：一个根只参与「开拍不早于它登记」的快照的判定（takenAt ≥ S.spawnedAt）。
+// 在途快照会被后来的触发点共用；开拍早于登记时，快照里的进程表可能拍在根进程存在之前，同 pid 的
+// 那一行是上一位持有者——这时按位置认的规则（O1、O2 链、O3 / O5 的直接子进程窗口）一条都不认。
+// O4 不在其中：身份记录凭 pid 加启动时刻认进程，不靠位置。
+//
 // 两个余量各管一个方向（设计 §5.4、附录 A 的 R-P5），没有宽限窗：
 //   - 容差 T 只用在「计量时刻晚于真实时刻」的一侧——进程创建早于 spawn() 返回（最多早 T）；
 //     快照开拍早于真正查到进程（O5 的上侧）
@@ -27,8 +32,8 @@
 // 复用，那个进程（和它的子进程）的创建时刻落在上界之外。没有任何规则拿「现在谁占着这个 pid」
 // 去放宽上界；机器重启之后所有上界都在过去，旧台账里的根自然什么都认不到。
 //
-// 时刻口径：snapshot.takenAt 是开拍时刻，只被当作「最近一次见到」写进 lastSeenAt——它是 O5
-// 的上界，取早只会收紧上界；没有「到期」类规则。
+// 时刻口径：snapshot.takenAt 是开拍时刻——既当作「最近一次见到」写进 lastSeenAt（它是 O5 的上界，
+// 取早只会收紧上界），也是归属前提的门槛（上面的 R-P7）；没有「到期」类规则。
 //
 // 模块边界：主进程专属（与 win-process-view 同一条约束），不得进入 runtime 子进程的静态
 // import 图；对 win-process-view 只有类型依赖。
@@ -104,8 +109,10 @@ function hasStartTime(row: WinProcessRow): row is DatedRow {
   return row.startMs !== null;
 }
 
-/** 快照索引：带启动时刻的行，以及按父 pid 归并的子进程 */
+/** 快照索引：开拍时刻、带启动时刻的行，以及按父 pid 归并的子进程 */
 interface RowIndex {
+  /** 开拍时刻——归属前提的门槛（见 participatesIn） */
+  takenAt: number;
   rows: Map<number, DatedRow>;
   /** 父 pid → 子进程 */
   children: Map<number, DatedRow[]>;
@@ -121,7 +128,16 @@ function indexRows(snapshot: WinSnapshot): RowIndex {
     if (siblings === undefined) children.set(row.ppid, [row]);
     else siblings.push(row);
   }
-  return { rows, children };
+  return { takenAt: snapshot.takenAt, rows, children };
+}
+
+/**
+ * 归属前提（设计 §5.4、附录 A 的 R-P7）：根只参与「开拍不早于它登记」的快照的判定。
+ * 在途快照会被后来的触发点共用——开拍早于登记时，快照里的进程表可能拍在根进程存在之前，
+ * 同 pid 的那一行是上一位持有者，按位置认的规则一条都不认。
+ */
+function participatesIn(index: RowIndex, root: RootRecord): boolean {
+  return index.takenAt >= root.spawnedAt;
 }
 
 /** 时间窗口 [lower, upper]，两端都含端点 */
@@ -202,8 +218,9 @@ function parseRootKey(key: RootKey): { pid: number; spawnedAt: number } {
 /**
  * 归属判定（设计 §5.4）：这份快照里的活进程分别属于哪个根。
  *
+ * 前提（附录 A 的 R-P7）：开拍早于登记的根不参与这一拍的判定，它的 O1、直接子进程窗口、活链扩张都不认。
  * 一个进程只归一个根，认领的次序固定：
- *   1. O4 身份记录——有记录的进程归记录里的根，并成为 O2 的起点
+ *   1. O4 身份记录——有记录的进程归记录里的根，并成为 O2 的起点（不受前提约束：身份记录不靠位置）
  *   2. O1 根自己的那一行
  *   3. 直接子进程——活根按下界，退出的根按窗口（O3 / O5）
  *   4. O2 沿活链扩张，直到认不出新进程
@@ -267,15 +284,18 @@ function attributeIndexed(
     if (key !== undefined && claim(row, key)) pending.push({ row, key });
   }
 
+  // 前提（R-P7）：开拍早于登记的根不参与这一拍的判定——它的 O1、直接子进程窗口、活链扩张都不认
+  const present = roots.filter((root) => participatesIn(index, root));
+
   // 2. O1 根自己的那一行
-  for (const root of roots) {
+  for (const root of present) {
     const row = aliveRowOf(index.rows, root);
     if (row !== null) propose(row, rootKeyOf(root.pid, root.spawnedAt));
   }
   settle();
 
   // 3. 直接子进程：活根按 O2（父进程就在快照里，只核下界），退出的根按 O3 / O5 的窗口
-  for (const root of roots) {
+  for (const root of present) {
     const hit = directChildTest(index.rows, root);
     if (hit === null) continue;
     const key = rootKeyOf(root.pid, root.spawnedAt);
@@ -321,7 +341,7 @@ export function pickKillTargets(attribution: Attribution, snapshot: WinSnapshot,
 
 /**
  * 快照刷新（设计 §5.5）——任何触发点拿到快照后都走同一步骤：
- *   1. 刷新存活：根活着才刷 lastSeenAt、不删；观测项还在快照里且启动时刻相同才留下并刷 lastSeenAt，不在的删掉
+ *   1. 刷新存活：根活着才刷 lastSeenAt、不删（开拍早于登记的根不算活着，R-P7）；观测项还在快照里且启动时刻相同才留下并刷 lastSeenAt，不在的删掉
  *   2. 归属判定
  *   3. 把新认出的活进程补进观测表——归属到哪个根就记哪个根，lastSeenAt 取快照时刻
  * 返回新数组，不改入参。
@@ -334,9 +354,9 @@ export function refresh(
   const index = indexRows(snapshot);
   const takenAt = snapshot.takenAt;
 
-  // 步骤 1：刷新存活。核对口径与判定一致——根按 O1，观测项按 O4（pid 加启动时刻精确相同）
+  // 步骤 1：刷新存活。核对口径与判定一致——根先过前提（R-P7）再按 O1，观测项按 O4（pid 加启动时刻精确相同）
   const rootsOut = roots.map((root): RootRecord =>
-    aliveRowOf(index.rows, root) !== null ? { ...root, lastSeenAt: takenAt } : { ...root },
+    participatesIn(index, root) && aliveRowOf(index.rows, root) !== null ? { ...root, lastSeenAt: takenAt } : { ...root },
   );
   const observedOut: ObservedRecord[] = [];
   for (const o of observed) {
