@@ -377,3 +377,16 @@ Expected: eslint 0 问题，typecheck 零错误。
 
 - [ ] **Step 1:** 重建 `electron/dist`（Task 1 动了 `mcp-bridge.ts`），依次跑 electron 全量与 renderer 全量，再 `typecheck` 与 `lint`；核对真实库 `state.db-wal` 修改时间未变。
 - [ ] **Step 2:** 回填 AGENTS 与设计附录；提交 `docs: 回填 agent 唤醒可靠性延后小项修复批次`。
+
+---
+
+## 执行期修订（2026-12-11）
+
+以台账 `.superpowers/sdd/2026-12-11-agent-wake-reliability-followups/progress.md` 为准，计划正文除注明处不改。落地与正文的出入：
+
+- **Task 2 的 B15**：初稿把故障注入打在被测方法 `svc.routeUserChat` 上，任务级评审判为不在进程边界；改到 runner 边界（`pm.executeTask.mockRejectedValueOnce`），断言 `executeTask` 恰好调用一次。正文 Step 5 已就地订正。
+- **Task 3 的夹具件**：成功帧不在两个 fork 文件里各写一遍，抽成共用件 `tests/agent/fake-llm-sse.ts`（预检时改）。
+- **Task 3 Step 2 第一处**：正文只要求「改精确对象」，设计附录 C.1 却说两处都加了键集断言——整分支评审判为 Important，修复波在第一处也补了键集断言。
+- **最终评审修复波**（正文不改，落地为准）：B6 的 `settled` 断言提到 `await p` 之前（钳制失效的红是断言失败而不是 15s 挂起）；B13 钉 `cycleNo`（`toMatchObject({ open: true, cycleNo })`）；B11 的三条排队项改为「带 `s-ans-1` / 带 `s-ans-2` / 不带」、期望 `s-ans-2`（分得出「倒序找最后一条带的」与「只看最后一条」）；`mcp-turn-start-refresh-fork` 的请求次数由 `toBeGreaterThan(0)` 收紧为 `toBe(1)`；`systemRows` 的 `stream_session_id` 类型改准为 `string | null`；`router-human-answer.test.ts` 文件头清单同步到 B15。
+- **入档的已知限制**：设计 §9 新增第 9 条（人工答复叫起失败后周期不闭合、界面无提示）——整分支评审「放下未判」的既有运行时行为，本批不改运行时，但写进已知限制。
+- **推迟、未做**：`cycle-inject.test.ts` 的 `stop()` 接线锁只覆盖定时器这一半（缓冲与「全部会话」没断言），另行立项；B7 对钳制类变异的红仍是挂起式。
