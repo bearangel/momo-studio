@@ -3,12 +3,14 @@
 // Windows 进程归属引擎接入 process-registry 的契约与行为测试（任务 4 起，任务 5–7 往同文件追加）。
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { WinProcessRow, WinSnapshot } from '../../src/main/sandbox/win-process-view';
 import { OwnershipEngine } from '../../src/main/sandbox/win-process-ownership';
 import {
   registerFromChildMsg,
+  reapProcessGroups,
   winEngine,
   __registeredForTest,
   __clearRegistryForTest,
@@ -173,5 +175,57 @@ describe('两端契约（源码读取型锁）', () => {
     expect(report).not.toMatch(/from\s+['"][^'"]*sandbox/);
     expect(report).not.toMatch(/from\s+['"][^'"]*win-process-ownership/);
     expect(report).not.toMatch(/from\s+['"]electron['"]/);
+  });
+});
+
+describe('reapProcessGroups（Windows 引擎在场）', () => {
+  it('登记表出清并交给引擎；不再无快照地 spawn taskkill（回归锁 R3）', () => {
+    const eng = fakeEngine();
+    __setWinEngineForTest(eng as unknown as OwnershipEngine);
+    registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's1', pgid: 42, spawnedAt: 1000 });
+    vi.mocked(spawn).mockClear();
+    reapProcessGroups('s1');
+    expect(__registeredForTest().has('s1')).toBe(false);
+    expect(eng.reapRound).toHaveBeenCalledWith('s1');
+    expect(spawn).not.toHaveBeenCalled();
+  });
+
+  it('引擎不在场时走原来的路径，登记表照样出清', () => {
+    registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's1', pgid: 42, spawnedAt: 1000 });
+    reapProcessGroups('s1');
+    expect(__registeredForTest().has('s1')).toBe(false);
+  });
+
+  it('未登记回合调用时幂等不触发引擎，且不影响已登记的其它回合', () => {
+    const eng = fakeEngine();
+    __setWinEngineForTest(eng as unknown as OwnershipEngine);
+    registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's-other', pgid: 77, spawnedAt: 1000 });
+    vi.mocked(spawn).mockClear();
+    reapProcessGroups('s-missing');
+    expect(eng.reapRound).not.toHaveBeenCalled();
+    expect(spawn).not.toHaveBeenCalled();
+    expect(__registeredForTest().get('s-other')?.has(77)).toBe(true);
+  });
+
+  it('重复调用同一回合不重复触发引擎；单回合多进程登记仅调用一次 reapRound 且不落入 POSIX kill', () => {
+    const eng = fakeEngine();
+    __setWinEngineForTest(eng as unknown as OwnershipEngine);
+    registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's1', pgid: 42, spawnedAt: 1000 });
+    registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's1', pgid: 43, spawnedAt: 1005 });
+    registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's2', pgid: 88, spawnedAt: 1010 });
+    vi.mocked(spawn).mockClear();
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation(() => true);
+    try {
+      reapProcessGroups('s1');
+      reapProcessGroups('s1');
+      expect(__registeredForTest().has('s1')).toBe(false);
+      expect(__registeredForTest().get('s2')?.has(88)).toBe(true);
+      expect(eng.reapRound).toHaveBeenCalledTimes(1);
+      expect(eng.reapRound).toHaveBeenCalledWith('s1');
+      expect(spawn).not.toHaveBeenCalled();
+      expect(killSpy).not.toHaveBeenCalled();
+    } finally {
+      killSpy.mockRestore();
+    }
   });
 });

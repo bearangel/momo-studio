@@ -70,7 +70,7 @@ export function registerProcessGroup(streamSessionId: string, pidOrPgid: number)
 }
 
 /**
- * 收割某回合登记的全部进程组（SIGKILL best-effort）。
+ * 收割某回合登记的全部进程组（Windows 交由归属引擎异步收割；POSIX 走进程组 SIGKILL best-effort）。
  * 幂等：收割后清条目；重复调用 no-op。kept 组不在此表（keep 时已移出）——
  * 天然豁免回合收割。
  */
@@ -78,12 +78,13 @@ export function reapProcessGroups(streamSessionId: string): void {
   const set = groupsByStream.get(streamSessionId);
   if (!set) return;
   groupsByStream.delete(streamSessionId);
+  const win = winEngine();
+  if (win !== null) {
+    // Windows 走归属引擎（经快照归属 + 防抖清扫，不再无快照地直接 taskkill）
+    win.reapRound(streamSessionId);
+    return;
+  }
   for (const id of set) {
-    if (process.platform === 'win32') {
-      // win32 无进程组：按 pid 树杀（与 shell-tools 超时路径同款）
-      spawn('taskkill', ['/PID', String(id), '/T', '/F'], { stdio: 'ignore' });
-      continue;
-    }
     try {
       // 探测组是否仍有成员（pgid 复用窗口缓解——空组跳过不盲杀）
       process.kill(-id, 0);
