@@ -15,7 +15,11 @@
 // Mock 纪律（momo-test-rules）：只注入进程边界（SnapshotRunner / isAlive / shell）；脚本构造、结果解析、
 // 轮询状态机全部走真实实现。
 import { describe, it, expect, vi } from 'vitest';
-import { buildKillScript, parseKillResult, createTaskKillKiller, KILL_SCRIPT_TIMEOUT_MS, EXIT_WAIT_MS } from '../../src/main/sandbox/win-taskkill';
+import {
+  buildKillScript, parseKillResult, createTaskKillKiller,
+  KILL_SCRIPT_TIMEOUT_MS, EXIT_WAIT_MS,
+  type KillTargetStatus,
+} from '../../src/main/sandbox/win-taskkill';
 import type { SnapshotRunner } from '../../src/main/sandbox/win-process-view';
 
 const T = [{ pid: 11, startMs: 1000 }, { pid: 22, startMs: 2000 }];
@@ -43,13 +47,13 @@ describe('parseKillResult', () => {
       skipped: [55],
     });
     expect(parseKillResult(json, T)).toEqual([
-      { pid: 11, ok: true },
-      { pid: 22, ok: false, error: 'exit 128', killed: 2 },
+      { pid: 11, ok: true, status: 'reused' },
+      { pid: 22, ok: false, status: 'kill', error: 'exit 128', killed: 2 },
     ]);
   });
   it('三个键只有一个元素、被折叠成对象时也认；垃圾输出抛错', () => {
     const one = JSON.stringify({ states: { pid: 11, status: 'gone' }, kills: [], skipped: [] });
-    expect(parseKillResult(one, [{ pid: 11, startMs: 1 }])).toEqual([{ pid: 11, ok: true }]);
+    expect(parseKillResult(one, [{ pid: 11, startMs: 1 }])).toEqual([{ pid: 11, ok: true, status: 'gone' }]);
     expect(() => parseKillResult('nope', T)).toThrow();
   });
 });
@@ -60,7 +64,7 @@ describe('createTaskKillKiller', () => {
   it('一次 PowerShell 调用处理全部目标：-NoProfile -NonInteractive -Command <序言 + 脚本>，带超时', async () => {
     const run = vi.fn<SnapshotRunner>().mockResolvedValue({ code: 0, stdout: okJson, stderr: '' });
     const k = createTaskKillKiller({ run, shell: () => 'powershell.exe', isAlive: () => false });
-    expect(await k([{ pid: 11, startMs: 1000 }])).toEqual([{ pid: 11, ok: true, killed: 1 }]);
+    expect(await k([{ pid: 11, startMs: 1000 }])).toEqual([{ pid: 11, ok: true, status: 'kill', killed: 1 }]);
     expect(run).toHaveBeenCalledTimes(1);
     const [shell, args, timeoutMs] = run.mock.calls[0]!;
     expect(shell).toBe('powershell.exe');
@@ -146,10 +150,13 @@ describe('buildKillScript（补充：参数校验与静态契约）', () => {
     expect(s).not.toContain('rm -rf');
   });
 
-  it('脚本包 UTF-8 序言、只用 PowerShell 5.1 语法、队列带 root、不用只读自动变量 $pid', () => {
+  it('脚本包 UTF-8 序言、只用 PowerShell 5.1 语法、队列带 root、不用只读自动变量 $pid、PS 5.1 多目标用 @((...)) 展开', () => {
     const s = buildKillScript(T);
     expect(s).toContain('$OutputEncoding = [Console]::OutputEncoding = [System.Text.Encoding]::UTF8;');
     expect(s).toContain("$ErrorActionPreference = 'Stop'");
+    // Critical #1 锁：PS 5.1 下 ConvertFrom-Json 返回包裹的 Object[]，必须用 @((...)) 展开，禁止裸 @('...' | ConvertFrom-Json)
+    expect(s).toContain("$targets = @(('[{\"pid\":11,\"startMs\":1000},{\"pid\":22,\"startMs\":2000}]' | ConvertFrom-Json))");
+    expect(s).not.toMatch(/\$targets\s*=\s*@\(\s*'[^']*'\s*\|\s*ConvertFrom-Json\s*\)/);
     expect(s).toContain('$t.startMs');
     expect(s).toContain('ToUnixTimeMilliseconds');
     expect(s).toContain('root = $n.root');
@@ -159,6 +166,9 @@ describe('buildKillScript（补充：参数校验与静态契约）', () => {
     expect(s).not.toMatch(/\?\?|\?\./);
     // $pid 是只读自动变量，不能作为赋值的左值
     expect(s).not.toMatch(/\$pid\s*=/i);
+    // 类型导出契约锁
+    const statuses: KillTargetStatus[] = ['gone', 'reused', 'kill'];
+    expect(statuses).toHaveLength(3);
   });
 });
 
@@ -174,7 +184,7 @@ describe('parseKillResult（补充：多目标归账、边界与错误不回显�
       skipped: 99,
     }) + '\r\n';
     expect(parseKillResult(folded, [{ pid: 11, startMs: 1000 }])).toEqual([
-      { pid: 11, ok: true, killed: 1 },
+      { pid: 11, ok: true, status: 'kill', killed: 1 },
     ]);
   });
 
@@ -194,8 +204,8 @@ describe('parseKillResult（补充：多目标归账、边界与错误不回显�
       skipped: [301],
     });
     expect(parseKillResult(json, T)).toEqual([
-      { pid: 11, ok: true, killed: 2 },
-      { pid: 22, ok: false, error: 'exit 1', killed: 1 },
+      { pid: 11, ok: true, status: 'kill', killed: 2 },
+      { pid: 22, ok: false, status: 'kill', error: 'exit 1', killed: 1 },
     ]);
   });
 
@@ -206,8 +216,8 @@ describe('parseKillResult（补充：多目标归账、边界与错误不回显�
       skipped: [],
     });
     expect(parseKillResult(selfOnly, T)).toEqual([
-      { pid: 11, ok: true, killed: 1 },
-      { pid: 22, ok: false, error: '拒绝访问', killed: 0 },
+      { pid: 11, ok: true, status: 'kill', killed: 1 },
+      { pid: 22, ok: false, status: 'kill', error: '拒绝访问', killed: 0 },
     ]);
 
     const ambiguousChild = JSON.stringify({
@@ -271,8 +281,8 @@ describe('createTaskKillKiller（补充：reused/gone 不轮询、延迟退出�
       isAlive,
     });
     expect(await k(T)).toEqual([
-      { pid: 11, ok: true },
-      { pid: 22, ok: true },
+      { pid: 11, ok: true, status: 'reused' },
+      { pid: 22, ok: true, status: 'gone' },
     ]);
     expect(isAlive).not.toHaveBeenCalled();
   });
@@ -305,8 +315,8 @@ describe('createTaskKillKiller（补充：reused/gone 不轮询、延迟退出�
       const p = k(T);
       await vi.advanceTimersByTimeAsync(250);
       expect(await p).toEqual([
-        { pid: 11, ok: false, error: '拒绝访问', killed: 0 },
-        { pid: 22, ok: true, killed: 1 },
+        { pid: 11, ok: false, status: 'kill', error: '拒绝访问', killed: 0 },
+        { pid: 22, ok: true, status: 'kill', killed: 1 },
       ]);
       // 11 已失败，从未被轮询
       expect(isAlive.mock.calls.every(([pid]) => pid === 22)).toBe(true);
@@ -346,9 +356,9 @@ describe('createTaskKillKiller（补充：reused/gone 不轮询、延迟退出�
       await vi.advanceTimersByTimeAsync(400);
       const res = await p;
       expect(res).toEqual([
-        { pid: 11, ok: true },
-        { pid: 22, ok: true, killed: 1 },
-        { pid: 33, ok: false, error: '仍存活', killed: 1 },
+        { pid: 11, ok: true, status: 'reused' },
+        { pid: 22, ok: true, status: 'kill', killed: 1 },
+        { pid: 33, ok: false, status: 'kill', error: '仍存活', killed: 1 },
       ]);
       expect(isAlive.mock.calls.some(([pid]) => pid === 11)).toBe(false);
     } finally {

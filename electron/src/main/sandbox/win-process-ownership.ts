@@ -759,6 +759,13 @@ export class OwnershipEngine {
         });
       }
 
+      // boot 清扫异步执行且不阻塞交互：入口冻结启动时已存在的台账根键集，
+      // 防止 PowerShell 冷启动期间用户新发起的活命令被纳入清扫并误杀（评审 Important #1）
+      const effectiveKeys =
+        reason === 'boot' && keys === undefined
+          ? initialScope.map((r) => rootKeyOf(r.pid, r.spawnedAt))
+          : keys;
+
       // 第一拍：快照失败直接返回，绝不击杀、不动台账（设计 D7）
       let refreshed: { snapshot: WinSnapshot; attribution: Attribution };
       try {
@@ -776,7 +783,7 @@ export class OwnershipEngine {
       }
 
       // 范围内有根登记晚于这张快照开拍时刻 → 再拍一张 fresh 快照（整个 sweep 至多两张）
-      const scopeAfterFirst = this.resolveScopeRoots(reason, keys);
+      const scopeAfterFirst = this.resolveScopeRoots(reason, effectiveKeys);
       if (scopeAfterFirst.some((r) => r.spawnedAt > refreshed.snapshot.takenAt)) {
         try {
           refreshed = await this.refresh({ fresh: true });
@@ -794,7 +801,7 @@ export class OwnershipEngine {
       }
 
       // 仍晚于第二次开拍的新根未参与本拍判定，留在台账不得误删
-      const scopeFinal = this.resolveScopeRoots(reason, keys);
+      const scopeFinal = this.resolveScopeRoots(reason, effectiveKeys);
       const eligibleRoots = scopeFinal.filter((r) => r.spawnedAt <= refreshed.snapshot.takenAt);
       const eligibleKeys = eligibleRoots.map((r) => rootKeyOf(r.pid, r.spawnedAt));
 
@@ -829,20 +836,26 @@ export class OwnershipEngine {
       let killed = 0;
       let failed = 0;
       let firstKillError: string | undefined;
-      const succeededTargetPids = new Set<number>();
       for (const t of targets) {
         const o = outcomeByPid.get(t.pid);
         if (o !== undefined && o.ok) {
-          succeededTargetPids.add(t.pid);
-          killed += o.killed ?? 1;
+          // gone / reused 未动手杀进程，计 0；其余沿用 o.killed ?? 1（兼容测试假击杀器省略 status/killed）
+          if (o.status !== 'gone' && o.status !== 'reused') {
+            killed += o.killed ?? 1;
+          }
         } else {
           failed += 1;
-          if (o !== undefined && o.killed !== undefined) killed += o.killed;
+          if (o !== undefined && o.status !== 'gone' && o.status !== 'reused' && o.killed !== undefined) {
+            killed += o.killed;
+          }
           if (firstKillError === undefined) firstKillError = o?.error ?? '击杀失败';
         }
       }
 
-      // 逐根按 RootKey 结算：零成员，或该根的每个成员都被已成功击杀的目标覆盖（含父子嵌套根）→ 出清
+      // 逐根按 RootKey 结算（设计附录 A R-P11）：
+      // 零成员，或该根的每个存活成员 m 都有覆盖目标 t 且 t 击杀成功（ok === true）；
+      // 当 t !== m（m 依赖 t 的树杀覆盖）且 t 的 status 为 gone / reused 时，说明顶端在快照到击杀之间
+      // 自行退出或被复用、脚本未动手杀子树，必须保留该根与观测项供下拍凭 O4 精准补杀存活后代
       const targetPidSet = new Set(targets.map((t) => t.pid));
       const clearedKeys = new Set<RootKey>();
       for (const key of eligibleKeys) {
@@ -851,9 +864,15 @@ export class OwnershipEngine {
           clearedKeys.add(key);
           continue;
         }
-        const allCleared = members.every((pid) => {
-          const cover = findCoveringTarget(pid, closure, targetPidSet, refreshed.snapshot);
-          return cover !== null && succeededTargetPids.has(cover);
+        const allCleared = members.every((m) => {
+          const cover = findCoveringTarget(m, closure, targetPidSet, refreshed.snapshot);
+          if (cover === null) return false;
+          const outcome = outcomeByPid.get(cover);
+          if (outcome === undefined || !outcome.ok) return false;
+          if (cover !== m && (outcome.status === 'gone' || outcome.status === 'reused')) {
+            return false;
+          }
+          return true;
         });
         if (allCleared) clearedKeys.add(key);
       }

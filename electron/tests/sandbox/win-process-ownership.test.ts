@@ -20,7 +20,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { runMigrations, closeDb } from '../../src/main/storage/db';
 import type { WinProcessRow, WinSnapshot } from '../../src/main/sandbox/win-process-view';
 import { loadProcLedger, type ProcLedger } from '../../src/main/sandbox/proc-ledger';
-import type { KillTarget } from '../../src/main/sandbox/win-taskkill';
+import type { KillOutcome, KillTarget } from '../../src/main/sandbox/win-taskkill';
 import {
   attribute, pickKillTargets, refresh, rootKeyOf, IDENTITY_TOLERANCE_MS, CLOCK_SLACK_MS,
   OwnershipEngine, REAP_DEBOUNCE_MS, createDefaultOwnershipEngine,
@@ -1352,6 +1352,119 @@ describe('OwnershipEngine（补充：根操作、并发乱序快照、结算边�
       'win-process-sweep',
       expect.objectContaining({ reason: 'boot', roots: 1, killed: 0, failed: 0, error: '快照挂了' }),
     );
+  });
+
+  it('boot 清扫冻结初始根键集（评审 Important #1）：快照在途期间新 register 的活根不被杀、不触发第二拍快照、且保留在台账中', async () => {
+    let releaseFirst!: (s: WinSnapshot) => void;
+    const firstGate = new Promise<WinSnapshot>((r) => { releaseFirst = r; });
+    const { deps, kill, store } = mkDeps(snap(9000, []));
+    // 上一次崩溃留下的旧根 100（已退出）
+    store.ledger = {
+      version: 1,
+      roots: [root(100, 1000, { exitedAt: 1500, streamSessionId: 's-old' })],
+      observed: [],
+    };
+    const snapSpy = vi.spyOn(deps.view, 'snapshot')
+      .mockReturnValueOnce(firstGate)
+      .mockResolvedValue(snap(9900, [row(500, 100, 1200), row(200, 1, 9500), row(300, 1, 8500)]));
+
+    const e = new OwnershipEngine(deps);
+    const pBoot = e.sweep('boot');
+
+    // boot 快照在途期间，应用已进入交互、用户发起两条新命令：
+    // 200 的 spawnedAt 晚于第一拍开拍（不冻结会触发第二拍 fresh 并被击杀）；
+    // 300 的 spawnedAt 早于第一拍开拍（不冻结会在第一拍直接被击杀）
+    e.register({ pid: 200, spawnedAt: 9500, streamSessionId: 's-new-1' });
+    e.register({ pid: 300, spawnedAt: 8500, streamSessionId: 's-new-2' });
+
+    releaseFirst(snap(9000, [row(500, 100, 1200), row(300, 1, 8500)]));
+    const r = await pBoot;
+
+    // 只能拍一次快照（不得因新登记的 200 触发第二拍）
+    expect(snapSpy).toHaveBeenCalledTimes(1);
+    // 只杀旧台账的后代 500，不碰 200 / 300
+    expect(kill).toHaveBeenCalledTimes(1);
+    expect(kill).toHaveBeenCalledWith([{ pid: 500, startMs: 1200 }]);
+    expect(r).toMatchObject({ reason: 'boot', roots: 1, attributed: 1, killed: 1, failed: 0 });
+    // 旧根 100 已出清，两条新根完整留在台账
+    expect(deps.ledger.load().roots.map((x) => K(x.pid, x.spawnedAt)).sort()).toEqual([
+      K(200, 9500),
+      K(300, 8500),
+    ]);
+  });
+
+  it('R-P11 回归（两拍 quit 清扫）：第一拍顶端目标 gone 覆盖活后代 → killed: 0 且保留根与观测项；第二拍凭 O4 精准补杀后代 → 台账清空', async () => {
+    const firstSnap = snap(9000, [row(100, 1, 1000), row(500, 100, 1200), row(600, 500, 1300)]);
+    const secondSnap = snap(12000, [row(500, 100, 1200), row(600, 500, 1300)]);
+    const { deps } = mkDeps(firstSnap);
+    vi.spyOn(deps.view, 'snapshot')
+      .mockResolvedValueOnce(firstSnap)
+      .mockResolvedValueOnce(secondSnap);
+
+    // 模拟真实击杀器：第一拍 100 在快照与击杀之间自行退出（gone），第二拍击杀 500 及其子进程 600（kill, killed: 2）
+    const kill = vi.fn(async (targets: readonly KillTarget[]): Promise<KillOutcome[]> => {
+      if (targets.length === 1 && targets[0]?.pid === 100) {
+        return [{ pid: 100, ok: true, status: 'gone' }];
+      }
+      if (targets.length === 1 && targets[0]?.pid === 500) {
+        return [{ pid: 500, ok: true, status: 'kill', killed: 2 }];
+      }
+      return targets.map((t) => ({ pid: t.pid, ok: false, error: 'unexpected target' }));
+    });
+    deps.kill = kill;
+
+    const e = new OwnershipEngine(deps);
+    e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+
+    // 第一拍：只向 kill 传顶端 100，脚本报 gone 未动子树 → killed: 0，根 100 与观测项 [500, 600] 留在台账
+    const r1 = await e.sweep('quit');
+    expect(kill).toHaveBeenNthCalledWith(1, [{ pid: 100, startMs: 1000 }]);
+    expect(r1).toMatchObject({ reason: 'quit', roots: 1, attributed: 3, killed: 0, failed: 0 });
+    const afterFirst = deps.ledger.load();
+    expect(afterFirst.roots.map((x) => x.pid)).toEqual([100]);
+    expect(afterFirst.observed.map((o) => o.pid).sort()).toEqual([100, 500, 600]);
+
+    // 第二拍（如 winSweepTwice 复核）：100 已不在，凭 O4 认出 500 → 600，只杀 500 并清空台账
+    const r2 = await e.sweep('quit');
+    expect(kill).toHaveBeenNthCalledWith(2, [{ pid: 500, startMs: 1200 }]);
+    expect(r2).toMatchObject({ reason: 'quit', roots: 1, attributed: 2, killed: 2, failed: 0 });
+    expect(deps.ledger.load()).toEqual({ version: 1, roots: [], observed: [] });
+  });
+
+  it('R-P11：顶端目标 reused 覆盖活后代同样保留根与观测项、killed 计 0', async () => {
+    const s = snap(9000, [row(100, 1, 1000), row(500, 100, 1200), row(600, 500, 1300)]);
+    const { deps } = mkDeps(s);
+    const kill = vi.fn(async (targets: readonly KillTarget[]): Promise<KillOutcome[]> =>
+      targets.map((t) => ({ pid: t.pid, ok: true, status: 'reused' })),
+    );
+    deps.kill = kill;
+
+    const e = new OwnershipEngine(deps);
+    e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+
+    const r = await e.sweep('quit');
+    expect(kill).toHaveBeenCalledWith([{ pid: 100, startMs: 1000 }]);
+    expect(r).toMatchObject({ reason: 'quit', roots: 1, attributed: 3, killed: 0, failed: 0 });
+    expect(deps.ledger.load().roots.map((x) => x.pid)).toEqual([100]);
+    expect(deps.ledger.load().observed.map((o) => o.pid).sort()).toEqual([100, 500, 600]);
+  });
+
+  it('R-P11：单节点无活后代 gone / reused 正常出清台账且 killed 计 0', async () => {
+    const s = snap(9000, [row(100, 1, 1000), row(200, 1, 2000)]);
+    const { deps } = mkDeps(s);
+    const kill = vi.fn(async (targets: readonly KillTarget[]): Promise<KillOutcome[]> =>
+      targets.map((t) => ({ pid: t.pid, ok: true, status: t.pid === 100 ? 'gone' : 'reused' })),
+    );
+    deps.kill = kill;
+
+    const e = new OwnershipEngine(deps);
+    e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+    e.register({ pid: 200, spawnedAt: 2000, streamSessionId: 's2' });
+
+    const r = await e.sweep('quit');
+    expect(kill).toHaveBeenCalledWith([{ pid: 100, startMs: 1000 }, { pid: 200, startMs: 2000 }]);
+    expect(r).toMatchObject({ reason: 'quit', roots: 2, attributed: 2, killed: 0, failed: 0 });
+    expect(deps.ledger.load()).toEqual({ version: 1, roots: [], observed: [] });
   });
 
   it('createDefaultOwnershipEngine 接线真实 kv 台账，构造与登记落盘正常', () => {

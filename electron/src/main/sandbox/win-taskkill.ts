@@ -18,16 +18,20 @@
 import { buildWindowsCommandLine } from './windows';
 import type { SnapshotRunner } from './win-process-view';
 
+/** 脚本核对目标身份后的处置状态（设计附录 A R-P11） */
+export type KillTargetStatus = 'gone' | 'reused' | 'kill';
+
 /** 待击杀的目标：必须同时带 pid 与快照认下的启动时刻（epoch 毫秒） */
 export interface KillTarget {
   pid: number;
   startMs: number;
 }
 
-/** 单个目标的击杀结果；killed = 该目标连同其后代一共实际杀掉了几个进程 */
+/** 单个目标的击杀结果；status = 脚本核对结果（R-P11）；killed = 该目标连同其后代一共实际杀掉了几个进程 */
 export interface KillOutcome {
   pid: number;
   ok: boolean;
+  status?: KillTargetStatus;
   error?: string;
   killed?: number;
 }
@@ -44,18 +48,11 @@ const STDERR_SUMMARY_MAX_CHARS = 200;
 /** 逐跳因果树杀的时钟余量（毫秒），与 win-process-ownership.ts 的 CLOCK_SLACK_MS 及设计附录 A R-P8 对齐 */
 const KILL_TREE_CLOCK_SLACK_MS = 50;
 
-type KillTargetStatus = 'gone' | 'reused' | 'kill';
-
 interface ParsedKillEntry {
   root: number | null;
   pid: number;
   ok: boolean;
   error: string | null;
-}
-
-interface DetailedKillOutcome {
-  status: KillTargetStatus;
-  outcome: KillOutcome;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -106,9 +103,11 @@ export function buildKillScript(targets: readonly KillTarget[]): string {
   const payload = JSON.stringify(clean);
 
   // 迁就 Windows PowerShell 5.1：不用 -AsArray、??、?.；哈希表键两侧统一 [long]；
-  // 避开只读自动变量 $PID；taskkill 只用 /PID /F，绝不用 /T
+  // 避开只读自动变量 $PID；taskkill 只用 /PID /F，绝不用 /T；
+  // PS 5.1 下 ConvertFrom-Json 把 JSON 数组作为单个包裹数组发进管道，必须用 @((...)) 内层括号展开，
+  // 否则外层 @(...) 会构成长度恒为 1 的嵌套数组、2 个及以上目标必崩
   const body = `$ErrorActionPreference = 'Stop'
-$targets = @('${payload}' | ConvertFrom-Json)
+$targets = @(('${payload}' | ConvertFrom-Json))
 $start = @{}
 $gp = @(Get-Process -ErrorAction SilentlyContinue)
 if ($gp.Count -eq 0) { throw 'Get-Process 没有返回任何进程' }
@@ -206,8 +205,8 @@ function validateSkipped(raw: unknown): void {
   throw parseError('skipped 字段形状非法');
 }
 
-/** 内部解析：保留每个目标的 status（供 createTaskKillKiller 决定是否轮询 isAlive） */
-function parseKillResultDetailed(json: string, targets: readonly KillTarget[]): DetailedKillOutcome[] {
+/** 解析击杀脚本输出的 JSON；非法或缺失目标时抛错（不回显原始 stdout） */
+export function parseKillResult(json: string, targets: readonly KillTarget[]): KillOutcome[] {
   if (targets.length === 0) return [];
 
   let root: unknown;
@@ -270,12 +269,12 @@ function parseKillResultDetailed(json: string, targets: readonly KillTarget[]): 
     else bucket.push(entry);
   }
 
-  const out: DetailedKillOutcome[] = [];
+  const out: KillOutcome[] = [];
   for (const t of targets) {
     const status = stateByPid.get(t.pid);
     if (status === undefined) throw parseError('states 缺少目标进程记录');
     if (status === 'gone' || status === 'reused') {
-      out.push({ status, outcome: { pid: t.pid, ok: true } });
+      out.push({ pid: t.pid, ok: true, status });
       continue;
     }
     const entries = killsByTarget.get(t.pid);
@@ -292,17 +291,12 @@ function parseKillResultDetailed(json: string, targets: readonly KillTarget[]): 
       }
     }
     if (firstError === undefined) {
-      out.push({ status, outcome: { pid: t.pid, ok: true, killed: killedCount } });
+      out.push({ pid: t.pid, ok: true, status: 'kill', killed: killedCount });
     } else {
-      out.push({ status, outcome: { pid: t.pid, ok: false, error: firstError, killed: killedCount } });
+      out.push({ pid: t.pid, ok: false, status: 'kill', error: firstError, killed: killedCount });
     }
   }
   return out;
-}
-
-/** 解析击杀脚本输出的 JSON；非法或缺失目标时抛错（不回显原始 stdout） */
-export function parseKillResult(json: string, targets: readonly KillTarget[]): KillOutcome[] {
-  return parseKillResultDetailed(json, targets).map((item) => item.outcome);
 }
 
 function sleep(ms: number): Promise<void> {
@@ -356,9 +350,9 @@ export function createTaskKillKiller(deps: {
       return failAll(`击杀脚本退出码 ${res.code}${suffix}`);
     }
 
-    let detailed: DetailedKillOutcome[];
+    let outcomes: KillOutcome[];
     try {
-      detailed = parseKillResultDetailed(res.stdout, targets);
+      outcomes = parseKillResult(res.stdout, targets);
     } catch (err) {
       return failAll(err instanceof Error ? err.message : '击杀结果解析失败');
     }
@@ -366,10 +360,10 @@ export function createTaskKillKiller(deps: {
     // 只对确实动手（status === 'kill'）且脚本报成功的目标轮询 isAlive 确认退出；
     // gone（已不存在）与 reused（pid 正归无关进程活着）绝不轮询
     const waiting = new Set<number>();
-    for (let i = 0; i < detailed.length; i += 1) {
-      const item = detailed[i];
-      if (item !== undefined && item.status === 'kill' && item.outcome.ok) {
-        if (deps.isAlive(item.outcome.pid)) {
+    for (let i = 0; i < outcomes.length; i += 1) {
+      const outcome = outcomes[i];
+      if (outcome !== undefined && outcome.status === 'kill' && outcome.ok) {
+        if (deps.isAlive(outcome.pid)) {
           waiting.add(i);
         }
       }
@@ -382,8 +376,8 @@ export function createTaskKillKiller(deps: {
         if (remaining <= 0) break;
         await sleep(Math.min(EXIT_POLL_INTERVAL_MS, remaining));
         for (const idx of [...waiting]) {
-          const item = detailed[idx];
-          if (item === undefined || !deps.isAlive(item.outcome.pid)) {
+          const outcome = outcomes[idx];
+          if (outcome === undefined || !deps.isAlive(outcome.pid)) {
             waiting.delete(idx);
           }
         }
@@ -392,12 +386,12 @@ export function createTaskKillKiller(deps: {
 
     // 超过等待上限仍存活的目标改记失败（不算已回收）
     for (const idx of waiting) {
-      const item = detailed[idx];
-      if (item !== undefined) {
-        item.outcome = { ...item.outcome, ok: false, error: '仍存活' };
+      const outcome = outcomes[idx];
+      if (outcome !== undefined) {
+        outcomes[idx] = { ...outcome, ok: false, error: '仍存活' };
       }
     }
 
-    return detailed.map((item) => item.outcome);
+    return outcomes;
   };
 }
