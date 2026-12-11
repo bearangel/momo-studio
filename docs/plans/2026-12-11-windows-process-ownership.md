@@ -276,16 +276,16 @@ describe('attribute（O1–O6）', () => {
   });
   it('O3 退出已上报的根：子进程创建晚于 exitedAt + 时钟余量不属于（pid 复用）；余量之内属于', () => {
     const { root: r } = liveCase();
-    expect(attribute(snap(0, [row(500, 100, r.exitedAt! + CLOCK_SLACK_MS)]), [r], []).rootOf.get(500)).toBeDefined();
-    expect(attribute(snap(0, [row(500, 100, r.exitedAt! + CLOCK_SLACK_MS + 1)]), [r], []).rootOf.size).toBe(0);
+    expect(attribute(snap(5000, [row(500, 100, r.exitedAt! + CLOCK_SLACK_MS)]), [r], []).rootOf.get(500)).toBeDefined();
+    expect(attribute(snap(5000, [row(500, 100, r.exitedAt! + CLOCK_SLACK_MS + 1)]), [r], []).rootOf.size).toBe(0);
   });
   it('O5 退出未上报、但根曾被快照见到：以 lastSeenAt 为上界', () => {
     const r = root(100, 1000, { lastSeenAt: 4000 });
-    expect(attribute(snap(0, [row(500, 100, 3900)]), [r], []).rootOf.get(500)).toBeDefined();
-    expect(attribute(snap(0, [row(500, 100, 4000 + IDENTITY_TOLERANCE_MS + 1)]), [r], []).rootOf.size).toBe(0);
+    expect(attribute(snap(5000, [row(500, 100, 3900)]), [r], []).rootOf.get(500)).toBeDefined();
+    expect(attribute(snap(5000, [row(500, 100, 4000 + IDENTITY_TOLERANCE_MS + 1)]), [r], []).rootOf.size).toBe(0);
   });
   it('O6 退出未上报又从没被见到的根：不认任何子进程', () => {
-    expect(attribute(snap(0, [row(500, 100, 1200)]), [root(100, 1000)], []).rootOf.size).toBe(0);
+    expect(attribute(snap(5000, [row(500, 100, 1200)]), [root(100, 1000)], []).rootOf.size).toBe(0);
   });
   it('O4 精确身份：父进程已退出、链已断，凭身份记录仍属于原根；同 pid 不同启动时刻不属于', () => {
     const { root: r } = liveCase();
@@ -295,7 +295,7 @@ describe('attribute（O1–O6）', () => {
   });
   it('O6 已退出的中间进程：链下进程没有身份记录就不认（L3）', () => {
     // 根 100 → cmd 500（已退出）→ java 600；600 的父进程不在快照里，也没有身份记录
-    expect(attribute(snap(0, [row(600, 500, 1300)]), [root(100, 1000, { exitedAt: 1500 })], []).rootOf.size).toBe(0);
+    expect(attribute(snap(5000, [row(600, 500, 1300)]), [root(100, 1000, { exitedAt: 1500 })], []).rootOf.size).toBe(0);
   });
   it('startMs 缺失的进程不参与判定', () => {
     expect(attribute(snap(5000, [row(100, 1, 1000), row(500, 100, null)]), [root(100, 1000)], []).rootOf.has(500)).toBe(false);
@@ -417,7 +417,7 @@ export class OwnershipEngine {
   keyOfPid(pid: number): RootKey | null                           // 该 pid 最新的根
   rootsOfStream(streamSessionId: string): RootRecord[]
   hasRoots(): boolean
-  refresh(): Promise<{ snapshot: WinSnapshot; attribution: Attribution }>          // 单飞
+  refresh(opts?: { fresh?: boolean }): Promise<{ snapshot: WinSnapshot; attribution: Attribution }>   // 单飞；fresh: true 不复用在途快照、另起一张
   killRoots(keys: readonly RootKey[]): Promise<{ targets: KillTarget[]; outcomes: KillOutcome[] }>   // 用最近一次 refresh 的结果
   reapRound(streamSessionId: string): void                        // 防抖 + 合并；全局清扫进行中 no-op
   sweep(reason: Exclude<SweepReason, 'round-end'>, keys?: readonly RootKey[]): Promise<SweepReport>   // keys 缺省 = 全部根
@@ -591,6 +591,28 @@ describe('OwnershipEngine', () => {
     await expect(e.refresh()).resolves.toBeDefined();
   });
 
+  it("refresh({ fresh: true }) 不复用在途快照——工具每次都看新拍的一张", async () => {
+    const { deps } = mkDeps(snap(9000, []));
+    const e = new OwnershipEngine(deps);
+    const spy = vi.spyOn(deps.view, 'snapshot');
+    await Promise.all([e.refresh(), e.refresh({ fresh: true })]);
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it("sweep：范围内有根登记晚于这张快照的开拍时刻 → 再拍一张，新根这一拍就能被认出并回收", async () => {
+    // 第一张 9000 开拍，根 300 于 9500 才登记，里面没有它；第二张 9900 才看得到
+    const first = snap(9000, [row(100, 1, 1000)]);
+    const second = snap(9900, [row(100, 1, 1000), row(300, 1, 9500)]);
+    const { deps, kill } = mkDeps(first);
+    vi.spyOn(deps.view, 'snapshot').mockResolvedValueOnce(first).mockResolvedValueOnce(second);
+    const e = new OwnershipEngine(deps);
+    e.register({ pid: 100, spawnedAt: 1000, streamSessionId: 's1' });
+    e.register({ pid: 300, spawnedAt: 9500, streamSessionId: 's1' });
+    expect(await e.sweep('quit')).toMatchObject({ attributed: 2, killed: 2, failed: 0 });
+    expect(kill).toHaveBeenCalledWith([{ pid: 100, startMs: 1000 }, { pid: 300, startMs: 9500 }]);
+    expect(deps.ledger.load().roots).toEqual([]);
+  });
+
   it('sweep：快照失败时不击杀，根与观测项留在台账，报告带 error', async () => {
     const { deps, kill, setNext } = mkDeps(snap(9000, []));
     const e = new OwnershipEngine(deps);
@@ -742,8 +764,8 @@ while ($queue.Count -gt 0) {
 - [ ] **Step 4: 实现 `OwnershipEngine` 与 `createDefaultOwnershipEngine`**
 
 - 内部状态：`roots`、`observed`、在途快照 Promise、最近一次 `refresh` 的结果、防抖计时器与待清根集合、全局清扫（quit / boot）进行标志。每次状态变化后 `ledger.save`。
-- `refresh`：成功后用任务 2 的 `refresh` 替换内部状态并落盘；失败清在途后原样抛出。
-- `sweep(reason, keys?)`：`refresh`（失败 → 报告带 `error` 返回，不动状态）→ 取范围内的根 → `pickKillTargets` → `kill`（目标带 `{ pid, startMs }`）→ 逐根结算：击杀全部成功且该根不再有存活成员 → `forgetRoot`；否则保留根与它的观测项。计 `ms`，打一条 `win-process-sweep`，meta 恰好是 `reason / roots / attributed / killed / failed / ms / error` 七个键。`reason: 'boot'` 结束后若已无根，台账清成空。
+- `refresh(opts)`：成功后用任务 2 的 `refresh` 替换内部状态并落盘；失败清在途后原样抛出。`fresh: true` 时不复用在途快照（工具是即时查询，见任务 6），另起一张。
+- `sweep(reason, keys?)`：`refresh`（失败 → 报告带 `error` 返回，不动状态）→ 范围内有根的 `spawnedAt` 晚于这张快照的开拍时刻时再拍一张（在途快照可能早于刚登记的根；整个 sweep 至多两张快照）→ 取范围内的根 → `pickKillTargets` → `kill`（目标带 `{ pid, startMs }`）→ 逐根结算：击杀全部成功且该根不再有存活成员 → `forgetRoot`；否则保留根与它的观测项。计 `ms`，打一条 `win-process-sweep`，meta 恰好是 `reason / roots / attributed / killed / failed / ms / error` 七个键。`reason: 'boot'` 结束后若已无根，台账清成空。
 - `reapRound(stream)`：取该回合 `kept === false` 的根；没有就直接返回；有则并进待清集合并（重）武装防抖计时器，到点 `sweep('round-end', keys)`，错误只记日志。全局清扫进行中时不排。
 - `killRoots(keys)`：直接用最近一次 `refresh` 的结果算目标并击杀；还没有成功的快照时先 `await this.refresh()`。
 - `createDefaultOwnershipEngine()`：`new WinProcessView({ run: defaultSnapshotRunner, shell: () => getSandboxState()?.windowsShell ?? 'powershell.exe' })` + kv 台账 + `createTaskKillKiller({ run: defaultSnapshotRunner, shell: 同上, isAlive })`；`isAlive` 用 `process.kill(pid, 0)` 探测；日志走 `../logger`。
@@ -1111,9 +1133,10 @@ Expected: FAIL（三个 `*Win` 函数未导出；`BRIDGE_TIMEOUT_MS` 仍是 1500
 
 - [ ] **Step 3: 实现**
 
-- `listRoundProcessesWin`：`refresh`（失败抛 `WinProcessToolError('无法获取进程信息（…）')`）→ 对本回合登记的每个 pid 与本 workspace 的保留组各出一行（`members` 取归属结果里属于该根的存活进程，带命令行；保留组带 `kept: true` 与 `port`）→ 零成员的出清登记表 / 保留表并 `forgetRoot`。
+- 三个函数需要快照时一律 `refresh({ fresh: true })`——工具是模型发起的即时查询，不能共用到一张开拍早于目标登记的在途快照（否则刚起的进程这一拍列不出来，被误报成「不属于本回合」）。
+- `listRoundProcessesWin`：`refresh({ fresh: true })`（失败抛 `WinProcessToolError('无法获取进程信息（…）')`）→ 对本回合登记的每个 pid 与本 workspace 的保留组各出一行（`members` 取归属结果里属于该根的存活进程，带命令行；保留组带 `kept: true` 与 `port`）→ 零成员的出清登记表 / 保留表并 `forgetRoot`。
 - `killRoundProcessWin`：按 `pgid` / `pid` / `port` 解析出授权的根（`pgid` 直接查登记表与保留表；`pid` 查归属；`port` 先查监听表再查归属）→ 根在归属结果里没有存活成员时不调 `killRoots`，直接出清登记（零击杀）；否则 `killRoots` → `killedGroups` 按「发出了击杀的根」计 → 击杀全部成功的根出清登记并 `forgetRoot`。快照或 `killRoots` 失败 → `{ killedGroups: 0, refused, error: '无法获取进程信息（…）' }`。授权口径与 POSIX 版一致：本回合登记 ∪ 同 workspace 保留组；不可归属的监听进程的拒绝文案见测试。
-- `keepRoundProcessWin`：`pgid` 路径不拍快照（与 POSIX 版相同）；`pid` / `port` 路径先 `refresh`。成功后登记表 → 保留表、`setKept(pid, true)`；上限与越权文案沿用 POSIX 版的现成字符串。
+- `keepRoundProcessWin`：`pgid` 路径不拍快照（与 POSIX 版相同）；`pid` / `port` 路径先 `refresh({ fresh: true })`。成功后登记表 → 保留表、`setKept(pid, true)`；上限与越权文案沿用 POSIX 版的现成字符串。
 - `routeProcessOpToChild`：三处改成 `winEngine() ? await xxxWin(…) : xxx(…)`。
 - `BRIDGE_TIMEOUT_MS = 30_000`。
 
@@ -1603,3 +1626,5 @@ git commit -m "docs: Windows 进程归属——设计加注、AGENTS 要点与�
 - 执行顺序：任务 10 提前到任务 3 之后执行（它只依赖任务 1–3），其余顺序不变。
 - 任务 2：根只参与「开拍不早于它登记」的快照的判定（设计 §5.4 前提、R-P7）；任务书的 O1 / O2 用例改用开拍不早于登记的快照，并新增一条前提用例。
 - 任务 3：击杀器改为「核对身份 + 逐跳核对因果的树杀」，一次 PowerShell 调用完成，不用 `taskkill /T`（设计 §5.6、D18、R-P8）；`KillTarget { pid, startMs }` 取代裸 pid，`TASKKILL_TIMEOUT_MS` 改为 `KILL_SCRIPT_TIMEOUT_MS = 15000`；任务 6 的关系锁与任务 10 的击杀用例随之调整。
+- 任务 2：另四条用例（O3、O5、两条 O6）的快照同样改成开拍不早于登记（第一轮订正只改了四条，漏了这四条）。
+- 任务 3 / 6：`refresh({ fresh: true })`——工具不共用早于目标登记的在途快照；`sweep` 遇到晚于快照开拍才登记的根再拍一张（至多两张）。
