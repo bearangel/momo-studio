@@ -39,7 +39,7 @@ const mockSend = vi.fn();
 import { __setElectronApisForTest } from '../../src/main/electron-access';
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
-import { insertTask, getTask, type TaskRow } from '../../src/main/storage/tasks/repo';
+import { insertTask, getTask } from '../../src/main/storage/tasks/repo';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { getActiveRun } from '../../src/main/storage/tasks/runs-repo';
 import { getHumanRequest, insertHumanRequest } from '../../src/main/storage/tasks/human-requests-repo';
@@ -57,7 +57,6 @@ import {
   handleInterventionAnswered,
   createRemoteInterveneHandler,
   type RemoteInterveneBridgePorts,
-  type RemoteInterveneEventInput,
 } from '../../src/main/hub/remote-intervene-bridge';
 import {
   writeBlockedFromChildMsg,

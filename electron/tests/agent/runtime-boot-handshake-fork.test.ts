@@ -8,8 +8,8 @@
 //   2. spawn resolve 后立即 child.send(task-config)（= AgentRunner.executeTask
 //      的生产行为：acquire 返回即发）
 //   3. 断言回合不丢：子进程必须产出 start chunk 与 end chunk（LLM baseUrl 指向
-//      本测试起的恒 400 HTTP server，chatStream 立即失败 → end(error)——
-//      无需真实 LLM 即可观测「task-config 已送达且 chat loop 已运行」）
+//      本测试起的本地 HTTP server，回一帧合法补全——无需真实 LLM 即可观测
+//      「task-config 已送达且 chat loop 已运行」）
 //
 // 修复前：spawn 在 fork 后即 resolve，task-config 落在子进程监听器注册前的
 // 事件循环窗口内被永久丢弃 → 永远等不到 end chunk（红）。
@@ -29,6 +29,7 @@ import { spawnForAgent, __setRuntimeEntryPathForTest } from '../../src/main/agen
 import type { StreamChunk } from '../../src/main/agent/stream-chunk';
 import { runMigrations, closeDb } from '../../src/main/storage/db';
 import type { AgentRuntimeOpts } from '../../src/main/agent/runtime-config';
+import { writeOkCompletion } from './fake-llm-sse';
 
 const DIST_ENTRY = path.join(__dirname, '../../dist/main/agent/runtime-entry.js');
 const hasDist = fs.existsSync(DIST_ENTRY);
@@ -52,11 +53,10 @@ describe.skipIf(!hasDist)('runtime-ready 握手（真实 fork dist 产物）', (
     delete process.env.AP_USER_DATA_DIR;
   });
 
-  /** 恒 400 的本地 LLM 端点（非可重试状态码 → chatStream 立即失败 → end(error)） */
-  function startFailingLlm(): Promise<{ close: () => Promise<void>; port: number }> {
+  /** 本地 LLM 端点：回一帧合法补全（回合正常收尾；夹具共用件 fake-llm-sse） */
+  function startOkLlm(): Promise<{ close: () => Promise<void>; port: number }> {
     const server = http.createServer((_req, res) => {
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: { message: 'fork-test-expected-llm-failure' } }));
+      writeOkCompletion(res);
     });
     return new Promise((resolve) => {
       server.listen(0, '127.0.0.1', () => {
@@ -94,7 +94,7 @@ describe.skipIf(!hasDist)('runtime-ready 握手（真实 fork dist 产物）', (
   }
 
   it('spawn resolve 后立即派发 task-config，回合不丢（start + end chunk 必达）', async () => {
-    llmSrv = await startFailingLlm();
+    llmSrv = await startOkLlm();
     const chunks: StreamChunk[] = [];
     const runtimeConfig: AgentRuntimeOpts = {
       instanceId: 'inst-fork',
@@ -133,9 +133,9 @@ describe.skipIf(!hasDist)('runtime-ready 握手（真实 fork dist 产物）', (
 
     // 回合不丢：start chunk 必达（chat loop 已启动）
     await waitForChunk(chunks, 'start', 20_000);
-    // 收尾必达：LLM 端点恒 400（非可重试）→ 立即 end(error)
+    // 收尾必达：LLM 回一帧合法补全（finish_reason=stop）→ 回合正常收尾 end(stop)
     const end = await waitForChunk(chunks, 'end', 20_000);
-    expect((end as { finishReason?: string }).finishReason).toBe('error');
+    expect((end as { finishReason?: string }).finishReason).toBe('stop');
 
     // 收尾：子进程 task-end 后自退；兜底 shutdown
     try {

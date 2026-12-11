@@ -11,7 +11,7 @@
 //   4. 恢复成功撤回了待发的失败提示——首个 start chunk 落库时不再挂
 //      payload.mcpDiscoveryFailed 事件。
 //
-// LLM 端点恒 400（非可重试）→ chatStream 立即失败 → end(error)，无需真实模型。
+// LLM 端点回一帧合法补全（夹具共用件 fake-llm-sse）→ 回合正常收尾，无需真实模型。
 //
 // 前置：electron/dist 已构建（tsc 产物）。dist 缺失时 skip——本测试锁的是
 // 「编译产物 + 生产 spawn 链」的契约，源码级契约由
@@ -32,6 +32,7 @@ import { registerMcpDefinition, stopAllMcpForWorkspace } from '../../src/main/mc
 import { getMessageByStreamSessionId } from '../../src/main/storage/messages/repo';
 import { listEventsByMessage } from '../../src/main/storage/messages/events-repo';
 import { __resetEventBufferForTest, handleStreamChunk } from '../../src/main/agent/stream-relay';
+import { writeOkCompletion } from './fake-llm-sse';
 
 const DIST_ENTRY = path.join(__dirname, '../../dist/main/agent/runtime-entry.js');
 const hasDist = fs.existsSync(DIST_ENTRY);
@@ -115,7 +116,7 @@ function makeMcpServer(): {
   };
 }
 
-/** 恒 400（非可重试）的本地 LLM 端点：记录每次 POST 的请求体原文。 */
+/** 本地 LLM 端点：记录每次 POST 的请求体原文，回一帧合法补全（夹具共用件 fake-llm-sse）。 */
 function makeLlmServer(): {
   listen: () => Promise<number>;
   close: () => Promise<void>;
@@ -127,8 +128,7 @@ function makeLlmServer(): {
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
     req.on('end', () => {
       bodies.push(Buffer.concat(chunks).toString('utf8'));
-      res.writeHead(400, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ error: { message: 'fork-test-expected-llm-failure' } }));
+      writeOkCompletion(res);
     });
   });
   return {
