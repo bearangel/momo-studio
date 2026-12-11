@@ -52,7 +52,9 @@ function removeFromLeftover(pid: number): void {
 afterEach(() => {
   if (process.platform === 'win32') {
     for (const pid of leftover) {
-      spawnSync('taskkill', ['/PID', String(pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      // 已退出的 pid 不再盲杀，且不用 /T（测试里只兜底单个 ping 进程，缩小并发套件下 pid 复用误杀面）
+      if (!isAlive(pid)) continue;
+      spawnSync('taskkill', ['/PID', String(pid), '/F'], { stdio: 'ignore', windowsHide: true });
     }
   }
   leftover.length = 0;
@@ -99,6 +101,7 @@ describe.skipIf(process.platform !== 'win32')('真 PowerShell（Windows CI 上�
     const [out] = await createTaskKillKiller({ run: defaultSnapshotRunner, shell: () => shell, isAlive })([{ pid: ping!.pid, startMs: ping!.startMs! }]);
     expect(out).toMatchObject({ pid: ping!.pid, ok: true, status: 'kill' });
     expect(isAlive(ping!.pid)).toBe(false);
+    removeFromLeftover(ping!.pid);
   }, 60_000);
 
   it('击杀前核对身份：启动时刻对不上的目标不动（拿本测试进程自己的 pid 冒充目标）', async () => {
@@ -146,15 +149,26 @@ describe.skipIf(process.platform !== 'win32')('真 PowerShell（Windows CI 上�
         expect(Array.isArray(record.processes)).toBe(true);
 
         const snap = parseWinSnapshot(res.stdout, Date.now());
+        // System（pid 4）在 Windows 上恒存在，缺失视为快照异常；其 startMs 读不到为 null（非提权常见）
+        // 或读得到为合法历史时间戳（提权令牌下可能放行查询），两种结果在产品侧均合法
         const systemRow = snap.rows.get(4);
-        if (systemRow !== undefined) {
-          expect(systemRow.startMs).toBeNull();
+        expect(systemRow).toBeDefined();
+        if (systemRow!.startMs !== null) {
+          expect(systemRow!.startMs).toBeGreaterThan(0);
+          expect(systemRow!.startMs).toBeLessThanOrEqual(snap.takenAt);
         }
       }
     }
   }, 120_000);
 
+  // 注意：本用例仅在非 UTC 系统时区（tzOffsetMin !== 0，如东八区）下才具备时区换算错位的鉴别力；
+  // 在 UTC 托管 runner（tzOffsetMin === 0）上只验基线对齐，时区换算需在非 UTC 本机实跑确认
   it('新起子进程的启动时刻与本机时钟对齐（非 UTC 时区 DateTimeOffset 换算核验）', async () => {
+    const tzOffsetMin = new Date().getTimezoneOffset();
+    const tzHint =
+      tzOffsetMin === 0
+        ? `tzOffsetMin=${tzOffsetMin}（当前为 UTC 机器，仅验基线对齐，时区换算鉴别力需在非 UTC 本机实跑确认）`
+        : `tzOffsetMin=${tzOffsetMin}（非 UTC 系统时区）`;
     const shells = await availableShells();
     const beforeSpawn = Date.now();
     const child = spawn('ping.exe', ['-n', '120', '127.0.0.1'], { stdio: 'ignore', windowsHide: true });
@@ -167,12 +181,16 @@ describe.skipIf(process.platform !== 'win32')('真 PowerShell（Windows CI 上�
       const view = new WinProcessView({ run: defaultSnapshotRunner, shell: () => shell });
       const snap = await view.snapshot();
       const row = snap.rows.get(pid);
-      expect(row).toBeDefined();
-      expect(row?.startMs).not.toBeNull();
+      expect(row, `${shell} 快照缺少刚启动的子进程 pid=${pid}（${tzHint}）`).toBeDefined();
+      expect(row?.startMs, `${shell} 子进程 startMs 不可为 null（${tzHint}）`).not.toBeNull();
       const startMs = row!.startMs!;
       // 若 StartTime / DateTimeOffset 时区换算错位会偏离数小时，直接越界失败
-      expect(startMs).toBeGreaterThanOrEqual(beforeSpawn - IDENTITY_TOLERANCE_MS);
-      expect(startMs).toBeLessThanOrEqual(afterSpawn + IDENTITY_TOLERANCE_MS);
+      expect(startMs, `${shell} startMs 早于下界（${tzHint}）`).toBeGreaterThanOrEqual(
+        beforeSpawn - IDENTITY_TOLERANCE_MS,
+      );
+      expect(startMs, `${shell} startMs 晚于上界（${tzHint}）`).toBeLessThanOrEqual(
+        afterSpawn + IDENTITY_TOLERANCE_MS,
+      );
     }
   }, 60_000);
 
