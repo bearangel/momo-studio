@@ -55,6 +55,7 @@ import {
   BG_WAIT_BUDGET_MS,
   type BgCommand,
 } from './background-tasks';
+import { reportProcGroupRegister, reportProcGroupExit } from './proc-group-report';
 
 // ---- effective 桥替身与沙箱环境变量（原 shell-tools.ts；prepareShellSpawn 的依赖）----
 
@@ -312,6 +313,7 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext,
     cleanProfileFiles();
     throw err;
   }
+  const spawnCalledAt = Date.now();
   let child: ChildProcess;
   try {
     child = spawn(plan.shell, plan.args, {
@@ -334,11 +336,11 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext,
   fs.closeSync(outFd);
   fs.closeSync(errFd);
 
-  // 进程组登记（与前台 bashOnce 同形态）：pgid 经 child IPC 上报主进程——
-  // 回合收尾（finalizeActiveTask）由主进程统一收割。非 fork 环境 send 为
-  // undefined，?. 即 no-op。POSIX 下 detached spawn 的 child.pid 即 pgid。
-  if (child.pid) {
-    process.send?.({ type: 'proc-group:register', streamSessionId: ctx.streamSessionId, pgid: child.pid });
+  // 进程组登记（与前台 bashOnce 同形态；附带调用与返回时刻）：pgid 经 child IPC
+  // 上报主进程——回合收尾（finalizeActiveTask）由主进程统一收割。非 fork 环境
+  // 静默 no-op。POSIX 下 detached spawn 的 child.pid 即 pgid。
+  if (child.pid !== undefined) {
+    reportProcGroupRegister(ctx.streamSessionId, child.pid, spawnCalledAt);
   }
 
   // 运行态（登记前的观察窗口内用局部变量记账，登记后同步进命令对象）
@@ -356,6 +358,7 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext,
   };
 
   child.on('exit', (code) => {
+    if (child.pid !== undefined) reportProcGroupExit(ctx.streamSessionId, child.pid);
     exited = true;
     exitCode = code;
     applyExit();

@@ -30,6 +30,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { logger } from '../logger';
+import { createDefaultOwnershipEngine, type OwnershipEngine } from './win-process-ownership';
 
 /** streamSessionId → 该回合登记的进程组/进程 id 集合 */
 const groupsByStream = new Map<string, Set<number>>();
@@ -101,17 +102,93 @@ export function reapProcessGroups(streamSessionId: string): void {
   }
 }
 
+/** 测试注入的 Windows 归属引擎（非 null 时优先于平台惰性单例） */
+let winEngineOverride: OwnershipEngine | null = null;
+/** Windows 平台默认归属引擎单例（仅在 process.platform === 'win32' 时惰性构造） */
+let defaultWinEngine: OwnershipEngine | null = null;
+
+/** 测试用：注入或清除 Windows 归属引擎替身（传 null 清除注入） */
+export function __setWinEngineForTest(engine: OwnershipEngine | null): void {
+  winEngineOverride = engine;
+}
+
+/**
+ * 取得当前生效的 Windows 进程归属引擎：
+ *   - 测试注入优先（macOS / Linux 单测靠注入覆盖 Windows 分支，不 mock process.platform）
+ *   - 未注入时仅在 win32 上惰性构造默认引擎并缓存单例
+ *   - 其余平台返回 null
+ */
+export function winEngine(): OwnershipEngine | null {
+  if (winEngineOverride !== null) return winEngineOverride;
+  if (process.platform !== 'win32') return null;
+  if (defaultWinEngine === null) {
+    defaultWinEngine = createDefaultOwnershipEngine();
+  }
+  return defaultWinEngine;
+}
+
+/** 校验 pgid / pid 为有限正整数（拦截 NaN / Infinity / 非正 / 小数） */
+function isValidPgid(v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v > 0;
+}
+
 /**
  * runtime 子进程上报消息的消费入口（runtime-spawner messageHandler 调用）。
+ * 识别两类协议消息：
+ *   - proc-group:register：写入进程组登记表；若 Windows 归属引擎在场，同步登记根与时刻
+ *     （旧子进程缺 spawnCalledAt / spawnedAt 时，前者降级 null、后者补 Date.now()）
+ *   - proc-group:exit：若 Windows 归属引擎在场，标记对应根已退出；非 win32 无引擎时
+ *     仍返回 true 消费，避免落回未知消息分支
  * 载荷形状不符时返回 false（消息原样落回其它分支）。
  */
 export function registerFromChildMsg(msg: unknown): boolean {
   if (typeof msg !== 'object' || msg === null) return false;
-  const m = msg as { type?: unknown; streamSessionId?: unknown; pgid?: unknown };
-  if (m.type !== 'proc-group:register') return false;
-  if (typeof m.streamSessionId !== 'string' || typeof m.pgid !== 'number') return false;
-  registerProcessGroup(m.streamSessionId, m.pgid);
-  return true;
+  const m = msg as {
+    type?: unknown;
+    streamSessionId?: unknown;
+    pgid?: unknown;
+    spawnCalledAt?: unknown;
+    spawnedAt?: unknown;
+    exitedAt?: unknown;
+  };
+  if (m.type === 'proc-group:register') {
+    if (typeof m.streamSessionId !== 'string' || !isValidPgid(m.pgid)) return false;
+    const spawnCalledAt =
+      typeof m.spawnCalledAt === 'number' && Number.isFinite(m.spawnCalledAt)
+        ? m.spawnCalledAt
+        : null;
+    const spawnedAt =
+      typeof m.spawnedAt === 'number' && Number.isFinite(m.spawnedAt)
+        ? m.spawnedAt
+        : Date.now();
+    registerProcessGroup(m.streamSessionId, m.pgid);
+    const win = winEngine();
+    if (win !== null) {
+      win.register({
+        pid: m.pgid,
+        spawnedAt,
+        spawnCalledAt,
+        streamSessionId: m.streamSessionId,
+      });
+    }
+    return true;
+  }
+  if (m.type === 'proc-group:exit') {
+    if (
+      typeof m.streamSessionId !== 'string'
+      || !isValidPgid(m.pgid)
+      || typeof m.exitedAt !== 'number'
+      || !Number.isFinite(m.exitedAt)
+    ) {
+      return false;
+    }
+    const win = winEngine();
+    if (win !== null) {
+      win.markExited(m.pgid, m.exitedAt);
+    }
+    return true;
+  }
+  return false;
 }
 
 /** 环境标记：buildSandboxEnv 注入、沙箱后代继承——Linux 存量泄漏的身份指纹 */

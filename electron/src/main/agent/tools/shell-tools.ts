@@ -42,6 +42,7 @@ import {
 import { waitForWriteGrant, formatWriteDeniedResult, formatWriteTimeoutResult } from './write-grant-wait';
 import { createMemoryTail } from './background-output';
 import { registerBgCommand, BG_READ_WAIT_MAX_MS, BG_DETECT_WINDOW_CHARS, type BgCommand } from './background-tasks';
+import { reportProcGroupRegister, reportProcGroupExit } from './proc-group-report';
 import {
   prepareShellSpawn,
   killProcessGroup,
@@ -386,6 +387,7 @@ export class ShellTools implements ToolModule {
     const isWin = process.platform === 'win32';
 
     return await new Promise<BashRunResult>((resolve, reject) => {
+      const spawnCalledAt = Date.now();
       const child = spawn(plan.shell, plan.args, {
         cwd: ctx.workspaceDir,
         env,
@@ -395,12 +397,12 @@ export class ShellTools implements ToolModule {
         detached: !isWin,
         windowsHide: true,
       });
-      // 进程组登记（2026-09-25 生命周期立项）：pgid 经 child IPC 上报主进程——
-      // 回合收尾（finalizeActiveTask）由主进程统一收割。本工具运行在 runtime
-      // 子进程内，主进程登记是唯一真相源；非 fork 环境（单测/直跑）send 为
-      // undefined，?. 即 no-op。POSIX 下 detached spawn 的 child.pid 即 pgid。
-      if (child.pid) {
-        process.send?.({ type: 'proc-group:register', streamSessionId: ctx.streamSessionId, pgid: child.pid });
+      // 进程组登记（2026-09-25 生命周期立项；2026-12-11 附带调用与返回时刻）：
+      // pgid 经 child IPC 上报主进程——回合收尾（finalizeActiveTask）由主进程统一收割。
+      // 本工具运行在 runtime 子进程内，主进程登记是唯一真相源；非 fork 环境（单测/直跑）
+      // 上报静默 no-op。POSIX 下 detached spawn 的 child.pid 即 pgid。
+      if (child.pid !== undefined) {
+        reportProcGroupRegister(ctx.streamSessionId, child.pid, spawnCalledAt);
       }
 
       // 流式 UTF-8 收集器（shared/stream-decode）：多字节字符可被 pipe 边界切开，
@@ -470,9 +472,13 @@ export class ShellTools implements ToolModule {
         else errCol.write(chunk);
       });
 
-      // 转后台后的进程退出：只更新后台命令的退出码与状态，不结算调用
-      //（bash 先退、进程组里还有子进程占着管道时，close 未到，状态停在 shell-exited）。
+      // 进程退出上报与转后台状态同步：
+      // 退出上报必须在 `if (!bgCmd) return;` 之前，确保前台正常结束的命令也能上报
+      // proc-group:exit（Windows 归属引擎据此封顶 O3 窗口）；转后台后只更新后台命令的
+      // 退出码与状态，不结算调用（bash 先退、进程组里还有子进程占着管道时，close 未到，
+      // 状态停在 shell-exited）。
       child.on('exit', (code) => {
+        if (child.pid !== undefined) reportProcGroupExit(ctx.streamSessionId, child.pid);
         if (!bgCmd) return;
         bgCmd.exitCode = code;
         if (bgCmd.status === 'running') bgCmd.status = 'shell-exited';
