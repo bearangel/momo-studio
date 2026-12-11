@@ -15,6 +15,10 @@
 //   O5 退出的根   退出没上报、但根曾被快照见到：[下侧, S.lastSeenAt + T]
 //   O6 其余       一律不属于——startMs 缺失、任一时间条件不满足、两个根的规则同时命中同一行
 //
+// 一个进程只归一个根。O4 认下的行与 O1 胜出的行不可被覆盖；其余候选（O3 / O5 的直接子进程窗口、
+// O2 活链扩张）写进同一张三态归属表——未访问 / 单一根键 / 争议，只升不降：一行收到两个不同的根键
+// 就升为争议并沿活链向下传，不属于任何一个根（设计附录 A 的 R-P6）。
+//
 // 「下侧」是这个根的直接子进程（含它自己那一行）最早可能的启动时刻（设计 §5.4、附录 A 的 R-P9）：
 // S.spawnCalledAt − C，没报调用时刻（旧子进程）时退回 S.spawnedAt − T。pid 只会在上一位持有者退出
 // 之后被复用，而那一定早于「调用 spawn()」——上一位 pid 持有者留下的孤儿一律出生在下侧之前。
@@ -33,8 +37,10 @@
 //
 // 安全性来自每一条上界（设计 §5.4）：进程活着时 pid 不会被别人占用，O1 / O2 只留因果方向上的
 // 时钟余量；退出的根以上报的退出时刻、或最后一次见到的时刻封顶——根退出之后 pid 被无关进程
-// 复用，那个进程（和它的子进程）的创建时刻落在上界之外。没有任何规则拿「现在谁占着这个 pid」
-// 去放宽上界；机器重启之后所有上界都在过去，旧台账里的根自然什么都认不到。
+// 复用，那个进程（和它的子进程）的创建时刻落在上界之外。死根的时间窗口同理只管「这个 pid 现在
+// 这位持有者启动之前」出生的子进程：持有者就在快照里、活着，在它启动之后出生的子进程的父进程
+// 只可能是它。没有任何规则拿「现在谁占着这个 pid」去放宽上界；机器重启之后所有上界都在过去，
+// 旧台账里的根自然什么都认不到。
 //
 // 时刻口径：snapshot.takenAt 是开拍时刻——既当作「最近一次见到」写进 lastSeenAt（它是 O5 的上界，
 // 取早只会收紧上界），也是归属前提的门槛（上面的 R-P7）；没有「到期」类规则。
@@ -196,18 +202,6 @@ function deadChildWindow(root: RootRecord): TimeWindow | null {
   return root.lastSeenAt === null ? null : { lower, upper: root.lastSeenAt + IDENTITY_TOLERANCE_MS };
 }
 
-/**
- * 根的直接子进程的时间条件（逐个根判，还没看别的根是不是也认）：
- * 根活着按 O2（父进程就在快照里，只核下界）；退出的根按 O3 / O5 的窗口；窗口都没有返回 null（O6）。
- * 与第 4 步的扩张用同一条 isLiveChild——种子与扩张对活链的判断不会各说各话。
- */
-function directChildTest(rows: ReadonlyMap<number, DatedRow>, root: RootRecord): ((child: DatedRow) => boolean) | null {
-  const rootRow = aliveRowOf(rows, root);
-  if (rootRow !== null) return (child) => isLiveChild(child, rootRow);
-  const window = deadChildWindow(root);
-  return window === null ? null : (child) => inWindow(child.startMs, window);
-}
-
 /** O4 的身份索引：pid → 启动时刻 → 根键。记录指向的根不在根列表里也照常入索引——身份记录说的是「这个进程是谁的」，与根此刻在不在册无关 */
 function identityIndexOf(observed: readonly ObservedRecord[]): Map<number, Map<number, RootKey>> {
   const index = new Map<number, Map<number, RootKey>>();
@@ -234,12 +228,13 @@ function parseRootKey(key: RootKey): { pid: number; spawnedAt: number } {
  * 归属判定（设计 §5.4）：这份快照里的活进程分别属于哪个根。
  *
  * 前提（附录 A 的 R-P7）：开拍早于登记的根不参与这一拍的判定，它的 O1、直接子进程窗口、活链扩张都不认。
- * 一个进程只归一个根，认领的次序固定：
- *   1. O4 身份记录——有记录的进程归记录里的根，并成为 O2 的起点（不受前提约束：身份记录不靠位置）
- *   2. O1 根自己的那一行
- *   3. 直接子进程——活根按下界，退出的根按窗口（O3 / O5）
- *   4. O2 沿活链扩张，直到认不出新进程
- * 第 2、3 步里同一行被两个以上的根同时命中时不认，之后也不能再经父 pid 链认领它（设计附录 A 的 R-P6）。
+ * 一个进程只归一个根。归属是一张三态表——未访问 / 单一根键 / 争议——只升不降：
+ *   1. O4 身份记录——有记录的行直接归记录里的根，不可被覆盖（不受前提约束：身份记录不靠位置）
+ *   2. O1——根自己那一行，只有这一个根提出才算它赢下，赢下的行不可被覆盖；两个以上的根提出（R-P6）
+ *      或已被 O4 认给别的根，它都不算赢
+ *   3. 没赢下自己那一行的根，按 O3 / O5 的时间窗口给直接子进程提候选
+ *   4. 活链扩张（O2）：每一行的归属沿 isLiveChild 向下传，根键往下传，争议也往下传
+ * 第 3、4 步写进同一张表：一行收到两个不同的根键就升为争议，之后也不能再被认领（设计附录 A 的 R-P6）。
  */
 export function attribute(
   snapshot: WinSnapshot,
@@ -249,6 +244,11 @@ export function attribute(
   return attributeIndexed(indexRows(snapshot), roots, observed);
 }
 
+/** 归属的三态之一：这一行可能属于两个以上的根——不属于任何一个（设计附录 A 的 R-P6） */
+const BLOCKED: unique symbol = Symbol('blocked');
+
+type Ownership = RootKey | typeof BLOCKED;
+
 function attributeIndexed(
   index: RowIndex,
   roots: readonly RootRecord[],
@@ -256,39 +256,27 @@ function attributeIndexed(
 ): Attribution {
   const rootOf = new Map<number, RootKey>();
   const members = new Map<RootKey, number[]>();
-  /** 有争议而不认的进程：之后谁也不能再经父 pid 链认领它 */
-  const blocked = new Set<number>();
-  /** 已认领、还没沿链扩张的进程 */
-  const pending: Array<{ row: DatedRow; key: RootKey }> = [];
-
-  /** 认领；已经被认领、或不认的进程返回 false */
-  const claim = (row: DatedRow, key: RootKey): boolean => {
-    if (rootOf.has(row.pid) || blocked.has(row.pid)) return false;
-    rootOf.set(row.pid, key);
-    const list = members.get(key);
-    if (list === undefined) members.set(key, [row.pid]);
-    else list.push(row.pid);
-    return true;
-  };
+  /** 每一行的归属：没有条目 = 还没有归属；根键 = 只可能是这一个根的；BLOCKED = 有争议 */
+  const owner = new Map<DatedRow, Ownership>();
+  /** 归属不可被覆盖的行：O4 认下的、O1 胜出的 */
+  const fixed = new Set<DatedRow>();
+  /** 归属刚变过、还没向下扩张的行 */
+  const pending: DatedRow[] = [];
 
   /**
-   * 规则直接判出来的行先提候选再落定：一行只被一个根提出才认领，被两个以上的根提出就不认
-   * （值 null = 有争议）。先到先得会在 pid 复用时把一个根的进程树判给另一个根；都不认的代价
-   * 只是那一拍上漏认（设计附录 A 的 R-P6）。
+   * 把一个候选归属并入某一行：与现有归属是同一个根不变；两个不同的根升为争议；
+   * 已是争议或不可被覆盖的行不受影响。
    */
-  const proposals = new Map<DatedRow, RootKey | null>();
-  const propose = (row: DatedRow, key: RootKey): void => {
-    if (rootOf.has(row.pid) || blocked.has(row.pid)) return;
-    const prior = proposals.get(row);
-    if (prior === undefined) proposals.set(row, key);
-    else if (prior !== key) proposals.set(row, null);
-  };
-  const settle = (): void => {
-    for (const [row, key] of proposals) {
-      if (key === null) blocked.add(row.pid);
-      else if (claim(row, key)) pending.push({ row, key });
+  const offer = (row: DatedRow, value: Ownership): void => {
+    const current = owner.get(row);
+    if (current === undefined) {
+      owner.set(row, value);
+    } else if (current === value || current === BLOCKED || fixed.has(row)) {
+      return;
+    } else {
+      owner.set(row, BLOCKED);
     }
-    proposals.clear();
+    pending.push(row);
   };
 
   // 1. O4 精确身份
@@ -296,47 +284,77 @@ function attributeIndexed(
     const row = index.rows.get(pid);
     if (row === undefined) continue;
     const key = byStart.get(row.startMs);
-    if (key !== undefined && claim(row, key)) pending.push({ row, key });
+    if (key === undefined) continue;
+    owner.set(row, key);
+    fixed.add(row);
+    pending.push(row);
   }
 
-  // 前提（R-P7）：开拍早于登记的根不参与这一拍的判定——它的 O1、直接子进程窗口、活链扩张都不认
+  // 前提（R-P7）：开拍早于登记的根不参与这一拍的判定
   const present = roots.filter((root) => participatesIn(index, root));
 
-  // 2. O1 根自己的那一行
+  // 2. O1：根自己的那一行。先在各根之间裁——只有一个根提出才算它赢下
+  const claimed = new Map<DatedRow, Ownership>();
   for (const root of present) {
     const row = aliveRowOf(index.rows, root);
-    if (row !== null) propose(row, rootKeyOf(root.pid, root.spawnedAt));
-  }
-  settle();
-
-  // 3. 直接子进程：活根按 O2（父进程就在快照里，只核下界），退出的根按 O3 / O5 的窗口
-  for (const root of present) {
-    const hit = directChildTest(index.rows, root);
-    if (hit === null) continue;
+    if (row === null) continue;
     const key = rootKeyOf(root.pid, root.spawnedAt);
+    const prior = claimed.get(row);
+    if (prior === undefined) claimed.set(row, key);
+    else if (prior !== key) claimed.set(row, BLOCKED);
+  }
+  for (const [row, value] of claimed) {
+    // 已被 O4 认走：身份记录更硬
+    if (owner.has(row)) continue;
+    owner.set(row, value);
+    if (value !== BLOCKED) fixed.add(row);
+    pending.push(row);
+  }
+
+  // 3. 没赢下自己那一行的根：直接子进程按 O3 / O5 的时间窗口提候选
+  for (const root of present) {
+    const key = rootKeyOf(root.pid, root.spawnedAt);
+    // 这个 pid 现在的持有者（在快照里）
+    const holder = index.rows.get(root.pid);
+    // 赢下自己那一行的根：直接子进程由 O2 从那一行扩张（第 4 步）
+    if (holder !== undefined && owner.get(holder) === key) continue;
+    const window = deadChildWindow(root);
+    if (window === null) continue;
     for (const child of index.children.get(root.pid) ?? []) {
-      if (hit(child)) propose(child, key);
-    }
-  }
-  settle();
-
-  // 4. O2 沿活链扩张：已认领的进程的子进程归同一个根，每一步都核下界
-  for (;;) {
-    const next = pending.pop();
-    if (next === undefined) break;
-    for (const child of index.children.get(next.row.pid) ?? []) {
-      if (isLiveChild(child, next.row) && claim(child, next.key)) pending.push({ row: child, key: next.key });
+      // 子进程出生时这个 pid 已经归现在的持有者（持有者活着，pid 不可能同时归别人）：
+      // 它的父进程是那位持有者，不是这个根——死根的窗口只管持有者启动之前出生的子进程
+      if (holder !== undefined && holder.startMs <= child.startMs) continue;
+      if (inWindow(child.startMs, window)) offer(child, key);
     }
   }
 
+  // 4. 活链扩张（O2）。每一行的归属至多变两次（根键 → 争议），所以必然终止；
+  //    offer 是可交换、可结合的并，结果与处理次序无关
+  for (let i = 0; i < pending.length; i += 1) {
+    const row = pending[i];
+    if (row === undefined) continue;
+    const value = owner.get(row);
+    if (value === undefined) continue;
+    for (const child of index.children.get(row.pid) ?? []) {
+      if (isLiveChild(child, row)) offer(child, value);
+    }
+  }
+
+  for (const [row, value] of owner) {
+    if (value === BLOCKED) continue;
+    rootOf.set(row.pid, value);
+    const list = members.get(value);
+    if (list === undefined) members.set(value, [row.pid]);
+    else list.push(row.pid);
+  }
   for (const list of members.values()) list.sort((a, b) => a - b);
   return { rootOf, members };
 }
 
 /**
  * 击杀目标（设计 §5.6）：所给各根的存活闭包里，父进程不在闭包里的进程。
- * 活着的子树由父进程那一次 taskkill /T 覆盖（包括快照之后才出生的），所以只选顶端；
- * 断链的孤儿父进程不在闭包里，各自入选。返回 pid 升序。
+ * 活着的子树由击杀脚本沿父子表逐跳核对因果后覆盖（包括快照之后才出生的，附录 A 的 R-P8），
+ * 所以只选顶端；断链的孤儿父进程不在闭包里，各自入选。返回 pid 升序。
  */
 export function pickKillTargets(attribution: Attribution, snapshot: WinSnapshot, keys: readonly RootKey[]): number[] {
   const closure = new Set<number>();

@@ -362,6 +362,63 @@ describe('attribute（补充：空输入、每条规则的边界、余量改单�
     expect(a.members.get(K(100, 1550))?.sort()).toEqual([100, 600]);
   });
 
+  it('评审 Important 2（O4 劫持）：别的根凭身份记录占着这个 pid 的活进程，死根不得把它的子进程当成自己的直接子进程', () => {
+    // pid 100 现在是根乙（已保留）的活进程，凭身份记录归 200:500；死根甲还在册。甲的 O1 窗口 [970, 1070]
+    // 罩着这一行，但那一行不是甲赢下的——甲的直接子进程只能按 O3 窗口 [970, 1080] 认，2000 启动的 300 不在其中
+    const rootB = root(200, 500, { kept: true });
+    const jia = root(100, 1020, { exitedAt: 1030, streamSessionId: 's2' });
+    const seen = [obs(100, 200, 1040, 200, 500)];
+    const a = attribute(snap(9000, [row(200, 1, 500), row(100, 200, 1040), row(300, 100, 2000)]), [rootB, jia], seen);
+    expect(a.members.get(K(200, 500))?.sort()).toEqual([100, 200, 300]);
+    expect(a.members.get(K(100, 1020))).toBeUndefined();
+  });
+
+  it('评审 Important 2（O5 截断）：另一根的活后代复用了死根的 pid，它的子进程归活链那一头，不被死根的 O5 窗口截走', () => {
+    // 100 是根乙的活后代（2500 启动、复用了 pid 100）；300 是它的子进程。死根甲最后一次见到是 1500，
+    // O5 窗口 [950, 3500] 罩得住 300——但 300 出生时 pid 100 已经归 100 那个进程了，它的父进程不可能是甲
+    const rootB = root(200, 500, { kept: true });
+    const jia = root(100, 1000, { lastSeenAt: 1500, streamSessionId: 's2' });
+    const a = attribute(snap(9000, [row(200, 1, 500), row(100, 200, 2500), row(300, 100, 3000)]), [rootB, jia], []);
+    expect(a.members.get(K(200, 500))?.sort()).toEqual([100, 200, 300]);
+    expect(a.members.get(K(100, 1000))).toBeUndefined();
+  });
+
+  it('同一缺陷的另一半：现在占着这个 pid 的进程不属于任何根，它的子进程同样不被死根的窗口认走', () => {
+    // 没有别的根来争，只有死根甲的 O5 窗口罩着 300——它其实是无关进程 100 的子进程
+    const jia = root(100, 1000, { lastSeenAt: 1500 });
+    const a = attribute(snap(9000, [row(100, 1, 2500), row(300, 100, 3000)]), [jia], []);
+    expect(a.rootOf.size).toBe(0);
+  });
+
+  it('死根的窗口只管「现在这位 pid 持有者启动之前」出生的子进程：之前的照常归死根，之后的跟随持有者（含端点）', () => {
+    const jia = root(100, 1000, { lastSeenAt: 5000, streamSessionId: 's1' });
+    const yi = root(100, 3000, { streamSessionId: 's2' });   // 复用 pid 100 的活根
+    const s = snap(9000, [row(100, 1, 3000), row(500, 100, 2500), row(600, 100, 3000), row(700, 100, 3100)]);
+    const a = attribute(s, [jia, yi], []);
+    // 500 在持有者 3000 启动之前出生，落在甲的 O5 窗口 [950, 7000] 里，活链也够不着它——归甲
+    expect(a.members.get(K(100, 1000))?.sort()).toEqual([500]);
+    // 600（恰好在持有者启动那一刻出生）与 700：父进程是持有者，归乙
+    expect(a.members.get(K(100, 3000))?.sort()).toEqual([100, 600, 700]);
+  });
+
+  it('争议沿活链向下传：双 O1 争议的 shell，它的子进程、孙进程不属于任何一个根', () => {
+    const jia = root(100, 1000, { spawnCalledAt: 980, exitedAt: 1050, streamSessionId: 's1' });
+    const yi = root(100, 1040, { spawnCalledAt: 980, streamSessionId: 's2' });
+    const s = snap(6000, [row(100, 1, 1030), row(500, 100, 1100), row(600, 500, 1200)]);
+    expect(attribute(s, [jia, yi], []).rootOf.size).toBe(0);
+    // 只登记甲时整棵树归甲：不认是因为有争议，不是这棵树本身认不出
+    expect(attribute(s, [jia], []).members.get(K(100, 1000))?.sort()).toEqual([100, 500, 600]);
+  });
+
+  it('O1 胜出者的归属不可被覆盖：死根的窗口罩得住它那一行也不算', () => {
+    // 根乙的 shell（pid 500）的父 pid 是 100——死根甲的 O3 窗口 [950, 1550] 罩得住它，但登记说了它是乙的
+    const jia = root(100, 1000, { exitedAt: 1500, streamSessionId: 's1' });
+    const yi = root(500, 1200, { streamSessionId: 's2' });
+    const a = attribute(snap(9000, [row(500, 100, 1200), row(800, 500, 1300)]), [jia, yi], []);
+    expect(a.members.get(K(500, 1200))?.sort()).toEqual([500, 800]);
+    expect(a.members.get(K(100, 1000))).toBeUndefined();
+  });
+
   it('根自己的那一行先于「它是别人的子进程」：嵌套的根各归各的，闭包不串', () => {
     // 根乙（pid 500）的父进程是根甲。生产里 shell 都由 runtime 子进程直接拉起、不会真的嵌套；
     // 但旧根的 pid 被复用成 runtime 子进程的 pid 时就是这副形状——这里锁的是认领的次序
