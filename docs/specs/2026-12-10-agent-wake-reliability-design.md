@@ -466,3 +466,44 @@ void router
 | R-P10 | 新回合清除块按 `assignmentId` 过滤——同一会话里其他成员的 kickoff 不清队长的排队项（B9 锁）。 |
 | R-P11 | flush 的让位删除只认 `hasLaneClaim`（在途派发——其清除块会处理）；只有 `getLaneOf` 在场（另一作用域的在跑回合 / 陈旧条目，历史里没有答复行）时保留队列、跳过本次（B10 锁）。 |
 | R-P12 | 3 个 hub 套件（`worker-answer-consume` / `reconnect-reconcile` / `simhub-interventions`）走真实 `deliverHumanAnswer` + router mock，是合法消费面——机械改名修入 Task 4 同一提交（计划首稿漏列，设计 §7 第 6 条已补列）。 |
+
+## 附录 C：延后小项修复批次（2026-12-11）
+
+分支 `fix/agent-wake-reliability-followups`，计划 `docs/plans/2026-12-11-agent-wake-reliability-followups.md`。合入 main 前的评审分诊留了 14 条「不阻塞合并」的小项，全部在测试、注释、文案层面；本批一次修完，运行时行为不变。
+
+### C.1 清单与处置
+
+| # | 小项 | 处置 | 落点 |
+|---|---|---|---|
+| 1 | B4 只锁了「重试不吃预算」，没锁「重试仍是 30s」 | 新增 B5：29_999ms 未到点、30_000ms 报 `工具发现超时（30s）` | `mcp-discovery-budget.test.ts` |
+| 2 | 钳制分支缺「后续 server 只拿到剩余预算」的形状 | 新增 B6：单 server 100ms / 总 150ms，A 超时后 B 的超时是 50ms | 同上 |
+| 3 | 预算用例的 stderr 噪声 | `process.stderr.write` 打桩（同 `mcp-turn-start-refresh.test.ts`） | 同上 |
+| 4 | 钳制后超时文案带小数秒 | 新增 `formatTimeoutSeconds`（C.2） | `mcp-bridge.ts` |
+| 5 | flush 顺序未锁 | 新增 B11（同会话多条按入队顺序拼接、流 id 取最后一条带的）、B12（两个会话都有排队项时都被叫起）、B13（结束会话有排队项时先叫起、不做周期闭合） | `router-human-answer.test.ts` |
+| 6 | 多条排队项合并没测 | 并入 B11（只叫起一次） | 同上 |
+| 7 | `RouterService.stop()` 清队列没测 | 新增 B14 | 同上 |
+| 8 | 叫起失败的 `.catch` 没测 | 新增 B15 | 同上 |
+| 9 | 人工答复载荷没用精确断言 | 改精确对象断言，另加键集断言 | `human-answer-inject.test.ts`、`lifecycle-runs-human.test.ts` |
+| 10 | 悬空注释 | 删旧句子括号的尾巴 | `lifecycle-runs-human.test.ts` |
+| 11 | 重复 SQL | `systemRows` 多返回一列，两处内联 SQL 收进助手 | 同上 |
+| 12 | 两条未用的类型导入 | 删除 | `worker-answer-consume.test.ts` |
+| 13 | fork 夹具的 HTTP 400 日志 | 夹具改回一帧合法补全（C.3） | 两个 `*-fork.test.ts` |
+| 14 | `RouterService.stop()` 清周期注入窗口的接线没锁 | 新增接线锁用例 | `cycle-inject.test.ts` |
+
+两处更正：第 12 条此前误记为在 `lifecycle-runs-human.test.ts`（该文件 eslint 0 问题），实际在 `worker-answer-consume.test.ts`（`TaskRow`、`RemoteInterveneEventInput`，`1241c51f` 引入）；第 14 条此前笼统记为「接线未锁」，`deleteSessionOp`（`session-ops.test.ts`）与 `stopAll`（`stop-all-emergency.test.ts`）两处早有锁，缺的只是 `stop()`。
+
+### C.2 超时文案的取整规则
+
+至多保留一位小数（四舍五入到 0.1s），整秒不带小数点：`10_000` → `10s`、`9_987` → `10s`、`4_320` → `4.3s`、`30_000` → `30s`。只有 `requestMcpListTools` 的超时文案用它；「预算已用尽」一句的秒数恒为常量（20s），不动。测试里 10–20ms 的小预算会显示 `0s`，只出现在已静音的 stderr 行里。
+
+### C.3 fork 夹具为什么改成功路径
+
+子进程 stdio 是 `['inherit', 'inherit', 'inherit', 'ipc']`（`runtime-spawner.ts`），测试拦不住它的 stderr；加测试钩子去静音会把真错误一起藏掉。所以夹具改回一帧合法补全（帧形状同 `runtime-history-toolcalls.test.ts` 的 SSE 夹具），回合正常收尾，那两行日志自然消失。
+
+代价：这两个真实 fork 用例不再顺带覆盖「模型失败 → end(error)」，该路径由 `runtime-task-driven` / `dispatch-parallel` 的源码级用例覆盖。两个用例锁的「start + end chunk 必达」不变，end 的 `finishReason` 由 `error` 变 `stop`。
+
+### C.4 不做的事
+
+- 不改任何运行时行为（取整只动一处展示文本）。
+- 不处理 §9 的已知限制（周期路径残留竞态、§9.7、§9.8）。
+- 其它测试文件自己的 stderr 噪声不在本批范围。
