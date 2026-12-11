@@ -390,6 +390,58 @@ const pendingCycleInjects = new Map<string, PendingCycleInject[]>();
 /** sessionId → 合批定时器（unref 不阻塞退出；会话删除/实例停机回收） */
 const cycleInjectTimers = new Map<string, NodeJS.Timeout>();
 
+// === 人工答复忙时排队（fix/agent-wake-reliability Task 3）===
+// 用户答复 question / tool_gate 时队长的回合还在收尾——直接 routeUserChat 会把
+// 答复 steer 进一个即将结束的回合，答复丢失。这里做模块级排队（与
+// pendingCycleInjects 同法）：routeHumanAnswer 忙时入队；空闲边沿（onPmIdle →
+// flushPendingHumanAnswers）按 assignmentId 遍历**所有**有排队项的会话叫起
+// （R-P6：AgentRunner.maybeFireIdle 只在整 runner 空闲时触发、且只带最后结束
+// 会话的 id，只 flush 该会话会让同 agent 其它会话的排队答复搁浅）；新回合开启
+// （dispatchChatTask）清除更早的排队项——并发回合的历史已含答复行（任务 4 的
+// deliverHumanAnswer 先落库再路由）。「task-config 已下发但子进程尚未读历史」
+// 的窄窗口可能重复叫起一次——按 at-least-once 接受（设计 §9.6），不加子进程
+// 侧 ack。清理点：stopAll（会话急停）/ stop（服务级停机）/ 会话解散
+// （clearPendingHumanAnswers，任务 4 接线）。
+
+export interface RouteHumanAnswerInput {
+  /** 目标会话 id */
+  sessionId: string;
+  /** 目标队长实例 id */
+  assignmentId: string;
+  /** 答复正文（deliverHumanAnswer 已落库的系统行正文） */
+  body: string;
+  /** 可选：外部已生成的流 id（缺省 routeUserChat 自动 randomUUID） */
+  streamSessionId?: string;
+}
+
+/** 一条排队中的人工答复 */
+interface PendingHumanAnswer {
+  body: string;
+  streamSessionId?: string;
+  /** 入队时刻（dispatchChatTask 开新回合时据此清除更早的项） */
+  queuedAt: number;
+  /** 目标队长实例 id：空闲边沿按它挑出本 leader 名下所有有排队项的会话 */
+  assignmentId: string;
+}
+
+/** sessionId → 排队中的人工答复（模块级——进程内存态，stop 归零） */
+const pendingHumanAnswers = new Map<string, PendingHumanAnswer[]>();
+
+/** 会话解散时清（与 clearPendingCycleInject 同位置；导出给 im/session-ops，任务 4 接线） */
+export function clearPendingHumanAnswers(sessionId: string): void {
+  pendingHumanAnswers.delete(sessionId);
+}
+
+/** 测试钩子：浅拷贝快照（不暴露 live Map——测试不得改写队列本体） */
+export function __pendingHumanAnswersForTest(): ReadonlyMap<string, readonly PendingHumanAnswer[]> {
+  return new Map([...pendingHumanAnswers].map(([k, v]) => [k, [...v] as const]));
+}
+
+/** 测试钩子：清空全部排队项（用例隔离） */
+export function __resetPendingHumanAnswersForTest(): void {
+  pendingHumanAnswers.clear();
+}
+
 // === 会话停止标记（Task 7 必带项 3，INV-9）===
 // stopAll 给会话打标记；叫起派发的异步链（await ensureRunner）恢复后据此复核，
 // 「await 期间会话被停止」→ 放弃叫起。判「是否被停止」而非「投递状态在不在」：
@@ -696,6 +748,100 @@ export class RouterService {
   }
 
   /**
+   * 人工答复路由（fix/agent-wake-reliability Task 3；任务 4 的
+   * deliverHumanAnswer 改走这里，取代忙时 steer）。分流：
+   *   - 未闭合周期 → 走既有 routeUserChat 注入合批路径（周期结构不打断，
+   *     8s 窗口合并单发——不排队，B6）
+   *   - 队长闲（无车道条目且无占道标记）→ 直接 routeUserChat 派发（既有语义，
+   *     B5）
+   *   - 队长忙（回合在跑或占道在途）→ 排队，不再 steer——旧路径会把答复注进
+   *     一个即将结束的回合，答复丢失；空闲边沿（onPmIdle →
+   *     flushPendingHumanAnswers）叫起新回合消费（B1 / B2）。答复正文行由
+   *     调用方（deliverHumanAnswer）先行落库，排队期间新开的回合从历史读到，
+   *     不会因此丢答复
+   */
+  async routeHumanAnswer(input: RouteHumanAnswerInput): Promise<void> {
+    if (hasOpenCycle(input.sessionId).open) {
+      await this.routeUserChat(input);
+      return;
+    }
+    const busy =
+      getLaneOf(input.sessionId, input.assignmentId) !== null ||
+      hasLaneClaim(input.sessionId, input.assignmentId);
+    if (!busy) {
+      await this.routeUserChat(input);
+      return;
+    }
+    const item: PendingHumanAnswer = {
+      body: input.body,
+      ...(input.streamSessionId !== undefined ? { streamSessionId: input.streamSessionId } : {}),
+      queuedAt: Date.now(),
+      assignmentId: input.assignmentId,
+    };
+    const cur = pendingHumanAnswers.get(input.sessionId);
+    if (cur) cur.push(item);
+    else pendingHumanAnswers.set(input.sessionId, [item]);
+    logger.info('人工答复已排队（目标回合在跑）', {
+      sessionId: input.sessionId,
+      assignmentId: input.assignmentId,
+      count: pendingHumanAnswers.get(input.sessionId)!.length,
+    });
+  }
+
+  /**
+   * 空闲边沿的人工答复叫起（onPmIdle 第 2.5 步，R-P6 / R-P9 / R-P11）：按
+   * assignmentId 遍历**所有**有排队项的会话逐会话复核并叫起——同一 agent 可能
+   * 在多个会话各有回合，空闲边沿只带最后结束会话的 id，只 flush 该会话会让同
+   * agent 其它会话的排队答复搁浅。**返回值只看结束会话本身是否被叫起**
+   * （R-P9）：兄弟会话的叫起不跳过结束会话的闭合 / 收尾提醒 / 交接行——否则
+   * 结束会话唯一的空闲边沿被吞，自然闭合（§6.6）、一次性提醒（D22）与交接行
+   * （§7.5）都不再有机会发生。flush 时某会话有本 agent 的在途派发（占道标记
+   * 在场，R-P11）→ 该会话整份让位删除：并发回合的历史已含答复行（行已落库），
+   * 它自己的清除块随后收尾；只有车道条目在场（另一作用域的在跑回合 / 陈旧
+   * 条目）→ **保留队列跳过**——那个回合开始于答复入队之前，历史不含答复行，
+   * 删了就是丢；它自己回合结束的边沿会再来 flush。叫起经 routeUserChat
+   * fire-and-forget（失败只留痕——答复行已落库，用户下次发消息时回合从历史
+   * 读到；不自动重试，同 wakeLeader 的 AL-R17 口径）。
+   * @returns **结束会话**是否被叫起（真则 onPmIdle 到此为止，闭合判定留给
+   *          叫起回合自己的空闲边沿；只叫起了兄弟会话 → 继续走闭合判定）
+   */
+  private flushPendingHumanAnswers(endingSessionId: string, assignmentId: string): boolean {
+    // 逐会话复核（B5）：空闲边沿时该 agent 的全部回合已归零，但排队项可能
+    // 散在同 agent 名下的多个会话——不能只处理最后结束的那个会话
+    let wokeEnding = false;
+    for (const [sessionId, items] of [...pendingHumanAnswers]) {
+      if (!items.some((i) => i.assignmentId === assignmentId)) continue;
+      // R-P11：本会话该 agent 的在途派发（占道标记在场）→ 让位删除，它的清除
+      // 块会收尾；只有车道条目在场（另一作用域的在跑回合 / 陈旧条目）→ 保留
+      // 队列跳过——派发与车道条目的关键差别：在途派发的回合历史必含答复行
+      //（答复先落库后路由），另一作用域的在跑回合未必
+      if (hasLaneClaim(sessionId, assignmentId)) {
+        pendingHumanAnswers.delete(sessionId);
+        logger.info('人工答复排队项让位给并发新回合', { sessionId, assignmentId, count: items.length });
+        continue;
+      }
+      if (getLaneOf(sessionId, assignmentId)) continue;
+      pendingHumanAnswers.delete(sessionId);
+      const body = items.map((i) => i.body).join('\n\n');
+      const streamSessionId = [...items].reverse().find((i) => i.streamSessionId)?.streamSessionId;
+      logger.info('人工答复排队项叫起新回合', { sessionId, assignmentId, count: items.length });
+      if (sessionId === endingSessionId) wokeEnding = true;
+      void this.routeUserChat({
+        sessionId,
+        assignmentId,
+        body,
+        ...(streamSessionId !== undefined ? { streamSessionId } : {}),
+      }).catch((err: unknown) => {
+        logger.warn('人工答复叫起失败（答复行已落库）', {
+          sessionId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    }
+    return wokeEnding;
+  }
+
+  /**
    * 共享占道循环（autonomous-leader D20 / INV-2 §6「同步占道」）：routeUserChat
    * 主路径 / 周期注入回落共用。每「趟」判定序（命中即执行，至多 3 趟）：
    *   a. 车道条目属于本 agent 且 steer 可用 → 注入当前回合（skipSteer 只跳过
@@ -882,6 +1028,31 @@ export class RouterService {
         ...(input.turnKind ? { turnKind: input.turnKind } : {}),
       };
       await runner.executeTask(task);
+      // 新回合开启：清除更早的人工答复排队项（fix/agent-wake-reliability
+      // Task 3）——本回合的 task-config 已下发，历史已含此前落库的答复行；
+      // 排队项再叫起就是重复回合。「task-config 已发、子进程尚未读历史」的
+      // 窄窗口可能漏清一次 → 重复叫起一次，按 at-least-once 接受（设计 §9.6，
+      // 不加子进程侧 ack）。queuedAt <= dispatchedAt 判「更早」：本块与
+      // executeTask 之间无让出点，此刻新入队的项不可能早于该时刻。
+      // assignmentId 过滤（R-P10）：本块也处理同会话其他成员的回合（kickoff /
+      // 成员派发）——成员的回合不是排队项的收件人，其历史也不含队长的答复行，
+      // 清了队长的项就丢（队长的下一个边沿 flush 到空队列 → 无叫起）
+      const dispatchedAt = Date.now();
+      const queued = pendingHumanAnswers.get(input.sessionId);
+      if (queued) {
+        const keep = queued.filter(
+          (i) => i.queuedAt > dispatchedAt || i.assignmentId !== input.assignmentId,
+        );
+        const removed = queued.length - keep.length;
+        if (keep.length === 0) pendingHumanAnswers.delete(input.sessionId);
+        else pendingHumanAnswers.set(input.sessionId, keep);
+        if (removed > 0) {
+          logger.info('新回合已开启，清除更早的人工答复排队项', {
+            sessionId: input.sessionId,
+            removed,
+          });
+        }
+      }
       // v2.3 会话车道注册（spec §4.1）：顶层流派发即占道；dispatch 子流走
       // routeDispatch 不经此路径，天然不注册（并行委派能力保留）。
       // 同步占道下 registerLane 同时是在途占道标记的收口（session-lane 内清标记
@@ -2360,6 +2531,9 @@ export class RouterService {
     // ⓪ 投递队列清空（Step 5，替代原 ⑥ pendingDeliveries.clear——用户停止
     //    之后产生的回执只落行不再投递，设计 §6.5 / D14「不投递」口径）
     this.receiptDelivery.clear(sessionId);
+    // ⓪ 人工答复排队项一并作废（fix/agent-wake-reliability Task 3）：用户
+    //    急停之后不再为排队答复叫起新回合（排队项与投递队列同位置清除）
+    clearPendingHumanAnswers(sessionId);
     // ⓪b 停止标记（Task 7 必带项 3）：叫起派发的异步链（await ensureRunner）
     //    恢复后据此复核放弃（判「是否被停止」而非「投递状态在不在」——硬超时
     //    收尾先 clear 再叫起，按状态存在性判会把超时收尾吞掉）。新周期开启或
@@ -2940,6 +3114,10 @@ export class RouterService {
    *      预算耗尽的边沿不再为未确认注入先叫起一个绕过续期卡的回合）
    *   2. `receiptDelivery.onLeaderIdle(sessionId)`——仍有未确认注入的回执按
    *      「未投递」回到空闲路径重投（一次叫起全部）；若因此叫起了回合，返回
+   *   2.5 人工答复排队项叫起（fix/agent-wake-reliability Task 3，R-P6 / R-P9）：
+   *      按 assignmentId 遍历本 leader 名下全部有排队项的会话逐会话叫起；返回值
+   *      只看结束会话是否被叫起——只叫起了兄弟会话时继续走闭合判定（结束会话
+   *      的周期闭合 / 收尾提醒不能被吞）；结束会话被叫起 → 返回
    *   3. 只要 `forcedExit` 为真 → 返回（出错 / 被中断：不闭合，投护照常——
    *      空闲叫起会继续把主 agent 叫起来）
    *   4. 正常收尾才走闭合判定 `closeOrRemindOnIdle(sessionId)`：
@@ -2988,6 +3166,11 @@ export class RouterService {
     //（B8：重投动作的 info 单一来源在 ReceiptDelivery「空闲边沿重投未确认
     // 回执」——此前的「…（叫起新回合）」与之重复，每个投递动作只留一条）
     if (this.receiptDelivery.onLeaderIdle(sessionId)) return;
+    // 2.5 人工答复排队项叫起（fix/agent-wake-reliability Task 3，R-P6/R-P9）：
+    //     按 assignmentId 遍历本 leader 名下全部有排队项的会话；返回值只看
+    //     **结束会话**是否被叫起——只叫起了兄弟会话时继续走闭合判定（结束
+    //     会话的周期闭合 / 收尾提醒不能被吞）；结束会话被叫起 → 到此为止
+    if (this.flushPendingHumanAnswers(sessionId, assignmentId)) return;
     // 3. 强制收尾（非预算）：一律不做闭合判定（D16——闭合判定只在正常收尾做；
     //    出错 / 被中断不闭合、投护照常）
     if (forcedExit) return;
@@ -3352,5 +3535,8 @@ export class RouterService {
     // 清除点是用户发消息 / 新周期开启；在 stopAll 里 clear 是行为回归，不做
     stoppedSessions.clear();
     cycleReminderMarks.clear();
+    // 人工答复排队项同为进程内存态（fix/agent-wake-reliability Task 3）：
+    // 退出归零——同进程内重建 RouterService 的场景不继承旧队列
+    pendingHumanAnswers.clear();
   }
 }

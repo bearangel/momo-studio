@@ -46,13 +46,13 @@ import path from 'node:path';
 import os from 'node:os';
 
 // ── mock 边界打桩（worker-answer-consume.test.ts / ipc.test.ts 同款）──────────
-const { routeUserChatMock, pushSessionMessageMock, mockBroadcastDeny } = vi.hoisted(() => ({
-  routeUserChatMock: vi.fn<(input: unknown) => Promise<void>>(),
+const { routeHumanAnswerMock, pushSessionMessageMock, mockBroadcastDeny } = vi.hoisted(() => ({
+  routeHumanAnswerMock: vi.fn<(input: unknown) => Promise<void>>(),
   pushSessionMessageMock: vi.fn<(msg: unknown) => void>(),
   mockBroadcastDeny: vi.fn((): boolean => false),
 }));
 vi.mock('../../src/main/agent/router-bootstrap', () => ({
-  getRouterService: () => ({ routeUserChat: routeUserChatMock }),
+  getRouterService: () => ({ routeHumanAnswer: routeHumanAnswerMock }),
 }));
 vi.mock('../../src/main/agent/stream-relay', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/main/agent/stream-relay')>()),
@@ -480,7 +480,7 @@ beforeEach(() => {
   // A3/F3：presence 注入（原 hub/index mock 旁路——originNodeName 数据源注入化）
   setPresenceNodesProvider(() => simhubShared.presenceNodes);
   terminalCalls.length = 0;
-  routeUserChatMock.mockReset().mockResolvedValue(undefined);
+  routeHumanAnswerMock.mockReset().mockResolvedValue(undefined);
   pushSessionMessageMock.mockClear();
   mockBroadcastDeny.mockClear();
   mockSend.mockClear();
@@ -796,14 +796,12 @@ async function lfThroughSubmitted(): Promise<{
   expect(sys).toHaveLength(1);
   expect(sys[0]!.event_type).toBe('human_answer');
   expect(sys[0]!.body.startsWith('【人工答复】')).toBe(true);
-  expect(routeUserChatMock).toHaveBeenCalledTimes(1);
-  // P1 Task 10：注入分流——不带 systemKickoff（队长回合存续时进入当前回合，
-  // 不并发第二个回合；分流本体由 router 侧既有测试覆盖）
-  expect(routeUserChatMock).toHaveBeenCalledWith(
+  expect(routeHumanAnswerMock).toHaveBeenCalledTimes(1);
+  // Task 4（2026-12-10）：投递走 routeHumanAnswer——忙时排队 / 闲时派发取代
+  // steer；分流本体由 router 侧既有测试覆盖
+  expect(routeHumanAnswerMock).toHaveBeenCalledWith(
     expect.objectContaining({ sessionId: workerExecSessionId, assignmentId: 'inst-1' }),
   );
-  const kickoffCall = routeUserChatMock.mock.calls[0]![0] as { systemKickoff?: boolean };
-  expect(kickoffCall.systemKickoff).toBeUndefined();
 
   // ⑧ worker submitRun → S2 桥 report submitted（载荷断言）
   await submitRun(worker.id, { summary: '交付完成', files: ['a.ts'] });
@@ -1158,7 +1156,7 @@ describe('场景 4（断线重连）：离线降级 + S7 对账收敛 + 幂等�
     expect(answerHuman(req2.id, { completed: true }, 'local')).toEqual({ disposition: 'answered' });
     expect(getTask(worker.id)!.status).toBe('waiting_human');
     expect(getActiveRun(worker.id)!.status).toBe('waiting_human');
-    expect(routeUserChatMock).toHaveBeenCalledTimes(1); // 本地自答注入唤醒
+    expect(routeHumanAnswerMock).toHaveBeenCalledTimes(1); // 本地自答注入唤醒
 
     // ⑤ 发起方远端代答 #1（发起方节点自有连接——SimHub 直调代表；worker 错过回执）
     sim.applyAnswer(dl, req1.id, { selected: ['A'], text: '远端选 A' }, SELF_NODE);
@@ -1172,7 +1170,7 @@ describe('场景 4（断线重连）：离线降级 + S7 对账收敛 + 幂等�
     expect(req1After.answeredByNodeId).toBe(`remote:${SELF_NODE}`);
     expect(JSON.parse(req1After.answerJson!)).toEqual({ selected: ['A'], text: '远端选 A' });
     expect(systemRows(workerExecSessionId).filter((r) => r.event_type === 'human_answer')).toHaveLength(2); // #2 自答 + #1 对账补注入
-    expect(routeUserChatMock).toHaveBeenCalledTimes(2);
+    expect(routeHumanAnswerMock).toHaveBeenCalledTimes(2);
     const mirror1After = getHumanRequest(mirror1.id)!;
     expect(mirror1After.status).toBe('answered'); // 发起方镜像收敛（tryAnswer，不注入不唤醒）
     expect(mirror1After.answeredByNodeId).toBe(`remote:${SELF_NODE}`);

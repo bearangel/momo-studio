@@ -147,6 +147,8 @@ if (!response.ok) {
 
 ### 6.2 乙：回合起点补发现
 
+> 加注（2026-12-10，agent 唤醒可靠性修复）：**boot 的启动期发现现带独立预算**——单 server 10s、总预算 20s（`mcp-bridge.ts` 的 `BOOT_MCP_DISCOVERY_PER_SERVER_MS` / `BOOT_MCP_DISCOVERY_TOTAL_MS`，只在 boot 传给 `discoverMcpTools`）；预算超时 / 跳过的服务器走同一个 `reportDiscoveryFailure` 登记，首次失败立即到期，由本节的首回合起点重试补发现。父进程 `runtime-ready` 握手超时由 30s 提到 60s（`runtime-spawner.ts` 的 `RUNTIME_READY_TIMEOUT_MS`，与预算有关系锁 `≥ 总预算 + 30s`）。本节的回合起点重试与 `tools/call` 仍是 30s 单请求上限，不传预算。见 `docs/specs/2026-12-10-agent-wake-reliability-design.md`。
+
 **`electron/src/main/agent/mcp-bridge.ts`**
 
 - 模块级登记表 `Map<serverName, { error, failures, nextRetryAt }>` 与退避表 `[60s, 5min, 15min]`。
@@ -233,7 +235,7 @@ if (!response.ok) {
 - `tools/call` 重试的前提是「404 = 请求没被处理」（规范语义）。上游处理完请求仍回 404 的话可能重复执行——官方 SDK 的客户端是同样的取舍。
 - 一回合一进程的非常驻 runtime 没有「下一回合」，乙对它无感。快速会话的回合由 WarmPool 预热子进程服务（不是每回合各 fork 一个）：工具发现发生在预热子进程启动时（`agent.start` 时或上一回合进行中），启动发现失败的预热进程在它服务的第一个回合起点重试——真机 T3 / T4 实证（附录 C8）。
 - 退避期内该服务器的工具不可用，但没有新提示（上一次失败提示仍然成立）。
-- 服务器挂起不响应时，回合起点的重试最多等 30 秒（与启动发现同一个单请求上限）；退避保证最多 60 秒 / 5 分钟 / 15 分钟一次。**重试等待期间**「停止」生效（R16），主进程那边的 `mcp:listTools` 处理会继续跑完，无害。
+- 服务器挂起不响应时，回合起点的重试最多等 30 秒（与启动发现同一个单请求上限）；退避保证最多 60 秒 / 5 分钟 / 15 分钟一次。**重试等待期间**「停止」生效（R16），主进程那边的 `mcp:listTools` 处理会继续跑完，无害。（2026-12-10 加注：boot 的启动期发现已改为独立预算——单 server 10s / 总 20s，不再是这里的 30s 单请求上限；本条说的是回合起点重试，仍 30s。见 `docs/specs/2026-12-10-agent-wake-reliability-design.md`。）
 - 等待期间收到的中途补充会丢（R18）。这是回合入口既有窗口的同类问题（读记忆、沙箱探测阶段同样会丢），本次不治。
 - 摘闩之后到 `runChatLoop` 注册 abort 监听器之间还有若干 `await`（读记忆等），这段窗口里点「停止」同样会丢消息、落到主进程 5 秒强杀——R16 只覆盖重试等待本身，不覆盖整段回合入口（与上一条中途补充的窗口同类）。
 - 每个请求各有 30 秒超时，恢复路径最多 4 个 POST。这是既有类别（首次连接本来就是最多 3 个），不是新增风险。

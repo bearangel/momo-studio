@@ -3,7 +3,7 @@
 // 任务生命周期 v2 P2 S7 回归锁（spec 2026-11-13 §8.6 断连窗口补偿）：
 // 重连对账 reconcileOnReconnect（hub/index onStateChange(online) 装配）：
 //   1) worker 断线期 answered → task.interventions {} 补应用（S3 同一函数——
-//      行 answered + 注入【人工答复】+ 投递 routeUserChat，不带 systemKickoff
+//      行 answered + 注入【人工答复】+ 投递 routeHumanAnswer（忙时排队 / 闲时派发）
 //      ——P1 Task 10 注入分流）
 //   2) 发起方断线期 pending → 补镜像行（S5 语义，UNIQUE 幂等键；Q4 起零请求里程碑）；
 //      answered → 镜像行 tryAnswer 收敛（不注入不投递——投递在 worker 侧）
@@ -28,13 +28,13 @@ import path from 'node:path';
 import os from 'node:os';
 
 // router 边界打桩（worker-answer-consume.test.ts 同款）：唤醒链经 getRouterService
-const { routeUserChatMock, pushSessionMessageMock, mockBroadcastDeny } = vi.hoisted(() => ({
-  routeUserChatMock: vi.fn<(input: unknown) => Promise<void>>(),
+const { routeHumanAnswerMock, pushSessionMessageMock, mockBroadcastDeny } = vi.hoisted(() => ({
+  routeHumanAnswerMock: vi.fn<(input: unknown) => Promise<void>>(),
   pushSessionMessageMock: vi.fn<(msg: unknown) => void>(),
   mockBroadcastDeny: vi.fn((): boolean => false),
 }));
 vi.mock('../../src/main/agent/router-bootstrap', () => ({
-  getRouterService: () => ({ routeUserChat: routeUserChatMock }),
+  getRouterService: () => ({ routeHumanAnswer: routeHumanAnswerMock }),
 }));
 vi.mock('../../src/main/agent/stream-relay', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/main/agent/stream-relay')>()),
@@ -109,7 +109,7 @@ beforeEach(() => {
   humanEvents.length = 0;
   humanSinkSpy.mockClear();
   setHumanChangedSink(humanSinkSpy);
-  routeUserChatMock.mockReset().mockResolvedValue(undefined);
+  routeHumanAnswerMock.mockReset().mockResolvedValue(undefined);
   pushSessionMessageMock.mockClear();
   mockBroadcastDeny.mockClear();
   mockSend.mockClear();
@@ -324,17 +324,15 @@ describe('1) worker 断线期 answered → 重连对账应用', () => {
     expect(sys).toHaveLength(1);
     expect(sys[0]!.event_type).toBe('human_answer');
     expect(sys[0]!.body.startsWith('【人工答复】')).toBe(true);
-    expect(routeUserChatMock).toHaveBeenCalledTimes(1);
-    // P1 Task 10：注入分流——不带 systemKickoff（载荷含会话与接待目标即可，
-    // 分流本体由 router 侧既有测试覆盖）
-    expect(routeUserChatMock).toHaveBeenCalledWith(
+    expect(routeHumanAnswerMock).toHaveBeenCalledTimes(1);
+    // Task 4（2026-12-10）：投递走 routeHumanAnswer——忙时排队 / 闲时派发取代
+    // steer（载荷含会话与接待目标即可，分流本体由 router 侧既有测试覆盖）
+    expect(routeHumanAnswerMock).toHaveBeenCalledWith(
       expect.objectContaining({ sessionId: execSessionId, assignmentId: 'inst-1' }),
     );
-    const kickoffCall = routeUserChatMock.mock.calls[0]![0] as { systemKickoff?: boolean };
-    expect(kickoffCall.systemKickoff).toBeUndefined();
   });
 
-  it('S8 补锁（S7 评审遗留）：worker answered 二次对账计数级幂等——systemRows 仍 1、routeUserChat 仍 1 次', async () => {
+  it('S8 补锁（S7 评审遗留）：worker answered 二次对账计数级幂等——systemRows 仍 1、routeHumanAnswer 仍 1 次', async () => {
     const { taskId } = seedWorkerTask();
     seedSessionLeader(execSessionId);
     const req = requestHuman({
@@ -362,7 +360,7 @@ describe('1) worker 断线期 answered → 重连对账应用', () => {
     };
     await reconcileOnReconnect(deps);
     expect(systemRows(execSessionId)).toHaveLength(1);
-    expect(routeUserChatMock).toHaveBeenCalledTimes(1);
+    expect(routeHumanAnswerMock).toHaveBeenCalledTimes(1);
 
     // 同快照二次对账：行已非 pending → handleInterventionAnswered 静默丢弃——
     // 不二次注入【人工答复】、不二次唤醒（计数级断言，首答保留）
@@ -372,7 +370,7 @@ describe('1) worker 断线期 answered → 重连对账应用', () => {
     expect(row.status).toBe('answered');
     expect(JSON.parse(row.answerJson!)).toEqual({ text: '首答' });
     expect(systemRows(execSessionId)).toHaveLength(1);
-    expect(routeUserChatMock).toHaveBeenCalledTimes(1);
+    expect(routeHumanAnswerMock).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -441,7 +439,7 @@ describe('2) 发起方断线期 pending → 补镜像 + 里程碑', () => {
     expect(after.answeredByNodeId).toBe('remote:node-other-leader');
     expect(humanEvents).toContainEqual({ sessionId: originSessionId, requestId: mirror.id, kind: 'answered' });
     expect(systemRows(originSessionId)).toHaveLength(0); // 发起方不注入
-    expect(routeUserChatMock).not.toHaveBeenCalled(); // 不唤醒
+    expect(routeHumanAnswerMock).not.toHaveBeenCalled(); // 不唤醒
     expect(milestoneCount()).toBe(0); // 收敛不打里程碑
   });
 });

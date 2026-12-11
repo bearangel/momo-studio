@@ -4,8 +4,8 @@
 // hub 定向 task.interventionAnswered { taskId, interventionId, answer, answeredBy }
 // → handleInterventionAnswered（remote-intervene-bridge）→ answerHuman 统一路由：
 //   1) question pending → 行 answered（answer_json / answered_by='remote:<节点>'）
-//      + 【人工答复】注入 + 投递（routeUserChat 不带 systemKickoff——P1 Task 10
-//      注入分流：队长回合存续时进入当前回合，不并发第二个回合）
+//      + 【人工答复】注入 + 投递（routeHumanAnswer——2026-12-10 agent 唤醒可靠
+//      性 Task 4：忙时排队 / 闲时派发，取代忙时 steer）
 //   2) tool_gate pending + approve → 授权回调触发（grantWriteDirs + pending 清理）
 //   3) 幂等双态：行不存在 → 静默不抛；行已 answered → 静默不改（首答保留）
 //   4) 任务已终态 → answered 落库但不注入不唤醒（P1 stale 语义复用）
@@ -20,14 +20,14 @@ import path from 'node:path';
 import os from 'node:os';
 
 // router 边界打桩（lifecycle-runs-human.test.ts 同款）：投递链经 getRouterService
-// 取单例，routeUserChat 仿真真实签名（返回 Promise）
-const { routeUserChatMock, pushSessionMessageMock, mockBroadcastDeny } = vi.hoisted(() => ({
-  routeUserChatMock: vi.fn<(input: unknown) => Promise<void>>(),
+// 取单例，routeHumanAnswer 仿真真实签名（返回 Promise）
+const { routeHumanAnswerMock, pushSessionMessageMock, mockBroadcastDeny } = vi.hoisted(() => ({
+  routeHumanAnswerMock: vi.fn<(input: unknown) => Promise<void>>(),
   pushSessionMessageMock: vi.fn<(msg: unknown) => void>(),
   mockBroadcastDeny: vi.fn((): boolean => false),
 }));
 vi.mock('../../src/main/agent/router-bootstrap', () => ({
-  getRouterService: () => ({ routeUserChat: routeUserChatMock }),
+  getRouterService: () => ({ routeHumanAnswer: routeHumanAnswerMock }),
 }));
 vi.mock('../../src/main/agent/stream-relay', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/main/agent/stream-relay')>()),
@@ -103,7 +103,7 @@ beforeEach(() => {
   setHumanAnswerDelivery(deliverHumanAnswer);
   __resetInspectStateForTest();
   __clearWriteGrantsForTest();
-  routeUserChatMock.mockReset().mockResolvedValue(undefined);
+  routeHumanAnswerMock.mockReset().mockResolvedValue(undefined);
   pushSessionMessageMock.mockClear();
   mockBroadcastDeny.mockClear();
   mockSend.mockClear();
@@ -171,7 +171,7 @@ function answeredEvent(input: {
 // ── 1) question：注入 + 投递 ─────────────────────────────────────────────────
 
 describe('1) question pending → answered + 注入【人工答复】+ 投递', () => {
-  it('行 answered（answer_json/answered_by=remote:xxx）+ system 消息 + routeUserChat（注入分流）', () => {
+  it('行 answered（answer_json/answered_by=remote:xxx）+ system 消息 + routeHumanAnswer 投递', () => {
     const { taskId, runId } = seedRunningTask();
     seedSessionLeader(execSessionId);
     const req = requestHuman({
@@ -205,18 +205,16 @@ describe('1) question pending → answered + 注入【人工答复】+ 投递', 
     expect(sys[0]!.body.startsWith('【人工答复】')).toBe(true);
     expect(sys[0]!.body).toContain('已选：A');
     expect(pushSessionMessageMock).toHaveBeenCalledTimes(1);
-    expect(routeUserChatMock).toHaveBeenCalledTimes(1);
-    // P1 Task 10：注入分流——不带 systemKickoff（队长回合存续时进入当前回合，
-    // 不并发第二个回合；分流本体由 router 侧既有测试覆盖）
-    expect(routeUserChatMock).toHaveBeenCalledWith(
+    expect(routeHumanAnswerMock).toHaveBeenCalledTimes(1);
+    // Task 4（2026-12-10）：投递走 routeHumanAnswer——忙时排队 / 闲时派发取代
+    // steer；分流本体由 router-human-answer 既有测试覆盖
+    expect(routeHumanAnswerMock).toHaveBeenCalledWith(
       expect.objectContaining({
         sessionId: execSessionId,
         assignmentId: 'inst-1',
         body: sys[0]!.body,
       }),
     );
-    const kickoffCall = routeUserChatMock.mock.calls[0]![0] as { systemKickoff?: boolean };
-    expect(kickoffCall.systemKickoff).toBeUndefined();
   });
 });
 
@@ -265,7 +263,7 @@ describe('3) 幂等双态：不存在 / 已 answered → 静默', () => {
         answeredEvent({ interventionId: 'req-nope', answer: { text: 'x' } }),
       ),
     ).not.toThrow();
-    expect(routeUserChatMock).not.toHaveBeenCalled();
+    expect(routeHumanAnswerMock).not.toHaveBeenCalled();
     expect(pushSessionMessageMock).not.toHaveBeenCalled();
   });
 
@@ -290,7 +288,7 @@ describe('3) 幂等双态：不存在 / 已 answered → 静默', () => {
     expect(row.status).toBe('answered');
     expect(row.answerJson).toBe(JSON.stringify({ text: '继续' })); // 首答保留
     expect(systemRows(execSessionId)).toHaveLength(1); // 零重复注入
-    expect(routeUserChatMock).toHaveBeenCalledTimes(1); // 零重复投递
+    expect(routeHumanAnswerMock).toHaveBeenCalledTimes(1); // 零重复投递
   });
 
   it('异形载荷（answer 字段类型错 / interventionId 缺席）→ 静默不消费', () => {
@@ -317,7 +315,7 @@ describe('3) 幂等双态：不存在 / 已 answered → 静默', () => {
 // ── 4) 任务已终态：answered 落库但不注入不唤醒（P1 stale 语义复用）──────────
 
 describe('4) 任务已终态 → 落库不注入不唤醒', () => {
-  it('completed 后代答到达 → answered 但零 system 消息零 routeUserChat', async () => {
+  it('completed 后代答到达 → answered 但零 system 消息零 routeHumanAnswer', async () => {
     const { taskId } = seedRunningTask();
     seedSessionLeader(execSessionId);
     // 窗口形态请求（不绑 run——submitRun 未决闸不顶替，全程 pending）
@@ -345,7 +343,7 @@ describe('4) 任务已终态 → 落库不注入不唤醒', () => {
     expect(getHumanRequest(reqId)!.status).toBe('answered'); // 落库
     expect(getHumanRequest(reqId)!.answeredByNodeId).toBe(`remote:${REMOTE_ANSWERER}`);
     expect(systemRows(execSessionId)).toHaveLength(0); // 零注入
-    expect(routeUserChatMock).not.toHaveBeenCalled(); // 零唤醒
+    expect(routeHumanAnswerMock).not.toHaveBeenCalled(); // 零唤醒
     expect(pushSessionMessageMock).not.toHaveBeenCalled();
   });
 });

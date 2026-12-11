@@ -54,7 +54,8 @@ export interface SpawnOpts {
   onExit: (code: number | null) => void;
   /**
    * P0 boot 握手超时（毫秒）：spawnForAgent 等待子进程 runtime-ready 信号的上限，
-   * 超时 kill 子进程并以中文错误 reject。缺省 30s；测试可注入小值。
+   * 超时 kill 子进程并以中文错误 reject。缺省 60s（RUNTIME_READY_TIMEOUT_MS，
+   * 覆盖启动期 MCP 发现预算 + 余量）；测试可注入小值。
    */
   readyTimeoutMs?: number;
 }
@@ -64,8 +65,8 @@ const SHUTDOWN_TIMEOUT_MS = 5000;
 /** 审计巡检周期：每 200 次 audit:toolCall 写入触发一次 enforceAuditQuota */
 const AUDIT_ENFORCE_INTERVAL = 200;
 
-/** boot 握手默认超时——子进程 boot（含 MCP 发现 IPC 往返）远短于此值 */
-const RUNTIME_READY_TIMEOUT_MS = 30_000;
+/** boot 握手默认超时——子进程 boot（启动 + 有界 MCP 发现 + 装配）远短于此值；发现预算见 mcp-bridge */
+export const RUNTIME_READY_TIMEOUT_MS = 60_000;
 
 /**
  * 测试钩子：覆写 runtime-entry fork 路径。vitest 下 __dirname 指向 src 源码目录
