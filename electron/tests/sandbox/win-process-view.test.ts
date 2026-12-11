@@ -227,10 +227,11 @@ describe('parseWinSnapshot（补充：逐条容错与错误路径）', () => {
     expect(snapWith([oneProc], { port: 8080, pid: 20 }).listeners?.get(8080)).toEqual([20]);
   });
 
-  it('listeners 类型不对、或有数据却一条都不合法 → null（端口信息不可用，不是「没有监听」）', () => {
+  it('listeners 类型不对、键缺失、或有数据却一条都不合法 → null（端口信息不可用，不是「没有监听」）', () => {
     expect(snapWith([oneProc], 'x').listeners).toBeNull();
     expect(snapWith([oneProc], 42).listeners).toBeNull();
-    expect(snapWith([oneProc], undefined).listeners).toBeNull();
+    // 键缺失（不经过 snapWith 的默认参数——传 undefined 会回落成 null，测不到缺键）
+    expect(parseWinSnapshot(JSON.stringify({ processes: [oneProc] }), 0).listeners).toBeNull();
     expect(snapWith([oneProc], [{ port: 'x', pid: 1 }]).listeners).toBeNull();
     expect(snapWith([oneProc], [{ port: 1, pid: 1 }]).listeners?.size).toBe(1);
   });
@@ -272,23 +273,29 @@ describe('WinProcessView（补充：单飞的失败面、不缓存、告警节�
     expect(a).toMatchObject({ code: 'exit' });
   });
 
-  it('成功也不缓存：上一次结束后再调会重新拍，takenAt 每次现取（快照会过期）', async () => {
+  it('成功也不缓存：上一次结束后再调会重新拍，takenAt 每次拍摄现取（快照会过期）', async () => {
     const run = vi.fn<SnapshotRunner>()
       .mockResolvedValueOnce(ok)
       .mockResolvedValueOnce({ code: 0, stdout: twoProcs.replace('"pid":10', '"pid":30'), stderr: '' });
     const view = mk(run);
+    const before = Date.now();
     const a = await view.snapshot();
     const b = await view.snapshot();
+    const after = Date.now();
     expect(run).toHaveBeenCalledTimes(2);
     expect([...a.rows.keys()]).toEqual([10, 20]);
     expect([...b.rows.keys()]).toEqual([30, 20]);
+    // takenAt 是开拍那一刻的时钟，不是构造时或模块加载时定下的
+    expect(a.takenAt).toBeGreaterThanOrEqual(before);
     expect(b.takenAt).toBeGreaterThanOrEqual(a.takenAt);
+    expect(b.takenAt).toBeLessThanOrEqual(after);
   });
 
-  it('不传 timeoutMs 时预算是 WIN_SNAPSHOT_TIMEOUT_MS', async () => {
+  it('预算透传：调用方给的 timeoutMs 原样传给 runner，不传时用 WIN_SNAPSHOT_TIMEOUT_MS', async () => {
     const run = vi.fn<SnapshotRunner>().mockResolvedValue(ok);
+    await new WinProcessView({ run, shell: () => 'powershell.exe', timeoutMs: 1000 }).snapshot();
     await new WinProcessView({ run, shell: () => 'powershell.exe' }).snapshot();
-    expect(run.mock.calls[0]?.[2]).toBe(WIN_SNAPSHOT_TIMEOUT_MS);
+    expect(run.mock.calls.map((c) => c[2])).toEqual([1000, WIN_SNAPSHOT_TIMEOUT_MS]);
     expect(WIN_SNAPSHOT_TIMEOUT_MS).toBe(12000);
   });
 
@@ -356,6 +363,13 @@ describe('WinProcessView（补充：单飞的失败面、不缓存、告警节�
     expect(warn.mock.calls[1]?.[1]).toEqual({ code: 'exit', stderr: 'x'.repeat(200) });
     expect(long.message).toBe(`Windows 进程快照失败：PowerShell 退出码 1：${'x'.repeat(200)}`);
   });
+
+  it('stderr 摘要：多行压成一行（日志与给模型的文案都是单行）', async () => {
+    const warn = vi.fn();
+    const err = await rejectionOf(mk(async () => ({ code: 1, stdout: '', stderr: '第一行\n第二行\r\n   第三行  ' }), warn).snapshot());
+    expect(err.message).toBe('Windows 进程快照失败：PowerShell 退出码 1：第一行 第二行 第三行');
+    expect(warn.mock.calls[0]?.[1]).toEqual({ code: 'exit', stderr: '第一行 第二行 第三行' });
+  });
 });
 
 describe('defaultSnapshotRunner（补充：真实子进程的超时、启动失败与大输出）', () => {
@@ -385,9 +399,8 @@ describe('defaultSnapshotRunner（补充：真实子进程的超时、启动失�
     const view = new WinProcessView({ run: defaultSnapshotRunner, shell: () => process.execPath, timeoutMs: 10_000, warn: vi.fn() });
     const err = await rejectionOf(view.snapshot());
     expect(err.code).toBe('exit');
-    // stderr 带可执行文件的长路径，摘要按 200 字符截断——只断言截断点之前一定在的部分
+    // stderr 以可执行文件的长路径开头，摘要按 200 字符截断——只断言截断点之前一定在的部分
     expect(err.message).toContain('退出码 9');
     expect(err.message).toMatch(/bad option/);
-    expect(err.message).not.toContain('\n');
   });
 });
