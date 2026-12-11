@@ -1450,7 +1450,7 @@ git commit -m "fix: runtime 子进程在 IPC 断开时收掉自己的后台命�
 - Test: `electron/tests/sandbox/win-process-view.win32.test.ts`（新建；整文件 `describe.skipIf(process.platform !== 'win32')`，在 macOS 上整组跳过）
 
 **Interfaces:**
-- Consumes: 任务 1 的 `WinProcessView` / `defaultSnapshotRunner` / `parseWinSnapshot`；任务 2 的 `attribute`；任务 3 的 `createTaskKillKiller` / `defaultTaskKillRunner`。
+- Consumes: 任务 1 的 `WinProcessView` / `defaultSnapshotRunner` / `parseWinSnapshot`；任务 2 的 `attribute`；任务 3 的 `createTaskKillKiller`（目标带 pid + 启动时刻）。
 
 - [ ] **Step 1: 写测试**
 
