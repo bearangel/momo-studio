@@ -8,12 +8,16 @@
 // 不改入参。平台无关：不读 process.platform，macOS 上的单测与 Windows 真机走同一段代码。
 //
 // 六条规则（记号：根 S、快照行 P；T = IDENTITY_TOLERANCE_MS，C = CLOCK_SLACK_MS；窗口两端都含端点）：
-//   O1 活根       快照里有同一 pid 的行，且 S.spawnedAt − P.startMs ∈ [−C, T] → 根自己的那一行属于根
+//   O1 活根       快照里有同一 pid 的行，且 P.startMs ∈ [下侧, S.spawnedAt + C] → 根自己的那一行属于根
 //   O2 活父链     父进程在快照里且已判属于某根，P.startMs ≥ 父的 startMs − C → 属于同一个根
-//   O3 退出的根   退出已上报：直接子进程的 P.startMs 落在 [S.spawnedAt − T, S.exitedAt + C]
+//   O3 退出的根   退出已上报：直接子进程的 P.startMs 落在 [下侧, S.exitedAt + C]
 //   O4 精确身份   观测表里有 pid 与 startMs 都相同的记录 → 属于该记录的根
-//   O5 退出的根   退出没上报、但根曾被快照见到：[S.spawnedAt − T, S.lastSeenAt + T]
+//   O5 退出的根   退出没上报、但根曾被快照见到：[下侧, S.lastSeenAt + T]
 //   O6 其余       一律不属于——startMs 缺失、任一时间条件不满足、两个根的规则同时命中同一行
+//
+// 「下侧」是这个根的直接子进程（含它自己那一行）最早可能的启动时刻（设计 §5.4、附录 A 的 R-P9）：
+// S.spawnCalledAt − C，没报调用时刻（旧子进程）时退回 S.spawnedAt − T。pid 只会在上一位持有者退出
+// 之后被复用，而那一定早于「调用 spawn()」——上一位 pid 持有者留下的孤儿一律出生在下侧之前。
 //
 // 前提（设计 §5.4、附录 A 的 R-P7）：一个根只参与「开拍不早于它登记」的快照的判定（takenAt ≥ S.spawnedAt）。
 // 在途快照会被后来的触发点共用；开拍早于登记时，快照里的进程表可能拍在根进程存在之前，同 pid 的
@@ -21,11 +25,11 @@
 // O4 不在其中：身份记录凭 pid 加启动时刻认进程，不靠位置。
 //
 // 两个余量各管一个方向（设计 §5.4、附录 A 的 R-P5），没有宽限窗：
-//   - 容差 T 只用在「计量时刻晚于真实时刻」的一侧——进程创建早于 spawn() 返回（最多早 T）；
-//     快照开拍早于真正查到进程（O5 的上侧）
+//   - 容差 T 只用在两处退路上——旧子进程没报调用时刻时「下侧」的退路；快照开拍早于真正查到进程
+//     （O5 的上侧）
 //   - 时钟余量 C 只用在因果方向上不该发生、只可能有计量误差的一侧——进程创建不会晚于 spawn()
-//     返回；子进程不会早于父进程；子进程不会晚于父进程的退出上报。这些方向上放 2 秒，会在 pid
-//     被快速复用时罩住无关进程（Windows 挑最小的可用 pid）
+//     返回；子进程不会早于父进程；子进程不会晚于父进程的退出上报；进程创建不会早于调用 spawn()。
+//     这些方向上放 2 秒，会在 pid 被快速复用时罩住无关进程（Windows 挑最小的可用 pid）
 //
 // 安全性来自每一条上界（设计 §5.4）：进程活着时 pid 不会被别人占用，O1 / O2 只留因果方向上的
 // 时钟余量；退出的根以上报的退出时刻、或最后一次见到的时刻封顶——根退出之后 pid 被无关进程
@@ -43,7 +47,9 @@ import type { WinProcessRow, WinSnapshot } from './win-process-view';
 export interface RootRecord {
   /** shell 的 pid——即 proc-group:register 的 pgid（Windows 上就是 shell 的 pid） */
   pid: number;
-  /** runtime 子进程 spawn 之后记下的 Date.now()（epoch 毫秒） */
+  /** runtime 子进程调用 spawn() 之前记下的时刻（epoch 毫秒）；旧子进程没报时为 null（设计 R-P9） */
+  spawnCalledAt: number | null;
+  /** runtime 子进程 spawn 返回之后记下的 Date.now()（epoch 毫秒） */
   spawnedAt: number;
   /** shell 退出时上报的时刻；未来得及上报保持 null */
   exitedAt: number | null;
@@ -80,15 +86,15 @@ export function rootKeyOf(pid: number, spawnedAt: number): RootKey {
 }
 
 /**
- * 容差（毫秒）。只用在「计量时刻晚于真实时刻」的一侧：进程创建早于 spawn() 返回（最多早这么多），
+ * 容差（毫秒）。只用在两处退路上：旧子进程没报调用 spawn 的时刻时「下侧」的退路（下侧见 lowerBoundOf）；
  * 快照开拍早于真正查到进程（O5 的上侧）。取值与「不设宽限窗」见设计 D14，方向见附录 A 的 R-P5。
  */
 export const IDENTITY_TOLERANCE_MS = 2000;
 
 /**
- * 因果方向的计量余量（毫秒）：进程创建不会晚于 spawn 返回、子进程不会早于父进程、子进程不会晚于
- * 父进程的退出上报——这些方向上不该发生，只可能有计量误差。放 2 秒会在 pid 被快速复用时罩住
- * 无关进程（设计附录 A 的 R-P5）。
+ * 因果方向的计量余量（毫秒）：进程创建不会晚于 spawn 返回、也不会早于调用 spawn；子进程不会早于父进程；
+ * 子进程不会晚于父进程的退出上报——这些方向上不该发生，只可能有计量误差。放 2 秒会在 pid 被快速
+ * 复用时罩住无关进程（设计附录 A 的 R-P5、R-P9）。
  */
 export const CLOCK_SLACK_MS = 50;
 
@@ -151,14 +157,23 @@ function inWindow(startMs: number, span: TimeWindow): boolean {
 }
 
 /**
- * O1：根活着——快照里有同一 pid 的行，且 spawn 返回的时刻比这一行的启动时刻晚不到 T、早不过时钟余量
- * （spawnedAt − startMs ∈ [−C, T]）：进程创建只会早于 spawn() 返回，不会晚过它多少。不活着返回 null。
+ * 「下侧」：这个根的直接子进程（含它自己那一行）最早可能的启动时刻（设计 §5.4、附录 A 的 R-P9）。
+ * pid 只会在上一位持有者退出之后被复用，而那一定早于「调用 spawn()」——所以取调用时刻减时钟余量；
+ * 没报调用时刻（旧子进程）时只能退回 spawnedAt − T。
+ */
+function lowerBoundOf(root: RootRecord): number {
+  if (root.spawnCalledAt !== null) return root.spawnCalledAt - CLOCK_SLACK_MS;
+  return root.spawnedAt - IDENTITY_TOLERANCE_MS;
+}
+
+/**
+ * O1：根活着——快照里有同一 pid 的行，且它的启动时刻不早于「下侧」、不晚于 spawn 返回超过时钟余量
+ * （进程创建不会早于调用 spawn()，也不会晚于 spawn() 返回多少）。不活着返回 null。
  */
 function aliveRowOf(rows: ReadonlyMap<number, DatedRow>, root: RootRecord): DatedRow | null {
   const row = rows.get(root.pid);
   if (row === undefined) return null;
-  const lead = root.spawnedAt - row.startMs;
-  return lead >= -CLOCK_SLACK_MS && lead <= IDENTITY_TOLERANCE_MS ? row : null;
+  return row.startMs >= lowerBoundOf(root) && row.startMs <= root.spawnedAt + CLOCK_SLACK_MS ? row : null;
 }
 
 /**
@@ -170,13 +185,13 @@ function isLiveChild(child: DatedRow, parent: DatedRow): boolean {
 }
 
 /**
- * 退出的根的直接子进程窗口。下界都是 spawnedAt − T（进程创建早于 spawn 返回）：
+ * 退出的根的直接子进程窗口。下界都是「下侧」（见 lowerBoundOf）：
  *   - 退出已上报（O3）：上界 exitedAt + 时钟余量——上报只会晚于真实退出
  *   - 退出没上报、但曾被快照见到（O5）：上界 lastSeenAt + T——开拍早于真正查到进程
  *   - 都没有：null——不认任何子进程（O6）
  */
 function deadChildWindow(root: RootRecord): TimeWindow | null {
-  const lower = root.spawnedAt - IDENTITY_TOLERANCE_MS;
+  const lower = lowerBoundOf(root);
   if (root.exitedAt !== null) return { lower, upper: root.exitedAt + CLOCK_SLACK_MS };
   return root.lastSeenAt === null ? null : { lower, upper: root.lastSeenAt + IDENTITY_TOLERANCE_MS };
 }

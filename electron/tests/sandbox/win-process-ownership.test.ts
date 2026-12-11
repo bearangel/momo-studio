@@ -4,15 +4,15 @@
 // docs/specs/2026-12-11-windows-process-ownership-design.md §5.4 / §5.5，计划任务 2。
 //
 // 覆盖面：
-//   - attribute：O1–O6 六条规则、两个余量的端点、归属前提（根只参与开拍不早于登记的快照，R-P7）、
-//     实录形态（死根 → cmd → java → java）、两个根的闭包不串
+//   - attribute：O1–O6 六条规则、两个余量与「下侧」的端点、归属前提（根只参与开拍不早于登记的
+//     快照，R-P7）、下侧改用调用 spawn 之前的时刻（R-P9）、O4 与 O1 胜出者不可被覆盖、有争议就不认
+//     并沿活链向下传（R-P6）、实录形态（死根 → cmd → java → java）、两个根的闭包不串
 //   - pickKillTargets：只选父进程不在闭包里的进程
-//   - refresh：根与观测项的 lastSeenAt 刷新、不在快照里的观测项清掉、新认出的进程进观测表
+//   - refresh：根与观测项的 lastSeenAt 刷新（只有赢下归属判定的根才刷）、不在快照里的观测项清掉、
+//     新认出的进程进观测表
 //
-// 位置约定：前三个 describe 是任务书原文，只有一处与任务书不同——O3、O5、O6、L3 四条用例的快照
-// 时刻由任务书的 0 订正为 5000。0 早于根的登记（1000）：按前提（R-P7），前两条断言「属于」必红，
-// 后两条是因为「根不参与」才不认、测不到它们名字里的规则。其后标「补充」的是任务书之外加的
-// 端点 / 空输入 / 规则之间次序 / 余量与前提的回归用例（研发红线：错误路径与空输入必须有专项用例）。
+// 位置约定：前三个 describe 是任务书原文（逐字）；其后标「补充」的是任务书之外加的端点 / 空输入 /
+// 规则之间次序 / 各次修订的回归用例（研发红线：错误路径与空输入必须有专项用例）。
 //
 // 本文件没有 mock：三个函数都是纯函数，入参是手搭的快照、根登记项与观测项。
 
@@ -22,7 +22,7 @@ import { attribute, pickKillTargets, refresh, rootKeyOf, IDENTITY_TOLERANCE_MS, 
 
 const row = (pid: number, ppid: number, startMs: number | null): WinProcessRow => ({ pid, ppid, startMs, name: `p${pid}.exe`, command: `cmd-${pid}` });
 const snap = (takenAt: number, rows: WinProcessRow[]): WinSnapshot => ({ takenAt, rows: new Map(rows.map((r) => [r.pid, r])), listeners: null });
-const root = (pid: number, spawnedAt: number, over: Partial<RootRecord> = {}): RootRecord => ({ pid, spawnedAt, exitedAt: null, lastSeenAt: null, streamSessionId: 's1', kept: false, ...over });
+const root = (pid: number, spawnedAt: number, over: Partial<RootRecord> = {}): RootRecord => ({ pid, spawnCalledAt: spawnedAt, spawnedAt, exitedAt: null, lastSeenAt: null, streamSessionId: 's1', kept: false, ...over });   // 缺省当作 spawn 立刻返回
 const K = (pid: number, spawnedAt: number) => rootKeyOf(pid, spawnedAt);
 /** 实录形态：shell 100 已退出并上报，留下 cmd 500 → Maven 的 java 600 → 网关的 java 700 */
 const liveCase = () => ({
@@ -31,18 +31,24 @@ const liveCase = () => ({
 });
 
 describe('attribute（O1–O6）', () => {
-  it('O1 活根：进程创建早于 spawn 返回（最多早 T）或只晚时钟余量，属于；晚于 spawn 返回超过时钟余量（pid 已被别的进程占用）不属于', () => {
+  it('O1 活根：进程创建落在「调用 spawn 之后、spawn 返回之后一会儿」属于；早于调用 spawn（上一位持有者的后代）或晚于返回超过时钟余量（pid 已被别的进程占用）不属于', () => {
     const key = K(100, 1000);
-    expect(attribute(snap(5000, [row(100, 1, 1000 - IDENTITY_TOLERANCE_MS)]), [root(100, 1000)], []).members.get(key)).toEqual([100]);
-    expect(attribute(snap(5000, [row(100, 1, 1000 + CLOCK_SLACK_MS)]), [root(100, 1000)], []).members.get(key)).toEqual([100]);
-    expect(attribute(snap(5000, [row(100, 1, 1000 + CLOCK_SLACK_MS + 1)]), [root(100, 1000)], []).rootOf.size).toBe(0);
-    expect(attribute(snap(5000, [row(100, 1, 1000 - IDENTITY_TOLERANCE_MS - 1)]), [root(100, 1000)], []).rootOf.size).toBe(0);
+    const r = root(100, 1000, { spawnCalledAt: 700 });   // 这次 spawn 300ms 才返回
+    expect(attribute(snap(5000, [row(100, 1, 700)]), [r], []).members.get(key)).toEqual([100]);
+    expect(attribute(snap(5000, [row(100, 1, 1000 + CLOCK_SLACK_MS)]), [r], []).members.get(key)).toEqual([100]);
+    expect(attribute(snap(5000, [row(100, 1, 1000 + CLOCK_SLACK_MS + 1)]), [r], []).rootOf.size).toBe(0);
+    expect(attribute(snap(5000, [row(100, 1, 700 - CLOCK_SLACK_MS - 1)]), [r], []).rootOf.size).toBe(0);
+  });
+  it('O1 没报 spawnCalledAt（旧子进程）时下侧退回 spawnedAt − T', () => {
+    const r = root(100, 1000, { spawnCalledAt: null });
+    expect(attribute(snap(5000, [row(100, 1, 1000 - IDENTITY_TOLERANCE_MS)]), [r], []).rootOf.get(100)).toBeDefined();
+    expect(attribute(snap(5000, [row(100, 1, 1000 - IDENTITY_TOLERANCE_MS - 1)]), [r], []).rootOf.size).toBe(0);
   });
   it('O1 快照开拍早于根的登记时，同 pid 的那一行不属于它——可能是上一位持有者（设计 §5.4 前提）', () => {
     // 快照 900 开拍，根 1000 才登记：那一行的启动时刻 800 落在窗口里也不认；换一张开拍不早于登记的快照就认
-    expect(attribute(snap(900, [row(100, 1, 800)]), [root(100, 1000)], []).rootOf.size).toBe(0);
-    expect(attribute(snap(1000, [row(100, 1, 800)]), [root(100, 1000)], []).rootOf.get(100)).toBeDefined();
-    expect(attribute(snap(900, [row(500, 100, 800)]), [root(100, 1000, { exitedAt: 1500 })], []).rootOf.size).toBe(0);
+    expect(attribute(snap(900, [row(100, 1, 800)]), [root(100, 1000, { spawnCalledAt: 700 })], []).rootOf.size).toBe(0);
+    expect(attribute(snap(1000, [row(100, 1, 800)]), [root(100, 1000, { spawnCalledAt: 700 })], []).rootOf.get(100)).toBeDefined();
+    expect(attribute(snap(900, [row(500, 100, 800)]), [root(100, 1000, { spawnCalledAt: 700, exitedAt: 1500 })], []).rootOf.size).toBe(0);
   });
   it('O2 活父链：子进程创建早于父进程超过时钟余量不属于（这个 pid 曾被别人占着）', () => {
     expect(attribute(snap(5000, [row(100, 1, 1000), row(500, 100, 1000 - CLOCK_SLACK_MS - 1)]), [root(100, 1000)], []).rootOf.has(500)).toBe(false);
@@ -57,6 +63,11 @@ describe('attribute（O1–O6）', () => {
     const { root: r } = liveCase();
     expect(attribute(snap(5000, [row(500, 100, r.exitedAt! + CLOCK_SLACK_MS)]), [r], []).rootOf.get(500)).toBeDefined();
     expect(attribute(snap(5000, [row(500, 100, r.exitedAt! + CLOCK_SLACK_MS + 1)]), [r], []).rootOf.size).toBe(0);
+  });
+  it('O3 死根的直接子进程早于「调用 spawn」不属于——那是上一位 pid 持有者留下的孤儿（设计 R-P9）', () => {
+    const r = root(100, 1000, { spawnCalledAt: 990, exitedAt: 1500 });
+    expect(attribute(snap(5000, [row(500, 100, 990 - CLOCK_SLACK_MS - 1)]), [r], []).rootOf.size).toBe(0);
+    expect(attribute(snap(5000, [row(500, 100, 990 - CLOCK_SLACK_MS)]), [r], []).rootOf.get(500)).toBeDefined();
   });
   it('O5 退出未上报、但根曾被快照见到：以 lastSeenAt 为上界', () => {
     const r = root(100, 1000, { lastSeenAt: 4000 });
@@ -122,9 +133,9 @@ describe('refresh（设计 §5.5）', () => {
 
 // ───────────────────────── 以下为任务书之外的补充用例 ─────────────────────────
 //
-// 任务书的 15 个用例锁的是六条规则的主干、两个余量的端点与「根只参与开拍不早于登记的快照」这条前提；
-// 下面补的是空输入、规则之间的次序、余量改单向（设计附录 A R-P5）与归属前提（R-P7）的回归，
-// 以及几处任务书没写、由实现定下的语义——每条用例名写明锁的是哪一处。
+// 任务书的 17 个用例锁的是六条规则的主干、两个余量与「下侧」的端点、「根只参与开拍不早于登记的快照」
+// 这条前提（R-P7）与下侧改用调用时刻（R-P9）；下面补的是空输入、规则之间的次序、余量改单向（R-P5）
+// 与归属前提（R-P7）的回归，以及几处任务书没写、由实现定下的语义——每条用例名写明锁的是哪一处。
 
 /** 容差 T 与时钟余量 C——与设计 §5.4 的记号一致：T 只用在「计量时刻晚于真实时刻」的一侧，C 只用在因果方向上 */
 const T = IDENTITY_TOLERANCE_MS;
@@ -239,15 +250,29 @@ describe('attribute（补充：空输入、每条规则的边界、余量改单�
     expect(a.members.get(K(100, 1000))?.sort()).toEqual([100, 500, 600]);
   });
 
-  it('O3 / O5 的下界含端点（spawnedAt − T）；O5 的上界含端点（lastSeenAt + T）', () => {
+  it('R-P9 回归：上一位 pid 持有者留下的孤儿（出生在调用 spawn 之前）不被认成根的直接子进程', () => {
+    // 无关进程 X 占着 pid 100、930 生出孤儿 500、970 退出；根 990 才调用 spawn、复用 pid 100、1500 退出并上报。
+    // 下侧还是 spawnedAt − T（−1000）时孤儿落在 O3 窗口里，会被判给根、在收割里被杀
+    const r = root(100, 1000, { spawnCalledAt: 990, exitedAt: 1500 });
+    expect(attribute(snap(5000, [row(500, 100, 930)]), [r], []).rootOf.size).toBe(0);
+  });
+
+  it('R-P9：O5 的下侧同样是 spawnCalledAt − C（含端点）；O5 的上界含端点（lastSeenAt + T）', () => {
     const childCount = (startMs: number, r: RootRecord) => attribute(snap(10000, [row(500, 100, startMs)]), [r], []).rootOf.size;
-    const o3 = root(100, 1000, { exitedAt: 1500 });
+    const o5 = root(100, 1000, { spawnCalledAt: 990, lastSeenAt: 4000 });
+    expect(childCount(990 - C, o5)).toBe(1);
+    expect(childCount(990 - C - 1, o5)).toBe(0);
+    expect(childCount(4000 + T, o5)).toBe(1);
+  });
+
+  it('R-P9：没报 spawnCalledAt（旧子进程）时 O3 / O5 的下侧也退回 spawnedAt − T', () => {
+    const childCount = (startMs: number, r: RootRecord) => attribute(snap(10000, [row(500, 100, startMs)]), [r], []).rootOf.size;
+    const o3 = root(100, 1000, { spawnCalledAt: null, exitedAt: 1500 });
     expect(childCount(1000 - T, o3)).toBe(1);
     expect(childCount(1000 - T - 1, o3)).toBe(0);
-    const o5 = root(100, 1000, { lastSeenAt: 4000 });
+    const o5 = root(100, 1000, { spawnCalledAt: null, lastSeenAt: 4000 });
     expect(childCount(1000 - T, o5)).toBe(1);
     expect(childCount(1000 - T - 1, o5)).toBe(0);
-    expect(childCount(4000 + T, o5)).toBe(1);
   });
 
   it('O3 优先于 O5：退出已上报就只拿 exitedAt 当上界（上侧只有时钟余量），lastSeenAt 不放宽也不收窄', () => {
@@ -309,10 +334,10 @@ describe('attribute（补充：空输入、每条规则的边界、余量改单�
   });
 
   it('两个根的 O1 同时命中同一行：分不出是哪个根的 shell 就都不认，与根的排列次序无关', () => {
-    // 同一个 pid 的两个根：那一行的启动时刻不早于甲的 spawnedAt − T，又只比乙的 spawnedAt 早 T——两条 O1 都成立
-    const jia = root(100, 1000, { exitedAt: 1050, streamSessionId: 's1' });
-    const yi = root(100, 3000, { streamSessionId: 's2' });
-    const s = snap(6000, [row(100, 1, 1000), row(500, 100, 1100)]);
+    // 同一个 pid 的两个根，调用 spawn 的时刻挨得很近（都在 980）：那一行 1030 落在两条 O1 窗口 [930, 1050] 与 [930, 1090] 里
+    const jia = root(100, 1000, { spawnCalledAt: 980, exitedAt: 1050, streamSessionId: 's1' });
+    const yi = root(100, 1040, { spawnCalledAt: 980, streamSessionId: 's2' });
+    const s = snap(6000, [row(100, 1, 1030), row(500, 100, 1100)]);
     for (const roots of [[jia, yi], [yi, jia]]) {
       const a = attribute(s, roots, []);
       expect(a.rootOf.size).toBe(0);
@@ -320,7 +345,7 @@ describe('attribute（补充：空输入、每条规则的边界、余量改单�
     }
     // 只登记了其中一个时没有争议，整棵树都归它——上面不认是因为有争议，不是这棵树本身认不出
     expect(attribute(s, [jia], []).members.get(K(100, 1000))?.sort()).toEqual([100, 500]);
-    expect(attribute(s, [yi], []).members.get(K(100, 3000))?.sort()).toEqual([100, 500]);
+    expect(attribute(s, [yi], []).members.get(K(100, 1040))?.sort()).toEqual([100, 500]);
   });
 
   it('已退出的根的直接子进程窗口，撞上复用同一 pid 的活根的下界：落在重叠段的那一行不认，重叠段之外各归各的', () => {
@@ -455,7 +480,7 @@ describe('refresh（补充：存活核对、观测表的增删与字段）', () 
   });
 
   it('有争议、没认出来的进程不进观测表', () => {
-    const out = refresh(snap(6000, [row(100, 1, 1000), row(500, 100, 1100)]), [root(100, 1000, { exitedAt: 1050 }), root(100, 3000, { streamSessionId: 's2' })], []);
+    const out = refresh(snap(6000, [row(100, 1, 1030), row(500, 100, 1100)]), [root(100, 1000, { spawnCalledAt: 980, exitedAt: 1050 }), root(100, 1040, { spawnCalledAt: 980, streamSessionId: 's2' })], []);
     expect(out.observed).toEqual([]);
   });
 
