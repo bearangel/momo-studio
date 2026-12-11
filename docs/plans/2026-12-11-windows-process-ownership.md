@@ -893,7 +893,7 @@ describe('proc-group 上报（runtime 子进程 → 主进程）', () => {
   });
 
   it('没有 IPC 通道（单测 / 直跑）时静默 no-op', () => {
-    expect(() => reportProcGroupRegister('s1', 1)).not.toThrow();
+    expect(() => reportProcGroupRegister('s1', 1, 1000)).not.toThrow();
     expect(() => reportProcGroupExit('s1', 1)).not.toThrow();
   });
 });
@@ -941,7 +941,7 @@ describe('registerFromChildMsg（Windows 引擎在场）', () => {
     const before = Date.now();
     expect(registerFromChildMsg({ type: 'proc-group:register', streamSessionId: 's1', pgid: 42 })).toBe(true);
     expect(eng.register).toHaveBeenCalledWith(expect.objectContaining({ pid: 42, streamSessionId: 's1', spawnCalledAt: null, spawnedAt: expect.any(Number) }));
-    const at = (eng.register.mock.calls[0] as unknown as [{ spawnedAt: number }])[0][0].spawnedAt as number;
+    const at = (eng.register.mock.calls[0] as unknown as [{ spawnedAt: number }])[0].spawnedAt;
     expect(at).toBeGreaterThanOrEqual(before);
   });
   it('退出上报：转给引擎；非法形状返回 false 且不动引擎', () => {
