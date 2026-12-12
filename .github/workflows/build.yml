@@ -1,30 +1,41 @@
 name: Build
 
+# 打 v* 标签（或手动 workflow_dispatch）时跑的三平台标准化打包 + Release。
+# 打包一律调 electron/package.json 的 package:mac / package:win / package:linux——
+# 标准化脚本自带构建 + 打包 + 门禁（mac 为 G1–G5，win / linux 为 G1–G4），
+# CI 不再自拼 electron-builder 命令行、也不再逐平台重复跑全量测试（质量门禁归 checks.yml）。
+# tag / dispatch 的提交不经 checks.yml（它只盖 push main 与 PR），故先过一道轻量
+# typecheck 前置 job，挡住非 main 提交零检查直通打包与 Release 的窗口
+# （设计 docs/specs/2026-12-12-ci-packaging-design.md §5.2）。
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
   workflow_dispatch:
-    inputs:
-      version:
-        description: '版本号（如 v1.0.0，留空则从 package.json 读取）'
-        required: false
 
+# Release 用：创建 GitHub Release 需要 contents: write
 permissions:
   contents: write
 
 jobs:
-  # ============ macOS ============
-  build-mac:
-    runs-on: macos-latest
+  # 轻量前置门禁（附录 A Q4）：三平台打包 job 都 needs 它
+  typecheck:
+    name: 类型检查（前置门禁）
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
+      # 必须在 setup-node 之前：Node 24 不再自带 pnpm shim（对齐 checks.yml）
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        # 不传 version：由根 package.json 的 packageManager 字段决定
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
         with:
           node-version: '24'
-
-      - uses: pnpm/action-setup@v4
+          cache: pnpm
 
       - name: Install dependencies
         run: pnpm install
@@ -32,75 +43,115 @@ jobs:
       - name: Typecheck
         run: pnpm typecheck
 
-      - name: Test
-        run: pnpm test
+  build-mac:
+    name: 打包（macOS）
+    needs: typecheck
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - name: Build renderer
-        run: pnpm --filter ./renderer build
-        env:
-          NODE_OPTIONS: --max-old-space-size=4096
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        # 不传 version：由根 package.json 的 packageManager 字段决定
 
-      - name: Build electron
-        run: pnpm --filter ./electron build
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
 
+      - name: Install dependencies
+        run: pnpm install
+
+      # -o 是 onlyModules：只重编清单内模块，不把 renderer 的 canvas 卷进来
+      # （checks.yml 头注释有完整脉络）
       - name: Rebuild native modules for Electron
         run: cd electron && npx electron-rebuild -f -o better-sqlite3,keytar
 
-      - name: Package (dmg)
-        run: pnpm --filter ./electron exec electron-builder -- --mac --publish never
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # 标准化脚本：架构检查（非 arm64 即停）+ 构建 + 打包 + G1–G5
+      - name: Package (mac)
+        run: pnpm --filter ./electron package:mac
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@v4
         with:
           name: mac-artifacts
-          path: |
-            electron/dist-installers/*.dmg
-            electron/dist-installers/*.zip
+          path: electron/dist-installers/*.dmg
           retention-days: 30
 
-  # ============ Linux ============
-  build-linux:
-    runs-on: ubuntu-22.04
+  build-windows:
+    name: 打包（Windows）
+    needs: typecheck
+    runs-on: windows-latest
+    timeout-minutes: 120
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        # 不传 version：由根 package.json 的 packageManager 字段决定
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
         with:
           node-version: '24'
-
-      - uses: pnpm/action-setup@v4
-
-      - name: Install system dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libsecret-1-dev
+          cache: pnpm
 
       - name: Install dependencies
         run: pnpm install
 
-      - name: Typecheck
-        run: pnpm typecheck
+      - name: Rebuild native modules for Electron
+        run: cd electron && npx electron-rebuild -f -o better-sqlite3,keytar
 
-      - name: Test
-        run: pnpm test
+      # 标准化脚本：构建 + 打包 + G1–G4（含 asar 内协议包版本等门禁）
+      - name: Package (win)
+        run: pnpm --filter ./electron package:win
 
-      - name: Build renderer
-        run: pnpm --filter ./renderer build
-        env:
-          NODE_OPTIONS: --max-old-space-size=4096
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: electron/dist-installers/*.exe
+          retention-days: 30
 
-      - name: Build electron
-        run: pnpm --filter ./electron build
+  build-linux:
+    name: 打包（Linux）
+    needs: typecheck
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        # 不传 version：由根 package.json 的 packageManager 字段决定
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: pnpm
+
+      # keytar 源码编译需要 libsecret 头文件与 pkg-config——老 workflow 缺
+      # pkg-config 是 linux job 早期失败的可疑点（设计 §5.2）
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsecret-1-dev pkg-config
+
+      - name: Install dependencies
+        run: pnpm install
 
       - name: Rebuild native modules for Electron
         run: cd electron && npx electron-rebuild -f -o better-sqlite3,keytar
 
-      - name: Package (AppImage + deb)
-        run: pnpm --filter ./electron exec electron-builder -- --linux --publish never
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # 标准化脚本：构建 + 打包 + G1–G4（G4 加载 linux-unpacked 的 runtime-entry）
+      - name: Package (linux)
+        run: pnpm --filter ./electron package:linux
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
@@ -111,79 +162,56 @@ jobs:
             electron/dist-installers/*.deb
           retention-days: 30
 
-  # ============ Windows ============
-  build-windows:
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '24'
-
-      - uses: pnpm/action-setup@v4
-
-      - name: Install dependencies
-        run: pnpm install
-
-      - name: Typecheck
-        run: pnpm typecheck
-
-      - name: Test
-        run: pnpm test
-
-      - name: Build renderer
-        run: pnpm --filter ./renderer build
-        env:
-          NODE_OPTIONS: --max-old-space-size=4096
-
-      - name: Build electron
-        run: pnpm --filter ./electron build
-
-      - name: Rebuild native modules for Electron
-        run: cd electron && npx electron-rebuild -f -o better-sqlite3,keytar
-
-      - name: Package (nsis exe)
-        run: pnpm --filter ./electron exec electron-builder -- --win --publish never
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-artifacts
-          path: |
-            electron/dist-installers/*.exe
-          retention-days: 30
-
-  # ============ 发布 Release ============
+  # 仅 tag 触发时发布；workflow_dispatch 在分支上调试时跳过
   release:
-    needs: [build-mac, build-linux, build-windows]
+    name: 发布 Release
+    needs: [build-mac, build-windows, build-linux]
     runs-on: ubuntu-latest
     if: startsWith(github.ref, 'refs/tags/v')
+    timeout-minutes: 15
     steps:
-      - uses: actions/download-artifact@v4
+      # 断言要读仓库里的 electron/package.json，先 checkout（其余步骤只需 artifact）
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # fail-fast（附录 A Q2）：忘 bump 先打 tag 的脏版本在这里挡下，不发 Release
+      - name: 版本一致性断言（tag == package.json）
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(node -p "require('./electron/package.json').version")"
+          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+            echo "::error::tag $GITHUB_REF_NAME 与 package.json 版本 $PKG_VERSION 不一致——先按 docs/dev/release.md bump 再打 tag"
+            exit 1
+          fi
+
+      - name: Download macOS artifacts
+        uses: actions/download-artifact@v4
         with:
           name: mac-artifacts
           path: artifacts/mac
 
-      - uses: actions/download-artifact@v4
-        with:
-          name: linux-artifacts
-          path: artifacts/linux
-
-      - uses: actions/download-artifact@v4
+      - name: Download Windows artifacts
+        uses: actions/download-artifact@v4
         with:
           name: windows-artifacts
           path: artifacts/windows
 
+      - name: Download Linux artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-artifacts
+          path: artifacts/linux
+
+      # 研发期 alpha 号（v2.1.0-alpha.N，tag 含「-」）发 prerelease；正式版终号 tag
+      # 不含「-」，自动为正式 Release（设计 §5.2）
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: |
             artifacts/mac/*
-            artifacts/linux/*
             artifacts/windows/*
+            artifacts/linux/*
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
