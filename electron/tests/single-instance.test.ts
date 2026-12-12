@@ -22,16 +22,17 @@
 //   - 有锁用例返回永不 resolve 的 Promise——boot body 不执行，测试只关注模块
 //     顶层同步完成的锁注册与 second-instance 回调行为。
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 const h = vi.hoisted(() => {
   // app.on 捕获（真实语义：同步注册、可多次、事件名字符串）
-  const onCalls: Array<{ event: string; cb: () => void }> = [];
+  const onCalls: Array<{ event: string; cb: (...args: unknown[]) => void }> = [];
   const appMock = {
     requestSingleInstanceLock: vi.fn((): boolean => true),
     quit: vi.fn(),
+    exit: vi.fn(),
     whenReady: vi.fn((): Promise<void> => new Promise(() => {})),
-    on: vi.fn((event: string, cb: () => void) => {
+    on: vi.fn((event: string, cb: (...args: unknown[]) => void) => {
       onCalls.push({ event, cb });
     }),
     getVersion: vi.fn((): string => '0.0.0-test'),
@@ -76,6 +77,10 @@ const b = vi.hoisted(() => ({
     bindLifecycle: vi.fn(),
   })),
   initRealViewFactory: vi.fn(),
+  closeFileIoForQuit: vi.fn(),
+  sweepTaggedOrphans: vi.fn((): { scanned: number; killed: number } => ({ scanned: 0, killed: 0 })),
+  winEngine: vi.fn((): { sweep: (reason: 'quit' | 'boot') => Promise<unknown> } | null => null),
+  stopAllPluginServices: vi.fn(async (): Promise<void> => undefined),
 }));
 
 vi.mock('../src/main/window', () => ({ createMainWindow: b.createMainWindow }));
@@ -127,6 +132,16 @@ vi.mock('../src/main/browser/view-factory', () => ({
   initRealViewFactory: b.initRealViewFactory,
 }));
 vi.mock('../src/main/browser/protocol', () => ({ BROWSER_SHOT_SCHEME: 'browser-shot' }));
+vi.mock('../src/main/files/file-io', () => ({
+  closeFileIoForQuit: b.closeFileIoForQuit,
+}));
+vi.mock('../src/main/sandbox/process-registry', () => ({
+  sweepTaggedOrphans: b.sweepTaggedOrphans,
+  winEngine: b.winEngine,
+}));
+vi.mock('../src/main/plugin/service-manager', () => ({
+  stopAllPluginServices: b.stopAllPluginServices,
+}));
 
 // =================================================================================
 // 工具
@@ -169,6 +184,13 @@ function getActivateCb(): () => void {
   return hit.cb;
 }
 
+/** 从 app.on 捕获里取 before-quit 回调 */
+function getBeforeQuitCb(): (event: { preventDefault(): void }) => void {
+  const hit = h.onCalls.find((c) => c.event === 'before-quit');
+  if (!hit) throw new Error('before-quit 未注册');
+  return hit.cb as (event: { preventDefault(): void }) => void;
+}
+
 // =================================================================================
 // 用例
 // =================================================================================
@@ -179,6 +201,12 @@ beforeEach(() => {
   // 默认位：有锁 + whenReady 永不 resolve（各用例按需覆写）
   h.appMock.requestSingleInstanceLock.mockReturnValue(true);
   h.appMock.whenReady.mockReturnValue(new Promise<void>(() => {}));
+  b.winEngine.mockReturnValue(null);
+  b.stopAllPluginServices.mockResolvedValue(undefined);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 describe('单实例锁：无锁分支', () => {
@@ -294,5 +322,90 @@ describe('activate（窗口重建路径）', () => {
 
     expect(() => getActivateCb()()).not.toThrow();
     expect(b.createMainWindow).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('before-quit 退出序列接线（设计 §5.7）', () => {
+  it('退出序列进行中到达 second-instance → 忽略（不恢复也不聚焦窗口）', async () => {
+    const win = mkWindow({ visible: true, minimized: true });
+    h.getAllWindows.mockReturnValue([win]);
+    let resolvePlugin!: () => void;
+    b.stopAllPluginServices.mockReturnValue(
+      new Promise<void>((r) => {
+        resolvePlugin = r;
+      }),
+    );
+
+    await loadMain();
+
+    const quitEvent = { preventDefault: vi.fn() };
+    getBeforeQuitCb()(quitEvent);
+    expect(quitEvent.preventDefault).toHaveBeenCalledTimes(1);
+
+    // 序列进行中触发 second-instance：必须忽略，不能把正在退出的窗口重新拉起
+    getSecondInstanceCb()();
+    expect(win.show).not.toHaveBeenCalled();
+    expect(win.focus).not.toHaveBeenCalled();
+
+    // 释放插件服务后，序列正常完成并再次调 app.quit()，不走 exitNow
+    resolvePlugin();
+    await vi.waitFor(() => expect(h.appMock.quit).toHaveBeenCalledTimes(1));
+    expect(b.destroyAllTaskDrivenRuntimes).toHaveBeenCalledTimes(1);
+    expect(b.destroyRouterService).toHaveBeenCalledTimes(1);
+    expect(b.stopTaskRuntime).toHaveBeenCalledTimes(1);
+    expect(b.closeFileIoForQuit).not.toHaveBeenCalled();
+    expect(h.appMock.exit).not.toHaveBeenCalled();
+  });
+
+  it('超预算（插件服务停止超时）：走 exitNow 关闭文件 IO 并 app.exit(0)，不调 app.quit', async () => {
+    vi.useFakeTimers();
+    b.stopAllPluginServices.mockReturnValue(new Promise<void>(() => {}));
+    await loadMain();
+
+    getBeforeQuitCb()({ preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(3500);
+
+    expect(b.closeFileIoForQuit).toHaveBeenCalledTimes(1);
+    expect(h.appMock.exit).toHaveBeenCalledWith(0);
+    expect(h.appMock.quit).not.toHaveBeenCalled();
+  });
+
+  it('超预算走 exitNow 时，即便 closeFileIoForQuit 抛错也必须在 finally 中调 app.exit(0)（Triage #7）', async () => {
+    vi.useFakeTimers();
+    b.stopAllPluginServices.mockReturnValue(new Promise<void>(() => {}));
+    b.closeFileIoForQuit.mockImplementation(() => {
+      throw new Error('关闭 worker 异常');
+    });
+    await loadMain();
+
+    getBeforeQuitCb()({ preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(3500);
+
+    expect(b.closeFileIoForQuit).toHaveBeenCalledTimes(1);
+    expect(h.appMock.exit).toHaveBeenCalledWith(0);
+    expect(h.appMock.quit).not.toHaveBeenCalled();
+  });
+
+  it('Windows 引擎在场：退出序列执行 win-sweep 后正常 quit', async () => {
+    const fakeSweep = vi.fn(async () => ({
+      reason: 'quit',
+      roots: 0,
+      attributed: 0,
+      killed: 0,
+      failed: 0,
+      ms: 0,
+    }));
+    b.winEngine.mockReturnValue({ sweep: fakeSweep });
+    await loadMain();
+
+    getBeforeQuitCb()({ preventDefault: vi.fn() });
+    await vi.waitFor(() => expect(h.appMock.quit).toHaveBeenCalledTimes(1));
+
+    // 首次清扫立即返回，剩余预算充足（≥ 6000ms），应复核第二次
+    expect(fakeSweep).toHaveBeenCalledTimes(2);
+    expect(fakeSweep).toHaveBeenNthCalledWith(1, 'quit');
+    expect(fakeSweep).toHaveBeenNthCalledWith(2, 'quit');
+    expect(b.closeFileIoForQuit).not.toHaveBeenCalled();
+    expect(h.appMock.exit).not.toHaveBeenCalled();
   });
 });

@@ -25,8 +25,11 @@ const TIMEOUT_MESSAGE = '进程管理 IPC 无响应（主进程未接线或超�
 /** process.send 缺失文案（非 fork 环境直跑工具单测的场景） */
 const NO_SEND_MESSAGE = '进程管理 IPC 不可用（process.send 缺失：非 fork 子进程环境）';
 
-/** op 超时档（主进程 lsof/ps 秒级；防主进程卡死） */
-const BRIDGE_TIMEOUT_MS = 15_000;
+/**
+ * op 超时档（毫秒）：须不小于 Windows 快照 + 击杀脚本 + 等待退出之和（关系锁见 process-bridge-timeout.test.ts），
+ * 避免慢机器上工具先报「进程管理 IPC 无响应」。
+ */
+export const BRIDGE_TIMEOUT_MS = 30_000;
 
 /** list op 应答形状（与 RoundProcessInfo 对齐，桥层只做透传） */
 export interface ProcessListPayload {
@@ -42,6 +45,8 @@ export interface ProcessListPayload {
 export interface ProcessKillPayload {
   killedGroups: number;
   refused: string[];
+  /** 部分击杀成功但仍有未清完/失败目标时的中文错误说明 */
+  error?: string;
 }
 
 interface PendingEntry {

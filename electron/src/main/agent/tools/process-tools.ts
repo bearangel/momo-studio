@@ -131,6 +131,9 @@ export class ProcessTools implements ToolModule {
     if (res.refused.length > 0) {
       parts.push(`拒绝（非本回合进程/本工作空间保留服务）: ${res.refused.join('；')}`);
     }
+    if (res.error) {
+      parts.push(`错误: ${res.error}`);
+    }
     return parts.join('\n');
   }
 

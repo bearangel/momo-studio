@@ -7,7 +7,7 @@
 
 ## 0. 背景与动机
 
-Momo 的 Windows 支持处于「代码有分支、从未真机跑过」状态：v2.4 铺了 shell 工具的 win32 路径（PowerShell plain + taskkill 树杀）与 sandbox 三平台决策；electron-builder win/nsis 配置存在；原生模块（better-sqlite3/keytar/jieba）理论有 prebuilds。但三块硬伤未处理：
+Momo 的 Windows 支持处于「代码有分支、从未真机跑过」状态：v2.4 铺了 shell 工具的 win32 路径（PowerShell plain + taskkill 树杀；**2026-12-11 补注**：Windows 主进程侧的回合收割 / 退出清扫 / 启动清扫 / 三个进程工具自 2026-12-11 起改为进程归属引擎与核对身份的逐跳树杀，不再无快照 `taskkill /T`，见 `docs/specs/2026-12-11-windows-process-ownership-design.md`）与 sandbox 三平台决策；electron-builder win/nsis 配置存在；原生模块（better-sqlite3/keytar/jieba）理论有 prebuilds。但三块硬伤未处理：
 
 1. **路径语义**：多处 `startsWith(root + path.sep)` 手工比对在 win32 下有盘符大小写假阴性；`split(path.sep).join('/')` POSIX 归一会破坏字面反斜杠文件名；UNC 工作区路径未验证
 2. **spawn 裸命令**：Node 在 win32 无 shell 时 `spawn('npx')` 直接 ENOENT——MCP spawner（用户标配 `npx` 启动）在 Windows 必挂
@@ -198,3 +198,4 @@ if (!gotLock) {
 - v2.4 sandbox spec（win32 分支先例）：`docs/specs/2026-09-10-shell-tools-os-sandbox-design.md`
 - v2.9 多仓 git（toPosixRel 搬家源）：`docs/specs/2026-09-12-multi-repo-git-design.md`
 - Node path.win32 文档（模拟测试语义基准）
+- **2026-12-11 补注（Windows 进程归属与回收现行设计）**：`docs/specs/2026-12-11-windows-process-ownership-design.md`（主进程侧回合收割 / 退出清扫 / 启动清扫 / 三进程工具与核对身份逐跳树杀）

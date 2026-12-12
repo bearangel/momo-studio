@@ -22,7 +22,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import type { ToolContext } from './types';
 import type { BgReadChunk } from './background-output';
 import { createFileTail, readFileHead } from './background-output';
@@ -55,6 +55,7 @@ import {
   BG_WAIT_BUDGET_MS,
   type BgCommand,
 } from './background-tasks';
+import { reportProcGroupRegister, reportProcGroupExit } from './proc-group-report';
 
 // ---- effective 桥替身与沙箱环境变量（原 shell-tools.ts；prepareShellSpawn 的依赖）----
 
@@ -214,6 +215,52 @@ export function killProcessGroup(child: ChildProcess): void {
   }
 }
 
+/** killProcessGroupSync 的可注入依赖（测试 Windows 分支与边界行为用；生产缺省走真实系统调用） */
+export interface KillProcessGroupSyncDeps {
+  platform?: NodeJS.Platform;
+  spawnSyncFn?: typeof spawnSync;
+  killFn?: typeof process.kill;
+}
+
+/**
+ * 同步杀整个进程组（runtime 子进程 IPC disconnect 收尾用，设计 D11）：
+ * 收尾路径紧接着调用 process.exit(0)，异步 spawn 无法保证在退出前完成。
+ * - 非正整数 pid 直接返回；
+ * - Windows：同步执行 taskkill /PID <pid> /T /F（隐藏窗口，带 timeoutMs 上限）；
+ * - POSIX：优先 kill(-pid, 'SIGKILL') 杀整组，失败时降级杀单进程 pid。
+ */
+export function killProcessGroupSync(
+  pid: number,
+  timeoutMs: number,
+  deps?: KillProcessGroupSyncDeps,
+): void {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  const platform = deps?.platform ?? process.platform;
+  if (platform === 'win32') {
+    const runSync = deps?.spawnSyncFn ?? spawnSync;
+    try {
+      runSync('taskkill', buildKillTreeArgs(pid), {
+        stdio: 'ignore',
+        windowsHide: true,
+        timeout: Number.isFinite(timeoutMs) ? Math.max(1, timeoutMs) : 1,
+      });
+    } catch {
+      // taskkill 失败或目标已退出，收尾路径静默忽略
+    }
+    return;
+  }
+  const kill = deps?.killFn ?? process.kill;
+  try {
+    kill(-pid, 'SIGKILL');
+  } catch {
+    try {
+      kill(pid, 'SIGKILL');
+    } catch {
+      // 已退出
+    }
+  }
+}
+
 // ---- 显式后台与读取 ----
 
 /** bash 一次执行（前台或形态 B 结算）的结果：text 给模型，blocked 供写拦截等待循环 */
@@ -312,6 +359,7 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext,
     cleanProfileFiles();
     throw err;
   }
+  const spawnCalledAt = Date.now();
   let child: ChildProcess;
   try {
     child = spawn(plan.shell, plan.args, {
@@ -334,11 +382,11 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext,
   fs.closeSync(outFd);
   fs.closeSync(errFd);
 
-  // 进程组登记（与前台 bashOnce 同形态）：pgid 经 child IPC 上报主进程——
-  // 回合收尾（finalizeActiveTask）由主进程统一收割。非 fork 环境 send 为
-  // undefined，?. 即 no-op。POSIX 下 detached spawn 的 child.pid 即 pgid。
-  if (child.pid) {
-    process.send?.({ type: 'proc-group:register', streamSessionId: ctx.streamSessionId, pgid: child.pid });
+  // 进程组登记（与前台 bashOnce 同形态；附带调用与返回时刻）：pgid 经 child IPC
+  // 上报主进程——回合收尾（finalizeActiveTask）由主进程统一收割。非 fork 环境
+  // 静默 no-op。POSIX 下 detached spawn 的 child.pid 即 pgid。
+  if (child.pid !== undefined) {
+    reportProcGroupRegister(ctx.streamSessionId, child.pid, spawnCalledAt);
   }
 
   // 运行态（登记前的观察窗口内用局部变量记账，登记后同步进命令对象）
@@ -356,6 +404,7 @@ export async function spawnExplicitBackground(command: string, ctx: ToolContext,
   };
 
   child.on('exit', (code) => {
+    if (child.pid !== undefined) reportProcGroupExit(ctx.streamSessionId, child.pid);
     exited = true;
     exitCode = code;
     applyExit();

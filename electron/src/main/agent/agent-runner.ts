@@ -51,6 +51,10 @@ import {
   listRoundProcesses,
   killRoundProcess,
   keepRoundProcess,
+  listRoundProcessesWin,
+  killRoundProcessWin,
+  keepRoundProcessWin,
+  winEngine,
 } from '../sandbox/process-registry';
 
 /** task 配置——由上层（消息路由层）构造后传给 executeTask */
@@ -695,8 +699,12 @@ export class AgentRunner {
     const workspaceId = typeof m.workspaceId === 'string' ? m.workspaceId : undefined;
     let outcome: { ok: boolean; payload?: unknown; error?: string };
     try {
+      const useWin = winEngine() !== null;
       if (m.op === 'list') {
-        outcome = { ok: true, payload: { groups: listRoundProcesses(streamSessionId, workspaceId) } };
+        const groups = useWin
+          ? await listRoundProcessesWin(streamSessionId, workspaceId)
+          : listRoundProcesses(streamSessionId, workspaceId);
+        outcome = { ok: true, payload: { groups } };
       } else if (m.op === 'kill') {
         const target: { pgid?: number; pid?: number; port?: number } = {};
         if (typeof m.pgid === 'number') target.pgid = m.pgid;
@@ -705,7 +713,13 @@ export class AgentRunner {
         if (Object.keys(target).length === 0) {
           outcome = { ok: false, error: 'process_kill 需要 pgid / pid / port 三选一' };
         } else {
-          outcome = { ok: true, payload: killRoundProcess(streamSessionId, target, workspaceId) };
+          const res = useWin
+            ? await killRoundProcessWin(streamSessionId, target, workspaceId)
+            : killRoundProcess(streamSessionId, target, workspaceId);
+          // 零击杀且带 error 时按失败透传给子进程，避免 process-tools 误报「已终止 0 个进程组」
+          outcome = res.error && res.killedGroups === 0
+            ? { ok: false, error: res.error }
+            : { ok: true, payload: res };
         }
       } else if (m.op === 'keep') {
         if (workspaceId === undefined) {
@@ -715,7 +729,9 @@ export class AgentRunner {
           if (typeof m.pgid === 'number') target.pgid = m.pgid;
           if (typeof m.pid === 'number') target.pid = m.pid;
           if (typeof m.port === 'number') target.port = m.port;
-          const kept = keepRoundProcess(streamSessionId, workspaceId, target);
+          const kept = useWin
+            ? await keepRoundProcessWin(streamSessionId, workspaceId, target)
+            : keepRoundProcess(streamSessionId, workspaceId, target);
           outcome = kept.ok ? { ok: true, payload: kept } : { ok: false, error: kept.error };
         }
       } else {

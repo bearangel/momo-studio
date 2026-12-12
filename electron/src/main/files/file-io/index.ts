@@ -44,6 +44,16 @@ export function syncFileIoDefaults(raw?: FileIoConfig): void {
   logger.info('File IO 通道已同步', { mode: settings.mode, effective: svc.effectiveMode() });
 }
 
+/**
+ * 退出收尾：关闭文件 IO worker 并清空单例（幂等）。
+ * 正常退出由 will-quit 回调触发；退出序列超预算回退到 app.exit(0) 时由退出处理器显式调用，
+ * 避免绕过 will-quit 导致 worker 残留。
+ */
+export function closeFileIoForQuit(): void {
+  shared?.close();
+  shared = null;
+}
+
 /** app bootstrap 接线（ipc/index.ts 在 registerFileHandlers 后调用） */
 export function initFileIo(): void {
   syncFileIoDefaults();
@@ -52,8 +62,7 @@ export function initFileIo(): void {
   const { app } = loadElectronApis();
   if (app) {
     app.on('will-quit', () => {
-      shared?.close();
-      shared = null;
+      closeFileIoForQuit();
     });
   } else {
     logger.warn('File IO bootstrap 运行在无 Electron 环境（测试），will-quit 未挂接');
@@ -62,7 +71,6 @@ export function initFileIo(): void {
 
 /** 测试 teardown：关 worker + 清单例 + 复位默认通道 */
 export function __closeFileIoForTest(): void {
-  shared?.close();
-  shared = null;
+  closeFileIoForQuit();
   setDefaultContentIo(null);
 }

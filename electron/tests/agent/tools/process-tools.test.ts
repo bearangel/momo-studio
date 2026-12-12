@@ -240,6 +240,32 @@ describe('process 工具与后台命令表（Task 9）', () => {
     );
   });
 
+  it('process_kill：部分击杀成功且主进程带回 error 时，输出透出错误行', async () => {
+    const origSend = process.send;
+    const handler = (m: unknown): void => handleProcessOpResult(m);
+    (process as { send?: (msg: unknown) => boolean }).send = (msg: unknown) => {
+      const op = msg as { type?: string; requestId?: string };
+      if (op.type === 'process-op') {
+        emitChildIpcMessage({
+          type: 'process-op:result',
+          requestId: op.requestId,
+          ok: true,
+          payload: { killedGroups: 1, refused: [], error: '拒绝访问' },
+        });
+      }
+      return true;
+    };
+    process.on('message', handler);
+    try {
+      expect(await tools.execute('process_kill', { port: 8080 }, ctx)).toBe(
+        '已终止 1 个进程组\n错误: 拒绝访问',
+      );
+    } finally {
+      (process as { send?: (msg: unknown) => boolean }).send = origSend;
+      process.off('message', handler);
+    }
+  });
+
   it('收尾核验：process.send 已复原为缺失，桥仍走快速 reject（复原不变量）', async () => {
     // 本文件此前的用例都依赖 process.send 缺失走桥的快速 reject 路径；上面两条
     // 替换过 process.send 的用例必须在 finally 里复原成原值 undefined——本用例
