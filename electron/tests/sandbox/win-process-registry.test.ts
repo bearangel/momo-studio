@@ -328,6 +328,24 @@ describe('三个进程工具（Windows 引擎在场）', () => {
     expect(byPgid.refresh).not.toHaveBeenCalled();
   });
 
+  it('keep by port：同一根已被保留时，按同组另一个端口再 keep 幂等成功并更新端口（回归锁 D1）', async () => {
+    toolEngine(snap(9000, [row(600, 42, 1300), row(700, 42, 1400)], new Map([[8080, [600]], [8081, [700]]])));
+    expect(await keepRoundProcessWin('s1', 'ws', { port: 8080 })).toEqual({ ok: true, pgid: 42, port: 8080 });
+    expect(await keepRoundProcessWin('s1', 'ws', { port: 8081 })).toEqual({ ok: true, pgid: 42, port: 8081 });
+    expect(__winKeptForTest().get(rootKeyOf(42, 1000))?.port).toBe(8081);
+    expect(__registeredForTest().has('s1')).toBe(false);
+  });
+
+  it('keep：已保留的根可在后续回合 / 其它流按 pgid 幂等保留；别的 workspace 仍拒绝', async () => {
+    toolEngine(snap(9000, [row(600, 42, 1300)], new Map([[8080, [600]]])));
+    expect(await keepRoundProcessWin('s1', 'ws', { port: 8080 })).toEqual({ ok: true, pgid: 42, port: 8080 });
+    expect(await keepRoundProcessWin('s2', 'ws', { pgid: 42 })).toEqual({ ok: true, pgid: 42, port: 8080 });
+    expect(await keepRoundProcessWin('s2', 'ws2', { pgid: 42 })).toEqual({
+      ok: false,
+      error: '本回合无可保留的后台进程（先用 bash 后台启动服务）',
+    });
+  });
+
   it('越权：别的 workspace 的保留组杀不了', async () => {
     toolEngine(NO_DESCENDANTS);
     await keepRoundProcessWin('s1', 'ws', { pgid: 42 });
