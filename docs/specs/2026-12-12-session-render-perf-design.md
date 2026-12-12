@@ -1,7 +1,7 @@
 # 会话切回渲染性能（三刀减负）设计
 
 - 日期：2026-12-12
-- 状态：待终审后转实施计划（独立评审已回、裁定全部落定见附录 A）
+- 状态：P1 已交付（Task 1-2 合入 main，2026-12-13）；A2/A3 按负责人裁定并入时间线虚拟化专项（附录 B3，spec `docs/specs/2026-12-13-timeline-virtualization-design.md`）
 - 上游：用户反馈（Windows 12 代 i5 笔记本，写标书长会话，切回冻结 1-3 秒）
 - 关联前科：`docs/specs/` 2026-09-25 工作空间切换卡顿修复（主进程事件裁剪，见 `electron/src/main/im/events-pruning.ts` 头注释）——同一症状的前一半，本次修后一半
 
@@ -150,3 +150,12 @@
 - **A2（已裁定）夹具全量翻页前置态 + 双会话**：不翻页到 `hasMore=false` 则 store 只有 50 条、基线复现不了症状；会话切换路径需要第二个会话。已并入 §3.4。
 - **A3（已裁定）A1 边界扩到时间线主路径全部同模式扫描**：`familyRowIds` / `countFamilyToolCalls` 并入（族索引共享），`StreamStatusRow` / `familyMessageIds` 顺手改线不进门禁；预写分流裁决规则。已并入 §3.1。
 - **A4（已确认，2026-12-12）测量机器与门禁归属**：负责人裁定走「mac 本地构成分析 + 相对门禁（≥ 3 倍改善），Windows 真机终验由负责人执行（悬置项）」。已按该口径落定 §3.4。
+
+---
+
+## 附录 B：实施期修订与 P1 收口（2026-12-13）
+
+- **B1 门禁口径改锚（实施期裁定）**：longest-task 在 React 18 并发渲染下结构性为 0（mac 夹具 6 遍零 longtask——挂载成本被切成 <50ms 片）；门禁改「**主线程繁忙时长（busyMs）中位数较基线改善 ≥ 3 倍**」，首帧作辅助参考。基线（mac arm64，生产构建）：视图切换 busy 262ms / 首帧 140ms；会话切换 184ms / 137ms。
+- **B2 已交付（Task 1-2，分支 `fix/session-render-perf`）**：测量尺子（`electron/scripts/perf-seed.mjs` / `perf-measure.mjs`——隔离夹具 300 行 + 巨型 2936 事件、CDP longtask + Profiler 构成分析、生产构建直启、`window.__momoPerf` 驱动钩、隔离守卫 stat 身份 + realpath 双层防误删真实库）与 A1 派生共享缓存（`renderer/src/lib/session-derivations.ts`：五函数 + 族索引，messages/streams 双层 WeakMap 引用键 + `?? []` 击穿防护；AgentStreamSegments 无派发段短路；等价锁 + 空族兜底）。A1 复测：busyMs 视图切换 −24%、会话切换 −21%。
+- **B3 意外发现（P1 生产缺陷，并入虚拟化专项修复）**：`listOlderMessages` 的 SQL `WHERE created_at < beforeTs ORDER BY created_at ASC LIMIT 30` 每批取**全局最旧 30 条**而非窗口上方紧邻 30 条——上滑翻页两批即断流（夹具 300 行止步 80 行）；`locate-message.ts` 的 `paginateUntilFound` 定位旧消息随之降级「加载失败」。真实用户全量 store 来自实时累积、不受影响。
+- **B4 负责人裁定转专项（2026-12-13）**：客户群体（大型 app 研发 / 标书重度会话）单会话**几千条顶层消息是常态**——A+B 的「常数 × 行数」挂载成本在该量级仍不够，只有消息级虚拟化（O(视口)）到终点。A2 折叠（三态预览已过门禁、定值按推荐确认：ChevronsDown 右置 / 无千分位 / 12px / bg-surface-2 / py-1.5，定值表 `.superpowers/sdd/2026-12-12-session-render-perf/preview/segment-fold-values.md`）、B 段级懒水合与 A3 一并并入**时间线虚拟化专项**（`docs/specs/2026-12-13-timeline-virtualization-design.md`）；本设计的 §3.2/§3.3 由该专项承接，原计划任务 3-5 不再在本计划执行。

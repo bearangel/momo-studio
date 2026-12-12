@@ -4,6 +4,8 @@
 
 **Goal:** 把「切回大会话（单条回复 580 工具 + 500 思考、会话几百条回复）时 1-3 秒渲染冻结」修到 mac 夹具口径下最长主线程任务较基线改善 ≥ 3 倍（Windows 真机终验由负责人执行，悬置项）。
 
+> **状态（2026-12-13，P1 收口）**：Task 1-2（测量尺子 + A1 共享派生）已交付并合入 main；Task 3-5（A2 折叠 / A3 Markdown / 终测）按负责人裁定并入时间线虚拟化专项（`docs/specs/2026-12-13-timeline-virtualization-design.md` 及其计划）。本文件其余部分作历史参考，执行台账见 `.superpowers/sdd/2026-12-12-session-render-perf/progress.md`。
+
 **Architecture:** 三刀全在 renderer——A1 会话级派生按 messages/streams 引用共享缓存（消 O(N²)）；A2 巨型回复超阈值折叠成尾部 N 段 + 「展开」按钮（模块级内存态）；A3 MarkdownBody memo + 视口懒渲染。外加一把测量尺子：隔离用户数据目录种夹具会话 + 生产构建直启 + CDP longtask/Profiler 量基线与逐刀复测。
 
 **Tech Stack:** React 18 + zustand（既有）、Electron CDP（Node 24 全局 WebSocket，零新依赖）、renderer vitest（colocated）。
