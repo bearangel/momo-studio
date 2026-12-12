@@ -945,6 +945,13 @@ export interface ImMessage {
   contextJson: string | null;
   createdAt: number;
   updatedAt: number;
+  /**
+   * SQLite rowid（messages 表隐含整数主键）：同毫秒并列行的稳定序键（后插入者
+   * 更大），loadOlder 复合游标的次序分量（时间线虚拟化 spec 2026-12-13 §2.3 +
+   * 附录 A · C1——严格 created_at < 会漏掉同毫秒 rowId 更小的行）。
+   * 与 electron 端 MessageRow 对齐（跨进程独立定义，仅结构对齐）。
+   */
+  rowId: number;
 }
 
 /** 输入框上下文项——技能（metadata 级；正文仅派发时在主进程展开） */
@@ -2176,13 +2183,16 @@ export interface SessionApiSurface {
   /** 会话命令注册表（v2.11，spec §6.1）——/ 菜单命令组数据源；主进程 commands.ts 单一真相源 */
   listCommands(): Promise<Array<{ name: string; description: string }>>;
   /**
-   * 向前翻页：返回 created_at < beforeTs 的消息。
-   * beforeTs 由调用方从当前可见消息的最小 createdAt 推导；count 默认 30。
+   * 向前翻页（时间线虚拟化 Task 3 复合游标）：返回复合序 (createdAt, rowId)
+   * 严格小于 before 的窗口上方紧邻 count 条（升序输出）。
+   * before 由调用方从当前已载入行的最小 (createdAt, rowId) 推导——同毫秒
+   * 并列行靠 rowId 分出次序；count 默认 50（与首拉 INITIAL_MESSAGES_RECENT
+   * 一致）。满批 hasMore=true（口径不变：本批填满 count）。
    * 翻页消息全部走压缩快照（fullRecentCount=0，语义同 getMessages）。
    */
   loadOlder(
     sessionId: string,
-    beforeTs: number,
+    before: { createdAt: number; rowId: number },
     count?: number,
   ): Promise<{
     messages: ImMessage[];

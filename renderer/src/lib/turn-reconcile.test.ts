@@ -135,6 +135,7 @@ describe('sessionHasRunningTurn / collectOpenTodoItems', () => {
     contextJson: null,
     createdAt: 0,
     updatedAt: 0,
+    rowId: 1,
   });
 
   it('任一消息流聚合 streaming → 有运行回合；全终态/无消息 → 无', () => {

@@ -38,6 +38,7 @@ const { historyFixture } = vi.hoisted((): { historyFixture: import('../../src/ma
     contextJson: null,
     createdAt: 1000 + i,
     updatedAt: 1000 + i,
+    rowId: i + 1,
   })),
 }));
 

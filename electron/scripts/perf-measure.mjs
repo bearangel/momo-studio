@@ -26,17 +26,21 @@
 //     （preload contextBridge 暴露的 IPC 面）；CDP 用 Node 24 全局 WebSocket，
 //     极简客户端（自增 id → pending Map，Runtime.evaluate / Profiler.*）。
 //
-// ⚠️ 翻页前置的实现修订（Task 1 实测裁定，详见 task-1-report.md）：
+// ⚠️ 翻页前置的实现修订（Task 1 实测裁定，详见 task-1-report.md；Task 3 复核更新）：
 //   brief Step 5 的页内循环 `while hasMore!==false loadOlder` 走不完 300 行——
-//   listOlderMessages 是 `created_at < beforeTs ORDER BY ASC LIMIT 30`，每批取
+//   当时 listOlderMessages 是 `created_at < beforeTs ORDER BY ASC LIMIT 30`，每批取
 //   的是「全局最旧 30 条」而非「窗口上方 30 条」，循环第二批必空（hasMore=false），
 //   实证止步于 ~80 行（node:sqlite 逐句仿真 + 真实 dist 模块双重复现）。全量
 //   前置改走与真实用户「写标书期间实时累积出全量」同终态的路径：window.api.
-//   session.loadOlder(A, 未来时间戳, 1000) 一次取全量行 + 压缩快照事件（与
-//   selectSession/loadOlder 同一条 wire 裁剪链），hydrateFromEvents 灌 stream
+//   session.loadOlder(A, 顶层哨兵复合游标, 1000+) 一次取全量行 + 压缩快照事件
+//   （与 selectSession/loadOlder 同一条 wire 裁剪链），hydrateFromEvents 灌 stream
 //   store（同一函数），setState 注入 messagesBySession（复刻实时累积终态），
-//   再 selectSession(A)。主进程 loadOlder 的断流问题属数据侧缺陷（本任务
-//   反目标：不动 IPC / 数据侧），已在报告中单列，待负责人裁决是否另立修复任务。
+//   再 selectSession(A)。
+//   Task 3（2026-12-13）复合游标落地：loadOlder 契约已是 (sessionId, before 复合
+//   游标, count)、数据侧取「窗口上方紧邻 N 条」——翻页断流已修；prep 的「一次
+//   取全量」形态由哨兵游标（created_at 未来值 + rowid MAX_SAFE_INTEGER）合法成立
+//   （复合序大于一切真实行 → 窗口上方紧邻 topRows+500 条 = 全量），任务收尾时
+//   已按此形状复跑 pre-c 验证（store 行数断言 + busyMs 量级核对）。
 //   另一层修订：历史 wire 的 thinking 截断（2000 字预算 + marker）只对历史加载
 //   生效，实时推送（stream-relay）不截断——「切回冻结」的正主是实时累积态的
 //   500 段思考。巨型消息经 app 自己的按需通道（getMessageThinking）取全量游程、
@@ -351,6 +355,8 @@ try {
 
   // 全量前置（修订版，见文件头注释）：实时累积态复刻——
   //   1) loadOlder 一次取全量行 + wire 事件（与 selectSession/loadOlder 同一条裁剪链）
+  //      ——Task 3 复合游标形态：顶层哨兵游标（created_at 未来值 + rowid 顶值），
+  //      窗口上方紧邻 topRows+500 条 = 全量
   //   2) 逐消息 hydrateFromEvents（历史路径同一函数）
   //   3) 巨型消息走 app 自己的按需展开通道：getMessageThinking 取全量思考游程 →
   //      expandThinking 换入（wire 截断只留 2000 字预览，实时推送不截断——
@@ -367,7 +373,11 @@ try {
       try {
         // 全量拉取条数随夹具行数走（300 行时代写死 1000；须 ≥ topRows 才能
         // 一次取全量——取不满则 store 行数断言失败）
-        const res = await window.api.session.loadOlder(A, Date.now() + 86400000, ${prepLoadCount});
+        const res = await window.api.session.loadOlder(
+          A,
+          { createdAt: Date.now() + 86400000, rowId: Number.MAX_SAFE_INTEGER },
+          ${prepLoadCount},
+        );
         if (!Array.isArray(res.messages) || res.messages.length === 0) {
           throw new Error('loadOlder 返回形状异常');
         }
@@ -573,7 +583,7 @@ try {
       // 同毫秒对明细（种子 manifest 原样转记：行位 / message id / rowid /
       // createdAt——Task 3 复合游标回归锁的输入）
       sameMsPairs: fixture.sameMsPairs ?? null,
-      prepNote: `实时累积态复刻：window.api.session.loadOlder(A, 未来时间戳, ${prepLoadCount}) 取全量行 + wire 事件 → hydrateFromEvents → 巨型经 getMessageThinking + expandThinking 换入全量思考游程（wire 截断与实时态不一致，见脚本头注释）→ setState 注入`,
+      prepNote: `实时累积态复刻：window.api.session.loadOlder(A, 顶层哨兵复合游标, ${prepLoadCount}) 取全量行 + wire 事件 → hydrateFromEvents → 巨型经 getMessageThinking + expandThinking 换入全量思考游程（wire 截断与实时态不一致，见脚本头注释）→ setState 注入`,
     },
     actions: results,
     sanity,

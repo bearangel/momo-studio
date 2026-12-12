@@ -163,6 +163,7 @@ const msgRow: MessageRow = {
   contextJson: null,
   createdAt: 100,
   updatedAt: 100,
+  rowId: 7,
 };
 
 beforeEach(() => {
@@ -718,7 +719,7 @@ describe('session:getMessages handler', () => {
         ],
       ]),
     );
-    const res = await ipcHandlers.get('session:loadOlder')!({} as never, 'sess-1', 500, 30);
+    const res = await ipcHandlers.get('session:loadOlder')!({} as never, 'sess-1', { createdAt: 500, rowId: 100 }, 30);
     const events = (res as { eventsByMessage: Record<string, Array<{ eventType: string; payload: Record<string, unknown> }>> }).eventsByMessage['msg-1']!;
     expect(events[0]!.payload).not.toHaveProperty('context');
     expect(events[0]!.payload).toEqual({ body: 'b' });
@@ -726,13 +727,14 @@ describe('session:getMessages handler', () => {
 });
 
 describe('session:loadOlder handler', () => {
-  it('委托 listOlderMessages(sessionId, beforeTs, count) 并回传 hasMore；压缩快照（fullRecentCount=0）', async () => {
+  it('委托 listOlderMessages(sessionId, before 复合游标, count) 并回传 hasMore；压缩快照（fullRecentCount=0）', async () => {
     messagesRepoMocks.listOlderMessages.mockReturnValueOnce([msgRow, msgRow, msgRow]);
     compactionMocks.backfillCompactSnapshots.mockReturnValueOnce(
       new Map([['msg-1', [{ id: 'evt-1', messageId: 'msg-1', seq: 1, eventType: 'final', payload: {} }]]]),
     );
-    const res = await ipcHandlers.get('session:loadOlder')!({} as never, 'sess-1', 500, 3);
-    expect(messagesRepoMocks.listOlderMessages).toHaveBeenCalledWith('sess-1', 500, 3);
+    const res = await ipcHandlers.get('session:loadOlder')!({} as never, 'sess-1', { createdAt: 500, rowId: 100 }, 3);
+    // 复合游标透传（Task 3：before = { createdAt, rowId }——游标形状是契约面）
+    expect(messagesRepoMocks.listOlderMessages).toHaveBeenCalledWith('sess-1', { createdAt: 500, rowId: 100 }, 3);
     // 翻页语义：全量事件查询入参恒空（翻页消息不走全量路径——快照承载）——
     // 真实实现对空入参早退，mock 侧以「调用参数为空数组」锁定该语义
     expect(eventsRepoMocks.listEventsForMessages).toHaveBeenCalledWith([]);
@@ -743,15 +745,25 @@ describe('session:loadOlder handler', () => {
     });
   });
 
-  it('count 缺省时默认 30；未满批 hasMore=false；零事件消息省略 key', async () => {
+  it('count 缺省时默认 50（页大小与首拉一致）；未满批 hasMore=false；零事件消息省略 key', async () => {
     messagesRepoMocks.listOlderMessages.mockReturnValueOnce([msgRow]);
-    const res = await ipcHandlers.get('session:loadOlder')!({} as never, 'sess-1', 500);
-    expect(messagesRepoMocks.listOlderMessages).toHaveBeenCalledWith('sess-1', 500, 30);
+    const res = await ipcHandlers.get('session:loadOlder')!({} as never, 'sess-1', { createdAt: 500, rowId: 100 });
+    expect(messagesRepoMocks.listOlderMessages).toHaveBeenCalledWith('sess-1', { createdAt: 500, rowId: 100 }, 50);
     expect(res).toEqual({
       messages: [msgRow],
       eventsByMessage: {},
       hasMore: false,
     });
+  });
+
+  it('before 形状非法（数字旧形态 / 缺 rowId）→ 中文错误，不触库', async () => {
+    await expect(
+      ipcHandlers.get('session:loadOlder')!({} as never, 'sess-1', 500 as never),
+    ).rejects.toThrow('session:loadOlder 参数非法');
+    await expect(
+      ipcHandlers.get('session:loadOlder')!({} as never, 'sess-1', { createdAt: 500 } as never),
+    ).rejects.toThrow('session:loadOlder 参数非法');
+    expect(messagesRepoMocks.listOlderMessages).not.toHaveBeenCalled();
   });
 });
 

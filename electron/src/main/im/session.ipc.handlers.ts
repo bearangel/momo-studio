@@ -352,12 +352,31 @@ export function registerSessionIpcHandlers(): void {
     },
   );
 
-  // 向前翻页：created_at < beforeTs 的消息；满批 hasMore=true（与 im:loadOlderMessages 同法）。
-  // 翻页消息天然比已加载的更早 → 全部走压缩快照（fullRecentCount=0）。
+  // 向前翻页（时间线虚拟化 Task 3，spec 2026-12-13 §2.3 + 附录 A · C1）：复合游标
+  // (createdAt, rowId) 严格小于 → 窗口上方紧邻 count 条；满批 hasMore=true（口径
+  // 不变：本批填满 count）。翻页消息天然比已加载的更早 → 全部走压缩快照
+  // （fullRecentCount=0）。before 由 renderer 从已载入行的最小 (createdAt, rowId)
+  // 推导（同毫秒并列行靠 rowId 分出次序——严格 created_at < 会漏同毫秒行）。
   ipcMain.handle(
     'session:loadOlder',
-    async (_evt, sessionId: string, beforeTs: number, count = 30) => {
-      const messages = listOlderMessages(sessionId, beforeTs, count);
+    async (
+      _evt,
+      sessionId: string,
+      before: { createdAt: number; rowId: number },
+      count = 50,
+    ) => {
+      if (
+        typeof sessionId !== 'string' ||
+        typeof before !== 'object' ||
+        before === null ||
+        typeof before.createdAt !== 'number' ||
+        typeof before.rowId !== 'number'
+      ) {
+        throw new Error(
+          'session:loadOlder 参数非法：需要 (sessionId: string, before: { createdAt: number; rowId: number }, count?: number)',
+        );
+      }
+      const messages = listOlderMessages(sessionId, before, count);
       return { ...(await withEvents(messages, { fullRecentCount: 0 })), hasMore: messages.length >= count };
     },
   );

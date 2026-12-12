@@ -434,14 +434,24 @@ export const useSessionStore = create<SessionState>((set, get) => ({
 
     const existing = get().messagesBySession.get(sessionId) ?? [];
     if (existing.length === 0) return;
-    // A 子系统：用当前可见消息的最小 createdAt 作为 beforeTs
-    const beforeTs = existing.reduce((min, m) => Math.min(min, m.createdAt), Number.MAX_SAFE_INTEGER);
+    // 复合游标（时间线虚拟化 Task 3，spec 2026-12-13 §2.3 + 附录 A · C1）：
+    // 已载入行的最小 (createdAt, rowId)——同毫秒并列行靠 rowId 分出次序，
+    // 严格按 createdAt 翻页会漏掉与边界行同毫秒、rowId 更小的行。
+    // 渲染层游标推导单源（Task 6 的游标推导消费同款口径）；wire 只送游标
+    // 本体两个字段，不带整行。
+    const cursorRow = existing.reduce(
+      (min, m) =>
+        m.createdAt < min.createdAt || (m.createdAt === min.createdAt && m.rowId < min.rowId)
+          ? m
+          : min,
+    );
+    const before = { createdAt: cursorRow.createdAt, rowId: cursorRow.rowId };
 
     // 触发重试前清空旧错误——避免前一次失败提示在成功后仍然残留
     set({ loadOlderError: null });
     set((s) => ({ loadingOlderBySession: new Map(s.loadingOlderBySession).set(sessionId, true) }));
     try {
-      const result = await ipc.session.loadOlder(sessionId, beforeTs, 30);
+      const result = await ipc.session.loadOlder(sessionId, before, 50);
       // A8 fix：翻页拉到更早消息的 events 也要灌入 stream.store（与 selectSession 一致）。
       // hydrateFromEvents 是幂等覆盖式写入，边界重复推送同一 messageId 也安全。
       // 翻页消息走压缩快照（裁剪契约）——thinking/正文全量在场。

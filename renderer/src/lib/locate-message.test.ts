@@ -14,7 +14,7 @@ function makeMsg(overrides: Partial<ImMessage> = {}): ImMessage {
     id: 'm-1', sessionId: 'ses-1', sender: 'owner', body: '', eventType: 'm.room.message',
     streamSessionId: null, parentStreamSessionId: null, segmentOf: null, segmentIndex: null,
     status: 'done', source: 'local', workspaceId: 'ws-1', taskId: null, contextJson: null,
-    createdAt: 1, updatedAt: 1, ...overrides,
+    createdAt: 1, updatedAt: 1, rowId: 1, ...overrides,
   };
 }
 
@@ -254,6 +254,38 @@ describe('locateTaskExecution', () => {
     } as never);
     expect(await locateTaskExecution('task-1', 'ses-exec')).toBe('message-missing');
     expect(useSessionStore.getState().loadOlder).toHaveBeenCalledTimes(1);
+  });
+
+  // 2026-12-13 Task 3：翻页数据侧修复（复合游标 + 窗口取数）后，总量恰为页
+  // 整数倍的会话翻到头的末批是**空批 + hasMore=false**——无进展守卫若不让位
+  // 给权威到底，会把「到底未见」误报成「加载失败」（entered 变 message-missing）
+  it('到底空批（总量恰为页整数倍：末批 0 行 + hasMore=false）→ exhausted 口径 entered，不误报加载失败', async () => {
+    // 100 行 / 页 50：已载入最新 50；两次翻页——第 1 次满批（+50，hasMore 仍
+    // true），第 2 次空批（0 行，hasMore=false——服务端权威到底）
+    const rows = Array.from({ length: 100 }, (_, i) => makeMsg({ id: `m-${i}`, createdAt: i + 1, rowId: i + 1 }));
+    let calls = 0;
+    useSessionStore.setState({
+      activeSessionId: 'ses-exec',
+      messagesBySession: new Map([['ses-exec', rows.slice(50)]]),
+      hasMoreBySession: new Map([['ses-exec', true]]),
+      selectSession: vi.fn(),
+      loadOlder: vi.fn().mockImplementation(async () => {
+        calls += 1;
+        if (calls === 1) {
+          useSessionStore.setState({
+            messagesBySession: new Map([['ses-exec', rows]]),
+            hasMoreBySession: new Map([['ses-exec', true]]),
+          } as never);
+        } else {
+          // 末批为空、长度不增长——但 hasMore=false 是权威到底（非 no-op 自旋）
+          useSessionStore.setState({
+            hasMoreBySession: new Map([['ses-exec', false]]),
+          } as never);
+        }
+      }),
+    } as never);
+    expect(await locateTaskExecution('task-none', 'ses-exec')).toBe('entered');
+    expect(calls).toBe(2);
   });
 
   it('命中行是非顶层（task_reply 被过滤）→ 翻页穷尽后 entered + toast（不误报失败）', async () => {

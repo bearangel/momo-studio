@@ -2,7 +2,7 @@
 //
 // 任务双锚点定位链路（G2 spec §4.2）：
 //   - locateMessage：来源消息定位——selectSession（如需）→ loadOlder 循环直到
-//     命中或 hasMore=false（服务端权威终止；防御上限 50 批）；加载侧失败
+//     命中或 hasMore=false（服务端权威终止；防御上限 200 批）；加载侧失败
 //     （loadOlderError / 无进展）即刻如实降级，不空转也不误报撤回
 //   - locateTaskExecution：执行会话定位——锚点 = 顶层消息中 task_id 命中任务
 //     id 的最新一条（kickoff 行，session-service 落库；agent 回复行落链 id
@@ -21,8 +21,13 @@ import { isReceiptRow, RECEIPT_ROW_PREFIX } from './receipt-meta';
 
 export type LocateResult = 'located' | 'entered' | 'message-missing';
 
-/** loadOlder 循环防御上限（批）——正常由服务端 hasMore 权威终止 */
-const MAX_LOAD_OLDER_BATCHES = 50;
+/**
+ * loadOlder 循环防御上限（批）——正常由服务端 hasMore 权威终止。
+ * 200 批 × 页 50 = 1 万行（时间线虚拟化 Task 3，spec 2026-12-13 §2.3 + 附录
+ * A · C3：原 50 批恰覆盖 2500 行，3500 行会话定位最旧消息会假报「消息不存在」
+ * ——对「几千条常态」的用户是假错误；防御上限语义不变，只抬覆盖面）。
+ */
+const MAX_LOAD_OLDER_BATCHES = 200;
 
 /** MessageList 顶层渲染口径（v1.4 嵌套过滤的单一真相源） */
 export type DispatchChainPredicate = (taskId: string) => boolean;
@@ -128,6 +133,8 @@ type PageOutcome = 'found' | 'exhausted' | 'load-failed';
  *   - exhausted：服务端权威到底（hasMore=false）仍未命中
  *   - load-failed：加载侧失败——loadOlderError 置位，或无进展（loadOlder
  *     no-op：空列表守卫 / 加载中防抖不更新长度）防自旋
+ *     （到底空批不属此类：总量恰为页整数倍时末批为空且 hasMore=false——
+ *     权威到底走 exhausted，2026-12-13 Task 3 修复）
  */
 async function paginateUntilFound(sessionId: string, isFound: () => boolean): Promise<PageOutcome> {
   if (isFound()) return 'found';
@@ -148,7 +155,14 @@ async function paginateUntilFound(sessionId: string, isFound: () => boolean): Pr
       return 'load-failed';
     }
     const lenAfter = useSessionStore.getState().messagesBySession.get(sessionId)?.length ?? 0;
-    if (lenAfter === lenBefore) return 'load-failed';
+    if (lenAfter === lenBefore) {
+      // 到底空批 ≠ 加载失败：服务端 hasMore=false 是权威终止（消息总量恰为页
+      // 整数倍时末批为空——2026-12-13 Task 3：翻页数据侧修复后此路径真正可达，
+      // 无进展守卫须让位给权威到底，否则把「到底」误报成「加载失败」）。
+      // 无进展守卫只针对 no-op 向量（空列表守卫 / 加载中防抖）——它们不动 hasMore。
+      if (useSessionStore.getState().hasMoreBySession.get(sessionId) === false) break;
+      return 'load-failed';
+    }
   }
   return 'exhausted';
 }

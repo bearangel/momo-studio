@@ -34,6 +34,7 @@ const { historyFixture } = vi.hoisted(
         contextJson: null,
         createdAt: 1,
         updatedAt: 1,
+        rowId: 1,
       },
     ],
   }),

@@ -18,7 +18,7 @@ function steeredMessage(patch: Partial<ImMessage> = {}): ImMessage {
     eventType: 'delegation_milestone', streamSessionId: null, parentStreamSessionId: null,
     segmentOf: null, segmentIndex: null, status: 'done', source: 'local', workspaceId: null,
     taskId: 'T-1042', contextJson: JSON.stringify({ kind: 'steered', message: '覆盖 seeds 表' }),
-    createdAt: 1_763_200_000_000, updatedAt: 1_763_200_000_000,
+    createdAt: 1_763_200_000_000, updatedAt: 1_763_200_000_000, rowId: 1,
     ...patch,
   };
 }
