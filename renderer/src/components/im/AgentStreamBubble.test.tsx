@@ -67,7 +67,14 @@ function makeStream(overrides: Partial<StreamState> = {}): StreamState {
       ...base.dispatches.map((d) => ({ kind: 'dispatch' as const, ...d })),
       ...(base.text ? [{ kind: 'text' as const, text: base.text }] : []),
     ];
-  return { ...base, segments };
+  // 聚合不变量（stream-aggregator「平铺字段（toolCalls / dispatches）与 segments
+  // 保持一致」）：显式提供 segments 时平铺 dispatches 也从其中派生——生产两条
+  // dispatch 落段路径（tool_call_start(isDispatch) / dispatch_start）都同时写
+  // segments 与 dispatchStarts，手搓夹具不得造出「segments 有派发段、dispatches
+  // 为空」的分叉形状（A1 短路按平铺字段判，分叉形状生产不可达）
+  const dispatches =
+    overrides.dispatches ?? segments.flatMap((s) => (s.kind === 'dispatch' ? [s] : []));
+  return { ...base, dispatches, segments };
 }
 
 /** 构造 ImMessage（AgentStreamBubble 的 message props） */

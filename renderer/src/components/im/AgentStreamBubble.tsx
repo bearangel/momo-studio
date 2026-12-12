@@ -55,14 +55,12 @@ import { BudgetRenewalCard } from './BudgetRenewalCard';
 import type { StreamSegment } from '../../stores/stream.store';
 import type { AggregatedDispatch, AggregatedStream } from '../../lib/stream-aggregator';
 import { groupToolSegments } from '../../lib/group-tool-segments';
-import { countFamilyToolCalls } from '../../lib/stream-family';
 import {
-  buildStreamTaskIdMap,
   deriveEntryState,
   isChainInFlight,
   isEntryInFlight,
 } from '../../lib/sub-agent-entry';
-import { buildChainCycleNoMap, buildCycleIndex } from '../../lib/cycle-rows';
+import { sessionDerivations, familyToolCountsCached } from '../../lib/session-derivations';
 
 interface Props {
   stream: StreamState;
@@ -175,11 +173,18 @@ export function AgentStreamSegments({ stream, message, isStreaming }: {
   // 会话消息全量（子 agent 消息行带 parentStreamSessionId，被 MessageList 过滤
   // 出顶层列表，但仍留在 messagesBySession——下方反查两表全量取用）
   const sessionMessages = useSessionStore((s) => s.messagesBySession.get(message.sessionId));
+  // A1 短路先行：这组派生（streamTaskIdMap / cycleIndex / chainCycleNoMap /
+  // openCycleNo）只被 DispatchSegment 消费——无派发段的消息（大多数）整组
+  // 跳过，不计算也不进共享缓存（短路与缓存并存：短路先判，命中才走共享派生）
+  const hasDispatches = stream.dispatches.length > 0;
   // P3 条目反查两表（§9.3）：子 agent 消息行 streamSessionId → 链 taskId
   // （条目状态/点击定位键）；锚点行 taskIds → 周期号（focusChain 的 cycleNo）。
-  const streamTaskIdMap = useMemo(() => buildStreamTaskIdMap(sessionMessages ?? []), [sessionMessages]);
-  const cycleIndex = useMemo(() => buildCycleIndex(sessionMessages ?? []), [sessionMessages]);
-  const chainCycleNoMap = useMemo(() => buildChainCycleNoMap(cycleIndex), [cycleIndex]);
+  const derivs = useMemo(
+    () => (hasDispatches ? sessionDerivations(sessionMessages) : null),
+    [hasDispatches, sessionMessages],
+  );
+  const streamTaskIdMap = derivs?.streamTaskIdMap;
+  const chainCycleNoMap = derivs?.chainCycleNoMap;
 
   /**
    * 派单空窗的组级定位键（终审 I-1）：派发必然发生在当前 open 周期内（写入端
@@ -188,12 +193,14 @@ export function AgentStreamSegments({ stream, message, isStreaming }: {
    * 条目走无目标 no-op 形态。
    */
   const openCycleNo = useMemo(() => {
+    // 无派发段（短路）恒 null——本值只在 DispatchSegment 渲染分支被消费
+    if (derivs === null) return null;
     let no: number | null = null;
-    for (const [cycleNo, entry] of cycleIndex) {
+    for (const [cycleNo, entry] of derivs.cycleIndex) {
       if (entry.anchorBody?.status === 'open' && (no === null || cycleNo > no)) no = cycleNo;
     }
     return no;
-  }, [cycleIndex]);
+  }, [derivs]);
 
   // v2.1：渲染前分段分组（连续只读工具合并为 context-group / todowrite 去冗余）
   const renderSegments = useMemo(() => groupToolSegments(stream.segments), [stream.segments]);
@@ -230,14 +237,15 @@ export function AgentStreamSegments({ stream, message, isStreaming }: {
               />
             );
           case 'dispatch': {
-            // 反查一次、本段复用：taskId（条目状态/链级定位键）→ 周期号（组级定位键）
-            const tid = streamTaskIdMap.get(seg.subStreamSessionId);
+            // 反查一次、本段复用：taskId（条目状态/链级定位键）→ 周期号（组级定位键）。
+            // 无派发段时 derivs 为 null（短路）——本分支只在有派发段时到达
+            const tid = streamTaskIdMap?.get(seg.subStreamSessionId);
             return (
               <DispatchSegment
                 key={`seg-dispatch-${seg.callId}-${i}`}
                 segment={seg}
                 taskId={tid}
-                cycleNo={tid !== undefined ? (chainCycleNoMap.get(tid) ?? null) : openCycleNo}
+                cycleNo={tid !== undefined ? (chainCycleNoMap?.get(tid) ?? null) : openCycleNo}
               />
             );
           }
@@ -316,27 +324,27 @@ export function StreamStatusRow({ stream, message, labelOverride }: {
   // 换 Map 引用 → 全部已挂载气泡重渲染 + 族计数重算）。改为 selector 返回原始值
   // 字符串——族内各流工具数不变时 Object.is 命中，零重渲染；计数变化只重渲染
   // 受影响气泡。countFamilyToolCalls 的全量扫描由 key 变化门控。
-  const familyMessageIds = useMemo(() => {
-    if (!message.streamSessionId) return [];
-    const base = message.streamSessionId.split('#')[0]!;
-    const ids: string[] = [];
-    for (const m of sessionMessages ?? []) {
-      if (m.segmentOf !== null) continue;
-      const inFamily =
-        (m.parentStreamSessionId !== null && m.parentStreamSessionId.split('#')[0] === base) ||
-        (m.parentStreamSessionId === null && m.streamSessionId !== null && m.streamSessionId.split('#')[0] === base);
-      if (inFamily) ids.push(m.id);
-    }
-    return ids;
-  }, [sessionMessages, message.streamSessionId]);
+  const familyMessageIds = useMemo(
+    () =>
+      // A1 族索引查表：逐气泡扫全会话改为共享 familyIndex 按 base 查表
+      message.streamSessionId
+        ? (sessionDerivations(sessionMessages).familyIndex.get(
+            message.streamSessionId.split('#')[0]!,
+          ) ?? [])
+        : [],
+    [sessionMessages, message.streamSessionId],
+  );
   const familyCountKey = useStreamStore((s) => {
     let key = '';
     for (const id of familyMessageIds) key += `${(s.streams.get(id)?.toolCalls.length ?? 0).toString()},`;
     return key;
   });
 
-  // 派发段反查表（在途计数：streamSessionId → 链 taskId，§9.3）
-  const streamTaskIdMap = useMemo(() => buildStreamTaskIdMap(sessionMessages ?? []), [sessionMessages]);
+  // 派发段反查表（在途计数：streamSessionId → 链 taskId，§9.3；A1 共享派生）
+  const streamTaskIdMap = useMemo(
+    () => sessionDerivations(sessionMessages).streamTaskIdMap,
+    [sessionMessages],
+  );
 
   // spec §8 族计数：own 含 roll 族（roll 不归零），sub 为直接子链求和（裁剪行
   // 如实降级 0）。streamSessionId 为空 → 无族概念，降级显示本行可见值
@@ -344,7 +352,12 @@ export function StreamStatusRow({ stream, message, labelOverride }: {
   const familyCount = useMemo(
     () =>
       message.streamSessionId
-        ? countFamilyToolCalls(sessionMessages ?? [], useStreamStore.getState().streams, message.streamSessionId)
+        ? // A1 族计数缓存：按 base 查表（streams 现取，引用即缓存键）；空族
+          // （无任何归属行，如子链自身 ssi 的族）miss 时按 {own:0, sub:0} 兜底，
+          // 与直调空族一致
+          familyToolCountsCached(sessionMessages, useStreamStore.getState().streams).get(
+            message.streamSessionId.split('#')[0]!,
+          ) ?? { own: 0, sub: 0 }
         : { own: stream.toolCalls.length, sub: 0 },
     // familyCountKey 门控：族内工具数无变化时不重算（streams 非响应式读取）
     // eslint-disable-next-line react-hooks/exhaustive-deps
