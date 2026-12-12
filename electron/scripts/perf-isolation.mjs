@@ -10,15 +10,18 @@
 //     的 P0 历史）。缺省 .omo/tmp/perf-fixture 与任何无关目录不受影响。
 //   - statMtime / REAL_* 常量：真实库 mtime 前后核对共用。
 //
-// 判定机制（评审 fix 2-①②，stat 身份优先）：
-//   词法 path.relative 是大小写敏感的，macOS 大小写不敏感卷上 realpathSync 也
-//   不归一大小写——~/.MOMO-STUDIO 这类变体会被词法判定当成「同级」放行，随后的
+// 判定机制（评审 fix 2-①② + fix 3 回归修复，双层并存）：
+//   词法 path.relative 是大小写敏感的，macOS 大小写不敏感卷上 realpathSync 也不
+//   归一大小写——~/.MOMO-STUDIO 这类变体会被词法判定当成「同级」放行，随后的
 //   rmSync 经大小写不敏感解析把真实目录整删（复审实测复现）。stat 的 dev/ino
 //   身份与卷的大小写敏感性无关、且跟随符号链接：变体路径与真实目录拿到同一个
 //   身份；/tmp/link/sub（link → 真实目录、sub 未建）的已存在祖先 link 也解析
-//   到真实目录身份——两类绕过一并封死。真实数据目录不存在（纯净机器）时无身份
-//   可锚，退词法判定并在 darwin 折大小写（防在大小写不敏感卷上种出「变体真实
-//   目录」，日后真实 App 落库撞上夹具数据）。
+//   到真实目录身份。但身份链从锚点**词法**上溯，盖不住「锚点解析为真实目录
+//   严格后代」（fix 3 回归：userDir = 指向 ~/.momo-studio/logs 的符号链接）——
+//   另设 realpath 词法层：锚点与真实目录各 realpathSync 后做 overlapsLexical
+//   重叠比对（轮 1 处方），A（链接本身）/ B（链接 + 不存在尾巴）两形态一并封死。
+//   真实数据目录不存在（纯净机器）时无身份可锚，退词法判定并折大小写
+//   （darwin / win32），防在大小写不敏感卷上种出「变体真实目录」。
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -89,7 +92,7 @@ function chainIdentities(p) {
   return ids;
 }
 
-/** 词法重叠（本体 / 祖先 / 后代 / 跨根）——仅在真实目录不存在、无身份可锚时兜底 */
+/** 词法重叠（本体 / 祖先 / 后代 / 跨根）——realpath 解析后的路径比对用（评审 fix 3）与兜底共用 */
 function overlapsLexical(target, realDir) {
   const rel = path.relative(realDir, target);
   if (rel === '' || path.isAbsolute(rel)) return true; // 本体（或跨盘符等词法异常）
@@ -98,33 +101,66 @@ function overlapsLexical(target, realDir) {
   return false; // 同级或无关目录
 }
 
+/** 词法大小写折叠：不区分大小写文件系统的典型平台（darwin / win32） */
+const FOLDS_CASE = process.platform === 'darwin' || process.platform === 'win32';
+
 /**
  * 危险路径守卫：userDir 落在真实数据目录（~/.momo-studio）的本体 / 祖先 / 后代
  * 上即拒绝退出（打印中文错误 + exit(1)，不触碰任何文件）。
- * 判定分两层：
- *   1. 身份层（真实目录存在时，主判定）：真实目录身份出现在 userDir 的已存在
- *      祖先链上 → userDir 在真实目录内（本体 / 后代 / 经符号链接进入，含大小写
- *      变体）；userDir 自身身份（存在时）出现在真实目录的祖先链上 → userDir 是
- *      真实目录的祖先（rmSync 会连真实库一起删）。兄弟目录共享远祖不触发——
- *      两个判定都是单向的，不做集合求交。
- *   2. 词法层（真实目录不存在时的兜底）：darwin 折大小写比较。
+ * 判定分两层（并存，各管一类形态）：
+ *   1. 身份层（真实目录存在时）：真实目录身份出现在 userDir 的已存在祖先链上
+ *      → userDir 在真实目录内（本体 / 后代 / 经符号链接进入，含大小写变体）；
+ *      userDir 自身身份（存在时）出现在真实目录的祖先链上 → userDir 是真实
+ *      目录的祖先。兄弟目录共享远祖不触发——两个判定都单向，不做集合求交。
+ *      短板（评审 fix 3 回归）：祖先链从锚点**词法**上溯（path.dirname）——
+ *      userDir 是指向真实目录**严格后代**（如 logs）的符号链接时，上溯走的是
+ *      链接所在位置的父链（临时目录 → /），解析目标的父链（真实目录本体）
+ *      从不进集合；后代身份 ≠ 本体身份 → 身份层放行。
+ *   2. realpath 词法层（轮 1 处方，与身份层并存）：对 userDir 的最深已存在
+ *      锚点与真实目录各做一次 realpathSync，解析后的路径两两 overlapsLexical
+ *      （后代 / 祖先 / 本体语义）——「解析到严格后代」的 A/B 两形态（链接本身 /
+ *      链接 + 不存在尾巴——尾巴 mkdirSync 会建进真实目录树）在此封死。
+ *   3. 词法兜底（真实目录不存在、无身份可锚时）：折大小写（darwin / win32）比较。
  */
 export function assertSafeUserDataDir(userDir) {
   const realId = identityOf(REAL_DATA_DIR);
   let hit;
   if (realId !== null) {
     // 身份层：stat 身份与卷大小写无关、跟随符号链接——大小写变体（~/.MOMO-STUDIO）
-    // 与符号链接中转（含不存在尾巴）都归一到真实目录的 dev/ino 上
+    // 与「解析到真实目录本体」的符号链接中转（含不存在尾巴）都归一到真实目录 dev/ino
     const uIds = chainIdentities(userDir);
     const insideReal = uIds.has(realId);
     const uId = identityOf(userDir);
     const rIds = chainIdentities(REAL_DATA_DIR);
     const containsReal = uId !== null && rIds.has(uId);
-    hit = insideReal || containsReal;
+    // realpath 词法层（评审 fix 3）：身份链的词法上溯盖不到「锚点解析为真实目录
+    // 严格后代」——锚点与真实目录各 realpath 一次再做 overlapsLexical 双向比对
+    let resolvedHit = false;
+    const anchor = deepestExisting(userDir);
+    if (anchor !== null) {
+      try {
+        const resolvedAnchor = fs.realpathSync(anchor);
+        const resolvedReal = fs.realpathSync(REAL_DATA_DIR);
+        const targets = new Set([userDir, resolvedAnchor]);
+        const reals = new Set([REAL_DATA_DIR, resolvedReal]);
+        outer: for (const t of targets) {
+          for (const r of reals) {
+            if (overlapsLexical(t, r)) {
+              resolvedHit = true;
+              break outer;
+            }
+          }
+        }
+      } catch {
+        // realpath 失败（权限 / 竞态删除）——身份层结论已独立成立，此处按无解析补充论
+      }
+    }
+    hit = insideReal || containsReal || resolvedHit;
   } else {
-    // 词法兜底：真实目录不存在（纯净机器）——无身份可锚；darwin 折大小写，
+    // 词法兜底：真实目录不存在（纯净机器）——无身份可锚；折大小写
+    // （darwin / win32——不区分大小写文件系统的典型平台），
     // 防 --user-data-dir ~/.MOMO-STUDIO 在大小写不敏感卷上种出「变体真实目录」
-    const fold = (p) => (process.platform === 'darwin' ? p.toLowerCase() : p);
+    const fold = (p) => (FOLDS_CASE ? p.toLowerCase() : p);
     hit = overlapsLexical(fold(userDir), fold(REAL_DATA_DIR));
   }
   if (hit) {
