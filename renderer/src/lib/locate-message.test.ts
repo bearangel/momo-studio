@@ -1,12 +1,27 @@
 // renderer/src/lib/locate-message.test.ts
 //
-// 定位链路测试（G2）：分页循环 / 悬空降级 / 非顶层行降级 / 执行会话锚点。
+// 定位链路测试（G2 + 2026-12-13 时间线虚拟化 Task 7）：分页循环 / 悬空降级 /
+// 执行会话锚点 / 桥接线（已注册走桥、未注册降级、查表 miss 布尔透传）。
 // store 用真实模块 + setState 覆写动作（selectSession/loadOlder 为 spy）；
-// DOM 锚点用 jsdom 真实元素；scrollIntoView jsdom 未实现——prototype 桩。
+// 定位终段经 timeline-scroll-bridge——桥用真实模块 + 注册假 API（momo-test-rules
+// mock 收窄：只断言「调用参数 + 返回布尔」；scrollToIndex / flash 行为面由
+// MessageList.scroll-contract.test.tsx 锁，Task 6）。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { useSessionStore } from '../stores/session.store';
 import { useUiStore } from '../stores/ui.store';
-import { locateMessage, locateTaskExecution, isTopLevelMessage, isLaneMilestoneRow } from './locate-message';
+import {
+  locateMessage,
+  locateTaskExecution,
+  revealMessage,
+  isTopLevelMessage,
+  isLaneMilestoneRow,
+} from './locate-message';
+import {
+  registerTimelineScroll,
+  unregisterTimelineScroll,
+  getTimelineScroll,
+  type TimelineScrollApi,
+} from './timeline-scroll-bridge';
 import type { ImMessage } from '../ipc/types';
 
 function makeMsg(overrides: Partial<ImMessage> = {}): ImMessage {
@@ -18,15 +33,21 @@ function makeMsg(overrides: Partial<ImMessage> = {}): ImMessage {
   };
 }
 
-let anchorEl: HTMLDivElement;
-let scrollIntoView: ReturnType<typeof vi.fn>;
+/** 桥替身的 scrollToMessage mock 类型（fakeBridge 回传给用例做调用断言） */
+type ScrollToMessageMock = ReturnType<typeof vi.fn<(messageId: string) => Promise<boolean>>>;
+
+/**
+ * 注册假桥（虚拟化定位流替身）：revealMessage 只消费布尔——返回 scrollToMessage
+ * mock 供用例断言调用参数。afterEach 统一注销防跨用例泄漏（桥是模块级单例）。
+ */
+function fakeBridge(returns: boolean): ScrollToMessageMock {
+  const scrollToMessage = vi.fn<(messageId: string) => Promise<boolean>>();
+  scrollToMessage.mockResolvedValue(returns);
+  registerTimelineScroll({ scrollToMessage } satisfies TimelineScrollApi);
+  return scrollToMessage;
+}
 
 beforeEach(() => {
-  scrollIntoView = vi.fn();
-  anchorEl = document.createElement('div');
-  anchorEl.id = 'msg-m-1';
-  anchorEl.scrollIntoView = scrollIntoView;
-  document.body.appendChild(anchorEl);
   // 最小 window.api 桩：session.store 顶层 import ipc client（Proxy 透传），
   // store 动作已被 setState 覆写不会真正触达 IPC——此桩仅保 import 期安全
   (globalThis as unknown as { window: { api: Record<string, unknown> } }).window.api = {};
@@ -36,20 +57,23 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  anchorEl.remove();
+  // 桥残留清理（用例失败未注销时防泄漏到下一用例——桥未注册态有专测）
+  const api = getTimelineScroll();
+  if (api !== null) unregisterTimelineScroll(api);
 });
 
 describe('locateMessage', () => {
-  it('已激活会话 + 消息已加载 → 直接定位（scrollIntoView + flash + 切 im 视图）', async () => {
+  it('已激活会话 + 消息已加载 → 直接定位（经桥 scrollToMessage + 切 im 视图）', async () => {
     useSessionStore.setState({
       activeSessionId: 'ses-1',
       messagesBySession: new Map([['ses-1', [makeMsg()]]]),
       selectSession: vi.fn(),
       loadOlder: vi.fn(),
     } as never);
+    const scrollToMessage = fakeBridge(true);
     const r = await locateMessage('ses-1', 'm-1');
     expect(r).toBe('located');
-    expect(scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'center' });
+    expect(scrollToMessage).toHaveBeenCalledWith('m-1');
     expect(useUiStore.getState().setActiveView).toHaveBeenCalledWith('im');
   });
 
@@ -62,9 +86,11 @@ describe('locateMessage', () => {
       }),
       loadOlder: vi.fn(),
     } as never);
+    const scrollToMessage = fakeBridge(true);
     const r = await locateMessage('ses-1', 'm-1');
     expect(r).toBe('located');
     expect(useSessionStore.getState().selectSession).toHaveBeenCalledWith('ses-1');
+    expect(scrollToMessage).toHaveBeenCalledWith('m-1');
   });
 
   it('消息不在已加载窗口 → loadOlder 循环直到命中', async () => {
@@ -82,9 +108,11 @@ describe('locateMessage', () => {
         } as never);
       }),
     } as never);
+    const scrollToMessage = fakeBridge(true);
     const r = await locateMessage('ses-1', 'm-1');
     expect(r).toBe('located');
     expect(useSessionStore.getState().loadOlder).toHaveBeenCalled();
+    expect(scrollToMessage).toHaveBeenCalledWith('m-1');
   });
 
   it('到底仍未见（悬空 sourceMessageId）→ toast + message-missing（撤回降级路径）', async () => {
@@ -177,11 +205,6 @@ describe('locateMessage', () => {
 
 describe('locateTaskExecution', () => {
   it('锚点 = 已加载消息中 taskId 命中的最后一条顶层消息', async () => {
-    document.getElementById('msg-m-t2')?.remove();
-    const el2 = document.createElement('div');
-    el2.id = 'msg-m-t2';
-    el2.scrollIntoView = scrollIntoView;
-    document.body.appendChild(el2);
     useSessionStore.setState({
       activeSessionId: 'ses-exec',
       messagesBySession: new Map([
@@ -193,18 +216,14 @@ describe('locateTaskExecution', () => {
       selectSession: vi.fn(),
       loadOlder: vi.fn(),
     } as never);
+    const scrollToMessage = fakeBridge(true);
     const r = await locateTaskExecution('task-1', 'ses-exec');
     expect(r).toBe('located');
-    expect(scrollIntoView).toHaveBeenCalled();
-    el2.remove();
+    // 锚点取最新一条（m-t2），不是首条
+    expect(scrollToMessage).toHaveBeenCalledWith('m-t2');
   });
 
   it('锚点在首屏窗口之外 → loadOlder 翻页直到命中（kickoff 行语义）', async () => {
-    document.getElementById('msg-m-kick')?.remove();
-    const elKick = document.createElement('div');
-    elKick.id = 'msg-m-kick';
-    elKick.scrollIntoView = scrollIntoView;
-    document.body.appendChild(elKick);
     let olderLoaded = false;
     useSessionStore.setState({
       activeSessionId: 'ses-exec',
@@ -221,11 +240,11 @@ describe('locateTaskExecution', () => {
         } as never);
       }),
     } as never);
+    const scrollToMessage = fakeBridge(true);
     const r = await locateTaskExecution('task-1', 'ses-exec');
     expect(r).toBe('located');
     expect(useSessionStore.getState().loadOlder).toHaveBeenCalledTimes(1);
-    expect(scrollIntoView).toHaveBeenCalled();
-    elKick.remove();
+    expect(scrollToMessage).toHaveBeenCalledWith('m-kick');
   });
 
   it('翻页穷尽无锚点（撤回 / 旧任务）→ 切 im 视图 + toast 说明，返回 entered', async () => {
@@ -299,6 +318,37 @@ describe('locateTaskExecution', () => {
       loadOlder: vi.fn(),
     } as never);
     expect(await locateTaskExecution('task-1', 'ses-exec')).toBe('entered');
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// Task 7（2026-12-13 时间线虚拟化 §2.2 末行 + 附录 A · C2）：revealMessage 的
+// 定位终段改虚拟化定位流——双 rAF 等桥注册 → getTimelineScroll()?.scrollToMessage。
+// 桥未注册（非 im 视图竞态 / 极早时序）与 scrollToMessage 返回 false（查表
+// miss / 行未及挂载）都落 false——降级口径与改前一致（调用方落 entered）。
+describe('revealMessage 虚拟化定位流（桥接线）', () => {
+  it('桥已注册 → 切 im 视图 + 双 rAF 后走桥（scrollToMessage 消费 + 布尔透传）', async () => {
+    const scrollToMessage = fakeBridge(true);
+    await expect(revealMessage('m-1')).resolves.toBe(true);
+    expect(useUiStore.getState().setActiveView).toHaveBeenCalledWith('im');
+    expect(scrollToMessage).toHaveBeenCalledTimes(1);
+    expect(scrollToMessage).toHaveBeenCalledWith('m-1');
+  });
+
+  it('桥未注册（非 im 视图竞态 / 极早时序）→ false（降级口径——调用方落 entered）', async () => {
+    await expect(revealMessage('m-1')).resolves.toBe(false);
+  });
+
+  it('桥返回 false（查表 miss / 行未及挂载）→ 透传 false，locateMessage 落 entered（降级语义不变）', async () => {
+    useSessionStore.setState({
+      activeSessionId: 'ses-1',
+      messagesBySession: new Map([['ses-1', [makeMsg()]]]),
+      selectSession: vi.fn(),
+      loadOlder: vi.fn(),
+    } as never);
+    const scrollToMessage = fakeBridge(false);
+    expect(await locateMessage('ses-1', 'm-1')).toBe('entered');
+    expect(scrollToMessage).toHaveBeenCalledWith('m-1');
   });
 });
 

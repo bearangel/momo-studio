@@ -9,15 +9,18 @@
 //     属另一 ID 空间不参与）。锚点可能在首屏窗口之外（执行会话长对话 /
 //     复用会话）→ 与 locateMessage 同一翻页循环；穷尽未见 → 会话照进 +
 //     toast 说明（旧任务无锚点数据 / 已被撤回），不误报失败
-//   - revealMessage：切 im 视图 + 双 rAF 等 DOM 提交 + scrollIntoView + 闪烁
+//   - revealMessage：切 im 视图 + 双 rAF 等桥注册 → timeline-scroll-bridge 的
+//     scrollToMessage（虚拟化定位流：flatIndexOf 查表 → scrollToIndex 居中 →
+//     flash；flash 由桥内部做，本函数只消费布尔——2026-12-13 Task 7，spec
+//     2026-12-13 §2.2 末行 + 附录 A · C2）
 //   - isTopLevelMessage：MessageList 顶层渲染口径单源（两处消费防漂移）
 // 悬空 sourceMessageId（撤回后硬删）→ toast 如实告知，返回 message-missing。
 import { useSessionStore } from '../stores/session.store';
 import { useUiStore } from '../stores/ui.store';
 import { showToast } from '../components/ui/Toast';
-import { flashMessage } from '../components/common/MessageFlash';
 import type { ImMessage } from '../ipc/types';
 import { isReceiptRow, RECEIPT_ROW_PREFIX } from './receipt-meta';
+import { getTimelineScroll } from './timeline-scroll-bridge';
 
 export type LocateResult = 'located' | 'entered' | 'message-missing';
 
@@ -85,21 +88,31 @@ export function isTopLevelMessage(msg: ImMessage, isDispatchChain?: DispatchChai
 }
 
 function nextFrame(): Promise<void> {
-  // 双 rAF：先等 React commit 再查 DOM
+  // 双 rAF：先等 React commit（视图切换后 MessageList 挂载注册桥）再查桥
   return new Promise((resolve) =>
     requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
   );
 }
 
-/** 切 im 视图并滚动闪烁定位；DOM 行不存在（被过滤的嵌套/分段行）返回 false */
+/**
+ * 切 im 视图并定位到目标消息行（虚拟化定位流，spec 2026-12-13 §2.2 末行 +
+ * 附录 A · C2——两锚点消费方之一，另一处 TaskProgressButton.locate）：
+ * 双 rAF 等 MessageList 挂载注册桥（Task 5 拆行后行内 DOM 与桥注册同时机）
+ * → getTimelineScroll()?.scrollToMessage（flatIndexOf 查表 → scrollToIndex 居中
+ * → 双 rAF + 有界重试等行挂载 → DOM 锚点闪烁——flash 由桥内部做，此处只消费
+ * 布尔）。
+ * 桥未注册（非 im 视图竞态 / 极早时序）或 scrollToMessage 返回 false（查表
+ * miss——被过滤的非顶层行 / 行未及挂载）→ false，降级口径与改前一致（调用方
+ * 落 entered）：虚拟化后 DOM 只挂视口附近的行，直接 getElementById 对未挂载行
+ * 恒 null——旧路径对视口外消息本就静默失效，故不留 DOM 兜底（死代码 + 测试
+ * 假绿源）。
+ */
 export async function revealMessage(messageId: string): Promise<boolean> {
   useUiStore.getState().setActiveView('im');
   await nextFrame();
-  const el = document.getElementById(`msg-${messageId}`);
-  if (el === null) return false;
-  el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-  flashMessage(el);
-  return true;
+  const bridge = getTimelineScroll();
+  if (bridge === null) return false;
+  return bridge.scrollToMessage(messageId);
 }
 
 /**

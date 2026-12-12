@@ -3,8 +3,10 @@
 // TaskProgressButton 行为测试（spec 2026-09-18-session-todo-header-button-design.md §8）：
 //   隐藏规则 / 徽标 / 呼吸灯（含子 agent 场景）/ 浮层开-关-Esc-点外部 /
 //   目标替换跟随 / 定位调用 / 会话切换收起
-// 测试模式：真实 zustand store + setState（不 vi.mock store 模块）；DOM 定位仅
-// mock getElementById 返回元素，scrollIntoView 为 spy（momo-test-rules：mock 收窄）。
+// 测试模式：真实 zustand store + setState（不 vi.mock store 模块）；定位终段
+// mock locate-message 模块断言 revealMessage 接线（Task 7 虚拟化定位流——
+// 不再直接查 DOM；scrollToIndex / flash 行为面由 MessageList.scroll-contract
+// .test.tsx 锁，Task 6）。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, act } from '@testing-library/react';
 import type { ImMessage, TodoItem } from '../../ipc/types';
@@ -13,6 +15,14 @@ import { useSessionStore } from '../../stores/session.store';
 import { useStreamStore } from '../../stores/stream.store';
 import { useAgentStore } from '../../stores/agent.store';
 import { TaskProgressButton } from './TaskProgressButton';
+
+// revealMessage 替身（vi.hoisted：vi.mock 工厂先于 import 执行，引用必须先存在）
+const revealMessageMock = vi.hoisted(() =>
+  vi.fn<(messageId: string) => Promise<boolean>>(),
+);
+vi.mock('../../lib/locate-message', () => ({
+  revealMessage: revealMessageMock,
+}));
 
 function mkMessage(id: string, sender: string, overrides: Partial<ImMessage> = {}): ImMessage {
   return {
@@ -75,6 +85,8 @@ function setStores(
 describe('TaskProgressButton', () => {
   beforeEach(() => {
     useAgentStore.setState({ members: [], definitions: [] });
+    revealMessageMock.mockReset();
+    revealMessageMock.mockResolvedValue(true);
   });
 
   it('无顶层清单目标 → 不渲染', () => {
@@ -156,29 +168,27 @@ describe('TaskProgressButton', () => {
     expect(screen.getByRole('button', { name: /查看会话任务/ }).textContent).toContain('0/3');
   });
 
-  it('定位到消息：滚动 + 闪烁 class + 浮层收起', () => {
-    vi.useFakeTimers();
-    const scrollIntoView = vi.fn();
-    const classList = { add: vi.fn(), remove: vi.fn() };
-    const el = { scrollIntoView, classList } as unknown as HTMLElement;
-    const getById = vi.spyOn(document, 'getElementById').mockReturnValue(el);
-    try {
-      setStores([mkMessage('m1', '@a:ws')], [['m1', mkStream('m1', mkTodos(2, 1), 'done')]]);
-      render(<TaskProgressButton sessionId="s1" />);
-      fireEvent.click(screen.getByRole('button', { name: /查看会话任务/ }));
-      fireEvent.click(screen.getByRole('button', { name: /定位到消息/ }));
-      expect(getById).toHaveBeenCalledWith('msg-m1');
-      expect(scrollIntoView).toHaveBeenCalledTimes(1);
-      expect(classList.add).toHaveBeenCalledWith('msg-flash');
-      expect(screen.queryByTestId('task-progress-popover')).not.toBeInTheDocument();
-      act(() => {
-        vi.advanceTimersByTime(2500);
-      });
-      expect(classList.remove).toHaveBeenCalledWith('msg-flash');
-    } finally {
-      getById.mockRestore();
-      vi.useRealTimers();
-    }
+  it('定位到消息：调 revealMessage（虚拟化定位流）+ 浮层收起', async () => {
+    setStores([mkMessage('m1', '@a:ws')], [['m1', mkStream('m1', mkTodos(2, 1), 'done')]]);
+    render(<TaskProgressButton sessionId="s1" />);
+    fireEvent.click(screen.getByRole('button', { name: /查看会话任务/ }));
+    fireEvent.click(screen.getByRole('button', { name: /定位到消息/ }));
+    expect(revealMessageMock).toHaveBeenCalledTimes(1);
+    expect(revealMessageMock).toHaveBeenCalledWith('m1');
+    expect(screen.queryByTestId('task-progress-popover')).not.toBeInTheDocument();
+    // 微任务冲刷：revealMessage 的浮空 promise（结果被忽略、无状态回写）
+    await act(async () => {});
+  });
+
+  it('revealMessage 返回 false（桥 miss 降级）→ 静默返回不崩、浮层照收（原静默 return 语义）', async () => {
+    revealMessageMock.mockResolvedValue(false);
+    setStores([mkMessage('m1', '@a:ws')], [['m1', mkStream('m1', mkTodos(2, 1), 'done')]]);
+    render(<TaskProgressButton sessionId="s1" />);
+    fireEvent.click(screen.getByRole('button', { name: /查看会话任务/ }));
+    fireEvent.click(screen.getByRole('button', { name: /定位到消息/ }));
+    expect(revealMessageMock).toHaveBeenCalledWith('m1');
+    expect(screen.queryByTestId('task-progress-popover')).not.toBeInTheDocument();
+    await act(async () => {});
   });
 
   it('目标消失（清单清空）→ 浮层收起；新目标出现不自动弹开', () => {

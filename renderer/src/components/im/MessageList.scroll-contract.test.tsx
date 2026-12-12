@@ -21,7 +21,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
-import type { ImMessage, TaskRow } from '../../ipc/types';
+import type { ImMessage, TaskRow, PendingDispatchState } from '../../ipc/types';
 import { unregisterTimelineScroll, getTimelineScroll } from '../../lib/timeline-scroll-bridge';
 import { INITIAL_FIRST_ITEM_INDEX } from '../../lib/timeline-scroll';
 
@@ -367,5 +367,45 @@ describe('定位桥合同（§2.2 第 6 行；Task 7 的两锚点消费）', () 
     const ok = await getTimelineScroll()!.scrollToMessage('ghost');
     expect(ok).toBe(false);
     expect(captured.scrollToIndexCalls).toHaveLength(0);
+  });
+});
+
+// ────────────────────────────────────────────────────────────────────────────
+// 头脚组件接线（Task 6 传导 Minor #1）：旧滚动容器的顶部两态提示（加载历史中 /
+// 已到顶部）与底部排队占位随虚拟化迁入 components.Header/Footer——替身渲染
+// Header/Footer 的路径上锁三态接线（组件自订阅 store，状态改 sessionState
+// 后 rerender 生效）。
+describe('头脚组件三态接线（components.Header/Footer）', () => {
+  it('TimelineHeader：翻页中（loadingOlder）→「加载历史中…」；非加载中不放到底提示', () => {
+    sessionState.loadingOlderBySession = new Map([['sess-room', true]]);
+    render(<MessageList />);
+    expect(screen.getByText('加载历史中…')).toBeInTheDocument();
+    // 加载中优先于到底提示（hasMore 缺席 = true 本也不触发到底行）
+    expect(screen.queryByText('— 已到顶部 —')).not.toBeInTheDocument();
+  });
+
+  it('TimelineHeader：到底（hasMore=false 且非加载中且有消息）→「— 已到顶部 —」；默认态两提示皆不渲染', () => {
+    // 默认态：loadingOlder 缺席（false）、hasMore 缺席（true）→ 两提示皆不在
+    const { rerender } = render(<MessageList />);
+    expect(screen.queryByText('加载历史中…')).not.toBeInTheDocument();
+    expect(screen.queryByText('— 已到顶部 —')).not.toBeInTheDocument();
+    sessionState.hasMoreBySession = new Map([['sess-room', false]]);
+    rerender(<MessageList />);
+    expect(screen.getByText('— 已到顶部 —')).toBeInTheDocument();
+  });
+
+  it('TimelineFooter：启动期排队占位（pendingDispatch）→ 占位气泡渲染；无占位不渲染', () => {
+    const { rerender } = render(<MessageList />);
+    expect(screen.queryByTestId('pending-dispatch-bubble')).not.toBeInTheDocument();
+    const pending: PendingDispatchState = {
+      sessionId: 'sess-room',
+      count: 2,
+      timedOut: false,
+      agentName: '小助手',
+      iconEmoji: '',
+    };
+    sessionState.pendingDispatchBySession = new Map([['sess-room', pending]]);
+    rerender(<MessageList />);
+    expect(screen.getByTestId('pending-dispatch-bubble')).toBeInTheDocument();
   });
 });
