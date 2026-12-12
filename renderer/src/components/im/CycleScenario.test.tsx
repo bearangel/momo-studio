@@ -9,7 +9,8 @@
 // run-panel.store 用真实实现；徽标数据（SessionAttention）为主进程聚合产物，
 // 按各相位镜像真实值（open 周期 cycleOpen=true——主进程 hasOpenCycle 同源）。
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { render, screen, within, act } from '@testing-library/react';
+import { render, screen, within, act, waitFor } from '@testing-library/react';
+import { VirtuosoMockContext } from 'react-virtuoso';
 import type {
   ImMessage,
   LaneStatus,
@@ -92,7 +93,9 @@ import { InputToolbar } from './InputToolbar';
 import { RoomList } from './RoomList';
 import { useRunPanelStore } from '../../stores/run-panel.store';
 
-/** 四呈现面同屏（各包容器 testid——面板与对话流文案互斥断言的定界） */
+/** 四呈现面同屏（各包容器 testid——面板与对话流文案互斥断言的定界）。
+ *  VirtuosoMockContext：MessageList 换 react-virtuoso 后行集断言的前置
+ *  （Task 1 判定③：裸渲染 0 行；本场景行数 ≤ 6，视口 600px 全量挂载） */
 function Scenario() {
   return (
     <div>
@@ -229,6 +232,14 @@ beforeEach(() => {
   laneState.laneStatusByTask = new Map();
 });
 
+/** 等 MessageList 虚拟列表落行（react-virtuoso 内部状态机异步——行进 DOM
+ *  才能做对话流文案断言；waitFor 轮询由 RTL asyncWrapper 管，不裸嵌 act） */
+async function settleTimeline(): Promise<void> {
+  await waitFor(() => {
+    expect(document.querySelectorAll('[data-ml-row]').length).toBeGreaterThan(0);
+  });
+}
+
 /** ipc 代理层直读 window.api（Proxy 形态，先例 RoomList.test）：本场景只补
  *  RoomList 挂载拉组（P2 停止切片后 InputToolbar 不再消费 ipc——「结束周期」
  *  退役，闭合由数据相位模拟） */
@@ -266,7 +277,12 @@ describe('周期全链场景锁（C3-T4：锚点 → 面板 → 送达 → 闭�
     ]);
     humanState.attentionBySession = { 'ses-flow': attention({ cycleOpen: true }) };
 
-    const view = render(<Scenario />);
+    const view = render(
+      <VirtuosoMockContext.Provider value={{ viewportHeight: 600, itemHeight: 30 }}>
+        <Scenario />
+      </VirtuosoMockContext.Provider>,
+    );
+    await settleTimeline();
 
     // 对话流：UX rev2 ①方案 B——零周期行（锚点行不渲染）；过程行不进对话流
     //（泳道降级——面板承载）
@@ -295,7 +311,12 @@ describe('周期全链场景锁（C3-T4：锚点 → 面板 → 送达 → 闭�
       makeMsg({ id: 'bg-sub-1', sender: 'agent-sub', taskId: 'T-bg', parentStreamSessionId: 's-pm', body: '后台链产出' }),
       makeMsg({ id: 'u2', sender: 'owner', body: '补充：登录页用深色主题' }),
     ]);
-    view.rerender(<Scenario />);
+    view.rerender(
+      <VirtuosoMockContext.Provider value={{ viewportHeight: 600, itemHeight: 30 }}>
+        <Scenario />
+      </VirtuosoMockContext.Provider>,
+    );
+    await settleTimeline();
     expect(flow().getByText('补充：登录页用深色主题')).toBeInTheDocument();
     expect(flow().getByTestId('cycle-delivered-marker').textContent).toContain('已送达队长 · 周期进行中');
 
@@ -321,7 +342,12 @@ describe('周期全链场景锁（C3-T4：锚点 → 面板 → 送达 → 闭�
     ]);
     taskState.tasks = [makeTask('T-app', '实现登录页', 'completed'), makeTask('T-bg', '后台数据清理', 'in_progress')];
     humanState.attentionBySession = { 'ses-flow': attention({}) };
-    view.rerender(<Scenario />);
+    view.rerender(
+      <VirtuosoMockContext.Provider value={{ viewportHeight: 600, itemHeight: 30 }}>
+        <Scenario />
+      </VirtuosoMockContext.Provider>,
+    );
+    await settleTimeline();
 
     // 对话流：UX rev2 ①方案 B——锚点行与汇总卡均不渲染（信息全在面板）
     expect(flow().queryByTestId('cycle-anchor-row')).not.toBeInTheDocument();

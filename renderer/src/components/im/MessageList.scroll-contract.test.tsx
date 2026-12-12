@@ -1,0 +1,371 @@
+// renderer/src/components/im/MessageList.scroll-contract.test.tsx
+//
+// Task 6（时间线虚拟化 §2.2 滚动语义映射表）：MessageList → Virtuoso 接线的
+// 组件级合同锁。jsdom 量不了真滚动（设计已知限制 4：滚动语义回归锁以数据层
+// 断言为主）——本文件 mock react-virtuoso 的 Virtuoso 组件为「记录 props +
+// 全量渲染 itemContent + 记录 scrollToIndex」的替身，从 props 面直接锁合同：
+//
+//   - 贴底：首挂载 initialTopMostItemIndex 落末行（data 空间）+ 首数据不置
+//     forceSticky（挂载贴底归 initialTopMostItemIndex，防残留位把上滑浏览的
+//     用户拽回底部）；自己发消息 / system 回执行 → forceSticky 置位、
+//     followOutput 消费一次后清；agent 追加不置位（isAtBottom 分支）
+//   - 翻页：startReached → loadOlder(sessionId)（防抖在 store，不在此锁）
+//   - prepend 锚定：前置拼接 K 行 → firstItemIndex 递减 K；尾部追加不动；
+//     会话切换重置满容量基准
+//   - 定位桥：挂载注册 / 卸载注销；scrollToMessage = flatIndexOf（data 空间）
+//     → scrollToIndex({ align: 'center' }) → 双 rAF → 锚点闪烁；查表 miss false
+//
+// 真滚动行为（锚定补偿、SIZE_INCREASED 贴底）不在 jsdom 断言——Task 1 真机
+// spike 已实证 + Task 10 真机终验清单覆盖。DOM 行集断言（真 Virtuoso +
+// VirtuosoMockContext）见 MessageList.test.tsx / MessageList.autoscroll.test.tsx。
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen } from '@testing-library/react';
+import type { ReactNode } from 'react';
+import type { ImMessage, TaskRow } from '../../ipc/types';
+import { unregisterTimelineScroll, getTimelineScroll } from '../../lib/timeline-scroll-bridge';
+import { INITIAL_FIRST_ITEM_INDEX } from '../../lib/timeline-scroll';
+
+// ── react-virtuoso 替身：记录最近 props / scrollToIndex 调用，全量渲染行 ────
+// vi.hoisted：工厂在模块加载期执行，捕获表必须先于 vi.mock 注册存在。
+
+
+// ── react-virtuoso 替身：记录最近 props / scrollToIndex 调用，全量渲染行 ────
+// vi.hoisted：工厂在模块加载期执行，捕获表必须先于 vi.mock 注册存在。
+const captured = vi.hoisted(() => ({
+  /** 最近一次渲染收到的 Virtuoso props（data / firstItemIndex / followOutput 等） */
+  lastProps: null as Record<string, unknown> | null,
+  /** scrollToIndex 调用记录（桥定位断言） */
+  scrollToIndexCalls: [] as Array<{ index: number | 'LAST'; align?: string }>,
+}));
+
+vi.mock('react-virtuoso', async () => {
+  const React = await vi.importActual<typeof import('react')>('react');
+  const FakeVirtuoso = React.forwardRef<unknown, Record<string, unknown>>((props, ref) => {
+    // hooks 先行（零参短路返回在前会违反 rules-of-hooks）
+    React.useImperativeHandle(
+      ref,
+      () => ({
+        scrollToIndex: (loc: { index: number | 'LAST'; align?: string }) => {
+          captured.scrollToIndexCalls.push(loc);
+        },
+      }),
+      [],
+    );
+    // React DEV 的组件栈采样会用**零参**重调函数组件（react-dom 18.3
+    // describeNativeComponentFrame 对 construct=false 走 `fn()`——打印任何 DEV
+    // 告警时触发）。零参调用必须短路返回：不短路会把捕获表写成 undefined
+    // （真实 Virtuoso 的行有 key，不触发 key 告警；替身的行必须带 key，见下）
+    if (props === undefined) return null;
+    captured.lastProps = props;
+    // 全量渲染（替身不做虚拟化——行集 DOM 断言由真 Virtuoso 文件负责，这里
+    // 只为定位桥的「行在 DOM」前置）；itemContent 收绝对空间 index（fii + dataIdx）
+    // ——对齐真 Virtuoso 契约（Task 1 判定①），顺带锻炼被测组件的索引换算；
+    // 行必须带 key（真 Virtuoso 的 computeItemKey 由其内部包装承担——替身自己给）
+    const data = props.data as readonly unknown[] | undefined;
+    const itemContent = props.itemContent as
+      | ((index: number, item: unknown) => ReactNode)
+      | undefined;
+    const fii = props.firstItemIndex as number;
+    const components = props.components as
+      | { Header?: React.ComponentType<unknown>; Footer?: React.ComponentType<unknown> }
+      | undefined;
+    const { Header, Footer } = components ?? {};
+    const computeItemKey = props.computeItemKey as
+      | ((index: number, item: unknown) => React.Key)
+      | undefined;
+    return (
+      <div className={props.className as string | undefined}>
+        {Header ? <Header /> : null}
+        {(data ?? []).map((row, i) => (
+          <React.Fragment key={computeItemKey?.(fii + i, row) ?? i}>
+            {itemContent?.(fii + i, row)}
+          </React.Fragment>
+        ))}
+        {Footer ? <Footer /> : null}
+      </div>
+    );
+  });
+  return {
+    Virtuoso: FakeVirtuoso,
+    // 契约文件不消费 MockContext（替身不做测量）——保形导出防 import 崩
+    VirtuosoMockContext: {
+      Provider: ({ children }: { children: ReactNode }) => <>{children}</>,
+    },
+  };
+});
+
+// ── store mock（收窄：selector 透传 + subscribe/getState，同 MessageList.test）──
+const { sessionState, taskState, streamState } = vi.hoisted(() => ({
+  sessionState: {
+    activeSessionId: 'sess-room' as string | null,
+    messagesBySession: new Map<string, ImMessage[]>(),
+    loading: false,
+    loadingOlderBySession: new Map<string, boolean>(),
+    hasMoreBySession: new Map<string, boolean>(),
+    loadOlder: vi.fn(),
+    pendingDispatchBySession: new Map<string, unknown>(),
+  },
+  taskState: { tasks: [] as TaskRow[] },
+  streamState: { streams: new Map<string, unknown>() },
+}));
+
+vi.mock('../../stores/session.store', () => ({
+  useSessionStore: Object.assign(
+    (selector: (s: typeof sessionState) => unknown) => selector(sessionState),
+    { getState: () => sessionState },
+  ),
+}));
+vi.mock('../../stores/task.store', () => ({
+  useTaskStore: Object.assign((selector: (s: typeof taskState) => unknown) => selector(taskState), {
+    getState: () => taskState,
+  }),
+}));
+vi.mock('../../stores/stream.store', () => ({
+  useStreamStore: Object.assign(
+    (selector: (s: { streams: Map<string, unknown> }) => unknown) =>
+      selector({ streams: streamState.streams }),
+    {
+      subscribe: () => () => {},
+      getState: () => ({ streams: streamState.streams }),
+    },
+  ),
+}));
+vi.mock('../../lib/useBotNames', () => ({
+  useBotNameMap: () => new Map(),
+  useAgentNameByInstance: () => new Map(),
+}));
+vi.mock('./MessageBubble', () => ({
+  MessageBubble: ({ message }: { message: ImMessage }) => (
+    <div data-testid="bubble" data-msg-id={message.id}>
+      {message.body}
+    </div>
+  ),
+}));
+
+import { MessageList } from './MessageList';
+
+function makeMsg(overrides: Partial<ImMessage> & { id: string }): ImMessage {
+  return {
+    sessionId: 'sess-room',
+    sender: 'owner',
+    body: '',
+    eventType: 'm.room.message',
+    streamSessionId: null,
+    parentStreamSessionId: null,
+    segmentOf: null,
+    segmentIndex: null,
+    status: 'done',
+    source: 'local',
+    workspaceId: null,
+    taskId: null,
+    contextJson: null,
+    createdAt: 0,
+    updatedAt: 0,
+    rowId: 1,
+    ...overrides,
+  };
+}
+
+/** 基础场景：owner 问 + agent 答（两条独立行 / 一组，行容器由被测组件提供） */
+function baseScene(): ImMessage[] {
+  return [
+    makeMsg({ id: 'u1', sender: 'owner', body: '第一条' }),
+    makeMsg({ id: 'a1', sender: '@bot:server', body: '回答一' }),
+    makeMsg({ id: 'a2', sender: '@bot:server', body: '回答二' }),
+  ];
+}
+
+function setMessages(messages: ImMessage[]): void {
+  sessionState.messagesBySession = new Map([['sess-room', messages]]);
+}
+
+/** 取最近渲染的 Virtuoso props（替身记录） */
+function props(): Record<string, unknown> {
+  if (captured.lastProps === null) throw new Error('Virtuoso 未渲染');
+  return captured.lastProps;
+}
+
+/** 调用被测组件的 followOutput（读 / 清 forceSticky 的真实行为面） */
+function followOutput(isAtBottom: boolean): 'auto' | false {
+  const cb = props().followOutput as (isAtBottom: boolean) => 'auto' | false;
+  return cb(isAtBottom);
+}
+
+beforeEach(() => {
+  captured.lastProps = null;
+  captured.scrollToIndexCalls.length = 0;
+  sessionState.activeSessionId = 'sess-room';
+  sessionState.loading = false;
+  setMessages(baseScene());
+  sessionState.loadingOlderBySession = new Map();
+  sessionState.hasMoreBySession = new Map();
+  sessionState.loadOlder = vi.fn().mockResolvedValue(undefined);
+  taskState.tasks = [];
+  streamState.streams = new Map();
+});
+
+afterEach(() => {
+  // 桥残留清理（用例失败未走 unmount 时防泄漏到下一用例）
+  const api = getTimelineScroll();
+  if (api !== null) unregisterTimelineScroll(api);
+});
+
+describe('贴底合同（§2.2 第 1 行：首渲染 / 会话切换 / 自己发消息）', () => {
+  it('首挂载：initialTopMostItemIndex 落末行（data 空间索引，align end）', () => {
+    render(<MessageList />);
+    expect(props().initialTopMostItemIndex).toEqual({ index: 2, align: 'end' });
+    // data 升序（旧→新）交虚拟列表
+    expect(props().data).toHaveLength(3);
+  });
+
+  it('首数据渲染不置 forceSticky（挂载贴底归 initialTopMostItemIndex，防残留位拽回）', () => {
+    // 末行是 owner（turn anchor）——首个数据渲染只同步游标不置位
+    render(<MessageList />);
+    expect(followOutput(false)).toBe(false);
+    expect(followOutput(true)).toBe('auto'); // 在底部 → isAtBottom 分支正常跟随
+  });
+
+  it('自己发消息（owner 末行追加）→ forceSticky 置位，followOutput 消费一次后清', () => {
+    const { rerender } = render(<MessageList />);
+    expect(followOutput(false)).toBe(false); // 前置：无残留位
+    setMessages([...baseScene(), makeMsg({ id: 'own-1', sender: 'owner', body: '我刚发送的' })]);
+    rerender(<MessageList />);
+    // 用户在上方浏览历史（isAtBottom=false）也贴底（2026-09-06 修复语义）
+    expect(followOutput(false)).toBe('auto');
+    // 消费一次后清——下一次 agent 追加回到 isAtBottom 分支
+    expect(followOutput(false)).toBe(false);
+  });
+
+  it('system 回执行到达 → 仍贴底（回执唤醒回合，§5.3 isTurnAnchor 口径）', () => {
+    const { rerender } = render(<MessageList />);
+    setMessages([
+      ...baseScene(),
+      makeMsg({
+        id: 'r1',
+        sender: 'system',
+        body: '【dispatch 回执自动送达】任务链 ch-1（第 1 轮）已完成（工具调用 5 次）。',
+        contextJson: JSON.stringify({ kind: 'receipt', taskId: 'ch-1', round: 1, status: 'completed' }),
+      }),
+    ]);
+    rerender(<MessageList />);
+    expect(followOutput(false)).toBe('auto');
+    expect(followOutput(false)).toBe(false);
+  });
+
+  it('agent 追加 → 不置位：非底部不跟随（不打断浏览历史）、底部跟随', () => {
+    const { rerender } = render(<MessageList />);
+    setMessages([...baseScene(), makeMsg({ id: 'a3', sender: '@bot:server', body: '新回复' })]);
+    rerender(<MessageList />);
+    expect(followOutput(false)).toBe(false);
+    expect(followOutput(true)).toBe('auto');
+  });
+
+  it('会话切换：基准重置 + 首数据不置位（贴底由 key 重挂接管）', () => {
+    const { rerender } = render(<MessageList />);
+    setMessages([...baseScene(), makeMsg({ id: 'own-1', sender: 'owner', body: '刚发的' })]);
+    rerender(<MessageList />);
+    expect(followOutput(false)).toBe('auto'); // 前置：置位已被消费
+
+    // 切到另一会话（行数恰好相同——覆盖「行数相等时 followOutput 不触发」的
+    // 等行数切换边角：贴底不依赖 totalCount 变化）
+    const otherScene = [
+      makeMsg({ id: 'v1', sessionId: 'sess-other', sender: 'owner', body: '另一会话一' }),
+      makeMsg({ id: 'v2', sessionId: 'sess-other', sender: '@bot:server', body: '另一会话二' }),
+      makeMsg({ id: 'v3', sessionId: 'sess-other', sender: 'owner', body: '另一会话三' }),
+    ];
+    sessionState.activeSessionId = 'sess-other';
+    sessionState.messagesBySession = new Map([
+      ['sess-room', baseScene()],
+      ['sess-other', otherScene],
+    ]);
+    rerender(<MessageList />);
+    // 末行是 turn anchor 的另一会话——切换渲染不置位（(a) 段重置，贴底归
+    // key 重挂 + initialTopMostItemIndex）
+    expect(followOutput(false)).toBe(false);
+    // data 已换成新会话的行（升序）
+    expect((props().data as { message: { id: string } }[]).map((r) => r.message.id)).toEqual([
+      'v1',
+      'v2',
+      'v3',
+    ]);
+  });
+});
+
+describe('翻页与 prepend 锚定合同（§2.2 第 4 / 5 行）', () => {
+  it('startReached → loadOlder(activeSessionId)', () => {
+    render(<MessageList />);
+    const startReached = props().startReached as (index: number) => void;
+    startReached(0);
+    expect(sessionState.loadOlder).toHaveBeenCalledWith('sess-room');
+  });
+
+  it('前置拼接 K 行 → firstItemIndex 递减 K（净增行数，去重后）', () => {
+    const { rerender } = render(<MessageList />);
+    expect(props().firstItemIndex).toBe(INITIAL_FIRST_ITEM_INDEX);
+    // 翻页前置拼接 2 行（旧首行 u1 平移到下标 2）
+    setMessages([
+      makeMsg({ id: 'old-1', sender: 'owner', body: '更早一' }),
+      makeMsg({ id: 'old-2', sender: 'owner', body: '更早二' }),
+      ...baseScene(),
+    ]);
+    rerender(<MessageList />);
+    expect(props().firstItemIndex).toBe(INITIAL_FIRST_ITEM_INDEX - 2);
+    // 尾部追加不动基准（data 增长 ≠ prepend）
+    setMessages([
+      makeMsg({ id: 'old-1', sender: 'owner', body: '更早一' }),
+      makeMsg({ id: 'old-2', sender: 'owner', body: '更早二' }),
+      ...baseScene(),
+      makeMsg({ id: 'a3', sender: '@bot:server', body: '新回复' }),
+    ]);
+    rerender(<MessageList />);
+    expect(props().firstItemIndex).toBe(INITIAL_FIRST_ITEM_INDEX - 2);
+  });
+
+  it('会话切换 → firstItemIndex 重置满容量基准', () => {
+    const { rerender } = render(<MessageList />);
+    setMessages([makeMsg({ id: 'old-1', sender: 'owner', body: '更早一' }), ...baseScene()]);
+    rerender(<MessageList />);
+    expect(props().firstItemIndex).toBe(INITIAL_FIRST_ITEM_INDEX - 1);
+    sessionState.activeSessionId = 'sess-other';
+    sessionState.messagesBySession = new Map([
+      ['sess-room', baseScene()],
+      ['sess-other', [makeMsg({ id: 'v1', sender: 'owner', body: '另一会话' })]],
+    ]);
+    rerender(<MessageList />);
+    expect(props().firstItemIndex).toBe(INITIAL_FIRST_ITEM_INDEX);
+  });
+});
+
+describe('定位桥合同（§2.2 第 6 行；Task 7 的两锚点消费）', () => {
+  it('挂载注册 / 卸载注销', () => {
+    expect(getTimelineScroll()).toBeNull();
+    const { unmount } = render(<MessageList />);
+    expect(getTimelineScroll()).not.toBeNull();
+    unmount();
+    expect(getTimelineScroll()).toBeNull();
+  });
+
+  it('scrollToMessage：flatIndexOf 查表 → scrollToIndex 居中（data 空间索引）→ 锚点闪烁', async () => {
+    render(<MessageList />);
+    const ok = await getTimelineScroll()!.scrollToMessage('a1');
+    expect(ok).toBe(true);
+    // data 空间索引（u1=0, a1=1, a2=2）——Task 1 判定①：scrollToIndex 收 data 空间
+    expect(captured.scrollToIndexCalls).toEqual([{ index: 1, align: 'center' }]);
+    // 双 rAF 后行在 DOM（替身全量渲染）且闪烁类已挂
+    const el = document.getElementById('msg-a1');
+    expect(el).not.toBeNull();
+    expect(el!.classList.contains('msg-flash')).toBe(true);
+    // 行内容按绝对空间 index 换算后仍落在正确行（替身以 fii + dataIdx 调用——
+    // a1/a2 是组行（AgentReplyRow 的行容器锚点），u1 是独立行（气泡桩））
+    const anchorIds = ['u1', 'a1', 'a2'].map((id) => document.getElementById(`msg-${id}`)?.id);
+    expect(anchorIds).toEqual(['msg-u1', 'msg-a1', 'msg-a2']);
+    expect(screen.getAllByTestId('bubble').map((b) => b.dataset.msgId)).toEqual(['u1']);
+  });
+
+  it('查表 miss（消息不在数据窗口）→ false 且不触发滚动', async () => {
+    render(<MessageList />);
+    const ok = await getTimelineScroll()!.scrollToMessage('ghost');
+    expect(ok).toBe(false);
+    expect(captured.scrollToIndexCalls).toHaveLength(0);
+  });
+});
