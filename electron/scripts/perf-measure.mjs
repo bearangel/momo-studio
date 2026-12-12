@@ -34,9 +34,9 @@
 //   expandThinking 换入（都是真实 store 动作），聚合终态与实时累积一致。
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { assertSafeUserDataDir, statMtime, REAL_WAL_PATH, REAL_DB_PATH } from './perf-isolation.mjs';
 
 // ---- 参数 ----
 const argv = process.argv.slice(2);
@@ -56,6 +56,13 @@ const userDir = path.resolve(
   argValue('--user-data-dir') ?? path.join('.omo', 'tmp', 'perf-fixture'),
 );
 const reportDir = path.join(repoRoot, '.omo', 'qa-reports', '2026-12-12-session-render-perf');
+const jsonPath = path.join(reportDir, `${label}.json`);
+const mdPath = path.join(reportDir, `${label}.md`);
+
+// ---- 危险路径守卫（评审 fix-2）：--user-data-dir 指到 ~/.momo-studio 的本体/祖先/后代即拒绝 ----
+// （测量不 rm，但会把 AP_USER_DATA_DIR 与 Chromium profile 指过去——指错等于在真实库上跑测量）
+assertSafeUserDataDir(userDir);
+
 const fixturePath = path.join(userDir, 'perf-fixture.json');
 if (!fs.existsSync(fixturePath)) {
   console.error(`找不到种子清单 ${fixturePath}——先跑 node scripts/perf-seed.mjs`);
@@ -74,18 +81,9 @@ const withTimeout = (p, ms, what) =>
     new Promise((_, rej) => setTimeout(() => rej(new Error(`${what} 超时（${ms}ms）`)), ms)),
   ]);
 
-// ---- 隔离红线：真实库 ~/.momo-studio 修改时间前后各核对一次 ----
-const realWalPath = path.join(os.homedir(), '.momo-studio', 'state.db-wal');
-const realDbPath = path.join(os.homedir(), '.momo-studio', 'state.db');
-const statMtime = (p) => {
-  try {
-    return fs.statSync(p).mtimeMs;
-  } catch {
-    return null;
-  }
-};
-const walBefore = statMtime(realWalPath);
-const dbBefore = statMtime(realDbPath);
+// ---- 隔离红线：真实库修改时间前后各核对一次（核对本体在 finally——评审 fix-1）----
+const walBefore = statMtime(REAL_WAL_PATH);
+const dbBefore = statMtime(REAL_DB_PATH);
 
 // ---- 构建产物前置检查（测量跑生产构建）----
 const rendererIndex = path.join(repoRoot, 'renderer', 'dist', 'index.html');
@@ -302,6 +300,10 @@ const fmt = (v) => (v == null ? 'n/a' : `${Math.round(v)}ms`);
 
 // ---- 主流程 ----
 let cdp = null;
+// 评审 fix-1：隔离核对与报告落盘都在 finally——mainOk 标记主流程是否走完
+// （报告只在成功时写：失败跑没有完整数据，写一半反而误导）
+let mainOk = false;
+let reportData = null;
 try {
   const targetUrl = await findPageTarget();
   log(`page target: ${targetUrl}`);
@@ -475,12 +477,9 @@ try {
     log(`Sanity 通过：最长任务中位数 ${fmt(maxMedian)} ≥ 300ms`);
   }
 
-  // ---- 隔离核对 + 落盘 ----
-  const walAfter = statMtime(realWalPath);
-  const dbAfter = statMtime(realDbPath);
-  const untouched = walBefore === walAfter && dbBefore === dbAfter;
-
-  const data = {
+  // （评审 fix-1）隔离核对与报告落盘挪 finally：核对要在失败路径也跑（先取
+  // mtime 再杀进程，归因干净），报告只在主流程成功时写（失败跑没有完整数据）
+  reportData = {
     label,
     createdAt: new Date().toISOString(),
     env: {
@@ -502,82 +501,94 @@ try {
     },
     actions: results,
     sanity,
-    isolation: {
-      realWalPath,
+  };
+  mainOk = true;
+} finally {
+  // ---- 隔离核对（评审 fix-1）：成功与失败路径同一道，且先取 mtime 再杀进程 ----
+  // 原先核对写在 try 成功末端——CDP 超时 / 前置断言失败 / prep 抛错都会跳过核对
+  // 直接进 finally 杀进程；而「Electron 已启动、跑了一半然后失败」恰恰是最该查
+  // 隔离的场景（本仓库有「测试夹具写进用户真实库」的 P0 历史）。先取 mtime：
+  // 进程退出自身可能触发真实库写，先拍快照归因才干净。
+  const walAfter = statMtime(REAL_WAL_PATH);
+  const dbAfter = statMtime(REAL_DB_PATH);
+  const untouched = walBefore === walAfter && dbBefore === dbAfter;
+
+  if (mainOk && reportData) {
+    reportData.isolation = {
+      realWalPath: REAL_WAL_PATH,
       walMtimeBefore: walBefore,
       walMtimeAfter: walAfter,
       dbMtimeBefore: dbBefore,
       dbMtimeAfter: dbAfter,
       untouched,
-    },
-  };
-  fs.mkdirSync(reportDir, { recursive: true });
-  const jsonPath = path.join(reportDir, `${label}.json`);
-  fs.writeFileSync(jsonPath, JSON.stringify(data, null, 2));
+    };
+    fs.mkdirSync(reportDir, { recursive: true });
+    fs.writeFileSync(jsonPath, JSON.stringify(reportData, null, 2));
 
-  // ---- Markdown 报告 ----
-  const md = [];
-  md.push(`# 会话切回渲染性能测量（${label}）`);
-  md.push('');
-  md.push(`- 日期：${data.createdAt}`);
-  md.push(`- 机器：${process.platform}/${process.arch}（Node ${process.version}）`);
-  md.push(`- 构建：${data.env.build}`);
-  md.push(
-    `- 夹具：会话 A ${fixture.sessionA.topRows} 行（巨型消息 ${fixture.giant.eventCount} 事件 → wire 压缩快照 ${prep.giantWireEvents} 事件，思考 ${prep.giantThinkingRuns} 游程按需展开后聚合 ${prep.giantSegments} 段）/ 会话 B ${fixture.sessionB.topRows} 行`,
-  );
-  md.push(`- 全量前置：${data.fixture.prepNote}`);
-  md.push('');
-  for (const r of Object.values(results)) {
-    md.push(`## ${r.label}`);
+    // ---- Markdown 报告 ----
+    const md = [];
+    md.push(`# 会话切回渲染性能测量（${reportData.label}）`);
     md.push('');
-    md.push('| 遍 | 最长任务 | 长任务总和 | 条数 | 首帧 | 主线程繁忙 |');
-    md.push('|---|---|---|---|---|---|');
-    r.runs.forEach((m, i) => {
-      md.push(
-        `| ${i + 1} | ${fmt(m.longest)} | ${fmt(m.total)} | ${m.count} | ${fmt(m.firstFrame)} | ${fmt(m.busyMs)} |`,
-      );
-    });
+    md.push(`- 日期：${reportData.createdAt}`);
+    md.push(`- 机器：${reportData.env.platform}/${reportData.env.arch}（Node ${reportData.env.node}）`);
+    md.push(`- 构建：${reportData.env.build}`);
     md.push(
-      `| **中位数** | **${fmt(r.median.longest)}** | **${fmt(r.median.total)}** | **${r.median.count}** | **${fmt(r.median.firstFrame)}** | **${fmt(r.median.busyMs)}** |`,
+      `- 夹具：会话 A ${reportData.fixture.sessionATopRows} 行（巨型消息 ${reportData.fixture.giantEventCount} 事件 → wire 压缩快照 ${reportData.fixture.giantWireEvents} 事件，思考 ${reportData.fixture.giantThinkingRuns} 游程按需展开后聚合 ${reportData.fixture.giantSegments} 段）/ 会话 B ${reportData.fixture.sessionBRows} 行`,
+    );
+    md.push(`- 全量前置：${reportData.fixture.prepNote}`);
+    md.push('');
+    for (const r of Object.values(reportData.actions)) {
+      md.push(`## ${r.label}`);
+      md.push('');
+      md.push('| 遍 | 最长任务 | 长任务总和 | 条数 | 首帧 | 主线程繁忙 |');
+      md.push('|---|---|---|---|---|---|');
+      r.runs.forEach((m, i) => {
+        md.push(
+          `| ${i + 1} | ${fmt(m.longest)} | ${fmt(m.total)} | ${m.count} | ${fmt(m.firstFrame)} | ${fmt(m.busyMs)} |`,
+        );
+      });
+      md.push(
+        `| **中位数** | **${fmt(r.median.longest)}** | **${fmt(r.median.total)}** | **${r.median.count}** | **${fmt(r.median.firstFrame)}** | **${fmt(r.median.busyMs)}** |`,
+      );
+      md.push('');
+      md.push('### 构成（Profiler 聚合，top 15）');
+      md.push('');
+      md.push('| # | 函数 | 采样命中 | 占比 | 文件（样本） |');
+      md.push('|---|---|---|---|---|');
+      r.profile.rows.forEach((row, i) => {
+        md.push(
+          `| ${i + 1} | \`${row.functionName}\` | ${row.hitCount} | ${row.pct}% | ${row.urls.map((u) => path.basename(u)).join(', ') || '-'} |`,
+        );
+      });
+      md.push(`| | 合计 | ${r.profile.totalHits} | 100% | |`);
+      md.push('');
+    }
+    md.push('## Sanity');
+    md.push('');
+    md.push(
+      `- 最长任务中位数 ${fmt(reportData.sanity.maxMedianLongestMs)}（阈值 ${reportData.sanity.thresholdMs}ms）——${reportData.sanity.pass ? '✓ 达到量级' : '⚠️ 未达（如实上报）'}`,
+    );
+    md.push(
+      `- 主线程繁忙中位数：视图切换 ${fmt(reportData.sanity.busyMs.viewSwitch)} / 会话切换 ${fmt(reportData.sanity.busyMs.sessionSwitch)}（Profiler 非空闲采样 × ${SAMPLING_INTERVAL_MS}ms；长任务为 0 时（React 并发切片把挂载成本切成 <50ms 片）作为总量对比口径）`,
     );
     md.push('');
-    md.push('### 构成（Profiler 聚合，top 15）');
+    md.push('## 隔离核对');
     md.push('');
-    md.push('| # | 函数 | 采样命中 | 占比 | 文件（样本） |');
-    md.push('|---|---|---|---|---|');
-    r.profile.rows.forEach((row, i) => {
-      md.push(
-        `| ${i + 1} | \`${row.functionName}\` | ${row.hitCount} | ${row.pct}% | ${row.urls.map((u) => path.basename(u)).join(', ') || '-'} |`,
-      );
-    });
-    md.push(`| | 合计 | ${r.profile.totalHits} | 100% | |`);
+    md.push(
+      `- ~/.momo-studio/state.db-wal 修改时间：前 ${walBefore} / 后 ${walAfter}${untouched ? ' → 未变 ✓' : ' → ⚠️ 变了'}`,
+    );
     md.push('');
+    fs.writeFileSync(mdPath, md.join('\n'));
+    log(`报告落盘：${jsonPath} / ${mdPath}`);
   }
-  md.push('## Sanity');
-  md.push('');
-  md.push(
-    `- 最长任务中位数 ${fmt(sanity.maxMedianLongestMs)}（阈值 ${sanity.thresholdMs}ms）——${sanity.pass ? '✓ 达到量级' : '⚠️ 未达（如实上报）'}`,
-  );
-  md.push(
-    `- 主线程繁忙中位数：视图切换 ${fmt(results.viewSwitch.median.busyMs)} / 会话切换 ${fmt(results.sessionSwitch.median.busyMs)}（Profiler 非空闲采样 × ${SAMPLING_INTERVAL_MS}ms；长任务为 0 时（React 并发切片把挂载成本切成 <50ms 片）作为总量对比口径）`,
-  );
-  md.push('');
-  md.push('## 隔离核对');
-  md.push('');
-  md.push(
-    `- ~/.momo-studio/state.db-wal 修改时间：前 ${walBefore} / 后 ${walAfter}${untouched ? ' → 未变 ✓' : ' → ⚠️ 变了'}`,
-  );
-  md.push('');
-  const mdPath = path.join(reportDir, `${label}.md`);
-  fs.writeFileSync(mdPath, md.join('\n'));
-  log(`报告落盘：${jsonPath} / ${mdPath}`);
+
   log(`隔离核对：~/.momo-studio 修改时间${untouched ? '未变 ✓' : '⚠️ 变了'}`);
-  done = true;
   if (!untouched) {
     console.error('[perf-measure] 隔离红线被触碰：~/.momo-studio 修改时间发生变化，请立即排查');
     process.exitCode = 1;
   }
-} finally {
+  // 收尾杀进程是有意的——置位让 exit 监听不再误报「提前退出」
+  done = true;
   if (cdp) cdp.close();
   if (!exited) {
     child.kill('SIGTERM');

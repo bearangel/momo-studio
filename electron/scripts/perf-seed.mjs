@@ -27,10 +27,10 @@
 // `node scripts/perf-seed.mjs` 不变。
 import fs from 'node:fs';
 import path from 'node:path';
-import os from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { randomUUID } from 'node:crypto';
+import { assertSafeUserDataDir, statMtime, REAL_WAL_PATH, REAL_DB_PATH } from './perf-isolation.mjs';
 
 if (!process.versions.electron) {
   const require = createRequire(import.meta.url);
@@ -54,19 +54,31 @@ const userDir = path.resolve(
   argValue('--user-data-dir') ?? path.join('.omo', 'tmp', 'perf-fixture'),
 );
 
-// ---- 隔离红线：真实库 ~/.momo-studio 的 WAL 修改时间前后各核对一次 ----
-const realWalPath = path.join(os.homedir(), '.momo-studio', 'state.db-wal');
-const realDbPath = path.join(os.homedir(), '.momo-studio', 'state.db');
-const statMtime = (p) => {
-  try {
-    return fs.statSync(p).mtimeMs;
-  } catch {
-    return null;
-  }
-};
-const walBefore = statMtime(realWalPath);
-const dbBefore = statMtime(realDbPath);
+// ---- 危险路径守卫（评审 fix-2）：必须在 rmSync 之前 ----
+// --user-data-dir 指到 ~/.momo-studio（或其祖先——rmSync 会连真实库一起删；
+// 或其后代——种库写进真实目录）即拒绝退出，不触碰任何文件。
+assertSafeUserDataDir(userDir);
+
+// ---- 隔离红线：真实库 WAL 修改时间前后各核对一次 ----
+const walBefore = statMtime(REAL_WAL_PATH);
+const dbBefore = statMtime(REAL_DB_PATH);
 const log = (msg) => console.log(`[perf-seed] ${msg}`);
+
+// 隔离核对挂 process exit 钩子（评审 fix-1）：原先只写在流程末尾的成功路径上，
+// 中途任何抛错（导入失败 / 自检失败 / SQL 异常）都会跳过核对直接退出——而
+// 「跑了一半失败」恰恰是最该查隔离的场景。线性 TLA 脚本不整体重排 try/finally，
+// 挂 process.on('exit') 让未捕获异常 / 主动退出 / 正常走完三种路径都过同一道
+// 核对（本脚本无子进程，先取 mtime 再退出，归因干净）。walBefore 上面已拍。
+process.on('exit', () => {
+  const walAfter = statMtime(REAL_WAL_PATH);
+  const dbAfter = statMtime(REAL_DB_PATH);
+  const untouched = walBefore === walAfter && dbBefore === dbAfter;
+  log(`真实库 WAL 修改时间（前/后）：${walBefore} / ${walAfter}${untouched ? ' → 未变 ✓' : ' → ⚠️ 变了！'}`);
+  if (!untouched) {
+    console.error('[perf-seed] 隔离红线被触碰：~/.momo-studio 修改时间发生变化，请立即排查');
+    process.exitCode = 1;
+  }
+});
 
 // 幂等：先清掉隔离目录再种（残留旧库会叠加数据；顺带清掉测量实例的 chromium
 // profile，localStorage 等偏好归零，保证测量确定性）
@@ -432,16 +444,9 @@ fs.writeFileSync(path.join(userDir, 'perf-fixture.json'), JSON.stringify(manifes
 
 closeDb();
 
-const walAfter = statMtime(realWalPath);
-const dbAfter = statMtime(realDbPath);
-const untouched = walBefore === walAfter && dbBefore === dbAfter;
+// 成功路径计数（隔离核对在顶部注册的 exit 钩子里——成功与失败同一道）
 log(`隔离目录：${userDir}`);
 log(`会话 A 顶层行：${rowsA}（owner ${ownerCount} / 普通 agent ${agentCount} / 巨型 1 / 周期 ${cycleCount}）`);
 log(`巨型消息事件：${giantEventCount}（> 2000 走压缩快照路径 ✓）`);
 log(`会话 B 行：${rowsB}`);
 log(`清单写入 ${path.join(userDir, 'perf-fixture.json')}`);
-log(`真实库 WAL 修改时间（前/后）：${walBefore} / ${walAfter}${untouched ? ' → 未变 ✓' : ' → ⚠️ 变了！'}`);
-if (!untouched) {
-  console.error('[perf-seed] 隔离红线被触碰：~/.momo-studio 修改时间发生变化，请立即排查');
-  process.exit(1);
-}
