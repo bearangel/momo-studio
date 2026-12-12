@@ -4,6 +4,8 @@
 
 **Goal:** 时间线滚动模型重写为行级虚拟化（react-virtuoso），把切回 / 滚动 / 展开的挂载成本钉到 O(视口)——2500 行夹具下 busyMs 较 `pre-c` 基线 ≥ 3 倍改善且与 300 行量级同级；一并修复合游标翻页断流与两个定位锚点。
 
+**状态（2026-12-13 已实施）**：十任务全部落地；执行期对计划字面的三处必要修正（firstItemIndex 基准 / 挂载期贴底机制 / 懒水合分层）与全部实施期裁定见 spec 附录 B，以 spec 为准。
+
 **Architecture:** flat 行级数据模型（`groupTimelineRows` 展平 + 组框行级装饰）+ Virtuoso 接管滚动（firstItemIndex prepend 锚定 / followOutput 贴底 / startReached 翻页 / scrollToIndex 定位）+ 单条消息内部 A2 折叠 / B 段级懒水合 / A3 Markdown 懒渲染。复合游标翻页（`(createdAt, rowId)`）是唯一放行的 IPC 契约面。
 
 **Tech Stack:** react-virtuoso（**唯一新依赖**）、既有 zustand / vitest / CDP 测量尺子。

@@ -397,7 +397,8 @@ export function MessageList() {
     if (dataIdx < 0) return false;
     virtuoso.scrollToIndex({ index: dataIdx, align: 'center' });
     await nextFrame();
-    // 有界重试（≤ 10 帧 ≈ 160ms）：目标行经估算跳转后的挂载有帧延迟——
+    // 有界重试（10 次 × nextFrame 双 rAF = ≤ 20 帧 ≈ 320ms）：目标行经
+    // 估算跳转后的挂载有帧延迟——
     // 不重试会把可定位误报成 miss，把调用方送进降级路径
     for (let i = 0; i < 10 && document.getElementById(`msg-${messageId}`) === null; i += 1) {
       await nextFrame();

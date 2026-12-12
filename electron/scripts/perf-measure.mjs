@@ -32,7 +32,9 @@
 //   的是「全局最旧 30 条」而非「窗口上方 30 条」，循环第二批必空（hasMore=false），
 //   实证止步于 ~80 行（node:sqlite 逐句仿真 + 真实 dist 模块双重复现）。全量
 //   前置改走与真实用户「写标书期间实时累积出全量」同终态的路径：window.api.
-//   session.loadOlder(A, 顶层哨兵复合游标, 1000+) 一次取全量行 + 压缩快照事件
+//   session.loadOlder(A, 顶层哨兵复合游标, topRows+500) 一次取全量行 + 压缩快照事件
+//   （拉取条数随夹具行数走：现行 = 夹具行数 + 500，2500 行夹具即 3000；300 行
+//   时代写死 1000，属历史口径、非现行行为）
 //   （与 selectSession/loadOlder 同一条 wire 裁剪链），hydrateFromEvents 灌 stream
 //   store（同一函数），setState 注入 messagesBySession（复刻实时累积终态），
 //   再 selectSession(A)。

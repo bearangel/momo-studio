@@ -12,7 +12,10 @@
 import { ChevronsDown } from 'lucide-react';
 
 interface Props {
-  /** 被折叠的更早段数（foldPlan().hiddenCount；纯数字渲染，无千分位） */
+  /**
+   * 被折叠的更早段数（foldPlan().hiddenCount；纯数字渲染，无千分位）；
+   * 调用方保证 ≥ FOLD_THRESHOLD − FOLD_TAIL + 1（foldPlan 折叠态恒成立）。
+   */
   hiddenCount: number;
   /**
    * 展开动作：上层调 expandSegmentFold(messageId)（模块级 Set 登记，跨重挂
