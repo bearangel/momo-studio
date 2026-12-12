@@ -522,64 +522,74 @@ try {
       dbMtimeAfter: dbAfter,
       untouched,
     };
-    fs.mkdirSync(reportDir, { recursive: true });
-    fs.writeFileSync(jsonPath, JSON.stringify(reportData, null, 2));
+    // 报告写盘包 try/catch（评审 fix 2-③）：写盘抛错（磁盘满 / 权限 / 路径撞目录）
+    // 若逸出 finally 会把杀进程与隔离结论一起吞掉——Electron 孤儿复发、exitCode=1
+    // 丢失。此处只降级为 warn + exitCode=1，流程继续走隔离核对日志与杀进程。
+    try {
+      fs.mkdirSync(reportDir, { recursive: true });
+      fs.writeFileSync(jsonPath, JSON.stringify(reportData, null, 2));
 
     // ---- Markdown 报告 ----
-    const md = [];
-    md.push(`# 会话切回渲染性能测量（${reportData.label}）`);
-    md.push('');
-    md.push(`- 日期：${reportData.createdAt}`);
-    md.push(`- 机器：${reportData.env.platform}/${reportData.env.arch}（Node ${reportData.env.node}）`);
-    md.push(`- 构建：${reportData.env.build}`);
-    md.push(
-      `- 夹具：会话 A ${reportData.fixture.sessionATopRows} 行（巨型消息 ${reportData.fixture.giantEventCount} 事件 → wire 压缩快照 ${reportData.fixture.giantWireEvents} 事件，思考 ${reportData.fixture.giantThinkingRuns} 游程按需展开后聚合 ${reportData.fixture.giantSegments} 段）/ 会话 B ${reportData.fixture.sessionBRows} 行`,
-    );
-    md.push(`- 全量前置：${reportData.fixture.prepNote}`);
-    md.push('');
-    for (const r of Object.values(reportData.actions)) {
-      md.push(`## ${r.label}`);
+      const md = [];
+      md.push(`# 会话切回渲染性能测量（${reportData.label}）`);
       md.push('');
-      md.push('| 遍 | 最长任务 | 长任务总和 | 条数 | 首帧 | 主线程繁忙 |');
-      md.push('|---|---|---|---|---|---|');
-      r.runs.forEach((m, i) => {
-        md.push(
-          `| ${i + 1} | ${fmt(m.longest)} | ${fmt(m.total)} | ${m.count} | ${fmt(m.firstFrame)} | ${fmt(m.busyMs)} |`,
-        );
-      });
+      md.push(`- 日期：${reportData.createdAt}`);
+      md.push(`- 机器：${reportData.env.platform}/${reportData.env.arch}（Node ${reportData.env.node}）`);
+      md.push(`- 构建：${reportData.env.build}`);
       md.push(
-        `| **中位数** | **${fmt(r.median.longest)}** | **${fmt(r.median.total)}** | **${r.median.count}** | **${fmt(r.median.firstFrame)}** | **${fmt(r.median.busyMs)}** |`,
+        `- 夹具：会话 A ${reportData.fixture.sessionATopRows} 行（巨型消息 ${reportData.fixture.giantEventCount} 事件 → wire 压缩快照 ${reportData.fixture.giantWireEvents} 事件，思考 ${reportData.fixture.giantThinkingRuns} 游程按需展开后聚合 ${reportData.fixture.giantSegments} 段）/ 会话 B ${reportData.fixture.sessionBRows} 行`,
+      );
+      md.push(`- 全量前置：${reportData.fixture.prepNote}`);
+      md.push('');
+      for (const r of Object.values(reportData.actions)) {
+        md.push(`## ${r.label}`);
+        md.push('');
+        md.push('| 遍 | 最长任务 | 长任务总和 | 条数 | 首帧 | 主线程繁忙 |');
+        md.push('|---|---|---|---|---|---|');
+        r.runs.forEach((m, i) => {
+          md.push(
+            `| ${i + 1} | ${fmt(m.longest)} | ${fmt(m.total)} | ${m.count} | ${fmt(m.firstFrame)} | ${fmt(m.busyMs)} |`,
+          );
+        });
+        md.push(
+          `| **中位数** | **${fmt(r.median.longest)}** | **${fmt(r.median.total)}** | **${r.median.count}** | **${fmt(r.median.firstFrame)}** | **${fmt(r.median.busyMs)}** |`,
+        );
+        md.push('');
+        md.push('### 构成（Profiler 聚合，top 15）');
+        md.push('');
+        md.push('| # | 函数 | 采样命中 | 占比 | 文件（样本） |');
+        md.push('|---|---|---|---|---|');
+        r.profile.rows.forEach((row, i) => {
+          md.push(
+            `| ${i + 1} | \`${row.functionName}\` | ${row.hitCount} | ${row.pct}% | ${row.urls.map((u) => path.basename(u)).join(', ') || '-'} |`,
+          );
+        });
+        md.push(`| | 合计 | ${r.profile.totalHits} | 100% | |`);
+        md.push('');
+      }
+      md.push('## Sanity');
+      md.push('');
+      md.push(
+        `- 最长任务中位数 ${fmt(reportData.sanity.maxMedianLongestMs)}（阈值 ${reportData.sanity.thresholdMs}ms）——${reportData.sanity.pass ? '✓ 达到量级' : '⚠️ 未达（如实上报）'}`,
+      );
+      md.push(
+        `- 主线程繁忙中位数：视图切换 ${fmt(reportData.sanity.busyMs.viewSwitch)} / 会话切换 ${fmt(reportData.sanity.busyMs.sessionSwitch)}（Profiler 非空闲采样 × ${SAMPLING_INTERVAL_MS}ms；长任务为 0 时（React 并发切片把挂载成本切成 <50ms 片）作为总量对比口径）`,
       );
       md.push('');
-      md.push('### 构成（Profiler 聚合，top 15）');
+      md.push('## 隔离核对');
       md.push('');
-      md.push('| # | 函数 | 采样命中 | 占比 | 文件（样本） |');
-      md.push('|---|---|---|---|---|');
-      r.profile.rows.forEach((row, i) => {
-        md.push(
-          `| ${i + 1} | \`${row.functionName}\` | ${row.hitCount} | ${row.pct}% | ${row.urls.map((u) => path.basename(u)).join(', ') || '-'} |`,
-        );
-      });
-      md.push(`| | 合计 | ${r.profile.totalHits} | 100% | |`);
+      md.push(
+        `- ~/.momo-studio/state.db-wal 修改时间：前 ${walBefore} / 后 ${walAfter}${untouched ? ' → 未变 ✓' : ' → ⚠️ 变了'}`,
+      );
       md.push('');
+      fs.writeFileSync(mdPath, md.join('\n'));
+      log(`报告落盘：${jsonPath} / ${mdPath}`);
+    } catch (err) {
+      // 写盘失败降级：数据已在内存、隔离结论照常打印、进程照常杀——报告是产物，
+      // 不是红线；丢了报告不该连隔离核对与收尾一起丢（评审 fix 2-③ 的核心诉求）
+      console.error(`[perf-measure] 报告写盘失败：${err instanceof Error ? err.message : String(err)}`);
+      process.exitCode = 1;
     }
-    md.push('## Sanity');
-    md.push('');
-    md.push(
-      `- 最长任务中位数 ${fmt(reportData.sanity.maxMedianLongestMs)}（阈值 ${reportData.sanity.thresholdMs}ms）——${reportData.sanity.pass ? '✓ 达到量级' : '⚠️ 未达（如实上报）'}`,
-    );
-    md.push(
-      `- 主线程繁忙中位数：视图切换 ${fmt(reportData.sanity.busyMs.viewSwitch)} / 会话切换 ${fmt(reportData.sanity.busyMs.sessionSwitch)}（Profiler 非空闲采样 × ${SAMPLING_INTERVAL_MS}ms；长任务为 0 时（React 并发切片把挂载成本切成 <50ms 片）作为总量对比口径）`,
-    );
-    md.push('');
-    md.push('## 隔离核对');
-    md.push('');
-    md.push(
-      `- ~/.momo-studio/state.db-wal 修改时间：前 ${walBefore} / 后 ${walAfter}${untouched ? ' → 未变 ✓' : ' → ⚠️ 变了'}`,
-    );
-    md.push('');
-    fs.writeFileSync(mdPath, md.join('\n'));
-    log(`报告落盘：${jsonPath} / ${mdPath}`);
   }
 
   log(`隔离核对：~/.momo-studio 修改时间${untouched ? '未变 ✓' : '⚠️ 变了'}`);
