@@ -26,6 +26,7 @@ import { useSessionStore } from '../../stores/session.store';
 import { useTaskStore } from '../../stores/task.store';
 import { useLaneStore } from '../../stores/lane.store';
 import { useRunPanelStore } from '../../stores/run-panel.store';
+import { __resetSegmentFoldForTest } from '../../lib/segment-fold';
 import { AgentStreamBubble } from './AgentStreamBubble';
 
 const journalListMock = vi.fn().mockResolvedValue([]);
@@ -1098,5 +1099,144 @@ describe('AgentStreamBubble：无关流事件不触发重渲染（P1-1）', () =
     expect(commits).toBeGreaterThan(baseline);
     // 计数确实更新（116 → 117）
     expect(screen.getByText(/含子链 117/)).toBeInTheDocument();
+  });
+});
+
+// === A2 巨型回复折叠（spec 2026-12-13 §2.4；P1 计划 Task 3 测试设计沿用）===
+// 折叠点在 AgentStreamSegments（组内行与独立气泡两路共用，单点覆盖）。
+// 夹具用 bash 工具段（非只读工具——不进 context-group 合并，段数即渲染段数）。
+describe('AgentStreamBubble — A2 巨型回复折叠', () => {
+  beforeEach(() => {
+    useStreamStore.setState({ streams: new Map() });
+    __resetSegmentFoldForTest();
+  });
+
+  afterEach(() => {
+    __resetSegmentFoldForTest();
+  });
+
+  /** 造 n 个独立 tool 段（bash；command 携带序号供「尾部切片」断言） */
+  const mkToolSegs = (n: number): StreamSegment[] =>
+    Array.from({ length: n }, (_, i) => ({
+      kind: 'tool_call' as const,
+      callId: `fc-${i}`,
+      toolName: 'bash',
+      args: { command: `echo ${i}` },
+      result: 'ok',
+      success: true as const,
+    }));
+
+  it('终态 200 段 → 折叠为尾部 100 段 + 折叠条（头部段不在 DOM、尾部段在场）', () => {
+    render(
+      <AgentStreamBubble
+        stream={makeStream({ status: 'done', segments: mkToolSegs(200) })}
+        message={makeMessage()}
+      />,
+    );
+    // 折叠条在场，文案报隐藏 100 段
+    expect(
+      screen.getByRole('button', { name: '已折叠更早 100 段 · 点击展开' }),
+    ).toBeInTheDocument();
+    // 只挂尾部 100 段（每段一个 bash chip）
+    expect(screen.getAllByText('bash')).toHaveLength(100);
+    // 尾部切片锁：头部（0/99）被折、尾部（100/199）在场
+    expect(screen.queryByText('echo 0')).not.toBeInTheDocument();
+    expect(screen.queryByText('echo 99')).not.toBeInTheDocument();
+    expect(screen.getByText('echo 100')).toBeInTheDocument();
+    expect(screen.getByText('echo 199')).toBeInTheDocument();
+  });
+
+  it('阈值边界接线：150 段不折、151 段折且隐藏 51 段（foldPlan 吃 renderSegments.length）', () => {
+    const { rerender } = render(
+      <AgentStreamBubble
+        stream={makeStream({ status: 'done', segments: mkToolSegs(150) })}
+        message={makeMessage()}
+      />,
+    );
+    expect(screen.queryByRole('button', { name: /已折叠更早/ })).not.toBeInTheDocument();
+    expect(screen.getAllByText('bash')).toHaveLength(150);
+
+    rerender(
+      <AgentStreamBubble
+        stream={makeStream({ status: 'done', segments: mkToolSegs(151) })}
+        message={makeMessage()}
+      />,
+    );
+    expect(
+      screen.getByRole('button', { name: '已折叠更早 51 段 · 点击展开' }),
+    ).toBeInTheDocument();
+    expect(screen.getAllByText('bash')).toHaveLength(100);
+  });
+
+  it('isStreaming 恒不折：200 段全渲染、无折叠条（阈值翻转抖动防护）', () => {
+    render(
+      <AgentStreamBubble
+        stream={makeStream({ status: 'streaming', segments: mkToolSegs(200) })}
+        message={makeMessage()}
+      />,
+    );
+    expect(screen.getAllByText('bash')).toHaveLength(200);
+    expect(screen.queryByRole('button', { name: /已折叠更早/ })).not.toBeInTheDocument();
+  });
+
+  it('点击折叠条展开 → 200 段全渲染、条消失（展开单向）', () => {
+    render(
+      <AgentStreamBubble
+        stream={makeStream({ status: 'done', segments: mkToolSegs(200) })}
+        message={makeMessage()}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: '已折叠更早 100 段 · 点击展开' }));
+    expect(screen.getAllByText('bash')).toHaveLength(200);
+    expect(screen.queryByRole('button', { name: /已折叠更早/ })).not.toBeInTheDocument();
+    // 头部段回到 DOM（全量渲染）
+    expect(screen.getByText('echo 0')).toBeInTheDocument();
+  });
+
+  it('卸载重挂仍展开（模块级 Set 跨重挂保持——重启才回折叠）', () => {
+    const stream = makeStream({ status: 'done', segments: mkToolSegs(200) });
+    const message = makeMessage();
+    const { unmount } = render(<AgentStreamBubble stream={stream} message={message} />);
+    fireEvent.click(screen.getByRole('button', { name: '已折叠更早 100 段 · 点击展开' }));
+    unmount();
+    // 重挂（切走再切回的真实形态：组件重新 mount，模块 Set 不清）
+    render(<AgentStreamBubble stream={stream} message={message} />);
+    expect(screen.getAllByText('bash')).toHaveLength(200);
+    expect(screen.queryByRole('button', { name: /已折叠更早/ })).not.toBeInTheDocument();
+  });
+
+  it('折叠与展开不触碰 stream store（纯渲染层锁——streams 引用与内容不变）', () => {
+    const stream = makeStream({ status: 'done', segments: mkToolSegs(200) });
+    useStreamStore.setState({ streams: new Map([['m-stream', stream]]) });
+    const before = useStreamStore.getState().streams;
+    const beforeJson = JSON.stringify(stream);
+
+    render(<AgentStreamBubble stream={stream} message={makeMessage()} />);
+    // 折叠态：引用不变（零 setState / 零 mutation）
+    expect(screen.getAllByText('bash')).toHaveLength(100);
+    expect(useStreamStore.getState().streams).toBe(before);
+
+    // 展开后：引用与内容仍不变
+    fireEvent.click(screen.getByRole('button', { name: '已折叠更早 100 段 · 点击展开' }));
+    expect(screen.getAllByText('bash')).toHaveLength(200);
+    expect(useStreamStore.getState().streams).toBe(before);
+    expect(JSON.stringify(useStreamStore.getState().streams.get('m-stream'))).toBe(beforeJson);
+  });
+
+  it('流式光标在可见末段（streaming 不折——末段 text 的光标在场且在末个工具 chip 之后）', () => {
+    render(
+      <AgentStreamBubble
+        stream={makeStream({
+          status: 'streaming',
+          segments: [...mkToolSegs(200), { kind: 'text', text: '收尾正文' }],
+        })}
+        message={makeMessage()}
+      />,
+    );
+    const cursor = screen.getByLabelText('流式光标');
+    // 光标挂在可见末段（最后一个 text 段）之后——末个工具 chip 在它之前
+    const lastChip = screen.getByText('echo 199');
+    expect(cursor.compareDocumentPosition(lastChip) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
+    expect(screen.getByText('收尾正文')).toBeInTheDocument();
   });
 });

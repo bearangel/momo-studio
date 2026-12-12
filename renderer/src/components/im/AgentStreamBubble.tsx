@@ -32,7 +32,10 @@
 //     正文）——对话流回复组内的行与本气泡（运行面板链卡经 MessageBubble）共用
 //   - StreamStatusRow：底部状态行（徽章/计数/动作簇/续期卡/错误框）——labelOverride
 //     供断开衔接文案覆盖；本气泡行为逐字不变
-import { useMemo } from 'react';
+// 时间线虚拟化 A2（spec 2026-12-13 §2.4）：AgentStreamSegments 挂巨型回复折叠——
+//   终态渲染段超 150 只挂尾部 100 段 + SegmentFoldBar；流中恒不折、展开单向跨
+//   重挂保持、纯渲染层（store 零触碰）；段 key 改 baseIndex + i 全量稳定索引
+import { useMemo, useState } from 'react';
 import { Hourglass, CircleCheck, CircleX, CircleSlash, Loader2, PauseCircle } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import type { StreamState } from '../../stores/stream.store';
@@ -49,12 +52,14 @@ import { MarkdownBody } from './MarkdownBody';
 import { TodoSection } from './TodoSection';
 import { SubAgentEntry } from './SubAgentEntry';
 import { ChangesChip } from './ChangesChip';
+import { SegmentFoldBar } from './SegmentFoldBar';
 import { BADGE_TONE_CLASSES } from '../ui/Badge';
 import { BubbleToolbar } from './BubbleToolbar';
 import { BudgetRenewalCard } from './BudgetRenewalCard';
 import type { StreamSegment } from '../../stores/stream.store';
 import type { AggregatedDispatch, AggregatedStream } from '../../lib/stream-aggregator';
 import { groupToolSegments } from '../../lib/group-tool-segments';
+import { foldPlan, expandSegmentFold } from '../../lib/segment-fold';
 import {
   deriveEntryState,
   isChainInFlight,
@@ -205,16 +210,34 @@ export function AgentStreamSegments({ stream, message, isStreaming }: {
   // v2.1：渲染前分段分组（连续只读工具合并为 context-group / todowrite 去冗余）
   const renderSegments = useMemo(() => groupToolSegments(stream.segments), [stream.segments]);
 
+  // ── A2 巨型回复折叠（spec 2026-12-13 §2.4）──
+  // 终态 + 渲染段数超 FOLD_THRESHOLD → 只挂尾部 FOLD_TAIL 段 + 折叠条；流中恒
+  // 不折（段数跨阈值翻转抖动防护）；展开单向、模块级 Set 跨重挂保持（重启回
+  // 折叠）。折叠是纯渲染层切片——聚合与 store 零触碰。
+  const plan = foldPlan(renderSegments.length, isStreaming, message.id);
+  // 展开态在模块级 Set（非响应式）——点击展开后本地 bump 一次驱动重渲染
+  const [, setFoldTick] = useState(0);
+  const onExpand = (): void => {
+    expandSegmentFold(message.id);
+    setFoldTick((t) => t + 1);
+  };
+  // 全量稳定索引基准：折叠时可见段的 i 从 renderFrom 起算——baseIndex + i 恒等
+  // 于该段在全量 renderSegments 中的下标（折叠/展开两态下同段同 key；Task 9
+  // 段级懒水合的 cacheKey 消费同一索引）
+  const baseIndex = plan.folded ? plan.renderFrom : 0;
+  const visibleSegments = plan.folded ? renderSegments.slice(plan.renderFrom) : renderSegments;
+
   return (
     <>
       {stream.todos.length > 0 && <TodoSection todos={stream.todos} isStreaming={isStreaming} />}
-      {renderSegments.map((seg, i) => {
-        const isLastSegment = i === renderSegments.length - 1;
+      {plan.folded && <SegmentFoldBar hiddenCount={plan.hiddenCount} onExpand={onExpand} />}
+      {visibleSegments.map((seg, i) => {
+        const isLastSegment = i === visibleSegments.length - 1;
         switch (seg.kind) {
           case 'thinking':
             return (
               <ThinkingSection
-                key={`seg-thinking-${i}`}
+                key={`seg-thinking-${baseIndex + i}`}
                 content={seg.text}
                 isStreaming={isStreaming && isLastSegment}
                 truncated={stream.thinkingTruncated}
@@ -225,7 +248,7 @@ export function AgentStreamSegments({ stream, message, isStreaming }: {
           case 'tool_call':
             return (
               <ToolCallChip
-                key={`seg-tool-${seg.callId}-${i}`}
+                key={`seg-tool-${seg.callId}-${baseIndex + i}`}
                 toolName={seg.toolName}
                 args={seg.args}
                 result={seg.result ?? undefined}
@@ -242,7 +265,7 @@ export function AgentStreamSegments({ stream, message, isStreaming }: {
             const tid = streamTaskIdMap?.get(seg.subStreamSessionId);
             return (
               <DispatchSegment
-                key={`seg-dispatch-${seg.callId}-${i}`}
+                key={`seg-dispatch-${seg.callId}-${baseIndex + i}`}
                 segment={seg}
                 taskId={tid}
                 cycleNo={tid !== undefined ? (chainCycleNoMap?.get(tid) ?? null) : openCycleNo}
@@ -250,10 +273,10 @@ export function AgentStreamSegments({ stream, message, isStreaming }: {
             );
           }
           case 'context-group':
-            return <ContextGroupChip key={`seg-ctx-${i}`} group={seg} />;
+            return <ContextGroupChip key={`seg-ctx-${baseIndex + i}`} group={seg} />;
           case 'text':
             return (
-              <div key={`seg-text-${i}`} style={{ marginBottom: 8 }}>
+              <div key={`seg-text-${baseIndex + i}`} style={{ marginBottom: 8 }}>
                 <MarkdownBody deferHighlight={isStreaming && isLastSegment}>{seg.text}</MarkdownBody>
                 {isStreaming && isLastSegment && (
                   <span
