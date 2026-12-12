@@ -10,6 +10,10 @@
 // Task 11（2026-11-26-autonomous-leader-continuous-reply §7.1）：顶层行经
 // groupTimelineRows 分成「回复组」与「独立行」——组内行由 AgentReplyGroup 直接
 // 渲染（外框 + 段落 + 组级状态行，不经 MessageBubble）；独立行保持原形态。
+// Task 5（2026-12-13 时间线虚拟化 §2.1 行级展平）：分组结果再经 flattenTimeline
+// 展平成行级 flat rows——组行由 AgentReplyRow 逐行渲染（组外框拆为行级装饰，
+// 组级状态行随末行），独立行形态不变。滚动逻辑（贴底 / 翻页 / 定位锚点）本步
+// 零改动——仍是普通滚动容器（Task 6 才接 Virtuoso）。
 import { useEffect, useMemo, useRef } from 'react';
 import { ChevronRight, MessageSquare } from 'lucide-react';
 import { useSessionStore } from '../../stores/session.store';
@@ -29,8 +33,10 @@ import {
   parseCycleSummaryBody,
 } from '../../lib/cycle-rows';
 import { groupTimelineRows, type TimelineItem } from '../../lib/reply-group';
+import { flattenTimeline, type FlatRow } from '../../lib/timeline-items';
 import { isReceiptRow } from '../../lib/receipt-meta';
-import { AgentReplyGroup, resolveReceiptAgentName } from './AgentReplyGroup';
+import { resolveReceiptAgentName } from './AgentReplyGroup';
+import { AgentReplyRow } from './AgentReplyRow';
 import { sessionDerivations, dispatchSegmentByTaskIdCached } from '../../lib/session-derivations';
 import { ReceiptRow } from './ReceiptRow';
 import { isTurnAnchor } from '../../lib/sender';
@@ -156,19 +162,22 @@ export function MessageList() {
     return out;
   }, [messages, dispatchTaskById]);
 
-  // ── Task 11 回复组（spec 2026-11-26-autonomous-leader-continuous-reply §7.1）──
-  // 顶层行 → 条目（回复组与独立行，纯函数单源）：agent 行归入当前组（同一
-  // agent）、带标记回执行归入当前组、其他行打断分组。组由 AgentReplyGroup 渲染
-  // 外框；独立行保持今天的形态（里程碑行带链入口 chip）。
+  // ── Task 11 回复组 → Task 5 行级展平（spec 2026-12-13-timeline-virtualization
+  //    §2.1「行级展平虚拟化」）──
+  // 顶层行 → 条目（回复组与独立行，纯函数单源）→ 行级 flat rows：组条目展平
+  // 为逐行（组区间带 index/total/messages 引用），组外框视觉由 AgentReplyRow 按
+  // 行位装饰（首行框头/中间行左右框/末行框底 + 组级状态行）——虚拟化粒度 =
+  // 单条消息行（本任务仍是普通滚动容器，Task 6 才接 Virtuoso）。
   const items = useMemo<TimelineItem[]>(
     () => groupTimelineRows(rows.map((row) => row.message)),
     [rows],
   );
+  const flatRows = useMemo<FlatRow[]>(() => flattenTimeline(items), [items]);
   // row 条目的附加标记查回表（cycleDelivered 只在 owner 行——组条目不含 owner 行）
   const rowById = useMemo(() => new Map(rows.map((row) => [row.message.id, row])), [rows]);
   // 已滚动基础 ssi 集（continuedBelow 的「末行已断开」判定数据源；A1 共享派生）
   const rolledStreamIds = derivs.rolledStreamIds;
-  // 回执行名解析（独立回执行 AL-R29；组内回执行名在组组件内解析）
+  // 回执行名解析（独立回执行 AL-R29；组内回执行名在组行内解析）
   const agentNameByInstance = useAgentNameByInstance();
   const segmentByTaskId = useMemo(
     () => dispatchSegmentByTaskIdCached(messages),
@@ -177,14 +186,15 @@ export function MessageList() {
   /**
    * continuedBelow（§7.4 断开衔接）：组的末行是滚动承接基行（其 ssi 在已滚动集）
    * 且下一条目是用户消息——用户插话把它的回应断开，回应在新组（下方）。
+   * 行级化：末行的下一条 flat 行即下一条目的首行（组首行带 group、独立行
+   * group=null——用户消息恒为独立行）。
    */
-  const continuedBelowOf = (index: number, item: TimelineItem): boolean => {
-    if (item.kind !== 'group') return false;
-    const next = items[index + 1];
-    if (next === undefined || next.kind !== 'row' || next.message.sender !== currentUserId) {
+  const continuedBelowOf = (flatIndex: number, row: FlatRow): boolean => {
+    const next = flatRows[flatIndex + 1];
+    if (next === undefined || next.group !== null || next.message.sender !== currentUserId) {
       return false;
     }
-    const last = item.messages[item.messages.length - 1];
+    const last = row.group?.messages[row.group.messages.length - 1];
     return last !== undefined && last.streamSessionId !== null && rolledStreamIds.has(last.streamSessionId);
   };
 
@@ -306,21 +316,24 @@ export function MessageList() {
       )}
       {/* 消息锚点归一（G2 spec §4.2）：全部顶层可见行由包装 div 提供 `msg-<id>` 锚点
           （owner 静态气泡此前无锚点）；闪烁 keyframes 常驻挂载，供定位视觉共用。
-          Task 11：组条目整组一个外框，组内每行的锚点由 AgentReplyGroup 逐行提供 */}
+          Task 5（时间线虚拟化 §2.1）：顶层行经 flattenTimeline 展平成行级 flat
+          rows——组行的锚点与 `data-ml-row` 由 AgentReplyRow 的行容器提供（组外框
+          拆为行级装饰），独立行容器同样带 `data-ml-row`（§2.5 DOM 行数锁的计数锚） */}
       <MessageFlashStyle />
-      {items.map((item, index) => {
-        if (item.kind === 'group') {
+      {flatRows.map((row, index) => {
+        if (row.group !== null) {
+          const group = row.group;
+          const isGroupLast = group.index === group.total - 1;
           return (
-            <AgentReplyGroup
-              key={`grp-${item.messages[0]!.id}`}
-              sender={item.sender}
-              senderName={botNameByUserId.get(item.sender)}
-              messages={item.messages}
-              continuedBelow={continuedBelowOf(index, item)}
+            <AgentReplyRow
+              key={row.message.id}
+              row={row}
+              senderName={botNameByUserId.get(group.sender)}
+              continuedBelow={isGroupLast ? continuedBelowOf(index, row) : false}
             />
           );
         }
-        const message = item.message;
+        const message = row.message;
         const milestoneTask =
           message.taskId !== null && isLaneMilestoneRow(message)
             ? dispatchTaskById.get(message.taskId)
@@ -330,7 +343,7 @@ export function MessageList() {
         // 的回执行会降级成一段摘要）
         if (isReceiptRow(message)) {
           return (
-            <div key={message.id} id={`msg-${message.id}`} className="px-4 py-1">
+            <div key={message.id} id={`msg-${message.id}`} data-ml-row className="px-4 py-1">
               <ReceiptRow
                 message={message}
                 name={resolveReceiptAgentName(message, segmentByTaskId, agentNameByInstance, dispatchTaskById)}
@@ -340,7 +353,7 @@ export function MessageList() {
           );
         }
         return (
-          <div key={message.id} id={`msg-${message.id}`}>
+          <div key={message.id} id={`msg-${message.id}`} data-ml-row>
             {/* 里程碑行链入口（P3 spec §6.2）：chip 点击「在面板查看」——focusChain
                 定位面板链卡片（链不在任何锚点下 → 未分组兜底组，cycleNo=null）。
                 交接行（handoff 标记，AL-R23）沿用此路径——打断外框并带链入口（§7.5） */}

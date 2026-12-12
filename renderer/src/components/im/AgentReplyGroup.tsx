@@ -1,17 +1,36 @@
 // renderer/src/components/im/AgentReplyGroup.tsx
 //
-// 回复组容器（spec 2026-11-26-autonomous-leader-continuous-reply §7.1-§7.4、§7.7）：
-// 同一主 agent 的连续回应行（连同夹在中间的回执行）装进同一个外框——「合为一谈」
-// 呈现（用户批准的预览方案二 + 外框描边 + 浅底）。用户插话、里程碑行等打断分组，
-// 新的回应开一个新框（分组规则在 lib/reply-group.ts 单源）。
+// 回复组组级逻辑（spec 2026-11-26-autonomous-leader-continuous-reply §7.1-§7.4、
+// §7.7）：同一主 agent 的连续回应行（连同夹在中间的回执行）在视觉上装进同一
+// 个外框——「合为一谈」呈现（用户批准的预览方案二 + 外框描边 + 浅底）。用户
+// 插话、里程碑行等打断分组，新的回应开一个新框（分组规则在 lib/reply-group.ts
+// 单源）。
 //
-// 结构（§7.2 外框定值）：MessageFrame 外壳（头像、名字、时间取首行，框外左上、
-// 整组一次）包住外框（1px border-subtle、圆角 8px、内边距上下 8px 左右 12px、
-// 底色 surface-2、列宽 90% 撑满）；组内逐行渲染——回执行 → ReceiptRow（上下外
-// 边距 AL-R28：上 12px 下 8px，由锚点容器落实）、agent 行有流内容 →
-// AgentStreamSegments、只有正文 → MarkdownBody、空行 → 不渲染；末尾一条组级
-// 状态行（§7.4 三态 + continuedBelow 断开衔接文案）与一份 BubbleToolbar（复制
-// 取整组正文）。框内不画任何分隔线。
+// 行级渲染重组（时间线虚拟化 spec 2026-12-13 §2.1，Task 5）：组不再是整块
+// 组件——MessageList 经 flattenTimeline 把分组结果展平成行级 flat rows，组外框
+// 拆为行级装饰（AgentReplyRow.tsx：首行带组框头〔头像/名字/时间〕、中间行左
+// 右框、末行带框底 + 组级状态行）。本文件承担组级计算与呈现件，全部由行组件
+// 消费：
+//   - GroupAgentRow（memo）：组内单个 agent 行的内容（§7.7 空行不渲染占位）
+//   - useReplyGroupDerivations：组态派生（blankKey / 聚合计数 / runState /
+//     continuedLabel / §7.7 空组抑制）——**只在组末行的组件里跑一次**
+//     （末行 = group.index === group.total - 1；改前整组组件跑一次，重组后
+//     末行组件跑一次，每组件同阶无新增）
+//   - GroupStatusRow：组级状态行（§7.4 三态徽章 + continuedBelow 断开衔接文案
+//     + 一份动作簇〔复制取整组正文〕+ 软续期卡 / 末行错误框），随组末行渲染
+//   - useReceiptRowInfo：组内回执行的名字 / 周期号解析（原组组件三源）
+//   - useGroupHasContent：§7.7 空组抑制的行级门（首行 / 组内回执行行用；
+//     末行走 useReplyGroupDerivations 的 allBlank）
+//   - hasAgentRowAfter：GroupAgentRow 的 showInlineError 判定（非末 agent 行的
+//     失败错误框在行内挂，末 agent 行的归组级状态行——I1）
+//
+// 结构（§7.2 外框定值——行级拆分后的等价呈现，装饰见 AgentReplyRow.tsx）：
+// 头像、名字、时间取首行（框外左上、整组一次）；外框 1px border-subtle、圆角
+// 8px、内边距上下 8px 左右 12px、底色 surface-2、列宽 90% 撑满；组内逐行渲
+// 染——回执行 → ReceiptRow（上下外边距 AL-R28：上 12px 下 8px，由锚点容器落
+// 实）、agent 行有流内容 → AgentStreamSegments、只有正文 → MarkdownBody、空行
+// → 不渲染；末行带组级状态行（§7.4 三态 + continuedBelow 断开衔接文案）与一
+// 份 BubbleToolbar（复制取整组正文）。框内不画任何分隔线。
 //
 // 数据纪律：
 //   - 状态色不重造：waiting 徽章 warning 淡底引 BADGE_TONE_CLASSES（徽章同源），
@@ -44,11 +63,9 @@ import { useStreamStore } from '../../stores/stream.store';
 import { useTaskStore } from '../../stores/task.store';
 import { useLaneStore } from '../../stores/lane.store';
 import { useAgentNameByInstance } from '../../lib/useBotNames';
-import { MessageFrame } from './MessageFrame';
 import { MarkdownBody } from './MarkdownBody';
 import { BubbleToolbar } from './BubbleToolbar';
 import { BudgetRenewalCard } from './BudgetRenewalCard';
-import { ReceiptRow } from './ReceiptRow';
 import { ChangesChip } from './ChangesChip';
 import { BADGE_TONE_CLASSES } from '../ui/Badge';
 import {
@@ -108,7 +125,7 @@ function hasStreamContent(stream: StreamState | undefined): stream is StreamStat
 }
 
 /** 空回合行（§7.7）：无流内容且正文为空——不渲染任何占位 */
-function isBlankAgentRow(message: ImMessage, stream: StreamState | undefined): boolean {
+export function isBlankAgentRow(message: ImMessage, stream: StreamState | undefined): boolean {
   return !hasStreamContent(stream) && message.body.trim() === '';
 }
 
@@ -145,11 +162,13 @@ export function resolveReceiptAgentName(
 /**
  * 组内单个 agent 行（自订阅该行流，50ms flush 只重渲染自己——不拖整组）：
  * 有流内容 → AgentStreamSegments；只有正文 → MarkdownBody；空行 → 不渲染
- * （§7.7 空回合行不渲染占位）。锚点 `msg-<id>` 逐行保留（§7.9）。
- * memo（I3）：props（message / showInlineError）在组重渲染时引用稳定——流式
- * 增量批次只重渲染组容器与输出中的行，已结束行（及其 Markdown 解析）零跟随。
+ * （§7.7 空回合行不渲染占位）。memo（I3）：props（message / showInlineError）
+ * 在行级化后引用依旧稳定——流式增量批次只重渲染输出中的行，已结束行（及其
+ * Markdown 解析）零跟随。
+ * 行级化（Task 5）：`msg-<id>` 锚点迁到行容器（AgentReplyRow 的 RowFrame——
+ * 每行恰一个锚点），本组件的内容渲染分支零改动。
  */
-const GroupAgentRow = memo(function GroupAgentRow({ message, showInlineError }: {
+export const GroupAgentRow = memo(function GroupAgentRow({ message, showInlineError }: {
   message: ImMessage;
   /** 非末行 = true：该行自身的失败错误框在行内挂（末行走组级状态行，不重复） */
   showInlineError: boolean;
@@ -157,7 +176,7 @@ const GroupAgentRow = memo(function GroupAgentRow({ message, showInlineError }: 
   const stream = useStreamStore((s) => s.streams.get(message.id));
   if (isBlankAgentRow(message, stream)) return null;
   return (
-    <div id={`msg-${message.id}`}>
+    <div>
       {hasStreamContent(stream) ? (
         <>
           <AgentStreamSegments
@@ -185,18 +204,90 @@ const GroupAgentRow = memo(function GroupAgentRow({ message, showInlineError }: 
   );
 });
 
-interface Props {
-  /** 组的 agent sender（分组规则记下的 agent） */
-  sender: string;
-  /** bot 配置名（优先于 shortName 显示） */
-  senderName?: string;
-  /** 组内行（agent 行与回执行，保持原有先后次序） */
-  messages: ImMessage[];
-  /** 末行是滚动承接基行且下一条目是用户消息（MessageList 算好传入） */
-  continuedBelow: boolean;
+/**
+ * 本行之后是否还有 agent 行——GroupAgentRow 的 showInlineError 判定（原组组件
+ * 的 lastAgentRow 对照：末 agent 行的错误框归组级状态行不重复挂，其余行行内
+ * 挂）。短路扫描：下一行是 agent 行即 O(1) 命中（纯 agent 组全 O(1)），长扫描
+ * 只发生在尾部连串回执行的窄场景。
+ */
+export function hasAgentRowAfter(messages: readonly ImMessage[], index: number): boolean {
+  for (let i = index + 1; i < messages.length; i += 1) {
+    if (!isReceiptRow(messages[i]!)) return true;
+  }
+  return false;
 }
 
-export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }: Props): JSX.Element {
+/**
+ * §7.7 空组抑制的行级门（首行 / 组内回执行行用；末行走组级派生的 allBlank）：
+ * 组内存在任一非空 agent 行 → 组非全空（allBlank 的反命题，判定面一致——
+ * 回执行不参与空组判定，与改前 agentRows.every 口径同源）。布尔 selector，
+ * 翻转才重渲染；some 短路——健康组首行（恒为 agent 行）即命中 O(1)。
+ */
+export function useGroupHasContent(messages: readonly ImMessage[]): boolean {
+  return useStreamStore((s) =>
+    messages.some((m) => !isReceiptRow(m) && !isBlankAgentRow(m, s.streams.get(m.id))),
+  );
+}
+
+/**
+ * 组内回执行的名字与周期号解析（原组组件的三源：派发段反查 → 任务行
+ * assignee 成员名 → 「未知成员」垫底；周期号经链周期索引）。行级化后由
+ * 回执行行自持（中间行 / 末行共用同一解析）。
+ */
+export function useReceiptRowInfo(message: ImMessage): { name: string; cycleNo: number | null } {
+  // 会话消息全量（派发段反查 / 链周期号共用——A1 会话级共享缓存，同 messages
+  // 引用 O(1) 命中）
+  const sessionMessages = useSessionStore((s) => s.messagesBySession.get(message.sessionId));
+  const derivs = useMemo(() => sessionDerivations(sessionMessages), [sessionMessages]);
+  const segmentByTaskId = useMemo(
+    () => dispatchSegmentByTaskIdCached(sessionMessages),
+    [sessionMessages],
+  );
+  const agentNameByInstance = useAgentNameByInstance();
+  const allTasks = useTaskStore((s) => s.tasks);
+  const taskById = useMemo(() => {
+    const map = new Map<string, TaskRow>();
+    for (const t of allTasks) map.set(t.id, t);
+    return map;
+  }, [allTasks]);
+  return {
+    name: resolveReceiptAgentName(message, segmentByTaskId, agentNameByInstance, taskById),
+    cycleNo: message.taskId !== null ? (derivs.chainCycleNoMap.get(message.taskId) ?? null) : null,
+  };
+}
+
+/** 组级派生结果（末行组件消费：§7.7 抑制门 + §7.4 状态行渲染输入） */
+export interface ReplyGroupDerivations {
+  /** §7.7：整组只有空行 → 组行全部不渲染（无外框、无头部） */
+  allBlank: boolean;
+  /** 组态判定（§7.4 三态）＋ 终态优先（I1）＋ 周期作用域（AL-R32）之后的运行态 */
+  runState: GroupRunState;
+  /** 末行流终态（无流末行 → done）——状态徽章与文案取它 */
+  endedStatus: StreamState['status'];
+  /** 断开衔接文案在场（§7.4：continuedBelow 且末行已断开且不在输出中） */
+  continuedLabel: boolean;
+  /** 流式文案（计数含子链 + 在途数；零工具降级纯「处理中」） */
+  streamingLabel: string;
+  /** 组正文（复制取整组正文——回执行不是正文） */
+  groupBody: string;
+  /** 组级聚合计数（§7.4「计数跨组聚合」：族计数 + 派发段在途求和） */
+  aggregate: { own: number; sub: number; inFlight: number; total: number };
+  /** 末条 agent 行（动作簇 / 续期卡挂点；组恒有 agent 行——分组规则由 agent 行开组） */
+  lastAgentRow: ImMessage | undefined;
+  /** 末条 agent 行的流（终态字 / 错误框 / 续期卡的输入） */
+  lastStream: StreamState | undefined;
+}
+
+/**
+ * 组态派生（原 AgentReplyGroup 组件体的全部组态计算，行为逐字迁移）——
+ * **只在组末行的组件里跑一次**（AgentReplyRow 的末行分件；改前整组组件一次，
+ * 重组后每组件一次，同阶无新增）。blankKey / 聚合计数 / 组态判定 / 断开衔接
+ * 的门控与口径全部保持原样（含非响应式读取的既有重算门注释）。
+ */
+export function useReplyGroupDerivations(
+  messages: readonly ImMessage[],
+  continuedBelow: boolean,
+): ReplyGroupDerivations {
   const firstMessage = messages[0]!;
   const agentRows = useMemo(() => messages.filter((m) => !isReceiptRow(m)), [messages]);
 
@@ -207,7 +298,6 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
   // （同 messages 引用全树共享，O(1) 命中；undefined 走共享空常量）
   const derivs = useMemo(() => sessionDerivations(sessionMessages), [sessionMessages]);
   const cycleIndex = derivs.cycleIndex;
-  const chainCycleNoMap = derivs.chainCycleNoMap;
   const streamTaskIdMap = derivs.streamTaskIdMap;
   // 未闭合周期（§7.4 waiting 的链集）：单会话至多一个 open 周期（写入端保证）；
   // 异常多开取号最大者。anchorAt = 锚点行落库时刻（AL-R32 的组周期交集判定）
@@ -226,19 +316,6 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
     return found;
   }, [cycleIndex]);
   const rolledStreamIds = derivs.rolledStreamIds;
-
-  // 回执行名解析三源（段反查 / 任务行 / 成员表）
-  const agentNameByInstance = useAgentNameByInstance();
-  const allTasks = useTaskStore((s) => s.tasks);
-  const taskById = useMemo(() => {
-    const map = new Map<string, TaskRow>();
-    for (const t of allTasks) map.set(t.id, t);
-    return map;
-  }, [allTasks]);
-  const segmentByTaskId = useMemo(
-    () => dispatchSegmentByTaskIdCached(sessionMessages),
-    [sessionMessages],
-  );
 
   // 组内行流引用（判空 / 组态判定共用）。key 门控覆盖判空谓词全部输入
   // （status/error 布尔/三段长度）——输入不变 selector 返回同串，streams 非响应
@@ -260,7 +337,8 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
     [agentRows, blankKey],
   );
 
-  // §7.7：整组只有空行 → 不渲染该组（无外框、无头部）
+  // §7.7：整组只有空行 → 组行全部不渲染（无外框、无头部——回执行不参与判定，
+  // 与改前 agentRows.every 口径一致）
   const allBlank = agentRows.every((m, i) => isBlankAgentRow(m, rowStreams[i]));
 
   // 链状态门控 key（R-4）：覆盖「锚点 taskIds ∪ 组内派发段命中的链 id」——
@@ -447,121 +525,96 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
     aggregate.total > 0
       ? `处理中 · ${countText}` + (aggregate.inFlight > 0 ? ` · ${aggregate.inFlight} 个子任务在途` : '')
       : '处理中';
+
+  return { allBlank, runState, endedStatus, continuedLabel, streamingLabel, groupBody, aggregate, lastAgentRow, lastStream };
+}
+
+/**
+ * 组级状态行（§7.4，整组一条——随组末行渲染）+ 一份动作簇（复制取整组正文）。
+ * 输入全部来自 useReplyGroupDerivations（末行组件跑一次的组态派生）。
+ */
+export function GroupStatusRow({ derivs }: { derivs: ReplyGroupDerivations }): JSX.Element {
+  const { runState, endedStatus, continuedLabel, streamingLabel, groupBody, aggregate, lastAgentRow, lastStream } = derivs;
   const EndedStatusIcon = STATUS_ICON[endedStatus];
 
-  if (allBlank) return <></>;
-
   return (
-    <MessageFrame
-      sender={sender}
-      isSelf={false}
-      senderName={senderName}
-      testId="reply-group-box"
-      bubbleClassName="group bg-surface-2 text-primary border border-subtle"
-      maxWidthPct={90}
-      fillWidth
-      timestamp={firstMessage.createdAt}
+    <div
+      className="mt-2 flex flex-col gap-1 border-t border-subtle pt-1.5 text-[11px]"
+      data-testid="reply-group-status"
     >
-      {/* 组内逐行：回执行 → ReceiptRow（锚点容器带上 12px 下 8px 外边距——AL-R28
-          由容器落实，不改 ReceiptRow 自己的样式）；agent 行 → GroupAgentRow。
-          锚点 `msg-<id>` 逐行保留（§7.9）；框内不画任何分隔线 */}
-      {messages.map((m) =>
-        isReceiptRow(m) ? (
-          <div key={m.id} id={`msg-${m.id}`} className="mt-3 mb-2">
-            <ReceiptRow
-              message={m}
-              name={resolveReceiptAgentName(m, segmentByTaskId, agentNameByInstance, taskById)}
-              cycleNo={m.taskId !== null ? (chainCycleNoMap.get(m.taskId) ?? null) : null}
-            />
-          </div>
-        ) : (
-          <GroupAgentRow
-            key={m.id}
-            message={m}
-            showInlineError={lastAgentRow === undefined || m.id !== lastAgentRow.id}
-          />
-        ),
-      )}
-
-      {/* 组级状态行（§7.4，整组一条）+ 一份动作簇（复制取整组正文） */}
-      <div
-        className="mt-2 flex flex-col gap-1 border-t border-subtle pt-1.5 text-[11px]"
-        data-testid="reply-group-status"
-      >
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          {runState.kind === 'streaming' && (
-            <span
-              className={cn('inline-flex h-5 items-center gap-1 rounded px-2 font-medium', STATUS_TONE.streaming)}
-            >
-              <Loader2 size={11} strokeWidth={1.75} aria-hidden className="animate-spin" />
-              {streamingLabel}
-            </span>
-          )}
-          {runState.kind === 'waiting' && (
-            <>
-              {/* 等待徽章：warning 淡底 + Hourglass（§7.4；引徽章同源常量） */}
-              <span
-                className={cn(
-                  'inline-flex h-5 items-center gap-1 rounded px-2 font-medium',
-                  BADGE_TONE_CLASSES.warning,
-                )}
-              >
-                <Hourglass size={11} strokeWidth={1.75} aria-hidden />
-                等待 {runState.inFlight} 个子 agent 返回
-              </span>
-              <span className="text-tertiary">结果到了主 agent 会自动接着回复</span>
-              {lastAgentRow !== undefined && (
-                <BubbleToolbar
-                  message={lastAgentRow}
-                  canUndo={endedStatus !== 'aborted'}
-                  copyText={groupBody}
-                />
-              )}
-            </>
-          )}
-          {runState.kind === 'ended' && (
-            <>
-              <span
-                className={cn(
-                  'inline-flex h-5 items-center gap-1 rounded px-2 font-medium',
-                  continuedLabel ? BADGE_TONE_CLASSES.neutral : STATUS_TONE[endedStatus],
-                )}
-              >
-                {continuedLabel ? (
-                  <Hourglass size={11} strokeWidth={1.75} aria-hidden />
-                ) : (
-                  <EndedStatusIcon size={11} strokeWidth={1.75} aria-hidden />
-                )}
-                {continuedLabel ? CONTINUED_LABEL : STATUS_TEXT[endedStatus]}
-              </span>
-              {/* §7.4 终态摘要：聚合计数不随流式结束消失（断开衔接覆盖时不再
-                  叠加「已结束」语义的计数行） */}
-              {!continuedLabel && aggregate.total > 0 && (
-                <span className="text-tertiary">
-                  工具 {aggregate.own} 次{aggregate.sub > 0 ? `（含子链 ${aggregate.sub}）` : ''}
-                </span>
-              )}
-              {lastAgentRow !== undefined && (
-                <BubbleToolbar
-                  message={lastAgentRow}
-                  canUndo={endedStatus !== 'aborted'}
-                  copyText={groupBody}
-                />
-              )}
-            </>
-          )}
-        </div>
-        {/* 软续期卡：末行待续期时挂（错误框与卡片互斥——同 StreamStatusRow 口径） */}
-        {runState.kind === 'ended' && endedStatus === 'awaiting_renewal' && lastAgentRow !== undefined && (
-          <BudgetRenewalCard
-            sessionId={lastAgentRow.sessionId}
-            toolCallsUsed={lastStream?.toolCalls.length ?? 0}
-          />
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        {runState.kind === 'streaming' && (
+          <span
+            className={cn('inline-flex h-5 items-center gap-1 rounded px-2 font-medium', STATUS_TONE.streaming)}
+          >
+            <Loader2 size={11} strokeWidth={1.75} aria-hidden className="animate-spin" />
+            {streamingLabel}
+          </span>
         )}
-        {runState.kind === 'ended' && lastStream?.error && endedStatus !== 'awaiting_renewal' && (
-          <StreamErrorBox error={lastStream.error} />
+        {runState.kind === 'waiting' && (
+          <>
+            {/* 等待徽章：warning 淡底 + Hourglass（§7.4；引徽章同源常量） */}
+            <span
+              className={cn(
+                'inline-flex h-5 items-center gap-1 rounded px-2 font-medium',
+                BADGE_TONE_CLASSES.warning,
+              )}
+            >
+              <Hourglass size={11} strokeWidth={1.75} aria-hidden />
+              等待 {runState.inFlight} 个子 agent 返回
+            </span>
+            <span className="text-tertiary">结果到了主 agent 会自动接着回复</span>
+            {lastAgentRow !== undefined && (
+              <BubbleToolbar
+                message={lastAgentRow}
+                canUndo={endedStatus !== 'aborted'}
+                copyText={groupBody}
+              />
+            )}
+          </>
+        )}
+        {runState.kind === 'ended' && (
+          <>
+            <span
+              className={cn(
+                'inline-flex h-5 items-center gap-1 rounded px-2 font-medium',
+                continuedLabel ? BADGE_TONE_CLASSES.neutral : STATUS_TONE[endedStatus],
+              )}
+            >
+              {continuedLabel ? (
+                <Hourglass size={11} strokeWidth={1.75} aria-hidden />
+              ) : (
+                <EndedStatusIcon size={11} strokeWidth={1.75} aria-hidden />
+              )}
+              {continuedLabel ? CONTINUED_LABEL : STATUS_TEXT[endedStatus]}
+            </span>
+            {/* §7.4 终态摘要：聚合计数不随流式结束消失（断开衔接覆盖时不再
+                叠加「已结束」语义的计数行） */}
+            {!continuedLabel && aggregate.total > 0 && (
+              <span className="text-tertiary">
+                工具 {aggregate.own} 次{aggregate.sub > 0 ? `（含子链 ${aggregate.sub}）` : ''}
+              </span>
+            )}
+            {lastAgentRow !== undefined && (
+              <BubbleToolbar
+                message={lastAgentRow}
+                canUndo={endedStatus !== 'aborted'}
+                copyText={groupBody}
+              />
+            )}
+          </>
         )}
       </div>
-    </MessageFrame>
+      {/* 软续期卡：末行待续期时挂（错误框与卡片互斥——同 StreamStatusRow 口径） */}
+      {runState.kind === 'ended' && endedStatus === 'awaiting_renewal' && lastAgentRow !== undefined && (
+        <BudgetRenewalCard
+          sessionId={lastAgentRow.sessionId}
+          toolCallsUsed={lastStream?.toolCalls.length ?? 0}
+        />
+      )}
+      {runState.kind === 'ended' && lastStream?.error && endedStatus !== 'awaiting_renewal' && (
+        <StreamErrorBox error={lastStream.error} />
+      )}
+    </div>
   );
 }

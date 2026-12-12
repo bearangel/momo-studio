@@ -120,7 +120,7 @@ describe('MessageList 流式生成自动贴底（v2.2 修复）', () => {
     });
 
     // L22（Task 13，可选补锁）：贴底断言之外，直接观察组内行的真实渲染——
-    // 本文件的 MessageBubble 桩只覆盖独立行，agent 行走真实 AgentReplyGroup；
+    // 本文件的 MessageBubble 桩只覆盖独立行，agent 行走真实 AgentReplyRow；
     // 其组级状态行由真实流聚合驱动（text_delta 到达 → streaming → 「处理中」）。
     // 「组内行渲染 / 分组本身」回归（行被桩接管、不再成组）时贴底断言照旧绿，
     // 本断言红

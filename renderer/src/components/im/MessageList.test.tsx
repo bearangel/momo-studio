@@ -993,13 +993,20 @@ describe('MessageList 回复组呈现（Task 11）', () => {
       makeMsg({ id: 'a2', sender: 'agent-x', body: '第二段回应' }),
     ]);
     expect(boxOf()).toBe(1);
-    const text = document.querySelector('[data-testid="reply-group-box"]')!.textContent!;
+    // 行级渲染后组框拆为片段：保原序断言移到 flat 行序（flat 序 = 原组内序）
+    const text = document.body.textContent!;
     expect(text.indexOf('第一段回应')).toBeLessThan(text.indexOf('已返回'));
     expect(text.indexOf('已返回')).toBeLessThan(text.indexOf('第二段回应'));
     // 回执行组件在场（不再是通用系统卡）
     expect(screen.getByText('已返回')).toBeInTheDocument();
-    // 锚点逐行保留
+    // 锚点逐行保留（行级化后锚点在行容器上）
     expect(document.getElementById('msg-r1')).not.toBeNull();
+    // 行级渲染结构（Task 5）：3 个行容器、组边界锚在、状态行随末行
+    const rowEls = document.querySelectorAll('[data-ml-row]');
+    expect(rowEls).toHaveLength(3);
+    expect(rowEls[0]!.hasAttribute('data-group-first')).toBe(true);
+    expect(rowEls[2]!.hasAttribute('data-group-last')).toBe(true);
+    expect(rowEls[2]!.contains(document.querySelector('[data-testid="reply-group-status"]')!)).toBe(true);
   });
 
   it('用户消息断开外框（前后 agent 行分属两组）', () => {
@@ -1051,7 +1058,7 @@ describe('MessageList 回复组呈现（Task 11）', () => {
       { callId: 'd1', toolName: 'dispatch:研究员', subStreamSessionId: 'ss-1', subAgentName: '研究员', task: '', status: 'dispatched' as const },
       { callId: 'd2', toolName: 'dispatch:码农', subStreamSessionId: 'ss-2', subAgentName: '码农', task: '', status: 'dispatched' as const },
     ];
-    // 组内行的流（组渲染走真实 AgentReplyGroup——mock store 经 getState 读流表）。
+    // 组内行的流（组行渲染走真实 AgentReplyRow——mock store 经 getState 读流表）。
     // 1 次工具：流式文案的计数段要求族计数 > 0（既有文案规则），否则降级纯
     // 「处理中」、在途段不出现
     streamState.streams = new Map([
