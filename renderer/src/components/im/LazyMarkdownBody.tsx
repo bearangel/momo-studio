@@ -1,0 +1,52 @@
+// renderer/src/components/im/LazyMarkdownBody.tsx
+//
+// A3 Markdown 视口懒渲染（spec 2026-12-13 §2.4 A3；原 P1 设计 §3.3 逐字
+// 沿用）：未见 → 纯文本降级（whitespace-pre-wrap，无链接/加粗等富格式——
+// 滚入视口自愈）；共享 IntersectionObserver（lib/lazy-observe 模块级单例）
+// 首次命中 → 升级 MarkdownBody 且不降级；「已见」键模块级 Set 跨重挂不降级
+// （切回场景视口内的段落直接 markdown，视口外纯文本滚入自愈）。
+//
+// 接线面：AgentStreamSegments 的终态 text 段 + GroupAgentRow 静态正文
+// （MessageBubble owner 正文与 ThinkingSection 展开内容不经本组件——任务书
+// 边界）；流式活跃段不经懒渲染（本就 deferHighlight）。
+import { useLazyHydration, __resetLazyObserveForTest } from '../../lib/lazy-observe';
+import { MarkdownBody } from './MarkdownBody';
+
+/** 已见键登记（AgentStreamSegments 段级 `${message.id}:seg:${idx}` / 组静态正文 message.id） */
+const seenMarkdownKeys = new Set<string>();
+
+interface Props {
+  /** 水合身份键（跨重挂不降级的「已见」键） */
+  cacheKey: string;
+  /** markdown 正文（纯文本降级期间按原文呈现） */
+  children: string;
+  /** 透传 MarkdownBody（升级后生效——流式保护语义不变） */
+  deferHighlight?: boolean;
+}
+
+/**
+ * Markdown 懒渲染：纯文本 → 视口命中升级 MarkdownBody → 单向不回退。
+ * 纯文本降级是 markdown 解析成本的转嫁（挂载期只付文本排版），代价是降级
+ * 期间无富格式（spec 已知取舍：滚入自愈）。
+ */
+export function LazyMarkdownBody({ cacheKey, children, deferHighlight }: Props): JSX.Element {
+  const { hydrated, placeholderRef } = useLazyHydration(cacheKey, seenMarkdownKeys);
+  if (hydrated) {
+    return <MarkdownBody deferHighlight={deferHighlight}>{children}</MarkdownBody>;
+  }
+  return (
+    <div
+      ref={placeholderRef}
+      data-testid="lazy-md-plain"
+      className="whitespace-pre-wrap break-words text-primary"
+    >
+      {children}
+    </div>
+  );
+}
+
+/** 测试复位：清空已见键 + 丢弃共享观察（生产零调用） */
+export function __resetLazyMarkdownForTest(): void {
+  seenMarkdownKeys.clear();
+  __resetLazyObserveForTest();
+}

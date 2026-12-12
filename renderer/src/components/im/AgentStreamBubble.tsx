@@ -35,6 +35,10 @@
 // 时间线虚拟化 A2（spec 2026-12-13 §2.4）：AgentStreamSegments 挂巨型回复折叠——
 //   终态渲染段超 150 只挂尾部 100 段 + SegmentFoldBar；流中恒不折、展开单向跨
 //   重挂保持、纯渲染层（store 零触碰）；段 key 改 baseIndex + i 全量稳定索引
+// 时间线虚拟化 B + A3（spec 2026-12-13 §2.4，Task 9）：展开揭出的头部段落经
+//   LazySegment 占位 → 共享 IO 命中视口才水合（折叠态尾部 100 段与流中/未折叠
+//   消息不包裹——尾部段折→展按 key 复用保 DOM 身份）；text 段换 LazyMarkdownBody
+//   （纯文本降级 → 视口升级不降级；流式活跃段仍 MarkdownBody deferHighlight）
 import { useMemo, useState } from 'react';
 import { Hourglass, CircleCheck, CircleX, CircleSlash, Loader2, PauseCircle } from 'lucide-react';
 import { cn } from '../../lib/cn';
@@ -59,7 +63,10 @@ import { BudgetRenewalCard } from './BudgetRenewalCard';
 import type { StreamSegment } from '../../stores/stream.store';
 import type { AggregatedDispatch, AggregatedStream } from '../../lib/stream-aggregator';
 import { groupToolSegments } from '../../lib/group-tool-segments';
-import { foldPlan, expandSegmentFold } from '../../lib/segment-fold';
+import type { RenderSegment } from '../../lib/group-tool-segments';
+import { foldPlan, expandSegmentFold, isSegmentFoldExpanded, FOLD_TAIL } from '../../lib/segment-fold';
+import { LazySegment } from './LazySegment';
+import { LazyMarkdownBody } from './LazyMarkdownBody';
 import {
   deriveEntryState,
   isChainInFlight,
@@ -227,74 +234,108 @@ export function AgentStreamSegments({ stream, message, isStreaming }: {
   const baseIndex = plan.folded ? plan.renderFrom : 0;
   const visibleSegments = plan.folded ? renderSegments.slice(plan.renderFrom) : renderSegments;
 
+  // ── B 段级懒水合（spec 2026-12-13 §2.4）──
+  // 展开态（模块 Set 命中）下、展开揭出的**头部**段落（idx < 边界）经
+  // LazySegment 占位 → 共享 IO 命中视口才水合、已见键跨重挂不降级；尾部
+  // FOLD_TAIL 段两态都直渲——折叠态直渲的延续（baseIndex 稳定 key 令折→展
+  // 按 key 复用保 DOM 身份，Task 8 设计意图）；流中与从未折叠的消息不包裹
+  // （流式活跃段本就不走懒路径）。边界恒 ≤ 段数 - FOLD_TAIL：展开态段数 >
+  // FOLD_THRESHOLD > FOLD_TAIL，Math.max 只是防御性下限。
+  const lazyWrap = !plan.folded && isSegmentFoldExpanded(message.id);
+  const lazyBoundary = lazyWrap ? Math.max(0, renderSegments.length - FOLD_TAIL) : 0;
+
+  /**
+   * 单段渲染（Task 9 自 map 提出以便统一包占位）：五类段落与改前逐字一致，
+   * 唯二变化——text 段的 MarkdownBody 换 LazyMarkdownBody（流式活跃段除外：
+   * 它本就 deferHighlight，不走懒路径）；外层按 lazyBoundary 包 LazySegment。
+   */
+  const renderSeg = (seg: RenderSegment, idx: number, isLastSegment: boolean): JSX.Element => {
+    switch (seg.kind) {
+      case 'thinking':
+        return (
+          <ThinkingSection
+            key={`seg-thinking-${idx}`}
+            content={seg.text}
+            isStreaming={isStreaming && isLastSegment}
+            truncated={stream.thinkingTruncated}
+            messageId={message.id}
+            fallbackBody={message.body}
+          />
+        );
+      case 'tool_call':
+        return (
+          <ToolCallChip
+            key={`seg-tool-${seg.callId}-${idx}`}
+            toolName={seg.toolName}
+            args={seg.args}
+            result={seg.result ?? undefined}
+            success={seg.success ?? true}
+            isExecuting={seg.result === null}
+            defaultExpanded={false}
+            resultTruncated={seg.resultTruncated}
+            messageId={message.id}
+          />
+        );
+      case 'dispatch': {
+        // 反查一次、本段复用：taskId（条目状态/链级定位键）→ 周期号（组级定位键）。
+        // 无派发段时 derivs 为 null（短路）——本分支只在有派发段时到达
+        const tid = streamTaskIdMap?.get(seg.subStreamSessionId);
+        return (
+          <DispatchSegment
+            key={`seg-dispatch-${seg.callId}-${idx}`}
+            segment={seg}
+            taskId={tid}
+            cycleNo={tid !== undefined ? (chainCycleNoMap?.get(tid) ?? null) : openCycleNo}
+          />
+        );
+      }
+      case 'context-group':
+        return <ContextGroupChip key={`seg-ctx-${idx}`} group={seg} />;
+      case 'text':
+        return (
+          <div key={`seg-text-${idx}`} style={{ marginBottom: 8 }}>
+            {isStreaming && isLastSegment ? (
+              // 流式活跃段不懒渲染（P1 设计 §3.3 已知取舍原文口径）
+              <MarkdownBody deferHighlight>{seg.text}</MarkdownBody>
+            ) : (
+              <LazyMarkdownBody cacheKey={`${message.id}:seg:${idx}`}>{seg.text}</LazyMarkdownBody>
+            )}
+            {isStreaming && isLastSegment && (
+              <span
+                aria-label="流式光标"
+                className="bg-accent-500"
+                style={{
+                  display: 'inline-block',
+                  width: 2,
+                  height: 14,
+                  marginLeft: 2,
+                  verticalAlign: 'text-bottom',
+                  animation: 'momo-stream-blink 1s infinite',
+                }}
+              />
+            )}
+          </div>
+        );
+    }
+  };
+
   return (
     <>
       {stream.todos.length > 0 && <TodoSection todos={stream.todos} isStreaming={isStreaming} />}
       {plan.folded && <SegmentFoldBar hiddenCount={plan.hiddenCount} onExpand={onExpand} />}
       {visibleSegments.map((seg, i) => {
+        const idx = baseIndex + i;
         const isLastSegment = i === visibleSegments.length - 1;
-        switch (seg.kind) {
-          case 'thinking':
-            return (
-              <ThinkingSection
-                key={`seg-thinking-${baseIndex + i}`}
-                content={seg.text}
-                isStreaming={isStreaming && isLastSegment}
-                truncated={stream.thinkingTruncated}
-                messageId={message.id}
-                fallbackBody={message.body}
-              />
-            );
-          case 'tool_call':
-            return (
-              <ToolCallChip
-                key={`seg-tool-${seg.callId}-${baseIndex + i}`}
-                toolName={seg.toolName}
-                args={seg.args}
-                result={seg.result ?? undefined}
-                success={seg.success ?? true}
-                isExecuting={seg.result === null}
-                defaultExpanded={false}
-                resultTruncated={seg.resultTruncated}
-                messageId={message.id}
-              />
-            );
-          case 'dispatch': {
-            // 反查一次、本段复用：taskId（条目状态/链级定位键）→ 周期号（组级定位键）。
-            // 无派发段时 derivs 为 null（短路）——本分支只在有派发段时到达
-            const tid = streamTaskIdMap?.get(seg.subStreamSessionId);
-            return (
-              <DispatchSegment
-                key={`seg-dispatch-${seg.callId}-${baseIndex + i}`}
-                segment={seg}
-                taskId={tid}
-                cycleNo={tid !== undefined ? (chainCycleNoMap?.get(tid) ?? null) : openCycleNo}
-              />
-            );
-          }
-          case 'context-group':
-            return <ContextGroupChip key={`seg-ctx-${baseIndex + i}`} group={seg} />;
-          case 'text':
-            return (
-              <div key={`seg-text-${baseIndex + i}`} style={{ marginBottom: 8 }}>
-                <MarkdownBody deferHighlight={isStreaming && isLastSegment}>{seg.text}</MarkdownBody>
-                {isStreaming && isLastSegment && (
-                  <span
-                    aria-label="流式光标"
-                    className="bg-accent-500"
-                    style={{
-                      display: 'inline-block',
-                      width: 2,
-                      height: 14,
-                      marginLeft: 2,
-                      verticalAlign: 'text-bottom',
-                      animation: 'momo-stream-blink 1s infinite',
-                    }}
-                  />
-                )}
-              </div>
-            );
-        }
+        const segEl = renderSeg(seg, idx, isLastSegment);
+        // 展开揭出的头部段落包占位（水合前 ~30px、命中后原样渲染）；尾部与
+        // 非展开态直渲（key 不变——与占位路径互斥，DOM 身份锁锚定的路径）
+        return idx < lazyBoundary ? (
+          <LazySegment key={`seg-lazy-${idx}`} cacheKey={`${message.id}:seg:${idx}`}>
+            {segEl}
+          </LazySegment>
+        ) : (
+          segEl
+        );
       })}
       <style>{`@keyframes momo-stream-blink{0%,50%{opacity:1}51%,100%{opacity:0}}`}</style>
     </>

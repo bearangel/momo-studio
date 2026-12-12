@@ -10,6 +10,7 @@
 import ReactMarkdown from 'react-markdown';
 import type { Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { memo } from 'react';
 import type { AnchorHTMLAttributes, MouseEvent, ReactNode } from 'react';
 import type { Element } from 'hast';
 import { CodeBlock } from './CodeBlock';
@@ -65,7 +66,13 @@ interface Props {
   deferHighlight?: boolean;
 }
 
-export function MarkdownBody({ children, deferHighlight }: Props) {
+/**
+ * A3 Markdown 减负第一层（spec 2026-12-13 §2.4 A3；原 P1 设计 §3.3 逐字
+ * 沿用）：React.memo——props 均原始值（content 字符串 + deferHighlight 布尔），
+ * 同内容重渲染不再重复 parse。防重渲染不防重挂（重挂的懒水合归
+ * LazyMarkdownBody）。命名导出保持——全部既有调用点与测试 mock 不改。
+ */
+export const MarkdownBody = memo(function MarkdownBody({ children, deferHighlight }: Props) {
   const components: Components = {
     a: SafeAnchor,
     pre: ({ node }) => {
@@ -86,4 +93,4 @@ export function MarkdownBody({ children, deferHighlight }: Props) {
       </ReactMarkdown>
     </div>
   );
-}
+});

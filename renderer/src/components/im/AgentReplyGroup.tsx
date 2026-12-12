@@ -28,7 +28,7 @@
 // 头像、名字、时间取首行（框外左上、整组一次）；外框 1px border-subtle、圆角
 // 8px、内边距上下 8px 左右 12px、底色 surface-2、列宽 90% 撑满；组内逐行渲
 // 染——回执行 → ReceiptRow（上下外边距 AL-R28：上 12px 下 8px，由锚点容器落
-// 实）、agent 行有流内容 → AgentStreamSegments、只有正文 → MarkdownBody、空行
+// 实）、agent 行有流内容 → AgentStreamSegments、只有正文 → LazyMarkdownBody、空行
 // → 不渲染；末行带组级状态行（§7.4 三态 + continuedBelow 断开衔接文案）与一
 // 份 BubbleToolbar（复制取整组正文）。框内不画任何分隔线。
 //
@@ -63,7 +63,7 @@ import { useStreamStore } from '../../stores/stream.store';
 import { useTaskStore } from '../../stores/task.store';
 import { useLaneStore } from '../../stores/lane.store';
 import { useAgentNameByInstance } from '../../lib/useBotNames';
-import { MarkdownBody } from './MarkdownBody';
+import { LazyMarkdownBody } from './LazyMarkdownBody';
 import { BubbleToolbar } from './BubbleToolbar';
 import { BudgetRenewalCard } from './BudgetRenewalCard';
 import { ChangesChip } from './ChangesChip';
@@ -161,7 +161,7 @@ export function resolveReceiptAgentName(
 
 /**
  * 组内单个 agent 行（自订阅该行流，50ms flush 只重渲染自己——不拖整组）：
- * 有流内容 → AgentStreamSegments；只有正文 → MarkdownBody；空行 → 不渲染
+ * 有流内容 → AgentStreamSegments；只有正文 → LazyMarkdownBody（A3 懒渲染）；空行 → 不渲染
  * （§7.7 空回合行不渲染占位）。memo（I3）：props（message / showInlineError）
  * 在行级化后引用依旧稳定——流式增量批次只重渲染输出中的行，已结束行（及其
  * Markdown 解析）零跟随。
@@ -198,7 +198,11 @@ export const GroupAgentRow = memo(function GroupAgentRow({ message, showInlineEr
           )}
         </>
       ) : (
-        message.body.trim() !== '' && <MarkdownBody>{message.body}</MarkdownBody>
+        // 静态正文走 A3 懒渲染（spec 2026-12-13 §2.4 A3）：纯文本降级 → 视口命中
+        // 升级 MarkdownBody 不降级；cacheKey = message.id（跨重挂保持）
+        message.body.trim() !== '' && (
+          <LazyMarkdownBody cacheKey={message.id}>{message.body}</LazyMarkdownBody>
+        )
       )}
     </div>
   );

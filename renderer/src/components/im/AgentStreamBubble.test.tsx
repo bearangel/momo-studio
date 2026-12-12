@@ -27,6 +27,8 @@ import { useTaskStore } from '../../stores/task.store';
 import { useLaneStore } from '../../stores/lane.store';
 import { useRunPanelStore } from '../../stores/run-panel.store';
 import { __resetSegmentFoldForTest } from '../../lib/segment-fold';
+import { __resetLazySegmentForTest } from './LazySegment';
+import { __resetLazyMarkdownForTest } from './LazyMarkdownBody';
 import { AgentStreamBubble } from './AgentStreamBubble';
 
 const journalListMock = vi.fn().mockResolvedValue([]);
@@ -1105,6 +1107,18 @@ describe('AgentStreamBubble：无关流事件不触发重渲染（P1-1）', () =
 // === A2 巨型回复折叠（spec 2026-12-13 §2.4；P1 计划 Task 3 测试设计沿用）===
 // 折叠点在 AgentStreamSegments（组内行与独立气泡两路共用，单点覆盖）。
 // 夹具用 bash 工具段（非只读工具——不进 context-group 合并，段数即渲染段数）。
+
+/** 造 n 个独立 tool 段（bash；command 携带序号供「尾部切片」断言——A2/B 两个 describe 共用） */
+const mkToolSegs = (n: number): StreamSegment[] =>
+  Array.from({ length: n }, (_, i) => ({
+    kind: 'tool_call' as const,
+    callId: `fc-${i}`,
+    toolName: 'bash',
+    args: { command: `echo ${i}` },
+    result: 'ok',
+    success: true as const,
+  }));
+
 describe('AgentStreamBubble — A2 巨型回复折叠', () => {
   beforeEach(() => {
     useStreamStore.setState({ streams: new Map() });
@@ -1114,17 +1128,6 @@ describe('AgentStreamBubble — A2 巨型回复折叠', () => {
   afterEach(() => {
     __resetSegmentFoldForTest();
   });
-
-  /** 造 n 个独立 tool 段（bash；command 携带序号供「尾部切片」断言） */
-  const mkToolSegs = (n: number): StreamSegment[] =>
-    Array.from({ length: n }, (_, i) => ({
-      kind: 'tool_call' as const,
-      callId: `fc-${i}`,
-      toolName: 'bash',
-      args: { command: `echo ${i}` },
-      result: 'ok',
-      success: true as const,
-    }));
 
   it('终态 200 段 → 折叠为尾部 100 段 + 折叠条（头部段不在 DOM、尾部段在场）', () => {
     render(
@@ -1238,5 +1241,157 @@ describe('AgentStreamBubble — A2 巨型回复折叠', () => {
     const lastChip = screen.getByText('echo 199');
     expect(cursor.compareDocumentPosition(lastChip) & Node.DOCUMENT_POSITION_PRECEDING).toBeTruthy();
     expect(screen.getByText('收尾正文')).toBeInTheDocument();
+  });
+
+  it('折→展 DOM 身份锁：尾部 chip 节点跨展开保持同一节点（Task 8 baseIndex 稳定 key 的复用语义，Task 9 传导）', () => {
+    // 抓折叠态尾部段的 chip DOM 引用 → 展开后断言同一节点仍在文档中。要保住
+    // 该身份，尾部 FOLD_TAIL 段在展开态必须继续直渲（包 LazySegment = 换组件
+    // 类型 = 旧节点卸载——身份即断）；头部揭出段经 LazySegment 不在此锁范围。
+    render(
+      <AgentStreamBubble
+        stream={makeStream({ status: 'done', segments: mkToolSegs(200) })}
+        message={makeMessage()}
+      />,
+    );
+    const tailChip = screen.getByText('echo 150');
+    fireEvent.click(screen.getByRole('button', { name: '已折叠更早 100 段 · 点击展开' }));
+    // 同一 DOM 节点仍在文档中（React 按 key 复用，未卸载重挂）
+    expect(document.contains(tailChip)).toBe(true);
+    expect(screen.getByText('echo 150')).toBe(tailChip);
+    // 对照：头部揭出段是全新挂载（折起时不在 DOM）
+    expect(screen.getByText('echo 0')).not.toBe(tailChip);
+  });
+});
+
+// === B 段级懒水合 + A3 接线（spec 2026-12-13 §2.4 B/A3，Task 9）===
+// 折叠→展开后的行为锁：头部揭出段占位（未命中不水合）、尾部 FOLD_TAIL 段
+// 直渲；text 段换 LazyMarkdownBody（终态纯文本降级、命中升级不降级、流式
+// 活跃段仍 MarkdownBody）。IO 桩纪律（momo-test-rules）：只记录 callback /
+// element、trigger 手动派发——命中时机不由测试伪造为「自动」。
+describe('AgentStreamBubble — B 段级懒水合 + A3 接线', () => {
+  /** IO 桩：记录 callback / options / observed；trigger 手动派发一次回调 */
+  class IntersectionObserverStub {
+    readonly callback: IntersectionObserverCallback;
+    readonly options: IntersectionObserverInit | undefined;
+    readonly observed = new Set<Element>();
+    constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+      this.callback = callback;
+      this.options = options;
+    }
+    observe(el: Element): void {
+      this.observed.add(el);
+    }
+    unobserve(el: Element): void {
+      this.observed.delete(el);
+    }
+    disconnect(): void {
+      this.observed.clear();
+    }
+    trigger(el: Element, isIntersecting = true): void {
+      this.callback(
+        [{ target: el, isIntersecting } as IntersectionObserverEntry],
+        this as unknown as IntersectionObserver,
+      );
+    }
+  }
+
+  /** 本批次创建的全部桩实例（共享单例 + 复位后重建的实例都在内） */
+  let ioInstances: IntersectionObserverStub[] = [];
+
+  beforeEach(() => {
+    ioInstances = [];
+    vi.stubGlobal(
+      'IntersectionObserver',
+      class extends IntersectionObserverStub {
+        constructor(callback: IntersectionObserverCallback, options?: IntersectionObserverInit) {
+          super(callback, options);
+          ioInstances.push(this);
+        }
+      },
+    );
+    useStreamStore.setState({ streams: new Map() });
+    __resetSegmentFoldForTest();
+    __resetLazySegmentForTest();
+    __resetLazyMarkdownForTest();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    __resetSegmentFoldForTest();
+    __resetLazySegmentForTest();
+    __resetLazyMarkdownForTest();
+  });
+
+  /** 触发全部已观察元素的视口命中（展开后的批量水合驱动） */
+  const triggerAll = (): void => {
+    for (const inst of ioInstances) {
+      for (const el of [...inst.observed]) {
+        act(() => {
+          inst.trigger(el);
+        });
+      }
+    }
+  };
+
+  it('展开后头部揭出段挂占位（未命中不水合）、尾部 FOLD_TAIL 段照旧直渲；命中后全量水合', () => {
+    render(
+      <AgentStreamBubble
+        stream={makeStream({ status: 'done', segments: [...mkToolSegs(200), { kind: 'text', text: '**收尾**' }] })}
+        message={makeMessage()}
+      />,
+    );
+    // 折叠态：尾部 100 段直渲（99 工具 + 1 text——Task 8 行为不变）
+    expect(screen.getAllByText('bash')).toHaveLength(99);
+    // 尾部 text 段（终态非活跃）已换 LazyMarkdownBody：纯文本降级在场
+    expect(screen.getByTestId('lazy-md-plain').textContent).toBe('**收尾**');
+    fireEvent.click(screen.getByRole('button', { name: '已折叠更早 101 段 · 点击展开' }));
+    // 展开后：头部 101 段（0..100）经 LazySegment 占位（未命中不水合），
+    // bash 计数不变——展开那一下只多挂 101 个占位 div（卡点 1 的行为面）
+    expect(screen.getAllByTestId('lazy-segment-placeholder')).toHaveLength(101);
+    expect(screen.getAllByText('bash')).toHaveLength(99);
+    expect(screen.queryByText('echo 0')).not.toBeInTheDocument();
+    // 视口命中 → 头部段水合（卡点 1 的完成面）
+    triggerAll();
+    expect(screen.queryAllByTestId('lazy-segment-placeholder')).toHaveLength(0);
+    expect(screen.getAllByText('bash')).toHaveLength(200);
+    expect(screen.getByText('echo 0')).toBeInTheDocument();
+  });
+
+  it('text 段 A3 接线：终态纯文本降级 → 命中升级 markdown 不降级（尾部段同路径）', () => {
+    const { container } = render(
+      <AgentStreamBubble
+        stream={makeStream({ status: 'done', segments: [...mkToolSegs(200), { kind: 'text', text: '**收尾**' }] })}
+        message={makeMessage()}
+      />,
+    );
+    // 降级：原文照排、无 markdown 结构
+    expect(container.querySelector('strong')).toBeNull();
+    expect(screen.getByTestId('lazy-md-plain').textContent).toBe('**收尾**');
+    triggerAll();
+    // 升级：markdown 结构在场、纯文本 div 消失
+    expect(container.querySelector('strong')?.textContent).toBe('收尾');
+    expect(screen.queryByTestId('lazy-md-plain')).not.toBeInTheDocument();
+  });
+
+  it('流式活跃段不懒渲染：末段 text 直接 MarkdownBody（markdown 结构即时在场、无纯文本阶段）', () => {
+    const { container } = render(
+      <AgentStreamBubble
+        stream={makeStream({
+          status: 'streaming',
+          segments: [
+            { kind: 'text', text: '**旧段**' },
+            { kind: 'thinking', text: '正在想' },
+            { kind: 'text', text: '**活跃**' },
+          ],
+        })}
+        message={makeMessage()}
+      />,
+    );
+    // 活跃段（streaming + 末段）不经懒路径：markdown 即时在场
+    expect(container.querySelector('strong')?.textContent).toBe('活跃');
+    // 非活跃的早段 text 走 LazyMarkdownBody：纯文本降级（未触发命中）
+    expect(screen.getByTestId('lazy-md-plain').textContent).toBe('**旧段**');
+    // 未触发任何命中前，活跃段与降级段并存——两路径互不串台
+    expect(container.querySelectorAll('strong')).toHaveLength(1);
   });
 });
