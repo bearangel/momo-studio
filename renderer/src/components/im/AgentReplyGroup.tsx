@@ -59,16 +59,12 @@ import {
   STATUS_TONE,
 } from './AgentStreamBubble';
 import {
-  buildStreamTaskIdMap,
-  collectRolledStreamIds,
   deriveEntryState,
   isChainExecuting,
   isEntryInFlight,
 } from '../../lib/sub-agent-entry';
-import { countFamilyToolCalls } from '../../lib/stream-family';
-import { buildChainCycleNoMap, buildCycleIndex } from '../../lib/cycle-rows';
+import { sessionDerivations, dispatchSegmentByTaskIdCached, familyToolCountsCached } from '../../lib/session-derivations';
 import { isReceiptRow } from '../../lib/receipt-meta';
-import { buildDispatchSegmentByTaskId } from '../../lib/dispatch-segment';
 
 /** 组运行态（§7.4 状态行三态）：streaming 组内有行在输出 / waiting 等子链返回 / ended 已收口 */
 export type GroupRunState =
@@ -207,9 +203,12 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
   // 会话消息全量（周期语境 / 反查表 / 滚动集共用；组内行被 MessageList 收进
   // 组，但会话其余行——锚点行 / 子 agent 行 / roll 行——仍只在这里可见）
   const sessionMessages = useSessionStore((s) => s.messagesBySession.get(firstMessage.sessionId));
-  const cycleIndex = useMemo(() => buildCycleIndex(sessionMessages ?? []), [sessionMessages]);
-  const chainCycleNoMap = useMemo(() => buildChainCycleNoMap(cycleIndex), [cycleIndex]);
-  const streamTaskIdMap = useMemo(() => buildStreamTaskIdMap(sessionMessages ?? []), [sessionMessages]);
+  // A1 会话级共享派生：周期索引 / 链周期号 / 流任务反查 / 滚动集 / 族索引
+  // （同 messages 引用全树共享，O(1) 命中；undefined 走共享空常量）
+  const derivs = useMemo(() => sessionDerivations(sessionMessages), [sessionMessages]);
+  const cycleIndex = derivs.cycleIndex;
+  const chainCycleNoMap = derivs.chainCycleNoMap;
+  const streamTaskIdMap = derivs.streamTaskIdMap;
   // 未闭合周期（§7.4 waiting 的链集）：单会话至多一个 open 周期（写入端保证）；
   // 异常多开取号最大者。anchorAt = 锚点行落库时刻（AL-R32 的组周期交集判定）
   const openCycleEntry = useMemo(() => {
@@ -226,10 +225,7 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
     }
     return found;
   }, [cycleIndex]);
-  const rolledStreamIds = useMemo(
-    () => collectRolledStreamIds(sessionMessages ?? []),
-    [sessionMessages],
-  );
+  const rolledStreamIds = derivs.rolledStreamIds;
 
   // 回执行名解析三源（段反查 / 任务行 / 成员表）
   const agentNameByInstance = useAgentNameByInstance();
@@ -240,7 +236,7 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
     return map;
   }, [allTasks]);
   const segmentByTaskId = useMemo(
-    () => buildDispatchSegmentByTaskId(sessionMessages ?? []),
+    () => dispatchSegmentByTaskIdCached(sessionMessages),
     [sessionMessages],
   );
 
@@ -322,24 +318,28 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
   // R-1：派发段在途走「仍在执行」口径（isDispatchExecuting）。
   // I4：key 覆盖流族各行的工具数——子链流新增工具调用时计数实时跟随。
   // R-5：streamSessionId 为 null 的组内行按消息 id 纳入 key（计数走工具数回落）。
+  // A1 族索引查表：旧实现逐组逐行扫全会话（双重循环）；现按 derivs.familyIndex
+  // 的 base 查表并集去重——序不保证与旧实现一致（消费方 familyCountKey /
+  // 求和只依赖集合，不依赖并集去重后的迭代序）
   const familyRowIds = useMemo(() => {
     const ids: string[] = [];
+    const seen = new Set<string>();
     for (const m of agentRows) {
       if (m.streamSessionId === null) {
-        ids.push(m.id); // 无 ssi 行：本行即计数面（R-5）
+        if (!seen.has(m.id)) {
+          seen.add(m.id);
+          ids.push(m.id); // 无 ssi 行：本行即计数面（R-5）
+        }
         continue;
       }
-      const base = m.streamSessionId.split('#')[0]!;
-      for (const sm of sessionMessages ?? []) {
-        if (sm.segmentOf !== null) continue;
-        const inFamily =
-          (sm.parentStreamSessionId !== null && sm.parentStreamSessionId.split('#')[0] === base) ||
-          (sm.parentStreamSessionId === null && sm.streamSessionId !== null && sm.streamSessionId.split('#')[0] === base);
-        if (inFamily && !ids.includes(sm.id)) ids.push(sm.id);
+      for (const id of derivs.familyIndex.get(m.streamSessionId.split('#')[0]!) ?? []) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        ids.push(id);
       }
     }
     return ids;
-  }, [agentRows, sessionMessages]);
+  }, [agentRows, derivs]);
   const familyCountKey = useStreamStore((s) => {
     let key = '';
     for (const id of familyRowIds) key += `${s.streams.get(id)?.toolCalls.length ?? 0},`;
@@ -362,7 +362,9 @@ export function AgentReplyGroup({ sender, senderName, messages, continuedBelow }
         const base = m.streamSessionId.split('#')[0]!;
         if (!familyBaseDone.has(base)) {
           familyBaseDone.add(base);
-          const fam = countFamilyToolCalls(sessionMessages ?? [], streams, m.streamSessionId);
+          // A1 族计数缓存：按 base 查表（streams 现取，引用即缓存键）；空族
+          // （无任何归属行）miss 时按 {own:0, sub:0} 兜底，与直调空族一致
+          const fam = familyToolCountsCached(sessionMessages, streams).get(base) ?? { own: 0, sub: 0 };
           own += fam.own;
           sub += fam.sub;
         }

@@ -23,8 +23,6 @@ import { EmptyState } from '../ui/EmptyState';
 import { MessageFlashStyle } from '../common/MessageFlash';
 import { isTopLevelMessage, isLaneMilestoneRow } from '../../lib/locate-message';
 import {
-  buildCycleIndex,
-  buildChainCycleNoMap,
   isCycleAnchorRow,
   isCycleSummaryRow,
   parseCycleAnchorBody,
@@ -32,9 +30,8 @@ import {
 } from '../../lib/cycle-rows';
 import { groupTimelineRows, type TimelineItem } from '../../lib/reply-group';
 import { isReceiptRow } from '../../lib/receipt-meta';
-import { collectRolledStreamIds } from '../../lib/sub-agent-entry';
 import { AgentReplyGroup, resolveReceiptAgentName } from './AgentReplyGroup';
-import { buildDispatchSegmentByTaskId } from '../../lib/dispatch-segment';
+import { sessionDerivations, dispatchSegmentByTaskIdCached } from '../../lib/session-derivations';
 import { ReceiptRow } from './ReceiptRow';
 import { isTurnAnchor } from '../../lib/sender';
 import { PendingDispatchBubble } from './PendingDispatchBubble';
@@ -92,10 +89,11 @@ export function MessageList() {
     return map;
   }, [dispatchTasks]);
 
-  // ── 周期语境派生（组件级单源：rows 构造 / 里程碑 chip 双语境共用）──
-  const cycleIndex = useMemo(() => buildCycleIndex(messages ?? []), [messages]);
+  // ── 周期语境派生（A1 会话级共享缓存：同 messages 引用全树共享，O(1) 命中；
+  //    rows 构造 / 里程碑 chip 双语境共用，undefined 走共享空常量）──
+  const derivs = useMemo(() => sessionDerivations(messages), [messages]);
   /** 链 → 所属周期分组号（里程碑 chip「在面板查看」的定位查找表——共享纯函数，与 P3 条目定位同源） */
-  const chainCycleNoByTask = useMemo(() => buildChainCycleNoMap(cycleIndex), [cycleIndex]);
+  const chainCycleNoByTask = derivs.chainCycleNoMap;
   const focusChain = useRunPanelStore((s) => s.focusChain);
 
   /**
@@ -168,12 +166,12 @@ export function MessageList() {
   );
   // row 条目的附加标记查回表（cycleDelivered 只在 owner 行——组条目不含 owner 行）
   const rowById = useMemo(() => new Map(rows.map((row) => [row.message.id, row])), [rows]);
-  // 已滚动基础 ssi 集（continuedBelow 的「末行已断开」判定数据源）
-  const rolledStreamIds = useMemo(() => collectRolledStreamIds(messages ?? []), [messages]);
+  // 已滚动基础 ssi 集（continuedBelow 的「末行已断开」判定数据源；A1 共享派生）
+  const rolledStreamIds = derivs.rolledStreamIds;
   // 回执行名解析（独立回执行 AL-R29；组内回执行名在组组件内解析）
   const agentNameByInstance = useAgentNameByInstance();
   const segmentByTaskId = useMemo(
-    () => buildDispatchSegmentByTaskId(messages ?? []),
+    () => dispatchSegmentByTaskIdCached(messages),
     [messages],
   );
   /**

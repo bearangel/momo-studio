@@ -26,10 +26,10 @@ import { useRunPanelStore } from '../../stores/run-panel.store';
 import { useBotNameMap, useAgentNameByInstance } from '../../lib/useBotNames';
 import { deriveLanePhase } from '../../lib/task-status';
 import { deriveSessionType } from '../../lib/session-type';
-import { buildCycleIndex, type CycleIndexEntry } from '../../lib/cycle-rows';
+import type { CycleIndexEntry } from '../../lib/cycle-rows';
 import { isTopLevelMessage, isLaneMilestoneRow } from '../../lib/locate-message';
 import { isReceiptRow } from '../../lib/receipt-meta';
-import { buildDispatchSegmentByTaskId } from '../../lib/dispatch-segment';
+import { sessionDerivations, dispatchSegmentByTaskIdCached } from '../../lib/session-derivations';
 import { EmptyState } from '../ui/EmptyState';
 import { Switch } from '../ui/Switch';
 import { RunChainCard } from './RunChainCard';
@@ -185,8 +185,9 @@ export function RunPanelBody({ sessionId }: { sessionId: string; workspaceId?: s
   const messages = useSessionStore((s) => s.messagesBySession.get(sessionId));
   const tasks = useTaskStore((s) => s.tasks);
   const laneStatusByTask = useLaneStore((s) => s.laneStatusByTask);
-  // 派发段轻量订阅键：buildDispatchSegmentByTaskId 内部是非响应式 getState 读取，
-  // 段晚到（stream store 在首渲染后 hydrate）时靠这个键触发 useMemo 重算。
+  // 派发段轻量订阅键：dispatchSegmentByTaskIdCached 内部是非响应式 getState
+  // 读取（缓存按 streams 引用失效），段晚到（stream store 在首渲染后 hydrate）
+  // 时靠这个键触发 useMemo 重算——key 仍是重渲染触发器，与缓存互补。
   const dispatchSegmentsKey = useStreamStore((s) => {
     let key = '';
     for (const m of messages ?? []) {
@@ -199,7 +200,7 @@ export function RunPanelBody({ sessionId }: { sessionId: string; workspaceId?: s
   const delegationTaskByTaskId = useMemo(() => {
     if (dispatchSegmentsKey === '') return new Map<string, string>();
     const map = new Map<string, string>();
-    for (const [taskId, d] of buildDispatchSegmentByTaskId(messages ?? [])) {
+    for (const [taskId, d] of dispatchSegmentByTaskIdCached(messages)) {
       if (d.task.length > 0) map.set(taskId, d.task);
     }
     return map;
@@ -215,7 +216,8 @@ export function RunPanelBody({ sessionId }: { sessionId: string; workspaceId?: s
   // UX rev2 ③：链卡头 agent 名解析表（instanceId → agentName）
   const agentNameByInstance = useAgentNameByInstance();
 
-  const cycleIndex = useMemo(() => buildCycleIndex(messages ?? []), [messages]);
+  // A1 会话级共享派生：周期索引 O(1) 命中（同 messages 引用全树共享）
+  const cycleIndex = useMemo(() => sessionDerivations(messages).cycleIndex, [messages]);
   /** 周期分组视图（cycleNo 升序）：最新 open 锚点 = 进行中组，其余 = 历史组 */
   const groups = useMemo<CycleGroupView[]>(() => {
     const list: CycleGroupView[] = [];
