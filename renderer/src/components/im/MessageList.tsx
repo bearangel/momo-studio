@@ -37,10 +37,12 @@
 //      flash；Task 7 的两个锚点消费）
 //
 // 旧机制删除对照（删除前逐条确认有等价新机制）：handleScroll（scrollTop===0
-// 检测 → startReached；近底 120px 判定 → atBottomThreshold + atBottomStateChange）、
+// 检测 → startReached；近底 120px 判定 → atBottomThreshold）、
 // pendingScrollRestore（高度差锚定 → firstItemIndex 内建锚定）、isNearBottomRef
-// （→ atBottomRef，由 atBottomStateChange 维护）、isFirstRender / prevRoomIdRef
-// （→ key 重挂 + initialTopMostItemIndex）、useStreamStore.subscribe 的 rAF 贴底
+// （在底部判定由 Virtuoso 内部维护——followOutput 的 isAtBottom 参数即其输
+// 出；2026-12-13 收口：曾用 atBottomStateChange 回调镜像进 atBottomRef，全
+// 程零读者，删）、isFirstRender / prevRoomIdRef（→ key 重挂 +
+// initialTopMostItemIndex）、useStreamStore.subscribe 的 rAF 贴底
 // effect（→ Virtuoso SIZE_INCREASED 内建路径，见上表第 3 行）。
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { ChevronRight, MessageSquare } from 'lucide-react';
@@ -171,9 +173,6 @@ export function MessageList() {
   const currentUserId = 'owner';
   const botNameByUserId = useBotNameMap();
   const virtuosoRef = useRef<VirtuosoHandle | null>(null);
-  /** 在底部判定（§2.2 第 2 行：agent 追加跟随的门槛）——atBottomStateChange
-   *  维护，接管旧 isNearBottomRef（初始 true 对齐旧值：贴底状态起步） */
-  const atBottomRef = useRef(true);
   /** 无条件贴底位（自己发消息，§2.2 第 1 行末条）——followOutput 消费一次后清 */
   const forceStickyRef = useRef(false);
   /** 末条消息 id（识别「自己发送的消息刚追加」——同旧 prevLastMsgIdRef） */
@@ -327,6 +326,11 @@ export function MessageList() {
   //     （isAtBottom 分支，不打断浏览历史）。
   //     prevLastMsgIdRef 为 null = 首个数据渲染（空会话→首条消息 / 会话切换），
   //     贴底由挂载时的 initialTopMostItemIndex 覆盖，不置位（防残留）。
+  //     边角（Task 6 评审传导，记录不改行为）：新末行若被 rows 构造过滤出
+  //     flatRows（链簿记行 / 周期行等），data 不变 → followOutput 不触发 →
+  //     置位残留，由下一次**可见**数据变化的 followOutput 消费。语义与旧行为
+  //     同向（自己发起的回合终会以贴底收尾），且触发面极窄（被过滤的末行 +
+  //     用户恰在其间上滑 + 后续才有可见追加三者同时成立），不视为缺陷。
   if (lastMsg !== undefined && lastMsg.id !== prevLastMsgIdRef.current) {
     const isFirstData = prevLastMsgIdRef.current === null;
     prevLastMsgIdRef.current = lastMsg.id;
@@ -376,11 +380,6 @@ export function MessageList() {
       void loadOlder(activeSessionId);
     }
   }, [activeSessionId, loadOlder]);
-
-  /** atBottomStateChange（§2.2 第 2 行）：维护「在底部」判定（接管旧 isNearBottomRef） */
-  const onAtBottomStateChange = useCallback((atBottom: boolean) => {
-    atBottomRef.current = atBottom;
-  }, []);
 
   /**
    * 定位桥实现（§2.2 第 6 行；Task 7 的 revealMessage / TaskProgressButton 消费）：
@@ -545,11 +544,15 @@ export function MessageList() {
         }}
         followOutput={followOutput}
         startReached={onStartReached}
-        atBottomStateChange={onAtBottomStateChange}
         atBottomThreshold={AT_BOTTOM_THRESHOLD}
         increaseViewportBy={INCREASE_VIEWPORT_BY}
         components={TIMELINE_COMPONENTS}
-        className="flex-1 min-w-0"
+        // className 落在滚动容器上（dist 源码核实：根组件把剩余 props 透传给
+        // Scroller）。overflow-x-hidden 对齐旧滚动容器（Task 6 前的
+        // `flex-1 overflow-y-auto overflow-x-hidden py-4`）——宽内容（超宽代码
+        // 块 / 长不可断行串）不撑出横向滚动条；overflow-y 由 Virtuoso 内联
+        // style 给（auto），横轴交给我们。
+        className="flex-1 min-w-0 overflow-x-hidden"
       />
     </>
   );

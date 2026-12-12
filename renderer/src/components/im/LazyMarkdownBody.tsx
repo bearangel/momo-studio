@@ -38,7 +38,10 @@ export function LazyMarkdownBody({ cacheKey, children, deferHighlight }: Props):
     <div
       ref={placeholderRef}
       data-testid="lazy-md-plain"
-      className="whitespace-pre-wrap break-words text-primary"
+      // overflow-hidden + min-w-0 与升级后 md-body 的裁剪类对齐（Task 9 评审
+      // 传导 → Task 10 落）：长不可断行内容（超宽代码 / 长串）在降级期与升级
+      // 后宽度行为一致，消除升级那一帧的宽度差闪动
+      className="overflow-hidden min-w-0 whitespace-pre-wrap break-words text-primary"
     >
       {children}
     </div>

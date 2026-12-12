@@ -64,7 +64,7 @@ import type { StreamSegment } from '../../stores/stream.store';
 import type { AggregatedDispatch, AggregatedStream } from '../../lib/stream-aggregator';
 import { groupToolSegments } from '../../lib/group-tool-segments';
 import type { RenderSegment } from '../../lib/group-tool-segments';
-import { foldPlan, expandSegmentFold, isSegmentFoldExpanded, FOLD_TAIL } from '../../lib/segment-fold';
+import { foldPlan, foldTailFrom, expandSegmentFold, isSegmentFoldExpanded } from '../../lib/segment-fold';
 import { LazySegment } from './LazySegment';
 import { LazyMarkdownBody } from './LazyMarkdownBody';
 import {
@@ -239,10 +239,10 @@ export function AgentStreamSegments({ stream, message, isStreaming }: {
   // LazySegment 占位 → 共享 IO 命中视口才水合、已见键跨重挂不降级；尾部
   // FOLD_TAIL 段两态都直渲——折叠态直渲的延续（baseIndex 稳定 key 令折→展
   // 按 key 复用保 DOM 身份，Task 8 设计意图）；流中与从未折叠的消息不包裹
-  // （流式活跃段本就不走懒路径）。边界恒 ≤ 段数 - FOLD_TAIL：展开态段数 >
-  // FOLD_THRESHOLD > FOLD_TAIL，Math.max 只是防御性下限。
+  // （流式活跃段本就不走懒路径）。边界 = 折叠 renderFrom 的同式单源
+  // （foldTailFrom——两处同不变量一份计算，Task 9 评审传导）。
   const lazyWrap = !plan.folded && isSegmentFoldExpanded(message.id);
-  const lazyBoundary = lazyWrap ? Math.max(0, renderSegments.length - FOLD_TAIL) : 0;
+  const lazyBoundary = lazyWrap ? foldTailFrom(renderSegments.length) : 0;
 
   /**
    * 单段渲染（Task 9 自 map 提出以便统一包占位）：五类段落与改前逐字一致，

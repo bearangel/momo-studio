@@ -37,7 +37,7 @@ const NOT_FOLDED: FoldPlan = Object.freeze({ folded: false, hiddenCount: 0, rend
  * 1. 流中恒不折（阈值翻转抖动防护）
  * 2. 渲染段数 ≤ FOLD_THRESHOLD 不折（150 不折、151 折）
  * 3. 已展开（模块 Set 命中）不折——展开单向
- * 4. 其余折叠：只挂尾部 FOLD_TAIL 段（hiddenCount = renderFrom = 段数 − 尾长）
+ * 4. 其余折叠：只挂尾部 FOLD_TAIL 段（renderFrom = foldTailFrom，单源）
  */
 export function foldPlan(
   segmentCount: number,
@@ -47,8 +47,19 @@ export function foldPlan(
   if (isStreaming) return NOT_FOLDED;
   if (segmentCount <= FOLD_THRESHOLD) return NOT_FOLDED;
   if (expandedMessageIds.has(messageId)) return NOT_FOLDED;
-  const renderFrom = Math.max(0, segmentCount - FOLD_TAIL);
+  const renderFrom = foldTailFrom(segmentCount);
   return { folded: true, hiddenCount: renderFrom, renderFrom };
+}
+
+/**
+ * 尾部切片起始下标的单一计算源（Task 9 评审传导 → Task 10 落）：折叠的
+ * renderFrom 与懒水合的 lazyBoundary 是**同一不变量的两份计算**（尾部
+ * FOLD_TAIL 段在全量 renderSegments 中的起点），各写一份会漂移（改
+ * FOLD_TAIL 漏改另一处即静默错切）。展开态段数 > FOLD_THRESHOLD >
+ * FOLD_TAIL，Math.max(0, …) 只是防御性下限（正常路径不生效）。
+ */
+export function foldTailFrom(segmentCount: number): number {
+  return Math.max(0, segmentCount - FOLD_TAIL);
 }
 
 /** 该消息的折叠是否已展开（跨重挂保持的查询口） */

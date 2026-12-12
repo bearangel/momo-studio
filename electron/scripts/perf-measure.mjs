@@ -4,12 +4,12 @@
 // 虚拟化专项扩展——spec 2026-12-13 §2.5：LABELS 增 pre-c/post-c、报告输出
 // DOM 行数双计数、超时按 2500 行量级放宽）。
 //
-// 用法：node scripts/perf-measure.mjs --label baseline|a1|a2|a3|final|pre-c|post-c [--user-data-dir <dir>]
+// 用法：node scripts/perf-measure.mjs --label baseline|a1|a2|a3|final|pre-c|post-c|post-c-final|post-c-300 [--user-data-dir <dir>]
 //   缺省隔离目录 = 仓库根 .omo/tmp/perf-fixture（须先跑 perf-seed.mjs 种子；
 //   2500 行夹具下 prep 与未虚拟化渲染都慢，超时/静置常量已按量级放宽，见
 //   CDP_TIMEOUT_MS / AWAY_SETTLE_MS / ACTION_SETTLE_MS）。
 //   产物落 .omo/qa-reports/<label 对应目录>/<label>.json 与 <label>.md
-//   （pre-c/post-c → 2026-12-13-timeline-virtualization；旧 label 维持 P1 目录；
+//   （pre-c / post-c 系 → 2026-12-13-timeline-virtualization；旧 label 维持 P1 目录；
 //   gitignored，不提交）。
 //   报告含 DOM 行数计数（附录 A · C4a 锁口径）：pre-c 数 `[id^="msg-"]`（全部
 //   顶层行锚点，未虚拟化 = 全量挂载）、post-c 数 `[data-ml-row]`（虚拟化行容器，
@@ -57,7 +57,7 @@ const argValue = (name) => {
   const i = argv.indexOf(name);
   return i >= 0 && i + 1 < argv.length ? argv[i + 1] : undefined;
 };
-const LABELS = ['baseline', 'a1', 'a2', 'a3', 'final', 'pre-c', 'post-c'];
+const LABELS = ['baseline', 'a1', 'a2', 'a3', 'final', 'pre-c', 'post-c', 'post-c-final', 'post-c-300'];
 const label = argValue('--label');
 if (!LABELS.includes(label)) {
   console.error(`用法：node scripts/perf-measure.mjs --label <${LABELS.join('|')}> [--user-data-dir <dir>]`);
@@ -68,13 +68,17 @@ const userDir = path.resolve(
   repoRoot,
   argValue('--user-data-dir') ?? path.join('.omo', 'tmp', 'perf-fixture'),
 );
-// 报告目录随 label 走：pre-c / post-c 落时间线虚拟化专项目录（spec 2026-12-13
-// §2.5），旧 label 维持 P1 目录（历史复测可比）
+// 报告目录随 label 走：pre-c / post-c 系落时间线虚拟化专项目录（spec 2026-12-13
+// §2.5），旧 label 维持 P1 目录（历史复测可比）。post-c-final（Task 10 终测）
+// 与 post-c-300（300 行量级对照——行数 8 倍成本不涨的 O(视口) 直接证明）是
+// Task 3 裁定「后缀文件名保多轮双值」的落地：不覆盖中途趋势数字。
 const reportDir = path.join(
   repoRoot,
   '.omo',
   'qa-reports',
-  label === 'pre-c' || label === 'post-c' ? '2026-12-13-timeline-virtualization' : '2026-12-12-session-render-perf',
+  label.startsWith('pre-c') || label.startsWith('post-c')
+    ? '2026-12-13-timeline-virtualization'
+    : '2026-12-12-session-render-perf',
 );
 const jsonPath = path.join(reportDir, `${label}.json`);
 const mdPath = path.join(reportDir, `${label}.md`);

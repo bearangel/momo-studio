@@ -10,6 +10,7 @@ import {
   FOLD_THRESHOLD,
   FOLD_TAIL,
   foldPlan,
+  foldTailFrom,
   isSegmentFoldExpanded,
   expandSegmentFold,
   __resetSegmentFoldForTest,
@@ -23,6 +24,13 @@ describe('segment-fold（A2 巨型回复折叠）', () => {
   it('常量钉死：FOLD_THRESHOLD=150 / FOLD_TAIL=100', () => {
     expect(FOLD_THRESHOLD).toBe(150);
     expect(FOLD_TAIL).toBe(100);
+  });
+
+  it('foldTailFrom（尾部起点单源）：段数 − 尾长、下限 0——折叠 renderFrom 与懒水合 lazyBoundary 同式', () => {
+    expect(foldTailFrom(1200)).toBe(1100);
+    expect(foldTailFrom(151)).toBe(51);
+    expect(foldTailFrom(100)).toBe(0);
+    expect(foldTailFrom(0)).toBe(0);
   });
 
   it('段数 = 阈值（150）不折——超过才折', () => {

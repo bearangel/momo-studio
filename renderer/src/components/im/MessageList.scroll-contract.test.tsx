@@ -27,10 +27,6 @@ import { INITIAL_FIRST_ITEM_INDEX } from '../../lib/timeline-scroll';
 
 // ── react-virtuoso 替身：记录最近 props / scrollToIndex 调用，全量渲染行 ────
 // vi.hoisted：工厂在模块加载期执行，捕获表必须先于 vi.mock 注册存在。
-
-
-// ── react-virtuoso 替身：记录最近 props / scrollToIndex 调用，全量渲染行 ────
-// vi.hoisted：工厂在模块加载期执行，捕获表必须先于 vi.mock 注册存在。
 const captured = vi.hoisted(() => ({
   /** 最近一次渲染收到的 Virtuoso props（data / firstItemIndex / followOutput 等） */
   lastProps: null as Record<string, unknown> | null,
