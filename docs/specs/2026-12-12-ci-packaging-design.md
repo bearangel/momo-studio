@@ -56,12 +56,12 @@
 **job 图**（附录 A 裁定后定稿）：
 
 ```
-typecheck（轻量前置，ubuntu，pnpm typecheck，~1–2 分钟）
+typecheck（轻量前置，ubuntu，tag push 时先跑版本断言 + pnpm typecheck，~1–2 分钟）
    └─ needs → build-mac / build-windows / build-linux（三平台并行）
                 └─ needs → release（仅 tag 触发时执行）
 ```
 
-- **typecheck 前置 job**（附录 A Q4 裁定）：tag push 与 dispatch 的提交不经 checks.yml（它只盖 push main 与 PR），加一道 `pnpm typecheck` 挡住非 main 提交直通打包与 Release 的零检查窗口。三平台 job 均 `needs: typecheck`。
+- **typecheck 前置 job**（附录 A Q4 裁定）：tag push 与 dispatch 的提交不经 checks.yml（它只盖 push main 与 PR），加一道 `pnpm typecheck` 挡住非 main 提交直通打包与 Release 的零检查窗口；tag push 时先跑版本断言（附录 A Q5：断言从 release 挪入本 job、checkout 之后，`if: startsWith(github.ref, 'refs/tags/v')` 门控——dispatch 跳过、脏 tag 在 ~2 分钟即 fail，三平台不启动）。三平台 job 均 `needs: typecheck`。
 - 三个平台 job 的公共骨架（对齐仓库现行纪律）：
 
 ```
@@ -77,7 +77,7 @@ checkout → pnpm/action-setup → setup-node 24   # action 顺序对齐 checks.
 - **linux**（**ubuntu-24.04**，附录 A Q3 裁定：22.04 在退役路径上不新钉；24.04 的 apt 包名差异〔如 `libasound2t64`〕归入 R1 实跑循环）：`apt-get install libsecret-1-dev pkg-config`（keytar 源码编译依赖；老 workflow 缺 pkg-config 是 linux job 早期失败的可疑点）；`pnpm --filter ./electron package:linux`；上传 `*.AppImage` + `*.deb`。G4 的 `ELECTRON_RUN_AS_NODE` 加载在 runner 上仍需解析 Electron 二进制的 GUI 共享库——缺哪些库按 R1 预期的一轮实跑修复补齐 apt 清单。
 - 平台 job 不再各自跑 `typecheck` / `test`：**由 `checks.yml`（push/PR 全量门禁）与新 typecheck 前置 job 承担**，Build 只做打包——三平台重复跑 9 分钟全量测试是老 workflow 的浪费，且质量门禁已有专属 workflow。
 - `release` job：`needs` 三平台，`if: startsWith(github.ref, 'refs/tags/v')`；
-  - **首步 fail-fast 断言**（附录 A Q2 裁定）：tag 去掉 `v` 前缀 == 三处 package.json 一致版本，不一致直接 fail、不发 Release——忘 bump 先打 tag 的脏版本永远发不出去；
+  - 版本一致性断言已在 typecheck 前置 job 完成（附录 A Q5），本 job 只做 download + 发布，无需 checkout；
   - download 三份 artifact → `softprops/action-gh-release@v2`，**`prerelease: true` 当 tag 含 `-`**（`v2.1.0-alpha.N` 按版本号纪律不得发正式 Release；正式版终号 tag 不含 `-`，自动为 false）。
 
 ### 5.3 验证策略（真 CI 调试回路）
@@ -107,6 +107,7 @@ checkout → pnpm/action-setup → setup-node 24   # action 顺序对齐 checks.
 独立评审（builder check）提出 4 问，裁定如下：
 
 - **Q1 `electron-rebuild -w` vs `-o`**：评审实证 checks.yml 头注释与 package-mac.mjs 修复命令注释——@electron/rebuild 4.2.0 里 `-w` 是 extraModules「额外加上」不限范围（会扫到 canvas，托管 runner 编不过、整步 exit 255），`-o` 才是 onlyModules。设计原稿的 `-w` 是照抄 AGENTS.md「关键命令」区旧写法的笔误，**裁定按 `-o` 落**；AGENTS.md 该行的修正列入 §7（docs-only）。action 顺序（pnpm/action-setup 在 setup-node 之前）按 checks.yml 对齐，属 §7 委托事项，不另行问。
-- **Q2 Release 一致性守卫**：**加 fail-fast 断言**（负责人裁定）——tag 去 `v` 前缀 == 三处 package.json 一致版本，不一致 fail、不发 Release。见 §5.2 release job。
+- **Q2 Release 一致性守卫**：**加 fail-fast 断言**（负责人裁定）——tag 去 `v` 前缀 == 三处 package.json 一致版本，不一致 fail、不发 Release。见 §5.2（Q5 裁定后断言挪入 typecheck 前置 job）。
 - **Q3 Linux runner 版本**：设计者裁定钉 **ubuntu-24.04**（22.04 在 GitHub runner 退役路径上，不为刚修好的 workflow 埋到期雷；apt 包名差异归 R1）。评审附带备注（G4 在 runner 上 spawn 需 GUI 共享库，缺库清单未知）并入 §5.2 linux 条目，按 R1 实跑修复。
 - **Q4 tag 路径零检查窗口**：**加轻量 typecheck 前置 job**（负责人裁定），三平台 `needs` 它。见 §5.2 job 图。
+- **Q5 断言挪位**（评审 Minor 采纳，controller ruling，2026-12-13）：评审 Minor「断言位于三平台构建之后，fail-fast 不彻底」采纳——版本一致性断言（Q2 的那道）从 release job 挪入 typecheck 前置 job（checkout 之后、`if: startsWith(github.ref, 'refs/tags/v')` 门控——dispatch 跳过），脏 tag 在 typecheck job（~2 分钟）即 fail、三平台 `needs: typecheck` 不启动，fail-fast 提前 40–90 runner 分钟；release job 随之删除 checkout 步骤，只剩 download ×3 + gh-release（均无 checkout 依赖）。
