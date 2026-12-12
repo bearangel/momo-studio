@@ -1,7 +1,7 @@
 # 时间线虚拟化（方向 C）设计
 
 - 日期：2026-12-13
-- 状态：待负责人终审（独立评审已回、五项裁定落定见附录 A）
+- 状态：已实施（10 任务全落地，2026-12-13，分支 `feat/timeline-virtualization`；终测门禁三件套全过见附录 B；Windows 真机终验与真机核验清单仍为负责人悬置项）
 - 上游：`docs/specs/2026-12-12-session-render-perf-design.md`（会话渲染性能 P1；其附录 B4 裁定本专项立项，A2/A3/B 并入本文）
 - 触发事实（负责人 2026-12-13）：客户群体（大型 app 研发 / 标书重度会话）单会话**几千条顶层消息是常态**——P1 的 A+B 路线把挂载成本钉成「常数 × 行数」，该量级下仍不够；只有 O(视口) 是终点。
 
@@ -127,3 +127,13 @@
 - **C4a（已裁定）DOM 行数锁与测量脚本操作化**：锁 = 切回落定点 `document.querySelectorAll('[data-ml-row]').length ≤ 60`；测量脚本 `LABELS` 增 `pre-c`/`post-c` 并输出该计数。
 - **C4b（已裁定）巨型消息位置随夹具行数缩放**：`GIANT_IDX = rows − 2`，保住「贴底时巨幅在视野内」的测量场景（否则 busyMs 改善部分来自巨型行不在视口，pre-c/post-c 对比失真）。
 - **C5（已裁定）A2 定值合同内联进设计**：预览定值表在 gitignored 目录（主检出在、worktree 执行时读不到）——完整类名/图标/文案合同内联 §2.4，设计自包含。
+
+---
+
+## 附录 B：实施期修订与终测收口（2026-12-13）
+
+- **B1 复合游标落地（Task 3）**：`listOlderMessages` 改 `WHERE (created_at < ?) OR (created_at = ? AND rowid < ?) ORDER BY created_at DESC, rowid DESC LIMIT ?` 取**窗口上方紧邻 N 条**再反转（旧 ASC+LIMIT 每批取全局最旧的断流缺陷一并消除）；`SELECT *, rowid` 全覆盖 + `SqlRow.rowid` 必填类型防线（漏列变编译错）；页 50、`locate-message` 批次上限 200。**R-T3-1（保留）**：定位空批不再误报「加载失败」，让位 `hasMore` 权威到底——`hasMore=false` 只能来自成功往返，不遮蔽真失败；2500 行 = 50×50 的末批空批是合法终态。测量 prep 的「一次取全量」由顶层哨兵复合游标（created_at 未来值 + rowid 顶值）合法成立。
+- **B2 三处语义等价出入（Task 6，评审裁决均语义等价成立）**：实现与任务书字面机制的三处出入——①会话切换贴底走 `key` 重挂 + `initialTopMostItemIndex` 而非 followOutput 挂载期强制（后者挂载期不触发，且字面机制会留残留位把上滑浏览的用户拽回底部——恰违反「不打断浏览」行）；②切换重置基准为 `INITIAL_FIRST_ITEM_INDEX` 而非 0（0 会让 prepend 越负索引）；③`useStreamStore.subscribe` + rAF 手动贴底退役（Virtuoso SIZE_INCREASED 内建路径，Task 1 判定②真机实证成立；spec §5 已知限制 3 的兜底未启用）。
+- **B3 分层取舍（Task 9，评审裁决为唯一自洽读法）**：§2.4「展开后全部段落先挂轻量占位」按**分层**落地——尾部 FOLD_TAIL 段折叠/展开两态都直渲（baseIndex 稳定 key 保折→展 DOM 身份，Task 8 设计意图）、展开揭出的**头部**段落经 LazySegment 占位水合、全部 text 段 LazyMarkdownBody（两态同类型同 key）。「全包」与 DOM 身份锁互斥（类型变更必卸载旧节点），经变异实证；尾部换占位且无性能收益。已知行为面补记：同一 messageId 双挂载（时间线 + 运行面板同屏）时一处展开不驱动另一处（模块 Set 非响应式；运行面板在途链恒流式不折，罕见）；展开态续跑流的新段先经占位（lazyWrap 不判 isStreaming——判了会在流结束边沿把已挂段闪成占位）。
+- **B4 门禁三件套终测（Task 10，收尾提交 `aadc76dc`，报告 `.omo/qa-reports/2026-12-13-timeline-virtualization/post-c-final.*` 与 `post-c-300.*`）**：①busyMs 较 pre-c ≥ 3×——实测视图切换 1263.5→**27ms（~47×）**、会话切换 927→**22ms（~42×）**（pre-c 基线取 Task 2 报告值；盘上 `pre-c.json` 为 Task 3 复核 rerun 的 1289.5/941，对比性门禁同量级）；②300 行对照 28/21ms 与 2500 行 27/22ms 同级（行数 8 倍成本不涨，O(视口) 直接证明；P1 300 行 a1 基线 209/149ms）；③DOM 锁 `[data-ml-row]` 中位 2 ≤ 60 ✓（夹具 2500 行）。隔离核对（真实库 WAL）前后未变；CDP 语义佐证 3/3（切回落定距底 0.5px / 行集有界 / 末行锚点在视口内）。真机核验清单（§2.2 五行手感 + 折叠/展开/占位视觉可接受性 + 定位手感，Windows 真机与本机 dev 各一遍）交负责人执行。
+- **B5 收尾传导项处置（Task 10）**：**做**——`foldTailFrom` 纯函数单源化（折叠 renderFrom 与懒水合 lazyBoundary 同不变量两份计算合一，`segment-fold.ts` 单源）；`atBottomRef` 死代码删（全仓零读者，`atBottomStateChange` 回调随之退役——在底部判定由 Virtuoso 内部维护，followOutput 的 isAtBottom 参数即其输出；`atBottomThreshold=120` 判定带不变）；滚动容器补 `overflow-x-hidden`（Virtuoso className 落在 scroller 上——旧容器的 `py-4` Task 6 已由头脚 Spacer 等价迁移，横向裁剪是漏掉的最后一项）；纯文本降级补 `overflow-hidden min-w-0`（对齐 md-body，消升级帧宽度差）；contract 测试重复注释块去重。**注释不改行为**——forceSticky 过滤行残留边角（被过滤的末行不触发 followOutput → 置位残留由下一次可见追加消费；语义与旧行为同向、触发面极窄）。**记录不做（最终评审 triage）**——revealMessage 双 rAF 的有界轮询（桥侧已有 ≤10 帧重试）、「注册桥 + 被过滤行」等价锁。
