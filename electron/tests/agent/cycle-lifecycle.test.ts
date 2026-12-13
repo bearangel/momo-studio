@@ -602,6 +602,34 @@ describe('①②③ endCycle / 幂等 / 硬超时（RouterService 级）', () =>
     }
   });
 
+  it('③-D8 顺延重挂窗口随设置正向变化：窗口内 60→30，第二跳恰在 30min（行为锁）', async () => {
+    const infoSpy = vi.spyOn(logger, 'info');
+    const deferCount = (): number =>
+      infoSpy.mock.calls.filter((c) => String(c[0]).includes('顺延')).length;
+    await setupCycle();
+    updateGlobalSettings({ cycleHardTimeoutMin: 30 });
+    await vi.advanceTimersByTimeAsync(60 * 60_000 + 1); // 第一跳（旧窗口 60 到期）→ 顺延 #1（重挂读 30，回调在 60min 整执行）
+    expect(deferCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(30 * 60_000 - 2); // 距第二跳（90min 处）还剩 1ms：不触发
+    expect(deferCount()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1); // 恰到 90min：第二跳 → 顺延 #2
+    expect(deferCount()).toBe(2);
+    expect(hasOpenCycle(sessChatId).open).toBe(true); // 链恒在途：两轮顺延未闭合
+  });
+
+  it('③-D9 顺延后链落定 + natural 闭合先于下一跳：重挂定时器被 disarm、无迟到触发', async () => {
+    const { svc, pm } = await setupCycle();
+    await vi.advanceTimersByTimeAsync(60 * 60_000 + 1); // 顺延 #1 → 重挂在位
+    expect(__cycleHardTimersForTest().map((t) => t.sessionId)).toEqual([sessChatId]); // 前提自证
+    dispatchRegistry.settle('T-cyc-a', 'completed', '测试落定');
+    dispatchRegistry.settle('T-cyc-b', 'completed', '测试落定');
+    expect(svc.endCycle(sessChatId, 'natural').status).toBe('closed');
+    expect(__cycleHardTimersForTest()).toEqual([]); // 闭合 disarm 掉重挂定时器
+    await vi.advanceTimersByTimeAsync(60 * 60_000 + 1_000); // 推进过下一跳点
+    expect(hasOpenCycle(sessChatId).open).toBe(false); // 周期保持 closed
+    expect(pm.steer).not.toHaveBeenCalled(); // 无 timeout 补发注入（迟到定时器也过不了 cycleNo 复核）
+  });
+
   it('③-B4 硬超时回调 fail-soft：endCycle 抛错不逃出回调——warn 留痕，收尾叫起仍发出', async () => {
     // B4：onCycleHardTimeout 的 endCycle 调用此前没有包——闭合抛错时异常冒到
     // 看门狗 fire 的兜底 catch（记 error 吞掉），收尾叫起随之丢失：主 agent 与
