@@ -24,6 +24,10 @@
 //   artifactPaths() 是 mac 专属（.app 路径 / mac-arm64 目录 / 只认 arm64），Linux 的
 //   产物路径在本脚本内按 linux-unpacked 目录与产物扩展名现算。mac 独有的 G5（包内原生
 //   模块真实加载）、构建前原生预检、架构 / Node 版本 / 签名状态检查不搬（win 也没有）。
+//   Electron 二进制按需下载是同款不是差异（记进差异清单防再丢）：pnpm install 不执行
+//   electron 的 postinstall（CI 实证，Build #31），mac 脚本在解析 electronDist 前
+//   require('electron')，electron 包的 index.js 发现 path.txt / dist 缺失会自动跑
+//   install.js 按需下载自愈——本脚本第 3 步同款，缺这步 electronDist 必空。
 //
 // 已知限制：
 //   G5（包内原生模块真实加载，mac 独有）暂缺——对等 win 口径；linux-unpacked 里的原生
@@ -134,7 +138,28 @@ async function main() {
   log(`目标版本：${version} / 协议 pin：${pin.pinTag}`);
   log(`✓ 三处版本一致：${version}`);
 
-  // ─── 3) 构建（Linux 直接调 npx，无 win 的 cmd.exe 中转）───
+  // ─── 3) Electron 二进制就绪（pnpm install 不执行 electron 的 postinstall，CI 上二进制
+  //        常缺失——Build #31 实证；require('electron') 在 path.txt / dist 缺失时自动跑
+  //        electron 包 index.js 自带的 install.js 按需下载，package-mac.mjs 同款自愈）───
+  const requireFromElectron = createRequire(path.join(electronRoot, 'package.json'));
+  log('Electron 二进制就绪检查（缺失时按需下载）…');
+  // electron 包导出可执行文件路径字符串（同 scripts/test.mjs / package-mac.mjs）；本步骤
+  // 要的主要是 require 的副作用——下载幂等，二进制已在位时只是读一次 path.txt
+  const electronExe = requireFromElectron('electron');
+  // Linux 的 Electron 二进制直接躺在 electron 包的 dist/ 目录里（mac 上它在
+  // Electron.app/Contents/MacOS/ 里，所以 mac 脚本不能写 path.dirname(require('electron'))）；
+  // 这里统一取「electron 包目录 + dist」，跨平台都对
+  const electronPkgDir = path.dirname(requireFromElectron.resolve('electron/package.json'));
+  const electronDist = path.join(electronPkgDir, 'dist');
+  if (!fs.existsSync(electronDist)) {
+    die(
+      `Electron 二进制目录不存在：${electronDist}——electron postinstall 未运行且按需下载未产出 dist，` +
+        `手动补装后重试：node ${path.join(electronPkgDir, 'install.js')}`,
+    );
+  }
+  log(`✓ Electron 二进制就绪：${electronExe}`);
+
+  // ─── 4) 构建（Linux 直接调 npx，无 win 的 cmd.exe 中转）───
   if (!skipBuild) {
     log('构建：npx pnpm@9.0.0 -r build（renderer tsc+vite / electron tsc）');
     const buildRun = spawnSync('npx', ['pnpm@9.0.0', '-r', 'build'], {
@@ -152,10 +177,8 @@ async function main() {
     die('renderer/dist/index.html 不存在，先构建（去掉 --no-build）');
   }
 
-  // ─── 4) 打包（编程式接口，配置复用 package.json 的 build 段，坑见头注释）───
-  const requireFromElectron = createRequire(path.join(electronRoot, 'package.json'));
+  // ─── 5) 打包（编程式接口，配置复用 package.json 的 build 段，坑见头注释）───
   const { build, Platform, Arch } = requireFromElectron('electron-builder');
-  const electronPkgDir = path.dirname(requireFromElectron.resolve('electron/package.json'));
   log('打包：electron-builder linux AppImage + deb（x64）');
   try {
     await build({
@@ -164,17 +187,16 @@ async function main() {
       publish: 'never',
       config: {
         npmRebuild: false,
-        // Linux 的 Electron 二进制直接躺在 electron 包的 dist/ 目录里（mac 上它在
-        // Electron.app/Contents/MacOS/ 里，所以 mac 脚本不能写 path.dirname(require('electron'))）；
-        // 这里统一取「electron 包目录 + dist」，跨平台都对
-        electronDist: path.join(electronPkgDir, 'dist'),
+        // electronDist 的取法（electron 包目录 + dist）与 mac 不能写可执行文件所在目录的
+        // 原因见第 3 步注释
+        electronDist,
       },
     });
   } catch (e) {
     die(e.message);
   }
 
-  // ─── 5) 产物路径与存在性检查（--skip-verify 也要查：缺文件在这里就说人话）───
+  // ─── 6) 产物路径与存在性检查（--skip-verify 也要查：缺文件在这里就说人话）───
   const outputDir = path.join(electronRoot, electronPkg.build.directories.output);
   // linux-unpacked 是 electron-builder 的中间产物，AppImage / deb 均由它派生；目录不存在
   // 时给人话（R3：不抛裸堆栈）——它没有产出说明打包并未成功
@@ -200,7 +222,7 @@ async function main() {
   if (appImages.length === 0) die(`未生成 AppImage（版本 ${version}）：${outputDir}`);
   if (debs.length === 0) die(`未生成 deb（版本 ${version}）：${outputDir}`);
 
-  // ─── 6) 门禁 G1–G4 ───
+  // ─── 7) 门禁 G1–G4 ───
   if (!skipVerify) {
     // G2 的对照基准：仓库实装副本的协议版本（文件不存在与缺 PROTOCOL_VERSION 都按读不到
     // 处理，早停给人话——依赖没装是主要场景，不能走最外层兜底报英文原始错误）
@@ -254,7 +276,7 @@ async function main() {
     log('✓ G4 ELECTRON_RUN_AS_NODE 下 runtime-entry 加载成功（LOADED_OK）');
   }
 
-  // ─── 7) 摘要 ───
+  // ─── 8) 摘要 ───
   log('');
   for (const installer of installers) {
     const sha256 = crypto.createHash('sha256').update(fs.readFileSync(installer)).digest('hex');
