@@ -137,6 +137,30 @@ function waitMsPast(t: number): void {
   }
 }
 
+/**
+ * 流族末事件毫秒——rebuildSessionContext 族时间窗右端点（endTs）的同源口径：
+ * 全部关联事件 createdAt 最大值，无事件回落流行 createdAt（与
+ * rebuildStreamMessages 的 endTs 推导逐字对齐）。
+ *
+ * 【为什么必须有这个 helper】（Checks #12 复盘，2026-12-12）：rebuildSessionContext
+ * 的「窗内 owner 行 = steer 行」剔除边界是 `createdAt <= 族 endTs`，而 endTs 取
+ * **族末事件**毫秒——流行行与末事件可以差 1ms+（事件在 start 之后落库）。只等过
+ * 流行行毫秒的后续 system 行仍可能与末事件同毫秒 → 落窗内被剔除 → 17b 在 CI
+ * 全量（macOS job）概率性红。凡在 flush 之后插行、且依赖族窗不被剔除的场景，
+ * 等待目标必须是本函数，不得用流行行 createdAt。
+ */
+function familyEndTsByStreamSessionId(streamSessionId: string): number {
+  const row = getDb()
+    .prepare(
+      `SELECT MAX(e.created_at) AS ts
+       FROM message_events e JOIN messages m ON e.message_id = m.id
+       WHERE m.stream_session_id = ?`,
+    )
+    .get(streamSessionId) as { ts: number | null };
+  if (row.ts !== null) return row.ts;
+  return getMessageByStreamSessionId(streamSessionId)!.createdAt;
+}
+
 // === 九场景矩阵 ===
 
 describe('turn-reconstructor：九场景矩阵', async () => {
@@ -673,9 +697,10 @@ describe('turn-reconstructor：九场景矩阵', async () => {
     startStream('ss-a5-agent');
     __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-a5-agent', delta: '子任务完成' });
     __flushEventBufferForTest();
-    // system 行必须严格晚于族末事件毫秒（同毫秒会落入族时间窗被 steer 去重剔除，
-    // 同场景 1 的 waitMsPast 消竞态手法）
-    waitMsPast(getMessageByStreamSessionId('ss-a5-agent')!.createdAt);
+    // system 行必须严格晚于族时间窗右端（endTs = 族末事件毫秒，非流行行毫秒——
+    // 事件在 start 之后落库，可晚流行行 1ms+；同毫秒会落入族时间窗被 steer
+    // 去重剔除——Checks #12 CI 复盘，见 familyEndTsByStreamSessionId 注释）
+    waitMsPast(familyEndTsByStreamSessionId('ss-a5-agent'));
     insertMessage({
       sessionId: SESSION_ID,
       sender: 'system',

@@ -1,7 +1,7 @@
 {
   "name": "momo-studio-electron",
   "private": true,
-  "version": "2.1.0-alpha.94",
+  "version": "2.1.0-alpha.95",
   "description": "Momo Studio — 个人桌面端多 agent 协作平台",
   "author": "Momo Studio",
   "license": "AGPL-3.0-only",
@@ -20,7 +20,8 @@
     "dist": "pnpm build && pnpm --filter ../renderer build && electron-builder",
     "pack": "pnpm build && pnpm --filter ../renderer build && electron-builder --dir",
     "package:win": "node scripts/package-win.mjs",
-    "package:mac": "node scripts/package-mac.mjs"
+    "package:mac": "node scripts/package-mac.mjs",
+    "package:linux": "node scripts/package-linux.mjs"
   },
   "build": {
     "appId": "io.momo-studio.desktop",

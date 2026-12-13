@@ -6,7 +6,34 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — CI 三平台安装包构建（build.yml 重写 + package-linux）
+
+依据 spec `docs/specs/2026-12-12-ci-packaging-design.md`（附录 A 独立评审裁定）与 `docs/plans/2026-12-12-ci-packaging.md`。分支 `feat/ci-packaging`（基线 `main@331f3e08`，最终代码 `662e3970`）。**本批未动版本号（基建类，三处 `package.json` 仍为 `2.1.0-alpha.95`）。**背景：Build workflow 自 2026-07 创建以来 30 连败、Release 列表为空——CI 从未产出过安装包；两个已记录的 electron-builder 陷阱（`--` 传参失效、npmRebuild 扫全 workspace 触发 canvas 编译失败）都在老 build.yml 里。
+
+### 改动
+
+- **`electron/scripts/package-linux.mjs`（新增）**：Linux 标准化打包脚本，对等 `package-win.mjs` 的 G1–G4 门禁（复用 `lib/package-mac-core.mjs` 平台无关判定），打包走编程式 `build()`（`npmRebuild` 显式 `false` + 显式 `electronDist`——两个 electron-builder 陷阱在源头不存在）；**Electron 二进制按需下载自愈**（`requireFromElectron('electron')`，对齐 package-mac——pnpm install 不执行 electron postinstall 是三平台实证的怪癖，靠 require 触发 index.js 内置的 install.js 补跑）；`pnpm package:linux` 入口
+- **`build.yml` 重写**：job 图 = typecheck 前置（tag push 时先跑「tag == package.json 版本」fail-fast 断言）→ 三平台打包（全部调标准化脚本，CI 零裸 electron-builder 调用；rebuild 步骤对齐 checks.yml 的 `working-directory + pnpm exec` 形态——`npx` 形态在 Windows pwsh 下解析不了 pnpm bin，Build #31 实证）→ release（仅 `v*` 标签触发；`prerelease` 按 tag 含 `-` 自动识别，alpha 号不会误发正式版）
+- **AGENTS.md**：`electron-rebuild -f -w` 旧写法两处修正为 `-f -o`（@electron/rebuild 4.2.0 里 `-w` 是 extraModules 不限范围，`-o` 才是 onlyModules——附录 A Q1）
+
+### 验证
+
+- Build #31（第一轮）：mac ✅ / win ❌（npx 形态）/ linux ❌（缺下载自愈）→ 两笔修复
+- **Build #32（第二轮）：三平台全绿**——typecheck 32s / mac dmg 3m50s / win exe 5m13s / linux AppImage+deb 4m41s；GitHub 历史上第一次 CI 产出安装包
+- 挂账（终审 parked-ok）：产物过滤子串匹配、removeDefaultApp 未移植、G2 基准读得晚、无架构守卫（CI 恒 x64）——详见 `.superpowers/sdd/2026-12-12-ci-packaging/progress.md`
+
+## [未发布] — agent 唤醒可靠性（补账）+ 版本号 alpha.95
+
+`2.1.0-alpha.95`。alpha.94 之后 73 个提交：Windows 进程归属与回收（账本见上方小节）、agent 唤醒可靠性、`process_keep` 幂等修复。唤醒可靠性此前只有提交没有账本，本条目补齐。
+
+- **启动期 MCP 发现加独立预算**（`mcp-bridge.ts` 的 `BOOT_MCP_DISCOVERY_*`，单 server 10s / 总 20s）：预算超时或跳过走既有 `mcp-discovery-failed` 登记、首回合起点重试恢复；父进程 runtime 握手超时 `RUNTIME_READY_TIMEOUT_MS` 30s → **60s**（带关系锁 ≥ 总预算 + 30s）。此前 boot 里逐 server 30s 的发现叠在父进程 30s 握手里，**任一 MCP 慢就必然握手超时**（回合起点重试与工具调用仍是 30s，预算只在 boot）
+- **人工答复投递队列**（`RouterService.routeHumanAnswer`）：人工答复（question / manual_action / tool_gate 未消费，经 `deliverHumanAnswer`）在目标队长忙时不再 steer 进正在结束的回合——那回合不会再有下一轮 LLM 请求，steer 会**把答复丢掉**；改为排队到回合结束的空闲边沿叫起新回合。flush 范围是本 leader 名下**全部**有排队项的会话；新回合 task-config 发出后清掉更早、且属本回合 agent 的排队项；`stopAll` / 会话解散 / `RouterService.stop()` 三处清队列。有未闭合周期的会话保持既有 `user_note` 注入路径
+- **延后小项修复批次**（`fix/agent-wake-reliability-followups`，最终 `925cc315`）：超时文案取整（至多一位小数）、人工答复排队补五组锁（合并 / 多会话 / 先叫起不闭合 / `stop()` / 叫起失败）、fork 夹具 LLM 端点改回一帧合法补全
+- **`process_keep` 幂等**（078e680f）：对已保留根重复保留（同组另一个端口 / 后续回合）不再重复登记
+- 已知限制（设计 §9）：队列内存态不跨重启、周期路径残留竞态、「task-config 已发出、子进程读历史前」窄窗口可能重复叫起一次；成员级停止与派发失败不清队列、人工答复叫起失败后周期不闭合且界面无提示（均另立项）
+
 ## [未发布] — Windows 进程归属与回收
+
 
 依据 spec `docs/specs/2026-12-11-windows-process-ownership-design.md`（取舍一句话：**「给 Windows 补一张进程图——登记的 shell 是根，按父 pid 链加创建时间认后代；三个进程工具、回合收割、退出清扫、启动清扫共用这一张图」**；实施期修订 R-P1–R-P12 见其附录 A，已知限制 L3–L11 见 §7）与 `docs/plans/2026-12-11-windows-process-ownership.md`。分支 `fix/windows-process-ownership`（基线 `main@b0bd9b2d`，最终代码 `e7472e39`）；消费面矩阵 `.omo/feature-matrices/2026-12-11-windows-process-ownership.md`（gitignored，W5 已回填自动化证据）。**本批未动版本号（修复类，三处 `package.json` 仍为 `2.1.0-alpha.94`）。**
 

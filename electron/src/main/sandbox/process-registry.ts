@@ -985,6 +985,8 @@ export async function listRoundProcessesWin(
  * 保留本回合进程组（Windows 引擎路径，按精确 RootKey 索引）：
  *   - pgid 路径免拍快照直接判授权（与 POSIX 版一致）
  *   - pid / port 路径拍新鲜快照（{ fresh: true }）并严格区分「无法获取进程信息」与「不属于本回合」
+ *   - 授权口径与 list / kill 一致：本回合登记的根 ∪ 本 workspace 的保留根（设计 §5.6）——
+ *     已保留的根再次 keep（同组另一个端口 / 后续回合 / 同一 workspace 的其它流）幂等成功
  *   - 成功后从回合表移入 winKeptRoots（跨工作空间同 PID 复用互不覆盖）并调引擎 setKeptByKey
  */
 export async function keepRoundProcessWin(
@@ -995,7 +997,8 @@ export async function keepRoundProcessWin(
   const hasRoundEntries =
     (winRootsByStream.get(streamSessionId)?.size ?? 0) > 0
     || (groupsByStream.get(streamSessionId)?.size ?? 0) > 0;
-  if (!hasRoundEntries) {
+  const keptInWorkspace = [...winKeptRoots.values()].filter((k) => k.workspaceId === workspaceId);
+  if (!hasRoundEntries && keptInWorkspace.length === 0) {
     return { ok: false, error: '本回合无可保留的后台进程（先用 bash 后台启动服务）' };
   }
 
@@ -1004,7 +1007,10 @@ export async function keepRoundProcessWin(
     return { ok: false, error: '无法获取进程信息（Windows 进程归属引擎未启用）' };
   }
 
-  const initialKeys = winRoundRootKeys(streamSessionId, win);
+  const initialKeys = new Set<RootKey>([
+    ...winRoundRootKeys(streamSessionId, win),
+    ...keptInWorkspace.map((k) => k.key),
+  ]);
   if (initialKeys.size === 0) {
     return { ok: false, error: '本回合无可保留的后台进程（先用 bash 后台启动服务）' };
   }
@@ -1029,7 +1035,10 @@ export async function keepRoundProcessWin(
       return { ok: false, error: `无法获取进程信息（${formatWinToolErr(err)}）` };
     }
 
-    const currentKeys = winRoundRootKeys(streamSessionId, win);
+    const currentKeys = new Set<RootKey>([
+      ...winRoundRootKeys(streamSessionId, win),
+      ...[...winKeptRoots.values()].filter((k) => k.workspaceId === workspaceId).map((k) => k.key),
+    ]);
     if (currentKeys.size === 0) {
       return { ok: false, error: '本回合无可保留的后台进程（先用 bash 后台启动服务）' };
     }
@@ -1078,9 +1087,23 @@ export async function keepRoundProcessWin(
     }
   }
 
-  const latestKeys = winRoundRootKeys(streamSessionId, win);
+  const latestKeys = new Set<RootKey>([
+    ...winRoundRootKeys(streamSessionId, win),
+    ...[...winKeptRoots.values()].filter((k) => k.workspaceId === workspaceId).map((k) => k.key),
+  ]);
   if (resolvedKey === null || !latestKeys.has(resolvedKey)) {
     return { ok: false, error: '目标进程不属于本回合启动的进程（keep 仅限自己启动的服务）' };
+  }
+
+  // 幂等保留：同一根已经保留过（同组另一个端口 / 后续回合 / 同 workspace 其它流）。
+  // 端口按本次请求更新（tool 应答与 process_list 的「保留服务 :端口」标签保持一致）。
+  const alreadyKept = winKeptRoots.get(resolvedKey);
+  if (alreadyKept !== undefined) {
+    const port = target.port ?? alreadyKept.port;
+    if (port !== alreadyKept.port) {
+      winKeptRoots.set(resolvedKey, { ...alreadyKept, port, keptAt: Date.now() });
+    }
+    return { ok: true, pgid: alreadyKept.pgid, ...(port !== undefined ? { port } : {}) };
   }
 
   const keptCount = [...winKeptRoots.values()].filter((k) => k.workspaceId === workspaceId).length;
