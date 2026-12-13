@@ -441,6 +441,46 @@ export interface TaskCreateBatchResult {
   results: Array<{ ok: true; task: TaskRow } | { ok: false; index: number; error: string }>;
 }
 
+/**
+ * 任务直查库入参（统一搜索 spec 2026-12-13 §4.3；与 electron 端 storage/tasks/repo.ts 的
+ * TaskSearchOpts 对齐——由 tests/task/task-search.test.ts 的编译期锁钉成完全相等）。
+ */
+export interface TaskSearchOpts {
+  /** 工作空间 id（必填：非空字符串，主进程校验） */
+  workspaceId: string;
+  /** 检索词：按空白切词、词间无序 AND；空 / 纯空白 = 不按关键词过滤（按 createdAt DESC 取前 limit 条） */
+  query: string;
+  /** 状态集合过滤；缺省 / 空数组 = 不过滤 */
+  statuses?: TaskStatus[];
+  /**
+   * 来源集合过滤；缺省 / 空数组 = 不过滤（**会带出 dispatch 派发链**——
+   * `#` 引用菜单必须显式传 boardOrigins()，见设计 §1.3 非目标）
+   */
+  origins?: TaskOrigin[];
+  /** 归档三态：'exclude'（默认）只回活跃行；'only' 只回归档行；'all' 全回 */
+  archived?: 'exclude' | 'only' | 'all';
+  /** 返回条数上限：缺省 50，钳制 [1, 200]（非数字 / 非有限数按缺省） */
+  limit?: number;
+}
+
+/** 任务检索命中项（轻量：description 只在主进程参与打分，不回传） */
+export interface TaskSearchHit {
+  id: string;
+  title: string;
+  status: TaskStatus;
+  createdAt: number;
+  groupId: string | null;
+}
+
+/**
+ * 任务检索返回：items 为相关度排序后的前 limit 条；
+ * totalMatched 为过滤后的真实命中总数（`totalMatched > items.length` 即「还有 N 条匹配」）
+ */
+export interface TaskSearchResponse {
+  items: TaskSearchHit[];
+  totalMatched: number;
+}
+
 export interface TaskApiSurface {
   create(input: TaskCreateInput): Promise<TaskRow>;
   /**
@@ -474,6 +514,12 @@ export interface TaskApiSurface {
     orderBy?: 'priority' | 'scheduled_at' | 'created_at' | 'created_at_desc';
     limit?: number;
   }): Promise<TaskRow[]>;
+  /**
+   * 任务直查库（统一搜索 spec 2026-12-13 §4.3）：按 id / 标题（跳字）/ 描述（多词子串）
+   * 模糊检索，不受 task:list 500 行窗口限制。主进程校验入参：workspaceId 非空、
+   * 枚举字段异形抛中文错误、limit 钳制 [1, 200]（调用处须 catch）
+   */
+  search(opts: TaskSearchOpts): Promise<TaskSearchResponse>;
   get(id: string): Promise<TaskRow | null>;
   update(id: string, patch: Partial<Omit<TaskRow, 'id' | 'createdAt'>>): Promise<void>;
   transition(

@@ -24,6 +24,8 @@ import {
 import { parseTaskRouting, serializeTaskRouting, type TaskRouting } from '../../hub/task-routing';
 // M3.3 blocked 派生聚合（依赖边 JOIN，纯 SQL 层无环——dependencies-repo 只依赖纯模块）
 import { deriveBlockedBy } from './dependencies-repo';
+// 任务直查库的打分引擎（统一搜索 spec 2026-12-13 §4.1）：零依赖叶子模块，无环
+import { fuzzyFilterRecords, type SearchField } from '../../search/fuzzy-match';
 
 export type { TaskStatus } from './state-machine';
 
@@ -575,6 +577,218 @@ export function listTasks(opts: {
     const blockedBy = blockedMap.get(r.id) ?? [];
     return { ...r, blocked: blockedBy.length > 0, blockedBy };
   });
+}
+
+// ── 任务直查库（统一搜索 spec 2026-12-13 §4.3）─────────────────────────────────
+//
+// `#` 引用菜单与输入框上方「任务」按钮的检索数据源（IPC：task:search）。与 listTasks
+// 的三点区别：
+//   1. 只查轻量列（不 SELECT * 带出 routing_json 等大列），不派生 blocked / blockedBy
+//      （无依赖表 JOIN）——菜单每敲一字查一次，读与回传都只带菜单用得到的字段；
+//   2. 不受「最新 500 条」窗口限制——关键词在工作空间全部任务上打分，老任务搜得到
+//      （反目标：全量打分完成前不按遍历序 / 创建时间早停截断）；
+//   3. totalMatched 恒为过滤后的真实命中总数，items 是排序后的前 limit 条。
+
+/** 任务检索入参（与 renderer/src/ipc/types.d.ts 的 TaskSearchOpts 镜像对齐，由 task-search 测试编译期锁死） */
+export interface TaskSearchOpts {
+  /** 工作空间 id（必填：非空字符串） */
+  workspaceId: string;
+  /** 检索词：按空白切词、词间无序 AND；空 / 纯空白 = 不按关键词过滤 */
+  query: string;
+  /** 状态集合过滤；缺省 / 空数组 = 不过滤 */
+  statuses?: TaskStatus[];
+  /**
+   * 来源集合过滤；缺省 / 空数组 = 不过滤（**会带出 dispatch 派发链**——
+   * `#` 引用菜单必须显式传 ['user', 'peer_draft']，见设计 §1.3 非目标）
+   */
+  origins?: TaskOrigin[];
+  /** 归档三态：'exclude'（默认）只回活跃行；'only' 只回归档行；'all' 全回 */
+  archived?: 'exclude' | 'only' | 'all';
+  /** 返回条数上限：缺省 50，钳制 [1, 200]（非数字 / 非有限数按缺省） */
+  limit?: number;
+}
+
+/** 任务检索命中项（轻量：description 只参与打分，不回传） */
+export interface TaskSearchHit {
+  id: string;
+  title: string;
+  status: TaskStatus;
+  createdAt: number;
+  groupId: string | null;
+}
+
+/** 任务检索返回：items 为排序后的前 limit 条，totalMatched 为过滤后的真实命中总数 */
+export interface TaskSearchResponse {
+  items: TaskSearchHit[];
+  totalMatched: number;
+}
+
+/** searchTasks 缺省返回条数 */
+export const TASK_SEARCH_DEFAULT_LIMIT = 50;
+/** searchTasks 单次返回条数上限 */
+export const TASK_SEARCH_MAX_LIMIT = 200;
+
+const TASK_SEARCH_ARCHIVED_DEFAULT = 'exclude';
+
+/** 任务状态全集——`Record<TaskStatus, true>`：联合新增成员而漏改此处时编译期报错（防两处漂移） */
+const TASK_SEARCH_ALL_STATUSES: Record<TaskStatus, true> = {
+  draft: true,
+  pending: true,
+  assigned: true,
+  session_queued: true,
+  in_progress: true,
+  waiting_human: true,
+  submitted: true,
+  paused: true,
+  completed: true,
+  failed: true,
+  cancelled: true,
+};
+
+/** 任务来源全集（同上：`Record<TaskOrigin, true>`，联合新增成员漏改即编译期报错） */
+const TASK_SEARCH_ALL_ORIGINS: Record<TaskOrigin, true> = {
+  user: true,
+  dispatch: true,
+  peer_draft: true,
+};
+
+const TASK_SEARCH_STATUS_SET: ReadonlySet<string> = new Set(Object.keys(TASK_SEARCH_ALL_STATUSES));
+const TASK_SEARCH_ORIGIN_SET: ReadonlySet<string> = new Set(Object.keys(TASK_SEARCH_ALL_ORIGINS));
+
+/**
+ * 规整 limit：有限数字取 floor 后钳制 [1, 200]；缺省 / 非数字 / NaN / Infinity
+ * 一律回落缺省 50（与 session-tools 的 list 上限同口径——非法输入不当「不截断」）
+ */
+function normalizeTaskSearchLimit(limit: unknown): number {
+  if (typeof limit !== 'number' || !Number.isFinite(limit)) return TASK_SEARCH_DEFAULT_LIMIT;
+  return Math.min(TASK_SEARCH_MAX_LIMIT, Math.max(1, Math.floor(limit)));
+}
+
+function isTaskSearchArchived(value: unknown): value is 'exclude' | 'only' | 'all' {
+  return value === 'exclude' || value === 'only' || value === 'all';
+}
+
+/** 枚举数组字段验证：缺省 / null = 不过滤（undefined）；非数组或含非法值 → 人话拒绝（不静默放宽过滤） */
+function validateEnumArray<T extends string>(
+  value: unknown,
+  allowed: ReadonlySet<string>,
+  field: string,
+  label: string,
+): T[] | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (!Array.isArray(value)) {
+    throw new Error(`搜索任务的 ${field} 必须是${label}数组`);
+  }
+  for (const item of value) {
+    if (typeof item !== 'string' || !allowed.has(item)) {
+      throw new Error(`搜索任务的 ${field} 含非法${label}`);
+    }
+  }
+  return value as T[];
+}
+
+/**
+ * 任务检索入参整体验证（IPC 边界与 searchTasks 共用的单点）：返回规范形态，异形人话抛错。
+ *   - workspaceId：非空字符串（纯空白视为缺失）；
+ *   - query：字符串；缺省 / null 视为空查询（等价 ''），其余非字符串拒绝；
+ *   - statuses / origins：合法枚举数组（空数组 = 不过滤）；archived：三态之一；
+ *   - limit：见 normalizeTaskSearchLimit。
+ * 过滤字段宁可拒绝也不静默放宽——「非法值当作不过滤」会把调用方本想滤掉的行放出来。
+ */
+export function validateTaskSearchOpts(input: unknown): TaskSearchOpts {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    throw new Error('搜索任务需要入参对象（{ workspaceId, query, ... }）');
+  }
+  const rec = input as Record<string, unknown>;
+  const workspaceId = rec.workspaceId;
+  if (typeof workspaceId !== 'string' || workspaceId.trim() === '') {
+    throw new Error('搜索任务需要 workspaceId（非空字符串）');
+  }
+  const rawQuery = rec.query;
+  if (rawQuery !== undefined && rawQuery !== null && typeof rawQuery !== 'string') {
+    throw new Error('搜索任务的 query 必须是字符串');
+  }
+  const archived = rec.archived ?? TASK_SEARCH_ARCHIVED_DEFAULT;
+  if (!isTaskSearchArchived(archived)) {
+    throw new Error("搜索任务的 archived 只能是 'exclude' / 'only' / 'all'");
+  }
+  return {
+    workspaceId,
+    query: typeof rawQuery === 'string' ? rawQuery : '',
+    statuses: validateEnumArray(rec.statuses, TASK_SEARCH_STATUS_SET, 'statuses', '任务状态'),
+    origins: validateEnumArray(rec.origins, TASK_SEARCH_ORIGIN_SET, 'origins', '任务来源'),
+    archived,
+    limit: normalizeTaskSearchLimit(rec.limit),
+  };
+}
+
+/** searchTasks 的 SQL 行：只取打分与返回所需的 6 个轻量列（description 只参与打分，不回传） */
+interface TaskSearchSqlRow {
+  id: string;
+  title: string;
+  description: string;
+  status: string;
+  created_at: number;
+  group_id: string | null;
+}
+
+/** 打分字段：id 3.0 / 标题 2.0 走跳字模糊；描述 1.0 只认连续子串（防长描述跳字噪音误报） */
+function taskSearchFields(row: TaskSearchSqlRow): SearchField[] {
+  return [
+    { text: row.id, weight: 3, mode: 'fuzzy' },
+    { text: row.title, weight: 2, mode: 'fuzzy' },
+    { text: row.description, weight: 1, mode: 'substring' },
+  ];
+}
+
+function toTaskSearchHit(row: TaskSearchSqlRow): TaskSearchHit {
+  return {
+    id: row.id,
+    title: row.title,
+    status: row.status as TaskStatus,
+    createdAt: row.created_at,
+    groupId: row.group_id,
+  };
+}
+
+/**
+ * 任务直查库：按 id / 标题（跳字模糊）与描述（连续子串）检索，全量打分后取前 limit 条。
+ *
+ * 过滤：workspaceId（必填）/ statuses / origins（集合，空数组跳过条件）/
+ *       archived（三态，默认 'exclude' 排除归档行）——先过滤后打分，totalMatched 是过滤后的真实命中数。
+ * 排序：得分 DESC → createdAt DESC（再平手按入库先后倒序）。平手次序只由 SQL 的
+ *       ORDER BY 建立一处——打分引擎在得分相同时保留输入序，不需要再传 tieBreak。
+ * 空 / 纯空白查询：全部命中，等价「按 createdAt DESC 取前 limit 条」。
+ * SQL 只取 6 个轻量列且不设 LIMIT——全量打分与 totalMatched 都要看到过滤后的全部行。
+ */
+export function searchTasks(opts: TaskSearchOpts): TaskSearchResponse {
+  const norm = validateTaskSearchOpts(opts);
+  const db = getDb();
+  const where: string[] = ['workspace_id = ?'];
+  const params: unknown[] = [norm.workspaceId];
+  if (norm.statuses !== undefined && norm.statuses.length > 0) {
+    where.push(`status IN (${norm.statuses.map(() => '?').join(',')})`);
+    params.push(...norm.statuses);
+  }
+  if (norm.origins !== undefined && norm.origins.length > 0) {
+    where.push(`origin IN (${norm.origins.map(() => '?').join(',')})`);
+    params.push(...norm.origins);
+  }
+  if (norm.archived === 'exclude') where.push('archived_at IS NULL');
+  else if (norm.archived === 'only') where.push('archived_at IS NOT NULL');
+
+  const rows = db
+    .prepare(
+      `SELECT id, title, description, status, created_at, group_id
+       FROM tasks WHERE ${where.join(' AND ')}
+       ORDER BY created_at DESC, rowid DESC`,
+    )
+    .all(...params) as TaskSearchSqlRow[];
+
+  const { items, totalMatched } = fuzzyFilterRecords(rows, norm.query, taskSearchFields, {
+    limit: norm.limit,
+  });
+  return { items: items.map(toTaskSearchHit), totalMatched };
 }
 
 /**

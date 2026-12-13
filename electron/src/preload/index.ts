@@ -47,6 +47,7 @@ import type {
   PluginDupCleanupResult,
   TaskRow,
   TaskCreateBatchResult,
+  TaskSearchResponse,
   TaskRunRow,
   RecurrenceArchiveGroup,
   RecurrencePreview,
@@ -679,6 +680,10 @@ const api: ApiSurface = {
     // M3.3 关系写通道（parentTaskId / dependsOn 各自可选更新；dependsOn 全量替换）
     setRelations: (input) => invoke<TaskRow>('task:setRelations', input),
     list: (opts) => invoke<TaskRow[]>('task:list', opts),
+    // 任务直查库（2026-12-13 统一搜索 spec §4.3）：按 id / 标题（跳字）/ 描述（多词子串）
+    // 模糊检索，不受 task:list 500 行窗口限制；返回轻量命中项 + 真实命中总数。
+    // 通道名与参数位置由 tests/task/task-search.test.ts 与主进程 handler 源码机械比对锁定
+    search: (opts) => invoke<TaskSearchResponse>('task:search', opts),
     get: (id) => invoke<TaskRow | null>('task:get', id),
     update: (id, patch) => invoke<void>('task:update', id, patch),
     transition: (id, to, extraPatch) => invoke<TaskRow>('task:transition', id, to, extraPatch),
