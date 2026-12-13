@@ -725,6 +725,287 @@ describe('6. 增量变更、fs.watch 与风暴双缓冲重建（Review Focus #3�
   });
 });
 
+describe('7. 增量安全与状态一致性回归锁（符号链接祖先 / 双缓冲串行提交 / 一致性缺口）', () => {
+  it('notifyMutated 不得穿透符号链接目录祖先，绝不逃逸收录外部文件或进入目录环', async () => {
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-outside-mut-'));
+    try {
+      fs.writeFileSync(path.join(outsideDir, 'secret-outside.txt'), 'secret');
+      fs.mkdirSync(path.join(outsideDir, 'outside-sub'), { recursive: true });
+      fs.writeFileSync(path.join(outsideDir, 'outside-sub/nested-secret.txt'), 'nested');
+
+      put('real/inside.txt', 'ok');
+      fs.symlinkSync(outsideDir, path.join(tmpDir, 'escape-dir'), 'dir');
+      fs.symlinkSync(tmpDir, path.join(tmpDir, 'loop-dir'), 'dir');
+
+      const index = trackIndex(new WorkspaceFileIndex(tmpDir, { enableWatch: false }));
+      await index.start();
+
+      // 初始状态：符号链接按非目录条目收录，外部与环内内容均不在索引
+      expect((await index.search('escape-dir')).hits).toEqual([
+        { path: 'escape-dir', isDirectory: false },
+      ]);
+
+      // 经增量通知尝试穿透符号链接祖先（外部文件、外部子目录、自环目录）
+      await index.notifyMutated([
+        'escape-dir/secret-outside.txt',
+        'escape-dir/outside-sub',
+        'loop-dir/real',
+      ]);
+
+      expect((await index.search('secret-outside')).hits).toEqual([]);
+      expect((await index.search('nested-secret')).hits).toEqual([]);
+      expect((await index.search('outside-sub')).hits).toEqual([]);
+      expect((await index.search('loop-dir/real')).hits).toEqual([]);
+      // escape-dir 自身不得被篡改为 isDirectory: true
+      expect((await index.search('escape-dir')).hits).toEqual([
+        { path: 'escape-dir', isDirectory: false },
+      ]);
+      // real/inside.txt 仍只存在一条合法记录
+      expect((await index.search('inside')).hits).toEqual([
+        { path: 'real/inside.txt', isDirectory: false },
+      ]);
+    } finally {
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
+  });
+
+  it('双缓冲提交与 mutationChain 严格串行：早先启动的慢增量变更不得回写新提交缓冲', async () => {
+    put('keep.ts', '');
+    put('stale.tmp', '');
+    put('dir-slow/.gitignore', CIPHER_HEAD);
+    put('dir-slow/child.ts', '');
+
+    let gateSlowMutation = false;
+    let slowGateHit = false;
+    const slowMutationEntered = createDeferred<void>();
+    const slowMutationRelease = createDeferred<Buffer | null>();
+
+    const index = trackIndex(
+      new WorkspaceFileIndex(tmpDir, {
+        enableWatch: false,
+        ignoreHooks: {
+          readEncryptedFallback: async (absPath) => {
+            if (gateSlowMutation && !slowGateHit && absPath.includes('dir-slow')) {
+              slowGateHit = true;
+              slowMutationEntered.resolve();
+              return slowMutationRelease.promise;
+            }
+            return Buffer.from('*.never\n', 'utf-8');
+          },
+        },
+      }),
+    );
+    await index.start();
+    expect((await index.search('child')).hits).toEqual([
+      { path: 'dir-slow/child.ts', isDirectory: false },
+    ]);
+
+    // 1. 重建开始前先启动一个慢增量变更，停在 dir-slow 子树扫描的 await 上
+    gateSlowMutation = true;
+    const slowMutationPromise = index.notifyMutated(['dir-slow']);
+    await slowMutationEntered.promise;
+
+    // 2. 磁盘删除 dir-slow/child.ts 并写入根 .gitignore 忽略 *.tmp，随后触发全量双缓冲重建
+    //    （注意：重建的 dir-slow 扫描立刻放行，因此其 runBfsScan 会早于慢增量变更完成）
+    fs.unlinkSync(path.join(tmpDir, 'dir-slow/child.ts'));
+    put('.gitignore', '*.tmp\n');
+    const rebuildPromise = index.notifyMutated(['.gitignore']);
+
+    // 等待一小段时间确保重建的 runBfsScan 已完成并排队在 mutationChain 上等待慢增量结束
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 3. 放行旧增量任务，等待两者全部结束
+    slowMutationRelease.resolve(Buffer.from('*.never\n', 'utf-8'));
+    await Promise.all([slowMutationPromise, rebuildPromise]);
+
+    // 断言：重建结果晚于旧增量任务在 mutationChain 上提交，已删除文件绝不复活且新规则生效
+    expect((await index.search('child')).hits).toEqual([]);
+    expect((await index.search('stale')).hits).toEqual([]);
+    expect((await index.search('keep')).hits).toEqual([{ path: 'keep.ts', isDirectory: false }]);
+  });
+
+  it('提交重放期间抵达的新增量变更不得泄漏滞留在 inFlightMutations 中', async () => {
+    put('gate-dir/.gitignore', CIPHER_HEAD);
+    put('replay-dir/.gitignore', CIPHER_HEAD);
+    put('base.ts', '');
+
+    let phase: 'init' | 'rebuild' | 'commit-replay' = 'init';
+    const rebuildEntered = createDeferred<void>();
+    const rebuildRelease = createDeferred<Buffer | null>();
+    const replayEntered = createDeferred<void>();
+    const replayRelease = createDeferred<Buffer | null>();
+
+    const index = trackIndex(
+      new WorkspaceFileIndex(tmpDir, {
+        enableWatch: false,
+        ignoreHooks: {
+          readEncryptedFallback: async (absPath) => {
+            if (phase === 'rebuild' && absPath.includes('gate-dir')) {
+              rebuildEntered.resolve();
+              return rebuildRelease.promise;
+            }
+            if (phase === 'commit-replay' && absPath.includes('replay-dir')) {
+              // 仅阻塞提交阶段重放的 replay-dir 扫描
+              replayEntered.resolve();
+              return replayRelease.promise;
+            }
+            return Buffer.from('*.never\n', 'utf-8');
+          },
+        },
+      }),
+    );
+    await index.start();
+
+    // 1. 开启双缓冲重建并挂起在 gate-dir（此时 replay-dir 已被本轮 BFS 扫完）
+    phase = 'rebuild';
+    const stormPaths = Array.from({ length: WATCH_REBUILD_THRESHOLD + 2 }, (_, i) => `s${i}.ts`);
+    const rebuildPromise = index.notifyMutated(stormPaths);
+    await rebuildEntered.promise;
+
+    // 2. 重建途中写入 replay-dir/added.ts 并通知，先落在旧缓冲并记入 inFlightMutations
+    put('replay-dir/added.ts', '');
+    await index.notifyMutated(['replay-dir']);
+
+    // 3. 切入 commit-replay 拦截并放行 rebuild，使其精确停在提交重放窗口内
+    phase = 'commit-replay';
+    rebuildRelease.resolve(Buffer.from('*.never\n', 'utf-8'));
+    await replayEntered.promise;
+
+    // 4. 在提交重放窗口内抵达新的增量变更
+    put('late-during-replay.ts', '');
+    const latePromise = index.notifyMutated(['late-during-replay.ts']);
+
+    // 5. 放行重放并等待全部落定
+    replayRelease.resolve(Buffer.from('*.never\n', 'utf-8'));
+    await Promise.all([rebuildPromise, latePromise]);
+
+    // 断言：inFlightMutations 必须彻底清零（零泄漏），且 late-during-replay.ts 已正确收录
+    expect(index['inFlightMutations'].size).toBe(0);
+    expect((await index.search('late-during-replay')).hits).toEqual([
+      { path: 'late-during-replay.ts', isDirectory: false },
+    ]);
+    expect((await index.search('replay-dir/added')).hits).toEqual([
+      { path: 'replay-dir/added.ts', isDirectory: false },
+    ]);
+  });
+
+  it('watch 命中既有目录时，普通文件被替换为目录须补扫其全部子孙', async () => {
+    put('parent/module-a', 'originally a file');
+    const index = trackIndex(new WorkspaceFileIndex(tmpDir, { enableWatch: false }));
+    await index.start();
+
+    expect((await index.search('module-a')).hits).toEqual([
+      { path: 'parent/module-a', isDirectory: false },
+    ]);
+
+    // 磁盘上把普通文件 parent/module-a 替换为包含深层子项的目录
+    fs.unlinkSync(path.join(tmpDir, 'parent/module-a'));
+    put('parent/module-a/child.ts', '');
+    put('parent/module-a/nested/deep.ts', '');
+
+    // 直接触发 watch 路径对既有目录 parent 的单层核对（覆盖 syncExistingDirDirectChildren 的 file→dir 分支）
+    await index['applyIncrementalMutations'](['parent'], 'watch');
+
+    expect((await index.search('parent/module-a')).hits.map((h) => h.path).sort()).toEqual([
+      'parent/module-a',
+      'parent/module-a/child.ts',
+      'parent/module-a/nested',
+      'parent/module-a/nested/deep.ts',
+    ]);
+    const dirHit = (await index.search('parent/module-a')).hits.find(
+      (h) => h.path === 'parent/module-a',
+    );
+    expect(dirHit?.isDirectory).toBe(true);
+  });
+
+  it('同批先写入 upserts 后被删除或目录变文件时，不得在合并阶段复活已删条目', async () => {
+    put('sub/victim.ts', '');
+    put('sub/gate/.gitignore', CIPHER_HEAD);
+
+    let deleteDuringSubScan = false;
+    const index = trackIndex(
+      new WorkspaceFileIndex(tmpDir, {
+        enableWatch: false,
+        ignoreHooks: {
+          readEncryptedFallback: async () => {
+            if (deleteDuringSubScan) {
+              deleteDuringSubScan = false;
+              // sub 的 BFS 已收录 sub/victim.ts 后、同一批处理到第二项 sub/victim.ts 前删除它
+              fs.rmSync(path.join(tmpDir, 'sub/victim.ts'), { force: true });
+            }
+            return Buffer.from('*.never\n', 'utf-8');
+          },
+        },
+      }),
+    );
+    await index.start();
+
+    deleteDuringSubScan = true;
+    await index.notifyMutated(['sub', 'sub/victim.ts']);
+    expect((await index.search('victim')).hits).toEqual([]);
+
+    // 同一批先扫描 dir2（写入 dir2/inner.ts 到 upserts），后 dir2 变为同名普通文件
+    put('dir2/inner.ts', '');
+    put('dir2/gate2/.gitignore', CIPHER_HEAD);
+    await index.notifyMutated(['dir2']);
+    expect((await index.search('inner')).hits).toEqual([
+      { path: 'dir2/inner.ts', isDirectory: false },
+    ]);
+
+    let replaceDirWithFile = false;
+    const index2 = trackIndex(
+      new WorkspaceFileIndex(tmpDir, {
+        enableWatch: false,
+        ignoreHooks: {
+          readEncryptedFallback: async (absPath) => {
+            if (replaceDirWithFile && absPath.includes('gate2')) {
+              replaceDirWithFile = false;
+              fs.rmSync(path.join(tmpDir, 'dir2'), { recursive: true, force: true });
+              put('dir2', 'now a plain file');
+            }
+            return Buffer.from('*.never\n', 'utf-8');
+          },
+        },
+      }),
+    );
+    await index2.start();
+    replaceDirWithFile = true;
+    // 同批：先处理 dir2/inner.ts（会把 dir2 与 dir2/inner.ts 写入 upserts），但这里通过
+    // 先处理 ['dir2', 'dir2/inner.ts'] 或先扫描 ['dir2/gate2', 'dir2'] 验证目录变文件清理 upserts 子孙
+    await index2.notifyMutated(['dir2/gate2', 'dir2']);
+    expect((await index2.search('dir2')).hits).toEqual([{ path: 'dir2', isDirectory: false }]);
+    expect((await index2.search('gate2')).hits).toEqual([]);
+    expect((await index2.search('inner')).hits).toEqual([]);
+  });
+
+  it('增量补扫新增子目录（notify 与 watch 路径）命中密文 .gitignore 时须同步 hasSkippedEncryptedGitignore', async () => {
+    put('plain.ts', '');
+    const index = trackIndex(new WorkspaceFileIndex(tmpDir, { enableWatch: false }));
+    await index.start();
+    expect(index.hasSkippedEncryptedGitignore()).toBe(false);
+
+    // 路径 A：notifyMutated 补扫新增含密文 .gitignore 的子目录
+    put('enc-notify/.gitignore', CIPHER_HEAD);
+    put('enc-notify/a.ts', '');
+    await index.notifyMutated(['enc-notify']);
+    expect(index.hasSkippedEncryptedGitignore()).toBe(true);
+
+    // 路径 B：watch 单层核对既有目录时发现含密文 .gitignore 的新子目录
+    put('parent/keep.ts', '');
+    const indexWatch = trackIndex(new WorkspaceFileIndex(tmpDir, { enableWatch: false }));
+    await indexWatch.start();
+    // 清理 enc-notify 使 indexWatch 初始无密文跳过
+    fs.rmSync(path.join(tmpDir, 'enc-notify'), { recursive: true, force: true });
+    await indexWatch.notifyMutated(['.gitignore']);
+    expect(indexWatch.hasSkippedEncryptedGitignore()).toBe(false);
+
+    put('parent/enc-child/.gitignore', CIPHER_HEAD);
+    put('parent/enc-child/b.ts', '');
+    await indexWatch['applyIncrementalMutations'](['parent'], 'watch');
+    expect(indexWatch.hasSkippedEncryptedGitignore()).toBe(true);
+  });
+});
+
 describe('worker 隔离约束：零 electron 运行期依赖', () => {
   it('workspace-file-index.ts 与 workspace-fs.ts 源码均不引入 electron', () => {
     const idxSrc = fs.readFileSync(

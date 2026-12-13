@@ -197,6 +197,23 @@ function pruneLayersByPrefix(layersByDir: Map<string, GitignoreLayer>, relPath: 
   }
 }
 
+/** 清理本批 `upserts` 中目标路径自身（可选）及其全部子孙，防同批先写后删导致复活 */
+function pruneUpserts(
+  upserts: Map<string, PathCandidate>,
+  relPath: string,
+  includeSelf: boolean,
+): void {
+  if (includeSelf) {
+    upserts.delete(relPath);
+  }
+  const prefix = `${relPath}/`;
+  for (const key of upserts.keys()) {
+    if (key.startsWith(prefix)) {
+      upserts.delete(key);
+    }
+  }
+}
+
 /**
  * 纯内存工作空间文件索引引擎：
  * - 并发 BFS 扫描 + 多仓嵌套 `.gitignore` 栈 + 固定黑名单目录；
@@ -230,6 +247,8 @@ export class WorkspaceFileIndex {
   private skippedEncryptedGitignore = false;
 
   private scanInFlight = false;
+  /** 仅在全量扫描进行中且尚未进入原子提交前为 true，用于捕获扫描期间抵达的增量变更 */
+  private capturingInFlightMutations = false;
   private activeScanGen = 0;
   private activeScanPromise: Promise<void> | null = null;
   private rebuildPending = false;
@@ -489,7 +508,7 @@ export class WorkspaceFileIndex {
     }
 
     const paths = Array.from(filtered);
-    if (this.scanInFlight) {
+    if (this.capturingInFlightMutations) {
       for (let i = 0; i < paths.length; i++) {
         this.inFlightMutations.add(paths[i]!);
       }
@@ -541,6 +560,7 @@ export class WorkspaceFileIndex {
 
     this.ready = false;
     this.scanInFlight = false;
+    this.capturingInFlightMutations = false;
     this.rebuildPending = false;
     this.indexTruncated = false;
     this.rootTruncated = false;
@@ -596,6 +616,8 @@ export class WorkspaceFileIndex {
   private launchScan(isInitial: boolean): Promise<void> {
     const scanGen = ++this.activeScanGen;
     this.scanInFlight = true;
+    this.capturingInFlightMutations = true;
+    this.inFlightMutations.clear();
     if (isInitial) {
       this.buildingEntries = [];
       this.buildingTruncated = false;
@@ -628,33 +650,42 @@ export class WorkspaceFileIndex {
         return;
       }
 
-      // 原子切换就绪缓冲（双缓冲重建期间旧 entries 始终未被改动）
-      this.entries = result.entries;
-      this.rootEntries = result.rootEntries;
-      this.layersByDir = result.layersByDir;
-      this.indexTruncated = result.truncated;
-      this.rootTruncated = result.rootTruncated;
-      this.skippedEncryptedGitignore = result.skippedEncrypted;
-      this.buildingEntries = [];
-      this.buildingTruncated = false;
-      this.lastFullScanAt = Date.now();
-
-      const wasReady = this.ready;
-      this.ready = true;
-      shouldNotifyReady = !wasReady;
-
-      // 重放扫描期间抵达的增量变更，防止新提交缓冲覆盖在途变更
-      if (this.inFlightMutations.size > 0 && !this.disposed) {
-        const replay = Array.from(this.inFlightMutations);
-        this.inFlightMutations.clear();
-        if (replay.length > WATCH_REBUILD_THRESHOLD) {
-          this.rebuildPending = true;
-        } else {
-          await this.enqueueMutation(() => this.applyIncrementalMutations(replay, 'notify'));
+      // 将双缓冲提交与在途变更重放整体纳入 mutationChain 串行执行：
+      // 1. 确保早先启动的慢增量变更全部完成后再原子切换 entries / layersByDir，杜绝旧结果回写新缓冲；
+      // 2. 切换后先置 capturingInFlightMutations = false 再重放，重放窗口内新抵达的变更直接排队在后且不泄漏。
+      await this.enqueueMutation(async () => {
+        if (this.disposed || scanGen !== this.activeScanGen) {
+          return;
         }
-      }
+
+        this.entries = result.entries;
+        this.rootEntries = result.rootEntries;
+        this.layersByDir = result.layersByDir;
+        this.indexTruncated = result.truncated;
+        this.rootTruncated = result.rootTruncated;
+        this.skippedEncryptedGitignore = result.skippedEncrypted;
+        this.buildingEntries = [];
+        this.buildingTruncated = false;
+        this.lastFullScanAt = Date.now();
+
+        const wasReady = this.ready;
+        this.ready = true;
+        shouldNotifyReady = !wasReady;
+
+        this.capturingInFlightMutations = false;
+        if (this.inFlightMutations.size > 0 && !this.disposed) {
+          const replay = Array.from(this.inFlightMutations);
+          this.inFlightMutations.clear();
+          if (replay.length > WATCH_REBUILD_THRESHOLD) {
+            this.rebuildPending = true;
+          } else {
+            await this.applyIncrementalMutations(replay, 'notify');
+          }
+        }
+      });
     } finally {
       if (scanGen === this.activeScanGen) {
+        this.capturingInFlightMutations = false;
         this.scanInFlight = false;
         this.activeScanPromise = null;
 
@@ -1003,7 +1034,7 @@ export class WorkspaceFileIndex {
     }
     if (paths.length === 0) return;
 
-    if (this.scanInFlight) {
+    if (this.capturingInFlightMutations) {
       for (let i = 0; i < paths.length; i++) {
         this.inFlightMutations.add(paths[i]!);
       }
@@ -1059,6 +1090,42 @@ export class WorkspaceFileIndex {
     return { ignoredByAncestor: false, ancestors, layers };
   }
 
+  /** 扫描新增或类型变更目录的子树，并将条目、规则帧、截断与密文跳过状态同步到当前索引 */
+  private async scanAndMergeSubtree(
+    absDir: string,
+    relDir: string,
+    childDepth: number,
+    layers: readonly GitignoreLayer[],
+    upserts: Map<string, PathCandidate>,
+  ): Promise<void> {
+    const subResult = await this.runBfsScan(
+      {
+        absDir,
+        relDir,
+        depth: childDepth,
+        layers,
+      },
+      [],
+      Math.max(0, this.maxEntries),
+      null,
+      false,
+    );
+    if (this.disposed) return;
+    for (const [k, v] of subResult.layersByDir) {
+      this.layersByDir.set(k, v);
+    }
+    for (let si = 0; si < subResult.entries.length; si++) {
+      const item = subResult.entries[si]!;
+      upserts.set(item.path, item);
+    }
+    if (subResult.truncated) {
+      this.indexTruncated = true;
+    }
+    if (subResult.skippedEncrypted) {
+      this.skippedEncryptedGitignore = true;
+    }
+  }
+
   /** 增量同步 ≤ WATCH_REBUILD_THRESHOLD 条路径变更至已就绪 `entries` */
   private async applyIncrementalMutations(
     paths: readonly string[],
@@ -1078,11 +1145,15 @@ export class WorkspaceFileIndex {
     const removedExact = new Set<string>();
     const removedPrefixes: string[] = [];
     const upserts = new Map<string, PathCandidate>();
+    // 批内祖先目录真目录校验缓存（防穿透符号链接祖先目录造成越界或目录环）
+    const validDirAncestors = new Map<string, boolean>();
 
     const markRemoved = (relPath: string): void => {
       removedExact.add(relPath);
       removedPrefixes.push(`${relPath}/`);
       pruneLayersByPrefix(this.layersByDir, relPath);
+      pruneUpserts(upserts, relPath, true);
+      validDirAncestors.set(relPath, false);
     };
 
     for (let i = 0; i < paths.length; i++) {
@@ -1091,6 +1162,31 @@ export class WorkspaceFileIndex {
       const { ignoredByAncestor, ancestors, layers } = this.collectAncestorContext(relPath);
       if (ignoredByAncestor) {
         markRemoved(relPath);
+        continue;
+      }
+
+      // 逐段 lstat 核验全部祖先均为真实目录而非符号链接，防止 OS 沿中间符号链接逃逸或入环
+      let ancestorBlocked = false;
+      for (let ai = 0; ai < ancestors.length; ai++) {
+        const anc = ancestors[ai]!;
+        let validDir = validDirAncestors.get(anc);
+        if (validDir === undefined) {
+          try {
+            const ancStat = await fs.promises.lstat(path.join(this.realRoot, anc));
+            validDir = !ancStat.isSymbolicLink() && ancStat.isDirectory();
+          } catch {
+            validDir = false;
+          }
+          if (this.disposed) return;
+          validDirAncestors.set(anc, validDir);
+        }
+        if (!validDir) {
+          markRemoved(relPath);
+          ancestorBlocked = true;
+          break;
+        }
+      }
+      if (ancestorBlocked) {
         continue;
       }
 
@@ -1123,7 +1219,7 @@ export class WorkspaceFileIndex {
         continue;
       }
 
-      // 确保缺失的祖先目录也被收录（例如直接通知深层新文件路径）
+      // 确保缺失的祖先目录也被收录（已通过上述逐段真实目录 lstat 校验）
       for (let ai = 0; ai < ancestors.length; ai++) {
         const anc = ancestors[ai]!;
         if (!upserts.has(anc)) {
@@ -1135,40 +1231,22 @@ export class WorkspaceFileIndex {
       upserts.set(relPath, makePathCandidate(relPath, isDir, depth));
 
       if (!isDir) {
-        // 若同名路径此前为目录，清除其全部旧子孙
+        // 若同名路径此前为目录，清除其全部旧子孙（含同批早先写入 upserts 的子孙）
         removedPrefixes.push(`${relPath}/`);
         pruneLayersByPrefix(this.layersByDir, relPath);
+        pruneUpserts(upserts, relPath, false);
+        validDirAncestors.set(relPath, false);
         continue;
       }
+      validDirAncestors.set(relPath, true);
 
       // 目录处理：显式 notify 或新发现目录做局部子树 BFS 补扫；watch 触发的既有目录仅核对直接子项
       if (source === 'notify' || !existingDirPaths.has(relPath)) {
         removedPrefixes.push(`${relPath}/`);
         pruneLayersByPrefix(this.layersByDir, relPath);
-        const subtreeBudget = Math.max(0, this.maxEntries);
-        const subResult = await this.runBfsScan(
-          {
-            absDir: absPath,
-            relDir: relPath,
-            depth: depth + 1,
-            layers,
-          },
-          [],
-          subtreeBudget,
-          null,
-          false,
-        );
+        pruneUpserts(upserts, relPath, false);
+        await this.scanAndMergeSubtree(absPath, relPath, depth + 1, layers, upserts);
         if (this.disposed) return;
-        for (const [k, v] of subResult.layersByDir) {
-          this.layersByDir.set(k, v);
-        }
-        for (let si = 0; si < subResult.entries.length; si++) {
-          const item = subResult.entries[si]!;
-          upserts.set(item.path, item);
-        }
-        if (subResult.truncated) {
-          this.indexTruncated = true;
-        }
       } else {
         await this.syncExistingDirDirectChildren(
           absPath,
@@ -1240,6 +1318,7 @@ export class WorkspaceFileIndex {
         removedExact.add(relDir);
         removedPrefixes.push(`${relDir}/`);
         pruneLayersByPrefix(this.layersByDir, relDir);
+        pruneUpserts(upserts, relDir, true);
       }
       return;
     }
@@ -1275,35 +1354,30 @@ export class WorkspaceFileIndex {
       if (prevIsDir === undefined) {
         upserts.set(childRel, makePathCandidate(childRel, isDir, childDepth));
         if (isDir) {
-          const subResult = await this.runBfsScan(
-            {
-              absDir: path.join(absDir, d.name),
-              relDir: childRel,
-              depth: childDepth + 1,
-              layers,
-            },
-            [],
-            Math.max(0, this.maxEntries),
-            null,
-            false,
+          await this.scanAndMergeSubtree(
+            path.join(absDir, d.name),
+            childRel,
+            childDepth + 1,
+            layers,
+            upserts,
           );
           if (this.disposed) return;
-          for (const [k, v] of subResult.layersByDir) {
-            this.layersByDir.set(k, v);
-          }
-          for (let si = 0; si < subResult.entries.length; si++) {
-            const item = subResult.entries[si]!;
-            upserts.set(item.path, item);
-          }
-          if (subResult.truncated) {
-            this.indexTruncated = true;
-          }
         }
       } else if (prevIsDir !== isDir) {
         upserts.set(childRel, makePathCandidate(childRel, isDir, childDepth));
-        if (!isDir) {
-          removedPrefixes.push(`${childRel}/`);
-          pruneLayersByPrefix(this.layersByDir, childRel);
+        removedPrefixes.push(`${childRel}/`);
+        pruneLayersByPrefix(this.layersByDir, childRel);
+        pruneUpserts(upserts, childRel, false);
+        if (isDir) {
+          // 文件或符号链接被替换为真实目录：补扫新目录全部子孙
+          await this.scanAndMergeSubtree(
+            path.join(absDir, d.name),
+            childRel,
+            childDepth + 1,
+            layers,
+            upserts,
+          );
+          if (this.disposed) return;
         }
       }
     }
@@ -1313,6 +1387,7 @@ export class WorkspaceFileIndex {
         removedExact.add(oldChild);
         removedPrefixes.push(`${oldChild}/`);
         pruneLayersByPrefix(this.layersByDir, oldChild);
+        pruneUpserts(upserts, oldChild, true);
       }
     }
   }
