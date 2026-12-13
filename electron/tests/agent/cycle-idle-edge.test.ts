@@ -45,6 +45,7 @@ import { rebuildSessionContext } from '../../src/main/agent/turn-reconstructor';
 import { buildHandoffMeta } from '../../src/main/agent/receipt-meta';
 import {
   __resetDispatchRegistryForTest,
+  dispatchRegistry,
 } from '../../src/main/agent/dispatch-registry';
 import {
   DISPATCH_EVENT_TYPE,
@@ -800,6 +801,7 @@ describe('强制收尾不闭合（设计 D16）', () => {
 describe('硬超时收尾（设计 D17）', () => {
   it('硬超时：周期闭合后主 agent 空闲则被叫起收尾', async () => {
     await dispatchOne(sess1);
+    dispatchRegistry.settle('t-1', 'completed', '测试落定（硬超时收尾前提：周期内已无在途链）');
     await fireHardTimeout(sess1);
     await flushWake();
     expect(hasOpenCycle(sess1).open).toBe(false);
@@ -810,6 +812,7 @@ describe('硬超时收尾（设计 D17）', () => {
 
   it('硬超时：主 agent 在忙则注入队长自己的流，不另起回合（I-2 注入目标锁）', async () => {
     await dispatchOne(sess1);
+    dispatchRegistry.settle('t-1', 'completed', '测试落定（硬超时收尾前提：周期内已无在途链）');
     leaderBusyWithStream('ssi-1');
     await fireHardTimeout(sess1);
     await flushWake();
@@ -822,6 +825,7 @@ describe('硬超时收尾（设计 D17）', () => {
 
   it('硬超时：车道单条目被成员覆盖，聚合指令仍注进队长自己的流（不叫起、不误注成员流）', async () => {
     await dispatchOne(sess1);
+    dispatchRegistry.settle('t-1', 'completed', '测试落定（硬超时收尾前提：周期内已无在途链）');
     leaderBusyWithStream('ssi-1');
     // 另一成员的回合覆盖单条目车道（队长回合仍在跑）
     registerLane(sess1, { taskId: null, streamSessionId: 'ssi-sub', assignmentId: 'inst-sub' });
@@ -839,6 +843,7 @@ describe('硬超时收尾（设计 D17）', () => {
 
   it('硬超时叫起不受投递队列已清影响（先 clear 后叫起——复核只判停止标记）', async () => {
     await dispatchOne(sess1);
+    dispatchRegistry.settle('t-1', 'completed', '测试落定（硬超时收尾前提：周期内已无在途链）');
     // 超时回调的序列：clear → endCycle → 叫起。投递状态在 clear 后不存在，
     // 叫起仍必须发生（超时收尾不进回执队列——唯一例外投递）
     svc.__receiptDeliveryForTest().clear(sess1);
@@ -850,6 +855,7 @@ describe('硬超时收尾（设计 D17）', () => {
 
   it('硬超时叫起派发的挂起期间会话被 stopAll → 放弃叫起（停止标记复核）', async () => {
     await dispatchOne(sess1);
+    dispatchRegistry.settle('t-1', 'completed', '测试落定（硬超时收尾前提：周期内已无在途链）');
     let releaseEnsure!: () => void;
     const ensureGate = new Promise<void>((r) => {
       releaseEnsure = r;
