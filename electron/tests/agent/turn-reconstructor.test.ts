@@ -894,6 +894,220 @@ describe('rebuildTurn 主消息 context 重放（I1 + M3）', async () => {
       fs.rmSync(badDir, { recursive: true, force: true });
     }
   });
+
+  // === 文件夹引用与跨会话引用（spec 2026-12-13 §4.4.2，Review Focus #4）：
+  //     parseContextJson 保留 folders 与 sessions，畸形字段独立降级不连累 skills/files/images ===
+  it('24. 首条 user 消息 context_json 含 folders 与 sessions → resume 重放包含 <folder> 与 <session> 块', async () => {
+    const ctxDir = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-turn-folder-'));
+    try {
+      fs.mkdirSync(path.join(ctxDir, 'backend/erp-order'), { recursive: true });
+      fs.writeFileSync(
+        path.join(ctxDir, 'backend/erp-order/OrderController.java'),
+        'class OrderController {}',
+      );
+      setExpanderDeps({
+        skillRoots: [],
+        workspaceDir: () => ctxDir,
+        sessionMeta: (id) =>
+          id === 'sess-ref-1'
+            ? {
+                workspaceId: 'ws-x',
+                title: '订单讨论',
+                kind: 'chat',
+                lastMessageAt: 1700000000000,
+                memberNames: ['开发助手'],
+                messageCount: 5,
+              }
+            : null,
+      });
+
+      insertOwnerMessageWithCtx(
+        '继续排查订单接口',
+        JSON.stringify({
+          skills: [],
+          files: [],
+          folders: [{ path: 'backend/erp-order' }],
+          sessions: [{ sessionId: 'sess-ref-1', title: '订单讨论' }],
+        }),
+      );
+      startStream('ss-userfolder-1');
+      __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-userfolder-1', delta: '正在排查' });
+      __flushEventBufferForTest();
+
+      const turn = await rebuildTurn('ss-userfolder-1');
+
+      expect(turn.degenerate).toBe(false);
+      expect(turn.messages[0]!.role).toBe('user');
+      expect(turn.messages[0]!.content).toContain('<user-context>');
+      expect(turn.messages[0]!.content).toContain('<folder path="backend/erp-order" files="1" dirs="0">');
+      expect(turn.messages[0]!.content).toContain('- OrderController.java');
+      expect(turn.messages[0]!.content).toContain('<session id="sess-ref-1" title="订单讨论">');
+      expect(turn.messages[0]!.content).toContain('read_session');
+      expect(turn.messages[0]!.content.endsWith('继续排查订单接口')).toBe(true);
+
+      // 空 body 仅含 folders 时同样保留为首条 user 消息（不被 M3 误判为空上下文跳过）
+      insertOwnerMessageWithCtx(
+        '',
+        JSON.stringify({
+          skills: [],
+          files: [],
+          folders: [{ path: 'backend/erp-order' }],
+        }),
+      );
+      startStream('ss-userfolder-only');
+      __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-userfolder-only', delta: '收到目录' });
+      __flushEventBufferForTest();
+
+      const folderOnly = await rebuildTurn('ss-userfolder-only');
+      expect(folderOnly.messages[0]!.role).toBe('user');
+      expect(folderOnly.messages[0]!.content).toContain('<folder path="backend/erp-order"');
+    } finally {
+      setExpanderDeps({});
+      fs.rmSync(ctxDir, { recursive: true, force: true });
+    }
+  });
+
+  it('25. 损坏的 folders / sessions 被安全忽略，不连累合法 skills / files / images；历史无 folders 字段照常重放', async () => {
+    const ctxDir = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-turn-folderbad-'));
+    const skillRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-turn-skill-'));
+    try {
+      fs.writeFileSync(path.join(ctxDir, 'notes.md'), '会议纪要内容');
+      fs.writeFileSync(path.join(ctxDir, 'shot.png'), Buffer.from([9]));
+      fs.mkdirSync(path.join(ctxDir, 'backend/erp-order'), { recursive: true });
+      fs.writeFileSync(path.join(ctxDir, 'backend/erp-order/index.ts'), 'export {};');
+      fs.mkdirSync(path.join(skillRoot, 'my-skill'), { recursive: true });
+      fs.writeFileSync(path.join(skillRoot, 'my-skill/SKILL.md'), '---\nname: 审查规范\n---\n按清单逐项检查');
+
+      setExpanderDeps({
+        skillRoots: [skillRoot],
+        workspaceDir: () => ctxDir,
+        sessionMeta: (id) =>
+          id === 'sess-ref-1'
+            ? {
+                workspaceId: 'ws-x',
+                title: '订单讨论',
+                kind: 'chat',
+                lastMessageAt: 1700000000000,
+                memberNames: ['开发助手'],
+                messageCount: 3,
+              }
+            : null,
+      });
+
+      // 场景 A：folders 非数组 → 忽略 folders，合法 skills + files 照常重放
+      insertOwnerMessageWithCtx(
+        '场景A',
+        JSON.stringify({
+          skills: [{ slug: 'my-skill', name: '审查规范' }],
+          files: [{ path: 'notes.md' }],
+          folders: 'not-an-array',
+        }),
+      );
+      startStream('ss-folder-bad-nonarr');
+      __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-folder-bad-nonarr', delta: 'A' });
+      __flushEventBufferForTest();
+
+      const tA = await rebuildTurn('ss-folder-bad-nonarr');
+      expect(tA.messages[0]!.content).toContain('<skill name="审查规范">');
+      expect(tA.messages[0]!.content).toContain('按清单逐项检查');
+      expect(tA.messages[0]!.content).toContain('<file path="notes.md">');
+      expect(tA.messages[0]!.content).toContain('会议纪要内容');
+      expect(tA.messages[0]!.content).not.toContain('<folder');
+
+      // 场景 B：folders 元素缺 path 或空白 path → 忽略 folders，合法 files + sessions 照常重放
+      insertOwnerMessageWithCtx(
+        '场景B',
+        JSON.stringify({
+          skills: [],
+          files: [{ path: 'notes.md' }],
+          folders: [{ path: 'backend/erp-order' }, { missingPath: true }],
+          sessions: [{ sessionId: 'sess-ref-1', title: '订单讨论' }],
+        }),
+      );
+      startStream('ss-folder-bad-elem');
+      __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-folder-bad-elem', delta: 'B' });
+      __flushEventBufferForTest();
+
+      const tB = await rebuildTurn('ss-folder-bad-elem');
+      expect(tB.messages[0]!.content).toContain('<file path="notes.md">');
+      expect(tB.messages[0]!.content).toContain('<session id="sess-ref-1" title="订单讨论">');
+      expect(tB.messages[0]!.content).not.toContain('<folder');
+
+      // 场景 B2：folders 元素 path 仅空白或元素为 null → 同样忽略 folders，保留合法 files
+      insertOwnerMessageWithCtx(
+        '场景B2',
+        JSON.stringify({
+          skills: [],
+          files: [{ path: 'notes.md' }],
+          folders: [{ path: '   ' }],
+        }),
+      );
+      startStream('ss-folder-bad-blank');
+      __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-folder-bad-blank', delta: 'B2' });
+      __flushEventBufferForTest();
+
+      const tB2 = await rebuildTurn('ss-folder-bad-blank');
+      expect(tB2.messages[0]!.content).toContain('<file path="notes.md">');
+      expect(tB2.messages[0]!.content).not.toContain('<folder');
+
+      insertOwnerMessageWithCtx(
+        '场景B3',
+        JSON.stringify({
+          skills: [],
+          files: [{ path: 'notes.md' }],
+          folders: [null],
+        }),
+      );
+      startStream('ss-folder-bad-null');
+      __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-folder-bad-null', delta: 'B3' });
+      __flushEventBufferForTest();
+
+      const tB3 = await rebuildTurn('ss-folder-bad-null');
+      expect(tB3.messages[0]!.content).toContain('<file path="notes.md">');
+      expect(tB3.messages[0]!.content).not.toContain('<folder');
+
+      // 场景 C：sessions 损坏（空白 sessionId）→ 忽略 sessions，合法 folders + files + images 照常重放
+      insertOwnerMessageWithCtx(
+        '场景C',
+        JSON.stringify({
+          skills: [],
+          files: [{ path: 'notes.md' }],
+          folders: [{ path: 'backend/erp-order' }],
+          images: [{ path: 'shot.png', w: 120, h: 90 }],
+          sessions: [{ sessionId: '   ', title: '损坏会话' }],
+        }),
+      );
+      startStream('ss-session-bad-elem');
+      __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-session-bad-elem', delta: 'C' });
+      __flushEventBufferForTest();
+
+      const tC = await rebuildTurn('ss-session-bad-elem');
+      expect(tC.messages[0]!.content).toContain('<folder path="backend/erp-order"');
+      expect(tC.messages[0]!.content).toContain('<file path="notes.md">');
+      expect(tC.messages[0]!.content).not.toContain('<session');
+      expect(tC.messages[0]!.images).toHaveLength(1);
+      expect(tC.messages[0]!.images![0]!.path).toBe('shot.png');
+
+      // 场景 D：历史消息无 folders / sessions 字段 → 照常重放
+      insertOwnerMessageWithCtx(
+        '历史消息',
+        JSON.stringify({ skills: [], files: [{ path: 'notes.md' }] }),
+      );
+      startStream('ss-folder-legacy');
+      __routeChunkToBufferForTest({ type: 'text', streamSessionId: 'ss-folder-legacy', delta: 'D' });
+      __flushEventBufferForTest();
+
+      const tD = await rebuildTurn('ss-folder-legacy');
+      expect(tD.messages[0]!.content).toContain('<file path="notes.md">');
+      expect(tD.messages[0]!.content).toContain('会议纪要内容');
+      expect(tD.messages[0]!.content).not.toContain('<folder');
+      expect(tD.messages[0]!.content).not.toContain('<session');
+    } finally {
+      setExpanderDeps({});
+      fs.rmSync(ctxDir, { recursive: true, force: true });
+      fs.rmSync(skillRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 // ══ D18 回归锁（spec 2026-11-26-autonomous-leader-continuous-reply §6.3/§9 先复现再修清单）══
