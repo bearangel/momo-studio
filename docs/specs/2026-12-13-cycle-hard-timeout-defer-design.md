@@ -1,7 +1,7 @@
 # 周期硬超时顺延（活着不砍）设计
 
 - 日期：2026-12-13
-- 状态：待负责人批准
+- 状态：已实施（分支 `feat/cycle-hard-timeout-defer`，2026-12-13 合入）
 - 上游：`docs/specs/2026-11-22-conversation-cycle-model-design.md`（硬超时一节；实施时在原节就地加注指向本文）
 - 分支预命名：`feat/cycle-hard-timeout-defer`
 
