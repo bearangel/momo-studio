@@ -71,9 +71,11 @@ vi.mock('../../src/main/agent/cycle-guard', async (importOriginal) => {
 });
 
 // ③-D5（终审 Minor 1 修复环）：cycleTaskIds 故障开关——armed 时抛错，模拟
-// 顺延判定读库失败（其余调用点透传真实实现，armed=false 对全部既有用例零影响）
-const { cycleTaskIdsFailState } = vi.hoisted(() => ({
+// 顺延判定读库失败；③-D6：pushCycleRow 记录 spy（透传真实实现——只观察不改
+// 行为）。两者 armed/log 清空前对全部既有用例零影响
+const { cycleTaskIdsFailState, cycleRowPushLog } = vi.hoisted(() => ({
   cycleTaskIdsFailState: { armed: false },
+  cycleRowPushLog: [] as Array<{ sessionId: string; eventType: string }>,
 }));
 vi.mock('../../src/main/agent/cycle-state', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/main/agent/cycle-state')>();
@@ -85,12 +87,35 @@ vi.mock('../../src/main/agent/cycle-state', async (importOriginal) => {
       if (cycleTaskIdsFailState.armed) throw new Error('模拟顺延判定读库失败');
       return actual.cycleTaskIds(...args);
     },
+    pushCycleRow: (row: Parameters<typeof actual.pushCycleRow>[0]): void => {
+      cycleRowPushLog.push({ sessionId: row.sessionId, eventType: row.eventType });
+      actual.pushCycleRow(row);
+    },
+  };
+});
+
+// ③-D7：insertMessage 故障开关——armed 时抛错，模拟顺延提示行落库失败
+//（其余导出透传真实实现，armed=false 对全部既有用例零影响）
+const { insertMessageFailState } = vi.hoisted(() => ({
+  insertMessageFailState: { armed: false },
+}));
+vi.mock('../../src/main/storage/messages/repo', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/storage/messages/repo')>();
+  return {
+    ...actual,
+    insertMessage: (
+      ...args: Parameters<typeof actual.insertMessage>
+    ): ReturnType<typeof actual.insertMessage> => {
+      if (insertMessageFailState.armed) throw new Error('模拟落行失败');
+      return actual.insertMessage(...args);
+    },
   };
 });
 
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { getTask } from '../../src/main/storage/tasks/repo';
+import { listMessagesBySession } from '../../src/main/storage/messages/repo';
 import { logger } from '../../src/main/logger';
 import {
   executeDispatch,
@@ -342,7 +367,10 @@ async function seedDispatch(
 // ══════════════════════════════════════════════════════════════════════════
 
 describe('①②③ endCycle / 幂等 / 硬超时（RouterService 级）', () => {
-  beforeEach(() => vi.useFakeTimers());
+  beforeEach(() => {
+    vi.useFakeTimers();
+    cycleRowPushLog.length = 0; // ③-D6 push 记录 spy 的用例隔离
+  });
   afterEach(() => vi.useRealTimers());
 
   /** 标准场景：队长车道 + 2 条真实注册链（首条 dispatch 落锚点并武装看门狗——生产时序） */
@@ -527,6 +555,50 @@ describe('①②③ endCycle / 幂等 / 硬超时（RouterService 级）', () =>
       expect(pm.steer).not.toHaveBeenCalled();
     } finally {
       cycleTaskIdsFailState.armed = false;
+    }
+  });
+
+  it('③-D6 顺延落可见性行：cycle_deferred system 行 + pushCycleRow 推送 + 日志字段 expiredTimeoutMin', async () => {
+    const infoSpy = vi.spyOn(logger, 'info');
+    await setupCycle();
+    await vi.advanceTimersByTimeAsync(60 * 60_000 + 1);
+    // 行落库：sender / eventType / body 三断言（body ≤80 字符——SystemEventCard 完整显示）
+    const rows = listMessagesBySession(sessChatId).filter((m) => m.eventType === 'cycle_deferred');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.sender).toBe('system');
+    expect(rows[0]!.body).toContain('【周期顺延】');
+    expect(rows[0]!.body).toContain('周期 #1');
+    expect(rows[0]!.body).toContain('2 条链在途');
+    // 实时推送（live 会话可见性的交付面——与锚点 / 汇总卡同通道）
+    expect(cycleRowPushLog).toContainEqual({ sessionId: sessChatId, eventType: 'cycle_deferred' });
+    // 日志字段改名：记的是刚到期的旧窗口值（重挂现读设置，新窗口可能已变）
+    expect(infoSpy).toHaveBeenCalledWith(
+      expect.stringContaining('顺延'),
+      expect.objectContaining({
+        sessionId: sessChatId,
+        cycleNo: 1,
+        inFlightCount: 2,
+        expiredTimeoutMin: 60,
+      }),
+    );
+    expect(hasOpenCycle(sessChatId).open).toBe(true); // 顺延主链路不受可见性附属物影响
+  });
+
+  it('③-D7 顺延提示行落库失败 → fail-soft：顺延照旧、warn 留痕（不中断不重试）', async () => {
+    const warnSpy = vi.spyOn(logger, 'warn');
+    await setupCycle(); // 开周期 + 武装看门狗（开关关闭——锚点 / 派发行正常落库）
+    insertMessageFailState.armed = true; // 只让 defer 提示行的 insert 抛错
+    try {
+      await vi.advanceTimersByTimeAsync(60 * 60_000 + 1);
+      expect(hasOpenCycle(sessChatId).open).toBe(true); // 顺延照旧
+      expect(dispatchRegistry.get('T-cyc-a')?.status).toBe('in_flight');
+      expect(__cycleHardTimersForTest().map((t) => t.sessionId)).toEqual([sessChatId]); // 重挂照旧
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('顺延提示行落库失败'),
+        expect.objectContaining({ sessionId: sessChatId, cycleNo: 1 }),
+      );
+    } finally {
+      insertMessageFailState.armed = false;
     }
   });
 
