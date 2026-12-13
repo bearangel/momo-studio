@@ -48,6 +48,7 @@ import { useCallback, useEffect, useMemo, useRef } from 'react';
 import { ChevronRight, MessageSquare } from 'lucide-react';
 import { Virtuoso, type Components, type VirtuosoHandle } from 'react-virtuoso';
 import { useSessionStore } from '../../stores/session.store';
+import { useStreamStore } from '../../stores/stream.store';
 import { useTaskStore } from '../../stores/task.store';
 import { useRunPanelStore } from '../../stores/run-panel.store';
 import { useBotNameMap, useAgentNameByInstance } from '../../lib/useBotNames';
@@ -175,6 +176,12 @@ export function MessageList() {
   const virtuosoRef = useRef<VirtuosoHandle | null>(null);
   /** 无条件贴底位（自己发消息，§2.2 第 1 行末条）——followOutput 消费一次后清 */
   const forceStickyRef = useRef(false);
+  /**
+   * 流式贴底门控位（M2 兜底回接）：Virtuoso atBottomStateChange 维护的「在底部」
+   * 态（120px 窗 = 旧 isNearBottomRef 语义）。流 store 批次到达时读它决定跟不跟。
+   * 初值 true：挂载即贴底（initialTopMostItemIndex），首次状态通知前视作在底。
+   */
+  const atBottomRef = useRef(true);
   /** 末条消息 id（识别「自己发送的消息刚追加」——同旧 prevLastMsgIdRef） */
   const prevLastMsgIdRef = useRef<string | null>(null);
   /** 渲染期 flat rows 快照（桥的 scrollToMessage 稳定回调读最新值——闭包会过期） */
@@ -374,6 +381,11 @@ export function MessageList() {
     return followPolicy(isAtBottom, force);
   }, []);
 
+  /** atBottomStateChange（M2 兜底门控）：Virtuoso 的在底部态通知（120px 窗）——写 atBottomRef 供流式贴底读取 */
+  const onAtBottomChange = useCallback((atBottom: boolean) => {
+    atBottomRef.current = atBottom;
+  }, []);
+
   /** startReached（§2.2 第 4 行）：顶部触底翻页——防抖 / 到底短路在 store */
   const onStartReached = useCallback(() => {
     if (activeSessionId !== null) {
@@ -417,6 +429,26 @@ export function MessageList() {
       unregisterTimelineScroll(api);
     };
   }, [scrollToMessage]);
+
+  // ── 流式增长贴底（M2 兜底回接，spec 已知限制 3 的锚点）──────────────────────
+  // 为什么兜底是必须的：Virtuoso 的 SIZE_INCREASED realign 只在数据 / prop 变化后
+  // 的 ~100ms 武装窗内生效（dist 源码实证：realign 订阅 setTimeout(100) 自毁、
+  // 武装事件仅 totalCount / followOutput / autoscrollToBottom prop）——持续流式
+  // 期间（行集不变、无 prop 变化）武装窗早已过期，纯内容增长永远不触发 realign
+  // （真机探针实证：15 批 text_delta 增长，漂移 21→481px 无一次回贴）。
+  // 兜底按旧实现的同语义接回：stream store 订阅（组件不为此重渲染——与 v2.2
+  // 流式性能注同源）→ rAF 等 React 提交 → atBottom（120px 窗）为真才
+  // scrollToIndex 末行。rAF 内二次门控（批次与帧之间用户上滑翻假 → 该帧不滚）。
+  useEffect(() => {
+    const unsubscribe = useStreamStore.subscribe(() => {
+      if (!atBottomRef.current) return;
+      requestAnimationFrame(() => {
+        if (!atBottomRef.current) return;
+        virtuosoRef.current?.scrollToIndex({ index: 'LAST', align: 'end' });
+      });
+    });
+    return unsubscribe;
+  }, []);
 
   if (!activeSessionId) {
     return (
@@ -546,6 +578,7 @@ export function MessageList() {
         followOutput={followOutput}
         startReached={onStartReached}
         atBottomThreshold={AT_BOTTOM_THRESHOLD}
+        atBottomStateChange={onAtBottomChange}
         increaseViewportBy={INCREASE_VIEWPORT_BY}
         components={TIMELINE_COMPONENTS}
         // className 落在滚动容器上（dist 源码核实：根组件把剩余 props 透传给

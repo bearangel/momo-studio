@@ -226,7 +226,7 @@ docs/       — 设计文档(specs) + 实施计划(plans) + 开发指南(dev)
 - `docs/specs/2026-12-12-ci-packaging-design.md` — **CI 三平台安装包构建现行设计**（`package-linux.mjs` 对等脚本与 G1–G4 门禁 / build.yml job 图：typecheck 前置〔tag 时版本断言〕→ 三平台标准化脚本打包 → release〔tag 触发 + prerelease 识别〕/ 两个 electron-builder 陷阱的源头消除；附录 A 为独立评审裁定 Q1–Q5），CI 打包与安装包发布以此为准
 - `docs/plans/2026-12-12-ci-packaging.md` — CI 三平台安装包构建实施计划（6 个任务；执行期修订见文末；执行台账 `.superpowers/sdd/2026-12-12-ci-packaging/progress.md`）
 - `docs/specs/2026-12-12-session-render-perf-design.md` — **会话渲染性能 P1 设计（现行）**（切回卡顿诊断 + 三刀方案 + 测量尺子；附录 A 独立评审裁定、附录 B P1 收口与转虚拟化专项裁定），测量夹具与 A1 派生缓存实现以此为准
-- `docs/specs/2026-12-13-timeline-virtualization-design.md` — **时间线虚拟化（方向 C）设计（已实施）**（行级展平 + react-virtuoso + A2 折叠 / B 懒水合 / A3；§2.2 滚动语义映射表是合同、§2.5 门禁三件套已过——busyMs ~47×/~42×、300 行对照同级、DOM 锁中位 2；附录 A 独立评审五裁定、附录 B 实施期修订与终测收口），时间线滚动模型与翻页复合游标实现以此为准；Windows 真机终验仍悬置
+- `docs/specs/2026-12-13-timeline-virtualization-design.md` — **时间线虚拟化（方向 C）设计（已实施）**（行级展平 + react-virtuoso + A2 折叠 / B 懒水合 / A3；§2.2 滚动语义映射表是合同、§2.5 门禁三件套已过——busyMs ~47×/~42×、300 行对照同级、DOM 锁中位 2；附录 A 独立评审五裁定、附录 B 实施期修订〔含 B6：流式贴底兜底回接——Virtuoso SIZE_INCREASED realign 的 100ms 武装窗盖不住持续流式，stream 订阅 + rAF + atBottom 门控接回〕与终测收口），时间线滚动模型与翻页复合游标实现以此为准；Windows 真机终验仍悬置
 - `docs/specs/2026-08-31-agent-team-session-redesign.md` — v25 agent/会话域现行设计（去编排 + 团队 + 双会话），agent 域实现以此为准
 - `docs/specs/2026-08-23-v2.0.0-platform-refactor-design.md` — v2.0.0 现行架构设计（18 节），所有 2.x 实现的依据
 - `docs/specs/2026-07-28-agent-platform-design.md` — v1.x 早期设计（14 节），**已 superseded**；v2.0.0 起仅作历史参考

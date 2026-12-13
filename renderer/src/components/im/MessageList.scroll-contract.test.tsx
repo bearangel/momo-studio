@@ -15,9 +15,12 @@
 //   - 定位桥：挂载注册 / 卸载注销；scrollToMessage = flatIndexOf（data 空间）
 //     → scrollToIndex({ align: 'center' }) → 双 rAF → 锚点闪烁；查表 miss false
 //
-// 真滚动行为（锚定补偿、SIZE_INCREASED 贴底）不在 jsdom 断言——Task 1 真机
-// spike 已实证 + Task 10 真机终验清单覆盖。DOM 行集断言（真 Virtuoso +
-// VirtuosoMockContext）见 MessageList.test.tsx / MessageList.autoscroll.test.tsx。
+// 真滚动行为（锚定补偿）不在 jsdom 断言——Task 1 真机 spike 实证范围有限
+// （其 SIZE_INCREASED 贴底判定测的是数据装载后 ~100ms 武装窗内的单次增长，
+// 不覆盖持续流式——见文末 M2 兜底 describe 注释与 spec 附录 B6）；流式贴底
+// 兜底（stream 订阅 + atBottom 门控）在本文件 props 面直接锁合同。DOM 行集
+// 断言（真 Virtuoso + VirtuosoMockContext）见 MessageList.test.tsx /
+// MessageList.autoscroll.test.tsx。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
@@ -102,7 +105,7 @@ const { sessionState, taskState, streamState } = vi.hoisted(() => ({
     pendingDispatchBySession: new Map<string, unknown>(),
   },
   taskState: { tasks: [] as TaskRow[] },
-  streamState: { streams: new Map<string, unknown>() },
+  streamState: { streams: new Map<string, unknown>(), listeners: new Set<() => void>() },
 }));
 
 vi.mock('../../stores/session.store', () => ({
@@ -121,7 +124,13 @@ vi.mock('../../stores/stream.store', () => ({
     (selector: (s: { streams: Map<string, unknown> }) => unknown) =>
       selector({ streams: streamState.streams }),
     {
-      subscribe: () => () => {},
+      // 真订阅语义（M2 兜底回接的测试面）：注册监听、退订移除——既有用例不触发
+      subscribe: (cb: () => void) => {
+        streamState.listeners.add(cb);
+        return () => {
+          streamState.listeners.delete(cb);
+        };
+      },
       getState: () => ({ streams: streamState.streams }),
     },
   ),
@@ -198,6 +207,7 @@ beforeEach(() => {
   sessionState.loadOlder = vi.fn().mockResolvedValue(undefined);
   taskState.tasks = [];
   streamState.streams = new Map();
+  streamState.listeners.clear();
 });
 
 afterEach(() => {
@@ -403,5 +413,65 @@ describe('头脚组件三态接线（components.Header/Footer）', () => {
     sessionState.pendingDispatchBySession = new Map([['sess-room', pending]]);
     rerender(<MessageList />);
     expect(screen.getByTestId('pending-dispatch-bubble')).toBeInTheDocument();
+  });
+});
+
+// ── 流式增长贴底（M2 兜底回接）──────────────────────────────────────────────
+// spec 已知限制 3 的兜底锚点：Virtuoso 的 SIZE_INCREASED realign 只在数据/prop
+// 变化后的 ~100ms 武装窗内生效（dist 源码实证：h 订阅 setTimeout 100ms 自毁、
+// 武装事件仅 totalCount / followOutput / autoscrollToBottom prop）——持续流式
+// 期间（无新行、无 prop 变化）无武装事件，realign 永远不触发（真机探针实证：
+// 15 批增长漂移 21→481px 无一次回贴）。兜底 = stream store 订阅 + rAF 逐批
+// scrollToIndex('LAST')，门控 atBottomStateChange（120px 窗——旧 isNearBottomRef
+// 语义，上滑即停、不打断浏览历史）。
+/** 等待 rAF 提交（jsdom rAF 实帧；兜底在 rAF 后才发 scrollToIndex） */
+async function waitRAF(): Promise<void> {
+  await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+}
+
+/** 模拟一条流 store 批次（zustand 订阅回调逐个触发） */
+function fireStreamBatch(): void {
+  for (const cb of [...streamState.listeners]) cb();
+}
+
+describe('流式增长贴底（M2 兜底回接——stream 订阅 + atBottom 门控）', () => {
+  it('atBottom 时流批次到达 → rAF 后 scrollToIndex 末行 end', async () => {
+    render(<MessageList />);
+    captured.scrollToIndexCalls.length = 0;
+    // Virtuoso 通知「在底部」（120px 窗内）
+    (props().atBottomStateChange as (b: boolean) => void)(true);
+    fireStreamBatch();
+    await waitRAF();
+    expect(captured.scrollToIndexCalls).toContainEqual({ index: 'LAST', align: 'end' });
+  });
+
+  it('非底部（用户上滑 >120px）→ 流批次不跟（不打断浏览历史）', async () => {
+    render(<MessageList />);
+    captured.scrollToIndexCalls.length = 0;
+    (props().atBottomStateChange as (b: boolean) => void)(false);
+    fireStreamBatch();
+    await waitRAF();
+    expect(captured.scrollToIndexCalls).toHaveLength(0);
+  });
+
+  it('批次后、rAF 前用户上滑翻假 → 该帧不滚（rAF 内二次门控）', async () => {
+    render(<MessageList />);
+    captured.scrollToIndexCalls.length = 0;
+    (props().atBottomStateChange as (b: boolean) => void)(true);
+    fireStreamBatch();
+    // 批次已到、rAF 未跑——用户在帧间上滑翻假
+    (props().atBottomStateChange as (b: boolean) => void)(false);
+    await waitRAF();
+    expect(captured.scrollToIndexCalls).toHaveLength(0);
+  });
+
+  it('卸载后流批次不滚（订阅退订，防孤儿回调）', async () => {
+    const { unmount } = render(<MessageList />);
+    captured.scrollToIndexCalls.length = 0;
+    (props().atBottomStateChange as (b: boolean) => void)(true);
+    unmount();
+    fireStreamBatch();
+    await waitRAF();
+    expect(captured.scrollToIndexCalls).toHaveLength(0);
   });
 });
