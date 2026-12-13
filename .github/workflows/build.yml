@@ -82,7 +82,8 @@ jobs:
       # -o 是 onlyModules：只重编清单内模块，不把 renderer 的 canvas 卷进来
       # （checks.yml 头注释有完整脉络）
       - name: Rebuild native modules for Electron
-        run: cd electron && npx electron-rebuild -f -o better-sqlite3,keytar
+        working-directory: electron
+        run: pnpm exec electron-rebuild -f -o better-sqlite3,keytar
 
       # 标准化脚本：架构检查（非 arm64 即停）+ 构建 + 打包 + G1–G5
       - name: Package (mac)
@@ -118,7 +119,8 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Rebuild native modules for Electron
-        run: cd electron && npx electron-rebuild -f -o better-sqlite3,keytar
+        working-directory: electron
+        run: pnpm exec electron-rebuild -f -o better-sqlite3,keytar
 
       # 标准化脚本：构建 + 打包 + G1–G4（含 asar 内协议包版本等门禁）
       - name: Package (win)
@@ -161,7 +163,8 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Rebuild native modules for Electron
-        run: cd electron && npx electron-rebuild -f -o better-sqlite3,keytar
+        working-directory: electron
+        run: pnpm exec electron-rebuild -f -o better-sqlite3,keytar
 
       # 标准化脚本：构建 + 打包 + G1–G4（G4 加载 linux-unpacked 的 runtime-entry）
       - name: Package (linux)
