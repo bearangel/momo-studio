@@ -492,9 +492,19 @@ describe('expandMessageContext folders（文件夹引用）', () => {
     fs.writeFileSync(path.join(wsDir, 'all-ignored', 'a.tmp'), 'ignored by root');
     fs.mkdirSync(path.join(wsDir, 'all-ignored', 'node_modules'), { recursive: true });
 
-    // 普通文件、.git 目录、指向工作空间外部的顶层符号链接目录、指向工作空间根本身的符号链接、以及内部环路符号链接
+    // 普通文件、.git 目录（含内容与 hooks）、工作空间内指向 .git 的符号链接、合法 .github 目录、
+    // 指向工作空间外部的顶层符号链接目录、指向工作空间根本身的符号链接、以及内部环路符号链接
     fs.writeFileSync(path.join(wsDir, 'plain-file.txt'), 'hello');
-    fs.mkdirSync(path.join(wsDir, '.git'), { recursive: true });
+    fs.mkdirSync(path.join(wsDir, '.git', 'hooks'), { recursive: true });
+    fs.writeFileSync(path.join(wsDir, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+    fs.writeFileSync(path.join(wsDir, '.git', 'hooks', 'pre-commit'), '#!/bin/sh\n');
+    fs.symlinkSync(path.join(wsDir, '.git'), path.join(wsDir, 'alias-git'));
+    fs.symlinkSync(
+      path.join(wsDir, 'backend', 'erp-order', '.git'),
+      path.join(wsDir, 'alias-sub-git'),
+    );
+    fs.mkdirSync(path.join(wsDir, '.github', 'workflows'), { recursive: true });
+    fs.writeFileSync(path.join(wsDir, '.github', 'workflows', 'ci.yml'), 'name: ci\n');
     fs.symlinkSync(outsideDir, path.join(wsDir, 'symlink-outside-dir'));
     fs.symlinkSync(wsDir, path.join(wsDir, 'symlink-to-root'));
     fs.mkdirSync(path.join(wsDir, 'loop-dir'), { recursive: true });
@@ -651,6 +661,39 @@ describe('expandMessageContext folders（文件夹引用）', () => {
     ]);
   });
 
+  it('安全边界（.git 绕过回归锁）：工作空间内指向 .git 的符号链接与子仓 .git 均降级 missing=true 且不泄密；.github 仍放行', async () => {
+    useFolderWs();
+    const out = await expandMessageContext('ws-folder', {
+      ...baseCtx,
+      folders: [
+        { path: 'alias-git' },
+        { path: 'alias-git/hooks' },
+        { path: 'alias-sub-git' },
+        { path: 'backend/erp-order/.git' },
+        { path: '.github' },
+      ],
+    });
+
+    // 前 4 项（指向根 .git 及其子目录的符号链接、指向子仓 .git 的符号链接、多仓子目录 .git）一律降级 missing=true
+    for (const f of out.folders!.slice(0, 4)) {
+      expect(f.missing, f.path).toBe(true);
+      expect(f.entries, f.path).toEqual([]);
+      expect(f.totalFiles, f.path).toBe(0);
+      expect(f.totalDirs, f.path).toBe(0);
+      expect(f.truncated, f.path).toBe(false);
+    }
+
+    // 正向对照：.github 不是 .git，仍允许正常展开
+    expect(out.folders![4]).toEqual({
+      path: '.github',
+      entries: ['workflows/', 'workflows/ci.yml'],
+      totalFiles: 1,
+      totalDirs: 1,
+      truncated: false,
+      missing: false,
+    });
+  });
+
   it('workspaceId=null / workspaceDir 抛错 / 畸形元素均不抛错', async () => {
     const outNull = await expandMessageContext(null, {
       ...baseCtx,
@@ -729,6 +772,8 @@ describe('expandMessageContext folders（文件夹引用）', () => {
         { path: 'plain-file.txt' },
         { path: 'symlink-outside-dir' },
         { path: '../outside-secret' },
+        { path: 'alias-git' },
+        { path: 'backend/erp-order/.git' },
       ],
     });
 

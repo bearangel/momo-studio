@@ -648,12 +648,16 @@ export async function expandMessageContext(
           continue;
         }
         canonicalRel = path.relative(realRoot, realTarget).split(path.sep).join('/');
+        // 拦截工作空间根自身、逃逸形态以及任意层级的 .git 目录段（含经工作空间内符号链接
+        // 指向根/子仓 .git 或其子目录的绕过路径；精确匹配 '.git' 段，不误伤 '.github'）。
         if (
           canonicalRel === '' ||
           canonicalRel === '.' ||
           canonicalRel === '..' ||
           canonicalRel.startsWith('../') ||
-          path.isAbsolute(canonicalRel)
+          path.isAbsolute(canonicalRel) ||
+          canonicalRel.split('/').some((seg) => seg.toLowerCase() === '.git') ||
+          displayPath.split('/').some((seg) => seg.toLowerCase() === '.git')
         ) {
           folders.push(makeMissingFolder(displayPath));
           continue;
