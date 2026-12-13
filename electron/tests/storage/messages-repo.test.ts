@@ -115,15 +115,19 @@ describe('messages repo', () => {
     expect(listMessagesBySession('r1').length).toBe(1);
   });
 
-  it('listOlderMessages 返回 created_at < beforeTs 的最近 limit 条（升序）', () => {
+  it('listOlderMessages 复合游标：取复合序 (createdAt, rowId) 严格小于锚点的窗口上方行（升序）', () => {
     for (let i = 0; i < 5; i++) {
-      insertMessage({ sessionId: 'r1', sender: '@a:home', eventType: 'm.room.message', body: `m${i}` });
+      insertMessage({ id: `m-older-${i}`, sessionId: 'r1', sender: '@a:home', eventType: 'm.room.message', body: `m${i}` });
     }
     const all = listMessagesBySession('r1');
-    const midTs = all[2]!.createdAt;
-    const older = listOlderMessages('r1', midTs, 10);
+    const anchor = all[2]!;
+    const older = listOlderMessages('r1', { createdAt: anchor.createdAt, rowId: anchor.rowId }, 10);
+    // 插入序 = 复合序（createdAt 非降、rowid 严格递增）→ 锚点之下恰为前两行；
+    // 同毫秒并列行的专项行为由 tests/im/session-load-older-cursor.test.ts 锁
+    expect(older.map((m) => m.id)).toEqual(['m-older-0', 'm-older-1']);
+    expect(older.every((m) => m.createdAt < anchor.createdAt
+      || (m.createdAt === anchor.createdAt && m.rowId < anchor.rowId))).toBe(true);
     expect(older.length).toBeLessThanOrEqual(10);
-    expect(older.every((m) => m.createdAt < midTs)).toBe(true);
   });
 
   it('listMessagesByStreamSessionId 命中本体与 #roll/#seg 后缀行，不含他流', () => {

@@ -332,6 +332,7 @@ const wrapUpMsg = (id: string): ImMessage => ({
   contextJson: null,
   createdAt: 0,
   updatedAt: 0,
+  rowId: 1,
 });
 
 const wrapUpStream = (status: StreamState['status']): StreamState => ({

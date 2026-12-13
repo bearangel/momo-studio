@@ -85,6 +85,7 @@ function makeMsg(overrides: Partial<ImMessage> & { id: string }): ImMessage {
     contextJson: null,
     createdAt: 0,
     updatedAt: 0,
+    rowId: 1,
     ...overrides,
   };
 }

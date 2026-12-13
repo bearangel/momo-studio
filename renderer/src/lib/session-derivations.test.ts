@@ -46,6 +46,7 @@ function mk(overrides: Partial<ImMessage> & { id: string }): ImMessage {
     contextJson: null,
     createdAt: seq,
     updatedAt: seq,
+    rowId: 1,
     ...overrides,
   };
 }

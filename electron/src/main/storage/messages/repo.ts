@@ -7,6 +7,9 @@
 //   - id 默认 randomUUID()；调用方可显式传入（A7 多段消息需要可预测 id）
 //   - status 默认 'done'（user 消息、最终态消息）；agent 流式消息插入时显式传 'streaming'
 //   - source 默认 'local'（'lan'/'hub' P2P 镜像值已随子系统移除，2026-10-20）
+//   - rowid 是 SQLite 隐含列（不在 SELECT * 里）：凡经 rowToCamel 的行查询一律
+//     `SELECT *, rowid` 显式补列，MessageRow.rowId 才不缺（2026-12-13 时间线
+//     虚拟化 Task 3——翻页复合游标的次序分量）
 import { randomUUID } from 'node:crypto';
 import { getDb } from '../db';
 
@@ -33,6 +36,14 @@ export interface MessageRow {
   contextJson: string | null;
   createdAt: number;
   updatedAt: number;
+  /**
+   * SQLite rowid（messages 表隐含整数主键）：同毫秒并列行的稳定序键（后插入者
+   * 更大），listOlderMessages 复合游标的次序分量（时间线虚拟化 spec 2026-12-13
+   * §2.3 + 附录 A · C1：严格 created_at < 会静默漏掉与边界行同毫秒、rowid 更小的
+   * 行——生产 insertMessage 用 Date.now() 落盘，同毫秒成对行是常态）。rowid 是
+   * 隐含列不在 SELECT * 里，本文件全部行查询须显式 `SELECT *, rowid` 补列。
+   */
+  rowId: number;
 }
 
 type SqlRow = {
@@ -52,6 +63,8 @@ type SqlRow = {
   context_json: string | null;
   created_at: number;
   updated_at: number;
+  /** SELECT *, rowid 的隐含列（调用 rowToCamel 的查询必须选出它） */
+  rowid: number;
 };
 
 function rowToCamel(r: SqlRow): MessageRow {
@@ -72,6 +85,7 @@ function rowToCamel(r: SqlRow): MessageRow {
     contextJson: r.context_json,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
+    rowId: r.rowid,
   };
 }
 
@@ -170,13 +184,15 @@ export function deleteMessages(
 
 export function getMessage(id: string): MessageRow | null {
   const db = getDb();
-  const row = db.prepare('SELECT * FROM messages WHERE id = ?').get(id) as SqlRow | undefined;
+  const row = db.prepare('SELECT *, rowid FROM messages WHERE id = ?').get(id) as SqlRow | undefined;
   return row ? rowToCamel(row) : null;
 }
 
 export function getMessageByStreamSessionId(streamSessionId: string): MessageRow | null {
   const db = getDb();
-  const row = db.prepare('SELECT * FROM messages WHERE stream_session_id = ?').get(streamSessionId) as SqlRow | undefined;
+  const row = db
+    .prepare('SELECT *, rowid FROM messages WHERE stream_session_id = ?')
+    .get(streamSessionId) as SqlRow | undefined;
   return row ? rowToCamel(row) : null;
 }
 
@@ -203,7 +219,7 @@ export function getLatestMessageByStreamSessionId(streamSessionId: string): Mess
   const db = getDb();
   const row = db
     .prepare(
-      `SELECT * FROM messages
+      `SELECT *, rowid FROM messages
        WHERE (stream_session_id = ? OR stream_session_id LIKE ? || '#%')
          AND sender LIKE 'agent-%'
          AND segment_of IS NULL
@@ -224,7 +240,7 @@ export function listMessagesByStreamSessionId(streamSessionId: string): MessageR
   const db = getDb();
   const rows = db
     .prepare(
-      `SELECT * FROM messages
+      `SELECT *, rowid FROM messages
        WHERE stream_session_id = ? OR stream_session_id LIKE ? || '#%'
        ORDER BY created_at ASC, rowid ASC`,
     )
@@ -355,16 +371,41 @@ export function listMessagesBySession(
   }
   const rows = db
     .prepare(
-      `SELECT * FROM messages WHERE ${conds.join(' AND ')} ORDER BY created_at ASC LIMIT ?`,
+      `SELECT *, rowid FROM messages WHERE ${conds.join(' AND ')} ORDER BY created_at ASC LIMIT ?`,
     )
     .all(...params, limit) as SqlRow[];
   return rows.map(rowToCamel);
 }
 
-export function listOlderMessages(sessionId: string, beforeTs: number, limit: number): MessageRow[] {
+/**
+ * 向前翻页：取「复合序 (created_at, rowid) 严格小于游标」的窗口上方紧邻 limit 条，
+ * 输出按复合序升序（与显示侧时序一致）。
+ *
+ * 时间线虚拟化 Task 3（spec 2026-12-13 §2.3 + 附录 A · C1，P1 缺陷修复）：
+ * 旧形态 `WHERE created_at < ? ORDER BY created_at ASC LIMIT ?` 每批取的是
+ * **全局最旧 N 条**（上滑翻页两批即断流），且严格 `<` 会静默漏掉与边界行同毫秒、
+ * rowid 更小的行（生产 insertMessage 用 Date.now() 落盘，同毫秒成对行是常态）。
+ * 复合游标修法：`(created_at < ?) OR (created_at = ? AND rowid < ?)` + DESC 取
+ * 窗口上沿再反转（与 listRecentMessagesBySession 同款 DESC+反转；rowid 作同毫秒
+ * 并列行的稳定序，后插入者视为更新）。renderer 侧游标 = 已载入行的最小
+ * (createdAt, rowId)。
+ */
+export function listOlderMessages(
+  sessionId: string,
+  before: { createdAt: number; rowId: number },
+  limit: number,
+): MessageRow[] {
   const db = getDb();
-  const rows = db.prepare('SELECT * FROM messages WHERE session_id = ? AND created_at < ? ORDER BY created_at ASC LIMIT ?').all(sessionId, beforeTs, limit) as SqlRow[];
-  return rows.map(rowToCamel);
+  const rows = db
+    .prepare(
+      `SELECT *, rowid FROM messages
+       WHERE session_id = ?
+         AND ((created_at < ?) OR (created_at = ? AND rowid < ?))
+       ORDER BY created_at DESC, rowid DESC
+       LIMIT ?`,
+    )
+    .all(sessionId, before.createdAt, before.createdAt, before.rowId, limit) as SqlRow[];
+  return rows.reverse().map(rowToCamel);
 }
 
 /**
@@ -394,7 +435,7 @@ export function listRecentMessagesBySession(
   }
   const rows = db
     .prepare(
-      `SELECT * FROM messages WHERE ${conds.join(' AND ')} ORDER BY created_at DESC, rowid DESC LIMIT ?`,
+      `SELECT *, rowid FROM messages WHERE ${conds.join(' AND ')} ORDER BY created_at DESC, rowid DESC LIMIT ?`,
     )
     .all(...params, limit) as SqlRow[];
   return rows.reverse().map(rowToCamel);
@@ -420,7 +461,7 @@ export function countMessagesBySession(sessionId: string): number {
 export function getFirstUserMessage(sessionId: string): MessageRow | null {
   const row = getDb()
     .prepare(
-      `SELECT * FROM messages WHERE session_id = ? AND sender = 'owner'
+      `SELECT *, rowid FROM messages WHERE session_id = ? AND sender = 'owner'
        ORDER BY created_at ASC, rowid ASC LIMIT 1`,
     )
     .get(sessionId) as SqlRow | undefined;

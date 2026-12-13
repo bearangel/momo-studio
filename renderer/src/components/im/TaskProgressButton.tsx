@@ -5,7 +5,8 @@
 //   - 徽标 n/m = 最新「顶层 + 非用户」含清单消息进度；呼吸灯 = 会话内任一
 //     含待办流（含子 agent）streaming
 //   - 点击弹浮层：目标清单（实时刷新）+「定位到消息」；Esc / 点外部 / 再点收起；
-//     定位 = scrollIntoView + msg-flash 闪烁（共享件 MessageFlash），浮层关闭
+//     定位 = revealMessage 虚拟化定位流（切 im + 桥 scrollToIndex + flash，
+//     Task 7 改接——不再自持 getElementById），浮层关闭
 //   - 动效 keyframes 按仓库惯例组件内 <style> 注入（先例 momo-stream-blink）
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { ListTodo, LocateFixed, X } from 'lucide-react';
@@ -13,8 +14,8 @@ import { useSessionStore } from '../../stores/session.store';
 import { useStreamStore, type StreamState } from '../../stores/stream.store';
 import { useBotNameMap, resolveBotName } from '../../lib/useBotNames';
 import { isTurnAnchor } from '../../lib/sender';
+import { revealMessage } from '../../lib/locate-message';
 import { cn } from '../../lib/cn';
-import { flashMessage } from '../common/MessageFlash';
 import { TodoList } from './TodoList';
 
 interface Props {
@@ -97,19 +98,22 @@ export function TaskProgressButton({ sessionId }: Props) {
   const todos = target.stream.todos;
   const doneCount = todos.filter((t) => t.status === 'completed').length;
 
-  /** 定位到目标气泡：滚动 + 闪烁，浮层收起 */
+  /**
+   * 定位到目标气泡：经 revealMessage 虚拟化定位流（与 locate-message 同一单源
+   * ——切 im + 双 rAF + 桥 scrollToIndex + flash，spec 2026-12-13 §2.2 末行 +
+   * 附录 A · C2），浮层收起。按钮在 im 视图内、桥恒已注册；返回 false（查表
+   * miss / 行未及挂载）时 revealMessage 自降级——维持原「静默 return」语义
+   * （结果被忽略，不做额外提示）。
+   */
   const locate = (): void => {
     setOpen(false);
-    const el = document.getElementById(`msg-${target.messageId}`);
-    if (el === null) return;
-    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    flashMessage(el);
+    void revealMessage(target.messageId);
   };
 
   return (
     <div ref={rootRef} className="relative">
       {/* keyframes 组件内注入（仓库惯例，同 AgentStreamBubble momo-stream-blink）；
-          定位闪烁已归一共享件 MessageFlash（msg-flash） */}
+          定位闪烁由定位流桥内部执行（共享件 MessageFlash，Task 7 起本组件不自持） */}
       <style>{`
 @keyframes momo-todo-breath{0%,100%{opacity:.3;transform:scale(.75)}50%{opacity:1;transform:scale(1.2)}}
 .todo-breath-dot{display:inline-block;width:7px;height:7px;border-radius:9999px;animation:momo-todo-breath 1.6s ease-in-out infinite}

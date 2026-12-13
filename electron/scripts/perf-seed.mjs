@@ -1,15 +1,22 @@
 // electron/scripts/perf-seed.mjs
 //
-// 会话渲染性能测量夹具的种子脚本（spec 2026-12-12 §3.4 / 实施计划 Task 1）。
+// 会话渲染性能测量夹具的种子脚本（spec 2026-12-12 §3.4；2026-12-13 时间线虚拟化
+// 专项加量——spec 2026-12-13 §2.5：行数参数化缺省 2500、巨型位随行数缩放、
+// 故意种同毫秒对）。
 //
-// 用法：node scripts/perf-seed.mjs [--user-data-dir <dir>]
+// 用法：node scripts/perf-seed.mjs [--rows <N>] [--user-data-dir <dir>]
 //   缺省隔离目录 = 仓库根 .omo/tmp/perf-fixture（gitignored，不提交）。
+//   --rows 缺省 2500（按负责人客户群体校准）；最小 250（同毫秒对行位 100/200
+//   与巨型行位 rows-2 都要落得下）。
 //
 // 产物：
-//   - <dir>/state.db：workspace「性能夹具」+ 会话 A（300 顶层行，含 1 条巨型终态
-//     消息 ~2900 事件，>2000 cap 走压缩快照路径）+ 会话 B（20 行小会话）
-//   - <dir>/perf-fixture.json：{ workspaceId, sessionA, sessionB, giant }——
-//     测量脚本（perf-measure.mjs）读它取 id
+//   - <dir>/state.db：workspace「性能夹具」+ 会话 A（rows 顶层行，含 1 条巨型终态
+//     消息 ~2900 事件，>2000 cap 走压缩快照路径；巨型行位 = rows - 2，其后仍留
+//     1 行——行数加量而「切回贴底时巨幅内容在视野内」的测量场景不变）+ 会话 B
+//     （20 行小会话）+ 两处固定行位（100 / 200）各 3 对同毫秒行
+//   - <dir>/perf-fixture.json：{ workspaceId, sessionA, sessionB, giant,
+//     sameMsPairs }——测量脚本（perf-measure.mjs）读它取 id；sameMsPairs 记全
+//     （行位 / message id / rowid / createdAt）供 Task 3 复合游标回归锁断言
 //
 // 实现要点（与 dist 模块的契约）：
 //   - 先设 process.env.AP_USER_DATA_DIR 再动态 import dist 模块——
@@ -48,6 +55,15 @@ const argValue = (name) => {
   const i = argv.indexOf(name);
   return i >= 0 && i + 1 < argv.length ? argv[i + 1] : undefined;
 };
+// 行数参数化（spec 2026-12-13 §2.5：客户群体几千条会话是常态 → 缺省 2500）。
+// 最小 250：同毫秒对占行位 100-105 / 200-205，巨型行位 rows-2、末行 rows-1
+// 都必须落在对位之外（rows ≥ 250 时巨型位 ≥ 248 > 205，天然不撞）。
+const rowsArg = argValue('--rows');
+const TOP_ROWS = rowsArg === undefined ? 2500 : Number.parseInt(rowsArg, 10);
+if (!Number.isInteger(TOP_ROWS) || TOP_ROWS < 250) {
+  console.error(`[perf-seed] --rows 非法：${rowsArg}（需整数 ≥ 250；缺省 2500）`);
+  process.exit(1);
+}
 const repoRoot = path.resolve(import.meta.dirname, '..', '..');
 const userDir = path.resolve(
   repoRoot,
@@ -111,6 +127,8 @@ db.prepare(
 ).run(workspaceId, path.join(userDir, 'ws'));
 
 // ---- 时间戳摊开（insertMessage 落 Date.now()，批量必撞同毫秒；见文件头注释）----
+// 注意：同毫秒对（见下）是**故意保留**的撞毫秒——摊开只把「无意撞上」的行各自
+// 拉开 1ms，对位两行的 ts 由插入侧显式给同一个值。
 const tsUpdates = [];
 const insertRow = (opts, ts) => {
   const row = insertMessage(opts);
@@ -235,12 +253,13 @@ function buildGiantEvents() {
   return evs;
 }
 
-// ---- 会话 A（300 顶层行）----
-// 构成：146 owner + 147 普通 agent（含末尾 1 行）+ 1 巨型（第 299 行，其后留 1 行，
-// 模拟「切回贴底时巨幅内容在视野内」）+ 6 周期行（3 锚点 + 3 汇总）。
-// 注：brief 的 150/149 与「300 顶层行 + 6 周期行 + 巨型居第 ~299 行 + 之后留 1-2 行」
-// 不能同时成立（150+149+1+6=306）；按硬约束（总数 300 / 巨型位次 / 巨型后留行）
-// 收敛为 146/147，量级不变。
+// ---- 会话 A（TOP_ROWS 顶层行，缺省 2500）----
+// 构成：owner / 普通 agent 交替填充 + 1 巨型（第 rows-2 行，其后留 1 行，
+// 模拟「切回贴底时巨幅内容在视野内」——行数加量而场景不变，附录 A · C4b）
+// + 6 周期行（3 锚点 + 3 汇总，行位固定）+ 同毫秒对（两处固定行位，见下）。
+// 注：300 行时代的 brief 数字（150/149）与「总数 300 / 巨型位次 / 巨型后留行」
+// 不能同时成立（150+149+1+6=306）；按硬约束收敛为交替填充，量级不变；行数
+// 参数化后填充占比随 --rows 自然伸缩（owner/agent 各半交替）。
 const sessionA = createSession({ workspaceId, title: '性能夹具会话 A（巨型）', memberInstanceIds: [] });
 const cycleSpec = (kind, cycleNo) => {
   if (kind === 'anchor') {
@@ -273,8 +292,30 @@ const cycleAt = new Map([
   [240, ['anchor', 3]],
   [241, ['summary', 3]],
 ]);
-const GIANT_IDX = 298;
-const TOP_ROWS = 300;
+// 巨型行位随行数缩放（附录 A · C4b）：rows - 2，其后恒留 1 行
+const GIANT_IDX = TOP_ROWS - 2;
+
+// ---- 同毫秒对（Task 3 复合游标回归锁的输入，spec 2026-12-13 §2.5 / 附录 A · C1）----
+// 两处固定行位（100 / 200）各插 3 对相邻同毫秒行：对内两行 created_at 相同、
+// rowid 不同（rowid 由插入顺序天然不同——种子按行位序 insert 即得，先插者
+// rowid 更小）。与 Task 3 自种夹具「B/D 的 rowid 更小」同款方向：按 DESC 翻页
+// 先撞到 rowid 大者，旧行为 created_at < 严格小于会静默漏掉同毫秒、rowid 更小
+// 的那行——这正是复合游标要修的洞。种子只负责种，明细全写进 manifest 供
+// Task 3 的测试断言（种子不预设消费方式）。
+const SAME_MS_POSITIONS = [100, 200];
+const SAME_MS_PAIRS_PER_POS = 3;
+const sameMsFirsts = []; // 每对首行行位（12 行 = 6 对）
+const sameMsSecondToFirst = new Map(); // 对内次行行位 → 首行行位
+for (const base of SAME_MS_POSITIONS) {
+  for (let k = 0; k < SAME_MS_PAIRS_PER_POS; k++) {
+    const first = base + k * 2;
+    sameMsFirsts.push(first);
+    sameMsSecondToFirst.set(first + 1, first);
+  }
+}
+const sameMsPairPositions = new Set([...sameMsSecondToFirst.keys(), ...sameMsFirsts]);
+const pairMsgIds = new Map(); // 行位 → message id（插入时收集，manifest 用）
+
 const baseA = Date.now() - (TOP_ROWS + 10) * 1000;
 let giantRow = null;
 let giantEventCount = 0;
@@ -284,7 +325,8 @@ let cycleCount = 0;
 {
   let filler = 0; // 非周期槽位的交替计数（0=owner，1=agent）
   for (let idx = 0; idx < TOP_ROWS; idx++) {
-    const ts = baseA + idx * 1000;
+    // 对内次行沿用首行 ts（同毫秒对的落点）；其余行各 +1ms 摊开
+    const ts = baseA + (sameMsSecondToFirst.get(idx) ?? idx) * 1000;
     const cyc = cycleAt.get(idx);
     if (cyc) {
       insertRow({ sessionId: sessionA.id, ...cycleSpec(cyc[0], cyc[1]), status: 'done' }, ts);
@@ -321,14 +363,17 @@ let cycleCount = 0;
       agentCount++;
       continue;
     }
+    // 同毫秒对行位不与周期 / 巨型 / 末尾行相撞（rows ≥ 250 保证），走下面的
+    // 交替填充分支；行 id 在插入处收集进 pairMsgIds 供 manifest 记明细
+    let row = null;
     if (filler % 2 === 0) {
-      insertRow(
+      row = insertRow(
         { sessionId: sessionA.id, sender: 'owner', eventType: 'm.room.message', body: ownerBody(idx), status: 'done' },
         ts,
       );
       ownerCount++;
     } else {
-      insertRow(
+      row = insertRow(
         {
           sessionId: sessionA.id,
           sender: 'perf-agent',
@@ -341,6 +386,7 @@ let cycleCount = 0;
       );
       agentCount++;
     }
+    if (sameMsPairPositions.has(idx)) pairMsgIds.set(idx, row.id);
     filler++;
   }
   // 巨型消息事件（单事务批量插入；seq 从 nextSeqForMessage 起点自增）
@@ -434,11 +480,46 @@ if (rowsA !== TOP_ROWS) throw new Error(`会话 A 行数自检失败：${rowsA} 
 if (rowsB !== B_ROWS) throw new Error(`会话 B 行数自检失败：${rowsB} ≠ ${B_ROWS}`);
 if (!(giantEventCount > 2000)) throw new Error(`巨型事件数未过 2000 cap：${giantEventCount}`);
 
+// 同毫秒对明细（rowid = 插入顺序，自库里回读核对后进 manifest；Task 3 的
+// 复合游标回归锁直接断言这份数组——种子只负责种，不预设消费方式）
+const stmtPair = db.prepare('SELECT rowid AS rowid, created_at AS createdAt FROM messages WHERE id = ?');
+const sameMsPairs = sameMsFirsts.map((first, i) => {
+  const idA = pairMsgIds.get(first);
+  const idB = pairMsgIds.get(first + 1);
+  if (idA === undefined || idB === undefined) {
+    throw new Error(`同毫秒对 ${i + 1}（行位 ${first}）行 id 收集失败——对位与周期/巨型/末尾行相撞？`);
+  }
+  const a = stmtPair.get(idA);
+  const b = stmtPair.get(idB);
+  return {
+    pairNo: i + 1,
+    firstPosition: first,
+    createdAt: a.createdAt,
+    rows: [
+      { position: first, messageId: idA, rowid: a.rowid },
+      { position: first + 1, messageId: idB, rowid: b.rowid },
+    ],
+  };
+});
+for (const p of sameMsPairs) {
+  const [a, b] = p.rows;
+  if (a.createdAt !== b.createdAt) {
+    throw new Error(`同毫秒对 ${p.pairNo} createdAt 不一致：${a.createdAt} ≠ ${b.createdAt}`);
+  }
+  if (a.rowid === b.rowid) throw new Error(`同毫秒对 ${p.pairNo} rowid 相同：${a.rowid}`);
+  if (a.rowid > b.rowid) {
+    throw new Error(`同毫秒对 ${p.pairNo} rowid 顺序反转（首行应更小）：${a.rowid} > ${b.rowid}`);
+  }
+}
+
 const manifest = {
   workspaceId,
   sessionA: { id: sessionA.id, topRows: rowsA },
   sessionB: { id: sessionB.id, topRows: rowsB },
   giant: { messageId: giantRow.id, eventCount: giantEventCount },
+  // 行位 100 / 200 两处各 3 对相邻同毫秒行：对内 createdAt 相同、rowid 不同
+  //（先插者更小——DESC 翻页先撞 rowid 大者，旧行为 created_at < 会漏掉小的那行）
+  sameMsPairs,
 };
 fs.writeFileSync(path.join(userDir, 'perf-fixture.json'), JSON.stringify(manifest, null, 2));
 
@@ -448,5 +529,8 @@ closeDb();
 log(`隔离目录：${userDir}`);
 log(`会话 A 顶层行：${rowsA}（owner ${ownerCount} / 普通 agent ${agentCount} / 巨型 1 / 周期 ${cycleCount}）`);
 log(`巨型消息事件：${giantEventCount}（> 2000 走压缩快照路径 ✓）`);
+log(
+  `同毫秒对：${sameMsPairs.length} 对（行位 ${SAME_MS_POSITIONS.join(' / ')} 各 ${SAME_MS_PAIRS_PER_POS} 对——对内 createdAt 相同、rowid 递增）`,
+);
 log(`会话 B 行：${rowsB}`);
 log(`清单写入 ${path.join(userDir, 'perf-fixture.json')}`);

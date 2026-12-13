@@ -25,7 +25,7 @@ function makeMsg(overrides: Partial<ImMessage> = {}): ImMessage {
     id: 'm-1', sessionId: 'ses-1', sender: 'system', body: '', eventType: 'm.room.message',
     streamSessionId: null, parentStreamSessionId: null, segmentOf: null, segmentIndex: null,
     status: 'done', source: 'local', workspaceId: 'ws-1', taskId: null, contextJson: null,
-    createdAt: 1, updatedAt: 1, ...overrides,
+    createdAt: 1, updatedAt: 1, rowId: 1, ...overrides,
   };
 }
 

@@ -449,8 +449,9 @@ const api: ApiSurface = {
       ),
     deleteMessages: (sessionId: string, ids: string[]) =>
       invoke('session:deleteMessages', sessionId, ids),
-    loadOlder: (sessionId: string, beforeTs: number, count?: number) =>
-      invoke('session:loadOlder', sessionId, beforeTs, count),
+    // 向前翻页（Task 3 复合游标）：before = 已载入行的最小 (createdAt, rowId)
+    loadOlder: (sessionId: string, before: { createdAt: number; rowId: number }, count?: number) =>
+      invoke('session:loadOlder', sessionId, before, count),
     exportMessages: (sessionId: string, limit: number) =>
       invoke<{ filename: string; content: string }>('session:exportMessages', sessionId, limit),
     // 三级中断·会话级急停（spec 2026-10-13 §7.5）：全部流 + 全链 + 待投递回执清空

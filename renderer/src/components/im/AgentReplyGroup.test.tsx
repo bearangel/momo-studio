@@ -1,11 +1,13 @@
 // renderer/src/components/im/AgentReplyGroup.test.tsx
 //
-// 回复组容器（spec 2026-11-26-autonomous-leader-continuous-reply §7.1-§7.4、§7.7）：
+// 回复组组级逻辑 + 行级渲染（spec 2026-11-26-autonomous-leader-continuous-reply
+// §7.1-§7.4、§7.7；时间线虚拟化 2026-12-13 §2.1 行级展平）：
 //   - deriveGroupRunState（§7.4 组运行态判定表：streaming / waiting / ended）
 //   - AgentStreamSegments / StreamStatusRow（自 AgentStreamBubble 提出的两个展示
 //     组件——第一个提交的重构冒烟）
-//   - AgentReplyGroup（§7.2 外框定值逐项、§7.7 空回合、§7.4 组级状态行三态、
-//     AL-R28 回执行外边距、AL-R29 之外的组内呈现、continuedBelow 断开衔接文案）
+//   - AgentReplyRow（行级渲染重组后的组行：§7.2 外框定值按行位拆分的等价物、
+//     §7.7 空回合与空组抑制、§7.4 组级状态行三态随末行、AL-R28 回执行外边距、
+//     AL-R29 之外的组内呈现、continuedBelow 断开衔接文案）
 // mock 纪律：store 边界真实 zustand store（setState 种入）——同 AgentStreamBubble.test。
 // MarkdownBody 计数包装（I3 探针）：透传真实组件只计数，渲染行为零改变——
 // 组内已结束行的正文重解析次数由此观测（memo 生效 → 流式增量批次不再计数）。
@@ -25,7 +27,9 @@ import type { ComponentProps } from 'react';
 import type { StreamState, StreamSegment } from '../../stores/stream.store';
 import type { ImMessage, JournalEntryView, LaneStatus, MessageEventRow, TaskRow, WorkspaceAgentMember } from '../../ipc/types';
 import { groupTimelineRows } from '../../lib/reply-group';
-import { deriveGroupRunState, AgentReplyGroup } from './AgentReplyGroup';
+import { flattenTimeline } from '../../lib/timeline-items';
+import { deriveGroupRunState } from './AgentReplyGroup';
+import { AgentReplyRow } from './AgentReplyRow';
 import { AgentStreamSegments, StreamStatusRow } from './AgentStreamBubble';
 import { useStreamStore } from '../../stores/stream.store';
 import { useSessionStore } from '../../stores/session.store';
@@ -73,7 +77,7 @@ function makeMsg(overrides: Partial<ImMessage> & { id: string }): ImMessage {
     sessionId: 'ses-1', sender: 'agent-x', body: '', eventType: 'm.room.message',
     streamSessionId: null, parentStreamSessionId: null, segmentOf: null, segmentIndex: null,
     status: 'done', source: 'local', workspaceId: null, taskId: null, contextJson: null,
-    createdAt: 0, updatedAt: 0, ...overrides,
+    createdAt: 0, updatedAt: 0, rowId: 1, ...overrides,
   };
 }
 
@@ -196,29 +200,44 @@ function seedOpenCycleInFlight(taskIds: string[]): void {
   });
 }
 
-/** 以「架构助手」为名渲染一个组（任务书 helper 约定） */
+/** 以「架构助手」为名渲染一个组的行级序列（任务书 helper 约定——行级重组后
+ *  组不再是整块组件，按 MessageList 的 flat 序渲染组内各行；continuedBelow
+ *  只对末行传值，与 MessageList 的传法一致） */
 function renderGroup(rows: ImMessage[], continuedBelow = false): RenderResult {
+  const flatRows = flattenTimeline([{ kind: 'group', sender: 'agent-x', messages: rows }]);
   return render(
-    <AgentReplyGroup sender="agent-x" senderName="架构助手" messages={rows} continuedBelow={continuedBelow} />,
+    <>
+      {flatRows.map((row) => (
+        <AgentReplyRow
+          key={row.message.id}
+          row={row}
+          senderName="架构助手"
+          continuedBelow={
+            row.group !== null && row.group.index === row.group.total - 1 ? continuedBelow : false
+          }
+        />
+      ))}
+    </>,
   );
 }
 
-/** 渲染 groupTimelineRows 的条目序列：组条目走 AgentReplyGroup，独立行走文本桩 */
+/** 渲染 groupTimelineRows 的条目序列（行级展平后）：组行经 AgentReplyRow，
+ *  独立行走文本桩 */
 function renderItems(items: ReturnType<typeof groupTimelineRows>): RenderResult {
+  const flatRows = flattenTimeline(items);
   return render(
     <>
-      {items.map((item) =>
-        item.kind === 'group' ? (
-          <AgentReplyGroup
-            key={`grp-${item.messages[0]!.id}`}
-            sender={item.sender}
+      {flatRows.map((row) =>
+        row.group !== null ? (
+          <AgentReplyRow
+            key={row.message.id}
+            row={row}
             senderName="架构助手"
-            messages={item.messages}
             continuedBelow={false}
           />
         ) : (
-          <div key={item.message.id} data-testid="standalone-row">
-            {item.message.body}
+          <div key={row.message.id} data-testid="standalone-row">
+            {row.message.body}
           </div>
         ),
       )}
@@ -305,17 +324,51 @@ describe('StreamStatusRow（自气泡提出的状态行——重构冒烟）', (
 });
 
 describe('AgentReplyGroup — 外框与组内呈现（§7.2 / §7.1 / AL-R28）', () => {
-  it('外框定值、单次头部、单份动作簇', () => {
+  it('外框定值（行级拆分的等价物）、单次头部、单份动作簇', () => {
     useTaskStore.setState({ tasks: [makeTask({ id: 't-coder-fix' })] });
     useAgentStore.setState({ members: [makeMember({ instanceId: 'inst-coder', agentName: 'coder-fix' })] });
     const { container, getAllByText } = renderGroup([
       agentRow('a1', '第一段'), receiptRow('r1', 'coder-fix'), agentRow('a2', '第二段'),
     ]);
+    // 行级拆分后的外框等价物：首行框顶片段（border-subtle / 顶部圆角 / surface-2 底 /
+    // px-3 左右 + pt-2 上内边距——改前整框 py-2 的上半）
     const box = container.querySelector('[data-testid="reply-group-box"]');
-    expect(box).toHaveClass('border-subtle', 'rounded-lg', 'bg-surface-2', 'px-3', 'py-2');
+    expect(box).toHaveClass('border-subtle', 'rounded-t-lg', 'bg-surface-2', 'px-3', 'pt-2');
+    // 末行框底片段（底部圆角 + pb-2 下内边距——改前整框 py-2 的下半）
+    const lastRow = container.querySelector('[data-group-last]');
+    expect(lastRow).not.toBeNull();
+    const boxBottom = lastRow!.querySelector('.rounded-b-lg');
+    expect(boxBottom).not.toBeNull();
+    expect(boxBottom!).toHaveClass('border-subtle', 'rounded-b-lg', 'bg-surface-2', 'px-3', 'pb-2');
+    // 行容器 + 组边界锚：3 行、首行 data-group-first、末行 data-group-last、中间行两者皆无
+    const rowEls = container.querySelectorAll('[data-ml-row]');
+    expect(rowEls).toHaveLength(3);
+    expect(rowEls[0]!.hasAttribute('data-group-first')).toBe(true);
+    expect(rowEls[0]!.hasAttribute('data-group-last')).toBe(false);
+    expect(rowEls[1]!.hasAttribute('data-group-first')).toBe(false);
+    expect(rowEls[1]!.hasAttribute('data-group-last')).toBe(false);
+    expect(rowEls[2]!.hasAttribute('data-group-first')).toBe(false);
+    expect(rowEls[2]!.hasAttribute('data-group-last')).toBe(true);
+    // 状态行随末行（组级状态行在末行容器内）
+    expect(rowEls[2]!.contains(container.querySelector('[data-testid="reply-group-status"]')!)).toBe(true);
     expect(getAllByText('架构助手')).toHaveLength(1);
     expect(container.querySelectorAll('[data-testid="bubble-toolbar"]')).toHaveLength(1);
     expect(container.querySelector('[data-testid="reply-group-separator"]')).toBeNull(); // 框内不画分隔线
+  });
+
+  it('单行组：完整外框（首=末行同容器带双边界锚），与改前单行组视觉等价', () => {
+    const message = makeMsg({ id: 'm-solo', body: '单行正文' });
+    const { container } = renderGroup([message]);
+    // 单行组不拆框：整框类名与改前逐字一致（border / rounded-lg / py-2）
+    const box = container.querySelector('[data-testid="reply-group-box"]');
+    expect(box).toHaveClass('border-subtle', 'rounded-lg', 'bg-surface-2', 'px-3', 'py-2');
+    // 唯一行容器同时是首行与末行（双边界锚），状态行随行
+    const rowEl = container.querySelector('[data-ml-row]');
+    expect(rowEl).not.toBeNull();
+    expect(rowEl!.hasAttribute('data-group-first')).toBe(true);
+    expect(rowEl!.hasAttribute('data-group-last')).toBe(true);
+    expect(rowEl!.contains(container.querySelector('[data-testid="reply-group-status"]')!)).toBe(true);
+    expect(document.getElementById('msg-m-solo')).toBe(rowEl);
   });
 
   it('回执行按原序夹在两段之间', () => {
@@ -324,7 +377,8 @@ describe('AgentReplyGroup — 外框与组内呈现（§7.2 / §7.1 / AL-R28）'
     const { container } = renderGroup([
       agentRow('a1', '第一段'), receiptRow('r1', 'coder-fix'), agentRow('a2', '第二段'),
     ]);
-    const text = container.querySelector('[data-testid="reply-group-box"]')!.textContent!;
+    // 行级渲染后组框拆为片段：保原序断言移到行容器序（flat 序 = 原组内序）
+    const text = container.textContent!;
     expect(text.indexOf('第一段')).toBeLessThan(text.indexOf('coder-fix'));
     expect(text.indexOf('coder-fix')).toBeLessThan(text.indexOf('第二段'));
     expect(text).toContain('已返回');
@@ -336,7 +390,8 @@ describe('AgentReplyGroup — 外框与组内呈现（§7.2 / §7.1 / AL-R28）'
     const { container } = renderGroup([
       agentRow('a1', '第一段'), receiptRow('r1', 'coder-fix'), agentRow('a2', '第二段'),
     ]);
-    const receiptWrap = container.querySelector('#msg-r1');
+    // 行级化后 msg-<id> 锚点在行容器上——边距容器是行容器内的回执行包装
+    const receiptWrap = container.querySelector('#msg-r1 .mt-3.mb-2');
     expect(receiptWrap).not.toBeNull();
     expect(receiptWrap!.className).toContain('mt-3');
     expect(receiptWrap!.className).toContain('mb-2');
@@ -345,7 +400,7 @@ describe('AgentReplyGroup — 外框与组内呈现（§7.2 / §7.1 / AL-R28）'
   it('回执行名解析：成员表缺失回落「未知成员」（fallbackCarrySegment 同款取法）', () => {
     useTaskStore.setState({ tasks: [makeTask({ id: 't-coder-fix' })] });
     const { container } = renderGroup([agentRow('a1', '正文'), receiptRow('r1', 'coder-fix')]);
-    expect(container.querySelector('[data-testid="reply-group-box"]')!.textContent).toContain('未知成员');
+    expect(container.textContent).toContain('未知成员');
   });
 
   it('锚点逐行保留：组内每行都有 msg-<id> 锚点（§7.9 定位）', () => {
@@ -411,12 +466,14 @@ describe('AgentReplyGroup — 空回合与空组（§7.7）', () => {
   it('空回合行不渲染占位', () => {
     const { container } = renderGroup([agentRow('a2', '', { noTools: true })]);
     expect(container.querySelector('[data-testid="reply-group-box"]')).toBeNull();
+    expect(container.querySelectorAll('[data-ml-row]')).toHaveLength(0);
   });
 
-  it('整组只有空行 → 整组不渲染（无外框、无头像名字行）', () => {
+  it('整组只有空行 → 整组不渲染（无外框、无头像名字行；组行全部不渲染）', () => {
     const { container } = renderGroup([agentRow('a1', '', { noTools: true }), agentRow('a2', ' ')]);
     expect(container.querySelector('[data-testid="reply-group-box"]')).toBeNull();
     expect(container.textContent).toBe('');
+    expect(container.querySelectorAll('[data-ml-row]')).toHaveLength(0);
   });
 
   it('混合组：空行不渲染占位、有正文行照常（组不为空行付外框内容）', () => {
@@ -424,6 +481,16 @@ describe('AgentReplyGroup — 空回合与空组（§7.7）', () => {
     expect(container.querySelector('[data-testid="reply-group-box"]')).not.toBeNull();
     expect(getByText('实在的话')).toBeInTheDocument();
     expect(container.textContent).not.toContain('undefined');
+    // 首行（空行位）承载组头照常渲染——组非全空；两行容器都在
+    expect(container.querySelectorAll('[data-ml-row]')).toHaveLength(2);
+  });
+
+  it('混合组中间空行零 DOM（不占行容器、无锚点——与改前 GroupAgentRow 返回 null 等价）', () => {
+    const { container } = renderGroup([
+      agentRow('a1', '开段'), agentRow('a2', '', { noTools: true }), agentRow('a3', '收段'),
+    ]);
+    expect(container.querySelectorAll('[data-ml-row]')).toHaveLength(2);
+    expect(document.getElementById('msg-a2')).toBeNull();
   });
 });
 

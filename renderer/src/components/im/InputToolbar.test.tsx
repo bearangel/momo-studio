@@ -46,6 +46,7 @@ function makeAnchor(id: string, status: 'open' | 'closed'): ImMessage {
     contextJson: null,
     createdAt: 0,
     updatedAt: 0,
+    rowId: 1,
     id,
   };
 }

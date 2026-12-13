@@ -157,8 +157,9 @@ const mockApi = {
   },
 };
 
-/** 构造一条 ImMessage（默认 m.room.message，createdAt 单调递增由调用方指定） */
-function mk(id: string, body: string, createdAt = 0, sessionId = 'sess-r'): ImMessage {
+/** 构造一条 ImMessage（默认 m.room.message，createdAt 单调递增由调用方指定；
+ *  rowId 缺省 0——同毫秒并列序仅由显式传 rowId 的用例关心） */
+function mk(id: string, body: string, createdAt = 0, sessionId = 'sess-r', rowId = 0): ImMessage {
   return {
     id,
     sessionId,
@@ -176,6 +177,7 @@ function mk(id: string, body: string, createdAt = 0, sessionId = 'sess-r'): ImMe
     contextJson: null,
     createdAt,
     updatedAt: createdAt,
+    rowId,
   };
 }
 
@@ -1323,8 +1325,28 @@ describe('session.store loadOlder', () => {
 
     const messages = useSessionStore.getState().messagesBySession.get('sess-r')!;
     expect(messages.map((m) => m.id)).toEqual(['m3', 'm4', 'm1', 'm2']);
-    // beforeTs 应是当前最小 createdAt = 50
-    expect(mockApi.session.loadOlder).toHaveBeenCalledWith('sess-r', 50, 30);
+    // 复合游标应是当前最小 (createdAt, rowId) = (50, m1.rowId=0)，页 50
+    expect(mockApi.session.loadOlder).toHaveBeenCalledWith('sess-r', { createdAt: 50, rowId: 0 }, 50);
+  });
+
+  it('游标推导取复合最小 (createdAt, rowId)：同毫秒并列行靠 rowId 分序（C1）', async () => {
+    // 三行：m1(50, rowId 12)、m2(50, rowId 7)、m3(60, rowId 9)——复合最小 = (50, 7)
+    const existing = [
+      mk('m1', 'a', 50, 'sess-r', 12),
+      mk('m2', 'b', 50, 'sess-r', 7),
+      mk('m3', 'c', 60, 'sess-r', 9),
+    ];
+    mockApi.session.getMessages.mockResolvedValueOnce({ messages: existing, eventsByMessage: {} });
+    await useSessionStore.getState().selectSession('sess-r');
+
+    mockApi.session.loadOlder.mockResolvedValueOnce({
+      messages: [],
+      eventsByMessage: {},
+      hasMore: false,
+    });
+    await useSessionStore.getState().loadOlder('sess-r');
+    // 严格 createdAt 最小会取到 (50, 12)（首行）——复合序必须取到 rowId 更小的 (50, 7)
+    expect(mockApi.session.loadOlder).toHaveBeenCalledWith('sess-r', { createdAt: 50, rowId: 7 }, 50);
   });
 
   it('hasMore=false 时短路不发 IPC', async () => {

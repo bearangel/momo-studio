@@ -599,6 +599,7 @@ function makeAnchor(id: string, status: 'open' | 'closed'): ImMessage {
     contextJson: null,
     createdAt: 0,
     updatedAt: 0,
+    rowId: 1,
     id,
   };
 }
@@ -2907,6 +2908,7 @@ describe('MentionInput 停止按钮（会话级急停唯一入口）', () => {
       contextJson: null,
       createdAt: 0,
       updatedAt: 0,
+      rowId: 1,
     };
   }
 

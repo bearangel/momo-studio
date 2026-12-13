@@ -1,11 +1,20 @@
 // electron/scripts/perf-measure.mjs
 //
-// 会话切回渲染性能的 CDP 测量脚本（spec 2026-12-12 §3.4 / 实施计划 Task 1）。
+// 会话切回渲染性能的 CDP 测量脚本（spec 2026-12-12 §3.4；2026-12-13 时间线
+// 虚拟化专项扩展——spec 2026-12-13 §2.5：LABELS 增 pre-c/post-c、报告输出
+// DOM 行数双计数、超时按 2500 行量级放宽）。
 //
-// 用法：node scripts/perf-measure.mjs --label baseline|a1|a2|a3|final [--user-data-dir <dir>]
-//   缺省隔离目录 = 仓库根 .omo/tmp/perf-fixture（须先跑 perf-seed.mjs 种子）。
-//   产物落 .omo/qa-reports/2026-12-12-session-render-perf/<label>.json 与 <label>.md
-//   （gitignored，不提交）。
+// 用法：node scripts/perf-measure.mjs --label baseline|a1|a2|a3|final|pre-c|post-c|post-c-final|post-c-300 [--user-data-dir <dir>]
+//   缺省隔离目录 = 仓库根 .omo/tmp/perf-fixture（须先跑 perf-seed.mjs 种子；
+//   2500 行夹具下 prep 与未虚拟化渲染都慢，超时/静置常量已按量级放宽，见
+//   CDP_TIMEOUT_MS / AWAY_SETTLE_MS / ACTION_SETTLE_MS）。
+//   产物落 .omo/qa-reports/<label 对应目录>/<label>.json 与 <label>.md
+//   （pre-c / post-c 系 → 2026-12-13-timeline-virtualization；旧 label 维持 P1 目录；
+//   gitignored，不提交）。
+//   报告含 DOM 行数计数（附录 A · C4a 锁口径）：pre-c 数 `[id^="msg-"]`（全部
+//   顶层行锚点，未虚拟化 = 全量挂载）、post-c 数 `[data-ml-row]`（虚拟化行容器，
+//   门禁 ≤ 60）——两个选择器每次读数都同时输出（pre-c 时后者恒 0、post-c 时
+//   两者应同量级），锁的判定只认 [data-ml-row]。
 //
 // 形态（spec 附录 A1/A2）：
 //   - 生产构建直启：spawn 隔离 Electron 实例（不带 VITE_DEV_SERVER_URL →
@@ -17,17 +26,23 @@
 //     （preload contextBridge 暴露的 IPC 面）；CDP 用 Node 24 全局 WebSocket，
 //     极简客户端（自增 id → pending Map，Runtime.evaluate / Profiler.*）。
 //
-// ⚠️ 翻页前置的实现修订（Task 1 实测裁定，详见 task-1-report.md）：
+// ⚠️ 翻页前置的实现修订（Task 1 实测裁定，详见 task-1-report.md；Task 3 复核更新）：
 //   brief Step 5 的页内循环 `while hasMore!==false loadOlder` 走不完 300 行——
-//   listOlderMessages 是 `created_at < beforeTs ORDER BY ASC LIMIT 30`，每批取
+//   当时 listOlderMessages 是 `created_at < beforeTs ORDER BY ASC LIMIT 30`，每批取
 //   的是「全局最旧 30 条」而非「窗口上方 30 条」，循环第二批必空（hasMore=false），
 //   实证止步于 ~80 行（node:sqlite 逐句仿真 + 真实 dist 模块双重复现）。全量
 //   前置改走与真实用户「写标书期间实时累积出全量」同终态的路径：window.api.
-//   session.loadOlder(A, 未来时间戳, 1000) 一次取全量行 + 压缩快照事件（与
-//   selectSession/loadOlder 同一条 wire 裁剪链），hydrateFromEvents 灌 stream
+//   session.loadOlder(A, 顶层哨兵复合游标, topRows+500) 一次取全量行 + 压缩快照事件
+//   （拉取条数随夹具行数走：现行 = 夹具行数 + 500，2500 行夹具即 3000；300 行
+//   时代写死 1000，属历史口径、非现行行为）
+//   （与 selectSession/loadOlder 同一条 wire 裁剪链），hydrateFromEvents 灌 stream
 //   store（同一函数），setState 注入 messagesBySession（复刻实时累积终态），
-//   再 selectSession(A)。主进程 loadOlder 的断流问题属数据侧缺陷（本任务
-//   反目标：不动 IPC / 数据侧），已在报告中单列，待负责人裁决是否另立修复任务。
+//   再 selectSession(A)。
+//   Task 3（2026-12-13）复合游标落地：loadOlder 契约已是 (sessionId, before 复合
+//   游标, count)、数据侧取「窗口上方紧邻 N 条」——翻页断流已修；prep 的「一次
+//   取全量」形态由哨兵游标（created_at 未来值 + rowid MAX_SAFE_INTEGER）合法成立
+//   （复合序大于一切真实行 → 窗口上方紧邻 topRows+500 条 = 全量），任务收尾时
+//   已按此形状复跑 pre-c 验证（store 行数断言 + busyMs 量级核对）。
 //   另一层修订：历史 wire 的 thinking 截断（2000 字预算 + marker）只对历史加载
 //   生效，实时推送（stream-relay）不截断——「切回冻结」的正主是实时累积态的
 //   500 段思考。巨型消息经 app 自己的按需通道（getMessageThinking）取全量游程、
@@ -44,7 +59,7 @@ const argValue = (name) => {
   const i = argv.indexOf(name);
   return i >= 0 && i + 1 < argv.length ? argv[i + 1] : undefined;
 };
-const LABELS = ['baseline', 'a1', 'a2', 'a3', 'final'];
+const LABELS = ['baseline', 'a1', 'a2', 'a3', 'final', 'pre-c', 'post-c', 'post-c-final', 'post-c-300'];
 const label = argValue('--label');
 if (!LABELS.includes(label)) {
   console.error(`用法：node scripts/perf-measure.mjs --label <${LABELS.join('|')}> [--user-data-dir <dir>]`);
@@ -55,7 +70,18 @@ const userDir = path.resolve(
   repoRoot,
   argValue('--user-data-dir') ?? path.join('.omo', 'tmp', 'perf-fixture'),
 );
-const reportDir = path.join(repoRoot, '.omo', 'qa-reports', '2026-12-12-session-render-perf');
+// 报告目录随 label 走：pre-c / post-c 系落时间线虚拟化专项目录（spec 2026-12-13
+// §2.5），旧 label 维持 P1 目录（历史复测可比）。post-c-final（Task 10 终测）
+// 与 post-c-300（300 行量级对照——行数 8 倍成本不涨的 O(视口) 直接证明）是
+// Task 3 裁定「后缀文件名保多轮双值」的落地：不覆盖中途趋势数字。
+const reportDir = path.join(
+  repoRoot,
+  '.omo',
+  'qa-reports',
+  label.startsWith('pre-c') || label.startsWith('post-c')
+    ? '2026-12-13-timeline-virtualization'
+    : '2026-12-12-session-render-perf',
+);
 const jsonPath = path.join(reportDir, `${label}.json`);
 const mdPath = path.join(reportDir, `${label}.md`);
 
@@ -80,6 +106,15 @@ const withTimeout = (p, ms, what) =>
     p,
     new Promise((_, rej) => setTimeout(() => rej(new Error(`${what} 超时（${ms}ms）`)), ms)),
   ]);
+
+// ---- 超时 / 静置常量（2026-12-13 夹具加量至 2500 行后的量级放宽）----
+// 原 P1 三处常量（CDP 30s / away 1s / 动作后 1.5s）在 300 行夹具下够用；2500 行
+// 未虚拟化全量重挂的 busy 在秒级，prep（全量拉取 + ~2500 流 hydrate）也可能超
+// 30s——放宽以「跑通且 busyMs 数字不截断」为准（Profiler.stop 前渲染必须落定，
+// 否则 busyMs 只数到截断点；放宽值随报告 env.tuning 落盘备查）。
+const CDP_TIMEOUT_MS = 120000; // 原 30000
+const AWAY_SETTLE_MS = 3000; // 原 1000：切走侧卸载 2500 行也要在 Profiler.start 前落定
+const ACTION_SETTLE_MS = 8000; // 原 1500：动作后静置——未虚拟化重挂 busy ~2s 量级 + 余量
 
 // ---- 隔离红线：真实库修改时间前后各核对一次（核对本体在 finally——评审 fix-1）----
 const walBefore = statMtime(REAL_WAL_PATH);
@@ -162,7 +197,7 @@ class Cdp {
     const id = ++this.nextId;
     const p = new Promise((resolve, reject) => this.pending.set(id, { resolve, reject }));
     this.ws.send(JSON.stringify({ id, method, params }));
-    return withTimeout(p, 30000, `CDP ${method}`);
+    return withTimeout(p, CDP_TIMEOUT_MS, `CDP ${method}`);
   }
   async evaluate(expression, { awaitPromise = false } = {}) {
     const r = await this.send('Runtime.evaluate', {
@@ -217,13 +252,13 @@ async function waitForHook(cdp) {
 
 // ---- 动作执行与读数 ----
 /**
- * 跑一遍动作：切走 → 静置 → Profiler.start → mark+动作+rAF 首帧 → 2×rAF + 1500ms
- * → 读 longtask（start > mark）与首帧 → Profiler.stop。
+ * 跑一遍动作：切走 → 静置 → Profiler.start → mark+动作+rAF 首帧 → 2×rAF + 静置
+ * → 读 longtask（start > mark）与首帧 → Profiler.stop → DOM 行数双计数。
  * actionExpr：页内表达式（含 window.__mark 赋值与动作本体、调度首帧 rAF）。
  */
 async function runOnce(cdp, awayExpr, actionExpr, actionLabel) {
   await cdp.evaluate(awayExpr, { awaitPromise: true });
-  await sleep(1000); // 静置
+  await sleep(AWAY_SETTLE_MS); // 静置（切走侧的卸载在采样窗前落定）
   await cdp.send('Profiler.start'); // mark 前开采样（构成分析）
   await cdp.evaluate(actionExpr, { awaitPromise: true });
   await cdp
@@ -231,7 +266,7 @@ async function runOnce(cdp, awayExpr, actionExpr, actionLabel) {
       awaitPromise: true,
     })
     .catch(() => {}); // rAF 被节流时跳过（首帧记 null）
-  await sleep(1500);
+  await sleep(ACTION_SETTLE_MS);
   const metrics = await cdp.evaluate(
     `(() => {
       const lt = window.__lt.filter((e) => e.start > window.__mark);
@@ -244,6 +279,17 @@ async function runOnce(cdp, awayExpr, actionExpr, actionLabel) {
     })()`,
   );
   const profile = await cdp.send('Profiler.stop');
+  // DOM 行数计数（附录 A · C4a 锁口径，busyMs 同一静置点之后）：放在
+  // Profiler.stop 之后——evaluate 自身也是主线程工作，混进采样窗会虚增 busyMs。
+  // 两个选择器都数（见文件头注释）；pre-c 时 mlRows 恒 0，post-c 时两者同量级。
+  const domRows = await cdp.evaluate(
+    `(() => ({
+      msgRows: document.querySelectorAll('[id^="msg-"]').length,
+      mlRows: document.querySelectorAll('[data-ml-row]').length,
+    }))()`,
+  );
+  metrics.domMsgRows = domRows.msgRows;
+  metrics.domMlRows = domRows.mlRows;
   return { metrics, profile: profile?.profile, actionLabel };
 }
 
@@ -315,19 +361,29 @@ try {
 
   // 全量前置（修订版，见文件头注释）：实时累积态复刻——
   //   1) loadOlder 一次取全量行 + wire 事件（与 selectSession/loadOlder 同一条裁剪链）
+  //      ——Task 3 复合游标形态：顶层哨兵游标（created_at 未来值 + rowid 顶值），
+  //      窗口上方紧邻 topRows+500 条 = 全量
   //   2) 逐消息 hydrateFromEvents（历史路径同一函数）
   //   3) 巨型消息走 app 自己的按需展开通道：getMessageThinking 取全量思考游程 →
   //      expandThinking 换入（wire 截断只留 2000 字预览，实时推送不截断——
   //      「切回冻结」的正主是实时累积态的 500 段思考）
   //   4) setState 注入 messagesBySession（行序即时间序，复刻实时累积终态）
   //   5) selectSession(A)：store 已有 → 不走 IPC → 纯渲染路径
+  // 全量拉取条数（见 prep 表达式内注释）：夹具行数 + 500
+  const prepLoadCount = fixture.sessionA.topRows + 500;
   const prep = await cdp.evaluate(
     `(async () => {
       const A = ${JSON.stringify(A)};
       const GIANT = ${JSON.stringify(GIANT)};
       const { session, stream } = window.__momoPerf;
       try {
-        const res = await window.api.session.loadOlder(A, Date.now() + 86400000, 1000);
+        // 全量拉取条数随夹具行数走（300 行时代写死 1000；须 ≥ topRows 才能
+        // 一次取全量——取不满则 store 行数断言失败）
+        const res = await window.api.session.loadOlder(
+          A,
+          { createdAt: Date.now() + 86400000, rowId: Number.MAX_SAFE_INTEGER },
+          ${prepLoadCount},
+        );
         if (!Array.isArray(res.messages) || res.messages.length === 0) {
           throw new Error('loadOlder 返回形状异常');
         }
@@ -441,7 +497,7 @@ try {
       metrics.busyMs = busyHitsOf(profile) * SAMPLING_INTERVAL_MS;
       runs.push(metrics);
       log(
-        `${spec.label} 第 ${i + 1}/${RUNS} 遍：最长 ${fmt(metrics.longest)} / 总和 ${fmt(metrics.total)} / ${metrics.count} 条 / 首帧 ${fmt(metrics.firstFrame)} / 主线程繁忙 ${fmt(metrics.busyMs)}`,
+        `${spec.label} 第 ${i + 1}/${RUNS} 遍：最长 ${fmt(metrics.longest)} / 总和 ${fmt(metrics.total)} / ${metrics.count} 条 / 首帧 ${fmt(metrics.firstFrame)} / 主线程繁忙 ${fmt(metrics.busyMs)} / DOM 行 msg-${metrics.domMsgRows} ml-row-${metrics.domMlRows}`,
       );
     }
     results[key] = {
@@ -453,9 +509,36 @@ try {
         count: median3(runs.map((r) => r.count)),
         firstFrame: median3(runs.map((r) => r.firstFrame ?? 0)),
         busyMs: median3(runs.map((r) => r.busyMs)),
+        domMsgRows: median3(runs.map((r) => r.domMsgRows)),
+        domMlRows: median3(runs.map((r) => r.domMlRows)),
       },
       profile: topOf(acc),
     };
+  }
+
+  // ---- DOM 行数锁口径（附录 A · C4a：切回落定点 [data-ml-row] ≤ 60）----
+  // pre-c 未虚拟化：无 data-ml-row 行（计数恒 0）——锁不适用（applicable=false）；
+  // post-c 起判定 pass。计数本身两选择器都已在每遍读数里输出，这里只落中位数汇总。
+  const domLock = {
+    selector: '[data-ml-row]',
+    limit: 60,
+    medianMlRows: {
+      viewSwitch: results.viewSwitch.median.domMlRows,
+      sessionSwitch: results.sessionSwitch.median.domMlRows,
+    },
+    medianMsgRows: {
+      viewSwitch: results.viewSwitch.median.domMsgRows,
+      sessionSwitch: results.sessionSwitch.median.domMsgRows,
+    },
+    applicable:
+      results.viewSwitch.median.domMlRows > 0 || results.sessionSwitch.median.domMlRows > 0,
+  };
+  const maxMedianMlRows = Math.max(domLock.medianMlRows.viewSwitch, domLock.medianMlRows.sessionSwitch);
+  domLock.pass = domLock.applicable ? maxMedianMlRows <= domLock.limit : false;
+  if (domLock.applicable) {
+    log(`DOM 行数锁：[data-ml-row] 中位数最大 ${maxMedianMlRows}（≤ ${domLock.limit}）——${domLock.pass ? '✓' : '⚠️ 超限'}`);
+  } else {
+    log('DOM 行数锁：未适用（未虚拟化——[data-ml-row] 计数恒 0；post-c 起判定）');
   }
 
   // ---- Sanity（spec 附录 A4：mac 只承担构成分析与相对复测；参考值 300ms）----
@@ -487,6 +570,13 @@ try {
       arch: process.arch,
       node: process.version,
       build: 'production（pnpm build 产物直启，无 VITE_DEV_SERVER_URL）',
+      // 2500 行量级的放宽值（原 P1：CDP 30s / away 1s / 动作后 1.5s / 拉取 1000）
+      tuning: {
+        cdpTimeoutMs: CDP_TIMEOUT_MS,
+        awaySettleMs: AWAY_SETTLE_MS,
+        actionSettleMs: ACTION_SETTLE_MS,
+        prepLoadCount,
+      },
     },
     fixture: {
       userDir,
@@ -496,11 +586,14 @@ try {
       giantWireEvents: prep.giantWireEvents,
       giantThinkingRuns: prep.giantThinkingRuns,
       giantSegments: prep.giantSegments,
-      prepNote:
-        '实时累积态复刻：window.api.session.loadOlder(A, 未来时间戳, 1000) 取全量行 + wire 事件 → hydrateFromEvents → 巨型经 getMessageThinking + expandThinking 换入全量思考游程（wire 截断与实时态不一致，见脚本头注释）→ setState 注入',
+      // 同毫秒对明细（种子 manifest 原样转记：行位 / message id / rowid /
+      // createdAt——Task 3 复合游标回归锁的输入）
+      sameMsPairs: fixture.sameMsPairs ?? null,
+      prepNote: `实时累积态复刻：window.api.session.loadOlder(A, 顶层哨兵复合游标, ${prepLoadCount}) 取全量行 + wire 事件 → hydrateFromEvents → 巨型经 getMessageThinking + expandThinking 换入全量思考游程（wire 截断与实时态不一致，见脚本头注释）→ setState 注入`,
     },
     actions: results,
     sanity,
+    domLock,
   };
   mainOk = true;
 } finally {
@@ -537,22 +630,29 @@ try {
       md.push(`- 机器：${reportData.env.platform}/${reportData.env.arch}（Node ${reportData.env.node}）`);
       md.push(`- 构建：${reportData.env.build}`);
       md.push(
-        `- 夹具：会话 A ${reportData.fixture.sessionATopRows} 行（巨型消息 ${reportData.fixture.giantEventCount} 事件 → wire 压缩快照 ${reportData.fixture.giantWireEvents} 事件，思考 ${reportData.fixture.giantThinkingRuns} 游程按需展开后聚合 ${reportData.fixture.giantSegments} 段）/ 会话 B ${reportData.fixture.sessionBRows} 行`,
+        `- 量级放宽（夹具加量至 ${reportData.fixture.sessionATopRows} 行）：CDP 超时 ${reportData.env.tuning.cdpTimeoutMs}ms / 切走静置 ${reportData.env.tuning.awaySettleMs}ms / 动作后静置 ${reportData.env.tuning.actionSettleMs}ms / 全量拉取 ${reportData.env.tuning.prepLoadCount} 条（原 P1 依次为 30000 / 1000 / 1500 / 1000）`,
+      );
+      md.push(
+        `- 夹具：会话 A ${reportData.fixture.sessionATopRows} 行（巨型消息 ${reportData.fixture.giantEventCount} 事件 → wire 压缩快照 ${reportData.fixture.giantWireEvents} 事件，思考 ${reportData.fixture.giantThinkingRuns} 游程按需展开后聚合 ${reportData.fixture.giantSegments} 段）/ 会话 B ${reportData.fixture.sessionBRows} 行 / 同毫秒对 ${
+          reportData.fixture.sameMsPairs
+            ? `${reportData.fixture.sameMsPairs.length} 对（明细见 json 的 fixture.sameMsPairs）`
+            : '无（旧夹具）'
+        }`,
       );
       md.push(`- 全量前置：${reportData.fixture.prepNote}`);
       md.push('');
       for (const r of Object.values(reportData.actions)) {
         md.push(`## ${r.label}`);
         md.push('');
-        md.push('| 遍 | 最长任务 | 长任务总和 | 条数 | 首帧 | 主线程繁忙 |');
-        md.push('|---|---|---|---|---|---|');
+        md.push('| 遍 | 最长任务 | 长任务总和 | 条数 | 首帧 | 主线程繁忙 | DOM 行（msg-） | DOM 行（ml-row） |');
+        md.push('|---|---|---|---|---|---|---|---|');
         r.runs.forEach((m, i) => {
           md.push(
-            `| ${i + 1} | ${fmt(m.longest)} | ${fmt(m.total)} | ${m.count} | ${fmt(m.firstFrame)} | ${fmt(m.busyMs)} |`,
+            `| ${i + 1} | ${fmt(m.longest)} | ${fmt(m.total)} | ${m.count} | ${fmt(m.firstFrame)} | ${fmt(m.busyMs)} | ${m.domMsgRows} | ${m.domMlRows} |`,
           );
         });
         md.push(
-          `| **中位数** | **${fmt(r.median.longest)}** | **${fmt(r.median.total)}** | **${r.median.count}** | **${fmt(r.median.firstFrame)}** | **${fmt(r.median.busyMs)}** |`,
+          `| **中位数** | **${fmt(r.median.longest)}** | **${fmt(r.median.total)}** | **${r.median.count}** | **${fmt(r.median.firstFrame)}** | **${fmt(r.median.busyMs)}** | **${r.median.domMsgRows}** | **${r.median.domMlRows}** |`,
         );
         md.push('');
         md.push('### 构成（Profiler 聚合，top 15）');
@@ -574,6 +674,17 @@ try {
       );
       md.push(
         `- 主线程繁忙中位数：视图切换 ${fmt(reportData.sanity.busyMs.viewSwitch)} / 会话切换 ${fmt(reportData.sanity.busyMs.sessionSwitch)}（Profiler 非空闲采样 × ${SAMPLING_INTERVAL_MS}ms；长任务为 0 时（React 并发切片把挂载成本切成 <50ms 片）作为总量对比口径）`,
+      );
+      md.push('');
+      md.push('## DOM 行数（附录 A · C4a 锁口径）');
+      md.push('');
+      md.push(
+        `- 切回落定点计数中位数：\`[id^="msg-"]\` 视图切换 ${reportData.domLock.medianMsgRows.viewSwitch} / 会话切换 ${reportData.domLock.medianMsgRows.sessionSwitch}；\`[data-ml-row]\` 视图切换 ${reportData.domLock.medianMlRows.viewSwitch} / 会话切换 ${reportData.domLock.medianMlRows.sessionSwitch}`,
+      );
+      md.push(
+        reportData.domLock.applicable
+          ? `- DOM 锁（\`[data-ml-row] ≤ ${reportData.domLock.limit}\`）：${reportData.domLock.pass ? '✓ 通过' : '⚠️ 超限'}`
+          : `- DOM 锁（\`[data-ml-row] ≤ ${reportData.domLock.limit}\`）：未适用——未虚拟化（无 data-ml-row 行，计数恒 0；post-c 起判定）`,
       );
       md.push('');
       md.push('## 隔离核对');

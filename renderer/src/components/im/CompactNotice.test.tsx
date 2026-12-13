@@ -34,6 +34,7 @@ function makeMessage(body: string): ImMessage {
     contextJson: null,
     createdAt: 1700000000000,
     updatedAt: 1700000000000,
+    rowId: 1,
   };
 }
 

@@ -3,8 +3,15 @@
 // MessageList v1.4 过滤行为测试：dispatch / task_reply / 含 parent_stream_session_id
 // 的 m.room.message 不应作为顶层独立消息渲染（已嵌套到 PM 气泡的 dispatch chip 内）。
 // 用 vi.mock 把 MessageBubble 替换为暴露 eventType/body 的桩，store 用 selector 透传桩。
+//
+// Task 6 迁移（时间线虚拟化）：滚动容器换 react-virtuoso——① 渲染一律包
+// VirtuosoMockContext（Task 1 判定③：裸渲染 0 行）；② Virtuoso 内部状态机
+// 首挂载异步落行，渲染 helper 改 async（act 刷一轮微任务 / rAF 后行进 DOM）；
+// ③ 原「发送即贴底」两条 scrollTo 断言（jsdom 驱不了虚拟滚动）迁移到
+// MessageList.scroll-contract.test.tsx 的 followOutput / forceSticky 数据层锁。
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, waitFor, type RenderResult } from '@testing-library/react';
+import { VirtuosoMockContext } from 'react-virtuoso';
 import type { ImMessage, LaneStatus, MessageEventRow, TaskRow } from '../../ipc/types';
 import { useRunPanelStore } from '../../stores/run-panel.store';
 import { useRightDockStore } from '../../stores/right-dock.store';
@@ -122,14 +129,15 @@ function makeMsg(overrides: Partial<ImMessage> & { id: string }): ImMessage {
     contextJson: null,
     createdAt: 0,
     updatedAt: 0,
+    rowId: 1,
     ...overrides,
   };
 }
 
-/** 把消息列表注入 mock store 后渲染 MessageList */
-function renderWith(messages: ImMessage[]): void {
+/** 把消息列表注入 mock store 后渲染 MessageList（MockContext + 等落行） */
+async function renderWith(messages: ImMessage[]): Promise<void> {
   sessionState.messagesBySession = new Map([['sess-room', messages]]);
-  render(<MessageList />);
+  await renderList();
 }
 
 /** 顶层渲染单元计数（Task 11 组化后）：回复组外框 + 独立行气泡桩 */
@@ -140,9 +148,37 @@ function topUnitCount(): number {
   );
 }
 
+/** Virtuoso 测试逃生口（Task 1 判定③）：视口 600px × 30px/行 = 20 行可见，
+ *  覆盖本文件全部场景的行数（最大场景 ≤ 8 行）——行集全量进 DOM 供断言 */
+const LIST_MOCK_VIEWPORT = { viewportHeight: 600, itemHeight: 30 };
+
+/** 同步渲染（仅内部用——断言前须先 await 落行） */
+function renderListSync(): RenderResult {
+  return render(
+    <VirtuosoMockContext.Provider value={LIST_MOCK_VIEWPORT}>
+      <MessageList />
+    </VirtuosoMockContext.Provider>,
+  );
+}
+
+/** 等 Virtuoso 内部状态机落行（mock 模式实测需 ~4 个 rAF 轮——行才进 DOM，
+ *  多轮尺寸 / 范围重算）。waitFor 的轮询由 RTL 的 asyncWrapper 管（裸嵌
+ *  act 会与 Virtuoso 内部 act 重叠告警、破坏其状态机）。全过滤 / 零行场景
+ *  恒零行——超时放行（空场景断言本来就是零行），非 act 嵌套形态 */
+async function renderList(): Promise<RenderResult> {
+  const view = renderListSync();
+  await waitFor(
+    () => {
+      if (document.querySelectorAll('[data-ml-row]').length === 0) {
+        throw new Error('行未挂载（虚拟列表状态机未落定）');
+      }
+    },
+    { timeout: 300 },
+  ).catch(() => undefined);
+  return view;
+}
+
 beforeEach(() => {
-  // jsdom 未实现 Element.scrollTo，MessageList 的滚动 useEffect 依赖它
-  window.HTMLElement.prototype.scrollTo = () => {};
   // 依赖态复位（防跨用例残留：锁 12 迁移用例的真实渲染链经 lane/task store
   // 读链状态——上一用例注入的链任务/实时状态不得泄漏到下一用例）
   taskState.tasks = [];
@@ -156,8 +192,8 @@ beforeEach(() => {
 });
 
 describe('MessageList v1.4 过滤', () => {
-  it('过滤 io.momo-studio.dispatch 事件（不独立渲染）', () => {
-    renderWith([
+  it('过滤 io.momo-studio.dispatch 事件（不独立渲染）', async () => {
+    await renderWith([
       makeMsg({ id: 'm1', body: '普通消息' }),
       makeMsg({
         id: 'm2',
@@ -174,8 +210,8 @@ describe('MessageList v1.4 过滤', () => {
     expect(document.getElementById('msg-m2')).toBeNull();
   });
 
-  it('过滤 io.momo-studio.task_reply 事件', () => {
-    renderWith([
+  it('过滤 io.momo-studio.task_reply 事件', async () => {
+    await renderWith([
       makeMsg({ id: 'm1', body: '用户提问' }),
       makeMsg({
         id: 'm2',
@@ -190,8 +226,8 @@ describe('MessageList v1.4 过滤', () => {
     expect(document.getElementById('msg-m2')).toBeNull();
   });
 
-  it('过滤含 parentStreamSessionId 的 m.room.message', () => {
-    renderWith([
+  it('过滤含 parentStreamSessionId 的 m.room.message', async () => {
+    await renderWith([
       makeMsg({ id: 'm1', body: 'PM 回复' }),
       makeMsg({
         id: 'm2',
@@ -207,8 +243,8 @@ describe('MessageList v1.4 过滤', () => {
     expect(document.getElementById('msg-m2')).toBeNull();
   });
 
-  it('普通消息 + 三类过滤事件混合 → 仅普通消息渲染', () => {
-    renderWith([
+  it('普通消息 + 三类过滤事件混合 → 仅普通消息渲染', async () => {
+    await renderWith([
       makeMsg({ id: 'm1', body: '第一条普通' }),
       makeMsg({
         id: 'm2',
@@ -237,8 +273,8 @@ describe('MessageList v1.4 过滤', () => {
     expect(topUnitCount()).toBe(1);
   });
 
-  it('无 parentStreamSessionId 的普通 m.room.message 不被过滤', () => {
-    renderWith([
+  it('无 parentStreamSessionId 的普通 m.room.message 不被过滤', async () => {
+    await renderWith([
       makeMsg({
         id: 'm1',
         body: '正常 agent 回复',
@@ -250,8 +286,8 @@ describe('MessageList v1.4 过滤', () => {
     expect(topUnitCount()).toBe(1);
   });
 
-  it('全部消息都被过滤时 → 渲染空（不报错，无顶层渲染单元）', () => {
-    renderWith([
+  it('全部消息都被过滤时 → 渲染空（不报错，无顶层渲染单元）', async () => {
+    await renderWith([
       makeMsg({
         id: 'm1',
         body: '委派',
@@ -267,75 +303,48 @@ describe('MessageList v1.4 过滤', () => {
   });
 });
 
-// === 发送即贴底（2026-09-06 UI 修复） ===
+// === 发送即贴底（2026-09-06 UI 修复 → Task 6 迁移） ===
 // 契约：用户在上方浏览历史（isNearBottom=false）时，自己发送的消息追加
 // （末尾 sender='owner' 且 id 新增）→ 无条件贴底并恢复跟随；追加的是
 // agent 消息则维持原策略（不打断浏览）。
-import type { RenderResult } from '@testing-library/react';
+// Task 6：滚动容器换 react-virtuoso 后，本仓两条 scrollTo 侦听断言（依赖
+// jsdom 滚动属性模拟——虚拟滚动条归 Virtuoso 内部管理，jsdom 驱不动）迁移到
+// MessageList.scroll-contract.test.tsx 的数据层锁：
+//   - 「浏览历史时发送自己的消息 → 强制贴底」→ forceSticky 置位 + followOutput(false)='auto' + 消费一次后清
+//   - 「浏览历史时追加 agent 消息 → 不贴底」→ followOutput(false)=false（isAtBottom 分支）
+// 贴底三条件的纯逻辑层锁另见 timeline-scroll.test.ts（followPolicy）。
 
-/** 渲染并返回 rerender（供消息追加场景） */
-function renderForRerender(messages: ImMessage[]): RenderResult {
+/** 渲染并返回 rerender（供消息追加场景；MockContext 包裹） */
+async function renderForRerender(messages: ImMessage[]): Promise<RenderResult> {
   sessionState.messagesBySession = new Map([['sess-room', messages]]);
-  return render(<MessageList />);
+  return await renderList();
 }
 
-/** 重渲染注入新消息列表 */
-function rerenderWith(rerender: RenderResult['rerender'], messages: ImMessage[]): void {
+/** 重渲染注入新消息列表（保持 Provider 包裹 + 等落行） */
+async function rerenderWith(rerender: RenderResult['rerender'], messages: ImMessage[]): Promise<void> {
   sessionState.messagesBySession = new Map([['sess-room', messages]]);
-  rerender(<MessageList />);
+  rerender(
+    <VirtuosoMockContext.Provider value={LIST_MOCK_VIEWPORT}>
+      <MessageList />
+    </VirtuosoMockContext.Provider>,
+  );
+  await waitFor(
+    () => {
+      if (document.querySelectorAll('[data-ml-row]').length === 0) {
+        throw new Error('行未挂载（虚拟列表状态机未落定）');
+      }
+    },
+    { timeout: 300 },
+  ).catch(() => undefined);
 }
 
-/** 拿到滚动容器（列表根元素） */
-function getScrollEl(): HTMLElement {
-  const el = document.querySelector('.overflow-y-auto');
-  if (!(el instanceof HTMLElement)) throw new Error('scroll container not found');
-  return el;
+/** 消息追加后 rerender 并等落行（贴底断言迁移后留作追加场景的通用 helper） */
+async function rerenderScene(
+  view: RenderResult,
+  messages: ImMessage[],
+): Promise<void> {
+  await rerenderWith(view.rerender, messages);
 }
-
-/** jsdom 滚动属性可控化：scrollHeight/clientHeight 只读 → defineProperty */
-function controlScroll(el: HTMLElement, props: { scrollHeight: number; clientHeight: number; scrollTop: number }): void {
-  Object.defineProperty(el, 'scrollHeight', { value: props.scrollHeight, configurable: true });
-  Object.defineProperty(el, 'clientHeight', { value: props.clientHeight, configurable: true });
-  el.scrollTop = props.scrollTop;
-}
-
-async function flushEffects(): Promise<void> {
-  await new Promise((r) => setTimeout(r, 0));
-}
-
-describe('MessageList 发送即贴底', () => {
-  it('浏览历史时发送自己的消息 → 强制贴底（无视 isNearBottom）', async () => {
-    const { rerender } = renderForRerender([makeMsg({ id: 'a1', body: '旧消息' })]);
-    const el = getScrollEl();
-    controlScroll(el, { scrollHeight: 1000, clientHeight: 600, scrollTop: 200 });
-    fireEvent.scroll(el); // 距底 200px > 120 → isNearBottom=false
-    const scrollTo = vi.spyOn(el, 'scrollTo');
-    scrollTo.mockClear();
-
-    rerenderWith(rerender, [
-      makeMsg({ id: 'a1', body: '旧消息' }),
-      makeMsg({ id: 'own-1', sender: 'owner', body: '我刚发送的' }),
-    ]);
-    await flushEffects();
-    expect(scrollTo).toHaveBeenCalledWith({ top: 1000, behavior: 'auto' });
-  });
-
-  it('浏览历史时追加 agent 消息 → 不贴底（不打断浏览）', async () => {
-    const { rerender } = renderForRerender([makeMsg({ id: 'a1', body: '旧消息' })]);
-    const el = getScrollEl();
-    controlScroll(el, { scrollHeight: 1000, clientHeight: 600, scrollTop: 200 });
-    fireEvent.scroll(el);
-    const scrollTo = vi.spyOn(el, 'scrollTo');
-    scrollTo.mockClear();
-
-    rerenderWith(rerender, [
-      makeMsg({ id: 'a1', body: '旧消息' }),
-      makeMsg({ id: 'a2', body: 'agent 新回复' }),
-    ]);
-    await flushEffects();
-    expect(scrollTo).not.toHaveBeenCalled();
-  });
-});
 
 // ────────────────────────────────────────────────────────────────────────────
 // 2026-09-08 主机 bug 回归锁：task_complete 分段行到达后 thinking/工具调用丢失
@@ -349,8 +358,8 @@ describe('MessageList 发送即贴底', () => {
 // 过滤）——父消息是唯一显示主体（end 时 body=全部 text_delta 聚合，
 // AgentStreamBubble 渲染完整 events 时间线，内容无损）。
 describe('MessageList v2.0 分段行渲染契约（富信息不丢）', () => {
-  it('分段行（segmentOf 非空）不独立渲染，父消息保持渲染', () => {
-    renderWith([
+  it('分段行（segmentOf 非空）不独立渲染，父消息保持渲染', async () => {
+    await renderWith([
       makeMsg({ id: 'u1', body: '帮我委派任务', sender: 'owner' }),
       makeMsg({
         id: 'parent-1',
@@ -381,8 +390,8 @@ describe('MessageList v2.0 分段行渲染契约（富信息不丢）', () => {
     expect(topUnitCount()).toBe(2);
   });
 
-  it('孤儿分段行（父消息不在当前列表）同样不渲染（数据异常走数据修复，UI 不兜底）', () => {
-    renderWith([
+  it('孤儿分段行（父消息不在当前列表）同样不渲染（数据异常走数据修复，UI 不兜底）', async () => {
+    await renderWith([
       makeMsg({ id: 'm1', body: '普通消息' }),
       makeMsg({
         id: 'seg-orphan',
@@ -407,8 +416,8 @@ describe('MessageList 存量进度分段行平铺兼容（P3 退役后）', () =
     return `【进度分段】子任务 ${label} 进行中 · 工具调用累计 ${toolCalls} 次 · 文件变更累计 ${changes} 处`;
   }
 
-  it('存量进度行随普通消息平铺渲染（不折叠、不过滤）', () => {
-    renderWith([
+  it('存量进度行随普通消息平铺渲染（不折叠、不过滤）', async () => {
+    await renderWith([
       makeMsg({ id: 'n1', body: '首条普通' }),
       makeMsg({ id: 'p1', sender: 'system', body: progressBody('阶段一', 1, 0) }),
       makeMsg({ id: 'p2', sender: 'system', body: progressBody('阶段二', 4, 2) }),
@@ -482,14 +491,14 @@ describe('MessageList 泳道分组', () => {
 
   const RECEIPT_BODY = '【dispatch 回执自动送达】任务链 T-chain-1（第 1 轮）已完成（工具调用 3 次）。';
 
-  function renderLaneScene(messages: ImMessage[], tasks: TaskRow[]): void {
+  async function renderLaneScene(messages: ImMessage[], tasks: TaskRow[]): Promise<void> {
     taskState.tasks = tasks;
     sessionState.messagesBySession = new Map([['sess-room', messages]]);
-    render(<MessageList />);
+    await renderList();
   }
 
-  it('UX rev2 bg 裁定修订：链活动会话——回执行/子 agent 行不进对话流（泳道退役，呈现进面板）', () => {
-    renderLaneScene(
+  it('UX rev2 bg 裁定修订：链活动会话——回执行/子 agent 行不进对话流（泳道退役，呈现进面板）', async () => {
+    await renderLaneScene(
       [
         makeMsg({ id: 'u1', sender: 'owner', body: '帮我委派实现登录页' }),
         makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-chain-1', parentStreamSessionId: 's-pm', body: '子 agent 中间产出' }),
@@ -507,8 +516,8 @@ describe('MessageList 泳道分组', () => {
     expect(screen.queryByTestId(/lane-.*/)).not.toBeInTheDocument();
   });
 
-  it('UX rev2 bg 裁定修订：链内行展开交互退役（泳道不可达；面板链卡展开另有 RunPanel 套件）', () => {
-    renderLaneScene(
+  it('UX rev2 bg 裁定修订：链内行展开交互退役（泳道不可达；面板链卡展开另有 RunPanel 套件）', async () => {
+    await renderLaneScene(
       [
         makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-chain-1', parentStreamSessionId: 's-pm', body: '子 agent 中间产出' }),
         makeMsg({ id: 'rc-1', sender: 'system', taskId: 'T-chain-1', body: RECEIPT_BODY }),
@@ -521,10 +530,10 @@ describe('MessageList 泳道分组', () => {
     expect(screen.queryAllByTestId('bubble')).toHaveLength(0);
   });
 
-  it('UX rev2 bg 裁定修订：里程碑行保持顶层 + 链入口 chip「在面板查看」（focusChain 定位）', () => {
+  it('UX rev2 bg 裁定修订：里程碑行保持顶层 + 链入口 chip「在面板查看」（focusChain 定位）', async () => {
     // jsdom 未实现 scrollIntoView——enterPanelChain 的滚动需桩
     window.HTMLElement.prototype.scrollIntoView = () => {};
-    renderLaneScene(
+    await renderLaneScene(
       [
         makeMsg({ id: 'adj-1', sender: 'system', taskId: 'T-chain-1', body: '【需裁决】任务链 T-chain-1（第 1 轮）：样式取舍' }),
         makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-chain-1', parentStreamSessionId: 's-pm', body: '子 agent 产出' }),
@@ -544,8 +553,8 @@ describe('MessageList 泳道分组', () => {
     expect(useRunPanelStore.getState().focus).toMatchObject({ targetTaskId: 'T-chain-1', cycleNo: null });
   });
 
-  it('无 taskId 系统行 / taskId 未命中 dispatch 链 → 平铺兼容（不归泳道）', () => {
-    renderLaneScene(
+  it('无 taskId 系统行 / taskId 未命中 dispatch 链 → 平铺兼容（不归泳道）', async () => {
+    await renderLaneScene(
       [
         makeMsg({ id: 'legacy-1', sender: 'system', body: '【进度分段】子任务 阶段一 进行中（存量旧行）' }),
         makeMsg({ id: 'rc-unknown', sender: 'system', taskId: 'T-gone', body: '【dispatch 回执自动送达】任务链 T-gone（链簿记行不在 store——归档/500 窗口外）' }),
@@ -557,10 +566,10 @@ describe('MessageList 泳道分组', () => {
     expect(screen.queryByTestId(/lane-.*/)).not.toBeInTheDocument();
   });
 
-  it('UX rev2 bg 裁定修订：lane-status 实时值的呈现面在面板链卡（泳道头退役；RunPanel 套件已锁 phase/counts）', () => {
+  it('UX rev2 bg 裁定修订：lane-status 实时值的呈现面在面板链卡（泳道头退役；RunPanel 套件已锁 phase/counts）', async () => {
     // 不种 laneStatusByTask：MessageList（含桩气泡路径）不订阅 lane store，
     // 种了也不被读（空前提）；live 值的真实呈现由 RunPanel/RunChainCard 套件锁
-    renderLaneScene(
+    await renderLaneScene(
       [makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-chain-1', parentStreamSessionId: 's-pm', body: '子 agent 产出' })],
       [makeDispatchTask('T-chain-1', '实现登录页')],
     );
@@ -576,8 +585,8 @@ describe('MessageList 泳道分组', () => {
   // 分支消费 isTopLevelMessage 单源口径：仅过程行（回执行前缀）/子 agent 流
   // 行归泳道。body 字面量与生产端模板对齐（勿复制口径——口径单源在
   // locate-message，此处只锁渲染面）。
-  it('链命中的用户兜底系统行保持顶层：配额续跑 / 裁决超时提醒 / 用户兜底行（终审 C2）', () => {
-    renderLaneScene(
+  it('链命中的用户兜底系统行保持顶层：配额续跑 / 裁决超时提醒 / 用户兜底行（终审 C2）', async () => {
+    await renderLaneScene(
       [
         makeMsg({
           id: 'qr-1',
@@ -610,8 +619,8 @@ describe('MessageList 泳道分组', () => {
     expect(screen.queryByTestId(/lane-.*/)).not.toBeInTheDocument();
   });
 
-  it('UX rev2 bg 裁定修订：子 agent 流行 / 委派事件行均不进对话流（呈现进面板）', () => {
-    renderLaneScene(
+  it('UX rev2 bg 裁定修订：子 agent 流行 / 委派事件行均不进对话流（呈现进面板）', async () => {
+    await renderLaneScene(
       [
         makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-chain-1', parentStreamSessionId: 's-pm', body: '子 agent 中间产出' }),
         makeMsg({ id: 'd-1', eventType: 'io.momo-studio.dispatch', taskId: 'T-chain-1', body: '委派事件行' }),
@@ -627,21 +636,21 @@ describe('MessageList 泳道分组', () => {
   // store 层已锁 receiveLaneStatus → ipc.task.get 补行 → 行落 store；此处锁
   // 「tasks 就位 → 链行剔除谓词命中（taskId 命中 dispatch 簿记行）→ 过程行
   // 退出对话流」的渲染转移（panelMode 谓词已随 LaneBlock 退役）。
-  it('空 task store（回执行顶层兼容）→ 补行落地重渲染 → 过程行退出对话流（进面板）', () => {
+  it('空 task store（回执行顶层兼容）→ 补行落地重渲染 → 过程行退出对话流（进面板）', async () => {
     const messages = [
       makeMsg({ id: 'u1', sender: 'owner', body: '帮我委派实现登录页' }),
       makeMsg({ id: 'rc-1', sender: 'system', taskId: 'T-live-1', body: '【dispatch 回执自动送达】任务链 T-live-1（第 1 轮）已完成（工具调用 3 次）。' }),
     ];
     sessionState.messagesBySession = new Map([['sess-room', messages]]);
     taskState.tasks = [];
-    const { rerender } = render(<MessageList />);
+    const view = await renderList();
 
     // 补行前：链簿记行缺席 → 回执行按顶层兼容平铺
     expect(screen.getByText(/【dispatch 回执自动送达】/)).toBeInTheDocument();
 
     // 补行落地（lane-status 触发 ipc.task.get → tasks 就位，store 层已锁）
     taskState.tasks = [makeDispatchTask('T-live-1', '实现登录页')];
-    rerender(<MessageList />);
+    rerenderScene(view, messages);
 
     expect(screen.queryByText(/【dispatch 回执自动送达】/)).not.toBeInTheDocument();
     expect(screen.getAllByTestId('bubble')).toHaveLength(1);
@@ -717,14 +726,14 @@ describe('MessageList 周期行渲染（C3）', () => {
     });
   }
 
-  function renderCycleScene(messages: ImMessage[], tasks: TaskRow[]): void {
+  async function renderCycleScene(messages: ImMessage[], tasks: TaskRow[]): Promise<void> {
     taskState.tasks = tasks;
     sessionState.messagesBySession = new Map([['sess-room', messages]]);
-    render(<MessageList />);
+    await renderList();
   }
 
-  it('UX rev2 ①方案 B：进行中周期——锚点行不渲染（对话流零周期行）', () => {
-    renderCycleScene(
+  it('UX rev2 ①方案 B：进行中周期——锚点行不渲染（对话流零周期行）', async () => {
+    await renderCycleScene(
       [
         makeMsg({ id: 'u1', sender: 'owner', body: '帮我排期实现' }),
         anchorMsg('an-1', 1, ['T-a'], 'open'),
@@ -738,9 +747,9 @@ describe('MessageList 周期行渲染（C3）', () => {
     expect(screen.queryAllByTestId('bubble')).toHaveLength(2);
   });
 
-  it('UX rev2 bg 裁定修订（验收 1-3 实录）：bg 多链会话（无锚点）→ 泳道隐藏进面板 + 子 agent 过程行不进对话流 + 里程碑 chip「在面板查看」', () => {
+  it('UX rev2 bg 裁定修订（验收 1-3 实录）：bg 多链会话（无锚点）→ 泳道隐藏进面板 + 子 agent 过程行不进对话流 + 里程碑 chip「在面板查看」', async () => {
     window.HTMLElement.prototype.scrollIntoView = () => {};
-    renderCycleScene(
+    await renderCycleScene(
       [
         makeMsg({ id: 'u1', sender: 'owner', body: '做检查' }),
         makeMsg({ id: 'adj-1', sender: 'system', taskId: 'T-bg1', body: '【需裁决】任务链 T-bg1（第 1 轮）：样式取舍' }),
@@ -756,7 +765,7 @@ describe('MessageList 周期行渲染（C3）', () => {
     expect(screen.queryByTitle('展开任务泳道')).toBeNull();
   });
 
-  it('UX rev2 ①方案 B：闭合周期——锚点行与汇总卡均不渲染', () => {    renderCycleScene(
+  it('UX rev2 ①方案 B：闭合周期——锚点行与汇总卡均不渲染', async () => {    await renderCycleScene(
       [
         makeMsg({ id: 'u1', sender: 'owner', body: '帮我排期实现' }),
         anchorMsg('an-2', 2, ['T-a'], 'closed'),
@@ -770,8 +779,8 @@ describe('MessageList 周期行渲染（C3）', () => {
     expect(screen.queryAllByTestId('bubble')).toHaveLength(1);
   });
 
-  it('UX rev2 ①方案 B：孤儿汇总行（锚点不在窗口）同样不渲染（信息全在面板）', () => {
-    renderCycleScene(
+  it('UX rev2 ①方案 B：孤儿汇总行（锚点不在窗口）同样不渲染（信息全在面板）', async () => {
+    await renderCycleScene(
       [summaryMsg('sm-9', 9, 'user_ended')],
       [],
     );
@@ -779,8 +788,8 @@ describe('MessageList 周期行渲染（C3）', () => {
     expect(screen.queryAllByTestId('bubble')).toHaveLength(0);
   });
 
-  it('坏载荷周期行 → 按普通 system 行平铺降级（不吞可见性、不抛错）', () => {
-    renderCycleScene(
+  it('坏载荷周期行 → 按普通 system 行平铺降级（不吞可见性、不抛错）', async () => {
+    await renderCycleScene(
       [
         makeMsg({ id: 'bad-a', sender: 'system', eventType: 'cycle_anchor', body: 'not-json' }),
         makeMsg({ id: 'bad-s', sender: 'system', eventType: 'cycle_summary', body: '{"cycleNo":1}' }),
@@ -791,8 +800,8 @@ describe('MessageList 周期行渲染（C3）', () => {
   });
 
   // ── C3 T2 泳道降级裁定：周期会话对话流不再内联泳道，过程全进面板 ────────────
-  it('周期会话：过程行/子 agent 行不进对话流（内联泳道降级隐藏）；里程碑行保持顶层', () => {
-    renderCycleScene(
+  it('周期会话：过程行/子 agent 行不进对话流（内联泳道降级隐藏）；里程碑行保持顶层', async () => {
+    await renderCycleScene(
       [
         anchorMsg('an-1', 1, ['T-a'], 'open'),
         makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-a', parentStreamSessionId: 's-pm', body: '子 agent 中间产出' }),
@@ -809,8 +818,8 @@ describe('MessageList 周期行渲染（C3）', () => {
     expect(screen.getByText(/【需裁决】/)).toBeInTheDocument();
   });
 
-  it('UX rev2 bg 裁定修订：旧会话（无周期行但有多链）——泳道进面板（原 P3「零变化」裁定经验收 1-3 实录推翻）', () => {
-    renderCycleScene(
+  it('UX rev2 bg 裁定修订：旧会话（无周期行但有多链）——泳道进面板（原 P3「零变化」裁定经验收 1-3 实录推翻）', async () => {
+    await renderCycleScene(
       [
         makeMsg({ id: 'u1', sender: 'owner', body: '帮我委派实现登录页' }),
         makeMsg({ id: 'rc-1', sender: 'system', taskId: 'T-chain-1', body: '【dispatch 回执自动送达】任务链 T-chain-1（第 1 轮）已完成（工具调用 3 次）。' }),
@@ -823,8 +832,8 @@ describe('MessageList 周期行渲染（C3）', () => {
   });
 
   // ── C3 T3 周期内送达标记：open 周期后的用户消息带 cycleDelivered ──────────
-  it('open 周期内用户消息带送达标记；agent 消息 / 闭合周期后 / 周期外不带', () => {
-    renderCycleScene(
+  it('open 周期内用户消息带送达标记；agent 消息 / 闭合周期后 / 周期外不带', async () => {
+    await renderCycleScene(
       [
         // 周期外用户消息（锚点之前）——不带标记
         makeMsg({ id: 'u0', sender: 'owner', body: '开工前的话' }),
@@ -848,11 +857,11 @@ describe('MessageList 周期行渲染（C3）', () => {
   });
 
   // ── C4 里程碑 chip 双语境：周期会话「在面板查看」/ 非周期保持展开泳道 ────────
-  it('周期会话：里程碑 chip 改「在面板查看」——点击 → focusChain 链级定位（周期分组号）', () => {
+  it('周期会话：里程碑 chip 改「在面板查看」——点击 → focusChain 链级定位（周期分组号）', async () => {
     window.HTMLElement.prototype.scrollIntoView = () => {};
     useRightDockStore.setState({ collapsed: true, activeTab: 'browser', touchedSession: null });
     useRunPanelStore.setState({ focus: null });
-    renderCycleScene(
+    await renderCycleScene(
       [
         anchorMsg('an-1', 1, ['T-a'], 'open'),
         makeMsg({ id: 'adj-1', sender: 'system', taskId: 'T-a', body: '【需裁决】任务链 T-a（第 1 轮）：样式取舍' }),
@@ -875,8 +884,8 @@ describe('MessageList 周期行渲染（C3）', () => {
     useRunPanelStore.getState().clearFocus();
   });
 
-  it('周期会话：链不在任何锚点下（bg 链里程碑）→ focusChain 落未分组兜底组（cycleNo=null）', () => {
-    renderCycleScene(
+  it('周期会话：链不在任何锚点下（bg 链里程碑）→ focusChain 落未分组兜底组（cycleNo=null）', async () => {
+    await renderCycleScene(
       [
         anchorMsg('an-1', 1, ['T-a'], 'open'),
         makeMsg({ id: 'adj-bg', sender: 'system', taskId: 'T-bg', body: '【需裁决】任务链 T-bg：后台链裁决' }),
@@ -892,10 +901,10 @@ describe('MessageList 周期行渲染（C3）', () => {
     useRunPanelStore.getState().clearFocus();
   });
 
-  it('UX rev2 bg 裁定修订：无锚点多链会话——chip 同样「在面板查看」（原 P3 展开泳道行为推翻；不写周期定位而落未分组兜底组）', () => {
+  it('UX rev2 bg 裁定修订：无锚点多链会话——chip 同样「在面板查看」（原 P3 展开泳道行为推翻；不写周期定位而落未分组兜底组）', async () => {
     window.HTMLElement.prototype.scrollIntoView = () => {};
     useRunPanelStore.setState({ focus: null });
-    renderCycleScene(
+    await renderCycleScene(
       [
         makeMsg({ id: 'adj-1', sender: 'system', taskId: 'T-chain-1', body: '【需裁决】任务链 T-chain-1（第 1 轮）：样式取舍' }),
         makeMsg({ id: 'sub-1', sender: 'agent-sub', taskId: 'T-chain-1', parentStreamSessionId: 's-pm', body: '子 agent 产出' }),
@@ -985,24 +994,31 @@ describe('MessageList 回复组呈现（Task 11）', () => {
 
   const boxOf = (): number => document.querySelectorAll('[data-testid="reply-group-box"]').length;
 
-  it('连续 agent 行与回执行同框（组内保原序：正文 < 回执 < 正文）', () => {
-    renderWith([
+  it('连续 agent 行与回执行同框（组内保原序：正文 < 回执 < 正文）', async () => {
+    await renderWith([
       makeMsg({ id: 'a1', sender: 'agent-x', body: '第一段回应' }),
       receiptMsg('r1', 'T-g1'),
       makeMsg({ id: 'a2', sender: 'agent-x', body: '第二段回应' }),
     ]);
     expect(boxOf()).toBe(1);
-    const text = document.querySelector('[data-testid="reply-group-box"]')!.textContent!;
+    // 行级渲染后组框拆为片段：保原序断言移到 flat 行序（flat 序 = 原组内序）
+    const text = document.body.textContent!;
     expect(text.indexOf('第一段回应')).toBeLessThan(text.indexOf('已返回'));
     expect(text.indexOf('已返回')).toBeLessThan(text.indexOf('第二段回应'));
     // 回执行组件在场（不再是通用系统卡）
     expect(screen.getByText('已返回')).toBeInTheDocument();
-    // 锚点逐行保留
+    // 锚点逐行保留（行级化后锚点在行容器上）
     expect(document.getElementById('msg-r1')).not.toBeNull();
+    // 行级渲染结构（Task 5）：3 个行容器、组边界锚在、状态行随末行
+    const rowEls = document.querySelectorAll('[data-ml-row]');
+    expect(rowEls).toHaveLength(3);
+    expect(rowEls[0]!.hasAttribute('data-group-first')).toBe(true);
+    expect(rowEls[2]!.hasAttribute('data-group-last')).toBe(true);
+    expect(rowEls[2]!.contains(document.querySelector('[data-testid="reply-group-status"]')!)).toBe(true);
   });
 
-  it('用户消息断开外框（前后 agent 行分属两组）', () => {
-    renderWith([
+  it('用户消息断开外框（前后 agent 行分属两组）', async () => {
+    await renderWith([
       makeMsg({ id: 'a1', sender: 'agent-x', body: '第一段回应' }),
       makeMsg({ id: 'u1', sender: 'owner', body: '插话' }),
       makeMsg({ id: 'a2', sender: 'agent-x', body: '第二段回应' }),
@@ -1010,8 +1026,8 @@ describe('MessageList 回复组呈现（Task 11）', () => {
     expect(boxOf()).toBe(2);
   });
 
-  it('旧会话的单回合呈现为一个回复组（§7.8 同规则渲染、无迁移——外框是用户的明确选择）', () => {
-    renderWith([
+  it('旧会话的单回合呈现为一个回复组（§7.8 同规则渲染、无迁移——外框是用户的明确选择）', async () => {
+    await renderWith([
       makeMsg({ id: 'u1', sender: 'owner', body: '问题' }),
       makeMsg({ id: 'a1', sender: 'agent-x', body: '回答' }),
     ]);
@@ -1020,8 +1036,8 @@ describe('MessageList 回复组呈现（Task 11）', () => {
     expect(screen.getByText('回答')).toBeInTheDocument();
   });
 
-  it('会话开头就是一条回执行（前面没有 agent 行）→ 对话流里出现的是回执行组件（AL-R29）', () => {
-    renderWith([receiptMsg('r1', 'T-g2')]);
+  it('会话开头就是一条回执行（前面没有 agent 行）→ 对话流里出现的是回执行组件（AL-R29）', async () => {
+    await renderWith([receiptMsg('r1', 'T-g2')]);
     // 用回执行组件作为单独的行渲染：状态词在场
     expect(screen.getByText('已返回')).toBeInTheDocument();
     // 不套外框、不单独成组
@@ -1050,7 +1066,7 @@ describe('MessageList 回复组呈现（Task 11）', () => {
       { callId: 'd1', toolName: 'dispatch:研究员', subStreamSessionId: 'ss-1', subAgentName: '研究员', task: '', status: 'dispatched' as const },
       { callId: 'd2', toolName: 'dispatch:码农', subStreamSessionId: 'ss-2', subAgentName: '码农', task: '', status: 'dispatched' as const },
     ];
-    // 组内行的流（组渲染走真实 AgentReplyGroup——mock store 经 getState 读流表）。
+    // 组内行的流（组行渲染走真实 AgentReplyRow——mock store 经 getState 读流表）。
     // 1 次工具：流式文案的计数段要求族计数 > 0（既有文案规则），否则降级纯
     // 「处理中」、在途段不出现
     streamState.streams = new Map([
@@ -1077,9 +1093,9 @@ describe('MessageList 回复组呈现（Task 11）', () => {
     return mainRow;
   }
 
-  it('C-1 全链路 1：主行早于锚点、已收工、派发命中两链 → 等待 2（经真实 MessageList，生产时序）', () => {
+  it('C-1 全链路 1：主行早于锚点、已收工、派发命中两链 → 等待 2（经真实 MessageList，生产时序）', async () => {
     seedProdTimingScene('done');
-    render(<MessageList />);
+    await renderList();
     expect(document.querySelectorAll('[data-testid="reply-group-box"]')).toHaveLength(1);
     const status = document.querySelector('[data-testid="reply-group-status"]');
     expect(status).not.toBeNull();
@@ -1087,9 +1103,9 @@ describe('MessageList 回复组呈现（Task 11）', () => {
     expect(status!.textContent).not.toContain('已结束');
   });
 
-  it('C-1 全链路 2：同一组、主行仍在输出 → 流式文案含 2 个子任务在途（周期外门不压流式）', () => {
+  it('C-1 全链路 2：同一组、主行仍在输出 → 流式文案含 2 个子任务在途（周期外门不压流式）', async () => {
     seedProdTimingScene('streaming');
-    render(<MessageList />);
+    await renderList();
     expect(document.querySelectorAll('[data-testid="reply-group-box"]')).toHaveLength(1);
     const status = document.querySelector('[data-testid="reply-group-status"]');
     expect(status).not.toBeNull();
@@ -1098,10 +1114,10 @@ describe('MessageList 回复组呈现（Task 11）', () => {
     expect(status!.textContent).not.toContain('已结束');
   });
 
-  it('交接行打断外框并带链入口 chip（§7.5：沿用里程碑行顶层渲染）', () => {
+  it('交接行打断外框并带链入口 chip（§7.5：沿用里程碑行顶层渲染）', async () => {
     window.HTMLElement.prototype.scrollIntoView = () => {};
     taskState.tasks = [makeDispatchTask('T-h1', '实现登录页')];
-    renderWith([
+    await renderWith([
       makeMsg({ id: 'a1', sender: 'agent-x', body: '第一段回应' }),
       handoffMsg('h1', 'T-h1'),
       makeMsg({ id: 'a2', sender: 'agent-x', body: '第二段回应' }),
@@ -1136,7 +1152,7 @@ describe('MessageList — 锁 12 存量会话呈现（§9.5：delegated 段 + �
     sessionState.messagesBySession = new Map();
   });
 
-  it('含 delegated 段与旧系统行的历史会话（归档：无任务行）渲染不崩溃，旧行原样保留', () => {
+  it('含 delegated 段与旧系统行的历史会话（归档：无任务行）渲染不崩溃，旧行原样保留', async () => {
     const sessionId = '!history:server';
     const oldMsg = makeMsg({
       id: 'm-hist',
@@ -1193,7 +1209,7 @@ describe('MessageList — 锁 12 存量会话呈现（§9.5：delegated 段 + �
     ]);
 
     // 第一层：历史会话整体渲染不抛错（归档无任务行：反查 miss → 回落段状态）
-    render(<MessageList />);
+    await renderList();
 
     // delegated → 「已派出」：Send 图标 + 中性行（§9.2 回落表；label 不进 DOM，
     // §9.1 行形态五段无状态文字位——按图标 + toneCls 断言）
@@ -1217,37 +1233,37 @@ describe('MessageList — 锁 12 存量会话呈现（§9.5：delegated 段 + �
 // 已渲染的消息时间线。根因：handleSend 发送后 await loadSessions()，loadSessions
 // 把全局 loading 置真；MessageList 曾把「列表刷新」误当成「当前会话消息加载」。
 describe('MessageList 加载态与时间线生命周期', () => {
-  it('后台会话列表刷新（loading=true）时已渲染的消息时间线不被卸载', () => {
-    const { rerender } = renderForRerender([makeMsg({ id: 'keep-1', body: '长任务回复' })]);
+  it('后台会话列表刷新（loading=true）时已渲染的消息时间线不被卸载', async () => {
+    const view = await renderForRerender([makeMsg({ id: 'keep-1', body: '长任务回复' })]);
     expect(screen.getByText('长任务回复')).toBeInTheDocument();
 
     // 模拟 handleSend → loadSessions：loading 置真，messages 引用不变
     sessionState.loading = true;
-    rerender(<MessageList />);
+    await rerenderScene(view, [makeMsg({ id: 'keep-1', body: '长任务回复' })]);
 
     expect(screen.getByText('长任务回复')).toBeInTheDocument();
     expect(screen.queryByText('加载中…')).not.toBeInTheDocument();
   });
 
-  it('当前会话无消息缓存且 loading=true → 仍显示「加载中…」', () => {
+  it('当前会话无消息缓存且 loading=true → 仍显示「加载中…」', async () => {
     sessionState.messagesBySession = new Map();
     sessionState.loading = true;
-    render(<MessageList />);
+    renderListSync();
     expect(screen.getByText('加载中…')).toBeInTheDocument();
   });
 
-  it('已加载的空会话遇到后台刷新 → 显示「暂无消息」，不退回「加载中…」', () => {
+  it('已加载的空会话遇到后台刷新 → 显示「暂无消息」，不退回「加载中…」', async () => {
     sessionState.messagesBySession = new Map([['sess-room', []]]);
     sessionState.loading = true;
-    render(<MessageList />);
+    renderListSync();
     expect(screen.getByText('暂无消息')).toBeInTheDocument();
     expect(screen.queryByText('加载中…')).not.toBeInTheDocument();
   });
 
-  it('未选择会话时「未选择会话」优先于加载态', () => {
+  it('未选择会话时「未选择会话」优先于加载态', async () => {
     sessionState.activeSessionId = null;
     sessionState.loading = true;
-    render(<MessageList />);
+    renderListSync();
     expect(screen.getByText('未选择会话')).toBeInTheDocument();
     expect(screen.queryByText('加载中…')).not.toBeInTheDocument();
   });
