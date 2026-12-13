@@ -116,6 +116,26 @@ export function armCycleHardTimeout(sessionId: string, cycleNo: number, fire: ()
       logger.info('周期硬超时触发时周期已闭合或翻新，丢弃', { sessionId, cycleNo });
       return;
     }
+    // 顺延判定（spec 2026-12-13-cycle-hard-timeout-defer §核心规则）：到点时
+    // endCycle(timeout) 本会中止的链集合（listInFlight ∩ 周期链集，与 endCycle
+    // b 步同口径——含排队 / 等裁决链）非空 → 不闭合，重挂一个完整窗口（活着
+    // 不砍）。判死权在 sweepDead（在途即活着），零新信号。重挂现读设置：窗口
+    // 内调大 / 调小则新窗口生效，改为 0 则不再武装（「关」意图贯穿顺延路径）。
+    const cycleTasks = new Set(cycleTaskIds(sessionId, cycleNo));
+    const inFlightCount = dispatchRegistry
+      .listInFlight(sessionId)
+      .filter((chain) => cycleTasks.has(chain.taskId))
+      .length;
+    if (inFlightCount > 0) {
+      logger.info('周期硬超时顺延（周期内仍有在途链，活着不砍）', {
+        sessionId,
+        cycleNo,
+        inFlightCount,
+        timeoutMin: min,
+      });
+      armCycleHardTimeout(sessionId, cycleNo, fire); // 回调入口已自删表项，重挂即净新增
+      return;
+    }
     logger.warn('周期硬超时触发，执行 endCycle(timeout)', { sessionId, cycleNo, timeoutMin: min });
     try {
       fire();
