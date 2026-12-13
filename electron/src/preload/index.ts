@@ -154,7 +154,19 @@ const api: ApiSurface = {
     create: (wsId, filePath, type) => invoke('file:create', wsId, filePath, type),
     delete: (wsId, filePath) => invoke('file:delete', wsId, filePath),
     rename: (wsId, srcPath, dstPath) => invoke('file:rename', wsId, srcPath, dstPath),
-    searchNames: (wsId, query) => invoke('file:searchNames', wsId, query),
+    // 2026-12-13 文件索引 spec §4.2.5：opts 可选——缺省保持既有两参调用形态（不靠 undefined 占位）
+    searchNames: (wsId, query, opts) =>
+      opts === undefined
+        ? invoke('file:searchNames', wsId, query)
+        : invoke('file:searchNames', wsId, query, opts),
+    onIndexReady: (callback) => {
+      const handler = (_e: IpcRendererEvent, payload: { workspaceId: string }): void =>
+        callback(payload);
+      ipcRenderer.on('file:indexReady', handler);
+      return () => {
+        ipcRenderer.off('file:indexReady', handler);
+      };
+    },
     // 文件区功能优化（2026-10-11）：四个 shell/路径通道——通道名与主进程
     // files/ipc.handlers.ts 逐一对应
     absolutePath: (wsId, path) => invoke('file:absolutePath', wsId, path),

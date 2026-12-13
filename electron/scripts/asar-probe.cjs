@@ -3,12 +3,13 @@
 // 在**打包产物自带运行时**内运行（ELECTRON_RUN_AS_NODE=1 momo-studio.exe asar-probe.cjs <asar>）：
 // Electron 的 fs 补丁让这个进程能直接读 asar 内的文件，因此无需 @electron/asar 依赖。
 //
-// 输出一行 JSON 结论，供 scripts/package-win.mjs 判定：
-//   { protocolPkg: '0.7.3', protocolVersion: '1.12.0', graphSize, hasHubIndex, offenders: [...] }
+// 输出一行 JSON 结论，供三平台打包脚本（package-win / package-mac / package-linux）判定：
+//   { protocolPkg: '0.7.3', protocolVersion: '1.12.0', graphSize, fileIndexGraphSize, hasHubIndex, offenders: [...] }
 //
 // 检查项：
 //   1) asar 内 momo-hub-protocol 的包版本与 PROTOCOL_VERSION（防止发出去的包用了陈旧协议副本）
-//   2) runtime 子进程 eager 依赖图内零 electron 运行期依赖（v2.1.0-alpha.9 及 alpha.63/64 P0 回归锁）
+//   2) runtime 子进程（agent/runtime-entry.js）与文件索引子进程（files/index/file-index-worker.js）
+//      双入口 eager 依赖图内零 electron 运行期依赖（v2.1.0-alpha.9 / alpha.63/64 P0 回归锁 + spec 2026-12-13 §4.2.1）
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -19,7 +20,8 @@ if (!asarRoot) {
   process.exit(2);
 }
 const mainDir = path.join(asarRoot, 'dist', 'main');
-const entry = path.join(mainDir, 'agent', 'runtime-entry.js');
+const runtimeEntry = path.join(mainDir, 'agent', 'runtime-entry.js');
+const fileIndexWorkerEntry = path.join(mainDir, 'files', 'index', 'file-index-worker.js');
 
 function resolveRelative(fromFile, spec) {
   const base = path.resolve(path.dirname(fromFile), spec);
@@ -35,8 +37,9 @@ function resolveRelative(fromFile, spec) {
 
 // 只认「模块顶层（行首零缩进）的 require」：编译态里 `await import('x')` 会变成
 // 缩进的 `Promise.resolve().then(() => require('x'))`，语义是懒加载，不属于 boot 期依赖。
+// 同时覆盖 tsc 对默认/命名空间导入生成的 `__importDefault(require(...))` / `__importStar(require(...))`。
 const TOP_LEVEL_REQUIRE =
-  /^(?:const|let|var)\s+[\w$]+\s*=\s*require\(\s*['"](\.[^'"]+)['"]\s*\)|^require\(\s*['"](\.[^'"]+)['"]\s*\)|^__exportStar\(require\(\s*['"](\.[^'"]+)['"]\s*\)/gm;
+  /^(?:const|let|var)\s+[\w$]+\s*=\s*(?:(?:__importDefault|__importStar)\(\s*)?require\(\s*['"](\.[^'"]+)['"]\s*\)|^require\(\s*['"](\.[^'"]+)['"]\s*\)|^__exportStar\(require\(\s*['"](\.[^'"]+)['"]\s*\)/gm;
 
 function collectEager(startEntry) {
   const seen = new Set([startEntry]);
@@ -74,6 +77,7 @@ const result = {
   protocolPkg: null,
   protocolVersion: null,
   graphSize: 0,
+  fileIndexGraphSize: 0,
   hasHubIndex: false,
   offenders: [],
   error: null,
@@ -89,10 +93,15 @@ try {
   const m = versionJs.match(/PROTOCOL_VERSION = '([^']+)'/);
   result.protocolVersion = m ? m[1] : null;
 
-  const files = collectEager(entry);
-  result.graphSize = files.length;
-  result.hasHubIndex = files.some((f) => f.replace(/\\/g, '/').endsWith('/hub/index.js'));
-  result.offenders = files
+  const runtimeFiles = collectEager(runtimeEntry);
+  const fileIndexFiles = collectEager(fileIndexWorkerEntry);
+  result.graphSize = runtimeFiles.length;
+  result.fileIndexGraphSize = fileIndexFiles.length;
+  result.hasHubIndex = runtimeFiles.some((f) => f.replace(/\\/g, '/').endsWith('/hub/index.js'));
+
+  // 合并双入口静态可达图（去重后统一校验零 electron 运行期依赖）
+  const allFiles = [...new Set([...runtimeFiles, ...fileIndexFiles])];
+  result.offenders = allFiles
     .filter((f) => !SANCTIONED.has(path.basename(f)))
     .map((f) => ({
       file: path.relative(mainDir, f).replace(/\\/g, '/'),

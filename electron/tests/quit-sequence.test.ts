@@ -8,6 +8,8 @@
 //   - closeFileIoForQuit：幂等关闭文件 IO 单例
 
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
 
 const loggerMock = vi.hoisted(() => ({
   debug: vi.fn(),
@@ -26,8 +28,12 @@ import {
   runQuitSequence,
   createQuitHandler,
   winSweepTwice,
+  fileIndexStopStep,
+  runExitNowCleanup,
   QUIT_BUDGET_MS,
   PLUGIN_STOP_TIMEOUT_MS,
+  FILE_INDEX_STOP_TIMEOUT_MS,
+  FILE_INDEX_STOP_STEP_NAME,
   WIN_SWEEP_VERIFY_MIN_REMAIN_MS,
   type QuitStep,
   type QuitSequenceReport,
@@ -67,6 +73,7 @@ describe('退出序列常量', () => {
   it('默认预算常量与设计一致', () => {
     expect(QUIT_BUDGET_MS).toBe(15000);
     expect(PLUGIN_STOP_TIMEOUT_MS).toBe(3000);
+    expect(FILE_INDEX_STOP_TIMEOUT_MS).toBe(1000);
     expect(WIN_SWEEP_VERIFY_MIN_REMAIN_MS).toBe(6000);
   });
 });
@@ -346,5 +353,184 @@ describe('closeFileIoForQuit', () => {
     expect(() => closeFileIoForQuit()).not.toThrow();
     const second = getFileIoService();
     expect(second).not.toBe(first);
+  });
+});
+
+describe('文件索引子进程退出顺序锁（Review Focus #5 / 评审裁定 R3）', () => {
+  /** 造一个把发生顺序记进 order 的即时步骤 */
+  const mark = (name: string, order: string[]): QuitStep => ({
+    name,
+    run: async () => {
+      order.push(name);
+    },
+  });
+
+  it('fileIndexStopStep：步骤名 / 单步上限 1000ms / 以同一上限调用 shutdown', async () => {
+    const shutdown = vi.fn(async (_timeoutMs: number): Promise<void> => undefined);
+    const step = fileIndexStopStep(shutdown);
+
+    expect(step.name).toBe('stop-file-index-worker');
+    expect(step.name).toBe(FILE_INDEX_STOP_STEP_NAME);
+    expect(step.timeoutMs).toBe(1000);
+    expect(step.timeoutMs).toBe(FILE_INDEX_STOP_TIMEOUT_MS);
+
+    const r = await run([step], QUIT_BUDGET_MS);
+    expect(r).toMatchObject({ completed: ['stop-file-index-worker'], timedOut: [], skipped: [] });
+    expect(shutdown).toHaveBeenCalledTimes(1);
+    expect(shutdown).toHaveBeenCalledWith(1000);
+  });
+
+  it('正常退出：stop-file-index-worker 完成后才轮到 will-quit 的 closeFileIoForQuit，不走 forceKill', async () => {
+    vi.useFakeTimers();
+    const order: string[] = [];
+
+    const handler = createQuitHandler({
+      run: () =>
+        runQuitSequence(
+          [
+            mark('stop-runtimes', order),
+            mark('plugin-services', order),
+            fileIndexStopStep(async () => {
+              order.push('file-index:shutdown');
+            }),
+          ],
+          { budgetMs: QUIT_BUDGET_MS },
+        ),
+      // 真实 Electron：序列完成后第二次 app.quit() 派发 will-quit → closeFileIoForQuit()
+      quit: () => {
+        order.push('closeFileIoForQuit');
+        closeFileIoForQuit();
+      },
+      exitNow: () => {
+        order.push('unexpected-exitNow');
+      },
+    });
+
+    handler({ preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(order).toEqual(['stop-runtimes', 'plugin-services', 'file-index:shutdown', 'closeFileIoForQuit']);
+    // 文件索引子进程在 FileIoService 关闭之前已经停掉（评审裁定 R3：worker 在途代理读不得撞上已关闭的 FileIoService）
+    expect(order.indexOf('file-index:shutdown')).toBeLessThan(order.indexOf('closeFileIoForQuit'));
+  });
+
+  it('子进程卡死：单步 1000ms 到点即放弃、不阻塞后续步骤；超预算走 exitNow 时 forceKill 先于 closeFileIoForQuit', async () => {
+    vi.useFakeTimers();
+    const order: string[] = [];
+    let report: QuitSequenceReport | null = null;
+
+    const handler = createQuitHandler({
+      run: async () => {
+        report = await runQuitSequence(
+          [
+            fileIndexStopStep(() => new Promise<void>(() => {})), // 模拟子进程卡死不回 exit
+            mark('win-sweep', order),
+          ],
+          { budgetMs: QUIT_BUDGET_MS },
+        );
+        return report;
+      },
+      quit: () => {
+        order.push('unexpected-quit');
+      },
+      exitNow: () =>
+        runExitNowCleanup({
+          forceKillFileIndex: () => {
+            order.push('file-index:forceKill');
+          },
+          closeFileIo: () => {
+            order.push('closeFileIoForQuit');
+            closeFileIoForQuit();
+          },
+          exit: () => {
+            order.push('app.exit(0)');
+          },
+        }),
+    });
+
+    handler({ preventDefault: vi.fn() });
+    // 推进 999ms：步骤仍在等，后续步骤尚未开始（证明上限确是 1000ms 而不是更早放弃）
+    await vi.advanceTimersByTimeAsync(FILE_INDEX_STOP_TIMEOUT_MS - 1);
+    expect(order).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+
+    expect(report).not.toBeNull();
+    expect(report).toMatchObject({
+      completed: ['win-sweep'],
+      timedOut: ['stop-file-index-worker'],
+      skipped: [],
+      exceededBudget: true,
+    });
+    expect(order).toEqual(['win-sweep', 'file-index:forceKill', 'closeFileIoForQuit', 'app.exit(0)']);
+    expect(order.indexOf('file-index:forceKill')).toBeLessThan(order.indexOf('closeFileIoForQuit'));
+  });
+
+  it('runExitNowCleanup：任一收尾步骤抛错都不阻断后续收尾与 exit（exit 恒被调一次）', () => {
+    const exit = vi.fn();
+    runExitNowCleanup({
+      forceKillFileIndex: () => {
+        throw new Error('kill failed');
+      },
+      closeFileIo: () => {
+        throw new Error('close failed');
+      },
+      exit,
+    });
+
+    expect(exit).toHaveBeenCalledTimes(1);
+    // 两个步骤的失败各留一条 warn（不吞状态：step 名进日志）
+    expect(loggerMock.warn).toHaveBeenCalledTimes(2);
+    expect(loggerMock.warn).toHaveBeenCalledWith(
+      expect.stringContaining('继续强退'),
+      expect.objectContaining({ step: 'forceKillFileIndex', error: 'kill failed' }),
+    );
+    expect(loggerMock.warn).toHaveBeenCalledWith(
+      expect.stringContaining('继续强退'),
+      expect.objectContaining({ step: 'closeFileIo', error: 'close failed' }),
+    );
+  });
+
+  it('runExitNowCleanup：forceKill 抛错时 closeFileIo 照常执行', () => {
+    const order: string[] = [];
+    runExitNowCleanup({
+      forceKillFileIndex: () => {
+        order.push('forceKill-throws');
+        throw new Error('kill failed');
+      },
+      closeFileIo: () => {
+        order.push('closeFileIo');
+      },
+      exit: () => {
+        order.push('exit');
+      },
+    });
+    expect(order).toEqual(['forceKill-throws', 'closeFileIo', 'exit']);
+  });
+
+  it('主进程入口接线锁：main/index.ts 接线预热、切换、fileIndexStopStep 与 runExitNowCleanup', () => {
+    const src = fs.readFileSync(path.resolve(__dirname, '../src/main/index.ts'), 'utf8');
+    const code = src
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n')
+      .filter((line) => !/^\s*\/\//.test(line))
+      .join('\n');
+
+    expect(code).toContain('fileIndexStopStep(');
+    expect(code).toContain('getFileIndexManager().shutdown(');
+    expect(code).toContain('runExitNowCleanup(');
+    expect(code).toContain('getFileIndexManager().forceKill()');
+    expect(code).toContain('getFileIndexManager().activateWorkspace(');
+
+    // onWorkspaceSwitched 与 firstWorkspace 两处均须触发 activateWorkspace
+    const activateMatches = code.match(/getFileIndexManager\(\)\.activateWorkspace\(/g) ?? [];
+    expect(activateMatches.length).toBeGreaterThanOrEqual(2);
+
+    // boot 预热须在 registerIpcHandlers 之后（确保 onIndexReady 与 initFileIo 已就绪）
+    const ipcIdx = code.indexOf('registerIpcHandlers({');
+    const firstWsActivateIdx = code.indexOf(
+      'getFileIndexManager().activateWorkspace(firstWorkspace.id',
+    );
+    expect(ipcIdx).toBeGreaterThan(-1);
+    expect(firstWsActivateIdx).toBeGreaterThan(ipcIdx);
   });
 });

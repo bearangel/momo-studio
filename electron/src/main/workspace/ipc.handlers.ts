@@ -32,6 +32,7 @@ import {
   stopAllWorkspaceInstances,
 } from '../plugin/service-manager';
 import { deleteWorkspacePluginConfig } from '../plugin/config-store';
+import { getFileIndexManager } from '../files/index/file-index-manager';
 import type { CreateWorkspaceInput } from './types';
 
 /**
@@ -78,6 +79,8 @@ export function registerWorkspaceHandlers(opts: WorkspaceIpcOpts = {}): void {
 
   ipcMain.handle('workspace:delete', async (_evt, id: string) => {
     deleteWorkspace(id);
+    // 2026-12-13 文件索引 spec §4.2.4：删除工作空间后立即释放内存索引与 watcher
+    getFileIndexManager().disposeWorkspace(id);
     // 工作空间维度 v1.1：插件面随删清理（spec §4.2——config.<wsId>.json 物理清除 +
     // 该 ws 全部 multi service 实例停止）；清理失败不阻塞删除主流程
     try {

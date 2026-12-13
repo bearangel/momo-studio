@@ -38,10 +38,13 @@ import { sweepStaleStreaming } from './task/resume';
 import { reconcileDispatchTasksAtBoot } from './agent/dispatch-task-ledger';
 import { sweepTaggedOrphans, winEngine } from './sandbox/process-registry';
 import { closeFileIoForQuit } from './files/file-io';
+import { getFileIndexManager } from './files/index/file-index-manager';
 import {
   createQuitHandler,
+  fileIndexStopStep,
   PLUGIN_STOP_TIMEOUT_MS,
   QUIT_BUDGET_MS,
+  runExitNowCleanup,
   runQuitSequence,
   winSweepTwice,
   type QuitStep,
@@ -251,10 +254,19 @@ if (!app.requestSingleInstanceLock()) {
       }
 
       registerIpcHandlers({
-        // workspace:switch 收口（TitleBar tab → store → IPC → main）：浏览器视图
-        // 生命周期在此切换（manager 内部自动切走旧 ws + file:// 根同步）
-        onWorkspaceSwitched: (wsId, dir) => browserBoot.switchWorkspace(wsId, dir),
+        // workspace:switch 收口（TitleBar tab → store → IPC → main）：浏览器视图与
+        // 后台文件索引生命周期在此同步切换（各自内部自动切走旧 ws）
+        onWorkspaceSwitched: (wsId, dir) => {
+          browserBoot.switchWorkspace(wsId, dir);
+          getFileIndexManager().activateWorkspace(wsId, dir);
+        },
       });
+
+      // 2026-12-13 文件索引 spec §4.2.4：在 registerIpcHandlers（含 file:indexReady 订阅
+      // 与 initFileIo 同步 fileIoMode）之后 fire-and-forget 预热首工作空间索引，绝不阻塞窗口展示
+      if (firstWorkspace) {
+        getFileIndexManager().activateWorkspace(firstWorkspace.id, firstWorkspace.directoryPath);
+      }
 
       // M3.0 T5：keychain 服务名实例作用域（自 D2 hub token 键作用域上提——
       // 门面统一分域，五族账户键全量隔离）。须在任何凭证读写（hub token /
@@ -386,6 +398,9 @@ if (!app.requestSingleInstanceLock()) {
               await pluginStopPromise;
             },
           },
+          // 评审裁定 R3：必须在 will-quit / exitNow 的 closeFileIoForQuit() 之前优雅停止
+          // 文件索引子进程（单步超时 1000ms），避免 worker 在途代理读撞上已关闭的 FileIoService
+          fileIndexStopStep((timeoutMs) => getFileIndexManager().shutdown(timeoutMs)),
         ];
         const win = winEngine();
         if (win !== null) {
@@ -401,17 +416,12 @@ if (!app.requestSingleInstanceLock()) {
         return runQuitSequence(steps, { budgetMs: QUIT_BUDGET_MS });
       },
       quit: () => app.quit(),
-      exitNow: () => {
-        try {
-          closeFileIoForQuit();
-        } catch (err) {
-          logger.warn('超预算退出前关闭文件 IO 失败（继续强退）', {
-            error: err instanceof Error ? err.message : String(err),
-          });
-        } finally {
-          app.exit(0);
-        }
-      },
+      exitNow: () =>
+        runExitNowCleanup({
+          forceKillFileIndex: () => getFileIndexManager().forceKill(),
+          closeFileIo: () => closeFileIoForQuit(),
+          exit: () => app.exit(0),
+        }),
     }),
   );
 }

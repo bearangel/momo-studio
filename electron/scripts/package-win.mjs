@@ -9,8 +9,8 @@
 // 因此本脚本把「构建 → 打包 → 对产物做门禁」固化成一条命令：
 //   G1 asar 内 momo-hub-protocol 版本与 electron/package.json 的 pin 一致；
 //   G2 asar 内协议 PROTOCOL_VERSION 与仓库实装副本一致；
-//   G3 runtime 子进程 eager 依赖图零 electron 运行期依赖；
-//   G4 打包 exe 以 ELECTRON_RUN_AS_NODE 加载 runtime-entry.js 成功（LOADED_OK）。
+//   G3 runtime 与 file-index-worker 双子进程 eager 依赖图零 electron 运行期依赖；
+//   G4 打包 exe 以 ELECTRON_RUN_AS_NODE 加载 runtime-entry.js 与 file-index-worker.js（干载）成功（LOADED_OK）。
 //
 // 用法（在 electron/ 目录）：
 //   node scripts/package-win.mjs                # 构建 + 打包 + 门禁
@@ -161,17 +161,19 @@ if (!skipVerify) {
   }
   log(`✓ G2 asar 内协议版本 = ${verdict.protocolVersion}（与仓库实装一致）`);
 
-  // G3：runtime 子进程 eager 依赖图零 electron 运行期依赖
+  // G3：runtime 与 file-index-worker 双子进程 eager 依赖图零 electron 运行期依赖
   if (verdict.offenders.length > 0) {
     die(
-      `G3 失败：runtime 子进程依赖图内出现 electron 运行期依赖（打包后必崩）：\n` +
+      `G3 失败：子进程依赖图内出现 electron 运行期依赖（打包后必崩）：\n` +
         verdict.offenders.map((o) => `  ${o.file}: ${o.deps.join(' | ')}`).join('\n'),
     );
   }
   if (!verdict.hasHubIndex || verdict.graphSize < 200) {
     die(`G3 自检失败：图规模异常（${verdict.graphSize} 模块，含 hub/index=${verdict.hasHubIndex}）`);
   }
-  log(`✓ G3 eager 图 ${verdict.graphSize} 模块，零 electron 运行期依赖`);
+  log(
+    `✓ G3 eager 图 runtime=${verdict.graphSize} 模块 / file-index-worker=${verdict.fileIndexGraphSize ?? '?'} 模块，零 electron 运行期依赖`,
+  );
 
   // G4：打包运行时加载 runtime-entry（P0 的真实崩溃点）
   const load = spawnSync(
@@ -186,6 +188,27 @@ if (!skipVerify) {
     die(`G4 失败：打包 runtime-entry 加载失败\n${load.stdout}\n${load.stderr}`);
   }
   log('✓ G4 ELECTRON_RUN_AS_NODE 下 runtime-entry 加载成功（LOADED_OK）');
+
+  // G4（文件索引子进程）：干载守卫校验 file-index-worker.js 可正常加载且不阻塞事件循环
+  const workerLoad = spawnSync(
+    unpackedExe,
+    [
+      '-e',
+      `require(${JSON.stringify(path.join(asarPath, 'dist', 'main', 'files', 'index', 'file-index-worker.js'))});console.log('LOADED_OK')`,
+    ],
+    {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        ELECTRON_RUN_AS_NODE: '1',
+        FILE_INDEX_WORKER_DRY_LOAD: '1',
+      },
+    },
+  );
+  if (workerLoad.status !== 0 || !(workerLoad.stdout ?? '').includes('LOADED_OK')) {
+    die(`G4 失败：打包 file-index-worker 加载失败\n${workerLoad.stdout}\n${workerLoad.stderr}`);
+  }
+  log('✓ G4 ELECTRON_RUN_AS_NODE 下 file-index-worker 加载成功（LOADED_OK）');
 }
 
 // ─── 5) 摘要 ─────────────────────────────────────────────────────────────────

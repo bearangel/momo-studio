@@ -76,6 +76,10 @@ describe('workspace:switch handler', () => {
 // ── 工作空间维度 v1.1（spec 2026-10-17 §5.2/§4.2）：活动工作区单点 + 删除清理 ──
 import { getActiveWorkspaceId } from '../../src/main/workspace/ipc.handlers';
 import { resolvePluginDataDir } from '../../src/main/paths';
+import {
+  getFileIndexManager,
+  __resetFileIndexManagerForTest,
+} from '../../src/main/files/index/file-index-manager';
 
 describe('活动工作区单点（插件面消费）', () => {
   it('switch 后为该 ws；deleteWorkspacePluginConfig 随删除清理 config.<wsId>.json', async () => {
@@ -102,13 +106,18 @@ describe('workspace:delete 插件事件', () => {
     wirePluginEventSources({} as never, () => undefined);
   });
 
-  it('删除工作区 → 恰好一次 workspaceClosed { workspaceId, reason: deleted }', async () => {
+  it('删除工作区 → 恰好一次 workspaceClosed { workspaceId, reason: deleted } 且释放文件索引', async () => {
     const emitSpy = vi.fn();
+    const disposeSpy = vi.spyOn(getFileIndexManager(), 'disposeWorkspace');
     wirePluginEventSources({} as never, emitSpy);
     const deleteHandler = handlers.get('workspace:delete');
     expect(deleteHandler).toBeTypeOf('function');
     await deleteHandler?.({} as never, 'ws-1');
     expect(emitSpy).toHaveBeenCalledTimes(1);
     expect(emitSpy).toHaveBeenCalledWith('workspaceClosed', { workspaceId: 'ws-1', reason: 'deleted' });
+    expect(disposeSpy).toHaveBeenCalledTimes(1);
+    expect(disposeSpy).toHaveBeenCalledWith('ws-1');
+    disposeSpy.mockRestore();
+    await __resetFileIndexManagerForTest();
   });
 });

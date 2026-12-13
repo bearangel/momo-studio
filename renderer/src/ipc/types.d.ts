@@ -2962,8 +2962,14 @@ export interface ApiSurface {
     create(workspaceId: string, filePath: string, type: 'file' | 'dir'): Promise<void>;
     delete(workspaceId: string, filePath: string): Promise<void>;
     rename(workspaceId: string, srcPath: string, dstPath: string): Promise<void>;
-    /** 文件名搜索（侧边栏搜索，spec §5.1）：主进程递归扫描，返回相对路径命中项 + 截断标记 */
-    searchNames(workspaceId: string, query: string): Promise<SearchResponse>;
+    /** 文件名模糊检索（后台文件索引 worker + 降级并发 BFS，spec 2026-12-13 §4.2.5） */
+    searchNames(
+      workspaceId: string,
+      query: string,
+      opts?: FileSearchOptions,
+    ): Promise<SearchResponse>;
+    /** 订阅工作空间首次全量文件索引就绪推送（file:indexReady），返回退订函数 */
+    onIndexReady(callback: (e: { workspaceId: string }) => void): () => void;
     /** 文件区功能优化：相对路径 → OS 绝对路径（沙箱校验后返回；「复制路径」用） */
     absolutePath(workspaceId: string, filePath: string): Promise<string>;
     /** 文件区功能优化：在系统文件管理器中显示该文件/目录（所在目录内选中） */
@@ -3512,13 +3518,33 @@ export interface SearchHit {
 }
 
 /**
- * file:searchNames 返回（2026-11-11 方案 C）。
+ * file:searchNames 可选搜索参数（spec 2026-12-13 §4.2.5）。
+ * 与 electron 端 files/index/file-index-protocol.ts 的 FileIndexSearchOptions 对齐
+ * （跨进程独立定义，仅结构对齐）。
+ */
+export interface FileSearchOptions {
+  /** 返回条数上限，缺省 200（与既有契约一致） */
+  limit?: number;
+  /** 调用渠道标识（'mention' | 'fileTree'），用于 worker 侧同通道覆盖旧请求 */
+  channel?: string;
+  /** 显式目录范围限定（不含尾斜杠，点击「进入 →」后由调用方透传；评审裁定 R4） */
+  dirPrefix?: string;
+  /** 仅返回工作空间根目录一层且过滤忽略项（空 @ 菜单专用，冷启动不等待全盘索引；评审裁定 R2） */
+  rootOnly?: boolean;
+}
+
+/**
+ * file:searchNames 返回（2026-11-11 方案 C；2026-12-13 演进 spec §4.2.5）。
  * 与 electron 端 workspace-fs.ts 的 SearchResponse 对齐（跨进程独立定义，仅结构对齐）。
- * truncated=true 表示遍历预算提前结束（结果可能不完整）；结果数达到上限不算截断。
+ * truncated=true 表示索引触及上限或降级遍历预算提前结束（结果可能不完整）；结果数达到上限不算截断。
  */
 export interface SearchResponse {
   hits: SearchHit[];
   truncated: boolean;
+  /** 匹配总数（用于展示「还有 N 条匹配」；可选兼容既有测试 mock） */
+  totalMatched?: number;
+  /** 首次文件索引仍在后台构建中（可选；UI 据此展示提示并监听 file:indexReady 自动补刷） */
+  indexing?: boolean;
 }
 
 /**
