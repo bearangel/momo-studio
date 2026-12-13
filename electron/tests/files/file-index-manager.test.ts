@@ -151,13 +151,15 @@ describe('FileIndexManager', () => {
   });
 
   afterEach(async () => {
+    // 先恢复真实定时器再等待收尾：用例中途失败时仍在途的 shutdown 定时器若留在假时钟下，
+    // 下面的 shutdown(200) 永不落定，会把真实失败掩蔽成 afterEach 超时
+    vi.useRealTimers();
     while (managers.length > 0) {
       const m = managers.pop()!;
       await m.shutdown(200);
     }
     await __resetFileIndexManagerForTest();
     fs.rmSync(tmpRoot, { recursive: true, force: true });
-    vi.useRealTimers();
   });
 
   it('导出常量契约与单例复位行为', async () => {
@@ -765,6 +767,9 @@ describe('FileIndexManager', () => {
     await mgrNormal.shutdown(1000);
     expect(normalChildren[0]!.sent).toContainEqual({ type: 'shutdown' });
     expect(normalChildren[0]!.killSignals).toEqual([]);
+    // 正常退出后 finish() 已清空 shuttingDownChild，后续 forceKill() 应为幂等 no-op
+    mgrNormal.forceKill();
+    expect(normalChildren[0]!.killSignals).toEqual([]);
 
     // 6b. 挂死子进程忽略 shutdown → 超时后 SIGKILL 且 shutdown 按时 resolve
     vi.useFakeTimers();
@@ -795,6 +800,52 @@ describe('FileIndexManager', () => {
     await shutPromise;
     expect(resolved).toBe(true);
     expect(hungChildren[0]!.killSignals).toEqual(['SIGKILL']);
+  });
+
+  it('6b. shutdown(1000) 在途时调用同步 forceKill()：立即 SIGKILL 正在退出的子进程、清定时器并落定 shutdown Promise', async () => {
+    vi.useFakeTimers();
+    const children: FakeWorkerChild[] = [];
+    const mgr = track(
+      new FileIndexManager({
+        forkImpl: () => {
+          const child = new FakeWorkerChild(6003);
+          children.push(child);
+          return child;
+        },
+      }),
+    );
+
+    const d = path.join(tmpRoot, 'ws-shut-force');
+    fs.mkdirSync(d, { recursive: true });
+    mgr.activateWorkspace('ws-shut-force', d);
+    const child = children[0]!;
+    child.simulateMessage({ type: 'worker-ready' });
+
+    // 启动 shutdown(1000)：子进程忽略 shutdown 消息尚未退出，尚在 1000ms 等待窗口内
+    let shutdownSettled = false;
+    const shutPromise = mgr.shutdown(1000).then(() => {
+      shutdownSettled = true;
+    });
+
+    await vi.advanceTimersByTimeAsync(200);
+    expect(shutdownSettled).toBe(false);
+    expect(child.sent).toContainEqual({ type: 'shutdown' });
+    expect(child.killSignals).toEqual([]);
+
+    // 模拟 quit-sequence 总预算先于 shutdown(1000) 到期，exitNow 同步调用 forceKill()
+    mgr.forceKill();
+    expect(child.killSignals).toEqual(['SIGKILL']);
+
+    // shutdown Promise 应已立即落定（无需再等剩余 800ms），且原定时器已清理不触发第二次 SIGKILL
+    await shutPromise;
+    expect(shutdownSettled).toBe(true);
+
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(child.killSignals).toEqual(['SIGKILL']);
+
+    // 幂等再调 forceKill() 不再重复发 SIGKILL
+    mgr.forceKill();
+    expect(child.killSignals).toEqual(['SIGKILL']);
   });
 
   it('7. 握手超时强杀不重复记崩溃；畸形回包安全降级；陈旧子进程迟到 file-io:req 被丢弃；forceKill 同步收尾', async () => {

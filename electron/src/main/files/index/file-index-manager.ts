@@ -181,6 +181,10 @@ export class FileIndexManager {
   private startPromise: Promise<WorkerChildLike> | null = null;
   private activeReadyGate: ReadyGate | null = null;
   private shutdownPromise: Promise<void> | null = null;
+  /** 正在优雅关闭中的子进程句柄（供在途超预算 `forceKill()` 立即同步 `SIGKILL`，防孤儿残留） */
+  private shuttingDownChild: WorkerChildLike | null = null;
+  /** 正在进行中的 `shutdown()` 收尾回调（清理定时器并落定 `shutdownPromise`） */
+  private finishShutdown: (() => void) | null = null;
   private disposed = false;
 
   /** 按子进程对象记账，确保单次异常退出（超时强杀 / error / exit）至多计一次崩溃 */
@@ -545,14 +549,22 @@ export class FileIndexManager {
     }
 
     const waitMs = Math.max(0, timeoutMs);
+    this.shuttingDownChild = child;
     this.shutdownPromise = new Promise<void>((resolve) => {
       let finished = false;
       const finish = (): void => {
         if (finished) return;
         finished = true;
         clearTimeout(timer);
+        if (this.shuttingDownChild === child) {
+          this.shuttingDownChild = null;
+        }
+        if (this.finishShutdown === finish) {
+          this.finishShutdown = null;
+        }
         resolve();
       };
+      this.finishShutdown = finish;
 
       const timer = setTimeout(() => {
         try {
@@ -583,10 +595,14 @@ export class FileIndexManager {
   /** 同步兜底强杀（供 `before-quit` 超预算 `exitNow` 同步阶段清理，不留孤儿） */
   forceKill(): void {
     this.disposed = true;
-    const child = this.worker;
+    const activeChild = this.worker;
+    const shuttingChild = this.shuttingDownChild;
+    const finishPendingShutdown = this.finishShutdown;
     const readyGate = this.activeReadyGate;
 
     this.worker = null;
+    this.shuttingDownChild = null;
+    this.finishShutdown = null;
     this.workerReady = false;
     this.startPromise = null;
     this.activeReadyGate = null;
@@ -599,14 +615,24 @@ export class FileIndexManager {
     this.settleAllPendingForShutdown();
     readyGate?.settle(new WorkerUnavailableError('文件索引管理器已强制终止'));
 
-    if (child !== null) {
-      this.intentionalExitChildren.add(child);
-      try {
-        child.kill('SIGKILL');
-      } catch {
-        // 忽略已退出错误
+    // 同时覆盖正常运行态子进程与正在 `shutdown()` 等待退出窗口内的子进程
+    const targets: WorkerChildLike[] = [];
+    if (activeChild !== null) targets.push(activeChild);
+    if (shuttingChild !== null && shuttingChild !== activeChild) targets.push(shuttingChild);
+
+    for (const target of targets) {
+      this.intentionalExitChildren.add(target);
+      if (target.exitCode === null || target.exitCode === undefined) {
+        try {
+          target.kill('SIGKILL');
+        } catch {
+          // 忽略已退出错误
+        }
       }
     }
+
+    // 同步清理在途 `shutdown()` 的定时器和等待 Promise，避免悬挂定时器补发重复信号
+    finishPendingShutdown?.();
   }
 
   // ── 内部实现 ──────────────────────────────────────────────────────────────
