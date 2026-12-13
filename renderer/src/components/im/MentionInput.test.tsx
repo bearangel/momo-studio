@@ -604,36 +604,6 @@ function makeAnchor(id: string, status: 'open' | 'closed'): ImMessage {
   };
 }
 
-describe('MentionInput 周期 hint（C3 T3 周期语义）', () => {
-  it('open 周期 → hint 文案锁「发送=立即送达队长…」+ 编辑面保持可用', () => {
-    sessionState.messagesBySession = new Map([['sess-1', [makeAnchor('a1', 'open')]]]);
-    render(<MentionInput />);
-    expect(screen.getByTestId('cycle-open-hint')).toHaveTextContent(
-      '发送=立即送达队长（不打断周期，队长自行判断是否调整链）',
-    );
-    // 周期中不锁输入框——补充输入是合法操作
-    expect(editor()).toHaveAttribute('contenteditable', 'true');
-  });
-
-  it('周期闭合 / 无锚点 / 坏载荷锚点行 → 无周期 hint（防御降级）', () => {
-    sessionState.messagesBySession = new Map([['sess-1', [makeAnchor('a1', 'closed')]]]);
-    const { rerender } = render(<MentionInput />);
-    expect(screen.queryByTestId('cycle-open-hint')).not.toBeInTheDocument();
-
-    // 无锚点（旧会话）
-    sessionState.messagesBySession = new Map();
-    rerender(<MentionInput />);
-    expect(screen.queryByTestId('cycle-open-hint')).not.toBeInTheDocument();
-
-    // 坏载荷锚点行（非 JSON body）——parseCycleAnchorBody null 降级，不误显
-    sessionState.messagesBySession = new Map([
-      ['sess-1', [{ ...makeAnchor('a2', 'open'), body: '{not-json' }]],
-    ]);
-    rerender(<MentionInput />);
-    expect(screen.queryByTestId('cycle-open-hint')).not.toBeInTheDocument();
-  });
-});
-
 describe('MentionInput @ 菜单（在线成员）', () => {
   it('输入 @ 弹出在线成员菜单，离线成员不显示', () => {
     sessionState.members = [

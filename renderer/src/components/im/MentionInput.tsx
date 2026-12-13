@@ -62,7 +62,6 @@ import {
   MessagesSquare,
   Paperclip,
   Pin,
-  Send,
   Square,
   Terminal,
   TriangleAlert,
@@ -73,7 +72,6 @@ import { useSessionStore, type MentionTriggerKind } from '../../stores/session.s
 import { useTaskStore } from '../../stores/task.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { ipc } from '../../ipc/client';
-import { hasOpenCycle } from '../../lib/cycle-rows';
 import { isBoardOrigin } from '../../lib/board';
 import { ipcErrorMessage } from '../../lib/ipc-error';
 import { isMemberOnline } from '../../lib/member-status';
@@ -308,14 +306,6 @@ export function MentionInput() {
   const pendingElapsed = useElapsedSeconds(commandPending !== undefined);
   const workspace = useWorkspaceStore((s) => s.getActive());
   const { tasks, load: loadTasks } = useTaskStore();
-
-  // 周期语义（C3 T3，spec §8.5）：周期进行中输入框切换周期 hint（发送=注入
-  // 挂起队长回合，不打断周期）；判定源 = 会话 messages 的 open cycle_anchor
-  // （锚点闭合原行改写，闭合后 hint 自动恢复常规）
-  const cycleMessages = useSessionStore((s) =>
-    s.activeSessionId != null ? s.messagesBySession.get(s.activeSessionId) : undefined,
-  );
-  const cycleOpen = useMemo(() => hasOpenCycle(cycleMessages ?? []), [cycleMessages]);
 
   // ── 停止按钮（P2 停止切片，spec 2026-11-24 §8——会话级急停唯一入口）──
   // 显隐 = activeSessionId 在场 && 非只读 && useSessionRunning（任一流 streaming
@@ -1133,18 +1123,6 @@ export function MentionInput() {
               ? '会话的智能体所属插件已停用，会话只读（历史可查看）'
               : '会话成员已全部移出，会话只读（历史可查看）'}
           </span>
-        </div>
-      )}
-
-      {/* 周期 hint（C3 T3，spec §8.5 文案锁）：周期进行中——发送语义切换为
-          「立即送达队长」的补充输入注入，输入框本身保持可用 */}
-      {cycleOpen && (
-        <div
-          data-testid="cycle-open-hint"
-          className="mb-2 text-xs text-secondary inline-flex items-center gap-1"
-        >
-          <Send size={12} strokeWidth={1.75} aria-hidden className="inline-block align-[-1px]" />
-          <span>发送=立即送达队长（不打断周期，队长自行判断是否调整链）</span>
         </div>
       )}
 
