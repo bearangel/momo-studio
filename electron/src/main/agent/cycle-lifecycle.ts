@@ -30,10 +30,11 @@
 // 加状态字段——两通道语义正交（开启 / 闭合），互不挤占载荷形状。
 import { getDb } from '../storage/db';
 import { getGlobalSettings, DEFAULT_CYCLE_HARD_TIMEOUT_MIN } from '../settings/crud';
+import { insertMessage } from '../storage/messages/repo';
 import { logger } from '../logger';
 import type { AgentRunner } from './agent-runner';
 import type { CycleReplayReceipt, CycleTurnContext } from './dispatch';
-import { hasOpenCycle, cycleTaskIds, updateCycleAnchorStatus } from './cycle-state';
+import { hasOpenCycle, cycleTaskIds, updateCycleAnchorStatus, pushCycleRow } from './cycle-state';
 import { dispatchRegistry } from './dispatch-registry';
 import { ledgerCancelDispatch } from './dispatch-task-ledger';
 import { getLaneOf } from './session-lane';
@@ -130,11 +131,14 @@ export function armCycleHardTimeout(sessionId: string, cycleNo: number, fire: ()
         .filter((chain) => cycleTasks.has(chain.taskId))
         .length;
       if (inFlightCount > 0) {
+        // 可见性行（spec 附录 B 第 5 项）：cycle_deferred system 行 + 实时推送
+        // ——SystemEventCard 既有通道零 renderer 改动；fail-soft 不中断顺延
+        insertCycleDeferRow(sessionId, cycleNo, inFlightCount);
         logger.info('周期硬超时顺延（周期内仍有在途链，活着不砍）', {
           sessionId,
           cycleNo,
           inFlightCount,
-          timeoutMin: min,
+          expiredTimeoutMin: min, // 刚到期的旧窗口值（重挂现读设置，新窗口可能已变）
         });
         armCycleHardTimeout(sessionId, cycleNo, fire); // 回调入口已自删表项，重挂即净新增
         return;
@@ -162,6 +166,31 @@ export function armCycleHardTimeout(sessionId: string, cycleNo: number, fire: ()
   }, min * 60_000);
   timer.unref?.();
   cycleHardTimers.set(sessionId, { timer, cycleNo });
+}
+
+/**
+ * 顺延提示行落库 + 推送（spec 2026-12-13-cycle-hard-timeout-defer 附录 B 第 5 项）：
+ * cycle_deferred system 行——renderer 走 SystemEventCard 既有通道（居中窄卡，
+ * 零 renderer 改动），不 steer 队长、不叫起、不询问（纯可见性记录，每次 defer
+ * 一行）。落库 / 推送 fail-soft：可见性附属物不得中断顺延主链路（pushCycleRow
+ * 自身 fire-safe，此处 catch 兜落库失败）。
+ */
+function insertCycleDeferRow(sessionId: string, cycleNo: number, inFlightCount: number): void {
+  try {
+    const row = insertMessage({
+      sessionId,
+      sender: 'system',
+      eventType: 'cycle_deferred',
+      body: `【周期顺延】周期 #${cycleNo} 到点时仍有 ${inFlightCount} 条链在途，已顺延重挂看门狗——链完工后自然闭合`,
+    });
+    pushCycleRow(row);
+  } catch (err) {
+    logger.warn('周期顺延提示行落库失败（不影响顺延主链路）', {
+      sessionId,
+      cycleNo,
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
 }
 
 /**
