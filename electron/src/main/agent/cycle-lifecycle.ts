@@ -121,19 +121,31 @@ export function armCycleHardTimeout(sessionId: string, cycleNo: number, fire: ()
     // b 步同口径——含排队 / 等裁决链）非空 → 不闭合，重挂一个完整窗口（活着
     // 不砍）。判死权在 sweepDead（在途即活着），零新信号。重挂现读设置：窗口
     // 内调大 / 调小则新窗口生效，改为 0 则不再武装（「关」意图贯穿顺延路径）。
-    const cycleTasks = new Set(cycleTaskIds(sessionId, cycleNo));
-    const inFlightCount = dispatchRegistry
-      .listInFlight(sessionId)
-      .filter((chain) => cycleTasks.has(chain.taskId))
-      .length;
-    if (inFlightCount > 0) {
-      logger.info('周期硬超时顺延（周期内仍有在途链，活着不砍）', {
+    // fail-soft（终审 Minor 1）：判定读库失败 → 保守按顺延处理——活性探测失败
+    // 不应变成砍链（「活着不砍」的保守方向），与回调内其余步骤的兜底纪律一致。
+    try {
+      const cycleTasks = new Set(cycleTaskIds(sessionId, cycleNo));
+      const inFlightCount = dispatchRegistry
+        .listInFlight(sessionId)
+        .filter((chain) => cycleTasks.has(chain.taskId))
+        .length;
+      if (inFlightCount > 0) {
+        logger.info('周期硬超时顺延（周期内仍有在途链，活着不砍）', {
+          sessionId,
+          cycleNo,
+          inFlightCount,
+          timeoutMin: min,
+        });
+        armCycleHardTimeout(sessionId, cycleNo, fire); // 回调入口已自删表项，重挂即净新增
+        return;
+      }
+    } catch (err) {
+      logger.warn('周期硬超时顺延判定读库失败，按顺延处理（保守不闭合）', {
         sessionId,
         cycleNo,
-        inFlightCount,
-        timeoutMin: min,
+        error: err instanceof Error ? err.message : String(err),
       });
-      armCycleHardTimeout(sessionId, cycleNo, fire); // 回调入口已自删表项，重挂即净新增
+      armCycleHardTimeout(sessionId, cycleNo, fire);
       return;
     }
     logger.warn('周期硬超时触发，执行 endCycle(timeout)', { sessionId, cycleNo, timeoutMin: min });

@@ -70,6 +70,24 @@ vi.mock('../../src/main/agent/cycle-guard', async (importOriginal) => {
   };
 });
 
+// ③-D5（终审 Minor 1 修复环）：cycleTaskIds 故障开关——armed 时抛错，模拟
+// 顺延判定读库失败（其余调用点透传真实实现，armed=false 对全部既有用例零影响）
+const { cycleTaskIdsFailState } = vi.hoisted(() => ({
+  cycleTaskIdsFailState: { armed: false },
+}));
+vi.mock('../../src/main/agent/cycle-state', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/agent/cycle-state')>();
+  return {
+    ...actual,
+    cycleTaskIds: (
+      ...args: Parameters<typeof actual.cycleTaskIds>
+    ): string[] => {
+      if (cycleTaskIdsFailState.armed) throw new Error('模拟顺延判定读库失败');
+      return actual.cycleTaskIds(...args);
+    },
+  };
+});
+
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { getTask } from '../../src/main/storage/tasks/repo';
@@ -490,6 +508,26 @@ describe('①②③ endCycle / 幂等 / 硬超时（RouterService 级）', () =>
     expect(__cycleHardTimersForTest()).toEqual([]); // 重挂读到 0 → 不再武装
     await vi.advanceTimersByTimeAsync(7 * 24 * 60 * 60_000);
     expect(hasOpenCycle(sessChatId).open).toBe(true); // 一周后也无人收口
+  });
+
+  it('③-D5 顺延判定读库失败 → 保守按顺延处理不闭合（fail-soft：活性探测失败不砍链）', async () => {
+    const { pm } = await setupCycle();
+    cycleTaskIdsFailState.armed = true;
+    const warnSpy = vi.spyOn(logger, 'warn');
+    try {
+      await vi.advanceTimersByTimeAsync(60 * 60_000 + 1);
+      // 读库失败按顺延兜底：周期不闭合、链活着、看门狗重挂、warn 留痕
+      expect(hasOpenCycle(sessChatId).open).toBe(true);
+      expect(dispatchRegistry.get('T-cyc-a')?.status).toBe('in_flight');
+      expect(__cycleHardTimersForTest().map((t) => t.sessionId)).toEqual([sessChatId]);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('顺延判定读库失败'),
+        expect.objectContaining({ sessionId: sessChatId, cycleNo: 1 }),
+      );
+      expect(pm.steer).not.toHaveBeenCalled();
+    } finally {
+      cycleTaskIdsFailState.armed = false;
+    }
   });
 
   it('③-B4 硬超时回调 fail-soft：endCycle 抛错不逃出回调——warn 留痕，收尾叫起仍发出', async () => {
