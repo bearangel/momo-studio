@@ -70,6 +70,24 @@ vi.mock('../../src/main/agent/cycle-guard', async (importOriginal) => {
   };
 });
 
+// ③-D5（终审 Minor 1 修复环）：cycleTaskIds 故障开关——armed 时抛错，模拟
+// 顺延判定读库失败（其余调用点透传真实实现，armed=false 对全部既有用例零影响）
+const { cycleTaskIdsFailState } = vi.hoisted(() => ({
+  cycleTaskIdsFailState: { armed: false },
+}));
+vi.mock('../../src/main/agent/cycle-state', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/main/agent/cycle-state')>();
+  return {
+    ...actual,
+    cycleTaskIds: (
+      ...args: Parameters<typeof actual.cycleTaskIds>
+    ): string[] => {
+      if (cycleTaskIdsFailState.armed) throw new Error('模拟顺延判定读库失败');
+      return actual.cycleTaskIds(...args);
+    },
+  };
+});
+
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
 import { insertSession, addSessionMember } from '../../src/main/storage/sessions/repo';
 import { getTask } from '../../src/main/storage/tasks/repo';
@@ -423,23 +441,93 @@ describe('①②③ endCycle / 幂等 / 硬超时（RouterService 级）', () =>
     expect(hasOpenCycle(sessChatId).open).toBe(false); // 锚点保持 closed
   });
 
-  it('③ 默认 60min：锚点落库武装 → fake 时钟到点走 endCycle(timeout) 同路径', async () => {
+  it('③ 默认 60min：到点无在途链 → 照旧闭合（timeout 收口回归锁）', async () => {
     expect(getGlobalSettings().cycleHardTimeoutMin).toBe(60); // settings 默认值
     const { pm } = await setupCycle();
+    // 链先落定（registry 级直翻，不走回执投递机器）——到点无在途 → 照旧闭合
+    dispatchRegistry.settle('T-cyc-a', 'completed', '测试落定');
+    dispatchRegistry.settle('T-cyc-b', 'completed', '测试落定');
 
     // 60min−1ms：周期仍 open
     await vi.advanceTimersByTimeAsync(60 * 60_000 - 1);
     expect(hasOpenCycle(sessChatId).open).toBe(true);
 
-    // 到点：同一 endCycle 路径（链收口 + 注入 reason='timeout' + 锚点 closed）
+    // 到点：同一 endCycle 路径（注入 reason='timeout' + 锚点 closed；无在途可中止）
     await vi.advanceTimersByTimeAsync(1);
     expect(hasOpenCycle(sessChatId).open).toBe(false);
-    expect(dispatchRegistry.get('T-cyc-a')?.status).toBe('cancelled');
-    expect(getTask('T-cyc-b')?.status).toBe('cancelled');
+    expect(dispatchRegistry.get('T-cyc-a')?.status).toBe('done'); // 落定态不翻转
     expect(pm.steer).toHaveBeenCalledTimes(1);
     const [, , , , sEnded] = pm.steer.mock.calls[0]! as [string, string, unknown, string, string];
     expect(sEnded).toBe('timeout');
     expect(pm.notifyCycleClosed).toHaveBeenCalledWith(sessChatId, 1);
+  });
+
+  it('③-D1 到点周期内仍有在途链 → 顺延不闭合（活着不砍）：链不被中止、看门狗重挂', async () => {
+    const infoSpy = vi.spyOn(logger, 'info');
+    const { pm } = await setupCycle();
+    await vi.advanceTimersByTimeAsync(60 * 60_000 + 1);
+    expect(hasOpenCycle(sessChatId).open).toBe(true);
+    expect(dispatchRegistry.get('T-cyc-a')?.status).toBe('in_flight');
+    expect(dispatchRegistry.get('T-cyc-b')?.status).toBe('in_flight');
+    expect(pm.steer).not.toHaveBeenCalled();
+    expect(__cycleHardTimersForTest().map((t) => t.sessionId)).toEqual([sessChatId]); // 重挂
+    expect(infoSpy).toHaveBeenCalledWith(
+      expect.stringContaining('顺延'),
+      expect.objectContaining({ sessionId: sessChatId, cycleNo: 1, inFlightCount: 2 }),
+    );
+  });
+
+  it('③-D2 顺延后链全部落定、再到点 → 照旧闭合（无链可中止，纯收口）', async () => {
+    const { pm } = await setupCycle();
+    await vi.advanceTimersByTimeAsync(60 * 60_000 + 1); // 第一轮顺延
+    dispatchRegistry.settle('T-cyc-a', 'completed', '测试落定');
+    dispatchRegistry.settle('T-cyc-b', 'completed', '测试落定');
+    await vi.advanceTimersByTimeAsync(60 * 60_000); // 第二轮到点：无在途 → fire
+    expect(hasOpenCycle(sessChatId).open).toBe(false);
+    expect(dispatchRegistry.get('T-cyc-a')?.status).toBe('done'); // 落定态不翻转
+    expect(pm.steer).toHaveBeenCalledTimes(1);
+    const [, , , , sEnded] = pm.steer.mock.calls[0]! as [string, string, unknown, string, string];
+    expect(sEnded).toBe('timeout');
+    expect(pm.notifyCycleClosed).toHaveBeenCalledWith(sessChatId, 1);
+  });
+
+  it('③-D3 排队中 / 等裁决链在途 → 顺延（与 endCycle 中止集同口径）', async () => {
+    await setupCycle();
+    dispatchRegistry.settle('T-cyc-a', 'needs_input', '等队长裁决');
+    dispatchRegistry.markQueued('T-cyc-b');
+    await vi.advanceTimersByTimeAsync(60 * 60_000 + 1);
+    expect(hasOpenCycle(sessChatId).open).toBe(true);
+    expect(__cycleHardTimersForTest().map((t) => t.sessionId)).toEqual([sessChatId]);
+  });
+
+  it('③-D4 顺延重挂现读设置：窗口内改为 0 → 到点顺延读 0 不再武装（0=关意图）', async () => {
+    await setupCycle();
+    updateGlobalSettings({ cycleHardTimeoutMin: 0 });
+    await vi.advanceTimersByTimeAsync(60 * 60_000 + 1);
+    expect(hasOpenCycle(sessChatId).open).toBe(true); // 周期不闭合
+    expect(__cycleHardTimersForTest()).toEqual([]); // 重挂读到 0 → 不再武装
+    await vi.advanceTimersByTimeAsync(7 * 24 * 60 * 60_000);
+    expect(hasOpenCycle(sessChatId).open).toBe(true); // 一周后也无人收口
+  });
+
+  it('③-D5 顺延判定读库失败 → 保守按顺延处理不闭合（fail-soft：活性探测失败不砍链）', async () => {
+    const { pm } = await setupCycle();
+    cycleTaskIdsFailState.armed = true;
+    const warnSpy = vi.spyOn(logger, 'warn');
+    try {
+      await vi.advanceTimersByTimeAsync(60 * 60_000 + 1);
+      // 读库失败按顺延兜底：周期不闭合、链活着、看门狗重挂、warn 留痕
+      expect(hasOpenCycle(sessChatId).open).toBe(true);
+      expect(dispatchRegistry.get('T-cyc-a')?.status).toBe('in_flight');
+      expect(__cycleHardTimersForTest().map((t) => t.sessionId)).toEqual([sessChatId]);
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringContaining('顺延判定读库失败'),
+        expect.objectContaining({ sessionId: sessChatId, cycleNo: 1 }),
+      );
+      expect(pm.steer).not.toHaveBeenCalled();
+    } finally {
+      cycleTaskIdsFailState.armed = false;
+    }
   });
 
   it('③-B4 硬超时回调 fail-soft：endCycle 抛错不逃出回调——warn 留痕，收尾叫起仍发出', async () => {
@@ -450,6 +538,7 @@ describe('①②③ endCycle / 幂等 / 硬超时（RouterService 级）', () =>
     // 进程边界）。场景无车道：收尾叫起直接派发 executeTask（可观察）
     const { svc, pm } = mkRouter();
     await seedDispatch(svc, 'T-b4-t'); // 落锚点 + 武装看门狗（生产时序）
+    dispatchRegistry.settle('T-b4-t', 'failed', '测试落定'); // 到点无在途才真正触发 fire 路径（顺延语义）
     pm.notifyCycleClosed.mockImplementation(() => {
       throw new Error('cycle-closed 广播炸了');
     });

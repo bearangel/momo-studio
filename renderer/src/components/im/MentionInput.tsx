@@ -50,7 +50,7 @@
 //   - 发送失败提示（插件总闸 spec 2026-12-05-plugin-master-switch-agents R10）：发送失败时把
 //     主进程返回的原因逐字显示在输入框正上方（如队长所属插件停用被拒）；下一次发送时清掉、
 //     切换会话时也清掉。只读提示按 store 的只读原因换文案（成员全部不可用 vs 全部移出）
-import { Fragment, useEffect, useMemo, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
+import { Fragment, useEffect, useRef, useState, type ChangeEvent, type KeyboardEvent } from 'react';
 import {
   Bot,
   EyeOff,
