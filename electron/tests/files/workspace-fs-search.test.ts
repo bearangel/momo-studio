@@ -197,3 +197,109 @@ describe('files/workspace-fs searchNames', () => {
     expect(deepHit.truncated).toBe(false);
   }, 60_000);
 });
+
+describe('files/workspace-fs searchNames 升级能力（模糊跳词、多层忽略、signal 中止与 searchNamesWithMeta）', () => {
+  it('支持跳字模糊与路径段缩写匹配（ordsvc / 采购审批 / be/ordsvc）', async () => {
+    put('backend/src/OrderService.java');
+    put('需求文档/ERP 二期/采购单审批接口.md');
+
+    const byAbbr = await wsFs.searchNames('ordsvc');
+    expect(byAbbr).toEqual({
+      hits: [{ path: 'backend/src/OrderService.java', isDirectory: false }],
+      truncated: false,
+    });
+
+    const byPathSeg = await wsFs.searchNames('be/ordsvc');
+    expect(byPathSeg.hits[0]).toEqual({
+      path: 'backend/src/OrderService.java',
+      isDirectory: false,
+    });
+
+    const byChinese = await wsFs.searchNames('采购审批');
+    expect(byChinese.hits).toEqual([
+      { path: '需求文档/ERP 二期/采购单审批接口.md', isDirectory: false },
+    ]);
+  });
+
+  it('跳过默认构建/日志目录（target/dist/logs）与多仓嵌套 .gitignore，且不误伤同名普通文件', async () => {
+    put('.gitignore', '*.tmp\n');
+    put('root.tmp');
+    put('frontend/.gitignore', 'gen/\n');
+    put('frontend/gen/api.ts');
+    put('frontend/dist/bundle.js');
+    put('frontend/src/App.tsx');
+    put('frontend/logs', 'plain file named logs');
+    put('backend/.gitignore', '*.class\n');
+    put('backend/target/App.jar');
+    put('backend/logs/app.log');
+    put('backend/src/Order.class');
+    put('backend/src/OrderService.java');
+    // 子仓隔离：frontend/.gitignore 的 gen/ 不影响 backend/gen
+    put('backend/gen/Helper.java');
+
+    const all = await wsFs.searchNames('');
+    const paths = all.hits.map((h) => h.path);
+    expect(paths).not.toContain('root.tmp');
+    expect(paths.some((p) => p.includes('frontend/gen'))).toBe(false);
+    expect(paths.some((p) => p.includes('frontend/dist'))).toBe(false);
+    expect(paths.some((p) => p.includes('backend/target'))).toBe(false);
+    expect(paths.some((p) => p.includes('backend/logs'))).toBe(false);
+    expect(paths.some((p) => p.endsWith('.class'))).toBe(false);
+
+    expect(paths).toContain('frontend/src/App.tsx');
+    expect(paths).toContain('frontend/logs');
+    expect(paths).toContain('backend/src/OrderService.java');
+    expect(paths).toContain('backend/gen/Helper.java');
+  });
+
+  it('支持 opts.dirPrefix 与 opts.rootOnly 选项', async () => {
+    put('.gitignore', 'ignored-dir/\n');
+    put('ignored-dir/a.ts');
+    put('target/out.jar');
+    put('需求文档/ERP 二期/采购单审批接口.md');
+    put('需求文档/一期/采购单旧版.md');
+    put('README.md');
+
+    const scoped = await wsFs.searchNames('采购 审批', 200, 60_000, 1_000_000, {
+      dirPrefix: '需求文档/ERP 二期',
+    });
+    expect(scoped.hits).toEqual([
+      { path: '需求文档/ERP 二期/采购单审批接口.md', isDirectory: false },
+    ]);
+
+    const rootOnly = await wsFs.searchNames('', 200, 60_000, 1_000_000, { rootOnly: true });
+    expect(rootOnly.hits).toEqual([
+      { path: '需求文档', isDirectory: true },
+      { path: 'README.md', isDirectory: false },
+    ]);
+  });
+
+  it('opts.signal 已中止时安全返回空并标记 truncated，绝不抛错', async () => {
+    put('src/OrderService.java');
+    const controller = new AbortController();
+    controller.abort();
+
+    const res = await wsFs.searchNamesWithMeta('Order', 200, 60_000, 1_000_000, {
+      signal: controller.signal,
+    });
+    expect(res).toEqual({ hits: [], truncated: true, totalMatched: 0 });
+  });
+
+  it('searchNamesWithMeta 精确填充 totalMatched（全量打分后截取），searchNames 保持向后兼容形态', async () => {
+    for (let i = 0; i < 8; i++) {
+      put(`service-${i}.ts`);
+    }
+    put('OrderService.java');
+
+    const meta = await wsFs.searchNamesWithMeta('service', 3);
+    expect(meta.hits).toHaveLength(3);
+    expect(meta.totalMatched).toBe(9);
+    expect(meta.truncated).toBe(false);
+
+    // 默认 searchNames 仍只含 { hits, truncated }，不破坏既有严格 .toEqual 调用方
+    const legacy = await wsFs.searchNames('service', 3);
+    expect(Object.keys(legacy).sort()).toEqual(['hits', 'truncated']);
+    expect(legacy.hits).toEqual(meta.hits);
+    expect(legacy.truncated).toBe(false);
+  });
+});
