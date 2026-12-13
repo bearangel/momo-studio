@@ -342,6 +342,10 @@ describe('①②③⑤ 汇总卡（数据层）', () => {
     seedChain('T-t-fly', 'ss-t-fly');
     await settleUntil(() => dispatchRegistry.get('T-t-fly')?.status === 'in_flight', '链注册');
     expect(hasOpenCycle(sessChatId).open).toBe(true);
+    // 顺延语义（spec 2026-12-13-cycle-hard-timeout-defer）：到点有在途链则顺延不闭合
+    // ——先让链经真实回执路径落定（周期内已无在途链），看门狗到点才照旧闭合
+    replyChain('T-t-fly', 'completed', '回执:fly');
+    await settleUntil(() => getTask('T-t-fly')?.status === 'completed', 'T-t-fly completed');
 
     // 默认 60min 硬超时：fake 时钟推进到点（留 +1s 裕量）
     await vi.advanceTimersByTimeAsync(60 * 60_000 + 1_000);
@@ -350,11 +354,12 @@ describe('①②③⑤ 汇总卡（数据层）', () => {
     const summary = getCycleSummary(sessChatId, 1);
     expect(summary).not.toBeNull();
     expect(summary!.variant).toBe('timeout');
+    // 链已自然落定 → verdict 按真实终局（accepted），不再走 b0 升级（无未决链可升级）
     expect(summary!.verdicts).toEqual([
-      { taskId: 'T-t-fly', outcome: 'escalated', note: expect.any(String) },
+      { taskId: 'T-t-fly', outcome: 'accepted', note: expect.any(String) },
     ]);
-    // 在途链被 abort 收口（cancelled）
-    expect(dispatchRegistry.get('T-t-fly')?.status).toBe('cancelled');
+    // 落定链不被翻转（活着不砍——闭合发生在链完工之后）
+    expect(dispatchRegistry.get('T-t-fly')?.status).toBe('done');
   });
 
   it('⑤ 幂等：闭合后二次产卡 no-op（行数不增）；endCycle 二次调用 no_open_cycle', async () => {
