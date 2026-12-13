@@ -63,6 +63,6 @@
 2. **行为锁：重挂窗口随设置正向变化**——窗口内 60→30，第二跳恰在 30min 触发（把「重挂现读设置」从机制锁升为行为锁；D4 只锁了 0=关方向）。
 3. **行为锁：顺延后 natural 闭合先于下一跳**——重挂的定时器被 `endCycle` 的 disarm 取消、无迟到触发（机制分各有锁，补组合端到端锁）。
 4. **commit 双前缀**（`73df6432` 混用 `test:`+`fix:`）：不改已推历史（改写 = force-push，不值）；作为 Conventional Commits 单类型纪律记录在案，零代码动作。
-5. **顺延可见性（主项）**：defer 分支落一条 system 行并经 `pushCycleRow` 实时推送（与锚点 / 汇总卡同通道）——`eventType: 'cycle_deferred'`、body「【周期顺延】周期 #N 到点时仍有 K 条链在途，已顺延重挂看门狗——链完工后自然闭合」（≤80 字符，`SystemEventCard` 居中窄卡完整显示）。**renderer 零改动**（`sender='system'` 顶层行 → `MessageBubble` → `SystemEventCard` 既有通道）；不 steer 队长、不叫起、不询问——纯可见性记录（评审原建议的「user_note 注入队长」会让队长回话，超出可见性诉求，不取）；每次 defer 落一行（长周期多行 = 诚实的时间线记录）；落库 / 推送失败 fail-soft（warn 不中断顺延）。
+5. **顺延可见性（主项）**：defer 分支落一条 system 行并经 `pushCycleRow` 实时推送（与锚点 / 汇总卡同通道）——`eventType: 'cycle_deferred'`、body「【周期顺延】周期 #N 到点时仍有 K 条链在途，已顺延重挂看门狗——链完工后自然闭合」（≤80 字符，`SystemEventCard` 居中窄卡完整显示）。**renderer 零改动**（`sender='system'` 顶层行 → `MessageBubble` → `SystemEventCard` 既有通道）；不 steer 队长、不叫起、不询问——纯可见性记录（评审原建议的「user_note 注入队长」会让队长回话，超出可见性诉求，不取）；每次 defer 落一行（长周期多行 = 诚实的时间线记录）；落库 / 推送失败 fail-soft（warn 不中断顺延）。**已知行为（终审 Minor 1 收口）**：defer 行经 turn-reconstructor 的历史重建以 user 轮进队长后续上下文（空闲期落库行的 D18 既有通道，锚点 / 汇总卡同走）——与「不 steer」不冲突（steer 是打断当前回合，历史是下一回合被动读到）；文案纯描述不含指令，最坏影响是队长回复里顺带提一句。若日后队长回复被带偏，修法 = owner 单位 walk 按 eventType 过滤（与 receipt / handoff 的 contextJson 豁免同位）。
 
 （已实施：分支 `fix/cycle-defer-followups`，2026-12-13 合入；行为锁 ③-D8 / ③-D9 按 momo-test-rules 变异证明有牙——变异 A「重挂不读设置」红 D8+D4、变异 B「闭合不 disarm」红 D9+①，均还原后全绿。）
