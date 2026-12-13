@@ -2,12 +2,16 @@
 // context-expander：skill 展开（成功/不可用占位）+ 文件读取（内联/超大/总量/逃逸/不存在）。
 // momo-test-rules：文件系统用真实临时目录（不 mock fs）；skill 用真实 SKILL.md 文件；
 // 错误路径与空输入专项用例全覆盖（总量累计超限 / workspaceId=null / 空 context）。
-import { describe, it, expect, beforeAll, afterAll, afterEach } from 'vitest';
+import { describe, it, expect, vi, beforeAll, afterAll, afterEach } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
   expandMessageContext,
+  FOLDER_FALLBACK_TIME_BUDGET_MS,
+  FOLDER_FALLBACK_VISIT_CAP,
+  MAX_CONTEXT_FOLDERS,
+  MAX_FOLDER_MANIFEST_ENTRIES,
   MAX_IMAGE_BASE64_CHARS,
   MAX_INLINE_FILE_BYTES,
   MAX_TOTAL_INLINE_BYTES,
@@ -141,9 +145,16 @@ describe('expandMessageContext', () => {
     expect(r.skills[0]!.body).toBe('[skill 已不可用]');
   });
 
-  it('空 context 返回空结构（images/droppedImages/sessions 恒为数组）', async () => {
+  it('空 context 返回空结构（folders/images/droppedImages/sessions 恒为数组）', async () => {
     const r = await expandMessageContext(wsId, { skills: [], files: [] });
-    expect(r).toEqual({ skills: [], files: [], images: [], droppedImages: [], sessions: [] });
+    expect(r).toEqual({
+      skills: [],
+      files: [],
+      folders: [],
+      images: [],
+      droppedImages: [],
+      sessions: [],
+    });
   });
 
   // === I4 回归锁（终审修复）：合法 dotfile 不再一刀切拒绝 ===
@@ -232,7 +243,14 @@ describe('expandMessageContext', () => {
       files: [{ path: ['evil'] }],
     } as unknown as MessageContext;
     const r = await expandMessageContext(wsId, malformed);
-    expect(r).toEqual({ skills: [], files: [], images: [], droppedImages: [], sessions: [] });
+    expect(r).toEqual({
+      skills: [],
+      files: [],
+      folders: [],
+      images: [],
+      droppedImages: [],
+      sessions: [],
+    });
   });
 
   // === 多模态 Task 5：images 展开（读文件→base64；一切失败剔除进 droppedImages） ===
@@ -420,5 +438,342 @@ describe('expandMessageContext sessions（跨会话引用）', () => {
     } as unknown as MessageContext;
     const out2 = await expandMessageContext('ws1', malformed);
     expect(out2.sessions).toEqual([]);
+  });
+});
+
+// === 文件夹引用 Task 7（spec §4.4.3）：folders 目录结构清单展开（选择 1） ===
+describe('expandMessageContext folders（文件夹引用）', () => {
+  const baseCtx: MessageContext = { skills: [], files: [] };
+  let folderRoot: string;
+  let outsideDir: string;
+
+  beforeAll(() => {
+    folderRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-ctx-folders-'));
+    const wsDir = path.join(folderRoot, 'ws');
+    outsideDir = path.join(folderRoot, 'outside-secret');
+    fs.mkdirSync(wsDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(path.join(outsideDir, 'top-secret.txt'), 'do not leak');
+
+    // 工作空间根 .gitignore + 子仓祖先 .gitignore + 目标目录嵌套 .gitignore
+    fs.writeFileSync(path.join(wsDir, '.gitignore'), '*.tmp\n');
+    fs.mkdirSync(path.join(wsDir, 'backend', 'erp-order', 'src', 'main'), { recursive: true });
+    fs.mkdirSync(path.join(wsDir, 'backend', 'erp-order', 'docs'), { recursive: true });
+    fs.mkdirSync(path.join(wsDir, 'backend', 'erp-order', 'node_modules', 'pkg'), { recursive: true });
+    fs.mkdirSync(path.join(wsDir, 'backend', 'erp-order', 'target', 'classes'), { recursive: true });
+    fs.mkdirSync(path.join(wsDir, 'backend', 'erp-order', '.git'), { recursive: true });
+    fs.writeFileSync(path.join(wsDir, 'backend', '.gitignore'), '*.log\n');
+    fs.writeFileSync(path.join(wsDir, 'backend', 'erp-order', '.gitignore'), 'ignored-local.txt\n');
+
+    fs.writeFileSync(path.join(wsDir, 'backend', 'erp-order', 'pom.xml'), '<project/>');
+    fs.writeFileSync(path.join(wsDir, 'backend', 'erp-order', 'README.md'), '# erp');
+    fs.writeFileSync(path.join(wsDir, 'backend', 'erp-order', 'root-ignored.tmp'), 'tmp');
+    fs.writeFileSync(path.join(wsDir, 'backend', 'erp-order', 'ancestor-ignored.log'), 'log');
+    fs.writeFileSync(path.join(wsDir, 'backend', 'erp-order', 'ignored-local.txt'), 'local');
+    fs.writeFileSync(path.join(wsDir, 'backend', 'erp-order', 'node_modules', 'pkg', 'index.js'), '');
+    fs.writeFileSync(path.join(wsDir, 'backend', 'erp-order', 'target', 'classes', 'A.class'), '');
+    fs.writeFileSync(path.join(wsDir, 'backend', 'erp-order', '.git', 'HEAD'), 'ref');
+    fs.writeFileSync(path.join(wsDir, 'backend', 'erp-order', 'docs', 'spec.md'), '# spec');
+    fs.writeFileSync(path.join(wsDir, 'backend', 'erp-order', 'src', 'App.java'), 'class App {}');
+    fs.writeFileSync(path.join(wsDir, 'backend', 'erp-order', 'src', 'main', 'Order.java'), 'class Order {}');
+    // 内部符号链接指向工作空间外部目录：BFS 绝不可递归进入泄露 top-secret.txt
+    fs.symlinkSync(outsideDir, path.join(wsDir, 'backend', 'erp-order', 'inner-ext-link'));
+
+    // 超过 200 项的大目录（205 个文件 + 1 个子目录）
+    const hugeDir = path.join(wsDir, 'huge-module');
+    fs.mkdirSync(path.join(hugeDir, 'sub'), { recursive: true });
+    for (let i = 1; i <= 205; i++) {
+      fs.writeFileSync(path.join(hugeDir, `file-${i}.ts`), `export const n = ${i};`);
+    }
+
+    // 空目录与全忽略目录
+    fs.mkdirSync(path.join(wsDir, 'empty-dir'), { recursive: true });
+    fs.mkdirSync(path.join(wsDir, 'all-ignored'), { recursive: true });
+    fs.writeFileSync(path.join(wsDir, 'all-ignored', 'a.tmp'), 'ignored by root');
+    fs.mkdirSync(path.join(wsDir, 'all-ignored', 'node_modules'), { recursive: true });
+
+    // 普通文件、.git 目录、指向工作空间外部的顶层符号链接目录、指向工作空间根本身的符号链接、以及内部环路符号链接
+    fs.writeFileSync(path.join(wsDir, 'plain-file.txt'), 'hello');
+    fs.mkdirSync(path.join(wsDir, '.git'), { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(wsDir, 'symlink-outside-dir'));
+    fs.symlinkSync(wsDir, path.join(wsDir, 'symlink-to-root'));
+    fs.mkdirSync(path.join(wsDir, 'loop-dir'), { recursive: true });
+    fs.writeFileSync(path.join(wsDir, 'loop-dir', 'ok.txt'), 'ok');
+    fs.symlinkSync(path.join(wsDir, 'loop-dir'), path.join(wsDir, 'loop-dir', 'self-loop'));
+
+    // 多目录上限测试素材（12 个合法目录）
+    for (let i = 0; i < 12; i++) {
+      fs.mkdirSync(path.join(wsDir, `cap-dir-${i}`), { recursive: true });
+    }
+  });
+
+  afterAll(() => {
+    fs.rmSync(folderRoot, { recursive: true, force: true });
+  });
+
+  afterEach(() => {
+    setExpanderDeps({
+      skillRoots: [path.join(tmpRoot, 'skills')],
+      workspaceDir: () => path.join(tmpRoot, 'ws1'),
+    });
+  });
+
+  const useFolderWs = () => {
+    setExpanderDeps({
+      skillRoots: [path.join(tmpRoot, 'skills')],
+      workspaceDir: () => path.join(folderRoot, 'ws'),
+    });
+  };
+
+  it('常量契约锁', () => {
+    expect(MAX_CONTEXT_FOLDERS).toBe(10);
+    expect(MAX_FOLDER_MANIFEST_ENTRIES).toBe(200);
+    expect(FOLDER_FALLBACK_TIME_BUDGET_MS).toBe(500);
+    expect(FOLDER_FALLBACK_VISIT_CAP).toBe(20_000);
+  });
+
+  it('正常目录展开：排除多级 .gitignore 与构建产物，子目录带尾 /，浅层优先排序且不进入符号链接目录', async () => {
+    useFolderWs();
+    const out = await expandMessageContext('ws-folder', {
+      ...baseCtx,
+      folders: [{ path: 'backend/erp-order/' }],
+    });
+
+    expect(out.folders).toHaveLength(1);
+    const item = out.folders![0]!;
+    expect(item.path).toBe('backend/erp-order');
+    expect(item.missing).toBe(false);
+    expect(item.truncated).toBe(false);
+    // 被忽略与构建产物均排除
+    expect(item.entries.some((e) => e.includes('node_modules'))).toBe(false);
+    expect(item.entries.some((e) => e.includes('target'))).toBe(false);
+    expect(item.entries.some((e) => e.includes('.git'))).toBe(false);
+    expect(item.entries.some((e) => e.includes('root-ignored.tmp'))).toBe(false);
+    expect(item.entries.some((e) => e.includes('ancestor-ignored.log'))).toBe(false);
+    expect(item.entries.some((e) => e.includes('ignored-local.txt'))).toBe(false);
+    // 内部符号链接目录不递归，绝不泄露外部文件
+    expect(item.entries.some((e) => e.includes('top-secret.txt'))).toBe(false);
+
+    // 浅层优先（depth 0 目录 → depth 0 文件 → depth 1 目录 → depth 1 文件 → depth 2 文件）
+    expect(item.entries).toEqual([
+      'docs/',
+      'src/',
+      'inner-ext-link',
+      'pom.xml',
+      'README.md',
+      'src/main/',
+      'docs/spec.md',
+      'src/App.java',
+      'src/main/Order.java',
+    ]);
+    expect(item.totalDirs).toBe(3); // docs, src, src/main
+    expect(item.totalFiles).toBe(6); // inner-ext-link, pom.xml, README.md, docs/spec.md, src/App.java, src/main/Order.java
+  });
+
+  it('超过 200 项时截断至 200 项并置 truncated=true，总计反映完整扫描数', async () => {
+    useFolderWs();
+    const out = await expandMessageContext('ws-folder', {
+      ...baseCtx,
+      folders: [{ path: 'huge-module' }],
+    });
+    const item = out.folders![0]!;
+    expect(item.missing).toBe(false);
+    expect(item.truncated).toBe(true);
+    expect(item.entries).toHaveLength(MAX_FOLDER_MANIFEST_ENTRIES);
+    expect(item.entries[0]).toBe('sub/'); // 同层目录优先
+    expect(item.entries[1]).toBe('file-1.ts'); // 自然序：file-2 在 file-10 前
+    expect(item.entries[2]).toBe('file-2.ts');
+    expect(item.totalDirs).toBe(1);
+    expect(item.totalFiles).toBe(205);
+  });
+
+  it('空目录与全部被忽略目录返回 entries=[] 且 missing=false、truncated=false', async () => {
+    useFolderWs();
+    const out = await expandMessageContext('ws-folder', {
+      ...baseCtx,
+      folders: [{ path: 'empty-dir' }, { path: 'all-ignored' }],
+    });
+    expect(out.folders).toEqual([
+      { path: 'empty-dir', entries: [], totalFiles: 0, totalDirs: 0, truncated: false, missing: false },
+      { path: 'all-ignored', entries: [], totalFiles: 0, totalDirs: 0, truncated: false, missing: false },
+    ]);
+  });
+
+  it('安全边界（Review Focus #4）：不存在 / 普通文件 / ../ 越界 / . / ./ / 绝对路径 / 符号链接逃逸 / 指向根符号链接 / .git 一律降级 missing=true 且不抛错不泄密', async () => {
+    useFolderWs();
+    const out = await expandMessageContext('ws-folder', {
+      ...baseCtx,
+      folders: [
+        { path: 'not-exist-dir' },
+        { path: 'plain-file.txt' },
+        { path: '../outside-secret' },
+        { path: '/etc' },
+        { path: '.' },
+        { path: '..' },
+        { path: 'symlink-outside-dir' },
+        { path: 'symlink-to-root' },
+        { path: '.git' },
+      ],
+    });
+    expect(out.folders).toHaveLength(9);
+    for (const f of out.folders!) {
+      expect(f.missing, f.path).toBe(true);
+      expect(f.entries, f.path).toEqual([]);
+      expect(f.totalFiles, f.path).toBe(0);
+      expect(f.totalDirs, f.path).toBe(0);
+      expect(f.truncated, f.path).toBe(false);
+    }
+
+    // 单独验证 './' 与 '' 同样降级 missing=true（避免被同批次 '.' 去重掩盖）
+    const outSlash = await expandMessageContext('ws-folder', {
+      ...baseCtx,
+      folders: [{ path: './' }, { path: '' }],
+    });
+    expect(outSlash.folders).toEqual([
+      { path: '.', entries: [], totalFiles: 0, totalDirs: 0, truncated: false, missing: true },
+      { path: '', entries: [], totalFiles: 0, totalDirs: 0, truncated: false, missing: true },
+    ]);
+
+    // 内部目录含指向自身的符号链接环：BFS 不跟随 symlink 目录，有限结束且正常列出其余文件
+    const outLoop = await expandMessageContext('ws-folder', {
+      ...baseCtx,
+      folders: [{ path: 'loop-dir' }],
+    });
+    expect(outLoop.folders).toEqual([
+      {
+        path: 'loop-dir',
+        entries: ['ok.txt', 'self-loop'],
+        totalFiles: 2,
+        totalDirs: 0,
+        truncated: false,
+        missing: false,
+      },
+    ]);
+  });
+
+  it('workspaceId=null / workspaceDir 抛错 / 畸形元素均不抛错', async () => {
+    const outNull = await expandMessageContext(null, {
+      ...baseCtx,
+      folders: [{ path: 'backend/erp-order' }],
+    });
+    expect(outNull.folders).toEqual([
+      { path: 'backend/erp-order', entries: [], totalFiles: 0, totalDirs: 0, truncated: false, missing: true },
+    ]);
+
+    setExpanderDeps({
+      skillRoots: [path.join(tmpRoot, 'skills')],
+      workspaceDir: () => {
+        throw new Error('db crashed');
+      },
+    });
+    const outErr = await expandMessageContext('ws-folder', {
+      ...baseCtx,
+      folders: [{ path: 'backend/erp-order' }],
+    });
+    expect(outErr.folders?.[0]?.missing).toBe(true);
+
+    useFolderWs();
+    const outMalformed = await expandMessageContext('ws-folder', {
+      ...baseCtx,
+      folders: [123, null, {}, { path: ['bad'] }, { path: 'empty-dir' }],
+    } as unknown as MessageContext);
+    expect(outMalformed.folders).toEqual([
+      { path: 'empty-dir', entries: [], totalFiles: 0, totalDirs: 0, truncated: false, missing: false },
+    ]);
+  });
+
+  it('去重（含尾斜杠等价）与上限截断至 10 个文件夹', async () => {
+    useFolderWs();
+    const folders = [
+      { path: 'cap-dir-0/' },
+      { path: 'cap-dir-0' },
+      ...Array.from({ length: 12 }, (_, i) => ({ path: `cap-dir-${i}` })),
+    ];
+    const out = await expandMessageContext('ws-folder', { ...baseCtx, folders });
+    expect(out.folders).toHaveLength(MAX_CONTEXT_FOLDERS);
+    expect(out.folders!.map((f) => f.path)).toEqual(
+      Array.from({ length: 10 }, (_, i) => `cap-dir-${i}`),
+    );
+  });
+
+  it('快路径：合法目录优先使用 listFolderManifest；返回 null 或抛错时降级磁盘 BFS；非法/非目录绝不调用快路径', async () => {
+    const fastSpy = vi.fn(async (_wsId: string, rel: string, max: number) => {
+      if (rel === 'backend/erp-order') {
+        expect(max).toBe(MAX_FOLDER_MANIFEST_ENTRIES);
+        return {
+          entries: ['fast-dir/', 'fast-file.ts'],
+          totalFiles: 1,
+          totalDirs: 1,
+          truncated: false,
+        };
+      }
+      if (rel === 'empty-dir') {
+        throw new Error('worker ipc broken');
+      }
+      return null;
+    });
+
+    setExpanderDeps({
+      skillRoots: [path.join(tmpRoot, 'skills')],
+      workspaceDir: () => path.join(folderRoot, 'ws'),
+      listFolderManifest: fastSpy,
+    });
+
+    const out = await expandMessageContext('ws-folder', {
+      ...baseCtx,
+      folders: [
+        { path: 'backend/erp-order/' },
+        { path: 'empty-dir' },
+        { path: 'loop-dir' },
+        { path: 'not-exist-dir' },
+        { path: 'plain-file.txt' },
+        { path: 'symlink-outside-dir' },
+        { path: '../outside-secret' },
+      ],
+    });
+
+    // 1. 合法目录命中快路径
+    expect(out.folders![0]).toEqual({
+      path: 'backend/erp-order',
+      entries: ['fast-dir/', 'fast-file.ts'],
+      totalFiles: 1,
+      totalDirs: 1,
+      truncated: false,
+      missing: false,
+    });
+    // 2. 快路径抛错时降级磁盘 BFS 仍成功返回
+    expect(out.folders![1]).toEqual({
+      path: 'empty-dir',
+      entries: [],
+      totalFiles: 0,
+      totalDirs: 0,
+      truncated: false,
+      missing: false,
+    });
+    // 3. 快路径返回 null（索引未就绪）时降级磁盘 BFS 返回真实磁盘内容
+    expect(out.folders![2]).toEqual({
+      path: 'loop-dir',
+      entries: ['ok.txt', 'self-loop'],
+      totalFiles: 2,
+      totalDirs: 0,
+      truncated: false,
+      missing: false,
+    });
+    // 4. 非法 / 不存在 / 文件 / 符号链接逃逸路径在 stat 核验前拦截，绝不触达过期索引快路径
+    expect(out.folders!.slice(3).every((f) => f.missing)).toBe(true);
+    expect(fastSpy).toHaveBeenCalledTimes(3);
+    expect(fastSpy).toHaveBeenNthCalledWith(1, 'ws-folder', 'backend/erp-order', MAX_FOLDER_MANIFEST_ENTRIES);
+    expect(fastSpy).toHaveBeenNthCalledWith(2, 'ws-folder', 'empty-dir', MAX_FOLDER_MANIFEST_ENTRIES);
+    expect(fastSpy).toHaveBeenNthCalledWith(3, 'ws-folder', 'loop-dir', MAX_FOLDER_MANIFEST_ENTRIES);
+  });
+
+  it('存量无 folders 的 MessageContext 返回 folders=[] 且 skills/files 契约不变', async () => {
+    const r = await expandMessageContext(wsId, {
+      skills: [{ slug: 'demo', name: '演示技能' }],
+      files: [{ path: 'a.ts' }],
+    });
+    expect(r.folders).toEqual([]);
+    expect(r.skills[0]!.body).toContain('技能正文。');
+    expect(r.files[0]!.content).toBe('export const a = 1;');
   });
 });

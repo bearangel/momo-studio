@@ -634,6 +634,94 @@ describe('sanitizeMessageContext sessions（跨会话引用）', () => {
   });
 });
 
+describe('sanitizeMessageContext folders（文件夹引用）', () => {
+  it('合法 folders 保留并剥除首尾空白与尾斜杠', () => {
+    const out = sanitizeMessageContext({
+      skills: [],
+      files: [],
+      folders: [
+        { path: 'backend/erp-order' },
+        { path: 'docs/specs/' },
+        { path: '  frontend/src///  ' },
+      ],
+    });
+    expect(out?.folders).toEqual([
+      { path: 'backend/erp-order' },
+      { path: 'docs/specs' },
+      { path: 'frontend/src' },
+    ]);
+  });
+
+  it('剔除空串 / 纯空白 / `.` / `./` / 根斜杠 / 非对象 / path 非字符串元素，保留合法项', () => {
+    const out = sanitizeMessageContext({
+      skills: [],
+      files: [],
+      folders: [
+        { path: '' },
+        { path: '   ' },
+        { path: '/' },
+        { path: '///' },
+        { path: '.' },
+        { path: './' },
+        { path: 123 },
+        {},
+        null,
+        'backend',
+        42,
+        { path: 'valid/dir/' },
+      ],
+    });
+    expect(out?.folders).toEqual([{ path: 'valid/dir' }]);
+  });
+
+  it('超过 10 个合法 folders 时上限截断至 10', () => {
+    const folders = Array.from({ length: 12 }, (_, i) => ({ path: `dir-${i}/` }));
+    const out = sanitizeMessageContext({ skills: [], files: [], folders });
+    expect(out?.folders).toHaveLength(10);
+    expect(out?.folders?.[0]).toEqual({ path: 'dir-0' });
+    expect(out?.folders?.[9]).toEqual({ path: 'dir-9' });
+  });
+
+  it('folders 非数组 → 字段剔除且不连累 skills/files（spread 透传陷阱回归锁）', () => {
+    const out = sanitizeMessageContext({
+      skills: [{ slug: 's', name: 'n' }],
+      files: [{ path: 'a.ts' }],
+      folders: 'garbage',
+    });
+    expect(out?.folders).toBeUndefined();
+    expect(out).toEqual({
+      skills: [{ slug: 's', name: 'n' }],
+      files: [{ path: 'a.ts' }],
+    });
+
+    const outNum = sanitizeMessageContext({ skills: [], files: [], folders: 42 });
+    expect(outNum).toEqual({ skills: [], files: [] });
+  });
+
+  it('缺省 folders → 不产生字段（旧载荷形状不变）', () => {
+    const out = sanitizeMessageContext({ skills: [], files: [] });
+    expect(out).toEqual({ skills: [], files: [] });
+  });
+
+  it('session:send handler 透传清洗后的 folders 到 sendUserMessage', async () => {
+    await ipcHandlers.get('session:send')!({} as never, 'sess-1', '', undefined, {
+      skills: [],
+      files: [],
+      folders: [{ path: 'backend/erp-order/' }, { path: '.' }, null],
+    });
+    expect(sessionServiceMocks.sendUserMessage).toHaveBeenCalledWith({
+      sessionId: 'sess-1',
+      body: '',
+      mentionedInstanceIds: undefined,
+      context: {
+        skills: [],
+        files: [],
+        folders: [{ path: 'backend/erp-order' }],
+      },
+    });
+  });
+});
+
 describe('session:getMessages handler', () => {
   it('返回 messages + 每条消息的 eventsByMessage（最近窗口走批量全量查询）', async () => {
     messagesRepoMocks.listRecentMessagesBySession.mockReturnValueOnce([msgRow]);

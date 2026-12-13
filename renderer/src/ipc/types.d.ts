@@ -1012,6 +1012,11 @@ export interface FileContextItem {
   path: string;
 }
 
+/** 输入框上下文项——workspace 文件夹路径引用（相对路径，'/' 分隔，无尾斜杠） */
+export interface FolderContextItem {
+  path: string;
+}
+
 /** 输入框上下文项——图片（多模态 spec 2026-09-26 §6：粘贴/拖入落盘产物或 @ 菜单图片文件） */
 export interface ImageContextItem {
   /** workspace 相对路径（asset:saveImage 的 `.momo/assets/<hash>.<ext>` 或 @ 菜单文件） */
@@ -1036,6 +1041,8 @@ export interface SessionContextItem {
 export interface MessageContext {
   skills: SkillContextItem[];
   files: FileContextItem[];
+  /** 文件夹引用（可选：旧消息 / 无引用缺省 = 无；目录清单 + 工具聚焦指引） */
+  folders?: FolderContextItem[];
   /** 图片引用（可选：旧消息 / 无图消息缺省 = 无图，全链路按缺省兼容）；单条消息上限 6 张（renderer 拦截 + sanitize 双层） */
   images?: ImageContextItem[];
   /** 会话引用（可选：旧消息 / 无引用缺省 = 无；指针级，内容由 read_session 按需读） */
