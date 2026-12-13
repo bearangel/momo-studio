@@ -179,4 +179,11 @@ Expected: `tag_name === 'v2.1.0-alpha.95'`、`prerelease === true`、`draft === 
 
 ## 执行期修订
 
-（执行台账见 `.superpowers/sdd/2026-12-12-ci-packaging/progress.md`，收尾时回填）
+（以下为执行期裁定与修订，均以台账 `.superpowers/sdd/2026-12-12-ci-packaging/progress.md` 为准）
+
+1. **Task 3 提交前缀 `ci:` → `fix:`**——AGENTS.md 白名单六种不含 `ci:`（preflight 裁定）。
+2. **版本断言挪位（评审 Minor → 裁定采纳，commit bbdc4c60）**——断言从 release job 首步挪入 typecheck 前置 job（step 级 `if: startsWith(github.ref, 'refs/tags/v')` 门控），release job 去掉 checkout；脏 tag 的拦截点提前到三平台构建之前。设计 §5.2 / 附录 A（Q5）同步修订。
+3. **install 显式 `--frozen-lockfile`（评审 Minor → 裁定采纳，commit bbdc4c60）**——四处 `pnpm install` 加 flag，对齐 checks.yml 字面；不依赖 pnpm 跨版本 CI 默认（pnpm 12 已移除该默认）。
+4. **rebuild 步骤形态修正（Build #31 windows job 实证，commit 662e3970）**——`cd electron && npx electron-rebuild …` 在 Windows pwsh 下解析不了 pnpm bin（Cannot find module '@electron/rebuild/lib/cli.js'）；三平台统一为 checks.yml 逐字形态 `working-directory: electron` + `pnpm exec electron-rebuild -f -o better-sqlite3,keytar`。
+5. **package-linux 补 Electron 按需下载自愈（Build #31 linux job 实证，commit ca8d9c88）**——pnpm install 三平台都不执行 electron 的 postinstall（renderer noop 有日志、electron 无），electronDist 缺失即死；对齐 package-mac 的 `requireFromElectron('electron')` 自愈（electron index.js 内置 install.js 补跑）。这是 Task 1 brief 的缺陷：步骤序列漏了 mac 的「确保 Electron 二进制」块。
+6. **Task 5 执行记录**——main 快进合并（`331f3e08..662e3970`，origin/main 未前进、无冲突）；Checks #14 在 main 全绿后打 tag `v2.1.0-alpha.95` 实测 Release 路径（终审裁定：tag 必须钉在 662e3970 谱系上，不得从本机未推送的 main 分叉头打）；终审 7 条挂账 6 条 parked-ok、1 条已被 662e3970 解决。

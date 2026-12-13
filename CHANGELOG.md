@@ -6,6 +6,22 @@
 > 特性分组账本，不是发布史；研发期产品版本停在 `2.1.0-alpha.N`，发正式版才定终号。策略全文见
 > `docs/dev/release.md`「研发期版本号策略」。上一正式版：**v2.0.0**。
 
+## [未发布] — CI 三平台安装包构建（build.yml 重写 + package-linux）
+
+依据 spec `docs/specs/2026-12-12-ci-packaging-design.md`（附录 A 独立评审裁定）与 `docs/plans/2026-12-12-ci-packaging.md`。分支 `feat/ci-packaging`（基线 `main@331f3e08`，最终代码 `662e3970`）。**本批未动版本号（基建类，三处 `package.json` 仍为 `2.1.0-alpha.95`）。**背景：Build workflow 自 2026-07 创建以来 30 连败、Release 列表为空——CI 从未产出过安装包；两个已记录的 electron-builder 陷阱（`--` 传参失效、npmRebuild 扫全 workspace 触发 canvas 编译失败）都在老 build.yml 里。
+
+### 改动
+
+- **`electron/scripts/package-linux.mjs`（新增）**：Linux 标准化打包脚本，对等 `package-win.mjs` 的 G1–G4 门禁（复用 `lib/package-mac-core.mjs` 平台无关判定），打包走编程式 `build()`（`npmRebuild` 显式 `false` + 显式 `electronDist`——两个 electron-builder 陷阱在源头不存在）；**Electron 二进制按需下载自愈**（`requireFromElectron('electron')`，对齐 package-mac——pnpm install 不执行 electron postinstall 是三平台实证的怪癖，靠 require 触发 index.js 内置的 install.js 补跑）；`pnpm package:linux` 入口
+- **`build.yml` 重写**：job 图 = typecheck 前置（tag push 时先跑「tag == package.json 版本」fail-fast 断言）→ 三平台打包（全部调标准化脚本，CI 零裸 electron-builder 调用；rebuild 步骤对齐 checks.yml 的 `working-directory + pnpm exec` 形态——`npx` 形态在 Windows pwsh 下解析不了 pnpm bin，Build #31 实证）→ release（仅 `v*` 标签触发；`prerelease` 按 tag 含 `-` 自动识别，alpha 号不会误发正式版）
+- **AGENTS.md**：`electron-rebuild -f -w` 旧写法两处修正为 `-f -o`（@electron/rebuild 4.2.0 里 `-w` 是 extraModules 不限范围，`-o` 才是 onlyModules——附录 A Q1）
+
+### 验证
+
+- Build #31（第一轮）：mac ✅ / win ❌（npx 形态）/ linux ❌（缺下载自愈）→ 两笔修复
+- **Build #32（第二轮）：三平台全绿**——typecheck 32s / mac dmg 3m50s / win exe 5m13s / linux AppImage+deb 4m41s；GitHub 历史上第一次 CI 产出安装包
+- 挂账（终审 parked-ok）：产物过滤子串匹配、removeDefaultApp 未移植、G2 基准读得晚、无架构守卫（CI 恒 x64）——详见 `.superpowers/sdd/2026-12-12-ci-packaging/progress.md`
+
 ## [未发布] — agent 唤醒可靠性（补账）+ 版本号 alpha.95
 
 `2.1.0-alpha.95`。alpha.94 之后 73 个提交：Windows 进程归属与回收（账本见上方小节）、agent 唤醒可靠性、`process_keep` 幂等修复。唤醒可靠性此前只有提交没有账本，本条目补齐。

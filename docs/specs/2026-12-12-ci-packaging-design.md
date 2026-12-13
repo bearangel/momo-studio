@@ -66,7 +66,7 @@ typecheck（轻量前置，ubuntu，tag push 时先跑版本断言 + pnpm typech
 
 ```
 checkout → pnpm/action-setup → setup-node 24   # action 顺序对齐 checks.yml（其头注释有说明）
-→ pnpm install
+→ pnpm install --frozen-lockfile
 → electron-rebuild -f -o better-sqlite3,keytar  # ABI 统一后仍需；-o 才是 onlyModules（见附录 A Q1）
 → pnpm --filter ./electron package:<mac|win|linux>   # 脚本自带构建+打包+门禁
 → upload-artifact（产物路径见下）

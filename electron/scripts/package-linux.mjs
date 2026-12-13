@@ -28,6 +28,10 @@
 //   electron 的 postinstall（CI 实证，Build #31），mac 脚本在解析 electronDist 前
 //   require('electron')，electron 包的 index.js 发现 path.txt / dist 缺失会自动跑
 //   install.js 按需下载自愈——本脚本第 3 步同款，缺这步 electronDist 必空。
+//   mac 的 afterPack: removeDefaultApp（清掉包内惰性的 default_app.asar）未移植——
+//   electron-builder 对 Linux target 不做该清理（app-builder-lib 无此代码路径，终审
+//   grep 实证），AppImage/deb 会带 ~亚 MB 惰性死重（app.asar 优先加载，零功能影响）；
+//   「与 mac 的差异」之一，终审裁定 parked-ok（2026-12-13）。
 //
 // 已知限制：
 //   G5（包内原生模块真实加载，mac 独有）暂缺——对等 win 口径；linux-unpacked 里的原生
