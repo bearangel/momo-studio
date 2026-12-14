@@ -450,9 +450,14 @@ describe('streamIdleTimeoutSec 校验、三态 CRUD 与双读侧解析', () => {
     expect(cleared.streamIdleTimeoutSec).toBeNull();
     expect(getProvider(p.id)?.streamIdleTimeoutSec).toBeNull();
 
-    // 0：写入不限制
+    // 0：写入不限制，随后仅修改其他字段（streamIdleTimeoutSec 缺省）仍保留 falsy 0，不清回 null
     const unlimited = await updateProvider({ id: p.id, streamIdleTimeoutSec: 0 });
     expect(unlimited.streamIdleTimeoutSec).toBe(0);
+    expect(getProvider(p.id)?.streamIdleTimeoutSec).toBe(0);
+
+    const renamedZero = await updateProvider({ id: p.id, name: '零值新名' });
+    expect(renamedZero.name).toBe('零值新名');
+    expect(renamedZero.streamIdleTimeoutSec).toBe(0);
     expect(getProvider(p.id)?.streamIdleTimeoutSec).toBe(0);
 
     // 非法值在原值 0 时拒绝，库内仍为 0
@@ -465,7 +470,19 @@ describe('streamIdleTimeoutSec 校验、三态 CRUD 与双读侧解析', () => {
     expect(resolveStreamIdleTimeoutMsOverride(30)).toBe(30_000);
     expect(resolveStreamIdleTimeoutMsOverride(3600)).toBe(3_600_000);
 
-    for (const fallback of [null, undefined, -10, 5, 29, 3601, 9999, 30.5, Number.NaN]) {
+    for (const fallback of [
+      null,
+      undefined,
+      -10,
+      5,
+      29,
+      3601,
+      9999,
+      30.5,
+      Number.NaN,
+      '600' as unknown as number,
+      '0' as unknown as number,
+    ]) {
       expect(resolveStreamIdleTimeoutMsOverride(fallback)).toBeUndefined();
     }
   });
@@ -474,7 +491,20 @@ describe('streamIdleTimeoutSec 校验、三态 CRUD 与双读侧解析', () => {
     expect(resolveBoundedStreamIdleTimeoutMsOverride(30)).toBe(30_000);
     expect(resolveBoundedStreamIdleTimeoutMsOverride(3600)).toBe(3_600_000);
 
-    for (const fallback of [0, null, undefined, -10, 5, 29, 3601, 9999, 30.5, Number.NaN]) {
+    for (const fallback of [
+      0,
+      null,
+      undefined,
+      -10,
+      5,
+      29,
+      3601,
+      9999,
+      30.5,
+      Number.NaN,
+      '600' as unknown as number,
+      '0' as unknown as number,
+    ]) {
       expect(resolveBoundedStreamIdleTimeoutMsOverride(fallback)).toBeUndefined();
     }
   });

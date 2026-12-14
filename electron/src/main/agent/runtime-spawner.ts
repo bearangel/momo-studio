@@ -319,7 +319,7 @@ export async function spawnForAgent(opts: SpawnOpts): Promise<SpawnedRuntime> {
     try {
       child.send(payload);
     } catch {
-      // 通道已关闭，无法回写——子进程 10s 超时兜底
+      // 通道已关闭，无法回写——子进程 30s 超时兜底
     }
   };
 

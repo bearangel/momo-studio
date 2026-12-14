@@ -160,8 +160,19 @@ function useBlurNumericField(options: {
   const [raw, setRaw] = useState(() => formatStored(stored));
   const [error, setError] = useState<string | null>(null);
   const saving = useRef(false);
+  const editSeq = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    // React 18 StrictMode 会双重执行 effect/cleanup，挂载体显式置回 true
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const handleChange = (value: string): void => {
+    editSeq.current += 1;
     setRaw(value);
     setError(null);
   };
@@ -169,17 +180,26 @@ function useBlurNumericField(options: {
   const handleSave = async (): Promise<void> => {
     if (saving.current) return;
     const next = parse(raw);
-    if (next === stored) return; // 值没变不提交
+    if (next === stored) {
+      // 同值短路：先把多余空白等未规整输入还原为规范显示，再跳过 IPC
+      setRaw(formatStored(stored));
+      return;
+    }
     saving.current = true;
+    const seq = editSeq.current;
     try {
       await onCommit(next);
-      setRaw(formatStored(next));
-      setError(null);
+      if (mountedRef.current && editSeq.current === seq) {
+        setRaw(formatStored(next));
+        setError(null);
+      }
     } catch (err) {
-      // 没存上：输入框回到库里的值
-      setRaw(formatStored(stored));
-      if (isValidationError(err)) setError(validationErrorText);
-      else alert(`保存失败：${err instanceof Error ? err.message : String(err)}`);
+      if (mountedRef.current && editSeq.current === seq) {
+        // 没存上：输入框回到库里的值
+        setRaw(formatStored(stored));
+        if (isValidationError(err)) setError(validationErrorText);
+        else alert(`保存失败：${err instanceof Error ? err.message : String(err)}`);
+      }
     } finally {
       saving.current = false;
     }

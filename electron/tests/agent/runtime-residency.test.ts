@@ -426,8 +426,8 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
   // 修复前缺陷：watchdog 只按入站 IPC 判活跃——长回合（长 bash / 长 LLM，无
   // steer/回执/op 入站）自 task-config 起入站为零，回合墙钟 >15min 即被
   // exit(0) 击杀健康回合（父进程存活时 safetyTimer 未武装，无兜底）。
-  // 修复后：task-config 回合入口 disarm；回合收尾转 standby（sendTaskEndFlushed）
-  // arm；standby 段 15min 自杀兜底不变（防孤儿语义不弱化）。
+  // 修复后：task-config 回合入口递增活跃计数并 disarm；所有并发活跃回合退出
+  // （runTaskChatLoop finally 计数归零边沿）才重新 arm；standby 段 15min 自杀兜底不变（防孤儿语义不弱化）。
   // 构造：runTaskChatLoop 直调（runtime-task-driven.test.ts 同款 mock 面）+
   // 可注入时钟的 createStandbyWatchdog（review 建议：WarmPool setResidentIdleMs
   // 先例）。嵌套本 describe 共享 setupDb（runChatLoop 的会话重建触 DB）。
@@ -604,8 +604,9 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
       __setActiveStandbyWatchdogForTest(watchdog);
       __setMemoryProviderForTest(watchdogMemoryProvider);
       watchdog.arm();
+      let releaseA: (() => void) | undefined;
+      let roundA: Promise<void> | undefined;
       try {
-        let releaseA!: () => void;
         const hangA = new Promise<void>((resolve) => {
           releaseA = resolve;
         });
@@ -631,7 +632,7 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
           });
 
         // 回合 A 启动并进入慢流挂起态
-        const roundA = runTaskChatLoop(
+        roundA = runTaskChatLoop(
           {
             type: 'task-config',
             taskId: 'task-watchdog-a',
@@ -664,12 +665,15 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
         expect(exits).toEqual([]);
 
         // 待回合 A 也结束 → 引用计数归零重新武装 → 快进超阈值正常触发 exit(0)
-        releaseA();
+        releaseA?.();
         await roundA;
         clockNow += 2_000;
         await sleepMs(50);
         expect(exits).toEqual([0]);
       } finally {
+        releaseA?.();
+        await roundA?.catch(() => {});
+        vi.mocked(createLLMProvider).mockReset();
         __setActiveStandbyWatchdogForTest(null);
         watchdog.disarm();
         __resetMemoryProviderForTest();
@@ -716,8 +720,9 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
       __setActiveStandbyWatchdogForTest(watchdog);
       __setMemoryProviderForTest(watchdogMemoryProvider);
       watchdog.arm();
+      let releaseA: (() => void) | undefined;
+      let roundA: Promise<void> | undefined;
       try {
-        let releaseA!: () => void;
         const hangA = new Promise<void>((resolve) => {
           releaseA = resolve;
         });
@@ -744,7 +749,7 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
           });
 
         // 回合 A 启动并进入挂起态
-        const roundA = runTaskChatLoop(
+        roundA = runTaskChatLoop(
           {
             type: 'task-config',
             taskId: 'task-watchdog-err-a',
@@ -778,12 +783,15 @@ describe('runtime 任务期常驻（spec §4.1）', () => {
         expect(exits).toEqual([]);
 
         // 随后回合 A 正常结束：引用计数准确归零（未因回合 B 早退而泄漏），重新武装并超阈值退出
-        releaseA();
+        releaseA?.();
         await roundA;
         clockNow += 2_000;
         await sleepMs(50);
         expect(exits).toEqual([0]);
       } finally {
+        releaseA?.();
+        await roundA?.catch(() => {});
+        vi.mocked(createLLMProvider).mockReset();
         __setActiveStandbyWatchdogForTest(null);
         watchdog.disarm();
         __resetMemoryProviderForTest();

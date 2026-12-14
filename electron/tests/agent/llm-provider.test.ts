@@ -1188,6 +1188,58 @@ describe('流空闲看门狗（D2）', () => {
       vi.useRealTimers();
     }
   });
+
+  it('SSE 读循环同拍竞争（OpenAI）：看门狗超时与 caller abort 同拍触发 → catch 兜底以 AbortError 退出而非 StreamIdleTimeout', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', vi.fn(async () => deadSseResponse()));
+    try {
+      const abortCtrl = new AbortController();
+      const provider = createLLMProvider({ provider: 'openai', model: 'test-m' }, 'k', {
+        streamIdleTimeoutMs: 30_000,
+      });
+      const iter = provider.chatStream([{ role: 'user', content: 'hi' }], undefined, abortCtrl.signal);
+      const { promise, isSettled } = consumeStream(iter);
+
+      // 推进至 29s：响应头早已就绪，读循环挂起在 Promise.race([reader.read(), abort, idle])
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(isSettled()).toBe(false);
+      expect(vi.getTimerCount()).toBe(1);
+
+      const expectAbort = expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+      // 同步推进 1s 先让 idle.promise reject(StreamIdleTimeout)，同一拍微任务排空前立刻 abort →
+      // Promise.race 以 StreamIdleTimeout 落入 catch，由 signal.aborted 兜底转为 AbortError
+      vi.advanceTimersByTime(1_000);
+      abortCtrl.abort();
+      await expectAbort;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('SSE 读循环同拍竞争（Anthropic）：看门狗超时与 caller abort 同拍触发 → catch 兜底以 AbortError 退出而非 StreamIdleTimeout', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', vi.fn(async () => deadSseResponse()));
+    try {
+      const abortCtrl = new AbortController();
+      const provider = createLLMProvider({ provider: 'anthropic', model: 'claude-test' }, 'k', {
+        streamIdleTimeoutMs: 30_000,
+      });
+      const iter = provider.chatStream([{ role: 'user', content: 'hi' }], undefined, abortCtrl.signal);
+      const { promise, isSettled } = consumeStream(iter);
+
+      // 推进至 29s：响应头早已就绪，读循环挂起在 Promise.race([reader.read(), abort, idle])
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(isSettled()).toBe(false);
+      expect(vi.getTimerCount()).toBe(1);
+
+      const expectAbort = expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+      vi.advanceTimersByTime(1_000);
+      abortCtrl.abort();
+      await expectAbort;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
 
 // === Oracle MUST FIX 回归锁（2026-10-31 终审）：chat() 的 signal 必须真透传 fetch ===

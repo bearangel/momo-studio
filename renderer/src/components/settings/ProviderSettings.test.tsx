@@ -545,21 +545,24 @@ describe('ProviderSettings 流空闲超时（秒）', () => {
     expect(update).toHaveBeenCalledTimes(1);
   });
 
-  it('值未变失焦不发 IPC（原值不变 / 首尾空白后同值 / 存量 null 时输入纯空白）', async () => {
+  it('值未变失焦不发 IPC 且规整显示（原值不变 / 首尾空白后同值）', async () => {
     givenStoredTimeout(1800);
     const input = await mountAndGetTimeoutInput();
     fireEvent.blur(input);
+    expect(input.value).toBe('1800');
     fireEvent.change(input, { target: { value: ' 1800 ' } });
     fireEvent.blur(input);
+    expect(input.value).toBe('1800');
     await act(async () => { await Promise.resolve(); });
     expect(update).not.toHaveBeenCalled();
   });
 
-  it('存量 null 时输入纯空白失焦不发 IPC', async () => {
+  it('存量 null 时输入纯空白失焦不发 IPC 且还原为空串以显示默认占位', async () => {
     givenStoredTimeout(null);
     const input = await mountAndGetTimeoutInput();
     fireEvent.change(input, { target: { value: '   ' } });
     fireEvent.blur(input);
+    expect(input.value).toBe('');
     await act(async () => { await Promise.resolve(); });
     expect(update).not.toHaveBeenCalled();
   });
@@ -578,9 +581,65 @@ describe('ProviderSettings 流空闲超时（秒）', () => {
     expect(update).toHaveBeenCalledTimes(1);
     expect(update).toHaveBeenCalledWith({ id: 'p1', streamIdleTimeoutSec: 900 });
 
+    givenStoredTimeout(900);
     resolveUpdate({ ...PROVIDERS[0]!, streamIdleTimeoutSec: 900 });
-    await act(async () => { await Promise.resolve(); });
+    await waitFor(() => expect(useProviderStore.getState().providers[0]?.streamIdleTimeoutSec).toBe(900));
     expect(update).toHaveBeenCalledTimes(1);
+  });
+
+  it('异步保存竞态：在途期间用户继续输入新草稿，旧保存返回不覆盖新草稿且不锁死后续提交', async () => {
+    let resolveFirst!: (value: ModelProvider) => void;
+    update.mockImplementationOnce(() => new Promise<ModelProvider>((resolve) => { resolveFirst = resolve; }));
+    givenStoredTimeout(1800);
+    const input = await mountAndGetTimeoutInput();
+
+    // 发起 1800 → 900 保存，保持 IPC 在途
+    fireEvent.change(input, { target: { value: '900' } });
+    fireEvent.blur(input);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith({ id: 'p1', streamIdleTimeoutSec: 900 });
+
+    // 旧保存未返回前，用户继续输入新草稿 '1200'
+    fireEvent.change(input, { target: { value: '1200' } });
+    expect(input.value).toBe('1200');
+
+    // 旧保存返回：store 刷新为 900、finally 释放 saving 锁，但输入框保留用户新草稿 '1200'
+    givenStoredTimeout(900);
+    resolveFirst({ ...PROVIDERS[0]!, streamIdleTimeoutSec: 900 });
+    await waitFor(() => expect(useProviderStore.getState().providers[0]?.streamIdleTimeoutSec).toBe(900));
+    expect(input.value).toBe('1200');
+
+    // saving 锁已释放，再次失焦可正常提交 '1200'
+    givenStoredTimeout(1200);
+    fireEvent.blur(input);
+    await waitFor(() => expect(update).toHaveBeenCalledWith({ id: 'p1', streamIdleTimeoutSec: 1200 }));
+    expect(update).toHaveBeenCalledTimes(2);
+  });
+
+  it('异步保存未返回前组件卸载：后续失败不弹 alert', async () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    let rejectUpdate!: (reason?: unknown) => void;
+    update.mockImplementationOnce(() => new Promise<ModelProvider>((_, reject) => { rejectUpdate = reject; }));
+    givenStoredTimeout(1800);
+    try {
+      const { unmount } = render(<ProviderSettings />);
+      await waitFor(() => expect((screen.getByLabelText('名称') as HTMLInputElement).value).toBe('P1'));
+      const input = screen.getByLabelText('流空闲超时（秒）') as HTMLInputElement;
+
+      fireEvent.change(input, { target: { value: '900' } });
+      fireEvent.blur(input);
+      expect(update).toHaveBeenCalledTimes(1);
+
+      unmount();
+      rejectUpdate(new Error('供应商不存在: p1'));
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(alertSpy).not.toHaveBeenCalled();
+    } finally {
+      alertSpy.mockRestore();
+    }
   });
 
   it('输入法组字中按 Enter 不触发失焦提交', async () => {
