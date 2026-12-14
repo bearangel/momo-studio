@@ -10,6 +10,9 @@ import {
   setDefaultProvider, getProvider, markProviderVerified,
   listProviderModels, upsertProviderModel, parseMaxConcurrency, resolveModelKind,
   setProviderModelKind,
+  DEFAULT_STREAM_IDLE_TIMEOUT_SEC, MIN_STREAM_IDLE_TIMEOUT_SEC, MAX_STREAM_IDLE_TIMEOUT_SEC,
+  STREAM_IDLE_TIMEOUT_ERROR_TEXT, parseStreamIdleTimeoutSec,
+  resolveStreamIdleTimeoutMsOverride, resolveBoundedStreamIdleTimeoutMsOverride,
 } from '../../src/main/agent/provider-crud';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-provider-test-${Date.now()}`);
@@ -348,5 +351,131 @@ describe('provider-crud kind 写通道（migration 092）', () => {
       upsertProviderModel(p.id, 'm-bad-hint', true, null, { kind: 'audio' as never }),
     ).toThrow(/模型用途类别/);
     expect(kindColumn(p.id, 'm-bad-hint')).toBeUndefined();
+  });
+});
+
+// ─── 供应商流空闲超时（migration 096，spec docs/specs/2026-12-14-provider-stream-idle-timeout-design.md §4.2）───
+// 校验单点 parseStreamIdleTimeoutSec + create/update 三态 + 双读侧安全解析（含数据库越界脏值防御）。
+describe('streamIdleTimeoutSec 校验、三态 CRUD 与双读侧解析', () => {
+  const base = {
+    name: '超时配置供应商',
+    baseUrl: 'https://open.bigmodel.cn/api/coding/paas/v4',
+    apiKey: 'sk-timeout',
+    platform: 'openai' as const,
+  };
+
+  function expectExactTimeoutError(fn: () => unknown): void {
+    let caught: unknown;
+    try {
+      fn();
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toBe(STREAM_IDLE_TIMEOUT_ERROR_TEXT);
+  }
+
+  async function expectExactTimeoutReject(promise: Promise<unknown>): Promise<void> {
+    let caught: unknown;
+    try {
+      await promise;
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toBe(STREAM_IDLE_TIMEOUT_ERROR_TEXT);
+  }
+
+  it('导出常量与错误文案单源对齐 spec §4.2', () => {
+    expect(DEFAULT_STREAM_IDLE_TIMEOUT_SEC).toBe(600);
+    expect(MIN_STREAM_IDLE_TIMEOUT_SEC).toBe(30);
+    expect(MAX_STREAM_IDLE_TIMEOUT_SEC).toBe(3600);
+    expect(STREAM_IDLE_TIMEOUT_ERROR_TEXT).toBe('流空闲超时须为 0（不限制）或 30–3600 的整数（秒）');
+  });
+
+  it('parseStreamIdleTimeoutSec：null 透传，0 与 30–3600 整数通过，其余精确抛统一文案', () => {
+    expect(parseStreamIdleTimeoutSec(null)).toBeNull();
+    expect(parseStreamIdleTimeoutSec(0)).toBe(0);
+    expect(parseStreamIdleTimeoutSec(30)).toBe(30);
+    expect(parseStreamIdleTimeoutSec(600)).toBe(600);
+    expect(parseStreamIdleTimeoutSec(3600)).toBe(3600);
+
+    for (const bad of [-1, 1, 29, 3601, 30.5, Number.NaN, '600', Number.POSITIVE_INFINITY, undefined]) {
+      expectExactTimeoutError(() => parseStreamIdleTimeoutSec(bad));
+    }
+  });
+
+  it('createProvider：缺省落 null，0 / 1800 落库并读回一致，非法值拒绝且不留行不留 keychain', async () => {
+    runMigrations();
+    const pDefault = await createProvider({ ...base, name: '超时缺省' });
+    expect(pDefault.streamIdleTimeoutSec).toBeNull();
+    expect(getProvider(pDefault.id)?.streamIdleTimeoutSec).toBeNull();
+
+    const pNull = await createProvider({ ...base, name: '超时显式空', streamIdleTimeoutSec: null });
+    expect(pNull.streamIdleTimeoutSec).toBeNull();
+
+    const pZero = await createProvider({ ...base, name: '超时不限', streamIdleTimeoutSec: 0 });
+    expect(pZero.streamIdleTimeoutSec).toBe(0);
+    expect(getProvider(pZero.id)?.streamIdleTimeoutSec).toBe(0);
+
+    const pCustom = await createProvider({ ...base, name: '超时1800', streamIdleTimeoutSec: 1800 });
+    expect(pCustom.streamIdleTimeoutSec).toBe(1800);
+    expect(listProviders().find((x) => x.id === pCustom.id)?.streamIdleTimeoutSec).toBe(1800);
+
+    const rowsBefore = listProviders().length;
+    const keysBefore = memStore.size;
+    await expectExactTimeoutReject(
+      createProvider({ ...base, name: '超时坏值', streamIdleTimeoutSec: 10 }),
+    );
+    expect(listProviders().length).toBe(rowsBefore);
+    expect(memStore.size).toBe(keysBefore);
+  });
+
+  it('updateProvider 三态：undefined 保留原值，null 清空，0 写入，非法值抛错且库内原值不变', async () => {
+    runMigrations();
+    const p = await createProvider({ ...base, name: '旧名', streamIdleTimeoutSec: 1800 });
+
+    // undefined：修改其他字段不清空也不覆盖已有超时
+    const renamed = await updateProvider({ id: p.id, name: '新名' });
+    expect(renamed.name).toBe('新名');
+    expect(renamed.streamIdleTimeoutSec).toBe(1800);
+    expect(getProvider(p.id)?.streamIdleTimeoutSec).toBe(1800);
+
+    // 非法值在原值 1800 时拒绝，库内仍为 1800
+    await expectExactTimeoutReject(updateProvider({ id: p.id, streamIdleTimeoutSec: 29 }));
+    expect(getProvider(p.id)?.streamIdleTimeoutSec).toBe(1800);
+
+    // null：显式清空回 NULL
+    const cleared = await updateProvider({ id: p.id, streamIdleTimeoutSec: null });
+    expect(cleared.streamIdleTimeoutSec).toBeNull();
+    expect(getProvider(p.id)?.streamIdleTimeoutSec).toBeNull();
+
+    // 0：写入不限制
+    const unlimited = await updateProvider({ id: p.id, streamIdleTimeoutSec: 0 });
+    expect(unlimited.streamIdleTimeoutSec).toBe(0);
+    expect(getProvider(p.id)?.streamIdleTimeoutSec).toBe(0);
+
+    // 非法值在原值 0 时拒绝，库内仍为 0
+    await expectExactTimeoutReject(updateProvider({ id: p.id, streamIdleTimeoutSec: 29 }));
+    expect(getProvider(p.id)?.streamIdleTimeoutSec).toBe(0);
+  });
+
+  it('resolveStreamIdleTimeoutMsOverride（可中断对话/任务回合）：0 透传 0，30–3600 转毫秒，空与脏值回落 undefined', () => {
+    expect(resolveStreamIdleTimeoutMsOverride(0)).toBe(0);
+    expect(resolveStreamIdleTimeoutMsOverride(30)).toBe(30_000);
+    expect(resolveStreamIdleTimeoutMsOverride(3600)).toBe(3_600_000);
+
+    for (const fallback of [null, undefined, -10, 5, 29, 3601, 9999, 30.5, Number.NaN]) {
+      expect(resolveStreamIdleTimeoutMsOverride(fallback)).toBeUndefined();
+    }
+  });
+
+  it('resolveBoundedStreamIdleTimeoutMsOverride（无取消入口主进程调用）：30–3600 转毫秒，0 与空/脏值一律回落 undefined（600s 兜底）', () => {
+    expect(resolveBoundedStreamIdleTimeoutMsOverride(30)).toBe(30_000);
+    expect(resolveBoundedStreamIdleTimeoutMsOverride(3600)).toBe(3_600_000);
+
+    for (const fallback of [0, null, undefined, -10, 5, 29, 3601, 9999, 30.5, Number.NaN]) {
+      expect(resolveBoundedStreamIdleTimeoutMsOverride(fallback)).toBeUndefined();
+    }
   });
 });
