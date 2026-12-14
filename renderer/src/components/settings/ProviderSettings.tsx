@@ -3,12 +3,13 @@
 // 右列配置卡（名称/平台下拉/BaseURL/APIKey 留空不改/检查连接/保存）+ ProviderModelList 模型管理。
 // defaultModel 字段已从 UI 移除（类型保留 deprecated，agent 定义快捷填充仍读旧列）。
 // v2.1 P1：token 化 + emoji 清零 + 测试结果结构化状态（cn 驱动状态色）。
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import { Star, Plus, CircleAlert } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import { cn } from '../../lib/cn';
 import { useProviderStore } from '../../stores/provider.store';
 import { MAX_CONCURRENCY_ERROR_TEXT, MAX_CONCURRENCY_PLACEHOLDER, isMaxConcurrencyError, toMaxConcurrencyInput } from '../../lib/provider-concurrency';
+import { STREAM_IDLE_TIMEOUT_ERROR_TEXT, STREAM_IDLE_TIMEOUT_PLACEHOLDER, isStreamIdleTimeoutError, toStreamIdleTimeoutInput } from '../../lib/provider-timeout';
 import { isChatKind } from '../../lib/model-kind';
 import { Badge } from '../ui/Badge';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
@@ -146,6 +147,75 @@ export function ProviderSettings() {
   );
 }
 
+/** 供应商配置卡内「失焦即存」数字文本框的状态与提交逻辑（并发上限与流空闲超时共用） */
+function useBlurNumericField(options: {
+  stored: number | null;
+  parse: (raw: string) => number | null;
+  isValidationError: (err: unknown) => boolean;
+  validationErrorText: string;
+  onCommit: (next: number | null) => Promise<void>;
+}) {
+  const { stored, parse, isValidationError, validationErrorText, onCommit } = options;
+  const formatStored = (val: number | null): string => (val == null ? '' : String(val));
+  const [raw, setRaw] = useState(() => formatStored(stored));
+  const [error, setError] = useState<string | null>(null);
+  const saving = useRef(false);
+  const editSeq = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    // React 18 StrictMode 会双重执行 effect/cleanup，挂载体显式置回 true
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const handleChange = (value: string): void => {
+    editSeq.current += 1;
+    setRaw(value);
+    setError(null);
+  };
+
+  const handleSave = async (): Promise<void> => {
+    if (saving.current) return;
+    const next = parse(raw);
+    if (next === stored) {
+      // 同值短路：先把多余空白等未规整输入还原为规范显示，再跳过 IPC
+      setRaw(formatStored(stored));
+      return;
+    }
+    saving.current = true;
+    const seq = editSeq.current;
+    try {
+      await onCommit(next);
+      if (mountedRef.current && editSeq.current === seq) {
+        setRaw(formatStored(next));
+        setError(null);
+      }
+    } catch (err) {
+      if (mountedRef.current && editSeq.current === seq) {
+        // 没存上：输入框回到库里的值
+        setRaw(formatStored(stored));
+        if (isValidationError(err)) setError(validationErrorText);
+        else alert(`保存失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    } finally {
+      saving.current = false;
+    }
+  };
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>): void => {
+    // 输入法组字中按 Enter 用于上屏，不触发失焦提交
+    if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      e.currentTarget.blur();
+    }
+  };
+
+  return { raw, error, handleChange, handleSave, handleKeyDown };
+}
+
 /** 右列配置卡：编辑选中供应商的名称/平台/BaseURL/APIKey（留空不改） */
 function ProviderConfigCard({ provider, modelsRevision, onSaved, onDeleted, onSetDefault }: {
   provider: ModelProvider;
@@ -170,10 +240,21 @@ function ProviderConfigCard({ provider, modelsRevision, onSaved, onDeleted, onSe
   const [chatModel, setChatModel] = useState<
     { status: 'loading' } | { status: 'ready'; modelId: string | null }
   >({ status: 'loading' });
-  // 并发上限：独立于表单，失焦即存（见下方 saveMaxConcurrency）
-  const [maxConcurrencyRaw, setMaxConcurrencyRaw] = useState(provider.maxConcurrency == null ? '' : String(provider.maxConcurrency));
-  const [maxConcurrencyError, setMaxConcurrencyError] = useState<string | null>(null);
-  const maxConcurrencySaving = useRef(false);
+  // 并发上限与流空闲超时：独立于表单，失焦即存（只送各自字段，不影响未保存表单草稿）
+  const maxConcurrencyField = useBlurNumericField({
+    stored: provider.maxConcurrency ?? null,
+    parse: toMaxConcurrencyInput,
+    isValidationError: isMaxConcurrencyError,
+    validationErrorText: MAX_CONCURRENCY_ERROR_TEXT,
+    onCommit: (next) => updateProvider({ id: provider.id, maxConcurrency: next }),
+  });
+  const streamIdleTimeoutField = useBlurNumericField({
+    stored: provider.streamIdleTimeoutSec ?? null,
+    parse: toStreamIdleTimeoutInput,
+    isValidationError: isStreamIdleTimeoutError,
+    validationErrorText: STREAM_IDLE_TIMEOUT_ERROR_TEXT,
+    onCommit: (next) => updateProvider({ id: provider.id, streamIdleTimeoutSec: next }),
+  });
 
   // 读模型列表定「检查连接」候选：首个 enabled ∧ kind=chat（kind 缺省按 chat 处理）
   useEffect(() => {
@@ -239,25 +320,6 @@ function ProviderConfigCard({ provider, modelsRevision, onSaved, onDeleted, onSe
 
   const handleDelete = (): void => {
     setConfirmingDelete(true);
-  };
-
-  /** 并发上限失焦保存：只送该字段（表单草稿未保存也不受影响）；值没变不提交 */
-  const saveMaxConcurrency = async (): Promise<void> => {
-    if (maxConcurrencySaving.current) return;
-    const next = toMaxConcurrencyInput(maxConcurrencyRaw);
-    if (next === (provider.maxConcurrency ?? null)) return; // 值没变不提交
-    maxConcurrencySaving.current = true;
-    try {
-      await updateProvider({ id: provider.id, maxConcurrency: next });
-      setMaxConcurrencyError(null);
-    } catch (err) {
-      // 没存上：输入框回到库里的值
-      setMaxConcurrencyRaw(provider.maxConcurrency == null ? '' : String(provider.maxConcurrency));
-      if (isMaxConcurrencyError(err)) setMaxConcurrencyError(MAX_CONCURRENCY_ERROR_TEXT);
-      else alert(`保存失败：${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      maxConcurrencySaving.current = false;
-    }
   };
 
   return (
@@ -353,19 +415,38 @@ function ProviderConfigCard({ provider, modelsRevision, onSaved, onDeleted, onSe
             inputMode="numeric"
             placeholder={MAX_CONCURRENCY_PLACEHOLDER}
             className="w-24"
-            value={maxConcurrencyRaw}
-            onChange={(e) => { setMaxConcurrencyRaw(e.target.value); setMaxConcurrencyError(null); }}
-            onBlur={() => void saveMaxConcurrency()}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                e.currentTarget.blur();
-              }
-            }}
+            value={maxConcurrencyField.raw}
+            onChange={(e) => maxConcurrencyField.handleChange(e.target.value)}
+            onBlur={() => void maxConcurrencyField.handleSave()}
+            onKeyDown={maxConcurrencyField.handleKeyDown}
           />
         </div>
-        {maxConcurrencyError !== null && (
-          <p className="text-xs text-status-error" role="alert">{maxConcurrencyError}</p>
+        {maxConcurrencyField.error !== null && (
+          <p className="text-xs text-status-error" role="alert">{maxConcurrencyField.error}</p>
+        )}
+      </div>
+
+      {/* 流空闲超时（秒）：独立于表单，失焦即存（不属于 form，点「保存」不会提交它） */}
+      <div className="border-t border-subtle pt-3 flex flex-col gap-2">
+        <div className="flex items-center justify-between gap-4">
+          <div>
+            <div className="text-[13px] text-primary">流空闲超时（秒）</div>
+            <p className="text-xs text-tertiary">模型响应允许的最长静默等待时长（含响应头与流中断）。0 = 对话回合不限制，留空 = 600</p>
+          </div>
+          <Input
+            aria-label="流空闲超时（秒）"
+            type="text"
+            inputMode="numeric"
+            placeholder={STREAM_IDLE_TIMEOUT_PLACEHOLDER}
+            className="w-28"
+            value={streamIdleTimeoutField.raw}
+            onChange={(e) => streamIdleTimeoutField.handleChange(e.target.value)}
+            onBlur={() => void streamIdleTimeoutField.handleSave()}
+            onKeyDown={streamIdleTimeoutField.handleKeyDown}
+          />
+        </div>
+        {streamIdleTimeoutField.error !== null && (
+          <p className="text-xs text-status-error" role="alert">{streamIdleTimeoutField.error}</p>
         )}
       </div>
     </div>

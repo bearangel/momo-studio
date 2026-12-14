@@ -40,6 +40,8 @@ export interface ModelProviderRow {
   last_verified_at: string | null;
   /** migration 088：派发并发上限；NULL = 未设置（按默认 3），0 = 不限制 */
   max_concurrency: number | null;
+  /** migration 096：流空闲超时（秒）；NULL = 未设置（按默认 600s），0 = 不限制，30–3600 = 自定义 */
+  stream_idle_timeout_sec: number | null;
 }
 
 export interface ModelProvider {
@@ -57,6 +59,8 @@ export interface ModelProvider {
   lastVerifiedAt: string | null;
   /** migration 088：派发并发上限；null = 未设置（按默认 3），0 = 不限制，1–64 = 上限 */
   maxConcurrency: number | null;
+  /** migration 096：流空闲超时（秒）；null = 未设置（按默认 600s），0 = 不限制，30–3600 = 自定义 */
+  streamIdleTimeoutSec: number | null;
 }
 
 /** 供应商协议平台：决定请求体/鉴权头/流式解析格式 */
@@ -116,6 +120,7 @@ function rowToProvider(row: ModelProviderRow): ModelProvider {
     presetKey: row.preset_key ?? null,
     lastVerifiedAt: row.last_verified_at ?? null,
     maxConcurrency: row.max_concurrency ?? null,
+    streamIdleTimeoutSec: row.stream_idle_timeout_sec ?? null,
   };
 }
 
@@ -252,6 +257,79 @@ export function parseMaxConcurrency(raw: unknown): number | null {
   return raw;
 }
 
+/**
+ * 流空闲超时默认秒数（migration 096，spec §4.2）：与 llm-provider.ts 的
+ * DEFAULT_STREAM_IDLE_TIMEOUT_SEC 保持一致（跨模块契约锁钉死）。不从
+ * ./llm-provider 反向导入，避免把 undici 依赖边带进 spawn-helpers 模块图。
+ */
+export const DEFAULT_STREAM_IDLE_TIMEOUT_SEC = 600;
+/** 流空闲超时有限自定义下限（秒） */
+export const MIN_STREAM_IDLE_TIMEOUT_SEC = 30;
+/** 流空闲超时有限自定义上限（秒） */
+export const MAX_STREAM_IDLE_TIMEOUT_SEC = 3600;
+/** 流空闲超时写校验统一错误文案（跨端契约锁与渲染层逐字对齐） */
+export const STREAM_IDLE_TIMEOUT_ERROR_TEXT = '流空闲超时须为 0（不限制）或 30–3600 的整数（秒）';
+
+/**
+ * streamIdleTimeoutSec 写入口唯一校验点（migration 096，spec §4.2）：
+ * 只接受 null（清空落 NULL）、0（不限制）或 30–3600 的整数（秒）。
+ * 其余任何值（NaN / 小数 / 负数 / 1–29 / >3600 / 非数字）一律抛统一中文错误，
+ * 拒绝落库。undefined 不经本函数，由调用方跳过（创建落 NULL，更新沿用现存值）。
+ */
+export function parseStreamIdleTimeoutSec(raw: unknown): number | null {
+  if (raw === null) return null;
+  if (
+    typeof raw !== 'number' ||
+    !Number.isInteger(raw) ||
+    (raw !== 0 && (raw < MIN_STREAM_IDLE_TIMEOUT_SEC || raw > MAX_STREAM_IDLE_TIMEOUT_SEC))
+  ) {
+    throw new Error(STREAM_IDLE_TIMEOUT_ERROR_TEXT);
+  }
+  return raw === 0 ? 0 : raw;
+}
+
+/**
+ * 流空闲超时读侧解析（可手动停止的 agent 对话/任务回合，spec §4.2）：
+ *   - 0 → 返回 0（显式关闭空闲与响应头自动超时）；
+ *   - 30–3600 的整数 → 返回 sec * 1000；
+ *   - 其余（null / undefined / 数据库越界脏值）→ 返回 undefined，
+ *     交由 llm-provider.ts 回落默认 600s（同时保持默认配置下既有 wire 形态）。
+ */
+export function resolveStreamIdleTimeoutMsOverride(
+  sec: number | null | undefined,
+): number | undefined {
+  if (sec === 0) return 0;
+  if (
+    typeof sec === 'number' &&
+    Number.isInteger(sec) &&
+    sec >= MIN_STREAM_IDLE_TIMEOUT_SEC &&
+    sec <= MAX_STREAM_IDLE_TIMEOUT_SEC
+  ) {
+    return sec * 1000;
+  }
+  return undefined;
+}
+
+/**
+ * 流空闲超时读侧解析（无前端取消入口的主进程调用：/compact、记忆提取、会话自动命名，spec §4.2）：
+ *   - 30–3600 的整数 → 返回 sec * 1000；
+ *   - 其余（含 0 / null / undefined / 脏值）→ 返回 undefined（强制回落默认 600s 有限兜底，
+ *     杜绝供应商设为 0 时死连接永久锁死输入框或悬挂后台任务）。
+ */
+export function resolveBoundedStreamIdleTimeoutMsOverride(
+  sec: number | null | undefined,
+): number | undefined {
+  if (
+    typeof sec === 'number' &&
+    Number.isInteger(sec) &&
+    sec >= MIN_STREAM_IDLE_TIMEOUT_SEC &&
+    sec <= MAX_STREAM_IDLE_TIMEOUT_SEC
+  ) {
+    return sec * 1000;
+  }
+  return undefined;
+}
+
 export async function createProvider(input: {
   name: string; baseUrl: string; apiKey: string;
   defaultModel?: string; isDefault?: boolean; platform?: ProviderPlatform;
@@ -260,6 +338,8 @@ export async function createProvider(input: {
   verifiedAtCreation?: boolean;
   /** 派发并发上限（migration 088）；缺省 null = 未设置（闸门按默认 3），0 = 不限制 */
   maxConcurrency?: number | null;
+  /** 流空闲超时（秒，migration 096）；缺省 null = 未设置（按默认 600s），0 = 不限制，30–3600 = 自定义 */
+  streamIdleTimeoutSec?: number | null;
 }): Promise<ModelProvider> {
   // 未知预设 key 在写库前拒绝（否则种子阶段抛错会留下孤儿 provider 行 + keychain 密钥）
   if (input.presetKey && !getProviderPreset(input.presetKey)) {
@@ -267,12 +347,14 @@ export async function createProvider(input: {
   }
   // 并发上限在写库前过校验单点（undefined ?? null → NULL = 未设置）
   const maxConcurrency = parseMaxConcurrency(input.maxConcurrency ?? null);
+  // 流空闲超时在写库前过校验单点（undefined ?? null → NULL = 未设置）
+  const streamIdleTimeoutSec = parseStreamIdleTimeoutSec(input.streamIdleTimeoutSec ?? null);
   const id = randomUUID();
   const apiKeyRef = providerApiKeyRef(id);
   const db = getDb();
   db.prepare(
-    `INSERT INTO model_providers (id, name, base_url, api_key_ref, default_model, is_default, platform, preset_key, last_verified_at, max_concurrency)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO model_providers (id, name, base_url, api_key_ref, default_model, is_default, platform, preset_key, last_verified_at, max_concurrency, stream_idle_timeout_sec)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     id, input.name, input.baseUrl, apiKeyRef,
     input.defaultModel ?? null, input.isDefault ? 1 : 0,
@@ -280,6 +362,7 @@ export async function createProvider(input: {
     input.presetKey ?? null,
     input.verifiedAtCreation === true ? new Date().toISOString() : null,
     maxConcurrency,
+    streamIdleTimeoutSec,
   );
   // keychain 写入与 DB 无法跨存储原子化：失败时回滚 DB 行，避免留下无密钥的孤儿供应商
   try {
@@ -308,6 +391,8 @@ export async function updateProvider(input: {
   defaultModel?: string | null; isDefault?: boolean; platform?: ProviderPlatform;
   /** 派发并发上限三态（migration 088）：undefined = 不改；null = 清成 NULL；数字 = 写入（0 = 不限制） */
   maxConcurrency?: number | null;
+  /** 流空闲超时三态（migration 096）：undefined = 不改；null = 清成 NULL；数字 = 写入（0 = 不限制，30–3600 = 自定义） */
+  streamIdleTimeoutSec?: number | null;
 }): Promise<ModelProvider> {
   const existing = getProvider(input.id);
   if (!existing) throw new Error(`供应商不存在: ${input.id}`);
@@ -316,10 +401,14 @@ export async function updateProvider(input: {
     input.maxConcurrency === undefined
       ? existing.maxConcurrency
       : parseMaxConcurrency(input.maxConcurrency);
+  const streamIdleTimeoutSec =
+    input.streamIdleTimeoutSec === undefined
+      ? existing.streamIdleTimeoutSec
+      : parseStreamIdleTimeoutSec(input.streamIdleTimeoutSec);
   const db = getDb();
   db.prepare(
     `UPDATE model_providers SET
-       name = ?, base_url = ?, default_model = ?, is_default = ?, platform = ?, max_concurrency = ?
+       name = ?, base_url = ?, default_model = ?, is_default = ?, platform = ?, max_concurrency = ?, stream_idle_timeout_sec = ?
      WHERE id = ?`,
   ).run(
     input.name ?? existing.name,
@@ -328,6 +417,7 @@ export async function updateProvider(input: {
     (input.isDefault ?? existing.isDefault) ? 1 : 0,
     input.platform ?? existing.platform,
     maxConcurrency,
+    streamIdleTimeoutSec,
     input.id,
   );
   // apiKey 非空才更新 keychain（允许只改名字不改密钥）

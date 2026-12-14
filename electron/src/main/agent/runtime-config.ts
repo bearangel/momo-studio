@@ -145,6 +145,12 @@ export interface AgentRuntimeOpts {
    * （旧 spawn 载荷兼容）。
    */
   fileIoMode?: 'direct' | 'proxy';
+  /**
+   * 供应商流空闲超时覆盖（spec 2026-12-14 §5.1）：由 buildSpawnOpts 经
+   * resolveStreamIdleTimeoutMsOverride 单点解析注入。
+   * 0=不限制（禁用自动超时），正数=自定义毫秒数，undefined=默认 600s。
+   */
+  streamIdleTimeoutMs?: number;
 }
 
 /** runtime-spawner 通过 AGENT_CONFIG 传入的完整配置 */
@@ -261,6 +267,12 @@ export interface RuntimeConfig {
    * `=== 'proxy'` 判定（vision 字段同款纪律）。
    */
   fileIoMode?: 'direct' | 'proxy';
+  /**
+   * 供应商流空闲超时覆盖（AGENT_CONFIG 定型快照，spec 2026-12-14 §5.1）：
+   * 0=不限制（禁用自动超时），正数=自定义毫秒数，undefined=默认 600s。
+   * 子进程 runChatLoop 原样透传给 createLLMProvider，不重复判别。
+   */
+  streamIdleTimeoutMs?: number;
 }
 
 /** 主进程展开后下发给子进程的上下文项——skill（loadFull 正文） */
@@ -622,6 +634,13 @@ export function parseConfig(raw: unknown): RuntimeConfig {
     sandboxProbe: isSandboxProbeSnapshot(r.sandboxProbe) ? r.sandboxProbe : undefined,
     // 文件访问生效模式：仅 'proxy' 透传，缺省/其它一律 direct（旧 AGENT_CONFIG 兼容）
     fileIoMode: r.fileIoMode === 'proxy' ? 'proxy' : 'direct',
+    // 流空闲超时覆盖（spec 2026-12-14 §5.1）：非负有限数字透传（含 0=不限制），其余/缺省归一 undefined（默认 600s）
+    streamIdleTimeoutMs:
+      typeof r.streamIdleTimeoutMs === 'number' &&
+      Number.isFinite(r.streamIdleTimeoutMs) &&
+      r.streamIdleTimeoutMs >= 0
+        ? r.streamIdleTimeoutMs
+        : undefined,
   };
 }
 

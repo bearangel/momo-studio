@@ -8,6 +8,7 @@ import { Link2 } from 'lucide-react';
 import { ipc } from '../../ipc/client';
 import { useProviderStore } from '../../stores/provider.store';
 import { MAX_CONCURRENCY_ERROR_TEXT, MAX_CONCURRENCY_PLACEHOLDER, isMaxConcurrencyError, toMaxConcurrencyInput } from '../../lib/provider-concurrency';
+import { STREAM_IDLE_TIMEOUT_ERROR_TEXT, STREAM_IDLE_TIMEOUT_PLACEHOLDER, isStreamIdleTimeoutError, toStreamIdleTimeoutInput } from '../../lib/provider-timeout';
 import type { ModelProvider, ProviderPreset, ProviderPlatform } from '../../ipc/types';
 import { Dialog } from '../ui/Dialog';
 import { Button } from '../ui/Button';
@@ -33,6 +34,8 @@ export function ProviderDialog({ open, onClose, onSaved }: Props) {
   const [isDefault, setIsDefault] = useState(false);
   const [maxConcurrencyRaw, setMaxConcurrencyRaw] = useState('');
   const [maxConcurrencyError, setMaxConcurrencyError] = useState<string | null>(null);
+  const [streamIdleTimeoutRaw, setStreamIdleTimeoutRaw] = useState('');
+  const [streamIdleTimeoutError, setStreamIdleTimeoutError] = useState<string | null>(null);
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{ ok: boolean; message: string; warning?: string } | null>(null);
   const [saving, setSaving] = useState(false);
@@ -46,6 +49,7 @@ export function ProviderDialog({ open, onClose, onSaved }: Props) {
     setPreset(null);
     setName(''); setBaseUrl(''); setApiKey(''); setIsDefault(false);
     setMaxConcurrencyRaw(''); setMaxConcurrencyError(null);
+    setStreamIdleTimeoutRaw(''); setStreamIdleTimeoutError(null);
     setTestResult(null);
     void loadProviders();
     ipc.provider.listPresets().then(setPresets).catch(() => setPresets([]));
@@ -99,12 +103,16 @@ export function ProviderDialog({ open, onClose, onSaved }: Props) {
 
   const handleSubmit = async (e: FormEvent): Promise<void> => {
     e.preventDefault();
+    setMaxConcurrencyError(null);
+    setStreamIdleTimeoutError(null);
     setSaving(true);
     try {
       const created = await ipc.provider.create({
         name, baseUrl, apiKey, platform, isDefault,
         // 键始终带：留空时值是 null（按默认值 3 生效），非法值由主进程校验拒绝
         maxConcurrency: toMaxConcurrencyInput(maxConcurrencyRaw),
+        // 键始终带：留空时值是 null（按默认值 600s 生效），非法值由主进程校验拒绝
+        streamIdleTimeoutSec: toStreamIdleTimeoutInput(streamIdleTimeoutRaw),
         ...(view === 'form' && preset ? { presetKey: preset.key } : {}),
       });
       onSaved(created);
@@ -113,6 +121,10 @@ export function ProviderDialog({ open, onClose, onSaved }: Props) {
       if (isMaxConcurrencyError(err)) {
         // 该字段的校验错误内联显示在字段下方，对话框不关闭；其他保存错误仍走 alert
         setMaxConcurrencyError(MAX_CONCURRENCY_ERROR_TEXT);
+        return;
+      }
+      if (isStreamIdleTimeoutError(err)) {
+        setStreamIdleTimeoutError(STREAM_IDLE_TIMEOUT_ERROR_TEXT);
         return;
       }
       alert(`保存失败：${err instanceof Error ? err.message : String(err)}`);
@@ -181,6 +193,15 @@ export function ProviderDialog({ open, onClose, onSaved }: Props) {
           <p className="text-xs text-tertiary">同时执行的派发子任务数上限，超出时自动排队。0 = 不限制，留空 = 3</p>
           {maxConcurrencyError !== null && (
             <p className="text-xs text-status-error" role="alert">{maxConcurrencyError}</p>
+          )}
+        </div>
+        <div className="flex flex-col gap-1">
+          <Input label="流空闲超时（秒）" type="text" inputMode="numeric" placeholder={STREAM_IDLE_TIMEOUT_PLACEHOLDER}
+            className="w-28" value={streamIdleTimeoutRaw}
+            onChange={(e) => { setStreamIdleTimeoutRaw(e.target.value); setStreamIdleTimeoutError(null); }} />
+          <p className="text-xs text-tertiary">模型响应允许的最长静默等待时长（含响应头与流中断）。0 = 对话回合不限制，留空 = 600</p>
+          {streamIdleTimeoutError !== null && (
+            <p className="text-xs text-status-error" role="alert">{streamIdleTimeoutError}</p>
           )}
         </div>
         <div className="flex items-center gap-2">

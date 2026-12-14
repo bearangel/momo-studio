@@ -6,7 +6,12 @@
 //   3. API 错误时抛出含状态码的异常
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { createLLMProvider, toWireToolName } from '../../src/main/agent/llm-provider';
+import {
+  createLLMProvider,
+  toWireToolName,
+  DEFAULT_STREAM_IDLE_TIMEOUT_SEC,
+  STREAM_IDLE_TIMEOUT_MS,
+} from '../../src/main/agent/llm-provider';
 import { resolveMaxTokensParam } from '../../src/main/llm/model-catalog';
 
 // Mock 全局 fetch
@@ -713,10 +718,11 @@ describe('llm-provider LLMMessage.images 双平台映射（T3 / spec §7）', ()
   });
 });
 
-// === D2 流空闲看门狗（验收报告 2026-10-31：死 socket 挂死 17min+ 无数据层看门狗）===
+// === D2 流空闲看门狗与响应头超时（2026-12-14 升级为按供应商可配置，默认 600s）===
 
 describe('流空闲看门狗（D2）', () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.unstubAllGlobals();
   });
 
@@ -730,48 +736,100 @@ describe('流空闲看门狗（D2）', () => {
     return new Response(stream, { headers: { 'content-type': 'text/event-stream' } });
   }
 
-  it('OpenAI 流：120s 无任何字节 → StreamIdleTimeout 类型化错误（不再永久挂死）', async () => {
+  /** 消费流并跟踪 settled 状态（提前挂回调防 fake-timer 推进期间触发 unhandledRejection） */
+  function consumeStream(iter: AsyncIterable<unknown>): {
+    promise: Promise<void>;
+    isSettled: () => boolean;
+  } {
+    let settled = false;
+    const promise = (async () => {
+      for await (const d of iter) {
+        void d;
+      }
+    })();
+    promise.then(
+      () => { settled = true; },
+      () => { settled = true; },
+    );
+    return { promise, isSettled: () => settled };
+  }
+
+  /** 构造响应头永不返回的 fetch mock：只在 init.signal abort 时以 AbortError reject */
+  function createHangingFetchMock(): ReturnType<typeof vi.fn> {
+    return vi.fn(((_url: unknown, init?: RequestInit) => {
+      return new Promise<Response>((_, reject) => {
+        const onAbort = (): void => {
+          const e = new Error('This operation was aborted');
+          e.name = 'AbortError';
+          reject(e);
+        };
+        if (init?.signal?.aborted) {
+          onAbort();
+          return;
+        }
+        init?.signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    }) as typeof fetch);
+  }
+
+  it('默认常量单源：DEFAULT_STREAM_IDLE_TIMEOUT_SEC=600，STREAM_IDLE_TIMEOUT_MS=600_000', () => {
+    expect(DEFAULT_STREAM_IDLE_TIMEOUT_SEC).toBe(600);
+    expect(STREAM_IDLE_TIMEOUT_MS).toBe(600_000);
+  });
+
+  it('OpenAI 流：默认 600s 超时（120s 与 599s 不触发，600s 触发 StreamIdleTimeout 并提示设置入口）', async () => {
     vi.useFakeTimers();
     vi.stubGlobal('fetch', vi.fn(async () => deadSseResponse()));
     try {
       const provider = createLLMProvider({ provider: 'openai', model: 'test-m' }, 'k');
       const iter = provider.chatStream([{ role: 'user', content: '写个长文' }], undefined, new AbortController().signal);
-      const p = (async () => {
-        for await (const d of iter) {
-          void d; // 死流不应产出任何 delta
-        }
-      })();
-      const expectIdle = expect(p).rejects.toMatchObject({
-        name: 'StreamIdleTimeout',
-        message: expect.stringContaining('流空闲超时'),
-      });
+      const { promise, isSettled } = consumeStream(iter);
+
       await vi.advanceTimersByTimeAsync(120_000);
+      expect(isSettled()).toBe(false);
+      await vi.advanceTimersByTimeAsync(479_000);
+      expect(isSettled()).toBe(false);
+
+      const expectIdle = expect(promise).rejects.toMatchObject({
+        name: 'StreamIdleTimeout',
+        message: expect.stringContaining('流空闲超时（600s'),
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
       await expectIdle;
+      const err = (await promise.catch((e: Error) => e)) as Error;
+      expect(err.message).toContain('设置 → 模型服务');
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('Anthropic 流：同款死流 → StreamIdleTimeout（两方言统一执法）', async () => {
+  it('Anthropic 流：默认 600s 超时（120s 与 599s 不触发，600s 触发 StreamIdleTimeout 并提示设置入口）', async () => {
     vi.useFakeTimers();
     vi.stubGlobal('fetch', vi.fn(async () => deadSseResponse()));
     try {
       const provider = createLLMProvider({ provider: 'anthropic', model: 'claude-test' }, 'k');
       const iter = provider.chatStream([{ role: 'user', content: '写个长文' }], undefined, new AbortController().signal);
-      const p = (async () => {
-        for await (const d of iter) {
-          void d;
-        }
-      })();
-      const expectIdle = expect(p).rejects.toMatchObject({ name: 'StreamIdleTimeout' });
+      const { promise, isSettled } = consumeStream(iter);
+
       await vi.advanceTimersByTimeAsync(120_000);
+      expect(isSettled()).toBe(false);
+      await vi.advanceTimersByTimeAsync(479_000);
+      expect(isSettled()).toBe(false);
+
+      const expectIdle = expect(promise).rejects.toMatchObject({
+        name: 'StreamIdleTimeout',
+        message: expect.stringContaining('流空闲超时（600s'),
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
       await expectIdle;
+      const err = (await promise.catch((e: Error) => e)) as Error;
+      expect(err.message).toContain('设置 → 模型服务');
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it('活性重置：字节持续到达不误杀，静默后才计时（keep-alive ping 同样算活性）', async () => {
+  it('活性重置：字节持续到达不误杀，静默满 600s 才判死（keep-alive ping 同样算活性）', async () => {
     vi.useFakeTimers();
     const enc = new TextEncoder();
     // t=0 下发一条 thinking delta，随后静默——重置语义的判定样本
@@ -788,17 +846,23 @@ describe('流空闲看门狗（D2）', () => {
       const provider = createLLMProvider({ provider: 'openai', model: 'test-m' }, 'k');
       const iter = provider.chatStream([{ role: 'user', content: 'hi' }], undefined, new AbortController().signal);
       const seen: string[] = [];
+      let settled = false;
       const p = (async () => {
         for await (const d of iter) {
           if (d.type === 'thinking') seen.push(d.content);
         }
       })();
+      p.then(
+        () => { settled = true; },
+        () => { settled = true; },
+      );
       await vi.advanceTimersByTimeAsync(0); // 冲微任务：首 delta 已产出且已 reset
       expect(seen).toEqual(['先想一下']);
-      // 距最后字节 119s：不误杀
-      await vi.advanceTimersByTimeAsync(119_000);
+      // 距最后字节 599s：不误杀
+      await vi.advanceTimersByTimeAsync(599_000);
+      expect(settled).toBe(false);
       expect(seen).toEqual(['先想一下']);
-      // 距最后字节 120s+：判死
+      // 距最后字节 600s+：判死
       const expectIdle = expect(p).rejects.toMatchObject({ name: 'StreamIdleTimeout' });
       await vi.advanceTimersByTimeAsync(2_000);
       await expectIdle;
@@ -807,7 +871,7 @@ describe('流空闲看门狗（D2）', () => {
     }
   });
 
-  it('正常收尾：流结束即解除看门狗（收尾后 130s 无迟到火情/无 unhandledRejection）', async () => {
+  it('正常收尾：流结束即解除看门狗与 abort 监听（收尾后 610s 及事后 abort 无迟到火情/无 unhandledRejection）', async () => {
     vi.useFakeTimers();
     const enc = new TextEncoder();
     const stream = new ReadableStream<Uint8Array>({
@@ -821,14 +885,357 @@ describe('流空闲看门狗（D2）', () => {
       vi.fn(async () => new Response(stream, { headers: { 'content-type': 'text/event-stream' } })),
     );
     try {
+      const abortCtrl = new AbortController();
+      const removeListenerSpy = vi.spyOn(abortCtrl.signal, 'removeEventListener');
       const provider = createLLMProvider({ provider: 'openai', model: 'test-m' }, 'k');
-      const iter = provider.chatStream([{ role: 'user', content: 'hi' }], undefined, new AbortController().signal);
+      const iter = provider.chatStream([{ role: 'user', content: 'hi' }], undefined, abortCtrl.signal);
       const got: string[] = [];
       for await (const d of iter) {
         got.push(d.type);
       }
       expect(got).toEqual(['done']); // [DONE] 不产内容 delta，仅终结
-      await vi.advanceTimersByTimeAsync(130_000); // 迟到火情会以 unhandledRejection 炸测试进程
+      expect(vi.getTimerCount()).toBe(0); // 看门狗定时器已彻底清理
+      expect(removeListenerSpy).toHaveBeenCalledWith('abort', expect.any(Function));
+      await vi.advanceTimersByTimeAsync(610_000); // 迟到火情会以 unhandledRejection 炸测试进程
+      abortCtrl.abort(); // 收尾后复用 signal 触发 abort 也不得遗留监听或炸 unhandledRejection
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('自定义阈值（OpenAI）：传入 30s → 29s 不触发、30s 触发 StreamIdleTimeout 且文案含 30s', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', vi.fn(async () => deadSseResponse()));
+    try {
+      const provider = createLLMProvider({ provider: 'openai', model: 'test-m' }, 'k', {
+        streamIdleTimeoutMs: 30_000,
+      });
+      const iter = provider.chatStream([{ role: 'user', content: 'hi' }], undefined, new AbortController().signal);
+      const { promise, isSettled } = consumeStream(iter);
+
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(isSettled()).toBe(false);
+
+      const expectIdle = expect(promise).rejects.toMatchObject({
+        name: 'StreamIdleTimeout',
+        message: expect.stringContaining('流空闲超时（30s'),
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expectIdle;
+      const err = (await promise.catch((e: Error) => e)) as Error;
+      expect(err.message).toContain('设置 → 模型服务');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('自定义阈值（Anthropic）：传入 30s → 29s 不触发、30s 触发 StreamIdleTimeout 且文案含 30s', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', vi.fn(async () => deadSseResponse()));
+    try {
+      const provider = createLLMProvider({ provider: 'anthropic', model: 'claude-test' }, 'k', {
+        streamIdleTimeoutMs: 30_000,
+      });
+      const iter = provider.chatStream([{ role: 'user', content: 'hi' }], undefined, new AbortController().signal);
+      const { promise, isSettled } = consumeStream(iter);
+
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(isSettled()).toBe(false);
+
+      const expectIdle = expect(promise).rejects.toMatchObject({
+        name: 'StreamIdleTimeout',
+        message: expect.stringContaining('流空闲超时（30s'),
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expectIdle;
+      const err = (await promise.catch((e: Error) => e)) as Error;
+      expect(err.message).toContain('设置 → 模型服务');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('禁用阈值（0，OpenAI）：推进 1 小时不超时，随后 caller abort 立即以 AbortError reject', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', vi.fn(async () => deadSseResponse()));
+    try {
+      const abortCtrl = new AbortController();
+      const provider = createLLMProvider({ provider: 'openai', model: 'test-m' }, 'k', {
+        streamIdleTimeoutMs: 0,
+      });
+      const iter = provider.chatStream([{ role: 'user', content: 'hi' }], undefined, abortCtrl.signal);
+      const { promise, isSettled } = consumeStream(iter);
+
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(isSettled()).toBe(false);
+      expect(vi.getTimerCount()).toBe(0); // 禁用时不挂载任何看门狗定时器
+
+      const expectAbort = expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+      abortCtrl.abort();
+      await expectAbort;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('禁用阈值（0，Anthropic）：推进 1 小时不超时，随后 caller abort 立即以 AbortError reject', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', vi.fn(async () => deadSseResponse()));
+    try {
+      const abortCtrl = new AbortController();
+      const provider = createLLMProvider({ provider: 'anthropic', model: 'claude-test' }, 'k', {
+        streamIdleTimeoutMs: 0,
+      });
+      const iter = provider.chatStream([{ role: 'user', content: 'hi' }], undefined, abortCtrl.signal);
+      const { promise, isSettled } = consumeStream(iter);
+
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(isSettled()).toBe(false);
+      expect(vi.getTimerCount()).toBe(0); // 禁用时不挂载任何看门狗定时器
+
+      const expectAbort = expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+      abortCtrl.abort();
+      await expectAbort;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([-100, Number.NaN, Number.POSITIVE_INFINITY])(
+    '脏值防御：传入非法 streamIdleTimeoutMs=%s 回落默认 600s',
+    async (dirtyValue) => {
+      vi.useFakeTimers();
+      vi.stubGlobal('fetch', vi.fn(async () => deadSseResponse()));
+      try {
+        const provider = createLLMProvider({ provider: 'openai', model: 'test-m' }, 'k', {
+          streamIdleTimeoutMs: dirtyValue,
+        });
+        const iter = provider.chatStream([{ role: 'user', content: 'hi' }], undefined, new AbortController().signal);
+        const { promise, isSettled } = consumeStream(iter);
+
+        await vi.advanceTimersByTimeAsync(599_000);
+        expect(isSettled()).toBe(false);
+
+        const expectIdle = expect(promise).rejects.toMatchObject({
+          name: 'StreamIdleTimeout',
+          message: expect.stringContaining('流空闲超时（600s'),
+        });
+        await vi.advanceTimersByTimeAsync(1_000);
+        await expectIdle;
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it('响应头阶段超时（OpenAI chatStream）：30s 挂起直接报 StreamIdleTimeout 且零重试', async () => {
+    vi.useFakeTimers();
+    const fetchMock = createHangingFetchMock();
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const provider = createLLMProvider({ provider: 'openai', model: 'test-m' }, 'k', {
+        streamIdleTimeoutMs: 30_000,
+      });
+      const iter = provider.chatStream([{ role: 'user', content: 'hi' }], undefined, new AbortController().signal);
+      const { promise, isSettled } = consumeStream(iter);
+
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(isSettled()).toBe(false);
+
+      const expectTimeout = expect(promise).rejects.toMatchObject({
+        name: 'StreamIdleTimeout',
+        message: expect.stringContaining('响应超时（30s'),
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expectTimeout;
+      const err = (await promise.catch((e: Error) => e)) as Error;
+      expect(err.message).toContain('设置 → 模型服务');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('响应头阶段超时（Anthropic chatStream）：30s 挂起直接报 StreamIdleTimeout 且零重试', async () => {
+    vi.useFakeTimers();
+    const fetchMock = createHangingFetchMock();
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const provider = createLLMProvider({ provider: 'anthropic', model: 'claude-test' }, 'k', {
+        streamIdleTimeoutMs: 30_000,
+      });
+      const iter = provider.chatStream([{ role: 'user', content: 'hi' }], undefined, new AbortController().signal);
+      const { promise, isSettled } = consumeStream(iter);
+
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(isSettled()).toBe(false);
+
+      const expectTimeout = expect(promise).rejects.toMatchObject({
+        name: 'StreamIdleTimeout',
+        message: expect.stringContaining('响应超时（30s'),
+      });
+      await vi.advanceTimersByTimeAsync(1_000);
+      await expectTimeout;
+      const err = (await promise.catch((e: Error) => e)) as Error;
+      expect(err.message).toContain('设置 → 模型服务');
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('响应头阶段超时（非流式 chat）：OpenAI 与 Anthropic 均按 30s 触发且零重试', async () => {
+    vi.useFakeTimers();
+    try {
+      for (const dialect of ['openai', 'anthropic'] as const) {
+        const fetchMock = createHangingFetchMock();
+        vi.stubGlobal('fetch', fetchMock);
+        const provider = createLLMProvider({ provider: dialect, model: 'test-m' }, 'k', {
+          streamIdleTimeoutMs: 30_000,
+        });
+        let settled = false;
+        const p = provider.chat([{ role: 'user', content: 'hi' }]);
+        p.then(
+          () => { settled = true; },
+          () => { settled = true; },
+        );
+
+        await vi.advanceTimersByTimeAsync(29_000);
+        expect(settled).toBe(false);
+
+        const expectTimeout = expect(p).rejects.toMatchObject({
+          name: 'StreamIdleTimeout',
+          message: expect.stringContaining('响应超时（30s'),
+        });
+        await vi.advanceTimersByTimeAsync(1_000);
+        await expectTimeout;
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('响应头阶段禁用（0）：推进 1 小时不超时，随后 caller abort 立即以 AbortError reject 且零重试', async () => {
+    vi.useFakeTimers();
+    const fetchMock = createHangingFetchMock();
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const callerCtrl = new AbortController();
+      const provider = createLLMProvider({ provider: 'openai', model: 'test-m' }, 'k', {
+        streamIdleTimeoutMs: 0,
+      });
+      const iter = provider.chatStream([{ role: 'user', content: 'hi' }], undefined, callerCtrl.signal);
+      const { promise, isSettled } = consumeStream(iter);
+
+      await vi.advanceTimersByTimeAsync(3_600_000);
+      expect(isSettled()).toBe(false);
+      expect(vi.getTimerCount()).toBe(0); // 禁用时不挂载任何响应头超时定时器
+
+      const expectAbort = expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+      callerCtrl.abort();
+      await expectAbort;
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('响应头阶段竞争（Review Focus #1）：timeoutMs 到点前主动 caller abort → AbortError 且仅调 1 次 fetch', async () => {
+    vi.useFakeTimers();
+    const fetchMock = createHangingFetchMock();
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const callerCtrl = new AbortController();
+      const provider = createLLMProvider({ provider: 'openai', model: 'test-m' }, 'k', {
+        streamIdleTimeoutMs: 30_000,
+      });
+      const iter = provider.chatStream([{ role: 'user', content: 'hi' }], undefined, callerCtrl.signal);
+      const { promise, isSettled } = consumeStream(iter);
+
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(isSettled()).toBe(false);
+
+      const expectAbort = expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+      callerCtrl.abort();
+      await expectAbort;
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('响应头阶段同拍竞争（Review Focus #1）：timeoutMs 到点同拍 caller abort → caller 优先以 AbortError 退出而非 StreamIdleTimeout', async () => {
+    vi.useFakeTimers();
+    const fetchMock = createHangingFetchMock();
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const callerCtrl = new AbortController();
+      const provider = createLLMProvider({ provider: 'openai', model: 'test-m' }, 'k', {
+        streamIdleTimeoutMs: 30_000,
+      });
+      const iter = provider.chatStream([{ role: 'user', content: 'hi' }], undefined, callerCtrl.signal);
+      const { promise } = consumeStream(iter);
+      const expectAbort = expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+
+      // 同步推进使 timeoutCtrl.abort() 在本拍先触发（fetch 排入微任务 reject），
+      // 同一拍微任务尚未排空前立刻 callerCtrl.abort()——两个 signal 同时为 aborted
+      vi.advanceTimersByTime(30_000);
+      callerCtrl.abort();
+      await expectAbort;
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('SSE 读循环同拍竞争（OpenAI）：看门狗超时与 caller abort 同拍触发 → catch 兜底以 AbortError 退出而非 StreamIdleTimeout', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', vi.fn(async () => deadSseResponse()));
+    try {
+      const abortCtrl = new AbortController();
+      const provider = createLLMProvider({ provider: 'openai', model: 'test-m' }, 'k', {
+        streamIdleTimeoutMs: 30_000,
+      });
+      const iter = provider.chatStream([{ role: 'user', content: 'hi' }], undefined, abortCtrl.signal);
+      const { promise, isSettled } = consumeStream(iter);
+
+      // 推进至 29s：响应头早已就绪，读循环挂起在 Promise.race([reader.read(), abort, idle])
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(isSettled()).toBe(false);
+      expect(vi.getTimerCount()).toBe(1);
+
+      const expectAbort = expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+      // 同步推进 1s 先让 idle.promise reject(StreamIdleTimeout)，同一拍微任务排空前立刻 abort →
+      // Promise.race 以 StreamIdleTimeout 落入 catch，由 signal.aborted 兜底转为 AbortError
+      vi.advanceTimersByTime(1_000);
+      abortCtrl.abort();
+      await expectAbort;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('SSE 读循环同拍竞争（Anthropic）：看门狗超时与 caller abort 同拍触发 → catch 兜底以 AbortError 退出而非 StreamIdleTimeout', async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', vi.fn(async () => deadSseResponse()));
+    try {
+      const abortCtrl = new AbortController();
+      const provider = createLLMProvider({ provider: 'anthropic', model: 'claude-test' }, 'k', {
+        streamIdleTimeoutMs: 30_000,
+      });
+      const iter = provider.chatStream([{ role: 'user', content: 'hi' }], undefined, abortCtrl.signal);
+      const { promise, isSettled } = consumeStream(iter);
+
+      // 推进至 29s：响应头早已就绪，读循环挂起在 Promise.race([reader.read(), abort, idle])
+      await vi.advanceTimersByTimeAsync(29_000);
+      expect(isSettled()).toBe(false);
+      expect(vi.getTimerCount()).toBe(1);
+
+      const expectAbort = expect(promise).rejects.toMatchObject({ name: 'AbortError' });
+      vi.advanceTimersByTime(1_000);
+      abortCtrl.abort();
+      await expectAbort;
     } finally {
       vi.useRealTimers();
     }

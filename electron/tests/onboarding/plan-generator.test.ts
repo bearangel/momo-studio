@@ -294,4 +294,22 @@ describe('默认 LLM 链路（D1 超时链修复，验收报告 2026-10-31 D1）
       warnSpy.mockRestore();
     }
   });
+
+  it('回归锁（spec §5.2 / N3）：供应商设为 stream_idle_timeout_sec = 30 或 0 时，createLLMProvider 第三参不含 streamIdleTimeoutMs（保持独立 60s 限时）', async () => {
+    for (const sec of [30, 0]) {
+      mockCreate.mockReset();
+      getDb()
+        .prepare('UPDATE model_providers SET stream_idle_timeout_sec = ? WHERE id = ?')
+        .run(sec, 'prov-glm');
+      mockCreate.mockImplementation(() =>
+        recorderProvider(async () => llmReply(VALID_PLAN_JSON)),
+      );
+      await generateOnboardingPlan(glmInput);
+      expect(mockCreate).toHaveBeenCalledTimes(1);
+      const [, , opts] = mockCreate.mock.calls[0]!;
+      expect(opts).toBeDefined();
+      expect(Object.prototype.hasOwnProperty.call(opts, 'streamIdleTimeoutMs')).toBe(false);
+      expect(opts?.streamIdleTimeoutMs).toBeUndefined();
+    }
+  });
 });

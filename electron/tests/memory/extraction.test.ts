@@ -744,3 +744,41 @@ describe('runExtraction —— system 行不入记忆提取（spec §5.5）', ()
     expect(userPrompt).not.toContain('系统管道噪声'); // system 行不入提取
   });
 });
+
+// ─── 供应商流空闲超时有界兜底（spec §5.2，Review Focus #3）───────────────────
+
+describe('runExtraction —— 供应商流空闲超时有界兜底（spec §5.2）', () => {
+  it('供应商 stream_idle_timeout_sec = 900 → createLLMProvider 第三参透传 streamIdleTimeoutMs: 900_000', async () => {
+    const sid = seedSession({ userMsgs: 2, agentMsgs: 2 });
+    getDb()
+      .prepare('UPDATE model_providers SET stream_idle_timeout_sec = ? WHERE id = ?')
+      .run(900, PROVIDER_ID);
+
+    chatMock.mockResolvedValueOnce(llmResp(JSON.stringify({ memories: [] })));
+    await runExtraction(sid);
+
+    expect(createLLMProviderMock).toHaveBeenCalledWith(
+      { provider: 'openai', model: 'gpt-4o-mini', baseUrl: 'https://api.example.com/v1' },
+      'sk-test',
+      { forceStreaming: true, streamIdleTimeoutMs: 900_000 },
+    );
+  });
+
+  it('供应商 stream_idle_timeout_sec = 0 → createLLMProvider 第三参保持 { forceStreaming: true }（不透传 0，走 600s 兜底）', async () => {
+    const sid = seedSession({ userMsgs: 2, agentMsgs: 2 });
+    getDb()
+      .prepare('UPDATE model_providers SET stream_idle_timeout_sec = ? WHERE id = ?')
+      .run(0, PROVIDER_ID);
+
+    chatMock.mockResolvedValueOnce(llmResp(JSON.stringify({ memories: [] })));
+    await runExtraction(sid);
+
+    expect(createLLMProviderMock).toHaveBeenCalledWith(
+      { provider: 'openai', model: 'gpt-4o-mini', baseUrl: 'https://api.example.com/v1' },
+      'sk-test',
+      { forceStreaming: true },
+    );
+    // 严格锁定不附带 streamIdleTimeoutMs: undefined 多余键，保既有 wire 形态
+    expect(createLLMProviderMock.mock.calls[0]?.[2]).toStrictEqual({ forceStreaming: true });
+  });
+});

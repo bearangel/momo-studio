@@ -488,4 +488,40 @@ describe('scheduleLlmTitle —— LLM 异步替换 + 竞态锁（spec §4.5）',
     const userPrompt = promptMessages?.find((m) => m.role === 'user')?.content ?? '';
     expect(userPrompt.startsWith('用户消息：帮我写一个登录页面')).toBe(true);
   });
+
+  it('供应商 stream_idle_timeout_sec = 900 → createLLMProvider 第三参透传 streamIdleTimeoutMs: 900_000（spec §5.2）', async () => {
+    const session = seedAutoSessionWithDialogue();
+    getDb()
+      .prepare('UPDATE model_providers SET stream_idle_timeout_sec = ? WHERE id = ?')
+      .run(900, PROVIDER_ID);
+
+    chatMock.mockResolvedValueOnce(llmResp('登录页实现'));
+    scheduleLlmTitle(session.id);
+
+    await vi.waitFor(() => expect(getSession(session.id)?.title).toBe('登录页实现'));
+    expect(createLLMProviderMock).toHaveBeenCalledWith(
+      { provider: 'openai', model: 'gpt-4o-mini', baseUrl: 'https://api.example.com/v1' },
+      'sk-test',
+      { forceStreaming: true, streamIdleTimeoutMs: 900_000 },
+    );
+  });
+
+  it('供应商 stream_idle_timeout_sec = 0 → createLLMProvider 第三参保持 { forceStreaming: true }（不透传 0，走 600s 兜底）', async () => {
+    const session = seedAutoSessionWithDialogue();
+    getDb()
+      .prepare('UPDATE model_providers SET stream_idle_timeout_sec = ? WHERE id = ?')
+      .run(0, PROVIDER_ID);
+
+    chatMock.mockResolvedValueOnce(llmResp('登录页实现'));
+    scheduleLlmTitle(session.id);
+
+    await vi.waitFor(() => expect(getSession(session.id)?.title).toBe('登录页实现'));
+    expect(createLLMProviderMock).toHaveBeenCalledWith(
+      { provider: 'openai', model: 'gpt-4o-mini', baseUrl: 'https://api.example.com/v1' },
+      'sk-test',
+      { forceStreaming: true },
+    );
+    // 严格锁定不附带 streamIdleTimeoutMs: undefined 多余键，保既有 wire 形态
+    expect(createLLMProviderMock.mock.calls[0]?.[2]).toStrictEqual({ forceStreaming: true });
+  });
 });

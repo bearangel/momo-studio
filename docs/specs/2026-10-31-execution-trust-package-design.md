@@ -34,6 +34,8 @@
 
 ### 3.2 D2 流空闲看门狗（裁定：全流统一，装 provider 层）
 
+> **2026-12-14 现行修订**：本节第 2 条「120s 硬编码、不做用户设置项」与第 3 条固定文案已被 `docs/specs/2026-12-14-provider-stream-idle-timeout-design.md` 取代。现行默认阈值为 **600 秒（`STREAM_IDLE_TIMEOUT_MS = 600_000`）**，并按模型供应商可配置 `stream_idle_timeout_sec`（`0` = 对话回合不限制、`30–3600` 秒整数自定义、留空走默认 600s）；响应头阶段超时与流空闲看门狗统一口径且零重试，底层 undici `headersTimeout` 同设为 `0`。其余「装在 provider 层、任何字节重置、finally 清理、与注册表心跳正交」的架构原则延续不变。
+
 1. **位置**：`chatStreamOpenAI` / `chatStreamAnthropic` 读循环内——每次 `reader.read()` 与空闲计时器竞速，**任何 read 返回即重置计时**（SSE keep-alive ping 字节也算活性——这正是正确的活性信号）。覆盖主会话 / 快速会话 / dispatch 子流 / bg，一处机制无特判，未来新会话类型自动受益
 2. **阈值**：`STREAM_IDLE_TIMEOUT_MS = 120_000`（导出常量，测试可注入时钟/阈值）。流式生成期 chunk 持续到达，120s 零字节判死，误杀面极小；不做用户设置项（YAGNI，报告未要求可配）
 3. **触发动作**：经独立 AbortController 中断读循环 + 抛类型化错误（错误名 `StreamIdleTimeout`，文案「流空闲超时（120s 无数据，疑似连接中断）」）→ 走既有错误路径：回合 failed → dispatch 链 `settle failed` → **失败回执送达 PM**。同步与 bg 天然统一（两者共享同一 provider 层），无链路特判

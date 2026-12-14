@@ -5,8 +5,9 @@ import path from 'node:path';
 import os from 'node:os';
 import fs from 'node:fs';
 import { runMigrations, closeDb, getDb } from '../../src/main/storage/db';
+import { setKeychainImpl, type KeychainImpl } from '../../src/main/storage/keychain';
 
-const { ipcHandlers, crudMocks, fetchMock } = vi.hoisted(() => {
+const { ipcHandlers, crudMocks, fetchMock, reconfigureAllRunningMembersMock } = vi.hoisted(() => {
   const ipcHandlers = new Map<string, (...args: unknown[]) => unknown>();
   return {
     ipcHandlers,
@@ -26,6 +27,7 @@ const { ipcHandlers, crudMocks, fetchMock } = vi.hoisted(() => {
       removeProviderModel: vi.fn(() => undefined),
     },
     fetchMock: vi.fn(),
+    reconfigureAllRunningMembersMock: vi.fn(async (): Promise<string[]> => []),
   };
 });
 
@@ -46,7 +48,7 @@ vi.mock('../../src/main/agent/provider-crud', () => crudMocks);
 // T3 触发源补全：provider:update 写成功后的全局重配置边界替身——不 mock 的话
 // handler 的后台动态 import 会物化真实注册表模块图并在用例外重开 DB
 vi.mock('../../src/main/agent/runtime-registry', () => ({
-  reconfigureAllRunningMembers: vi.fn(async (): Promise<string[]> => []),
+  reconfigureAllRunningMembers: reconfigureAllRunningMembersMock,
 }));
 
 import { registerProviderHandlers, testProviderConnection } from '../../src/main/agent/provider-ipc';
@@ -55,6 +57,7 @@ beforeEach(() => {
   ipcHandlers.clear();
   Object.values(crudMocks).forEach((m) => m.mockClear());
   fetchMock.mockReset();
+  reconfigureAllRunningMembersMock.mockClear();
   global.fetch = fetchMock as never;
   registerProviderHandlers();
 });
@@ -288,5 +291,105 @@ describe('provider-ipc 并发上限契约（migration 088）', () => {
       maxConcurrency?: unknown;
     }>;
     expect(res.find((p) => p.id === 'p-mc-list')?.maxConcurrency).toBe(7);
+  });
+});
+
+// ─── 流空闲超时契约（migration 096，spec 2026-12-14-provider-stream-idle-timeout）─────
+// 对标并发上限契约：接入真实 provider-crud 与临时 SQLite + 内存 keychain，验证
+// 坏值原文案 reject（不写库、不重配置）、合法更新写库后触发 reconfigureAllRunningMembers()、
+// 以及 provider:list 透出 streamIdleTimeoutSec（含 0、自定义值与缺省 null）。
+describe('provider-ipc 流空闲超时契约（migration 096）', () => {
+  type CrudModule = typeof import('../../src/main/agent/provider-crud');
+  let realCrud: CrudModule;
+  const tmpRoot = path.join(os.tmpdir(), `ap-provider-ipc-sit-${Date.now()}`);
+  const memStore = new Map<string, string>();
+  const memKeychain: KeychainImpl = {
+    async setSecret(k, v) { memStore.set(k, v); },
+    async getSecret(k) { return memStore.get(k) ?? null; },
+    async deleteSecret(k) { memStore.delete(k); },
+  };
+
+  beforeAll(async () => {
+    realCrud = await vi.importActual<CrudModule>('../../src/main/agent/provider-crud');
+  });
+
+  beforeEach(() => {
+    fs.mkdirSync(tmpRoot, { recursive: true });
+    process.env.AP_USER_DATA_DIR = tmpRoot;
+    setKeychainImpl(memKeychain);
+    runMigrations();
+    reconfigureAllRunningMembersMock.mockClear();
+  });
+
+  afterEach(() => {
+    closeDb();
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+    memStore.clear();
+    delete process.env.AP_USER_DATA_DIR;
+  });
+
+  it('provider:update 传非法 streamIdleTimeoutSec: 15 → 以原文案 reject 且不写库、不触发重配置', async () => {
+    getDb()
+      .prepare(
+        'INSERT INTO model_providers (id, name, base_url, api_key_ref, stream_idle_timeout_sec) VALUES (?, ?, ?, ?, ?)',
+      )
+      .run('p-sit-bad', '超时坏值户', 'https://x/v1', 'ref-sit-bad', 600);
+    const input = { id: 'p-sit-bad', streamIdleTimeoutSec: 15 };
+    crudMocks.updateProvider.mockImplementationOnce(
+      () => realCrud.updateProvider(input) as Promise<{ id: string }>,
+    );
+    await expect(ipcHandlers.get('provider:update')!({} as never, input)).rejects.toThrow(
+      new Error('流空闲超时须为 0（不限制）或 30–3600 的整数（秒）'),
+    );
+    expect(crudMocks.updateProvider).toHaveBeenCalledWith(input);
+    const row = getDb()
+      .prepare('SELECT stream_idle_timeout_sec FROM model_providers WHERE id = ?')
+      .get('p-sit-bad') as { stream_idle_timeout_sec: number | null };
+    expect(row.stream_idle_timeout_sec).toBe(600);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(reconfigureAllRunningMembersMock).not.toHaveBeenCalled();
+  });
+
+  it('provider:update 传合法 streamIdleTimeoutSec: 1800 → 写库后触发 reconfigureAllRunningMembers()', async () => {
+    getDb()
+      .prepare(
+        'INSERT INTO model_providers (id, name, base_url, api_key_ref) VALUES (?, ?, ?, ?)',
+      )
+      .run('p-sit-ok', '超时合法户', 'https://x/v1', 'ref-sit-ok');
+    const input = { id: 'p-sit-ok', streamIdleTimeoutSec: 1800 };
+    crudMocks.updateProvider.mockImplementationOnce(
+      () => realCrud.updateProvider(input) as Promise<{ id: string }>,
+    );
+    const res = (await ipcHandlers.get('provider:update')!({} as never, input)) as {
+      id: string;
+      streamIdleTimeoutSec?: number | null;
+    };
+    expect(crudMocks.updateProvider).toHaveBeenCalledWith(input);
+    expect(res.streamIdleTimeoutSec).toBe(1800);
+    const row = getDb()
+      .prepare('SELECT stream_idle_timeout_sec FROM model_providers WHERE id = ?')
+      .get('p-sit-ok') as { stream_idle_timeout_sec: number | null };
+    expect(row.stream_idle_timeout_sec).toBe(1800);
+    // 池内换芯通过调用期动态 import 异步发起，等待其真实落到 reconfigureAllRunningMembers
+    await vi.waitFor(() => {
+      expect(reconfigureAllRunningMembersMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('provider:list 读回项带 streamIdleTimeoutSec 字段（含 0、自定义值与缺省 null）', () => {
+    const insert = getDb().prepare(
+      'INSERT INTO model_providers (id, name, base_url, api_key_ref, stream_idle_timeout_sec) VALUES (?, ?, ?, ?, ?)',
+    );
+    insert.run('p-sit-zero', '超时不限户', 'https://x/v1', 'ref-sit-zero', 0);
+    insert.run('p-sit-custom', '超时自定义户', 'https://x/v1', 'ref-sit-custom', 1800);
+    insert.run('p-sit-null', '超时默认户', 'https://x/v1', 'ref-sit-null', null);
+    crudMocks.listProviders.mockImplementationOnce(() => realCrud.listProviders() as never);
+    const res = ipcHandlers.get('provider:list')!() as Array<{
+      id: string;
+      streamIdleTimeoutSec?: unknown;
+    }>;
+    expect(res.find((p) => p.id === 'p-sit-zero')?.streamIdleTimeoutSec).toBe(0);
+    expect(res.find((p) => p.id === 'p-sit-custom')?.streamIdleTimeoutSec).toBe(1800);
+    expect(res.find((p) => p.id === 'p-sit-null')?.streamIdleTimeoutSec).toBeNull();
   });
 });
