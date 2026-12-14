@@ -85,6 +85,21 @@ const SWITCH_PANEL_MAX_HEIGHT = 420;
 const VIEWPORT_PADDING = 12;
 const CENTERED_TOP_OFFSET = 88;
 
+/** 实测面板高度离上限不到这个像素数时视为「内容已撑满上限」（缩放下布局按设备像素取整，读数可能略小于上限） */
+const CAP_FILL_TOLERANCE_PX = 1;
+
+/**
+ * 底缘拖拽的起拖快照。
+ * - `height`：起拖基线 = 起拖时决定面板高度的那条约束——内容撑满上限时是上限，否则是内容自然高度；
+ * - `cap` / `fillsCap`：起拖时的有效上限与内容是否撑满，用来判定一次位移看不看得见（见 handleResizePointerDown）。
+ */
+interface LauncherDragStart {
+  y: number;
+  height: number;
+  cap: number;
+  fillsCap: boolean;
+}
+
 interface DisplayRowEntry {
   item: ResolvedLauncherItem;
   nameRanges?: Array<[number, number]>;
@@ -418,7 +433,7 @@ export function SessionLauncher({
   const searchInputRef = useRef<HTMLInputElement>(null);
   const titleInputRef = useRef<HTMLInputElement>(null);
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
-  const dragStartRef = useRef<{ y: number; height: number } | null>(null);
+  const dragStartRef = useRef<LauncherDragStart | null>(null);
   const lastYRef = useRef(0);
   const dragCleanupRef = useRef<(() => void) | null>(null);
   const prevOpenRef = useRef(false);
@@ -844,11 +859,15 @@ export function SessionLauncher({
   // 底缘拖拽调高（对齐 Sidebar.tsx 的 pointer-drag 契约 + try/catch jsdom 守卫）
   const handleResizePointerDown = (e: React.PointerEvent<HTMLDivElement>): void => {
     if (isSwitch) return;
-    // 以实测渲染高度为起拖基线，防止短内容面板拖拽跳变与松手回弹；jsdom 实测为 0 时回落视口钳制值（I-6）
+    // 起拖时的有效上限（= 渲染阶段给面板的 maxHeight：存储值按当前视口钳制）
+    const startCap = clampLauncherHeightForViewport(launcherHeight, window.innerHeight);
+    // 量取实测渲染高度；jsdom 不做布局读数为 0，量不到按「撑满上限」处理、基线回落到上限（I-6）
     const measured = panelRef.current?.getBoundingClientRect().height ?? 0;
-    const startHeight =
-      measured > 0 ? measured : clampLauncherHeightForViewport(launcherHeight, window.innerHeight);
-    dragStartRef.current = { y: e.clientY, height: startHeight };
+    // 面板只设 maxHeight 不设固定 height：内容撑满上限时高度 = 上限，拖动上限上下都看得见；
+    // 内容更矮时高度 = 内容自然高度，只有把上限压到内容高度以下才看得见（N-1）。
+    const fillsCap = !(measured > 0) || measured >= startCap - CAP_FILL_TOLERANCE_PX;
+    const startHeight = fillsCap ? startCap : measured;
+    dragStartRef.current = { y: e.clientY, height: startHeight, cap: startCap, fillsCap };
     lastYRef.current = e.clientY;
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -864,16 +883,24 @@ export function SessionLauncher({
       return Math.min(maxH, Math.max(LAUNCHER_HEIGHT_MIN, Math.round(h)));
     };
 
+    // 位移 delta 若落库会得到的上限。内容没撑满且上限没被压到内容高度以下时面板看不出变化，
+    // 预览停在起拖时的上限（与未拖拽时逐像素一致），不跟着手走
+    const targetFor = (start: LauncherDragStart, delta: number): number => {
+      const target = clampDrag(start.height + delta);
+      return start.fillsCap || target < start.height ? target : start.cap;
+    };
+
     let moved = false;
 
     const onMove = (ev: PointerEvent): void => {
-      if (!dragStartRef.current) return;
-      if (ev.clientY !== dragStartRef.current.y) {
+      const start = dragStartRef.current;
+      if (!start) return;
+      if (ev.clientY !== start.y) {
         moved = true;
       }
       if (!moved) return;
       lastYRef.current = ev.clientY;
-      setPreviewHeight(clampDrag(dragStartRef.current.height + ev.clientY - dragStartRef.current.y));
+      setPreviewHeight(targetFor(start, ev.clientY - start.y));
     };
 
     const cleanup = (): void => {
@@ -888,8 +915,14 @@ export function SessionLauncher({
       const start = dragStartRef.current;
       dragStartRef.current = null;
       setPreviewHeight(null);
-      if (start && moved) {
-        setLauncherHeight(clampDrag(start.height + lastYRef.current - start.y));
+      if (!start || !moved) return;
+      const target = clampDrag(start.height + lastYRef.current - start.y);
+      // 只有看得见的位移才落库（N-1，反目标「轻点拖拽手柄就覆写持久化高度」同族）：
+      // 内容撑满上限 → 上限变了面板就变；内容更矮 → 只有上限被压到内容高度以下才看得见，
+      // 向下拖放大不了面板，持久化高度原样保留
+      const visibleChange = start.fillsCap ? target !== start.height : target < start.height;
+      if (visibleChange) {
+        setLauncherHeight(target);
       }
     };
 

@@ -140,6 +140,25 @@ function setViewport(width: number, height: number): void {
   Object.defineProperty(window, 'innerHeight', { configurable: true, writable: true, value: height });
 }
 
+/**
+ * 给面板节点钉一个实测渲染高度，模拟真实浏览器里 getBoundingClientRect 的读数
+ * （jsdom 不做布局，读数恒为 0——生产代码把 0 当「量不到」回落到视口钳制后的上限）。
+ * 同一节点重复调用只更新读数（模拟拖拽后内容撑满新上限）。
+ */
+function mockPanelHeight(panel: HTMLElement, height: number): void {
+  vi.spyOn(panel, 'getBoundingClientRect').mockReturnValue({
+    x: 0,
+    y: 88,
+    width: 540,
+    height,
+    top: 88,
+    right: 540,
+    bottom: 88 + height,
+    left: 0,
+    toJSON: () => ({}),
+  });
+}
+
 beforeEach(() => {
   localStorage.clear();
   setViewport(1280, 900);
@@ -1013,33 +1032,152 @@ describe('SessionLauncher — 11. 独立审阅回归锁（焦点 / 轻点手柄 
     expect(useUiStore.getState().launcherHeight).toBe(520);
   });
 
-  it('回归 #6（I-6）：短内容面板从实测高度起拖且预览只驱 maxHeight 不强设固定 height', () => {
+  it('回归 #6（I-6 / N-1）：短内容面板向下拖拽看不出变化——预览与持久化高度都保持不变，且不强设固定 height', () => {
     setViewport(1280, 900);
     render(<SessionLauncher open onClose={() => {}} />);
     const panel = screen.getByTestId('session-launcher');
     const resizer = screen.getByTestId('launcher-height-resizer');
 
     // 模拟短内容列表实测高度 280px（远小于持久化上限 520px）
-    vi.spyOn(panel, 'getBoundingClientRect').mockReturnValue({
-      x: 0,
-      y: 88,
-      width: 540,
-      height: 280,
-      top: 88,
-      right: 540,
-      bottom: 368,
-      left: 0,
-      toJSON: () => ({}),
-    });
+    mockPanelHeight(panel, 280);
+    expect(panel.style.maxHeight).toBe('520px');
 
     fireEvent.pointerDown(resizer, { clientY: 368, pointerId: 1 });
     fireEvent.pointerMove(window, { clientY: 468, pointerId: 1 });
 
-    // 预览只改 maxHeight（280 + 100 = 380），不强行写 height 撑出大块空白
-    expect(panel.style.maxHeight).toBe('380px');
+    // 内容不够高时向下拖放大不了面板：预览上限维持起拖前的 520px（不是 280 + 100 = 380），
+    // 也不强行写 height 撑出大块空白
+    expect(panel.style.maxHeight).toBe('520px');
     expect(panel.style.height).toBe('');
 
     fireEvent.pointerUp(window, { clientY: 468, pointerId: 1 });
+    expect(useUiStore.getState().launcherHeight).toBe(520);
+    expect(panel.style.maxHeight).toBe('520px');
+  });
+
+  it('回归 #6a（N-1）：短内容面板轻移 1px 松手不落库（旧实现把持久化高度改写成下限 360）', () => {
+    setViewport(1280, 900);
+    render(<SessionLauncher open onClose={() => {}} />);
+    const panel = screen.getByTestId('session-launcher');
+    const resizer = screen.getByTestId('launcher-height-resizer');
+    mockPanelHeight(panel, 280);
+
+    fireEvent.pointerDown(resizer, { clientY: 368, pointerId: 1 });
+    fireEvent.pointerMove(window, { clientY: 369, pointerId: 1 });
+    expect(panel.style.maxHeight).toBe('520px');
+    fireEvent.pointerUp(window, { clientY: 369, pointerId: 1 });
+    expect(useUiStore.getState().launcherHeight).toBe(520);
+  });
+
+  it('回归 #6b（N-1）：短内容（实测 440 < 上限 520）向上拖 40px 看得见收窄，持久化 clampDrag(440 − 40) = 400 且松手不回弹', () => {
+    setViewport(1280, 900);
+    render(<SessionLauncher open onClose={() => {}} />);
+    const panel = screen.getByTestId('session-launcher');
+    const resizer = screen.getByTestId('launcher-height-resizer');
+    mockPanelHeight(panel, 440);
+
+    fireEvent.pointerDown(resizer, { clientY: 528, pointerId: 1 });
+    fireEvent.pointerMove(window, { clientY: 488, pointerId: 1 });
+
+    // 从实测高度起拖（不是从上限 520 起跳）：预览 = 440 − 40；拖拽期间不提前写 store
+    expect(panel.style.maxHeight).toBe('400px');
+    expect(useUiStore.getState().launcherHeight).toBe(520);
+
+    fireEvent.pointerUp(window, { clientY: 488, pointerId: 1 });
+    expect(useUiStore.getState().launcherHeight).toBe(400);
+    // 松手后的渲染上限与松手前的预览一致，不回弹
+    expect(panel.style.maxHeight).toBe('400px');
+  });
+
+  it('回归 #6c（N-1）：内容已撑满上限（实测 520）时上下拖都看得见——下拖 80px 持久化 600、上拖 80px 持久化 440', () => {
+    setViewport(1280, 900);
+    render(<SessionLauncher open onClose={() => {}} />);
+    const panel = screen.getByTestId('session-launcher');
+    const resizer = screen.getByTestId('launcher-height-resizer');
+    mockPanelHeight(panel, 520);
+
+    // 向下 80px：面板随上限放大，持久化 520 + 80
+    fireEvent.pointerDown(resizer, { clientY: 608, pointerId: 1 });
+    fireEvent.pointerMove(window, { clientY: 688, pointerId: 1 });
+    expect(panel.style.maxHeight).toBe('600px');
+    expect(useUiStore.getState().launcherHeight).toBe(520);
+    fireEvent.pointerUp(window, { clientY: 688, pointerId: 1 });
+    expect(useUiStore.getState().launcherHeight).toBe(600);
+
+    // 内容足够多，撑满新上限 600；再向上 80px：持久化 600 − 80
+    mockPanelHeight(panel, 600);
+    fireEvent.pointerDown(resizer, { clientY: 688, pointerId: 2 });
+    fireEvent.pointerMove(window, { clientY: 608, pointerId: 2 });
+    expect(panel.style.maxHeight).toBe('520px');
+    fireEvent.pointerUp(window, { clientY: 608, pointerId: 2 });
+    expect(useUiStore.getState().launcherHeight).toBe(520);
+  });
+
+  it('回归 #6d（N-1）：实测高度比上限小不到 1px（缩放下按设备像素取整）仍按「撑满」处理，起拖基线取上限', () => {
+    setViewport(1280, 900);
+    render(<SessionLauncher open onClose={() => {}} />);
+    const panel = screen.getByTestId('session-launcher');
+    const resizer = screen.getByTestId('launcher-height-resizer');
+    mockPanelHeight(panel, 519.4);
+
+    // 向下 80px：持久化 520 + 80 = 600（不是 round(519.4 + 80) = 599）
+    fireEvent.pointerDown(resizer, { clientY: 607, pointerId: 1 });
+    fireEvent.pointerMove(window, { clientY: 687, pointerId: 1 });
+    fireEvent.pointerUp(window, { clientY: 687, pointerId: 1 });
+    expect(useUiStore.getState().launcherHeight).toBe(600);
+
+    // 向上 80px：持久化 600 − 80 = 520
+    mockPanelHeight(panel, 599.4);
+    fireEvent.pointerDown(resizer, { clientY: 687, pointerId: 2 });
+    fireEvent.pointerMove(window, { clientY: 607, pointerId: 2 });
+    fireEvent.pointerUp(window, { clientY: 607, pointerId: 2 });
+    expect(useUiStore.getState().launcherHeight).toBe(520);
+  });
+
+  it('回归 #6e（N-1 边界）：内容矮于最小高度（实测 300 < 360）时上下拖都看不出变化，不落库', () => {
+    setViewport(1280, 900);
+    render(<SessionLauncher open onClose={() => {}} />);
+    const panel = screen.getByTestId('session-launcher');
+    const resizer = screen.getByTestId('launcher-height-resizer');
+    mockPanelHeight(panel, 300);
+
+    // 向上 100px：clampDrag(300 − 100) 被抬到下限 360，仍不低于内容自然高度 300，面板不会变矮
+    fireEvent.pointerDown(resizer, { clientY: 388, pointerId: 1 });
+    fireEvent.pointerMove(window, { clientY: 288, pointerId: 1 });
+    expect(panel.style.maxHeight).toBe('520px');
+    fireEvent.pointerUp(window, { clientY: 288, pointerId: 1 });
+    expect(useUiStore.getState().launcherHeight).toBe(520);
+
+    // 向下 100px：同样放大不了
+    fireEvent.pointerDown(resizer, { clientY: 388, pointerId: 2 });
+    fireEvent.pointerMove(window, { clientY: 488, pointerId: 2 });
+    expect(panel.style.maxHeight).toBe('520px');
+    fireEvent.pointerUp(window, { clientY: 488, pointerId: 2 });
+    expect(useUiStore.getState().launcherHeight).toBe(520);
+  });
+
+  it('回归 #6f（N-1）：量不到高度（jsdom）按「撑满上限」处理、基线取视口钳制后的上限；已顶到视口最大高度时继续向下拖不落库', () => {
+    useUiStore.getState().setLauncherHeight(760);
+    setViewport(1280, 620);
+
+    render(<SessionLauncher open onClose={() => {}} />);
+    const panel = screen.getByTestId('session-launcher');
+    const resizer = screen.getByTestId('launcher-height-resizer');
+    // 不钉实测高度：jsdom 读数恒为 0，走生产代码的「量不到」回落路径
+    expect(panel.style.maxHeight).toBe('480px');
+
+    // 向下 100px：上限已是视口允许的最大值（620 − 140 = 480），面板看不出变化，存储值 760 原样保留
+    fireEvent.pointerDown(resizer, { clientY: 580, pointerId: 1 });
+    fireEvent.pointerMove(window, { clientY: 680, pointerId: 1 });
+    expect(panel.style.maxHeight).toBe('480px');
+    fireEvent.pointerUp(window, { clientY: 680, pointerId: 1 });
+    expect(useUiStore.getState().launcherHeight).toBe(760);
+
+    // 向上 100px：看得见收窄，按基线 480 落库 480 − 100 = 380
+    fireEvent.pointerDown(resizer, { clientY: 580, pointerId: 2 });
+    fireEvent.pointerMove(window, { clientY: 480, pointerId: 2 });
+    expect(panel.style.maxHeight).toBe('380px');
+    fireEvent.pointerUp(window, { clientY: 480, pointerId: 2 });
     expect(useUiStore.getState().launcherHeight).toBe(380);
   });
 
