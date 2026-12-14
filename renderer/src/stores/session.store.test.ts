@@ -656,6 +656,10 @@ describe('session.store — 只读态与聚焦信号（v25 spec §7「会话只�
     expect(useSessionStore.getState().mentionScope).toBe('file');
     useSessionStore.getState().closeMentionScope();
     expect(useSessionStore.getState().mentionScope).toBeNull();
+    // 直接置位 scope（不递增 mentionTrigger——供手动 @ 钻入含空格目录平滑切入使用）
+    useSessionStore.getState().openMentionScope('file');
+    expect(useSessionStore.getState().mentionScope).toBe('file');
+    expect(useSessionStore.getState().mentionTrigger).toBeNull();
     useSessionStore.getState().reset();
     expect(useSessionStore.getState().mentionTrigger).toBeNull();
     expect(useSessionStore.getState().mentionScope).toBeNull();

@@ -244,6 +244,8 @@ interface SessionState {
   bumpMentionTrigger: (kind: MentionTriggerKind) => void;
   /** 消费触发信号（MentionInput 开菜单后回写清空；一次性语义防重挂载回放） */
   consumeMentionTrigger: () => void;
+  /** 直接置位按钮限定菜单的组（不触发 mentionTrigger 复位——供手动 @ 钻入含空格目录平滑切入使用） */
+  openMentionScope: (kind: MentionTriggerKind) => void;
   /** 清空按钮限定菜单的组（菜单生命周期结束） */
   closeMentionScope: () => void;
   /** 重置全部状态（登出时调用） */
@@ -760,6 +762,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     })),
 
   consumeMentionTrigger: () => set({ mentionTrigger: null }),
+
+  openMentionScope: (kind) => set({ mentionScope: kind }),
 
   closeMentionScope: () => set({ mentionScope: null }),
 

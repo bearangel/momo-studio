@@ -34,6 +34,7 @@ function harnessUi(handle: HandleRef, props: Partial<RichComposerProps> = {}) {
       placeholder={props.placeholder ?? '输入消息'}
       ariaLabel={props.ariaLabel ?? '消息输入框'}
       onInputText={props.onInputText ?? vi.fn()}
+      onSegmentsChange={props.onSegmentsChange}
       onEnter={props.onEnter ?? vi.fn()}
       onEscape={props.onEscape ?? vi.fn()}
       onNavigate={props.onNavigate}
@@ -695,5 +696,112 @@ describe('RichComposer 拖拽全文件路由（onDropFiles）', () => {
     fireEvent.paste(editor(), { clipboardData: { files: [txt] } });
     expect(onDropFiles).not.toHaveBeenCalled();
     expect(onPasteImage).not.toHaveBeenCalled();
+  });
+});
+
+// === 文件夹钻入辅助（2026-12-13 Task 11：deleteBeforeCaret 与光标在末时 ArrowRight 透传）===
+describe('RichComposer deleteBeforeCaret 与 ArrowRight 导航', () => {
+  function captureKeyDownPrevented(el: HTMLElement): () => boolean {
+    let evt: KeyboardEvent | null = null;
+    el.addEventListener('keydown', (e) => {
+      evt = e as KeyboardEvent;
+    });
+    return () => evt?.defaultPrevented ?? false;
+  }
+
+  it('deleteBeforeCaret 静默删掉光标前指定字符：不发 onInputText，更新 onSegmentsChange，保留前文', () => {
+    const onInputText = vi.fn();
+    const onSegmentsChange = vi.fn();
+    const h = mount({ onInputText, onSegmentsChange });
+    h.setSegments([{ type: 'text', text: '请看 @需求' }]);
+    onInputText.mockClear();
+    onSegmentsChange.mockClear();
+
+    const textNode = editor().firstChild as Text;
+    setCaret(textNode, '请看 @需求'.length);
+    h.deleteBeforeCaret(3);
+
+    expect(h.getSegments()).toEqual([{ type: 'text', text: '请看 ' }]);
+    expect(onInputText).not.toHaveBeenCalled();
+    expect(onSegmentsChange).toHaveBeenCalledWith([{ type: 'text', text: '请看 ' }]);
+  });
+
+  it('deleteBeforeCaret 清空全部内容时还原干净空 DOM（:empty 占位符可用）', () => {
+    const h = mount();
+    h.setSegments([{ type: 'text', text: '@需求' }]);
+    const textNode = editor().firstChild as Text;
+    setCaret(textNode, 3);
+    h.deleteBeforeCaret(3);
+
+    expect(h.getSegments()).toEqual([]);
+    expect(editor().childNodes.length).toBe(0);
+  });
+
+  it('deleteBeforeCaret 支持 root 元素层光标（moveCaretToEnd 后形态）', () => {
+    const h = mount();
+    h.setSegments([{ type: 'text', text: '前文 @erp' }]);
+    h.moveCaretToEnd();
+    h.deleteBeforeCaret(4);
+
+    expect(h.getSegments()).toEqual([{ type: 'text', text: '前文 ' }]);
+  });
+
+  it('ArrowRight 仅在光标位于编辑器末尾时透传给 onNavigate；被消费时 preventDefault', () => {
+    const onNavigate = vi.fn(() => true);
+    const h = mount({ onNavigate });
+    const el = editor();
+    const getPrevented = captureKeyDownPrevented(el);
+    h.setSegments([{ type: 'text', text: '@src' }]);
+    setCaret(el.firstChild as Text, 4);
+
+    fireEvent.keyDown(el, { key: 'ArrowRight' });
+    expect(onNavigate).toHaveBeenCalledWith('ArrowRight');
+    expect(getPrevented()).toBe(true);
+  });
+
+  it('ArrowRight 在句中光标 / 非折叠选区 / 位于 pill 前时不触发 onNavigate，保留原生右移', () => {
+    const onNavigate = vi.fn(() => true);
+    const h = mount({ onNavigate });
+    const el = editor();
+    const getPrevented = captureKeyDownPrevented(el);
+
+    // 1. 句中光标
+    h.setSegments([{ type: 'text', text: '@src 后文' }]);
+    setCaret(el.firstChild as Text, 4);
+    fireEvent.keyDown(el, { key: 'ArrowRight' });
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(getPrevented()).toBe(false);
+
+    // 2. 光标在 pill 之前
+    h.setSegments([{ type: 'text', text: '@src' }, agentPill]);
+    setCaret(el.firstChild as Text, 4);
+    fireEvent.keyDown(el, { key: 'ArrowRight' });
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(getPrevented()).toBe(false);
+
+    // 3. 非折叠选区
+    h.setSegments([{ type: 'text', text: '@src' }]);
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.setStart(el.firstChild as Text, 0);
+    range.setEnd(el.firstChild as Text, 4);
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+    fireEvent.keyDown(el, { key: 'ArrowRight' });
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(getPrevented()).toBe(false);
+  });
+
+  it('ArrowRight 在末尾但 onNavigate 返回 false 时不 preventDefault', () => {
+    const onNavigate = vi.fn(() => false);
+    const h = mount({ onNavigate });
+    const el = editor();
+    const getPrevented = captureKeyDownPrevented(el);
+    h.setSegments([{ type: 'text', text: '@src' }]);
+    setCaret(el.firstChild as Text, 4);
+
+    fireEvent.keyDown(el, { key: 'ArrowRight' });
+    expect(onNavigate).toHaveBeenCalledWith('ArrowRight');
+    expect(getPrevented()).toBe(false);
   });
 });
