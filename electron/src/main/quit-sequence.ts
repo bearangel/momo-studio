@@ -20,6 +20,10 @@ import type { OwnershipEngine, SweepReport } from './sandbox/win-process-ownersh
 export const QUIT_BUDGET_MS = 15000;
 /** 等待插件服务停止的单步上限（毫秒） */
 export const PLUGIN_STOP_TIMEOUT_MS = 3000;
+/** 停止后台文件索引子进程的单步上限（毫秒，spec 2026-12-13 §4.2.4 & 附录 A R3） */
+export const FILE_INDEX_STOP_TIMEOUT_MS = 1000;
+/** 停止后台文件索引子进程的退出步骤名称（用于顺序锁与日志识别） */
+export const FILE_INDEX_STOP_STEP_NAME = 'stop-file-index-worker';
 /** Windows 退出清扫做第二次复核所需的最低剩余预算（毫秒） */
 export const WIN_SWEEP_VERIFY_MIN_REMAIN_MS = 6000;
 
@@ -210,4 +214,46 @@ export async function winSweepTwice(
     return engine.sweep('quit');
   }
   return first;
+}
+
+/**
+ * 构造停止后台文件索引子进程的退出步骤（spec 2026-12-13 §4.2.4 & R3）：
+ * 单步上限 `FILE_INDEX_STOP_TIMEOUT_MS`（1000ms），必须排在 `will-quit` / `exitNow` 的
+ * `closeFileIoForQuit()` 之前，避免 worker 在途代理读 `.gitignore` 时撞上已关闭的 FileIoService。
+ */
+export function fileIndexStopStep(shutdown: (timeoutMs: number) => Promise<void>): QuitStep {
+  return {
+    name: FILE_INDEX_STOP_STEP_NAME,
+    timeoutMs: FILE_INDEX_STOP_TIMEOUT_MS,
+    run: () => shutdown(FILE_INDEX_STOP_TIMEOUT_MS),
+  };
+}
+
+/**
+ * 超预算强退兜底清理（评审裁定 R3）：严格按「同步强杀文件索引子进程 → 关闭 FileIo → 强制退出」
+ * 顺序执行；前两步各自 try/catch 记 warn，互不阻断，且 `exit()` 在 `finally` 中必被调用。
+ */
+export function runExitNowCleanup(deps: {
+  forceKillFileIndex: () => void;
+  closeFileIo: () => void;
+  exit: () => void;
+}): void {
+  try {
+    deps.forceKillFileIndex();
+  } catch (err) {
+    logger.warn('超预算退出前强杀文件索引子进程失败（继续强退）', {
+      step: 'forceKillFileIndex',
+      error: err instanceof Error ? err.message : String(err),
+    });
+  }
+  try {
+    deps.closeFileIo();
+  } catch (err) {
+    logger.warn('超预算退出前关闭文件 IO 失败（继续强退）', {
+      step: 'closeFileIo',
+      error: err instanceof Error ? err.message : String(err),
+    });
+  } finally {
+    deps.exit();
+  }
 }

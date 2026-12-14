@@ -16,8 +16,8 @@
 // 五道门禁（对打包产物做）：
 //   G1 asar 内 momo-hub-protocol 版本与 electron/package.json 的 pin 一致；
 //   G2 asar 内协议 PROTOCOL_VERSION 与仓库实装副本一致；
-//   G3 runtime 子进程 eager 依赖图零 electron 运行期依赖（图规模 ≥ 200）；
-//   G4 打包产物以 ELECTRON_RUN_AS_NODE 加载 runtime-entry.js 成功（LOADED_OK）；
+//   G3 runtime 与 file-index-worker 双子进程 eager 依赖图零 electron 运行期依赖（图规模 ≥ 200）；
+//   G4 打包产物以 ELECTRON_RUN_AS_NODE 加载 runtime-entry.js 与 file-index-worker.js（干载）成功（LOADED_OK）；
 //   G5 包内原生模块（better-sqlite3 / keytar / jieba）在打包运行时下真实加载
 //      （与预检同一检查脚本 native-load-check.cjs，只是根目录换成包内 app.asar）。
 //
@@ -312,7 +312,9 @@ async function main() {
     }
     log(`✓ G1 asar 内协议包版本 = ${probe.protocolPkg}（与 pin ${pin.pinTag} 一致）`);
     log(`✓ G2 asar 内协议版本 = ${probe.protocolVersion}（与仓库实装一致）`);
-    log(`✓ G3 eager 图 ${probe.graphSize} 模块，零 electron 运行期依赖`);
+    log(
+      `✓ G3 eager 图 runtime=${probe.graphSize} 模块 / file-index-worker=${probe.fileIndexGraphSize ?? '?'} 模块，零 electron 运行期依赖`,
+    );
 
     // G4：打包运行时真实加载 runtime-entry（历史 P0 的真实崩溃点）
     const loadRun = spawnSync(
@@ -329,6 +331,29 @@ async function main() {
       die(`G4 失败：打包 runtime-entry 加载失败\n${loadRun.stdout}\n${loadRun.stderr}`);
     }
     log('✓ G4 ELECTRON_RUN_AS_NODE 下 runtime-entry 加载成功（LOADED_OK）');
+
+    // G4（文件索引子进程）：干载守卫校验 file-index-worker.js 可正常加载且不阻塞事件循环
+    const workerLoadRun = spawnSync(
+      binaryPath,
+      [
+        '-e',
+        "require(process.argv[process.argv.length-1]);console.log('LOADED_OK')",
+        path.join(asarPath, 'dist', 'main', 'files', 'index', 'file-index-worker.js'),
+      ],
+      {
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          ELECTRON_RUN_AS_NODE: '1',
+          FILE_INDEX_WORKER_DRY_LOAD: '1',
+        },
+      },
+    );
+    guardSpawn(workerLoadRun, '门禁 G4（file-index-worker 加载）');
+    if (workerLoadRun.status !== 0 || !(workerLoadRun.stdout ?? '').includes('LOADED_OK')) {
+      die(`G4 失败：打包 file-index-worker 加载失败\n${workerLoadRun.stdout}\n${workerLoadRun.stderr}`);
+    }
+    log('✓ G4 ELECTRON_RUN_AS_NODE 下 file-index-worker 加载成功（LOADED_OK）');
 
     // G5：包内原生模块在打包运行时下真实加载（与预检同一脚本，根换成 asar）
     const g5Run = spawnSync(binaryPath, [nativeLoadCheck, asarPath], {

@@ -404,32 +404,32 @@ describe('CapabilityPanel — 搜索', () => {
     expect(chip('在看板上建任务（create_task）')).toBeInTheDocument();
     expect(screen.queryByRole('checkbox', { name: /list_delegation_targets/ })).toBeNull();
 
-    // 英文片段 re 命中三组的行（read_file / grep / create_task）；组名都不含 re，所以只留命中行
-    // 「全部结果」的计数 = 各命中组整组计数之和（1/2 + 1/1 + 0/1）
-    fireEvent.change(search, { target: { value: 're' } });
-    expect(screen.getAllByRole('tab')).toHaveLength(4);
-    expect(selectedTab()).toHaveAccessibleName('全部结果 2/4');
+    // 英文片段 ea 命中两组的行（read_file / create_task；write_file / grep / bash 不含 ea），
+    // 组名都不含 ea，所以只留命中行（write_file 同在「文件」组内但不命中，验证组内行级过滤；
+    // 「re」在统一模糊跳词下会命中 w-r-i-t-e，故换用不含跳字碰撞的「ea」锁同类行为）
+    // 「全部结果」的计数 = 各命中组整组计数之和（1/2 + 0/1 = 1/3）
+    fireEvent.change(search, { target: { value: 'ea' } });
+    expect(screen.getAllByRole('tab')).toHaveLength(3);
+    expect(selectedTab()).toHaveAccessibleName('全部结果 1/3');
     expect(tab('文件 1/2')).toBeInTheDocument();
-    expect(tab('搜索 1/1')).toBeInTheDocument();
+    expect(tab('任务 0/1')).toBeInTheDocument();
     expect(chip('读取文件（read_file）')).toBeInTheDocument();
-    expect(chip('内容搜索（grep）')).toBeInTheDocument();
     expect(chip('在看板上建任务（create_task）')).toBeInTheDocument();
-    // 没命中的行不出现（write_file 不含 re；bash 所在组没有命中行）
+    // 没命中的行不出现（write_file 不含 ea；bash / grep 所在组没有命中行）
     expect(screen.queryByRole('checkbox', { name: '写入文件（write_file）' })).toBeNull();
     expect(screen.queryByRole('checkbox', { name: '终端命令（bash）' })).toBeNull();
 
     // 点目录某组 = 只看该组命中
-    fireEvent.click(tab('搜索 1/1'));
-    expect(tab('搜索 1/1')).toHaveAttribute('aria-selected', 'true');
-    expect(tab('全部结果 2/4')).toHaveAttribute('aria-selected', 'false');
-    expect(chip('内容搜索（grep）')).toBeInTheDocument();
-    expect(screen.queryByRole('checkbox', { name: '读取文件（read_file）' })).toBeNull();
+    fireEvent.click(tab('文件 1/2'));
+    expect(tab('文件 1/2')).toHaveAttribute('aria-selected', 'true');
+    expect(tab('全部结果 1/3')).toHaveAttribute('aria-selected', 'false');
+    expect(chip('读取文件（read_file）')).toBeInTheDocument();
     expect(screen.queryByRole('checkbox', { name: '在看板上建任务（create_task）' })).toBeNull();
     // 搜索期间仍可勾选（取消已启用项）
-    fireEvent.click(chip('内容搜索（grep）'));
-    expect(onChange).toHaveBeenLastCalledWith(caps(['read_file']));
+    fireEvent.click(chip('读取文件（read_file）'));
+    expect(onChange).toHaveBeenLastCalledWith(caps(['grep']));
     // 点回「全部结果」= 再看全部命中
-    fireEvent.click(tab('全部结果 2/4'));
+    fireEvent.click(tab('全部结果 1/3'));
     expect(chip('读取文件（read_file）')).toBeInTheDocument();
     expect(chip('在看板上建任务（create_task）')).toBeInTheDocument();
 

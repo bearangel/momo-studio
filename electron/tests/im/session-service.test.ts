@@ -623,6 +623,65 @@ describe('sendUserMessage 全链', () => {
     expect(parsed.files[0].path).toBe('src/components/Button.tsx');
   });
 
+  it('空正文 + 仅 context.folders（无 skills/files） → 占位标题回退为文件夹末段名', async () => {
+    const db = getDb();
+    seedWorkspace(db, 'ws1');
+    seedAgentDef(db, 'def-a', 'A');
+    seedMember(db, 'inst-a', 'def-a');
+    const s = insertSession({ workspaceId: 'ws1', title: '新会话', titleAuto: true });
+    addSessionMember(s.id, 'inst-a', true);
+
+    const { router } = makeSpyRouter();
+    setSessionRouter(router);
+
+    await sendUserMessage({
+      sessionId: s.id,
+      body: '',
+      context: { skills: [], files: [], folders: [{ path: 'backend/erp-order' }] },
+    });
+
+    expect(getSession(s.id)!.title).toBe('erp-order');
+
+    const row = db
+      .prepare('SELECT context_json FROM messages WHERE session_id = ? ORDER BY created_at DESC LIMIT 1')
+      .get(s.id) as { context_json: string | null };
+    expect(row.context_json).not.toBeNull();
+    const parsed = JSON.parse(row.context_json!);
+    expect(parsed.folders[0].path).toBe('backend/erp-order');
+  });
+
+  it('空正文 + context.folders 带尾斜杠 → 占位标题仍取末段名且 files 优先于 folders', async () => {
+    const db = getDb();
+    seedWorkspace(db, 'ws1');
+    seedAgentDef(db, 'def-a', 'A');
+    seedMember(db, 'inst-a', 'def-a');
+    const s1 = insertSession({ workspaceId: 'ws1', title: '新会话', titleAuto: true });
+    const s2 = insertSession({ workspaceId: 'ws1', title: '新会话', titleAuto: true });
+    addSessionMember(s1.id, 'inst-a', true);
+    addSessionMember(s2.id, 'inst-a', true);
+
+    const { router } = makeSpyRouter();
+    setSessionRouter(router);
+
+    await sendUserMessage({
+      sessionId: s1.id,
+      body: '',
+      context: { skills: [], files: [], folders: [{ path: 'docs/design/' }] },
+    });
+    expect(getSession(s1.id)!.title).toBe('design');
+
+    await sendUserMessage({
+      sessionId: s2.id,
+      body: '',
+      context: {
+        skills: [],
+        files: [{ path: 'src/index.ts' }],
+        folders: [{ path: 'docs/design' }],
+      },
+    });
+    expect(getSession(s2.id)!.title).toBe('index.ts');
+  });
+
   it('空正文 + context 全空（skills:[], files:[]） → titleSource 为空串 → 不改占位', async () => {
     const db = getDb();
     seedWorkspace(db, 'ws1');

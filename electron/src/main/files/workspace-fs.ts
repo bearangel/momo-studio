@@ -2,8 +2,21 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isInsideDir, PATH_SEMANTICS_WIN32 } from '../platform/paths';
+import {
+  fuzzyFilterPaths,
+  normalizeSearchPath,
+  type PathCandidate,
+} from '../search/fuzzy-match';
 import { DirectContentIo } from './file-io/content-io';
 import type { ContentIo } from './file-io/types';
+import {
+  isAlwaysHiddenEntry,
+  isIgnoredByLayers,
+  loadGitignoreLayer,
+  type GitignoreLayer,
+  type IgnoreLoadHooks,
+} from './index/ignore-rules';
+import { SCAN_CONCURRENCY } from './index/workspace-file-index';
 
 export interface DirEntry {
   name: string;
@@ -19,13 +32,39 @@ export interface SearchHit {
 }
 
 /**
- * 文件名搜索结果（file:searchNames 返回形状，2026-11-11 方案 C）。
- * truncated 只表达「遍历预算提前结束、结果可能不完整」；结果数达到 limit
+ * 文件名搜索结果（file:searchNames 返回形状，spec §4.2.5）。
+ * truncated 只表达「遍历预算/上限/中止信号提前结束、结果可能不完整」；结果数达到 limit
  * 属正常截断（truncated=false），UI 侧用各自的结果上限提示表达。
  */
 export interface SearchResponse {
   hits: SearchHit[];
   truncated: boolean;
+  /** 匹配总数（可选，兼容既有仅断言 `{ hits, truncated }` 的调用方） */
+  totalMatched?: number;
+  /** 首次文件索引仍在后台构建中（可选，主进程兜底扫盘不置 true） */
+  indexing?: boolean;
+}
+
+/** `WorkspaceFS.searchNames` / `searchNamesWithMeta` 可选搜索参数 */
+export interface SearchNamesOptions {
+  /** 显式目录范围限定（不含尾斜杠，仅返回该目录后代） */
+  dirPrefix?: string;
+  /** 仅读取工作空间根目录一层并叠加过滤规则（空 `@` 菜单兜底路径） */
+  rootOnly?: boolean;
+  /** 外部取消信号：中止时安全返回已有/空结果并置 `truncated: true`，不抛错 */
+  signal?: AbortSignal;
+}
+
+/** 带精确匹配总数的搜索结果（供 `FileIndexManager` 熔断降级路径消费） */
+export interface SearchResponseWithMeta extends SearchResponse {
+  totalMatched: number;
+}
+
+interface SearchBfsTask {
+  absDir: string;
+  relDir: string;
+  depth: number;
+  layers: readonly GitignoreLayer[];
 }
 
 /** searchNames 默认结果上限（spec §5.1） */
@@ -41,6 +80,20 @@ const SEARCH_TIME_BUDGET_MS = 1500;
  *  取 100 万——本仓库实测 269,639 条遍历约 0.9s（< 时间预算），
  *  兜底不得先于时间预算把正常大仓库截断。 */
 const SEARCH_TRAVERSAL_CAP_DEFAULT = 1_000_000;
+
+/** 构造带预归一路径与 basename 起始下标的 `PathCandidate` */
+function makeSearchCandidate(relPath: string, isDirectory: boolean, depth: number): PathCandidate {
+  const lowerPath = normalizeSearchPath(relPath);
+  const slashIdx =
+    relPath.length === lowerPath.length ? relPath.lastIndexOf('/') : lowerPath.lastIndexOf('/');
+  return {
+    path: relPath,
+    lowerPath,
+    baseStart: slashIdx === -1 ? 0 : slashIdx + 1,
+    depth,
+    isDirectory,
+  };
+}
 
 // 模块级默认内容通道（主进程/子进程 boot 时设定；未设定 = direct 行为）：
 let defaultContentIo: ContentIo | null = null;
@@ -212,71 +265,267 @@ export class WorkspaceFS {
   }
 
   /**
-   * 递归文件名搜索（spec §5.1）：从 workspace 根遍历，**相对路径**（含目录
-   * 前缀）大小写不敏感子串匹配——输入目录名即可命中其下文件、输入 `dir/`
-   * 即展开该目录内容（2026-11-11 B 方案；旧实现只匹配 basename，输入目录名
-   * 只命中目录本身，renderer 过滤目录后列表为空）。
-   * .git* 前缀与 node_modules 条目排除（与 listDir 一致）；符号链接目录不进入
-   * （Dirent.isDirectory 对 symlink 为 false，天然防环）。
-   * 预算：时间 timeBudgetMs（默认 1500ms）+ 条目数 traversalCap 绝对兜底；任一
-   * 触发即停止遍历并置 truncated=true。
-   * 空 query = match-all 全量列举（2026-11-05：会话工具条「文件」按钮限定
-   * 菜单的全量浏览数据源）。
+   * 递归文件名搜索核心实现（spec §4.2.2 / §4.2.4 兜底扫描）：
+   * - 扫描前仅对 `rootDir` 调用一次 `fs.realpathSync`，移除原每目录同步 `assertInWorkspace`；
+   * - 并发 BFS（`SCAN_CONCURRENCY = 16`）读取 `readdir({ withFileTypes: true })`，
+   *   符号链接目录绝不递归进入（防环防逃逸），符号链接文件按普通条目收录；
+   * - 复用 `ignore-rules.ts`（`.git*` 排除 `.github` + 18 个默认黑名单目录 + 多仓嵌套 `.gitignore`）
+   *   与 `fuzzy-match.ts`（跳字模糊、多词无序、相关度排序、显式 `dirPrefix` 与尾 `/` 语义）；
+   * - 保留 `timeBudgetMs` / `traversalCap` / `limit` 保护语义，支持 `rootOnly` 与 `AbortSignal` 取消。
    */
-  async searchNames(
+  private async searchNamesCore(
     query: string,
     limit: number = SEARCH_LIMIT_DEFAULT,
     timeBudgetMs: number = SEARCH_TIME_BUDGET_MS,
     traversalCap: number = SEARCH_TRAVERSAL_CAP_DEFAULT,
-  ): Promise<SearchResponse> {
-    const q = query.trim().toLowerCase();
-    const hits: SearchHit[] = [];
+    opts?: SearchNamesOptions,
+  ): Promise<SearchResponseWithMeta> {
+    if (opts?.signal?.aborted) {
+      return { hits: [], truncated: true, totalMatched: 0 };
+    }
+
+    let realRoot: string;
+    try {
+      realRoot = fs.realpathSync(this.rootDir);
+    } catch {
+      return { hits: [], truncated: false, totalMatched: 0 };
+    }
+
+    // 预规整显式 dirPrefix，用于扫描期剪枝无关兄弟子树；孤立 `/` 提前判无效
+    let normDirPrefix = '';
+    if (opts?.dirPrefix !== undefined) {
+      const trimmed = normalizeSearchPath(opts.dirPrefix).trim();
+      if (trimmed.length > 0) {
+        const cleaned = trimmed.replace(/^\/+|\/+$/g, '');
+        if (cleaned.length === 0) {
+          return { hits: [], truncated: false, totalMatched: 0 };
+        }
+        normDirPrefix = cleaned;
+      }
+    }
+    const dirPrefixSlash = normDirPrefix.length > 0 ? `${normDirPrefix}/` : '';
+
+    // proxy 模式下为密文 `.gitignore` 提供经当前 ContentIo 解密的回退
+    const io = this.contentIo();
+    const ignoreHooks: IgnoreLoadHooks | undefined =
+      io instanceof DirectContentIo
+        ? undefined
+        : {
+            readEncryptedFallback: (absPath: string) => io.readFile(absPath),
+          };
+
+    const candidates: PathCandidate[] = [];
     const startedAt = Date.now();
     let visited = 0;
     let budgetExhausted = false;
+    let aborted = false;
 
-    /** 预算判定（条目兜底 + 时间预算）；命中即标记 truncated 的权威来源 */
-    const budgetHit = (): boolean => {
-      if (visited >= traversalCap || Date.now() - startedAt > timeBudgetMs) {
+    const shouldStop = (): boolean => {
+      if (opts?.signal?.aborted) {
+        aborted = true;
+        return true;
+      }
+      if (budgetExhausted) return true;
+      if (Date.now() - startedAt > timeBudgetMs) {
         budgetExhausted = true;
         return true;
       }
       return false;
     };
 
-    const walk = async (relDir: string): Promise<void> => {
-      const abs = relDir === '.' ? this.rootDir : this.assertInWorkspace(relDir);
-      const entries = await fs.promises.readdir(abs, { withFileTypes: true });
-      for (const e of entries) {
-        // 结果已满 / 预算已耗尽：逐层退出（父层 next iteration 由 budgetExhausted 拦截）
-        if (hits.length >= limit || budgetExhausted) return;
-        if (budgetHit()) return;
-        const lower = e.name.toLowerCase();
-        if (lower.startsWith('.git') || lower === 'node_modules') continue;
-        // 相对路径统一 '/' 分隔（与 file.store 路径拼接约定一致，跨平台稳定）
-        const rel = relDir === '.' ? e.name : `${relDir}/${e.name}`;
-        visited++;
-        if (rel.toLowerCase().includes(q)) {
-          hits.push({ path: rel, isDirectory: e.isDirectory() });
+    const queue: SearchBfsTask[] = [
+      {
+        absDir: realRoot,
+        relDir: '',
+        depth: 0,
+        layers: [],
+      },
+    ];
+    let queueHead = 0;
+
+    const processDir = async (task: SearchBfsTask): Promise<void> => {
+      if (shouldStop()) return;
+
+      let dirents: fs.Dirent[];
+      try {
+        dirents = await fs.promises.readdir(task.absDir, { withFileTypes: true });
+      } catch {
+        // 单目录无权限 / 已删除等场景安全跳过，不中断其余目录
+        return;
+      }
+      if (shouldStop()) return;
+
+      let hasGitignore = false;
+      for (let i = 0; i < dirents.length; i++) {
+        const d = dirents[i]!;
+        if (d.name === '.gitignore' && !d.isDirectory()) {
+          hasGitignore = true;
+          break;
         }
-        if (e.isDirectory()) {
-          await walk(rel);
+      }
+
+      let layers = task.layers;
+      if (hasGitignore) {
+        const layer = await loadGitignoreLayer(task.absDir, task.relDir, ignoreHooks);
+        if (shouldStop()) return;
+        if (layer !== null) {
+          layers = [...task.layers, layer];
+        }
+      }
+
+      for (let i = 0; i < dirents.length; i++) {
+        if (shouldStop()) return;
+        const d = dirents[i]!;
+        const isSymlink = d.isSymbolicLink();
+        const isDir = !isSymlink && d.isDirectory();
+        if (!isDir && !isSymlink && !d.isFile()) continue;
+
+        if (isAlwaysHiddenEntry(d.name, isDir)) continue;
+
+        const relPath = task.relDir.length === 0 ? d.name : `${task.relDir}/${d.name}`;
+        if (layers.length > 0 && isIgnoredByLayers(relPath, isDir, layers)) {
+          continue;
+        }
+
+        if (visited >= traversalCap) {
+          budgetExhausted = true;
+          return;
+        }
+        visited++;
+
+        const candidate = makeSearchCandidate(relPath, isDir, task.depth);
+
+        if (normDirPrefix.length > 0) {
+          const lp = candidate.lowerPath;
+          if (lp.startsWith(dirPrefixSlash)) {
+            candidates.push(candidate);
+            if (isDir && !opts?.rootOnly) {
+              queue.push({
+                absDir: path.join(task.absDir, d.name),
+                relDir: relPath,
+                depth: task.depth + 1,
+                layers,
+              });
+            }
+          } else if (
+            isDir &&
+            !opts?.rootOnly &&
+            (lp === normDirPrefix || normDirPrefix.startsWith(`${lp}/`))
+          ) {
+            // 目标目录自身或其祖先：沿途下钻以加载嵌套 .gitignore，不收录目录自身
+            queue.push({
+              absDir: path.join(task.absDir, d.name),
+              relDir: relPath,
+              depth: task.depth + 1,
+              layers,
+            });
+          }
+        } else {
+          candidates.push(candidate);
+          if (isDir && !opts?.rootOnly) {
+            queue.push({
+              absDir: path.join(task.absDir, d.name),
+              relDir: relPath,
+              depth: task.depth + 1,
+              layers,
+            });
+          }
         }
       }
     };
-    await walk('.');
-    // 排序（2026-11-11 B 方案）：basename 命中优先 → 目录优先 → 路径自然序。
-    // basename 优先保证「输入目录名」时目录与同名文件先出，不让远处纯路径命中
-    // 占据列表头部；目录优先让钻入路径（展开子项）符合浏览直觉。
-    const basenameOf = (p: string): string => p.slice(p.lastIndexOf('/') + 1).toLowerCase();
-    hits.sort((a, b) => {
-      const aBase = basenameOf(a.path).includes(q) ? 0 : 1;
-      const bBase = basenameOf(b.path).includes(q) ? 0 : 1;
-      if (aBase !== bBase) return aBase - bBase;
-      if (a.isDirectory !== b.isDirectory) return Number(b.isDirectory) - Number(a.isDirectory);
-      return a.path.localeCompare(b.path, undefined, { numeric: true, sensitivity: 'base' });
+
+    await new Promise<void>((resolve) => {
+      let active = 0;
+      let finished = false;
+
+      const finish = (): void => {
+        if (finished) return;
+        finished = true;
+        resolve();
+      };
+
+      const pump = (): void => {
+        if (shouldStop()) {
+          if (active === 0) finish();
+          return;
+        }
+        while (active < SCAN_CONCURRENCY && queueHead < queue.length) {
+          if (shouldStop()) break;
+          const task = queue[queueHead++]!;
+          if (queueHead > 4096 && queueHead * 2 >= queue.length) {
+            queue.splice(0, queueHead);
+            queueHead = 0;
+          }
+          active++;
+          void processDir(task)
+            .catch(() => {
+              // 单目录异常已在 processDir 内处理
+            })
+            .finally(() => {
+              active--;
+              if (shouldStop()) {
+                if (active === 0) finish();
+                return;
+              }
+              pump();
+              if (active === 0 && queueHead >= queue.length) {
+                finish();
+              }
+            });
+        }
+        if (active === 0) {
+          finish();
+        }
+      };
+
+      pump();
     });
-    return { hits, truncated: budgetExhausted };
+
+    if (opts?.signal?.aborted) {
+      aborted = true;
+    }
+    const filtered = fuzzyFilterPaths(candidates, query, {
+      limit,
+      dirPrefix: opts?.dirPrefix,
+    });
+    return {
+      hits: filtered.items.map((item) => ({ path: item.path, isDirectory: item.isDirectory })),
+      truncated: budgetExhausted || aborted,
+      totalMatched: filtered.totalMatched,
+    };
+  }
+
+  /**
+   * 递归文件名搜索（向后兼容返回 `{ hits, truncated }`；全量打分与完整元信息见 `searchNamesWithMeta`）。
+   */
+  async searchNames(
+    query: string,
+    limit: number = SEARCH_LIMIT_DEFAULT,
+    timeBudgetMs: number = SEARCH_TIME_BUDGET_MS,
+    traversalCap: number = SEARCH_TRAVERSAL_CAP_DEFAULT,
+    opts?: SearchNamesOptions,
+  ): Promise<SearchResponse> {
+    const { hits, truncated } = await this.searchNamesCore(
+      query,
+      limit,
+      timeBudgetMs,
+      traversalCap,
+      opts,
+    );
+    return { hits, truncated };
+  }
+
+  /**
+   * 递归文件名搜索完整版（返回 `{ hits, truncated, totalMatched }`，供 `FileIndexManager` 熔断降级路径复用）。
+   */
+  async searchNamesWithMeta(
+    query: string,
+    limit: number = SEARCH_LIMIT_DEFAULT,
+    timeBudgetMs: number = SEARCH_TIME_BUDGET_MS,
+    traversalCap: number = SEARCH_TRAVERSAL_CAP_DEFAULT,
+    opts?: SearchNamesOptions,
+  ): Promise<SearchResponseWithMeta> {
+    return this.searchNamesCore(query, limit, timeBudgetMs, traversalCap, opts);
   }
 
   async exists(relativePath: string): Promise<boolean> {

@@ -21,6 +21,7 @@ import { useResourceStore } from '../../stores/resource.store';
 import { useHubStore } from '../../stores/hub.store';
 import { useUiStore } from '../../stores/ui.store';
 import { hasKnownErrorPrefix } from '../../lib/error-prefix';
+import { fuzzyFilterRecords, type SearchField } from '../../lib/fuzzy-match';
 import {
   SKILL_CATEGORY_UNCATEGORIZED,
   categoryFilterOptionLabel,
@@ -294,24 +295,29 @@ export function TypePageShell({ type, addItems, onInstall, onEditAgent, onOpenPr
   // 前端过滤（搜索与来源筛选同语义，内存过滤——来源计数需全量 items）。
   // 技能页（2026-12-04 §6.3）：搜索字段加分类名，分类筛选与来源、搜索取交集；
   // 分类维度只对技能页生效（其它类型页即使 store 残留非空串值也不过滤）。
-  const q = query.trim().toLowerCase();
-  const filteredItems = items.filter((i) => {
+  // 统一模糊检索（spec 2026-12-13 §4.5.2）：空查询保留原序，非空按 fuzzyFilterRecords 相关度排序。
+  const q = query.trim();
+  const scopedItems = items.filter((i) => {
     if (sourceFilter !== 'all' && i.source !== sourceFilter) return false;
-    const category = type === 'skill' ? skillCategoryOf(i) : null;
-    if (
-      q &&
-      !i.name.toLowerCase().includes(q) &&
-      !i.description.toLowerCase().includes(q) &&
-      !i.slug.toLowerCase().includes(q) &&
-      (category === null || !category.toLowerCase().includes(q))
-    ) {
-      return false;
-    }
-    if (type === 'skill' && categoryFilter !== '' && category !== categoryFilter) {
+    if (type === 'skill' && categoryFilter !== '' && skillCategoryOf(i) !== categoryFilter) {
       return false;
     }
     return true;
   });
+  const filteredItems =
+    q === ''
+      ? scopedItems
+      : fuzzyFilterRecords(scopedItems, q, (i): SearchField[] => {
+          const fields: SearchField[] = [
+            { text: i.name, weight: 3, mode: 'fuzzy' },
+            { text: i.slug, weight: 2, mode: 'fuzzy' },
+            { text: i.description, weight: 1, mode: 'substring' },
+          ];
+          if (type === 'skill') {
+            fields.push({ text: skillCategoryOf(i), weight: 1.5, mode: 'fuzzy' });
+          }
+          return fields;
+        }).items;
   // 有搜索词或任一筛选 = 「过滤视图」；空结果须与「真空库」区分（走查 A2/N6）
   const hasActiveFilter = q !== '' || sourceFilter !== 'all' || (type === 'skill' && categoryFilter !== '');
   const clearFilter = (): void => {

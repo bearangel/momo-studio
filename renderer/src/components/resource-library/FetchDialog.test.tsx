@@ -179,6 +179,59 @@ describe('FetchDialog — hub 正常态（预览 §C）', () => {
     expect(registryListMock).toHaveBeenCalledTimes(1);
   });
 
+  it('客户端模糊过滤：名称/slug 跳词 + 描述无序多词（防跳字误报），非空按相关度排、空查询保原序', async () => {
+    mockRegistryResult({
+      entries: [
+        hubEntry({
+          slug: 'kanban-sync-agent',
+          name: '多团队任务看板自动同步助手',
+          description: '支持将看板卡片增量同步到远端仓库',
+          version: '1.3.0',
+        }),
+        hubEntry({
+          slug: 'pdf-summary',
+          name: '看板同步',
+          description: '快速汇总日常记录',
+          version: '1.0.0',
+        }),
+      ],
+    });
+    render(<FetchDialog source="hub" type="agent" onClose={vi.fn()} />);
+    await screen.findByText('多团队任务看板自动同步助手');
+
+    const input = screen.getByPlaceholderText('搜索名称 / 描述 / slug…');
+
+    // 名称跳词 + 相关度排序（「看板同步」精准命中排在跳词命中前）
+    fireEvent.change(input, { target: { value: '看板同步' } });
+    const rows = [...document.querySelectorAll('[data-testid^="fetch-row-"]')];
+    expect(rows.map((r) => r.getAttribute('data-testid'))).toEqual([
+      'fetch-row-hub-agent-pdf-summary',
+      'fetch-row-hub-agent-kanban-sync-agent',
+    ]);
+
+    // slug 跳词（pdfsm → pdf-summary）
+    fireEvent.change(input, { target: { value: 'pdfsm' } });
+    expect(screen.getByText('看板同步')).toBeTruthy();
+    expect(screen.queryByText('多团队任务看板自动同步助手')).toBeNull();
+
+    // 描述无序多词（仓库 增量）
+    fireEvent.change(input, { target: { value: '仓库 增量' } });
+    expect(screen.getByText('多团队任务看板自动同步助手')).toBeTruthy();
+    expect(screen.queryByText('看板同步')).toBeNull();
+
+    // 描述防跳字误报（「支仓」在「支持...仓库」里是跳字子序列，substring 模式必须拒绝）
+    fireEvent.change(input, { target: { value: '支仓' } });
+    expect(screen.getByText('没有匹配的资源')).toBeTruthy();
+
+    // 清空搜索 → 恢复原序
+    fireEvent.change(input, { target: { value: '' } });
+    expect(
+      [...document.querySelectorAll('[data-testid^="fetch-row-"]')].map((r) =>
+        r.getAttribute('data-testid'),
+      ),
+    ).toEqual(['fetch-row-hub-agent-kanban-sync-agent', 'fetch-row-hub-agent-pdf-summary']);
+  });
+
   it('hub 安装进度事件 → 脚注「正在安装…」+ 百分比', async () => {
     let emit: ((e: HubProgressEventLike) => void) | null = null;
     onInstallProgress.mockImplementation((cb: (e: HubProgressEventLike) => void) => {

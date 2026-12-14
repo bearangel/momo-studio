@@ -9,6 +9,7 @@ import { getGlobalSettings } from '../../settings/crud';
 import { logger } from '../../logger';
 import { loadElectronApis } from '../../electron-access';
 import { setDefaultContentIo } from '../workspace-fs';
+import { getFileIndexManager } from '../index/file-index-manager';
 import { FileIoService } from './file-io-service';
 import { resolveFileIoSettings, type FileIoConfig } from './file-io-settings';
 import { DirectContentIo, ProxyContentIo } from './content-io';
@@ -36,12 +37,16 @@ export function syncFileIoDefaults(raw?: FileIoConfig): void {
   const svc = getFileIoService();
   const settings = resolveFileIoSettings(raw ?? getGlobalSettings().fileIo);
   svc.applySettings(settings);
+  const effectiveMode = svc.effectiveMode();
   setDefaultContentIo(
-    svc.effectiveMode() === 'proxy'
+    effectiveMode === 'proxy'
       ? new ProxyContentIo(svc)
       : new DirectContentIo(settings.strictCipherCheck),
   );
-  logger.info('File IO 通道已同步', { mode: settings.mode, effective: svc.effectiveMode() });
+  // 评审裁定 R3：同步文件访问生效模式到后台文件索引管理器（切入 proxy 时对曾跳过
+  // 密文 .gitignore 的工作空间触发后台双缓冲重建；未启动 worker 时仅记录模式不派生子进程）
+  getFileIndexManager().setFileIoMode(effectiveMode);
+  logger.info('File IO 通道已同步', { mode: settings.mode, effective: effectiveMode });
 }
 
 /**

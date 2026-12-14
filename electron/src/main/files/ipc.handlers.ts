@@ -3,10 +3,15 @@
 // 文件读写 IPC handlers — 把 T5 的 WorkspaceFS 包装成 `file:read` /
 // `file:write` / `file:list` 三个 IPC 通道。每个 workspace 缓存一份
 // WorkspaceFS 实例，避免每次 IPC 调用都重建。
-import { ipcMain, shell } from 'electron';
+import { BrowserWindow, ipcMain, shell } from 'electron';
 import { logger } from '../logger';
 import { WorkspaceFS } from './workspace-fs';
 import { getWorkspace } from '../workspace/crud';
+import { getFileIndexManager } from './index/file-index-manager';
+import type { FileIndexSearchOptions } from './index/file-index-protocol';
+
+/** 工作空间首次全量文件索引就绪广播通道（与 preload onIndexReady 对齐，spec 2026-12-13 §4.2.5） */
+export const FILE_INDEX_READY_CHANNEL = 'file:indexReady';
 
 /**
  * file:readForEditor 返回形状（与 renderer types.d.ts 的 EditorFileContent
@@ -25,6 +30,20 @@ export const EDITOR_PREVIEW_MAX_BYTES = 2 * 1024 * 1024;
 /** 缓存每个 workspace 的 WorkspaceFS 实例。 */
 export const fsCache = new Map<string, WorkspaceFS>();
 
+/** 当前挂接在 FileIndexManager.onIndexReady 上的退订句柄（避免测试多次注册叠加重复广播） */
+let unsubscribeIndexReady: (() => void) | null = null;
+
+function broadcastFileIndexReady(workspaceId: string): void {
+  if (typeof BrowserWindow?.getAllWindows !== 'function') return;
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (typeof win.isDestroyed === 'function' && win.isDestroyed()) continue;
+    if (typeof win.webContents?.isDestroyed === 'function' && win.webContents.isDestroyed()) {
+      continue;
+    }
+    win.webContents?.send(FILE_INDEX_READY_CHANNEL, { workspaceId });
+  }
+}
+
 function getWorkspaceFs(workspaceId: string): WorkspaceFS {
   const cached = fsCache.get(workspaceId);
   if (cached) return cached;
@@ -37,9 +56,11 @@ function getWorkspaceFs(workspaceId: string): WorkspaceFS {
   return wsFs;
 }
 
-/** 仅供测试使用：在每个用例前清空缓存，避免跨用例复用旧 WorkspaceFS 实例。 */
+/** 仅供测试使用：在每个用例前清空缓存并退订索引就绪广播，避免跨用例污染。 */
 export function __resetFsCacheForTest(): void {
   fsCache.clear();
+  unsubscribeIndexReady?.();
+  unsubscribeIndexReady = null;
 }
 
 /** 注册 file:* IPC handlers。重复注册会被 Electron 拒绝，故仅调用一次。 */
@@ -74,6 +95,7 @@ export function registerFileHandlers(): void {
       } else {
         await wsFs.createFile(filePath);
       }
+      getFileIndexManager().notifyMutated(workspaceId, [filePath]);
       logger.info('已创建', { workspaceId, filePath, type });
     },
   );
@@ -82,6 +104,7 @@ export function registerFileHandlers(): void {
   ipcMain.handle('file:delete', async (_evt, workspaceId: string, filePath: string) => {
     const wsFs = getWorkspaceFs(workspaceId);
     await wsFs.deletePath(filePath);
+    getFileIndexManager().notifyMutated(workspaceId, [filePath]);
     logger.info('已删除', { workspaceId, filePath });
   });
 
@@ -91,20 +114,35 @@ export function registerFileHandlers(): void {
     async (_evt, workspaceId: string, srcPath: string, dstPath: string) => {
       const wsFs = getWorkspaceFs(workspaceId);
       await wsFs.rename(srcPath, dstPath);
+      getFileIndexManager().notifyMutated(workspaceId, [srcPath, dstPath]);
       logger.info('已重命名/移动', { workspaceId, srcPath, dstPath });
     },
   );
 
-  // 文件名搜索（侧边栏搜索 / 会话「文件」按钮弹层，spec §5.1）：query 空串 =
-  // match-all 全量列举（已由 renderer 的空串守卫分流，主进程不做空串短路）；
-  // 返回 { hits, truncated }（truncated = 遍历预算提前结束，2026-11-11 方案 C）
+  // 文件名模糊检索（侧边栏搜索 / 会话快捷引用，spec 2026-12-13 §4.2.5）：
+  // 先核验 workspace 存在（沿既有文案抛错），再委托后台 FileIndexManager（降级走并发 BFS）；
+  // 第 3 参 opts 可选，兼容既有两参调用方。
   ipcMain.handle(
     'file:searchNames',
-    async (_evt, workspaceId: string, query: string) => {
-      const wsFs = getWorkspaceFs(workspaceId);
-      return wsFs.searchNames(query);
+    async (
+      _evt,
+      workspaceId: string,
+      query: string,
+      opts?: FileIndexSearchOptions,
+    ) => {
+      const ws = getWorkspace(workspaceId);
+      if (!ws) throw new Error(`Workspace 不存在: ${workspaceId}`);
+      return getFileIndexManager().searchNames(workspaceId, ws.directoryPath, query, opts);
     },
   );
+
+  // 订阅后台索引首次全量就绪事件，向所有存活渲染窗口广播 file:indexReady
+  // （仅在 IPC 层引用 BrowserWindow，严禁让 file-index-manager.ts 直接依赖 electron）
+  unsubscribeIndexReady?.();
+  const unsub = getFileIndexManager().onIndexReady((workspaceId) => {
+    broadcastFileIndexReady(workspaceId);
+  });
+  unsubscribeIndexReady = typeof unsub === 'function' ? unsub : null;
 
   // ── 文件区功能优化（2026-10-11）───────────────────────────────────────
   // 以下四个通道全部先经 WorkspaceFS.assertInWorkspace 沙箱校验（越界 /

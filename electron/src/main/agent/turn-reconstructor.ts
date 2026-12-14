@@ -234,22 +234,55 @@ function findTurnUserRow(
  * context_json → MessageContext 防御解析（I1）：损坏 / 形状非法 / NULL → null。
  * 与 renderer parseMessageContext 同款语义——resume 重放侧的单点收口，
  * 不让坏行炸 rebuildTurn（其 catch 会整体降级 degenerate，丢整段重建）。
- * images（Task 9 D2，spec §9）可选保留：与 parseMessageContext 同规则形状
- * 校验（元素均 {path:string, w/h 正数}）；缺省 / 非法 → 视为无图，
- * 绝不让 images 新 null 化 skills/files 仍合法的 context。
+ * folders（文件夹引用 spec 2026-12-13 §4.4.2）、images（多模态 Task 9 D2）与
+ * sessions（跨会话引用）均为可选字段，各自独立做形状校验：合法才携带，
+ * 缺省 / 非法 → 视为无该类引用，绝不连累合法的 skills / files 及其他可选字段。
  */
 function parseContextJson(raw: string | null): MessageContext | null {
   if (raw === null) return null;
   try {
-    const v = JSON.parse(raw) as { skills?: unknown; files?: unknown; images?: unknown };
-    if (!Array.isArray(v.skills) || !Array.isArray(v.files)) return null;
+    const v = JSON.parse(raw) as {
+      skills?: unknown;
+      files?: unknown;
+      folders?: unknown;
+      images?: unknown;
+      sessions?: unknown;
+    };
+    if (
+      typeof v !== 'object' ||
+      v === null ||
+      !Array.isArray(v.skills) ||
+      !Array.isArray(v.files)
+    ) {
+      return null;
+    }
+    const folders = shapeValidFolders(v.folders);
     const images = shapeValidImages(v.images);
-    return images !== null
-      ? { skills: v.skills, files: v.files, images }
-      : { skills: v.skills, files: v.files };
+    const sessions = shapeValidSessions(v.sessions);
+    // 逐字段独立组装：folders / images / sessions 各自合法才携带，互不牵连
+    return {
+      skills: v.skills,
+      files: v.files,
+      ...(folders !== null ? { folders } : {}),
+      ...(images !== null ? { images } : {}),
+      ...(sessions !== null ? { sessions } : {}),
+    };
   } catch {
     return null;
   }
+}
+
+/** folders 字段形状校验：合法数组原样返回；缺省 / 非数组 / 含畸形元素（非对象或 path 非非空字符串）→ null（视为无文件夹引用） */
+function shapeValidFolders(v: unknown): MessageContext['folders'] | null {
+  if (!Array.isArray(v)) return null;
+  const ok = v.every(
+    (f) =>
+      typeof f === 'object' &&
+      f !== null &&
+      typeof (f as { path: unknown }).path === 'string' &&
+      (f as { path: string }).path.trim() !== '',
+  );
+  return ok ? (v as MessageContext['folders']) : null;
 }
 
 /** images 字段形状校验（renderer message-context.shapeValidImages 同款）：合法数组原样返回；缺省/非数组/含畸形元素 → null（视为无图） */
@@ -266,6 +299,20 @@ function shapeValidImages(v: unknown): MessageContext['images'] | null {
       (i as { h: number }).h > 0,
   );
   return ok ? (v as MessageContext['images']) : null;
+}
+
+/** sessions 字段形状校验（renderer message-context.shapeValidSessions 同款）：合法数组原样返回；缺省 / 非数组 / 含畸形元素 → null（视为无会话引用） */
+function shapeValidSessions(v: unknown): MessageContext['sessions'] | null {
+  if (!Array.isArray(v)) return null;
+  const ok = v.every(
+    (s) =>
+      typeof s === 'object' &&
+      s !== null &&
+      typeof (s as { sessionId: unknown }).sessionId === 'string' &&
+      (s as { sessionId: string }).sessionId.trim() !== '' &&
+      typeof (s as { title: unknown }).title === 'string',
+  );
+  return ok ? (v as MessageContext['sessions']) : null;
 }
 
 /**

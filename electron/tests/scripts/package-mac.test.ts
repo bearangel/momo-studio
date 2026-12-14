@@ -7,6 +7,7 @@
 import { describe, it, expect } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import * as core from '../../scripts/lib/package-mac-core.mjs';
 
@@ -541,6 +542,111 @@ describe('formatRebuildRemedy', () => {
     '畸形输入（%j）返回不带 cd 的裸命令，不抛',
     (input) => {
       expect(core.formatRebuildRemedy(input)).toBe('npx electron-rebuild -f -o better-sqlite3,keytar');
+    },
+  );
+});
+
+describe('asar-probe 与三平台 G3/G4 文件索引子进程门禁', () => {
+  const SCRIPTS = path.resolve(__dirname, '../../scripts');
+  const ASAR_PROBE = path.join(SCRIPTS, 'asar-probe.cjs');
+
+  /** 构造一个最小可运行的假 app.asar 目录布局，用于精确验证 asar-probe.cjs 的 G3 双入口判定 */
+  function makeFakeAsar(
+    files: Record<string, string>,
+  ): { root: string; cleanup: () => void } {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'momo-asar-probe-test-'));
+    const put = (rel: string, content: string): void => {
+      const abs = path.join(root, rel);
+      fs.mkdirSync(path.dirname(abs), { recursive: true });
+      fs.writeFileSync(abs, content, 'utf8');
+    };
+    put('node_modules/momo-hub-protocol/package.json', JSON.stringify({ version: '0.7.7' }));
+    put('node_modules/momo-hub-protocol/dist/version.js', "exports.PROTOCOL_VERSION = '1.14.0';\n");
+    for (const [rel, content] of Object.entries(files)) {
+      put(rel, content);
+    }
+    return {
+      root,
+      cleanup: () => fs.rmSync(root, { recursive: true, force: true }),
+    };
+  }
+
+  function runAsarProbe(asarRoot: string): Record<string, unknown> {
+    const r = spawnSync(process.execPath, [ASAR_PROBE, asarRoot], {
+      encoding: 'utf8',
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    });
+    expect(r.status, `asar-probe 退出异常: ${r.stderr}`).toBe(0);
+    return core.parseProbeOutput(r.stdout ?? '');
+  }
+
+  it('asar-probe.cjs 检查双入口：file-index-worker.js 直接或传递引入 electron 时并入 offenders', () => {
+    const fake = makeFakeAsar({
+      'dist/main/agent/runtime-entry.js': "const h = require('../hub/index');\n",
+      'dist/main/hub/index.js': 'module.exports = {};\n',
+      'dist/main/files/index/file-index-worker.js': "const bad = require('./bad-helper');\n",
+      'dist/main/files/index/bad-helper.js': "const electron = require('electron');\nmodule.exports = electron;\n",
+    });
+    try {
+      const verdict = runAsarProbe(fake.root);
+      expect(verdict.error).toBeNull();
+      expect(verdict.fileIndexGraphSize).toBe(2);
+      expect(verdict.offenders).toEqual([
+        { file: 'files/index/bad-helper.js', deps: ["require('electron')"] },
+      ]);
+    } finally {
+      fake.cleanup();
+    }
+  });
+
+  it('asar-probe.cjs：缺少 file-index-worker.js 时返回非空 error（防止打包漏打 worker）', () => {
+    const fake = makeFakeAsar({
+      'dist/main/agent/runtime-entry.js': "const h = require('../hub/index');\n",
+      'dist/main/hub/index.js': 'module.exports = {};\n',
+    });
+    try {
+      const verdict = runAsarProbe(fake.root);
+      expect(typeof verdict.error).toBe('string');
+      expect(String(verdict.error)).toContain('file-index-worker.js');
+    } finally {
+      fake.cleanup();
+    }
+  });
+
+  it('asar-probe.cjs：真实构建产物双入口均零 electron 依赖', () => {
+    const electronRoot = path.resolve(__dirname, '../..');
+    const hasDist =
+      fs.existsSync(path.join(electronRoot, 'dist/main/agent/runtime-entry.js')) &&
+      fs.existsSync(path.join(electronRoot, 'dist/main/files/index/file-index-worker.js'));
+    if (!hasDist) return;
+
+    const verdict = runAsarProbe(electronRoot);
+    expect(verdict.error).toBeNull();
+    expect(verdict.offenders).toEqual([]);
+    expect(verdict.hasHubIndex).toBe(true);
+    expect(Number(verdict.graphSize)).toBeGreaterThanOrEqual(200);
+    expect(Number(verdict.fileIndexGraphSize)).toBeGreaterThanOrEqual(4);
+  });
+
+  it.each(['package-win.mjs', 'package-mac.mjs', 'package-linux.mjs'])(
+    '%s：G4 含 file-index-worker.js 干载校验（FILE_INDEX_WORKER_DRY_LOAD=1 + LOADED_OK）且通过语法检查',
+    (scriptName) => {
+      const fullPath = path.join(SCRIPTS, scriptName);
+      const src = fs.readFileSync(fullPath, 'utf8');
+      const code = src
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .split('\n')
+        .filter((l) => !/^\s*\/\//.test(l))
+        .join('\n');
+
+      expect(code).toContain('file-index-worker.js');
+      expect(code).toContain('FILE_INDEX_WORKER_DRY_LOAD');
+      expect(code).toContain('LOADED_OK');
+
+      const syntax = spawnSync(process.execPath, ['--check', fullPath], {
+        env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      });
+      expect(syntax.status, `${scriptName} --check 失败`).toBe(0);
     },
   );
 });

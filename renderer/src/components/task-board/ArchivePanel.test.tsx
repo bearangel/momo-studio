@@ -330,6 +330,44 @@ describe('ArchivePanel', () => {
     expect(screen.getByText(/恢复失败/)).toBeInTheDocument();
     expect(screen.getByText(/归档任务甲/)).toBeInTheDocument();
   });
+
+  it('归档单任务支持标题跳词、无序多词与 ID 模糊匹配，并保持组/状态过滤交集', async () => {
+    const tOrder = mkTask({
+      id: 'T-0012ab',
+      title: '采购订单列表页开发',
+      status: 'completed',
+      groupId: 'g-1',
+    });
+    const tOther = mkTask({
+      id: 'T-0099zz',
+      title: '监控告警巡检',
+      status: 'failed',
+      groupId: 'g-1',
+    });
+    mockApi.task.list.mockImplementation(listByOrigin(() => [tOrder, tOther]));
+    renderPanel();
+    await screen.findByText(/采购订单列表页开发/);
+
+    const searchInput = screen.getByLabelText('搜索归档任务');
+    // 跳词
+    fireEvent.change(searchInput, { target: { value: '订单开发' } });
+    expect(screen.getByText(/采购订单列表页开发/)).toBeInTheDocument();
+    expect(screen.queryByText(/监控告警巡检/)).not.toBeInTheDocument();
+
+    // 无序多词
+    fireEvent.change(searchInput, { target: { value: '开发 采购' } });
+    expect(screen.getByText(/采购订单列表页开发/)).toBeInTheDocument();
+    expect(screen.queryByText(/监控告警巡检/)).not.toBeInTheDocument();
+
+    // ID 模糊（T-12 → T-0012ab）
+    fireEvent.change(searchInput, { target: { value: 'T-12' } });
+    expect(screen.getByText(/采购订单列表页开发/)).toBeInTheDocument();
+    expect(screen.queryByText(/监控告警巡检/)).not.toBeInTheDocument();
+
+    // 叠加状态过滤仍取交集（failed 排除 completed）
+    fireEvent.change(screen.getByLabelText('按状态过滤'), { target: { value: 'failed' } });
+    expect(screen.queryByText(/采购订单列表页开发/)).not.toBeInTheDocument();
+  });
 });
 
 
@@ -418,5 +456,38 @@ describe('ArchivePanel 循环链聚合', () => {
     await waitFor(() => {
       expect(screen.queryByText('循环 3 次')).not.toBeInTheDocument();
     });
+  });
+
+  it('循环链聚合组支持标题跳词、无序多词与 chainRoot 模糊匹配', async () => {
+    const chainRoot = 'T-0900aa';
+    const rootTask = mkTask({
+      id: chainRoot,
+      title: '每周项目进度汇总',
+      status: 'completed',
+      recurrenceRule: 'cron:0 9 * * 1',
+      completedAt: T0,
+      archivedAt: T0,
+    });
+    mockApi.task.list.mockReset().mockResolvedValue([rootTask, T_NO_GROUP]);
+    mockApi.task.listRecurrenceGroups.mockReset().mockResolvedValue([
+      { chainRoot, title: '每周项目进度汇总', instanceCount: 2, latestCompletedAt: T0 },
+    ]);
+    renderPanel();
+    await screen.findByText('每周项目进度汇总');
+
+    const searchInput = screen.getByLabelText('搜索归档任务');
+    // 标题跳词
+    fireEvent.change(searchInput, { target: { value: '周报' } });
+    expect(screen.queryByText('每周项目进度汇总')).not.toBeInTheDocument();
+    fireEvent.change(searchInput, { target: { value: '每周汇总' } });
+    expect(screen.getByText('每周项目进度汇总')).toBeInTheDocument();
+
+    // 标题无序多词
+    fireEvent.change(searchInput, { target: { value: '汇总 项目' } });
+    expect(screen.getByText('每周项目进度汇总')).toBeInTheDocument();
+
+    // chainRoot 模糊（T-90 → T-0900aa）
+    fireEvent.change(searchInput, { target: { value: 'T-90' } });
+    expect(screen.getByText('每周项目进度汇总')).toBeInTheDocument();
   });
 });

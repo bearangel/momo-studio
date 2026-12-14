@@ -8,7 +8,7 @@
 //   本组件独立交付（Task 3 才接入 MentionInput）；序列化纯函数层在 composer-segments.ts。
 import { forwardRef, useImperativeHandle, useRef } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { Image as ImageIcon } from 'lucide-react';
+import { Folder, Image as ImageIcon } from 'lucide-react';
 import type { ComposerSegment, PillKind, PillSeg } from './composer-segments';
 
 /** pill 后随的零宽空格——光标落点；getSegments / 光标前文本一律剥离 */
@@ -23,7 +23,9 @@ const PILL_BASE_CLASS =
   'rounded px-1.5 text-xs leading-5 inline-flex items-center align-middle select-none';
 
 /**
- * 七类 pill 语义底色（全语义 token，spec D-2 填充底色式）。
+ * 八类 pill 语义底色（全语义 token，spec D-2 填充底色式）。
+ * folder 与 file 同底色（bg-surface-active text-secondary），前缀 Folder 图标使用
+ * text-icon-folder（2026-12-13 文件夹引用 Task 9 已批准预览定值）。
  * image 与 file 同底色（bg-surface-active——图片本质也是 workspace 文件引用），
  * 区分度交给 text-accent + 前缀 Image 图标：四种 status tint 已被
  * skill/command/task 占用，剩 error-tint 语义是「错误」不适用（spec §10 缩略图
@@ -33,6 +35,7 @@ const PILL_BASE_CLASS =
 const PILL_CLASS: Record<PillKind, string> = {
   agent: 'bg-accent-600/10 text-accent-600 dark:text-accent-300',
   file: 'bg-surface-active text-secondary',
+  folder: 'bg-surface-active text-secondary',
   skill: 'bg-status-violet-tint text-status-violet',
   command: 'bg-status-warning-tint text-status-warning',
   task: 'bg-status-success-tint text-status-success',
@@ -58,6 +61,21 @@ const IMAGE_PILL_ICON = renderToStaticMarkup(
   </span>,
 );
 
+/**
+ * folder pill 的内联静态图标（与 IMAGE_PILL_ICON 同机制，Task 9 已批准预览定值）：
+ * 文件夹图标着色使用语义 token text-icon-folder，文本展示去尾斜杠相对路径 + '/'。
+ */
+const FOLDER_PILL_ICON = renderToStaticMarkup(
+  <span className="inline-flex shrink-0 mr-0.5 text-icon-folder">
+    <Folder size={12} strokeWidth={1.75} aria-hidden />
+  </span>,
+);
+
+/** 剥除首尾空白与多余尾斜杠（folder pill 显示文本防叠双斜杠） */
+function stripTrailingSlashes(raw: string): string {
+  return raw.trim().replace(/\/+$/, '');
+}
+
 /** pill 显示文本：命令无前缀图标（D-3——斜杠本身即前缀标识），无 emoji 图标 */
 function pillDisplayText(pill: PillSeg): string {
   switch (pill.kind) {
@@ -65,6 +83,10 @@ function pillDisplayText(pill: PillSeg): string {
       return `@${pill.label}`;
     case 'file':
       return pill.label; // label = 文件路径
+    case 'folder': {
+      const stripped = stripTrailingSlashes(pill.label);
+      return stripped === '' ? '' : `${stripped}/`; // 预览定值：与 file pill 不带 @ 对称，尾补单一 '/'
+    }
     case 'task':
       return `#${pill.id} ${pill.label}`;
     case 'skill':
@@ -94,6 +116,9 @@ function buildPillNode(pill: PillSeg): HTMLSpanElement {
   span.className = `${PILL_BASE_CLASS} ${PILL_CLASS[pill.kind]}`;
   if (pill.kind === 'image') {
     span.innerHTML = IMAGE_PILL_ICON;
+    span.append(document.createTextNode(pillDisplayText(pill)));
+  } else if (pill.kind === 'folder') {
+    span.innerHTML = FOLDER_PILL_ICON;
     span.append(document.createTextNode(pillDisplayText(pill)));
   } else {
     span.textContent = pillDisplayText(pill);
@@ -126,13 +151,18 @@ function elementPlainText(node: Element): string {
   return text;
 }
 
-/** Task 3 依赖的 handle 契约（签名与 brief 逐字一致） */
+/** Task 3 依赖的 handle 契约（签名与 brief 逐字一致；Task 11 补充 deleteBeforeCaret） */
 export interface RichComposerHandle {
   focus(): void;
   moveCaretToEnd(): void;
   insertPill(pill: PillSeg, replaceLen: number): void;
   insertTextAtEnd(text: string): void;
   replaceBeforeCaret(replaceLen: number, text: string): void;
+  /**
+   * 静默删除光标前 deleteLen 个字符（只发 onSegmentsChange、不触发 onInputText）：
+   * 供手动 @ 钻入含空格目录时清除 `@query` 局部文本并平滑切入限定文件浏览器（R1）。
+   */
+  deleteBeforeCaret(deleteLen: number): void;
   getSegments(): ComposerSegment[];
   setSegments(segs: ComposerSegment[]): void;
   clear(): void;
@@ -167,13 +197,13 @@ export interface RichComposerProps {
    */
   onDropFiles?(files: File[]): void;
   /**
-   * 菜单键盘导航接管（2026-09-26 输入框可用性 P0）：ArrowUp/ArrowDown/Tab
-   * 先经上层（MentionInput 菜单）裁决——返回 true = 菜单已消费（移动高亮 /
-   * 选中条目），本组件 preventDefault（阻止方向键把光标跳到行首/行尾、Tab
-   * 移走焦点）；返回 false / 未提供 = 保留编辑器默认行为。组合态守卫在前，
+   * 菜单键盘导航接管（2026-09-26 输入框可用性 P0；2026-12-13 Task 11 扩展 ArrowRight）：
+   * ArrowUp/ArrowDown/Tab 与「光标位于末尾时的 ArrowRight」先经上层（MentionInput 菜单）
+   * 裁决——返回 true = 菜单已消费（移动高亮 / 选中条目 / 钻入目录），本组件 preventDefault；
+   * 返回 false / 未提供 / 光标不在末尾的 ArrowRight = 保留编辑器默认行为。组合态守卫在前，
    * IME 组字期间永不派发。
    */
-  onNavigate?(key: 'ArrowUp' | 'ArrowDown' | 'Tab'): boolean;
+  onNavigate?(key: 'ArrowUp' | 'ArrowDown' | 'Tab' | 'ArrowRight'): boolean;
 }
 
 export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(
@@ -452,6 +482,73 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(
       emitInput();
     };
 
+    /**
+     * 静默删除光标前 deleteLen 个字符（2026-12-13 Task 11，R1）：
+     * 仅同步 onSegmentsChange，不发 onInputText（防止 detectTrigger 误关即将切换的限定菜单）；
+     * 若删除后编辑器已无有效内容则清空 DOM 以恢复 :empty 占位符。
+     */
+    const deleteBeforeCaret = (deleteLen: number): void => {
+      const root = rootRef.current;
+      if (!root || deleteLen <= 0) return;
+      const sel = window.getSelection();
+      let handled = false;
+      if (sel && sel.rangeCount > 0) {
+        const range = sel.getRangeAt(0);
+        if (root.contains(range.startContainer)) {
+          if (range.startContainer.nodeType === Node.TEXT_NODE) {
+            const node = range.startContainer as Text;
+            const caretAt = Math.min(range.startOffset, node.data.length);
+            const start = Math.max(0, caretAt - deleteLen);
+            node.data = `${node.data.slice(0, start)}${node.data.slice(caretAt)}`;
+            const caret = document.createRange();
+            caret.setStart(node, start);
+            caret.collapse(true);
+            sel.removeAllRanges();
+            sel.addRange(caret);
+            handled = true;
+          } else if (range.startContainer === root && range.startOffset > 0) {
+            const prev = root.childNodes[range.startOffset - 1];
+            if (prev !== undefined && prev.nodeType === Node.TEXT_NODE) {
+              const pt = prev as Text;
+              const take = Math.min(deleteLen, pt.length);
+              if (take > 0) pt.deleteData(pt.length - take, take);
+              handled = true;
+            }
+          }
+        }
+      }
+      // 选区丢失防御：若菜单按钮点击导致选区离开编辑区，回退删除末文本节点尾部触发局部
+      if (!handled && root.lastChild !== null && root.lastChild.nodeType === Node.TEXT_NODE) {
+        const last = root.lastChild as Text;
+        const take = Math.min(deleteLen, last.length);
+        if (take > 0) last.deleteData(last.length - take, take);
+      }
+      const segs = getSegments();
+      const hasEffective = segs.some(
+        (s) => s.type === 'pill' || (s.type === 'text' && s.text !== ''),
+      );
+      if (!hasEffective) root.textContent = '';
+      emitSegments();
+    };
+
+    /**
+     * 判断当前折叠光标是否位于编辑器全部有效内容的末尾（允许尾部存在 ZWSP）：
+     * 仅在末尾时允许把 ArrowRight 交给菜单执行目录钻入，绝不拦截句中右移光标。
+     */
+    const isCaretAtEnd = (): boolean => {
+      const root = rootRef.current;
+      const sel = window.getSelection();
+      if (!root || !sel || sel.rangeCount === 0) return false;
+      const r = sel.getRangeAt(0);
+      if (!r.collapsed || !root.contains(r.startContainer)) return false;
+      const tail = document.createRange();
+      tail.setStart(r.endContainer, r.endOffset);
+      tail.setEnd(root, root.childNodes.length);
+      const frag = tail.cloneContents();
+      if (frag.querySelector('span[data-kind], br') !== null) return false;
+      return (frag.textContent ?? '').replaceAll(ZWSP, '') === '';
+    };
+
     const selectPill = (pill: HTMLSpanElement): void => {
       pill.dataset.selected = '1';
       pill.classList.add(...PILL_SELECTED_CLASS.split(' '));
@@ -528,6 +625,20 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(
       // 菜单导航键优先裁决：消费即 preventDefault，未消费落回编辑器默认
       if (e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'Tab') {
         if (onNavigate?.(e.key)) {
+          e.preventDefault();
+          return;
+        }
+      }
+      // 光标位于末尾且无修饰键时的 ArrowRight 交给菜单裁决（目录行钻入），句中光标与修饰键组合不拦截
+      if (
+        e.key === 'ArrowRight' &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        isCaretAtEnd()
+      ) {
+        if (onNavigate?.('ArrowRight')) {
           e.preventDefault();
           return;
         }
@@ -633,6 +744,7 @@ export const RichComposer = forwardRef<RichComposerHandle, RichComposerProps>(
       insertPill,
       insertTextAtEnd,
       replaceBeforeCaret,
+      deleteBeforeCaret,
       getSegments,
       setSegments,
       clear,

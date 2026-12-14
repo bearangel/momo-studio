@@ -19,12 +19,24 @@ import { getWorkspace } from '../workspace/crud';
 import { getDb } from '../storage/db';
 import { resolveBuiltinSkillsDir } from '../skill/zip-uploader';
 import { WorkspaceFS } from '../files/workspace-fs';
+import { getFileIoService } from '../files/file-io/index';
+import { getFileIndexManager } from '../files/index/file-index-manager';
+import {
+  isAlwaysHiddenEntry,
+  isIgnoredByLayers,
+  loadGitignoreLayer,
+  type GitignoreLayer,
+  type IgnoreLoadHooks,
+} from '../files/index/ignore-rules';
+import type { FolderManifestResult } from '../files/index/workspace-file-index';
+import { isInsideDir, PATH_SEMANTICS_WIN32 } from '../platform/paths';
 import { getSession, listSessionMembers } from '../storage/sessions/repo';
 import { countMessagesBySession } from '../storage/messages/repo';
 import { listMembers } from '../agent/crud';
 import type {
   ExpandedContext,
   ExpandedFileItem,
+  ExpandedFolderItem,
   ExpandedImageItem,
   ExpandedSessionItem,
   ExpandedSkillItem,
@@ -44,6 +56,20 @@ export const MAX_IMAGE_BASE64_CHARS = 8 * 1024 * 1024;
  * 两层各守一段，数值由 spec 锁定）。
  */
 export const MAX_IMAGES_PER_REQUEST = 6;
+/** 单条消息文件夹引用上限（spec 2026-12-13 §4.4.2 / §4.4.3） */
+export const MAX_CONTEXT_FOLDERS = 10;
+/** 单个文件夹展开清单的最大展示条目数（spec 2026-12-13 §4.4.3） */
+export const MAX_FOLDER_MANIFEST_ENTRIES = 200;
+/** 文件夹展开本地有界 BFS 兜底的时间预算（毫秒，spec 2026-12-13 §4.4.3） */
+export const FOLDER_FALLBACK_TIME_BUDGET_MS = 500;
+/** 文件夹展开本地有界 BFS 兜底的最大访问条目数（spec 2026-12-13 §4.4.3） */
+export const FOLDER_FALLBACK_VISIT_CAP = 20_000;
+
+/** 文件夹清单浅层优先排序自然序比较器（与 `workspace-file-index.ts` 一致） */
+const NATURAL_COLLATOR = new Intl.Collator(undefined, {
+  numeric: true,
+  sensitivity: 'base',
+});
 
 /** skill 不可用占位（renderTurnBody 原样注入，用户意图在流内可见） */
 const SKILL_UNAVAILABLE = '[skill 已不可用]';
@@ -83,6 +109,12 @@ export interface ExpanderDeps {
   workspaceDir?: (workspaceId: string) => string | null;
   /** 会话元信息生产（测试注入即绕开 DB；生产由本模块从 repos 构建） */
   sessionMeta?: (sessionId: string) => SessionMetaInput | null;
+  /** 文件夹清单快路径钩子（测试注入以隔离真实 worker；未注入时仅在未注入 workspaceDir 的生产路径走 FileIndexManager） */
+  listFolderManifest?: (
+    workspaceId: string,
+    folderRelPath: string,
+    maxEntries: number,
+  ) => Promise<FolderManifestResult | null>;
 }
 let deps: ExpanderDeps = {};
 export function setExpanderDeps(d: ExpanderDeps): void {
@@ -209,6 +241,240 @@ function isSafeRelativePath(p: string): boolean {
   if (p === '' || path.isAbsolute(p)) return false;
   const norm = path.normalize(p);
   return norm !== '.' && norm !== '..' && !norm.startsWith(`..${path.sep}`);
+}
+
+/** 构造文件夹不可访问 / 越界降级项（永不抛错契约） */
+function makeMissingFolder(folderPath: string): ExpandedFolderItem {
+  return {
+    path: folderPath,
+    entries: [],
+    totalFiles: 0,
+    totalDirs: 0,
+    truncated: false,
+    missing: true,
+  };
+}
+
+interface FolderBfsTask {
+  absDir: string;
+  /** 相对工作空间根的路径（'/' 分隔，供嵌套 .gitignore 规则匹配） */
+  wsRelDir: string;
+  /** 相对目标文件夹自身的路径（顶层为 ''） */
+  subRelDir: string;
+  /** 相对目标文件夹的深度（直接子项为 0） */
+  depth: number;
+  layers: readonly GitignoreLayer[];
+}
+
+interface ManifestCandidate {
+  /** 相对目标文件夹的展示路径（不含尾 '/'，输出清单时目录补 '/'） */
+  relPath: string;
+  depth: number;
+  isDirectory: boolean;
+}
+
+/** 浅层优先排序：depth ASC → isDirectory DESC → 自然序 → 码元序（与 workspace-file-index 对齐） */
+function compareManifestCandidates(a: ManifestCandidate, b: ManifestCandidate): number {
+  if (a.depth !== b.depth) return a.depth - b.depth;
+  if (a.isDirectory !== b.isDirectory) return a.isDirectory ? -1 : 1;
+  const nat = NATURAL_COLLATOR.compare(a.relPath, b.relPath);
+  if (nat !== 0) return nat;
+  if (a.relPath < b.relPath) return -1;
+  if (a.relPath > b.relPath) return 1;
+  return 0;
+}
+
+/**
+ * 文件夹展开本地有界 BFS 兜底（spec 2026-12-13 §4.4.3）：
+ * - 先加载从工作空间根到目标目录父级的全部祖先 `.gitignore` 层（多仓子仓规则生效）；
+ * - 按广度优先逐层扫描目标目录，复用 `ignore-rules.ts` 排除固定黑名单与嵌套 `.gitignore`；
+ * - 严禁跟随 `dirent.isSymbolicLink()` 目录（防符号链接逃逸与环路）；
+ * - 遵守时间预算（500ms）与访问上限（20,000 条），最终按浅层优先取前 `maxEntries` 条。
+ * - 若目标根目录本身读取失败返回 `null`（交由调用方降级 `missing: true`）。
+ */
+async function scanFolderFallback(
+  wsFs: WorkspaceFS,
+  realRoot: string,
+  folderRelPath: string,
+  folderAbsPath: string,
+  maxEntries: number,
+  timeBudgetMs: number,
+  visitCap: number,
+): Promise<FolderManifestResult | null> {
+  const startedAt = Date.now();
+  let budgetExhausted = false;
+  const isTimeOver = (): boolean => {
+    if (budgetExhausted) return true;
+    if (Date.now() - startedAt > timeBudgetMs) {
+      budgetExhausted = true;
+      return true;
+    }
+    return false;
+  };
+
+  // proxy 模式下为密文 `.gitignore` 提供经 WorkspaceFS / ContentIo 解密的回退，
+  // 异常一律捕获并返回 null，守住 expandMessageContext 永不抛错契约
+  const isProxyMode = getFileIoService().effectiveMode() === 'proxy';
+  const ignoreHooks: IgnoreLoadHooks = {
+    logWarn: (msg, meta) => {
+      logger.warn(`context-expander：${msg}`, meta);
+    },
+    ...(isProxyMode
+      ? {
+          readEncryptedFallback: async (absPath: string): Promise<Buffer | null> => {
+            try {
+              const relPath = path.relative(realRoot, absPath);
+              if (
+                relPath === '' ||
+                relPath === '..' ||
+                relPath.startsWith(`..${path.sep}`) ||
+                path.isAbsolute(relPath)
+              ) {
+                return null;
+              }
+              return await wsFs.readFile(relPath);
+            } catch (err) {
+              logger.warn('context-expander：proxy 解密读取 .gitignore 失败，已跳过', {
+                absPath,
+                error: err instanceof Error ? err.message : String(err),
+              });
+              return null;
+            }
+          },
+        }
+      : {}),
+  };
+
+  // 加载工作空间根及全部祖先目录的 .gitignore（目标目录自身的 .gitignore 在 BFS 首节点加载）
+  const ancestorLayers: GitignoreLayer[] = [];
+  const rootLayer = await loadGitignoreLayer(realRoot, '', ignoreHooks);
+  if (rootLayer !== null) {
+    ancestorLayers.push(rootLayer);
+  }
+  const segments = folderRelPath.split('/');
+  let curAbs = realRoot;
+  let curRel = '';
+  for (let i = 0; i < segments.length - 1; i++) {
+    const seg = segments[i]!;
+    curAbs = path.join(curAbs, seg);
+    curRel = curRel === '' ? seg : `${curRel}/${seg}`;
+    const layer = await loadGitignoreLayer(curAbs, curRel, ignoreHooks);
+    if (layer !== null) {
+      ancestorLayers.push(layer);
+    }
+  }
+
+  const queue: FolderBfsTask[] = [
+    {
+      absDir: folderAbsPath,
+      wsRelDir: folderRelPath,
+      subRelDir: '',
+      depth: 0,
+      layers: ancestorLayers,
+    },
+  ];
+  let queueHead = 0;
+  const candidates: ManifestCandidate[] = [];
+  let totalFiles = 0;
+  let totalDirs = 0;
+  let visited = 0;
+
+  while (queueHead < queue.length) {
+    if (isTimeOver()) break;
+    const task = queue[queueHead++]!;
+
+    let dirents: fs.Dirent[];
+    try {
+      dirents = await fs.promises.readdir(task.absDir, { withFileTypes: true });
+    } catch (err) {
+      if (task.depth === 0) {
+        logger.warn('context-expander：目标文件夹读取失败，降级 missing', {
+          path: folderRelPath,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        return null;
+      }
+      // 深层子目录无权限或并发被删时安全跳过，不中断其余目录
+      continue;
+    }
+
+    if (isTimeOver()) break;
+
+    let hasGitignore = false;
+    for (let i = 0; i < dirents.length; i++) {
+      const d = dirents[i]!;
+      if (d.name === '.gitignore' && !d.isDirectory() && !d.isSymbolicLink()) {
+        hasGitignore = true;
+        break;
+      }
+    }
+
+    let layers = task.layers;
+    if (hasGitignore) {
+      const layer = await loadGitignoreLayer(task.absDir, task.wsRelDir, ignoreHooks);
+      if (isTimeOver()) break;
+      if (layer !== null) {
+        layers = [...task.layers, layer];
+      }
+    }
+
+    for (let i = 0; i < dirents.length; i++) {
+      if ((i & 63) === 0 && isTimeOver()) break;
+      const d = dirents[i]!;
+      const isSymlink = d.isSymbolicLink();
+      // 符号链接目录绝不递归进入（防逃逸与目录环）；仅收录非符号链接目录或文件/符号链接叶项
+      const isDir = !isSymlink && d.isDirectory();
+      if (!isDir && !isSymlink && !d.isFile()) continue;
+
+      if (isAlwaysHiddenEntry(d.name, isDir)) continue;
+
+      const wsRelPath = `${task.wsRelDir}/${d.name}`;
+      if (layers.length > 0 && isIgnoredByLayers(wsRelPath, isDir, layers)) {
+        continue;
+      }
+
+      if (visited >= visitCap) {
+        budgetExhausted = true;
+        break;
+      }
+      visited++;
+
+      const subRelPath = task.subRelDir === '' ? d.name : `${task.subRelDir}/${d.name}`;
+      candidates.push({
+        relPath: subRelPath,
+        depth: task.depth,
+        isDirectory: isDir,
+      });
+
+      if (isDir) {
+        totalDirs++;
+        queue.push({
+          absDir: path.join(task.absDir, d.name),
+          wsRelDir: wsRelPath,
+          subRelDir: subRelPath,
+          depth: task.depth + 1,
+          layers,
+        });
+      } else {
+        totalFiles++;
+      }
+    }
+  }
+
+  candidates.sort(compareManifestCandidates);
+  const take = Math.min(maxEntries, candidates.length);
+  const entries = new Array<string>(take);
+  for (let i = 0; i < take; i++) {
+    const item = candidates[i]!;
+    entries[i] = item.isDirectory ? `${item.relPath}/` : item.relPath;
+  }
+
+  return {
+    entries,
+    totalFiles,
+    totalDirs,
+    truncated: budgetExhausted || totalFiles + totalDirs > maxEntries,
+  };
 }
 
 export async function expandMessageContext(
@@ -361,5 +627,134 @@ export async function expandMessageContext(
     }
   }
 
-  return { skills, files, images, droppedImages, sessions };
+  // 5. folders（文件夹引用选择 1，spec 2026-12-13 §4.4.3）：目录结构清单展开。
+  //    安全守门先于快路径与兜底：必须先过 isSafeRelativePath + wsFs.assertInWorkspace +
+  //    stat.isDirectory() + realpath 二次核验，防止已删 / 被替换为普通文件 / 符号链接逃逸的目录
+  //    误从过期索引返回；任何非法输入或 IO 失败一律降级 missing: true（永不抛错契约）。
+  const folders: ExpandedFolderItem[] = [];
+  if (Array.isArray(context.folders) && context.folders.length > 0) {
+    let realRoot: string | null = null;
+    if (root !== null) {
+      try {
+        realRoot = await fs.promises.realpath(root);
+      } catch (err) {
+        logger.warn('context-expander：解析 workspace 真实根路径失败，文件夹全部降级 missing', {
+          workspaceId,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        realRoot = null;
+      }
+    }
+
+    const seenFolders = new Set<string>();
+    for (const f of context.folders) {
+      if (folders.length >= MAX_CONTEXT_FOLDERS) break;
+      if (typeof f?.path !== 'string') continue;
+
+      const trimmed = f.path.trim();
+      const stripped = trimmed.replace(/\/+$/, '');
+      const displayPath = stripped.length > 0 ? stripped : trimmed;
+      if (seenFolders.has(displayPath)) continue;
+      seenFolders.add(displayPath);
+
+      if (wsFs === null || realRoot === null || !isSafeRelativePath(displayPath)) {
+        folders.push(makeMissingFolder(displayPath));
+        continue;
+      }
+
+      let realTarget: string;
+      let canonicalRel: string;
+      try {
+        const abs = wsFs.assertInWorkspace(displayPath);
+        const stat = await fs.promises.stat(abs);
+        if (!stat.isDirectory()) {
+          folders.push(makeMissingFolder(displayPath));
+          continue;
+        }
+        realTarget = await fs.promises.realpath(abs);
+        if (!isInsideDir(realRoot, realTarget, { win32: PATH_SEMANTICS_WIN32 })) {
+          folders.push(makeMissingFolder(displayPath));
+          continue;
+        }
+        canonicalRel = path.relative(realRoot, realTarget).split(path.sep).join('/');
+        // 拦截工作空间根自身、逃逸形态以及任意层级的 .git 目录段（含经工作空间内符号链接
+        // 指向根/子仓 .git 或其子目录的绕过路径；精确匹配 '.git' 段，不误伤 '.github'）。
+        if (
+          canonicalRel === '' ||
+          canonicalRel === '.' ||
+          canonicalRel === '..' ||
+          canonicalRel.startsWith('../') ||
+          path.isAbsolute(canonicalRel) ||
+          canonicalRel.split('/').some((seg) => seg.toLowerCase() === '.git') ||
+          displayPath.split('/').some((seg) => seg.toLowerCase() === '.git')
+        ) {
+          folders.push(makeMissingFolder(displayPath));
+          continue;
+        }
+      } catch (err) {
+        logger.warn('context-expander：文件夹校验失败，降级 missing', {
+          path: displayPath,
+          error: err instanceof Error ? err.message : String(err),
+        });
+        folders.push(makeMissingFolder(displayPath));
+        continue;
+      }
+
+      // 优先快路径：仅当未注入测试 workspaceDir（或测试显式注入 listFolderManifest）且 workspaceId 非空时尝试
+      let manifest: FolderManifestResult | null = null;
+      if (workspaceId !== null) {
+        const fastManifestFn =
+          deps.listFolderManifest ??
+          (deps.workspaceDir === undefined
+            ? (wsId: string, rel: string, max: number) =>
+                getFileIndexManager().listFolderManifest(wsId, rel, max)
+            : undefined);
+        if (fastManifestFn !== undefined) {
+          try {
+            manifest = await fastManifestFn(
+              workspaceId,
+              canonicalRel,
+              MAX_FOLDER_MANIFEST_ENTRIES,
+            );
+          } catch (err) {
+            logger.warn('context-expander：文件索引快路径读取文件夹清单失败，降级本地 BFS', {
+              workspaceId,
+              path: displayPath,
+              error: err instanceof Error ? err.message : String(err),
+            });
+            manifest = null;
+          }
+        }
+      }
+
+      // 兜底路径：索引未就绪或测试注入目录时执行本地有界 BFS
+      if (manifest === null) {
+        manifest = await scanFolderFallback(
+          wsFs,
+          realRoot,
+          canonicalRel,
+          realTarget,
+          MAX_FOLDER_MANIFEST_ENTRIES,
+          FOLDER_FALLBACK_TIME_BUDGET_MS,
+          FOLDER_FALLBACK_VISIT_CAP,
+        );
+      }
+
+      if (manifest === null) {
+        folders.push(makeMissingFolder(displayPath));
+        continue;
+      }
+
+      folders.push({
+        path: displayPath,
+        entries: manifest.entries,
+        totalFiles: manifest.totalFiles,
+        totalDirs: manifest.totalDirs,
+        truncated: manifest.truncated,
+        missing: false,
+      });
+    }
+  }
+
+  return { skills, files, folders, images, droppedImages, sessions };
 }

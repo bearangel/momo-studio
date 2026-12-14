@@ -3,7 +3,11 @@
 // 错误路径铁律：content=null 的文件渲染为「按需读取」提示行，不是吞掉。
 import { describe, it, expect } from 'vitest';
 import { renderTurnBody, renderUserContext } from '../../src/main/agent/turn-context';
-import type { ExpandedContext, ExpandedSessionItem } from '../../src/main/agent/runtime-config';
+import type {
+  ExpandedContext,
+  ExpandedFolderItem,
+  ExpandedSessionItem,
+} from '../../src/main/agent/runtime-config';
 
 const ctx: ExpandedContext = {
   skills: [{ slug: 'code-review', name: '代码审查', body: '逐条审查变更' }],
@@ -96,5 +100,164 @@ describe('renderUserContext sessions 块（跨会话引用）', () => {
     });
     expect(out).not.toContain('<session');
     expect(out).toContain('<file path="a.ts">');
+  });
+});
+
+describe('renderUserContext folders 块（文件夹引用）', () => {
+  const folder = (over: Partial<ExpandedFolderItem> = {}): ExpandedFolderItem => ({
+    path: 'backend/erp-order',
+    entries: ['src/', 'pom.xml', 'src/main/java/OrderController.java'],
+    totalFiles: 2,
+    totalDirs: 1,
+    truncated: false,
+    missing: false,
+    ...over,
+  });
+
+  it('正常目录：渲染 <folder path files dirs>、工具聚焦指引与目录结构清单', () => {
+    const out = renderUserContext({
+      skills: [],
+      files: [],
+      folders: [
+        folder({
+          entries: ['pom.xml', 'src/', 'src/main/java/OrderController.java'],
+          totalFiles: 2,
+          totalDirs: 1,
+        }),
+      ],
+      images: [],
+      droppedImages: [],
+    });
+
+    expect(out).toBe(
+      '<user-context>\n' +
+        '<folder path="backend/erp-order" files="2" dirs="1">\n' +
+        '用户引用此文件夹作为分析范围。请使用 list_dir / glob / grep / read_file 工具聚焦该目录按需读取分析。\n' +
+        '目录结构清单（已排除 .gitignore 与构建产物，共展示 3/3 项）：\n' +
+        '- pom.xml\n' +
+        '- src/\n' +
+        '- src/main/java/OrderController.java\n' +
+        '</folder>\n' +
+        '</user-context>',
+    );
+  });
+
+  it('截断目录：附注仅展示前 N 项及 list_dir / glob 提示', () => {
+    const entries = Array.from({ length: 200 }, (_, i) => `file-${i + 1}.ts`);
+    const out = renderUserContext({
+      skills: [],
+      files: [],
+      folders: [
+        folder({
+          path: 'large-module',
+          entries,
+          totalFiles: 240,
+          totalDirs: 10,
+          truncated: true,
+        }),
+      ],
+      images: [],
+      droppedImages: [],
+    });
+
+    expect(out).toContain('<folder path="large-module" files="240" dirs="10">');
+    expect(out).toContain('目录结构清单（已排除 .gitignore 与构建产物，共展示 200/250 项）：');
+    expect(out).toContain('- file-1.ts');
+    expect(out).toContain('- file-200.ts');
+    expect(out).toContain('（仅展示前 200 项，更多文件请在该目录下调用 list_dir / glob 查看）');
+  });
+
+  it('空目录：渲染空目录（或全部被忽略）提示，不出现清单行', () => {
+    const out = renderUserContext({
+      skills: [],
+      files: [],
+      folders: [
+        folder({
+          path: 'empty-dir',
+          entries: [],
+          totalFiles: 0,
+          totalDirs: 0,
+          truncated: false,
+        }),
+      ],
+      images: [],
+      droppedImages: [],
+    });
+
+    expect(out).toContain('<folder path="empty-dir" files="0" dirs="0">');
+    expect(out).toContain('用户引用此文件夹作为分析范围。请使用 list_dir / glob / grep / read_file 工具聚焦该目录按需读取分析。');
+    expect(out).toContain('该文件夹当前为空（或全部内容已被 .gitignore 忽略）');
+    expect(out).not.toContain('目录结构清单');
+  });
+
+  it('missing=true：渲染不可访问提示且不带 files/dirs 属性与工具指引', () => {
+    const out = renderUserContext({
+      skills: [],
+      files: [],
+      folders: [
+        folder({
+          path: 'backend/erp-order',
+          entries: [],
+          totalFiles: 0,
+          totalDirs: 0,
+          truncated: false,
+          missing: true,
+        }),
+      ],
+      images: [],
+      droppedImages: [],
+    });
+
+    expect(out).toBe(
+      '<user-context>\n' +
+        '<folder path="backend/erp-order">\n' +
+        '该文件夹不存在或不可访问。\n' +
+        '</folder>\n' +
+        '</user-context>',
+    );
+  });
+
+  it('XML 属性转义：path 含引号、&、< 时正确转义', () => {
+    const out = renderUserContext({
+      skills: [],
+      files: [],
+      folders: [
+        folder({
+          path: 'docs/a&b "c" <d>',
+          entries: ['readme.md'],
+          totalFiles: 1,
+          totalDirs: 0,
+        }),
+        folder({
+          path: 'bad/"<x>&y',
+          entries: [],
+          totalFiles: 0,
+          totalDirs: 0,
+          missing: true,
+        }),
+      ],
+      images: [],
+      droppedImages: [],
+    });
+
+    expect(out).toContain('<folder path="docs/a&amp;b &quot;c&quot; &lt;d>" files="1" dirs="0">');
+    expect(out).toContain('<folder path="bad/&quot;&lt;x>&amp;y">');
+  });
+
+  it('folders 缺省或为空且其余皆空 → 不渲染 folder 块；仅 folders + 空正文经 renderTurnBody 正确包装', () => {
+    expect(
+      renderUserContext({ skills: [], files: [], folders: [], images: [], droppedImages: [] }),
+    ).toBe('');
+
+    const onlyFolder: ExpandedContext = {
+      skills: [],
+      files: [],
+      folders: [folder()],
+      images: [],
+      droppedImages: [],
+    };
+    const body = renderTurnBody('', onlyFolder);
+    expect(body).toContain('<folder path="backend/erp-order"');
+    expect(body.endsWith('\n\n')).toBe(false);
   });
 });

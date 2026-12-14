@@ -34,6 +34,7 @@ function harnessUi(handle: HandleRef, props: Partial<RichComposerProps> = {}) {
       placeholder={props.placeholder ?? '输入消息'}
       ariaLabel={props.ariaLabel ?? '消息输入框'}
       onInputText={props.onInputText ?? vi.fn()}
+      onSegmentsChange={props.onSegmentsChange}
       onEnter={props.onEnter ?? vi.fn()}
       onEscape={props.onEscape ?? vi.fn()}
       onNavigate={props.onNavigate}
@@ -456,6 +457,78 @@ describe('RichComposer session pill 视觉默认值', () => {
   });
 });
 
+// === folder pill（2026-12-13 文件夹引用 spec §4.4.1 & Task 9 已批准预览定值）===
+describe('RichComposer folder pill 渲染与原子编辑', () => {
+  const folderPill: PillSeg = {
+    type: 'pill',
+    kind: 'folder',
+    id: 'backend/erp-order',
+    label: 'backend/erp-order',
+  };
+
+  it('folder pill DOM：图标 svg（text-icon-folder）+ path/ 文本 + 中性语义类名（预览定值）', () => {
+    const h = mount();
+    h!.setSegments([folderPill]);
+    const pills = pillNodes();
+    expect(pills).toHaveLength(1);
+    const p = pills[0]!;
+    expect(p.getAttribute('contenteditable')).toBe('false');
+    expect(p.dataset.kind).toBe('folder');
+    expect(p.dataset.id).toBe('backend/erp-order');
+    expect(p.dataset.label).toBe('backend/erp-order');
+    // 预览定值：显示 `${stripTrailingSlashes(label)}/`（与 file pill 对称，不含 @）
+    expect(p.textContent).toBe('backend/erp-order/');
+    expect(p.className).toContain('bg-surface-active');
+    expect(p.className).toContain('text-secondary');
+    expect(p.className).toContain('align-middle');
+    expect(p.className).toContain('select-none');
+    const iconWrap = p.querySelector('span');
+    expect(iconWrap).not.toBeNull();
+    expect(iconWrap!.className).toContain('inline-flex');
+    expect(iconWrap!.className).toContain('shrink-0');
+    expect(iconWrap!.className).toContain('mr-0.5');
+    expect(iconWrap!.className).toContain('text-icon-folder');
+    expect(iconWrap!.querySelector('svg')).not.toBeNull();
+  });
+
+  it('folder pill label 自带尾斜杠时不叠双斜杠', () => {
+    const h = mount();
+    h!.setSegments([
+      { type: 'pill', kind: 'folder', id: 'backend/erp-order', label: 'backend/erp-order///' },
+    ]);
+    expect(pillNodes()[0]!.textContent).toBe('backend/erp-order/');
+  });
+
+  it('insertPill 插入 folder pill 并经 getSegments 精确还原 kind="folder"', () => {
+    const h = mount();
+    h!.setSegments([{ type: 'text', text: '看 @erp' }]);
+    const textNode = editor().firstChild as Text;
+    setCaret(textNode, '看 @erp'.length);
+    h!.insertPill(folderPill, 4);
+    expect(h!.getSegments()).toEqual([{ type: 'text', text: '看 ' }, folderPill]);
+    expect(pillNodes()[0]!.dataset.kind).toBe('folder');
+  });
+
+  it('Backspace 两段式原子删除 folder pill（第一次高亮，第二次整块删并补发 onInputText）', () => {
+    const onInputText = vi.fn();
+    const h = mount({ onInputText });
+    h!.setSegments([folderPill]);
+    onInputText.mockClear();
+    const pill = pillNodes()[0]!;
+    const zwsp = pill.nextSibling as Text;
+    expect(zwsp.textContent).toBe('\u200b');
+    setCaret(zwsp, 0);
+    fireEvent.keyDown(editor(), { key: 'Backspace' });
+    expect(pill.dataset.selected).toBe('1');
+    expect(pillNodes()).toHaveLength(1);
+    expect(onInputText).not.toHaveBeenCalled();
+    fireEvent.keyDown(editor(), { key: 'Backspace' });
+    expect(pillNodes()).toHaveLength(0);
+    expect(h!.getSegments()).toEqual([]);
+    expect(onInputText).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('RichComposer 粘贴/拖入图片拦截（spec §10 paste/drop）', () => {
   function imageFile(name = 'shot.png'): File {
     return new File([new Uint8Array([1, 2, 3])], name, { type: 'image/png' });
@@ -623,5 +696,132 @@ describe('RichComposer 拖拽全文件路由（onDropFiles）', () => {
     fireEvent.paste(editor(), { clipboardData: { files: [txt] } });
     expect(onDropFiles).not.toHaveBeenCalled();
     expect(onPasteImage).not.toHaveBeenCalled();
+  });
+});
+
+// === 文件夹钻入辅助（2026-12-13 Task 11：deleteBeforeCaret 与光标在末时 ArrowRight 透传）===
+describe('RichComposer deleteBeforeCaret 与 ArrowRight 导航', () => {
+  function captureKeyDownPrevented(el: HTMLElement): () => boolean {
+    let evt: KeyboardEvent | null = null;
+    el.addEventListener('keydown', (e) => {
+      evt = e as KeyboardEvent;
+    });
+    return () => evt?.defaultPrevented ?? false;
+  }
+
+  it('deleteBeforeCaret 静默删掉光标前指定字符：不发 onInputText，更新 onSegmentsChange，保留前文', () => {
+    const onInputText = vi.fn();
+    const onSegmentsChange = vi.fn();
+    const h = mount({ onInputText, onSegmentsChange });
+    h.setSegments([{ type: 'text', text: '请看 @需求' }]);
+    onInputText.mockClear();
+    onSegmentsChange.mockClear();
+
+    const textNode = editor().firstChild as Text;
+    setCaret(textNode, '请看 @需求'.length);
+    h.deleteBeforeCaret(3);
+
+    expect(h.getSegments()).toEqual([{ type: 'text', text: '请看 ' }]);
+    expect(onInputText).not.toHaveBeenCalled();
+    expect(onSegmentsChange).toHaveBeenCalledWith([{ type: 'text', text: '请看 ' }]);
+  });
+
+  it('deleteBeforeCaret 清空全部内容时还原干净空 DOM（:empty 占位符可用）', () => {
+    const h = mount();
+    h.setSegments([{ type: 'text', text: '@需求' }]);
+    const textNode = editor().firstChild as Text;
+    setCaret(textNode, 3);
+    h.deleteBeforeCaret(3);
+
+    expect(h.getSegments()).toEqual([]);
+    expect(editor().childNodes.length).toBe(0);
+  });
+
+  it('deleteBeforeCaret 支持 root 元素层光标（moveCaretToEnd 后形态）', () => {
+    const h = mount();
+    h.setSegments([{ type: 'text', text: '前文 @erp' }]);
+    h.moveCaretToEnd();
+    h.deleteBeforeCaret(4);
+
+    expect(h.getSegments()).toEqual([{ type: 'text', text: '前文 ' }]);
+  });
+
+  it('ArrowRight 仅在光标位于编辑器末尾时透传给 onNavigate；被消费时 preventDefault', () => {
+    const onNavigate = vi.fn(() => true);
+    const h = mount({ onNavigate });
+    const el = editor();
+    const getPrevented = captureKeyDownPrevented(el);
+    h.setSegments([{ type: 'text', text: '@src' }]);
+    setCaret(el.firstChild as Text, 4);
+
+    fireEvent.keyDown(el, { key: 'ArrowRight' });
+    expect(onNavigate).toHaveBeenCalledWith('ArrowRight');
+    expect(getPrevented()).toBe(true);
+  });
+
+  it('ArrowRight 在句中光标 / 非折叠选区 / 位于 pill 前时不触发 onNavigate，保留原生右移', () => {
+    const onNavigate = vi.fn(() => true);
+    const h = mount({ onNavigate });
+    const el = editor();
+    const getPrevented = captureKeyDownPrevented(el);
+
+    // 1. 句中光标
+    h.setSegments([{ type: 'text', text: '@src 后文' }]);
+    setCaret(el.firstChild as Text, 4);
+    fireEvent.keyDown(el, { key: 'ArrowRight' });
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(getPrevented()).toBe(false);
+
+    // 2. 光标在 pill 之前
+    h.setSegments([{ type: 'text', text: '@src' }, agentPill]);
+    setCaret(el.firstChild as Text, 4);
+    fireEvent.keyDown(el, { key: 'ArrowRight' });
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(getPrevented()).toBe(false);
+
+    // 3. 非折叠选区
+    h.setSegments([{ type: 'text', text: '@src' }]);
+    const sel = window.getSelection();
+    const range = document.createRange();
+    range.setStart(el.firstChild as Text, 0);
+    range.setEnd(el.firstChild as Text, 4);
+    sel?.removeAllRanges();
+    sel?.addRange(range);
+    fireEvent.keyDown(el, { key: 'ArrowRight' });
+    expect(onNavigate).not.toHaveBeenCalled();
+    expect(getPrevented()).toBe(false);
+  });
+
+  it('ArrowRight 在末尾但 onNavigate 返回 false 时不 preventDefault', () => {
+    const onNavigate = vi.fn(() => false);
+    const h = mount({ onNavigate });
+    const el = editor();
+    const getPrevented = captureKeyDownPrevented(el);
+    h.setSegments([{ type: 'text', text: '@src' }]);
+    setCaret(el.firstChild as Text, 4);
+
+    fireEvent.keyDown(el, { key: 'ArrowRight' });
+    expect(onNavigate).toHaveBeenCalledWith('ArrowRight');
+    expect(getPrevented()).toBe(false);
+  });
+
+  it('ArrowRight 携带修饰键（Meta / Ctrl / Alt / Shift）时不触发 onNavigate 也不 preventDefault', () => {
+    const onNavigate = vi.fn(() => true);
+    const h = mount({ onNavigate });
+    const el = editor();
+    const getPrevented = captureKeyDownPrevented(el);
+    h.setSegments([{ type: 'text', text: '@src' }]);
+    setCaret(el.firstChild as Text, 4);
+
+    for (const mods of [
+      { metaKey: true },
+      { ctrlKey: true },
+      { altKey: true },
+      { shiftKey: true },
+    ]) {
+      fireEvent.keyDown(el, { key: 'ArrowRight', ...mods });
+      expect(onNavigate).not.toHaveBeenCalled();
+      expect(getPrevented()).toBe(false);
+    }
   });
 });

@@ -498,15 +498,19 @@ export function __resetCycleInjectForTest(): void {
   pendingCycleInjects.clear();
 }
 
-/** 合批上下文合并：四数组按窗口内顺序拼接（多消息的 skill/文件/图全保留） */
+/** 合批上下文合并：全部上下文数组按窗口内顺序拼接（多消息的 skill/文件/文件夹/图/会话引用全保留） */
 function mergeExpandedContexts(items: ExpandedContext[]): ExpandedContext | undefined {
   if (items.length === 0) return undefined;
   if (items.length === 1) return items[0];
+  const folders = items.flatMap((c) => c.folders ?? []);
+  const sessions = items.flatMap((c) => c.sessions ?? []);
   return {
     skills: items.flatMap((c) => c.skills),
     files: items.flatMap((c) => c.files),
+    ...(folders.length > 0 ? { folders } : {}),
     images: items.flatMap((c) => c.images),
     droppedImages: items.flatMap((c) => c.droppedImages),
+    ...(sessions.length > 0 ? { sessions } : {}),
   };
 }
 

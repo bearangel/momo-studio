@@ -11,6 +11,7 @@
 // 这里原样再导出：本模块的接口（Task 3 的三个导出）不变。
 import type { PluginToolInfo, ResourceItem, ResourceSource, ToolCatalogEntry } from '../../ipc/types';
 import type { ToolCatalogData } from '../../lib/useToolCatalog';
+import { scoreRecordMatch, type SearchField } from '../../lib/fuzzy-match';
 import {
   SKILL_CATEGORY_BUILTIN,
   SKILL_CATEGORY_UNCATEGORIZED,
@@ -32,11 +33,22 @@ export function triState(checkedCount: number, total: number): TriState {
   return checkedCount >= total ? 'all' : 'some';
 }
 
-/** 搜索命中（不区分大小写；空串全放行） */
-export function matchesQuery(query: string, fields: string[]): boolean {
-  const needle = query.trim().toLowerCase();
-  if (!needle) return true;
-  return fields.some((f) => f.toLowerCase().includes(needle));
+/**
+ * 搜索命中（spec 2026-12-13 §4.5.2）：空串/纯空白全放行；
+ * `fields` 为名称/展示名/标识字段（走 `fuzzy` 跳词与无序多词），
+ * 可选 `descriptionFields` 为长描述字段（走 `substring` 连续子串多词，防跳字误报）。
+ */
+export function matchesQuery(
+  query: string,
+  fields: readonly string[],
+  descriptionFields: readonly string[] = [],
+): boolean {
+  if (!query.trim()) return true;
+  const searchFields: SearchField[] = [
+    ...fields.map((text): SearchField => ({ text, weight: 2, mode: 'fuzzy' })),
+    ...descriptionFields.map((text): SearchField => ({ text, weight: 1, mode: 'substring' })),
+  ];
+  return scoreRecordMatch(query, searchFields) !== null;
 }
 
 /**
@@ -169,7 +181,18 @@ export function searchToolGroups(groups: ToolGroupModel[], query: string): Group
   for (const group of groups) {
     const rows = matchesQuery(query, [group.label])
       ? group.rows
-      : group.rows.filter((row) => matchesQuery(query, [row.label, ...row.names, ...row.aliases]));
+      : group.rows.filter((row) => {
+          if (group.kind === 'plugin') {
+            // 插件行 aliases 为 [pluginName, pluginId, description]：将末尾 description
+            // 归类为 substring 描述字段防长文跳字误报，其余标识仍走 fuzzy 跳词
+            const hasTrailingDesc =
+              row.aliases.length > 0 && row.aliases[row.aliases.length - 1] === row.description;
+            const nameAliases = hasTrailingDesc ? row.aliases.slice(0, -1) : row.aliases;
+            const descFields = hasTrailingDesc ? [row.description] : [];
+            return matchesQuery(query, [row.label, ...row.names, ...nameAliases], descFields);
+          }
+          return matchesQuery(query, [row.label, ...row.names, ...row.aliases]);
+        });
     if (rows.length > 0) hits.push({ group, rows });
   }
   return hits;

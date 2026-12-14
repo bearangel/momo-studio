@@ -420,12 +420,14 @@ export async function sendUserMessage(input: {
   touchSessionLastMessage(input.sessionId);
   pushMessageRow(msg);
 
-  // v2.11：空正文 + context 非空时，首条消息命名回退到 skill 名 / 文件 basename
+  // v2.11：空正文 + context 非空时，首条消息命名回退到 skill 名 / 文件 basename / 文件夹末段名
   const titleSource =
     input.body !== '' || !input.context
       ? input.body
       : input.context.skills[0]?.name ??
-        (input.context.files[0] ? input.context.files[0].path.split('/').pop()! : '');
+        input.context.files[0]?.path.split('/').pop() ??
+        input.context.folders?.[0]?.path.replace(/\/+$/, '').split('/').pop() ??
+        '';
   applyFirstMessageTitle(input.sessionId, titleSource);
 
   // 冲突检测（沿用 im:send 的保护语义：失败不阻塞消息发送）。

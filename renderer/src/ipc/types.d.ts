@@ -441,6 +441,46 @@ export interface TaskCreateBatchResult {
   results: Array<{ ok: true; task: TaskRow } | { ok: false; index: number; error: string }>;
 }
 
+/**
+ * 任务直查库入参（统一搜索 spec 2026-12-13 §4.3；与 electron 端 storage/tasks/repo.ts 的
+ * TaskSearchOpts 对齐——由 tests/task/task-search.test.ts 的编译期锁钉成完全相等）。
+ */
+export interface TaskSearchOpts {
+  /** 工作空间 id（必填：非空字符串，主进程校验） */
+  workspaceId: string;
+  /** 检索词：按空白切词、词间无序 AND；空 / 纯空白 = 不按关键词过滤（按 createdAt DESC 取前 limit 条） */
+  query: string;
+  /** 状态集合过滤；缺省 / 空数组 = 不过滤 */
+  statuses?: TaskStatus[];
+  /**
+   * 来源集合过滤；缺省 / 空数组 = 不过滤（**会带出 dispatch 派发链**——
+   * `#` 引用菜单必须显式传 boardOrigins()，见设计 §1.3 非目标）
+   */
+  origins?: TaskOrigin[];
+  /** 归档三态：'exclude'（默认）只回活跃行；'only' 只回归档行；'all' 全回 */
+  archived?: 'exclude' | 'only' | 'all';
+  /** 返回条数上限：缺省 50，钳制 [1, 200]（非数字 / 非有限数按缺省） */
+  limit?: number;
+}
+
+/** 任务检索命中项（轻量：description 只在主进程参与打分，不回传） */
+export interface TaskSearchHit {
+  id: string;
+  title: string;
+  status: TaskStatus;
+  createdAt: number;
+  groupId: string | null;
+}
+
+/**
+ * 任务检索返回：items 为相关度排序后的前 limit 条；
+ * totalMatched 为过滤后的真实命中总数（`totalMatched > items.length` 即「还有 N 条匹配」）
+ */
+export interface TaskSearchResponse {
+  items: TaskSearchHit[];
+  totalMatched: number;
+}
+
 export interface TaskApiSurface {
   create(input: TaskCreateInput): Promise<TaskRow>;
   /**
@@ -474,6 +514,12 @@ export interface TaskApiSurface {
     orderBy?: 'priority' | 'scheduled_at' | 'created_at' | 'created_at_desc';
     limit?: number;
   }): Promise<TaskRow[]>;
+  /**
+   * 任务直查库（统一搜索 spec 2026-12-13 §4.3）：按 id / 标题（跳字）/ 描述（多词子串）
+   * 模糊检索，不受 task:list 500 行窗口限制。主进程校验入参：workspaceId 非空、
+   * 枚举字段异形抛中文错误、limit 钳制 [1, 200]（调用处须 catch）
+   */
+  search(opts: TaskSearchOpts): Promise<TaskSearchResponse>;
   get(id: string): Promise<TaskRow | null>;
   update(id: string, patch: Partial<Omit<TaskRow, 'id' | 'createdAt'>>): Promise<void>;
   transition(
@@ -966,6 +1012,11 @@ export interface FileContextItem {
   path: string;
 }
 
+/** 输入框上下文项——workspace 文件夹路径引用（相对路径，'/' 分隔，无尾斜杠） */
+export interface FolderContextItem {
+  path: string;
+}
+
 /** 输入框上下文项——图片（多模态 spec 2026-09-26 §6：粘贴/拖入落盘产物或 @ 菜单图片文件） */
 export interface ImageContextItem {
   /** workspace 相对路径（asset:saveImage 的 `.momo/assets/<hash>.<ext>` 或 @ 菜单文件） */
@@ -990,6 +1041,8 @@ export interface SessionContextItem {
 export interface MessageContext {
   skills: SkillContextItem[];
   files: FileContextItem[];
+  /** 文件夹引用（可选：旧消息 / 无引用缺省 = 无；目录清单 + 工具聚焦指引） */
+  folders?: FolderContextItem[];
   /** 图片引用（可选：旧消息 / 无图消息缺省 = 无图，全链路按缺省兼容）；单条消息上限 6 张（renderer 拦截 + sanitize 双层） */
   images?: ImageContextItem[];
   /** 会话引用（可选：旧消息 / 无引用缺省 = 无；指针级，内容由 read_session 按需读） */
@@ -2962,8 +3015,14 @@ export interface ApiSurface {
     create(workspaceId: string, filePath: string, type: 'file' | 'dir'): Promise<void>;
     delete(workspaceId: string, filePath: string): Promise<void>;
     rename(workspaceId: string, srcPath: string, dstPath: string): Promise<void>;
-    /** 文件名搜索（侧边栏搜索，spec §5.1）：主进程递归扫描，返回相对路径命中项 + 截断标记 */
-    searchNames(workspaceId: string, query: string): Promise<SearchResponse>;
+    /** 文件名模糊检索（后台文件索引 worker + 降级并发 BFS，spec 2026-12-13 §4.2.5） */
+    searchNames(
+      workspaceId: string,
+      query: string,
+      opts?: FileSearchOptions,
+    ): Promise<SearchResponse>;
+    /** 订阅工作空间首次全量文件索引就绪推送（file:indexReady），返回退订函数 */
+    onIndexReady(callback: (e: { workspaceId: string }) => void): () => void;
     /** 文件区功能优化：相对路径 → OS 绝对路径（沙箱校验后返回；「复制路径」用） */
     absolutePath(workspaceId: string, filePath: string): Promise<string>;
     /** 文件区功能优化：在系统文件管理器中显示该文件/目录（所在目录内选中） */
@@ -3512,13 +3571,33 @@ export interface SearchHit {
 }
 
 /**
- * file:searchNames 返回（2026-11-11 方案 C）。
+ * file:searchNames 可选搜索参数（spec 2026-12-13 §4.2.5）。
+ * 与 electron 端 files/index/file-index-protocol.ts 的 FileIndexSearchOptions 对齐
+ * （跨进程独立定义，仅结构对齐）。
+ */
+export interface FileSearchOptions {
+  /** 返回条数上限，缺省 200（与既有契约一致） */
+  limit?: number;
+  /** 调用渠道标识（'mention' | 'fileTree'），用于 worker 侧同通道覆盖旧请求 */
+  channel?: string;
+  /** 显式目录范围限定（不含尾斜杠，点击「进入 →」后由调用方透传；评审裁定 R4） */
+  dirPrefix?: string;
+  /** 仅返回工作空间根目录一层且过滤忽略项（空 @ 菜单专用，冷启动不等待全盘索引；评审裁定 R2） */
+  rootOnly?: boolean;
+}
+
+/**
+ * file:searchNames 返回（2026-11-11 方案 C；2026-12-13 演进 spec §4.2.5）。
  * 与 electron 端 workspace-fs.ts 的 SearchResponse 对齐（跨进程独立定义，仅结构对齐）。
- * truncated=true 表示遍历预算提前结束（结果可能不完整）；结果数达到上限不算截断。
+ * truncated=true 表示索引触及上限或降级遍历预算提前结束（结果可能不完整）；结果数达到上限不算截断。
  */
 export interface SearchResponse {
   hits: SearchHit[];
   truncated: boolean;
+  /** 匹配总数（用于展示「还有 N 条匹配」；可选兼容既有测试 mock） */
+  totalMatched?: number;
+  /** 首次文件索引仍在后台构建中（可选；UI 据此展示提示并监听 file:indexReady 自动补刷） */
+  indexing?: boolean;
 }
 
 /**

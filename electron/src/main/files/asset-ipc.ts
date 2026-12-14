@@ -20,6 +20,7 @@ import path from 'node:path';
 import { ipcMain } from 'electron';
 import { logger } from '../logger';
 import { getWorkspace } from '../workspace/crud';
+import { getFileIndexManager } from './index/file-index-manager';
 import { WorkspaceFS } from './workspace-fs';
 
 /** 单张降采样图片字节上限（spec §5）——降采样后约 300KB；8MB 即 renderer 降采样被绕过 */
@@ -268,6 +269,8 @@ export async function importFile(
     });
     throw err;
   }
+
+  getFileIndexManager().notifyMutated(workspaceId, [targetRel]);
 
   logger.info('asset:importFile 已写入', {
     workspaceId,

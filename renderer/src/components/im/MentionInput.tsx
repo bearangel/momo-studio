@@ -6,23 +6,20 @@
 //   - 编辑面是 RichComposer（contentEditable）：五类引用（agent/文件/任务/
 //     技能/命令）是文字流中的原子 pill，DOM 由 imperative handle 操纵，
 //     React 不传 children
-//   - @ 统一菜单（v2.11.1 F2）：agent 组 + 文件组同浮层渲染，同 query 双源；
+//   - @ 统一菜单（v2.11.1 F2；2026-12-13 统一模糊跳词与文件夹引用演进）：
+//     agent 组 + 文件/文件夹组 + 会话组同浮层渲染，同 query 多源；
 //     成员数据源 session.store.members（仅在线且可用的成员——经 lib/member-status 判定，
-//     所属插件在本工作空间停用的成员不列），文件数据源
-//     双形态（空 query → ipc.file.list('.') 根目录默认列表，非空 → debounce
-//     200ms ipc.file.searchNames）；选择成员 → agent pill（data-id=instanceId，
-//     序列化进 sendMessage 第 2 参 mentionedInstanceIds）；选择文件 → file pill
-//     （data-id=路径，序列化进 body `@路径` + context.files）
-//   - #T 任务菜单：数据源 task.store.tasks，本地 MENU_STATUSES 过滤
-//     （draft/pending/assigned）+ 排除派发链（派发链摘出任务看板 P3：链不是用户的
-//     任务，进「选择要引用的任务」是误导入口），选择 → task pill（序列化进
-//     body `#id`——后端 conflict-detector 从正文解析，不进 sendMessage 载荷）
+//     所属插件在本工作空间停用的成员不列，经 fuzzyFilterRecords 跳词打分），文件数据源
+//     双形态（空 @ → ipc.file.searchNames('', { limit: 8, channel: 'mention', rootOnly: true })
+//     忽略过滤根一层、保留文件夹与文件；非空 / 按钮模式 → ipc.file.searchNames 后台索引；
+//     indexing=true 时监听 file:indexReady 同空间自动补刷）；目录行主体选中插 folder pill，
+//     行尾「进入 →」或光标在末按 ArrowRight 钻入目录（含空格目录在手动 @ 下平滑切入 file 限定浏览器）
+//   - #T 任务菜单：数据源改为直查 SQLite 的 ipc.task.search（绕过 task.store 500 条窗口，
+//     恒带 statuses=['draft','pending','assigned'] / origins=boardOrigins() / archived='exclude'）；
+//     挂载时保留 loadTasks(workspace.id) 供 MessageList / RoomList 水合 task.store
 //   - / 命令+技能菜单（spec §7.1；v3.1 句中触发）：空白前缀锚定
-//     (?:^|\s)\/([^\s/]*)$（与 @/# 对称——句中空格后与 pill 折叠空格后均可
-//     触发；无空白前导的 / 不触发）；命令组 ipc.session.listCommands，
-//     选择 → command pill（序列化进 body `/name`）；技能组
-//     ipc.resource.list({ type: 'skill' }) 过滤 installed，选择 → skill pill
-//     （不进正文，随 context 第 3 参发送）
+//     (?:^|\s)\/([^\s/]*)$（与 @/# 对称）；命令组与技能组统一经 fuzzyFilterRecords 跳词打分，
+//     技能组保留 installed && !pluginDisabled 过滤
 //   - 发送：serializeSegments(getSegments()) 一次性提取
 //     sendMessage(body, mentions, context) 三参；失败恢复 setSegments 快照
 //     （pill 原位）；空 body + 仅技能/文件 pill 是合法消息（v2.11 §7.1）
@@ -72,13 +69,15 @@ import { useSessionStore, type MentionTriggerKind } from '../../stores/session.s
 import { useTaskStore } from '../../stores/task.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
 import { ipc } from '../../ipc/client';
-import { isBoardOrigin } from '../../lib/board';
+import { boardOrigins } from '../../lib/board';
+import { fuzzyFilterRecords, type SearchField } from '../../lib/fuzzy-match';
 import { ipcErrorMessage } from '../../lib/ipc-error';
 import { isMemberOnline } from '../../lib/member-status';
 import { IconButton } from '../ui/IconButton';
 import { RichComposer, type RichComposerHandle } from './RichComposer';
 import {
   draftToSegments,
+  normalizeFolderPath,
   serializeSegments,
   type ComposerSegment,
   type PillSeg,
@@ -91,7 +90,14 @@ import {
   IMAGE_MAX_EDGE,
   IMAGE_PER_MESSAGE_CAP,
 } from '../../lib/image-downscale';
-import type { SearchHit, SessionMemberInfo, SessionSummary, TaskRow, TaskStatus } from '../../ipc/types';
+import type {
+  FileSearchOptions,
+  SearchHit,
+  SessionMemberInfo,
+  SessionSummary,
+  TaskSearchHit,
+  TaskStatus,
+} from '../../ipc/types';
 
 type MenuKind = 'agent' | 'task' | 'command';
 
@@ -109,14 +115,16 @@ interface MenuEntry {
   iconEmoji?: string;
   /** 图片扩展名文件条目（spec §5：lucide-image 图标 + 选中进 images 通道） */
   image?: boolean;
-  /** 目录条目（2026-11-11 B 方案）：lucide-folder 图标 + 选中 = 钻入而非插 pill */
+  /** 目录条目（spec 2026-12-13 §4.5.1）：主体选中插 folder pill，行尾「进入 →」或 ArrowRight 钻入 */
   isDirectory?: boolean;
   select: () => void;
+  /** 目录钻入动作（仅 isDirectory=true 提供） */
+  drill?: () => void;
 }
 
 const GROUP_LABEL: Record<MenuGroup, string> = {
   agent: '选择要 @ 的 agent',
-  file: '引用文件',
+  file: '引用文件 / 文件夹',
   task: '选择要引用的任务',
   command: '命令',
   skill: '技能',
@@ -124,6 +132,22 @@ const GROUP_LABEL: Record<MenuGroup, string> = {
   // 已加载会话列表排除当前会话后供选
   session: '引用会话',
 };
+
+/** 全组统一模糊匹配字段配置（spec 2026-12-13 §4.5.1） */
+const AGENT_SEARCH_FIELDS = (m: SessionMemberInfo): SearchField[] => [
+  { text: m.agentName, weight: 1, mode: 'fuzzy' },
+];
+const SESSION_SEARCH_FIELDS = (s: SessionSummary): SearchField[] => [
+  { text: s.title, weight: 1, mode: 'fuzzy' },
+];
+const COMMAND_SEARCH_FIELDS = (c: { name: string; description: string }): SearchField[] => [
+  { text: c.name, weight: 2, mode: 'fuzzy' },
+  { text: c.description, weight: 1, mode: 'substring' },
+];
+const SKILL_SEARCH_FIELDS = (s: { slug: string; name: string }): SearchField[] => [
+  { text: s.name, weight: 2, mode: 'fuzzy' },
+  { text: s.slug, weight: 1.5, mode: 'fuzzy' },
+];
 
 /** 组图标（emoji 缺席时）；16px 语义 token 体系外的 12px 行内图标与旧三块菜单一致 */
 function GroupIcon({ group, emoji }: { group: MenuGroup; emoji?: string }) {
@@ -144,11 +168,11 @@ function GroupIcon({ group, emoji }: { group: MenuGroup; emoji?: string }) {
   }
 }
 
-/** # 菜单仅展示可激活态（v2.3：store 全量拉取后此过滤成为唯一防线） */
+/** # 菜单仅展示可激活态（随 task:search 入参下发到主进程过滤，spec 2026-12-13 §4.3.2） */
 const MENU_STATUSES: ReadonlyArray<TaskStatus> = ['draft', 'pending', 'assigned'];
 /** 菜单最多展示条目数（pending 任务可能较多） */
 const MENU_LIMIT = 10;
-/** @ 统一菜单文件组最多展示条目数（searchNames 命中与 file.list 根目录默认列表共用此上限，renderer 端截取） */
+/** @ 统一菜单文件组最多展示条目数（searchNames 命中经主进程按 limit 截取，renderer 端再保险截取） */
 const FILE_MENU_LIMIT = 8;
 /** @ 菜单会话组最多展示条目数（会话列表通常较长，与文件组限额同量级；spec 2026-09-30 §5） */
 const SESSION_MENU_LIMIT = 8;
@@ -163,6 +187,8 @@ const SCOPED_MENU_LIMIT = 100;
 const COMMAND_MENU_LIMIT = 8;
 /** 文件搜索防抖间隔（毫秒），与 FileTree 的 SEARCH_DEBOUNCE_MS 对齐 */
 const FILE_SEARCH_DEBOUNCE_MS = 200;
+/** 任务直查防抖间隔（毫秒，spec 2026-12-13 §4.3.2） */
+const TASK_SEARCH_DEBOUNCE_MS = 100;
 /**
  * @ 菜单图片分流判定（spec §5）：命中扩展名的文件条目走 image 通道
  * （lucide-image 图标 + 选中插 image pill），其余照旧 file 通道。
@@ -240,14 +266,29 @@ export function MentionInput() {
   const [activeIndex, setActiveIndex] = useState(0);
   const menuListRef = useRef<HTMLDivElement>(null);
   const scopeSearchRef = useRef<HTMLInputElement>(null);
-  // 文件组命中（@ 菜单双源之一；空 query 显示 ipc.file.list('.') 根目录默认列表，
-  // 非空 query debounce 200ms 调 searchNames；统一过滤目录 + 截 FILE_MENU_LIMIT）
+  // 文件组命中与元数据（spec 2026-12-13 §4.5.1）：空 @ 走忽略过滤根一层（rootOnly: true），
+  // 非空 / 按钮模式走后台索引 searchNames；indexing=true 时监听 file:indexReady 同空间补刷
   const [fileHits, setFileHits] = useState<SearchHit[]>([]);
+  const [fileTotalMatched, setFileTotalMatched] = useState(0);
   // 主进程遍历预算提前结束（2026-11-11 方案 C）：结果可能不完整，菜单底部示警。
-  // 与「结果数达上限」区分——后者是正常截断，不提示。
+  // 与「结果数达上限」区分——后者经 totalMatched 展示「还有 N 条匹配」。
   const [fileTruncated, setFileTruncated] = useState(false);
+  const [fileIndexing, setFileIndexing] = useState(false);
+  // 按钮限定「文件」模式下钻入的目录前缀（不含尾斜杠，R4）；用户退格删掉 `${drilledDir}/` 时自动清空
+  const [drilledDir, setDrilledDir] = useState<string | null>(null);
+  // 收到同空间 file:indexReady 时递增，触发打开中的文件菜单静默重查
+  const [indexReadyTick, setIndexReadyTick] = useState(0);
+  const prevIndexReadyTickRef = useRef(0);
   // 文件搜索竞态守卫：响应返回时序号不匹配则丢弃（与 FileTree 一致）
   const fileSearchSeqRef = useRef(0);
+  // 与急切订阅 file:indexReady 配对：同步跟踪在途搜索与索引态，封堵冷启动竞态窗口
+  const fileSearchInFlightRef = useRef(false);
+  const fileIndexingRef = useRef(false);
+  // 任务直查状态（spec 2026-12-13 §4.3.2：# 与「任务」按钮走 ipc.task.search，不受 500 条窗口限制）
+  const [taskHits, setTaskHits] = useState<TaskSearchHit[]>([]);
+  const [taskTotalMatched, setTaskTotalMatched] = useState(0);
+  const [taskLoading, setTaskLoading] = useState(false);
+  const taskSearchSeqRef = useRef(0);
   // / 菜单两组数据缓存：命令注册表 + 已安装技能（挂载时拉取一次，均为全局
   // 数据不随会话切换；失败静默——菜单数据缺失不阻塞输入）
   const [commands, setCommands] = useState<Array<{ name: string; description: string }>>([]);
@@ -294,6 +335,7 @@ export function MentionInput() {
   const mentionTrigger = useSessionStore((s) => s.mentionTrigger);
   // 按钮限定菜单的组：null=手动键入统一菜单（路径不变）
   const mentionScope = useSessionStore((s) => s.mentionScope);
+  const openMentionScope = useSessionStore((s) => s.openMentionScope);
   const closeMentionScope = useSessionStore((s) => s.closeMentionScope);
   // 斜杠命令提示（spec §5.4）：成功 message 或失败 Error.message；下一次正常
   // 发消息时 store 自动置 null
@@ -305,7 +347,7 @@ export function MentionInput() {
   );
   const pendingElapsed = useElapsedSeconds(commandPending !== undefined);
   const workspace = useWorkspaceStore((s) => s.getActive());
-  const { tasks, load: loadTasks } = useTaskStore();
+  const loadTasks = useTaskStore((s) => s.load);
 
   // ── 停止按钮（P2 停止切片，spec 2026-11-24 §8——会话级急停唯一入口）──
   // 显隐 = activeSessionId 在场 && 非只读 && useSessionRunning（任一流 streaming
@@ -373,12 +415,20 @@ export function MentionInput() {
       setMenuType(null);
       setQuery('');
       setScopeQuery('');
+      setDrilledDir(null);
       closeMentionScope();
       // 跨 workspace 陈旧命中防闪现（终审 M1）：menuType 同步置 null 后文件 effect
       // 会跳过分支不清 fileHits；切会话时显式清空，下一次 @ 触发前菜单条件
       // (filteredMembers.length > 0 || fileHits.length > 0) 不会拿旧 ws 数据渲染
+      fileSearchInFlightRef.current = false;
+      fileIndexingRef.current = false;
       setFileHits([]);
+      setFileTotalMatched(0);
       setFileTruncated(false);
+      setFileIndexing(false);
+      setTaskHits([]);
+      setTaskTotalMatched(0);
+      setTaskLoading(false);
       syncImageHint();
       // 发送失败提示说的是上一个会话的队长，不带到别的会话
       setSendError(null);
@@ -402,78 +452,179 @@ export function MentionInput() {
     };
   }, [activeSessionId]);
 
-  // @ 统一菜单文件组。手动路径：空 query → file.list('.') 根目录默认列表，
-  // 非空 → debounce searchNames。按钮限定（scope='file'）：菜单内搜索框
-  // scopeQuery 驱动——空 → searchNames('') match-all 全量递归，非空 →
-  // debounce searchNames。seqRef 竞态守卫覆盖全部路径；truncated（主进程
-  // 遍历预算耗尽）原样透传给菜单示警（2026-11-11 方案 C）。
+  // @ 统一菜单与「文件」按钮限定菜单的文件检索（spec 2026-12-13 §4.5.1 + R2/R4）：
+  //   - 手动 @ 空 query → searchNames(wsId, '', { limit: 8, channel: 'mention', rootOnly: true })
+  //   - 手动 @ 非空 → debounce 200ms searchNames(wsId, trimmed, { limit: 8, channel: 'mention' })
+  //   - 按钮「文件」模式 → 空立即发 / 非空 debounce 200ms；钻入目录时拆分为 dirPrefix + 相对查询
+  //   - 仅在文件组实际激活时发起请求（点击「Agent」/「会话」按钮不误触发文件搜索）
   const workspaceId = workspace?.id;
+  const activeDrilledDir =
+    mentionScope === 'file' && drilledDir !== null && scopeQuery.startsWith(`${drilledDir}/`)
+      ? drilledDir
+      : null;
+  const fileGroupActive =
+    menuType === 'agent' && (mentionScope === null || mentionScope === 'file');
+
   useEffect(() => {
-    if (menuType !== 'agent') {
+    const isIndexRefresh = indexReadyTick !== prevIndexReadyTickRef.current;
+    prevIndexReadyTickRef.current = indexReadyTick;
+    if (!fileGroupActive) {
       fileSearchSeqRef.current++;
+      fileSearchInFlightRef.current = false;
+      fileIndexingRef.current = false;
+      setFileHits((prev) => (prev.length > 0 ? [] : prev));
+      setFileTotalMatched(0);
       setFileTruncated(false);
+      setFileIndexing(false);
       return;
     }
-    if (!workspaceId) return;
+    if (!workspaceId) {
+      fileSearchSeqRef.current++;
+      fileSearchInFlightRef.current = false;
+      fileIndexingRef.current = false;
+      setFileIndexing(false);
+      return;
+    }
     const scoped = mentionScope === 'file';
-    const trimmed = (scoped ? scopeQuery : query).trim();
     const fileLimit = scoped ? SCOPED_MENU_LIMIT : FILE_MENU_LIMIT;
-    if (trimmed === '') {
-      const seq = ++fileSearchSeqRef.current;
-      if (mentionScope === 'file') {
-        void ipc.file
-          .searchNames(workspaceId, '')
-          .then((res) => {
-            if (fileSearchSeqRef.current !== seq) return;
-            setFileHits(res.hits.slice(0, fileLimit));
-            setFileTruncated(res.truncated);
-          })
-          .catch(() => {
-            if (fileSearchSeqRef.current !== seq) return;
-            setFileHits((prev) => (prev.length > 0 ? [] : prev));
-            setFileTruncated(false);
-          });
-        return;
-      }
-      // 根目录默认列表是一次 readdir，不存在遍历预算截断
-      setFileTruncated(false);
-      void ipc.file
-        .list(workspaceId, '.')
-        .then((entries) => {
-          if (fileSearchSeqRef.current !== seq) return;
-          setFileHits(
-            entries
-              .filter((e) => !e.isDirectory)
-              .slice(0, fileLimit)
-              .map((e) => ({ path: e.name, isDirectory: false })),
-          );
-        })
-        .catch(() => {
-          if (fileSearchSeqRef.current !== seq) return;
-          setFileHits((prev) => (prev.length > 0 ? [] : prev));
-        });
-      return;
+    const searchQuery = scoped
+      ? (activeDrilledDir !== null
+          ? scopeQuery.slice(activeDrilledDir.length + 1)
+          : scopeQuery
+        ).trim()
+      : query.trim();
+
+    const opts: FileSearchOptions = {
+      limit: fileLimit,
+      channel: 'mention',
+    };
+    if (scoped && activeDrilledDir !== null) {
+      opts.dirPrefix = activeDrilledDir;
+    } else if (!scoped && searchQuery === '') {
+      opts.rootOnly = true;
     }
-    const timer = setTimeout(() => {
+
+    const runSearch = (): void => {
       const seq = ++fileSearchSeqRef.current;
-      ipc.file
-        .searchNames(workspaceId, trimmed)
+      fileSearchInFlightRef.current = true;
+      void ipc.file
+        .searchNames(workspaceId, searchQuery, opts)
         .then((res) => {
           if (fileSearchSeqRef.current !== seq) return;
-          setFileHits(res.hits.slice(0, fileLimit));
+          fileSearchInFlightRef.current = false;
+          const nextIndexing = res.indexing === true;
+          fileIndexingRef.current = nextIndexing;
+          const hits = res.hits.slice(0, fileLimit);
+          setFileHits(hits);
+          setFileTotalMatched(res.totalMatched ?? res.hits.length);
           setFileTruncated(res.truncated);
+          setFileIndexing(nextIndexing);
         })
         .catch(() => {
           if (fileSearchSeqRef.current !== seq) return;
+          fileSearchInFlightRef.current = false;
+          fileIndexingRef.current = false;
           setFileHits((prev) => (prev.length > 0 ? [] : prev));
+          setFileTotalMatched(0);
           setFileTruncated(false);
+          setFileIndexing(false);
         });
-    }, FILE_SEARCH_DEBOUNCE_MS);
+    };
+
+    if (searchQuery === '' || searchQuery.endsWith('/') || isIndexRefresh) {
+      runSearch();
+      return;
+    }
+    // 进入防抖窗即作废更早在途请求，防旧响应（如空 @ rootOnly）在防抖期间返回覆写结果
+    fileSearchSeqRef.current++;
+    fileSearchInFlightRef.current = false;
+    const timer = setTimeout(runSearch, FILE_SEARCH_DEBOUNCE_MS);
+    return () => clearTimeout(timer);
+  }, [fileGroupActive, query, scopeQuery, workspaceId, mentionScope, activeDrilledDir, indexReadyTick]);
+
+  // 文件索引冷启动自动补刷（spec §4.2.4 / Review Focus #3）：
+  // 文件组激活且工作空间有效即急切订阅 file:indexReady，借助同步 ref 覆盖请求在途与 commit 前窗口；
+  // 严格校验 e.workspaceId === workspaceId，忽略其他空间的就绪事件。
+  useEffect(() => {
+    if (!fileGroupActive || !workspaceId) return;
+    const unsubscribe = ipc.file.onIndexReady?.((e) => {
+      if (e.workspaceId !== workspaceId) return;
+      if (fileSearchInFlightRef.current || fileIndexingRef.current) {
+        setIndexReadyTick((n) => n + 1);
+      }
+    });
+    return () => {
+      unsubscribe?.();
+      fileSearchInFlightRef.current = false;
+      fileIndexingRef.current = false;
+    };
+  }, [fileGroupActive, workspaceId]);
+
+  // 任务直查库（spec 2026-12-13 §4.3.2）：# 与「任务」按钮统一走 ipc.task.search，
+  // 恒带可激活三态 + 看板来源（排除 dispatch 派发链）+ 排除归档；空查询立即发，非空 100ms 防抖。
+  useEffect(() => {
+    if (menuType !== 'task') {
+      taskSearchSeqRef.current++;
+      setTaskHits((prev) => (prev.length > 0 ? [] : prev));
+      setTaskTotalMatched(0);
+      setTaskLoading(false);
+      return;
+    }
+    if (!workspaceId) {
+      taskSearchSeqRef.current++;
+      setTaskLoading(false);
+      return;
+    }
+    const taskLimit = mentionScope === 'task' ? SCOPED_MENU_LIMIT : MENU_LIMIT;
+    const trimmed = (mentionScope === 'task' ? scopeQuery : query).trim();
+    const runSearch = (): void => {
+      const seq = ++taskSearchSeqRef.current;
+      setTaskLoading(true);
+      void ipc.task
+        .search({
+          workspaceId,
+          query: trimmed,
+          statuses: [...MENU_STATUSES],
+          origins: boardOrigins(),
+          archived: 'exclude',
+          limit: taskLimit,
+        })
+        .then((res) => {
+          if (taskSearchSeqRef.current !== seq) return;
+          setTaskHits(res.items);
+          setTaskTotalMatched(res.totalMatched);
+          setTaskLoading(false);
+        })
+        .catch(() => {
+          if (taskSearchSeqRef.current !== seq) return;
+          setTaskHits((prev) => (prev.length > 0 ? [] : prev));
+          setTaskTotalMatched(0);
+          setTaskLoading(false);
+        });
+    };
+    if (trimmed === '') {
+      runSearch();
+      return;
+    }
+    // 进入防抖窗即作废更早在途请求，防旧响应在 100ms 防抖期间返回覆写 taskHits 或提前结束 loading
+    taskSearchSeqRef.current++;
+    setTaskLoading(true);
+    const timer = setTimeout(runSearch, TASK_SEARCH_DEBOUNCE_MS);
     return () => clearTimeout(timer);
   }, [menuType, query, scopeQuery, workspaceId, mentionScope]);
 
-  // # 菜单数据接线：task.store 此前仅 TaskBoardView 加载，IM 视图挂载时
-  // 主动拉取当前 workspace 的任务（可激活态过滤由上方 MENU_STATUSES 承载）
+  // 钻入目录后将焦点与光标落到搜索框末尾（含手动 @ 含空格目录平滑切入场景）
+  useEffect(() => {
+    if (mentionScope !== 'file' || drilledDir === null) return;
+    const el = scopeSearchRef.current;
+    if (!el) return;
+    el.focus();
+    const end = el.value.length;
+    el.setSelectionRange(end, end);
+  }, [mentionScope, drilledDir]);
+
+  // IM 视图挂载水合 task.store：MessageList 的 dispatchTaskById 与 RoomList 的
+  // taskRunningSessionIds 在首屏落 IM 视图时依赖此加载，保留不删
   useEffect(() => {
     if (workspace) void loadTasks(workspace.id);
   }, [workspace, loadTasks]);
@@ -503,63 +654,43 @@ export function MentionInput() {
   // 成员在线判定与 MembersPanel 同源，一律经 lib/member-status：lastRunning 是用户的最近运行意图，
   // 但所属插件在本工作空间停用的成员被挂起后仍保留 lastRunning = true——它们不可用，不进 @ 菜单
   // （选择类界面不列不可用的插件智能体，插件总闸 R6）。
-  // 上限分路（2026-11-05）：手动过滤维持 MENU_LIMIT 短列表；按钮限定菜单
-  // （scope='agent'）= 完整浏览器语义，SCOPED_MENU_LIMIT 承载
-  const filteredMembers =
+  // 全组统一经 fuzzyFilterRecords 做跳字/多词打分并输出精确 totalMatched。
+  const agentResult =
     menuType === 'agent'
-      ? members
-          .filter((m) => isMemberOnline(m))
-          .filter((m) => {
-            if (!effQuery) return true;
-            return m.agentName.toLowerCase().includes(effQuery.toLowerCase());
-          })
-          .slice(0, mentionScope === 'agent' ? SCOPED_MENU_LIMIT : MENU_LIMIT)
-      : [];
+      ? fuzzyFilterRecords(
+          members.filter((m) => isMemberOnline(m)),
+          effQuery,
+          AGENT_SEARCH_FIELDS,
+          { limit: mentionScope === 'agent' ? SCOPED_MENU_LIMIT : MENU_LIMIT },
+        )
+      : { items: [] as SessionMemberInfo[], totalMatched: 0 };
 
-  const filteredTasks =
-    menuType === 'task'
-      ? tasks
-          .filter(
-            (t) =>
-              isBoardOrigin(t.origin) &&
-              MENU_STATUSES.includes(t.status) &&
-              (!effQuery ||
-                t.id.toLowerCase().includes(effQuery.toLowerCase()) ||
-                t.title.toLowerCase().includes(effQuery.toLowerCase())),
-          )
-          .slice(0, mentionScope === 'task' ? SCOPED_MENU_LIMIT : MENU_LIMIT)
-      : [];
-
-  const filteredCommands =
+  const commandResult =
     menuType === 'command'
-      ? commands
-          .filter((c) => !query || c.name.toLowerCase().includes(query.toLowerCase()))
-          .slice(0, COMMAND_MENU_LIMIT)
-      : [];
+      ? fuzzyFilterRecords(commands, effQuery, COMMAND_SEARCH_FIELDS, {
+          limit: COMMAND_MENU_LIMIT,
+        })
+      : { items: [] as Array<{ name: string; description: string }>, totalMatched: 0 };
 
-  const filteredSkills =
+  const skillResult =
     menuType === 'command'
-      ? skillItems
-          .filter(
-            (s) =>
-              !effQuery ||
-              s.slug.toLowerCase().includes(effQuery.toLowerCase()) ||
-              s.name.toLowerCase().includes(effQuery.toLowerCase()),
-          )
-          .slice(0, mentionScope === 'skill' ? SCOPED_MENU_LIMIT : COMMAND_MENU_LIMIT)
-      : [];
+      ? fuzzyFilterRecords(skillItems, effQuery, SKILL_SEARCH_FIELDS, {
+          limit: mentionScope === 'skill' ? SCOPED_MENU_LIMIT : COMMAND_MENU_LIMIT,
+        })
+      : { items: [] as Array<{ slug: string; name: string }>, totalMatched: 0 };
 
-  // @ 菜单会话组（跨会话引用 spec 2026-09-30 §5）：
+  // @ 菜单会话组（跨会话引用 spec 2026-09-30 §5；2026-12-13 修复按钮模式误用 query 导致过滤失效）：
   //   - 排除当前会话（读自己无意义）
-  //   - 标题子串过滤（与其它组同形态，零额外 IPC）
-  //   - 手动路径 SESSION_MENU_LIMIT 截取；按钮限定菜单 SCOPED_MENU_LIMIT
-  const filteredSessions: SessionSummary[] =
+  //   - 消费 effQuery，经 fuzzyFilterRecords 支持跳词与多词无序（平手保持 sessions 原序）
+  const sessionResult =
     menuType === 'agent'
-      ? sessions
-          .filter((s) => s.id !== activeSessionId)
-          .filter((s) => !query || s.title.toLowerCase().includes(query.toLowerCase()))
-          .slice(0, mentionScope === 'session' ? SCOPED_MENU_LIMIT : SESSION_MENU_LIMIT)
-      : [];
+      ? fuzzyFilterRecords(
+          sessions.filter((s) => s.id !== activeSessionId),
+          effQuery,
+          SESSION_SEARCH_FIELDS,
+          { limit: mentionScope === 'session' ? SCOPED_MENU_LIMIT : SESSION_MENU_LIMIT },
+        )
+      : { items: [] as SessionSummary[], totalMatched: 0 };
 
   /**
    * 光标前缀触发检测（RichComposer onInputText 的 beforeCaret——pill 已折叠
@@ -604,6 +735,7 @@ export function MentionInput() {
     // 派发本函数走同类型分支，scope 保留到菜单自然关闭。
     if (mentionScope !== null && (next === null || SCOPE_MENU_TYPE[mentionScope] !== next)) {
       closeMentionScope();
+      setDrilledDir(null);
     }
     // 能力提示行随 pill 增删刷新：input 事件 + RichComposer removePill 的补发
     // onInputText 都汇入此处（pill 删除无原生 input 事件——RichComposer 侧补发）
@@ -744,6 +876,7 @@ export function MentionInput() {
   useEffect(() => {
     if (mentionTrigger === null) return;
     setScopeQuery('');
+    setDrilledDir(null);
     setMenuType(SCOPE_MENU_TYPE[mentionTrigger.kind]);
     useSessionStore.getState().consumeMentionTrigger();
   }, [mentionTrigger]);
@@ -790,6 +923,7 @@ export function MentionInput() {
     setMenuType(null);
     setQuery('');
     setScopeQuery('');
+    setDrilledDir(null);
     closeMentionScope();
     syncImageHint();
   };
@@ -798,7 +932,7 @@ export function MentionInput() {
     selectWithPill({ kind: 'agent', id: m.instanceId, label: m.agentName });
   };
 
-  const selectTask = (t: TaskRow): void => {
+  const selectTask = (t: Pick<TaskSearchHit, 'id' | 'title'>): void => {
     selectWithPill({ kind: 'task', id: t.id, label: t.title });
   };
 
@@ -809,6 +943,16 @@ export function MentionInput() {
   /** 技能选择：skill pill 不进正文（展开块由主进程 context-expander 注入） */
   const selectSkill = (s: { slug: string; name: string }): void => {
     selectWithPill({ kind: 'skill', id: s.slug, label: s.name });
+  };
+
+  /**
+   * 文件夹选择（spec 2026-12-13 §4.4.1 / §4.5.1）：
+   * 点击目录行主体或 Enter / Tab 直接插入 folder pill（归一化去尾斜杠）。
+   */
+  const selectFolder = (f: SearchHit): void => {
+    const clean = normalizeFolderPath(f.path);
+    if (clean === '') return;
+    selectWithPill({ kind: 'folder', id: clean, label: clean });
   };
 
   /**
@@ -825,6 +969,9 @@ export function MentionInput() {
         showImageHint('warn', `最多 ${IMAGE_PER_MESSAGE_CAP} 张图片`);
         setMenuType(null);
         setQuery('');
+        setScopeQuery('');
+        setDrilledDir(null);
+        closeMentionScope();
         return;
       }
       selectWithPill(makeImagePill(f.path, IMAGE_MAX_EDGE, IMAGE_MAX_EDGE, f.path));
@@ -834,16 +981,29 @@ export function MentionInput() {
   };
 
   /**
-   * 目录钻入（2026-11-11 B 方案）：目录不进正文（context 只认文件）——把查询
-   * 改写为 `dir/` 就地展开其内容，主进程路径匹配随即只列该目录子项，用户继续
-   * 输入即可收窄到文件。按钮限定菜单改菜单内搜索词；手动 @ 走编辑器触发局部
-   * 文本替换（`@shell` → `@shell/`），菜单保持打开。
+   * 目录钻入（spec 2026-12-13 §4.5.1 + R1 / R4）：
+   *   - 按钮「文件」模式：记录 drilledDir 并设 scopeQuery=`${dir}/`，后续输入自动拆分 dirPrefix；
+   *   - 手动 @ 模式（路径含空白或 `#`，如「需求文档/ERP 二期」「docs/c#」）：静默删掉光标前 `@query`
+   *     局部文本并平滑切入 mentionScope='file' + drilledDir，防止空白或 `#` 破坏行内触发正则（R1）；
+   *   - 手动 @ 模式（无空白且无 `#`）：就地替换为 `@dir/`，菜单保持打开。
    */
-  const drillIntoDir = (path: string): void => {
-    const next = `${path}/`;
+  const drillIntoDir = (rawPath: string): void => {
+    const clean = normalizeFolderPath(rawPath);
+    if (clean === '') return;
+    const next = `${clean}/`;
     if (mentionScope === 'file') {
+      setDrilledDir(clean);
       setScopeQuery(next);
       scopeSearchRef.current?.focus();
+      return;
+    }
+    if (/[\s#]/.test(clean)) {
+      composerRef.current?.deleteBeforeCaret(1 + query.length);
+      setQuery('');
+      setDrilledDir(clean);
+      setScopeQuery(next);
+      setMenuType('agent');
+      openMentionScope('file');
       return;
     }
     composerRef.current?.replaceBeforeCaret(1 + query.length, `@${next}`);
@@ -853,7 +1013,7 @@ export function MentionInput() {
   /** 按菜单类型聚合的原始条目（scope 过滤前；三分支就地填充） */
   const rawEntries: MenuEntry[] = [];
   if (menuType === 'agent') {
-    for (const m of filteredMembers) {
+    for (const m of agentResult.items) {
       rawEntries.push({
         key: `agent:${m.instanceId}`,
         group: 'agent',
@@ -869,12 +1029,13 @@ export function MentionInput() {
         primary: f.path,
         image: !f.isDirectory && IMAGE_EXT_RE.test(f.path),
         isDirectory: f.isDirectory,
-        select: () => (f.isDirectory ? drillIntoDir(f.path) : selectFile(f)),
+        select: () => (f.isDirectory ? selectFolder(f) : selectFile(f)),
+        drill: f.isDirectory ? () => drillIntoDir(f.path) : undefined,
       });
     }
     // 会话组追加在 file 之后（spec agent → file → session 顺序）——
     // 选 session pill 走 selectWithPill，复用 replaceLen 局部替换 + focus 恢复
-    for (const s of filteredSessions) {
+    for (const s of sessionResult.items) {
       rawEntries.push({
         key: `session:${s.id}`,
         group: 'session',
@@ -883,7 +1044,7 @@ export function MentionInput() {
       });
     }
   } else if (menuType === 'task') {
-    for (const t of filteredTasks) {
+    for (const t of taskHits) {
       rawEntries.push({
         key: `task:${t.id}`,
         group: 'task',
@@ -892,7 +1053,7 @@ export function MentionInput() {
       });
     }
   } else if (menuType === 'command') {
-    for (const c of filteredCommands) {
+    for (const c of commandResult.items) {
       rawEntries.push({
         key: `command:${c.name}`,
         group: 'command',
@@ -901,7 +1062,7 @@ export function MentionInput() {
         select: () => selectCommand(c.name),
       });
     }
-    for (const s of filteredSkills) {
+    for (const s of skillResult.items) {
       rawEntries.push({ key: `skill:${s.slug}`, group: 'skill', primary: s.name, select: () => selectSkill(s) });
     }
   }
@@ -909,18 +1070,57 @@ export function MentionInput() {
   // 过滤至单组；手动键入（scope=null）统一菜单不变。渲染与键盘导航消费过滤后序列
   const menuEntries: MenuEntry[] =
     mentionScope === null ? rawEntries : rawEntries.filter((e) => e.group === mentionScope);
+
+  /** 当前菜单截断未展示条数（非 truncated 正常超限时底部给出中性提示，spec §4.5.1） */
+  const remainingCount = (() => {
+    const groupRemaining = (group: MenuGroup): number => {
+      switch (group) {
+        case 'agent':
+          return Math.max(0, agentResult.totalMatched - agentResult.items.length);
+        case 'file':
+          return fileTruncated || fileHits.length === 0
+            ? 0
+            : Math.max(0, fileTotalMatched - fileHits.length);
+        case 'session':
+          return Math.max(0, sessionResult.totalMatched - sessionResult.items.length);
+        case 'task':
+          return taskLoading || taskHits.length === 0
+            ? 0
+            : Math.max(0, taskTotalMatched - taskHits.length);
+        case 'command':
+          return Math.max(0, commandResult.totalMatched - commandResult.items.length);
+        case 'skill':
+          return Math.max(0, skillResult.totalMatched - skillResult.items.length);
+      }
+    };
+    if (mentionScope !== null) return groupRemaining(mentionScope);
+    if (menuType === 'agent') {
+      return groupRemaining('agent') + groupRemaining('file') + groupRemaining('session');
+    }
+    if (menuType === 'task') return groupRemaining('task');
+    if (menuType === 'command') return groupRemaining('command') + groupRemaining('skill');
+    return 0;
+  })();
+
+  const showFileIndexing = fileGroupActive && fileIndexing;
+  const showTaskLoading = menuType === 'task' && taskLoading;
+  const showFileTruncatedWarn = fileGroupActive && fileTruncated && menuEntries.length > 0;
+
   // 文件限定菜单底部固定「从电脑导入…」条目（预览 ② 卡3：不随 query 过滤隐藏，
   // 分隔线隔开）。刻意不进 menuEntries：键盘导航圈保持纯数据条目，导入是动作
   // 入口（该按钮自身可 Tab 聚焦，鼠标为主路径）
   const pinnedImportVisible = mentionScope === 'file' && menuType === 'agent';
   // 空态行分路（预览 ② 卡2 + 菜单内搜索）：搜索词非空且零命中 → 「无匹配」
-  // （有数据但关键词不中）；搜索词空 → 组空态（真的没有数据）。file 组看真实
-  // 文件命中（pinned 不算数）
+  // （有数据但关键词不中）；搜索词空 → 组空态（真的没有数据）。
+  // 异步在途（fileIndexing / taskLoading）期间抑制空态，展示加载提示不误报。
   const scopedEmptyHint = (() => {
     if (mentionScope === null) return null;
-    const q = scopeQuery.trim();
     if (mentionScope === 'file') {
-      if (fileHits.length > 0) return null;
+      if (fileHits.length > 0 || fileIndexing) return null;
+      const q = (activeDrilledDir !== null
+        ? scopeQuery.slice(activeDrilledDir.length + 1)
+        : scopeQuery
+      ).trim();
       // 遍历预算耗尽时「无匹配」是未扫描完的结论，必须换措辞（2026-11-11 方案 C）
       if (fileTruncated) {
         return {
@@ -928,20 +1128,35 @@ export function MentionInput() {
           p2: '扫描已达上限，请输入更具体的关键词',
         };
       }
-      return q === '' ? SCOPE_EMPTY.file : noMatchHint(q);
+      if (q === '') {
+        return activeDrilledDir !== null
+          ? { p1: '该目录下暂无文件', p2: '退格可返回全部文件' }
+          : SCOPE_EMPTY.file;
+      }
+      return noMatchHint(q);
     }
+    if (mentionScope === 'task' && taskLoading) return null;
     if (menuEntries.length > 0) return null;
+    const q = scopeQuery.trim();
     return q === '' ? SCOPE_EMPTY[mentionScope] : noMatchHint(q);
   })();
   const menuOpen =
-    menuEntries.length > 0 || scopedEmptyHint !== null || pinnedImportVisible;
+    menuEntries.length > 0 ||
+    scopedEmptyHint !== null ||
+    pinnedImportVisible ||
+    showFileIndexing ||
+    showTaskLoading;
   // 文件命中异步到达会缩列表：clamp 防越界（高亮粘到末条）
   const activeIdx = menuEntries.length === 0 ? 0 : Math.min(activeIndex, menuEntries.length - 1);
 
-  // 过滤词/菜单类型变化 → 高亮回顶（新序列语义上已是另一份列表）
+  /** 菜单组头文案（预览定值：文件/文件夹组钻入态为 `${drilledDir} 内`，默认「引用文件 / 文件夹」） */
+  const groupHeaderLabel = (group: MenuGroup): string =>
+    group === 'file' && activeDrilledDir !== null ? `${activeDrilledDir} 内` : GROUP_LABEL[group];
+
+  // 过滤词/菜单类型/钻入目录变化 → 高亮回顶（新序列语义上已是另一份列表）
   useEffect(() => {
     setActiveIndex(0);
-  }, [menuType, query, scopeQuery]);
+  }, [menuType, query, scopeQuery, drilledDir]);
 
   // 高亮项滚入视野（jsdom 无 scrollIntoView——optional call 守卫）
   useEffect(() => {
@@ -954,9 +1169,17 @@ export function MentionInput() {
     menuEntries[activeIdx]?.select();
   };
 
-  /** RichComposer onNavigate 裁决：菜单开 = ↑↓ 移动 / Tab 选中（消费），否则放行编辑器默认 */
-  const handleNavigate = (key: 'ArrowUp' | 'ArrowDown' | 'Tab'): boolean => {
-    if (!menuOpen) return false;
+  /** RichComposer onNavigate 裁决：菜单开且有条目 = ↑↓ 移动 / Tab 选中 / ArrowRight 钻入目录，否则放行编辑器默认 */
+  const handleNavigate = (key: 'ArrowUp' | 'ArrowDown' | 'Tab' | 'ArrowRight'): boolean => {
+    if (!menuOpen || menuEntries.length === 0) return false;
+    if (key === 'ArrowRight') {
+      const active = menuEntries[activeIdx];
+      if (active?.isDirectory && active.drill) {
+        active.drill();
+        return true;
+      }
+      return false;
+    }
     if (key === 'Tab') {
       selectActive();
       return true;
@@ -967,8 +1190,9 @@ export function MentionInput() {
   };
 
   /**
-   * 菜单内搜索框键盘闭环（2026-11-05 用户定案）：↑↓ 循环高亮 / Enter·Tab
-   * 选中 / Esc 关闭并焦点交还编辑器。IME 组字期不误触发（isComposing 守卫）。
+   * 菜单内搜索框键盘闭环（2026-11-05 用户定案；2026-12-13 Task 11 补充 ArrowRight 钻入）：
+   * ↑↓ 循环高亮 / 光标在末 ArrowRight 钻入目录 / Enter·Tab 选中 / Esc 关闭并焦点交还编辑器。
+   * IME 组字期不误触发（isComposing 守卫）。
    */
   const handleScopeSearchKeyDown = (e: KeyboardEvent<HTMLInputElement>): void => {
     if (e.nativeEvent.isComposing) return;
@@ -978,6 +1202,22 @@ export function MentionInput() {
       if (len === 0) return;
       setActiveIndex(e.key === 'ArrowDown' ? (activeIdx + 1) % len : (activeIdx - 1 + len) % len);
       return;
+    }
+    if (
+      e.key === 'ArrowRight' &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.altKey &&
+      !e.shiftKey &&
+      e.currentTarget.selectionStart === e.currentTarget.value.length &&
+      e.currentTarget.selectionEnd === e.currentTarget.value.length
+    ) {
+      const active = menuEntries[activeIdx];
+      if (active?.isDirectory && active.drill) {
+        e.preventDefault();
+        active.drill();
+        return;
+      }
     }
     if (e.key === 'Enter' || e.key === 'Tab') {
       e.preventDefault();
@@ -989,6 +1229,7 @@ export function MentionInput() {
       setMenuType(null);
       setQuery('');
       setScopeQuery('');
+      setDrilledDir(null);
       closeMentionScope();
       composerRef.current?.focus();
     }
@@ -1014,6 +1255,7 @@ export function MentionInput() {
     setMenuType(null);
     setQuery('');
     setScopeQuery('');
+    setDrilledDir(null);
     closeMentionScope();
     try {
       await sendMessage(trimmed, payload.mentions, payload.context);
@@ -1047,7 +1289,13 @@ export function MentionInput() {
                 data-testid="scope-search"
                 type="text"
                 value={scopeQuery}
-                onChange={(e) => setScopeQuery(e.target.value)}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setScopeQuery(val);
+                  if (drilledDir !== null && !val.startsWith(`${drilledDir}/`)) {
+                    setDrilledDir(null);
+                  }
+                }}
                 onKeyDown={handleScopeSearchKeyDown}
                 placeholder={SCOPE_SEARCH_PLACEHOLDER[mentionScope]}
                 aria-label={SCOPE_SEARCH_PLACEHOLDER[mentionScope]}
@@ -1057,45 +1305,130 @@ export function MentionInput() {
           )}
           {scopedEmptyHint !== null && mentionScope !== null && (
             <Fragment>
-              <div className="px-3 py-1 text-xs text-tertiary">{GROUP_LABEL[mentionScope]}</div>
+              <div className="px-3 py-1 text-xs text-tertiary">{groupHeaderLabel(mentionScope)}</div>
               <div className="px-3 py-1.5 text-sm text-secondary">{scopedEmptyHint.p1}</div>
               <div className="px-3 pb-2 pl-10 -mt-1 text-xs text-tertiary">{scopedEmptyHint.p2}</div>
             </Fragment>
           )}
-          {menuEntries.map((entry, i) => (
-            <Fragment key={entry.key}>
-              {(i === 0 || menuEntries[i - 1]?.group !== entry.group) && (
-                <div className="px-3 py-1 text-xs text-tertiary">{GROUP_LABEL[entry.group]}</div>
-              )}
-              <button
-                type="button"
-                data-active={i === activeIdx ? '1' : undefined}
-                onClick={entry.select}
-                onMouseEnter={() => setActiveIndex(i)}
-                className={`w-full text-left px-3 py-2 text-sm hover:bg-surface-3 flex items-center gap-2${
-                  i === activeIdx ? ' bg-surface-active' : ''
-                }`}
-              >
-                <span className="shrink-0">
-                  {entry.isDirectory ? (
-                    <Folder size={12} strokeWidth={1.75} aria-hidden />
-                  ) : entry.image ? (
-                    <ImageIcon size={12} strokeWidth={1.75} aria-hidden />
-                  ) : (
-                    <GroupIcon group={entry.group} emoji={entry.iconEmoji} />
-                  )}
-                </span>
-                <span className="truncate">{entry.primary}</span>
-                {entry.secondary !== undefined && (
-                  <span className="truncate text-tertiary">{entry.secondary}</span>
+          {menuEntries.map((entry, i) => {
+            const isActive = i === activeIdx;
+            return (
+              <Fragment key={entry.key}>
+                {(i === 0 || menuEntries[i - 1]?.group !== entry.group) && (
+                  <div className="px-3 py-1 text-xs text-tertiary">
+                    {groupHeaderLabel(entry.group)}
+                  </div>
                 )}
-              </button>
-            </Fragment>
-          ))}
+                {entry.isDirectory ? (
+                  // 目录行双动作（Task 9 已批准预览定值）：外层容器承载行级底色与 hover，
+                  // 内部两个兄弟 <button> 分别负责「选中插入 folder pill」与「进入 → 钻入目录」，
+                  // 避免 button 嵌套 button 的非法 HTML 与无障碍缺陷
+                  <div
+                    data-active={isActive ? '1' : undefined}
+                    onClick={entry.select}
+                    onMouseEnter={() => setActiveIndex(i)}
+                    className={`w-full text-left px-3 py-2 text-sm hover:bg-surface-3 flex items-center gap-2 cursor-pointer${
+                      isActive ? ' bg-surface-active' : ''
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        entry.select();
+                      }}
+                      className="flex-1 min-w-0 flex items-center gap-2 text-left"
+                    >
+                      <Folder
+                        size={12}
+                        strokeWidth={1.75}
+                        aria-hidden
+                        className="shrink-0 text-icon-folder"
+                      />
+                      <span className="flex-1 min-w-0 truncate text-icon-folder font-medium">
+                        {entry.primary}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        entry.drill?.();
+                      }}
+                      aria-label={`进入目录 ${entry.primary}`}
+                      title="展开目录内容"
+                      className={`h-5 px-1.5 rounded text-xs leading-[18px] shrink-0 whitespace-nowrap inline-flex items-center gap-0.5 border border-transparent ${
+                        isActive ? 'text-accent-600 dark:text-accent-300' : 'text-tertiary'
+                      } hover:bg-surface-1 hover:border-subtle hover:text-primary`}
+                    >
+                      进入 →
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    data-active={isActive ? '1' : undefined}
+                    onClick={entry.select}
+                    onMouseEnter={() => setActiveIndex(i)}
+                    className={`w-full text-left px-3 py-2 text-sm hover:bg-surface-3 flex items-center gap-2${
+                      isActive ? ' bg-surface-active' : ''
+                    }`}
+                  >
+                    <span className="shrink-0">
+                      {entry.image ? (
+                        <ImageIcon size={12} strokeWidth={1.75} aria-hidden />
+                      ) : (
+                        <GroupIcon group={entry.group} emoji={entry.iconEmoji} />
+                      )}
+                    </span>
+                    <span className="truncate">{entry.primary}</span>
+                    {entry.secondary !== undefined && (
+                      <span className="truncate text-tertiary">{entry.secondary}</span>
+                    )}
+                  </button>
+                )}
+              </Fragment>
+            );
+          })}
+          {/* 正常超限截断提示（Task 9 已批准预览定值）：仅在非 truncated 且 totalMatched > displayed 时展示 */}
+          {remainingCount > 0 && (
+            <div className="px-3 py-1 text-xs text-tertiary border-t border-subtle">
+              还有 {remainingCount} 条匹配，继续输入可缩小范围
+            </div>
+          )}
           {/* 遍历预算耗尽（方案 C）：结果不完整必须可见，否则又是「搜不到 = 没有」误解 */}
-          {fileTruncated && menuEntries.length > 0 && (
+          {showFileTruncatedWarn && (
             <div className="px-3 py-1 text-xs text-status-warning border-t border-subtle">
               扫描已达上限，结果可能不完整——输入更具体的关键词
+            </div>
+          )}
+          {/* 首次文件索引构建中提示（Task 9 已批准预览定值；首行紧接搜索框时省略 border-t） */}
+          {showFileIndexing && (
+            <div
+              className={`px-3 py-1 text-xs text-tertiary flex items-center gap-1.5${
+                menuEntries.length > 0 ||
+                scopedEmptyHint !== null ||
+                remainingCount > 0 ||
+                showFileTruncatedWarn
+                  ? ' border-t border-subtle'
+                  : ''
+              }`}
+            >
+              <Loader2 size={12} strokeWidth={1.75} className="shrink-0 animate-spin" aria-hidden />
+              <span>正在建立文件索引…</span>
+            </div>
+          )}
+          {/* 任务直查加载中提示（Task 9 已批准预览定值；首行紧接搜索框时省略 border-t） */}
+          {showTaskLoading && (
+            <div
+              className={`px-3 py-1 text-xs text-tertiary flex items-center gap-1.5${
+                menuEntries.length > 0 || scopedEmptyHint !== null
+                  ? ' border-t border-subtle'
+                  : ''
+              }`}
+            >
+              <Loader2 size={12} strokeWidth={1.75} className="shrink-0 animate-spin" aria-hidden />
+              <span>正在搜索任务…</span>
             </div>
           )}
           {pinnedImportVisible && (
@@ -1279,9 +1612,9 @@ export function MentionInput() {
             void importExternalFiles(files);
           }}
           onEnter={() => {
-            // 菜单有条目：Enter = 选中高亮项（不发送）；无条目/未开：正常发送。
+            // 菜单有可选条目：Enter = 选中高亮项（不发送）；无条目/未开：正常发送。
             // IME/Shift+Enter 守卫在 RichComposer 内
-            if (menuOpen) {
+            if (menuOpen && menuEntries.length > 0) {
               selectActive();
               return;
             }
@@ -1289,7 +1622,9 @@ export function MentionInput() {
           }}
           onEscape={() => {
             setMenuType(null);
+            setQuery('');
             setScopeQuery('');
+            setDrilledDir(null);
             closeMentionScope();
           }}
         />

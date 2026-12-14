@@ -15,10 +15,18 @@ const {
   mockStatSize,
   mockWriteFile,
   mockListDir,
+  mockCreateFile,
+  mockCreateDir,
+  mockDeletePath,
+  mockRename,
   mockSearchNames,
   mockAssertInWorkspace,
   mockShowItemInFolder,
   mockOpenPath,
+  mockGetAllWindows,
+  mockIndexSearchNames,
+  mockNotifyMutated,
+  mockOnIndexReady,
   getWorkspaceMock,
 } = vi.hoisted(() => {
   const ipcHandlers = new Map<string, (...args: unknown[]) => Promise<unknown>>();
@@ -28,10 +36,18 @@ const {
     mockStatSize: vi.fn(),
     mockWriteFile: vi.fn(),
     mockListDir: vi.fn(),
+    mockCreateFile: vi.fn(),
+    mockCreateDir: vi.fn(),
+    mockDeletePath: vi.fn(),
+    mockRename: vi.fn(),
     mockSearchNames: vi.fn(),
     mockAssertInWorkspace: vi.fn(),
     mockShowItemInFolder: vi.fn(),
     mockOpenPath: vi.fn(),
+    mockGetAllWindows: vi.fn(),
+    mockIndexSearchNames: vi.fn(),
+    mockNotifyMutated: vi.fn(),
+    mockOnIndexReady: vi.fn(),
     getWorkspaceMock: vi.fn(),
   };
 });
@@ -41,6 +57,9 @@ vi.mock('electron', () => ({
     handle: (channel: string, fn: (...args: unknown[]) => Promise<unknown>) => {
       ipcHandlers.set(channel, fn);
     },
+  },
+  BrowserWindow: {
+    getAllWindows: mockGetAllWindows,
   },
   // shell 边界 mock：只记录调用，不真开 Finder（openPath 失败语义=返回非空串）
   shell: {
@@ -59,9 +78,21 @@ vi.mock('../../src/main/files/workspace-fs', () => ({
     statSize: mockStatSize,
     writeFile: mockWriteFile,
     listDir: mockListDir,
+    createFile: mockCreateFile,
+    createDir: mockCreateDir,
+    deletePath: mockDeletePath,
+    rename: mockRename,
     searchNames: mockSearchNames,
     assertInWorkspace: mockAssertInWorkspace,
   })),
+}));
+
+vi.mock('../../src/main/files/index/file-index-manager', () => ({
+  getFileIndexManager: () => ({
+    searchNames: mockIndexSearchNames,
+    notifyMutated: mockNotifyMutated,
+    onIndexReady: mockOnIndexReady,
+  }),
 }));
 
 vi.mock('../../src/main/workspace/crud', () => ({
@@ -75,19 +106,36 @@ import {
 } from '../../src/main/files/ipc.handlers';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-file-ipc-test-${Date.now()}`);
+const indexReadyListeners = new Set<(workspaceId: string) => void>();
 
 beforeEach(() => {
   fs.mkdirSync(tmpRoot, { recursive: true });
   ipcHandlers.clear();
+  indexReadyListeners.clear();
   mockReadFile.mockReset();
   mockStatSize.mockReset();
   mockStatSize.mockResolvedValue(0);
   mockWriteFile.mockReset();
   mockListDir.mockReset();
+  mockCreateFile.mockReset();
+  mockCreateDir.mockReset();
+  mockDeletePath.mockReset();
+  mockRename.mockReset();
   mockSearchNames.mockReset();
   mockAssertInWorkspace.mockReset();
   mockShowItemInFolder.mockReset();
   mockOpenPath.mockReset();
+  mockGetAllWindows.mockReset();
+  mockGetAllWindows.mockReturnValue([]);
+  mockIndexSearchNames.mockReset();
+  mockNotifyMutated.mockReset();
+  mockOnIndexReady.mockReset();
+  mockOnIndexReady.mockImplementation((listener: (workspaceId: string) => void) => {
+    indexReadyListeners.add(listener);
+    return () => {
+      indexReadyListeners.delete(listener);
+    };
+  });
   getWorkspaceMock.mockReset();
   __resetFsCacheForTest();
   registerFileHandlers();
@@ -175,16 +223,43 @@ describe('files/ipc.handlers file:searchNames', () => {
     expect(ipcHandlers.has('file:searchNames')).toBe(true);
   });
 
-  it('透传 workspaceId 定位 workspace，query 原样交给 searchNames，{hits,truncated} 直返', async () => {
-    const ws = fakeWorkspace('ws-1', path.join(tmpRoot, 'ws-1'));
+  it('委托 FileIndexManager.searchNames 并透传可选 opts，返回完整搜索结果', async () => {
+    const wsDir = path.join(tmpRoot, 'ws-1');
+    const ws = fakeWorkspace('ws-1', wsDir);
     getWorkspaceMock.mockReturnValue(ws);
-    mockSearchNames.mockResolvedValue({
+    const expected = {
+      hits: [{ path: 'src/foo.ts', isDirectory: false }],
+      truncated: false,
+      totalMatched: 12,
+      indexing: true,
+    };
+    mockIndexSearchNames.mockResolvedValue(expected);
+    const opts = {
+      limit: 50,
+      channel: 'mention',
+      dirPrefix: 'src',
+      rootOnly: false,
+    };
+    const handler = ipcHandlers.get('file:searchNames')!;
+    const result = (await handler(undefined, 'ws-1', 'foo', opts)) as unknown;
+
+    expect(mockIndexSearchNames).toHaveBeenCalledWith('ws-1', wsDir, 'foo', opts);
+    expect(mockSearchNames).not.toHaveBeenCalled();
+    expect(result).toEqual(expected);
+  });
+
+  it('兼容既有两参调用（省略 opts）：透传 undefined 给 FileIndexManager.searchNames', async () => {
+    const wsDir = path.join(tmpRoot, 'ws-1');
+    const ws = fakeWorkspace('ws-1', wsDir);
+    getWorkspaceMock.mockReturnValue(ws);
+    mockIndexSearchNames.mockResolvedValue({
       hits: [{ path: 'src/foo.ts', isDirectory: false }],
       truncated: true,
     });
     const handler = ipcHandlers.get('file:searchNames')!;
     const result = (await handler(undefined, 'ws-1', 'foo')) as unknown;
-    expect(mockSearchNames).toHaveBeenCalledWith('foo');
+
+    expect(mockIndexSearchNames).toHaveBeenCalledWith('ws-1', wsDir, 'foo', undefined);
     // 契约形状（2026-11-11 方案 C）：截断标记必须原样到达 renderer
     expect(result).toEqual({
       hits: [{ path: 'src/foo.ts', isDirectory: false }],
@@ -192,12 +267,159 @@ describe('files/ipc.handlers file:searchNames', () => {
     });
   });
 
-  it('searchNames 抛错时错误沿 IPC 传播（reject）', async () => {
+  it('workspace 不存在时沿既有文案抛错且不调用 FileIndexManager.searchNames', async () => {
+    getWorkspaceMock.mockReturnValue(null);
+    const handler = ipcHandlers.get('file:searchNames')!;
+    await expect(handler(undefined, 'missing-ws', 'foo')).rejects.toThrow(
+      'Workspace 不存在: missing-ws',
+    );
+    expect(mockIndexSearchNames).not.toHaveBeenCalled();
+  });
+
+  it('FileIndexManager.searchNames 抛错时错误沿 IPC 传播（reject）', async () => {
     const ws = fakeWorkspace('ws-1', path.join(tmpRoot, 'ws-1'));
     getWorkspaceMock.mockReturnValue(ws);
-    mockSearchNames.mockRejectedValue(new Error('boom'));
+    mockIndexSearchNames.mockRejectedValue(new Error('boom'));
     const handler = ipcHandlers.get('file:searchNames')!;
     await expect(handler(undefined, 'ws-1', 'x')).rejects.toThrow('boom');
+  });
+});
+
+describe('files/ipc.handlers 写操作通知与 file:indexReady 广播', () => {
+  it('file:create（文件与目录）成功后触发 notifyMutated([filePath])', async () => {
+    const ws = fakeWorkspace('ws-1', path.join(tmpRoot, 'ws-1'));
+    getWorkspaceMock.mockReturnValue(ws);
+    mockCreateFile.mockResolvedValue(undefined);
+    mockCreateDir.mockResolvedValue(undefined);
+
+    const handler = ipcHandlers.get('file:create')!;
+    await handler({}, 'ws-1', 'src/new-file.ts', 'file');
+    expect(mockCreateFile).toHaveBeenCalledWith('src/new-file.ts');
+    expect(mockNotifyMutated).toHaveBeenCalledWith('ws-1', ['src/new-file.ts']);
+
+    mockNotifyMutated.mockClear();
+    await handler({}, 'ws-1', 'src/new-dir', 'dir');
+    expect(mockCreateDir).toHaveBeenCalledWith('src/new-dir');
+    expect(mockNotifyMutated).toHaveBeenCalledWith('ws-1', ['src/new-dir']);
+  });
+
+  it('file:create 失败时不触发 notifyMutated', async () => {
+    const ws = fakeWorkspace('ws-1', path.join(tmpRoot, 'ws-1'));
+    getWorkspaceMock.mockReturnValue(ws);
+    mockCreateFile.mockRejectedValue(new Error('disk full'));
+
+    const handler = ipcHandlers.get('file:create')!;
+    await expect(handler({}, 'ws-1', 'src/fail.ts', 'file')).rejects.toThrow('disk full');
+    expect(mockNotifyMutated).not.toHaveBeenCalled();
+  });
+
+  it('file:delete 成功后触发 notifyMutated([filePath])，失败时不触发', async () => {
+    const ws = fakeWorkspace('ws-1', path.join(tmpRoot, 'ws-1'));
+    getWorkspaceMock.mockReturnValue(ws);
+    mockDeletePath.mockResolvedValue(undefined);
+
+    const handler = ipcHandlers.get('file:delete')!;
+    await handler({}, 'ws-1', 'src/old.ts');
+    expect(mockDeletePath).toHaveBeenCalledWith('src/old.ts');
+    expect(mockNotifyMutated).toHaveBeenCalledWith('ws-1', ['src/old.ts']);
+
+    mockNotifyMutated.mockClear();
+    mockDeletePath.mockRejectedValue(new Error('eacces'));
+    await expect(handler({}, 'ws-1', 'src/locked.ts')).rejects.toThrow('eacces');
+    expect(mockNotifyMutated).not.toHaveBeenCalled();
+  });
+
+  it('file:rename 成功后触发 notifyMutated([srcPath, dstPath])，失败时不触发', async () => {
+    const ws = fakeWorkspace('ws-1', path.join(tmpRoot, 'ws-1'));
+    getWorkspaceMock.mockReturnValue(ws);
+    mockRename.mockResolvedValue(undefined);
+
+    const handler = ipcHandlers.get('file:rename')!;
+    await handler({}, 'ws-1', 'src/a.ts', 'src/b.ts');
+    expect(mockRename).toHaveBeenCalledWith('src/a.ts', 'src/b.ts');
+    expect(mockNotifyMutated).toHaveBeenCalledWith('ws-1', ['src/a.ts', 'src/b.ts']);
+
+    mockNotifyMutated.mockClear();
+    mockRename.mockRejectedValue(new Error('exists'));
+    await expect(handler({}, 'ws-1', 'src/a.ts', 'src/c.ts')).rejects.toThrow('exists');
+    expect(mockNotifyMutated).not.toHaveBeenCalled();
+  });
+
+  it('onIndexReady 触发时向所有存活窗口广播 file:indexReady（跳过已销毁窗口）', () => {
+    expect(mockOnIndexReady).toHaveBeenCalledTimes(1);
+    expect(indexReadyListeners.size).toBe(1);
+
+    const aliveSendA = vi.fn();
+    const aliveSendB = vi.fn();
+    const destroyedWinSend = vi.fn();
+    const destroyedWcSend = vi.fn();
+
+    mockGetAllWindows.mockReturnValue([
+      {
+        isDestroyed: () => false,
+        webContents: { isDestroyed: () => false, send: aliveSendA },
+      },
+      {
+        isDestroyed: () => true,
+        webContents: { isDestroyed: () => false, send: destroyedWinSend },
+      },
+      {
+        isDestroyed: () => false,
+        webContents: { isDestroyed: () => true, send: destroyedWcSend },
+      },
+      {
+        isDestroyed: () => false,
+        webContents: { isDestroyed: () => false, send: aliveSendB },
+      },
+    ]);
+
+    for (const listener of indexReadyListeners) {
+      listener('ws-ready-1');
+    }
+
+    expect(aliveSendA).toHaveBeenCalledWith('file:indexReady', { workspaceId: 'ws-ready-1' });
+    expect(aliveSendB).toHaveBeenCalledWith('file:indexReady', { workspaceId: 'ws-ready-1' });
+    expect(destroyedWinSend).not.toHaveBeenCalled();
+    expect(destroyedWcSend).not.toHaveBeenCalled();
+  });
+
+  it('重复调用 registerFileHandlers 时替换旧 onIndexReady 订阅（不重复广播）', () => {
+    const send = vi.fn();
+    mockGetAllWindows.mockReturnValue([
+      { isDestroyed: () => false, webContents: { isDestroyed: () => false, send } },
+    ]);
+
+    registerFileHandlers();
+    expect(indexReadyListeners.size).toBe(1);
+
+    for (const listener of indexReadyListeners) {
+      listener('ws-dedup');
+    }
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith('file:indexReady', { workspaceId: 'ws-dedup' });
+  });
+
+  it('三端 IPC 契约锁：types.d.ts、preload、main 对齐 file:searchNames 第 3 参与 file:indexReady', () => {
+    const repoRoot = path.resolve(__dirname, '../../..');
+    const typesSrc = fs.readFileSync(path.join(repoRoot, 'renderer/src/ipc/types.d.ts'), 'utf-8');
+    const preloadSrc = fs.readFileSync(path.join(repoRoot, 'electron/src/preload/index.ts'), 'utf-8');
+    const mainSrc = fs.readFileSync(
+      path.join(repoRoot, 'electron/src/main/files/ipc.handlers.ts'),
+      'utf-8',
+    );
+
+    expect(typesSrc).toContain('export interface FileSearchOptions');
+    expect(typesSrc).toMatch(/searchNames\([^)]*opts\?:\s*FileSearchOptions/);
+    expect(typesSrc).toMatch(/onIndexReady\(callback:\s*\(e:\s*\{\s*workspaceId:\s*string\s*\}\)\s*=>\s*void\):\s*\(\)\s*=>\s*void/);
+    expect(typesSrc).toMatch(/totalMatched\?:\s*number/);
+    expect(typesSrc).toMatch(/indexing\?:\s*boolean/);
+
+    expect(preloadSrc).toMatch(/searchNames:\s*\([^)]*opts[^)]*\)/);
+    expect(preloadSrc).toContain("'file:indexReady'");
+    expect(preloadSrc).toContain('onIndexReady:');
+
+    expect(mainSrc).toContain("'file:indexReady'");
+    expect(mainSrc).toContain('getFileIndexManager()');
   });
 });
 

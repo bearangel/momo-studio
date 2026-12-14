@@ -11,6 +11,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, CloudOff, RotateCw, TriangleAlert, X } from 'lucide-react';
 import { ipc } from '../../ipc/client';
+import { fuzzyFilterRecords, type SearchField } from '../../lib/fuzzy-match';
 import { compareVersions } from '../../lib/version-compare';
 import { useHubStore } from '../../stores/hub.store';
 import { useResourceStore } from '../../stores/resource.store';
@@ -60,6 +61,13 @@ type RowState = 'install' | 'update' | 'latest';
 function localKey(entry: RegistryListEntry): string {
   return `${entry.item.source}:${entry.item.slug}`;
 }
+
+/** hub 目录快照模糊检索字段配置（spec 2026-12-13 §4.5.2） */
+const FETCH_SEARCH_FIELDS = (e: RegistryListEntry): SearchField[] => [
+  { text: e.name, weight: 3, mode: 'fuzzy' },
+  { text: e.item.slug, weight: 2, mode: 'fuzzy' },
+  { text: e.description, weight: 1, mode: 'substring' },
+];
 
 export function FetchDialog({ source, type, onClose }: Props) {
   const providerKey = FETCH_PROVIDER_KEY[source];
@@ -152,14 +160,9 @@ export function FetchDialog({ source, type, onClose }: Props) {
   );
 
   const visibleEntries = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return entries;
-    return entries.filter(
-      (e) =>
-        e.name.toLowerCase().includes(q) ||
-        e.description.toLowerCase().includes(q) ||
-        e.item.slug.toLowerCase().includes(q),
-    );
+    const q = query.trim();
+    if (q === '') return entries;
+    return fuzzyFilterRecords(entries, q, FETCH_SEARCH_FIELDS).items;
   }, [entries, query]);
 
   const handleInstall = useCallback(

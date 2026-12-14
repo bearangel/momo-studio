@@ -39,10 +39,15 @@ interface FileState {
   renamePath: (workspaceId: string, srcPath: string, dstPath: string) => Promise<void>;
   /** 刷新所有已缓存目录（视图切换时同步外部变更） */
   refreshAllCached: (workspaceId: string) => Promise<void>;
+  /** 定位到指定目录：先校验存在，再展开全部祖先与自身、按需加载未缓存祖先并设为选中目录 */
+  revealDir: (workspaceId: string, dirPath: string) => Promise<void>;
 }
 
 // 按 workspace 隔离的展开态持久化 key
 const expandedKey = (workspaceId: string): string => `fileTree.expanded.${workspaceId}`;
+
+// revealDir 并发与跨工作空间异步竞态守卫（单调递增序号）
+let revealSeq = 0;
 
 // 将展开态写入当前 workspace 的专属 key；无 workspace 或写入失败时静默
 const persistExpanded = (workspaceId: string | null, expanded: Set<string>): void => {
@@ -194,5 +199,79 @@ export const useFileStore = create<FileState>((set, get) => ({
         });
       }),
     );
+  },
+
+  /** 定位到指定目录（spec §4.4.4）：先核验目标存在，再加载未缓存祖先、展开路径链并选中 */
+  revealDir: async (workspaceId, dirPath) => {
+    const normPath = dirPath.trim().replace(/\/+$/, '');
+    if (normPath === '') {
+      throw new Error('无效目录路径');
+    }
+    const seq = ++revealSeq;
+    const startWs = get().workspaceId;
+    const isStale = (): boolean => {
+      if (seq !== revealSeq) return true;
+      const curWs = get().workspaceId;
+      return curWs !== startWs && curWs !== workspaceId;
+    };
+
+    // 校验目标目录存在（失败直接 reject，不拉祖先、不修改展开/选中状态）
+    const targetEntries = await ipc.file.list(workspaceId, normPath);
+    if (isStale()) return;
+
+    // 收集需要展开的祖先目录（'.' 与逐级父目录）
+    const ancestors: string[] = [];
+    if (normPath !== '.') {
+      ancestors.push('.');
+      const parts = normPath.split('/');
+      for (let i = 0; i < parts.length - 1; i++) {
+        ancestors.push(parts.slice(0, i + 1).join('/'));
+      }
+    }
+    const dirsToExpand = [...ancestors, normPath];
+
+    // 并行拉取未缓存祖先目录（若当前缓存属于别的工作空间则视为未缓存）
+    const sameWorkspaceBefore =
+      get().workspaceId === null || get().workspaceId === workspaceId;
+    const uncachedAncestors = ancestors.filter(
+      (anc) => !sameWorkspaceBefore || !get().tree.has(anc),
+    );
+    const loadedAncestors = await Promise.all(
+      uncachedAncestors.map(
+        async (anc) => [anc, await ipc.file.list(workspaceId, anc)] as const,
+      ),
+    );
+    if (isStale()) return;
+
+    // 若尚未绑定到该 workspace，先初始化以载入该空间持久化展开态；
+    // 这样随后切换到 files 视图时 FileTree 调 initWorkspace(workspaceId) 会命中早返回，
+    // 不会把刚写入的 selectedDir / expandedDirs 重置回 '.'。
+    const currentWs = get().workspaceId;
+    const preserveTree = currentWs === null || currentWs === workspaceId;
+    const prevExpanded = currentWs === null ? get().expandedDirs : null;
+    if (currentWs !== workspaceId) {
+      get().initWorkspace(workspaceId);
+    }
+    set((state) => {
+      const tree = preserveTree ? new Map(state.tree) : new Map<string, DirEntry[]>();
+      for (const [anc, entries] of loadedAncestors) {
+        tree.set(anc, entries);
+      }
+      tree.set(normPath, targetEntries);
+      const expanded = new Set(state.expandedDirs);
+      if (prevExpanded !== null) {
+        for (const dir of prevExpanded) expanded.add(dir);
+      }
+      for (const dir of dirsToExpand) {
+        expanded.add(dir);
+      }
+      persistExpanded(workspaceId, expanded);
+      return {
+        tree,
+        expandedDirs: expanded,
+        selectedDir: normPath,
+        selectedFile: null,
+      };
+    });
   },
 }));

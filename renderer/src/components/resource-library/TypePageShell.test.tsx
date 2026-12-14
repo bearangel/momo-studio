@@ -986,4 +986,86 @@ describe('TypePageShell - 技能页分类筛选（技能库界面优化 Task 9�
     expect(screen.getByText('没有匹配的资源')).toBeTruthy();
     expect(screen.getByText('换个关键词，或清除来源 / 分类筛选再试')).toBeTruthy();
   });
+
+  it('统一模糊检索：名称/slug/分类跳词 + 描述无序多词防跳字误报（含 builtin），非空按相关度排、空搜索保原序', () => {
+    const builtinSkill = mkSkill({
+      id: 'builtin-skill-doc',
+      source: 'builtin',
+      slug: 'pdf-export-helper',
+      name: '系统文档自动化导出工具',
+      description: '支持将项目周报导出为标准化 PDF 文件',
+      skillCategory: '系统预置',
+    });
+    const customSkill = mkSkill({
+      id: 'custom-skill-export',
+      source: 'custom',
+      slug: 'doc-export',
+      name: '文档导出',
+      description: '轻量文本转换',
+      skillCategory: '数据库迁移',
+    });
+    useResourceStore.setState({
+      typeFilter: 'skill',
+      activeType: 'skill',
+      items: [builtinSkill, customSkill],
+    });
+    renderSkillPage();
+
+    // 名称跳词 + 相关度排序（精确命中「文档导出」排在跳词命中「系统文档自动化导出工具」前，builtin 同样命中）
+    act(() => {
+      useResourceStore.setState({ query: '文档导出' });
+    });
+    const cards = [...document.querySelectorAll('[data-testid^="resource-card-"]')];
+    expect(cards.map((c) => c.getAttribute('data-testid'))).toEqual([
+      'resource-card-custom-skill-export',
+      'resource-card-builtin-skill-doc',
+    ]);
+
+    // slug 跳词命中 builtin 资源
+    act(() => {
+      useResourceStore.setState({ query: 'pdfhlp' });
+    });
+    expect(screen.getByText('系统文档自动化导出工具')).toBeTruthy();
+    expect(screen.queryByText('文档导出')).toBeNull();
+
+    // 分类跳词命中（「数移」→「数据库迁移」）
+    act(() => {
+      useResourceStore.setState({ query: '数移' });
+    });
+    expect(screen.getByText('文档导出')).toBeTruthy();
+    expect(screen.queryByText('系统文档自动化导出工具')).toBeNull();
+
+    // 描述无序多词命中 builtin
+    act(() => {
+      useResourceStore.setState({ query: 'PDF 周报' });
+    });
+    expect(screen.getByText('系统文档自动化导出工具')).toBeTruthy();
+    expect(screen.queryByText('文档导出')).toBeNull();
+
+    // 描述防跳字误报（「周文」为「周报...文件」跳字子序列，substring 模式必须拒绝）
+    act(() => {
+      useResourceStore.setState({ query: '周文' });
+    });
+    expect(screen.getByText('没有匹配的资源')).toBeTruthy();
+
+    // 保持与 sourceFilter 交集（仅 builtin + 跳词「文档导出」只剩 builtinSkill）
+    act(() => {
+      useResourceStore.setState({ query: '文档导出', sourceFilter: 'builtin' });
+    });
+    expect(
+      [...document.querySelectorAll('[data-testid^="resource-card-"]')].map((c) =>
+        c.getAttribute('data-testid'),
+      ),
+    ).toEqual(['resource-card-builtin-skill-doc']);
+
+    // 清空搜索 → 恢复 store 原序（builtinSkill 在 customSkill 前）
+    act(() => {
+      useResourceStore.setState({ query: '', sourceFilter: 'all' });
+    });
+    expect(
+      [...document.querySelectorAll('[data-testid^="resource-card-"]')].map((c) =>
+        c.getAttribute('data-testid'),
+      ),
+    ).toEqual(['resource-card-builtin-skill-doc', 'resource-card-custom-skill-export']);
+  });
 });

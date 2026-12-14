@@ -277,6 +277,24 @@ export interface ExpandedFileItem {
   content: string | null;
 }
 
+/**
+ * 主进程展开后的文件夹引用项（选择 1：受控目录结构清单 + 工具聚焦指引，
+ * spec 2026-12-13 §4.4.3）；missing=true 为目录不存在 / 非目录 / 路径越界降级。
+ */
+export interface ExpandedFolderItem {
+  path: string;
+  /** 相对该文件夹的条目清单（子目录带尾 '/'，浅层优先，最多 MAX_FOLDER_MANIFEST_ENTRIES 条） */
+  entries: string[];
+  /** 过滤忽略规则后的文件总数（预算截断时为已扫描数） */
+  totalFiles: number;
+  /** 过滤忽略规则后的子目录总数 */
+  totalDirs: number;
+  /** 清单是否因条目上限或扫描预算被截断 */
+  truncated: boolean;
+  /** 目录不存在 / 非目录 / 路径越界 → true */
+  missing: boolean;
+}
+
 /** 主进程展开后下发给子进程的上下文项——图片（base64 内联；失败/超限项不进数组，见 ExpandedContext.droppedImages） */
 export interface ExpandedImageItem {
   /** workspace 相对路径（占位渲染 / 调试回溯） */
@@ -307,6 +325,8 @@ export interface ExpandedSessionItem {
 export interface ExpandedContext {
   skills: ExpandedSkillItem[];
   files: ExpandedFileItem[];
+  /** 文件夹引用展开项（可选：旧载荷 / 无引用 → 缺省视为 []，消费方 `?? []`） */
+  folders?: ExpandedFolderItem[];
   /** 图片展开成功项（多模态 Task 5；旧消息 / 无图 → 空数组） */
   images: ExpandedImageItem[];
   /** 被剔除图片的 path 清单（读取失败 / 超限 / 路径非法 / 未知扩展名）；runtime 注入 `[图片加载失败: path]` 占位（Task 8 消费） */

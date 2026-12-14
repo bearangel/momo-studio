@@ -5,6 +5,8 @@
 // 暴露通道：
 //   - task:create      新建任务（creatorUserId 由 main process 注入常量 'owner'）
 //   - task:list        多维过滤 + 排序查询
+//   - task:search      任务直查库（统一搜索 spec §4.3）：按 id / 标题（跳字）/ 描述（多词）
+//                      模糊检索，不受 task:list 的 500 行窗口限制；返回轻量命中项 + 真实命中总数
 //   - task:get         按 id 查单条
 //   - task:previewRecurrence 循环规则预览（cron 化设计 R7）：合法性 / 报错 / 摘要 /
 //                      归一表达式 / 接下来几次的运行时间（纯函数，不读库）
@@ -27,6 +29,8 @@
 //   - v2（Task 11）：无登录概念——creatorUserId 由 main process 注入结构常量 'owner'
 //     （单用户本地应用；原从 Matrix 登录会话读取，不信任 renderer 传身份的原则不变）。
 //   - task:list 直接转发 listTasks 的 opts 结构（workspaceId / status / assigneeAgentId 等）。
+//   - task:search 的入参在边界整体验证（repo.validateTaskSearchOpts 单点，searchTasks 内同款
+//     再验一次）：workspaceId 非空字符串、statuses / origins / archived 异形人话拒绝、limit 钳制。
 //   - P4 Task 2：四个写通道（create/transition/cancel/start）成功后 fire-and-forget
 //     广播任务快照（P2P 未启用时内部静默 no-op）。import 叶子模块 task-broadcast
 //     ——避免把 electron/传输层依赖拖进 scheduler 等纯逻辑模块的测试图。
@@ -47,9 +51,12 @@ import {
   getTask,
   updateTask,
   setTaskPinned,
+  searchTasks,
+  validateTaskSearchOpts,
   type TaskRow,
   type TaskStatus,
   type TaskOrigin,
+  type TaskSearchResponse,
 } from '../storage/tasks/repo';
 import { isTerminal } from '../storage/tasks/state-machine';
 import { isLocalExecution } from './is-local-execution';
@@ -591,6 +598,16 @@ export function registerTaskHandlers(): void {
   ipcMain.handle('task:list', async (_evt, opts: ListOpts): Promise<TaskRow[]> => {
     return listTasks(opts);
   });
+
+  // 任务直查库（统一搜索 spec 2026-12-13 §4.3）：# 引用菜单与上方「任务」按钮的检索
+  // 数据源——只查轻量列、不走 task:list 的 500 行窗口、不派生 blocked。入参整体在边界
+  // 验证（validateTaskSearchOpts 单点）：workspaceId 非空、枚举字段异形人话拒绝、
+  // limit 钳制 [1, 200]。只读通道：不触发 notifyExecutor
+  ipcMain.handle(
+    'task:search',
+    async (_evt, rawInput: unknown): Promise<TaskSearchResponse> =>
+      searchTasks(validateTaskSearchOpts(rawInput)),
+  );
 
   // 归档区循环链聚合（2026-11-19 归档聚合）：次数/最近完成 SQL 直出——
   // 不受平铺 task:list limit 截断影响

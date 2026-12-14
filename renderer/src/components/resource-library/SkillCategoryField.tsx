@@ -58,6 +58,7 @@ import { useCallback, useEffect, useRef, useState, type ChangeEvent, type Keyboa
 import { ChevronDown, Folder, Plus, X } from 'lucide-react';
 import { cn } from '../../lib/cn';
 import { registerEscapeConsumer } from '../../lib/escape-consumers';
+import { fuzzyFilterRecords, type SearchField } from '../../lib/fuzzy-match';
 import {
   SKILL_CATEGORY_MAX_CODE_POINTS,
   SKILL_CATEGORY_UNCATEGORIZED,
@@ -91,6 +92,11 @@ interface DropdownEntry {
 }
 
 const HINT = '选已有分类，或输入新分类';
+
+/** 技能分类候选模糊匹配字段配置（spec 2026-12-13 §4.5.2） */
+const CATEGORY_SEARCH_FIELDS = (c: string): SearchField[] => [
+  { text: c, weight: 1, mode: 'fuzzy' },
+];
 
 /**
  * 分类候选：对传入资源的分类名（经 skillCategoryOf 归一）去重、剔除「未分类」、
@@ -135,11 +141,11 @@ export function SkillCategoryField({
   const compositionTimerRef = useRef<number | null>(null);
 
   const query = draft ?? '';
-  // 输入即过滤：不区分大小写、子串匹配；候选按传入顺序
+  // 输入即过滤：空/纯空白保持传入顺序，非空走统一模糊跳词与无序多词打分（spec 2026-12-13 §4.5.2）
   const filtered =
-    query === ''
+    query.trim() === ''
       ? candidates
-      : candidates.filter((c) => c.toLowerCase().includes(query.toLowerCase()));
+      : fuzzyFilterRecords(candidates, query, CATEGORY_SEARCH_FIELDS).items;
   const freshName = query.trim();
   // 超长即时提示（规格 §6.3，镜像主进程 category-rules 的上限）：有草稿看草稿、
   // 无草稿看 value（trim 后按码点计，G3——超长默认值也要有即时提示）

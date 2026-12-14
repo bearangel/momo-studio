@@ -9,8 +9,22 @@ import type { MessageContext } from '../../ipc/types';
 // type-only 反向依赖（PillSeg），此处值导入不构成运行时环。
 import { IMAGE_PER_MESSAGE_CAP } from '../../lib/image-downscale';
 
-/** pill 七类：agent / 文件 / 任务 / 技能 / 命令 / 图片 / 会话（spec §3 表 + 2026-09-26 多模态 §10 + 2026-09-30 跨会话引用 §5） */
-export type PillKind = 'agent' | 'file' | 'task' | 'skill' | 'command' | 'image' | 'session';
+/** pill 八类：agent / 文件 / 文件夹 / 任务 / 技能 / 命令 / 图片 / 会话（spec §3 表 + 2026-09-26 多模态 §10 + 2026-09-30 跨会话引用 §5 + 2026-12-13 文件夹引用 §4.4.1） */
+export type PillKind =
+  | 'agent'
+  | 'file'
+  | 'folder'
+  | 'task'
+  | 'skill'
+  | 'command'
+  | 'image'
+  | 'session';
+
+/** 归一化文件夹路径：剥除首尾空白与多余尾斜杠；空串或 '.' 视为非法，返回 '' */
+export function normalizeFolderPath(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  return trimmed === '.' ? '' : trimmed;
+}
 
 /** 文本段（连续文字，含用户手敲的一切） */
 export interface TextSeg {
@@ -40,14 +54,15 @@ export interface ComposerPayload {
 }
 
 /**
- * 发送序列化（spec §3 规则表 + 2026-09-26 多模态 §5/§10 + 2026-09-30 跨会话引用 §5）：
- *   agent → body `@label` + mentions（按 instanceId 去重保序）
- *   file  → body `@path`   + context.files（按 path 去重）
- *   task  → body `#id`（conflict-detector 照旧解析正文）
- *   skill → 不进正文（展开块由主进程注入 <user-context>，防双重曝光）+ context.skills（按 slug 去重）
+ * 发送序列化（spec §3 规则表 + 2026-09-26 多模态 §5/§10 + 2026-09-30 跨会话引用 §5 + 2026-12-13 文件夹引用 §4.4.1）：
+ *   agent  → body `@label` + mentions（按 instanceId 去重保序）
+ *   file   → body `@path`  + context.files（按 path 去重）
+ *   folder → body `@path/` + context.folders（去尾斜杠、按归一化 path 去重保序；空串/'.' 跳过）
+ *   task   → body `#id`（conflict-detector 照旧解析正文）
+ *   skill  → 不进正文（展开块由主进程注入 <user-context>，防双重曝光）+ context.skills（按 slug 去重）
  *   command → body `/name`（纯命令 pill 时序列化恰为 `/name`——整串拦截语义由形态保持）
- *   image → body 锚点 `[图片: label]` + context.images（按 path 去重保序、
- *           上限 6 张；w/h 非正整数不进 images——与主进程 sanitize 同规则防御）
+ *   image  → body 锚点 `[图片: label]` + context.images（按 path 去重保序、
+ *            上限 6 张；w/h 非正整数不进 images——与主进程 sanitize 同规则防御）
  *   session → body @label + context.sessions（按 sessionId 去重——指针注入，正文锚点无双重曝光，spec 2026-09-30 §5）
  *   重复 pill：body 保留全部出现（等价手敲两遍），结构化数组去重
  *   标记分隔（spec §3「标记分隔」行）：标记前（body 非空且末字符非空白时）与
@@ -62,6 +77,7 @@ export function serializeSegments(segs: ComposerSegment[]): ComposerPayload {
   const mentions: string[] = [];
   const skills: Array<{ slug: string; name: string }> = [];
   const files: Array<{ path: string }> = [];
+  const folders: Array<{ path: string }> = [];
   const images: Array<{ path: string; w: number; h: number }> = [];
   const sessions: Array<{ sessionId: string; title: string }> = [];
   const pushImage = (seg: PillSeg): void => {
@@ -87,6 +103,10 @@ export function serializeSegments(segs: ComposerSegment[]): ComposerPayload {
       if (!skills.some((s) => s.slug === seg.id)) skills.push({ slug: seg.id, name: seg.label });
       continue;
     }
+    // 非法空路径或 '.' 的 folder pill 跳过，不进正文也不触发标记分隔空格
+    if (seg.kind === 'folder' && normalizeFolderPath(seg.id) === '') {
+      continue;
+    }
     // 标记前保证分隔：上一标记的待落空格优先，否则 body 非空且末字符非空白才补
     if (pendingSpace) {
       body += ' ';
@@ -103,6 +123,12 @@ export function serializeSegments(segs: ComposerSegment[]): ComposerPayload {
         body += `@${seg.id}`;
         if (!files.some((f) => f.path === seg.id)) files.push({ path: seg.id });
         break;
+      case 'folder': {
+        const norm = normalizeFolderPath(seg.id);
+        body += `@${norm}/`;
+        if (!folders.some((f) => f.path === norm)) folders.push({ path: norm });
+        break;
+      }
       case 'task':
         body += `#${seg.id}`;
         break;
@@ -125,10 +151,15 @@ export function serializeSegments(segs: ComposerSegment[]): ComposerPayload {
     body,
     mentions: mentions.length > 0 ? mentions : undefined,
     context:
-      skills.length > 0 || files.length > 0 || images.length > 0 || sessions.length > 0
+      skills.length > 0 ||
+      files.length > 0 ||
+      folders.length > 0 ||
+      images.length > 0 ||
+      sessions.length > 0
         ? {
             skills,
             files,
+            ...(folders.length > 0 ? { folders } : {}),
             ...(images.length > 0 ? { images } : {}),
             ...(sessions.length > 0 ? { sessions } : {}),
           }
@@ -141,7 +172,16 @@ export function segmentsToDraft(segs: ComposerSegment[]): string {
   return JSON.stringify(segs);
 }
 
-const PILL_KINDS: ReadonlyArray<PillKind> = ['agent', 'file', 'task', 'skill', 'command', 'image', 'session'];
+const PILL_KINDS: ReadonlyArray<PillKind> = [
+  'agent',
+  'file',
+  'folder',
+  'task',
+  'skill',
+  'command',
+  'image',
+  'session',
+];
 
 /** image pill 的 w/h 形状校验（正整数——与主进程 sanitizeMessageContext 同规则）；合法返回数值对，否则 null */
 function validImageDims(w: unknown, h: unknown): { w: number; h: number } | null {

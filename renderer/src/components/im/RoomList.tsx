@@ -40,6 +40,7 @@ import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { EmptyState } from '../ui/EmptyState';
 import { Badge, type BadgeTone } from '../ui/Badge';
 import { cn } from '../../lib/cn';
+import { fuzzyFilterRecords, type SearchField } from '../../lib/fuzzy-match';
 import { deriveSessionType, type SessionType } from '../../lib/session-type';
 import {
   groupBorderColor,
@@ -76,6 +77,11 @@ const TYPE_ICON: Record<SessionType, { Icon: typeof Zap; label: string }> = {
 /** 「待处理」分区在 collapsedIds 集合中的哨兵 id（复用分组折叠存储键与机制；
  *  组 id 为 G-<seq> 命名空间，双下划线前缀无碰撞） */
 const PENDING_SECTION_ID = '__attention__';
+
+/** 会话标题模糊搜索字段配置（spec 2026-12-13 §4.5.2） */
+const SESSION_SEARCH_FIELDS = (s: SessionSummary): SearchField[] => [
+  { text: s.title, weight: 1, mode: 'fuzzy' },
+];
 
 /** 会话注意力徽标（纯派生，预览合同 #11/#12）：一行仅显最高优先一枚 */
 interface AttentionBadge {
@@ -511,11 +517,13 @@ export function RoomList() {
   // 等待 ConfirmDialog 二次确认的解散目标（null = 对话框未开）
   const [dissolving, setDissolving] = useState<{ sessionId: string; title: string } | null>(null);
 
-  // 标题搜索过滤（spec §3）：瞬态本地态；空输入 = 不过滤
+  // 标题搜索过滤（spec §3 + 2026-12-13 §4.5.2）：瞬态本地态；空输入保留原序，非空按模糊相关度排序
   const [filter, setFilter] = useState('');
-  const q = filter.trim().toLowerCase();
-  const visibleSessions =
-    q === '' ? sessions : sessions.filter((s) => s.title.toLowerCase().includes(q));
+  const q = filter.trim();
+  const visibleSessions = useMemo(
+    () => (q === '' ? sessions : fuzzyFilterRecords(sessions, q, SESSION_SEARCH_FIELDS).items),
+    [sessions, q],
+  );
 
   // 分组 / 折叠 / 弹窗态（Task 7）
   const [groups, setGroups] = useState<SessionGroupRow[]>([]);

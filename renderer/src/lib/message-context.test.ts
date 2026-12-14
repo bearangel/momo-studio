@@ -100,4 +100,72 @@ describe('parseMessageContext', () => {
     const out = parseMessageContext(JSON.stringify({ skills: [], files: [], sessions: 'bad' }));
     expect(out?.sessions).toBeUndefined();
   });
+
+  it('sessions 含空/全空白 sessionId → 剔除字段（与 turn-reconstructor 对齐），不破坏 skills/files', () => {
+    const out = parseMessageContext(
+      JSON.stringify({
+        skills: [],
+        files: [{ path: 'a.ts' }],
+        sessions: [{ sessionId: '   ', title: '空 id' }],
+      }),
+    );
+    expect(out).toEqual({ skills: [], files: [{ path: 'a.ts' }] });
+  });
+
+  // === 文件夹引用：folders 可选字段（2026-12-13 spec §4.4.2） ===
+
+  it('合法 folders 解析保留', () => {
+    const out = parseMessageContext(
+      JSON.stringify({
+        skills: [],
+        files: [],
+        folders: [{ path: 'backend/erp-order' }, { path: 'docs' }],
+      }),
+    );
+    expect(out).toEqual({
+      skills: [],
+      files: [],
+      folders: [{ path: 'backend/erp-order' }, { path: 'docs' }],
+    });
+  });
+
+  it('folders 非数组 → 降级忽略，不破坏 skills/files', () => {
+    const out = parseMessageContext(
+      JSON.stringify({
+        skills: [{ slug: 's1', name: '技能' }],
+        files: [{ path: 'a.ts' }],
+        folders: 'backend/erp-order',
+      }),
+    );
+    expect(out).toEqual({
+      skills: [{ slug: 's1', name: '技能' }],
+      files: [{ path: 'a.ts' }],
+    });
+    expect('folders' in (out ?? {})).toBe(false);
+  });
+
+  it('folders 含畸形元素（非对象 / path 非字符串 / path 空或全空白）→ 降级忽略，不破坏 skills/files/images/sessions', () => {
+    const base = {
+      skills: [{ slug: 's1', name: '技能' }],
+      files: [{ path: 'a.ts' }],
+      images: [{ path: '.momo/assets/a.png', w: 100, h: 50 }],
+      sessions: [{ sessionId: 'sess-1', title: '讨论' }],
+    };
+    for (const badFolders of [
+      [null],
+      [{ path: 123 }],
+      [{ path: '' }],
+      [{ path: '   ' }],
+      [{ path: 'backend/ok' }, { path: '' }],
+    ]) {
+      const out = parseMessageContext(JSON.stringify({ ...base, folders: badFolders }));
+      expect(out).toEqual(base);
+    }
+  });
+
+  it('历史消息无 folders 字段 → 正常解析且不生成 folders 键', () => {
+    const out = parseMessageContext(JSON.stringify({ skills: [], files: [{ path: 'a.ts' }] }));
+    expect(out).toEqual({ skills: [], files: [{ path: 'a.ts' }] });
+    expect('folders' in (out ?? {})).toBe(false);
+  });
 });

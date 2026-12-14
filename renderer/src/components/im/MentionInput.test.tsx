@@ -30,7 +30,15 @@
 //      切换会话时清掉）
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, screen, fireEvent, waitFor, act, cleanup } from '@testing-library/react';
-import type { ImMessage, ResourceItem, SessionMemberInfo, SessionSummary, TaskRow } from '../../ipc/types';
+import type {
+  ImMessage,
+  ResourceItem,
+  SessionMemberInfo,
+  SessionSummary,
+  TaskRow,
+  TaskSearchHit,
+  TaskSearchResponse,
+} from '../../ipc/types';
 import { resetComposerDrafts } from './composer-drafts';
 
 // 图片管线 canvas 边界 mock（jsdom 无 createImageBitmap/canvas.toBlob）：
@@ -78,6 +86,9 @@ const { sessionState, taskState, workspaceState, streamState } = vi.hoisted(() =
     }),
     closeMentionScope: vi.fn(() => {
       sessionState.mentionScope = null;
+    }),
+    openMentionScope: vi.fn((kind: 'agent' | 'skill' | 'file' | 'session' | 'task') => {
+      sessionState.mentionScope = kind;
     }),
     consumeMentionTrigger: vi.fn(() => {
       sessionState.mentionTrigger = null;
@@ -129,9 +140,13 @@ vi.mock('../../stores/stream.store', () => ({
 // 访问即抛错。
 const mockApi = {
   file: {
-    searchNames: vi.fn().mockResolvedValue([]),
-    // @ 统一菜单空 query 默认列表数据源（根目录 ipc.file.list）
+    searchNames: vi.fn().mockResolvedValue({ hits: [], truncated: false, totalMatched: 0, indexing: false }),
+    onIndexReady: vi.fn().mockReturnValue(() => {}),
+    // 保留 list 供回归断言「空 @ 不再调用 file.list」
     list: vi.fn().mockResolvedValue([]),
+  },
+  task: {
+    search: vi.fn().mockResolvedValue({ items: [], totalMatched: 0 } as TaskSearchResponse),
   },
   session: {
     // 默认值仿真主进程 commands.ts SESSION_COMMANDS 真实注册表（单一真相源）
@@ -166,46 +181,13 @@ function makeMember(overrides: Partial<SessionMemberInfo>): SessionMemberInfo {
   };
 }
 
-/** 构造任务行（默认 pending 态） */
-function makeTask(overrides: Partial<TaskRow> & { id: string }): TaskRow {
+/** 构造任务检索命中项（默认 pending 态，对齐 task:search 返回契约） */
+function makeTaskHit(overrides: Partial<TaskSearchHit> & { id: string }): TaskSearchHit {
   return {
-    workspaceId: 'ws-1',
     title: '任务',
-    description: '',
     status: 'pending',
-    sourceSessionId: null,
-    sourceMessageId: null,
-    creatorUserId: 'owner',
-    executionSessionId: null,
-    assigneeAgentId: null,
-    targetTeamId: null,
-    targetSessionId: null,
-    recurrenceParentId: null,
-    priority: 0,
-    scheduledAt: null,
-    recurrenceRule: null,
-    deadlineAt: null,
-    queuePosition: null,
-    runtimeInstanceId: null,
-    estimatedTokens: null,
-    actualTokens: null,
-    toolCallsUsed: 0,
-    errorMessage: null,
-    sourceNodeId: null,
     createdAt: 0,
-    updatedAt: 0,
-    startedAt: null,
-    completedAt: null,
-    currentRunId: null,
-    submittedAt: null,
-    acceptedAt: null,
-    delegationRole: null,
-    autoAccept: false,
     groupId: null,
-    pinnedAt: null,
-    archivedAt: null,
-    routing: { mode: 'local' }, delegationId: null, origin: 'user', parentTaskId: null,
-    recurrenceChainRoot: null,
     ...overrides,
   };
 }
@@ -289,10 +271,14 @@ function hasPill(el: HTMLElement, kind: string, id: string): boolean {
 function resetState(): void {
   // 仅设置 api，不替换整个 window（保留 jsdom Window 的其它属性与方法，避免破坏 react-dom）
   (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
-  mockApi.file.searchNames.mockClear();
-  mockApi.file.searchNames.mockResolvedValue({ hits: [], truncated: false });
-  mockApi.file.list.mockClear();
+  mockApi.file.searchNames.mockReset();
+  mockApi.file.searchNames.mockResolvedValue({ hits: [], truncated: false, totalMatched: 0, indexing: false });
+  mockApi.file.onIndexReady.mockReset();
+  mockApi.file.onIndexReady.mockReturnValue(() => {});
+  mockApi.file.list.mockReset();
   mockApi.file.list.mockResolvedValue([]);
+  mockApi.task.search.mockReset();
+  mockApi.task.search.mockResolvedValue({ items: [], totalMatched: 0 });
   mockApi.session.listCommands.mockClear();
   mockApi.session.listCommands.mockResolvedValue([
     { name: 'compact', description: '压缩会话历史，释放上下文窗口' },
@@ -343,6 +329,9 @@ function resetState(): void {
   });
   sessionState.closeMentionScope = vi.fn(() => {
     sessionState.mentionScope = null;
+  });
+  sessionState.openMentionScope = vi.fn((kind: 'agent' | 'skill' | 'file' | 'session' | 'task') => {
+    sessionState.mentionScope = kind;
   });
   sessionState.consumeMentionTrigger = vi.fn(() => {
     sessionState.mentionTrigger = null;
@@ -700,46 +689,57 @@ describe('MentionInput @ 菜单（在线成员）', () => {
   });
 });
 
-describe('MentionInput #T 菜单（可激活任务）', () => {
-  it('输入 #T 弹出可激活任务菜单（仅 draft/pending/assigned）——store 全量拉取后此为唯一过滤点', () => {
-    // v2.3：task.store 现拉全生命周期任务，菜单只放行可激活三态；
-    // in_progress/paused（活跃但已启动/暂停）与 completed 等终态一律不进菜单
-    taskState.tasks = [
-      makeTask({ id: 'T-001', title: '修复登录', status: 'pending' }),
-      makeTask({ id: 'T-002', title: '已完成任务', status: 'completed' }),
-      makeTask({ id: 'T-003', title: '执行中任务', status: 'in_progress' }),
-      makeTask({ id: 'T-004', title: '已暂停任务', status: 'paused' }),
-      makeTask({ id: 'T-005', title: '草稿任务', status: 'draft' }),
-    ];
+describe('MentionInput #T 菜单（task:search 直查库）', () => {
+  it('输入 #T 调用 ipc.task.search（限定可激活三态 + 看板来源 + 排除归档 + limit=10）', async () => {
+    mockApi.task.search.mockResolvedValue({
+      items: [
+        makeTaskHit({ id: 'T-001', title: '修复登录', status: 'pending' }),
+        makeTaskHit({ id: 'T-005', title: '草稿任务', status: 'draft' }),
+      ],
+      totalMatched: 2,
+    });
     render(<MentionInput />);
     typeInEditor(editor(), '#T');
+    expect(await screen.findByText('#T-001 · 修复登录')).toBeInTheDocument();
     expect(screen.getByText('选择要引用的任务')).toBeInTheDocument();
-    expect(screen.getByText('#T-001 · 修复登录')).toBeInTheDocument();
     expect(screen.getByText('#T-005 · 草稿任务')).toBeInTheDocument();
-    expect(screen.queryByText(/已完成任务/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/执行中任务/)).not.toBeInTheDocument();
-    expect(screen.queryByText(/已暂停任务/)).not.toBeInTheDocument();
+    expect(mockApi.task.search).toHaveBeenCalledWith({
+      workspaceId: 'ws-1',
+      query: 'T',
+      statuses: ['draft', 'pending', 'assigned'],
+      origins: ['user', 'peer_draft'],
+      archived: 'exclude',
+      limit: 10,
+    });
   });
 
-  // 派发链摘出任务看板 P3（Ruling P3-R1）：并发闸门排队的链是 assigned 态——不进「选择要引用的任务」
-  it('# 菜单不含 assigned 态的派发行', () => {
-    taskState.tasks = [
-      makeTask({ id: 'T-010', title: '用户排队任务', status: 'assigned', origin: 'user' }),
-      makeTask({ id: 'T-011', title: '排队中的派发链', status: 'assigned', origin: 'dispatch' }),
-    ];
+  // 派发链摘出任务看板 P3（Ruling P3-R1）：直查库时恒传 origins=['user','peer_draft'] 排除 dispatch
+  it('# 菜单直查库恒带 origins=["user","peer_draft"] 排除派发链', async () => {
+    mockApi.task.search.mockResolvedValue({
+      items: [makeTaskHit({ id: 'T-010', title: '用户排队任务', status: 'assigned' })],
+      totalMatched: 1,
+    });
     render(<MentionInput />);
     typeInEditor(editor(), '#T');
-    expect(screen.getByText('选择要引用的任务')).toBeInTheDocument();
-    expect(screen.getByText('#T-010 · 用户排队任务')).toBeInTheDocument();
-    expect(screen.queryByText('#T-011 · 排队中的派发链')).toBeNull();
+    expect(await screen.findByText('#T-010 · 用户排队任务')).toBeInTheDocument();
+    expect(mockApi.task.search).toHaveBeenCalledWith(
+      expect.objectContaining({
+        origins: ['user', 'peer_draft'],
+        statuses: ['draft', 'pending', 'assigned'],
+        archived: 'exclude',
+      }),
+    );
   });
 
-  it('点击任务菜单项 → 编辑器内 task pill（data-id=任务 id）', () => {
-    taskState.tasks = [makeTask({ id: 'T-001', title: '修复登录' })];
+  it('点击任务菜单项 → 编辑器内 task pill（data-id=任务 id）', async () => {
+    mockApi.task.search.mockResolvedValue({
+      items: [makeTaskHit({ id: 'T-001', title: '修复登录' })],
+      totalMatched: 1,
+    });
     render(<MentionInput />);
     const el = editor();
     typeInEditor(el, '#T');
-    fireEvent.click(screen.getByText('#T-001 · 修复登录'));
+    fireEvent.click(await screen.findByText('#T-001 · 修复登录'));
     expect(hasPill(el, 'task', 'T-001')).toBe(true);
   });
 });
@@ -749,14 +749,17 @@ describe('MentionInput 发送（serializeSegments 三参契约）', () => {
     sessionState.members = [
       makeMember({ instanceId: 'inst-pm', agentName: 'PM-agent', lastRunning: true }),
     ];
-    taskState.tasks = [makeTask({ id: 'T-001', title: '修复登录' })];
+    mockApi.task.search.mockResolvedValue({
+      items: [makeTaskHit({ id: 'T-001', title: '修复登录' })],
+      totalMatched: 1,
+    });
     render(<MentionInput />);
     const el = editor();
     // 选 agent + 选任务 + 补正文（pill 后继续输入——typeAtEnd 模拟光标处打字）
     typeInEditor(el, '@');
     fireEvent.click(screen.getByText('PM-agent'));
     typeAtEnd(el, ' #T');
-    fireEvent.click(screen.getByText('#T-001 · 修复登录'));
+    fireEvent.click(await screen.findByText('#T-001 · 修复登录'));
     typeAtEnd(el, ' 请跟进');
     fireEvent.keyDown(el, { key: 'Enter' });
     await waitFor(() => expect(sessionState.sendMessage).toHaveBeenCalled());
@@ -828,7 +831,10 @@ describe('MentionInput 发送（serializeSegments 三参契约）', () => {
     sessionState.members = [
       makeMember({ instanceId: 'inst-pm', agentName: 'PM-agent', lastRunning: true }),
     ];
-    taskState.tasks = [makeTask({ id: 'T-001', title: '修复登录' })];
+    mockApi.task.search.mockResolvedValue({
+      items: [makeTaskHit({ id: 'T-001', title: '修复登录' })],
+      totalMatched: 1,
+    });
     mockApi.file.searchNames.mockResolvedValue({
       hits: [{ path: 'package.json', isDirectory: false }],
       truncated: false,
@@ -840,7 +846,7 @@ describe('MentionInput 发送（serializeSegments 三参契约）', () => {
     typeAtEnd(el, ' @');
     fireEvent.click(screen.getByText('PM-agent'));
     typeAtEnd(el, ' #');
-    fireEvent.click(screen.getByText('#T-001 · 修复登录'));
+    fireEvent.click(await screen.findByText('#T-001 · 修复登录'));
     typeAtEnd(el, ' @pack');
     fireEvent.click(await screen.findByText('package.json'));
     typeAtEnd(el, ' 请跟进');
@@ -860,7 +866,10 @@ describe('MentionInput 发送（serializeSegments 三参契约）', () => {
     sessionState.members = [
       makeMember({ instanceId: 'inst-pm', agentName: 'PM-agent', lastRunning: true }),
     ];
-    taskState.tasks = [makeTask({ id: 'T-001', title: '修复登录' })];
+    mockApi.task.search.mockResolvedValue({
+      items: [makeTaskHit({ id: 'T-001', title: '修复登录' })],
+      totalMatched: 1,
+    });
     mockApi.file.searchNames.mockResolvedValue({
       hits: [{ path: 'package.json', isDirectory: false }],
       truncated: false,
@@ -872,7 +881,7 @@ describe('MentionInput 发送（serializeSegments 三参契约）', () => {
     typeAtEnd(el, ' @');
     fireEvent.click(screen.getByText('PM-agent'));
     typeAtEnd(el, ' #');
-    fireEvent.click(screen.getByText('#T-001 · 修复登录'));
+    fireEvent.click(await screen.findByText('#T-001 · 修复登录'));
     typeAtEnd(el, ' @pack');
     fireEvent.click(await screen.findByText('package.json'));
     typeAtEnd(el, ' 请跟进');
@@ -1239,17 +1248,31 @@ describe('MentionInput @ 统一菜单（v2.11.1 F2）', () => {
     expect(screen.queryByLabelText('移除文件 package.json')).toBeNull();
   });
 
-  it('空 query → 根目录默认列表（file.list，不发 searchNames；仅文件截 8 条）', async () => {
-    mockApi.file.list.mockResolvedValue([
-      ...Array.from({ length: 10 }, (_, i) => ({ name: `f${i}.ts`, isDirectory: false, size: 1 })),
-      { name: 'src', isDirectory: true, size: 0 },
-    ]);
+  it('空 query → 走忽略过滤根一层 searchNames(rootOnly: true)，保留根目录文件夹与文件且不调 file.list（R2）', async () => {
+    mockApi.file.searchNames.mockResolvedValue({
+      hits: [
+        { path: 'backend', isDirectory: true },
+        { path: 'frontend', isDirectory: true },
+        ...Array.from({ length: 8 }, (_, i) => ({ path: `f${i}.ts`, isDirectory: false })),
+      ],
+      truncated: false,
+      totalMatched: 10,
+      indexing: false,
+    });
     render(<MentionInput />);
     typeInEditor(editor(), '@');
-    await waitFor(() => expect(screen.getByText('f7.ts')).toBeTruthy());
-    expect(screen.queryByText('f8.ts')).toBeNull(); // 截 8（FILE_MENU_LIMIT）
-    expect(screen.queryByText('src')).toBeNull();
-    expect(mockApi.file.searchNames).not.toHaveBeenCalled();
+    await waitFor(() =>
+      expect(mockApi.file.searchNames).toHaveBeenCalledWith('ws-1', '', {
+        limit: 8,
+        channel: 'mention',
+        rootOnly: true,
+      }),
+    );
+    expect(mockApi.file.list).not.toHaveBeenCalled();
+    await waitFor(() => expect(screen.getByText('backend')).toBeTruthy());
+    expect(screen.getByText('frontend')).toBeInTheDocument();
+    expect(screen.getByText('f5.ts')).toBeInTheDocument();
+    expect(screen.queryByText('f6.ts')).toBeNull(); // 截 8（FILE_MENU_LIMIT）
   });
 
   it('工具条 file 触发 → 直开文件限定菜单：全量递归列表 + 固定导入条目，编辑器零侵入', async () => {
@@ -1260,7 +1283,12 @@ describe('MentionInput @ 统一菜单（v2.11.1 F2）', () => {
       truncated: false,
     });
     render(<MentionInput />);
-    await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalledWith('ws-1', ''));
+    await waitFor(() =>
+      expect(mockApi.file.searchNames).toHaveBeenCalledWith('ws-1', '', {
+        limit: 100,
+        channel: 'mention',
+      }),
+    );
     await waitFor(() => expect(screen.getByText('README.md')).toBeTruthy());
     expect(screen.getByText('从电脑导入…')).toBeTruthy();
     // 零文本侵入（2026-11-05 实测 bug 1/2 回归锁）：不插 @、不产生换行
@@ -1273,36 +1301,43 @@ describe('MentionInput @ 统一菜单（v2.11.1 F2）', () => {
     typeInEditor(editor(), '@zzz');
     await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalled());
     // 无菜单渲染（agent 组也空）、编辑面仍在
-    expect(screen.queryByText('引用文件')).toBeNull();
+    expect(screen.queryByText('引用文件 / 文件夹')).toBeNull();
     expect(screen.getByRole('textbox')).toBeTruthy();
   });
 
   // 终审 M1：会话切换清空陈旧 fileHits——跨 workspace 切会话后再敲 @ 不闪现
-  // 旧文件命中。会话切换 effect 显式 setFileHits([])；新 ws 的 file.list 挂起
+  // 旧文件命中。会话切换 effect 显式 setFileHits([])；新 ws 的 searchNames 挂起
   // （pending Promise）期间断言同步完成。
   it('会话切换清空陈旧 fileHits——跨 workspace 切会话后再敲 @ 不闪现旧文件', async () => {
-    mockApi.file.list.mockResolvedValueOnce([{ name: 'old-ws.md', isDirectory: false, size: 1 }]);
+    mockApi.file.searchNames.mockResolvedValueOnce({
+      hits: [{ path: 'old-ws.md', isDirectory: false }],
+      truncated: false,
+    });
     const { rerender } = render(<MentionInput />);
-    // 敲 @ 触发 ws-1 默认列表：fileHits 填入 old-ws.md，文件组渲染
+    // 敲 @ 触发 ws-1 根一层列表：fileHits 填入 old-ws.md，文件组渲染
     typeInEditor(editor(), '@');
     await waitFor(() => expect(screen.getByText('old-ws.md')).toBeTruthy());
 
     // 切到 ws-2 + sess-2：会话切换 effect 应清空 fileHits（终审 M1 行为补丁）
     sessionState.activeSessionId = 'sess-2';
     workspaceState.getActive = () => ({ id: 'ws-2', name: 'ws-2' });
-    // 新 workspace file.list 永不 resolve——模拟 IPC 未返回期间
-    mockApi.file.list.mockReturnValueOnce(new Promise(() => {}));
+    // 新 workspace searchNames 永不 resolve——模拟 IPC 未返回期间
+    mockApi.file.searchNames.mockReturnValueOnce(new Promise(() => {}));
     rerender(<MentionInput />);
 
-    // 再敲 @：触发 ws-2 默认列表请求（menuType='agent' + workspaceId='ws-2'），
+    // 再敲 @：触发 ws-2 根一层请求（menuType='agent' + workspaceId='ws-2'），
     // 但 mock 挂起——若无会话切换清理，fileHits 残留 old-ws.md 导致菜单闪现
     typeInEditor(editor(), '@');
 
     // 断言：陈旧 fileHits 已清，菜单文件组不渲染（agent 组也空），旧文件不在
     expect(screen.queryByText('old-ws.md')).toBeNull();
-    expect(screen.queryByText('引用文件')).toBeNull();
-    // 新 ws 的 file.list 必须已被发起——证明 effect 链路正确，只是 await 未返回
-    expect(mockApi.file.list).toHaveBeenCalledWith('ws-2', '.');
+    expect(screen.queryByText('引用文件 / 文件夹')).toBeNull();
+    // 新 ws 的 searchNames(rootOnly) 必须已被发起——证明 effect 链路正确，只是 await 未返回
+    expect(mockApi.file.searchNames).toHaveBeenCalledWith('ws-2', '', {
+      limit: 8,
+      channel: 'mention',
+      rootOnly: true,
+    });
   });
 
   it('发送失败恢复文件 pill 原位（@路径 pill 形态）', async () => {
@@ -1359,17 +1394,20 @@ describe('MentionInput @ 菜单会话组（跨会话引用）', () => {
     sessionState.members = [
       makeMember({ instanceId: 'inst-1', agentName: 'PM-agent', lastRunning: true }),
     ];
-    mockApi.file.list.mockResolvedValue([{ name: 'a.ts', isDirectory: false, size: 1 }]);
+    mockApi.file.searchNames.mockResolvedValue({
+      hits: [{ path: 'a.ts', isDirectory: false }],
+      truncated: false,
+    });
     render(<MentionInput />);
     typeInEditor(editor(), '@');
-    // 文件组需 file.list 异步返回——waitFor 等渲染
+    // 文件组需 searchNames 异步返回——waitFor 等渲染
     await waitFor(() => expect(screen.getByText('a.ts')).toBeInTheDocument());
     // 三组标签按出现顺序断言：group label 在渲染序列的相对位置即文档顺序
     const labels = Array.from(document.querySelectorAll('.text-tertiary'))
       .map((n) => n.textContent)
       .filter((t): t is string => t !== null);
     const agentIdx = labels.indexOf('选择要 @ 的 agent');
-    const fileIdx = labels.indexOf('引用文件');
+    const fileIdx = labels.indexOf('引用文件 / 文件夹');
     const sessionIdx = labels.indexOf('引用会话');
     expect(agentIdx).toBeGreaterThanOrEqual(0);
     expect(fileIdx).toBeGreaterThan(agentIdx);
@@ -1421,13 +1459,16 @@ describe('MentionInput @ 菜单会话组（跨会话引用）', () => {
   it('sessions 列表为空 → 会话组不渲染；其它组不受影响', async () => {
     sessionState.sessions = [];
     // seed 文件列表让文件组可渲染——验证会话组缺席不污染其它组
-    mockApi.file.list.mockResolvedValue([{ name: 'a.ts', isDirectory: false, size: 1 }]);
+    mockApi.file.searchNames.mockResolvedValue({
+      hits: [{ path: 'a.ts', isDirectory: false }],
+      truncated: false,
+    });
     render(<MentionInput />);
     typeInEditor(editor(), '@');
     await waitFor(() => expect(screen.getByText('a.ts')).toBeInTheDocument());
-    // 等待文件组实际渲染后再断言——避免 file.list 异步未到前假阴性
+    // 等待文件组实际渲染后再断言——避免异步未到前假阴性
     expect(screen.queryByText('引用会话')).not.toBeInTheDocument();
-    expect(screen.getByText('引用文件')).toBeInTheDocument();
+    expect(screen.getByText('引用文件 / 文件夹')).toBeInTheDocument();
   });
 });
 
@@ -1644,7 +1685,7 @@ describe('MentionInput 工具条触发（mentionTrigger，2026-11-05 零文本�
     expect(document.activeElement).not.toBe(el);
     expect(visibleText(el)).toBe('');
     expect(el.querySelector('br')).toBeNull();
-    await waitFor(() => expect(screen.getByText('引用文件')).toBeInTheDocument());
+    await waitFor(() => expect(screen.getByText('引用文件 / 文件夹')).toBeInTheDocument());
     expect(screen.getByText('README.md')).toBeInTheDocument();
   });
 
@@ -1714,7 +1755,7 @@ describe('MentionInput 工具条触发（mentionTrigger，2026-11-05 零文本�
     await act(async () => {
       await new Promise((r) => setTimeout(r, 30));
     });
-    expect(screen.queryByText('引用文件')).toBeNull();
+    expect(screen.queryByText('引用文件 / 文件夹')).toBeNull();
     expect(visibleText(editor())).toBe('');
     expect(document.activeElement).not.toBe(editor());
   });
@@ -1731,11 +1772,11 @@ describe('MentionInput 按钮限定菜单（mentionScope）', () => {
     expect(await screen.findByText('暂无在线 agent')).toBeInTheDocument();
     expect(screen.getByText('在「成员」面板启动 agent 后即可引用')).toBeInTheDocument();
     // 空态期间限定不显示文件组（统一菜单被锁到 agent 单组）
-    expect(screen.queryByText('引用文件')).not.toBeInTheDocument();
+    expect(screen.queryByText('引用文件 / 文件夹')).not.toBeInTheDocument();
   });
 
   it('file 限定 + 空工作空间 → 空态行 + 固定导入条目仍可见', async () => {
-    mockApi.file.list.mockResolvedValue([]);
+    mockApi.file.searchNames.mockResolvedValue({ hits: [], truncated: false, totalMatched: 0 });
     sessionState.mentionTrigger = { kind: 'file', tick: 1 };
     sessionState.mentionScope = 'file';
     const { rerender } = render(<MentionInput />);
@@ -1758,7 +1799,10 @@ describe('MentionInput 按钮限定菜单（mentionScope）', () => {
   });
 
   it('触发符失配（scope=agent 却键入 #）→ scope 清空、回统一任务菜单', async () => {
-    taskState.tasks = [makeTask({ id: 'T-9', title: '修复登录' })];
+    mockApi.task.search.mockResolvedValue({
+      items: [makeTaskHit({ id: 'T-9', title: '修复登录' })],
+      totalMatched: 1,
+    });
     sessionState.mentionTrigger = { kind: 'agent', tick: 1 };
     sessionState.mentionScope = 'agent';
     const { rerender } = render(<MentionInput />);
@@ -1788,7 +1832,10 @@ describe('MentionInput 按钮限定菜单（mentionScope）', () => {
     sessionState.sessions = [
       { id: 'sess-2', title: '别的会话' } as SessionSummary,
     ];
-    mockApi.file.list.mockResolvedValue([{ name: 'a.md', isDirectory: false, size: 1 }]);
+    mockApi.file.searchNames.mockResolvedValue({
+      hits: [{ path: 'a.md', isDirectory: false }],
+      truncated: false,
+    });
     render(<MentionInput />);
     typeInEditor(editor(), '@');
     expect(await screen.findByText('选择要 @ 的 agent')).toBeInTheDocument();
@@ -1811,13 +1858,19 @@ describe('MentionInput 按钮限定菜单数据完整性', () => {
     });
   }
 
-  it('file 限定空 query → searchNames("") 全量递归（非根目录默认列表），>8 条全显', async () => {
+  it('file 限定空 query → searchNames("", { limit: 100, channel: "mention" }) 全量递归，>8 条全显', async () => {
     mockApi.file.searchNames.mockResolvedValue({
       hits: Array.from({ length: 12 }, (_, i) => ({ path: `src/deep/f${i}.ts`, isDirectory: false })),
       truncated: false,
+      totalMatched: 12,
     });
     await openScoped('file');
-    await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalledWith('ws-1', ''));
+    await waitFor(() =>
+      expect(mockApi.file.searchNames).toHaveBeenCalledWith('ws-1', '', {
+        limit: 100,
+        channel: 'mention',
+      }),
+    );
     expect(mockApi.file.list).not.toHaveBeenCalled();
     // 第 12 条可见 = 不受 FILE_MENU_LIMIT=8 截断
     await waitFor(() => expect(screen.getByText('src/deep/f11.ts')).toBeInTheDocument());
@@ -1850,11 +1903,24 @@ describe('MentionInput 按钮限定菜单数据完整性', () => {
     expect(screen.getByText('历史会话9')).toBeInTheDocument();
   });
 
-  it('task 限定：12 条可激活任务全显（不受 MENU_LIMIT=10 截断）', async () => {
-    taskState.tasks = Array.from({ length: 12 }, (_, i) =>
-      makeTask({ id: `T-${100 + i}`, title: `任务${i}`, status: 'pending' }),
-    );
+  it('task 限定：12 条可激活任务经 task:search(limit: 100) 全显（不受 MENU_LIMIT=10 截断）', async () => {
+    mockApi.task.search.mockResolvedValue({
+      items: Array.from({ length: 12 }, (_, i) =>
+        makeTaskHit({ id: `T-${100 + i}`, title: `任务${i}`, status: 'pending' }),
+      ),
+      totalMatched: 12,
+    });
     await openScoped('task');
+    await waitFor(() =>
+      expect(mockApi.task.search).toHaveBeenCalledWith({
+        workspaceId: 'ws-1',
+        query: '',
+        statuses: ['draft', 'pending', 'assigned'],
+        origins: ['user', 'peer_draft'],
+        archived: 'exclude',
+        limit: 100,
+      }),
+    );
     await waitFor(() => expect(screen.getByText(/任务0/)).toBeInTheDocument());
     expect(screen.getByText(/任务11/)).toBeInTheDocument();
   });
@@ -1948,14 +2014,22 @@ describe('MentionInput 限定菜单内搜索框', () => {
     sessionState.mentionScope = 'file';
     const { rerender } = render(<MentionInput />);
     rerender(<MentionInput />);
-    await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalledWith('ws-1', ''));
+    await waitFor(() =>
+      expect(mockApi.file.searchNames).toHaveBeenCalledWith('ws-1', '', {
+        limit: 100,
+        channel: 'mention',
+      }),
+    );
     const input = (await screen.findByTestId('scope-search')) as HTMLInputElement;
     fireEvent.change(input, { target: { value: 'a.t' } });
     // debounce 200ms（真实时钟等待——fake timers 会冻结 waitFor 轮询导致挂起）
     await act(async () => {
       await new Promise((r) => setTimeout(r, 300));
     });
-    expect(mockApi.file.searchNames).toHaveBeenLastCalledWith('ws-1', 'a.t');
+    expect(mockApi.file.searchNames).toHaveBeenLastCalledWith('ws-1', 'a.t', {
+      limit: 100,
+      channel: 'mention',
+    });
     expect(screen.getByText('src/a.ts')).toBeInTheDocument();
   });
 
@@ -2036,11 +2110,15 @@ describe('MentionInput 触发正则放宽（中文过滤）', () => {
     expect(screen.queryByText('writer')).toBeNull();
   });
 
-  it('#中文 → 任务菜单按中文标题过滤', async () => {
-    taskState.tasks = [
-      makeTask({ id: 'T-1', title: '修复登录' }),
-      makeTask({ id: 'T-2', title: '写文档' }),
-    ];
+  it('#中文 → 任务菜单按中文关键词调 task:search 过滤', async () => {
+    mockApi.task.search.mockImplementation(async (opts: { query: string }) => {
+      const all = [
+        makeTaskHit({ id: 'T-1', title: '修复登录' }),
+        makeTaskHit({ id: 'T-2', title: '写文档' }),
+      ];
+      const items = all.filter((t) => t.title.includes(opts.query));
+      return { items, totalMatched: items.length };
+    });
     render(<MentionInput />);
     typeInEditor(editor(), '#登录');
     await waitFor(() => expect(screen.getByText(/修复登录/)).toBeTruthy());
@@ -2618,7 +2696,7 @@ describe('MentionInput @ 菜单图片分流（spec §5）', () => {
     expect(hasPill(el, 'image', 'docs/d7.png')).toBe(false);
     expect(screen.getByText('最多 6 张图片')).toBeInTheDocument();
     // 菜单已关（放弃语义与选择一致）
-    expect(screen.queryByText('引用文件')).not.toBeInTheDocument();
+    expect(screen.queryByText('引用文件 / 文件夹')).not.toBeInTheDocument();
   });
 });
 
@@ -2790,45 +2868,210 @@ describe('MentionInput / 菜单技能组 — 停用插件行过滤（矩阵 C4�
   });
 });
 
-// === 文件目录钻入（2026-11-11 B 方案）：目录行可见 + 选中即展开其内容 ===
-// 背景：主进程改路径匹配后目录本可命中，但旧 renderer 把目录条目过滤掉，
-// 用户输入目录名（如 shell）看到空列表。钻入 = 把查询改写为 `dir/` 就地
-// 展开，菜单保持打开，继续输入收窄到文件。
-describe('MentionInput 文件目录钻入', () => {
-  /** 首屏只给目录命中，查询含前缀后给子项——仿真主进程路径匹配的两级结果 */
+// === 文件夹选中与目录钻入（spec 2026-12-13 §4.5.1 + R1/R4 + Task 9 预览定值）===
+// 契约：
+//   - 点击目录行主体 / Enter / Tab → 直接选中并插入 folder pill，菜单关闭
+//   - 点击行尾「进入 →」按钮（e.stopPropagation）或高亮目录行且光标在末按 ArrowRight → 钻入目录
+//   - 按钮限定「文件」模式钻入 → 维护 drilledDir 并向 searchNames 传 { dirPrefix, limit: 100, channel: 'mention' }
+//     支持继续输入空格多词；退格删掉 `/` 自动清空 drilledDir 回归全局搜索
+//   - 手动 `@` 钻入无空白目录 → `@dir/` 保持打开；钻入含空白目录 → 删除 `@query` 并平滑切入
+//     mentionScope='file' + drilledDir，不关菜单
+describe('MentionInput 文件夹选中与目录钻入（R1 / R4 / 预览定值）', () => {
   function mockDirThenChild(): void {
-    mockApi.file.searchNames.mockImplementation((_ws: string, q: string) =>
-      Promise.resolve(
-        q === 'src/'
-          ? { hits: [{ path: 'src/a.ts', isDirectory: false }], truncated: false }
-          : {
-              hits: [
-                { path: 'src', isDirectory: true },
-                { path: 'src/a.ts', isDirectory: false },
-              ],
-              truncated: false,
-            },
-      ),
+    mockApi.file.searchNames.mockImplementation(
+      (_ws: string, q: string, opts?: { dirPrefix?: string }) => {
+        if (q === 'src/' || opts?.dirPrefix === 'src') {
+          return Promise.resolve({
+            hits: [{ path: 'src/a.ts', isDirectory: false }],
+            truncated: false,
+            totalMatched: 1,
+          });
+        }
+        return Promise.resolve({
+          hits: [
+            { path: 'src', isDirectory: true },
+            { path: 'src/a.ts', isDirectory: false },
+          ],
+          truncated: false,
+          totalMatched: 2,
+        });
+      },
     );
   }
 
-  it('手动 @：点击目录行 → 编辑器文本改写为 @dir/、按前缀重搜、菜单保持打开', async () => {
+  it('点击目录行主体 → 插入 folder pill、关闭菜单；Enter 发送携带 context.folders', async () => {
+    mockApi.file.searchNames.mockResolvedValue({
+      hits: [{ path: 'backend/erp-order', isDirectory: true }],
+      truncated: false,
+      totalMatched: 1,
+    });
+    render(<MentionInput />);
+    const el = editor();
+    typeInEditor(el, '@erp');
+    fireEvent.click(await screen.findByText('backend/erp-order'));
+
+    expect(hasPill(el, 'folder', 'backend/erp-order')).toBe(true);
+    expect(screen.queryByText('引用文件 / 文件夹')).toBeNull();
+
+    fireEvent.keyDown(el, { key: 'Enter' });
+    await waitFor(() => expect(sessionState.sendMessage).toHaveBeenCalled());
+    expect(sessionState.sendMessage).toHaveBeenCalledWith(
+      '@backend/erp-order/',
+      undefined,
+      {
+        skills: [],
+        files: [],
+        folders: [{ path: 'backend/erp-order' }],
+      },
+    );
+  });
+
+  it('高亮目录行按 Enter / Tab → 插入 folder pill 并关闭菜单', async () => {
+    mockApi.file.searchNames.mockResolvedValue({
+      hits: [{ path: 'backend/erp-order', isDirectory: true }],
+      truncated: false,
+      totalMatched: 1,
+    });
+    render(<MentionInput />);
+    const el = editor();
+
+    // Enter
+    typeInEditor(el, '@erp');
+    await screen.findByText('backend/erp-order');
+    fireEvent.keyDown(el, { key: 'Enter' });
+    expect(hasPill(el, 'folder', 'backend/erp-order')).toBe(true);
+    expect(screen.queryByText('引用文件 / 文件夹')).toBeNull();
+    expect(sessionState.sendMessage).not.toHaveBeenCalled();
+
+    // Tab
+    typeInEditor(el, '@erp');
+    await screen.findByText('backend/erp-order');
+    fireEvent.keyDown(el, { key: 'Tab' });
+    expect(hasPill(el, 'folder', 'backend/erp-order')).toBe(true);
+    expect(screen.queryByText('引用文件 / 文件夹')).toBeNull();
+  });
+
+  it('手动 @：点击行尾「进入 →」（stopPropagation）→ 不插 pill，改写 @dir/、重搜、菜单保持打开', async () => {
     mockDirThenChild();
     render(<MentionInput />);
     const el = editor();
     typeInEditor(el, '@src');
-    fireEvent.click(await screen.findByText('src'));
+    const enterBtn = await screen.findByRole('button', { name: '进入目录 src' });
+    expect(enterBtn).toHaveAttribute('title', '展开目录内容');
+    expect(enterBtn.textContent).toBe('进入 →');
 
+    fireEvent.click(enterBtn);
+    expect(hasPill(el, 'folder', 'src')).toBe(false);
     await waitFor(() => expect(visibleText(el)).toBe('@src/'));
-    await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalledWith('ws-1', 'src/'));
+    await waitFor(() =>
+      expect(mockApi.file.searchNames).toHaveBeenCalledWith('ws-1', 'src/', {
+        limit: 8,
+        channel: 'mention',
+      }),
+    );
     await waitFor(() => expect(screen.getByText('src/a.ts')).toBeInTheDocument());
 
-    // 继续点文件 → 正常插 file pill（钻入不改选择语义）
+    // 继续点文件 → 正常插 file pill
     fireEvent.click(screen.getByText('src/a.ts'));
     expect(hasPill(el, 'file', 'src/a.ts')).toBe(true);
   });
 
-  it('按钮文件弹层：点击目录行 → 菜单内搜索词变 dir/、子项可见、不插 pill', async () => {
+  it('手动 @：高亮目录行且光标在末按 ArrowRight → 钻入目录；句中光标按 ArrowRight 不拦截', async () => {
+    mockDirThenChild();
+    render(<MentionInput />);
+    const el = editor();
+
+    // 句中光标：'@src 后文'，光标在 '@src' 后（offset 4，非末尾）
+    el.textContent = '@src 后文';
+    setCaret(el.firstChild as Text, 4);
+    fireEvent.input(el);
+    await screen.findByRole('button', { name: '进入目录 src' });
+    fireEvent.keyDown(el, { key: 'ArrowRight' });
+    // 不钻入、不改写文本
+    expect(visibleText(el)).toBe('@src 后文');
+
+    // 光标在末尾：'@src' → ArrowRight 钻入为 '@src/'
+    typeInEditor(el, '@src');
+    await screen.findByRole('button', { name: '进入目录 src' });
+    fireEvent.keyDown(el, { key: 'ArrowRight' });
+    await waitFor(() => expect(visibleText(el)).toBe('@src/'));
+    expect(hasPill(el, 'folder', 'src')).toBe(false);
+  });
+
+  it('按钮「文件」模式：点「进入 →」钻入 backend/erp-order → 组头变「backend/erp-order 内」；续输「采购 审批」透传 dirPrefix；退格删 `/` 清空 dirPrefix（R4）', async () => {
+    mockApi.file.searchNames.mockImplementation(
+      (_ws: string, q: string, opts?: { dirPrefix?: string }) => {
+        if (opts?.dirPrefix === 'backend/erp-order') {
+          if (q === '采购 审批') {
+            return Promise.resolve({
+              hits: [
+                { path: 'backend/erp-order/docs/采购审批流程说明.md', isDirectory: false },
+              ],
+              truncated: false,
+              totalMatched: 1,
+            });
+          }
+          return Promise.resolve({
+            hits: [
+              { path: 'backend/erp-order/OrderService.java', isDirectory: false },
+            ],
+            truncated: false,
+            totalMatched: 1,
+          });
+        }
+        return Promise.resolve({
+          hits: [{ path: 'backend/erp-order', isDirectory: true }],
+          truncated: false,
+          totalMatched: 1,
+        });
+      },
+    );
+
+    sessionState.mentionTrigger = { kind: 'file', tick: 1 };
+    sessionState.mentionScope = 'file';
+    const { rerender } = render(<MentionInput />);
+    rerender(<MentionInput />);
+
+    const input = (await screen.findByTestId('scope-search')) as HTMLInputElement;
+    const enterBtn = await screen.findByRole('button', { name: '进入目录 backend/erp-order' });
+    fireEvent.click(enterBtn);
+
+    expect(hasPill(editor(), 'folder', 'backend/erp-order')).toBe(false);
+    expect(input.value).toBe('backend/erp-order/');
+    expect(screen.getByText('backend/erp-order 内')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(mockApi.file.searchNames).toHaveBeenCalledWith('ws-1', '', {
+        dirPrefix: 'backend/erp-order',
+        limit: 100,
+        channel: 'mention',
+      }),
+    );
+
+    // 钻入后继续输入空格多词「采购 审批」
+    fireEvent.change(input, { target: { value: 'backend/erp-order/采购 审批' } });
+    await waitFor(() =>
+      expect(mockApi.file.searchNames).toHaveBeenCalledWith('ws-1', '采购 审批', {
+        dirPrefix: 'backend/erp-order',
+        limit: 100,
+        channel: 'mention',
+      }),
+    );
+    expect(await screen.findByText('backend/erp-order/docs/采购审批流程说明.md')).toBeInTheDocument();
+
+    // 退格删掉 `/` → 清空 drilledDir，回到全局搜索（不再带 dirPrefix，组头恢复）
+    mockApi.file.searchNames.mockClear();
+    fireEvent.change(input, { target: { value: 'backend/erp-order' } });
+    expect(screen.getByText('引用文件 / 文件夹')).toBeInTheDocument();
+    expect(screen.queryByText('backend/erp-order 内')).toBeNull();
+    await waitFor(() =>
+      expect(mockApi.file.searchNames).toHaveBeenCalledWith('ws-1', 'backend/erp-order', {
+        limit: 100,
+        channel: 'mention',
+      }),
+    );
+  });
+
+  it('按钮「文件」模式：scope-search 光标在末按 ArrowRight 钻入，光标在中段不钻入', async () => {
     mockDirThenChild();
     sessionState.mentionTrigger = { kind: 'file', tick: 1 };
     sessionState.mentionScope = 'file';
@@ -2836,21 +3079,832 @@ describe('MentionInput 文件目录钻入', () => {
     rerender(<MentionInput />);
 
     const input = (await screen.findByTestId('scope-search')) as HTMLInputElement;
-    await waitFor(() => expect(screen.getByText('src')).toBeInTheDocument());
-    fireEvent.click(screen.getByText('src'));
+    fireEvent.change(input, { target: { value: 'sr' } });
+    await screen.findByRole('button', { name: '进入目录 src' });
 
+    // 光标在中段（index 1 != length 2）→ 不钻入
+    input.setSelectionRange(1, 1);
+    fireEvent.keyDown(input, { key: 'ArrowRight' });
+    expect(input.value).toBe('sr');
+
+    // 光标在末尾但带修饰键（Meta/Ctrl/Alt/Shift）→ 不钻入
+    input.setSelectionRange(2, 2);
+    for (const mods of [
+      { metaKey: true },
+      { ctrlKey: true },
+      { altKey: true },
+      { shiftKey: true },
+    ]) {
+      fireEvent.keyDown(input, { key: 'ArrowRight', ...mods });
+      expect(input.value).toBe('sr');
+    }
+
+    // 光标在末尾且无修饰键（index 2 === length 2）→ 钻入 src/
+    input.setSelectionRange(2, 2);
+    fireEvent.keyDown(input, { key: 'ArrowRight' });
     expect(input.value).toBe('src/');
-    await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalledWith('ws-1', 'src/'));
-    await waitFor(() => expect(screen.getByText('src/a.ts')).toBeInTheDocument());
-    expect(hasPill(editor(), 'file', 'src/a.ts')).toBe(false);
+    expect(screen.getByText('src 内')).toBeInTheDocument();
   });
 
-  it('目录条目带 Folder 图标（与文件/图片图标分流）', async () => {
-    mockDirThenChild();
+  it('手动 @ 钻入含 # 目录「docs/c#」→ 清除 @query 并平滑切入 file 限定浏览器，不触发 # 任务菜单', async () => {
+    mockApi.file.searchNames.mockImplementation(
+      (_ws: string, _q: string, opts?: { dirPrefix?: string }) => {
+        if (opts?.dirPrefix === 'docs/c#') {
+          return Promise.resolve({
+            hits: [{ path: 'docs/c#/guide.md', isDirectory: false }],
+            truncated: false,
+            totalMatched: 1,
+          });
+        }
+        return Promise.resolve({
+          hits: [{ path: 'docs/c#', isDirectory: true }],
+          truncated: false,
+          totalMatched: 1,
+        });
+      },
+    );
+
     render(<MentionInput />);
-    typeInEditor(editor(), '@src');
-    const dirBtn = (await screen.findByText('src')).closest('button') as HTMLElement;
-    expect(dirBtn.querySelector('svg.lucide-folder')).not.toBeNull();
+    const el = editor();
+    typeInEditor(el, '请看 @docs');
+    const enterBtn = await screen.findByRole('button', { name: '进入目录 docs/c#' });
+    fireEvent.click(enterBtn);
+
+    expect(visibleText(el)).toBe('请看 ');
+    expect(hasPill(el, 'folder', 'docs/c#')).toBe(false);
+    expect(sessionState.openMentionScope).toHaveBeenCalledWith('file');
+    expect(sessionState.mentionScope).toBe('file');
+    const input = (await screen.findByTestId('scope-search')) as HTMLInputElement;
+    expect(input.value).toBe('docs/c#/');
+    expect(screen.getByText('docs/c# 内')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(mockApi.file.searchNames).toHaveBeenCalledWith('ws-1', '', {
+        dirPrefix: 'docs/c#',
+        limit: 100,
+        channel: 'mention',
+      }),
+    );
+
+    fireEvent.click(await screen.findByText('docs/c#/guide.md'));
+    expect(hasPill(el, 'file', 'docs/c#/guide.md')).toBe(true);
+    expect(visibleText(el)).toContain('请看');
+  });
+
+  it('按钮「文件」模式钻入空目录：显示「该目录下暂无文件 / 退格可返回全部文件」而非工作空间空态', async () => {
+    mockApi.file.searchNames.mockImplementation(
+      (_ws: string, _q: string, opts?: { dirPrefix?: string }) => {
+        if (opts?.dirPrefix === 'empty-dir') {
+          return Promise.resolve({
+            hits: [],
+            truncated: false,
+            totalMatched: 0,
+            indexing: false,
+          });
+        }
+        return Promise.resolve({
+          hits: [{ path: 'empty-dir', isDirectory: true }],
+          truncated: false,
+          totalMatched: 1,
+          indexing: false,
+        });
+      },
+    );
+
+    sessionState.mentionTrigger = { kind: 'file', tick: 1 };
+    sessionState.mentionScope = 'file';
+    const { rerender } = render(<MentionInput />);
+    rerender(<MentionInput />);
+
+    const enterBtn = await screen.findByRole('button', { name: '进入目录 empty-dir' });
+    fireEvent.click(enterBtn);
+
+    expect(await screen.findByText('该目录下暂无文件')).toBeInTheDocument();
+    expect(screen.getByText('退格可返回全部文件')).toBeInTheDocument();
+    expect(screen.queryByText('工作空间暂无文件')).toBeNull();
+  });
+
+  it('手动 @ 钻入含空格目录「需求文档/ERP 二期」→ 清除 @query 并平滑切入 file 限定浏览器，不关菜单（R1）', async () => {
+    mockApi.file.searchNames.mockImplementation(
+      (_ws: string, q: string, opts?: { dirPrefix?: string }) => {
+        if (opts?.dirPrefix === '需求文档/ERP 二期') {
+          return Promise.resolve({
+            hits: [{ path: '需求文档/ERP 二期/采购单审批接口.md', isDirectory: false }],
+            truncated: false,
+            totalMatched: 1,
+          });
+        }
+        return Promise.resolve({
+          hits: [{ path: '需求文档/ERP 二期', isDirectory: true }],
+          truncated: false,
+          totalMatched: 1,
+        });
+      },
+    );
+
+    render(<MentionInput />);
+    const el = editor();
+    typeInEditor(el, '请看 @需求');
+    const enterBtn = await screen.findByRole('button', { name: '进入目录 需求文档/ERP 二期' });
+    fireEvent.click(enterBtn);
+
+    // 1. 编辑器内 '@需求' 被清除，保留前文 '请看 '，不插 folder pill
+    expect(visibleText(el)).toBe('请看 ');
+    expect(hasPill(el, 'folder', '需求文档/ERP 二期')).toBe(false);
+    // 2. 平滑切入 mentionScope='file' + drilledDir='需求文档/ERP 二期' + scopeQuery='需求文档/ERP 二期/'
+    expect(sessionState.openMentionScope).toHaveBeenCalledWith('file');
+    expect(sessionState.mentionScope).toBe('file');
+    const input = (await screen.findByTestId('scope-search')) as HTMLInputElement;
+    expect(input.value).toBe('需求文档/ERP 二期/');
+    expect(screen.getByText('需求文档/ERP 二期 内')).toBeInTheDocument();
+    await waitFor(() =>
+      expect(mockApi.file.searchNames).toHaveBeenCalledWith('ws-1', '', {
+        dirPrefix: '需求文档/ERP 二期',
+        limit: 100,
+        channel: 'mention',
+      }),
+    );
+
+    // 3. 在钻入后的结果中点击子文件 → 正常插入 file pill 且不丢失前文
+    fireEvent.click(await screen.findByText('需求文档/ERP 二期/采购单审批接口.md'));
+    expect(hasPill(el, 'file', '需求文档/ERP 二期/采购单审批接口.md')).toBe(true);
+    expect(visibleText(el)).toContain('请看');
+  });
+
+  it('目录行视觉与 DOM 契约（preview-values.md）：无嵌套 button、Folder text-icon-folder、进入按钮激活变色', async () => {
+    mockApi.file.searchNames.mockResolvedValue({
+      hits: [
+        { path: 'backend/erp-order', isDirectory: true },
+        { path: 'frontend', isDirectory: true },
+      ],
+      truncated: false,
+      totalMatched: 2,
+    });
+    render(<MentionInput />);
+    typeInEditor(editor(), '@');
+
+    const firstLabel = await screen.findByText('backend/erp-order');
+    const firstMainBtn = firstLabel.closest('button') as HTMLButtonElement;
+    const firstEnterBtn = screen.getByRole('button', { name: '进入目录 backend/erp-order' });
+    const firstRow = firstMainBtn.parentElement as HTMLElement;
+
+    // 绝不嵌套 button inside button
+    expect(firstMainBtn.contains(firstEnterBtn)).toBe(false);
+    expect(firstEnterBtn.closest('button')).toBe(firstEnterBtn);
+    expect(firstRow.tagName).toBe('DIV');
+    expect(firstRow.dataset.active).toBe('1');
+    expect(firstRow.className).toContain('bg-surface-active');
+    expect(firstRow.className).toContain('hover:bg-surface-3');
+
+    // Folder 图标带 text-icon-folder 与 shrink-0
+    const icon = firstMainBtn.querySelector('svg.lucide-folder');
+    expect(icon).not.toBeNull();
+    expect(icon?.getAttribute('class')).toContain('text-icon-folder');
+    expect(icon?.getAttribute('class')).toContain('shrink-0');
+
+    // 路径文字类
+    expect(firstLabel.className).toContain('text-icon-folder');
+    expect(firstLabel.className).toContain('font-medium');
+    expect(firstLabel.className).toContain('truncate');
+
+    // 激活行「进入 →」按钮为 accent 色，非激活行为 text-tertiary
+    expect(firstEnterBtn.className).toContain('text-accent-600');
+    expect(firstEnterBtn.className).toContain('dark:text-accent-300');
+    const secondEnterBtn = screen.getByRole('button', { name: '进入目录 frontend' });
+    expect(secondEnterBtn.className).toContain('text-tertiary');
+    expect(secondEnterBtn.className).not.toContain('text-accent-600');
+  });
+});
+
+// === 文件索引态与 file:indexReady 跨空间守卫（Review Focus #3）===
+describe('MentionInput 文件索引态与跨空间守卫（Review Focus #3）', () => {
+  it('indexing=true 展示「正在建立文件索引…」，忽略异空间 indexReady，同空间 indexReady 自动重查并收敛', async () => {
+    let indexReadyCb: ((e: { workspaceId: string }) => void) | null = null;
+    const unsub = vi.fn(() => {
+      indexReadyCb = null;
+    });
+    mockApi.file.onIndexReady.mockImplementation((cb: (e: { workspaceId: string }) => void) => {
+      indexReadyCb = cb;
+      return unsub;
+    });
+    mockApi.file.searchNames
+      .mockResolvedValueOnce({
+        hits: [{ path: 'backend', isDirectory: true }],
+        truncated: false,
+        totalMatched: 1,
+        indexing: true,
+      })
+      .mockResolvedValueOnce({
+        hits: [
+          { path: 'backend', isDirectory: true },
+          { path: 'backend/erp-order/OrderService.java', isDirectory: false },
+        ],
+        truncated: false,
+        totalMatched: 2,
+        indexing: false,
+      });
+
+    sessionState.mentionTrigger = { kind: 'file', tick: 1 };
+    sessionState.mentionScope = 'file';
+    const { rerender } = render(<MentionInput />);
+    rerender(<MentionInput />);
+
+    const hint = await screen.findByText('正在建立文件索引…');
+    expect(hint).toBeInTheDocument();
+    expect(hint.parentElement?.querySelector('svg.animate-spin')).not.toBeNull();
+    expect(mockApi.file.searchNames).toHaveBeenCalledTimes(1);
+    expect(indexReadyCb).not.toBeNull();
+
+    // 收到其他 workspace 的 file:indexReady → 忽略不重查
+    act(() => {
+      indexReadyCb?.({ workspaceId: 'ws-other' });
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mockApi.file.searchNames).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('正在建立文件索引…')).toBeInTheDocument();
+
+    // 收到同 workspaceId 的 file:indexReady → 自动重查一次并更新列表
+    act(() => {
+      indexReadyCb?.({ workspaceId: 'ws-1' });
+    });
+    await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('backend/erp-order/OrderService.java')).toBeInTheDocument();
+    expect(screen.queryByText('正在建立文件索引…')).toBeNull();
+
+    // 索引已收敛（inFlight=false && indexing=false）：再次收到 indexReady 不得重复触发重查
+    act(() => {
+      indexReadyCb?.({ workspaceId: 'ws-1' });
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mockApi.file.searchNames).toHaveBeenCalledTimes(2);
+
+    // 关闭菜单时清理急切订阅
+    const scopeInput = screen.getByTestId('scope-search');
+    fireEvent.keyDown(scopeInput, { key: 'Escape' });
+    await waitFor(() => expect(unsub).toHaveBeenCalled());
+  });
+
+  it('冷启动竞态回归锁：searchNames 仍在落定（React 尚未 commit indexing=true）时收到 file:indexReady 仍自动补刷', async () => {
+    let indexReadyCb: ((e: { workspaceId: string }) => void) | null = null;
+    mockApi.file.onIndexReady.mockImplementation((cb: (e: { workspaceId: string }) => void) => {
+      indexReadyCb = cb;
+      return () => {
+        indexReadyCb = null;
+      };
+    });
+
+    let resolveFirst!: (res: {
+      hits: Array<{ path: string; isDirectory: boolean }>;
+      truncated: boolean;
+      totalMatched: number;
+      indexing: boolean;
+    }) => void;
+    mockApi.file.searchNames
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        hits: [{ path: 'backend/erp-order/OrderService.java', isDirectory: false }],
+        truncated: false,
+        totalMatched: 1,
+        indexing: false,
+      });
+
+    sessionState.mentionTrigger = { kind: 'file', tick: 1 };
+    sessionState.mentionScope = 'file';
+    const { rerender } = render(<MentionInput />);
+    rerender(<MentionInput />);
+
+    await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalledTimes(1));
+    // 文件组开启即急切订阅，尚未等到第一次响应 commit indexing=true
+    expect(indexReadyCb).not.toBeNull();
+
+    // 在首个 indexing=true 响应微任务刚落定、React 尚未 commit 前（以及在途态）触发 file:indexReady
+    await act(async () => {
+      resolveFirst({
+        hits: [],
+        truncated: false,
+        totalMatched: 0,
+        indexing: true,
+      });
+      await Promise.resolve();
+      indexReadyCb?.({ workspaceId: 'ws-1' });
+    });
+
+    await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('backend/erp-order/OrderService.java')).toBeInTheDocument();
+    expect(screen.queryByText('正在建立文件索引…')).toBeNull();
+  });
+
+  it('冷启动在途竞态：首个 searchNames 尚未 resolve 时收到 file:indexReady 立即重查并丢弃迟到的旧响应', async () => {
+    let indexReadyCb: ((e: { workspaceId: string }) => void) | null = null;
+    mockApi.file.onIndexReady.mockImplementation((cb: (e: { workspaceId: string }) => void) => {
+      indexReadyCb = cb;
+      return () => {
+        indexReadyCb = null;
+      };
+    });
+
+    let resolveFirst!: (res: {
+      hits: Array<{ path: string; isDirectory: boolean }>;
+      truncated: boolean;
+      totalMatched: number;
+      indexing: boolean;
+    }) => void;
+    mockApi.file.searchNames
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveFirst = resolve;
+          }),
+      )
+      .mockResolvedValueOnce({
+        hits: [{ path: 'backend/erp-order/ReadyFile.java', isDirectory: false }],
+        truncated: false,
+        totalMatched: 1,
+        indexing: false,
+      });
+
+    sessionState.mentionTrigger = { kind: 'file', tick: 1 };
+    sessionState.mentionScope = 'file';
+    const { rerender } = render(<MentionInput />);
+    rerender(<MentionInput />);
+
+    await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalledTimes(1));
+    expect(indexReadyCb).not.toBeNull();
+
+    // 首个 Promise 仍处于 pending，尚未 resolve → inFlightRef 命中立即补刷
+    act(() => {
+      indexReadyCb?.({ workspaceId: 'ws-1' });
+    });
+    await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalledTimes(2));
+    expect(await screen.findByText('backend/erp-order/ReadyFile.java')).toBeInTheDocument();
+
+    // 迟到的旧响应 resolve（indexing=true）→ 必须被 seq 丢弃，不覆写新结果也不回退为索引中
+    await act(async () => {
+      resolveFirst({
+        hits: [],
+        truncated: false,
+        totalMatched: 0,
+        indexing: true,
+      });
+      await Promise.resolve();
+    });
+    expect(screen.getByText('backend/erp-order/ReadyFile.java')).toBeInTheDocument();
+    expect(screen.queryByText('正在建立文件索引…')).toBeNull();
+  });
+
+  it('文件限定：indexing=true 且 hits 为空时仅显示「正在建立文件索引…」（无 border-t），不误报「工作空间暂无文件」', async () => {
+    mockApi.file.searchNames.mockResolvedValue({
+      hits: [],
+      truncated: false,
+      totalMatched: 0,
+      indexing: true,
+    });
+    sessionState.mentionTrigger = { kind: 'file', tick: 1 };
+    sessionState.mentionScope = 'file';
+    const { rerender } = render(<MentionInput />);
+    rerender(<MentionInput />);
+
+    const hint = await screen.findByText('正在建立文件索引…');
+    expect(hint.parentElement?.className).not.toContain('border-t');
+    expect(screen.queryByText('工作空间暂无文件')).toBeNull();
+  });
+});
+
+// === 任务直查库（task:search 加载态、截断提示、竞态守卫与错误路径）===
+describe('MentionInput 任务直查（ipc.task.search 加载态 / 截断提示 / 竞态守卫）', () => {
+  it('「任务」按钮请求在途展示「正在搜索任务…」（无 border-t）不误报空态；命中超出 limit 展示「还有 N 条匹配」', async () => {
+    let resolveSearch!: (res: TaskSearchResponse) => void;
+    mockApi.task.search.mockImplementation(
+      () =>
+        new Promise<TaskSearchResponse>((resolve) => {
+          resolveSearch = resolve;
+        }),
+    );
+
+    sessionState.mentionTrigger = { kind: 'task', tick: 1 };
+    sessionState.mentionScope = 'task';
+    const { rerender } = render(<MentionInput />);
+    rerender(<MentionInput />);
+
+    // 在途期间：显示「正在搜索任务…」（首行省略 border-t），不误报「暂无可引用的任务」
+    const loadingText = await screen.findByText('正在搜索任务…');
+    expect(loadingText).toBeInTheDocument();
+    expect(loadingText.parentElement?.querySelector('svg.animate-spin')).not.toBeNull();
+    expect(loadingText.parentElement?.className).not.toContain('border-t');
+    expect(screen.queryByText('暂无可引用的任务')).toBeNull();
+
+    // 响应返回：2 条展示 + totalMatched=15 → 展示「还有 13 条匹配，继续输入可缩小范围」
+    await act(async () => {
+      resolveSearch({
+        items: [
+          makeTaskHit({ id: 'T-0012', title: '采购订单列表页开发' }),
+          makeTaskHit({ id: 'T-0058', title: '订单导入工具开发' }),
+        ],
+        totalMatched: 15,
+      });
+    });
+
+    expect(screen.queryByText('正在搜索任务…')).toBeNull();
+    expect(screen.getByText('#T-0012 · 采购订单列表页开发')).toBeInTheDocument();
+    const moreHint = screen.getByText('还有 13 条匹配，继续输入可缩小范围');
+    expect(moreHint).toBeInTheDocument();
+    expect(moreHint.className).toBe('px-3 py-1 text-xs text-tertiary border-t border-subtle');
+  });
+
+  it('taskSearchSeqRef 竞态守卫：早发晚到的旧响应不覆盖新查询结果；错误路径静默不崩', async () => {
+    let resolveFirst!: (res: TaskSearchResponse) => void;
+    let resolveSecond!: (res: TaskSearchResponse) => void;
+    mockApi.task.search
+      .mockImplementationOnce(
+        () =>
+          new Promise<TaskSearchResponse>((r) => {
+            resolveFirst = r;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise<TaskSearchResponse>((r) => {
+            resolveSecond = r;
+          }),
+      );
+
+    sessionState.mentionTrigger = { kind: 'task', tick: 1 };
+    sessionState.mentionScope = 'task';
+    const { rerender } = render(<MentionInput />);
+    rerender(<MentionInput />);
+
+    const input = (await screen.findByTestId('scope-search')) as HTMLInputElement;
+    // 第一次空查询已发出（挂起），此时用户输入「订单」
+    fireEvent.change(input, { target: { value: '订单' } });
+    await waitFor(() => expect(mockApi.task.search).toHaveBeenCalledTimes(2));
+
+    // 第二次查询先返回
+    await act(async () => {
+      resolveSecond({
+        items: [makeTaskHit({ id: 'T-200', title: '新查询命中' })],
+        totalMatched: 1,
+      });
+    });
+    expect(screen.getByText('#T-200 · 新查询命中')).toBeInTheDocument();
+
+    // 第一次旧查询晚到 → 必须被 seq 丢弃
+    await act(async () => {
+      resolveFirst({
+        items: [makeTaskHit({ id: 'T-100', title: '旧查询残留' })],
+        totalMatched: 1,
+      });
+    });
+    expect(screen.queryByText('#T-100 · 旧查询残留')).toBeNull();
+    expect(screen.getByText('#T-200 · 新查询命中')).toBeInTheDocument();
+  });
+
+  // 评审 Important 修复回归锁：序号只在 runSearch 内递增时，旧查询响应若在新查询的
+  // 防抖等待窗内返回，会穿过 seq 守卫覆写结果并提前结束加载态（空响应误闪「无匹配」、
+  // 非空响应闪现旧列表）。防抖分支与 !workspaceId 分支必须先行递增序号作废旧响应。
+  it('防抖窗竞态（任务）：首查在新词的 100ms 防抖窗内返回空 → 被丢弃，加载态保持且不误报「无匹配」', async () => {
+    let resolveFirst!: (res: TaskSearchResponse) => void;
+    mockApi.task.search.mockImplementationOnce(
+      () =>
+        new Promise<TaskSearchResponse>((r) => {
+          resolveFirst = r;
+        }),
+    );
+
+    sessionState.mentionTrigger = { kind: 'task', tick: 1 };
+    sessionState.mentionScope = 'task';
+    const { rerender } = render(<MentionInput />);
+    rerender(<MentionInput />);
+    const input = (await screen.findByTestId('scope-search')) as HTMLInputElement;
+    await waitFor(() => expect(mockApi.task.search).toHaveBeenCalledTimes(1));
+
+    // 立即输入新词 → 进入 100ms 防抖窗（新请求尚未发出）
+    fireEvent.change(input, { target: { value: '订单' } });
+    expect(mockApi.task.search).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('正在搜索任务…')).toBeInTheDocument();
+
+    // 旧查询（空查询）在防抖窗内先返回空 → 必须被丢弃
+    await act(async () => {
+      resolveFirst({ items: [], totalMatched: 0 });
+    });
+    expect(mockApi.task.search).toHaveBeenCalledTimes(1);
+    expect(screen.getByText('正在搜索任务…')).toBeInTheDocument();
+    expect(screen.queryByText('无匹配「订单」')).toBeNull();
+    expect(screen.queryByText('暂无可引用的任务')).toBeNull();
+
+    // 新查询发出并返回 → 加载态结束、结果呈现
+    await waitFor(() => expect(mockApi.task.search).toHaveBeenCalledTimes(2));
+    expect(mockApi.task.search).toHaveBeenLastCalledWith(
+      expect.objectContaining({ query: '订单' }),
+    );
+    await waitFor(() => expect(screen.queryByText('正在搜索任务…')).toBeNull());
+    expect(screen.getByText(/任务/)).toBeInTheDocument();
+  });
+
+  it('防抖窗竞态（任务）：首查在防抖窗内返回旧项 → 被丢弃，不闪现旧列表、加载态保持', async () => {
+    let resolveFirst!: (res: TaskSearchResponse) => void;
+    mockApi.task.search.mockImplementationOnce(
+      () =>
+        new Promise<TaskSearchResponse>((r) => {
+          resolveFirst = r;
+        }),
+    );
+
+    sessionState.mentionTrigger = { kind: 'task', tick: 1 };
+    sessionState.mentionScope = 'task';
+    const { rerender } = render(<MentionInput />);
+    rerender(<MentionInput />);
+    const input = (await screen.findByTestId('scope-search')) as HTMLInputElement;
+    await waitFor(() => expect(mockApi.task.search).toHaveBeenCalledTimes(1));
+
+    fireEvent.change(input, { target: { value: '订单' } });
+    await act(async () => {
+      resolveFirst({
+        items: [makeTaskHit({ id: 'T-100', title: '旧查询残留' })],
+        totalMatched: 1,
+      });
+    });
+
+    // 旧列表不闪现、加载提示不提前消失
+    expect(screen.queryByText('#T-100 · 旧查询残留')).toBeNull();
+    expect(screen.getByText('正在搜索任务…')).toBeInTheDocument();
+  });
+
+  it('防抖窗竞态（文件）：空 @ 的 rootOnly 响应在 @e 的 200ms 防抖窗内返回 → 被丢弃，不覆写新查询结果', async () => {
+    let resolveFirst!: (res: {
+      hits: Array<{ path: string; isDirectory: boolean }>;
+      truncated: boolean;
+      totalMatched?: number;
+      indexing?: boolean;
+    }) => void;
+    mockApi.file.searchNames.mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          resolveFirst = r;
+        }),
+    );
+
+    render(<MentionInput />);
+    const el = editor();
+    // 空 @ → rootOnly 请求立即发出并挂起
+    typeInEditor(el, '@');
+    await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalledTimes(1));
+    expect(mockApi.file.searchNames).toHaveBeenCalledWith('ws-1', '', {
+      limit: 8,
+      channel: 'mention',
+      rootOnly: true,
+    });
+
+    // 立即输入 @e → 进入 200ms 防抖窗
+    typeInEditor(el, '@e');
+    expect(mockApi.file.searchNames).toHaveBeenCalledTimes(1);
+
+    // 旧 rootOnly 响应在防抖窗内返回（根目录条目 + indexing=true）→ 必须被丢弃
+    await act(async () => {
+      resolveFirst({
+        hits: [{ path: 'backend', isDirectory: true }],
+        truncated: false,
+        totalMatched: 1,
+        indexing: true,
+      });
+    });
+    expect(screen.queryByText('backend')).toBeNull();
+    expect(screen.queryByText('正在建立文件索引…')).toBeNull();
+
+    // 新查询发出：非空查询不再带 rootOnly
+    await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalledTimes(2));
+    expect(mockApi.file.searchNames).toHaveBeenLastCalledWith('ws-1', 'e', {
+      limit: 8,
+      channel: 'mention',
+    });
+  });
+
+  it('防抖窗竞态（任务）：手动 # 模式首查在防抖窗内返回 → 被丢弃（手动路径同样受 seq 守卫保护）', async () => {
+    let resolveFirst!: (res: TaskSearchResponse) => void;
+    mockApi.task.search.mockImplementationOnce(
+      () =>
+        new Promise<TaskSearchResponse>((r) => {
+          resolveFirst = r;
+        }),
+    );
+
+    render(<MentionInput />);
+    const el = editor();
+    // 手动 # 空查询 → 立即发出并挂起
+    typeInEditor(el, '#');
+    await waitFor(() => expect(mockApi.task.search).toHaveBeenCalledTimes(1));
+
+    // 立即续敲关键字 → 进入 100ms 防抖窗
+    typeInEditor(el, '#登');
+    expect(mockApi.task.search).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveFirst({ items: [makeTaskHit({ id: 'T-100', title: '旧查询残留' })], totalMatched: 1 });
+    });
+    expect(screen.queryByText('#T-100 · 旧查询残留')).toBeNull();
+    expect(screen.getByText('正在搜索任务…')).toBeInTheDocument();
+
+    await waitFor(() => expect(mockApi.task.search).toHaveBeenCalledTimes(2));
+    expect(mockApi.task.search).toHaveBeenLastCalledWith(expect.objectContaining({ query: '登' }));
+  });
+
+  it('无活动工作空间守卫：请求在途时 workspace 置空，迟到响应被 seq 丢弃（任务与文件）', async () => {
+    let resolveTask!: (res: TaskSearchResponse) => void;
+    mockApi.task.search.mockImplementationOnce(
+      () =>
+        new Promise<TaskSearchResponse>((r) => {
+          resolveTask = r;
+        }),
+    );
+
+    const { rerender, unmount } = render(<MentionInput />);
+    typeInEditor(editor(), '#');
+    await waitFor(() => expect(mockApi.task.search).toHaveBeenCalledTimes(1));
+
+    // workspace 置空（触发 !workspaceId 分支）
+    workspaceState.getActive = () => undefined as unknown as { id: string; name: string };
+    rerender(<MentionInput />);
+
+    await act(async () => {
+      resolveTask({
+        items: [makeTaskHit({ id: 'T-999', title: '空空间幽灵任务' })],
+        totalMatched: 1,
+      });
+    });
+    expect(screen.queryByText('#T-999 · 空空间幽灵任务')).toBeNull();
+    unmount();
+
+    // 文件搜索同类守卫：空 @ 在途时 workspace 置空 → 迟到响应丢弃
+    workspaceState.getActive = () => ({ id: 'ws-1', name: 'ws' });
+    let resolveFile!: (res: {
+      hits: Array<{ path: string; isDirectory: boolean }>;
+      truncated: boolean;
+      indexing?: boolean;
+    }) => void;
+    mockApi.file.searchNames.mockImplementationOnce(
+      () =>
+        new Promise((r) => {
+          resolveFile = r;
+        }),
+    );
+    const view2 = render(<MentionInput />);
+    typeInEditor(editor(), '@');
+    await waitFor(() => expect(mockApi.file.searchNames).toHaveBeenCalledTimes(1));
+
+    workspaceState.getActive = () => undefined as unknown as { id: string; name: string };
+    view2.rerender(<MentionInput />);
+
+    await act(async () => {
+      resolveFile({
+        hits: [{ path: 'ghost-dir', isDirectory: true }],
+        truncated: false,
+        indexing: true,
+      });
+    });
+    expect(screen.queryByText('ghost-dir')).toBeNull();
+    expect(screen.queryByText('正在建立文件索引…')).toBeNull();
+  });
+
+  it('ipc.task.search 失败 → 加载态收敛且编辑器不崩', async () => {
+    mockApi.task.search.mockRejectedValueOnce(new Error('sqlite busy'));
+    sessionState.mentionTrigger = { kind: 'task', tick: 1 };
+    sessionState.mentionScope = 'task';
+    const { rerender } = render(<MentionInput />);
+    rerender(<MentionInput />);
+
+    await waitFor(() => expect(screen.queryByText('正在搜索任务…')).toBeNull());
+    expect(screen.getByText('暂无可引用的任务')).toBeInTheDocument();
+    expect(editor()).toHaveAttribute('contenteditable', 'true');
+  });
+});
+
+// === 会话按钮 Bug 修复 + 全组统一模糊跳词与截断提示（spec §4.5.1）===
+describe('MentionInput 会话按钮过滤修复与全组模糊跳词', () => {
+  it('会话按钮 Bug 修复：scope-search 支持跳词与无序多词过滤（原误用 query 导致完全失效）', async () => {
+    sessionState.activeSessionId = 'sess-cur';
+    sessionState.sessions = [
+      { id: 'sess-cur', title: '当前采购订单会话' } as SessionSummary,
+      { id: 'sess-1', title: 'ERP 采购订单列表页开发' } as SessionSummary,
+      { id: 'sess-2', title: '销售报表导出讨论' } as SessionSummary,
+      { id: 'sess-3', title: '订单模块开发规范梳理' } as SessionSummary,
+    ];
+    sessionState.mentionTrigger = { kind: 'session', tick: 1 };
+    sessionState.mentionScope = 'session';
+    const { rerender } = render(<MentionInput />);
+    rerender(<MentionInput />);
+
+    const input = (await screen.findByTestId('scope-search')) as HTMLInputElement;
+    // 无序多词：「开发 订单」命中两条并排除当前会话与销售报表
+    fireEvent.change(input, { target: { value: '开发 订单' } });
+    expect(screen.getByText('ERP 采购订单列表页开发')).toBeInTheDocument();
+    expect(screen.getByText('订单模块开发规范梳理')).toBeInTheDocument();
+    expect(screen.queryByText('销售报表导出讨论')).toBeNull();
+    expect(screen.queryByText('当前采购订单会话')).toBeNull();
+
+    // 跳词：「采单发」命中「ERP 采购订单列表页开发」
+    fireEvent.change(input, { target: { value: '采单发' } });
+    expect(screen.getByText('ERP 采购订单列表页开发')).toBeInTheDocument();
+    expect(screen.queryByText('订单模块开发规范梳理')).toBeNull();
+  });
+
+  it('Agent 组：跳词模糊 + 截断提示 + 保持插件停用成员不出现', () => {
+    sessionState.members = [
+      ...Array.from({ length: 12 }, (_, i) =>
+        makeMember({ instanceId: `inst-${i}`, agentName: `后端订单助手${i}`, lastRunning: true }),
+      ),
+      makeMember({
+        instanceId: 'inst-disabled',
+        agentName: '后端订单停用助手',
+        lastRunning: true,
+        unavailableReason: 'plugin_disabled',
+      }),
+    ];
+    render(<MentionInput />);
+    // 手动 @ 跳词「后单助」命中全部 12 个可用成员，手动截 10 条 → 底部提示还有 2 条
+    typeInEditor(editor(), '@后单助');
+    expect(screen.getByText('后端订单助手0')).toBeInTheDocument();
+    expect(screen.queryByText('后端订单停用助手')).toBeNull();
+    expect(screen.getByText('还有 2 条匹配，继续输入可缩小范围')).toBeInTheDocument();
+  });
+
+  it('技能组（/ 与技能按钮）：builtin 与自定义技能跳词/多词命中 + 截断提示 + 停用插件技能不出现', async () => {
+    mockApi.resource.list.mockResolvedValue([
+      makeSkillResource({ slug: 'skill-creator', name: '技能编写助手', source: 'builtin' }),
+      makeSkillResource({ slug: 'erp-order-check', name: 'ERP 订单审批规范', source: 'custom' }),
+      makeSkillResource({
+        slug: 'disabled-skill',
+        name: '技能编写停用版',
+        source: 'plugin',
+        pluginDisabled: true,
+      } as Partial<ResourceItem> & { slug: string }),
+      ...Array.from({ length: 9 }, (_, i) =>
+        makeSkillResource({ slug: `extra-skill-${i}`, name: `技能模板${i}`, source: 'custom' }),
+      ),
+    ]);
+    render(<MentionInput />);
+    const el = editor();
+
+    // 手动 / 跳词「技能写」命中 builtin 技能「技能编写助手」，不显示停用插件技能
+    typeInEditor(el, '/技能写');
+    expect(await screen.findByText('技能编写助手')).toBeInTheDocument();
+    expect(screen.queryByText('技能编写停用版')).toBeNull();
+    expect(screen.queryByText('ERP 订单审批规范')).toBeNull();
+
+    // 手动 / 命中 10 条「技能*」，截 8 条 → 展示「还有 2 条匹配，继续输入可缩小范围」
+    typeInEditor(el, '/技能');
+    expect(await screen.findByText('还有 2 条匹配，继续输入可缩小范围')).toBeInTheDocument();
+  });
+
+  it('命令组（/）：跳词命中命令名，子串命中描述', async () => {
+    mockApi.session.listCommands.mockResolvedValue([
+      { name: 'compact', description: '压缩会话历史，释放上下文窗口' },
+      { name: 'clear', description: '清空当前上下文' },
+    ]);
+    render(<MentionInput />);
+    const el = editor();
+
+    // 跳词 'cmpt' → 命中 compact
+    typeInEditor(el, '/cmpt');
+    expect(await screen.findByText('/compact')).toBeInTheDocument();
+    expect(screen.queryByText('/clear')).toBeNull();
+
+    // 描述子串 '窗口' → 命中 compact
+    typeInEditor(el, '/窗口');
+    expect(screen.getByText('/compact')).toBeInTheDocument();
+    expect(screen.queryByText('/clear')).toBeNull();
+  });
+
+  it('文件组截断提示：!truncated 且 totalMatched > displayed 展示「还有 N 条匹配」；truncated=true 仅显上限警告', async () => {
+    mockApi.file.searchNames.mockResolvedValueOnce({
+      hits: [
+        { path: 'backend/erp-order/OrderService.java', isDirectory: false },
+        { path: 'backend/erp-order/OrderServiceTest.java', isDirectory: false },
+      ],
+      truncated: false,
+      totalMatched: 7,
+    });
+    render(<MentionInput />);
+    typeInEditor(editor(), '@be/ordsvc');
+    expect(await screen.findByText('backend/erp-order/OrderService.java')).toBeInTheDocument();
+    expect(screen.getByText('还有 5 条匹配，继续输入可缩小范围')).toBeInTheDocument();
+    expect(screen.queryByText(/扫描已达上限/)).toBeNull();
+
+    // truncated=true 时只展示警告行，不重复展示「还有 N 条匹配」
+    mockApi.file.searchNames.mockResolvedValueOnce({
+      hits: [{ path: 'backend/erp-order/OrderService.java', isDirectory: false }],
+      truncated: true,
+      totalMatched: 99,
+    });
+    typeInEditor(editor(), '@ord');
+    await waitFor(() => expect(screen.getByText(/扫描已达上限/)).toBeInTheDocument());
+    expect(screen.queryByText(/还有 \d+ 条匹配/)).toBeNull();
   });
 });
 

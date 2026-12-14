@@ -44,6 +44,10 @@ vi.mock('../../src/main/workspace/crud', () => ({
 }));
 
 import * as assetModule from '../../src/main/files/asset-ipc';
+import {
+  getFileIndexManager,
+  __resetFileIndexManagerForTest,
+} from '../../src/main/files/index/file-index-manager';
 
 const tmpRoot = path.join(os.tmpdir(), `ap-asset-ipc-${process.pid}-${Date.now()}`);
 
@@ -72,10 +76,13 @@ beforeAll(() => {
   });
 });
 
-afterAll(() => {
+afterAll(async () => {
   assetModule.setAssetDeps({});
+  await __resetFileIndexManagerForTest();
   fs.rmSync(tmpRoot, { recursive: true, force: true });
 });
+
+let notifyMutatedSpy: ReturnType<typeof vi.spyOn>;
 
 beforeEach(() => {
   // 每个用例前清空 assets / imports 目录，确保去重、重名后缀等用例相互隔离
@@ -87,6 +94,8 @@ beforeEach(() => {
   if (fs.existsSync(importsDir)) {
     fs.rmSync(importsDir, { recursive: true, force: true });
   }
+  notifyMutatedSpy?.mockRestore();
+  notifyMutatedSpy = vi.spyOn(getFileIndexManager(), 'notifyMutated');
 });
 
 describe('asset:saveImage 单元（实时 fs）', () => {
@@ -350,5 +359,28 @@ describe('asset:importFile IPC 注册', () => {
       'handoff.txt',
     )) as { path: string };
     expect(result.path).toBe('imports/handoff.txt');
+  });
+});
+
+describe('asset:importFile 文件索引即时通知联动', () => {
+  const DOC = Buffer.from('导入索引联动内容');
+
+  it('importFile 成功后通知 FileIndexManager.notifyMutated(wsId, [targetRel])（含重名后缀）', async () => {
+    const r1 = await assetModule.importFile(wsId, new Uint8Array(DOC), '需求文档 v2.md');
+    expect(notifyMutatedSpy).toHaveBeenCalledTimes(1);
+    expect(notifyMutatedSpy).toHaveBeenCalledWith(wsId, [r1.path]);
+
+    notifyMutatedSpy.mockClear();
+    const r2 = await assetModule.importFile(wsId, new Uint8Array(DOC), '需求文档 v2.md');
+    expect(r2.path).toBe('imports/需求文档 v2 (1).md');
+    expect(notifyMutatedSpy).toHaveBeenCalledTimes(1);
+    expect(notifyMutatedSpy).toHaveBeenCalledWith(wsId, ['imports/需求文档 v2 (1).md']);
+  });
+
+  it('importFile 失败或 saveImage（.momo/assets）不触发 notifyMutated', async () => {
+    await expect(assetModule.importFile(wsId, new Uint8Array(DOC), '..')).rejects.toThrow();
+    await expect(assetModule.importFile('missing-ws', new Uint8Array(DOC), 'a.txt')).rejects.toThrow();
+    await assetModule.saveImage(wsId, new Uint8Array(PNG_1X1), 'png');
+    expect(notifyMutatedSpy).not.toHaveBeenCalled();
   });
 });

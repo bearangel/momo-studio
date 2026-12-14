@@ -78,6 +78,9 @@ const b = vi.hoisted(() => ({
   })),
   initRealViewFactory: vi.fn(),
   closeFileIoForQuit: vi.fn(),
+  fileIndexActivateWorkspace: vi.fn(),
+  fileIndexShutdown: vi.fn(async (): Promise<void> => undefined),
+  fileIndexForceKill: vi.fn(),
   sweepTaggedOrphans: vi.fn((): { scanned: number; killed: number } => ({ scanned: 0, killed: 0 })),
   winEngine: vi.fn((): { sweep: (reason: 'quit' | 'boot') => Promise<unknown> } | null => null),
   stopAllPluginServices: vi.fn(async (): Promise<void> => undefined),
@@ -134,6 +137,13 @@ vi.mock('../src/main/browser/view-factory', () => ({
 vi.mock('../src/main/browser/protocol', () => ({ BROWSER_SHOT_SCHEME: 'browser-shot' }));
 vi.mock('../src/main/files/file-io', () => ({
   closeFileIoForQuit: b.closeFileIoForQuit,
+}));
+vi.mock('../src/main/files/index/file-index-manager', () => ({
+  getFileIndexManager: () => ({
+    activateWorkspace: b.fileIndexActivateWorkspace,
+    shutdown: b.fileIndexShutdown,
+    forceKill: b.fileIndexForceKill,
+  }),
 }));
 vi.mock('../src/main/sandbox/process-registry', () => ({
   sweepTaggedOrphans: b.sweepTaggedOrphans,
@@ -203,6 +213,9 @@ beforeEach(() => {
   h.appMock.whenReady.mockReturnValue(new Promise<void>(() => {}));
   b.winEngine.mockReturnValue(null);
   b.stopAllPluginServices.mockResolvedValue(undefined);
+  b.fileIndexShutdown.mockResolvedValue(undefined);
+  b.fileIndexForceKill.mockImplementation(() => undefined);
+  b.closeFileIoForQuit.mockImplementation(() => undefined);
 });
 
 afterEach(() => {
@@ -405,7 +418,31 @@ describe('before-quit 退出序列接线（设计 §5.7）', () => {
     expect(fakeSweep).toHaveBeenCalledTimes(2);
     expect(fakeSweep).toHaveBeenNthCalledWith(1, 'quit');
     expect(fakeSweep).toHaveBeenNthCalledWith(2, 'quit');
+    expect(b.fileIndexShutdown).toHaveBeenCalledWith(1000);
     expect(b.closeFileIoForQuit).not.toHaveBeenCalled();
     expect(h.appMock.exit).not.toHaveBeenCalled();
+  });
+
+  it('文件索引退出接线（Review Focus #5）：正常退出调 shutdown(1000) 先于 quit；超时先 forceKill 再 closeFileIoForQuit', async () => {
+    vi.useFakeTimers();
+    const order: string[] = [];
+    b.fileIndexShutdown.mockReturnValue(new Promise<void>(() => {})); // 模拟 worker 卡死
+    b.fileIndexForceKill.mockImplementation(() => {
+      order.push('forceKill');
+    });
+    b.closeFileIoForQuit.mockImplementation(() => {
+      order.push('closeFileIoForQuit');
+    });
+    h.appMock.exit.mockImplementation(() => {
+      order.push('app.exit');
+    });
+
+    await loadMain();
+    getBeforeQuitCb()({ preventDefault: vi.fn() });
+    await vi.advanceTimersByTimeAsync(1200);
+
+    expect(b.fileIndexShutdown).toHaveBeenCalledWith(1000);
+    expect(order).toEqual(['forceKill', 'closeFileIoForQuit', 'app.exit']);
+    expect(h.appMock.quit).not.toHaveBeenCalled();
   });
 });

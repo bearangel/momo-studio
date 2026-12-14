@@ -23,6 +23,7 @@ import { ipc } from '../../ipc/client';
 import type { GroupRow, RecurrenceArchiveGroup, TaskRow, TaskStatus } from '../../ipc/types';
 import { taskStatusStyle } from '../../lib/task-status';
 import { boardOrigins } from '../../lib/board';
+import { scoreRecordMatch } from '../../lib/fuzzy-match';
 import { useTaskStore } from '../../stores/task.store';
 import { Dialog } from '../ui/Dialog';
 import { Button } from '../ui/Button';
@@ -101,8 +102,14 @@ export function ArchivePanel({ open, onClose, workspaceId }: ArchivePanelProps) 
 
   const rowPass = useCallback(
     (t: TaskRow): boolean => {
-      const q = search.trim().toLowerCase();
-      if (q !== '' && !t.title.toLowerCase().includes(q) && !t.id.toLowerCase().includes(q)) {
+      const q = search.trim();
+      if (
+        q !== '' &&
+        scoreRecordMatch(q, [
+          { text: t.id, weight: 3, mode: 'fuzzy' },
+          { text: t.title, weight: 2, mode: 'fuzzy' },
+        ]) === null
+      ) {
         return false;
       }
       if (groupFilter !== 'all' && (t.groupId ?? '') !== groupFilter) return false;
@@ -122,11 +129,17 @@ export function ArchivePanel({ open, onClose, workspaceId }: ArchivePanelProps) 
     [rows, chainRootSet, chainKeyOf, rowPass],
   );
 
-  /** 聚合组过滤：搜索按标题/链根；组/状态过滤 = 组内任一实例命中 */
+  /** 聚合组过滤：搜索按标题/链根模糊打分；组/状态过滤 = 组内任一实例命中 */
   const filteredRecGroups = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = search.trim();
     return recGroups.filter((g) => {
-      if (q !== '' && !g.title.toLowerCase().includes(q) && !g.chainRoot.toLowerCase().includes(q)) {
+      if (
+        q !== '' &&
+        scoreRecordMatch(q, [
+          { text: g.chainRoot, weight: 3, mode: 'fuzzy' },
+          { text: g.title, weight: 2, mode: 'fuzzy' },
+        ]) === null
+      ) {
         return false;
       }
       if (groupFilter !== 'all' || statusFilter !== 'all') {

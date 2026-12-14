@@ -57,12 +57,15 @@ import type {
   MessageContext,
   SkillContextItem,
   FileContextItem,
+  FolderContextItem,
   ImageContextItem,
   SessionContextItem,
 } from '../../../../renderer/src/ipc/types';
 
 /** 单条消息图片上限（spec 2026-09-26 §6：renderer 拦截 + sanitize 双层防线） */
 const MAX_CONTEXT_IMAGES = 6;
+/** 单条消息文件夹引用上限（spec 2026-12-13 §4.4.2，与 context-expander.ts 对齐） */
+const MAX_CONTEXT_FOLDERS = 10;
 
 /**
  * IPC 载荷清洗（v2.11；I5 升级为元素级）：session:send 第 4 参 context 在
@@ -72,6 +75,9 @@ const MAX_CONTEXT_IMAGES = 6;
  * 外层形状非法（非对象 / 缺字段 / 非数组）整体降级 undefined（无上下文发送），
  * 不拒整条消息。
  *
+ * folders（文件夹引用 spec 2026-12-13 §4.4.2，可选字段）：元素级过滤 + 剥除
+ * 首尾空白与尾 `/`（过滤空串与 `.`）+ 上限 10；非数组 → 字段剔除为缺省。
+ *
  * images（多模态 Task 5，可选字段）：元素级过滤（path 非空 string + w/h 正整数）
  * + 数组上限 6；非数组 → 字段剔除为缺省（旧客户端形状零变化）。
  *
@@ -80,7 +86,13 @@ const MAX_CONTEXT_IMAGES = 6;
  */
 export function sanitizeMessageContext(v: unknown): MessageContext | undefined {
   if (typeof v !== 'object' || v === null) return undefined;
-  const c = v as { skills?: unknown; files?: unknown; images?: unknown; sessions?: unknown };
+  const c = v as {
+    skills?: unknown;
+    files?: unknown;
+    folders?: unknown;
+    images?: unknown;
+    sessions?: unknown;
+  };
   if (!Array.isArray(c.skills) || !Array.isArray(c.files)) return undefined;
   const skills = c.skills.filter(
     (s): s is SkillContextItem =>
@@ -93,6 +105,21 @@ export function sanitizeMessageContext(v: unknown): MessageContext | undefined {
     (f): f is FileContextItem =>
       typeof f === 'object' && f !== null && typeof (f as FileContextItem).path === 'string',
   );
+  const folders: FolderContextItem[] | undefined = Array.isArray(c.folders)
+    ? (() => {
+        const sanitized: FolderContextItem[] = [];
+        for (const item of c.folders) {
+          if (typeof item !== 'object' || item === null) continue;
+          const rawPath = (item as { path?: unknown }).path;
+          if (typeof rawPath !== 'string') continue;
+          const normalized = rawPath.trim().replace(/\/+$/, '');
+          if (normalized === '' || normalized === '.') continue;
+          sanitized.push({ path: normalized });
+          if (sanitized.length >= MAX_CONTEXT_FOLDERS) break;
+        }
+        return sanitized;
+      })()
+    : undefined;
   const images = Array.isArray(c.images)
     ? c.images
         .filter(
@@ -121,12 +148,13 @@ export function sanitizeMessageContext(v: unknown): MessageContext | undefined {
       )
     : undefined;
   // spread 保留外层未知字段（透传宽容：未来扩展字段不因清洗被剥掉）；
-  // images / sessions 单独处理——非数组时剔除字段（spread 会把垃圾形状原样透传）
-  const { images: _rawImages, sessions: _rawSessions, ...rest } = c;
+  // folders / images / sessions 单独处理——非数组时剔除字段（spread 会把垃圾形状原样透传）
+  const { folders: _rawFolders, images: _rawImages, sessions: _rawSessions, ...rest } = c;
   return {
     ...rest,
     skills,
     files,
+    ...(folders !== undefined ? { folders } : {}),
     ...(images !== undefined ? { images } : {}),
     ...(sessions !== undefined ? { sessions } : {}),
   };
