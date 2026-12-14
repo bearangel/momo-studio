@@ -42,7 +42,11 @@ import {
   filterPluginToolRefsByGrant,
   hasPluginHooks,
 } from '../plugin/assembly';
-import { getProvider, type ModelProvider } from './provider-crud';
+import {
+  getProvider,
+  resolveStreamIdleTimeoutMsOverride,
+  type ModelProvider,
+} from './provider-crud';
 import { resolveAgentModelRef } from './agent-model-ref';
 // 拉起总闸（2026-12-05 插件总闸覆盖插件智能体）：插件自带的智能体在所属插件停用的
 // 工作空间里装配不出 AGENT_CONFIG——叶子模块，只依赖 plugin/registry 与 storage/db。
@@ -461,6 +465,9 @@ export async function buildSpawnOpts(input: BuildSpawnOptsInput): Promise<AgentR
   // 单一真相源（防换模型竞态，§8）
   const vision = resolveVisionCapability(provider.id, def.modelName);
 
+  // 流空闲超时（spec 2026-12-14 §5.1）：主进程单点解析（0=不限制，30–3600s→毫秒，null/脏值→undefined 回落 600s）
+  const streamIdleTimeoutMs = resolveStreamIdleTimeoutMsOverride(provider.streamIdleTimeoutSec);
+
   // 会话快照：dispatch 注入条件 + subAgents（spec §4.7；spawn 时点定型）。
   // 团队作用域（2026-12-01 设计 §5.2）：快照按会话团队归属过滤——缺省 null
   // 只看无团会话，基础作用域行为与既有完全一致
@@ -590,5 +597,7 @@ export async function buildSpawnOpts(input: BuildSpawnOptsInput): Promise<AgentR
     // 惰性取用（顶层 import 会让 12 个无 electron mock 的 buildSpawnOpts 测试
     // 拿到 undefined app；主进程真实调用时 API 齐备）
     userDataDir: loadElectronApis().app?.getPath('userData'),
+    // 流空闲超时覆盖（spec 2026-12-14 §5.1）：仅覆盖值（含 0）时挂键，缺省不附多余字段以保旧 wire 形态
+    ...(streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs } : {}),
   };
 }

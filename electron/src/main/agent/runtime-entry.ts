@@ -1191,13 +1191,22 @@ export async function runChatLoop(
   // 供应商预设：思维配置随 AGENT_CONFIG 定型（缺省 = 不发参数）；
   // P0-3：outputTokens 透传为 LLM max_tokens（model-catalog 单点配置，
   // 0=未知不透传——OpenAI 沿用模型默认，Anthropic 回退内置缺省）；
-  // B1：官方 reasoning 模型参数名分流（max_completion_tokens）。
+  // B1：官方 reasoning 模型参数名分流（max_completion_tokens）；
+  // 2026-12-14：供应商流空闲超时覆盖（含 0=不限制，缺省不附键）。
   // 全部缺省时保持 undefined 第三参（P3 接线锁锁定的旧 wire 形态）
-  const llmOpts: { thinking?: ThinkingRequest; maxTokens?: number; maxTokensParam?: 'max_completion_tokens' } = {
+  const llmOpts: {
+    thinking?: ThinkingRequest;
+    maxTokens?: number;
+    maxTokensParam?: 'max_completion_tokens';
+    streamIdleTimeoutMs?: number;
+  } = {
     ...(config.thinking ? { thinking: config.thinking } : {}),
     ...(config.outputTokens > 0 ? { maxTokens: config.outputTokens } : {}),
     ...(config.modelMaxTokensParam === 'max_completion_tokens'
       ? { maxTokensParam: 'max_completion_tokens' as const }
+      : {}),
+    ...(config.streamIdleTimeoutMs !== undefined
+      ? { streamIdleTimeoutMs: config.streamIdleTimeoutMs }
       : {}),
   };
   const llm = createLLMProvider(
