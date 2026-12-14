@@ -21,8 +21,10 @@ import type {
   PendingDispatchState,
   SessionMemberInfo,
   SessionSummary,
+  Team,
   WorkspaceAgentMember,
 } from '../ipc/types';
+import { loadLauncherPrefs } from '../lib/session-launcher-prefs';
 
 const MOCK_SESSIONS_A: SessionSummary[] = [
   { id: 'sess-a1', workspaceId: 'ws-a', title: 'A 会话 1', titleAuto: false, kind: 'chat', lastMessageAt: null, members: [], pinnedAt: null, groupId: null, groupName: null, sessionType: null, delegationRole: null, readOnly: false, taskId: null, teamId: null, teamName: null },
@@ -134,6 +136,7 @@ const mockApi = {
     get: vi.fn(),
     createQuick: vi.fn(),
     createCollab: vi.fn(),
+    updateTarget: vi.fn(),
     moveToGroup: vi.fn(),
     rename: vi.fn(),
     delete: vi.fn(),
@@ -151,9 +154,12 @@ const mockApi = {
     onPendingDispatch: vi.fn().mockReturnValue(() => {}),
     pendingDispatches: vi.fn().mockResolvedValue([]),
   },
-  // 插件总闸（Task 14）：session:listChanged → 重拉当前工作空间的 agent 成员（agent.store.loadMembers）
+  // 插件总闸（Task 14 & I-1）：session:listChanged → 重拉当前工作空间的 agent 成员与团队
   agent: {
     listMembers: vi.fn(),
+  },
+  team: {
+    list: vi.fn(),
   },
 };
 
@@ -215,12 +221,15 @@ beforeEach(() => {
   mockApi.session.moveToGroup.mockResolvedValue(undefined);
   mockApi.session.createCollab.mockReset();
   mockApi.session.createCollab.mockResolvedValue(MOCK_COLLAB_SESSION);
+  mockApi.session.updateTarget.mockReset();
   // 订阅 mock 只清调用记录（保留返回值实现），保证 toHaveBeenCalledTimes 按用例计数
   mockApi.session.onMessage.mockClear();
   mockApi.session.onMessageEventBatch.mockClear();
   mockApi.agent.listMembers.mockReset();
   mockApi.agent.listMembers.mockResolvedValue([]);
-  useAgentStore.setState({ members: [], loading: false, error: null });
+  mockApi.team.list.mockReset();
+  mockApi.team.list.mockResolvedValue([]);
+  useAgentStore.setState({ members: [], teams: [], loading: false, error: null });
 });
 
 describe('session.store', () => {
@@ -837,6 +846,17 @@ describe('session.store — session:listChanged 重拉成员（插件总闸 R10�
   it('有激活会话 + 有当前工作空间 → 列表照常重拉，并重拉当前会话成员与当前工作空间的 agent 成员', async () => {
     const freshSessionMembers = [mkUnavailableMember('inst-nav', '导航员')];
     const freshAgentMembers = [mkAgentMember('inst-nav', '导航员', true), mkAgentMember('inst-coder', '程序员')];
+    const freshTeams: Team[] = [
+      {
+        id: 'team-1',
+        workspaceId: 'ws-a',
+        name: '研发攻坚队',
+        iconEmoji: '🚀',
+        leaderInstanceId: 'inst-coder',
+        members: freshAgentMembers,
+        createdAt: '2026-12-14T00:00:00.000Z',
+      },
+    ];
     // 界面还停在插件停用之前拉到的成员上（全部可用）
     useSessionStore.setState({
       currentWorkspaceId: 'ws-a',
@@ -846,19 +866,25 @@ describe('session.store — session:listChanged 重拉成员（插件总闸 R10�
       activeSessionReadOnly: false,
       activeSessionReadOnlyReason: 'empty',
     });
-    useAgentStore.setState({ members: [mkAgentMember('inst-nav', '导航员'), mkAgentMember('inst-coder', '程序员')] });
+    useAgentStore.setState({
+      members: [mkAgentMember('inst-nav', '导航员'), mkAgentMember('inst-coder', '程序员')],
+      teams: [],
+    });
     mockApi.session.get.mockResolvedValue({ session: {}, members: freshSessionMembers });
     mockApi.agent.listMembers.mockResolvedValue(freshAgentMembers);
+    mockApi.team.list.mockResolvedValue(freshTeams);
 
     const off = subscribeSessionChannels();
     latestListChangedCallback()();
-    // 两路重拉各自落地（mock 被调用之后状态要到下一个 tick 才写进 store——等状态本身）
+    // 三路重拉各自落地（mock 被调用之后状态要到下一个 tick 才写进 store——等状态本身）
     await vi.waitFor(() => {
       expect(useSessionStore.getState().members).toEqual(freshSessionMembers);
       expect(useAgentStore.getState().members).toEqual(freshAgentMembers);
+      expect(useAgentStore.getState().teams).toEqual(freshTeams);
     });
     expect(mockApi.session.get).toHaveBeenCalledWith('sess-a1');
     expect(mockApi.agent.listMembers).toHaveBeenCalledWith('ws-a');
+    expect(mockApi.team.list).toHaveBeenCalledWith('ws-a');
 
     // 会话成员：不可用标记到位 → 只读态与原因跟着变
     expect(useSessionStore.getState().activeSessionReadOnly).toBe(true);
@@ -891,6 +917,7 @@ describe('session.store — session:listChanged 重拉成员（插件总闸 R10�
       expect(useSessionStore.getState().members).toEqual(MOCK_MEMBERS);
     });
     expect(mockApi.agent.listMembers).not.toHaveBeenCalled();
+    expect(mockApi.team.list).not.toHaveBeenCalled();
     expect(mockApi.session.list).not.toHaveBeenCalled();
     off();
   });
@@ -2027,5 +2054,213 @@ describe('session.store — D10 流活跃与已读位', () => {
     useSessionStore.setState({ activeSessionId: 'sess-r' });
     useSessionStore.getState().receiveMessage(mk('m2', 'other', 23456, 'sess-other'));
     expect(useSessionStore.getState().readSeqMap['sess-other']).toBeUndefined();
+  });
+});
+
+// ═══ 统一发起器联动：最近使用写入、空会话换目标、用相同成员新开会话（spec 2026-12-14 §3.4 / §4.2 / §4.4） ═══
+describe('session.store — 最近使用、updateSessionTarget 与 cloneSessionWithSameMembers', () => {
+  beforeEach(() => {
+    window.localStorage.clear();
+  });
+
+  it('createCollabSession 成功写入 recordRecentPreset；createQuickSession 不写最近使用（spec §4.4 裁定）', async () => {
+    await useSessionStore.getState().loadSessions('ws-a');
+
+    // ⚡ 快速会话不记录到最近使用
+    const quickOk = await useSessionStore.getState().createQuickSession('ws-a');
+    expect(quickOk).toBe(true);
+    expect(loadLauncherPrefs('ws-a').recent).toEqual([]);
+
+    // 协作会话记录到最近使用
+    const collabOk = await useSessionStore.getState().createCollabSession('ws-a', undefined, {
+      type: 'agent',
+      instanceId: 'inst-1',
+    });
+    expect(collabOk).toBe(true);
+    expect(loadLauncherPrefs('ws-a').recent.map((r) => r.key)).toEqual(['agent:inst-1']);
+  });
+
+  it('updateSessionTarget 成功覆写 sessions 对应行、同步刷新 members 与只读态并写最近使用', async () => {
+    const newMembers: SessionMemberInfo[] = [
+      { instanceId: 'inst-2', agentName: '架构师', iconEmoji: '🏗️', lastRunning: true, isLeader: true },
+      { instanceId: 'inst-3', agentName: '前端开发', iconEmoji: '🎨', lastRunning: true, isLeader: false },
+    ];
+    const origSession = mkSessionSummary('sess-a1', []);
+    const updatedSession: SessionSummary = {
+      ...origSession,
+      sessionType: 'collab',
+      teamId: 'team-1',
+      teamName: '研发团',
+      members: newMembers,
+    };
+
+    useSessionStore.setState({
+      currentWorkspaceId: 'ws-a',
+      sessions: [origSession, mkSessionSummary('sess-a2', [...MOCK_MEMBERS])],
+      activeSessionId: 'sess-a1',
+      members: [],
+      activeSessionReadOnly: true,
+      activeSessionReadOnlyReason: 'empty',
+    });
+    mockApi.session.updateTarget.mockResolvedValueOnce(updatedSession);
+
+    const ok = await useSessionStore
+      .getState()
+      .updateSessionTarget('sess-a1', { type: 'team', teamId: 'team-1' });
+
+    expect(ok).toBe(true);
+    expect(mockApi.session.updateTarget).toHaveBeenCalledWith('sess-a1', {
+      type: 'team',
+      teamId: 'team-1',
+    });
+    const st = useSessionStore.getState();
+    expect(st.sessions.find((s) => s.id === 'sess-a1')).toEqual(updatedSession);
+    expect(st.members).toEqual(newMembers);
+    expect(st.activeSessionReadOnly).toBe(false);
+    expect(st.activeSessionReadOnlyReason).toBe('unavailable');
+    expect(loadLauncherPrefs('ws-a').recent.map((r) => r.key)).toEqual(['team:team-1']);
+  });
+
+  it('updateSessionTarget 失败写 error 返回 false，不修改 sessions 或最近使用', async () => {
+    const origSession = mkSessionSummary('sess-a1', [...MOCK_MEMBERS]);
+    useSessionStore.setState({
+      currentWorkspaceId: 'ws-a',
+      sessions: [origSession],
+      activeSessionId: 'sess-a1',
+      members: [...MOCK_MEMBERS],
+    });
+    mockApi.session.updateTarget.mockRejectedValueOnce(new Error('已有消息的会话不支持更换成员'));
+
+    const ok = await useSessionStore
+      .getState()
+      .updateSessionTarget('sess-a1', { type: 'agent', instanceId: 'inst-2' });
+
+    expect(ok).toBe(false);
+    expect(useSessionStore.getState().error).toBe('已有消息的会话不支持更换成员');
+    expect(useSessionStore.getState().sessions[0]).toEqual(origSession);
+    expect(loadLauncherPrefs('ws-a').recent).toEqual([]);
+  });
+
+  it('cloneSessionWithSameMembers 校验失败写 error 且不调 IPC', async () => {
+    const disabledLeader = mkAgentMember('inst-1', '停用队长', true);
+    const okMember = mkAgentMember('inst-2', '可用队员', false);
+    const session: SessionSummary = {
+      ...mkSessionSummary('sess-old', [
+        { ...mkUnavailableMember('inst-1', '停用队长'), isLeader: true },
+        { instanceId: 'inst-2', agentName: '可用队员', iconEmoji: '🤖', lastRunning: true, isLeader: false },
+      ]),
+      groupId: 'grp-1',
+    };
+
+    const ok = await useSessionStore
+      .getState()
+      .cloneSessionWithSameMembers(session, [disabledLeader, okMember], []);
+
+    expect(ok).toBe(false);
+    expect(useSessionStore.getState().error).toBeTruthy();
+    expect(mockApi.session.createCollab).not.toHaveBeenCalled();
+  });
+
+  it('cloneSessionWithSameMembers 成功调用 createCollabSession 并透传原 groupId', async () => {
+    await useSessionStore.getState().loadSessions('ws-a');
+    const leader = mkAgentMember('inst-1', '队长', false);
+    const mate = mkAgentMember('inst-2', '队员', false);
+    const team: Team = {
+      id: 'team-1',
+      workspaceId: 'ws-a',
+      name: '研发团',
+      iconEmoji: '🚀',
+      leaderInstanceId: 'inst-1',
+      members: [leader, mate],
+      createdAt: '2026-12-14T00:00:00.000Z',
+    };
+    const orig: SessionSummary = {
+      ...mkSessionSummary('sess-old', []),
+      teamId: 'team-1',
+      teamName: '研发团',
+      groupId: 'grp-9',
+    };
+
+    const ok = await useSessionStore
+      .getState()
+      .cloneSessionWithSameMembers(orig, [leader, mate], [team]);
+
+    expect(ok).toBe(true);
+    expect(mockApi.session.createCollab).toHaveBeenCalledWith('ws-a', undefined, {
+      type: 'team',
+      teamId: 'team-1',
+    });
+    expect(mockApi.session.moveToGroup).toHaveBeenCalledWith('sess-collab', 'grp-9');
+    expect(loadLauncherPrefs('ws-a').recent.map((r) => r.key)).toEqual(['team:team-1']);
+  });
+
+  it('updateSessionTarget 更新非激活会话时仅覆写列表行，不覆盖当前激活会话的 members', async () => {
+    const newMembers: SessionMemberInfo[] = [
+      { instanceId: 'inst-9', agentName: '新智体', iconEmoji: '⚡', lastRunning: true, isLeader: true },
+    ];
+    const updatedOther = mkSessionSummary('sess-a2', newMembers);
+    useSessionStore.setState({
+      currentWorkspaceId: 'ws-a',
+      sessions: [mkSessionSummary('sess-a1', [...MOCK_MEMBERS]), mkSessionSummary('sess-a2', [])],
+      activeSessionId: 'sess-a1',
+      members: [...MOCK_MEMBERS],
+    });
+    mockApi.session.updateTarget.mockResolvedValueOnce(updatedOther);
+
+    const ok = await useSessionStore
+      .getState()
+      .updateSessionTarget('sess-a2', { type: 'agent', instanceId: 'inst-9' });
+
+    expect(ok).toBe(true);
+    expect(useSessionStore.getState().sessions.find((s) => s.id === 'sess-a2')).toEqual(updatedOther);
+    expect(useSessionStore.getState().members).toEqual(MOCK_MEMBERS);
+  });
+
+  it('updateSessionTarget 在途期间切换工作空间时，不把旧工作空间会话塞进新工作空间列表，仍记录原工作空间最近使用（I-3）', async () => {
+    let resolveUpdate!: (s: SessionSummary) => void;
+    mockApi.session.updateTarget.mockReturnValueOnce(
+      new Promise<SessionSummary>((resolve) => {
+        resolveUpdate = resolve;
+      }),
+    );
+
+    const wsASession = mkSessionSummary('sess-a1', []);
+    const wsBSession: SessionSummary = {
+      ...mkSessionSummary('sess-b1', [...MOCK_MEMBERS]),
+      workspaceId: 'ws-b',
+    };
+
+    useSessionStore.setState({
+      currentWorkspaceId: 'ws-a',
+      sessions: [wsASession],
+      activeSessionId: 'sess-a1',
+      members: [],
+    });
+
+    const pending = useSessionStore
+      .getState()
+      .updateSessionTarget('sess-a1', { type: 'agent', instanceId: 'inst-2' });
+
+    // 请求在途期间切到 ws-b
+    useSessionStore.setState({
+      currentWorkspaceId: 'ws-b',
+      sessions: [wsBSession],
+      activeSessionId: 'sess-b1',
+      members: [...MOCK_MEMBERS],
+    });
+
+    resolveUpdate({
+      ...wsASession,
+      workspaceId: 'ws-a',
+      members: [{ instanceId: 'inst-2', agentName: '架构师', iconEmoji: '🏛️', lastRunning: true, isLeader: true }],
+    });
+
+    const ok = await pending;
+    expect(ok).toBe(true);
+    // 新工作空间列表与成员未被污染
+    expect(useSessionStore.getState().sessions).toEqual([wsBSession]);
+    expect(useSessionStore.getState().members).toEqual(MOCK_MEMBERS);
+    // 原工作空间的最近使用照常记录
+    expect(loadLauncherPrefs('ws-a').recent.map((r) => r.key)).toEqual(['agent:inst-2']);
   });
 });

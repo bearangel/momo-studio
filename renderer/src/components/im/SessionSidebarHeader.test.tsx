@@ -1,17 +1,17 @@
 // renderer/src/components/im/SessionSidebarHeader.test.tsx
 //
-// v25 Task 14：会话区头部双常驻按钮测试（spec §6.2/§7）。
-//   ⚡ 有默认 agent → 免弹窗直达 createQuickSession（IPC 收到 createQuick）；
-//   ⚡ 无默认 → 弹 DefaultAgentPickerDialog；选成员提交 → setDefaultAgent +
-//     createQuick 契约链闭合（T13 移交：onContinue 消费方自 catch）；
-//   ⚡ ws 无成员 → Picker 呈引导文案（去 Agent 管理添加）；
-//   store needsDefaultAgent（NO_DEFAULT_AGENT 错误态）→ 自动弹 Picker；
-//     取消后重进会话视图（组件重挂）不再重弹、再次触发仍然会弹（2026-12-06 D1）；
-//   👥 → CollabSessionDialog 挂载。
+// 侧边栏顶栏入口测试（spec 2026-12-14 §3.1，Task 5）：
+//   + 新建会话（带 ⌘N / Ctrl+N 平台键帽）→ 量取按钮锚点矩形调 openSessionLauncher；
+//   ⚡ 紧凑快捷按钮（动态 title 显示当前可用默认智能体名）：
+//     - 已设且可用 → title 含智能体名、免弹窗直达 createQuickSession（IPC 收到 createQuick）；
+//     - 未设或默认所属插件停用 → title 走兜底文案、弹 DefaultAgentPickerDialog；
+//     - ws 无成员 → Picker 呈引导文案（去 Agent 管理添加）；
+//     - store needsDefaultAgent（NO_DEFAULT_AGENT 错误态）→ 自动弹 Picker；
+//       取消后重进会话视图（组件重挂）不再重弹、再次触发仍然会弹（2026-12-06 D1）。
 //
-// Mock 策略（momo-test-rules 契约测试）：session/workspace/agent store 均为真实
+// Mock 策略（momo-test-rules 契约测试）：session/workspace/agent/ui store 均为真实
 // zustand 实例，弹窗组件为真实实现——只在 window.api（IPC 进程边界）mock，
-// 断言生产者真实产出被消费者原样消费（ws id / instanceId 透传）。
+// 断言生产者真实产出被消费者原样消费（ws id / instanceId / anchorRect 透传）。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
 import type {
@@ -26,6 +26,7 @@ const { SessionSidebarHeader } = await import('./SessionSidebarHeader');
 const { useSessionStore } = await import('../../stores/session.store');
 const { useWorkspaceStore } = await import('../../stores/workspace.store');
 const { useAgentStore } = await import('../../stores/agent.store');
+const { useUiStore } = await import('../../stores/ui.store');
 
 const WS_NO_DEFAULT: Workspace = {
   id: 'ws-1',
@@ -119,6 +120,9 @@ const MOCK_QUICK_SESSION: SessionSummary = {
 };
 
 const mockApi = {
+  system: {
+    getPlatform: vi.fn(),
+  },
   session: {
     list: vi.fn(),
     get: vi.fn(),
@@ -144,6 +148,7 @@ beforeEach(() => {
   // 合并进 jsdom 现有 window（整体替换会丢 document 导致 react-dom 崩溃）
   Object.assign(window, { api: mockApi });
 
+  mockApi.system.getPlatform.mockReturnValue('darwin');
   mockApi.session.list.mockResolvedValue([]);
   mockApi.session.get.mockResolvedValue({ session: {}, members: [QUICK_SESSION_MEMBER] });
   mockApi.session.getMessages.mockResolvedValue({ messages: [], eventsByMessage: {} });
@@ -156,6 +161,7 @@ beforeEach(() => {
 
   useSessionStore.getState().reset();
   useAgentStore.getState().reset();
+  useUiStore.getState().closeSessionLauncher();
   // Picker 标签解析走 definitions 映射（生产中由 Agent 管理加载）——注入后
   // memberLabel 才能显示 agent 名称而非回退 agentUserId
   useAgentStore.setState({ definitions: [DEF_1, DEF_2] });
@@ -297,37 +303,114 @@ describe('SessionSidebarHeader — ⚡ 快速会话入口', () => {
   it('onContinue 消费方自 catch：createQuickSession 抛错不产生未处理 rejection，弹窗已关闭', async () => {
     // T13 移交约定：Picker 不 await onContinue——消费方必须自行兜底自己的错误
     const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const origCreateQuick = useSessionStore.getState().createQuickSession;
     const rejectingCreateQuick = vi.fn().mockRejectedValue(new Error('boom'));
     useSessionStore.setState({ createQuickSession: rejectingCreateQuick });
-    activateWorkspace(WS_NO_DEFAULT);
-    render(<SessionSidebarHeader />);
+    try {
+      activateWorkspace(WS_NO_DEFAULT);
+      render(<SessionSidebarHeader />);
 
-    fireEvent.click(screen.getByLabelText('快速会话'));
-    await waitFor(() => expect(screen.getByText('选择默认会话智能体')).toBeInTheDocument());
-    fireEvent.click(screen.getByLabelText('编码助手'));
-    fireEvent.click(screen.getByText('设为默认并继续'));
+      fireEvent.click(screen.getByLabelText('快速会话'));
+      await waitFor(() => expect(screen.getByText('选择默认会话智能体')).toBeInTheDocument());
+      fireEvent.click(screen.getByLabelText('编码助手'));
+      fireEvent.click(screen.getByText('设为默认并继续'));
 
-    await waitFor(() => expect(rejectingCreateQuick).toHaveBeenCalledWith('ws-1'));
-    // 消费方先关弹窗再建会：Picker 不因消费方错误滞留/误显
-    await waitFor(() =>
-      expect(screen.queryByText('选择默认会话智能体')).not.toBeInTheDocument(),
-    );
-    consoleSpy.mockRestore();
+      await waitFor(() => expect(rejectingCreateQuick).toHaveBeenCalledWith('ws-1'));
+      // 消费方先关弹窗再建会：Picker 不因消费方错误滞留/误显
+      await waitFor(() =>
+        expect(screen.queryByText('选择默认会话智能体')).not.toBeInTheDocument(),
+      );
+    } finally {
+      useSessionStore.setState({ createQuickSession: origCreateQuick });
+      consoleSpy.mockRestore();
+    }
   });
 });
 
-describe('SessionSidebarHeader — 👥 协作会话入口', () => {
-  it('点击 👥 挂载 CollabSessionDialog（真实组件），取消后关闭', async () => {
+describe('SessionSidebarHeader — 顶栏布局、动态 title 与统一发起器入口（Task 5）', () => {
+  it('macOS 渲染「新建会话」主按钮（含 ⌘N 提示）与右侧紧凑「快速会话」图标按钮', () => {
+    mockApi.system.getPlatform.mockReturnValue('darwin');
+    activateWorkspace(WS_WITH_DEFAULT);
+    useAgentStore.setState({ members: [MEMBER_1, MEMBER_2] });
+    render(<SessionSidebarHeader />);
+
+    const newBtn = screen.getByRole('button', { name: '新建会话' });
+    expect(newBtn).toBeInTheDocument();
+    expect(screen.getByText('新建会话')).toBeInTheDocument();
+    expect(screen.getByText('⌘N')).toBeInTheDocument();
+    expect(screen.queryByText('Ctrl+N')).not.toBeInTheDocument();
+
+    const quickBtn = screen.getByRole('button', { name: '快速会话' });
+    expect(quickBtn).toBeInTheDocument();
+    // 紧凑图标按钮不含文字标签，且不再渲染旧「协作会话」按钮
+    expect(quickBtn.textContent?.trim()).toBe('');
+    expect(screen.queryByRole('button', { name: '协作会话' })).not.toBeInTheDocument();
+  });
+
+  it('Windows / Linux 平台键帽显示 Ctrl+N 而非 ⌘N', () => {
+    mockApi.system.getPlatform.mockReturnValue('win32');
     activateWorkspace(WS_WITH_DEFAULT);
     render(<SessionSidebarHeader />);
 
-    fireEvent.click(screen.getByLabelText('协作会话'));
+    expect(screen.getByText('Ctrl+N')).toBeInTheDocument();
+    expect(screen.queryByText('⌘N')).not.toBeInTheDocument();
+  });
 
-    await waitFor(() => expect(screen.getByText('创建协作会话')).toBeInTheDocument());
-    // 取消关闭
-    fireEvent.click(screen.getByText('取消'));
-    await waitFor(() =>
-      expect(screen.queryByText('创建协作会话')).not.toBeInTheDocument(),
+  it('默认智能体已设且可用时，⚡ 的 title 包含其名称并直达 createQuickSession', async () => {
+    activateWorkspace(WS_WITH_DEFAULT);
+    useAgentStore.setState({ members: [MEMBER_1, MEMBER_2] });
+    render(<SessionSidebarHeader />);
+
+    const quickBtn = screen.getByRole('button', { name: '快速会话' });
+    expect(quickBtn).toHaveAttribute('title', '快速会话：直达「编码助手」');
+
+    fireEvent.click(quickBtn);
+    await waitFor(() => expect(mockApi.session.createQuick).toHaveBeenCalledWith('ws-1'));
+    expect(screen.queryByText('选择默认会话智能体')).not.toBeInTheDocument();
+  });
+
+  it('默认智能体所属插件已停用时，⚡ 的 title 不含停用智能体名且点击直接弹 Picker', async () => {
+    activateWorkspace(WS_WITH_DEFAULT);
+    useAgentStore.setState({
+      members: [{ ...MEMBER_1, unavailableReason: 'plugin_disabled' }, MEMBER_2],
+    });
+    render(<SessionSidebarHeader />);
+
+    const quickBtn = screen.getByRole('button', { name: '快速会话' });
+    expect(quickBtn).toHaveAttribute(
+      'title',
+      '快速会话：直达默认智能体（未设置时先选择）',
     );
+
+    fireEvent.click(quickBtn);
+    await waitFor(() => expect(screen.getByText('选择默认会话智能体')).toBeInTheDocument());
+    expect(mockApi.session.createQuick).not.toHaveBeenCalled();
+  });
+
+  it('点击「新建会话」调 openSessionLauncher 并透传按钮锚点矩形', () => {
+    activateWorkspace(WS_WITH_DEFAULT);
+    render(<SessionSidebarHeader />);
+
+    const newBtn = screen.getByRole('button', { name: '新建会话' });
+    vi.spyOn(newBtn, 'getBoundingClientRect').mockReturnValue({
+      left: 16,
+      top: 48,
+      bottom: 78,
+      right: 204,
+      width: 188,
+      height: 30,
+      x: 16,
+      y: 48,
+      toJSON: () => ({}),
+    });
+
+    fireEvent.click(newBtn);
+
+    expect(useUiStore.getState().sessionLauncher).toEqual({
+      open: true,
+      targetGroupId: null,
+      targetGroupName: null,
+      anchorRect: { left: 16, top: 48, bottom: 78, right: 204 },
+    });
   });
 });

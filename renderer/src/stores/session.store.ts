@@ -29,10 +29,14 @@ import type {
   PendingDispatchState,
   SessionMemberInfo,
   SessionSummary,
+  Team,
+  WorkspaceAgentMember,
 } from '../ipc/types';
 import { useStreamStore } from './stream.store';
 import { useAgentStore } from './agent.store';
 import { sessionMembersReadOnly, type MemberLike } from '../lib/member-status';
+import { presetFromTarget, recordRecentPreset } from '../lib/session-launcher-prefs';
+import { deriveCloneTarget } from '../lib/session-launcher-model';
 
 /**
  * 会话只读的原因——只读提示（MentionInput）据此选文案。与 activeSessionReadOnly 在同一处、按
@@ -216,6 +220,21 @@ interface SessionState {
     title: string | undefined,
     target: CollabTarget,
     groupId?: string,
+  ) => Promise<boolean>;
+  /**
+   * 空会话原地更换目标（spec 2026-12-14 §4.2）：
+   * 成功覆写 sessions 对应行、同步刷新激活会话成员与只读态并记录最近使用；失败写入 error 返回 false。
+   */
+  updateSessionTarget: (sessionId: string, target: CollabTarget) => Promise<boolean>;
+  /**
+   * 用相同成员新开会话（spec 2026-12-14 §3.4）：
+   * 先经 deriveCloneTarget 校验原班底与 leader 可用性（失败写 error 不调 IPC），
+   * 成功委托 createCollabSession 并透传原 groupId。
+   */
+  cloneSessionWithSameMembers: (
+    session: SessionSummary,
+    members: WorkspaceAgentMember[],
+    teams: Team[],
   ) => Promise<boolean>;
   /**
    * 待归组 id（分组建会入口写入）：createQuick/Collab 缺省 groupId 时消费。
@@ -743,6 +762,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     const targetGroup = groupId ?? get().pendingCreateGroupId;
     try {
       const session = await ipc.session.createCollab(workspaceId, title, target);
+      // spec 2026-12-14 §4.4：通过统一发起器 / 卡片 / 克隆建会写入最近使用（⚡ 快速会话不写）
+      recordRecentPreset(workspaceId, presetFromTarget(target));
       activateNewSession(set, session);
       set((s) => ({ inputFocusTick: s.inputFocusTick + 1 }));
       await get().selectSession(session.id);
@@ -753,6 +774,56 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       set({ error: (err as Error).message });
       return false;
     }
+  },
+
+  updateSessionTarget: async (sessionId, target) => {
+    set({ error: null });
+    try {
+      const updated = await ipc.session.updateTarget(sessionId, target);
+      set((state) => {
+        // 切工作空间后的过期回包不写入当前工作空间会话列表（I-3）
+        if (state.currentWorkspaceId !== null && state.currentWorkspaceId !== updated.workspaceId) {
+          return {};
+        }
+        const exists = state.sessions.some((s) => s.id === updated.id);
+        const sessions = exists
+          ? state.sessions.map((s) => (s.id === updated.id ? updated : s))
+          : [updated, ...state.sessions];
+        // 若更新的是当前激活会话，用返回的权威成员同步刷新 members 与只读态（同源算不漂移）
+        if (state.activeSessionId === updated.id) {
+          return {
+            sessions,
+            members: updated.members,
+            activeSessionReadOnly: sessionMembersReadOnly(updated.members),
+            activeSessionReadOnlyReason: readOnlyVariant(updated.members),
+          };
+        }
+        return { sessions };
+      });
+      recordRecentPreset(updated.workspaceId, presetFromTarget(target));
+      return true;
+    } catch (err) {
+      set({ error: (err as Error).message });
+      return false;
+    }
+  },
+
+  cloneSessionWithSameMembers: async (session, members, teams) => {
+    const derived = deriveCloneTarget(session, members, teams);
+    if (!derived.ok) {
+      set({ error: derived.error });
+      return false;
+    }
+    // 克隆未分组会话时清掉可能残留的 pendingCreateGroupId，防止误归入旧分组
+    if (derived.groupId === null && get().pendingCreateGroupId !== null) {
+      set({ pendingCreateGroupId: null });
+    }
+    return get().createCollabSession(
+      session.workspaceId,
+      undefined,
+      derived.target,
+      derived.groupId ?? undefined,
+    );
   },
 
   bumpMentionTrigger: (kind) =>
@@ -844,17 +915,21 @@ export function subscribeSessionChannels(): () => void {
     useStreamStore.getState().applyEventBatch(batch);
   });
   // K10：主进程会话列表变化 → 轻量刷新列表（不动激活会话、不加载消息）。
-  // 插件总闸（R10）：主进程在插件启停两个方向写完后都广播本通道，所以除列表外还重拉
+  // 插件总闸（R10 & I-1）：主进程在插件启停两个方向写完后都广播本通道，所以除列表外还重拉
   //   - 当前会话成员（成员侧栏 / @ 菜单 / 只读态上的不可用标记）
-  //   - 当前工作空间的 agent 成员（看板执行者标记与四个「委派目标」选择点的候选读它）
-  // 没有这两步，停在会话 / 看板视图里去资源库启停插件再回来，看到的还是旧标记。
-  // 两个 loadMembers 内部自捕获错误（失败只写各自的 error 字段），这里不必再包 try。
+  //   - 当前工作空间的 agent 成员与团队（看板执行者、团队面板、右键克隆与发起器均读它）
+  // 没有这几步，停在会话 / 看板视图里去资源库启停插件再回来，看到的还是旧标记。
+  // loadMembers / loadTeams 内部自捕获错误（失败只写各自的 error 字段），这里不必再包 try。
   const off3 = ipc.session.onListChanged(() => {
     const sessionStore = useSessionStore.getState();
     sessionStore.pullSessionList();
     if (sessionStore.activeSessionId) void sessionStore.loadMembers(sessionStore.activeSessionId);
     const workspaceId = sessionStore.currentWorkspaceId;
-    if (workspaceId) void useAgentStore.getState().loadMembers(workspaceId);
+    if (workspaceId) {
+      const agentStore = useAgentStore.getState();
+      void agentStore.loadMembers(workspaceId);
+      void agentStore.loadTeams(workspaceId);
+    }
   });
   // 启动期消息排队占位态（2026-11-13）：RouterService 未就绪时用户消息入队，
   // 主进程推 count>0 → 列表底部显示「正在启动智能体」占位；补派发后推 count=0 移除。

@@ -56,6 +56,8 @@ vi.mock('./AgentConfigDialog', () => ({
 const { MembersPanel } = await import('./MembersPanel');
 const { useAgentStore } = await import('../../stores/agent.store');
 const { useWorkspaceStore } = await import('../../stores/workspace.store');
+const { useSessionStore } = await import('../../stores/session.store');
+const { useUiStore } = await import('../../stores/ui.store');
 
 const WS: Workspace = {
   id: 'ws-1',
@@ -508,5 +510,73 @@ describe('MembersPanel — 插件总闸：不可用成员卡片（Task 13，R6�
     expect(setDefault.getAttribute('class')).toBe(CARD_OP_BTN);
     fireEvent.click(setDefault);
     expect(setDefaultAgentMock).toHaveBeenCalledWith('ws-1', 'inst-2');
+  });
+});
+
+describe('MembersPanel — 卡片就近发起会话（spec 2026-12-14 §3.4）', () => {
+  const DEF_BUILTIN: AgentDefinition = {
+    ...DEF_1,
+    id: 'def-builtin',
+    name: '通用助手',
+    slug: 'general-assistant',
+    source: 'builtin',
+  };
+  const MEMBER_BUILTIN: WorkspaceAgentMember = {
+    ...MEMBER_DEFAULT,
+    instanceId: 'inst-builtin',
+    agentDefinitionId: 'def-builtin',
+    agentUserId: '@general-assistant:local',
+    agentName: '通用助手',
+    lastRunning: true,
+  };
+
+  let createCollabMock: ReturnType<typeof vi.fn>;
+
+  beforeEach(() => {
+    createCollabMock = vi.fn().mockResolvedValue(true);
+    useSessionStore.setState({ createCollabSession: createCollabMock, error: null });
+    useUiStore.setState({ activeView: 'agents' });
+    useAgentStore.setState({
+      definitions: [DEF_1, DEF_2, DEF_BUILTIN, DEF_NAV],
+      members: [MEMBER_DEFAULT, MEMBER_BUILTIN, MEMBER_UNAVAILABLE],
+    });
+  });
+
+  it('可用成员（含 builtin）卡片悬停操作条首位渲染「发起会话」，点击建会并切回 im 视图', async () => {
+    await renderLoaded();
+    const card = cardOf('通用助手');
+    const buttons = within(card).getAllByRole('button');
+    expect(buttons[0]).toHaveTextContent('发起会话');
+    expect(buttons[0]).toHaveClass('bg-surface-active', 'text-accent-600');
+    const icon = buttons[0]!.querySelector('svg');
+    expect(icon).toHaveAttribute('width', '11');
+    expect(icon).toHaveAttribute('height', '11');
+
+    fireEvent.click(buttons[0]!);
+    await waitFor(() =>
+      expect(createCollabMock).toHaveBeenCalledWith('ws-1', undefined, {
+        type: 'agent',
+        instanceId: 'inst-builtin',
+      }),
+    );
+    await waitFor(() => expect(useUiStore.getState().activeView).toBe('im'));
+  });
+
+  it('建会失败（返回 false）时不切视图，并保留错误提示', async () => {
+    createCollabMock.mockImplementation(async () => {
+      useSessionStore.setState({ error: '智能体不可用' });
+      return false;
+    });
+    await renderLoaded();
+    fireEvent.click(within(cardOf('编码助手')).getByRole('button', { name: '发起会话' }));
+    await waitFor(() => expect(createCollabMock).toHaveBeenCalledTimes(1));
+    expect(useUiStore.getState().activeView).toBe('agents');
+    expect(alertSpy).toHaveBeenCalledWith('智能体不可用');
+  });
+
+  it('所属插件已停用的不可用成员卡片不渲染「发起会话」按钮', async () => {
+    await renderLoaded();
+    const card = cardOf('导航员');
+    expect(within(card).queryByRole('button', { name: '发起会话' })).not.toBeInTheDocument();
   });
 });

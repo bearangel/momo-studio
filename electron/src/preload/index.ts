@@ -437,6 +437,9 @@ const api: ApiSurface = {
     createQuick: (workspaceId: string) => invoke('session:createQuick', workspaceId),
     createCollab: (workspaceId: string, title: string | undefined, target: CollabTarget) =>
       invoke('session:createCollab', workspaceId, title, target),
+    // 空会话原地换目标（spec 2026-12-14 §4.2）：仅空 chat 会话允许，返回最新权威 SessionSummary
+    updateTarget: (sessionId: string, target: CollabTarget) =>
+      invoke('session:updateTarget', sessionId, target),
     rename: (sessionId: string, title: string) => invoke('session:rename', sessionId, title),
     delete: (sessionId: string) => invoke('session:delete', sessionId),
     send: (sessionId: string, body: string, mentionedInstanceIds?: string[], context?: MessageContext) =>

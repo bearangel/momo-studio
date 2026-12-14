@@ -40,9 +40,46 @@ interface Props {
   onClose: () => void;
   /** D9：创建成功回调（携带团队 id）——草稿回填链消费 */
   onCreated?: (teamId: string) => void;
+  /** 创建模式预填成员实例 id 列表（仅 !editing 时生效，空串自动过滤） */
+  initialMemberIds?: string[];
+  /** 创建模式预填队长实例 id（须在预填成员集合内，否则回落首项；仅 !editing 时生效） */
+  initialLeaderId?: string;
 }
 
-export function TeamDialog({ onCreated,  editing, onClose }: Props) {
+/** 计算弹窗初始已选成员与队长：编辑态取现有团队；创建态读取预填 props（过滤空串、校验队长落在集合内） */
+function resolveInitialSelection(
+  editing: Team | undefined,
+  initialMemberIds: string[] | undefined,
+  initialLeaderId: string | undefined,
+): { memberIds: string[]; leaderId: string } {
+  if (editing) {
+    return {
+      memberIds: editing.members.map((m) => m.instanceId),
+      leaderId: editing.leaderInstanceId,
+    };
+  }
+  const seen = new Set<string>();
+  const memberIds: string[] = [];
+  for (const id of initialMemberIds ?? []) {
+    if (id.trim() && !seen.has(id)) {
+      seen.add(id);
+      memberIds.push(id);
+    }
+  }
+  const leaderId =
+    initialLeaderId && seen.has(initialLeaderId)
+      ? initialLeaderId
+      : (memberIds[0] ?? '');
+  return { memberIds, leaderId };
+}
+
+export function TeamDialog({
+  onCreated,
+  editing,
+  onClose,
+  initialMemberIds,
+  initialLeaderId,
+}: Props) {
   const workspace = useWorkspaceStore((s) => s.getActive());
   const {
     members, definitions, loadMembers, loadDefinitions,
@@ -53,9 +90,11 @@ export function TeamDialog({ onCreated,  editing, onClose }: Props) {
   const [name, setName] = useState(editing?.name ?? '');
   const [iconEmoji, setIconEmoji] = useState(editing?.iconEmoji ?? '👥');
   const [selected, setSelected] = useState<ReadonlySet<string>>(
-    () => new Set(editing?.members.map((m) => m.instanceId) ?? []),
+    () => new Set(resolveInitialSelection(editing, initialMemberIds, initialLeaderId).memberIds),
   );
-  const [leaderId, setLeaderId] = useState(editing?.leaderInstanceId ?? '');
+  const [leaderId, setLeaderId] = useState(
+    () => resolveInitialSelection(editing, initialMemberIds, initialLeaderId).leaderId,
+  );
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   // 团队附加能力清单（2026-12-01 团队作用域设计 §8）：编辑模式专属本地 state，

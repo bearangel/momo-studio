@@ -2170,6 +2170,11 @@ export interface SessionApiSurface {
     title: string | undefined,
     target: CollabTarget,
   ): Promise<SessionSummary>;
+  /**
+   * 空会话原地换目标（spec 2026-12-14 §4.2）：仅无消息、无关联任务的 chat 会话允许。
+   * 返回更新后的权威 SessionSummary。
+   */
+  updateTarget(sessionId: string, target: CollabTarget): Promise<SessionSummary>;
   /** 重命名会话 */
   rename(sessionId: string, title: string): Promise<{ ok: true }>;
   /** 解散会话 */

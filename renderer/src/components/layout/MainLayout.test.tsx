@@ -1,6 +1,6 @@
 // renderer/src/components/layout/MainLayout.test.tsx
 import { describe, it, expect, beforeEach, vi } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, act } from '@testing-library/react';
 import { MainLayout } from './MainLayout';
 import { useUiStore } from '../../stores/ui.store';
 import { useWorkspaceStore } from '../../stores/workspace.store';
@@ -33,6 +33,9 @@ const STUB_WORKSPACE_2: Workspace = {
 // v2.0 P1 Task 9：无 im.startSync 步骤（会话内核纯 SQLite）。
 // v2.0 P2 Task 3：LeftRail → ActivityBar + ViewSidebar；task.list 供看板轮询。
 const mockApi = {
+  system: {
+    getPlatform: vi.fn().mockReturnValue('linux'),
+  },
   session: {
     list: vi.fn().mockResolvedValue([]),
     // v2.11 Task 9：IM 输入框（MentionInput）挂载拉取 / 菜单命令组——缺桩会
@@ -49,6 +52,9 @@ const mockApi = {
     onRuntimeChanged: vi.fn().mockReturnValue(() => {}),
     isRunning: vi.fn().mockResolvedValue(false),
     listMembers: vi.fn().mockResolvedValue([]),
+    list: vi.fn().mockResolvedValue([]),
+  },
+  team: {
     list: vi.fn().mockResolvedValue([]),
   },
   task: {
@@ -86,10 +92,25 @@ const mockApi = {
     forget: vi.fn().mockResolvedValue(undefined),
     onStateChanged: vi.fn().mockReturnValue(() => {}),
     onNodePresence: vi.fn().mockReturnValue(() => {}),
+    onTaskProgress: vi.fn().mockReturnValue(() => {}),
+    onTaskCompleted: vi.fn().mockReturnValue(() => {}),
+    onTaskFailed: vi.fn().mockReturnValue(() => {}),
+    onTaskInterrupted: vi.fn().mockReturnValue(() => {}),
+    onTaskAnswered: vi.fn().mockReturnValue(() => {}),
+    delegationBoard: vi.fn().mockResolvedValue({ incoming: [], outgoing: [] }),
+    taskList: vi.fn().mockResolvedValue({ tasks: [] }),
+    groupList: vi.fn().mockResolvedValue({ groups: [] }),
     // 2026-10-27：CreateWorkspaceDialog 挂载拉工作目录视图（预填源）
     getWorkspaceDirSettings: vi.fn().mockResolvedValue({
       rootDir: null, defaultRootDir: '/data/workspaces', effectiveRootDir: '/data/workspaces',
     }),
+  },
+  sandbox: {
+    onWriteBlocked: vi.fn().mockReturnValue(() => {}),
+    listWaiting: vi.fn().mockResolvedValue([]),
+  },
+  settings: {
+    getGlobal: vi.fn().mockResolvedValue({}),
   },
   // 设置视图默认挂 ProviderSettings（mount 即调 provider.list）——
   // 缺桩会以 unhandled rejection 污染测试运行（vitest 判 exit 1）
@@ -135,6 +156,7 @@ describe('MainLayout', () => {
       activeView: 'im',
       sidebarCollapsed: { im: false, files: false, tasks: false, workgroups: false },
     });
+    useUiStore.getState().closeSessionLauncher();
     useWorkspaceStore.setState({
       workspaces: [],
       activeWorkspaceId: null,
@@ -144,10 +166,14 @@ describe('MainLayout', () => {
     useSessionStore.getState().reset();
     useTaskStore.getState().reset();
     useAgentStore.getState().reset();
+    mockApi.system.getPlatform.mockReset();
+    mockApi.system.getPlatform.mockReturnValue('linux');
     mockApi.session.list.mockReset();
     mockApi.session.list.mockResolvedValue([]);
     mockApi.agent.listMembers.mockReset();
     mockApi.agent.listMembers.mockResolvedValue([]);
+    mockApi.team.list.mockReset();
+    mockApi.team.list.mockResolvedValue([]);
     mockApi.agent.onRuntimeChanged.mockReset();
     mockApi.agent.onRuntimeChanged.mockReturnValue(() => {});
   });
@@ -422,5 +448,176 @@ describe('MainLayout — loadMembers 冷启动（邀请列表回归锁）', () =
     render(<MainLayout />);
     await new Promise((r) => setTimeout(r, 0));
     expect(mockApi.agent.list).not.toHaveBeenCalled();
+  });
+
+  it('冷启动同步 loadTeams(activeWorkspaceId)，切工作空间重拉、无工作空间不拉（保障冷启动右键克隆团队会话）', async () => {
+    mockApi.team.list.mockClear();
+    useWorkspaceStore.setState({
+      workspaces: [STUB_WORKSPACE, STUB_WORKSPACE_2],
+      activeWorkspaceId: STUB_WORKSPACE.id,
+    });
+    const { unmount } = render(<MainLayout />);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockApi.team.list).toHaveBeenCalledWith(STUB_WORKSPACE.id);
+
+    useWorkspaceStore.setState({ activeWorkspaceId: STUB_WORKSPACE_2.id });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockApi.team.list).toHaveBeenLastCalledWith(STUB_WORKSPACE_2.id);
+    unmount();
+
+    mockApi.team.list.mockClear();
+    useWorkspaceStore.setState({ activeWorkspaceId: null });
+    render(<MainLayout />);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(mockApi.team.list).not.toHaveBeenCalled();
+  });
+});
+
+describe('MainLayout — 全局快捷键 ⌘/Ctrl+N 与统一发起器挂载（Task 5）', () => {
+  beforeEach(() => {
+    (globalThis as unknown as { window: { api: typeof mockApi } }).window.api = mockApi;
+    useUiStore.setState({
+      activeView: 'im',
+      sidebarCollapsed: { im: false, files: false, tasks: false, workgroups: false },
+    });
+    useUiStore.getState().closeSessionLauncher();
+    useWorkspaceStore.setState({
+      workspaces: [STUB_WORKSPACE],
+      activeWorkspaceId: STUB_WORKSPACE.id,
+      loading: false,
+      error: null,
+    });
+    useSessionStore.getState().reset();
+    useTaskStore.getState().reset();
+    useAgentStore.getState().reset();
+    mockApi.system.getPlatform.mockReset();
+    mockApi.system.getPlatform.mockReturnValue('linux');
+    mockApi.team.list.mockReset();
+    mockApi.team.list.mockResolvedValue([]);
+  });
+
+  it('在非 im 视图（tasks）按 Ctrl+N：切回 im 视图并打开统一发起器', () => {
+    useUiStore.setState({ activeView: 'tasks' });
+    render(<MainLayout />);
+
+    expect(screen.queryByTestId('session-launcher')).not.toBeInTheDocument();
+
+    const notPrevented = fireEvent.keyDown(window, { key: 'n', ctrlKey: true });
+    expect(notPrevented).toBe(false);
+    expect(useUiStore.getState().activeView).toBe('im');
+    expect(useUiStore.getState().sessionLauncher).toEqual({
+      open: true,
+      targetGroupId: null,
+      targetGroupName: null,
+      anchorRect: null,
+    });
+    expect(screen.getByTestId('session-launcher')).toBeInTheDocument();
+  });
+
+  it('im 侧边栏处于收起态（sidebarCollapsed.im === true）时按 Cmd+N：SessionLauncher 依然挂载并居中打开', () => {
+    useUiStore.setState({
+      activeView: 'im',
+      sidebarCollapsed: { im: true, files: false, tasks: false, workgroups: false },
+    });
+    render(<MainLayout />);
+
+    // ViewSidebar 返回 null → 侧边栏按钮未挂载
+    expect(screen.queryByRole('button', { name: '新建会话' })).not.toBeInTheDocument();
+
+    const notPrevented = fireEvent.keyDown(window, { key: 'N', metaKey: true });
+    expect(notPrevented).toBe(false);
+    expect(useUiStore.getState().sessionLauncher.open).toBe(true);
+    expect(useUiStore.getState().sessionLauncher.anchorRect).toBeNull();
+
+    const launcher = screen.getByTestId('session-launcher');
+    expect(launcher).toBeInTheDocument();
+    // anchorRect 为 null → 居中偏上定位（top: 88px）
+    expect(launcher).toHaveStyle({ top: '88px' });
+  });
+
+  it('焦点在普通输入框或页面任意处按 Ctrl/Cmd+N 均 preventDefault 并打开统一发起器；带 Shift/Alt 或无修饰键不触发', () => {
+    const { container } = render(
+      <>
+        <input data-testid="plain-input" type="text" />
+        <MainLayout />
+      </>,
+    );
+    const input = container.querySelector('[data-testid="plain-input"]') as HTMLInputElement;
+    input.focus();
+
+    // 带 Shift / Alt / 无修饰键均不触发
+    expect(fireEvent.keyDown(input, { key: 'n', ctrlKey: true, shiftKey: true })).toBe(true);
+    expect(fireEvent.keyDown(input, { key: 'n', metaKey: true, altKey: true })).toBe(true);
+    expect(fireEvent.keyDown(input, { key: 'n' })).toBe(true);
+    expect(useUiStore.getState().sessionLauncher.open).toBe(false);
+
+    // 焦点在输入框内按 Ctrl+N：正确 preventDefault 并打开发起器
+    const notPreventedInInput = fireEvent.keyDown(input, { key: 'n', ctrlKey: true });
+    expect(notPreventedInInput).toBe(false);
+    expect(useUiStore.getState().sessionLauncher.open).toBe(true);
+    expect(screen.getByTestId('session-launcher')).toBeInTheDocument();
+
+    // 关闭后再在页面任意处按 Cmd+N
+    fireEvent.click(screen.getByTestId('session-launcher-backdrop'));
+    expect(screen.queryByTestId('session-launcher')).not.toBeInTheDocument();
+
+    const notPreventedOnPage = fireEvent.keyDown(document.body, { key: 'n', metaKey: true });
+    expect(notPreventedOnPage).toBe(false);
+    expect(useUiStore.getState().sessionLauncher.open).toBe(true);
+    expect(screen.getByTestId('session-launcher')).toBeInTheDocument();
+  });
+
+  it('模态弹窗打开期间按 Ctrl/Cmd+N 不切视图也不抢占快捷键（I-2）', () => {
+    useUiStore.setState({ activeView: 'tasks' });
+    render(
+      <>
+        <MainLayout />
+        <div role="dialog" aria-modal="true" aria-label="测试模态框">
+          模态内容
+        </div>
+      </>,
+    );
+
+    const notPrevented = fireEvent.keyDown(window, { key: 'n', ctrlKey: true });
+    expect(notPrevented).toBe(true);
+    expect(useUiStore.getState().activeView).toBe('tasks');
+    expect(useUiStore.getState().sessionLauncher.open).toBe(false);
+  });
+
+  it('输入法组字期间（isComposing）按 Ctrl/Cmd+N 不触发（I-2）', () => {
+    useUiStore.setState({ activeView: 'tasks' });
+    render(<MainLayout />);
+
+    const notPrevented = fireEvent.keyDown(window, { key: 'n', ctrlKey: true, isComposing: true });
+    expect(notPrevented).toBe(true);
+    expect(useUiStore.getState().activeView).toBe('tasks');
+    expect(useUiStore.getState().sessionLauncher.open).toBe(false);
+  });
+
+  it('发起器已打开时再按 Ctrl/Cmd+N 阻止默认行为并保留既有锚点与分组上下文（I-2）', () => {
+    render(<MainLayout />);
+    const anchorRect = { left: 20, top: 40, bottom: 70, right: 200 };
+    act(() => {
+      useUiStore.getState().openSessionLauncher({
+        anchorRect,
+        targetGroupId: 'grp-1',
+        targetGroupName: '项目组',
+      });
+    });
+
+    // 先把焦点移到发起器外部元素，确认再次按快捷键可交回搜索框焦点
+    const viewBtn = screen.getByLabelText('设置');
+    viewBtn.focus();
+    expect(viewBtn).toHaveFocus();
+
+    const notPrevented = fireEvent.keyDown(window, { key: 'n', ctrlKey: true });
+    expect(notPrevented).toBe(false);
+    expect(useUiStore.getState().sessionLauncher).toEqual({
+      open: true,
+      anchorRect,
+      targetGroupId: 'grp-1',
+      targetGroupName: '项目组',
+    });
+    expect(screen.getByPlaceholderText('搜索智能体、团队或最近使用的组合…')).toHaveFocus();
   });
 });

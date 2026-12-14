@@ -5,7 +5,7 @@
 //   - 多成员：leader 落 is_leader=1 / 其余 0；重复 instanceId 静默去重；session_type='collab'
 //   - 单成员：等价旧 `agent` 形态（唯一成员即 leader）
 //   - 三非法输入 → 字节级中文错误（空列表 / leader 越集 / 跨 ws 或不存在）
-//   - 旧形态回归：`agent` 单选仍可用且 session_type='collab'
+//   - 旧形态回归：`agent` 单选仍可用且 session_type='quick'（spec 2026-12-14 §4.1）
 // team 分支（快照展开 / 快照铁律）由既有 session-ops.test.ts
 // 「团队目标：快照展开全部成员…」「快照铁律：建会后团队换 leader / 加成员…」覆盖，
 // 此处不重复造 teams 夹具。
@@ -104,9 +104,9 @@ describe('createCollabSession members 形态（spec §5.2）', () => {
     expect(getDb().prepare('SELECT id FROM sessions').all()).toEqual([]);
   });
 
-  it('旧形态回归：agent 单选仍可用且 session_type=collab', () => {
+  it('旧形态回归：agent 单选仍可用且 session_type=quick', () => {
     const a = createCollabSession(WS, null, { type: 'agent', instanceId: INST_A });
-    expect(getSession(a.id)!.sessionType).toBe('collab');
+    expect(getSession(a.id)!.sessionType).toBe('quick');
     expect(listSessionMembers(a.id)[0]!.isLeader).toBe(true);
   });
 });

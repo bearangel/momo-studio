@@ -11,7 +11,17 @@
 // 「无成员图标」断言语义不变——类型图标恰好每行一枚成为新的锁定面。
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor, within } from '@testing-library/react';
-import type { SessionAttention, SessionGroupRow, SessionMemberInfo, SessionSummary } from '../../ipc/types';
+import type {
+  SessionAttention,
+  SessionGroupRow,
+  SessionMemberInfo,
+  SessionSummary,
+  Team,
+  WorkspaceAgentMember,
+} from '../../ipc/types';
+
+import { useUiStore } from '../../stores/ui.store';
+import { useAgentStore } from '../../stores/agent.store';
 
 // react-colorful 桩：取色器交互面收敛为一个可驱动按钮（onChange 注入预览色）
 vi.mock('react-colorful', () => ({
@@ -23,9 +33,6 @@ vi.mock('react-colorful', () => ({
 }));
 
 // 建会弹窗轻桩（分组菜单建会入口测试）：只锁「打开/继续/关闭」编排，弹窗内部交互由各自测试文件覆盖
-vi.mock('./CollabSessionDialog', () => ({
-  CollabSessionDialog: () => <div role="dialog" aria-label="协作会话创建" />,
-}));
 vi.mock('./DefaultAgentPickerDialog', () => ({
   DefaultAgentPickerDialog: ({ onContinue, onClose }: { onContinue: () => void; onClose: () => void }) => (
     <div role="dialog" aria-label="选择默认 agent">
@@ -48,7 +55,9 @@ const { sessionState, workspaceState, humanState, taskState } = vi.hoisted(() =>
     loadSessions: vi.fn(),
     refreshSessionList: vi.fn(),
     loading: false,
+    error: null as string | null,
     createQuickSession: vi.fn(),
+    cloneSessionWithSameMembers: vi.fn(),
     setPendingCreateGroupId: vi.fn(),
     revealSessionId: null as string | null,
     setRevealSessionId: vi.fn(),
@@ -71,7 +80,10 @@ const { sessionState, workspaceState, humanState, taskState } = vi.hoisted(() =>
 }));
 
 vi.mock('../../stores/session.store', () => ({
-  useSessionStore: (selector: (s: typeof sessionState) => unknown) => selector(sessionState),
+  useSessionStore: Object.assign(
+    (selector: (s: typeof sessionState) => unknown) => selector(sessionState),
+    { getState: () => sessionState },
+  ),
 }));
 vi.mock('../../stores/task.store', () => ({
   useTaskStore: (selector: (s: typeof taskState) => unknown) => selector(taskState),
@@ -158,7 +170,9 @@ function resetState(): void {
   sessionState.loadSessions = vi.fn().mockResolvedValue(undefined);
   sessionState.refreshSessionList = vi.fn();
   sessionState.loading = false;
+  sessionState.error = null;
   sessionState.createQuickSession = vi.fn().mockResolvedValue(true);
+  sessionState.cloneSessionWithSameMembers = vi.fn().mockResolvedValue(true);
   sessionState.setPendingCreateGroupId = vi.fn();
   sessionState.revealSessionId = null;
   sessionState.setRevealSessionId = vi.fn();
@@ -173,6 +187,7 @@ function resetState(): void {
 
 beforeEach(() => {
   resetState();
+  useUiStore.getState().closeSessionLauncher();
   // RoomList 的重命名/解散/置顶/归组/分组 CRUD 走 ipc（本文件既有用例不触发
   // sessionGroup 写面，防误炸兜底注入）。合并进 jsdom 现有 window（整体替换
   // 会丢 document 导致 react-dom 崩溃）。
@@ -1122,12 +1137,13 @@ describe('RoomList — 分组菜单建会入口（建后归组）', () => {
     fireEvent.contextMenu(screen.getByTestId('session-group-header'));
   }
 
-  it('组头菜单含「新建快速会话 / 新建协作会话」两条目', async () => {
+  it('组头菜单含「新建快速会话 / 新建会话…」两条目', async () => {
     setupGroup();
     render(<RoomList />);
     await openGroupMenu();
     expect(screen.getByText('新建快速会话')).toBeInTheDocument();
-    expect(screen.getByText('新建协作会话')).toBeInTheDocument();
+    expect(screen.getByText('新建会话…')).toBeInTheDocument();
+    expect(screen.queryByText('新建协作会话')).not.toBeInTheDocument();
   });
 
   it('有默认 agent：点新建快速会话 → pending 归组 + createQuickSession（归组编排下沉 store）', async () => {
@@ -1151,13 +1167,150 @@ describe('RoomList — 分组菜单建会入口（建后归组）', () => {
     expect(sessionState.setPendingCreateGroupId).toHaveBeenCalledWith(null);
   });
 
-  it('点新建协作会话 → 打开协作会话弹窗 + pending 归组', async () => {
+  it('点「新建会话…」→ 经 ui.store 打开统一发起器并透传目标分组（不残留 pendingCreateGroupId）', async () => {
     setupGroup();
     render(<RoomList />);
     await openGroupMenu();
-    fireEvent.click(screen.getByText('新建协作会话'));
-    expect(sessionState.setPendingCreateGroupId).toHaveBeenCalledWith('g1');
-    expect(screen.getByRole('dialog', { name: '协作会话创建' })).toBeInTheDocument();
+    fireEvent.click(screen.getByText('新建会话…'));
+    expect(sessionState.setPendingCreateGroupId).not.toHaveBeenCalled();
+    expect(useUiStore.getState().sessionLauncher).toEqual({
+      open: true,
+      targetGroupId: 'g1',
+      targetGroupName: '项目 A',
+      anchorRect: null,
+    });
+  });
+});
+
+describe('RoomList — 右键用相同成员新开会话（spec 2026-12-14 §3.4，Review Focus #5）', () => {
+  const WS_MEMBER: WorkspaceAgentMember = {
+    instanceId: 'inst-1',
+    workspaceId: 'ws-1',
+    agentDefinitionId: 'def-1',
+    agentUserId: '@coder:local',
+    agentName: '编码助手',
+    iconEmoji: '🤖',
+    hasApiKeyOverride: false,
+    lastRunning: true,
+    createdAt: '',
+  };
+
+  const WS_TEAM: Team = {
+    id: 'team-1',
+    workspaceId: 'ws-1',
+    name: '攻坚组',
+    iconEmoji: '🛠️',
+    leaderInstanceId: 'inst-1',
+    members: [WS_MEMBER],
+    createdAt: '',
+  };
+
+  beforeEach(() => {
+    useAgentStore.setState({
+      members: [WS_MEMBER],
+      teams: [WS_TEAM],
+      teamsWorkspaceId: 'ws-1',
+    });
+  });
+
+  it('普通 chat 会话右键点「用相同成员新开会话」→ 调 cloneSessionWithSameMembers(session, members, teams)', async () => {
+    const chatSession = makeSession({
+      id: 's-chat',
+      title: '讨论会话',
+      kind: 'chat',
+      members: [makeMember({ instanceId: 'inst-1', isLeader: true })],
+    });
+    sessionState.sessions = [chatSession];
+    render(<RoomList />);
+    fireEvent.contextMenu(screen.getByRole('button', { name: /讨论会话/ }));
+    fireEvent.click(screen.getByText('用相同成员新开会话'));
+
+    await waitFor(() =>
+      expect(sessionState.cloneSessionWithSameMembers).toHaveBeenCalledWith(
+        chatSession,
+        [WS_MEMBER],
+        [WS_TEAM],
+      ),
+    );
+  });
+
+  it('冷启动 teams 未载入时克隆挂团会话 → 先按需 loadTeams 再调 cloneSessionWithSameMembers（不误报团队不存在）', async () => {
+    const origLoadTeams = useAgentStore.getState().loadTeams;
+    const loadTeamsMock = vi.fn().mockImplementation(async (wsId: string) => {
+      useAgentStore.setState({ teams: [WS_TEAM], teamsWorkspaceId: wsId });
+    });
+    useAgentStore.setState({
+      members: [WS_MEMBER],
+      teams: [],
+      teamsWorkspaceId: undefined,
+      loadTeams: loadTeamsMock,
+    });
+    try {
+      const teamSession = makeSession({
+        id: 's-team',
+        title: '团队讨论',
+        kind: 'chat',
+        teamId: 'team-1',
+        teamName: '攻坚组',
+        members: [makeMember({ instanceId: 'inst-1', isLeader: true })],
+      });
+      sessionState.sessions = [teamSession];
+      render(<RoomList />);
+      fireEvent.contextMenu(screen.getByRole('button', { name: /团队讨论/ }));
+      fireEvent.click(screen.getByText('用相同成员新开会话'));
+
+      await waitFor(() => expect(loadTeamsMock).toHaveBeenCalledWith('ws-1'));
+      await waitFor(() =>
+        expect(sessionState.cloneSessionWithSameMembers).toHaveBeenCalledWith(
+          teamSession,
+          [WS_MEMBER],
+          [WS_TEAM],
+        ),
+      );
+    } finally {
+      useAgentStore.setState({ loadTeams: origLoadTeams });
+    }
+  });
+
+  it('克隆校验失败（Review Focus #5）→ 保留并弹出错误提示，不静默吞错', async () => {
+    const alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+    const chatSession = makeSession({
+      id: 's-fail',
+      title: '失效队长会话',
+      kind: 'chat',
+      members: [makeMember({ instanceId: 'inst-gone', isLeader: true })],
+    });
+    sessionState.sessions = [chatSession];
+    sessionState.cloneSessionWithSameMembers = vi.fn().mockImplementation(async () => {
+      sessionState.error = '原会话主智能体所属插件在本工作空间已停用，无法新开会话';
+      return false;
+    });
+
+    render(<RoomList />);
+    fireEvent.contextMenu(screen.getByRole('button', { name: /失效队长会话/ }));
+    fireEvent.click(screen.getByText('用相同成员新开会话'));
+
+    await waitFor(() =>
+      expect(alertSpy).toHaveBeenCalledWith(
+        '原会话主智能体所属插件在本工作空间已停用，无法新开会话',
+      ),
+    );
+    alertSpy.mockRestore();
+  });
+
+  it('task_execution 会话右键不出现「用相同成员新开会话」', () => {
+    sessionState.sessions = [
+      makeSession({
+        id: 's-task',
+        title: '执行任务 #T-1',
+        kind: 'task_execution',
+        members: [makeMember({ instanceId: 'inst-1', isLeader: true })],
+      }),
+    ];
+    render(<RoomList />);
+    fireEvent.contextMenu(screen.getByRole('button', { name: /执行任务 #T-1/ }));
+    expect(screen.getByText('置顶')).toBeInTheDocument();
+    expect(screen.queryByText('用相同成员新开会话')).not.toBeInTheDocument();
   });
 });
 

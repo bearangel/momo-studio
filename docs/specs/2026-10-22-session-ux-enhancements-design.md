@@ -69,6 +69,8 @@ ALTER TABLE session_groups ADD COLUMN color TEXT NULL;
 | `createCollabSession`（三种 target 形态） | `'collab'` | 协作会话 |
 | `createSession` 泛化（task dispatcher 等） | 不写（NULL） | 图标按 `kind` 判定 |
 
+> **2026-12-14 修订**（设计 `docs/specs/2026-12-14-session-creation-ux-design.md` §4.1）：`createCollabSession` 的类型归属自统一发起器起**按有效成员数判定**，不再按创建入口判定——单成员（`agent` 目标，或去重后 1 人的 `members` 目标）落 `'quick'`（列表显示 ⚡），团队目标与 ≥2 人的 `members` 目标落 `'collab'`（👥）。存量会话不回填、保持原 `session_type`。另新增空会话换目标路径 `updateEmptySessionTarget`（仅 0 消息的 `chat` 会话），按同一规则改写 `session_type`。
+
 渲染判定顺序：`kind === 'task_execution'` → 任务图标；否则读 `session_type`；NULL 兜底按成员数推断（>1 → 协作）——仅防御旧库/异常数据。
 
 ### 3.2 契约扩展（两端同步）

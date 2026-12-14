@@ -29,6 +29,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { DragEvent as ReactDragEvent } from 'react';
 import { useMemo } from 'react';
 import { useSessionStore } from '../../stores/session.store';
+import { useAgentStore } from '../../stores/agent.store';
 import { useTaskStore } from '../../stores/task.store';
 import { useHumanStore } from '../../stores/human.store';
 import { useUiStore } from '../../stores/ui.store';
@@ -52,7 +53,6 @@ import { MoveToGroupDialog } from './MoveToGroupDialog';
 import { SessionGroupColorPopover } from './SessionGroupColorPopover';
 import { BatchSessionContextMenu, GroupContextMenu, SessionContextMenu } from './SessionContextMenu';
 import { DefaultAgentPickerDialog } from './DefaultAgentPickerDialog';
-import { CollabSessionDialog } from './CollabSessionDialog';
 import type { SessionAttention, SessionGroupRow, SessionSummary } from '../../ipc/types';
 import {
   ChevronDown,
@@ -488,6 +488,7 @@ export function RoomList() {
   const refreshSessionList = useSessionStore((s) => s.refreshSessionList);
   const loading = useSessionStore((s) => s.loading);
   const createQuickSession = useSessionStore((s) => s.createQuickSession);
+  const cloneSessionWithSameMembers = useSessionStore((s) => s.cloneSessionWithSameMembers);
   const setPendingCreateGroupId = useSessionStore((s) => s.setPendingCreateGroupId);
   const revealSessionId = useSessionStore((s) => s.revealSessionId);
   const setRevealSessionId = useSessionStore((s) => s.setRevealSessionId);
@@ -540,9 +541,9 @@ export function RoomList() {
     x: number;
     y: number;
   } | null>(null);
-  // 分组菜单建会（建后归组）：pending 目标写 store；无默认 agent 先弹 Picker
+  // 分组菜单建会（建后归组）：快速会话走 pendingCreateGroupId + 无默认先弹 Picker；
+  // 统一发起器经 ui.store 透传 targetGroupId / targetGroupName，建完自动归组。
   const [quickPickerOpen, setQuickPickerOpen] = useState(false);
-  const [collabOpen, setCollabOpen] = useState(false);
 
   const handleGroupQuickCreate = (group: SessionGroupRow): void => {
     setPendingCreateGroupId(group.id);
@@ -554,9 +555,30 @@ export function RoomList() {
   };
 
   const handleGroupCollabCreate = (group: SessionGroupRow): void => {
-    setPendingCreateGroupId(group.id);
-    setCollabOpen(true);
-            useUiStore.getState().setPendingCollabDraft(null); // D9：手动入口弃在途草稿;
+    useUiStore.getState().openSessionLauncher({
+      targetGroupId: group.id,
+      targetGroupName: group.name,
+      anchorRect: null,
+    });
+  };
+
+  /** 用相同成员新开会话（spec 2026-12-14 §3.4）：挂团会话在冷启动未载入团队时先按需补拉，校验或建会失败弹窗提示原因 */
+  const handleCloneSession = async (session: SessionSummary): Promise<void> => {
+    const initialAgentState = useAgentStore.getState();
+    const needsLoadTeams =
+      session.teamId !== null &&
+      ((initialAgentState.teamsWorkspaceId !== undefined &&
+        initialAgentState.teamsWorkspaceId !== session.workspaceId) ||
+        (initialAgentState.teamsWorkspaceId === undefined && initialAgentState.teams.length === 0));
+    if (needsLoadTeams) {
+      await initialAgentState.loadTeams(session.workspaceId);
+    }
+    const { members, teams } = useAgentStore.getState();
+    const ok = await cloneSessionWithSameMembers(session, members, teams);
+    if (!ok) {
+      const err = useSessionStore.getState().error;
+      if (err) alert(err);
+    }
   };
   // 右键菜单态：会话行/组头两类目标 + 弹出坐标（动作复用既有 handler）
   const [menu, setMenu] = useState<
@@ -1180,6 +1202,9 @@ export function RoomList() {
           onTogglePin={() => handleTogglePin(menu.session)}
           onMove={() => setMoving([menu.session])}
           onRename={() => setRenaming({ sessionId: menu.session.id, oldTitle: menu.session.title })}
+          onClone={
+            menu.session.kind === 'chat' ? () => void handleCloneSession(menu.session) : undefined
+          }
           onDissolve={() => setDissolving({ sessionId: menu.session.id, title: menu.session.title })}
           onClose={() => setMenu(null)}
         />
@@ -1239,14 +1264,6 @@ export function RoomList() {
           }}
           onClose={() => {
             setQuickPickerOpen(false);
-            setPendingCreateGroupId(null);
-          }}
-        />
-      )}
-      {collabOpen && (
-        <CollabSessionDialog
-          onClose={() => {
-            setCollabOpen(false);
             setPendingCreateGroupId(null);
           }}
         />

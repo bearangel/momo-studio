@@ -22,6 +22,8 @@ import type { AgentDefinition, Team, Workspace, WorkspaceAgentMember } from '../
 const { TeamsPanel } = await import('./TeamsPanel');
 const { useAgentStore } = await import('../../stores/agent.store');
 const { useWorkspaceStore } = await import('../../stores/workspace.store');
+const { useSessionStore } = await import('../../stores/session.store');
+const { useUiStore } = await import('../../stores/ui.store');
 
 // vi.hoisted + vi.mock：团队卡「编辑」会打开 TeamDialog（编辑模式内嵌
 // TeamCapabilityPicker，其候选拉取走 ipc.resource.list）——在 ipc client 层替身，
@@ -427,5 +429,79 @@ describe('TeamsPanel — 插件总闸：不可用的成员与队长并入成员 
     expect(src).toContain('BADGE_TONE_CLASSES.warning');
     expect(src).not.toContain('bg-status-warning-tint');
     expect(src).not.toContain('text-status-warning');
+  });
+});
+
+describe('TeamsPanel — 团队卡就近发起会话（spec 2026-12-14 §3.4）', () => {
+  let createCollabMock: ReturnType<typeof vi.fn>;
+  let alertSpy: MockInstance<typeof window.alert>;
+
+  beforeEach(() => {
+    createCollabMock = vi.fn().mockResolvedValue(true);
+    useSessionStore.setState({ createCollabSession: createCollabMock, error: null });
+    useUiStore.setState({ activeView: 'agents' });
+    alertSpy = vi.spyOn(window, 'alert').mockImplementation(() => {});
+  });
+
+  afterEach(() => {
+    alertSpy.mockRestore();
+  });
+
+  it('可用团队卡片头部「编辑 / 删除」左侧渲染「发起会话」，点击建会并在成功后切回 im 视图', async () => {
+    render(<TeamsPanel />);
+    await waitFor(() => expect(loadTeamsMock).toHaveBeenCalledWith('ws-1'));
+
+    const card = document.querySelector('[data-team-id="team-1"]') as HTMLElement;
+    const buttons = within(card).getAllByRole('button');
+    expect(buttons[0]).toHaveTextContent('发起会话');
+    expect(buttons[1]).toHaveTextContent('编辑');
+    expect(buttons[2]).toHaveTextContent('删除');
+    expect(buttons[0]).toBeEnabled();
+
+    fireEvent.click(buttons[0]!);
+    await waitFor(() =>
+      expect(createCollabMock).toHaveBeenCalledWith('ws-1', undefined, {
+        type: 'team',
+        teamId: 'team-1',
+      }),
+    );
+    await waitFor(() => expect(useUiStore.getState().activeView).toBe('im'));
+  });
+
+  it('建会失败时不切视图并提示错误', async () => {
+    createCollabMock.mockImplementation(async () => {
+      useSessionStore.setState({ error: '团队不存在' });
+      return false;
+    });
+    render(<TeamsPanel />);
+    await waitFor(() => expect(loadTeamsMock).toHaveBeenCalledWith('ws-1'));
+
+    fireEvent.click(screen.getByRole('button', { name: '发起会话' }));
+    await waitFor(() => expect(createCollabMock).toHaveBeenCalledTimes(1));
+    expect(useUiStore.getState().activeView).toBe('agents');
+    expect(alertSpy).toHaveBeenCalledWith('团队不存在');
+  });
+
+  it('队长所属插件停用的团队卡片上「发起会话」按钮 disabled 且 title 含停用说明', async () => {
+    useAgentStore.setState({
+      teams: [
+        {
+          ...TEAM,
+          id: 'team-off',
+          leaderInstanceId: 'inst-6',
+          members: [MEMBER_OFF_LEADER, MEMBER_LEADER],
+        },
+      ],
+    });
+    render(<TeamsPanel />);
+    await waitFor(() => expect(loadTeamsMock).toHaveBeenCalledWith('ws-1'));
+
+    const btn = screen.getByRole('button', { name: '发起会话' });
+    expect(btn).toBeDisabled();
+    expect(btn).toHaveAttribute('title', '团队队长所属插件在本工作空间已停用，无法发起会话');
+
+    fireEvent.click(btn);
+    expect(createCollabMock).not.toHaveBeenCalled();
+    expect(useUiStore.getState().activeView).toBe('agents');
   });
 });
